@@ -8,6 +8,15 @@
 #include <utility>
 
 namespace x64arm::crt_time {
+inline std::u16string name_list(const CrtTimeData& data,bool days){
+    const unsigned count=days?7U:12U,first=days?0U:14U;
+    std::u16string text;
+    for(unsigned i=0;i<count;++i){
+        text+=u':';text+=data.fields[first+i];
+        text+=u':';text+=data.fields[first+count+i];
+    }
+    return text;
+}
 enum class Error { None, Invalid, Overflow };
 struct Result {std::u16string text;Error error{};};
 class Formatter {

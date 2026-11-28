@@ -689,7 +689,11 @@ bool WindowsServices::dispatch_gui_modal_message(GuestState& state,GuestMemory& 
             if(child==handle){
                 if(!dialog.modal_message_buffer)dialog.modal_message_buffer=runtime_allocate(memory,{},48);
                 gui_write_message(memory,dialog.modal_message_buffer,msg);
-                start_callbacks(state,memory,{{resolve("user32.dll",target->second.unicode?"IsDialogMessageW":"IsDialogMessageA").value,{handle,dialog.modal_message_buffer}}},Continuation::GuiModalDispatch,handle);return true;
+                const auto buffer=dialog.modal_message_buffer;
+                GuestCallback dispatch=gui_.property_sheets.contains(handle)?
+                    GuestCallback{dialog.procedure,{handle,0x475,0,buffer}}:
+                    GuestCallback{resolve("user32.dll",target->second.unicode?"IsDialogMessageW":"IsDialogMessageA").value,{handle,buffer}};
+                start_callbacks(state,memory,{std::move(dispatch)},Continuation::GuiModalDispatch,handle);return true;
             }
             const auto ancestor=gui_.windows.find(child);if(ancestor==gui_.windows.end())break;child=ancestor->second.parent;
         }

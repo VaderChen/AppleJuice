@@ -184,6 +184,7 @@ std::span<const WindowsServiceDescriptor> tls_service_descriptors() {
         {"secur32.dll","EncryptMessage",4},{"secur32.dll","DecryptMessage",4},{"secur32.dll","ApplyControlToken",2},
         {"secur32.dll","InitSecurityInterfaceW",0},{"secur32.dll","InitSecurityInterfaceA",0},
         {"secur32.dll","QueryCredentialsAttributesA",3,0,0,0x2},{"secur32.dll","QueryCredentialsAttributesW",3,0,0,0x2},
+        {"sspicli.dll","QueryCredentialsAttributesExA",4,0,0,0xa},{"sspicli.dll","QueryCredentialsAttributesExW",4,0,0,0xa},
         {"secur32.dll","SspiEncodeStringsAsAuthIdentity",4},{"secur32.dll","SspiEncodeAuthIdentityAsStrings",4},{"secur32.dll","SspiFreeAuthIdentity",1},
         {"secur32.dll","SspiZeroAuthIdentity",1},{"secur32.dll","SspiLocalFree",1},{"secur32.dll","SspiMarshalAuthIdentity",3},
         {"secur32.dll","SspiUnmarshalAuthIdentity",3,0,0,0x1},{"secur32.dll","SspiPrepareForCredWrite",7}
@@ -366,8 +367,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_tls(GuestState& state,Guest
         // Schannel 認證：SECPKG_ATTR_SUPPORTED_ALGS（86，ALG_ID 陣列以 FreeContextBuffer 釋放）、SECPKG_ATTR_CIPHER_STRENGTHS（87）、SECPKG_ATTR_SUPPORTED_PROTOCOLS（88）；
         // 值來自 AcquireCredentialsHandle 的 SCHANNEL_CRED（未指定時為 OpenSSL 用戶端預設：TLS 1.2／1.3、128～256 位元）。Schannel 沒有認證名稱屬性。
         const auto found=tls.credentials.find(read_handle(memory,arg(0)));const auto attribute=static_cast<std::uint32_t>(arg(1));
+        const unsigned required=attribute==86?(x86_?8U:16U):attribute==87?8U:attribute==88?4U:0U;
         if(found==tls.credentials.end())result=invalid;
         else if(!arg(2))result=0x8009035d;
+        else if(symbol.starts_with("QueryCredentialsAttributesEx") && arg(3)<required)result=small_buffer;
         else if(attribute==87){memory.check(GuestAddress{arg(2)},8,Access::Write);memory.store(GuestAddress{arg(2)},32,found->second.minimum_bits?found->second.minimum_bits:128U);memory.store(GuestAddress{arg(2)+4},32,found->second.maximum_bits?found->second.maximum_bits:256U);}
         else if(attribute==88){memory.check(GuestAddress{arg(2)},4,Access::Write);memory.store(GuestAddress{arg(2)},32,found->second.protocols?found->second.protocols:0x2800U);}
         else if(attribute==86){

@@ -5,13 +5,20 @@
 #include <stdint.h>
 #include <stdarg.h>
 
+#ifdef VCOMP_LEGACY_IMAGE
+#define API
+#else
 #define API __declspec(dllexport)
+#endif
 typedef uintptr_t Word;
 typedef uint64_t U64;
+typedef struct {U64 ordinal;int active;} Position;
 typedef struct Loop Loop;
 struct Loop {
-    U64 first,last,stride,remaining,chunk;
-    unsigned kind,users;
+    U64 first,last,stride,final,chunk,next_index;
+    unsigned kind,users,waiters;
+    int cyclic,exhausted;
+    Position *positions;
     U64 generation;
     Loop *next;
 };
@@ -26,6 +33,10 @@ typedef struct {
     CRITICAL_SECTION lock;
     CONDITION_VARIABLE changed;
     unsigned waiting,phase;
+    U64 *master_rounds;
+    void **copy_values;
+    unsigned copy_count;
+    uint32_t copy_round;
     Loop *loops;
     Sections sections;
     uint32_t single_generation;
@@ -39,6 +50,10 @@ typedef struct {
     int rank,parallel,next_threads;
     U64 generation;
     Loop local,*loop;
+    Position assignment;
+    U64 ticket,last_ticket;
+    int has_ticket;
+    unsigned copy_index;
     U64 section_generation;
     Sections serial_sections;
     uint32_t single_generation;
@@ -47,7 +62,15 @@ typedef struct {Member member; HANDLE handle;} Worker;
 
 extern void vcomp_call(void *body,unsigned count,const Word *args);
 static INIT_ONCE once=INIT_ONCE_STATIC_INIT;
-static DWORD slot;
+static DWORD slot=FLS_OUT_OF_INDEXES;
+#ifdef VCOMP_LEGACY_IMAGE
+// 一般 PE 可在程序結束前卸載。解除 FLS 時，模組及其清理回呼仍在記憶體內。
+BOOL WINAPI DllMain(HINSTANCE instance,DWORD reason,LPVOID reserved){
+    (void)instance;
+    if(reason==DLL_PROCESS_DETACH && !reserved && slot!=FLS_OUT_OF_INDEXES)FlsFree(slot);
+    return TRUE;
+}
+#endif
 static int processors;
 static void *allocate(SIZE_T size){
     void *p=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,size);
@@ -112,6 +135,10 @@ API void omp_set_nested(int n){current()->config.nested=n!=0;}
 API int omp_get_dynamic(void){return current()->config.dynamic;}
 API void omp_set_dynamic(int n){current()->config.dynamic=n!=0;}
 API void _vcomp_flush(void){__atomic_thread_fence(__ATOMIC_SEQ_CST);}
+API int _vcomp_master_begin(void){return current()->rank==0;}
+API void _vcomp_master_end(void){
+    // master 區域由主要執行緒獨自執行，結束時沒有隱含屏障。
+}
 API void _vcomp_barrier(void){
     Team *t=current()->team;
     if(!t || t->size==1)return;
@@ -123,11 +150,55 @@ API void _vcomp_barrier(void){
     }else while(t->phase==phase)SleepConditionVariableCS(&t->changed,&t->lock,INFINITE);
     LeaveCriticalSection(&t->lock);
 }
+// 工作者只發布自己的抵達次數。即使領先多輪，也不會替尚未抵達的另一名工作者計數。
+API void _vcomp_master_barrier(void){
+    Member *m=current();Team *t=m->team;
+    if(!t || t->size==1)return;
+    EnterCriticalSection(&t->lock);
+    if(!t->master_rounds)t->master_rounds=allocate((SIZE_T)t->size*sizeof(*t->master_rounds));
+    U64 round=++t->master_rounds[m->rank];
+    if(m->rank)WakeAllConditionVariable(&t->changed);
+    else for(int i=1;i<t->size;++i)
+        while(t->master_rounds[i]<round)SleepConditionVariableCS(&t->changed,&t->lock,INFINITE);
+    LeaveCriticalSection(&t->lock);
+}
+API void _vcomp_copyprivate_broadcast(int count,...){
+    Member *m=current();Team *t=m->team;
+    if(!t || t->size==1)return;
+    if(count<0 || (SIZE_T)count>SIZE_MAX/sizeof(void*))ExitProcess(ERROR_INVALID_PARAMETER);
+    void **values=count?allocate((SIZE_T)count*sizeof(*values)):0;
+    va_list args;va_start(args,count);
+    for(int i=0;i<count;++i)values[i]=va_arg(args,void*);
+    va_end(args);
+    EnterCriticalSection(&t->lock);
+    t->copy_round=m->single_generation;t->copy_values=values;t->copy_count=(unsigned)count;
+    WakeAllConditionVariable(&t->changed);
+    LeaveCriticalSection(&t->lock);
+    // 接收端先逐項複製，再進入同一個團隊屏障；來源在整段期間都有效。
+    _vcomp_barrier();
+    EnterCriticalSection(&t->lock);
+    if(t->copy_values==values)t->copy_values=0;
+    LeaveCriticalSection(&t->lock);
+    if(values)dispose(values);
+}
+API void *_vcomp_copyprivate_receive(void){
+    Member *m=current();Team *t=m->team;
+    if(!t || t->size==1)return 0;
+    EnterCriticalSection(&t->lock);
+    while(t->copy_round!=m->single_generation || !t->copy_values)
+        SleepConditionVariableCS(&t->changed,&t->lock,INFINITE);
+    if(m->copy_index>=t->copy_count)ExitProcess(ERROR_INVALID_PARAMETER);
+    void *value=t->copy_values[m->copy_index++];
+    LeaveCriticalSection(&t->lock);
+    return value;
+}
+
 /* 每個成員按遇到 single 的次序編號。只有第一個將團隊推進至該輪的成員能進入。 */
 API int _vcomp_single_begin(int flags){
     (void)flags;
     Member *m=current();
     if(!m->team || m->team->size==1)return 1;
+    m->copy_index=0;
     uint32_t round=++m->single_generation;
     uint32_t *latest=&m->team->single_generation;
     uint32_t observed=__atomic_load_n(latest,__ATOMIC_RELAXED);
@@ -176,6 +247,10 @@ static DWORD WINAPI run_worker(void *param){
     install(0);
     return 0;
 }
+static void free_loop(Loop *loop){
+    if(loop->positions)dispose(loop->positions);
+    dispose(loop);
+}
 static void fork_region(int parallel,int count,void *body,Word *args){
     Member *parent=current();
     int requested=parent->next_threads?parent->next_threads:parent->config.threads;
@@ -207,7 +282,8 @@ static void fork_region(int parallel,int count,void *body,Word *args){
         CloseHandle(handle);
     }
     if(workers)dispose(workers);
-    while(team.loops){Loop *next=team.loops->next;dispose(team.loops);team.loops=next;}
+    while(team.loops){Loop *next=team.loops->next;free_loop(team.loops);team.loops=next;}
+    if(team.master_rounds)dispose(team.master_rounds);
     DeleteCriticalSection(&team.lock);
 }
 API void _vcomp_fork(int parallel,int nargs,void *body,...){
@@ -267,65 +343,137 @@ STATIC_INIT(_vcomp_for_static_init_i8,U64,int64_t)
 // 靜態區塊在 init 即計算完畢；結束沒有隱含的團隊屏障。
 API void _vcomp_for_static_end(void){}
 
+// 迭代位置以零起算。即使值域遞減或跨過零，ordered 仍比較同一個邏輯次序。
+static Position static_start(const Loop *p,unsigned size,unsigned rank){
+    if(p->cyclic){
+        if(rank>p->final/p->chunk)return (Position){0};
+        return (Position){rank*p->chunk,1};
+    }
+    if(size==1)return (Position){0,1};
+    U64 first,count;
+    partition(p->final,size,rank,&first,&count);
+    return (Position){first,count!=0};
+}
 static void dynamic_init(unsigned flags,U64 a,U64 b,U64 step,U64 chunk,U64 mask){
     Member *m=current();Team *t=m->team;
-    int up=(flags&0x40)!=0;
-    unsigned kind=flags&~0x40U;
+    const int up=(flags&0x40)!=0,ordered=(flags&0x10)!=0;
+    unsigned kind=flags&15;
     if(kind!=1 && kind!=2)kind=3;
-    m->loop=0;
+    m->loop=0;m->has_ticket=0;
     if(!step || step>mask/2)return;
-    U64 final=((up?b-a:a-b)&mask)/step;
-    U64 stride=up?step:0-step;
-    Loop init={.first=a,.last=b,.stride=stride,.remaining=final,.chunk=chunk?chunk:1,.kind=kind};
-    if(kind==1){
-        if((t?t->size:1)>1){
-            U64 offset,n;
-            partition(final,t->size,m->rank,&offset,&n);
-            if(!n)return;
-            init.first+=offset*stride;init.remaining=n-1;
-        }
-        init.last=init.first+init.remaining*stride;
+    Loop init={.first=a,.last=b,.stride=up?step:0-step,.final=((up?b-a:a-b)&mask)/step,
+               .chunk=chunk?chunk:1,.kind=kind,.cyclic=kind==1 && (flags&0x20)};
+    unsigned size=t?(unsigned)t->size:1;
+    if(kind==1)m->assignment=static_start(&init,size,m->rank);
+    if(size==1 || (kind==1 && !ordered)){
+        m->local=init;m->loop=&m->local;return;
     }
-    if(!t || kind==1){
-        m->local=init;m->loop=&m->local;
-    }else{
-        ++m->generation;
-        EnterCriticalSection(&t->lock);
-        Loop *p=t->loops;
-        while(p && p->generation!=m->generation)p=p->next;
-        if(!p){
-            p=allocate(sizeof(*p));*p=init;p->generation=m->generation;
-            p->users=t->size;p->next=t->loops;t->loops=p;
+    ++m->generation;
+    EnterCriticalSection(&t->lock);
+    Loop *p=t->loops;
+    while(p && p->generation!=m->generation)p=p->next;
+    if(!p){
+        p=allocate(sizeof(*p));*p=init;p->generation=m->generation;
+        p->users=size;p->next=t->loops;t->loops=p;
+        if(ordered){
+            p->positions=allocate(size*sizeof(*p->positions));
+            // 靜態排程從一開始就有擁有者，較晚抵達的執行緒也可能握有前面的迭代。
+            if(kind==1)for(unsigned rank=0;rank<size;++rank)p->positions[rank]=static_start(p,size,rank);
         }
-        m->loop=p;
-        LeaveCriticalSection(&t->lock);
     }
+    m->loop=p;LeaveCriticalSection(&t->lock);
+}
+static int take_chunk(Member *m,Loop *p,unsigned size,U64 *first,U64 *end){
+    if(p->kind==1){
+        if(!m->assignment.active)return 0;
+        *first=m->assignment.ordinal;
+        if(p->cyclic){
+            U64 remaining=p->final-*first;
+            *end=*first+(p->chunk-1<remaining?p->chunk-1:remaining);
+            m->assignment.active=remaining/p->chunk>=size;
+            if(m->assignment.active)m->assignment.ordinal+=p->chunk*size;
+        }else{
+            Position next={0};
+            if((unsigned)m->rank+1<size)next=static_start(p,size,(unsigned)m->rank+1);
+            *end=next.active?next.ordinal-1:p->final;
+            m->assignment.active=0;
+        }
+        return 1;
+    }
+    if(p->exhausted)return 0;
+    *first=p->next_index;
+    U64 remaining=p->final-*first,extent=p->chunk-1;
+    if(p->kind==3 && remaining/size>extent)extent=remaining/size;
+    *end=*first+(extent<remaining?extent:remaining);
+    p->exhausted=*end==p->final;
+    if(!p->exhausted)p->next_index=*end+1;
+    return 1;
 }
 static int dynamic_next(U64 *lo,U64 *hi){
     Member *m=current();Loop *p=m->loop;
     if(!p)return 0;
     Team *shared=p!=&m->local?m->team:0;
+    unsigned size=m->team?(unsigned)m->team->size:1;
     if(shared)EnterCriticalSection(&shared->lock);
-    int available=p->kind!=0;
+    U64 first,end;
+    int available=take_chunk(m,p,size,&first,&end);
+    m->has_ticket=available && p->positions;
+    if(p->positions){
+        p->positions[m->rank]=available?(Position){first,1}:(Position){0};
+        if(p->waiters)WakeAllConditionVariable(&shared->changed);
+    }
     if(available){
-        U64 take=p->chunk;
-        if(p->kind==3){
-            U64 guided=p->remaining/(shared?shared->size:1);
-            if(guided>=take)take=guided+1;
-        }
-        *lo=p->first;
-        if(p->kind==1 || take==0 || take>p->remaining){*hi=p->last;p->kind=0;}
-        else{*hi=*lo+(take-1)*p->stride;p->first=*hi+p->stride;p->remaining-=take;}
+        *lo=p->first+first*p->stride;
+        *hi=end==p->final && p->kind!=1?p->last:p->first+end*p->stride;
+        if(m->has_ticket){m->ticket=first;m->last_ticket=end;}
     }else{
         m->loop=0;
         if(shared && !--p->users){
             Loop **link=&shared->loops;
             while(*link!=p)link=&(*link)->next;
-            *link=p->next;dispose(p);
+            *link=p->next;free_loop(p);
         }
     }
     if(shared)LeaveCriticalSection(&shared->lock);
     return available;
+}
+static int earlier_position(const Loop *p,unsigned size,U64 ticket){
+    for(unsigned i=0;i<size;++i)
+        if(p->positions[i].active && p->positions[i].ordinal<ticket)return 1;
+    return 0;
+}
+API void _vcomp_ordered_begin(void){
+    Member *m=current();
+    if(!m->has_ticket)return;
+    Team *t=m->team;Loop *p=m->loop;
+    EnterCriticalSection(&t->lock);
+    ++p->waiters;
+    while(earlier_position(p,t->size,m->ticket))SleepConditionVariableCS(&t->changed,&t->lock,INFINITE);
+    --p->waiters;
+    LeaveCriticalSection(&t->lock);
+}
+static void complete_ordered(Member *m){
+    Team *t=m->team;Loop *p=m->loop;
+    EnterCriticalSection(&t->lock);
+    Position *position=&p->positions[m->rank];
+    if(position->active && position->ordinal==m->ticket){
+        if(m->ticket!=m->last_ticket)++position->ordinal;
+        else *position=p->kind==1?m->assignment:(Position){0};
+        if(p->waiters)WakeAllConditionVariable(&t->changed);
+    }
+    LeaveCriticalSection(&t->lock);
+}
+API void _vcomp_ordered_end(void){
+    Member *m=current();
+    if(m->has_ticket)complete_ordered(m);
+}
+API void _vcomp_ordered_loop_end(void){
+    Member *m=current();
+    if(!m->has_ticket)return;
+    // 本次迭代可能略過 ordered 區段；仍須讓後面的成員前進。
+    complete_ordered(m);
+    if(m->ticket==m->last_ticket)m->has_ticket=0;
+    else ++m->ticket;
 }
 API void _vcomp_for_dynamic_init(unsigned f,unsigned a,unsigned b,int step,unsigned chunk){
     dynamic_init(f,a,b,(unsigned)step,chunk,UINT32_MAX);

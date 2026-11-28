@@ -1,3 +1,5 @@
+#include "kernel_clock_layout.h"
+#include "nt_time_bias.h"
 #include "ansi_codepage.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/security_descriptor.hpp"
@@ -7,6 +9,9 @@
 #include "windows_locale_data.hpp"
 #include "crt_time_format.hpp"
 #include "crt_time_storage.hpp"
+#include "crt_locale_contexts.hpp"
+#include "crt_timezone.hpp"
+#include "crt_time_limits.h"
 #include "monotonic_clock.hpp"
 #include "windows_math_environment.hpp"
 #include "service_callback_task.hpp"
@@ -19,6 +24,7 @@ extern "C" {
 #include <ctime>
 #include <cstdio>
 #include <chrono>
+#include <charconv>
 #include <locale.h>
 #include <memory>
 
@@ -28,6 +34,13 @@ std::span<const WindowsServiceDescriptor> time_service_descriptors() {
         // 自其他群組遷入：處理函式在本檔。
         {"kernel32.dll", "QueryPerformanceCounter", 1},{"kernel32.dll", "QueryPerformanceFrequency", 1},{"kernel32.dll", "GetSystemTimeAsFileTime", 1},{"kernel32.dll", "GetTickCount", 0},
         {"ntdll.dll","RtlCutoverTimeToSystemTime",4},
+        {"ntoskrnl.exe","ExGetCurrentProcessorCounts",3},{"ntoskrnl.exe","ExGetCurrentProcessorCpuUsage",1},
+        {"ndis.sys","NdisGetSystemUpTime",1},{"ndis.sys","NdisGetSystemUpTimeEx",1},
+        {"ntoskrnl.exe","KeQueryTickCount",1},{"ntoskrnl.exe","KeQueryTimeIncrement",0},
+        {"ntoskrnl.exe","KeQuerySystemTime",1},{"ntoskrnl.exe","KeQuerySystemTimePrecise",1},
+        {"ntoskrnl.exe","KeQueryInterruptTime",0},{"ntoskrnl.exe","KeQueryInterruptTimePrecise",1},
+        {"ntoskrnl.exe","KeQueryUnbiasedInterruptTime",0},
+        {"ntoskrnl.exe","KeQueryPerformanceCounter",1},{"hal.dll","KeQueryPerformanceCounter",1},
         {"vcomp140.dll","omp_get_wtime",0},{"vcomp140.dll","omp_get_wtick",0},
         {"crt","clock",0},
         {"crt","_ftime",1},{"crt","_ftime32",1},{"crt","_ftime64",1},
@@ -128,7 +141,24 @@ std::span<const WindowsServiceDescriptor> time_service_descriptors() {
         ,{"winmm.dll","mmioRenameA",4},{"winmm.dll","mmioRenameW",4},{"winmm.dll","mmioSetBuffer",4,0,0,0xc},{"winmm.dll","mmioFlush",2,0,0,2}
         ,{"winmm.dll","mmioStringToFOURCCA",2,0,0,2},{"winmm.dll","mmioStringToFOURCCW",2,0,0,2}
     };
-    return table;
+    static const auto versions=[]{
+        std::vector<WindowsServiceDescriptor> rows(std::begin(table),std::end(table));
+        const auto add=[&](std::string_view dll,unsigned version){
+            for(const auto name:{"_Getdays","_Getmonths","_Gettnames"})rows.push_back({dll,name,0,0,0,0,true});
+            rows.push_back({dll,"_Strftime",5,0,0,0,true});
+            for(const auto name:{"strftime","wcsftime"})rows.push_back({dll,name,4,0,0,0,true});
+            if(version>=80 || dll=="msvcrt.dll")
+                for(const auto name:{"_strftime_l","_wcsftime_l"})rows.push_back({dll,name,5,0,0,0,true});
+            if(version>=110){
+                for(const auto name:{"_W_Getdays","_W_Getmonths","_W_Gettnames"})rows.push_back({dll,name,0,0,0,0,true});
+                rows.push_back({dll,"_Wcsftime",5,0,0,0,true});
+            }
+        };
+        for(const auto& owner:crt_locale_exports::providers)add(owner.module,owner.version);
+        add("ucrtbase.dll",140);
+        return rows;
+    }();
+    return versions;
 }
 namespace {
 constexpr std::array<int std::tm::*,9> fields{&std::tm::tm_sec,&std::tm::tm_min,&std::tm::tm_hour,&std::tm::tm_mday,
@@ -211,8 +241,130 @@ void write_system_time(GuestMemory& memory,std::uint64_t address,const std::tm& 
     const std::array<unsigned,8> out{static_cast<unsigned>(value.tm_year+1900),static_cast<unsigned>(value.tm_mon+1),static_cast<unsigned>(value.tm_wday),static_cast<unsigned>(value.tm_mday),static_cast<unsigned>(value.tm_hour),static_cast<unsigned>(value.tm_min),static_cast<unsigned>(value.tm_sec),milliseconds};
     memory.check(GuestAddress{address},16,Access::Write);for(unsigned i=0;i<8;++i)memory.store(GuestAddress{address+i*2},16,out[i]);
 }
+
+struct CrtZoneSetting {
+    std::string_view standard="UTC",summer="UTC";
+    std::int32_t west{};
+    bool daylight{};
+};
+CrtZoneSetting parse_crt_timezone(std::string_view text){
+    // 標準名稱、相對 UTC 的時分秒，以及可省略的夏令名稱。未設定時使用客體系統的 UTC。
+    if(text.size()<4)return {};
+    const auto standard=text.substr(0,3);
+    text.remove_prefix(3);
+    const bool east=text.starts_with('-');
+    if(east || text.starts_with('+'))text.remove_prefix(1);
+    const auto component=[&](int& number,int maximum){
+        if(text.empty() || text.front()<'0' || text.front()>'9')return false;
+        const auto [end,ec]=std::from_chars(text.data(),text.data()+text.size(),number);
+        if(ec!=std::errc{} || number>maximum)return false;
+        text.remove_prefix(static_cast<std::size_t>(end-text.data()));
+        return true;
+    };
+    int hours=0,minutes=0,seconds=0;
+    if(!component(hours,24))return {};
+    if(text.starts_with(':')){
+        text.remove_prefix(1);if(!component(minutes,59))return {};
+        if(text.starts_with(':')){text.remove_prefix(1);if(!component(seconds,59))return {};}
+    }
+    if(!text.empty() && text.size()!=3)return {};
+    return {standard,text,(east?-1:1)*(hours*3600+minutes*60+seconds),!text.empty()};
+}
+
+bool crt_local_calendar(std::int64_t utc,const crt_time::Timezone& zone,std::tm& value){
+    auto stamp=static_cast<std::time_t>(utc-zone.west);
+    if(!::gmtime_r(&stamp,&value))return false;
+    if(!zone.daylight)return true;
+    const auto year=static_cast<unsigned>(value.tm_year+1900);
+    // TZ 指定夏令名稱時 CRT 採美國規則。起點為標準時間 02:00，終點為夏令時間 02:00。
+    const bool modern=year>=2007;
+    const auto start=transition({0,modern?3U:4U,0,modern?2U:1U,2,0,0,0},year);
+    const auto end=transition({0,modern?11U:10U,0,modern?1U:5U,2,0,0,0},year);
+    if(!start || !end)return false;
+    if(stamp>=*start && stamp<*end+zone.bias){
+        stamp-=zone.bias;
+        if(!::gmtime_r(&stamp,&value))return false;
+        value.tm_isdst=1;
+    }
+    return true;
+}
+std::optional<std::int64_t> crt_local_epoch(std::tm& value,std::int64_t maximum,const crt_time::Timezone& zone){
+    const int requested=value.tm_isdst;
+    const auto civil=::timegm(&value);
+    auto utc=static_cast<std::int64_t>(civil)+zone.west;
+    if(zone.daylight){
+        std::tm candidate{};
+        if(!crt_local_calendar(utc,zone,candidate))return {};
+        if(requested>0 || (requested<0 && candidate.tm_isdst))utc+=zone.bias;
+    }
+    if(utc<0 || utc>maximum || !crt_local_calendar(utc,zone,value))return {};
+    return utc;
+}
+}
+
+void WindowsServices::initialize_crt_timezone_names(GuestMemory& memory){
+    const unsigned width=x86_?4U:8U;
+    // 兩個三字母名稱保有固定儲存；最後一個位元組記錄首次本地時間轉換。
+    runtime_.timezone_name=runtime_allocate(memory,std::array<std::uint8_t,9>{'U','T','C',0,'U','T','C',0,0});
+    for(unsigned i=0;i<2;++i)
+        memory.store(GuestAddress{runtime_base_.value+crt_time::names_offset+i*width},
+                     static_cast<std::uint8_t>(width*8),runtime_.timezone_name+i*4);
+}
+
+void WindowsServices::refresh_crt_timezone(GuestMemory& memory,bool force){
+    const auto storage=runtime_.timezone_name;
+    if(!force && memory.load(GuestAddress{storage+8},8))return;
+    const auto env=crt_environment_value(memory,u"TZ",false);
+    const auto text=env?read_ansi(memory,env):std::string{};
+    const auto setting=parse_crt_timezone(text);
+    std::array<std::uint8_t,9> bytes{};
+    std::copy(setting.standard.begin(),setting.standard.end(),bytes.begin());
+    std::copy(setting.summer.begin(),setting.summer.end(),bytes.begin()+4);bytes[8]=1;
+    memory.write(GuestAddress{storage},bytes);
+    memory.store(GuestAddress{runtime_base_.value+crt_time::timezone_offset},32,static_cast<std::uint32_t>(setting.west));
+    memory.store(GuestAddress{runtime_base_.value+crt_time::daylight_offset},32,setting.daylight);
+    memory.store(GuestAddress{runtime_base_.value+crt_time::dstbias_offset},32,setting.daylight?static_cast<std::uint32_t>(-3600):0U);
 }
 std::optional<std::uint32_t> WindowsServices::invoke_time(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) {
+    if(service.symbol=="NdisGetSystemUpTime" || service.symbol=="NdisGetSystemUpTimeEx"){
+        const WindowsCall call(state,memory,service);
+        memory.store(GuestAddress{call(0)},service.symbol.ends_with("Ex")?64:32,runtime_.system_time_state().monotonic/10000);
+        call.return_to(state,0);
+        return std::nullopt;
+    }
+    if(service.family=="hal.dll" || (service.family=="ntoskrnl.exe" && service.symbol.starts_with("KeQuery"))){
+        const WindowsCall call(state,memory,service);
+        const auto name=service.symbol;
+        if(name=="KeQueryTimeIncrement"){
+            call.return_to(state,X64ARM_KERNEL_TICK_INCREMENT);
+            return std::nullopt;
+        }
+        // 精確查詢與 QPC 使用同一份快照，虛擬時鐘沿用客體的指令時間。
+        const auto time=runtime_.system_time_state();
+        if(name=="KeQuerySystemTime" || name=="KeQuerySystemTimePrecise"){
+            // 一般查詢取上次計時器中斷的時間，時間調整亦按同一個比率換算。
+            const auto elapsed=time.monotonic%X64ARM_KERNEL_TICK_INCREMENT;
+            const auto fraction=time.disabled?elapsed:elapsed*time.adjustment/time.increment;
+            const auto wall=name=="KeQuerySystemTimePrecise"?time.filetime:time.filetime-std::min(fraction,time.filetime);
+            memory.store(GuestAddress{call(0)},64,wall);
+            call.return_to(state,0);
+        }else if(name=="KeQueryTickCount"){
+            memory.store(GuestAddress{call(0)},64,time.monotonic/X64ARM_KERNEL_TICK_INCREMENT);
+            call.return_to(state,0);
+        }else{
+            auto ticks=time.monotonic;
+            if(name=="KeQueryPerformanceCounter"){
+                if(call(0))memory.store(GuestAddress{call(0)},64,memory.load(GuestAddress{0x7ffe0300},64));
+            }else if(name=="KeQueryInterruptTimePrecise"){
+                memory.store(GuestAddress{call(0)},64,ticks);
+            }else{
+                if(name=="KeQueryUnbiasedInterruptTime" && runtime_.host_clock)ticks=detail::unbiased_ticks();
+                ticks-=ticks%X64ARM_KERNEL_TICK_INCREMENT;
+            }
+            call.return_to(state,ticks,true);
+        }
+        return std::nullopt;
+    }
     if(service.symbol=="RtlCutoverTimeToSystemTime"){
         const WindowsCall call(state,memory,service);
         // TIME_FIELDS 的 Weekday 在最後一欄；SYSTEMTIME 的 Weekday 在 Day 前面。
@@ -383,13 +535,57 @@ std::optional<std::uint32_t> WindowsServices::invoke_time(GuestState& state,Gues
     if(service.symbol.starts_with("midiOut") || service.symbol.starts_with("midiStream"))return invoke_winmm_midi(state,memory,service);
     const WindowsCall arg(state,memory,service); const auto symbol=service.symbol;
     if(symbol=="_Getdays" || symbol=="_W_Getdays" || symbol=="_Getmonths" || symbol=="_W_Getmonths" || symbol=="_Gettnames" || symbol=="_W_Gettnames"){
-        const auto& category=current_crt_locale(state,memory).categories[5];const auto data=windows_crt_time_data(category);std::vector<std::uint8_t> bytes;
-        crt_time::Storage snapshot;
-        if(symbol.ends_with("tnames")){snapshot=crt_time::encode(data,category.codepage,x86_?4:8);bytes=snapshot.bytes;}
-        else{std::u16string text;const bool days=symbol.ends_with("days");for(unsigned i=0;i<(days?7U:12U);++i){text+=u':';text+=data.fields[(days?0:14)+i];text+=u':';text+=data.fields[(days?7:26)+i];}
-            if(symbol.starts_with("_W_"))bytes=utf16_bytes(text);else{const auto value=windows_crt_encode(text,category.codepage);if(!value){memory.store(GuestAddress{runtime_.errno_cell},32,42);arg.return_to(state,0);return std::nullopt;}bytes=*value;bytes.push_back(0);}}
-        const auto pointer=allocate_heap(memory,bytes.size());if(pointer){try{if(symbol.ends_with("tnames")){snapshot.relocate(pointer);memory.write(GuestAddress{pointer},snapshot.bytes);}else memory.write(GuestAddress{pointer},bytes);}catch(...){(void)free_heap(memory,pointer,state);throw;}}
-        else memory.store(GuestAddress{runtime_.errno_cell},32,12);arg.return_to(state,pointer);return std::nullopt;
+        select_crt_locale_context(memory,service.family=="crt"?std::string_view{}:service.family);
+        const auto& category=current_crt_locale(state,memory).categories[5];
+        const auto data=windows_crt_time_data(category);
+        const auto abi=crt_time::layout(service.family);
+        crt_time::Storage storage;
+        if(symbol.ends_with("tnames")){
+            std::array<std::uint64_t,43> wide{};
+            const bool shared=abi.lcid() && abi.wide();
+            if(shared){
+                auto& time_strings=crt_locale_contexts_->shared_time_strings;
+                for(std::size_t i=0;i<wide.size();++i){
+                    auto& address=time_strings[data.fields[i]];
+                    if(!address)address=runtime_allocate(memory,utf16_bytes(data.fields[i]),0,2);
+                    wide[i]=address;
+                }
+            }
+            storage=crt_time::encode(data,category,x86_?4U:8U,abi,shared?std::span(wide):std::span<const std::uint64_t>{});
+        }else{
+            const auto text=crt_time::name_list(data,symbol.ends_with("days"));
+            if(symbol.starts_with("_W_"))storage.bytes=utf16_bytes(text);
+            else {storage.bytes=crt_time::narrow_text(text,category.codepage);storage.bytes.push_back(0);}
+        }
+        const auto pointer=allocate_heap(memory,storage.bytes.size());
+        if(pointer){
+            try{storage.relocate(pointer);memory.write(GuestAddress{pointer},storage.bytes);}
+            catch(...){(void)free_heap(memory,pointer,state);throw;}
+        }else memory.store(GuestAddress{runtime_.errno_cell},32,12);
+        arg.return_to(state,pointer);return std::nullopt;
+    }
+    // 虛擬時間以客體已執行的指令計時，沿用閒置週期查詢的每核心平均分攤。
+    const auto virtual_cpu_times=[&](unsigned processors){
+        std::uint64_t busy=0;
+        for(const auto& [id,thread]:threads_.items){(void)id;busy+=thread.cycles;}
+        const auto elapsed=static_cast<unsigned __int128>(runtime_.clock_ticks)*processors;
+        const auto idle=static_cast<std::uint64_t>((elapsed-std::min<unsigned __int128>(busy,elapsed))/processors);
+        return SystemCpuTime{idle,idle,runtime_.clock_ticks-idle,0};
+    };
+    if(symbol=="ExGetCurrentProcessorCounts" || symbol=="ExGetCurrentProcessorCpuUsage"){
+        const auto host=runtime_.host_clock?native_processor_cpu_times():std::vector<SystemCpuTime>{};
+        const auto sample=host.empty()?virtual_cpu_times(runtime_.processor_count):host[state.processor_id%host.size()];
+        const auto total=sample.kernel+sample.user;
+        if(symbol=="ExGetCurrentProcessorCounts"){
+            memory.store(GuestAddress{arg(0)},32,sample.idle/X64ARM_KERNEL_TICK_INCREMENT);
+            memory.store(GuestAddress{arg(1)},32,total/X64ARM_KERNEL_TICK_INCREMENT);
+            memory.store(GuestAddress{arg(2)},32,state.processor_id);
+        }else{
+            const auto used=total?100-static_cast<unsigned __int128>(sample.idle)*100/total:0;
+            memory.store(GuestAddress{arg(0)},32,static_cast<unsigned>(used));
+        }
+        arg.return_to(state,0);
+        return std::nullopt;
     }
     if(symbol=="QueryIdleProcessorCycleTime" || symbol=="QueryIdleProcessorCycleTimeEx"){
         // 每個客體處理器一個 ULONG64：閒置時間（100 ns）依標稱時脈換算成週期。宿主時鐘取對應宿主邏輯處理器的閒置時間，
@@ -402,8 +598,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_time(GuestState& state,Gues
         std::vector<std::uint64_t> idle(processors,0);
         if(runtime_.host_clock){const auto host=native_processor_cpu_times();if(host.empty()){last_error_=50;arg.return_to(state,0);return std::nullopt;}
             for(unsigned i=0;i<processors;++i)idle[i]=host[i%host.size()].idle;}
-        else {std::uint64_t busy=0;for(const auto& [id,thread]:threads_.items){(void)id;busy+=thread.cycles;}
-            const auto total=runtime_.clock_ticks*processors;const auto free=total>busy?total-busy:0;for(auto& value:idle)value=free/processors;}
+        else std::ranges::fill(idle,virtual_cpu_times(processors).idle);
         memory.check(GuestAddress{buffer},needed,Access::Write);
         for(unsigned i=0;i<processors;++i)memory.store(GuestAddress{buffer+i*8U},64,idle[i]*windows_processor_mhz/10U);
         memory.store(GuestAddress{length},32,needed);arg.return_to(state,1);return std::nullopt;
@@ -458,13 +653,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_time(GuestState& state,Gues
         }
         arg.return_to(state,result,symbol=="GetTickCount64");return std::nullopt;
     }
-    const std::uint64_t timezone_cell=runtime_base_.value+80, daylight_cell=runtime_base_.value+84, names=runtime_base_.value+88;
-    if (!runtime_.timezone_name) {
-        runtime_.timezone_name=runtime_allocate(memory,std::array<std::uint8_t,4>{'U','T','C',0});
-        memory.store(GuestAddress{names},x86_?32:64,runtime_.timezone_name);memory.store(GuestAddress{names+(x86_?4U:8U)},x86_?32:64,runtime_.timezone_name);
-    }
+    const auto timezone_cell=runtime_base_.value+crt_time::timezone_offset;
+    const auto daylight_cell=runtime_base_.value+crt_time::daylight_offset;
+    const auto names=runtime_base_.value+crt_time::names_offset;
+    const auto local_zone=[&](){
+        refresh_crt_timezone(memory);
+        return crt_time::timezone(memory,runtime_base_);
+    };
     const bool narrow_time=symbol.find("32")!=symbol.npos;
-    const auto maximum=narrow_time?INT64_C(2147483647):INT64_C(32535215999);
+    const auto maximum=narrow_time?INT64_C(2147483647):static_cast<std::int64_t>(X64ARM_CRT_TIME64_MAX);
     bool invalid_parameter=false,wide_result=false;
     std::uint64_t result=0;
     const auto error=[&](std::uint64_t value) {memory.store(GuestAddress{runtime_.errno_cell},32,22);result=value;};
@@ -479,9 +676,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_time(GuestState& state,Gues
             memory.check(GuestAddress{arg(0)},width+6U,Access::Write);
             memory.store(GuestAddress{arg(0)},static_cast<std::uint8_t>(width*8),(ticks-epoch)/10000000);
             memory.store(GuestAddress{arg(0)+width},16,((ticks-epoch)/10000)%1000);
-            const auto timezone=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(memory.load(GuestAddress{timezone_cell},32)));
-            memory.store(GuestAddress{arg(0)+width+2},16,static_cast<std::uint16_t>(timezone/60));
-            memory.store(GuestAddress{arg(0)+width+4},16,0); // 共用既有客體 UTC 時區，沒有夏令時間。
+            const auto zone=local_zone();
+            std::tm local{};
+            const bool valid=crt_local_calendar(static_cast<std::int64_t>((ticks-epoch)/10000000),zone,local);
+            memory.store(GuestAddress{arg(0)+width+2},16,static_cast<std::uint16_t>(zone.west/60));
+            memory.store(GuestAddress{arg(0)+width+4},16,valid && local.tm_isdst>0);
         }
     }else if(symbol.starts_with("_utime") || symbol.starts_with("_wutime") || symbol.starts_with("_futime")){
         const bool descriptor=symbol.starts_with("_f"),wide=symbol.starts_with("_w");
@@ -517,7 +716,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_time(GuestState& state,Gues
         else {
             const auto ticks=runtime_.system_filetime();
             const auto stamp=static_cast<std::time_t>(static_cast<std::int64_t>(ticks/10000000)-INT64_C(11644473600));std::tm value{};
-            if(!::gmtime_r(&stamp,&value))error(secure?22:0);
+            if(!crt_local_calendar(stamp,local_zone(),value))error(secure?22:0);
             else {
                 std::array<char,9> text{};const auto count=date?std::snprintf(text.data(),text.size(),"%02d/%02d/%02d",value.tm_mon+1,value.tm_mday,(value.tm_year+1900)%100):std::snprintf(text.data(),text.size(),"%02d:%02d:%02d",value.tm_hour,value.tm_min,value.tm_sec);
                 if(count!=8)error(secure?22:0);
@@ -535,7 +734,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_time(GuestState& state,Gues
             valid=value.tm_year>=0 && value.tm_year<=8099 && value.tm_mon>=0 && value.tm_mon<12 && value.tm_mday>=1 && value.tm_mday<=31 && value.tm_wday>=0 && value.tm_wday<7 && value.tm_hour>=0 && value.tm_hour<24 && value.tm_min>=0 && value.tm_min<60 && value.tm_sec>=0 && value.tm_sec<60;
             invoke_invalid=!valid;
         }else if(valid){
-            const auto seconds=read_time_value(memory,source,narrow_time);valid=crt_calendar(seconds,maximum,value);invoke_invalid=seconds<0;
+            const auto seconds=read_time_value(memory,source,narrow_time);valid=seconds>=0 && seconds<=maximum && crt_local_calendar(seconds,local_zone(),value);invoke_invalid=seconds<0;
         }
         if(!valid){error(secure?22:0);invalid_parameter=invoke_invalid;}
         else {
@@ -578,7 +777,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_time(GuestState& state,Gues
     }else if(symbol=="CompareFileTime"){
         const auto left=memory.load(GuestAddress{arg(0)},64),right=memory.load(GuestAddress{arg(1)},64);result=left==right?0:left<right?UINT32_MAX:1;
     }else if(symbol=="FileTimeToLocalFileTime" || symbol=="LocalFileTimeToFileTime"){
-        const auto ticks=memory.load(GuestAddress{arg(0)},64);if(ticks>>63)last_error_=87;else {memory.store(GuestAddress{arg(1)},64,ticks);result=1;}
+        const auto ticks=memory.load(GuestAddress{arg(0)},64);
+        if(ticks>>63)last_error_=87;
+        else{
+            memory.store(GuestAddress{arg(1)},64,nt_time::convert(memory,ticks,symbol=="LocalFileTimeToFileTime"));
+            result=1;
+        }
     }else if(symbol=="FileTimeToSystemTime" || symbol=="FileTimeToDosDateTime"){
         const auto ticks=memory.load(GuestAddress{arg(0)},64);const auto seconds=static_cast<std::time_t>(static_cast<std::int64_t>(ticks/10000000)-INT64_C(11644473600));std::tm value{};
         if(ticks>>63 || !::gmtime_r(&seconds,&value))last_error_=87;
@@ -601,9 +805,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_time(GuestState& state,Gues
     else if (symbol=="__daylight") result=daylight_cell;
     else if (symbol=="__tzname") result=names;
     else if (symbol=="_get_timezone" || symbol=="_get_daylight" || symbol=="_get_dstbias") {
-        // UCRT：輸出指標為空走無效參數並回 EINVAL；值與 __timezone／__daylight 同源，客體時區 UTC 沒有日光節約偏差。
+        // UCRT 查詢與可寫資料匯出共用同一份客體狀態。
         if(!arg(0)){error(22);invalid_parameter=true;}
-        else {memory.store(GuestAddress{arg(0)},32,symbol=="_get_dstbias"?0:memory.load(GuestAddress{symbol=="_get_timezone"?timezone_cell:daylight_cell},32));result=0;}
+        else {memory.store(GuestAddress{arg(0)},32,memory.load(GuestAddress{symbol=="_get_dstbias"?runtime_base_.value+crt_time::dstbias_offset:symbol=="_get_timezone"?timezone_cell:daylight_cell},32));result=0;}
     }
     else if (symbol=="_get_tzname") {
         // UCRT：先驗證緩衝區與大小一致才清空首字元；回傳含結尾 NUL 的長度，只查長度時緩衝區為空且大小為 0，
@@ -621,7 +825,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_time(GuestState& state,Gues
             }
         }
     }
-    else if (symbol=="_tzset") { memory.store(GuestAddress{timezone_cell},32,0); memory.store(GuestAddress{daylight_cell},32,0); }
+    else if (symbol=="_tzset") refresh_crt_timezone(memory,true);
     else if (symbol=="GetTimeZoneInformation" || symbol=="GetDynamicTimeZoneInformation") {
         if(!arg(0)){last_error_=87;arg.return_to(state,UINT32_MAX);return std::nullopt;}
         const bool dynamic=symbol=="GetDynamicTimeZoneInformation";
@@ -699,7 +903,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_time(GuestState& state,Gues
         if(!arg(0)){error(UINT64_MAX);invalid_parameter=true;}
         else {
             auto value=read_tm(memory,arg(0));memory.check(GuestAddress{arg(0)},36,Access::Write);
-            const auto seconds=normalize_crt_tm(value,maximum);
+            const auto seconds=symbol.starts_with("_mkgmtime")?normalize_crt_tm(value,maximum):crt_local_epoch(value,maximum,local_zone());
             if(!seconds)error(UINT64_MAX);
             else {write_tm(memory,arg(0),value);result=static_cast<std::uint64_t>(*seconds);}
         }
@@ -710,25 +914,30 @@ std::optional<std::uint32_t> WindowsServices::invoke_time(GuestState& state,Gues
         if(arg(0) && arg(1))memory.store(GuestAddress{arg(0)},wide?16:8,0);
         if (!arg(0) || !arg(1) || !arg(2) || !arg(3)){error(0);invalid_parameter=true;}
         else {
+            select_crt_locale_context(memory,service.family=="crt"?std::string_view{}:service.family);
             const auto value=read_tm(memory,arg(3));auto category=current_crt_locale(state,memory).categories[5];
             if(symbol.ends_with("_l") && arg(private_snapshot?5:4)){
                 const auto locale=runtime_.crt_locales.find(arg(private_snapshot?5:4));
                 if(locale==runtime_.crt_locales.end()){error(0);invalid_parameter=true;}else category=locale->second.categories[5];
             }
             if(!invalid_parameter){
-                const auto data=private_snapshot && arg(4)?crt_time::read(memory,arg(4),x86_?4:8):windows_crt_time_data(category);
-                const auto format=wide?std::optional<std::u16string>{read_utf16(memory,GuestAddress{arg(2)})}:crt_time::decode(read_ansi(memory,arg(2)),category.codepage);
+                const auto abi=crt_time::layout(service.family);
+                // 早期窄版 _Strftime 原樣複製快照中的位元組，即使其後切換了 LC_TIME。
+                const bool raw=private_snapshot && arg(4) && abi.narrow_formatter() && !wide;
+                const auto page=raw?0U:category.codepage;
+                const auto data=private_snapshot && arg(4)?crt_time::read(memory,arg(4),x86_?4:8,abi,raw):windows_crt_time_data(category);
+                const auto format=wide?std::optional<std::u16string>{read_utf16(memory,GuestAddress{arg(2)})}:crt_time::decode(read_ansi(memory,arg(2)),page);
                 if(!format)memory.store(GuestAddress{runtime_.errno_cell},32,42);
                 else{
+                    const auto crt_zone=local_zone();
                     const auto zone_pointer=memory.load(GuestAddress{names+(value.tm_isdst>0?(x86_?4:8):0)},x86_?32:64);
                     const auto zone=zone_pointer?crt_time::decode(read_ansi(memory,zone_pointer,256),category.codepage):std::optional<std::u16string>{std::u16string{}};
-                    const auto west=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(memory.load(GuestAddress{timezone_cell},32)));
-                    const auto offset=-static_cast<std::int64_t>(west)+(value.tm_isdst>0 && memory.load(GuestAddress{daylight_cell},32)?3600:0);
+                    const auto offset=-crt_zone.west_of_utc(value.tm_isdst>0);
                     crt_time::Formatter formatter(data,value,zone.value_or(std::u16string{}),offset,static_cast<std::size_t>(arg(1)));auto converted=formatter.run(*format);
                     if(converted.error==crt_time::Error::Invalid){error(0);invalid_parameter=true;}
                     else if(converted.error==crt_time::Error::None){
                         if(wide){result=converted.text.size();memory.write(GuestAddress{arg(0)},utf16_bytes(converted.text));}
-                        else{auto output=windows_crt_encode(converted.text,category.codepage);if(!output)memory.store(GuestAddress{runtime_.errno_cell},32,42);
+                        else{auto output=windows_crt_encode(converted.text,page);if(!output)memory.store(GuestAddress{runtime_.errno_cell},32,42);
                             else if(output->size()<arg(1)){result=output->size();output->push_back(0);memory.write(GuestAddress{arg(0)},*output);}}
                     }
                 }
@@ -742,7 +951,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_time(GuestState& state,Gues
             memory.check(GuestAddress{destination},36,Access::Write);
             const auto source=arg(secure ? 1 : 0);
             const auto seconds=read_time_value(memory,source,narrow_time);std::tm value{};
-            if (!crt_calendar(seconds,maximum,value)) {
+            const bool valid=symbol.find("localtime")!=symbol.npos
+                ? seconds>=0 && seconds<=maximum && crt_local_calendar(seconds,local_zone(),value)
+                : crt_calendar(seconds,maximum,value);
+            if (!valid) {
                 for (const auto member : fields) value.*member=-1;
                 write_tm(memory,destination,value);error(secure?22:0);invalid_parameter=!source || (!secure && seconds<0);
             } else {write_tm(memory,destination,value);result=secure ? 0 : destination;}

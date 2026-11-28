@@ -76,9 +76,10 @@ struct RuntimeFunctionTable {
     std::u16string out_of_process_callback;
     bool operator==(const RuntimeFunctionTable&) const = default;
 };
-enum class MsvcExceptionKind : unsigned { BadCast,BadTypeid,NonRtti,Exception,BadAlloc,BadFunction,LogicError,LengthError,OutOfRange,RuntimeError,RegexError,InvalidArgument,OverflowError,SystemError,IosFailure,BadException,FutureError,ImproperLock,ImproperSchedulerAttach,ImproperSchedulerDetach,InvalidMultipleScheduling,InvalidSchedulerPolicyKey,InvalidSchedulerPolicyThreadSpecification,InvalidSchedulerPolicyValue,MissingWait,SchedulerResourceAllocationError,LegacyBadCast,LegacyBadTypeid,LegacyNonRtti,LegacyException,Count };
+enum class MsvcExceptionKind : unsigned { BadCast,BadTypeid,NonRtti,Exception,BadAlloc,BadFunction,LogicError,LengthError,OutOfRange,RuntimeError,RegexError,InvalidArgument,OverflowError,SystemError,IosFailure,BadException,FutureError,ImproperLock,ImproperSchedulerAttach,ImproperSchedulerDetach,InvalidMultipleScheduling,InvalidSchedulerPolicyKey,InvalidSchedulerPolicyThreadSpecification,InvalidSchedulerPolicyValue,MissingWait,SchedulerResourceAllocationError,LegacyBadCast,LegacyBadTypeid,LegacyNonRtti,LegacyException,BadAlloc60,BadException60,BadCast60,BadTypeid60,NonRtti60,LogicError60,RuntimeError60,DomainError60,LengthError60,OutOfRange60,OverflowError60,RangeError60,UnderflowError60,Count };
 struct RuntimeCxxExceptions {
     RuntimeImage image;
+    std::uint64_t vc6_string_what{};
     std::array<std::uint64_t,static_cast<unsigned>(MsvcExceptionKind::Count)> throw_info{},vtable{},message{};
     bool operator==(const RuntimeCxxExceptions&) const = default;
 };
@@ -182,16 +183,17 @@ struct CrtFile {
     FileMetadata metadata{};
     std::string key{};
     bool readable{true}, writable{}, append{}, text{},commit_on_close{};
-    bool temporary_file{}; // tmpfile／tmpfile_s 建立（關閉時刪除），_rmtmp 只關閉這類串流。
+    std::string temporary_owner{}; // _rmtmp 只清除同一 CRT 所建立的暫存串流。
     std::uint32_t descriptor{}, sharing{7};
     std::uint64_t description{}, standard_handle{}, os_handle{};
     std::vector<std::uint8_t> pushback{};
     bool has_read{};
     struct Buffer {
         enum class Direction { None, Read, Write } direction{};
+        std::uint32_t visible_end{}; // 傳統 getc 巨集可直接讀取的尾端，其後需要 CRT 文字轉換。
         std::uint64_t address{}, end{};
         std::uint32_t capacity{}, used{}, cursor{};
-        bool owned{};
+        bool owned{},configured{},unbuffered{};
         bool operator==(const Buffer&) const = default;
     } buffer{};
     std::uint64_t stream_address{};
@@ -200,6 +202,10 @@ struct CrtFile {
     bool noinherit{},lowio_published{},lowio_handle_override{};
     std::uint64_t lowio_handle{};std::uint8_t lowio_flags{},lowio_read_flags{};
     std::uint32_t lowio_extended{4};
+    std::uint64_t lowio_read_start{};
+    bool lowio_utf8_translated{};
+    std::uint8_t lowio_published_mode{};
+    std::array<std::uint8_t,3> lowio_published_lookahead{10,10,10};
     std::array<std::uint8_t,3> lowio_lookahead{10,10,10};
     std::optional<char16_t> lowio_low_surrogate{};
     std::uint32_t lowio_error{};
@@ -208,6 +214,12 @@ struct CrtFile {
     std::uint8_t lowio_multibyte_size{};
     std::uint32_t lowio_multibyte_page{};
     std::uint8_t lowio_multibyte_maximum{};
+    // filebuf 的單字元放回區只有內部碼元，保留最近一次解碼在外部檔案的位置與轉碼狀態。
+    struct DecodedPosition {
+        std::uint64_t buffer{},facet{},before{},after{};
+        std::uint32_t initial_state{},final_state{};
+        bool operator==(const DecodedPosition&) const = default;
+    } decoded_position{};
     bool operator==(const CrtFile&) const = default;
 };
 struct MultimediaFile {
@@ -304,6 +316,9 @@ struct MutexObject {
     std::uint32_t recursion{};
     bool abandoned{};
     std::shared_ptr<SharedMutex> shared{};
+    // 具名 mutex 的私有模式：共用物件已建立（供其他程序依名稱找到）但擁有權仍用上面的本地欄位；其他程序要用時由
+    // WindowsServices::promote_named_mutex 發布到共用頁並移到 shared。
+    std::shared_ptr<SharedMutex> dormant{};
     std::vector<std::uint8_t> security_descriptor{};
     bool operator==(const MutexObject&) const = default;
 };
@@ -561,8 +576,8 @@ struct RuntimeState {
     std::uint32_t user_mode_exception_policy{};
     std::map<std::uint64_t,EventProviderRegistration> event_providers;
     std::uint64_t next_event_provider{1};
-    std::uint32_t trace_message_sequence{};
-    std::uint64_t winrt_oom_callback{}; // _SetWinRTOutOfMemoryExceptionCallback。
+    std::uint32_t trace_message_sequence{},trace_instance_sequence{};
+    std::array<std::uint64_t,2> winrt_oom_callbacks{}; // VC12 與通用 CRT 各自持有行程範圍的轉換常式。
     etw::TraceState traces;
     std::uint64_t processor_sample_clock{}, processor_sample_user{}, processor_sample_kernel{};
     std::uint64_t processor_user{}, processor_kernel{}, processor_idle{};
@@ -577,7 +592,7 @@ struct RuntimeState {
     std::map<std::uint64_t,CompletionPort> completion_ports;
     std::map<std::uint64_t,ProcessSnapshot> process_snapshots;
     std::map<std::u16string,std::pair<std::u16string,std::u16string>> environment, crt_environment;
-    std::map<std::u16string,std::pair<std::uint64_t,std::uint64_t>> environment_values;
+    std::map<std::u16string,std::pair<std::uint64_t,std::uint64_t>> crt_environment_slots;
     std::uint64_t environment_allocation{};
     std::vector<std::uint64_t> console_handlers;
     bool ignore_ctrl_c{};
@@ -676,8 +691,8 @@ struct RuntimeState {
     std::map<std::uint64_t,std::uint64_t> file_positions;
     std::map<std::uint64_t,FilePosition> win_file_positions;
     std::uint32_t next_descriptor{3};
-    std::uint64_t lowio_table{},bad_ioinfo{};
-    std::array<std::uint64_t,256> lowio_blocks{};
+    std::uint64_t lowio_table{},versioned_lowio_table{},bad_ioinfo{};
+    std::array<std::uint64_t,256> lowio_blocks{},versioned_lowio_blocks{};
     bool lowio_standard_dirty{true};
     std::uint32_t max_stdio{512};
     std::map<std::uint32_t,std::uint64_t> stdio_slots;
@@ -816,7 +831,6 @@ struct RuntimeState {
     // 與 entropy 相同，在 Interpreter／JIT 分支間共用原生隨機運算的結果。
     std::shared_ptr<std::map<std::pair<std::size_t,std::string>,std::vector<std::uint8_t>>> native_crypto_entropy{
         std::make_shared<std::map<std::pair<std::size_t,std::string>,std::vector<std::uint8_t>>>()};
-    std::uint32_t random_state{1};
     std::uint64_t pointer_cookie{};
     std::uint64_t next_activation_cookie{1};
     std::map<std::uint64_t,std::vector<std::pair<std::uint64_t,std::uint64_t>>> activation_stacks;
@@ -891,7 +905,6 @@ struct RuntimeState {
     std::uint64_t crt_io_next{1};
     std::map<unsigned, std::uint64_t> signals;
     RegistryState registry;
-    std::map<std::uint64_t,std::uint64_t> crt_error_buffers;
     std::uint64_t unhandled_filter{}, invalid_parameter_handler{}, math_handler{}, new_handler{};
     int new_mode{}, thread_locale{}, app_type{};
     int crt_error_mode{};

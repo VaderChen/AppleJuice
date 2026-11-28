@@ -1,3 +1,4 @@
+#include "x64arm/unicode.hpp"
 #include "system_object_identity.hpp"
 #include "unix_socket_endpoint.hpp"
 #include "x64arm/windows_services.hpp"
@@ -11,6 +12,9 @@
 #include "socket_state_access.hpp"
 #include "windows_debug_state.hpp"
 #include "monotonic_clock.hpp"
+#if defined(__APPLE__)
+#include <libproc.h>
+#endif
 #include <array>
 #include <algorithm>
 #include <atomic>
@@ -223,7 +227,18 @@ void WindowsServices::configure_handle_transfer(){
 bool WindowsServices::remote_process_available(std::uint32_t pid) const {
 #if !defined(_WIN32)
     if(!handle_transfers_)return false;struct stat info{};const auto path=endpoint(handle_transfers_->directory,pid);
-    return !::lstat(path.c_str(),&info) && S_ISSOCK(info.st_mode) && info.st_uid==::geteuid() && !(info.st_mode&077) && (!::kill(static_cast<pid_t>(pid),0) || errno==EPERM);
+    if(::lstat(path.c_str(),&info) || !S_ISSOCK(info.st_mode) || info.st_uid!=::geteuid() || (info.st_mode&077))return false;
+#if defined(__APPLE__)
+    // 宿主 PID 會重用：原程序被強制結束後端點 socket 檔仍在，同一個 PID 之後可能是不相干的程序（實例：系統的 agentstored）。
+    // 只看「檔案存在＋PID 存在」會把已死程序的共享視窗、物件當成還活著（仁王以 FindWindow 偵測重複啟動，找到前一個實例殘留的
+    // 視窗後自行結束）。端點由程序自己在啟動後建立，所以程序的啟動時間一定不晚於端點的建立時間；較晚就是 PID 被重用。
+    // 讀不到程序資訊（不存在或屬於其他使用者）同樣不是我們的程序。
+    struct proc_bsdinfo process{};
+    if(::proc_pidinfo(static_cast<int>(pid),PROC_PIDTBSDINFO,0,&process,sizeof(process))!=static_cast<int>(sizeof(process)))return false;
+    return process.pbi_uid==::geteuid() && process.pbi_start_tvsec<=static_cast<std::uint64_t>(info.st_birthtimespec.tv_sec)+1;
+#else
+    return !::kill(static_cast<pid_t>(pid),0) || errno==EPERM;
+#endif
 #else
     (void)pid;return false;
 #endif
@@ -286,6 +301,7 @@ std::uint32_t WindowsServices::export_transfer_handle_impl(std::uint64_t handle,
         }
         if(event.kind==WaitObject::Kind::Mutex){
             auto& mutex=runtime_.mutex_objects.at(event.mutex);
+            promote_named_mutex(mutex); // 私有模式的具名 mutex 要傳給其他程序：先發布到共用頁。
             if(!mutex.shared){const auto text=std::string("transfer-mutex-")+std::to_string(host_process_id())+"-"+std::to_string(event.mutex)+"-"+std::to_string(runtime_.allocate_wait_handle());const auto opened=open_shared_mutex(mapping_session(),std::u16string(text.begin(),text.end()),true,mutex.owner,mutex.recursion,[&]{return mutex.security_descriptor;});if(opened.error)return opened.error;mutex.shared=opened.mutex;}
             item.type=5;item.access=event.access;item.descriptor=mutex.shared->descriptor();item.lifetime=mutex.shared;return 0;
         }
@@ -391,6 +407,22 @@ bool WindowsServices::handle_transfer_requested() const noexcept {
 #else
     return false;
 #endif
+}
+// 私有模式的具名 mutex 發布到共用頁：本地擁有者與遞迴次數在命名空間鎖下寫入（acquire_locked 取得 ownership lease），之後擁有權
+// 一律以共用物件為準。只在協調者（完整排程或服務邊界）呼叫；本地等待者之後依共用路徑解析。
+void WindowsServices::promote_named_mutex(MutexObject& mutex){
+    if(!mutex.dormant)return;
+    if(std::getenv("X64ARM_TRACE_NAMED_MUTEX"))std::fprintf(stderr,"[named_mutex] promote name=%s owner=%llu recursion=%u requested=%d\n",utf16_to_utf8(mutex.name).c_str(),
+        static_cast<unsigned long long>(mutex.owner),mutex.recursion,mutex.dormant->promote_requested()?1:0);
+    {
+        SharedEventLock lock(mutex.dormant->lock_descriptor());
+        for(std::uint32_t n=0;mutex.owner && n<mutex.recursion;++n)(void)mutex.dormant->acquire_locked(mutex.owner);
+    }
+    mutex.shared=std::move(mutex.dormant);mutex.dormant.reset();mutex.owner=0;mutex.recursion=0;
+    mutex.shared->end_private();
+}
+void WindowsServices::poll_named_mutex_promotions(){
+    for(auto& [identity,mutex]:runtime_.mutex_objects){(void)identity;if(mutex.dormant && mutex.dormant->promote_requested())promote_named_mutex(mutex);}
 }
 void WindowsServices::poll_handle_transfers(GuestMemory& memory,bool force){
 #if !defined(_WIN32)

@@ -181,8 +181,14 @@ void VoiceGraph::set_sends(Voice voice,std::span<const Send> sends){
 }
 void VoiceGraph::submit(Voice voice,Packet packet){
     std::lock_guard lock(impl_->mutex);auto& n=impl_->node(voice);require(n.state.kind==Kind::Source);
-    const unsigned stride=n.state.format.channels*n.state.format.bits/8;require(!packet.pcm.empty() && packet.pcm.size()%stride==0 && packet.pcm.size()<=0x80000000ULL);
-    const auto frames=packet.pcm.size()/stride;
+    const unsigned stride=n.state.format.channels*n.state.format.bits/8;const auto bytes=packet.decode?packet.decoded_bytes:packet.pcm.size();
+    require(!packet.pcm.empty() && bytes && bytes%stride==0 && bytes<=0x80000000ULL);
+    if(packet.decode){
+        require(packet.block_input && packet.block_output && packet.block_output%stride==0 && bytes%packet.block_output==0 &&
+                (packet.pcm.size()+packet.block_input-1)/packet.block_input==bytes/packet.block_output);
+        packet.raw=std::move(packet.pcm);packet.pcm.assign(bytes,0);packet.ready.assign(bytes/packet.block_output,false);
+    }
+    const auto frames=bytes/stride;
     if(!packet.play_length){require(!packet.play_begin);packet.play_length=static_cast<unsigned>(frames);}
     const auto infinite=packet.legacy_loop_count?UINT32_MAX:255U;
     const auto max_finite=packet.legacy_loop_count?0x100000U:254U;
@@ -265,23 +271,53 @@ std::size_t VoiceGraph::render_frames(std::span<float> output,unsigned rate,bool
     require(output_channels && (output_channels==2 || (impl_->master && output_channels==impl_->nodes.at(impl_->master)->state.format.channels)) && output.size()%output_channels==0);
     if(!impl_->started || impl_->faulted || !impl_->master)return output.size()/output_channels;
     auto& master=*impl_->nodes.at(impl_->master);
+    // 每次呼叫先整理一次（圖在持鎖期間不變）：各節點實際用到的聲道數（格式與效果輸出的最大值）、送出邊的目的節點指標，
+    // 以及不接收任何送入的音源（lazy：輪到它且有輸出時才清零）。原本每個取樣框都把所有節點的 64 聲道暫存整個清零，
+    // 每條送出邊再做一次 std::map 查找——仁王約 60 個語音、每個量子 480 個取樣框，混音約 1.2 ms。
+    struct Plan {unsigned width;bool lazy;std::size_t first;};
+    static thread_local std::vector<Plan> plan;static thread_local std::vector<Impl::Node*> destinations;static thread_local std::vector<const Impl::Node*> targets;
+    plan.clear();destinations.clear();targets.clear();
+    for(const auto& [id,n]:impl_->order){
+        (void)id;unsigned width=n->state.format.channels;
+        for(const auto& slot:n->effects){if(slot.guest)width=std::max<unsigned>(width,slot.guest->output_channels);else if(slot.frame)width=std::max<unsigned>(width,slot.frame->output_channels());}
+        plan.push_back({std::min(std::max(width,1U),maximum_channels),false,destinations.size()});
+        for(const auto& e:n->sends){auto* destination=impl_->nodes.at(e.destination).get();destinations.push_back(destination);targets.push_back(destination);}
+    }
+    std::sort(targets.begin(),targets.end());
+    for(std::size_t index=0;index<impl_->order.size();++index){const auto* n=impl_->order[index].second;
+        plan[index].lazy=n->state.kind==Kind::Source && !std::binary_search(targets.begin(),targets.end(),n);}
     for(std::size_t frame=0;frame+output_channels<=output.size() && !impl_->faulted;frame+=output_channels){
         for(auto& [id,n]:impl_->order)if(n->state.kind==Kind::Source && n->state.playing){
             if(n->advance_pending>0)n->advance_pending=impl_->advance(id,*n,n->advance_pending,pause);
             if(pause && impl_->event_count)return frame/output_channels;
             if(n->count){auto& b=*n->packets[n->queue[n->head]];if(!b.started){b.started=true;impl_->event(EventKind::BufferStart,id,b.packet.context);if(pause)return frame/output_channels;}}
         }
-        for(auto& [id,n]:impl_->order)n->frame.fill(0);
-        for(auto& [id,n]:impl_->order){const auto channels=n->state.format.channels;
+        for(std::size_t index=0;index<impl_->order.size();++index)if(!plan[index].lazy)std::fill_n(impl_->order[index].second->frame.begin(),plan[index].width,0.F);
+        for(std::size_t index=0;index<impl_->order.size();++index){auto& [id,n]=impl_->order[index];const auto channels=n->state.format.channels;
             if(n->state.kind==Kind::Source){
                 if(!n->state.playing && !n->tails)continue;
+                if(plan[index].lazy)std::fill_n(n->frame.begin(),plan[index].width,0.F);
                 if(n->state.playing && n->count){
-                    auto& b=*n->packets[n->queue[n->head]];const auto& p=b.packet;
+                    auto& b=*n->packets[n->queue[n->head]];
+                    const auto& p=b.packet;
                     if(!b.started){b.started=true;impl_->event(EventKind::BufferStart,id,p.context);}
                     const auto at=static_cast<std::size_t>(b.cursor);const auto end=p.play_begin+p.play_length;
                     auto next=std::min(at+1,static_cast<std::size_t>(end-1));
                     if(b.loops && !b.exit_loop && next>=p.loop_begin+p.loop_length)next=p.loop_begin;
                     const auto fraction=static_cast<float>(b.cursor-static_cast<double>(at));
+                    if(!p.ready.empty()){
+                        // 逐區塊解碼：只解目前與下一個取樣框所在的區塊。
+                        const std::size_t stride=std::size_t{channels}*n->state.format.bits/8;
+                        for(const auto position:{at,next}){
+                            const auto block=position*stride/p.block_output;if(block>=p.ready.size() || p.ready[block])continue;
+                            auto& packet=b.packet;const auto offset=block*packet.block_input;
+                            try{
+                                const auto decoded=packet.decode(std::span<const std::uint8_t>(packet.raw).subspan(offset,std::min(packet.block_input,packet.raw.size()-offset)));
+                                if(decoded.size()==packet.block_output)std::copy(decoded.begin(),decoded.end(),packet.pcm.begin()+static_cast<std::ptrdiff_t>(block*packet.block_output));
+                            }catch(...){}
+                            packet.ready[block]=true;
+                        }
+                    }
                     for(unsigned c=0;c<channels;++c){const auto first=sample(p.pcm,at,c,n->state.format),last=sample(p.pcm,next,c,n->state.format);n->frame[c]=first+(last-first)*fraction;}
                     n->advance_pending=impl_->advance(id,*n,static_cast<double>(n->state.format.rate)*n->state.ratio/rate,pause);
                 }
@@ -296,7 +332,8 @@ std::size_t VoiceGraph::render_frames(std::span<float> output,unsigned rate,bool
                     const auto left=pair*2,other=left+1<outputs?left+1:left;float right=n->frame[other];slot.pairs[pair]->process(n->frame[left],right);if(other!=left)n->frame[other]=right;}
             }
             for(unsigned c=0;c<outputs;++c)n->frame[c]*=n->state.channel_volumes[c];
-            for(auto& e:n->sends){auto& destination=*impl_->nodes.at(e.destination);
+            std::size_t edge=plan[index].first;
+            for(auto& e:n->sends){auto& destination=*destinations[edge++];
                 for(unsigned d=0;d<destination.state.format.channels;++d){float sum=0;for(unsigned c=0;c<outputs;++c)sum+=n->frame[c]*e.matrix[d*outputs+c];if(e.use_filter)sum=e.filter.process(sum,d);destination.frame[d]+=sum;}
             }
         }

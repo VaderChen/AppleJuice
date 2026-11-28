@@ -6,6 +6,7 @@
 #include "window_class_name.hpp"
 #include "shared_window_order.hpp"
 #include "x64arm/windows_services.hpp"
+#include "windows_display_scale.h"
 #include "x64arm/windows_icon.hpp"
 #include "windows_slist.hpp"
 #include "resource_directory.hpp"
@@ -489,8 +490,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
         else result=slist::pop(memory,header,x86_);
     }
     else if(symbol=="MulDiv"){
-        const auto a=static_cast<std::int64_t>(s32(arg(0))),b=static_cast<std::int64_t>(s32(arg(1))),c=static_cast<std::int64_t>(s32(arg(2)));result=UINT64_MAX;
-        if(c){const auto product=a*b;const auto negative=(product<0)!=(c<0);const auto magnitude=(product<0?-product:product)+(c<0?-c:c)/2;const auto value=magnitude/(c<0?-c:c)*(negative?-1:1);if(value>=INT32_MIN && value<=INT32_MAX)result=static_cast<std::uint32_t>(value);}
+        result=windows_mul_div(s32(arg(0)),s32(arg(1)),s32(arg(2)));
     } else if(symbol.starts_with("FindResource")){
         const bool extended=symbol.starts_with("FindResourceEx");
         const auto type=resource_key(memory,arg(extended?1:2),wide);
@@ -697,6 +697,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
         const auto thread=d(0)?thread_from_identifier(d(0)):threads_.current;
         if(const auto selected=thread?selected_keyboard_layout(thread):0)result=selected;
         else {result=0x04090409;if(native_gui_)for(const auto& method:native_input_methods())if(method.current){result=method.layout;break;}}
+        // 診斷（預設關閉）：X64ARM_KEYBOARD_LAYOUT_PROBE=<十六進位 HKL> 固定回報指定配置，用來判斷程式的文字輸入是否依鍵盤配置分支。
+        if(static const char* const probe=std::getenv("X64ARM_KEYBOARD_LAYOUT_PROBE");probe && *probe)result=std::strtoull(probe,nullptr,16);
     }
     else if(symbol=="GetKeyboardLayoutNameA" || symbol=="GetKeyboardLayoutNameW"){
         if(!arg(0))fail(87);

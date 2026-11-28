@@ -38,6 +38,12 @@ struct GraphicsResourceDesc {
 struct GraphicsHeap:GraphicsObject {std::uint64_t size{};bool zeroed{true};};
 // 資源在 heap 內需要的大小與對齊（0 表示後端無法提供）。
 struct GraphicsResourceAllocation {std::uint64_t size{},alignment{};};
+// 保留（分塊）資源的對映操作：以 64 KiB 磚為單位。緩衝以 origin[0]／size[0] 表示磚序號範圍；貼圖為 mip level、陣列層與磚座標區域，
+// level 等於 GraphicsTiling::first_tail_level 時是 mip 尾段，origin[0] 為尾段內的磚序號、其餘座標 0、高深 1。
+// map 為真時區域內的磚依 X、Y、Z 順序依序對映到 heap 從 heap_tile 起的連續磚；為假時解除對映（之後讀到 0、寫入被丟棄）。
+struct GraphicsTileMapping {std::uint32_t level{},slice{};std::array<std::uint32_t,3> origin{},size{1,1,1};std::uint64_t heap_tile{};bool map{};};
+// 分塊資源的磚形狀（緩衝為 65536×1×1 位元組）與 mip 尾段：first_tail_level 起的 mip 合併成每層 tail_bytes 的尾段。
+struct GraphicsTiling {std::array<std::uint32_t,3> shape{};std::uint32_t first_tail_level{};std::uint64_t tail_bytes{};};
 struct GraphicsResource:GraphicsObject {
     GraphicsResourceDesc desc;
     std::uint64_t stream_cursor{},stream_vertices{};
@@ -54,7 +60,8 @@ struct GraphicsPipelineStatistics {std::uint64_t ia_vertices{},ia_primitives{},v
 // count：描述元表宣告的描述元數（~0U 為無界；0 表示非描述元表）。
 // source：D3D12 離散資源的非零 space／高編號暫存器改用未占用 slot，這裡保存原始暫存器（UINT32_MAX 表示未重新對應）。
 // dimension：著色器宣告的貼圖維度（數值同 D3D_SRV_DIMENSION，0 表示未知）。
-struct GraphicsBinding {std::uint32_t type{},slot{},native_slot{},counter_slot{UINT32_MAX},space{},count{},source{UINT32_MAX},dimension{};};
+// typed_array：種類 6／7 的描述元陣列元素是型別化緩衝（texture_buffer）；表項每筆 16 位元組（資源 ID、殘餘元素位移、元素數），見 rewrite_typed_buffer_arrays。
+struct GraphicsBinding {std::uint32_t type{},slot{},native_slot{},counter_slot{UINT32_MAX},space{},count{},source{UINT32_MAX},dimension{},typed_array{};};
 struct GraphicsInput {std::string semantic;std::uint32_t index{},attribute{},component{};}; // component：0 浮點、1 無號、2 有號。
 struct GraphicsLegacyShader {std::string source,entry;std::vector<GraphicsBinding> bindings;std::vector<GraphicsInput> inputs;};
 GraphicsLegacyShader graphics_legacy_shader(std::uint32_t stage,std::span<const std::uint8_t> bytes,std::uint32_t shadow_samplers=0);
@@ -64,7 +71,9 @@ struct GraphicsShaderSemantic {std::string semantic;std::uint32_t index{},locati
 struct GraphicsModernShader {std::string source,entry;std::vector<GraphicsBinding> bindings;std::vector<GraphicsInput> inputs;std::vector<GraphicsShaderSemantic> signature_inputs,signature_outputs;std::array<std::uint32_t,3> threads{1,1,1};std::uint32_t buffer_sizes_slot{UINT32_MAX};std::uint32_t capture_output_slot{UINT32_MAX};
     // 細分階段的內部緩衝槽位（依 GraphicsTessellationSlot 索引；UINT32_MAX 表示未使用），及 HS 的細分設定（GraphicsTessellationInfo 索引）。
     std::array<std::uint32_t,7> tess_slots{UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX};
-    std::array<std::uint32_t,6> tess_info{};};
+    std::array<std::uint32_t,6> tess_info{};
+    // mesh（階段 7）／amplification（階段 8；6 是串流輸出簽章物件）：{最大頂點數, 最大 primitive 數, 拓撲（1 線、2 三角形）, payload 位元組}。
+    std::array<std::uint32_t,4> mesh_info{};};
 enum GraphicsTessellationSlot:std::uint32_t {graphics_tess_params,graphics_tess_input,graphics_tess_output,graphics_tess_patch_output,graphics_tess_factor,graphics_tess_patch_input,graphics_tess_index};
 // domain：0 三角形、1 四邊形、2 等值線；spacing：0 integer、1 fractional_odd、2 fractional_even；winding：0 順時針、1 逆時針。
 enum GraphicsTessellationInfo:std::uint32_t {graphics_tess_domain,graphics_tess_spacing,graphics_tess_winding,graphics_tess_output_points,graphics_tess_point_mode,graphics_tess_input_points};
@@ -95,6 +104,8 @@ struct GraphicsShader:GraphicsObject {
     std::vector<GraphicsBinding> bindings;
     std::vector<GraphicsInput> inputs;
     std::array<std::uint32_t,3> threads{1,1,1};
+    // mesh／amplification：同 GraphicsModernShader::mesh_info（最大頂點、最大 primitive、拓撲、payload 位元組）。
+    std::array<std::uint32_t,4> mesh_info{};
 };
 struct GraphicsSampler:GraphicsObject {};
 struct GraphicsTimestamp {std::uint64_t ticks{},frequency{1000000000};bool disjoint{};};
@@ -149,7 +160,9 @@ struct GraphicsDraw {
     std::array<std::shared_ptr<GraphicsResource>,4> stream_targets;
     std::shared_ptr<GraphicsStreamStatistics> stream_statistics;
     std::shared_ptr<GraphicsPipelineStatistics> pipeline_statistics;
-    std::array<GraphicsStage,6> stages; // VS、PS、GS、HS、DS、CS。
+    std::array<GraphicsStage,6> stages; // VS、PS、GS、HS、DS、CS；mesh 繪製時 stages[0] 為 MS、stages[5] 為 AS（可省略）。
+    // D3D12 DispatchMesh：mesh_groups 是群組數（有 AS 時為 object 群組，否則為 mesh 群組）。
+    bool mesh{};std::array<std::uint32_t,3> mesh_groups{};
     std::vector<GraphicsElement> layout;
     std::array<GraphicsVertexBuffer,32> vertices;
     std::shared_ptr<GraphicsResource> indices;
@@ -212,6 +225,13 @@ public:
     virtual std::shared_ptr<GraphicsHeap> graphics_heap(std::uint64_t,bool){return nullptr;}
     virtual std::shared_ptr<GraphicsResource> graphics_resource_placed(const GraphicsResourceDesc&,const std::shared_ptr<GraphicsHeap>&,std::uint64_t){return nullptr;}
     virtual GraphicsResourceAllocation graphics_resource_allocation(const GraphicsResourceDesc&){return {};}
+    // D3D12 保留（分塊）資源：建立時只有虛擬範圍，磚由 graphics_update_tile_mappings 對映到 graphics_heap 的記憶體。
+    // 緩衝長度另以 64 位元傳入（desc.width 只有 32 位元）。後端不支援時 graphics_tiled_supported 為假、建立回傳空值。
+    // graphics_update_tile_mappings 與其他命令依提交順序生效；heap 為空值時只能解除對映。
+    virtual bool graphics_tiled_supported(){return false;}
+    virtual std::shared_ptr<GraphicsResource> graphics_resource_reserved(const GraphicsResourceDesc&,std::uint64_t){return nullptr;}
+    virtual GraphicsTiling graphics_resource_tiling(const std::shared_ptr<GraphicsResource>&){return {};}
+    virtual void graphics_update_tile_mappings(const std::shared_ptr<GraphicsResource>&,const std::shared_ptr<GraphicsHeap>&,std::vector<GraphicsTileMapping>){throw std::runtime_error("後端缺少分塊資源");}
     // 在途命令緩衝上限：每幀多次提交、由應用程式以 fence 控制幀數的 API（D3D12）可提高，CPU 不必每幾次提交就等 GPU。
     // 預設後端不限制；明確設定的環境變數優先。
     virtual void graphics_submission_depth(std::uint32_t){}

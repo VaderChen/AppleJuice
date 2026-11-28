@@ -634,12 +634,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& stat
                     if(clsid==clsid_async_reader)graph.stream_source=filter;
                 }
                 bind_video(graph);apply_volume(graph);
-                if(std::getenv("X64ARM_TRACE_DSHOW"))std::fprintf(stderr,"[dshow] RenderFile path=%s video=%ux%u duration=%llu\n",utf16_to_utf8(path).c_str(),graph.video_width,graph.video_height,
+                if(directshow_trace_level()>=1)std::fprintf(stderr,"[dshow] RenderFile path=%s video=%ux%u duration=%llu\n",utf16_to_utf8(path).c_str(),graph.video_width,graph.video_height,
                     static_cast<unsigned long long>(graph.duration));
                 co_return s_ok;
             }
             if(!track || track->pcm.empty() || !track->format.align || !track->format.rate){
-                if(std::getenv("X64ARM_TRACE_DSHOW"))std::fprintf(stderr,"[dshow] RenderFile path=%s visual=%d 沒有可播放的音訊\n",utf16_to_utf8(path).c_str(),visual?1:0);
+                if(directshow_trace_level()>=1)std::fprintf(stderr,"[dshow] RenderFile path=%s visual=%d 沒有可播放的音訊\n",utf16_to_utf8(path).c_str(),visual?1:0);
                 co_return visual?vfw_e_cannot_render:vfw_e_unsupported_stream;}
             if(!audio::output_available())co_return vfw_e_cannot_render;
             auto buffer=std::make_shared<audio::Buffer>();
@@ -662,7 +662,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& stat
                 if(clsid==clsid_async_reader)graph.stream_source=filter;
             }
             apply_volume(graph);
-            if(std::getenv("X64ARM_TRACE_DSHOW"))std::fprintf(stderr,"[dshow] RenderFile path=%s visual=%d frames=%llu rate=%u\n",utf16_to_utf8(path).c_str(),visual?1:0,
+            if(directshow_trace_level()>=1)std::fprintf(stderr,"[dshow] RenderFile path=%s visual=%d frames=%llu rate=%u\n",utf16_to_utf8(path).c_str(),visual?1:0,
                 static_cast<unsigned long long>(graph.frames),graph.rate);
             co_return visual?vfw_s_video_not_rendered:s_ok;
         };

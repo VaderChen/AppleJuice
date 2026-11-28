@@ -1,4 +1,5 @@
 #pragma once
+#include "pixel_ops.hpp"
 #include "texture_image.hpp"
 #include "texture_transform.hpp"
 extern "C" {
@@ -79,7 +80,7 @@ inline Decoded decode(std::span<const std::uint8_t> bytes){
     Cf context(CGBitmapContextCreate(pixels.data(),width,height,8,width*4,colors.value,static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast)|kCGBitmapByteOrder32Big));
     if(!context.value)throw Error(0x80004005U,"無法建立影像解碼表面");
     CGContextDrawImage(context.value,CGRectMake(0,0,static_cast<CGFloat>(width),static_cast<CGFloat>(height)),image.value);
-    for(std::size_t i=0;i<pixels.size();i+=4){const auto alpha=pixels[i+3];if(alpha && alpha!=255)for(unsigned c=0;c<3;++c)pixels[i+c]=static_cast<std::uint8_t>(std::min(255U,(unsigned(pixels[i+c])*255U+alpha/2U)/alpha));}
+    for(std::size_t i=0;i<pixels.size();i+=4){const auto alpha=pixels[i+3];if(alpha && alpha!=255)for(unsigned c=0;c<3;++c)pixels[i+c]=pixel_ops::unpremultiply_channel(pixels[i+c],alpha);}
     return out;
 #else
     throw Error(0x88982f50U,"此平台未提供影像解碼器");

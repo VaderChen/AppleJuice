@@ -1,4 +1,5 @@
 #pragma once
+#include "pixel_ops.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -19,15 +20,9 @@ inline bool indexed(std::uint32_t format){return (format&0x10000U)!=0;}
 inline bool alpha(std::uint32_t format){return (format&0x40000U)!=0;}
 // 每列位元組數對齊 4。
 inline std::int64_t stride(std::uint32_t format,std::uint32_t width){return (static_cast<std::int64_t>(width)*bits(format)+31)/32*4;}
-inline std::uint32_t premultiply(std::uint32_t argb){
-    const auto a=argb>>24;if(a==255)return argb;
-    const auto scale=[&](unsigned shift){return ((((argb>>shift)&255U)*a+127U)/255U)<<shift;};
-    return (a<<24)|scale(16)|scale(8)|scale(0);
-}
+inline std::uint32_t premultiply(std::uint32_t argb){return pixel_ops::premultiply_argb(argb);}
 inline std::uint32_t unpremultiply(std::uint32_t pargb){
-    const auto a=pargb>>24;if(a==255 || !a)return a?pargb:0;
-    const auto scale=[&](unsigned shift){return std::min(255U,(((pargb>>shift)&255U)*255U+a/2U)/a)<<shift;};
-    return (a<<24)|scale(16)|scale(8)|scale(0);
+    return pixel_ops::unpremultiply_argb(pargb);
 }
 // 48／64 位元格式依 GDI+ 慣例為線性 gamma、每通道 0～8192；與 8 位元 sRGB 之間以 gamma 2.2 轉換（alpha 為線性）。
 inline std::uint16_t wide_channel(std::uint32_t v,bool linear){return static_cast<std::uint16_t>(std::lround((linear?static_cast<double>(v)/255:std::pow(static_cast<double>(v)/255,2.2))*8192));}

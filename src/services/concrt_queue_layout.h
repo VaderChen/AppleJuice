@@ -4,6 +4,7 @@
  * vtable：_Move_item、_Copy_item、_Assign_and_destroy_item、解構、_Allocate_page、_Deallocate_page。 */
 #ifndef X64ARM_CONCRT_QUEUE_LAYOUT_H
 #define X64ARM_CONCRT_QUEUE_LAYOUT_H
+#define CONCRT_IDENTITY_RTTI_BYTES 384
 #define CONCRT_QUEUE_VTABLE 0
 #define CONCRT_QUEUE_REP 1
 #define CONCRT_QUEUE_ITEMS_PER_PAGE 2
@@ -25,7 +26,11 @@
 #define CONCRT_QUEUE_HOST_PURECALL 4 /* crt!_purecall */
 #define CONCRT_QUEUE_HOST_LENGTH_ERROR 5 /* msvcp140!std::_Xlength_error(const char*) */
 #define CONCRT_QUEUE_HOST_XBAD_ALLOC 6   /* msvcp140!std::_Xbad_alloc() */
-#define CONCRT_QUEUE_HOST_COUNT 7
+#define CONCRT_QUEUE_HOST_MALLOC 7      /* crt!malloc(size) */
+#define CONCRT_QUEUE_HOST_RAW_FREE 8    /* crt!free(pointer) */
+#define CONCRT_QUEUE_HOST_PROCESSORS 9  /* CurrentScheduler::GetNumberOfVirtualProcessors() */
+#define CONCRT_QUEUE_HOST_CAPTURE_STACK 10 /* ntdll!RtlCaptureStackBackTrace */
+#define CONCRT_QUEUE_HOST_COUNT 11
 /* _Concurrent_vector_base_v4（VC14 concurrent_vector.h，TBB 2.x 衍生）：配置函式指標、內嵌 _My_storage[3]、
  * _My_first_block、_My_early_size、_My_segment；欄位依序佔指標槽 0、1～3、4、5、6。
  * 衍生類別直接讀分段表（分段 k 起於 (1<<k)&~1、長度 1<<k，分段 0 長度 2）。 */

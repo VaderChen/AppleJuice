@@ -29,6 +29,15 @@ static void* search(const void* key, const void* base, unsigned* count, Size wid
 }
 
 #define ENTRY __declspec(dllexport)
+__declspec(dllimport) void __cdecl free(void*);
+
+/* _malloca 在資料前保留兩個指標寬度，第一個 DWORD 指定配置來源。 */
+ENTRY void __cdecl frameFreea(void* data) {
+    if (!data) return;
+    unsigned char* block = (unsigned char*)data - 2 * sizeof(void*);
+    if (*(const unsigned*)block == 0xdddd) free(block);
+}
+
 ENTRY void* __cdecl _lfind(const void* key, const void* base, unsigned* count, unsigned width, Compare cmp) {
     return search(key, base, count, width, cmp, 0, 0, 0);
 }
@@ -41,3 +50,54 @@ ENTRY void* __cdecl _lfind_s(const void* key, const void* base, unsigned* count,
 ENTRY void* __cdecl _lsearch_s(const void* key, void* base, unsigned* count, Size width, CompareWithContext cmp, void* context) {
     return search(key, base, count, width, 0, cmp, context, 1);
 }
+
+#ifdef __i386__
+/* 舊 CRT 的空類別沒有成員解構副作用。陣列指標前有一個元素計數槽。 */
+ENTRY __attribute__((thiscall)) void* trivialScalarDelete(void* object,unsigned flags) {
+    if (flags & 1) free(object);
+    return object;
+}
+ENTRY __attribute__((thiscall)) void* trivialVectorDelete(void* object,unsigned flags) {
+    void* storage = flags & 2 ? (Size*)object - 1 : object;
+    return trivialScalarDelete(storage,flags);
+}
+/* Win32 編譯器以 EAX 傳入處理常式。將原返回位址的槽改作 SavedEBP，
+   傳回後 ESP 指向 registration，EAX 保留繼續執行位址，旗標維持原值。 */
+ENTRY __attribute__((naked)) void frameEhProlog(void) {
+    __asm__("pushl $-1\n\t"
+            "pushl %eax\n\t"
+            "pushl %fs:0\n\t"
+            "movl 12(%esp),%eax\n\t"
+            "movl %esp,%fs:0\n\t"
+            "movl %ebp,12(%esp)\n\t"
+            "leal 12(%esp),%ebp\n\t"
+            "pushl %eax\n\t"
+            "ret");
+}
+#endif
+
+#include "guest_crt_frame_info.inc"
+#include "guest_crt_fpieee.inc"
+#include "guest_crt_catch_object.inc"
+#include "guest_crt_exception_filter.inc"
+#include "guest_crt_seh_unwind.inc"
+
+#ifdef __i386__
+/* Win32 編譯器在呼叫前比較預期與實際 ESP。成功路徑保留全部旗標，
+   失敗路徑建立可由偵錯器觀察的框架，續行後還原保存的暫存器。 */
+ENTRY __attribute__((naked)) void frameCheckEsp(void) {
+    __asm__("jz 1f\n\tpushl %ebp\n\tmovl %esp,%ebp\n\tsubl $0,%esp\n\t"
+            "pushl %eax\n\tpushl %edx\n\tpushl %ebx\n\tpushl %esi\n\tpushl %edi\n\t"
+            "int3\n\tpopl %edi\n\tpopl %esi\n\tpopl %ebx\n\tpopl %edx\n\tpopl %eax\n\t"
+            "leave\n1: ret");
+}
+#endif
+ENTRY __attribute__((naked)) void frameGsFastFail(void) {
+    __asm__(
+#ifdef _WIN64
+        "movq %rcx,8(%rsp)\n\t"
+#endif
+        "movl $2,%ecx\n\tint $0x29");
+}
+/* 每版 CRT 具有自己的靜態失敗報告。初值使連結器把空間放在已映射的可寫資料節。 */
+ENTRY __attribute__((aligned(16))) unsigned char frameGsReports[6][1536]={{1}};

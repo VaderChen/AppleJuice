@@ -1,0 +1,13 @@
+// 模組、游標編號與匯出的分詞 ABI。同一 DLL 的別名由轉送表回到原模組。
+CRT_TOKEN_PROVIDER("ucrtbase.dll",0,Iso)
+CRT_TOKEN_PROVIDER("msvcrt.dll",1,Secure)
+CRT_TOKEN_PROVIDER("msvcrtd.dll",2,Legacy)
+CRT_TOKEN_PROVIDER("crtdll.dll",3,Legacy)
+CRT_TOKEN_PROVIDER("msvcr70.dll",4,Legacy)
+CRT_TOKEN_PROVIDER("msvcr71.dll",5,Legacy)
+CRT_TOKEN_PROVIDER("msvcr80.dll",6,Secure)
+CRT_TOKEN_PROVIDER("msvcr90.dll",7,Secure)
+CRT_TOKEN_PROVIDER("msvcr100.dll",8,Secure)
+CRT_TOKEN_PROVIDER("msvcr110.dll",9,Secure)
+CRT_TOKEN_PROVIDER("msvcr120.dll",10,Secure)
+CRT_TOKEN_PROVIDER("ntdll.dll",11,Native)

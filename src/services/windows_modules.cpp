@@ -1,4 +1,18 @@
+#include "crt_file_modes.hpp"
+#include "crt_lowio_exports.hpp"
+#include "crt_ctype_tables.hpp"
+#include "msvcp_numeric_lifetime.hpp"
+#include "msvcp_launch.hpp"
+#include "msvcp_money_ids.hpp"
+#include "msvcp_messages.hpp"
+#include "msvcp_iostream_construction.hpp"
+#include "msvcp_fstream_lifetime.hpp"
+#include "msvcp_numpunct_lifetime.hpp"
 #include "msvcp_locale_ids.hpp"
+#include "msvcp_fstream_access.hpp"
+#include "msvcp_classic_locale.hpp"
+#include "msvcp_streambuf_vtables.hpp"
+#include "msvcp_standard_outputs.hpp"
 #include "ansi_codepage.hpp"
 #include "x64arm/resource_cache.hpp"
 #include "x64arm/startup_profile.hpp"
@@ -8,15 +22,25 @@
 #include "x64arm/smap.hpp"
 #endif
 #include "crt_library.hpp"
+#include "crt_search_guest.hpp"
+#include "crt_locale_exports.hpp"
+#include "crt_version_exports.hpp"
+#include "crt_exit_exports.hpp"
 #include "pe_signature.hpp"
 #include "builtin_version.hpp"
 #include "builtin_provider_families.hpp"
 #include "builtin_export_aliases.hpp"
 #include "builtin_export_forwarders.hpp"
 #include "builtin_numbered_exports.hpp"
+#include "msvcp_lockit_exports.hpp"
 #include "builtin_export_catalog.hpp"
 #include "builtin_constant_exports.hpp"
+#include "windows_locale_data.hpp"
+#include "msvcp_stringbuf_tables.hpp"
+#include "msvcp_standard_init.hpp"
+#include "msvcp_num_get_tables.hpp"
 #include "builtin_module_data.hpp"
+#include "atl_runtime_settings.hpp"
 #include "builtin_pe_images.hpp"
 #include "windows_nt_entry.hpp"
 #include "x64arm/unicode.hpp"
@@ -106,7 +130,7 @@ struct WritableExport {
     std::string_view initializer_module{},initializer_symbol{};
     bool copy_pointer_value{};
 };
-std::span<const WritableExport> builtin_writable_exports(std::string_view module){
+std::span<const WritableExport> builtin_writable_exports(std::string_view module,bool x86){
     static constexpr WritableExport legacy_crt[]{
         {"_aexit_rtn_dll","",0,"msvcrt.dll","_exit"},
         {"_basemajor_dll","",0},
@@ -115,18 +139,38 @@ std::span<const WritableExport> builtin_writable_exports(std::string_view module
         {"_osmode_dll","",1},
     };
     if(module=="crtdll.dll")return legacy_crt;
-    static const auto tables=[] {
+    const auto make_tables=[](bool win32) {
         using namespace msvcp_locale_ids;
         std::map<std::string_view,std::vector<WritableExport>> result;
+        for(const auto dll:{"msvcp70.dll","msvcp71.dll","msvcp80.dll","msvcp90.dll"}){
+            if(win32 || msvcp_position_cells::has_accessors(dll))
+                result[dll].push_back({msvcp_position_cells::position_zero.cell32,msvcp_position_cells::position_zero.cell64});
+        }
+        for(const auto& owner:crt_exit_exports::providers){
+            const auto name=crt_exit_exports::hook(owner.module,win32);
+            if(!name.empty())result[owner.module].push_back({name,name,0,owner.module,"_exit"});
+        }
         // 初始環境的指標值放在 DLL 的可寫區段，具名 IAT、EAT 與 GetProcAddress 共用位址。
         result["ucrtbase.dll"].push_back({"__dcrt_initial_narrow_environment","__dcrt_initial_narrow_environment",
                                           0,"msvcrt.dll","__initenv",true});
+        for(const auto& owner:crt_token::providers){
+            if(!crt_ctype_tables::owns(owner) || (!win32 && owner.module=="msvcrtd.dll"))continue;
+            for(const auto name:{"_pctype","_pwctype"})result[owner.module].push_back({name,name});
+        }
+        if(win32){
+            for(const auto module:crt_file_modes::legacy)result[module].push_back({"_fileinfo",""});
+            result[crt_file_modes::debug].push_back({"_fmode","",0x4000});
+            result[crt_file_modes::debug].push_back({"_commode",""});
+            result["msvcrtd.dll"].push_back({"_crtBreakAlloc","",UINT32_MAX});
+            result["msvcrtd.dll"].push_back({"_crtDbgFlag","",1});
+            result["msvcrtd.dll"].push_back({"_crtAssertBusy","",UINT32_MAX});
+        }
         for(auto family:{"msvcp90.dll","msvcp100.dll","msvcp110.dll","msvcp120.dll","msvcp140.dll"})
             result[family].push_back({"?_Raise_handler@std@@3P6AXABVexception@stdext@@@ZA",
                                       "?_Raise_handler@std@@3P6AXAEBVexception@stdext@@@ZEA"});
         const auto append=[&](std::string_view family,const auto& names){
             for(auto name:names){
-                unsigned initial=0;
+                unsigned initial=family=="msvcp110.dll"?compact_classic_id(name):0;
                 if(family=="msvcp100.dll"){
                     if(name=="?id@?$ctype@G@std@@2V0locale@2@A")initial=1;
                     if(name=="?id@?$codecvt@GDH@std@@2V0locale@2@A")initial=2;
@@ -135,20 +179,73 @@ std::span<const WritableExport> builtin_writable_exports(std::string_view module
             }
         };
         for(auto family:legacy_modules){
-            result[family].push_back({counter,counter,family=="msvcp100.dll"?2U:0U});
+            if(win32 || (family!="msvcp70.dll" && family!="msvcp71.dll"))
+                for(auto count:{msvcp_standard_init::narrow_count,msvcp_standard_outputs::wide_count})
+                    result[family].push_back({count,count,UINT32_MAX});
+            result[family].push_back({msvcp_classic::classic_cell[0],msvcp_classic::classic_cell[1]});
+            if(family=="msvcp60.dll"){
+                result[family].push_back({msvcp_classic::current_cell[0],msvcp_classic::current_cell[1]});
+                if(!win32)result[family].push_back({msvcp_ctype_lifetime::cltab[0],msvcp_ctype_lifetime::cltab[1]});
+            }
+            result[family].push_back({counter,counter,family=="msvcp110.dll"?8U:family=="msvcp100.dll"?2U:0U});
             append(family,vc6_facets);
             if(family!="msvcp60.dll")append(family,wide_facets);
         }
         for(auto family:{"msvcp120.dll","msvcp140.dll"})append(family,modern_ushort);
+        for(auto dll:{"msvcp120.dll","msvcp140.dll"}){
+            for(auto counter:{msvcp_standard_outputs::wide_count,msvcp_standard_outputs::ushort_count})
+                result[dll].push_back({counter,counter,UINT32_MAX});
+        }
+        for(auto dll:msvcp_standard_outputs::modules){
+            if(dll=="msvcp60.dll")continue;
+            for(const auto& stream:msvcp_standard_outputs::streams(dll,win32))
+                result[dll].push_back({stream.pointer32,stream.pointer64,0,dll,stream.object});
+        }
+        for(const auto& module:msvcp_lockit::modules)if(!module.managed && module.name!="msvcp_win.dll" && module.name!="msvcp120_app.dll")
+            result[module.name].push_back({msvcp_ios_words::index,msvcp_ios_words::index});
+        for(const auto& e:msvcp_filebuf::initializers())if(e.win32==win32)
+            result[e.dll].push_back({e.cell,e.cell});
         append("msvcp_win.dll",system_facets);
         append(satellite,unicode_facets);
+        for(auto family:{"msvcp60.dll","msvcp70.dll","msvcp71.dll","msvcp80.dll","msvcp90.dll"}){
+            if(!win32 && (std::string_view(family)=="msvcp70.dll" || std::string_view(family)=="msvcp71.dll"))continue;
+            const unsigned kinds=std::string_view(family)=="msvcp60.dll"?2U:3U;
+            append(family,std::span(msvcp_messages::ids).first(kinds));
+            for(unsigned kind=0;kind<kinds;++kind)append(family,msvcp_money::punct_ids[kind]);
+        }
+        for(auto dll:msvcp_standard_outputs::modules)
+            if(!msvcp_standard_outputs::streams(dll,win32).empty())
+                result[dll].push_back({msvcp_standard_outputs::sync_flag,msvcp_standard_outputs::sync_flag,1});
+        // VC11、VC12 匯出可寫的空類別物件，每個實例各有身分；App 版沿用 PE 轉送。
+        // MSVC 用 0～9 編碼樣板整數 1～10，其餘為 A～P 表示的十六進位數字加結尾 @。
+        static const auto placeholders=[] {
+            std::array<std::string,20> names;
+            constexpr std::string_view encodings[]{"0","1","2","3","4","5","6","7","8","9",
+                "L@","M@","N@","O@","P@","BA@","BB@","BC@","BD@","BE@"};
+            for(unsigned i=0;i<names.size();++i)
+                names[i]="?_"+std::to_string(i+1)+"@placeholders@std@@3V?$_Ph@$0"+std::string(encodings[i])+"@2@A";
+            return names;
+        }();
+        for(auto dll:{"msvcp110.dll","msvcp120.dll"})
+            for(const auto& name:placeholders)result[dll].push_back({name,name});
         return result;
-    }();
+    };
+    static const auto pe32=make_tables(true),pe64=make_tables(false);
+    const auto& tables=x86?pe32:pe64;
     const auto found=tables.find(detail::builtin_provider_family(module));
     if(found!=tables.end())return found->second;
     return {};
 }
-struct BuiltinLayout {std::size_t first_slot,slots,pointer_rva;};
+std::uint32_t builtin_ordinal(std::string_view symbol){
+    if(!symbol.starts_with('#'))return 0;
+    std::uint32_t ordinal=0;
+    const auto end=symbol.data()+symbol.size();
+    const auto parsed=std::from_chars(symbol.data()+1,end,ordinal);
+    if(parsed.ec!=std::errc{} || parsed.ptr!=end || !ordinal || ordinal>65535)
+        throw ModuleError(87,"內建 DLL 匯出序號不合法");
+    return ordinal;
+}
+struct BuiltinLayout {std::size_t first_slot,slots,pointer_rva;bool distinct_exports;};
 const auto& builtin_layouts(){
     static const auto bases=[] {
         const auto& catalog=detail::builtin_export_catalog();
@@ -168,115 +265,267 @@ const auto& builtin_layouts(){
         for(const auto& name:names){
             std::set<std::string> symbols;
             const auto add=[&](std::string_view family){if(const auto found=catalog.find(family);found!=catalog.end())symbols.insert(found->second.begin(),found->second.end());};
-            add(detail::builtin_provider_family(windows_api_set_host(name)));if(crt_library(name))add("crt");
+            const auto provider=detail::builtin_provider_family(windows_api_set_host(name));
+            add(provider);
+            const auto common=symbols.size();
+            if(provider!=name)add(name);
+            const bool distinct_exports=symbols.size()!=common;
+            if(crt_library(name))add("crt");
             std::size_t named=0,strings=0,ordinal_max=0;
             for(const auto& symbol:symbols){
-                if(symbol.starts_with('#')){unsigned ordinal=0;const auto parsed=std::from_chars(symbol.data()+1,symbol.data()+symbol.size(),ordinal);
-                    if(parsed.ec!=std::errc{} || parsed.ptr!=symbol.data()+symbol.size() || !ordinal || ordinal>65535)throw ModuleError(87,"內建 DLL 匯出序號不合法");
-                    ordinal_max=std::max<std::size_t>(ordinal_max,ordinal);
-                }else {++named;strings+=symbol.size()+1;}
+                if(const auto ordinal=builtin_ordinal(symbol))ordinal_max=std::max<std::size_t>(ordinal_max,ordinal);
+                else {++named;strings+=symbol.size()+1;}
+            }
+            if(const auto shared=catalog.find(provider);distinct_exports && shared!=catalog.end()){
+                // 共用函式用標準 PE 轉送保持 GetProcAddress 位址相同。預留 DLL.名稱的字串空間。
+                for(const auto& symbol:shared->second)if(!symbol.starts_with('#'))strings+=provider.size()+symbol.size()+2;
             }
             const auto constants=detail::builtin_constant_exports(name);
             for(const auto& value:constants){++named;strings+=value.name.size()+1;}
-            const auto guids=detail::builtin_guid_exports(name);
-            for(const auto& value:guids){++named;strings+=value.name.size()+1;}
+            const auto blocks=detail::builtin_readonly_blocks(name);
+            for(const auto& value:blocks){++named;strings+=value.name.size()+1;}
             // 未解析項目與共用入口可能縮小映像；使用完整名稱集合的上限，涵蓋稀疏序號留下的 EAT 空位。
-            const auto pointers=builtin_writable_exports(name);
+            const auto texts=msvcp_num_get::tables(name);
+            for(const auto& entry:texts){++named;strings+=1+std::max(entry.name.x86.size(),entry.name.x64.size());}
+            for(const auto& stream:msvcp_standard_outputs::streams(name,true)){++named;strings+=stream.object.size()+1;}
+            const auto pointers=builtin_writable_exports(name,true);
             for(const auto& pointer:pointers){++named;strings+=1+std::max(pointer.x86_name.size(),pointer.x64_name.size());}
+            const auto locale_fields=crt_locale_exports::exports(name,true);
+            for(const auto& field:locale_fields){++named;strings+=field.name.size()+1;}
+            for(const auto& field:crt_lowio_exports::exports(name,true)){++named;strings+=field.name.size()+1;}
+            const auto version_fields=crt_version_exports::exports(name,true);
+            for(const auto& field:version_fields){++named;strings+=field.name.size()+1;}
             for(const auto& forwarder:detail::builtin_forwarders(name)){
-                // 轉送會在 .edata 同時保存匯出名稱與 DLL.名稱；兩種 ABI 使用同一組容量上限。
+                // 純序號轉送只占 EAT 槽與目標字串，兩種 ABI 使用同一組容量上限。
                 for(const auto& symbol:forwarder.symbols){
-                    ++named;
-                    strings+=symbol.name.size()+symbol.destination().size()+forwarder.target.size()+3;
+                    if(const auto ordinal=builtin_ordinal(symbol.name))ordinal_max=std::max<std::size_t>(ordinal_max,ordinal);
+                    else {++named;strings+=symbol.name.size()+1;}
+                    strings+=symbol.destination().size()+forwarder.target.size()+2;
                 }
             }
-            const auto functions=ordinal_max+named;
-            const auto code=align((constants.empty() && guids.empty()?4096:8192)+40+functions*4+named*6+name.size()+1+strings);
+            if(msvcp_launch::owner(name)){++named;strings+=msvcp_launch::table.size()+1;}
+            const auto facet_tables=msvcp_facet_tables::own_tables(name);
+            for(auto symbol:facet_tables){++named;strings+=symbol.size()+1;}
+            const auto stream_tables=msvcp_streambuf::own_table_symbols(name);
+            for(const auto symbol:stream_tables){++named;strings+=symbol.size()+1;}
+            if(name=="msvcp80.dll")for(const auto symbol:msvcp_streambuf::table_symbols){
+                ++named;strings+=2*symbol.size()+sizeof("msvcp90.dll.");
+            }
+            if(const auto target=msvcp_iostream::forwarded_provider(name);!target.empty())
+                for(const auto& member:msvcp_iostream::bound_members())if(member.type->dll==target){++named;strings+=member.name.size()*2+target.size()+3;}
+            for(const auto& symbol:msvcp_iostream::tables(name)){++named;strings+=symbol.size()+1;}
+            for(const auto& symbol:msvcp_fstream::tables(name)){++named;strings+=symbol.size()+1;}
+            for(const auto symbol:msvcp_filebuf::tables(name)){++named;strings+=symbol.size()+1;}
+            for(const auto& symbol:msvcp_stringbuf::own_tables(name)){++named;strings+=symbol.size()+1;}
+            const auto functions=std::max(ordinal_max,detail::builtin_data_or_forwarder_ordinals(name).size())+named;
+            const auto code=align((constants.empty() && blocks.empty() && texts.empty() && stream_tables.empty() && facet_tables.empty()?4096:4096+msvcp_iostream::readonly_size(name))+40+functions*4+named*6+name.size()+1+strings);
             const auto code_end=align(code+symbols.size()*32U);
-            const auto resource=code_end+(name=="ntdll.dll" || !pointers.empty()?4096:0)+detail::builtin_module_data_capacity(name);
+            const bool writable=!pointers.empty() || !locale_fields.empty() || !version_fields.empty() ||
+                crt_exit_exports::provider(name) || atl::has_registration_state(name);
+            const auto resource=code_end+(name=="ntdll.dll" || writable?4096:0)+detail::builtin_module_data_capacity(name);
             const auto bytes=align(resource+builtin_version_resource(name,static_cast<std::uint32_t>(resource)).size());
             const auto span=std::max<std::size_t>(1,(bytes+windows_address_layout::module_stride-1)/windows_address_layout::module_stride);
             // 每個 PE 映像必須完整落在同一個連續配置區。
             if(next<windows_address_layout::primary_module_slots && span>windows_address_layout::primary_module_slots-next)
                 next=windows_address_layout::primary_module_slots;
-            result.emplace(name,BuiltinLayout{next,span,pointers.empty()?0:code_end});next+=span;
+            result.emplace(name,BuiltinLayout{next,span,writable?code_end:0,distinct_exports});next+=span;
         }
         return result;
     }();
     return bases;
 }
 BuiltinImage builtin_headers(std::uint64_t base,std::string_view name,bool x86,std::size_t pointer_rva,const std::map<std::string,std::uint64_t>& targets,const std::map<std::uint64_t,BuiltinSystemCall>& system_calls,std::uint64_t x86_transition,
-                             const std::map<std::string,std::string>& forwarded_exports) {
+                             const std::map<std::string,std::string>& forwarded_exports,bool direct_crt_queries,
+                             const std::array<std::uint32_t,5>& version_values,unsigned processor_count) {
     // PE 的 RVA 僅 32 位元；模組內的實際唯讀跳躍入口轉接至既有 API gateway，
     // 保留所有參數／暫存器與回傳框架；資料匯出另置於唯讀區段。
     std::map<std::uint32_t,std::uint64_t> ordinals;
     std::map<std::uint64_t,std::uint32_t> assigned;
-    for(const auto& [symbol,target]:targets)if(symbol.starts_with('#')){
-        unsigned value{};const auto parsed=std::from_chars(symbol.data()+1,symbol.data()+symbol.size(),value);
-        if(parsed.ec!=std::errc{} || parsed.ptr!=symbol.data()+symbol.size() || !value || value>65535)throw ModuleError(87,"內建 DLL 匯出序號不合法");
-        ordinals.emplace(value,target);assigned.try_emplace(target,value);
+    for(const auto& [symbol,target]:targets)if(const auto ordinal=builtin_ordinal(symbol)){
+        ordinals.emplace(ordinal,target);assigned.try_emplace(target,ordinal);
+    }
+    std::map<std::uint32_t,std::string> forwarders;
+    for(const auto& [symbol,destination]:forwarded_exports)if(const auto ordinal=builtin_ordinal(symbol)){
+        if(ordinals.contains(ordinal) || !forwarders.emplace(ordinal,destination).second)
+            throw ModuleError(193,"內建 DLL 轉送序號重複");
     }
     std::map<std::string,std::uint32_t> names;
     const auto numbered=detail::builtin_numbered_exports(name);
-    unsigned next=numbered.empty()?1:static_cast<unsigned>(numbered.size());
+    const auto fixed_rvas=detail::builtin_data_or_forwarder_ordinals(name);
+    unsigned next=static_cast<unsigned>(std::max({std::size_t{1},numbered.size(),fixed_rvas.size()}));
+    const auto next_ordinal=[&]{
+        while(ordinals.contains(next) || forwarders.contains(next))++next;
+        if(next>65535)throw ModuleError(8,"內建 DLL 匯出過多");
+        return next++;
+    };
+    const auto fixed_or_next_ordinal=[&](std::string_view symbol){
+        const auto found=std::ranges::find(fixed_rvas,symbol);
+        if(found==fixed_rvas.end())return next_ordinal();
+        const auto ordinal=static_cast<unsigned>(found-fixed_rvas.begin());
+        if(ordinals.contains(ordinal) || forwarders.contains(ordinal))throw ModuleError(193,"內建 DLL 固定序號與其他匯出重複");
+        return ordinal;
+    };
     for(unsigned ordinal=1;ordinal<numbered.size();++ordinal)
-        if(ordinals.contains(ordinal))names.emplace(std::string(numbered[ordinal]),ordinal);
+        if(ordinals.contains(ordinal) || forwarders.contains(ordinal))names.emplace(std::string(numbered[ordinal]),ordinal);
     for(const auto& [symbol,target]:targets)if(!symbol.starts_with('#')){
         auto found=assigned.find(target);
         if(found==assigned.end()){
-            while(ordinals.contains(next))++next;if(next>65535)throw ModuleError(8,"內建 DLL 匯出過多");
-            ordinals.emplace(next,target);found=assigned.emplace(target,next++).first;
+            const auto ordinal=next_ordinal();
+            ordinals.emplace(ordinal,target);found=assigned.emplace(target,ordinal).first;
         }
         names.emplace(symbol,found->second);
     }
     const auto constants=detail::builtin_constant_exports(name);std::map<std::uint32_t,std::uint32_t> data_ordinals;
     for(std::size_t i=0;i<constants.size();++i){
         if(!(constants[i].architectures&(x86?1U:2U)))continue;
-        while(ordinals.contains(next) || data_ordinals.contains(next))++next;
-        if(next>65535 || (i+1)*8>4096 || names.contains(constants[i].name))throw ModuleError(8,"內建 DLL 常數匯出超過容量或重複");
-        names.emplace(constants[i].name,next);data_ordinals.emplace(next++,detail::builtin_constant_rva+static_cast<std::uint32_t>(i*8));
+        const auto ordinal=next_ordinal();
+        if((i+1)*8>4096 || !names.emplace(constants[i].name,ordinal).second)throw ModuleError(8,"內建 DLL 常數匯出超過容量或重複");
+        data_ordinals.emplace(ordinal,detail::builtin_constant_rva+static_cast<std::uint32_t>(i*8));
     }
-    // 16 位元組 GUID 資料接在 8 位元組常數之後。
-    const auto guids=detail::builtin_guid_exports(name);const auto guid_base=constants.size()*8;
-    for(std::size_t i=0;i<guids.size();++i){
-        while(ordinals.contains(next) || data_ordinals.contains(next))++next;
-        if(next>65535 || guid_base+(i+1)*16>4096 || names.contains(std::string(guids[i].name)))throw ModuleError(8,"內建 DLL GUID 資料匯出超過容量或重複");
-        names.emplace(std::string(guids[i].name),next);data_ordinals.emplace(next++,detail::builtin_constant_rva+static_cast<std::uint32_t>(guid_base+i*16));
+    // 16 位元組結構資料接在 8 位元組常數之後。
+    const auto blocks=detail::builtin_readonly_blocks(name);const auto block_base=constants.size()*8;
+    for(std::size_t i=0;i<blocks.size();++i){
+        const auto ordinal=fixed_or_next_ordinal(blocks[i].name);
+        if(block_base+(i+1)*16>4096 || !names.emplace(blocks[i].name,ordinal).second)throw ModuleError(8,"內建 DLL 結構資料匯出超過容量或重複");
+        data_ordinals.emplace(ordinal,detail::builtin_constant_rva+static_cast<std::uint32_t>(block_base+i*16));
     }
-    const auto pointers=builtin_writable_exports(name);
+    const auto stream_tables=msvcp_streambuf::own_table_symbols(name);
+    const auto texts=msvcp_num_get::tables(name);
+    const auto text_base=block_base+blocks.size()*16;
+    const auto text_size=texts.empty()?0:texts.back().offset+texts.back().bytes.size()+1;
+    if(text_base+text_size>4096)throw ModuleError(8,"內建 DLL 唯讀資料匯出超過容量");
+    for(const auto& entry:texts){
+        const auto symbol=entry.name.symbol(x86);
+        const auto ordinal=fixed_or_next_ordinal(symbol);
+        if(!names.emplace(symbol,ordinal).second)throw ModuleError(8,"內建 DLL 唯讀資料匯出重複");
+        data_ordinals.emplace(ordinal,detail::builtin_constant_rva+static_cast<std::uint32_t>(text_base+entry.offset));
+    }
+    const auto facet_tables=msvcp_facet_tables::own_tables(name);
+    if(msvcp_launch::owner(name)){
+        const unsigned start=msvcp_facet_tables::basic_ios_area-16;
+        if(text_base+text_size>start)throw ModuleError(8,"_Pad 虛擬表與唯讀資料重疊");
+        const std::string symbol(msvcp_launch::table);
+        const auto ordinal=fixed_or_next_ordinal(symbol);
+        if(!names.emplace(symbol,ordinal).second)throw ModuleError(8,"_Pad 虛擬表重複匯出");
+        data_ordinals.emplace(ordinal,detail::builtin_constant_rva+start+(x86?4U:8U));
+    }
+    const auto first_facet=(name=="msvcp_win.dll" || name=="msvcp120_app.dll")?msvcp_time_lifetime::table_area:
+        msvcp_detail::stream_version(name)<=90?msvcp_facet_tables::collate_area:msvcp_facet_tables::basic_ios_area;
+    if(!facet_tables.empty() && text_base+text_size>first_facet)
+        throw ModuleError(8,"facet 虛擬表與其他唯讀資料重疊");
+    for(auto symbol:facet_tables){
+        const auto ordinal=fixed_or_next_ordinal(symbol);
+        if(!names.emplace(symbol,ordinal).second)throw ModuleError(8,"facet 虛擬表匯出重複");
+        data_ordinals.emplace(ordinal,detail::builtin_constant_rva+msvcp_facet_tables::table_offset(symbol,x86?4:8,name));
+    }
+    if(!stream_tables.empty() && text_base+text_size>msvcp_streambuf::table_area)
+        throw ModuleError(8,"內建串流虛擬表與其他資料重疊");
+    for(unsigned i=0;i<stream_tables.size();++i){
+        const auto ordinal=next_ordinal();
+        if(!names.emplace(stream_tables[i],ordinal).second)throw ModuleError(8,"串流虛擬表匯出重複或超過容量");
+        data_ordinals.emplace(ordinal,detail::builtin_constant_rva+msvcp_streambuf::table_offset(i,x86?4U:8U));
+    }
+    const auto ios_streams=msvcp_iostream::tables(name);
+    for(unsigned i=0;i<ios_streams.size();++i){
+        const auto ordinal=fixed_or_next_ordinal(ios_streams[i]);
+        if(!names.emplace(ios_streams[i],ordinal).second)throw ModuleError(8,"基本串流虛擬表匯出重複");
+        data_ordinals.emplace(ordinal,detail::builtin_constant_rva+msvcp_iostream::table_offset(i,x86?4U:8U));
+    }
+    const auto file_streams=msvcp_fstream::tables(name);
+    for(unsigned i=0;i<file_streams.size();++i){
+        const auto ordinal=fixed_or_next_ordinal(file_streams[i]);
+        if(!names.emplace(file_streams[i],ordinal).second)throw ModuleError(8,"檔案串流虛擬表匯出重複");
+        data_ordinals.emplace(ordinal,detail::builtin_constant_rva+msvcp_fstream::table_offset(i,x86?4U:8U));
+    }
+    const auto file_tables=msvcp_filebuf::tables(name);
+    for(unsigned i=0;i<file_tables.size();++i){
+        const std::string symbol(file_tables[i]);
+        const auto ordinal=fixed_or_next_ordinal(symbol);
+        if(!names.emplace(symbol,ordinal).second)throw ModuleError(8,"filebuf 虛擬表匯出重複");
+        data_ordinals.emplace(ordinal,detail::builtin_constant_rva+msvcp_filebuf::table_offset(i,x86?4U:8U));
+    }
+    const auto derived_tables=msvcp_stringbuf::own_tables(name);
+    for(unsigned i=0;i<derived_tables.size();++i){
+        const auto ordinal=fixed_or_next_ordinal(derived_tables[i]);
+        if(!names.emplace(derived_tables[i],ordinal).second)throw ModuleError(8,"stringbuf 虛擬表匯出重複");
+        data_ordinals.emplace(ordinal,detail::builtin_constant_rva+msvcp_stringbuf::table_offset(i,x86?4U:8U));
+    }
+    const auto pointers=builtin_writable_exports(name,x86);
     for(std::size_t i=0;i<pointers.size();++i){
-        while(ordinals.contains(next) || data_ordinals.contains(next))++next;
+        const auto ordinal=next_ordinal();
         const std::string symbol(x86?pointers[i].x86_name:pointers[i].x64_name);
-        if(next>65535 || (i+1)*8>4096 || !names.emplace(symbol,next).second)
+        if((i+1)*8>4096 || !names.emplace(symbol,ordinal).second)
             throw ModuleError(8,"內建 DLL 可寫指標匯出超過容量或重複");
-        data_ordinals.emplace(next++,static_cast<std::uint32_t>(pointer_rva+i*8));
+        data_ordinals.emplace(ordinal,static_cast<std::uint32_t>(pointer_rva+i*8));
     }
-    std::map<std::uint32_t,std::string> forwarders;
-    for(const auto& [symbol,destination]:forwarded_exports){
-        while(ordinals.contains(next) || data_ordinals.contains(next))++next;
-        if(next>65535 || !names.emplace(symbol,next).second)throw ModuleError(8,"內建 DLL 轉送匯出超過容量或重複");
-        forwarders.emplace(next++,destination);
+    const auto outputs=msvcp_standard_outputs::streams(name,x86);
+    if(!outputs.empty() && pointers.size()*8>msvcp_standard_outputs::objects_offset)
+        throw ModuleError(8,"標準串流物件與可寫指標區重疊");
+    for(unsigned i=0;i<outputs.size();++i){
+        const auto ordinal=next_ordinal();
+        if(!names.emplace(outputs[i].object,ordinal).second)throw ModuleError(8,"標準串流物件匯出重複");
+        data_ordinals.emplace(ordinal,static_cast<std::uint32_t>(pointer_rva+msvcp_standard_outputs::object_offset(i)));
     }
-    const bool constant_data=!constants.empty() || !guids.empty();
+    const auto locale_fields=crt_locale_exports::exports(name,x86);
+    const auto locale_rva=pointer_rva+pointers.size()*8;
+    if(!locale_fields.empty() && pointers.size()*8+sizeof(crt_locale_exports::Data)>4096)
+        throw ModuleError(8,"CRT 地區資料超過內建 DLL 可寫區段");
+    for(const auto& field:locale_fields){
+        const auto ordinal=fixed_or_next_ordinal(field.name);
+        if(!names.emplace(field.name,ordinal).second)throw ModuleError(8,"CRT 地區資料匯出重複");
+        data_ordinals.emplace(ordinal,static_cast<std::uint32_t>(locale_rva+field.offset));
+    }
+    const auto version_fields=crt_version_exports::exports(name,x86);
+    const auto version_rva=locale_rva+(locale_fields.empty()?0:sizeof(crt_locale_exports::Data));
+    const auto lowio_fields=crt_lowio_exports::exports(name,x86);
+    if(!lowio_fields.empty() && version_rva+version_fields.size()*4>pointer_rva+crt_lowio_exports::invalid.offset)
+        throw ModuleError(8,"CRT 檔案描述元資料與版本欄位重疊");
+    for(const auto& field:lowio_fields){
+        const auto ordinal=fixed_or_next_ordinal(field.name);
+        if(!names.emplace(field.name,ordinal).second)throw ModuleError(8,"CRT 檔案描述元資料匯出重複");
+        data_ordinals.emplace(ordinal,static_cast<std::uint32_t>(pointer_rva+field.offset));
+    }
+    if(crt_exit_exports::provider(name) && version_rva+version_fields.size()*4>pointer_rva+crt_exit_exports::state_offset)
+        throw ModuleError(8,"CRT 版本資料與退出表重疊");
+    if(!version_fields.empty() && version_rva+version_fields.size()*4>pointer_rva+4096)
+        throw ModuleError(8,"CRT 版本資料超過可寫區段");
+    for(const auto& field:version_fields){
+        const auto ordinal=fixed_or_next_ordinal(field.name);
+        if(!names.emplace(field.name,ordinal).second)throw ModuleError(8,"CRT 版本資料匯出重複");
+        data_ordinals.emplace(ordinal,static_cast<std::uint32_t>(version_rva+field.offset()));
+    }
+    for(const auto& [symbol,destination]:forwarded_exports)if(!symbol.starts_with('#')){
+        if(const auto named=names.find(symbol);named!=names.end()){
+            const auto bound=forwarders.find(named->second);
+            if(bound!=forwarders.end() && bound->second==destination)continue;
+            throw ModuleError(193,"內建 DLL 的具名轉送與既有序號衝突");
+        }
+        const auto ordinal=fixed_or_next_ordinal(symbol);
+        if(!names.emplace(symbol,ordinal).second)throw ModuleError(8,"內建 DLL 轉送匯出超過容量或重複");
+        forwarders.emplace(ordinal,destination);
+    }
+    const bool constant_data=!constants.empty() || !blocks.empty() || !texts.empty() || !stream_tables.empty() || !facet_tables.empty();
     const std::size_t count=std::max({ordinals.empty()?0:ordinals.rbegin()->first,data_ordinals.empty()?0:data_ordinals.rbegin()->first,
                                       forwarders.empty()?0:forwarders.rbegin()->first});
     constexpr std::size_t nt=0x80,optional=nt+24;
     const bool user_dispatch=name=="ntdll.dll" && !x86 && targets.contains("KiUserExceptionDispatcher");
-    const std::size_t edata=constant_data?8192:4096;
+    const std::size_t edata=constant_data?4096+msvcp_iostream::readonly_size(name):4096;
     const auto functions=edata+40,names_at=functions+count*4,indices=names_at+names.size()*4,dll_name=indices+names.size()*2;
     auto strings_end=dll_name+name.size()+1;for(const auto& [symbol,ordinal]:names){(void)ordinal;strings_end+=symbol.size()+1;}
     for(const auto& [ordinal,destination]:forwarders){(void)ordinal;strings_end+=destination.size()+1;}
     const auto code=(strings_end+4095)&~std::size_t{4095};
     // x64 每槽 32 bytes：NT 系統呼叫含 int 2e 備援，普通函式容納 8-byte
     // 無副作用入口與間接尾跳躍；x86 仍使用 16-byte 槽。
-    const std::size_t stride=x86?16:32;
+    const std::size_t stride=x86 && version_fields.empty()?16:32;
     const auto code_end=(code+assigned.size()*stride+4095)&~std::size_t{4095};
     // 採 PE 的程式碼、可寫資料、資源順序，資料位於程式碼之後，資源保留獨立唯讀頁。
     const auto writable=pointer_rva?pointer_rva:code_end;
     if(writable<code_end)throw ModuleError(8,"內建 DLL 程式區段超過可寫資料配置");
     const bool writable_data=pointer_rva || user_dispatch;
     const auto provider_at=writable+(writable_data?4096:0);
-    const auto provider_size=detail::builtin_module_data_capacity(name),resource_at=provider_at+provider_size;
+    const auto dbcs=name=="ntoskrnl.exe"?windows_nls_dbcs_offsets(process_ansi_codepage()):std::span<const std::uint16_t>{};
+    const auto provider_size=name=="ntoskrnl.exe"?(dbcs.size_bytes()+4095)&~std::size_t{4095}:detail::builtin_module_data_capacity(name);
+    const auto resource_at=provider_at+provider_size;
     const auto resource=builtin_version_resource(name,static_cast<std::uint32_t>(resource_at));
     const auto size=(resource_at+resource.size()+4095)&~std::size_t{4095};
     BuiltinImage result;result.code=code;result.code_end=code_end;result.resource=resource_at;result.writable=writable_data?writable:0;
@@ -297,23 +546,101 @@ BuiltinImage builtin_headers(std::uint64_t base,std::string_view name,bool x86,s
     };
     const auto exports_section=section+(constant_data?40U:0U);
     const auto data_section=exports_section+40+(assigned.empty()?0U:40U);
-    if(constant_data)section_header(section,".rdata",detail::builtin_constant_rva,4096,0x40000040);
+    if(constant_data)section_header(section,".rdata",detail::builtin_constant_rva,msvcp_iostream::readonly_size(name),0x40000040);
     if(writable_data)section_header(data_section,".data",writable,4096,0xc0000040);
     section_header(exports_section,".edata",edata,code-edata,0x40000040);
     if(!assigned.empty())section_header(exports_section+40,".text",code,code_end-code,0x60000020);
     if(provider_size)section_header(data_section+(writable_data?40U:0U),".mdata",provider_at,provider_size,0x40000040);
     section_header(data_section+(writable_data?40U:0U)+(provider_size?40U:0U),".rsrc",resource_at,size-resource_at,0x40000040);
     for(std::size_t i=0;i<pointers.size();++i)put(writable+i*8,x86?4:8,pointers[i].value);
-    for(std::size_t i=0;i<constants.size();++i)put(detail::builtin_constant_rva+i*8,constants[i].bytes,constants[i].value);
-    for(std::size_t i=0;i<guids.size();++i)std::copy(guids[i].bytes.begin(),guids[i].bytes.end(),bytes.begin()+static_cast<std::ptrdiff_t>(detail::builtin_constant_rva+guid_base+i*16));
+    if(!lowio_fields.empty()){
+        const auto at=writable+crt_lowio_exports::invalid.offset;
+        put(at,x86?4:8,UINT64_MAX);
+        put(at+crt_lowio::layout(x86).flags,1,crt_lowio::text);
+    }
+    for(const auto& field:version_fields)put(version_rva+field.offset(),4,version_values[field.index]);
+    for(std::size_t i=0;i<constants.size();++i){
+        const auto& item=constants[i];
+        if(name=="ntoskrnl.exe" && (item.name=="NlsLeadByteInfo" || item.name=="NlsOemLeadByteInfo"))
+            put(detail::builtin_constant_rva+i*8,x86?4:8,dbcs.empty()?0:base+provider_at);
+        else if(item.name=="KeNumberProcessors")put(detail::builtin_constant_rva+i*8,1,processor_count);
+        else put(detail::builtin_constant_rva+i*8,item.bytes,x86?item.value:item.win64_value.value_or(item.value));
+    }
+    for(std::size_t i=0;i<dbcs.size();++i)put(provider_at+i*2,2,dbcs[i]);
+    for(std::size_t i=0;i<blocks.size();++i)std::copy(blocks[i].bytes.begin(),blocks[i].bytes.end(),bytes.begin()+static_cast<std::ptrdiff_t>(detail::builtin_constant_rva+block_base+i*16));
+    for(const auto& entry:texts){
+        auto dest=bytes.begin()+static_cast<std::ptrdiff_t>(detail::builtin_constant_rva+text_base+entry.offset);
+        *std::copy(entry.bytes.begin(),entry.bytes.end(),dest)=0;
+    }
     std::copy(resource.begin(),resource.end(),bytes.begin()+static_cast<std::ptrdiff_t>(resource_at));
     std::copy(name.begin(),name.end(),bytes.begin()+static_cast<std::ptrdiff_t>(dll_name));
     put(edata+12,4,dll_name);put(edata+16,4,1);put(edata+20,4,count);put(edata+24,4,names.size());
     put(edata+28,4,functions);put(edata+32,4,names_at);put(edata+36,4,indices);
     std::map<std::uint64_t,std::uint32_t> entries;auto at=code;
+    enum class Accessor {Address,Read,Copy};
+    struct CellQuery {std::size_t rva;Accessor kind;};
+    std::map<std::uint64_t,CellQuery> queries;
+    const auto add_query=[&](std::string_view symbol,std::size_t rva,Accessor kind){
+        const auto found=targets.find(std::string(symbol));
+        if(found!=targets.end())queries.emplace(found->second,CellQuery{rva,kind});
+    };
+    if(direct_crt_queries){
+        if(x86)for(const auto query:{"__p__fileinfo","__p__fmode","__p__commode"}){
+            const auto cell=crt_file_modes::query_cell(query);
+            const auto found=names.find(std::string(cell));
+            if(found!=names.end() && data_ordinals.contains(found->second))
+                add_query(query,data_ordinals.at(found->second),Accessor::Address);
+        }
+        if(msvcp_position_cells::has_accessors(name))
+            for(const auto& entry:msvcp_position_cells::accessors)
+                add_query(entry.getter(x86),data_ordinals.at(names.at(entry.cell(x86))),Accessor::Address);
+        if(msvcp_standard_outputs::has_getters(name)){
+            for(unsigned i=0;i<outputs.size();++i)
+                add_query(outputs[i].getter(x86),writable+msvcp_standard_outputs::object_offset(i),Accessor::Address);
+            const auto cell=std::ranges::find(pointers,msvcp_standard_outputs::sync_flag,&WritableExport::x86_name);
+            if(cell!=pointers.end())add_query(msvcp_standard_outputs::sync_getter(x86),
+                writable+8*static_cast<std::size_t>(cell-pointers.begin()),Accessor::Address);
+        }
+        if(!locale_fields.empty()){
+            add_query(crt_locale_exports::writers_query,locale_rva+offsetof(crt_locale_exports::Data,writers),Accessor::Read);
+            add_query(crt_locale_exports::readers_query,locale_rva+offsetof(crt_locale_exports::Data,readers),Accessor::Address);
+        }
+        for(const auto& field:version_fields){
+            add_query(field.address,version_rva+field.offset(),Accessor::Address);
+            add_query(field.getter,version_rva+field.offset(),Accessor::Copy);
+        }
+    }
     for(const auto& [target,ordinal]:assigned){
         (void)ordinal;entries.emplace(target,static_cast<std::uint32_t>(at));
-        if(name=="ntdll.dll" && system_calls.contains(target)){
+        if(const auto query=queries.find(target);query!=queries.end()){
+            const auto [rva,kind]=query->second;
+            const bool address=kind==Accessor::Address;
+            auto ip=at;
+            std::size_t null_jump=0;
+            if(kind==Accessor::Copy){
+                // cdecl 從堆疊取目的指標，Win64 由 RCX 傳入。空指標交給同一個 errno／無效參數回呼。
+                if(x86){put(ip,4,0x04244c8b);ip+=4;} // mov ecx,[esp+4]
+                else bytes[ip++]=0x48;
+                bytes[ip++]=0x85;bytes[ip++]=0xc9; // test (r)cx,(r)cx
+                bytes[ip++]=0x74;null_jump=ip++;
+            }
+            if(x86){
+                bytes[ip++]=address?0xb8:0xa1;
+                put(ip,4,base+rva);
+            }else{
+                if(address)bytes[ip++]=0x48;
+                bytes[ip++]=address?0x8d:0x8b;bytes[ip++]=0x05;
+                put(ip,4,rva-(ip+4));
+            }
+            ip+=4;
+            if(kind==Accessor::Copy){put(ip,4,0xc0310189);ip+=4;} // mov [ecx/rcx],eax / xor eax,eax
+            bytes[ip++]=0xc3;
+            if(null_jump){
+                bytes[null_jump]=static_cast<std::uint8_t>(ip-(null_jump+1));
+                bytes[ip++]=0xff;bytes[ip++]=0x25;
+                put(ip,4,x86?base+ip+4:0);put(ip+4,x86?4:8,target);
+            }
+        }else if(name=="ntdll.dll" && system_calls.contains(target)){
             const auto& call=system_calls.at(target);
             // 獨立的系統呼叫入口不依賴會被攔截改寫的原位置。
             const auto stub=detail::nt_service_entry(x86,call.id,call.stack_bytes,x86_transition);
@@ -354,22 +681,94 @@ BuiltinImage builtin_headers(std::uint64_t base,std::string_view name,bool x86,s
     return result;
 }
 }
+GuestAddress WindowsServices::atl_registration_address(std::string_view dll)const{
+    // 設定是此版本 DLL 的私有資料，跟隨各客體程序的模組映射，初始值為零。
+    const auto& layout=builtin_layouts().at(std::string(dll));
+    const auto offset=builtin_writable_exports(dll,x86_).size()*8;
+    if(!layout.pointer_rva || offset>=4096)throw std::logic_error("ATL 模組缺少註冊設定空間");
+    return GuestAddress{windows_address_layout::module_address(x86_?ExecutionMode::X86:ExecutionMode::X64,layout.first_slot)+layout.pointer_rva+offset};
+}
+GuestAddress WindowsServices::legacy_crt_exit_state(GuestState& state,GuestMemory& memory,std::string_view module){
+    const auto& slot=builtin_layouts().at(std::string(module));
+    const auto base=windows_address_layout::module_address(memory.execution_mode(),slot.first_slot);
+    if(!runtime_.builtin_images.contains(base)){
+        std::vector<std::uint64_t> created;
+        const auto loaded=load_module(memory,u"C:\\Windows\\System32\\"+utf8_to_utf16(module),0,created,{},&state);
+        if(loaded!=base || !runtime_.builtin_images.contains(base))throw HostCallFault("無法取得內建 CRT 的退出狀態");
+    }
+    return GuestAddress{base+slot.pointer_rva+crt_exit_exports::state_offset};
+}
 GuestAddress WindowsServices::builtin_constant_address(std::string_view family,std::string_view symbol)const{
+    if(symbol==crt_lowio_exports::table.name || symbol==crt_lowio_exports::invalid.name){
+        for(const auto& field:crt_lowio_exports::exports(family,x86_))if(field.name==symbol){
+            const auto& slot=builtin_layouts().at(std::string(family));
+            const auto base=windows_address_layout::module_address(x86_?ExecutionMode::X86:ExecutionMode::X64,slot.first_slot);
+            return GuestAddress{base+slot.pointer_rva+field.offset};
+        }
+    }
     const auto constants=detail::builtin_constant_exports(family);
     const auto value=std::find_if(constants.begin(),constants.end(),[&](const auto& item){return item.name==symbol && (item.architectures&(x86_?1U:2U));});
-    const auto guids=detail::builtin_guid_exports(family);const auto guid=std::find_if(guids.begin(),guids.end(),[&](const auto& item){return item.name==symbol;});
-    const auto pointers=builtin_writable_exports(family);
+    const auto blocks=detail::builtin_readonly_blocks(family);const auto block=std::find_if(blocks.begin(),blocks.end(),[&](const auto& item){return item.name==symbol;});
+    const auto pointers=builtin_writable_exports(family,x86_);
     const auto pointer=std::find_if(pointers.begin(),pointers.end(),[&](const auto& p){return symbol==(x86_?p.x86_name:p.x64_name);});
-    if(value==constants.end() && guid==guids.end() && pointer==pointers.end())return GuestAddress{};
+    const auto locale_fields=crt_locale_exports::exports(family,x86_);
+    const auto field=std::ranges::find(locale_fields,symbol,&crt_locale_exports::Field::name);
+    const auto version_fields=crt_version_exports::exports(family,x86_);
+    const auto version=std::ranges::find(version_fields,symbol,&crt_version_exports::Field::name);
+    const auto facet_tables=msvcp_facet_tables::own_tables(family);
+    const bool facet_table=std::find(facet_tables.begin(),facet_tables.end(),symbol)!=facet_tables.end();
+    const auto ios_tables=msvcp_iostream::tables(family);
+    const auto ios=std::ranges::find(ios_tables,symbol);
+    const auto streams=msvcp_fstream::tables(family);
+    const auto stream=std::ranges::find(streams,symbol);
+    const auto files=msvcp_filebuf::tables(family);
+    const auto file=std::ranges::find(files,symbol);
+    const auto buffers=msvcp_stringbuf::own_tables(family);
+    const auto buffer=std::ranges::find(buffers,symbol);
+    const auto tables=msvcp_streambuf::own_table_symbols(family);
+    const auto table=std::find(tables.begin(),tables.end(),symbol);
+    const auto texts=msvcp_num_get::tables(family);
+    const auto text=std::find_if(texts.begin(),texts.end(),[&](const auto& entry){return entry.name.symbol(x86_)==symbol;});
+    const auto outputs=msvcp_standard_outputs::streams(family,x86_);
+    const auto output=std::ranges::find(outputs,symbol,&msvcp_standard_outputs::Stream::object);
+    const bool pad=msvcp_launch::owner(family) && symbol==msvcp_launch::table;
+    if(!pad && output==outputs.end() && value==constants.end() && block==blocks.end() && pointer==pointers.end() && field==locale_fields.end() && version==version_fields.end() && table==tables.end() && !facet_table && buffer==buffers.end() && file==files.end() && stream==streams.end() && ios==ios_tables.end() && text==texts.end())return GuestAddress{};
     const auto& layouts=builtin_layouts();const auto slot=layouts.find(std::string(family));
     if(slot==layouts.end() || slot->second.first_slot+slot->second.slots>windows_address_layout::builtin_module_slots)return GuestAddress{};
     const auto base=windows_address_layout::module_address(x86_?ExecutionMode::X86:ExecutionMode::X64,slot->second.first_slot);
+    if(pad)return GuestAddress{base+detail::builtin_constant_rva+msvcp_facet_tables::basic_ios_area-16+(x86_?4U:8U)};
+    if(output!=outputs.end())return GuestAddress{base+slot->second.pointer_rva+
+        msvcp_standard_outputs::object_offset(static_cast<unsigned>(output-outputs.begin()))};
+    if(field!=locale_fields.end())return GuestAddress{base+slot->second.pointer_rva+pointers.size()*8+field->offset};
+    if(version!=version_fields.end())return GuestAddress{base+slot->second.pointer_rva+pointers.size()*8+
+        (locale_fields.empty()?0:sizeof(crt_locale_exports::Data))+version->offset()};
+    if(ios!=ios_tables.end())return GuestAddress{base+detail::builtin_constant_rva+msvcp_iostream::table_offset(static_cast<unsigned>(ios-ios_tables.begin()),x86_?4U:8U)};
+    if(stream!=streams.end())return GuestAddress{base+detail::builtin_constant_rva+msvcp_fstream::table_offset(static_cast<unsigned>(stream-streams.begin()),x86_?4U:8U)};
+    if(file!=files.end())return GuestAddress{base+detail::builtin_constant_rva+msvcp_filebuf::table_offset(static_cast<unsigned>(file-files.begin()),x86_?4U:8U)};
+    if(buffer!=buffers.end())return GuestAddress{base+detail::builtin_constant_rva+
+        msvcp_stringbuf::table_offset(static_cast<unsigned>(buffer-buffers.begin()),x86_?4U:8U)};
+    if(facet_table)return GuestAddress{base+detail::builtin_constant_rva+msvcp_facet_tables::table_offset(symbol,x86_?4:8,family)};
+    if(text!=texts.end())return GuestAddress{base+detail::builtin_constant_rva+constants.size()*8+blocks.size()*16+text->offset};
+    if(table!=tables.end())return GuestAddress{base+detail::builtin_constant_rva+msvcp_streambuf::table_offset(static_cast<unsigned>(table-tables.begin()),x86_?4U:8U)};
     if(pointer!=pointers.end())return GuestAddress{base+slot->second.pointer_rva+static_cast<std::size_t>(pointer-pointers.begin())*8};
-    const auto offset=value!=constants.end()?static_cast<std::uint64_t>(value-constants.begin())*8:constants.size()*8+static_cast<std::uint64_t>(guid-guids.begin())*16;
+    const auto offset=value!=constants.end()?static_cast<std::uint64_t>(value-constants.begin())*8:constants.size()*8+static_cast<std::uint64_t>(block-blocks.begin())*16;
     return GuestAddress{base+detail::builtin_constant_rva+offset};
 }
 bool WindowsServices::builtin_pe_export(std::string_view module, std::string_view symbol) const {
-    return detail::builtin_pe_has_export(module,symbol,x86_);
+    // 不必映射客體程式，也能沿內建 PE 轉送鏈核對終點的真實 EAT。
+    for(unsigned depth=0;depth<32;++depth){
+        if(!detail::builtin_arch_supported(module,x86_))return false;
+        if(!detail::builtin_pe_bytes(module,x86_).empty())
+            return detail::builtin_pe_has_export(module,symbol,x86_);
+        const auto chain=detail::builtin_forwarders(module);
+        const auto next=std::find_if(chain.begin(),chain.end(),[&](const auto& f){
+            return !f.destination(symbol,x86_).empty();
+        });
+        if(next==chain.end())return false;
+        symbol=next->destination(symbol,x86_);
+        module=next->target;
+    }
+    return false;
 }
 bool WindowsServices::builtin_module(std::string_view name) const {
     if(!detail::builtin_arch_supported(name,x86_))return false;
@@ -386,6 +785,7 @@ bool WindowsServices::builtin_module(std::string_view name) const {
         for(const auto& service:runtime_service_descriptors())result.emplace(service.family);
         // 只有轉發匯出的 DLL 也是真正的內建模組；與匯出解析共用同一張表。
         for(const auto& alias:detail::service_export_aliases)result.emplace(alias.family);
+        for(const auto& module:msvcp_lockit::modules)result.emplace(module.name);
         return result;
     }();
     return families.contains(name);
@@ -467,6 +867,18 @@ void WindowsServices::initialize_thread_module_tls(GuestMemory& memory,std::uint
     }
 }
 #include "windows_module_file.inc"
+std::uint64_t WindowsServices::socket_extension_entry(GuestState& state,GuestMemory& memory,std::string_view symbol){
+    std::vector<std::uint64_t> created;
+    try{
+        const auto provider=load_module(memory,u"C:\\Windows\\System32\\mswsock.dll",0,created,{},&state);
+        const auto entry=module_export(memory,provider,symbol,std::nullopt,created,0,&state);
+        runtime_.main_dependencies.insert(provider);
+        return entry;
+    }catch(const ModuleError&){
+        for(auto it=created.rbegin();it!=created.rend();++it)unmap_module(memory,*it,&state);
+        return 0;
+    }
+}
 std::uint64_t WindowsServices::module_export(GuestMemory& memory,std::uint64_t handle,std::string_view symbol,std::optional<std::uint16_t> ordinal,std::vector<std::uint64_t>& created,unsigned depth,GuestState* state) {
     if(depth>=32)throw ModuleError(127,"DLL export forwarder 循環或超過深度");
     const auto* image=module_image(handle);
@@ -489,7 +901,8 @@ std::uint64_t WindowsServices::module_export(GuestMemory& memory,std::uint64_t h
         if(const auto forward=image->export_forwarders.find(*number);forward!=image->export_forwarders.end()) {
             const auto value=forward->second;const auto dot=value.find_last_of('.');
             if(dot==value.npos)throw ModuleError(193,"DLL forwarder 格式不合法");
-            auto name=value.substr(0,dot);if(!name.ends_with(".dll"))name+=".dll";
+            auto name=value.substr(0,dot);
+            if(basename(name).find('.')==std::string::npos)name+=".dll";
             const auto target=load_module(memory,utf8_to_utf16(name),0,created,{},state);
             auto exported=value.substr(dot+1);std::optional<std::uint16_t> index;
             if(exported.starts_with('#')) {
@@ -585,7 +998,8 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
     // 不將同一個 DLL 的物件、資料匯出與函式拆給兩個不同 provider。
     // 遊戲目錄自帶的 HLSL 編譯器（d3dcompiler_43／46／47）也優先載入：內建編譯器（vkd3d）不支援部分 FXC 寫法
     //（例如展開後才成為常數的取樣偏移），遊戲隨附的編譯器才保證得到它預期的位元組碼。目錄沒有時沿用內建實作。
-    const bool redistributable=name==msvcp_locale_ids::satellite || name=="msvcp140.dll" || name=="msvcp140_1.dll" || name=="msvcp140_2.dll" || name=="vcruntime140.dll" || name=="vcruntime140_1.dll" ||
+    const bool legacy_vcomp=std::ranges::binary_search(detail::vcomp_legacy_forwarders,name,{},&detail::ForwardedExports::source);
+    const bool redistributable=legacy_vcomp || name=="msvcirt.dll" || name==msvcp_locale_ids::satellite || name=="msvcp140.dll" || name=="msvcp140_1.dll" || name=="msvcp140_2.dll" || name=="vcruntime140.dll" || name=="vcruntime140_1.dll" ||
         name=="d3dcompiler_43.dll" || name=="d3dcompiler_46.dll" || name=="d3dcompiler_47.dll" ||
         // 應用程式隨附的 ICU（icuuc／icuin／icuio／icudt，匯出名稱帶版本後綴如 u_init_65）不是 KnownDLL，依 Windows 搜尋順序
         // 應用程式目錄優先於系統的 icu.dll 家族；內建 ICU 只有無後綴的系統匯出（電馭叛客呼叫 u_setMemoryFunctions_65 即中止）。
@@ -610,13 +1024,18 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
     if(system_request && embedded.empty() && builtin_module(name)) {
         if(runtime_.signature_policy && native_library_module(name))throw ModuleError(577,"原生第三方模組不符合程序簽章政策");
         if(const auto host=windows_api_set_host(name);host!=name){const auto base=load_module(memory,utf8_to_utf16(host),flags,created,{},state);runtime_.modules.emplace(name,base);return base;}
-        if(const auto host=detail::builtin_provider_family(name);host!=name){const auto base=load_module(memory,utf8_to_utf16(host),flags,created,{},state);runtime_.modules.emplace(name,base);return base;}
+        const auto& bases=builtin_layouts();
+        const auto slot=bases.find(name);
+        // 共用服務的版本若有獨有匯出，必須以自己的 HMODULE 發布 EAT 及模組資料。
+        if(const auto host=detail::builtin_provider_family(name);host!=name && (slot==bases.end() || !slot->second.distinct_exports)){
+            const auto base=load_module(memory,utf8_to_utf16(host),flags,created,{},state);
+            runtime_.modules.emplace(name,base);return base;
+        }
         if(name.starts_with("api-ms-win-crt-")){const auto base=load_module(memory,u"ucrtbase.dll",flags,created,{},state);runtime_.modules.emplace(name,base);return base;}
         if(runtime_.builtin_images.size()>=windows_address_layout::module_slots)throw ModuleError(8,"內建模組數量超過固定容量");
         // 每個引擎版本共用固定模組配置，與各程序載入順序無關。匯出表放不進一格的模組占用連續多格：
         // 以匯出解析共用目錄計算 builtin_headers 上限，包含別名、稀疏序號、資料與資源。
-        const auto& bases=builtin_layouts();
-        const auto slot=bases.find(name);if(slot==bases.end() || slot->second.first_slot+slot->second.slots>windows_address_layout::builtin_module_slots)throw ModuleError(8,"內建模組沒有固定配置："+name);
+        if(slot==bases.end() || slot->second.first_slot+slot->second.slots>windows_address_layout::builtin_module_slots)throw ModuleError(8,"內建模組沒有固定配置："+name);
         const auto base=windows_address_layout::module_address(memory.execution_mode(),slot->second.first_slot);
         const auto capacity=slot->second.slots*windows_address_layout::module_stride;
         auto targets=builtin_export_targets(name);
@@ -626,11 +1045,50 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
             for(const auto& symbol:forwarder.symbols){
                 if(!(symbol.architectures&mask))continue;
                 const auto destination=symbol.destination();
-                if(!resolve_service(forwarder.target,destination,false).value)continue;
+                if(!resolve_service(forwarder.target,destination,false).value && !builtin_pe_export(forwarder.target,destination))continue;
                 const auto [entry,inserted]=forwarded_exports.emplace(symbol.name,std::string(forwarder.target)+"."+std::string(destination));
                 if(!inserted)throw ModuleError(193,"同一內建匯出有多個轉送目標");
                 // 匯出表的明列轉送優先於舊有共用函式入口。
                 targets.erase(entry->first);
+            }
+        }
+        // 轉送 personality 的 CRT 也轉送其偵錯標記，讓斷點對準同一個公開 PE 位址。
+        if(name=="msvcr120_app.dll" || name=="vcruntime140.dll"){
+            const std::string provider=name=="msvcr120_app.dll"?"msvcr120.":"ucrtbase.";
+            for(const auto label:crt_search::nlg_names)if(targets.erase(std::string(label)))
+                forwarded_exports.emplace(label,provider+std::string(label));
+        }
+        if(const auto provider=msvcp_iostream::forwarded_provider(name);!provider.empty()){
+            for(const auto& member:msvcp_iostream::bound_members())if(member.type->dll==provider && member.win32==x86_){
+                forwarded_exports.try_emplace(member.name,std::string(provider)+"."+member.name);
+                targets.erase(member.name);
+            }
+        }
+        // 有固定序號的具名轉送共用同一個 EAT 槽。匯入端可用名稱或序號取得目的 DLL 的入口。
+        const auto numbered=detail::builtin_numbered_exports(name);
+        for(unsigned ordinal=1;ordinal<numbered.size();++ordinal){
+            if(numbered[ordinal].empty())continue;
+            if(const auto entry=forwarded_exports.find(std::string(numbered[ordinal]));entry!=forwarded_exports.end()){
+                const auto ordinal_key="#"+std::to_string(ordinal);
+                const auto [bound,inserted]=forwarded_exports.emplace(ordinal_key,entry->second);
+                if(!inserted && bound->second!=entry->second)throw ModuleError(193,"具名轉送與序號轉送的目標不同");
+                targets.erase(ordinal_key);
+            }
+        }
+        for(const auto& symbol:msvcp_iostream::tables(name))targets.erase(symbol);
+        for(const auto symbol:msvcp_facet_tables::own_tables(name))targets.erase(std::string(symbol));
+        for(const auto symbol:msvcp_streambuf::own_table_symbols(name))targets.erase(std::string(symbol));
+        if(name=="msvcp80.dll")for(const auto symbol:msvcp_streambuf::table_symbols)
+            forwarded_exports.emplace(symbol,"msvcp90.dll."+std::string(symbol));
+        const auto provider=detail::builtin_provider_family(name);
+        const auto& catalog=detail::builtin_export_catalog();
+        if(const auto common=catalog.find(provider);slot->second.distinct_exports && common!=catalog.end()){
+            for(auto it=targets.begin();it!=targets.end();){
+                const auto& symbol=it->first;
+                if(!symbol.starts_with('#') && common->second.contains(symbol) && resolve_service(provider,symbol,false).value==it->second){
+                    forwarded_exports.emplace(symbol,std::string(provider)+"."+symbol);
+                    it=targets.erase(it);
+                }else ++it;
             }
         }
         std::map<std::uint64_t,BuiltinSystemCall> system_calls;
@@ -642,14 +1100,53 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
                 system_calls.at(target).stack_bytes=detail::nt_entry_stack_bytes(service);
             }
         }
-        auto headers=builtin_headers(base,name,x86_,slot->second.pointer_rva,targets,system_calls,callback_return_.value+0xf8,forwarded_exports);
+        auto headers=builtin_headers(base,name,x86_,slot->second.pointer_rva,targets,system_calls,callback_return_.value+0xf8,forwarded_exports,
+                                     trace_services_.empty() && !startup_profile::enabled(),
+                                     crt_version_exports::initial_values(compat_version_.major,compat_version_.minor,compat_version_.build),runtime_.processor_count);
+        if(name=="ntoskrnl.exe" && memory.mapped(GuestAddress{0x7ffe0000})){
+            const auto offset=builtin_constant_address(name,"KeTickCount").value-base;
+            memory.read(GuestAddress{0x7ffe0320},std::span(headers.bytes).subspan(offset,12));
+        }
+        if(msvcp_launch::owner(name)){
+            const unsigned width=x86_?4U:8U;
+            const auto private_base=msvcp_numeric_lifetime::money_image_address(x86_);
+            const auto locators=private_base+runtime_.builtin_images.at(private_base).export_names.at("pad_locators");
+            const auto locator=memory.load(GuestAddress{locators+(name=="msvcp120.dll"?width:0)},static_cast<std::uint8_t>(8*width));
+            const auto pure=resolve("crt","_purecall").value;
+            const auto at=detail::builtin_constant_rva+msvcp_facet_tables::basic_ios_area-16;
+            for(unsigned i=0;i<width;++i){
+                headers.bytes.at(at+i)=static_cast<std::uint8_t>(locator>>(i*8));
+                headers.bytes.at(at+width+i)=static_cast<std::uint8_t>(pure>>(i*8));
+            }
+        }
+        if(!msvcp_facet_tables::own_tables(name).empty())
+            write_msvcp_facet_tables(memory,name,std::span(headers.bytes).subspan(detail::builtin_constant_rva,msvcp_iostream::readonly_size(name)));
+        if(!msvcp_streambuf::own_table_symbols(name).empty())
+            write_msvcp_streambuf_tables(name,std::span(headers.bytes).subspan(detail::builtin_constant_rva,4096));
         // 可寫資料的初值隨映像一起發布，IAT 與 GetProcAddress 之後可使用同一份資料。
-        const auto writable=builtin_writable_exports(name);
+        if(!msvcp_standard_outputs::streams(name,x86_).empty())
+            msvcp_standard_outputs::copy_initial(*msvcp100_,memory,msvcp_detail::stream_version(name),
+                std::span(headers.bytes).subspan(headers.writable,4096));
+        const auto writable=builtin_writable_exports(name,x86_);
         for(std::size_t i=0;i<writable.size();++i){
             const auto& entry=writable[i];
-            if(entry.initializer_symbol.empty())continue;
-            const auto source=resolve_service(entry.initializer_module,entry.initializer_symbol,true);
-            const auto value=entry.copy_pointer_value ? memory.load(source,x86_?32:64) : source.value;
+            std::uint64_t value;
+            if(entry.x86_name==msvcp_classic::classic_cell[0] || entry.x86_name==msvcp_classic::current_cell[0]){
+                value=initial_msvcp_classic(memory,name);
+            }else if(entry.x86_name=="_pctype" || entry.x86_name=="_pwctype"){
+                const auto* owner=crt_token::provider(name);
+                value=memory.load(GuestAddress{runtime_base_.value+crt_ctype_boot_cell(owner->slot,entry.x86_name=="_pwctype")},x86_?32:64);
+            }else if(entry.initializer_symbol.empty())continue;
+            else if(entry.copy_pointer_value){
+                value=memory.load(resolve_service(entry.initializer_module,entry.initializer_symbol,true),x86_?32:64);
+            }else if(entry.initializer_module==name || (entry.initializer_module==detail::builtin_provider_family(name) &&
+                    entry.x86_name.starts_with("?_Ptr_"))){
+                // 自身尚未發布，從本次生成的 EAT 取得真正公開的函式位址。
+                value=base+headers.ordinals.at(headers.names.at(std::string(entry.initializer_symbol)));
+            }else{
+                const auto dependency=load_module(memory,u"C:\\Windows\\System32\\"+utf8_to_utf16(entry.initializer_module),0,created,{},state);
+                value=module_export(memory,dependency,entry.initializer_symbol,std::nullopt,created,0,state);
+            }
             for(unsigned byte=0;byte<(x86_?4U:8U);++byte)
                 headers.bytes[headers.writable+i*8+byte]=static_cast<std::uint8_t>(value>>(byte*8));
         }
@@ -658,6 +1155,7 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
         RuntimeImage image;image.base=base;image.size=headers.bytes.size();
         image.path=(system_driver?u"C:\\Windows\\System32\\drivers\\":u"C:\\Windows\\System32\\")+utf8_to_utf16(name);
         image.provider_data_rva=static_cast<std::uint32_t>(headers.provider_data);image.provider_data_size=static_cast<std::uint32_t>(headers.provider_data_size);
+        if(name=="ntoskrnl.exe")image.provider_data_used=image.provider_data_size;
         // 檔案開啟與載入共用同一份引擎 PE；不取用微軟二進位，也不複製已被客體改寫的頁面。
         if(const auto error=publish_module_file(image.path,headers.bytes))throw ModuleError(error,"無法建立內建模組的唯讀檔案來源");
         image.export_names=std::move(headers.names);image.export_ordinals=std::move(headers.ordinals);
@@ -674,7 +1172,37 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
             if(headers.provider_data_size){memory.map(GuestAddress{base+headers.provider_data},headers.provider_data_size,permission(Access::Read),std::span(headers.bytes).subspan(headers.provider_data,headers.provider_data_size));provider_mapped=true;}
             memory.map(GuestAddress{base+headers.resource},headers.bytes.size()-headers.resource,permission(Access::Read),std::span(headers.bytes).subspan(headers.resource));readonly_mapped=true;
             runtime_.builtin_images.emplace(base,std::move(image));runtime_.modules.emplace(name,base);
-        }catch(...){if(readonly_mapped)memory.unmap(GuestAddress{base+headers.resource});if(provider_mapped)memory.unmap(GuestAddress{base+headers.provider_data});if(data_mapped)memory.unmap(GuestAddress{base+headers.writable});if(code_mapped)memory.unmap(GuestAddress{base+headers.code});memory.unmap(GuestAddress{base});runtime_.builtin_images.erase(base);throw;}
+            if(!crt_lowio_exports::exports(name,x86_).empty()){
+                const auto& blocks=crt_locale_exports::provider(name)->version>=80?runtime_.versioned_lowio_blocks:runtime_.lowio_blocks;
+                const auto table=base+headers.writable+crt_lowio_exports::table.offset;
+                const unsigned width=x86_?4U:8U;
+                for(unsigned i=0;i<blocks.size();++i)if(blocks[i])
+                    memory.store(GuestAddress{table+i*width},static_cast<std::uint8_t>(width*8),blocks[i]);
+            }
+            if(const auto* owner=crt_token::provider(name);owner && crt_ctype_tables::owns(*owner))
+                for(const auto& [id,thread]:threads_.items){(void)thread;sync_crt_thread_state(memory,id);}
+            const auto stream_version=msvcp_detail::stream_version(name);
+            if(stream_version && stream_version<100 && !msvcp_standard_outputs::streams(name,x86_).empty()){
+                GuestState bootstrap{};
+                register_msvcp_classic_cleanup(state?*state:bootstrap,memory,name,stream_version);
+            }
+            // 模組的 EAT 入口可被偵錯器下斷點。常駐程式經同一入口傳遞通知；
+            // 模組尚未具現化時，各格預設指向私有實作。
+            if(const auto* owner=crt_search::nlg_owner(name);owner && name!="msvcr120_app.dll" &&
+               name!="vcruntime140.dll" && (!x86_ || name!="vcruntime140_1.dll")){
+                const auto private_base=crt_search::image_address(x86_);
+                const std::string prefix=name=="vcruntime140_1.dll"?"frameFh4":std::string(owner->prefix);
+                const auto sites=private_base+runtime_.builtin_images.at(private_base).export_names.at(prefix+"NlgSites");
+                const auto& published=runtime_.builtin_images.at(base);
+                const auto width=x86_?4U:8U;
+                const std::array labels{x86_?"_NLG_Dispatch2":"__NLG_Dispatch2",
+                                        x86_?"_NLG_Return":"__NLG_Return2","_NLG_Return2"};
+                for(unsigned i=0;i<(x86_?3U:2U);++i){
+                    const auto rva=published.export_ordinals.at(published.export_names.at(labels[i]));
+                    memory.store(GuestAddress{sites+i*width},static_cast<std::uint8_t>(width*8),base+rva);
+                }
+            }
+        }catch(...){if(readonly_mapped)memory.unmap(GuestAddress{base+headers.resource});if(provider_mapped)memory.unmap(GuestAddress{base+headers.provider_data});if(data_mapped)memory.unmap(GuestAddress{base+headers.writable});if(code_mapped)memory.unmap(GuestAddress{base+headers.code});memory.unmap(GuestAddress{base});runtime_.builtin_images.erase(base);runtime_.modules.erase(name);throw;}
         if(state)notify_dll(*state,memory,runtime_.builtin_images.at(base),1);
         return base;
     }

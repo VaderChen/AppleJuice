@@ -92,6 +92,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_property_sheet(GuestState& 
             if(const auto apply=gui_child(handle,0x3021);apply){gui_set_window_enabled(gui_.windows.at(apply),std::any_of(sheet.pages.begin(),sheet.pages.end(),[](const auto& p){return p.dirty;}));present_gui(apply);}
             arg.return_to(state,0);return std::nullopt;
         }
+        if(message==0x475){ // PSM_ISDIALOGMESSAGE
+            const auto page=sheet.pages[sheet.selected].window;
+            start_callbacks(state,memory,{{resolve("internal-comctl-array","SheetDialogMessage").value,{handle,page,arg(3),sheet.wide}}},Continuation::ReturnCallback);
+            return std::nullopt;
+        }
         if(message==0x476){arg.return_to(state,sheet.pages[sheet.selected].window);return std::nullopt;}
         // 屬性頁只接管自身的選頁／確認流程；圖示與一般視窗訊息沿用共用預設程序。
         if(message!=0x110 && message!=0x465 && message!=0x111 && message!=0x10 && message!=0x46e){

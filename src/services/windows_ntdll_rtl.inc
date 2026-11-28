@@ -45,8 +45,6 @@ constexpr RtlForward rtl_forwards[]{
     {"RtlAbsoluteToSelfRelativeSD","advapi32.dll","MakeSelfRelativeSD"},
     {"RtlSelfRelativeToAbsoluteSD","advapi32.dll","MakeAbsoluteSD"},
     {"RtlImpersonateSelf","advapi32.dll","ImpersonateSelf"},
-    {"RtlLocalTimeToSystemTime","kernel32.dll","LocalFileTimeToFileTime"},
-    {"RtlSystemTimeToLocalTime","kernel32.dll","FileTimeToLocalFileTime"},
     {"RtlFlsFree","kernel32.dll","FlsFree",0,0,0,true},
     {"RtlFlsSetValue","kernel32.dll","FlsSetValue"},
     {"RtlDeleteTimer","kernel32.dll","DeleteTimerQueueTimer",0,0,0,true},

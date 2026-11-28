@@ -1,3 +1,4 @@
+#include "named_object_file_name.hpp"
 #include "ansi_codepage.hpp"
 #include "system_object_identity.hpp"
 #include "x64arm/process_identity.hpp"
@@ -187,11 +188,7 @@ std::pair<std::filesystem::path,std::uint32_t> publish_immutable_resource(const 
     }
     return {ns.path/directory_name/name,0};
 }
-std::string object_name(std::u16string_view name) {
-    std::uint64_t a = 14695981039346656037ULL, b = 0x84222325cbf29ce4ULL;
-    for (auto c : name) { a = (a ^ c) * 1099511628211ULL; b = (b ^ (c + 1U)) * 0x100000001b3ULL; }
-    std::ostringstream out; out << "section-" << std::hex << std::setw(16) << std::setfill('0') << a << std::setw(16) << b; return out.str();
-}
+std::string object_name(std::u16string_view name) {return detail::named_object_file_name("section-",name);}
 struct MappingWindow {
     void* data{MAP_FAILED};std::uint64_t size{};
     MappingWindow(std::uint64_t bytes,int flags,int descriptor,std::uint64_t offset):size(bytes){

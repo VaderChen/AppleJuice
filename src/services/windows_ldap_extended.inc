@@ -147,11 +147,55 @@ const auto valid_filter=[](std::string_view filter){
 };
 const auto pointer_function=name.starts_with("ldap_open") || name.starts_with("ldap_sslinit") || name.starts_with("ldap_explode_dn") || name.starts_with("ldap_dn2ufn") || (name.starts_with("ldap_get_values") && !name.starts_with("ldap_get_values_len")) ||
     name=="ldap_first_reference" || name=="ldap_next_reference" || name=="ldap_conn_from_msg" || name.starts_with("ldap_search_init_page") || name=="ber_bvdup";
-const auto message_function=name=="ldap_add" || name=="ldap_addA" || name=="ldap_addW" || name=="ldap_modify" || name=="ldap_modifyA" || name=="ldap_modifyW" || name=="ldap_delete" || name=="ldap_deleteA" || name=="ldap_deleteW" ||
+const auto extended_name=[&](std::string_view base){return name==base || (name.size()==base.size()+1 && name.starts_with(base) && (name.back()=='A' || name.back()=='W'));};
+const bool simple_bind=extended_name("ldap_bind") || extended_name("ldap_simple_bind");
+const auto message_function=simple_bind || name=="ldap_add" || name=="ldap_addA" || name=="ldap_addW" || name=="ldap_modify" || name=="ldap_modifyA" || name=="ldap_modifyW" || name=="ldap_delete" || name=="ldap_deleteA" || name=="ldap_deleteW" ||
     name=="ldap_compare" || name=="ldap_compareA" || name=="ldap_compareW" || name=="ldap_modrdn" || name=="ldap_modrdnA" || name=="ldap_modrdnW" || name=="ldap_modrdn2" || name=="ldap_modrdn2A" || name=="ldap_modrdn2W" ||
     name=="ldap_search" || name=="ldap_searchA" || name=="ldap_searchW" || name=="ldap_result" || name=="ber_printf" || name=="ber_scanf" || name=="ber_flatten";
-const auto extended_name=[&](std::string_view base){return name==base || (name.size()==base.size()+1 && name.starts_with(base) && (name.back()=='A' || name.back()=='W'));};
 try{
+    if(simple_bind){
+        const auto connection=connection_of(arg(0));
+        auto* native=connection->native;
+        if(extended_name("ldap_bind") && u32(3)!=0x80){
+            int status=LDAP_PARAM_ERROR;
+            ldap_set_option(native,LDAP_OPT_RESULT_CODE,&status);
+            return error(ldap_status(status));
+        }
+        const auto dn=text(arg(1));
+        auto secret=text(arg(2));
+        berval credential{secret.size(),secret.data()};
+        int message=-1;
+        const int status=ldap_sasl_bind(native,arg(1)?dn.c_str():nullptr,LDAP_SASL_SIMPLE,&credential,nullptr,nullptr,&message);
+        last_error_=ldap_status(status);
+        return done(status==LDAP_SUCCESS?static_cast<std::uint32_t>(message):UINT32_MAX);
+    }
+    if(extended_name("ldap_sasl_bind") || extended_name("ldap_sasl_bind_s")){
+        const bool synchronous=extended_name("ldap_sasl_bind_s");
+        const auto connection=connection_of(arg(0));
+        if(!arg(2) || !arg(6))return error(89);
+        const auto dn=text(arg(1)),mechanism=text(arg(2));
+        if(mechanism.empty())return error(89);
+        std::string payload=arg(3)?read_berval(arg(3)):std::string{};
+        berval credential{payload.size(),payload.data()};
+        Controls server,client;
+        read_controls(arg(4),server);
+        read_controls(arg(5),client);
+        if(synchronous){
+            memory.store(GuestAddress{arg(6)},bits,0);
+            berval* response=nullptr;
+            const int status=ldap_sasl_bind_s(connection->native,arg(1)?dn.c_str():nullptr,mechanism.c_str(),
+                arg(3)?&credential:nullptr,server.get(),client.get(),&response);
+            std::unique_ptr<berval,decltype(&ber_bvfree)> holder(response,ber_bvfree);
+            if(response)memory.store(GuestAddress{arg(6)},bits,make_berval({response->bv_val?response->bv_val:"",response->bv_len}));
+            return error(ldap_status(status));
+        }
+        memory.store(GuestAddress{arg(6)},32,UINT32_MAX);
+        int message=-1;
+        const int status=ldap_sasl_bind(connection->native,arg(1)?dn.c_str():nullptr,mechanism.c_str(),
+            arg(3)?&credential:nullptr,server.get(),client.get(),&message);
+        if(status==LDAP_SUCCESS)memory.store(GuestAddress{arg(6)},32,static_cast<std::uint32_t>(message));
+        return error(ldap_status(status));
+    }
     if(name=="LdapMapErrorToWin32")return done(win32_error(u32(0)));
     if(name=="LdapUTF8ToUnicode" || name=="LdapUnicodeToUTF8"){
         // (lpSrcStr, cchSrc, lpDestStr, cchDest)：cchSrc 為 -1 時包含結尾 NUL；cchDest 為 0 時回傳所需字元數。

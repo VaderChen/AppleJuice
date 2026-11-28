@@ -1,5 +1,6 @@
 #include "x64arm/windows_services.hpp"
 #include <algorithm>
+#include "crt_frame_layout.h"
 namespace x64arm {
 namespace {
 void floating_state(GuestState& to,const GuestState& from){
@@ -97,6 +98,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_fiber(GuestState& state,Gue
             runtime_.callbacks=std::move(destination.callbacks);runtime_.sorts=std::move(destination.sorts);exceptions_.stack=std::move(destination.exceptions);sync_msvc_uncaught(memory);runtime_.fls_values=destination.fls_values;sync_fls_mirror(memory,thread.teb,runtime_.fls_values);
             for(auto& frame:runtime_.callbacks)thread_state(frame.saved,previous);
             destination.active_thread=threads_.current;destination.last_thread=threads_.current;thread.fiber=target->first;
+            const auto cells=destination.msvc_exception_cells;
+            memory.store(GuestAddress{thread.teb+(x86_?CRT_FRAME_VIEW32:CRT_FRAME_VIEW64)},bits,
+                         cells?cells+unit*CRT_FRAME_EXCEPTION_SLOTS:0);
             memory.store(GuestAddress{fiber_cell},bits,thread.fiber);memory.store(GuestAddress{thread.teb+unit},bits,destination.stack_base+destination.stack_size);memory.store(GuestAddress{thread.teb+unit*2},bits,destination.stack_guard.limit(destination.stack_base));
             memory.store(GuestAddress{thread.teb+(x86_?0xf78U:0x1748U)},32,destination.stack_guard.guarantee);
             if(x86_)memory.store(GuestAddress{thread.teb},32,destination.exception_list);

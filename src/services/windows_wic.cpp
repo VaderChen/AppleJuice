@@ -1,6 +1,7 @@
 // Windows Imaging Component（windowscodecs.dll）：IWICImagingFactory 與解碼、串流、格式轉換、縮放、點陣圖。
 // 影像解碼沿用 D3DX／GDI+ 共用的 texture_image::decode（DDS 原生；PNG、JPEG、TIFF、GIF、BMP 經 macOS ImageIO），
 // 有 DXGI 對應的像素格式轉換與縮放沿用 texture_image::transform；24bpp、預乘 alpha、灰階另行處理。
+#include "pixel_ops.hpp"
 #include "service_callback_task.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_paths.hpp"
@@ -99,7 +100,7 @@ struct Image {std::uint32_t width{},height{};Guid format{};std::vector<std::uint
 std::vector<std::uint8_t> to_rgba8(const Image& image){
     const auto& f=*find_format(image.format);const std::size_t count=std::size_t(image.width)*image.height;std::vector<std::uint8_t> out(count*4,255);
     const auto* s=image.bytes.data();
-    const auto unpremultiply=[](std::uint8_t c,std::uint8_t a){return a?static_cast<std::uint8_t>(std::min(255U,(unsigned(c)*255U+a/2U)/a)):std::uint8_t{0};};
+    const auto unpremultiply=[](std::uint8_t c,std::uint8_t a){return pixel_ops::unpremultiply_channel(c,a);};
     for(std::size_t i=0;i<count;++i){
         auto* d=out.data()+i*4;
         if(f.id==formats[0].id || f.id==formats[1].id || f.id==formats[2].id){d[0]=s[i*4+2];d[1]=s[i*4+1];d[2]=s[i*4];d[3]=f.id==formats[2].id?255:s[i*4+3];}
@@ -114,7 +115,7 @@ std::vector<std::uint8_t> to_rgba8(const Image& image){
 }
 std::vector<std::uint8_t> from_rgba8(std::span<const std::uint8_t> rgba,const PixelFormat& f,std::size_t count){
     std::vector<std::uint8_t> out(count*(f.bits/8));
-    const auto premultiply=[](std::uint8_t c,std::uint8_t a){return static_cast<std::uint8_t>((unsigned(c)*a+127U)/255U);};
+    const auto premultiply=[](std::uint8_t c,std::uint8_t a){return pixel_ops::premultiply_channel(c,a);};
     for(std::size_t i=0;i<count;++i){
         const auto* s=rgba.data()+i*4;std::uint8_t r=s[0],g=s[1],b=s[2];const auto a=s[3];
         if(f.premultiplied){r=premultiply(r,a);g=premultiply(g,a);b=premultiply(b,a);}

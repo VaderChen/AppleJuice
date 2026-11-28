@@ -29,7 +29,11 @@ struct Extension {
     bool operator==(const Extension&)const=default;
 };
 // System／Compact／PerfInfo 的 group/version 與額外 header 保留原值；不捏造 GUID。
-enum class Kind {Modern,Classic,System,Compact,PerfInfo};
+enum class Kind {Modern,Classic,System,Compact,PerfInfo,Instance};
+inline constexpr bool is_classic(Kind k){return k==Kind::Classic || k==Kind::Instance;}
+// EVENT_HEADER_EXT_TYPE_INSTANCE_INFO 在 EVENT_RECORD 是延伸項目，在 ETL 與 EVENT_TRACE 是固定欄位。
+inline constexpr std::uint16_t instance_info_type=4;
+inline constexpr unsigned instance_info_size=24;
 struct Record {
     Kind kind{Kind::Modern};bool x86{};
     std::uint16_t flags{},property{},version{};

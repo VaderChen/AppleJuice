@@ -150,7 +150,7 @@
                     if(!query->visibility_pooled){const auto view=view_of(arg(1));query->visibility_planned=0;visibility_zero(context,query,view,0);}
                     bind_one(context,"Visibility",arg(1));}
             }else if(symbol=="End"){
-                require(binding(context,"Predicate")!=arg(1));require(type==0 || type==2 || query->query_active);query->query_active=false;query->query_ready=false;query->query_fence.reset();query->query_timestamp.reset();query->query_polls=0;query->query_end_ticket=0;const auto sequence=query->sequence;
+                require(binding(context,"Predicate")!=arg(1));require(type==0 || type==2 || query->query_active);query->query_active=false;query->query_ready=false;query->query_issued=true;query->query_fence.reset();query->query_timestamp.reset();query->query_polls=0;query->query_end_ticket=0;const auto sequence=query->sequence;
                 // 事件查詢：提交後取完成旗標，GetData 輪詢旗標。Chromium／ANGLE 以此當 fence，每幀數十次；
                 // 同步等待 GPU 閒置會把 GPU 程序卡在每次 End（Steam 實測每次約 0.4 ms）。
                 static const bool trace_state=std::getenv("X64ARM_TRACE_GRAPHICS_STATE")!=nullptr;
@@ -180,6 +180,10 @@
                 }},false);
                 if(type==1 || type==5)bind_one(context,"Visibility",0);
             }else {require(!context->context_type);
+                // 尚未發出（建立後沒有 End 過）或仍在 Begin／End 之間的查詢沒有結果可等：回 DXGI_ERROR_INVALID_CALL，不是 S_FALSE。
+                // 仁王的渲染執行緒第一幀就輪詢前幾幀用的計時查詢（從未 End），以「回傳 S_FALSE 就再等」的迴圈等待；回 S_FALSE 會永遠等不到。
+                if(!query->query_issued || query->query_active){result=0x887a0001U;}
+                else {
                 if(query->query_fence && query->query_fence->load(std::memory_order_acquire)){
                     if(type==1 || type==5){
                         // fence 已完成：只讀本查詢的取樣範圍，不等待同一緩衝上較新的批次，也不排空命令執行緒。
@@ -226,7 +230,8 @@
                     else if(backstop && donotflush_backstop)flush_covering(context,query->query_end_ticket);
                     result=1;
                 }
-                else{require(!arg(2) || u32(3)==query->query_size);if(arg(2))memory.write(GuestAddress{arg(2)},query->query_data);}}
+                else{require(!arg(2) || u32(3)==query->query_size);if(arg(2))memory.write(GuestAddress{arg(2)},query->query_data);}
+                }}
         }
         else if(symbol.size()>2 && (symbol.starts_with("VS") || symbol.starts_with("PS") || symbol.starts_with("GS") || symbol.starts_with("HS") || symbol.starts_with("DS") || symbol.starts_with("CS")) && (symbol.substr(2).starts_with("Set") || symbol.substr(2).starts_with("Get"))){
             graphics_handled=true;auto context=typed(arg(0),Kind::Context);const auto stage=stage_index(symbol);const auto what=std::string(symbol.substr(5));const auto name=stage_names[stage]+what;const bool set=symbol.substr(2).starts_with("Set");
@@ -621,7 +626,7 @@
         }else if(symbol=="IASetIndexBuffer" || symbol=="IAGetIndexBuffer"){
             graphics_handled=true;auto context=typed(arg(0),Kind::Context);if(symbol=="IASetIndexBuffer"){require(d3d11_index_format_allowed(arg(1),u32(2)));if(arg(1)){const auto buffer=typed(arg(1),Kind::BufferObject);require(d3d11_index_buffer_bindable(*context,*buffer));}bind_one(context,"Index",arg(1));context->index_format=u32(2);context->index_offset=u32(3);}else{if(arg(1)){auto ptr=binding(context,"Index");if(ptr)hold(ptr);write_pointer(arg(1),ptr);}if(arg(2))memory.store(GuestAddress{arg(2)},32,context->index_format);if(arg(3))memory.store(GuestAddress{arg(3)},32,context->index_offset);}
         }else if(symbol=="IASetPrimitiveTopology" || symbol=="IAGetPrimitiveTopology"){
-            graphics_handled=true;auto context=typed(arg(0),Kind::Context);if(symbol=="IASetPrimitiveTopology"){require(u32(1)<=5 || (u32(1)>=10 && u32(1)<=13) || (u32(1)>=33 && u32(1)<=64));context->topology=u32(1);}else memory.store(GuestAddress{arg(1)},32,context->topology);
+            graphics_handled=true;auto context=typed(arg(0),Kind::Context);if(symbol=="IASetPrimitiveTopology"){context->topology=u32(1);} // 無回傳值：列舉以外的值照樣記下，之後的繪製不產生圖元（見 MetalGl::graphics_draw）。else memory.store(GuestAddress{arg(1)},32,context->topology);
         }else if(symbol=="SOSetTargets" || symbol=="SOGetTargets"){
             graphics_handled=true;auto context=typed(arg(0),Kind::Context);const auto count=u32(1);require(count<=4);
             if(symbol=="SOSetTargets"){
@@ -653,7 +658,7 @@
             const auto& desc=arguments->resource->desc;
             if(arguments->device!=context->device || !(desc.misc&0x10U) || (offset&3U) || std::uint64_t{offset}+size>desc.width)bridge.last_error=std::string(symbol)+" 的參數 buffer、旗標或 offset 不合法";
             else if(dispatch){
-                const auto& stage=draw_state(context).stages[5];auto resource=arguments->resource;
+                const auto& stage=d3d11_draw_state(bridge,context,D3D11DrawScope::Compute,symbol).stages[5];auto resource=arguments->resource;
                 if(direct_submit(context)){context->native->graphics_dispatch_indirect(stage,resource,offset);count_direct(context,0,1);}
                 else submit(context,recorded_dispatch_indirect(stage,resource,offset));
             }else{
@@ -666,7 +671,8 @@
             graphics_handled=true;auto context=typed(arg(0),Kind::Context);const auto& draw=draw_state(context);require(bool(draw.vertices[0].resource));
             submit(context,recorded_draw_auto(draw));
         }else if(symbol=="Dispatch"){
-            graphics_handled=true;auto context=typed(arg(0),Kind::Context);const auto& stage=draw_state(context).stages[5];const std::array groups{u32(1),u32(2),u32(3)};
+            // 只建運算階段（與立即內容的前端路徑相同）：延遲內容不走前端路徑，原本每次 Dispatch 都重建整組繪製狀態（仁王每幀約 300 次、每次約 11 µs）。
+            graphics_handled=true;auto context=typed(arg(0),Kind::Context);const auto& stage=d3d11_draw_state(bridge,context,D3D11DrawScope::Compute,symbol).stages[5];const std::array groups{u32(1),u32(2),u32(3)};
             if(direct_submit(context)){context->native->graphics_dispatch_retained(stage,groups);count_direct(context,0,1);}
             else submit(context,recorded_dispatch(stage,groups));
         }else if(symbol=="ClearRenderTargetView" || symbol=="ClearDepthStencilView"){

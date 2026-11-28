@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <map>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace x64arm {
@@ -13,7 +14,9 @@ namespace x64arm {
 // 每個圖元的輸出為頂點數、斷帶次數，接著是各頂點的帶號與暫存器。
 // 最後一筆是越額寫入的隔離區，不計入送出的頂點數。
 struct GeometryStreamModule {
-    struct Interface {uint32_t reg,component,width;bool input,position;};
+    // layer：0 一般暫存器；9／10 為 GS 輸出的 SV_RenderTargetArrayIndex／SV_ViewportArrayIndex（SPIR-V BuiltIn Layer／ViewportIndex），
+    // 與 position 一樣排在一般輸出暫存器之後，由光柵化端的頂點結構輸出成 [[render_target_array_index]]／[[viewport_array_index]]。
+    struct Interface {uint32_t reg,component,width;bool input,position;uint32_t layer{};};
     std::vector<Interface> interface;
     std::vector<uint32_t> words;
     uint32_t input_vertices{},max_vertices{},input_registers{},output_registers{};
@@ -52,7 +55,7 @@ inline GeometryStreamModule spirv_geometry_stream(const std::vector<uint32_t>& s
     };
     uint32_t uint_type=0,bool_type=0,uint3=0,entry=0;
     std::map<uint32_t,uint32_t> constants;
-    struct Field {uint32_t id,type,scalar,width,reg,component;bool input,position;};
+    struct Field {uint32_t id,type,scalar,width,reg,component;bool input,position;uint32_t layer{};};
     std::vector<Field> fields;
     // 輸入與輸出依 location 和 component 分開保存，支援多個語意共用暫存器。
     for(size_t at=5;at<source.size();){
@@ -69,25 +72,27 @@ inline GeometryStreamModule spirv_geometry_stream(const std::vector<uint32_t>& s
             if(t.columns!=1 || t.width!=32 || t.vecsize>4 ||
                (input?(t.array.size()!=1 || !t.array_size_literal[0] || t.array[0]!=result.input_vertices):!t.array.empty()))
                 throw std::invalid_argument("幾何介面需要 32 位元純量或向量");
-            bool position=false;
+            bool position=false;uint32_t layer=0;
             if(reflect.has_decoration(id,DecorationBuiltIn)){
                 const auto builtin=reflect.get_decoration(id,DecorationBuiltIn);
                 if(builtin==BuiltInPointSize && !input) {at+=size;continue;}
-                if(builtin!=BuiltInPosition)throw std::invalid_argument("幾何系統值未映射");
-                position=true;
+                if(!input && (builtin==BuiltInLayer || builtin==BuiltInViewportIndex) && t.vecsize==1)layer=builtin;
+                else if(builtin!=BuiltInPosition)throw std::invalid_argument("幾何系統值未映射（SPIR-V BuiltIn "+std::to_string(builtin)+(input?"，輸入）":"，輸出）"));
+                else position=true;
             }else if(!reflect.has_decoration(id,DecorationLocation))throw std::invalid_argument("幾何介面缺少 location");
             auto reg=reflect.get_decoration(id,DecorationLocation),component=reflect.get_decoration(id,DecorationComponent);
             if(reg>32 || component+t.vecsize>4)throw std::invalid_argument("幾何暫存器範圍不合法");
             uint32_t type=reflect.get_type(p[1]).parent_type;
             if(input)type=reflect.get_type(type).parent_type;
             const auto scalar=t.vecsize==1?type:uint32_t(reflect.get_type(type).parent_type);
-            if(!position){auto& count=input?result.input_registers:result.output_registers;count=std::max(count,reg+1);}
-            fields.push_back({id,type,scalar,t.vecsize,reg,component,input,position});
+            if(!position && !layer){auto& count=input?result.input_registers:result.output_registers;count=std::max(count,reg+1);}
+            fields.push_back({id,type,scalar,t.vecsize,reg,component,input,position,layer});
         }
         at+=size;
     }
     for(auto& f:fields)if(f.position)f.reg=(f.input?result.input_registers:result.output_registers)++;
-    for(const auto& f:fields)result.interface.push_back({f.reg,f.component,f.width,f.input,f.position});
+    for(auto& f:fields)if(f.layer){f.reg=result.output_registers++;f.component=0;}
+    for(const auto& f:fields)result.interface.push_back({f.reg,f.component,f.width,f.input,f.position,f.layer});
     if(!uint_type){uint_type=next++;put(globals,OpTypeInt,{uint_type,32,0});}
     if(!bool_type){bool_type=next++;put(globals,OpTypeBool,{bool_type});}
     if(!uint3){uint3=next++;put(globals,OpTypeVector,{uint3,uint_type,3});}

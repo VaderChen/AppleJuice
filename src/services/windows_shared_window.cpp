@@ -612,6 +612,19 @@ std::optional<SharedWindowInfo> WindowsServices::shared_gui_window(std::uint64_t
     const auto owner = __atomic_load_n(&slot.owner, __ATOMIC_ACQUIRE);
     if (owner != process_id() && !remote_process_available(owner))
         return std::nullopt;
+    // 擁有者識別碼等於本程序、但本程序沒有配置過這個 HWND：是先前同一識別碼的程序被強制結束後留下的槽位（客體程序識別碼會重用）。
+    // 原本「擁有者是自己」一律視為有效，新實例的 FindWindow／EnumWindows 會找到前一世的視窗——以視窗類別偵測重複啟動的程式
+    //（仁王）因此在啟動 5 秒內自行結束。這裡回收該槽位；本程序自己的視窗一定在 allocated 內（allocate_gui_window）。
+    if (owner == process_id() && !shared_windows_->allocated.contains(handle)) {
+        std::lock_guard lock(*shared_windows_);
+        if (__atomic_load_n(&slot.handle, __ATOMIC_ACQUIRE) == handle &&
+            __atomic_load_n(&slot.owner, __ATOMIC_ACQUIRE) == owner && !shared_windows_->allocated.contains(handle)) {
+            __atomic_store_n(&slot.handle, 0U, __ATOMIC_RELEASE);
+            __atomic_store_n(&slot.sequence, 0U, __ATOMIC_RELEASE);
+            __atomic_store_n(&slot.frame, 0U, __ATOMIC_RELEASE);
+        }
+        return std::nullopt;
+    }
     const auto snapshot = [&]() -> std::optional<SharedWindowInfo> {
         const auto before = __atomic_load_n(&slot.sequence, __ATOMIC_ACQUIRE);
         if (!before || (before & 1))
@@ -823,6 +836,10 @@ std::uint64_t WindowsServices::find_gui_window(GuestMemory& memory,const Windows
             auto w=shared_gui_window(h,false);
             if(!w || !allowed_gui_window(*w) || w->desktop!=desktop || w->parent!=target ||
                (atom && w->class_atom!=atom) || (cls && !equal(w->class_name.data(),*cls)))continue;
+            // 診斷：X64ARM_TRACE_FIND_WINDOW=1 列出命中的他程序視窗（擁有者識別碼、是否等於本程序、類別），用來查殘留視窗。
+            if(static const bool trace=std::getenv("X64ARM_TRACE_FIND_WINDOW")!=nullptr;trace)
+                std::fprintf(stderr,"[find_window] hit=0x%llx owner=%u self=%u thread=0x%llx visible=%u class=%s\n",static_cast<unsigned long long>(h),w->process,process_id(),
+                    static_cast<unsigned long long>(w->thread),w->visible,utf16_to_utf8(std::u16string(w->class_name.data())).c_str());
             if(!caption)return h;
             if(w->title[w->title.size()-2]){
                 std::lock_guard lock(*shared_windows_);

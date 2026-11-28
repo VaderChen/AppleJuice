@@ -1,20 +1,360 @@
 #pragma once
+#include <algorithm>
+#include "msvcp_standard_outputs.hpp"
+#include "msvcp_position_cells.hpp"
+#include "msvcp_fiopen.hpp"
 
 #include "builtin_crt_forwarded_exports.hpp"
+#include "builtin_numbered_exports.hpp"
+#include "msvcp_locimp_facet.hpp"
+#include "msvcp_classic_locale.hpp"
 
 namespace x64arm::detail {
 
 #include "builtin_d3dx10_forwarded_names.inc"
+#include "builtin_unicows_forwarded_names.inc"
+#include "builtin_updspapi_forwarded_names.inc"
+#include "builtin_mscat32_forwarded_names.inc"
+#include "builtin_comctl_string_forwarded_names.inc"
+
+// WMI 的傳統事件追蹤入口與 Advapi32 共用 logger、提供者、消費者及客體回呼。
+inline constexpr ForwardedExportName wmi_trace_names[]{
+    {"CloseTrace",3},
+    {"ControlTraceA",3},
+    {"ControlTraceW",3},
+    {"CreateTraceInstanceId",3},
+    {"EnableTrace",3},
+    {"GetTraceEnableFlags",3},
+    {"GetTraceEnableLevel",3},
+    {"GetTraceLoggerHandle",3},
+    {"OpenTraceA",3},
+    {"OpenTraceW",3},
+    {"ProcessTrace",3},
+    {"QueryAllTracesA",3},
+    {"QueryAllTracesW",3},
+    {"RegisterTraceGuidsA",3},
+    {"RegisterTraceGuidsW",3},
+    {"RemoveTraceCallback",3},
+    {"SetTraceCallback",3},
+    {"StartTraceA",3},
+    {"StartTraceW",3},
+    {"TraceEvent",3},
+    {"TraceEventInstance",3},
+    {"UnregisterTraceGuids",3},
+};
+inline constexpr ForwardedExports wmi_trace_forwarders[]{
+    {"wmi.dll","advapi32.dll",wmi_trace_names}
+};
+
+// URLMon 的私有序號沿用 Propsys 的公開屬性轉換。
+inline constexpr ForwardedExportName urlmon_property_names[]{
+    {"#328",3,"VariantCompare"},{"#329",3,"VariantToGUID"},{"#331",3,"InitPropVariantFromBuffer"},
+    {"#335",3,"InitVariantFromBuffer"},{"#350",3,"PropVariantToGUID"},{"#362",3,"InitVariantFromGUIDAsString"},
+    {"#363",3,"InitVariantFromResource"},{"#387",3,"VariantToUInt32WithDefault"}
+};
+inline constexpr ForwardedExports urlmon_property_forwarders[]{
+    {"urlmon.dll","propsys.dll",urlmon_property_names}
+};
+
+// CryptDll 的 MD5 與 Advapi32 共用呼叫端提供的摘要狀態。
+inline constexpr ForwardedExportName cryptdll_digest_names[]{
+    {"MD5Final",3},{"MD5Init",3},{"MD5Update",3}
+};
+inline constexpr ForwardedExports cryptdll_forwarders[]{
+    {"cryptdll.dll","advapi32.dll",cryptdll_digest_names}
+};
+
+inline constexpr ForwardedExportName rich_edit_text_iids[]{
+    {"IID_ITextHost",3},{"IID_ITextHost2",3},{"IID_ITextServices",3}
+};
+inline constexpr ForwardedExports rich_edit_forwarders[]{
+    {"msftedit.dll","riched20.dll",rich_edit_text_iids}
+};
 
 // VC14 主 DLL 原有的 char16_t／char32_t + char 相容名稱，與 codecvt 輔助 DLL 共用同一份可寫 id。
 inline constexpr ForwardedExportName codecvt_char_ids[]{
     {"?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A",3},
     {"?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A",3}
 };
+// 混合模式 CRT 依版本轉回原生 DLL，共用相同的 facet 識別碼、鎖及物件。
+inline constexpr ForwardedExportName managed_attachment_names[]{
+    {"?_Nomemory@std@@YAXXZ",3},
+    {msvcp_position_cells::bad_offset.getter32,1},{msvcp_position_cells::bad_offset.getter64,2},
+    {msvcp_position_cells::position_zero.getter32,1},{msvcp_position_cells::position_zero.getter64,2},
+    {msvcp_standard_outputs::sync_getter(true),1},{msvcp_standard_outputs::sync_getter(false),2},
+    {"?_Init_cnt_func@Init@ios_base@std@@CAAAHXZ",1},{"?_Init_cnt_func@Init@ios_base@std@@CAAEAHXZ",2},
+    {"?_Init_ctor@Init@ios_base@std@@CAXPAV123@@Z",1},{"?_Init_ctor@Init@ios_base@std@@CAXPEAV123@@Z",2},
+    {"?_Init_dtor@Init@ios_base@std@@CAXPAV123@@Z",1},{"?_Init_dtor@Init@ios_base@std@@CAXPEAV123@@Z",2},
+    {"?_Ios_base_dtor@ios_base@std@@CAXPAV12@@Z",1},{"?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z",2},
+    {"?_Addstd@ios_base@std@@SAXPAV12@@Z",1},{"?_Addstd@ios_base@std@@SAXPEAV12@@Z",2},
+    {"?_Index_func@ios_base@std@@CAAAHXZ",1},{"?_Index_func@ios_base@std@@CAAEAHXZ",2},
+    {"?_Id_func@?$codecvt@GDH@std@@SAAAVid@locale@2@XZ",1},{"?_Id_func@?$codecvt@GDH@std@@SAAEAVid@locale@2@XZ",2},
+    {"?_Id_func@?$codecvt@_WDH@std@@SAAAVid@locale@2@XZ",1},{"?_Id_func@?$codecvt@_WDH@std@@SAAEAVid@locale@2@XZ",2},
+    {msvcp_locimp::attachments[1].win32,1},{msvcp_locimp::attachments[1].win64,2}};
+inline constexpr auto managed_facet_names=[]{
+    constexpr auto count=[]{
+        std::size_t n=std::size(managed_attachment_names)+2*(msvcp_standard_outputs::outputs.size()+std::size(msvcp_fiopen::shared));
+        for(const auto& e:msvcp_classic::entries)if(e.managed)n+=e.win32==e.win64?1:2;
+        return n;
+    }();
+    std::array<ForwardedExportName,count> names{};
+    auto at=std::copy(std::begin(managed_attachment_names),std::end(managed_attachment_names),names.begin());
+    for(const auto& entry:msvcp_fiopen::shared){
+        *at++={entry.win32,1};
+        *at++={entry.win64,2};
+    }
+    for(const auto& stream:msvcp_standard_outputs::outputs){
+        *at++={stream.getter32,1};
+        *at++={stream.getter64,2};
+    }
+    for(const auto& e:msvcp_classic::entries)if(e.managed){
+        *at++={e.win32,e.win32==e.win64?3U:1U};
+        if(e.win32!=e.win64)*at++={e.win64,2U};
+    }
+    std::ranges::sort(names,{},&ForwardedExportName::name);
+    return names;
+}();
+inline constexpr ForwardedExportName managed_copy_body[]{
+    {msvcp_classic::copy_body.win32,1},{msvcp_classic::copy_body.win64,2}};
+inline constexpr ForwardedExportName managed_conversion[]{
+    {"?_Mbrtowc@@YAHPAGPBDIPAHPBU_Cvtvec@@@Z",1,"_Mbrtowc"},
+    {"?_Mbrtowc@@YAHPA_WPBDIPAHPBU_Cvtvec@@@Z",1,"_Mbrtowc"},
+    {"?_Mbrtowc@@YAHPEAGPEBD_KPEAHPEBU_Cvtvec@@@Z",2,"_Mbrtowc"},
+    {"?_Mbrtowc@@YAHPEA_WPEBD_KPEAHPEBU_Cvtvec@@@Z",2,"_Mbrtowc"},
+    {"?_Wcrtomb@@YAHPADGPAHPBU_Cvtvec@@@Z",1,"_Wcrtomb"},
+    {"?_Wcrtomb@@YAHPAD_WPAHPBU_Cvtvec@@@Z",1,"_Wcrtomb"},
+    {"?_Wcrtomb@@YAHPEADGPEAHPEBU_Cvtvec@@@Z",2,"_Wcrtomb"},
+    {"?_Wcrtomb@@YAHPEAD_WPEAHPEBU_Cvtvec@@@Z",2,"_Wcrtomb"},
+    {"?__Wcrtomb_lk@@YAHPAD_WPAHPBU_Cvtvec@@@Z",1,"__Wcrtomb_lk"},
+    {"?__Wcrtomb_lk@@YAHPEAD_WPEAHPEBU_Cvtvec@@@Z",2,"__Wcrtomb_lk"},
+};
+inline constexpr ForwardedExportName managed_ctype[]{
+    {"?_Getwctype@@YAFGPBU_Ctypevec@@@Z",1,"_Getwctype"},
+    {"?_Getwctype@@YAFGPEBU_Ctypevec@@@Z",2,"_Getwctype"},
+    {"?_Getwctype@@YAF_WPBU_Ctypevec@@@Z",1,"_Getwctype"},
+    {"?_Getwctype@@YAF_WPEBU_Ctypevec@@@Z",2,"_Getwctype"},
+    {"?_Getwctypes@@YAPBGPBG0PAFPBU_Ctypevec@@@Z",1,"_Getwctypes"},
+    {"?_Getwctypes@@YAPB_WPB_W0PAFPBU_Ctypevec@@@Z",1,"_Getwctypes"},
+    {"?_Getwctypes@@YAPEBGPEBG0PEAFPEBU_Ctypevec@@@Z",2,"_Getwctypes"},
+    {"?_Getwctypes@@YAPEB_WPEB_W0PEAFPEBU_Ctypevec@@@Z",2,"_Getwctypes"},
+    {"?_Tolower@@YAHHPBU_Ctypevec@@@Z",1,"_Tolower"},
+    {"?_Tolower@@YAHHPEBU_Ctypevec@@@Z",2,"_Tolower"},
+    {"?_Toupper@@YAHHPBU_Ctypevec@@@Z",1,"_Toupper"},
+    {"?_Toupper@@YAHHPEBU_Ctypevec@@@Z",2,"_Toupper"},
+    {"?_Towlower@@YAGGPBU_Ctypevec@@@Z",1,"_Towlower"},
+    {"?_Towlower@@YAGGPEBU_Ctypevec@@@Z",2,"_Towlower"},
+    {"?_Towlower@@YA_W_WPBU_Ctypevec@@@Z",1,"_Towlower"},
+    {"?_Towlower@@YA_W_WPEBU_Ctypevec@@@Z",2,"_Towlower"},
+    {"?_Towupper@@YAGGPBU_Ctypevec@@@Z",1,"_Towupper"},
+    {"?_Towupper@@YAGGPEBU_Ctypevec@@@Z",2,"_Towupper"},
+    {"?_Towupper@@YA_W_WPBU_Ctypevec@@@Z",1,"_Towupper"},
+    {"?_Towupper@@YA_W_WPEBU_Ctypevec@@@Z",2,"_Towupper"},
+};
+inline constexpr ForwardedExportName managed_collation[]{
+    {"?_Strcoll@@YAHPBD000PBU_Collvec@@@Z",1,"_Strcoll"},
+    {"?_Strcoll@@YAHPEBD000PEBU_Collvec@@@Z",2,"_Strcoll"},
+    {"?_Strxfrm@@YAIPAD0PBD1PBU_Collvec@@@Z",1,"_Strxfrm"},
+    {"?_Strxfrm@@YA_KPEAD0PEBD1PEBU_Collvec@@@Z",2,"_Strxfrm"},
+    {"?_Wcscoll@@YAHPBG000PBU_Collvec@@@Z",1,"_Wcscoll"},
+    {"?_Wcscoll@@YAHPB_W000PBU_Collvec@@@Z",1,"_Wcscoll"},
+    {"?_Wcscoll@@YAHPEBG000PEBU_Collvec@@@Z",2,"_Wcscoll"},
+    {"?_Wcscoll@@YAHPEB_W000PEBU_Collvec@@@Z",2,"_Wcscoll"},
+    {"?_Wcsxfrm@@YAIPAG0PBG1PBU_Collvec@@@Z",1,"_Wcsxfrm"},
+    {"?_Wcsxfrm@@YAIPA_W0PB_W1PBU_Collvec@@@Z",1,"_Wcsxfrm"},
+    {"?_Wcsxfrm@@YA_KPEAG0PEBG1PEBU_Collvec@@@Z",2,"_Wcsxfrm"},
+    {"?_Wcsxfrm@@YA_KPEA_W0PEB_W1PEBU_Collvec@@@Z",2,"_Wcsxfrm"},
+};
+inline constexpr ForwardedExportName managed_wide_properties[]{{"towctrans",3},{"wctrans",3},{"wctype",3}};
+inline constexpr ForwardedExportName managed_uncaught[]{{"?_uncaught_exception_m@std@@YA_NXZ",3,"__uncaught_exception"}};
+inline constexpr ForwardedExports managed_facet_forwarders[]{
+    {"msvcm80.dll","msvcr80.dll",managed_uncaught},
+    {"msvcm80.dll","msvcp80.dll",managed_wide_properties},
+    {"msvcm80.dll","msvcp80.dll",managed_ctype},
+    {"msvcm80.dll","msvcp80.dll",managed_conversion},
+    {"msvcm80.dll","msvcp80.dll",managed_collation},
+    {"msvcm80.dll","msvcp80.dll",managed_copy_body},
+    {"msvcm80.dll","msvcp80.dll",managed_facet_names},
+    {"msvcm90.dll","msvcr90.dll",managed_uncaught},
+    {"msvcm90.dll","msvcp90.dll",managed_wide_properties},
+    {"msvcm90.dll","msvcp90.dll",managed_conversion},{"msvcm90.dll","msvcp90.dll",managed_facet_names}};
 inline constexpr ForwardedExports codecvt_id_forwarders[]{
     {"msvcp140.dll","msvcp140_codecvt_ids.dll",codecvt_char_ids}
 };
-inline constexpr std::span<const ForwardedExports> builtin_forwarder_tables[]{d3dx10_forwarders,crt_forwarders,codecvt_id_forwarders};
+inline constexpr auto olepro_object_names=[]{
+    std::array<ForwardedExportName,std::size(olepro_objects)> names{};
+    for(std::size_t i=0;i<names.size();++i)names[i]={olepro_objects[i].name,3};
+    return names;
+}();
+inline constexpr ForwardedExports olepro_forwarders[]{
+    {"olepro32.dll","oleaut32.dll",olepro_object_names}
+};
+
+// 套件目錄、配置的緩衝區與認證 handle 在 SSPI 各匯入模組間共用。
+inline constexpr ForwardedExportName sspi_package_credentials[]{
+    {"AcquireCredentialsHandleA",3},{"AcquireCredentialsHandleW",3},
+    {"EnumerateSecurityPackagesA",3},{"EnumerateSecurityPackagesW",3},
+    {"FreeContextBuffer",3},{"FreeCredentialsHandle",3},
+    {"InitSecurityInterfaceA",3},{"InitSecurityInterfaceW",3},
+    {"QuerySecurityPackageInfoA",3},{"QuerySecurityPackageInfoW",3}
+};
+inline constexpr ForwardedExportName sspi_credential_attributes[]{
+    {"QueryCredentialsAttributesA",3},{"QueryCredentialsAttributesW",3}
+};
+inline constexpr ForwardedExports sspi_credential_forwarders[]{
+    {"schannel.dll","secur32.dll",sspi_package_credentials},
+    {"security.dll","secur32.dll",sspi_package_credentials},
+    {"security.dll","secur32.dll",sspi_credential_attributes},
+    {"sspicli.dll","secur32.dll",sspi_package_credentials},
+    {"sspicli.dll","secur32.dll",sspi_credential_attributes}
+};
+
+// VC8～VC12 共用相同的 cdecl 契約。鎖與臨界區段使用客體持有的物件，計時使用程序的 QPC 時鐘。
+inline constexpr auto vcomp_shared_names=[]{
+    auto names=std::to_array<ForwardedExportName>({
+#define VCOMP(name,args,wide) {#name,3},
+#include "vcomp_atomic_exports.inc"
+#include "vcomp_reduction_exports.inc"
+#include "vcomp_critsect_exports.inc"
+#include "vcomp_lock_exports.inc"
+#undef VCOMP
+        {"omp_get_wtime",3},{"omp_get_wtick",3},
+    });
+    std::ranges::sort(names,{},&ForwardedExportName::name);
+    return names;
+}();
+inline constexpr ForwardedExports vcomp_legacy_forwarders[]{
+    {"vcomp.dll","vcomp140.dll",vcomp_shared_names},
+    {"vcomp100.dll","vcomp140.dll",vcomp_shared_names},
+    {"vcomp110.dll","vcomp140.dll",vcomp_shared_names},
+    {"vcomp120.dll","vcomp140.dll",vcomp_shared_names},
+    {"vcomp90.dll","vcomp140.dll",vcomp_shared_names}
+};
+static_assert(std::ranges::is_sorted(vcomp_shared_names,{},&ForwardedExportName::name));
+static_assert(std::ranges::is_sorted(vcomp_legacy_forwarders,{},&ForwardedExports::source));
+
+// 這些舊 Shell 入口只以序號公開。PE 與匯入解析共用同一組目的函式。
+inline constexpr ForwardedExportName shell_dialog_forwarders[]{
+    {"#108",3,"MessageBoxIndirectW"},{"#340",3,"MessageBoxW"}
+};
+inline constexpr ForwardedExportName shell_gdi_forwarders[]{
+    {"#304",3,"CreateMetaFileW"},{"#543",3,"CreateColorSpaceW"}
+};
+inline constexpr ForwardedExportName shell_process_forwarders[]{{"#369",3,"CreateProcessW"}};
+inline constexpr ForwardedExports shell_ordinal_forwarders[]{
+    {"shlwapi.dll","user32.dll",shell_dialog_forwarders},
+    {"shlwapi.dll","gdi32.dll",shell_gdi_forwarders},
+    {"shlwapi.dll","kernel32.dll",shell_process_forwarders}
+};
+static_assert(std::ranges::is_sorted(shell_dialog_forwarders,{},&ForwardedExportName::name));
+static_assert(std::ranges::is_sorted(shell_gdi_forwarders,{},&ForwardedExportName::name));
+
+// 計數字串沿用 RTL 的客體欄位配置及呼叫慣例。NdisInitializeString 複製
+// 並配置 Unicode 緩衝區，另外兩個 Init 入口只建立指向來源的描述元。
+inline constexpr ForwardedExportName ndis_string_names[]{
+    {"NdisCompareAnsiString",3,"RtlCompareString"},
+    {"NdisCompareUnicodeString",3,"RtlCompareUnicodeString"},
+    {"NdisEqualString",3,"RtlEqualUnicodeString"},
+    {"NdisInitAnsiString",3,"RtlInitString"},
+    {"NdisInitUnicodeString",3,"RtlInitUnicodeString"},
+    {"NdisInitializeString",3,"RtlCreateUnicodeStringFromAsciiz"}
+};
+static_assert(std::ranges::is_sorted(ndis_string_names,{},&ForwardedExportName::name));
+inline constexpr ForwardedExportName netp_string_names[]{
+    {"NetpInitOemString",3,"RtlInitAnsiString"}
+};
+inline constexpr ForwardedExports driver_string_forwarders[]{
+    {"ndis.sys","ntdll.dll",ndis_string_names},
+    {"netapi32.dll","ntdll.dll",netp_string_names}
+};
+
+inline constexpr ForwardedExportName server_query_names[]{
+    {"NetRemoteTOD",3},{"NetServerDiskEnum",3},{"NetServerGetInfo",3},
+    {"NetShareEnum",3},{"NetShareGetInfo",3}
+};
+static_assert(std::ranges::is_sorted(server_query_names,{},&ForwardedExportName::name));
+inline constexpr ForwardedExportName domain_role_names[]{
+    {"DsRoleFreeMemory",3},{"DsRoleGetPrimaryDomainInformation",3}
+};
+inline constexpr ForwardedExportName net_buffer_names[]{
+    {"NetApiBufferAllocate",3},{"NetApiBufferFree",3},{"NetApiBufferReallocate",3},
+    {"NetApiBufferSize",3},{"NetapipBufferAllocate",3}
+};
+inline constexpr ForwardedExportName workstation_query_names[]{
+    {"NetGetJoinInformation",3},{"NetWkstaGetInfo",3},{"NetWkstaTransportEnum",3},
+    {"NetWkstaUserEnum",3},{"NetWkstaUserGetInfo",3}
+};
+static_assert(std::ranges::is_sorted(workstation_query_names,{},&ForwardedExportName::name));
+// 這些入口共用同一個客體配置器及虛擬電腦的網域狀態。
+inline constexpr ForwardedExports net_management_forwarders[]{
+    {"dsrole.dll","netapi32.dll",domain_role_names},
+    {"netutils.dll","netapi32.dll",net_buffer_names},
+    {"srvcli.dll","netapi32.dll",server_query_names},
+    {"wkscli.dll","netapi32.dll",workstation_query_names}
+};
+static_assert(std::ranges::is_sorted(domain_role_names,{},&ForwardedExportName::name));
+static_assert(std::ranges::is_sorted(net_buffer_names,{},&ForwardedExportName::name));
+static_assert(std::ranges::is_sorted(net_management_forwarders,{},&ForwardedExports::source));
+inline constexpr ForwardedExportName icmp_query_names[]{
+    {"IcmpCloseHandle",3},{"IcmpCreateFile",3},{"IcmpParseReplies",3},{"IcmpSendEcho",3},{"IcmpSendEcho2",3}
+};
+static_assert(std::ranges::is_sorted(icmp_query_names,{},&ForwardedExportName::name));
+inline constexpr ForwardedExports icmp_query_forwarders[]{{"icmp.dll","iphlpapi.dll",icmp_query_names}};
+// 兩代核心 CNG 模組共用既有密碼服務與控制代碼。開啟提供者及列舉實作
+// 須辨識核心模式，因此由 cng.sys 承接，ksecdd.sys 再轉送至同一入口。
+inline constexpr ForwardedExportName kernel_cng_shared_names[]{
+    {"BCryptCloseAlgorithmProvider",3},
+    {"BCryptCreateHash",3},
+    {"BCryptDecrypt",3},
+    {"BCryptDeriveKey",3},
+    {"BCryptDeriveKeyCapi",3},
+    {"BCryptDeriveKeyPBKDF2",3},
+    {"BCryptDestroyHash",3},
+    {"BCryptDestroyKey",3},
+    {"BCryptDestroySecret",3},
+    {"BCryptDuplicateHash",3},
+    {"BCryptDuplicateKey",3},
+    {"BCryptEncrypt",3},
+    {"BCryptEnumAlgorithms",3},
+    {"BCryptExportKey",3},
+    {"BCryptFinalizeKeyPair",3},
+    {"BCryptFinishHash",3},
+    {"BCryptFreeBuffer",3},
+    {"BCryptGenRandom",3},
+    {"BCryptGenerateKeyPair",3},
+    {"BCryptGenerateSymmetricKey",3},
+    {"BCryptGetFipsAlgorithmMode",3},
+    {"BCryptGetProperty",3},
+    {"BCryptHashData",3},
+    {"BCryptImportKey",3},
+    {"BCryptImportKeyPair",3},
+    {"BCryptKeyDerivation",3},
+    {"BCryptSecretAgreement",3},
+    {"BCryptSetProperty",3},
+    {"BCryptSignHash",3},
+    {"BCryptVerifySignature",3},
+};
+static_assert(std::ranges::is_sorted(kernel_cng_shared_names,{},&ForwardedExportName::name));
+inline constexpr ForwardedExportName kernel_cng_modern_names[]{
+    {"BCryptAddContextFunctionProvider",3},
+    {"BCryptHash",3},
+    {"BCryptRegisterProvider",3},
+    {"BCryptUnregisterProvider",3},
+};
+static_assert(std::ranges::is_sorted(kernel_cng_modern_names,{},&ForwardedExportName::name));
+inline constexpr ForwardedExportName kernel_cng_provider_names[]{
+    {"BCryptEnumProviders",3},{"BCryptOpenAlgorithmProvider",3}
+};
+inline constexpr ForwardedExports kernel_cng_forwarders[]{
+    {"cng.sys","bcrypt.dll",kernel_cng_shared_names},
+    {"cng.sys","bcrypt.dll",kernel_cng_modern_names},
+    {"ksecdd.sys","bcrypt.dll",kernel_cng_shared_names},
+    {"ksecdd.sys","cng.sys",kernel_cng_provider_names}
+};
+inline constexpr ForwardedExportName kernel_nls_shared[]{
+    {"NlsAnsiCodePage",3},{"NlsMbCodePageTag",3},{"NlsMbOemCodePageTag",3}
+};
+inline constexpr ForwardedExports kernel_nls_forwarders[]{{"ntoskrnl.exe","ntdll.dll",kernel_nls_shared}};
+inline constexpr std::span<const ForwardedExports> builtin_forwarder_tables[]{kernel_nls_forwarders,driver_string_forwarders,kernel_cng_forwarders,icmp_query_forwarders,net_management_forwarders,shell_ordinal_forwarders,d3dx10_forwarders,crt_forwarders,wmi_trace_forwarders,urlmon_property_forwarders,managed_facet_forwarders,codecvt_id_forwarders,unicows_forwarders,updspapi_forwarders,mscat32_forwarders,cryptdll_forwarders,comctl_string_forwarders,rich_edit_forwarders,olepro_forwarders,sspi_credential_forwarders,vcomp_legacy_forwarders,wsock32_exports::forwarders};
 
 inline std::span<const ForwardedExports> builtin_forwarders(std::string_view source){
     for(const auto table:builtin_forwarder_tables){

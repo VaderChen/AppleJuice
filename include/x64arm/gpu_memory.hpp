@@ -5,7 +5,8 @@
 #include <map>
 #include <string>
 namespace x64arm {
-struct GpuMemoryStats {std::uint64_t limit{},used{},peak{},allocations{};};
+// failures／failed_bytes：因額度池放不下而失敗的保留次數與最近一次要求的大小（診斷：資源建立失敗的來源）。
+struct GpuMemoryStats {std::uint64_t limit{},used{},peak{},allocations{},failures{},failed_bytes{},largest_free{};};
 struct GpuMemoryBudget {std::uint64_t budget{},usage{},available{},reservation{};};
 class GpuMemoryReservation {
 public:

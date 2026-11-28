@@ -1,6 +1,6 @@
 #include "x64arm/minidump.hpp"
 #include "x64arm/windows_unwind.hpp"
-#include "x64arm/cpu_features.hpp"
+#include "windows_processor_features.hpp"
 #include "x64arm/unicode.hpp"
 #include <algorithm>
 
@@ -33,7 +33,7 @@ DumpBytes encode_minidump(const DumpSnapshot& snapshot){
     out.put(system+8,4,10);out.put(system+16,4,19045);out.put(system+20,4,2);const auto csd=out.string(u"");out.put(system+24,4,csd);
     const auto cpuid=virtual_cpuid(0,0,snapshot.processors),features=virtual_cpuid(1,0,snapshot.processors);
     if(snapshot.x86){out.put(system+32,4,cpuid[1]);out.put(system+36,4,cpuid[3]);out.put(system+40,4,cpuid[2]);out.put(system+44,4,features[0]);out.put(system+48,4,features[3]);}
-    else {std::uint64_t mask=0;for(unsigned index=0;index<64;++index)if(virtual_processor_feature(index,false))mask|=UINT64_C(1)<<index;out.put(system+32,8,mask);}
+    else {std::uint64_t mask=0;for(unsigned index=0;index<64;++index)if(windows_processor_feature(index,false))mask|=UINT64_C(1)<<index;out.put(system+32,8,mask);}
     const auto misc=stream(15,24);out.put(misc,4,24);out.put(misc+4,4,1);out.put(misc+8,4,snapshot.pid);
     std::vector<const DumpThread*> threads;for(const auto& thread:snapshot.threads)if(thread.flags&1)threads.push_back(&thread);
     const auto thread_list=stream(3,4+threads.size()*48);out.put(thread_list,4,threads.size());

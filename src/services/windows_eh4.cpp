@@ -1,7 +1,9 @@
 #include "x64arm/windows_services.hpp"
+#include "crt_search_guest.hpp"
 #include <bit>
 
 namespace x64arm {
+namespace detail {const WindowsServiceDescriptor* runtime_stub_descriptor(GuestAddress,GuestAddress) noexcept;}
 namespace {
 std::uint32_t dword(const GuestMemory& memory,std::uint64_t at) {return static_cast<std::uint32_t>(memory.load(GuestAddress{at},32));}
 std::int32_t signed_dword(const GuestMemory& memory,std::uint64_t at) {return std::bit_cast<std::int32_t>(dword(memory,at));}
@@ -144,6 +146,15 @@ std::optional<std::uint32_t> WindowsServices::resume_eh4(GuestState& state,Guest
                 memory.store(GuestAddress{operation.frame+(operation.cxx_unwind?8:12)},32,static_cast<std::uint32_t>(entry.parent));operation.level=entry.parent;
                 if(!entry.filter && (!operation.cxx_unwind || entry.handler)) {
                     operation.phase=Eh4Operation::Phase::Finally;operation.called=true;GuestCallback action{entry.handler,{}};
+                    const auto* descriptor=detail::runtime_stub_descriptor(stub_base_,operation.entry.rip);
+                    if(const auto* owner=descriptor?crt_search::nlg_owner(descriptor->family):nullptr){
+                        const auto base=crt_search::image_address(true);
+                        const auto routine=std::string(owner->prefix)+(operation.cxx_unwind?"NlgCall":"NlgUnwind");
+                        action.target=base+runtime_.builtin_images.at(base).export_names.at(routine);
+                        action.arguments={entry.handler};
+                        if(operation.cxx_unwind)action.arguments.insert(action.arguments.end(),{operation.ebp,0x103});
+                        else action.arguments.push_back(operation.legacy3?0U:1U);
+                    }
                     if(operation.cxx_unwind)action.exception_policy=GuestExceptionPolicy::NoexceptCpp;
                     return callback({std::move(action)});
                 }

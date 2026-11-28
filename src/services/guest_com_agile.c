@@ -1,4 +1,5 @@
 #include "shell_window_interfaces.h"
+#include "windows_display_scale.h"
 #include "mapi_property_tag.h"
 #include "mapi_scalar_compare.h"
 #include "mapi_hex.h"
@@ -97,7 +98,46 @@ EXPORT SHStringFromGUIDW(const unsigned char *guid,unsigned short *dest,int capa
 
 /* ProgID 需要查詢登錄服務，映射時將對應的宿主入口填入唯讀表。 */
 typedef Word (CALL *GuidParser)(const void*,unsigned char*);
-__declspec(dllexport) const volatile Pointer GuestServiceFallbacks[24]={0};
+__declspec(dllexport) const volatile Pointer GuestServiceFallbacks[26]={0};
+
+enum { atl_registration_count=0
+#define ATL_RUNTIME(tag,dll,value)
+#define ATL_REG_RUNTIME(tag,dll,value,slot) +1
+#include "atl_runtime_versions.inc"
+#undef ATL_REG_RUNTIME
+#undef ATL_RUNTIME
+};
+__declspec(dllexport) unsigned char *const volatile AtlRegistrationSlots[atl_registration_count]={0};
+static Word atl_read_registration(unsigned slot,unsigned char *out){
+    if(!out)return 0x80004003U;
+    *out=__atomic_load_n(AtlRegistrationSlots[slot],__ATOMIC_RELAXED);
+    return 0;
+}
+#define ATL_RUNTIME(tag,dll,value) EXPORT AtlV##tag(void *reserved){ (void)reserved; return value; }
+#define ATL_REG_RUNTIME(tag,dll,value,slot) ATL_RUNTIME(tag,dll,value) \
+    EXPORT AtlW##tag(unsigned char enabled){ \
+        __atomic_store_n(AtlRegistrationSlots[slot],(unsigned char)(enabled!=0),__ATOMIC_RELAXED); return 0; \
+    } \
+    EXPORT AtlR##tag(unsigned char *out){ return atl_read_registration(slot,out); }
+#include "atl_runtime_versions.inc"
+#undef ATL_REG_RUNTIME
+#undef ATL_RUNTIME
+
+typedef void (CALL *AtlSizeConversion)(const int32_t *,int32_t *);
+static void atl_convert_size(const int32_t *source,int32_t *dest,int to_pixels){
+    if(!source || !dest){
+        ((AtlSizeConversion)GuestServiceFallbacks[to_pixels?24:25])(source,dest);
+        return;
+    }
+    dest[0]=(int32_t)windows_himetric_scale(source[0],windows_display_dpi_x,to_pixels);
+    dest[1]=(int32_t)windows_himetric_scale(source[1],windows_display_dpi_y,to_pixels);
+}
+__declspec(dllexport) void CALL AtlHiMetricToPixel(const int32_t *source,int32_t *dest){
+    atl_convert_size(source,dest,1);
+}
+__declspec(dllexport) void CALL AtlPixelToHiMetric(const int32_t *source,int32_t *dest){
+    atl_convert_size(source,dest,0);
+}
 /* ASCII 碼元可直接轉換；非 ASCII 使用與宿主服務相同的 Unicode 與 ACP 規則。 */
 static unsigned ascii_case(unsigned unit,int upper){
     unsigned first=upper?'a':'A';
@@ -681,6 +721,46 @@ __declspec(dllexport) void CALL IUnknown_Set(void **slot, void *replacement){
     }
 }
 
+/* ATL 的指派順序允許 COM 回呼重新進入並觀察指標槽。 */
+__declspec(dllexport) void *CALL AtlComPtrAssign(void **slot,void *value){
+    if(!slot)return 0;
+    if(value)((One)(*(Pointer **)value)[1])(value);
+    void *old=*slot;
+    if(old)((One)(*(Pointer **)old)[2])(old);
+    *slot=value;
+    return value;
+}
+__declspec(dllexport) void *CALL AtlComQIPtrAssign(void **slot,void *value,const unsigned char *iid){
+    if(!slot)return 0;
+    void *old=*slot;
+    if(!value || (((Three)(*(Pointer **)value)[0])(value,iid,slot)&0x80000000U))*slot=0;
+    if(old)((One)(*(Pointer **)old)[2])(old);
+    return *slot;
+}
+
+typedef Word (CALL *AtlMapCallback)(void *,const unsigned char *,void **,Pointer);
+struct AtlMapEntry {const unsigned char *iid;Pointer data;AtlMapCallback callback;};
+EXPORT AtlInternalQueryInterface(void *object,const struct AtlMapEntry *entry,const unsigned char *iid,void **out){
+    if(!object || !entry || !iid)return 0x80070057U;
+    if(!out)return 0x80004003U;
+    Word status=0x80004002U;
+    if(!guid_equal(iid,com_agile_iunknown)){
+        for(;entry->callback;++entry){
+            int blind=!entry->iid;
+            if(!blind && !guid_equal(iid,entry->iid))continue;
+            if((Pointer)entry->callback==1)break;
+            status=entry->callback(object,iid,out,entry->data);
+            if(!status)return 0;
+            if(!blind && (status&0x80000000U)){*out=0;return status;}
+        }
+        if(!entry->callback){*out=0;return 0x80004002U;}
+    }
+    void *result=(void *)((Pointer)object+entry->data);
+    ((One)(*(Pointer **)result)[1])(result);
+    *out=result;
+    return 0;
+}
+
 EXPORT SHIsSameObject(void *left, void *right){
     if(!left || !right)return 0;
     if(left==right)return 1;
@@ -730,23 +810,37 @@ __declspec(dllexport) void CALL FixSlashesAndColonW(unsigned short *path){
 
 typedef Word (CALL *AdviseMethod)(void *,void *,Word *);
 typedef Word (CALL *UnadviseMethod)(void *,Word);
-EXPORT ConnectToConnectionPoint(void *sink,const unsigned char *iid,Word connect,void *source,Word *cookie,void **output){
+static Word connection_point(void *source,const unsigned char *iid,void *sink,Word connect,
+                             Word *cookie,Word value,void **output,int atl){
     static const unsigned char container_iid[16]={0x84,0xb2,0x96,0xb1,0xb4,0xba,0x1a,0x10,0xb6,0x9c,0,0xaa,0,0x34,0x1d,7};
-    if(!source || (connect && !sink))return 0x80004005U;
+    if(!source || (!atl && connect && !sink))return atl?0x80070057U:0x80004005U;
     if(output)*output=0;
-    void *container, *point;
+    void *container=0, *point=0;
     Word hr=((Three)(*(Pointer **)source)[0])(source,container_iid,&container);
-    if(hr&0x80000000U)return hr;
-    hr=((Three)(*(Pointer **)container)[4])(container,iid,&point);
     if(!(hr&0x80000000U)){
-        if(connect)hr=((AdviseMethod)(*(Pointer **)point)[5])(point,sink,cookie);
-        else hr=((UnadviseMethod)(*(Pointer **)point)[6])(point,*cookie);
-        if(hr&0x80000000U)*cookie=0;
-        if(output && !(hr&0x80000000U))*output=point;
-        else ((One)(*(Pointer **)point)[2])(point);
-    }
-    ((One)(*(Pointer **)container)[2])(container);
+        hr=((Three)(*(Pointer **)container)[4])(container,iid,&point);
+        if(!(hr&0x80000000U)){
+            if(connect)hr=((AdviseMethod)(*(Pointer **)point)[5])(point,sink,cookie);
+            else hr=((UnadviseMethod)(*(Pointer **)point)[6])(point,atl?value:*cookie);
+            if(!atl && (hr&0x80000000U))*cookie=0;
+            if(output && !(hr&0x80000000U)){
+                *output=point;
+                point=0;
+            }
+        }else if(!atl)point=0;
+    }else if(!atl)container=0;
+    if(point)((One)(*(Pointer **)point)[2])(point);
+    if(container)((One)(*(Pointer **)container)[2])(container);
     return hr;
+}
+EXPORT ConnectToConnectionPoint(void *sink,const unsigned char *iid,Word connect,void *source,Word *cookie,void **output){
+    return connection_point(source,iid,sink,connect,cookie,0,output,0);
+}
+EXPORT AtlAdvise(void *source,void *sink,const unsigned char *iid,Word *cookie){
+    return connection_point(source,iid,sink,1,cookie,0,0,1);
+}
+EXPORT AtlUnadvise(void *source,const unsigned char *iid,Word value){
+    return connection_point(source,iid,0,0,0,value,0,1);
 }
 
 struct ShellFDSA {

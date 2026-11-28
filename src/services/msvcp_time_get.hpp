@@ -12,7 +12,7 @@
 namespace x64arm::msvcp_time_get {
 struct Need {enum class Kind {Peek,Consume} kind;};
 inline constexpr int unknown=-2,end_of_input=-1;
-struct Fields {std::optional<std::int32_t> sec,min,hour,mday,mon,year,wday,yday;};
+struct Fields {std::optional<std::int32_t> sec,min,hour,mday,mon,year,wday,yday;unsigned hour_delta{};};
 struct Result {Fields fields;unsigned state{};bool at_end{};};
 class Cursor {
 public:
@@ -107,7 +107,7 @@ inline unsigned get_spec(Cursor& in,Fields& out,char16_t spec,char16_t){
     case u'm':field(out.mon,1,12,-1);break;
     case u'M':field(out.min,0,59);break;
     case u'n':case u't':while(!in.end() && space(*in.peek()))in.advance();break;
-    case u'p':{const auto found=get_text(in,u":AM:am:PM:pm");if(found<0)state|=failbit;else if(found>1 && out.hour.value_or(0)<12)out.hour=out.hour.value_or(0)+12;break;}
+    case u'p':{const auto found=get_text(in,u":AM:am:PM:pm");if(found<0)state|=failbit;else if(found>1){if(out.hour)*out.hour+=12;else out.hour_delta+=12;}break;}
     case u'r':state|=run(in,u"%I:%M:%S %p",out);break;
     case u'R':state|=run(in,u"%H:%M",out);break;
     case u'S':field(out.sec,0,60);break;

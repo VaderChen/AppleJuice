@@ -12,6 +12,7 @@
 #include "gdi_ddb.hpp"
 #include "windows_icm_store.hpp"
 #include <unicode/utf8.h>
+#include <unicode/uchar.h>
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -352,6 +353,7 @@ std::span<const WindowsServiceDescriptor> gdi_service_descriptors(){
         {"msimg32.dll","GradientFill",6,0,0,52},{"gdi32.dll","GdiGradientFill",6,0,0,52},
         {"win32u.dll","NtGdiBitBlt",11,0,0,0x7de},{"win32u.dll","NtGdiStretchBlt",12,0,0,0xfde},
         {"win32u.dll","NtGdiAlphaBlend",12,0,0,0x7de},
+        {"win32u.dll","NtGdiExtTextOutW",9,0,0,0x14e},
         {"gdi32.dll","ExtTextOutA",8},{"gdi32.dll","ExtTextOutW",8},{"gdi32.dll","TextOutA",5},{"gdi32.dll","TextOutW",5},
         {"gdi32.dll","GetPixel",3},{"gdi32.dll","SetPixel",4},{"gdi32.dll","MoveToEx",4},{"gdi32.dll","LineTo",3},{"gdi32.dll","Polyline",3},
         {"gdi32.dll","Rectangle",5},
@@ -361,6 +363,8 @@ std::span<const WindowsServiceDescriptor> gdi_service_descriptors(){
 std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);auto symbol=service.symbol;const auto d=[&](unsigned i){return static_cast<std::uint32_t>(arg(i));};const auto si=[&](unsigned i){return std::bit_cast<std::int32_t>(d(i));};std::uint64_t result=0;
     const bool nt_bit=symbol=="NtGdiBitBlt",nt_stretch=symbol=="NtGdiStretchBlt";
+    const bool native_text=symbol=="NtGdiExtTextOutW";
+    if(native_text)symbol="ExtTextOutW"; // 字串及字形索引均為 16 位元；末參數碼頁不重新解碼輸入。
     if(nt_bit || nt_stretch || symbol=="NtGdiAlphaBlend" || symbol=="NtGdiCreateBitmap" || symbol=="NtGdiCreateCompatibleBitmap")symbol.remove_prefix(5);
     if(symbol=="NtGdiCreateHatchBrushInternal")symbol="CreateHatchBrush";
     if(symbol=="NtGdiCreatePatternBrushInternal")symbol="CreatePatternBrush";
@@ -979,7 +983,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
     }else if(symbol.starts_with("ExtTextOut") || symbol.starts_with("TextOut")){
         const bool ext=symbol.starts_with("Ext"),wide=symbol.ends_with('W');const auto count=d(ext?6:4),options=ext?d(3):0;
         const auto fail_text=[&](unsigned error){last_error_=error;arg.return_to(state,0);return std::optional<std::uint32_t>{};};
-        if(count>(ext?8192U:65536U) || (options&~0x2096U))return fail_text(87);
+        if(!known_dc)return fail_text(6);
+        if(count>(native_text?65535U:ext?8192U:65536U) || (options&~0x3c96U))return fail_text(87);
+        if(native_text && arg(4))memory.check(GuestAddress{arg(4)},16,Access::Read);
         // Microsoft 的 A 版契約：GLYPH_INDEX 成功但不繪圖，也不錄入 EMF。
         if(!wide && (options&16U)){arg.return_to(state,1);return std::nullopt;}
         try {
@@ -1008,6 +1014,48 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
                 }
             }
         }
+        // 數字替換在繪圖／記錄前完成。保留每個原始碼點的總字距，包含代理對與 ETO_PDY。
+        if(!draw.glyph_indices && !(options&0x1000U) && (options&0xc00U)){
+            std::array<std::u16string,10> digits;
+            for(unsigned i=0;i<10;++i)digits[i]=static_cast<char16_t>(u'0'+i);
+            if(!(options&0x800U)){
+                const auto thread=threads_.items.find(threads_.current);
+                const auto locale=thread!=threads_.items.end() && thread->second.locale?thread->second.locale:0x409U;
+                GuestScratch scratch(*this,memory,state);const auto buffer=scratch.allocate(42);if(!buffer)return fail_text(8);
+                const auto units=nested_service(state,memory,"kernel32.dll","GetLocaleInfoW",{locale,0x13,buffer,21});
+                if(!units)return fail_text(87);
+                const auto local=read_utf16(memory,GuestAddress{buffer});
+                std::size_t at=0;
+                for(auto& digit:digits){
+                    if(at>=local.size())return fail_text(13);
+                    const auto start=at++;
+                    if(U16_IS_LEAD(local[start]) && at<local.size() && U16_IS_TRAIL(local[at]))++at;
+                    digit=local.substr(start,at-start);
+                }
+                if(at!=local.size())return fail_text(13);
+            }
+            std::u16string shaped;std::vector<std::int32_t> dx,dy;
+            auto copy_advance=[&](const auto& source,auto& dest,std::size_t at,std::size_t from,std::size_t to){
+                if(source.empty())return;
+                if(from==to){dest.insert(dest.end(),source.data()+at,source.data()+at+from);return;}
+                std::int64_t sum=source[at];if(from==2)sum+=source[at+1];
+                dest.push_back(checked(sum));if(to==2)dest.push_back(0);
+            };
+            for(std::size_t at=0;at<draw.text.size();){
+                UChar32 scalar=draw.text[at];std::size_t length=1;
+                if(U16_IS_LEAD(draw.text[at]) && at+1<draw.text.size() && U16_IS_TRAIL(draw.text[at+1])){
+                    scalar=U16_GET_SUPPLEMENTARY(draw.text[at],draw.text[at+1]);length=2;
+                }
+                const int decimal=u_charDigitValue(scalar);
+                const auto replacement=decimal<0?std::u16string_view(draw.text).substr(at,length):
+                    std::u16string_view(digits[static_cast<unsigned>(decimal)]);
+                shaped+=replacement;
+                copy_advance(draw.advances,dx,at,length,replacement.size());
+                copy_advance(draw.advances_y,dy,at,length,replacement.size());
+                at+=length;
+            }
+            draw.text=std::move(shaped);draw.advances=std::move(dx);draw.advances_y=std::move(dy);
+        }
         if(draw.glyph_indices){const auto widths=native_gdi_glyph_advances(draw.font,draw.text);if(draw.advances.empty())draw.advances=widths;}
         if(!(ext && arg(7)) && (dc.char_extra || dc.break_count) && !draw.glyph_indices && !draw.text.empty()){
             // SetTextCharacterExtra／SetTextJustification：未給 lpDx 時，以字元自然寬度加上逐字間距作為位移（lpDx 優先，不再加間距）。
@@ -1017,8 +1065,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
                 for(std::size_t i=0;i<draw.text.size();++i){extent+=native_gui_?native_gui_->text_width(draw.font,std::u16string(1,draw.text[i])).value_or(metrics.average_width):metrics.average_width;cumulative[i]=extent;}}
             std::int32_t previous=0;for(std::size_t i=0;i<cumulative.size();++i){draw.advances.push_back(checked(static_cast<std::int64_t>(cumulative[i])-previous+spacing[i]));previous=cumulative[i];}
         }
-        const auto fallback_width=static_cast<std::int32_t>(draw.text.size())*metrics.average_width;
-        std::int32_t text_width=0,text_height=0;if(draw.advances.empty())text_width=native_gui_?native_gui_->text_width(draw.font,draw.text).value_or(fallback_width):fallback_width;
+        const auto fallback_width=std::int64_t(draw.text.size())*metrics.average_width;
+        std::int32_t text_width=0,text_height=0;if(draw.advances.empty()){const auto measured=native_gui_?native_gui_->text_width(draw.font,draw.text):std::nullopt;text_width=measured?*measured:checked(fallback_width);}
         else {std::int64_t x=0,y=0;for(std::size_t i=0;i<draw.advances.size();++i){x+=draw.advances[i];if(!draw.advances_y.empty())y+=draw.advances_y[i];checked(x);checked(y);}text_width=checked(x);text_height=checked(y);}
         const auto reference_x=draw.x,reference_y=draw.y;
         if((dc.alignment&6)==2){draw.x=checked(static_cast<std::int64_t>(draw.x)-text_width);draw.y=checked(static_cast<std::int64_t>(draw.y)-text_height);}
@@ -1028,10 +1076,29 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
         const auto next_x=checked(static_cast<std::int64_t>(reference_x)+((dc.alignment&6)==6?0:(dc.alignment&2)?-static_cast<std::int64_t>(text_width):text_width));
         const auto next_y=checked(static_cast<std::int64_t>(reference_y)+((dc.alignment&6)==6?0:(dc.alignment&2)?-static_cast<std::int64_t>(text_height):text_height));
         draw.clipped=dc.clipped;draw.clip=dc.clip;draw.excluded=dc.excluded;draw.transform=gui_device_transform(dc);if(ext && (options&4) && arg(4)){GuiRect rect{};for(unsigned i=0;i<4;++i)rect[i]=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(memory.load(GuestAddress{arg(4)+i*4},32)));logical_clip(draw,dc,rect);}
-        const auto rectangle=[&](GuiDraw& fill){fill.kind=GuiDraw::Kind::Fill;fill.color=gui_resolve_color(gui_,dc,dc.background);fill.x=draw.x;fill.y=draw.y;fill.right=draw.x+text_width;fill.bottom=draw.y+metrics.height;if(ext && arg(4) && (options&2)){fill.x=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(memory.load(GuestAddress{arg(4)},32)));fill.y=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(memory.load(GuestAddress{arg(4)+4},32)));fill.right=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(memory.load(GuestAddress{arg(4)+8},32)));fill.bottom=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(memory.load(GuestAddress{arg(4)+12},32)));}};
-        if(gui_.emf_recorders.contains(arg(0))){
-            if(dc.mode==2 || (options&2)){GuiDraw fill;rectangle(fill);fill.clipped=draw.clipped;fill.clip=draw.clip;fill.excluded=draw.excluded;fill.transform=draw.transform;record_metafile_draw(arg(0),fill);}
-            if(!draw.text.empty())record_metafile_draw(arg(0),draw);result=1;
+        const auto rectangle=[&](GuiDraw& fill){
+            fill.kind=GuiDraw::Kind::Fill;fill.color=gui_resolve_color(gui_,dc,dc.background);
+            if(ext && (options&2) && arg(4)){
+                std::int32_t* edges[]{&fill.x,&fill.y,&fill.right,&fill.bottom};
+                for(unsigned i=0;i<4;++i)*edges[i]=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(memory.load(GuestAddress{arg(4)+i*4},32)));
+            }else{
+                fill.x=draw.x;fill.y=draw.y;fill.right=checked(static_cast<std::int64_t>(draw.x)+text_width);
+                fill.bottom=checked(static_cast<std::int64_t>(draw.y)+metrics.height);
+            }
+        };
+        if(const auto recorder=gui_.emf_recorders.find(arg(0));recorder!=gui_.emf_recorders.end()){
+            // 一次文字輸出的背景與文字須一起成功，WMF 無法表示的字形或垂直位移不能留下背景。
+            auto& meta=recorder->second;
+            const auto size=meta.bytes.size(),draws=meta.draws.size();const auto records=meta.records;const auto bounds=meta.bounds;
+            const auto rollback=[&]{meta.bytes.resize(size);meta.draws.resize(draws);meta.records=records;meta.bounds=bounds;};
+            try{
+                if(dc.mode==2 || (options&2)){
+                    GuiDraw fill;rectangle(fill);fill.clipped=draw.clipped;fill.clip=draw.clip;fill.excluded=draw.excluded;fill.transform=draw.transform;
+                    if(!record_metafile_draw(arg(0),fill)){rollback();return fail_text(50);}
+                }
+                if(!draw.text.empty() && !record_metafile_draw(arg(0),draw)){rollback();return fail_text(50);}
+            }catch(...){rollback();throw;}
+            result=1;
         }else if(const auto surface=raster_surface(memory,arg(0))){
             if(dc.mode==2 || (options&2)){GuiDraw fill;rectangle(fill);fill.clipped=draw.clipped;fill.clip=draw.clip;fill.excluded=draw.excluded;fill.transform=gui_device_transform(dc);surface->draw(fill);}
             if(!draw.text.empty()){draw.transform=gui_device_transform(dc);surface->draw(draw);}
@@ -1094,7 +1161,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
             if(service.symbol!="NtGdiCreateBitmap")last_error_=998;
             arg.return_to(state,0);return std::nullopt;
         }
-        if(service.symbol!="NtGdiDoPalette" && symbol!="NtGdiCreatePaletteInternal" && symbol!="CreatePalette" &&
+        if(!symbol.starts_with("ExtTextOut") && !symbol.starts_with("TextOut") &&
+           service.symbol!="NtGdiDoPalette" && symbol!="NtGdiCreatePaletteInternal" && symbol!="CreatePalette" &&
            symbol!="GetColorAdjustment" && symbol!="SetColorAdjustment" && symbol!="GetRasterizerCaps" &&
            symbol!="GetDeviceGammaRamp" && symbol!="SetDeviceGammaRamp" &&
            symbol!="GradientFill" && symbol!="GdiGradientFill" &&

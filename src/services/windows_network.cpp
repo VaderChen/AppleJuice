@@ -3,6 +3,7 @@
 #include "x64arm/resource_usage.hpp"
 #include "x64arm/unicode.hpp"
 #include "socket_address.hpp"
+#include "icmp_echo.hpp"
 #include "socket_address_text.hpp"
 #include "socket_database.hpp"
 #include "dns_query.hpp"
@@ -45,10 +46,12 @@ namespace x64arm {
 NetworkState::NetworkState(const NetworkState& other) : external_io(other.external_io),configuration(other.configuration),startups(other.startups),next_socket(other.next_socket),addresses(other.addresses),service_buffers(other.service_buffers) {
     next_lookup=other.next_lookup;namespace_lookups=other.namespace_lookups;completion_flags=other.completion_flags;completion_errors=other.completion_errors;
     next_conditional_accept=other.next_conditional_accept;
-    if (!other.conditional_accepts.empty() || !other.resolvers.empty() || !other.duplications.empty() || !other.pending_lookups.empty() || !other.sockets.empty() || !other.pending_accepts.empty() || !other.pending_socket_io.empty()) throw std::logic_error("無法複製含有使用中網路連線的執行狀態");
+    icmp_handles=other.icmp_handles;icmp6_handles=other.icmp6_handles;next_icmp_handle=other.next_icmp_handle;
+    if (!other.pending_icmp.empty() || !other.conditional_accepts.empty() || !other.resolvers.empty() || !other.duplications.empty() || !other.pending_lookups.empty() || !other.sockets.empty() || !other.pending_accepts.empty() || !other.pending_socket_io.empty()) throw std::logic_error("無法複製含有使用中網路連線的執行狀態");
 }
 NetworkState& NetworkState::operator=(const NetworkState& other) {if (this!=&other) {*this=NetworkState(other);}return *this;}
 bool NetworkState::operator==(const NetworkState& other) const {
+    if(pending_icmp!=other.pending_icmp || icmp_handles!=other.icmp_handles || icmp6_handles!=other.icmp6_handles || next_icmp_handle!=other.next_icmp_handle)return false;
     if(next_conditional_accept!=other.next_conditional_accept || conditional_accepts!=other.conditional_accepts)return false;
     return resolvers==other.resolvers && namespace_lookups==other.namespace_lookups && duplications==other.duplications && next_lookup==other.next_lookup && pending_lookups==other.pending_lookups && pending_accepts==other.pending_accepts && pending_socket_io==other.pending_socket_io && completion_flags==other.completion_flags && completion_errors==other.completion_errors && external_io==other.external_io && configuration==other.configuration && startups==other.startups && next_socket==other.next_socket && addresses==other.addresses && service_buffers==other.service_buffers && sockets==other.sockets;
 }
@@ -105,6 +108,31 @@ bool WindowsServices::socket_select_ready(const ThreadWait& wait) const {
 void WindowsServices::poll_network_io(GuestMemory& memory){
     poll_socket_lookups(memory);pump_gui_network();
     auto& network=runtime_.network;const unsigned unit=x86_?4:8;const std::uint8_t bits=x86_?32:64;
+    std::erase_if(network.pending_icmp,[&](const auto& pending){
+        auto& request=*pending;
+        if(!request.receive(false))return false;
+        unsigned received=0;
+        std::uint32_t io_status=request.status==995?0xc0000120U:0U;
+        try{received=request.publish(memory,x86_,true);}
+        catch(const MemoryFault&){io_status=0xc0000005;}
+        if(request.signal)request.signal->set(true);
+        else if(request.event){
+            const auto found=runtime_.wait_objects.find(request.event);
+            if(found!=runtime_.wait_objects.end() && found->second.kind==WaitObject::Kind::Event)
+                runtime_.wait_state(found->second).set_signal(true);
+        }else if(const auto owner=threads_.items.find(request.thread);owner!=threads_.items.end() &&
+                  owner->second.status!=ThreadStatus::Exited && !owner->second.terminating){
+            GuestCallback callback{request.apc,{request.context,0,0}};
+            callback.argument_bytes_index=1;
+            callback.argument_bytes.resize(2*unit);
+            for(unsigned i=0;i<4;++i){
+                callback.argument_bytes[i]=static_cast<std::uint8_t>(io_status>>(8*i));
+                callback.argument_bytes[unit+i]=static_cast<std::uint8_t>(received>>(8*i));
+            }
+            owner->second.apcs.push_back(std::move(callback));threads_.yield=true;
+        }
+        return true;
+    });
     // 尚未就緒的 AcceptEx 不必切換 descriptor flags 或嘗試 accept／recv。
     // 每批仍取得新的核心快照；錯誤與取消直接完成，保留原本的完成順序與競態處理。
     constexpr std::size_t batch_size=128;
@@ -255,6 +283,19 @@ void WindowsServices::pump_gui_network(std::uint64_t only){
             gui_.network_pump_ticks=now;
         }
     }
+    // 單一 socket 的抽取（WSAEnumNetworkEvents）：同一 socket 距上次抽取未滿 X64ARM_NETWORK_ENUM_PUMP_US（預設 500，0 為每次都抽取）
+    // 且期間本程序沒有其他 Winsock 呼叫（送出、接收、連線、選項等，見 network_activity）就略過宿主查詢，直接回報已記錄的事件。
+    // 遊戲以它輪詢連線時每次都要 poll／fstat，且在協調者持獨占映射鎖下執行（FF VII REBIRTH 場景中協調者約 7% 時間在此，
+    // worker 的服務卡在讀鎖讓出約 18%）。外部送達的事件最多晚這段時間被記錄，等同稍後才到達。只用於宿主時鐘模式。
+    if(only && runtime_.host_clock){
+        static const std::uint64_t interval=[] {const auto* value=std::getenv("X64ARM_NETWORK_ENUM_PUMP_US");
+            return (value?std::strtoull(value,nullptr,10):UINT64_C(500))*10;}();
+        if(const auto watch=gui_.socket_watches.find(only);interval && watch!=gui_.socket_watches.end()){
+            const auto now=detail::monotonic_ticks();
+            if(watch->second.pump_ticks && now-watch->second.pump_ticks<interval && watch->second.pump_activity==gui_.network_activity)return;
+            watch->second.pump_ticks=now;watch->second.pump_activity=gui_.network_activity;
+        }
+    }
     std::array<pollfd,128> entries;std::array<std::uint64_t,128> handles;std::size_t count=0;
     const auto flush=[&]{
         if(!count)return;
@@ -390,6 +431,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
 #include "windows_socket_connect_name.inc"
 #include "windows_socket_legacy.inc"
 #include "windows_socket_blocking.inc"
+    if(service.symbol!="WSAEnumNetworkEvents" && service.symbol!="WSAGetLastError")++gui_.network_activity;
     if(service.symbol=="accept" || service.symbol=="WSAAccept")return invoke_socket_accept(state,memory,service);
     if(service.symbol.starts_with("WSALookupService") || service.symbol.starts_with("WSASetService") || service.symbol.starts_with("WSAEnumNameSpaceProviders") ||
        service.symbol.starts_with("WSAInstallServiceClass") || service.symbol=="WSARemoveServiceClass" || service.symbol.starts_with("WSAGetServiceClass") ||
@@ -410,114 +452,89 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
             if(!network.external_io){handle_error(65);arg.return_to(state,x86_?UINT64_C(0xffffffff):UINT64_MAX);return std::nullopt;}
             result=network.next_icmp_handle+=4;(symbol=="Icmp6CreateFile"?network.icmp6_handles:network.icmp_handles).insert(result);
         }else if(symbol=="IcmpCloseHandle"){
-            if(network.icmp_handles.erase(arg(0)) || network.icmp6_handles.erase(arg(0)))result=1;else handle_error(6);
+            if(network.icmp_handles.erase(arg(0)) || network.icmp6_handles.erase(arg(0))){
+                for(auto& pending:network.pending_icmp)if(pending->handle==arg(0))pending->status=995;
+                if(!network.pending_icmp.empty())poll_network_io(memory);
+                result=1;
+            }else handle_error(6);
         }else if(symbol=="IcmpParseReplies" || symbol=="Icmp6ParseReplies"){
-            // IcmpSendEcho*／Icmp6SendEcho2 已填好回覆；回傳回覆筆數，失敗狀態寫在第一筆的 Status（IPv4 位移 4、IPv6 位移 28）。
-            const unsigned status_offset=symbol=="Icmp6ParseReplies"?28U:4U;
-            result=arg(0) && memory.load(GuestAddress{arg(0)+status_offset},32)==0?1U:0U;
-            if(!result && arg(0))handle_error(static_cast<std::uint32_t>(memory.load(GuestAddress{arg(0)+status_offset},32)));
-        }else{
-            // 參數位置：IcmpSendEcho(handle,dest,…)、IcmpSendEcho2(handle,event,apc,context,dest,…)、
-            // IcmpSendEcho2Ex／Icmp6SendEcho2(handle,event,apc,context,source,dest,…)；dest 之後依序是資料、長度、選項、回覆緩衝、緩衝大小、逾時。
-            const bool v6=symbol=="Icmp6SendEcho2",with_source=v6 || symbol=="IcmpSendEcho2Ex",async_form=symbol!="IcmpSendEcho";
-            const unsigned d=symbol=="IcmpSendEcho"?1U:with_source?5U:4U;
-            const auto event=async_form?arg(1):0,apc=async_form?arg(2):0,apc_context=async_form?arg(3):0;
-            const auto reply=arg(d+4);const auto request_size=static_cast<std::uint32_t>(arg(d+2))&0xffffU,reply_size=static_cast<std::uint32_t>(arg(d+5)),timeout=static_cast<std::uint32_t>(arg(d+6));
-            // ICMP_ECHO_REPLY：x64 為 40 bytes、Win32 為 28 bytes；ICMPV6_ECHO_REPLY 固定 36 bytes。資料接在結構之後，緩衝需另留 8 bytes 給 ICMP 錯誤訊息。
-            const std::uint32_t header=v6?36U:x86_?28U:40U;
-            const bool valid_handle=v6?network.icmp6_handles.contains(arg(0)):network.icmp_handles.contains(arg(0));
-            const auto event_object=event?runtime_.wait_objects.find(event):runtime_.wait_objects.end();
-            if(!valid_handle)handle_error(6);
-            else if(event && (event_object==runtime_.wait_objects.end() || event_object->second.kind!=WaitObject::Kind::Event))handle_error(6);
-            else if(!reply || reply_size<header+request_size+8)handle_error(122);
+            const bool v6=symbol=="Icmp6ParseReplies";
+            const auto buffer=arg(0);
+            if(!buffer || static_cast<std::uint32_t>(arg(1))<(v6?36U:x86_?28U:40U))handle_error(87);
             else{
-                std::vector<std::uint8_t> packet(8+request_size);
-                packet[0]=v6?128:8;
-                static std::uint16_t sequence=0;const auto serial=++sequence;
-                const auto identifier=static_cast<std::uint16_t>(process_id());
-                packet[4]=static_cast<std::uint8_t>(identifier>>8);packet[5]=static_cast<std::uint8_t>(identifier);packet[6]=static_cast<std::uint8_t>(serial>>8);packet[7]=static_cast<std::uint8_t>(serial);
-                if(request_size)memory.read(GuestAddress{arg(d+1)},std::span<std::uint8_t>(packet).subspan(8));
-                if(!v6){
-                    // ICMPv4 的總和檢查碼由呼叫端計算；ICMPv6 含虛擬標頭，由宿主核心填入。
-                    std::uint32_t sum=0;for(std::size_t i=0;i+1<packet.size();i+=2)sum+=static_cast<std::uint32_t>(packet[i]<<8|packet[i+1]);
-                    if(packet.size()&1U)sum+=static_cast<std::uint32_t>(packet.back())<<8;
-                    while(sum>>16)sum=(sum&0xffffU)+(sum>>16);
-                    sum=~sum&0xffffU;packet[2]=static_cast<std::uint8_t>(sum>>8);packet[3]=static_cast<std::uint8_t>(sum);
+                const auto status=static_cast<std::uint32_t>(memory.load(GuestAddress{buffer+(v6?28:4)},32));
+                if(v6)result=status?0:1;
+                else{
+                    result=memory.load(GuestAddress{buffer+14},16);
+                    memory.store(GuestAddress{buffer+14},16,0);
                 }
-                const auto guest_v6=[&](std::uint64_t at){
-                    // 客體 SOCKADDR_IN6：family(2)、port(2)、flowinfo(4)、addr(16)、scope_id(4)。
-                    sockaddr_in6 out{};out.sin6_len=sizeof out;out.sin6_family=AF_INET6;if(!at)return out;
-                    memory.check(GuestAddress{at},28,Access::Read);out.sin6_port=static_cast<std::uint16_t>(memory.load(GuestAddress{at+2},16));
-                    out.sin6_flowinfo=static_cast<std::uint32_t>(memory.load(GuestAddress{at+4},32));
-                    for(unsigned i=0;i<16;++i)out.sin6_addr.s6_addr[i]=static_cast<std::uint8_t>(memory.load(GuestAddress{at+8+i},8));
-                    out.sin6_scope_id=static_cast<std::uint32_t>(memory.load(GuestAddress{at+24},32));return out;};
-                const int descriptor=::socket(v6?AF_INET6:AF_INET,SOCK_DGRAM,v6?IPPROTO_ICMPV6:IPPROTO_ICMP);
-                std::uint32_t status=11050; // IP_GENERAL_FAILURE
-                std::uint32_t round_trip=0,reply_bytes=0,from=0;unsigned time_to_live=64;sockaddr_in6 from6{};
-                std::vector<std::uint8_t> received(65536);std::size_t data_offset=0;
-                if(descriptor>=0){
-                    const auto options_at=arg(d+3);
-                    if(options_at){const int ttl=static_cast<int>(memory.load(GuestAddress{options_at},8));if(ttl){if(v6)(void)::setsockopt(descriptor,IPPROTO_IPV6,IPV6_UNICAST_HOPS,&ttl,sizeof ttl);else (void)::setsockopt(descriptor,IPPROTO_IP,IP_TTL,&ttl,sizeof ttl);}}
-                    bool ready=true;
-                    if(v6){const auto source=guest_v6(arg(4));if(arg(4) && !IN6_IS_ADDR_UNSPECIFIED(&source.sin6_addr))ready=::bind(descriptor,reinterpret_cast<const sockaddr*>(&source),sizeof source)==0;}
-                    else if(with_source && static_cast<std::uint32_t>(arg(4))){sockaddr_in source{};source.sin_len=sizeof source;source.sin_family=AF_INET;source.sin_addr.s_addr=static_cast<std::uint32_t>(arg(4));ready=::bind(descriptor,reinterpret_cast<const sockaddr*>(&source),sizeof source)==0;}
-                    if(!ready)status=11008; // IP_BAD_ROUTE：來源位址不屬於本機
-                    sockaddr_storage target{};socklen_t target_size=0;
-                    if(v6){const auto value=guest_v6(arg(d));std::memcpy(&target,&value,sizeof value);target_size=sizeof value;}
-                    else {sockaddr_in value{};value.sin_len=sizeof value;value.sin_family=AF_INET;value.sin_addr.s_addr=static_cast<std::uint32_t>(arg(d));std::memcpy(&target,&value,sizeof value);target_size=sizeof value;}
-                    const auto started=std::chrono::steady_clock::now();
-                    if(ready && ::sendto(descriptor,packet.data(),packet.size(),0,reinterpret_cast<const sockaddr*>(&target),target_size)>=0){
-                        // 等待回應期間只佔用這個服務呼叫，時間由呼叫端的逾時限制。
-                        status=11010; // IP_REQ_TIMED_OUT
-                        pollfd waiter{descriptor,POLLIN,0};
-                        if(::poll(&waiter,1,static_cast<int>(std::min<std::uint32_t>(timeout,INT32_MAX)))>0){
-                            sockaddr_storage source{};socklen_t source_size=sizeof source;
-                            const auto count=::recvfrom(descriptor,received.data(),received.size(),0,reinterpret_cast<sockaddr*>(&source),&source_size);
-                            if(count>=8){
-                                // IPv4 DGRAM 會帶 IP 標頭；IPv6 一律不帶。
-                                const std::size_t skip=!v6 && (received[0]>>4)==4?static_cast<std::size_t>(received[0]&15U)*4:0;
-                                const auto echo_reply=v6?129U:0U;
-                                if(skip+8<=static_cast<std::size_t>(count) && received[skip]==echo_reply){
-                                    if(skip)time_to_live=received[8];
-                                    data_offset=skip+8;reply_bytes=static_cast<std::uint32_t>(count-static_cast<ssize_t>(data_offset));status=0;
-                                    if(v6)std::memcpy(&from6,&source,sizeof from6);else from=reinterpret_cast<const sockaddr_in*>(&source)->sin_addr.s_addr;
-                                    round_trip=static_cast<std::uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-started).count());
-                                }else if(skip+8<=static_cast<std::size_t>(count)){
-                                    const auto type=received[skip];
-                                    status=v6?(type==1?11003U:type==3?11013U:11050U):type==3?11003U:11013U; // 目的不可達／TTL 過期
-                                }
-                            }
-                        }
+                if(!result)handle_error(status);
+            }
+        }else{
+            const bool v6=symbol=="Icmp6SendEcho2",with_source=v6 || symbol=="IcmpSendEcho2Ex";
+            const bool simple=symbol=="IcmpSendEcho";
+            const unsigned dest=simple?1U:with_source?5U:4U;
+            auto request=std::make_shared<IcmpRequest>();
+            request->handle=arg(0);request->v6=v6;request->thread=threads_.current;
+            request->event=simple?0:arg(1);request->apc=simple?0:arg(2);request->context=simple?0:arg(3);
+            request->reply=arg(dest+4);request->capacity=static_cast<std::uint32_t>(arg(dest+5));
+            const auto size=static_cast<std::uint16_t>(arg(dest+2));
+            const auto event=runtime_.wait_objects.find(request->event);
+            if(!(v6?network.icmp6_handles:network.icmp_handles).contains(request->handle))handle_error(6);
+            else if(!network.external_io)handle_error(65);
+            else if(request->event && (event==runtime_.wait_objects.end() || event->second.kind!=WaitObject::Kind::Event))handle_error(6);
+            else if(!request->reply || request->capacity<request->header(x86_)+size+8)handle_error(122);
+            else if((size && !arg(dest+1)) || (v6 && (!arg(4) || !arg(dest))))handle_error(87);
+            else{
+                memory.check(GuestAddress{request->reply},request->capacity,Access::Write);
+                std::vector<std::uint8_t> packet(8U+size);
+                if(size)memory.read(GuestAddress{arg(dest+1)},std::span(packet).subspan(8));
+                const auto endpoint=[&](std::uint64_t value){
+                    sockaddr_storage address{};
+                    if(v6){
+                        sockaddr_in6 sin{};sin.sin6_len=sizeof sin;sin.sin6_family=AF_INET6;
+                        sin.sin6_port=static_cast<std::uint16_t>(memory.load(GuestAddress{value+2},16));
+                        sin.sin6_flowinfo=static_cast<std::uint32_t>(memory.load(GuestAddress{value+4},32));
+                        memory.read(GuestAddress{value+8},sin.sin6_addr.s6_addr);
+                        sin.sin6_scope_id=static_cast<std::uint32_t>(memory.load(GuestAddress{value+24},32));
+                        std::memcpy(&address,&sin,sizeof sin);
+                    }else{
+                        sockaddr_in sin{};sin.sin_len=sizeof sin;sin.sin_family=AF_INET;
+                        sin.sin_addr.s_addr=static_cast<std::uint32_t>(value);
+                        std::memcpy(&address,&sin,sizeof sin);
                     }
-                    ::close(descriptor);
+                    return address;
+                };
+                request->destination=endpoint(arg(dest));
+                const auto source=with_source && arg(4)?endpoint(arg(4)):sockaddr_storage{};
+                std::uint8_t hops=0,traffic=0,flags=0;
+                std::vector<std::uint8_t> options;
+                if(const auto opt=arg(dest+3)){
+                    hops=static_cast<std::uint8_t>(memory.load(GuestAddress{opt},8));
+                    traffic=static_cast<std::uint8_t>(memory.load(GuestAddress{opt+1},8));
+                    flags=static_cast<std::uint8_t>(memory.load(GuestAddress{opt+2},8));
+                    const auto length=memory.load(GuestAddress{opt+3},8);
+                    if(length){
+                        // IP_OPTION_INFORMATION32 的選項指標在兩種架構都是四個位元組。
+                        const auto data=memory.load(GuestAddress{opt+4},32);
+                        if(v6 || length>40 || !data){arg.return_to(state,0);handle_error(11007);return std::nullopt;}
+                        options.resize(length);memory.read(GuestAddress{data},options);
+                    }
                 }
-                memory.check(GuestAddress{reply},reply_size,Access::Write);
-                const auto data=reply+header;const auto stored=std::min<std::uint32_t>(reply_bytes,reply_size-header);
-                if(v6){
-                    // ICMPV6_ECHO_REPLY：IPV6_ADDRESS_EX（緊密排列：port、flowinfo、addr[8]、scope_id）＋Status＋RoundTripTime。
-                    memory.write(GuestAddress{reply},std::vector<std::uint8_t>(36));
-                    memory.store(GuestAddress{reply},16,from6.sin6_port);memory.store(GuestAddress{reply+2},32,from6.sin6_flowinfo);
-                    for(unsigned i=0;i<16;++i)memory.store(GuestAddress{reply+6+i},8,from6.sin6_addr.s6_addr[i]);
-                    memory.store(GuestAddress{reply+22},32,from6.sin6_scope_id);memory.store(GuestAddress{reply+28},32,status);memory.store(GuestAddress{reply+32},32,round_trip);
+                request->send(packet,source,static_cast<std::uint32_t>(arg(dest+6)),hops,traffic,flags,options);
+                if(request->status)handle_error(request->status);
+                else if(request->event || request->apc){
+                    if(request->event){
+                        auto& signal=runtime_.wait_state(event->second);
+                        request->signal=signal.shared_event;
+                        signal.set_signal(false);
+                    }
+                    network.pending_icmp.push_back(std::move(request));handle_error(997);
                 }else{
-                    memory.store(GuestAddress{reply},32,from);memory.store(GuestAddress{reply+4},32,status);memory.store(GuestAddress{reply+8},32,round_trip);
-                    memory.store(GuestAddress{reply+12},16,stored);memory.store(GuestAddress{reply+14},16,1);
-                    memory.store(GuestAddress{reply+16},bits,data);
-                    const auto options=reply+16+unit;
-                    memory.store(GuestAddress{options},8,time_to_live);memory.store(GuestAddress{options+1},8,0);memory.store(GuestAddress{options+2},8,0);memory.store(GuestAddress{options+3},8,0);memory.store(GuestAddress{options+unit},bits,0);
+                    (void)request->receive(true);
+                    request->publish(memory,x86_,false);
+                    if(v6?!request->status:request->received_reply)result=1;else handle_error(request->status);
                 }
-                if(stored)memory.write(GuestAddress{data},std::vector<std::uint8_t>(received.begin()+static_cast<std::ptrdiff_t>(data_offset),received.begin()+static_cast<std::ptrdiff_t>(data_offset+stored)));
-                if(event || apc){
-                    // 非同步形式：回覆已在呼叫期間完成，依 Windows 契約回 0／ERROR_IO_PENDING，再設定事件或排入 APC（PIO_APC_ROUTINE(context, IO_STATUS_BLOCK*, 0)）。
-                    if(event)event_object->second.set_signal(true);
-                    if(apc){
-                        const auto block=allocate_heap(memory,unit*2);
-                        if(block){memory.store(GuestAddress{block},bits,0);memory.store(GuestAddress{block+unit},bits,status?0U:1U);}
-                        threads_.items.at(threads_.current).apcs.push_back({apc,{apc_context,block,0}});threads_.yield=true;
-                    }
-                    handle_error(997);
-                }
-                else if(status)handle_error(status);else result=1;
             }
         }
         arg.return_to(state,result);return std::nullopt;
@@ -1051,7 +1068,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                             const std::array<std::uint8_t,16> recvmsg{0xc8,0xd7,0x89,0xf6,0x1f,0x6f,0x6b,0x43,0x8a,0x53,0xe5,0x4f,0xe3,0x51,0xc3,0x22};
                             auto transmit=accept;transmit[0]=0xf0;
                             const char* name=guid==transmit?"TransmitFile":guid==recvmsg?"WSARecvMsg":guid==sendmsg?"WSASendMsg":guid==accept?"AcceptEx":guid==addresses?"GetAcceptExSockaddrs":guid==connect?"ConnectEx":guid==disconnect?"DisconnectEx":nullptr;
-                            if(!name)fail(10045);else{memory.store(GuestAddress{arg(4)},x86_?32:64,resolve("mswsock.dll",name).value);memory.store(GuestAddress{arg(6)},32,width);}
+                            if(!name)fail(10045);
+                            else if(const auto entry=socket_extension_entry(state,memory,name)){
+                                // GUID 查詢與同一提供者的具名／序號匯入都交付公開的客體入口。
+                                memory.store(GuestAddress{arg(4)},x86_?32:64,entry);
+                                memory.store(GuestAddress{arg(6)},32,width);
+                            }else fail(10106); // WSAEPROVIDERFAILEDINIT
                         }
                     } else if (u32(1)==0x8004667e) {
                         const auto mode=memory.load(GuestAddress{pointer},32);const auto flags_value=::fcntl(fd,F_GETFL);

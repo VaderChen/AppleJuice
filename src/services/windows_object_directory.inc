@@ -29,11 +29,7 @@ struct NamespaceRecord {
 static_assert(sizeof(NamespaceRecord)<=static_cast<std::size_t>(detail::named_object_page_hint_offset));
 static_assert(offsetof(NamespaceRecord,flags)==20 && offsetof(NamespaceRecord,path_chars)==24);
 std::uint32_t namespace_status(){return errno==EACCES || errno==EPERM?0xc0000022U:errno==ENOMEM || errno==ENOSPC?0xc000009aU:0xc0000001U;}
-std::string namespace_file_name(std::u16string_view key){
-    std::uint64_t a=14695981039346656037ULL,b=0x84222325cbf29ce4ULL;
-    for(auto c:key){a=(a^c)*1099511628211ULL;b=(b^(c+1U))*0x100000001b3ULL;}
-    std::ostringstream out;out<<"object-ns-"<<std::hex<<std::setw(16)<<std::setfill('0')<<a<<std::setw(16)<<b;return out.str();
-}
+std::string namespace_file_name(std::u16string_view key){return detail::named_object_file_name("object-ns-",key);}
 #if !defined(_WIN32)
 bool read_namespace(int file,NamespaceRecord& record,std::u16string* target){
     struct stat info{};

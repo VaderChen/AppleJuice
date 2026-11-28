@@ -225,10 +225,10 @@ struct GuiImageList {
     std::array<std::int32_t,15> overlays{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
     bool operator==(const GuiImageList&) const = default;
 };
-// comctl32 MRU 清單（CreateMRUListW）：值名 a～z 對應 26 個資料格，order 是由新到舊的格位字母（即登錄值 MRUList）。
+// comctl32 MRU 清單（CreateMRUListW）：值名從 a 到 }，共 29 個資料格，order 是由新到舊的格位字母（即登錄值 MRUList）。
 struct GuiMruList {
     std::uint64_t key{},compare{};std::uint32_t max{},flags{};
-    std::array<std::vector<std::uint8_t>,26> slots{};std::u16string order{};bool dirty{};
+    std::array<std::vector<std::uint8_t>,29> slots{};std::u16string order{};bool dirty{},ansi_compare{};std::uint32_t changed_slots{};
     bool operator==(const GuiMruList&) const = default;
 };
 // ImageList 拖曳（ImageList_BeginDrag～EndDrag）：拖曳影像清單、熱點、目前位置；顯示時保存被覆蓋的畫面以便隱藏或移動時還原。
@@ -755,7 +755,7 @@ struct GuiAsyncSend {
     GuiSentMessage::Kind kind{GuiSentMessage::Kind::Notify};
     bool operator==(const GuiAsyncSend&) const = default;
 };
-struct GuiSocketWatch {std::uint64_t window{},event_handle{},generation{};std::uint32_t recorded{};std::array<std::uint32_t,10> errors{};std::uint32_t message{},events{},armed{};bool connecting{},connected{};bool operator==(const GuiSocketWatch&) const = default;};
+struct GuiSocketWatch {std::uint64_t window{},event_handle{},generation{};std::uint32_t recorded{};std::array<std::uint32_t,10> errors{};std::uint32_t message{},events{},armed{};bool connecting{},connected{};bool operator==(const GuiSocketWatch&) const = default;std::uint64_t pump_ticks{},pump_activity{};};
 struct GuiGlobalMemory {
     std::uint64_t address{},size{};std::uint32_t flags{},locks{};bool clipboard_owned{};
     bool operator==(const GuiGlobalMemory&) const = default;
@@ -978,6 +978,7 @@ struct GuiStationNamespace {
     std::uint64_t clipboard_seen_publication{};
     std::uint32_t clipboard_sequence{1};std::optional<std::uint64_t> clipboard_native_sequence;
     std::uint64_t clipboard_poll_deadline{},scheduler_poll_deadline{};
+    std::uint64_t network_activity{}; // 會改變 socket 狀態的 Winsock 呼叫次數；WSAEnumNetworkEvents 的單一 socket 抽取節流據此作廢。
     std::uint64_t network_pump_ticks{}; // 上次全量抽取 socket 監看的單調時鐘（100 ns），見 pump_gui_network。
     bool clipboard_stale{},clipboard_dirty{};
     std::uint64_t clipboard_open_thread{},clipboard_open_window{},clipboard_owner{};

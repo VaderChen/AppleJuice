@@ -1,4 +1,5 @@
 #pragma once
+#include "msvcp_lockit_exports.hpp"
 #include <bit>
 #include <cmath>
 #include <type_traits>

@@ -1,5 +1,9 @@
+#include "crt_wide_transform.h"
 #include "x64arm/windows_services.hpp"
 #include "crt_program_data.hpp"
+#include "crt_float_token.hpp"
+#include "crt_extended_float.hpp"
+#include "windows_math_environment.hpp"
 #include "x64arm/unicode.hpp"
 #include <bit>
 #include <cerrno>
@@ -15,14 +19,13 @@ namespace x64arm {
 void windows_floating_return(GuestState& state,bool x86,double value,bool single);
 namespace {
 // CRT 資料區（runtime_base_）中本家族使用的固定位置；0～143 與 0x800 起的串流由既有資料匯出使用。
-constexpr unsigned dstbias_offset=160,fma3_offset=168,strerror_offset=176,wcserror_offset=184;
+constexpr unsigned dstbias_offset=160,fma3_offset=168;
 constexpr std::uint32_t einval=22,erange=34,eilseq=42,enomem=12;
 }
 std::span<const WindowsServiceDescriptor> crt_extra_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
-        {"crt","__toascii",1},
+        {"crt","__toascii",1}, {"msvcrt20.dll","_matherr",1,0,0,0,true},{"crtdll.dll","_matherr",1,0,0,0,true},
         {"crt","_tolower",1},{"crt","_toupper",1},{"crt","iswascii",1},{"crt","wctrans",1},{"crt","towctrans",2},
-        {"crt","_chgsign",1,1},{"crt","_chgsignf",1},{"crt","_finitef",1},{"crt","_isnanf",1},
         {"crt","remquo",3,3},{"crt","remquof",3},{"crt","tgammaf",1},
         {"crt","_memccpy",4},{"crt","_strnset",3},{"crt","_strset",2},{"crt","_wcsnset",3},{"crt","_wcsset",2},
         {"crt","_strnset_s",4},{"crt","_wcsnset_s",4},{"crt","_wcsset_s",3},
@@ -32,10 +35,28 @@ std::span<const WindowsServiceDescriptor> crt_extra_service_descriptors(){
         {"crt","__dstbias",0},{"crt","_get_pgmptr",1},{"crt","_get_wpgmptr",1},{"crt","__p__pgmptr",0},{"crt","__p__wpgmptr",0},
         {"crt","_timespec32_get",2},{"crt","_timespec64_get",2},
         {"crt","_atodbl",2},{"crt","_atoflt",2},{"crt","_atoldbl",2},
+        {"crt","_atodbl_l",3},{"crt","_atoflt_l",3},{"crt","_atoldbl_l",3},
         {"crt","wctomb_s",4},{"crt","wcrtomb_s",5},
-        {"crt","_strerror",1},{"crt","__wcserror",1},
         {"crt","_expand",2},{"crt","_Cbuild",3,6},{"crt","_FCbuild",2},
-    };return table;
+    };
+    static const auto entries=[]{
+        std::vector<WindowsServiceDescriptor> out(std::begin(table),std::end(table));
+        for(const std::string_view provider:{"msvcrt.dll","msvcr70.dll","msvcr71.dll","msvcr80.dll","msvcr90.dll",
+                                             "msvcr100.dll","msvcr110.dll","msvcr120.dll"}){
+            out.push_back({provider,"__STRINGTOLD",4,0,0,0,true});
+            out.push_back({provider,"$I10_OUTPUT",4,0,0,0,true});
+            out.push_back({provider,"_atodbl",2,0,0,0,true});
+            out.push_back({provider,"_atoldbl",2,0,0,0,true});
+            if(provider=="msvcr70.dll" || provider=="msvcr71.dll")continue;
+            for(const auto name:{"_atodbl_l","_atoflt_l","_atoldbl_l"})out.push_back({provider,name,3,0,0,0,true});
+            if(provider!="msvcrt.dll"){
+                out.push_back({provider,"__STRINGTOLD_L",5,0,0,0,true});
+                out.push_back({provider,"_atoflt",2,0,0,0,true});
+            }
+        }
+        return out;
+    }();
+    return entries;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_crt_extra(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;
@@ -69,20 +90,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_extra(GuestState& state
         if(name=="_toupper")return done(static_cast<std::uint32_t>(s32(0)-'a'+'A'));
         if(name=="iswascii")return done((u32(0)&0xffffU)<0x80);
         if(name=="wctrans"){
-            // wctrans_t：1＝tolower、2＝toupper，與 towctrans 對應。
-            if(!arg(0))return done(0);std::string text;
-            for(unsigned i=0;i<16;++i){const auto c=static_cast<char>(memory.load(GuestAddress{arg(0)+i},8));if(!c)break;text+=c;}
-            return done(text=="tolower"?1U:text=="toupper"?2U:0U);
+            const auto at=arg(0);
+            return done(at?crt_wide_transform::property([&](unsigned i){return static_cast<char>(memory.load(GuestAddress{at+i},8));}):0);
         }
         if(name=="towctrans"){
             const auto c=u32(0)&0xffffU,kind=u32(1)&0xffffU;
-            return done(kind==1?crt("towlower",{c}):kind==2?crt("towupper",{c}):c);
+            return done(crt(kind==crt_wide_transform::upper?"towupper":"towlower",{c}));
         }
         // 浮點小函式。
-        if(name=="_chgsign")return give(-real(0,false),false);
-        if(name=="_chgsignf")return give(-real(0,true),true);
-        if(name=="_finitef")return done(std::isfinite(real(0,true))?1U:0U);
-        if(name=="_isnanf")return done(std::isnan(real(0,true))?1U:0U);
         if(name=="remquo" || name=="remquof"){
             const bool single=name=="remquof";int quotient=0;
             const auto value=single?static_cast<double>(std::remquo(static_cast<float>(real(0,true)),static_cast<float>(real(1,true)),&quotient)):std::remquo(real(0,false),real(1,false),&quotient);
@@ -137,26 +152,77 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_extra(GuestState& state
             else {memory.store(GuestAddress{arg(0)},64,seconds);memory.store(GuestAddress{arg(0)+8},32,nanoseconds);}
             return done(1);
         }
-        if(name=="_atodbl" || name=="_atoflt" || name=="_atoldbl"){
-            // (結果, 字串)：C locale 解析，溢位回 _OVERFLOW（3）、下溢回 _UNDERFLOW（4）；_LDOUBLE 為 10 位元組 x87 延伸精度。
-            if(!arg(0) || !arg(1))return invalid(0);
-            std::string text;for(unsigned i=0;i<4096;++i){const auto c=static_cast<char>(memory.load(GuestAddress{arg(1)+i},8));if(!c)break;text+=c;}
-            static const auto locale=newlocale(LC_NUMERIC_MASK,"C",nullptr);errno=0;char* end=nullptr;
-            const bool single=name=="_atoflt";
-            const double value=single?static_cast<double>(strtof_l(text.c_str(),&end,locale)):strtod_l(text.c_str(),&end,locale);
-            const bool range=errno==ERANGE;
-            if(single)memory.store(GuestAddress{arg(0)},32,std::bit_cast<std::uint32_t>(static_cast<float>(value)));
-            else if(name=="_atodbl")memory.store(GuestAddress{arg(0)},64,std::bit_cast<std::uint64_t>(value));
-            else {
-                // double → 80 位元延伸精度：64 位元有效數字（含明示整數位）與 15 位元指數。
-                const auto raw=std::bit_cast<std::uint64_t>(value);const bool negative=raw>>63;const auto exponent=static_cast<int>((raw>>52)&0x7ff);auto fraction=raw&((UINT64_C(1)<<52)-1);
-                std::uint64_t significand=0;std::uint32_t biased=0;
-                if(exponent==0x7ff){biased=0x7fff;significand=(UINT64_C(1)<<63)|(fraction<<11);}
-                else if(exponent){biased=static_cast<std::uint32_t>(exponent-1023+16383);significand=(UINT64_C(1)<<63)|(fraction<<11);}
-                else if(fraction){int shift=std::countl_zero(fraction)-11;significand=(fraction<<11)<<shift;biased=static_cast<std::uint32_t>(1-1023+16383-shift);}
-                memory.store(GuestAddress{arg(0)},64,significand);memory.store(GuestAddress{arg(0)+8},16,(negative?0x8000U:0U)|biased);
+        // 傳統 CRT 匯出的預設數學錯誤鉤子請呼叫方執行預設處理，保留傳入的例外資料。
+        if(name=="_matherr")return done(0);
+        if(name=="$I10_OUTPUT"){
+            // 12 位元組的參數在 Win32 佔三個堆疊槽，Win64 則以指標傳入。
+            const WindowsCall frame(state,memory,x86_?6U:4U,false);
+            const unsigned first=x86_?3:1;
+            const auto address=x86_?state.reg(Gpr::Rsp)+4:frame(0);
+            const auto target=frame(first+2);
+            if(!address || !target)return invalid(0);
+            const crt_float::Extended input{memory.load(GuestAddress{address},64),
+                static_cast<std::uint16_t>(memory.load(GuestAddress{address+8},16))};
+            const auto precision=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(frame(first)));
+            const auto digits=crt_float::extended_to_digits(input,precision,(frame(first+1)&1)!=0);
+            std::vector<std::uint8_t> data{static_cast<std::uint8_t>(digits.point),
+                static_cast<std::uint8_t>(static_cast<std::uint16_t>(digits.point)>>8),
+                static_cast<std::uint8_t>(digits.sign),static_cast<std::uint8_t>(digits.text.size())};
+            data.insert(data.end(),digits.text.begin(),digits.text.end());data.push_back(0);
+            data.insert(data.end(),digits.discarded.begin(),digits.discarded.end());
+            memory.write(GuestAddress{target},data);return done(digits.finite);
+        }
+        const bool stringtold=name=="__STRINGTOLD" || name=="__STRINGTOLD_L";
+        if(stringtold || name=="_atodbl" || name=="_atodbl_l" || name=="_atoflt" || name=="_atoflt_l" ||
+           name=="_atoldbl" || name=="_atoldbl_l"){
+            const auto dest=arg(0),source=arg(stringtold?2:1);
+            if(!dest || !source)return invalid(1);
+            const bool localized=name.ends_with("_l") || name.ends_with("_L");
+            const auto handle=localized?arg(service.arguments-1):0;
+            const auto selected=runtime_.crt_locales.find(handle);
+            if(handle && selected==runtime_.crt_locales.end())return invalid(1);
+            const auto& locale=handle?selected->second:current_crt_locale(state,memory);
+            const bool modern=service.family=="crt";
+            const auto token=crt_float::read_token(memory,source,1,locale,modern);
+            if(stringtold || name.starts_with("_atoldbl")){
+                const auto [value,range]=crt_float::extended_from_token(token.text);
+                memory.check(GuestAddress{dest},10,Access::Write);
+                memory.store(GuestAddress{dest},64,value.significand);
+                memory.store(GuestAddress{dest+8},16,value.sign_exp);
+                if(stringtold){
+                    if(const auto end=arg(1))memory.store(GuestAddress{end},bits,token.end);
+                    if(token.text.empty())return done(4);
+                    return done(range==crt_float::Range::Overflow?2:range==crt_float::Range::Underflow?1:0);
+                }
+                return done(range==crt_float::Range::Overflow?3:range==crt_float::Range::Underflow?4:0);
             }
-            return done(range?(std::isinf(value) || std::fabs(value)>=1.0?3U:4U):0U);
+            static const auto classic=newlocale(LC_NUMERIC_MASK,"C",nullptr);
+            if(!classic)throw std::bad_alloc();
+            WindowsMathEnvironment environment(state.mxcsr);
+            const bool single=name.starts_with("_atoflt");
+            std::string_view text=token.text;
+            const bool negative=text.starts_with('-');
+            if(negative || text.starts_with('+'))text.remove_prefix(1);
+            if(text.starts_with("nan")){
+                // 直接寫入客體位元；sNaN 經宿主的 float/double 轉型會失去訊號位。
+                const unsigned width=single?32:64;
+                const unsigned fraction=single?23:52;
+                const auto exponent=single?UINT64_C(0x7f800000):UINT64_C(0x7ff0000000000000);
+                const bool indeterminate=text=="nan(ind)";
+                const auto payload=indeterminate?UINT64_C(1)<<(fraction-1):
+                    text=="nan(snan)"?UINT64_C(1):(UINT64_C(1)<<fraction)-1;
+                const auto sign=static_cast<std::uint64_t>(negative || indeterminate)<<(width-1);
+                memory.store(GuestAddress{dest},static_cast<std::uint8_t>(width),sign|exponent|payload);
+                return done(0);
+            }
+            const double value=single?static_cast<double>(strtof_l(token.text.c_str(),nullptr,classic)):
+                                      strtod_l(token.text.c_str(),nullptr,classic);
+            if(single)memory.store(GuestAddress{dest},32,std::bit_cast<std::uint32_t>(static_cast<float>(value)));
+            else memory.store(GuestAddress{dest},64,std::bit_cast<std::uint64_t>(value));
+            const bool denormal=single?std::fpclassify(static_cast<float>(value))==FP_SUBNORMAL:
+                                      std::fpclassify(value)==FP_SUBNORMAL;
+            if(denormal)return done(modern?0U:4U);
+            return done(environment.error()==ERANGE?(std::fabs(value)>=1.0?3U:4U):0U);
         }
         if(name=="wctomb_s" || name=="wcrtomb_s"){
             // wctomb_s(int* retval, char* mb, size_t size, wchar_t wc)／wcrtomb_s(size_t* retval, char* mb, size_t size, wchar_t wc, mbstate_t*)：
@@ -176,27 +242,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_extra(GuestState& state
             std::vector<std::uint8_t> bytes(static_cast<std::size_t>(length));if(length)memory.read(GuestAddress{buffer},bytes);if(length)memory.write(GuestAddress{output},bytes);
             report(length);return done(0);
         }
-        if(name=="_strerror" || name=="__wcserror"){
-            // 「訊息: errno 說明\n」；訊息為空或 NULL 時只有說明。窄字元版本以 UTF-8 寫出。
-            const bool wide=name!="_strerror";const auto message=arg(0);
-            const auto code=static_cast<std::uint32_t>(memory.load(GuestAddress{runtime_.errno_cell},32));
-            const auto description=read_utf16(memory,GuestAddress{crt("_wcserror",{code})});
-            std::u16string prefix;
-            if(message){if(wide)prefix=read_utf16(memory,GuestAddress{message});else {std::string narrow;for(unsigned i=0;i<4096;++i){const auto c=static_cast<char>(memory.load(GuestAddress{message+i},8));if(!c)break;narrow+=c;}prefix=utf8_to_utf16_lossy(narrow);}}
-            auto text=(prefix.empty()?std::u16string{}:prefix+u": ")+description;
-            while(!text.empty() && (text.back()==u'\n' || text.back()==u'\r'))text.pop_back();text+=u'\n';
-            const auto slot=cell(wide?wcserror_offset:strerror_offset);
-            if(!memory.load(GuestAddress{slot},bits))memory.store(GuestAddress{slot},bits,runtime_allocate(memory,{},1024));
-            const auto buffer=memory.load(GuestAddress{slot},bits);
-            if(wide){const auto length=std::min<std::size_t>(text.size(),511);for(std::size_t i=0;i<length;++i)memory.store(GuestAddress{buffer+i*2},16,text[i]);memory.store(GuestAddress{buffer+length*2},16,0);}
-            else {auto narrow=utf16_to_utf8_lossy(text);if(narrow.size()>1023)narrow.resize(1023);std::vector<std::uint8_t> bytes(narrow.begin(),narrow.end());bytes.push_back(0);memory.write(GuestAddress{buffer},bytes);}
-            return done(buffer);
-        }
         if(name=="_expand"){
             // 只在原處調整：縮小保留原區塊並回傳原指標，放大無法不移動時回 NULL（errno＝ENOMEM）。
             if(!arg(0))return invalid(0);
             const auto current=crt("_msize",{arg(0)});if(current==(x86_?UINT32_MAX:UINT64_MAX))return done(0);
-            if(arg(1)<=current){if(const auto found=allocations_.find(arg(0));found!=allocations_.end())found->second=arg(1);return done(arg(0));}
+            // 與 HeapReAlloc(IN_PLACE_ONLY) 共用區塊容量。釋放時仍需完整的配置區間。
+            if(arg(1)<=current)return done(arg(0));
             set_errno(enomem);return done(0);
         }
         if(name=="_Cbuild"){

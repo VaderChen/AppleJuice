@@ -138,7 +138,7 @@ MetalTessellationDraw MetalGl::graphics_tessellation(const GraphicsDraw& d,const
         source=std::regex_replace(source,std::regex(R"(const uint mtl_VertexID = [^;]+;)"),p->uses_vertex_id?"const uint mtl_VertexID = patchValid && controlPointID < "+std::to_string(input_count)+" ? x64VertexIds[tID.x] : 0u;":std::string("const uint mtl_VertexID = 0u;"));
         // 保存完整生成碼，只有明確要求診斷時才寫入檔案。
         if(const char* folder=std::getenv("X64ARM_DUMP_DXBC");folder && *folder){std::ofstream out(std::filesystem::path(folder)/("tess-"+std::to_string(p->stages[0]->serial)+".metal"));out<<source;}
-        NSError* error=nil;auto options=metal_d3d_compile_options();
+        NSError* error=nil;auto options=metal_d3d_compile_options(p->stages[0]->modern_math);
         auto library=[device_ newLibraryWithSource:[NSString stringWithUTF8String:source.c_str()] options:options error:&error];
         if(!library)throw std::invalid_argument("Metal 細分著色器編譯失敗："+std::string(error.localizedDescription.UTF8String)+"\n"+source);
         p->domain=[library newFunctionWithName:@"xlatMtlMain"];
@@ -261,7 +261,7 @@ MetalTessellationDraw MetalGl::graphics_tessellation(const GraphicsDraw& d,const
     const bool side=refusal==6U;
     if(refusal<5U)++tess_main_[refusal];
     id<MTLComputeCommandEncoder> encoder=nil;
-    if(side){if(!side_commands_)side_commands_=[queue_ commandBuffer];if(!side_commands_)throw std::runtime_error("Metal command buffer 建立失敗");encoder=[side_commands_ computeCommandEncoder];++side_computes_;}
+    if(side){if(!side_commands_){side_commands_=[queue_ commandBuffer];if(side_commands_ && sparse_wait_)[side_commands_ encodeWaitForEvent:sparse_event_ value:sparse_wait_];}if(!side_commands_)throw std::runtime_error("Metal command buffer 建立失敗");encoder=[side_commands_ computeCommandEncoder];++side_computes_;}
     else{begin_commands(true,"tessellation");encoder=[commands_ computeCommandEncoder];}
     if(!encoder)throw std::runtime_error("Metal command encoder 建立失敗");
     MetalEncoderScope scope{encoder};[encoder setComputePipelineState:p->compute];

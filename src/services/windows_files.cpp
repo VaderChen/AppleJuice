@@ -31,6 +31,7 @@
 #include <system_error>
 #include <thread>
 #if !defined(_WIN32)
+#include <sys/ioctl.h>
 #include <unistd.h>
 #endif
 
@@ -97,7 +98,13 @@ bool find_matches(std::u16string pattern,std::u16string_view name,bool case_sens
         else if(c==u'.' && i+1==pattern.size() && i && pattern[i-1]==u'*')expression.back()=u'<';
         else expression.push_back(c==u'.' && i+1<pattern.size() && (pattern[i+1]==u'*' || pattern[i+1]==u'?')?u'"':c);
     }
-    const auto fold=[&](char16_t c){return !case_sensitive && c>=u'A' && c<=u'Z'?static_cast<char16_t>(c+32):c;};
+    std::u16string folded_name;
+    if(!case_sensitive){
+        for(auto& c:expression)c=unicode_case_unit(c,true);
+        folded_name.assign(name);
+        for(auto& c:folded_name)c=unicode_case_unit(c,true);
+        name=folded_name;
+    }
     std::vector<bool> previous(name.size()+1),next(name.size()+1);previous[0]=true;
     const auto last_dot=name.find_last_of(u'.');
     for(const auto c:expression) {
@@ -106,7 +113,7 @@ bool find_matches(std::u16string pattern,std::u16string_view name,bool case_sens
             if(c==u'*' || c==u'<')next[j]=previous[j] || (j && next[j-1] && (c==u'*' || j-1!=last_dot));
             else if(c==u'>')next[j]=(previous[j] && (j==name.size() || name[j]==u'.')) || (j && previous[j-1] && name[j-1]!=u'.');
             else if(c==u'"')next[j]=(j==name.size() && previous[j]) || (j && previous[j-1] && name[j-1]==u'.');
-            else next[j]=j && previous[j-1] && fold(c)==fold(name[j-1]);
+            else next[j]=j && previous[j-1] && c==name[j-1];
         }
         previous.swap(next);
     }
@@ -127,21 +134,37 @@ std::pair<std::uint32_t,DirectorySearch> find_directory(ReadOnlyFiles& files,std
         if((!directories_only || (entry.metadata.attributes&0x10)) && find_matches(expression,utf8_to_utf16(entry.name),case_sensitive))search.entries.push_back(entry);
     const auto error=search.entries.empty()?2U:0U;return {error,std::move(search)};
 }
-bool crt_find_data(GuestMemory& memory,std::uint64_t output,const DirectoryEntry& entry,std::string_view symbol) {
-    const bool wide=symbol.starts_with("_w"),time64=symbol.ends_with("64i32") || (symbol.ends_with("64") && !symbol.ends_with("32i64"));
-    const bool size64=symbol.ends_with("64");const unsigned time_start=time64?8U:4U,time_unit=time64?8U:4U;
+enum class CrtFindAction {First,Next,Close};
+struct CrtFindEntry {
+    std::string_view name,suffix;
+    CrtFindAction action;
+    bool wide;
+    bool legacy() const {return suffix.empty() || suffix=="i64";}
+};
+constexpr CrtFindEntry crt_find_entries[]{
+#define CRT_FIND_VARIANT(s) {"_findfirst" s,s,CrtFindAction::First,false},{"_wfindfirst" s,s,CrtFindAction::First,true}, \
+                            {"_findnext" s,s,CrtFindAction::Next,false},{"_wfindnext" s,s,CrtFindAction::Next,true},
+    CRT_FIND_VARIANT("") CRT_FIND_VARIANT("i64") CRT_FIND_VARIANT("32") CRT_FIND_VARIANT("32i64")
+    CRT_FIND_VARIANT("64i32") CRT_FIND_VARIANT("64")
+#undef CRT_FIND_VARIANT
+    {"_findclose","",CrtFindAction::Close,false}
+};
+bool crt_find_data(GuestMemory& memory,std::uint64_t output,const DirectoryEntry& entry,const CrtFindEntry& op,bool x86) {
+    const bool wide=op.wide,time64=op.legacy()?!x86:op.suffix.starts_with("64");
+    const bool size64=op.suffix=="i64" || op.suffix=="32i64" || op.suffix=="64";
+    const unsigned time_start=time64?8U:4U,time_unit=time64?8U:4U;
     const unsigned size_start=time_start+3*time_unit,name_start=size_start+(size64?8U:4U),alignment=time64 || size64?8U:4U;
     const unsigned extent=(name_start+(wide?520U:260U)+alignment-1)/alignment*alignment;
     const auto narrow=wide?std::string{}:utf8_to_ansi(entry.name);
     auto name=wide?utf16_bytes(utf8_to_utf16(entry.name)):std::vector<std::uint8_t>(narrow.begin(),narrow.end());
     if(!wide)name.push_back(0);if(name.size()>(wide?520U:260U))return false;
     std::vector<std::uint8_t> bytes(extent);const auto put=[&](unsigned at,std::uint64_t value,unsigned count){for(unsigned i=0;i<count;++i)bytes[at+i]=static_cast<std::uint8_t>(value>>(i*8));};
-    const auto& info=entry.metadata;put(0,info.attributes&0x37U,4);put(size_start,info.size,size64?8U:4U);
+    const auto& info=entry.metadata;put(0,info.attributes==0x80U?0U:info.attributes,4);put(size_start,info.size,size64?8U:4U);
     const std::array times{info.created,info.accessed,info.modified};
     for(unsigned i=0;i<times.size();++i){
         const auto seconds=(static_cast<__int128>(times[i])-UINT64_C(116444736000000000))/10000000;
         const auto maximum=time64?INT64_C(32535215999):INT64_C(2147483647);
-        put(time_start+i*time_unit,seconds<0 || seconds>maximum?UINT64_MAX:static_cast<std::uint64_t>(seconds),time_unit);
+        put(time_start+i*time_unit,times[i]<UINT64_C(116444736000000000) || seconds>maximum?UINT64_MAX:static_cast<std::uint64_t>(seconds),time_unit);
     }
     std::copy(name.begin(),name.end(),bytes.begin()+name_start);memory.write(GuestAddress{output},bytes);return true;
 }
@@ -194,7 +217,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_file_open(GuestState& state
     const bool null_device=windows_null_device(guest_path);
     if(null_device)guest_path=u"\\\\.\\NUL";
     if(service.family!="internal-nt-file") {
-        try {if(const auto handle=open_native_file(state,memory,guest_path,values)){frame.return_to(state,*handle);return std::nullopt;}}
+        // Win32 的 CreateFile 成功時一律設定 LastError：CREATE_ALWAYS／OPEN_ALWAYS 開到既有檔為 ERROR_ALREADY_EXISTS，其餘為 0。
+        // 開檔後直接檢查 GetLastError 的程式（Ys Origin 讀封存索引）看到前一個 API 的殘值會當成失敗。
+        try {if(const auto handle=open_native_file(state,memory,guest_path,values)){
+            if(*handle!=(x86_?UINT32_MAX:UINT64_MAX) && static_cast<std::uint32_t>(values[4])!=2 && static_cast<std::uint32_t>(values[4])!=4)last_error_=0;
+            frame.return_to(state,*handle);return std::nullopt;}}
         catch(const MemoryFault&){return invalid(87);}catch(const SecurityDescriptorError& error){return invalid(error.code);}
         catch(const std::invalid_argument&){return invalid(123);}catch(const std::bad_alloc&){return invalid(8);}
     }
@@ -297,7 +324,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_file_open(GuestState& state
                 else {
                     FileHandle file;file.key=opened.key;file.bytes=std::make_shared<const std::vector<std::uint8_t>>();file.native=opened.file;file.metadata=opened.metadata;
                     file.sharing=dword(2);file.access=null_device?security::mapped_access(dword(1),{0x120089U,0x120116U,0x1200a0U,0x1f01ffU}):dword(1)|((dword(5)&0x04000000U)?0x10000U:0U);file.mode=((dword(5)&0x40000000U)?0U:0x20U)|((dword(5)&0x20000000U)?8U:0U);file.path=path;
-                    if(install(std::move(file)) && (dword(4)==2 || dword(4)==4))last_error_=opened.existed?183:0;
+                    if(install(std::move(file)) && service.family!="internal-nt-file")last_error_=(dword(4)==2 || dword(4)==4) && opened.existed?183:0;
                 }
             } else if (info.error) last_error_=info.error;
             else if ((info.metadata.attributes&0x10) && !(dword(5)&0x02000000U)) last_error_=5;
@@ -309,7 +336,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_file_open(GuestState& state
                     else {
                         FileHandle file;file.key=info.key;file.bytes=snapshot.bytes;file.sharing=dword(2);file.access=dword(1);
                         file.mode=((dword(5)&0x40000000U)?0U:0x20U)|((dword(5)&0x20000000U)?8U:0U);file.metadata=info.metadata;file.path=path;
-                        const auto identity=filesystem_.pin(path);if(identity.error)last_error_=identity.error;else {file.identity=identity.file;(void)install(std::move(file));}
+                        const auto identity=filesystem_.pin(path);if(identity.error)last_error_=identity.error;else {file.identity=identity.file;if(install(std::move(file)) && service.family!="internal-nt-file")last_error_=0;}
                     }
                 }
             }
@@ -347,17 +374,6 @@ std::span<const WindowsServiceDescriptor> file_service_descriptors() {
         {"kernel32.dll","FindFirstFileA",2},{"kernel32.dll","FindFirstFileW",2},{"kernel32.dll","FindFirstFileExA",6},{"kernel32.dll","FindFirstFileExW",6},
         {"kernel32.dll","FindFirstStreamW",4},{"kernel32.dll","FindNextStreamW",2},
         {"kernel32.dll","FindNextFileA",2},{"kernel32.dll","FindNextFileW",2},{"kernel32.dll","FindClose",1},
-        {"crt","_mkdir",1},{"crt","_wmkdir",1},{"crt","_rmdir",1},{"crt","_wrmdir",1},
-        {"crt","_access",2},{"crt","_waccess",2},{"crt","_access_s",2},{"crt","_waccess_s",2},{"crt","_chmod",2},{"crt","_wchmod",2},
-        {"crt","_findclose",1},
-        {"crt","_findfirst32",2},{"crt","_findfirst32i64",2},{"crt","_findfirst64i32",2},{"crt","_findfirst64",2},
-        {"crt","_findnext32",2},{"crt","_findnext32i64",2},{"crt","_findnext64i32",2},{"crt","_findnext64",2},
-        {"crt","_wfindfirst32",2},{"crt","_wfindfirst32i64",2},{"crt","_wfindfirst64i32",2},{"crt","_wfindfirst64",2},
-        {"crt","_wfindnext32",2},{"crt","_wfindnext32i64",2},{"crt","_wfindnext64i32",2},{"crt","_wfindnext64",2},
-        // 舊版名稱：time_t 在 Win32 為 32 位元、Win64 為 64 位元；i64 版本另帶 64 位元檔案大小。
-        {"crt","_findfirst",2},{"crt","_findfirsti64",2},{"crt","_findnext",2},{"crt","_findnexti64",2},
-        {"crt","_wfindfirst",2},{"crt","_wfindfirsti64",2},{"crt","_wfindnext",2},{"crt","_wfindnexti64",2},
-        {"crt","remove",1},{"crt","_wremove",1},{"crt","_unlink",1},{"crt","_wunlink",1},{"crt","rename",2},{"crt","_wrename",2},
         {"kernel32.dll","GetFileAttributesA",1},{"kernel32.dll","GetFileAttributesW",1},
         {"kernel32.dll","SetFileAttributesA",2},{"kernel32.dll","SetFileAttributesW",2},
         {"kernel32.dll","GetFileAttributesExA",3},{"kernel32.dll","GetFileAttributesExW",3},
@@ -368,30 +384,182 @@ std::span<const WindowsServiceDescriptor> file_service_descriptors() {
         {"crt","_fstat32",2},{"crt","_fstat32i64",2},{"crt","_fstat64i32",2},{"crt","_fstat64",2},{"crt","_fstat",2},{"crt","_fstati64",2},
         {"crt","_wstat32",2},{"crt","_wstat32i64",2},{"crt","_wstat64i32",2},{"crt","_wstat64",2},
         {"crt","_stat",2},{"crt","_stati64",2},{"crt","_wstat",2},{"crt","_wstati64",2}
-    };return table;
+    };
+    static constexpr WindowsServiceDescriptor crt_paths[]{
+        {"crt","_mkdir",1},{"crt","_wmkdir",1},{"crt","_rmdir",1},{"crt","_wrmdir",1},
+        {"crt","_access",2},{"crt","_waccess",2},{"crt","_access_s",2},{"crt","_waccess_s",2},{"crt","_chmod",2},{"crt","_wchmod",2},
+        {"crt","remove",1},{"crt","_wremove",1},{"crt","_unlink",1},{"crt","_wunlink",1},{"crt","rename",2},{"crt","_wrename",2}
+    };
+    static const auto all=[] {
+        std::vector<WindowsServiceDescriptor> result(std::begin(table),std::end(table));
+        for(const auto& op:crt_paths){
+            result.push_back(op);
+            if(!op.symbol.ends_with("_s"))for(const auto dll:{"msvcrtd.dll","msvcr70.dll","msvcr71.dll"})
+                result.push_back({dll,op.symbol,op.arguments,0,0,0,true});
+        }
+        for(const auto& op:table){
+            if(op.family!="crt" || op.symbol.find("stat")==op.symbol.npos)continue;
+            const auto suffix=op.symbol.substr(op.symbol.find("stat")+4);
+            const bool legacy=suffix.empty() || suffix=="i64";
+            const auto add=[&](std::string_view dll){result.push_back({dll,op.symbol,2,0,0,0,true});};
+            add("msvcrt.dll");
+            if(legacy)add("msvcrtd.dll");
+            if(legacy || suffix=="64"){add("msvcr70.dll");add("msvcr71.dll");}
+            if(!legacy)for(const auto dll:{"msvcr80.dll","msvcr90.dll","msvcr100.dll","msvcr110.dll","msvcr120.dll","msvcr120_app.dll"})add(dll);
+        }
+        for(const auto& op:crt_find_entries){
+            const auto add=[&](std::string_view dll){
+                result.push_back({dll,op.name,op.action==CrtFindAction::Close?1U:2U,0,0,0,true});
+            };
+            add("crt");
+            if(op.legacy())add("msvcrtd.dll");
+            if(op.legacy() || op.suffix=="64"){add("msvcr70.dll");add("msvcr71.dll");}
+            if(op.suffix!="32i64" && op.name!="_wfindnext32")add("msvcrt.dll");
+            if(!op.legacy() || op.action==CrtFindAction::Close)
+                for(const auto dll:{"msvcr80.dll","msvcr90.dll","msvcr100.dll","msvcr110.dll","msvcr120.dll"})add(dll);
+        }
+        return result;
+    }();
+    return all;
 }
 #include "windows_file_backup.inc"
 // 共用 FindFirstFile／CRT _findfirst 的目錄比對（Windows 萬用字元、不分大小寫）；清單方塊 LB_DIR 亦使用。
 std::pair<std::uint32_t,DirectorySearch> WindowsServices::search_directory(const std::string& path){return find_directory(filesystem_,path);}
 bool WindowsServices::directory_name_matches(std::u16string pattern,std::u16string_view name){return find_matches(std::move(pattern),name,false);}
+std::optional<std::uint32_t> WindowsServices::invoke_crt_stat(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    const WindowsCall arg(state,memory,service);
+    const auto name=service.symbol,suffix=name.substr(name.find("stat")+4);
+    const bool descriptor=name.starts_with("_fstat");
+    const bool time64=suffix.empty() || suffix=="i64" ? !x86_ : suffix.starts_with("64");
+    const bool size64=suffix.ends_with("i64") || suffix=="64";
+    const unsigned extent=time64?(size64?56:48):(size64?48:36);
+    const bool ucrt=service.family=="crt";
+    const bool early=service.family=="msvcrtd.dll" || service.family=="msvcr70.dll" || service.family=="msvcr71.dll";
+    const auto output=arg(1);
+    const auto invalid=[&](unsigned error)->std::optional<std::uint32_t>{
+        memory.store(GuestAddress{runtime_.errno_cell},32,error);
+        if(!early)memory.store(GuestAddress{crt_os_error::cell(runtime_.errno_cell)},32,0);
+        if(early || (descriptor && error==9 && static_cast<std::uint32_t>(arg(0))==UINT32_MAX-1)){
+            arg.return_to(state,UINT32_MAX);return {};
+        }
+        if(const auto handler=current_invalid_parameter_handler()){
+            start_callbacks(state,memory,{{handler,{0,0,0,0,0}}},Continuation::Return,UINT32_MAX);return {};
+        }
+        return 0xc0000417U;
+    };
+    if(!output){if(early)return 0xc0000005U;return invalid(22);}
+    std::array<std::uint8_t,56> bytes{};
+    auto record=std::span(bytes).first(extent);
+    if(ucrt || (descriptor && !early))memory.write(GuestAddress{output},record);
+    FileInformation info;
+    std::uint32_t type=1,device=0;
+    std::u16string path;
+    if(descriptor){
+        const auto fd=static_cast<std::uint32_t>(arg(0));
+        auto* stream=crt_file(crt_descriptor_stream(fd));
+        if(!stream || !import_crt_lowio(memory,*stream))return invalid(9);
+        const auto handle=crt_lowio_handle(*stream);
+        type=windows_file_type(handle);
+        if(type==1)info=file_handle_information(handle);
+        else if(type==2 || type==3){
+            device=fd;
+            if(type==3){
+                if(const auto pipe=files_.find(handle);pipe!=files_.end() && pipe->second.pipe && stream->readable){
+                    PipePeekInfo peek{};
+                    if(!pipe->second.pipe->peek({},peek).error)info.metadata.size=peek.available;
+                }else if(handle==0x100){
+                    const auto& input=runtime_.standard_input;
+                    if(input.position<input.bytes.size())info.metadata.size=input.bytes.size()-input.position;
+#if !defined(_WIN32)
+                    int queued{};
+                    if(live_stdio_[0]>=0 && !::ioctl(live_stdio_[0],FIONREAD,&queued) && queued>0)
+                        info.metadata.size+=static_cast<unsigned>(queued);
+#endif
+                }
+            }
+        }else info.error=6;
+    }else{
+        if(!arg(0)){if(early)return 0xc0000005U;return invalid(22);}
+        path=name.starts_with("_w")?read_utf16(memory,GuestAddress{arg(0)}):ansi_to_utf16(read_ansi(memory,arg(0)));
+        const bool drive=path.size()>=2 && path[1]==u':';
+        const auto letter=windows_path_upper(drive?path[0]:runtime_.current_directory[0]);
+        device=letter>=u'A' && letter<=u'Z'?letter-u'A':0;
+        const bool extended=path.starts_with(u"\\\\?\\");
+        if(path.empty() || (drive && path.size()==2) || path.find_first_of(u"?*",ucrt && extended?4:0)!=path.npos)info.error=2;
+        else if(ucrt && windows_null_device(path)){type=2;device=UINT32_MAX;}
+        else{
+            const auto utf8=utf16_to_utf8(path);
+            if(ucrt && filesystem_.writable()){
+                const auto opened=filesystem_.open_host(utf8,0x80,3,0x02000000U,7);
+                info={opened.key,opened.metadata,opened.error};
+            }else info=ucrt?filesystem_.target_information(utf8):filesystem_.information(utf8);
+            if(!info.error && windows_path_separator(path.back())){
+                if(!(info.metadata.attributes&0x10U))info.error=2;
+                else if(!ucrt){
+                    auto key=utf8_to_utf16(info.key);
+                    std::replace(key.begin(),key.end(),u'/',u'\\');
+                    const auto length=key.find_last_not_of(u'\\')+1;
+                    const bool root=(length==2 && key[1]==u':') ||
+                        (windows_dos_path_type(key)==WindowsDosPathType::UncAbsolute && length==windows_unc_root_length(key));
+                    if(root){
+                        // FindFirstFile 無法列舉根路徑本身；舊版 CRT 使用 1980-01-01 的本地午夜。
+                        const auto west=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(memory.load(GuestAddress{runtime_base_.value+80},32)));
+                        constexpr std::int64_t first_dos_day=315532800;
+                        const auto stamp=static_cast<std::uint64_t>(INT64_C(116444736000000000)+(first_dos_day+west)*INT64_C(10000000));
+                        info.metadata.created=info.metadata.modified=info.metadata.accessed=stamp;
+                    }else info.error=2;
+                }
+            }
+            if(info.error)info.error=2;
+        }
+    }
+    if(info.error){
+        crt_os_error::store(memory,runtime_.errno_cell,info.error);arg.return_to(state,UINT32_MAX);return {};
+    }
+    auto size=info.metadata.size;
+    unsigned result=0;
+    if(ucrt && size>(size64?static_cast<std::uint64_t>(INT64_MAX):INT32_MAX)){
+        memory.store(GuestAddress{runtime_.errno_cell},32,132);arg.return_to(state,UINT32_MAX);return {};
+    }
+    if(!descriptor && !size64 && (size>>32) && (service.family=="msvcr100.dll" || service.family=="msvcr110.dll" ||
+        service.family=="msvcr120.dll" || service.family=="msvcr120_app.dll")){
+        size=0;result=UINT32_MAX;
+    }
+    const auto put=[&](unsigned offset,std::uint64_t value,unsigned width){
+        for(unsigned i=0;i<width;++i)record[offset+i]=static_cast<std::uint8_t>(value>>(8*i));
+    };
+    unsigned mode=type==2?0x2000U:0x1000U;
+    if(type==1){
+        const bool directory=(ucrt || !descriptor) && (info.metadata.attributes&0x10U);
+        const auto dot=path.find_last_of(u'.');
+        auto extension=dot==path.npos?std::u16string{}:path.substr(dot);
+        for(auto& c:extension)c=windows_path_upper(c);
+        const bool executable=directory || extension==u".EXE" || extension==u".COM" || extension==u".BAT" || extension==u".CMD";
+        mode=(directory?0x4000U:0x8000U)|0444U|(info.metadata.attributes&1?0:0222U)|(executable?0111U:0);
+        const auto seconds=[&](std::uint64_t stamp,std::uint64_t fallback){
+            constexpr std::uint64_t epoch=116444736000000000ULL;
+            if(!stamp)return fallback;
+            const auto value=stamp>=epoch?(stamp-epoch)/10000000:UINT64_MAX;
+            return value>(time64?UINT64_C(32535215999):INT32_MAX)?UINT64_MAX:value;
+        };
+        const unsigned time_offset=size64?32:24,width=time64?8:4;
+        const auto modified=seconds(info.metadata.modified,0);
+        put(time_offset,seconds(info.metadata.accessed,modified),width);
+        put(time_offset+width,modified,width);
+        put(time_offset+2*width,seconds(info.metadata.created,modified),width);
+    }
+    put(0,device,4);put(6,mode,2);put(8,1,2);put(16,device,4);put(size64?24:20,size,size64?8:4);
+    memory.write(GuestAddress{output},record);arg.return_to(state,result);return {};
+}
+
 std::optional<std::uint32_t> WindowsServices::invoke_file(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) {
     if(service.symbol=="BackupRead" || service.symbol=="BackupWrite" || service.symbol=="BackupSeek")return invoke_file_backup(state,memory,service);
     if(service.symbol=="GetOverlappedResult" || service.symbol=="GetOverlappedResultEx")return invoke_overlapped_result(state,memory,service);
 #include "windows_file_by_id.inc"
-    const WindowsCall arg(state,memory,service);auto symbol=service.symbol;
-    // 舊版 CRT 名稱（_findfirst／_findfirsti64、_stat／_stati64、_fstat…）依 time_t 寬度對應明確版本：
-    // Win32 的 time_t 為 32 位元、Win64 為 64 位元；i64 版本另帶 64 位元檔案大小。
-    std::string legacy_symbol;
-    if(service.family=="crt"){
-        std::size_t stem=std::string_view::npos;
-        if((symbol.starts_with("_find") || symbol.starts_with("_wfind")) && symbol!="_findclose")
-            stem=symbol.find("first")!=symbol.npos?symbol.find("first")+5:symbol.find("next")+4;
-        else if(symbol=="_stat" || symbol=="_stati64" || symbol=="_wstat" || symbol=="_wstati64" || symbol=="_fstat" || symbol=="_fstati64")stem=symbol.find("stat")+4;
-        if(stem!=std::string_view::npos && stem<=symbol.size()){
-            const auto suffix=symbol.substr(stem);
-            if(suffix.empty() || suffix=="i64"){legacy_symbol=std::string(symbol.substr(0,stem));legacy_symbol+=suffix.empty()?(x86_?"32":"64i32"):(x86_?"32i64":"64");symbol=legacy_symbol;}
-        }
-    }
+    const auto symbol=service.symbol;
+    if(symbol.starts_with("_stat") || symbol.starts_with("_wstat") || symbol.starts_with("_fstat"))
+        return invoke_crt_stat(state,memory,service);
+    const WindowsCall arg(state,memory,service);
     if(symbol=="NtCopyFileChunk")return invoke_file_copy_chunk(state,memory,service);
     if(symbol=="NtSetVolumeInformationFile")return invoke_set_volume(state,memory,service);
     if(symbol=="NtFsControlFile" || (symbol=="DeviceIoControl" && ((static_cast<std::uint32_t>(arg(1))>>16)==9 || (static_cast<std::uint32_t>(arg(1))>>16)==17)))return invoke_fs_control(state,memory,service);
@@ -472,10 +640,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_file(GuestState& state,Gues
             arg.return_to(state,full?1:file.metadata.attributes);return std::nullopt;
         }catch(const MemoryFault&){return failed(998);}catch(const std::invalid_argument&){return failed(123);}catch(const std::bad_alloc&){return failed(8);}
     }
-    const bool crt_find=service.family=="crt" && (symbol.starts_with("_find") || symbol.starts_with("_wfind"));
+    const CrtFindEntry* crt_find=nullptr;
+    if(symbol.starts_with("_find") || symbol.starts_with("_wfind")){
+        const auto found=std::ranges::find(crt_find_entries,symbol,&CrtFindEntry::name);
+        if(found!=std::end(crt_find_entries))crt_find=found;
+    }
 
     if(crt_find || symbol=="_access" || symbol=="_waccess" || symbol=="_access_s" || symbol=="_waccess_s" || symbol=="_chmod" || symbol=="_wchmod"){
-        const bool secure=symbol.ends_with("_s"),first=symbol.find("findfirst")!=symbol.npos,close=symbol=="_findclose";
+        const bool secure=symbol.ends_with("_s");
+        const bool early=service.family=="msvcrtd.dll" || service.family=="msvcr70.dll" || service.family=="msvcr71.dll";
         const auto invalid=[&]()->std::optional<std::uint32_t>{
             memory.store(GuestAddress{runtime_.errno_cell},32,22);
             if(current_invalid_parameter_handler()){start_callbacks(state,memory,{{current_invalid_parameter_handler(),{0,0,0,0,0}}},Continuation::Return,secure?22:UINT64_MAX);return std::nullopt;}
@@ -483,35 +656,55 @@ std::optional<std::uint32_t> WindowsServices::invoke_file(GuestState& state,Gues
         };
         const auto error=[&](unsigned value){memory.store(GuestAddress{runtime_.errno_cell},32,value);result=secure?value:UINT64_MAX;};
         if(crt_find){
-            if(!close && (!arg(1) || (first && !arg(0))))return invalid();
-            if(first){
-                const auto path=symbol.starts_with("_w")?utf16_to_utf8(read_utf16(memory,GuestAddress{arg(0)})):ansi_to_utf8(read_ansi(memory,arg(0)));
-                if((symbol.starts_with("_w")?utf8_to_utf16(path).size():path.size())>=260)error(22);
-                else if(runtime_.directory_searches.size()>=1024)error(12);
+            const auto action=crt_find->action;
+            const auto handle=arg(0),invalid_handle=x86_?std::uint64_t{UINT32_MAX}:UINT64_MAX;
+            const auto search_error=[&](std::uint32_t status){
+                last_error_=status;
+                error(status==2 || status==3 || status==18?2U:status==8?12U:22U);
+            };
+            if(!early && action!=CrtFindAction::Close){
+                if(!arg(1) || (action==CrtFindAction::First && !handle))return invalid();
+                if(action==CrtFindAction::Next && (handle==invalid_handle || (!handle && service.family=="crt")))return invalid();
+            }
+            if(action==CrtFindAction::First){
+                if(!handle){search_error(87);arg.return_to(state,result);return std::nullopt;}
+                const auto pattern=crt_find->wide?read_utf16(memory,GuestAddress{handle}):ansi_to_utf16(read_ansi(memory,handle));
+                const bool extended=pattern.starts_with(u"\\\\?\\") || pattern.starts_with(u"\\\\.\\");
+                if(!extended && pattern.size()>=260)search_error(206);
+                else if(runtime_.directory_searches.size()>=1024)search_error(8);
                 else{
-                    auto [status,search]=find_directory(filesystem_,path);
-                    if(status)error(status==2 || status==3?2:status==8?12:22);
-                    else if(!crt_find_data(memory,arg(1),search.entries[0],symbol))error(22);
+                    auto [status,search]=find_directory(filesystem_,utf16_to_utf8(pattern));
+                    if(status)search_error(status);
+                    else if(!crt_find_data(memory,arg(1),search.entries.front(),*crt_find,x86_))error(34);
                     else{search.cursor=1;result=runtime_.allocate_wait_handle();runtime_.directory_searches.emplace(result,std::move(search));}
                 }
             }else{
-                const auto found=runtime_.directory_searches.find(arg(0));
-                if(found==runtime_.directory_searches.end() || found->second.streams)error(22);
-                else if(close)runtime_.directory_searches.erase(found);
-                else if(found->second.cursor==found->second.entries.size())error(2);
-                else if(!crt_find_data(memory,arg(1),found->second.entries[found->second.cursor],symbol))error(12);
-                else ++found->second.cursor;
+                const auto found=runtime_.directory_searches.find(handle);
+                if(found==runtime_.directory_searches.end())search_error(6);
+                else if(action==CrtFindAction::Close)runtime_.directory_searches.erase(found);
+                else if(found->second.streams || found->second.names)search_error(6);
+                else if(found->second.cursor>=found->second.entries.size())search_error(18);
+                else{
+                    auto& search=found->second;
+                    if(!crt_find_data(memory,arg(1),search.entries[search.cursor++],*crt_find,x86_))error(34);
+                }
             }
         }else{
             const bool chmod=symbol=="_chmod" || symbol=="_wchmod";
-            if(!arg(0) || (!chmod && (u32(1)&~6U)))return invalid();
+            if(!early && (!arg(0) || (!chmod && (u32(1)&~6U)))){
+                memory.store(GuestAddress{crt_os_error::cell(runtime_.errno_cell)},32,0);return invalid();
+            }
+            if(!arg(0)){
+                last_error_=3;crt_os_error::store(memory,runtime_.errno_cell,last_error_);
+                arg.return_to(state,UINT32_MAX);return {};
+            }
             const auto path=symbol.starts_with("_w")?utf16_to_utf8(read_utf16(memory,GuestAddress{arg(0)})):ansi_to_utf8(read_ansi(memory,arg(0)));
             const auto file=filesystem_.information(path);auto status=file.error;
             if(!status && chmod){
                 if(!runtime_.network.external_io)throw HostCallFault("比較模式不允許 CRT 修改宿主檔案屬性");
                 const auto flags=(file.metadata.attributes&~1U)|((u32(1)&0x80U)?0U:1U);status=filesystem_.set_attributes(path,flags);
-            }else if(!status && (u32(1)&2U) && (file.metadata.attributes&1U) && !(file.metadata.attributes&16U))status=5;
-            if(status){crt_os_error::store(memory,runtime_.errno_cell,status);result=secure?memory.load(GuestAddress{runtime_.errno_cell},32):UINT64_MAX;}
+            }else if(!status && (u32(1)&2U) && (file.metadata.attributes&1U) && (early || !(file.metadata.attributes&16U)))status=5;
+            if(status){if(file.error || chmod)last_error_=status;crt_os_error::store(memory,runtime_.errno_cell,status);result=secure?memory.load(GuestAddress{runtime_.errno_cell},32):UINT64_MAX;}
         }
         arg.return_to(state,result);return std::nullopt;
     }
@@ -856,12 +1049,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_file(GuestState& state,Gues
     } else if (symbol.starts_with("CreateDirectory") || symbol.starts_with("RemoveDirectory") || symbol.starts_with("DeleteFile") || symbol.starts_with("MoveFile") ||
         symbol.ends_with("mkdir") || symbol.ends_with("rmdir") || symbol=="remove" || symbol=="_wremove" || symbol.ends_with("unlink") || symbol.ends_with("rename")) {
         if(filesystem_.writable() && !runtime_.network.external_io)throw HostCallFault("比較模式不允許宿主檔案建立、移動或刪除");
-        const bool crt=service.family=="crt",wide=crt?symbol.starts_with("_w"):symbol.back()=='W';
+        const bool crt=symbol.front()=='_' || symbol=="rename" || symbol=="remove";
+        const bool wide=crt?symbol.starts_with("_w"):symbol.back()=='W';
         const auto path=[&](unsigned i){return wide?utf16_to_utf8(read_utf16(memory,GuestAddress{arg(i)})):ansi_to_utf8(read_ansi(memory,arg(i)));};
         const bool template_directory=symbol=="CreateDirectoryExA" || symbol=="CreateDirectoryExW";
+        if(crt && (!arg(0) || (symbol.ends_with("rename") && !arg(1)))){
+            last_error_=!arg(0) || !symbol.ends_with("rename")?3U:87U;
+            crt_os_error::store(memory,runtime_.errno_cell,last_error_);arg.return_to(state,UINT32_MAX);return {};
+        }
         const auto from=template_directory && (!arg(0) || !arg(1))?std::string{}:path(template_directory?1:0);std::uint32_t error=0;
         const bool directory=symbol.starts_with("RemoveDirectory") || symbol.ends_with("rmdir"),moving=symbol.starts_with("MoveFile") || symbol.ends_with("rename");
-        if(symbol.starts_with("CreateDirectory") || symbol.ends_with("mkdir")){
+        if(crt && from.empty())error=3;
+        else if(symbol.starts_with("CreateDirectory") || symbol.ends_with("mkdir")){
             try{
                 const auto security_argument=template_directory?2U:1U;
                 if(template_directory && (!arg(0) || !arg(1)))error=87;
@@ -869,7 +1068,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_file(GuestState& state,Gues
                     // kernel32 CreateDirectory 只把 lpSecurityDescriptor 交給 NtCreateFile，不檢查 nLength（.NET 傳 0）。
                     if(!crt)(void)read_security_attributes(memory,arg(security_argument),x86_,false,false);
                     const auto source=template_directory?path(0):std::string{};
-                    error=template_directory && source.empty()?3U:filesystem_.create_directory(from,crt?std::function<std::vector<std::uint8_t>()>{}:std::function<std::vector<std::uint8_t>()>{[&]{return file_creation_descriptor(memory,arg(security_argument),false);}},source);
+                    error=template_directory && source.empty()?3U:filesystem_.create_directory(from,[&]{return file_creation_descriptor(memory,crt?0:arg(security_argument),false);},source);
                 }
             }catch(const SecurityDescriptorError& failure){error=failure.code;}catch(const MemoryFault&){error=87;}
         }
@@ -879,8 +1078,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_file(GuestState& state,Gues
             else if(std::any_of(files_.begin(),files_.end(),[&](const auto& entry){return !entry.second.native && entry.second.key==info.key && !(entry.second.sharing&4U);}))error=32;
             else if(moving) {
                 const bool progress=symbol.starts_with("MoveFileWithProgress");
-                // MoveFileA/W 預設允許跨磁碟複製，CRT rename 仍只允許同磁碟改名。
-                const bool basic_move=symbol=="MoveFileA" || symbol=="MoveFileW";
+                // MoveFile 與 CRT rename 都允許跨卷複製一般檔案。
+                const bool basic_move=crt || symbol=="MoveFileA" || symbol=="MoveFileW";
                 const auto flags_value=progress?u32(4):symbol.starts_with("MoveFileEx")?u32(2):basic_move?2U:0U;
                 if(flags_value&~11U)error=50;
                 else {
@@ -893,9 +1092,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_file(GuestState& state,Gues
                     }
                 }
             } else if(!directory && (info.metadata.attributes&0x10))error=5;
-            else error=filesystem_.remove(from,directory);
+            else if(directory){
+                const auto current=filesystem_.target_information(utf16_to_utf8(runtime_.current_directory));
+                const bool in_use=!current.error && info.metadata.id && info.metadata.id==current.metadata.id && info.metadata.device==current.metadata.device;
+                error=in_use?32U:filesystem_.remove(from,true);
+            }else error=filesystem_.remove(from,false);
         }
-        if(error) {if(crt){crt_os_error::store(memory,runtime_.errno_cell,error);result=UINT32_MAX;}else fail(error);}
+        if(error) {if(crt){last_error_=error;crt_os_error::store(memory,runtime_.errno_cell,error);result=UINT32_MAX;}else fail(error);}
         else result=crt?0:1;
     } else if (symbol=="NtQueryInformationFile") {
         const auto found=files_.find(arg(0));
@@ -1061,45 +1264,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_file(GuestState& state,Gues
             memory.check(GuestAddress{arg(1)},52,Access::Write);attributes(arg(1),info);
             memory.store(GuestAddress{arg(1)+28},32,info.device);memory.store(GuestAddress{arg(1)+32},32,info.size>>32);memory.store(GuestAddress{arg(1)+36},32,info.size);
             memory.store(GuestAddress{arg(1)+40},32,info.links);memory.store(GuestAddress{arg(1)+44},32,info.id>>32);memory.store(GuestAddress{arg(1)+48},32,info.id);process_io::record(process_io::Kind::Other,52);result=1;
-        }
-    } else {
-        const bool crt=service.family=="crt",wide=crt?symbol.starts_with("_w"):symbol.back()=='W';
-        const bool descriptor=symbol.starts_with("_fstat");bool pipe=false;
-        FileInformation file;
-        if(descriptor) {
-            const auto fd=u32(0);const auto found=runtime_.descriptors.find(fd);
-            if(fd<3) {if(!standard_open_[fd])file.error=6;else pipe=true;}
-            else if(found==runtime_.descriptors.end())file.error=6;
-            else {const auto& stream=runtime_.streams.at(found->second);pipe=stream.standard_handle!=0;
-                if(stream.native)file=stream.native->information();else file.metadata=stream.metadata;}
-            if(pipe){file.metadata.created=file.metadata.accessed=file.metadata.modified=UINT64_C(116444736000000000);file.metadata.attributes=0x80;file.metadata.links=1;}
-        } else {
-            const auto path=wide?utf16_to_utf8(read_utf16(memory,GuestAddress{arg(0)})):ansi_to_utf8(read_ansi(memory,arg(0)));
-            file=filesystem_.information(path);
-        }
-        if (file.error) {
-            if (crt) {crt_os_error::store(memory,runtime_.errno_cell,file.error);result=UINT32_MAX;}
-            else fail(file.error);
-        } else {
-            const auto& info=file.metadata;
-            // 舊版名稱已在入口換成明確版本（Win32 32 位元、Win64 64 位元 time_t）。
-            const bool time64=(symbol.ends_with("64") && !symbol.ends_with("i64")) || symbol.ends_with("64i32");
-            const bool size64=symbol.ends_with("i64") || (symbol.ends_with("64") && !symbol.ends_with("64i32"));
-            const unsigned time_start=size64?32U:24U,time_width=time64?64U:32U;
-            const unsigned extent=time64?(size64?56U:48U):(size64?48U:36U);
-            const auto seconds=[](std::uint64_t value){return (static_cast<__int128>(value)-UINT64_C(116444736000000000))/10000000;};
-            if ((!size64 && info.size>INT32_MAX) || (!time64 && (seconds(info.modified)>INT32_MAX || seconds(info.accessed)>INT32_MAX || seconds(info.created)>INT32_MAX))) {
-                memory.store(GuestAddress{runtime_.errno_cell},32,34);result=UINT32_MAX;
-            } else {
-                memory.write(GuestAddress{arg(1)},std::vector<std::uint8_t>(extent));
-                const auto mode=(pipe?0x1000U:info.attributes&0x10?0x4000U:0x8000U)|0x124U|((info.attributes&1)?0:0x92U)|((info.attributes&0x10)?0x49U:0);
-                const auto device=pipe?u32(0):2;
-                memory.store(GuestAddress{arg(1)},32,device);memory.store(GuestAddress{arg(1)+6},16,mode);
-                memory.store(GuestAddress{arg(1)+8},16,info.links);memory.store(GuestAddress{arg(1)+16},32,device);
-                memory.store(GuestAddress{arg(1)+(size64?24U:20U)},size64?64:32,info.size);
-                const std::array times{info.accessed,info.modified,info.created};
-                for (unsigned i=0;i<3;++i) memory.store(GuestAddress{arg(1)+time_start+i*(time_width/8)},static_cast<std::uint8_t>(time_width),static_cast<std::uint64_t>(seconds(times[i])));
-            }
         }
     }
     arg.return_to(state,result);return std::nullopt;

@@ -8,6 +8,10 @@ GuiBitmap decode_bitmap_file(std::span<const std::uint8_t> bytes);
 struct IconChoice {std::size_t offset{};std::uint32_t width{},height{},depth{},id{};};
 IconChoice choose_icon(std::span<const std::uint8_t>,bool cursor,bool file,
                        std::uint32_t width,std::uint32_t height,bool monochrome=false,bool prefer_larger=false);
+IconChoice choose_icon_depth(std::span<const std::uint8_t>,bool cursor,bool file,
+                             std::uint32_t width,std::uint32_t height,std::uint32_t depth,bool prefer_larger=false);
+GuiIcon decode_icon_entry(std::span<const std::uint8_t>,const IconChoice&,bool cursor,
+                         std::uint32_t width,std::uint32_t height,std::uint32_t flags);
 GuiIcon decode_icon_resource(std::span<const std::uint8_t>,bool icon=true,
                              std::uint32_t width=0,std::uint32_t height=0,std::uint32_t flags=0);
 GuiIcon decode_icon_file(std::span<const std::uint8_t>,bool cursor,

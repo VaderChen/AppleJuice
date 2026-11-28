@@ -1,4 +1,5 @@
 #include "pe_signature.hpp"
+#include "catalog_codec.hpp"
 #include "pe_signature_roots.hpp"
 #include "sandbox_certificate_roots.hpp"
 #include <algorithm>
@@ -300,13 +301,60 @@ std::vector<std::uint8_t> catalog_file_hash(Bytes bytes,std::string_view algorit
 namespace {
 Ref<PKCS7,PKCS7_free> catalog_message(Bytes bytes){const auto* cursor=bytes.data();Ref<PKCS7,PKCS7_free> value(d2i_PKCS7(nullptr,&cursor,static_cast<long>(bytes.size())),PKCS7_free);if(!value || cursor!=bytes.data()+bytes.size() || !PKCS7_type_is_signed(value.get()) || !value->d.sign || !value->d.sign->contents || !oid(value->d.sign->contents->type,"1.3.6.1.4.1.311.10.1"))throw Failure("目錄 PKCS#7 不合法");return value;}
 Bytes catalog_content(PKCS7* message){const auto* inner=message->d.sign->contents;const auto* data=inner->d.other;if(!data || (data->type!=V_ASN1_SEQUENCE && data->type!=V_ASN1_OCTET_STRING))throw Failure("目錄 CTL 不合法");auto* value=data->type==V_ASN1_SEQUENCE?data->value.sequence:data->value.octet_string;const auto size=ASN1_STRING_length(value);if(size<=0)throw Failure("目錄 CTL 為空");return {ASN1_STRING_get0_data(value),static_cast<std::size_t>(size)};}
+// 具名目錄成員的 SubjectIdentifier 是標記。供查詢與驗證的檔案摘要由已編碼的 SPC_INDIRECT_DATA 屬性指定。
+std::optional<bool> indirect_member_hash(Bytes fields,Bytes hash){
+    if(fields.empty())return {};
+    const auto attributes=catalog_codec::read(fields);
+    if(!attributes || attributes->tag!=0x31 || !fields.empty())throw Failure("目錄成員屬性集合不合法");
+    bool declared=false,matched=false;
+    auto items=attributes->value;
+    while(!items.empty()){
+        const auto attribute_der=first_tlv(items);
+        const auto* cursor=attribute_der.data();
+        Ref<X509_ATTRIBUTE,X509_ATTRIBUTE_free> attribute(
+            d2i_X509_ATTRIBUTE(nullptr,&cursor,static_cast<long>(attribute_der.size())),X509_ATTRIBUTE_free);
+        if(!attribute || cursor!=attribute_der.data()+attribute_der.size())throw Failure("目錄成員屬性不合法");
+        if(!oid(X509_ATTRIBUTE_get0_object(attribute.get()),"1.3.6.1.4.1.311.2.1.4"))continue;
+        declared=true;
+        const int values=X509_ATTRIBUTE_count(attribute.get());
+        for(int i=0;i<values;++i){
+            const auto* value=X509_ATTRIBUTE_get0_type(attribute.get(),i);
+            if(!value || value->type!=V_ASN1_SEQUENCE)throw Failure("目錄成員間接資料不合法");
+            const auto* encoded=value->value.sequence;
+            auto indirect=sequence({ASN1_STRING_get0_data(encoded),static_cast<std::size_t>(ASN1_STRING_length(encoded))});
+            const auto subject=sequence(first_tlv(indirect));
+            if(subject.empty() || subject.front()!=V_ASN1_OBJECT)throw Failure("目錄成員資料類型不合法");
+            const auto digest_der=first_tlv(indirect);
+            cursor=digest_der.data();
+            Ref<X509_SIG,X509_SIG_free> digest(d2i_X509_SIG(nullptr,&cursor,static_cast<long>(digest_der.size())),X509_SIG_free);
+            if(!indirect.empty() || !digest || cursor!=digest_der.data()+digest_der.size())throw Failure("目錄成員摘要不合法");
+            const X509_ALGOR* algorithm=nullptr;
+            const ASN1_OCTET_STRING* bytes=nullptr;
+            X509_SIG_get0(digest.get(),&algorithm,&bytes);
+            const int nid=OBJ_obj2nid(algorithm->algorithm);
+            if(!((nid==NID_sha1 && hash.size()==20) || (nid==NID_sha256 && hash.size()==32)))continue;
+            if(static_cast<std::size_t>(ASN1_STRING_length(bytes))==hash.size() &&
+               !CRYPTO_memcmp(ASN1_STRING_get0_data(bytes),hash.data(),hash.size()))matched=true;
+        }
+    }
+    return declared?std::optional{matched}:std::nullopt;
+}
 bool member(Bytes content,Bytes hash){
     auto fields=sequence(content);if(fields.empty())throw Failure("目錄 CTL 截斷");if(fields[0]==2)(void)first_tlv(fields);(void)sequence(first_tlv(fields));
     if(!fields.empty() && fields[0]==4)(void)first_tlv(fields);if(!fields.empty() && fields[0]==2)(void)first_tlv(fields);
     if(fields.empty() || (fields[0]!=23 && fields[0]!=24))throw Failure("目錄 CTL 時間不合法");(void)first_tlv(fields);if(!fields.empty() && (fields[0]==23 || fields[0]==24))(void)first_tlv(fields);
     (void)sequence(first_tlv(fields));if(fields.empty() || fields[0]!=0x30)return false;auto entries=sequence(first_tlv(fields));unsigned count=0;
-    while(!entries.empty()){if(++count>65536)throw Failure("目錄 CTL 過大");auto entry=sequence(first_tlv(entries));const auto id=first_tlv(entry);const auto* cursor=id.data();Ref<ASN1_OCTET_STRING,ASN1_OCTET_STRING_free> value(d2i_ASN1_OCTET_STRING(nullptr,&cursor,static_cast<long>(id.size())),ASN1_OCTET_STRING_free);if(!value || cursor!=id.data()+id.size())throw Failure("目錄項目雜湊不合法");if(static_cast<std::size_t>(ASN1_STRING_length(value.get()))==hash.size() && !CRYPTO_memcmp(ASN1_STRING_get0_data(value.get()),hash.data(),hash.size()))return true;
-    }return false;
+    while(!entries.empty()){
+        if(++count>65536)throw Failure("目錄 CTL 過大");
+        auto entry=sequence(first_tlv(entries));
+        const auto identifier=catalog_codec::read(entry);
+        if(!identifier || identifier->tag!=V_ASN1_OCTET_STRING)throw Failure("目錄成員識別碼不合法");
+        const auto indirect=indirect_member_hash(entry,hash);
+        if(indirect.value_or(false))return true;
+        if(!indirect && identifier->value.size()==hash.size() &&
+           !CRYPTO_memcmp(identifier->value.data(),hash.data(),hash.size()))return true;
+    }
+    return false;
 }
 }
 bool certificate_self_signed(Bytes der){

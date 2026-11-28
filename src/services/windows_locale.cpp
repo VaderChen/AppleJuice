@@ -1,3 +1,8 @@
+#include "crt_ctype_tables.hpp"
+#include "msvcp_locale_vectors.hpp"
+#include "crt_locale_pointers.hpp"
+#include "crt_locale_contexts.hpp"
+#include "crt_locale_exports.hpp"
 #include "ansi_codepage.hpp"
 #include <set>
 #include "x64arm/windows_services.hpp"
@@ -5,11 +10,13 @@
 #include "x64arm/windows_security_attributes.hpp"
 #include "automation_value.hpp"
 #include "windows_locale_data.hpp"
+#include "locale_code_pages.hpp"
 #include "crt_uchar_service.hpp"
 #include "crt_multibyte_state.hpp"
 #include "crt_string_conversion.hpp"
 #include "crt_time_storage.hpp"
 #include "guest_crt_state.h"
+#include "windows_crt_character.hpp"
 #include "guest_heap_cache_layout.h"
 #include <algorithm>
 #include <cstdio>
@@ -22,7 +29,7 @@
 #include <unicode/udat.h>
 #include <unicode/ucnv.h>
 #include <unicode/ucnv_err.h>
-#include <unicode/ucnv_cb.h>
+#include "nls_converter_callback.hpp"
 #include <unicode/unum.h>
 #include <unicode/udatpg.h>
 #include <unicode/uchar.h>
@@ -39,6 +46,8 @@
 #include <unicode/uldnames.h>
 #include <unicode/uenum.h>
 #include "idn_conversion.hpp"
+#include "mlang_rfc1766.hpp"
+#include "mlang_conversion.hpp"
 #include "crt_c_locale.hpp"
 #include "text_unicode.h"
 #include <mutex>
@@ -104,10 +113,15 @@ std::optional<Locale> numbered(std::uint32_t id){
 // STL C 匯出所在的 DLL：msvcp140 的 _Collvec／_Cvtvec 帶 locale 名稱，VC8～VC10 以 LCID 識別 locale。
 bool msvcp_legacy_vectors(std::string_view family){return family=="msvcp90.dll" || family=="msvcp100.dll";}
 bool msvcp_c_family(std::string_view family){return family=="msvcp140.dll" || family=="msvcp110.dll" || family=="msvcp120.dll" || msvcp_legacy_vectors(family);}
-// _Collvec：msvcp140 為｛碼頁, locale 名稱｝（名稱 NULL 即 C locale），VC8～VC10 為｛LCID, 碼頁｝（LCID 0 即 C locale）；未提供時為 C locale。
+// _Collvec：msvcp140 為｛碼頁, locale 名稱｝（名稱 NULL 即 C locale），VC8～VC10 為｛LCID, 碼頁｝（LCID 0 即 C locale）；未提供時取目前 LC_COLLATE。
 struct MsvcpCollation {bool classic{true};std::uint32_t page{};std::optional<Locale> locale;};
-MsvcpCollation msvcp_collation(const GuestMemory& memory,std::uint64_t vector,std::string_view family,bool x86){
-    MsvcpCollation result;if(!vector)return result;
+MsvcpCollation msvcp_collation(const GuestMemory& memory,std::uint64_t vector,std::string_view family,bool x86,const CrtLocaleCategory* current){
+    MsvcpCollation result;
+    if(current){
+        result.page=current->codepage;
+        if(current->lcid){result.classic=false;result.locale=numbered(current->lcid);}
+        return result;
+    }
     if(msvcp_legacy_vectors(family)){
         const auto lcid=static_cast<std::uint32_t>(memory.load(GuestAddress{vector},32));result.page=static_cast<std::uint32_t>(memory.load(GuestAddress{vector+4},32));
         if(lcid){result.classic=false;result.locale=numbered(lcid);}
@@ -163,20 +177,26 @@ const std::array<std::vector<std::uint32_t>,std::size(language_group_names)>& la
         return result;
     }();return groups;
 }
-// ANSI NLS uses the locale code page unless LOCALE_USE_CP_ACP is set.
-const char* ansi_encoding(const Locale& locale,bool acp=false){
-    if(acp)return "UTF-8";
-    const auto id=locale.id&0xffffU,language=id&0x3ffU;
-    switch(language){case 0x11:return "windows-932";case 0x12:return "windows-949";case 4:return id==0x404 || id==0xc04 || id==0x1404?"windows-950":"windows-936";
-    case 0x19:case 0x22:case 0x23:return "windows-1251";case 8:return "windows-1253";case 0x1f:return "windows-1254";case 0xd:return "windows-1255";case 1:return "windows-1256";case 0x1e:return "windows-874";case 0x2a:return "windows-1258";
-    case 5:case 0xe:case 0x15:case 0x18:case 0x1b:case 0x24:return "windows-1250";case 0x25:case 0x26:case 0x27:return "windows-1257";default:return "windows-1252";}
+// 地區的 ANSI 碼頁與程序 ACP 獨立；Unicode 專用地區在 ANSI 路徑使用程序碼頁。
+std::uint32_t locale_ansi_page(const Locale& locale){
+    const auto page=locale_pages::lookup(key(locale.name)).ansi;
+    return page ? page : process_ansi_codepage();
 }
-std::u16string ansi_input(const GuestMemory& memory,std::uint64_t address,std::int32_t count,bool terminator,const char* encoding,bool strict=false,bool stop_at_null=false){
+std::string ansi_encoding(const Locale& locale,bool acp=false){
+    return codepage_encoding(acp ? process_ansi_codepage() : locale_ansi_page(locale));
+}
+std::u16string ansi_input(const GuestMemory& memory,std::uint64_t address,std::int32_t count,bool terminator,const std::string& encoding,bool strict=false,bool stop_at_null=false,std::int32_t max_count=1048576){
     std::string bytes;
     if(count<0){bytes=read_ansi(memory,address,1048576);if(terminator)bytes.push_back(0);}
-    else {if(count>1048576)throw HostCallFault("ANSI NLS string exceeds limit");bytes.resize(static_cast<std::size_t>(count));memory.read(GuestAddress{address},{reinterpret_cast<std::uint8_t*>(bytes.data()),bytes.size()});}
+    else{
+        if(count>max_count)throw HostCallFault("ANSI NLS string exceeds limit");
+        const auto length=static_cast<std::size_t>(count);
+        if(length)memory.check(GuestAddress{address},length,Access::Read);
+        bytes.resize(length);
+        memory.read(GuestAddress{address},{reinterpret_cast<std::uint8_t*>(bytes.data()),length});
+    }
     if(stop_at_null)if(const auto end=bytes.find('\0');end!=bytes.npos)bytes.resize(end);
-    UErrorCode error=U_ZERO_ERROR;std::unique_ptr<UConverter,decltype(&ucnv_close)> converter(ucnv_open(encoding,&error),ucnv_close);
+    UErrorCode error=U_ZERO_ERROR;std::unique_ptr<UConverter,decltype(&ucnv_close)> converter(ucnv_open(encoding.c_str(),&error),ucnv_close);
     if(U_FAILURE(error))throw HostCallFault("ANSI NLS converter unavailable");
     if(strict){ucnv_setToUCallBack(converter.get(),UCNV_TO_U_CALLBACK_STOP,nullptr,nullptr,nullptr,&error);if(U_FAILURE(error))throw HostCallFault("ANSI NLS strict converter unavailable");}
     error=U_ZERO_ERROR;const auto size=ucnv_toUChars(converter.get(),nullptr,0,bytes.data(),static_cast<std::int32_t>(bytes.size()),&error);
@@ -184,8 +204,8 @@ std::u16string ansi_input(const GuestMemory& memory,std::uint64_t address,std::i
     std::u16string text(static_cast<std::size_t>(size),0);ucnv_toUChars(converter.get(),text.data(),size,bytes.data(),static_cast<std::int32_t>(bytes.size()),&error);
     if(U_FAILURE(error))throw HostCallFault("ANSI NLS decoding failed");return text;
 }
-std::vector<std::uint8_t> ansi_output(std::u16string_view text,const char* encoding){
-    UErrorCode error=U_ZERO_ERROR;std::unique_ptr<UConverter,decltype(&ucnv_close)> converter(ucnv_open(encoding,&error),ucnv_close);
+std::vector<std::uint8_t> ansi_output(std::u16string_view text,const std::string& encoding){
+    UErrorCode error=U_ZERO_ERROR;std::unique_ptr<UConverter,decltype(&ucnv_close)> converter(ucnv_open(encoding.c_str(),&error),ucnv_close);
     if(U_FAILURE(error))throw HostCallFault("ANSI NLS converter unavailable");
     const auto size=ucnv_fromUChars(converter.get(),nullptr,0,text.data(),static_cast<std::int32_t>(text.size()),&error);error=U_ZERO_ERROR;
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));ucnv_fromUChars(converter.get(),reinterpret_cast<char*>(bytes.data()),size,text.data(),static_cast<std::int32_t>(text.size()),&error);
@@ -382,6 +402,26 @@ std::optional<std::vector<std::uint8_t>> collation_key(std::u16string text,const
 }
 std::u16string map_case(const std::u16string& text,const Locale& locale,std::uint32_t mode){
     const auto name=icu_locale(locale);UErrorCode error=U_ZERO_ERROR;
+    if(mode==0x100 || mode==0x200){
+        // Windows 的 LCMAP_LOWERCASE／LCMAP_UPPERCASE 逐一對應、長度不變（ß 不展開成 SS、ŉ 不展開）。完整對應會讓結果變長，
+        // CRT 以 255 字元的表建立 tolower／toupper 對照時 WideCharToMultiByte 就緩衝不足（setlocale 的字元類別初始化失敗）。
+        // 逐字元套用地區規則（土耳其語 i／İ 等一對一規則仍有效）；結果不是單一字元時改用簡單對應。
+        std::u16string out=text;
+        for(std::size_t i=0;i<out.size();++i){
+            const auto unit=out[i];
+            if(U16_IS_LEAD(unit) && i+1<out.size() && U16_IS_TRAIL(out[i+1])){
+                const auto point=U16_GET_SUPPLEMENTARY(unit,out[i+1]);const auto mapped=mode==0x100?u_tolower(point):u_toupper(point);
+                if(mapped>0xffff){out[i]=U16_LEAD(mapped);out[i+1]=U16_TRAIL(mapped);}
+                ++i;continue;
+            }
+            if(U16_IS_SURROGATE(unit))continue;
+            char16_t single[4]{};UErrorCode status=U_ZERO_ERROR;
+            const auto count=mode==0x100?u_strToLower(single,4,&unit,1,name.c_str(),&status):u_strToUpper(single,4,&unit,1,name.c_str(),&status);
+            if(U_SUCCESS(status) && count==1)out[i]=single[0];
+            else{const auto mapped=mode==0x100?u_tolower(static_cast<UChar32>(unit)):u_toupper(static_cast<UChar32>(unit));if(mapped<=0xffff)out[i]=static_cast<char16_t>(mapped);}
+        }
+        return out;
+    }
     const auto apply=[&](char16_t* output,std::int32_t capacity){const auto length=static_cast<std::int32_t>(text.size());
         if(mode==0x100)return u_strToLower(output,capacity,text.data(),length,name.c_str(),&error);
         if(mode==0x200)return u_strToUpper(output,capacity,text.data(),length,name.c_str(),&error);
@@ -431,13 +471,20 @@ std::optional<CrtLocaleCategory> windows_nls_codepage(std::uint32_t page){
     if(page!=65000)return windows_crt_codepage(page);
     CrtLocaleCategory value;value.codepage=page;value.maximum_character_bytes=5;return value;
 }
-std::optional<CrtLocaleCategory> windows_crt_codepage(std::uint32_t page){
+namespace {
+struct CodePageTables {
+    CrtLocaleCategory category;
+    std::vector<std::uint16_t> offsets;
+};
+const CodePageTables* codepage_tables(std::uint32_t page){
     static std::mutex lock;
-    static std::map<std::uint32_t,CrtLocaleCategory> cache;
+    static std::map<std::uint32_t,CodePageTables> cache;
     std::lock_guard guard(lock);
-    if(const auto prior=cache.find(page);prior!=cache.end())return prior->second;
-    CrtLocaleCategory value;value.codepage=page;
-    if(!page){cache.emplace(page,value);return value;}
+    if(const auto prior=cache.find(page);prior!=cache.end())return &prior->second;
+    CodePageTables tables;
+    auto& value=tables.category;
+    value.codepage=page;
+    if(!page)return &cache.emplace(page,std::move(tables)).first->second;
     if(page==65000 || page==1200 || page==1201 || page==12000 || page==12001)return {};
     UErrorCode status=U_ZERO_ERROR;
     const auto encoding=codepage_encoding(page);
@@ -453,15 +500,65 @@ std::optional<CrtLocaleCategory> windows_crt_codepage(std::uint32_t page){
         if(U_FAILURE(status))return {};
         for(unsigned first=0;first<256;++first){
             value.lead[first]=starters[first]!=0;if(!value.lead[first])continue;
-            for(unsigned second=1;second<256;++second){
+            // DBCSOffsets 的前 256 個 WORD 索引各前導位元組，後接每列 256 個 UTF-16 碼元。
+            // CRT 仍以相同的 ICU 解碼結果判斷尾隨位元組；只有雙位元組碼頁需要產生客體查表。
+            const bool dbcs=value.maximum_character_bytes==2;
+            if(dbcs && tables.offsets.empty())tables.offsets.resize(256);
+            const auto row=tables.offsets.size();
+            if(dbcs){
+                if(row>UINT16_MAX)return nullptr;
+                tables.offsets[first]=static_cast<std::uint16_t>(row);
+                // Windows 日文碼頁的 UniDefaultChar 是中點，其他已支援的 DBCS 系統碼頁使用問號。
+                tables.offsets.resize(row+256,page==932?0x30fb:u'?');
+            }
+            for(unsigned second=0;second<256;++second){
                 char input[]{static_cast<char>(first),static_cast<char>(second)};const char* next=input;
                 status=U_ZERO_ERROR;ucnv_resetToUnicode(converter.get());
-                (void)ucnv_getNextUChar(converter.get(),&next,input+2,&status);
-                if(U_SUCCESS(status) && next==input+2)value.trail[second]=true;
+                const auto decoded=ucnv_getNextUChar(converter.get(),&next,input+2,&status);
+                if(U_SUCCESS(status) && next==input+2){
+                    if(second)value.trail[second]=true;
+                    if(dbcs && decoded>=0 && decoded<=UINT16_MAX)
+                        tables.offsets[row+second]=static_cast<std::uint16_t>(decoded);
+                }
             }
         }
     }
-    cache.emplace(page,value);return value;
+    return &cache.emplace(page,std::move(tables)).first->second;
+}
+}
+std::optional<CrtLocaleCategory> windows_crt_codepage(std::uint32_t page){
+    if(const auto* tables=codepage_tables(page))return tables->category;
+    return {};
+}
+std::span<const std::uint16_t> windows_nls_dbcs_offsets(std::uint32_t page){
+    if(const auto* tables=codepage_tables(page))return tables->offsets;
+    return {};
+}
+// 呼叫端以暫存副本解析混合語系；全部分類有效後才發布。
+bool windows_crt_select_categories(CrtLocaleObject& replacement,unsigned category,std::u16string_view text){
+    if(category>=replacement.categories.size())return false;
+    if(category || !text.starts_with(u"LC_")){
+        const auto selected=windows_crt_locale(text);
+        if(!selected)return false;
+        for(unsigned i=1;i<replacement.categories.size();++i)
+            if(!category || category==i)replacement.categories[i]=*selected;
+        return true;
+    }
+    static constexpr std::array<std::u16string_view,6> names{u"",u"LC_COLLATE",u"LC_CTYPE",u"LC_MONETARY",u"LC_NUMERIC",u"LC_TIME"};
+    while(!text.empty()){
+        const auto end=text.find(u';');
+        const auto part=text.substr(0,end);
+        const auto equals=part.find(u'=');
+        if(equals==part.npos)return false;
+        const auto pos=std::find(names.begin()+1,names.end(),part.substr(0,equals));
+        if(pos==names.end())return false;
+        const auto selected=windows_crt_locale(part.substr(equals+1));
+        if(!selected)return false;
+        replacement.categories[static_cast<std::size_t>(pos-names.begin())]=*selected;
+        if(end==text.npos)return true;
+        text.remove_prefix(end+1);
+    }
+    return false;
 }
 std::optional<CrtLocaleCategory> windows_crt_locale(std::u16string_view input){
     if(input==u"C" || input==u"POSIX")return CrtLocaleCategory{};
@@ -495,11 +592,7 @@ std::optional<CrtLocaleCategory> windows_crt_locale(std::u16string_view input){
         }
     }
     if(!locale)return {};if(locale->neutral){locale=specific(*locale);if(!locale)return {};}
-    if(!page){
-        const std::string_view encoding=ansi_encoding(*locale);
-        const auto number=encoding.substr(8);std::uint32_t value=0;
-        for(const auto c:number)value=value*10U+static_cast<unsigned>(c-'0');page=value;
-    }
+    if(!page)page=locale_ansi_page(*locale);
     auto result=windows_crt_codepage(*page);if(!result)return {};
     result->name=locale->name;result->lcid=locale->id;return result;
 }
@@ -518,6 +611,15 @@ CrtNumericData windows_crt_numeric(const CrtLocaleCategory& category){
         if(!value)break;result.grouping.push_back(static_cast<char>(value));
         if(next==groups->text.npos){result.grouping.push_back(127);break;}at=next+1;
     }return result;
+}
+unsigned windows_crt_date_order(const CrtLocaleCategory& category){
+    if(!category.codepage)return 2; // C 語系為月、日、年。
+    const auto locale=named(category.name);
+    if(!locale)return 0;
+    const auto info=locale_information(*locale,0x22,false); // LOCALE_ILDATE
+    constexpr unsigned order[]{2,1,3}; // NLS 0、1、2 對應 time_base 的 mdy、dmy、ymd。
+    if(!info || !info->number || *info->number>=std::size(order))return 0;
+    return order[*info->number];
 }
 CrtTimeData windows_crt_time_data(const CrtLocaleCategory& category){
     CrtTimeData result;
@@ -616,13 +718,7 @@ std::u16string decode_utf7(std::string_view bytes){
     }
     return text;
 }
-void U_CALLCONV nls_replacement_callback(const void*,UConverterToUnicodeArgs* args,const char*,
-                                        std::int32_t,UConverterCallbackReason reason,UErrorCode* status){
-    if(reason<=UCNV_IRREGULAR){
-        // ICU 部分 DBCS 的單 byte 替代字是 U+001A；Win32 Vista 起固定使用 U+FFFD。
-        const UChar replacement=0xfffd;*status=U_ZERO_ERROR;ucnv_cbToUWriteUChars(args,&replacement,1,0,status);
-    }
-}
+
 }
 std::optional<std::u16string> windows_nls_decode(std::string_view bytes,std::uint32_t page,bool strict){
     if(page==65000)return decode_utf7(bytes);
@@ -659,6 +755,11 @@ std::optional<NlsEncodedString> windows_nls_encode(std::u16string_view text,std:
     error=U_ZERO_ERROR;NlsEncodedString result;result.bytes.resize(static_cast<std::size_t>(size));
     ucnv_fromUChars(converter.get(),reinterpret_cast<char*>(result.bytes.data()),size,text.data(),static_cast<std::int32_t>(text.size()),&error);
     if(U_FAILURE(error))return {};result.used_default=used;return result;
+}
+std::u16string windows_crt_map_string(std::u16string text,const CrtLocaleCategory& locale,bool upper){
+    if(locale.codepage)return map_case(text,Locale{locale.name,locale.lcid,false},upper?0x200:0x100);
+    for(auto& c:text)c=windows_crt_map_character(c,locale,upper);
+    return text;
 }
 char16_t windows_crt_map_character(char16_t input,const CrtLocaleCategory& locale,bool upper){
     if(!locale.codepage){
@@ -800,6 +901,12 @@ std::optional<bool> parse_bool(std::u16string_view input,std::uint32_t lcid,bool
 }
 std::span<const WindowsServiceDescriptor> locale_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
+        {"mlang.dll","IsConvertINetStringAvailable",2,0,0,3},
+        {"mlang.dll","ConvertINetString",7,0,0,6},
+        {"mlang.dll","ConvertINetUnicodeToMultiByte",6,0,0,2},
+        {"mlang.dll","ConvertINetMultiByteToUnicode",6,0,0,2},
+        {"mlang.dll","LcidToRfc1766A",3,0,0,5},{"mlang.dll","LcidToRfc1766W",3,0,0,5},
+        {"mlang.dll","Rfc1766ToLcidA",2},{"mlang.dll","Rfc1766ToLcidW",2},
         {"ucrtbase.dll","mbrtoc16",4,0,0,0,true},{"ucrtbase.dll","mbrtoc32",4,0,0,0,true},
         {"ucrtbase.dll","c16rtomb",3,0,0,0,true},{"ucrtbase.dll","c32rtomb",3,0,0,0,true},
         {"advapi32.dll","IsTextUnicode",3},{"ntdll.dll","RtlIsTextUnicode",3},
@@ -810,6 +917,14 @@ std::span<const WindowsServiceDescriptor> locale_service_descriptors(){
         {"crt","_mbslen",1},{"crt","_mbslen_l",2},{"crt","_mbsinc",1},{"crt","_mbsinc_l",2},{"crt","_mbsnextc",1},{"crt","_mbsnextc_l",2},
         {"crt","_mbsnbcnt",2},{"crt","_mbsnbcnt_l",3},{"crt","_mbsnccnt",2},{"crt","_mbsnccnt_l",3},
         {"crt","_mbspbrk",2},{"crt","_mbspbrk_l",3},{"crt","_mbscspn",2},{"crt","_mbscspn_l",3},{"crt","_mbsspn",2},{"crt","_mbsspn_l",3},{"crt","_mbsspnp",2},{"crt","_mbsspnp_l",3},
+        {"crt","_stricmp",2},{"crt","_strcmpi",2},{"crt","_stricmp_l",3},
+        {"crt","_strnicmp",3},{"crt","_strnicmp_l",4},{"crt","_wcsicmp",2},{"crt","_wcsicmp_l",3},
+        {"crt","_wcsnicmp",3},{"crt","_wcsnicmp_l",4},{"crt","_memicmp",3},{"crt","_memicmp_l",4},
+        {"crt","strcoll",2},{"crt","_strcoll_l",3},{"crt","wcscoll",2},{"crt","_wcscoll_l",3},
+        {"crt","_stricoll",2},{"crt","_stricoll_l",3},{"crt","_wcsicoll",2},{"crt","_wcsicoll_l",3},
+        {"crt","_strncoll",3},{"crt","_strncoll_l",4},{"crt","_wcsncoll",3},{"crt","_wcsncoll_l",4},
+        {"crt","_strnicoll",3},{"crt","_strnicoll_l",4},{"crt","_wcsnicoll",3},{"crt","_wcsnicoll_l",4},
+        {"crt","strxfrm",3},{"crt","_strxfrm_l",4},{"crt","wcsxfrm",3},{"crt","_wcsxfrm_l",4},
         {"crt","isleadbyte",1},{"crt","_isleadbyte_l",2},
         {"crt","_setmbcp",1},{"crt","_getmbcp",0},
         {"crt","__p___mb_cur_max",0},{"crt","___mb_cur_max_l_func",1},
@@ -862,9 +977,51 @@ std::span<const WindowsServiceDescriptor> locale_service_descriptors(){
         {"kernel32.dll","GetThreadPreferredUILanguages",4},{"kernel32.dll","SetThreadPreferredUILanguages",3},{"kernel32.dll","GetUserPreferredUILanguages",4},
         {"kernel32.dll","GetSystemPreferredUILanguages",4},{"kernel32.dll","GetProcessPreferredUILanguages",4},{"kernel32.dll","SetProcessPreferredUILanguages",3},
         {"kernel32.dll","GetFileMUIPath",7}
-    };return table;
+    };
+    static const auto versioned=[] {
+        std::vector<WindowsServiceDescriptor> result(std::begin(table),std::end(table));
+        const auto add=[&](std::string_view module,std::string_view name,unsigned args){
+            result.push_back({module,name,args,0,0,0,true});
+        };
+        for(const auto& owner:crt_locale_exports::providers){
+            const auto module=owner.module;
+            add(module,"setlocale",2);add(module,"_wsetlocale",2);add(module,"localeconv",0);
+            for(const auto& q:crt_ctype_tables::queries)add(module,q.name,0);
+            if(module=="msvcrtd.dll")continue;
+            add(module,crt_locale_exports::writers_query,0);add(module,crt_locale_exports::readers_query,0);
+            add(module,"___lc_codepage_func",0);add(module,"___lc_collate_cp_func",0);
+            if(owner.version<=100)add(module,"___lc_handle_func",0);
+            else add(module,"___lc_locale_name_func",0);
+            if(owner.version>=80)add(module,"_configthreadlocale",1);
+            if(owner.version>=80 || module=="msvcrt.dll"){
+                add(module,"__x64arm_current_locale_legacy",0);
+                add(module,"__x64arm_create_locale_legacy",2);
+            }
+            if(owner.version>=110)add(module,"__x64arm_wcreate_locale_legacy",2);
+        }
+        add("ucrtbase.dll","setlocale",2);add("ucrtbase.dll","_wsetlocale",2);
+        add("ucrtbase.dll","_configthreadlocale",1);
+        for(auto name:{"localeconv","___lc_codepage_func","___lc_collate_cp_func","___lc_locale_name_func",
+                       "__pctype_func","_get_current_locale"})add("ucrtbase.dll",name,0);
+        return result;
+    }();
+    return versioned;
 }
 namespace {
+class CrtLocaleWrite {
+public:
+    CrtLocaleWrite(GuestMemory& memory,GuestAddress cell):memory_(memory),cell_(cell){
+        if(cell_.value)memory_.atomic_rmw(cell_,32,GuestMemory::AtomicRmw::Add,1);
+    }
+    ~CrtLocaleWrite(){
+        if(cell_.value)memory_.atomic_rmw(cell_,32,GuestMemory::AtomicRmw::Add,UINT32_MAX);
+    }
+    CrtLocaleWrite(const CrtLocaleWrite&)=delete;
+    CrtLocaleWrite& operator=(const CrtLocaleWrite&)=delete;
+private:
+    GuestMemory& memory_;
+    GuestAddress cell_;
+};
 // _locale_t 的 locinfo 與 mbcinfo 各自保存碼頁。直接使用既有客體 mbcinfo，
 // 讓 explicit locale、目前 locale 快照及執行緒 clone 共用同一份 ABI 狀態。
 void crt_mbc_assign(GuestMemory& memory,std::uint64_t address,const CrtLocaleCategory& category){
@@ -915,17 +1072,52 @@ std::uint32_t windows_crt_collation_lcid(std::uint32_t codepage){
 }
 
 static_assert(CRT_MBC_TEB64_VIEW>=GUEST_CRT_TABLE_OFFSET+1024 &&
-              CRT_MBC_TEB64_VIEW+24<=X64ARM_GUEST_HEAP_CACHE_HEAD_OFFSET);
-static_assert(CRT_MBC_TEB32_VIEW>=0x3000 && CRT_MBC_TEB32_VIEW+12<=CRT_MBC_TEB32_CTYPE &&
-              CRT_MBC_TEB32_CTYPE+512<=0x3ff0);
+              CRT_MBC_TEB64_VIEW+24==GUEST_CRT_X64_DATE_ORDER_OFFSET &&
+              GUEST_CRT_X64_DATE_ORDER_OFFSET+4<=GUEST_CRT_X64_COLLVEC_OFFSET &&
+              GUEST_CRT_X64_COLLVEC_OFFSET+8==GUEST_CRT_X64_CVTVEC_OFFSET &&
+              GUEST_CRT_X64_CVTVEC_OFFSET+8==GUEST_CRT_X64_CVTVEC_PTR &&
+              GUEST_CRT_X64_CVTVEC_PTR+8<=X64ARM_GUEST_HEAP_CACHE_HEAD_OFFSET);
+static_assert(CRT_MBC_TEB32_VIEW>=0x3000 && CRT_MBC_TEB32_VIEW+12==GUEST_CRT_X86_DATE_ORDER_OFFSET &&
+              GUEST_CRT_X86_DATE_ORDER_OFFSET+4==GUEST_CRT_X86_COLLVEC_OFFSET &&
+              GUEST_CRT_X86_COLLVEC_OFFSET+8==GUEST_CRT_X86_CVTVEC_OFFSET &&
+              GUEST_CRT_X86_CVTVEC_OFFSET+8<=CRT_MBC_TEB32_CTYPE &&
+              CRT_MBC_TEB32_CTYPE+512==GUEST_CRT_X86_CVTVEC_PTR && GUEST_CRT_X86_CVTVEC_PTR+4==GUEST_CRT_X86_ERRNO_PTR && GUEST_CRT_X86_ERRNO_PTR+4<=0x3ff0);
 
 void WindowsServices::sync_crt_thread_state(GuestMemory& memory,std::uint64_t id){
     const auto& thread=threads_.items.at(id);
     if(!thread.teb)return;
-    const auto local=runtime_.crt_thread_locales.find(id);
-    const auto locale=local==runtime_.crt_thread_locales.end()?runtime_.crt_current_locale:local->second;
-    const auto mbc=local==runtime_.crt_thread_locales.end()?runtime_base_.value+CRT_MBC_PROCESS_INFO:
-        crt_mbc_address(memory,runtime_.crt_locales.at(local->second),x86_);
+    const unsigned unit=x86_?4:8;
+    const auto bits=static_cast<std::uint8_t>(8*unit);
+    for(const auto& owner:crt_token::providers){
+        if(!crt_ctype_tables::owns(owner))continue;
+        const auto view=thread.teb+crt_ctype_view_offset(unit,owner.slot);
+        const auto loaded=runtime_.modules.find(std::string(owner.module));
+        const bool builtin=loaded!=runtime_.modules.end() && runtime_.builtin_images.contains(loaded->second);
+        const auto cell=[&](bool wide){
+            if(builtin){
+                const auto address=builtin_constant_address(owner.module,wide?"_pwctype":"_pctype");
+                if(address.value)return address.value;
+            }
+            return runtime_base_.value+crt_ctype_boot_cell(owner.slot,wide);
+        };
+        auto narrow=cell(false);
+        const auto [object_address,private_locale]=selected_crt_locale(id,owner.module);
+        if(private_locale){
+            if(object_address){
+                const auto& object=runtime_.crt_locales.at(object_address);
+                const auto info=memory.load(GuestAddress{object.storage},bits);
+                narrow=crt_locale_pctype_cell(info,object.legacy,unit);
+            }else{
+                narrow=view+2*unit;
+                memory.store(GuestAddress{narrow},bits,runtime_.ctype_table+2);
+            }
+        }
+        memory.store(GuestAddress{view},bits,narrow);
+        memory.store(GuestAddress{view+unit},bits,cell(true));
+    }
+    const auto [locale,per_thread]=selected_crt_locale(id);
+    const auto mbc=per_thread?crt_mbc_address(memory,runtime_.crt_locales.at(locale),x86_):
+        runtime_base_.value+CRT_MBC_PROCESS_INFO;
     const auto view=thread.teb+(x86_?CRT_MBC_TEB32_VIEW:CRT_MBC_TEB64_VIEW);
     auto ctype_view=runtime_.ctype_table+2;
     if(x86_ && locale){
@@ -936,7 +1128,19 @@ void WindowsServices::sync_crt_thread_state(GuestMemory& memory,std::uint64_t id
     memory.store(GuestAddress{view},x86_?32:64,mbc);
     memory.store(GuestAddress{view+(x86_?4U:8U)},x86_?32:64,ctype_view);
     memory.store(GuestAddress{view+(x86_?8U:16U)},x86_?32:64,runtime_base_.value+CRT_UCHAR_PROCESS_STATES);
-    if(x86_)return;
+    const auto order=locale?windows_crt_date_order(runtime_.crt_locales.at(locale).categories[5]):2U;
+    memory.store(GuestAddress{thread.teb+(x86_?GUEST_CRT_X86_DATE_ORDER_OFFSET:GUEST_CRT_X64_DATE_ORDER_OFFSET)},32,order);
+    const auto* categories=locale?&runtime_.crt_locales.at(locale).categories:nullptr;
+    memory.store(GuestAddress{thread.teb+(x86_?GUEST_CRT_X86_COLLVEC_OFFSET:GUEST_CRT_X64_COLLVEC_OFFSET)},64,
+                 categories?msvcp_locale_vectors::packed((*categories)[1]):0);
+    memory.store(GuestAddress{thread.teb+(x86_?GUEST_CRT_X86_CVTVEC_OFFSET:GUEST_CRT_X64_CVTVEC_OFFSET)},64,
+                 categories?msvcp_locale_vectors::packed((*categories)[2]):0);
+    const auto snapshot=categories?msvcp_cvt_snapshot(memory,(*categories)[2]):0;
+    memory.store(GuestAddress{thread.teb+(x86_?GUEST_CRT_X86_CVTVEC_PTR:GUEST_CRT_X64_CVTVEC_PTR)},x86_?32:64,snapshot);
+    if(x86_){
+        memory.store(GuestAddress{thread.teb+GUEST_CRT_X86_ERRNO_PTR},32,thread.errno_cell);
+        return;
+    }
     const auto tables=thread.teb+GUEST_CRT_TABLE_OFFSET;
     std::array<std::uint64_t,7> cells{thread.errno_cell,locale,tables,tables+512,tables+768,0,runtime_base_.value+128};
     if(locale){
@@ -949,7 +1153,7 @@ void WindowsServices::sync_crt_thread_state(GuestMemory& memory,std::uint64_t id
         cells[5]=object.categories[2].codepage|(std::uint64_t{object.categories[4].codepage}<<32);
         cells[6]=crt_max_address(memory,object,false);
     }
-    static_assert(sizeof(GuestCrtThreadState)==56 && offsetof(GuestCrtThreadState,ctype_codepage)==40 && offsetof(GuestCrtThreadState,mb_cur_max_address)==48);
+    static_assert(sizeof(GuestCrtThreadState)==56 && offsetof(GuestCrtThreadState,ctype_codepage)==GUEST_CRT_CTYPE_CP_OFFSET && offsetof(GuestCrtThreadState,mb_cur_max_address)==48);
     for(std::size_t n=0;n<cells.size();++n)
         memory.store(GuestAddress{thread.teb+GUEST_CRT_STATE_OFFSET+n*8},64,cells[n]);
 }
@@ -958,7 +1162,13 @@ void WindowsServices::sync_crt_thread_states(GuestMemory& memory){
     const auto global=runtime_.crt_current_locale;
     memory.store(GuestAddress{runtime_base_.value+128},32,global?memory.load(GuestAddress{crt_max_address(memory,runtime_.crt_locales.at(global),x86_)},32):1);
     const auto ctype=global?runtime_.crt_locales.at(global).storage+2*(x86_?4U:8U)+352+544+2:runtime_.ctype_table+2;
-    memory.store(GuestAddress{runtime_base_.value+136},x86_?32:64,ctype);
+    const auto name=crt_locale_contexts_?crt_locale_contexts_->active:std::string_view{"ucrtbase.dll"};
+    if(const auto* owner=crt_token::provider(name)){
+        memory.store(GuestAddress{runtime_base_.value+crt_ctype_boot_cell(owner->slot,0)},x86_?32:64,ctype);
+        const auto loaded=runtime_.modules.find(std::string(name));
+        if(loaded!=runtime_.modules.end() && runtime_.builtin_images.contains(loaded->second))
+            memory.store(builtin_constant_address(name,"_pctype"),x86_?32:64,ctype);
+    }
     // 客體執行與服務由同一排程器串行；發布新表後才釋放舊 locale。
     for(const auto& [id,thread]:threads_.items){(void)thread;sync_crt_thread_state(memory,id);}
 }
@@ -1010,7 +1220,8 @@ std::uint64_t WindowsServices::create_crt_locale(GuestState& state,GuestMemory& 
                     }
                     static constexpr unsigned wide_fields[]{0,1,3,4,5,6,8,9};
                     for(unsigned i=0;i<8;++i)put(conv+10*p+8+i*p,wide_string(fields[wide_fields[i]]));
-                    auto time=crt_time::encode(windows_crt_time_data(object.categories[5]),object.categories[5].codepage,p);
+                    const auto time_abi=crt_locale_contexts_?crt_time::layout(crt_locale_contexts_->active):crt_time::Layout{};
+                    auto time=crt_time::encode(windows_crt_time_data(object.categories[5]),object.categories[5],p,time_abi);
                     cursor=(cursor+p-1)&~std::uint64_t(p-1);if(cursor>storage+8192 || time.bytes.size()>storage+8192-cursor)throw std::bad_alloc{};
                     const auto time_data=cursor;time.relocate(time_data);(void)save(time.bytes);
                     if(object.legacy){
@@ -1037,12 +1248,75 @@ std::uint64_t WindowsServices::create_crt_locale(GuestState& state,GuestMemory& 
                 }catch(...){(void)free_heap(memory,storage,state);throw;}
 }
 CrtLocaleObject& WindowsServices::current_crt_locale(GuestState& state,GuestMemory& memory){
+    select_crt_locale_context(memory,{});
     const auto found=runtime_.crt_thread_locales.find(threads_.current);auto& address=found==runtime_.crt_thread_locales.end()?runtime_.crt_current_locale:found->second;
     if(!address){
         CrtLocaleObject object;object.legacy=true;address=create_crt_locale(state,memory,std::move(object));
         memory.store(GuestAddress{address+(x86_?4U:8U)},x86_?32:64,runtime_base_.value+CRT_MBC_PROCESS_INFO);
         sync_crt_thread_states(memory);
     }return runtime_.crt_locales.at(address);
+}
+
+WindowsServices::CrtThreadLocale WindowsServices::selected_crt_locale(std::uint64_t id,std::string_view owner) const {
+    const auto select=[id](std::uint64_t process,const auto& threads)->CrtThreadLocale{
+        const auto local=threads.find(id);
+        return local==threads.end()?CrtThreadLocale{process,false}:CrtThreadLocale{local->second,true};
+    };
+    if(crt_locale_contexts_){
+        const auto& contexts=*crt_locale_contexts_;
+        if(owner.empty()){
+            const auto where=contexts.thread_owners.find(id);
+            if(where!=contexts.thread_owners.end())owner=where->second;
+        }
+        if(!owner.empty() && owner!=contexts.active){
+            const auto it=contexts.saved.find(owner);
+            if(it==contexts.saved.end())return {0,false};
+            return select(it->second.process,it->second.threads);
+        }
+    }
+    return select(runtime_.crt_current_locale,runtime_.crt_thread_locales);
+}
+void WindowsServices::select_crt_locale_context(GuestMemory& memory,std::string_view owner){
+    if(!crt_locale_contexts_){
+        if(owner.empty())return;
+        crt_locale_contexts_=std::make_unique<CrtLocaleContexts>();
+    }
+    auto& contexts=*crt_locale_contexts_;
+    if(owner.empty()){
+        const auto previous=contexts.thread_owners.find(threads_.current);
+        if(previous==contexts.thread_owners.end())return;
+        owner=previous->second;
+    }else{
+        auto [it,added]=contexts.thread_owners.try_emplace(threads_.current,owner);
+        const bool changed=!added && it->second!=owner;
+        it->second=owner;
+        if(changed && contexts.active==owner && threads_.items.contains(threads_.current))
+            sync_crt_thread_state(memory,threads_.current);
+    }
+    if(contexts.active==owner)return;
+    auto& old=contexts.saved[contexts.active];
+    auto& next=contexts.saved[owner];
+    const auto exchange=[&](CrtLocaleContexts::State& slot){
+        std::swap(runtime_.crt_current_locale,slot.process);
+        runtime_.crt_thread_locales.swap(slot.threads);
+        runtime_.crt_locale_query_buffers.swap(slot.queries);
+    };
+    exchange(old);exchange(next);contexts.active=owner;
+    sync_crt_thread_states(memory);
+}
+void WindowsServices::discard_crt_locale_thread(GuestState& state,GuestMemory& memory){
+    const auto discard=[&](auto& locales,auto& queries){
+        if(auto entry=locales.extract(threads_.current)){
+            runtime_.crt_locales.erase(entry.mapped());
+            (void)free_heap(memory,entry.mapped(),state);
+        }
+        if(auto entry=queries.extract(threads_.current))(void)free_heap(memory,entry.mapped(),state);
+    };
+    discard(runtime_.crt_thread_locales,runtime_.crt_locale_query_buffers);
+    if(crt_locale_contexts_){
+        for(auto& [owner,slot]:crt_locale_contexts_->saved)discard(slot.threads,slot.queries);
+        crt_locale_contexts_->thread_owners.erase(threads_.current);
+    }
 }
 
 // 目前客體執行緒的偏好 UI 語言；尚未建立客體執行緒（例如直接呼叫服務的宿主測試）時為空，查詢沿用程序與使用者設定。
@@ -1053,6 +1327,14 @@ std::vector<std::u16string>* WindowsServices::current_thread_ui_languages(){
 #include "windows_locale_override.inc"
 std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;
+    if(const auto* q=crt_ctype_tables::query(name)){
+        const auto* owner=crt_token::provider(service.family=="crt"?"ucrtbase.dll":service.family);
+        const unsigned unit=x86_?4:8;const auto bits=static_cast<std::uint8_t>(8*unit);
+        const auto view=threads_.items.at(threads_.current).teb+crt_ctype_view_offset(unit,owner?owner->slot:0);
+        const auto cell=memory.load(GuestAddress{view+(q->wide?unit:0)},bits);
+        arg.return_to(state,q->indirect?memory.load(GuestAddress{cell},bits):cell);
+        return std::nullopt;
+    }
     const auto finish=[&](std::uint32_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
     const auto fail=[&](std::uint32_t error){last_error_=error;return finish(0);};
     if (service.family == "ucrtbase.dll") {
@@ -1090,8 +1372,29 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
         if(arg(2))memory.store(GuestAddress{arg(2)},32,flags);
         return finish(static_cast<std::uint32_t>(result));
     }
-    if(service.family=="crt"){
+    const auto* owner=crt_locale_exports::provider(service.family);
+    if(service.family=="crt" || owner || service.family=="ucrtbase.dll"){
         const auto returned=[&](std::uint64_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
+        const bool public_data=owner && (x86_ || !owner->win32_only);
+        const auto data_cell=[&](std::string_view symbol){
+            if(!runtime_.modules.contains(std::string(service.family))){
+                std::vector<std::uint64_t> created;
+                load_module(memory,utf8_to_utf16(service.family),0,created,{},&state);
+            }
+            return builtin_constant_address(service.family,symbol);
+        };
+        if(name==crt_locale_exports::writers_query || name==crt_locale_exports::readers_query){
+            if(public_data){
+                if(name==crt_locale_exports::readers_query)return returned(data_cell("__unguarded_readlc_active").value);
+                return returned(memory.load(data_cell("__setlc_active"),32));
+            }
+            if(name==crt_locale_exports::writers_query)return returned(0);
+            if(!crt_locale_contexts_)crt_locale_contexts_=std::make_unique<CrtLocaleContexts>();
+            auto& reader=crt_locale_contexts_->compatibility_reader;
+            if(!reader){reader=runtime_allocate(memory,{},4,4);memory.store(GuestAddress{reader},32,0);}
+            return returned(reader);
+        }
+        select_crt_locale_context(memory,service.family=="crt"?std::string_view{}:service.family);
         const auto error=[&](unsigned code,std::uint64_t value=0){memory.store(GuestAddress{runtime_.errno_cell},32,code);return returned(value);};
         const auto invalid=[&](unsigned code,std::uint64_t value=0)->std::optional<std::uint32_t>{
             memory.store(GuestAddress{runtime_.errno_cell},32,code);
@@ -1101,6 +1404,104 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
             }
             return 0xc0000417U;
         };
+        if(name.starts_with("_stricmp") || name.starts_with("_strnicmp") || name=="_strcmpi" ||
+           name.starts_with("_wcsicmp") || name.starts_with("_wcsnicmp") || name.starts_with("_memicmp")){
+            const bool block=name.starts_with("_mem"),wide=name.starts_with("_wcs");
+            const bool bounded=block || name.find("nicmp")!=name.npos;
+            const auto count=bounded?arg(2):UINT64_MAX;
+            if(block && !count)return returned(0);
+            if(!arg(0) || !arg(1) || (bounded && !wide && !block && count>INT_MAX))
+                return invalid(22,INT_MAX);
+            if(!count)return returned(0);
+            const auto locale=name.ends_with("_l")?arg(bounded?3:2):0;
+            const auto selected=runtime_.crt_locales.find(locale);
+            if(locale && selected==runtime_.crt_locales.end())return invalid(22,INT_MAX);
+            const auto& ctype=(locale?selected->second:current_crt_locale(state,memory)).categories[2];
+            return returned(static_cast<std::uint32_t>(crt_compare_folded(memory,arg(0),arg(1),count,wide,!block,&ctype)));
+        }
+        auto operation=name;
+        if(operation.starts_with('_'))operation.remove_prefix(1);
+        const bool wide_collation=operation.starts_with("wcs");
+        if((wide_collation || operation.starts_with("str")) &&
+           (operation.find("coll")!=operation.npos || operation.find("xfrm")!=operation.npos)){
+            operation.remove_prefix(3);
+            const bool mapping=operation.starts_with("xfrm"),bounded=operation.starts_with('n');
+            const bool insensitive=operation.find("icoll")!=operation.npos;
+            const auto count=mapping || bounded?arg(2):std::uint64_t{INT_MAX};
+            if(bounded && !count)return returned(0);
+            if(!arg(1) || (!arg(0) && (!mapping || count)) || count>INT_MAX)return invalid(22,INT_MAX);
+            const auto locale=operation.ends_with("_l")?arg(mapping || bounded?3:2):0;
+            const auto selected=runtime_.crt_locales.find(locale);
+            if(locale && selected==runtime_.crt_locales.end())return invalid(22,INT_MAX);
+            const auto& categories=(locale?selected->second:current_crt_locale(state,memory)).categories;
+            const auto& category=categories[1]; // LC_COLLATE 決定排序資料及窄字串碼頁。
+            const unsigned unit=wide_collation?2:1;
+            const std::uint8_t width=wide_collation?16:8;
+            const auto read_unit=[&](std::uint64_t address,std::size_t index){
+                return static_cast<char16_t>(memory.load(GuestAddress{address+unit*index},width));
+            };
+            if(!category.codepage){
+                if(mapping){
+                    std::size_t length=0;
+                    if(wide_collation){while(read_unit(arg(1),length))++length;}
+                    else length=ansi_length(memory,arg(1),INT_MAX);
+                    const auto copy=std::min<std::size_t>(length+1,count);
+                    if(copy)memory.move(GuestAddress{arg(0)},GuestAddress{arg(1)},copy*unit);
+                    return returned(length);
+                }
+                if(!wide_collation && !insensitive)
+                    return returned(static_cast<std::uint32_t>(compare_ansi(memory,arg(0),arg(1),count)));
+                const auto fold=[&](char16_t c){
+                    if(!insensitive)return c;
+                    const auto& ctype=categories[2];
+                    if(!wide_collation && ctype.codepage)
+                        return static_cast<char16_t>(windows_crt_character_table(ctype).lower[c]);
+                    return windows_crt_map_character(c,ctype,false);
+                };
+                for(std::size_t i=0;i<count;++i){
+                    const auto a=fold(read_unit(arg(0),i)),b=fold(read_unit(arg(1),i));
+                    if(a!=b)return returned(a<b?UINT32_MAX:1);
+                    if(!a)break;
+                }
+                return returned(0);
+            }
+            const auto load=[&](std::uint64_t address)->std::optional<std::u16string>{
+                const auto limit=bounded?count:std::uint64_t{INT_MAX};
+                std::u16string units;
+                std::string bytes;
+                for(std::size_t i=0;i<limit;++i){
+                    const auto c=read_unit(address,i);
+                    if(!c)break;
+                    if(wide_collation)units.push_back(c);
+                    else bytes.push_back(static_cast<char>(c));
+                }
+                if(wide_collation)return units;
+                return windows_nls_decode(bytes,category.codepage,true);
+            };
+            const Locale order{category.name,category.lcid,false};
+            auto right=load(arg(1));
+            if(!right)return error(mapping?42:22,INT_MAX);
+            if(mapping){
+                const auto key=collation_key(std::move(*right),order,0x1000U);
+                if(!key || key->empty())return error(42,INT_MAX);
+                const auto length=key->size()-1;
+                if(count && count<key->size()){
+                    memory.store(GuestAddress{arg(0)},width,0);
+                    return error(34,length);
+                }
+                if(count){
+                    if(wide_collation){
+                        const std::u16string widened(key->begin(),key->end()-1);
+                        memory.write(GuestAddress{arg(0)},utf16_bytes(widened));
+                    }else memory.write(GuestAddress{arg(0)},*key);
+                }
+                return returned(length);
+            }
+            auto left=load(arg(0));
+            if(!left)return error(22,INT_MAX);
+            const auto result=collate_strings(std::move(*left),std::move(*right),order,0x1000U|(insensitive?1U:0U));
+            return result?returned(static_cast<std::uint32_t>(*result)):error(22,INT_MAX);
+        }
         if(name=="mbstowcs" || name=="wcstombs" || name=="mbsrtowcs" || name=="wcsrtombs"
            || name=="mbstowcs_s" || name=="wcstombs_s" || name=="mbsrtowcs_s" || name=="wcsrtombs_s"
            || name=="_mbstowcs_l" || name=="_wcstombs_l" || name=="_mbstowcs_s_l" || name=="_wcstombs_s_l"){
@@ -1235,21 +1636,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
             const auto address=crt_max_address(memory,*selected,x86_);
             return returned(name=="__p___mb_cur_max"?address:memory.load(GuestAddress{address},32));
         }
-        if(name=="___setlc_active_func" || name=="___unguarded_readlc_active_add_func"){
-            // msvcrt 的地區鎖定計數：setlocale 在宿主端一次完成，觀察到的「進行中」數一律為 0；
-            // 未加鎖讀取地區的計數格由呼叫端自行增減，跨呼叫保留同一位址。
-            if(name=="___setlc_active_func")return returned(0);
-            if(!crt_readlc_active_){crt_readlc_active_=runtime_allocate(memory,{},4,4);memory.store(GuestAddress{crt_readlc_active_},32,0);}
-            return returned(crt_readlc_active_);
-        }
-        if(name=="setlocale" || name=="_wsetlocale" || name=="localeconv" || name=="__lconv_init" || name=="___lc_codepage_func" || name=="___lc_collate_cp_func" || name=="___mb_cur_max_func" || name=="__mb_cur_max_func" || name=="___lc_locale_name_func" || name=="__pctype_func" || name=="___lc_handle_func"){
+        if(name=="setlocale" || name=="_wsetlocale" || name=="localeconv" || name=="__lconv_init" || name=="___lc_codepage_func" || name=="___lc_collate_cp_func" || name=="___mb_cur_max_func" || name=="__mb_cur_max_func" || name=="___lc_locale_name_func" || name=="___lc_handle_func"){
             auto& current=current_crt_locale(state,memory);const unsigned p=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(p*8);
             const auto pointer=[&](std::uint64_t at){return memory.load(GuestAddress{at},bits);};
             if(name=="___lc_codepage_func" || name=="___lc_collate_cp_func")return returned(current.categories[name=="___lc_codepage_func"?2:1].codepage);
             if(name=="___mb_cur_max_func" || name=="__mb_cur_max_func")return returned(memory.load(GuestAddress{crt_max_address(memory,current,x86_)},32));
-            const auto info=pointer(current.storage),references=info+72+24*p+8;
-            if(name=="localeconv" || name=="__lconv_init")return returned(name=="__lconv_init"?0:pointer(references+3*p));
-            if(name=="__pctype_func")return returned(pointer(references+6*p));
+            const auto info=pointer(current.storage);
+            if(name=="localeconv" || name=="__lconv_init")return returned(name=="__lconv_init"?0:crt_locale_pointers(memory,current,p).lconv);
             const auto key=runtime_.crt_thread_locales.contains(threads_.current)?threads_.current:0;auto& query=runtime_.crt_locale_query_buffers[key];
             if(!query){query=allocate_heap(memory,8192);if(!query)return error(12);}
             if(name=="___lc_handle_func"){
@@ -1260,6 +1653,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
             if(name=="___lc_locale_name_func"){
                 const auto names=query+8192-256;for(unsigned i=0;i<6;++i)memory.store(GuestAddress{names+i*p},bits,i && current.categories[i].codepage?pointer(info+72+4*i*p+p):0);return returned(names);
             }
+            CrtLocaleWrite writing(memory,public_data?data_cell("__setlc_active"):GuestAddress{});
             const auto category=static_cast<unsigned>(arg(0));if(category>5)return invalid(22);
             const bool wide=name=="_wsetlocale";
             if(arg(1)){
@@ -1268,14 +1662,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
                 catch(const std::invalid_argument&){return returned(0);}
                 auto replacement=current;replacement.storage=0;
                 // 無效 locale 字串只回傳 NULL；只有 category 的參數錯誤改 errno。
-                if(!category && text.starts_with(u"LC_")){
-                    static constexpr std::u16string_view names[]{u"",u"LC_COLLATE",u"LC_CTYPE",u"LC_MONETARY",u"LC_NUMERIC",u"LC_TIME"};
-                    for(std::size_t start=0;start<text.size();){const auto end=text.find(u';',start);const auto part=text.substr(start,end==text.npos?text.size()-start:end-start);const auto equals=part.find(u'=');
-                        if(equals==part.npos)return returned(0);unsigned cat=0;for(unsigned i=1;i<6;++i)if(part.substr(0,equals)==names[i])cat=i;if(!cat)return returned(0);
-                        const auto locale=windows_crt_locale(part.substr(equals+1));if(!locale)return returned(0);replacement.categories[cat]=*locale;
-                        if(end==text.npos)break;start=end+1;if(start==text.size())return returned(0);
-                    }
-                }else {const auto locale=windows_crt_locale(text);if(!locale)return returned(0);for(unsigned i=1;i<6;++i)if(!category || category==i)replacement.categories[i]=*locale;}
+                if(!windows_crt_select_categories(replacement,category,text))return returned(0);
                 const auto saved=create_crt_locale(state,memory,std::move(replacement));auto& active=runtime_.crt_thread_locales.contains(threads_.current)?runtime_.crt_thread_locales.at(threads_.current):runtime_.crt_current_locale;
                 // setlocale 只改 locinfo；_setmbcp 才改獨立的 multibyte codepage。
                 if(runtime_.crt_thread_locales.contains(threads_.current))
@@ -1284,6 +1671,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
                     memory.store(GuestAddress{saved+p},bits,runtime_base_.value+CRT_MBC_PROCESS_INFO);
                 const auto old=active;active=saved;
                 sync_crt_thread_states(memory);
+                if(public_data && owner->version<100 && !runtime_.crt_thread_locales.contains(threads_.current)){
+                    const auto& categories=runtime_.crt_locales.at(saved).categories;
+                    const auto base=builtin_constant_address(owner->module,"__setlc_active").value;
+                    using Data=crt_locale_exports::Data;
+                    memory.store(GuestAddress{base+offsetof(Data,ctype)},32,categories[2].codepage);
+                    memory.store(GuestAddress{base+offsetof(Data,collate)},32,categories[1].codepage);
+                    for(unsigned i=0;i<categories.size();++i)
+                        memory.store(GuestAddress{base+offsetof(Data,handles)+i*4},32,categories[i].lcid);
+                }
                 runtime_.crt_locales.erase(old);(void)free_heap(memory,old,state);
             }
             const auto& categories=current_crt_locale(state,memory).categories;
@@ -1471,26 +1867,45 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
         // 空字元回 0、不完整回 -2（前綴存入 mbstate_t）、無效回 -1 並設 EILSEQ；C locale 直接把位元組零延伸。
         const auto returned=[&](std::int32_t value){arg.return_to(state,static_cast<std::uint32_t>(value));return std::optional<std::uint32_t>{};};
         const auto output=arg(0),state_pointer=arg(3),vector=arg(4);auto source=arg(1);auto capacity=arg(2);
-        crt_multibyte::State conversion{};if(state_pointer){memory.read(GuestAddress{state_pointer},conversion);memory.check(GuestAddress{state_pointer},8,Access::Write);}
+        if(!capacity)return returned(0);
+        const bool compact=service.family!="msvcp140.dll";
+        const unsigned state_size=compact?4U:8U;
+        const auto reset=[&]{if(state_pointer)memory.fill(GuestAddress{state_pointer},0,state_size);};
+        if(!source){reset();return returned(0);}
         std::uint32_t page=0;bool classic=true;
         if(vector){
             // msvcp140：｛碼頁, 最大位元組數, 是否 C locale, …｝；VC8～VC10：｛LCID, 碼頁｝，LCID 0 即 C locale。
-            if(msvcp_legacy_vectors(service.family)){page=static_cast<std::uint32_t>(memory.load(GuestAddress{vector+4},32));classic=memory.load(GuestAddress{vector},32)==0;}
+            if(msvcp_legacy_vectors(service.family)){page=static_cast<std::uint32_t>(memory.load(GuestAddress{vector+4},32));classic=!page;}
             else {page=static_cast<std::uint32_t>(memory.load(GuestAddress{vector},32));classic=memory.load(GuestAddress{vector+8},32)!=0;}
         }
         else {const auto& category=current_crt_locale(state,memory).categories[2];page=category.codepage;classic=!page;}
-        if(!source){if(state_pointer)memory.fill(GuestAddress{state_pointer},0,8);return returned(0);}
-        if(!capacity)return returned(-2);
-        if(classic){const auto byte=static_cast<std::uint8_t>(memory.load(GuestAddress{source},8));if(output)memory.store(GuestAddress{output},16,byte);return returned(byte?1:0);}
+        if(classic){
+            const auto byte=static_cast<std::uint8_t>(memory.load(GuestAddress{source},8));
+            if(output)memory.store(GuestAddress{output},16,byte);
+            if(compact)reset();
+            return returned(byte?1:0);
+        }
+        crt_multibyte::State conversion{};
+        unsigned prefix=0;
+        if(state_pointer){
+            memory.read(GuestAddress{state_pointer},std::span(conversion).first(state_size));
+            if(compact){
+                for(unsigned i=0;i<state_size;++i)if(conversion[i])prefix=i+1;
+                if(prefix){conversion[6]=static_cast<std::uint8_t>(prefix);conversion[7]=0x6d;}
+            }
+        }
         std::array<std::uint8_t,8> input{};crt_multibyte::Result result;auto trial=conversion;
         const auto count=std::min<std::uint64_t>(capacity,6);
         for(std::uint64_t i=0;i<count;++i){input[static_cast<std::size_t>(i)]=static_cast<std::uint8_t>(memory.load(GuestAddress{source+i},8));
             trial=conversion;result=crt_multibyte::decode(trial,std::span(input).first(static_cast<std::size_t>(i+1)),page);
             if(result.status!=CrtDecodedCharacter::Status::Partial)break;}
-        if(result.status==CrtDecodedCharacter::Status::Partial){if(state_pointer)memory.write(GuestAddress{state_pointer},trial);return returned(-2);}
-        if(state_pointer)memory.fill(GuestAddress{state_pointer},0,8);
+        if(result.status==CrtDecodedCharacter::Status::Partial && (!compact || trial[6]<=state_size)){
+            if(state_pointer)memory.write(GuestAddress{state_pointer},std::span(trial).first(state_size));
+            return returned(-2);
+        }
+        reset();
         if(result.status!=CrtDecodedCharacter::Status::Complete || result.character>65535){memory.store(GuestAddress{runtime_.errno_cell},32,42);return returned(-1);}
-        if(output)memory.store(GuestAddress{output},16,result.character);return returned(result.character?static_cast<std::int32_t>(result.consumed):0);
+        if(output)memory.store(GuestAddress{output},16,result.character);return returned(result.character?static_cast<std::int32_t>(prefix+result.consumed):0);
     }
     if(msvcp_c_family(service.family) && (name=="_Wcscoll" || name=="_Wcsxfrm")){
         // collate<wchar_t> 的 do_compare／do_transform：_Wcscoll(s1,e1,s2,e2,const _Collvec*)、_Wcsxfrm(d,de,s,se,const _Collvec*)，
@@ -1503,8 +1918,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
         try{
             if(arg(1)<arg(0) || arg(3)<arg(2) || ((arg(1)-arg(0))&1U) || ((arg(3)-arg(2))&1U))return invalid(22);
             const auto first_size=(arg(1)-arg(0))/2,second_size=(arg(3)-arg(2))/2;
-            if(first_size>1048576 || second_size>1048576)return invalid(22);
-            const auto collation=msvcp_collation(memory,arg(4),service.family,x86_);
+            if(first_size>INT32_MAX || second_size>INT32_MAX)return invalid(22);
+            const auto collation=msvcp_collation(memory,arg(4),service.family,x86_,arg(4)?nullptr:&current_crt_locale(state,memory).categories[1]);
             const auto right=counted_string(memory,arg(2),static_cast<std::int32_t>(second_size),false);
             if(collation.classic){
                 if(mapping){
@@ -1540,13 +1955,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
         try{
             if(arg(1)<arg(0) || arg(3)<arg(2))return invalid(22);
             const auto first_size=arg(1)-arg(0),second_size=arg(3)-arg(2);
-            if(first_size>1048576 || second_size>1048576)return invalid(22);
-            // 未指定 _Collvec 時，沿用目前 CRT 的 C locale（code page 0、空名稱）。
-            const auto collation=msvcp_collation(memory,arg(4),service.family,x86_);const auto page=collation.page;
+            if(first_size>INT32_MAX || second_size>INT32_MAX)return invalid(22);
+            const auto collation=msvcp_collation(memory,arg(4),service.family,x86_,arg(4)?nullptr:&current_crt_locale(state,memory).categories[1]);const auto page=collation.page;
             if(collation.classic && (!mapping || !page)){
+                if(second_size)memory.check(GuestAddress{arg(2)},second_size,Access::Read);
                 std::vector<std::uint8_t> right(static_cast<std::size_t>(second_size));
                 if(second_size)memory.read(GuestAddress{arg(2)},right);
                 if(mapping){if(second_size<=first_size && second_size)memory.write(GuestAddress{arg(0)},right);return returned(second_size);}
+                if(first_size)memory.check(GuestAddress{arg(0)},first_size,Access::Read);
                 std::vector<std::uint8_t> left(static_cast<std::size_t>(first_size));
                 if(first_size)memory.read(GuestAddress{arg(0)},left);
                 const auto cmp=std::lexicographical_compare_three_way(left.begin(),left.end(),right.begin(),right.end());
@@ -1556,9 +1972,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
             if(!locale)return invalid(22);
             if(mapping && !second_size)return invalid(22);
             const auto encoding=page==0 || page==65001?std::string{"UTF-8"}:page==20127?std::string{"US-ASCII"}:"windows-"+std::to_string(page);
-            const auto right=ansi_input(memory,arg(2),static_cast<std::int32_t>(second_size),false,encoding.c_str(),true,true);
+            const auto right=ansi_input(memory,arg(2),static_cast<std::int32_t>(second_size),false,encoding.c_str(),true,true,INT32_MAX);
             if(!mapping){
-                const auto left=ansi_input(memory,arg(0),static_cast<std::int32_t>(first_size),false,encoding.c_str(),true,true);
+                const auto left=ansi_input(memory,arg(0),static_cast<std::int32_t>(first_size),false,encoding.c_str(),true,true,INT32_MAX);
                 const auto order=collate_strings(left,right,*locale,0x1000U);if(!order)return invalid(22);
                 return returned(static_cast<std::uint32_t>(*order));
             }
@@ -1715,7 +2131,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
             std::optional<Locale> locale;
             if(extended)locale=named(requested_locale_name(memory,arg(0)));
             else locale=numbered(static_cast<std::uint32_t>(arg(0)));
-            if(!locale)return fail(87);auto info=locale_information(*locale,type,genitive);if(!info)return fail(1004);
+            // 診斷（X64ARM_TRACE_LOCALE_INFO=1）：每種 LCTYPE 第一次查詢、找不到地區或不支援的查詢，以及 en-US／ja-JP 的結果。
+            static const bool trace_info=std::getenv("X64ARM_TRACE_LOCALE_INFO")!=nullptr;
+            const auto trace_name=[&]{return extended?utf16_to_utf8(requested_locale_name(memory,arg(0))):"lcid:"+std::to_string(static_cast<std::uint32_t>(arg(0)));};
+            if(trace_info && !locale){static std::atomic<unsigned> n{0};if(n.fetch_add(1)<20)std::fprintf(stderr,"[locale_info] 找不到地區 %s type=%#x\n",trace_name().c_str(),type);}
+            if(!locale)return fail(87);auto info=locale_information(*locale,type,genitive);
+            if(trace_info){
+                static std::mutex seen_lock;static std::set<std::string> seen;const auto who=trace_name();const bool watched=who=="en-US" || who=="en" || who=="ja-JP" || who=="ja" || who=="lcid:1033" || who=="lcid:1041";
+                const std::lock_guard guard(seen_lock);
+                if(seen.size()<300 && seen.insert((watched?who:std::string("*"))+":"+std::to_string(type)+(info?"":"!")).second)
+                    std::fprintf(stderr,"[locale_info] %s type=%#x flags=%#x → %s\n",who.c_str(),type,flags,info?utf16_to_utf8(info->text).c_str():"（不支援）");
+            }
+            if(!info)return fail(1004);
             // 使用者預設地區（LOCALE_USER_DEFAULT、其 LCID、NULL 或其名稱）未指定 LOCALE_NOUSEROVERRIDE 時套用 SetLocaleInfo 的覆寫。
             const bool user_locale=!(flags&0x80000000U) && !genitive && locale_user_request(extended,extended && arg(0)?requested_locale_name(memory,arg(0)):std::u16string{},static_cast<std::uint32_t>(arg(0)));
             if(user_locale)if(const auto text=user_locale_override(type)){
@@ -2107,6 +2534,43 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
     if(name=="IsValidLocaleName")return finish(named(requested()).has_value());
     if(name=="IsValidLocale"){
         if(arg(1)!=1 && arg(1)!=2)return fail(1004);return finish(numbered(static_cast<std::uint32_t>(arg(0))).has_value());
+    }
+    if(name=="IsConvertINetStringAvailable")
+        return finish(mlang::is_convertible(static_cast<unsigned>(arg(0)),static_cast<unsigned>(arg(1)))?0U:1U);
+    if(name=="ConvertINetString" || name=="ConvertINetUnicodeToMultiByte" || name=="ConvertINetMultiByteToUnicode"){
+        try{
+            if(!mlang_conversion_)mlang_conversion_=std::make_shared<mlang::ConversionState>();
+            return finish(mlang::convert(*mlang_conversion_,memory,arg,name));
+        }catch(const std::bad_alloc&){return finish(0x8007000eU);}
+    }
+    if(name.starts_with("LcidToRfc1766") || name.starts_with("Rfc1766ToLcid")){
+        const bool wide=name.ends_with('W');
+        if(name.starts_with("LcidTo")){
+            auto lcid=static_cast<std::uint32_t>(arg(0));
+            const auto out=arg(1);
+            const auto capacity=static_cast<std::int32_t>(arg(2));
+            if(!out || capacity<=0)return finish(0x80070057U);
+            if(lcid==0x400 || lcid==0x800){
+                const auto current=numbered(lcid);
+                if(!current)return finish(0x80004005U);
+                lcid=current->id;
+            }
+            const auto tag=mlang::rfc1766_tag(lcid);
+            if(tag.empty())return finish(0x80004005U);
+            if(tag.size()>=static_cast<std::size_t>(capacity))return finish(0x80070057U);
+            if(wide)memory.write(GuestAddress{out},utf16_bytes(std::u16string(tag.begin(),tag.end())));
+            else{
+                const auto* data=reinterpret_cast<const std::uint8_t*>(tag.c_str());
+                memory.write(GuestAddress{out},std::span(data,tag.size()+1));
+            }
+            return finish(0);
+        }
+        if(!arg(0) || !arg(1))return finish(0x80070057U);
+        auto tag=wide?utf16_to_utf8(read_utf16(memory,GuestAddress{arg(1)})):read_ansi(memory,arg(1));
+        const auto match=mlang::rfc1766_lcid(std::move(tag));
+        if(!match)return finish(0x80004005U);
+        memory.store(GuestAddress{arg(0)},32,match->lcid);
+        return finish(match->exact?0:1);
     }
     if(name=="LocaleNameToLCID"){
         if(arg(1)&~UINT64_C(0x08000000))return fail(1004);

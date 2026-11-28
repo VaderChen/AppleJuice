@@ -51,8 +51,9 @@ std::optional<std::uint32_t> WindowsServices::resume_msi(GuestState& state,Guest
     const auto read=[&](){op.requested=static_cast<std::uint32_t>(std::min<std::size_t>(65536,op.bytes.size()-op.offset));memory.store(GuestAddress{op.scratch+16},32,0);return callback(Phase::Read,"ReadFile",{op.file,op.buffer,op.requested,op.scratch+16,0});};
     const auto loaded=[&](){
         if(op.kind==Kind::Stream)return finish();
-        try{op.initial=msi::parse(op.bytes,65001);const bool patch=op.initial.storage.nodes.at(0).clsid[0]==0x86;if(patch!=op.patch)return failure(110);}
-        catch(const msi::Error&){return failure(110);}catch(const compound::Error&){return failure(110);}
+        const unsigned invalid=op.kind==Kind::Verify?1620U:110U;
+        try{op.initial=msi::parse(op.bytes,65001);const bool patch=op.initial.storage.nodes.at(0).clsid[0]==0x86;if(patch!=op.patch)return failure(invalid);}
+        catch(const msi::Error&){return failure(invalid);}catch(const compound::Error&){return failure(invalid);}
         if(op.destination.empty())return finish();
         // 複製輸出模式仍由同一組檔案服務處理權限／分享，不把輸入檔當輸出改寫。
         close_transfer_handle(memory,op.file);op.file=0;op.owned=false;memory.write(GuestAddress{op.scratch+128},utf16_bytes(op.destination));
@@ -67,7 +68,8 @@ std::optional<std::uint32_t> WindowsServices::resume_msi(GuestState& state,Guest
             return callback(Phase::Opened,"CreateFileW",{op.scratch+128,access,1,0,create?2U:3U,0x80,0});
         }
         if(op.phase==Phase::Opened || op.phase==Phase::Destination){
-            if(result==(x86_?UINT32_MAX:UINT64_MAX))return failure(110);op.file=result;op.owned=true;
+            if(result==(x86_?UINT32_MAX:UINT64_MAX))return failure(op.kind==Kind::Verify?1619U:110U);
+            op.file=result;op.owned=true;
             if(op.phase==Phase::Destination || (op.kind==Kind::Open && op.mode>=3)){
                 if(op.phase!=Phase::Destination){op.initial=msi::create(0,65001);if(op.patch)op.initial.storage.nodes.at(0).clsid[0]=0x86;op.bytes=msi::serialize(op.initial);}
                 op.offset=0;op.modified=true;return write(Phase::WriteBody,op.bytes,op.bytes.size());

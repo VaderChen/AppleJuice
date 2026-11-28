@@ -2204,6 +2204,16 @@ std::uint64_t WindowsServices::retain_wait_completion_process(std::uint64_t hand
     (void)handle;return 0;
 #endif
 }
+void WindowsServices::release_crt_pipe_child(std::uint64_t stream){
+    if(!processes_)return;
+    const auto found=processes_->crt_pipes.find(stream);
+    if(found==processes_->crt_pipes.end())return;
+    const auto child=found->second;
+    processes_->crt_pipes.erase(found);
+    (void)close_process(child);
+    runtime_.handle_flags.erase(child);
+}
+
 bool WindowsServices::close_process(std::uint64_t handle) {
 #if !defined(_WIN32)
     return processes_ && processes_->handles.erase(handle);
@@ -2295,6 +2305,7 @@ std::span<const WindowsServiceDescriptor> process_service_descriptors() {
         {"crt","_wexecv",2},{"crt","_wexecve",3},{"crt","_wexecvp",2},{"crt","_wexecvpe",3},
         {"crt","_cwait",3},{"crt","system",1},{"crt","_wsystem",1},
         {"crt","_popen",2},{"crt","_wpopen",2},{"crt","_pclose",1},
+        {"msvcrtd.dll","_popen",2,0,0,0,true},{"msvcrtd.dll","_wpopen",2,0,0,0,true},
         {"kernel32.dll", "DebugActiveProcess", 1},
         {"kernel32.dll", "DebugActiveProcessStop", 1},
         {"kernel32.dll", "WaitForDebugEvent", 2},
@@ -3277,7 +3288,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_process(GuestState &state, 
     if(service.symbol.starts_with("Pss")){
 #include "windows_pss_snapshot.inc"
     }
-    if(service.family=="crt"){
+    if(service.family=="crt" || service.family=="msvcrtd.dll"){
 #include "windows_crt_process.inc"
     }
     if (service.symbol == "DebugActiveProcess" || service.symbol == "DebugActiveProcessStop" ||

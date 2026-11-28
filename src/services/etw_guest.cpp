@@ -8,7 +8,7 @@ void put(Bytes& bytes,std::size_t at,unsigned n,std::uint64_t value){detail::put
 void pointer(Bytes& bytes,std::size_t at,unsigned unit,std::uint64_t value){if(unit==4 && value>UINT32_MAX)throw Fault{87};put(bytes,at,unit,value);}
 void copy(Bytes& bytes,std::size_t at,std::span<const std::uint8_t> source){detail::copy(bytes,at,source);}
 Guid provider(const Record& record){
-    if(record.kind==Kind::Modern || record.kind==Kind::Classic)return record.provider;
+    if(record.kind==Kind::Modern || is_classic(record.kind))return record.provider;
     // Logfile header 的 MOF class 為 EventTraceGuid；其他 kernel group 另依其 schema 映射。
     if(record.kind==Kind::System && !record.group && !record.descriptor.opcode)return {0x00,0xd9,0xfd,0x68,0x3e,0x4a,0xd1,0x11,0x84,0xf4,0x00,0x00,0xf8,0x04,0x64,0xe3};
     throw Fault{50};
@@ -39,18 +39,34 @@ void data(const GuestMemory& memory,Record& record,std::uint32_t count,std::uint
         else pending.data.insert(pending.data.end(),blocks[i].begin(),blocks[i].end());}
     try{(void)serialize_record(pending);}catch(const Error& error){throw Fault{error.failure==Failure::TooLarge?534U:87U};}record=std::move(pending);
 }
-Record classic(const GuestMemory& memory,std::uint64_t address,bool x86){
-    if(!address)throw Fault{87};memory.check(GuestAddress{address},48,Access::Read);
+static Record read_classic(const GuestMemory& memory,std::uint64_t address,bool x86,const InstanceInfo* child,const InstanceInfo* parent){
+    const unsigned header_size=child?56:48;
+    if(!address)throw Fault{87};memory.check(GuestAddress{address},header_size,Access::Read);
     const auto size=memory.load(GuestAddress{address},16);const auto flags=memory.load(GuestAddress{address+44},32);
-    if(size<48)throw Fault{87};if(!(flags&0x20000U) || (flags&~UINT64_C(0x1a0200)))throw Fault{186};
+    if(size<header_size)throw Fault{87};
+    // TraceEvent 回報 ERROR_INVALID_FLAG_NUMBER，TraceEventInstance 回報 ERROR_INVALID_FLAGS。
+    if(!(flags&0x20000U) || (flags&~UINT64_C(0x1a0200)))throw Fault{child?1004U:186U};
     memory.check(GuestAddress{address},static_cast<std::size_t>(size),Access::Read);
     Record result;result.kind=Kind::Classic;result.x86=x86;result.descriptor.opcode=static_cast<std::uint8_t>(memory.load(GuestAddress{address+4},8));
     result.descriptor.level=static_cast<std::uint8_t>(memory.load(GuestAddress{address+5},8));result.version=static_cast<std::uint16_t>(memory.load(GuestAddress{address+6},16));
     result.timestamp=memory.load(GuestAddress{address+16},64);
-    const auto guid=(flags&0x80000U)?memory.load(GuestAddress{address+24},64):address+24;if(!guid)throw Fault{87};memory.read(GuestAddress{guid},result.provider);
-    if(flags&0x100000U){if((size-48)%16 || (size-48)/16>16)throw Fault{87};data(memory,result,static_cast<std::uint32_t>((size-48)/16),address+48,false);}
-    else {result.data.resize(static_cast<std::size_t>(size-48));memory.read(GuestAddress{address+48},result.data);}
+    if(child){
+        result.kind=Kind::Instance;result.provider=child->event_class;
+        Bytes info(instance_info_size);put(info,0,4,child->id);put(info,4,4,parent->id);copy(info,8,parent->event_class);
+        result.extensions.push_back({instance_info_type,0,std::move(info)});
+    }else{
+        const auto guid=(flags&0x80000U)?memory.load(GuestAddress{address+24},64):address+24;
+        if(!guid)throw Fault{87};memory.read(GuestAddress{guid},result.provider);
+    }
+    if(flags&0x100000U){if((size-header_size)%16 || (size-header_size)/16>16)throw Fault{87};data(memory,result,static_cast<std::uint32_t>((size-header_size)/16),address+header_size,false);}
+    else {result.data.resize(static_cast<std::size_t>(size-header_size));memory.read(GuestAddress{address+header_size},result.data);}
     return result;
+}
+Record classic(const GuestMemory& memory,std::uint64_t address,bool x86){
+    return read_classic(memory,address,x86,nullptr,nullptr);
+}
+Record instance(const GuestMemory& memory,std::uint64_t address,bool x86,const InstanceInfo& child,const InstanceInfo& parent){
+    return read_classic(memory,address,x86,&child,&parent);
 }
 Bytes logfile_header(const Header& header,bool x86,std::uint64_t logger_name,std::uint64_t file_name){
     auto adjusted=header;adjusted.x86=x86;auto bytes=detail::header_record(adjusted).data;bytes.resize(x86?272:280);
@@ -64,7 +80,9 @@ std::size_t event_size(const Record& record,bool x86,bool modern){
 }
 Bytes event(const Record& record,bool x86,bool modern,std::uint64_t arena,std::uint64_t timestamp,std::uint64_t context){
     const auto shape=layout(x86);Bytes bytes(event_size(record,x86,modern));
-    if(!modern){legacy(bytes,record,timestamp);pointer(bytes,72,shape.unit,record.data.empty()?0:arena+shape.event_trace);
+    if(!modern){legacy(bytes,record,timestamp);
+        if(record.kind==Kind::Instance)copy(bytes,48,record.extensions.front().data);
+        pointer(bytes,72,shape.unit,record.data.empty()?0:arena+shape.event_trace);
         put(bytes,72+shape.unit,4,record.data.size());put(bytes,76+shape.unit,2,record.processor);put(bytes,78+shape.unit,2,record.logger);
         copy(bytes,shape.event_trace,record.data);return bytes;}
     put(bytes,0,2,80);put(bytes,2,2,0);

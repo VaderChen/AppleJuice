@@ -1,7 +1,9 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include "windows_locale_data.hpp"
+#include "ansi_codepage.hpp"
 #include "guest_counted_string.hpp"
+#include "shell_string_scan.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -13,6 +15,9 @@
 // 依碼位逐字處理但回傳原始位元組位移，不切斷多位元組字元；不分大小寫比較與 StrCmpI／StrStrI 共用 windows_nls_compare。
 namespace x64arm {
 namespace {
+unsigned scan_unit(void *context,ShellScanAddress address,unsigned unit){
+    return static_cast<unsigned>(static_cast<const GuestMemory*>(context)->load(GuestAddress{address},unit==2?16:8));
+}
 // 一個「字元」：W 版為一個碼元，A 版為一個 UTF-8 碼位（無效位元組視為單一位元組字元）。
 struct ShellCharacter {std::u16string text;std::size_t offset{},size{};};
 struct ShellText {
@@ -84,6 +89,7 @@ std::span<const WindowsServiceDescriptor> shlwapi_string_service_descriptors(){
         {"shlwapi.dll","StrFromTimeIntervalA",4,0,0,0xe},{"shlwapi.dll","StrFromTimeIntervalW",4,0,0,0xe},
         {"shlwapi.dll","StrIsIntlEqualA",4,0,0,0x9},{"shlwapi.dll","StrIsIntlEqualW",4,0,0,0x9},
         {"shlwapi.dll","IntlStrEqWorkerA",4,0,0,0x9},{"shlwapi.dll","IntlStrEqWorkerW",4,0,0,0x9},
+        {"internal-comctl-string","IntlStrEqWorkerA",4,0,0,0x9},{"internal-comctl-string","IntlStrEqWorkerW",4,0,0,0x9},
         {"shlwapi.dll","ChrCmpIA",2,0,0,0x3},{"shlwapi.dll","ChrCmpIW",2,0,0,0x3},
         {"shlwapi.dll","SHStrDupA",2},{"shlwapi.dll","SHStrDupW",2},
         {"shlwapi.dll","#364",3,0,0,0x4},{"shlwapi.dll","#365",3,0,0,0x4},
@@ -118,9 +124,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_shlwapi_string(GuestState& 
         std::vector<std::uint8_t> data(bytes.begin(),bytes.begin()+static_cast<std::ptrdiff_t>(count));data.push_back(0);memory.write(GuestAddress{address},data);return count;
     };
     const auto write=[&](std::uint64_t address,const std::u16string& value,std::size_t capacity){return write_as(address,value,capacity,wide);};
-    // CoTaskMemAlloc 配置的 NUL 結尾複本（as_wide：UTF-16，否則 UTF-8）；失敗回 0。
+    // CoTaskMemAlloc 配置的 NUL 結尾複本（as_wide 選用 UTF-16，其餘依程序 ACP）；失敗回 0。
     const auto task_copy=[&](const std::u16string& value,bool as_wide)->std::uint64_t{
-        std::vector<std::uint8_t> data;if(as_wide){data=utf16_payload(value);data.push_back(0);data.push_back(0);}else {const auto bytes=utf16_to_utf8_lossy(value);data.assign(bytes.begin(),bytes.end());data.push_back(0);}
+        std::vector<std::uint8_t> data;if(as_wide){data=utf16_payload(value);data.push_back(0);data.push_back(0);}else {const auto bytes=utf16_to_ansi(value);data.assign(bytes.begin(),bytes.end());data.push_back(0);}
         auto block=nested_service(state,memory,"ole32.dll","CoTaskMemAlloc",{data.size()});if(x86_)block&=UINT32_MAX;if(block)memory.write(GuestAddress{block},data);return block;};
     const unsigned pointer_bits=x86_?32U:64U;
     try{
@@ -140,6 +146,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_shlwapi_string(GuestState& 
             // StrChr(str, ch)／StrChrNW(str, ch, cchMax)／StrRChr(start, end 可為 NULL, ch)。
             if(!arg(0))return done(0);
             const bool reverse=name.starts_with("StrRChr"),fold=name.find('I')!=name.npos && name!="StrChrNW";
+            ShellScanAddress found;
+            if(name!="StrChrNW" && shell_scan_char(&memory,scan_unit,arg(0),reverse?arg(1):0,
+                    static_cast<std::uint16_t>(arg(reverse?2:1)),unit,reverse,fold,&found))return done(found);
             const auto value=shell_character(arg(reverse?2:1),wide);
             auto source=text(arg(0),name=="StrChrNW"?u32(2):SIZE_MAX);
             std::size_t count=source.characters.size();
@@ -159,6 +168,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_shlwapi_string(GuestState& 
             // StrCSpn：第一個屬於集合的字元前的長度；StrSpn：開頭全屬於集合的長度；StrPBrk：第一個屬於集合的字元位址。長度以字元（A 版為位元組）計。
             if(!arg(0) || !arg(1))return done(0);
             const bool fold=name.ends_with("IA") || name.ends_with("IW"),span=name.starts_with("StrSpn"),pbrk=name.starts_with("StrPBrk");
+            ShellScanAddress count;
+            if(!span && !pbrk && shell_scan_cspn(&memory,scan_unit,arg(0),arg(1),unit,fold,&count))return done(count);
             const auto source=text(arg(0)),set=text(arg(1));
             const auto member=[&](const ShellCharacter& c){return std::any_of(set.characters.begin(),set.characters.end(),[&](const auto& s){return shell_equal(c.text,s.text,fold);});};
             for(const auto& c:source.characters)if(member(c)!=span){if(pbrk)return done(arg(0)+c.offset);return done(c.offset/unit);}
@@ -235,17 +246,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_shlwapi_string(GuestState& 
             // StrToInt：可選負號與十進位數字；StrToIntEx／StrToInt64Ex 另略過前導空白、接受 +，STIF_SUPPORT_HEX（1）時接受 0x 前綴。
             const bool extended=name.find("Ex")!=name.npos,large=name.starts_with("StrToInt64");
             if(!arg(0) || (extended && !arg(2)))return done(0);
+            if(!extended)return done(shell_decimal(&memory,scan_unit,arg(0),unit));
             const auto source=text(arg(0)).joined();std::size_t at=0;
-            if(extended)while(at<source.size() && (source[at]==u' ' || source[at]==u'\t'))++at;
-            bool negative=false;if(at<source.size() && (source[at]==u'-' || (extended && source[at]==u'+'))){negative=source[at]==u'-';++at;}
+            while(at<source.size() && (source[at]==u' ' || source[at]==u'\t'))++at;
+            bool negative=false;if(at<source.size() && (source[at]==u'-' || source[at]==u'+')){negative=source[at]==u'-';++at;}
             unsigned base=10;
-            if(extended && (u32(1)&1U) && at+1<source.size() && source[at]==u'0' && (source[at+1]==u'x' || source[at+1]==u'X')){base=16;at+=2;}
+            if((u32(1)&1U) && at+1<source.size() && source[at]==u'0' && (source[at+1]==u'x' || source[at+1]==u'X')){base=16;at+=2;}
             std::uint64_t value=0;bool any=false;
             for(;at<source.size();++at){const auto c=source[at];unsigned digit=99;
                 if(c>=u'0' && c<=u'9')digit=c-u'0';else if(base==16 && c>=u'a' && c<=u'f')digit=c-u'a'+10;else if(base==16 && c>=u'A' && c<=u'F')digit=c-u'A'+10;
                 if(digit>=base)break;value=value*base+digit;any=true;}
             const auto result=negative?0-value:value;
-            if(!extended)return done(static_cast<std::uint32_t>(result));
             memory.store(GuestAddress{arg(2)},large?64:32,result);return done(any?1U:0U);
         }
         if(name.starts_with("StrFormatByteSize") || name.starts_with("StrFormatKBSize")){
@@ -281,12 +292,28 @@ std::optional<std::uint32_t> WindowsServices::invoke_shlwapi_string(GuestState& 
             return done(write(arg(0),value,capacity));
         }
         if(name.starts_with("StrIsIntlEqual") || name.starts_with("IntlStrEqWorker")){
-            // (CaseSensitive, s1, s2, nChar)：前 nChar 個字元（-1 為整段）依語系比較是否相等。
-            if(!arg(1) || !arg(2))return done(0);
-            const auto limit=static_cast<std::int32_t>(u32(3));const auto count=limit<0?SIZE_MAX:static_cast<std::size_t>(limit);
-            const auto left=text(arg(1),count).joined(),right=text(arg(2),count).joined();
-            const auto compared=windows_nls_compare(left,right,0x409,(arg(0)&0xffU)?0U:1U);
-            return done(compared && *compared==0?1U:0U);
+            const auto left=arg(1),right=arg(2);
+            if(!left || !right){last_error_=87;return done(0);}
+            const auto length=u32(3);
+            if(!length)return done(1);
+            const bool counted=service.family=="internal-comctl-string";
+            const auto units=[&](std::uint64_t base){
+                // 通用控制項的序號比較明列長度。Shell 具名入口遇到 NUL 時縮短各自的輸入。
+                if(counted || static_cast<std::int32_t>(length)<0)return length;
+                std::uint32_t i=0;
+                while(i<length-1 && memory.load(GuestAddress{base+std::uint64_t{i}*unit},wide?16:8))++i;
+                return i+1;
+            };
+            const auto left_count=units(left),right_count=units(right);
+            const auto flags=u32(0)?0U:1U;
+            const auto compare=[&](std::uint64_t locale){
+                return nested_service(state,memory,"kernel32.dll",wide?"CompareStringW":"CompareStringA",
+                                      {locale,flags,left,left_count,right,right_count});
+            };
+            const auto locale=nested_service(state,memory,"kernel32.dll","GetThreadLocale",{});
+            auto result=compare(locale);
+            if(!result && counted && locale!=0x800)result=compare(0x800);
+            return done(result==2);
         }
         if(name.starts_with("SHStrDup")){
             // (source, LPWSTR* out)：輸出一律為 UTF-16；A 版依 ACP（UTF-8）轉換。
@@ -316,10 +343,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_shlwapi_string(GuestState& 
             std::u16string value;
             if(type==0){const auto pointer=memory.load(GuestAddress{arg(0)+field},static_cast<std::uint8_t>(pointer_bits));
                 if(pointer){value=shell_text(memory,pointer,true).joined();(void)nested_service(state,memory,"ole32.dll","CoTaskMemFree",{pointer});memory.store(GuestAddress{arg(0)+field},static_cast<std::uint8_t>(pointer_bits),0);}}
-            else if(type==1){if(!arg(1))return done(0x80004005U);value=shell_text(memory,arg(1)+memory.load(GuestAddress{arg(0)+field},32),false).joined();}
-            else if(type==2){std::string bytes;for(unsigned i=0;i<260;++i){const auto c=static_cast<char>(memory.load(GuestAddress{arg(0)+field+i},8));if(!c)break;bytes.push_back(c);}value=utf8_to_utf16_lossy(bytes);}
+            else if(type==1){if(!arg(1))return done(0x80004005U);value=ansi_to_utf16_lossy(read_ansi(memory,arg(1)+memory.load(GuestAddress{arg(0)+field},32)));}
+            else if(type==2){std::string bytes;for(unsigned i=0;i<260;++i){const auto c=static_cast<char>(memory.load(GuestAddress{arg(0)+field+i},8));if(!c)break;bytes.push_back(c);}value=ansi_to_utf16_lossy(bytes);}
             else return done(0x80070057U);
-            if(name.starts_with("StrRetToBuf")){if(!arg(2) || !u32(3))return done(0x80070057U);write(arg(2),value,u32(3));return done(0);}
+            if(name=="StrRetToBufA"){
+                if(!arg(2) || !u32(3))return done(0x80070057U);
+                const auto bytes=utf16_to_ansi(value);const auto n=ansi_prefix_length(bytes,u32(3)-1);
+                if(n)memory.write(GuestAddress{arg(2)},std::span(reinterpret_cast<const std::uint8_t*>(bytes.data()),n));
+                memory.store(GuestAddress{arg(2)+n},8,0);return done(0);
+            }
+            if(name=="StrRetToBufW"){if(!arg(2) || !u32(3))return done(0x80070057U);write(arg(2),value,u32(3));return done(0);}
             if(!arg(2))return done(0x80070057U);
             if(name=="StrRetToBSTR"){
                 GuestScratch temporary(*this,memory,state);const auto source=temporary.text(value);if(!source)return done(0x8007000eU);

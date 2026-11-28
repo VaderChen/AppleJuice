@@ -44,6 +44,8 @@ constexpr ProxyEntry entries[]{
     {"avifil32.dll","AVIStreamInfoA",4,3,avi_bad_handle,AviConversion::stream_info},
     {"avifil32.dll","AVIFileCreateStream",5,3,avi_bad_handle,AviConversion::create_stream},
     {"avifil32.dll","AVIFileCreateStreamA",5,3,avi_bad_handle,AviConversion::create_stream},
+    {"windowscodecs.dll","IEnumString_Next_WIC_Proxy",3,4},
+    {"windowscodecs.dll","IEnumString_Reset_WIC_Proxy",5,1},
     {"windowscodecs.dll","IPropertyBag2_Write_Proxy",4,4},
     {"windowscodecs.dll","IWICBitmapClipper_Initialize_Proxy",8,3},
     {"windowscodecs.dll","IWICBitmapCodecInfo_DoesSupportAnimation_Proxy",18,2},

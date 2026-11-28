@@ -1,5 +1,6 @@
 #include "ansi_codepage.hpp"
 #include "x64arm/windows_services.hpp"
+#include "x64arm/windows_paths.hpp"
 #include "service_callback_task.hpp"
 #include "x64arm/windows_window_state.hpp"
 #include "x64arm/windows_icon.hpp"
@@ -7,6 +8,7 @@
 #include "x64arm/windows_guid.hpp"
 #include "x64arm/windows_system_paths.hpp"
 #include "automation_value.hpp"
+#include "x64arm/crypto.hpp"
 #include "image_file_metadata.hpp"
 #include <algorithm>
 #include <bit>
@@ -62,20 +64,7 @@ namespace {
 constexpr std::uint32_t invalid_argument=0x80070057U,not_implemented=0x80004001U;
 constexpr std::uint32_t browse_selection_changed=0x10005;
 std::uint32_t hresult(std::uint32_t error){return error?0x80070000U|(error&0xffffU):0;}
-std::u16string normalized(std::u16string path){
-    std::replace(path.begin(),path.end(),u'/',u'\\');
-    if(path.size()<3 || path[1]!=u':' || path[2]!=u'\\')return {};
-    if(path[0]>=u'a' && path[0]<=u'z')path[0]-=32;
-    if(path[0]<u'A' || path[0]>u'Z')return {};
-    std::u16string result=path.substr(0,3);
-    for(std::size_t at=3;at<path.size();){
-        auto end=path.find(u'\\',at);if(end==path.npos)end=path.size();const auto part=path.substr(at,end-at);
-        if(part==u".."){const auto slash=result.find_last_of(u'\\');if(result.size()>3)result.resize(slash<3?3:slash);}
-        else if(!part.empty() && part!=u"."){if(part.find_first_of(u"\"<>|:*?")!=part.npos)return {};if(result.size()>3)result+=u'\\';result+=part;}
-        at=end+1;
-    }
-    return result;
-}
+std::u16string normalized(std::u16string path){return windows_canonical_drive_path(std::move(path));}
 std::u16string parent_path(const std::u16string& path){const auto pos=path.find_last_of(u'\\');return pos<3?path.substr(0,3):path.substr(0,pos);}
 std::u16string leaf_name(const std::u16string& path){return path.size()<=3?path:path.substr(path.find_last_of(u'\\')+1);}
 bool within(std::u16string path,std::u16string root){
@@ -505,16 +494,45 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell(GuestState& state,Gue
                 if(allocated)memory.store(GuestAddress{arg(1)},bits,0);
                 if(!arg(0))return finish(pointer_error);
                 memory.check(GuestAddress{arg(0)},size,Access::Read);
-                const auto type=static_cast<std::uint16_t>(memory.load(GuestAddress{arg(0)},16));std::u16string text;
-                if(type&0x1000U){
-                    const auto element=static_cast<std::uint16_t>(type&~0x1000U);auto stride=scalar_size(element);
-                    if(element==8 || element==30 || element==31)stride=unit;
-                    if(!stride || stride==99 || element==14 || element==64)return finish(automation::mismatch);
-                    const auto count=memory.load(GuestAddress{arg(0)+8},32),pointer=memory.load(GuestAddress{arg(0)+8+unit},bits);
-                    if(count>1048576 || (count && !pointer))return finish(invalid_argument);
-                    memory.check(GuestAddress{pointer},count*stride,Access::Read);
-                    for(std::uint64_t i=0;i<count;++i){if(i)text+=u"; ";text+=string_value(read_payload(element,pointer+i*stride));if(text.size()>16*1024*1024)return finish(0x8007000eU);}
-                }else text=string_value(read_variant(arg(0)));
+                std::u16string text;
+                const auto append_scalar=[&](const GuiStoredVariant& v){
+                    if(v.type==64)text+=canonical_time(little(v.scalar,8));
+                    else text+=string_value(v);
+                };
+                const auto append_value=[&](auto&& self,std::uint64_t address,unsigned depth)->std::uint32_t{
+                    if(depth>32)return type_mismatch;
+                    const auto type=static_cast<std::uint16_t>(memory.load(GuestAddress{address},16));
+                    if(type==65 || type==66 || type==68 || type==13){
+                        // Windows 對 BLOB 與介面只保證不透明文字。以內容或客體參照建立識別值，保留串流位置與參照計數。
+                        const std::uint8_t tag=static_cast<std::uint8_t>(type);
+                        CryptoHash hash("SHA256",false,{});hash.update(std::span{&tag,1});
+                        if(type==65)hash.update(read_variant(address).payload);
+                        else{
+                            std::array<std::uint8_t,8> reference{};
+                            memory.read(GuestAddress{address+8},std::span{reference}.first(unit));
+                            hash.update(reference);
+                        }
+                        text+=utf8_to_utf16(crypto_base64_encode(hash.digest()));
+                    }else if(type&0x1000U){
+                        const auto element=static_cast<std::uint16_t>(type&0xfffU);
+                        const auto stride=type==0x100cU?size:vector_stride(type);
+                        if(!stride)return type_mismatch;
+                        const auto count=memory.load(GuestAddress{address+8},32),data=memory.load(GuestAddress{address+8+unit},bits);
+                        if(count>1048576 || (count && !data))return invalid_argument;
+                        if(count)memory.check(GuestAddress{data},count*stride,Access::Read);
+                        for(std::uint64_t i=0;i<count;++i){
+                            if(i)text+=u"; ";
+                            const auto item=data+i*stride;
+                            if(element==12){if(const auto error=self(self,item,depth+1))return error;}
+                            else if(element==72){
+                                WindowsGuid guid{};memory.read(GuestAddress{item},guid);text+=windows_guid_text(guid);
+                            }else append_scalar(read_payload(element,item));
+                            if(text.size()>16*1024*1024)return 0x8007000eU;
+                        }
+                    }else append_scalar(read_variant(address));
+                    return 0;
+                };
+                if(const auto error=append_value(append_value,arg(0),0))return finish(error);
                 const auto bytes=utf16_bytes(text);
                 if(allocated){const auto pointer=allocate_heap(memory,bytes.size());if(!pointer)return finish(0x8007000eU);memory.write(GuestAddress{pointer},bytes);gui_.task_allocations.insert(pointer);memory.store(GuestAddress{arg(1)},bits,pointer);}
                 else {const auto capacity=static_cast<std::uint32_t>(arg(2));if(capacity<bytes.size()/2){if(capacity)memory.store(GuestAddress{arg(1)},16,0);return finish(0x8007007aU);}memory.write(GuestAddress{arg(1)},bytes);}

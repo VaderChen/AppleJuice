@@ -62,6 +62,24 @@ unsigned unicode_mask(char16_t value){
     return mask;
 }
 }
+int crt_compare_folded(const GuestMemory& memory,std::uint64_t left,std::uint64_t right,std::uint64_t count,
+                       bool wide,bool stop_at_nul,const CrtLocaleCategory* ctype){
+    const bool named=ctype && ctype->codepage;
+    const auto* lower=named && !wide?&windows_crt_character_table(*ctype).lower:nullptr;
+    const auto fold=[&](char16_t c)->int{
+        if(!named)return c>=u'A' && c<=u'Z'?c+32:c;
+        return lower?(*lower)[c]:windows_crt_map_character(c,*ctype,false);
+    };
+    const std::uint8_t width=wide?16:8;
+    const unsigned unit=wide?2:1;
+    for(;count;--count,left+=unit,right+=unit){
+        const auto a=static_cast<char16_t>(memory.load(GuestAddress{left},width));
+        const auto b=static_cast<char16_t>(memory.load(GuestAddress{right},width));
+        if(a!=b){const int difference=fold(a)-fold(b);if(difference)return difference;}
+        if(stop_at_nul && !a)break;
+    }
+    return 0;
+}
 unsigned windows_crt_unicode_mask(char16_t value){return unicode_mask(value);}
 std::span<const WindowsServiceDescriptor> crt_character_service_descriptors(){
     static constexpr auto descriptors=[] {
@@ -127,10 +145,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_character(GuestState& s
         if(c=='_'){retained=true;return returned(1);}
     }
     std::uint64_t locale=operation->explicit_locale?arg(operation->kind==Kind::Mask?2U:1U):0;
-    if(!locale){
-        const auto thread=runtime_.crt_thread_locales.find(threads_.current);
-        locale=thread==runtime_.crt_thread_locales.end()?runtime_.crt_current_locale:thread->second;
-    }
+    if(!locale)locale=selected_crt_locale(threads_.current).address;
     // 尚未建立 locale 物件時就是 CRT 初始 C locale；查詢不為單一字元配置客體堆積。
     static const CrtLocaleCategory initial_locale{};const auto* category=&initial_locale;
     if(locale){

@@ -54,6 +54,9 @@ std::span<const WindowsServiceDescriptor> crypto_service_descriptors() {
         {"advapi32.dll","CryptSetProvParam",4},
         {"advapi32.dll","CryptSignHashA",6},{"advapi32.dll","CryptSignHashW",6},
         {"advapi32.dll","CryptVerifySignatureA",6},{"advapi32.dll","CryptVerifySignatureW",6},
+        {"bcrypt.dll","BCryptEnumProviders",4},{"cng.sys","BCryptEnumProviders",4},
+        {"bcrypt.dll","BCryptEnumRegisteredProviders",2},{"bcrypt.dll","BCryptEnumContextFunctionProviders",6},
+        {"bcrypt.dll","BCryptEnumContexts",3},{"cng.sys","BCryptOpenAlgorithmProvider",4},
         {"bcrypt.dll","BCryptGenRandom",4},
         {"bcrypt.dll","BCryptOpenAlgorithmProvider",4},{"bcrypt.dll","BCryptCloseAlgorithmProvider",2},
         {"bcrypt.dll","BCryptGetProperty",6},{"bcrypt.dll","BCryptCreateHash",7},
@@ -182,7 +185,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_crypto(GuestState& state,Gu
         arg.return_to(state,result);return std::nullopt;
     }
     if(service.family=="imagehlp.dll")status=image_certificate_call(memory,arg,symbol);
-    else if(symbol.find("ContextFunction")!=std::string_view::npos || symbol=="BCryptRegisterProvider" || symbol=="BCryptUnregisterProvider")status=cng_configuration_call(state,memory,arg,symbol);
+    else if(symbol.find("ContextFunction")!=std::string_view::npos || symbol=="BCryptRegisterProvider" || symbol=="BCryptUnregisterProvider" ||
+            symbol=="BCryptEnumProviders" || symbol=="BCryptEnumRegisteredProviders" || symbol=="BCryptEnumContexts")
+        status=cng_configuration_call(state,memory,arg,service);
     else if(symbol.starts_with("CryptBinaryToString") || symbol.starts_with("CryptStringToBinary")){
         const bool encoding=symbol.starts_with("CryptBinaryToString"),unicode=symbol.ends_with("W");
         try {
@@ -272,8 +277,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_crypto(GuestState& state,Gu
         else if (!(u32(3)&2) && !rng) status=invalid_handle;
         else if (!fill_random(memory,arg(1),u32(2))) status=0xc0000017;
     } else if (symbol=="BCryptOpenAlgorithmProvider") {
-        const auto name=wide(1);const auto flags_value=u32(3);
-        if (!arg(0) || flags_value&~0x28U) status=invalid_parameter;
+        const auto name=arg(1)?wide(1):std::string{};const auto flags_value=u32(3);
+        const bool kernel=service.family=="cng.sys";
+        if (!arg(0) || !arg(1) || flags_value&~(kernel?0x29U:0x28U)) status=invalid_parameter;
+        // 目前客體驅動分派在 PASSIVE_LEVEL 執行，宿主提供者沒有非分頁集區。
+        else if (kernel && (flags_value&1U)) status=not_supported;
         else if (flags_value && !hash_info(name)) status=invalid_parameter;
         else if ((arg(2) && wide(2)!="Microsoft Primitive Provider") || (!hash_info(name) && name!="RNG" && name!="AES" && !cng::supported(name) && name!="DH" && !crypto_kdf::supported(name))) status=0xc0000225U;
         else if (!cng_function_enabled(utf8_to_utf16(name))) status=0xc0000225U; // Default 內容已移除此演算法

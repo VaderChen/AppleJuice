@@ -104,18 +104,34 @@ std::optional<std::uint32_t> WindowsServices::resume_com_marshal(GuestState& sta
             if(op.step==2){if(!failed(returned) && memory.load(GuestAddress{op.scratch+64},32)==32){op.token=0;return finish(0);}op.error=failed(returned)?static_cast<std::uint32_t>(returned):write_fault;const auto packet=bridge.packets.release(op.token);op.token=0;if(packet && !com_marshal::weak_flags(packet->flags)){op.held=false;return release(packet->object,3);}return finish(op.error);}return finish(op.error);
         }
         if(op.kind==Kind::Unmarshal || op.kind==Kind::ReleaseData){
+            // 同一 MTA 的原生介面可在呼叫端取得與釋放引用；代理仍沿用其公寓索引。
+            const auto shared_mta=[&](std::uint64_t owner){
+                const auto origin=com_apartment(owner),caller=com_apartment(threads_.current);
+                return origin && caller && *origin==0 && *caller==0;
+            };
+            const auto reference_thread=[&](const com_marshal::Packet& packet){
+                if(packet.owner!=threads_.current && shared_mta(packet.owner) && !runtime_.com_proxies.objects.get(packet.object))
+                    return threads_.current;
+                return packet.owner;
+            };
             if(op.step==0){memory.store(GuestAddress{op.scratch+64},32,0);return callback({method(memory,op.stream,3),{op.stream,op.scratch,32,op.scratch+64}},1);}
             if(op.step==1){
                 if(failed(returned))return finish(returned);if(memory.load(GuestAddress{op.scratch+64},32)!=32)return finish(read_fault);std::array<std::uint8_t,32> data{};memory.read(GuestAddress{op.scratch},data);
                 if(com_marshal::remote_prefix(data)){op.remote=true;op.step=10;return resume_com_marshal_remote(state,memory,id,returned);}
                 const auto wire=com_marshal::decode(data);if(!wire || wire->pid!=process_id())return finish(disconnected);const auto* packet=bridge.packets.find(wire->token);if(!packet || packet->flags!=wire->flags || packet->object!=wire->object)return finish(disconnected);
                 if(op.kind==Kind::Unmarshal && packet->iid!=op.iid)return finish(no_interface);op.reference=packet->object;op.flags=packet->flags;op.owner=packet->owner;
-                if(op.kind==Kind::ReleaseData){const auto removed=bridge.packets.release(wire->token);if(!com_marshal::weak_flags(removed->flags)){if(!removed->standard)return release(removed->object,3);return callback({resolve("internal-com-proxy","ReleaseAt").value,{removed->owner,removed->object}},3);}return finish(0);}
-                if(packet->standard){const auto kind=com_proxy::kind_for(packet->iid);if(!kind)return finish(no_interface);op.token=wire->token;memory.store(GuestAddress{op.scratch+68},32,0);const auto source=com_apartment(packet->owner),destination=com_apartment(threads_.current);const auto recipient=source && destination && !*source && !*destination?packet->owner:threads_.current;return callback({resolve("internal-com-proxy","Marshal").value,{packet->object,packet->owner,recipient,static_cast<std::uint64_t>(*kind),op.scratch+68}},4);}
+                if(op.kind==Kind::ReleaseData){const auto removed=bridge.packets.release(wire->token);if(!com_marshal::weak_flags(removed->flags)){if(!removed->standard)return release(removed->object,3);return callback({resolve("internal-com-proxy","ReleaseAt").value,{reference_thread(*removed),removed->object}},3);}return finish(0);}
+                if(packet->standard){
+                    const auto kind=com_proxy::kind_for(packet->iid);if(!kind)return finish(no_interface);
+                    op.token=wire->token;memory.store(GuestAddress{op.scratch+68},32,0);
+                    const auto receiver=reference_thread(*packet);
+                    const auto recipient=shared_mta(packet->owner)?receiver:threads_.current;
+                    return callback({resolve("internal-com-proxy","Marshal").value,{packet->object,receiver,recipient,static_cast<std::uint64_t>(*kind),op.scratch+68}},4);
+                }
                 (void)bridge.packets.consume(wire->token);if(com_marshal::mode_flags(op.flags)==0){op.held=true;memory.store(GuestAddress{op.output},bits,op.reference);return finish(0);}return callback({method(memory,op.reference,1),{op.reference}},2);
             }
             if(op.step==2){op.held=true;memory.store(GuestAddress{op.output},bits,op.reference);return finish(0);}
-            if(op.step==4){const auto error=memory.load(GuestAddress{op.scratch+68},32);if(error || !returned){op.token=0;return finish(error?error:disconnected);}op.interface=returned;op.interface_owned=true;const auto packet=bridge.packets.consume(op.token);op.token=0;if(!packet){op.error=disconnected;op.interface_owned=false;return release(op.interface,99);}if(com_marshal::mode_flags(packet->flags)==0){return callback({resolve("internal-com-proxy","ReleaseAt").value,{packet->owner,packet->object}},5);}memory.store(GuestAddress{op.output},bits,op.interface);op.interface_owned=false;return finish(0);}
+            if(op.step==4){const auto error=memory.load(GuestAddress{op.scratch+68},32);if(error || !returned){op.token=0;return finish(error?error:disconnected);}op.interface=returned;op.interface_owned=true;const auto packet=bridge.packets.consume(op.token);op.token=0;if(!packet){op.error=disconnected;op.interface_owned=false;return release(op.interface,99);}if(com_marshal::mode_flags(packet->flags)==0){return callback({resolve("internal-com-proxy","ReleaseAt").value,{reference_thread(*packet),packet->object}},5);}memory.store(GuestAddress{op.output},bits,op.interface);op.interface_owned=false;return finish(0);}
             if(op.step==5){memory.store(GuestAddress{op.output},bits,op.interface);op.interface_owned=false;return finish(0);}return finish(0);
         }
         return finish(invalid);

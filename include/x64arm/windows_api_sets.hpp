@@ -10,6 +10,12 @@ namespace x64arm {
 // 其他未列出的合約不冒用任何 DLL。Loader 模組辨識、函式解析、版本資源與 IsApiSetImplemented 共用本表。
 struct WindowsApiSetFamily {std::string_view family,host;};
 inline constexpr WindowsApiSetFamily windows_api_set_families[]{
+    // UCRT 合約共用宿主模組，靜態匯入、動態載入與版本 ABI 都經同一份匯出表。
+    {"api-ms-win-crt-conio","ucrtbase.dll"},{"api-ms-win-crt-convert","ucrtbase.dll"},{"api-ms-win-crt-environment","ucrtbase.dll"},
+    {"api-ms-win-crt-filesystem","ucrtbase.dll"},{"api-ms-win-crt-heap","ucrtbase.dll"},{"api-ms-win-crt-locale","ucrtbase.dll"},
+    {"api-ms-win-crt-math","ucrtbase.dll"},{"api-ms-win-crt-multibyte","ucrtbase.dll"},{"api-ms-win-crt-private","ucrtbase.dll"},
+    {"api-ms-win-crt-process","ucrtbase.dll"},{"api-ms-win-crt-runtime","ucrtbase.dll"},{"api-ms-win-crt-stdio","ucrtbase.dll"},
+    {"api-ms-win-crt-string","ucrtbase.dll"},{"api-ms-win-crt-time","ucrtbase.dll"},{"api-ms-win-crt-utility","ucrtbase.dll"},
     // kernelbase 拆解：登錄、版本資源、COM、路徑、URL／字串雜項各歸原家族。
     {"api-ms-win-core-registry","advapi32.dll"},{"api-ms-win-core-localregistry","advapi32.dll"},
     {"api-ms-win-core-version","version.dll"},
@@ -83,7 +89,9 @@ static_assert(windows_api_set_host("api-ms-win-mm-time-l1-1-0.dll")=="winmm.dll"
 static_assert(windows_api_set_host("api-ms-win-gaming-tcui-l1-1-4.dll")=="gamingtcui.dll");
 static_assert(windows_api_set_host("ext-ms-win-ntuser-powermanagement-l1-1-0.dll")=="user32.dll");
 static_assert(windows_api_set_host("ext-ms-win-wer-reporting-l1-1-0.dll")=="wer.dll");
-static_assert(windows_api_set_host("api-ms-win-crt-runtime-l1-1-0.dll")=="api-ms-win-crt-runtime-l1-1-0.dll");
+static_assert(windows_api_set_host("api-ms-win-crt-runtime-l1-1-0.dll")=="ucrtbase.dll");
+static_assert(windows_api_set_host("api-ms-win-crt-private-l1-1-0.dll")=="ucrtbase.dll");
+static_assert(windows_api_set_host("api-ms-win-crt-unknown-l1-1-0.dll")=="api-ms-win-crt-unknown-l1-1-0.dll");
 static_assert(windows_api_set_host("ext-ms-win-dxcore-l1-1-0.dll")=="ext-ms-win-dxcore-l1-1-0.dll");
 static_assert(windows_api_set_host("vcruntime140_app.dll")=="vcruntime140.dll" && windows_api_set_host("msvcp140_app.dll")=="msvcp140.dll");
 }

@@ -92,6 +92,24 @@ inline bool windows_null_device(std::u16string_view path){
     const auto device=windows_dos_device(path);
     return device && nul(path.substr((device>>16)/2,(device&65535)/2));
 }
+// 磁碟代號絕對路徑的正規形式（shell 的項目與變更通知共用）：斜線轉反斜線、磁碟代號轉大寫、折疊 "."／".."（不越過根目錄）、
+// 去掉空元件與尾端分隔符；不是 X:\ 開頭或元件含 "<>|:*? 時回傳空字串。
+inline std::u16string windows_canonical_drive_path(std::u16string path){
+    std::replace(path.begin(),path.end(),u'/',u'\\');
+    if(path.size()<3 || path[1]!=u':' || path[2]!=u'\\')return {};
+    if(path[0]>=u'a' && path[0]<=u'z')path[0]-=32;
+    if(path[0]<u'A' || path[0]>u'Z')return {};
+    std::u16string result=path.substr(0,3);
+    for(std::size_t at=3;at<path.size();){
+        auto end=path.find(u'\\',at);if(end==path.npos)end=path.size();const auto part=path.substr(at,end-at);at=end+1;
+        if(part==u".."){if(result.size()>3){const auto slash=result.find_last_of(u'\\');result.resize(slash<3?3:slash);}}
+        else if(!part.empty() && part!=u"."){
+            if(part.find_first_of(u"\"<>|:*?")!=part.npos)return {};
+            if(result.size()>3)result+=u'\\';result+=part;
+        }
+    }
+    return result;
+}
 // 共用元件折疊；純字串 Win32／NT 轉換與掛載層的尾字元政策分開。
 inline std::u16string windows_collapse_path(std::u16string path,std::size_t root,bool trim_suffix,bool keep_separator){
     std::replace(path.begin(),path.end(),u'/',u'\\');

@@ -159,6 +159,39 @@
             }catch(...){if(adj_buffer)release(adj_buffer->root);if(materials)release(materials->root);if(effects)release(effects->root);if(skin)release(skin->root);release(mesh->root);throw;}
         }else if(symbol=="D3DXCreateBuffer"){
             output(1);require(u(0)!=0);store_pointer(arg(1),blob(std::vector<std::uint8_t>(u(0)))->root);
+        }else if(symbol=="D3DXGenerateOutputDecl"){
+            require(arg(0) && arg(1));
+            // 細分後的網格以單一交錯頂點流保存計算結果；先完成驗證以支援原地產生。
+            std::vector<std::uint8_t> layout;
+            unsigned offset=0;
+            for(unsigned index=0;;++index){
+                auto entry=read(arg(1)+index*8,8);
+                const unsigned stream=entry[0]|(unsigned(entry[1])<<8);
+                auto type=entry[4];
+                if(stream==255 && type==17){
+                    layout.insert(layout.end(),{255,0,0,0,17,0,0,0});
+                    break;
+                }
+                require(index<64 && stream<16 && entry[6]<=13 && entry[7]<16);
+                switch(entry[5]){
+                case 0: require(type<17);break;
+                case 1: case 2: case 3: // U、V 切線與叉積皆產生 FLOAT3。
+                    require(type==2 || type==3 || type==4 || type==5 || type==7);
+                    type=2;break;
+                case 4: case 6: // 參數座標或預取的位移值沒有來源元素。
+                    require(type==17 && !stream && !entry[2] && !entry[3]);
+                    if(entry[5]==6)require(entry[6]==13);
+                    type=entry[5]==4?1:0;break;
+                case 5: // 從位移圖取樣，使用輸入的前兩個分量。
+                    require(type>=1 && type<=3);
+                    type=0;break;
+                default: throw Failure{invalid};
+                }
+                layout.insert(layout.end(),{0,0,static_cast<std::uint8_t>(offset),
+                    static_cast<std::uint8_t>(offset>>8),type,0,entry[6],entry[7]});
+                offset+=element_bytes(type);
+            }
+            memory.write(GuestAddress{arg(0)},layout);
         }else if(symbol=="D3DXGetDeclVertexSize"){
             require(arg(0));result=0;for(unsigned i=0;i<65;++i){const auto e=read(arg(0)+i*8,8);const unsigned stream=unsigned(e[0])|(unsigned(e[1])<<8);if(stream==255 && e[4]==17)break;require(i<64 && e[4]<17);if(stream==u(1))result=std::max(result,std::uint64_t(unsigned(e[2])|(unsigned(e[3])<<8))+element_bytes(e[4]));}
         }else if(symbol=="D3DXIntersect" || symbol=="D3DXIntersectSubset"){

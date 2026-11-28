@@ -1,3 +1,4 @@
+#include "pixel_ops.hpp"
 #include "x64arm/windows_icon.hpp"
 #include "x64arm/result.hpp"
 #include "x64arm/windows_dib.hpp"
@@ -16,25 +17,40 @@ std::uint32_t integer(std::span<const std::uint8_t> bytes,std::size_t at,unsigne
 void put(std::vector<std::uint8_t>& bytes,std::size_t at,unsigned size,std::uint32_t value){
     for(unsigned i=0;i<size;++i)bytes.at(at+i)=static_cast<std::uint8_t>(value>>(i*8));
 }
-std::uint32_t premultiply(std::uint32_t pixel){
-    const auto alpha=pixel>>24;std::uint32_t value=alpha<<24;
-    for(unsigned c=0;c<3;++c)value|=(((pixel>>(c*8))&255U)*alpha+127U)/255U<<(c*8);return value;
-}
+std::uint32_t premultiply(std::uint32_t pixel){return pixel_ops::premultiply_argb(pixel);}
 void dimensions(std::uint32_t w,std::uint32_t h){
     if(!w || !h || w>4096 || h>4096 || std::uint64_t{w}*h>16U*1024U*1024U)throw std::invalid_argument("圖示尺寸不合法");
 }
+// CUR 的目錄存熱點，部分 ICO 的目錄沒有色深，兩者皆從圖像標頭取值。
+std::uint32_t file_entry_depth(std::span<const std::uint8_t> bytes,std::size_t at){
+    const auto offset=integer(bytes,at+12,4),size=integer(bytes,at+8,4);
+    if(offset>bytes.size() || size>bytes.size()-offset || size<12)return 0;
+    const auto image=bytes.subspan(offset,size);
+    const auto header=integer(image,0,4);
+    if(header==12)return integer(image,10,2);
+    if(header>=40 && header<=size)return integer(image,14,2);
+    if(size>=29 && header==0x474e5089 && integer(image,4,4)==0x0a1a0a0d && integer(image,12,4)==0x52444849){
+        constexpr unsigned channels[]={1,0,3,1,2,0,4};
+        return image[25]<std::size(channels)?image[24]*channels[image[25]]:0;
+    }
+    return 0;
+}
 }
 IconChoice choose_icon(std::span<const std::uint8_t> bytes,bool cursor,bool file,std::uint32_t width,std::uint32_t height,bool mono,bool prefer_larger){
+    return choose_icon_depth(bytes,cursor,file,width,height,mono?1U:32U,prefer_larger);
+}
+IconChoice choose_icon_depth(std::span<const std::uint8_t> bytes,bool cursor,bool file,std::uint32_t width,std::uint32_t height,std::uint32_t wanted_depth,bool prefer_larger){
     const auto count=integer(bytes,4,2),entry_size=file?16U:14U;
     if(integer(bytes,0,2) || integer(bytes,2,2)!=(cursor?2U:1U) || !count || count>4096 || bytes.size()<6+count*entry_size)throw std::invalid_argument("圖示群組格式不合法");
     width=width?width:32;height=height?height:32;dimensions(width,height);
-    IconChoice best;bool selected=false,best_fits=false;std::uint32_t best_distance=UINT32_MAX,best_depth_distance=UINT32_MAX;const auto wanted_depth=mono?1U:32U;
+    IconChoice best;bool selected=false,best_fits=false;std::uint32_t best_distance=UINT32_MAX,best_depth_distance=UINT32_MAX;
     for(std::uint32_t i=0;i<count;++i){
         const auto at=6+i*entry_size;
         const auto w=cursor && !file?integer(bytes,at,2):(integer(bytes,at,1)?integer(bytes,at,1):256U);
         const auto h=cursor && !file?integer(bytes,at+2,2)/2:(integer(bytes,at+1,1)?integer(bytes,at+1,1):256U);
         if(!w || !h)continue;
-        const auto depth=cursor && file?32U:integer(bytes,at+6,2);
+        auto depth=integer(bytes,at+6,2);
+        if(file && (cursor || !depth))depth=file_entry_depth(bytes,at);
         const bool fits=prefer_larger?w>=width && h>=height:w<=width && h<=height;
         const auto distance=static_cast<std::uint32_t>(std::abs(static_cast<int>(w)-static_cast<int>(width))+std::abs(static_cast<int>(h)-static_cast<int>(height)));
         // 同一解析器依 API 契約選擇放大或縮小來源；尺寸相同時再比色深。
@@ -147,13 +163,8 @@ GuiIcon decode_icon_resource(std::span<const std::uint8_t> bytes,bool is_icon,st
     resize_icon(icon,width?width:(flags&0x40?32:icon.width),height?height:(flags&0x40?32:icon.height),(flags&1)!=0);return icon;
 }
 
-namespace {
-GuiIcon single_icon_file(std::span<const std::uint8_t> bytes,bool cursor,std::uint32_t width,std::uint32_t height,std::uint32_t flags,bool prefer_larger){
+GuiIcon decode_icon_entry(std::span<const std::uint8_t> bytes,const IconChoice& choice,bool cursor,std::uint32_t width,std::uint32_t height,std::uint32_t flags){
     const auto type=integer(bytes,2,2);
-    if(integer(bytes,0,2) || (type!=1 && type!=2))throw std::invalid_argument("不是 ICO／CUR 檔案");
-    const auto requested_width=width?width:(flags&0x40)?32U:(integer(bytes,6,1)?integer(bytes,6,1):256U);
-    const auto requested_height=height?height:(flags&0x40)?32U:(integer(bytes,7,1)?integer(bytes,7,1):256U);
-    const auto choice=choose_icon(bytes,type==2,true,requested_width,requested_height,(flags&1)!=0,prefer_larger);
     const auto length=integer(bytes,choice.offset+8,4),offset=integer(bytes,choice.offset+12,4);
     if(length>16U*1024U*1024U || offset>bytes.size() || length>bytes.size()-offset)throw std::invalid_argument("圖示檔像素截斷");
     auto payload=bytes.subspan(offset,length);GuiIcon icon;
@@ -162,6 +173,15 @@ GuiIcon single_icon_file(std::span<const std::uint8_t> bytes,bool cursor,std::ui
         std::copy(payload.begin(),payload.end(),resource.begin()+4);icon=decode_icon_resource(resource,false,width,height,flags);
     }else icon=decode_icon_resource(payload,true,width,height,flags);
     icon.is_icon=!cursor;finish_icon(icon);return icon;
+}
+namespace {
+GuiIcon single_icon_file(std::span<const std::uint8_t> bytes,bool cursor,std::uint32_t width,std::uint32_t height,std::uint32_t flags,bool prefer_larger){
+    const auto type=integer(bytes,2,2);
+    if(integer(bytes,0,2) || (type!=1 && type!=2))throw std::invalid_argument("不是 ICO／CUR 檔案");
+    const auto requested_width=width?width:(flags&0x40)?32U:(integer(bytes,6,1)?integer(bytes,6,1):256U);
+    const auto requested_height=height?height:(flags&0x40)?32U:(integer(bytes,7,1)?integer(bytes,7,1):256U);
+    const auto choice=choose_icon(bytes,type==2,true,requested_width,requested_height,(flags&1)!=0,prefer_larger);
+    return decode_icon_entry(bytes,choice,cursor,width,height,flags);
 }
 }
 GuiIcon decode_icon_file(std::span<const std::uint8_t> bytes,bool cursor,std::uint32_t width,std::uint32_t height,std::uint32_t flags,bool prefer_larger){

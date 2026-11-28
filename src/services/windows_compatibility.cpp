@@ -1,3 +1,4 @@
+#include "crt_random.hpp"
 #include "crt_bounded_length.hpp"
 #include "ansi_codepage.hpp"
 #include "mapi_property_tag.h"
@@ -17,7 +18,7 @@
 #include "windows_locale_data.hpp"
 #include "x64arm/process_debugger.hpp"
 #include "x64arm/unicode.hpp"
-#include "x64arm/cpu_features.hpp"
+#include "windows_processor_features.hpp"
 #include "x64arm/windows_version.hpp"
 #include "x64arm/windows_power.hpp"
 #include "x64arm/windows_security_attributes.hpp"
@@ -26,6 +27,8 @@
 #include "x64arm/security_descriptor.hpp"
 #include "x64arm/security_access.hpp"
 #include "x64arm/process_identity.hpp"
+#include <set>
+#include <mutex>
 #include <chrono>
 #include <algorithm>
 #include <array>
@@ -267,7 +270,7 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"kernel32.dll","GetShortPathNameA",3,0,0,0x4},{"kernel32.dll","GetShortPathNameW",3,0,0,0x4},
         {"kernel32.dll","lstrcpynA",3},{"kernel32.dll","lstrcpynW",3},
         {"kernel32.dll","lstrcatA",2},{"kernel32.dll","lstrcatW",2},
-        {"crt", "__std_exception_copy", 2}, {"crt", "__std_exception_destroy", 1}, {"crt", "_strdup", 1}, {"crt", "_strnicmp", 3}, {"crt", "_stricmp", 2}, {"crt", "_strcmpi", 2}, {"crt", "_wcsicmp", 2}, {"crt", "_wcsnicmp", 3}, {"crt", "strspn", 2}, {"crt", "strcspn", 2},
+        {"crt", "__std_exception_copy", 2}, {"crt", "__std_exception_destroy", 1}, {"crt", "_strdup", 1}, {"crt", "strspn", 2}, {"crt", "strcspn", 2},
         
         
         
@@ -277,6 +280,19 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         
         {"crt", "_fileno", 1}, 
         {"crt", "rand_s", 1}, {"crt", "rand", 0}, {"crt", "srand", 1},
+#define CRT_RANDOM_PAIR(dll) {dll,"rand",0,0,0,0,true},{dll,"srand",1,0,0,0,true},
+#define CRT_RANDOM_Legacy(dll) CRT_RANDOM_PAIR(dll)
+#define CRT_RANDOM_Secure(dll) CRT_RANDOM_PAIR(dll)
+#define CRT_RANDOM_Iso(dll) CRT_RANDOM_PAIR(dll)
+#define CRT_RANDOM_Native(dll)
+#define CRT_TOKEN_PROVIDER(dll,slot,version) CRT_RANDOM_##version(dll)
+#include "crt_token_profiles.inc"
+#undef CRT_TOKEN_PROVIDER
+#undef CRT_RANDOM_Native
+#undef CRT_RANDOM_Iso
+#undef CRT_RANDOM_Secure
+#undef CRT_RANDOM_Legacy
+#undef CRT_RANDOM_PAIR
         {"crt", "qsort", 4}, {"crt", "bsearch", 5}, {"crt","qsort_s",5},{"crt","bsearch_s",6},{"crt","_lfind",5},{"crt","_lfind_s",6},{"crt","_lsearch",5},{"crt","_lsearch_s",6},
         {"crt", "setlocale", 2}, {"crt", "_wsetlocale", 2}, {"crt", "localeconv", 0}, {"crt", "___lc_codepage_func", 0}, {"crt", "___lc_collate_cp_func", 0},
         {"crt", "___mb_cur_max_func", 0}, {"crt", "__mb_cur_max_func", 0}, {"crt", "_lock", 1}, {"crt", "_unlock", 1},
@@ -286,6 +302,8 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         
         {"crt", "btowc", 1}, {"crt", "wctob", 1}, {"crt", "mbrtowc", 4}, {"crt", "mbrlen", 3}, {"crt", "mbtowc", 3}, {"crt", "mblen", 2}, {"crt", "mbsinit", 1},
         {"crt", "_lock_locales", 0}, {"crt", "_unlock_locales", 0}, {"crt", "_lock_file", 1}, {"crt", "_unlock_file", 1}, 
+        {"ucrtbase.dll","_fullpath",3,0,0,0,true},{"ucrtbase.dll","_getcwd",2,0,0,0,true},
+        {"ucrtbase.dll","_getdcwd",3,0,0,0,true},
         {"crt", "_fullpath", 3}, {"crt", "_wfullpath", 3}, {"crt", "_getcwd", 2}, {"crt", "_wgetcwd", 2},
         {"crt", "_getdrive", 0}, {"crt", "_getdcwd", 3}, {"crt", "_wgetdcwd", 3},
         {"crt", "_getdcwd_nolock", 3}, {"crt", "_wgetdcwd_nolock", 3},
@@ -349,7 +367,7 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"kernel32.dll", "GetSystemWow64Directory2A", 3, 0, 0, 0x6}, {"kernel32.dll", "GetSystemWow64Directory2W", 3, 0, 0, 0x6},
         {"kernel32.dll", "GetWindowsDirectoryA", 2}, {"kernel32.dll", "GetWindowsDirectoryW", 2},
         {"kernel32.dll", "GetSystemWindowsDirectoryA", 2}, {"kernel32.dll", "GetSystemWindowsDirectoryW", 2},
-        {"powrprof.dll", "PowerGetActiveScheme", 2}, {"powrprof.dll", "CallNtPowerInformation", 5}, {"rpcrt4.dll", "UuidToStringA", 2}, {"rpcrt4.dll", "UuidToStringW", 2}, {"rpcrt4.dll", "RpcStringFreeA", 1}, {"rpcrt4.dll", "RpcStringFreeW", 1}, {"rpcrt4.dll", "UuidCreate", 1}, {"rpcrt4.dll", "UuidCreateSequential", 1}, {"ole32.dll", "OleBuildVersion", 0}, {"ole32.dll", "CoBuildVersion", 0}, {"ole32.dll", "CoFileTimeNow", 1}, {"ole32.dll", "CoGetCurrentProcess", 0}, {"ole32.dll", "CoCreateGuid", 1}, {"kernel32.dll", "SetHandleCount", 1}, {"kernel32.dll", "GetThreadErrorMode", 0}, {"kernel32.dll", "SetThreadErrorMode", 2}, {"kernel32.dll", "DelayLoadFailureHook", 2}, {"kernel32.dll", "ResolveDelayLoadedAPI", 6}, {"kernel32.dll", "__chkstk", 0}, {"kernel32.dll", "GetErrorMode", 0}, {"kernel32.dll", "SetErrorMode", 1},
+        {"powrprof.dll", "PowerGetActiveScheme", 2}, {"powrprof.dll", "CallNtPowerInformation", 5}, {"rpcrt4.dll", "UuidToStringA", 2}, {"rpcrt4.dll", "UuidToStringW", 2}, {"rpcrt4.dll", "RpcStringFreeA", 1}, {"rpcrt4.dll", "RpcStringFreeW", 1}, {"rpcrt4.dll", "UuidCreate", 1}, {"rpcrt4.dll", "UuidCreateSequential", 1}, {"ole32.dll", "OleBuildVersion", 0}, {"ole32.dll", "CoBuildVersion", 0}, {"ole32.dll", "CoFileTimeNow", 1}, {"ole32.dll", "CoGetCurrentProcess", 0}, {"ole32.dll", "CoCreateGuid", 1}, {"kernel32.dll", "SetHandleCount", 1}, {"kernel32.dll", "GetThreadErrorMode", 0}, {"kernel32.dll", "SetThreadErrorMode", 2}, {"kernel32.dll", "DelayLoadFailureHook", 2}, {"kernel32.dll", "ResolveDelayLoadedAPI", 6}, {"internal-stack-probe", "__chkstk", 0}, {"internal-stack-probe", "_chkstk", 0}, {"kernel32.dll", "GetErrorMode", 0}, {"kernel32.dll", "SetErrorMode", 1},
         {"kernel32.dll", "WerGetFlags", 2}, {"kernel32.dll", "WerSetFlags", 1},
         
         
@@ -544,6 +562,22 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
     if(module_api.starts_with("QueryFullProcessImageName") || module_api.starts_with("GetProcessImageFileName") || module_api.starts_with("K32") || module_api.starts_with("EnumProcessModules") || module_api.starts_with("GetModule") || module_api.starts_with("LoadLibrary") || module_api.starts_with("GetDllDirectory") || module_api.starts_with("SetDllDirectory") || module_api=="GetProcAddress" || module_api=="FreeLibrary" || module_api=="DisableThreadLibraryCalls")return invoke_module(state,memory,service);
     if (service.symbol == "qsort" || service.symbol == "bsearch" || service.symbol=="qsort_s" || service.symbol=="bsearch_s" ||
         service.symbol=="_lfind" || service.symbol=="_lfind_s" || service.symbol=="_lsearch" || service.symbol=="_lsearch_s") return start_sort(state, memory, service.symbol);
+    if(service.family=="internal-stack-probe" && x86_){
+        const auto sp=static_cast<std::uint32_t>(state.reg(Gpr::Rsp));
+        const auto size=static_cast<std::uint32_t>(state.reg(Gpr::Rax));
+        const auto resume=memory.load(GuestAddress{sp},32);
+        auto cursor=sp+4U;
+        for(auto remaining=size;remaining;){
+            const auto chunk=std::min(remaining,4096U);
+            cursor-=chunk;
+            memory.load(GuestAddress{cursor},8);
+            remaining-=chunk;
+        }
+        if(size)memory.store(GuestAddress{cursor-4U},32,resume);
+        state.reg(Gpr::Rsp)=cursor;
+        state.rip=GuestAddress{resume};
+        return std::nullopt;
+    }
     if(service.symbol=="__chkstk"){
         // x64 堆疊探測：呼叫端在配置區域框架前呼叫，進入時 RSP 為 16n（不是一般呼叫的 16n+8），也沒有 home area，
         // 因此不經 WindowsCall 的框架檢查。RAX 為配置大小，自回傳位址之上逐頁往下確認可寫；保留 RAX 與其他暫存器，
@@ -1087,15 +1121,22 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
             }
             return 0xc0000409U;
         };
-        if(crt && current && (static_cast<std::int32_t>(capacity)<0 || (destination && !static_cast<std::uint32_t>(capacity))))return invalid(22,0);
+        if(crt && ((current && static_cast<std::int32_t>(capacity)<0) || (destination && !capacity)))return invalid(22,0);
         if(drive_query && (drive<0 || drive>26 || (drive && filesystem_.information(std::string(1,static_cast<char>('A'+drive-1))+":/").error)))
             return invalid(13,15);
         const auto pointer = current ? 0 : crt ? arg(1) : arg(0);
+        const bool utf8=service.family=="ucrtbase.dll" && current_crt_locale(state,memory).categories[2].codepage==65001;
         std::u16string path;bool device=false;
+        bool current_buffer=current;
         try {
-            auto input=pointer ? (wide ? read_utf16(memory,GuestAddress{pointer}) : ansi_to_utf16(read_ansi(memory,pointer))) : std::u16string{};
+            std::u16string input;
+            if(pointer){
+                if(wide)input=read_utf16(memory,GuestAddress{pointer});
+                else {const auto raw=read_ansi(memory,pointer);input=utf8?utf8_to_utf16_lossy(raw):ansi_to_utf16(raw);}
+            }
+            current_buffer=current || (crt && input.empty());
             if(drive_query && drive)path=full_windows_environment_path(std::u16string{static_cast<char16_t>(u'A'+drive-1),u':'},runtime_.current_directory,runtime_.environment);
-            else if(current || (crt && input.empty())) path=runtime_.current_directory;
+            else if(current_buffer)path=runtime_.current_directory;
             else {
                 device=windows_dos_device(input)!=0;
                 path=full_windows_environment_path(std::move(input),runtime_.current_directory,runtime_.environment);
@@ -1104,16 +1145,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
         catch (const std::invalid_argument&) { if (crt) { memory.store(GuestAddress{runtime_.errno_cell}, 32, 22); result = 0; } else fail(123); arg.return_to(state, result); return std::nullopt; }
         std::vector<std::uint8_t> bytes;
         if (wide) bytes = utf16_bytes(path);
-        else { const auto text = utf16_to_ansi(path); bytes.assign(text.begin(), text.end()); bytes.push_back(0); }
+        else { const auto text=utf8?utf16_to_utf8(path):utf16_to_ansi(path); bytes.assign(text.begin(), text.end()); bytes.push_back(0); }
         const auto count = bytes.size() / (wide ? 2U : 1U);
         if (crt && !destination) {
             // NULL buffer 至少配置要求的字元數；不足以容納路徑時擴大，沿用 CRT heap／free。
-            const auto requested=current?static_cast<std::uint64_t>(static_cast<std::uint32_t>(capacity))*(wide?2U:1U):bytes.size();
+            const auto requested=current_buffer?std::min<std::uint64_t>(capacity,INT32_MAX)*(wide?2U:1U):bytes.size();
             destination = allocate_heap(memory, std::max<std::uint64_t>(bytes.size(),requested));
             if (!destination) { memory.store(GuestAddress{runtime_.errno_cell}, 32, 12); result = 0; }
             else { memory.write(GuestAddress{destination}, bytes); result = destination; }
         } else if (capacity < count || !destination) {
-            if (crt) { memory.store(GuestAddress{runtime_.errno_cell}, 32, 34); if(current)memory.store(GuestAddress{crt_os_error::cell(runtime_.errno_cell)},32,122);result = 0; }
+            if (crt) { memory.store(GuestAddress{runtime_.errno_cell}, 32, 34); if(current_buffer)memory.store(GuestAddress{crt_os_error::cell(runtime_.errno_cell)},32,122);result = 0; }
             else result = count;
         } else {
             if (!crt && !current && arg(3)) memory.check(GuestAddress{arg(3)}, x86_?4:8, Access::Write);
@@ -1325,17 +1366,49 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
             bool created=local_new;MutexObject mutex;
             const auto factory=[&]{return synchronization_descriptor(memory,arg(0)).bytes;};
             if(create && arg(0)){const unsigned size=x86_?12:24;memory.check(GuestAddress{arg(0)},size,Access::Read);if(memory.load(GuestAddress{arg(0)},32)!=size)throw SecurityDescriptorError{87};inherit=memory.load(GuestAddress{arg(0)+(x86_?8:16)},32)!=0;}
+            // 具名 mutex 的私有模式（預設開啟；X64ARM_RESIDENT_NAMED_MUTEX_PRIVATE=0 關閉供對照）：本程序新建的具名 mutex 仍建立共用物件
+            // （其他程序可依名稱開啟、CreateMutex 得到 ERROR_ALREADY_EXISTS），但只有本程序使用期間擁有權留在本地欄位，取得／釋放走
+            // 無名 mutex 的本地與 worker 路徑；其他程序開啟同名物件或 handle 要傳給其他程序時才發布到共用頁（promote_named_mutex）。
+            // 很多程式以具名 mutex 當程序內的鎖（FINAL FANTASY XIII 每幀約 850 組，名稱是物件位址），原本每次都經命名空間 flock、
+            // ownership lease 與跨程序喚醒。2026-11-26 FINAL FANTASY XIII 4 vCPU 讀檔後場景走動 10.9 → 14.7 FPS。
+            static const bool private_named_mutex=[] {const auto* value=std::getenv("X64ARM_RESIDENT_NAMED_MUTEX_PRIVATE");return !value || std::string_view(value)!="0";}();
             if(local_new){
                 mutex.name=name;
-                if(!name.empty()){
-                    const auto opened=open_shared_mutex(mapping_session(),name,create,initial?threads_.current:0,1,create?ObjectSecurityFactory{factory}:ObjectSecurityFactory{});
-                    if(opened.error)throw SecurityDescriptorError{opened.error};mutex.shared=opened.mutex;created=!opened.existed;
-                    if(!created)access=synchronization_access(shared_object_security(mutex.shared->descriptor()),requested,0x1f0001U);
-                    for(auto& [other,saved]:runtime_.mutex_objects)if(saved.shared && saved.shared->descriptor()==mutex.shared->descriptor()){local_new=false;identity=other;saved.name=name;break;}
+                // 診斷對照（X64ARM_TRACE_NAMED_MUTEX_ISOLATE=1）：完全不建立共用物件，連其他程序已建立的同名物件也不開啟；會破壞跨程序互斥，只供歸因。
+                static const std::string isolate_filter=[] {const auto* value=std::getenv("X64ARM_TRACE_NAMED_MUTEX_ISOLATE");return std::string(value?value:"");}();
+                // 值為 1 時全部隔離；否則為以逗號分隔的名稱片段，只隔離名稱含任一片段者（逐一歸因用）。
+                const bool isolate_named_mutex=!isolate_filter.empty() && !name.empty() && [&]{
+                    if(isolate_filter=="1")return true;
+                    const auto narrow=utf16_to_utf8(name);std::size_t at=0;
+                    while(at<=isolate_filter.size()){auto end=isolate_filter.find(',',at);if(end==std::string::npos)end=isolate_filter.size();
+                        if(end>at && narrow.find(isolate_filter.substr(at,end-at))!=std::string::npos)return true;at=end+1;}
+                    return false;}();
+                if(!name.empty() && isolate_named_mutex){
+                    if(!create)throw SecurityDescriptorError{2};
+                    mutex.owner=initial?threads_.current:0;mutex.recursion=initial?1U:0U;mutex.security_descriptor=factory();
+                }else if(!name.empty()){
+                    const bool lazy=private_named_mutex && create;
+                    const auto opened=open_shared_mutex(mapping_session(),name,create,initial && !lazy?threads_.current:0,1,create?ObjectSecurityFactory{factory}:ObjectSecurityFactory{});
+                    if(opened.error)throw SecurityDescriptorError{opened.error};created=!opened.existed;
+                    // 診斷：X64ARM_TRACE_NAMED_MUTEX=1 列出每個具名 mutex 建立時是否進入私有模式（未進入時列出是否新建）。
+                    static const bool trace_named=std::getenv("X64ARM_TRACE_NAMED_MUTEX")!=nullptr;
+                    const bool went_private=lazy && created && opened.mutex->begin_private();
+                    if(trace_named)std::fprintf(stderr,"[named_mutex] create name=%s lazy=%d created=%d private=%d thread=%llu\n",utf16_to_utf8(name).c_str(),lazy?1:0,created?1:0,went_private?1:0,static_cast<unsigned long long>(threads_.current));
+                    if(went_private){
+                        mutex.dormant=opened.mutex;mutex.owner=initial?threads_.current:0;mutex.recursion=initial?1U:0U;mutex.security_descriptor=factory();
+                    }else{
+                        mutex.shared=opened.mutex;
+                        if(lazy && created && initial){SharedEventLock lock(mutex.shared->lock_descriptor());(void)mutex.shared->acquire_locked(threads_.current);}
+                        if(!created)access=synchronization_access(shared_object_security(mutex.shared->descriptor()),requested,0x1f0001U);
+                        for(auto& [other,saved]:runtime_.mutex_objects){
+                            const auto& object_storage=saved.shared?saved.shared:saved.dormant;
+                            if(object_storage && object_storage->descriptor()==mutex.shared->descriptor()){local_new=false;identity=other;saved.name=name;break;}
+                        }
+                    }
                 }else {mutex.owner=initial?threads_.current:0;mutex.recursion=initial?1U:0U;mutex.security_descriptor=factory();}
             }else{
-                const auto& saved=existing->second;
-                access=synchronization_access(saved.shared?shared_object_security(saved.shared->descriptor()):saved.security_descriptor,requested,0x1f0001U);
+                const auto& saved=existing->second;const auto& object_storage=saved.shared?saved.shared:saved.dormant;
+                access=synchronization_access(object_storage?shared_object_security(object_storage->descriptor()):saved.security_descriptor,requested,0x1f0001U);
             }
             WaitObject object;object.kind=WaitObject::Kind::Mutex;object.mutex=identity;object.access=access;
             if(local_new)runtime_.mutex_objects.emplace(identity,std::move(mutex));
@@ -1423,22 +1496,29 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
     else if(symbol=="___mb_cur_max_func" || symbol=="__mb_cur_max_func" || symbol=="setlocale" || symbol=="_wsetlocale" || symbol=="localeconv" || symbol=="___lc_codepage_func" || symbol=="___lc_collate_cp_func" || symbol=="__lconv_init") {
         return invoke_locale(state,memory,service);
     } else if (symbol == "rand_s") {
-        if (!arg(0)) { memory.store(GuestAddress{runtime_.errno_cell}, 32, 22); result = 22; }
-        else {
+        if (!arg(0)) {
+            memory.store(GuestAddress{runtime_.errno_cell},32,22);
+            if(const auto handler=current_invalid_parameter_handler()){
+                start_callbacks(state,memory,{{handler,{0,0,0,0,0}}},Continuation::Return,22);
+                return std::nullopt;
+            }
+            report_crt_fast_fail(state,memory,symbol);
+            return 0xc0000409U;
+        } else {
             memory.check(GuestAddress{arg(0)}, 4, Access::Write);
             if (!fill_random(memory,arg(0),4)) {memory.store(GuestAddress{arg(0)},32,0);memory.store(GuestAddress{runtime_.errno_cell},32,12);result=12;}
         }
     } else if (symbol == "srand" || symbol == "rand") {
         static const bool diagnose = std::getenv("X64ARM_CRT_RANDOM_DIAGNOSTIC") != nullptr;
-        if (symbol == "srand") runtime_.random_state = dword(0);
-        else {
-            runtime_.random_state = runtime_.random_state * 214013U + 2531011U;
-            result = (runtime_.random_state >> 16) & 32767;
-        }
+        const bool reseed=symbol=="srand";
+        const auto teb=threads_.items.at(threads_.current).teb;
+        const GuestAddress cell{teb+crt_random_offset(x86_?4:8,crt_random::slot(service.family))};
+        const auto seed=crt_random::update(memory,cell,reseed,reseed?dword(0):0);
+        if(!reseed)result=crt_random_value(seed);
         if (diagnose) std::fprintf(stderr, "[crt-random] function=%.*s caller=%llx state=%u value=%llu\n",
             static_cast<int>(symbol.size()), symbol.data(),
             static_cast<unsigned long long>(memory.load(GuestAddress{state.reg(Gpr::Rsp)}, x86_ ? 32 : 64)),
-            runtime_.random_state, static_cast<unsigned long long>(result));
+            seed, static_cast<unsigned long long>(result));
     }
     else if(symbol=="ScGenerateMuid"){
         result=arg(0)?nested_service(state,memory,"ole32.dll","CoCreateGuid",{arg(0)}):0x80070057U;
@@ -1913,25 +1993,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
     } else if (symbol == "_strdup" || symbol == "__std_exception_copy" || symbol == "__std_exception_destroy") {
         if(symbol=="_strdup")result=crt_duplicate_string(memory,arg(0));
         else {crt_exception_data(state,memory,arg(0),symbol=="__std_exception_copy"?arg(1):arg(0),symbol=="__std_exception_destroy");result=0;}
-    } else if (symbol == "_strnicmp" || symbol=="_stricmp" || symbol=="_strcmpi" || symbol=="_wcsicmp" || symbol=="_wcsnicmp") {
-        const bool bounded=symbol=="_strnicmp" || symbol=="_wcsnicmp",wide=symbol.starts_with("_wcs");
-        const auto limit=bounded?arg(2):UINT64_C(1048576);const unsigned unit=wide?2:1;
-        if(limit && (!arg(0) || !arg(1))) {
-            memory.store(GuestAddress{runtime_.errno_cell},32,22);
-            if(current_invalid_parameter_handler()){start_callbacks(state,memory,{{current_invalid_parameter_handler(),{0,0,0,0,0}}},Continuation::Return,INT32_MAX);return std::nullopt;}
-            return 0xc0000417U;
-        }
-        if(limit>1048576 || limit>(UINT64_MAX-std::max(arg(0),arg(1)))/unit)throw HostCallFault("字串比較範圍超過上限");
-        bool ended=bounded;
-        for(std::uint64_t i=0;i<limit;++i){
-            auto a=memory.load(GuestAddress{arg(0)+i*unit},static_cast<std::uint8_t>(unit*8));
-            auto b=memory.load(GuestAddress{arg(1)+i*unit},static_cast<std::uint8_t>(unit*8));
-            // 與 setlocale 接受的 C locale 一致；高位元組／UTF-16 非 ASCII 字元保持原值。
-            if(a>='A' && a<='Z')a+=32;if(b>='A' && b<='Z')b+=32;
-            if(a!=b){result=static_cast<std::uint32_t>(static_cast<int>(a)-static_cast<int>(b));ended=true;break;}
-            if(!a){ended=true;break;}
-        }
-        if(!ended)throw HostCallFault("字串比較找不到終止字元");
     } else if (symbol == "strspn" || symbol == "strcspn") {
         const auto text = read_ansi(memory, arg(0)), accept = read_ansi(memory, arg(1));
         result = symbol=="strspn"?text.find_first_not_of(accept):text.find_first_of(accept); if (result == std::string::npos) result = text.size();
@@ -1989,8 +2050,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
         const bool wide = symbol == "WideCharToMultiByte";
         const auto count = sint(3), capacity = sint(5); const auto codepage = dword(0),flags=dword(1);
         const auto page=resolve_ansi_alias(codepage);
+        // 診斷（X64ARM_TRACE_MBTOWC=1）：前 80 次 MultiByteToWideChar 的碼頁、解析後碼頁、長度與輸入前 24 位元組。
+        if(static const bool trace_mb=std::getenv("X64ARM_TRACE_MBTOWC")!=nullptr;trace_mb && !wide && arg(2)){
+            static std::mutex seen_lock;static std::set<std::string> seen;
+            {
+                std::string hex;try{const auto n=count<0?24U:static_cast<unsigned>(std::min(count,24));for(unsigned i=0;i<n;++i){const auto b=static_cast<unsigned>(memory.load(GuestAddress{arg(2)+i},8));if(count<0 && !b)break;char t[4];std::snprintf(t,sizeof t,"%02x ",b);hex+=t;}}catch(...){hex+="?";}
+                const std::lock_guard guard(seen_lock);
+                if(seen.size()<400 && seen.insert(std::to_string(codepage)+":"+hex).second)std::fprintf(stderr,"[mbtowc] codepage=%u page=%u flags=%#x count=%d capacity=%d bytes=%s\n",codepage,page,flags,count,capacity,hex.c_str());
+            }
+        }
         const auto page_info=windows_nls_codepage(page);
-        const bool legacy_composition=codepage==0 || codepage==3 || codepage==1252;
+        const bool legacy_composition=codepage==0 || codepage==3 || page==1252;
         const bool multibyte=page!=65001 && page!=1252;
         // CP_ACP／CP_OEMCP／CP_THREAD_ACP 別名解析到 UTF-8 時，舊碼頁的組合／預設字元／最佳對應旗標（WC_COMPOSITECHECK、WC_DISCARDNS、WC_SEPCHARS、
         // WC_DEFAULTCHAR、WC_NO_BEST_FIT_CHARS）照樣接受且不影響結果（Java 啟動器以 CP_THREAD_ACP 帶 0x640）。
@@ -1999,7 +2069,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
         // std::codecvt／wstring_convert 都經過它）。文件規定明確 CP_UTF8 帶這兩個指標要回 ERROR_INVALID_PARAMETER，但在 ACP=65001 的系統上
         // 兩種用法無法區分，因此 WideCharToMultiByte 的 65001 比照別名接受；lpUsedDefaultChar 在發生替換時設為 TRUE。
         const bool ansi_alias=codepage==0 || codepage==1 || codepage==3 || (wide && codepage==65001 && process_ansi_is_utf8());
-        const auto allowed_flags=wide?(codepage==1252?0x480U:multibyte && page!=54936?(ansi_alias?0x670U:0x400U):ansi_alias?0x6f0U:0x80U):(legacy_composition?0xfU:multibyte && page!=54936?0xbU:8U);
+        // 明確指定的舊碼頁（932、936、949、950、單位元組碼頁等）同樣接受組合／預設字元旗標：文件只規定 UTF-8、GB18030、UTF-7、
+        // ISO-2022（50220～50229）、ISCII（57002～57011）與 42 的 dwFlags 必須為 0（或只有 WC_ERR_INVALID_CHARS）。
+        // Ys Origin 以 WideCharToMultiByte(932, WC_COMPOSITECHECK|WC_DISCARDNS) 轉換所有介面字串，被拒絕時文字全部變空。
+        const bool flagless_page=page==42 || (page>=50220 && page<=50229) || (page>=57002 && page<=57011);
+        const auto allowed_flags=wide?(codepage==1252?0x6f0U:multibyte && page!=54936?(ansi_alias || !flagless_page?0x670U:0x400U):ansi_alias?0x6f0U:0x80U):(legacy_composition?0xfU:multibyte && page!=54936?0xfU:8U); // 多位元組碼頁同樣接受 MB_USEGLYPHCHARS（4）：只影響控制字元改用字形字元，轉換結果相同。
         if (!page_info) fail(87);
         else if(page==65000 && wide && (arg(6) || arg(7)))fail(87);
         else if(page==65000 && flags)fail(1004);
@@ -2021,7 +2095,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
                         if(arg(6) && page_info->lead[static_cast<unsigned char>(replacement[0])])replacement.push_back(static_cast<char>(memory.load(GuestAddress{arg(6)+1},8)));
                         auto converted=windows_nls_encode(text,page,(flags&0x400U)!=0,replacement,(flags&0x80U)!=0);if(!converted)throw std::invalid_argument("無法轉換指定碼頁");
                         output=std::move(converted->bytes);used_default=converted->used_default;
-                    }else if(codepage==1252){const auto bytes=utf16_to_cp1252(text,arg(6)?static_cast<char>(memory.load(GuestAddress{arg(6)},8)):'?',used_default);output.assign(bytes.begin(),bytes.end());}
+                    }else if(page==1252){const auto bytes=utf16_to_cp1252(text,arg(6)?static_cast<char>(memory.load(GuestAddress{arg(6)},8)):'?',used_default);output.assign(bytes.begin(),bytes.end());}
                     else {
                         // UTF-8：沒有 WC_ERR_INVALID_CHARS 時，孤立的代理字元依 Windows（Vista 起）換成 U+FFFD；有此旗標才回 ERROR_NO_UNICODE_TRANSLATION。
                         std::u16string repaired;
@@ -2046,11 +2120,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
                     }
                     std::u16string converted;
                     if(multibyte){auto value=windows_nls_decode(text,page,(flags&8)!=0);if(!value)throw std::invalid_argument("無效的多位元組字元");converted=std::move(*value);}
-                    else converted=codepage==1252?cp1252_to_utf16(text):(flags&8)?utf8_to_utf16(text):utf8_to_utf16_lossy(text);
+                    else converted=page==1252?cp1252_to_utf16(text):(flags&8)?utf8_to_utf16(text):utf8_to_utf16_lossy(text);
                     // 相容延伸：虛擬 UTF-8 ACP/THREAD_ACP 仍接受舊 CRT 的組合旗標。
                     // 明確 CP_UTF8 保持僅 0/MB_ERR_INVALID_CHARS；不忽略 NFC/NFD 語意。
                     // CP1252 的映射字元已是 NFC；ACP 的既有 flags=0/8 保留 UTF-8 碼點。
-                    if((codepage==1252 && (flags&2)) || ((multibyte || codepage==0 || codepage==3) && (flags&3))){auto normalized=normalize_utf16(converted,(flags&2)==0);if(!normalized){fail(50);arg.return_to(state,0);return std::nullopt;}converted=std::move(*normalized);}
+                    if((page==1252 && (flags&2)) || ((multibyte || codepage==0 || codepage==3) && (flags&3))){auto normalized=normalize_utf16(converted,(flags&2)==0);if(!normalized){fail(50);arg.return_to(state,0);return std::nullopt;}converted=std::move(*normalized);}
                     required = converted.size(); output = utf16_bytes(converted); output.resize(required * 2);
                 }
             } catch (const std::invalid_argument&) { fail(1113); arg.return_to(state, 0); return std::nullopt; }
@@ -2092,13 +2166,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
         const bool socket=runtime_.network.sockets.contains(handle);
         const bool valid=runtime_.object_directories.contains(handle) || wait_completion_handles_.contains(handle) || bluetooth_handle(handle) || power_requests_.contains(handle) || transaction_handle(handle) || job_handle(handle) || mapping_handle(handle) || process_signaled(handle).has_value() || standard || files_.contains(handle) || socket || runtime_.wait_objects.contains(handle) || runtime_.process_thread_handles.contains(handle) || runtime_.completion_ports.contains(handle) || runtime_.process_snapshots.contains(handle) || runtime_.token_handles.contains(handle);
         if (!valid) fail(6);
-        else if (symbol == "GetFileType") result = standard?standard_file_type(static_cast<unsigned>(handle-0x100)):bluetooth_handle(handle) || console_handle(handle) || (files_.contains(handle) && (files_.at(handle).serial || files_.at(handle).hid || (files_.at(handle).native && files_.at(handle).native->null_device())))?2:socket || (files_.contains(handle) && files_.at(handle).pipe) ? 3 : files_.contains(handle)?1:0;
+        else if (symbol == "GetFileType") result = windows_file_type(handle);
         else if(symbol=="SetHandleInformation"){
             if((dword(1)|dword(2))&~3U)fail(87);
             else {auto& flags=runtime_.handle_flags[handle];flags=(flags&~dword(1))|(dword(2)&dword(1));result=1;}
         }else { memory.store(GuestAddress{arg(1)}, 32, runtime_.handle_flags[handle]); result = 1; }
     } else if (symbol == "IsDebuggerPresent") result = debugger_attached() || process_debugger::self(memory,peb_base_,runtime_.network.external_io).present;
-    else if(symbol=="IsProcessorFeaturePresent")result=virtual_processor_feature(static_cast<std::uint32_t>(arg(0)),x86_);
+    else if(symbol=="IsProcessorFeaturePresent")result=windows_processor_feature(static_cast<std::uint32_t>(arg(0)),x86_);
     else if(symbol=="GetEnabledXStateFeatures")result=virtual_xstate_mask;
     else if(symbol=="RtlGetEnabledExtendedFeatures")result=virtual_xstate_mask&arg(0);
     else if (symbol == "QueryPerformanceCounter" || symbol == "QueryPerformanceFrequency") {

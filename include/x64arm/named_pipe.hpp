@@ -37,6 +37,8 @@ public:
                     std::uint32_t* available = nullptr, std::uint32_t* remaining = nullptr);
     PipeResult peek(std::span<std::uint8_t>,PipePeekInfo&);
     PipeResult write(std::span<const std::uint8_t> input,bool nonblocking=false,WriteCompletion* completion=nullptr);
+    // 佇列有空間且沒有等待中的交易回覆時整筆寫入並回 accepted=true；否則不改任何狀態（呼叫端改走完整路徑）。
+    PipeResult write_if_room(std::span<const std::uint8_t> input,bool& accepted);
     PipeResult flush();
     // 要求與等待回覆在同一個 session 鎖內登錄；回覆完成後不受 Disconnect 影響。
     PipeResult transact(std::span<const std::uint8_t>,std::span<std::uint8_t>,std::shared_ptr<Transaction>&);

@@ -1,5 +1,6 @@
 #include "ansi_codepage.hpp"
 #include "x64arm/windows_services.hpp"
+#include "x64arm/windows_paths.hpp"
 #include "x64arm/windows_security_attributes.hpp"
 #include "x64arm/unicode.hpp"
 #include "directory_watch.hpp"
@@ -19,21 +20,7 @@ std::span<const WindowsServiceDescriptor> shell_notification_service_descriptors
 }
 namespace {
 constexpr std::uint32_t all_events=0x7fffffffU, interrupt_event=0x80000000U;
-std::u16string canonical(std::u16string path) {
-    std::replace(path.begin(),path.end(),u'/',u'\\');
-    if(path.size()<3 || path[1]!=u':' || path[2]!=u'\\')return {};
-    if(path[0]>=u'a' && path[0]<=u'z')path[0]-=32;
-    if(path[0]<u'A' || path[0]>u'Z')return {};
-    std::u16string result=path.substr(0,3);
-    for(std::size_t at=3;at<path.size();){
-        auto end=path.find(u'\\',at);if(end==path.npos)end=path.size();const auto part=path.substr(at,end-at);at=end+1;
-        if(part==u".."){if(result.size()>3){const auto slash=result.find_last_of(u'\\');result.resize(slash<3?3:slash);}}
-        else if(!part.empty() && part!=u"."){
-            if(part.find_first_of(u"\"<>|:*?")!=part.npos)return {};
-            if(result.size()>3)result+=u'\\';result+=part;
-        }
-    }return result;
-}
+std::u16string canonical(std::u16string path) {return windows_canonical_drive_path(std::move(path));}
 std::u16string fold(std::u16string value){for(auto& c:value)if(c>=u'A' && c<=u'Z')c+=32;return value;}
 std::u16string parent(const std::u16string& path){const auto at=path.find_last_of(u'\\');return path.substr(0,at<3?3:at);}
 bool matches(const GuiState::ShellRegistration& registration,const std::array<std::u16string,2>& paths,std::uint32_t event,bool notify_children=false) {

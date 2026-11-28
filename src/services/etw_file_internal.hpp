@@ -23,7 +23,7 @@ inline Bytes range(std::span<const std::uint8_t> bytes,std::size_t begin,std::si
 }
 inline bool system_kind(Kind kind){return kind==Kind::System || kind==Kind::Compact || kind==Kind::PerfInfo;}
 inline std::size_t base_size(Kind kind){
-    switch(kind){case Kind::Modern:return 80;case Kind::Classic:return 48;case Kind::System:return 32;case Kind::Compact:return 24;case Kind::PerfInfo:return 16;}
+    switch(kind){case Kind::Modern:return 80;case Kind::Classic:return 48;case Kind::Instance:return 72;case Kind::System:return 32;case Kind::Compact:return 24;case Kind::PerfInfo:return 16;}
     throw Error(Failure::InvalidParameter,"ETL 事件種類無效");
 }
 inline std::size_t extra_size(std::uint16_t version){return ((version&0x8000)?8U:0U)+8U*((version>>8)&7U);}

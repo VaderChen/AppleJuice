@@ -1,4 +1,5 @@
 #include "ansi_codepage.hpp"
+#include "scalable_font_resource.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_fonts.hpp"
 #include "x64arm/windows_transform.hpp"
@@ -129,6 +130,8 @@ std::span<const WindowsServiceDescriptor> font_service_descriptors(){
         {"win32u.dll","NtGdiGetCharWidthW",6,0,0,0x16},{"win32u.dll","NtGdiGetCharABCWidthsW",6,0,0,0x16},
         {"win32u.dll","NtGdiGetCharWidthInfo",2},{"win32u.dll","NtGdiGetKerningPairs",3,0,0,2},
         {"gdi32.dll","GetCharacterPlacementA",6,0,0,0x2c},{"gdi32.dll","GetCharacterPlacementW",6,0,0,0x2c},{"gdi32.dll","GetFontLanguageInfo",1},
+        {"gdi32.dll","CreateScalableFontResourceA",4,0,0,1},{"gdi32.dll","CreateScalableFontResourceW",4,0,0,1},
+        {"win32u.dll","NtGdiMakeFontDir",5,0,0,0x15},
         {"gdi32.dll","AddFontResourceA",1},{"gdi32.dll","AddFontResourceW",1},{"gdi32.dll","RemoveFontResourceA",1},{"gdi32.dll","RemoveFontResourceW",1},
         {"gdi32.dll","GetOutlineTextMetricsA",3,0,0,0x2},{"gdi32.dll","GetOutlineTextMetricsW",3,0,0,0x2},
         {"gdi32.dll","AddFontResourceExA",3,0,0,0x2},{"gdi32.dll","AddFontResourceExW",3,0,0,0x2},{"gdi32.dll","RemoveFontResourceExA",3,0,0,0x2},{"gdi32.dll","RemoveFontResourceExW",3,0,0,0x2},{"gdi32.dll","GetGlyphOutlineA",7,0,0,0x16},{"gdi32.dll","GetGlyphOutlineW",7,0,0,0x16},
@@ -147,6 +150,36 @@ std::optional<std::uint32_t> WindowsServices::invoke_fonts(GuestState& state,Gue
     if(resource=="GetRealizationInfo")resource="GetFontRealizationInfo";
     try{
 #include "gdi_font_realization.inc"
+    if(resource.starts_with("CreateScalableFontResource") || resource=="MakeFontDir"){
+        const auto failure=[&](std::uint32_t code){last_error_=code;return finish(0);};
+        const auto string=[&](unsigned index){return resource.ends_with('W')?read_utf16(memory,GuestAddress{arg(index)}):ansi_to_utf16(read_ansi(memory,arg(index)));};
+        const bool make=resource=="MakeFontDir";
+        if(!arg(1) || !arg(make?3:2))return failure(87);
+        std::u16string target,source,provided;
+        if(make){
+            const auto length=static_cast<std::uint32_t>(arg(4));
+            if(arg(2)<251 || length<4 || (length&1U) || length>65534)return finish(0);
+            source=font_resource_path(memory,arg(3),length/2);
+        }else{
+            target=string(1);provided=string(2);const auto dir=arg(3)?string(3):std::u16string{};
+            if(target.empty() || provided.empty() || (!dir.empty() && provided.find_first_of(u"\\/:")!=provided.npos))return failure(87);
+            source=dir;
+            if(!source.empty() && source.back()!=u'\\' && source.back()!=u'/')source+=u'\\';
+            source+=provided;
+        }
+        const auto font=filesystem_.open(utf16_to_utf8(source));if(font.error)return failure(font.error);
+        const auto faces=native_load_font_faces(*font.bytes);if(faces.empty() || !(faces.front().type&4))return failure(13);
+        const auto dir=scalable_font::directory(faces.front(),static_cast<std::uint32_t>(arg(0))!=0);
+        if(make){memory.write(GuestAddress{arg(1)},dir.bytes);return finish(static_cast<std::uint32_t>(dir.used));}
+        const auto bytes=scalable_font::image(dir,utf16_to_ansi(provided),utf16_to_ansi(faces.front().full_name));
+        const auto path=utf16_to_utf8(target);const auto output=filesystem_.open_host(path,0x40010000U,1,0x80,0);
+        if(output.error)return failure(output.error);
+        const auto written=output.file->write(bytes,0);
+        if(written.error || written.bytes!=bytes.size()){
+            (void)filesystem_.set_disposition(*output.file,path,true);return failure(written.error?written.error:112);
+        }
+        return finish(1);
+    }
     if(resource.starts_with("AddFontResource") || resource.starts_with("RemoveFontResource")){
         const bool extended=resource.find("ResourceEx")!=std::string_view::npos;
         const auto flags=native_entry?static_cast<std::uint32_t>(arg(3)):extended?static_cast<std::uint32_t>(arg(1)):0U;
@@ -155,13 +188,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_fonts(GuestState& state,Gue
         const auto path=native_entry?utf16_to_utf8(font_resource_path(memory,arg(0),static_cast<std::uint32_t>(arg(1)))):
             resource.ends_with('W')?utf16_to_utf8(read_utf16(memory,GuestAddress{arg(0)})):ansi_to_utf8(read_ansi(memory,arg(0)));
         const auto file=filesystem_.open(path);if(file.error){last_error_=file.error;return finish(0);}
-        const auto key=std::make_pair(file.key,flags);
+        const auto reference=scalable_font::reference(*file.bytes);
+        const auto key=std::make_pair(file.key,flags|(reference && reference->hidden?0x20U:0U));
         if(resource.starts_with("Remove")){
             const auto found=gui_.file_fonts.find(key);if(found==gui_.file_fonts.end()){last_error_=2;return finish(0);}
             gui_.memory_fonts.erase(found->second.back());found->second.pop_back();if(found->second.empty())gui_.file_fonts.erase(found);return finish(1);
         }
         if(gui_.memory_fonts.size()>=256){last_error_=8;return finish(0);}
-        auto faces=native_load_font_faces(*file.bytes);if(faces.empty()){last_error_=13;return finish(0);}
+        const auto target=reference?scalable_font::open_target(filesystem_,*reference):file;
+        if(target.error){last_error_=target.error;return finish(0);}
+        auto faces=native_load_font_faces(*target.bytes);if(faces.empty()){last_error_=13;return finish(0);}
         const auto count=static_cast<std::uint32_t>(faces.size());
         const auto handle=gui_.next_object++;
         auto [entry,inserted]=gui_.file_fonts.try_emplace(key);
@@ -369,6 +405,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_fonts(GuestState& state,Gue
                             if(previous!=contour.start){const auto at=bytes.size();bytes.resize(at+12);number(bytes,at,1,2);number(bytes,at+2,1,2);pointfx(at+4,contour.start);}number(bytes,begin,static_cast<unsigned>(bytes.size()-begin));}
                     }
                     memory.check(GuestAddress{arg(3)},20,Access::Write);if(mode && arg(5) && arg(4)){if(arg(4)<bytes.size())return fail(122);memory.check(GuestAddress{arg(5)},bytes.size(),Access::Write);}
+                    // 診斷（X64ARM_TRACE_GLYPH_OUTLINE=1）：前 40 次呼叫的字元、格式、緩衝大小與結果。
+                    if(static const bool trace=std::getenv("X64ARM_TRACE_GLYPH_OUTLINE")!=nullptr;trace){
+                        static std::atomic<unsigned> printed{0};
+                        if(printed.fetch_add(1,std::memory_order_relaxed)<40)
+                            std::fprintf(stderr,"[glyph_outline] char=%#llx glyph=%u format=%#x cb=%llu buffer=%d → %ux%u bytes=%zu advance=%d face=%s em=%.1f\n",static_cast<unsigned long long>(arg(1)),static_cast<unsigned>(glyph),format,
+                                static_cast<unsigned long long>(arg(4)),arg(5)?1:0,width,height,bytes.size(),static_cast<int>(dx),utf16_to_utf8(face->full_name).c_str(),em);
+                    }
                     memory.write(GuestAddress{arg(3)},metrics);if(mode && arg(5) && arg(4))memory.write(GuestAddress{arg(5)},bytes);return finish(static_cast<unsigned>(bytes.size()));
                 }
                 const bool extent=!widths,extent_ex=name=="GetTextExtentExPointI";

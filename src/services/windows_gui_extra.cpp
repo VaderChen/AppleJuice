@@ -5,12 +5,19 @@
 #include "x64arm/unicode.hpp"
 #include "clipboard_formats.hpp"
 #include "x64arm/windows_cpu_time.hpp"
+#include <chrono>
+#include <atomic>
 #include <algorithm>
 #include <bit>
 #include <limits>
 #include <set>
 
 namespace x64arm {
+namespace detail {
+// 協調者上次向原生介面更新游標位置的時間（steady 奈秒）。worker 的 GetCursorInfo 在更新仍新鮮時直接讀 gui_ 狀態，見 cursor_info_worker_service。
+std::atomic<std::uint64_t>& cursor_refresh_stamp() noexcept {static std::atomic<std::uint64_t> stamp{0};return stamp;}
+std::uint64_t cursor_steady_ns() noexcept {return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
+}
 namespace {
 std::int32_t signed_word(std::uint64_t value) {
     return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(value));
@@ -635,6 +642,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_extra(
         if(!arg(0)){if(!native)fail(87);}
         else if(!native && memory.load(GuestAddress{arg(0)},32)!=size)fail(87);
         else {memory.check(GuestAddress{arg(0)},size,Access::Write);if(native_gui_)if(const auto position=native_gui_->cursor_position())gui_.pointer_position=*position;
+            detail::cursor_refresh_stamp().store(detail::cursor_steady_ns(),std::memory_order_release);
             memory.store(GuestAddress{arg(0)+4},32,(native || gui_.cursor) && gui_.cursor_count>=0?1:0);memory.store(GuestAddress{arg(0)+8},x86_?32:64,gui_.cursor);
             memory.store(GuestAddress{arg(0)+point},32,static_cast<std::uint32_t>(gui_.pointer_position[0]));memory.store(GuestAddress{arg(0)+point+4},32,static_cast<std::uint32_t>(gui_.pointer_position[1]));result=1;}
     } else if (symbol == "GetCursorPos" || symbol == "GetPhysicalCursorPos") {

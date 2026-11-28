@@ -129,6 +129,13 @@ public:
     // heap 與 placed 資源同樣只建立 Metal 物件（heap 內部自行加鎖），不碰編碼狀態。
     std::shared_ptr<GraphicsHeap> graphics_heap(std::uint64_t size,bool zeroed) override {return inner_->graphics_heap(size,zeroed);}
     std::shared_ptr<GraphicsResource> graphics_resource_placed(const GraphicsResourceDesc& desc,const std::shared_ptr<GraphicsHeap>& heap,std::uint64_t offset) override {return inner_->graphics_resource_placed(desc,heap,offset);}
+    bool graphics_tiled_supported() override {return inner_->graphics_tiled_supported();}
+    std::shared_ptr<GraphicsResource> graphics_resource_reserved(const GraphicsResourceDesc& desc,std::uint64_t length) override {return inner_->graphics_resource_reserved(desc,length);}
+    GraphicsTiling graphics_resource_tiling(const std::shared_ptr<GraphicsResource>& resource) override {return inner_->graphics_resource_tiling(resource);}
+    // 對映更新與命令錄製同序：排在之前張貼的繪製／複製之後，於命令執行緒提交。
+    void graphics_update_tile_mappings(const std::shared_ptr<GraphicsResource>& resource,const std::shared_ptr<GraphicsHeap>& heap,std::vector<GraphicsTileMapping> operations) override {
+        post([this,resource,heap,operations=std::move(operations)]() mutable {inner_->graphics_update_tile_mappings(resource,heap,std::move(operations));});
+    }
     GraphicsResourceAllocation graphics_resource_allocation(const GraphicsResourceDesc& desc) override {return inner_->graphics_resource_allocation(desc);}
     void graphics_submission_depth(std::uint32_t depth) override {graphics_sync();inner_->graphics_submission_depth(depth);}
     static bool direct_capability_queries(){

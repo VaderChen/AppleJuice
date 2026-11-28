@@ -30,7 +30,7 @@ struct MsiState {
         std::u16string path;std::uint64_t file{},busy{};std::uint32_t mode{};bool failed{};
         bool operator==(const Document&)const=default;
     };
-    enum class Kind {Open,Stream,Commit,Product,Component};
+    enum class Kind {Open,Stream,Commit,Product,Component,Verify};
     enum class Phase {Start,Opened,Size,Read,Destination,SeekBody,WriteBody,FlushBody,SeekHeader,WriteHeader,Flush,
                       RestoreSeek,RestoreWrite,RestoreEndSeek,RestoreEnd,RestoreFlush,RegistryStart,RegistryOpen,RegistrySize,RegistryRead,RegistryClose,ComponentAttributes,ComponentKey,ComponentValue};
     struct Location {std::uint64_t root{};std::u16string path;bool installed{},machine{};bool operator==(const Location&)const=default;};

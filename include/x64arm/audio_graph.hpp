@@ -1,6 +1,7 @@
 #pragma once
 #include "x64arm/audio.hpp"
 #include <array>
+#include <functional>
 #include <optional>
 
 namespace x64arm::audio {
@@ -15,6 +16,12 @@ public:
     struct Format {unsigned channels{2},rate{48000},bits{16};bool floating{};unsigned channel_mask{};};
     struct Packet {
         std::vector<std::uint8_t> pcm;
+        // 逐區塊延後解碼（各區塊獨立的壓縮來源，如 ADPCM）：設定 decode 時 pcm 是原始資料，每 block_input 位元組解成 block_output 位元組，
+        // decoded_bytes 是解碼後總量。submit 把原始資料移到 raw，混音走到哪個區塊才解哪個區塊（整段一次解碼會讓長音樂停頓數百毫秒）。
+        // 解碼失敗的區塊以靜音播出。Submit 的範圍檢查以 decoded_bytes 為準。
+        std::function<std::vector<std::uint8_t>(std::span<const std::uint8_t>)> decode;
+        std::size_t decoded_bytes{},block_input{},block_output{};
+        std::vector<std::uint8_t> raw;std::vector<bool> ready;
         unsigned play_begin{},play_length{},loop_begin{},loop_length{},loop_count{};
         std::uint64_t context{};bool end_stream{},legacy_loop_count{};
     };

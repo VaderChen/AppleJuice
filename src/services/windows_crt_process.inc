@@ -72,11 +72,26 @@ if(symbol=="_cwait"){error(10,6);crt_call.return_to(state,invalid);return std::n
 #endif
 #if !defined(_WIN32)
 if(symbol=="_pclose"){
-    // 關閉管線端後等待子程序，回傳值與 _cwait 相同是子程序的結束狀態。
-    if(!processes_ || !processes_->crt_pipes.contains(crt_call(0))){error(22);crt_call.return_to(state,invalid);return std::nullopt;}
-    const auto child=processes_->crt_pipes.at(crt_call(0));processes_->crt_pipes.erase(crt_call(0));
-    (void)nested_service(state,memory,"crt","fclose",{crt_call(0)});
-    auto& pending=processes_->crt_waits[threads_.current];pending={child,0,false};return finish_wait(pending);
+    // FILE 的緩衝資料可能須等候管線容量；關閉寫入端後，讀取端才會收到 EOF。
+    return nested_continuation(state,memory,"CrtPipeClose",[this,service](GuestState& saved,GuestMemory& mem)->service_callback::Task<std::optional<std::uint32_t>>{
+        const WindowsCall call(saved,mem,service);
+        const auto stream=call(0);
+        std::uint32_t result=UINT32_MAX;
+        if(processes_ && processes_->crt_pipes.contains(stream)){
+            const auto child=processes_->crt_pipes.at(stream);
+            processes_->crt_pipes.erase(stream);
+            GuestScratch scratch(*this,mem,saved);
+            const auto status=scratch.allocate(4);
+            (void)co_await service_callback::call_value(resolve("ucrtbase.dll","fclose").value,{stream});
+            const auto waited=co_await service_callback::call_value(resolve("ucrtbase.dll","_cwait").value,{status,child,0});
+            if(waited==child && status)result=static_cast<std::uint32_t>(mem.load(GuestAddress{status},32));
+            else if(!status)mem.store(GuestAddress{runtime_.errno_cell},32,12);
+        }else{
+            mem.store(GuestAddress{runtime_.errno_cell},32,22);
+            mem.store(GuestAddress{crt_os_error::cell(runtime_.errno_cell)},32,0);
+        }
+        call.return_to(saved,result);co_return std::nullopt;
+    });
 }
 if(symbol=="_popen" || symbol=="_wpopen"){
     const bool wide_text=symbol=="_wpopen";
@@ -116,12 +131,18 @@ if(symbol=="_popen" || symbol=="_wpopen"){
             if(!created){os_error(last_error_);(void)nested_service(state,memory,"kernel32.dll","CloseHandle",{ours});}
             else{
                 const auto child=memory.load(GuestAddress{process},bits);close(memory.load(GuestAddress{process+pointer},bits));
-                const bool binary=mode.find(u'b')!=mode.npos;
-                const auto descriptor=nested_service(state,memory,"crt","_open_osfhandle",{ours,(reading?0U:1U)|(binary?0x8000U:0x4000U)});
+                const bool binary=mode.find(u'b')!=mode.npos || (mode.find(u't')==mode.npos &&
+                    memory.load(crt_file_mode_cell(state,memory,service.family,"_fmode"),32)==0x8000);
+                const auto descriptor=nested_service(state,memory,"crt","_open_osfhandle",{ours,0x80U|(reading?0U:1U)|(binary?0x8000U:0x4000U)});
                 std::vector<std::uint8_t> text_mode{static_cast<std::uint8_t>(reading?'r':'w'),static_cast<std::uint8_t>(binary?'b':'t'),0};
                 memory.write(GuestAddress{text},text_mode);
-                if(static_cast<std::uint32_t>(descriptor)!=UINT32_MAX)stream=nested_service(state,memory,"crt","_fdopen",{descriptor,text});
-                if(stream)processes_->crt_pipes[stream]=child;else close(child);
+                if(static_cast<std::uint32_t>(descriptor)!=UINT32_MAX)stream=nested_service(state,memory,service.family,"_fdopen",{descriptor,text});
+                if(stream)processes_->crt_pipes[stream]=child;
+                else{
+                    if(static_cast<std::uint32_t>(descriptor)!=UINT32_MAX)(void)nested_service(state,memory,"crt","_close",{descriptor});
+                    else (void)nested_service(state,memory,"kernel32.dll","CloseHandle",{ours});
+                    close(child);
+                }
             }
         }
     }catch(...){(void)free_heap(memory,scratch,state);throw;}

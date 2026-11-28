@@ -17,6 +17,17 @@
 // - ApiSetQueryApiSetPresence／Ex：與 IsApiSetImplemented 同一張 API Set 對應表；IsInSchema 為表中有對應，Present 再要求承接模組已內建。
 // - NtAlertMultipleThreadByThreadId（Zw*）：對 MultipleThreadId 陣列逐一呼叫 NtAlertThreadByThreadId，回傳第一個失敗狀態。
 // - RtlQueryPackageIdentity：沙箱程序沒有 MSIX 套件身分，與 GetCurrentPackageFullName 一致回 STATUS_NOT_FOUND，Packaged 為 FALSE。
+// - 需要特權的系統控制（Nt*／Zw*）：先核對參數，再以目前有效權杖核對特權是否「已啟用」，未持有回 STATUS_PRIVILEGE_NOT_HELD。
+//   NtShutdownSystem（SeShutdownPrivilege；ShutdownNoReboot／Reboot／PowerOff 轉 ExitWindowsEx 的 SHUTDOWN／REBOOT／POWEROFF）、
+//   NtInitiatePowerAction（同一特權；PowerActionShutdown／ShutdownReset／ShutdownOff 走同一條關機路徑，None 成功，
+//   Sleep／Hibernate 沒有可用的睡眠狀態回 STATUS_NOT_SUPPORTED）、NtLoadDriver／NtUnloadDriver（SeLoadDriverPrivilege；沙箱沒有
+//   核心驅動程式載入器，持有特權時服務鍵一律 STATUS_OBJECT_NAME_NOT_FOUND）、NtCreatePagingFile（SeCreatePagefilePrivilege；
+//   持有時沒有可設定的分頁檔，STATUS_NOT_SUPPORTED）、NtDisplayString（SeTcbPrivilege；持有時寫到標準錯誤輸出）、
+//   NtSetLdtEntries（沒有可設定的 LDT，與 64 位元 Windows 相同回 STATUS_NOT_IMPLEMENTED）。
+// - kernel32 AWE：AllocateUserPhysicalPages／AllocateUserPhysicalPagesNuma／FreeUserPhysicalPages／MapUserPhysicalPages。
+//   依序核對程序 handle（只接受目前程序）、指標與 SeLockMemoryPrivilege（一般使用者權杖沒有，ERROR_PRIVILEGE_NOT_HELD）；
+//   沒有 AWE 區域可對應，MapUserPhysicalPages 對任何位址都是 ERROR_INVALID_PARAMETER。持有特權時沒有可鎖定的實體頁配額，
+//   配置以 ERROR_NO_SYSTEM_RESOURCES 失敗、頁數寫回 0。
 // - NtSetInformationVirtualMemory（Zw*）：VmPrefetchInformation（0）轉 PrefetchVirtualMemory（旗標 ULONG 必須為 0）；其他類別 STATUS_INVALID_INFO_CLASS。
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
@@ -48,7 +59,13 @@ std::span<const WindowsServiceDescriptor> ntdll_extras_service_descriptors(){
         {"ntdll.dll","NtAreMappedFilesTheSame",2},{"ntdll.dll","ZwAreMappedFilesTheSame",2},{"kernel32.dll","Heap32First",3},{"kernel32.dll","Heap32Next",1},
         {"ntdll.dll","ApiSetQueryApiSetPresence",2},{"ntdll.dll","ApiSetQueryApiSetPresenceEx",3},
         {"ntdll.dll","NtAlertMultipleThreadByThreadId",4,0,0,0xa},{"ntdll.dll","ZwAlertMultipleThreadByThreadId",4,0,0,0xa},{"ntdll.dll","RtlQueryPackageIdentity",6},
-        {"ntdll.dll","NtSetInformationVirtualMemory",6,0,0,0x22},{"ntdll.dll","ZwSetInformationVirtualMemory",6,0,0,0x22}};
+        {"ntdll.dll","NtSetInformationVirtualMemory",6,0,0,0x22},{"ntdll.dll","ZwSetInformationVirtualMemory",6,0,0,0x22},
+        {"ntdll.dll","NtShutdownSystem",1},{"ntdll.dll","ZwShutdownSystem",1},{"ntdll.dll","NtInitiatePowerAction",4},{"ntdll.dll","ZwInitiatePowerAction",4},
+        {"ntdll.dll","NtLoadDriver",1},{"ntdll.dll","ZwLoadDriver",1},{"ntdll.dll","NtUnloadDriver",1},{"ntdll.dll","ZwUnloadDriver",1},
+        {"ntdll.dll","NtCreatePagingFile",4},{"ntdll.dll","ZwCreatePagingFile",4},{"ntdll.dll","NtDisplayString",1},{"ntdll.dll","ZwDisplayString",1},
+        {"ntdll.dll","NtSetLdtEntries",6},{"ntdll.dll","ZwSetLdtEntries",6},
+        {"kernel32.dll","AllocateUserPhysicalPages",3},{"kernel32.dll","AllocateUserPhysicalPagesNuma",4},{"kernel32.dll","FreeUserPhysicalPages",3},
+        {"kernel32.dll","MapUserPhysicalPages",3}};
     return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_ntdll_extras(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
@@ -85,6 +102,74 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_extras(GuestState& st
             const auto host=windows_api_set_host(contract);const bool in_schema=(contract.starts_with("api-ms-") || contract.starts_with("ext-ms-")) && host!=contract;
             m.store(GuestAddress{present_at},8,in_schema && builtin_module(host)?1U:0U);if(extended)m.store(GuestAddress{schema_at},8,in_schema?1U:0U);
             co_return done(0);
+        }
+        // 需要特權的系統控制：參數 → 特權（須已啟用）→ 動作。
+        constexpr std::uint32_t privilege_not_held=0xc0000061U,not_supported=0xc00000bbU,not_implemented=0xc0000002U,access_violation_status=0xc0000005U;
+        const auto privileged=[&](std::uint64_t luid){return runtime_.token_objects.at(effective_token_id()).has_privilege(luid,true);};
+        // UNICODE_STRING 參數：指標、長度（偶數、不超過 MaximumLength）與緩衝區可讀。
+        const auto unicode_argument=[&](std::uint64_t at)->std::optional<std::u16string>{
+            if(!at)return std::nullopt;
+            const auto length=static_cast<std::uint32_t>(m.load(GuestAddress{at},16)),maximum=static_cast<std::uint32_t>(m.load(GuestAddress{at+2},16));
+            const auto buffer=m.load(GuestAddress{at+unit},bits);
+            if(length%2 || length>maximum || (length && !buffer))return std::nullopt;
+            std::u16string text;for(std::uint32_t i=0;i<length;i+=2)text.push_back(static_cast<char16_t>(m.load(GuestAddress{buffer+i},16)));
+            return text;
+        };
+        if(name=="ShutdownSystem" || name=="InitiatePowerAction"){
+            // SHUTDOWN_ACTION：0 NoReboot、1 Reboot、2 PowerOff。POWER_ACTION：0 None、2 Sleep、3 Hibernate、4 Shutdown、5 ShutdownReset、6 ShutdownOff。
+            const bool power=name=="InitiatePowerAction";const auto action=static_cast<std::uint32_t>(call(0));
+            if(power?(action>7 || static_cast<std::uint32_t>(call(1))>7):action>2)co_return done(status_invalid_parameter);
+            if(!privileged(19))co_return done(privilege_not_held);
+            if(power && action==0)co_return done(0);
+            if(power && action<4)co_return done(not_supported);
+            if(power && action==7)co_return done(not_supported); // PowerActionWarmEject：沒有可退出的裝置。
+            const auto kind=power?action-4:action;
+            const std::uint64_t flags=kind==1?2U:kind==2?8U:1U; // EWX_REBOOT／EWX_POWEROFF／EWX_SHUTDOWN
+            const auto ok=co_await win32("user32.dll","ExitWindowsEx",{flags,0});
+            co_return done(ok?0U:last_error()==1314?privilege_not_held:0xc0000001U);
+        }
+        if(name=="LoadDriver" || name=="UnloadDriver"){
+            std::optional<std::u16string> service_key;
+            try{service_key=unicode_argument(call(0));}catch(const MemoryFault&){co_return done(access_violation_status);}
+            if(!service_key)co_return done(status_invalid_parameter);
+            if(!privileged(10))co_return done(privilege_not_held);
+            co_return done(0xc0000034U); // STATUS_OBJECT_NAME_NOT_FOUND：沒有核心驅動程式服務可載入。
+        }
+        if(name=="CreatePagingFile"){
+            // (PUNICODE_STRING PageFileName, PLARGE_INTEGER MinimumSize, PLARGE_INTEGER MaximumSize, ULONG Priority)
+            try{
+                if(!unicode_argument(call(0)) || !call(1) || !call(2))co_return done(status_invalid_parameter);
+                if(m.load(GuestAddress{call(1)},64)>m.load(GuestAddress{call(2)},64))co_return done(status_invalid_parameter);
+            }catch(const MemoryFault&){co_return done(access_violation_status);}
+            if(!privileged(15))co_return done(privilege_not_held);
+            co_return done(not_supported);
+        }
+        if(name=="DisplayString"){
+            std::optional<std::u16string> text;
+            try{text=unicode_argument(call(0));}catch(const MemoryFault&){co_return done(access_violation_status);}
+            if(!text)co_return done(status_invalid_parameter);
+            if(!privileged(7))co_return done(privilege_not_held);
+            const auto bytes=utf16_to_utf8(*text);std::fwrite(bytes.data(),1,bytes.size(),stderr);
+            co_return done(0);
+        }
+        if(name=="SetLdtEntries")co_return done(not_implemented);
+        if(name=="AllocateUserPhysicalPages" || name=="AllocateUserPhysicalPagesNuma" || name=="FreeUserPhysicalPages" || name=="MapUserPhysicalPages"){
+            // Win32 介面：BOOL＋LastError（不經 done 還原）。
+            const auto fail=[&](std::uint32_t error){m.store(GuestAddress{error_at},32,error);last_error_=error;return finish(0);};
+            if(name=="MapUserPhysicalPages"){
+                // (PVOID VirtualAddress, ULONG_PTR NumberOfPages, PULONG_PTR PageArray)：位址必須落在 MEM_PHYSICAL 配置的 AWE 區域內。
+                co_return fail(87);
+            }
+            if(!current_process_handle(call(0)))co_return fail(process_object_type(call(0))==u"Process"?5U:6U);
+            if(!call(1) || !call(2))co_return fail(87);
+            std::uint64_t pages=0;
+            try{pages=m.load(GuestAddress{call(1)},bits);m.check(GuestAddress{call(1)},unit,Access::Write);if(pages)m.check(GuestAddress{call(2)},unit,name=="FreeUserPhysicalPages"?Access::Read:Access::Write);}
+            catch(const MemoryFault&){co_return fail(998);}
+            if(name=="AllocateUserPhysicalPagesNuma" && static_cast<std::uint32_t>(call(3))!=UINT32_MAX && static_cast<std::uint32_t>(call(3))!=0)co_return fail(87);
+            if(!privileged(4))co_return fail(1314);
+            if(name=="FreeUserPhysicalPages"){if(pages)co_return fail(87);co_return finish(1);} // 沒有配置過的頁框可釋放。
+            m.store(GuestAddress{call(1)},bits,0);
+            co_return fail(1450);
         }
         if(name=="AlertMultipleThreadByThreadId"){
             const auto ids=call(0);const auto count=static_cast<std::uint32_t>(call(1));

@@ -1,3 +1,6 @@
+#include "nt_time_bias.h"
+#include "msvcp_sync_objects.hpp"
+#include "windows_callback_stack.hpp"
 #include "ansi_codepage.hpp"
 #include "service_callback_task.hpp"
 #include "guest_counted_string.hpp"
@@ -18,6 +21,8 @@
 #include "x64arm/decoder.hpp"
 #include "x64arm/shared_job.hpp"
 #include "guest_concrt_queue.hpp"
+#include "concrt_identity.hpp"
+#include "msvc_rtti_storage.hpp"
 #include "guest_concrt_queue_code.hpp"
 #include "resource_directory.hpp"
 #include "default_pipe_acl.hpp"
@@ -97,7 +102,8 @@ std::u16string native_string(const GuestMemory& memory,std::uint64_t address,boo
 }
 ObjectAttributes object_attributes(const GuestMemory& memory,std::uint64_t address,bool x86,bool optional=false,bool file_qos=false,bool exclusive=false){
     if(!address){if(optional)return {};throw NativeError{0xc000000dU};}
-    if(std::getenv("X64ARM_TRACE_OBJECT_ATTRIBUTES")){
+    static const bool trace_attributes=std::getenv("X64ARM_TRACE_OBJECT_ATTRIBUTES")!=nullptr; // 每次 Nt 物件呼叫都會經過這裡，只讀一次。
+    if(trace_attributes){
         const unsigned unit=x86?4U:8U;
         std::fprintf(stderr,"[object_attributes] address=%llx length=%llx",static_cast<unsigned long long>(address),static_cast<unsigned long long>(memory.load(GuestAddress{address},32)));
         for(unsigned i=1;i<6;++i)std::fprintf(stderr," field%u=%llx",i,static_cast<unsigned long long>(memory.load(GuestAddress{address+i*unit},x86?32:64)));
@@ -118,7 +124,7 @@ ObjectAttributes object_attributes(const GuestMemory& memory,std::uint64_t addre
     if(pointer(2))result.name=native_string(memory,pointer(2),x86);return result;
 }
 }
-// 映射 ConcRT concurrent_queue 基底的客體常式映像；映像沒有匯入表，宿主入口在映射前寫進 guest_concrt_host[]，之後整個映像唯讀。
+// 映射 ConcRT concurrent_queue 基底的客體常式映像；映像沒有匯入表，宿主入口在映射前寫進 guest_concrt_host[]，只有獨立的識別碼區段可寫。
 void concrt_queue::initialize(GuestMemory& memory,std::map<std::uint64_t,RuntimeImage>& images,bool x86,std::uint64_t gateway,
                               const std::array<std::uint64_t,CONCRT_QUEUE_HOST_COUNT>& host){
     const auto bytes=x86?std::span<const std::uint8_t>{image_x86}:std::span<const std::uint8_t>{image_x64};
@@ -134,15 +140,49 @@ void concrt_queue::initialize(GuestMemory& memory,std::map<std::uint64_t,Runtime
     };
     auto image=parsed.runtime;image.private_code=true;image.path=u"[guest-concrt-queue]";image.export_names.clear();image.export_ordinals.clear();
     for(const auto& binding:bindings)image.export_names.emplace(std::string(x86?binding.x86:binding.x64),native(binding.native));
-    const std::uint64_t cells=native("guest_concrt_host");const unsigned unit=x86?4U:8U;
-    const auto data=std::find_if(parsed.mappings.begin(),parsed.mappings.end(),[&](const PeMapping& mapping){
-        return cells>=mapping.rva && cells-mapping.rva+unit*host.size()<=mapping.bytes.size();});
-    if(data==parsed.mappings.end())throw std::logic_error("Concrt 佇列常式的宿主入口表不在已初始化資料區");
-    for(std::size_t index=0;index<host.size();++index){
-        if(!host[index] || (x86 && host[index]>UINT32_MAX))throw std::logic_error("Concrt 佇列常式的宿主入口無效");
-        for(unsigned n=0;n<unit;++n)data->bytes[cells-data->rva+index*unit+n]=static_cast<std::uint8_t>(host[index]>>(8*n));
+    for(const auto& e:container_exports)
+        image.export_names.emplace(std::string(e.binding.native),native(e.binding.native));
+    image.export_names.emplace(capture_stack.native,native(capture_stack.native));
+    for(const auto& p:concrt_identity::providers)
+        for(const auto name:{p.init,p.init_id,p.increment})
+            if(!name.empty())image.export_names.emplace(std::string(name),native(name));
+    const unsigned unit=x86?4U:8U;
+    const auto slot=[&](std::uint32_t rva,std::size_t size){
+        for(auto& mapping:parsed.mappings){
+            if(rva<mapping.rva)continue;
+            const auto offset=rva-mapping.rva;
+            if(offset<=mapping.bytes.size() && size<=mapping.bytes.size()-offset)
+                return std::span(mapping.bytes).subspan(offset,size);
+        }
+        throw std::logic_error("ConcRT 映像資料超出區段");
+    };
+    const auto put=[&](std::uint32_t rva,std::uint64_t value){
+        auto target=slot(rva,unit);
+        if(!value || (x86 && value>UINT32_MAX))throw std::logic_error("ConcRT 映像入口無效");
+        for(unsigned n=0;n<unit;++n)target[n]=static_cast<std::uint8_t>(value>>(8*n));
+    };
+    const auto cells=native("guest_concrt_host");
+    for(unsigned i=0;i<host.size();++i)put(cells+i*unit,host[i]);
+
+    const auto meta=native("identity_rtti"),tables=native("identity_tables");
+    msvc_rtti::Storage rtti(unit);
+    // 讓 x64 locator 的 self RVA 與真正的映像基址一致。
+    rtti.bytes.resize(meta);
+    const auto locator=rtti.add({{{".?AV_Runtime_object@details@Concurrency@@"}}});
+    rtti.relocate(base);
+    const auto bytes_used=rtti.bytes.size()-meta;
+    if(bytes_used>CONCRT_IDENTITY_RTTI_BYTES)throw std::logic_error("ConcRT RTTI 空間不足");
+    std::ranges::copy(std::span(rtti.bytes).subspan(meta),slot(meta,bytes_used).begin());
+    for(unsigned i=0;i<4;++i){
+        put(tables+2*i*unit,base+locator);
+        put(tables+(2*i+1)*unit,base+native("identity_get"));
     }
-    for(auto& mapping:parsed.mappings)mapping.permissions=(mapping.permissions&permission(Access::Execute))?read_execute:permission(Access::Read);
+
+    const auto counters=native("identity_counters");
+    for(auto& mapping:parsed.mappings){
+        if(mapping.rva==counters && mapping.permissions==read_write)continue;
+        mapping.permissions=(mapping.permissions&permission(Access::Execute))?read_execute:permission(Access::Read);
+    }
     map_pe_image(memory,parsed);images.emplace(base,std::move(image));
 }
 // 物件命名空間（windows_object_namespace.inc）：目錄、符號連結、私有命名空間與邊界描述元。
@@ -228,6 +268,9 @@ std::span<const WindowsServiceDescriptor> nt_native_service_descriptors(){
         {"msvcp140.dll","_Cnd_signal",1,0,0,0,true},
         {"msvcp140.dll","_Cnd_broadcast",1,0,0,0,true},
         {"msvcp140.dll","_Thrd_yield",0,0,0,0,true},
+        {"msvcp110.dll","_Mtx_timedlock",2,0,0,0,true},
+        {"msvcp120.dll","_Mtx_timedlock",2,0,0,0,true},
+        {"msvcp140.dll","_Mtx_timedlock",2,0,0,0,true},
         {"msvcp140.dll","_Mtx_trylock",1,0,0,0,true},
         {"msvcp140.dll","_Mtx_current_owns",1,0,0,0,true},
         {"msvcp140.dll","_Mtx_clear_owner",1,0,0,0,true},
@@ -244,6 +287,9 @@ std::span<const WindowsServiceDescriptor> nt_native_service_descriptors(){
         {"msvcp140.dll","_Thrd_id",0,0,0,0,true},
         {"msvcp140.dll","_Thrd_hardware_concurrency",0,0,0,0,true},
         {"msvcp140.dll","_Thrd_sleep",1,0,0,0,true},
+        {"msvcp110.dll","_Thrd_exit",1,0,0,0,true},{"msvcp110.dll","_Thrd_abort",1,0,0,0,true},
+        {"msvcp120.dll","_Thrd_exit",1,0,0,0,true},{"msvcp120.dll","_Thrd_abort",1,0,0,0,true},
+        {"msvcp140.dll","_Thrd_exit",1,0,0,0,true},{"msvcp140.dll","_Thrd_abort",1,0,0,0,true},
         {"msvcp140.dll","_Thrd_detach",1,1,0,0,true},
         {"msvcp140.dll","_Thrd_join",2,1,0,0,true},
         {"msvcp140.dll","_Thrd_start",3,0,0,0,true},
@@ -283,6 +329,7 @@ std::span<const WindowsServiceDescriptor> nt_native_service_descriptors(){
         {"msvcp140.dll","?_Release_chore@details@Concurrency@@YAXPEAU_Threadpool_chore@12@@Z",1,0,0,0,true},{"msvcp140.dll","?_Release_chore@details@Concurrency@@YAXPAU_Threadpool_chore@12@@Z",1,0,0,0,true},
         {"msvcp140.dll","?_Execute_once@std@@YAHAEAUonce_flag@1@P6AHPEAX1PEAPEAX@Z1@Z",3,0,0,0,true},
         {"msvcp140.dll","?_Execute_once@std@@YAHAAUonce_flag@1@P6GHPAX1PAPAX@Z1@Z",3,0,0,0,true},
+        {"ndis.sys","NdisAnsiStringToUnicodeString",2},
         {"ntdll.dll","RtlAnsiStringToUnicodeString",3,0,0,0x4},{"ntdll.dll","RtlCompareUnicodeString",3,0,0,0x4},{"ntdll.dll","RtlEqualUnicodeString",3,0,0,0x4},
         {"ntdll.dll","RtlFreeUnicodeString",1},{"ntdll.dll","RtlGetLastNtStatus",0}
         ,{"ntdll.dll","RtlDetermineDosPathNameType_U",1},{"ntdll.dll","RtlIsDosDeviceName_U",1}
@@ -641,6 +688,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_native(GuestState& state
     const auto finish=[&](std::uint64_t status){if(name.starts_with("Nt"))threads_.items.at(threads_.current).last_native_status=static_cast<std::uint32_t>(status);last_error_=saved_error;call.return_to(state,status);return std::optional<std::uint32_t>{};};
     // Microsoft 明訂：未啟用 Application Verifier 時為 no-op；不可釋放、移轉或改變配置內容。
     if(name=="RtlDisownModuleHeapAllocation")return finish(0);
+    if(name=="RtlLocalTimeToSystemTime" || name=="RtlSystemTimeToLocalTime"){
+        const auto ticks=memory.load(GuestAddress{call(0)},64);
+        memory.store(GuestAddress{call(1)},64,nt_time::convert(memory,ticks,name=="RtlLocalTimeToSystemTime"));
+        return finish(0);
+    }
     const auto failure=[&](std::uint32_t status){return finish(name=="RtlDosPathNameToNtPathName_U" || name=="RtlGetFullPathName_U" || name=="RtlDetermineDosPathNameType_U" || name=="RtlIsDosDeviceName_U"?0:status);};
     NativeOperation op;op.symbol=name;op.saved_error=saved_error;for(unsigned i=0;i<service.arguments;++i)op.arguments[i]=call(i);
     const auto start=[&](std::string_view family,std::string_view symbol,std::vector<std::uint64_t> arguments){
@@ -876,13 +928,31 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_native(GuestState& state
             const auto count=std::min(a.size(),b.size());std::int32_t result=0;for(std::size_t i=0;i<count;++i)if(a[i]!=b[i]){result=static_cast<std::int32_t>(a[i])-b[i];break;}if(!result)result=static_cast<std::int32_t>(a.size()*2)-static_cast<std::int32_t>(b.size()*2);
             return finish(name=="RtlEqualUnicodeString"?result==0:static_cast<std::uint32_t>(result));
         }
-        if(name=="RtlAnsiStringToUnicodeString"){
-            const auto length=memory.load(GuestAddress{call(1)},16),maximum=memory.load(GuestAddress{call(1)+2},16),source=memory.load(GuestAddress{call(1)+unit},bits);if(length>maximum || (length && !source))return finish(0xc000000dU);
-            std::string bytes;for(std::uint64_t n=0;n<length;++n)bytes.push_back(static_cast<char>(memory.load(GuestAddress{source+n},8)));const auto converted=utf8_to_utf16(bytes);if(converted.size()>32766)return finish(0xc000000dU);
-            const auto encoded=utf16_bytes(converted);memory.check(GuestAddress{call(0)},unit*2,Access::Write);auto destination=memory.load(GuestAddress{call(0)+unit},bits);
-            if(call(2)){destination=allocate_heap(memory,encoded.size());if(!destination)return finish(0xc0000017U);memory.store(GuestAddress{call(0)+2},16,encoded.size());memory.store(GuestAddress{call(0)+unit},bits,destination);}
-            else if(memory.load(GuestAddress{call(0)+2},16)<encoded.size())return finish(0x80000005U);
-            memory.write(GuestAddress{destination},encoded);memory.store(GuestAddress{call(0)},16,converted.size()*2);return finish(0);
+        if(name=="RtlAnsiStringToUnicodeString" || name=="NdisAnsiStringToUnicodeString"){
+            const auto input=call(1),output=call(0);
+            const auto length=memory.load(GuestAddress{input},16);
+            const auto maximum=memory.load(GuestAddress{input+2},16);
+            const auto source=memory.load(GuestAddress{input+unit},bits);
+            if(length>maximum || (length && !source))return finish(0xc000000dU);
+            std::string bytes(length,'\0');
+            if(length)memory.read(GuestAddress{source},std::span(reinterpret_cast<std::uint8_t*>(bytes.data()),bytes.size()));
+            const auto converted=ansi_to_utf16_lossy(bytes);
+            if(converted.size()>32766)return finish(0xc00000f0U);
+            const auto encoded=utf16_bytes(converted);
+            memory.check(GuestAddress{output},unit*2,Access::Write);
+            memory.store(GuestAddress{output},16,encoded.size()-2);
+            std::uint64_t destination;
+            if(name=="RtlAnsiStringToUnicodeString" && (call(2)&255U)){
+                destination=allocate_heap(memory,encoded.size());
+                memory.store(GuestAddress{output+2},16,encoded.size());
+                memory.store(GuestAddress{output+unit},bits,destination);
+                if(!destination)return finish(0xc0000017U);
+            }else{
+                if(memory.load(GuestAddress{output+2},16)<encoded.size())return finish(0x80000005U);
+                destination=memory.load(GuestAddress{output+unit},bits);
+            }
+            memory.write(GuestAddress{destination},encoded);
+            return finish(0);
         }
         if(name=="RtlFreeUnicodeString"){const auto buffer=memory.load(GuestAddress{call(0)+unit},bits);if(buffer)(void)free_heap(memory,buffer,state);memory.write(GuestAddress{call(0)},std::vector<std::uint8_t>(unit*2));return finish(0);}
         if(name=="RtlCreateHeap"){
@@ -1208,8 +1278,20 @@ std::optional<std::uint32_t> WindowsServices::resume_nt_native(GuestState& state
     if(name.starts_with("_Mtx_") || name.starts_with("_Cnd_") || name.starts_with("_Thrd_") || name.starts_with("?_Execute_once@std@@")){
         // _Thrd_result：_Success 0、_Timedout 2、_Busy 3、_Error 4。
         std::uint64_t result=0;
-        const bool acquired=name=="_Mtx_lock" || name=="_Cnd_wait" || name=="_Cnd_timedwait" || (name=="_Mtx_trylock" && (value&0xffU));
-        if(name=="_Mtx_trylock" && !(value&0xffU))result=3;
+        const bool timed_mutex=name=="_Mtx_timedlock";
+        if(timed_mutex && !value && op.attributes){
+            // 超過 Win32 單次可表示的等待長度，依原絕對期限接續等待。
+            const auto remaining=msvcp_wait_milliseconds(memory,a[1]);
+            if(remaining){
+                op.attributes=remaining==0xfffffffeU;
+                const auto token=next_native_operation_++;native_operations_.emplace(token,op);
+                start_callbacks(state,memory,{{resolve("internal-sync","TryAcquireSRWLockExclusiveFor").value,
+                    {a[0]+2*unit,remaining}}},Continuation::NativeOperation,token);
+                return std::nullopt;
+            }
+        }
+        const bool acquired=name=="_Mtx_lock" || name=="_Cnd_wait" || name=="_Cnd_timedwait" || ((timed_mutex || name=="_Mtx_trylock") && (value&0xffU));
+        if((timed_mutex || name=="_Mtx_trylock") && !(value&0xffU))result=timed_mutex?2:3;
         if(name=="_Cnd_timedwait" && !value)result=last_error_==1460?2:4;
         if(name=="_Thrd_detach" && !value)result=4;
         // _Thrd_start 與 STL 相同：handle 寫回 _Thrd_t，建立失敗時 id 清為 0 並回 _Error。
@@ -1285,13 +1367,12 @@ std::optional<std::uint32_t> WindowsServices::resume_nt_native(GuestState& state
 // MSVCP 等待服務與 worker 上的 _Thrd_sleep 尾跳共用。
 namespace x64arm {
 std::uint32_t WindowsServices::msvcp_wait_milliseconds(GuestMemory& memory,std::uint64_t target) const {
-    constexpr std::int64_t limit=INT64_C(900000000000);
-    const auto seconds=std::clamp(std::bit_cast<std::int64_t>(memory.load(GuestAddress{target},64)),-limit,limit);
+    const auto seconds=std::bit_cast<std::int64_t>(memory.load(GuestAddress{target},64));
     const auto nanoseconds=static_cast<std::int32_t>(memory.load(GuestAddress{target+8},32));
-    const auto due=seconds*10000000+nanoseconds/100;
-    const auto now=static_cast<std::int64_t>(runtime_.system_filetime()-UINT64_C(116444736000000000));
-    if(due<=now)return 0;
-    return static_cast<std::uint32_t>(std::min<std::int64_t>((due-now+9999)/10000,0xfffffffe));
+    const auto due=(static_cast<__int128>(seconds)+11644473600LL)*1000000000+nanoseconds;
+    const auto remaining=due-static_cast<__int128>(runtime_.system_filetime())*100;
+    if(remaining<=0)return 0;
+    return static_cast<std::uint32_t>(std::min<__int128>((remaining+999999)/1000000,0xfffffffeU));
 }
 }
 namespace x64arm {

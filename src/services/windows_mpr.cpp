@@ -84,6 +84,18 @@ std::span<const WindowsServiceDescriptor> mpr_service_descriptors(){
         {"mpr.dll","WNetGetUniversalNameA",4},{"mpr.dll","WNetGetUniversalNameW",4}
     };return values;
 }
+network_resources::Credentials MprState::credentials_for(const std::string& scope,std::u16string_view server,
+        std::span<const std::uint8_t> effective_sid,std::span<const std::uint8_t> primary_sid) const {
+    const auto sessions=credentials.find(scope);
+    if(sessions!=credentials.end()){
+        const auto found=sessions->second.find(network_resources::canonical(std::u16string(server)));
+        if(found!=sessions->second.end())return found->second;
+    }
+    network_resources::Credentials value;
+    if(const auto account=security::resolve_account(effective_sid,primary_sid))value.user=utf8_to_utf16(account->name);
+    value.guest=value.user.empty();
+    return value;
+}
 void WindowsServices::set_network_resource_backend(std::shared_ptr<Backend> backend){if(!mpr_)mpr_=std::make_shared<MprState>();mpr_->backend=std::move(backend);}
 std::optional<std::uint32_t> WindowsServices::invoke_mpr(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto& symbol=service.symbol;const bool validate=symbol=="SHValidateUNC",wide=validate || symbol.ends_with('W');const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
@@ -191,17 +203,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_mpr(GuestState& state,Guest
         };
         const auto packed=[&](const Resource& row){PackedResource value;value.value=row;value.strings.resize(4);if(row.local)value.strings[0]=encode(*row.local);if(row.remote)value.strings[1]=encode(*row.remote);if(row.comment)value.strings[2]=encode(*row.comment);value.strings[3]=encode(row.provider);return value;};
         const auto credentials=[&](std::u16string_view server){
-            const auto sessions=mpr_->credentials.find(scope);
-            if(sessions!=mpr_->credentials.end()){
-                const auto found=sessions->second.find(canonical(std::u16string(server)));
-                if(found!=sessions->second.end())return found->second;
-            }
-            const auto account=security::resolve_account(runtime_.token_objects.at(effective_token_id()).user.sid,
-                                                         runtime_.token_objects.at(1).user.sid);
-            Credentials value;
-            if(account)value.user=utf8_to_utf16(account->name);
-            value.guest=value.user.empty();
-            return value;
+            return mpr_->credentials_for(scope,server,runtime_.token_objects.at(effective_token_id()).user.sid,
+                                         runtime_.token_objects.at(1).user.sid);
         };
         const auto external=[&]{if(!runtime_.network.external_io)throw HostCallFault("比較模式不允許原生網路資源 I/O");};
         const auto resolve_share=[&](const Path& path){

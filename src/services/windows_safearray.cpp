@@ -113,7 +113,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_safearray(GuestState& guest
             op.clear_value(12,arg(0));if(copying){op.copy_bytes(arg(0),temporary,op.variant_size);op.free(temporary);}return done(0);
         }
         if(creating || name=="SafeArrayAllocDescriptor" || name=="SafeArrayAllocDescriptorEx"){
-            const bool untyped=name=="SafeArrayAllocDescriptor",vector=name.find("Vector")!=std::string_view::npos;const auto type=untyped?0:d(0);const auto dims=untyped?d(0):vector?1:d(1);const auto output=creating?0:arg(untyped?1:2);if(!creating){if(!output)throw ArrayError{invalid};op.store(output,op.bits,0);}
+            const bool untyped=name=="SafeArrayAllocDescriptor",vector=name.find("Vector")!=std::string_view::npos;const auto type=untyped?0U:static_cast<std::uint16_t>(arg(0));const auto dims=untyped?d(0):vector?1:d(1);const auto output=creating?0:arg(untyped?1:2);if(!creating){if(!output)throw ArrayError{invalid};op.store(output,op.bits,0);}
             const auto p=op.descriptor(type,dims);if(creating){
                 if(vector){op.store(p+op.header,32,d(2));op.store(p+op.header+4,32,d(1));op.store(p+2,16,op.load(p+2,16)|0x10);}
                 else {if(!arg(2))throw ArrayError{invalid};for(unsigned i=0;i<dims;++i)op.copy_bytes(p+op.header+i*8,arg(2)+(dims-i-1)*8,8);}

@@ -247,7 +247,16 @@ if(propvariant_helper)try{
     }
     if(symbol=="PropVariantToGUID" || symbol=="VariantToGUID"){
         if(!arg(1))return finish(invalid_argument);memory.check(GuestAddress{arg(1)},16,Access::Write);memory.write(GuestAddress{arg(1)},std::vector<std::uint8_t>(16));
-        if(!arg(0))return finish(invalid_argument);const auto converted=change(read_variant(arg(0)),72,0);if(converted.first)return finish(converted.first);
+        if(!arg(0))return finish(invalid_argument);
+        if(type_at(arg(0))==0x2011U){
+            // SAFEARRAY(UI1) 的下界可非零。先檢查維度與長度，全部讀完再寫出 GUID。
+            const auto [data,count]=safe_vector(memory.load(GuestAddress{arg(0)+8},bits),1);
+            if(count!=16)return finish(type_mismatch);
+            std::array<std::uint8_t,16> guid;
+            memory.read(GuestAddress{data},guid);
+            memory.write(GuestAddress{arg(1)},guid);return finish(0);
+        }
+        const auto converted=change(read_variant(arg(0)),72,0);if(converted.first)return finish(converted.first);
         memory.write(GuestAddress{arg(1)},converted.second.payload);return finish(0);
     }
     if(symbol=="PropVariantToBSTR"){

@@ -3,6 +3,7 @@
 #include "x64arm/startup_profile.hpp"
 #include "com_agile_layout.h"
 #include "guest_com_agile.hpp"
+#include "atl_runtime_settings.hpp"
 #include "guest_com_agile_code.hpp"
 #include <algorithm>
 
@@ -36,8 +37,21 @@ void WindowsServices::initialize_guest_com_agile(GuestMemory& memory){
     const auto table=image.export_names.at("GuestServiceFallbacks");
     image.export_names.erase("GuestServiceFallbacks");
     const unsigned unit=x86_?4:8;
-    bool patched=false;
+    const auto atl_slots=image.export_names.at("AtlRegistrationSlots");
+    image.export_names.erase("AtlRegistrationSlots");
+    bool patched=false,atl_patched=false;
     for(auto& mapping:parsed.mappings){
+        if(atl_slots>=mapping.rva && atl_slots-mapping.rva<mapping.bytes.size()){
+            for(const auto& version:atl::versions){
+                if(version.registration_slot<0)continue;
+                const auto pos=atl_slots-mapping.rva+static_cast<unsigned>(version.registration_slot)*unit;
+                if(pos+unit>mapping.bytes.size() || (mapping.permissions&permission(Access::Execute)))
+                    throw std::logic_error("ATL 設定指標表的區段不正確");
+                const auto cell=atl_registration_address(version.dll);
+                for(unsigned byte=0;byte<unit;++byte)mapping.bytes[pos+byte]=static_cast<std::uint8_t>(cell.value>>(byte*8));
+            }
+            atl_patched=true;
+        }
         if(table>=mapping.rva && table-mapping.rva<mapping.bytes.size()){
             const auto at=table-mapping.rva;
             static constexpr struct { const char *family, *symbol; } targets[]{
@@ -53,7 +67,8 @@ void WindowsServices::initialize_guest_com_agile(GuestMemory& memory){
                 {"user32.dll","OemToCharA"}, {"user32.dll","OemToCharW"},
                 {"user32.dll","CharToOemBuffA"}, {"user32.dll","CharToOemBuffW"},
                 {"user32.dll","OemToCharBuffA"}, {"user32.dll","OemToCharBuffW"},
-                {"kernel32.dll","GetACP"}
+                {"kernel32.dll","GetACP"},
+                {"internal-atl-metric","AtlHiMetricToPixel"},{"internal-atl-metric","AtlPixelToHiMetric"}
             };
             if(mapping.bytes.size()-at<std::size(targets)*unit || (mapping.permissions&permission(Access::Execute)))
                 throw std::logic_error("常駐服務慢路徑表的區段不正確");
@@ -72,6 +87,7 @@ void WindowsServices::initialize_guest_com_agile(GuestMemory& memory){
             shell_instance_explorer_=base+slot;
         }else mapping.permissions=(mapping.permissions&permission(Access::Execute))?read_execute:permission(Access::Read);
     }
+    if(!atl_patched)throw std::logic_error("ATL 設定指標表未映射");
     if(!patched)throw std::logic_error("常駐服務慢路徑表未映射");
     if(!shell_instance_explorer_)throw std::logic_error("程序參照槽未映射");
     map_pe_image(memory,parsed);runtime_.builtin_images.emplace(base,std::move(image));

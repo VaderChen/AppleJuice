@@ -1,6 +1,6 @@
 // 只保存不依賴 Metal 裝置的翻譯結果。LC_UUID 由共用快取驗證；Metal 函式仍由目前裝置建立。
-constexpr std::uint32_t metal_hlslcc_record_version=2;
-static_assert(std::is_trivially_copyable_v<GraphicsBinding> && sizeof(GraphicsBinding)==8*sizeof(std::uint32_t));
+constexpr std::uint32_t metal_hlslcc_record_version=3; // 3：GraphicsBinding 增加 typed_array。
+static_assert(std::is_trivially_copyable_v<GraphicsBinding> && sizeof(GraphicsBinding)==9*sizeof(std::uint32_t));
 
 std::vector<std::uint8_t> encode_metal_hlslcc_shader(const MetalShader& shader){
     std::vector<std::uint8_t> bytes;

@@ -43,6 +43,17 @@ std::uint32_t WindowsServices::standard_file_type(unsigned stream) const {
 #endif
     return console_handle(0x100+stream)?2U:3U;
 }
+std::uint32_t WindowsServices::windows_file_type(std::uint64_t handle) const {
+    if(handle>=0x100 && handle<=0x102 && standard_open_[handle-0x100])
+        return standard_file_type(static_cast<unsigned>(handle-0x100));
+    if(bluetooth_handle(handle) || console_handle(handle))return 2;
+    if(runtime_.network.sockets.contains(handle))return 3;
+    const auto found=files_.find(handle);
+    if(found==files_.end())return 0;
+    const auto& file=found->second;
+    if(file.serial || file.hid || (file.native && file.native->null_device()))return 2;
+    return file.pipe?3:1;
+}
 FileInformation WindowsServices::file_handle_information(std::uint64_t handle) {
     if(handle>=0x100 && handle<=0x102){
         const auto stream=static_cast<unsigned>(handle-0x100);

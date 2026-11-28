@@ -1,3 +1,9 @@
+#include "named_object_file_name.hpp"
+#include <csignal>
+#if !defined(_WIN32)
+#include <signal.h>
+#include <unistd.h>
+#endif
 #include "x64arm/shared_event.hpp"
 #include "x64arm/shared_wake.hpp"
 #include "shared_object_lifetime.hpp"
@@ -39,11 +45,7 @@ static_assert(sizeof(EventHeader)==552 && offsetof(EventHeader,maximum)==548);
 static_assert(sizeof(EventHeader)<=detail::named_object_page_hint_offset);
 static_assert(std::atomic_ref<std::uint32_t>::is_always_lock_free);
 std::uint32_t error_code(){return errno==ENOENT?2U:errno==EACCES || errno==EPERM?5U:errno==ENOMEM || errno==ENOSPC?8U:87U;}
-std::string object_name(std::u16string_view name) {
-    std::uint64_t a=14695981039346656037ULL,b=0x84222325cbf29ce4ULL;
-    for(auto c:name){a=(a^c)*1099511628211ULL;b=(b^(c+1U))*0x100000001b3ULL;}
-    std::ostringstream out;out<<"section-"<<std::hex<<std::setw(16)<<std::setfill('0')<<a<<std::setw(16)<<b;return out.str();
-}
+std::string object_name(std::u16string_view name) {return detail::named_object_file_name("section-",name);}
 #if !defined(_WIN32)
 // 呼叫端持有命名空間鎖；只核對正在開啟的物件，不掃描或清除整個 session。
 // references 無法在 SIGKILL／_exit 時遞減。macOS 的核心檔案引用查詢同時辨識
@@ -277,6 +279,8 @@ struct MutexHeader {
     std::array<char16_t,260> name{};
     // 最近一次有人探查而拿不到的宿主單調時鐘（奈秒，跨程序可比）。放在名稱之後，不改變既有欄位位置；舊版引擎的程序不會寫入，視為沒有人在等。
     std::uint64_t wanted{};
+    // 私有模式：private_pid 是把擁有權留在本地狀態的程序（0 表示共用頁就是實際狀態）；promote 由想使用這個物件的其他程序設定。
+    std::uint32_t private_pid{},promote{};
 };
 static_assert(sizeof(MutexHeader)<=detail::named_object_page_hint_offset);
 namespace {
@@ -352,6 +356,22 @@ std::uint32_t SharedMutex::release_locked(std::uint64_t thread){
     (void)thread;return 50;
 #endif
 }
+bool SharedMutex::begin_private(){
+#if !defined(_WIN32)
+    SharedEventLock lock(storage_->directory);auto& data=*storage_->data;
+    if(data.references!=1 || data.process || storage_->lease)return false;
+    std::atomic_ref(data.promote).store(0,std::memory_order_release);
+    std::atomic_ref(data.private_pid).store(static_cast<std::uint32_t>(::getpid()),std::memory_order_release);return true;
+#else
+    return false;
+#endif
+}
+bool SharedMutex::promote_requested() const noexcept{return std::atomic_ref(storage_->data->promote).load(std::memory_order_acquire)!=0;}
+void SharedMutex::end_private(){
+    auto& data=*storage_->data;
+    std::atomic_ref(data.private_pid).store(0,std::memory_order_release);std::atomic_ref(data.promote).store(0,std::memory_order_release);
+    if(storage_->wake)storage_->wake->notify();
+}
 bool SharedMutex::wanted_recently(std::uint64_t window_ns) const noexcept{
 #if !defined(_WIN32)
     const auto wanted=std::atomic_ref(storage_->data->wanted).load(std::memory_order_acquire);
@@ -376,7 +396,20 @@ void SharedMutex::abandon(std::uint64_t thread){
     (void)thread;
 #endif
 }
+namespace {
+OpenSharedMutex open_shared_mutex_locked(const std::string& session,std::u16string name,bool create,std::uint64_t owner,std::uint32_t recursion,const ObjectSecurityFactory& security);
+}
 OpenSharedMutex open_shared_mutex(const std::string& session,std::u16string name,bool create,std::uint64_t owner,std::uint32_t recursion,const ObjectSecurityFactory& security){
+    auto result=open_shared_mutex_locked(session,std::move(name),create,owner,recursion,security);
+#if !defined(_WIN32)
+    // 物件仍在另一個程序的私有模式：要求它把擁有權發布到共用頁，等它解除標記後才把物件交給呼叫端（命名空間鎖已放開，對方發布時要取）。
+    // 對方已結束就直接清除標記；仍在但逾時未回應（約 3 秒）同樣清除，之後依共用頁判斷。
+    if(result.mutex && !result.error)result.mutex->await_shared();
+#endif
+    return result;
+}
+namespace {
+OpenSharedMutex open_shared_mutex_locked(const std::string& session,std::u16string name,bool create,std::uint64_t owner,std::uint32_t recursion,const ObjectSecurityFactory& security){
 #if defined(_WIN32)
     (void)session;(void)name;(void)create;(void)owner;(void)recursion;(void)security;return {{},50};
 #else
@@ -409,6 +442,23 @@ OpenSharedMutex open_shared_mutex(const std::string& session,std::u16string name
     auto mutex=std::make_shared<SharedMutex>(storage);
     if(created && owner){(void)mutex->acquire_locked(owner);storage->data->recursion=recursion;}
     return {std::move(mutex),0,!created};
+#endif
+}
+}
+void SharedMutex::await_shared(){
+#if !defined(_WIN32)
+    auto& data=*storage_->data;
+    const auto self=static_cast<std::uint32_t>(::getpid());
+    for(unsigned attempt=0;attempt<15000;++attempt){
+        const auto holder=std::atomic_ref(data.private_pid).load(std::memory_order_acquire);
+        if(!holder || holder==self)return;
+        if(::kill(static_cast<pid_t>(holder),0)<0 && errno==ESRCH)break;
+        std::atomic_ref(data.promote).store(1,std::memory_order_release);
+        if(storage_->wake && !(attempt&63))storage_->wake->notify();
+        ::usleep(200);
+    }
+    std::uint32_t expected=std::atomic_ref(data.private_pid).load(std::memory_order_acquire);
+    if(expected && expected!=self)(void)std::atomic_ref(data.private_pid).compare_exchange_strong(expected,0,std::memory_order_acq_rel);
 #endif
 }
 OpenSharedMutex inherit_shared_mutex(const std::string& session,int descriptor){

@@ -75,9 +75,11 @@ bool registry_dependent_service(const WindowsServiceDescriptor& service) {
         if(one_of(name,{"RtlExitUserProcess","RtlExitUserThread","RtlExitUserProcessWithStatus",
             "RtlRestoreContext","RtlUnwind","RtlUnwindEx","RtlRaiseException","RtlFailFast"}))return true;
     }
-    if(family=="crt" && one_of(name,{"exit","_exit","_Exit","quick_exit","abort","terminate","_terminate",
+    if((family=="crt" || crt_exit_exports::provider(family)) && one_of(name,{"exit","_exit","_Exit","quick_exit","abort","terminate","_terminate",
         "_cexit","_c_exit","_endthread","_endthreadex","_beginthread","_beginthreadex",
         "__crtTerminateProcess","_invoke_watson","_invalid_parameter_noinfo_noreturn"}))return true;
+    if((crt_exit_exports::provider(family) || family=="crtdll.dll") &&
+       one_of(name,{"_amsg_exit","_assert","_wassert"}))return true;
     // 建立子程序的共用繼承檢查也會查詢 handle 型別；CRT spawn／exec／system
     // 直接進入此流程，必須在建立暫存參數之前等待。既有子程序的 _cwait 不受影響。
     if(family=="crt" && name!="_cwait" && contains(process_service_descriptors()))return true;

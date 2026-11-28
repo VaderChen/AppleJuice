@@ -2,12 +2,13 @@
 
 #include "x64arm/windows_runtime.hpp"
 #include <algorithm>
+#include <span>
 #include <string_view>
 
 namespace x64arm::detail {
 enum class MsvcExceptionOperation {
     Default, DefaultClosure, BorrowMessage, IndirectMessage, Message, Copy,
-    Assign, What, Destroy, ScalarDelete, VectorDelete, Vtable,
+    StringMessage, Assign, What, StringWhat, Destroy, ScalarDelete, VectorDelete, Raise, Vtable,
 };
 
 struct MsvcExceptionExport {
@@ -27,14 +28,15 @@ inline constexpr MsvcExceptionExport msvc_exception_exports[]{
 #undef MSVC_EXCEPTION_EXPORT
 };
 
-inline const MsvcExceptionExport* find_msvc_exception_export(std::string_view library,std::string_view symbol,bool x86){
-    if(!library.starts_with("msvcr") || !symbol.starts_with('?'))return nullptr;
-    const auto key=std::pair{library,symbol};
-    const auto found=std::ranges::lower_bound(msvc_exception_exports,key,{},
+inline std::span<const MsvcExceptionExport> msvc_exception_bindings(std::string_view library,std::string_view symbol){
+    if((!library.starts_with("msvcr") && library!="msvcp60.dll") || !symbol.starts_with('?'))return {};
+    const auto range=std::ranges::equal_range(msvc_exception_exports,std::pair{library,symbol},{},
         [](const auto& entry){return std::pair{entry.library,entry.name};});
-    for(auto entry=found;entry!=std::end(msvc_exception_exports) &&
-        entry->library==library && entry->name==symbol;++entry)
-        if(entry->supports(x86))return entry;
+    return {range.begin(),range.end()};
+}
+
+inline const MsvcExceptionExport* find_msvc_exception_export(std::string_view library,std::string_view symbol,bool x86){
+    for(const auto& entry:msvc_exception_bindings(library,symbol))if(entry.supports(x86))return &entry;
     return nullptr;
 }
 }

@@ -3,6 +3,7 @@
 // 非有限值、非零次正規輸入、零除數、次正規結果及過大指數差尾跳原 CRT。
 // 慢路徑尚未改寫 XMM0／XMM1／RSP；不猜測 errno、NaN 或浮點環境語義。
 #include "guest_heap_cache_layout.h"
+#include "guest_crt_state.h"
 .intel_syntax noprefix
 .text
 .macro remainder name, width, fraction, max_exponent
@@ -137,6 +138,9 @@ _guest_\name:
     je Lslow\@
     test rdx, rdx
     je Lslow\@
+    // LC_CTYPE 改變時由宿主使用當前客體執行緒的大小寫表。
+    cmp dword ptr gs:[GUEST_CRT_STATE_OFFSET + GUEST_CRT_CTYPE_CP_OFFSET], 0
+    jne Lslow\@
     xor r10d, r10d
 Lloop\@:
     movzx eax, byte ptr [rcx + r10]
@@ -454,6 +458,11 @@ decimal_to_double_routine atof, 0
 // 空串列、超過上限或非配置區指標才尾跳原服務；宿主使用相同狀態並負責補充 chunk。
 // 四個常式共用鎖取得流程。競爭時留在客體，先唯讀觀察鎖，再原子重試，
 // 避免每次鎖忙都停止全體 worker；沒有指令配額或時間輪詢。
+// HeapLock 持有期間，CRT 及 kernel32 配置器共用宿主的擁有者與等待規則。
+.macro heap_check_owner slow
+    cmp dword ptr [r10 + 32], 0
+    jne \slow
+.endm
 .macro heap_lock name, temporary
 Lheap_retry_\name:
     mov \temporary, 1
@@ -513,6 +522,7 @@ _guest_malloc:
     mov r10, qword ptr [rip + Lmalloc_cell]
     test r10, r10
     je Lmalloc_slow
+    heap_check_owner Lmalloc_slow
     cmp rcx, qword ptr [r10 + 24]
     ja Lmalloc_slow
     mov rax, rcx
@@ -553,6 +563,7 @@ _guest__aligned_malloc:
     mov r10, qword ptr [rip + Laligned_malloc_cell]
     test r10, r10
     je Laligned_malloc_slow
+    heap_check_owner Laligned_malloc_slow
     mov r9d, dword ptr [r10 + 36]
     lea rax, [rdx - 1]
     cmp rax, r9
@@ -566,7 +577,11 @@ _guest__aligned_malloc:
     cmova rax, rdx
     lea rax, [rcx + rax - X64ARM_GUEST_HEAP_ALIGNED_HEADER]
     cmp rax, qword ptr [r10 + 24]
-    ja Laligned_malloc_slow
+    jbe Laligned_malloc_valid
+// 讓所有參數與鎖檢查共用就近的短跳轉，常駐頁不需擴充。
+Laligned_malloc_slow:
+    jmp qword ptr [rip + Laligned_malloc_slot]
+Laligned_malloc_valid:
     add rax, X64ARM_GUEST_HEAP_ALIGNED_HEADER
     heap_size_class
     heap_cache_pop Laligned_malloc_hit, Laligned_malloc_global, r8, r11
@@ -597,8 +612,7 @@ Laligned_malloc_hit:
     ret
 Laligned_malloc_empty:
     mov dword ptr [r10], 0
-Laligned_malloc_slow:
-    jmp qword ptr [rip + Laligned_malloc_slot]
+    jmp Laligned_malloc_slow
     heap_lock_wait _aligned_malloc
 .p2align 3
 Laligned_malloc_cell:
@@ -622,6 +636,7 @@ _guest_\name:
     mov r10, qword ptr [rip + Lcell\@]
     test r10, r10
     je Lslow\@
+    heap_check_owner Lslow\@
     mov rax, rcx
     sub rax, qword ptr [r10 + 8]
     cmp rax, qword ptr [r10 + 16]
@@ -759,8 +774,7 @@ _guest_HeapAlloc:
     mov r10, qword ptr [rip + LHeapAlloc_cell]
     test r10, r10
     je LHeapAlloc_slow
-    cmp dword ptr [r10 + 32], 0
-    jne LHeapAlloc_slow
+    heap_check_owner LHeapAlloc_slow
     cmp r8, qword ptr [r10 + 24]
     ja LHeapAlloc_slow
     mov rax, r8
@@ -818,8 +832,7 @@ _guest_HeapFree:
     mov r10, qword ptr [rip + LHeapFree_cell]
     test r10, r10
     je LHeapFree_slow
-    cmp dword ptr [r10 + 32], 0
-    jne LHeapFree_slow
+    heap_check_owner LHeapFree_slow
     mov rax, r8
     sub rax, qword ptr [r10 + 8]
     cmp rax, qword ptr [r10 + 16]

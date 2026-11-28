@@ -13,6 +13,7 @@
 namespace x64arm {
 std::span<const WindowsServiceDescriptor> gdi32_extra_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
+        {"win32u.dll","NtGdiFlush",0},{"win32u.dll","NtGdiPolyTextOutW",4,0,0,0xc},
         {"gdi32.dll","PolyTextOutA",3,0,0,0x4},{"gdi32.dll","PolyTextOutW",3,0,0,0x4},{"gdi32.dll","PolyDraw",4,0,0,0x8},
         {"gdi32.dll","LineDDA",6,0,0,0xf},{"gdi32.dll","GetTransform",3,0,0,0x2},
         {"gdi32.dll","GetCharWidthFloatA",4,0,0,0x6},{"gdi32.dll","GetCharWidthFloatW",4,0,0,0x6},
@@ -124,14 +125,23 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi32_extra(GuestState& sta
             region->second=gui_region_combine(mirrored,{},2);return done(1);
         }
         if(name=="FixBrushOrgEx")return done(0); // Win32 未實作，只為 Win32s 相容保留：不做任何事並回傳 FALSE。
-        if(name=="PolyTextOutA" || name=="PolyTextOutW"){
+        if(name=="NtGdiFlush")return done(flush_gdi_batch(memory));
+        if(name=="PolyTextOutA" || name=="PolyTextOutW" || name=="NtGdiPolyTextOutW"){
             // POLYTEXT {int x, y; UINT n; LPCTSTR lpstr; UINT uiFlags; RECT rcl; int* pdx}：逐項交給 ExtTextOut，矩形只在 ETO_OPAQUE／ETO_CLIPPED 時使用。
             const auto stride=x86_?40U:56U,text_at=x86_?12U:16U,flags_at=x86_?16U:24U,rect_at=x86_?20U:28U,dx_at=x86_?36U:48U;
-            const auto target=name.ends_with('W')?"ExtTextOutW":"ExtTextOutA";
-            for(std::uint32_t i=0;i<u32(2);++i){
-                const auto item=arg(1)+std::uint64_t{i}*stride;const auto flags=static_cast<std::uint32_t>(memory.load(GuestAddress{item+flags_at},32));
-                if(!gdi(target,{arg(0),memory.load(GuestAddress{item},32),memory.load(GuestAddress{item+4},32),flags,(flags&6U)?item+rect_at:0,
-                                memory.load(GuestAddress{item+text_at},bits),memory.load(GuestAddress{item+8},32),memory.load(GuestAddress{item+dx_at},bits)}))return done(0);
+            const bool native=name=="NtGdiPolyTextOutW";
+            const auto count=u32(2);
+            if(!native && static_cast<std::int32_t>(count)<0)return fail(87);
+            if(count)memory.check(GuestAddress{arg(1)},std::size_t{count}*stride,Access::Read);
+            for(std::uint32_t i=0;i<count;++i){
+                const auto item=arg(1)+std::uint64_t{i}*stride;
+                const auto flags=static_cast<std::uint32_t>(memory.load(GuestAddress{item+flags_at},32));
+                std::array<std::uint64_t,9> entry{arg(0),memory.load(GuestAddress{item},32),memory.load(GuestAddress{item+4},32),
+                    flags,(flags&6U)?item+rect_at:0,memory.load(GuestAddress{item+text_at},bits),memory.load(GuestAddress{item+8},32),
+                    memory.load(GuestAddress{item+dx_at},bits),native?arg(3):0};
+                const auto ok=native?nested_service(state,memory,"win32u.dll","NtGdiExtTextOutW",entry):
+                    nested_service(state,memory,"gdi32.dll",name.ends_with('W')?"ExtTextOutW":"ExtTextOutA",std::span(entry).first(8));
+                if(!ok)return done(0);
             }
             return done(1);
         }

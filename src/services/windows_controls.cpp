@@ -28,7 +28,7 @@ std::span<const WindowsServiceDescriptor> control_service_descriptors(){
         {"comctl32.dll","ImageList_GetIcon",3},{"comctl32.dll","ImageList_Remove",2},{"comctl32.dll","ImageList_GetIconSize",3},
         {"comctl32.dll","ImageList_SetBkColor",2},{"comctl32.dll","ImageList_GetBkColor",1},
         {"comctl32.dll","ImageList_Draw",6},{"comctl32.dll","ImageList_DrawEx",10},{"comctl32.dll","ImageList_GetImageInfo",3},
-        {"comctl32.dll","CreateToolbarEx",13},{"comctl32.dll","CreateStatusWindowA",4},{"comctl32.dll","CreateStatusWindowW",4}
+        {"comctl32.dll","CreateToolbarEx",13,0,0,0x1f8e},{"comctl32.dll","CreateStatusWindowA",4},{"comctl32.dll","CreateStatusWindowW",4}
     };return table;
 }
 // ImageList 的單張繪製（ImageList_Draw／DrawEx／DrawIndirect 共用）：ILD_MASK／ILD_IMAGE 對應 DI_MASK／DI_IMAGE；非 ILD_TRANSPARENT 時以
@@ -119,6 +119,29 @@ GuiBitmap decode_dib_bitmap(std::span<const std::uint8_t> bytes){
     return bitmap;
 }
 namespace {
+// CreateToolbar、CreateToolbarEx 與工具列訊息共用客體按鈕結構的長度與欄位。
+bool valid_toolbar_stride(const GuiControlAbi& abi,unsigned size){
+    return size==12 || size==abi.toolbar_string || size==abi.toolbar_size;
+}
+GuiToolbarButton read_toolbar_button(const GuestMemory& memory,const GuiControlAbi& abi,std::uint64_t address,
+                                     unsigned size,bool unicode,const GuiWindow& window){
+    memory.check(GuestAddress{address},size,Access::Read);
+    GuiToolbarButton button;
+    button.image=static_cast<std::int32_t>(memory.load(GuestAddress{address},32));
+    button.command=static_cast<std::int32_t>(memory.load(GuestAddress{address+4},32));
+    button.state=static_cast<std::uint8_t>(memory.load(GuestAddress{address+8},8));
+    button.style=static_cast<std::uint8_t>(memory.load(GuestAddress{address+9},8));
+    if(size>=abi.toolbar_string)button.data=memory.load(GuestAddress{address+abi.toolbar_data},abi.bits);
+    if(size==abi.toolbar_size){
+        button.string_value=memory.load(GuestAddress{address+abi.toolbar_string},abi.bits);
+        if(button.string_value<window.toolbar_strings.size())button.text=window.toolbar_strings[button.string_value];
+        else if(button.string_value>65535 && button.string_value!=(abi.unit==4?UINT32_MAX:UINT64_MAX)){
+            button.text=unicode?read_utf16(memory,GuestAddress{button.string_value},32768):
+                                ansi_to_utf16_lossy(read_ansi(memory,button.string_value,32768));
+        }
+    }
+    return button;
+}
 std::uint64_t bitmap_images(GuiImageList& list,const GuiBitmap& bitmap,const GuiBitmap* mask,std::optional<std::uint32_t> transparent,bool replace,std::int32_t index){
         const auto width=static_cast<std::uint32_t>(list.width),height=static_cast<std::uint32_t>(list.height);
         if(!width || !height || bitmap.width<width || bitmap.height<height || (mask && (mask->width<bitmap.width || mask->height<height)))return UINT64_MAX;
@@ -666,18 +689,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_control_api(GuestState& sta
             window.class_name=toolbar?u"toolbarwindow32":u"msctls_statusbar32";window.control_class=window.class_name;window.procedure=stock_gui_proc(window.class_name,!toolbar && symbol.ends_with('W'));window.width=owner->second.width;window.height=toolbar?28:22;window.y=toolbar?0:static_cast<std::int32_t>(owner->second.height)-22;window.visible=(window.style&0x10000000U)!=0;
             if(toolbar){
                 window.style|=0x40000000U;
-                // dwStructSize 可為 TBBUTTON 或舊版 OLDTBBUTTON（12 bytes，CreateToolbar 使用；沒有 dwData／iString）。
-                const auto stride=d(12);const bool old_buttons=stride==12;
-                if((stride!=abi.toolbar_size && !old_buttons) || d(7)>4096 || (d(7) && !arg(6))){last_error_=87;arg.return_to(state,0);return std::nullopt;}
+                const auto stride=d(12);
+                if(!valid_toolbar_stride(abi,stride) || d(7)>4096 || (d(7) && !arg(6))){last_error_=87;arg.return_to(state,0);return std::nullopt;}
                 window.toolbar_struct_size=stride;window.toolbar_requested_width=d(8);window.toolbar_requested_height=d(9);window.toolbar_button_width=d(8)?d(8):28;window.toolbar_button_height=d(9)?d(9):26;
                 window.toolbar_bitmap_width=d(10)?d(10):16;window.toolbar_bitmap_height=d(11)?d(11):16;
                 window.height=window.toolbar_button_height+4;
                 if(arg(6))memory.check(GuestAddress{arg(6)},static_cast<std::size_t>(d(7))*stride,Access::Read);
-                for(std::uint32_t i=0;i<d(7);++i){
-                    const auto at=arg(6)+i*stride;GuiToolbarButton button;button.image=signed_value(memory.load(GuestAddress{at},32));button.command=signed_value(memory.load(GuestAddress{at+4},32));
-                    button.state=static_cast<std::uint8_t>(memory.load(GuestAddress{at+8},8));button.style=static_cast<std::uint8_t>(memory.load(GuestAddress{at+9},8));button.data=old_buttons?0:memory.load(GuestAddress{at+abi.toolbar_data},abi.bits);
-                    const auto text=old_buttons?0:memory.load(GuestAddress{at+abi.toolbar_string},abi.bits);button.string_value=text;if(text>65535 && text!=(x86_?UINT32_MAX:UINT64_MAX))button.text=ansi_to_utf16_lossy(read_ansi(memory,text));window.toolbar_buttons.push_back(std::move(button));
-                }
+                for(std::uint32_t i=0;i<d(7);++i)
+                    window.toolbar_buttons.push_back(read_toolbar_button(memory,abi,arg(6)+i*stride,stride,false,window));
                 std::optional<GuiBitmap> bitmap;
                 if(arg(5) && arg(4)!=(x86_?UINT32_MAX:UINT64_MAX)){
                     if(!arg(4)){sync_raster_bitmap(memory,arg(5));const auto found_bitmap=gui_.bitmaps.find(arg(5));if(found_bitmap!=gui_.bitmaps.end())bitmap=found_bitmap->second;}
@@ -893,28 +912,32 @@ std::optional<std::uint64_t> WindowsServices::gui_control_message(GuestMemory& m
         const auto command=[&](std::uint32_t id){return std::find_if(w.toolbar_buttons.begin(),w.toolbar_buttons.end(),[&](const auto& button){return static_cast<std::uint32_t>(button.command)==id;});};
         const auto string=[&](std::uint64_t pointer,bool unicode){return unicode?read_utf16(memory,GuestAddress{pointer},32768):ansi_to_utf16_lossy(read_ansi(memory,pointer,32768));};
         const auto refresh_strings=[&]{for(auto& button:w.toolbar_buttons)if(button.string_value<w.toolbar_strings.size())button.text=w.toolbar_strings[static_cast<std::size_t>(button.string_value)];};
-        const auto button_at=[&](std::uint64_t address,bool unicode){
-            memory.check(GuestAddress{address},abi.toolbar_size,Access::Read);GuiToolbarButton button;
-            button.image=static_cast<std::int32_t>(memory.load(GuestAddress{address},32));button.command=static_cast<std::int32_t>(memory.load(GuestAddress{address+4},32));
-            button.state=static_cast<std::uint8_t>(memory.load(GuestAddress{address+8},8));button.style=static_cast<std::uint8_t>(memory.load(GuestAddress{address+9},8));button.data=memory.load(GuestAddress{address+abi.toolbar_data},abi.bits);
-            button.string_value=memory.load(GuestAddress{address+abi.toolbar_string},abi.bits);
-            if(button.string_value>65535 && button.string_value!=(x86_?UINT32_MAX:UINT64_MAX))button.text=string(button.string_value,unicode);
-            else if(button.string_value<w.toolbar_strings.size())button.text=w.toolbar_strings[static_cast<std::size_t>(button.string_value)];
-            return button;
-        };
-        if(m==0x41e){if(wp!=abi.toolbar_size){last_error_=87;return 0;}w.toolbar_struct_size=wp;return 0;}
+        // 直接建立的控制項使用客體原生大小，舊程式可用 TB_BUTTONSTRUCTSIZE 指定短結構。
+        const auto stride=valid_toolbar_stride(abi,w.toolbar_struct_size)?w.toolbar_struct_size:abi.toolbar_size;
+        if(m==0x41e){if(!valid_toolbar_stride(abi,wp)){last_error_=87;return 0;}w.toolbar_struct_size=wp;return 0;}
         if(m==0x418)return w.toolbar_buttons.size();
         if(m==0x419){const auto button=command(wp);return button==w.toolbar_buttons.end()?UINT64_MAX:static_cast<std::uint64_t>(button-w.toolbar_buttons.begin());}
         if(m==0x414 || m==0x444 || m==0x415 || m==0x443){
             const bool insert=m==0x415 || m==0x443;const auto count=insert?1U:wp;
             if(count>4096-w.toolbar_buttons.size())return 0;
-            std::vector<GuiToolbarButton> buttons;buttons.reserve(count);for(std::uint32_t n=0;n<count;++n)buttons.push_back(button_at(lp+n*abi.toolbar_size,m==0x444 || m==0x443));
+            std::vector<GuiToolbarButton> buttons;buttons.reserve(count);for(std::uint32_t n=0;n<count;++n)buttons.push_back(read_toolbar_button(memory,abi,lp+n*stride,stride,m==0x444 || m==0x443,w));
             if(insert)w.toolbar_buttons.insert(w.toolbar_buttons.begin()+static_cast<std::ptrdiff_t>(std::min<std::size_t>(wp,w.toolbar_buttons.size())),buttons.front());
             else w.toolbar_buttons.insert(w.toolbar_buttons.end(),buttons.begin(),buttons.end());return update(1);
         }
         if(m==0x416){if(wp>=w.toolbar_buttons.size())return 0;w.toolbar_buttons.erase(w.toolbar_buttons.begin()+wp);return update(1);}
-        if(m==0x417){if(wp>=w.toolbar_buttons.size())return 0;const auto& button=w.toolbar_buttons[wp];memory.check(GuestAddress{lp},abi.toolbar_size,Access::Write);memory.write(GuestAddress{lp},std::vector<std::uint8_t>(abi.toolbar_size));
-            memory.store(GuestAddress{lp},32,static_cast<std::uint32_t>(button.image));memory.store(GuestAddress{lp+4},32,static_cast<std::uint32_t>(button.command));memory.store(GuestAddress{lp+8},8,button.state);memory.store(GuestAddress{lp+9},8,button.style);memory.store(GuestAddress{lp+abi.toolbar_data},abi.bits,button.data);memory.store(GuestAddress{lp+abi.toolbar_string},abi.bits,button.string_value);return 1;}
+        if(m==0x417){
+            if(wp>=w.toolbar_buttons.size())return 0;
+            const auto& button=w.toolbar_buttons[wp];
+            memory.check(GuestAddress{lp},stride,Access::Write);
+            memory.write(GuestAddress{lp},std::vector<std::uint8_t>(stride));
+            memory.store(GuestAddress{lp},32,static_cast<std::uint32_t>(button.image));
+            memory.store(GuestAddress{lp+4},32,static_cast<std::uint32_t>(button.command));
+            memory.store(GuestAddress{lp+8},8,button.state);
+            memory.store(GuestAddress{lp+9},8,button.style);
+            if(stride>=abi.toolbar_string)memory.store(GuestAddress{lp+abi.toolbar_data},abi.bits,button.data);
+            if(stride==abi.toolbar_size)memory.store(GuestAddress{lp+abi.toolbar_string},abi.bits,button.string_value);
+            return 1;
+        }
         if((m>=0x401 && m<=0x405) || (m>=0x409 && m<=0x40d) || m==0x411 || m==0x412){
             auto button=command(wp);if(button==w.toolbar_buttons.end())return m==0x412?UINT64_MAX:0;
             if(m==0x412)return button->state;

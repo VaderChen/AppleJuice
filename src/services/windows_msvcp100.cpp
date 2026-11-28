@@ -1,20 +1,67 @@
+#include "msvcp_sync_objects.hpp"
+#include "msvcp_launch.hpp"
+#include "msvcp_money_field.hpp"
+#include "msvcp_money_ids.hpp"
+#include "msvcp_iostream_construction.hpp"
+#include "msvcp_fstream_lifetime.hpp"
+#include "msvcp10_codecvt.hpp"
+#include "msvcp_string_host.hpp"
+#include "msvcp_classic_lookup.hpp"
+#include "msvcp_classic_locale.hpp"
+#include "msvcp_legacy_codecvt_wide.hpp"
+#include "msvcp_legacy_codecvt_links.hpp"
+#include "msvcp_legacy_codecvt.hpp"
+#include "msvcp_legacy_codecvt_range.hpp"
+#include "msvcp_legacy_codecvt_memory.hpp"
+#include "msvcp_numpunct_lifetime.hpp"
+#include "msvcp_numpunct.hpp"
+#include "msvcp_locale_vectors.hpp"
 #include "msvcp_locale_id_lock.hpp"
+#include "msvcp_locinfo_calendar.hpp"
+#include "msvcp_locinfo_lifetime.hpp"
+#include "msvcp_string_capacity.hpp"
+#include "msvcp_time_get_order.hpp"
+#include "msvcp_time_get_fields.hpp"
 #include "ansi_codepage.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
-#include "crt_c_locale.hpp"
+#include "msvcp_lockit_exports.hpp"
 #include "crt_float_chars.hpp"
+#include "crt_guest_buffer.hpp"
 #include "msvcp_stream_abi.hpp"
+#include "msvcp_standard_outputs.hpp"
+#include "crt_onexit_table.hpp"
+#include "msvcp_streambuf_cursor_exports.hpp"
+#include "msvcp_streambuf_host.hpp"
+#include "msvcp_stringbuf_exports.hpp"
+#include "msvcp_ios_words.hpp"
+#include "msvcp_standard_init.hpp"
+#include "msvcp_ios_base_exports.hpp"
+#include "msvcp_ios_locale_exports.hpp"
+#include "msvcp_istream_manip.hpp"
+#include "msvcp_stream_number.hpp"
+#include "msvcp_fstream_access.hpp"
+#include "msvcp_istream_get.hpp"
+#include "msvcp_stream_position_exports.hpp"
+#include "msvcp_ios_base_layout.hpp"
+#include "msvcp_stringstream_vbtables.hpp"
+#include "msvcp_fstream_vbtables.hpp"
+#include "msvcp_streambuf_io_exports.hpp"
 #include "msvcp_numeric.hpp"
 #include "msvcp_complex_stream.hpp"
 #include "msvcp90_stream_exports.hpp"
+#include "msvcp_string_stream_io.hpp"
+#include "msvcp90_string_exports.hpp"
 #include "x64arm/x87_fp.hpp"
 #include "msvcp_rtti_shapes.hpp"
 #include "msvcp_time_get.hpp"
 #include "msvc_exception_abi.hpp"
 #include "windows_locale_data.hpp"
+#include "crt_locale_pointers.hpp"
 #include "service_callback_task.hpp"
 #include "crt_time_format.hpp"
+#include "crt_time_storage.hpp"
+#include "crt_timezone.hpp"
 #include "x64arm/windows_error_support.hpp"
 #include <algorithm>
 #include <bit>
@@ -39,13 +86,18 @@ std::string msvcp120_symbol(std::string symbol){
         for(auto at=symbol.find(from);at!=symbol.npos;at=symbol.find(from,at+to.size()))symbol.replace(at,from.size(),to);
     return symbol;
 }
+void write_invalid_position(GuestMemory& memory,std::uint64_t output){
+    const auto& pos=msvcp_streambuf::invalid_position;
+    memory.write(GuestAddress{output},{reinterpret_cast<const std::uint8_t*>(&pos),sizeof(pos)});
+}
 struct Operation {
     WindowsServiceDescriptor service;
     std::string kind;
     std::uint64_t object{},buffer{},ios{},output{},limit{},count{},scratch{},final_result{},tie_ios{};
     unsigned phase{},callback{};
     bool modern{};unsigned element{2};
-    bool floating{},unsigned_integer{},started{},skip{},locked{},lock_started{},completed{},final_wide{},throw_failure{},suffix_done{};
+    bool floating{},unsigned_integer{},started{},skip{},locked{},lock_started{},completed{},final_wide{},suffix_done{};
+    unsigned failure_bits{},putback_state{};
     msvc_detail::ExceptionRecord exception_record;
     std::vector<std::uint64_t> objects;
     std::size_t caught_exception_base{SIZE_MAX};
@@ -56,10 +108,32 @@ struct Operation {
     std::set<std::uint64_t> retired_objects;
     std::uint64_t rethrow_owned_object{};
     bool decref_pending{};
+    unsigned stream_version{};
+    bool stream_assign{},stream_old_owned{},stream_source_owned{};
+    bool money_input{};
+    std::uint64_t stream_old{},stream_source{},stream_argument{},stream_table{},stream_swap_other{};
+    std::uint64_t locked_buffer{},input_character{},read_capacity{};
+    const msvcp_stream_number::Entry* number_member{};
+    unsigned number_kind{};
+    std::string_view number_dll;
+    const msvcp_istream_get::Entry* input{};
+    const msvcp_stream_position::Entry* position{};
+    const msvcp_istream_manip::Entry* manipulator{};
+    const msvcp_ios_locale::Entry* ios_locale{};
+    const msvcp_basic_ios::Entry* typed_ios{};
+    const msvcp_string_stream::Entry* string_field{};
+    const msvcp_stringbuf::Entry* string_constructor{};
+    const msvcp_iostream::Entry* constructing_stream{};
+    const msvcp_fstream::Entry* file_stream{};
+    bool file_buffer_alive{},file_ios_alive{};
+    msvcp_ios::CopyFormat copy_format{};
+    bool owns_virtual_ios{};
+    bool field_lookup_done{},field_widened{};
     msvcp_detail::NumberInput numeric_value;
     msvcp_detail::NumberFormat numeric_format;
     msvcp_detail::NumericPunctuation numeric_punctuation;
-    std::uint64_t numeric_punct{};
+    std::uint64_t numeric_punct{},field_cow_data{};
+    unsigned field_cow_width=1;
     std::uint64_t numeric_ctype{},numeric_widened{};
     std::u16string numeric_text,numeric_raw;
     std::vector<std::uint64_t> numeric_facets,numeric_allocations;
@@ -69,10 +143,12 @@ struct Operation {
     bool locale_source_owned{},locale_facet_owned{};
     bool locale_lock_owned{},allocation_failure{};
     std::uint64_t delimiter{'\n'},ios_node{},space_table{};
+    bool ios_event_pending{};
     bool keep_delimiter{}; // get(char*／streambuf&, …)：遇到分隔字元即停止且不取出；緩衝區滿不算失敗。
     msvcp_detail::NumberField number_field;
     std::uint64_t time_state{},time_tm{},input_value{}; // time_get／num_get：ios_base::iostate 與 tm／數值輸出位址。
     std::u16string time_seen;int time_look{-2}; // 已取走的字元與前瞻（-2 未知、-1 輸入結束）。
+    std::uint64_t time_cache{};bool time_last_ready{}; // 第二個 ABI 字組含 _Got 與 _Val。
     std::optional<msvcp_detail::ComplexField> complex_field;
     bool number_ready{};
 };
@@ -117,6 +193,17 @@ msvcp_detail::NumericPunctuation legacy_stream_punctuation(const GuestMemory& me
     }
     return result;
 }
+CrtLocaleCategory legacy_ctype_category(const GuestMemory& memory,std::uint64_t label,const CrtLocaleCategory& active){
+    if(!label)return {};
+    const auto text=ansi_to_utf16(read_ansi(memory,label,4095));
+    auto selected=std::u16string_view(text);
+    if(selected.starts_with(u"LC_")){
+        const auto at=selected.find(u"LC_CTYPE=");
+        selected=at==selected.npos?std::u16string_view(u"*"):selected.substr(at+9);
+        selected=selected.substr(0,selected.find(u';'));
+    }
+    return windows_crt_locale(selected).value_or(active);
+}
 std::u16string format_msvcp_number(const Operation& op,GuestMemory& memory,const Layout& l){
     const auto fill=static_cast<char16_t>(memory.load(GuestAddress{op.ios+l.ios_size+2*l.p},l.character_bits()));
     const auto format=msvcp_number_format(memory,l,op.ios,fill);
@@ -132,15 +219,8 @@ std::u16string format_msvcp_number(const Operation& op,GuestMemory& memory,const
 }
 // ios_base::_Findarr：同索引沿用節點，否則回收全零節點，再不然配置新節點置於串列前端；配置失敗回傳 0。
 template<class Allocate> std::uint64_t msvcp_ios_array(GuestMemory& memory,const Layout& l,std::uint64_t base,std::uint32_t index,Allocate&& allocate){
-    const auto bits=static_cast<std::uint8_t>(l.p*8);const auto head=base+l.width+8;std::uint64_t spare=0;
-    for(auto node=memory.load(GuestAddress{head},bits);node;node=memory.load(GuestAddress{node},bits)){
-        if(memory.load(GuestAddress{node+l.p},32)==index)return node;
-        if(!spare && !memory.load(GuestAddress{node+l.p+4},32) && !memory.load(GuestAddress{node+l.p+8},bits))spare=node;
-    }
-    if(spare){memory.store(GuestAddress{spare+l.p},32,index);return spare;}
-    const auto node=allocate(2*l.p+8);if(!node)return 0;
-    memory.fill(GuestAddress{node},0,2*l.p+8);memory.store(GuestAddress{node},bits,memory.load(GuestAddress{head},bits));
-    memory.store(GuestAddress{node+l.p},32,index);memory.store(GuestAddress{head},bits,node);return node;
+    const msvcp_streambuf::HostMemory mem{memory,static_cast<std::uint8_t>(8*l.p)};
+    return msvcp_ios::find_word(mem,base,{l.p,l.version},index,allocate);
 }
 unsigned character_mask(char16_t c){
     unsigned value=0;
@@ -151,37 +231,141 @@ unsigned character_mask(char16_t c){
 }
 }
 struct Msvcp100State {
-    std::uint64_t file_table9{},ifstream_table9{},ifstream_vb9{};
+    msvcp_sync::LegacyObjects legacy_sync_objects;
+    std::map<unsigned,std::array<std::uint64_t,12>> stringbuf_tables;
+    std::map<unsigned,std::uint64_t> ios_base_tables;
+    std::map<unsigned,std::array<std::uint64_t,3>> basic_ios_tables;
+    struct StandardStream {unsigned references{};bool permanent{};};
+    std::map<unsigned,std::array<std::uint64_t,9>> standard_slots;
+    std::map<std::pair<unsigned,std::uint64_t>,StandardStream> standard_streams;
+    unsigned add_standard(unsigned version,std::uint64_t object){
+        auto& slots=standard_slots[version];
+        unsigned i=1;
+        while(i+1<slots.size() && slots[i] && slots[i]!=object)++i;
+        slots[i]=object;++standard_streams[{version,object}].references;
+        return i;
+    }
+    std::map<unsigned,std::array<std::uint64_t,9>> iostream_tables,fstream_tables;
     std::map<std::string,std::uint64_t,std::less<>> data;
     std::map<std::uint64_t,Operation> operations;
     std::map<std::uint64_t,std::pair<std::uint64_t,std::uint64_t>> ios_objects;
-    std::uint64_t global{},codecvt_table{},ctype_table{},buffer_table{},ios_table{},istream_vb{},iostream_vb{},next{1};
-    bool sync_with_stdio{true}; // ios_base::sync_with_stdio 的目前設定（MSVC 只保存值，不改變串流行為）。
-    std::uint64_t std_new_handler{},ostream_vb{}; // std::set_new_handler 的處理常式、VC10 ostream 的虛擬基底表。
-    struct Tables {std::uint64_t buffer{},ios{},istream{},ostream{},iostream{},codecvt{},codecvt16{},codecvt32{},codecvt_ushort{},ctype{},ctype16{},num_put{},num_put16{},num_get{},num_get16{},numpunct{},numpunct_byname{},time_put{},time_put16{},time_get{};};
+    std::uint64_t global{},codecvt_table{},buffer_table{},ios_table{},next{1};
+    std::map<std::uint64_t,std::pair<unsigned,unsigned>> stream_sizes10;
+    std::map<unsigned,std::array<std::uint64_t,4>> ctype_tables;
+    std::uint64_t ctype60_cell{};
+
+    std::uint64_t std_new_handler{};
+    struct Tables {std::uint64_t buffer{},ushort_buffer{},ios{},codecvt{},codecvt16{},codecvt32{},codecvt_ushort{},ctype{},ctype16{},num_put{},num_put16{},num_get{},num_get16{},numpunct{},numpunct_byname{};};
     // VC14 與 VC12 各自的常駐物件：虛擬表指向各自的內部家族，locale 物件與標準串流依各自版面建立（索引見 StreamAbi::variant）。
     struct ModernRuntime {
         std::map<std::string,std::uint64_t,std::less<>> data14;
         std::uint64_t codecvt_base14{}; // codecvt_base 的虛擬表（do_always_noconv／do_max_length／do_encoding）。
-        std::uint64_t ctype_base14{},winit_count14{}; // ctype_base 虛擬表、_Winit 計數格。
+        std::uint64_t ctype_base14{}; // ctype_base 虛擬表。
         std::array<Tables,2> tables14;
-        std::uint64_t global14{},classic14{},facet_table14{},locimp_table14{},ios_base_table14{},ostream_vb14{},istream_vb14{},iostream_vb14{},id_count14{},next_id14{8};
-        std::uint64_t ctype_masks14{},classic_locale14{},init_count14{},ios_index14{},empty_wide14{};
+        std::uint64_t global14{},classic14{},facet_table14{},locimp_table14{},ios_base_table14{},id_count14{},next_id14{8};
+        std::uint64_t ctype_masks14{},classic_locale14{},init_count14{},empty_wide14{};
         std::int32_t init_locks14{-1}; // std::_Init_locks::_Init_cnt（初值 -1）
     };
+    struct LegacyClassic {std::uint64_t current{},object{},cell{},table{};bool cleanup_registered{},stream_facet_cleanup{};std::vector<std::uint64_t> registered_facets;std::array<std::uint64_t,6> stream_facets{};};
+    std::array<LegacyClassic,7> classic{};
+    std::map<unsigned,std::array<std::uint64_t,4>> conversion_tables;
+    std::map<unsigned,std::array<std::uint64_t,6>> numeric_tables;
+    std::map<unsigned,std::array<std::uint64_t,3>> time_tables,put_time_tables,punct_tables;
+    std::uint64_t old_facet_table{},codecvt_base10{},codecvt_char10{},classic_locale10{};
     std::array<ModernRuntime,2> runtimes;
     bool shared_ptr_locked{};
+    struct InitialStream {GuestAddress address;unsigned bytes;};
+    std::map<unsigned,std::array<InitialStream,msvcp_standard_outputs::outputs.size()>> standard_objects;
     std::map<std::uint64_t,unsigned> standard_buffers;
     std::set<std::uint64_t> owned_locale_imps;
     struct CapturedException {std::uint64_t record{},object{},destroy{};bool interface_handle{},constructed{},immortal{};};
     std::map<std::uint64_t,CapturedException> exception_pointers;
     std::uint64_t exception_control_table{},bad_alloc_pointer{},bad_exception_pointer{};
+    std::map<unsigned,std::array<std::array<std::uint64_t,16>,3>> stream_tables,file_tables;
+    std::uint64_t stream_global11{},classic_locale11{};
+    // use_facet 按 CRT 及字元特化保留第一次建立的標準 facet。
+    std::array<std::array<std::uint64_t,6>,5> lazy_money_punct{};
+    std::array<std::array<std::uint64_t,3>,4> lazy_ctype{};
     std::array<std::uint64_t,2> buffer_table9{};std::uint64_t buffer_table_narrow{}; // VC9 基底 streambuf（char／寬字元）與 VC10 char streambuf 的虛擬表
     struct FacetLocale {CrtLocaleCategory category;std::vector<std::uint64_t> resources;};
     std::map<std::uint64_t,FacetLocale> facet_locales;
+    std::map<std::uint32_t,std::uint64_t> cvt_snapshots;
     std::array<std::uint64_t,3> error_categories{},error_category_names{};
     std::map<std::string,std::uint64_t,std::less<>> generic_error_messages;
 };
+msvcp_sync::LegacyObjects& msvcp_sync::legacy_objects(Msvcp100State& state){return state.legacy_sync_objects;}
+// 快照在程序內持續有效。其他執行緒更換全域語系時，先前讀到的指標仍可完成複製。
+GuestAddress WindowsServices::msvcp_ctype_id(unsigned version,unsigned kind)const{
+    static constexpr const char* names[]{"?id@?$ctype@D@std@@2V0locale@2@A","?id@?$ctype@G@std@@2V0locale@2@A","?id@?$ctype@_W@std@@2V0locale@2@A"};
+    if(version<=100)return builtin_constant_address("msvcp"+std::to_string(version)+".dll",names[kind]);
+    if(version==110)return builtin_constant_address("msvcp110.dll",names[kind]);
+    return GuestAddress{msvcp100_->runtimes[version==120].data14.at(names[kind])};
+}
+#include "msvcp_ctype_vector_legacy.inc"
+// 由 _Getcat 與 use_facet 的首次查找共用。kind 依次代表 char、unsigned short、wchar_t。
+std::uint64_t WindowsServices::create_msvcp_ctype(GuestState& state,GuestMemory& memory,unsigned ver,
+        unsigned kind,const CrtLocaleCategory& category,unsigned references){
+    auto& s=*msvcp100_;
+    const Layout l(x86_,ver>=110,kind==0?1U:2U,false,ver==110 || ver==120);
+    const auto bits=static_cast<std::uint8_t>(8*l.p);
+    const auto put=[&](std::uint64_t at,std::uint64_t value){memory.store(GuestAddress{at},bits,value);};
+    const auto dll="msvcp"+std::to_string(ver)+".dll";
+    const auto tab=builtin_constant_address(dll,msvcp_ctype_lifetime::tables[kind+1]);
+    if(!memory.mapped(tab)){
+        std::vector<std::uint64_t> loaded;
+        load_module(memory,utf8_to_utf16(dll),0,loaded,{},&state);
+    }
+    if(ver<=100){
+        const auto type=static_cast<msvcp_ctype_lifetime::Kind>(kind+1);
+        const auto facet=allocate_heap(memory,msvcp_ctype_lifetime::size(type,l.p,ver));
+        if(!facet)throw std::bad_alloc{};
+        try{
+            put(facet,tab.value);put(facet+l.p,references);
+            init_legacy_ctype(state,memory,facet,ver,type,category,false,0,false);
+        }catch(...){(void)free_heap(memory,facet,state);throw;}
+        return facet;
+    }
+    const auto size=96U;
+    Msvcp100State::FacetLocale metadata{category,{}};
+    metadata.resources.reserve(2);
+    const auto facet=allocate_heap(memory,size);
+    if(!facet)throw std::bad_alloc{};
+    try{
+        memory.fill(GuestAddress{facet},0,size);
+        put(facet,tab.value);
+        memory.store(GuestAddress{facet+l.p},l.reference_bits(),references);
+        const auto vector=facet+2*l.p;
+        const auto table_at=vector+l.p;
+        const auto table=allocate_heap(memory,512);
+        if(!table)throw std::bad_alloc{};
+        metadata.resources.push_back(table);
+        const auto& chars=windows_crt_character_table(category);
+        for(unsigned c=0;c<256;++c)memory.store(GuestAddress{table+c*2},16,chars.masks[c+1]);
+        put(table_at,table);
+        memory.store(GuestAddress{table_at+l.p},32,1);
+        memory.store(GuestAddress{vector},32,category.codepage);
+        memory.write(GuestAddress{facet+6*l.p},msvcp_locale_vectors::conversion(category));
+        if(category.codepage){
+            const auto bytes=utf16_bytes(category.name);
+            const auto text=allocate_heap(memory,bytes.size());
+            if(!text)throw std::bad_alloc{};
+            metadata.resources.push_back(text);memory.write(GuestAddress{text},bytes);put(vector+3*l.p,text);
+        }
+
+        s.facet_locales.emplace(facet,metadata);
+        return facet;
+    }catch(...){
+        for(auto resource:metadata.resources)(void)free_heap(memory,resource,state);
+        (void)free_heap(memory,facet,state);throw;
+    }
+}
+
+std::uint64_t WindowsServices::msvcp_cvt_snapshot(GuestMemory& memory,const CrtLocaleCategory& category){
+    if(!category.codepage)return 0;
+    auto& address=msvcp100_->cvt_snapshots[category.codepage];
+    if(!address)address=runtime_allocate(memory,msvcp_locale_vectors::conversion(category));
+    return address;
+}
 void WindowsServices::initialize_msvcp100(GuestMemory& memory){
     msvcp100_=std::make_shared<Msvcp100State>();auto& s=*msvcp100_;const Layout l(x86_);
     const auto bits=static_cast<std::uint8_t>(l.p*8);
@@ -192,41 +376,61 @@ void WindowsServices::initialize_msvcp100(GuestMemory& memory){
         return address;
     };
     s.codecvt_table=table({"FacetDelete","CodecvtNoconv","CodecvtMaxLength","CodecvtEncoding","CodecvtIn","CodecvtOut","CodecvtUnshift","CodecvtLength"});
-    s.ctype_table=table({"FacetDelete"});
+    const auto image_base=msvcp_lockit::image_address(x86_);
+    const auto& ctype_exports=runtime_.builtin_images.at(image_base).export_names;
+    const auto ctype_entry=[&](const std::string& name){return image_base+ctype_exports.at(name);};
+    const auto sync_cells=ctype_entry("ios_sync_cells");
+    for(std::size_t row=0;row<msvcp_standard_outputs::modules.size();++row){
+        const auto dll=msvcp_standard_outputs::modules[row];
+        if(msvcp_standard_outputs::streams(dll,x86_).empty())continue;
+        const auto cell=builtin_constant_address(dll,msvcp_standard_outputs::sync_flag);
+        const auto bytes=std::bit_cast<std::array<std::uint8_t,8>>(cell.value);
+        memory.initialize_readonly(GuestAddress{sync_cells+row*l.p},std::span(bytes).first(l.p));
+    }
+    const auto set_classification=[&](std::uint64_t first,bool old){
+        put(first,ctype_entry("guest_ctype_do_range"));
+        put(first+l.p,ctype_entry("guest_ctype_do_is"));
+        put(first+2*l.p,ctype_entry(old?"guest_ctype_do_scan_is_old":"guest_ctype_do_scan_is_modern"));
+        put(first+3*l.p,ctype_entry(old?"guest_ctype_do_scan_not_old":"guest_ctype_do_scan_not_modern"));
+    };
+    const auto set_character_slots=[&](std::uint64_t first,bool wide,bool old){
+        const std::string prefix=wide?"guest_ctype_wide_do_":"guest_ctype_byte_do_";
+        const std::string suffix=old?"_old":"_modern";
+        for(const std::string_view name:{"lower_range","lower","upper_range","upper","widen_range","widen","narrow_range","narrow"}){
+            const bool byte_copy=!wide && (name.starts_with("widen") || name.starts_with("narrow"));
+            put(first,ctype_entry(prefix+std::string(name)+(byte_copy?"_plain":suffix)));
+            first+=l.p;
+        }
+    };
     // VC10 寬字元沿用原本的無前綴名稱；char 版以 D 前綴另建一份。
     s.buffer_table_narrow=table({"DStreamDelete","DStreamLock","DStreamUnlock","DStreamOverflow","DStreamPbackfail","DStreamShowmany","DStreamUnderflow","DStreamUflow","DStreamXsgetn","DStreamXsputn","DStreamSeekoff","DStreamSeekpos","DStreamSetbuf","DStreamSync","DStreamImbue"});
     s.buffer_table=table({"StreamDelete","StreamLock","StreamUnlock","StreamOverflow","StreamPbackfail","StreamShowmany","StreamUnderflow","StreamUflow","StreamXsgetn","StreamXsputn","StreamSeekoff","StreamSeekpos","StreamSetbuf","StreamSync","StreamImbue"});
-    s.ios_table=table({"IosDelete"});
-    const auto table9=[&](std::initializer_list<const char*> names){
+
+    const auto table9=[&](std::initializer_list<std::string_view> names){
         const auto address=runtime_allocate(memory,{},(names.size()+1)*l.p)+l.p;unsigned i=0;
-        for(const auto name:names)put(address+i++*l.p,resolve("internal-msvcp90",std::string(name)+(x86_?"32":"64")).value);return address;
+        for(const auto name:names){
+            const auto target=name.starts_with('?')?resolve("msvcp90.dll",name):resolve("internal-msvcp90",std::string(name)+(x86_?"32":"64"));
+            put(address+i++*l.p,target.value);
+        }
+        return address;
     };
-    s.file_table9=table9({"FileDelete","FileOverflow","FilePbackfail","StreamShowmany","FileUnderflow","FileUflow","FileXsgetn","FileXsgetnSafe","FileXsputn","FileSeekoff","FileSeekpos","FileSetbuf","FileSync","FileImbue"});
     // VC9 基底 streambuf 的虛擬表：沒有 _Lock／_Unlock，xsgetn 之後多一格 _Xsgetn_s。
     // char 與寬字元各一份（eof 與字元寬度不同）。
     s.buffer_table9[0]=table9({"DStreamDelete","DStreamOverflow","DStreamPbackfail","DStreamShowmany","DStreamUnderflow","DStreamUflow","DStreamXsgetn","DStreamXsgetnSafe","DStreamXsputn","DStreamSeekoff","DStreamSeekpos","DStreamSetbuf","DStreamSync","DStreamImbue"});
     s.buffer_table9[1]=table9({"WStreamDelete","WStreamOverflow","WStreamPbackfail","WStreamShowmany","WStreamUnderflow","WStreamUflow","WStreamXsgetn","WStreamXsgetnSafe","WStreamXsputn","WStreamSeekoff","WStreamSeekpos","WStreamSetbuf","WStreamSync","WStreamImbue"});
-    s.ifstream_table9=table9({"FileIosDelete"});s.ifstream_vb9=runtime_allocate(memory,{},8);
-    const Layout vc9(x86_,false,1,true);memory.store(GuestAddress{s.ifstream_vb9+4},32,2*l.p+vc9.file_size());
-    for(const auto name:{"??_7ios_base@std@@6B@","??_7?$basic_ios@GU?$char_traits@G@std@@@std@@6B@","??_7?$basic_istream@GU?$char_traits@G@std@@@std@@6B@"})s.data.emplace(name,s.ios_table);
-    const auto badoff=runtime_allocate(memory,{},8);
-    memory.store(GuestAddress{badoff},64,UINT64_MAX);
-    s.data.emplace("?_BADOFF@std@@3_JB",badoff);
-    s.global=runtime_allocate(memory,{},96);put(s.global,s.ctype_table);put(s.global+l.p,1);
+    s.global=runtime_allocate(memory,{},96);put(s.global,table({"FacetDelete"}));put(s.global+l.p,2);
+    s.classic_locale10=runtime_allocate(memory,{},l.p);put(s.classic_locale10,s.global);
     const auto facets=runtime_allocate(memory,{},3*l.p);put(s.global+2*l.p,facets);put(s.global+3*l.p,3);
     memory.store(GuestAddress{s.global+4*l.p},32,0x3f);
     // _Locimp 的 _Yarn 名稱位於兩個 DWORD（category／transparent）之後。
     const auto name=runtime_allocate(memory,std::array<std::uint8_t,2>{'C',0});put(s.global+4*l.p+8,name);
-    s.istream_vb=runtime_allocate(memory,{},8);memory.store(GuestAddress{s.istream_vb+4},32,16);
-    s.iostream_vb=runtime_allocate(memory,{},16);memory.store(GuestAddress{s.iostream_vb+4},32,24);
-    memory.store(GuestAddress{s.iostream_vb+8},32,static_cast<std::uint32_t>(-16));memory.store(GuestAddress{s.iostream_vb+12},32,8);
-    msvc_rtti::Storage rtti(l.p);std::vector<std::pair<std::uint64_t,std::uint32_t>> rtti_tables;
-    msvc_rtti::Shape file_shape;file_shape.bases={{msvcp_detail::stream_type("filebuf",false),1},{msvcp_detail::stream_type("streambuf",false),0}};
-    rtti_tables.emplace_back(s.file_table9-l.p,rtti.add(file_shape));
-    msvc_rtti::Shape input_file_shape;input_file_shape.flags=1;input_file_shape.offset=2*l.p+vc9.file_size();
-    input_file_shape.bases={{msvcp_detail::stream_type("ifstream",false),4},{msvcp_detail::stream_type("istream",false),3},
-        {msvcp_detail::stream_type("ios",false),2,0,0,4,80},{".?AVios_base@std@@",1,0,0,4},{".?AV?$_Iosb@H@std@@",0,static_cast<std::int32_t>(l.p),0,4}};
-    rtti_tables.emplace_back(s.ifstream_table9-l.p,rtti.add(input_file_shape));
+    msvc_rtti::Storage rtti(l.p);std::vector<std::pair<std::uint64_t,std::uint32_t>> rtti_tables,readonly_rtti_tables;
+    {
+        const auto base=msvcp_numeric_lifetime::money_image_address(x86_);
+        const auto locators=base+runtime_.builtin_images.at(base).export_names.at("pad_locators");
+        const auto locator=rtti.add({{{".?AV_Pad@std@@",0}}});
+        for(unsigned i=0;i<2;++i)readonly_rtti_tables.emplace_back(locators+i*l.p,locator);
+    }
     const auto modern_table=[&](unsigned variant,char element,std::initializer_list<const char*> names,msvc_rtti::Shape shape=msvc_rtti::Shape{}){
         const auto storage=runtime_allocate(memory,{},(names.size()+1)*l.p),address=storage+l.p;unsigned i=0;
         for(const auto name:names)put(address+i++*l.p,resolve(msvcp_detail::modern_internal(variant),std::string(1,element)+name+(x86_?"32":"64")).value);
@@ -239,9 +443,11 @@ void WindowsServices::initialize_msvcp100(GuestMemory& memory){
     const auto initialize_modern=[&](unsigned variant){auto& m=s.runtimes[variant];
     for(unsigned element=0;element<2;++element){auto& t=m.tables14[element];const auto prefix=element?'W':'D';
         const auto stream_shape=[&](std::string_view kind){return msvcp_detail::stream_shape(kind,element!=0,l.p);};const std::string character=element?"_W":"D";
-        t.buffer=modern_table(variant,prefix,{"StreamDelete","StreamLock","StreamUnlock","StreamOverflow","StreamPbackfail","StreamShowmany","StreamUnderflow","StreamUflow","StreamXsgetn","StreamXsputn","StreamSeekoff","StreamSeekpos","StreamSetbuf","StreamSync","StreamImbue"},stream_shape("streambuf"));
-        t.ios=modern_table(variant,prefix,{"IosDelete"},stream_shape("ios"));t.istream=modern_table(variant,prefix,{"IosDelete"},stream_shape("istream"));
-        t.ostream=modern_table(variant,prefix,{"IosDelete"},stream_shape("ostream"));t.iostream=modern_table(variant,prefix,{"IosDelete"},stream_shape("iostream"));
+        const std::initializer_list<const char*> buffer_methods={"StreamDelete","StreamLock","StreamUnlock","StreamOverflow","StreamPbackfail","StreamShowmany","StreamUnderflow","StreamUflow","StreamXsgetn","StreamXsputn","StreamSeekoff","StreamSeekpos","StreamSetbuf","StreamSync","StreamImbue"};
+        t.buffer=modern_table(variant,prefix,buffer_methods,stream_shape("streambuf"));
+        if(element)t.ushort_buffer=modern_table(variant,prefix,buffer_methods,
+            msvcp_detail::typed_stream_shape("streambuf","G",l.p,variant?120:140));
+        t.ios=modern_table(variant,prefix,{"IosDelete"},stream_shape("ios"));
         t.codecvt=modern_table(variant,prefix,{"FacetDelete","FacetIncref","FacetDecref","CodecvtNoconv","CodecvtMaxLength","CodecvtEncoding","CodecvtIn","CodecvtOut","CodecvtUnshift","CodecvtLength"},
             msvcp_detail::facet_shape(element?".?AV?$codecvt@_WDU_Mbstatet@@@std@@":".?AV?$codecvt@DDU_Mbstatet@@@std@@",l.p,".?AVcodecvt_base@std@@"));
         if(element){
@@ -259,8 +465,12 @@ void WindowsServices::initialize_msvcp100(GuestMemory& memory){
             t.ctype=modern_table(variant,prefix,wide_ctype,ctype_shape);
             // unsigned short 版與 wchar_t 共用分類實作，另有自己的 vtable 與 RTTI。
             t.ctype16=modern_table(variant,prefix,wide_ctype,msvcp_detail::facet_shape(".?AV?$ctype@G@std@@",l.p,".?AUctype_base@std@@"));
+            set_classification(t.ctype+3*l.p,false);
+            set_classification(t.ctype16+3*l.p,false);
+            set_character_slots(t.ctype16+7*l.p,true,false);
         }
         else t.ctype=modern_table(variant,prefix,{"FacetDelete","FacetIncref","FacetDecref","CtypeLowerRange","CtypeLower","CtypeUpperRange","CtypeUpper","CtypeWidenRange","CtypeWiden","CtypeNarrowRange","CtypeNarrow"},ctype_shape);
+        set_character_slots(t.ctype+(element?7U:3U)*l.p,element!=0,false);
         const auto num_put_table=[&](const std::string& c){return modern_table(variant,prefix,{"FacetDelete","FacetIncref","FacetDecref","NumPutPointer","NumPutLongDouble","NumPutDouble","NumPutUnsigned64","NumPutSigned64","NumPutUnsigned32","NumPutSigned32","NumPutBoolean"},
             msvcp_detail::facet_shape(".?AV?$num_put@"+c+"V?$ostreambuf_iterator@"+c+"U?$char_traits@"+c+"@std@@@std@@@std@@",l.p));};
         // unsigned short 字元版與 wchar_t 共用實作，另有自己的 vtable 與 RTTI。
@@ -271,52 +481,53 @@ void WindowsServices::initialize_msvcp100(GuestMemory& memory){
         const auto num_get_table=[&](const std::string& c){return modern_table(variant,prefix,{"FacetDelete","FacetIncref","FacetDecref","NumGetPointer","NumGetLongDouble","NumGetDouble","NumGetFloat",
             "NumGetUnsigned64","NumGetSigned64","NumGetUnsignedLong","NumGetLong","NumGetUnsigned32","NumGetUnsigned16","NumGetBoolean"},num_get_shape(c));};
         t.num_get=num_get_table(character);if(element)t.num_get16=num_get_table("G");
-        const auto time_put_table=[&](const std::string& c){return modern_table(variant,prefix,{"FacetDelete","FacetIncref","FacetDecref","TimePutDoPut"},
-            msvcp_detail::facet_shape(".?AV?$time_put@"+c+"V?$ostreambuf_iterator@"+c+"U?$char_traits@"+c+"@std@@@std@@@std@@",l.p));};
-        t.time_put=time_put_table(character);if(element)t.time_put16=time_put_table("G"); // unsigned short 版另有 RTTI，實作與 wchar_t 相同。
-        // time_get 虛擬函式：do_date_order、do_get_time／date／weekday／monthname／year、do_get(規格)，與 get(格式範圍) 共用解析器。
-        t.time_get=modern_table(variant,prefix,{"FacetDelete","FacetIncref","FacetDecref","TimeGetDateOrder","TimeGetTime","TimeGetDate","TimeGetWeekday","TimeGetMonth","TimeGetYear","TimeGetDoGet"},
-            msvcp_detail::facet_shape(".?AV?$time_get@"+character+"V?$istreambuf_iterator@"+character+"U?$char_traits@"+character+"@std@@@std@@@std@@",l.p,".?AVtime_base@std@@"));
         t.numpunct=modern_table(variant,prefix,{"FacetDelete","FacetIncref","FacetDecref","NumPunctDecimal","NumPunctThousands","NumPunctGrouping","NumPunctFalseName","NumPunctTrueName"},msvcp_detail::facet_shape(".?AV?$numpunct@"+character+"@std@@",l.p));
         t.numpunct_byname=modern_table(variant,prefix,{"FacetDelete","FacetIncref","FacetDecref","NumPunctDecimal","NumPunctThousands","NumPunctGrouping","NumPunctFalseName","NumPunctTrueName"},msvcp_detail::facet_shape(".?AV?$numpunct_byname@"+character+"@std@@",l.p,".?AV?$numpunct@"+character+"@std@@"));
     }
     m.facet_table14=modern_table(variant,'W',{"FacetDelete","FacetIncref","FacetDecref"},msvcp_detail::facet_shape(".?AVfacet@locale@std@@",l.p));
     m.codecvt_base14=modern_table(variant,'D',{"FacetDelete","FacetIncref","FacetDecref","CodecvtBaseNoconv","CodecvtBaseMaxLength","CodecvtBaseEncoding"},msvcp_detail::facet_shape(".?AVcodecvt_base@std@@",l.p));
     m.ctype_base14=modern_table(variant,'W',{"FacetDelete","FacetIncref","FacetDecref"},msvcp_detail::facet_shape(".?AUctype_base@std@@",l.p));
-    m.winit_count14=runtime_allocate(memory,{},4);m.data14.emplace("?_Init_cnt@_Winit@std@@0HA",m.winit_count14);
     m.locimp_table14=modern_table(variant,'W',{"FacetDelete","FacetIncref","FacetDecref"},msvcp_detail::facet_shape(".?AV_Locimp@locale@std@@",l.p));
     // _Facet_base 內聯建構／解構會寫入此 vtable；_Incref／_Decref 在這一層是純虛擬。
     msvc_rtti::Shape facet_base_shape;facet_base_shape.bases.push_back({".?AV_Facet_base@std@@",0});
     const auto facet_base_table=modern_table(variant,'W',{"FacetDelete","FacetIncref","FacetDecref"},std::move(facet_base_shape));
     for(unsigned slot=1;slot<3;++slot)put(facet_base_table+slot*l.p,resolve("crt","_purecall").value);
     m.ios_base_table14=modern_table(variant,'D',{"IosDelete"},msvcp_detail::stream_shape("ios_base",false,l.p));
-    m.ctype_masks14=runtime_allocate(memory,{},512);for(unsigned c=0;c<256;++c)memory.store(GuestAddress{m.ctype_masks14+c*2},16,crt_c_locale::character_mask(c));
+    m.ctype_masks14=ctype_entry("guest_ctype_classic_masks");
     const Layout modern(x86_,true,1,false,variant!=0);m.global14=runtime_allocate(memory,{},96);m.classic14=m.global14;put(m.global14,m.locimp_table14);memory.store(GuestAddress{m.global14+l.p},32,1);
     const auto modern_facets=runtime_allocate(memory,{},9*l.p);put(m.global14+2*l.p,modern_facets);put(m.global14+3*l.p,9);memory.store(GuestAddress{m.global14+4*l.p},32,0x3f);put(m.global14+4*l.p+8,name);
     // locale::classic 的常駐物件與 MSVC 相同共用 classic _Locimp 的基礎參考，不另外累加。
     m.classic_locale14=runtime_allocate(memory,{},modern.locale_size());put(m.classic_locale14+modern.locale_pointer(),m.classic14);
     m.empty_wide14=runtime_allocate(memory,{},2);
     m.init_count14=runtime_allocate(memory,{},4);memory.store(GuestAddress{m.init_count14},32,UINT32_MAX);m.data14.emplace("?_Init_cnt@Init@ios_base@std@@0HA",m.init_count14);
-    m.ios_index14=runtime_allocate(memory,{},4);memory.store(GuestAddress{m.ios_index14},32,0);m.data14.emplace("?_Index@ios_base@std@@0HA",m.ios_index14);
     const auto classic_group=runtime_allocate(memory,std::array<std::uint8_t,1>{0});
-    for(unsigned element=0;element<2;++element){const auto characters=element?2U:1U;const auto& tables=m.tables14[element];
-        const auto type=runtime_allocate(memory,{},96);put(type,tables.ctype);memory.store(GuestAddress{type+l.p},32,1);
-        put(type+2*l.p+(x86_?4U:8U),m.ctype_masks14);s.facet_locales.emplace(type,Msvcp100State::FacetLocale{});
-        const auto num=runtime_allocate(memory,{},2*l.p);put(num,tables.num_put);memory.store(GuestAddress{num+l.p},32,1);
-        const auto punct=runtime_allocate(memory,{},6*l.p);put(punct,tables.numpunct);memory.store(GuestAddress{punct+l.p},32,1);put(punct+2*l.p,classic_group);
-        memory.store(GuestAddress{punct+3*l.p},static_cast<std::uint8_t>(characters*8),'.');memory.store(GuestAddress{punct+3*l.p+characters},static_cast<std::uint8_t>(characters*8),',');
-        const auto boolean_name=[&](std::string_view text){std::vector<std::uint8_t> bytes((text.size()+1)*characters);for(std::size_t i=0;i<text.size();++i)bytes[i*characters]=static_cast<std::uint8_t>(text[i]);return runtime_allocate(memory,bytes);};
-        put(punct+4*l.p,boolean_name("false"));put(punct+5*l.p,boolean_name("true"));
-        put(modern_facets+(element?6U:1U)*l.p,type);put(modern_facets+(element?7U:4U)*l.p,num);put(modern_facets+(element?8U:5U)*l.p,punct);
+    const auto fill_classic_facets=[&](std::uint64_t cells,std::string_view dll){
+        for(unsigned element=0;element<2;++element){const auto characters=element?2U:1U;const auto& tables=m.tables14[element];
+            const auto type=runtime_allocate(memory,{},96);put(type,builtin_constant_address(dll,msvcp_ctype_lifetime::tables[element?3:1]).value);memory.store(GuestAddress{type+l.p},32,1);
+            put(type+2*l.p+(x86_?4U:8U),m.ctype_masks14);
+            if(element){memory.store(GuestAddress{type+6*l.p+4},32,1);memory.store(GuestAddress{type+6*l.p+8},32,1);}
+            s.facet_locales.emplace(type,Msvcp100State::FacetLocale{});
+            const auto num=runtime_allocate(memory,{},2*l.p);put(num,tables.num_put);memory.store(GuestAddress{num+l.p},32,1);
+            const auto punct=runtime_allocate(memory,{},6*l.p);put(punct,tables.numpunct);memory.store(GuestAddress{punct+l.p},32,1);put(punct+2*l.p,classic_group);
+            memory.store(GuestAddress{punct+3*l.p},static_cast<std::uint8_t>(characters*8),'.');memory.store(GuestAddress{punct+3*l.p+characters},static_cast<std::uint8_t>(characters*8),',');
+            const auto boolean_name=[&](std::string_view text){std::vector<std::uint8_t> bytes((text.size()+1)*characters);for(std::size_t i=0;i<text.size();++i)bytes[i*characters]=static_cast<std::uint8_t>(text[i]);return runtime_allocate(memory,bytes);};
+            put(punct+4*l.p,boolean_name("false"));put(punct+5*l.p,boolean_name("true"));
+            put(cells+(element?6U:1U)*l.p,type);put(cells+(element?7U:4U)*l.p,num);put(cells+(element?8U:5U)*l.p,punct);
+        }
+    };
+    fill_classic_facets(modern_facets,msvcp_detail::modern_dll(variant));
+    if(variant==1){
+        // VC11 與 VC12 的 facet ABI 相同，各版 classic 持有獨立的物件及參考計數。
+        s.stream_global11=runtime_allocate(memory,{},96);
+        memory.move(GuestAddress{s.stream_global11},GuestAddress{m.classic14},96);
+        memory.store(GuestAddress{s.stream_global11+l.p},32,2);
+        const auto cells=runtime_allocate(memory,{},9*l.p);
+        put(s.stream_global11+2*l.p,cells);fill_classic_facets(cells,"msvcp110.dll");
+        s.classic_locale11=runtime_allocate(memory,{},l.p);put(s.classic_locale11,s.stream_global11);
     }
-    for(const auto& [symbol,id]:std::array<std::pair<const char*,unsigned>,8>{{
-        {"?id@?$ctype@D@std@@2V0locale@2@A",1},{"?id@?$codecvt@_WDU_Mbstatet@@@std@@2V0locale@2@A",2},{"?id@?$collate@D@std@@2V0locale@2@A",3},
-        {"?id@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A",4},
-        {"?id@?$numpunct@D@std@@2V0locale@2@A",5},
-        {"?id@?$ctype@_W@std@@2V0locale@2@A",6},
-        {"?id@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A",7},
-        {"?id@?$numpunct@_W@std@@2V0locale@2@A",8}}}){
-        const auto address=runtime_allocate(memory,{},l.p);put(address,id);m.data14.emplace(symbol,address);
+    unsigned classic_id=0;
+    for(const auto symbol:msvcp_locale_ids::classic_symbols){
+        const auto address=runtime_allocate(memory,{},l.p);put(address,++classic_id);m.data14.emplace(symbol,address);
     }
     // 不在 classic locale 預建清單的 facet：id 為 0，第一次 use_facet 時由 locale::id 配發，再經 _Getcat 建立。
     for(const auto* symbol:{"?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A","?id@?$collate@_W@std@@2V0locale@2@A",
@@ -333,8 +544,6 @@ void WindowsServices::initialize_msvcp100(GuestMemory& memory){
         if(!variant && (symbol==msvcp_locale_ids::unicode_facets[0] || symbol==msvcp_locale_ids::unicode_facets[2]))continue;
         const auto address=runtime_allocate(memory,{},l.p);put(address,0);m.data14.emplace(symbol,address);
     }
-    // ctype<char>::table_size（靜態常數 256，x86 為 unsigned int、x64 為 size_t）。
-    {const auto address=runtime_allocate(memory,{},l.p);put(address,256);m.data14.emplace(x86_?"?table_size@?$ctype@D@std@@2IB":"?table_size@?$ctype@D@std@@2_KB",address);}
     for(unsigned element=0;element<2;++element){const auto character=element?"_W":"D";const auto& tables=m.tables14[element];
         m.data14.emplace(std::string("??_7?$numpunct@")+character+"@std@@6B@",tables.numpunct);
         m.data14.emplace(std::string("??_7?$num_put@")+character+"V?$ostreambuf_iterator@"+character+"U?$char_traits@"+character+"@std@@@std@@@std@@6B@",tables.num_put);
@@ -344,27 +553,6 @@ void WindowsServices::initialize_msvcp100(GuestMemory& memory){
     // _Locimp 的虛擬表與 static _Clocptr（classic locale 的 _Locimp）。
     m.data14.emplace("??_7_Locimp@locale@std@@6B@",m.locimp_table14);
     {const auto cell=runtime_allocate(memory,{},l.p);put(cell,m.classic14);m.data14.emplace(x86_?"?_Clocptr@_Locimp@locale@std@@0PAV123@A":"?_Clocptr@_Locimp@locale@std@@0PEAV123@EA",cell);}
-    if(!variant){s.ostream_vb=runtime_allocate(memory,{},8);memory.store(GuestAddress{s.ostream_vb+4},32,8);}
-    m.ostream_vb14=runtime_allocate(memory,{},8);memory.store(GuestAddress{m.ostream_vb14+4},32,modern.ostream_base());
-    m.istream_vb14=runtime_allocate(memory,{},8);memory.store(GuestAddress{m.istream_vb14+4},32,modern.istream_base());
-    m.iostream_vb14=runtime_allocate(memory,{},16);memory.store(GuestAddress{m.iostream_vb14+4},32,modern.iostream_base());
-    memory.store(GuestAddress{m.iostream_vb14+8},32,static_cast<std::uint32_t>(-16));memory.store(GuestAddress{m.iostream_vb14+12},32,modern.iostream_base()-16);
-    // 標準串流使用相同客體 ABI 與 streambuf 虛擬派送，輸出交給既有 Windows 標準 handle。
-    // cout／cerr／clog 各有自己的 streambuf 與 locale 參考；cerr 預設 unitbuf 並 tie 到 cout，與 MSVC 初始化相同。
-    const auto standard_ostream=[&](unsigned handle,std::uint64_t index,std::uint32_t flags,std::uint64_t tie){
-        const auto console_buffer=runtime_allocate(memory,{},modern.buffer_size);put(console_buffer,m.tables14[0].buffer);
-        for(unsigned side=0;side<2;++side){put(console_buffer+modern.first_indirect(side),console_buffer+modern.first(side));put(console_buffer+modern.next_indirect(side),console_buffer+modern.next(side));put(console_buffer+modern.count_indirect(side),console_buffer+modern.count(side));}
-        const auto buffer_locale=runtime_allocate(memory,{},modern.locale_size());put(buffer_locale+modern.locale_pointer(),m.global14);put(console_buffer+modern.buffer_locale(),buffer_locale);s.standard_buffers.emplace(console_buffer,handle);
-        const auto stream=runtime_allocate(memory,{},modern.ostream_base()+modern.ios_size+3*l.p);put(stream,m.ostream_vb14);const auto stream_ios=stream+modern.ostream_base();put(stream_ios,m.tables14[0].ostream);memory.store(GuestAddress{stream_ios-4},32,0);
-        put(stream_ios+l.p,index);memory.store(GuestAddress{stream_ios+modern.flags},32,flags);memory.store(GuestAddress{stream_ios+modern.precision},64,6);
-        const auto stream_locale=runtime_allocate(memory,{},modern.locale_size());put(stream_locale+modern.locale_pointer(),m.global14);put(stream_ios+modern.locale,stream_locale);put(stream_ios+modern.ios_size,console_buffer);
-        put(stream_ios+modern.ios_size+l.p,tie);memory.store(GuestAddress{stream_ios+modern.ios_size+2*l.p},8,' ');
-        memory.store(GuestAddress{m.global14+l.p},32,memory.load(GuestAddress{m.global14+l.p},32)+2);s.ios_objects.emplace(stream_ios,std::pair{stream,modern.ostream_base()+modern.ios_size+3*l.p});return stream;
-    };
-    const auto cout=standard_ostream(1,1,0x201,0);
-    m.data14.emplace("?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A",cout);
-    m.data14.emplace("?cerr@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A",standard_ostream(2,2,0x203,cout));
-    m.data14.emplace("?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A",standard_ostream(2,3,0x201,0));
     if(variant){std::map<std::string,std::uint64_t,std::less<>> renamed;for(auto& [symbol,address]:m.data14)renamed.emplace(msvcp120_symbol(symbol),address);m.data14=std::move(renamed);}
     };
     initialize_modern(0);initialize_modern(1);
@@ -384,26 +572,429 @@ void WindowsServices::initialize_msvcp100(GuestMemory& memory){
         msvc_detail::write_exception_record(memory,record,x86_,saved);s.exception_pointers.emplace(control,Msvcp100State::CapturedException{record,object,0,false,true,true});
         (kind==MsvcExceptionKind::BadAlloc?s.bad_alloc_pointer:s.bad_exception_pointer)=control;
     }
+    static constexpr const char* units10[]{"D","G","_W"};
+    s.old_facet_table=runtime_allocate(memory,{},2*l.p)+l.p;
+    put(s.old_facet_table,resolve("internal-msvcp100",x86_?"FacetDelete32":"FacetDelete64").value);
+    msvc_rtti::Shape old_facet;old_facet.bases={{".?AVfacet@locale@std@@",0}};
+    rtti_tables.emplace_back(s.old_facet_table-l.p,rtti.add(old_facet));
+    // VC10 的虛擬 basic_ios 前沒有 vtordisp。每個型別有獨立的 RTTI 與刪除解構入口。
+    const auto stream_table10=[&](std::string_view kind,std::string_view unit){
+        auto shape=msvcp_detail::typed_stream_shape(kind,unit,l.p,100);
+        const auto bytes=kind=="ios_base"?l.ios_size:((l.ios_size+3*l.p+7U)&~7U);
+        const auto storage=runtime_allocate(memory,{},2*l.p),address=storage+l.p;
+        put(address,resolve("internal-msvcp100",x86_?"IosDelete32":"IosDelete64").value);
+        s.stream_sizes10.emplace(address,std::pair{shape.offset,shape.offset+bytes});
+        s.data.emplace("??_7"+shape.bases.front().name.substr(4)+"6B@",address);
+        rtti_tables.emplace_back(storage,rtti.add(shape));return address;
+    };
+    s.ios_table=stream_table10("ios_base","D");
+    for(const auto* unit:units10)stream_table10("ios",unit);
+    const auto conversion_table=[&](bool narrow){
+        const auto storage=runtime_allocate(memory,{},(narrow?9U:5U)*l.p);
+        const auto address=storage+l.p;
+        put(address,resolve("internal-msvcp100",x86_?"FacetDelete32":"FacetDelete64").value);
+        unsigned slot=1;
+        for(const auto method:{"?do_always_noconv@","?do_max_length@","?do_encoding@","?do_in@","?do_out@","?do_unshift@","?do_length@"}){
+            if(!narrow && slot==4)break;
+            const auto entry=std::ranges::find_if(msvcp10_codecvt::entries,[&](const auto& candidate){return candidate.x86.starts_with(method);});
+            if(entry==std::end(msvcp10_codecvt::entries))throw std::logic_error("VC10 codecvt 虛擬函式未登錄");
+            put(address+slot++*l.p,resolve("msvcp100.dll",x86_?entry->x86:entry->x64).value);
+        }
+        msvc_rtti::Shape shape;
+        if(narrow)shape.bases.emplace_back(".?AV?$codecvt@DDH@std@@",2);
+        shape.bases.emplace_back(".?AVcodecvt_base@std@@",1);
+        shape.bases.emplace_back(".?AVfacet@locale@std@@",0);
+        rtti_tables.emplace_back(storage,rtti.add(shape));
+        s.data.emplace(narrow?"??_7?$codecvt@DDH@std@@6B@":"??_7codecvt_base@std@@6B@",address);
+        return address;
+    };
+    s.codecvt_base10=conversion_table(false);
+    s.codecvt_char10=conversion_table(true);
+    const auto facet_image=msvcp_numeric_dispatch::image_address(x86_);
+    const auto& facet_exports=runtime_.builtin_images.at(facet_image).export_names;
+#include "msvcp_numeric_table_init.inc"
+#include "msvcp_collate_tables.inc"
+    for(auto dll:msvcp_time_lifetime::families){
+        const auto ver=msvcp_detail::stream_version(dll);
+        if((!x86_ && (ver==70 || ver==71)) || s.time_tables.contains(ver))continue;
+        const unsigned order=msvcp_time_get_order::virtual_slot(dll);
+        auto& tables=s.time_tables[ver];
+        {
+#include "msvcp_ctype_table_init.inc"
+        }
+        {
+            const auto ios_base_table=runtime_allocate(memory,{},2*l.p)+l.p;
+            s.ios_base_tables.emplace(ver,ios_base_table);
+            put(ios_base_table,resolve(msvcp_legacy_ios::deleters[!x86_],dll).value);
+            const auto shape=msvcp_detail::typed_stream_shape("ios_base","D",l.p,ver);
+            rtti_tables.emplace_back(ios_base_table-l.p,rtti.add(shape));
+            for(unsigned k=0;k<msvcp_basic_ios::count(ver);++k){
+                auto& typed_table=s.basic_ios_tables[ver][k];
+                typed_table=runtime_allocate(memory,{},msvcp_basic_ios::table_words(ver)*l.p)+l.p;
+                put(typed_table,resolve(msvcp_basic_ios::deleters[!x86_],dll).value);
+                if(ver==110)for(unsigned slot=1;slot<=2;++slot){
+                    const auto symbol=msvcp_basic_ios::displacement_name("ios",k,slot,x86_);
+                    put(typed_table+slot*l.p,resolve(dll,symbol).value);
+                }
+                auto typed=msvcp_detail::typed_stream_shape("ios",msvcp_basic_ios::units[k],l.p,ver);
+                rtti_tables.emplace_back(typed_table-l.p,rtti.add(typed));
+            }
+        }
+        if(ver<=90){
+#include "msvcp_legacy_codecvt_tables.inc"
+#include "msvcp_classic_table_init.inc"
+        }else if(ver<=110){
+            auto& profile=s.classic[msvcp_classic::row(ver)];
+            profile.object=ver==100?s.classic_locale10:s.classic_locale11;
+            profile.cell=builtin_constant_address(dll,msvcp_classic::classic_cell[!x86_]).value;
+            const auto slots=ver==110?3U:1U;
+            profile.table=runtime_allocate(memory,{},(1+slots)*l.p)+l.p;
+            const auto seed=memory.load(GuestAddress{profile.object},static_cast<std::uint8_t>(8*l.p));
+            const auto previous=memory.load(GuestAddress{seed},static_cast<std::uint8_t>(8*l.p));
+            memory.move(GuestAddress{profile.table},GuestAddress{previous},slots*l.p);
+            put(profile.table,resolve(msvcp_classic::deletion[!x86_],dll).value);
+            msvc_rtti::Shape shape;
+            shape.bases={{".?AV_Locimp@locale@std@@",1},{".?AVfacet@locale@std@@",0}};
+            rtti_tables.emplace_back(profile.table-l.p,rtti.add(shape));
+        }
+        for(unsigned kind=0;kind<(ver==60?2U:3U);++kind){
+            auto& address=tables[kind];
+            address=runtime_allocate(memory,{},(msvcp_time_lifetime::slots(ver)+1)*l.p)+l.p;
+            const auto unit=std::string(msvcp_streambuf::unit_codes[kind]);
+            if(ver<=90){
+                const auto punct_table=runtime_allocate(memory,{},(msvcp_numpunct::slots+1)*l.p)+l.p;
+                s.punct_tables[ver][kind]=punct_table;
+                msvc_rtti::Shape shape;shape.bases={{".?AV?$numpunct@"+unit+"@std@@",1},{".?AVfacet@locale@std@@",0}};
+                rtti_tables.emplace_back(punct_table-l.p,rtti.add(shape));
+                put(punct_table,resolve(x86_?msvcp_numpunct::delete32:msvcp_numpunct::delete64,dll).value);
+                unsigned slot=1;
+                for(const auto& e:msvcp_numpunct::entries){
+                    if(!e.x86.starts_with("?do_") || e.x86.find("@?$numpunct@"+unit+"@")==e.x86.npos)continue;
+                    const auto routine=ver==60?e.shared:e.small;
+                    put(punct_table+slot++*l.p,facet_image+facet_exports.at(std::string(routine)));
+                }
+                if(slot!=msvcp_numpunct::slots)throw std::logic_error("數值標點虛擬表槽數不符");
+            }
+            const auto root=".?AV?$time_get@"+unit+"V?$istreambuf_iterator@"+unit+"U?$char_traits@"+unit+"@std@@@std@@@std@@";
+            msvc_rtti::Shape shape;
+            if(ver==140)shape=msvcp_detail::facet_shape(root,l.p,".?AUtime_base@std@@");
+            else if(ver>=110)shape.bases={{root,3},{".?AUtime_base@std@@",2},{".?AVfacet@locale@std@@",1},{".?AV_Facet_base@std@@",0}};
+            else shape.bases={{root,2},{".?AUtime_base@std@@",1},{".?AVfacet@locale@std@@",0}};
+            rtti_tables.emplace_back(address-l.p,rtti.add(shape));
+            put(address,resolve(x86_?msvcp_time_lifetime::delete32:msvcp_time_lifetime::delete64,dll).value);
+            if(ver>=110){
+                const auto base=s.runtimes[ver<140].facet_table14;
+                put(address+l.p,memory.load(GuestAddress{base+l.p},bits));
+                put(address+2*l.p,memory.load(GuestAddress{base+2*l.p},bits));
+            }
+            const auto output_type=".?AV?$time_put@"+unit+"V?$ostreambuf_iterator@"+unit+"U?$char_traits@"+unit+"@std@@@std@@@std@@";
+            msvc_rtti::Shape output_shape;
+            if(ver==140)output_shape=msvcp_detail::facet_shape(output_type,l.p);
+            else if(ver>=110)output_shape.bases={{output_type,2},{".?AVfacet@locale@std@@",1},{".?AV_Facet_base@std@@",0}};
+            else if(ver==60)output_shape.bases={{output_type,2},{".?AUtime_base@std@@",1},{".?AVfacet@locale@std@@",0}};
+            else output_shape.bases={{output_type,1},{".?AVfacet@locale@std@@",0}};
+            const auto output_table=runtime_allocate(memory,{},(order+2)*l.p)+l.p;
+            s.put_time_tables[ver][kind]=output_table;
+            rtti_tables.emplace_back(output_table-l.p,rtti.add(output_shape));
+            const auto deleter=(x86_?msvcp_time_lifetime::put_delete32:msvcp_time_lifetime::put_delete64)[kind];
+            put(output_table,resolve(deleter,dll).value);
+            for(unsigned slot=1;slot<order;++slot)put(output_table+slot*l.p,memory.load(GuestAddress{address+slot*l.p},bits));
+            const auto format=std::ranges::find_if(msvcp_time_lifetime::entries,[&](const auto& e){
+                return e.op==msvcp_time_lifetime::Op::Format && e.kind==kind && msvcp_time_lifetime::supports(e,ver,x86_);
+            });
+            put(output_table+order*l.p,resolve(dll,format->symbol(x86_)).value);
+            const auto order_symbol=std::ranges::find_if(msvcp_time_get_order::entries,[&](const auto& e){
+                return !e.dispatch && e.vc6==(ver==60) && msvcp_time_lifetime::kind(e.x86)==kind;
+            });
+            put(address+order*l.p,resolve(dll,x86_?order_symbol->x86:order_symbol->x64).value);
+            using Method=msvcp_time_get_fields::Method;
+            static constexpr Method methods[]{Method::Clock,Method::Date,Method::Weekday,Method::Month,Method::Year,Method::BaseSpecifier};
+            for(unsigned slot=order+1;slot<msvcp_time_lifetime::slots(ver);++slot){
+                const auto fn=msvcp_time_get_fields::component_routine(methods[slot-order-1],ver,"dgw"[kind]);
+                put(address+slot*l.p,facet_image+facet_exports.at(fn));
+            }
+        }
+    }
+    const auto io_base=msvcp_iostream::image_address(x86_);
+    const auto& io_methods=runtime_.builtin_images.at(io_base).export_names;
+    const auto init_cells=io_base+io_methods.at("standard_init_cells");
+    const std::array<std::uint8_t,4> initial_count{255,255,255,255};
+    for(const auto& dll:msvcp_lockit::modules){
+        if(dll.managed || !msvcp_standard_init::provider(dll.version) || (!x86_ && (dll.version==70 || dll.version==71)))continue;
+        const auto row=static_cast<unsigned>(std::ranges::find(msvcp_ios_words::versions,dll.version)-msvcp_ios_words::versions.begin());
+        const std::array<std::uint64_t,3> counters{
+            builtin_constant_address(dll.name,msvcp_standard_init::narrow_count).value,
+            dll.version==60?0:runtime_allocate(memory,initial_count),
+            builtin_constant_address(dll.name,msvcp_standard_outputs::wide_count).value};
+        for(unsigned k=0;k<counters.size();++k){
+            const auto bytes=std::bit_cast<std::array<std::uint8_t,8>>(counters[k]);
+            memory.initialize_readonly(GuestAddress{init_cells+(row*3+k)*l.p},std::span(bytes).first(l.p));
+        }
+    }
+    for(const auto& e:msvcp_iostream::entries()){
+        if(!x86_ && (e.version==70 || e.version==71))continue;
+        const auto words=msvcp_basic_ios::table_words(e.version);
+        const auto storage=runtime_allocate(memory,{},words*l.p);
+        const auto address=storage+l.p;
+        const auto owner=static_cast<unsigned>(e.owner);
+        const auto index=(owner-1)*msvcp_basic_ios::count(e.version)+e.kind;
+        s.iostream_tables[e.version][index]=storage;
+        put(address,io_base+io_methods.at(e.routine(msvcp_iostream::Destruction::Vector)));
+        if(e.version==110)for(unsigned slot=1;slot<=2;++slot){
+            const auto side=slot==1?"istream":"ostream";
+            const bool overrides=e.owner==msvcp_iostream::Owner::Both || msvcp_iostream::classes[owner]==side;
+            put(address+slot*l.p,resolve(e.dll,msvcp_basic_ios::displacement_name(overrides?side:"ios",e.kind,slot,x86_)).value);
+        }
+        const auto shape=msvcp_detail::typed_stream_shape(msvcp_iostream::classes[owner],msvcp_basic_ios::units[e.kind],l.p,e.version);
+        rtti_tables.emplace_back(storage,rtti.add(shape));
+    }
+#include "msvcp_streambuf_table_init.inc"
+#include "msvcp_stringbuf_table_init.inc"
+#include "msvcp_filebuf_table_init.inc"
     const auto rtti_image=runtime_allocate(memory,{},rtti.bytes.size(),l.p);rtti.relocate(rtti_image);memory.write(GuestAddress{rtti_image},rtti.bytes);
+    for(auto& [ver,entries]:s.stream_tables)
+        for(unsigned i=0;i<(ver==60?2U:3U);++i)entries[i][0]+=rtti_image;
+    for(auto& [ver,tables]:s.file_tables)
+        for(unsigned i=0;i<(ver==60?2U:3U);++i)tables[i][0]+=rtti_image;
     for(const auto& [cell,locator]:rtti_tables)put(cell,rtti_image+locator);
+    for(const auto& [cell,locator]:readonly_rtti_tables){
+        const auto bytes=std::bit_cast<std::array<std::uint8_t,8>>(rtti_image+locator);
+        memory.initialize_readonly(GuestAddress{cell},std::span(bytes).first(l.p));
+    }
+    for(const auto dll:msvcp_standard_outputs::modules){
+        const auto outputs=msvcp_standard_outputs::streams(dll,x86_);
+        if(outputs.empty())continue;
+        const unsigned ver=msvcp_detail::stream_version(dll);
+        const Layout abi(x86_,ver>=110,1,ver<100,ver<140,ver);
+        const auto& m=s.runtimes[abi.variant()];
+        auto global=ver==100?s.global:ver==110?s.stream_global11:m.global14;
+        if(ver<100){
+            auto& profile=s.classic[msvcp_classic::row(ver)];
+            const auto bytes=4*l.p+8+(ver==60?4*l.p:3*l.p+16);
+            global=allocate_heap(memory,bytes);
+            if(!global)throw std::bad_alloc{};
+            GuestState initial{};
+            const auto locale_table=ver>=80?builtin_constant_address(dll,msvcp_classic::vtable).value:profile.table;
+            try{construct_msvcp_locimp(initial,memory,ver,global,locale_table,false,true);}
+            catch(...){(void)free_heap(memory,global,initial);throw;}
+            put(profile.object,global);
+            if(ver!=60)put(profile.current,global);
+        }
+        std::array<std::uint64_t,3> buffer_tables{m.tables14[0].buffer,m.tables14[1].ushort_buffer,m.tables14[1].buffer};
+        if(ver==100 || ver==110)for(unsigned k=0;k<buffer_tables.size();++k){
+            // 沿用各版的 RTTI、鎖、語系及刪除入口，僅將標準 I/O 虛擬槽接至 CRT。
+            auto words=s.stream_tables.at(ver)[k];
+            const auto source=ver==100?(k?s.buffer_table:s.buffer_table_narrow):buffer_tables[k];
+            for(unsigned slot:{3U,4U,6U,7U,8U,9U,13U})
+                words[1+slot]=memory.load(GuestAddress{source+slot*l.p},bits);
+            const auto storage=runtime_allocate(memory,{},words.size()*l.p);
+            for(unsigned j=0;j<words.size();++j)put(storage+j*l.p,words[j]);
+            buffer_tables[k]=storage+l.p;
+        }
+        const auto bind_locale=[&](std::uint64_t field,bool embedded){
+            auto locale=field;
+            if(!embedded){
+                locale=ver<100?allocate_heap(memory,abi.locale_size()):runtime_allocate(memory,{},abi.locale_size());
+                if(!locale)throw std::bad_alloc{};
+                put(field,locale);
+            }
+            put(locale+abi.locale_pointer(),global);
+            const auto ref_bits=ver<100?bits:std::uint8_t{32};
+            memory.store(GuestAddress{global+l.p},ref_bits,memory.load(GuestAddress{global+l.p},ref_bits)+1);
+        };
+        auto& objects=s.standard_objects[ver];
+        for(unsigned i=0;i<outputs.size();++i){
+            const auto& spec=outputs[i];
+            const auto target=builtin_constant_address(dll,spec.object).value;
+            const auto owner=spec.input()?msvcp_iostream::Owner::Input:msvcp_iostream::Owner::Output;
+            const unsigned ios_offset=spec.input()?abi.istream_base():abi.ostream_base();
+            const auto stream_bytes=ios_offset+abi.ios_size+3*l.p;
+            const auto vbtable=builtin_constant_address(dll,msvcp_iostream::vbtable_name(owner,false,msvcp_basic_ios::units[spec.kind])).value;
+            const auto vtable=builtin_constant_address(dll,"??_7"+msvcp_iostream::scope(owner,spec.kind)+"6B@").value;
+            const msvcp_filebuf::Layout file{ver,l.p,spec.kind?2U:1U};
+            const auto buffer=runtime_allocate(memory,{},ver<100?file.file()+l.p:abi.buffer_size);
+            put(buffer,ver<100?builtin_constant_address(dll,msvcp_filebuf::table_names[spec.kind]).value:buffer_tables[spec.kind]);
+            if(abi.buffer_layout().lock){
+                const auto lock=runtime_allocate(memory,{},x86_?24:40);
+                put(lock,UINT64_MAX);memory.store(GuestAddress{lock+l.p},32,UINT32_MAX);
+                put(buffer+l.p,lock);
+            }
+            const msvcp_streambuf::HostMemory mem{memory,bits};
+            const auto iob=runtime_base_.value+0x800;
+            const auto fields=crt_file_layout(x86_);
+            if(ver<100){
+                const auto borrowed=iob+spec.descriptor*fields.stride;
+                msvcp_filebuf::initialize(mem,buffer,borrowed,0,0,file);
+                if(ver==70)bind_locale(buffer+file.file()-l.p,true);
+            }else{
+                const msvcp_streambuf::Cursor cursor{mem,buffer,abi.buffer_layout(),file.unit};
+                cursor.reset();
+                if(spec.input() && !spec.kind)cursor.bind(false,iob+fields.base,iob,iob+fields.count);
+                s.standard_buffers.emplace(buffer,spec.descriptor);
+            }
+            bind_locale(buffer+abi.buffer_locale(),ver==60);
+            const auto stream=runtime_allocate(memory,{},stream_bytes),ios=stream+ios_offset;
+            put(stream,vbtable);put(ios,vtable);
+            const auto slot=s.add_standard(abi.version,target+ios_offset);
+            s.standard_streams.at({abi.version,target+ios_offset}).permanent=true;
+            put(ios+msvcp_ios::standard_slot({l.p,abi.version}),slot);
+            memory.store(GuestAddress{ios+abi.flags},32,spec.unitbuf?0x203:0x201);
+            memory.store(GuestAddress{ios+abi.precision},abi.stream_bits(),6);
+            bind_locale(ios+abi.locale,ver==60);
+            put(ios+abi.ios_size,buffer);
+            if(spec.input() || spec.unitbuf)
+                put(ios+abi.ios_size+l.p,builtin_constant_address(dll,msvcp_standard_outputs::at(spec.kind,0).object).value);
+            memory.store(GuestAddress{ios+abi.ios_size+2*l.p},spec.kind?16:8,' ');
+            s.ios_objects.emplace(target+ios_offset,std::pair{target,stream_bytes});
+            objects[i]={GuestAddress{stream},stream_bytes};
+        }
+    }
     for(auto& runtime:s.runtimes)for(const auto& [type_name,offset]:rtti.types)runtime.data14.emplace("??_R0"+type_name.substr(1)+"@8",rtti_image+offset);
+}
+void msvcp_standard_outputs::copy_initial(const Msvcp100State& state,const GuestMemory& memory,unsigned version,
+                                          std::span<std::uint8_t> page){
+    const auto& objects=state.standard_objects.at(version);
+    for(unsigned i=0;i<(version==60?8U:objects.size());++i){
+        const auto& object=objects[i];
+        if(!object.address.value || object.bytes>object_stride)throw std::logic_error("標準串流初值超過物件保留空間或尚未建立");
+        memory.read(object.address,page.subspan(object_offset(i),object.bytes));
+    }
+}
+void WindowsServices::write_msvcp_facet_tables(GuestMemory& memory,std::string_view dll,std::span<std::uint8_t> page)const{
+    const unsigned ver=msvcp_detail::stream_version(dll),p=x86_?4:8;
+    if(ver && dll!="msvcp120_app.dll" && dll!="msvcp_win.dll"){
+        if(msvcp_facet_base::owning(ver)){
+            const auto row=msvcp_facet_base::row(ver);
+            const auto base=msvcp_collate::image_address(x86_);
+            const auto storage=base+runtime_.builtin_images.at(base).export_names.at("facet_vtables");
+            for(unsigned k=0;k<(ver>=110?2U:1U);++k){
+                const auto offset=msvcp_facet_base::table_offset(k,p)-p;
+                memory.read(GuestAddress{storage+(2*row+k)*4*p},page.subspan(offset,(ver>=110?4U:2U)*p));
+            }
+        }
+        if(ver<=90){
+            const auto row=static_cast<unsigned>(std::ranges::find(msvcp_numeric_lifetime::versions,ver)-msvcp_numeric_lifetime::versions.begin());
+            const auto base=msvcp_collate::image_address(x86_);
+            const auto tables=base+runtime_.builtin_images.at(base).export_names.at("coll_tables");
+            for(unsigned k=0;k<(ver==60?2U:3U);++k)
+                memory.read(GuestAddress{tables+(3*row+k)*5*p},page.subspan(msvcp_facet_tables::collate_area+k*5*8,5*p));
+        }
+        if(ver<=110)for(unsigned type=0;type<msvcp_numeric_lifetime::types(ver);++type){
+            const auto words=2U+(type%2?8U:11U)+(ver==110?2U:0U)-(ver==60 && x86_?2U:0U);
+            memory.read(GuestAddress{msvcp100_->numeric_tables.at(ver)[type]-p},
+                page.subspan(msvcp_numeric_lifetime::offset(type,p)-p,words*p));
+        }
+        for(unsigned i=0;i<msvcp_iostream::tables(dll).size();++i)
+            memory.read(GuestAddress{msvcp100_->iostream_tables.at(ver)[i]},page.subspan(msvcp_iostream::table_offset(i,p)-p,msvcp_basic_ios::table_words(ver)*p));
+        for(unsigned k=0;k<msvcp_basic_ios::count(ver);++k){
+            const auto offset=msvcp_facet_tables::table_offset(msvcp_basic_ios::tables[k],p);
+            memory.read(GuestAddress{msvcp100_->basic_ios_tables.at(ver)[k]-p},page.subspan(offset-p,msvcp_basic_ios::table_words(ver)*p));
+        }
+        memory.read(GuestAddress{msvcp100_->ios_base_tables.at(ver)-p},page.subspan(msvcp_facet_tables::legacy_ios_area,2*p));
+        for(unsigned k=0;k<msvcp_ctype_lifetime::kinds(ver);++k){
+            const auto offset=msvcp_facet_tables::table_offset(msvcp_ctype_lifetime::tables[k],p);
+            const auto slots=msvcp_ctype_lifetime::slots(ver,static_cast<msvcp_ctype_lifetime::Kind>(k));
+            memory.read(GuestAddress{msvcp100_->ctype_tables.at(ver)[k]-p},page.subspan(offset-p,(slots+1)*p));
+        }
+    }
+    if(ver && ver<=90){
+        for(unsigned index=0;index<msvcp_fstream::tables(dll).size();++index)
+            memory.read(GuestAddress{msvcp100_->fstream_tables.at(ver)[index]-p},page.subspan(msvcp_fstream::table_offset(index,p)-p,2*p));
+        for(unsigned unit=0;unit<msvcp_filebuf::tables(dll).size();++unit){
+            const auto first=msvcp_filebuf::table_offset(unit,p)-p;
+            const auto& words=msvcp100_->file_tables.at(ver)[unit];
+            for(unsigned i=0;i<msvcp_streambuf::virtual_slot(ver,14)+2;++i)
+                for(unsigned b=0;b<p;++b)page[first+i*p+b]=static_cast<std::uint8_t>(words[i]>>(b*8));
+        }
+        for(unsigned unit=0;unit<msvcp_stringbuf::own_tables(dll).size();++unit){
+            const auto word_count=unit<msvcp_stringbuf::unit_count(ver)?msvcp_streambuf::virtual_slot(ver,14)+2:2;
+            memory.read(GuestAddress{msvcp100_->stringbuf_tables.at(ver)[unit]-p},
+                        page.subspan(msvcp_stringbuf::table_offset(unit,p)-p,word_count*p));
+        }
+        if(ver>=80){
+            const auto offset=msvcp_facet_tables::table_offset(msvcp_classic::vtable,p);
+            memory.read(GuestAddress{msvcp100_->classic[msvcp_classic::row(ver)].table-p},page.subspan(offset-p,2*p));
+        }
+        for(unsigned i=0;i<msvcp_legacy_cvt::kind_count(ver);++i){
+            const auto offset=msvcp_facet_tables::table_offset(msvcp_legacy_cvt::tables[i],p);
+            const auto slots=msvcp_legacy_cvt::slots(ver,static_cast<msvcp_legacy_cvt::Kind>(i));
+            memory.read(GuestAddress{msvcp100_->conversion_tables.at(ver)[i]-p},page.subspan(offset-p,(slots+1)*p));
+        }
+        for(unsigned kind=0;kind<(ver==60?2U:3U);++kind){
+            const auto offset=msvcp_facet_tables::table_offset(msvcp_numpunct::vtables[kind],p);
+            memory.read(GuestAddress{msvcp100_->punct_tables.at(ver)[kind]-p},page.subspan(offset-p,(msvcp_numpunct::slots+1)*p));
+        }
+    }
+    if(ver==100 || ver==110){
+        namespace cv=msvcp_conversion_facets;
+        const auto base=msvcp_collate::image_address(x86_);
+        const auto storage=base+runtime_.builtin_images.at(base).export_names.at("cvt_tables");
+        for(unsigned k=ver==110?0U:2U;k<4;++k){
+            const auto kind=static_cast<cv::Kind>(k);
+            const unsigned row=(unsigned(ver==110)*4+k)*11;
+            memory.read(GuestAddress{storage+row*p},page.subspan(cv::table_offset(kind,p)-p,(cv::slot_count(ver,kind)+1)*p));
+        }
+    }
+    if(dll=="msvcp_win.dll"){
+        const auto base=msvcp_collate::image_address(x86_);
+        const auto row=std::find(std::begin(msvcp_time_lifetime::families),std::end(msvcp_time_lifetime::families),dll)-std::begin(msvcp_time_lifetime::families);
+        const auto table=base+runtime_.builtin_images.at(base).export_names.at("time_base_tables")+static_cast<unsigned>(row)*4*p;
+        const auto offset=msvcp_facet_tables::table_offset(msvcp_time_lifetime::base_table,p);
+        memory.read(GuestAddress{table},page.subspan(offset-p,4*p));
+    }
+    for(auto symbol:msvcp_time_lifetime::own_tables(dll)){
+        const auto kind=msvcp_time_lifetime::kind(symbol);
+        const bool output=msvcp_time_lifetime::output(symbol);
+        const auto address=(output?msvcp100_->put_time_tables:msvcp100_->time_tables).at(ver)[kind];
+        const auto count=output?msvcp_time_lifetime::put_slots(ver):msvcp_time_lifetime::slots(ver);
+        memory.read(GuestAddress{address-p},page.subspan(msvcp_time_lifetime::table_offset(symbol,p)-p,(count+1)*p));
+    }
+}
+void WindowsServices::write_msvcp_streambuf_tables(std::string_view dll,std::span<std::uint8_t> page)const{
+    const auto ver=msvcp_detail::stream_version(dll),width=x86_?4U:8U;
+    const auto& tables=msvcp100_->stream_tables.at(ver);
+    for(unsigned i=0;i<msvcp_streambuf::own_table_symbols(dll).size();++i){
+        const auto first=msvcp_streambuf::table_offset(i,width)-width;
+        for(unsigned word=0;word<msvcp_streambuf::virtual_slot(ver,14)+2;++word)
+            for(unsigned b=0;b<width;++b)page[first+word*width+b]=static_cast<std::uint8_t>(tables[i][word]>>(b*8));
+    }
+}
+// 分組與兩個布林名稱均由 facet 個別擁有。完成整批配置後才發布至客體物件。
+std::array<std::uint64_t,3> WindowsServices::initialize_msvcp_punctuation(GuestMemory& memory,GuestState& state,
+        std::uint64_t object,unsigned characters,std::string_view grouping,std::uint16_t decimal,std::uint16_t thousands){
+    const unsigned p=x86_?4:8;
+    const auto bits=static_cast<std::uint8_t>(p*8),charbits=static_cast<std::uint8_t>(characters*8);
+    memory.check(GuestAddress{object+2*p},4*p,Access::Write);
+    std::array<std::uint64_t,3> blocks{};
+    const std::array<std::string_view,3> values{grouping,"false","true"};
+    try{
+        for(unsigned i=0;i<blocks.size();++i){
+            const auto width=i?characters:1U;
+            std::vector<std::uint8_t> bytes((values[i].size()+1)*width,0);
+            for(std::size_t j=0;j<values[i].size();++j)bytes[j*width]=static_cast<std::uint8_t>(values[i][j]);
+            blocks[i]=allocate_heap(memory,bytes.size());if(!blocks[i])throw std::bad_alloc{};
+            memory.write(GuestAddress{blocks[i]},bytes);
+        }
+        memory.store(GuestAddress{object+2*p},bits,blocks[0]);
+        memory.store(GuestAddress{object+3*p},charbits,decimal);
+        memory.store(GuestAddress{object+3*p+characters},charbits,thousands);
+        memory.store(GuestAddress{object+4*p},bits,blocks[1]);
+        memory.store(GuestAddress{object+5*p},bits,blocks[2]);
+    }catch(...){for(auto block:blocks)if(block)(void)free_heap(memory,block,state);throw;}
+    return blocks;
 }
 void WindowsServices::initialize_msvcp_numeric_facet(GuestState& state,GuestMemory& memory,std::uint64_t object,bool punct,bool wide,const CrtLocaleCategory& category,std::uint32_t references,bool defaults,unsigned variant){
     auto& s=*msvcp100_;const unsigned unit=x86_?4:8,characters=wide?2:1;const auto bits=static_cast<std::uint8_t>(unit*8);
     const auto& tables=s.runtimes[variant].tables14[wide?1:0];Msvcp100State::FacetLocale metadata;metadata.category=category;metadata.resources.reserve(3);
     const auto put=[&](std::uint64_t at,std::uint64_t value){memory.store(GuestAddress{at},bits,value);};
-    const auto save=[&](std::vector<std::uint8_t> bytes){const auto at=allocate_heap(memory,bytes.size());if(!at)throw std::bad_alloc();metadata.resources.push_back(at);memory.write(GuestAddress{at},bytes);return at;};
     try{
         memory.fill(GuestAddress{object},0,(punct?6U:2U)*unit);put(object,punct?tables.numpunct:tables.num_put);memory.store(GuestAddress{object+unit},32,references);
         if(punct){const auto numeric=defaults?CrtNumericData{}:windows_crt_numeric(category);
             const auto character=[&](std::u16string_view text){if(text.empty())return std::uint16_t{};if(wide)return static_cast<std::uint16_t>(text.front());
                 const auto bytes=windows_crt_encode(text,category.codepage);if(!bytes || bytes->empty())throw std::invalid_argument("numpunct 分隔符無法轉為客體碼頁");return static_cast<std::uint16_t>(bytes->front());};
-            std::vector<std::uint8_t> grouping(numeric.grouping.begin(),numeric.grouping.end());grouping.push_back(0);put(object+2*unit,save(std::move(grouping)));
-            memory.store(GuestAddress{object+3*unit},static_cast<std::uint8_t>(characters*8),character(numeric.decimal));
             const auto separator=defaults || !category.codepage?static_cast<std::uint16_t>(','):character(numeric.thousands);
-            memory.store(GuestAddress{object+3*unit+characters},static_cast<std::uint8_t>(characters*8),separator);
-            const auto name=[&](std::string_view text){std::vector<std::uint8_t> bytes((text.size()+1)*characters);for(std::size_t i=0;i<text.size();++i)bytes[i*characters]=static_cast<std::uint8_t>(text[i]);return save(std::move(bytes));};
-            put(object+4*unit,name("false"));put(object+5*unit,name("true"));
+            const auto blocks=initialize_msvcp_punctuation(memory,state,object,characters,numeric.grouping,character(numeric.decimal),separator);
+            metadata.resources.assign(blocks.begin(),blocks.end());
         }
         if(!s.facet_locales.emplace(object,metadata).second)throw HostCallFault("數值 facet 已有未釋放的來源資料");metadata.resources.clear();
     }catch(...){for(const auto address:metadata.resources)(void)free_heap(memory,address,state);throw;}
@@ -413,6 +1004,49 @@ void WindowsServices::queue_msvcp_facet_retirement(std::uint64_t facet){
     if(gui_.sent_messages.size()>=8192)throw std::bad_alloc();GuiSentMessage request;request.receiver=threads_.current;request.abandoned=true;
     request.rpc=GuestCallback{resolve("internal-msvcp140",x86_?"DFacetRetire32":"DFacetRetire64").value,{facet}};
     gui_.sent_messages.emplace(gui_.next_object++,std::move(request));
+}
+void WindowsServices::construct_msvcp_locimp(GuestState& cpu,GuestMemory& m,unsigned ver,std::uint64_t imp,
+        std::uint64_t imp_table,bool transparent,bool classic){
+    const unsigned p=x86_?4U:8U;
+    const bool compact=ver>=100;
+    const unsigned object_size=4*p+8+(compact?2*p:ver==60?4*p:3*p+16);
+    const msvcp_streambuf::HostMemory mem{m,static_cast<std::uint8_t>(8*p)};
+    m.check(GuestAddress{imp},object_size,Access::Write);
+    MsvcpStringMemory strings{*this,m,cpu,p,1,x86_?UINT32_MAX:UINT64_MAX};
+    const auto name=imp+4*p+8;
+    // MSVC 的 VC6 string 使用一個前綴參考計數；VC7～9 有 16 位元組短字串空間。
+    if(compact){
+        const auto text=allocate_heap(m,2);
+        if(!text)throw std::bad_alloc{};
+        m.store(GuestAddress{text},16,classic?'C':'*');mem.put_pointer(name,text);m.store(GuestAddress{name+p},8,0);
+    }else if(ver==60){
+        const msvcp_string_storage::String<true,MsvcpStringMemory> label{strings,name};
+        label.initialize();label.assign_fill(1,classic?'C':'*');
+    }else{
+        const msvcp_string_storage::String<false,MsvcpStringMemory> label{strings,name};
+        label.initialize();label.assign_fill(1,classic?'C':'*');
+    }
+    mem.put_pointer(imp,imp_table);mem.put_pointer(imp+p,classic?2:1);
+    mem.put_pointer(imp+2*p,0);mem.put_pointer(imp+3*p,0);
+    m.store(GuestAddress{imp+4*p},32,classic?63:0);
+    m.store(GuestAddress{imp+4*p+4},8,transparent);
+}
+void WindowsServices::register_msvcp_classic_cleanup(GuestState& cpu,GuestMemory& m,std::string_view dll,unsigned ver){
+    auto& profile=msvcp100_->classic[msvcp_classic::row(ver)];
+    if(profile.cleanup_registered)return;
+    const auto crt=ver==60?"msvcrt.dll":ver==70?"msvcr70.dll":ver==71?"msvcr71.dll":ver==80?"msvcr80.dll":ver==90?"msvcr90.dll":ver==100?"msvcr100.dll":"msvcr110.dll";
+    const auto addr=resolve(msvcp_classic::cleanup,dll).value;
+    crt_exit::Table table{m,legacy_crt_exit_state(cpu,m,crt),x86_};
+    if(!table.append(addr,[&](auto bytes){return allocate_heap(m,bytes);},[&](auto old){
+        if(allocations_.contains(old) || guest_heap_contains(old))(void)free_heap(m,old,cpu);
+    }))throw std::bad_alloc{};
+    profile.cleanup_registered=true;
+}
+std::uint64_t WindowsServices::initial_msvcp_classic(const GuestMemory& memory,std::string_view dll)const{
+    const auto ver=msvcp_detail::stream_version(dll);
+    if(!msvcp100_ || !msvcp_standard_init::provider(ver))return 0;
+    const auto cell=msvcp100_->classic[msvcp_classic::row(ver)].object;
+    return cell?memory.load(GuestAddress{cell},x86_?32:64):0;
 }
 GuestAddress WindowsServices::msvcp100_data(std::string_view name,bool modern,bool vc12)const{
     if(!msvcp100_)return GuestAddress{};const auto& data=modern?msvcp100_->runtimes[vc12?1:0].data14:msvcp100_->data;const auto it=data.find(name);return it==data.end()?GuestAddress{}:GuestAddress{it->second};
@@ -442,15 +1076,118 @@ std::optional<std::uint32_t> WindowsServices::finish_msvcp_callback_exception(Gu
     const auto finished=runtime_.callbacks.back();runtime_.callbacks.pop_back();finish_shell_callbacks(memory,finished);state=frame.saved;
     exceptions_.stack.at(captured_depth).msvc.catching=true;exceptions_.stack.at(captured_depth).msvc.entered_catch=true;
     exceptions_.stack.at(captured_depth).protected_callback_depth=SIZE_MAX;(void)msvc_exception_cells(state,memory,false,true);
+    if(op.constructing_stream){
+        op.rethrow_exception=true;op.exception_record=std::move(record);op.callback=0;
+        return resume_msvcp100(state,memory,frame.value,0);
+    }
+    if(op.file_stream || op.kind=="fstream_vector"){
+        op.rethrow_exception=true;op.exception_record=std::move(record);
+        if(op.kind=="fstream_construct")op.kind="fstream_destroy";
+        op.callback=0;
+        return resume_msvcp100(state,memory,frame.value,0);
+    }
+    if(op.kind=="filebuf_destroy"){
+        op.rethrow_exception=true;op.exception_record=std::move(record);
+        return resume_msvcp100(state,memory,frame.value,0);
+    }
+    if(op.kind=="ios_imbue"){
+        op.rethrow_exception=true;op.exception_record=std::move(record);op.phase=7;op.callback=0;
+        return resume_msvcp100(state,memory,frame.value,0);
+    }
+    if(op.typed_ios){
+        op.rethrow_exception=true;op.exception_record=std::move(record);
+        // 只有建構子負責解開已建構的 ios_base。init 由呼叫端管理既有物件。
+        if(op.owns_virtual_ios){
+            op.kind="destroy_ios";op.objects={op.object};op.output=0;
+        }else op.completed=true;
+        op.callback=0;
+        return resume_msvcp100(state,memory,frame.value,0);
+    }
+    if(op.kind=="ios_base_init"){
+        op.rethrow_exception=true;op.exception_record=std::move(record);
+        return resume_msvcp100(state,memory,frame.value,0);
+    }
+    if(op.kind=="money_field" || op.kind=="ios_copyfmt" || op.kind=="ios_word_events"){
+        op.rethrow_exception=true;op.exception_record=std::move(record);op.callback=0;op.completed=true;
+        return resume_msvcp100(state,memory,frame.value,0);
+    }
+    if(op.kind=="stringstream_construct"){
+        op.rethrow_exception=true;op.exception_record=std::move(record);op.phase=8;op.callback=0;
+        return resume_msvcp100(state,memory,frame.value,0);
+    }
+    if(op.kind=="stringbuf_construct"){
+        op.rethrow_exception=true;op.exception_record=std::move(record);
+        op.phase=7;op.callback=0;
+        return resume_msvcp100(state,memory,frame.value,0);
+    }
+    if(op.kind=="streambuf_locale"){
+        op.rethrow_exception=true;op.exception_record=std::move(record);op.callback=0;op.phase=5;
+        return resume_msvcp100(state,memory,frame.value,0);
+    }
+    if(op.kind=="future_rethrow"){
+        op.rethrow_exception=true;op.exception_record=std::move(record);
+        return resume_msvcp100(state,memory,frame.value,0);
+    }
     if(op.kind=="exception_capture"){op.exception_record=std::move(record);++op.copy_failures;prepare_msvcp_exception_capture(state,memory,frame.value);return resume_msvcp100(state,memory,frame.value,0);}
+    if(op.manipulator && op.manipulator->transfer() && op.callback>=82 && op.callback<=84){
+        const auto l=msvcp_detail::abi(x86_,op.service,op.modern,op.element);
+        const bool input=op.manipulator->method==msvcp_istream_manip::Method::ExtractBuffer;
+        const bool write=op.callback==83;
+        const unsigned mask=static_cast<unsigned>(memory.load(GuestAddress{op.ios+l.state+4},32));
+        const unsigned cause=input?(write?0U:4U):(write?4U:2U);
+        op.rethrow_exception=(cause&mask)!=0;
+        const auto bits=cause|(!op.rethrow_exception && !op.count?2U:0U);
+        const msvcp_streambuf::HostMemory mem{memory,static_cast<std::uint8_t>(l.p*8)};
+        op.failure_bits=msvcp_ios::change_state(mem,op.ios,{l.p,l.version},msvcp_ios::Change::SetStream,bits).exception;
+        if(!input && !op.rethrow_exception)memory.store(GuestAddress{op.ios+l.width},l.stream_bits(),0);
+        op.final_result=op.object;op.completed=true;op.callback=0;op.exception_record=std::move(record);
+        return resume_msvcp100(state,memory,frame.value,0);
+    }
+    if(op.input){
+        const auto l=msvcp_detail::abi(x86_,op.service,op.modern,op.element);
+        const auto addr=op.ios+l.state;
+        const auto mask=memory.load(GuestAddress{addr+4},32);
+        const bool propagate=op.callback==65 || op.callback==10 || op.callback==11 || op.input->readsome();
+        const bool sink=op.kind=="istream_buffer" && op.callback==71;
+        op.rethrow_exception=propagate || (!sink && (mask&4U));
+        unsigned add=propagate || sink?0U:4U;
+        if(!op.rethrow_exception && !op.count && (op.input->array() || op.kind=="istream_buffer"))add|=2U;
+        const auto flags=memory.load(GuestAddress{addr},32)|add;
+        if(add)memory.store(GuestAddress{addr},32,flags);
+        if(!op.rethrow_exception && (add&2U))op.failure_bits=static_cast<unsigned>(flags&mask);
+        if(op.input->array() && op.limit && op.callback!=65)
+            memory.store(GuestAddress{op.output+op.count*l.element},l.character_bits(),0);
+        if(!op.rethrow_exception && op.input->method==msvcp_istream_get::Method::Reference)
+            memory.store(GuestAddress{op.output},l.character_bits(),op.input_character);
+        op.final_result=op.input->scalar()?op.input_character:op.object;
+        op.exception_record=std::move(record);op.completed=true;op.callback=0;
+        return resume_msvcp100(state,memory,frame.value,0);
+    }
     if(op.ios){
         const auto l=msvcp_detail::abi(x86_,op.service,op.modern,op.element);const auto at=op.ios+l.state;
         const bool suffix=op.callback==52;
-        const bool body=op.callback!=10 && op.callback!=11 && !suffix;const auto flags=memory.load(GuestAddress{at},32)|(body?4U:0U);if(body)memory.store(GuestAddress{at},32,flags);
-        op.rethrow_exception=!suffix && (!body || (memory.load(GuestAddress{at+4},32)&4U));op.throw_failure=false;op.exception_record=std::move(record);op.callback=0;
-        op.completed=true;if(!suffix)op.final_result=op.kind=="prefix"?0:op.kind=="peek"?l.eof():op.kind=="ostream_suffix"?0:op.object;
+        const bool before_sentry=(op.number_member && op.callback==80) || (op.manipulator && op.manipulator->transfer() && op.callback==80) || (op.string_field && !op.started && (op.callback==70 || op.callback==71 || op.callback==73)) || (op.string_field && op.string_field->character_field() && (op.callback==80 || op.callback==70)) || ((op.kind=="istream_ws" || op.kind=="input_prefix") && op.callback==70);
+        const bool body=op.callback!=10 && op.callback!=11 && !suffix && !before_sentry;const auto flags=memory.load(GuestAddress{at},32)|(body?4U:0U);if(body)memory.store(GuestAddress{at},32,flags);
+        op.rethrow_exception=!suffix && (!body || (memory.load(GuestAddress{at+4},32)&4U));op.failure_bits=0;op.exception_record=std::move(record);op.callback=0;
+        op.completed=true;if(!suffix)op.final_result=(op.kind=="prefix" || op.kind=="input_prefix")?0:op.kind=="peek"?l.eof():op.kind=="ostream_suffix"?0:op.object;
+        if(op.kind=="istream_sync")op.final_result=UINT32_MAX;
         if(op.kind=="getline" && op.limit)memory.store(GuestAddress{op.output+op.count*l.element},l.character_bits(),0);
-        if(!suffix && (op.kind=="tellg" || op.kind=="tellp")){memory.fill(GuestAddress{op.output},0,24);memory.store(GuestAddress{op.output},64,UINT64_MAX);op.final_result=op.output;}
+        if(body && !op.rethrow_exception && op.string_field && op.string_field->character_field()){
+            using Method=msvcp_string_stream::Method;
+            const auto method=op.string_field->method;
+            if(method==Method::PutChar || method==Method::GetText)memory.store(GuestAddress{op.ios+l.width},l.stream_bits(),0);
+            if(method==Method::GetText){
+                const auto used=op.scratch?memory.load(GuestAddress{op.scratch},static_cast<std::uint8_t>(l.p*8)):0;
+                memory.store(GuestAddress{op.output+used*l.element},l.character_bits(),0);
+                if(!used){
+                    memory.store(GuestAddress{at},32,flags|2);
+                    op.failure_bits=static_cast<unsigned>((flags|2)&memory.load(GuestAddress{at+4},32));
+                }
+            }
+        }
+        if(!suffix && !op.rethrow_exception && op.position && op.position->method==msvcp_stream_position::Method::Tell){
+            write_invalid_position(memory,op.output);op.final_result=op.output;
+        }
         return resume_msvcp100(state,memory,frame.value,0);
     }
     throw HostCallFault("STL 例外邊界沒有恢復流程");
@@ -473,6 +1210,8 @@ void WindowsServices::discard_msvcp100(std::uint64_t token,GuestState& state,Gue
         gui_.sent_messages.emplace(gui_.next_object++,std::move(request));operation.locale_lock_storage=0;
     }
     if(operation.locale_lock_storage)(void)free_heap(memory,operation.locale_lock_storage,state);
+    if(operation.kind=="money_field")release_msvcp_money_field(state,memory,operation.output,operation.input_value,operation.stream_version,operation.element);
+    release_msvcp_field_cow(state,memory,operation.field_cow_data,operation.field_cow_width);
     for(const auto address:operation.numeric_allocations)(void)free_heap(memory,address,state);
     while(operation.numeric_held)queue_msvcp_facet_retirement(operation.numeric_facets[--operation.numeric_held]);
     if(operation.scratch){msvcp100_->exception_pointers.erase(operation.scratch);(void)free_heap(memory,operation.scratch,state);}
@@ -494,14 +1233,642 @@ bool WindowsServices::msvcp_ctype_case_worker(GuestState& state,GuestMemory& mem
     const auto target=memory.load(GuestAddress{state.reg(Gpr::Rsp)},64);
     state.reg(Gpr::Rax)=(upper?table.upper:table.lower)[state.reg(Gpr::Rdx)&255U];state.reg(Gpr::Rsp)+=8;state.rip=GuestAddress{target};return true;
 }
+// VC6 的 grouping() 按值回傳共用字串。在正常返回及客體例外展開時各釋放一次。
+void WindowsServices::release_msvcp_field_cow(GuestState& state,GuestMemory& memory,std::uint64_t data,unsigned width){
+    if(!data)return;
+    const GuestAddress refs{data-1};
+    const auto n=memory.load(refs,8);
+    if(n && n!=255)memory.store(refs,8,n-1);
+    else (void)free_heap(memory,data-width,state);
+}
+void WindowsServices::release_msvcp_money_field(GuestState& state,GuestMemory& memory,std::uint64_t context,
+    std::uint64_t owned,unsigned ver,unsigned width){
+    const unsigned p=x86_?4:8;
+    const auto release=[&](std::uint64_t object,unsigned unit){
+        MsvcpStringMemory mem{*this,memory,state,p,unit,x86_?UINT32_MAX:UINT64_MAX};
+        if(ver==60)msvcp_string_storage::String<true,MsvcpStringMemory>{mem,object}.tidy(true);
+        else msvcp_string_storage::String<false,MsvcpStringMemory>{mem,object}.tidy(true);
+    };
+    const auto clean=[&]<class Word>(){
+        using Field=msvcp_money::Field<Word>;
+        const auto built=memory.load(GuestAddress{context+offsetof(Field,built)},sizeof(Word)*8);
+        for(unsigned i=6;i--;)if(built&(1U<<i))release(context+offsetof(Field,strings)+i*sizeof(Field::strings[0]),i>=1 && i<=3?width:1);
+    };
+    if(x86_)clean.template operator()<std::uint32_t>();else clean.template operator()<std::uint64_t>();
+    if(owned)release(owned,width);
+}
 std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
-    const WindowsCall call(state,memory,service);auto& s=*msvcp100_;const auto l=msvcp_detail::abi(x86_,service);const auto bits=static_cast<std::uint8_t>(l.p*8);
+    if(msvcp_locale_vectors::member(service.symbol,x86_) || service.symbol=="_Getctype" || service.symbol=="_Getcvt")
+        return invoke_msvcp_runtime(state,memory,service);
+    const WindowsCall call(state,memory,service);
+#include "msvcp_fstream_lifetime_host.inc"
+    if(service.family=="internal-msvcp-filebuf" && service.symbol=="Destroy"){
+        const auto self=call(0);
+        const auto& e=msvcp_filebuf::initializer(static_cast<unsigned>(call(1)),static_cast<unsigned>(call(2)),x86_);
+        const unsigned p=x86_?4U:8U;
+        const msvcp_filebuf::Layout layout{e.version,p,e.kind?2U:1U};
+        Operation op;op.service=service;op.kind="filebuf_destroy";op.object=self;op.output=call(3);
+        op.stream_version=e.version;op.input_character=e.kind;op.element=layout.unit;
+        op.stream_table=builtin_constant_address(e.dll,msvcp_filebuf::table_names[e.kind]).value;
+        op.limit=(op.output&2)?memory.load(GuestAddress{self-p},static_cast<std::uint8_t>(p*8)):1;
+        const unsigned stride=layout.file()+p;
+        if(op.limit>GuestMemory::maximum_capacity/stride)throw HostCallFault("filebuf 陣列長度超出位址範圍");
+        if(op.limit)memory.check(GuestAddress{self},static_cast<std::size_t>(op.limit*stride),Access::Write);
+        auto& shared=*msvcp100_;const auto id=shared.next++;shared.operations.emplace(id,std::move(op));
+        return resume_msvcp100(state,memory,id,0);
+    }
+#include "msvcp_facet_base_host.inc"
+#include "msvcp_conversion_facets_host.inc"
+#include "msvcp_ctype_lifetime_host.inc"
+#include "msvcp_string_stream_locale.inc"
+#include "msvcp_classic_locale_host.inc"
+    if(service.family=="x64arm.msvc" && service.symbol=="InitializeStream"){
+        const auto index=call(2);
+        const auto& types=msvcp_iostream::entries();
+        const auto e=std::ranges::find_if(types,[&](const auto& t){return msvcp_iostream::class_index(t.row,t.owner,t.kind)==index;});
+        if(e==types.end())throw HostCallFault("串流建構型別無效");
+        Operation op;op.service=service;op.kind="stream_ctor_init";op.constructing_stream=&*e;
+        op.object=call(0);op.buffer=call(1);op.stream_argument=call(3)&1U;op.owns_virtual_ios=(call(3)&2U)!=0;
+        auto& shared=*msvcp100_;const auto token=shared.next++;shared.operations.emplace(token,std::move(op));
+        return resume_msvcp100(state,memory,token,0);
+    }
+    if(service.family=="x64arm.msvc" && service.symbol=="CopyStreamIos"){
+        const unsigned p=x86_?4U:8U;
+        const msvcp_ios::Layout layout{p,60};
+        const msvcp_streambuf::HostMemory mem{memory,static_cast<std::uint8_t>(8*p)};
+        const auto target=call(0),source=call(1),width=call(2);
+        if(width!=1 && width!=2)throw HostCallFault("VC6 串流字元寬度無效");
+        const auto stride=msvcp_basic_ios::stride(layout);
+        memory.check(GuestAddress{source},stride,Access::Read);memory.check(GuestAddress{target},stride,Access::Write);
+        // 順序與索引均須保留，兩個串流各自負責釋放自己的 iword、pword 與回呼節點。
+        std::vector<std::uint64_t> allocated;
+        try{
+            const auto clone=[&](unsigned offset,unsigned size){
+                std::uint64_t head=0,last=0;
+                for(auto node=mem.pointer(source+offset);node;node=mem.pointer(node)){
+                    memory.check(GuestAddress{node},size,Access::Read);
+                    allocated.push_back(0);const auto copy=allocated.back()=allocate_heap(memory,size);
+                    if(!copy)throw std::bad_alloc{};
+                    memory.move(GuestAddress{copy},GuestAddress{node},size);mem.put_pointer(copy,0);
+                    if(last)mem.put_pointer(last,copy);else head=copy;
+                    last=copy;
+                }
+                return head;
+            };
+            const auto words=clone(msvcp_ios::word_head(layout),2*p+8);
+            const auto events=clone(msvcp_ios::event_head(layout),3*p);
+            msvcp_ios::construct_copy(mem,target,source,layout,[&](auto locale){msvcp_streambuf::adjust_legacy_reference(mem,locale,true);});
+            msvcp_ios::after_copyfmt(mem,target,source,layout,msvcp_ios::CopyFormat::AssignTyped,static_cast<unsigned>(width));
+            mem.put_pointer(target+msvcp_ios::word_head(layout),words);
+            mem.put_pointer(target+msvcp_ios::event_head(layout),events);
+        }catch(const std::bad_alloc&){
+            for(auto address:allocated)if(address)(void)free_heap(memory,address,state);
+            throw_msvc_exception(state,memory,service,MsvcExceptionKind::BadAlloc);return {};
+        }catch(...){
+            for(auto address:allocated)if(address)(void)free_heap(memory,address,state);
+            throw;
+        }
+        call.return_to(state,target);return {};
+    }
+    if(service.family=="x64arm.msvc" && service.symbol=="RegisterStandardStream"){
+        const unsigned ver=static_cast<unsigned>(call(1)),p=x86_?4U:8U;
+        if(std::ranges::find(msvcp_ios_words::versions,ver)==msvcp_ios_words::versions.end())throw HostCallFault("標準串流的 CRT 版本無效");
+        const auto self=call(0);
+        const auto slot=GuestAddress{self+msvcp_ios::standard_slot({p,ver})};
+        memory.check(slot,p,Access::Write);
+        memory.store(slot,static_cast<std::uint8_t>(p*8),msvcp100_->add_standard(ver,self));
+        call.return_to(state,0);return {};
+    }
+    if(service.family=="x64arm.msvc" && service.symbol=="AllocateIosNode"){
+        if(const auto node=allocate_heap(memory,call(0)))call.return_to(state,node);
+        else throw_msvc_exception(state,memory,service,MsvcExceptionKind::BadAlloc);
+        return {};
+    }
+    if(service.family=="x64arm.msvc" && service.symbol=="RaiseIosFailure")
+        return change_msvc_ios_exception(state,memory,service,static_cast<unsigned>(call(0)),static_cast<unsigned>(call(1)),call(2)!=0,msvcp100_->error_categories[2]);
+    if(service.family=="x64arm.msvc" && service.symbol=="ThrowCtypeError"){
+        throw_msvc_exception(state,memory,service,call(0)?MsvcExceptionKind::RuntimeError:MsvcExceptionKind::BadAlloc);
+        return {};
+    }
+#include "msvcp_numeric_category_host.inc"
+#include "msvcp_messages_host.inc"
+#include "msvcp_money_punctuation_host.inc"
+    if(service.family=="x64arm.msvc" && (service.symbol=="WithMoneyOutput" || service.symbol=="WithMoneyInput")){
+        Operation op;op.service=service;op.kind="money_field";op.money_input=service.symbol=="WithMoneyInput";
+        op.stream_version=static_cast<unsigned>(call(0));op.number_kind=static_cast<unsigned>(call(1));
+        if(msvcp_classic::row(op.stream_version)>=5 || op.number_kind>=(op.stream_version==60?2U:3U))
+            throw HostCallFault("貨幣 facet 的版本或字元類別無效");
+        op.output=call(2);op.ios=call(3);op.numeric_value.value=call(4)&1;op.input_value=call(5);
+        op.element=op.number_kind?2:1;
+        const auto token=msvcp100_->next++;msvcp100_->operations.emplace(token,std::move(op));
+        return resume_msvcp100(state,memory,token,0);
+    }
+#include "msvcp_num_integer_host.inc"
+    if(service.family=="x64arm.msvc" && service.symbol=="LookupCtype"){
+        // 呼叫端持有客體 CRT locale 鎖及 _Locimp 參考，回傳後先釋放兩者再傳遞配置／名稱錯誤。
+        const unsigned ver=static_cast<unsigned>(call(0)),kind=static_cast<unsigned>(call(1));
+        if((ver!=100 && ver!=110 && ver!=120 && ver!=140) || kind>=3)throw HostCallFault("未知的 ctype 版面");
+        const auto imp=call(2);
+        const Layout layout(x86_,ver>=110,kind?2U:1U,false,ver<140,ver);
+        const auto bits=static_cast<std::uint8_t>(8*layout.p);
+        const auto ptr=[&](std::uint64_t at){return memory.load(GuestAddress{at},bits);};
+        auto& s=*msvcp100_;
+        auto& runtime=s.runtimes[layout.variant()];
+        const auto id_cell=msvcp_ctype_id(ver,kind);
+        const auto count=ver<=110?builtin_constant_address(ver==100?"msvcp100.dll":"msvcp110.dll",msvcp_locale_ids::counter):GuestAddress{runtime.id_count14};
+        const auto id=msvcp_locale_ids::facet_id(memory,id_cell,count,bits);
+        const auto facet_at=[&](std::uint64_t source){
+            return id<ptr(source+3*layout.p)?ptr(ptr(source+2*layout.p)+id*layout.p):std::uint64_t{};
+        };
+        auto facet=facet_at(imp);
+        if(!facet && memory.load(GuestAddress{imp+4*layout.p+4},8)){
+            const auto global=ver==100?s.global:ver==110?s.stream_global11:runtime.global14;
+            if(global && global!=imp)facet=facet_at(global);
+        }
+        if(!facet){
+            auto& lazy=s.lazy_ctype[ver==100?0:ver==110?1:ver==120?2:3][kind];
+            if(!lazy){
+                try{
+                    const auto name=ptr(imp+4*layout.p+8);
+                    const auto text=name?ansi_to_utf16(read_ansi(memory,name,4095)):std::u16string{u"C"};
+                    const auto category=text==u"*"?std::optional<CrtLocaleCategory>{current_crt_locale(state,memory).categories[2]}:windows_crt_locale(text);
+                    if(!category){call.return_to(state,1);return {};}
+                    lazy=create_msvcp_ctype(state,memory,ver,kind,*category,1);
+                }catch(const std::bad_alloc&){call.return_to(state,0);return {};}
+            }
+            facet=lazy;
+        }
+        call.return_to(state,facet);return {};
+    }
+    if(service.family==msvcp_stringbuf::stream_delete[!x86_]){
+        const unsigned p=x86_?4U:8U,ver=msvcp_detail::stream_version(service.symbol);
+        const auto bits=static_cast<std::uint8_t>(8*p);
+        const auto ios=x86_?state.reg(Gpr::Rcx)&UINT32_MAX:call(0);
+        const auto vt=memory.load(GuestAddress{ios},bits);
+        const auto tables=msvcp_stringbuf::own_tables(service.symbol);
+        const unsigned units=msvcp_stringbuf::unit_count(ver);
+        unsigned index=units;
+        while(index<tables.size() && builtin_constant_address(service.symbol,tables[index]).value!=vt)++index;
+        if(index==tables.size())throw HostCallFault("字串串流刪除入口收到無效的虛擬表");
+        const auto owner=static_cast<msvcp_stringbuf::Owner>(index/units);
+        const auto distance=msvcp_stringbuf::ios_offset(owner,ver,p);
+        const auto root=ios-distance;
+        const auto stride=distance+msvcp_ios::Layout{p,ver}.fill()+p;
+        const auto flags=call(unsigned(!x86_));
+        const auto n=(flags&2U)?memory.load(GuestAddress{root-p},bits):1;
+        if(n>GuestMemory::maximum_capacity/stride)throw HostCallFault("字串串流陣列長度超出客體範圍");
+        if(n)memory.check(GuestAddress{root},static_cast<std::size_t>(n*stride),Access::Write);
+        const auto& table=tables[index];
+        const auto name="??_D"+table.substr(4,table.size()-7)+(x86_?"QAEXXZ":"QEAAXXZ");
+        Operation op;op.service=service;op.kind="stringbuf_vector";op.object=root;op.limit=n;
+        op.output=flags;op.count=stride;op.stream_table=resolve(service.symbol,name).value;
+        auto& shared=*msvcp100_;const auto token=shared.next++;shared.operations.emplace(token,std::move(op));
+        return resume_msvcp100(state,memory,token,0);
+    }
+    if(const int unit=msvcp_stringbuf::deleting_unit(service.family,x86_);unit>=0){
+        const auto ver=msvcp_detail::stream_version(service.symbol);
+        const unsigned p=x86_?4U:8U;
+        const auto self=x86_?state.reg(Gpr::Rcx)&UINT32_MAX:call(0);
+        const auto flags=call(unsigned(!x86_));
+        const unsigned stride=msvcp_stringbuf::buffer_size(ver,p);
+        const auto n=(flags&2U)?memory.load(GuestAddress{self-p},static_cast<std::uint8_t>(8*p)):1;
+        if(n>GuestMemory::maximum_capacity/stride)throw HostCallFault("字串緩衝區陣列長度超出客體範圍");
+        if(n)memory.check(GuestAddress{self},static_cast<std::size_t>(n*stride),Access::Write);
+        const auto vt=msvcp_stringbuf::tables[static_cast<unsigned>(unit)];
+        const auto name="??1"+std::string(vt.substr(4,vt.size()-7))+(x86_?"UAE@XZ":"UEAA@XZ");
+        Operation op;op.service=service;op.kind="stringbuf_vector";op.object=self;op.limit=n;
+        op.output=flags;op.count=stride;op.stream_table=resolve(service.symbol,name).value;
+        auto& shared=*msvcp100_;const auto token=shared.next++;shared.operations.emplace(token,std::move(op));
+        return resume_msvcp100(state,memory,token,0);
+    }
+    if(service.family==msvcp_legacy_ios::deleters[!x86_] || service.family==msvcp_basic_ios::deleters[!x86_]){
+        const unsigned p=x86_?4:8,ver=msvcp_detail::stream_version(service.symbol);
+        const auto bits=static_cast<std::uint8_t>(8*p);
+        const auto object=x86_?state.reg(Gpr::Rcx)&UINT32_MAX:call(0);
+        Operation op;op.service=service;op.service.family=service.symbol;op.modern=ver>=110;op.kind="destroy_ios";
+        op.object=object;op.final_result=object;op.output=call(unsigned(!x86_));
+        if(op.output&2U){
+            const auto n=memory.load(GuestAddress{object-p},bits);
+            const msvcp_ios::Layout layout{p,ver};
+            const auto stride=service.family==msvcp_basic_ios::deleters[!x86_]?msvcp_basic_ios::stride(layout):layout.buffer();
+            if(n>GuestMemory::maximum_capacity/stride)throw HostCallFault("ios_base 陣列長度超出客體範圍");
+            if(n)memory.check(GuestAddress{object},static_cast<std::size_t>(n*stride),Access::Write);
+            for(auto i=n;i>0;--i)op.objects.push_back(object+(i-1)*stride);
+        }else op.objects.push_back(object);
+        auto& shared=*msvcp100_;const auto token=shared.next++;shared.operations.emplace(token,std::move(op));
+        return resume_msvcp100(state,memory,token,0);
+    }
+    const auto version=msvcp_detail::stream_version(service.family);
+    if(const auto* entry=msvcp_stringbuf::find(service.family,service.symbol,x86_);entry && msvcp_stringbuf::constructing(entry->method)){
+        using msvcp_stringbuf::Method;
+        const unsigned p=x86_?4U:8U,unit=entry->width==1?0U:entry->name.find("@GU?$char_traits@")!=std::string::npos?1U:2U;
+        const auto arg=[&](unsigned i){return call(i+unsigned(!x86_));};
+        const auto self=x86_?state.reg(Gpr::Rcx)&UINT32_MAX:call(0);
+        memory.check(GuestAddress{self},msvcp_stringbuf::ios_offset(entry->owner,version,p),Access::Write);
+        Operation op;op.service=service;op.kind="stringbuf_construct";op.element=entry->width;op.object=self;
+        const auto table=builtin_constant_address(service.family,msvcp_stringbuf::tables[unit]);
+        if(!memory.mapped(table)){
+            std::vector<std::uint64_t> created;
+            load_module(memory,u"C:\\Windows\\System32\\"+utf8_to_utf16(service.family),0,created,{},&state);
+        }
+        op.stream_table=table.value;
+        const auto mode=entry->method==Method::ConstructDefault?3U:static_cast<unsigned>(arg(entry->method==Method::ConstructString?1U:0U));
+        op.string_constructor=entry;
+        op.buffer=self+msvcp_stringbuf::offset(entry->owner,p);
+        if(entry->owner!=msvcp_stringbuf::Owner::Buffer){
+            op.kind="stringstream_construct";
+            op.owns_virtual_ios=entry->method==Method::ConstructDefault || static_cast<std::uint32_t>(arg(entry->method==Method::ConstructString?2:1));
+            const auto character=msvcp_streambuf::unit_codes[unit];
+            const auto bits=static_cast<std::uint8_t>(8*p);
+            if(op.owns_virtual_ios){
+                const auto bind=[&](bool output_side,unsigned offset){
+                    const auto vb=builtin_constant_address(service.family,msvcp_stringbuf::vbtable_name(entry->owner,output_side,character));
+                    memory.store(GuestAddress{self+offset},bits,vb.value);
+                };
+                bind(false,0);
+                if(entry->owner==msvcp_stringbuf::Owner::Both)bind(true,2*p);
+            }
+            const auto vb=memory.load(GuestAddress{self},bits);
+            op.ios=self+static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(memory.load(GuestAddress{vb+4},32))));
+            const auto index=static_cast<unsigned>(entry->owner)*msvcp_stringbuf::unit_count(version)+unit;
+            op.stream_argument=builtin_constant_address(service.family,msvcp_stringbuf::own_tables(service.family)[index]).value;
+        }
+        unsigned requested=mode;
+        if(entry->owner==msvcp_stringbuf::Owner::Input)requested=entry->method==Method::ConstructDefault?1U:mode|1U;
+        if(entry->owner==msvcp_stringbuf::Owner::Output)requested=entry->method==Method::ConstructDefault?2U:mode|2U;
+        op.output=msvcp_stringbuf::mode(version,requested);
+        if(entry->method==Method::ConstructString){
+            MsvcpStringMemory mem{*this,memory,state,p,entry->width,x86_?UINT32_MAX:UINT64_MAX};
+            const auto input=[&](const auto& string){op.stream_source=string.data();op.limit=string.size();};
+            if(version==60)input(msvcp_string_storage::String<true,MsvcpStringMemory>{mem,arg(0)});
+            else input(msvcp_string_storage::String<false,MsvcpStringMemory>{mem,arg(0)});
+        }
+        auto& shared=*msvcp100_;const auto token=shared.next++;shared.operations.emplace(token,std::move(op));
+        return resume_msvcp100(state,memory,token,0);
+    }
+    if(const auto* entry=msvcp_stringbuf::find(service.family,service.symbol,x86_);
+       entry && (entry->method==msvcp_stringbuf::Method::Destroy || entry->method==msvcp_stringbuf::Method::DestroyVirtual)){
+        const unsigned p=x86_?4:8;
+        const auto bits=static_cast<std::uint8_t>(8*p);
+        const auto self=x86_?state.reg(Gpr::Rcx)&UINT32_MAX:call(0);
+        const bool complete=entry->method==msvcp_stringbuf::Method::DestroyVirtual;
+        // 普通串流解構入口收到已依靜態類別調整的 this；完整解構入口則收到根物件。
+        const auto root=complete || entry->owner==msvcp_stringbuf::Owner::Buffer?self:
+            self-msvcp_stringbuf::ios_offset(entry->owner,version,p);
+        Operation op;op.service=service;op.kind="stringbuf_destroy";op.element=entry->width;
+        op.buffer=root+msvcp_stringbuf::offset(entry->owner,p);
+        if(complete){
+            const auto vb=memory.load(GuestAddress{root},bits);
+            const auto displacement=static_cast<std::int32_t>(memory.load(GuestAddress{vb+4},32));
+            op.objects.push_back(root+static_cast<std::uint64_t>(static_cast<std::int64_t>(displacement)));
+        }
+        auto& shared=*msvcp100_;const auto token=shared.next++;shared.operations.emplace(token,std::move(op));
+        return resume_msvcp100(state,memory,token,0);
+    }
+    if(const auto* e=msvcp_stream_number::find(service.family,service.symbol,x86_)){
+        Operation op;op.service=service;op.number_member=e;op.kind=e->input()?"number":"ostream_insert_number";
+        op.modern=version>=110;op.element=e->type->kind?2:1;
+        const auto l=msvcp_detail::abi(x86_,service,op.modern,op.element);
+        const msvcp_streambuf::HostMemory mem{memory,static_cast<std::uint8_t>(8*l.p)};
+        op.object=x86_?state.reg(Gpr::Rcx)&UINT32_MAX:call(0);
+        op.ios=op.object+static_cast<std::uint64_t>(static_cast<std::int64_t>(mem.count(mem.pointer(op.object)+4)));
+        op.buffer=mem.pointer(op.ios+l.ios_size);
+        op.count=call(unsigned(!x86_));
+        const auto code=e->overload->code;
+        if(e->input())op.output=op.count;
+        else if(code=="M" || code=="N" || code=="O"){
+            if(!x86_){
+                op.count=0;
+                for(unsigned i=0;i<(code=="M"?4U:8U);++i)op.count|=std::uint64_t(state.xmm[1][i])<<(i*8);
+            }
+            if(code=="M")op.count=std::bit_cast<std::uint64_t>(static_cast<double>(std::bit_cast<float>(static_cast<std::uint32_t>(op.count))));
+        }
+        auto& shared=*msvcp100_;const auto token=shared.next++;shared.operations.emplace(token,std::move(op));
+        return resume_msvcp100(state,memory,token,0);
+    }
+    if(const auto* e=msvcp_stream_position::find(service.family,service.symbol,x86_)){
+        using msvcp_stream_position::Method;
+        Operation op;op.service=service;op.position=e;op.modern=version>=110;op.element=e->kind?2:1;
+        const auto l=msvcp_detail::abi(x86_,service,op.modern,op.element);
+        const msvcp_streambuf::HostMemory mem{memory,static_cast<std::uint8_t>(l.p*8)};
+        const unsigned first=unsigned(!x86_);
+        op.object=x86_?state.reg(Gpr::Rcx)&UINT32_MAX:call(0);
+        op.ios=op.object+static_cast<std::uint64_t>(static_cast<std::int64_t>(mem.count(mem.pointer(op.object)+4)));
+        op.buffer=mem.pointer(op.ios+l.ios_size);
+        if(e->input && e->method!=Method::Tell){
+            const auto flags=static_cast<unsigned>(mem.count(op.ios+l.state));
+            op.failure_bits=msvcp_ios::change_state(mem,op.ios,{l.p,version},msvcp_ios::Change::ClearStream,flags&~1U).exception;
+        }
+        if(e->method==Method::Tell)op.output=call(first);
+        else if(!op.failure_bits){
+            std::array<std::uint8_t,sizeof(msvcp_streambuf::Position)> argument{};
+            if(e->method==Method::Position)memory.read(GuestAddress{x86_?state.reg(Gpr::Rsp)+4:call(first)},argument);
+            op.scratch=allocate_heap(memory,e->method==Method::Position?64:24);
+            if(!op.scratch){throw_msvc_exception(state,memory,service,MsvcExceptionKind::BadAlloc);return {};}
+            if(e->method==Method::Position)memory.write(GuestAddress{op.scratch+32},argument);
+            else{op.output=call(first);op.limit=call(first+1);}
+        }
+        auto& shared=*msvcp100_;const auto token=shared.next++;shared.operations.emplace(token,std::move(op));
+        return resume_msvcp100(state,memory,token,0);
+    }
+    if(const auto* e=msvcp_istream_get::find(service.family,service.symbol,x86_)){
+        using msvcp_istream_get::Method;
+        const unsigned p=x86_?4U:8U,first=unsigned(!x86_);
+        const msvcp_streambuf::HostMemory mem{memory,static_cast<std::uint8_t>(8*p)};
+        Operation op;op.service=service;op.input=e;op.modern=version>=110;op.element=e->kind?2:1;
+        op.object=x86_?state.reg(Gpr::Rcx)&UINT32_MAX:call(0);
+        const auto displacement=static_cast<std::int32_t>(memory.load(GuestAddress{mem.pointer(op.object)+4},32));
+        op.ios=op.object+static_cast<std::uint64_t>(static_cast<std::int64_t>(displacement));
+        op.kind=e->method==Method::Peek?"peek":e->array()?"getline":e->method==Method::Buffer?"istream_buffer":"istream_get";
+        op.keep_delimiter=e->method==Method::Array || e->method==Method::Buffer;
+        if(e->backs_up())op.kind="putback";
+        if(e->block_read())op.kind=e->readsome()?"readsome":"istream_read";
+        if(e->method==Method::Ignore){
+            op.kind="ignore";
+            op.delimiter=call(first+1)&(e->kind?0xffffU:UINT32_MAX);
+        }else if(!e->scalar() && e->method!=Method::Unget)op.output=call(first);
+        if(e->block_read())op.read_capacity=e->bounded()?call(first+1):x86_?UINT32_MAX:UINT64_MAX;
+        if(e->array() || e->block_read() || e->method==Method::Ignore){
+            const auto n=call(e->method==Method::Ignore?first:first+1+unsigned(e->bounded()));
+            op.limit=n<=(x86_ && version<100?std::uint64_t{INT32_MAX}:std::uint64_t{INT64_MAX})?n:0;
+        }else if(e->method==Method::Buffer)op.limit=op.output;
+        if(e->widen.empty() && (e->array() || e->method==Method::Buffer))
+            op.delimiter=call(first+(e->array()?2:1))&(e->kind?0xffffU:0xffU);
+        auto& shared=*msvcp100_;const auto token=shared.next++;shared.operations.emplace(token,std::move(op));
+        return resume_msvcp100(state,memory,token,0);
+    }
+    if(const auto* entry=msvcp_istream_manip::find(service.family,service.symbol,x86_)){
+        using msvcp_istream_manip::Method;
+        if(entry->output_function()){
+            const auto base=msvcp90_string::image_address(x86_);
+            const auto address=base+runtime_.builtin_images.at(base).export_names.at(entry->body);
+            const auto stream=call(0);
+            start_callbacks(state,memory,{{address,{stream}}},Continuation::Return,stream);
+            return {};
+        }
+        const unsigned p=x86_?4U:8U;
+        const msvcp_streambuf::HostMemory mem{memory,static_cast<std::uint8_t>(8*p)};
+        Operation op;op.service=service;op.manipulator=entry;op.modern=version>=110;op.element=entry->unit?2:1;
+        op.kind=entry->method==Method::Whitespace?"istream_ws":entry->method==Method::MemberPut?"ostream_put":"ostream_flush";
+        if(entry->method==Method::InputSuffix){call.return_to(state,0);return {};}
+        if(entry->method==Method::InputPrefix){op.kind="input_prefix";op.skip=!(call(unsigned(!x86_))&255U);}
+        if(entry->method==Method::OutputPrefix)op.kind="output_prefix";
+        if(entry->method==Method::OutputSuffix)op.kind="ostream_suffix";
+        if(entry->method==Method::MemberSync)op.kind="istream_sync";
+        if(entry->method==Method::MemberWrite){
+            op.kind="ostream_write";op.output=call(unsigned(!x86_));
+            const auto n=call(unsigned(!x86_)+1);
+            op.limit=n<=(x86_ && version<100?std::uint64_t{INT32_MAX}:std::uint64_t{INT64_MAX})?n:0;
+        }
+        if(entry->transfer()){
+            op.kind=entry->method==Method::ExtractBuffer?"istream_buffer":"ostream_buffer";
+            op.limit=call(unsigned(!x86_));
+        }
+        if(entry->method==Method::MemberPut)op.output=call(unsigned(!x86_))&(entry->unit?0xffffU:0xffU);
+        op.object=entry->member() && x86_?state.reg(Gpr::Rcx)&UINT32_MAX:call(0);
+        const auto displacement=static_cast<std::int32_t>(memory.load(GuestAddress{mem.pointer(op.object)+4},32));
+        op.ios=op.object+static_cast<std::uint64_t>(static_cast<std::int64_t>(displacement));
+        op.buffer=mem.pointer(op.ios+msvcp_ios::Layout{p,version}.buffer());
+        auto& shared=*msvcp100_;const auto token=shared.next++;shared.operations.emplace(token,std::move(op));
+        return resume_msvcp100(state,memory,token,0);
+    }
+    if(const auto* entry=msvcp_ios_locale::find(service.family,service.symbol,x86_)){
+        const unsigned p=x86_?4U:8U;
+        const auto bits=static_cast<std::uint8_t>(8*p);
+        const auto self=x86_?state.reg(Gpr::Rcx)&UINT32_MAX:call(0),out=call(unsigned(!x86_));
+        const msvcp_streambuf::HostMemory mem{memory,bits};
+        const unsigned offset=version==140?p:0;
+        memory.check(GuestAddress{out},p+offset,Access::Write);
+        if(entry->name==msvcp_ios_locale::get(x86_)){
+            const auto holder=msvcp_ios::format_locale(mem,self,{p,version});
+            const auto imp=mem.pointer(holder+offset);
+            if(offset)mem.put_pointer(out,0);
+            mem.put_pointer(out+offset,imp);
+            if(version<110){
+                msvcp_streambuf::adjust_legacy_reference(mem,imp,true);
+                call.return_to(state,out);return {};
+            }
+            GuestCallback cb{mem.pointer(mem.pointer(imp)+p),{imp}};
+            cb.x86_register_arguments=x86_?1:0;cb.exception_policy=GuestExceptionPolicy::NoexceptCpp;
+            start_callbacks(state,memory,{std::move(cb)},Continuation::Return,out);return {};
+        }
+        Operation op;op.kind="ios_imbue";op.service=service;op.modern=version>=110;
+        op.ios_locale=entry;op.object=self;op.output=out;op.stream_argument=call(1+unsigned(!x86_));
+        auto& shared=*msvcp100_;const auto token=shared.next++;shared.operations.emplace(token,std::move(op));
+        return resume_msvcp100(state,memory,token,0);
+    }
+    if(const auto* entry=msvcp_basic_ios::find(service.family,service.symbol,x86_)){
+        using msvcp_basic_ios::Method;
+        if(entry->method==Method::Displacement){call.return_to(state,0);return {};}
+        const unsigned p=x86_?4U:8U;
+        const auto self=x86_?state.reg(Gpr::Rcx)&UINT32_MAX:call(0);
+        const auto arg=[&](unsigned i){return call(i+unsigned(!x86_));};
+        const msvcp_ios::Layout layout{p,version};
+        const msvcp_streambuf::HostMemory mem{memory,static_cast<std::uint8_t>(8*p)};
+        const auto table=builtin_constant_address(entry->dll,msvcp_basic_ios::tables[entry->kind]);
+        const unsigned width=entry->kind?2:1;
+        if(entry->method==Method::Default || entry->method==Method::Copy){
+            if(entry->method==Method::Copy){
+                const auto source=arg(0);
+                msvcp_ios::construct_copy(mem,self,source,layout,[&](auto facet){msvcp_streambuf::adjust_legacy_reference(mem,facet,true);});
+                msvcp_ios::after_copyfmt(mem,self,source,layout,msvcp_ios::CopyFormat::AssignTyped,width);
+                mem.put_pointer(self,table.value);
+            }else msvcp_basic_ios::construct_default(mem,self,layout,width,table.value);
+            call.return_to(state,self);return {};
+        }
+        Operation op;op.service=service;op.modern=version>=110;op.element=width;op.object=self;
+        op.typed_ios=entry;
+        if(entry->method==Method::Destroy){
+            op.kind="destroy_ios";op.objects={self};
+        }else if(entry->method==Method::Widen || entry->method==Method::Narrow){
+            op.kind="basic_ios_convert";op.stream_argument=arg(0);
+            if(entry->method==Method::Narrow)op.output=arg(1);
+        }else{
+            op.kind="basic_ios_init";op.buffer=arg(0);
+            op.owns_virtual_ios=entry->method!=Method::Init;
+            if(op.owns_virtual_ios)mem.put_pointer(self,table.value);
+            op.stream_argument=entry->method!=Method::Buffer && static_cast<std::uint8_t>(arg(1))!=0;
+        }
+        auto& shared=*msvcp100_;const auto token=shared.next++;shared.operations.emplace(token,std::move(op));
+        return resume_msvcp100(state,memory,token,0);
+    }
+    if(const auto* entry=msvcp_ios_base::find(service.family,service.symbol,x86_)){
+        using msvcp_ios_base::Method;
+        auto& shared=*msvcp100_;
+        const unsigned p=x86_?4U:8U;
+        const auto self=x86_ && !entry->stat?state.reg(Gpr::Rcx)&UINT32_MAX:call(0);
+        const msvcp_ios::Layout layout{p,version};
+        const msvcp_streambuf::HostMemory mem{memory,static_cast<std::uint8_t>(8*p)};
+        const auto table=builtin_constant_address(service.family,msvcp_legacy_ios::table);
+        if(entry->method==Method::Default || entry->method==Method::Copy){
+            if(entry->method==Method::Copy){
+                const auto source=call(unsigned(!x86_));
+                msvcp_ios::construct_copy(mem,self,source,layout,[&](auto facet){msvcp_streambuf::adjust_legacy_reference(mem,facet,true);});
+            }
+            mem.put_pointer(self,table.value);
+            call.return_to(state,self);return {};
+        }
+        const auto standard=msvcp_ios::standard_slot(layout);
+        if(entry->method==Method::Add){
+            memory.check(GuestAddress{self+standard},p,Access::Write);
+            const auto acquire=version==60?(x86_?"??0_Lockit@std@@QAE@XZ":"??0_Lockit@std@@QEAA@XZ"):
+                (x86_?"??0_Lockit@std@@QAE@H@Z":"??0_Lockit@std@@QEAA@H@Z");
+            const auto release=x86_?"??1_Lockit@std@@QAE@XZ":"??1_Lockit@std@@QEAA@XZ";
+            const auto image=msvcp90_string::image_address(x86_);
+            const auto wrapper=image+runtime_.builtin_images.at(image).export_names.at("ios_base_register_locked");
+            GuestCallback cb{wrapper,{self,version,resolve(service.family,acquire).value,resolve(service.family,release).value}};
+            start_callbacks(state,memory,{std::move(cb)},Continuation::Return,0);return {};
+        }
+        if(entry->method==Method::Init){
+            memory.check(GuestAddress{self},layout.buffer(),Access::Write);
+            mem.put_pointer(self+standard,0);
+            mem.put_count(self+layout.state(),0);mem.put_count(self+layout.state()+4,0);mem.put_count(self+layout.flags(),0x201);
+            mem.put_number(self+layout.precision(),layout.count_bytes(),6);mem.put_number(self+layout.width(),layout.count_bytes(),0);
+            mem.put_pointer(self+msvcp_ios::word_head(layout),0);mem.put_pointer(self+msvcp_ios::event_head(layout),0);
+            mem.put_pointer(self+layout.locale(),0);
+            const auto loc=version==60?self+layout.locale():allocate_heap(memory,version==140?2*p:p);
+            if(!loc){throw_msvc_exception(state,memory,service,MsvcExceptionKind::BadAlloc);return {};}
+            GuestCallback init;
+            if(version<=110){
+                const auto ctor=version>=100?resolve(msvcp_classic::compact_default,service.family):
+                    resolve(service.family,x86_?"??0locale@std@@QAE@XZ":"??0locale@std@@QEAA@XZ");
+                init.target=ctor.value;init.arguments={loc};init.x86_register_arguments=x86_ && version<100?1U:0U;
+            }else{
+                auto& runtime=shared.runtimes[version==120];
+                const auto imp=runtime.global14?runtime.global14:runtime.classic14;
+                mem.put_pointer(loc,0);mem.put_pointer(loc+(version==140?p:0),imp);
+                init.target=mem.pointer(mem.pointer(imp)+p);init.arguments={imp};init.x86_register_arguments=x86_?1U:0U;
+                init.exception_policy=GuestExceptionPolicy::NoexceptCpp;
+            }
+            Operation op;op.service=service;op.modern=version>=110;op.kind="ios_base_init";op.object=self;op.output=loc;
+            op.callback=1;
+            if(version<=110)init.exception_policy=GuestExceptionPolicy::CaptureCpp;
+            const auto token=shared.next++;shared.operations.emplace(token,std::move(op));
+            start_callbacks(state,memory,{std::move(init)},Continuation::Msvcp100Operation,token);return {};
+        }
+        Operation op;op.service=service;op.modern=version>=110;op.kind="destroy_ios";op.object=self;op.objects.push_back(self);
+        op.skip=entry->method==Method::Cleanup;
+        const auto token=shared.next++;shared.operations.emplace(token,std::move(op));
+        return resume_msvcp100(state,memory,token,0);
+    }
+    const auto flush_standard=[&](std::string_view dll,unsigned kind){
+        Operation op;op.service=service;op.modern=msvcp_detail::stream_version(dll)>=110;op.element=kind?2:1;op.kind="ios_init_flush";
+        const auto order=kind?std::array{0U,1U,2U}:std::array{1U,2U,0U};
+        const bool direct=dll=="msvcp60.dll";
+        if(direct && kind)kind=1;
+        for(const auto i:order){
+            const auto& stream=msvcp_standard_outputs::at(kind,i);
+            op.objects.push_back(builtin_constant_address(dll,direct?stream.object:stream.pointer(x86_)).value);
+        }
+        const auto flush="?flush@"+msvcp_iostream::scope(msvcp_iostream::Owner::Output,kind)+(x86_?"QAEAAV12@XZ":"QEAAAEAV12@XZ");
+        op.stream_argument=resolve(dll,flush).value;
+        const auto token=msvcp100_->next++;msvcp100_->operations.emplace(token,std::move(op));return resume_msvcp100(state,memory,token,0);
+    };
+    if(const auto* e=msvcp_standard_init::find(version,service.symbol,x86_)){
+        using msvcp_standard_init::Op;
+        if(e->op==Op::Assign){call.return_to(state,x86_?state.reg(Gpr::Rcx)&UINT32_MAX:call(0));return {};}
+        const auto base=msvcp_iostream::image_address(x86_);
+        const auto table=base+runtime_.builtin_images.at(base).export_names.at("standard_init_cells");
+        const auto slot=static_cast<unsigned>(std::ranges::find(msvcp_ios_words::versions,version)-msvcp_ios_words::versions.begin());
+        const unsigned p=x86_?4U:8U;
+        const GuestAddress counter{memory.load(GuestAddress{table+(slot*3+e->kind)*p},static_cast<std::uint8_t>(8*p))};
+        if(e->op==Op::Counter){call.return_to(state,counter.value);return {};}
+        const auto value=static_cast<std::uint32_t>(memory.load(counter,32));
+        if(e->op==Op::Destroy || e->op==Op::StaticDestroy){
+            memory.store(counter,32,value-1);
+            if(value==1)return flush_standard(service.family,e->kind);
+            call.return_to(state,0);return {};
+        }
+        memory.store(counter,32,static_cast<std::int32_t>(value)<0?1U:value+1);
+        const auto result=e->op==Op::StaticConstruct?0:x86_?state.reg(Gpr::Rcx)&UINT32_MAX:call(0);
+        call.return_to(state,result);return {};
+    }
+    if(const auto* entry=msvcp_ios_words::find(version,service.symbol,x86_)){
+        using msvcp_ios_words::Method;
+        const unsigned p=x86_?4U:8U;
+        if(entry->method==Method::Index || entry->method==Method::Allocate){
+            const auto cell=builtin_constant_address(service.family,msvcp_ios_words::index);
+            call.return_to(state,entry->method==Method::Index?cell.value:memory.atomic_rmw(cell,32,GuestMemory::AtomicRmw::Add,1));
+            return {};
+        }
+        const auto self=x86_ && !entry->cdecl?state.reg(Gpr::Rcx)&UINT32_MAX:call(0);
+        const auto arg=[&](unsigned i){return call(i+unsigned(!x86_ || entry->cdecl));};
+        const msvcp_ios::Layout l{p,version};
+        const msvcp_streambuf::HostMemory mem{memory,static_cast<std::uint8_t>(8*p)};
+        const auto alloc=[&](unsigned size){return allocate_heap(memory,size);};
+        if(entry->method==Method::Call || entry->method==Method::Tidy){
+            Operation op;op.kind="ios_word_events";op.service=service;op.modern=version>=110;
+            op.object=self;op.skip=entry->method==Method::Tidy;op.output=op.skip?0:arg(0);
+            op.ios_node=mem.pointer(self+msvcp_ios::event_head(l));
+            const auto token=msvcp100_->next++;msvcp100_->operations.emplace(token,std::move(op));
+            return resume_msvcp100(state,memory,token,0);
+        }
+        if(entry->method==Method::Register){
+            if(msvcp_ios::register_event(mem,self,l,arg(0),static_cast<unsigned>(arg(1)),alloc))call.return_to(state,0);
+            else throw_msvc_exception(state,memory,service,MsvcExceptionKind::BadAlloc);
+            return {};
+        }
+        const auto node=msvcp_ios::find_word(mem,self,l,static_cast<unsigned>(arg(0)),alloc);
+        if(node)call.return_to(state,node+(entry->method==Method::Integer?p+4:entry->method==Method::Pointer?p+8:0U));
+        else throw_msvc_exception(state,memory,service,MsvcExceptionKind::BadAlloc);
+        return {};
+    }
+    const bool format_bridge=service.family=="x64arm.msvc" && service.symbol=="CopyIosFormat";
+    const auto* format_member=msvcp_streambuf::member_binding(version,service.symbol);
+    if(format_bridge || (format_member && format_member->copy_format!=msvcp_ios::CopyFormat::None)){
+        const unsigned ver=format_bridge?static_cast<unsigned>(call(2)):version;
+        if(format_bridge && std::ranges::none_of(msvcp_lockit::modules,[&](const auto& dll){return !dll.managed && dll.version==ver;}))
+            throw HostCallFault("格式複製的執行階段版本無效");
+        const unsigned p=x86_?4U:8U,width=format_bridge?1:msvcp_detail::element(service);
+        const auto target=format_bridge?call(0):x86_?state.reg(Gpr::Rcx)&UINT32_MAX:call(0);
+        const auto source=format_bridge?call(1):call(unsigned(!x86_));
+        const auto op_kind=format_bridge?msvcp_ios::CopyFormat::Base:format_member->copy_format;
+        if(target==source){call.return_to(state,target);return {};}
+        const msvcp_streambuf::HostMemory mem{memory,static_cast<std::uint8_t>(8*p)};
+        const msvcp_ios::Layout layout{p,ver};
+        msvcp_ios::before_copyfmt(mem,target,source,layout,op_kind,width);
+        Operation op;op.service=service;op.element=width;op.stream_version=ver;op.copy_format=op_kind;
+        op.kind="ios_copyfmt";op.object=target;op.limit=source;
+        const auto token=msvcp100_->next++;msvcp100_->operations.emplace(token,std::move(op));
+        return resume_msvcp100(state,memory,token,0);
+    }
+    if(const auto* entry=format_member;entry && (entry->ios_accessor!=msvcp_ios::Accessor::None || entry->ios_change!=msvcp_ios::Change::None || entry->ios_transfer!=msvcp_ios::Transfer::None)){
+        const unsigned p=x86_?4U:8U;
+        const msvcp_streambuf::HostMemory access{memory,static_cast<std::uint8_t>(8*p)};
+        const auto self=x86_?state.reg(Gpr::Rcx)&UINT32_MAX:call(0);
+        const auto count=entry->parameters-unsigned(!x86_);
+        const auto value=count?call(unsigned(!x86_)):0;
+        const msvcp_ios::Layout layout{p,version};
+        if(entry->ios_transfer!=msvcp_ios::Transfer::None){
+            msvcp_ios::transfer(access,self,value,layout,entry->ios_transfer,msvcp_detail::element(service));
+            call.return_to(state,self);
+        }else if(entry->ios_change!=msvcp_ios::Change::None){
+            const auto argument=service.symbol.ends_with("XF@Z")?static_cast<std::uint16_t>(value):value;
+            const auto result=msvcp_ios::change_state(access,self,layout,entry->ios_change,argument);
+            if(result.exception){
+                const bool rethrow=count==2 && static_cast<std::uint8_t>(call(1+unsigned(!x86_)))!=0;
+                return change_msvc_ios_exception(state,memory,service,version,result.exception,rethrow,msvcp100_->error_categories[2]);
+            }
+            call.return_to(state,result.previous);
+        }else if(entry->ios_accessor==msvcp_ios::Accessor::InputCount){
+            call.return_to(state,msvcp_ios::input_count(access,self,layout),layout.count_bytes()==8);
+        }else if(msvcp_ios::formatting(entry->ios_accessor)){
+            const auto mask=count==2?static_cast<unsigned>(call(1+unsigned(!x86_))):0;
+            const auto result=msvcp_ios::format(access,self,layout,entry->ios_accessor,value,mask);
+            call.return_to(state,result,msvcp_ios::returns_count(entry->ios_accessor) && layout.count_bytes()==8);
+        }else call.return_to(state,msvcp_ios::access(access,self,layout,msvcp_detail::element(service),entry->ios_accessor,value));
+        return {};
+    }
+#include "msvcp_streambuf_cursor_host.inc"
+#include "msvcp_streambuf_lifetime_host.inc"
+    auto& s=*msvcp100_;const bool vc11_locale=version==110 && (msvcp_ctype_lifetime::modern_member(version,service.symbol,x86_) || msvcp_locale_ids::locale_query(service.symbol) || msvcp_time_lifetime::output(service.symbol));
+    const auto l=vc11_locale?msvcp_detail::abi(x86_,service,true,msvcp_detail::element(service)):msvcp_detail::abi(x86_,service);const auto bits=static_cast<std::uint8_t>(l.p*8);
     auto& m=s.runtimes[l.variant()];const auto* const modern_internal=msvcp_detail::modern_internal(l.variant());
     const auto name=service.symbol;const bool internal=service.family=="internal-msvcp100" || service.family=="internal-msvcp140" || service.family=="internal-msvcp120" || service.family=="internal-msvcp90";
     if(l.modern && !m.global14)m.global14=m.classic14;
-    const auto global=l.modern?m.global14:s.global;
-    const auto& tables=m.tables14[l.element==1?0:1];const auto buffer_table=l.modern?tables.buffer:l.legacy?s.buffer_table9[l.element==1?0:1]:l.element==1?s.buffer_table_narrow:s.buffer_table,ios_table=l.modern?tables.ios:s.ios_table;
-    const bool stat=service.caller_cleanup || name.starts_with("?_Getcat@") || name.starts_with("?_Getgloballocale@") || name.starts_with("?_Ios_base_dtor@");
+    const auto global=vc11_locale?s.stream_global11:l.modern?m.global14:s.global;
+    const auto& tables=m.tables14[l.element==1?0:1];const auto buffer_table=l.modern?tables.buffer:l.legacy?s.buffer_table9[l.element==1?0:1]:l.element==1?s.buffer_table_narrow:s.buffer_table;
+    const bool stat=service.caller_cleanup || name.starts_with("?_Getcat@") || name.starts_with("?_Getgloballocale@");
     const auto object=stat?0:x86_?state.reg(Gpr::Rcx)&UINT32_MAX:call(0);
     const auto a=[&](unsigned i){return call(i+(!x86_ && !stat?1:0));};
     const auto ptr=[&](std::uint64_t at){return memory.load(GuestAddress{at},bits);};
@@ -515,29 +1882,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
         args.insert(args.begin(),self);GuestCallback cb{ptr(ptr(self)+l.slot(slot)*l.p),std::move(args)};cb.x86_register_arguments=x86_?1:0;
         start_callbacks(state,memory,{std::move(cb)},Continuation::ReturnCallback);return {};
     };
-    // x86 上回傳 64 位元（streamsize）的虛擬函式：一般回呼只帶回 EAX，改以完整規格取回 EDX:EAX 再交給呼叫端。
-    const auto virtual_call_wide=[&](std::uint64_t self,unsigned slot,std::vector<std::uint64_t> args)->std::optional<std::uint32_t>{
-        args.insert(args.begin(),self);GuestCallback cb{ptr(ptr(self)+l.slot(slot)*l.p),std::move(args)};cb.x86_register_arguments=x86_?1:0;cb.wide_result=true;
-        return nested_continuation(state,memory,"msvcp virtual streamsize",[service,cb](GuestState& s2,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
-            const auto value=co_await service_callback::call_native(cb);const WindowsCall result(s2,m,service);result.return_to(s2,value,true);co_return std::nullopt;});
-    };
-    const auto new_locale=[&]{const auto loc=allocate_heap(memory,l.locale_size());if(!loc)throw std::bad_alloc{};memory.fill(GuestAddress{loc},0,l.locale_size());put(loc+l.locale_pointer(),global);put_refs(global,refs(global)+1);return loc;};
     // _Cvtvec／_Ctypevec 與 VC11／VC12 的 C 匯出共用 windows_msvcp_runtime.cpp；表配置失敗時退回常駐 classic 表。
     const auto write_cvtvec=[&](std::uint64_t output){msvcp_cvt_vector(state,memory,output);};
-    const auto write_ctypevec=[&](std::uint64_t output){if(!msvcp_ctype_vector(state,memory,output))put(output+(x86_?4U:8U),m.ctype_masks14);};
+    const auto write_ctypevec=[&](std::uint64_t output){msvcp_ctype_vector(state,memory,output);};
     // ctype 的 _Tidy：_Ctypevec＝{碼頁, 表, _Delfl, 語系名稱}；_Delfl>0 以 free、<0 以 delete[] 配置（兩者都是本執行階段的堆積），語系名稱以 free。
     // 釋放後把 _Delfl 與名稱清零，避免解構與刪除重複釋放。
     const auto tidy_msvcp_ctype=[&](std::uint64_t facet){
-        const auto vector=facet+2*l.p,table_at=vector+(x86_?4U:8U),delfl_at=vector+2*l.p,name_at=vector+3*l.p;
-        const auto table=ptr(table_at);const auto delfl=memory.load(GuestAddress{delfl_at},32);
-        if(table && delfl && table!=m.ctype_masks14)(void)free_heap(memory,table,state);
-        if(const auto label=ptr(name_at))(void)free_heap(memory,label,state);
-        memory.store(GuestAddress{delfl_at},32,0);put(name_at,0);
+        msvcp_ctype_lifetime::tidy_modern(msvcp_streambuf::HostMemory{memory,bits},facet,l.p,m.ctype_masks14,
+            [&](std::uint64_t resource){(void)free_heap(memory,resource,state);});
+        s.facet_locales.erase(facet);
     };
     if(!internal && name.starts_with('_')){
         // C 匯出：x64 浮點引數在與參數序相同的 XMM，Win32 cdecl 在堆疊；回傳值分別走 XMM0 與 x87 ST(0)。
-        if(name=="_Getctype"){write_ctypevec(a(0));return done(a(0));}
-        if(name=="_Getcvt"){write_cvtvec(a(0));return done(a(0));}
         if(name=="_Lock_shared_ptr_spin_lock"){
             // 協調者上的旗標只由這對匯出存取；被占用時讓出客體執行緒再試，不佔住宿主服務。
             if(!s.shared_ptr_locked){s.shared_ptr_locked=true;return done(0);}
@@ -546,6 +1902,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
         }
         if(name=="_Unlock_shared_ptr_spin_lock"){s.shared_ptr_locked=false;return done(0);}
         throw HostCallFault("未知 STL C 匯出");
+    }
+    if(const auto* e=msvcp_string_stream::find(service.family,name,x86_)){
+        Operation op;op.service=service;op.string_field=e;op.object=call(0);op.output=call(1);op.element=e->kind?2:1;
+        op.ios=op.object+static_cast<std::uint64_t>(static_cast<std::int64_t>(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(memory.load(GuestAddress{ptr(op.object)+4},32)))));
+        op.buffer=ptr(op.ios+l.ios_size);
+        op.kind=e->output()?"ostream_string":"istream_string";
+        if(e->method==msvcp_string_stream::Method::Delimited)op.delimiter=call(2);
+        const auto token=s.next++;s.operations.emplace(token,std::move(op));return resume_msvcp100(state,memory,token,0);
     }
     if(l.legacy && msvcp90_stream::complex_stream(name)){
         Operation op;
@@ -569,7 +1933,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
         callback.x86_register_arguments=x86_?1:0;callback.exception_policy=GuestExceptionPolicy::NoexceptCpp;
         start_callbacks(state,memory,{std::move(callback)},Continuation::ReturnZeroFreeHeap,a(0));return {};
     }
-    if(l.modern && method=="_Setgloballocale"){m.global14=a(0);return done(0);}
+    if(l.modern && method=="_Setgloballocale"){
+        m.global14=a(0);
+        return done(0);
+    }
     if(l.modern && method=="global" && name.find("@locale@")!=name.npos){
         memory.check(GuestAddress{a(0)},l.locale_size(),Access::Write);const auto replacement=ptr(a(1)+l.locale_pointer());
         if(!replacement)throw HostCallFault("STL 全域 locale 來源為空");memory.check(GuestAddress{replacement},x86_?32:56,Access::Read);
@@ -578,6 +1945,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
         memory.fill(GuestAddress{op.locale_lock_storage},0,16);const auto token=s.next++;
         try{s.operations.emplace(token,std::move(op));}catch(...){(void)free_heap(memory,op.locale_lock_storage,state);throw;}return resume_msvcp100(state,memory,token,0);
     }
+#include "msvcp_legacy_codecvt_host.inc"
+#include "msvcp_numpunct_lifetime_host.inc"
     const bool numeric_punct=name.find("numpunct@")!=name.npos || name.find("numpunct_byname@")!=name.npos;
     const bool numeric_put=name.find("num_put@")!=name.npos;
     // unsigned short 字元版的 num_put 使用自己的 vtable（RTTI 不同於 wchar_t）。
@@ -710,7 +2079,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
     }
     if(method=="_Throw_C_error" || method=="_XGetLastError"){
         const bool system=method=="_XGetLastError";const auto result=system?last_error_:static_cast<std::uint32_t>(a(0));
-        if(!system && (!result || result>4))return 3;const auto error=system?result:result==1 || result==2?11U:result==3?16U:22U;
+        if(!system && (!result || result>4)){
+            if(msvcp_launch::owner(service.family))return done(0);
+            return 3;
+        }
+        const auto error=system?result:result==1 || result==2?11U:result==3?16U:22U;
         auto text=system?utf16_to_utf8(windows_error_message(error)):std::string(windows_crt_error_message(error));
         if(text.empty())text="unknown error";const auto scratch=allocate_heap(memory,text.size()+1);
         if(scratch){memory.write(GuestAddress{scratch},{reinterpret_cast<const std::uint8_t*>(text.data()),text.size()});memory.store(GuestAddress{scratch+text.size()},8,0);}
@@ -735,67 +2108,95 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
             memory.write(GuestAddress{data},{reinterpret_cast<const std::uint8_t*>(text.data()),text.size()});memory.store(GuestAddress{data+text.size()},8,0);put(output+16,text.size());put(output+16+l.p,storage?text.size():15);return done(output);
         }throw HostCallFault("未知 STL 錯誤分類操作");
     }
+    if(const auto* calendar=msvcp_locinfo_calendar::binding(name,x86_)){
+        const bool cow=l.version==60;
+        const bool yarn=!l.legacy;
+        const auto storage=cow?l.p:16U;
+        const auto stride=yarn?2*l.p:storage+3*l.p;
+        const auto slot=object+(cow?0:l.p)+calendar->slot*stride;
+        const auto data=slot+(yarn?0:l.p);
+        memory.check(GuestAddress{slot},stride,Access::Write);
+        const bool local=!yarn && !cow && ptr(data+storage+l.p)<storage;
+        const auto previous=local?data:ptr(data);
+        const auto shares=cow && previous?memory.load(GuestAddress{previous-1},8):0;
+        const auto fresh=nested_service(state,memory,"crt",calendar->crt,{});
+        if(fresh){
+            auto text=fresh;
+            if(!yarn){
+                // CRT 已依 LC_TIME 的字碼頁產生完整窄字串。VC6 在字串前另存共享計數。
+                const auto bytes=read_ansi(memory,fresh);
+                if(cow){
+                    const auto base=allocate_heap(memory,bytes.size()+2);
+                    if(!base){
+                        (void)free_heap(memory,fresh,state);
+                        throw_msvc_exception(state,memory,service,MsvcExceptionKind::BadAlloc);return {};
+                    }
+                    memory.store(GuestAddress{base},8,0);text=base+1;
+                    memory.write(GuestAddress{text},{reinterpret_cast<const std::uint8_t*>(bytes.c_str()),bytes.size()+1});
+                    (void)free_heap(memory,fresh,state);
+                }
+                put(data+storage,bytes.size());put(data+storage+l.p,bytes.size());
+            }
+            put(data,text);
+            if(previous && !local){
+                if(cow && shares && shares!=255)memory.store(GuestAddress{previous-1},8,shares-1);
+                else (void)free_heap(memory,cow?previous-1:previous,state);
+            }
+            return done(text);
+        }
+        const bool wide=calendar->slot>=2;
+        if(previous && memory.load(GuestAddress{previous},wide?16:8))return done(previous);
+        const auto key=std::string(calendar->crt);
+        if(const auto known=m.data14.find(key);known!=m.data14.end())return done(known->second);
+        const std::string_view fallback=calendar->slot%2==0?
+            ":Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday":
+            ":Jan:January:Feb:February:Mar:March:Apr:April:May:May:Jun:June:Jul:July:Aug:August:Sep:September:Oct:October:Nov:November:Dec:December";
+        std::vector<std::uint8_t> bytes((fallback.size()+1)*(wide?2:1));
+        for(std::size_t i=0;i<fallback.size();++i)bytes[i*(wide?2:1)]=static_cast<std::uint8_t>(fallback[i]);
+        const auto address=runtime_allocate(memory,bytes);m.data14.emplace(key,address);return done(address);
+    }
+#include "msvcp_legacy_locinfo_handlers.inc"
     // 只處理 _Locinfo 類別本身的成員；以 _Locinfo 為參數的 facet 建構子（codecvt、num_put…）由各 facet 處理。
-    if(l.modern && (name.find("@_Locinfo@std@@")!=name.npos || name.starts_with("??0_Locinfo@") || name.starts_with("??1_Locinfo@") || name.starts_with("??_F_Locinfo@"))){
-        // _Locinfo::_Getlconv 在 msvcp140 內即 localeconv()，回傳目前 CRT locale 的 lconv。
-        if(method=="_Getlconv"){start_callbacks(state,memory,{{resolve("crt","localeconv").value,{}}},Continuation::ReturnCallback);return {};}
-        if(method=="_Getcvt"){write_cvtvec(a(0));return done(a(0));}
-        // _Gettnames 回傳擁有 CRT _Gettnames 配置的 _Timevec（隱藏指標）。
-        if(method=="_Gettnames" || method=="_W_Gettnames"){const auto output=a(0);memory.check(GuestAddress{output},l.p,Access::Write);put(output,nested_service(state,memory,"crt",method=="_Gettnames"?"_Gettnames":"_W_Gettnames",{}));return done(output);}
-        if(method=="_Getctype"){write_ctypevec(a(0));return done(a(0));}
+    const bool yarn_lifetime=msvcp_locinfo_lifetime::provider(service.family) && msvcp_locinfo_lifetime::binding(name,x86_);
+    if((l.modern || yarn_lifetime) && (name.find("@_Locinfo@std@@")!=name.npos || name.starts_with("??0_Locinfo@") || name.starts_with("??1_Locinfo@") || name.starts_with("??_F_Locinfo@"))){
+        const auto count=msvcp_locinfo_lifetime::yarn_count(service.family);
+        const auto size=(1+2*count)*l.p;
+        const bool wide_saved=msvcp_locinfo_lifetime::wide_saved_name(service.family);
         if((method=="_Locinfo_ctor" && name.find("@HP")==name.npos) || method=="_Locinfo_dtor"){ // 依類別的 _Locinfo_ctor 見下方 categories。
             // 靜態入口由客體內聯的 _Locinfo 呼叫：鎖與各 _Yarn 的建構解構都在客體，這裡只切換 CRT locale 並填入新舊名稱。
-            const bool destroy=method=="_Locinfo_dtor";memory.check(GuestAddress{a(0)},x86_?52:104,Access::Write);
+            const bool destroy=method=="_Locinfo_dtor";memory.check(GuestAddress{a(0)},size,Access::Write);
             Operation op;op.service=service;op.modern=true;op.element=1;op.kind=destroy?"locinfo_destroy":"locinfo_construct";op.object=a(0);op.buffer=destroy?0:a(1);op.skip=true;
             const auto token=s.next++;s.operations.emplace(token,std::move(op));return resume_msvcp100(state,memory,token,0);
         }
-        if(method=="_Getfalse" || method=="_Gettrue" || method=="_Getdays" || method=="_Getmonths" || method=="_W_Getdays" || method=="_W_Getmonths"){
-            // MSVC 在名稱不可用時回傳的 C locale 預設字串；同一程序共用一份常駐資料。
-            const bool wide=method.starts_with("_W_");const auto key="#"+std::string(method);
-            if(const auto found=m.data14.find(key);found!=m.data14.end())return done(found->second);
-            const std::string text=method=="_Getfalse"?"false":method=="_Gettrue"?"true":method.ends_with("days")?
-                ":Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday":
-                ":Jan:January:Feb:February:Mar:March:Apr:April:May:May:Jun:June:Jul:July:Aug:August:Sep:September:Oct:October:Nov:November:Dec:December";
-            std::vector<std::uint8_t> bytes;for(const auto c:text){bytes.push_back(static_cast<std::uint8_t>(c));if(wide)bytes.push_back(0);}bytes.push_back(0);if(wide)bytes.push_back(0);
-            const auto address=runtime_allocate(memory,bytes);m.data14.emplace(key,address);return done(address);
-        }
-        if(method=="_Getcoll"){
-            const auto output=a(0);memory.check(GuestAddress{output},2*l.p,Access::Write);const auto& category=current_crt_locale(state,memory).categories[1];std::uint64_t locale_name=0;
-            if(category.codepage){const auto bytes=utf16_bytes(category.name);locale_name=allocate_heap(memory,bytes.size());if(!locale_name){throw_msvc_exception(state,memory,service,MsvcExceptionKind::BadAlloc);return {};}
-                try{memory.write(GuestAddress{locale_name},bytes);}catch(...){(void)free_heap(memory,locale_name,state);throw;}}
-            memory.write(GuestAddress{output},std::vector<std::uint8_t>(2*l.p));memory.store(GuestAddress{output},32,category.codepage);put(output+l.p,locale_name);return done(output);
-        }
         // _Newlocname 的 C 字串：_Yarn 沒有字串時回傳其內嵌的結尾字元（空字串）。
-        if(method=="_Getname"){const auto at=object+(x86_?4U:8U)+5*2*l.p;const auto text=ptr(at);return done(text?text:at+l.p);}
-        // _Getdateorder：time_base::dateorder；目前的 CRT locale 皆採月／日／年（mdy）。
-        if(method=="_Getdateorder")return done(2);
+        if(method=="_Getname"){const auto at=object+l.p+(count-1)*2*l.p;const auto text=ptr(at);return done(text?text:at+l.p);}
         // 依類別建立或增補 locale 名稱（_Locinfo(int, const char*)、_Locinfo_ctor(_Locinfo*, int, const char*)、_Addcats、_Locinfo_Addcats）：
-        // 建構時先記錄舊的完整 locale 名稱（寬字元）；再依 MSVC：名稱為 "*" 不變更、類別 0 只查詢、全部類別一次設定、其餘逐一設定 LC_COLLATE～LC_TIME，
-        // 最後以 setlocale(LC_ALL, nullptr) 的結果更新 _Newlocname（失敗為 "*"，原本已是 "*" 時維持）。
+        // 建構時先記錄舊的完整 locale 名稱；再依 MSVC：名稱為 "*" 不變更、類別 0 只查詢、全部類別一次設定、其餘逐一設定 LC_COLLATE～LC_TIME，
+        // 選擇部分類別後，再以完整名稱設定 LC_ALL，依回傳值更新 _Newlocname（失敗為 "*"，原本已是 "*" 時維持）。
         const bool categories=name.find("@HP")!=name.npos && (name.starts_with("??0_Locinfo@") || method=="_Locinfo_ctor" || method=="_Addcats" || method=="_Locinfo_Addcats");
         if(categories){
             const bool static_form=method=="_Locinfo_ctor" || method=="_Locinfo_Addcats";const bool member_ctor=name.starts_with("??0"),construct=member_ctor || method=="_Locinfo_ctor";
             const auto info=static_form?a(0):object;const auto category=static_cast<std::uint32_t>(a(static_form?1:0));const auto locale_name=a(static_form?2:1);
             if(!locale_name){throw_msvc_exception(state,memory,service,MsvcExceptionKind::RuntimeError);return {};}
             // nested_continuation 完成後會重新進入本服務取回結果：清零等副作用都放在續行內，避免重入時覆寫已寫好的名稱。
-            memory.check(GuestAddress{info},x86_?52:104,Access::Write);
+            memory.check(GuestAddress{info},size,Access::Write);
             const auto lockit=member_ctor?resolve("msvcp140.dll",x86_?"??0_Lockit@std@@QAE@H@Z":"??0_Lockit@std@@QEAA@H@Z").value:0;
-            const auto setlocale_entry=resolve("crt","setlocale").value,wsetlocale_entry=resolve("crt","_wsetlocale").value;const auto layout=l;
+            const auto setlocale_entry=resolve("crt","setlocale").value,saved_entry=resolve("crt",wide_saved?"_wsetlocale":"setlocale").value;const auto layout=l;
             const std::uint64_t result=method=="_Locinfo_ctor"?0:info;
-            return nested_continuation(state,memory,"locinfo categories",[this,service,info,category,locale_name,construct,lockit,setlocale_entry,wsetlocale_entry,layout,bits,result](GuestState& s2,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+            return nested_continuation(state,memory,"locinfo categories",[this,service,info,category,locale_name,construct,lockit,setlocale_entry,saved_entry,layout,bits,result,count,size,wide_saved](GuestState& s2,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
                 const auto load=[&](std::uint64_t at){return m.load(GuestAddress{at},bits);};const auto store=[&](std::uint64_t at,std::uint64_t value){m.store(GuestAddress{at},bits,value);};
-                const auto yarns=info+(x86_?4U:8U),old_name=yarns+4*2*layout.p,new_name=old_name+2*layout.p;
+                const auto yarns=info+layout.p,old_name=yarns+(count-2)*2*layout.p,new_name=old_name+2*layout.p;
                 const auto replace=[&](std::uint64_t at,std::uint64_t text){if(const auto previous=load(at);previous && allocations_.contains(previous))(void)free_heap(m,previous,s2);store(at,text);};
-                if(lockit)m.write(GuestAddress{info},std::vector<std::uint8_t>(x86_?52:104));
+                if(lockit)m.fill(GuestAddress{info},0,size);
                 if(lockit){GuestCallback lock{lockit,{info,0}};lock.x86_register_arguments=x86_?1:0;(void)co_await service_callback::call_native(std::move(lock));}
-                if(construct){const auto current=co_await service_callback::call_value(wsetlocale_entry,{0,0});replace(old_name,current?crt_duplicate_string(m,current,true):0);}
+                if(construct){const auto current=co_await service_callback::call_value(saved_entry,{0,0});replace(old_name,current?crt_duplicate_string(m,current,wide_saved):0);}
                 const bool star=m.load(GuestAddress{locale_name},8)=='*' && !m.load(GuestAddress{locale_name+1},8);
                 std::uint64_t updated=0;
                 if(star)updated=0;
                 else if(!category)updated=co_await service_callback::call_value(setlocale_entry,{0,0});
-                else if((category&63U)==63U)updated=co_await service_callback::call_value(setlocale_entry,{0,locale_name});
+                else if(category==63U)updated=co_await service_callback::call_value(setlocale_entry,{0,locale_name});
                 else{for(unsigned index=1;index<=5;++index)if(category&(1U<<(index-1)))(void)co_await service_callback::call_value(setlocale_entry,{index,locale_name});
-                    updated=co_await service_callback::call_value(setlocale_entry,{0,0});}
+                    updated=co_await service_callback::call_value(setlocale_entry,{0,locale_name});}
                 const auto current=load(new_name);const bool already_star=current && m.load(GuestAddress{current},8)=='*' && !m.load(GuestAddress{current+1},8);
                 if(!updated){const auto marker=allocate_heap(m,2);if(marker){m.store(GuestAddress{marker},16,'*');replace(new_name,marker);}}
                 else if(!already_star)replace(new_name,crt_duplicate_string(m,updated));
@@ -806,22 +2207,29 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
         if(name.starts_with("??_F_Locinfo@")){
             auto found=m.data14.find("#locinfo-C");if(found==m.data14.end()){const std::array<std::uint8_t,2> text{'C',0};found=m.data14.emplace("#locinfo-C",runtime_allocate(memory,text)).first;}
             Operation op;op.service=service;op.modern=true;op.element=1;op.kind="locinfo_construct";op.object=object;op.buffer=found->second;
-            memory.write(GuestAddress{object},std::vector<std::uint8_t>(x86_?52:104));
+            memory.fill(GuestAddress{object},0,size);
             const auto token=s.next++;s.operations.emplace(token,std::move(op));return resume_msvcp100(state,memory,token,0);
         }
         if(name.starts_with("??0") || name.starts_with("??1")){
             const bool destroy=name.starts_with("??1");if(!destroy && !a(0)){throw_msvc_exception(state,memory,service,MsvcExceptionKind::RuntimeError);return {};}
             Operation op;op.service=service;op.modern=true;op.element=1;op.kind=destroy?"locinfo_destroy":"locinfo_construct";op.object=object;op.buffer=destroy?0:a(0);
-            if(!destroy)memory.write(GuestAddress{object},std::vector<std::uint8_t>(x86_?52:104));
+            if(!destroy)memory.fill(GuestAddress{object},0,size);
             const auto token=s.next++;s.operations.emplace(token,std::move(op));return resume_msvcp100(state,memory,token,0);
         }
         throw HostCallFault("未知 STL _Locinfo 操作");
+    }
+    if(method=="_Rethrow_future_exception"){
+        // Win32 的值複本在堆疊上，Win64 的 RCX 指向複本。兩者都由被呼叫端解構。
+        Operation op;op.service=service;op.kind="future_rethrow";op.element=1;op.modern=true;
+        op.object=x86_?state.reg(Gpr::Rsp)+4:a(0);
+        const auto token=s.next++;s.operations.emplace(token,std::move(op));
+        return resume_msvcp100(state,memory,token,0);
     }
     if(method=="_Throw_future_error"){
         // std::_Throw_future_error(const error_code&)：error_code｛int 值, const error_category*｝，訊息依 future_errc。
         const auto code=a(0);throw_msvc_exception(state,memory,service,MsvcExceptionKind::FutureError,0,static_cast<std::uint32_t>(memory.load(GuestAddress{code},32)),ptr(code+l.p));return {};
     }
-    if(l.modern && (method.starts_with("__ExceptionPtr") || method.starts_with("ExceptionControl") || method=="_Rethrow_future_exception")){
+    if(l.modern && (method.starts_with("__ExceptionPtr") || method.starts_with("ExceptionControl"))){
         const auto control_entry=[&](std::uint64_t control)->Msvcp100State::CapturedException&{const auto found=s.exception_pointers.find(control);if(found==s.exception_pointers.end())throw HostCallFault("STL exception_ptr 控制區不存在");return found->second;};
         const auto retain=[&](std::uint64_t control){if(!control)return;auto& entry=control_entry(control);if(entry.immortal)return;const auto at=control+l.p,n=memory.load(GuestAddress{at},32);if(!n || n>=UINT32_MAX)throw HostCallFault("STL exception_ptr 引用計數無效");memory.store(GuestAddress{at},32,n+1);};
         const auto publish=[&](std::uint64_t target,std::uint64_t control){memory.check(GuestAddress{target},2*l.p,Access::Write);put(target,control?control_entry(control).record:0);put(target+l.p,control);};
@@ -852,8 +2260,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
             const auto token=s.next++;s.operations.emplace(token,std::move(op));return resume_msvcp100(state,memory,token,0);
         }
         msvc_detail::ExceptionRecord record;std::uint64_t target=0,old=0;
-        // _Rethrow_future_exception 的 exception_ptr 以值傳遞（x64 為暫存複本指標），語義即 rethrow_exception。
-        const bool rethrow=method=="__ExceptionPtrRethrow" || method=="_Rethrow_future_exception";
+        const bool rethrow=method=="__ExceptionPtrRethrow";
         if(rethrow){
             const auto address=a(0),control=ptr(address+l.p);if(!ptr(address)){throw_msvc_exception(state,memory,service,MsvcExceptionKind::BadException);return {};}
             if(!control || ptr(address)!=control_entry(control).record)throw HostCallFault("STL exception_ptr 物件不一致");record=msvc_detail::exception_record(memory,ptr(address),x86_);
@@ -884,15 +2291,23 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
     }
     if(method=="_Getgloballocale")return done(global);
     if(l.modern && method=="classic")return done(m.classic_locale14);
-    // ios_base::Init 的建構／解構（含靜態 _Init_ctor／_Init_dtor）；operator= 與 _Init_cnt_func 另行處理。
-    if(l.modern && name.find("Init@ios_base@std@@")!=name.npos && !name.starts_with("??4") && !name.starts_with("?_Init_cnt_func@")){
-        // 計數由 -1 起算；最後一個 Init 解構時依 cerr、clog、cout 的順序 flush，串流本身維持常駐。
-        const auto count=static_cast<std::int32_t>(memory.load(GuestAddress{m.init_count14},32));
-        if(name.starts_with("??0") || method=="_Init_ctor"){memory.store(GuestAddress{m.init_count14},32,static_cast<std::uint32_t>(count>=0?count+1:1));return done(object);}
-        memory.store(GuestAddress{m.init_count14},32,static_cast<std::uint32_t>(count-1));if(count!=1)return done(0);
-        Operation op;op.service=service;op.modern=true;op.element=1;op.kind="ios_init_flush";
-        for(const auto* stream:{"?cerr@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A","?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A","?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A"})op.objects.push_back(m.data14.at(stream));
-        const auto token=s.next++;s.operations.emplace(token,std::move(op));return resume_msvcp100(state,memory,token,0);
+    const bool narrow_init=name.find("Init@ios_base@std@@")!=name.npos && !name.starts_with("?_Init_cnt_func@");
+    const bool wide_init=name.find("_Winit@std@@")!=name.npos;
+    const bool ushort_init=name.find("_UShinit@std@@")!=name.npos;
+    if(l.modern && (narrow_init || wide_init || ushort_init)){
+        if(name.starts_with("??4"))return done(object);
+        const auto dll=msvcp_detail::modern_dll(l.variant());
+        const unsigned kind=wide_init?2U:ushort_init?1U:0U;
+        const auto counter=narrow_init?m.init_count14:builtin_constant_address(dll,
+            wide_init?msvcp_standard_outputs::wide_count:msvcp_standard_outputs::ushort_count).value;
+        const auto count=static_cast<std::uint32_t>(memory.load(GuestAddress{counter},32));
+        if(name.starts_with("??0") || method=="_Init_ctor"){
+            memory.store(GuestAddress{counter},32,static_cast<std::int32_t>(count)<0?1U:count+1);
+            return done(object);
+        }
+        memory.store(GuestAddress{counter},32,count-1);
+        if(count!=1)return done(0);
+        return flush_standard(dll,kind);
     }
     if(l.modern && name.find("_Init_locks@std@@")!=name.npos){
         // std::_Init_locks：_Init_cnt 由 -1 起算，首個建構初始化 STL 鎖、計數回到 -1 時銷毀。這裡的 _Lockit 鎖由 InitOnce
@@ -901,7 +2316,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
         m.init_locks14+=constructor?1:-1;
         return done(name.starts_with("??0")?object:0);
     }
-    if(l.modern && method=="xalloc"){const auto index=memory.load(GuestAddress{m.ios_index14},32);memory.store(GuestAddress{m.ios_index14},32,index+1);return done(index);}
     if(l.modern && method=="_Init" && name.find("@locale@")!=name.npos){if(static_cast<std::uint8_t>(a(0)))put_refs(global,refs(global)+1);return done(global);}
     // locale::_Locimp 的建立（_New_Locimp(bool)、_Locimp(bool)）：facet(1)、沒有 facet、類別遮罩 none、名稱 "*"。
     const auto init_locimp=[&](std::uint64_t imp,bool transparent)->bool{
@@ -915,19 +2329,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
         if(!imp || !init_locimp(imp,static_cast<std::uint8_t>(a(0))!=0)){if(allocate && imp)(void)free_heap(memory,imp,state);throw_msvc_exception(state,memory,service,MsvcExceptionKind::BadAlloc);return {};}
         return done(imp);
     }
-    // 複製建構（_Locimp(const _Locimp&)、static _Locimp_ctor）：與 _New_Locimp(const _Locimp&) 共用複製流程，寫入呼叫端提供的物件。
-    // 解構（~_Locimp、static _Locimp_dtor）：釋放各 facet 的參考與名稱，不釋放物件本身。
-    if(l.modern && (name.starts_with("??0_Locimp@locale@std@@") || method=="_Locimp_ctor")){
-        const bool static_form=method=="_Locimp_ctor";const auto target=static_form?a(0):object,source=static_form?a(1):a(0);
-        memory.check(GuestAddress{target},x86_?32:56,Access::Write);memory.check(GuestAddress{source},x86_?32:56,Access::Read);
-        Operation op;op.service=service;op.modern=true;op.element=l.element;op.kind="clone_locale_imp";op.locale_source=source;op.scratch=target;
-        op.locale_lock_storage=allocate_heap(memory,16);if(!op.locale_lock_storage){throw_msvc_exception(state,memory,service,MsvcExceptionKind::BadAlloc);return {};}
-        memory.fill(GuestAddress{op.locale_lock_storage},0,16);const auto token=s.next++;
-        try{s.operations.emplace(token,std::move(op));}catch(...){(void)free_heap(memory,op.locale_lock_storage,state);throw;}
-        return resume_msvcp100(state,memory,token,0);
-    }
     if(l.modern && (name.starts_with("??1_Locimp@locale@std@@") || method=="_Locimp_dtor")){
-        const auto imp=method=="_Locimp_dtor"?a(0):object;memory.check(GuestAddress{imp},x86_?32:56,Access::Write);
+        const auto imp=method=="_Locimp_dtor"?a(0):object;memory.check(GuestAddress{imp},6*l.p+8,Access::Write);
         Operation op;op.service=service;op.modern=true;op.element=l.element;op.kind="destroy_locale_imp";op.object=imp;op.output=ptr(imp+2*l.p);op.limit=ptr(imp+3*l.p);op.final_result=0;
         const auto token=s.next++;s.operations.emplace(token,std::move(op));return resume_msvcp100(state,memory,token,0);
     }
@@ -1012,18 +2415,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
         try{s.operations.emplace(token,std::move(op));}catch(...){(void)free_heap(memory,op.locale_lock_storage,state);throw;}
         return resume_msvcp100(state,memory,token,0);
     }
-    if(method=="setbase" || method=="setiosflags" || method=="resetiosflags"){
-        // _Smanip<int>：｛套用函式, 引數｝以隱藏指標回傳；套用函式是 internal-msvcp140 的 cdecl 入口（ios_base&, int）。
-        const auto output=a(0);memory.check(GuestAddress{output},2*l.p,Access::Write);memory.write(GuestAddress{output},std::vector<std::uint8_t>(2*l.p));
-        put(output,resolve("internal-msvcp140",std::string("D")+(method=="setbase"?"SetBase":method=="setiosflags"?"SetFlags":"ResetFlags")+(x86_?"32":"64")).value);
-        memory.store(GuestAddress{output+l.p},32,a(1));return done(output);
-    }
     if(method=="SetBase" || method=="SetFlags" || method=="ResetFlags"){
-        // setbase：8／10／16 設定對應的 basefield，其他值清除 basefield；setiosflags 設定旗標，resetiosflags 清除旗標。
-        const auto at=GuestAddress{a(0)+l.flags};auto flags=static_cast<std::uint32_t>(memory.load(at,32));const auto value=static_cast<std::uint32_t>(a(1));
-        if(method=="SetBase")flags=(flags&~0xe00U)|(value==8?0x400U:value==10?0x200U:value==16?0x800U:0U);
-        else if(method=="SetFlags")flags|=value;else flags&=~value;
-        memory.store(at,32,flags);return done(0);
+        const msvcp_ios::Layout layout{l.p,140};
+        const auto op=method=="SetBase"?msvcp_ios::FlagManip::Base:method=="SetFlags"?msvcp_ios::FlagManip::Set:msvcp_ios::FlagManip::Reset;
+        const GuestAddress at{a(0)+layout.flags()};
+        memory.store(at,32,msvcp_ios::apply_flags(layout,op,static_cast<unsigned>(memory.load(at,32)),static_cast<unsigned>(a(1))));
+        return done(0);
     }
     if(name=="?set_new_handler@std@@YAP6AXXZP6AXXZ@Z"){
         // 與 MSVC 相同經 _set_new_handler 安裝轉接函式：operator new 配置失敗時轉接函式呼叫 void() 處理常式並回 1（重試）。
@@ -1034,38 +2431,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
         if(!s.std_new_handler)return done(0);
         start_callbacks(state,memory,{{s.std_new_handler,{}}},Continuation::Return,1);return {};
     }
-    if(name.find("@threads@stdext@@")!=name.npos){
-        // stdext::threads（舊版執行緒介面）的互斥鎖：CRT heap 配置的一個 CRITICAL_SECTION，等待經 kernel32 臨界區段。
-        if(method=="_Mtx_new"){
-            const auto cell=a(0);memory.check(GuestAddress{cell},l.p,Access::Write);
-            const auto section=allocate_heap(memory,x86_?24U:40U);if(!section){throw_msvc_exception(state,memory,service,MsvcExceptionKind::BadAlloc);return {};}
-            put(cell,section);start_callbacks(state,memory,{{resolve("kernel32.dll","InitializeCriticalSection").value,{section}}},Continuation::Return,0);return {};
-        }
-        if(method=="_Mtx_delete"){start_callbacks(state,memory,{{resolve("kernel32.dll","DeleteCriticalSection").value,{a(0)}}},Continuation::ReturnZeroFreeHeap,a(0));return {};}
-        if(method=="_Mtx_lock" || method=="_Mtx_unlock"){start_callbacks(state,memory,{{resolve("kernel32.dll",method=="_Mtx_lock"?"EnterCriticalSection":"LeaveCriticalSection").value,{a(0)}}},Continuation::Return,0);return {};}
-        throw HostCallFault("未知 stdext::threads 操作");
-    }
     if(name.starts_with("?_Getcat@facet@locale@"))return done(x86_?UINT32_MAX:UINT64_MAX); // locale::facet 本身沒有類別：(size_t)-1。
     if(l.modern && (name.starts_with("??0ctype_base@") || name.starts_with("??_Fctype_base@") || name.starts_with("??1ctype_base@"))){
         if(name.starts_with("??1")){put(object,m.facet_table14);return done(0);}
-        const bool closure=name.starts_with("??_F");memory.write(GuestAddress{object},std::vector<std::uint8_t>(2*l.p));put(object,m.ctype_base14);put_refs(object,closure?0:a(0));return done(closure?0:object);
-    }
-    if(name.find("_Timevec@std@@")!=name.npos && !name.starts_with("?_Gettnames@")){
-        // _Timevec 擁有 CRT 配置的時間名稱表：複製建構與指派轉移擁有權（來源變為空），解構以 free 釋放。
-        if(name.starts_with("??0") || name.starts_with("??_F")){
-            const bool closure=name.starts_with("??_F"),copy=name.ends_with("AEBV01@@Z") || name.ends_with("ABV01@@Z");
-            const auto value=closure?0:copy?ptr(a(0)):a(0);if(copy)put(a(0),0);put(object,value);return done(closure?0:object);
-        }
-        if(name.starts_with("??1")){if(const auto table=ptr(object))(void)free_heap(memory,table,state);put(object,0);return done(0);}
-        if(name.starts_with("??4")){if(a(0)!=object){if(const auto old=ptr(object))(void)free_heap(memory,old,state);put(object,ptr(a(0)));put(a(0),0);}return done(object);}
-        if(method=="_Getptr")return done(ptr(object));
-        throw HostCallFault("未知 _Timevec 操作");
-    }
-    if(name.find("_Winit@std@@")!=name.npos){
-        // 寬字元標準串流的初始化計數；本實作沒有常駐的寬字元標準串流物件，最後一個解構沒有需要 flush 的對象。
-        if(name.starts_with("??4"))return done(object);
-        const auto count=static_cast<std::int32_t>(memory.load(GuestAddress{m.winit_count14},32));
-        memory.store(GuestAddress{m.winit_count14},32,static_cast<std::uint32_t>(name.starts_with("??0")?count+1:count-1));return done(name.starts_with("??0")?object:0);
+        const bool closure=name.starts_with("??_F");memory.write(GuestAddress{object},std::vector<std::uint8_t>(2*l.p));put(object,builtin_constant_address(service.family,msvcp_ctype_lifetime::tables[0]).value);put_refs(object,closure?0:a(0));return done(closure?0:object);
     }
     if(name.starts_with("?_Init_cnt_func@Init@ios_base@"))return done(m.init_count14);
     if(method=="SetWidth" || method=="SetPrecision"){
@@ -1078,47 +2447,31 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
         memory.store(GuestAddress{output+8},64,a(1));return done(output);
     }
     if(method=="_Incref" || method=="_Decref" || method=="FacetIncref" || method=="FacetDecref"){
-        auto n=refs(object);if(method=="_Incref" || method=="FacetIncref"){put_refs(object,n+1);return done(0);}
+        if(!l.modern){
+            const bool retain=method=="_Incref" || method=="FacetIncref";
+            const bool last=msvcp_streambuf::adjust_legacy_reference({memory,bits},object,retain);
+            return done(!retain && last?object:0);
+        }
+        auto n=refs(object);
+        if(method=="_Incref" || method=="FacetIncref"){put_refs(object,n+1);return done(0);}
         if(n)put_refs(object,--n);return done(n?0:object);
     }
+    constexpr auto time_order_slot=msvcp_time_get_order::modern_order_slot;
+#include "msvcp_time_lifetime_host.inc"
     if(l.modern && !internal && (name.find("time_get@")!=name.npos || name.find("time_put@")!=name.npos)){
         const bool getter=name.find("time_get@")!=name.npos;
-        const auto table=getter?tables.time_get:name.find("time_put@G")!=name.npos?tables.time_put16:tables.time_put;
-        if(name.starts_with("??0") || name.starts_with("??_F")){
-            // (refs)、(const _Locinfo&, refs) 與受保護的 (const char* 名稱, refs)：名稱與日期順序採 C locale，facet 只保存 vtable 與參考數。
-            const bool closure=name.starts_with("??_F"),second=name.find("_Locinfo@")!=name.npos || name.ends_with("@PEBD_K@Z") || name.ends_with("@PBDI@Z");
-            memory.write(GuestAddress{object},std::vector<std::uint8_t>(4*l.p));put(object,table);put_refs(object,closure?0:a(second?1U:0U));
-            s.facet_locales.insert_or_assign(object,Msvcp100State::FacetLocale{});return done(closure?0:object);
-        }
-        if(name.starts_with("??1")){s.facet_locales.erase(object);put(object,m.facet_table14);return done(0);}
-        if(method=="_Init" || method=="_Tidy")return done(0); // 沒有從 _Locinfo 載入的名稱表，也沒有要釋放的資料。
         // 公開 get_*／date_order／get(規格) 轉給虛擬函式（衍生 facet 的覆寫也生效）。
         const unsigned slot=method=="date_order"?3U:method=="get_time"?4U:method=="get_date"?5U:method=="get_weekday"?6U:method=="get_monthname"?7U:method=="get_year"?8U:
             method=="get" && getter && name.ends_with("DD@Z")?9U:0U;
         if(slot){std::vector<std::uint64_t> args;const unsigned count=slot==3?0U:slot==9?(x86_?10U:8U):(x86_?8U:6U);for(unsigned i=0;i<count;++i)args.push_back(a(i));return virtual_call(object,slot,std::move(args));}
     }
-    if(l.modern && method=="_Getcat" && name.find("time_put@")!=name.npos){
-        // time_put 只保存 vtable 與參考數；格式化使用 C locale 的時間名稱（與 _Locinfo 預設相同），回傳 LC_TIME。
-        if(a(0) && !ptr(a(0))){
-            const auto facet=allocate_heap(memory,4*l.p);if(!facet){throw_msvc_exception(state,memory,service,MsvcExceptionKind::BadAlloc);return {};}
-            memory.write(GuestAddress{facet},std::vector<std::uint8_t>(4*l.p));put(facet,name.find("time_put@G")!=name.npos?tables.time_put16:tables.time_put);s.facet_locales.emplace(facet,Msvcp100State::FacetLocale{});put(a(0),facet);
-        }
-        return done(5);
-    }
-    if(l.modern && method=="_Getcat" && name.find("time_get@")!=name.npos){
-        // time_get 與 time_put 相同只保存 vtable 與參考數；名稱與日期順序採 C locale，回傳 LC_TIME。
-        if(a(0) && !ptr(a(0))){
-            const auto facet=allocate_heap(memory,4*l.p);if(!facet){throw_msvc_exception(state,memory,service,MsvcExceptionKind::BadAlloc);return {};}
-            memory.write(GuestAddress{facet},std::vector<std::uint8_t>(4*l.p));put(facet,tables.time_get);s.facet_locales.emplace(facet,Msvcp100State::FacetLocale{});put(a(0),facet);
-        }
-        return done(5);
-    }
+
     if(l.modern && (method.starts_with("TimeGet") || ((method=="get" || method=="_Getfmt" || method.starts_with("do_")) && name.find("time_get@")!=name.npos))){
         // x64：a(0) 回傳的 istreambuf_iterator、a(1)／a(2) first／last 的副本、a(3) ios_base、a(4) iostate、a(5) tm，之後為格式；
         // x86 的迭代器以值傳遞（各 2 個 DWORD），ios_base 起的引數往後移兩格。do_* 匯出即虛擬函式本身，直接執行同一實作。
         const std::string_view operation=method=="do_date_order"?"TimeGetDateOrder":method=="do_get_time"?"TimeGetTime":method=="do_get_date"?"TimeGetDate":
             method=="do_get_weekday"?"TimeGetWeekday":method=="do_get_monthname"?"TimeGetMonth":method=="do_get_year"?"TimeGetYear":method=="do_get"?"TimeGetDoGet":method;
-        if(operation=="TimeGetDateOrder")return done(2); // time_base::mdy（C locale 的 %x 為 %m/%d/%y）
+        if(operation=="TimeGetDateOrder")return done(memory.load(GuestAddress{object+time_order_slot*l.p},32));
         if(operation.starts_with("do_"))throw HostCallFault("未知 time_get 虛擬函式");
         const unsigned at=x86_?5U:3U;std::u16string format;
         if(operation=="get"){
@@ -1133,31 +2486,112 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
         }else format=operation=="TimeGetTime"?u"%H:%M:%S":operation=="TimeGetDate"?u"%m/%d/%y":operation=="TimeGetWeekday"?u"%a":operation=="TimeGetMonth"?u"%b":u"%Y";
         Operation op;op.service=service;op.object=object;op.modern=true;op.element=l.element;op.kind="time_get";
         op.output=a(0);op.buffer=x86_?a(1):ptr(a(1));op.limit=x86_?a(3):ptr(a(2));op.time_state=a(at+1);op.time_tm=a(at+2);op.numeric_text=std::move(format);
+        op.time_cache=x86_?a(2):ptr(a(1)+l.p);
+        op.time_last_ready=!op.limit || ((x86_?a(4):ptr(a(2)+l.p))&0xff);
+        if(op.time_cache&0xff)op.time_look=op.buffer?static_cast<int>((op.time_cache>>(8*l.element))&((1U<<(8*l.element))-1)):msvcp_time_get::end_of_input;
         memory.check(GuestAddress{op.output},2*l.p,Access::Write);memory.check(GuestAddress{op.time_state},4,Access::Write);memory.check(GuestAddress{op.time_tm},36,Access::Write);
         const auto token=s.next++;s.operations.emplace(token,std::move(op));return resume_msvcp100(state,memory,token,0);
     }
-    if(l.modern && (method=="TimePutDoPut" || ((method=="put" || method=="do_put") && name.find("time_put@")!=name.npos))){
-        // put(fmtfirst, fmtlast) 與 put／do_put(specifier, modifier)：在宿主依 strftime 規則格式化，再沿用 num_put 的逐字寫出
-        // （緩衝區滿時呼叫 overflow），回傳 ostreambuf_iterator。
-        const bool range=method=="put" && (name.find("PEBD3@Z")!=name.npos || name.find("PEB_W3@Z")!=name.npos || name.find("PEB_W4@Z")!=name.npos ||
-                                           name.find("PBD3@Z")!=name.npos || name.find("PB_W3@Z")!=name.npos || name.find("PB_W4@Z")!=name.npos ||
-                                           name.find("PEBG3@Z")!=name.npos || name.find("PBG3@Z")!=name.npos || name.find("PEBG4@Z")!=name.npos || name.find("PBG4@Z")!=name.npos);
-        const auto output=a(0);std::uint64_t buffer=0;bool failed=false;unsigned at=0;
-        if(x86_){failed=(a(1)&255U)!=0;buffer=a(2);at=3;}else{failed=(memory.load(GuestAddress{a(1)},8)&255U)!=0;buffer=ptr(a(1)+l.p);at=2;}
-        const auto ios=a(at),time=a(at+2);const auto mask=l.element==1?0xffU:0xffffU;
+    if((time_entry && time_entry->op==msvcp_time_lifetime::Op::Format) ||
+       (l.modern && (method=="TimePutDoPut" || (method=="put" && msvcp_time_lifetime::output(name))))){
+        const unsigned ver=time_entry?msvcp_detail::stream_version(service.family):l.version;
+        const unsigned kind=time_entry?time_entry->kind:l.element==1?0:2;
+        const bool range=method=="put" && !name.ends_with("DD@Z");
+        const auto output=a(0);
+        const unsigned prefix=ver==80?1:0, words=prefix+2;
+        const auto iter=[&](unsigned index){return x86_?a(1+index):ptr(a(1)+index*l.p);};
+        const auto buffer=iter(prefix+1),container=prefix?iter(0):0;
+        const bool failed=(iter(prefix)&255)!=0;
+        const unsigned at=x86_?1+words:2,field=at+(ver==60?1:2);
+        const auto ios=a(at),time=a(field);
         std::u16string format;
         if(range){
-            const auto first=a(at+3),last=a(at+4);if(last<first || (last-first)/l.element>65536)throw HostCallFault("time_put 格式範圍無效");
+            const auto first=a(field+1),last=a(field+2);if(last<first || (last-first)/l.element>65536)throw HostCallFault("time_put 格式範圍無效");
             for(auto cursor=first;cursor<last;cursor+=l.element)format.push_back(static_cast<char16_t>(memory.load(GuestAddress{cursor},l.character_bits())));
-        }else{format=u"%";if(const auto modifier=static_cast<char16_t>(a(at+4)&mask))format.push_back(modifier);format.push_back(static_cast<char16_t>(a(at+3)&mask));}
+        }else{
+            // 格式與修飾參數皆為 char；Win64 的引數槽高位元可保留先前的值。
+            format=u"%";
+            if(const auto modifier=static_cast<unsigned char>(a(field+2)))format.push_back(modifier);
+            format.push_back(static_cast<unsigned char>(a(field+1)));
+        }
         std::tm value{};const std::array fields{&value.tm_sec,&value.tm_min,&value.tm_hour,&value.tm_mday,&value.tm_mon,&value.tm_year,&value.tm_wday,&value.tm_yday,&value.tm_isdst};
-        for(std::size_t i=0;i<fields.size();++i)*fields[i]=static_cast<std::int32_t>(memory.load(GuestAddress{time+i*4},32));
-        const auto category=windows_crt_locale(u"C");if(!category)throw HostCallFault("缺少 C locale 時間資料");
-        const auto data=windows_crt_time_data(*category);crt_time::Formatter formatter(data,value,u"UTC",0,65536);auto converted=formatter.run(format);
-        Operation op;op.service=service;op.object=object;op.modern=true;op.element=l.element;op.kind="num_put";op.output=output;op.ios=ios;op.buffer=buffer;
-        op.numeric_failed=failed;op.phase=4;op.numeric_text=converted.error==crt_time::Error::None?std::move(converted.text):std::u16string{};
-        memory.check(GuestAddress{output},2*l.p,Access::Write);
-        const auto token=s.next++;s.operations.emplace(token,std::move(op));return resume_msvcp100(state,memory,token,0);
+        if(time)for(std::size_t i=0;i<fields.size();++i)*fields[i]=static_cast<std::int32_t>(memory.load(GuestAddress{time+i*4},32));
+        const auto runtime=crt_time::runtime(ver);
+        select_crt_locale_context(memory,runtime);
+        const auto category=current_crt_locale(state,memory).categories[5];
+        const auto snapshot=ptr(object+2*l.p);
+        const auto abi=crt_time::layout(runtime);
+        const bool raw=snapshot && abi.narrow_formatter();
+        const auto data=snapshot?crt_time::read(memory,snapshot,l.p,abi,raw):windows_crt_time_data(category);
+        refresh_crt_timezone(memory);
+        const auto zone_address=ptr(runtime_base_.value+crt_time::names_offset+(value.tm_isdst>0?l.p:0));
+        auto zone=zone_address?crt_time::decode(read_ansi(memory,zone_address,256),category.codepage):std::optional<std::u16string>{runtime_.timezone_name?u"":u"UTC"};
+        const auto offset=-crt_time::timezone(memory,runtime_base_).west_of_utc(value.tm_isdst>0);
+        crt_time::Formatter formatter(data,value,zone.value_or(u""),offset,output_limit);
+        auto converted=time?formatter.run(format):crt_time::Result{{},crt_time::Error::Invalid};
+        Operation op;op.service=service;op.object=object;op.modern=ver>=110;op.element=l.element;op.kind="num_put";
+        op.output=output;op.ios=ios;op.buffer=buffer;op.numeric_failed=failed;op.phase=4;op.stream_source=container;
+        memory.check(GuestAddress{output},words*l.p,Access::Write);
+        if(converted.error==crt_time::Error::Invalid){
+            memory.store(GuestAddress{runtime_.errno_cell},32,22);
+            op.skip=ver>=140; // CRT 無效參數處理常式返回後才設定 badbit。
+        }else if(converted.error==crt_time::Error::None){
+            if(kind && (ver>=120 || (ver==110 && kind==2)))op.numeric_text=std::move(converted.text);
+            else if(const auto bytes=windows_crt_encode(converted.text,raw?0U:category.codepage)){
+                // VC7～10 的 wchar_t 特化逐個多位元組字元轉換；模板版 unsigned short 依各代逐位元組擴充。
+                const bool multibyte=kind==2 && ver>=70 && ver<=100;
+                unsigned page=0;
+                if((multibyte || (kind==1 && ver==100)) && memory.load(GuestAddress{object+3*l.p},32))
+                    page=static_cast<unsigned>(memory.load(GuestAddress{object+3*l.p+4},32));
+                if(multibyte){
+                    std::span<const std::uint8_t> remaining=*bytes;
+                    while(!remaining.empty()){
+                        const auto c=windows_crt_decode(remaining,page);
+                        if(c.status!=CrtDecodedCharacter::Status::Complete || c.character>0xffff){
+                            if(c.status==CrtDecodedCharacter::Status::Invalid || c.character>0xffff)
+                                memory.store(GuestAddress{runtime_.errno_cell},32,42);
+                            break;
+                        }
+                        op.numeric_text.push_back(static_cast<char16_t>(c.character));remaining=remaining.subspan(c.bytes);
+                    }
+                }else for(const auto byte:*bytes){
+                    char16_t c=byte;
+                    if(kind==1 && byte>=128){
+                        if(ver==60)c=0xffff;
+                        else if(ver==110)c=static_cast<char16_t>(static_cast<signed char>(byte));
+                        else if(ver==100){
+                            const auto ch=windows_crt_decode(std::span{&byte,1},page);
+                            if(ch.status==CrtDecodedCharacter::Status::Invalid)memory.store(GuestAddress{runtime_.errno_cell},32,42);
+                            c=ch.status==CrtDecodedCharacter::Status::Complete?static_cast<char16_t>(ch.character):0;
+                        }
+                    }
+                    op.numeric_text.push_back(c);
+                }
+            }else memory.store(GuestAddress{runtime_.errno_cell},32,42);
+        }
+        const auto token=s.next++;s.operations.emplace(token,std::move(op));
+        if(converted.error==crt_time::Error::Invalid && current_invalid_parameter_handler()){
+            start_callbacks(state,memory,{{current_invalid_parameter_handler(),{0,0,0,0,0}}},Continuation::Msvcp100Operation,token);
+            return {};
+        }
+        return resume_msvcp100(state,memory,token,0);
+    }
+    const bool narrow10=service.family=="msvcp100.dll" && name.find("?$codecvt@DDH@")!=name.npos;
+    const bool base10=service.family=="msvcp100.dll" && name.find("codecvt_base@")!=name.npos;
+    const bool facet10=service.family=="msvcp100.dll" && name.find("facet@locale@std@@")!=name.npos;
+    if(narrow10 || base10 || facet10){
+        if(name.starts_with("??0") || name.starts_with("??_F")){
+            const bool closure=name.starts_with("??_F");
+            const auto count=closure?0:a(name.find("_Locinfo@")!=name.npos?1:0);
+            memory.check(GuestAddress{object},2*l.p,Access::Write);
+            put(object,narrow10?s.codecvt_char10:base10?s.codecvt_base10:s.old_facet_table);
+            put_refs(object,count);
+            return done(closure?0:object);
+        }
+        if(name.starts_with("??1")){s.facet_locales.erase(object);put(object,s.old_facet_table);return done(0);}
+        if(narrow10 && method=="_Init")return done(0);
+        if(base10 && method.starts_with("do_"))return done(1);
+        if(narrow10 && method=="do_length")return done(static_cast<std::uint32_t>(std::min(a(2)-a(1),a(3))));
     }
     if(method=="_Getcat"){
         if(a(0) && !ptr(a(0))){
@@ -1166,26 +2600,24 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
             const auto text=locale_name?ansi_to_utf16(read_ansi(memory,locale_name,4095)):std::u16string{u"C"};
             const auto category=text==u"*"?std::optional<CrtLocaleCategory>{current_crt_locale(state,memory).categories[2]}:windows_crt_locale(text);
             if(!category){throw_msvc_exception(state,memory,service,MsvcExceptionKind::RuntimeError);return {};}
-            const bool codecvt=name.find("codecvt@")!=name.npos;
-            const bool cvt16=codecvt && name.find("codecvt@_SD")!=name.npos,cvt32=codecvt && name.find("codecvt@_UD")!=name.npos,cvt_char=codecvt && name.find("codecvt@DD")!=name.npos;
-            const bool cvt_ushort=codecvt && name.find("codecvt@GD")!=name.npos,cvt_plain=cvt16 || cvt32 || cvt_char;
-            const auto size=l.modern?(codecvt?(cvt16 || cvt32?2*l.p+8:cvt_char?2*l.p:64U):96U):64U;const auto facet=allocate_heap(memory,size);
-            if(!facet){throw_msvc_exception(state,memory,service,MsvcExceptionKind::BadAlloc);return {};}Msvcp100State::FacetLocale metadata;metadata.category=*category;
+            memory.check(GuestAddress{a(0)},l.p,Access::Write);
+            if(name.find("codecvt@")==name.npos){
+                const auto kind=l.element==1?0U:name.find("ctype@G@")!=name.npos?1U:2U;
+                try{put(a(0),create_msvcp_ctype(state,memory,l.version,kind,*category,0));}
+                catch(const std::bad_alloc&){throw_msvc_exception(state,memory,service,MsvcExceptionKind::BadAlloc);return {};}
+                return done(2);
+            }
+            const bool cvt16=name.find("codecvt@_SD")!=name.npos,cvt32=name.find("codecvt@_UD")!=name.npos,cvt_char=name.find("codecvt@DD")!=name.npos;
+            const bool cvt_ushort=name.find("codecvt@GD")!=name.npos,cvt_plain=cvt16 || cvt32 || cvt_char;
+            const auto size=(l.modern || narrow10) && cvt_plain?(cvt_char?2*l.p:2*l.p+8):64U;
+            const auto facet=allocate_heap(memory,size);
+            if(!facet){throw_msvc_exception(state,memory,service,MsvcExceptionKind::BadAlloc);return {};}
+            Msvcp100State::FacetLocale metadata;metadata.category=*category;
             try{
-                memory.write(GuestAddress{facet},std::vector<std::uint8_t>(size));
-                put(facet,codecvt?(l.modern?(cvt16?tables.codecvt16:cvt32?tables.codecvt32:cvt_ushort?tables.codecvt_ushort:tables.codecvt):s.codecvt_table):(l.modern?(name.find("ctype@G@")!=name.npos?tables.ctype16:tables.ctype):s.ctype_table));
+                memory.fill(GuestAddress{facet},0,size);
+                put(facet,l.modern?(cvt16?tables.codecvt16:cvt32?tables.codecvt32:cvt_ushort?tables.codecvt_ushort:tables.codecvt):narrow10?s.codecvt_char10:s.codecvt_table);
                 if(l.modern && cvt_plain){if(!cvt_char)memory.store(GuestAddress{facet+2*l.p},32,0x10ffffU);}
-                else if(l.modern){
-                    const auto cvt=codecvt?facet+2*l.p:facet+(x86_?24U:48U);
-                    memory.store(GuestAddress{cvt},32,category->codepage);memory.store(GuestAddress{cvt+4},32,category->maximum_character_bytes);memory.store(GuestAddress{cvt+8},32,category->codepage==0);
-                    for(unsigned c=0;c<256;++c)if(category->lead[c]){const auto at=cvt+12+c/8;memory.store(GuestAddress{at},8,memory.load(GuestAddress{at},8)|(1U<<(c%8)));}
-                    if(!codecvt){
-                        const auto table=allocate_heap(memory,512);if(!table)throw std::bad_alloc{};metadata.resources.push_back(table);const auto& values=windows_crt_character_table(*category);
-                        for(unsigned c=0;c<256;++c)memory.store(GuestAddress{table+c*2},16,values.masks[c+1]);memory.store(GuestAddress{facet+2*l.p},32,category->codepage);
-                        put(facet+2*l.p+(x86_?4U:8U),table);memory.store(GuestAddress{facet+4*l.p},32,1);
-                        if(category->codepage){const auto bytes=utf16_bytes(category->name);const auto category_text=allocate_heap(memory,bytes.size());if(!category_text)throw std::bad_alloc{};metadata.resources.push_back(category_text);memory.write(GuestAddress{category_text},bytes);put(facet+(x86_?20U:40U),category_text);}
-                    }
-                }
+                else if(l.modern)memory.write(GuestAddress{facet+2*l.p},msvcp_locale_vectors::conversion(*category));
                 s.facet_locales.emplace(facet,metadata);put(a(0),facet);
             }catch(...){for(const auto resource:metadata.resources)(void)free_heap(memory,resource,state);s.facet_locales.erase(facet);(void)free_heap(memory,facet,state);throw;}
         }
@@ -1203,7 +2635,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
     }
     if(!l.modern && method=="is" && name.find("ctype@")!=name.npos)return done((character_mask(static_cast<char16_t>(a(1)))&a(0))!=0);
     if(method=="always_noconv")return virtual_call(object,l.facet_slot(1),{});
-    if(l.modern && (name.find("codecvt@")!=name.npos || name.find("codecvt_base@")!=name.npos)){
+    if((l.modern || narrow10 || base10) && (name.find("codecvt@")!=name.npos || name.find("codecvt_base@")!=name.npos)){
         if(method=="length")return virtual_call(object,l.facet_slot(7),{a(0),a(1),a(2),a(3)});
         if(method=="encoding")return virtual_call(object,l.facet_slot(3),{});
         if(method=="max_length")return virtual_call(object,l.facet_slot(2),{});
@@ -1224,7 +2656,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
     }
     // do_* 匯出就是虛擬函式本身：直接執行同一實作（不經虛擬表，避免衍生類別呼叫基底版本時遞迴）。
     std::string codecvt_method(method);
-    if(l.modern && method.starts_with("do_") && (name.find("codecvt@")!=name.npos || name.find("codecvt_base@")!=name.npos)){
+    if((l.modern || narrow10) && method.starts_with("do_") && (name.find("codecvt@")!=name.npos || name.find("codecvt_base@")!=name.npos)){
         const std::string family=name.find("codecvt@_SD")!=name.npos?"Codecvt16":name.find("codecvt@_UD")!=name.npos?"Codecvt32":name.find("codecvt_base@")!=name.npos?"CodecvtBase":"Codecvt";
         const auto suffix=method=="do_always_noconv"?"Noconv":method=="do_max_length"?"MaxLength":method=="do_encoding"?"Encoding":method=="do_in"?"In":method=="do_out"?"Out":method=="do_unshift"?"Unshift":method=="do_length"?"Length":"";
         if(!*suffix)throw HostCallFault("未知 codecvt 虛擬函式");
@@ -1234,7 +2666,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
         // codecvt_base：do_always_noconv 為 false，do_max_length 與 do_encoding 為 1。
         return done(codecvt_method=="CodecvtBaseNoconv"?0U:1U);
     }
-    if(l.modern && l.element==1 && codecvt_method.starts_with("Codecvt") && !codecvt_method.starts_with("Codecvt16") && !codecvt_method.starts_with("Codecvt32")){
+    if((l.modern || narrow10) && l.element==1 && codecvt_method.starts_with("Codecvt") && !codecvt_method.starts_with("Codecvt16") && !codecvt_method.starts_with("Codecvt32")){
         // codecvt<char, char, mbstate_t>：always_noconv；in／out／unshift 回 noconv（3）並把 next 設為起點，length 為 min(範圍, max)。
         if(codecvt_method=="CodecvtNoconv" || codecvt_method=="CodecvtMaxLength" || codecvt_method=="CodecvtEncoding")return done(1);
         if(codecvt_method=="CodecvtLength"){if(a(2)<a(1))throw HostCallFault("STL codecvt length 範圍無效");return done(static_cast<std::uint32_t>(std::min<std::uint64_t>({a(2)-a(1),a(3),INT32_MAX})));}
@@ -1430,31 +2862,30 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
     if(l.modern && (name.starts_with("??1facet@") || name.starts_with("??1?$codecvt@"))){s.facet_locales.erase(object);put(object,m.facet_table14);return done(0);}
     // ctype<char／wchar_t／unsigned short> 的建構、解構、_Init 與 _Tidy：只寫 MSVC 物件本身的欄位，不越過 sizeof(ctype)——
     // vptr、refs、_Ctypevec（2 個指標寬之後），寬字元版另有 _Cvtvec（x86 +24、x64 +48，44 位元組）。
-    if(l.modern && name.find("?$ctype@")!=name.npos && (name.starts_with("??0?$ctype@") || name.starts_with("??1?$ctype@") || method=="_Init" || method=="_Tidy")){
+    if(l.modern && name.find("?$ctype@")!=name.npos && (name.starts_with("??0?$ctype@") || name.starts_with("??_F?$ctype@") || name.starts_with("??1?$ctype@") || method=="_Init" || method=="_Tidy")){
         const auto vector=object+2*l.p,table_at=vector+(x86_?4U:8U),delfl_at=vector+2*l.p,cvt_at=object+(x86_?24U:48U);
         const bool narrow_type=l.element==1,ushort_type=name.find("ctype@G@")!=name.npos;
         if(method=="_Tidy"){tidy_msvcp_ctype(object);return done(0);}
         if(method=="_Init"){write_ctypevec(vector);if(!narrow_type)write_cvtvec(cvt_at);return done(0);}
         if(name.starts_with("??1")){
-            if(const auto locale=s.facet_locales.find(object);locale!=s.facet_locales.end()){for(const auto resource:locale->second.resources)(void)free_heap(memory,resource,state);s.facet_locales.erase(locale);}
-            else tidy_msvcp_ctype(object);
+            tidy_msvcp_ctype(object);
             put(object,m.facet_table14);return done(0);
         }
         // 建構：(_Locinfo, refs) 依該 _Locinfo 目前套用的 CRT locale 填入；char 的 (表, 是否刪除, refs) 與寬字元的 (refs) 以預設 _Locinfo（"C"）初始化。
-        const bool by_locinfo=name.find("_Locinfo@")!=name.npos,table_constructor=narrow_type && !by_locinfo;
+        const bool closure=name.starts_with("??_F"),by_locinfo=name.find("_Locinfo@")!=name.npos,table_constructor=narrow_type && !by_locinfo;
         const auto size=narrow_type?6*l.p:(x86_?24U:48U)+44U;memory.check(GuestAddress{object},size,Access::Write);memory.fill(GuestAddress{object},0,size);
-        put(object,ushort_type?tables.ctype16:tables.ctype);put_refs(object,a(by_locinfo?1:table_constructor?2:0));
+        put(object,builtin_constant_address(service.family,msvcp_ctype_lifetime::tables[narrow_type?1:ushort_type?2:3]).value);put_refs(object,closure?0:a(by_locinfo?1:table_constructor?2:0));
         if(by_locinfo){write_ctypevec(vector);if(!narrow_type)write_cvtvec(cvt_at);}
         else if(table_constructor){
             // MSVC 在 "C" 的 _Init 之後立即 _Tidy 再換表：最終碼頁 0、無名稱；未給表時用 classic 表且不擁有。
-            const auto table=a(0);put(table_at,table?table:m.ctype_masks14);memory.store(GuestAddress{delfl_at},32,table && (a(1)&255U)?UINT32_MAX:0U);
+            const auto table=closure?0:a(0);put(table_at,table?table:m.ctype_masks14);memory.store(GuestAddress{delfl_at},32,table && (a(1)&255U)?UINT32_MAX:0U);
         }else{
             const auto copy=allocate_heap(memory,512);if(!copy){throw_msvc_exception(state,memory,service,MsvcExceptionKind::BadAlloc);return {};}
             std::array<std::uint8_t,512> masks{};memory.read(GuestAddress{m.ctype_masks14},masks);memory.write(GuestAddress{copy},masks);
             put(table_at,copy);memory.store(GuestAddress{delfl_at},32,1);
             std::array<std::uint8_t,44> classic{};classic[4]=1;classic[8]=1;memory.write(GuestAddress{cvt_at},classic); // 碼頁 0、最大 1 位元組、C locale
         }
-        return done(object);
+        return done(closure?0:object);
     }
     // 區間多載的簽章含指標；x64 與 x86 裝飾名都只在此處出現 P。
     const bool ctype_range=name.find("@?$ctype@")!=name.npos && name.substr(name.rfind("@@")+2).find('P')!=name.npos;
@@ -1542,28 +2973,46 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
             for(std::uint64_t i=0;i<count;++i){const auto c=memory.load(GuestAddress{first+i*(widen?1:l.element)},widen?8:l.character_bits());memory.store(GuestAddress{target+i*(widen?l.element:1)},widen?l.character_bits():8,convert(static_cast<std::uint32_t>(c),static_cast<std::uint32_t>(a(2))));}}
         return done(last);
     }
-    if(const auto standard=s.standard_buffers.find(object);standard!=s.standard_buffers.end()){
+    if(const auto standard=s.standard_buffers.find(object);standard!=s.standard_buffers.end() && standard->second==0 &&
+       (method=="StreamUnderflow" || method=="StreamUflow" || method=="StreamPbackfail" || method=="StreamXsgetn")){
+        Operation op;op.service=service;op.modern=l.modern;op.element=l.element;op.kind="standard_input";
+        op.buffer=runtime_base_.value+0x800;
+        if(method=="StreamPbackfail"){
+            if((a(0)&l.int_mask())==l.eof())return done(l.eof());
+            op.output=a(0)&(l.element==1?255U:65535U);
+        }else if(method=="StreamXsgetn"){
+            op.limit=a(1);
+            if(!op.limit || op.limit>INT64_MAX)return done(0,true);
+            op.output=a(0);
+        }
+        const auto token=s.next++;s.operations.emplace(token,std::move(op));
+        return resume_msvcp100(state,memory,token,0);
+    }
+    if(const auto standard=s.standard_buffers.find(object);standard!=s.standard_buffers.end() &&
+       (method=="StreamOverflow" || method=="StreamXsputn" || method=="StreamSync")){
+        Operation op;op.service=service;op.modern=l.modern;op.element=l.element;op.kind="standard_output";
+        op.buffer=runtime_base_.value+0x800+128*standard->second;
         if(method=="StreamOverflow"){
             if((a(0)&l.int_mask())==l.eof())return done(0);
-            const std::array<std::uint8_t,1> bytes{static_cast<std::uint8_t>(a(0))};const auto written=write_standard_output(standard->second,bytes);
-            return done(written.error || written.bytes!=1?l.eof():bytes[0]);
+            op.output=a(0)&(l.element==1?255U:65535U);
+        }else if(method=="StreamXsputn"){
+            const auto count=a(1);
+            if(!count || count>INT64_MAX)return done(0,true);
+            op.output=a(0);op.limit=count;
         }
-        if(method=="StreamXsputn"){
-            const auto count=a(1);if(count>INT64_MAX)return done(0,true);std::uint64_t sent=0;std::array<std::uint8_t,16384> bytes{};
-            while(sent<count){const auto n=static_cast<std::size_t>(std::min<std::uint64_t>(count-sent,bytes.size()));memory.read(GuestAddress{a(0)+sent},std::span(bytes).first(n));
-                const auto written=write_standard_output(standard->second,std::span(bytes).first(n));sent+=written.bytes;if(written.error || !written.bytes)break;}return done(sent,true);
-        }
+        const auto token=s.next++;s.operations.emplace(token,std::move(op));
+        return resume_msvcp100(state,memory,token,0);
     }
     const auto class_owner=name.substr(name.find('@')+1);
     const bool buffer=class_owner.starts_with("?$basic_streambuf@") || name.starts_with("??0?$basic_streambuf@") || name.starts_with("??1?$basic_streambuf@") || method.starts_with("Stream");
-    // basic_streambuf(_Uninitialized)：只設定虛擬表，保留既有欄位。
-    if(buffer && name.starts_with("??0") && name.find("W4_Uninitialized@")!=name.npos){put(object,buffer_table);return done(object);}
-    if(buffer && name.starts_with("??0")){
-        memory.write(GuestAddress{object},std::vector<std::uint8_t>(l.buffer_size));put(object,buffer_table);put(object+l.buffer_locale(),new_locale());
-        for(unsigned side=0;side<2;++side){put(object+l.first_indirect(side),object+l.first(side));put(object+l.next_indirect(side),object+l.next(side));put(object+l.count_indirect(side),object+l.count(side));}
-        if(l.modern)return done(object);
-        const auto lock=allocate_heap(memory,x86_?24:40);put(object+l.p,lock);
-        start_callbacks(state,memory,{{resolve("kernel32.dll","InitializeCriticalSection").value,{lock}}},Continuation::Return,object);return {};
+    if(buffer){
+        if(method=="setbuf" || method=="StreamSetbuf")return done(object);
+        if(method=="sync" || method=="StreamSync")return done(0);
+        if(method=="seekoff" || method=="seekpos" || method=="StreamSeekoff" || method=="StreamSeekpos"){
+            const auto output=a(0);
+            write_invalid_position(memory,output);
+            return done(output);
+        }
     }
     if(buffer && (method=="_Lock" || method=="_Unlock" || method=="StreamLock" || method=="StreamUnlock")){
         if(l.modern)return done(0); // VC14 basic_streambuf 的基底契約；filebuf 以覆寫方法鎖定 FILE。
@@ -1571,108 +3020,34 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
     }
     if(method=="getloc"){
         const auto loc=ptr(object+(buffer?l.buffer_locale():l.locale));const auto imp=ptr(loc+l.locale_pointer());memory.check(GuestAddress{a(0)},l.locale_size(),Access::Write);
-        if(!l.modern){put(a(0),imp);put_refs(imp,refs(imp)+1);return done(a(0));}
+        if(!l.modern){put(a(0),imp);const auto n=refs(imp);if(n!=(x86_?UINT32_MAX:UINT64_MAX))put_refs(imp,n+1);return done(a(0));}
         Operation op;op.service=service;op.modern=true;op.element=l.element;op.kind="copy_locale";op.object=imp;op.output=a(0);
         const auto token=s.next++;s.operations.emplace(token,std::move(op));return resume_msvcp100(state,memory,token,0);
     }
     const bool ios=name.find("basic_ios@")!=name.npos;
     const bool input_stream=name.find("basic_istream@")!=name.npos;
     const bool output_stream=name.find("basic_ostream@")!=name.npos;
-    const bool io_stream=name.find("basic_iostream@")!=name.npos;
     // VC14 ios_base 狀態（goodbit 0、eofbit 1、failbit 2、badbit 4，例外遮罩緊接其後）與格式欄位的存取子。
-    const bool const_method=name.find("@QEB")!=name.npos || name.find("@QBE")!=name.npos || name.find("@IEB")!=name.npos || name.find("@IBE")!=name.npos;
     // 靜態成員（_Ios_base_dtor 等）沒有 this，不讀取物件狀態。
-    if(name.starts_with("??7ios_base@") || name.starts_with("??Bios_base@")){
-        const bool failed=(memory.load(GuestAddress{object+l.state},32)&6U)!=0;return done(name[2]=='7'?failed:!failed);
-    }
-    if(l.modern && (ios || class_owner.starts_with("ios_base@")) && method=="copyfmt"){
-        // basic_ios 先複製 tie 與 fill；其餘（含自我指定的略過）都是 ios_base::copyfmt 的語義。
-        const auto source=a(0);
-        if(ios){put(object+l.ios_size+l.p,ptr(source+l.ios_size+l.p));memory.store(GuestAddress{object+l.ios_size+2*l.p},l.character_bits(),memory.load(GuestAddress{source+l.ios_size+2*l.p},l.character_bits()));}
-        if(source==object)return done(object);
-        Operation op;op.service=service;op.modern=true;op.element=l.element;op.kind="ios_copyfmt";op.object=object;op.limit=source;
-        const auto token=s.next++;s.operations.emplace(token,std::move(op));return resume_msvcp100(state,memory,token,0);
-    }
-    if(l.modern && (ios || class_owner.starts_with("ios_base@")) && method=="imbue"){
-        memory.check(GuestAddress{a(0)},l.locale_size(),Access::Write);
-        Operation op;op.service=service;op.modern=true;op.element=l.element;op.kind="ios_imbue";op.object=object;op.output=a(0);op.count=a(1);op.limit=ptr(a(1)+l.locale_pointer());op.buffer=ios?ptr(object+l.ios_size):0;
-        if(!op.limit)throw HostCallFault("STL imbue 的 locale 為空");
-        const auto token=s.next++;s.operations.emplace(token,std::move(op));return resume_msvcp100(state,memory,token,0);
-    }
-    if(class_owner.starts_with("ios_base@") && !stat){
-        if(l.modern && (method=="iword" || method=="pword")){
-            const auto node=msvcp_ios_array(memory,l,object,static_cast<std::uint32_t>(a(0)),[&](std::uint64_t size){return allocate_heap(memory,size);});
-            if(!node){throw_msvc_exception(state,memory,service,MsvcExceptionKind::BadAlloc);return {};}
-            return done(node+l.p+(method=="iword"?4U:8U));
-        }
-        if(l.modern && method=="register_callback"){
-            // _Fnarray｛_Next, _Index, _Pfn｝：新節點在串列前端，事件依此順序送出。
-            const auto node=allocate_heap(memory,3*l.p);if(!node){throw_msvc_exception(state,memory,service,MsvcExceptionKind::BadAlloc);return {};}
-            const auto head=object+l.width+8+l.p;memory.fill(GuestAddress{node},0,3*l.p);put(node,ptr(head));memory.store(GuestAddress{node+l.p},32,a(1));put(node+2*l.p,a(0));put(head,node);return done(0);
-        }
-        const auto state_value=static_cast<std::uint32_t>(memory.load(GuestAddress{object+l.state},32));
-        if(method=="good")return done(state_value==0);
-        if(method=="eof")return done((state_value&1U)!=0);
-        if(method=="fail")return done((state_value&6U)!=0);
-        if(method=="bad")return done((state_value&4U)!=0);
-        if(method=="rdstate")return done(state_value);
-        const auto flags_value=static_cast<std::uint32_t>(memory.load(GuestAddress{object+l.flags},32));
-        if(method=="flags"){if(!const_method)memory.store(GuestAddress{object+l.flags},32,a(0));return done(flags_value);}
-        if(method=="setf"){
-            const bool masked=name.find("HHH@Z")!=name.npos || name.find("HHH@Z")!=name.npos;
-            const auto value=static_cast<std::uint32_t>(a(0));const auto mask=masked?static_cast<std::uint32_t>(a(1)):value;
-            memory.store(GuestAddress{object+l.flags},32,(flags_value&~mask)|(value&mask));return done(flags_value);
-        }
-        if(method=="unsetf"){memory.store(GuestAddress{object+l.flags},32,flags_value&~static_cast<std::uint32_t>(a(0)));return done(0);}
-        if(method=="width" || method=="precision"){
-            // VC9 x86 的 streamsize 為 int（4 位元組欄位、單一引數）；其餘為 64 位元。
-            const bool narrow=l.legacy && x86_;const auto at=object+(method=="width"?l.width:l.precision);const auto old=memory.load(GuestAddress{at},narrow?32:64);
-            if(!const_method)memory.store(GuestAddress{at},narrow?32:64,narrow?call(0):x86_?(call(0)|(call(1)<<32)):a(0));return done(old,!narrow);
-        }
-        if(method=="exceptions"){
-            const auto mask_at=object+l.state+4;if(const_method)return done(memory.load(GuestAddress{mask_at},32));
-            // 設定遮罩後與 ios_base::clear(rdstate()) 相同：目前狀態落在遮罩內就拋出 ios_base::failure。
-            const auto mask=static_cast<std::uint32_t>(a(0))&7U;memory.store(GuestAddress{mask_at},32,mask);
-            if(state_value&mask){throw_msvc_exception(state,memory,service,MsvcExceptionKind::IosFailure,0,1,s.error_categories[2]);return {};}
-            return done(0);
-        }
-    }
-    if(ios && const_method && method=="fill")return done(memory.load(GuestAddress{object+l.ios_size+2*l.p},l.character_bits()));
-    if(ios && const_method && method=="rdbuf")return done(ptr(object+l.ios_size));
-    if(ios && const_method && method=="tie")return done(ptr(object+l.ios_size+l.p));
-    if(ios && !const_method && method=="tie"){const auto at=object+l.ios_size+l.p;const auto old=ptr(at);put(at,a(0));return done(old);}
-    if(ios && !const_method && method=="rdbuf"){
-        // rdbuf(sb) 更換後等同 clear()：沒有 streambuf 時設定 badbit，並套用例外遮罩。
-        const auto old=ptr(object+l.ios_size);put(object+l.ios_size,a(0));const auto value=a(0)?0U:4U;memory.store(GuestAddress{object+l.state},32,value);
-        if(value&memory.load(GuestAddress{object+l.state+4},32)){throw_msvc_exception(state,memory,service,MsvcExceptionKind::IosFailure,0,1,s.error_categories[2]);return {};}
-        return done(old);
-    }
+
     if(buffer && !name.starts_with("??")){
-        // get／put 區以間接指標保存（filebuf 可指向 FILE 欄位）：起點、目前位置與剩餘數量。
-        const auto side_first=[&](bool put_side){return ptr(ptr(object+l.first_indirect(put_side)));};
-        const auto side_next=[&](bool put_side){return ptr(ptr(object+l.next_indirect(put_side)));};
-        const auto side_count=[&](bool put_side){return static_cast<std::int32_t>(memory.load(GuestAddress{ptr(object+l.count_indirect(put_side))},32));};
-        const auto side_end=[&](bool put_side){const auto next=side_next(put_side);return next?next+static_cast<std::uint64_t>(static_cast<std::int64_t>(side_count(put_side))*l.element):0;};
-        if(method=="eback")return done(side_first(false));
-        if(method=="gptr")return done(side_next(false));
-        if(method=="egptr")return done(side_end(false));
-        if(method=="pbase")return done(side_first(true));
-        if(method=="pptr")return done(side_next(true));
-        if(method=="epptr")return done(side_end(true));
-        if(method=="setp"){
-            const bool three=name.find("00@Z")!=name.npos;const auto first=a(0),next=three?a(1):a(0),last=three?a(2):a(1);
-            put(ptr(object+l.first_indirect(true)),first);put(ptr(object+l.next_indirect(true)),next);
-            memory.store(GuestAddress{ptr(object+l.count_indirect(true))},32,static_cast<std::uint32_t>(static_cast<std::int64_t>(last-next)/l.element));return done(0);
+        const msvcp_streambuf::HostMemory access{memory,bits};
+        const msvcp_streambuf::BufferedIO<msvcp_streambuf::HostMemory> io{{access,object,l.buffer_layout(),l.element}};
+        if(method=="in_avail"){
+            if(const auto n=io.cursor.available(false);n>0)return done(static_cast<unsigned>(n),l.stream_bits()==64);
+            const bool promote=!x86_ && l.version==60;
+            if(!promote && (!x86_ || l.stream_bits()==32))return virtual_call(object,5,{});
+            // VC6 Win64 的 showmanyc 回傳有號 int；VC10 起 Win32 的 streamsize 回傳使用 EDX:EAX。
+            GuestCallback cb{ptr(ptr(object)+l.slot(5)*l.p),{object}};
+            cb.x86_register_arguments=x86_?1:0;cb.wide_result=x86_;
+            return nested_continuation(state,memory,"msvcp virtual streamsize",[service,cb,promote](GuestState& cpu,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+                auto value=co_await service_callback::call_native(cb);
+                if(promote)value=static_cast<std::uint64_t>(static_cast<std::int64_t>(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(value))));
+                WindowsCall(cpu,m,service).return_to(cpu,value,true);co_return std::nullopt;
+            });
         }
-        const auto get_available=[&]{return side_next(false)?side_count(false):0;};
-        const auto character=[&](std::uint64_t at){return memory.load(GuestAddress{at},l.character_bits());};
-        if(method=="in_avail"){if(const auto count=get_available();count>0)return done(static_cast<std::uint64_t>(count),true);return x86_ && !l.legacy?virtual_call_wide(object,5,{}):virtual_call(object,5,{});}
-        if(method=="sgetc"){if(get_available()>0)return done(character(side_next(false)));return virtual_call(object,6,{});}
-        if(method=="sbumpc"){
-            if(get_available()>0){const auto at=side_next(false);put(ptr(object+l.next_indirect()),at+l.element);
-                const auto count_at=ptr(object+l.count_indirect());memory.store(GuestAddress{count_at},32,memory.load(GuestAddress{count_at},32)-1);return done(character(at));}
-            return virtual_call(object,7,{});
-        }
+        if(method=="sgetc")return io.cursor.available(false)>0?done(io.peek()):virtual_call(object,6,{});
+        if(method=="sbumpc")return io.cursor.available(false)>0?done(io.take()):virtual_call(object,7,{});
         if(method=="pubsync")return virtual_call(object,13,{});
         if(method=="swap"){
             // 與 MSVC 相同經 setg／setp 交換讀寫區（間接指標維持指向各自欄位），並交換 locale 指標。
@@ -1689,155 +3064,77 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
             }
             return done(0);
         }
-        // 基底預設虛擬函式：沒有後備來源，與 MSVC 相同回 eof／無效位置。
+        // 基底沒有後備來源。
         if(method=="pbackfail" || method=="underflow" || method=="overflow")return done(l.eof());
-        if(method=="seekoff" || method=="seekpos"){
-            const auto output=a(0);memory.check(GuestAddress{output},24,Access::Write);memory.write(GuestAddress{output},std::vector<std::uint8_t>(24));
-            memory.store(GuestAddress{output},64,UINT64_MAX);return done(output);
-        }
         // sungetc／sputbackc：讀取區有前一個字元（sputbackc 另須相符）時退回一格，否則交給 pbackfail（第 4 格）。
         if(method=="sungetc" || method=="sputbackc"){
-            const auto next=side_next(false),first=side_first(false);const auto wanted=static_cast<std::uint32_t>(a(0))&((1U<<(l.element*8))-1U);
-            if(next && next>first && (method=="sungetc" || character(next-l.element)==wanted)){
-                put(ptr(object+l.next_indirect()),next-l.element);const auto count_at=ptr(object+l.count_indirect());
-                memory.store(GuestAddress{count_at},32,memory.load(GuestAddress{count_at},32)+1);return done(character(next-l.element));
-            }
-            return virtual_call(object,4,{method=="sungetc"?l.eof():wanted});
+            const bool match=method=="sputbackc";
+            const auto wanted=match?static_cast<unsigned>(a(0))&((1U<<l.character_bits())-1U):l.eof();
+            unsigned result;
+            return io.putback(match,wanted,result)?done(result):virtual_call(object,4,{wanted});
         }
         // stossc：丟棄一個字元；讀取區用完時呼叫 uflow（第 7 格），結果不回傳。
         if(method=="stossc"){
-            if(get_available()>0){const auto at=side_next(false);put(ptr(object+l.next_indirect()),at+l.element);const auto count_at=ptr(object+l.count_indirect());
-                memory.store(GuestAddress{count_at},32,memory.load(GuestAddress{count_at},32)-1);return done(0);}
+            if(io.cursor.available(false)>0){io.cursor.advance(false,1,false);return done(0);}
             GuestCallback callback{ptr(ptr(object)+l.slot(7)*l.p),{object}};callback.x86_register_arguments=x86_?1:0;start_callbacks(state,memory,{std::move(callback)},Continuation::Return,0);return {};
         }
         // pubseekoff／pubseekpos／pubsetbuf 轉給虛擬 seekoff（10）、seekpos（11）、setbuf（12）：x86 VC10／VC14 的 64 位元 streamoff／streamsize 拆成兩個 DWORD，
         // fpos 以 6 個 DWORD 傳值（x64 以指標）；VC9 x86 的 streamoff／streamsize 為 32 位元。
         const bool split_wide=x86_ && !l.legacy;
         const auto push=[&](std::vector<std::uint64_t>& out,std::uint64_t value,bool wide){out.push_back(x86_?value&UINT32_MAX:value);if(wide)out.push_back(value>>32);};
-        if(method=="pubseekoff"){std::vector<std::uint64_t> args{a(0)};push(args,a(1),split_wide);args.push_back(a(2));args.push_back(a(3));return virtual_call(object,10,std::move(args));}
-        if(method=="pubseekpos"){std::vector<std::uint64_t> args{a(0)};if(x86_)for(unsigned i=1;i<=6;++i)args.push_back(a(i));else args.push_back(a(1));args.push_back(a(x86_?7:2));return virtual_call(object,11,std::move(args));}
+        const auto seek_flag=[&](unsigned i){
+            const auto v=a(i);
+            return name.ends_with("F@Z")?static_cast<std::uint32_t>(std::bit_cast<std::int16_t>(static_cast<std::uint16_t>(v))):static_cast<std::uint32_t>(v);
+        };
+        if(method=="pubseekoff"){
+            std::vector<std::uint64_t> args{a(0)};push(args,a(1),split_wide);
+            args.push_back(seek_flag(2));args.push_back(seek_flag(3));return virtual_call(object,10,std::move(args));
+        }
+        if(method=="pubseekpos"){
+            std::vector<std::uint64_t> args{a(0)};
+            if(x86_)for(unsigned i=1;i<=sizeof(msvcp_streambuf::Position)/4;++i)args.push_back(a(i));
+            else{
+                // Win64 的 32-byte home area 屬於當前成員。虛擬呼叫另有框架，可在此保存獨立的 fpos 傳值副本。
+                const auto local=state.reg(Gpr::Rsp)+8;
+                memory.move(GuestAddress{local},GuestAddress{a(1)},sizeof(msvcp_streambuf::Position));args.push_back(local);
+            }
+            args.push_back(seek_flag(x86_?7:2));return virtual_call(object,11,std::move(args));
+        }
         if(method=="pubsetbuf"){std::vector<std::uint64_t> args{a(0)};push(args,a(1),split_wide);return virtual_call(object,12,std::move(args));}
-        // VC9 _Sgetn_s 轉給 _Xsgetn_s（VC9 虛擬表第 7 格，VC10 沒有對應格位）。
-        if(method=="_Sgetn_s"){GuestCallback callback{ptr(ptr(object)+7*l.p),{object,a(0),a(1),a(2)}};callback.x86_register_arguments=x86_?1:0;start_callbacks(state,memory,{std::move(callback)},Continuation::ReturnCallback);return {};}
-        if(method=="pubimbue"){
-            // 先呼叫虛擬 imbue（第 14 格），再把 _Plocale 換成新 locale：舊 _Locimp 的參考轉給回傳值，新的加一（與 MSVC 的 locale 指定相同）。
-            const auto output=a(0),source=a(1);memory.check(GuestAddress{output},l.locale_size(),Access::Write);
-            const auto entry=ptr(ptr(object)+l.slot(14)*l.p);const auto self=object;const auto layout=l;
-            return nested_continuation(state,memory,"pubimbue",[this,service,entry,self,output,source,layout,bits](GuestState& s2,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
-                GuestCallback callback{entry,{self,source}};callback.x86_register_arguments=x86_?1:0;(void)co_await service_callback::call_native(std::move(callback));
-                const auto load=[&](std::uint64_t at){return m.load(GuestAddress{at},bits);};
-                const auto holder=load(self+layout.buffer_locale()),previous=load(holder+layout.locale_pointer()),fresh=load(source+layout.locale_pointer());
-                m.store(GuestAddress{fresh+layout.p},layout.reference_bits(),m.load(GuestAddress{fresh+layout.p},layout.reference_bits())+1);m.store(GuestAddress{holder+layout.locale_pointer()},bits,fresh);
-                m.fill(GuestAddress{output},0,layout.locale_size());m.store(GuestAddress{output+layout.locale_pointer()},bits,previous);
-                const WindowsCall result(s2,m,service);result.return_to(s2,output);co_return std::nullopt;
-            });
+        // VC8／9 基底 xsgetn 與 _Sgetn_s 都派送 _Xsgetn_s；無容量參數的多載傳入 size_t(-1)。
+        if((l.version==80 || l.version==90) && (method=="_Sgetn_s" || method=="xsgetn" || method=="StreamXsgetn")){
+            const bool bounded=method=="_Sgetn_s";
+            GuestCallback cb{ptr(ptr(object)+7*l.p),{object,a(0),bounded?a(1):x86_?UINT32_MAX:UINT64_MAX,a(bounded?2:1)}};
+            cb.x86_register_arguments=x86_?1:0;start_callbacks(state,memory,{std::move(cb)},Continuation::ReturnCallback);return {};
         }
-    }
-    if(input_stream && const_method && method=="gcount")return done(memory.load(GuestAddress{object+l.count_offset()},l.stream_bits()),!l.legacy);
-    if(method=="swap" && (io_stream || input_stream || output_stream || ios || class_owner.starts_with("ios_base@"))){
-        // 交換 ios_base（狀態、例外遮罩、格式、精度、寬度、iword／pword、回呼、locale）；basic_ios 以上另交換 tie 與 fill（rdbuf 不交換），
-        // istream／iostream 再交換 gcount。串流經 vbptr 取得虛擬基底 basic_ios；basic_ios／ios_base 直接作用於物件本身。
-        const auto other=a(0);
-        if(other!=object){
-            const bool streams=io_stream || input_stream || output_stream;
-            const auto base=[&](std::uint64_t stream){return streams?stream+static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(memory.load(GuestAddress{ptr(stream)+4},32)))):stream;};
-            const auto left=base(object),right=base(other);
-            const auto exchange=[&](std::uint64_t first,std::uint64_t second,std::uint8_t field_bits){const auto value=memory.load(GuestAddress{first},field_bits);memory.store(GuestAddress{first},field_bits,memory.load(GuestAddress{second},field_bits));memory.store(GuestAddress{second},field_bits,value);};
-            for(const auto& [offset,field_bits]:std::array<std::pair<unsigned,std::uint8_t>,7>{{{l.state,64},{l.flags,32},{l.precision,64},{l.width,64},{l.width+8,bits},{l.width+8+l.p,bits},{l.locale,bits}}})
-                exchange(left+offset,right+offset,field_bits);
-            if(!class_owner.starts_with("ios_base@")){exchange(left+l.ios_size+l.p,right+l.ios_size+l.p,bits);exchange(left+l.ios_size+2*l.p,right+l.ios_size+2*l.p,l.character_bits());}
-            if(io_stream || input_stream)exchange(object+l.count_offset(),other+l.count_offset(),l.stream_bits());
-        }
-        return done(0);
-    }
-    if(ios && method=="narrow"){
-        // 與 widen 相同交給 locale 的 ctype（衍生 facet 的覆寫一併生效）；沒有 facet 時採 C locale：寬字元超出 0～255 回預設字元。
-        const auto c=a(0)&(l.element==1?255U:65535U),fallback=a(1)&255U;
-        if(l.modern){const auto locale=ptr(object+l.locale),imp=locale?ptr(locale+l.locale_pointer()):0;const auto id=l.element==1?1U:6U;
-            if(imp && ptr(imp+3*l.p)>id){const auto facet=ptr(ptr(imp+2*l.p)+id*l.p);if(facet)return virtual_call(facet,l.element==1?10U:14U,{c,fallback});}}
-        return done(l.element==1 || c<256?c&255U:fallback);
+
     }
     if(input_stream && method=="isfx")return done(0); // MSVC 的 isfx 沒有收尾工作。
-    if(name.starts_with("?sync_with_stdio@ios_base@")){const bool previous=s.sync_with_stdio;s.sync_with_stdio=(a(0)&255U)!=0;return done(previous);}
     if(class_owner.starts_with("Init@ios_base@") && name.starts_with("??4"))return done(object);
-    if(class_owner.starts_with("ios_base@") && method=="_Findarr"){
-        // 與 iword／pword 共用節點搜尋與配置；配置失敗拋 bad_alloc。
-        const auto node=msvcp_ios_array(memory,l,object,static_cast<std::uint32_t>(a(0)),[&](std::uint64_t size){return allocate_heap(memory,size);});
-        if(!node){throw_msvc_exception(state,memory,service,MsvcExceptionKind::BadAlloc);return {};}
-        return done(node);
-    }
-    if(ios && method=="fill"){const auto at=object+l.ios_size+2*l.p;const auto old=memory.load(GuestAddress{at},l.character_bits());memory.store(GuestAddress{at},l.character_bits(),a(0));return done(old);}
-    if(ios && method=="widen"){
-        if(l.modern){const auto locale=ptr(object+l.locale),imp=locale?ptr(locale+l.locale_pointer()):0;const auto id=l.element==1?1U:6U;
-            if(imp && ptr(imp+3*l.p)>id){const auto facet=ptr(ptr(imp+2*l.p)+id*l.p);if(facet)return virtual_call(facet,l.element==1?8U:12U,{a(0)&255U});}}
-        return done(a(0)&(l.element==1?255U:65535U));
-    }
-    // basic_ios::init 與 basic_ios／串流建構共用：預設格式、fill、locale 參考與 streambuf；沒有 streambuf 時 badbit。
-    const auto init_ios=[&](std::uint64_t base,std::uint64_t stream_buffer,bool standard){
-        memory.store(GuestAddress{base+l.flags},32,0x201);memory.store(GuestAddress{base+l.precision},64,6);
-        put(base+l.locale,new_locale());put(base+l.ios_size,stream_buffer);memory.store(GuestAddress{base+l.ios_size+2*l.p},l.character_bits(),' ');
-        if(standard)put(base+l.p,1);
-        if(!stream_buffer)memory.store(GuestAddress{base+l.state},32,4);
-    };
-    if(ios && method=="init"){memory.fill(GuestAddress{object+l.p},0,l.ios_size+2*l.p);init_ios(object,a(0),static_cast<std::uint8_t>(a(1))!=0);return done(0);}
-    if(ios && name.starts_with("??0")){
-        if(l.modern)memory.write(GuestAddress{object},std::vector<std::uint8_t>(l.ios_size+3*l.p));put(object,ios_table);s.ios_objects[object]={object,(l.ios_size+3*l.p+7U)&~7U};
-        if(!name.ends_with("@XZ"))init_ios(object,a(0),name.ends_with("_N@Z") && static_cast<std::uint8_t>(a(1))!=0);
-        return done(object);
-    }
-    if((input_stream || io_stream || output_stream) && name.starts_with("??0")){
-        const auto iostream_vb=l.modern?m.iostream_vb14:s.iostream_vb,istream_vb=l.modern?m.istream_vb14:s.istream_vb,ostream_vb=l.modern?m.ostream_vb14:s.ostream_vb;
-        if(static_cast<std::uint32_t>(a(io_stream?1:2))){put(object,io_stream?iostream_vb:output_stream?ostream_vb:istream_vb);if(io_stream)put(object+16,iostream_vb+8);}
-        const auto vb=ptr(object);const auto base=object+static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(memory.load(GuestAddress{vb+4},32))));
-        s.ios_objects[base]={object,base-object+((l.ios_size+3*l.p+7U)&~7U)};
-        memory.write(GuestAddress{base},std::vector<std::uint8_t>(l.ios_size+3*l.p));put(base,l.modern?(io_stream?tables.iostream:output_stream?tables.ostream:tables.istream):ios_table);
-        if(l.modern){const auto expected=io_stream?l.iostream_base():output_stream?l.ostream_base():l.istream_base();memory.store(GuestAddress{base-4},32,static_cast<std::uint32_t>(base-object-expected));}
-        init_ios(base,a(0),!io_stream && static_cast<std::uint8_t>(a(1))!=0);
-        if(!output_stream)memory.store(GuestAddress{object+l.count_offset()},l.stream_bits(),0);return done(object);
-    }
-    if(method=="clear" || method=="setstate"){
-        auto value=static_cast<std::uint32_t>(a(0));if(method=="setstate")value|=static_cast<std::uint32_t>(memory.load(GuestAddress{object+l.state},32));
-        if(!ptr(object+l.ios_size))value|=4;memory.store(GuestAddress{object+l.state},32,value);
-        if(value&memory.load(GuestAddress{object+l.state+4},32)){
-            if(l.modern && static_cast<std::uint8_t>(a(1))){const auto active=std::find_if(exceptions_.stack.rbegin(),exceptions_.stack.rend(),[](const auto& item){return item.msvc.catching;});if(active==exceptions_.stack.rend())return 3;
-                const auto record=msvc_detail::exception_record(memory,active->record,x86_);auto caller=state;call.return_to(caller,0);begin_exception(caller,memory,record.code,record.flags,record.parameters);state=caller;return {};}
-            throw_msvc_exception(state,memory,service,MsvcExceptionKind::IosFailure,0,1,s.error_categories[2]);return {};
-        }return done(0);
-    }
     const auto destroy_ios_object=[&](std::uint64_t self)->std::optional<std::uint32_t>{
-        if(l.modern)put(self,m.ios_base_table14);
-        if(l.modern?memory.load(GuestAddress{self+l.p},32):ptr(self+l.p))return done(0);
         Operation op;op.service=service;op.modern=l.modern;op.element=l.element;op.kind="destroy_ios";op.object=self;op.objects.push_back(self);
         const auto token=s.next++;s.operations.emplace(token,std::move(op));return resume_msvcp100(state,memory,token,0);
     };
-    if((input_stream || io_stream || output_stream) && name.starts_with("??_D")){
-        // 虛基底解構：this 為完整物件（vbptr 所在）。先做 ??1 的 vptr／vtordisp 收尾，再解構 virtual base 的 basic_ios。
-        const auto offset=static_cast<std::int32_t>(memory.load(GuestAddress{ptr(object)+4},32));const auto base=object+static_cast<std::uint64_t>(static_cast<std::int64_t>(offset));
-        if(l.modern){const auto expected=io_stream?l.iostream_base():output_stream?l.ostream_base():l.istream_base();
-            put(base,io_stream?tables.iostream:output_stream?tables.ostream:tables.istream);memory.store(GuestAddress{base-4},32,static_cast<std::uint32_t>(static_cast<std::int64_t>(offset)-expected));}
-        return destroy_ios_object(base);
-    }
-    if((input_stream || io_stream || output_stream) && name.starts_with("??1")){
-        if(l.modern){const auto expected=io_stream?l.iostream_base():output_stream?l.ostream_base():l.istream_base();const auto root=object-expected;
-            const auto offset=static_cast<std::int32_t>(memory.load(GuestAddress{ptr(root)+4},32));const auto base=root+static_cast<std::uint64_t>(static_cast<std::int64_t>(offset));
-            put(base,io_stream?tables.iostream:output_stream?tables.ostream:tables.istream);memory.store(GuestAddress{base-4},32,static_cast<std::uint32_t>(static_cast<std::int64_t>(offset)-expected));
-        }return done(0); // 原生解構器會更新 vptr／vtordisp；virtual base 的解構另行執行。
-    }
-    if((ios && name.starts_with("??1")) || method=="_Ios_base_dtor")return destroy_ios_object(stat?a(0):object);
+    if(ios && name.starts_with("??1"))return destroy_ios_object(object);
     if(method=="IosDelete"){
-        const auto found=s.ios_objects.find(object);if(found==s.ios_objects.end())throw HostCallFault("VC10 ios 物件生命週期無效");
-        const auto [owner,size]=found->second;const auto offset=object-owner;
+        const auto recorded=s.ios_objects.find(object);
+        std::uint64_t owner,size;
+        if(recorded!=s.ios_objects.end()){owner=recorded->second.first;size=recorded->second.second;}
+        else if(const auto t=s.stream_sizes10.find(ptr(object));!l.modern && t!=s.stream_sizes10.end()){
+            owner=object-t->second.first;size=t->second.second;
+        }else throw HostCallFault("STL ios 物件生命週期無效");
+        const auto offset=object-owner;
         Operation op;op.service=service;op.modern=l.modern;op.element=l.element;op.kind="destroy_ios";op.object=owner;op.output=a(0);op.final_result=owner;
         if(a(0)&2U){const auto count=ptr(owner-l.p);if(count>1048576)throw HostCallFault("STL ios 陣列長度無效");for(auto i=count;i>0;--i)op.objects.push_back(owner+(i-1)*size+offset);}
         else op.objects.push_back(object);
         const auto token=s.next++;s.operations.emplace(token,std::move(op));return resume_msvcp100(state,memory,token,0);
     }
     if(method=="StreamOverflow" || method=="StreamPbackfail" || method=="StreamUnderflow")return done(l.eof());
-    if(method=="StreamShowmany" || method=="StreamSync" || method=="StreamImbue" || (buffer && method=="imbue"))return done(0,true);
-    if(method=="StreamSetbuf")return done(object);
-    if(method=="StreamSeekpos" || method=="StreamSeekoff"){
-        memory.write(GuestAddress{a(0)},std::vector<std::uint8_t>(24));memory.store(GuestAddress{a(0)},64,UINT64_MAX);return done(a(0));
-    }
+    if(method=="StreamShowmany" || (buffer && method=="showmanyc"))return done(0,l.stream_bits()==64);
+    if(method=="StreamImbue" || (buffer && method=="imbue"))return done(0);
+    const auto transfer_count=[&](unsigned index){
+        const auto n=a(index);return n<=(l.stream_bits()==32?static_cast<std::uint64_t>(INT32_MAX):INT64_MAX)?n:std::uint64_t{0};
+    };
     Operation op;op.service=service;op.object=object;op.buffer=object;op.kind=std::string(method);op.modern=l.modern;op.element=l.element;
     if(buffer && (name.starts_with("??1") || method=="StreamDelete")){
         put(object,buffer_table);
@@ -1849,9 +3146,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
     else if(method=="sputn" || method=="sgetn"){op.output=a(0);op.limit=a(1);}
     else if(method=="_Xsgetn_s" || method=="StreamXsgetnSafe"){
         // VC9 基底 _Xsgetn_s {緩衝區, 緩衝區大小, 數量}：讀取 min(大小, 數量) 個字元，其餘與 xsgetn 相同。
-        op.kind="read";op.output=a(0);op.limit=std::min(a(1),a(2));if(op.limit>INT64_MAX)op.limit=0;
+        op.kind="read";op.output=a(0);op.limit=std::min(a(1),transfer_count(2));
     }else if(method=="xsgetn" || method=="xsputn" || method=="StreamXsgetn" || method=="StreamXsputn"){
-        op.kind=method=="xsputn" || method=="StreamXsputn"?"write":"read";op.output=a(0);op.limit=a(1);if(op.limit>INT64_MAX)op.limit=0;
+        op.kind=method=="xsputn" || method=="StreamXsputn"?"write":"read";op.output=a(0);op.limit=transfer_count(1);
     }else if(input_stream || output_stream){
         op.ios=object+static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(memory.load(GuestAddress{ptr(object)+4},32))));op.buffer=ptr(op.ios+l.ios_size);
         if((name.starts_with("??6") || name.starts_with("??5")) && name.find("P6A")!=name.npos){
@@ -1862,7 +3159,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
             if(method=="_Osfx" || method=="osfx" || method=="flush")op.kind=method=="flush"?"ostream_flush":"ostream_suffix";
             // opfx：輸出 sentry 的前置（good 時 flush tie），回傳 good()。
             else if(method=="opfx")op.kind="prefix_output";
-            else if(method=="write"){op.kind="ostream_write";op.output=a(0);op.limit=a(1);}
             else if(method=="put"){op.kind="ostream_put";op.output=a(0)&((1U<<(l.element*8))-1U);op.limit=1;}
             else if(name.starts_with("??6") && name.find("V?$basic_streambuf@")!=name.npos){op.kind="ostream_buffer";op.limit=a(0);}
             else if(name.starts_with("??6")){
@@ -1886,73 +3182,33 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
                 }
                 op.kind="ostream_number";op.count=a(0);
                 if(!x86_ && (name.ends_with("@M@Z") || name.ends_with("@N@Z") || name.ends_with("@O@Z"))){op.count=0;for(unsigned i=0;i<(name.ends_with("@M@Z")?4U:8U);++i)op.count|=std::uint64_t{state.xmm[1][i]}<<(i*8);}
-            }else if(method=="seekp" && name.find("fpos")==name.npos){
-                // seekp(off, way)：與 seekg 相同交給 pubseekoff，模式為 ios_base::out。
-                op.kind="seekp_offset";op.output=a(0);op.limit=static_cast<std::uint32_t>(a(1));op.scratch=allocate_heap(memory,24);if(!op.scratch)throw std::bad_alloc{};
-            }else if(method=="seekp" || method=="tellp"){
-                op.kind=std::string(method);op.output=method=="tellp"?a(0):0;op.scratch=allocate_heap(memory,48);if(!op.scratch)throw std::bad_alloc{};
-                if(method=="seekp"){std::array<std::uint8_t,24> position{};memory.read(GuestAddress{x86_?state.reg(Gpr::Rsp)+4:a(0)},position);memory.write(GuestAddress{op.scratch+24},position);}
             }else throw HostCallFault("未知 STL ostream 操作");
-        }else if(method=="read"){
-            op.kind="istream_read";op.output=a(0);op.limit=l.stream_bits()==32?static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(a(1)))):a(1);memory.store(GuestAddress{object+l.count_offset()},l.stream_bits(),0);
-        }else if(method=="tellg"){
-            op.kind="tellg";op.output=a(0);op.scratch=allocate_heap(memory,24);if(!op.scratch)throw std::bad_alloc{};
-        }else if(method=="seekg" && (name.find("@_JH@Z")!=name.npos || (l.legacy && name.find("@JH@Z")!=name.npos))){
-            op.kind="seekg_offset";op.output=a(0);op.limit=static_cast<std::uint32_t>(a(1));op.scratch=allocate_heap(memory,24);if(!op.scratch)throw std::bad_alloc{};
         }else if(method=="_Ipfx" || method=="ipfx"){op.kind="prefix";op.skip=!a(0);}
-        else if(method=="unget"){
-            // unget：與 putback 相同（先清 eofbit、gcount 0、noskip sentry），退回任何前一字元，不能退回時交給 pbackfail(eof)。
-            op.kind="putback";op.output=UINT64_MAX;memory.store(GuestAddress{object+l.count_offset()},l.stream_bits(),0);
-            const auto at=op.ios+l.state;memory.store(GuestAddress{at},32,memory.load(GuestAddress{at},32)&~1U);}
-        else if(method=="sync")op.kind="istream_sync";
-        else if(method=="readsome"){
-            op.kind="readsome";op.output=a(0);op.limit=l.stream_bits()==32?static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(a(1)))):a(1);
-            memory.store(GuestAddress{object+l.count_offset()},l.stream_bits(),0);
-        }else if(method=="get" && (name.find("V12@PEA")!=name.npos || name.find("V12@PA")!=name.npos)){
-            // get(char*, n[, delim])：與 getline 共用讀取迴圈，但分隔字元留在串流中、緩衝區滿不設 failbit。
-            op.kind="getline";op.keep_delimiter=true;op.output=a(0);op.limit=l.stream_bits()==32?static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(a(1)))):a(1);if(op.limit>INT64_MAX)op.limit=0;
-            const bool two=name.ends_with("_J@Z") || (l.legacy && x86_ && name.ends_with("H@Z"));if(!two)op.delimiter=a(2)&((1U<<(l.element*8))-1U);memory.store(GuestAddress{object+l.count_offset()},l.stream_bits(),0);}
-        else if((method=="get" || name.starts_with("??5")) && name.find("basic_streambuf@")!=name.npos){
-            // get(streambuf&[, delim])（noskip，分隔字元不取出、計入 gcount）與 operator>>(streambuf*)（略過空白、複製到結尾）：
-            // 逐字元由 rdbuf 取出寫入目標 streambuf，目標寫入失敗時停止且不取出該字元；一個字元都沒複製設 failbit。
-            op.kind="istream_buffer";op.limit=a(0);op.skip=name.starts_with("??5");
-            if(!op.skip){op.keep_delimiter=true;if(!name.ends_with("@@Z"))op.delimiter=a(1)&((1U<<(l.element*8))-1U);memory.store(GuestAddress{object+l.count_offset()},l.stream_bits(),0);}
-            else op.delimiter=UINT64_MAX;
+        else if(name.starts_with("??5") && name.find("basic_streambuf@")!=name.npos){
+            op.kind="istream_buffer";op.limit=a(0);op.skip=true;op.delimiter=UINT64_MAX;
         }
-        else if(method=="get" && (name.ends_with("XZ") || name.ends_with("@AEAD@Z") || name.ends_with("@AAD@Z") || name.ends_with("@AEA_W@Z") || name.ends_with("@AA_W@Z") || name.ends_with("@AEAG@Z") || name.ends_with("@AAG@Z"))){
-            // get() 回 int_type；get(char&) 成功時寫入字元並回 *this。皆以 noskip sentry 讀一個字元並設定 gcount。
-            op.kind="istream_get";op.output=name.ends_with("XZ")?0:a(0);memory.store(GuestAddress{object+l.count_offset()},l.stream_bits(),0);}
-        else if(method=="putback"){op.kind="putback";op.output=a(0)&((1U<<(l.element*8))-1U);memory.store(GuestAddress{object+l.count_offset()},l.stream_bits(),0);
-            // C++11 起 putback 先清除 eofbit，再建立 noskip sentry。
-            const auto at=op.ios+l.state;memory.store(GuestAddress{at},32,memory.load(GuestAddress{at},32)&~1U);}
         else if(name.starts_with("??5")){op.kind="number";op.output=a(0);op.skip=true;}
-        else if(method=="peek" || method=="ignore"){
-            memory.store(GuestAddress{object+l.count_offset()},l.stream_bits(),0);
-            if(method=="ignore"){op.limit=a(0);if(op.limit>INT64_MAX)op.limit=0;op.output=a(1)&l.int_mask();}
-        }
-        else if(method=="getline"){op.output=a(0);op.limit=l.stream_bits()==32?static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(a(1)))):a(1);if(op.limit>INT64_MAX)op.limit=0;
-            // 兩參數版沒有分隔字元：VC10／VC14 以 streamsize（_J）結尾，VC9 x86 的 streamsize 為 int（H）。
-            const bool two=name.ends_with("_J@Z") || (l.legacy && x86_ && name.ends_with("H@Z"));if(!two)op.delimiter=a(2)&((1U<<(l.element*8))-1U);memory.store(GuestAddress{object+l.count_offset()},l.stream_bits(),0);}
-        else if(method=="seekg"){
-            op.output=x86_?state.reg(Gpr::Rsp)+4:a(0);op.scratch=allocate_heap(memory,48);
-            std::array<std::uint8_t,24> position{};memory.read(GuestAddress{op.output},position);memory.write(GuestAddress{op.scratch+24},position);
-        }else throw HostCallFault("未知 VC10 istream 操作");
+        else throw HostCallFault("未知 VC10 istream 操作");
     }else throw HostCallFault("未知 VC10 STL 操作");
     const auto token=s.next++;s.operations.emplace(token,std::move(op));return resume_msvcp100(state,memory,token,0);
 }
 
 std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,GuestMemory& memory,std::uint64_t token,std::uint64_t value){
-    auto& s=*msvcp100_;auto& op=s.operations.at(token);const auto l=msvcp_detail::abi(x86_,op.service,op.modern,op.element);const auto bits=static_cast<std::uint8_t>(l.p*8);
+    auto& s=*msvcp100_;auto& op=s.operations.at(token);
+    const auto format_version=op.stream_version;
+    const auto l=(op.kind=="ios_copyfmt" || op.kind=="number_field")?Layout(x86_,format_version>=110,op.element,format_version<100,format_version==110 || format_version==120,format_version):
+        msvcp_detail::abi(x86_,op.service,op.modern,op.element);
+    const auto bits=static_cast<std::uint8_t>(l.p*8);
     auto& m=s.runtimes[l.variant()];const auto* const modern_dll=msvcp_detail::modern_dll(l.variant());
     const WindowsCall call(state,memory,op.service);
     const auto ptr=[&](std::uint64_t at){return memory.load(GuestAddress{at},bits);};
     const auto put=[&](std::uint64_t at,std::uint64_t v){memory.store(GuestAddress{at},bits,v);};
     const auto finish=[&](std::uint64_t result,bool wide=false)->std::optional<std::uint32_t>{
         // 所有輸出 sentry 共用收尾；_Osfx 本身沒有 sentry，也不重複鎖定或 flush tie。
-        if(!op.suffix_done && op.ios && (op.kind.starts_with("ostream_") || op.kind=="seekp" || op.kind=="tellp" || op.kind=="seekp_offset")){
+        if(!op.suffix_done && op.ios && (op.kind.starts_with("ostream_") || (op.position && !op.position->input))){
             op.suffix_done=true;
             const bool unwinding=op.kind!="ostream_suffix" && std::any_of(exceptions_.stack.begin(),exceptions_.stack.end(),[](const ExceptionDispatch& item){return item.code==0xe06d7363U && !item.msvc.entered_catch;});
-            if(op.buffer && !op.throw_failure && !op.rethrow_exception && !op.allocation_failure && !unwinding &&
+            if(op.buffer && !op.failure_bits && !op.rethrow_exception && !op.allocation_failure && !unwinding &&
                !memory.load(GuestAddress{op.ios+l.state},32) && (memory.load(GuestAddress{op.ios+l.flags},32)&2U)){
                 op.completed=true;op.final_result=result;op.final_wide=wide;op.callback=52;
                 GuestCallback cb{ptr(ptr(op.buffer)+l.slot(13)*l.p),{op.buffer}};cb.x86_register_arguments=x86_?1:0;cb.exception_policy=GuestExceptionPolicy::CaptureCpp;
@@ -1966,7 +3222,7 @@ std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,
         }
         if(op.locked){
             op.locked=false;op.completed=true;op.final_result=result;op.final_wide=wide;
-            GuestCallback cb{l.legacy?resolve("kernel32.dll","LeaveCriticalSection").value:ptr(ptr(op.buffer)+2*l.p),{l.legacy?ptr(op.buffer+l.p):op.buffer}};cb.x86_register_arguments=x86_ && !l.legacy?1:0;cb.exception_policy=GuestExceptionPolicy::NoexceptCpp;
+            GuestCallback cb{l.legacy?resolve("kernel32.dll","LeaveCriticalSection").value:ptr(ptr(op.locked_buffer)+2*l.p),{l.legacy?ptr(op.locked_buffer+l.p):op.locked_buffer}};cb.x86_register_arguments=x86_ && !l.legacy?1:0;cb.exception_policy=GuestExceptionPolicy::NoexceptCpp;
             start_callbacks(state,memory,{std::move(cb)},Continuation::Msvcp100Operation,token);return {};
         }
         if(op.caught_exception_base!=SIZE_MAX){
@@ -1990,19 +3246,32 @@ std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,
             exceptions_.stack.resize(op.caught_exception_base);op.caught_exception_base=SIZE_MAX;(void)msvc_exception_cells(state,memory,false,true);
         }
         const auto rethrow=op.rethrow_exception;const auto record=op.exception_record;const auto owned_object=op.rethrow_owned_object;
+        if(op.kind=="money_field")release_msvcp_money_field(state,memory,op.output,op.input_value,op.stream_version,op.element);
+        release_msvcp_field_cow(state,memory,op.field_cow_data,op.field_cow_width);
         for(const auto address:op.numeric_allocations)(void)free_heap(memory,address,state);
-        const auto scratch=op.scratch,locale_lock=op.locale_lock_storage;const auto throw_failure=op.throw_failure,allocation_failure=op.allocation_failure;const auto service=op.service;s.operations.erase(token);
+        const auto scratch=op.scratch,locale_lock=op.locale_lock_storage;const auto failure_bits=op.failure_bits;const bool allocation_failure=op.allocation_failure;const auto service=op.service;s.operations.erase(token);
         if(scratch)(void)free_heap(memory,scratch,state);if(locale_lock)(void)free_heap(memory,locale_lock,state);
         if(rethrow){auto caller=state;call.return_to(caller,0);begin_exception(caller,memory,record.code,record.flags,record.parameters);exceptions_.stack.back().msvc_owned_object=owned_object;state=caller;return {};}
         if(allocation_failure){throw_msvc_exception(state,memory,service,MsvcExceptionKind::BadAlloc);return {};}
-        if(throw_failure){throw_msvc_exception(state,memory,service,MsvcExceptionKind::IosFailure,0,1,s.error_categories[2]);return {};}
+        if(failure_bits)return change_msvc_ios_exception(state,memory,service,l.version,failure_bits,false,s.error_categories[2]);
         call.return_to(state,result,wide);return {};
     };
     const auto callback=[&](std::uint64_t target,std::vector<std::uint64_t> args,unsigned next,bool member=true,std::uint32_t wide_args=0,bool wide_result=false)->std::optional<std::uint32_t>{
         GuestCallback cb{target,std::move(args)};cb.x86_register_arguments=x86_ && member?1:0;cb.wide_arguments=wide_args;cb.wide_result=wide_result;op.callback=next;
-        if(op.kind=="exception_capture")cb.exception_policy=op.phase==1?GuestExceptionPolicy::CaptureAll:GuestExceptionPolicy::NoexceptCpp;
-        else if(op.ios && op.kind!="num_put" && op.kind!="num_get" && next!=10)cb.exception_policy=GuestExceptionPolicy::CaptureCpp;
-        else if(op.kind=="global_locale" || op.kind=="copy_locale" || op.kind=="retire_facet" || (op.kind=="num_put" && next==21) || op.kind=="exception_destroy" || op.kind=="exception_release" || op.kind=="destroy_ios" || op.kind=="destroy_buffer" || op.kind=="destroy_locale_imp" || op.kind=="clone_locale_imp" || op.kind=="add_locale_facet" || op.kind=="ios_init_flush")cb.exception_policy=GuestExceptionPolicy::NoexceptCpp;
+        if(op.constructing_stream)cb.exception_policy=op.rethrow_exception?GuestExceptionPolicy::NoexceptCpp:GuestExceptionPolicy::CaptureCpp;
+        else if(op.kind=="basic_ios_init" || op.kind=="basic_ios_convert" || op.kind=="ios_word_events")cb.exception_policy=GuestExceptionPolicy::CaptureCpp;
+        else if(op.file_stream || op.kind=="fstream_vector")cb.exception_policy=op.rethrow_exception || next==5?GuestExceptionPolicy::NoexceptCpp:GuestExceptionPolicy::CaptureCpp;
+        else if(op.kind=="filebuf_destroy")cb.exception_policy=next==1 && !op.rethrow_exception?GuestExceptionPolicy::CaptureCpp:GuestExceptionPolicy::NoexceptCpp;
+        else if(op.kind=="ios_imbue")cb.exception_policy=next==4 || next==5?GuestExceptionPolicy::CaptureCpp:GuestExceptionPolicy::NoexceptCpp;
+        else if(op.kind=="ios_copyfmt")cb.exception_policy=next==1 || next==5?GuestExceptionPolicy::CaptureCpp:GuestExceptionPolicy::NoexceptCpp;
+        else if(op.kind=="stringstream_construct")cb.exception_policy=next==7?GuestExceptionPolicy::NoexceptCpp:GuestExceptionPolicy::CaptureCpp;
+        else if(op.kind=="stringbuf_construct")cb.exception_policy=next==1?GuestExceptionPolicy::CaptureCpp:GuestExceptionPolicy::NoexceptCpp;
+        else if(op.kind=="stringbuf_vector")cb.exception_policy=GuestExceptionPolicy::NoexceptCpp;
+        else if(op.kind=="streambuf_locale")cb.exception_policy=next==21?GuestExceptionPolicy::CaptureCpp:GuestExceptionPolicy::NoexceptCpp;
+        else if(op.kind=="future_rethrow")cb.exception_policy=next==1?GuestExceptionPolicy::CaptureAll:GuestExceptionPolicy::NoexceptCpp;
+        else if(op.kind=="exception_capture")cb.exception_policy=op.phase==1?GuestExceptionPolicy::CaptureAll:GuestExceptionPolicy::NoexceptCpp;
+        else if(op.ios && op.kind!="num_put" && op.kind!="num_get" && op.kind!="number_field" && next!=10)cb.exception_policy=GuestExceptionPolicy::CaptureCpp;
+        else if(op.kind=="stringbuf_destroy" || op.kind=="streambuf_destroy" || op.kind=="global_locale" || op.kind=="copy_locale" || op.kind=="retire_facet" || (op.kind=="num_put" && next==21) || op.kind=="exception_destroy" || op.kind=="exception_release" || op.kind=="destroy_ios" || op.kind=="destroy_buffer" || op.kind=="destroy_locale_imp" || op.kind=="clone_locale_imp" || op.kind=="add_locale_facet" || op.kind=="ios_init_flush")cb.exception_policy=GuestExceptionPolicy::NoexceptCpp;
         start_callbacks(state,memory,{std::move(cb)},Continuation::Msvcp100Operation,token);return {};
     };
     const auto virt=[&](unsigned slot,std::vector<std::uint64_t> args,unsigned next){
@@ -2011,117 +3280,407 @@ std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,
         return callback(ptr(ptr(op.buffer)+l.slot(slot)*l.p),std::move(args),next,true,!l.legacy && (slot==8 || slot==9 || slot==10 || slot==12)?4U:0U,!l.legacy && (slot==5 || slot==8 || slot==9));};
     const auto count_address=[&](bool output){return ptr(op.buffer+l.count_indirect(output));};
     const auto position_address=[&](bool output){return ptr(op.buffer+l.next_indirect(output));};
-    const auto available=[&](bool output){return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(memory.load(GuestAddress{count_address(output)},32)));};
-    const auto consume=[&](bool output){const auto pos=position_address(output),count=count_address(output);put(pos,ptr(pos)+l.element);memory.store(GuestAddress{count},32,memory.load(GuestAddress{count},32)-1);};
-    const auto setstate=[&](unsigned flags){const auto address=op.ios+l.state,value=memory.load(GuestAddress{address},32)|flags;memory.store(GuestAddress{address},32,value);op.throw_failure|=(value&memory.load(GuestAddress{address+4},32))!=0;};
+    const msvcp_streambuf::HostMemory stream_memory{memory,bits};
+    const auto stream_io=[&]{return msvcp_streambuf::BufferedIO<msvcp_streambuf::HostMemory>{{stream_memory,op.buffer,l.buffer_layout(),l.element}};};
+    const auto available=[&](bool output){return stream_io().cursor.available(output);};
+    const auto consume=[&](bool output){stream_io().cursor.advance(output,1,false);};
+    const msvcp_streambuf::HostMemory state_memory{memory,bits};
+    const auto setstate=[&](unsigned flags){
+        op.failure_bits|=msvcp_ios::change_state(state_memory,op.ios,{l.p,l.version},msvcp_ios::Change::SetStream,flags).exception;
+    };
+    const auto finish_readsome=[&]{
+        return finish(memory.load(GuestAddress{op.object+l.count_offset()},l.stream_bits()),l.stream_bits()==64);
+    };
     const auto returned=op.callback;op.callback=0;
+#include "msvcp_money_field_resume.inc"
+    // 共用字串、短字串與對齊配置都由本次操作持有，虛擬呼叫展開時一併釋放。
+    const auto hold_numeric_string=[&](std::uint64_t at,unsigned ver,unsigned width){
+        const bool cow=ver==60;
+        const auto storage=at+(ver<100?l.p:0);
+        const auto size_at=storage+(cow?l.p:16);
+        const auto size=ptr(size_at),capacity=ptr(size_at+l.p);
+        const bool external=cow || capacity>=16/width;
+        const auto data=external?ptr(storage):storage;
+        if(cow){op.field_cow_data=data;op.field_cow_width=width;}
+        else if(external){
+            auto block=data;
+            if(ver>=140 && capacity>=4096/width-1 && !allocations_.contains(block)){
+                block=ptr(data-l.p);
+                if(block>=data || data-block<l.p || data-block>31+l.p)throw HostCallFault("數值分組字串的對齊配置無效");
+            }
+            const auto host=allocations_.find(block);
+            const auto bytes=host!=allocations_.end()?host->second:guest_heap_contains(block)?guest_heap_block_size(memory,block):0;
+            if(!bytes || data-block>=bytes || capacity>=(bytes-(data-block))/width)throw HostCallFault("數值分組字串超出客體配置");
+            op.numeric_allocations.push_back(block);
+        }
+        if(size>capacity || size>GuestMemory::maximum_capacity/width)throw HostCallFault("數值分組字串的長度無效");
+        if(size)memory.check(GuestAddress{data},size*width,Access::Read);
+        return std::pair{data,size};
+    };
+#include "msvcp_num_integer_resume.inc"
+#include "msvcp_streambuf_lifetime_resume.inc"
     // _Osfx 的同步失敗會設定 badbit，但其 noexcept 邊界吞掉例外遮罩觸發的 failure。
     if(returned==52 && static_cast<std::uint32_t>(value)==UINT32_MAX){const auto at=op.ios+l.state;memory.store(GuestAddress{at},32,memory.load(GuestAddress{at},32)|4U);}
     if(op.completed)return finish(op.final_result,op.final_wide);
+    if(op.kind=="basic_ios_convert"){
+        const auto& entry=*op.typed_ios;
+        const bool narrow=entry.method==msvcp_basic_ios::Method::Narrow;
+        const bool identity=l.version==60 && !entry.kind;
+        if(!returned)return callback(resolve(msvcp_string_stream::lookup,entry.dll).value,{op.object,entry.kind},1,false);
+        if(identity)return finish(op.stream_argument&255U);
+        if(returned==1){
+            const auto slot=msvcp_basic_ios::conversion_slot(l.version,entry.kind,narrow);
+            std::vector<std::uint64_t> args{value,op.stream_argument&(narrow && entry.kind?65535U:255U)};
+            if(narrow)args.push_back(op.output&255U);
+            return callback(ptr(ptr(value)+slot*l.p),std::move(args),2);
+        }
+        return finish(value&(narrow || !entry.kind?255U:65535U));
+    }
+    if(op.constructing_stream){
+        const auto& e=*op.constructing_stream;
+        if(!returned){
+            if(!op.rethrow_exception)return callback(resolve(e.dll,msvcp_basic_ios::name(msvcp_basic_ios::Method::Init,e.kind,x86_)).value,
+                {op.object,op.buffer,op.stream_argument},1);
+            if(op.owns_virtual_ios)return callback(resolve(e.dll,msvcp_basic_ios::name(msvcp_basic_ios::Method::Destroy,e.kind,x86_)).value,{op.object},2);
+        }
+        return finish(0);
+    }
+    if(op.kind=="basic_ios_init"){
+        const auto& entry=*op.typed_ios;
+        const auto self=op.object;
+        const msvcp_ios::Layout layout{l.p,l.version};
+        if(!returned)return callback(resolve(entry.dll,x86_?"?_Init@ios_base@std@@IAEXXZ":"?_Init@ios_base@std@@IEAAXXZ").value,{self},1);
+        if(returned==1){
+            put(self+layout.buffer(),op.buffer);put(self+layout.tie(),0);
+            const auto widen=msvcp_basic_ios::name(msvcp_basic_ios::Method::Widen,entry.kind,x86_);
+            return callback(resolve(entry.dll,widen).value,{self,' '},2);
+        }
+        if(returned==2){
+            memory.store(GuestAddress{self+layout.fill()},entry.kind?16:8,value);
+            if(!ptr(self+layout.buffer())){
+                const auto set=std::string("?setstate@ios_base@std@@")+(x86_?"QAEX":"QEAAX")+(l.version==60?"F@Z":"H@Z");
+                return callback(resolve(entry.dll,set).value,{self,4},3);
+            }
+        }
+        if(returned<4 && op.stream_argument){
+            for(const auto& base:msvcp_ios_base::entries())if(base.dll==entry.dll && base.win32==x86_ && base.method==msvcp_ios_base::Method::Add)
+                return callback(resolve(entry.dll,base.symbol).value,{self},4,!base.stat);
+            throw HostCallFault("找不到標準串流登錄入口");
+        }
+        return finish(op.owns_virtual_ios?self:0);
+    }
+    if(op.kind=="ios_base_init"){
+        if(l.version!=60){
+            if(op.rethrow_exception)(void)free_heap(memory,op.output,state);
+            else put(op.object+l.locale,op.output);
+        }
+        return finish(0);
+    }
+    if(op.ios_event_pending){
+        op.ios_node=ptr(op.ios_node);op.ios_event_pending=false;
+    }
+    if(op.kind=="filebuf_destroy"){
+        const auto& e=msvcp_filebuf::initializer(op.stream_version,static_cast<unsigned>(op.input_character),x86_);
+        const msvcp_filebuf::Layout layout{e.version,l.p,op.element};
+        while(op.limit){
+            const auto object=op.object+(op.limit-1)*(layout.file()+l.p);
+            if(op.phase==0){
+                ++op.phase;put(object,op.stream_table);
+                if(memory.load(GuestAddress{object+layout.owned()},8) && ptr(object+layout.file())){
+                    const auto symbol="?close@?$basic_filebuf@"+e.traits+"std@@"+(x86_?"QAEPAV12@XZ":"QEAAPEAV12@XZ");
+                    return callback(resolve(e.dll,symbol).value,{object},1);
+                }
+            }
+            if(op.phase==1){
+                ++op.phase;
+                if(e.version==70)return callback(resolve(e.dll,"??1locale@std@@QAE@XZ").value,{object+layout.file()-l.p},2);
+            }
+            if(op.phase==2){
+                ++op.phase;
+                const auto symbol="??1?$basic_streambuf@"+e.traits+"std@@"+(x86_?"UAE@XZ":"UEAA@XZ");
+                return callback(resolve(e.dll,symbol).value,{object},3);
+            }
+            --op.limit;op.phase=0;
+        }
+        if(op.output&3U)(void)free_heap(memory,op.object-((op.output&2U)?l.p:0),state);
+        return finish(op.object);
+    }
+#include "msvcp_fstream_lifetime_resume.inc"
 #include "msvcp90_file_resume.inc"
+    if(op.kind=="input_prefix" || op.kind=="output_prefix"){
+        const bool input=op.kind=="input_prefix";
+        const auto& entry=*op.manipulator;
+        const auto good=[&]{return !memory.load(GuestAddress{op.ios+l.state},32);};
+        if(!returned){
+            if(!good()){if(input)setstate(2);return finish(0);}
+            const auto tie=ptr(op.ios+l.ios_size+l.p);
+            if(tie && (input || tie!=op.object))return callback(resolve(entry.dll,entry.flush).value,{tie},11);
+        }
+        if(returned==72){if(value)setstate(3);return finish(good());}
+        if(!input || (returned!=70 && (!op.skip || !(memory.load(GuestAddress{op.ios+l.flags},32)&1U))))return finish(good());
+        if(returned!=70)return callback(resolve(msvcp_string_stream::lookup,entry.dll).value,{op.ios,entry.unit},70,false);
+        const auto buffer=ptr(op.ios+l.ios_size);
+        if(!buffer){setstate(4);return finish(0);}
+        const auto base=msvcp90_string::image_address(x86_);
+        const auto whitespace_entry=base+runtime_.builtin_images.at(base).export_names.at(entry.body);
+        return callback(whitespace_entry,{buffer,value,resolve(entry.dll,entry.classify).value,l.legacy?0x48U:8U},72,false);
+    }
     if(op.kind=="ostream_suffix")return finish(0);
-    if(op.kind=="time_get"){
-        // 前瞻來自 underflow（61）、取走來自 uflow（62）；緩衝區內有字元時直接讀取或推進，不呼叫虛擬函式。
-        // last 不是結尾迭代器時兩者依 MSVC 的比較規則立即相等，視為沒有輸入。
-        if(returned==61){const auto c=value&l.int_mask();op.time_look=c==l.eof()?msvcp_time_get::end_of_input:static_cast<int>(c);}
-        if(returned==62){const auto c=value&l.int_mask();if(c==l.eof())op.time_look=msvcp_time_get::end_of_input;else {op.time_seen.push_back(static_cast<char16_t>(c));op.time_look=msvcp_time_get::unknown;}}
+    const auto parse_iterators=[&](unsigned event)->std::optional<std::uint32_t>{
+        const bool numeric=op.kind=="number_field";
+        // 先前瞻 first，再前瞻 last。兩個有效的迭代器即使分屬不同 streambuf 也相等。
+        const auto eof=msvcp_time_get::end_of_input;
+        const auto cache_unit=[&](int c){
+            op.time_look=c;
+            op.time_cache=(op.time_cache&~std::uint64_t{0xff})|1;
+            if(c==eof)op.buffer=0;
+            else{
+                const auto shift=8*l.element;
+                const auto mask=(std::uint64_t{1}<<shift)-1;
+                op.time_cache=(op.time_cache&~(mask<<shift))|(std::uint64_t(c)<<shift);
+            }
+        };
+        if(event==61)cache_unit((value&l.int_mask())==l.eof()?eof:static_cast<int>(value&l.int_mask()));
+        if(event==62){
+            if(!numeric)op.time_seen.push_back(static_cast<char16_t>(op.time_look));
+            if((value&l.int_mask())==l.eof())cache_unit(eof);
+            else op.time_look=msvcp_time_get::unknown;
+        }
+        if(event==63){op.time_last_ready=true;if((value&l.int_mask())==l.eof())op.limit=0;}
         for(;;){
-            try{
-                const auto result=msvcp_time_get::parse(op.numeric_text,op.time_seen,op.time_look);
+            if(op.time_look==msvcp_time_get::unknown){
+                if(!op.buffer)cache_unit(eof);
+                else if(available(false)>0)cache_unit(static_cast<int>(stream_io().peek()));
+                else return virt(6,{},61);
+            }
+            if(!op.time_last_ready){
+                const msvcp_streambuf::BufferedIO<msvcp_streambuf::HostMemory> last{{stream_memory,op.limit,l.buffer_layout(),l.element}};
+                if(last.cursor.available(false)<=0)
+                    return callback(ptr(ptr(op.limit)+l.slot(6)*l.p),{op.limit},63);
+                (void)last.peek();
+                op.time_last_ready=true;
+            }
+            const auto look=(op.buffer!=0)==(op.limit!=0)?eof:op.time_look;
+            if(numeric){
+                if(look==eof || !op.number_field.accept(static_cast<char16_t>(look))){
+                    const auto result=op.number_field.conclude(look==eof);
+                    if(!result.failed || l.version>=100)
+                        memory.store(GuestAddress{op.input_value},op.number_field.store_bits(),result.bits);
+                    auto status=static_cast<unsigned>(memory.load(GuestAddress{op.time_state},32));
+                    if(result.failed)status=l.version>=100?2U:status|2U;
+                    if(l.version>=100?look==eof:!op.buffer)status|=1U;
+                    memory.store(GuestAddress{op.time_state},32,status);
+                    put(op.output,op.buffer);put(op.output+l.p,op.time_cache);
+                    return finish(0);
+                }
+            }else try{
+                const auto result=msvcp_time_get::parse(op.numeric_text,op.time_seen,look);
                 const std::array<std::pair<const std::optional<std::int32_t>*,unsigned>,8> fields{{{&result.fields.sec,0},{&result.fields.min,4},{&result.fields.hour,8},
                     {&result.fields.mday,12},{&result.fields.mon,16},{&result.fields.year,20},{&result.fields.wday,24},{&result.fields.yday,28}}};
                 for(const auto& [field,offset]:fields)if(*field)memory.store(GuestAddress{op.time_tm+offset},32,static_cast<std::uint32_t>(**field));
+                if(!result.fields.hour && result.fields.hour_delta){
+                    const auto hour=GuestAddress{op.time_tm+8};
+                    memory.store(hour,32,memory.load(hour,32)+result.fields.hour_delta);
+                }
                 memory.store(GuestAddress{op.time_state},32,result.state);
-                put(op.output,result.at_end && !op.limit?0:op.buffer);memory.store(GuestAddress{op.output+l.p},16,0);
+                put(op.output,op.buffer);put(op.output+l.p,op.time_cache);
                 return finish(op.output);
             }catch(const msvcp_time_get::Need& need){
-                if(need.kind==msvcp_time_get::Need::Kind::Peek){
-                    if(!op.buffer || op.limit){op.time_look=msvcp_time_get::end_of_input;continue;}
-                    if(available(false)>0){op.time_look=static_cast<int>(memory.load(GuestAddress{ptr(position_address(false))},l.character_bits()));continue;}
-                    return virt(6,{},61);
-                }
-                if(available(false)>0){consume(false);op.time_seen.push_back(static_cast<char16_t>(op.time_look));op.time_look=msvcp_time_get::unknown;continue;}
-                return virt(7,{},62);
+                if(need.kind!=msvcp_time_get::Need::Kind::Consume)throw HostCallFault("時間解析器的前瞻狀態不一致");
             }
+            if(available(false)<=0)return virt(7,{},62);
+            consume(false);
+            if(!numeric)op.time_seen.push_back(static_cast<char16_t>(op.time_look));
+            op.time_look=msvcp_time_get::unknown;
         }
-    }
+    };
+    if(op.kind=="time_get" || (op.kind=="number_field" && op.number_ready))return parse_iterators(returned);
     if(op.kind=="shared_ptr_lock"){
         if(!s.shared_ptr_locked){s.shared_ptr_locked=true;return finish(0);}
         return callback(resolve("kernel32.dll","SwitchToThread").value,{},1,false);
     }
+    if(op.kind=="standard_input" || op.kind=="standard_output"){
+        const auto symbol=op.service.symbol;
+        const bool wide=l.element==2;
+        const auto get=wide?"fgetwc":"fgetc",back=wide?"ungetwc":"ungetc",put_char=wide?"fputwc":"fputc";
+        const bool peek=symbol.find("StreamUnderflow")!=symbol.npos;
+        if(peek || symbol.find("StreamUflow")!=symbol.npos){
+            if(!returned)return callback(resolve("ucrtbase.dll",get).value,{op.buffer},1,false);
+            const auto ch=static_cast<std::uint32_t>(value)&l.int_mask();
+            if(peek && returned==1 && ch!=l.eof())
+                return callback(resolve("ucrtbase.dll",back).value,{ch,op.buffer},2,false);
+            return finish(ch);
+        }
+        if(symbol.find("StreamPbackfail")!=symbol.npos){
+            if(returned)return finish(static_cast<std::uint32_t>(value));
+            return callback(resolve("ucrtbase.dll",back).value,{op.output,op.buffer},1,false);
+        }
+        if(symbol.find("StreamSync")!=symbol.npos){
+            if(returned)return finish(static_cast<std::uint32_t>(value));
+            return callback(resolve("ucrtbase.dll","fflush").value,{op.buffer},1,false);
+        }
+        if(symbol.find("StreamOverflow")!=symbol.npos){
+            if(returned)return finish(static_cast<std::uint32_t>(value));
+            return callback(resolve("ucrtbase.dll",put_char).value,{op.output,op.buffer},1,false);
+        }
+        // 寬串流的 CRT 邊界按碼元轉換，保留 NUL，並以實際完成的碼元數回報短讀寫。
+        if(wide){
+            const bool reading=op.kind=="standard_input";
+            if(returned){
+                const auto ch=static_cast<unsigned>(value)&65535U;
+                if(ch==l.eof())return finish(op.count,true);
+                if(reading)memory.store(GuestAddress{op.output+2*op.count},16,ch);
+                if(++op.count==op.limit)return finish(op.count,true);
+            }
+            if(reading)return callback(resolve("ucrtbase.dll",get).value,{op.buffer},1,false);
+            const auto ch=memory.load(GuestAddress{op.output+2*op.count},16);
+            return callback(resolve("ucrtbase.dll",put_char).value,{ch,op.buffer},1,false);
+        }
+        // streamsize 為 64 位；Win32 的 fread／fwrite 一次僅能接受 size_t 個元素。
+        if(returned){
+            const auto received=x86_?static_cast<std::uint32_t>(value):value;
+            op.count+=received;
+            if(received<op.input_value || op.count==op.limit)return finish(op.count,true);
+        }
+        op.input_value=std::min<std::uint64_t>(op.limit-op.count,x86_?UINT32_MAX:UINT64_MAX);
+        const auto transfer=resolve("ucrtbase.dll",op.kind=="standard_input"?"fread":"fwrite").value;
+        return callback(transfer,{op.output+op.count,1,op.input_value,op.buffer},1,false);
+    }
     if(op.kind=="ios_init_flush"){
-        if(op.count<op.objects.size()){const auto stream=op.objects[static_cast<std::size_t>(op.count++)];
-            return callback(resolve(modern_dll,x86_?"?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV12@XZ":"?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ").value,{stream},1);}
+        while(op.count<op.objects.size()){
+            const auto address=op.objects[static_cast<std::size_t>(op.count++)];
+            const auto stream=op.service.family=="msvcp60.dll"?address:ptr(address);
+            if(!stream)continue;
+            return callback(op.stream_argument,{stream},1);}
         return finish(0);
     }
     const auto retire_facet=[&](std::uint64_t facet,unsigned next){return callback(resolve("internal-msvcp140",x86_?"DFacetRetire32":"DFacetRetire64").value,{facet},next,false);};
-    // ios_base::_Callfns：event_callback 為 __cdecl，依 _Calls 串列順序（最新註冊在前）逐一呼叫；op.ios_node 指向下一個節點。
+    // ios_base::_Callfns：event_callback 為 __cdecl，依 _Calls 串列順序（最新註冊在前）逐一呼叫；回呼傳回後才讀目前節點的後繼。
     const auto ios_event=[&](std::uint64_t base,unsigned event,unsigned next){
-        const auto node=op.ios_node;op.ios_node=ptr(node);
+        const auto node=op.ios_node;op.ios_event_pending=true;
         return callback(ptr(node+2*l.p),{event,base,memory.load(GuestAddress{node+l.p},32)},next,false);
     };
     // ios_base::_Tidy 的釋放部分：iword／pword 與回呼節點都是 CRT 配置。
     const auto free_ios_lists=[&](std::uint64_t base){
-        for(const auto at:{l.width+8,l.width+8+l.p}){
+        for(const auto at:{l.array_head(),l.callback_head()}){
             auto node=ptr(base+at);put(base+at,0);
             while(node){const auto next=ptr(node);(void)free_heap(memory,node,state);node=next;}
         }
     };
+    if(op.kind=="ios_word_events"){
+        if(op.ios_node)return ios_event(op.object,static_cast<unsigned>(op.output),1);
+        if(op.skip)free_ios_lists(op.object);
+        return finish(0);
+    }
     if(op.kind=="ios_imbue"){
-        // 舊 ios locale 的參考轉給回傳值；ios 與 streambuf 各持有新 locale 一份參考。op.count 為客體 locale 引數。
-        const auto locale_cell=ptr(op.object+l.locale)+l.locale_pointer();
-        if(!op.phase){op.phase=1;return callback(ptr(ptr(op.limit)+l.p),{op.limit},1);}
-        if(op.phase==1){
-            memory.fill(GuestAddress{op.output},0,l.locale_size());put(op.output+l.locale_pointer(),ptr(locale_cell));put(locale_cell,op.limit);
-            op.ios_node=ptr(op.object+l.width+8+l.p);op.phase=2;
+        const auto& entry=*op.ios_locale;
+        const auto offset=l.locale_pointer();
+        const auto holder=msvcp_ios::format_locale(state_memory,op.object,{l.p,l.version});
+        const auto release=[&](std::uint64_t imp,unsigned next){
+            if(!imp)return false;
+            if(l.modern){retire_facet(imp,next);return true;}
+            if(msvcp_streambuf::adjust_legacy_reference(state_memory,imp,false)){
+                callback(ptr(ptr(imp)),{imp,1},next);return true;
+            }
+            return false;
+        };
+        for(;;)switch(op.phase++){
+        case 0:
+            // 先建構回傳語系。之後的事件或串流緩衝區覆寫若丟出例外，由本操作解構它。
+            return callback(resolve(entry.dll,msvcp_ios_locale::get(x86_)).value,{op.object,op.output},1);
+        case 1:{
+            const auto old=ptr(holder+offset),fresh=ptr(op.stream_argument+offset);
+            if(old==fresh){op.phase=3;break;}
+            if(release(old,2))return {};
+            break;
         }
-        if(op.phase==2){
-            if(op.ios_node)return ios_event(op.object,1,2);
-            if(!op.buffer)return finish(op.output);
-            op.phase=3;return virt(14,{op.count},3);
+        case 2:{
+            const auto fresh=ptr(op.stream_argument+offset);
+            put(holder+offset,fresh);
+            if(l.modern)return callback(ptr(ptr(fresh)+l.p),{fresh},3);
+            msvcp_streambuf::adjust_legacy_reference(state_memory,fresh,true);
+            break;
         }
-        const auto buffer_locale=ptr(op.buffer+l.buffer_locale());if(!buffer_locale)return finish(op.output);
-        const auto buffer_cell=buffer_locale+l.locale_pointer();
-        if(op.phase==3){
-            if(ptr(buffer_cell)==op.limit)return finish(op.output);
-            op.phase=4;return callback(ptr(ptr(op.limit)+l.p),{op.limit},4);
+        case 3:
+            if(ptr(op.object+l.callback_head())){
+                const auto event=x86_?"?_Callfns@ios_base@std@@AAEXW4event@12@@Z":"?_Callfns@ios_base@std@@AEAAXW4event@12@@Z";
+                return callback(resolve(entry.dll,event).value,{op.object,1},4);
+            }
+            break;
+        case 4:
+            // 回呼可以更換 rdbuf 或語系引數。兩者都在事件完成後才交給 pubimbue。
+            if(!entry.pubimbue.empty()){
+                const auto buffer=ptr(op.object+l.ios_size);
+                if(buffer){
+                    const auto base=msvcp90_string::image_address(x86_);
+                    const auto wrapper=runtime_.builtin_images.at(base).export_names.at("ios_buffer_imbue");
+                    return callback(base+wrapper,{buffer,op.stream_argument,resolve(entry.dll,entry.pubimbue).value,offset/l.p},5,false);
+                }
+            }
+            return finish(op.output);
+        case 5:
+            if(release(value,6))return {};
+            break;
+        case 6:return finish(op.output);
+        case 7:{
+            const auto old=ptr(op.output+offset);put(op.output+offset,0);
+            if(release(old,8))return {};
+            break;
         }
-        if(op.phase==4){const auto previous=ptr(buffer_cell);put(buffer_cell,op.limit);op.phase=5;return retire_facet(previous,5);}
-        return finish(op.output);
+        default:return finish(0);
+        }
     }
     if(op.kind=="ios_copyfmt"){
         // ios_base::copyfmt：_Tidy（erase_event 後釋放）→ locale、格式、非零 iword／pword 與回呼 → copyfmt_event → exceptions()。不複製 _Mystate。
-        const auto target=op.object,source=op.limit;const auto target_cell=ptr(target+l.locale)+l.locale_pointer();
-        if(!op.phase){op.phase=1;op.ios_node=ptr(target+l.width+8+l.p);}
+        const auto target=op.object,source=op.limit;
+        const msvcp_ios::Layout layout{l.p,l.version};
+        const auto locale=[&](std::uint64_t at){return msvcp_ios::format_locale(state_memory,at,layout);};
+        if(!op.phase){op.phase=1;op.ios_node=ptr(target+l.callback_head());}
         if(op.phase==1){
             if(op.ios_node)return ios_event(target,0,1);
-            free_ios_lists(target);
-            const auto source_imp=ptr(ptr(source+l.locale)+l.locale_pointer());op.phase=4;
-            if(ptr(target_cell)!=source_imp){op.phase=2;return callback(ptr(ptr(source_imp)+l.p),{source_imp},2);}
+            free_ios_lists(target);op.phase=4;
+            const auto dest=locale(target),src=locale(source);
+            const auto old=ptr(dest+l.locale_pointer()),fresh=ptr(src+l.locale_pointer());
+            if(old!=fresh){
+                if(l.version<100){
+                    const auto dll="msvcp"+std::to_string(l.version)+".dll";
+                    const auto assign=x86_?"??4locale@std@@QAEAAV01@ABV01@@Z":"??4locale@std@@QEAAAEAV01@AEBV01@@Z";
+                    return callback(resolve(dll,assign).value,{dest,src},3);
+                }
+                if(l.modern){op.stream_source=fresh;op.phase=2;if(fresh)return callback(ptr(ptr(fresh)+l.p),{fresh},2);}
+                else{
+                    if(fresh)msvcp_streambuf::adjust_legacy_reference(state_memory,fresh,true);
+                    put(dest,fresh);
+                    if(old && msvcp_streambuf::adjust_legacy_reference(state_memory,old,false))return callback(ptr(ptr(old)),{old,1},3);
+                }
+            }
         }
-        if(op.phase==2){const auto previous=ptr(target_cell);put(target_cell,ptr(ptr(source+l.locale)+l.locale_pointer()));op.phase=4;return retire_facet(previous,3);}
+        if(op.phase==2){
+            const auto cell=locale(target)+l.locale_pointer(),previous=ptr(cell);
+            put(cell,op.stream_source);op.phase=4;
+            if(previous)return retire_facet(previous,3);
+        }
         if(op.phase==4){
-            memory.store(GuestAddress{target+l.flags},32,memory.load(GuestAddress{source+l.flags},32));
-            memory.store(GuestAddress{target+l.precision},64,memory.load(GuestAddress{source+l.precision},64));
-            memory.store(GuestAddress{target+l.width},64,memory.load(GuestAddress{source+l.width},64));
+            msvcp_ios::copy_format_fields(state_memory,target,source,layout);
             const auto allocate=[&](std::uint64_t size){return allocate_heap(memory,size);};
-            for(auto node=ptr(source+l.width+8);node;node=ptr(node)){
+            for(auto node=ptr(source+l.array_head());node;node=ptr(node)){
                 const auto word=memory.load(GuestAddress{node+l.p+4},32),pointer=ptr(node+l.p+8);if(!word && !pointer)continue;
                 const auto copy=msvcp_ios_array(memory,l,target,static_cast<std::uint32_t>(memory.load(GuestAddress{node+l.p},32)),allocate);
                 if(!copy){op.allocation_failure=true;break;}
                 memory.store(GuestAddress{copy+l.p+4},32,word);put(copy+l.p+8,pointer);
             }
-            for(auto node=ptr(source+l.width+8+l.p);node && !op.allocation_failure;node=ptr(node)){
+            for(auto node=ptr(source+l.callback_head());node && !op.allocation_failure;node=ptr(node)){
                 const auto copy=allocate(3*l.p);if(!copy){op.allocation_failure=true;break;}
-                const auto head=target+l.width+8+l.p;memory.fill(GuestAddress{copy},0,3*l.p);put(copy,ptr(head));
+                const auto head=target+l.callback_head();memory.fill(GuestAddress{copy},0,3*l.p);put(copy,ptr(head));
                 memory.store(GuestAddress{copy+l.p},32,memory.load(GuestAddress{node+l.p},32));put(copy+2*l.p,ptr(node+2*l.p));put(head,copy);
             }
             if(op.allocation_failure)return finish(target);
-            op.ios_node=ptr(target+l.width+8+l.p);op.phase=5;
+            op.ios_node=ptr(target+l.callback_head());op.phase=5;
         }
         if(op.ios_node)return ios_event(target,2,5);
-        const auto mask=memory.load(GuestAddress{source+l.state+4},32);memory.store(GuestAddress{target+l.state+4},32,mask);
-        op.throw_failure=(memory.load(GuestAddress{target+l.state},32)&mask)!=0;
+        const auto mask=memory.load(GuestAddress{source+l.state+4},32);
+        op.failure_bits=msvcp_ios::change_state(state_memory,target,{l.p,l.version},msvcp_ios::Change::Exceptions,mask).exception;
+        if(!op.failure_bits)msvcp_ios::after_copyfmt(state_memory,target,source,layout,op.copy_format,op.element);
         return finish(target);
     }
     if(op.kind=="retire_facet"){
@@ -2133,13 +3692,14 @@ std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,
         memory.fill(GuestAddress{op.output},0,l.locale_size());put(op.output+l.locale_pointer(),op.object);return finish(op.output);
     }
     if(op.kind=="global_locale"){
+        auto& active=op.service.family=="msvcp110.dll"?s.stream_global11:m.global14;
         if(!op.phase){op.phase=1;return callback(resolve("msvcp140.dll",x86_?"??0_Lockit@std@@QAE@H@Z":"??0_Lockit@std@@QEAA@H@Z").value,{op.locale_lock_storage,0},40);}
-        if(returned==40){op.locale_lock_owned=true;op.locale_source=m.global14;op.phase=2;return callback(ptr(ptr(op.locale_source)+l.p),{op.locale_source},41);}
+        if(returned==40){op.locale_lock_owned=true;op.locale_source=active;op.phase=2;return callback(ptr(ptr(op.locale_source)+l.p),{op.locale_source},41);}
         if(returned==41){op.locale_source_owned=true;
             if(op.object==op.locale_source)op.phase=5;
             else{op.phase=3;return callback(ptr(ptr(op.object)+l.p),{op.object},42);}
         }
-        if(returned==42){op.locale_facet_owned=true;op.locale_pending=op.object;m.global14=op.object;op.locale_facet_owned=false;op.locale_pending=0;
+        if(returned==42){op.locale_facet_owned=true;op.locale_pending=op.object;active=op.object;op.locale_facet_owned=false;op.locale_pending=0;
             op.phase=4;return callback(resolve("internal-msvcp140",x86_?"DFacetRetire32":"DFacetRetire64").value,{op.locale_source},43,false);
         }
         if(op.phase==4){const auto label=ptr(op.object+4*l.p+8);const auto mask=memory.load(GuestAddress{op.object+4*l.p},32)&0x3fU;
@@ -2154,22 +3714,32 @@ std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,
         throw HostCallFault("STL 全域 locale 延續狀態無效");
     }
     // num_put 與 operator>> 共用：呼叫 numpunct 虛擬函式，字串經 op.scratch 回傳後讀出並釋放。
-    const auto punct=[&](unsigned slot,unsigned next){return callback(ptr(ptr(op.numeric_punct)+slot*l.p),slot<5?std::vector<std::uint64_t>{op.numeric_punct}:std::vector<std::uint64_t>{op.numeric_punct,op.scratch},next);};
-    const auto read_string=[&](unsigned characters){
-        const auto length=ptr(op.scratch+16),capacity=ptr(op.scratch+16+l.p);if(length>capacity || length>1048576)throw HostCallFault("num_put 字串回傳版面無效");
-        const auto data=capacity>16U/characters-1?ptr(op.scratch):op.scratch;
-        if(data!=op.scratch){if(capacity>=UINT64_MAX/characters)throw HostCallFault("num_put 字串容量溢位");const auto size=(capacity+1)*characters;
-            std::uint64_t base=data;
-            if(!allocations_.contains(base) && size>=4096){base=ptr(data-l.p);if(base>=data || data-base<l.p || data-base>31+l.p || !allocations_.contains(base))throw HostCallFault("num_put 字串配置無效");}
-            if(!allocations_.contains(base))throw HostCallFault("num_put 字串沒有客體配置來源");op.numeric_allocations.push_back(base);
+    const auto punct=[&](unsigned slot,unsigned next){
+        const auto physical=l.modern?slot:slot-2;
+        return callback(ptr(ptr(op.numeric_punct)+physical*l.p),slot<5?std::vector<std::uint64_t>{op.numeric_punct}:std::vector<std::uint64_t>{op.numeric_punct,op.scratch},next);
+    };
+    const auto lookup_field_punct=[&]{
+        const auto base=msvcp_numeric_dispatch::image_address(x86_);
+        return callback(base+runtime_.builtin_images.at(base).export_names.at("lookup_num_punct"),{l.version,op.number_kind,op.ios},93,false);
+    };
+    const auto read_string=[&](unsigned width){
+        const auto previous=op.numeric_allocations.size();
+        const auto [data,size]=hold_numeric_string(op.scratch,l.version,width);
+        std::u16string result(static_cast<std::size_t>(size),0);
+        for(std::size_t i=0;i<result.size();++i)result[i]=static_cast<char16_t>(memory.load(GuestAddress{data+i*width},static_cast<std::uint8_t>(width*8)));
+        release_msvcp_field_cow(state,memory,std::exchange(op.field_cow_data,0),width);
+        if(previous!=op.numeric_allocations.size()){
+            (void)free_heap(memory,op.numeric_allocations.back(),state);op.numeric_allocations.pop_back();
         }
-        std::u16string result(static_cast<std::size_t>(length),0);
-        for(std::size_t i=0;i<result.size();++i)result[i]=static_cast<char16_t>(memory.load(GuestAddress{data+i*characters},static_cast<std::uint8_t>(characters*8)));
-        if(data!=op.scratch){const auto base=op.numeric_allocations.back();(void)free_heap(memory,base,state);op.numeric_allocations.pop_back();}
-        memory.fill(GuestAddress{op.scratch},0,64);return result;
+        memory.fill(GuestAddress{op.scratch},0,64);
+        return result;
     };
     if(op.kind=="num_put"){
         try{
+            if(op.skip && msvcp_time_lifetime::output(op.service.symbol)){
+                op.skip=false;
+                op.failure_bits=msvcp_ios::change_state(state_memory,op.ios,{l.p,l.version},msvcp_ios::Change::SetStream,4).exception;
+            }
             if(returned==21 && op.numeric_hold_pending){++op.numeric_held;op.numeric_hold_pending=false;}
             if(op.numeric_held<op.numeric_facets.size()){
                 const auto facet=op.numeric_facets[op.numeric_held];op.numeric_hold_pending=true;return callback(ptr(ptr(facet)+l.p),{facet},21);
@@ -2208,49 +3778,169 @@ std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,
                     const auto available_bytes=available(true);
                     if(available_bytes<=0)return virt(3,{op.numeric_text[op.numeric_written]},31);
                     const auto count=std::min<std::size_t>(static_cast<std::size_t>(available_bytes),op.numeric_text.size()-op.numeric_written);
-                    std::vector<std::uint8_t> bytes(count*l.element);for(std::size_t i=0;i<count;++i){const auto character=op.numeric_text[op.numeric_written+i];bytes[i*l.element]=static_cast<std::uint8_t>(character);if(l.element==2)bytes[i*2+1]=static_cast<std::uint8_t>(character>>8);}
+                    std::vector<std::uint8_t> bytes(count*l.element);for(std::size_t i=0;i<count;++i){const auto character=op.numeric_text[op.numeric_written+i];bytes[i*l.element]=static_cast<std::uint8_t>(character);if(l.element==2){
+                        bytes[i*2+1]=static_cast<std::uint8_t>(character>>8);
+                        if(character==0xffff)op.numeric_failed=true;
+                    }}
                     const auto position=position_address(true),at=ptr(position);memory.write(GuestAddress{at},bytes);put(position,at+count*l.element);
                     const auto counter=count_address(true);memory.store(GuestAddress{counter},32,memory.load(GuestAddress{counter},32)-count);op.numeric_written+=count;
                 }
-                memory.fill(GuestAddress{op.output},0,2*l.p);memory.store(GuestAddress{op.output},8,op.numeric_failed);put(op.output+l.p,op.buffer);return finish(op.output);
+                const unsigned prefix=l.version==80 && msvcp_time_lifetime::output(op.service.symbol)?l.p:0;
+                if(prefix)put(op.output,op.stream_source);
+                memory.fill(GuestAddress{op.output+prefix},0,2*l.p);memory.store(GuestAddress{op.output+prefix},8,op.numeric_failed);put(op.output+prefix+l.p,op.buffer);return finish(op.output);
             }
             throw HostCallFault("num_put 延續狀態無效");
         }catch(const std::bad_alloc&){return callback(resolve("internal-msvcp140",x86_?"DThrowBadAlloc32":"DThrowBadAlloc64").value,{},32,false);}
+    }
+    if(op.kind=="stringbuf_vector"){
+        if(op.limit)return callback(op.stream_table,{op.object+(--op.limit)*op.count},1);
+        if((op.output&1U) && !free_heap(memory,op.object-((op.output&2U)?l.p:0U),state))throw HostCallFault("字串緩衝區刪除位址無效");
+        return finish(op.object);
+    }
+    if(op.kind=="stringbuf_construct" || op.kind=="stringstream_construct"){
+        const auto& entry=*op.string_constructor;
+        const unsigned index=op.element==1?0U:entry.name.find("@GU?$char_traits@")!=std::string::npos?1U:2U;
+        const std::string unit(msvcp_streambuf::unit_codes[index]);
+        const auto traits=unit+"U?$char_traits@"+unit+"@std@@";
+        const bool outer=entry.owner!=msvcp_stringbuf::Owner::Buffer;
+        if(outer){
+            const msvcp_ios::Layout layout{l.p,l.version};
+            if(op.phase==0){
+                memory.fill(GuestAddress{op.ios},0,layout.fill()+l.p);
+                put(op.ios,op.stream_argument);
+                put(op.ios+layout.buffer(),op.buffer);
+                memory.store(GuestAddress{op.ios+layout.flags()},32,0x201);
+                memory.store(GuestAddress{op.ios+layout.precision()},l.stream_bits(),6);
+                memory.store(GuestAddress{op.ios+layout.fill()},l.character_bits(),' ');
+                if(entry.owner!=msvcp_stringbuf::Owner::Output)put(op.object+l.p,0);
+                const auto loc=l.version==60?op.ios+layout.locale():allocate_heap(memory,l.p);
+                if(!loc){op.allocation_failure=true;op.phase=8;}
+                else{
+                    if(l.version!=60){put(loc,0);put(op.ios+layout.locale(),loc);}
+                    op.phase=1;
+                    return callback(resolve(entry.dll,x86_?"??0locale@std@@QAE@XZ":"??0locale@std@@QEAA@XZ").value,{loc},1);
+                }
+            }
+            if(op.phase==1 && l.version>=71){
+                op.phase=2;return callback(resolve(msvcp_string_stream::lookup,entry.dll).value,{op.ios,index},2,false);
+            }
+            if(op.phase==2){
+                op.phase=3;return callback(ptr(ptr(value)+(index?10U:6U)*l.p),{value,' '},3);
+            }
+            if(op.phase==3)memory.store(GuestAddress{op.ios+layout.fill()},l.character_bits(),value);
+            if(op.phase<4)op.phase=4;
+            if(op.phase==8){
+                if(!op.owns_virtual_ios)return finish(op.object);
+                op.kind="destroy_ios";op.objects={op.ios};op.object=op.ios;op.output=0;op.count=0;op.phase=0;
+                return resume_msvcp100(state,memory,token,0);
+            }
+        }else if(op.phase==0)op.phase=4;
+        if(op.phase==4){
+            op.phase=5;return callback(resolve(entry.dll,"??0?$basic_streambuf@"+traits+"@std@@"+(x86_?"IAE@XZ":"IEAA@XZ")).value,{op.buffer},1);
+        }
+        if(op.phase==5){
+            put(op.buffer,op.stream_table);
+            msvcp_streambuf::HostMemory access{memory,bits};
+            const msvcp_stringbuf::Buffer<msvcp_streambuf::HostMemory> buffer{{access,op.buffer,l.buffer_layout(),op.element},l.version};
+            MsvcpStringMemory heap{*this,memory,state,l.p,op.element,x86_?UINT32_MAX:UINT64_MAX};
+            if(buffer.initialize(op.stream_source,op.limit,static_cast<unsigned>(op.output),heap))return finish(op.object);
+            op.allocation_failure=true;op.phase=outer?8:7;
+            return callback(resolve(entry.dll,"??1?$basic_streambuf@"+traits+"@std@@"+(x86_?"UAE@XZ":"UEAA@XZ")).value,{op.buffer},7);
+        }
+        return finish(op.object);
+    }
+    if(op.kind=="stringbuf_destroy"){
+        const std::string unit=op.element==1?"D":op.service.symbol.find("@GU?$char_traits@")!=std::string_view::npos?"G":"_W";
+        const auto traits=unit+"U?$char_traits@"+unit+"@std@@";
+        if(op.phase++==0){
+            const auto tidy="?_Tidy@?$basic_stringbuf@"+traits+"V?$allocator@"+unit+"@2@@std@@"+(x86_?"IAEXXZ":"IEAAXXZ");
+            return callback(resolve(op.service.family,tidy).value,{op.buffer},1);
+        }
+        if(op.phase==2){
+            const auto destroy="??1?$basic_streambuf@"+traits+"@std@@"+(x86_?"UAE@XZ":"UEAA@XZ");
+            return callback(resolve(op.service.family,destroy).value,{op.buffer},2);
+        }
+        if(op.objects.empty())return finish(0);
+        op.kind="destroy_ios";op.phase=0;op.object=op.objects.front();
     }
     if(op.kind=="destroy_ios"){
         if(returned==1 && value)return callback(ptr(ptr(value)),{value,1},2);
         while(op.count<op.objects.size()){
             const auto base=op.objects[static_cast<std::size_t>(op.count)];
-            if(l.modern){
-                if(!op.started){op.started=true;op.ios_node=ptr(base+l.width+8+l.p);}
+            {
+                if(!op.started){
+                    const auto slot=ptr(base+msvcp_ios::standard_slot({l.p,l.version}));
+                    if(slot && slot<9){
+                        const auto found=s.standard_streams.find({l.version,base});
+                        if(found!=s.standard_streams.end()){
+                            auto& stream=found->second;
+                            if(!stream.permanent || stream.references>1)--stream.references;
+                            if(stream.references){++op.count;continue;}
+                            s.standard_streams.erase(found);
+                            auto& registered=s.standard_slots[l.version][slot];
+                            if(registered==base)registered=0;
+                        }
+                    }
+                    const auto dll="msvcp"+std::to_string(l.version)+".dll";
+                    if(!op.skip){
+                        const auto table=builtin_constant_address(dll,msvcp_legacy_ios::table);
+                        if(!memory.mapped(table)){
+                            std::vector<std::uint64_t> created;
+                            load_module(memory,u"C:\\Windows\\System32\\"+utf8_to_utf16(dll),0,created,{},&state);
+                        }
+                        put(base,table.value);
+                    }
+                    op.started=true;
+                    op.ios_node=ptr(base+l.callback_head());
+                }
                 if(op.ios_node)return ios_event(base,0,4);
                 free_ios_lists(base);op.started=false;
             }
-            ++op.count;const auto loc=ptr(base+l.locale);if(l.modern)put(base,m.ios_base_table14);put(base+l.locale,0);s.ios_objects.erase(base);
-            if(!loc)continue;const auto imp=ptr(loc+l.locale_pointer());if(!free_heap(memory,loc,state))throw HostCallFault("STL locale 配置無效");
+            ++op.count;
+            const bool embedded=l.version==60;
+            const auto loc=embedded?base+l.locale:ptr(base+l.locale);
+            const auto imp=loc?ptr(loc+l.locale_pointer()):0;
+            put(base+l.locale,0);s.ios_objects.erase(base);
+            if(!loc)continue;
+            if(!embedded && !free_heap(memory,loc,state))throw HostCallFault("STL locale 配置無效");
+            if(!imp)continue;
             if(l.modern)return callback(ptr(ptr(imp)+2*l.p),{imp},1);
-            const auto n=memory.load(GuestAddress{imp+l.p},l.reference_bits());if(n)memory.store(GuestAddress{imp+l.p},l.reference_bits(),n-1);
+            if(imp && msvcp_streambuf::adjust_legacy_reference(stream_memory,imp,false))return callback(ptr(ptr(imp)),{imp,1},2);
         }
         if(op.output&1U){if(!free_heap(memory,op.object-((op.output&2U)?l.p:0),state))throw HostCallFault("STL ios 配置無效");}return finish(op.final_result);
     }
     if(op.kind=="locinfo_construct" || op.kind=="locinfo_destroy"){
-        const auto yarns=op.object+(x86_?4U:8U);const auto yarn_size=2*l.p;const auto old=yarns+4*yarn_size,new_name=old+yarn_size;
+        const auto count=msvcp_locinfo_lifetime::yarn_count(op.service.family);
+        const bool wide_saved=msvcp_locinfo_lifetime::wide_saved_name(op.service.family);
+        const auto saved_api=wide_saved?"_wsetlocale":"setlocale";
+        const auto yarns=op.object+l.p;const auto yarn_size=2*l.p;const auto old=yarns+(count-2)*yarn_size,new_name=old+yarn_size;
         const auto family="msvcp140.dll";
         // op.skip：靜態 _Locinfo_ctor／_Locinfo_dtor，鎖與 _Yarn 的生命週期都在客體內聯程式碼；名稱空白時恢復為系統預設 locale。
         const auto replace_name=[&](std::uint64_t at,std::uint64_t text){if(op.skip)if(const auto previous=ptr(at))(void)free_heap(memory,previous,state);put(at,text);};
         if(op.kind=="locinfo_construct"){
             if(!op.phase){op.phase=1;if(!op.skip)return callback(resolve(family,x86_?"??0_Lockit@std@@QAE@H@Z":"??0_Lockit@std@@QEAA@H@Z").value,{op.object,0},1);}
-            if(op.phase==1){op.phase=2;return callback(resolve("crt","_wsetlocale").value,{0,0},2,false);}
-            if(op.phase==2){replace_name(old,value?crt_duplicate_string(memory,value,true):0);op.phase=3;
+            if(op.phase==1){op.phase=2;return callback(resolve("crt",saved_api).value,{0,0},2,false);}
+            if(op.phase==2){replace_name(old,value?crt_duplicate_string(memory,value,wide_saved):0);op.phase=3;
                 if(op.buffer)return callback(resolve("crt","setlocale").value,{0,op.buffer},3,false);value=0;}
             if(value)replace_name(new_name,crt_duplicate_string(memory,value));
             else{const auto star=allocate_heap(memory,2);if(star){memory.store(GuestAddress{star},16,'*');replace_name(new_name,star);}}
-            return finish(op.object);
+            return finish(op.skip || op.service.symbol.starts_with("??_F")?0:op.object);
         }
-        if(!op.phase){op.phase=1;return callback(resolve("crt","_wsetlocale").value,{0,ptr(old)?ptr(old):m.empty_wide14},1,false);}
+        if(!op.phase){op.phase=1;return callback(resolve("crt",saved_api).value,{0,ptr(old)?ptr(old):m.empty_wide14},1,false);}
         if(op.skip)return finish(0);
-        if(op.phase==1){for(unsigned i=0;i<6;++i){const auto at=yarns+i*yarn_size,text=ptr(at);if(text)(void)free_heap(memory,text,state);put(at,0);}op.phase=2;
+        if(op.phase==1){for(unsigned i=0;i<count;++i){const auto at=yarns+i*yarn_size,text=ptr(at);if(text)(void)free_heap(memory,text,state);put(at,0);}op.phase=2;
             return callback(resolve(family,x86_?"??1_Lockit@std@@QAE@XZ":"??1_Lockit@std@@QEAA@XZ").value,{op.object},2);}
+        return finish(0);
+    }
+    if(op.kind=="future_rethrow"){
+        if(op.phase==0){
+            op.phase=1;
+            return callback(resolve("msvcp140.dll",x86_?"?__ExceptionPtrRethrow@@YAXPBX@Z":"?__ExceptionPtrRethrow@@YAXPEBX@Z").value,{op.object},1,false);
+        }
+        if(op.phase==1){
+            op.phase=2;
+            return callback(resolve("msvcp140.dll",x86_?"?__ExceptionPtrDestroy@@YAXPAX@Z":"?__ExceptionPtrDestroy@@YAXPEAX@Z").value,{op.object},2,false);
+        }
         return finish(0);
     }
     if(op.kind=="exception_release"){
@@ -2336,12 +4026,254 @@ std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,
         put(owner+2*l.p,0);put(owner+3*l.p,0);put(owner+4*l.p+8,0);s.owned_locale_imps.erase(owner);
         if(flags&1U)(void)free_heap(memory,owner,state);return finish(owner);
     }
-    if(op.ios && l.version!=60 && (op.kind=="complex_input" || op.kind=="number" || op.kind=="getline" || op.kind=="peek" || op.kind=="istream_get" || op.kind=="putback" || op.kind=="ignore" || op.kind=="istream_read" || op.kind=="tellg" || op.kind=="seekg_offset" || op.kind=="seekg" || op.kind=="seekp" || op.kind=="tellp" || op.kind.starts_with("ostream_") ||
-                   op.kind=="istream_sync" || op.kind=="readsome" || op.kind=="istream_buffer" || op.kind=="seekp_offset") && !op.lock_started && op.buffer){
+    if(op.input && !op.field_widened){
+        if(!op.input->widen.empty()){
+            if(returned!=65)return callback(resolve(op.input->dll,op.input->widen).value,{op.ios,'\n'},65);
+            op.delimiter=value&(l.element==1?0xffU:0xffffU);
+        }
+        op.field_widened=true;op.buffer=ptr(op.ios+l.ios_size);
+        memory.store(GuestAddress{op.object+l.count_offset()},l.stream_bits(),0);
+        if(op.input->backs_up()){
+            op.putback_state=static_cast<unsigned>(memory.load(GuestAddress{op.ios+l.state},32));
+            op.failure_bits=msvcp_ios::change_state(state_memory,op.ios,{l.p,l.version},msvcp_ios::Change::ClearStream,op.putback_state&~1U).exception;
+            if(op.failure_bits)return finish(op.object);
+        }
+    }
+    const bool default_line=op.string_field && op.string_field->method==msvcp_string_stream::Method::Line;
+    if(op.string_field && returned==70){op.numeric_ctype=value;op.field_lookup_done=true;}
+    if(default_line && !op.field_widened){
+        if(!op.field_lookup_done)return callback(resolve(msvcp_string_stream::lookup,op.service.family).value,{op.ios,op.string_field->kind},70,false);
+        if(returned==71){op.delimiter=value;op.field_widened=true;}
+        else if(l.version==60 && l.element==1)op.field_widened=true;
+        else return callback(ptr(ptr(op.numeric_ctype)+(l.element==1?6U:10U)*l.p),{op.numeric_ctype,'\n'},71);
+    }
+    const auto field_body=[&](const std::string& name){
+        const auto base=msvcp90_string::image_address(x86_);
+        return base+runtime_.builtin_images.at(base).export_names.at(name);
+    };
+    // C 字串長度與補位量在 sentry 前決定，tie 的 flush 可能改變欄寬。
+    if(op.string_field && op.string_field->method==msvcp_string_stream::Method::PutText && !op.phase){
+        if(returned!=73)return callback(field_body(l.element==1?"str_putlengthd":"str_putlengthw"),{op.output},73,false);
+        op.limit=x86_?static_cast<std::uint32_t>(value):value;
+        const auto width=memory.load(GuestAddress{op.ios+l.width},l.stream_bits());
+        const bool positive=!(width>>(l.stream_bits()-1));
+        op.count=positive && width>op.limit?width-op.limit:0;
+        op.phase=1;
+    }
+    if(op.position && op.failure_bits)return finish(op.object);
+    if(op.ios && l.version!=60 && (op.kind=="istream_ws" || op.kind=="istream_string" || op.kind=="complex_input" || op.kind=="number" || op.kind=="getline" || op.kind=="peek" || op.kind=="istream_get" || op.kind=="putback" || op.kind=="ignore" || op.kind=="istream_read" || op.position || op.kind.starts_with("ostream_") ||
+                   op.kind=="istream_sync" || op.kind=="readsome" || op.kind=="istream_buffer") && !op.lock_started && op.buffer){
         op.lock_started=true;return virt(1,{},10);
     }
-    if(returned==10)op.locked=true;
-    if(returned==11 && !l.modern && static_cast<std::uint32_t>(value)==UINT32_MAX){
+    if(returned==10){op.locked=true;op.locked_buffer=op.buffer;}
+    if(op.string_field && op.string_field->character_field()){
+        using Method=msvcp_string_stream::Method;
+        const auto& entry=*op.string_field;
+        const bool array=entry.method==Method::PutText || entry.method==Method::GetText;
+        if(!op.started){
+            op.started=true;
+            const auto fn=resolve(entry.module,entry.prefix).value;
+            if(entry.output())return callback(fn,{op.object},80);
+            return callback(fn,{op.object,0},80);
+        }
+        if(returned==72){if(value)setstate(static_cast<unsigned>(value));return finish(op.object);}
+        if(returned==80 && (!(value&255U) || !ptr(op.ios+l.ios_size))){
+            if(entry.method==Method::GetText)memory.store(GuestAddress{op.output},l.character_bits(),0);
+            if(entry.method==Method::PutChar || entry.method==Method::GetText)
+                memory.store(GuestAddress{op.ios+l.width},l.stream_bits(),0);
+            if(entry.method==Method::PutText)setstate(4);
+            else if(!entry.output())setstate(2);
+            return finish(op.object);
+        }
+        const auto suffix=std::to_string(l.version)+(l.element==1?"d":"w");
+        if(entry.output())return callback(field_body("str_putraw"+suffix),{op.ios,op.output,array?op.limit:1,op.count,!array},72,false);
+        if(array && !op.field_lookup_done)
+            return callback(resolve(msvcp_string_stream::lookup,entry.module).value,{op.ios,entry.kind},70,false);
+        if(array){
+            op.scratch=allocate_heap(memory,l.p);
+            if(!op.scratch)throw std::bad_alloc();
+            put(op.scratch,0);
+        }
+        return callback(field_body("str_getraw"+suffix),{op.ios,op.output,op.numeric_ctype,op.scratch},72,false);
+    }
+    if(op.number_member){
+        const auto& e=*op.number_member;
+        const unsigned extra=l.version==80?1U:0U;
+        if(!op.started){
+            op.started=true;
+            const auto target=resolve(e.type->dll,e.prefix).value;
+            if(e.input())return callback(target,{op.object,0},80);
+            return callback(target,{op.object},80);
+        }
+        if(e.input() && returned==86){
+            const auto code=e.overload->code;
+            unsigned flags=static_cast<unsigned>(memory.load(GuestAddress{op.scratch+128},32));
+            if(code=="F" || code=="H"){
+                const auto n=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(memory.load(GuestAddress{op.scratch+132},32)));
+                const auto bounded=code=="F"?std::clamp(n,-32768,32767):n;
+                if(n!=bounded)flags|=2;
+                if(code!="F" || l.version>=100 || !(flags&2U))
+                    memory.store(GuestAddress{op.output},code=="F"?16:32,static_cast<std::uint32_t>(bounded));
+            }
+            if(flags)setstate(flags);
+            return finish(op.object);
+        }
+        if(returned==17){
+            if(memory.load(GuestAddress{op.scratch+extra*l.p},8))setstate(4);
+            return finish(op.object);
+        }
+        if(returned==80 && !(value&255U))return finish(op.object);
+        auto cell=builtin_constant_address(e.type->dll,e.id);
+        if(!cell.value && l.version>=120)cell=GuestAddress{m.data14.at(e.id)};
+        if(!memory.mapped(cell)){
+            std::vector<std::uint64_t> loaded;
+            load_module(memory,utf8_to_utf16(e.type->dll),0,loaded,{},&state);
+        }
+        const auto id=ptr(cell.value);
+        if(!id && returned!=85){
+            const auto& convert=msvcp_locale_ids::methods[3];
+            return callback(resolve(e.type->dll,x86_?convert.win32:convert.win64).value,{cell.value},85);
+        }
+        const auto loc=l.version==60?op.ios+l.locale:ptr(op.ios+l.locale);
+        const auto imp=ptr(loc+l.locale_pointer());
+        const auto facet_at=[&](std::uint64_t owner){
+            return owner && id<ptr(owner+3*l.p)?ptr(ptr(owner+2*l.p)+id*l.p):std::uint64_t{};
+        };
+        auto facet=facet_at(imp);
+        if(!facet && memory.load(GuestAddress{imp+4*l.p+4},8)){
+            const auto global=l.version<100?ptr(s.classic[msvcp_classic::row(l.version)].current):
+                l.version==100?s.global:l.version==110?s.stream_global11:m.global14;
+            facet=facet_at(global);
+        }
+        op.buffer=ptr(op.ios+l.ios_size);
+        const auto fill=memory.load(GuestAddress{op.ios+l.ios_size+2*l.p},l.character_bits());
+        const auto flags=memory.load(GuestAddress{op.ios+l.flags},32);
+        unsigned slot=e.overload->slot;
+        const auto code=e.overload->code;
+        if(e.input()){
+            op.scratch=allocate_heap(memory,192);
+            if(!op.scratch){op.allocation_failure=true;return finish(op.object);}
+            memory.fill(GuestAddress{op.scratch},0,192);
+            const auto first=op.scratch+32,last=op.scratch+64;
+            put(first+extra*l.p,op.buffer);
+            const auto& tables=m.tables14[l.element!=1];
+            const bool vc6=l.version==60 && x86_;
+            std::uint64_t target;
+            if(!facet || (l.modern && (ptr(facet)==tables.num_get || ptr(facet)==tables.num_get16)) || (vc6 && (slot==5 || slot==6))){
+                const auto image=msvcp_iostream::image_address(x86_);
+                const auto routine=msvcp_numeric_dispatch::base_input_routine(l.version,e.type->kind,slot);
+                target=image+runtime_.builtin_images.at(image).export_names.at(routine);
+                if(!facet)facet=op.scratch+144;
+            }else{
+                const auto offset=l.modern?slot+2:vc6 && slot>6?slot-2:slot;
+                target=ptr(ptr(facet)+offset*l.p);
+            }
+            std::vector<std::uint64_t> args{facet,op.scratch};
+            if(x86_){
+                for(const auto iter:{first,last})for(unsigned i=0;i<2+extra;++i)args.push_back(ptr(iter+i*l.p));
+            }else args.insert(args.end(),{first,last});
+            const bool temporary=code=="F" || code=="H";
+            if(temporary){
+                const auto old=memory.load(GuestAddress{op.output},code=="F"?16:32);
+                const auto promoted=code=="F"?static_cast<std::uint32_t>(static_cast<std::int16_t>(old)):static_cast<std::uint32_t>(old);
+                memory.store(GuestAddress{op.scratch+132},32,promoted);
+            }
+            args.insert(args.end(),{op.ios,op.scratch+128,temporary?op.scratch+132:op.output});
+            return callback(target,std::move(args),86);
+        }
+        if(code=="F"){
+            const auto short_value=static_cast<std::uint16_t>(op.count);
+            const auto base=flags&0xe00U;
+            op.count=base==0x400 || base==0x800?short_value:static_cast<std::uint32_t>(static_cast<std::int32_t>(std::bit_cast<std::int16_t>(short_value)));
+        }else if(code=="G")op.count=static_cast<std::uint16_t>(op.count);
+        else if(slot==6 || slot==7)op.count=static_cast<std::uint32_t>(op.count);
+        else if(slot==8)op.count=static_cast<std::uint8_t>(op.count)!=0;
+        op.scratch=allocate_heap(memory,96);
+        if(!op.scratch){op.allocation_failure=true;return finish(op.object);}
+        memory.fill(GuestAddress{op.scratch},0,96);
+        const bool old_table=l.version==60 && x86_;
+        const auto& standard=m.tables14[l.element!=1];
+        const bool builtin=(!facet || (l.version==110 && (ptr(facet)==standard.num_put || ptr(facet)==standard.num_put16)));
+        std::uint64_t target;
+        if(builtin || (old_table && (slot==4 || slot==5))){
+            // 基底的非 boolalpha 路徑呼叫 long 的虛擬槽。未安裝自訂 facet 時直接使用同版基底。
+            if(builtin && slot==8 && !(flags&0x4000U) && l.version!=60)slot=7;
+            const auto base=msvcp_numeric_dispatch::base_image_address(x86_);
+            const auto routine="npbase"+std::to_string(l.version)+"_"+std::to_string(e.type->kind)+"_"+std::to_string(slot);
+            target=base+runtime_.builtin_images.at(base).export_names.at(routine);
+            if(!facet)facet=op.scratch+64; // 舊版基底的 classic _Cvtvec 為零。
+        }else{
+            const auto offset=l.version>=110?slot+2:old_table && slot>5?slot-2:slot;
+            target=ptr(ptr(facet)+offset*l.p);
+        }
+        const auto iterator=op.scratch+32;
+        put(iterator+(extra+1)*l.p,op.buffer);
+        std::vector<std::uint64_t> args{facet,op.scratch};
+        if(x86_){
+            if(extra)args.push_back(0);
+            args.insert(args.end(),{0,op.buffer});
+        }else args.push_back(iterator);
+        args.insert(args.end(),{op.ios,fill,op.count});
+        const auto mask=x86_ && slot>=2 && slot<=5?1U<<(args.size()-1):0;
+        return callback(target,std::move(args),17,true,mask);
+    }
+    if(op.manipulator && op.manipulator->transfer()){
+        const bool input=op.manipulator->method==msvcp_istream_manip::Method::ExtractBuffer;
+        const auto complete=[&](unsigned flags){
+            if(!input)memory.store(GuestAddress{op.ios+l.width},l.stream_bits(),0);
+            if(flags)setstate(flags);
+            return finish(op.object);
+        };
+        if(!op.started){
+            op.started=true;
+            const auto prefix=resolve(op.manipulator->dll,op.manipulator->buffer_member).value;
+            if(input)return callback(prefix,{op.object,0},80);
+            return callback(prefix,{op.object},80);
+        }
+        if(returned==80){
+            op.buffer=ptr(op.ios+l.ios_size);
+            if(!(value&255U) || !op.limit || !op.buffer)return complete(!input && !op.limit?4U:2U);
+        }
+        const auto src=input?op.buffer:op.limit,dst=input?op.limit:op.buffer;
+        using IO=msvcp_streambuf::BufferedIO<msvcp_streambuf::HostMemory>;
+        const IO source{{stream_memory,src,l.buffer_layout(),l.element}},sink{{stream_memory,dst,l.buffer_layout(),l.element}};
+        const auto read_virtual=[&](unsigned slot,unsigned next){
+            return callback(ptr(ptr(src)+l.slot(slot)*l.p),{src},next);
+        };
+        const auto end=[&]{return complete((input?1U:0U)|(op.count?0U:2U));};
+        if(returned==81){
+            if(!value)return end();
+            source.cursor.advance(false,static_cast<int>(value),false);
+            sink.cursor.advance(true,static_cast<int>(value),false);
+            op.count=1;
+        }
+        if(returned==84 && (value&l.int_mask())==l.eof())return end();
+        bool peeked=returned==82,written=returned==83;
+        if(written && (value&l.int_mask())==l.eof())return complete((input?0U:4U)|(op.count?0U:2U));
+        for(;;){
+            if(!written){
+                const auto readable=source.cursor.available(false),writable=sink.cursor.available(true);
+                const auto span=std::min(readable,writable);
+                if(!peeked && span>1 &&
+                   source.cursor.slot(l.next_indirect(false))!=sink.cursor.slot(l.next_indirect(true)) &&
+                   source.cursor.slot(l.count_indirect(false))!=sink.cursor.slot(l.count_indirect(true))){
+                    const auto base=msvcp90_string::image_address(x86_);
+                    const auto scan=runtime_.builtin_images.at(base).export_names.at(l.element==1?"input_span_d":"input_span_w");
+                    return callback(base+scan,{sink.cursor.next(true),source.cursor.next(false),static_cast<unsigned>(span),UINT32_MAX},81,false);
+                }
+                if(!peeked && readable<=0)return read_virtual(6,82);
+                const auto unit=peeked?value&l.int_mask():source.peek();
+                peeked=false;
+                if(unit==l.eof())return end();
+                if(writable<=0)return callback(ptr(ptr(dst)+l.slot(3)*l.p),{dst,unit},83);
+                sink.put(static_cast<unsigned>(unit));
+            }
+            written=false;op.count=1;
+            if(source.cursor.available(false)<=0)return read_virtual(7,84);
+            source.cursor.advance(false,1,false);
+        }
+    }
+    if(returned==11 && !op.position && !op.input && !op.manipulator && !l.modern && static_cast<std::uint32_t>(value)==UINT32_MAX){
         const auto at=op.tie_ios+l.state;memory.store(GuestAddress{at},32,memory.load(GuestAddress{at},32)|4U);
     }
     if(op.kind=="getline_delimiter"){
@@ -2362,38 +4294,40 @@ std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,
         }
         if(op.output&1U){if(!free_heap(memory,op.object-((op.output&2U)?l.p:0),state))throw HostCallFault("STL streambuf 配置無效");}return finish(op.final_result);
     }
-    if(op.kind=="sgetc")return returned?finish(value&l.int_mask()):available(false)>0?finish(memory.load(GuestAddress{ptr(position_address(false))},l.character_bits())):virt(6,{},1);
+    if(op.kind=="sgetc")return returned?finish(value&l.int_mask()):available(false)>0?finish(stream_io().peek()):virt(6,{},1);
     if(op.kind=="sputc"){
         if(returned)return finish(value&l.int_mask());
         if(available(true)<=0)return virt(3,{op.output},1);
-        memory.store(GuestAddress{ptr(position_address(true))},l.character_bits(),op.output);consume(true);return finish(op.output);
+        stream_io().put(static_cast<unsigned>(op.output));return finish(op.output);
     }
     if(op.kind=="sputn" || op.kind=="sgetn")return returned?finish(value,!l.legacy):virt(op.kind=="sputn"?9:8,{op.output,op.limit},1);
     if(op.kind=="uflow" || op.kind=="StreamUflow"){
         if(returned && (value&l.int_mask())==l.eof())return finish(l.eof());
-        if(returned){const auto c=memory.load(GuestAddress{ptr(position_address(false))},l.character_bits());consume(false);return finish(c);}
+        if(returned)return finish(stream_io().take());
         return virt(6,{},1);
     }
     if(op.kind=="snextc"){
         if(returned==2)return finish(value&l.int_mask());
         if(returned==1 && (value&l.int_mask())==l.eof())return finish(l.eof());
-        if(!returned){if(available(false)>0)consume(false);else return virt(7,{},1);}
-        return available(false)>0?finish(memory.load(GuestAddress{ptr(position_address(false))},l.character_bits())):virt(6,{},2);
+        if(!returned){
+            const auto io=stream_io();const auto n=io.cursor.available(false);
+            if(n>1)return finish(io.read(io.cursor.advance(false,1,true)));
+            if(n<=0)return virt(7,{},1);
+            if(io.take()==l.eof())return finish(l.eof());
+        }
+        return available(false)>0?finish(stream_io().peek()):virt(6,{},2);
     }
     if(op.kind=="read" || op.kind=="write"){
         const bool output=op.kind=="write";
         if(returned){if((value&l.int_mask())==l.eof())return finish(op.count,true);if(!output)memory.store(GuestAddress{op.output+op.count*l.element},l.character_bits(),value);++op.count;}
         while(op.count<op.limit){
-            if(available(output)>0){const auto position=ptr(position_address(output));const auto n=std::min<std::uint64_t>(op.limit-op.count,static_cast<unsigned>(available(output)));
-                const auto bytes=n*l.element,other=op.output+op.count*l.element;
-                memory.move(GuestAddress{output?position:other},GuestAddress{output?other:position},static_cast<std::size_t>(bytes));
-                put(position_address(output),position+bytes);memory.store(GuestAddress{count_address(output)},32,static_cast<std::uint32_t>(available(output))-static_cast<std::uint32_t>(n));op.count+=n;
-            }
-            else return virt(output?3:7,output?std::vector<std::uint64_t>{memory.load(GuestAddress{op.output+op.count*l.element},l.character_bits())}:std::vector<std::uint64_t>{},1);
+            const auto at=op.output+op.count*l.element;
+            if(const auto n=stream_io().copy_buffered(output,at,op.limit-op.count))op.count+=n;
+            else return virt(output?3:7,output?std::vector<std::uint64_t>{stream_io().read(at)}:std::vector<std::uint64_t>{},1);
         }
         return finish(op.count,true);
     }
-    const bool prefix=op.kind=="prefix",number=op.kind=="number" || op.kind=="num_get",line=op.kind=="getline";
+    const bool prefix=op.kind=="prefix",number=op.kind=="number" || op.kind=="number_field" || op.kind=="num_get",line=op.kind=="getline";
     const auto stream_facet=[&](unsigned id){
         // locale 自身沒有此 facet 時依序退回全域與 classic，與 _Getfacet 相同。
         const auto locale=ptr(op.ios+l.locale);
@@ -2410,28 +4344,37 @@ std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,
     };
     if(!op.started){
         op.started=true;
-        if(op.kind=="seekg_offset" || op.kind=="seekg"){const auto at=op.ios+l.state;memory.store(GuestAddress{at},32,memory.load(GuestAddress{at},32)&~1U);}
         const auto initial_state=memory.load(GuestAddress{op.ios+l.state},32);
-        const bool output_position=op.kind=="seekp" || op.kind=="tellp" || op.kind=="seekp_offset";
-        if((output_position?(initial_state&6U):initial_state) || !op.buffer){
-            if(op.kind=="prefix_output")return finish(0); // opfx 不改變狀態，只回傳 good()。
-            if(output_position){
-                if(op.kind=="tellp"){memory.fill(GuestAddress{op.output},0,24);memory.store(GuestAddress{op.output},64,UINT64_MAX);return finish(op.output);}
+        const bool output_position=op.position && !op.position->input;
+        if(op.kind=="istream_sync"){
+            // sentry 檢查仍設定 failbit；sync 接著取目前的 rdbuf，即使 sentry 回傳 false。
+            if(initial_state)setstate(2);
+            if(op.failure_bits)return finish(UINT32_MAX);
+        }else if((output_position?(initial_state&6U):initial_state) || !op.buffer){
+            if(op.kind=="prefix_output")return finish(0);
+            if(op.position){
+                if(op.position->input)setstate(2);
+                if(op.position->method==msvcp_stream_position::Method::Tell){
+                    write_invalid_position(memory,op.output);return finish(op.output);
+                }
                 return finish(op.object);
             }
             if(op.kind=="ostream_suffix")return finish(0);
             if(op.kind=="ostream_flush")return finish(op.object);
             // operator<<(basic_streambuf*)：sentry 失敗時沒有複製任何字元，與 MSVC 相同清 width 並設 failbit（來源為空設 badbit）。
             if(op.kind=="ostream_buffer"){memory.store(GuestAddress{op.ios+l.width},l.stream_bits(),0);setstate(op.limit?2:4);return finish(op.object);}
+            if(op.string_field && (op.string_field->method==msvcp_string_stream::Method::Insert || op.string_field->method==msvcp_string_stream::Method::Extract))
+                memory.store(GuestAddress{op.ios+l.width},l.stream_bits(),0);
             if(op.kind.starts_with("ostream_")){setstate(4);return finish(op.object);}
             if(op.kind=="getline" && op.limit)memory.store(GuestAddress{op.output},l.character_bits(),0);
-            setstate(2);if(op.kind=="tellg"){memory.write(GuestAddress{op.output},std::array<std::uint8_t,24>{});memory.store(GuestAddress{op.output},64,UINT64_MAX);return finish(op.output);}
-            // sync：sentry 失敗回 0，沒有 rdbuf 回 -1；readsome 回 gcount（0）。
-            if(op.kind=="istream_sync")return finish(op.buffer?0:UINT32_MAX);
-            if(op.kind=="readsome")return finish(0,!l.legacy);
+            setstate(2);
+            if(op.kind=="readsome")return finish_readsome();
             return finish(prefix?0:op.kind=="peek" || (op.kind=="istream_get" && !op.output)?l.eof():op.object);}
         op.skip=op.skip && (memory.load(GuestAddress{op.ios+l.flags},32)&1U);
         if(const auto tied=ptr(op.ios+l.ios_size+l.p);tied && tied!=op.object && !initial_state){
+            if(op.position)return callback(resolve(op.position->dll,op.position->flush).value,{tied},11);
+            if(op.input)return callback(resolve(op.input->dll,op.input->flush).value,{tied},11);
+            if(op.manipulator)return callback(resolve(op.manipulator->dll,op.manipulator->flush).value,{tied},11);
             op.tie_ios=tied+static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(memory.load(GuestAddress{ptr(tied)+4},32))));const auto tied_buffer=ptr(op.tie_ios+l.ios_size);
             if(l.modern){
                 const std::string character=l.element==1?"D":"_W";
@@ -2440,6 +4383,37 @@ std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,
             }
             if(tied_buffer && !memory.load(GuestAddress{op.tie_ios+l.state},32))return callback(ptr(ptr(tied_buffer)+l.slot(13)*l.p),{tied_buffer},11);
         }
+    }
+    if(op.input){
+        op.buffer=ptr(op.ios+l.ios_size);
+        if((!op.buffer && (!op.input->block_read() || returned==10 || returned==11)) || (returned==11 && memory.load(GuestAddress{op.ios+l.state},32))){
+            if(op.input->array() && op.limit)memory.store(GuestAddress{op.output},l.character_bits(),0);
+            setstate(2);if(op.input->readsome())return finish_readsome();
+            return finish(op.input->scalar()?l.eof():op.object);
+        }
+    }
+    if(op.kind=="istream_ws"){
+        const auto& e=*op.manipulator;
+        if(returned==72){if(value)setstate(static_cast<unsigned>(value));return finish(op.object);}
+        if(memory.load(GuestAddress{op.ios+l.state},32)){setstate(2);return finish(op.object);}
+        if(returned!=70)return callback(resolve(msvcp_string_stream::lookup,e.dll).value,{op.ios,e.unit},70,false);
+        const auto buffer=ptr(op.ios+l.ios_size);
+        if(!buffer){setstate(4);return finish(op.object);}
+        const auto image=msvcp90_string::image_address(x86_);
+        const auto fn=image+runtime_.builtin_images.at(image).export_names.at(e.body);
+        return callback(fn,{buffer,value,resolve(e.dll,e.classify).value,8U},72,false);
+    }
+    if(op.string_field){
+        using Method=msvcp_string_stream::Method;
+        if(returned==72){if(value)setstate(static_cast<unsigned>(value));return finish(op.object);}
+        const auto method=op.string_field->method;
+        if(method==Method::Extract && !op.field_lookup_done)
+            return callback(resolve(msvcp_string_stream::lookup,op.service.family).value,{op.ios,op.string_field->kind},70,false);
+        const auto image=msvcp90_string::image_address(x86_);
+        const auto entry=std::string(method==Method::Insert?"str_put":"str_get")+std::to_string(l.version)+(l.element==1?"d":"w");
+        const auto fn=image+runtime_.builtin_images.at(image).export_names.at(entry);
+        if(method==Method::Insert)return callback(fn,{op.ios,op.output},72,false);
+        return callback(fn,{op.ios,op.output,op.numeric_ctype,method!=Method::Extract,op.delimiter},72,false);
     }
     if(op.kind=="complex_input"){
         using Field=msvcp_detail::ComplexField;
@@ -2461,7 +4435,7 @@ std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,
             if(available(false)>0)consume(false);
             else return virt(7,{},2);
         }
-        if(!op.throw_failure){
+        if(!op.failure_bits){
             const auto scalar=static_cast<std::uint8_t>(op.numeric_value.type==msvcp_detail::NumberType::Floating32?32:64);
             memory.check(GuestAddress{op.output},scalar/4,Access::Write);
             memory.store(GuestAddress{op.output},scalar,field.real);
@@ -2469,21 +4443,32 @@ std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,
         }
         return finish(op.object);
     }
-    if(op.kind=="seekg"){
-        if(returned==1){if((l.stream_bits()==32?memory.load(GuestAddress{op.scratch},32)==UINT32_MAX:memory.load(GuestAddress{op.scratch},64)==UINT64_MAX) && !memory.load(GuestAddress{op.scratch+8},64))setstate(2);return finish(op.object);}
-        if(memory.load(GuestAddress{op.ios+l.state},32)&6U)return finish(op.object);
-        std::vector<std::uint64_t> args{op.scratch};
-        if(x86_)for(unsigned i=0;i<6;++i)args.push_back(memory.load(GuestAddress{op.scratch+24+4*i},32));else args.push_back(op.scratch+24);
-        args.push_back(1);return virt(11,std::move(args),1);
-    }
-    if(op.kind=="seekp" || op.kind=="tellp"){
-        const bool query=op.kind=="tellp";
-        if(returned==1){if(query){memory.move(GuestAddress{op.output},GuestAddress{op.scratch},24);return finish(op.output);}
-            if((l.stream_bits()==32?static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(memory.load(GuestAddress{op.scratch},32)))):memory.load(GuestAddress{op.scratch},64))+memory.load(GuestAddress{op.scratch+8},64)==UINT64_MAX)setstate(2);return finish(op.object);}
-        if(memory.load(GuestAddress{op.ios+l.state},32)&6U || !op.buffer){if(query){memory.write(GuestAddress{op.output},std::array<std::uint8_t,24>{});memory.store(GuestAddress{op.output},64,UINT64_MAX);}return finish(query?op.output:op.object);}
-        if(query)return virt(10,{op.scratch,0,1,2},1);
-        std::vector<std::uint64_t> args{op.scratch};if(x86_)for(unsigned i=0;i<6;++i)args.push_back(memory.load(GuestAddress{op.scratch+24+i*4},32));else args.push_back(op.scratch+24);
-        args.push_back(2);return virt(11,std::move(args),1);
+    if(op.position){
+        using msvcp_stream_position::Method;
+        const auto& e=*op.position;
+        op.buffer=ptr(op.ios+l.ios_size);
+        if(returned==1){
+            if(e.method==Method::Tell)return finish(op.output);
+            const auto width=l.stream_bits();
+            const auto off=memory.load(GuestAddress{op.scratch},width),pos=memory.load(GuestAddress{op.scratch+8},64);
+            const auto displacement=width==32?static_cast<std::uint64_t>(static_cast<std::int32_t>(off)):off;
+            if(pos+displacement==UINT64_MAX)setstate(2);
+            return finish(op.object);
+        }
+        const auto flags=memory.load(GuestAddress{op.ios+l.state},32);
+        if(!op.buffer || (flags&6U)){
+            if(e.method!=Method::Tell)return finish(op.object);
+            write_invalid_position(memory,op.output);return finish(op.output);
+        }
+        const auto target=resolve(e.dll,e.buffer_member).value;const unsigned mode=e.input?1U:2U;
+        if(e.method==Method::Position){
+            std::vector<std::uint64_t> args{op.buffer,op.scratch};
+            if(x86_)for(unsigned i=0;i<sizeof(msvcp_streambuf::Position);i+=4)args.push_back(memory.load(GuestAddress{op.scratch+32+i},32));
+            else args.push_back(op.scratch+32);
+            args.push_back(mode);return callback(target,std::move(args),1);
+        }
+        const bool tell=e.method==Method::Tell;
+        return callback(target,{op.buffer,tell?op.output:op.scratch,tell?0:op.output,tell?1:op.limit,mode},1,true,l.stream_bits()==64?4U:0U);
     }
     if(op.kind.starts_with("ostream_")){
         if(op.kind=="ostream_buffer"){
@@ -2535,6 +4520,19 @@ std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,
             if(x86_)args={op.limit,op.scratch,0,op.buffer,op.ios,fill,op.count};else args={op.limit,op.scratch,op.scratch+16,op.ios,fill,op.count};
             return callback(ptr(ptr(op.limit)+op.output*l.p),std::move(args),17,true,x86_ && op.final_wide?64U:0U);
         }
+        if(op.kind=="ostream_write" && op.manipulator){
+            op.buffer=ptr(op.ios+l.ios_size);
+            if(returned==1){
+                const auto written=l.stream_bits()==32?static_cast<std::uint32_t>(value):value;
+                if(written!=op.limit)setstate(4);
+            }else if(!op.buffer || memory.load(GuestAddress{op.ios+l.state},32))setstate(4);
+            else if(op.limit){
+                const auto target=resolve(op.manipulator->dll,op.manipulator->buffer_member).value;
+                const bool wide=l.stream_bits()==64;
+                return callback(target,{op.buffer,op.output,op.limit},1,true,wide?4U:0U,wide);
+            }
+            return finish(op.object);
+        }
         if(returned==1){
             if(op.kind=="ostream_flush"){if(static_cast<std::uint32_t>(value)==UINT32_MAX)setstate(4);}
             else if(op.kind=="ostream_put"){if((value&l.int_mask())==l.eof())setstate(4);}
@@ -2547,58 +4545,70 @@ std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,
         if(op.kind=="ostream_put"){
             if(available(true)<=0)return virt(3,{op.output},1);
             memory.store(GuestAddress{ptr(position_address(true))},l.character_bits(),op.output);consume(true);op.phase=1;
+            if(op.output==l.eof())setstate(4);
             return finish(op.object);
         }
         if(op.limit>INT64_MAX){setstate(4);return finish(op.object);}
         return virt(9,{op.output,op.limit},1);
     }
     if(op.kind=="istream_read"){
-        if(returned==1){const auto count=value<=op.limit?value:0;memory.store(GuestAddress{op.object+l.count_offset()},l.stream_bits(),count);if(count!=op.limit)setstate(3);return finish(op.object);}
-        if(!op.limit || op.limit>INT64_MAX)return finish(op.object);
-        if(l.legacy)return callback(ptr(ptr(op.buffer)+7*l.p),{op.buffer,op.output,x86_?UINT32_MAX:UINT64_MAX,op.limit},1);
-        return virt(8,{op.output,op.limit},1);
+        const bool wide=l.stream_bits()==64;
+        if(returned==1){
+            const auto got=wide?value:static_cast<std::uint32_t>(value);
+            memory.store(GuestAddress{op.object+l.count_offset()},l.stream_bits(),got);
+            if(got!=op.limit)setstate(3);
+            return finish(op.object);
+        }
+        if(!op.limit)return finish(op.object);
+        const auto target=resolve(op.input->dll,op.input->buffer_member).value;
+        if(l.version==80 || l.version==90)return callback(target,{op.buffer,op.output,op.read_capacity,op.limit},1,true,wide?8U:0U,wide);
+        return callback(target,{op.buffer,op.output,op.limit},1,true,wide?4U:0U,wide);
     }
     if(op.kind=="prefix_output")return finish(memory.load(GuestAddress{op.ios+l.state},32)==0);
     if(op.kind=="istream_sync"){
         // rdbuf()->pubsync()：回 -1 時設 badbit 並回 -1，否則 0。
         if(returned==24){if(static_cast<std::uint32_t>(value)==UINT32_MAX){setstate(4);return finish(UINT32_MAX);}return finish(0);}
-        return virt(13,{},24);
+        op.buffer=ptr(op.ios+l.ios_size);
+        if(!op.buffer)return finish(UINT32_MAX);
+        return callback(resolve(op.manipulator->dll,op.manipulator->buffer_member).value,{op.buffer},24);
     }
     if(op.kind=="readsome"){
-        // in_avail：讀取區有字元時為剩餘數，否則呼叫 showmanyc；小於 0 設 eofbit，大於 0 時讀取 min(n, 可用數)。
-        const auto count_bits=l.stream_bits();
-        if(returned==26){const auto got=value<=op.limit?value:0;memory.store(GuestAddress{op.object+l.count_offset()},count_bits,got);if(got<op.count)setstate(3);return finish(got,!l.legacy);}
-        std::int64_t avail=0;
-        if(returned==25)avail=count_bits==32?static_cast<std::int64_t>(static_cast<std::int32_t>(value)):static_cast<std::int64_t>(value);
-        else if(available(false)>0)avail=available(false);
-        else return virt(5,{},25);
-        if(avail<0){setstate(1);return finish(0,!l.legacy);}
-        op.count=std::min<std::uint64_t>(op.limit,static_cast<std::uint64_t>(avail));
-        if(!op.count || op.limit>INT64_MAX)return finish(0,!l.legacy);
-        if(l.legacy)return callback(ptr(ptr(op.buffer)+7*l.p),{op.buffer,op.output,x86_?UINT32_MAX:UINT64_MAX,op.count},26);
-        return virt(8,{op.output,op.count},26);
+        const bool wide=l.stream_bits()==64;
+        if(returned==26)return finish_readsome();
+        if(returned!=25)return callback(resolve(op.input->dll,op.input->buffer_member).value,{op.buffer},25,true,0,wide);
+        const auto available_count=wide?std::bit_cast<std::int64_t>(value):std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(value));
+        if(available_count<0){setstate(1);return finish_readsome();}
+        const auto n=std::min(op.limit,static_cast<std::uint64_t>(available_count));
+        if(!n)return finish_readsome();
+        // readsome 委派到同版 read，讓內層重新建立 sentry 並處理短讀與例外遮罩。
+        const auto target=resolve(op.input->dll,op.input->nested_read).value;
+        if(op.input->bounded())return callback(target,{op.object,op.output,op.read_capacity,n},26,true,wide?8U:0U);
+        return callback(target,{op.object,op.output,n},26,true,wide?4U:0U);
     }
     if(op.kind=="istream_buffer"){
         // 70：underflow 前瞻結果、71：目標 overflow 結果、72：取走已寫出的字元（uflow）、73：略過空白（uflow）。
         const auto target=op.limit;
-        const auto target_count=[&]{return ptr(target+l.count_indirect(true));};
-        const auto target_next=[&]{return ptr(target+l.next_indirect(true));};
-        const auto target_available=[&]{return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(memory.load(GuestAddress{target_count()},32)));};
+        const msvcp_streambuf::BufferedIO<msvcp_streambuf::HostMemory> sink{{stream_memory,target,l.buffer_layout(),l.element}};
         const auto complete=[&](unsigned flags){
             if(op.keep_delimiter)memory.store(GuestAddress{op.object+l.count_offset()},l.stream_bits(),op.count);
             if(!op.count)flags|=2U;if(flags)setstate(flags);return finish(op.object);
         };
         if(!target)return complete(0);
+        const auto accepted=[&]{
+            const auto maximum=l.stream_bits()==32?std::uint64_t{INT32_MAX}:std::uint64_t{INT64_MAX};
+            if(op.count<maximum)++op.count;
+            if(op.keep_delimiter)memory.store(GuestAddress{op.object+l.count_offset()},l.stream_bits(),op.count);
+        };
         const auto advance=[&](unsigned next)->std::optional<std::uint32_t>{
             if(available(false)>0){consume(false);return std::nullopt;}
             return virt(7,{},next);
         };
+        if(returned==72 && (value&l.int_mask())==l.eof())return complete(1);
         bool have=returned==70;std::uint64_t c=have?value&l.int_mask():0;
         if(returned==71){
             if((value&l.int_mask())==l.eof())return complete(0);
-            if(auto pending=advance(72))return pending;
-            ++op.count;
-        }else if(returned==72){++op.count;}
+            accepted();if(auto pending=advance(72))return pending;
+        }
         for(;;){
             if(!have){
                 if(available(false)>0)c=memory.load(GuestAddress{ptr(position_address(false))},l.character_bits());
@@ -2609,38 +4619,32 @@ std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,
             if(op.skip && is_space(c)){if(auto pending=advance(73))return pending;continue;}
             op.skip=false;
             if(op.keep_delimiter && c==op.delimiter)return complete(0);
-            if(target_available()>0){
-                // target_next() 是 pnext 指標格的位址：字元寫到它指向的位置，再推進指標。
-                const auto cell=target_next();memory.store(GuestAddress{ptr(cell)},l.character_bits(),c);put(cell,ptr(cell)+l.element);
-                const auto count_at=target_count();memory.store(GuestAddress{count_at},32,memory.load(GuestAddress{count_at},32)-1);
-            }else return callback(ptr(ptr(target)+l.slot(3)*l.p),{target,c},71);
-            if(auto pending=advance(72))return pending;
-            ++op.count;
+            if(sink.cursor.available(true)>0)sink.put(static_cast<unsigned>(c));
+            else return callback(ptr(ptr(target)+l.slot(3)*l.p),{target,c},71);
+            accepted();if(auto pending=advance(72))return pending;
         }
     }
-    if(op.kind=="tellg" || op.kind=="seekg_offset" || op.kind=="seekp_offset"){
-        const bool query=op.kind=="tellg";
-        if(returned==1){if(query){memory.move(GuestAddress{op.output},GuestAddress{op.scratch},24);return finish(op.output);}
-            if((l.stream_bits()==32?static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(memory.load(GuestAddress{op.scratch},32)))):memory.load(GuestAddress{op.scratch},64))+memory.load(GuestAddress{op.scratch+8},64)==UINT64_MAX)setstate(2);return finish(op.object);}
-        return virt(10,{op.scratch,query?0:op.output,query?1:op.limit,op.kind=="seekp_offset"?2U:1U},1);
-    }
     if(op.kind=="istream_get"){
-        std::uint64_t c=0;
-        if(returned==22)c=value&l.int_mask();
-        else if(available(false)>0){c=memory.load(GuestAddress{ptr(position_address(false))},l.character_bits());consume(false);}
-        else return virt(7,{},22);
-        if(c==l.eof()){setstate(3);return finish(op.output?op.object:l.eof());}
-        memory.store(GuestAddress{op.object+l.count_offset()},l.stream_bits(),1);if(op.output)memory.store(GuestAddress{op.output},l.character_bits(),c);
-        return finish(op.output?op.object:c);
+        if(returned!=23){
+            if(returned==22)op.input_character=value&l.int_mask();
+            else if(available(false)>0)op.input_character=stream_io().peek();
+            else return virt(6,{},22);
+            if(op.input_character==l.eof()){setstate(3);return finish(op.output?op.object:l.eof());}
+            if(available(false)>0)consume(false);
+            else return virt(7,{},23);
+        }
+        memory.store(GuestAddress{op.object+l.count_offset()},l.stream_bits(),1);
+        if(op.output)memory.store(GuestAddress{op.output},l.character_bits(),op.input_character);
+        return finish(op.output?op.object:op.input_character);
     }
     if(op.kind=="putback"){
-        // sputbackc：前一個字元相同就退回 gptr，否則交給 pbackfail（虛擬表 4）；失敗設定 badbit。
-        if(returned==23){if((value&l.int_mask())==l.eof())setstate(4);return finish(op.object);}
-        const auto first=ptr(ptr(op.buffer+l.first_indirect(false))),next=ptr(position_address(false));
-        if(next && first<next && (op.output==UINT64_MAX || memory.load(GuestAddress{next-l.element},l.character_bits())==op.output)){
-            put(position_address(false),next-l.element);const auto count_at=count_address(false);memory.store(GuestAddress{count_at},32,memory.load(GuestAddress{count_at},32)+1);
-            return finish(op.object);}
-        return virt(4,{op.output==UINT64_MAX?l.eof():op.output},23);
+        if(returned==23){
+            if((value&l.int_mask())==l.eof())setstate(op.putback_state|4U);
+            return finish(op.object);
+        }
+        const auto target=resolve(op.input->dll,op.input->buffer_member).value;
+        if(op.input->method==msvcp_istream_get::Method::Unget)return callback(target,{op.buffer},23);
+        return callback(target,{op.buffer,op.output&(l.element==1?0xffU:0xffffU)},23);
     }
     if(op.kind=="peek"){
         const auto c=returned==21?value&l.int_mask():available(false)>0?memory.load(GuestAddress{ptr(position_address(false))},l.character_bits()):UINT64_MAX;
@@ -2648,16 +4652,37 @@ std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,
         if(c==l.eof())setstate(1);return finish(c);
     }
     if(op.kind=="ignore"){
-        if(returned==20){
-            if((value&l.int_mask())==l.eof()){setstate(1);return finish(op.object);}
-            ++op.count;memory.store(GuestAddress{op.object+l.count_offset()},l.stream_bits(),op.count);
-            if((value&l.int_mask())==op.output)return finish(op.object);
+        const auto maximum=l.stream_bits()==32?std::uint64_t{INT32_MAX}:std::uint64_t{INT64_MAX};
+        const auto count_at=GuestAddress{op.object+l.count_offset()};
+        const auto accept=[&](std::uint64_t units,bool eof,bool delimiter){
+            const auto extracted=units-unsigned(eof);
+            // uflow 可重入同一串流。延續當下的 gcount，但獨立遞減本次呼叫的剩餘數。
+            const auto previous=memory.load(count_at,l.stream_bits());
+            memory.store(count_at,l.stream_bits(),std::min(previous+extracted,maximum));
+            if(op.limit!=maximum)op.limit-=extracted;
+            if(eof)setstate(1);
+            return eof || delimiter;
+        };
+        if(returned==91){
+            const auto units=value>>2;
+            stream_io().cursor.advance(false,static_cast<int>(units),false);
+            if(accept(units,value&2U,value&1U))return finish(op.object);
+        }else if(returned==20){
+            const auto c=value&l.int_mask();
+            if(accept(1,c==l.eof(),c==op.delimiter))return finish(op.object);
         }
-        while(op.limit==INT64_MAX || op.count<op.limit){
-            if(available(false)<=0)return virt(7,{},20);
-            const auto c=memory.load(GuestAddress{ptr(position_address(false))},l.character_bits());consume(false);
-            ++op.count;memory.store(GuestAddress{op.object+l.count_offset()},l.stream_bits(),op.count);
-            if(c==op.output)return finish(op.object);
+        const auto base=msvcp90_string::image_address(x86_);
+        const auto& exports=runtime_.builtin_images.at(base).export_names;
+        const auto scan=exports.find(l.element==1?"input_span_ignore_d":"input_span_ignore_w");
+        while(op.limit){
+            const auto span=available(false);
+            if(span<=0)return virt(7,{},20);
+            if(span>1 && scan!=exports.end()){
+                const auto n=std::min<std::uint64_t>(static_cast<unsigned>(span),op.limit);
+                return callback(base+scan->second,{ptr(position_address(false)),n,op.delimiter},91,false,0,true);
+            }
+            const auto c=stream_io().take();
+            if(accept(1,c==l.eof(),c==op.delimiter))break;
         }
         return finish(op.object);
     }
@@ -2675,21 +4700,49 @@ std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,
             // sentry 在略過空白時就遇到 EOF：提取未開始，目標值不變。
             if(op.skip){setstate(2);return finish(op.object);}
             const auto result=op.number_field.conclude(eof);if(result.failed)setstate(2);
-            memory.store(GuestAddress{op.output},op.number_field.store_bits(),result.bits);return finish(op.object);
+            memory.store(GuestAddress{op.output},op.number_field.store_bits(),result.bits);
+            return finish(op.object);
         }
         throw HostCallFault("VC10 輸入狀態無效");
     };
     if(line && !op.limit){setstate(2);return finish(op.object);}
-    // 兩參數 getline 以 widen('\n') 為分隔字元：內建 ctype 即原字元，只有客體衍生 facet 需要虛擬回呼。
-    if(returned==65)op.delimiter=value&((1U<<(l.element*8))-1U);
-    else if(line && l.modern && !op.phase && op.service.symbol.ends_with("_J@Z")){
-        op.phase=1;const auto facet=stream_facet(l.element==1?1U:6U);const auto table=facet?ptr(facet):0;const auto& facet_tables=m.tables14[l.element==1?0:1];
-        if(facet && table!=facet_tables.ctype)return callback(ptr(table+(l.element==1?8U:12U)*l.p),{facet,'\n'},65);
+    if(line && returned==90 && value){
+        stream_io().cursor.advance(false,static_cast<int>(value),false);
+        op.count+=value;memory.store(GuestAddress{op.object+l.count_offset()},l.stream_bits(),op.count);
     }
     if(number && !op.number_ready){
         using Type=msvcp_detail::NumberType;
-        const auto type=op.kind=="num_get"?op.numeric_value.type:msvcp_number_type(op.service.symbol);const auto flags=static_cast<std::uint32_t>(memory.load(GuestAddress{op.ios+l.flags},32));
+        const auto type=(op.kind=="num_get" || op.kind=="number_field")?op.numeric_value.type:msvcp_number_type(op.service.symbol);const auto flags=static_cast<std::uint32_t>(memory.load(GuestAddress{op.ios+l.flags},32));
         const bool names=type==Type::Boolean && (flags&0x4000U);auto& punctuation=op.numeric_punctuation;const auto character_mask_value=l.element==1?255U:65535U;
+        if(op.kind=="number_field"){
+            if(!returned){
+                if(type!=Type::Boolean && l.modern)return callback(resolve(msvcp_string_stream::lookup,op.number_dll).value,{op.ios,op.number_kind},88,false);
+                return lookup_field_punct();
+            }
+            if(returned==88){
+                constexpr auto atoms=msvcp_detail::NumberField::float_atoms;
+                const auto count=atoms.size()+unsigned(l.version>=140);
+                const auto narrow=op.scratch+64,wide=op.scratch+96;
+                memory.write(GuestAddress{narrow},{reinterpret_cast<const std::uint8_t*>(atoms.data()),count});
+                return callback(ptr(ptr(value)+(l.element==1?7:11)*l.p),{value,narrow,narrow+count,wide},89);
+            }
+            if(returned==89){
+                for(unsigned i=0;i<msvcp_detail::NumberField::float_atoms.size();++i)
+                    op.numeric_raw.push_back(static_cast<char16_t>(memory.load(GuestAddress{op.scratch+96+i*l.element},l.character_bits())));
+                return lookup_field_punct();
+            }
+            if(returned==93){
+                op.numeric_punct=value;
+                if(op.numeric_punct)return names?punct(6,63):punct(5,65);
+            }
+            if(returned==65){
+                const auto grouping=read_string(1);punctuation.grouping.assign(grouping.begin(),grouping.end());
+                if(!grouping.empty())return punct(4,66);
+                return punct(3,67);
+            }
+            if(returned==66){punctuation.thousands=static_cast<char16_t>(value&character_mask_value);return punct(3,67);}
+            if(returned==67)punctuation.decimal=static_cast<char16_t>(value&character_mask_value);
+        }
         if(returned==60){punctuation.decimal=static_cast<char16_t>(value&character_mask_value);return punct(4,61);}
         if(returned==61){punctuation.thousands=static_cast<char16_t>(value&character_mask_value);return punct(5,62);}
         if(returned==62){
@@ -2697,7 +4750,7 @@ std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,
             if(names)return punct(6,63);
         }else if(returned==63){punctuation.false_name=read_string(l.element);return punct(7,64);}
         else if(returned==64)punctuation.true_name=read_string(l.element);
-        else if(l.modern){
+        else if(l.modern && op.kind!="number_field"){
             // 內建 numpunct 直接讀欄位；只有客體衍生的 facet 才需要虛擬回呼。
             const auto facet=stream_facet(l.element==1?5U:8U);const auto& facet_tables=m.tables14[l.element==1?0:1];const auto table=facet?ptr(facet):0;
             if(facet && table!=facet_tables.numpunct && table!=facet_tables.numpunct_byname){
@@ -2713,29 +4766,41 @@ std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,
                 if(names){punctuation.false_name=guest_name(ptr(facet+4*l.p));punctuation.true_name=guest_name(ptr(facet+5*l.p));}
             }
         }
-        op.number_field.configure(type,flags,std::move(punctuation),l.p);op.number_ready=true;
+        op.number_field.configure(type,flags,std::move(punctuation),l.p);
+        if(op.kind=="number_field")op.number_field.set_float_profile(l.version,std::move(op.numeric_raw));
+        op.number_ready=true;
+        if(op.kind=="number_field")return parse_iterators(0);
     }
     if(op.kind=="num_get" && (!op.buffer || op.limit))return complete_input(true);
     if(prefix && !op.skip)return complete_input(false);
-    if(returned==2){if((value&l.int_mask())==l.eof())return complete_input(true);}
+    if(returned==2 && (value&l.int_mask())==l.eof())return complete_input(!(line && op.keep_delimiter && op.count+1>=op.limit));
     bool have=returned==1;
     for(;;){
         std::uint64_t c=0;
         if(have){c=value&l.int_mask();have=false;}
         else if(available(false)>0)c=memory.load(GuestAddress{ptr(position_address(false))},l.character_bits());
         else return virt(6,{},1);
+        if(line && op.keep_delimiter && op.count+1>=op.limit)return complete_input(false);
         if(c==l.eof())return complete_input(true);
         if(op.skip && is_space(c)){}
         else{
             op.skip=false;if(prefix)return complete_input(false);
             if(line){
-                if(c==op.delimiter && op.keep_delimiter){if(op.limit)memory.store(GuestAddress{op.output+op.count*l.element},l.character_bits(),0);return finish(op.object);}
+                if(c==op.delimiter && op.keep_delimiter)return complete_input(false);
                 if(c==op.delimiter){
                     memory.store(GuestAddress{op.object+l.count_offset()},l.stream_bits(),op.count+1);
                     if(available(false)>0){consume(false);if(op.limit)memory.store(GuestAddress{op.output+op.count*l.element},l.character_bits(),0);return finish(op.object);}
                     op.kind="getline_delimiter";return virt(7,{},3);
                 }
                 if(!op.limit || op.count+1>=op.limit){if(!op.keep_delimiter || !op.limit)setstate(2);return complete_input(false);}
+                // 虛擬 underflow 可提供未存入 get area 的碼元，須逐字接受該回傳值。
+                const auto span=available(false);
+                if(span>1 && returned!=1){
+                    const auto n=std::min<std::uint64_t>(static_cast<unsigned>(span),op.limit-1-op.count);
+                    const auto image=msvcp90_string::image_address(x86_);
+                    const auto fn=image+runtime_.builtin_images.at(image).export_names.at(l.element==1?"input_span_d":"input_span_w");
+                    return callback(fn,{op.output+op.count*l.element,ptr(position_address(false)),n,op.delimiter},90,false);
+                }
                 memory.store(GuestAddress{op.output+op.count*l.element},l.character_bits(),c);++op.count;memory.store(GuestAddress{op.object+l.count_offset()},l.stream_bits(),op.count);
             }else if(number){
                 if(!op.number_field.accept(static_cast<char16_t>(c)))return complete_input(false);

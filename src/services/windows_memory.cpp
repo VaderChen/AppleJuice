@@ -800,6 +800,9 @@ std::span<const WindowsServiceDescriptor> memory_service_descriptors() {
         {"kernel32.dll","InterlockedExchange",2},{"kernel32.dll","InterlockedIncrement",1},{"kernel32.dll","InterlockedDecrement",1},
         {"kernel32.dll","InterlockedExchangeAdd",2},{"kernel32.dll","InterlockedCompareExchange",3},
         {"kernel32.dll","InterlockedExchangePointer",2},{"kernel32.dll","InterlockedCompareExchangePointer",3},
+        {"internal-interlocked64","RtlInterlockedCompareExchange64",3,0x6},
+        {"internal-interlocked64","ExInterlockedCompareExchange64",4},
+        {"internal-interlocked64","ExfInterlockedCompareExchange64",3},
         {"internal-mapi-string-probe","IsBadBoundedStringPtr",2,0,0,2},
         {"internal-mapi-string-probe","FBadRglpszA",2,0,0,2},{"internal-mapi-string-probe","FBadRglpszW",2,0,0,2},
         {"kernel32.dll","IsBadReadPtr",2},{"kernel32.dll","IsBadWritePtr",2},{"kernel32.dll","IsBadHugeReadPtr",2},{"kernel32.dll","IsBadHugeWritePtr",2},
@@ -833,6 +836,20 @@ std::span<const WindowsServiceDescriptor> memory_service_descriptors() {
 }
 std::optional<std::uint32_t> WindowsServices::invoke_memory(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) {
     poll_job_termination(memory);
+    if(service.family=="internal-interlocked64"){
+        const bool pointers=service.symbol!="RtlInterlockedCompareExchange64";
+        const bool fastcall=x86_ && pointers;
+        const WindowsCall frame(state,memory,service.arguments-(fastcall?2U:0U),true,service.wide_arguments);
+        const auto destination=fastcall?static_cast<std::uint32_t>(state.reg(Gpr::Rcx)):frame(0);
+        const auto exchange=fastcall?static_cast<std::uint32_t>(state.reg(Gpr::Rdx)):frame(1);
+        const auto compare=frame(fastcall?0:2);
+        // 兩個來源可互相重疊或指向目的地。先讀齊兩值，再做一次原子比較交換。
+        const auto replacement=pointers?memory.load(GuestAddress{exchange},64):exchange;
+        const auto expected=pointers?memory.load(GuestAddress{compare},64):compare;
+        const auto old=memory.atomic_rmw(GuestAddress{destination},64,GuestMemory::AtomicRmw::CompareExchange,replacement,expected);
+        frame.return_to(state,old,true);
+        return std::nullopt;
+    }
     if(service.symbol=="GetWriteWatch" || service.symbol=="ResetWriteWatch"){
 #include "windows_write_watch_api.inc"
     }

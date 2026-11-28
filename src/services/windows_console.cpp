@@ -298,6 +298,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_console_control(GuestState&
         if(callbacks.empty())return finish_process(state,memory,0xc000013aU);
         start_callbacks(state,memory,std::move(callbacks),Continuation::ConsoleControl,0);return std::nullopt;
     }
+    std::optional<CrtIoScope> console_scope;
+    if(service.family=="crt" && !service.symbol.ends_with("_nolock")){
+        console_scope.emplace(*this,state,memory,0,true);
+        if(!*console_scope)return std::nullopt;
+    }
     const auto d=[&](unsigned index){return static_cast<std::uint32_t>(arg(index));};
     const auto fail=[&](std::uint32_t error){last_error_=error;result=0;};
     const auto current=std::find_if(consoles_.begin(),consoles_.end(),[](const auto& endpoint){return endpoint!=nullptr;});
@@ -348,7 +353,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_console_control(GuestState&
                         const auto count=console_field(r,8,2),character=console_field(r,14,wide?2:1),scan=console_field(r,12,2);
                         for(unsigned i=0;i<count;++i){if(character)pending.push_back({static_cast<std::uint16_t>(character),true});else{pending.push_back({static_cast<std::uint16_t>((console_field(r,16)&0x100)?0xe0:0),false});pending.push_back({static_cast<std::uint16_t>(scan),false});}}
                     }
-                    if(pending.empty() && !buffer.eof){auto& thread=threads_.items.at(threads_.current);thread.status=ThreadStatus::Waiting;thread.wait={};thread.wait.kind=ThreadWaitKind::ConsoleInput;thread.wait.handles={0x100};schedule(state,memory);return std::nullopt;}
+                    if(pending.empty() && !buffer.eof){
+                        if(console_scope)console_scope->operation.reset();
+                        auto& thread=threads_.items.at(threads_.current);thread.status=ThreadStatus::Waiting;thread.wait={};thread.wait.kind=ThreadWaitKind::ConsoleInput;thread.wait.handles={0x100};schedule(state,memory);return std::nullopt;}
                     result=wide?0xffffU:UINT32_MAX;if(!pending.empty()){const auto character=pending.front();pending.pop_front();result=character.value;
                         if(echo && character.echo){const auto error=output_character(character.value,wide);if(error){memory.store(GuestAddress{runtime_.errno_cell},32,error==109?32:9);result=wide?0xffffU:UINT32_MAX;}}}
                     threads_.items.at(threads_.current).wait={};

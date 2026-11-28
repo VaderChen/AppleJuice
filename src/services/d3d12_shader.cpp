@@ -126,6 +126,52 @@ std::vector<std::string> reduction_split(const std::string& text){
     for(auto& item:out){const auto first=item.find_first_not_of(' ');const auto last=item.find_last_not_of(' ');item=first==std::string::npos?std::string{}:item.substr(first,last-first+1);}
     return out;
 }
+// 型別化緩衝（Buffer<T>／RWBuffer<T>）的描述元陣列：Metal 的 texture buffer 檢視只能從 16 位元組對齊的位移開始，D3D12 的
+// FirstElement 沒有這個限制。檢視改從對齊後的位移建立，表項（每筆 16 位元組）另存殘餘元素位移與元素數；陣列元素包成
+// spvTypedBuffer，read／write 自動加上位移，超出元素數的讀取回傳 0、寫入略過（與 D3D 的越界語義相同）。
+// 對應的綁定標上 typed_array，由描述元堆積的型別化鏡像提供表項。
+const char typed_buffer_helpers[]=R"(
+template<typename T> struct spvTypedBufferEntry { T value; uint offset; uint count; };
+template<typename T> struct spvTypedBuffer
+{
+    T value; uint offset; uint count;
+    auto read(uint i) { return i < count ? value.read(i + offset) : decltype(value.read(0u))(0); }
+    template<typename V> void write(V v, uint i) { if (i < count) value.write(v, i + offset); }
+    uint get_width() { return count; }
+    operator T() const { return value; }
+};
+template<typename T> struct spvTypedBufferArray
+{
+    spvTypedBufferArray(const device void* ptr_) : ptr(static_cast<const device spvTypedBufferEntry<T>*>(ptr_)) {}
+    spvTypedBuffer<T> operator [] (size_t i) const { return spvTypedBuffer<T>{ptr[i].value, ptr[i].offset, ptr[i].count}; }
+    const device spvTypedBufferEntry<T>* ptr;
+};
+)";
+void rewrite_typed_buffer_arrays(GraphicsModernShader& result){
+    // X64ARM_D3D12_TYPED_BUFFER_ARRAYS=0 關閉（對照）。
+    static const bool enabled=[] {const auto* text=std::getenv("X64ARM_D3D12_TYPED_BUFFER_ARRAYS");return !text || std::string_view(text)!="0";}();
+    auto& source=result.source;const std::string from="spvDescriptorArray<texture_buffer<";
+    if(!enabled || source.find(from)==std::string::npos)return;
+    const auto entry=source.rfind(" xlatMtlMain(");if(entry==std::string::npos)return;
+    const auto params_open=source.find('(',entry);const auto params_close=reduction_match(source,params_open);if(params_close==std::string::npos)return;
+    const std::string params=source.substr(params_open+1,params_close-params_open-1);
+    static const std::regex declared(R"(spvDescriptorArray<texture_buffer<[^>]*>>\s+\w+\s*\{\s*(\w+)\s*\})");
+    std::vector<GraphicsBinding*> found;
+    for(auto it=std::sregex_iterator(source.begin(),source.end(),declared);it!=std::sregex_iterator();++it){
+        std::smatch slot;const std::string param=(*it)[1];const std::regex find_param("device const void\\*\\s+"+param+R"(\s*\[\[\s*buffer\((\d+)\)\s*\]\])");
+        if(!std::regex_search(params,slot,find_param))return;
+        const auto native=static_cast<std::uint32_t>(std::stoul(slot[1]));
+        const auto binding=std::find_if(result.bindings.begin(),result.bindings.end(),[&](const auto& b){return (b.type==6 || b.type==7) && b.native_slot==native;});
+        if(binding==result.bindings.end())return; // 對不上綁定就整支維持原樣，不做部分改寫。
+        found.push_back(&*binding);
+    }
+    if(found.empty())return;
+    for(auto* binding:found)binding->typed_array=1;
+    for(auto at=source.find(from);at!=std::string::npos;at=source.find(from,at+1))source.replace(at,18,"spvTypedBufferArray");
+    const auto header=source.find("using namespace metal;");
+    if(header==std::string::npos)throw std::invalid_argument("MSL 缺少 metal 命名空間宣告");
+    source.insert(source.find('\n',header)+1,typed_buffer_helpers);
+}
 void rewrite_reduction_samples(GraphicsModernShader& result,std::uint32_t stage){
     // X64ARM_D3D12_SAMPLER_REDUCTION=0 關閉（對照）；預設模擬明確 LOD 的取樣（SampleLevel，Hi-Z 等 min/max 金字塔的用法）；
     // X64ARM_D3D12_SAMPLER_REDUCTION_IMPLICIT=1 另含像素著色器的隱含 LOD 取樣（對照用，待量測成本後決定預設）。
@@ -224,7 +270,7 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
         std::filesystem::create_directories(path.parent_path());std::ofstream output(path,std::ios::binary);
         output.write(reinterpret_cast<const char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()));
     }
-    if(stage>5)throw std::invalid_argument("現代著色器階段不合法："+std::to_string(stage));
+    if(stage>8 || stage==6)throw std::invalid_argument("現代著色器階段不合法："+std::to_string(stage)); // 7：mesh、8：amplification（6 是串流輸出簽章物件）
     bool dxil=false;
     for(unsigned i=0;i<word(bytes,28);++i)if(word(bytes,word(bytes,32+4*i))==0x4c495844U)dxil=true;
     struct Scan {
@@ -350,16 +396,31 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
             const auto& signature=field.input?scan.signatures.input:scan.signatures.output;
             const auto mask=((1U<<field.width)-1)<<field.component;
             const auto* sem=std::find_if(signature.elements,signature.elements+signature.element_count,[&](const auto& e){
+                if(field.layer)return e.sysval_semantic==(field.layer==spv::BuiltInLayer?VKD3D_SHADER_SV_RENDER_TARGET_ARRAY_INDEX:VKD3D_SHADER_SV_VIEWPORT_ARRAY_INDEX);
                 return field.position?e.sysval_semantic==VKD3D_SHADER_SV_POSITION:
                     e.sysval_semantic==VKD3D_SHADER_SV_NONE && e.register_index==field.reg && e.mask==mask;
             });
             if(sem==signature.elements+signature.element_count || !sem->semantic_name)
                 throw std::invalid_argument("幾何階段的暫存器分量與簽章不符");
             geometry->interface.push_back({sem->semantic_name,sem->semantic_index,field.reg,field.component,field.width,
-                static_cast<uint32_t>(sem->component_type),field.input,field.position});
+                field.layer?static_cast<uint32_t>(VKD3D_SHADER_COMPONENT_UINT):static_cast<uint32_t>(sem->component_type),field.input,field.position,field.layer});
         }
         words=std::move(stream.words);
     }else if(stage==2)words=spirv_point_geometry(words);
+    // mesh／amplification 的 payload（TaskPayloadWorkgroupEXT 變數，vkd3d 以 uint 陣列宣告）位元組數，供 Metal 的 payloadMemoryLength。
+    std::uint32_t payload_bytes=0;
+    if(stage==7 || stage==8){
+        std::map<std::uint32_t,std::uint32_t> pointers,arrays,constants;std::uint32_t variable_type=0;
+        for(std::size_t at=5;at<words.size();){
+            const auto op=words[at]&0xffffU,count=words[at]>>16;if(!count || at+count>words.size())break;
+            if(op==32 && count>=4)pointers[words[at+1]]=words[at+3];                     // OpTypePointer
+            else if(op==28 && count>=4)arrays[words[at+1]]=words[at+3];                  // OpTypeArray（長度常數）
+            else if(op==43 && count>=4)constants[words[at+2]]=words[at+3];               // OpConstant
+            else if(op==59 && count>=4 && words[at+3]==5402U)variable_type=words[at+1]; // OpVariable TaskPayloadWorkgroupEXT
+            at+=count;
+        }
+        if(variable_type)if(const auto array=arrays.find(pointers[variable_type]);array!=arrays.end())payload_bytes=constants[array->second]*4U;
+    }
     spirv_cross::CompilerMSL compiler(std::move(words));
     if(io_layout){
         const auto io=compiler.get_shader_resources();
@@ -372,7 +433,8 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
         capture(io.stage_inputs,0);capture(io.stage_outputs,1);
     }
     const auto model=(stage==0 || (stage==2 && !geometry))?spv::ExecutionModelVertex:stage==1?spv::ExecutionModelFragment:
-        stage==3?spv::ExecutionModelTessellationControl:stage==4?spv::ExecutionModelTessellationEvaluation:spv::ExecutionModelGLCompute;
+        stage==3?spv::ExecutionModelTessellationControl:stage==4?spv::ExecutionModelTessellationEvaluation:
+        stage==8?spv::ExecutionModelTaskEXT:stage==7?spv::ExecutionModelMeshEXT:spv::ExecutionModelGLCompute;
     // HS 的細分設定（domain、spacing、winding、輸出控制點數、point mode）；DS 依連結補上 Metal 需要的同一組設定。
     std::array<std::uint32_t,6> tess_info{};
     if(stage==3){
@@ -601,6 +663,14 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
         }
     };
     signatures(scan.signatures.input,result.signature_inputs);signatures(scan.signatures.output,result.signature_outputs);
+    if(stage==7){
+        // mesh 的 primitive 輸出（PSG1）：vkd3d 的 location 接在頂點輸出之後（vsir_signature_next_location），PS 依語意連結時一併比對。
+        std::uint32_t next=0;
+        for(unsigned i=0;i<scan.signatures.output.element_count;++i)if(scan.signatures.output.elements[i].register_index!=UINT32_MAX)
+            next=std::max(next,scan.signatures.output.elements[i].register_index+1);
+        const auto first=result.signature_outputs.size();signatures(scan.signatures.patch_constant,result.signature_outputs);
+        for(auto i=first;i<result.signature_outputs.size();++i)result.signature_outputs[i].location+=next;
+    }
     if(stage==0 || (stage==2 && !geometry))for(const auto& input:resources.stage_inputs){
         // 頂點屬性位置即 D3D 輸入簽章暫存器；以語意供 input layout 對應。
         const auto location=compiler.get_decoration(input.id,spv::DecorationLocation);
@@ -609,7 +679,17 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
         if(found==signature.elements+signature.element_count)throw std::invalid_argument("現代頂點著色器輸入缺少語意");
         result.inputs.push_back({found->semantic_name,found->semantic_index,location});
     }
-    if(stage==5)for(unsigned i=0;i<3;++i)result.threads[i]=std::max(1U,compiler.get_execution_mode_argument(spv::ExecutionModeLocalSize,i));
+    if(stage==5 || stage==7 || stage==8)for(unsigned i=0;i<3;++i)result.threads[i]=std::max(1U,compiler.get_execution_mode_argument(spv::ExecutionModeLocalSize,i));
+    if(stage==7 || stage==8){
+        // mesh 管線的上限與 payload：{最大頂點數, 最大 primitive 數, 拓撲（1 線、2 三角形）, payload 位元組}。
+        const auto& modes=compiler.get_execution_mode_bitset();
+        if(stage==7){
+            result.mesh_info[0]=compiler.get_execution_mode_argument(spv::ExecutionModeOutputVertices);
+            result.mesh_info[1]=compiler.get_execution_mode_argument(spv::ExecutionModeOutputPrimitivesEXT);
+            result.mesh_info[2]=modes.get(spv::ExecutionModeOutputLinesEXT)?1U:2U;
+        }
+        result.mesh_info[3]=payload_bytes;
+    }
     // OpArrayLength（structured／raw GetDimensions）需要以原生 buffer 索引查詢 view 的位元組長度。
     // 輔助表使用下一個未占用槽位，不能沿用預設 25 而覆蓋一般資源。
     if(point_capture){
@@ -641,6 +721,7 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
         if(next_buffer>=31)throw std::invalid_argument("現代著色器的緩衝大小表超出 Metal 綁定上限");
         result.buffer_sizes_slot=next_buffer;
     }
+    rewrite_typed_buffer_arrays(result);
     rewrite_reduction_samples(result,stage);
     // Metal 沒有 64 位元浮點，裝置也回報 DoublePrecisionFloatShaderOps=FALSE；DXIL 轉譯仍可能為布林轉換產生 double
     // （例如 float(double(a<b)*double(c<d))）。整個字詞換成對應的 float 型別，這類用法的結果不變。
@@ -652,14 +733,14 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
 }
 namespace {
 // 跨程序快取的記錄格式（格式版本、MSL、入口、綁定、頂點輸入、執行緒群組大小）；欄位全部以小端 32 位元長度前綴。
-constexpr std::uint32_t modern_record_version=10; // 10：MIN／MAX 取樣器模擬（綁定種類 13／14、明確 LOD、不內嵌、SPV_REDUCTION_ENABLED 巨集閘門）。
+constexpr std::uint32_t modern_record_version=11; // 11：型別化緩衝描述元陣列（綁定的 typed_array、spvTypedBufferArray）。 10：MIN／MAX 取樣器模擬（綁定種類 13／14、明確 LOD、不內嵌、SPV_REDUCTION_ENABLED 巨集閘門）。
 std::vector<std::uint8_t> encode_modern_shader(const GraphicsModernShader& shader){
     std::vector<std::uint8_t> out;out.reserve(shader.source.size()+shader.bindings.size()*28+256);
     const auto put=[&](std::uint32_t value){const auto* bytes=reinterpret_cast<const std::uint8_t*>(&value);out.insert(out.end(),bytes,bytes+4);};
     const auto text=[&](const std::string& value){put(static_cast<std::uint32_t>(value.size()));out.insert(out.end(),value.begin(),value.end());};
     put(modern_record_version);text(shader.source);text(shader.entry);
     put(static_cast<std::uint32_t>(shader.bindings.size()));
-    for(const auto& b:shader.bindings){put(b.type);put(b.slot);put(b.native_slot);put(b.counter_slot);put(b.space);put(b.count);put(b.source);}
+    for(const auto& b:shader.bindings){put(b.type);put(b.slot);put(b.native_slot);put(b.counter_slot);put(b.space);put(b.count);put(b.source);put(b.typed_array);}
     put(static_cast<std::uint32_t>(shader.inputs.size()));
     for(const auto& input:shader.inputs){text(input.semantic);put(input.index);put(input.attribute);}
     for(const auto value:shader.threads)put(value);
@@ -679,7 +760,7 @@ std::optional<GraphicsModernShader> decode_modern_shader(std::span<const std::ui
     GraphicsModernShader shader;shader.source=text();shader.entry=text();
     const auto bindings=get();if(!ok || bindings>(bytes.size()-at)/28)return std::nullopt;
     shader.bindings.resize(bindings);
-    for(auto& b:shader.bindings){b.type=get();b.slot=get();b.native_slot=get();b.counter_slot=get();b.space=get();b.count=get();b.source=get();}
+    for(auto& b:shader.bindings){b.type=get();b.slot=get();b.native_slot=get();b.counter_slot=get();b.space=get();b.count=get();b.source=get();b.typed_array=get();}
     const auto inputs=get();if(!ok || inputs>(bytes.size()-at)/12)return std::nullopt;
     shader.inputs.resize(inputs);
     for(auto& input:shader.inputs){input.semantic=text();input.index=get();input.attribute=get();}

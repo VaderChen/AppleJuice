@@ -1,10 +1,17 @@
 #pragma once
+#include "msvcp_lockit_exports.hpp"
+#include "msvcp_position_cells.hpp"
 #include "x64arm/windows_abi.hpp"
 #include "msvcp_numeric_values.h"
+#include "msvcp_string_abi.hpp"
+#include "msvcp_stringstream_vbtables.hpp"
+#include "msvcp_fstream_vbtables.hpp"
+#include "msvcp_iostream_vbtables.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -91,7 +98,13 @@ inline auto descriptors(){
     }
     return out;
 }
-struct Constant {std::string name;std::uint64_t value;unsigned bytes;unsigned architectures=3;};
+struct Constant {
+    std::string name;
+    std::uint64_t value;
+    unsigned bytes;
+    unsigned architectures=3;
+    std::optional<std::uint64_t> win64_value{};
+};
 inline const std::vector<Constant>& constants(){
     static const auto values=[] {
         std::vector<Constant> out;
@@ -129,6 +142,12 @@ inline std::span<const Constant> module_constants(std::string_view library){
         std::map<std::string_view,std::vector<Constant>> result;
         std::map<std::string_view,const Constant*> indexed;
         for(const auto& item:constants())indexed.emplace(item.name,&item);
+        // App 與系統版由既有 PE 轉送表指向 VC12 與 VC14 的同一個常數。
+        for(const auto& module:msvcp_lockit::modules)if(!module.managed && module.name!="msvcp120_app.dll" && module.name!="msvcp_win.dll"){
+            result[module.name].push_back({"?table_size@?$ctype@D@std@@2IB",256,4,1});
+            if(module.version!=70 && module.version!=71)
+                result[module.name].push_back({"?table_size@?$ctype@D@std@@2_KB",256,8,2});
+        }
         for(const auto& row:exported_data){
             const auto found=indexed.find(row.name);
             if(found==indexed.end())throw std::logic_error("MSVCP 數值資料缺少實作："+std::string(row.name));
@@ -142,8 +161,14 @@ inline std::span<const Constant> module_constants(std::string_view library){
                 if(std::ranges::none_of(values,[&](const auto& previous){return previous.name==item.name;}))values.push_back(item);
             }
         }
-        for(const auto library_name:{"msvcp110.dll","msvcp120.dll","msvcp140.dll"})
-            result[library_name].push_back({"?_BADOFF@std@@3_JB",UINT64_MAX,8});
+        using namespace msvcp_position_cells;
+        result["msvcp60.dll"].push_back({const_position_zero,0,8});
+        for(const auto dll:{"msvcp70.dll","msvcp71.dll","msvcp80.dll","msvcp90.dll"}){
+            result[dll].push_back({bad_offset.cell32,UINT32_MAX,4,1});
+            if(has_accessors(dll))result[dll].push_back({bad_offset.cell64,UINT64_MAX,8,2});
+        }
+        for(const auto dll:{"msvcp100.dll","msvcp110.dll","msvcp120.dll","msvcp140.dll"})
+            result[dll].push_back({bad_offset.cell64,UINT64_MAX,8});
         // 複數對數的 ln(2) 高位與幅值的 √2、1+√2 高低位，以真正的浮點資料匯出。
         for(const bool single:{true,false}){
             const std::string type=single?"M":"N";
@@ -160,6 +185,49 @@ inline std::span<const Constant> module_constants(std::string_view library){
                 for(const auto& [name,value]:std::array<std::pair<const char*,double>,3>{{
                         {"?_R2",1.4142135623730950488},{"?_Xh",10125945.0/4194304.0},{"?_Xl",1.4341252375973918872e-7}}})
                     result["msvcp60.dll"].push_back(constant(name+suffix,value,x86?1U:2U));
+            }
+        }
+        // npos 是依架構定寬的靜態資料。VC6 的空字串還有可按名稱匯入的零字元。
+        for(const std::string_view dll:{"msvcp60.dll","msvcp70.dll","msvcp71.dll","msvcp80.dll","msvcp90.dll"}){
+            for(const auto& t:msvcp_string_abi::types){
+                if(dll=="msvcp60.dll" && t.code[0]=='_')continue;
+                for(const bool x86:{true,false}){
+                    if(!x86 && (dll=="msvcp70.dll" || dll=="msvcp71.dll"))continue;
+                    const auto arch=x86?1U:2U;
+                    result[dll].push_back({std::string("?npos@")+t.class_name+(x86?"2IB":"2_KB"),
+                                           x86?UINT32_MAX:UINT64_MAX,x86?4U:8U,arch});
+                    if(dll=="msvcp60.dll")
+                        result[dll].push_back({msvcp_string_abi::empty_storage(t.width,x86),0,t.width,arch});
+                }
+            }
+        }
+        for(auto family:{"msvcp140.dll","msvcp_win.dll"})for(auto type:{"D","G","_W"}){
+            const auto prefix=std::string("?intl@?$moneypunct@")+type;
+            result[family].push_back({prefix+"$0A@@std@@2_NB",0,1});
+            result[family].push_back({prefix+"$00@std@@2_NB",1,1});
+        }
+        // vbtable 的兩格都是 32 位元。第一格為零，第二格是客體 ABI 的 basic_ios 位移。
+        using msvcp_stringbuf::Owner;
+        for(const auto& module:msvcp_lockit::modules){
+            if(module.managed || module.name=="msvcp120_app.dll" || module.name=="msvcp_win.dll")continue;
+            const unsigned arches=module.version==70 || module.version==71?1U:3U;
+            for(const auto unit:{"D","G","_W"}){
+                if(module.version==60 && std::string_view(unit)=="_W")continue;
+                for(const auto owner:{Owner::Input,Owner::Output,Owner::Both}){
+                    for(unsigned side=0;side<(owner==Owner::Both?2U:1U);++side){
+                        const auto add=[&](auto name,auto displacement){
+                            const auto value=[&](unsigned p){
+                                return std::uint64_t{displacement(owner,side!=0,module.version,p)}<<32;
+                            };
+                            result[module.name].push_back({name(owner,side!=0,unit),value(4),8,arches,value(8)});
+                        };
+                        add(msvcp_iostream::vbtable_name,msvcp_iostream::ios_displacement);
+                        if(module.version<=90){
+                            add(msvcp_stringbuf::vbtable_name,msvcp_stringbuf::ios_displacement);
+                            add(msvcp_fstream::vbtable_name,msvcp_fstream::ios_displacement);
+                        }
+                    }
+                }
             }
         }
         return result;

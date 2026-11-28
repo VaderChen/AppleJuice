@@ -6,8 +6,11 @@
 // 位置計算才會一致（深度預先繪製與 EQUAL 測試），所以由產生它的著色器路徑決定（modern）。
 // 預設：現代路徑（D3D12 的 SM5.1／DXIL，經 vkd3d→SPIRV-Cross）用 relaxed 數學模式＋快速超越函式——允許 FMA 與重組、保留 Inf／NaN，
 // D3D 的 precise 運算由 SPIRV-Cross 包成 optnone 輔助函式不受影響；電馭叛客 Benchmark 熱快取 44.7→54.2（+21%），對馬 GPU −12%。
-// D3D9／HLSLcc 舊路徑維持 safe（fastMathEnabled=NO），待各自回歸後再決定。
+// D3D11（HLSLcc 轉譯的 SM4／5）2026-11-26 起同樣預設 relaxed：3DMark Fire Strike GT2 1080p 4 vCPU 31.8／31.8→35.8／36.1（+13%），
+// 仁王第一關 GPU 每幀約 31→17～23 ms，畫面逐張比對一致；頂點位置仍以 preserveInvariance 與 MAD 分開捨入保護。D3D9 舊路徑維持 safe。
+// X64ARM_METAL_HLSLCC_MATH=safe 只把 D3D11 路徑恢復 safe（對照用）。
 // X64ARM_METAL_SHADER_MATH 覆寫全部路徑：safe、fastfunc（safe＋快速超越函式）、relaxed。
+inline bool metal_hlslcc_relaxed() noexcept {static const bool enabled=[] {const auto* value=std::getenv("X64ARM_METAL_HLSLCC_MATH");return !value || std::string_view(value)!="safe";}();return enabled;}
 inline MTLCompileOptions* metal_d3d_compile_options(bool modern=false){
     static const int forced=[] {const auto* text=std::getenv("X64ARM_METAL_SHADER_MATH");if(!text)return -1;const std::string_view value(text);return value=="relaxed"?2:value=="fastfunc"?1:0;}();
     const int mode=forced>=0?forced:modern?2:0;

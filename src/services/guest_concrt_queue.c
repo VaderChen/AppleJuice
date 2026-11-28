@@ -43,7 +43,36 @@ _Static_assert(__builtin_offsetof(Queue,rep)==CONCRT_QUEUE_REP*sizeof(Pointer) &
 _Static_assert(sizeof(Page)==2*sizeof(Pointer),"_Page 前綴");
 
 /* 初值非零讓陣列留在已初始化資料區；宿主映射前覆寫，之後整個映像唯讀。 */
-EXPORT Pointer guest_concrt_host[CONCRT_QUEUE_HOST_COUNT]={1,1,1,1,1,1,1};
+EXPORT Pointer guest_concrt_host[CONCRT_QUEUE_HOST_COUNT]={1};
+#ifndef CONCRT_QUEUE_NATIVE_TEST
+/* 識別碼以 32 位元原子操作配號，按實際持有狀態的 DLL 隔離。
+ * 每個版本的表在唯讀區，編號各自位於此程序的可寫客體頁。 */
+typedef struct {const void* table; Word id;} Identity;
+typedef struct {Word object,async;} IdentityCounters;
+EXPORT __attribute__((section(".ajids"))) IdentityCounters identity_counters[4];
+EXPORT const volatile unsigned char identity_rtti[CONCRT_IDENTITY_RTTI_BYTES]={0};
+EXPORT const volatile Pointer identity_tables[4][2]={{0}};
+
+EXPORT Word MEMBER identity_get(const Identity* self){return self->id;}
+#define OBJECT_IDENTITY(ver,slot) \
+    EXPORT Identity* MEMBER object_id##ver(Identity* self,Word id){ \
+        self->table=(const void*)&identity_tables[slot][1];self->id=id;return self; \
+    } \
+    EXPORT Identity* MEMBER object##ver(Identity* self){ \
+        return object_id##ver(self,__atomic_fetch_add(&identity_counters[slot].object,2U,__ATOMIC_RELAXED)); \
+    }
+#define ASYNC_IDENTITY(ver,slot) \
+    EXPORT Word async##ver(void){return __atomic_add_fetch(&identity_counters[slot].async,1U,__ATOMIC_RELAXED);}
+OBJECT_IDENTITY(100,0)
+OBJECT_IDENTITY(110,1)
+OBJECT_IDENTITY(120,2)
+OBJECT_IDENTITY(140,3)
+ASYNC_IDENTITY(110,1)
+ASYNC_IDENTITY(120,2)
+ASYNC_IDENTITY(140,3)
+#undef ASYNC_IDENTITY
+#undef OBJECT_IDENTITY
+#endif
 typedef void* (*HostAllocate)(Size,Size);
 typedef void (*HostFree)(void*);
 typedef int (CALL *HostYield)(void);
@@ -304,7 +333,43 @@ _Static_assert(__builtin_offsetof(Vector,storage)==sizeof(Pointer) &&
 #define BAD_ALLOC_MARKER ((Pointer)63)
 typedef void (*HostLengthError)(const char*);
 typedef void (*HostBadAlloc)(void);
-static __attribute__((noreturn)) void vector_bad_alloc(void){((HostBadAlloc)guest_concrt_host[CONCRT_QUEUE_HOST_XBAD_ALLOC])();__builtin_trap();}
+static __attribute__((noreturn)) void concrt_bad_alloc(void){((HostBadAlloc)guest_concrt_host[CONCRT_QUEUE_HOST_XBAD_ALLOC])();__builtin_trap();}
+/* ConcRT 的 false-sharing 配置邊界是 64 bytes。回傳指標前一格保存真正的 CRT 配置位址。 */
+enum { NFS_LINE_SIZE=64 };
+EXPORT Size capture_callstack(void** frames,Size skip,Size capacity){
+    typedef unsigned short (CALL *Capture)(Word,Word,void**,Word*);
+#if defined(__i386__)
+    // Win32 展開器沿 EBP 鏈回溯，包裝函式也必須提供自己的框架。
+    __asm__ volatile("" :: "r"(__builtin_frame_address(0)));
+#endif
+    return ((Capture)guest_concrt_host[CONCRT_QUEUE_HOST_CAPTURE_STACK])((Word)skip+1U,(Word)capacity,frames,0);
+}
+EXPORT Size combinable_size(void){
+    typedef unsigned (*Processors)(void);
+    const unsigned processors=((Processors)guest_concrt_host[CONCRT_QUEUE_HOST_PROCESSORS])();
+    // 公開排程查詢不會隱含附加排程器。候選桶數要大於虛擬處理器數的兩倍。
+    static const unsigned short buckets[]={11,19,37,67,73,151,281};
+    if(processors==(unsigned)-1)return buckets[0];
+    for(unsigned i=0;i<sizeof(buckets)/sizeof(*buckets);++i)
+        if(processors<=buckets[i]/2U)return buckets[i];
+    return buckets[sizeof(buckets)/sizeof(*buckets)-1];
+}
+EXPORT Size nfs_line_size(void){return NFS_LINE_SIZE;}
+EXPORT void* nfs_allocate(Size count,Size width,void* hint){
+    (void)hint;
+    Size bytes;
+    if((count && !width) || __builtin_mul_overflow(count,width,&bytes) || bytes>(Size)-1-NFS_LINE_SIZE)
+        concrt_bad_alloc();
+    typedef void* (*Malloc)(Size);
+    void* base=((Malloc)guest_concrt_host[CONCRT_QUEUE_HOST_MALLOC])(bytes+NFS_LINE_SIZE);
+    if(!base)concrt_bad_alloc();
+    Pointer aligned=((Pointer)base+NFS_LINE_SIZE)&~(Pointer)(NFS_LINE_SIZE-1);
+    ((void**)aligned)[-1]=base;
+    return (void*)aligned;
+}
+EXPORT void nfs_free(void* ptr){
+    if(ptr)((HostFree)guest_concrt_host[CONCRT_QUEUE_HOST_RAW_FREE])(((void**)ptr)[-1]);
+}
 INLINE Size segment_index_of(Size index){index|=1;return (Size)(sizeof(Size)*8-1)-(Size)(sizeof(Size)==8?__builtin_clzll((unsigned long long)index):__builtin_clz((unsigned)index));}
 INLINE Size segment_base(Size k){return ((Size)1<<k)&~(Size)1;}
 INLINE Size segment_size(Size k){return (Size)1<<k;}
@@ -317,7 +382,7 @@ static Size find_segment_end(Vector* v){
 INLINE void assign_first_segment(Vector* v,Size k){
     if(!LOAD(&v->first_block)){Size expected=0;__atomic_compare_exchange_n(&v->first_block,&expected,k+1,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);}
 }
-INLINE void* allocate_segment(Vector* v,Size count){void* p=v->allocate(v,count);if(!p)vector_bad_alloc();return p;}
+INLINE void* allocate_segment(Vector* v,Size count){void* p=v->allocate(v,count);if(!p)concrt_bad_alloc();return p;}
 static Size enable_segment(Vector* v,Size k,Size element_size){
     Segment* s=LOAD(&v->segment);
     if(!k){
@@ -342,7 +407,7 @@ static void extend_segment_table(Vector* v,Size start){
         if(!LOAD(&v->storage[i].array)){unsigned spins=0;while(LOAD(&v->segment)==v->storage && !LOAD(&v->storage[i].array))backoff(&spins);}
     if(LOAD(&v->segment)!=v->storage)return;
     Segment* table=(Segment*)((HostAllocate)guest_concrt_host[CONCRT_QUEUE_HOST_ALLOCATE])(VECTOR_LONG_TABLE*sizeof(Segment),64);
-    if(!table)vector_bad_alloc();
+    if(!table)concrt_bad_alloc();
     for(Size i=0;i<VECTOR_LONG_TABLE;++i)table[i].array=i<CONCRT_VECTOR_SHORT_TABLE?LOAD(&v->storage[i].array):0;
     Segment* expected=v->storage;
     if(!__atomic_compare_exchange_n(&v->segment,&expected,table,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST))((HostFree)guest_concrt_host[CONCRT_QUEUE_HOST_FREE])(table);
@@ -378,7 +443,7 @@ EXPORT void* MEMBER guest_concrt_vector_push_back(Vector* self,Size element_size
         else {unsigned spins=0;while(!LOAD(&LOAD(&self->segment)[k].array))backoff(&spins);}
     }
     void* array=LOAD(&LOAD(&self->segment)[k].array);
-    if((Pointer)array<=BAD_ALLOC_MARKER)vector_bad_alloc();
+    if((Pointer)array<=BAD_ALLOC_MARKER)concrt_bad_alloc();
     return (unsigned char*)array+element_size*(item-base);
 }
 EXPORT Size MEMBER guest_concrt_vector_clear(Vector* self,VectorArrayOp destroy){

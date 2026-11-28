@@ -147,7 +147,7 @@ bool WindowsServices::await_heap_service(GuestState& state,GuestMemory& memory,c
         const auto heap=name.front()=='_'?process_heap:call(0);
         const bool serialized=name!="HeapValidate" || !(call(1)&1U);
         if(serialized && heap==process_heap && detail::guest_heap_inspection_busy(guest_scalar_math_routines_.value,threads_,threads_.current,
-                guest_heap_state_.value && memory.load(guest_heap_state_,32))){
+                name=="HeapLock" || (guest_heap_state_.value && memory.load(guest_heap_state_,32)))){
             auto& thread=threads_.items.at(threads_.current);thread.status=ThreadStatus::Waiting;thread.wait={};
             // 第二個元素表示還須等客體配置常式完成；第一個元素仍為原本的 HeapLock 歸屬。
             thread.wait.kind=ThreadWaitKind::HeapRetry;thread.wait.handles={heap,1};
@@ -182,11 +182,26 @@ bool WindowsServices::await_heap_service(GuestState& state,GuestMemory& memory,c
         ,"CreateBindCtx","GetRunningObjectTable"
     };
     const bool stl_family=service.family=="msvcp100.dll" || service.family=="msvcp140.dll" || service.family=="msvcp120.dll" || service.family=="internal-msvcp100" || service.family=="internal-msvcp140" || service.family=="internal-msvcp120";
-    const bool stl_allocator=stl_family && (name.starts_with("??0") || name.starts_with("??1") || name.starts_with("??6") || name.starts_with("?_Getcat@") || name.starts_with("?_New_Locimp@") || name.starts_with("?_Locimp_Addfac@") || name.starts_with("?__ExceptionPtr") || name.find("FacetDelete")!=name.npos || name.find("IosDelete")!=name.npos || name.find("StreamDelete")!=name.npos || name.find("ExceptionControl")!=name.npos || name.find("ErrorCategoryMessage")!=name.npos || name.starts_with("?_Throw_C_error@") || name.starts_with("?_XGetLastError@"));
-    const bool exception_allocator=service.family=="x64arm.msvc" && (name=="ExceptionCopy" || name=="ExceptionDestroy" || name=="ExceptionDelete");
+    const bool stringstream_constructor=(name.starts_with("??0?$basic_") || name.starts_with("??_F?$basic_")) &&
+        (name.find("istringstream@")!=name.npos || name.find("ostringstream@")!=name.npos || name.starts_with("??0?$basic_stringstream@") || name.starts_with("??_F?$basic_stringstream@"));
+    const bool stringbuf_allocator=service.family.starts_with("msvcp") &&
+        (stringstream_constructor || name.starts_with("??0?$basic_stringbuf@") || name.starts_with("??_F?$basic_stringbuf@") ||
+         name.starts_with("?overflow@?$basic_stringbuf@") || name.starts_with("?str@?$basic_") || name.starts_with("?_Init@?$basic_stringbuf@") || name.starts_with("?_Tidy@?$basic_stringbuf@"));
+    const bool format_allocator=service.family.starts_with("msvcp") && (name.starts_with("?copyfmt@") || name.starts_with("??4ios_base@") || name.starts_with("??4?$basic_ios@"));
+    const bool word_allocator=service.family.starts_with("msvcp") && (name.starts_with("?iword@ios_base@") || name.starts_with("?pword@ios_base@") || name.starts_with("?_Findarr@ios_base@") || name.starts_with("?register_callback@ios_base@") || name.starts_with("?_Tidy@ios_base@"));
+    const bool base_allocator=service.family.starts_with("msvcp") && (name.starts_with("?imbue@ios_base@") || name.starts_with("?imbue@?$basic_ios@") || name.starts_with("??1?$basic_ios@") || name.starts_with("?init@?$basic_ios@") || name.starts_with("??1ios_base@") || name.starts_with("?_Init@ios_base@") || name.starts_with("?_Ios_base_dtor@ios_base@"));
+    const bool stream_allocator=base_allocator || word_allocator || format_allocator || stringbuf_allocator || (service.family.starts_with("internal-msvcp-ios-delete") || service.family.starts_with("internal-msvcp-basic-ios-delete") || service.family.starts_with("internal-msvcp-stringbuf-")) || service.family=="internal-msvcp-streambuf-delete" || (service.family.starts_with("msvcp") &&
+        (name.starts_with("??0?$basic_streambuf@") || name.starts_with("??1?$basic_streambuf@") || name.starts_with("??4?$basic_streambuf@") ||
+         (service.family=="msvcp100.dll" && name.starts_with("?swap@?$basic_streambuf@"))));
+    const bool facet_allocator=service.family.starts_with("internal-msvcp-ctype-") || service.family.starts_with("internal-msvcp-cvt-") || service.family.starts_with("internal-msvcp-numpunct-delete") || service.family.starts_with("internal-msvcp-time-delete") || service.family.starts_with("internal-msvcp-time-put-delete") ||
+        (service.family.starts_with("msvcp") && (name.find("?$ctype@")!=name.npos || name.find("?$time_get@")!=name.npos || name.find("?$time_put@")!=name.npos || name.find("?$numpunct@")!=name.npos || name.find("?$codecvt@")!=name.npos) &&
+         (name.starts_with("??") || name.starts_with("?_Init@") || name.starts_with("?_Tidy@") || name.starts_with("?_Getcat@")));
+    const bool stl_allocator=facet_allocator || stream_allocator || (service.family=="msvcp110.dll" && (name.starts_with("?_Getcat@?$ctype@") || name.starts_with("?global@locale@"))) || (stl_family && (name.starts_with("??0") || name.starts_with("??1") || name.starts_with("??6") || name.starts_with("?_Getcat@") || name.starts_with("?_New_Locimp@") || name.starts_with("?_Locimp_Addfac@") || name.starts_with("?__ExceptionPtr") || name.find("FacetDelete")!=name.npos || name.find("IosDelete")!=name.npos || name.find("StreamDelete")!=name.npos || name.find("ExceptionControl")!=name.npos || name.find("ErrorCategoryMessage")!=name.npos || name.starts_with("?_Throw_C_error@") || name.starts_with("?_XGetLastError@")));
+    const bool exception_allocator=service.family=="x64arm.msvc" && (name=="AllocateIosNode" || name=="CopyIosFormat" || name=="GrowStringBuffer" || name=="ExceptionCopy" || name=="ExceptionDestroy" || name=="ExceptionDelete" || name=="RaiseIosFailure" || name=="LookupCtype" || name=="ReadNumericField" || name=="WithMoneyOutput" || name=="WithMoneyInput" || name=="PrepareMoneyPunctuation" || name=="CreateNumericFacet" || name=="LookupFieldPunct" || name=="WithFieldGrouping" || name=="WithOutputGrouping" || name=="WithOutputStorage" || name=="ThrowFieldBadCast" || name=="ThrowCtypeError" || name=="ExceptionRaiseCopy");
     const bool bind_allocator=service.family.starts_with("internal-com-bind") || service.family.starts_with("internal-com-rot");
     if(!explicit_heap && !stl_allocator && !exception_allocator && !bind_allocator && !(service.family=="wldap32.dll" && ldap_api::uses_heap(name)) && std::find(std::begin(process_allocators),std::end(process_allocators),name)==std::end(process_allocators))return false;
     const WindowsCall call(state,memory,service);const auto heap=explicit_heap?call(0):process_heap;
+    if(name=="RaiseIosFailure" && call(2))return false;
     if(name=="__std_type_info_name" && memory.load(GuestAddress{call(0)},x86_?32:64))return false;
     if(runtime_.unserialized_heaps.contains(heap))return false;
     const bool per_call_flags=name=="HeapCompact" || name=="HeapAlloc" || name=="HeapReAlloc" || name=="HeapFree" || name=="HeapSize" || name=="HeapValidate";

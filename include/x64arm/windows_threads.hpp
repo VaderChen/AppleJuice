@@ -81,7 +81,6 @@ struct GuestThread {
     std::uint64_t cycles{}; // 客體執行成本；等待不累計，與宿主牆鐘獨立。
     std::array<std::uint8_t,16> activity_id{};
     std::uint64_t affinity{UINT64_MAX}, strtok_cursor{}, wcstok_cursor{}, mbstok_cursor{}, invalid_parameter_handler{}, crt_signal_cells{};
-    std::uint64_t se_translator{}; // _set_se_translator 的轉譯函式（每執行緒，新執行緒為 NULL）
     // SetThreadLocale／SetThreadUILanguage／SetThreadPreferredUILanguages；0 與空清單表示沿用使用者預設。
     std::uint32_t locale{}, ui_language{};
     std::vector<std::u16string> preferred_ui_languages;
@@ -133,6 +132,7 @@ struct GuestThread {
     bool terminating{},forced_stop{};
     // _beginthread 傳回的 handle：常式返回時結束碼為 0，執行緒結束時由 CRT 自動關閉。
     std::uint64_t crt_detached_handle{};
+    std::uint64_t crt_entry_module{}; // UCRT 於執行緒存續期間持有進入點所在 DLL 的參照。
     ThreadStatus status{ThreadStatus::Runnable};
     ThreadWait wait;
     std::optional<ThreadWait> registry_deferred_wait; // I/O 門閂不消耗已喚醒入口的原等待結果。

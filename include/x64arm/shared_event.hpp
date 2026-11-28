@@ -52,6 +52,13 @@ public:
     std::uint32_t release_locked(std::uint64_t thread);
     // 最近 window_ns 內是否有其他執行緒（任何程序）探查這把鎖而拿不到：擁有者據此決定釋放時要不要走完整排程把時間讓出來。
     bool wanted_recently(std::uint64_t window_ns) const noexcept;
+    // 私有模式：具名 mutex 只有建立它的程序使用時，擁有權留在該程序的本地狀態（不經命名空間鎖、ownership lease 與跨程序喚醒）。
+    // begin_private 在只有本程序引用時標記；其他程序開啟同名物件時設定 promote 要求並等待（見 open_shared_mutex），
+    // 擁有者程序在排程輪詢看到要求後把本地擁有權發布到共用頁，再以 end_private 解除標記。
+    bool begin_private();
+    bool promote_requested() const noexcept;
+    void end_private();
+    void await_shared();
     SharedMutexState state_locked();
     void abandon(std::uint64_t thread);
     bool owned() const noexcept;

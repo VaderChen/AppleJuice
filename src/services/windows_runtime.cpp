@@ -1,14 +1,20 @@
+#include "windows_callback_stack.hpp"
 #include "x64arm/windows_services.hpp"
 #include "crt_program_data.hpp"
+#include "crt_guest_buffer.hpp"
+#include "crt_stream_text.hpp"
 #include "x64arm/windows_version.hpp"
 #include "process_manifest.hpp"
 #include "ansi_codepage.hpp"
 #include "resource_directory.hpp"
 #include "x64arm/interpreter.hpp"
 #include "service_callback_task.hpp"
+#include "crt_exit_exports.hpp"
+#include "crt_onexit_table.hpp"
 #include "guest_crt_state.h"
 #include "crt_mbcs.hpp"
 #include "crt_format_contract.h"
+#include "crt_output_format_guest.hpp"
 #include "message_insert.hpp"
 #include "crt_nonfinite_format.hpp"
 #include "guest_heap_layout.hpp"
@@ -75,7 +81,11 @@ std::uint64_t WindowsServices::current_invalid_parameter_handler() const {
     return found!=threads_.items.end() && found->second.invalid_parameter_handler?found->second.invalid_parameter_handler:runtime_.invalid_parameter_handler;
 }
 
-namespace {bool crt_format_symbol(std::string_view symbol) noexcept;std::span<const WindowsServiceDescriptor> crt_format_variant_descriptors();}
+namespace {
+bool crt_format_symbol(std::string_view symbol) noexcept;
+std::span<const WindowsServiceDescriptor> crt_format_variant_descriptors();
+std::vector<WindowsServiceDescriptor> legacy_output_descriptors(std::span<const WindowsServiceDescriptor>);
+}
 // 延伸服務目錄：合併後的描述表、每個群組宣告的處理函式，以及合併時的稽核紀錄。第一次使用時建立，之後唯讀。
 // 群組是登錄與路由的共同單位：描述項放在處理它的家族檔案裡，群組列直接寫出處理函式（nullptr＝invoke_runtime 的內建分支）。
 struct WindowsServices::RuntimeCatalog {
@@ -123,7 +133,11 @@ const WindowsServices::RuntimeCatalog& WindowsServices::runtime_catalog() {
         {"crt","_crt_debugger_hook",1},{"crt","__crt_debugger_hook",1},
         {"crt", "_configure_narrow_argv", 1}, {"crt", "_initialize_narrow_environment", 0},
         {"crt", "_get_initial_narrow_environment", 0}, {"crt", "_get_initial_wide_environment", 0}, {"crt", "_set_app_type", 1}, {"crt", "_set_new_handler", 1}, {"crt", "_query_new_handler", 0}, {"crt", "_query_new_mode", 0}, {"crt", "_callnewh", 1}, {"crt", "_set_new_mode", 1}, 
-        {"crt", "__setusermatherr", 1}, {"crt", "_set_invalid_parameter_handler", 1},{"crt","_set_thread_local_invalid_parameter_handler",1},{"crt","_getpid",0},{"crt","_msize",1},{"crt","_abs64",1},{"crt","llabs",1},{"crt","imaxabs",1},{"crt","abs",1},{"crt","labs",1},{"crt","_rotl",2},{"crt","_rotr",2},{"crt","_lrotl",2},{"crt","_lrotr",2},{"crt","_rotl64",2},{"crt","_rotr64",2},{"crt","_byteswap_ushort",1},{"crt","_byteswap_ulong",1},{"crt","_byteswap_uint64",1},
+        {"crt", "__setusermatherr", 1}, {"crt", "_set_invalid_parameter_handler", 1},{"crt","_set_thread_local_invalid_parameter_handler",1},{"crt","_getpid",0},{"crt","_msize",1},
+#define CRT_INTEGER(name,routine,argc,wide) {"crt",#name,argc,wide},
+#include "crt_rotate_absolute_entries.inc"
+#undef CRT_INTEGER
+        {"crt","_byteswap_ushort",1},{"crt","_byteswap_ulong",1},{"crt","_byteswap_uint64",1},
         {"crt", "_initterm", 2}, {"crt", "_initterm_e", 2}, {"crt", "_crt_at_quick_exit", 1}, {"crt", "at_quick_exit", 1}, {"crt", "quick_exit", 1}, {"crt", "_crt_atexit", 1}, {"crt", "atexit", 1}, {"crt", "_onexit", 1},
         {"crt", "_cexit", 0}, {"crt", "exit", 1}, {"crt", "_exit", 1}, {"crt", "abort", 0}, {"crt", "_set_abort_behavior", 2},
         {"crt","raise",1},{"crt","_invalid_parameter",5},{"crt","_invalid_parameter_noinfo_noreturn",0},{"crt","_invoke_watson",5},
@@ -215,9 +229,12 @@ const WindowsServices::RuntimeCatalog& WindowsServices::runtime_catalog() {
     static const auto catalog = [&] {
         startup_profile::Scope phase("services","descriptor_table",true);
         struct Entry {std::span<const WindowsServiceDescriptor> descriptors;bool unique;std::string_view name;RuntimeHandler handler;};
+        const auto legacy_output=legacy_output_descriptors(table);
         const Entry entries[]{
             {table, false, "runtime_base", nullptr},
+            {crt_exit_exports::descriptors(),true,"legacy_crt_exit",&WindowsServices::invoke_legacy_crt_exit},
             {crt_format_variant_descriptors(), false, "crt_format_variant_descriptors", nullptr},
+            {legacy_output, true, "legacy_crt_output_format", nullptr},
             {crt_io_service_descriptors(), true, "crt_io_service_descriptors", &WindowsServices::invoke_crt_io},
             {exception_service_descriptors(), true, "exception_service_descriptors", &WindowsServices::invoke_exception},
             {gui_core_service_descriptors(), true, "gui_core_service_descriptors", &WindowsServices::invoke_gui},
@@ -643,6 +660,40 @@ std::span<const WindowsServiceDescriptor> crt_format_variant_descriptors(){
     }();
     return table;
 }
+std::vector<WindowsServiceDescriptor> legacy_output_descriptors(std::span<const WindowsServiceDescriptor> base){
+    std::vector<WindowsServiceDescriptor> result;
+    for(const auto& op:crt_output_format::debug_new_exports)
+        result.push_back({"msvcrtd.dll",op.name,op.arguments,0,0,0,true});
+    for(const auto& owner:crt_output_format::providers){
+        result.push_back({owner.module,"_get_output_format",0,0,0,0,true});
+        result.push_back({owner.module,"_set_output_format",1,0,0,1,true});
+        if(owner.index){
+            for(const auto& op:crt_output_format::retry_exports)
+                result.push_back({owner.module,op.name,op.arguments,0,0,0,true});
+            for(auto item:base){
+                if(item.family!="crt" || (!crt_output_format::new_handler_service(item.symbol) &&
+                   !crt_output_format::allocation_service(item.symbol)))continue;
+                item.family=owner.module;item.caller_cleanup=true;result.push_back(item);
+            }
+            for(bool win32:{true,false})result.push_back({owner.module,crt_output_format::new_handler_integer(win32),1,0,0,0,true});
+            result.push_back({owner.module,"?set_new_handler@@YAP6AXXZP6AXXZ@Z",1,0,0,0,true});
+        }
+        // 保留每一個具名格式化入口的 cdecl 與原有參數。UCRT common 入口自行接收 options。
+        for(const auto group:{base,crt_format_variant_descriptors()})for(auto item:group){
+            if(item.family!="crt" || !crt_format_symbol(item.symbol) || item.symbol.starts_with("__conio_common_") ||
+               item.symbol.starts_with("__stdio_common_"))continue;
+            item.family=owner.module;item.caller_cleanup=true;
+            result.push_back(item);
+        }
+    }
+    return result;
+}
+std::uint64_t printf_options(const WindowsCall& arg,bool common,const crt_output_format::Provider* owner,
+                             GuestMemory& memory,const std::map<std::uint64_t,RuntimeImage>& images,bool x86){
+    if(!owner)return common?arg(0):0;
+    const auto cell=crt_output_format::flag_cell(images,x86,*owner);
+    return x64arm_crt_output_options(crt_output_format::load_flag(memory,cell));
+}
 CrtFormatLayout crt_format_layout(const WindowsServiceDescriptor& service){
     static const bool cached=[] {const auto* setting=std::getenv("X64ARM_CRT_FORMAT_PROVIDER");return !setting || std::string_view(setting)!="0";}();
     if(!cached)return parse_crt_format_layout(service.symbol);
@@ -785,7 +836,9 @@ Formatted format(GuestMemory& memory,std::u16string_view specification,bool wide
             if(string && precision>=0 && rendered.size()>static_cast<std::size_t>(precision))rendered.resize(static_cast<std::size_t>(precision));
             if(rendered.size()<static_cast<std::size_t>(width)){const std::u16string pad(static_cast<std::size_t>(width)-rendered.size(),u' ');if(flags.find('-')!=flags.npos)rendered+=pad;else rendered=pad+rendered;}
         }else {
-            std::string pattern="%"+flags+(width?std::to_string(width):"")+(precision>=0?"."+std::to_string(precision):"");
+            // 指數新增一位後，才知道欄位需要幾個空白或前導零。
+            const bool pad_exponent=three_digit_exponents && (conversion==u'e' || conversion==u'E' || conversion==u'g' || conversion==u'G');
+            std::string pattern="%"+flags+(width && !pad_exponent?std::to_string(width):"")+(precision>=0?"."+std::to_string(precision):"");
             // 先以不清零的小型堆疊緩衝格式化；超出時再配置剛好大小重做。上限與錯誤碼同原本 131200 bytes 的緩衝。
             // 原寫法每個數值轉換都清零 128 KiB，占 sprintf 服務時間六成以上。
             const auto render=[&](auto argument)->std::string{
@@ -810,12 +863,20 @@ Formatted format(GuestMemory& memory,std::u16string_view specification,bool wide
                 number.append(digits.spaces,' ');number.append(digits.prefix,digits.prefix_count);number.append(digits.zeros,'0');
                 while(digits.count)number+=digits.digits[--digits.count];number.append(digits.trailing,' ');
             }
-            if(floating && !special && three_digit_exponents){const auto exponent=number.find_first_of("eE");if(exponent!=number.npos && exponent+4==number.size() && (number[exponent+1]=='+' || number[exponent+1]=='-'))number.insert(exponent+2,1,'0');}
+            if(pad_exponent && !special){const auto exponent=number.find_last_of("eE");if(exponent!=number.npos && exponent+4==number.size() && (number[exponent+1]=='+' || number[exponent+1]=='-'))number.insert(exponent+2,1,'0');}
             rendered.assign(number.begin(),number.end());
             if(floating && decimal_symbol!=u".")if(const auto point=rendered.find(u'.');point!=rendered.npos){
                 std::u16string replacement;if(wide)replacement=decimal_symbol;
                 else {const auto bytes=windows_crt_encode(decimal_symbol,locale.codepage);if(!bytes){result.encoding_error=42;result.failed=true;return result;}for(const auto byte:*bytes)replacement+=byte;}
                 rendered.replace(point,1,replacement);
+            }
+            if(pad_exponent && !special && rendered.size()<static_cast<unsigned>(width)){
+                const auto padding=static_cast<unsigned>(width)-rendered.size();
+                if(flags.find('-')!=flags.npos)rendered.append(padding,u' ');
+                else if(flags.find('0')!=flags.npos){
+                    const bool sign=!rendered.empty() && (rendered.front()==u'+' || rendered.front()==u'-' || rendered.front()==u' ');
+                    rendered.insert(sign?1:0,padding,u'0');
+                }else rendered.insert(0,padding,u' ');
             }
         }
         if(output.size()+rendered.size()>WindowsServices::output_limit/(wide?2U:1U))throw HostCallFault("CRT 格式輸出超過上限");output+=rendered;
@@ -826,7 +887,7 @@ Formatted format(GuestMemory& memory,std::u16string_view specification,bool wide
 // 強制內聯保留既有單核入口的資料流，worker 只省去服務協調。
 __attribute__((always_inline)) inline Formatted format_arguments(const GuestState& state,GuestMemory& memory,
         const WindowsCall& arg,const CrtFormatLayout& layout,std::uint64_t fmt,
-        std::uint64_t options,bool x86_,std::uint64_t count_cell,const CrtLocaleObject& locale,std::u16string& specification){
+        std::uint64_t options,bool legacy_provider,bool x86_,std::uint64_t count_cell,const CrtLocaleObject& locale,std::u16string& specification){
     const auto& [common,common_stream,common_buffer,stream,standard_output,counting,
                  wide,secure,limited,unbounded,va,underscore,format_index,console,positional,explicit_locale,counted]=layout;
     unsigned index=format_index+1+(explicit_locale?1U:0U);
@@ -839,7 +900,7 @@ __attribute__((always_inline)) inline Formatted format_arguments(const GuestStat
     };
     const auto decimal=windows_crt_numeric(locale.categories[4]).decimal;
     const auto run=[&](bool inspect,const std::function<std::uint64_t(unsigned,unsigned,FormatArgumentKind)>& next){
-        return format(memory,specification,wide,wide && (!common || (options&4)),x86_?4:8,common?(options&0x10)!=0:underscore,common && (options&8),
+        return format(memory,specification,wide,wide && (!common || (options&4)),x86_?4:8,(common || legacy_provider)?(options&0x10)!=0:underscore,(common || legacy_provider) && (options&8),
                       positional,inspect,count_cell,locale.categories[2],decimal,next);
     };
     struct Argument {unsigned size{},position{};FormatArgumentKind kind{};std::uint64_t value{};};
@@ -926,11 +987,11 @@ std::uint64_t WindowsServices::runtime_allocate(GuestMemory& memory, std::span<c
 }
 void WindowsServices::configure_runtime_arguments(GuestMemory& memory,std::u16string_view command_line,std::uint64_t wide_address){
     command_line_address_=GuestAddress{wide_address};
-    runtime_.command_ansi = runtime_allocate(memory, bytes_of(utf16_to_utf8(command_line)));
+    runtime_.command_ansi = runtime_allocate(memory, bytes_of(utf16_to_ansi(command_line)));
     std::vector<std::uint64_t> pointers;
     std::vector<std::uint64_t> wide_pointers;
     for (const auto& item : parse_windows_arguments(command_line)) {
-        pointers.push_back(runtime_allocate(memory, bytes_of(utf16_to_utf8(item))));
+        pointers.push_back(runtime_allocate(memory, bytes_of(utf16_to_ansi(item))));
         wide_pointers.push_back(runtime_allocate(memory, utf16_bytes(item)));
     }
     const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
@@ -962,13 +1023,15 @@ void WindowsServices::initialize_runtime(GuestMemory& memory, std::u16string_vie
     // gdi32 的調色盤掛鉤資料：初值為 gdi32 自己的 RealizePalette／SelectPalette 入口。
     for(unsigned i=0;i<2;++i){gdi_palette_hooks_[i]=runtime_allocate(memory,{},8);memory.store(GuestAddress{gdi_palette_hooks_[i]},x86_?32:64,resolve("gdi32.dll",i?"SelectPalette":"RealizePalette").value);}
     for (unsigned i=0;i<3;++i) {
-        const auto stream=runtime_base_.value+0x800+i*48U;
-        memory.store(GuestAddress{stream+24},32,i?2:1);memory.store(GuestAddress{stream+28},32,i);
+        const auto layout=crt_file_layout(x86_);
+        const auto stream=runtime_base_.value+0x800+i*layout.stride;
+        memory.store(GuestAddress{stream+layout.flags},32,i?2:1);memory.store(GuestAddress{stream+layout.descriptor},32,i);
     }
     runtime_.argc_cell = runtime_base_.value;
     runtime_.argv_cell = runtime_base_.value + 8;
     runtime_.environ_cell = runtime_base_.value + 16;
     runtime_.fmode_cell = runtime_base_.value + 24;
+    memory.store(GuestAddress{runtime_.fmode_cell},32,0x4000);
     runtime_.commode_cell = runtime_base_.value + 32;
     runtime_.errno_cell = runtime_base_.value + 40;
     runtime_.wargv_cell = runtime_base_.value + 56;
@@ -981,9 +1044,10 @@ void WindowsServices::initialize_runtime(GuestMemory& memory, std::u16string_vie
     for(unsigned c=0;c<257;++c)memory.store(GuestAddress{runtime_.ctype_table+2*c},16,initial_ctype.masks[c]);
     memory.store(GuestAddress{runtime_base_.value+136},x86_?32:64,runtime_.ctype_table+2);
     // _dstbias 的 CRT 初始值（夏令與標準時間差 -3600 秒）；__dstbias 回傳此格。
-    memory.store(GuestAddress{runtime_base_.value+160},32,static_cast<std::uint32_t>(-3600));
+    memory.store(GuestAddress{runtime_base_.value+crt_time::dstbias_offset},32,static_cast<std::uint32_t>(-3600));
     resolve_compat_version(memory); // CRT 的 _winver／_winmajor 等與 GetVersionEx 同一相容版本
     initialize_crt_wctype(memory);
+    initialize_crt_version_data(memory);
     initialize_crt_multibyte(memory,runtime_base_.value,runtime_.crt_multibyte_codepage);
     initialize_crt_lowio(memory);
     initialize_crt_error_data(memory);
@@ -992,9 +1056,7 @@ void WindowsServices::initialize_runtime(GuestMemory& memory, std::u16string_vie
     memory.store(GuestAddress{runtime_.environ_cell}, bits, runtime_allocate(memory, {}, unit));
     memory.store(GuestAddress{runtime_.wenviron_cell}, bits, runtime_allocate(memory, {}, unit));
     // 資料匯出可在第一次時間 API 呼叫前由 IAT 直接讀取。
-    runtime_.timezone_name=runtime_allocate(memory,std::array<std::uint8_t,4>{'U','T','C',0});
-    memory.store(GuestAddress{runtime_base_.value+88},bits,runtime_.timezone_name);
-    memory.store(GuestAddress{runtime_base_.value+88+unit},bits,runtime_.timezone_name);
+    initialize_crt_timezone_names(memory);
     // 程序看到的是一致的 Windows 安裝位置；宿主路徑只由 filesystem 映射決定。
     runtime_.environment=guest_default_environment(true);runtime_.crt_environment=runtime_.environment;
     rebuild_crt_environment(memory,GuestState{});
@@ -1015,7 +1077,13 @@ void WindowsServices::configure_image(GuestState& state, GuestMemory& memory, Ru
 }
 void WindowsServices::configure_image_after_unwind_validation(GuestState& state, GuestMemory& memory, RuntimeImage image,bool initial_thread) {
     runtime_.image = std::move(image);
-    const auto program_ansi=runtime_allocate(memory,bytes_of(utf16_to_utf8(runtime_.image.path)));
+    // 主程式的相容性資訊此時已可讀，預載與稍後載入的 CRT 都採用這組初值。
+    const auto previous_page=process_ansi_codepage();
+    resolve_compat_version(memory);
+    if(previous_page!=process_ansi_codepage())
+        configure_runtime_arguments(memory,read_utf16(memory,command_line_address_,32767),command_line_address_.value);
+    initialize_crt_version_data(memory);
+    const auto program_ansi=runtime_allocate(memory,bytes_of(utf16_to_ansi(runtime_.image.path)));
     const auto program_wide=runtime_allocate(memory,utf16_bytes(runtime_.image.path));
     const auto program_bits=static_cast<std::uint8_t>(x86_?32:64);
     memory.store(GuestAddress{runtime_base_.value+detail::crt_pgmptr_offset},program_bits,program_ansi);
@@ -1043,7 +1111,6 @@ void WindowsServices::configure_image_after_unwind_validation(GuestState& state,
         }
         memory.store(GuestAddress{peb_base_.value+8},32,runtime_.image.base);
         memory.store(GuestAddress{peb_base_.value+0x18},32,process_heap);
-        resolve_compat_version(memory);
         memory.store(GuestAddress{peb_base_.value+0xa4},32,windows_version_major);memory.store(GuestAddress{peb_base_.value+0xa8},32,windows_version_minor);
         memory.store(GuestAddress{peb_base_.value+0xac},16,windows_version_build);memory.store(GuestAddress{peb_base_.value+0xb0},32,2);
         if(initial_thread){
@@ -1076,7 +1143,6 @@ void WindowsServices::configure_image_after_unwind_validation(GuestState& state,
     memory.store(GuestAddress{peb_base_.value + 0xb8}, 32, std::max(1U, runtime_.processor_count)); // NumberOfProcessors
     // OSMajorVersion／OSMinorVersion／OSBuildNumber／OSPlatformId：PEB 維持真實版本（ntdll 的 RtlGetVersion 讀這裡）；
     // 依主程式清單回報的相容版本只套用在 kernel32 的 GetVersion／GetVersionEx／VerifyVersionInfo 與 CRT 版本變數。
-    resolve_compat_version(memory);
     memory.store(GuestAddress{peb_base_.value + 0x118}, 32, windows_version_major);memory.store(GuestAddress{peb_base_.value + 0x11c}, 32, windows_version_minor);
     memory.store(GuestAddress{peb_base_.value + 0x120}, 16, windows_version_build);memory.store(GuestAddress{peb_base_.value + 0x124}, 32, 2);
     // RTL_USER_PROCESS_PARAMETERS64：供靜態 CRT 與原生 Win32 程式讀取程序資料。
@@ -1873,7 +1939,7 @@ void trace_gui_callback_boundary(const char* stage,const GuestCallback& call,std
 }
 }
 void WindowsServices::enter_callback(GuestState& state, GuestMemory& memory) {
-    auto& frame = runtime_.callbacks.back(); const auto& call = frame.callbacks.at(frame.index);
+    auto& frame = runtime_.callbacks.back(); auto& call = frame.callbacks.at(frame.index);
     if (call.arguments.size() > 16 || (call.wide_arguments >> call.arguments.size()) || (call.floating_arguments >> call.arguments.size()) ||
         (call.floating_result && call.floating_result!=32 && call.floating_result!=64) || call.x86_register_arguments>2 ||
         call.x86_register_arguments>call.arguments.size() || (call.wide_arguments&((1U<<call.x86_register_arguments)-1U))) throw HostCallFault("callback 參數數量、寬度或暫存器無效");
@@ -1895,14 +1961,21 @@ void WindowsServices::enter_callback(GuestState& state, GuestMemory& memory) {
             dc.paint_clip=gui_update_region(found->second);gui_refresh_dc_clip(dc);found->second.paint_erase=false;
         }
     }
-    const auto original_sp = native_apc_continuation(frame.continuation)?
-        std::min(frame.saved.reg(Gpr::Rsp),frame.value):frame.saved.reg(Gpr::Rsp);
+    const auto original_sp=callback_stack::original(frame);
     if (original_sp < 256) {
         std::ostringstream diagnostic;diagnostic<<"callback 堆疊不足：thread="<<threads_.current<<" depth="<<runtime_.callbacks.size()<<" continuation="<<static_cast<unsigned>(frame.continuation)<<" saved_rip=0x"<<std::hex<<frame.saved.rip.value<<" saved_rsp=0x"<<original_sp<<" target=0x"<<call.target;
         throw HostCallFault(diagnostic.str());
     }
+    if(!call.argument_bytes.empty()){
+        // callback_stack 預留 256 位元組；所有 ABI 的 16 個參數均位於前 168 位元組。
+        if(call.argument_bytes_index>=call.arguments.size() || call.argument_bytes.size()>64)
+            throw HostCallFault("callback 引數資料超出堆疊保留範圍");
+        const auto address=callback_stack::entry(frame,x86_)+176;
+        memory.write(GuestAddress{address},call.argument_bytes);
+        call.arguments[call.argument_bytes_index]=address;
+    }
     if (x86_) {
-        const auto sp=(original_sp-256)&~UINT64_C(3);
+        const auto sp=callback_stack::entry(frame,true);
         memory.check(GuestAddress{sp},(call.arguments.size()-call.x86_register_arguments+static_cast<unsigned>(std::popcount(call.wide_arguments))+1)*4,Access::Write);
         memory.store(GuestAddress{sp},32,callback_return_.value);
         std::uint64_t at=sp+4;
@@ -1913,7 +1986,7 @@ void WindowsServices::enter_callback(GuestState& state, GuestMemory& memory) {
         state.rip=GuestAddress{call.target};state.reg(Gpr::Rsp)=sp;
         trace_gui_callback_boundary("enter",call,process_id(),threads_.current,runtime_.callbacks.size(),frame.index);return;
     }
-    const auto sp = ((original_sp - 256) & ~UINT64_C(15)) - 8;
+    const auto sp=callback_stack::entry(frame,false);
     memory.check(GuestAddress{sp}, 168, Access::Write);
     memory.store(GuestAddress{sp}, 64, callback_return_.value);
     // 先完成可能失敗的客體寫入，再提交暫存器；保留 fault 時原狀態，
@@ -2135,10 +2208,13 @@ std::optional<std::uint32_t> WindowsServices::resume_callback(GuestState& state,
         (void)free_heap(memory,finished.value,state);
         if(finished.continuation==Continuation::CrtAssertion){
             if(callback_value==5){complete_call(state,memory,0);return std::nullopt;}
-            if(callback_value==4){start_callbacks(state,memory,{{resolve("kernel32.dll","DebugBreak").value,{}}},Continuation::Return,0);return std::nullopt;}
+            if(callback_value==4){
+                // Retry 的斷點續行位址是斷言的實際呼叫端，讓例外派送直接沿用其堆疊。
+                state.rip=resolve("kernel32.dll","DebugBreak");return std::nullopt;
+            }
         }
-        const auto code=finished.continuation==Continuation::CrtFatalDialog?255U:3U;
-        record_job_exit(code);(void)emit_debug_event(state,memory,debugger::ExitProcess{code});return code;
+        if(finished.continuation==Continuation::CrtAssertion)return invoke_runtime(state,memory,{"crt","abort",0});
+        return finish_process(state,memory,255);
     }
     if(finished.continuation==Continuation::GuiBeginPaint){
         const unsigned unit=x86_?4U:8U;
@@ -2364,7 +2440,11 @@ std::optional<std::uint32_t> WindowsServices::resume_callback(GuestState& state,
     if (finished.continuation == Continuation::Exception) return resume_exception(state, memory, callback_value);
     if (finished.continuation == Continuation::ContinueException) {
         if (exceptions_.stack.empty()) throw HostCallFault("繼續例外 callback 缺少派送狀態");
-        state=read_context(memory,exceptions_.stack.back().context,finished.saved);resume_api_exception_boundary(state,exceptions_.stack.back());exceptions_.stack.pop_back();sync_msvc_uncaught(memory);return std::nullopt;
+        const auto& dispatch=exceptions_.stack.back();
+        state=x86_ ? read_exception_context(memory,dispatch.context,dispatch.original)
+                   : read_context(memory,dispatch.context,finished.saved);
+        resume_api_exception_boundary(state,dispatch);
+        exceptions_.stack.pop_back();sync_msvc_uncaught(memory);return std::nullopt;
     }
     if (finished.continuation == Continuation::SehFilter) return seh_filter_result(state, memory, callback_value);
     if (finished.continuation == Continuation::SehFinally) return seh_finally_result(state, memory);
@@ -2394,6 +2474,13 @@ std::optional<std::uint32_t> WindowsServices::finish_process(GuestState& state, 
         for(const auto target:module.image.tls_callbacks)callbacks.push_back({target,{*it,0,1},true});
         if(module.image.entry)callbacks.push_back({module.image.entry,{*it,0,1},false,true});
         module.attached=false;
+    }
+    if(x86_ && !runtime_.exiting && runtime_.modules.contains("msvcrtd.dll")){
+        const auto flags=builtin_constant_address("msvcrtd.dll","_crtDbgFlag");
+        if(flags.value && (memory.load(flags,32)&32)){
+            const auto base=crt_output_format::image_address(true);
+            callbacks.push_back({base+runtime_.builtin_images.at(base).export_names.at("debug_dump_leaks"),{}});
+        }
     }
     if (callbacks.empty()) {record_job_exit(code);(void)emit_debug_event(state,memory,debugger::ExitProcess{code});return code;}
     runtime_.exiting = true; start_loader_callbacks(state, memory, std::move(callbacks), Continuation::Exit, code); return std::nullopt;
@@ -2482,23 +2569,37 @@ std::optional<std::uint32_t> WindowsServices::invoke_runtime(GuestState& state, 
         if(gdi)(void)end_gdi_batch_call(memory,batchable); // 隱式 flush 不改寫目前 API 的結果。
         return result;
     }
+    if(const auto* owner=crt_output_format::retry_provider(service.family,service.symbol)){
+        const auto base=crt_output_format::image_address(x86_);
+        state.rip=GuestAddress{base+runtime_.builtin_images.at(base).export_names.at(std::string(owner->prefix)+std::string(service.symbol))};
+        return std::nullopt;
+    }
+    if(x86_ && service.family=="msvcrtd.dll"){
+        if(const auto entry_name=crt_output_format::debug_heap_entry(service.symbol);!entry_name.empty()){
+            const auto base=crt_output_format::image_address(true);
+            state.rip=GuestAddress{base+runtime_.builtin_images.at(base).export_names.at(std::string(entry_name))};
+            return std::nullopt;
+        }
+    }
     const WindowsCall arg(state, memory, service);
     // 不可變 descriptor 已判定所屬 provider，格式化不再逐次穿過 TLS、heap 等家族。
     // 關閉開關仍走原分類順序，兩條路徑共用同一次 ABI 檢查與格式化本體。
     if(format_provider && format_service)return invoke_crt_format(state,memory,service,arg);
-    const auto symbol = service.symbol;
+    const auto symbol = service.family=="msvcrtd.dll"?crt_output_format::debug_new_operation(service.symbol):service.symbol;
     std::uint64_t result = 0;
     const auto fail = [&](std::uint32_t error) { last_error_ = error; result = 0; };
     const auto heap_max_request=x86_?UINT64_C(0xffffffe0):UINT64_C(0xffffffffffffffe0);
     const auto retry_allocation=[&](std::uint64_t size){
-        if(runtime_.new_mode && runtime_.new_handler){
-            start_callbacks(state,memory,{{runtime_.new_handler,{size}}},Continuation::CrtNewRetry);return true;
+        auto handler=runtime_.new_handler;
+        auto mode=runtime_.new_mode;
+        if(const auto* owner=crt_output_format::allocation_provider(service.family)){
+            mode=static_cast<int>(memory.load(crt_output_format::allocation_cell(runtime_.builtin_images,x86_,*owner,true),32));
+            handler=memory.load(crt_output_format::allocation_cell(runtime_.builtin_images,x86_,*owner,false),x86_?32:64);
+        }
+        if(mode && handler){
+            start_callbacks(state,memory,{{handler,{size}}},Continuation::CrtNewRetry);return true;
         }
         memory.store(GuestAddress{runtime_.errno_cell},32,12);return false;
-    };
-    const auto output = [&](std::string_view text, std::uint64_t stream = 1) {
-        const auto written=write_crt_stream(memory,runtime_base_.value+0x800+stream*128,std::span(reinterpret_cast<const std::uint8_t*>(text.data()),text.size()));
-        result=written==text.size()?written:UINT32_MAX;
     };
     const auto tls_offset=[&](std::size_t index){return detail::tls_slot_offset(x86_,index);};
     const auto tls_slot = [&](std::size_t index) { return GuestAddress{(x86_?state.fs_base:state.gs_base)+tls_offset(index)}; };
@@ -2602,31 +2703,41 @@ std::optional<std::uint32_t> WindowsServices::invoke_runtime(GuestState& state, 
         if(runtime_.startup_show!=UINT32_MAX){const auto flags=memory.load(GuestAddress{arg(0)+(x86_?44U:60U)},32);memory.store(GuestAddress{arg(0)+(x86_?44U:60U)},32,flags|1U);memory.store(GuestAddress{arg(0)+(x86_?48U:64U)},16,runtime_.startup_show);}
         if(runtime_.startup_handles){const auto flags=memory.load(GuestAddress{arg(0)+(x86_?44U:60U)},32);memory.store(GuestAddress{arg(0)+(x86_?44U:60U)},32,flags|0x100U);for(unsigned i=0;i<3;++i)memory.store(GuestAddress{arg(0)+(x86_?56U:80U)+i*(x86_?4U:8U)},x86_?32:64,(*runtime_.startup_handles)[i]);}
         if(runtime_.startup_reserved2_address){memory.store(GuestAddress{arg(0)+(x86_?50U:66U)},16,runtime_.startup_reserved2.size());memory.store(GuestAddress{arg(0)+(x86_?52U:72U)},x86_?32:64,runtime_.startup_reserved2_address);}
-    } else if (symbol == "__p___argc") result = runtime_.argc_cell;
-    else if (symbol == "__p__acmdln") result = runtime_base_.value + 48;
-    else if (symbol == "__p__wcmdln") result = runtime_base_.value + 104;
-    else if (symbol == "__p___argv") result = runtime_.argv_cell;
-    else if (symbol == "__p___wargv") result = runtime_.wargv_cell;
+    } else if(const auto startup_cell=detail::crt_startup_cell_offset(symbol))result=runtime_base_.value+*startup_cell;
     else if (symbol == "_get_environ" || symbol == "_get_wenviron") {
         const auto cell = symbol == "_get_environ" ? runtime_.environ_cell : runtime_.wenviron_cell;
         const auto width = static_cast<std::uint8_t>(x86_ ? 32 : 64);
         memory.store(GuestAddress{arg(0)}, width, memory.load(GuestAddress{cell}, width));
     }
-    else if (symbol == "__p__wenviron") result = runtime_.wenviron_cell;
-    else if (symbol == "__p__environ") result = runtime_.environ_cell;
-    else if (symbol == "__p___initenv") result = runtime_base_.value+112;
-    else if (symbol == "__p___winitenv") result = runtime_base_.value+120;
+    else if(symbol=="_get_output_format" || symbol=="_set_output_format"){
+        const auto cell=crt_output_format::flag_cell(runtime_.builtin_images,x86_,*crt_output_format::provider(service.family));
+        const auto value=symbol=="_set_output_format"?static_cast<std::uint32_t>(arg(0)):0U;
+        if(symbol=="_set_output_format" && value<=1)result=memory.atomic_rmw(cell,32,GuestMemory::AtomicRmw::Exchange,value);
+        else {
+            result=crt_output_format::load_flag(memory,cell);
+            if(value>1){
+                memory.store(GuestAddress{runtime_.errno_cell},32,22);
+                if(!current_invalid_parameter_handler())return 0xc0000417U;
+                start_callbacks(state,memory,{{current_invalid_parameter_handler(),{0,0,0,0,0}}},Continuation::Return,result);
+                return std::nullopt;
+            }
+        }
+    }
     else if (symbol == "_get_printf_count_output" || symbol == "_set_printf_count_output") {
         const GuestAddress cell{runtime_base_.value+X64ARM_CRT_PRINTF_COUNT_OFFSET};
         result = memory.load(cell,32);
         if (symbol == "_set_printf_count_output") memory.store(cell,32,static_cast<std::uint32_t>(arg(0)) != 0);
     }
-    else if (symbol == "_set_fmode") {
+    else if (symbol == "_set_fmode" || symbol == "_get_fmode") {
+        const bool setting=symbol=="_set_fmode";
         const auto mode=static_cast<std::uint32_t>(arg(0));
-        if(mode!=0x4000 && mode!=0x8000 && mode!=0x10000){memory.store(GuestAddress{runtime_.errno_cell},32,22);result=22;}
-        else memory.store(GuestAddress{runtime_.fmode_cell},32,mode);
-    } else if (symbol == "_get_fmode") {
-        if(!arg(0)){memory.store(GuestAddress{runtime_.errno_cell},32,22);result=22;}
+        if(setting?(mode!=0x4000 && mode!=0x8000 && mode!=0x10000):!arg(0)){
+            memory.store(GuestAddress{runtime_.errno_cell},32,22);
+            if(!current_invalid_parameter_handler())return 0xc0000417U;
+            start_callbacks(state,memory,{{current_invalid_parameter_handler(),{0,0,0,0,0}}},Continuation::Return,22);
+            return std::nullopt;
+        }
+        if(setting)memory.store(GuestAddress{runtime_.fmode_cell},32,mode);
         else memory.store(GuestAddress{arg(0)},32,memory.load(GuestAddress{runtime_.fmode_cell},32));
     }
     else if (symbol == "_get_stream_buffer_pointers") {
@@ -2635,12 +2746,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_runtime(GuestState& state, 
         if(!standard && !runtime_.streams.contains(stream)){memory.store(GuestAddress{runtime_.errno_cell},32,22);result=22;}
         else {
             // 回傳同一串流的客體 base／next／count 欄位，緩衝讀寫即時更新。
-            crt_buffer_fields(memory,*crt_file(stream));
+            auto& file=*crt_file(stream);import_crt_buffer(memory,file,x86_,base);crt_buffer_fields(memory,file);
+            const auto fields=crt_field_address(file,x86_,base);const auto layout=crt_file_layout(x86_);
             const std::uint8_t width=x86_?32:64;const unsigned unit=width/8;
             for(unsigned i=1;i<4;++i)if(arg(i))memory.check(GuestAddress{arg(i)},unit,Access::Write);
-            if(arg(1))memory.store(GuestAddress{arg(1)},width,stream+unit);
-            if(arg(2))memory.store(GuestAddress{arg(2)},width,stream);
-            if(arg(3))memory.store(GuestAddress{arg(3)},width,stream+unit*2);
+            if(arg(1))memory.store(GuestAddress{arg(1)},width,fields+layout.base);
+            if(arg(2))memory.store(GuestAddress{arg(2)},width,fields);
+            if(arg(3))memory.store(GuestAddress{arg(3)},width,fields+layout.count);
         }
     }
     else if (symbol == "__p__fmode") result = runtime_.fmode_cell;
@@ -2671,6 +2783,28 @@ std::optional<std::uint32_t> WindowsServices::invoke_runtime(GuestState& state, 
     }
     else if (symbol == "_query_app_type") result = static_cast<std::uint32_t>(runtime_.app_type);
     else if (symbol == "_set_app_type") runtime_.app_type = static_cast<int>(arg(0));
+    else if((crt_output_format::new_handler_service(symbol) || symbol==crt_output_format::new_handler_integer(x86_) ||
+             symbol=="?set_new_handler@@YAP6AXXZP6AXXZ@Z") && crt_output_format::allocation_provider(service.family)){
+        const auto* owner=crt_output_format::allocation_provider(service.family);
+        const bool mode=symbol.ends_with("_new_mode");
+        const auto cell=crt_output_format::allocation_cell(runtime_.builtin_images,x86_,*owner,mode);
+        const auto bits=static_cast<std::uint8_t>(mode || x86_?32:64);
+        if(symbol.starts_with("_query_"))result=memory.load(cell,bits);
+        else if(symbol=="_callnewh"){
+            if(const auto h=memory.load(cell,bits)){
+                start_callbacks(state,memory,{{h,{arg(0)}}},Continuation::CrtNewResult);return std::nullopt;
+            }
+        }else if(mode && static_cast<std::uint32_t>(arg(0))>1){
+            if(const auto h=current_invalid_parameter_handler()){
+                start_callbacks(state,memory,{{h,{0,0,0,0,0}}},Continuation::CrtInvalidNewMode);return std::nullopt;
+            }
+            return UINT32_C(0xc0000409);
+        }else{
+            const auto next=(symbol=="_set_new_handler" || mode)?arg(0):0;
+            result=memory.atomic_rmw(cell,bits,GuestMemory::AtomicRmw::Exchange,next);
+            if(symbol=="?set_new_handler@@YAP6AXXZP6AXXZ@Z")result=0;
+        }
+    }
     else if (symbol == "_set_new_handler") {result=runtime_.new_handler;runtime_.new_handler=arg(0);}
     else if (symbol == "_query_new_handler") result=runtime_.new_handler;
     else if (symbol == "_query_new_mode") result=static_cast<std::uint32_t>(runtime_.new_mode);
@@ -2688,18 +2822,23 @@ std::optional<std::uint32_t> WindowsServices::invoke_runtime(GuestState& state, 
     else if (symbol == "_configthreadlocale") { result = static_cast<std::uint32_t>(runtime_.thread_locale); if (arg(0)) runtime_.thread_locale = static_cast<int>(arg(0)); }
     else if (symbol == "__setusermatherr") { result = runtime_.math_handler; runtime_.math_handler = arg(0); }
     else if(symbol=="_set_thread_local_invalid_parameter_handler") {auto& thread=threads_.items.at(threads_.current);result=thread.invalid_parameter_handler;thread.invalid_parameter_handler=arg(0);}
-    else if(symbol=="_abs64" || symbol=="llabs" || symbol=="imaxabs") {const auto value=x86_?memory.load(GuestAddress{state.reg(Gpr::Rsp)+4},64):arg(0);result=(value>>63)?0-value:value;if(x86_)state.reg(Gpr::Rdx)=static_cast<std::uint32_t>(result>>32);}
-    // Windows int／long 都是 32 位；INT_MIN 的絕對值維持 INT_MIN（與 x86 neg 相同）。
-    else if(symbol=="abs" || symbol=="labs") {const auto value=static_cast<std::uint32_t>(arg(0));result=(value>>31)?static_cast<std::uint32_t>(0U-value):value;}
+    else if(symbol=="_abs64" || symbol=="llabs" || symbol=="imaxabs"){
+        const auto value=arg(0);
+        arg.return_to(state,(value>>63)?0-value:value,true);
+        return std::nullopt;
+    }
+    // 使用無號減法，最小有號值維持其原有的位元表示。
+    else if(symbol=="abs" || symbol=="labs"){
+        const auto value=static_cast<std::uint32_t>(arg(0));
+        result=(value>>31)?0U-value:value;
+    }
     else if(symbol=="_rotl" || symbol=="_lrotl")result=std::rotl(static_cast<std::uint32_t>(arg(0)),static_cast<std::int32_t>(arg(1)));
     else if(symbol=="_rotr" || symbol=="_lrotr")result=std::rotr(static_cast<std::uint32_t>(arg(0)),static_cast<std::int32_t>(arg(1)));
-    else if(symbol=="_rotl64" || symbol=="_rotr64") {
-        // x86 cdecl：64 位值佔兩個堆疊格，次數在其後，結果放 EDX:EAX。
-        const auto stack=state.reg(Gpr::Rsp);
-        const auto value=x86_?memory.load(GuestAddress{stack+4},64):arg(0);
-        const auto count=static_cast<std::int32_t>(x86_?memory.load(GuestAddress{stack+12},32):arg(1));
-        result=symbol=="_rotl64"?std::rotl(value,count):std::rotr(value,count);
-        if(x86_)state.reg(Gpr::Rdx)=static_cast<std::uint32_t>(result>>32);
+    else if(symbol=="_rotl64" || symbol=="_rotr64"){
+        const auto value=arg(0);
+        const auto count=static_cast<std::int32_t>(arg(1));
+        arg.return_to(state,symbol=="_rotl64"?std::rotl(value,count):std::rotr(value,count),true);
+        return std::nullopt;
     }
     else if(symbol=="_byteswap_ushort")result=__builtin_bswap16(static_cast<std::uint16_t>(arg(0)));
     else if(symbol=="_byteswap_ulong")result=__builtin_bswap32(static_cast<std::uint32_t>(arg(0)));
@@ -2727,30 +2866,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_runtime(GuestState& state, 
         const unsigned width=x86_?32:64,unit=width/8;const auto onexit_table=arg(0);
         if(!onexit_table)result=UINT32_MAX;
         else {
-            memory.check(GuestAddress{onexit_table},unit*3,Access::Write);
-            auto begin=memory.load(GuestAddress{onexit_table},static_cast<std::uint8_t>(width));
-            auto end=memory.load(GuestAddress{onexit_table+unit},static_cast<std::uint8_t>(width));
-            auto limit=memory.load(GuestAddress{onexit_table+unit*2},static_cast<std::uint8_t>(width));
-            if(end<begin || limit<end || (end-begin)%unit || (limit-begin)%unit || limit-begin>4096U*unit)throw HostCallFault("CRT onexit onexit_table 範圍無效");
+            crt_exit::Table exits{memory,GuestAddress{onexit_table},x86_};
             if(symbol=="_register_onexit_function"){
-                if(end==limit){
-                    const auto old_size=end-begin,new_size=std::min<std::uint64_t>(4096U*unit,std::max<std::uint64_t>(16U*unit,old_size*2));
-                    const auto allocation=new_size>old_size?allocate_heap(memory,new_size):0;
-                    if(!allocation)result=UINT32_MAX;
-                    else {
-                        if(old_size){std::vector<std::uint8_t> data(static_cast<std::size_t>(old_size));memory.read(GuestAddress{begin},data);memory.write(GuestAddress{allocation},data);}
-                        if(begin && allocations_.contains(begin))(void)free_heap(memory,begin,state);
-                        begin=allocation;end=begin+old_size;limit=begin+new_size;
-                        memory.store(GuestAddress{onexit_table},static_cast<std::uint8_t>(width),begin);memory.store(GuestAddress{onexit_table+unit*2},static_cast<std::uint8_t>(width),limit);
-                    }
-                }
-                if(!result){memory.store(GuestAddress{end},static_cast<std::uint8_t>(width),arg(1));memory.store(GuestAddress{onexit_table+unit},static_cast<std::uint8_t>(width),end+unit);}
+                const bool added=exits.append(arg(1),[&](auto size){return allocate_heap(memory,size);},[&](auto old){
+                    if(allocations_.contains(old) || guest_heap_contains(old))(void)free_heap(memory,old,state);
+                });
+                if(!added)result=UINT32_MAX;
             } else if(symbol=="_execute_onexit_table"){
+                const auto begin=exits.begin;
+                auto end=exits.end;
                 while(end>begin){
                     end-=unit;const auto callback=memory.load(GuestAddress{end},static_cast<std::uint8_t>(width));memory.store(GuestAddress{onexit_table+unit},static_cast<std::uint8_t>(width),end);
                     if(callback){start_callbacks(state,memory,{{callback,{}}},Continuation::OnExitTable);return std::nullopt;}
                 }
-                if(begin && allocations_.contains(begin))(void)free_heap(memory,begin,state);
+                if(begin && (allocations_.contains(begin) || guest_heap_contains(begin)))(void)free_heap(memory,begin,state);
                 memory.write(GuestAddress{onexit_table},std::vector<std::uint8_t>(unit*3));
             }
         }
@@ -2759,7 +2888,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_runtime(GuestState& state, 
         if(!arg(1) || !arg(2)){arg.return_to(state,0);return std::nullopt;}
         memory.check(GuestAddress{arg(1)},unit,Access::Write);memory.check(GuestAddress{arg(2)},unit,Access::Write);
         const auto begin=memory.load(GuestAddress{arg(1)},bits),end=memory.load(GuestAddress{arg(2)},bits);
-        if(!arg(0) || !begin || !end || end<begin || (end-begin)%unit || end-begin>=4096*unit)result=0;
+        if(!arg(0) || !begin || !end || end<begin || (end-begin)%unit || memory.limit()<unit || end-begin>memory.limit()-unit)result=0;
         else {
             // VC 的 DLL 啟動程式可先 EncodePointer；此 API 只保存指標，呼叫方在退出時解碼並呼叫。
             // 不將不透明值作 Execute 檢查，也不在此處解碼或執行。
@@ -2771,7 +2900,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_runtime(GuestState& state, 
                 memory.store(GuestAddress{arg(1)},bits,target);memory.store(GuestAddress{arg(2)},bits,target+bytes.size());result=arg(0);
             }
         }
-    } else if (symbol == "_c_exit")result=0; // quick cleanup 不執行 onexit；共用 CRT 串流採直接 I/O，沒有待 flush 緩衝。
+    } else if (symbol == "_c_exit")result=0; // 快速清理保留待執行的退出回呼與尚未送出的資料。
     else if (symbol == "_crt_atexit" || symbol == "atexit" || symbol == "_onexit" || symbol=="_crt_at_quick_exit" || symbol=="at_quick_exit") {
         auto& pending=symbol.ends_with("quick_exit")?runtime_.quick_exit_callbacks:runtime_.exit_callbacks;
         if (!arg(0) || pending.size() >= 4096 || runtime_.exiting) result = symbol == "_onexit" ? 0 : UINT32_MAX;
@@ -3033,8 +3162,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_runtime(GuestState& state, 
         if (index > 2) throw HostCallFault("CRT 標準串流索引不合法"); result = runtime_base_.value + 0x800 + index * 0x80;
     } else if (symbol == "fflush") result = 0;
     else if (symbol == "setvbuf") { if (crt_stream(arg(0)) < runtime_base_.value + 0x800 || crt_stream(arg(0)) > runtime_base_.value + 0x900) result = UINT32_MAX; }
-    else if (symbol == "puts") { const CrtIoScope scope(*this,state,memory,runtime_base_.value+0x880);if(!scope)return std::nullopt;auto text = read_ansi(memory, arg(0)); text += '\n'; output(text); }
-    else if (symbol == "putchar") { const CrtIoScope scope(*this,state,memory,runtime_base_.value+0x880);if(!scope)return std::nullopt;output(std::string(1, static_cast<char>(arg(0) & 255))); result = arg(0) & 255; }
+    else if(symbol=="puts" || symbol=="putchar")return invoke_crt_runtime_extra(state,memory,service);
     else if(symbol=="_invoke_watson"){report_crt_fast_fail(state,memory,symbol);return 0xc0000409U;}
     else if(symbol=="_invalid_parameter_noinfo" || symbol=="_invalid_parameter" || symbol=="_invalid_parameter_noinfo_noreturn"){
         if(!current_invalid_parameter_handler() || symbol=="_invalid_parameter_noinfo_noreturn")report_crt_fast_fail(state,memory,symbol);
@@ -3082,7 +3210,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_runtime(GuestState& state, 
                 }
                 return UINT32_C(0xc0000409);
             }
-            runtime_.new_mode=static_cast<int>(*mode);
+            if(const auto* startup_owner=crt_output_format::allocation_provider(service.family))
+                memory.atomic_rmw(crt_output_format::allocation_cell(runtime_.builtin_images,x86_,*startup_owner,true),32,GuestMemory::AtomicRmw::Exchange,*mode);
+            else runtime_.new_mode=static_cast<int>(*mode);
         }
     } else throw HostCallFault("尚未實作此執行階段服務：" + std::string(symbol));
     arg.return_to(state, result); return std::nullopt;
@@ -3092,7 +3222,7 @@ bool WindowsServices::parallel_crt_format_service(GuestAddress address)const noe
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_AOT_WORKER_CRT_FORMAT");return !value || std::string_view(value)!="0";}();
     if(!enabled || x86_)return false;
     const auto* descriptor=detail::runtime_stub_descriptor(stub_base_,address);
-    if(!descriptor || descriptor->family!="crt" || !crt_format_symbol(descriptor->symbol))return false;
+    if(!descriptor || (descriptor->family!="crt" && !crt_output_format::provider(descriptor->family)) || !crt_format_symbol(descriptor->symbol))return false;
     const auto layout=crt_format_layout(*descriptor);
     return !layout.stream && !layout.console;
 }
@@ -3111,15 +3241,16 @@ bool WindowsServices::invoke_parallel_crt_format(GuestState& state,GuestMemory& 
         const auto destination=layout.counting?0:arg(layout.common_buffer?1:0);
         const auto capacity=layout.counting?0:layout.unbounded?output_limit:arg(layout.common_buffer?2:1);
         const auto limit=layout.limited?arg(layout.common_buffer?3:2):capacity;
-        const auto fmt=arg(layout.format_index),options=layout.common?arg(0):0;
+        const auto* owner=crt_output_format::provider(descriptor->family);
+        const auto fmt=arg(layout.format_index),options=printf_options(arg,layout.common,owner,memory,runtime_.builtin_images,false);
         if(!fmt || (layout.common && (options&~X64ARM_CRT_PRINTF_OPTIONS_MASK)) || (layout.limited && !limit) ||
            (!layout.counting && ((layout.secure && (!destination || !capacity)) || (!destination && capacity))))return false;
         auto locale_handle=layout.common || layout.explicit_locale?arg(layout.format_index+1):0;
-        if(!locale_handle){const auto thread=runtime_.crt_thread_locales.find(tid);locale_handle=thread==runtime_.crt_thread_locales.end()?runtime_.crt_current_locale:thread->second;}
+        if(!locale_handle)locale_handle=selected_crt_locale(tid,owner?owner->module:std::string_view{}).address;
         static const CrtLocaleObject initial_locale{};const auto* locale=&initial_locale;
         if(locale_handle){const auto found=runtime_.crt_locales.find(locale_handle);if(found==runtime_.crt_locales.end())return false;locale=&found->second;}
         std::u16string specification;
-        const auto formatted=format_arguments(state,memory,arg,layout,fmt,options,false,0,*locale,specification);
+        const auto formatted=format_arguments(state,memory,arg,layout,fmt,options,owner!=nullptr,false,0,*locale,specification);
         // errno、無效參數回呼及故障都交回既有 provider；此時還沒有客體副作用。
         if(formatted.encoding_error || formatted.failed)return false;
         result=formatted.text.size();
@@ -3156,25 +3287,53 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_format(GuestState& stat
     const auto [common,common_stream,common_buffer,stream,standard_output,counting,
                 wide,secure,limited,unbounded,va,underscore,format_index,console,positional,explicit_locale,counted]=layout;
     const auto destination=stream || counting || console?0:arg(common_buffer?1:0),capacity=stream || counting || console?0:unbounded?output_limit:arg(common_buffer?2:1);
-    const auto limit=limited?arg(common_buffer?3:2):capacity;const auto fmt=arg(format_index);const auto options=common?arg(0):0;
+    const auto limit=limited?arg(common_buffer?3:2):capacity;const auto fmt=arg(format_index);
+    const auto* owner=crt_output_format::provider(service.family);
+    const auto options=printf_options(arg,common,owner,memory,runtime_.builtin_images,x86_);
     const auto invalid_format=[&](unsigned error)->std::optional<std::uint32_t>{
         if(destination && capacity)memory.store(GuestAddress{destination},wide?16:8,0);memory.store(GuestAddress{runtime_.errno_cell},32,error);
         if(current_invalid_parameter_handler()){start_callbacks(state,memory,{{current_invalid_parameter_handler(),{0,0,0,0,0}}},Continuation::Return,UINT32_MAX);return std::nullopt;}return 0xc0000417U;
     };
     const auto target=stream?(standard_output?runtime_base_.value+0x880:crt_stream(common_stream?arg(1):arg(0))):0;
-    const CrtIoScope scope(*this,state,memory,target);if(!scope)return std::nullopt;
-    if(stream)if(auto* file=crt_file(target);file && (!import_crt_lowio(memory,*file) || (!wide && file->text && (file->lowio_extended&3U))))return invalid_format(22);
+    CrtIoScope scope(*this,state,memory,target,console);if(!scope)return std::nullopt;
+    // fwrite 可等待管線騰出空間；續行取回同一次輸出的結果，避免再做 %n 寫回。
+    const auto pipe_write=[&](std::vector<std::uint8_t> bytes,std::uint64_t count){
+        try{
+            return nested_continuation(state,memory,"CrtFormatPipeWrite",
+                [this,service,target,count,bytes=std::move(bytes)](GuestState& saved,GuestMemory& mem)
+                        ->service_callback::Task<std::optional<std::uint32_t>>{
+                    const WindowsCall call(saved,mem,service);
+                    GuestScratch scratch(*this,mem,saved);
+                    auto value=count;
+                    if(!bytes.empty()){
+                        const auto source=scratch.allocate(bytes.size());
+                        if(!source){mem.store(GuestAddress{runtime_.errno_cell},32,12);value=UINT32_MAX;}
+                        else{
+                            mem.write(GuestAddress{source},bytes);
+                            const auto written=co_await service_callback::call_value(resolve("ucrtbase.dll","fwrite").value,{source,1,bytes.size(),target});
+                            if(written!=bytes.size())value=UINT32_MAX;
+                        }
+                    }
+                    call.return_to(saved,value);co_return std::nullopt;
+                });
+        }catch(const service_callback::Suspended&){scope.operation.reset();throw;}
+    };
+    auto* file=stream?crt_file(target):nullptr;
+    const auto handle=file?files_.find(file->os_handle):files_.end();
+    const bool pipe=handle!=files_.end() && handle->second.pipe;
+    if(pipe && service_callback::completed(this,threads_.current,"CrtFormatPipeWrite",state))return pipe_write({},0);
+    if(file && (!import_crt_lowio(memory,*file) || (!wide && file->text && (file->lowio_extended&3U))))return invalid_format(22);
     if(!fmt)return invalid_format(22);
     if(common && (options&~X64ARM_CRT_PRINTF_OPTIONS_MASK))throw HostCallFault("CRT formatter 收到未知 UCRT options");
     auto locale_handle=common || explicit_locale?arg(format_index+1):0;
-    if(!locale_handle){const auto thread=runtime_.crt_thread_locales.find(threads_.current);locale_handle=thread==runtime_.crt_thread_locales.end()?runtime_.crt_current_locale:thread->second;}
+    if(!locale_handle)locale_handle=selected_crt_locale(threads_.current,owner?owner->module:std::string_view{}).address;
     static const CrtLocaleObject initial_locale{};const auto* locale=&initial_locale;
     if(locale_handle){const auto found=runtime_.crt_locales.find(locale_handle);if(found==runtime_.crt_locales.end())return invalid_format(22);locale=&found->second;}
     if(limited && !destination && !capacity && !limit){arg.return_to(state,0);return std::nullopt;}
     if(!stream && !counting && !console && ((secure && (!destination || !capacity)) || (!destination && capacity)))return invalid_format(22);
     if(limited && !limit){memory.store(GuestAddress{destination},wide?16:8,0);arg.return_to(state,UINT32_MAX);return std::nullopt;}
     std::u16string specification;Formatted formatted;
-    try {formatted=format_arguments(state,memory,arg,layout,fmt,options,x86_,runtime_base_.value+X64ARM_CRT_PRINTF_COUNT_OFFSET,*locale,specification);
+    try {formatted=format_arguments(state,memory,arg,layout,fmt,options,owner!=nullptr,x86_,runtime_base_.value+X64ARM_CRT_PRINTF_COUNT_OFFSET,*locale,specification);
     }catch(const FormatError& error){
         // 無效格式會進入 invalid parameter 處理（多半終止程序）；保留格式字串供相容性診斷。
         std::fprintf(stderr,"crt_format_invalid pid=%u symbol=%.*s errno=%u format=%s\n",process_id(),static_cast<int>(service.symbol.size()),service.symbol.data(),error.code,utf16_to_utf8(specification.substr(0,240)).c_str());
@@ -3193,8 +3352,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_format(GuestState& stat
         result=output.result;
     }else if(stream){
         std::uint64_t written=0;
-        if(wide)written=write_crt_wide_stream(state,memory,target,text);
-        else {std::vector<std::uint8_t> bytes;bytes.reserve(text.size());for(auto c:text)bytes.push_back(static_cast<std::uint8_t>(c));written=write_crt_stream(memory,target,bytes);}
+        if(wide && pipe){
+            const auto ansi=file->text && crt_lowio::text_mode(file->lowio_extended)==crt_lowio::TextMode::Ansi;
+            auto bytes=crt_wide_stream_bytes(text,ansi?std::optional{current_crt_locale(state,memory).categories[2].codepage}:std::nullopt);
+            if(bytes)return pipe_write(std::move(*bytes),result);
+            file->error=true;memory.store(GuestAddress{runtime_.errno_cell},32,42);
+        }else if(wide)written=write_crt_wide_stream(state,memory,target,text);
+        else{
+            std::vector<std::uint8_t> bytes(text.begin(),text.end());
+            if(pipe)return pipe_write(std::move(bytes),result);
+            written=write_crt_stream(memory,target,bytes);
+        }
         if(written!=text.size())result=UINT32_MAX;
     }
     arg.return_to(state,result);return std::nullopt;

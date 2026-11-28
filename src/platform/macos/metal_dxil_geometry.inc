@@ -33,11 +33,13 @@ void metal_dxil_geometry(MetalShader& shader,const GraphicsGeometryStream& layou
     for(const auto& f:layout.interface){
         const auto base=f.component_type==INOUT_COMPONENT_UINT32?"uint":f.component_type==INOUT_COMPONENT_SINT32?"int":"float";
         const auto type=std::string(base)+(f.width>1?std::to_string(f.width):"");
-        const auto name=f.position?"mtl_Position":std::string(f.input?"ajIn":"ajOut")+std::to_string(f.reg)+"_"+std::to_string(f.component);
+        // GS 輸出的 layer／viewport（SPIR-V BuiltIn 9／10）：與 HLSLcc 路徑同名、同系統值，光柵化端據此開啟分層 render pass。
+        const bool layer=f.layer==9,viewport=f.layer==10;
+        const auto name=f.position?"mtl_Position":layer?"mtl_Layer":viewport?"mtl_ViewPortIndex":std::string(f.input?"ajIn":"ajOut")+std::to_string(f.reg)+"_"+std::to_string(f.component);
         auto& varyings=f.input?shader.input_varyings:shader.output_varyings;
-        varyings.push_back({name,f.semantic,f.index,f.width,f.component_type,f.position?unsigned(NAME_POSITION):0U});
+        varyings.push_back({name,f.semantic,f.index,f.width,f.component_type,f.position?unsigned(NAME_POSITION):layer?unsigned(NAME_RENDER_TARGET_ARRAY_INDEX):viewport?unsigned(NAME_VIEWPORT_ARRAY_INDEX):0U});
         if(f.input)inputs<<type<<" "<<name<<"["<<layout.input_vertices<<"];\n";
-        else outputs<<type<<" "<<name<<(f.position?" [[position]]":" [[user("+name+")]]")<<";\n";
+        else outputs<<type<<" "<<name<<(f.position?" [[position]]":layer?" [[render_target_array_index]]":viewport?" [[viewport_array_index]]":" [[user("+name+")]]")<<";\n";
         for(uint32_t c=0;c<f.width;c++){
             auto suffix=f.width==1?std::string{}:"."+std::string(1,"xyzw"[c]);
             const auto index=f.reg*4+f.component+c;

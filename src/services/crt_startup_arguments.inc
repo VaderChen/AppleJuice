@@ -36,7 +36,7 @@ std::uint32_t WindowsServices::configure_crt_argv(GuestState& state,GuestMemory&
             strings.reserve(arguments.size());
             std::uint64_t size=(arguments.size()+1U)*unit;
             for(const auto& argument:arguments){
-                auto bytes=wide?utf16_bytes(argument):bytes_of(utf16_to_utf8(argument));
+                auto bytes=wide?utf16_bytes(argument):bytes_of(utf16_to_ansi(argument));
                 if(size>UINT64_MAX-bytes.size())return 12;
                 size+=bytes.size();
                 strings.push_back(std::move(bytes));

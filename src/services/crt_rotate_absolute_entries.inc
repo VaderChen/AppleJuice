@@ -1,0 +1,12 @@
+/* Windows int／long 的共同寬度為 32 位元。最後一欄標示占兩個 Win32 堆疊格的輸入。 */
+CRT_INTEGER(abs,     CrtIntegerAbs32,         1,0)
+CRT_INTEGER(labs,    CrtIntegerAbs32,         1,0)
+CRT_INTEGER(llabs,   CrtIntegerAbs64,         1,1)
+CRT_INTEGER(imaxabs, CrtIntegerAbs64,         1,1)
+CRT_INTEGER(_abs64,  CrtIntegerAbs64,         1,1)
+CRT_INTEGER(_rotl,   CrtIntegerRotateLeft32,  2,0)
+CRT_INTEGER(_lrotl,  CrtIntegerRotateLeft32,  2,0)
+CRT_INTEGER(_rotr,   CrtIntegerRotateRight32, 2,0)
+CRT_INTEGER(_lrotr,  CrtIntegerRotateRight32, 2,0)
+CRT_INTEGER(_rotl64, CrtIntegerRotateLeft64,  2,1)
+CRT_INTEGER(_rotr64, CrtIntegerRotateRight64, 2,1)

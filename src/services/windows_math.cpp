@@ -1,9 +1,18 @@
+#include "crt_search_guest.hpp"
 #include "x64arm/windows_services.hpp"
 #include "windows_scalar_math.hpp"
 #include "windows_math_environment.hpp"
+#include "service_callback_task.hpp"
 #include "host_complex_math.h"
 #include "crt_complex_guest.hpp"
+#include "crt_output_format_guest.hpp"
 #include "crt_float_bits.h"
+#include "crt_control_word.hpp"
+#include "crt_x87_exports.hpp"
+#include "crt_port_io.hpp"
+#include "crt_locale_exports.hpp"
+#include "msvcp_float_exports.hpp"
+#include "ucrt_float_exports.hpp"
 #include "x64arm/x87_fp.hpp"
 #include "x64arm/unicode.hpp"
 #include "d3dx_sh.hpp"
@@ -165,7 +174,10 @@ std::span<const WindowsServiceDescriptor> math_service_descriptors() {
         {"msvbvm60.dll","_allmul",2,3},{"crt","_allmul",2,3},
         {"msvbvm60.dll","_CIatan",0},{"msvbvm60.dll","_CIcos",0},{"msvbvm60.dll","_CIexp",0},
         {"msvbvm60.dll","_CIlog",0},{"msvbvm60.dll","_CIsin",0},{"msvbvm60.dll","_CIsqrt",0},{"msvbvm60.dll","_CItan",0},
-        {"crt", "_ecvt_s", 6},{"crt","_fcvt_s",6},{"crt","_ecvt",4},{"crt","_fcvt",4},{"crt","_gcvt",3},{"crt","_gcvt_s",4},{"crt","div",2},{"crt","ldiv",2},{"crt","lldiv",3},{"crt","imaxdiv",3},
+        {"crt", "_ecvt_s", 6,4},{"crt","_fcvt_s",6,4},{"crt","_ecvt",4,1},{"crt","_fcvt",4,1},{"crt","_gcvt",3,1},{"crt","_gcvt_s",4,4},{"crt","div",2},{"crt","ldiv",2},{"crt","lldiv",3,6},{"crt","imaxdiv",3,6},
+#define CRT_FORMAT_PROVIDER(tag, module, index) {module,"_gcvt",3,1,0,0,true},{module,"_gcvt_s",4,4,0,0,true},
+#include "crt_output_format_providers.inc"
+#undef CRT_FORMAT_PROVIDER
         {"crt","_dtest",1},{"crt","_fdtest",1},{"crt","_ldtest",1},
         {"crt","wcstod",2},{"crt","wcstof",2},{"crt","_wtof",1},
         {"crt","_CIacos",0},{"crt","_CIasin",0},{"crt","_CIatan",0},{"crt","_CIatan2",0},
@@ -198,14 +210,31 @@ std::span<const WindowsServiceDescriptor> math_service_descriptors() {
         {"crt", "copysignf", 2}, {"crt", "fminf", 2}, {"crt", "fmaxf", 2}, {"crt", "nextafterf", 2}, {"crt", "nexttowardf", 2, 2}, {"crt", "logbf", 1}, {"crt", "fdimf", 2},
         {"crt", "fmaf", 3}, {"crt", "frexpf", 2}, {"crt", "modff", 2}, {"crt", "ldexpf", 2}, {"crt", "scalbnf", 2},
         {"crt", "_j0", 1,1}, {"crt", "_j1", 1,1}, {"crt", "_jn", 2,2}, {"crt", "_y0", 1,1}, {"crt", "_y1", 1,1}, {"crt", "_yn", 2,2},
-        {"crt", "_finite", 1,1}, {"crt", "_isnan", 1,1},
+        {"crt", "_finite", 1,1}, {"crt", "_isnan", 1,1}, {"crt","_finitef",1}, {"crt","_isnanf",1},
+        {"crt","_chgsign",1,1}, {"crt","_chgsignf",1},
         {"crt", "lrint", 1,1}, {"crt", "lrintf", 1}, {"crt", "lrintl", 1,1}, {"crt", "llrint", 1,1}, {"crt", "llrintf", 1}, {"crt", "llrintl", 1,1}, {"crt", "lround", 1,1}, {"crt", "lroundf", 1}, {"crt", "lroundl", 1,1}, {"crt", "llround", 1,1}, {"crt", "llroundf", 1}, {"crt", "llroundl", 1,1},
-        {"crt", "atof", 1}, {"crt", "atoi", 1}, {"crt", "atol", 1}, {"crt", "_atoi64", 1},
-        {"crt", "_strtoi64", 3}, {"crt", "_strtoui64", 3}, {"crt", "strtol", 3}, {"crt", "strtoul", 3}, {"crt", "strtoll", 3}, {"crt", "strtoull", 3}, {"crt", "strtod", 2}, {"crt", "strtof", 2},
+        {"d2d1.dll","D2D1MakeRotateMatrix",3,2},{"d2d1.dll","D2D1MakeSkewMatrix",4,4},
+        {"d2d1.dll","D2D1InvertMatrix",1},{"d2d1.dll","D2D1IsMatrixInvertible",1},
+        {"d2d1.dll","D2D1ComputeMaximumScaleFactor",1},{"d2d1.dll","D2D1Vec3Length",3},
+        {"d2d1.dll","D2D1SinCos",3},{"d2d1.dll","D2D1Tan",1},
+        {"d2d1.dll","D2D1ConvertColorSpace",4}, // 包含結構回傳位置。
+        {"crt", "atof", 1},
+        {"crt", "strtod", 2}, {"crt", "strtof", 2},
         {"crt", "strtold", 2}, {"crt", "wcstold", 2}, {"crt", "_strtod_l", 3}, {"crt", "_strtold_l", 3}, {"crt", "_strtof_l", 3}, {"crt", "_atof_l", 2}, {"crt", "_wcstod_l", 3}, {"crt", "_wcstold_l", 3}, {"crt", "_wcstof_l", 3}, {"crt", "_wtof_l", 2}
     };
     static const auto complete=[]{
         std::vector<WindowsServiceDescriptor> result(std::begin(table),std::end(table));
+        for(const auto& owner:crt_locale_exports::providers)for(const auto& entry:crt_port_io::entries)
+            result.push_back({owner.module,entry.name,entry.arguments,0,0,0,true});
+        for(const auto dll:crt_x87::providers)for(const auto& op:crt_x87::entries)
+            result.push_back({dll,op.name,op.stack_bytes?1U:0U,op.stack_bytes==8?1U:0U,0,0,!op.stack_bytes});
+        for(const auto dll:{"msvcr80.dll","msvcr90.dll","msvcr100.dll","msvcr110.dll",
+                            "msvcr120.dll","msvcr120_app.dll","ucrtbase.dll"})
+            result.push_back({dll,"__control87_2",4,0,0,0,true});
+        for(const auto& entry:ucrt_float::entries){
+            result.push_back({"ucrtbase.dll",entry.name,entry.arguments,entry.wide,0,0,true});
+            if(!entry.optional.empty())result.push_back({"ucrtbase.dll",entry.optional,entry.arguments,entry.wide,0,0,true});
+        }
         for(const auto& [name,scalar_name]:sse_math_aliases)result.push_back({"crt",name,0});
         for(const auto& operation:complex_operations){
             // 16-byte 結果在兩種 ABI 都有第一個隱藏指標；8-byte 結果使用 RAX／EDX:EAX。
@@ -235,16 +264,19 @@ std::uint64_t scalar_result_bits(double value,bool single){
 #endif
     return single?std::bit_cast<std::uint32_t>(static_cast<float>(value)):std::bit_cast<std::uint64_t>(value);
 }
+void push_x87_result(GuestState& state,extFloat80_t value) {
+    const auto top=((state.x87_status>>11)+7U)&7U;
+    state.x87[top]={value.signif,value.signExp};
+    state.x87_status=static_cast<std::uint16_t>((state.x87_status&~0x3800U)|(top<<11));
+    state.x87_tag=static_cast<std::uint16_t>((state.x87_tag&~(3U<<(top*2)))|(x87_tag(state.x87[top])<<(top*2)));
+}
 void conversion_result(GuestState& state,bool x86,double value,bool single){
 #if defined(__clang__)
 #pragma STDC FENV_ACCESS ON
 #endif
     // 未選取的 float 轉換不能投機執行，否則 double 回傳也可能在提交後新增例外。
     if(x86){
-        const auto top=((state.x87_status>>11)+7U)&7U;
-        const auto converted=f64_to_extF80({std::bit_cast<std::uint64_t>(value)});
-        state.x87[top]={converted.signif,converted.signExp};state.x87_status=static_cast<std::uint16_t>((state.x87_status&~0x3800U)|(top<<11));
-        state.x87_tag=static_cast<std::uint16_t>((state.x87_tag&~(3U<<(top*2)))|(x87_tag(state.x87[top])<<(top*2)));
+        push_x87_result(state,f64_to_extF80({std::bit_cast<std::uint64_t>(value)}));
     }else{
         const auto raw=scalar_result_bits(value,single);
         for(unsigned i=0;i<(single?4U:8U);++i)state.xmm[0][i]=static_cast<std::uint8_t>(raw>>(8*i));
@@ -254,7 +286,7 @@ using Unary = double(*)(double);
 static const std::pair<std::string_view, Unary> math_double_unary[]{
     {"acos",std::acos},{"acosh",std::acosh},{"asin",std::asin},{"asinh",std::asinh},{"atan",std::atan},{"atanh",std::atanh},
     {"cbrt",std::cbrt},{"ceil",std::ceil},{"cos",std::cos},{"cosh",std::cosh},{"erf",std::erf},{"erfc",std::erfc},
-    {"exp",std::exp},{"exp2",std::exp2},{"expm1",std::expm1},{"fabs",std::fabs},{"floor",std::floor},
+    {"exp",std::exp},{"exp2",std::exp2},{"expm1",std::expm1},{"floor",std::floor},
     {"log",std::log},{"log10",std::log10},{"log1p",std::log1p},{"log2",std::log2},{"logb",std::logb},
     {"nearbyint",std::nearbyint},{"rint",std::rint},{"round",std::round},{"sin",std::sin},{"sinh",std::sinh},
     {"sqrt",std::sqrt},{"tan",std::tan},{"tanh",std::tanh},{"tgamma",std::tgamma},{"lgamma",std::lgamma},{"trunc",std::trunc}
@@ -272,7 +304,7 @@ float ieee_fmodf(float x,float y){return ieee_remainder_domain<float>(x,y,static
 float ieee_remainderf(float x,float y){return ieee_remainder_domain<float>(x,y,static_cast<float(*)(float,float)>(std::remainder),UINT32_C(0xffc00000));}
 using Binary = double(*)(double,double);
 static const std::pair<std::string_view, Binary> math_double_binary[]{
-    {"atan2",std::atan2},{"copysign",std::copysign},{"_copysign",std::copysign},{"fdim",std::fdim},
+    {"atan2",std::atan2},{"fdim",std::fdim},
     {"fmax",std::fmax},{"fmin",std::fmin},{"fmod",ieee_fmod},{"hypot",std::hypot},
     {"nextafter",std::nextafter},{"pow",std::pow},{"remainder",ieee_remainder}
 };
@@ -282,11 +314,11 @@ static const std::pair<std::string_view,FloatUnary> math_float_unary[]{
     {"sinhf",std::sinh},{"coshf",std::cosh},{"tanhf",std::tanh},{"sqrtf",std::sqrt},{"cbrtf",std::cbrt},
     {"asinhf",std::asinh},{"acoshf",std::acosh},{"atanhf",std::atanh},{"erff",std::erf},{"erfcf",std::erfc},
     {"expf",std::exp},{"exp2f",std::exp2},{"expm1f",std::expm1},{"logf",std::log},{"logbf",std::logb},{"log2f",std::log2},{"log10f",std::log10},{"log1pf",std::log1p},
-    {"floorf",std::floor},{"ceilf",std::ceil},{"roundf",std::round},{"truncf",std::trunc},{"fabsf",std::fabs},{"nearbyintf",std::nearbyint},{"rintf",std::rint}};
+    {"floorf",std::floor},{"ceilf",std::ceil},{"roundf",std::round},{"truncf",std::trunc},{"nearbyintf",std::nearbyint},{"rintf",std::rint}};
 using FloatBinary=float(*)(float,float);
 static const std::pair<std::string_view,FloatBinary> math_float_binary[]{
     {"atan2f",std::atan2},{"powf",std::pow},{"fmodf",ieee_fmodf},{"remainderf",ieee_remainderf},{"hypotf",std::hypot},{"_hypotf",std::hypot},
-    {"copysignf",std::copysign},{"fminf",std::fmin},{"fmaxf",std::fmax},{"nextafterf",std::nextafter},{"fdimf",std::fdim}};
+    {"fminf",std::fmin},{"fmaxf",std::fmax},{"nextafterf",std::nextafter},{"fdimf",std::fdim}};
 struct IntegerRounding {
     std::string_view name;
     bool single{},large{},directional{};
@@ -339,6 +371,7 @@ unsigned commit_math_environment(GuestState& state,GuestMemory& memory,std::uint
 }
 
 enum class ScalarRounding : std::uint8_t { General, Floor, Ceil, Trunc, Away, Current, Exact };
+enum class ScalarSign { None, Absolute, Negate, Copy };
 struct ScalarMathOperation {
     std::string_view name;
     Unary double_unary{};
@@ -348,8 +381,16 @@ struct ScalarMathOperation {
     const IntegerRounding* integer{};
     ScalarRounding rounding{ScalarRounding::General};
     bool xmm_abi{};
-    bool single() const noexcept {return float_unary || float_binary;}
+    ScalarSign sign{};
+    bool single() const noexcept {return float_unary || float_binary || (sign!=ScalarSign::None && name.ends_with('f'));}
 };
+
+/* 符號運算直接處理 IEEE 位元，保留 NaN payload 與次正規數，與 MXCSR 的 DAZ／FTZ 無關。 */
+static std::uint64_t sign_result_bits(const ScalarMathOperation& op,std::uint64_t first,std::uint64_t second) {
+    const auto mask=op.single()?UINT64_C(1)<<31:UINT64_C(1)<<63;
+    if(op.sign==ScalarSign::Negate)return first^mask;
+    return (first&~mask)|(op.sign==ScalarSign::Copy ? second&mask : 0);
+}
 const ScalarMathOperation* scalar_math_operation(const WindowsServiceDescriptor& service) {
     // 純量值進、純量值出：不配置、不等候、不回呼，不操作 GUI／IO 或 LastError。
     // 同一登錄表同時供一般 provider 與快速入口使用，不另外辨識程式或呼叫位址。
@@ -368,6 +409,15 @@ const ScalarMathOperation* scalar_math_operation(const WindowsServiceDescriptor&
             else if(name=="round" || name=="roundf")operation.rounding=ScalarRounding::Away;
             else if(name=="nearbyint" || name=="nearbyintf")operation.rounding=ScalarRounding::Current;
             else if(name=="rint" || name=="rintf")operation.rounding=ScalarRounding::Exact;
+        }
+        const std::pair<std::string_view,ScalarSign> signs[]{
+            {"fabs",ScalarSign::Absolute},{"fabsf",ScalarSign::Absolute},
+            {"_chgsign",ScalarSign::Negate},{"_chgsignf",ScalarSign::Negate},
+            {"copysign",ScalarSign::Copy},{"_copysign",ScalarSign::Copy},{"copysignf",ScalarSign::Copy}};
+        for(const auto& [name,sign]:signs){
+            ScalarMathOperation operation{name};
+            operation.sign=sign;
+            result.push_back(operation);
         }
         for(const auto& [name,scalar_name]:sse_math_aliases){
             const auto found=std::find_if(result.begin(),result.end(),[&](const auto& item){return item.name==scalar_name;});
@@ -558,6 +608,14 @@ static bool invoke_native_scalar_math_impl(ResidentScalarCall& call,GuestMemory&
         }
         auto mxcsr=call.mxcsr;std::uint64_t result{},integer{};
         const auto width=operation.integer?0U:operation.single()?4U:8U;
+        if(operation.sign!=ScalarSign::None){
+            call.result=sign_result_bits(operation,call.first,call.second);
+            call.width=width;
+            call.integer=0;
+            call.next=target;
+            call.environment.retain();
+            return true;
+        }
 #if defined(__aarch64__) && defined(__APPLE__)
         if(operation.rounding!=ScalarRounding::General && direct_round_integral(call.first,result,mxcsr,operation)){
             call.integer=0;call.result=result;call.width=width;call.mxcsr=mxcsr;call.next=target;
@@ -621,6 +679,22 @@ void invoke_scalar_math(GuestState& state,GuestMemory& memory,const WindowsServi
     const WindowsCall arg(state,memory,service);
     if(operation.xmm_abi && !x86)throw HostCallFault("SSE2 CRT helper 僅提供 Win32 暫存器 ABI");
     const bool stack_float=x86 && !operation.xmm_abi;
+    if(operation.sign!=ScalarSign::None){
+        const auto width=operation.single()?4U:8U;
+        const auto raw=[&](unsigned index){
+            if(stack_float)return arg(index);
+            std::uint64_t bits{};
+            std::memcpy(&bits,state.xmm[index].data(),width);
+            return bits;
+        };
+        const auto bits=sign_result_bits(operation,raw(0),operation.sign==ScalarSign::Copy?raw(1):0);
+        if(stack_float){
+            const auto value=operation.single()?f32_to_extF80({static_cast<std::uint32_t>(bits)}):f64_to_extF80({bits});
+            push_x87_result(state,value);
+        }else std::memcpy(state.xmm[0].data(),&bits,width);
+        arg.return_to(state,0);
+        return;
+    }
 #if defined(__aarch64__) && defined(__APPLE__)
     // Win64 純量取整家族共用硬體路徑；Win32 x87 ABI 沿用原來的環境與回傳流程。
     if(!x86 && operation.rounding!=ScalarRounding::General && direct_round_integral(state,operation)){
@@ -785,7 +859,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_math(GuestState& state, Gue
 #if defined(__clang__)
 #pragma STDC FENV_ACCESS ON
 #endif
-    if(const auto* operation=scalar_math_operation(service);operation && (scalar_math_requested() || operation->xmm_abi)){
+    if(service.family=="d2d1.dll" || service.symbol=="__control87_2" || crt_x87::arithmetic(service.symbol) || crt_port_io::matches(service.symbol)){
+        const auto base=msvcp_float::image_address(x86_);
+        state.rip=GuestAddress{base+runtime_.builtin_images.at(base).export_names.at(
+            service.symbol=="__control87_2"?"crt_control87_2":std::string(service.symbol))};
+        return std::nullopt;
+    }
+    if(service.family=="ucrtbase.dll")if(const auto* entry=ucrt_float::find(service.symbol)){
+        const auto base=msvcp_float::image_address(x86_);
+        state.rip=GuestAddress{base+runtime_.builtin_images.at(base).export_names.at(std::string(entry->routine))};
+        return std::nullopt;
+    }
+    if(const auto* operation=scalar_math_operation(service);operation && (scalar_math_requested() || operation->xmm_abi || operation->sign!=ScalarSign::None)){
         invoke_scalar_math(state,memory,service,*operation,runtime_.errno_cell,x86_);return std::nullopt;
     }
     const WindowsCall arg(state, memory, service); auto symbol = service.symbol;
@@ -876,30 +961,31 @@ std::optional<std::uint32_t> WindowsServices::invoke_math(GuestState& state, Gue
         if(errno || (raised&(FE_INVALID|FE_DIVBYZERO|FE_OVERFLOW|FE_UNDERFLOW)))memory.store(GuestAddress{runtime_.errno_cell},32,errno==EDOM || (raised&FE_INVALID)?33:34);
         conversion_result(state,x86_,value,single);arg.return_to(state,0);return std::nullopt;
     }
-    if(symbol=="lldiv" || symbol=="imaxdiv"){
-        // 16-byte POD 以隱藏指標回傳：x64 為 RCX＋RDX／R8，x86 cdecl 依序放在堆疊。
-        const auto stack=state.reg(Gpr::Rsp);
-        const auto output=x86_?memory.load(GuestAddress{stack+4},32):arg(0);
-        const auto numerator=std::bit_cast<std::int64_t>(x86_?memory.load(GuestAddress{stack+8},64):arg(1));
-        const auto denominator=std::bit_cast<std::int64_t>(x86_?memory.load(GuestAddress{stack+16},64):arg(2));
-        if(!denominator || (numerator==INT64_MIN && denominator==-1)){
-            (void)write_standard_output(2,std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>("integer division error\n"),23));
-            return 3;
+    if(symbol=="div" || symbol=="ldiv" || symbol=="lldiv" || symbol=="imaxdiv"){
+        const bool large=symbol=="lldiv" || symbol=="imaxdiv";
+        const auto operand=[&](unsigned i)->std::int64_t{
+            if(large)return std::bit_cast<std::int64_t>(arg(1+i));
+            return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(arg(i)));
+        };
+        const auto n=operand(0),d=operand(1);
+        const bool overflow=d==-1 && n==(large?INT64_MIN:INT32_MIN);
+        if(!d || (overflow && (!large || !x86_))){
+            begin_exception(state,memory,d?0xc0000095U:0xc0000094U,0,{});
+            return std::nullopt;
         }
-        memory.store(GuestAddress{output},64,std::bit_cast<std::uint64_t>(numerator/denominator));
-        memory.store(GuestAddress{output+8},64,std::bit_cast<std::uint64_t>(numerator%denominator));
-        arg.return_to(state,output);return std::nullopt;
-    }
-    if(symbol=="div" || symbol=="ldiv"){
-        const auto numerator=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(arg(0)));
-        const auto denominator=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(arg(1)));
-        if(!denominator || (numerator==INT32_MIN && denominator==-1)){
-            (void)write_standard_output(2,std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>("integer division error\n"),23));
-            return 3;
+        // Win32 用雙字除法計算 64 位元商，其最小值除以 -1 可保留原位元。
+        const auto quotient=overflow?n:n/d;
+        const auto remainder=overflow?0:n%d;
+        if(large){
+            const auto output=arg(0);
+            memory.store(GuestAddress{output},64,static_cast<std::uint64_t>(quotient));
+            memory.store(GuestAddress{output+8},64,static_cast<std::uint64_t>(remainder));
+            arg.return_to(state,output);
+        }else{
+            const auto pair=static_cast<std::uint32_t>(quotient)|(std::uint64_t{static_cast<std::uint32_t>(remainder)}<<32);
+            arg.return_to(state,pair,true);
         }
-        const auto quotient=static_cast<std::uint32_t>(numerator/denominator),remainder=static_cast<std::uint32_t>(numerator%denominator);
-        // Windows int／long 都是 32 位；8-byte POD 在 x86 使用 EDX:EAX，x64 使用 RAX。
-        arg.return_to(state,quotient|(std::uint64_t{remainder}<<32),true);return std::nullopt;
+        return std::nullopt;
     }
     if(symbol=="_clear87" || symbol=="_clearfp" || symbol=="_status87" || symbol=="_statusfp" || symbol=="_statusfp2"){
         constexpr std::array<std::uint32_t,6> flags{0x10,0x80000,8,4,2,1};
@@ -918,6 +1004,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_math(GuestState& state, Gue
             else if((state.mxcsr|(x86_?state.x87_status:0U))&(1U<<n))result|=bits[n];
         }
         arg.return_to(state,result);return std::nullopt;
+    }
+    if(symbol=="_finite" || symbol=="_isnan" || symbol=="_finitef" || symbol=="_isnanf"){
+        const auto width=symbol.ends_with('f')?32U:64U;
+        std::uint64_t raw{};
+        if(x86_)raw=arg(0);
+        else std::memcpy(&raw,state.xmm[0].data(),width/8);
+        const auto kind=x64arm_classify_float_bits(raw,width);
+        arg.return_to(state,symbol.starts_with("_finite")?kind<=0:kind==2);
+        return std::nullopt;
     }
     if(symbol=="_dclass" || symbol=="_fdclass" || symbol=="_ldclass" || symbol=="_fpclass" || symbol=="_fpclassf" || symbol=="_dtest" || symbol=="_fdtest" || symbol=="_ldtest") {
         const unsigned width=(symbol=="_fdclass" || symbol=="_fpclassf" || symbol=="_fdtest")?32:64;
@@ -939,7 +1034,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_math(GuestState& state, Gue
     if(symbol=="_except1"){
         // UCRT 數學錯誤入口 _except1(fpe, op, arg, res, cw, unused)：fpe 位元 1 溢位、2 下溢、4 除零、8 無效、0x10 不精確；
         // cw 是呼叫端進入前的控制字（Win32 為 x87 格式，Win64 為 MXCSR 格式）。全部被遮罩時依 IEEE 預設調整結果並設定
-        // 狀態旗標；任一未遮罩則以對應 STATUS_FLOAT_* 拋出軟體例外（接續執行時同樣回傳 res）。最後恢復控制字並回傳 res。
+        // 狀態旗標；任一未遮罩則以對應 STATUS_FLOAT_* 拋出軟體例外，續行時採用處理器回寫的結果。最後恢復控制字並回傳 res。
         const auto fpe=static_cast<std::uint32_t>(arg(0))&0x1fU;
         double value=x86_?std::bit_cast<double>(arg(3)):scalar(state,3);
         const auto cw=static_cast<std::uint32_t>(arg(4));
@@ -953,53 +1048,30 @@ std::optional<std::uint32_t> WindowsServices::invoke_math(GuestState& state, Gue
             if(!(fpe&kinds[i].first))continue;
             if(!(control&kinds[i].second)){if(!exception)exception=codes[i];}else raised|=kinds[i].second;
         }
-        if(!exception){
-            if(fpe&1)value=std::signbit(value)?-std::numeric_limits<double>::infinity():std::numeric_limits<double>::infinity();
-            else if(fpe&2)value=std::signbit(value)?-0.0:0.0;
-            // 狀態位元與遮罩位元同位置（MXCSR 0～5、x87 狀態字 0～5）；已遮罩不設定 ES。
-            state.mxcsr|=raised;if(x86_)state.x87_status=static_cast<std::uint16_t>(state.x87_status|raised);
+        if(exception){
+            // 讓客體堆疊承接可寫的 _FPIEEE_RECORD，包含續行與非區域展開。
+            const auto base=crt_search::image_address(x86_);
+            state.rip=GuestAddress{base+runtime_.builtin_images.at(base).export_names.at("frameRaiseIeee")};
+            return std::nullopt;
         }
+        if(fpe&1)value=std::signbit(value)?-std::numeric_limits<double>::infinity():std::numeric_limits<double>::infinity();
+        else if(fpe&2)value=std::signbit(value)?-0.0:0.0;
+        // 狀態位元與遮罩位元同位置（MXCSR 0～5、x87 狀態字 0～5）；已遮罩不設定 ES。
+        state.mxcsr|=raised;if(x86_)state.x87_status=static_cast<std::uint16_t>(state.x87_status|raised);
         const auto rounding=(control>>10)&3U;
         state.mxcsr=(state.mxcsr&~0x7f80U)|((control&0x3fU)<<7)|(rounding<<13);
         if(x86_)state.x87_control=static_cast<std::uint16_t>((state.x87_control&~0x1f3fU)|control);
         conversion_result(state,x86_,value,false);
-        if(!exception){arg.return_to(state,0);return std::nullopt;}
-        // 例外紀錄不附 _FPIEEE_RECORD 參數；遊戲常見的 __except 篩選只看例外碼。
-        auto caller=state;arg.return_to(caller,0);
-        if(emit_debug_event(caller,memory,debugger::Exception{exception,0,0,caller.rip.value,{},true})!=debugger::handled)
-            begin_exception(caller,memory,exception,0,{});
-        state=caller;return std::nullopt;
+        arg.return_to(state,0);return std::nullopt;
     }
     // _controlfp 與 <fenv.h> 共用：依抽象控制字（_MCW_*）更新 MXCSR 與 x87 控制字，回傳更新後的抽象控制字（mask＝0 只讀取）。
-    const auto apply_control=[&](std::uint32_t requested,std::uint32_t mask)->std::uint32_t{
-            constexpr std::array<std::uint32_t,6> exceptions{0x10,0x80000,8,4,2,1};
-            for(unsigned i=0;i<exceptions.size();++i)if(mask&exceptions[i]) {
-                const auto bit=1U<<(7+i);state.mxcsr=(state.mxcsr&~bit)|((requested&exceptions[i])?bit:0);
-                if(x86_)state.x87_control=static_cast<std::uint16_t>((state.x87_control&~(1U<<i))|((requested&exceptions[i])?(1U<<i):0));
-            }
-            const auto rounding_mask=(mask&0x300U)<<5;
-            state.mxcsr=(state.mxcsr&~rounding_mask)|((requested<<5)&rounding_mask);
-            if(x86_) {
-                const auto rc=(mask&0x300U)<<2;state.x87_control=static_cast<std::uint16_t>((state.x87_control&~rc)|((requested<<2)&rc));
-                if(mask&0x30000U){const auto pc=requested&0x30000U;state.x87_control=static_cast<std::uint16_t>((state.x87_control&~0x300U)|(pc==0x20000?0:pc==0x10000?0x200:0x300));}
-                if(mask&0x40000U)state.x87_control=static_cast<std::uint16_t>((state.x87_control&~0x1000U)|((requested&0x40000U)?0x1000:0));
-            }
-            if(mask&0x3000000U){
-                const auto mode=requested&0x3000000U;state.mxcsr&=~0x8040U;
-                if(mode==0x1000000 || mode==0x2000000)state.mxcsr|=0x8000;
-                if(mode==0x1000000 || mode==0x3000000)state.mxcsr|=0x40;
-            }
-            std::uint32_t result=(state.mxcsr>>5)&0x300U;
-            for(unsigned i=0;i<exceptions.size();++i)if(state.mxcsr&(1U<<(7+i)))result|=exceptions[i];
-            const bool flush=state.mxcsr&0x8000,zero=state.mxcsr&0x40;
-            result|=flush?(zero?0x1000000U:0x2000000U):(zero?0x3000000U:0U);
-            if(x86_){
-                const auto pc=state.x87_control&0x300;result|=pc==0?0x20000U:pc==0x200?0x10000U:0U;if(state.x87_control&0x1000)result|=0x40000;
-                std::uint32_t x87=(state.x87_control>>2)&0x300U;for(unsigned i=0;i<exceptions.size();++i)if(state.x87_control&(1U<<i))x87|=exceptions[i];
-                if((x87^result)&0x8031fU)result|=0x80000000U;
-            }
-            return result;
-        };
+    const auto apply_control=[&](std::uint32_t requested,std::uint32_t mask,bool clear_status=false){
+        using namespace crt_control_word;
+        state.mxcsr=update_sse(state.mxcsr,requested,mask,clear_status);
+        if(!x86_)return sse_word(state.mxcsr);
+        state.x87_control=update_x87(state.x87_control,requested,mask);
+        return combined(x87_word(state.x87_control),sse_word(state.mxcsr));
+    };
     // 抽象例外狀態（_SW_*）：MXCSR 與 x87 狀態字的旗標位置相同；只處理 FE_ALL_EXCEPT 與 _SW_DENORMAL。
     constexpr std::array<std::uint32_t,6> fenv_exceptions{0x10,0x80000,8,4,2,1};
     const auto fenv_status=[&]{std::uint32_t result=0;const auto flags=state.mxcsr|(x86_?state.x87_status:0U);for(unsigned n=0;n<6;++n)if(flags&(1U<<n))result|=fenv_exceptions[n];return result;};
@@ -1062,7 +1134,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_math(GuestState& state, Gue
         const bool invalid=(!x86_ && (mask&0x70000U)) || (secure && (requested&mask&~0x30f031fU));
         if(secure && arg(0))memory.check(GuestAddress{arg(0)},4,Access::Write);
         if(invalid)mask=0;
-        const auto result=apply_control(requested,mask);
+        const auto result=apply_control(requested,mask,x86_);
         if(secure && arg(0))memory.store(GuestAddress{arg(0)},32,result);
         if(invalid){
             memory.store(GuestAddress{runtime_.errno_cell},32,22);
@@ -1102,9 +1174,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_math(GuestState& state, Gue
     };
     if(symbol=="_ecvt_s" || symbol=="_fcvt_s"){
         const bool fraction=symbol=="_fcvt_s";
-        const auto value=x86_?std::bit_cast<double>(memory.load(GuestAddress{state.reg(Gpr::Rsp)+12},64)):scalar(state,2);
-        const auto count=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(x86_?memory.load(GuestAddress{state.reg(Gpr::Rsp)+20},32):arg(3)));
-        const auto decimal=x86_?memory.load(GuestAddress{state.reg(Gpr::Rsp)+24},32):arg(4),sign=x86_?memory.load(GuestAddress{state.reg(Gpr::Rsp)+28},32):arg(5);
+        const auto value=x86_?std::bit_cast<double>(arg(2)):scalar(state,2);
+        const auto count=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(arg(3)));
+        const auto decimal=arg(4),sign=arg(5);
         if(!arg(0) || !arg(1) || !decimal || !sign)return cvt_invalid(22);
         memory.check(GuestAddress{decimal},4,Access::Write);memory.check(GuestAddress{sign},4,Access::Write);
         if(!fraction && static_cast<std::uint64_t>(std::max(count,0))>=arg(1)){memory.store(GuestAddress{arg(0)},8,0);memory.store(GuestAddress{runtime_.errno_cell},32,34);arg.return_to(state,34);return std::nullopt;}
@@ -1117,9 +1189,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_math(GuestState& state, Gue
     if(symbol=="_ecvt" || symbol=="_fcvt"){
         // 結果寫入每執行緒 _CVTBUFSIZE（349）緩衝區；_ecvt 位數上限 347，_fcvt 超出緩衝區回 NULL（ERANGE）。
         constexpr std::size_t buffer_size=349;const bool fraction=symbol=="_fcvt";
-        const auto value=x86_?std::bit_cast<double>(memory.load(GuestAddress{state.reg(Gpr::Rsp)+4},64)):scalar(state,0);
-        auto count=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(x86_?memory.load(GuestAddress{state.reg(Gpr::Rsp)+12},32):arg(1)));
-        const auto decimal=x86_?memory.load(GuestAddress{state.reg(Gpr::Rsp)+16},32):arg(2),sign=x86_?memory.load(GuestAddress{state.reg(Gpr::Rsp)+20},32):arg(3);
+        const auto value=x86_?std::bit_cast<double>(arg(0)):scalar(state,0);
+        auto count=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(arg(1)));
+        const auto decimal=arg(2),sign=arg(3);
         if(!decimal || !sign)return cvt_invalid(0);
         memory.check(GuestAddress{decimal},4,Access::Write);memory.check(GuestAddress{sign},4,Access::Write);
         if(!fraction)count=std::min<std::int32_t>(count,static_cast<std::int32_t>(buffer_size-2));
@@ -1136,9 +1208,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_math(GuestState& state, Gue
         // 指數格式（小數 digits-1 位、指數三位數），否則用小數格式（小數 digits-小數點位置 位）；去掉尾端的零但保留小數點（1.0 → "1."）。
         // 位數小於 1 視為 1；小數點取目前 CRT locale。
         const bool secure=symbol=="_gcvt_s";
-        const auto value=x86_?std::bit_cast<double>(memory.load(GuestAddress{state.reg(Gpr::Rsp)+(secure?12U:4U)},64)):scalar(state,secure?2:0);
-        const auto requested=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(x86_?memory.load(GuestAddress{state.reg(Gpr::Rsp)+(secure?20U:12U)},32):arg(secure?3:1)));
-        const auto buffer=secure?arg(0):x86_?memory.load(GuestAddress{state.reg(Gpr::Rsp)+16},32):arg(2);
+        const auto value=x86_?std::bit_cast<double>(arg(secure?2:0)):scalar(state,secure?2:0);
+        const auto requested=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(arg(secure?3:1)));
+        const auto buffer=secure?arg(0):arg(2);
         const auto size=secure?arg(1):UINT64_MAX;
         if(!buffer || !size || (secure && requested>=0 && static_cast<std::uint64_t>(requested)>=size))return cvt_invalid(secure?22U:0U);
         const auto count=std::clamp<std::int32_t>(requested,1,347);
@@ -1147,7 +1219,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_math(GuestState& state, Gue
         std::string text=digits.negative?"-":"";
         if(magnitude<-1 || magnitude>count-1){
             text.push_back(digits.mantissa.front());if(count>1){text.push_back(decimal);text.append(digits.mantissa.begin()+1,digits.mantissa.end());}
-            std::string exponent=std::to_string(std::abs(magnitude));exponent.insert(exponent.begin(),exponent.size()<3?3-exponent.size():0,'0');
+            unsigned minimum=3;
+            if(const auto* owner=crt_output_format::provider(service.family))
+                if(crt_output_format::load_flag(memory,crt_output_format::flag_cell(runtime_.builtin_images,x86_,*owner)))minimum=2;
+            std::string exponent=std::to_string(std::abs(magnitude));
+            if(exponent.size()<minimum)exponent.insert(0,minimum-exponent.size(),'0');
             const auto mark=text.find(decimal);if(mark!=text.npos){while(text.back()=='0')text.pop_back();}
             text+=magnitude<0?"e-":"e+";text+=exponent;
         }else{
@@ -1160,11 +1236,64 @@ std::optional<std::uint32_t> WindowsServices::invoke_math(GuestState& state, Gue
         std::vector<std::uint8_t> output(text.begin(),text.end());output.push_back(0);memory.write(GuestAddress{buffer},output);
         arg.return_to(state,secure?0:buffer);return std::nullopt;
     }
-    Environment environment(x86_?static_cast<std::uint32_t>((state.x87_control>>10)&3U)<<13:state.mxcsr);
     // Win32 cdecl 依描述表讀取 4／8-byte 堆疊參數；Win64 使用 XMM。
     const auto input_double=[&](unsigned i){return i<service.arguments?(x86_?std::bit_cast<double>(arg(i)):scalar(state,i)):0.0;};
     const auto input_float=[&](unsigned i){return x86_?std::bit_cast<float>(static_cast<std::uint32_t>(arg(i))):scalar_float(state,i);};
     const auto x = input_double(0), y = input_double(1);
+    if(symbol=="_j0" || symbol=="_j1" || symbol=="_jn" || symbol=="_y0" || symbol=="_y1" || symbol=="_yn"){
+        const bool ordered=service.arguments==2,second_kind=symbol[1]=='y';
+        const double input=ordered?y:x;
+        const auto raw=std::bit_cast<std::uint64_t>(input);
+        const auto magnitude=raw&UINT64_C(0x7fffffffffffffff);
+        const bool nan=magnitude>UINT64_C(0x7ff0000000000000);
+        const bool pole=second_kind && !magnitude;
+        const bool domain=nan || (second_kind && (raw>>63) && magnitude);
+        if(domain || pole){
+            const auto order=ordered?std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(arg(0))):0;
+            return nested_continuation(state,memory,"CrtBesselException",
+                [this,service,input,order,ordered,pole,nan,raw](GuestState& saved,GuestMemory& mem)
+                    ->service_callback::Task<std::optional<std::uint32_t>>{
+                const unsigned word=x86_?4:8;
+                const auto type=pole?2U:1U;
+                const auto handler=runtime_.math_handler;
+                const auto first=ordered?static_cast<double>(order):input;
+                const auto second=ordered?input:0.0;
+                double result=nan?std::bit_cast<double>(raw|UINT64_C(0x8000000000000)):
+                    pole && !(order<0 && (order&1))?-HUGE_VAL:HUGE_VAL;
+                {
+                    Environment env(x86_?static_cast<std::uint32_t>((saved.x87_control>>10)&3)<<13:saved.mxcsr);
+                    std::feraiseexcept(pole?FE_DIVBYZERO:FE_INVALID);
+                    commit_math_environment(saved,mem,0,x86_,env);
+                }
+                bool handled=false;
+                if(handler){
+                    GuestScratch scratch(*this,mem,saved);
+                    const auto name=service.symbol;
+                    const unsigned record_size=2*word+24;
+                    const auto record=scratch.allocate(record_size+name.size()+1);
+                    if(record){
+                        mem.store(GuestAddress{record},32,type);
+                        mem.store(GuestAddress{record+word},static_cast<std::uint8_t>(word*8),record+record_size);
+                        mem.store(GuestAddress{record+2*word},64,std::bit_cast<std::uint64_t>(first));
+                        mem.store(GuestAddress{record+2*word+8},64,std::bit_cast<std::uint64_t>(second));
+                        mem.store(GuestAddress{record+2*word+16},64,std::bit_cast<std::uint64_t>(result));
+                        mem.write(GuestAddress{record+record_size},{reinterpret_cast<const std::uint8_t*>(name.data()),name.size()});
+                        handled=static_cast<std::uint32_t>(co_await service_callback::call_value(handler,{record}))!=0;
+                        if(handled)result=std::bit_cast<double>(mem.load(GuestAddress{record+2*word+16},64));
+                    }
+                }
+                if(!handled){
+                    const auto message=std::string(service.symbol)+(pole?": SING error\n":": DOMAIN error\n");
+                    (void)write_crt_stream(mem,crt_descriptor_stream(2),{reinterpret_cast<const std::uint8_t*>(message.data()),message.size()});
+                    mem.store(GuestAddress{runtime_.errno_cell},32,pole?34:33);
+                }
+                conversion_result(saved,x86_,result,false);
+                WindowsCall(saved,mem,service).return_to(saved,0);
+                co_return std::nullopt;
+            });
+        }
+    }
+    Environment environment(x86_?static_cast<std::uint32_t>((state.x87_control>>10)&3U)<<13:state.mxcsr);
     double value = 0; std::uint64_t integer = 0; bool floating = true;
 
 
@@ -1195,7 +1324,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_math(GuestState& state, Gue
         else if (symbol == "frexp") { int exponent = 0; value = std::frexp(x,&exponent); memory.store(GuestAddress{arg(1)},32,static_cast<std::uint32_t>(exponent)); }
         else if (symbol == "modf") { double integral = 0; value = std::modf(x,&integral); memory.store(GuestAddress{arg(1)},64,std::bit_cast<std::uint64_t>(integral)); }
         else if (symbol == "ldexp" || symbol == "scalbn") value = std::ldexp(x,std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(arg(1))));
-        else if (symbol == "_finite" || symbol == "_isnan") { floating = false; integer = symbol == "_finite" ? std::isfinite(x) : std::isnan(x); }
         else if (symbol == "_j0") value = ::j0(x);
         else if (symbol == "_j1") value = ::j1(x);
         else if (symbol == "_y0") value = ::y0(x);
@@ -1216,39 +1344,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_math(GuestState& state, Gue
             else text=read_ansi(memory,arg(0));
             if(conversion_decimal!=u'.' && conversion_decimal<128)for(auto& c:text){if(c=='.')c='\x7f';else if(c==static_cast<char>(conversion_decimal))c='.';}
             char* end = nullptr;
-            const bool plain = symbol == "atof" || symbol=="_wtof" || symbol == "atoi" || symbol == "atol" || symbol == "_atoi64";
+            const bool plain = symbol == "atof" || symbol=="_wtof";
             if (!plain && arg(1)) memory.check(GuestAddress{arg(1)},x86_?4:8,Access::Write);
             if (symbol == "strtof" || symbol=="wcstof") {float_value=std::strtof(text.c_str(),&end);single=true;}
-            else if (symbol == "strtod" || symbol == "atof" || symbol=="wcstod" || symbol=="_wtof") value = std::strtod(text.c_str(),&end);
-            else {
-                floating = false;
-                const int base = plain ? 10 : std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(arg(2)));
-                if (base != 0 && (base < 2 || base > 36)) { errno = EINVAL; end = const_cast<char*>(text.c_str()); }
-                else if (symbol == "strtoul" || symbol == "strtoull" || symbol == "_strtoui64") {
-                    integer = std::strtoull(text.c_str(),&end,base);
-                    // Windows long 固定為 32 bits，宿主 LP64 不可直接沿用。
-                    if (symbol == "strtoul") {
-                        const auto first = text.find_first_not_of(" \t\r\n\f\v");
-                        const bool negative = first != std::string::npos && text[first] == '-';
-                        const auto magnitude = negative && errno != ERANGE ? UINT64_C(0) - integer : integer;
-                        if (magnitude > UINT32_MAX) { integer = UINT32_MAX; errno = ERANGE; }
-                        else integer &= UINT32_MAX;
-                    }
-                } else {
-                    auto result = std::strtoll(text.c_str(),&end,base);
-                    if (symbol == "strtol" || symbol == "atoi" || symbol == "atol") {
-                        if (result < INT32_MIN) { result = INT32_MIN; errno = ERANGE; }
-                        if (result > INT32_MAX) { result = INT32_MAX; errno = ERANGE; }
-                        integer = static_cast<std::uint32_t>(result);
-                    } else integer = static_cast<std::uint64_t>(result);
-                }
-            }
+            else value = std::strtod(text.c_str(),&end);
             if (!plain && arg(1)) memory.store(GuestAddress{arg(1)},x86_?32:64,arg(0)+static_cast<std::uint64_t>(end-text.c_str())*(wide?2U:1U));
         }
     }
     commit_math_environment(state,memory,runtime_.errno_cell,x86_,environment);
     if(floating)conversion_result(state,x86_,single?static_cast<double>(float_value):value,single);
-    if(x86_ && (symbol=="strtoll" || symbol=="strtoull" || symbol=="_strtoi64" || symbol=="_strtoui64" || symbol=="_atoi64" || symbol.starts_with("llrint") || symbol.starts_with("llround")))state.reg(Gpr::Rdx)=static_cast<std::uint32_t>(integer>>32);
+    if(x86_ && (symbol.starts_with("llrint") || symbol.starts_with("llround")))state.reg(Gpr::Rdx)=static_cast<std::uint32_t>(integer>>32);
     arg.return_to(state,integer); return std::nullopt;
 }
 }

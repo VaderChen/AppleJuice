@@ -585,13 +585,73 @@ std::optional<std::uint32_t> WindowsServices::invoke_spooler(GuestState& state,G
         if(arg(3)){memory.check(GuestAddress{arg(3)},8,Access::Read);if(memory.load(GuestAddress{arg(3)},32)<8)return fail(87);}
         return finish(nested_service(state,memory,"winspool.drv",wide?"OpenPrinterW":"OpenPrinterA",{arg(0),arg(1),arg(2)}));
     }
-    if(name.starts_with("SetDefaultPrinter")){
-        // 只有一台虛擬印表機：NULL 或空字串選第一台，指定名稱須存在。
-        if(!available)return fail(1801);if(arg(0) && !string(arg(0)).empty() && !printer_name(arg(0)))return fail(1801);return finish(1);
-    }
-    if(name.starts_with("GetDefaultPrinter")){
-        if(!arg(1))return fail(87);const auto capacity=memory.load(GuestAddress{arg(1)},32);memory.store(GuestAddress{arg(1)},32,available?10:0);if(!available)return fail(2);if(capacity<10 || !arg(0))return fail(122);
-        const auto text=wide?std::vector<std::uint8_t>{'W',0,'i',0,'n',0,'6',0,'4',0,' ',0,'P',0,'D',0,'F',0,0,0}:std::vector<std::uint8_t>{'W','i','n','6','4',' ','P','D','F',0};memory.write(GuestAddress{arg(0)},text);return finish(1);
+    if(name.starts_with("SetDefaultPrinter") || name.starts_with("GetDefaultPrinter")){
+        const bool set=name.starts_with("Set");
+        if(!set && !arg(1))return fail(87);
+        if(!available){
+            if(!set)memory.store(GuestAddress{arg(1)},32,0);
+            return fail(set?1801:2);
+        }
+        if(set && !string(arg(0)).empty() && !printer_name(arg(0)))return fail(1801);
+        constexpr std::uint32_t current_user=0x80000001U;
+        GuestScratch scratch(*this,memory,state);
+        const auto path=scratch.text(u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows");
+        const auto device=scratch.text(u"Device");
+        if(!path || !device)return fail(8);
+        if(set){
+            // 空名稱讓排程器選用本機已安裝的 PDF 佇列。名稱、驅動及連接埠一起寫入客體使用者設定。
+            constexpr std::u16string_view record=u"Win64 PDF,winspool,FILE:";
+            const auto data=scratch.text(record);
+            if(!data)return fail(8);
+            const auto error=nested_service(state,memory,"advapi32.dll","RegSetKeyValueW",
+                {current_user,path,device,1,data,(record.size()+1)*2});
+            return error?fail(static_cast<unsigned>(error)):finish(1);
+        }
+        // 新設定檔使用內建 PDF 佇列；已有的 Device 記錄則由目前使用者的登錄檔決定。
+        std::u16string selected=u"Win64 PDF";
+        const auto size_slot=scratch.allocate(8);
+        if(!size_slot)return fail(8);
+        std::uint32_t bytes=256;
+        for(;;){
+            const auto data=scratch.allocate(bytes);
+            if(!data)return fail(8);
+            memory.store(GuestAddress{size_slot},32,bytes);
+            const auto status=nested_service(state,memory,"advapi32.dll","RegGetValueW",
+                {current_user,path,device,2,0,data,size_slot});
+            const auto needed=static_cast<std::uint32_t>(memory.load(GuestAddress{size_slot},32));
+            if(status==2){
+                // 全新設定檔沿用安裝時的預設；既有設定檔刪除了 Device 則表示目前沒有預設。
+                const auto opened=nested_service(state,memory,"advapi32.dll","RegOpenKeyExW",
+                    {current_user,path,0,1,size_slot});
+                if(opened==2 || opened==3)break;
+                if(opened)return fail(static_cast<unsigned>(opened));
+                const auto key=memory.load(GuestAddress{size_slot},width);
+                (void)nested_service(state,memory,"advapi32.dll","RegCloseKey",{key});
+                selected.clear();
+                break;
+            }
+            if(status==234 && needed>bytes && needed<=output_limit){
+                bytes=std::max(needed,std::min<std::uint32_t>(bytes*2,output_limit));
+                continue;
+            }
+            if(status)return fail(static_cast<unsigned>(status));
+            selected=read_utf16(memory,GuestAddress{data},needed/2);
+            const auto comma=selected.find(u',');
+            if(comma!=selected.npos)selected.resize(comma);
+            break;
+        }
+        const auto capacity=memory.load(GuestAddress{arg(1)},32);
+        if(selected.empty()){memory.store(GuestAddress{arg(1)},32,0);return fail(2);}
+        std::vector<std::uint8_t> text;
+        if(wide)text=utf16_bytes(selected);
+        else{
+            const auto narrow=utf16_to_ansi(selected);
+            text.assign(narrow.begin(),narrow.end());text.push_back(0);
+        }
+        const auto characters=text.size()/(wide?2U:1U);
+        memory.store(GuestAddress{arg(1)},32,characters);
+        if(!arg(0) || capacity<characters)return fail(122);
+        memory.write(GuestAddress{arg(0)},text);return finish(1);
     }
     if(name.starts_with("OpenPrinter")){
         // 「Win64 PDF,Job n」開啟本程序現有工作（進行中或佇列中）的工作控制代碼，供 ReadPrinter／SeekPrinter 讀取暫存資料。

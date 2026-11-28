@@ -29,7 +29,7 @@ enum class Op : std::uint8_t {
     Construct,ConstructFrom,Assign,AssignScalar,MultiplyAssign,AddAssign,SubtractAssign,DivideAssign,DefaultConstruct,
     GetReal,GetImag,SetReal,SetImag,
     TraitsCosh,TraitsSinh,TraitsExp,TraitsInfinity,TraitsNan,TraitsIsinf,TraitsIsnan,TraitsLibm,
-    ReturnThis,
+    ReturnThis,EmptyClosure,CopyBaseByte,
     CopySecure,MoveSecure,AssignFill,AssignFillRef,AssignOne,Compare,Copy,Move,Length,Find,Eof,Eq,Lt,EqInt,NotEof,ToChar,ToInt,
     Address,Allocate,Deallocate,ConstructElement,Destroy,MaxSize};
 // 二元運算元形狀：哪一側是純量。
@@ -155,8 +155,9 @@ const std::vector<Binding>& bindings(){
             for(const auto& type:char_types){
                 const auto u=type.size;
                 const auto e=[&](const std::string& pattern){return expand(pattern,x86,type.letter,{},{},type.integer);};
-                // char_traits<E>：全部是 cdecl 靜態函式。
+                // 指派是成員函式，其餘字元操作是 cdecl 靜態函式。
                 const std::string traits="@?$char_traits@%T@std@@";
+                add(e("??4?$char_traits@%T@std@@%m%AU01@%RU01@@Z"),Op::ReturnThis,1,true,u);
                 add(e("?_Copy_s"+traits+"SA%P%T%P%T%n%Q%T%1@Z"),Op::CopySecure,4,false,u);
                 add(e("?_Move_s"+traits+"SA%P%T%P%T%n%Q%T%1@Z"),Op::MoveSecure,4,false,u);
                 add(e("?assign"+traits+"SA%P%T%P%T%n%T@Z"),Op::AssignFill,3,false,u);
@@ -188,14 +189,16 @@ const std::vector<Binding>& bindings(){
                 add(e("?deallocate@"+allocator+"%mX%P%T%n@Z"),Op::Deallocate,2,true,u);
                 add(e("?destroy@"+allocator+"%mX%P%T@Z"),Op::Destroy,1,true,u);
                 add(e("?max_size@"+allocator+"%k%nXZ"),Op::MaxSize,0,true,u);
-                // _String_val<E,allocator<E>>：VC9 字串基底只含空的 allocator（版面補齊到指標大小），建構與指派不改寫資料。
+                // 建構保留目的物件內容。指派複製首個位元組，與字元特化的寬度無關。
                 const std::string string_value="?$_String_val@%TV?$allocator@%T@std@@@std@@";
                 add(e("??0"+string_value+"%i@V?$allocator@%T@1@@Z"),Op::ReturnThis,1,true,u);
                 add(e("??0"+string_value+"%m@%RV01@@Z"),Op::ReturnThis,1,true,u);
-                add(e("??4"+string_value+"%m%AV01@%RV01@@Z"),Op::ReturnThis,1,true,u);
-                add(e("??_F"+string_value+"%mXXZ"),Op::ReturnThis,0,true,u);
+                add(e("??4"+string_value+"%m%AV01@%RV01@@Z"),Op::CopyBaseByte,1,true,u);
+                add(e("??_F"+string_value+"%mXXZ"),Op::EmptyClosure,0,true,u);
             }
             const auto e=[&](const std::string& pattern){return expand(pattern,x86,"X");};
+            add(e("??4_String_base@std@@%m%AV01@%RV01@@Z"),Op::ReturnThis,1,true,0);
+            add(e("??4?$_Locbase@H@std@@%m%AV01@%RV01@@Z"),Op::ReturnThis,1,true,0);
             add(e("??0?$allocator@X@std@@%m@%RV01@@Z"),Op::ReturnThis,1,true,0);
             add(e("??0?$allocator@X@std@@%m@XZ"),Op::ReturnThis,0,true,0);
             add(e("??4?$allocator@X@std@@%m%AV01@%RV01@@Z"),Op::ReturnThis,1,true,0);
@@ -328,8 +331,13 @@ std::vector<std::pair<std::string_view,std::string>> msvcp_traits::resident_trai
             out.emplace_back(b.name,"guest_complex_"+std::string(b.size==4?"F_":"D_")+std::string(component));
             continue;
         }
-        if(b.op==Op::ReturnThis && b.name.find("?$_Ctraits@")!=b.name.npos){
-            out.emplace_back(b.name,"guest_numeric_assign");
+        if(b.op==Op::EmptyClosure || b.op==Op::CopyBaseByte){
+            out.emplace_back(b.name,b.op==Op::EmptyClosure?"guest_empty_closure":"guest_string_base_assign");
+            continue;
+        }
+        if(b.op==Op::ReturnThis){
+            const bool has_operand=b.arguments>(x86?0U:1U);
+            out.emplace_back(b.name,has_operand?"guest_numeric_assign":"guest_empty_construct");
             continue;
         }
         if(b.op>=Op::TraitsInfinity && b.op<=Op::TraitsIsnan){
@@ -367,6 +375,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp_values(GuestState& st
     const auto a=[&](unsigned index){return arg(index+(b.member && !x86_?1U:0U));};
     const auto done=[&](std::uint64_t value)->std::optional<std::uint32_t>{arg.return_to(state,value);return std::nullopt;};
     const auto floating=[&](double value,bool single)->std::optional<std::uint32_t>{windows_floating_return(state,x86_,value,single);return done(0);};
+    if(b.op==Op::EmptyClosure)return done(state.reg(Gpr::Rax));
+    if(b.op==Op::CopyBaseByte){
+        memory.store(GuestAddress{self},8,memory.load(GuestAddress{a(0)},8));
+        return done(self);
+    }
     if(b.op==Op::ReturnThis)return done(self);
     if(b.op==Op::TraitsLibm){
         // 參數版面（cdecl、值參數）與 CRT 的 cos／powf／ldexp 等完全相同：直接交給同一個 CRT 數學服務。

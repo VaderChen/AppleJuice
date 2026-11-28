@@ -95,7 +95,7 @@ struct MetalPipelineSpec {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
     // mesh 管線（GS 的 mesh 路徑）：附件、混色與取樣設定與一般管線相同，頂點與細分設定不適用。
-    MTLMeshRenderPipelineDescriptor* make_mesh(id<MTLFunction> object,id<MTLFunction> mesh,NSUInteger per_mesh,NSUInteger payload)const{
+    MTLMeshRenderPipelineDescriptor* make_mesh(id<MTLFunction> object,id<MTLFunction> mesh,NSUInteger per_mesh,NSUInteger payload,NSUInteger per_object=1)const{
         auto desc=[MTLMeshRenderPipelineDescriptor new];desc.objectFunction=object;desc.meshFunction=mesh;desc.fragmentFunction=fragmentFunction;
         desc.rasterSampleCount=sampleCount;desc.alphaToCoverageEnabled=alphaToCoverageEnabled;
         for(unsigned i=0;i<colorAttachments.size();++i){
@@ -104,7 +104,7 @@ struct MetalPipelineSpec {
             a.sourceAlphaBlendFactor=c.sourceAlphaBlendFactor;a.destinationAlphaBlendFactor=c.destinationAlphaBlendFactor;a.alphaBlendOperation=c.alphaBlendOperation;a.writeMask=c.writeMask;
         }
         desc.depthAttachmentPixelFormat=depthAttachmentPixelFormat;desc.stencilAttachmentPixelFormat=stencilAttachmentPixelFormat;
-        desc.payloadMemoryLength=payload;desc.maxTotalThreadsPerObjectThreadgroup=1;desc.maxTotalThreadsPerMeshThreadgroup=per_mesh;desc.maxTotalThreadgroupsPerMeshGrid=1024;
+        desc.payloadMemoryLength=payload;desc.maxTotalThreadsPerObjectThreadgroup=per_object;desc.maxTotalThreadsPerMeshThreadgroup=per_mesh;desc.maxTotalThreadgroupsPerMeshGrid=1024;
         return desc;
     }
 #pragma clang diagnostic pop
@@ -230,6 +230,8 @@ struct MetalHeap final:GraphicsHeap {
         if(heaps[index] || failed[index])return heaps[index];
         try{
             auto descriptor=[MTLHeapDescriptor new];descriptor.type=MTLHeapTypePlacement;descriptor.storageMode=mode;
+            // 分塊（placement sparse）資源的磚可對映到這個 heap：D3D12 的磚是 64 KiB（只對 64 KiB 倍數大小的 heap 設定，不改變其他 heap 的配置條件）。
+            if(!(size%65536))if(@available(macOS 26.0,*))descriptor.maxCompatiblePlacementSparsePageSize=MTLSparsePageSize64;
             descriptor.cpuCacheMode=MTLCPUCacheModeDefaultCache;descriptor.hazardTrackingMode=MTLHazardTrackingModeTracked;descriptor.size=static_cast<NSUInteger>(size);
             static const bool trace=std::getenv("X64ARM_TRACE_METAL_HEAPS")!=nullptr;  // 診斷：每次實際配置的大小、模式與耗時
             const auto begin=std::chrono::steady_clock::now();
@@ -265,6 +267,10 @@ struct MetalResource final:GraphicsResource {
     std::shared_ptr<void> host_owner;
     // placed 資源所屬的 heap：宣告在 buffer／texture 之前，資源物件先釋放、heap 最後才釋放。
     std::shared_ptr<MetalHeap> placement;
+    // 分塊資源（placement sparse）：曾對映過的 heap 保留到資源釋放（磚仍指向它們的記憶體）。
+    std::vector<std::shared_ptr<MetalHeap>> tile_heaps;bool sparse{};
+    std::vector<std::uint8_t> mapped_tiles; // 保留緩衝各磚是否已對映。
+    bool committed_tiles{}; // 小型保留緩衝：以一般緩衝承載全部磚，對映更新不需動作（見 graphics_resource_reserved）。
     id<MTLBuffer> buffer;id<MTLTexture> texture;
     std::shared_ptr<GpuMemoryReservation> lease;
     std::shared_ptr<MetalBufferBacking> backing;
@@ -409,6 +415,10 @@ struct MetalShader final:GraphicsShader {
     bool isoline{}; // 現代路徑的 HS 宣告等值線 domain（繪製時改走線段展開，見 graphics_modern_tessellation）。
     id<MTLFunction> function,dual_source_function,non_point_function;id<MTLComputePipelineState> compute;
     std::map<unsigned,id<MTLFunction>> alpha_functions;
+    // 頂點輸入型別與版面格式類別不同時的 VS 變體（鍵：各 attribute 改用的宣告類別＋是否以非點圖元來源為底），見 metal_input_type_source。
+    std::map<std::string,id<MTLFunction>> input_type_functions;
+    // 各 stage_in attribute 在 MSL 中宣告的類別（0 未知、1 無號、2 有號、3 浮點），由原始碼解析一次（metal_attribute_kinds）。
+    std::array<std::uint8_t,32> attribute_kinds{};bool attribute_kinds_known{};
     // 與前一階段輸出對齊後的 PS 變體（鍵：缺少或改型別的輸入清單），見 metal_link_fragment。
     std::map<std::string,id<MTLFunction>> linked_functions;
     // 依前一階段（序號×2＋是否為 GS）快取對齊結果：值為實際使用的 PS 函式，nil 表示不需要變體。原始碼建立後不變，
@@ -427,7 +437,7 @@ struct MetalShader final:GraphicsShader {
     unsigned buffer_views_slot{UINT32_MAX};
     unsigned buffer_sizes_slot{UINT32_MAX}; // SPIRV-Cross OpArrayLength；索引為著色器的原生 buffer 槽位。
     bool reduction_marker{},reduction_enabled{}; // 含 MIN／MAX 模擬的閘門巨集；是否已以啟用模擬的原始碼編譯。
-    bool modern_math{}; // 現代路徑（SM5.1／DXIL）產生：各編譯變體使用現代路徑的數學模式（metal_d3d_compile_options）。
+    bool modern_math{}; // 使用 relaxed 數學模式（metal_d3d_compile_options）：現代路徑（SM5.1／DXIL）與 HLSLcc 轉譯的 SM4／5；各編譯變體共用。D3D9 舊路徑為 false。
 };
 // 現代與傳統著色器共用編譯完成狀態；首次使用由 metal_resolve_shader 等待並承接錯誤。
 bool metal_queue_shader_library(id<MTLDevice> device,MetalShader& shader,const std::string& source,NSString* entry,MTLCompileOptions* options){
@@ -470,7 +480,7 @@ void metal_refresh_reduction(id<MTLDevice> device,MetalShader& shader){
     if(!library)throw std::invalid_argument("Metal 著色器（縮減模擬）編譯失敗："+std::string(error.localizedDescription.UTF8String));
     shader.function=[library newFunctionWithName:@"xlatMtlMain"];if(!shader.function)throw std::invalid_argument("Metal 著色器（縮減模擬）沒有入口");
     if(shader.stage==5){shader.compute=[device newComputePipelineStateWithFunction:shader.function error:&error];if(!shader.compute)throw std::invalid_argument("Metal compute pipeline（縮減模擬）建立失敗："+std::string(error.localizedDescription.UTF8String));}
-    shader.non_point_function=nil;shader.dual_source_function=nil;shader.linked_functions.clear();shader.linked_by_producer.clear();
+    shader.non_point_function=nil;shader.dual_source_function=nil;shader.input_type_functions.clear();shader.attribute_kinds_known=false;shader.linked_functions.clear();shader.linked_by_producer.clear();
 }
 void metal_resolve_shader_pending(id<MTLDevice> device,MetalShader& shader);
 void metal_resolve_shader(id<MTLDevice> device,MetalShader& shader){
@@ -672,6 +682,65 @@ bool metal_dxbc_uav_write_only(std::span<const std::uint8_t> bytes){
     }
     return false;
 }
+// D3D 允許著色器輸入的型別與版面格式不同（位元照搬：UINT 格式讀進 int 是零延伸後的同一組位元，浮點格式讀進整數暫存器是浮點的位元）；
+// Metal 在建 pipeline 時拒絕（"Vertex attribute … of type int4 cannot be read using MTLAttributeFormatUChar4"）。
+// component：著色器輸入的型別（0 浮點、1 無號、2 有號）。32 位元整數換成同號性的格式即可（位元相同）；其餘回報 declared，
+// 由著色器變體改用格式本身的類別宣告（1 無號、2 有號、3 浮點）後在著色器內轉型。回傳 0 表示不需變體。
+MTLVertexFormat metal_vertex_format_for_component(MTLVertexFormat format,std::uint32_t component,unsigned& declared){
+    declared=0;
+    if(component>2)return format;
+    unsigned kind=3,bits=0; // 格式的類別（同 declared）與整數寬度。
+    switch(format){
+    case MTLVertexFormatUInt:case MTLVertexFormatUInt2:case MTLVertexFormatUInt3:case MTLVertexFormatUInt4:kind=1;bits=32;break;
+    case MTLVertexFormatInt:case MTLVertexFormatInt2:case MTLVertexFormatInt3:case MTLVertexFormatInt4:kind=2;bits=32;break;
+    case MTLVertexFormatUChar:case MTLVertexFormatUChar2:case MTLVertexFormatUChar3:case MTLVertexFormatUChar4:
+    case MTLVertexFormatUShort:case MTLVertexFormatUShort2:case MTLVertexFormatUShort3:case MTLVertexFormatUShort4:kind=1;bits=16;break;
+    case MTLVertexFormatChar:case MTLVertexFormatChar2:case MTLVertexFormatChar3:case MTLVertexFormatChar4:
+    case MTLVertexFormatShort:case MTLVertexFormatShort2:case MTLVertexFormatShort3:case MTLVertexFormatShort4:kind=2;bits=16;break;
+    default:break;}
+    const unsigned wanted=component==0?3U:component; // 著色器要的類別。
+    if(kind==wanted)return format;
+    if(bits==32 && wanted!=3){
+        // 32 位元整數之間：換成另一號性的同寬格式。
+        switch(format){
+        case MTLVertexFormatUInt:return MTLVertexFormatInt;case MTLVertexFormatUInt2:return MTLVertexFormatInt2;case MTLVertexFormatUInt3:return MTLVertexFormatInt3;case MTLVertexFormatUInt4:return MTLVertexFormatInt4;
+        case MTLVertexFormatInt:return MTLVertexFormatUInt;case MTLVertexFormatInt2:return MTLVertexFormatUInt2;case MTLVertexFormatInt3:return MTLVertexFormatUInt3;case MTLVertexFormatInt4:return MTLVertexFormatUInt4;
+        default:break;}
+    }
+    declared=kind;return format;
+}
+// 把指定 attribute 的 stage_in 成員改用 declared 的類別宣告（成員改名），函式內對該成員的讀取包上轉回原型別的運算：
+// 整數之間是數值轉型（零／符號延伸後的同一組位元），整數與浮點之間是 as_type 位元照搬。
+// 只處理 HLSLcc 產生的固定形式（`int4 NAME [[ attribute(N) ]]`、`input.NAME`）；找不到就丟例外，不默默產生讀不到資料的管線。
+// 著色器 MSL 中 stage_in 成員宣告的類別：不依賴轉譯器回報的輸入型別（D3D9 舊路徑沒有填），直接看實際宣告。
+std::array<std::uint8_t,32> metal_attribute_kinds(const std::string& source){
+    std::array<std::uint8_t,32> kinds{};
+    static const std::regex declaration(R"(\b(uint|int|ushort|short|uchar|char|float|half)([234]?)\s+\w+\s*\[\[\s*attribute\s*\(\s*(\d+)\s*\)\s*\]\])");
+    for(auto it=std::sregex_iterator(source.begin(),source.end(),declaration);it!=std::sregex_iterator();++it){
+        const auto attribute=std::stoul((*it)[3].str());if(attribute>=32)continue;
+        const auto type=(*it)[1].str();
+        kinds[attribute]=static_cast<std::uint8_t>(type=="float" || type=="half"?3:type.front()=='u'?1:2);
+    }
+    return kinds;
+}
+std::string metal_input_type_source(std::string source,const std::array<std::uint8_t,32>& declared){
+    for(unsigned attribute=0;attribute<31;++attribute){
+        if(!declared[attribute])continue;
+        const std::regex declaration("\\b(uint|int|float)([234]?)\\s+(\\w+)\\s*\\[\\[\\s*attribute\\s*\\(\\s*"+std::to_string(attribute)+"\\s*\\)\\s*\\]\\]");
+        std::smatch match;
+        if(!std::regex_search(source,match,declaration))throw std::invalid_argument("Metal 頂點輸入型別變體找不到 attribute "+std::to_string(attribute)+" 的宣告");
+        const std::string base=match[1].str(),dims=match[2].str(),name=match[3].str(),raw=name+"_x64arm_raw";
+        const std::string original=base+dims,replacement_base=declared[attribute]==1?"uint":declared[attribute]==2?"int":"float";
+        const bool bitcast=(replacement_base=="float")!=(base=="float");
+        const auto replacement=replacement_base+dims+" "+raw+" [[ attribute("+std::to_string(attribute)+") ]]";
+        source=match.prefix().str()+replacement+match.suffix().str();
+        // stage_in 參數名稱：HLSLcc 是 input，其他產生器可能不同；從函式簽章取得。
+        std::string param="input";
+        if(std::smatch stage;std::regex_search(source,stage,std::regex(R"((\w+)\s*\[\[\s*stage_in\s*\]\])")))param=stage[1].str();
+        source=std::regex_replace(source,std::regex("\\b"+param+"\\."+name+"\\b"),(bitcast?"as_type<"+original+">("+param+"."+raw+")":original+"("+param+"."+raw+")"));
+    }
+    return source;
+}
 MTLVertexFormat metal_vertex_format(std::uint32_t f){
     switch(f){case 2:return MTLVertexFormatFloat4;case 6:return MTLVertexFormatFloat3;case 16:return MTLVertexFormatFloat2;case 41:return MTLVertexFormatFloat;
     case 3:return MTLVertexFormatUInt4;case 7:return MTLVertexFormatUInt3;case 17:return MTLVertexFormatUInt2;case 42:return MTLVertexFormatUInt;
@@ -690,7 +759,7 @@ MTLVertexFormat metal_vertex_format(std::uint32_t f){
 }
 std::uint32_t metal_word(std::span<const std::uint8_t> data,std::size_t offset){std::uint32_t v{};if(offset+4>data.size())throw std::invalid_argument("图形結構超出範圍");std::memcpy(&v,data.data()+offset,4);return v;}
 bool metal_independent_shader(std::uint32_t stage,std::span<const std::uint8_t> bytes){
-    return stage<=5 && bytes.size()>=32 && metal_word(bytes,0)==0x43425844;
+    return (stage<=5 || stage==7 || stage==8) && bytes.size()>=32 && metal_word(bytes,0)==0x43425844; // 7／8：mesh／amplification；6 是串流輸出簽章物件
 }
 float metal_float(std::span<const std::uint8_t> data,std::size_t offset){return std::bit_cast<float>(metal_word(data,offset));}
 MetalResource& metal_resource(const std::shared_ptr<GraphicsResource>& r){auto* p=dynamic_cast<MetalResource*>(r.get());if(!p)throw std::invalid_argument("圖形資源不屬於 Metal 後端");return *p;}

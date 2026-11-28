@@ -89,7 +89,7 @@
 // _Locinfo 依類別建構／增補、名稱與日期順序、預設建構閉包；_Locimp 的建立、複製、解構與 _Makeloc 家族（x64）。
 {"msvcp140.dll","??0_Locinfo@std@@QEAA@HPEBD@Z",3,0,0,0,false},{"msvcp140.dll","?_Locinfo_ctor@_Locinfo@std@@SAXPEAV12@HPEBD@Z",3,0,0,0,true},
 {"msvcp140.dll","?_Addcats@_Locinfo@std@@QEAAAEAV12@HPEBD@Z",3,0,0,0,false},{"msvcp140.dll","?_Locinfo_Addcats@_Locinfo@std@@SAAEAV12@PEAV12@HPEBD@Z",3,0,0,0,true},
-{"msvcp140.dll","?_Getname@_Locinfo@std@@QEBAPEBDXZ",1,0,0,0,false},{"msvcp140.dll","?_Getdateorder@_Locinfo@std@@QEBAHXZ",1,0,0,0,false},
+{"msvcp140.dll","?_Getname@_Locinfo@std@@QEBAPEBDXZ",1,0,0,0,false},
 {"msvcp140.dll","??_F_Locinfo@std@@QEAAXXZ",1,0,0,0,false},
 {"msvcp140.dll","?_New_Locimp@_Locimp@locale@std@@CAPEAV123@_N@Z",1,0,0,0,true},{"msvcp140.dll","??0_Locimp@locale@std@@AEAA@_N@Z",2,0,0,0,false},
 {"msvcp140.dll","??0_Locimp@locale@std@@AEAA@AEBV012@@Z",2,0,0,0,false},{"msvcp140.dll","?_Locimp_ctor@_Locimp@locale@std@@CAXPEAV123@AEBV123@@Z",2,0,0,0,true},
@@ -101,7 +101,7 @@
 // 同一組的 x86 版本：成員為 thiscall（引數不含 this），static 為 cdecl。
 {"msvcp140.dll","??0_Locinfo@std@@QAE@HPBD@Z",2,0,0,0,false},{"msvcp140.dll","?_Locinfo_ctor@_Locinfo@std@@SAXPAV12@HPBD@Z",3,0,0,0,true},
 {"msvcp140.dll","?_Addcats@_Locinfo@std@@QAEAAV12@HPBD@Z",2,0,0,0,false},{"msvcp140.dll","?_Locinfo_Addcats@_Locinfo@std@@SAAAV12@PAV12@HPBD@Z",3,0,0,0,true},
-{"msvcp140.dll","?_Getname@_Locinfo@std@@QBEPBDXZ",0,0,0,0,false},{"msvcp140.dll","?_Getdateorder@_Locinfo@std@@QBEHXZ",0,0,0,0,false},
+{"msvcp140.dll","?_Getname@_Locinfo@std@@QBEPBDXZ",0,0,0,0,false},
 {"msvcp140.dll","??_F_Locinfo@std@@QAEXXZ",0,0,0,0,false},
 {"msvcp140.dll","?_New_Locimp@_Locimp@locale@std@@CAPAV123@_N@Z",1,0,0,0,true},{"msvcp140.dll","??0_Locimp@locale@std@@AAE@_N@Z",1,0,0,0,false},
 {"msvcp140.dll","??0_Locimp@locale@std@@AAE@ABV012@@Z",1,0,0,0,false},{"msvcp140.dll","?_Locimp_ctor@_Locimp@locale@std@@CAXPAV123@ABV123@@Z",2,0,0,0,true},
@@ -867,11 +867,12 @@
 {"internal-msvcp140","DTimeGetMonth64",7,0,0,0,false},{"internal-msvcp140","WTimeGetMonth64",7,0,0,0,false},
 {"internal-msvcp140","DTimeGetYear64",7,0,0,0,false},{"internal-msvcp140","WTimeGetYear64",7,0,0,0,false},
 {"internal-msvcp140","DTimeGetDoGet64",9,0,0,0,false},{"internal-msvcp140","WTimeGetDoGet64",9,0,0,0,false},
-{"internal-msvcp140","DTimeGetDateOrder32",1,0,0,0,false},{"internal-msvcp140","WTimeGetDateOrder32",1,0,0,0,false},
-{"internal-msvcp140","DTimeGetTime32",9,0,0,0,false},{"internal-msvcp140","WTimeGetTime32",9,0,0,0,false},
-{"internal-msvcp140","DTimeGetDate32",9,0,0,0,false},{"internal-msvcp140","WTimeGetDate32",9,0,0,0,false},
-{"internal-msvcp140","DTimeGetWeekday32",9,0,0,0,false},{"internal-msvcp140","WTimeGetWeekday32",9,0,0,0,false},
-{"internal-msvcp140","DTimeGetMonth32",9,0,0,0,false},{"internal-msvcp140","WTimeGetMonth32",9,0,0,0,false},
-{"internal-msvcp140","DTimeGetYear32",9,0,0,0,false},{"internal-msvcp140","WTimeGetYear32",9,0,0,0,false},
-{"internal-msvcp140","DTimeGetDoGet32",11,0,0,0,false},{"internal-msvcp140","WTimeGetDoGet32",11,0,0,0,false},
+// Win32 thiscall 的 this 位於 ECX。堆疊只含 sret、兩個雙字組迭代器、ios、iostate、tm 與選用格式字元。
+{"internal-msvcp140","DTimeGetDateOrder32",0,0,0,0,false},{"internal-msvcp140","WTimeGetDateOrder32",0,0,0,0,false},
+{"internal-msvcp140","DTimeGetTime32",8,0,0,0,false},{"internal-msvcp140","WTimeGetTime32",8,0,0,0,false},
+{"internal-msvcp140","DTimeGetDate32",8,0,0,0,false},{"internal-msvcp140","WTimeGetDate32",8,0,0,0,false},
+{"internal-msvcp140","DTimeGetWeekday32",8,0,0,0,false},{"internal-msvcp140","WTimeGetWeekday32",8,0,0,0,false},
+{"internal-msvcp140","DTimeGetMonth32",8,0,0,0,false},{"internal-msvcp140","WTimeGetMonth32",8,0,0,0,false},
+{"internal-msvcp140","DTimeGetYear32",8,0,0,0,false},{"internal-msvcp140","WTimeGetYear32",8,0,0,0,false},
+{"internal-msvcp140","DTimeGetDoGet32",10,0,0,0,false},{"internal-msvcp140","WTimeGetDoGet32",10,0,0,0,false},
 #include "msvcp_iostream_descriptors.inc"

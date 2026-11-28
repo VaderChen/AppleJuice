@@ -13,6 +13,7 @@ std::span<const WindowsServiceDescriptor> etw_service_descriptors(){
         {"advapi32.dll","ControlTraceW",4,1},{"advapi32.dll","ControlTraceA",4,1},
         {"advapi32.dll","OpenTraceW",1},{"advapi32.dll","OpenTraceA",1},
         {"advapi32.dll","ProcessTrace",4},{"advapi32.dll","CloseTrace",1,1},
+        {"advapi32.dll","CreateTraceInstanceId",2},{"advapi32.dll","TraceEventInstance",4,1},
         {"advapi32.dll","SetTraceCallback",2},{"advapi32.dll","RemoveTraceCallback",1},
         {"sechost.dll","SetTraceCallback",2},{"sechost.dll","RemoveTraceCallback",1},
         {"advapi32.dll","EnableTrace",5,0x10},{"advapi32.dll","EnableTraceEx",9,0x64},

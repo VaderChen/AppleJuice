@@ -1,5 +1,6 @@
 #include "x64arm/windows_services.hpp"
 #include "special_math.hpp"
+#include "msvcp_special_math_abi.hpp"
 #include <bit>
 
 namespace x64arm {
@@ -7,7 +8,8 @@ void windows_floating_return(GuestState& state,bool x86,double value,bool single
 // msvcp140_2.dll：C++17 特殊數學函式。匯出為 __stdcall，x86 帶 @位元組數裝飾；f 字尾是 float 版本，共用 double 實作後窄化。
 #define X64ARM_SMF2(name,args,mask,bytes,bytesf) \
     {"msvcp140_2.dll","__std_smf_" name,args,mask},{"msvcp140_2.dll","__std_smf_" name "f",args}, \
-    {"msvcp140_2.dll","__std_smf_" name "@" bytes,args,mask},{"msvcp140_2.dll","__std_smf_" name "f@" bytesf,args}
+    {"msvcp140_2.dll","__std_smf_" name "@" bytes,args,mask},{"msvcp140_2.dll","__std_smf_" name "f@" bytesf,args}, \
+    {"msvcp140_2.dll","___std_smf_" name "@" bytes,args,mask},{"msvcp140_2.dll","___std_smf_" name "f@" bytesf,args}
 std::span<const WindowsServiceDescriptor> msvcp_special_math_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         X64ARM_SMF2("assoc_laguerre",3,4,"16","12"),X64ARM_SMF2("assoc_legendre",3,4,"16","12"),
@@ -27,8 +29,7 @@ std::span<const WindowsServiceDescriptor> msvcp_special_math_service_descriptors
 
 std::optional<std::uint32_t> WindowsServices::invoke_msvcp_special_math(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);
-    auto name=service.symbol.substr(0,service.symbol.find('@'));
-    name.remove_prefix(std::string_view("__std_smf_").size());
+    auto name=msvcp_smf::operation(service.symbol);
     const bool single=name.ends_with('f');
     if(single)name.remove_suffix(1);
     const auto real=[&](unsigned index){

@@ -31,6 +31,9 @@ struct GuestCallback {
     };
     std::vector<Writeback32> writebacks{};
     std::uint64_t gui_erase_window{}; // USER32 背景擦除的系統裁剪與結果回寫。
+    // 回呼參數可指向本次客體堆疊上的唯讀輸入副本，支援排隊與巢狀呼叫。
+    std::vector<std::uint8_t> argument_bytes{};
+    unsigned argument_bytes_index{};
     bool operator==(const GuestCallback&) const = default;
 };
 }

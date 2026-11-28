@@ -1,3 +1,4 @@
+#include "kernel_clock_layout.h"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include "guest_service_store.hpp"
@@ -38,9 +39,9 @@ std::span<const WindowsServiceDescriptor> kernel_driver_service_descriptors(){
         {"ntoskrnl.exe","IoCreateDevice",7},{"ntoskrnl.exe","IoDeleteDevice",1},{"ntoskrnl.exe","IoCreateSymbolicLink",2},{"ntoskrnl.exe","IoDeleteSymbolicLink",1},
         {"ntoskrnl.exe","IofCompleteRequest",2},{"ntoskrnl.exe","RtlInitUnicodeString",2},{"ntoskrnl.exe","RtlUnwindEx",6},{"ntoskrnl.exe","PsGetVersion",4},
         {"ntoskrnl.exe","SeSinglePrivilegeCheck",2},{"ntoskrnl.exe","KeBugCheckEx",5},{"ntoskrnl.exe","MmMapIoSpace",3},{"ntoskrnl.exe","MmUnmapIoSpace",2},
-        {"ntoskrnl.exe","ExAllocatePool",2},{"ntoskrnl.exe","ExAllocatePoolWithTag",3},{"ntoskrnl.exe","ExFreePool",1},{"ntoskrnl.exe","ExFreePoolWithTag",2},
+        {"ntoskrnl.exe","ExAllocatePool",2},{"ntoskrnl.exe","ExAllocatePoolWithTag",3},{"ndis.sys","NdisFreeMemory",3},{"ntoskrnl.exe","ExFreePool",1},{"ntoskrnl.exe","ExFreePoolWithTag",2},
         {"ntoskrnl.exe","KeGetCurrentIrql",0},{"ntoskrnl.exe","MmMapLockedPagesSpecifyCache",6},{"ntoskrnl.exe","DbgPrint",1,0,0,0,true},
-        {"hal.dll","HalGetBusDataByOffset",6},{"hal.dll","HalSetBusDataByOffset",6},{"hal.dll","KeStallExecutionProcessor",1},{"hal.dll","KeQueryPerformanceCounter",1}
+        {"hal.dll","HalGetBusDataByOffset",6},{"hal.dll","HalSetBusDataByOffset",6},{"hal.dll","KeStallExecutionProcessor",1}
     };return table;
 }
 namespace {
@@ -68,9 +69,9 @@ void WindowsServices::sync_kernel_shared_data(GuestMemory& memory,bool throttled
     std::vector<std::uint8_t> page(GuestMemory::guest_page_size);memory.read(GuestAddress{user},page);
     const auto word=[&](std::size_t at){std::uint32_t v=0;for(unsigned i=0;i<4;++i)v|=std::uint32_t{page[at+i]}<<(i*8);return v;};
     const auto put=[&](std::size_t at,std::uint32_t v){for(unsigned i=0;i<4;++i)page[at+i]=static_cast<std::uint8_t>(v>>(i*8));};
-    const auto interrupt=(std::uint64_t{word(0x0c)}<<32)|word(0x08);const auto ticks=interrupt/156250U;
+    const auto interrupt=(std::uint64_t{word(0x0c)}<<32)|word(0x08);const auto ticks=interrupt/X64ARM_KERNEL_TICK_INCREMENT;
     put(0x320,static_cast<std::uint32_t>(ticks));put(0x324,static_cast<std::uint32_t>(ticks>>32));put(0x328,static_cast<std::uint32_t>(ticks>>32));
-    if(!word(0x04))put(0x04,0x0fa00000U); // TickCountMultiplier：15.625 ms × 2^24。
+    if(!word(0x04))put(0x04,X64ARM_KERNEL_TICK_MULTIPLIER); // TickCountMultiplier：15.625 ms × 2^24。
     memory.update_readonly(GuestAddress{alias},page);
 }
 WindowsServices::KernelDriverState& WindowsServices::kernel_state(){
@@ -165,7 +166,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_kernel_api(GuestState& stat
         }
         if(name=="MmUnmapIoSpace"){if(k.io_mappings.erase(arg(0)))(void)free_heap(memory,arg(0),state);return finish(0);}
         if(name.starts_with("ExAllocatePool")){const auto size=std::max<std::uint64_t>(arg(1),1);const auto p=allocate_heap(memory,size);if(p)memory.fill(GuestAddress{p},0,static_cast<std::size_t>(size));return finish(p);}
-        if(name.starts_with("ExFreePool")){if(arg(0))(void)free_heap(memory,arg(0),state);return finish(0);}
+        if(name.starts_with("ExFreePool") || name=="NdisFreeMemory"){if(arg(0))(void)free_heap(memory,arg(0),state);return finish(0);}
         if(name=="KeGetCurrentIrql")return finish(0); // PASSIVE_LEVEL：IRP 分派與 DriverEntry 皆在呼叫端執行緒。
         if(name=="DbgPrint"){std::fprintf(stderr,"[kernel] DbgPrint %s\n",read_ansi(memory,arg(0),1024).c_str());return finish(0);}
         if(name=="HalGetBusDataByOffset" || name=="HalSetBusDataByOffset"){
@@ -181,12 +182,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_kernel_api(GuestState& stat
             for(std::uint32_t i=0;i<count;++i)memory.store(GuestAddress{buffer+i},8,pci_config_read(bus,device,function,offset+i,1));return finish(count);
         }
         if(name=="KeStallExecutionProcessor"){std::this_thread::sleep_for(std::chrono::microseconds(std::min<std::uint64_t>(static_cast<std::uint32_t>(arg(0)),1000000)));sync_kernel_shared_data(memory,true);return finish(0);}
-        if(name=="KeQueryPerformanceCounter"){
-            const auto value=allocate_heap(memory,16);if(!value)return finish(0);
-            (void)nested_service(state,memory,"kernel32.dll","QueryPerformanceCounter",{value});
-            if(arg(0))(void)nested_service(state,memory,"kernel32.dll","QueryPerformanceFrequency",{arg(0)});
-            const auto counter=memory.load(GuestAddress{value},64);(void)free_heap(memory,value,state);return finish(counter);
-        }
+
     }catch(const MemoryFault&){return finish(0xc0000005U);}
     throw HostCallFault("尚未實作此核心模式 API");
 }

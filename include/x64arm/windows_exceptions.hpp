@@ -16,9 +16,9 @@ struct SehScope {
 };
 enum class ExceptionStage { Vectored, Search, Unwind, Unhandled };
 struct MsvcCatch {
-    std::uint64_t handler{},parent{},unwind_help{},function_info{},destructor{},continuation{},copy_source{},copy_target{},copy_constructor{};
+    std::uint64_t handler{},parent{},unwind_help{},function_info{},destructor{},continuation{};
     std::int32_t target_state{-1},catch_state{-1},rethrow_state{-2};
-    bool active{},catching{},copy_virtual{},entered_catch{};
+    bool active{},catching{},entered_catch{};
     bool compressed{};std::array<std::uint64_t,2> continuations{};unsigned continuation_count{};
     // Win32 由 registration 的 state 與 SavedESP 復原；不套用 Win64 UNWIND_INFO。
     std::uint32_t registration{},saved_stack{};

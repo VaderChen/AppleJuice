@@ -58,3 +58,36 @@ __declspec(dllexport) Word CDECL SpatialInitializeCdecl(Word channels,float spee
 {
     return spatial_initialize(channels,speed,out);
 }
+
+/* 批次回呼：宿主把一個量子內連續的客體回呼（各語音的 OnVoiceProcessingPassStart／End、引擎回呼、XAPO Process）寫成表，
+   由這裡依序呼叫完再回到宿主一次；回傳值不使用。表項固定 64 位元組：目標、六個引數（64 位元欄位）、引數個數。 */
+typedef unsigned long long Quad;
+struct __attribute__((packed,may_alias)) CallEntry {Quad target;Quad a[6];Word count;Word reserved;};
+#define ARG(entry,index) ((void*)(__UINTPTR_TYPE__)(entry)->a[index])
+/* IXAudio2Voice::GetEffectParameters 轉給客體 XAPO 的 IXAPOParameters::GetParameters（vtable 第 4 格，無回傳值）後回報成功。
+   worker 查出參數介面指標後直接跳到這裡，不經協調者。 */
+EXPORT CallParameters(void* object,void* data,Word size){
+    void** table=*(void***)object;
+    ((void(CALL*)(void*,void*,Word))table[4])(object,data,size);
+    return 0;
+}
+EXPORT RunCalls(const struct CallEntry* calls,Word count){
+    for(Word i=0;i<count;++i){
+        const struct CallEntry* e=calls+i;void* target=(void*)(__UINTPTR_TYPE__)e->target;
+#if defined(__i386__)
+        /* stdcall 由被呼叫端清堆疊，引數個數必須相符。 */
+        switch(e->count){
+        case 0:((Word(CALL*)(void))target)();break;
+        case 1:((Word(CALL*)(void*))target)(ARG(e,0));break;
+        case 2:((Word(CALL*)(void*,void*))target)(ARG(e,0),ARG(e,1));break;
+        case 3:((Word(CALL*)(void*,void*,void*))target)(ARG(e,0),ARG(e,1),ARG(e,2));break;
+        case 4:((Word(CALL*)(void*,void*,void*,void*))target)(ARG(e,0),ARG(e,1),ARG(e,2),ARG(e,3));break;
+        case 5:((Word(CALL*)(void*,void*,void*,void*,void*))target)(ARG(e,0),ARG(e,1),ARG(e,2),ARG(e,3),ARG(e,4));break;
+        default:((Word(CALL*)(void*,void*,void*,void*,void*,void*))target)(ARG(e,0),ARG(e,1),ARG(e,2),ARG(e,3),ARG(e,4),ARG(e,5));break;
+        }
+#else
+        ((Word(*)(void*,void*,void*,void*,void*,void*))target)(ARG(e,0),ARG(e,1),ARG(e,2),ARG(e,3),ARG(e,4),ARG(e,5));
+#endif
+    }
+    return 0;
+}

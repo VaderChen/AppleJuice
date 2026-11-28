@@ -1,4 +1,9 @@
 #include "builtin_pe_images.hpp"
+#include "guest_atl_thunk_code.hpp"
+#include "guest_olecli32_code.hpp"
+#include "guest_msvcirt_code.hpp"
+#include "guest_vcomp_legacy_code.hpp"
+#include "guest_vcomp_vector_code.hpp"
 #include "x64arm/pe_loader.hpp"
 #include <algorithm>
 #include <array>
@@ -11,8 +16,36 @@ struct BuiltinImage {
     std::string_view module;
     Bytes x86,x64;
 };
-// 目前沒有隨附的客體 PE 映像；查詢一律回「沒有」，由一般模組搜尋與內建服務承接。
-const std::array<BuiltinImage,0> images{};
+// 同版面沿用一份客體程式，PE 匯出目錄保留各 DLL 的正式名稱。
+// 載入器分別映射各版本的可寫資料、執行緒狀態及卸載回呼。
+template<std::size_t N,std::size_t L>
+consteval auto vcomp_module(std::array<std::uint8_t,N> image,const char (&name)[L]){
+    constexpr char placeholder[]="vcomp000.dll";
+    static_assert(L<=sizeof(placeholder));
+    for(std::size_t i=0;i+sizeof(placeholder)<=N;++i){
+        if(image[i]!='v')continue;
+        if(!std::equal(std::begin(placeholder),std::end(placeholder),image.begin()+i))continue;
+        std::fill_n(image.begin()+i,sizeof(placeholder),0);
+        std::copy_n(name,L,image.begin()+i);
+        // 未簽章的一般 DLL 可省略 PE checksum；模板的校驗和只適用原名稱。
+        const auto pe=image[0x3c] | (unsigned(image[0x3d])<<8);
+        std::fill_n(image.begin()+pe+24+64,4,0);
+        return image;
+    }
+    throw "VCOMP 映像缺少匯出目錄名稱";
+}
+#define VCOMP_IMAGE(id,profile,dll) \
+    constexpr auto id##_32=vcomp_module(profile::image_x86,dll); \
+    constexpr auto id##_64=vcomp_module(profile::image_x64,dll); \
+    constexpr BuiltinImage id{dll,id##_32,id##_64};
+VCOMP_IMAGE(vc8,vcomp_legacy,"vcomp.dll")
+VCOMP_IMAGE(vc9,vcomp_legacy,"vcomp90.dll")
+VCOMP_IMAGE(vc10,vcomp_legacy,"vcomp100.dll")
+VCOMP_IMAGE(vc11,vcomp_vector,"vcomp110.dll")
+VCOMP_IMAGE(vc12,vcomp_vector,"vcomp120.dll")
+#undef VCOMP_IMAGE
+const std::array images{BuiltinImage{"atlthunk.dll",atl_thunk::image_x86,atl_thunk::image_x64},
+    BuiltinImage{"msvcirt.dll",msvcirt::image_x86,msvcirt::image_x64},BuiltinImage{"olecli32.dll",olecli32::image_x86,{}},vc8,vc9,vc10,vc11,vc12};
 
 auto find_image(std::string_view module) {
     return std::find_if(images.begin(),images.end(),[&](const auto& image){return image.module==module;});
@@ -27,12 +60,14 @@ std::span<const std::uint8_t> builtin_pe_bytes(std::string_view module, bool x86
 
 bool builtin_pe_has_export(std::string_view module, std::string_view symbol, bool x86) {
     const auto entry=find_image(module);
-    if(entry==images.end())return false;
+    if(entry==images.end() || (x86?entry->x86:entry->x64).empty())return false;
     // 盤點直接查實際映像的 EAT，名稱與序號沿用一般 PE 的解析結果。
     static const auto tables=[] {
         std::array<std::array<PeInventory,2>,images.size()> result;
-        for(std::size_t i=0;i<images.size();++i)
-            result[i]={inspect_pe_image(images[i].x86),inspect_pe_image(images[i].x64)};
+        for(std::size_t i=0;i<images.size();++i){
+            if(!images[i].x86.empty())result[i][0]=inspect_pe_image(images[i].x86);
+            if(!images[i].x64.empty())result[i][1]=inspect_pe_image(images[i].x64);
+        }
         return result;
     }();
     const auto& exports=tables[static_cast<std::size_t>(entry-images.begin())][x86?0:1];

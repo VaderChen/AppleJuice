@@ -1,6 +1,7 @@
 #include "crt_uchar.h"
 #include "crt_secure_fill.h"
 #include "crt_secure_append.h"
+#include "crt_path_parts.h"
 
 typedef __UINTPTR_TYPE__ Address;
 typedef unsigned char Byte;
@@ -11,14 +12,21 @@ typedef struct {
     CrtUcharState* uchar_states;
 } CrtMbcView;
 
-static inline const CrtMbcView* current_view(void){
+static inline Address current_teb(void){
     Address teb;
 #ifdef _WIN64
     __asm__("movq %%gs:0x30, %0" : "=r"(teb));
-    return (const CrtMbcView*)(teb + CRT_MBC_TEB64_VIEW);
 #else
     __asm__("movl %%fs:0x18, %0" : "=r"(teb));
-    return (const CrtMbcView*)(teb + CRT_MBC_TEB32_VIEW);
+#endif
+    return teb;
+}
+
+static inline const CrtMbcView* current_view(void){
+#ifdef _WIN64
+    return (const CrtMbcView*)(current_teb()+CRT_MBC_TEB64_VIEW);
+#else
+    return (const CrtMbcView*)(current_teb()+CRT_MBC_TEB32_VIEW);
 #endif
 }
 
@@ -87,6 +95,41 @@ static unsigned read_byte(const void* unused, Address at) {
 
 __declspec(dllimport) int __cdecl _set_errno(int);
 __declspec(dllimport) void __cdecl _invalid_parameter_noinfo(void);
+
+static unsigned path_read(void* unused,Address at,unsigned size){
+    (void)unused;return size==1?*(const Byte*)at:*(const Wide*)at;
+}
+static void path_write(void* unused,Address at,unsigned size,unsigned value){
+    (void)unused;
+    if(size==1)*(Byte*)at=(Byte)value;else *(Wide*)at=(Wide)value;
+}
+static inline int path_status(int code,int making){
+    if(code){
+        _set_errno(code);
+        if(code==22 || making)_invalid_parameter_noinfo();
+    }
+    return code;
+}
+#define PATH_ENTRIES(make,split,T) \
+    __declspec(dllexport) int make##_s(T* dest,Address size,const T* drive,const T* dir,const T* file,const T* ext){ \
+        const CrtPathAccess access={0,path_read,path_write,sizeof(T)==1?lead_table(0):0,sizeof(T)}; \
+        const Address parts[]={(Address)drive,(Address)dir,(Address)file,(Address)ext}; \
+        return path_status(crt_path_make(&access,(CrtPathBuffer){(Address)dest,size},parts),1); \
+    } \
+    __declspec(dllexport) void make(T* dest,const T* drive,const T* dir,const T* file,const T* ext){ \
+        (void)make##_s(dest,(Address)-1,drive,dir,file,ext); \
+    } \
+    __declspec(dllexport) int split##_s(const T* path,T* drive,Address ds,T* dir,Address ps,T* file,Address fs,T* ext,Address es){ \
+        const CrtPathAccess access={0,path_read,path_write,sizeof(T)==1?lead_table(0):0,sizeof(T)}; \
+        const CrtPathBuffer outputs[]={{(Address)drive,ds},{(Address)dir,ps},{(Address)file,fs},{(Address)ext,es}}; \
+        return path_status(crt_path_split(&access,(Address)path,outputs),0); \
+    } \
+    __declspec(dllexport) void split(const T* path,T* drive,T* dir,T* file,T* ext){ \
+        (void)split##_s(path,drive,drive?(Address)-1:0,dir,dir?(Address)-1:0,file,file?(Address)-1:0,ext,ext?(Address)-1:0); \
+    }
+PATH_ENTRIES(_makepath,_splitpath,Byte)
+PATH_ENTRIES(_wmakepath,_wsplitpath,Wide)
+#undef PATH_ENTRIES
 
 __declspec(dllexport) Byte* _mbsninc_l(const Byte* text, Address count, const CrtGuestLocale* locale) {
     if (!text || !count) return (Byte*)text;
@@ -238,6 +281,15 @@ CRT_COUNTED_APPEND(_mbsnbcat_s, 1)
 
 #include "crt_error_text.h"
 __declspec(dllimport) int* __cdecl _errno(void);
+#include "guest_crt_state.h"
+#include "crt_os_error_map.h"
+
+/* 直接寫入目前執行緒的兩個 CRT 錯誤格位，保留 Windows LastError。 */
+__declspec(dllexport) void __cdecl guest_dosmaperr(unsigned error) {
+    int* cell = _errno();
+    *(unsigned*)((Byte*)cell + GUEST_CRT_DOSERRNO_DELTA) = error;
+    *cell = (int)crt_map_os_error(error, CrtLegacyOsError);
+}
 
 static Address error_prefix_length(void* unused, Address text, Address limit, unsigned width) {
     (void)unused;
@@ -282,3 +334,58 @@ __declspec(dllexport) int _strerror_s(char* dest, Address count, const char* pre
 __declspec(dllexport) int __wcserror_s(Wide* dest, Address count, const Wide* prefix) {
     return error_text(dest,count,2,prefix,(unsigned)*_errno());
 }
+
+#include "guest_crt_token.inc"
+
+static void *thread_error(unsigned width,int debug,const void *prefix,unsigned code,int newline) {
+    Address dest=current_teb()+crt_error_offset(sizeof(Address),width,debug);
+    const CrtErrorWriter writer={0,error_prefix_length,error_copy,error_ascii};
+    crt_format_thread_error(&writer,dest,width,(Address)prefix,code,newline);
+    return (void *)dest;
+}
+__declspec(dllexport) char *strerror(int code) {return thread_error(1,0,0,(unsigned)code,0);}
+__declspec(dllexport) Wide *_wcserror(int code) {return thread_error(2,0,0,(unsigned)code,0);}
+__declspec(dllexport) char *_strerror(const char *prefix) {return thread_error(1,0,prefix,(unsigned)*_errno(),1);}
+__declspec(dllexport) Wide *__wcserror(const Wide *prefix) {return thread_error(2,0,prefix,(unsigned)*_errno(),1);}
+#ifndef _WIN64
+__declspec(dllexport) char *guest_debug_strerror(int code) {return thread_error(1,1,0,(unsigned)code,0);}
+__declspec(dllexport) char *guest_debug_prefix_error(const char *prefix) {return thread_error(1,1,prefix,(unsigned)*_errno(),1);}
+#endif
+
+#include "crt_random_state.h"
+static inline unsigned *random_cell(unsigned slot) {
+    return (unsigned *)(current_teb()+crt_random_offset(sizeof(Address),slot));
+}
+static inline int random_draw(unsigned *cell) {
+    unsigned seed=crt_random_next(*cell^1U);
+    *cell=seed^1U;
+    return (int)crt_random_value(seed);
+}
+#define CRT_RANDOM_PAIR(slot) \
+    __declspec(dllexport) void guest_srand_##slot(unsigned seed){*random_cell(slot)=seed^1U;} \
+    __declspec(dllexport) int guest_rand_##slot(void){return random_draw(random_cell(slot));}
+#define CRT_RANDOM_Legacy(slot) CRT_RANDOM_PAIR(slot)
+#define CRT_RANDOM_Secure(slot) CRT_RANDOM_PAIR(slot)
+#define CRT_RANDOM_Iso(slot) CRT_RANDOM_PAIR(slot)
+#define CRT_RANDOM_Native(slot)
+#define CRT_TOKEN_PROVIDER(dll,slot,version) CRT_RANDOM_##version(slot)
+#include "crt_token_profiles.inc"
+#undef CRT_TOKEN_PROVIDER
+
+#include "crt_ctype_tables.h"
+static inline Address *ctype_view(unsigned owner){
+    return (Address *)(current_teb()+crt_ctype_view_offset(sizeof(Address),owner));
+}
+#define CRT_CTYPE_EXPORT __declspec(dllexport) Address
+#define CRT_CTYPE_QUERIES(id) \
+    CRT_CTYPE_EXPORT guest_ctype_cell_##id(void){return ctype_view(id)[0];} \
+    CRT_CTYPE_EXPORT guest_wctype_cell_##id(void){return ctype_view(id)[1];} \
+    CRT_CTYPE_EXPORT guest_ctype_value_##id(void){return *(Address *)ctype_view(id)[0];} \
+    CRT_CTYPE_EXPORT guest_wctype_value_##id(void){return *(Address *)ctype_view(id)[1];}
+#define CRT_CTYPE_Iso(id) CRT_CTYPE_QUERIES(id)
+#define CRT_CTYPE_Secure(id) CRT_CTYPE_QUERIES(id)
+#define CRT_CTYPE_Legacy(id) CRT_CTYPE_QUERIES(id)
+#define CRT_CTYPE_Native(id)
+#define CRT_TOKEN_PROVIDER(dll,id,version) CRT_CTYPE_##version(id)
+#include "crt_token_profiles.inc"
+#undef CRT_TOKEN_PROVIDER

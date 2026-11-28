@@ -1,0 +1,13 @@
+// 常駐浮點入口和追蹤慢路徑皆共用同一組 CRT 底層運算。
+UCRT_MATH(exp)
+UCRT_MATH(log)
+UCRT_MATH(log2)
+UCRT_MATH(log10)
+UCRT_MATH(sin)
+UCRT_MATH(cos)
+UCRT_MATH(logf)
+UCRT_MATH(log2f)
+UCRT_MATH(log10f)
+UCRT_MATH(sinf)
+UCRT_MATH(cosf)
+UCRT_MATH(feraiseexcept)

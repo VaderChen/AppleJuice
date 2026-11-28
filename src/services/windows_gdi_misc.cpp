@@ -5,6 +5,7 @@
 #include "x64arm/unicode.hpp"
 #include "x64arm/windows_geometry.hpp"
 #include "windows_wmf.hpp"
+#include "windows_display_scale.h"
 #include <algorithm>
 #include <bit>
 #include <utility>
@@ -38,7 +39,8 @@ std::uint32_t display_device_cap(unsigned index,const std::array<std::int32_t,4>
         return 0x0001 | 0x0080 | 0x0200 | 0x0800 | 0x1000 | 0x2000;
     case 40:case 42:return 36;                  // ASPECTX、ASPECTY
     case 44:return 51;                          // ASPECTXY
-    case 88:case 90:return 96;                  // LOGPIXELSX、LOGPIXELSY
+    case 88:return windows_display_dpi_x;       // LOGPIXELSX
+    case 90:return windows_display_dpi_y;       // LOGPIXELSY
     case 108:return 24;                         // COLORRES
     case 116:return mode && (*mode)[3]?(*mode)[3]:60; // VREFRESH
     default:return 0;                           // 其餘未提供的裝置能力
@@ -67,6 +69,7 @@ void WindowsServices::read_gdi_device_caps(std::uint64_t dc,unsigned first,std::
 }
 std::span<const WindowsServiceDescriptor> gdi_misc_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
+        {"internal-atl-metric","AtlHiMetricToPixel",2},{"internal-atl-metric","AtlPixelToHiMetric",2},
         {"gdi32.dll","GetDeviceCaps",2,0,0,2},{"win32u.dll","NtGdiGetDeviceCaps",2,0,0,2},
         {"win32u.dll","NtGdiGetDeviceCapsAll",2},{"win32u.dll","NtGdiGetDeviceWidth",1},
         {"win32u.dll","NtGdiGetDCPoint",3,0,0,2},{"win32u.dll","NtGdiGetDCDword",3,0,0,2},
@@ -84,6 +87,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi_misc(GuestState& state,
     const auto known_dc=[&](std::uint64_t dc){
         return dc && (gui_.contexts.contains(dc) || gui_.dc_objects.contains(dc) || (dc>=0x10000000 && gui_.windows.contains(dc-0x10000000)));
     };
+    if(service.family=="internal-atl-metric"){
+        const auto source=arg(0), dest=arg(1);
+        if(!source || !dest){
+            throw_atl_exception(state,memory,service,0x80004003U);
+            return std::nullopt;
+        }
+        const bool to_pixels=name=="AtlHiMetricToPixel";
+        for(unsigned axis=0;axis<2;++axis){
+            const auto value=static_cast<std::int32_t>(memory.load(GuestAddress{source+4*axis},32));
+            const auto dpi=axis?windows_display_dpi_y:windows_display_dpi_x;
+            memory.store(GuestAddress{dest+4*axis},32,windows_himetric_scale(value,dpi,to_pixels));
+        }
+        return finish(0);
+    }
     if(name=="GetDeviceCaps" || name=="NtGdiGetDeviceCaps" || name=="NtGdiGetDeviceCapsAll"){
         const auto dc=arg(0);
         if(!known_dc(dc))return fail(6);

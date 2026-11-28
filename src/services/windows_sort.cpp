@@ -24,7 +24,7 @@ void WindowsServices::initialize_guest_crt_algorithms(GuestMemory& memory, Guest
         return !value || std::string_view(value)!="0";
     }();
     // 既有最後一頁是 +0x96000 的 locale 鎖；新模組佔用其後獨立的頁面。
-    constexpr std::uint64_t offset=0x98000;
+    constexpr auto offset=windows_address_layout::crt_algorithms_offset;
     static_assert(offset+detail::guest_crt_image_size<=windows_address_layout::gateway_capacity);
     RuntimeImage image;
     image.base=callback_return_.value+offset;image.size=detail::guest_crt_image_size;

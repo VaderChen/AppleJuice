@@ -19,6 +19,13 @@ constexpr std::uint32_t status_invalid_parameter=0xc000000dU,status_buffer_too_s
     status_no_memory=0xc0000017U,status_not_found=0xc0000225U,status_access_violation=0xc0000005U;
 constexpr std::uint64_t ticks_per_second=10000000ULL,ticks_per_day=86400ULL*ticks_per_second;
 constexpr std::uint64_t seconds_1601_to_1970=11644473600ULL,seconds_1601_to_1980=11960006400ULL;
+std::uint32_t alpc_header_size(std::uint32_t flags,bool win32){
+    unsigned bytes=8;
+#define ALPC_FIELD(mask,w32,w64) if(flags & mask) bytes+=win32?w32:w64;
+#include "alpc_attribute_layout.inc"
+#undef ALPC_FIELD
+    return bytes;
+}
 bool leap(std::uint64_t year){return (year%4==0 && year%100!=0) || year%400==0;}
 unsigned month_days(std::uint64_t year,unsigned month){
     constexpr unsigned days[]{31,28,31,30,31,30,31,31,30,31,30,31};return month==2 && leap(year)?29U:days[month-1];
@@ -46,6 +53,10 @@ std::uint32_t uniform_next(std::uint32_t& seed){
 }
 std::span<const WindowsServiceDescriptor> ntdll_pure_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
+        {"ntdll.dll","AlpcGetHeaderSize",1,0,0,1},{"ntdll.dll","AlpcGetMessageAttribute",2,0,0,2},
+        {"ntdll.dll","AlpcInitializeMessageAttribute",4,0,0,1},
+        {"ntoskrnl.exe","AlpcGetHeaderSize",1,0,0,1},{"ntoskrnl.exe","AlpcGetMessageAttribute",2,0,0,2},
+        {"ntoskrnl.exe","AlpcInitializeMessageAttribute",4,0,0,1},
         // 記憶體
         {"ntdll.dll","RtlCompareMemory",3},{"ntdll.dll","RtlCompareMemoryUlong",3,0,0,0x4},{"ntdll.dll","RtlFillMemory",3,0,0,0x4},
         {"ntdll.dll","RtlFillMemoryUlong",3,0,0,0x4},{"ntdll.dll","RtlZeroMemory",2},
@@ -53,7 +64,7 @@ std::span<const WindowsServiceDescriptor> ntdll_pure_service_descriptors(){
         {"ntdll.dll","RtlRunEncodeUnicodeString",2},{"ntdll.dll","RtlRunDecodeUnicodeString",2},
         {"ntdll.dll","RtlCopyUnicodeString",2},{"ntdll.dll","RtlCopyString",2},{"ntdll.dll","RtlAppendUnicodeStringToString",2},
         {"ntdll.dll","RtlAppendUnicodeToString",2},{"ntdll.dll","RtlAppendStringToString",2},{"ntdll.dll","RtlAppendAsciizToString",2},
-        {"ntdll.dll","RtlDuplicateUnicodeString",3,0,0,0x1},{"ntdll.dll","RtlUpcaseUnicodeString",3},{"ntdll.dll","RtlDowncaseUnicodeString",3},
+        {"ntdll.dll","RtlDuplicateUnicodeString",3,0,0,0x1},{"ndis.sys","NdisUpcaseUnicodeString",2},{"ntdll.dll","RtlUpcaseUnicodeString",3},{"ntdll.dll","RtlDowncaseUnicodeString",3},
         {"ntdll.dll","RtlUpcaseUnicodeChar",1,0,0,0x1},{"ntdll.dll","RtlDowncaseUnicodeChar",1,0,0,0x1},{"ntdll.dll","RtlUpperChar",1,0,0,0x1},
         {"ntdll.dll","RtlUpperString",2},{"ntdll.dll","RtlCompareString",3},{"ntdll.dll","RtlEqualString",3},{"ntdll.dll","RtlPrefixString",3},
         {"ntdll.dll","RtlPrefixUnicodeString",3},{"ntdll.dll","RtlCompareUnicodeStrings",5},{"ntdll.dll","RtlHashUnicodeString",4,0,0,0x4},
@@ -81,6 +92,8 @@ std::span<const WindowsServiceDescriptor> ntdll_pure_service_descriptors(){
         // GUID
         {"ntdll.dll","RtlGUIDFromString",2},{"ntdll.dll","RtlStringFromGUID",2},
         // 位元圖
+        {"ntoskrnl.exe","RtlSetBit",2,0,0,0x2},{"ntoskrnl.exe","RtlClearBit",2,0,0,0x2},
+        {"ntoskrnl.exe","RtlTestBit",2,0,0,0x2},{"ntoskrnl.exe","RtlFindFirstRunClear",2},
         {"ntdll.dll","RtlInitializeBitMap",3,0,0,0x4},{"ntdll.dll","RtlSetBits",3,0,0,0x6},{"ntdll.dll","RtlClearBits",3,0,0,0x6},
         {"ntdll.dll","RtlSetAllBits",1},{"ntdll.dll","RtlClearAllBits",1},{"ntdll.dll","RtlAreBitsSet",3,0,0,0x6},{"ntdll.dll","RtlAreBitsClear",3,0,0,0x6},
         {"ntdll.dll","RtlFindSetBits",3,0,0,0x6},{"ntdll.dll","RtlFindClearBits",3,0,0,0x6},{"ntdll.dll","RtlFindSetBitsAndClear",3,0,0,0x6},
@@ -111,10 +124,41 @@ std::span<const WindowsServiceDescriptor> ntdll_pure_service_descriptors(){
         {"ntdll.dll","RtlSetLastWin32ErrorAndNtStatusFromNtStatus",1,0,0,0x1},
     };return table;
 }
+namespace {
+std::uint64_t unsigned_quotient(std::uint64_t a,std::uint64_t b,std::uint64_t* remainder){
+    *remainder=a%b;
+    return a/b;
+}
+#define WIN32_UNSIGNED_DIVIDE unsigned_quotient
+#include "win32_integer_helpers.h"
+#undef WIN32_UNSIGNED_DIVIDE
+}
 std::optional<std::uint32_t> WindowsServices::invoke_ntdll_pure(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;
     const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
     const auto done=[&](std::uint64_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
+    if(name=="AlpcGetHeaderSize")return done(alpc_header_size(static_cast<std::uint32_t>(arg(0)),x86_));
+    if(name=="AlpcInitializeMessageAttribute"){
+        const auto flags=static_cast<std::uint32_t>(arg(0));
+        const auto buffer=arg(1),capacity=arg(2);
+        const unsigned size=alpc_header_size(flags,x86_);
+        memory.store(GuestAddress{arg(3)},bits,size);
+        if(capacity<size)return done(status_buffer_too_small);
+        if(buffer){
+            memory.store(GuestAddress{buffer},32,flags);
+            memory.store(GuestAddress{buffer+4},32,0);
+        }
+        return done(0);
+    }
+    if(name=="AlpcGetMessageAttribute"){
+        const auto flag=static_cast<std::uint32_t>(arg(1));
+        if(!(flag & 0xfe000000U) || !std::has_single_bit(flag))return done(0);
+        const auto buffer=arg(0);
+        const auto allocated=static_cast<std::uint32_t>(memory.load(GuestAddress{buffer},32));
+        if(!(allocated & flag))return done(0);
+        const auto preceding=allocated & ~(flag | (flag-1));
+        return done(buffer+alpc_header_size(preceding,x86_));
+    }
     if(service.family=="internal-rtl-byteswap"){
         if(name=="RtlUshortByteSwap")return done(__builtin_bswap16(static_cast<std::uint16_t>(state.reg(Gpr::Rcx))));
         if(name=="RtlUlongByteSwap")return done(__builtin_bswap32(static_cast<std::uint32_t>(state.reg(Gpr::Rcx))));
@@ -125,6 +169,27 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_pure(GuestState& stat
     if(service.family=="internal-rtl-integer"){
         using namespace rtl_integer;
         const auto wide_result=[&](std::uint64_t value){arg.return_to(state,value,true);return std::optional<std::uint32_t>{};};
+        if(name.starts_with('_')){
+            if(!service.arguments){
+                const auto value=(state.reg(Gpr::Rdx)<<32)|static_cast<std::uint32_t>(state.reg(Gpr::Rax));
+                const auto count=static_cast<std::uint8_t>(state.reg(Gpr::Rcx));
+                if(name=="_allshl")return wide_result(win32_allshl(value,count));
+                if(name=="_allshr")return wide_result(win32_allshr(value,count));
+                return wide_result(win32_aullshr(value,count));
+            }
+            const auto dividend=arg(0),divisor=arg(1);
+            if(!divisor){
+                begin_exception(state,memory,0xc0000094U,0,{});
+                return {};
+            }
+            std::uint64_t remainder;
+            const auto quotient=win32_divide_pair(dividend,divisor,name.starts_with("_all"),&remainder);
+            if(name.ends_with("dvrm")){
+                state.reg(Gpr::Rbx)=remainder>>32;
+                state.reg(Gpr::Rcx)=static_cast<std::uint32_t>(remainder);
+            }
+            return wide_result(name.ends_with("rem")?remainder:quotient);
+        }
         const auto a=arg(0);
         if(name=="RtlConvertLongToLargeInteger")return wide_result(RtlConvertLongToLargeInteger(static_cast<std::int32_t>(a)));
         if(name=="RtlConvertUlongToLargeInteger")return wide_result(RtlConvertUlongToLargeInteger(static_cast<std::uint32_t>(a)));
@@ -266,10 +331,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_pure(GuestState& stat
             std::vector<std::uint8_t> data(source.length);if(source.length)memory.read(GuestAddress{source.buffer},data);
             return done(store_counted(arg(2),std::move(data),flags&1U?2U:0U,true));
         }
-        if(name=="RtlUpcaseUnicodeString" || name=="RtlDowncaseUnicodeString"){
-            const bool to_upper=name=="RtlUpcaseUnicodeString";auto text=wide_text(header(arg(1)));
+        if(name=="RtlUpcaseUnicodeString" || name=="RtlDowncaseUnicodeString" || name=="NdisUpcaseUnicodeString"){
+            const bool to_upper=name!="RtlDowncaseUnicodeString";auto text=wide_text(header(arg(1)));
             for(auto& c:text)c=unicode_case_unit(c,to_upper);
-            return done(store_counted(arg(0),bytes_of(text),0,(arg(2)&0xffU)!=0));
+            return done(store_counted(arg(0),bytes_of(text),0,name!="NdisUpcaseUnicodeString" && (arg(2)&0xffU)!=0));
         }
         if(name=="RtlUpcaseUnicodeChar" || name=="RtlDowncaseUnicodeChar")return done(unicode_case_unit(static_cast<char16_t>(arg(0)),name=="RtlUpcaseUnicodeChar"));
         if(name=="RtlUpperChar")return done(static_cast<std::uint8_t>(ascii_upper(static_cast<char>(byte(0)))));
@@ -474,6 +539,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_pure(GuestState& stat
             return done(store_counted(arg(1),bytes_of(std::u16string(text.begin(),text.end())),2,true));
         }
         if(name=="RtlInitializeBitMap"){memory.store(GuestAddress{arg(0)},32,u32(2));memory.store(GuestAddress{arg(0)+unit},bits,arg(1));return done(0);}
+        if(name=="RtlSetBit" || name=="RtlClearBit" || name=="RtlTestBit"){
+            const auto map=bitmap(arg(0));
+            const auto index=u32(1);
+            if(index>=map.size)return done(0);
+            if(name=="RtlTestBit")return done(test_bit(map,index));
+            put_bits(map,index,1,name=="RtlSetBit");
+            return done(0);
+        }
         if(name=="RtlSetBits" || name=="RtlClearBits"){
             const auto map=bitmap(arg(0));if(static_cast<std::uint64_t>(u32(1))+u32(2)>map.size)return done(0);
             put_bits(map,u32(1),u32(2),name=="RtlSetBits");return done(0);
@@ -506,11 +579,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_pure(GuestState& stat
             for(const auto& run:list)if(run.length>best.length)best=run;
             memory.store(GuestAddress{arg(1)},32,best.start);return done(best.length);
         }
-        if(name=="RtlFindNextForwardRunSet" || name=="RtlFindNextForwardRunClear"){
-            const auto map=bitmap(arg(0));const bool value=name.ends_with("Set");auto i=u32(1);
+        if(name=="RtlFindNextForwardRunSet" || name=="RtlFindNextForwardRunClear" || name=="RtlFindFirstRunClear"){
+            const auto map=bitmap(arg(0));const bool value=name.ends_with("Set");const bool first=name=="RtlFindFirstRunClear";
+            auto i=first?0U:u32(1);
             while(i<map.size && static_cast<bool>(test_bit(map,i))!=value)++i;
             const auto start=i;while(i<map.size && static_cast<bool>(test_bit(map,i))==value)++i;
-            memory.store(GuestAddress{arg(2)},32,start<map.size?start:0);return done(start<map.size?i-start:0);
+            memory.store(GuestAddress{arg(first?1:2)},32,start<map.size?start:0);return done(start<map.size?i-start:0);
         }
         if(name=="RtlFindLastBackwardRunSet" || name=="RtlFindLastBackwardRunClear"){
             const auto map=bitmap(arg(0));const bool value=name.ends_with("Set");

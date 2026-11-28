@@ -13,6 +13,8 @@ struct MprState {
     std::shared_ptr<network_resources::Backend> backend;
     std::map<std::uint64_t,Enumeration> enumerations;
     std::map<std::string,std::map<std::u16string,network_resources::Credentials>> credentials;
+    network_resources::Credentials credentials_for(const std::string& scope,std::u16string_view server,
+        std::span<const std::uint8_t> effective_sid,std::span<const std::uint8_t> primary_sid) const;
     std::uint64_t next_enumeration{0x620000};
 };
 }

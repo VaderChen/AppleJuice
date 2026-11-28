@@ -1,3 +1,4 @@
+#include "named_object_file_name.hpp"
 #include "x64arm/windows_services.hpp"
 #include "windows_object_identity.hpp"
 #include "x64arm/security_descriptor.hpp"

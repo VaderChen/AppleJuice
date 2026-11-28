@@ -72,6 +72,8 @@ std::span<const WindowsServiceDescriptor> volume_service_descriptors() {
         {"kernel32.dll", "FindNextChangeNotification", 1}, {"kernel32.dll", "FindCloseChangeNotification", 1}
         ,{"crt","_tempnam",2},{"crt","_wtempnam",2},{"crt","tmpnam",1},{"crt","_wtmpnam",1}
         ,{"crt","tmpnam_s",2},{"crt","_wtmpnam_s",2}
+        ,{"msvcrt.dll","tmpnam",1,0,0,0,true},{"msvcrt.dll","_wtmpnam",1,0,0,0,true}
+        ,{"msvcrt.dll","tmpnam_s",2,0,0,0,true},{"msvcrt.dll","_wtmpnam_s",2,0,0,0,true}
     };
     return table;
 }
@@ -129,7 +131,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_volume(GuestState& state, G
         }
         return temp_absolute(full_windows_environment_path(std::move(path),runtime_.current_directory,runtime_.environment));
     };
-    if(service.family=="crt"){
+    const bool legacy_tmpnam=service.family=="msvcrt.dll";
+    if(service.family=="crt" || legacy_tmpnam){
         const bool allocated=symbol=="_tempnam" || symbol=="_wtempnam",secure=symbol.ends_with("_s");
         const auto finish=[&](std::uint64_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
         const auto error=[&](unsigned value){memory.store(GuestAddress{runtime_.errno_cell},32,value);return finish(secure?value:0);};
@@ -160,7 +163,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_volume(GuestState& state, G
                 prefix=arg(1)?utf8_to_utf16(text(1)):std::u16string{};
                 if(prefix.find_first_of(u"\\/:*?\"<>|")!=prefix.npos)return error(22);
                 directory=temp_absolute(full_windows_environment_path(std::move(directory),runtime_.current_directory,runtime_.environment));
-            }else directory=temporary_directory();
+            }else directory=legacy_tmpnam?u"\\":temporary_directory();
             auto& sequence=allocated?runtime_.crt_tempnam_sequence:runtime_.crt_tmpnam_sequence;
             const std::uint64_t maximum=allocated?UINT64_MAX:secure?INT32_MAX:32767U;
             const auto base32=[](std::uint64_t value){
@@ -173,18 +176,28 @@ std::optional<std::uint32_t> WindowsServices::invoke_volume(GuestState& state, G
                 const auto ordinal=sequence++;
                 auto name=directory;
                 if(allocated)name+=prefix+utf8_to_utf16(std::to_string(ordinal+1));
-                else name+=u"x64arm"+base32(runtime_.pointer_cookie&UINT32_MAX)+u"."+base32(ordinal);
+                else if(legacy_tmpnam){
+                    // 舊式 _P_tmpdir 為目前磁碟根目錄；名稱、可選的 base32 副檔名與 NUL 必須放得進 14 格。
+                    auto stem=base32(runtime_.pointer_cookie&0xfffff);
+                    const auto extension=ordinal?u"."+base32(ordinal):std::u16string{};
+                    stem.resize(std::min(stem.size(),11-extension.size()));
+                    name+=u"s"+stem+extension;
+                }else{
+                    name+=u"x64arm"+base32(runtime_.pointer_cookie&UINT32_MAX);
+                    if(ordinal)name+=u"."+base32(ordinal);
+                }
                 const auto info=filesystem_.information(utf16_to_utf8(name));
                 if(!info.error)continue;
                 if(info.error!=2 && info.error!=3)return error(info.error==5?13:22);
                 const auto bytes=encoded(name);const auto count=bytes.size()/(wide?2U:1U);
-                if(!allocated && (count>260 || (secure && arg(1)<count)))return error(34);
+                if(!allocated && (count>(legacy_tmpnam?14U:260U) || (secure && arg(1)<count)))return error(34);
                 std::uint64_t destination=arg(0);
                 if(allocated){destination=allocate_heap(memory,bytes.size());if(!destination)return error(12);}
                 else if(!destination){
                     auto& buffer=runtime_.crt_tmpnam_buffers[wide?1:0];
-                    if(!buffer)buffer=runtime_allocate(memory,{},260*(wide?2U:1U));
-                    destination=buffer;
+                    const unsigned width=wide?2U:1U;
+                    if(!buffer)buffer=runtime_allocate(memory,{},(260+14)*width);
+                    destination=buffer+(legacy_tmpnam?260*width:0);
                 }
                 try{memory.write(GuestAddress{destination},bytes);}
                 catch(...){if(allocated)(void)free_heap(memory,destination,state);throw;}

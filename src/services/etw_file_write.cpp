@@ -8,15 +8,19 @@ Bytes serialize_record(const Record& record){
         if(record.extra_header.size()!=extra_size(record.version))throw Error(Failure::InvalidParameter,"ETL System 額外 header 大小不符");
         header_size+=record.extra_header.size();
     }else if(!record.extra_header.empty())throw Error(Failure::InvalidParameter,"ETL 非 System 事件不可帶額外 header");
-    if(record.kind!=Kind::Modern && !record.extensions.empty())throw Error(Failure::InvalidParameter,"ETL 此事件不支援延伸項目");
+    if(record.kind==Kind::Instance){
+        if(record.extensions.size()!=1 || record.extensions.front().type!=instance_info_type ||
+           record.extensions.front().data.size()!=instance_info_size)
+            throw Error(Failure::InvalidParameter,"ETL 事件執行個體欄位不完整");
+    }else if(record.kind!=Kind::Modern && !record.extensions.empty())throw Error(Failure::InvalidParameter,"ETL 此事件不支援延伸項目");
     if(record.extensions.size()>256)throw Error(Failure::TooLarge,"ETL 延伸項目過多");
-    for(const auto& item:record.extensions){
+    if(record.kind==Kind::Modern)for(const auto& item:record.extensions){
         if(item.data.size()>65520)throw Error(Failure::TooLarge,"ETL 延伸項目過大");header_size+=align8(8+item.data.size());
     }
     if(header_size>UINT16_MAX || record.data.size()>UINT16_MAX-header_size)throw Error(Failure::TooLarge,"ETL 事件超過 16-bit 大小上限");
     const auto size=header_size+record.data.size();Bytes bytes(align8(size));
     const auto type=[&]()->unsigned {
-        switch(record.kind){case Kind::Modern:return record.x86?0x12U:0x13U;case Kind::Classic:return record.x86?0x0aU:0x14U;
+        switch(record.kind){case Kind::Modern:return record.x86?0x12U:0x13U;case Kind::Classic:return record.x86?0x0aU:0x14U;case Kind::Instance:return record.x86?0x0bU:0x15U;
             case Kind::System:return record.x86?1U:2U;case Kind::Compact:return record.x86?3U:4U;case Kind::PerfInfo:return record.x86?0x10U:0x11U;}
         throw Error(Failure::InvalidParameter,"ETL 事件種類無效");
     }();
@@ -28,7 +32,9 @@ Bytes serialize_record(const Record& record){
         if(record.kind==Kind::System)put(bytes,24,8,record.processor_time);copy(bytes,base,record.extra_header);
     }else {
         copy(bytes,24,record.provider);
-        if(record.kind==Kind::Classic){put(bytes,4,1,record.descriptor.opcode);put(bytes,5,1,record.descriptor.level);put(bytes,6,2,record.version);put(bytes,40,8,record.processor_time);}
+        if(is_classic(record.kind)){put(bytes,4,1,record.descriptor.opcode);put(bytes,5,1,record.descriptor.level);put(bytes,6,2,record.version);put(bytes,40,8,record.processor_time);
+            if(record.kind==Kind::Instance)copy(bytes,48,record.extensions.front().data);
+        }
         else {
             put(bytes,4,2,(record.flags&~1U)|(record.extensions.empty()?0U:1U));put(bytes,6,2,record.property);
             const auto& descriptor=record.descriptor;put(bytes,40,2,descriptor.id);put(bytes,42,1,descriptor.version);put(bytes,43,1,descriptor.channel);

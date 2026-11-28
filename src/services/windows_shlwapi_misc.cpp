@@ -120,12 +120,15 @@ std::span<const WindowsServiceDescriptor> shlwapi_misc_service_descriptors(){
         {"shlwapi.dll","SHAllocShared",3,0,0,0x6},{"shlwapi.dll","SHLockShared",2,0,0,0x2},{"shlwapi.dll","SHUnlockShared",1},{"shlwapi.dll","SHFreeShared",2,0,0,0x2},
         {"shlwapi.dll","WhichPlatform",0},{"shlwapi.dll","SHIsLowMemoryMachine",1,0,0,0x1},{"shlwapi.dll","IsInternetESCEnabled",0},
         {"shlwapi.dll","#166",1},{"shlwapi.dll","IStream_Read",3,0,0,0x4},{"shlwapi.dll","IStream_Write",3,0,0,0x4},{"shlwapi.dll","IStream_Reset",1},{"shlwapi.dll","IStream_Size",2},
+        {"shlwapi.dll","IStream_Copy",3,0,0,4},
+        {"shlwapi.dll","IStream_ReadStr",2},{"shlwapi.dll","IStream_WriteStr",2},
         {"shlwapi.dll","#267",4},{"shlwapi.dll","#268",2},
         {"internal-mapi-table","HrAddColumns",4},{"internal-mapi-table","HrAddColumnsEx",5},
         {"internal-mapi-table","HrQueryAllRows",6,0,0,16},
         {"internal-mapi-one","HrGetOneProp",3,0,0,2},{"internal-mapi-one","HrSetOneProp",2},{"internal-mapi-one","FPropExists",2,0,0,2},
         {"internal-mapi-reference","UlAddRef",1},{"internal-mapi-reference","UlRelease",1},
         {"shlwapi.dll","IUnknown_AtomicRelease",1},{"shlwapi.dll","IUnknown_Set",2},{"shlwapi.dll","IUnknown_GetSite",3},{"shlwapi.dll","IUnknown_SetSite",2},{"shlwapi.dll","IUnknown_GetWindow",2},
+        {"internal-atl-connection","AtlAdvise",4},{"internal-atl-connection","AtlUnadvise",3,0,0,0x4},
         {"shlwapi.dll","ConnectToConnectionPoint",6,0,0,0x4},
         {"shlwapi.dll","SHSetThreadRef",1},{"shlwapi.dll","SHGetThreadRef",1},{"shlwapi.dll","SHReleaseThreadRef",0},{"shlwapi.dll","SHCreateThreadRef",2},
         {"shell32.dll","SHSetInstanceExplorer",1},{"shell32.dll","SHGetInstanceExplorer",1},{"shlwapi.dll","_SHGetInstanceExplorer",1},
@@ -941,28 +944,41 @@ std::optional<std::uint32_t> WindowsServices::invoke_shlwapi_misc(GuestState& st
             }
             co_return finish(hr);
         }
-        if(symbol=="ConnectToConnectionPoint"){
-            const auto sink=call(0), iid=call(1), source=call(3), cookie=call(4), output=call(5);
-            const bool connect=static_cast<std::uint32_t>(call(2))!=0;
-            if(!source || (connect && !sink))co_return finish(0x80004005U);
+        if(symbol=="ConnectToConnectionPoint" || service.family=="internal-atl-connection"){
+            const bool atl=service.family=="internal-atl-connection";
+            const bool connect=atl?symbol=="AtlAdvise":status(call(2))!=0;
+            const auto source=call(atl?0:3), iid=call(atl && connect?2:1);
+            const auto sink=connect?call(atl?1:0):0;
+            const auto cookie=atl?call(connect?3:2):call(4), output=atl?0:call(5);
+            if(!source || (!atl && connect && !sink))co_return finish(atl?0x80070057U:0x80004005U);
             if(output)m.store(GuestAddress{output},bits,0);
             const auto requested=temporary.allocate(16+2*size);
             if(!requested)co_return finish(0x8007000eU);
             m.write(GuestAddress{requested},iid_point_container);
             const auto container_slot=requested+16, point_slot=container_slot+size;
+            m.store(GuestAddress{container_slot},bits,0);
+            m.store(GuestAddress{point_slot},bits,0);
             auto hr=status(co_await service_callback::call(method(source,0),{source,requested,container_slot}));
-            if(failed(hr))co_return finish(hr);
-            const auto container=m.load(GuestAddress{container_slot},bits);
-            hr=status(co_await service_callback::call(method(container,4),{container,iid,point_slot}));
+            auto container=m.load(GuestAddress{container_slot},bits);
+            std::uint64_t point=0;
             if(!failed(hr)){
-                const auto point=m.load(GuestAddress{point_slot},bits);
-                if(connect)hr=status(co_await service_callback::call(method(point,5),{point,sink,cookie}));
-                else hr=status(co_await service_callback::call(method(point,6),{point,m.load(GuestAddress{cookie},32)}));
-                if(failed(hr))m.store(GuestAddress{cookie},32,0);
-                if(output && !failed(hr))m.store(GuestAddress{output},bits,point);
-                else (void)co_await service_callback::call(method(point,2),{point});
-            }
-            (void)co_await service_callback::call(method(container,2),{container});
+                hr=status(co_await service_callback::call(method(container,4),{container,iid,point_slot}));
+                point=m.load(GuestAddress{point_slot},bits);
+                if(!failed(hr)){
+                    if(connect)hr=status(co_await service_callback::call(method(point,5),{point,sink,cookie}));
+                    else {
+                        const auto value=atl?status(cookie):m.load(GuestAddress{cookie},32);
+                        hr=status(co_await service_callback::call(method(point,6),{point,value}));
+                    }
+                    if(!atl && failed(hr))m.store(GuestAddress{cookie},32,0);
+                    if(output && !failed(hr)){
+                        m.store(GuestAddress{output},bits,point);
+                        point=0;
+                    }
+                }else if(!atl)point=0;
+            }else if(!atl)container=0;
+            if(point)(void)co_await service_callback::call(method(point,2),{point});
+            if(container)(void)co_await service_callback::call(method(container,2),{container});
             co_return finish(hr);
         }
         if(symbol=="SHIsSameObject"){
@@ -1249,6 +1265,73 @@ std::optional<std::uint32_t> WindowsServices::invoke_shlwapi_misc(GuestState& st
                 if(m.load(GuestAddress{item+4},32)!=UINT32_MAX &&
                    !(co_await service_callback::call(entry("shlwapi.dll","#20"),{list,item})))co_return finish(0x8007000eU);
             }
+        }
+        if(symbol=="IStream_Copy"){
+            const auto source=call(0), destination=call(1);
+            const auto count=static_cast<std::uint32_t>(call(2));
+            if(!source || !destination)co_return finish(0x80070057U);
+            // CopyTo 的第三個參數是依值傳遞的 ULARGE_INTEGER。
+            m.store(GuestAddress{slot},64,0);
+            m.store(GuestAddress{slot+8},64,0);
+            auto hr=status(x86_
+                ? co_await service_callback::call(method(source,7),{source,destination,count,0,slot,slot+8})
+                : co_await service_callback::call(method(source,7),{source,destination,count,slot,slot+8}));
+            if(hr!=0x80004001U){
+                if(failed(hr))co_return finish(hr);
+                co_return finish(m.load(GuestAddress{slot},64)==count && m.load(GuestAddress{slot+8},64)==count?0:0x80004005U);
+            }
+            if(m.load(GuestAddress{slot},64) || m.load(GuestAddress{slot+8},64))co_return finish(hr);
+            // 有些串流只實作循序讀寫。每塊均以實際計數驗證，避免短寫被當作複製成功。
+            constexpr std::uint32_t chunk=16384;
+            auto remaining=count;
+            const auto buffer=remaining?temporary.allocate(std::min(remaining,chunk)):0;
+            if(remaining && !buffer)co_return finish(0x8007000eU);
+            while(remaining){
+                const auto request=std::min(remaining,chunk);
+                m.store(GuestAddress{slot},32,0);
+                hr=status(co_await service_callback::call(method(source,3),{source,buffer,request,slot}));
+                if(failed(hr))co_return finish(hr);
+                const auto got=m.load(GuestAddress{slot},32);
+                if(!got || got>request)co_return finish(0x80004005U);
+                hr=status(co_await service_callback::call(entry("shlwapi.dll","IStream_Write"),{destination,buffer,got}));
+                if(failed(hr))co_return finish(hr);
+                remaining-=static_cast<std::uint32_t>(got);
+            }
+            co_return finish(0);
+        }
+        if(symbol=="IStream_ReadStr" || symbol=="IStream_WriteStr"){
+            const auto stream=call(0), argument=call(1);
+            const bool reading=symbol=="IStream_ReadStr";
+            if(reading && argument)m.store(GuestAddress{argument},bits,0);
+            if(!stream || (reading && !argument))co_return finish(0x80070057U);
+            const auto io=entry("shlwapi.dll",reading?"IStream_Read":"IStream_Write");
+            // 短字串以 16 位元 UTF-16 碼元數開頭，串流內不存結尾 NUL。
+            std::uint32_t length=0;
+            if(!reading && argument){
+                while(m.load(GuestAddress{argument+2ULL*length},16)){
+                    if(length==UINT16_MAX)co_return finish(0x80070216U);
+                    ++length;
+                }
+            }
+            m.store(GuestAddress{slot},16,length);
+            auto hr=status(co_await service_callback::call(io,{stream,slot,2}));
+            if(failed(hr))co_return finish(hr);
+            if(reading)length=static_cast<std::uint32_t>(m.load(GuestAddress{slot},16));
+            const auto bytes=2U*length;
+            if(!reading){
+                if(bytes)hr=status(co_await service_callback::call(io,{stream,argument,bytes}));
+                co_return finish(failed(hr)?hr:0);
+            }
+            const auto text=handle_of(co_await service_callback::call_value(entry("ole32.dll","CoTaskMemAlloc"),{bytes+2}));
+            if(!text)co_return finish(0x8007000eU);
+            if(bytes)hr=status(co_await service_callback::call(io,{stream,text,bytes}));
+            if(failed(hr)){
+                (void)co_await service_callback::call(entry("ole32.dll","CoTaskMemFree"),{text});
+            }else{
+                m.store(GuestAddress{text+bytes},16,0);
+                m.store(GuestAddress{argument},bits,text);
+            }
+            co_return finish(failed(hr)?hr:0);
         }
         if(symbol=="IStream_Read" || symbol=="IStream_Write"){
             // (stream, buffer, cb)：必須處理完全部位元組，否則回 E_FAIL。

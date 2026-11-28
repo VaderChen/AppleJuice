@@ -2,7 +2,7 @@
 // - 內容類型：PICTYPE_NONE、BITMAP、METAFILE、ICON、ENHMETAFILE；fOwn 為真時最後一次 Release 刪除 GDI handle。尺寸以 HIMETRIC 記錄，
 //   點陣圖與圖示依螢幕 DPI 換算，EMF 取 rclFrame，WMF 取 PICTDESC 或 placeable 標頭。OLE_HANDLE 為 32 位元。
 // - 載入（OleLoadPicture／Ex／Path／File 與 IPersistStream::Load）：資料可帶 IPersistStream 標頭（"lt\0\0"＋長度）；BMP、JPEG、GIF 以 WIC／GDI+ 共用的
-//   texture_image::decode 解碼成 32 位元 DIB section（含透明像素時預乘並以 AlphaBlend 繪製）；ICO 依期望尺寸選項目後 CreateIconFromResourceEx；
+//   texture_image::decode 解碼成 32 位元 DIB section（PNG 亦保留透明度）；ICO／CUR 與 User32 共用尺寸、色深與熱點解析；
 //   placeable WMF 以 SetMetaFileBitsEx、EMF 以 SetEnhMetaFileBits。其他格式 CTL_E_INVALIDPICTURE。
 // - Render 的來源矩形為 HIMETRIC、y 軸向上（常見呼叫為 0, hmHeight, hmWidth, -hmHeight）；點陣圖以 StretchBlt，選入 DC 時沿用該 DC。
 // - SaveAsFile／IPersistStream::Save：KeepOriginalFormat 為真且保有原始檔時寫原始資料，否則點陣圖寫 32 位元 BMP、圖示寫 ICO、WMF 寫 placeable、EMF 寫原生位元組；
@@ -12,7 +12,9 @@
 //   CreateInstance 建立未初始化圖片（OleCreatePictureIndirect(NULL)）或預設字型（MS Sans Serif 12 點、FW_NORMAL、ANSI_CHARSET，與 MFC 控制項預設 FONTDESC 相同），
 //   之後通常以 IPersistStream::Load 或屬性設定填入。LockServer 計數；DllCanUnloadNow（序數 410）在沒有存活圖片、字型、class factory 與鎖定時回 S_OK。
 //   proxy／stub 類別（PSDispatch 等）需要跨 apartment 封送，回 CLASS_E_CLASSNOTAVAILABLE。
+#include "pixel_ops.hpp"
 #include "x64arm/windows_services.hpp"
+#include "x64arm/windows_icon.hpp"
 #include "x64arm/unicode.hpp"
 #include "service_callback_task.hpp"
 #include "texture_load.hpp"
@@ -43,7 +45,7 @@ constexpr std::uint32_t s_ok=0,s_false=1,e_pointer=0x80004003U,e_nointerface=0x8
     e_fail=0x80004005U,e_unexpected=0x8000ffffU,ctl_invalid_picture=0x800a01e1U,ctl_file_not_found=0x800a0035U,
     disp_member_not_found=0x80020003U,disp_type_mismatch=0x80020005U,disp_unknown_name=0x80020006U,disp_bad_index=0x8002000bU,disp_bad_param_count=0x8002000eU;
 constexpr std::uint32_t persist_magic=0x0000746cU; // IPersistStream 標頭 "lt\0\0"，其後是 DWORD 資料長度
-enum Format:std::uint32_t {format_none,format_bmp,format_jpeg,format_gif,format_ico,format_wmf,format_emf};
+enum Format:std::uint32_t {format_none,format_bmp,format_jpeg,format_gif,format_ico,format_wmf,format_emf,format_png};
 constexpr std::size_t picture_data_limit=256U*1024U*1024U;
 std::uint32_t le32(std::span<const std::uint8_t> b,std::size_t at){std::uint32_t v=0;for(unsigned i=0;i<4;++i)v|=std::uint32_t{b[at+i]}<<(8*i);return v;}
 std::uint16_t le16(std::span<const std::uint8_t> b,std::size_t at){return static_cast<std::uint16_t>(b[at]|(b[at+1]<<8));}
@@ -63,7 +65,7 @@ std::span<const WindowsServiceDescriptor> ole_picture_service_descriptors(){
     static const auto combined=[]{
     static constexpr WindowsServiceDescriptor table[]{
         {"oleaut32.dll","OleCreatePictureIndirect",4,0,0,0x4},{"oleaut32.dll","OleLoadPicture",5,0,0,0x6},{"oleaut32.dll","OleLoadPictureEx",8,0,0,0x76},
-        {"oleaut32.dll","OleLoadPicturePath",6,0,0,0xc},{"oleaut32.dll","OleLoadPictureFile",2,0,0x1},{"oleaut32.dll","OleSavePictureFile",2},
+        {"oleaut32.dll","OleLoadPicturePath",6,0,0,0xc},{"oleaut32.dll","OleLoadPictureFile",2,0,0x1},{"oleaut32.dll","OleLoadPictureFileEx",5,0,0x1,0xe},{"oleaut32.dll","OleSavePictureFile",2},
         {"oleaut32.dll","OleIconToCursor",2},{"oleaut32.dll","DllGetClassObject",3},{"oleaut32.dll","DllCanUnloadNow",0},
         {"internal-oleaut32-factory","QueryInterface",3},{"internal-oleaut32-factory","AddRef",1},{"internal-oleaut32-factory","Release",1},
         {"internal-oleaut32-factory","CreateInstance",4},{"internal-oleaut32-factory","LockServer",2,0,0,0x2},
@@ -211,7 +213,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole_picture(GuestState& sta
             p->type=0;p->handle=0;p->palette=0;p->width=p->height=p->logical_width=p->logical_height=0;p->transparent=false;p->original.clear();p->format=format_none;
             if(!own || !handle)co_return 0;
             if(type==1)(void)co_await api("gdi32.dll","DeleteObject",{handle});else if(type==2)(void)co_await api("gdi32.dll","DeleteMetaFile",{handle});
-            else if(type==3)(void)co_await api("user32.dll","DestroyIcon",{handle});else if(type==4)(void)co_await api("gdi32.dll","DeleteEnhMetaFile",{handle});
+            else if(type==3){
+                const auto entry=gui_.icons.find(handle);
+                const bool cursor=entry!=gui_.icons.end() && !entry->second.is_icon;
+                (void)co_await api("user32.dll",cursor?"DestroyCursor":"DestroyIcon",{handle});
+            }else if(type==4)(void)co_await api("gdi32.dll","DeleteEnhMetaFile",{handle});
             co_return 0;
         };
         // 由檔案位元組建立內容；want 為 OleLoadPictureEx 的期望尺寸（0＝預設）。
@@ -226,20 +232,21 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole_picture(GuestState& sta
             if(data.size()>=2 && data[0]=='B' && data[1]=='M')format=format_bmp;
             else if(data.size()>=3 && data[0]==0xff && data[1]==0xd8 && data[2]==0xff)format=format_jpeg;
             else if(data.size()>=6 && data[0]=='G' && data[1]=='I' && data[2]=='F' && data[3]=='8')format=format_gif;
-            else if(data.size()>=6 && le16(data,0)==0 && le16(data,2)==1 && le16(data,4))format=format_ico;
+            else if(data.size()>=8 && le32(data,0)==0x474e5089 && le32(data,4)==0x0a1a0a0d)format=format_png;
+            else if(data.size()>=6 && le16(data,0)==0 && (le16(data,2)==1 || le16(data,2)==2) && le16(data,4))format=format_ico;
             else if(data.size()>=22 && le32(data,0)==0x9ac6cdd7U)format=format_wmf;
             else if(data.size()>=88 && le32(data,0)==1 && le32(data,40)==0x464d4520U)format=format_emf;
             else co_return ctl_invalid_picture;
             std::int16_t type=0;std::uint64_t handle=0;bool transparent=false;std::int32_t logical_w=0,logical_h=0,himetric_w=0,himetric_h=0;
-            if(format==format_bmp || format==format_jpeg || format==format_gif){
+            if(format==format_bmp || format==format_jpeg || format==format_gif || format==format_png){
                 texture_image::Decoded image;
                 try{image=texture_image::decode(data);if(image.desc.format!=28)texture_image::convert_format(image,28);}catch(const texture_image::Error&){co_return ctl_invalid_picture;}
                 if(image.pixels.empty())co_return ctl_invalid_picture;
                 const std::uint32_t w=image.desc.width,h=image.desc.height;auto& pixels=image.pixels.front();
                 if(!w || !h || std::uint64_t{w}*h>64U*1024U*1024U || pixels.size()<std::uint64_t{w}*h*4)co_return ctl_invalid_picture;
-                // BMP 的 32 位元 BI_RGB 第四個位元組是保留欄位，與 CreateDIBitmap 相同視為不透明；GIF 的透明色才算透明。
+                // BMP 的 BI_RGB 保留欄位視為不透明，GIF 與 PNG 讀取解碼器的透明度。
                 for(std::size_t i=0;i+3<pixels.size();i+=4){std::swap(pixels[i],pixels[i+2]);if(format==format_bmp)pixels[i+3]=255;else if(pixels[i+3]!=255)transparent=true;}
-                if(transparent)for(std::size_t i=0;i+3<pixels.size();i+=4)for(unsigned c=0;c<3;++c)pixels[i+c]=static_cast<std::uint8_t>((pixels[i+c]*pixels[i+3]+127)/255);
+                if(transparent)for(std::size_t i=0;i+3<pixels.size();i+=4)for(unsigned c=0;c<3;++c)pixels[i+c]=pixel_ops::premultiply_channel(pixels[i+c],pixels[i+3]);
                 const auto header=scratch(48);m.store(GuestAddress{header},32,40);m.store(GuestAddress{header+4},32,w);
                 m.store(GuestAddress{header+8},32,static_cast<std::uint32_t>(-static_cast<std::int32_t>(h)));m.store(GuestAddress{header+12},16,1);m.store(GuestAddress{header+14},16,32);
                 const auto bits_at=scratch(unit);
@@ -247,21 +254,23 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole_picture(GuestState& sta
                 if(!handle || !target){if(handle)(void)co_await api("gdi32.dll","DeleteObject",{handle});co_return e_outofmemory;}
                 m.write(GuestAddress{target},std::span<const std::uint8_t>(pixels.data(),std::size_t{w}*h*4));sync_raster_bitmap(m,handle);type=1;
             }else if(format==format_ico){
-                // ICONDIR：reserved、type、count；每項 16 bytes（寬、高為 0 代表 256）。有期望尺寸選最接近者，否則選系統圖示大小中色深最高者，再否則第一項。
-                const auto count=le16(data,4);if(data.size()<6+std::size_t{count}*16)co_return ctl_invalid_picture;
-                std::int64_t target_x=want_x,target_y=want_y;bool prefer_depth=false;
-                if(!target_x || !target_y){target_x=static_cast<std::int32_t>(co_await api("user32.dll","GetSystemMetrics",{11}));target_y=static_cast<std::int32_t>(co_await api("user32.dll","GetSystemMetrics",{12}));prefer_depth=true;}
-                std::size_t best=0;std::int64_t best_score=INT64_MAX;
-                for(std::size_t i=0;i<count;++i){
-                    const auto at=6+i*16;const std::int64_t w=data[at]?data[at]:256,h=data[at+1]?data[at+1]:256;const auto depth=le16(data,at+6);
-                    const auto score=(std::abs(w-target_x)+std::abs(h-target_y))*64-(prefer_depth?depth:0);
-                    if(score<best_score){best_score=score;best=i;}
+                const bool cursor=le16(data,2)==2;
+                if(want_x<0 || want_x>4096 || want_y<0 || want_y>4096)co_return e_invalidarg;
+                unsigned depth;
+                switch(lp_flags){
+                case 0:depth=32;break;
+                case 1:depth=1;break;
+                case 2:depth=4;break;
+                case 4:depth=8;break;
+                default:co_return e_invalidarg;
                 }
-                const auto at=6+best*16;const auto size=le32(data,at+8),offset=le32(data,at+12);
-                if(!size || offset>data.size() || size>data.size()-offset)co_return ctl_invalid_picture;
-                const std::int64_t w=data[at]?data[at]:256,h=data[at+1]?data[at+1]:256;
-                const auto image=bytes(std::span<const std::uint8_t>(data).subspan(offset,size));
-                handle=co_await api("user32.dll","CreateIconFromResourceEx",{image,size,1,0x00030000U,static_cast<std::uint64_t>(w),static_cast<std::uint64_t>(h),(lp_flags&1)?1U:0U});
+                const auto width=static_cast<unsigned>(want_x),height=static_cast<unsigned>(want_y);
+                const auto target_x=width?width:static_cast<unsigned>(co_await api("user32.dll","GetSystemMetrics",{cursor?13U:11U}));
+                const auto target_y=height?height:static_cast<unsigned>(co_await api("user32.dll","GetSystemMetrics",{cursor?14U:12U}));
+                try{
+                    const auto entry=choose_icon_depth(data,cursor,true,target_x,target_y,depth);
+                    handle=store_gui_icon(decode_icon_entry(data,entry,cursor,width,height,depth==1?1U:0U));
+                }catch(const std::invalid_argument&){co_return ctl_invalid_picture;}
                 if(!handle)co_return ctl_invalid_picture;type=3;
             }else if(format==format_wmf){
                 // placeable 標頭：key、hmf、left、top、right、bottom（int16）、inch、reserved、checksum；繪製時以標頭範圍為邏輯座標。
@@ -584,13 +593,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole_picture(GuestState& sta
                 const auto limit=static_cast<std::uint64_t>(std::max<std::int32_t>(0,long_arg(call(1))));
                 co_return finish(co_await load_into_new(call(0),limit,!static_cast<std::uint32_t>(call(2)),call(3),output,ex?long_arg(call(4)):0,ex?long_arg(call(5)):0,ex?static_cast<std::uint32_t>(call(6)):0));
             }
-            if(name=="OleLoadPicturePath" || name=="OleLoadPictureFile"){
-                // 路徑：(szURLorPath, punkCaller, dwReserved, clrReserved, riid, ppvRet)；檔案：(VARIANT varFileName, LPDISPATCH*)。
-                const bool file=name=="OleLoadPictureFile";const auto output=call(file?1:5);if(!output)co_return finish(e_pointer);m.store(GuestAddress{output},bits,0);
+            if(name=="OleLoadPicturePath" || name=="OleLoadPictureFile" || name=="OleLoadPictureFileEx"){
+                const bool file=name!="OleLoadPicturePath",extended=name=="OleLoadPictureFileEx";
+                const auto output=call(extended?4:file?1:5);if(!output)co_return finish(e_pointer);m.store(GuestAddress{output},bits,0);
                 std::u16string path;
                 if(file){
                     auto variant=call(0);auto vt=static_cast<std::uint32_t>(m.load(GuestAddress{variant},16));
-                    std::uint64_t text=0;if(vt==8)text=m.load(GuestAddress{variant+8},bits);else if(vt==(0x4000U|8U))text=m.load(GuestAddress{m.load(GuestAddress{variant+8},bits)},bits);else co_return finish(disp_type_mismatch);
+                    std::uint64_t text=0;
+                    if(vt==8)text=m.load(GuestAddress{variant+8},bits);
+                    else if(vt==(0x4000U|8U) && m.load(GuestAddress{variant+8},bits))text=m.load(GuestAddress{m.load(GuestAddress{variant+8},bits)},bits);
+                    else co_return finish(extended?0x80020004U:disp_type_mismatch);
                     if(text)path=read_utf16(m,GuestAddress{text},32768);
                     // 空檔名回傳空圖片（PICTYPE_NONE），與 Visual Basic 的 LoadPicture("") 相同。
                     if(path.empty()){const auto object=create();picture(object)->type=0;picture(object)->own=true;co_return finish(co_await hand_out(object,bytes(iid_picture_disp),output));}
@@ -600,7 +612,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole_picture(GuestState& sta
                 if(status){if(file && (status==0x80070002U || status==0x80070003U))status=ctl_file_not_found;co_return finish(status);}
                 const auto stream=m.load(GuestAddress{stream_at},bits);
                 const auto riid=file?bytes(iid_picture_disp):call(4);
-                const auto loaded=co_await load_into_new(stream,0,true,riid,output,0,0,0);
+                const auto loaded=co_await load_into_new(stream,0,true,riid,output,
+                    extended?long_arg(call(1)):0,extended?long_arg(call(2)):0,extended?static_cast<std::uint32_t>(call(3)):0);
                 (void)co_await com(stream,2,{});co_return finish(loaded);
             }
             if(name=="OleSavePictureFile"){
@@ -610,7 +623,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole_picture(GuestState& sta
                 const auto base=table==ole_picture_vtables_[1]?self-unit:table==ole_picture_vtables_[0]?self:table==ole_picture_vtables_[2]?self-2*unit:0;
                 std::vector<std::uint8_t> data;std::uint64_t foreign=0;
                 if(base && picture(base)){
-                    const auto* p=picture(base);const bool convert=p->format==format_jpeg || p->format==format_gif;
+                    const auto* p=picture(base);const bool convert=p->format==format_jpeg || p->format==format_gif || p->format==format_png;
                     auto [status,serialized]=co_await serialize(base,!convert);if(status)co_return finish(status);data=std::move(serialized);
                 }else{
                     const auto picture_at=scratch(unit);

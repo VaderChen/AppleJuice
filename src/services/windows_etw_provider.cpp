@@ -57,13 +57,50 @@ std::optional<std::uint32_t> WindowsServices::invoke_etw_provider(GuestState& st
             const auto binding=runtime_.traces.classic_info(arg(0));if(!binding){last_error_=6;return finish(0);}last_error_=0;
             return finish(name=="GetTraceEnableLevel"?binding->enable.level:static_cast<std::uint32_t>(binding->enable.any));
         }
-        if(name=="TraceEvent"){
-            if(!runtime_.traces.classic_info(arg(0)))return finish(6);auto record=etw::guest::classic(memory,arg(1),x86_);
+        if(name=="CreateTraceInstanceId"){
+            if(!arg(0) || !arg(1))return finish(87);
+            memory.check(GuestAddress{arg(1)},shape.unit+4,Access::Write);
+            auto& sequence=runtime_.trace_instance_sequence;
+            if(!++sequence)++sequence;
+            memory.store(GuestAddress{arg(1)},static_cast<std::uint8_t>(bits),arg(0));
+            memory.store(GuestAddress{arg(1)+shape.unit},32,sequence);
+            return finish(0);
+        }
+        if(name=="TraceEvent" || name=="TraceEventInstance"){
+            const bool instance=name=="TraceEventInstance";
+            if(instance && (!arg(0) || !arg(1) || !arg(2)))return finish(87);
+            if(!runtime_.traces.classic_info(arg(0)))return finish(6);
+            etw::guest::InstanceInfo child,parent;
+            if(instance){
+                // 產生識別碼與寫入事件可分屬不同執行緒。實際寫入時解析仍在登錄的事件類別。
+                const auto read_info=[&](std::uint64_t pointer,unsigned header_offset){
+                    const auto handle=memory.load(GuestAddress{pointer},static_cast<std::uint8_t>(bits));
+                    const auto id=static_cast<std::uint32_t>(memory.load(GuestAddress{pointer+shape.unit},32));
+                    if(!handle || !id || memory.load(GuestAddress{arg(1)+header_offset},64)!=handle)throw etw::guest::Fault{87};
+                    for(const auto& [registration,provider]:runtime_.event_providers){
+                        for(const auto& [registered,guid]:provider.trace_classes)
+                            if(registered==handle)return etw::guest::InstanceInfo{guid,id};
+                    }
+                    throw etw::guest::Fault{6};
+                };
+                if(memory.load(GuestAddress{arg(1)},16)<56)return finish(87);
+                child=read_info(arg(2),24);
+                if(arg(3))parent=read_info(arg(3),48);
+                memory.check(GuestAddress{arg(1)+8},32,Access::Write);
+            }
+            auto record=instance?etw::guest::instance(memory,arg(1),x86_,child,parent):etw::guest::classic(memory,arg(1),x86_);
             std::uint32_t clock=0;for(const auto& [id,info]:etw_sessions_){const auto session=runtime_.traces.session(id);if(!session || !session->active)continue;
                 for(const auto& [guid,binding]:session->bindings)if(binding.logger==arg(0))clock=session->options.header.clock;}
             if(!clock)return finish(6);if(!(memory.load(GuestAddress{arg(1)+44},32)&0x200U))record.timestamp=etw_timestamp(clock,state);
             record.thread=thread_identifier(threads_.current);record.process=static_cast<std::uint32_t>(process_id());record.processor=static_cast<std::uint16_t>(state.processor_id);
-            record.processor_time=threads_.items.at(threads_.current).cycles;return finish(etw::win_error(runtime_.traces.write_classic(arg(0),record)));
+            record.processor_time=threads_.items.at(threads_.current).cycles;
+            const auto status=runtime_.traces.write_classic(arg(0),record);
+            if(instance && status==etw::Status::Success){
+                memory.store(GuestAddress{arg(1)+8},32,record.thread);memory.store(GuestAddress{arg(1)+12},32,record.process);
+                memory.store(GuestAddress{arg(1)+16},64,record.timestamp);
+                memory.store(GuestAddress{arg(1)+32},32,child.id);memory.store(GuestAddress{arg(1)+36},32,parent.id);
+            }
+            return finish(etw::win_error(status));
         }
         if(name=="TraceMessage" || name=="TraceMessageVa"){
             // WPP 訊息：依旗標前置序號、GUID／元件 ID、時間戳與系統資訊，再串接 (指標, 長度) 參數直到 NULL。

@@ -1,8 +1,9 @@
+#include "nt_time_bias.h"
 #include "system_object_identity.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_cpu_time.hpp"
 #include "x64arm/system_performance.hpp"
-#include "x64arm/cpu_features.hpp"
+#include "windows_processor_features.hpp"
 #include "x64arm/unicode.hpp"
 #include "x64arm/data_protection.hpp"
 #include "x64arm/windows_guid.hpp"
@@ -81,12 +82,12 @@ std::uint32_t WindowsServices::query_system_information(GuestMemory& memory,std:
     }
     case 1:{ // SYSTEM_PROCESSOR_INFORMATION：架構、等級、修訂、最大處理器數、功能位元。
         put(0,2,9);put(2,2,6);put(4,2,0);put(6,2,processors);
-        std::uint32_t features=0;for(unsigned index=0;index<32;++index)if(virtual_processor_feature(index,narrow))features|=1U<<index;
+        std::uint32_t features=0;for(unsigned index=0;index<32;++index)if(windows_processor_feature(index,narrow))features|=1U<<index;
         put(8,4,features);return finish();
     }
     case 3:{ // SYSTEM_TIMEOFDAY_INFORMATION：開機時刻＝目前時刻－中斷時間；客體時區為 UTC。
         const auto time=runtime_.host_clock?runtime_.system_time_state_fresh():runtime_.system_time_state();
-        put(0,8,time.filetime-time.monotonic);put(8,8,time.filetime);put(16,8,0);put(24,4,0);put(28,4,0);put(32,8,0);put(40,8,0);
+        put(0,8,time.filetime-time.monotonic);put(8,8,time.filetime);put(16,8,nt_time::bias(memory));put(24,4,0);put(28,4,0);put(32,8,0);put(40,8,0);
         return finish();
     }
     case 5:{ // SYSTEM_PROCESS_INFORMATION 串列，每個程序之後接 SYSTEM_THREAD_INFORMATION，再接映像名稱。

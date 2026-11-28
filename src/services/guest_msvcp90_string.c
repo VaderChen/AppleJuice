@@ -1,5 +1,7 @@
 /* VC9 純讀取字串常式。以客體 ABI 編譯後交 resident AOT lowering，
  * 正常查詢／比較／搜尋不經宿主服務；配置、例外與其餘操作仍有完整 provider。 */
+#include "guest_crt_state.h"
+#include "msvcp_locinfo_words.h"
 typedef __SIZE_TYPE__ Size;
 #if defined(__i386__)
 #define MEMBER __attribute__((thiscall))
@@ -8,6 +10,90 @@ typedef __SIZE_TYPE__ Size;
 #endif
 #define EXPORT __declspec(dllexport)
 #define INLINE static __attribute__((always_inline)) inline
+/* 宿主慢路徑與客體函式共用同一份 .rdata；位置由 PE 重定位。 */
+#define MSVCP_WORD_READER(word,vc6) \
+    EXPORT const char guest_locinfo_text_##word[]=#word; \
+    EXPORT const char* MEMBER guest_locinfo_get_##word(const void* self){(void)self;return guest_locinfo_text_##word;}
+MSVCP_LOCINFO_WORDS(MSVCP_WORD_READER)
+#undef MSVCP_WORD_READER
+/* _Newlocname 是最後一個 _Yarn<char>；空名稱使用其內嵌終止字元。 */
+typedef struct {const char* data;char empty;} LocinfoName;
+INLINE const char* locinfo_name(const void* self,Size count){
+    const LocinfoName* yarn=(const LocinfoName*)((const char*)self+sizeof(void*))+count-1;
+    return yarn->data?yarn->data:&yarn->empty;
+}
+EXPORT const char* MEMBER guest_locinfo_name4(const void* self){return locinfo_name(self,4);}
+EXPORT const char* MEMBER guest_locinfo_name6(const void* self){return locinfo_name(self,6);}
+/* C 與成員入口均無堆疊引數；查詢只讀目前執行緒的 LC_TIME。 */
+EXPORT unsigned guest_date_order(void){
+    unsigned value;
+#if defined(__i386__)
+    __asm__ volatile("movl %%fs:%c1, %0" : "=r"(value) : "i"(GUEST_CRT_X86_DATE_ORDER_OFFSET));
+#else
+    __asm__ volatile("movl %%gs:%c1, %0" : "=r"(value) : "i"(GUEST_CRT_X64_DATE_ORDER_OFFSET));
+#endif
+    return value;
+}
+typedef struct {unsigned lcid,page;} LegacyLocaleVector;
+#if defined(__i386__)
+#define VECTOR_SEGMENT "%%fs:"
+#define VECTOR_OFFSET(name) GUEST_CRT_X86_##name##_OFFSET
+#else
+#define VECTOR_SEGMENT "%%gs:"
+#define VECTOR_OFFSET(name) GUEST_CRT_X64_##name##_OFFSET
+#endif
+#define LEGACY_VECTOR(reader,member,name) \
+    EXPORT unsigned long long reader(void){ \
+        unsigned long long value; \
+        __asm__ volatile("movq " VECTOR_SEGMENT "%c1, %0":"=x"(value):"i"(VECTOR_OFFSET(name))); \
+        return value; \
+    } \
+    EXPORT LegacyLocaleVector* MEMBER member(const void* self,LegacyLocaleVector* out){ \
+        (void)self;const unsigned long long value=reader(); \
+        out->lcid=(unsigned)value;out->page=(unsigned)(value>>32);return out; \
+    }
+LEGACY_VECTOR(guest_coll_lcid,guest_locinfo_coll_lcid,COLLVEC)
+LEGACY_VECTOR(guest_cvt_lcid,guest_locinfo_cvt_lcid,CVTVEC)
+#undef LEGACY_VECTOR
+#undef VECTOR_OFFSET
+#undef VECTOR_SEGMENT
+typedef struct {unsigned page,maximum,classic;unsigned char lead[32];} ConversionVector;
+static const ConversionVector classic_conversion={0,1,1,{0}};
+INLINE ConversionVector* read_conversion(ConversionVector* out){
+    const ConversionVector* ptr;
+#if defined(__i386__)
+    __asm__ volatile("movl %%fs:%c1, %0":"=r"(ptr):"i"(GUEST_CRT_X86_CVTVEC_PTR));
+#else
+    __asm__ volatile("movq %%gs:%c1, %0":"=r"(ptr):"i"(GUEST_CRT_X64_CVTVEC_PTR));
+#endif
+    *out=*(ptr?ptr:&classic_conversion);return out;
+}
+EXPORT ConversionVector* guest_cvt_vector(ConversionVector* out){return read_conversion(out);}
+EXPORT ConversionVector* MEMBER guest_locinfo_cvt_vector(const void* self,ConversionVector* out){(void)self;return read_conversion(out);}
+/* date_order 保留衍生 facet 的虛擬覆寫；do_date_order 直接讀建構時保存的值。 */
+typedef int (MEMBER *TimeOrder)(const void*);
+EXPORT int MEMBER guest_time_order_dispatch1(const void* self){return (*(TimeOrder* const*)self)[1](self);}
+EXPORT int MEMBER guest_time_order_dispatch3(const void* self){return (*(TimeOrder* const*)self)[3](self);}
+EXPORT int MEMBER guest_time_order_read4(const void* self){return *(const int*)((const char*)self+4*sizeof(void*));}
+EXPORT int MEMBER guest_time_order_read5(const void* self){return *(const int*)((const char*)self+5*sizeof(void*));}
+EXPORT int MEMBER guest_time_order_vc6(const void* self){(void)self;return 2;}
+/* _Timevec 的唯一欄位為 CRT 時間表指標。釋放與所有權轉移由宿主堆積服務處理。 */
+/* VC10～12 的容器擁有各自的迭代器 proxy。複製建構不繼承來源，指派保留目的端的關聯。 */
+EXPORT void* MEMBER guest_container_init(void** self){*self=0;return self;}
+EXPORT void* MEMBER guest_container_copy(void** self,const void* other){(void)other;*self=0;return self;}
+EXPORT void* MEMBER guest_container_assign(void* self,const void* other){(void)other;return self;}
+EXPORT void* MEMBER guest_container_first(void*** self){return *self?(*self)+1:0;}
+EXPORT void MEMBER guest_container_empty_orphan(void* self){(void)self;}
+EXPORT void MEMBER guest_container_empty_swap(void* self,void* other){(void)self;(void)other;}
+EXPORT void* MEMBER guest_timevec_adopt(void** self,void* pointer){*self=pointer;return self;}
+EXPORT unsigned MEMBER guest_timevec_default(void** self){*self=0;return 0;}
+EXPORT void* MEMBER guest_timevec_get(void* const* self){return *self;}
+/* 各版 _Yarn 的首欄皆為已配置字串，其後為內嵌的空字元。查詢只讀首欄。 */
+typedef struct {void* pointer; unsigned char zero;} Yarn;
+EXPORT const void* MEMBER guest_yarn_data(const Yarn* object){
+    return object->pointer ? object->pointer : &object->zero;
+}
+EXPORT unsigned char MEMBER guest_yarn_empty(const Yarn* object){return object->pointer==0;}
 #define STRINGS(C,T) \
 typedef struct {void* allocator;union {T small[16/sizeof(T)];T* ptr;} data;Size size,capacity;} C##_String; \
 typedef struct {const C##_String* owner;const T* position;} C##_Iterator; \
@@ -21,35 +107,12 @@ EXPORT Size MEMBER guest_##C##_maximum(const C##_String* s){(void)s;return (Size
 EXPORT const T* MEMBER guest_##C##_data(const C##_String* s){return C##_data(s);} \
 EXPORT C##_Iterator* MEMBER guest_##C##_begin(const C##_String* s,C##_Iterator* out){out->owner=s;out->position=C##_data(s);return out;} \
 EXPORT C##_Iterator* MEMBER guest_##C##_end(const C##_String* s,C##_Iterator* out){out->owner=s;out->position=C##_data(s)+s->size;return out;} \
-EXPORT unsigned char MEMBER guest_##C##_inside(const C##_String* s,const T* p){return (Size)p>=(Size)C##_data(s) && (Size)p-(Size)C##_data(s)<s->size*sizeof(T);} \
-EXPORT int MEMBER guest_##C##_compare_text(const C##_String* s,const T* rhs){return C##_compare(C##_data(s),s->size,rhs,C##_length(rhs));} \
-EXPORT int MEMBER guest_##C##_compare_string(const C##_String* s,const C##_String* rhs){return C##_compare(C##_data(s),s->size,C##_data(rhs),rhs->size);} \
-INLINE Size C##_find(const C##_String* s,const T* needle,Size pos,Size count,int reverse,int set,int negate){ \
-    const T* value=C##_data(s);const Size n=s->size;if(!set){if(count>n)return (Size)-1;const Size last=n-count;if(!reverse && pos>last)return (Size)-1; \
-        Size i=reverse?(pos<last?pos:last):pos;for(;;){Size k=0;while(k<count && value[i+k]==needle[k])++k;if(k==count)return i;if(reverse){if(!i)break;--i;}else{if(i==last)break;++i;}} \
-    }else if(n){if(!reverse && pos>=n)return (Size)-1;Size i=reverse?(pos<n?pos:n-1):pos;for(;;){Size k=0;while(k<count && value[i]!=needle[k])++k;if((k<count)!=negate)return i;if(reverse){if(!i)break;--i;}else if(++i==n)break;}}return (Size)-1; \
-}
+EXPORT unsigned char MEMBER guest_##C##_inside(const C##_String* s,const T* p){return (Size)p>=(Size)C##_data(s) && (Size)p-(Size)C##_data(s)<s->size*sizeof(T);}
 STRINGS(D,unsigned char)
 STRINGS(W,unsigned short)
-#define SEARCH(C,T,N,R,S,V) \
-EXPORT Size MEMBER guest_##C##_##N##_text(const C##_String* s,const T* p,Size at){return C##_find(s,p,at,C##_length(p),R,S,V);} \
-EXPORT Size MEMBER guest_##C##_##N##_span(const C##_String* s,const T* p,Size at,Size count){return C##_find(s,p,at,count,R,S,V);} \
-EXPORT Size MEMBER guest_##C##_##N##_string(const C##_String* s,const C##_String* p,Size at){return C##_find(s,C##_data(p),at,p->size,R,S,V);} \
-EXPORT Size MEMBER guest_##C##_##N##_character(const C##_String* s,T c,Size at){return C##_find(s,&c,at,1,R,S,V);}
-#define SEARCHES(C,T) \
-SEARCH(C,T,find,0,0,0) SEARCH(C,T,rfind,1,0,0) SEARCH(C,T,first_of,0,1,0) \
-SEARCH(C,T,last_of,1,1,0) SEARCH(C,T,first_not_of,0,1,1) SEARCH(C,T,last_not_of,1,1,1)
-SEARCHES(D,unsigned char)
-SEARCHES(W,unsigned short)
-#define RELATION(C,T,N,OP) \
-EXPORT unsigned char guest_##C##_##N##_string(const C##_String* a,const C##_String* b){return C##_compare(C##_data(a),a->size,C##_data(b),b->size) OP 0;} \
-EXPORT unsigned char guest_##C##_##N##_text(const C##_String* a,const T* b){return C##_compare(C##_data(a),a->size,b,C##_length(b)) OP 0;} \
-EXPORT unsigned char guest_##C##_##N##_text_lhs(const T* a,const C##_String* b){return C##_compare(a,C##_length(a),C##_data(b),b->size) OP 0;}
-#define RELATIONS(C,T) \
-RELATION(C,T,equal,==) RELATION(C,T,not_equal,!=) RELATION(C,T,less,<) \
-RELATION(C,T,greater,>) RELATION(C,T,less_equal,<=) RELATION(C,T,greater_equal,>=)
-RELATIONS(D,unsigned char)
-RELATIONS(W,unsigned short)
+EXPORT const char guest_string_position_message[]="invalid string position";
+EXPORT const char guest_string_length_message[]="string too long";
+EXPORT const char guest_ctype_range_message[]="out of range in ctype<T>";
 
 typedef struct {void* table;char* cached;unsigned char decorated[1];} TypeInfo;
 INLINE int type_compare(const TypeInfo* a,const TypeInfo* b){
@@ -63,7 +126,6 @@ EXPORT const unsigned char* MEMBER guest_type_raw_name(const TypeInfo* a){return
 
 /* VC9 的無副作用串流查詢共用此常駐映像；開檔與回呼仍由宿主 provider 承接。 */
 INLINE unsigned stream_state(const void* object){return *(const unsigned*)((const char*)object+2*sizeof(void*));}
-EXPORT Size MEMBER guest_stream_count(const void* object){return ((const Size*)object)[1];}
 EXPORT unsigned MEMBER guest_stream_state(const void* object){return stream_state(object);}
 EXPORT unsigned char MEMBER guest_stream_good(const void* object){return stream_state(object)==0;}
 EXPORT unsigned char MEMBER guest_stream_eof(const void* object){return (stream_state(object)&1)!=0;}
@@ -72,15 +134,10 @@ EXPORT unsigned char MEMBER guest_stream_bad(const void* object){return (stream_
 EXPORT unsigned MEMBER guest_stream_exceptions(const void* object){return *(const unsigned*)((const char*)object+2*sizeof(void*)+4);}
 #if defined(__i386__)
 #define VC9_IOS_SIZE 40
-#define VC9_FILE_POINTER 76
 #else
 #define VC9_IOS_SIZE 72
-#define VC9_FILE_POINTER 136
 #endif
 EXPORT void* MEMBER guest_stream_buffer(const void* object){return *(void* const*)((const char*)object+VC9_IOS_SIZE);}
-EXPORT void* MEMBER guest_ifstream_buffer(const void* object){return (char*)object+2*sizeof(void*);}
-EXPORT unsigned char MEMBER guest_filebuf_open(const void* object){return *(void* const*)((const char*)object+VC9_FILE_POINTER)!=0;}
-EXPORT unsigned char MEMBER guest_ifstream_open(const void* object){return guest_filebuf_open((const char*)object+2*sizeof(void*));}
 
 #include "msvcp_numeric_values.h"
 /* Windows 的 long double 回傳使用 double ABI；不可採用 MinGW 的 80-bit 型別。 */
@@ -106,6 +163,10 @@ MSVCP_NUMERIC_TYPES(NUMERIC)
 EXPORT Size* MEMBER guest_locale_id_construct(Size* object,Size value){*object=value;return object;}
 EXPORT void MEMBER guest_locale_id_clear(Size* object){*object=0;}
 EXPORT Size* MEMBER guest_locale_id_assign(Size* object,const Size* source){*object=*source;return object;}
+/* 無狀態基底的無參數建構與單參數成員在 Win32 使用不同堆疊清理大小。 */
+EXPORT void MEMBER guest_empty_closure(void* object){(void)object;}
+EXPORT void* MEMBER guest_string_base_assign(unsigned char* object,const unsigned char* source){*object=*source;return object;}
+EXPORT void* MEMBER guest_empty_construct(void* object){return object;}
 EXPORT void* MEMBER guest_numeric_assign(void* object,const void* source){(void)source;return object;}
 
 /* MSVC complex 的兩個分量連續排列。成員與自由函式保留各自的 Win32 ABI。 */

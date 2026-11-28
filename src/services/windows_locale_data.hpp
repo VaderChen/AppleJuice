@@ -20,7 +20,9 @@ std::optional<int> windows_nls_compare(std::u16string_view left,std::u16string_v
 std::optional<std::array<std::uint32_t,3>> windows_locale_digit_substitution(std::uint32_t locale);
 // CRT locale 物件與 Win32 NLS 共用名稱、LCID、碼頁及 lead／trail 分類。
 std::optional<CrtLocaleCategory> windows_crt_locale(std::u16string_view name);
+bool windows_crt_select_categories(CrtLocaleObject& replacement,unsigned category,std::u16string_view name);
 std::optional<CrtLocaleCategory> windows_nls_codepage(std::uint32_t codepage);
+std::span<const std::uint16_t> windows_nls_dbcs_offsets(std::uint32_t codepage);
 std::optional<CrtLocaleCategory> windows_crt_codepage(std::uint32_t codepage);
 std::uint32_t windows_crt_collation_lcid(std::uint32_t codepage);
 // 依 LCID 建立 CRT locale 類別（VC8～VC10 的 STL 以 LCID 識別 locale）；0 即 C locale。
@@ -35,10 +37,12 @@ struct CrtTimeData {
     std::uint32_t calendar{1};
     bool classic{};
 };
+unsigned windows_crt_date_order(const CrtLocaleCategory&);
 CrtTimeData windows_crt_time_data(const CrtLocaleCategory&);
 std::optional<std::u16string> windows_crt_time_calendar(const CrtTimeData&,const std::tm&,unsigned field);
 struct CrtCharacterTable {std::array<std::uint16_t,257> masks{};std::array<std::uint8_t,256> lower{},upper{};};
 const CrtCharacterTable& windows_crt_character_table(const CrtLocaleCategory&);
+std::u16string windows_crt_map_string(std::u16string text,const CrtLocaleCategory&,bool upper);
 char16_t windows_crt_map_character(char16_t,const CrtLocaleCategory&,bool upper);
 struct CrtDecodedCharacter {std::uint32_t character{};std::size_t bytes{};enum class Status{Complete,Partial,Invalid} status{Status::Invalid};};
 CrtDecodedCharacter windows_crt_decode(std::span<const std::uint8_t>,std::uint32_t page);

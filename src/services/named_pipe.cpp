@@ -312,6 +312,19 @@ PipeResult NamedPipe::connect(){
     return s.connected?PipeResult{0,s.client?0U:232U}:PipeResult{0,0,true};
 }
 std::uint32_t NamedPipe::disconnect(){auto& p=*impl_;Lock lock(p.directory);auto& s=p.header->slots[p.slot];if(!p.is_server)return 6;if(!s.connected)return 233;s.clients={};s.client=s.connected=0;++s.generation;if(!s.generation)++s.generation;p.generation=s.generation;*p.data=Data{};if(p.wake)p.wake->notify();return 0;}
+PipeResult NamedPipe::write_if_room(std::span<const std::uint8_t> input,bool& accepted){
+    accepted=false;if(input.empty())return {};
+    auto& p=*impl_;Lock lock(p.directory);reap_slot(p.header->slots[p.slot]);
+    const unsigned n=p.is_server?1:0;auto& q=p.data->queues[n];
+    if(p.status())return {};
+    for(const auto& slot:p.data->replies)if(slot.name[0] && slot.direction==n)return {};
+    if(q.used+input.size()+4>p.header->capacity)return {};
+    const auto count=static_cast<std::uint32_t>(input.size());
+    const auto reserved=p.reserve(n,input.size());if(reserved.error || reserved.pending)return {};
+    auto pos=(q.head+q.used)%p.capacity(n);auto bytes=std::span(reinterpret_cast<std::uint8_t*>(const_cast<std::uint32_t*>(&count)),4);p.transfer(n,pos,bytes,true);pos=(pos+4)%p.capacity(n);
+    p.transfer(n,pos,{const_cast<std::uint8_t*>(input.data()),input.size()},true);q.used+=count+4;q.produced+=count+4;q.bytes+=count;++q.messages;if(p.wake)p.wake->notify();
+    accepted=true;return {count,0};
+}
 PipeResult NamedPipe::write(std::span<const std::uint8_t> input,bool nonblocking,WriteCompletion* completion){
     auto& p=*impl_;Lock lock(p.directory);reap_slot(p.header->slots[p.slot]);
     const unsigned n=p.is_server?1:0;auto& q=p.data->queues[n];
@@ -469,7 +482,7 @@ PipeResult NamedPipe::read(std::span<std::uint8_t>,bool,bool,std::uint32_t*,std:
 PipeResult NamedPipe::peek(std::span<std::uint8_t>,PipePeekInfo&){return {0,50};}
 PipeResult NamedPipe::read_impl(std::span<std::uint8_t>,bool,bool,std::uint32_t*,std::uint32_t*,PipePeekInfo*){return {0,50};}
 PipeResult NamedPipe::transact(std::span<const std::uint8_t>,std::span<std::uint8_t>,std::shared_ptr<Transaction>&){return {0,50};}
-PipeResult NamedPipe::write(std::span<const std::uint8_t>,bool,WriteCompletion*){return {0,50};}PipeResult NamedPipe::flush(){return {0,50};}
+PipeResult NamedPipe::write(std::span<const std::uint8_t>,bool,WriteCompletion*){return {0,50};}PipeResult NamedPipe::write_if_room(std::span<const std::uint8_t>,bool& accepted){accepted=false;return {};}PipeResult NamedPipe::flush(){return {0,50};}
 int NamedPipe::descriptor()const{return -1;}std::uint64_t NamedPipe::identity()const{return 0;}NamedPipe::Opened NamedPipe::inherit(const std::string&,int,std::uint64_t,bool){return {{},50};}
 int NamedPipe::lock_descriptor()const{return -1;}
 bool NamedPipe::uses_wake(const SharedWake*)const noexcept{return false;}

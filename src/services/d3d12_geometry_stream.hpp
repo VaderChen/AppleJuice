@@ -9,6 +9,7 @@ struct GraphicsGeometryStream {
         std::string semantic;
         uint32_t index{},reg{},component{},width{},component_type{};
         bool input{},position{};
+        uint32_t layer{}; // 9 SV_RenderTargetArrayIndex、10 SV_ViewportArrayIndex（GS 輸出的系統值），0 一般暫存器
     };
     std::vector<Field> interface;
     GraphicsModernShader shader;

@@ -139,10 +139,15 @@ std::shared_ptr<MetalPooledBuffer> MetalGl::graphics_scratch_buffer(std::uint64_
     if(!holder->buffer)return nullptr;
     holder->pool=pool;return holder;
 }
+// 現代路徑（SM5.1／DXIL，SPIRV-Cross 輸出）的 VS 沒有 HLSLcc 反射的輸出清單：依 D3D 簽章從 MSL 輸出結構（[[user(locnN)]] 與 [[position]]）建立。
+// 只輸出位置的 VS 簽章清單是空的（位置是系統值），也要建立，否則 GS 讀到的位置全為 0。
+static bool metal_modern_vertex(const MetalShader& vs){return vs.source.find("vertex xlatMtlMain_out xlatMtlMain(")!=std::string::npos;}
+static void metal_modern_vertex_outputs(MetalShader& vs){
+    if(vs.output_varyings.empty() && (!vs.signature_outputs.empty() || metal_modern_vertex(vs)))vs.output_varyings=metal_point_members(vs.source,vs.signature_outputs,false);
+}
 MetalGeometryDraw MetalGl::graphics_geometry(const GraphicsDraw& d,MTLVertexDescriptor* descriptor,const std::array<int,32>& slots,const std::vector<std::array<std::uint32_t,3>>& shifted,const std::string& layout_key){@autoreleasepool{
     auto& vs=dynamic_cast<MetalShader&>(*d.stages[0].shader);auto& original_gs=dynamic_cast<MetalShader&>(*d.stages[2].shader);
-    if(vs.output_varyings.empty() && !vs.signature_outputs.empty())
-        vs.output_varyings=metal_point_members(vs.source,vs.signature_outputs,false);
+    metal_modern_vertex_outputs(vs);
     MetalShader passthrough;auto* selected=&original_gs;
     const auto [primitives,input_count]=metal_input_primitives(d.topology,d.count);
     if(original_gs.stage==0){
@@ -197,6 +202,8 @@ MetalGeometryDraw MetalGl::graphics_geometry(const GraphicsDraw& d,MTLVertexDesc
         for(unsigned i=0;i<vs.output_varyings.size();++i)writes+="x64Captured[x64At+"+std::to_string(i)+"]="+metal_pack_varying(vs.output_varyings[i],output_name+vs.output_varyings[i].name)+";\n";
         writes+="} return;";metal_replace(capture,modern?"return out;":"return output;",writes);
         metal_replace(capture,modern?"vertex xlatMtlMain_out xlatMtlMain(":"vertex Mtl_VertexOut xlatMtlMain(","vertex void xlatMtlMain(");
+        // 診斷：X64ARM_DUMP_MSL=<目錄> 也保存幾何的 VS 擷取程式（geometry-capture-<vs>-<gs>.metal）。
+        if(const char* folder=std::getenv("X64ARM_DUMP_MSL");folder && *folder){std::ofstream out(std::filesystem::path(folder)/("geometry-capture-"+std::to_string(vs.serial)+"-"+std::to_string(gs.serial)+".metal"));out<<capture;}
         {MetalStallScope timing("geometry_capture_library",vs.serial,0);
         library=[device_ newLibraryWithSource:[NSString stringWithUTF8String:capture.c_str()] options:options error:&error];}
         if(!library)throw std::invalid_argument("幾何 VS capture 編譯失敗："+std::string(error.localizedDescription.UTF8String)+"\n"+capture);
@@ -227,7 +234,9 @@ MetalGeometryDraw MetalGl::graphics_geometry(const GraphicsDraw& d,MTLVertexDesc
         for(const auto& input:gs.input_varyings){
             // 簽章可保留未使用的欄位；只串接 DXBC 宣告所產生的 Metal 成員。
             if(!std::regex_search(input_members,std::regex("\\b"+input.name+"\\s*\\[")))continue;
-            const auto linked=std::find_if(vs.output_varyings.begin(),vs.output_varyings.end(),[&](const auto& v){return v.semantic==input.semantic && v.index==input.index;});
+            // D3D 語意不分大小寫（VS 寫 SV_Position、GS 寫 SV_POSITION 也要對上）。
+            const auto same=[](const std::string& a,const std::string& b){return a.size()==b.size() && std::equal(a.begin(),a.end(),b.begin(),[](char x,char y){return std::toupper(static_cast<unsigned char>(x))==std::toupper(static_cast<unsigned char>(y));});};
+            const auto linked=std::find_if(vs.output_varyings.begin(),vs.output_varyings.end(),[&](const auto& v){return same(v.semantic,input.semantic) && v.index==input.index;});
             // VS 沒有寫的欄位：D3D11 是未定義值，維持 input{} 的零值（VS 完全沒有輸出時也不擷取）。型別或分量數不符仍拒絕。
             if(linked==vs.output_varyings.end())continue;
             if(linked->type!=input.type || linked->components<input.components)throw std::invalid_argument("VS／GS semantic 不相容："+input.semantic);
@@ -253,6 +262,7 @@ MetalGeometryDraw MetalGl::graphics_geometry(const GraphicsDraw& d,MTLVertexDesc
                 cull+=')';}}
         if(!cull.empty())code<<"if("<<cull<<")output.mtl_Position=float4(2,2,2,1);\n";
         code<<"return output;}\n";}auto program=gs.geometry_output==1?code.str():metal_nonpoint_source(code.str());
+        if(const char* folder=std::getenv("X64ARM_DUMP_MSL");folder && *folder){std::ofstream out(std::filesystem::path(folder)/("geometry-expand-"+std::to_string(vs.serial)+"-"+std::to_string(gs.serial)+".metal"));out<<program;}
         {MetalStallScope timing("geometry_compute_library",gs.serial,2);
         library=[device_ newLibraryWithSource:[NSString stringWithUTF8String:program.c_str()] options:options error:&error];}
         if(!library)throw std::invalid_argument("幾何 compute 編譯失敗："+std::string(error.localizedDescription.UTF8String)+"\n"+program);
@@ -316,7 +326,7 @@ std::shared_ptr<const MetalGeometryMesh> MetalGl::graphics_geometry_mesh(const G
     if(std::any_of(d.stream_targets.begin(),d.stream_targets.end(),[](const auto& target){return bool(target);}))return nullptr;
     const auto* vs=dynamic_cast<const MetalShader*>(d.stages[0].shader.get());const auto* gs=dynamic_cast<const MetalShader*>(d.stages[2].shader.get());
     if(!vs || !gs || gs->stage!=2 || !gs->stream_output.empty())return nullptr;
-    if(vs->output_varyings.empty() && !vs->signature_outputs.empty())return nullptr;
+    if((vs->output_varyings.empty() && !vs->signature_outputs.empty()) || metal_modern_vertex(*vs))return nullptr; // 現代路徑的 VS 改走 compute 展開
     const bool inline_vertex=!vs->output_varyings.empty();if(inline_vertex && d.indexed)return nullptr;
     unsigned expected=0;switch(d.topology){case 1:expected=1;break;case 2:case 3:expected=2;break;case 4:case 5:expected=3;break;case 10:case 11:expected=4;break;case 12:expected=6;break;default:return nullptr;}
     if(expected!=(gs->geometry_input==6?4U:gs->geometry_input==7?6U:gs->geometry_input))return nullptr;
@@ -451,7 +461,7 @@ std::shared_ptr<const MetalGeometryMesh> MetalGl::graphics_geometry_mesh(const G
         code<<"}}\n";
         const auto program=code.str();
         source_timing.finish();
-        NSError* error=nil;auto options=metal_d3d_compile_options();
+        NSError* error=nil;auto options=metal_d3d_compile_options(vs->modern_math);
         id<MTLLibrary> library=nil;
         {MetalStallScope timing("geometry_mesh_library",gs->serial,2);
         library=[device_ newLibraryWithSource:[NSString stringWithUTF8String:program.c_str()] options:options error:&error];}

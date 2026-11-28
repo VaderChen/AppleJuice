@@ -1,5 +1,6 @@
 #pragma once
 #include "msvcp_numeric.hpp"
+#include "msvcp_integer_conversion.hpp"
 #include <array>
 #include <cerrno>
 #include <climits>
@@ -20,6 +21,11 @@ namespace x64arm::msvcp_detail {
 // 溢位存放型別上下限並失敗（C++ [facet.num.get.virtuals]），欄位無數字時存 0 並失敗。
 class NumberField {
 public:
+    static constexpr std::string_view float_atoms="0123456789ABCDEFabcdef-+XxPp";
+    void set_float_profile(unsigned version,std::u16string atoms){
+        version_=version;
+        if(!atoms.empty() && !std::ranges::equal(atoms,float_atoms))wide_atoms_=std::move(atoms);
+    }
     struct Result {std::uint64_t bits{};bool failed{};};
     void configure(NumberType type,std::uint32_t flags,NumericPunctuation punctuation,unsigned pointer_bytes){
         type_=type;pointer_bytes_=pointer_bytes;punctuation_=std::move(punctuation);
@@ -58,6 +64,8 @@ private:
     Stage stage_{Stage::Sign};
     std::uint64_t magnitude_{};
     std::string groups_=std::string(1,'\0'),digits_;
+    unsigned version_{140};
+    std::u16string wide_atoms_;
     long long scale_{},exponent_{};
     std::size_t column_{};
     std::array<bool,2> closed_{};
@@ -124,35 +132,32 @@ private:
         const bool boolean=type_==NumberType::Boolean;
         const bool signed_value=boolean || type_==NumberType::Signed16 || type_==NumberType::Signed32 || type_==NumberType::Signed64;
         const unsigned width=boolean?32U:type_==NumberType::Pointer?pointer_bytes_*8:static_cast<unsigned>(store_bits());
-        if(signed_value){
-            const auto maximum=(UINT64_C(1)<<(width-1))-1,lowest=maximum+1;
-            const bool over=overflow_ || magnitude_>(negative_?lowest:maximum);
-            const auto value=over?(negative_?UINT64_C(0)-lowest:maximum):negative_?UINT64_C(0)-magnitude_:magnitude_;
-            if(boolean)return {value!=0,over || (value!=0 && value!=1)};
-            return {value,over};
-        }
-        const auto maximum=width==64?UINT64_MAX:(UINT64_C(1)<<width)-1;
-        if(overflow_ || magnitude_>maximum)return {maximum,true};
-        return {(negative_?UINT64_C(0)-magnitude_:magnitude_)&maximum,false};
+        const auto converted=convert_integer(magnitude_,negative_,overflow_,width,signed_value,boolean);
+        return {converted.bits,converted.failed};
     }
     bool accept_exponent_mark(char16_t c){
         if(!seen_ || !(hex_?c==u'p' || c==u'P':c==u'e' || c==u'E'))return false;
         seen_=false;stage_=Stage::ExponentSign;return true;
     }
-    bool accept_float(char16_t c){
+    bool accept_float(char16_t original){
+        char16_t c=original;
+        if(!wide_atoms_.empty()){
+            const auto found=wide_atoms_.find(original);
+            c=found==wide_atoms_.npos?0:static_cast<unsigned char>(float_atoms[found]);
+        }
         for(;;)switch(stage_){
         case Stage::Sign:
-            if(separator(c)){bad_=true;return true;}
+            if(separator(original)){bad_=true;return version_>=140;}
             if(accept_sign(c))return true;
             break;
         case Stage::AfterSign:
-            if(separator(c)){bad_=true;return true;}
+            if(separator(original)){bad_=true;return version_>=140;}
             stage_=Stage::Digits;
             if(c==u'0'){seen_=true;groups_[0]=1;stage_=Stage::Prefix;return true;}
             break;
         case Stage::Prefix:
             stage_=Stage::Digits;
-            if(c==u'x' || c==u'X'){hex_=true;seen_=false;groups_[0]=0;return true;}
+            if(version_>=90 && (c==u'x' || c==u'X')){hex_=true;seen_=false;groups_[0]=0;return true;}
             break;
         case Stage::Digits:{
             const auto digit=digit_value(c);
@@ -162,8 +167,9 @@ private:
                 else if(!digits_.empty() || digit)digits_.push_back(static_cast<char>(c));
                 return true;
             }
-            if(accept_separator(c))return true;
-            if(c==punctuation_.decimal){stage_=Stage::Fraction;return true;}
+            if(version_<140 && separator(original) && !groups_.back()){bad_=true;return false;}
+            if(accept_separator(original))return true;
+            if(original==punctuation_.decimal){stage_=Stage::Fraction;return true;}
             return accept_exponent_mark(c);
         }
         case Stage::Fraction:{

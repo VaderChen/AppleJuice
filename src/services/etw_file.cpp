@@ -9,6 +9,7 @@ Record parse_record(std::span<const std::uint8_t> bytes,std::uint16_t processor,
     switch(type){
         case 0x12:case 0x13:record.kind=Kind::Modern;record.x86=type==0x12;break;
         case 0x0a:case 0x14:record.kind=Kind::Classic;record.x86=type==0x0a;break;
+        case 0x0b:case 0x15:record.kind=Kind::Instance;record.x86=type==0x0b;break;
         case 1:case 2:record.kind=Kind::System;record.x86=type==1;break;
         case 3:case 4:record.kind=Kind::Compact;record.x86=type==3;break;
         case 0x10:case 0x11:record.kind=Kind::PerfInfo;record.x86=type==0x10;break;
@@ -29,7 +30,9 @@ Record parse_record(std::span<const std::uint8_t> bytes,std::uint16_t processor,
         record.extra_header=range(bytes,base_size(record.kind),header_size);
     }else {
         std::copy_n(bytes.begin()+24,16,record.provider.begin());
-        if(record.kind==Kind::Classic){record.descriptor.opcode=bytes[4];record.descriptor.level=bytes[5];record.version=static_cast<std::uint16_t>(get(bytes,6,2));record.processor_time=get(bytes,40,8);}
+        if(is_classic(record.kind)){record.descriptor.opcode=bytes[4];record.descriptor.level=bytes[5];record.version=static_cast<std::uint16_t>(get(bytes,6,2));record.processor_time=get(bytes,40,8);
+            if(record.kind==Kind::Instance)record.extensions.push_back({instance_info_type,0,range(bytes,48,72)});
+        }
         else {
             record.flags=static_cast<std::uint16_t>(get(bytes,4,2));record.property=static_cast<std::uint16_t>(get(bytes,6,2));
             auto& descriptor=record.descriptor;descriptor.id=static_cast<std::uint16_t>(get(bytes,40,2));

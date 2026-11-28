@@ -224,20 +224,26 @@ void WindowsServices::poll_wave_output(GuestMemory& memory){
             shift(buffer.loop_begin);shift(buffer.loop_end);for(auto& loop:output->loops){shift(loop.begin);shift(loop.end);}if(output->loop_start)shift(*output->loop_start);
         }
     }
-    if(threads_.items.empty())return;
-    const auto saved_error=last_error_;
+    (void)dispatch_wave_callbacks(memory,false);
+}
+// 待派送的 wave／XAudio 回呼交給同一個通知派送器（工作執行緒）依序執行。reuse_only：只用既有的閒置工作執行緒（平行批次中不建立執行緒）。
+bool WindowsServices::dispatch_wave_callbacks(GuestMemory& memory,bool reuse_only){
+    if(threads_.items.empty())return false;
+    const auto saved_error=last_error_;bool started=false;
+    const auto stack=std::max(UINT64_C(65536),runtime_.image.stack_size);
     if(wave_callback_registration_ && !registered_waits_.contains(wave_callback_registration_))wave_callback_registration_=0;
     while(!wave_callback_registration_ && !wave_callbacks_.empty() && registered_waits_.size()<64){
-        const auto worker=acquire_wait_worker(threads_.items.at(threads_.current).context,memory,std::max(UINT64_C(65536),runtime_.image.stack_size));if(!worker)break;
+        if(reuse_only && !idle_wait_worker_available(stack))break;
+        const auto worker=acquire_wait_worker(threads_.items.at(threads_.current).context,memory,stack);if(!worker)break;
         RegisteredWait work;work.worker=worker;
         // 同一通知派送器依完成順序執行；避免不同 worker 重排 WOM_DONE／CLOSE。
         const auto count=std::min<std::size_t>(64,wave_callbacks_.size());
         for(std::size_t i=0;i<count;++i){work.callback_batch.push_back(std::move(wave_callbacks_.front()));wave_callbacks_.pop_front();}
         work.armed=false;work.ready=true;work.closing=true;work.work_item=true;
         const auto id=next_registered_wait_++;registered_waits_.emplace(id,std::move(work));wait_workers_[worker]=id;wave_callback_registration_=id;
-        auto& thread=threads_.items.at(worker);thread.status=ThreadStatus::Runnable;thread.wait={};
+        auto& thread=threads_.items.at(worker);thread.status=ThreadStatus::Runnable;thread.wait={};started=true;
     }
-    last_error_=saved_error;
+    last_error_=saved_error;return started;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_wave_output(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     wave::MapperCall arg(state,memory,service);auto name=service.symbol;const auto d=[&](unsigned i){return static_cast<std::uint32_t>(arg(i));};

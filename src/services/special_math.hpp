@@ -1,4 +1,5 @@
 #pragma once
+#include "msvcp_special_polynomials.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -13,28 +14,6 @@ inline constexpr double nan_value=std::numeric_limits<double>::quiet_NaN();
 inline constexpr double infinity=std::numeric_limits<double>::infinity();
 inline constexpr double euler_gamma=0.57721566490153286061;
 
-inline double legendre(unsigned n,double x){
-    if(std::isnan(x))return x;
-    if(std::abs(x)>1)return nan_value;
-    if(x==1)return 1;
-    if(x==-1)return n&1U?-1:1;
-    double previous=1,current=x;
-    if(!n)return previous;
-    for(unsigned k=1;k<n;++k){const double next=((2.0*k+1)*x*current-k*previous)/(k+1);previous=current;current=next;}
-    return current;
-}
-// C++ 定義不含 Condon-Shortley 相位。
-inline double assoc_legendre(unsigned l,unsigned m,double x){
-    if(std::isnan(x))return x;
-    if(std::abs(x)>1)return nan_value;
-    if(m>l)return 0;
-    double value=1;
-    if(m){const double root=std::sqrt((1-x)*(1+x));double factor=1;for(unsigned i=0;i<m;++i){value*=factor*root;factor+=2;}}
-    if(l==m)return value;
-    double next=x*(2.0*m+1)*value;
-    for(unsigned k=m+2;k<=l;++k){const double later=((2.0*k-1)*x*next-(k+m-1.0)*value)/(k-m);value=next;next=later;}
-    return next;
-}
 inline double sph_legendre(unsigned l,unsigned m,double theta){
     if(std::isnan(theta))return theta;
     if(m>l)return 0;
@@ -59,23 +38,6 @@ inline double sph_legendre(unsigned l,unsigned m,double theta){
     }
     return next;
 }
-inline double hermite(unsigned n,double x){
-    if(std::isnan(x))return x;
-    double previous=1,current=2*x;
-    if(!n)return previous;
-    for(unsigned k=1;k<n;++k){const double next=2*x*current-2.0*k*previous;previous=current;current=next;}
-    return current;
-}
-inline double assoc_laguerre(unsigned n,unsigned m,double x){
-    if(std::isnan(x))return x;
-    if(x<0)return nan_value;
-    double previous=1;
-    if(!n)return previous;
-    double current=1.0+m-x;
-    for(unsigned k=1;k<n;++k){const double next=((2.0*k+m+1-x)*current-(k+static_cast<double>(m))*previous)/(k+1);previous=current;current=next;}
-    return current;
-}
-inline double laguerre(unsigned n,double x){return assoc_laguerre(n,0,x);}
 inline double beta(double x,double y){
     if(std::isnan(x) || std::isnan(y))return nan_value;
     if(x<=0 || y<=0)return nan_value;
@@ -109,7 +71,12 @@ inline double riemann_zeta(double s){
     if(s>0)return zeta_positive(s);
     if(s==std::floor(s) && std::fmod(-s,2.0)==0)return 0; // 負偶數是平凡零點。
     const double pi=std::numbers::pi;
-    if(s<-170)return std::fmod(std::floor(-s/2),2.0)==0?-infinity:infinity;
+    if(s<-170){
+        if(!std::isfinite(s))return nan_value;
+        const double sine=std::sin(pi*std::remainder(s,4.0)/2);
+        const double log_magnitude=std::numbers::ln2+(s-1)*std::log(2*pi)+std::lgamma(1-s)+std::log(std::abs(sine));
+        return std::copysign(std::exp(log_magnitude),sine);
+    }
     return 2*std::pow(2*pi,s-1)*std::sin(pi*s/2)*std::tgamma(1-s)*zeta_positive(1-s);
 }
 inline double exponential_integral_e1(double x){
@@ -130,7 +97,7 @@ inline double expint(double x){
     if(std::isnan(x))return x;
     if(x==0)return -infinity;
     if(x<0)return -exponential_integral_e1(-x);
-    if(x>700)return infinity;
+    if(std::isinf(x))return infinity;
     if(x<=40){
         double sum=euler_gamma+std::log(x),term=1;
         for(int k=1;k<500;++k){term*=x/k;const double add=term/k;sum+=add;if(add<std::abs(sum)*1e-17)break;}
@@ -138,7 +105,7 @@ inline double expint(double x){
     }
     double sum=1,term=1;
     for(int k=1;k<60;++k){const double next=term*k/x;if(next>term)break;term=next;sum+=term;if(term<1e-17)break;}
-    return std::exp(x)/x*sum;
+    return x>700?std::exp(x-std::log(x))*sum:std::exp(x)/x*sum;
 }
 // Carlson 對稱積分（duplication）。
 inline double carlson_rf(double x,double y,double z){

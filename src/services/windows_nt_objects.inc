@@ -294,7 +294,7 @@ void WindowsServices::restore_user_context(GuestState& state,GuestMemory& memory
 // 回呼的客體框架從 ((saved-256)&~15)-8 開始；堆疊指標在此之上的執行點已離開該回呼。NtContinue／RtlRestoreContext 續行，
 // 以及客體不經服務自行還原內容（CoreCLR 以組語還原非揮發暫存器後直接跳到 catch 續行點）後再發生的例外，都依此結束被跨過的回呼與派送。
 void WindowsServices::abandon_callbacks_above(GuestState& state,GuestMemory& memory,std::uint64_t rsp){
-        while(!runtime_.callbacks.empty() && rsp>=((runtime_.callbacks.back().saved.reg(Gpr::Rsp)-256)&~UINT64_C(15))){
+        while(!runtime_.callbacks.empty() && rsp>callback_stack::entry(runtime_.callbacks.back(),x86_)){
             const auto& callback=runtime_.callbacks.back();
             auto depth=std::min(callback.exception_depth,exceptions_.stack.size());
             // Exception／ContinueException 的深度包含正在派送的那筆例外。
@@ -333,15 +333,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_continuation(GuestState&
         state=origin;return std::optional<std::uint32_t>{};
     };
     try{
+        const auto continuation_context=[&](std::uint64_t address){
+            if(x86_)for(auto it=exceptions_.stack.rbegin();it!=exceptions_.stack.rend();++it)
+                if(it->context==address)return read_exception_context(memory,address,it->original);
+            return read_context(memory,address,state);
+        };
         if(name=="NtContinue" || name=="NtContinueEx"){
             if(!call(0))return finish(0xc0000005U);
             memory.check(GuestAddress{call(0)},x86_?716:1232,Access::Read);
-            restore(read_context(memory,call(0),state));return std::nullopt;
+            restore(continuation_context(call(0)));return std::nullopt;
         }
         if(name=="RtlRestoreContext"){
             if(!call(0))return finish(0xc0000005U);
             memory.check(GuestAddress{call(0)},x86_?716:1232,Access::Read);
-            auto restored=read_context(memory,call(0),state);
+            auto restored=continuation_context(call(0));
             if(const auto record=call(1)){
                 const auto code=static_cast<std::uint32_t>(memory.load(GuestAddress{record},32));
                 const auto count=static_cast<std::uint32_t>(memory.load(GuestAddress{record+(x86_?16U:24U)},32));

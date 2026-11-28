@@ -745,3 +745,26 @@ x64arm_vkd3d_patch("${X64ARM_VKD3D_DXIL}"
                     vkd3d_shader_parser_error(&sm6->p, VKD3D_SHADER_ERROR_DXIL_INVALID_PROPERTIES,
                             "Shader properties tag %#x is unhandled.", tag);
                     break;]=])
+
+# DXC -auto-binding-space N（tag 5，值為 !{i32 N}）：未指定 register 的資源自動配置時使用的暫存器空間。
+# 實際的空間與暫存器已寫入各資源的中繼資料，這個 tag 只是編譯選項的紀錄，不影響轉譯；原本被當成未知 tag 而拒絕整個著色器。
+# 插在 WaveSize case 之前（不動上一個修補的 case 與 default 相鄰的內容，該修補才能判斷已套用）。
+x64arm_vkd3d_patch("${X64ARM_VKD3D_DXIL}"
+  [=[                        return ret;
+                    break;
+                case SHADER_PROPERTIES_WAVE_SIZE:]=]
+  [=[                        return ret;
+                    break;
+                case SHADER_PROPERTIES_AUTO_BINDING_SPACE:
+                {
+                    const struct sm6_metadata_value *value = node->operands[i + 1];
+                    unsigned int space;
+
+                    if (sm6_metadata_value_is_node(value) && value->u.node->operand_count)
+                        value = value->u.node->operands[0];
+                    if (!sm6_metadata_get_uint_value(sm6, value, &space))
+                        vkd3d_shader_parser_error(&sm6->p, VKD3D_SHADER_ERROR_DXIL_INVALID_PROPERTIES,
+                                "Auto binding space is not an integer.");
+                    break;
+                }
+                case SHADER_PROPERTIES_WAVE_SIZE:]=])

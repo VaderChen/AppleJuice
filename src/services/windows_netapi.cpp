@@ -1,13 +1,14 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/security_descriptor.hpp"
 #include "x64arm/unicode.hpp"
+#include "mpr_state.hpp"
 #include "x64arm/windows_version.hpp"
 #include <algorithm>
 #include <optional>
 #include <variant>
 
 // netapi32：與 NetUserGetInfo／NetGetJoinInformation 相同的虛擬工作群組電腦模型（電腦 X64ARM、未提升的本機帳號 user、群組來自已知帳號表）。
-// 沒有伺服器、瀏覽器與 NetBIOS 服務，相關查詢回傳該狀態下 Windows 的結果；不讀取宿主帳號或網路共用。
+// 沒有伺服器、瀏覽器與 NetBIOS 服務，相關查詢回傳該狀態下 Windows 的結果；遠端 SMB 共用查詢沿用 MPR 後端與登入範圍。
 namespace x64arm {
 namespace {
 constexpr std::uint32_t nerr_success=0,more_data=234,invalid_level=124,bad_netpath=53,access_denied=5,invalid_parameter=87,insufficient_buffer=122;
@@ -30,6 +31,7 @@ std::span<const WindowsServiceDescriptor> netapi_service_descriptors(){
         {"netapi32.dll","NetUserEnum",8,0,0,0x16},{"netapi32.dll","NetUserGetLocalGroups",8,0,0,0x2c},{"netapi32.dll","NetUserGetGroups",7,0,0,0x14},
         {"netapi32.dll","NetLocalGroupEnum",7,0,0,0xa},{"netapi32.dll","NetLocalGroupGetInfo",4,0,0,4},{"netapi32.dll","NetLocalGroupGetMembers",8,0,0,0x14},
         {"netapi32.dll","NetGroupEnum",7,0,0,0xa},{"netapi32.dll","NetGroupGetInfo",4,0,0,4},{"netapi32.dll","NetQueryDisplayInformation",7,0,0,0x1e},
+        {"wkscli.dll","NetWkstaStatisticsGet",4,0,0,6},{"srvcli.dll","NetServerStatisticsGet",4,0,0,6},
         {"netapi32.dll","NetRemoteTOD",2},{"netapi32.dll","NetGetDCName",3},{"netapi32.dll","NetGetAnyDCName",3},
         {"netapi32.dll","DsGetDcNameA",6,0,0,0x10},{"netapi32.dll","DsGetDcNameW",6,0,0,0x10},{"netapi32.dll","DsGetSiteNameA",2},{"netapi32.dll","DsGetSiteNameW",2},
         {"netapi32.dll","NetServerEnum",9,0,0,0x4a},{"netapi32.dll","NetServerEnumEx",9,0,0,0x4a},
@@ -62,13 +64,32 @@ std::optional<std::uint32_t> WindowsServices::invoke_netapi(GuestState& state,Gu
         if(block.empty())block.resize(unit);const auto address=allocate_heap(memory,block.size());if(!address)throw std::bad_alloc();
         for(const auto& [at,offset]:pointers)put(at,address+offset,unit);memory.write(GuestAddress{address},block);return address;
     };
-    // 列舉：(bufptr, prefmaxlen, entriesread, totalentries, resume)；prefmaxlen 不足時至少回傳一筆並以 ERROR_MORE_DATA 更新 resume。
+    // 依客體結構與附加資料的大小分頁，以 resume 保存下一筆位置。
     const auto enumerate=[&](const std::vector<Record>& records,std::uint64_t buffer_at,std::uint32_t preferred,std::uint64_t read_at,std::uint64_t total_at,std::uint64_t resume_at)->std::optional<std::uint32_t>{
         if(!buffer_at || !read_at || !total_at)return finish(invalid_parameter);
         memory.check(GuestAddress{buffer_at},unit,Access::Write);memory.store(GuestAddress{buffer_at},width,0);
         std::size_t start=resume_at?static_cast<std::size_t>(memory.load(GuestAddress{resume_at},32)):0;start=std::min(start,records.size());
         std::size_t count=records.size()-start;
-        if(preferred!=UINT32_MAX && count){const auto each=record_size(records[start])+64;count=std::clamp<std::size_t>(preferred/each,1,count);}
+        if(preferred!=UINT32_MAX && count){
+            const auto stride=record_size(records[start]);
+            std::size_t payload=0;
+            count=0;
+            for(auto i=start;i<records.size();++i){
+                // 固定結構排在前方，字串與 SID 的對齊方式與 build 相同。
+                for(const auto& field:records[i]){
+                    if(const auto* text=std::get_if<std::u16string>(&field))
+                        payload=(payload+1)/2*2+(text->size()+1)*2;
+                    else if(const auto* sid=std::get_if<std::vector<std::uint8_t>>(&field))
+                        payload=(payload+3)/4*4+sid->size();
+                }
+                if((count+1)*stride+payload>preferred){
+                    // 既有群組等列舉至少回一筆；工作站使用者只回可完整放入的記錄。
+                    if(!count && name!="NetWkstaUserEnum")count=1;
+                    break;
+                }
+                ++count;
+            }
+        }
         memory.store(GuestAddress{read_at},32,count);memory.store(GuestAddress{total_at},32,records.size()-start);
         if(count){memory.store(GuestAddress{buffer_at},width,build({records.begin()+static_cast<std::ptrdiff_t>(start),records.begin()+static_cast<std::ptrdiff_t>(start+count)}));}
         const bool more=start+count<records.size();if(resume_at)memory.store(GuestAddress{resume_at},32,more?start+count:0);
@@ -133,6 +154,76 @@ std::optional<std::uint32_t> WindowsServices::invoke_netapi(GuestState& state,Gu
             }
             const auto capacity=memory.load(GuestAddress{arg(2)},32);const auto required=output.size()+1;memory.check(GuestAddress{arg(2)},4,Access::Write);memory.store(GuestAddress{arg(2)},32,required);
             if(!arg(1) || capacity<required)return finish(insufficient_buffer);memory.write(GuestAddress{arg(1)},utf16_bytes(output));return finish(nerr_success);
+        }
+        if(name=="NetShareEnum" || name=="NetShareGetInfo"){
+            const bool list=name=="NetShareEnum";
+            const auto out=arg(list?2:3);
+            if(!out || (list && (!arg(4) || !arg(5))) || (!list && !arg(1)))return finish(invalid_parameter);
+            memory.store(GuestAddress{out},width,0);
+            std::size_t start=0;
+            if(list){
+                memory.store(GuestAddress{arg(4)},32,0);
+                memory.store(GuestAddress{arg(5)},32,0);
+                if(arg(6)){
+                    memory.check(GuestAddress{arg(6)},4,Access::Write);
+                    start=memory.load(GuestAddress{arg(6)},32);
+                }
+            }
+            const auto level=u32(list?1:2);
+            const bool details=level==2 || level==502 || level==503 || (!list && (level==501 || level==1005));
+            if(level>1 && !details)return finish(invalid_level);
+            const auto wanted=list?std::u16string{}:wide_text(arg(1));
+            if(!list && (wanted.empty() || wanted.find_first_of(u"\\/")!=wanted.npos))return finish(invalid_parameter);
+            if(local_server(arg(0)))return finish(server_not_started);
+            auto server=wide_text(arg(0));
+            if(!server.starts_with(u"\\\\"))server=u"\\\\"+server;
+            const auto path=network_resources::parse_path(server);
+            if(!path || !path->share.empty())return finish(bad_netpath);
+            // NetFS 提供名稱、類型與註解，沒有遠端 SRVSVC 管理層級的資訊。
+            if(details)return finish(50);
+            if(!runtime_.network.external_io)throw HostCallFault("比較模式不允許原生網路資源 I/O");
+            refresh_file_security_context();
+            if(!mpr_)mpr_=std::make_shared<MprState>();
+            if(!mpr_->backend)mpr_->backend=network_resources::make_native_backend();
+            const auto credentials=mpr_->credentials_for(filesystem_.network_scope(),path->server,
+                runtime_.token_objects.at(effective_token_id()).user.sid,user_sid);
+            auto shares=mpr_->backend->shares(path->server,credentials);
+            if(shares.error)return finish(shares.error);
+            const auto share_record=[level](const network_resources::Share& share)->Record{
+                if(!level)return {share.name};
+                std::uint32_t type=folded(share.name)==u"ipc$"?3U:share.printer?1U:0U;
+                if(share.name.ends_with(u'$'))type|=0x80000000U;
+                return {share.name,type,share.comment};
+            };
+            if(!list){
+                const auto same_name=[&](std::u16string_view name){
+                    return std::ranges::equal(name,wanted,{},
+                        [](char16_t c){return unicode_case_unit(c,true);},
+                        [](char16_t c){return unicode_case_unit(c,true);});
+                };
+                for(const auto& share:shares.values)
+                    if(same_name(share.name))return single(share_record(share),out);
+                return finish(2310); // NERR_NetNameNotFound
+            }
+            std::ranges::sort(shares.values,{},&network_resources::Share::name);
+            start=std::min(start,shares.values.size());
+            std::vector<Record> page;
+            std::uint64_t used=0;
+            for(auto i=start;i<shares.values.size();++i){
+                const auto& share=shares.values[i];
+                auto row=share_record(share);
+                const auto bytes=record_size(row)+2*(share.name.size()+1)+(level?2*(share.comment.size()+1):0);
+                if(u32(3)!=UINT32_MAX && used+bytes>u32(3))break;
+                used+=bytes;
+                page.push_back(std::move(row));
+            }
+            if(!page.empty())memory.store(GuestAddress{out},width,build(page));
+            memory.store(GuestAddress{arg(4)},32,page.size());
+            memory.store(GuestAddress{arg(5)},32,shares.values.size()-start);
+            const auto next=start+page.size();
+            const bool more=next<shares.values.size();
+            if(arg(6))memory.store(GuestAddress{arg(6)},32,more?next:0);
+            return finish(more?more_data:nerr_success);
         }
         // 以下皆以第一個引數為伺服器名稱（NetWkstaUserGetInfo 為保留參數）。
         const bool reserved_first=name=="NetWkstaUserGetInfo";
@@ -225,18 +316,28 @@ std::optional<std::uint32_t> WindowsServices::invoke_netapi(GuestState& state,Gu
             memory.store(GuestAddress{arg(2)},width,address);memory.store(GuestAddress{arg(4)},32,letters.size());memory.store(GuestAddress{arg(5)},32,letters.size());
             if(arg(6))memory.store(GuestAddress{arg(6)},32,0);return finish(nerr_success);
         }
-        if(name=="NetStatisticsGet"){
+        if(name=="NetStatisticsGet" || name=="NetWkstaStatisticsGet" || name=="NetServerStatisticsGet"){
             // (ServerName, Service, Level, Options, Buffer)：只有 level 0、Options 必須為 0；LanmanWorkstation 為 STAT_WORKSTATION_0（216 位元組），
             // LanmanServer 為 STAT_SERVER_0（17 個 DWORD）。統計起點為開機時間；沙箱沒有 SMB 工作站／伺服器流量，計數器皆為 0。以 NetApiBufferFree 釋放。
-            if(!arg(1) || !arg(4))return finish(invalid_parameter);const auto service_name=folded(wide_text(arg(1)));
-            if(u32(2))return finish(invalid_level);if(u32(3))return finish(invalid_parameter);
-            const bool workstation=service_name==u"lanmanworkstation";if(!workstation && service_name!=u"lanmanserver")return finish(50);
-            memory.check(GuestAddress{arg(4)},unit,Access::Write);memory.store(GuestAddress{arg(4)},width,0);
+            const bool named=name=="NetStatisticsGet";
+            const unsigned level_index=named?2U:1U;
+            const auto output=arg(level_index+2);
+            if(!output || (named && !arg(1)))return finish(invalid_parameter);
+            if(u32(level_index))return finish(invalid_level);
+            if(u32(level_index+1))return finish(invalid_parameter);
+            bool workstation=name=="NetWkstaStatisticsGet";
+            if(named){
+                const auto service_name=folded(wide_text(arg(1)));
+                workstation=service_name==u"lanmanworkstation";
+                if(!workstation && service_name!=u"lanmanserver")return finish(50);
+            }
+            memory.check(GuestAddress{output},unit,Access::Write);
+            memory.store(GuestAddress{output},width,0);
             const auto now=runtime_.system_filetime();const auto boot=now>runtime_.clock_ticks?now-runtime_.clock_ticks:0;
             const auto size=workstation?216U:68U;const auto address=allocate_heap(memory,size);if(!address)return finish(8);memory.fill(GuestAddress{address},0,size);
             if(workstation)memory.store(GuestAddress{address},64,boot);
             else memory.store(GuestAddress{address},32,boot>116444736000000000ULL?(boot-116444736000000000ULL)/10000000ULL:0);
-            memory.store(GuestAddress{arg(4)},width,address);return finish(nerr_success);
+            memory.store(GuestAddress{output},width,address);return finish(nerr_success);
         }
         if(name=="NetRemoteTOD"){
             // TIME_OF_DAY_INFO（UTC，與客體時區一致）：elapsedt、msecs（開機毫秒）、時分秒與百分秒、timezone、tinterval（0.0001 秒）、日月年與星期。
@@ -255,9 +356,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_netapi(GuestState& state,Gu
             if(!arg(2) || !arg(4) || !arg(5))return finish(invalid_parameter);memory.store(GuestAddress{arg(2)},width,0);memory.store(GuestAddress{arg(4)},32,0);memory.store(GuestAddress{arg(5)},32,0);
             return finish(u32(1)==100 || u32(1)==101?no_browser_servers:invalid_level);
         }
-        if(name=="NetShareEnum" || name=="NetShareGetInfo" || name=="NetSessionEnum" || name=="NetFileEnum"){
+        if(name=="NetSessionEnum" || name=="NetFileEnum"){
             // 虛擬系統沒有執行 Server（LanmanServer）服務。
-            const auto out=name=="NetShareEnum"?arg(2):name=="NetShareGetInfo"?arg(3):arg(4);if(!out)return finish(invalid_parameter);memory.store(GuestAddress{out},width,0);return finish(server_not_started);
+            const auto out=arg(4);if(!out)return finish(invalid_parameter);memory.store(GuestAddress{out},width,0);return finish(server_not_started);
         }
         if(name=="NetUseEnum"){if(u32(1)>2)return finish(invalid_level);return enumerate({},arg(2),u32(3),arg(4),arg(5),arg(6));} // 沒有連線中的網路磁碟或資源。
         if(name=="NetUseGetInfo"){if(!arg(1) || !arg(3))return finish(invalid_parameter);memory.store(GuestAddress{arg(3)},width,0);return finish(use_not_found);}

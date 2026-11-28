@@ -1,3 +1,4 @@
+#include "named_object_file_name.hpp"
 #include "x64arm/shared_job.hpp"
 #include "x64arm/shared_event.hpp"
 #include "x64arm/unicode.hpp"
@@ -40,11 +41,7 @@ struct JobHeader {
     std::uint64_t revision{};
 };
 static_assert(sizeof(JobHeader)<storage_size);
-std::string object_name(std::u16string_view name){
-    std::uint64_t a=14695981039346656037ULL,b=0x84222325cbf29ce4ULL;
-    for(auto c:name){a=(a^c)*1099511628211ULL;b=(b^(c+1U))*0x100000001b3ULL;}
-    std::ostringstream out;out<<"section-"<<std::hex<<std::setw(16)<<std::setfill('0')<<a<<std::setw(16)<<b;return out.str();
-}
+std::string object_name(std::u16string_view name){return detail::named_object_file_name("section-",name);}
 std::string atom_object_name(std::uint64_t identity){return "job-atoms-"+std::to_string(identity);}
 #if !defined(_WIN32)
 std::uint64_t endpoint_identity(int directory,std::uint32_t pid){struct stat info{};const auto name="process-"+std::to_string(pid);return !::fstatat(directory,name.c_str(),&info,AT_SYMLINK_NOFOLLOW) && S_ISSOCK(info.st_mode) && info.st_uid==::geteuid()?static_cast<std::uint64_t>(info.st_ino):0;}

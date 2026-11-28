@@ -41,6 +41,8 @@ std::span<const WindowsServiceDescriptor> security_service_descriptors() {
         {"advapi32.dll","AddAuditAccessAce",6},{"advapi32.dll","AddAuditAccessAceEx",7},{"advapi32.dll","AddMandatoryAce",5},
         {"advapi32.dll","AddAccessAllowedObjectAce",7},{"advapi32.dll","AddAccessDeniedObjectAce",7},{"advapi32.dll","AddAuditAccessObjectAce",9},
         {"advapi32.dll","IsValidSecurityDescriptor",1},{"advapi32.dll","GetSecurityDescriptorLength",1},{"advapi32.dll","GetSecurityDescriptorControl",3},
+        {"advapi32.dll","GetSecurityDescriptorRMControl",2},{"advapi32.dll","SetSecurityDescriptorRMControl",2},
+        {"ntdll.dll","RtlGetSecurityDescriptorRMControl",2},{"ntdll.dll","RtlSetSecurityDescriptorRMControl",2},
         {"advapi32.dll","GetSecurityDescriptorOwner",3},{"advapi32.dll","GetSecurityDescriptorGroup",3},
         {"advapi32.dll","GetSecurityDescriptorDacl",4},{"advapi32.dll","GetSecurityDescriptorSacl",4},
         {"advapi32.dll","SetSecurityDescriptorOwner",3},{"advapi32.dll","SetSecurityDescriptorGroup",3},
@@ -579,6 +581,19 @@ std::optional<std::uint32_t> WindowsServices::invoke_security(GuestState& state,
                 acl.bytes[0]=static_cast<std::uint8_t>(std::max<unsigned>(acl.bytes[0],revision));sddl_put(acl.bytes,4,static_cast<std::uint32_t>(acl.offsets.size()+count),2);memory.write(GuestAddress{arg(0)},acl.bytes);result=1;
             }
         }catch(const SddlError& error){fail(error.code);}catch(const MemoryFault&){fail(1336);}
+    }else if(symbol.ends_with("SecurityDescriptorRMControl")){
+        // 絕對與自我相對格式共用四個表頭位元組，這裡不讀取 SID 與 ACL。
+        constexpr std::uint64_t valid=0x4000;
+        const GuestAddress control_address{arg(0)+2},rm_address{arg(0)+1},value{arg(1)};
+        const auto control=memory.load(control_address,16);
+        if(symbol.starts_with("Set") || symbol.starts_with("RtlSet")){
+            memory.store(control_address,16,value.value ? control|valid : control&~valid);
+            memory.store(rm_address,8,value.value ? memory.load(value,8) : 0);
+        }else{
+            const bool present=(control&valid)!=0;
+            memory.store(value,8,present ? memory.load(rm_address,8) : 0);
+            result=symbol.starts_with("Rtl") ? static_cast<unsigned>(present) : (present ? 0U : 13U);
+        }
     }else if(symbol=="IsValidSecurityDescriptor" || symbol.starts_with("GetSecurityDescriptor") || symbol.starts_with("SetSecurityDescriptor") || symbol=="MakeSelfRelativeSD" || symbol=="MakeAbsoluteSD"){
         try{
             const bool contents=symbol=="IsValidSecurityDescriptor" || symbol=="GetSecurityDescriptorLength" || symbol=="MakeSelfRelativeSD" || symbol=="MakeAbsoluteSD";

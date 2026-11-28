@@ -10,6 +10,8 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include "service_callback_task.hpp"
+#include "com_agile_layout.h"
+#include "atl_runtime_settings.hpp"
 #include <algorithm>
 #include <array>
 
@@ -21,6 +23,17 @@ constexpr std::array<std::uint8_t,16> iid_persist_storage{0x0a,0x01,0,0,0,0,0,0,
 }
 std::span<const WindowsServiceDescriptor> ole_wrapper_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
+#define ATL_RUNTIME(tag,dll,value) {"internal-atl-config","AtlV" #tag,1},
+#define ATL_REG_RUNTIME(tag,dll,value,slot) ATL_RUNTIME(tag,dll,value) \
+    {"internal-atl-config","AtlW" #tag,1},{"internal-atl-config","AtlR" #tag,1},
+#include "atl_runtime_versions.inc"
+#undef ATL_REG_RUNTIME
+#undef ATL_RUNTIME
+        {"internal-atl-wait","AtlWaitWithMessageLoop",1},
+        {"internal-atl-interface","AtlComPtrAssign",2},{"internal-atl-interface","AtlComQIPtrAssign",3},
+        {"internal-atl-interface","AtlInternalQueryInterface",4},
+        {"internal-atl-marshal","AtlFreeMarshalStream",1},
+        {"internal-atl-marshal","AtlMarshalPtrInProc",3},{"internal-atl-marshal","AtlUnmarshalPtr",3},
         {"ole32.dll","WdtpInterfacePointer_UserSize",5},
         {"ole32.dll","WdtpInterfacePointer_UserMarshal",5},
         {"ole32.dll","WdtpInterfacePointer_UserUnmarshal",4},
@@ -41,6 +54,29 @@ std::span<const WindowsServiceDescriptor> ole_wrapper_service_descriptors(){
     return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_ole_wrappers(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if(service.family=="internal-atl-config"){
+        const WindowsCall call(state,memory,service);
+        for(const auto& version:atl::versions){
+            if(service.symbol==version.query_version){
+                call.return_to(state,version.version);
+                return std::nullopt;
+            }
+            if(service.symbol!=version.get_registration && service.symbol!=version.set_registration)continue;
+            const auto cell=atl_registration_address(version.dll);
+            const auto value=call(0);
+            if(service.symbol==version.set_registration){
+                memory.store(cell,8,static_cast<std::uint8_t>(value)!=0);
+            }else if(value){
+                memory.store(GuestAddress{value},8,memory.load(cell,8));
+            }else{
+                call.return_to(state,e_pointer);
+                return std::nullopt;
+            }
+            call.return_to(state,0);
+            return std::nullopt;
+        }
+        throw std::logic_error("未知的 ATL 版本服務");
+    }
     return nested_continuation(state,memory,"ole32 包裝函式",[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
         const WindowsCall call(s,m,service);const auto finish=[&](std::uint64_t value){call.return_to(s,value);return std::optional<std::uint32_t>{};};
         const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);const auto name=service.symbol;
@@ -55,7 +91,103 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole_wrappers(GuestState& st
         const auto com=[&](std::uint64_t object,unsigned index,std::vector<std::uint64_t> arguments)->service_callback::Task<std::uint64_t>{
             arguments.insert(arguments.begin(),object);co_return co_await service_callback::call_value(method(object,index),std::move(arguments));
         };
+        if(service.family=="internal-atl-wait"){
+            // 由 User32 的共同等待入口掛起客體執行緒；允許已看過的佇列輸入喚醒等待。
+            GuestScratch temporary(*this,m,s);
+            const auto buffer=temporary.allocate(unit+(x86_?32U:48U));
+            if(!buffer){last_error_=8;co_return finish(0);}
+            const auto handle=call(0),message=buffer+unit;
+            m.store(GuestAddress{buffer},bits,handle);
+            constexpr unsigned all_input=0x1cff, input_available=4;
+            for(;;){
+                const auto wait=static_cast<std::uint32_t>(co_await api("user32.dll","MsgWaitForMultipleObjectsEx",
+                    {1,buffer,UINT32_MAX,all_input,input_available}));
+                if(wait!=1)co_return finish(wait==0);
+                while(co_await api("user32.dll","PeekMessageW",{message,0,0,0,0})){
+                    const auto window=m.load(GuestAddress{message},bits);
+                    const bool wide=(co_await api("user32.dll","IsWindowUnicode",{window}))!=0;
+                    const auto got=static_cast<std::int32_t>(co_await api("user32.dll",wide?"GetMessageW":"GetMessageA",{message,0,0,0}));
+                    if(got>0){
+                        (void)co_await api("user32.dll","TranslateMessage",{message});
+                        (void)co_await api("user32.dll",wide?"DispatchMessageW":"DispatchMessageA",{message});
+                    }
+                    if(!(co_await api("kernel32.dll","WaitForSingleObject",{handle,0})))co_return finish(1);
+                }
+            }
+        }
+        if(service.family=="internal-atl-interface"){
+            if(name!="AtlInternalQueryInterface"){
+                const auto slot=call(0),value=call(1);
+                if(!slot)co_return finish(0);
+                if(name=="AtlComPtrAssign"){
+                    if(value)(void)co_await com(value,1,{});
+                    const auto old=m.load(GuestAddress{slot},bits);
+                    if(old)(void)co_await com(old,2,{});
+                    m.store(GuestAddress{slot},bits,value);
+                    co_return finish(value);
+                }
+                const auto old=m.load(GuestAddress{slot},bits);
+                if(!value || (co_await com(value,0,{call(2),slot})&0x80000000U))
+                    m.store(GuestAddress{slot},bits,0);
+                if(old)(void)co_await com(old,2,{});
+                co_return finish(m.load(GuestAddress{slot},bits));
+            }
+            const auto object=call(0),iid=call(2),out=call(3);
+            auto entry=call(1);
+            if(!object || !entry || !iid)co_return finish(e_invalidarg);
+            if(!out)co_return finish(e_pointer);
+            const auto pointer=[&](std::uint64_t value){return x86_?value&UINT32_MAX:value;};
+            const auto read_guid=[&](std::uint64_t address){
+                std::array<std::uint8_t,16> data;m.read(GuestAddress{address},data);return data;
+            };
+            if(!std::ranges::equal(read_guid(iid),com_agile_iunknown)){
+                for(;;entry=pointer(entry+3*unit)){
+                    const auto callback=m.load(GuestAddress{pointer(entry+2*unit)},bits);
+                    if(!callback){m.store(GuestAddress{out},bits,0);co_return finish(e_nointerface);}
+                    const auto match=m.load(GuestAddress{entry},bits);
+                    if(match && read_guid(match)!=read_guid(iid))continue;
+                    if(callback==1)break;
+                    const auto data=m.load(GuestAddress{pointer(entry+unit)},bits);
+                    const auto hr=static_cast<std::uint32_t>(co_await service_callback::call_value(callback,{object,iid,out,data}));
+                    if(!hr)co_return finish(0);
+                    if(match && (hr&0x80000000U)){m.store(GuestAddress{out},bits,0);co_return finish(hr);}
+                }
+            }
+            const auto result=pointer(object+m.load(GuestAddress{pointer(entry+unit)},bits));
+            (void)co_await com(result,1,{});
+            m.store(GuestAddress{out},bits,result);
+            co_return finish(0);
+        }
         try{
+            if(service.family=="internal-atl-marshal"){
+                const bool create=name=="AtlMarshalPtrInProc", free_stream=name=="AtlFreeMarshalStream";
+                const auto input=call(0),iid=free_stream?0:call(1),output=free_stream?0:call(2);
+                if(!free_stream){
+                    if(!output)co_return finish(e_pointer);
+                    m.store(GuestAddress{output},bits,0);
+                }
+                if(create){
+                    auto hr=static_cast<std::uint32_t>(co_await api("ole32.dll","CreateStreamOnHGlobal",{0,1,output}));
+                    if(hr&0x80000000U)co_return finish(hr);
+                    const auto stream=m.load(GuestAddress{output},bits);
+                    // MSHCTX_INPROC、MSHLFLAGS_TABLESTRONG：最後一次釋放封送資料前可重複解封送。
+                    hr=static_cast<std::uint32_t>(co_await api("ole32.dll","CoMarshalInterface",{stream,iid,input,3,0,1}));
+                    if(hr&0x80000000U){
+                        (void)co_await com(stream,2,{});
+                        m.store(GuestAddress{output},bits,0);
+                    }
+                    co_return finish(hr);
+                }
+                const auto stream=input;
+                if(!stream)co_return finish(free_stream?0:e_invalidarg);
+                // IStream::Seek 的 LARGE_INTEGER 在 Win32 佔兩個堆疊槽。ATL 回傳後續 COM 呼叫的 HRESULT。
+                std::vector<std::uint64_t> seek_args(x86_?4:3,0);
+                (void)co_await com(stream,5,std::move(seek_args));
+                if(!free_stream)co_return finish(static_cast<std::uint32_t>(co_await api("ole32.dll","CoUnmarshalInterface",{stream,iid,output})));
+                const auto hr=static_cast<std::uint32_t>(co_await api("ole32.dll","CoReleaseMarshalData",{stream}));
+                (void)co_await com(stream,2,{});
+                co_return finish(hr);
+            }
             if(name=="CoCreateInstanceFromApp")
                 co_return finish(static_cast<std::uint32_t>(co_await api("ole32.dll","CoCreateInstanceEx",{call(0),call(1),call(2),0,call(4),call(5)})));
 #include "windows_propvariant_aggregate.inc"

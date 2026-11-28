@@ -1,3 +1,5 @@
+#include "windows_callback_stack.hpp"
+#include "crt_search_guest.hpp"
 #include "x64arm/windows_services.hpp"
 #include "windows_write_watch.hpp"
 #include "x64arm/interpreter.hpp"
@@ -16,6 +18,8 @@
 #include <set>
 #include <sstream>
 #include <tuple>
+// 例外派送每次都會查的診斷旗標：只讀一次環境變數。
+static bool exception_trace_faults() noexcept {static const bool value=std::getenv("X64ARM_TRACE_FAULTS")!=nullptr;return value;}
 
 namespace x64arm::detail {
 const WindowsServiceDescriptor* runtime_stub_descriptor(GuestAddress stub_base,GuestAddress address) noexcept;
@@ -23,6 +27,22 @@ std::size_t stub_service_index(GuestAddress stub_base,GuestAddress address) noex
 }
 namespace x64arm {
 namespace {
+// SDK 以同一組 NTSTATUS 傳遞 #MF 與 #XM。只有向量指令的 #XM
+// 會在 Windows 例外紀錄攜帶 MXCSR；x87 可以同時留有舊的 SSE 旗標。
+bool is_simd_fp_fault(const GuestState& state,const GuestMemory& memory,std::uint32_t code) {
+    if(code<0xc000008dU || code>0xc0000093U || code==0xc0000092U)return false;
+    if(!(state.mxcsr & ~(state.mxcsr>>7) & 0x3fU))return false;
+    try {
+        const auto decoded=Decoder{memory.execution_mode(),false}.decode_at(memory,state.rip);
+        if(decoded.status!=DecodeStatus::Ok)return false;
+        const auto& op=decoded.instruction;
+        return op.avx_form!=AvxForm::None ||
+               std::any_of(op.operands.begin(),op.operands.begin()+op.operand_count,
+                           [](const Operand& operand){return operand.kind==OperandKind::VectorRegister;});
+    } catch(const MemoryFault&) {
+        return false;
+    }
+}
 void trace_cpu_fault_instruction(const GuestState& state,const GuestMemory& memory,std::uint32_t code,std::uint64_t pid,std::uint64_t thread) noexcept {
     // 只保存故障當下的指令，供通用指令盤點；不讀取堆疊、票證或其他資料。
     // 上限是每個程序的不同「例外碼／位址／指令」數，重複故障不持續輸出。
@@ -273,14 +293,22 @@ bool WindowsServices::dispatch_cpu_trap(GuestState& state,GuestMemory& memory,st
 }
 bool WindowsServices::dispatch_cpu_exception(GuestState& state, GuestMemory& memory, std::uint32_t code) {
     d3d11_stream_quiesced();
+    std::vector<std::uint64_t> parameters;
+    if(is_simd_fp_fault(state,memory,code)){
+        parameters={0,state.mxcsr};
+        if(x86_){
+            const bool precomputation=code==0xc000008dU || code==0xc000008eU || code==0xc0000090U;
+            code=precomputation?0xc00002b5U:0xc00002b4U;
+        }
+    }
     trace_cpu_fault_instruction(state,memory,code,process_id(),threads_.current);
     trace_fault_memory(state,memory,process_id(),threads_.current);
     // 核心驅動映像內的特權 I/O 指令由虛擬平台模擬後續跑；未模擬者仍依 #GP 交給例外處理。
     if(code==0xc0000096U && emulate_kernel_instruction(state,memory))return true;
     prune_x86_exception_callbacks(state,memory);
-    if(emit_debug_event(state,memory,debugger::Exception{code,0,0,state.rip.value,{},true})==debugger::handled)return true;
+    if(emit_debug_event(state,memory,debugger::Exception{code,0,0,state.rip.value,parameters,true})==debugger::handled)return true;
     if(!x86_ && runtime_.modules.contains("ntdll.dll")){
-        begin_exception(state,memory,code,0,{});enter_user_exception(state,memory);return true;
+        begin_exception(state,memory,code,0,parameters);enter_user_exception(state,memory);return true;
     }
     const bool module_functions=std::any_of(runtime_.loaded_modules.begin(),runtime_.loaded_modules.end(),[](const auto& entry){return !entry.second.image.functions.empty();}) ||
         std::any_of(runtime_.dynamic_function_tables.begin(),runtime_.dynamic_function_tables.end(),[](const auto& entry){return entry.count!=0 || entry.callback;});
@@ -289,9 +317,9 @@ bool WindowsServices::dispatch_cpu_exception(GuestState& state, GuestMemory& mem
         if(!debugger_attached())return false;
         // 仍走既有例外終止 continuation，最後機會遭拒後必須交付退出事件並結束 guest，
         // 不可只回到 decoder 的 InvalidInstruction 停止原因。
-        begin_exception(state,memory,code,0,{});exceptions_.stack.back().stage=ExceptionStage::Unhandled;return true;
+        begin_exception(state,memory,code,0,parameters);exceptions_.stack.back().stage=ExceptionStage::Unhandled;return true;
     }
-    begin_exception(state, memory, code, 0, {}); return true;
+    begin_exception(state, memory, code, 0, parameters); return true;
 }
 bool WindowsServices::dispatch_fault(GuestState& state, GuestMemory& memory, const MemoryFault& fault) {
     d3d11_stream_quiesced();
@@ -299,10 +327,10 @@ bool WindowsServices::dispatch_fault(GuestState& state, GuestMemory& memory, con
     struct Refresh { WindowsServices& self;GuestMemory& memory;~Refresh(){self.refresh_guard_table(memory);} } refresh{*this,memory};
     prune_x86_exception_callbacks(state,memory);
     if (!runtime_.image.base) return false;
-    if(std::getenv("X64ARM_TRACE_FAULTS"))std::cerr<<"[fault] rip=0x"<<std::hex<<state.rip.value<<" address=0x"<<fault.address.value<<" access="<<static_cast<unsigned>(fault.access)
+    if(exception_trace_faults())std::cerr<<"[fault] rip=0x"<<std::hex<<state.rip.value<<" address=0x"<<fault.address.value<<" access="<<static_cast<unsigned>(fault.access)
         <<" teb=0x"<<(x86_?state.fs_base:state.gs_base)<<" rax=0x"<<state.reg(Gpr::Rax)<<" rbx=0x"<<state.reg(Gpr::Rbx)<<" rcx=0x"<<state.reg(Gpr::Rcx)<<" rdx=0x"<<state.reg(Gpr::Rdx)
         <<" rsi=0x"<<state.reg(Gpr::Rsi)<<" rdi=0x"<<state.reg(Gpr::Rdi)<<" r8=0x"<<state.reg(Gpr::R8)<<" rsp=0x"<<state.reg(Gpr::Rsp)<<std::dec<<'\n';
-    if(std::getenv("X64ARM_TRACE_FAULTS")){
+    if(exception_trace_faults()){
         // 堆疊前 24 個指標寬的值：沒有符號時用來找呼叫者。
         std::cerr<<"[fault_stack]"<<std::hex;
         for(unsigned i=0;i<24;++i)try{std::cerr<<" 0x"<<memory.load(GuestAddress{state.reg(Gpr::Rsp)+i*(x86_?4U:8U)},x86_?32:64);}catch(const std::exception&){break;}
@@ -381,7 +409,7 @@ std::optional<std::uint32_t> WindowsServices::finish_user_exception_entry(GuestS
     return advance_exception(state,memory);
 }
 void WindowsServices::begin_exception(GuestState& state, GuestMemory& memory, std::uint32_t code, std::uint32_t flags_value, std::span<const std::uint64_t> parameters) {
-    if(std::getenv("X64ARM_TRACE_FAULTS"))std::cerr<<"[exception] thread="<<threads_.current<<" code=0x"<<std::hex<<code<<" rip=0x"<<state.rip.value<<" rsp=0x"<<state.reg(Gpr::Rsp)<<std::dec<<'\n';
+    if(exception_trace_faults())std::cerr<<"[exception] thread="<<threads_.current<<" code=0x"<<std::hex<<code<<" rip=0x"<<state.rip.value<<" rsp=0x"<<state.reg(Gpr::Rsp)<<std::dec<<'\n';
     if(std::getenv("X64ARM_TRACE_EXCEPTION_STACK"))for(unsigned slot=0;slot<4096;++slot){
         const auto stack=state.reg(Gpr::Rsp);const auto unit=x86_?4U:8U;if(stack>UINT64_MAX-slot*unit)break;
         try{const auto target=memory.load(GuestAddress{stack+slot*unit},static_cast<std::uint8_t>(unit*8));const auto mapping=memory.query(GuestAddress{target});
@@ -389,7 +417,11 @@ void WindowsServices::begin_exception(GuestState& state, GuestMemory& memory, st
         }catch(const MemoryFault&){break;}
     }
     // 新例外起點已在某些回呼框架之上：那些回呼（含其派送）已被客體自行續行跨過，先比照 NtContinue 結束它們，不能累積成巢狀例外。
-    if(!runtime_.callbacks.empty()){const auto origin=state;abandon_callbacks_above(state,memory,origin.reg(Gpr::Rsp));state=origin;}
+    if(!runtime_.callbacks.empty()){
+        const auto origin=state;
+        const auto stack=callback_stack::throw_position(runtime_.callbacks.back(),x86_,origin.reg(Gpr::Rsp),origin.rip==callback_return_);
+        abandon_callbacks_above(state,memory,stack);state=origin;
+    }
     if (exceptions_.stack.size() >= 16 || parameters.size() > 15) {
         // 診斷：列出仍在作用中的派送（代碼、起點、階段、回呼深度），以辨識未隨續行結束的派送。
         for(std::size_t i=0;i<exceptions_.stack.size();++i){const auto& item=exceptions_.stack[i];
@@ -453,7 +485,7 @@ std::optional<bool> WindowsServices::append_exception_frame(GuestState& state,Gu
         const auto& callback=runtime_.callbacks.at(--dispatch.walk_callback_depth);
         const auto expected=(callback.saved.reg(Gpr::Rsp)-256)&~UINT64_C(15);
         if(dispatch.walk.reg(Gpr::Rsp)!=expected){
-            if(std::getenv("X64ARM_TRACE_FAULTS"))std::cerr<<"[exception_callback] rsp=0x"<<std::hex<<dispatch.walk.reg(Gpr::Rsp)<<" expected=0x"<<expected<<" saved_rsp=0x"<<callback.saved.reg(Gpr::Rsp)<<" saved_rip=0x"<<callback.saved.rip.value<<" target=0x"<<(callback.index<callback.callbacks.size()?callback.callbacks[callback.index].target:0)<<std::dec<<" depth="<<dispatch.walk_callback_depth<<" continuation="<<static_cast<unsigned>(callback.continuation)<<'\n';
+            if(exception_trace_faults())std::cerr<<"[exception_callback] rsp=0x"<<std::hex<<dispatch.walk.reg(Gpr::Rsp)<<" expected=0x"<<expected<<" saved_rsp=0x"<<callback.saved.reg(Gpr::Rsp)<<" saved_rip=0x"<<callback.saved.rip.value<<" target=0x"<<(callback.index<callback.callbacks.size()?callback.callbacks[callback.index].target:0)<<std::dec<<" depth="<<dispatch.walk_callback_depth<<" continuation="<<static_cast<unsigned>(callback.continuation)<<'\n';
             throw HostCallFault("例外 callback 堆疊位置不符");
         }
         if(callback.continuation==Continuation::UnwindConsolidate && callback.unwind_target){
@@ -528,7 +560,7 @@ std::optional<bool> WindowsServices::append_exception_frame(GuestState& state,Gu
     dispatch.function_query_ready=false;
     if(unwind.caller.reg(Gpr::Rsp)<=dispatch.walk.reg(Gpr::Rsp))throw HostCallFault("例外 unwind 未向上推進堆疊");
     // 診斷：逐框架列出查到的函式表項目、處理常式與展開後的呼叫者。
-    if(std::getenv("X64ARM_TRACE_FAULTS"))std::cerr<<"[exception_frame] index="<<dispatch.frames.size()<<" pc=0x"<<std::hex<<pc<<" rsp=0x"<<dispatch.walk.reg(Gpr::Rsp)
+    if(exception_trace_faults())std::cerr<<"[exception_frame] index="<<dispatch.frames.size()<<" pc=0x"<<std::hex<<pc<<" rsp=0x"<<dispatch.walk.reg(Gpr::Rsp)
         <<" entry=0x"<<unwind.function_entry<<" handler=0x"<<unwind.handler<<" flags="<<unwind.handler_flags<<" establisher=0x"<<unwind.establisher
         <<" caller=0x"<<unwind.caller.rip.value<<" caller_rsp=0x"<<unwind.caller.reg(Gpr::Rsp)<<std::dec<<'\n';
     dispatch.frames.push_back({dispatch.walk,pc,unwind,dispatch.walk_callback_depth,dispatch.walk_exception_depth,dispatch.walk_scope_index});
@@ -572,6 +604,25 @@ bool WindowsServices::callback_protects_exception(const CallbackFrame& frame,std
 std::optional<std::uint32_t> WindowsServices::finish_protected_callback_exception(GuestState& state,GuestMemory& memory){
     const auto depth=exceptions_.stack.back().protected_callback_depth;if(depth>=runtime_.callbacks.size())throw HostCallFault("例外邊界的 callback 已不存在");const auto& frame=runtime_.callbacks[depth];
     if(frame.callbacks.at(frame.index).exception_policy==GuestExceptionPolicy::NoexceptCpp)return 3;
+    const bool in_terminate=frame.continuation==Continuation::Return &&
+        frame.saved.rip==host_service_stub("x64arm.msvc","GuardTerminationHandler");
+    if(in_terminate || frame.continuation==Continuation::MsvcCopy ||
+       (frame.continuation==Continuation::Return && frame.saved.rip==host_service_stub("x64arm.msvc","CallExceptionDestructor")) ||
+       (frame.continuation==Continuation::ReturnCallback && frame.saved.rip==host_service_stub("x64arm.msvc","GuardCatchConstruction"))){
+        const auto saved=frame.saved;
+        const auto bank=frame.value;
+        const auto exception_depth=frame.exception_depth;
+        discard_callbacks(depth,state,memory);
+        exceptions_.stack.resize(exception_depth);
+        state=saved;
+        (void)msvc_exception_cells(state,memory,false,true);
+        if(in_terminate)state.rip=resolve("ucrtbase.dll","abort");
+        else {
+            const auto base=crt_search::image_address(x86_);
+            state.rip=GuestAddress{base+runtime_.builtin_images.at(base).export_names.at("frame"+std::to_string(bank)+"Terminate")};
+        }
+        return {};
+    }
     if(frame.continuation==Continuation::Msvcp100Operation)return finish_msvcp_callback_exception(state,memory,depth);
     throw HostCallFault("例外邊界沒有對應 continuation");
 }
@@ -691,7 +742,7 @@ std::optional<std::uint32_t> WindowsServices::resume_exception(GuestState& state
         dispatch.stage != ExceptionStage::Unwind && result == UINT32_MAX;
     if (resume) {
         if (dispatch.flags & 1) throw HostCallFault("handler 嘗試繼續不可繼續的例外");
-        state = read_context(memory, dispatch.context, dispatch.original);
+        state = read_exception_context(memory, dispatch.context, dispatch.original);
         detail::trace_handler_resume_instruction(state,memory,dispatch.code,dispatch.original.rip.value,process_id(),threads_.current);
         std::vector<GuestCallback> callbacks;
         for (const auto& handler : exceptions_.continue_vectors) callbacks.push_back({handler.second,{dispatch.pointers}});
@@ -845,11 +896,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_exception(GuestState& state
         const unsigned unit=x86_?4:8;const std::uint8_t bits=x86_?32:64;
         const auto record=memory.load(GuestAddress{arg(0)},bits),context=memory.load(GuestAddress{arg(0)+unit},bits);
         memory.check(GuestAddress{record},x86_?80:152,Access::Read);memory.check(GuestAddress{context},x86_?716:1232,Access::Read);
-        if(std::getenv("X64ARM_TRACE_FAULTS"))try{
+        if(exception_trace_faults())try{
             const auto count=memory.load(GuestAddress{record+(x86_?16:24)},32);
             std::cerr<<"[unhandled_filter] pid="<<process_id()<<" thread="<<threads_.current
                 <<" code=0x"<<std::hex<<memory.load(GuestAddress{record},32)
                 <<" address=0x"<<memory.load(GuestAddress{record+(x86_?12:16)},bits)
+                <<" flags=0x"<<memory.load(GuestAddress{record+4},32)<<" parameters=0x"<<count
                 <<" parameter0=0x"<<(count?memory.load(GuestAddress{record+(x86_?20:32)},bits):0)
                 <<" context_pc=0x"<<memory.load(GuestAddress{context+(x86_?184:248)},bits)<<std::dec<<'\n';
             const auto captured=read_context(memory,context,state);
@@ -1047,6 +1099,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_exception(GuestState& state
         }
         begin_unwind(state, memory, static_cast<std::size_t>(frame - dispatch.frames.begin()),ip,value);return std::nullopt;
     } else if (symbol == "__C_specific_handler") {
+        if(!x86_){
+            const auto base=crt_search::image_address(false);
+            state.rip=GuestAddress{base+runtime_.builtin_images.at(base).export_names.at("frameCSpecific")};
+            return {};
+        }
         if (exceptions_.stack.empty()) throw HostCallFault("C specific handler 沒有例外派送狀態");
         auto& dispatch = exceptions_.stack.back();
         if (arg(0) != dispatch.record || arg(3) != dispatch.dispatcher) throw HostCallFault("C specific handler 的 DispatcherContext 不符");

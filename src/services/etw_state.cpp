@@ -201,7 +201,7 @@ Status TraceState::write_impl(std::uint64_t registration,const Record& record,st
     }catch(const Error& error){return error.failure==Failure::TooLarge?Status::EventTooLarge:Status::InvalidParameter;}
 }
 Status TraceState::write_classic(std::uint64_t logger,const Record& record){
-    if(record.kind!=Kind::Classic)return Status::InvalidParameter;
+    if(!is_classic(record.kind))return Status::InvalidParameter;
     for(const auto& [guid,id]:classic_sessions_){auto found=sessions_.find(id);if(found==sessions_.end() || !found->second.active)continue;
         const auto binding=found->second.bindings.find(guid);if(binding==found->second.bindings.end() || binding->second.logger!=logger)continue;
         // classic 由 provider 自行判斷 level／flags，TraceEvent 沒有 control GUID；不做 modern 篩選。

@@ -1,5 +1,7 @@
 #pragma once
+#include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <string_view>
 #include <utility>
 
@@ -20,12 +22,8 @@ inline constexpr std::pair<std::string_view,std::string_view> crt_export_aliases
     {"_recalloc_crt","_recalloc"},{"_recalloc_base","_recalloc"},
     {"_free_base","free"},{"_msize_base","_msize"},
     {"__CppXcptFilter","_seh_filter_dll"},{"__set_app_type","_set_app_type"},
-    {"_wcsicoll","_wcsicmp"},{"_wcsnicoll","_wcsnicmp"},{"_stricoll","_stricmp"},{"_strnicoll","_strnicmp"}, // C／POSIX locale 的排序即不分大小寫比較。
-    // 已支援的 C／POSIX locale 下，排序（*coll）與不分大小寫比較的 _l 版本不受 locale 參數影響；多出的 locale 參數由呼叫端清理，共用無 locale 版本。
-    {"_stricmp_l","_stricmp"},{"_strnicmp_l","_strnicmp"},{"_wcsicmp_l","_wcsicmp"},{"_wcsnicmp_l","_wcsnicmp"},
-    {"_strcoll_l","strcoll"},{"_wcscoll_l","wcscoll"},{"_strncoll","strncmp"},{"_wcsncoll","wcsncmp"},{"_strncoll_l","strncmp"},{"_wcsncoll_l","wcsncmp"},
-    {"_stricoll_l","_stricmp"},{"_wcsicoll_l","_wcsicmp"},{"_strnicoll_l","_strnicmp"},{"_wcsnicoll_l","_wcsnicmp"},
     {"getwc","fgetwc"},{"putwc","fputwc"},{"strtoumax","strtoull"},{"strtoimax","strtoll"},
+    {"ldiv","div"},{"imaxdiv","lldiv"},
     {"_hypot","hypot"},{"__p__timezone","__timezone"},{"__p__daylight","__daylight"},{"__p__tzname","__tzname"},
     {"acosl","acos"},{"acoshl","acosh"},{"asinl","asin"},{"asinhl","asinh"},
     {"atanl","atan"},{"atanhl","atanh"},{"atan2l","atan2"},{"cbrtl","cbrt"},
@@ -39,14 +37,13 @@ inline constexpr std::pair<std::string_view,std::string_view> crt_export_aliases
     {"nexttoward","nextafter"},{"nexttowardl","nextafter"},{"powl","pow"},{"remainderl","remainder"},
     {"fmal","fma"},{"frexpl","frexp"},{"modfl","modf"},{"ldexpl","ldexp"},{"scalbnl","scalbn"},
     {"_ldpcomp","_dpcomp"},{"ilogbl","ilogb"},
-    // 整數轉換不受 locale 影響；_l 版本多一個 caller cleanup 的 locale 參數，直接共用實作與 resident 配方。
-    {"_strtol_l","strtol"},{"_strtoul_l","strtoul"},{"_strtoll_l","strtoll"},{"_strtoull_l","strtoull"},
-    {"_strtoi64_l","_strtoi64"},{"_strtoui64_l","_strtoui64"},{"_strtoimax_l","strtoll"},{"_strtoumax_l","strtoull"},
-    {"_wcstol_l","wcstol"},{"_wcstoul_l","wcstoul"},{"_wcstoll_l","wcstoll"},{"_wcstoull_l","wcstoull"},
-    {"_wcstoi64_l","_wcstoi64"},{"_wcstoui64_l","_wcstoui64"},{"_wcstoimax_l","wcstoll"},{"_wcstoumax_l","wcstoull"},
+    // Windows 的 long 固定為 32 位元；帶 locale 的別名保留完整參數。
+    {"atol","atoi"},{"_atol_l","_atoi_l"},{"atoll","_atoi64"},{"_atoll_l","_atoi64_l"},
+    {"_wtol","_wtoi"},{"_wtol_l","_wtoi_l"},{"_wtoll","_wtoi64"},{"_wtoll_l","_wtoi64_l"},
+    {"_strtoi64","strtoll"},{"_strtoui64","strtoull"},{"_wcstoi64","wcstoll"},{"_wcstoui64","wcstoull"},
+    {"_strtoi64_l","_strtoll_l"},{"_strtoui64_l","_strtoull_l"},{"_strtoimax_l","_strtoll_l"},{"_strtoumax_l","_strtoull_l"},
+    {"_wcstoi64_l","_wcstoll_l"},{"_wcstoui64_l","_wcstoull_l"},{"_wcstoimax_l","_wcstoll_l"},{"_wcstoumax_l","_wcstoull_l"},
     {"wcstoimax","wcstoll"},{"wcstoumax","wcstoull"},
-    {"_atoi_l","atoi"},{"_atol_l","atol"},{"_atoll_l","_atoi64"},{"_atoi64_l","_atoi64"},{"atoll","_atoi64"},
-    {"_wtoi_l","_wtoi"},{"_wtol_l","_wtol"},{"_wtoll","_wtoi64"},{"_wtoll_l","_wtoi64"},{"_wtoi64_l","_wtoi64"},
     {"_logb","logb"},{"_logbf","logbf"},{"_nextafterf","nextafterf"},
     {"__initialize_lconv_for_unsigned_char","__lconv_init"},
     {"_LCbuild","_Cbuild"},{"_LCmulcc","_Cmulcc"},{"_LCmulcr","_Cmulcr"},{"norml","norm"},
@@ -56,14 +53,12 @@ inline constexpr std::pair<std::string_view,std::string_view> crt_export_aliases
     {"cexpl","cexp"},{"clogl","clog"},{"clog10l","clog10"},{"cpowl","cpow"},{"csqrtl","csqrt"},{"conjl","conj"},{"cprojl","cproj"},
     // _nolock 版本：串流鎖可遞迴（_lock_file 持有者可再進入），呼叫端已持鎖時共用加鎖版本仍是同一語義。
     {"_fclose_nolock","fclose"},{"_fflush_nolock","fflush"},{"_fgetc_nolock","fgetc"},{"_fgetwc_nolock","fgetwc"},{"_fputc_nolock","fputc"},
-    {"_fputwc_nolock","fputwc"},{"_fread_nolock","fread"},{"_fseek_nolock","fseek"},{"_fseeki64_nolock","_fseeki64"},{"_ftell_nolock","ftell"},
-    {"_ftelli64_nolock","_ftelli64"},{"_fwrite_nolock","fwrite"},{"_getc_nolock","getc"},{"_getwc_nolock","fgetwc"},{"_putc_nolock","fputc"},
+    {"_fputwc_nolock","fputwc"},{"_fread_nolock","fread"},
+    {"_fwrite_nolock","fwrite"},{"_getc_nolock","getc"},{"_getwc_nolock","fgetwc"},{"_putc_nolock","fputc"},
     {"_putwc_nolock","fputwc"},{"_ungetc_nolock","ungetc"},{"_ungetwc_nolock","ungetwc"},
-    // C／POSIX locale 下大小寫轉換、排序鍵與多位元組轉換的 _l 版本不受 locale 參數影響（多出的參數由呼叫端清理）。
-    {"_strlwr_l","_strlwr"},{"_strlwr_s_l","_strlwr_s"},{"_strupr_l","_strupr"},{"_strupr_s_l","_strupr_s"},
-    {"_wcslwr_l","_wcslwr"},{"_wcslwr_s_l","_wcslwr_s"},{"_wcsupr_l","_wcsupr"},{"_wcsupr_s_l","_wcsupr_s"},
-    {"_strxfrm_l","strxfrm"},{"_wcsxfrm_l","wcsxfrm"},{"_memicmp_l","_memicmp"},{"_wctomb_l","wctomb"},{"_wctomb_s_l","wctomb_s"},
-    {"_mbtowc_l","mbtowc"},{"_mblen_l","mblen"},{"_atodbl_l","_atodbl"},{"_atoflt_l","_atoflt"},{"_atoldbl_l","_atoldbl"},
+    // C／POSIX locale 下部分比較與多位元組轉換的 _l 版本不受 locale 參數影響（多出的參數由呼叫端清理）。
+    {"_wctomb_l","wctomb"},{"_wctomb_s_l","wctomb_s"},
+    {"_mbtowc_l","mbtowc"},{"_mblen_l","mblen"},
     // 同一操作的舊名稱與 ABI 相同的變體（Windows 的 long 為 32 位元；_set_controlfp 只是不使用 _controlfp 的回傳值）。
     {"_fgetchar","getchar"},{"_fputchar","putchar"},{"_copysignf","copysignf"},{"is_wctype","iswctype"},{"_set_controlfp","_controlfp"},
     {"scalbln","scalbn"},{"scalblnf","scalbnf"},{"scalblnl","scalbn"},{"_scalb","scalbn"},{"_scalbf","scalbnf"},{"remquol","remquo"},
@@ -113,7 +108,145 @@ inline std::string_view builtin_module_forwarder(std::string_view module){
     return {};
 }
 inline constexpr ServiceExportAlias service_export_aliases[]{
+    // VC11／VC12 的 release CRT 在建構失敗時以一般 heap 釋放配置。
+    // blockType、file、line 屬於 placement new 的配對簽名，cdecl 由呼叫端清理。
+#define CRT_PLACEMENT_DELETE(dll, op) \
+    {dll, op "@YAXPAXHPBDH@Z", dll, "free", AliasArchitecture::X86}, \
+    {dll, op "@YAXPEAXHPEBDH@Z", dll, "free", AliasArchitecture::X64},
+    CRT_PLACEMENT_DELETE("msvcr110.dll", "??3")
+    CRT_PLACEMENT_DELETE("msvcr110.dll", "??_V")
+    CRT_PLACEMENT_DELETE("msvcr120.dll", "??3")
+    CRT_PLACEMENT_DELETE("msvcr120.dll", "??_V")
+#undef CRT_PLACEMENT_DELETE
+    {"oledlg.dll","OleUIAddVerbMenuA","internal-comctl-array","AddVerbMenuA"},
+    {"oledlg.dll","OleUIAddVerbMenuW","internal-comctl-array","AddVerbMenuW"},
+    {"oleaut32.dll","OleCreatePropertyFrame","internal-comctl-array","FrameFromArgs"},
+    {"oleaut32.dll","OleCreatePropertyFrameIndirect","internal-comctl-array","FrameFromParams"},
+// 由相同的客體 ABI 入口提供一般轉換及帶預設值的屬性讀取。
+#define PROPSYS_GUEST(name) {"propsys.dll",#name,"internal-propsys-scalar",#name},
+#define PROPSYS_NUMERIC(type) PROPSYS_GUEST(VariantTo##type) PROPSYS_GUEST(VariantTo##type##WithDefault) PROPSYS_GUEST(PropVariantTo##type##WithDefault)
+    PROPSYS_NUMERIC(Int16) PROPSYS_NUMERIC(UInt16) PROPSYS_NUMERIC(Int32) PROPSYS_NUMERIC(UInt32)
+    PROPSYS_NUMERIC(Int64) PROPSYS_NUMERIC(UInt64) PROPSYS_NUMERIC(Double) PROPSYS_NUMERIC(Boolean)
+    PROPSYS_GUEST(InitVariantFromResource) PROPSYS_GUEST(InitPropVariantFromResource)
+    PROPSYS_GUEST(VariantToBuffer)
+#define PROPSYS_SEQUENCE(type) PROPSYS_GUEST(InitPropVariantFrom##type##Vector) PROPSYS_GUEST(InitVariantFrom##type##Array)
+    PROPSYS_SEQUENCE(Int16) PROPSYS_SEQUENCE(UInt16) PROPSYS_SEQUENCE(Int32) PROPSYS_SEQUENCE(UInt32)
+    PROPSYS_SEQUENCE(Int64) PROPSYS_SEQUENCE(UInt64) PROPSYS_SEQUENCE(Double) PROPSYS_SEQUENCE(Boolean)
+    PROPSYS_SEQUENCE(FileTime) PROPSYS_GUEST(InitVariantFromStringArray) PROPSYS_GUEST(InitPropVariantFromFileTime)
+#define PROPSYS_EXTRACT_PAIR(prefix,type) PROPSYS_GUEST(prefix##To##type) PROPSYS_GUEST(prefix##To##type##Alloc)
+#define PROPSYS_ELEMENTS(type) PROPSYS_GUEST(PropVariantGet##type##Elem) PROPSYS_GUEST(VariantGet##type##Elem) \
+    PROPSYS_EXTRACT_PAIR(PropVariant,type##Vector) PROPSYS_EXTRACT_PAIR(Variant,type##Array)
+    PROPSYS_ELEMENTS(Int16) PROPSYS_ELEMENTS(UInt16) PROPSYS_ELEMENTS(Int32) PROPSYS_ELEMENTS(UInt32)
+    PROPSYS_ELEMENTS(Int64) PROPSYS_ELEMENTS(UInt64) PROPSYS_ELEMENTS(Double) PROPSYS_ELEMENTS(Boolean)
+    PROPSYS_EXTRACT_PAIR(PropVariant,FileTimeVector) PROPSYS_EXTRACT_PAIR(PropVariant,StringVector)
+    PROPSYS_EXTRACT_PAIR(Variant,StringArray) PROPSYS_GUEST(PropVariantGetFileTimeElem) PROPSYS_GUEST(VariantGetStringElem)
+    PROPSYS_GUEST(VariantGetElementCount) PROPSYS_GUEST(PropVariantGetElementCount)
+    PROPSYS_GUEST(InitPropVariantFromPropVariantVectorElem) PROPSYS_GUEST(InitVariantFromVariantArrayElem)
+    PROPSYS_GUEST(InitPropVariantFromStrRet) PROPSYS_GUEST(InitVariantFromStrRet)
+    PROPSYS_GUEST(PropVariantToStrRet) PROPSYS_GUEST(VariantToStrRet) PROPSYS_GUEST(VariantToStringAlloc)
+    PROPSYS_GUEST(VariantToDosDateTime) PROPSYS_GUEST(VariantToFileTime)
+    {"propsys.dll","PSCreateSimplePropertyChange","internal-propsys-scalar","GuestCreateSimplePropertyChange"},
+    {"propsys.dll","PSCreatePropertyChangeArray","internal-propsys-scalar","GuestCreatePropertyChangeArray"},
+    {"propsys.dll","PSCreateMultiplexPropertyStore","internal-propsys-scalar","GuestCreateMultiplexPropertyStore"},
+    {"propsys.dll","PSCreateDelayedMultiplexPropertyStore","internal-propsys-scalar","GuestCreateDelayedMultiplexPropertyStore"},
+    PROPSYS_GUEST(PSGetPropertyValue) PROPSYS_GUEST(PSSetPropertyValue) PROPSYS_GUEST(PSFormatPropertyValue)
+    PROPSYS_GUEST(ClearPropVariantArray) PROPSYS_GUEST(ClearVariantArray)
+    PROPSYS_GUEST(InitPropVariantFromStringAsVector) PROPSYS_GUEST(InitPropVariantVectorFromPropVariant)
+#undef PROPSYS_ELEMENTS
+#undef PROPSYS_EXTRACT_PAIR
+#undef PROPSYS_SEQUENCE
+#undef PROPSYS_NUMERIC
+#undef PROPSYS_GUEST
+// 兩版具名控制項函式的固定序號與名稱共用實際入口。
+#define COMCTL_NAMED_ENTRY(ordinal, name) \
+    {"comctl32.dll","#" #ordinal,"comctl32.dll",#name}, \
+    {"comctl32_v6.dll","#" #ordinal,"comctl32.dll",#name}, \
+    {"comctl32_v6.dll",#name,"comctl32.dll",#name},
+    COMCTL_NAMED_ENTRY(3, ShowHideMenuCtl)
+    COMCTL_NAMED_ENTRY(4, GetEffectiveClientRect)
+    COMCTL_NAMED_ENTRY(5, DrawStatusTextA)
+    COMCTL_NAMED_ENTRY(6, CreateStatusWindowA)
+    COMCTL_NAMED_ENTRY(7, CreateToolbar)
+    COMCTL_NAMED_ENTRY(16, CreateUpDownControl)
+    {"comctl32_v6.dll","CreateToolbarEx","comctl32.dll","CreateToolbarEx"},
+    COMCTL_NAMED_ENTRY(320, DSA_Create)
+    COMCTL_NAMED_ENTRY(321, DSA_Destroy)
+    COMCTL_NAMED_ENTRY(322, DSA_GetItem)
+    COMCTL_NAMED_ENTRY(323, DSA_GetItemPtr)
+    COMCTL_NAMED_ENTRY(324, DSA_InsertItem)
+    COMCTL_NAMED_ENTRY(325, DSA_SetItem)
+    COMCTL_NAMED_ENTRY(326, DSA_DeleteItem)
+    COMCTL_NAMED_ENTRY(327, DSA_DeleteAllItems)
+    COMCTL_NAMED_ENTRY(328, DPA_Create)
+    COMCTL_NAMED_ENTRY(329, DPA_Destroy)
+    COMCTL_NAMED_ENTRY(330, DPA_Grow)
+    COMCTL_NAMED_ENTRY(331, DPA_Clone)
+    COMCTL_NAMED_ENTRY(332, DPA_GetPtr)
+    COMCTL_NAMED_ENTRY(333, DPA_GetPtrIndex)
+    COMCTL_NAMED_ENTRY(334, DPA_InsertPtr)
+    COMCTL_NAMED_ENTRY(335, DPA_SetPtr)
+    COMCTL_NAMED_ENTRY(336, DPA_DeletePtr)
+    COMCTL_NAMED_ENTRY(337, DPA_DeleteAllPtrs)
+    COMCTL_NAMED_ENTRY(338, DPA_Sort)
+    COMCTL_NAMED_ENTRY(339, DPA_Search)
+    COMCTL_NAMED_ENTRY(340, DPA_CreateEx)
+    COMCTL_NAMED_ENTRY(385, DPA_EnumCallback)
+    COMCTL_NAMED_ENTRY(386, DPA_DestroyCallback)
+    COMCTL_NAMED_ENTRY(387, DSA_EnumCallback)
+    COMCTL_NAMED_ENTRY(388, DSA_DestroyCallback)
+#undef COMCTL_NAMED_ENTRY
+#define COMCTL_ARRAY_GUEST(key, name) \
+    {"comctl32.dll",key,"internal-comctl-array",#name}, \
+    {"comctl32_v6.dll",key,"internal-comctl-array",#name},
+    COMCTL_ARRAY_GUEST("MenuHelp", MenuHelp)
+    COMCTL_ARRAY_GUEST("#2", MenuHelp)
+    COMCTL_ARRAY_GUEST("#9", DPA_LoadStream)
+    COMCTL_ARRAY_GUEST("#10", DPA_SaveStream)
+    COMCTL_ARRAY_GUEST("#11", DPA_Merge)
+    COMCTL_ARRAY_GUEST("#71", ControlAlloc)
+    COMCTL_ARRAY_GUEST("#72", ControlReAlloc)
+    COMCTL_ARRAY_GUEST("#73", ControlFree)
+    COMCTL_ARRAY_GUEST("#74", ControlGetSize)
+    COMCTL_ARRAY_GUEST("#233", ControlGetStringA)
+    COMCTL_ARRAY_GUEST("#234", ControlSetStringA)
+    COMCTL_ARRAY_GUEST("#235", ControlGetStringW)
+    COMCTL_ARRAY_GUEST("#236", ControlSetStringW)
+    COMCTL_ARRAY_GUEST("DPA_GetSize", DPA_GetSize)
+    COMCTL_ARRAY_GUEST("DSA_GetSize", DSA_GetSize)
+    COMCTL_ARRAY_GUEST("DSA_Clone", DSA_Clone)
+#undef COMCTL_ARRAY_GUEST
+    {"comctl32_v6.dll","#341","comctl32.dll","#341"},{"comctl32_v6.dll","#342","comctl32.dll","#342"},
+// 各版 ATL 的 COM 輔助函式 ABI 相同，匯入、匯出列舉及依序號取址共用同一組服務。
+#define ATL_COM_ENTRY(dll, group, name, ordinal) {dll,#name,"internal-atl-" #group,#name},{dll,"#" #ordinal,"internal-atl-" #group,#name},
+#define ATL_COM_EXPORTS(dll) \
+    ATL_COM_ENTRY(dll, connection, AtlAdvise, 10) \
+    ATL_COM_ENTRY(dll, connection, AtlUnadvise, 11) \
+    ATL_COM_ENTRY(dll, marshal, AtlFreeMarshalStream, 12) \
+    ATL_COM_ENTRY(dll, marshal, AtlMarshalPtrInProc, 13) \
+    ATL_COM_ENTRY(dll, marshal, AtlUnmarshalPtr, 14) \
+    ATL_COM_ENTRY(dll, wait, AtlWaitWithMessageLoop, 24) \
+    ATL_COM_ENTRY(dll, metric, AtlHiMetricToPixel, 27) \
+    ATL_COM_ENTRY(dll, metric, AtlPixelToHiMetric, 28) \
+    ATL_COM_ENTRY(dll, interface, AtlComPtrAssign, 30) \
+    ATL_COM_ENTRY(dll, interface, AtlComQIPtrAssign, 31) \
+    ATL_COM_ENTRY(dll, interface, AtlInternalQueryInterface, 32)
+#define ATL_VERSIONED_ENTRY(dll,name,ordinal,target) {dll,#name,"internal-atl-config",target},{dll,"#" #ordinal,"internal-atl-config",target},
+#define ATL_RUNTIME(tag,dll,value) ATL_COM_EXPORTS(dll) ATL_VERSIONED_ENTRY(dll,AtlGetVersion,34,"AtlV" #tag)
+#define ATL_REG_RUNTIME(tag,dll,value,slot) ATL_RUNTIME(tag,dll,value) \
+    ATL_VERSIONED_ENTRY(dll,AtlSetPerUserRegistration,67,"AtlW" #tag) \
+    ATL_VERSIONED_ENTRY(dll,AtlGetPerUserRegistration,68,"AtlR" #tag)
+#include "atl_runtime_versions.inc"
+#undef ATL_REG_RUNTIME
+#undef ATL_RUNTIME
+#undef ATL_VERSIONED_ENTRY
+#undef ATL_COM_EXPORTS
+#undef ATL_COM_ENTRY
+    {"msvcr120_app.dll","_umask_s","msvcr120.dll","_umask_s"},
     {"msvcr120_app.dll","_strset_s","msvcr120.dll","_strset_s"},
+    {"msvcr120_app.dll","_findfirst32i64","msvcr120.dll","_findfirst32i64"},
+    {"msvcr120_app.dll","_findnext32i64","msvcr120.dll","_findnext32i64"},
+    {"msvcr120_app.dll","_wfindfirst32i64","msvcr120.dll","_wfindfirst32i64"},
+    {"msvcr120_app.dll","_wfindnext32i64","msvcr120.dll","_wfindnext32i64"},
     {"icuuc.dll","uset_add","icu.dll","uset_add"},
 #define ICU_ENUM_API(name,count) {"icuuc.dll",#name,"icu.dll",#name},
 #include "icu_enumeration_services.inc"
@@ -665,6 +798,14 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     // ntoskrnl：驅動宿主在呼叫端程序執行 x64 驅動，Interlocked、記憶體與 SEH／展開函式沿用使用者模式的同一實作。
     {"ntoskrnl.exe","InitializeSListHead","kernel32.dll","InitializeSListHead"},{"ntoskrnl.exe","InterlockedCompareExchange","kernel32.dll","InterlockedCompareExchange"},{"ntoskrnl.exe","InterlockedDecrement","kernel32.dll","InterlockedDecrement"},
     {"ntoskrnl.exe","InterlockedExchange","kernel32.dll","InterlockedExchange"},{"ntoskrnl.exe","InterlockedExchangeAdd","kernel32.dll","InterlockedExchangeAdd"},{"ntoskrnl.exe","InterlockedIncrement","kernel32.dll","InterlockedIncrement"},
+    // 舊版 iostream 以 cdecl 傳入臨界區段位址，與原地的 STL mutex 入口共用 ABI。
+    {"msvcirt.dll","_mtlock","msvcp80.dll","_Mtxlock"},
+    {"msvcirt.dll","_mtunlock","msvcp80.dll","_Mtxunlock"},
+    {"kernel32.dll","InterlockedCompareExchange64","internal-interlocked64","RtlInterlockedCompareExchange64",AliasArchitecture::X86},
+    {"kernelbase.dll","InterlockedCompareExchange64","internal-interlocked64","RtlInterlockedCompareExchange64",AliasArchitecture::X86},
+    {"ntdll.dll","RtlInterlockedCompareExchange64","internal-interlocked64","RtlInterlockedCompareExchange64",AliasArchitecture::X86},
+    {"ntoskrnl.exe","ExInterlockedCompareExchange64","internal-interlocked64","ExInterlockedCompareExchange64"},
+    {"ntoskrnl.exe","ExfInterlockedCompareExchange64","internal-interlocked64","ExfInterlockedCompareExchange64"},
 #define RTL_NAMED(name,args,wide) \
     {"ntdll.dll",#name,"internal-rtl-integer",#name,AliasArchitecture::X86}, \
     {"ntoskrnl.exe",#name,"internal-rtl-integer",#name,AliasArchitecture::X86},
@@ -685,6 +826,7 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"ntoskrnl.exe","RtlRestoreContext","kernel32.dll","RtlRestoreContext"},{"ntoskrnl.exe","RtlUnwind","kernel32.dll","RtlUnwind"},{"ntoskrnl.exe","RtlVirtualUnwind","kernel32.dll","RtlVirtualUnwind"},
     {"ntoskrnl.exe","RtlFormatMessage","ntdll.dll","RtlFormatMessage"},
     {"ntoskrnl.exe","RtlFormatMessageEx","ntdll.dll","RtlFormatMessageEx"},
+    {"shlwapi.dll","#16","shlwapi.dll","SHCreateThread"},
     {"shlwapi.dll","#362","advapi32.dll","GetUserNameW"},
     {"unicows.dll","IsBadStringPtrW","kernel32.dll","IsBadStringPtrW"},
     {"shlwapi.dll","#308","kernel32.dll","IsBadStringPtrW"},
@@ -961,13 +1103,6 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"security.dll","DecryptMessage","secur32.dll","DecryptMessage"},
     {"security.dll","SealMessage","secur32.dll","EncryptMessage"},
     {"security.dll","UnsealMessage","secur32.dll","DecryptMessage"},
-    {"security.dll","EnumerateSecurityPackagesA","secur32.dll","EnumerateSecurityPackagesA"},
-    {"security.dll","EnumerateSecurityPackagesW","secur32.dll","EnumerateSecurityPackagesW"},
-    {"security.dll","FreeContextBuffer","secur32.dll","FreeContextBuffer"},
-    {"security.dll","InitSecurityInterfaceA","secur32.dll","InitSecurityInterfaceA"},
-    {"security.dll","InitSecurityInterfaceW","secur32.dll","InitSecurityInterfaceW"},
-    {"security.dll","QuerySecurityPackageInfoA","secur32.dll","QuerySecurityPackageInfoA"},
-    {"security.dll","QuerySecurityPackageInfoW","secur32.dll","QuerySecurityPackageInfoW"},
     {"secur32.dll","LsaRegisterPolicyChangeNotification","advapi32.dll","LsaRegisterPolicyChangeNotification"},
     {"secur32.dll","LsaUnregisterPolicyChangeNotification","advapi32.dll","LsaUnregisterPolicyChangeNotification"},
     {"sspicli.dll","LsaRegisterPolicyChangeNotification","advapi32.dll","LsaRegisterPolicyChangeNotification"},
@@ -995,19 +1130,12 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"sspicli.dll","DecryptMessage","secur32.dll","DecryptMessage"},
     {"sspicli.dll","SealMessage","secur32.dll","EncryptMessage"},
     {"sspicli.dll","UnsealMessage","secur32.dll","DecryptMessage"},
-    {"sspicli.dll","EnumerateSecurityPackagesA","secur32.dll","EnumerateSecurityPackagesA"},
-    {"sspicli.dll","EnumerateSecurityPackagesW","secur32.dll","EnumerateSecurityPackagesW"},
-    {"sspicli.dll","FreeContextBuffer","secur32.dll","FreeContextBuffer"},
-    {"sspicli.dll","InitSecurityInterfaceA","secur32.dll","InitSecurityInterfaceA"},
-    {"sspicli.dll","InitSecurityInterfaceW","secur32.dll","InitSecurityInterfaceW"},
-    {"sspicli.dll","QuerySecurityPackageInfoA","secur32.dll","QuerySecurityPackageInfoA"},
-    {"sspicli.dll","QuerySecurityPackageInfoW","secur32.dll","QuerySecurityPackageInfoW"},
     {"sspicli.dll","GetUserNameExA","secur32.dll","GetUserNameExA"},
     {"sspicli.dll","GetUserNameExW","secur32.dll","GetUserNameExW"},
     {"shlwapi.dll","#68","kernel32.dll","FormatMessageW"},
     {"unicows.dll","FormatMessageW","kernel32.dll","FormatMessageW"},
     {"ntoskrnl.exe","RtlZeroMemory","ntdll.dll","RtlZeroMemory"},{"ntoskrnl.exe","VerSetConditionMask","kernel32.dll","VerSetConditionMask"},{"ntoskrnl.exe","__C_specific_handler","kernel32.dll","__C_specific_handler"},
-    {"ntoskrnl.exe","__chkstk","kernel32.dll","__chkstk"},{"ntoskrnl.exe","_local_unwind","msvcrt.dll","_local_unwind"},
+    {"ntoskrnl.exe","_local_unwind","msvcrt.dll","_local_unwind"},
     // ntoskrnl 的系統服務（Zw*／Nt*）與登錄、程序等 Rtl 函式：驅動宿主在呼叫端程序內執行驅動，沿用 ntdll 的同一實作；Zw* 對應同名的 Nt*。
     // 核心模式的 PreviousMode＝KernelMode（略過存取檢查、核心 handle）不另模擬，驅動以呼叫端程序的權杖與 handle 表執行。
     // 核心語義不同者不轉送：堆積（核心堆積與 pool）、RtlQueryRegistryValues（DIRECT 字串由 pool 配置、以 ExFreePool 釋放）與 Dbg*（驅動宿主自有的除錯輸出）。
@@ -1104,9 +1232,34 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"ntoskrnl.exe","RtlIpv6AddressToStringW","ntdll.dll","RtlIpv6AddressToStringW"},{"ntoskrnl.exe","RtlIpv6StringToAddressA","ntdll.dll","RtlIpv6StringToAddressA"},{"ntoskrnl.exe","RtlIpv6StringToAddressExA","ntdll.dll","RtlIpv6StringToAddressExA"},{"ntoskrnl.exe","RtlIpv6StringToAddressExW","ntdll.dll","RtlIpv6StringToAddressExW"},
     {"ntoskrnl.exe","RtlIpv6StringToAddressW","ntdll.dll","RtlIpv6StringToAddressW"},{"ntoskrnl.exe","RtlIsGenericTableEmpty","ntdll.dll","RtlIsGenericTableEmpty"},{"ntoskrnl.exe","RtlIsNameLegalDOS8Dot3","ntdll.dll","RtlIsNameLegalDOS8Dot3"},{"ntoskrnl.exe","RtlIsNormalizedString","ntdll.dll","RtlIsNormalizedString"},
     {"ntoskrnl.exe","RtlLargeIntegerToChar","ntdll.dll","RtlLargeIntegerToChar"},{"ntoskrnl.exe","RtlLengthRequiredSid","advapi32.dll","GetSidLengthRequired"},{"ntoskrnl.exe","RtlLengthSecurityDescriptor","advapi32.dll","GetSecurityDescriptorLength"},{"ntoskrnl.exe","RtlLengthSid","advapi32.dll","GetLengthSid"},
+    {"ntoskrnl.exe","KeQueryMaximumGroupCount","ntoskrnl.exe","KeQueryActiveGroupCount"},
+    {"ntoskrnl.exe","KeQueryMaximumProcessorCountEx","ntoskrnl.exe","KeQueryActiveProcessorCountEx"},
+    {"ndis.sys","NdisActiveGroupCount","ntoskrnl.exe","KeQueryActiveGroupCount"},
+    {"ndis.sys","NdisMaxGroupCount","ntoskrnl.exe","KeQueryActiveGroupCount"},
+    {"ndis.sys","NdisGroupActiveProcessorCount","ntoskrnl.exe","KeQueryActiveProcessorCountEx"},
+    {"ndis.sys","NdisGroupMaxProcessorCount","ntoskrnl.exe","KeQueryActiveProcessorCountEx"},
+    {"ndis.sys","NdisGroupActiveProcessorMask","ntoskrnl.exe","KeQueryGroupAffinity"},
+    {"ndis.sys","NdisSystemProcessorCount","ntoskrnl.exe","KeQueryMaximumProcessorCount"},
+    {"ndis.sys","NdisSystemActiveProcessorCount","ntoskrnl.exe","KeQueryActiveProcessorCount"},
+    {"ndis.sys","NdisCurrentProcessorIndex","ntoskrnl.exe","KeGetCurrentProcessorNumber"},
+    {"ndis.sys","NdisProcessorIndexToNumber","ntoskrnl.exe","KeGetProcessorNumberFromIndex"},
+    {"ndis.sys","NdisGetCurrentProcessorCounts","ntoskrnl.exe","ExGetCurrentProcessorCounts"},
+    {"ndis.sys","NdisGetCurrentProcessorCpuUsage","ntoskrnl.exe","ExGetCurrentProcessorCpuUsage"},
+    {"ndis.sys","NdisGetCurrentSystemTime","ntoskrnl.exe","KeQuerySystemTime"},
+    {"ndis.sys","NdisGetSharedDataAlignment","ntoskrnl.exe","KeGetRecommendedSharedDataAlignment"},
+    {"ntoskrnl.exe","ExLocalTimeToSystemTime","ntdll.dll","RtlLocalTimeToSystemTime"},
+    {"ntoskrnl.exe","ExSystemTimeToLocalTime","ntdll.dll","RtlSystemTimeToLocalTime"},
     {"ntoskrnl.exe","RtlLocalTimeToSystemTime","ntdll.dll","RtlLocalTimeToSystemTime"},{"ntoskrnl.exe","RtlLocateExtendedFeature","ntdll.dll","RtlLocateExtendedFeature"},{"ntoskrnl.exe","RtlLocateExtendedFeature2","ntdll.dll","RtlLocateExtendedFeature2"},{"ntoskrnl.exe","RtlLocateLegacyContext","ntdll.dll","RtlLocateLegacyContext"},
     {"ntoskrnl.exe","RtlLookupAtomInAtomTable","ntdll.dll","RtlLookupAtomInAtomTable"},{"ntoskrnl.exe","RtlLookupElementGenericTable","ntdll.dll","RtlLookupElementGenericTable"},{"ntoskrnl.exe","RtlLookupElementGenericTableAvl","ntdll.dll","RtlLookupElementGenericTableAvl"},{"ntoskrnl.exe","RtlMapGenericMask","advapi32.dll","MapGenericMask"},
     {"ntoskrnl.exe","RtlMultiByteToUnicodeN","ntdll.dll","RtlMultiByteToUnicodeN"},{"ntoskrnl.exe","RtlMultiByteToUnicodeSize","ntdll.dll","RtlMultiByteToUnicodeSize"},{"ntoskrnl.exe","RtlNormalizeString","ntdll.dll","RtlNormalizeString"},{"ntoskrnl.exe","RtlNtStatusToDosError","ntdll.dll","RtlNtStatusToDosError"},
+    {"ntoskrnl.exe","PfxInitialize","ntdll.dll","PfxInitialize"},
+    {"ntoskrnl.exe","PfxFindPrefix","ntdll.dll","PfxFindPrefix"},
+    {"ntoskrnl.exe","PfxInsertPrefix","ntdll.dll","PfxInsertPrefix"},
+    {"ntoskrnl.exe","PfxRemovePrefix","ntdll.dll","PfxRemovePrefix"},
+    {"ntoskrnl.exe","RtlDeleteElementGenericTableAvl","ntdll.dll","RtlDeleteElementGenericTableAvl"},
+    {"ntoskrnl.exe","RtlEnumerateGenericTableAvl","ntdll.dll","RtlEnumerateGenericTableAvl"},
+    {"ntoskrnl.exe","RtlGetElementGenericTableAvl","ntdll.dll","RtlGetElementGenericTableAvl"},
+    {"ntoskrnl.exe","RtlIsGenericTableEmptyAvl","ntdll.dll","RtlIsGenericTableEmptyAvl"},
     {"ntoskrnl.exe","RtlNtStatusToDosErrorNoTeb","ntdll.dll","RtlNtStatusToDosError"},{"ntoskrnl.exe","RtlNumberGenericTableElements","ntdll.dll","RtlNumberGenericTableElements"},{"ntoskrnl.exe","RtlNumberGenericTableElementsAvl","ntdll.dll","RtlNumberGenericTableElementsAvl"},{"ntoskrnl.exe","RtlNumberOfClearBits","ntdll.dll","RtlNumberOfClearBits"},
     {"ntoskrnl.exe","RtlNumberOfSetBits","ntdll.dll","RtlNumberOfSetBits"},{"ntoskrnl.exe","RtlOemStringToUnicodeSize","ntdll.dll","RtlOemStringToUnicodeSize"},{"ntoskrnl.exe","RtlOemStringToUnicodeString","ntdll.dll","RtlAnsiStringToUnicodeString"},{"ntoskrnl.exe","RtlOemToUnicodeN","ntdll.dll","RtlOemToUnicodeN"},
     {"ntoskrnl.exe","RtlPinAtomInAtomTable","ntdll.dll","RtlPinAtomInAtomTable"},{"ntoskrnl.exe","RtlPrefixString","ntdll.dll","RtlPrefixString"},{"ntoskrnl.exe","RtlPrefixUnicodeString","ntdll.dll","RtlPrefixUnicodeString"},{"ntoskrnl.exe","RtlQueryAtomInAtomTable","ntdll.dll","RtlQueryAtomInAtomTable"},
@@ -1145,6 +1298,9 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"ntoskrnl.exe","mbstowcs","msvcrt.dll","mbstowcs"},{"ntoskrnl.exe","memchr","msvcrt.dll","memchr"},{"ntoskrnl.exe","memcmp","msvcrt.dll","memcmp"},{"ntoskrnl.exe","memcpy","msvcrt.dll","memcpy"},
     {"ntoskrnl.exe","memcpy_s","msvcrt.dll","memcpy_s"},{"ntoskrnl.exe","memmove","msvcrt.dll","memmove"},{"ntoskrnl.exe","memmove_s","msvcrt.dll","memmove_s"},{"ntoskrnl.exe","memset","msvcrt.dll","memset"},
     {"ntoskrnl.exe","qsort","msvcrt.dll","qsort"},{"ntoskrnl.exe","qsort_s","msvcrt.dll","qsort_s"},{"ntoskrnl.exe","sprintf","msvcrt.dll","sprintf"},{"ntoskrnl.exe","sprintf_s","msvcrt.dll","sprintf_s"},
+    {"ntoskrnl.exe","_CIcos","msvcrt.dll","_CIcos",AliasArchitecture::X86},
+    {"ntoskrnl.exe","_CIsin","msvcrt.dll","_CIsin",AliasArchitecture::X86},
+    {"ntoskrnl.exe","_CIsqrt","msvcrt.dll","_CIsqrt",AliasArchitecture::X86},
     {"ntoskrnl.exe","sqrt","msvcrt.dll","sqrt"},{"ntoskrnl.exe","strcat","msvcrt.dll","strcat"},{"ntoskrnl.exe","strcat_s","msvcrt.dll","strcat_s"},{"ntoskrnl.exe","strchr","msvcrt.dll","strchr"},
     {"ntoskrnl.exe","strcmp","msvcrt.dll","strcmp"},{"ntoskrnl.exe","strcpy","msvcrt.dll","strcpy"},{"ntoskrnl.exe","strcpy_s","msvcrt.dll","strcpy_s"},{"ntoskrnl.exe","strlen","msvcrt.dll","strlen"},
     {"ntoskrnl.exe","strncat","msvcrt.dll","strncat"},{"ntoskrnl.exe","strncat_s","msvcrt.dll","strncat_s"},{"ntoskrnl.exe","strncmp","msvcrt.dll","strncmp"},{"ntoskrnl.exe","strncpy","msvcrt.dll","strncpy"},
@@ -1161,6 +1317,20 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"shell32.dll","#176","shell32.dll","SHSetInstanceExplorer"},
     {"windows.storage.dll","SHGetInstanceExplorer","shell32.dll","SHGetInstanceExplorer"},
     // SetProcessReference／GetProcessReference 即 SHSetInstanceExplorer／SHGetInstanceExplorer 的程序參照。
+    {"mlang.dll","#110","mlang.dll","IsConvertINetStringAvailable"},
+    {"mlang.dll","#111","mlang.dll","ConvertINetString"},
+    {"mlang.dll","#112","mlang.dll","ConvertINetUnicodeToMultiByte"},
+    {"mlang.dll","#113","mlang.dll","ConvertINetMultiByteToUnicode"},
+    {"mlang.dll","#120","mlang.dll","LcidToRfc1766A"},
+    {"mlang.dll","#121","mlang.dll","LcidToRfc1766W"},
+    {"mlang.dll","#122","mlang.dll","Rfc1766ToLcidA"},
+    {"mlang.dll","#123","mlang.dll","Rfc1766ToLcidW"},
+    {"shcore.dll","IStream_Copy","shlwapi.dll","IStream_Copy"},
+    {"shcore.dll","IStream_ReadStr","shlwapi.dll","IStream_ReadStr"},
+    {"shcore.dll","IStream_WriteStr","shlwapi.dll","IStream_WriteStr"},
+    {"shlwapi.dll","#568","shlwapi.dll","IStream_Copy"},
+    {"shlwapi.dll","#596","shlwapi.dll","IStream_ReadStr"},
+    {"shlwapi.dll","#597","shlwapi.dll","IStream_WriteStr"},
     {"shcore.dll","CommandLineToArgvW","shell32.dll","CommandLineToArgvW"},{"shcore.dll","IStream_Read","shlwapi.dll","IStream_Read"},{"shcore.dll","IStream_Reset","shlwapi.dll","IStream_Reset"},
     {"shcore.dll","IStream_Size","shlwapi.dll","IStream_Size"},{"shcore.dll","IStream_Write","shlwapi.dll","IStream_Write"},{"shcore.dll","IUnknown_AtomicRelease","shlwapi.dll","IUnknown_AtomicRelease"},
     {"shcore.dll","IUnknown_GetSite","shlwapi.dll","IUnknown_GetSite"},{"shcore.dll","IUnknown_Set","shlwapi.dll","IUnknown_Set"},{"shcore.dll","IUnknown_SetSite","shlwapi.dll","IUnknown_SetSite"},
@@ -1293,6 +1463,8 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     // kernelbase.dll 由 kernel32 承接（windows_api_set_host）。Windows 的 kernelbase 另匯出登錄、安全、字串／路徑、
     // 視窗字元分類、程序模組與版本資源等函式（advapi32／shlwapi／user32／psapi／version 轉送到它）；這些名稱指向原家族的同一實作，
     // 讓以 kernelbase 匯入或 GetProcAddress(kernelbase, …) 的程式解析到既有服務。
+    {"kernel32.dll","GetSecurityDescriptorRMControl","advapi32.dll","GetSecurityDescriptorRMControl"},
+    {"kernel32.dll","SetSecurityDescriptorRMControl","advapi32.dll","SetSecurityDescriptorRMControl"},
     {"kernel32.dll","AccessCheckByType","advapi32.dll","AccessCheckByType"},{"kernel32.dll","AddAccessAllowedObjectAce","advapi32.dll","AddAccessAllowedObjectAce"},{"kernel32.dll","AddAccessDeniedObjectAce","advapi32.dll","AddAccessDeniedObjectAce"},{"kernel32.dll","AddAuditAccessObjectAce","advapi32.dll","AddAuditAccessObjectAce"},{"kernel32.dll","ConvertToAutoInheritPrivateObjectSecurity","advapi32.dll","ConvertToAutoInheritPrivateObjectSecurity"},{"kernel32.dll","CreatePrivateObjectSecurity","advapi32.dll","CreatePrivateObjectSecurity"},{"kernel32.dll","CreatePrivateObjectSecurityEx","advapi32.dll","CreatePrivateObjectSecurityEx"},{"kernel32.dll","CreatePrivateObjectSecurityWithMultipleInheritance","advapi32.dll","CreatePrivateObjectSecurityWithMultipleInheritance"},{"kernel32.dll","DestroyPrivateObjectSecurity","advapi32.dll","DestroyPrivateObjectSecurity"},{"kernel32.dll","GetPrivateObjectSecurity","advapi32.dll","GetPrivateObjectSecurity"},{"kernel32.dll","SetPrivateObjectSecurity","advapi32.dll","SetPrivateObjectSecurity"},{"kernel32.dll","SetPrivateObjectSecurityEx","advapi32.dll","SetPrivateObjectSecurityEx"},
     // ntdll 的 NtdllDefWindowProc_A／W、NtdllDialogWndProc_A／W 是 user32 預設視窗與對話方塊程序的轉接入口，參數相同。
     {"ntdll.dll","NtdllDefWindowProc_A","user32.dll","DefWindowProcA"},{"ntdll.dll","NtdllDefWindowProc_W","user32.dll","DefWindowProcW"},
@@ -1421,11 +1593,25 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"msi.dll","#26","msi.dll","MsiDatabaseGetPrimaryKeysW"},
     {"msi.dll","#31","msi.dll","MsiDatabaseOpenViewA"},
     {"msi.dll","#32","msi.dll","MsiDatabaseOpenViewW"},
+    {"msi.dll","#36","msi.dll","MsiEnumClientsA"},
+    {"msi.dll","#37","msi.dll","MsiEnumClientsW"},
+    {"msi.dll","#40","msi.dll","MsiEnumComponentsA"},
+    {"msi.dll","#41","msi.dll","MsiEnumComponentsW"},
+    {"msi.dll","#44","msi.dll","MsiEnumProductsA"},
+    {"msi.dll","#45","msi.dll","MsiEnumProductsW"},
     {"msi.dll","#52","msi.dll","MsiGetDatabaseState"},
+    {"msi.dll","#65","msi.dll","MsiGetProductCodeA"},
+    {"msi.dll","#66","msi.dll","MsiGetProductCodeW"},
     {"msi.dll","#67","msi.dll","MsiGetProductInfoA"},
     {"msi.dll","#70","msi.dll","MsiGetProductInfoW"},
+    {"msi.dll","#81","msi.dll","MsiGetUserInfoA"},
+    {"msi.dll","#82","msi.dll","MsiGetUserInfoW"},
+    {"msi.dll","#89","msi.dll","MsiLocateComponentA"},
+    {"msi.dll","#90","msi.dll","MsiLocateComponentW"},
     {"msi.dll","#91","msi.dll","MsiOpenDatabaseA"},
     {"msi.dll","#92","msi.dll","MsiOpenDatabaseW"},
+    {"msi.dll","#112","msi.dll","MsiQueryProductStateA"},
+    {"msi.dll","#113","msi.dll","MsiQueryProductStateW"},
     {"msi.dll","#114","msi.dll","MsiRecordDataSize"},
     {"msi.dll","#115","msi.dll","MsiRecordGetFieldCount"},
     {"msi.dll","#116","msi.dll","MsiRecordGetInteger"},
@@ -1438,6 +1624,8 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"msi.dll","#123","msi.dll","MsiRecordSetStreamW"},
     {"msi.dll","#124","msi.dll","MsiRecordSetStringA"},
     {"msi.dll","#125","msi.dll","MsiRecordSetStringW"},
+    {"msi.dll","#156","msi.dll","MsiVerifyPackageA"},
+    {"msi.dll","#157","msi.dll","MsiVerifyPackageW"},
     {"msi.dll","#158","msi.dll","MsiViewClose"},
     {"msi.dll","#159","msi.dll","MsiViewExecute"},
     {"msi.dll","#160","msi.dll","MsiViewFetch"},
@@ -1447,8 +1635,16 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"msi.dll","#167","msi.dll","MsiRecordClearData"},
     {"msi.dll","#172","msi.dll","MsiGetComponentPathA"},
     {"msi.dll","#173","msi.dll","MsiGetComponentPathW"},
-    {"comctl32.dll","#372","shlwapi.dll","StrRStrIA"},
-    {"comctl32.dll","#373","shlwapi.dll","StrRStrIW"},
+    {"msi.dll","#194","msi.dll","MsiGetFileVersionA"},
+    {"msi.dll","#195","msi.dll","MsiGetFileVersionW"},
+    {"msi.dll","#204","msi.dll","MsiEnumRelatedProductsA"},
+    {"msi.dll","#205","msi.dll","MsiEnumRelatedProductsW"},
+    {"msi.dll","#218","msi.dll","MsiGetFileHashA"},
+    {"msi.dll","#219","msi.dll","MsiGetFileHashW"},
+    {"comctl32.dll","#376","internal-comctl-string","IntlStrEqWorkerA"},
+    {"comctl32.dll","#377","internal-comctl-string","IntlStrEqWorkerW"},
+    {"comctl32_v6.dll","#376","internal-comctl-string","IntlStrEqWorkerA"},
+    {"comctl32_v6.dll","#377","internal-comctl-string","IntlStrEqWorkerW"},
     {"comctl32.dll","#380","comctl32.dll","LoadIconMetric"},
     {"comctl32.dll","#381","comctl32.dll","LoadIconWithScaleDown"},
     {"ws2_32.dll","#1","ws2_32.dll","accept"},
@@ -2231,6 +2427,10 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"comctl32.dll","FlatSB_SetScrollInfo","user32.dll","SetScrollInfo"},{"comctl32.dll","FlatSB_SetScrollPos","user32.dll","SetScrollPos"},
     {"comctl32.dll","FlatSB_SetScrollRange","user32.dll","SetScrollRange"},{"comctl32.dll","FlatSB_ShowScrollBar","user32.dll","ShowScrollBar"},
     // 無後綴的舊名稱是 ANSI 版本。
+    {"comctl32_v6.dll","CreateStatusWindow","comctl32.dll","CreateStatusWindowA"},
+    {"comctl32_v6.dll","CreateStatusWindowW","comctl32.dll","CreateStatusWindowW"},
+    {"comctl32_v6.dll","DrawStatusText","comctl32.dll","DrawStatusTextA"},
+    {"comctl32_v6.dll","DrawStatusTextW","comctl32.dll","DrawStatusTextW"},
     {"comctl32.dll","CreateStatusWindow","comctl32.dll","CreateStatusWindowA"},{"comctl32.dll","DrawStatusText","comctl32.dll","DrawStatusTextA"},
     {"comctl32.dll","PropertySheet","comctl32.dll","PropertySheetA"},{"comctl32.dll","CreatePropertySheetPage","comctl32.dll","CreatePropertySheetPageA"},
     {"comctl32.dll","ImageList_LoadImage","comctl32.dll","ImageList_LoadImageA"},
@@ -2240,8 +2440,27 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     // Win9x 的內部名稱：與 TlsAlloc／TlsFree 同一實作。
     {"kernel32.dll","TlsAllocInternal","kernel32.dll","TlsAlloc"},{"kernel32.dll","TlsFreeInternal","kernel32.dll","TlsFree"},
     // MRU 清單只以序號公開的入口。
-    {"comctl32.dll","#152","comctl32.dll","FreeMRUList"},{"comctl32.dll","#400","comctl32.dll","CreateMRUListW"},
-    {"comctl32.dll","#401","comctl32.dll","AddMRUStringW"},{"comctl32.dll","#403","comctl32.dll","EnumMRUListW"},
+    // 最近使用清單的兩版 DLL 共用同一組服務。只有三個寬字元入口另有公開名稱。
+#define COMCTL_MRU_ORDINAL(n, family, name) \
+    {"comctl32.dll","#" #n,family,#name},{"comctl32_v6.dll","#" #n,family,#name},
+    COMCTL_MRU_ORDINAL(151,"internal-comctl-mru",CreateMRUListA)
+    COMCTL_MRU_ORDINAL(152,"comctl32.dll",FreeMRUList)
+    COMCTL_MRU_ORDINAL(153,"internal-comctl-mru",AddMRUStringA)
+    COMCTL_MRU_ORDINAL(154,"internal-comctl-mru",EnumMRUListA)
+    COMCTL_MRU_ORDINAL(155,"internal-comctl-mru",FindMRUStringA)
+    COMCTL_MRU_ORDINAL(156,"internal-comctl-mru",DelMRUString)
+    COMCTL_MRU_ORDINAL(157,"internal-comctl-mru",CreateMRUListLazyA)
+    COMCTL_MRU_ORDINAL(167,"internal-comctl-mru",AddMRUData)
+    COMCTL_MRU_ORDINAL(169,"internal-comctl-mru",FindMRUData)
+    COMCTL_MRU_ORDINAL(400,"comctl32.dll",CreateMRUListW)
+    COMCTL_MRU_ORDINAL(401,"comctl32.dll",AddMRUStringW)
+    COMCTL_MRU_ORDINAL(402,"internal-comctl-mru",FindMRUStringW)
+    COMCTL_MRU_ORDINAL(403,"comctl32.dll",EnumMRUListW)
+    COMCTL_MRU_ORDINAL(404,"internal-comctl-mru",CreateMRUListLazyW)
+#undef COMCTL_MRU_ORDINAL
+    {"comctl32_v6.dll","CreateMRUListW","comctl32.dll","CreateMRUListW"},
+    {"comctl32_v6.dll","AddMRUStringW","comctl32.dll","AddMRUStringW"},
+    {"comctl32_v6.dll","EnumMRUListW","comctl32.dll","EnumMRUListW"},
     // comctl32 v6 只以序號公開的子類別函式。
     {"comctl32.dll","#410","comctl32.dll","SetWindowSubclass"},
     {"comctl32.dll","#411","comctl32.dll","GetWindowSubclass"},
@@ -2342,7 +2561,9 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"xinputuap.dll","XInputGetCapabilitiesEx","xinput1_4.dll","#108"},
     {"xinputuap.dll","#108","xinput1_4.dll","#108"},
     {"winspool.drv","#201","winspool.drv","GetDefaultPrinterA"},
+    {"winspool.drv","#202","winspool.drv","SetDefaultPrinterA"},
     {"winspool.drv","#203","winspool.drv","GetDefaultPrinterW"},
+    {"winspool.drv","#204","winspool.drv","SetDefaultPrinterW"},
     {"shlwapi.dll","#394","shell32.dll","SHChangeNotify"},
     {"unicows.dll","SHChangeNotify","shell32.dll","SHChangeNotify"},
     {"windows.storage.dll","SHChangeNotifyRegisterThread","shell32.dll","SHChangeNotifyRegisterThread"},
@@ -2461,6 +2682,11 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"shell32.dll","SHRegCloseKey","advapi32.dll","RegCloseKey"},{"shell32.dll","SHRegOpenKeyA","advapi32.dll","RegOpenKeyA"},{"shell32.dll","SHRegOpenKeyW","advapi32.dll","RegOpenKeyW"},
     {"shell32.dll","SHRegQueryValueA","advapi32.dll","RegQueryValueA"},{"shell32.dll","SHRegQueryValueW","advapi32.dll","RegQueryValueW"},
     {"shell32.dll","SHRegQueryValueExA","advapi32.dll","RegQueryValueExA"},{"shell32.dll","SHRegQueryValueExW","advapi32.dll","RegQueryValueExW"},{"shell32.dll","SHRegDeleteKeyW","advapi32.dll","RegDeleteKeyW"},
+    {"shell32.dll","#505","advapi32.dll","RegCloseKey"},
+    {"shell32.dll","#506","advapi32.dll","RegOpenKeyA"},{"shell32.dll","#507","advapi32.dll","RegOpenKeyW"},
+    {"shell32.dll","#508","advapi32.dll","RegQueryValueA"},{"shell32.dll","#509","advapi32.dll","RegQueryValueExA"},
+    {"shell32.dll","#510","advapi32.dll","RegQueryValueW"},{"shell32.dll","#511","advapi32.dll","RegQueryValueExW"},
+    {"shell32.dll","#512","advapi32.dll","RegDeleteKeyW"},
     {"shell32.dll","SHGetDiskFreeSpaceA","kernel32.dll","GetDiskFreeSpaceExA"},{"shell32.dll","SHGetDiskFreeSpaceExA","kernel32.dll","GetDiskFreeSpaceExA"},{"shell32.dll","SHGetDiskFreeSpaceExW","kernel32.dll","GetDiskFreeSpaceExW"},
     {"shcore.dll","#281","shell32.dll","#93"},
     {"shell32.dll","#164","shell32.dll","Win32DeleteFile"},
@@ -2480,6 +2706,7 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"shell32.dll","#53","shell32.dll","DoEnvironmentSubstW"},
     {"shell32.dll","DoEnvironmentSubst","shell32.dll","DoEnvironmentSubstW"},
     {"shell32.dll","SHAlloc","ole32.dll","CoTaskMemAlloc"},{"shell32.dll","SHFree","ole32.dll","CoTaskMemFree"},
+    {"shell32.dll","#195","ole32.dll","CoTaskMemFree"},{"shell32.dll","#196","ole32.dll","CoTaskMemAlloc"},
     {"shell32.dll","StrChrA","shlwapi.dll","StrChrA"},
     {"shell32.dll","StrChrIA","shlwapi.dll","StrChrIA"},
     {"shell32.dll","StrChrIW","shlwapi.dll","StrChrIW"},
@@ -2859,6 +3086,218 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     // ntdll 的 CRT 子集與 msvcrt 同 ABI：swprintf／_swprintf／_vswprintf 為不帶 count 的舊式版本。
     {"ntdll.dll","__iscsym","msvcrt.dll","__iscsym"},{"ntdll.dll","__iscsymf","msvcrt.dll","__iscsymf"},{"ntdll.dll","__toascii","msvcrt.dll","__toascii"},
     {"msvcrtd.dll","__iscsym","msvcrt.dll","__iscsym"},{"msvcrtd.dll","__iscsymf","msvcrt.dll","__iscsymf"},
+#define DEBUG_CRT_EXPORT(name) {"msvcrtd.dll", #name, "msvcrt.dll", #name},
+#define CRT_INTEGER_TEXT(name,unit,input,bits,sign,wide) DEBUG_CRT_EXPORT(name)
+#include "crt_integer_text_entries.inc"
+#undef CRT_INTEGER_TEXT
+    DEBUG_CRT_EXPORT(bsearch)
+    DEBUG_CRT_EXPORT(qsort)
+    DEBUG_CRT_EXPORT(_chdir)
+    DEBUG_CRT_EXPORT(_wchdir)
+    DEBUG_CRT_EXPORT(_chdrive)
+    DEBUG_CRT_EXPORT(_fullpath)
+    DEBUG_CRT_EXPORT(_wfullpath)
+    DEBUG_CRT_EXPORT(_getcwd)
+    DEBUG_CRT_EXPORT(_wgetcwd)
+    DEBUG_CRT_EXPORT(_getdcwd)
+    DEBUG_CRT_EXPORT(_wgetdcwd)
+    DEBUG_CRT_EXPORT(_getdrive)
+    DEBUG_CRT_EXPORT(_getdiskfree)
+    DEBUG_CRT_EXPORT(_makepath)
+    DEBUG_CRT_EXPORT(_wmakepath)
+    DEBUG_CRT_EXPORT(_splitpath)
+    DEBUG_CRT_EXPORT(_wsplitpath)
+    DEBUG_CRT_EXPORT(_filelength)
+    DEBUG_CRT_EXPORT(_filelengthi64)
+    // 低階檔案描述元沿用同一 CRT 開啟檔案表、分享及轉碼狀態。
+    DEBUG_CRT_EXPORT(_chsize)
+    DEBUG_CRT_EXPORT(_close)
+    DEBUG_CRT_EXPORT(_commit)
+    DEBUG_CRT_EXPORT(_dup)
+    DEBUG_CRT_EXPORT(_dup2)
+    DEBUG_CRT_EXPORT(_eof)
+    DEBUG_CRT_EXPORT(_get_osfhandle)
+    DEBUG_CRT_EXPORT(_isatty)
+    DEBUG_CRT_EXPORT(_locking)
+    DEBUG_CRT_EXPORT(_open_osfhandle)
+    DEBUG_CRT_EXPORT(_read)
+    DEBUG_CRT_EXPORT(_setmode)
+    DEBUG_CRT_EXPORT(_umask)
+    DEBUG_CRT_EXPORT(_write)
+    DEBUG_CRT_EXPORT(_lseek)
+    DEBUG_CRT_EXPORT(_lseeki64)
+    DEBUG_CRT_EXPORT(_tell)
+    DEBUG_CRT_EXPORT(_telli64)
+    DEBUG_CRT_EXPORT(fgetpos)
+    DEBUG_CRT_EXPORT(fseek)
+    DEBUG_CRT_EXPORT(fsetpos)
+    DEBUG_CRT_EXPORT(ftell)
+    DEBUG_CRT_EXPORT(rewind)
+    DEBUG_CRT_EXPORT(_errno)
+    DEBUG_CRT_EXPORT(__doserrno)
+    DEBUG_CRT_EXPORT(abs)
+    DEBUG_CRT_EXPORT(labs)
+    DEBUG_CRT_EXPORT(div)
+    DEBUG_CRT_EXPORT(ldiv)
+    DEBUG_CRT_EXPORT(_rotl)
+    DEBUG_CRT_EXPORT(_rotr)
+    DEBUG_CRT_EXPORT(_lrotl)
+    DEBUG_CRT_EXPORT(_lrotr)
+    DEBUG_CRT_EXPORT(_memccpy)
+    DEBUG_CRT_EXPORT(_memicmp)
+    DEBUG_CRT_EXPORT(_strnset)
+    DEBUG_CRT_EXPORT(_strrev)
+    DEBUG_CRT_EXPORT(_strset)
+    DEBUG_CRT_EXPORT(_swab)
+    DEBUG_CRT_EXPORT(_wcsnset)
+    DEBUG_CRT_EXPORT(_wcsrev)
+    DEBUG_CRT_EXPORT(_wcsset)
+    DEBUG_CRT_EXPORT(memchr)
+    DEBUG_CRT_EXPORT(memcmp)
+    DEBUG_CRT_EXPORT(memcpy)
+    DEBUG_CRT_EXPORT(memmove)
+    DEBUG_CRT_EXPORT(memset)
+    DEBUG_CRT_EXPORT(strcat)
+    DEBUG_CRT_EXPORT(strchr)
+    DEBUG_CRT_EXPORT(strcmp)
+    DEBUG_CRT_EXPORT(strcpy)
+    DEBUG_CRT_EXPORT(strcspn)
+    DEBUG_CRT_EXPORT(strlen)
+    DEBUG_CRT_EXPORT(strncat)
+    DEBUG_CRT_EXPORT(strncmp)
+    DEBUG_CRT_EXPORT(strncpy)
+    DEBUG_CRT_EXPORT(strpbrk)
+    DEBUG_CRT_EXPORT(strrchr)
+    DEBUG_CRT_EXPORT(strspn)
+    DEBUG_CRT_EXPORT(strstr)
+    DEBUG_CRT_EXPORT(wcscat)
+    DEBUG_CRT_EXPORT(wcschr)
+    DEBUG_CRT_EXPORT(wcscmp)
+    DEBUG_CRT_EXPORT(wcscpy)
+    DEBUG_CRT_EXPORT(wcscspn)
+    DEBUG_CRT_EXPORT(wcslen)
+    DEBUG_CRT_EXPORT(wcsncat)
+    DEBUG_CRT_EXPORT(wcsncmp)
+    DEBUG_CRT_EXPORT(wcsncpy)
+    DEBUG_CRT_EXPORT(wcspbrk)
+    DEBUG_CRT_EXPORT(wcsrchr)
+    DEBUG_CRT_EXPORT(wcsspn)
+    DEBUG_CRT_EXPORT(wcsstr)
+    DEBUG_CRT_EXPORT(__isascii)
+    DEBUG_CRT_EXPORT(__toascii)
+    DEBUG_CRT_EXPORT(_isctype)
+    DEBUG_CRT_EXPORT(_tolower)
+    DEBUG_CRT_EXPORT(_toupper)
+    DEBUG_CRT_EXPORT(is_wctype)
+    DEBUG_CRT_EXPORT(isalnum)
+    DEBUG_CRT_EXPORT(isalpha)
+    DEBUG_CRT_EXPORT(iscntrl)
+    DEBUG_CRT_EXPORT(isdigit)
+    DEBUG_CRT_EXPORT(isgraph)
+    DEBUG_CRT_EXPORT(isleadbyte)
+    DEBUG_CRT_EXPORT(islower)
+    DEBUG_CRT_EXPORT(isprint)
+    DEBUG_CRT_EXPORT(ispunct)
+    DEBUG_CRT_EXPORT(isspace)
+    DEBUG_CRT_EXPORT(isupper)
+    DEBUG_CRT_EXPORT(iswalnum)
+    DEBUG_CRT_EXPORT(iswalpha)
+    DEBUG_CRT_EXPORT(iswascii)
+    DEBUG_CRT_EXPORT(iswcntrl)
+    DEBUG_CRT_EXPORT(iswctype)
+    DEBUG_CRT_EXPORT(iswdigit)
+    DEBUG_CRT_EXPORT(iswgraph)
+    DEBUG_CRT_EXPORT(iswlower)
+    DEBUG_CRT_EXPORT(iswprint)
+    DEBUG_CRT_EXPORT(iswpunct)
+    DEBUG_CRT_EXPORT(iswspace)
+    DEBUG_CRT_EXPORT(iswupper)
+    DEBUG_CRT_EXPORT(iswxdigit)
+    DEBUG_CRT_EXPORT(isxdigit)
+    DEBUG_CRT_EXPORT(tolower)
+    DEBUG_CRT_EXPORT(toupper)
+    DEBUG_CRT_EXPORT(towlower)
+    DEBUG_CRT_EXPORT(towupper)
+    DEBUG_CRT_EXPORT(_strlwr)
+    DEBUG_CRT_EXPORT(_strupr)
+    DEBUG_CRT_EXPORT(_wcslwr)
+    DEBUG_CRT_EXPORT(_wcsupr)
+    DEBUG_CRT_EXPORT(_stricoll)
+    DEBUG_CRT_EXPORT(_strncoll)
+    DEBUG_CRT_EXPORT(_strnicoll)
+    DEBUG_CRT_EXPORT(_wcsicoll)
+    DEBUG_CRT_EXPORT(_wcsncoll)
+    DEBUG_CRT_EXPORT(_wcsnicoll)
+    DEBUG_CRT_EXPORT(strcoll)
+    DEBUG_CRT_EXPORT(strxfrm)
+    DEBUG_CRT_EXPORT(wcscoll)
+    DEBUG_CRT_EXPORT(wcsxfrm)
+    DEBUG_CRT_EXPORT(_strcmpi)
+    DEBUG_CRT_EXPORT(_stricmp)
+    DEBUG_CRT_EXPORT(_strnicmp)
+    DEBUG_CRT_EXPORT(_wcsicmp)
+    DEBUG_CRT_EXPORT(_wcsnicmp)
+    // 除錯 CRT 的同型 x87 運算、浮點環境與分解入口共用既有服務及常駐實作。
+    DEBUG_CRT_EXPORT(ceil)
+    DEBUG_CRT_EXPORT(floor)
+    DEBUG_CRT_EXPORT(frexp)
+    DEBUG_CRT_EXPORT(ldexp)
+    DEBUG_CRT_EXPORT(modf)
+    DEBUG_CRT_EXPORT(_scalb)
+    DEBUG_CRT_EXPORT(_logb)
+    DEBUG_CRT_EXPORT(_nextafter)
+    DEBUG_CRT_EXPORT(_hypot)
+    DEBUG_CRT_EXPORT(_cabs)
+    DEBUG_CRT_EXPORT(_ftol)
+    DEBUG_CRT_EXPORT(_clearfp)
+    DEBUG_CRT_EXPORT(_control87)
+    DEBUG_CRT_EXPORT(_controlfp)
+    DEBUG_CRT_EXPORT(_statusfp)
+    {"msvcrtd.dll","_adjust_fdiv","msvcrt.dll","_adjust_fdiv",AliasArchitecture::X86},
+    DEBUG_CRT_EXPORT(_fpreset)
+    DEBUG_CRT_EXPORT(__fpecode)
+    DEBUG_CRT_EXPORT(__pxcptinfoptrs)
+    DEBUG_CRT_EXPORT(acos)
+    DEBUG_CRT_EXPORT(_CIacos)
+    DEBUG_CRT_EXPORT(asin)
+    DEBUG_CRT_EXPORT(_CIasin)
+    DEBUG_CRT_EXPORT(atan)
+    DEBUG_CRT_EXPORT(_CIatan)
+    DEBUG_CRT_EXPORT(atan2)
+    DEBUG_CRT_EXPORT(_CIatan2)
+    DEBUG_CRT_EXPORT(cos)
+    DEBUG_CRT_EXPORT(_CIcos)
+    DEBUG_CRT_EXPORT(cosh)
+    DEBUG_CRT_EXPORT(_CIcosh)
+    DEBUG_CRT_EXPORT(exp)
+    DEBUG_CRT_EXPORT(_CIexp)
+    DEBUG_CRT_EXPORT(fmod)
+    DEBUG_CRT_EXPORT(_CIfmod)
+    DEBUG_CRT_EXPORT(log)
+    DEBUG_CRT_EXPORT(_CIlog)
+    DEBUG_CRT_EXPORT(log10)
+    DEBUG_CRT_EXPORT(_CIlog10)
+    DEBUG_CRT_EXPORT(pow)
+    DEBUG_CRT_EXPORT(_CIpow)
+    DEBUG_CRT_EXPORT(sin)
+    DEBUG_CRT_EXPORT(_CIsin)
+    DEBUG_CRT_EXPORT(sinh)
+    DEBUG_CRT_EXPORT(_CIsinh)
+    DEBUG_CRT_EXPORT(sqrt)
+    DEBUG_CRT_EXPORT(_CIsqrt)
+    DEBUG_CRT_EXPORT(tan)
+    DEBUG_CRT_EXPORT(_CItan)
+    DEBUG_CRT_EXPORT(tanh)
+    DEBUG_CRT_EXPORT(_CItanh)
+    DEBUG_CRT_EXPORT(_finite)
+    DEBUG_CRT_EXPORT(_isnan)
+    DEBUG_CRT_EXPORT(_fpclass)
+    DEBUG_CRT_EXPORT(_chgsign)
+    DEBUG_CRT_EXPORT(_copysign)
+    DEBUG_CRT_EXPORT(fabs)
+    {"msvcrtd.dll","_mktemp","msvcrt.dll","_mktemp",AliasArchitecture::X86},
+    {"msvcrtd.dll","_wmktemp","msvcrt.dll","_wmktemp",AliasArchitecture::X86},
+#undef DEBUG_CRT_EXPORT
     {"msvcrtd.dll","_lfind","msvcrt.dll","_lfind"},{"msvcrtd.dll","_lsearch","msvcrt.dll","_lsearch"},
     {"ntdll.dll","_lfind","msvcrt.dll","_lfind"},{"ntdll.dll","_memccpy","msvcrt.dll","_memccpy"},{"ntdll.dll","_swprintf","msvcrt.dll","_swprintf"},
     {"ntdll.dll","_tolower","msvcrt.dll","_tolower"},{"ntdll.dll","_toupper","msvcrt.dll","_toupper"},{"ntdll.dll","_vswprintf","msvcrt.dll","_vswprintf"},
@@ -2869,7 +3308,8 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"ntdll.dll","_CIsin","msvcrt.dll","_CIsin"},
     {"ntdll.dll","_CIsqrt","msvcrt.dll","_CIsqrt"},
     {"ntdll.dll","__isascii","msvcrt.dll","__isascii"},
-    {"ntdll.dll","_allmul","msvcrt.dll","_allmul"},
+    {"ntdll.dll","_allmul","msvcrt.dll","_allmul",AliasArchitecture::X86},
+    {"ntoskrnl.exe","_allmul","msvcrt.dll","_allmul",AliasArchitecture::X86},
     {"ntdll.dll","_atoi64","msvcrt.dll","_atoi64"},
     {"ntdll.dll","_errno","msvcrt.dll","_errno"},
     {"ntdll.dll","_ftol","msvcrt.dll","_ftol"},
@@ -3020,7 +3460,6 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"ntdll.dll","wcsrchr","msvcrt.dll","wcsrchr"},
     {"ntdll.dll","wcsspn","msvcrt.dll","wcsspn"},
     {"ntdll.dll","wcsstr","msvcrt.dll","wcsstr"},
-    {"ntdll.dll","wcstok","msvcrt.dll","wcstok"},
     {"ntdll.dll","wcstok_s","msvcrt.dll","wcstok_s"},
     {"ntdll.dll","wcstol","msvcrt.dll","wcstol"},
     {"ntdll.dll","wcstombs","msvcrt.dll","wcstombs"},
@@ -3038,7 +3477,14 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"ntdll.dll","RtlLookupFunctionEntry","kernel32.dll","RtlLookupFunctionEntry"},
     {"ntdll.dll","RtlVirtualUnwind","kernel32.dll","RtlVirtualUnwind"},
     {"ntdll.dll","RtlUnwindEx","kernel32.dll","RtlUnwindEx"},
-    {"ntdll.dll","__chkstk","kernel32.dll","__chkstk"},
+    {"ntdll.dll","_alloca_probe","internal-stack-probe","_chkstk",AliasArchitecture::X86},
+    {"ntdll.dll","_chkstk","internal-stack-probe","_chkstk",AliasArchitecture::X86},
+    {"ntoskrnl.exe","_alloca_probe","internal-stack-probe","_chkstk",AliasArchitecture::X86},
+    {"ntoskrnl.exe","_chkstk","internal-stack-probe","_chkstk",AliasArchitecture::X86},
+    {"ntdll.dll","__chkstk","internal-stack-probe","__chkstk",AliasArchitecture::X64},
+    {"ntoskrnl.exe","__chkstk","internal-stack-probe","__chkstk",AliasArchitecture::X64},
+    {"kernel32.dll","__chkstk","internal-stack-probe","__chkstk",AliasArchitecture::X64},
+    {"kernelbase.dll","__chkstk","internal-stack-probe","__chkstk",AliasArchitecture::X64},
     {"ntdll.dll","_local_unwind","msvcrt.dll","_local_unwind"},
     {"kernel32.dll","_local_unwind","msvcrt.dll","_local_unwind"},
     // crypt32 的 Unicode 包裝與 TLS 內部輔助：簽章與 kernel32／advapi32 相同，沿用同一實作。
@@ -3303,112 +3749,172 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
 };
 // UCRT 的 _o_ 匯出：Windows 元件使用、與無前綴名稱為同一實作的入口；只列名稱（不含前綴），由 resolve_service 去除前綴後解析。
 inline constexpr std::string_view ucrt_optional_exports[]{
-    "_Getdays", "_Getmonths", "_Gettnames", "_Strftime", "_W_Getdays", "_W_Getmonths", "_W_Gettnames", "_Wcsftime", "___lc_codepage_func",
-    "___lc_collate_cp_func", "___lc_locale_name_func", "___mb_cur_max_func", "__acrt_iob_func", "__conio_common_vcprintf",
-    "__conio_common_vcwprintf", "__daylight", "__dstbias", "__fpe_flt_rounds", "__p___argc", "__p___argv", "__p___wargv", "__p__acmdln",
-    "__p__commode", "__p__environ", "__p__fmode", "__p__mbcasemap", "__p__mbctype", "__p__pgmptr", "__p__wcmdln", "__p__wenviron", "__p__wpgmptr",
-    "__pctype_func", "__std_exception_copy", "__std_exception_destroy", "__std_type_info_destroy_list", "__std_type_info_name",
-    "__stdio_common_vfprintf", "__stdio_common_vfprintf_p", "__stdio_common_vfprintf_s", "__stdio_common_vfscanf",
-    "__stdio_common_vfwprintf", "__stdio_common_vfwprintf_p", "__stdio_common_vfwprintf_s", "__stdio_common_vfwscanf",
-    "__stdio_common_vsnprintf_s", "__stdio_common_vsnwprintf_s", "__stdio_common_vsprintf", "__stdio_common_vsprintf_p",
-    "__stdio_common_vsprintf_s", "__stdio_common_vsscanf", "__stdio_common_vswprintf", "__stdio_common_vswprintf_p",
-    "__stdio_common_vswprintf_s", "__stdio_common_vswscanf", "__timezone", "__tzname", "__wcserror", "_access", "_access_s",
-    "_aligned_free", "_aligned_malloc", "_aligned_msize", "_aligned_offset_malloc", "_aligned_offset_realloc", "_aligned_offset_recalloc",
-    "_aligned_realloc", "_aligned_recalloc", "_atodbl", "_atodbl_l", "_atof_l", "_atoflt", "_atoflt_l", "_atoi64", "_atoi64_l", "_atoi_l",
-    "_atol_l", "_atoldbl", "_atoldbl_l", "_atoll_l", "_beep", "_beginthread", "_beginthreadex", "_cabs", "_callnewh", "_calloc_base",
-    "_cexit", "_cgets", "_chdir", "_chdrive", "_chmod", "_chsize", "_chsize_s", "_close", "_commit", "_configthreadlocale",
-    "_configure_narrow_argv", "_configure_wide_argv", "_controlfp_s", "_cputs", "_cputws", "_creat", "_create_locale", "_crt_atexit",
-    "_ctime32_s", "_ctime64_s", "_cwait", "_dclass", "_difftime32", "_difftime64", "_dpcomp", "_dsign", "_dtest", "_dup", "_dup2",
-    "_dupenv_s", "_ecvt", "_ecvt_s", "_endthread", "_endthreadex", "_eof", "_errno", "_except1", "_execute_onexit_table", "_execv",
-    "_execve", "_execvp", "_execvpe", "_exit", "_expand", "_fclose_nolock", "_fcloseall", "_fcvt", "_fcvt_s", "_fdclass", "_fdopen",
-    "_fdpcomp", "_fdsign", "_fflush_nolock", "_fgetc_nolock", "_fgetchar", "_fgetwc_nolock", "_fgetwchar", "_filelength", "_filelengthi64",
-    "_fileno", "_findclose", "_findfirst32", "_findfirst64", "_findfirst64i32", "_findnext32", "_findnext64", "_findnext64i32", "_flushall",
-    "_fpclass", "_fpclassf", "_fputc_nolock", "_fputchar", "_fputwc_nolock", "_fputwchar", "_fread_nolock", "_fread_nolock_s", "_free_base",
-    "_free_locale", "_fseek_nolock", "_fseeki64", "_fseeki64_nolock", "_fsopen", "_fstat32", "_fstat32i64", "_fstat64", "_fstat64i32",
-    "_ftell_nolock", "_ftelli64", "_ftelli64_nolock", "_ftime32", "_ftime32_s", "_ftime64", "_ftime64_s", "_fullpath", "_futime32",
-    "_futime64", "_fwrite_nolock", "_gcvt", "_gcvt_s", "_get_daylight", "_get_doserrno", "_get_dstbias", "_get_errno", "_get_fmode",
-    "_get_printf_count_output", "_get_heap_handle", "_get_initial_narrow_environment", "_get_initial_wide_environment", "_get_invalid_parameter_handler",
-    "_get_narrow_winmain_command_line", "_get_osfhandle", "_get_pgmptr", "_get_stream_buffer_pointers", "_get_terminate",
-    "_get_thread_local_invalid_parameter_handler", "_get_timezone", "_get_tzname", "_get_wide_winmain_command_line", "_get_wpgmptr",
-    "_getc_nolock", "_getch", "_getch_nolock", "_getche", "_getche_nolock", "_getcwd", "_getdcwd", "_getdiskfree", "_getdllprocaddr",
-    "_getdrive", "_getdrives", "_getmbcp", "_getw", "_getwc_nolock", "_getwch", "_getwch_nolock", "_getwche", "_getwche_nolock", "_getws",
-    "_gmtime32", "_gmtime32_s", "_gmtime64", "_gmtime64_s", "_heapchk", "_heapmin", "_hypot", "_hypotf", "_i64toa", "_i64toa_s", "_i64tow",
-    "_i64tow_s", "_initialize_narrow_environment", "_initialize_onexit_table", "_initialize_wide_environment", "_invalid_parameter_noinfo",
-    "_invalid_parameter_noinfo_noreturn", "_isatty", "_isctype", "_isctype_l", "_isleadbyte_l", "_ismbbalnum", "_ismbbalnum_l", "_ismbbalpha", "_ismbbalpha_l",
-    "_ismbbblank", "_ismbbblank_l", "_ismbbgraph", "_ismbbgraph_l", "_ismbbkalnum", "_ismbbkalnum_l",
-    "_ismbbkana", "_ismbbkana_l", "_ismbbkprint", "_ismbbkprint_l", "_ismbbkpunct", "_ismbbkpunct_l",
-    "_ismbbprint", "_ismbbprint_l", "_ismbbpunct", "_ismbbpunct_l", "_ismbcblank", "_ismbcblank_l", "_ismbblead",
-    "_ismbblead_l", "_ismbbtrail", "_ismbbtrail_l", "_ismbcalnum", "_ismbcalnum_l", "_ismbcalpha", "_ismbcalpha_l", "_ismbcdigit",
-    "_ismbcdigit_l", "_ismbcgraph", "_ismbcgraph_l", "_ismbchira", "_ismbchira_l", "_ismbckata", "_ismbckata_l", "_ismbcl0", "_ismbcl0_l",
-    "_ismbcl1", "_ismbcl1_l", "_ismbcl2", "_ismbcl2_l", "_ismbclegal", "_ismbclegal_l", "_ismbclower_l", "_ismbcprint", "_ismbcprint_l",
-    "_ismbcpunct", "_ismbcpunct_l", "_ismbcspace", "_ismbcspace_l", "_ismbcsymbol", "_ismbcsymbol_l", "_ismbcupper", "_ismbcupper_l",
-    "_ismbslead", "_ismbslead_l", "_ismbstrail", "_ismbstrail_l", "_iswctype_l", "_itoa", "_itoa_s", "_itow", "_itow_s", "_j0", "_j1",
-    "_jn", "_kbhit", "_ldclass", "_ldpcomp", "_ldsign", "_ldtest", "_lfind", "_lfind_s", "_loaddll", "_localtime32", "_localtime32_s",
-    "_localtime64", "_localtime64_s", "_lock_file", "_locking", "_logb", "_logbf", "_lsearch", "_lsearch_s", "_lseek", "_lseeki64", "_ltoa", "_ltoa_s",
-    "_ltow", "_ltow_s", "_makepath", "_makepath_s", "_malloc_base", "_mbbtombc", "_mbbtombc_l", "_mbbtype", "_mbbtype_l", "_mbccpy",
-    "_mbccpy_l", "_mbccpy_s", "_mbccpy_s_l", "_mbcjistojms", "_mbcjistojms_l", "_mbcjmstojis", "_mbcjmstojis_l", "_mbclen", "_mbclen_l",
-    "_mbctohira", "_mbctohira_l", "_mbctokata", "_mbctokata_l", "_mbctolower", "_mbctolower_l", "_mbctombb", "_mbctombb_l", "_mbctoupper",
-    "_mbctoupper_l", "_mblen_l", "_mbsbtype", "_mbsbtype_l", "_mbscat_s", "_mbscat_s_l", "_mbschr", "_mbschr_l", "_mbscmp", "_mbscmp_l",
-    "_mbscoll", "_mbscoll_l", "_mbscpy_s", "_mbscpy_s_l", "_mbscspn", "_mbscspn_l", "_mbsdec", "_mbsdec_l", "_mbsicmp", "_mbsicmp_l",
-    "_mbsicoll", "_mbsicoll_l", "_mbsinc", "_mbsinc_l", "_mbslen", "_mbslen_l", "_mbslwr", "_mbslwr_l", "_mbslwr_s", "_mbslwr_s_l",
-    "_mbsnbcat", "_mbsnbcat_l", "_mbsnbcat_s", "_mbsnbcat_s_l", "_mbsnbcmp", "_mbsnbcnt", "_mbsnbcnt_l", "_mbsnbcoll", "_mbsnbcoll_l",
-    "_mbsnbcpy", "_mbsnbcpy_l", "_mbsnbcpy_s", "_mbsnbcpy_s_l", "_mbsnbicmp", "_mbsnbicmp_l", "_mbsnbicoll", "_mbsnbicoll_l", "_mbsnbset",
-    "_mbsnbset_l", "_mbsnbset_s", "_mbsnbset_s_l", "_mbsncat", "_mbsncat_l", "_mbsncat_s", "_mbsncat_s_l", "_mbsnccnt", "_mbsnccnt_l", "_mbsncmp", "_mbsncmp_l", "_mbsncpy", "_mbsncpy_l", "_mbsncpy_s",
-    "_mbsncpy_s_l", "_mbsncoll", "_mbsncoll_l", "_mbsnextc", "_mbsnextc_l", "_mbsnicmp", "_mbsnicmp_l", "_mbsnicoll", "_mbsnicoll_l", "_mbsninc", "_mbsninc_l", "_mbsnlen", "_mbsnlen_l", "_mbsnset", "_mbsnset_l", "_mbsnset_s", "_mbsnset_s_l",
-    "_mbspbrk", "_mbspbrk_l", "_mbsrchr", "_mbsrchr_l", "_mbsrev", "_mbsrev_l", "_mbsset", "_mbsset_l", "_mbsset_s", "_mbsset_s_l", "_mbsspn", "_mbsspn_l", "_mbsspnp",
-    "_mbsspnp_l", "_mbsstr", "_mbsstr_l", "_mbstok", "_mbstok_l", "_mbstok_s", "_mbstok_s_l", "_mbstowcs_l", "_mbstowcs_s_l", "_mbstrlen", "_mbstrlen_l", "_mbstrnlen", "_mbstrnlen_l",
-    "_mbsupr", "_mbsupr_l", "_mbsupr_s", "_mbsupr_s_l", "_mbtowc_l", "_memicmp", "_memicmp_l", "_mkdir", "_mkgmtime32", "_mkgmtime64",
-    "_mktemp", "_mktemp_s", "_mktime32", "_mktime64", "_msize", "_nextafter", "_nextafterf", "_open_osfhandle", "_pclose", "_pipe",
-    "_popen", "_purecall", "_putc_nolock", "_putch", "_putch_nolock", "_putenv", "_putenv_s", "_putw", "_putwc_nolock", "_putwch",
-    "_putwch_nolock", "_putws", "_read", "_realloc_base", "_recalloc", "_register_onexit_function", "_resetstkoflw", "_rmdir", "_rmtmp",
-    "_scalb", "_scalbf", "_searchenv", "_searchenv_s", "_seh_filter_dll", "_seh_filter_exe", "_set_abort_behavior", "_set_app_type",
-    "_set_doserrno", "_set_errno", "_set_fmode", "_set_printf_count_output", "_set_invalid_parameter_handler", "_set_new_handler", "_set_new_mode",
-    "_set_thread_local_invalid_parameter_handler", "_seterrormode", "_setmbcp", "_setmode", "_sleep", "_sopen", "_sopen_dispatch",
-    "_sopen_s", "_spawnv", "_spawnve", "_spawnvp", "_spawnvpe", "_splitpath", "_splitpath_s", "_stat32", "_stat32i64", "_stat64",
-    "_stat64i32", "_strcoll_l", "_strdate", "_strdate_s", "_strdup", "_strerror", "_strerror_s", "_strftime_l", "_stricmp", "_stricmp_l", "_stricoll",
-    "_stricoll_l", "_strlwr", "_strlwr_l", "_strlwr_s", "_strlwr_s_l", "_strncoll", "_strncoll_l", "_strnicmp", "_strnicmp_l", "_strnicoll",
-    "_strnicoll_l", "_strnset_s", "_strset_s", "_strtime", "_strtime_s", "_strtod_l", "_strtof_l", "_strtoi64", "_strtoi64_l", "_strtol_l", "_strtold_l",
-    "_strtoll_l", "_strtoui64", "_strtoui64_l", "_strtoul_l", "_strtoull_l", "_strupr", "_strupr_l", "_strupr_s", "_strupr_s_l",
-    "_strxfrm_l", "_swab", "_tell", "_telli64", "_timespec32_get", "_timespec64_get", "_tolower", "_tolower_l", "_toupper", "_toupper_l",
-    "_towlower_l", "_towupper_l", "_tzset", "_ui64toa", "_ui64toa_s", "_ui64tow", "_ui64tow_s", "_ultoa", "_ultoa_s", "_ultow", "_ultow_s",
-    "_umask", "_ungetc_nolock", "_ungetch", "_ungetch_nolock", "_ungetwc_nolock", "_ungetwch", "_ungetwch_nolock", "_unlink", "_unloaddll",
-    "_unlock_file", "_utime32", "_utime64", "_waccess", "_waccess_s", "_wasctime", "_wasctime_s", "_wchdir", "_wchmod", "_wcreat",
-    "_wcreate_locale", "_wcscoll_l", "_wcsdup", "_wcserror", "_wcserror_s", "_wcsftime_l", "_wcsicmp", "_wcsicmp_l", "_wcsicoll",
-    "_wcsicoll_l", "_wcslwr", "_wcslwr_l", "_wcslwr_s", "_wcslwr_s_l", "_wcsncoll", "_wcsncoll_l", "_wcsnicmp", "_wcsnicmp_l", "_wcsnicoll",
-    "_wcsnicoll_l", "_wcsnset", "_wcsnset_s", "_wcsset", "_wcsset_s", "_wcstod_l", "_wcstof_l", "_wcstoi64", "_wcstoi64_l", "_wcstol_l",
-    "_wcstold_l", "_wcstoll_l", "_wcstombs_l", "_wcstombs_s_l", "_wcstoui64", "_wcstoui64_l", "_wcstoul_l", "_wcstoull_l", "_wcsupr",
-    "_wcsupr_l", "_wcsupr_s", "_wcsupr_s_l", "_wcsxfrm_l", "_wctime32", "_wctime32_s", "_wctime64", "_wctime64_s", "_wctomb_l",
-    "_wctomb_s_l", "_wdupenv_s", "_wexecv", "_wexecve", "_wexecvp", "_wexecvpe", "_wfdopen", "_wfindfirst32", "_wfindfirst64",
-    "_wfindfirst64i32", "_wfindnext32", "_wfindnext64", "_wfindnext64i32", "_wfopen", "_wfopen_s", "_wfreopen", "_wfreopen_s", "_wfsopen",
-    "_wfullpath", "_wgetcwd", "_wgetdcwd", "_wgetenv", "_wgetenv_s", "_wmakepath", "_wmakepath_s", "_wmkdir", "_wmktemp", "_wmktemp_s",
-    "_wperror", "_wpopen", "_wputenv", "_wputenv_s", "_wremove", "_wrename", "_write", "_wrmdir", "_wsearchenv", "_wsearchenv_s",
-    "_wsetlocale", "_wsopen_dispatch", "_wsopen_s", "_wspawnv", "_wspawnve", "_wspawnvp", "_wspawnvpe", "_wsplitpath", "_wsplitpath_s",
-    "_wstat32", "_wstat32i64", "_wstat64", "_wstat64i32", "_wstrdate", "_wstrdate_s", "_wstrtime", "_wstrtime_s", "_wsystem", "_wtmpnam_s",
-    "_wtof", "_wtof_l", "_wtoi", "_wtoi64", "_wtoi64_l", "_wtoi_l", "_wtol", "_wtol_l", "_wtoll", "_wtoll_l", "_wunlink", "_wutime32",
-    "_wutime64", "_y0", "_y1", "_yn", "abort", "acos", "acosf", "acosh", "acoshf", "acoshl", "asctime", "asctime_s", "asin", "asinf",
-    "asinh", "asinhf", "asinhl", "atan", "atan2", "atan2f", "atanf", "atanh", "atanhf", "atanhl", "atof", "atoi", "atol", "atoll",
-    "bsearch", "bsearch_s", "btowc", "calloc", "cbrt", "cbrtf", "ceil", "ceilf", "clearerr", "clearerr_s", "cos", "cosf", "cosh", "coshf",
-    "erf", "erfc", "erfcf", "erfcl", "erff", "erfl", "exit", "exp", "exp2", "exp2f", "exp2l", "expf", "fabs", "fclose", "feof", "ferror",
-    "fflush", "fgetc", "fgetpos", "fgets", "fgetwc", "fgetws", "floor", "floorf", "fma", "fmaf", "fmal", "fmod", "fmodf", "fopen",
-    "fopen_s", "fputc", "fputs", "fputwc", "fputws", "fread", "fread_s", "free", "freopen", "freopen_s", "frexp", "fseek", "fsetpos",
-    "ftell", "fwrite", "getc", "getchar", "getenv", "getenv_s", "gets", "gets_s", "getwc", "getwchar", "hypot", "is_wctype", "isalnum",
-    "isalpha", "isblank", "iscntrl", "isdigit", "isgraph", "isleadbyte", "islower", "isprint", "ispunct", "isspace", "isupper", "iswalnum",
-    "iswalpha", "iswascii", "iswblank", "iswcntrl", "iswctype", "iswdigit", "iswgraph", "iswlower", "iswprint", "iswpunct", "iswspace",
-    "iswupper", "iswxdigit", "isxdigit", "ldexp", "lgamma", "lgammaf", "lgammal", "llrint", "llrintf", "llrintl", "llround", "llroundf",
-    "llroundl", "localeconv", "log", "log10", "log10f", "log1p", "log1pf", "log1pl", "log2", "log2f", "log2l", "logb", "logbf", "logbl",
-    "logf", "lrint", "lrintf", "lrintl", "lround", "lroundf", "lroundl", "malloc", "mblen", "mbrlen", "mbrtoc16", "mbrtoc32", "mbrtowc", "mbsnbcmp_l", "mbsrtowcs",
-    "mbsrtowcs_s", "mbstowcs", "mbstowcs_s", "mbtowc", "memcpy_s", "memset", "modf", "modff", "nan", "nanf", "nanl", "nearbyint",
-    "nearbyintf", "nearbyintl", "nextafter", "nextafterf", "nextafterl", "nexttoward", "nexttowardf", "nexttowardl", "pow", "powf", "putc",
-    "putchar", "puts", "putwc", "putwchar", "qsort", "qsort_s", "raise", "rand", "rand_s", "realloc", "remainder", "remainderf",
-    "remainderl", "remove", "remquo", "remquof", "remquol", "rename", "rewind", "rint", "rintf", "rintl", "round", "roundf", "roundl",
-    "scalbln", "scalblnf", "scalblnl", "scalbn", "scalbnf", "scalbnl", "set_terminate", "setbuf", "setlocale", "setvbuf", "sin", "sinf",
-    "sinh", "sinhf", "sqrt", "sqrtf", "srand", "strcat_s", "strcoll", "strcpy_s", "strerror", "strerror_s", "strftime", "strncat_s",
-    "strncpy_s", "strtod", "strtof", "strtok", "strtok_s", "strtol", "strtold", "strtoll", "strtoul", "strtoull", "system", "tan", "tanf",
-    "tanh", "tanhf", "terminate", "tgamma", "tgammaf", "tgammal", "tmpfile_s", "tmpnam_s", "tolower", "toupper", "towlower", "towupper",
-    "ungetc", "ungetwc", "wcrtomb", "wcrtomb_s", "wcscat_s", "wcscoll", "wcscpy", "wcscpy_s", "wcsftime", "wcsncat_s", "wcsncpy_s",
-    "wcsrtombs", "wcsrtombs_s", "wcstod", "wcstof", "wcstok", "wcstok_s", "wcstol", "wcstold", "wcstoll", "wcstombs", "wcstombs_s",
-    "wcstoul", "wcstoull", "wctob", "wctomb", "wctomb_s", "wmemcpy_s", "wmemmove_s",
+    "_CIacos", "_CIasin", "_CIatan", "_CIatan2", "_CIcos", "_CIcosh", "_CIexp", "_CIfmod", "_CIlog", "_CIlog10",
+    "_CIpow", "_CIsin", "_CIsinh", "_CIsqrt", "_CItan", "_CItanh", "_Getdays", "_Getmonths", "_Gettnames", "_Strftime",
+    "_W_Getdays", "_W_Getmonths", "_W_Gettnames", "_Wcsftime", "___lc_codepage_func", "___lc_collate_cp_func",
+    "___lc_locale_name_func", "___mb_cur_max_func", "__acrt_iob_func", "__conio_common_vcprintf",
+    "__conio_common_vcprintf_p", "__conio_common_vcprintf_s", "__conio_common_vcscanf", "__conio_common_vcwprintf",
+    "__conio_common_vcwprintf_p", "__conio_common_vcwprintf_s", "__conio_common_vcwscanf", "__daylight", "__dstbias",
+    "__fpe_flt_rounds", "__libm_sse2_acos", "__libm_sse2_acosf", "__libm_sse2_asin", "__libm_sse2_asinf",
+    "__libm_sse2_atan", "__libm_sse2_atan2", "__libm_sse2_atanf", "__libm_sse2_cos", "__libm_sse2_cosf",
+    "__libm_sse2_exp", "__libm_sse2_expf", "__libm_sse2_log", "__libm_sse2_log10", "__libm_sse2_log10f",
+    "__libm_sse2_logf", "__libm_sse2_pow", "__libm_sse2_powf", "__libm_sse2_sin", "__libm_sse2_sinf",
+    "__libm_sse2_tan", "__libm_sse2_tanf", "__p___argc", "__p___argv", "__p___wargv", "__p__acmdln", "__p__commode",
+    "__p__environ", "__p__fmode", "__p__mbcasemap", "__p__mbctype", "__p__pgmptr", "__p__wcmdln", "__p__wenviron",
+    "__p__wpgmptr", "__pctype_func", "__pwctype_func", "__std_exception_copy", "__std_exception_destroy",
+    "__std_type_info_destroy_list", "__std_type_info_name", "__stdio_common_vfprintf", "__stdio_common_vfprintf_p",
+    "__stdio_common_vfprintf_s", "__stdio_common_vfscanf", "__stdio_common_vfwprintf", "__stdio_common_vfwprintf_p",
+    "__stdio_common_vfwprintf_s", "__stdio_common_vfwscanf", "__stdio_common_vsnprintf_s",
+    "__stdio_common_vsnwprintf_s", "__stdio_common_vsprintf", "__stdio_common_vsprintf_p", "__stdio_common_vsprintf_s",
+    "__stdio_common_vsscanf", "__stdio_common_vswprintf", "__stdio_common_vswprintf_p", "__stdio_common_vswprintf_s",
+    "__stdio_common_vswscanf", "__timezone", "__tzname", "__wcserror", "_access", "_access_s", "_aligned_free",
+    "_aligned_malloc", "_aligned_msize", "_aligned_offset_malloc", "_aligned_offset_realloc",
+    "_aligned_offset_recalloc", "_aligned_realloc", "_aligned_recalloc", "_atodbl", "_atodbl_l", "_atof_l", "_atoflt",
+    "_atoflt_l", "_atoi64", "_atoi64_l", "_atoi_l", "_atol_l", "_atoldbl", "_atoldbl_l", "_atoll_l", "_beep",
+    "_beginthread", "_beginthreadex", "_cabs", "_callnewh", "_calloc_base", "_cexit", "_cgets", "_cgets_s", "_cgetws",
+    "_cgetws_s", "_chdir", "_chdrive", "_chmod", "_chsize", "_chsize_s", "_close", "_commit", "_configthreadlocale",
+    "_configure_narrow_argv", "_configure_wide_argv", "_controlfp_s", "_cputs", "_cputws", "_creat", "_create_locale",
+    "_crt_atexit", "_ctime32_s", "_ctime64_s", "_cwait", "_d_int", "_dclass", "_difftime32", "_difftime64", "_dlog",
+    "_dnorm", "_dpcomp", "_dpoly", "_dscale", "_dsign", "_dsin", "_dtest", "_dunscale", "_dup", "_dup2", "_dupenv_s",
+    "_ecvt", "_ecvt_s", "_endthread", "_endthreadex", "_eof", "_errno", "_except1", "_execute_onexit_table", "_execv",
+    "_execve", "_execvp", "_execvpe", "_exit", "_expand", "_fclose_nolock", "_fcloseall", "_fcvt", "_fcvt_s",
+    "_fd_int", "_fdclass", "_fdexp", "_fdlog", "_fdopen", "_fdpcomp", "_fdpoly", "_fdscale", "_fdsign", "_fdsin",
+    "_fflush_nolock", "_fgetc_nolock", "_fgetchar", "_fgetwc_nolock", "_fgetwchar", "_filelength", "_filelengthi64",
+    "_fileno", "_findclose", "_findfirst32", "_findfirst32i64", "_findfirst64", "_findfirst64i32", "_findnext32",
+    "_findnext32i64", "_findnext64", "_findnext64i32", "_flushall", "_fpclass", "_fpclassf", "_fputc_nolock",
+    "_fputchar", "_fputwc_nolock", "_fputwchar", "_fread_nolock", "_fread_nolock_s", "_free_base", "_free_locale",
+    "_fseek_nolock", "_fseeki64", "_fseeki64_nolock", "_fsopen", "_fstat32", "_fstat32i64", "_fstat64", "_fstat64i32",
+    "_ftell_nolock", "_ftelli64", "_ftelli64_nolock", "_ftime32", "_ftime32_s", "_ftime64", "_ftime64_s", "_fullpath",
+    "_futime32", "_futime64", "_fwrite_nolock", "_gcvt", "_gcvt_s", "_get_daylight", "_get_doserrno", "_get_dstbias",
+    "_get_errno", "_get_fmode", "_get_heap_handle", "_get_initial_narrow_environment", "_get_initial_wide_environment",
+    "_get_invalid_parameter_handler", "_get_narrow_winmain_command_line", "_get_osfhandle", "_get_pgmptr",
+    "_get_printf_count_output", "_get_stream_buffer_pointers", "_get_terminate",
+    "_get_thread_local_invalid_parameter_handler", "_get_timezone", "_get_tzname", "_get_wide_winmain_command_line",
+    "_get_wpgmptr", "_getc_nolock", "_getch", "_getch_nolock", "_getche", "_getche_nolock", "_getcwd", "_getdcwd",
+    "_getdiskfree", "_getdllprocaddr", "_getdrive", "_getdrives", "_getmbcp", "_getsystime", "_getw", "_getwc_nolock",
+    "_getwch", "_getwch_nolock", "_getwche", "_getwche_nolock", "_getws", "_getws_s", "_gmtime32", "_gmtime32_s",
+    "_gmtime64", "_gmtime64_s", "_heapchk", "_heapmin", "_hypot", "_hypotf", "_i64toa", "_i64toa_s", "_i64tow",
+    "_i64tow_s", "_initialize_narrow_environment", "_initialize_onexit_table", "_initialize_wide_environment",
+    "_invalid_parameter_noinfo", "_invalid_parameter_noinfo_noreturn", "_isatty", "_isctype", "_isctype_l",
+    "_isleadbyte_l", "_ismbbalnum", "_ismbbalnum_l", "_ismbbalpha", "_ismbbalpha_l", "_ismbbblank", "_ismbbblank_l",
+    "_ismbbgraph", "_ismbbgraph_l", "_ismbbkalnum", "_ismbbkalnum_l", "_ismbbkana", "_ismbbkana_l", "_ismbbkprint",
+    "_ismbbkprint_l", "_ismbbkpunct", "_ismbbkpunct_l", "_ismbblead", "_ismbblead_l", "_ismbbprint", "_ismbbprint_l",
+    "_ismbbpunct", "_ismbbpunct_l", "_ismbbtrail", "_ismbbtrail_l", "_ismbcalnum", "_ismbcalnum_l", "_ismbcalpha",
+    "_ismbcalpha_l", "_ismbcblank", "_ismbcblank_l", "_ismbcdigit", "_ismbcdigit_l", "_ismbcgraph", "_ismbcgraph_l",
+    "_ismbchira", "_ismbchira_l", "_ismbckata", "_ismbckata_l", "_ismbcl0", "_ismbcl0_l", "_ismbcl1", "_ismbcl1_l",
+    "_ismbcl2", "_ismbcl2_l", "_ismbclegal", "_ismbclegal_l", "_ismbclower", "_ismbclower_l", "_ismbcprint",
+    "_ismbcprint_l", "_ismbcpunct", "_ismbcpunct_l", "_ismbcspace", "_ismbcspace_l", "_ismbcsymbol", "_ismbcsymbol_l",
+    "_ismbcupper", "_ismbcupper_l", "_ismbslead", "_ismbslead_l", "_ismbstrail", "_ismbstrail_l", "_iswctype_l",
+    "_itoa", "_itoa_s", "_itow", "_itow_s", "_j0", "_j1", "_jn", "_kbhit", "_ld_int", "_ldclass", "_ldexp", "_ldlog",
+    "_ldpcomp", "_ldpoly", "_ldscale", "_ldsign", "_ldsin", "_ldtest", "_ldunscale", "_lfind", "_lfind_s",
+    "_libm_sse2_acos_precise", "_libm_sse2_asin_precise", "_libm_sse2_atan_precise", "_libm_sse2_cos_precise",
+    "_libm_sse2_exp_precise", "_libm_sse2_log10_precise", "_libm_sse2_log_precise", "_libm_sse2_pow_precise",
+    "_libm_sse2_sin_precise", "_libm_sse2_sqrt_precise", "_libm_sse2_tan_precise", "_loaddll", "_localtime32",
+    "_localtime32_s", "_localtime64", "_localtime64_s", "_lock_file", "_locking", "_logb", "_logbf", "_lsearch",
+    "_lsearch_s", "_lseek", "_lseeki64", "_ltoa", "_ltoa_s", "_ltow", "_ltow_s", "_makepath", "_makepath_s",
+    "_malloc_base", "_mbbtombc", "_mbbtombc_l", "_mbbtype", "_mbbtype_l", "_mbccpy", "_mbccpy_l", "_mbccpy_s",
+    "_mbccpy_s_l", "_mbcjistojms", "_mbcjistojms_l", "_mbcjmstojis", "_mbcjmstojis_l", "_mbclen", "_mbclen_l",
+    "_mbctohira", "_mbctohira_l", "_mbctokata", "_mbctokata_l", "_mbctolower", "_mbctolower_l", "_mbctombb",
+    "_mbctombb_l", "_mbctoupper", "_mbctoupper_l", "_mblen_l", "_mbsbtype", "_mbsbtype_l", "_mbscat_s", "_mbscat_s_l",
+    "_mbschr", "_mbschr_l", "_mbscmp", "_mbscmp_l", "_mbscoll", "_mbscoll_l", "_mbscpy_s", "_mbscpy_s_l", "_mbscspn",
+    "_mbscspn_l", "_mbsdec", "_mbsdec_l", "_mbsicmp", "_mbsicmp_l", "_mbsicoll", "_mbsicoll_l", "_mbsinc", "_mbsinc_l",
+    "_mbslen", "_mbslen_l", "_mbslwr", "_mbslwr_l", "_mbslwr_s", "_mbslwr_s_l", "_mbsnbcat", "_mbsnbcat_l",
+    "_mbsnbcat_s", "_mbsnbcat_s_l", "_mbsnbcmp", "_mbsnbcmp_l", "_mbsnbcnt", "_mbsnbcnt_l", "_mbsnbcoll",
+    "_mbsnbcoll_l", "_mbsnbcpy", "_mbsnbcpy_l", "_mbsnbcpy_s", "_mbsnbcpy_s_l", "_mbsnbicmp", "_mbsnbicmp_l",
+    "_mbsnbicoll", "_mbsnbicoll_l", "_mbsnbset", "_mbsnbset_l", "_mbsnbset_s", "_mbsnbset_s_l", "_mbsncat",
+    "_mbsncat_l", "_mbsncat_s", "_mbsncat_s_l", "_mbsnccnt", "_mbsnccnt_l", "_mbsncmp", "_mbsncmp_l", "_mbsncoll",
+    "_mbsncoll_l", "_mbsncpy", "_mbsncpy_l", "_mbsncpy_s", "_mbsncpy_s_l", "_mbsnextc", "_mbsnextc_l", "_mbsnicmp",
+    "_mbsnicmp_l", "_mbsnicoll", "_mbsnicoll_l", "_mbsninc", "_mbsninc_l", "_mbsnlen", "_mbsnlen_l", "_mbsnset",
+    "_mbsnset_l", "_mbsnset_s", "_mbsnset_s_l", "_mbspbrk", "_mbspbrk_l", "_mbsrchr", "_mbsrchr_l", "_mbsrev",
+    "_mbsrev_l", "_mbsset", "_mbsset_l", "_mbsset_s", "_mbsset_s_l", "_mbsspn", "_mbsspn_l", "_mbsspnp", "_mbsspnp_l",
+    "_mbsstr", "_mbsstr_l", "_mbstok", "_mbstok_l", "_mbstok_s", "_mbstok_s_l", "_mbstowcs_l", "_mbstowcs_s_l",
+    "_mbstrlen", "_mbstrlen_l", "_mbstrnlen", "_mbstrnlen_l", "_mbsupr", "_mbsupr_l", "_mbsupr_s", "_mbsupr_s_l",
+    "_mbtowc_l", "_memicmp", "_memicmp_l", "_mkdir", "_mkgmtime32", "_mkgmtime64", "_mktemp", "_mktemp_s", "_mktime32",
+    "_mktime64", "_msize", "_nextafter", "_nextafterf", "_open_osfhandle", "_pclose", "_pipe", "_popen", "_purecall",
+    "_putc_nolock", "_putch", "_putch_nolock", "_putenv", "_putenv_s", "_putw", "_putwc_nolock", "_putwch",
+    "_putwch_nolock", "_putws", "_read", "_realloc_base", "_recalloc", "_register_onexit_function", "_resetstkoflw",
+    "_rmdir", "_rmtmp", "_scalb", "_scalbf", "_searchenv", "_searchenv_s", "_seh_filter_dll", "_seh_filter_exe",
+    "_set_abort_behavior", "_set_app_type", "_set_doserrno", "_set_errno", "_set_fmode",
+    "_set_invalid_parameter_handler", "_set_new_handler", "_set_new_mode", "_set_printf_count_output",
+    "_set_thread_local_invalid_parameter_handler", "_seterrormode", "_setmbcp", "_setmode", "_setsystime", "_sleep",
+    "_sopen", "_sopen_dispatch", "_sopen_s", "_spawnv", "_spawnve", "_spawnvp", "_spawnvpe", "_splitpath",
+    "_splitpath_s", "_stat32", "_stat32i64", "_stat64", "_stat64i32", "_strcoll_l", "_strdate", "_strdate_s",
+    "_strdup", "_strerror", "_strerror_s", "_strftime_l", "_stricmp", "_stricmp_l", "_stricoll", "_stricoll_l",
+    "_strlwr", "_strlwr_l", "_strlwr_s", "_strlwr_s_l", "_strncoll", "_strncoll_l", "_strnicmp", "_strnicmp_l",
+    "_strnicoll", "_strnicoll_l", "_strnset_s", "_strset_s", "_strtime", "_strtime_s", "_strtod_l", "_strtof_l",
+    "_strtoi64", "_strtoi64_l", "_strtol_l", "_strtold_l", "_strtoll_l", "_strtoui64", "_strtoui64_l", "_strtoul_l",
+    "_strtoull_l", "_strupr", "_strupr_l", "_strupr_s", "_strupr_s_l", "_strxfrm_l", "_swab", "_tell", "_telli64",
+    "_timespec32_get", "_timespec64_get", "_tolower", "_tolower_l", "_toupper", "_toupper_l", "_towlower_l",
+    "_towupper_l", "_tzset", "_ui64toa", "_ui64toa_s", "_ui64tow", "_ui64tow_s", "_ultoa", "_ultoa_s", "_ultow",
+    "_ultow_s", "_umask", "_umask_s", "_ungetc_nolock", "_ungetch", "_ungetch_nolock", "_ungetwc_nolock", "_ungetwch",
+    "_ungetwch_nolock", "_unlink", "_unloaddll", "_unlock_file", "_utime32", "_utime64", "_waccess", "_waccess_s",
+    "_wasctime", "_wasctime_s", "_wchdir", "_wchmod", "_wcreat", "_wcreate_locale", "_wcscoll_l", "_wcsdup",
+    "_wcserror", "_wcserror_s", "_wcsftime_l", "_wcsicmp", "_wcsicmp_l", "_wcsicoll", "_wcsicoll_l", "_wcslwr",
+    "_wcslwr_l", "_wcslwr_s", "_wcslwr_s_l", "_wcsncoll", "_wcsncoll_l", "_wcsnicmp", "_wcsnicmp_l", "_wcsnicoll",
+    "_wcsnicoll_l", "_wcsnset", "_wcsnset_s", "_wcsset", "_wcsset_s", "_wcstod_l", "_wcstof_l", "_wcstoi64",
+    "_wcstoi64_l", "_wcstol_l", "_wcstold_l", "_wcstoll_l", "_wcstombs_l", "_wcstombs_s_l", "_wcstoui64",
+    "_wcstoui64_l", "_wcstoul_l", "_wcstoull_l", "_wcsupr", "_wcsupr_l", "_wcsupr_s", "_wcsupr_s_l", "_wcsxfrm_l",
+    "_wctime32", "_wctime32_s", "_wctime64", "_wctime64_s", "_wctomb_l", "_wctomb_s_l", "_wdupenv_s", "_wexecv",
+    "_wexecve", "_wexecvp", "_wexecvpe", "_wfdopen", "_wfindfirst32", "_wfindfirst32i64", "_wfindfirst64",
+    "_wfindfirst64i32", "_wfindnext32", "_wfindnext32i64", "_wfindnext64", "_wfindnext64i32", "_wfopen", "_wfopen_s",
+    "_wfreopen", "_wfreopen_s", "_wfsopen", "_wfullpath", "_wgetcwd", "_wgetdcwd", "_wgetenv", "_wgetenv_s",
+    "_wmakepath", "_wmakepath_s", "_wmkdir", "_wmktemp", "_wmktemp_s", "_wperror", "_wpopen", "_wputenv", "_wputenv_s",
+    "_wremove", "_wrename", "_write", "_wrmdir", "_wsearchenv", "_wsearchenv_s", "_wsetlocale", "_wsopen_dispatch",
+    "_wsopen_s", "_wspawnv", "_wspawnve", "_wspawnvp", "_wspawnvpe", "_wsplitpath", "_wsplitpath_s", "_wstat32",
+    "_wstat32i64", "_wstat64", "_wstat64i32", "_wstrdate", "_wstrdate_s", "_wstrtime", "_wstrtime_s", "_wsystem",
+    "_wtmpnam_s", "_wtof", "_wtof_l", "_wtoi", "_wtoi64", "_wtoi64_l", "_wtoi_l", "_wtol", "_wtol_l", "_wtoll",
+    "_wtoll_l", "_wunlink", "_wutime32", "_wutime64", "_y0", "_y1", "_yn", "abort", "acos", "acosf", "acosh", "acoshf",
+    "acoshl", "asctime", "asctime_s", "asin", "asinf", "asinh", "asinhf", "asinhl", "atan", "atan2", "atan2f", "atanf",
+    "atanh", "atanhf", "atanhl", "atof", "atoi", "atol", "atoll", "bsearch", "bsearch_s", "btowc", "calloc", "cbrt",
+    "cbrtf", "ceil", "ceilf", "clearerr", "clearerr_s", "cos", "cosf", "cosh", "coshf", "erf", "erfc", "erfcf",
+    "erfcl", "erff", "erfl", "exit", "exp", "exp2", "exp2f", "exp2l", "expf", "fabs", "fclose", "feof", "ferror",
+    "fflush", "fgetc", "fgetpos", "fgets", "fgetwc", "fgetws", "floor", "floorf", "fma", "fmaf", "fmal", "fmod",
+    "fmodf", "fopen", "fopen_s", "fputc", "fputs", "fputwc", "fputws", "fread", "fread_s", "free", "freopen",
+    "freopen_s", "frexp", "fseek", "fsetpos", "ftell", "fwrite", "getc", "getchar", "getenv", "getenv_s", "gets",
+    "gets_s", "getwc", "getwchar", "hypot", "is_wctype", "isalnum", "isalpha", "isblank", "iscntrl", "isdigit",
+    "isgraph", "isleadbyte", "islower", "isprint", "ispunct", "isspace", "isupper", "iswalnum", "iswalpha", "iswascii",
+    "iswblank", "iswcntrl", "iswctype", "iswdigit", "iswgraph", "iswlower", "iswprint", "iswpunct", "iswspace",
+    "iswupper", "iswxdigit", "isxdigit", "ldexp", "lgamma", "lgammaf", "lgammal", "llrint", "llrintf", "llrintl",
+    "llround", "llroundf", "llroundl", "localeconv", "log", "log10", "log10f", "log1p", "log1pf", "log1pl", "log2",
+    "log2f", "log2l", "logb", "logbf", "logbl", "logf", "lrint", "lrintf", "lrintl", "lround", "lroundf", "lroundl",
+    "malloc", "mblen", "mbrlen", "mbrtoc16", "mbrtoc32", "mbrtowc", "mbsnbcmp_l", "mbsrtowcs", "mbsrtowcs_s",
+    "mbstowcs", "mbstowcs_s", "mbtowc", "memcpy_s", "memset", "modf", "modff", "nan", "nanf", "nanl", "nearbyint",
+    "nearbyintf", "nearbyintl", "nextafter", "nextafterf", "nextafterl", "nexttoward", "nexttowardf", "nexttowardl",
+    "pow", "powf", "putc", "putchar", "puts", "putwc", "putwchar", "qsort", "qsort_s", "raise", "rand", "rand_s",
+    "realloc", "remainder", "remainderf", "remainderl", "remove", "remquo", "remquof", "remquol", "rename", "rewind",
+    "rint", "rintf", "rintl", "round", "roundf", "roundl", "scalbln", "scalblnf", "scalblnl", "scalbn", "scalbnf",
+    "scalbnl", "set_terminate", "setbuf", "setlocale", "setvbuf", "sin", "sinf", "sinh", "sinhf", "sqrt", "sqrtf",
+    "srand", "strcat_s", "strcoll", "strcpy_s", "strerror", "strerror_s", "strftime", "strncat_s", "strncpy_s",
+    "strtod", "strtof", "strtok", "strtok_s", "strtol", "strtold", "strtoll", "strtoul", "strtoull", "system", "tan",
+    "tanf", "tanh", "tanhf", "terminate", "tgamma", "tgammaf", "tgammal", "tmpfile_s", "tmpnam_s", "tolower",
+    "toupper", "towlower", "towupper", "ungetc", "ungetwc", "wcrtomb", "wcrtomb_s", "wcscat_s", "wcscoll", "wcscpy",
+    "wcscpy_s", "wcsftime", "wcsncat_s", "wcsncpy_s", "wcsrtombs", "wcsrtombs_s", "wcstod", "wcstof", "wcstok",
+    "wcstok_s", "wcstol", "wcstold", "wcstoll", "wcstombs", "wcstombs_s", "wcstoul", "wcstoull", "wctob", "wctomb",
+    "wctomb_s", "wmemcpy_s", "wmemmove_s",
 };
+inline constexpr std::string_view ucrt_optional_win32[]{
+    "_CIacos", "_CIasin", "_CIatan", "_CIatan2", "_CIcos", "_CIcosh", "_CIexp", "_CIfmod", "_CIlog", "_CIlog10",
+    "_CIpow", "_CIsin", "_CIsinh", "_CIsqrt", "_CItan", "_CItanh", "__libm_sse2_acos", "__libm_sse2_acosf",
+    "__libm_sse2_asin", "__libm_sse2_asinf", "__libm_sse2_atan", "__libm_sse2_atan2", "__libm_sse2_atanf",
+    "__libm_sse2_cos", "__libm_sse2_cosf", "__libm_sse2_exp", "__libm_sse2_expf", "__libm_sse2_log",
+    "__libm_sse2_log10", "__libm_sse2_log10f", "__libm_sse2_logf", "__libm_sse2_pow", "__libm_sse2_powf",
+    "__libm_sse2_sin", "__libm_sse2_sinf", "__libm_sse2_tan", "__libm_sse2_tanf", "_libm_sse2_acos_precise",
+    "_libm_sse2_asin_precise", "_libm_sse2_atan_precise", "_libm_sse2_cos_precise", "_libm_sse2_exp_precise",
+    "_libm_sse2_log10_precise", "_libm_sse2_log_precise", "_libm_sse2_pow_precise", "_libm_sse2_sin_precise",
+    "_libm_sse2_sqrt_precise", "_libm_sse2_tan_precise",
+};
+inline constexpr std::string_view ucrt_optional_win64[]{
+    "_fpclassf", "_logbf", "_nextafterf", "_scalbf", "acosf", "asinf", "atan2f", "atanf", "ceilf", "cosf", "coshf",
+    "expf", "floorf", "fmodf", "log10f", "logf", "modff", "sinf", "sinhf", "sqrtf", "tanf", "tanhf",
+};
+inline constexpr bool ucrt_has_optional_export(std::string_view target,bool x86){
+    const auto contains=[&](const auto& names){
+        return std::binary_search(std::begin(names),std::end(names),target);
+    };
+    return contains(ucrt_optional_exports) &&
+           !(x86?contains(ucrt_optional_win64):contains(ucrt_optional_win32));
+}
+
 // OLEAUT32 固定公開序號依序排序，供二分查詢及直接列舉。
 inline constexpr std::pair<std::uint16_t,std::string_view> ole_ordinal_exports[]{
     {1,"DllGetClassObject"},
@@ -3442,6 +3948,9 @@ inline constexpr std::pair<std::uint16_t,std::string_view> ole_ordinal_exports[]
     {29,"DispGetIDsOfNames"},
     {30,"DispInvoke"},
     {32,"CreateStdDispatch"},
+    {33,"RegisterActiveObject"},
+    {34,"RevokeActiveObject"},
+    {35,"GetActiveObject"},
     {36,"SafeArrayAllocDescriptor"},
     {37,"SafeArrayAllocData"},
     {38,"SafeArrayDestroyDescriptor"},
@@ -3491,6 +4000,7 @@ inline constexpr std::pair<std::uint16_t,std::string_view> ole_ordinal_exports[]
     {84,"VarR8FromStr"},
     {85,"VarR8FromDisp"},
     {86,"VarR8FromBool"},
+    {87,"VarFormat"},
     {88,"VarDateFromUI1"},
     {89,"VarDateFromI2"},
     {90,"VarDateFromI4"},
@@ -3542,6 +4052,8 @@ inline constexpr std::pair<std::uint16_t,std::string_view> ole_ordinal_exports[]
     {136,"VarUI1FromStr"},
     {137,"VarUI1FromDisp"},
     {138,"VarUI1FromBool"},
+    {139,"VarFormatFromTokens"},
+    {140,"VarTokenizeFormatString"},
     {141,"VarAdd"},
     {142,"VarAnd"},
     {143,"VarDiv"},
@@ -3677,6 +4189,10 @@ inline constexpr std::pair<std::uint16_t,std::string_view> ole_ordinal_exports[]
     {280,"VarUI4FromI1"},
     {281,"VarUI4FromUI2"},
     {282,"VarUI4FromDec"},
+    {283,"BSTR_UserSize"},
+    {284,"BSTR_UserMarshal"},
+    {285,"BSTR_UserUnmarshal"},
+    {286,"BSTR_UserFree"},
     {298,"VarDecCmpR8"},
     {299,"VarCyAdd"},
     {303,"VarCyMul"},
@@ -3700,6 +4216,7 @@ inline constexpr std::pair<std::uint16_t,std::string_view> ole_ordinal_exports[]
     {329,"VarCyMulI8"},
     {330,"VarDateFromUdate"},
     {331,"VarUdateFromDate"},
+    {332,"GetAltMonthNames"},
     {333,"VarI8FromUI1"},
     {334,"VarI8FromI2"},
     {335,"VarI8FromR4"},
@@ -3737,6 +4254,8 @@ inline constexpr std::pair<std::uint16_t,std::string_view> ole_ordinal_exports[]
     {377,"VarI1FromUI8"},
     {378,"VarUI2FromI8"},
     {379,"VarUI2FromUI8"},
+    {401,"OleLoadPictureEx"},
+    {402,"OleLoadPictureFileEx"},
     {410,"DllCanUnloadNow"},
     {411,"SafeArrayCreateVector"},
     {412,"SafeArrayCopyData"},
@@ -3744,6 +4263,8 @@ inline constexpr std::pair<std::uint16_t,std::string_view> ole_ordinal_exports[]
     {414,"BstrFromVector"},
     // StdPicture／StdFont 入口的公開序數（VB 執行階段等以序數匯入）。
     {415,"OleIconToCursor"},
+    {416,"OleCreatePropertyFrameIndirect"},
+    {417,"OleCreatePropertyFrame"},
     {418,"OleLoadPicture"},
     {419,"OleCreatePictureIndirect"},
     {420,"OleCreateFontIndirect"},

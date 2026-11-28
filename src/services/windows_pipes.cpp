@@ -499,6 +499,37 @@ bool WindowsServices::pipe_peek_worker(GuestState& state,GuestMemory& memory,con
     if(arg(5))memory.store(GuestAddress{arg(5)},32,remaining);
     arg.return_to(state,1);return true;
 }
+// worker 上的管線同步 ReadFile／WriteFile：非 overlapped、位元組讀取模式的管線端點，讀取時已有資料、寫入時佇列有空間才在 worker 完成；
+// 會阻塞、訊息模式、錯誤、NtReadFile／NtWriteFile 被客體改寫等都交回協調者（尚未改任何狀態，可重做）。
+// 呼叫端另須排除「同步 I/O 阻塞後恢復」的執行緒（wait.kind==FileIo，結果由協調者交付）。
+// 仁王主執行緒與 Steam 用戶端的管線通訊每秒約 115 組（兩寫兩讀），原本每次全停。I/O 次數記帳只在協調者路徑累計（同 PeekNamedPipe）。
+bool WindowsServices::pipe_io_worker(GuestState& state,GuestMemory& memory,bool writing){
+    const WindowsCall arg(state,memory,{"kernel32.dll",writing?"WriteFile":"ReadFile",5});
+    const auto handle=arg(0),buffer=arg(1),count_pointer=arg(3);const auto count=static_cast<std::uint32_t>(arg(2));
+    if(arg(4) || !count_pointer || !buffer || !count || count>4096)return false;
+    const auto found=files_.find(handle);if(found==files_.end())return false;
+    const auto& file=found->second;
+    if(!file.pipe || file.serial || file.hid || file.usb || file.completion_port || !file.io_signaled || (file.pipe_mode&3U))return false;
+    if(!(file.access&(writing?0x40000002U:0x80000001U)))return false;
+    if(static const char* const read_trace=std::getenv("X64ARM_TRACE_FILE_READ");read_trace && *read_trace)return false;
+    if(native_file_entry(memory,writing?"NtWriteFile":"NtReadFile").second)return false;
+    if(memory.is_copy_on_write(GuestAddress{count_pointer}) || memory.is_copy_on_write(GuestAddress{count_pointer+3}))return false;
+    memory.check(GuestAddress{count_pointer},4,Access::Write);
+    std::vector<std::uint8_t> data(count);std::uint32_t transferred=0;
+    if(writing){
+        memory.read(GuestAddress{buffer},data);bool accepted=false;
+        const auto io=file.pipe->write_if_room(data,accepted);if(!accepted)return false;
+        transferred=io.bytes;
+    }else{
+        if(memory.is_copy_on_write(GuestAddress{buffer}) || memory.is_copy_on_write(GuestAddress{buffer+count-1}))return false;
+        memory.check(GuestAddress{buffer},count,Access::Write);
+        if(file.pipe->read_would_block())return false;
+        const auto io=file.pipe->read(data,false);if(io.pending || io.error)return false;
+        memory.write(GuestAddress{buffer},std::span(data).first(io.bytes));transferred=io.bytes;
+    }
+    memory.store(GuestAddress{count_pointer},32,transferred);
+    arg.return_to(state,1);return true;
+}
 // worker 上的同步 ReadFile：一般本機檔案、非 overlapped、目的範圍為整段私人可寫 backing 時，以 pread 直接讀進客體記憶體。
 // 協調者路徑（含協調者本地版）每次持獨占映射鎖做宿主磁碟讀取（Control 載入時每次約 1 ms），期間其他 vCPU 的服務都要等。
 // 控制代碼表、檔案位置表與位元組範圍鎖只在協調者持獨占映射鎖時變更，worker 持共用映射鎖讀取；同一檔案物件的游標以分段鎖序列化。

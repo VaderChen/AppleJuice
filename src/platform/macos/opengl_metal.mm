@@ -600,7 +600,10 @@ private:
             static const bool encoder_status=std::getenv("X64ARM_METAL_LABELS")!=nullptr;
             if(encoder_status){auto descriptor=[MTLCommandBufferDescriptor new];descriptor.errorOptions=MTLCommandBufferErrorOptionEncoderExecutionStatus;commands_=[queue_ commandBufferWithDescriptor:descriptor];}
             else commands_=[queue_ commandBuffer];
-            commands_gpu_work_=false;if(metal_timeline())commands_begin_=CACurrentMediaTime();}if(!commands_)throw std::runtime_error("Metal command buffer 建立失敗");commands_gpu_work_|=gpu_work;}
+            commands_gpu_work_=false;if(metal_timeline())commands_begin_=CACurrentMediaTime();
+            // 分塊對映更新在另一個（Metal 4）佇列完成：之後建立的命令緩衝先等它的事件值。
+            if(commands_ && sparse_wait_>sparse_waited_){[commands_ encodeWaitForEvent:sparse_event_ value:sparse_wait_];sparse_waited_=sparse_wait_;}}
+        if(!commands_)throw std::runtime_error("Metal command buffer 建立失敗");commands_gpu_work_|=gpu_work;}
     // D3D12 描述元表使用後建立的 encoder 串接 fence（見 metal_command_encoder.hpp）；nil 表示未啟用。
     id<MTLFence> encoder_chain_fence_;
     // 批次提交對齊 render pass（X64ARM_METAL_BATCH_PASS=0 關閉）：累計命令數到上限時若 render encoder 還開著，不在 pass 中間提交，
@@ -815,6 +818,8 @@ private:
             std::function<std::string()> describe_hang;
             if(!flight.labels.empty())describe_hang=[labels=std::make_shared<const std::vector<HangLabel>>(flight.labels)]{std::string text;for(const auto& label:*labels)text+=" | "+hang_describe(label);return text;};
             if(side_commands_){watch_gpu_commands(side_commands_);[side_commands_ commit];side_commands_=nil;}main_gpu_writes_=0;main_uav_writes_=0;main_texture_writes_=0;
+            // 分塊對映更新要排在這批工作之後：命令緩衝結尾送出事件值，Metal 4 佇列等到它才更新對映。
+            if(sparse_signal_){[commands_ encodeSignalEvent:sparse_event_ value:sparse_signal_];sparse_signal_=0;}
             if(commands_gpu_work_)track_gpu_commands(commands_,describe_hang);else watch_gpu_commands(commands_,describe_hang);[commands_ commit];commands_=nil;pending_leases_.clear();graphics_pending_.clear();pending_=0;++submissions_;
             flight_peak_=std::max(flight_peak_,flights_.size());
         }
@@ -1123,7 +1128,9 @@ public:
         const auto pending=drawables_acquired_.load(std::memory_order_relaxed)-drawables_presented_->load(std::memory_order_acquire);
         return !layer_ || !interval_ || pending<drawable_limit_;
     }
-    bool swap_interval(std::int32_t n)override{if(n<0 || n>1)return false;if(n)finish_immediate_present();interval_=n;if(layer_)layer_.displaySyncEnabled=n!=0 || interpolation_active_.load(std::memory_order_relaxed);return true;}
+    // D3D11／D3D12 每次 Present 都會設定同步間隔：只有間隔改變時才收掉呈現執行緒。原本間隔為 1 時每幀都銷毀並重建排隊呈現器
+    //（等前一幀上屏、重配快照貼圖、重開執行緒），垂直同步佇列形同無效。
+    bool swap_interval(std::int32_t n)override{if(n<0 || n>1)return false;if(n!=interval_)finish_immediate_present();interval_=n;if(layer_)layer_.displaySyncEnabled=n!=0 || interpolation_active_.load(std::memory_order_relaxed);return true;}
     bool swap()override{@autoreleasepool{const auto request=timing_ && layer_?CACurrentMediaTime():0;bind();if(layer_)raster_overlays(true);begin_commands();
         // 畫面內插：D3D9 與 OpenGL 直接呼叫 swap，沒有經過交換鏈呈現；在這裡把完成的畫面交給內插器（條件與交換鏈路徑相同）。
         if(!interpolation_fed_){
@@ -1265,6 +1272,13 @@ public:
     std::shared_ptr<GraphicsResource> graphics_resource(const GraphicsResourceDesc&)override;
     std::shared_ptr<GraphicsHeap> graphics_heap(std::uint64_t,bool)override;
     std::shared_ptr<GraphicsResource> graphics_resource_placed(const GraphicsResourceDesc&,const std::shared_ptr<GraphicsHeap>&,std::uint64_t)override;
+    bool graphics_tiled_supported()override;
+    std::shared_ptr<GraphicsResource> graphics_resource_reserved(const GraphicsResourceDesc&,std::uint64_t)override;
+    GraphicsTiling graphics_resource_tiling(const std::shared_ptr<GraphicsResource>&)override;
+    void graphics_update_tile_mappings(const std::shared_ptr<GraphicsResource>&,const std::shared_ptr<GraphicsHeap>&,std::vector<GraphicsTileMapping>)override;
+    // 分塊對映更新：Metal 4 佇列（id<MTL4CommandQueue>，macOS 26 才有，以 id 保存）與排序用事件。
+    // sparse_signal_：下一次提交的命令緩衝結尾要送出的值；sparse_wait_：之後的命令緩衝要等的值（sparse_waited_ 為已編碼的最大值）。
+    id sparse_queue_;id<MTLSharedEvent> sparse_event_;std::uint64_t sparse_value_{},sparse_signal_{},sparse_wait_{},sparse_waited_{};
     GraphicsResourceAllocation graphics_resource_allocation(const GraphicsResourceDesc&)override;
     std::shared_ptr<GraphicsResource> graphics_buffer_alias(std::shared_ptr<void>,std::span<std::uint8_t>)override;
     void graphics_submission_depth(std::uint32_t depth)override{if(!flight_explicit_)flight_limit_=std::clamp<std::size_t>(depth,1,16);}
@@ -1297,6 +1311,8 @@ public:
     bool graphics_sampler_descriptor(const std::shared_ptr<GraphicsSampler>&,std::uint64_t&,std::shared_ptr<void>&)override;
     std::uint32_t graphics_sampler_flags(const std::shared_ptr<GraphicsSampler>& object)override{const auto* sampler=dynamic_cast<const MetalSampler*>(object.get());return sampler?sampler->reduction_flags:0U;}
     void metal_make_resident(MetalResource*,id<MTLResource>);
+    id metal_residency_set();
+    void metal_make_heap_resident(MetalHeap&,id<MTLHeap>);
     void metal_commit_residency();
     id residency_set_;bool residency_dirty_{};id<MTLTexture> null_texture_;
     std::shared_ptr<GraphicsSampler> null_sampler_; // 取樣器堆積鏡像的空項目
@@ -1360,6 +1376,9 @@ public:
         return flights_.back().done;
     }}
     void graphics_bind(id<MTLRenderCommandEncoder>,id<MTLComputeCommandEncoder>,const GraphicsStage&,bool,bool mesh=false,const std::array<unsigned,3>* shift=nullptr);
+    // graphics_bind 的 mesh 分支改綁 object 階段（D3D12 amplification shader）。
+    bool bind_object_{};
+    void metal_commit_sparse_buffer(struct MetalResource&);
     std::shared_ptr<const MetalGeometryMesh> graphics_geometry_mesh(const GraphicsDraw&);
     MetalGeometryDraw graphics_geometry(const GraphicsDraw&,MTLVertexDescriptor*,const std::array<int,32>&,const std::vector<std::array<std::uint32_t,3>>&,const std::string&);
     bool graphics_stream_output(const GraphicsDraw&,const MetalShader&,id<MTLBuffer>,unsigned,unsigned,unsigned);

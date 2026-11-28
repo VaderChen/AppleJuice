@@ -7,6 +7,27 @@ namespace x64arm::msvcp_locale_ids {
 inline constexpr std::string_view counter = "?_Id_cnt@id@locale@std@@0HA";
 inline constexpr std::string_view satellite = "msvcp140_codecvt_ids.dll";
 
+// VC11 起內建 classic 表的編號。codecvt 的 mbstate_t 在 VC11／12 為 int。
+inline constexpr std::string_view classic_symbols[]{
+    "?id@?$ctype@D@std@@2V0locale@2@A","?id@?$codecvt@_WDU_Mbstatet@@@std@@2V0locale@2@A",
+    "?id@?$collate@D@std@@2V0locale@2@A","?id@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A",
+    "?id@?$numpunct@D@std@@2V0locale@2@A","?id@?$ctype@_W@std@@2V0locale@2@A",
+    "?id@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A","?id@?$numpunct@_W@std@@2V0locale@2@A"
+};
+inline constexpr unsigned compact_classic_id(std::string_view name){
+    if(name=="?id@?$codecvt@_WDH@std@@2V0locale@2@A")return 2;
+    for(unsigned i=0;i<sizeof(classic_symbols)/sizeof(classic_symbols[0]);++i)
+        if(name==classic_symbols[i])return i+1;
+    return 0;
+}
+inline constexpr bool locale_query(std::string_view name){
+    return name.starts_with("?_Getcat@?$ctype@") || name.starts_with("?getloc@ios_base@") || name.starts_with("?_Getgloballocale@") ||
+           name.starts_with("?_Setgloballocale@") || name.starts_with("?global@locale@") || name.starts_with("?classic@locale@");
+}
+inline constexpr bool win32_locale_query(std::string_view name){
+    return name.ends_with("SAIPAPBVfacet@locale@2@PBV42@@Z") || name.ends_with("QBE?AVlocale@2@XZ") || name.ends_with("CAPAV_Locimp@12@XZ") ||
+           name.ends_with("CAXPAX@Z") || name.ends_with("SA?AV12@ABV12@@Z") || name.ends_with("SAABV12@XZ");
+}
 enum class Method { construct, clear, assign, convert, counter_address };
 struct Binding {
     Method method;
@@ -22,7 +43,7 @@ inline constexpr Binding methods[]{
     {Method::counter_address,"?_Id_cnt_func@id@locale@std@@CAAAHXZ","?_Id_cnt_func@id@locale@std@@CAAEAHXZ",0}
 };
 inline constexpr std::string_view legacy_modules[]{
-    "msvcp60.dll","msvcp70.dll","msvcp71.dll","msvcp90.dll","msvcp100.dll","msvcp110.dll"
+    "msvcp60.dll","msvcp70.dll","msvcp71.dll","msvcp80.dll","msvcp90.dll","msvcp100.dll","msvcp110.dll"
 };
 inline constexpr bool legacy(std::string_view family){
     for(auto module:legacy_modules)if(module==family)return true;
@@ -31,7 +52,7 @@ inline constexpr bool legacy(std::string_view family){
 inline constexpr bool exported(std::string_view family,Method method){
     if(!legacy(family))return false;
     if(method==Method::assign)return family=="msvcp60.dll";
-    if(method==Method::counter_address)return family=="msvcp90.dll";
+    if(method==Method::counter_address)return family=="msvcp80.dll" || family=="msvcp90.dll";
     return family!="msvcp60.dll" || method==Method::convert;
 }
 inline constexpr const Binding* binding(std::string_view symbol,bool x86){

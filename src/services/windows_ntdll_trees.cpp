@@ -8,6 +8,9 @@
 #include "x64arm/windows_services.hpp"
 #include "service_callback_task.hpp"
 #include "windows_slist.hpp"
+#include "rtl_range_guest.hpp"
+#include "guest_counted_string.hpp"
+#include "ansi_codepage.hpp"
 #include <algorithm>
 
 namespace x64arm {
@@ -71,10 +74,17 @@ struct Splay:Links {
         return {tree,touched};
     }
 };
+#include "rtl_prefix_table.inc"
 // ---- AVL：Balance 為 右高 − 左高（-1、0、+1），位於三個指標之後的有號位元組 ----
 struct Avl:Links {
     std::uint64_t sentinel;
     std::int8_t balance(std::uint64_t n)const{return static_cast<std::int8_t>(m.load(GuestAddress{n+3*p},8));}
+    std::uint64_t successor(std::uint64_t node)const{
+        if(right(node))return leftmost(right(node));
+        auto up=parent(node);
+        while(up!=sentinel && right(up)==node){node=up;up=parent(node);}
+        return up==sentinel?0:up;
+    }
     void set_balance(std::uint64_t n,int v)const{m.store(GuestAddress{n+3*p},8,static_cast<std::uint8_t>(static_cast<std::int8_t>(v)));}
     void rotate_left(std::uint64_t x)const{
         const auto y=right(x),b=left(y),g=parent(x);set_right(x,b);if(b)set_parent(b,x);
@@ -201,9 +211,42 @@ struct AvlLayout {
     unsigned ordered,which,count,depth,restart,deletes,compare,allocate,free,context,header;
     explicit AvlLayout(bool x86):ordered(x86?16:32),which(x86?20:40),count(x86?24:44),depth(x86?28:48),restart(x86?32:56),deletes(x86?36:64),compare(x86?40:72),allocate(x86?44:80),free(x86?48:88),context(x86?52:96),header(x86?16:32){}
 };
+enum class SearchResult:std::uint32_t { Empty, Found, Left, Right };
+struct Position {
+    std::uint64_t node{};
+    SearchResult result{SearchResult::Empty};
+};
+
+service_callback::Task<Position> search_table(const Links& links,std::uint64_t table,std::uint64_t node,
+    std::uint64_t compare,std::uint64_t header,std::uint64_t key,bool first_match=false){
+    Position position;
+    std::uint64_t match=0;
+    while(node){
+        const auto order=co_await service_callback::call(compare,{table,key,node+header});
+        if(order==2){
+            match=node;
+            if(!first_match)break;
+        }
+        const bool right=order==1;
+        position={node,right?SearchResult::Right:SearchResult::Left};
+        node=right?links.right(node):links.left(node);
+    }
+    co_return match?Position{match,SearchResult::Found}:position;
+}
+
 }
 std::span<const WindowsServiceDescriptor> ntdll_tree_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
+        {"ntoskrnl.exe","RtlInitializeRangeList",1},{"ntoskrnl.exe","RtlFreeRangeList",1},
+        {"ntoskrnl.exe","RtlAddRange",7,6},{"ntoskrnl.exe","RtlDeleteRange",4,6},{"ntoskrnl.exe","RtlDeleteOwnersRanges",2},
+        {"ntoskrnl.exe","RtlGetFirstRange",3},{"ntoskrnl.exe","RtlGetLastRange",3},{"ntoskrnl.exe","RtlGetNextRange",3},
+        {"ntoskrnl.exe","RtlIsRangeAvailable",8,6},{"ntoskrnl.exe","RtlFindRange",10,6},
+        {"ntoskrnl.exe","RtlCopyRangeList",2},{"ntoskrnl.exe","RtlMergeRangeLists",4},
+        {"ntoskrnl.exe","RtlInvertRangeList",2},{"ntoskrnl.exe","RtlInvertRangeListEx",5},
+        {"ntdll.dll","RtlDeleteRange",4,6},{"ntdll.dll","RtlDeleteOwnersRanges",2},{"ntdll.dll","RtlFindRange",10,6},
+        {"ntdll.dll","PfxInitialize",1},{"ntdll.dll","PfxFindPrefix",2},{"ntdll.dll","PfxInsertPrefix",3},{"ntdll.dll","PfxRemovePrefix",2},
+        {"ntoskrnl.exe","RtlInitializeUnicodePrefix",1},{"ntoskrnl.exe","RtlFindUnicodePrefix",3,0,0,4},
+        {"ntoskrnl.exe","RtlInsertUnicodePrefix",3},{"ntoskrnl.exe","RtlRemoveUnicodePrefix",2},{"ntoskrnl.exe","RtlNextUnicodePrefix",2,0,0,2},
         {"ntdll.dll","RtlSplay",1},{"ntdll.dll","RtlDelete",1},{"ntdll.dll","RtlDeleteNoSplay",2},{"ntdll.dll","RtlSubtreeSuccessor",1},{"ntdll.dll","RtlSubtreePredecessor",1},
         {"ntdll.dll","RtlRealSuccessor",1},{"ntdll.dll","RtlRealPredecessor",1},
         {"ntdll.dll","RtlInitializeGenericTable",5},{"ntdll.dll","RtlInsertElementGenericTable",4,0,0,0x4},{"ntdll.dll","RtlDeleteElementGenericTable",2},
@@ -212,13 +255,67 @@ std::span<const WindowsServiceDescriptor> ntdll_tree_service_descriptors(){
         {"ntdll.dll","RtlInitializeGenericTableAvl",5},{"ntdll.dll","RtlInsertElementGenericTableAvl",4,0,0,0x4},{"ntdll.dll","RtlDeleteElementGenericTableAvl",2},
         {"ntdll.dll","RtlLookupElementGenericTableAvl",2},{"ntdll.dll","RtlEnumerateGenericTableAvl",2,0,0,0x2},{"ntdll.dll","RtlEnumerateGenericTableWithoutSplayingAvl",2},
         {"ntdll.dll","RtlGetElementGenericTableAvl",2,0,0,0x2},{"ntdll.dll","RtlNumberGenericTableElementsAvl",1},{"ntdll.dll","RtlIsGenericTableEmptyAvl",1},
+        {"ntoskrnl.exe","RtlLookupElementGenericTableFull",4},{"ntoskrnl.exe","RtlLookupElementGenericTableFullAvl",4},
+        {"ntoskrnl.exe","RtlInsertElementGenericTableFull",6,0,0,0x24},{"ntoskrnl.exe","RtlInsertElementGenericTableFullAvl",6,0,0,0x24},
+        {"ntoskrnl.exe","RtlLookupFirstMatchingElementGenericTableAvl",3},{"ntoskrnl.exe","RtlEnumerateGenericTableLikeADirectory",7,0,0,0x8},
         {"ntdll.dll","RtlRbInsertNodeEx",4,0,0,0x4},{"ntdll.dll","RtlRbRemoveNode",2},{"ntdll.dll","RtlFirstEntrySList",1}};
     return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_ntdll_trees(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const auto name=service.symbol;const unsigned unit=x86_?4U:8U;
+    if(rtl_range::range_service(name)){
+        const auto base=rtl_range::image_address(x86_);
+        state.rip=GuestAddress{base+runtime_.builtin_images.at(base).export_names.at(std::string(name))};
+        return std::nullopt;
+    }
+    if(name.starts_with("Pfx") || name.ends_with("UnicodePrefix")){
+        const WindowsCall args(state,memory,service);
+        const bool wide=name.ends_with("UnicodePrefix");
+        const PrefixTable prefix{{{memory,unit}},args(0),wide};
+        std::uint64_t result=0;
+        if(name=="PfxInitialize" || name=="RtlInitializeUnicodePrefix")prefix.init();
+        else if(name=="PfxInsertPrefix" || name=="RtlInsertUnicodePrefix")result=prefix.insert(args(1),args(2));
+        else if(name=="PfxFindPrefix" || name=="RtlFindUnicodePrefix")result=prefix.find(args(1),wide?static_cast<std::uint32_t>(args(2)):0);
+        else if(name=="RtlNextUnicodePrefix")result=prefix.enumerate(static_cast<std::uint8_t>(args(1))!=0);
+        else prefix.remove(args(1));
+        args.return_to(state,result);return std::nullopt;
+    }
     const bool avl=name.ends_with("Avl");
     const bool generic=name.find("GenericTable")!=name.npos;
+    if(name=="RtlEnumerateGenericTableLikeADirectory")
+        return nested_continuation(state,memory,"Rtl AVL 目錄列舉",[this,service,unit](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+            const WindowsCall call(s,m,service);
+            const auto table=call(0),match=call(1),pattern=call(2),restart=call(4),deletes=call(5),key=call(6);
+            bool skip=call(3)!=0;
+            const AvlLayout layout(x86_);
+            const Avl tree{{m,unit},table};
+            const auto root=tree.right(table);
+            auto node=tree.ld(restart);
+            const auto generation=m.load(GuestAddress{table+layout.deletes},32);
+            if(!root)tree.st(restart,0);
+            else if(!node || generation!=m.load(GuestAddress{deletes},32)){
+                // 節點已遭刪除時，只用呼叫者保存的鍵重新定位。
+                const auto pos=co_await search_table(tree,table,root,tree.ld(table+layout.compare),layout.header,key);
+                node=pos.node;
+                if(pos.result!=SearchResult::Found){
+                    skip=false;
+                    if(pos.result==SearchResult::Right)node=tree.successor(node);
+                }
+            }
+            if(!root)node=0;
+            if(skip && node)node=tree.successor(node);
+            std::uint64_t data=0;
+            while(node){
+                const auto status=match?static_cast<std::uint32_t>(co_await service_callback::call(match,{table,node+layout.header,pattern})):0U;
+                if(status!=0xc0000272U){ // STATUS_NO_MATCH 才繼續尋找
+                    tree.st(restart,node);m.store(GuestAddress{deletes},32,generation);
+                    if(status==0)data=node+layout.header;
+                    break;
+                }
+                node=tree.successor(node);
+            }
+            call.return_to(s,data);co_return std::optional<std::uint32_t>{};
+        });
     // 需要客體比較或配置常式的入口走協程；其餘直接完成。
     if(generic && (name.starts_with("RtlInsert") || name.starts_with("RtlDelete") || name.starts_with("RtlLookup")))
         return nested_continuation(state,memory,"Rtl 泛用表",[this,service,unit,avl](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
@@ -227,14 +324,24 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_trees(GuestState& sta
             const auto symbol=service.symbol;const Links links{m,unit};
             const GenericLayout g(x86_);const AvlLayout a(x86_);
             const auto compare=links.ld(table+(avl?a.compare:g.compare));const std::uint64_t header=avl?a.header:g.header;
-            // 依比較結果（0 小於、1 大於、2 相等）由根往下尋找；回傳 {找到的節點或 0, 最後的父節點, 是否接在右側}。
-            std::uint64_t node=avl?links.right(table):links.ld(table+g.root),parent=0;bool right_side=false,found=false;
-            while(node){
-                const auto result=static_cast<std::uint32_t>(co_await service_callback::call(compare,{table,buffer,node+header}));
-                if(result==2){found=true;break;}
-                parent=node;right_side=result==1;node=right_side?links.right(node):links.left(node);
+            Position position;
+            const bool full=symbol.find("GenericTableFull")!=symbol.npos;
+            const bool first_match=symbol=="RtlLookupFirstMatchingElementGenericTableAvl";
+            if(full && symbol.starts_with("RtlInsert")){
+                position.result=static_cast<SearchResult>(static_cast<std::uint32_t>(call(5)));
+                if(position.result!=SearchResult::Empty)position.node=call(4);
+            }else{
+                const auto root=avl?links.right(table):links.ld(table+g.root);
+                position=co_await search_table(links,table,root,compare,header,buffer,first_match);
             }
+            const auto node=position.node;
+            const bool found=position.result==SearchResult::Found;
             if(symbol.starts_with("RtlLookup")){
+                if(full){
+                    if(position.result!=SearchResult::Empty)links.st(call(2),node);
+                    m.store(GuestAddress{call(3)},32,static_cast<std::uint32_t>(position.result));
+                }
+                if(first_match)links.st(call(2),found?node:0);
                 if(!found)co_return finish(0);
                 if(!avl){const Splay splay{m,unit};links.st(table+g.root,splay.splay(node));}
                 co_return finish(node+header);
@@ -261,8 +368,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_trees(GuestState& sta
                 if(!avl){const Splay splay{m,unit};links.st(table+g.root,splay.splay(node));}
                 co_return finish(node+header);
             }
+            const auto parent=position.node;
+            const bool right_side=position.result==SearchResult::Right;
             const std::uint64_t fresh=co_await service_callback::call_value(links.ld(table+(avl?a.allocate:g.allocate)),{table,header+std::uint64_t{size}}); // 回傳指標，取完整 RAX。
-            const std::uint64_t allocation=x86_?fresh&0xffffffffU:fresh;if(!allocation)co_return finish(0);
+            const std::uint64_t allocation=x86_?fresh&0xffffffffU:fresh;if(!allocation){if(created)m.store(GuestAddress{created},8,0);co_return finish(0);}
             if(size){std::vector<std::uint8_t> bytes(size);m.read(GuestAddress{buffer},bytes);m.write(GuestAddress{allocation+header},bytes);}
             links.set_left(allocation,0);links.set_right(allocation,0);
             if(avl){
@@ -329,20 +438,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_trees(GuestState& sta
         links.st(table+g.root,splay.splay(node));return finish(node+g.header);
     }
     const Avl tree{{memory,unit},table};
-    const auto avl_next=[&](std::uint64_t n)->std::uint64_t{
-        if(links.right(n))return links.leftmost(links.right(n));
-        auto q=links.parent(n);while(q!=table && links.right(q)==n){n=q;q=links.parent(q);}return q==table?0:q;
-    };
     if(name=="RtlEnumerateGenericTableAvl"){
         // AVL 不 splay：以 RestartKey 記住上次位置。
         const auto root=links.right(table);if(!root)return finish(0);
-        const auto previous=links.ld(table+a.restart);const auto node=static_cast<std::uint8_t>(call(1)) || !previous?links.leftmost(root):avl_next(previous);
+        const auto previous=links.ld(table+a.restart);const auto node=static_cast<std::uint8_t>(call(1)) || !previous?links.leftmost(root):tree.successor(previous);
         links.st(table+a.restart,node);return finish(node?node+a.header:0);
     }
     if(name.starts_with("RtlEnumerateGenericTableWithoutSplaying")){
         const auto key=call(1);if(!key)return finish(0);const auto previous=links.ld(key);
         std::uint64_t node=0;
-        if(avl){const auto root=links.right(table);if(root)node=previous?avl_next(previous):links.leftmost(root);}
+        if(avl){const auto root=links.right(table);if(root)node=previous?tree.successor(previous):links.leftmost(root);}
         else {const auto root=links.ld(table+g.root);if(root)node=previous?splay.real_successor(previous):links.leftmost(root);}
         links.st(key,node);return finish(node?node+(avl?a.header:g.header):0);
     }
@@ -352,7 +457,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_trees(GuestState& sta
         auto which=static_cast<std::uint32_t>(memory.load(GuestAddress{table+(avl?a.which:g.which)},32));auto at=links.ld(table+(avl?a.ordered:g.ordered));
         if(avl){
             if(!which || !at || which>target){at=links.leftmost(links.right(table));which=1;}
-            while(which<target){at=avl_next(at);++which;}
+            while(which<target){at=tree.successor(at);++which;}
             links.st(table+a.ordered,at);memory.store(GuestAddress{table+a.which},32,which);return finish(at+a.header);
         }
         const auto head=table+g.list;if(!which)at=head;

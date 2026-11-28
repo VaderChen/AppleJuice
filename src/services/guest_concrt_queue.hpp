@@ -5,11 +5,40 @@
 #include <array>
 #include <string_view>
 // Concurrency::details::_Concurrent_queue_base_v4 的客體常式映像（guest_concrt_queue.c）。
-// 佇列演算法與衍生類別的虛擬函式都在客體端執行，多條客體執行緒以原子指令協調，不經宿主協調者；
+// 識別碼配置、佇列演算法與衍生類別的虛擬函式都在客體端執行，多條客體執行緒以原子指令協調，不經宿主協調者；
 // 因此不受追蹤服務或啟動剖析設定影響，一律映射。
 namespace x64arm::concrt_queue {
 inline constexpr std::uint64_t image_offset=0x20000,image_capacity=0x10000;
 struct Binding {std::string_view x64,x86,native;};
+struct ContainerExport {Binding binding;unsigned arguments;};
+inline constexpr std::string_view legacy_thread_id="?_GetCurrentThreadId@details@Concurrency@@YAKXZ";
+inline constexpr Binding capture_stack{
+    "?CaptureCallstack@platform@details@Concurrency@@YA_KPEAPEAX_K1@Z",
+    "?CaptureCallstack@platform@details@Concurrency@@YAIPAPAXII@Z","capture_callstack"
+};
+inline constexpr std::string_view capture_providers[]{"msvcr120.dll","msvcr120_app.dll","msvcp140.dll","msvcp_win.dll"};
+inline constexpr std::string_view capture_name(std::string_view dll,bool x86){
+    for(auto provider:capture_providers)if(dll==provider)
+        return x86 || dll=="msvcr120_app.dll"?capture_stack.x86:capture_stack.x64;
+    return {};
+}
+inline constexpr bool container_symbol(std::string_view symbol){
+    return symbol.starts_with("?NFS_") || symbol.starts_with("?_GetCombinableSize@details@Concurrency@@");
+}
+inline constexpr ContainerExport container_exports[]{
+    {{"?_GetCombinableSize@details@Concurrency@@YA_KXZ","?_GetCombinableSize@details@Concurrency@@YAIXZ","combinable_size"},0},
+    {{"?NFS_Allocate@details@Concurrency@@YAPEAX_K0PEAX@Z","?NFS_Allocate@details@Concurrency@@YAPAXIIPAX@Z","nfs_allocate"},3},
+    {{"?NFS_Free@details@Concurrency@@YAXPEAX@Z","?NFS_Free@details@Concurrency@@YAXPAX@Z","nfs_free"},1},
+    {{"?NFS_GetLineSize@details@Concurrency@@YA_KXZ","?NFS_GetLineSize@details@Concurrency@@YAIXZ","nfs_line_size"},0}
+};
+inline constexpr std::string_view container_providers[]{"msvcp100.dll","msvcp110.dll","msvcp120.dll","msvcp120_app.dll","concrt140.dll"};
+inline constexpr const Binding* container_binding(std::string_view dll,std::string_view name,bool x86){
+    for(const auto provider:container_providers)if(provider==dll){
+        for(const auto& e:container_exports)if(name==(x86?e.binding.x86:e.binding.x64))return &e.binding;
+        break;
+    }
+    return nullptr;
+}
 // MSVC 修飾名（x64／x86 thiscall）對應映像內的 C 入口；_Internal_throw_exception 由宿主服務拋出 std::bad_alloc。
 inline constexpr std::array<Binding,19> bindings{{
     {"??0_Concurrent_queue_base_v4@details@Concurrency@@IEAA@_K@Z","??0_Concurrent_queue_base_v4@details@Concurrency@@IAE@I@Z","guest_concrt_queue_construct"},

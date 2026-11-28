@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "x64arm/gpu_memory.hpp"
 #include "x64arm/platform.hpp"
 #include <algorithm>
@@ -55,6 +56,9 @@ std::shared_ptr<GpuMemoryReservation> reserve_gpu_memory(std::size_t bytes){
         p.stats.used+=rounded;p.stats.peak=std::max(p.stats.peak,p.stats.used);++p.stats.allocations;
         return result;
     }
+    ++p.stats.failures;p.stats.failed_bytes=rounded;
+    if(p.stats.failures<=8 || !(p.stats.failures&1023U))std::fprintf(stderr,"gpu_memory_reserve_failed bytes=%llu used=%llu limit=%llu failures=%llu\n",static_cast<unsigned long long>(rounded),
+        static_cast<unsigned long long>(p.stats.used),static_cast<unsigned long long>(p.stats.limit),static_cast<unsigned long long>(p.stats.failures));
     throw std::bad_alloc();
 }
 GpuMemoryReservation::~GpuMemoryReservation(){
@@ -71,7 +75,7 @@ GpuMemoryReservation::~GpuMemoryReservation(){
     release_node_.key()=address;release_node_.mapped()=size;p.free.insert(std::move(release_node_));
     p.stats.used-=size_;
 }
-GpuMemoryStats gpu_memory_stats(){auto& p=pool();std::lock_guard lock(p.mutex);return p.stats;}
+GpuMemoryStats gpu_memory_stats(){auto& p=pool();std::lock_guard lock(p.mutex);auto stats=p.stats;stats.largest_free=0;for(const auto& [address,size]:p.free){(void)address;stats.largest_free=std::max<std::uint64_t>(stats.largest_free,size);}return stats;}
 GpuMemoryBudget gpu_memory_budget(bool local){
     if(!local)return {};
     auto& p=pool();std::lock_guard lock(p.mutex);

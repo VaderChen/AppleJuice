@@ -2,7 +2,7 @@
 if(service.family=="internal-msvcp" && name=="GlobalLocksInit"){
     if(call(1)!=runtime_.msvcp_global_locks)throw HostCallFault("STL 共用鎖初始化參數無效");
     std::vector<GuestCallback> callbacks;
-    for(unsigned i=1;i<8;++i)callbacks.push_back({resolve("kernel32.dll","InitializeCriticalSection").value,{call(1)+unit+i*(x86_?24U:40U)}});
+    for(unsigned i=0;i<8;++i)callbacks.push_back({resolve("kernel32.dll","InitializeCriticalSection").value,{call(1)+unit+i*(x86_?24U:40U)}});
     start_callbacks(state,memory,std::move(callbacks),Continuation::Return,1);return std::nullopt;
 }
 if(name.find("_Lockit@std@@")!=name.npos){
@@ -76,6 +76,20 @@ if(service.family=="msvcp140.dll" || service.family=="msvcp110.dll" || service.f
     // 堆疊清理不同，沿用回呼。
     const auto tail=[&](const char* target,std::uint64_t argument)->std::optional<std::uint32_t>{
         state.reg(Gpr::Rcx)=argument;state.rip=GuestAddress{resolve("kernel32.dll",target).value};return std::nullopt;};
+    if(name=="_Thrd_exit")return exit_thread(state,memory,static_cast<std::uint32_t>(call(0)));
+    if(name=="_Thrd_abort"){
+        const auto abort=resolve("crt","abort");
+        if(service.family=="msvcp140.dll"){
+            state.rip=abort;
+            return std::nullopt;
+        }
+        // VC11／VC12 先寫入 CRT 的 stderr，保留重導向與 SIGABRT 的處理順序。
+        const auto message=call(0);
+        const auto stream=nested_service(state,memory,"crt","__acrt_iob_func",{2});
+        start_callbacks(state,memory,{{resolve("crt","fputs").value,{message,stream}},
+            {resolve("crt","fputc").value,{'\n',stream}},{abort.value,{}}},Continuation::Return,0);
+        return std::nullopt;
+    }
     if(name=="_Thrd_yield")return x86_?start("kernel32.dll","SwitchToThread",{}):tail("SwitchToThread",0);
     if(name.starts_with("?_Execute_once@std@@")){
         // STL 的 ABI 包裝只把第四個 Context 設為 NULL。Win64 共用同一呼叫
@@ -162,12 +176,18 @@ if(service.family=="msvcp140.dll" || service.family=="msvcp110.dll" || service.f
         steps.push_back({resolve("kernel32.dll","CloseHandle").value,{handle}});
         start_callbacks(state,memory,std::move(steps),Continuation::Return,0);return std::nullopt;
     }
+    const bool legacy_handles=msvcp_sync::indirect_handles(service.family);
+    const auto sync_address=[&](unsigned index){
+        const auto argument=call(index);
+        return legacy_handles?msvcp_sync::legacy_objects(*msvcp100_).address(memory,argument,bits):argument;
+    };
     if(name=="_Cnd_register_at_thread_exit"){
         if(msvcp_thread_exit_notifications_.size()>=65536)throw HostCallFault("at_thread_exit 登記超過上限");
-        msvcp_thread_exit_notifications_.push_back({threads_.current,call(0),call(1),call(2)});return finish(0);
+        msvcp_thread_exit_notifications_.push_back({threads_.current,sync_address(0),sync_address(1),call(2)});return finish(0);
     }
     if(name=="_Cnd_unregister_at_thread_exit"){
-        std::erase_if(msvcp_thread_exit_notifications_,[&](const auto& entry){return entry[2]==call(0);});return finish(0);
+        const auto mutex=sync_address(0);
+        std::erase_if(msvcp_thread_exit_notifications_,[&](const auto& entry){return entry[2]==mutex;});return finish(0);
     }
     if(name=="_Cnd_do_broadcast_at_thread_exit"){
         // 與 STL 相同：設定結果旗標、解除 mutex 後廣播；每筆登記只觸發一次。
@@ -195,13 +215,15 @@ if(service.family=="msvcp140.dll" || service.family=="msvcp110.dll" || service.f
         const auto object=allocate_heap(memory,size);if(!object)return finish(1);
         memory.write(GuestAddress{object},std::vector<std::uint8_t>(size));
         if(creating_mutex){memory.store(GuestAddress{object},32,call(1));memory.store(GuestAddress{object+(x86_?40U:72U)},32,UINT32_MAX);}
+        if(legacy_handles)msvcp_sync::legacy_objects(*msvcp100_).insert(object);
         memory.store(GuestAddress{call(0)},bits,object);return finish(0);
     }
     // 銷毀仍被持有的 mutex：release 版 msvcp140 的 _Mtx_destroy_in_situ 只有除錯版才斷言（_THREAD_ASSERT），
     // 實際照常返回（_Mtx_destroy 也照常釋放）；電馭判客結束時會這樣做。不中止程式，保留 SRW 鎖狀態讓持有者之後解鎖不出錯。
     const auto busy_destroy=[&]{static std::atomic<bool> noted{false};if(!noted.exchange(true))std::fprintf(stderr,"msvcp: 銷毀持有中的 mutex（release 版 MSVC 不檢查，照常繼續）\n");};
     if(name=="_Mtx_destroy" || name=="_Cnd_destroy"){
-        if(const auto object=call(0)){
+        if(const auto object=sync_address(0)){
+            if(legacy_handles)msvcp_sync::legacy_objects(*msvcp100_).erase(object);
             if(name=="_Mtx_destroy"){
                 if(memory.load(GuestAddress{object+(x86_?44U:76U)},32))busy_destroy();
                 else runtime_.slim_locks.erase(object+unit*2);
@@ -211,7 +233,9 @@ if(service.family=="msvcp140.dll" || service.family=="msvcp110.dll" || service.f
         return finish(0);
     }
     const bool mutex=name.starts_with("_Mtx_");
-    const auto address=call(0),owner=address+(x86_?40U:72U),lock=address+unit*2;
+    const auto address=name.ends_with("_in_situ")?call(0):sync_address(0);
+    op.arguments[0]=address;
+    const auto owner=address+(x86_?40U:72U),lock=address+unit*2;
     memory.check(GuestAddress{address},mutex?(x86_?48U:80U):(x86_?40U:72U),Access::Write);
     if(name.ends_with("init_in_situ")){
         if(mutex){
@@ -238,24 +262,24 @@ if(service.family=="msvcp140.dll" || service.family=="msvcp110.dll" || service.f
         if(name=="_Mtx_getconcrtcs")return finish(address+unit);
         if(name=="_Mtx_clear_owner"){memory.store(GuestAddress{owner},32,UINT32_MAX);memory.store(GuestAddress{owner+4},32,count-1);return finish(0);}
         if(name=="_Mtx_reset_owner"){memory.store(GuestAddress{owner},32,thread_identifier(threads_.current));memory.store(GuestAddress{owner+4},32,count+1);return finish(0);}
-        if(name=="_Mtx_trylock"){
+        const bool timed=name=="_Mtx_timedlock";
+        if(timed || name=="_Mtx_trylock" || name=="_Mtx_lock"){
+            const auto type=memory.load(GuestAddress{address},32);
+            const bool plain=(type&~0x100U)==1;
+            std::uint32_t timeout=UINT32_MAX;
+            if(timed && !plain && call(1)){
+                timeout=milliseconds_until(call(1));
+                if(!timeout && !msvcp_sync::immediate_try(memory,call(1)))return finish(2);
+            }
             if(owned){
-                // 遞迴鎖或 plain 型別累加持有數；其餘非遞迴型別回 _Busy。
-                const auto type=memory.load(GuestAddress{address},32);
-                if(!(type&0x100U) && (type&~0x100U)!=1)return finish(3);
-                if(count==INT32_MAX)return finish(3);
+                if((!plain && !(type&0x100U)) || count==INT32_MAX)return finish(timed?2:3);
                 memory.store(GuestAddress{owner+4},32,count+1);return finish(0);
             }
-            return start("kernel32.dll","TryAcquireSRWLockExclusive",{lock});
-        }
-        if(name=="_Mtx_lock"){
-            if(owned){
-                const auto type=memory.load(GuestAddress{address},32);
-                if((type&~0x100U)!=1 && !(type&0x100U))return finish(3);
-                if(count==INT32_MAX)return finish(3);
-                memory.store(GuestAddress{owner+4},32,count+1);return finish(0);
+            if(timed){
+                op.attributes=timeout==0xfffffffeU;
+                return start("internal-sync","TryAcquireSRWLockExclusiveFor",{lock,timeout});
             }
-            return start("kernel32.dll","AcquireSRWLockExclusive",{lock});
+            return start("kernel32.dll",name=="_Mtx_trylock"?"TryAcquireSRWLockExclusive":"AcquireSRWLockExclusive",{lock});
         }
         if(!owned || !count)throw HostCallFault("執行緒未持有 MSVC mutex");
         memory.store(GuestAddress{owner+4},32,count-1);
@@ -264,7 +288,9 @@ if(service.family=="msvcp140.dll" || service.family=="msvcp110.dll" || service.f
         return start("kernel32.dll","ReleaseSRWLockExclusive",{lock});
     }
     if(name=="_Cnd_wait" || name=="_Cnd_timedwait"){
-        const auto mtx=call(1),mtx_owner=mtx+(x86_?40U:72U);
+        const auto mtx=sync_address(1);
+        op.arguments[1]=mtx;
+        const auto mtx_owner=mtx+(x86_?40U:72U);
         memory.check(GuestAddress{mtx},x86_?48U:80U,Access::Write);
         if(memory.load(GuestAddress{mtx_owner},32)!=thread_identifier(threads_.current) || memory.load(GuestAddress{mtx_owner+4},32)!=1)
             throw HostCallFault("MSVC 條件變數必須搭配只取得一次的 mutex");

@@ -47,3 +47,28 @@ static inline void crt_format_error(const CrtErrorWriter* writer, CrtErrorAddres
     while (length < capacity - 1 && message[length]) ++length;
     writer->ascii(writer->context, destination, width, message, length);
 }
+
+/* 各執行緒自有的訊息緩衝區；偵錯 CRT 另有窄字元區，與發行版交錯呼叫也能保存結果。 */
+#define CRT_ERROR_X86_OFFSET 0x3c00U
+#define CRT_ERROR_X64_OFFSET 0x4c40U
+#define CRT_ERROR_CAPACITY 144U
+#define CRT_ERROR_PREFIX_LIMIT 94U
+static inline unsigned crt_error_offset(unsigned pointer_bytes,unsigned width,int debug) {
+    const unsigned base=pointer_bytes==4?CRT_ERROR_X86_OFFSET:CRT_ERROR_X64_OFFSET;
+    return base+(debug?3U:width==2?1U:0U)*CRT_ERROR_CAPACITY;
+}
+
+static inline void crt_format_thread_error(const CrtErrorWriter* writer,CrtErrorAddress dest,
+        unsigned width,CrtErrorAddress prefix,unsigned code,int newline) {
+    CrtErrorAddress length=prefix?writer->length(writer->context,prefix,CRT_ERROR_PREFIX_LIMIT,width):0;
+    if(length){
+        writer->copy(writer->context,dest,prefix,length*width);
+        writer->ascii(writer->context,dest+length*width,width,": ",2);
+        length+=2;
+    }
+    const char *message=crt_errno_message(code);
+    CrtErrorAddress n=0;
+    while(message[n] && n<CRT_ERROR_CAPACITY-length-2)++n;
+    writer->ascii(writer->context,dest+length*width,width,message,n);
+    if(newline)writer->ascii(writer->context,dest+(length+n)*width,width,"\n",1);
+}

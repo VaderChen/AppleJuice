@@ -17,6 +17,7 @@ std::span<const WindowsServiceDescriptor> gdi_state_service_descriptors(){
         {"gdi32.dll","SetViewportExtEx",4},{"gdi32.dll","GetViewportExtEx",2},{"gdi32.dll","ScaleViewportExtEx",6},
         {"gdi32.dll","SetWindowExtEx",4},{"gdi32.dll","GetWindowExtEx",2},{"gdi32.dll","ScaleWindowExtEx",6},
         {"win32u.dll","NtGdiComputeXformCoefficients",1},{"win32u.dll","NtGdiModifyWorldTransform",3,0,0,0x4},
+        {"win32u.dll","NtGdiTransformPoints",5,0,0,0x18},
         {"gdi32.dll","LPtoDP",3},{"gdi32.dll","DPtoLP",3},
         {"gdi32.dll","SaveDC",1},{"gdi32.dll","RestoreDC",2},{"gdi32.dll","GetCurrentObject",2},{"win32u.dll","NtGdiGetDCObject",2,0,0,2},{"gdi32.dll","GetObjectType",1},
         {"gdi32.dll","SelectClipRgn",2},{"gdi32.dll","ExtSelectClipRgn",3},{"gdi32.dll","GetClipRgn",2},{"gdi32.dll","GetClipBox",2},
@@ -171,11 +172,38 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi_state(GuestState& state
             dc.map_mode=mode;
             return finish(previous);
         }
-        if(name=="LPtoDP" || name=="DPtoLP"){
-            const auto count=integer(2);if(count<0 || count>1048576 || (count && !arg(1)))return failure(87);auto transform=gui_device_transform(dc);if(name=="DPtoLP"){const auto inverse=gui_inverse(transform);if(!inverse)return failure(87);transform=*inverse;}
-            if(count)memory.check(GuestAddress{arg(1)},static_cast<std::size_t>(count)*8,Access::Write);std::vector<std::array<std::int32_t,2>> points(static_cast<std::size_t>(count));
-            for(unsigned i=0;i<points.size();++i){const auto point=gui_integer_point(transform,static_cast<std::int32_t>(memory.load(GuestAddress{arg(1)+i*8},32)),static_cast<std::int32_t>(memory.load(GuestAddress{arg(1)+i*8+4},32)));if(!point)return failure(87);points[i]=*point;}
-            for(unsigned i=0;i<points.size();++i)for(unsigned j=0;j<2;++j)memory.store(GuestAddress{arg(1)+i*8+j*4},32,static_cast<std::uint32_t>(points[i][j]));return finish(1);
+        if(name=="LPtoDP" || name=="DPtoLP" || name=="NtGdiTransformPoints"){
+            const bool native=name=="NtGdiTransformPoints";
+            const auto mode=native?integer(4):static_cast<int>(name=="DPtoLP");
+            const auto count=integer(native?3:2);
+            if((mode!=0 && mode!=1) || (!native && count<0))return failure(87);
+            if(count<=0)return finish(1);
+            const auto input=arg(1),output=native?arg(2):input;
+            if(!input || !output)return failure(87);
+            auto transform=gui_device_transform(dc);
+            if(mode==1){
+                const auto inverse=gui_inverse(transform);
+                if(!inverse)return failure(87);
+                transform=*inverse;
+            }
+            using Point=std::array<std::int32_t,2>;
+            const auto size=static_cast<std::size_t>(count)*sizeof(Point);
+            memory.check(GuestAddress{input},size,Access::Read);
+            memory.check(GuestAddress{output},size,Access::Write);
+            std::vector<Point> points(static_cast<std::size_t>(count));
+            // Windows POINT 在兩種 ABI 都是兩個小端 LONG。先擷取所有來源，支援原址及部分重疊。
+            static_assert(sizeof(Point)==8 && std::endian::native==std::endian::little);
+            auto bytes=std::span(reinterpret_cast<std::uint8_t*>(points.data()),size);
+            memory.read(GuestAddress{input},bytes);
+            for(auto& point:points){
+                const auto converted=gui_integer_point(transform,point[0],point[1]);
+                if(!converted)return failure(534);
+                const auto& device=mode==0?*converted:point;
+                for(const auto value:device)if(value<-(1<<26) || value>=(1<<26))return failure(534);
+                point=*converted;
+            }
+            memory.write(GuestAddress{output},bytes);
+            return finish(1);
         }
         if(name.find("Viewport")!=name.npos || name.find("WindowOrg")!=name.npos || name.find("WindowExt")!=name.npos){
             const bool viewport=name.find("Viewport")!=name.npos,extent=name.find("ExtEx")!=name.npos,get=name.starts_with("Get"),scale=name.starts_with("Scale"),offset=name.starts_with("Offset");
@@ -292,7 +320,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi_state(GuestState& state
         update(changed);const auto kind=gui_region_kind(effective(changed,false));dc=std::move(changed);return finish(kind);
     }catch(const MemoryFault&){
         if(name=="RectVisible" || name=="GetClipBox")return finish(0);
-        if(name=="GetTransform" || name.ends_with("WorldTransform") || name.ends_with("ExtEx"))return failure(998);
+        if(name=="NtGdiTransformPoints" || name=="LPtoDP" || name=="DPtoLP" || name=="GetTransform" ||
+           name.ends_with("WorldTransform") || name.ends_with("ExtEx"))return failure(998);
         throw;
     }catch(const std::bad_alloc&){return failure(8);}catch(const std::length_error&){return failure(8);}
 }

@@ -278,7 +278,7 @@ struct Identity {
     std::uint32_t query_polls{}; // GetData 連續輪詢仍未完成的次數；達門檻時的保底提交見 GetData，避免永不完成。
     std::uint64_t query_end_ticket{}; // 查詢：End 排入命令後的命令序號（0：同步後端，或延遲內容的 End 尚未重播）。
     std::uint64_t flush_ticket{}; // 立即內容：最後一次非等待提交排入後的命令序號；不大於此值的命令都已被提交涵蓋。
-    bool query_active{},query_ready{},fullscreen{};
+    bool query_active{},query_ready{},query_issued{},fullscreen{}; // query_issued：建立後至少 End 過一次。
     std::uint64_t fullscreen_output{};
     std::array<std::int32_t,4> windowed_rect{};
     std::uint32_t windowed_style{},windowed_ex_style{};
@@ -1536,7 +1536,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
             }
         } else if(symbol=="QueryInterface") {
             const auto value=object(arg(0));const auto id=value.identity;const auto guid=read_guid(memory,arg(1));output(2);memory.store(GuestAddress{arg(2)},pointer_bits,0);
-            Kind target=value.kind;bool supported=false;
+            Kind target=value.kind;bool supported=false;auto source=id; // 介面所屬的 identity；立即內容的多執行緒保護介面屬於裝置。
             if(id->effect_is_pool){target=Kind::EffectPool10;supported=guid==IID_IUnknown || guid==d3d10_guid::IID_ID3D10EffectPool;}
             else if(guid==IID_IUnknown){target=id->kind;supported=true;}
             else if(id->api10){
@@ -1584,6 +1584,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
                    guid==IID_ID3D11DeviceContext3 || guid==IID_ID3D11DeviceContext4){target=Kind::Context;supported=true;}
                 if(guid==IID_ID3DUserDefinedAnnotation){target=Kind::Annotation;supported=true;}
                 if(guid==IID_ID3D11VideoContext){target=Kind::VideoContext;supported=true;}
+                // ID3D10Multithread（與 ID3D11Multithread 同一 IID）可由裝置或裝置內容取得，保護狀態與鎖是同一份：回傳裝置 identity 上的介面。
+                // 仁王在 D3D11CreateDevice 後直接對立即內容查詢，拿不到就以致命錯誤中止。
+                if(guid==IID_ID3D10Multithread && id->device){source=object(id->device).identity;target=Kind::Multithread;supported=true;}
             } else if(id->kind==Kind::Texture)supported=guid==IID_ID3D11Texture2D || guid==IID_ID3D11Texture2D1 || guid==IID_ID3D11Resource || guid==IID_ID3D11DeviceChild;
             else if(id->kind==Kind::Fence)supported=guid==IID_ID3D11Fence || guid==IID_ID3D11DeviceChild;
             else if(id->kind==Kind::Decoder)supported=guid==IID_ID3D11VideoDecoder || guid==IID_ID3D11DeviceChild;
@@ -1606,7 +1609,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
                     layer_query=GuestCallback{callback,{id->dxgi_layer,arg(1),arg(2)}};
                 }
             }
-            else {const auto pointer=interface(id,target);hold(pointer);memory.store(GuestAddress{arg(2)},pointer_bits,pointer);}
+            else {const auto pointer=interface(source,target);hold(pointer);memory.store(GuestAddress{arg(2)},pointer_bits,pointer);}
         } else if(symbol=="AddRef")result=hold(arg(0));
         else if(symbol=="Release"){result=reference_count(memory,*object(arg(0)).identity)-1;release(arg(0));}
         else if(symbol=="GetDevice") {auto id=object(arg(0)).identity;output(1);if(!id->device)throw HostCallFault("D3D11 child 沒有所屬裝置");hold(id->device);memory.store(GuestAddress{arg(1)},pointer_bits,id->device);}

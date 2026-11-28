@@ -16,6 +16,8 @@ Descriptor descriptor(const GuestMemory&,std::uint64_t);
 // EVENT_DATA_DESCRIPTOR／MOF_FIELD 的 DataPtr 固定 64-bit，與 guest pointer 寬度無關。
 void data(const GuestMemory&,Record&,std::uint32_t count,std::uint64_t descriptors,bool descriptor_type);
 Record classic(const GuestMemory&,std::uint64_t header,bool x86);
+struct InstanceInfo {Guid event_class{};std::uint32_t id{};};
+Record instance(const GuestMemory&,std::uint64_t header,bool x86,const InstanceInfo& child,const InstanceInfo& parent);
 Bytes logfile_header(const Header&,bool x86,std::uint64_t logger_name,std::uint64_t file_name);
 std::size_t event_size(const Record&,bool x86,bool event_record);
 Bytes event(const Record&,bool x86,bool event_record,std::uint64_t arena,std::uint64_t timestamp,std::uint64_t context);

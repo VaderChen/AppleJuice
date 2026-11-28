@@ -7,10 +7,12 @@ namespace x64arm::windows_address_layout {
 inline constexpr std::uint64_t module_stride=65536;
 inline constexpr std::size_t primary_module_slots=256;
 inline constexpr std::size_t module_slots=1024;
-inline constexpr std::size_t private_code_slots=32;
+inline constexpr std::size_t original_private_code_slots=32;
+inline constexpr std::size_t private_code_slots=original_private_code_slots+21;
 inline constexpr std::size_t builtin_module_slots=module_slots-private_code_slots;
 inline constexpr std::uint64_t overflow_capacity=(module_slots-primary_module_slots)*module_stride;
 inline constexpr std::uint64_t gateway_capacity=1U<<20;
+inline constexpr std::uint64_t crt_algorithms_offset=0x98000;
 inline constexpr std::uint64_t reserved_capacity=primary_module_slots*module_stride+3*gateway_capacity;
 struct Layout {std::uint64_t images,unresolved,services,callbacks,overflow;};
 constexpr Layout for_mode(ExecutionMode mode) noexcept {
@@ -27,7 +29,8 @@ constexpr std::uint64_t module_address(ExecutionMode mode,std::size_t first_slot
 }
 // 擴充映像區尾端保留給 resident AOT 的私有 PE，沿用 64 KiB 配置粒度。
 constexpr std::uint64_t private_code_address(ExecutionMode mode,std::size_t slot) noexcept {
-    return module_address(mode,builtin_module_slots+slot);
+    // 原有槽位維持相同基址；新增槽位從內建模組區尾端向低位址配置。
+    return module_address(mode,slot<original_private_code_slots?module_slots-original_private_code_slots+slot:module_slots-1-slot);
 }
 constexpr bool overlaps(ExecutionMode mode,std::uint64_t address,std::uint64_t size) noexcept {
     const auto layout=for_mode(mode);

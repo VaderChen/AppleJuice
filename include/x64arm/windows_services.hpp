@@ -41,6 +41,7 @@ struct UFieldPositionIterator;
 struct UFormattedValue;
 
 namespace x64arm {
+namespace mlang {struct ConversionState;}
 namespace icu_text { struct Projection; }
 namespace icu_abi {struct IcuStatus;}
 namespace dns_detail {struct Record;}
@@ -61,6 +62,7 @@ struct StackWalkState;
 struct MinidumpState;
 struct DemangleState;
 struct Msvcp100State;
+namespace msvcp_ctype_lifetime {enum class Kind : unsigned;}
 struct DeviceConfigurationState;
 struct DnsServiceState;
 struct DnsServiceInstanceData;
@@ -204,6 +206,7 @@ struct ConcrtContext {
     bool blocked{}, unblocked{};
 };
 struct DxDiagState;
+struct CrtLocaleContexts;
 class WindowsServices final : public HostServices {
     friend struct WindowsNetworkTestAccess;
     friend struct WindowsHeapTestAccess;
@@ -1109,6 +1112,8 @@ private:
     std::optional<std::uint32_t> invoke_eh4(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> resume_eh4(GuestState&,GuestMemory&,std::uint64_t,std::uint64_t);
     std::optional<std::uint32_t> invoke_crt_error(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> invoke_legacy_crt_exit(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    GuestAddress legacy_crt_exit_state(GuestState&,GuestMemory&,std::string_view module);
     std::uint64_t find_module(std::u16string_view name) const;
     GuestAddress resolve_service(std::string_view,std::string_view,bool required,bool allow_resident=true) const;
     // 描述元本身的宿主服務入口（不經匯出改導向的客體快速常式）；沒有對應描述元時回 0。
@@ -1128,6 +1133,7 @@ public:
     };
 private:
     std::map<std::string,std::uint64_t> builtin_export_targets(std::string_view) const;
+    GuestAddress atl_registration_address(std::string_view) const;
     GuestAddress builtin_constant_address(std::string_view,std::string_view) const;
     // NT 系統呼叫表：入口位址→編號（依位址排序的名次）、編號→入口與描述元。ntdll 入口在程序內固定，第一次建立後快取。
     struct SystemCallTable {
@@ -1179,6 +1185,7 @@ private:
     // search_tree_for_file 與 EnumDirTree 共用的深度優先走訪：最多 limit 個同名檔案。
     std::vector<std::u16string> find_tree_files(std::u16string root, std::u16string_view file, std::size_t limit);
     std::uint64_t module_export(GuestMemory&, std::uint64_t module, std::string_view symbol, std::optional<std::uint16_t> ordinal, std::vector<std::uint64_t>& created, unsigned depth = 0, GuestState* = nullptr);
+    std::uint64_t socket_extension_entry(GuestState&,GuestMemory&,std::string_view);
     FileSnapshot read_module_file(GuestState*,GuestMemory&,const std::u16string&);
     std::uint32_t call_guest_native_file(GuestState&,GuestMemory&,std::uint64_t,std::vector<std::uint64_t>);
     std::uint64_t call_guest_nested(GuestState&,GuestMemory&,std::uint64_t,std::vector<std::uint64_t>);
@@ -1454,7 +1461,9 @@ private:
     // 與 FindFirstFile 相同的 DOS 萬用字元規則（不分大小寫）。
     bool directory_name_matches(std::u16string pattern,std::u16string_view name);
     bool for_each_free_heap_page(GuestMemory&,const std::function<void(std::uint64_t,std::uint64_t)>&);
-    std::uint64_t crt_readlc_active_{},crt_sbh_threshold_{};std::uint32_t crt_sse2_enabled_{1};
+    // shared_ptr：WindowsServices 仍須可複製（PeProgram 以值回傳）；建立後只由本程序的服務使用。
+    std::shared_ptr<CrtLocaleContexts> crt_locale_contexts_;
+    std::uint64_t crt_sbh_threshold_{};std::uint32_t crt_sse2_enabled_{1};
     void refresh_device_configuration(bool hid);
     void poll_device_notifications(GuestMemory&);
     void finish_device_notification(GuestState&,GuestMemory&,std::uint64_t);
@@ -1471,7 +1480,20 @@ private:
     std::shared_ptr<DemangleState> demangle_;
     std::shared_ptr<Msvcp100State> msvcp100_;
     void initialize_msvcp100(GuestMemory&);
+    void construct_msvcp_locimp(GuestState&,GuestMemory&,unsigned version,std::uint64_t object,
+                                std::uint64_t table,bool transparent,bool classic);
+    void register_msvcp_classic_cleanup(GuestState&,GuestMemory&,std::string_view module,unsigned version);
+    std::uint64_t initial_msvcp_classic(const GuestMemory&,std::string_view module) const;
+    void write_msvcp_facet_tables(GuestMemory&,std::string_view,std::span<std::uint8_t>) const;
+    void write_msvcp_streambuf_tables(std::string_view,std::span<std::uint8_t>) const;
     GuestAddress msvcp100_data(std::string_view,bool modern=false,bool vc12=false) const;
+    GuestAddress msvcp_ctype_id(unsigned version,unsigned kind) const;
+    void init_legacy_ctype(GuestState&,GuestMemory&,std::uint64_t,unsigned,msvcp_ctype_lifetime::Kind,
+                          const CrtLocaleCategory&,bool,std::uint64_t,bool);
+    std::uint64_t create_msvcp_ctype(GuestState&,GuestMemory&,unsigned,unsigned,const CrtLocaleCategory&,unsigned);
+    std::array<std::uint64_t,3> initialize_msvcp_punctuation(GuestMemory&,GuestState&,std::uint64_t,unsigned,std::string_view,std::uint16_t,std::uint16_t);
+    void release_msvcp_money_field(GuestState&,GuestMemory&,std::uint64_t,std::uint64_t,unsigned,unsigned);
+    void release_msvcp_field_cow(GuestState&,GuestMemory&,std::uint64_t,unsigned);
     void initialize_msvcp_numeric_facet(GuestState&,GuestMemory&,std::uint64_t,bool,bool,const CrtLocaleCategory&,std::uint32_t,bool=false,unsigned variant=0);
     void queue_msvcp_facet_retirement(std::uint64_t);
     std::optional<std::uint32_t> invoke_msvcp100(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -1531,6 +1553,8 @@ private:
     std::uint64_t next_installable_driver_{0x5ad00000};
     std::uint64_t wave_callback_registration_{};
     void poll_wave_output(GuestMemory&);
+    bool dispatch_wave_callbacks(GuestMemory&,bool reuse_only);
+    bool idle_wait_worker_available(std::uint64_t stack) const;
     bool wave_output_waiting() const;
     std::optional<std::uint32_t> invoke_wave_output(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     void poll_wave_input(GuestMemory&);
@@ -1558,7 +1582,10 @@ private:
     std::shared_ptr<DirectSoundState> dsound_;
     std::shared_ptr<XAudioState> xaudio_;
     std::optional<std::uint32_t> invoke_xaudio(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    bool invoke_xaudio_worker(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     void poll_xaudio();
+    std::uint64_t xaudio_wakeup_ns() const;
+    void dump_threads_on_signal(GuestMemory& memory);
     bool xaudio_waiting() const;
     std::shared_ptr<WasapiState> wasapi_;
     std::shared_ptr<WicState> wic_;
@@ -1649,6 +1676,7 @@ private:
     bool invoke_dsound_worker(GuestState&, GuestMemory&, const WindowsServiceDescriptor&);
     bool pipe_peek_worker(GuestState&, GuestMemory&, const WindowsServiceDescriptor&);
     bool file_read_worker(GuestState&, GuestMemory&);
+    bool pipe_io_worker(GuestState&,GuestMemory&,bool writing);
     std::shared_ptr<D3D9State> d3d9_;
     std::optional<std::uint32_t> resume_d3dx_progress(GuestState&, GuestMemory&, std::uint64_t, std::uint32_t);
     void discard_d3dx_progress(GuestState&,GuestMemory&,std::uint64_t);
@@ -1846,7 +1874,7 @@ private:
     std::optional<std::pair<std::int32_t,std::int32_t>> automation_mouse_{}; // 自動化注入滑鼠的上一個客戶區位置（Raw Input 相對位移基準）
     std::optional<std::uint32_t> force_finish_thread(GuestState&,GuestMemory&);
     std::optional<std::uint32_t> finish_thread(GuestState& state, GuestMemory& memory, std::uint32_t code);
-    std::optional<std::uint32_t> exit_thread(GuestState& state, GuestMemory& memory, std::uint32_t code);
+    std::optional<std::uint32_t> exit_thread(GuestState& state, GuestMemory& memory, std::uint32_t code, bool crt_exit=false);
     std::optional<std::uint32_t> invoke_error(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service);
     std::optional<std::uint32_t> invoke_registry(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service);
     std::optional<std::uint32_t> invoke_registry_hive(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -1886,6 +1914,7 @@ private:
     std::uint32_t set_file_information(GuestMemory&,std::uint64_t,std::uint32_t,std::uint64_t,std::uint32_t);
     std::uint32_t set_file_valid_data(std::uint64_t,std::uint64_t);
     std::optional<std::uint32_t> invoke_file(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service);
+    std::optional<std::uint32_t> invoke_crt_stat(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_file_encryption(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     struct EtwSessionInfo {
         std::shared_ptr<HostFile> file;std::string key,owner;
@@ -2102,6 +2131,9 @@ private:
     std::uint32_t query_process_io(std::uint64_t,process_io::Counters&);
     std::shared_ptr<HandleTransferState> handle_transfers_;
     void poll_handle_transfers(GuestMemory&,bool force=false);
+    // 具名 mutex 私有模式的發布：把本地擁有權寫入共用頁並改用共用物件；poll 版本處理其他程序提出的要求。
+    void promote_named_mutex(MutexObject& mutex);
+    void poll_named_mutex_promotions();
     // 監看執行緒已看到本程序的 handle 轉移通道可讀（其他程序的同步請求或回覆待處理）；只讀原子旗標。
     bool handle_transfer_requested() const noexcept;
     bool handle_transfer_polling() const noexcept; // 通道沒有監看執行緒時，排程器須輪詢它。
@@ -2420,6 +2452,7 @@ private:
     std::optional<std::uint32_t> invoke_avifil32(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_vtable_proxy(GuestState&, GuestMemory&, const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_version(GuestState&, GuestMemory&, const WindowsServiceDescriptor&);
+    std::shared_ptr<mlang::ConversionState> mlang_conversion_;
     std::optional<std::uint32_t> invoke_locale(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_fonts(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> advance_font_enumeration(GuestState&,GuestMemory&,std::uint64_t);
@@ -2515,7 +2548,8 @@ private:
     std::optional<std::uint32_t> invoke_mscms(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_mscms_transform(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     void kmt_wake_waiters(GuestState&,GuestMemory&);
-    std::uint64_t msvcp_ctype_vector(GuestState&,GuestMemory&,std::uint64_t output);
+    void msvcp_ctype_vector(GuestState&,GuestMemory&,std::uint64_t output,bool legacy=false);
+    std::uint64_t msvcp_cvt_snapshot(GuestMemory&,const CrtLocaleCategory&);
     void msvcp_cvt_vector(GuestState&,GuestMemory&,std::uint64_t output);
     std::pair<std::vector<std::uint8_t>,std::uint32_t> process_creation_token(std::uint64_t,unsigned = 0);
     std::pair<std::vector<std::uint8_t>,std::uint32_t> pipe_client_token(std::uint32_t);
@@ -2558,10 +2592,21 @@ private:
     std::optional<std::uint32_t> invoke_msvc(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_rtti(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     void initialize_msvc_exception_types(GuestMemory&);
+    struct MsvcpStringMemory;
+    void copy_msvc_exception_value(GuestState&,GuestMemory&,unsigned,std::uint64_t,std::uint64_t);
+    void throw_msvc_ios_value(GuestState&,GuestMemory&,const WindowsServiceDescriptor&,unsigned,std::uint64_t,std::uint64_t,std::uint64_t);
+    std::optional<std::uint32_t> change_msvc_ios_exception(GuestState&,GuestMemory&,const WindowsServiceDescriptor&,unsigned,unsigned,bool,std::uint64_t);
+    std::optional<std::uint32_t> rethrow_msvc_exception(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::uint64_t begin_msvc_value_exception(GuestState&,GuestMemory&,const WindowsServiceDescriptor&,std::uint64_t throw_info);
+    void throw_atl_exception(GuestState&,GuestMemory&,const WindowsServiceDescriptor&,std::uint32_t hresult);
     void throw_msvc_exception(GuestState&,GuestMemory&,const WindowsServiceDescriptor&,MsvcExceptionKind,std::uint64_t message=0,std::uint32_t error=0,std::uint64_t category=0,bool random_error=false);
     std::uint64_t crt_duplicate_string(GuestMemory&,std::uint64_t,bool wide=false);
     std::uint64_t create_crt_locale(GuestState&,GuestMemory&,CrtLocaleObject);
     CrtLocaleObject& current_crt_locale(GuestState&,GuestMemory&);
+    struct CrtThreadLocale {std::uint64_t address; bool per_thread;};
+    CrtThreadLocale selected_crt_locale(std::uint64_t,std::string_view owner={}) const;
+    void select_crt_locale_context(GuestMemory&,std::string_view);
+    void discard_crt_locale_thread(GuestState&,GuestMemory&);
     void crt_exception_data(GuestState&,GuestMemory&,std::uint64_t,std::uint64_t,bool);
     std::optional<std::uint32_t> resume_msvc(GuestState&,GuestMemory&,const CallbackFrame&,std::uint64_t);
     std::optional<std::uint32_t> start_msvc_catch(GuestState&,GuestMemory&);
@@ -2738,9 +2783,13 @@ private:
     std::uint64_t user_address_limit() const noexcept {
         return windows_address_layout::user_limit(x86_?ExecutionMode::X86:ExecutionMode::X64,runtime_.image.large_address_aware);
     }
-    std::uint64_t crt_stream(std::uint64_t pointer) const noexcept {
+    std::uint64_t crt_stream_slot(std::uint64_t pointer) const noexcept {
         const auto base=runtime_base_.value+0x800;
-        pointer=pointer==base+48?base+128:pointer==base+96?base+256:pointer;
+        if(x86_)pointer=pointer==base+32?base+128:pointer==base+64?base+256:pointer;
+        return pointer==base+48?base+128:pointer==base+96?base+256:pointer;
+    }
+    std::uint64_t crt_stream(std::uint64_t pointer) const noexcept {
+        pointer=crt_stream_slot(pointer);
         const auto redirected=runtime_.crt_redirects.find(pointer);
         return redirected==runtime_.crt_redirects.end()?pointer:redirected->second;
     }
@@ -2819,6 +2868,7 @@ private:
         std::optional<std::uint64_t> operation;
         CrtIoScope(WindowsServices&,GuestState&,GuestMemory&,std::span<const CrtIoLock>);
         CrtIoScope(WindowsServices&,GuestState&,GuestMemory&,std::uint64_t stream);
+        CrtIoScope(WindowsServices&,GuestState&,GuestMemory&,std::uint64_t stream,bool console);
         ~CrtIoScope();
         CrtIoScope(const CrtIoScope&)=delete;
         CrtIoScope& operator=(const CrtIoScope&)=delete;
@@ -2826,12 +2876,14 @@ private:
     };
     std::uint64_t crt_descriptor_stream(std::uint32_t descriptor);
     std::uint64_t crt_install_file(GuestState&,GuestMemory&,CrtFile,std::optional<std::uint32_t> descriptor={},bool duplicate=false);
+    void release_crt_pipe_child(std::uint64_t stream);
     bool crt_close_file(GuestState&,GuestMemory&,std::uint64_t stream,bool flush=true,bool keep_allocation=false);
     bool crt_attach_stream(GuestMemory&,CrtFile&);
     std::uint64_t crt_stream_position(GuestMemory&,CrtFile&,bool pushback=true);
     void crt_buffer_fields(GuestMemory&,CrtFile&);
     bool flush_crt_file(GuestMemory&,CrtFile&,bool discard_input=true);
     bool flush_crt_streams(GuestMemory&);
+    std::optional<std::uint32_t> invoke_crt_buffer_boundary(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::vector<std::uint8_t> read_crt_file(GuestMemory& memory,CrtFile& file,std::size_t size,bool stream=false,std::uint64_t worker_errno=0);
     std::uint64_t write_crt_file(GuestMemory& memory, CrtFile& file, std::span<const std::uint8_t> bytes, bool stream = false);
     std::uint64_t write_crt_stream(GuestMemory& memory, std::uint64_t stream, std::span<const std::uint8_t> bytes);
@@ -2864,6 +2916,8 @@ private:
     std::optional<std::uint32_t> invoke_crt_mbcs(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service);
     std::optional<std::uint32_t> invoke_crt_runtime_extra(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service);
     void initialize_crt_wctype(GuestMemory& memory);
+    GuestAddress crt_file_mode_cell(GuestState&,GuestMemory&,std::string_view module,std::string_view name);
+    void initialize_crt_version_data(GuestMemory& memory);
     void initialize_crt_error_data(GuestMemory& memory);
     // CreateStdDispatch 物件的內部 IUnknown 與 IDispatch vtable（每個程序建立一次）。
     std::array<std::uint64_t,2> std_dispatch_vtables_{};
@@ -2961,6 +3015,7 @@ private:
     std::optional<std::uint32_t> invoke_path(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_crt_string(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_crt_scan(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    service_callback::Task<std::optional<std::uint32_t>> run_crt_scan(GuestState&,GuestMemory&,WindowsServiceDescriptor,bool console);
     std::optional<std::uint32_t> invoke_math(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service);
     std::optional<std::uint32_t> invoke_x87_crt_math(GuestState&,GuestMemory&,const WindowsServiceDescriptor&,std::uint64_t errno_cell);
     bool fill_random(GuestMemory& memory, std::uint64_t address, std::uint64_t size);
@@ -2988,8 +3043,11 @@ private:
     std::vector<std::uint8_t> trust_file_contents(GuestMemory&,std::uint64_t handle,std::uint64_t path);
     std::optional<std::uint32_t> invoke_sip(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::uint32_t image_certificate_call(GuestMemory&,const WindowsCall&,std::string_view);
-    std::uint32_t cng_configuration_call(GuestState&,GuestMemory&,const WindowsCall&,std::string_view);
+    std::uint32_t cng_configuration_call(GuestState&,GuestMemory&,const WindowsCall&,const WindowsServiceDescriptor&);
     bool cng_function_enabled(std::u16string_view);
+    std::uint64_t crt_environment_value(const GuestMemory&,std::u16string name,bool wide) const;
+    void initialize_crt_timezone_names(GuestMemory&);
+    void refresh_crt_timezone(GuestMemory&,bool force=false);
     void rebuild_crt_environment(GuestMemory& memory, const GuestState& state);
     std::uint32_t replace_process_environment(GuestMemory&,const GuestState&,std::span<const std::uint8_t>,
                                               std::uint64_t adopted=0,std::uint64_t* previous=nullptr);
@@ -3099,6 +3157,7 @@ private:
     std::array<std::shared_ptr<int>,3> inherited_stdio_{};
     void import_standard_handle(const InheritedHandle&);
     std::uint32_t standard_file_type(unsigned) const;
+    std::uint32_t windows_file_type(std::uint64_t) const;
     FileInformation file_handle_information(std::uint64_t);
     std::array<std::shared_ptr<NativeConsole>,3> consoles_{};
     // CreateConsoleScreenBuffer 的螢幕緩衝區（windows_console_screen.cpp）：額外 handle（0x104 起，間隔 4）對應共享的螢幕內容。

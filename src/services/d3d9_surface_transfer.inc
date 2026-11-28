@@ -3,8 +3,26 @@
                     auto source=fill?std::shared_ptr<Object>{}:get(arg(1),Kind::Surface);
                     auto target=get(arg(fill?1:3),Kind::Surface);
                     require(surface_device(*target)->root==object.root && !target->mapped);
+                    // 診斷（X64ARM_TRACE_D3D9_STRETCH=1）：前 12 次 StretchRect 的來源／目的表面與矩形原值。
+                    if(static const bool trace=std::getenv("X64ARM_TRACE_D3D9_STRETCH")!=nullptr;trace && symbol=="StretchRect"){
+                        static std::atomic<unsigned> printed{0};
+                        if(printed.fetch_add(1,std::memory_order_relaxed)<12){
+                            std::array<int,8> v{-1,-1,-1,-1,-1,-1,-1,-1};
+                            if(arg(2)){const auto data=read(arg(2),16);for(unsigned i=0;i<4;++i)v[i]=static_cast<int>(word(data,i*4));}
+                            if(arg(4)){const auto data=read(arg(4),16);for(unsigned i=0;i<4;++i)v[4+i]=static_cast<int>(word(data,i*4));}
+                            std::fprintf(stderr,"[d3d9_stretch] src=%llx %ux%u fmt=%u usage=%u rect=%d,%d,%d,%d → dst=%llx %ux%u fmt=%u rect=%d,%d,%d,%d filter=%u\n",static_cast<unsigned long long>(arg(1)),source->width,source->height,source->format,source->usage,
+                                v[0],v[1],v[2],v[3],static_cast<unsigned long long>(arg(3)),target->width,target->height,target->format,v[4],v[5],v[6],v[7],u(5));
+                        }
+                    }
                     const auto rectangle=[&](const Object& surface,std::uint64_t pointer){
                         std::array<unsigned,4> r{0,0,surface.width,surface.height};if(pointer){const auto data=read(pointer,16);for(unsigned i=0;i<4;++i)r[i]=word(data,i*4);}
+                        if(!(r[0]<r[2] && r[1]<r[3] && r[2]<=surface.width && r[3]<=surface.height)){
+                            static const bool trace=std::getenv("X64ARM_TRACE_GRAPHICS_ERRORS")!=nullptr;static std::atomic<unsigned> printed{0};
+                            if(trace && printed.fetch_add(1,std::memory_order_relaxed)<8)
+                                std::fprintf(stderr,"[d3d9] %.*s 矩形 %d,%d,%d,%d 超出表面 %ux%u（format=%u pool=%u）\n",static_cast<int>(symbol.size()),symbol.data(),
+                                    static_cast<int>(r[0]),static_cast<int>(r[1]),static_cast<int>(r[2]),static_cast<int>(r[3]),surface.width,surface.height,surface.format,surface.pool);
+                            if(trace && source && printed.load(std::memory_order_relaxed)<9)std::fprintf(stderr,"[d3d9]   來源表面 %ux%u format=%u pool=%u multisample=%u；目的 %ux%u format=%u\n",source->width,source->height,source->format,source->pool,source->multisample,target->width,target->height,target->format);
+                        }
                         require(r[0]<r[2] && r[1]<r[3] && r[2]<=surface.width && r[3]<=surface.height);return r;
                     };
                     const auto destination_format=depth_format(target->format)?depth_format(target->format):native_format(target->format);

@@ -85,10 +85,10 @@ std::optional<std::uint32_t> WindowsServices::advance_x86_exception(GuestState& 
     if(dispatch.msvc.active)return start_msvc_catch(state,memory);
     if(dispatch.restore_jump){
         const auto buffer=dispatch.x86_jump_buffer;const auto restored=dispatch.target_context;
-        state=read_context(memory,dispatch.context,dispatch.original);exceptions_.stack.pop_back();sync_msvc_uncaught(memory);
+        state=read_exception_context(memory,dispatch.context,dispatch.original);exceptions_.stack.pop_back();sync_msvc_uncaught(memory);
         return finish_x86_longjmp(state,memory,buffer,restored);
     }
-    state=read_context(memory,dispatch.context,dispatch.original);state.reg(Gpr::Rax)=dispatch.return_value;
+    state=read_exception_context(memory,dispatch.context,dispatch.original);state.reg(Gpr::Rax)=dispatch.return_value;
     exceptions_.stack.pop_back();sync_msvc_uncaught(memory);return std::nullopt;
 }
 void WindowsServices::begin_x86_unwind(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){

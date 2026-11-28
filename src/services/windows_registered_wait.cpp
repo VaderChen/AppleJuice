@@ -100,6 +100,13 @@ unsigned WindowsServices::pool_work_runnable() const {
     }
     return count;
 }
+// 是否有可重用的閒置工作執行緒（acquire_wait_worker 不必建立新執行緒）。
+bool WindowsServices::idle_wait_worker_available(std::uint64_t stack) const {
+    return std::any_of(wait_workers_.begin(),wait_workers_.end(),[&](const auto& entry){
+        const auto thread=threads_.items.find(entry.first);
+        return !entry.second && !threadpool_worker_reserved(entry.first) && thread!=threads_.items.end() && thread->second.status!=ThreadStatus::Exited && thread->second.stack_size>=stack;
+    });
+}
 void WindowsServices::start_pending_work_items(const GuestState& state,GuestMemory& memory){
     const auto limit=std::max(1U,runtime_.processor_count);
     while(!pending_work_items_.empty() && registered_waits_.size()<64 && pool_work_runnable()<limit){

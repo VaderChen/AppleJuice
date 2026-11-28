@@ -1,4 +1,7 @@
 #pragma once
+#include "wsock32_exports.hpp"
+#include <array>
+#include <charconv>
 #include <span>
 #include <string_view>
 
@@ -639,8 +642,50 @@ inline constexpr std::string_view gdiplus_ordinals[]{
     "GdipPlayTSClientRecord",  // 630
 };
 
+inline constexpr std::string_view wldap32_ordinals[]{
+#include "ldap_extended_ordinals.inc"
+};
+inline std::string_view numbered_export(std::span<const std::string_view> table,std::string_view symbol){
+    if(!symbol.starts_with('#'))return {};
+    unsigned number{};
+    const auto end=symbol.data()+symbol.size();
+    const auto parsed=std::from_chars(symbol.data()+1,end,number);
+    return parsed.ec==std::errc{} && parsed.ptr==end && number<table.size()?table[number]:std::string_view{};
+}
+
 inline std::span<const std::string_view> builtin_numbered_exports(std::string_view module){
+    static constexpr std::string_view ole_dialog[]{
+        {}, "OleUIAddVerbMenuA", {}, {}, {}, {}, {}, {}, "OleUIBusyA", {}, {}, {}, {}, {},
+        "OleUIAddVerbMenuW", "OleUIBusyW"
+    };
+    if(module=="oledlg.dll")return ole_dialog;
+    if(module=="wldap32.dll")return wldap32_ordinals;
+    if(module=="wsock32.dll")return wsock32_exports::ordinals;
     if(module=="gdiplus.dll")return gdiplus_ordinals;
+    return {};
+}
+
+// 名稱依字典順序供轉送查詢；序號是 OLEPRO32 的公開 ABI。
+struct OleProExport {std::string_view name;unsigned ordinal;};
+inline constexpr OleProExport olepro_objects[]{
+    {"OleCreateFontIndirect",253},{"OleCreatePictureIndirect",252},
+    {"OleCreatePropertyFrame",250},{"OleCreatePropertyFrameIndirect",249},{"OleIconToCursor",248},
+    {"OleLoadPicture",251},{"OleTranslateColor",254}
+};
+
+// 名稱與序號共用同一個 PE 匯出槽位，可指向本機資料或跨 DLL 的轉送字串。
+inline std::span<const std::string_view> builtin_data_or_forwarder_ordinals(std::string_view module){
+    static constexpr std::string_view rich_edit[]{
+        {}, {}, "IID_IRichEditOle", "IID_IRichEditOleCallback", {},
+        "IID_ITextServices", "IID_ITextHost", "IID_ITextHost2"
+    };
+    static constexpr auto olepro=[]{
+        std::array<std::string_view,255> names{};
+        for(const auto& item:olepro_objects)names[item.ordinal]=item.name;
+        return names;
+    }();
+    if(module=="riched20.dll" || module=="msftedit.dll")return rich_edit;
+    if(module=="olepro32.dll")return olepro;
     return {};
 }
 }

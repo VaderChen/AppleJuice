@@ -1,0 +1,8 @@
+CRT_ALLOCATION_PROVIDER(vc8, "msvcr80.dll", 1)
+CRT_ALLOCATION_PROVIDER(vc9, "msvcr90.dll", 2)
+CRT_ALLOCATION_PROVIDER(vc10, "msvcr100.dll", 3)
+CRT_ALLOCATION_PROVIDER(vc11, "msvcr110.dll", 4)
+CRT_ALLOCATION_PROVIDER(vc12, "msvcr120.dll", 5)
+#ifdef CRT_ALLOCATION_DEBUG
+CRT_ALLOCATION_DEBUG(debug, "msvcrtd.dll", 6)
+#endif

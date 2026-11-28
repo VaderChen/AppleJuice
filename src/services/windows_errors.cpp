@@ -2,6 +2,7 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include "crt_os_error.hpp"
+#include "crt_lowio_abi.hpp"
 #include "crt_bounded_length.hpp"
 #include "crt_error_text.h"
 #include "message_table_entry.hpp"
@@ -17,7 +18,11 @@ std::span<const WindowsServiceDescriptor> error_service_descriptors() {
         {"ntdll.dll","RtlNtStatusToDosError",1},
         {"crt","__doserrno",0},{"crt","_get_errno",1},{"crt","_set_errno",1},
         {"crt","_get_doserrno",1},{"crt","_set_doserrno",1},
-        {"crt","strerror",1},{"crt","_wcserror",1},{"crt","perror",1},{"crt","_wperror",1},
+        {"msvcr80.dll","_dosmaperr",1,0,0,0,true},{"msvcr90.dll","_dosmaperr",1,0,0,0,true},
+        {"msvcr100.dll","_dosmaperr",1,0,0,0,true},{"msvcr110.dll","_dosmaperr",1,0,0,0,true},
+        {"msvcr120.dll","_dosmaperr",1,0,0,0,true},{"msvcr120_app.dll","_dosmaperr",1,0,0,0,true},
+        {"msvcrtd.dll","strerror",1,0,0,0,true},{"msvcrtd.dll","_strerror",1,0,0,0,true},
+        {"crt","_strerror",1},{"crt","__wcserror",1},{"crt","strerror",1},{"crt","_wcserror",1},{"crt","perror",1},{"crt","_wperror",1},
         {"msvcr80.dll","_strerror_s",3,0,0,0,true},{"msvcr90.dll","_strerror_s",3,0,0,0,true},
         {"msvcr100.dll","_strerror_s",3,0,0,0,true},{"msvcr110.dll","_strerror_s",3,0,0,0,true},
         {"msvcr120.dll","_strerror_s",3,0,0,0,true},{"ucrtbase.dll","_strerror_s",3,0,0,0,true},
@@ -29,9 +34,8 @@ namespace {
 #include "windows_generic_error_data.inc"
 constexpr std::uint32_t crt_error_count=43;
 std::string_view crt_message(std::uint32_t code) {return crt_errno_message(code);}
-void write_crt_error(GuestMemory& memory, CrtErrorAddress output, CrtErrorAddress capacity,
-                     unsigned width, CrtErrorAddress prefix, unsigned code) {
-    const CrtErrorWriter writer{
+CrtErrorWriter error_writer(GuestMemory& memory) {
+    return {
         &memory,
         [](void* raw,CrtErrorAddress address,CrtErrorAddress limit,unsigned unit) -> CrtErrorAddress {
             return crt_bounded_length(*static_cast<GuestMemory*>(raw),address,limit,unit);
@@ -45,7 +49,6 @@ void write_crt_error(GuestMemory& memory, CrtErrorAddress output, CrtErrorAddres
             static_cast<GuestMemory*>(raw)->write(GuestAddress{address},bytes);
         }
     };
-    crt_format_error(&writer,output,capacity,width,prefix,code);
 }
 std::string_view system_message(std::uint32_t code) {
     switch (code) {
@@ -267,7 +270,12 @@ void WindowsServices::initialize_crt_error_data(GuestMemory& memory){
 }
 std::optional<std::uint32_t> WindowsServices::invoke_error(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) {
     const WindowsCall arg(state,memory,service);std::uint64_t result=0;
-    if(service.family=="crt" || service.symbol=="_strerror_s") {
+    if(service.symbol=="_dosmaperr"){
+        crt_os_error::store(memory,runtime_.errno_cell,static_cast<unsigned>(arg(0)),CrtLegacyOsError);
+        arg.return_to(state,0);
+        return std::nullopt;
+    }
+    if(service.family=="crt" || service.family=="msvcrtd.dll" || service.symbol=="_strerror_s") {
         const auto name=service.symbol;
         if(name=="__doserrno" || name=="_get_errno" || name=="_set_errno" || name=="_get_doserrno" || name=="_set_doserrno") {
             const auto cell=name.find("doserrno")!=name.npos?crt_os_error::cell(runtime_.errno_cell):runtime_.errno_cell;
@@ -294,28 +302,42 @@ std::optional<std::uint32_t> WindowsServices::invoke_error(GuestState& state,Gue
             }
             const auto code=prefixed ? memory.load(GuestAddress{runtime_.errno_cell},32) : arg(2);
             const unsigned width=name=="__wcserror_s" || name=="_wcserror_s" ? 2U : 1U;
-            write_crt_error(memory,arg(0),arg(1),width,prefixed?arg(2):0,static_cast<unsigned>(code));
+            const auto writer=error_writer(memory);
+            crt_format_error(&writer,arg(0),arg(1),width,prefixed?arg(2):0,static_cast<unsigned>(code));
             arg.return_to(state,0);return std::nullopt;
         }
-        const bool print=service.symbol=="perror" || service.symbol=="_wperror",wide=service.symbol=="_wcserror" || service.symbol=="_wperror";
-        const auto code=static_cast<std::uint32_t>(print?memory.load(GuestAddress{runtime_.errno_cell},32):arg(0));
-        std::string message(crt_message(code));
-        if(print) {
-            const auto prefix=arg(0)?wide?utf16_to_utf8(read_utf16(memory,GuestAddress{arg(0)})):ansi_to_utf8(read_ansi(memory,arg(0))):std::string{};
-            if(!prefix.empty())message=prefix+": "+message;message+='\n';
-            const auto written=write_standard_output(2,std::span(reinterpret_cast<const std::uint8_t*>(message.data()),message.size()));
-            if(written.error)memory.store(GuestAddress{runtime_.errno_cell},32,written.error==109?32:9);
-        } else {
-            auto found=runtime_.crt_error_buffers.find(threads_.current);
-            if(found==runtime_.crt_error_buffers.end()) {
-                const auto pointer=allocate_heap(memory,512);
-                if(pointer)found=runtime_.crt_error_buffers.emplace(threads_.current,pointer).first;
+        const bool print=name=="perror" || name=="_wperror";
+        const bool prefixed_text=name=="_strerror" || name=="__wcserror";
+        const bool wide=name=="_wcserror" || name=="__wcserror" || name=="_wperror";
+        const auto code=static_cast<std::uint32_t>((print || prefixed_text)?memory.load(GuestAddress{runtime_.errno_cell},32):arg(0));
+        if(print){
+            // 由 CRT 的 fd 2 寫出，沿用重新導向、文字換行、管線與描述元鎖。
+            const auto* file=crt_file(crt_descriptor_stream(2));
+            const bool unicode=file && file->text && crt_lowio::text_mode(file->lowio_extended)!=crt_lowio::TextMode::Ansi;
+            const auto description=crt_message(code);
+            std::vector<std::uint8_t> bytes;
+            if(unicode){
+                auto text=arg(0)?wide?read_utf16(memory,GuestAddress{arg(0)}):ansi_to_utf16_lossy(read_ansi(memory,arg(0))):std::u16string{};
+                if(!text.empty())text+=u": ";
+                text+=utf8_to_utf16(description);text+=u'\n';
+                bytes=utf16_bytes(text);bytes.resize(bytes.size()-2);
+            }else{
+                auto text=arg(0)?wide?utf16_to_ansi(read_utf16(memory,GuestAddress{arg(0)})):read_ansi(memory,arg(0)):std::string{};
+                if(!text.empty())text+=": ";
+                text+=description;text+='\n';bytes.assign(text.begin(),text.end());
             }
-            if(found!=runtime_.crt_error_buffers.end()) {
-                result=found->second;
-                if(wide)memory.write(GuestAddress{result},utf16_bytes(utf8_to_utf16(message)));
-                else {message+='\0';memory.write(GuestAddress{result},std::span(reinterpret_cast<const std::uint8_t*>(message.data()),message.size()));}
+            const auto buffer=allocate_heap(memory,bytes.size());
+            if(buffer){
+                memory.write(GuestAddress{buffer},bytes);
+                start_callbacks(state,memory,{{resolve("ucrtbase.dll","_write").value,{2,buffer,bytes.size()}}},Continuation::ReturnZeroFreeHeap,buffer);
+                return std::nullopt;
             }
+            memory.store(GuestAddress{runtime_.errno_cell},32,12);
+        }else{
+            const unsigned width=wide?2:1;
+            result=threads_.items.at(threads_.current).teb+crt_error_offset(x86_?4:8,width,service.family=="msvcrtd.dll");
+            const auto writer=error_writer(memory);
+            crt_format_thread_error(&writer,result,width,prefixed_text?arg(0):0,code,prefixed_text);
         }
     } else if(service.symbol.starts_with("RtlFormatMessage")){
         std::u16string formatted;

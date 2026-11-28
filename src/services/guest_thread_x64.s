@@ -2,6 +2,8 @@
 // 只使用 volatile GPR；不變更 XMM、非 volatile GPR 或 RSP（RET 除外）。
 // TLS 的 64 個內建槽與 1024 個擴充槽沿用 WindowsServices 的既有配置。
 #include "guest_tls_layout.h"
+#include "guest_crt_state.h"
+#include "crt_time_limits.h"
 #include "guest_once_layout.h"
 #include "gdi_batch_layout.h"
 #include "d3d12_root_binding_layout.h"
@@ -1144,6 +1146,154 @@ entry ByteSwapCrt64
     bswap rax
     ret
 end ByteSwapCrt64
+
+// CRT 整數常式使用 Windows 暫存器 ABI，不改動浮點或執行緒狀態。
+.macro crt_abs name, result, source
+entry \name
+    mov \result, \source
+    neg \result
+    cmovs \result, \source
+    ret
+end \name
+.endm
+crt_abs CrtIntegerAbs32, eax, ecx
+crt_abs CrtIntegerAbs64, rax, rcx
+
+.macro crt_rotate name, op, result, source
+entry \name
+    mov \result, \source
+    mov ecx, edx
+    \op \result, cl
+    ret
+end \name
+.endm
+crt_rotate CrtIntegerRotateLeft32,  rol, eax, ecx
+crt_rotate CrtIntegerRotateRight32, ror, eax, ecx
+crt_rotate CrtIntegerRotateLeft64,  rol, rax, rcx
+crt_rotate CrtIntegerRotateRight64, ror, rax, rcx
+
+// 客體 errno 與 DOS error 各占四位元組，讀取時保留每一個客體執行緒的地址。
+.macro crt_error_cells pointer, getter, setter, delta
+entry \pointer
+    mov rax, qword ptr gs:[GUEST_CRT_STATE_OFFSET]
+.if \delta
+    add rax, \delta
+.endif
+    ret
+end \pointer
+
+entry \getter
+    test rcx, rcx
+    jz 1f
+    mov rax, qword ptr gs:[GUEST_CRT_STATE_OFFSET]
+    mov eax, dword ptr [rax+\delta]
+    mov dword ptr [rcx], eax
+    xor eax, eax
+    ret
+1:
+slow_end \getter
+
+entry \setter
+    mov rax, qword ptr gs:[GUEST_CRT_STATE_OFFSET]
+    mov dword ptr [rax+\delta], ecx
+    xor eax, eax
+    ret
+end \setter
+.endm
+crt_error_cells _errno, _get_errno, _set_errno, 0
+crt_error_cells __doserrno, _get_doserrno, _set_doserrno, GUEST_CRT_DOSERRNO_DELTA
+
+// 程序初始化時填入 CRT 指標資料格的位址。cdecl 返回，保留旗標。
+.macro crt_startup_cell name
+entry \name
+    movabs rax, 0
+    ret
+end \name
+.endm
+#define CRT_STARTUP_CELL(symbol,offset) crt_startup_cell symbol
+#include "crt_startup_cells.inc"
+#undef CRT_STARTUP_CELL
+
+
+// 比較使用暫存器，在轉交慢路徑前保留原參數。有效差值可由 XMM0 精確回傳。
+entry _difftime32
+    test ecx, ecx
+    jle 1f
+    test edx, edx
+    jle 1f
+    sub ecx, edx
+    cvtsi2sd xmm0, ecx
+    ret
+1:
+slow_end _difftime32
+
+entry _difftime64
+    mov r8, X64ARM_CRT_TIME64_MAX
+    lea r9, [rcx-1]
+    cmp r9, r8
+    jae 1f
+    lea r9, [rdx-1]
+    cmp r9, r8
+    jae 1f
+    sub rcx, rdx
+    jz Ldiff64_zero
+    // 有效差值的絕對值小於 2^35。以最高位組成 binary64，可完整保留整數，
+    // 也不必觸發一般 64 位元浮點轉換的捨入與例外檢查。
+    mov rax, rcx
+    sar rax, 63
+    xor rcx, rax
+    sub rcx, rax
+    mov r8, rcx
+    bsr rdx, r8
+    mov ecx, 52
+    sub ecx, edx
+    shl r8, cl
+    add edx, 1022
+    shl rdx, 52
+    add rdx, r8
+    shl rax, 63
+    or rdx, rax
+    movq xmm0, rdx
+    ret
+Ldiff64_zero:
+    pxor xmm0, xmm0
+    ret
+1:
+slow_end _difftime64
+
+entry ExfInterlockedCompareExchange64
+    test cl, 7
+    jne 1f
+    mov rdx, [rdx]
+    mov rax, [r8]
+    lock cmpxchg qword ptr [rcx], rdx
+    ret
+1:
+slow_end ExfInterlockedCompareExchange64
+
+// VC6 的相容入口只清除 bool 回傳位元組。
+entry CxxUncaughtVC6
+    xor al, al
+    ret
+end CxxUncaughtVC6
+
+#include "guest_icmp_replies.inc"
+
+#include "guest_rtl_kernel_bitmap.inc"
+
+#include "guest_rtl_table_queries.inc"
+
+#include "guest_rtl_prefix.inc"
+
+#include "guest_alpc_attributes.inc"
+#include "guest_security_rm_control.inc"
+#include "guest_nt_time_bias.inc"
+#include "guest_kernel_processor.inc"
+#include "kernel_clock_layout.h"
+entry KeQueryTimeIncrement
+    mov eax, X64ARM_KERNEL_TICK_INCREMENT
+    ret
+end KeQueryTimeIncrement
 
 .globl _guest_thread_end
 _guest_thread_end:

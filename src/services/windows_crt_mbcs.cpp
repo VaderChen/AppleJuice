@@ -153,6 +153,9 @@ std::span<const WindowsServiceDescriptor> crt_mbcs_service_descriptors(){
 }
 std::optional<std::uint32_t> WindowsServices::invoke_crt_mbcs(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     if(service.family=="crtdll.dll")return invoke_crtdll_text(state,memory,service);
+    if(service.symbol=="_mbstok" || service.symbol=="_mbstok_l" ||
+       service.symbol=="_mbstok_s" || service.symbol=="_mbstok_s_l")
+        return invoke_crt_string(state,memory,service);
     const WindowsCall arg(state,memory,service);auto name=service.symbol;
     const bool localized=name.ends_with("_l");if(localized)name.remove_suffix(2);
     const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
@@ -540,22 +543,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_mbcs(GuestState& state,
             auto at=text;for(auto it=characters.rbegin();it!=characters.rend();++it)for(const auto b:*it)put(at++,b);
             return done(text);
         }
-        // ---- 分詞 ----
-        if(name=="_mbstok" || name=="_mbstok_s"){
-            const bool secure=name=="_mbstok_s";const auto delimiters=arg(1),context=secure?arg(2):0;
-            if(!delimiters || (secure && !context))return invalid(0);
-            auto& thread_cursor=threads_.items.at(threads_.current).mbstok_cursor;
-            auto cursor=arg(0)?arg(0):secure?memory.load(GuestAddress{context},bits):thread_cursor;
-            if(!cursor){if(secure)return invalid(0);return done(0);}
-            std::set<unsigned> set;for(std::uint64_t at=delimiters;;){const auto [value,size]=character(at);if(!value)break;set.insert(value);at+=size;}
-            const auto store=[&](std::uint64_t value){if(secure)memory.store(GuestAddress{context},bits,value);else thread_cursor=value;};
-            auto at=cursor;
-            for(;;){const auto [value,size]=character(at);if(!value || !set.contains(value))break;at+=size;}
-            if(!character(at).first){store(at);return done(0);}
-            const auto token=at;
-            for(;;){const auto [value,size]=character(at);if(!value){store(at);break;}if(set.contains(value)){put(at,0);store(at+size);break;}at+=size;}
-            return done(token);
-        }
+
         // ---- 大小寫 ----
         if(name=="_mbslwr" || name=="_mbsupr" || name=="_mbslwr_s" || name=="_mbsupr_s"){
             const bool upper=name.starts_with("_mbsupr"),secure=name.ends_with("_s");const auto text=arg(0);

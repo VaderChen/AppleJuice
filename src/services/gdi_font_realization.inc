@@ -63,7 +63,10 @@ if(resource=="GetFontResourceInfoW" || resource=="GetFontResourceInfoInternalW")
     if(!arg(0) || !length || type>5 || (native_entry && arg(2)!=1)){last_error_=87;return finish(0);}
     const auto name=native_entry?font_resource_path(memory,arg(0),static_cast<std::uint32_t>(arg(1))):read_utf16(memory,GuestAddress{arg(0)});const auto file=filesystem_.open(utf16_to_utf8(name));
     if(file.error){last_error_=file.error;return finish(0);}
-    const auto faces=native_load_font_faces(*file.bytes);if(faces.empty()){last_error_=13;return finish(0);}
+    const auto reference=scalable_font::reference(*file.bytes);
+    const auto target=reference?scalable_font::open_target(filesystem_,*reference):file;
+    if(target.error){last_error_=target.error;return finish(0);}
+    const auto faces=native_load_font_faces(*target.bytes);if(faces.empty()){last_error_=13;return finish(0);}
     std::vector<std::uint8_t> out;
     const auto dword=[&](std::uint32_t value){out.resize(4);for(unsigned i=0;i<4;++i)out[i]=static_cast<std::uint8_t>(value>>(8*i));};
     if(type==0)dword(static_cast<std::uint32_t>(faces.size()));
@@ -72,7 +75,7 @@ if(resource=="GetFontResourceInfoW" || resource=="GetFontResourceInfoInternalW")
     else if(type==2){for(const auto& face:faces){const auto logical=record(face,true,static_cast<std::uint8_t>(face.signature[4]&1U?0:1),u"").logical;out.insert(out.end(),logical.begin(),logical.begin()+92);}}
     else {
         std::u16string text;
-        if(type==4)text=name;
+        if(type==4)text=reference?ansi_to_utf16(reference->path):name;
         else for(const auto& face:faces){if(!text.empty())text+=u" & ";text+=face.full_name.empty()?face.family:face.full_name;}
         out=utf16_bytes(text);
     }

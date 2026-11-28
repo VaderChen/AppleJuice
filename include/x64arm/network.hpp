@@ -157,6 +157,7 @@ struct ConditionalAccept {
     std::vector<std::uint8_t> peer;
     bool operator==(const ConditionalAccept&) const = default;
 };
+struct IcmpRequest;
 struct NetworkState {
     std::uint64_t next_conditional_accept{1};
     std::map<std::uint64_t,ConditionalAccept> conditional_accepts;
@@ -172,6 +173,7 @@ struct NetworkState {
     std::map<std::uint64_t,std::pair<std::uint64_t,std::uint32_t>> completion_errors;
 
     bool external_io{true};
+    std::vector<std::shared_ptr<IcmpRequest>> pending_icmp;
     std::set<std::uint64_t> icmp_handles;
     // Icmp6CreateFile 建立的 handle 只能用於 Icmp6SendEcho2；IcmpSendEcho*  只接受 IPv4 handle。
     std::set<std::uint64_t> icmp6_handles;

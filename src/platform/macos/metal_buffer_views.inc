@@ -37,33 +37,68 @@ std::array<std::uint32_t,4> metal_buffer_view_info(const GraphicsView& view){
 }
 // ranged：現代（SM6／5.1）著色器沒有 x64arm_buffer_views，view 的起點與長度直接做進 texture；
 // 起點未對齊 Metal texture buffer 要求時退回整段 buffer（與 HLSLcc 路徑相同的 texture）。
-id<MTLTexture> metal_buffer_texture(const GraphicsView& view,bool ranged=false){
+// texture buffer 檢視的儲存、快取與危害追蹤模式必須與底層緩衝相同（否則 Metal 回傳 nil）：保留資源的緩衝是 Private，
+// 一般緩衝是 Shared。
+static MTLResourceOptions metal_buffer_view_options(id<MTLBuffer> buffer){
+    return buffer.resourceOptions&(MTLResourceStorageModeMask|MTLResourceCPUCacheModeMask|MTLResourceHazardTrackingModeMask);
+}
+// meta（非空時）：回報著色器要加上的殘餘元素位移（低 32 位元）與可讀寫的元素數（高 32 位元），供描述元表的型別化緩衝表項使用；
+// 此時 first 不必對齊 Metal 的 texture buffer 位移限制（16 位元組），檢視改從對齊後的位移建立。
+id<MTLTexture> metal_buffer_texture(const GraphicsView& view,bool ranged=false,std::uint64_t* meta=nullptr){
     auto& resource=metal_resource(view.resource);
     if(!resource.buffer || resource.desc.stride || (view.flags&1))throw std::invalid_argument("Typed buffer 與 view 類型不符");
     const auto info=metal_buffer_view_info(view);
     const bool rgb32=view.format>=5 && view.format<=8;const auto format=metal_format(rgb32?(view.format<=6?41:view.format==7?42:43):view.format);const auto stride=rgb32?4U:graphics_format_bytes(view.format);
     const auto alignment=[resource.buffer.device minimumTextureBufferAlignmentForPixelFormat:format];
     if(!alignment)throw std::invalid_argument("Metal 不支援此 typed buffer 格式");
-    if(ranged && !rgb32 && view.first && !(view.first%alignment) && info[1]){
-        const auto bytes=std::uint64_t{info[1]}*stride;const auto row=((bytes+alignment-1)/alignment)*alignment;
-        if(view.first+row<=resource.buffer.length){
+    if(meta){
+        // 預設（整段檢視）：位移＝first 的元素序號；RGB32 模擬格式沿用原本的索引方式，不加位移也不設上限。
+        const std::uint64_t elements=info[1]?info[1]:(resource.desc.width>view.first?(resource.desc.width-view.first)/stride:0);
+        *meta=rgb32?UINT64_C(0xffffffff00000000):(elements<<32)|(view.first/stride);
+    }
+    if(meta && ranged && !rgb32 && view.first && (view.first%alignment) && !((view.first%alignment)%stride) && info[1]){
+        const std::uint64_t residual=(view.first%alignment)/stride,base=view.first-view.first%alignment,width=info[1]+residual;
+        const auto bytes=width*stride;const auto row=((bytes+alignment-1)/alignment)*alignment;
+        if(base+row<=resource.buffer.length){
             MTLTextureUsage usage=MTLTextureUsageShaderRead;if(resource.desc.bind&0x80)usage|=MTLTextureUsageShaderWrite;
-            return resource.shader_view((__bridge const void*)resource.buffer,{3,static_cast<std::uint32_t>(format),view.first,info[1],static_cast<std::uint32_t>(row),0},[&]{
-                auto descriptor=[MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:format width:info[1] resourceOptions:MTLResourceStorageModeShared usage:usage];
-                auto texture=[resource.buffer newTextureWithDescriptor:descriptor offset:view.first bytesPerRow:row];
-                if(!texture)throw std::invalid_argument("Metal typed buffer view 建立失敗");
+            *meta=(std::uint64_t{info[1]}<<32)|residual;
+            return resource.shader_view((__bridge const void*)resource.buffer,{3,static_cast<std::uint32_t>(format),static_cast<std::uint32_t>(base),static_cast<std::uint32_t>(width),static_cast<std::uint32_t>(row),0},[&]{
+                auto descriptor=[MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:format width:width resourceOptions:metal_buffer_view_options(resource.buffer) usage:usage];
+                auto texture=[resource.buffer newTextureWithDescriptor:descriptor offset:base bytesPerRow:row];
+                if(!texture)throw std::invalid_argument("Metal typed buffer view 建立失敗（未對齊範圍）：格式 "+std::to_string(view.format)+"、位移 "+std::to_string(base)+"、寬 "+std::to_string(width));
                 return texture;
             });
         }
+    }
+    if(ranged && !rgb32 && view.first && !(view.first%alignment) && info[1]){
+        const auto bytes=std::uint64_t{info[1]}*stride;const auto row=((bytes+alignment-1)/alignment)*alignment;
+        if(view.first+row<=resource.buffer.length){
+            if(meta)*meta=std::uint64_t{info[1]}<<32;
+            MTLTextureUsage usage=MTLTextureUsageShaderRead;if(resource.desc.bind&0x80)usage|=MTLTextureUsageShaderWrite;
+            return resource.shader_view((__bridge const void*)resource.buffer,{3,static_cast<std::uint32_t>(format),view.first,info[1],static_cast<std::uint32_t>(row),0},[&]{
+                auto descriptor=[MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:format width:info[1] resourceOptions:metal_buffer_view_options(resource.buffer) usage:usage];
+                auto texture=[resource.buffer newTextureWithDescriptor:descriptor offset:view.first bytesPerRow:row];
+                if(!texture)throw std::invalid_argument("Metal typed buffer view 建立失敗（範圍）：格式 "+std::to_string(view.format)+"、位移 "+std::to_string(view.first)+"、寬 "+std::to_string(info[1])+
+                    "、每列 "+std::to_string(row)+"、緩衝長度 "+std::to_string(resource.buffer.length)+"、選項 "+std::to_string(resource.buffer.resourceOptions)+"、heap "+std::to_string(resource.buffer.heap?1:0));
+                return texture;
+            });
+        }
+    }
+    // 診斷（X64ARM_TRACE_METAL_TYPED_FIRST=1）：直接繫結（沒有位移表）的型別化檢視因 first 未對齊而退回整段檢視——著色器會從緩衝開頭讀。
+    if(!meta && ranged && view.first){
+        static const bool trace=std::getenv("X64ARM_TRACE_METAL_TYPED_FIRST")!=nullptr;static std::atomic<unsigned> printed{0};
+        if(trace && printed.fetch_add(1,std::memory_order_relaxed)<40)
+            std::fprintf(stderr,"[metal_typed_first] 整段檢視忽略 first=%u（%s）format=%u count=%u width=%u\n",view.first,rgb32?"RGB32":(view.first%alignment)?"未對齊":"其他",view.format,info[1],resource.desc.width);
     }
     const auto row=((std::uint64_t{resource.desc.width}+alignment-1)/alignment)*alignment;
     if(row>resource.buffer.length)throw std::invalid_argument("Metal typed buffer 配置長度不足");
     MTLTextureUsage usage=MTLTextureUsageShaderRead;if(resource.desc.bind&0x80)usage|=MTLTextureUsageShaderWrite;
     // view 範圍由 x64arm_buffer_views 傳入，texture 本身恆為整段 buffer：只依 backing 與格式快取。
     return resource.shader_view((__bridge const void*)resource.buffer,{1,static_cast<std::uint32_t>(format),stride,static_cast<std::uint32_t>(row),0,0},[&]{
-        auto descriptor=[MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:format width:resource.desc.width/stride resourceOptions:MTLResourceStorageModeShared usage:usage];
+        auto descriptor=[MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:format width:resource.desc.width/stride resourceOptions:metal_buffer_view_options(resource.buffer) usage:usage];
         auto texture=[resource.buffer newTextureWithDescriptor:descriptor offset:0 bytesPerRow:row];
-        if(!texture)throw std::invalid_argument("Metal typed buffer view 建立失敗");
+        if(!texture)throw std::invalid_argument("Metal typed buffer view 建立失敗：格式 "+std::to_string(view.format)+"、寬 "+std::to_string(resource.desc.width/stride)+"、每列 "+std::to_string(row)+
+            "、緩衝長度 "+std::to_string(resource.buffer.length)+"、選項 "+std::to_string(resource.buffer.resourceOptions)+"、heap "+std::to_string(resource.buffer.heap?1:0));
         return texture;
     });
 }

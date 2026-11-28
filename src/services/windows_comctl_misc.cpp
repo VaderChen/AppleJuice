@@ -5,8 +5,7 @@
 //   CreateToolbar（OLDTBBUTTON，經 CreateToolbarEx）、RegisterClassNameW、CreateMappedBitmap（經 LoadBitmapW 後對映色彩）。
 // - ImageList：GetFlags／SetFlags、SetIconSize、GetImageRect、Copy、Duplicate、Merge、SetOverlayImage、DrawIndirect、LoadImageA／W、SetFilter。
 //   影像沿用 GuiImageList（windows_controls.cpp）的資料與繪製函式 draw_image_list。
-// - MRU 清單：CreateMRUListW、AddMRUStringW、EnumMRUListW、FreeMRUList。資料存於呼叫者指定的登錄鍵（值名 a～z，MRUList 為由新到舊
-//   的格位字母）；MRU_CACHEWRITE 時延到 FreeMRUList 才寫入。字串比較預設不分大小寫（lstrcmpiW），可由 lpfnCompare 指定。
+// - 最近使用清單的字串與二進位、客體比較回呼及登錄格位由 comctl_mru_handlers.inc 共用。
 // - ImageList 拖曳：BeginDrag、DragEnter、DragMove、DragShowNolock、DragLeave、EndDrag、GetDragImage、SetDragCursorImage。座標相對於鎖定
 //   視窗的左上角（NULL 為桌面），在工作區 DC 上繪製（扣掉非工作區位移，非工作區部分被裁切）。顯示前以 BitBlt 保存被覆蓋的畫面，
 //   隱藏或移動時貼回。
@@ -16,9 +15,11 @@
 //   同一清單只有一個物件（COM 識別一致），Release 到 0 時銷毀清單。
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_icon.hpp"
+#include "x64arm/windows_gui_abi.hpp"
 #include "x64arm/windows_userdraw.hpp"
 #include "x64arm/unicode.hpp"
 #include "service_callback_task.hpp"
+#include "ansi_codepage.hpp"
 #include <algorithm>
 #include <bit>
 #include <cstdlib>
@@ -71,18 +72,23 @@ constexpr std::u16string_view comctl_classes[]{u"button",u"static",u"edit",u"lis
 }
 std::span<const WindowsServiceDescriptor> comctl_misc_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
+        {"comctl32.dll","#341",4,0,0,0x4},{"comctl32.dll","#342",5,0,0,0x14},
         {"comctl32.dll","InitializeFlatSB",1},{"comctl32.dll","UninitializeFlatSB",1},
         {"comctl32.dll","FlatSB_GetScrollProp",3,0,0,0x2},{"comctl32.dll","FlatSB_SetScrollProp",4,0,0,0xa},
         {"comctl32.dll","GetMUILanguage",0},{"comctl32.dll","InitMUILanguage",1,0,0,0x1},
         {"comctl32.dll","GetEffectiveClientRect",3},{"comctl32.dll","ShowHideMenuCtl",3},
         {"comctl32.dll","DrawStatusTextA",4,0,0,0x8},{"comctl32.dll","DrawStatusTextW",4,0,0,0x8},
-        {"comctl32.dll","CreateUpDownControl",12,0,0,0xe5f},{"comctl32.dll","CreateToolbar",8,0,0,0x8e},
+        {"comctl32.dll","CreateUpDownControl",12,0,0,0xe5f},{"comctl32.dll","CreateToolbar",8,0,0,0xae},
         {"comctl32.dll","RegisterClassNameW",1},{"comctl32.dll","CreateMappedBitmap",5,0,0,0x14},
         {"comctl32.dll","ImageList_GetFlags",1},{"comctl32.dll","ImageList_SetFlags",2,0,0,0x2},{"comctl32.dll","ImageList_SetIconSize",3,0,0,0x6},
         {"comctl32.dll","ImageList_GetImageRect",3,0,0,0x2},{"comctl32.dll","ImageList_Copy",5,0,0,0x1a},{"comctl32.dll","ImageList_Duplicate",1},
         {"comctl32.dll","ImageList_Merge",6,0,0,0x3a},{"comctl32.dll","ImageList_SetOverlayImage",3,0,0,0x6},{"comctl32.dll","ImageList_DrawIndirect",1},
         {"comctl32.dll","ImageList_LoadImageA",7,0,0,0x7c},{"comctl32.dll","ImageList_LoadImageW",7,0,0,0x7c},{"comctl32.dll","ImageList_SetFilter",3,0,0,0x6},
         {"comctl32.dll","CreateMRUListW",1},{"comctl32.dll","AddMRUStringW",2},{"comctl32.dll","EnumMRUListW",4,0,0,0xa},{"comctl32.dll","FreeMRUList",1},
+        {"internal-comctl-mru","CreateMRUListA",1},{"internal-comctl-mru","CreateMRUListLazyA",4},{"internal-comctl-mru","CreateMRUListLazyW",4},
+        {"internal-comctl-mru","AddMRUStringA",2},{"internal-comctl-mru","FindMRUStringA",3},{"internal-comctl-mru","FindMRUStringW",3},
+        {"internal-comctl-mru","AddMRUData",3,0,0,4},{"internal-comctl-mru","FindMRUData",4,0,0,4},
+        {"internal-comctl-mru","DelMRUString",2,0,0,2},{"internal-comctl-mru","EnumMRUListA",4,0,0,0xa},
         {"comctl32.dll","ImageList_BeginDrag",4,0,0,0xe},{"comctl32.dll","ImageList_DragEnter",3,0,0,0x6},{"comctl32.dll","ImageList_DragMove",2,0,0,0x3},
         {"comctl32.dll","ImageList_DragShowNolock",1,0,0,0x1},{"comctl32.dll","ImageList_DragLeave",1},{"comctl32.dll","ImageList_EndDrag",0},
         {"comctl32.dll","ImageList_GetDragImage",2},{"comctl32.dll","ImageList_SetDragCursorImage",4,0,0,0xe},
@@ -105,6 +111,29 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
         // HMENU 等控制代碼在 LPINT 陣列中以 int 保存：符號延伸回原寬度。
         const auto handle_from_int=[&](std::uint32_t value){return x86_?std::uint64_t{value}:static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(value)));};
 
+        if(name=="#341" || name=="#342"){
+            const auto sender=call(1);
+            auto receiver=call(0);
+            if(!receiver && name=="#342" && api("user32.dll","IsWindow",{sender}))
+                receiver=api("user32.dll","GetParent",{sender});
+            if(!receiver)co_return finish(0);
+            auto header=call(3);
+            const auto bits=static_cast<std::uint8_t>(unit*8);
+            std::uint32_t id;
+            if(sender==(x86_?UINT32_MAX:UINT64_MAX)){
+                if(!header)co_return finish(0);
+                id=static_cast<std::uint32_t>(m.load(GuestAddress{header+unit},bits));
+            }else{
+                id=sender?static_cast<std::uint32_t>(api("user32.dll","GetDlgCtrlID",{sender})):0;
+                if(!header)header=scratch(3*unit);
+                m.store(GuestAddress{header},bits,sender);
+                m.store(GuestAddress{header+unit},bits,id);
+                m.store(GuestAddress{header+2*unit},32,call(2));
+            }
+            // SendMessageW 可向客體 WNDPROC 同步傳回完整 LRESULT，回呼期間保留臨時 NMHDR。
+            const auto result=co_await service_callback::call_value(entry("user32.dll","SendMessageW"),{receiver,0x4e,id,header});
+            co_return finish(result);
+        }
         if(name=="InitializeFlatSB" || name=="UninitializeFlatSB" || name.starts_with("FlatSB_")){
             const auto window=gui_.windows.find(call(0));
             if(name=="InitializeFlatSB"){
@@ -132,92 +161,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
             if(static_cast<std::uint32_t>(call(3)))present_gui(call(0));
             co_return finish(1);
         }
-        if(name.ends_with("MRUListW") || name=="AddMRUStringW" || name=="FreeMRUList"){
-            const auto value_name=[&](std::u16string_view text){const auto at=scratch(text.size()*2+2);m.write(GuestAddress{at},utf16_bytes(text));return at;};
-            // 寫入一個格位與 MRUList（REG_SZ，含結尾 NUL）。
-            const auto write_value=[&](const GuiMruList& list,std::u16string_view key,std::span<const std::uint8_t> bytes,std::uint32_t type)->service_callback::Task<std::uint32_t>{
-                const auto data=scratch(bytes.size());m.write(GuestAddress{data},bytes);
-                co_return static_cast<std::uint32_t>(co_await service_callback::call(entry("advapi32.dll","RegSetValueExW"),{list.key,value_name(key),0,type,data,bytes.size()}));
-            };
-            const auto order_bytes=[&](const GuiMruList& list){return utf16_bytes(list.order);}; // utf16_bytes 已含結尾 NUL。
-            if(name=="CreateMRUListW"){
-                // CREATEMRULISTW：Win64 {cbSize, nMaxItems, dwFlags, hKey@16, lpszSubKey@24, lpfnCompare@32}（40 bytes）；Win32 為 24 bytes。
-                const auto info=call(0);if(!info)co_return finish(0);
-                const auto size=static_cast<std::uint32_t>(m.load(GuestAddress{info},32));if(size<(x86_?24U:40U))co_return finish(0);
-                GuiMruList list;list.max=std::min<std::uint32_t>(static_cast<std::uint32_t>(m.load(GuestAddress{info+4},32)),26U);list.flags=static_cast<std::uint32_t>(m.load(GuestAddress{info+8},32));
-                const auto bits=static_cast<std::uint8_t>(unit*8);
-                const auto root=m.load(GuestAddress{info+(x86_?12U:16U)},bits),subkey=m.load(GuestAddress{info+(x86_?16U:24U)},bits);
-                list.compare=m.load(GuestAddress{info+(x86_?20U:32U)},bits);
-                if(!list.max || !root || !subkey || (list.flags&~3U))co_return finish(0);
-                const auto opened=scratch(unit);
-                if(api("advapi32.dll","RegCreateKeyExW",{root,subkey,0,0,0,0xf003fU,0,opened,0}))co_return finish(0);
-                list.key=m.load(GuestAddress{opened},bits);
-                // 讀取 MRUList 與各格位；不合法的字母、重複或已缺值的格位略過。
-                const auto query=[&](std::u16string_view key)->std::optional<std::vector<std::uint8_t>>{
-                    const auto type=scratch(4),length=scratch(4);const auto label=value_name(key);
-                    if(api("advapi32.dll","RegQueryValueExW",{list.key,label,0,type,0,length}))return std::nullopt;
-                    const auto bytes=static_cast<std::uint32_t>(m.load(GuestAddress{length},32));if(bytes>65536)return std::nullopt;
-                    const auto buffer=scratch(bytes);
-                    if(api("advapi32.dll","RegQueryValueExW",{list.key,label,0,type,buffer,length}))return std::nullopt;
-                    std::vector<std::uint8_t> out(static_cast<std::size_t>(m.load(GuestAddress{length},32)));m.read(GuestAddress{buffer},out);return out;
-                };
-                if(const auto stored=query(u"MRUList")){
-                    for(std::size_t i=0;i+1<stored->size();i+=2){
-                        const auto letter=static_cast<char16_t>((*stored)[i]|((*stored)[i+1]<<8));if(!letter)break;
-                        if(letter<u'a' || letter>=u'a'+list.max || list.order.find(letter)!=std::u16string::npos)continue;
-                        if(auto data=query(std::u16string(1,letter))){list.slots[static_cast<std::size_t>(letter-u'a')]=std::move(*data);list.order.push_back(letter);}
-                    }
-                }
-                const auto handle=gui_.next_object++;gui_.mru_lists.emplace(handle,std::move(list));co_return finish(handle);
-            }
-            const auto found=gui_.mru_lists.find(call(0));
-            if(name=="FreeMRUList"){
-                if(found==gui_.mru_lists.end())co_return finish(0);
-                if(found->second.dirty){
-                    for(const auto letter:found->second.order)(void)co_await write_value(found->second,std::u16string(1,letter),found->second.slots[static_cast<std::size_t>(letter-u'a')],(found->second.flags&1U)?3U:1U);
-                    (void)co_await write_value(found->second,u"MRUList",order_bytes(found->second),1U);
-                }
-                (void)api("advapi32.dll","RegCloseKey",{found->second.key});gui_.mru_lists.erase(found);co_return finish(1);
-            }
-            if(found==gui_.mru_lists.end())co_return finish(UINT32_MAX);
-            auto& list=found->second;
-            if(name=="EnumMRUListW"){
-                // 位置為負或沒有緩衝區時回傳項目數；字串項目以 lstrcpynW 語義複製，回傳複製的字元數（不含 NUL）。
-                const auto position=as_int(call(1));const auto buffer=call(2);const auto capacity=static_cast<std::uint32_t>(call(3));
-                if(position<0 || !buffer)co_return finish(list.order.size());
-                if(static_cast<std::size_t>(position)>=list.order.size())co_return finish(UINT32_MAX);
-                const auto& data=list.slots[static_cast<std::size_t>(list.order[static_cast<std::size_t>(position)]-u'a')];
-                if(list.flags&1U){const auto bytes=std::min<std::size_t>(data.size(),capacity);m.write(GuestAddress{buffer},std::span(data).first(bytes));co_return finish(bytes);}
-                if(!capacity)co_return finish(0);
-                const auto characters=std::min<std::size_t>(data.size()/2?data.size()/2-1:0,capacity-1);
-                m.write(GuestAddress{buffer},std::span(data).first(characters*2));m.store(GuestAddress{buffer+characters*2},16,0);
-                co_return finish(characters);
-            }
-            // AddMRUStringW：已存在（比較為 0）就移到最前；否則用未使用的格位，滿了則取代最久未用的項目。回傳格位編號。
-            if(!call(1) || (list.flags&1U))co_return finish(UINT32_MAX);
-            const auto bytes=utf16_bytes(read_utf16(m,GuestAddress{call(1)}));
-            std::optional<char16_t> match;
-            for(const auto letter:list.order){
-                const auto& data=list.slots[static_cast<std::size_t>(letter-u'a')];
-                const auto stored=scratch(data.size()+2);m.write(GuestAddress{stored},data);
-                const auto compared=list.compare?co_await service_callback::call(list.compare,{stored,call(1)}):api("kernel32.dll","lstrcmpiW",{stored,call(1)});
-                if(!as_int(compared)){match=letter;break;}
-            }
-            char16_t letter=match.value_or(u'\0');
-            if(match)list.order.erase(list.order.find(letter),1);
-            else{
-                if(list.order.size()<list.max){for(char16_t c=u'a';c<u'a'+list.max;++c)if(list.order.find(c)==std::u16string::npos){letter=c;break;}}
-                else{letter=list.order.back();list.order.pop_back();}
-                list.slots[static_cast<std::size_t>(letter-u'a')]=bytes;
-            }
-            list.order.insert(list.order.begin(),letter);
-            if(list.flags&2U)list.dirty=true;
-            else{
-                if(!match && co_await write_value(list,std::u16string(1,letter),bytes,1U))co_return finish(UINT32_MAX);
-                (void)co_await write_value(list,u"MRUList",order_bytes(list),1U);
-            }
-            co_return finish(static_cast<std::uint32_t>(letter-u'a'));
-        }
+#include "comctl_mru_handlers.inc"
         if(name.starts_with("ImageList_Drag") || name=="ImageList_BeginDrag" || name=="ImageList_EndDrag" || name=="ImageList_GetDragImage" || name=="ImageList_SetDragCursorImage"){
             auto& drag=gui_.image_drag;
             const auto window_dc=[&]{return api("user32.dll","GetDC",{drag.lock});};
@@ -490,10 +434,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
             if(!rect || !api("user32.dll","GetClientRect",{window,rect}))co_return finish(0);
             if(info){
                 const auto control_rect=scratch(16);
-                for(std::uint64_t at=info+8,n=0;n<4096;at+=8,++n){
+                for(auto at=info+8;;at+=8){
                     if(!m.load(GuestAddress{at},32))break;
                     const auto control=api("user32.dll","GetDlgItem",{window,m.load(GuestAddress{at+4},32)});
-                    if(!control || !api("user32.dll","IsWindowVisible",{control}))continue;
+                    // 父視窗隱藏時仍須保留本身帶 WS_VISIBLE 的控制項空間。
+                    if(!control || !(api("user32.dll","GetWindowLongW",{control,static_cast<std::uint32_t>(-16)})&0x10000000U))continue;
                     if(!api("user32.dll","GetWindowRect",{control,control_rect}))continue;
                     (void)api("user32.dll","MapWindowPoints",{0,window,control_rect,2});
                     (void)api("user32.dll","SubtractRect",{rect,rect,control_rect});
@@ -502,46 +447,59 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
             co_return finish(0);
         }
         if(name=="ShowHideMenuCtl"){
-            // 成對整數：第一對為（非零值、主選單 HMENU），之後為（選單項目 ID、控制項 ID）；依項目目前是否勾選切換勾選與顯示。
-            const auto window=call(0),info=call(2);const auto item=static_cast<std::uint32_t>(call(1));
-            if(!info)co_return finish(0);
+            // 第一對同時代表「顯示主選單」命令；後續命令按 ID 對應子控制項。
+            const auto window=call(0),info=call(2),item=call(1);
+            if(!info || !item || item>UINT32_MAX)co_return finish(0);
             const auto menu=handle_from_int(static_cast<std::uint32_t>(m.load(GuestAddress{info+4},32)));
-            std::optional<std::uint32_t> control;
-            for(std::uint64_t at=info+8,n=0;n<4096;at+=8,++n){
-                const auto first=static_cast<std::uint32_t>(m.load(GuestAddress{at},32));if(!first)break;
-                if(first==item){control=static_cast<std::uint32_t>(m.load(GuestAddress{at+4},32));break;}
+            const auto main_command=m.load(GuestAddress{info},32);
+            if(!main_command || !menu)co_return finish(0);
+            std::uint32_t control=0;
+            if(item!=main_command){
+                for(auto at=info+8;;at+=8){
+                    const auto command=m.load(GuestAddress{at},32);
+                    if(!command)co_return finish(0);
+                    if(command==item){control=static_cast<std::uint32_t>(m.load(GuestAddress{at+4},32));break;}
+                }
             }
-            if(!control)co_return finish(0);
             const auto checked=static_cast<std::uint32_t>(api("user32.dll","GetMenuState",{menu,item,0}));
             if(checked==UINT32_MAX)co_return finish(0);
             const bool show=!(checked&8U);
             (void)api("user32.dll","CheckMenuItem",{menu,item,show?8U:0U});
-            const auto target=api("user32.dll","GetDlgItem",{window,*control});
+            if(item==main_command){
+                co_return finish(co_await service_callback::call(entry("user32.dll","SetMenu"),{window,show?menu:0U}));
+            }
+            const auto target=api("user32.dll","GetDlgItem",{window,control});
             if(target)(void)co_await service_callback::call(entry("user32.dll","ShowWindow"),{target,show?5U:0U});
             co_return finish(1);
         }
         if(name.starts_with("DrawStatusText")){
-            // 外框：SBT_NOBORDERS 不畫、SBT_POPOUT 凸起，其餘凹陷；文字以 Tab 分段（一個 Tab 之後置中、兩個之後靠右），
-            // 透明背景、單行垂直置中。A 版直接以原字串片段交給 DrawTextA，沿用其字碼頁轉換。
-            const bool wide=name.ends_with('W');const auto dc=call(0),text=call(2);const auto flags=static_cast<std::uint32_t>(call(3));
+            const bool wide=name.ends_with('W');
+            const auto dc=call(0),text=call(2);
+            const auto flags=static_cast<std::uint32_t>(call(3));
             if(!call(1))co_return finish(0);
-            const auto rect=scratch(16);store_rect(rect,rect_at(call(1)));
-            if(!(flags&0x100U))(void)api("user32.dll","DrawEdge",{dc,rect,(flags&0x200U)?1U:2U,0x200fU});
+            const auto rect=scratch(16);
+            store_rect(rect,rect_at(call(1)));
+            // BF_MIDDLE 用按鈕表面色填滿文字區，BF_ADJUST 只修改內部矩形。
+            const unsigned edge=(flags&0x200U)?1U:(flags&0x100U)?0U:2U;
+            (void)api("user32.dll","DrawEdge",{dc,rect,edge,0x280fU});
             if(text){
-                std::vector<std::size_t> starts{0};std::size_t length=0;
-                if(wide){const auto value=read_utf16(m,GuestAddress{text});length=value.size();for(std::size_t i=0;i<value.size();++i)if(value[i]==u'\t')starts.push_back(i+1);}
-                else{const auto value=read_ansi(m,text);length=value.size();for(std::size_t i=0;i<value.size();++i)if(value[i]=='\t')starts.push_back(i+1);}
-                auto area=rect_at(rect);area[0]+=3;area[2]-=3;store_rect(rect,area);
+                const auto content=wide?read_utf16(m,GuestAddress{text}):ansi_to_utf16_lossy(read_ansi(m,text));
+                const auto buffer=scratch((content.size()+1)*2);
+                m.write(GuestAddress{buffer},utf16_bytes(content));
+                auto area=rect_at(rect);area[0]+=3;store_rect(rect,area);
                 const auto mode=api("gdi32.dll","SetBkMode",{dc,1});
-                const unsigned extra=(flags&0x400U)?0x20000U:0U;
-                for(std::size_t part=0;part<starts.size() && part<3;++part){
-                    const auto begin=starts[part];
-                    const auto end=part+1<starts.size() && part<2?starts[part+1]-1:length;
-                    if(end<=begin)continue;
-                    const unsigned align=part==0?0U:part==1?1U:2U;
-                    // 第三段之後的 Tab 留在靠右的文字內。
-                    (void)api("user32.dll",wide?"DrawTextW":"DrawTextA",{dc,text+begin*(wide?2U:1U),end-begin,rect,align|0x24U|extra});
+                const auto previous=api("gdi32.dll","SetTextColor",{dc,gui_system_color(18)});
+                // 左、中、右三段均逐字照印，保留 '&'。樣式指定時交給文字後端做 RTL 排版。
+                const unsigned format=0x824U|((flags&0x400U)?0x20000U:0U);
+                std::size_t begin=0;
+                for(unsigned align=0;align<3;++align){
+                    const auto tab=content.find(u'\t',begin);
+                    const auto length=(tab==content.npos?content.size():tab)-begin;
+                    if(length)(void)api("user32.dll","DrawTextW",{dc,buffer+2*begin,length,rect,align|format});
+                    if(tab==content.npos)break;
+                    begin=tab+1;
                 }
+                (void)api("gdi32.dll","SetTextColor",{dc,previous});
                 if(mode)(void)api("gdi32.dll","SetBkMode",{dc,mode});
             }
             co_return finish(0);
@@ -560,8 +518,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
             }
             co_return finish(window);
         }
-        if(name=="CreateToolbar")
-            co_return finish(api("comctl32.dll","CreateToolbarEx",{call(0),call(1),call(2),call(3),call(4),call(5),call(6),call(7),0,0,0,0,12}));
+        if(name=="CreateToolbar"){
+            // 舊介面的按鈕到 dwData 為止。iString 的偏移正是舊結構的大小。
+            const auto stride=GuiControlAbi(x86_).toolbar_string;
+            co_return finish(api("comctl32.dll","CreateToolbarEx",{call(0),call(1)|0x40U,call(2),call(3),
+                call(4),call(5),call(6),call(7),0,0,0,0,stride}));
+        }
         if(name=="RegisterClassNameW"){
             if(!call(0))co_return finish(0);
             auto text=read_utf16(m,GuestAddress{call(0)},256);for(auto& c:text)if(c>=u'A' && c<=u'Z')c=static_cast<char16_t>(c+32);

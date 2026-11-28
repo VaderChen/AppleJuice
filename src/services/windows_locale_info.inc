@@ -76,8 +76,12 @@ std::optional<LocaleInfo> locale_information(const Locale& locale,std::uint32_t 
         const auto function=type==2 || type==0x72 || type==0x73?uloc_getDisplayName:
             type==6 || type==8 || type==0x1002?uloc_getDisplayCountry:uloc_getDisplayLanguage;
         return text(locale_info_text([&](UChar* buffer,int count,UErrorCode* error){return function(id.c_str(),display,buffer,count,error);}));}
-    // ANSI／OEM 預設碼頁與 GetACP／GetOEMCP 一致（程序碼頁）。
-    case 0xb:case 0x1004:return locale_info_number(process_ansi_codepage());
+    case 0xb:case 0x1004:case 0x1011:case 0x1012:{
+        const auto pages=locale_pages::lookup(key(locale.name));
+        if(type==0x1004)return locale_info_number(pages.ansi);
+        if(type==0xb)return locale_info_number(pages.oem);
+        return locale_info_number(type==0x1011?pages.mac:pages.ebcdic);
+    }
     default:break;
     }
     UErrorCode error=U_ZERO_ERROR;

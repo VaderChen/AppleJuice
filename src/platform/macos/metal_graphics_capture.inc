@@ -363,7 +363,31 @@ void MetalGl::graphics_trace_dispatch_pre(const GraphicsStage& stage){
             for(std::size_t at=v.first;at+4<=bytes.size() && at<v.first+32;at+=4){std::uint32_t raw;std::memcpy(&raw,bytes.data()+at,4);*out<<raw<<',';}
         }catch(const std::exception&){*out<<" u"<<i<<"=?";}
     }
-    *out<<'\n';
+    // 離散 SRV 緩衝與緩衝描述元表（8／9）：表的前 16 項 {位址, 長度} 與各項指向資料的前 16 個 dword。
+    const auto dump=[&](const std::shared_ptr<GraphicsResource>& resource,std::uint64_t first,std::uint64_t limit){
+        try{const auto bytes=graphics_read(GraphicsView{resource});for(std::uint64_t at=first;at+4<=bytes.size() && at<first+limit;at+=4){std::uint32_t raw;std::memcpy(&raw,bytes.data()+at,4);*out<<raw<<',';}}
+        catch(const std::exception&){*out<<'?';}
+    };
+    for(unsigned i=0;i<stage.resources.size();++i){
+        const auto& v=stage.resources[i];if(!v.resource || v.resource->desc.dimension!=1)continue;
+        *out<<"\n  t"<<i<<'+'<<v.first<<'#'<<v.count<<':';dump(v.resource,v.first,64);
+    }
+    for(const auto& table:stage.tables){
+        if((table.type!=8 && table.type!=9) || !table.heap)continue;
+        *out<<"\n  table type="<<table.type<<" space="<<table.space<<" slot="<<table.slot<<" offset="<<table.offset;
+        try{
+            const auto mirror=graphics_read(GraphicsView{table.heap});
+            for(unsigned k=0;k<16 && table.offset+16*(k+1)<=mirror.size();++k){
+                std::uint64_t entry[2];std::memcpy(entry,mirror.data()+table.offset+16*k,16);
+                *out<<"\n    ["<<k<<"] addr="<<std::hex<<entry[0]<<std::dec<<" len="<<entry[1];
+                if(!entry[0])continue;
+                const auto [resource,first]=metal_descriptor_resource(entry[0]);
+                if(!resource){*out<<" (未知)";continue;}
+                *out<<" res="<<resource.get()<<'+'<<first<<": ";dump(resource,first,64);
+            }
+        }catch(const std::exception&){*out<<" 鏡像讀取失敗";}
+    }
+    *out<<'\n';out->flush();
 }
 void MetalGl::graphics_trace_copy(const GraphicsView& dst,const GraphicsView& src){
     static const bool all_writes=std::getenv("X64ARM_GRAPHICS_TRACE_ALL_DISPATCH")!=nullptr;

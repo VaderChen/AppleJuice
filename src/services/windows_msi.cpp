@@ -10,6 +10,7 @@ std::span<const WindowsServiceDescriptor> msi_service_descriptors(){
         {"msi.dll","MsiRecordGetInteger",2},{"msi.dll","MsiRecordSetInteger",3},{"msi.dll","MsiRecordGetStringA",4},{"msi.dll","MsiRecordGetStringW",4},
         {"msi.dll","MsiRecordSetStringA",3},{"msi.dll","MsiRecordSetStringW",3},{"msi.dll","MsiRecordReadStream",4},
         {"msi.dll","MsiRecordSetStreamA",3},{"msi.dll","MsiRecordSetStreamW",3},
+        {"msi.dll","MsiVerifyPackageA",1},{"msi.dll","MsiVerifyPackageW",1},
         {"msi.dll","MsiOpenDatabaseA",3},{"msi.dll","MsiOpenDatabaseW",3},{"msi.dll","MsiDatabaseCommit",1},{"msi.dll","MsiGetDatabaseState",1},
         {"msi.dll","MsiDatabaseOpenViewA",3},{"msi.dll","MsiDatabaseOpenViewW",3},{"msi.dll","MsiDatabaseGetPrimaryKeysA",3},{"msi.dll","MsiDatabaseGetPrimaryKeysW",3},
         {"msi.dll","MsiDatabaseIsTablePersistentA",2},{"msi.dll","MsiDatabaseIsTablePersistentW",2},
@@ -47,6 +48,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_msi(GuestState& state,Guest
         if(name.starts_with("MsiEnumProducts") || name.starts_with("MsiQueryProductState") || name.starts_with("MsiEnumRelatedProducts") ||
            name.starts_with("MsiGetFileVersion") || name.starts_with("MsiGetFileHash") || name.starts_with("MsiEnumComponents") || name.starts_with("MsiEnumClients") ||
            name.starts_with("MsiGetProductCode") || name.starts_with("MsiLocateComponent") || name.starts_with("MsiGetUserInfo"))return invoke_msi_query(state,memory,service);
+        if(name.starts_with("MsiVerifyPackage")){
+            if(!args(0))return done(87);
+            MsiState::Operation op;
+            op.kind=Kind::Verify;
+            op.path=msi_api::input(memory,args(0),wide);
+            if(op.path.empty())return done(1619);
+            return start(std::move(op));
+        }
         if(name=="MsiCloseHandle"){
             if(!bridge.objects.erase(d(0)))return done(6);collect_msi(memory);return done(0);
         }

@@ -1,6 +1,8 @@
 // Win32 執行緒區域常式：每次讀取當前 FS 的 TEB；stdcall 參數由被呼叫端清除。
 // 只使用 volatile EAX／ECX／EDX 與旗標，保留非 volatile 暫存器及浮點狀態。
 #include "guest_tls_layout.h"
+#include "guest_crt_state.h"
+#include "crt_time_limits.h"
 #include "gdi_batch_layout.h"
 .intel_syntax noprefix
 .text
@@ -736,6 +738,240 @@ byte_swap ByteSwapFast64, 64, 1
 byte_swap ByteSwapCrt16, 16, 0
 byte_swap ByteSwapCrt32, 32, 0
 byte_swap ByteSwapCrt64, 64, 0
+
+entry CrtIntegerAbs32
+    mov eax, dword ptr [esp+4]
+    cdq
+    xor eax, edx
+    sub eax, edx
+    ret
+end CrtIntegerAbs32
+
+entry CrtIntegerAbs64
+    mov eax, dword ptr [esp+4]
+    mov edx, dword ptr [esp+8]
+    test edx, edx
+    jns Lcrt_abs64_done
+    neg eax
+    adc edx, 0
+    neg edx
+Lcrt_abs64_done:
+    ret
+end CrtIntegerAbs64
+
+.macro crt_rotate32 name, op
+entry \name
+    mov eax, dword ptr [esp+4]
+    mov ecx, dword ptr [esp+8]
+    \op eax, cl
+    ret
+end \name
+.endm
+crt_rotate32 CrtIntegerRotateLeft32, rol
+crt_rotate32 CrtIntegerRotateRight32, ror
+
+// 第 5 位決定是否互換兩個半部，SHLD／SHRD 只使用次數的低 5 位。
+.macro crt_rotate64 name, op
+entry \name
+    mov eax, dword ptr [esp+4]
+    mov edx, dword ptr [esp+8]
+    mov ecx, dword ptr [esp+12]
+    test cl, 32
+    jz Lcrt_rotate_halves\@
+    xchg eax, edx
+Lcrt_rotate_halves\@:
+    push ebx
+    mov ebx, eax
+    \op eax, edx, cl
+    \op edx, ebx, cl
+    pop ebx
+    ret
+end \name
+.endm
+crt_rotate64 CrtIntegerRotateLeft64, shld
+crt_rotate64 CrtIntegerRotateRight64, shrd
+
+// 客體 errno 與 DOS error 各占四位元組，讀取時保留每一個客體執行緒的地址。
+.macro crt_error_cells pointer, getter, setter, delta
+entry \pointer
+    mov eax, dword ptr fs:[GUEST_CRT_X86_ERRNO_PTR]
+.if \delta
+    add eax, \delta
+.endif
+    ret
+end \pointer
+
+entry \getter
+    mov ecx, dword ptr [esp+4]
+    test ecx, ecx
+    jz 1f
+    mov eax, dword ptr fs:[GUEST_CRT_X86_ERRNO_PTR]
+    mov eax, dword ptr [eax+\delta]
+    mov dword ptr [ecx], eax
+    xor eax, eax
+    ret
+1:
+slow_end \getter
+
+entry \setter
+    mov ecx, dword ptr [esp+4]
+    mov eax, dword ptr fs:[GUEST_CRT_X86_ERRNO_PTR]
+    mov dword ptr [eax+\delta], ecx
+    xor eax, eax
+    ret
+end \setter
+.endm
+crt_error_cells _errno, _get_errno, _set_errno, 0
+crt_error_cells __doserrno, _get_doserrno, _set_doserrno, GUEST_CRT_DOSERRNO_DELTA
+
+// 程序初始化時填入 CRT 指標資料格的位址。cdecl 返回，保留旗標。
+.macro crt_startup_cell name
+entry \name
+    mov eax, 0
+    ret
+end \name
+.endm
+#define CRT_STARTUP_CELL(symbol,offset) crt_startup_cell symbol
+#include "crt_startup_cells.inc"
+#undef CRT_STARTUP_CELL
+
+
+// 兩個時間皆在有效範圍時，差值可用 binary64 精確表示。錯誤由原服務處理 errno 與回呼。
+entry _difftime32
+    mov eax, dword ptr [esp+4]
+    mov edx, dword ptr [esp+8]
+    test eax, eax
+    jle 1f
+    test edx, edx
+    jle 1f
+    sub eax, edx
+    push eax
+    fild dword ptr [esp]
+    add esp, 4
+    ret
+1:
+slow_end _difftime32
+
+.macro valid_time64 offset
+    mov ecx, dword ptr [esp+\offset+4]
+    mov eax, dword ptr [esp+\offset]
+    cmp ecx, (X64ARM_CRT_TIME64_MAX >> 32)
+    ja Ldiff64_slow
+    jb Ldiff64_nonzero\@
+    cmp eax, (X64ARM_CRT_TIME64_MAX & 0xffffffff)
+    ja Ldiff64_slow
+Ldiff64_nonzero\@:
+    or eax, ecx
+    jz Ldiff64_slow
+.endm
+entry _difftime64
+    valid_time64 4
+    valid_time64 12
+    mov eax, dword ptr [esp+4]
+    mov edx, dword ptr [esp+8]
+    sub eax, dword ptr [esp+12]
+    sbb edx, dword ptr [esp+16]
+    push edx
+    push eax
+    fild qword ptr [esp]
+    add esp, 8
+    ret
+Ldiff64_slow:
+slow_end _difftime64
+
+// Win32 回傳 EDX:EAX。CMPXCHG8B 使用 ECX:EBX 作為交換值。
+entry RtlInterlockedCompareExchange64
+    mov eax, [esp+4]
+    test al, 7
+    jne 1f
+    push ebx
+    push esi
+    mov esi, eax
+    mov ebx, [esp+16]
+    mov ecx, [esp+20]
+    mov eax, [esp+24]
+    mov edx, [esp+28]
+    lock cmpxchg8b qword ptr [esi]
+    pop esi
+    pop ebx
+    ret 20
+1:
+slow_end RtlInterlockedCompareExchange64
+
+// 驅動 fastcall 以 ECX 傳目的地、EDX 傳交換值指標，堆疊傳比較值指標與選用的鎖。
+.macro driver_compare64 name, pop_bytes
+entry \name
+    test cl, 7
+    jne 1f
+    push ebx
+    push esi
+    mov esi, ecx
+    mov ebx, [edx]
+    mov ecx, [edx+4]
+    mov edx, [esp+12]
+    mov eax, [edx]
+    mov edx, [edx+4]
+    lock cmpxchg8b qword ptr [esi]
+    pop esi
+    pop ebx
+    ret \pop_bytes
+1:
+slow_end \name
+.endm
+driver_compare64 ExInterlockedCompareExchange64, 8
+driver_compare64 ExfInterlockedCompareExchange64, 4
+
+// VC6 的相容入口只清除 bool 回傳位元組。
+entry CxxUncaughtVC6
+    xor al, al
+    ret
+end CxxUncaughtVC6
+
+#include "guest_icmp_replies.inc"
+
+// Win32 編譯器以 EAX 傳入位元組數。每跨一頁先讀取該頁，全部可讀後才變更 ESP。
+entry _chkstk
+    test eax, eax
+    jz 3f
+    push ecx
+    push edx
+    lea ecx, [esp+12]
+    mov edx, eax
+1:
+    cmp edx, 4096
+    jbe 2f
+    sub ecx, 4096
+    test byte ptr [ecx], 1
+    sub edx, 4096
+    jmp 1b
+2:
+    sub ecx, edx
+    test byte ptr [ecx], 1
+    pop edx
+    pop ecx
+    // 可接受非整字配置。先取出完整返回位址，再寫入可能與舊位置重疊的新位置。
+    add esp, 4
+    sub esp, eax
+    push dword ptr [esp+eax-4]
+3:
+    ret
+end _chkstk
+
+#include "guest_rtl_kernel_bitmap.inc"
+
+#include "guest_rtl_table_queries.inc"
+
+#include "guest_rtl_prefix.inc"
+
+#include "guest_alpc_attributes.inc"
+#include "guest_security_rm_control.inc"
+#include "guest_nt_time_bias.inc"
+#include "guest_kernel_processor.inc"
+#include "kernel_clock_layout.h"
+entry KeQueryTimeIncrement
+    mov eax, X64ARM_KERNEL_TICK_INCREMENT
+    ret
+end KeQueryTimeIncrement
 
 .globl _guest_thread_end
 _guest_thread_end:

@@ -543,6 +543,47 @@ INLINE int map_character(unsigned c, unsigned wide, unsigned upper, Address loca
     *result = c < 256 ? ((const Byte *)(Address)(upper ? state->upper_address : state->lower_address))[c] : c;
     return 1;
 }
+/* 只讀取執行緒已發布的大小寫表。明確指定其他 locale、具名寬字元映射與參數錯誤交還宿主。 */
+INLINE int try_folded_compare(const void *left,const void *right,Size count,Address locale,
+                              unsigned wide,unsigned block,unsigned limited,int *result){
+    if(block && !count){*result=0;return 1;}
+    if(!left || !right || (limited && !wide && !block && count>0x7fffffffU))return 0;
+    if(!count){*result=0;return 1;}
+    const GuestCrtThreadState *state=thread_state();
+    if(locale && locale!=state->locale_address)return 0;
+    if(wide && state->ctype_codepage)return 0;
+    const Byte *lower=state->ctype_codepage?(const Byte *)(Address)state->lower_address:0;
+    for(Size i=0;i<count;++i){
+        unsigned a=wide?((const Wide *)left)[i]:((const Byte *)left)[i];
+        unsigned b=wide?((const Wide *)right)[i]:((const Byte *)right)[i];
+        if(a!=b){
+            a=lower?lower[a]:a>='A' && a<='Z'?a+32:a;
+            b=lower?lower[b]:b>='A' && b<='Z'?b+32:b;
+            if(a!=b){*result=(int)a-(int)b;return 1;}
+        }
+        if(!block && !a)break;
+    }
+    *result=0;return 1;
+}
+#define FOLDED_ENTRY(name,params,arguments,count,locale,wide,block,limited) \
+    EXPORT int (*volatile host_##name) params; \
+    EXPORT int guest_text_##name params { \
+        int result; \
+        return try_folded_compare(a,b,count,locale,wide,block,limited,&result)?result:host_##name arguments; \
+    }
+#define FOLDED_PAIR const void *a,const void *b
+FOLDED_ENTRY(_stricmp_l,(FOLDED_PAIR,Address loc),(a,b,loc),(Size)-1,loc,0,0,0)
+FOLDED_ENTRY(_wcsicmp,(FOLDED_PAIR),(a,b),(Size)-1,0,1,0,0)
+FOLDED_ENTRY(_wcsicmp_l,(FOLDED_PAIR,Address loc),(a,b,loc),(Size)-1,loc,1,0,0)
+#define FOLDED_BOUNDED(name,wide,block) \
+    FOLDED_ENTRY(name,(FOLDED_PAIR,Size n),(a,b,n),n,0,wide,block,1) \
+    FOLDED_ENTRY(name##_l,(FOLDED_PAIR,Size n,Address loc),(a,b,n,loc),n,loc,wide,block,1)
+FOLDED_BOUNDED(_strnicmp,0,0)
+FOLDED_BOUNDED(_wcsnicmp,1,0)
+FOLDED_BOUNDED(_memicmp,0,1)
+#undef FOLDED_BOUNDED
+#undef FOLDED_PAIR
+#undef FOLDED_ENTRY
 #define MAP_ENTRY(name,wide,upper) \
     EXPORT unsigned (*volatile host_##name)(unsigned); \
     EXPORT unsigned guest_text_##name(unsigned input) { \
@@ -570,105 +611,14 @@ EXPORT int guest_text__get_errno(int *destination) {
 }
 EXPORT int guest_text__set_errno(int value) { *guest_text__errno() = value; return 0; }
 
-INLINE unsigned digit_value(unsigned c) {
-    if (c - '0' < 10) return c - '0';
-    c |= 32;
-    return c - 'a' < 26 ? c - 'a' + 10 : 255;
-}
-INLINE int integer_fast(const void *source, int radix) {
-    const GuestCrtThreadState *state = thread_state();
-    return source && (radix == 0 || (radix >= 2 && radix <= 36)) &&
-           !state->ctype_codepage && !state->numeric_codepage;
-}
-/* 32／64-bit 上界在解析前決定；溢位後繼續掃描，endptr 仍指向最後有效數字之後。 */
-#define PARSER(name,Unit) \
-static __attribute__((noinline)) Word name(const Unit *source,Unit **endptr,unsigned radix, \
-                                          unsigned bits,unsigned is_signed) { \
-    const Unit *at = source; \
-    while (*at == ' ' || (unsigned)(*at - 9) < 5) ++at; \
-    unsigned negative = *at == '-'; \
-    if (*at == '+' || negative) ++at; \
-    if ((radix == 0 || radix == 16) && at[0] == '0' && (at[1] | 32) == 'x' && \
-        digit_value(at[2]) < 16) { at += 2; radix = 16; } \
-    else if (!radix) radix = *at == '0' ? 8 : 10; \
-    const Unit *first = at; \
-    Word limit = bits == 32 ? 0xffffffffULL : ~0ULL; \
-    if (is_signed) limit = (limit >> 1) + negative; \
-    Word cutoff = limit / radix, remainder = limit % radix, value = 0; \
-    unsigned overflow = 0; \
-    for (;;) { \
-        unsigned digit = digit_value(*at); \
-        if (digit >= radix) break; \
-        if (value > cutoff || (value == cutoff && digit > remainder)) overflow = 1; \
-        if (!overflow) value = value * radix + digit; \
-        ++at; \
-    } \
-    if (endptr) *endptr = (Unit *)(at == first ? source : at); \
-    if (overflow) { *guest_text__errno() = 34; value = limit; } \
-    if (negative && (!overflow || is_signed)) value = 0 - value; \
-    return value; \
-}
-PARSER(parse_narrow,Byte)
-PARSER(parse_wide,Wide)
-#undef PARSER
-#define INTEGER_ENTRY(name,Unit,Result,bits,is_signed,parser) \
-    EXPORT Result (*volatile host_##name)(const Unit *,Unit **,int); \
-    EXPORT Result guest_text_##name(const Unit *source,Unit **endptr,int radix) { \
-        return integer_fast(source,radix) ? (Result)parser(source,endptr,(unsigned)radix,bits,is_signed) : \
-               host_##name(source,endptr,radix); \
-    }
-INTEGER_ENTRY(strtol,Byte,unsigned,32,1,parse_narrow)
-INTEGER_ENTRY(strtoul,Byte,unsigned,32,0,parse_narrow)
-INTEGER_ENTRY(strtoll,Byte,Word,64,1,parse_narrow)
-INTEGER_ENTRY(strtoull,Byte,Word,64,0,parse_narrow)
-INTEGER_ENTRY(_strtoi64,Byte,Word,64,1,parse_narrow)
-INTEGER_ENTRY(_strtoui64,Byte,Word,64,0,parse_narrow)
-INTEGER_ENTRY(wcstol,Wide,unsigned,32,1,parse_wide)
-INTEGER_ENTRY(wcstoul,Wide,unsigned,32,0,parse_wide)
-INTEGER_ENTRY(wcstoll,Wide,Word,64,1,parse_wide)
-INTEGER_ENTRY(wcstoull,Wide,Word,64,0,parse_wide)
-INTEGER_ENTRY(_wcstoi64,Wide,Word,64,1,parse_wide)
-INTEGER_ENTRY(_wcstoui64,Wide,Word,64,0,parse_wide)
-#undef INTEGER_ENTRY
-#define WIDE_INTEGER(name,Result,bits) \
-    EXPORT Result (*volatile host_##name)(const Wide *); \
-    EXPORT Result guest_text_##name(const Wide *source) { \
-        return integer_fast(source,10) ? (Result)parse_wide(source,(Wide **)0,10,bits,1) : host_##name(source); \
-    }
-WIDE_INTEGER(_wtoi,unsigned,32)
-WIDE_INTEGER(_wtol,unsigned,32)
-WIDE_INTEGER(_wtoi64,Word,64)
-#undef WIDE_INTEGER
+EXPORT void (*volatile host__invalid_parameter_noinfo)(void);
+#define CRT_PARSE_EXPORT EXPORT
+#define CRT_PARSE_NAME(name) guest_text_##name
+#include "guest_crt_text_integer.h"
+#include "guest_crt_division.h"
 
-/* 整數格式化共用除法與反轉流程；錯誤交回原服務以保留清空、errno 與 handler。 */
-static __attribute__((noinline)) int format_integer(Word value, unsigned bits, unsigned is_signed,
-    void *buffer, Size capacity, unsigned radix, unsigned wide) {
-    if (!buffer || !capacity || radix < 2 || radix > 36) return 0;
-    Word mask = bits == 32 ? 0xffffffffULL : ~0ULL;
-    value &= mask;
-    unsigned negative = is_signed && radix == 10 && (value >> (bits - 1));
-    if (negative) value = (0 - value) & mask;
-    Byte scratch[65]; unsigned count = 0;
-    do {
-        Word quotient = value / radix;
-        unsigned digit = (unsigned)(value - quotient * radix);
-        scratch[count++] = (Byte)(digit < 10 ? '0' + digit : 'a' + digit - 10);
-        value = quotient;
-    } while (value);
-    if (negative) scratch[count++] = '-';
-    if (count >= capacity) return 0;
-    if (wide) {
-        Wide *out = (Wide *)buffer;
-        for (unsigned n = 0; n < count; ++n) out[n] = scratch[count - n - 1];
-        out[count] = 0;
-    } else {
-        Byte *out = (Byte *)buffer;
-        for (unsigned n = 0; n < count; ++n) out[n] = scratch[count - n - 1];
-        out[count] = 0;
-    }
-    return 1;
-}
-#define FORMAT_ENTRY(name,Unit,Input,bits,is_signed,wide) \
+#include "guest_crt_integer_text.h"
+#define CRT_INTEGER_TEXT(name,Unit,Input,bits,is_signed,wide) \
     EXPORT Unit *(*volatile host_##name)(Input,Unit *,int); \
     EXPORT int (*volatile host_##name##_s)(Input,Unit *,Size,int); \
     EXPORT Unit *guest_text_##name(Input value,Unit *buffer,int radix) { \
@@ -679,14 +629,5 @@ static __attribute__((noinline)) int format_integer(Word value, unsigned bits, u
         return format_integer(value,bits,is_signed,buffer,capacity,(unsigned)radix,wide) ? 0 : \
                host_##name##_s(value,buffer,capacity,radix); \
     }
-FORMAT_ENTRY(_itoa,Byte,unsigned,32,1,0)
-FORMAT_ENTRY(_ltoa,Byte,unsigned,32,1,0)
-FORMAT_ENTRY(_ultoa,Byte,unsigned,32,0,0)
-FORMAT_ENTRY(_i64toa,Byte,Word,64,1,0)
-FORMAT_ENTRY(_ui64toa,Byte,Word,64,0,0)
-FORMAT_ENTRY(_itow,Wide,unsigned,32,1,1)
-FORMAT_ENTRY(_ltow,Wide,unsigned,32,1,1)
-FORMAT_ENTRY(_ultow,Wide,unsigned,32,0,1)
-FORMAT_ENTRY(_i64tow,Wide,Word,64,1,1)
-FORMAT_ENTRY(_ui64tow,Wide,Word,64,0,1)
-#undef FORMAT_ENTRY
+#include "crt_integer_text_entries.inc"
+#undef CRT_INTEGER_TEXT

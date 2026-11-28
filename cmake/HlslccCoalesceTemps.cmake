@@ -107,3 +107,51 @@ x64arm_hlslcc_patch(Shader.cpp
         inst++;
     }
 }]=])
+
+# 搬移要照原本逐暫存器走訪的順序（暫存器號遞增：原始暫存器先、0x10000 以上的分割暫存器後）。先在同一棵運算元樹內排序，
+# 再分兩趟走訪全部指令。子運算元物件可能由多個運算元共用：單趟時它先經某棵樹由分割暫存器搬到原始暫存器號，之後經另一棵樹
+# 被當成該原始暫存器再搬一次，分量選擇被重複扣掉 rebase 變成負值，之後當陣列索引越界
+#（仁王的像素著色器：常數緩衝區以暫存器分量作動態索引的 movc，轉譯時存取違規）。
+x64arm_hlslcc_patch(Shader.cpp
+  [=[            CollectTempRegisters(&inst->asOperands[k], regs);
+            for (const auto reg : regs)]=]
+  [=[            CollectTempRegisters(&inst->asOperands[k], regs);
+            std::sort(regs.begin(), regs.end());
+            for (const auto reg : regs)]=])
+x64arm_hlslcc_patch(Shader.cpp
+  [=[    std::vector<uint32_t> regs;
+    inst = &psPhase->psInst[0];
+    while (inst <= psLastInstruction)
+    {
+        for (k = 0; k < inst->ui32NumOperands; k++)
+        {
+            regs.clear();
+            CollectTempRegisters(&inst->asOperands[k], regs);
+            std::sort(regs.begin(), regs.end());
+            for (const auto reg : regs)
+                if (const auto *move = lookup(reg))
+                    inst->ChangeOperandTempRegister(&inst->asOperands[k], reg, move->newReg, OPERAND_4_COMPONENT_MASK_ALL, UD_CHANGE_ALL, move->rebase);
+        }
+        inst++;
+    }]=]
+  [=[    std::vector<uint32_t> regs;
+    // 兩趟：先搬完全部原始暫存器，再搬分割暫存器（原本外層依暫存器號遞增的順序）。子運算元物件可能由多個運算元共用，
+    // 單趟時它先經某棵樹由分割暫存器搬到原始暫存器號，之後經另一棵樹被當成該原始暫存器再搬一次。
+    for (int pass = 0; pass < 2; pass++)
+    {
+        inst = &psPhase->psInst[0];
+        while (inst <= psLastInstruction)
+        {
+            for (k = 0; k < inst->ui32NumOperands; k++)
+            {
+                regs.clear();
+                CollectTempRegisters(&inst->asOperands[k], regs);
+                std::sort(regs.begin(), regs.end());
+                for (const auto reg : regs)
+                    if ((reg >= 0x10000) == (pass == 1))
+                        if (const auto *move = lookup(reg))
+                            inst->ChangeOperandTempRegister(&inst->asOperands[k], reg, move->newReg, OPERAND_4_COMPONENT_MASK_ALL, UD_CHANGE_ALL, move->rebase);
+            }
+            inst++;
+        }
+    }]=])

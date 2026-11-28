@@ -5,6 +5,9 @@
 #include "x64arm/windows_services.hpp"
 #include <unicode/uchar.h>
 #include "x64arm/cpu_features.hpp"
+#include "kernel_processor_layout.h"
+#include "ndis_processor_info.hpp"
+#include "windows_processor_features.hpp"
 #include "x64arm/unicode.hpp"
 #include "x64arm/windows_paths.hpp"
 #include "x64arm/windows_cpu_time.hpp"
@@ -120,12 +123,20 @@ std::span<const WindowsServiceDescriptor> environment_service_descriptors() {
         {"ucrtbase.dll","__dcrt_get_wide_environment_from_os",0,0,0,0,true},
         {"kernel32.dll","GetEnvironmentStrings",0},{"kernel32.dll","GetEnvironmentStringsA",0},{"kernel32.dll","GetEnvironmentStringsW",0},
         {"kernel32.dll","FreeEnvironmentStringsA",1},{"kernel32.dll","FreeEnvironmentStringsW",1},
-        {"kernel32.dll","SetCurrentDirectoryA",1},{"kernel32.dll","SetCurrentDirectoryW",1},{"crt","_chdir",1},{"crt","_wchdir",1},{"crt","_chdrive",1},
+        {"kernel32.dll","SetCurrentDirectoryA",1},{"kernel32.dll","SetCurrentDirectoryW",1},{"crt","_chdir",1},{"ucrtbase.dll","_chdir",1,0,0,0,true},{"crt","_wchdir",1},{"crt","_chdrive",1},
         {"kernel32.dll","GetNumaHighestNodeNumber",1},{"kernel32.dll","GetPhysicallyInstalledSystemMemory",1},
         {"kernel32.dll","GetNumaNodeProcessorMask",2},{"kernel32.dll","GetNumaNodeProcessorMaskEx",2},
         {"kernel32.dll","GetNumaAvailableMemoryNode",2},{"kernel32.dll","GetNumaAvailableMemoryNodeEx",2},
         {"kernel32.dll","GetSystemCpuSetInformation",5},{"kernel32.dll","GetProcessDefaultCpuSets",4},{"kernel32.dll","SetProcessDefaultCpuSets",3},
         {"kernel32.dll","GetThreadSelectedCpuSets",4},{"kernel32.dll","SetThreadSelectedCpuSets",3},{"kernel32.dll","GetLogicalProcessorInformationEx",3},{"kernel32.dll","GetLogicalProcessorInformation",2},
+        {"ndis.sys","NdisCurrentGroupAndProcessor",0},{"ndis.sys","NdisProcessorNumberToIndex",1,0,0,1},
+        {"ndis.sys","NdisGetProcessorInformation",1},{"ndis.sys","NdisGetProcessorInformationEx",3},
+        {"ntoskrnl.exe","KeQueryActiveGroupCount",0},{"ntoskrnl.exe","KeQueryActiveProcessorCountEx",1,0,0,1},
+        {"ntoskrnl.exe","KeQueryActiveProcessors",0},{"ntoskrnl.exe","KeQueryActiveProcessorCount",1},
+        {"ntoskrnl.exe","KeQueryGroupAffinity",1,0,0,1},{"ntoskrnl.exe","KeQueryMaximumProcessorCount",0},
+        {"ntoskrnl.exe","KeGetCurrentProcessorNumber",0},{"ntoskrnl.exe","KeGetCurrentProcessorNumberEx",1},
+        {"ntoskrnl.exe","KeGetProcessorIndexFromNumber",1},{"ntoskrnl.exe","KeGetProcessorNumberFromIndex",2,0,0,1},
+        {"ntoskrnl.exe","ExIsProcessorFeaturePresent",1,0,0,1},{"ntoskrnl.exe","KeGetRecommendedSharedDataAlignment",0},
         {"kernel32.dll","GetActiveProcessorGroupCount",0},{"kernel32.dll","GetMaximumProcessorGroupCount",0},
         {"kernel32.dll","GetActiveProcessorCount",1},{"kernel32.dll","GetMaximumProcessorCount",1},
         {"kernel32.dll","GetCurrentProcessorNumberEx",1},{"kernel32.dll","GetCurrentProcessorNumber",0},
@@ -246,12 +257,12 @@ void WindowsServices::rebuild_crt_environment(GuestMemory& memory,const GuestSta
         bytes[i*unit+byte]=static_cast<std::uint8_t>((base+positions[i].first)>>(byte*8));
         bytes[pointers+i*unit+byte]=static_cast<std::uint8_t>((base+positions[i].second)>>(byte*8));
     }
-    std::map<std::u16string,std::pair<std::uint64_t,std::uint64_t>> values;
+    decltype(runtime_.crt_environment_slots) slots;
     try{
         std::size_t index=0;
-        for (const auto& [key,entry] : environment) {
-            const auto name=utf16_to_utf8(entry.first);
-            values.emplace(key,std::pair{base+positions[index].first+name.size()+1,base+positions[index].second+(entry.first.size()+1)*2});++index;
+        for (const auto& item : environment) {
+            const auto slot=base+unit*index++;
+            slots.emplace(item.first,std::pair{slot,slot+pointers});
         }
         memory.write(GuestAddress{base},bytes);
         memory.store(GuestAddress{runtime_.environ_cell},x86_?32:64,base);
@@ -262,7 +273,7 @@ void WindowsServices::rebuild_crt_environment(GuestMemory& memory,const GuestSta
             memory.store(GuestAddress{runtime_base_.value+120},x86_?32:64,base+pointers);
         }
     }catch(...){(void)free_heap(memory,base,state);throw;}
-    runtime_.environment_values=std::move(values);
+    runtime_.crt_environment_slots=std::move(slots);
     if (runtime_.environment_allocation && runtime_.environment_allocation!=runtime_.initial_environ) free_heap(memory,runtime_.environment_allocation,state);
     runtime_.environment_allocation=base;
 }
@@ -301,6 +312,42 @@ void WindowsServices::discard_policy_thread(std::uint64_t thread){
         it=policy_sections_.erase(it);
     }
 }
+std::uint64_t WindowsServices::crt_environment_value(const GuestMemory& memory,std::u16string name,bool wide) const {
+    const unsigned unit=x86_?4:8;
+    const auto bits=static_cast<std::uint8_t>(unit*8);
+    const auto table=memory.load(GuestAddress{wide?runtime_.wenviron_cell:runtime_.environ_cell},bits);
+    if(!table)return 0;
+    const auto key=environment_key(std::move(name));
+    if(key.empty())return 0;
+    // 指標表與項目均可由客體存取；索引僅加速查找，傳回的值永遠來自目前已發布的字串。
+    const auto value_at=[&](std::uint64_t entry)->std::uint64_t{
+        if(!entry)return 0;
+        if(wide){
+            const auto pair=read_utf16(memory,GuestAddress{entry},32767);
+            const auto end=pair.find(u'=',pair.starts_with(u'=')?1:0);
+            if(end!=pair.npos && environment_key(pair.substr(0,end))==key)return entry+(end+1)*2;
+        }else{
+            const auto pair=read_ansi(memory,entry,32767U*4U);
+            const auto end=pair.find('=',pair.starts_with('=')?1:0);
+            if(end!=pair.npos && environment_key(ansi_to_utf16_lossy(std::string_view(pair).substr(0,end)))==key)return entry+end+1;
+        }
+        return 0;
+    };
+    const auto published=runtime_.environment_allocation+(wide?(runtime_.crt_environment.size()+1)*unit:0);
+    if(table==published){
+        const auto found=runtime_.crt_environment_slots.find(key);
+        if(found!=runtime_.crt_environment_slots.end()){
+            const auto slot=wide?found->second.second:found->second.first;
+            if(const auto value=value_at(memory.load(GuestAddress{slot},bits)))return value;
+        }
+    }
+    for(std::size_t at=0;at<output_limit;at+=unit){
+        const auto entry=memory.load(GuestAddress{table+at},bits);
+        if(!entry)return 0;
+        if(const auto value=value_at(entry))return value;
+    }
+    throw HostCallFault("CRT 環境指標表缺少終止項目");
+}
 std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) {
     if(service.symbol.starts_with("Power") || service.symbol=="GetPwrCapabilities" || service.symbol=="SetThreadExecutionState" || service.symbol=="SetSystemPowerState" || service.symbol=="SetSuspendState" || service.symbol=="GetActivePwrScheme" || service.symbol=="EnumPwrSchemes" || service.symbol=="GetDevicePowerState")return invoke_power(state,memory,service);
     const WindowsCall arg(state,memory,service);const auto symbol=service.symbol;
@@ -315,10 +362,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
     const auto encode=[&](std::u16string_view value) {
         if (wide) return utf16_bytes(value);
         const auto ansi=utf16_to_ansi(value);std::vector<std::uint8_t> bytes(ansi.begin(),ansi.end());bytes.push_back(0);return bytes;
-    };
-    const auto crt_environment_value=[&](unsigned index){
-        const auto found=runtime_.environment_values.find(environment_key(text(index)));
-        return found==runtime_.environment_values.end()?0:wide?found->second.second:found->second.first;
     };
     const auto replace_environment=[&](const GuestEnvironment& environment){
         try{return replace_process_environment(memory,state,encode_guest_environment(environment));}
@@ -675,12 +718,40 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
         // 使用者模式排程（UMS）：Windows 11 起系統不再支援，所有入口保留匯出但以 ERROR_NOT_SUPPORTED 失敗（指標型回傳 NULL）。
         // 並行執行階段（ConcRT）啟動時要求整組入口都能解析，實際排程走一般執行緒；這裡採同樣的「不支援」語義，不建立 UMS 物件。
         last_error_=50;
-    } else if(symbol=="GetActiveProcessorGroupCount" || symbol=="GetMaximumProcessorGroupCount")result=1;
-    else if(symbol=="GetActiveProcessorCount" || symbol=="GetMaximumProcessorCount"){
-        const auto group=static_cast<std::uint16_t>(arg(0));if(group==0 || group==65535)result=runtime_.processor_count;else last_error_=87;
+    } else if(symbol=="NdisGetProcessorInformation" || symbol=="NdisGetProcessorInformationEx"){
+        const bool extended=symbol.ends_with("Ex");
+        result=ndis_processor::topology(memory,x86_,runtime_.processor_count,arg(extended?1:0),extended?arg(2):0,extended);
+    } else if(symbol=="NdisCurrentGroupAndProcessor"){
+        result=state.processor_id<<16;
+    } else if(symbol=="NdisProcessorNumberToIndex"){
+        const auto number=static_cast<std::uint32_t>(arg(0));
+        const auto index=(number>>16)&0xffU;
+        result=!(number&0xffffU) && index<runtime_.processor_count?index:UINT32_MAX;
+    } else if(symbol=="KeQueryActiveProcessorCount"){
+        if(arg(0))memory.store(GuestAddress{arg(0)},x86_?32:64,processor_mask);
+        result=runtime_.processor_count;
+    } else if(symbol=="KeQueryActiveProcessors")result=processor_mask;
+    else if(symbol=="KeQueryGroupAffinity")result=static_cast<std::uint16_t>(arg(0))==0 ? processor_mask : 0;
+    else if(symbol=="KeQueryMaximumProcessorCount")result=runtime_.processor_count;
+    else if(symbol=="KeGetCurrentProcessorNumberEx"){
+        if(arg(0))memory.store(GuestAddress{arg(0)},32,state.processor_id<<16);
+        result=state.processor_id;
+    } else if(symbol=="KeGetProcessorNumberFromIndex"){
+        const auto index=static_cast<std::uint32_t>(arg(0));
+        if(index>=runtime_.processor_count)result=0xc000000dU;
+        else memory.store(GuestAddress{arg(1)},32,index<<16);
+    } else if(symbol=="KeGetProcessorIndexFromNumber"){
+        const auto id=memory.load(GuestAddress{arg(0)},32);
+        const auto index=(id>>16)&0xffU;
+        result=!(id&0xffffU) && index<runtime_.processor_count ? index : UINT32_MAX;
+    } else if(symbol=="ExIsProcessorFeaturePresent")result=windows_processor_feature(static_cast<std::uint32_t>(arg(0)),x86_);
+    else if(symbol=="KeGetRecommendedSharedDataAlignment")result=X64ARM_PROCESSOR_CACHE_ALIGNMENT;
+    else if(symbol=="GetActiveProcessorGroupCount" || symbol=="GetMaximumProcessorGroupCount" || symbol=="KeQueryActiveGroupCount")result=1;
+    else if(symbol=="GetActiveProcessorCount" || symbol=="GetMaximumProcessorCount" || symbol=="KeQueryActiveProcessorCountEx"){
+        const auto group=static_cast<std::uint16_t>(arg(0));if(group==0 || group==65535)result=runtime_.processor_count;else if(symbol!="KeQueryActiveProcessorCountEx")last_error_=87;
     } else if(symbol=="GetCurrentProcessorNumberEx") {
         memory.store(GuestAddress{arg(0)},32,state.processor_id<<16);
-    } else if(symbol=="GetCurrentProcessorNumber")result=state.processor_id;
+    } else if(symbol=="GetCurrentProcessorNumber" || symbol=="KeGetCurrentProcessorNumber")result=state.processor_id;
     else if(symbol=="GetPhysicallyInstalledSystemMemory"){
         if(!arg(0))last_error_=87;else if(!runtime_.network.external_io)last_error_=50;
         else {const auto snapshot=native_system_performance();if(snapshot.error)last_error_=snapshot.error;
@@ -843,7 +914,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
         const auto number=static_cast<std::int32_t>(arg(0));const bool invalid=drive?(number<1 || number>26):!arg(0);
         if(invalid)directory_error=drive?15:87;
         else try {
-            const auto input=drive?std::u16string{static_cast<char16_t>(u'A'+number-1),u':'}:text(0);
+            const auto input=drive?std::u16string{static_cast<char16_t>(u'A'+number-1),u':'}:
+                service.family=="ucrtbase.dll" && symbol=="_chdir" && current_crt_locale(state,memory).categories[2].codepage==65001
+                ?utf8_to_utf16_lossy(read_ansi(memory,arg(0),32767)):text(0);
             if(input.empty())directory_error=crt?3U:123U;
             else {
                 const auto directory=normalized_windows_path(full_windows_environment_path(input,runtime_.current_directory,runtime_.environment),runtime_.current_directory);
@@ -861,11 +934,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
           catch(const std::bad_alloc&) {directory_error=8;}
         if(crt){
             result=directory_error?UINT32_MAX:0;
-            if(directory_error)crt_os_error::store(memory,runtime_.errno_cell,directory_error);
             if(invalid){
+                memory.store(GuestAddress{runtime_.errno_cell},32,drive?13U:22U);
+                memory.store(GuestAddress{crt_os_error::cell(runtime_.errno_cell)},32,drive?15U:0U);
                 if(current_invalid_parameter_handler()){start_callbacks(state,memory,{{current_invalid_parameter_handler(),{0,0,0,0,0}}},Continuation::Return,result);return std::nullopt;}
                 return 0xc0000409U;
             }
+            if(directory_error)crt_os_error::store(memory,runtime_.errno_cell,directory_error);
         }else if(directory_error)last_error_=directory_error;
     } else if(symbol=="_dupenv_s" || symbol=="_wdupenv_s" || symbol=="getenv_s" || symbol=="_wgetenv_s"){
         const bool duplicate=symbol.find("dupenv")!=symbol.npos;const auto bits=static_cast<std::uint8_t>(x86_?32:64);
@@ -876,7 +951,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
         if(!arg(0) || !arg(name_index) || (!duplicate && !destination && arg(2))){
             result=22;memory.store(GuestAddress{runtime_.errno_cell},32,result);
             if(current_invalid_parameter_handler()){start_callbacks(state,memory,{{current_invalid_parameter_handler(),{0,0,0,0,0}}},Continuation::Return,result);return std::nullopt;}
-        }else if(const auto value=crt_environment_value(name_index)){
+        }else if(const auto value=crt_environment_value(memory,text(name_index),wide)){
             std::vector<std::uint8_t> bytes;
             if(wide)bytes=utf16_bytes(read_utf16(memory,GuestAddress{value},32767));
             else {const auto string=read_ansi(memory,value,32767U*4U);bytes.assign(string.begin(),string.end());bytes.push_back(0);}
@@ -892,7 +967,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
             if(result)memory.store(GuestAddress{runtime_.errno_cell},32,result);
         }
     } else if (symbol=="getenv" || symbol=="_wgetenv") {
-        result=crt_environment_value(0);
+        if(arg(0))result=crt_environment_value(memory,text(0),wide);
+        else{
+            memory.store(GuestAddress{runtime_.errno_cell},32,22);
+            if(const auto handler=current_invalid_parameter_handler()){start_callbacks(state,memory,{{handler,{0,0,0,0,0}}},Continuation::Return,0);return std::nullopt;}
+        }
     } else if (symbol.starts_with("GetEnvironmentVariable")) {
         const auto found=runtime_.environment.find(environment_key(text(0)));
         if (found==runtime_.environment.end()) last_error_=203;
@@ -901,7 +980,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
             if (static_cast<std::uint32_t>(arg(2))>=count) {memory.write(GuestAddress{arg(1)},bytes);--result;}
         }
     } else if (symbol.starts_with("SetEnvironmentVariable") || symbol.find("putenv")!=std::string_view::npos) {
-        const bool crt=symbol.front()=='_',secure=symbol.ends_with("_s");auto name=text(0);std::u16string value;
+        const bool crt=symbol.front()=='_',secure=symbol.ends_with("_s");auto name=arg(0)?text(0):std::u16string{};std::u16string value;
         bool remove=false,valid=true;
         if (crt && !secure) {
             const auto equal=name.find(u'=');if (equal==std::u16string::npos) valid=false;
@@ -909,7 +988,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
         } else {remove=!arg(1);if (!remove) value=text(1);if (crt) {valid=arg(1)!=0;remove=value.empty();}}
         const bool drive_variable=symbol.starts_with("SetEnvironmentVariable") && name.size()==3 && name[0]==u'=' && ((name[1]>=u'A' && name[1]<=u'Z') || (name[1]>=u'a' && name[1]<=u'z')) && name[2]==u':';
         valid=valid && !name.empty() && (name.find(u'=')==std::u16string::npos || drive_variable) && name.size()+value.size()+2<=32767;
-        if (!valid) {if (crt) {memory.store(GuestAddress{runtime_.errno_cell},32,22);result=secure?22:UINT32_MAX;}else last_error_=87;}
+        if (!valid) {
+            if (crt) {
+                memory.store(GuestAddress{runtime_.errno_cell},32,22);result=secure?22:UINT32_MAX;
+                if(secure && current_invalid_parameter_handler()){start_callbacks(state,memory,{{current_invalid_parameter_handler(),{0,0,0,0,0}}},Continuation::Return,result);return std::nullopt;}
+            }else last_error_=87;
+        }
         else {
             const auto key=environment_key(name);
             auto environment=runtime_.environment;

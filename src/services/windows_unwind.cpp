@@ -378,6 +378,31 @@ GuestState read_context_flags(const GuestMemory& memory, std::uint64_t address, 
 GuestState read_context(const GuestMemory& memory, std::uint64_t address, const GuestState& previous) {
     return read_context_flags(memory,address,previous,std::nullopt);
 }
+GuestState read_exception_context(const GuestMemory& memory,std::uint64_t address,const GuestState& original) {
+    auto state=read_context(memory,address,original);
+    if(memory.execution_mode()!=ExecutionMode::X86 || (memory.load(GuestAddress{address},32)&0x28)!=0x28)
+        return state;
+    // 兩份保存區在派送時來自同一個快照。CRT 可以只修改 FloatSave，
+    // SIMD 處理常式則可只修改 FXSAVE（含 MMX）。保留各自修改的欄位。
+    const auto legacy=read_context_flags(memory,address,original,0x10008u);
+    const auto overlay=[&](auto member){
+        if(legacy.*member!=original.*member)state.*member=legacy.*member;
+    };
+    overlay(&GuestState::x87_control);
+    overlay(&GuestState::x87_status);
+    overlay(&GuestState::x87_opcode);
+    overlay(&GuestState::x87_instruction_pointer);
+    overlay(&GuestState::x87_code_selector);
+    overlay(&GuestState::x87_data_pointer);
+    overlay(&GuestState::x87_data_selector);
+    for(unsigned i=0;i<8;++i){
+        if(legacy.x87[i]!=original.x87[i])state.x87[i]=legacy.x87[i];
+        const auto mask=3U<<(2*i);
+        if((legacy.x87_tag^original.x87_tag)&mask)
+            state.x87_tag=static_cast<std::uint16_t>((state.x87_tag&~mask)|(legacy.x87_tag&mask));
+    }
+    return state;
+}
 GuestState read_context_registers(const GuestMemory& memory, std::uint64_t address, const GuestState& previous) {
     if(memory.execution_mode()==ExecutionMode::X86)throw HostCallFault("RtlVirtualUnwind 僅支援 AMD64 CONTEXT");
     // 只取控制與整數暫存器，再直接讀 XMM（展開會還原 XMM6～15）；MXCSR 與 x87 欄位不讀也不驗證（呼叫端可能未初始化）。
@@ -396,7 +421,7 @@ namespace {
 GuestState read_context_flags(const GuestMemory& memory, std::uint64_t address, const GuestState& previous, std::optional<std::uint32_t> forced) {
     if(memory.execution_mode()==ExecutionMode::X86){
         memory.check(GuestAddress{address},716,Access::Read);auto state=previous;state.rep_compare={};
-        const auto flags=memory.load(GuestAddress{address},32);if(!(flags&0x10000))throw HostCallFault("CONTEXT 缺少 i386 標記");
+        const auto flags=forced ? *forced : memory.load(GuestAddress{address},32);if(!(flags&0x10000))throw HostCallFault("CONTEXT 缺少 i386 標記");
         if(flags&0x10){
             std::array<std::uint64_t,6> debug{};for(std::size_t i=0;i<6;++i)debug[i]=memory.load(GuestAddress{address+4+i*4},32);
             if(!cpu_debug::execution_control_supported(debug[5]))throw HostCallFault("CPU 尚未支援資料／I/O breakpoint comparator 或 general detect");

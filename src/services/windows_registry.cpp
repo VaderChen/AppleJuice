@@ -74,6 +74,7 @@ std::span<const WindowsServiceDescriptor> registry_service_descriptors() {
         {"advapi32.dll","RegDeleteTreeA",2},{"advapi32.dll","RegDeleteTreeW",2},
         {"advapi32.dll","RegRenameKey",3},{"advapi32.dll","RegLoadAppKeyA",5,0,0,0x1c},{"advapi32.dll","RegLoadAppKeyW",5,0,0,0x1c},{"advapi32.dll","RegOpenUserClassesRoot",4,0,0,0x6},{"advapi32.dll","RegOverridePredefKey",2},
         {"internal-shell-registry","SHGetValueGoodBootA",6},{"internal-shell-registry","SHGetValueGoodBootW",6},
+        {"shell32.dll","#723",2,0,0,0x1},
         {"shlwapi.dll","SHGetValueA",6},{"shlwapi.dll","SHGetValueW",6},{"shlwapi.dll","SHRegGetUSValueA",8},{"shlwapi.dll","SHRegGetUSValueW",8},
         {"shlwapi.dll","SHDeleteKeyA",2},{"shlwapi.dll","SHDeleteKeyW",2},
         {"advapi32.dll","RegNotifyChangeKeyValue",5,0,0,0x16},{"advapi32.dll","RegCloseKey",1},
@@ -236,6 +237,43 @@ std::uint32_t WindowsServices::rename_registry_key(const RegistryHandle& key,std
     mutations.emplace_back(parent,1U);mutations.emplace_back(new_path,1U);return 0;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) {
+    if(service.family=="shell32.dll" && service.symbol=="#723"){
+        const WindowsCall arg(state,memory,service);
+        const auto access=static_cast<std::uint32_t>(arg(0));
+        const auto output=arg(1);
+        const auto bits=static_cast<std::uint8_t>(x86_?32:64);
+        memory.store(GuestAddress{output},bits,0);
+        const auto open_session=[&]() -> std::uint32_t {
+            if(!access)return 5;
+            constexpr std::uint32_t current_user=0x80000001U;
+            constexpr std::u16string_view base=u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SessionInfo";
+            GuestScratch scratch(*this,memory,state);
+            const auto slot=scratch.allocate(8);
+            if(!slot)return 8;
+            if(!nested_service(state,memory,"kernel32.dll","ProcessIdToSessionId",{process_id(),slot}))
+                return last_error();
+            const auto session=utf8_to_utf16(std::to_string(memory.load(GuestAddress{slot},32)));
+            const auto full=scratch.text(std::u16string(base)+u"\\"+session);
+            if(!full)return 8;
+            auto error=nested_service(state,memory,"advapi32.dll","RegOpenKeyExW",{current_user,full,0,access,output});
+            if(error!=2 && error!=3)return static_cast<std::uint32_t>(error);
+
+            // 客體首次使用時建立 SessionInfo。只有目前工作階段的子機碼隨工作階段清除。
+            const auto parent_name=scratch.text(base);
+            const auto child_name=scratch.text(session);
+            if(!parent_name || !child_name)return 8;
+            error=nested_service(state,memory,"advapi32.dll","RegCreateKeyExW",
+                {current_user,parent_name,0,0,0,4U|(access&0x300U),0,slot,0});
+            if(error)return static_cast<std::uint32_t>(error);
+            const auto parent=memory.load(GuestAddress{slot},bits);
+            error=nested_service(state,memory,"advapi32.dll","RegCreateKeyExW",{parent,child_name,0,0,1,access,0,output,0});
+            (void)nested_service(state,memory,"advapi32.dll","RegCloseKey",{parent});
+            return static_cast<std::uint32_t>(error);
+        };
+        const auto error=open_session();
+        arg.return_to(state,error?0x80070000U|(error&0xffffU):0U);
+        return std::nullopt;
+    }
     // SHGetValue（hkey, subkey, value, type*, data, size*）：開啟子機碼後交給 SHQueryValueEx，與 Windows 相同地把 REG_EXPAND_SZ 展開成 REG_SZ。
     const bool good_boot=service.symbol=="SHGetValueGoodBootA" || service.symbol=="SHGetValueGoodBootW";
     if(good_boot || service.symbol=="SHGetValueA" || service.symbol=="SHGetValueW"){
