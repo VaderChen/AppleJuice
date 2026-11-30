@@ -1,4 +1,5 @@
 #include "crt_search_guest.hpp"
+#include "crt_random.hpp"
 #include "x64arm/windows_services.hpp"
 #include "windows_scalar_math.hpp"
 #include "windows_math_environment.hpp"
@@ -39,6 +40,13 @@ extern "C" {
 
 namespace x64arm {
 namespace {
+#define rm_sin std::sin
+#define rm_cos std::cos
+#define rm_acos std::acos
+#include "d3drm_math.h"
+#undef rm_sin
+#undef rm_cos
+#undef rm_acos
 // Win32 編譯器 helper 以 XMM0／XMM1 傳參、XMM0 回傳，不能套用 cdecl 的堆疊浮點 ABI。
 constexpr std::pair<std::string_view,std::string_view> sse_math_aliases[]{
 #define SSE_MATH(name) {"__libm_sse2_" #name,#name},{"__libm_sse2_" #name "f",#name "f"},{"_libm_sse2_" #name "_precise",#name}
@@ -79,6 +87,9 @@ const ComplexOperation* complex_operation(std::string_view name){
 }
 std::span<const WindowsServiceDescriptor> math_service_descriptors() {
     static constexpr WindowsServiceDescriptor table[]{
+#define RM_MATH_EXPORT(name,n) {"d3drm.dll",#name,n},
+#include "d3drm_math_exports.inc"
+#undef RM_MATH_EXPORT
         {"d3dx9_42.dll","D3DXSHDot",3},
         {"d3dx9_42.dll","D3DXSHEvalConeLight",9},
         {"d3dx9_42.dll","D3DXMatrixRotationAxis",3},
@@ -938,6 +949,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_math(GuestState& state, Gue
         const auto value=x86_ && ((state.x87_control>>10)&3U)!=sse?UINT32_MAX:modes[sse];
         arg.return_to(state,value);return std::nullopt;
     }
+#include "d3drm_math_handlers.inc"
 #include "d3dx_math_handlers.inc"
     if(symbol=="_allmul"){
         if(!x86_)throw HostCallFault("_allmul 是 Win32 編譯器 helper ABI");

@@ -40115,6 +40115,8 @@ constexpr WindowsServiceDescriptor vulkan_descriptors[]={
     {"vulkan-1.dll","vkCreateDescriptorUpdateTemplate",4,0x0u,0,0x0u},
     {"vulkan-1.dll","vkCreateDescriptorUpdateTemplateKHR",4,0x0u,0,0x0u},
     {"vulkan-1.dll","vkCreateDevice",4,0x0u,0,0x0u},
+    {"vulkan-1.dll","vkCreateDisplayModeKHR",5,0x2u,0,0x0u},
+    {"vulkan-1.dll","vkCreateDisplayPlaneSurfaceKHR",4,0x0u,0,0x0u},
     {"vulkan-1.dll","vkCreateEvent",4,0x0u,0,0x0u},
     {"vulkan-1.dll","vkCreateFence",4,0x0u,0,0x0u},
     {"vulkan-1.dll","vkCreateFramebuffer",4,0x0u,0,0x0u},
@@ -40135,6 +40137,7 @@ constexpr WindowsServiceDescriptor vulkan_descriptors[]={
     {"vulkan-1.dll","vkCreateSamplerYcbcrConversionKHR",4,0x0u,0,0x0u},
     {"vulkan-1.dll","vkCreateSemaphore",4,0x0u,0,0x0u},
     {"vulkan-1.dll","vkCreateShaderModule",4,0x0u,0,0x0u},
+    {"vulkan-1.dll","vkCreateSharedSwapchainsKHR",5,0x0u,0,0x2u},
     {"vulkan-1.dll","vkCreateSwapchainKHR",4,0x0u,0,0x0u},
     {"vulkan-1.dll","vkCreateWin32SurfaceKHR",4,0x0u,0,0x0u},
     {"vulkan-1.dll","vkDestroyBuffer",3,0x2u,0,0x0u},
@@ -40205,6 +40208,9 @@ constexpr WindowsServiceDescriptor vulkan_descriptors[]={
     {"vulkan-1.dll","vkGetDeviceProcAddr",2,0x0u,0,0x0u},
     {"vulkan-1.dll","vkGetDeviceQueue",4,0x0u,0,0x6u},
     {"vulkan-1.dll","vkGetDeviceQueue2",3,0x0u,0,0x0u},
+    {"vulkan-1.dll","vkGetDisplayModePropertiesKHR",4,0x2u,0,0x0u},
+    {"vulkan-1.dll","vkGetDisplayPlaneCapabilitiesKHR",4,0x2u,0,0x4u},
+    {"vulkan-1.dll","vkGetDisplayPlaneSupportedDisplaysKHR",4,0x0u,0,0x2u},
     {"vulkan-1.dll","vkGetEventStatus",2,0x2u,0,0x0u},
     {"vulkan-1.dll","vkGetFenceStatus",2,0x2u,0,0x0u},
     {"vulkan-1.dll","vkGetImageMemoryRequirements",3,0x2u,0,0x0u},
@@ -40217,6 +40223,8 @@ constexpr WindowsServiceDescriptor vulkan_descriptors[]={
     {"vulkan-1.dll","vkGetImageSubresourceLayout2",4,0x2u,0,0x0u},
     {"vulkan-1.dll","vkGetInstanceProcAddr",2,0x0u,0,0x0u},
     {"vulkan-1.dll","vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR",3,0x0u,0,0x0u},
+    {"vulkan-1.dll","vkGetPhysicalDeviceDisplayPlanePropertiesKHR",3,0x0u,0,0x0u},
+    {"vulkan-1.dll","vkGetPhysicalDeviceDisplayPropertiesKHR",3,0x0u,0,0x0u},
     {"vulkan-1.dll","vkGetPhysicalDeviceExternalBufferProperties",3,0x0u,0,0x0u},
     {"vulkan-1.dll","vkGetPhysicalDeviceExternalBufferPropertiesKHR",3,0x0u,0,0x0u},
     {"vulkan-1.dll","vkGetPhysicalDeviceExternalFenceProperties",3,0x0u,0,0x0u},
@@ -40297,8 +40305,9 @@ constexpr WindowsServiceDescriptor vulkan_descriptors[]={
     {"vulkan-1.dll","vkWaitSemaphores",3,0x4u,0,0x0u},
     {"vulkan-1.dll","vkWaitSemaphoresKHR",3,0x4u,0,0x0u},
 };
-constexpr std::string_view vulkan_instance_extensions[]={"VK_KHR_surface","VK_KHR_win32_surface","VK_KHR_get_surface_capabilities2","VK_KHR_get_physical_device_properties2","VK_KHR_external_memory_capabilities","VK_KHR_external_fence_capabilities","VK_KHR_external_semaphore_capabilities","VK_KHR_device_group_creation"};
-constexpr std::string_view vulkan_device_extensions[]={"VK_KHR_swapchain","VK_KHR_16bit_storage","VK_KHR_8bit_storage","VK_KHR_bind_memory2","VK_KHR_buffer_device_address","VK_KHR_copy_commands2","VK_KHR_create_renderpass2","VK_KHR_dedicated_allocation","VK_KHR_depth_stencil_resolve","VK_KHR_descriptor_update_template","VK_KHR_device_group","VK_KHR_driver_properties","VK_KHR_dynamic_rendering","VK_KHR_external_fence","VK_KHR_external_memory","VK_KHR_external_semaphore","VK_KHR_format_feature_flags2","VK_KHR_get_memory_requirements2","VK_KHR_image_format_list","VK_KHR_imageless_framebuffer","VK_KHR_maintenance1","VK_KHR_maintenance2","VK_KHR_maintenance3","VK_KHR_maintenance4","VK_KHR_multiview","VK_KHR_push_descriptor","VK_KHR_relaxed_block_layout","VK_KHR_sampler_mirror_clamp_to_edge","VK_KHR_sampler_ycbcr_conversion","VK_KHR_separate_depth_stencil_layouts","VK_KHR_shader_draw_parameters","VK_KHR_shader_float_controls","VK_KHR_shader_float16_int8","VK_KHR_shader_integer_dot_product","VK_KHR_shader_non_semantic_info","VK_KHR_shader_subgroup_extended_types","VK_KHR_shader_terminate_invocation","VK_KHR_spirv_1_4","VK_KHR_storage_buffer_storage_class","VK_KHR_synchronization2","VK_KHR_timeline_semaphore","VK_KHR_uniform_buffer_standard_layout","VK_KHR_variable_pointers","VK_KHR_vulkan_memory_model","VK_KHR_zero_initialize_workgroup_memory","VK_EXT_descriptor_indexing","VK_EXT_host_query_reset","VK_EXT_image_robustness","VK_EXT_inline_uniform_block","VK_EXT_pipeline_creation_cache_control","VK_EXT_pipeline_creation_feedback","VK_EXT_private_data","VK_EXT_scalar_block_layout","VK_EXT_separate_stencil_usage","VK_EXT_shader_demote_to_helper_invocation","VK_EXT_subgroup_size_control","VK_EXT_texel_buffer_alignment","VK_EXT_tooling_info","VK_EXT_memory_budget","VK_EXT_shader_atomic_float","VK_EXT_shader_subgroup_ballot","VK_EXT_shader_subgroup_vote","VK_EXT_robustness2","VK_KHR_robustness2","VK_EXT_extended_dynamic_state","VK_EXT_extended_dynamic_state2","VK_EXT_index_type_uint8","VK_KHR_index_type_uint8","VK_EXT_4444_formats","VK_KHR_load_store_op_none","VK_EXT_load_store_op_none","VK_KHR_cooperative_matrix"};
+constexpr std::string_view vulkan_instance_extensions[]={"VK_KHR_surface","VK_KHR_win32_surface","VK_KHR_get_surface_capabilities2","VK_KHR_display","VK_KHR_get_physical_device_properties2","VK_KHR_external_memory_capabilities","VK_KHR_external_fence_capabilities","VK_KHR_external_semaphore_capabilities","VK_KHR_device_group_creation"};
+constexpr std::string_view vulkan_device_extensions[]={"VK_KHR_swapchain","VK_KHR_display_swapchain","VK_KHR_16bit_storage","VK_KHR_8bit_storage","VK_KHR_bind_memory2","VK_KHR_buffer_device_address","VK_KHR_copy_commands2","VK_KHR_create_renderpass2","VK_KHR_dedicated_allocation","VK_KHR_depth_stencil_resolve","VK_KHR_descriptor_update_template","VK_KHR_device_group","VK_KHR_driver_properties","VK_KHR_dynamic_rendering","VK_KHR_external_fence","VK_KHR_external_memory","VK_KHR_external_semaphore","VK_KHR_format_feature_flags2","VK_KHR_get_memory_requirements2","VK_KHR_image_format_list","VK_KHR_imageless_framebuffer","VK_KHR_maintenance1","VK_KHR_maintenance2","VK_KHR_maintenance3","VK_KHR_maintenance4","VK_KHR_multiview","VK_KHR_push_descriptor","VK_KHR_relaxed_block_layout","VK_KHR_sampler_mirror_clamp_to_edge","VK_KHR_sampler_ycbcr_conversion","VK_KHR_separate_depth_stencil_layouts","VK_KHR_shader_draw_parameters","VK_KHR_shader_float_controls","VK_KHR_shader_float16_int8","VK_KHR_shader_integer_dot_product","VK_KHR_shader_non_semantic_info","VK_KHR_shader_subgroup_extended_types","VK_KHR_shader_terminate_invocation","VK_KHR_spirv_1_4","VK_KHR_storage_buffer_storage_class","VK_KHR_synchronization2","VK_KHR_timeline_semaphore","VK_KHR_uniform_buffer_standard_layout","VK_KHR_variable_pointers","VK_KHR_vulkan_memory_model","VK_KHR_zero_initialize_workgroup_memory","VK_EXT_descriptor_indexing","VK_EXT_host_query_reset","VK_EXT_image_robustness","VK_EXT_inline_uniform_block","VK_EXT_pipeline_creation_cache_control","VK_EXT_pipeline_creation_feedback","VK_EXT_private_data","VK_EXT_scalar_block_layout","VK_EXT_separate_stencil_usage","VK_EXT_shader_demote_to_helper_invocation","VK_EXT_subgroup_size_control","VK_EXT_texel_buffer_alignment","VK_EXT_tooling_info","VK_EXT_memory_budget","VK_EXT_shader_atomic_float","VK_EXT_shader_subgroup_ballot","VK_EXT_shader_subgroup_vote","VK_EXT_robustness2","VK_KHR_robustness2","VK_EXT_extended_dynamic_state","VK_EXT_extended_dynamic_state2","VK_EXT_index_type_uint8","VK_KHR_index_type_uint8","VK_EXT_4444_formats","VK_KHR_load_store_op_none","VK_EXT_load_store_op_none","VK_KHR_cooperative_matrix"};
+constexpr std::string_view vulkan_display_commands[]={"vkCreateDisplayModeKHR","vkCreateDisplayPlaneSurfaceKHR","vkGetDisplayModePropertiesKHR","vkGetDisplayPlaneCapabilitiesKHR","vkGetDisplayPlaneSupportedDisplaysKHR","vkGetPhysicalDeviceDisplayPlanePropertiesKHR","vkGetPhysicalDeviceDisplayPropertiesKHR"};
 constexpr VulkanCommandName vulkan_command_names[]={
     {"vkAcquireNextImage2KHR",0},
     {"vkAcquireNextImageKHR",1},
@@ -40450,187 +40459,195 @@ constexpr VulkanCommandName vulkan_command_names[]={
     {"vkCreateDescriptorUpdateTemplate",110},
     {"vkCreateDescriptorUpdateTemplateKHR",110},
     {"vkCreateDevice",111},
-    {"vkCreateEvent",112},
-    {"vkCreateFence",113},
-    {"vkCreateFramebuffer",114},
-    {"vkCreateGraphicsPipelines",115},
-    {"vkCreateImage",116},
-    {"vkCreateImageView",117},
-    {"vkCreateInstance",118},
-    {"vkCreatePipelineCache",119},
-    {"vkCreatePipelineLayout",120},
-    {"vkCreatePrivateDataSlot",121},
-    {"vkCreatePrivateDataSlotEXT",121},
-    {"vkCreateQueryPool",122},
-    {"vkCreateRenderPass",123},
-    {"vkCreateRenderPass2",124},
-    {"vkCreateRenderPass2KHR",124},
-    {"vkCreateSampler",125},
-    {"vkCreateSamplerYcbcrConversion",126},
-    {"vkCreateSamplerYcbcrConversionKHR",126},
-    {"vkCreateSemaphore",127},
-    {"vkCreateShaderModule",128},
-    {"vkCreateSwapchainKHR",129},
-    {"vkCreateWin32SurfaceKHR",130},
-    {"vkDestroyBuffer",131},
-    {"vkDestroyBufferView",132},
-    {"vkDestroyCommandPool",133},
-    {"vkDestroyDescriptorPool",134},
-    {"vkDestroyDescriptorSetLayout",135},
-    {"vkDestroyDescriptorUpdateTemplate",136},
-    {"vkDestroyDescriptorUpdateTemplateKHR",136},
-    {"vkDestroyDevice",137},
-    {"vkDestroyEvent",138},
-    {"vkDestroyFence",139},
-    {"vkDestroyFramebuffer",140},
-    {"vkDestroyImage",141},
-    {"vkDestroyImageView",142},
-    {"vkDestroyInstance",143},
-    {"vkDestroyPipeline",144},
-    {"vkDestroyPipelineCache",145},
-    {"vkDestroyPipelineLayout",146},
-    {"vkDestroyPrivateDataSlot",147},
-    {"vkDestroyPrivateDataSlotEXT",147},
-    {"vkDestroyQueryPool",148},
-    {"vkDestroyRenderPass",149},
-    {"vkDestroySampler",150},
-    {"vkDestroySamplerYcbcrConversion",151},
-    {"vkDestroySamplerYcbcrConversionKHR",151},
-    {"vkDestroySemaphore",152},
-    {"vkDestroyShaderModule",153},
-    {"vkDestroySurfaceKHR",154},
-    {"vkDestroySwapchainKHR",155},
-    {"vkDeviceWaitIdle",156},
-    {"vkEndCommandBuffer",157},
-    {"vkEnumerateDeviceExtensionProperties",158},
-    {"vkEnumerateDeviceLayerProperties",159},
-    {"vkEnumerateInstanceExtensionProperties",160},
-    {"vkEnumerateInstanceLayerProperties",161},
-    {"vkEnumerateInstanceVersion",162},
-    {"vkEnumeratePhysicalDeviceGroups",163},
-    {"vkEnumeratePhysicalDeviceGroupsKHR",163},
-    {"vkEnumeratePhysicalDevices",164},
-    {"vkFlushMappedMemoryRanges",165},
-    {"vkFreeCommandBuffers",166},
-    {"vkFreeDescriptorSets",167},
-    {"vkFreeMemory",168},
-    {"vkGetBufferDeviceAddress",169},
-    {"vkGetBufferDeviceAddressKHR",169},
-    {"vkGetBufferMemoryRequirements",170},
-    {"vkGetBufferMemoryRequirements2",171},
-    {"vkGetBufferMemoryRequirements2KHR",171},
-    {"vkGetBufferOpaqueCaptureAddress",172},
-    {"vkGetBufferOpaqueCaptureAddressKHR",172},
-    {"vkGetDescriptorSetLayoutSupport",173},
-    {"vkGetDescriptorSetLayoutSupportKHR",173},
-    {"vkGetDeviceBufferMemoryRequirements",174},
-    {"vkGetDeviceBufferMemoryRequirementsKHR",174},
-    {"vkGetDeviceGroupPeerMemoryFeatures",175},
-    {"vkGetDeviceGroupPeerMemoryFeaturesKHR",175},
-    {"vkGetDeviceGroupPresentCapabilitiesKHR",176},
-    {"vkGetDeviceGroupSurfacePresentModesKHR",177},
-    {"vkGetDeviceImageMemoryRequirements",178},
-    {"vkGetDeviceImageMemoryRequirementsKHR",178},
-    {"vkGetDeviceImageSparseMemoryRequirements",179},
-    {"vkGetDeviceImageSparseMemoryRequirementsKHR",179},
-    {"vkGetDeviceImageSubresourceLayout",180},
-    {"vkGetDeviceMemoryCommitment",181},
-    {"vkGetDeviceMemoryOpaqueCaptureAddress",182},
-    {"vkGetDeviceMemoryOpaqueCaptureAddressKHR",182},
-    {"vkGetDeviceProcAddr",183},
-    {"vkGetDeviceQueue",184},
-    {"vkGetDeviceQueue2",185},
-    {"vkGetEventStatus",186},
-    {"vkGetFenceStatus",187},
-    {"vkGetImageMemoryRequirements",188},
-    {"vkGetImageMemoryRequirements2",189},
-    {"vkGetImageMemoryRequirements2KHR",189},
-    {"vkGetImageSparseMemoryRequirements",190},
-    {"vkGetImageSparseMemoryRequirements2",191},
-    {"vkGetImageSparseMemoryRequirements2KHR",191},
-    {"vkGetImageSubresourceLayout",192},
-    {"vkGetImageSubresourceLayout2",193},
-    {"vkGetInstanceProcAddr",194},
-    {"vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR",195},
-    {"vkGetPhysicalDeviceExternalBufferProperties",196},
-    {"vkGetPhysicalDeviceExternalBufferPropertiesKHR",196},
-    {"vkGetPhysicalDeviceExternalFenceProperties",197},
-    {"vkGetPhysicalDeviceExternalFencePropertiesKHR",197},
-    {"vkGetPhysicalDeviceExternalSemaphoreProperties",198},
-    {"vkGetPhysicalDeviceExternalSemaphorePropertiesKHR",198},
-    {"vkGetPhysicalDeviceFeatures",199},
-    {"vkGetPhysicalDeviceFeatures2",200},
-    {"vkGetPhysicalDeviceFeatures2KHR",200},
-    {"vkGetPhysicalDeviceFormatProperties",201},
-    {"vkGetPhysicalDeviceFormatProperties2",202},
-    {"vkGetPhysicalDeviceFormatProperties2KHR",202},
-    {"vkGetPhysicalDeviceImageFormatProperties",203},
-    {"vkGetPhysicalDeviceImageFormatProperties2",204},
-    {"vkGetPhysicalDeviceImageFormatProperties2KHR",204},
-    {"vkGetPhysicalDeviceMemoryProperties",205},
-    {"vkGetPhysicalDeviceMemoryProperties2",206},
-    {"vkGetPhysicalDeviceMemoryProperties2KHR",206},
-    {"vkGetPhysicalDevicePresentRectanglesKHR",207},
-    {"vkGetPhysicalDeviceProperties",208},
-    {"vkGetPhysicalDeviceProperties2",209},
-    {"vkGetPhysicalDeviceProperties2KHR",209},
-    {"vkGetPhysicalDeviceQueueFamilyProperties",210},
-    {"vkGetPhysicalDeviceQueueFamilyProperties2",211},
-    {"vkGetPhysicalDeviceQueueFamilyProperties2KHR",211},
-    {"vkGetPhysicalDeviceSparseImageFormatProperties",212},
-    {"vkGetPhysicalDeviceSparseImageFormatProperties2",213},
-    {"vkGetPhysicalDeviceSparseImageFormatProperties2KHR",213},
-    {"vkGetPhysicalDeviceSurfaceCapabilities2KHR",214},
-    {"vkGetPhysicalDeviceSurfaceCapabilitiesKHR",215},
-    {"vkGetPhysicalDeviceSurfaceFormats2KHR",216},
-    {"vkGetPhysicalDeviceSurfaceFormatsKHR",217},
-    {"vkGetPhysicalDeviceSurfacePresentModesKHR",218},
-    {"vkGetPhysicalDeviceSurfaceSupportKHR",219},
-    {"vkGetPhysicalDeviceToolProperties",220},
-    {"vkGetPhysicalDeviceToolPropertiesEXT",220},
-    {"vkGetPhysicalDeviceWin32PresentationSupportKHR",221},
-    {"vkGetPipelineCacheData",222},
-    {"vkGetPrivateData",223},
-    {"vkGetPrivateDataEXT",223},
-    {"vkGetQueryPoolResults",224},
-    {"vkGetRenderAreaGranularity",225},
-    {"vkGetRenderingAreaGranularity",226},
-    {"vkGetSemaphoreCounterValue",227},
-    {"vkGetSemaphoreCounterValueKHR",227},
-    {"vkGetSwapchainImagesKHR",228},
-    {"vkInvalidateMappedMemoryRanges",229},
-    {"vkMapMemory",230},
-    {"vkMapMemory2",231},
-    {"vkMergePipelineCaches",232},
-    {"vkQueueBindSparse",233},
-    {"vkQueuePresentKHR",234},
-    {"vkQueueSubmit",235},
-    {"vkQueueSubmit2",236},
-    {"vkQueueSubmit2KHR",236},
-    {"vkQueueWaitIdle",237},
-    {"vkResetCommandBuffer",238},
-    {"vkResetCommandPool",239},
-    {"vkResetDescriptorPool",240},
-    {"vkResetEvent",241},
-    {"vkResetFences",242},
-    {"vkResetQueryPool",243},
-    {"vkResetQueryPoolEXT",243},
-    {"vkSetEvent",244},
-    {"vkSetPrivateData",245},
-    {"vkSetPrivateDataEXT",245},
-    {"vkSignalSemaphore",246},
-    {"vkSignalSemaphoreKHR",246},
-    {"vkTransitionImageLayout",247},
-    {"vkTrimCommandPool",248},
-    {"vkTrimCommandPoolKHR",248},
-    {"vkUnmapMemory",249},
-    {"vkUnmapMemory2",250},
-    {"vkUpdateDescriptorSetWithTemplate",251},
-    {"vkUpdateDescriptorSetWithTemplateKHR",251},
-    {"vkUpdateDescriptorSets",252},
-    {"vkWaitForFences",253},
-    {"vkWaitSemaphores",254},
-    {"vkWaitSemaphoresKHR",254},
+    {"vkCreateDisplayModeKHR",112},
+    {"vkCreateDisplayPlaneSurfaceKHR",113},
+    {"vkCreateEvent",114},
+    {"vkCreateFence",115},
+    {"vkCreateFramebuffer",116},
+    {"vkCreateGraphicsPipelines",117},
+    {"vkCreateImage",118},
+    {"vkCreateImageView",119},
+    {"vkCreateInstance",120},
+    {"vkCreatePipelineCache",121},
+    {"vkCreatePipelineLayout",122},
+    {"vkCreatePrivateDataSlot",123},
+    {"vkCreatePrivateDataSlotEXT",123},
+    {"vkCreateQueryPool",124},
+    {"vkCreateRenderPass",125},
+    {"vkCreateRenderPass2",126},
+    {"vkCreateRenderPass2KHR",126},
+    {"vkCreateSampler",127},
+    {"vkCreateSamplerYcbcrConversion",128},
+    {"vkCreateSamplerYcbcrConversionKHR",128},
+    {"vkCreateSemaphore",129},
+    {"vkCreateShaderModule",130},
+    {"vkCreateSharedSwapchainsKHR",131},
+    {"vkCreateSwapchainKHR",132},
+    {"vkCreateWin32SurfaceKHR",133},
+    {"vkDestroyBuffer",134},
+    {"vkDestroyBufferView",135},
+    {"vkDestroyCommandPool",136},
+    {"vkDestroyDescriptorPool",137},
+    {"vkDestroyDescriptorSetLayout",138},
+    {"vkDestroyDescriptorUpdateTemplate",139},
+    {"vkDestroyDescriptorUpdateTemplateKHR",139},
+    {"vkDestroyDevice",140},
+    {"vkDestroyEvent",141},
+    {"vkDestroyFence",142},
+    {"vkDestroyFramebuffer",143},
+    {"vkDestroyImage",144},
+    {"vkDestroyImageView",145},
+    {"vkDestroyInstance",146},
+    {"vkDestroyPipeline",147},
+    {"vkDestroyPipelineCache",148},
+    {"vkDestroyPipelineLayout",149},
+    {"vkDestroyPrivateDataSlot",150},
+    {"vkDestroyPrivateDataSlotEXT",150},
+    {"vkDestroyQueryPool",151},
+    {"vkDestroyRenderPass",152},
+    {"vkDestroySampler",153},
+    {"vkDestroySamplerYcbcrConversion",154},
+    {"vkDestroySamplerYcbcrConversionKHR",154},
+    {"vkDestroySemaphore",155},
+    {"vkDestroyShaderModule",156},
+    {"vkDestroySurfaceKHR",157},
+    {"vkDestroySwapchainKHR",158},
+    {"vkDeviceWaitIdle",159},
+    {"vkEndCommandBuffer",160},
+    {"vkEnumerateDeviceExtensionProperties",161},
+    {"vkEnumerateDeviceLayerProperties",162},
+    {"vkEnumerateInstanceExtensionProperties",163},
+    {"vkEnumerateInstanceLayerProperties",164},
+    {"vkEnumerateInstanceVersion",165},
+    {"vkEnumeratePhysicalDeviceGroups",166},
+    {"vkEnumeratePhysicalDeviceGroupsKHR",166},
+    {"vkEnumeratePhysicalDevices",167},
+    {"vkFlushMappedMemoryRanges",168},
+    {"vkFreeCommandBuffers",169},
+    {"vkFreeDescriptorSets",170},
+    {"vkFreeMemory",171},
+    {"vkGetBufferDeviceAddress",172},
+    {"vkGetBufferDeviceAddressKHR",172},
+    {"vkGetBufferMemoryRequirements",173},
+    {"vkGetBufferMemoryRequirements2",174},
+    {"vkGetBufferMemoryRequirements2KHR",174},
+    {"vkGetBufferOpaqueCaptureAddress",175},
+    {"vkGetBufferOpaqueCaptureAddressKHR",175},
+    {"vkGetDescriptorSetLayoutSupport",176},
+    {"vkGetDescriptorSetLayoutSupportKHR",176},
+    {"vkGetDeviceBufferMemoryRequirements",177},
+    {"vkGetDeviceBufferMemoryRequirementsKHR",177},
+    {"vkGetDeviceGroupPeerMemoryFeatures",178},
+    {"vkGetDeviceGroupPeerMemoryFeaturesKHR",178},
+    {"vkGetDeviceGroupPresentCapabilitiesKHR",179},
+    {"vkGetDeviceGroupSurfacePresentModesKHR",180},
+    {"vkGetDeviceImageMemoryRequirements",181},
+    {"vkGetDeviceImageMemoryRequirementsKHR",181},
+    {"vkGetDeviceImageSparseMemoryRequirements",182},
+    {"vkGetDeviceImageSparseMemoryRequirementsKHR",182},
+    {"vkGetDeviceImageSubresourceLayout",183},
+    {"vkGetDeviceMemoryCommitment",184},
+    {"vkGetDeviceMemoryOpaqueCaptureAddress",185},
+    {"vkGetDeviceMemoryOpaqueCaptureAddressKHR",185},
+    {"vkGetDeviceProcAddr",186},
+    {"vkGetDeviceQueue",187},
+    {"vkGetDeviceQueue2",188},
+    {"vkGetDisplayModePropertiesKHR",189},
+    {"vkGetDisplayPlaneCapabilitiesKHR",190},
+    {"vkGetDisplayPlaneSupportedDisplaysKHR",191},
+    {"vkGetEventStatus",192},
+    {"vkGetFenceStatus",193},
+    {"vkGetImageMemoryRequirements",194},
+    {"vkGetImageMemoryRequirements2",195},
+    {"vkGetImageMemoryRequirements2KHR",195},
+    {"vkGetImageSparseMemoryRequirements",196},
+    {"vkGetImageSparseMemoryRequirements2",197},
+    {"vkGetImageSparseMemoryRequirements2KHR",197},
+    {"vkGetImageSubresourceLayout",198},
+    {"vkGetImageSubresourceLayout2",199},
+    {"vkGetInstanceProcAddr",200},
+    {"vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR",201},
+    {"vkGetPhysicalDeviceDisplayPlanePropertiesKHR",202},
+    {"vkGetPhysicalDeviceDisplayPropertiesKHR",203},
+    {"vkGetPhysicalDeviceExternalBufferProperties",204},
+    {"vkGetPhysicalDeviceExternalBufferPropertiesKHR",204},
+    {"vkGetPhysicalDeviceExternalFenceProperties",205},
+    {"vkGetPhysicalDeviceExternalFencePropertiesKHR",205},
+    {"vkGetPhysicalDeviceExternalSemaphoreProperties",206},
+    {"vkGetPhysicalDeviceExternalSemaphorePropertiesKHR",206},
+    {"vkGetPhysicalDeviceFeatures",207},
+    {"vkGetPhysicalDeviceFeatures2",208},
+    {"vkGetPhysicalDeviceFeatures2KHR",208},
+    {"vkGetPhysicalDeviceFormatProperties",209},
+    {"vkGetPhysicalDeviceFormatProperties2",210},
+    {"vkGetPhysicalDeviceFormatProperties2KHR",210},
+    {"vkGetPhysicalDeviceImageFormatProperties",211},
+    {"vkGetPhysicalDeviceImageFormatProperties2",212},
+    {"vkGetPhysicalDeviceImageFormatProperties2KHR",212},
+    {"vkGetPhysicalDeviceMemoryProperties",213},
+    {"vkGetPhysicalDeviceMemoryProperties2",214},
+    {"vkGetPhysicalDeviceMemoryProperties2KHR",214},
+    {"vkGetPhysicalDevicePresentRectanglesKHR",215},
+    {"vkGetPhysicalDeviceProperties",216},
+    {"vkGetPhysicalDeviceProperties2",217},
+    {"vkGetPhysicalDeviceProperties2KHR",217},
+    {"vkGetPhysicalDeviceQueueFamilyProperties",218},
+    {"vkGetPhysicalDeviceQueueFamilyProperties2",219},
+    {"vkGetPhysicalDeviceQueueFamilyProperties2KHR",219},
+    {"vkGetPhysicalDeviceSparseImageFormatProperties",220},
+    {"vkGetPhysicalDeviceSparseImageFormatProperties2",221},
+    {"vkGetPhysicalDeviceSparseImageFormatProperties2KHR",221},
+    {"vkGetPhysicalDeviceSurfaceCapabilities2KHR",222},
+    {"vkGetPhysicalDeviceSurfaceCapabilitiesKHR",223},
+    {"vkGetPhysicalDeviceSurfaceFormats2KHR",224},
+    {"vkGetPhysicalDeviceSurfaceFormatsKHR",225},
+    {"vkGetPhysicalDeviceSurfacePresentModesKHR",226},
+    {"vkGetPhysicalDeviceSurfaceSupportKHR",227},
+    {"vkGetPhysicalDeviceToolProperties",228},
+    {"vkGetPhysicalDeviceToolPropertiesEXT",228},
+    {"vkGetPhysicalDeviceWin32PresentationSupportKHR",229},
+    {"vkGetPipelineCacheData",230},
+    {"vkGetPrivateData",231},
+    {"vkGetPrivateDataEXT",231},
+    {"vkGetQueryPoolResults",232},
+    {"vkGetRenderAreaGranularity",233},
+    {"vkGetRenderingAreaGranularity",234},
+    {"vkGetSemaphoreCounterValue",235},
+    {"vkGetSemaphoreCounterValueKHR",235},
+    {"vkGetSwapchainImagesKHR",236},
+    {"vkInvalidateMappedMemoryRanges",237},
+    {"vkMapMemory",238},
+    {"vkMapMemory2",239},
+    {"vkMergePipelineCaches",240},
+    {"vkQueueBindSparse",241},
+    {"vkQueuePresentKHR",242},
+    {"vkQueueSubmit",243},
+    {"vkQueueSubmit2",244},
+    {"vkQueueSubmit2KHR",244},
+    {"vkQueueWaitIdle",245},
+    {"vkResetCommandBuffer",246},
+    {"vkResetCommandPool",247},
+    {"vkResetDescriptorPool",248},
+    {"vkResetEvent",249},
+    {"vkResetFences",250},
+    {"vkResetQueryPool",251},
+    {"vkResetQueryPoolEXT",251},
+    {"vkSetEvent",252},
+    {"vkSetPrivateData",253},
+    {"vkSetPrivateDataEXT",253},
+    {"vkSignalSemaphore",254},
+    {"vkSignalSemaphoreKHR",254},
+    {"vkTransitionImageLayout",255},
+    {"vkTrimCommandPool",256},
+    {"vkTrimCommandPoolKHR",256},
+    {"vkUnmapMemory",257},
+    {"vkUnmapMemory2",258},
+    {"vkUpdateDescriptorSetWithTemplate",259},
+    {"vkUpdateDescriptorSetWithTemplateKHR",259},
+    {"vkUpdateDescriptorSets",260},
+    {"vkWaitForFences",261},
+    {"vkWaitSemaphores",262},
+    {"vkWaitSemaphoresKHR",262},
 };
 #endif
 #ifdef X64ARM_VULKAN_HANDLERS
@@ -41354,25 +41371,35 @@ std::optional<std::uint32_t> vulkan_dispatch(VulkanCall& c,unsigned index){
     case 111: { // vkCreateDevice
         return custom_vkCreateDevice(c);
     }
-    case 112: { // vkCreateEvent
+    case 112: { // vkCreateDisplayModeKHR
+        const auto function=reinterpret_cast<PFN_vkCreateDisplayModeKHR>(display_function(c,c.handle<VkPhysicalDevice>(0),"vkCreateDisplayModeKHR"));
+        if(!function)return failure(c,VK_ERROR_EXTENSION_NOT_PRESENT);
+        return custom_vkCreateDisplayModeKHR(c, function);
+    }
+    case 113: { // vkCreateDisplayPlaneSurfaceKHR
+        const auto function=reinterpret_cast<PFN_vkCreateDisplayPlaneSurfaceKHR>(display_function(c,c.handle<VkInstance>(0),"vkCreateDisplayPlaneSurfaceKHR"));
+        if(!function)return failure(c,VK_ERROR_EXTENSION_NOT_PRESENT);
+        return custom_vkCreateDisplayPlaneSurfaceKHR(c, function);
+    }
+    case 114: { // vkCreateEvent
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkEventCreateInfo*>(c.in_struct(1,314,1));
         auto* a3=static_cast<VkEvent*>(c.out_array(3,static_cast<std::size_t>(1),8,A_BYTES));
         const auto r=c.fn().vkCreateEvent(a0,a1,nullptr,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 113: { // vkCreateFence
+    case 115: { // vkCreateFence
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkFenceCreateInfo*>(c.in_struct(1,337,1));
         auto* a3=static_cast<VkFence*>(c.out_array(3,static_cast<std::size_t>(1),8,A_BYTES));
         const auto r=c.fn().vkCreateFence(a0,a1,nullptr,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 114: { // vkCreateFramebuffer
+    case 116: { // vkCreateFramebuffer
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkFramebufferCreateInfo*>(c.in_struct(1,349,1));
         auto* a3=static_cast<VkFramebuffer*>(c.out_array(3,static_cast<std::size_t>(1),8,A_BYTES));
         const auto r=c.fn().vkCreateFramebuffer(a0,a1,nullptr,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 115: { // vkCreateGraphicsPipelines
+    case 117: { // vkCreateGraphicsPipelines
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkPipelineCache>(1);
         const auto a2=static_cast<uint32_t>(c.u32(2));
@@ -41380,291 +41407,296 @@ std::optional<std::uint32_t> vulkan_dispatch(VulkanCall& c,unsigned index){
         auto* a5=static_cast<VkPipeline*>(c.out_array(5,static_cast<std::size_t>(a2),8,A_BYTES));
         const auto r=c.fn().vkCreateGraphicsPipelines(a0,a1,a2,a3,nullptr,a5);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 116: { // vkCreateImage
+    case 118: { // vkCreateImage
         return custom_vkCreateImage(c);
     }
-    case 117: { // vkCreateImageView
+    case 119: { // vkCreateImageView
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkImageViewCreateInfo*>(c.in_struct(1,415,1));
         auto* a3=static_cast<VkImageView*>(c.out_array(3,static_cast<std::size_t>(1),8,A_BYTES));
         const auto r=c.fn().vkCreateImageView(a0,a1,nullptr,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 118: { // vkCreateInstance
+    case 120: { // vkCreateInstance
         return custom_vkCreateInstance(c);
     }
-    case 119: { // vkCreatePipelineCache
+    case 121: { // vkCreatePipelineCache
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkPipelineCacheCreateInfo*>(c.in_struct(1,951,1));
         auto* a3=static_cast<VkPipelineCache*>(c.out_array(3,static_cast<std::size_t>(1),8,A_BYTES));
         const auto r=c.fn().vkCreatePipelineCache(a0,a1,nullptr,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 120: { // vkCreatePipelineLayout
+    case 122: { // vkCreatePipelineLayout
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkPipelineLayoutCreateInfo*>(c.in_struct(1,980,1));
         auto* a3=static_cast<VkPipelineLayout*>(c.out_array(3,static_cast<std::size_t>(1),8,A_BYTES));
         const auto r=c.fn().vkCreatePipelineLayout(a0,a1,nullptr,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 121: { // vkCreatePrivateDataSlot
+    case 123: { // vkCreatePrivateDataSlot
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkPrivateDataSlotCreateInfo*>(c.in_struct(1,1022,1));
         auto* a3=static_cast<VkPrivateDataSlot*>(c.out_array(3,static_cast<std::size_t>(1),8,A_BYTES));
         const auto r=c.fn().vkCreatePrivateDataSlot(a0,a1,nullptr,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 122: { // vkCreateQueryPool
+    case 124: { // vkCreateQueryPool
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkQueryPoolCreateInfo*>(c.in_struct(1,1031,1));
         auto* a3=static_cast<VkQueryPool*>(c.out_array(3,static_cast<std::size_t>(1),8,A_BYTES));
         const auto r=c.fn().vkCreateQueryPool(a0,a1,nullptr,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 123: { // vkCreateRenderPass
+    case 125: { // vkCreateRenderPass
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkRenderPassCreateInfo*>(c.in_struct(1,1062,1));
         auto* a3=static_cast<VkRenderPass*>(c.out_array(3,static_cast<std::size_t>(1),8,A_BYTES));
         const auto r=c.fn().vkCreateRenderPass(a0,a1,nullptr,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 124: { // vkCreateRenderPass2
+    case 126: { // vkCreateRenderPass2
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkRenderPassCreateInfo2*>(c.in_struct(1,1063,1));
         auto* a3=static_cast<VkRenderPass*>(c.out_array(3,static_cast<std::size_t>(1),8,A_BYTES));
         const auto r=c.fn().vkCreateRenderPass2(a0,a1,nullptr,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 125: { // vkCreateSampler
+    case 127: { // vkCreateSampler
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkSamplerCreateInfo*>(c.in_struct(1,1099,1));
         auto* a3=static_cast<VkSampler*>(c.out_array(3,static_cast<std::size_t>(1),8,A_BYTES));
         const auto r=c.fn().vkCreateSampler(a0,a1,nullptr,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 126: { // vkCreateSamplerYcbcrConversion
+    case 128: { // vkCreateSamplerYcbcrConversion
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkSamplerYcbcrConversionCreateInfo*>(c.in_struct(1,1104,1));
         auto* a3=static_cast<VkSamplerYcbcrConversion*>(c.out_array(3,static_cast<std::size_t>(1),8,A_BYTES));
         const auto r=c.fn().vkCreateSamplerYcbcrConversion(a0,a1,nullptr,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 127: { // vkCreateSemaphore
+    case 129: { // vkCreateSemaphore
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkSemaphoreCreateInfo*>(c.in_struct(1,1108,1));
         auto* a3=static_cast<VkSemaphore*>(c.out_array(3,static_cast<std::size_t>(1),8,A_BYTES));
         const auto r=c.fn().vkCreateSemaphore(a0,a1,nullptr,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 128: { // vkCreateShaderModule
+    case 130: { // vkCreateShaderModule
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkShaderModuleCreateInfo*>(c.in_struct(1,1123,1));
         auto* a3=static_cast<VkShaderModule*>(c.out_array(3,static_cast<std::size_t>(1),8,A_BYTES));
         const auto r=c.fn().vkCreateShaderModule(a0,a1,nullptr,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 129: { // vkCreateSwapchainKHR
+    case 131: { // vkCreateSharedSwapchainsKHR
+        const auto function=reinterpret_cast<PFN_vkCreateSharedSwapchainsKHR>(display_function(c,c.handle<VkDevice>(0),"vkCreateSharedSwapchainsKHR"));
+        if(!function)return failure(c,VK_ERROR_EXTENSION_NOT_PRESENT);
+        return custom_vkCreateSharedSwapchainsKHR(c, function);
+    }
+    case 132: { // vkCreateSwapchainKHR
         return custom_vkCreateSwapchainKHR(c);
     }
-    case 130: { // vkCreateWin32SurfaceKHR
+    case 133: { // vkCreateWin32SurfaceKHR
         return custom_vkCreateWin32SurfaceKHR(c);
     }
-    case 131: { // vkDestroyBuffer
+    case 134: { // vkDestroyBuffer
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkBuffer>(1);
         c.fn().vkDestroyBuffer(a0,a1,nullptr);c.finish();return c.done(0);
     }
-    case 132: { // vkDestroyBufferView
+    case 135: { // vkDestroyBufferView
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkBufferView>(1);
         c.fn().vkDestroyBufferView(a0,a1,nullptr);c.finish();return c.done(0);
     }
-    case 133: { // vkDestroyCommandPool
+    case 136: { // vkDestroyCommandPool
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkCommandPool>(1);
         c.fn().vkDestroyCommandPool(a0,a1,nullptr);c.finish();return c.done(0);
     }
-    case 134: { // vkDestroyDescriptorPool
+    case 137: { // vkDestroyDescriptorPool
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkDescriptorPool>(1);
         c.fn().vkDestroyDescriptorPool(a0,a1,nullptr);c.finish();return c.done(0);
     }
-    case 135: { // vkDestroyDescriptorSetLayout
+    case 138: { // vkDestroyDescriptorSetLayout
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkDescriptorSetLayout>(1);
         c.fn().vkDestroyDescriptorSetLayout(a0,a1,nullptr);c.finish();return c.done(0);
     }
-    case 136: { // vkDestroyDescriptorUpdateTemplate
+    case 139: { // vkDestroyDescriptorUpdateTemplate
         return custom_vkDestroyDescriptorUpdateTemplate(c);
     }
-    case 137: { // vkDestroyDevice
+    case 140: { // vkDestroyDevice
         return custom_vkDestroyDevice(c);
     }
-    case 138: { // vkDestroyEvent
+    case 141: { // vkDestroyEvent
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkEvent>(1);
         c.fn().vkDestroyEvent(a0,a1,nullptr);c.finish();return c.done(0);
     }
-    case 139: { // vkDestroyFence
+    case 142: { // vkDestroyFence
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkFence>(1);
         c.fn().vkDestroyFence(a0,a1,nullptr);c.finish();return c.done(0);
     }
-    case 140: { // vkDestroyFramebuffer
+    case 143: { // vkDestroyFramebuffer
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkFramebuffer>(1);
         c.fn().vkDestroyFramebuffer(a0,a1,nullptr);c.finish();return c.done(0);
     }
-    case 141: { // vkDestroyImage
+    case 144: { // vkDestroyImage
         return custom_vkDestroyImage(c);
     }
-    case 142: { // vkDestroyImageView
+    case 145: { // vkDestroyImageView
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkImageView>(1);
         c.fn().vkDestroyImageView(a0,a1,nullptr);c.finish();return c.done(0);
     }
-    case 143: { // vkDestroyInstance
+    case 146: { // vkDestroyInstance
         return custom_vkDestroyInstance(c);
     }
-    case 144: { // vkDestroyPipeline
+    case 147: { // vkDestroyPipeline
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkPipeline>(1);
         c.fn().vkDestroyPipeline(a0,a1,nullptr);c.finish();return c.done(0);
     }
-    case 145: { // vkDestroyPipelineCache
+    case 148: { // vkDestroyPipelineCache
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkPipelineCache>(1);
         c.fn().vkDestroyPipelineCache(a0,a1,nullptr);c.finish();return c.done(0);
     }
-    case 146: { // vkDestroyPipelineLayout
+    case 149: { // vkDestroyPipelineLayout
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkPipelineLayout>(1);
         c.fn().vkDestroyPipelineLayout(a0,a1,nullptr);c.finish();return c.done(0);
     }
-    case 147: { // vkDestroyPrivateDataSlot
+    case 150: { // vkDestroyPrivateDataSlot
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkPrivateDataSlot>(1);
         c.fn().vkDestroyPrivateDataSlot(a0,a1,nullptr);c.finish();return c.done(0);
     }
-    case 148: { // vkDestroyQueryPool
+    case 151: { // vkDestroyQueryPool
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkQueryPool>(1);
         c.fn().vkDestroyQueryPool(a0,a1,nullptr);c.finish();return c.done(0);
     }
-    case 149: { // vkDestroyRenderPass
+    case 152: { // vkDestroyRenderPass
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkRenderPass>(1);
         c.fn().vkDestroyRenderPass(a0,a1,nullptr);c.finish();return c.done(0);
     }
-    case 150: { // vkDestroySampler
+    case 153: { // vkDestroySampler
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkSampler>(1);
         c.fn().vkDestroySampler(a0,a1,nullptr);c.finish();return c.done(0);
     }
-    case 151: { // vkDestroySamplerYcbcrConversion
+    case 154: { // vkDestroySamplerYcbcrConversion
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkSamplerYcbcrConversion>(1);
         c.fn().vkDestroySamplerYcbcrConversion(a0,a1,nullptr);c.finish();return c.done(0);
     }
-    case 152: { // vkDestroySemaphore
+    case 155: { // vkDestroySemaphore
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkSemaphore>(1);
         c.fn().vkDestroySemaphore(a0,a1,nullptr);c.finish();return c.done(0);
     }
-    case 153: { // vkDestroyShaderModule
+    case 156: { // vkDestroyShaderModule
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkShaderModule>(1);
         c.fn().vkDestroyShaderModule(a0,a1,nullptr);c.finish();return c.done(0);
     }
-    case 154: { // vkDestroySurfaceKHR
+    case 157: { // vkDestroySurfaceKHR
         return custom_vkDestroySurfaceKHR(c);
     }
-    case 155: { // vkDestroySwapchainKHR
+    case 158: { // vkDestroySwapchainKHR
         return custom_vkDestroySwapchainKHR(c);
     }
-    case 156: { // vkDeviceWaitIdle
+    case 159: { // vkDeviceWaitIdle
         const auto a0=c.handle<VkDevice>(0);
         const auto r=c.fn().vkDeviceWaitIdle(a0);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 157: { // vkEndCommandBuffer
+    case 160: { // vkEndCommandBuffer
         const auto a0=c.handle<VkCommandBuffer>(0);
         const auto r=c.fn().vkEndCommandBuffer(a0);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 158: { // vkEnumerateDeviceExtensionProperties
+    case 161: { // vkEnumerateDeviceExtensionProperties
         return custom_vkEnumerateDeviceExtensionProperties(c);
     }
-    case 159: { // vkEnumerateDeviceLayerProperties
+    case 162: { // vkEnumerateDeviceLayerProperties
         return custom_vkEnumerateDeviceLayerProperties(c);
     }
-    case 160: { // vkEnumerateInstanceExtensionProperties
+    case 163: { // vkEnumerateInstanceExtensionProperties
         return custom_vkEnumerateInstanceExtensionProperties(c);
     }
-    case 161: { // vkEnumerateInstanceLayerProperties
+    case 164: { // vkEnumerateInstanceLayerProperties
         return custom_vkEnumerateInstanceLayerProperties(c);
     }
-    case 162: { // vkEnumerateInstanceVersion
+    case 165: { // vkEnumerateInstanceVersion
         auto* a0=static_cast<uint32_t*>(c.out_array(0,static_cast<std::size_t>(1),4,A_BYTES));
         const auto r=c.fn().vkEnumerateInstanceVersion(a0);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 163: { // vkEnumeratePhysicalDeviceGroups
+    case 166: { // vkEnumeratePhysicalDeviceGroups
         const auto a0=c.handle<VkInstance>(0);
         auto* a1=static_cast<uint32_t*>(c.out_array(1,1,4,A_BYTES));
         auto* a2=static_cast<VkPhysicalDeviceGroupProperties*>(c.out_struct(2,663,c.deref(1,4,A_BYTES)));
         const auto r=c.fn().vkEnumeratePhysicalDeviceGroups(a0,a1,a2);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 164: { // vkEnumeratePhysicalDevices
+    case 167: { // vkEnumeratePhysicalDevices
         const auto a0=c.handle<VkInstance>(0);
         auto* a1=static_cast<uint32_t*>(c.out_array(1,1,4,A_BYTES));
         auto* a2=static_cast<VkPhysicalDevice*>(c.out_array(2,static_cast<std::size_t>(c.deref(1,4,A_BYTES)),8,A_DISPATCH));
         const auto r=c.fn().vkEnumeratePhysicalDevices(a0,a1,a2);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 165: { // vkFlushMappedMemoryRanges
+    case 168: { // vkFlushMappedMemoryRanges
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=static_cast<uint32_t>(c.u32(1));
         auto* a2=static_cast<const VkMappedMemoryRange*>(c.in_struct(2,453,a1));
         const auto r=c.fn().vkFlushMappedMemoryRanges(a0,a1,a2);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 166: { // vkFreeCommandBuffers
+    case 169: { // vkFreeCommandBuffers
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkCommandPool>(1);
         const auto a2=static_cast<uint32_t>(c.u32(2));
         auto* a3=static_cast<const VkCommandBuffer*>(c.in_array(3,static_cast<std::size_t>(a2),8,A_DISPATCH));
         c.fn().vkFreeCommandBuffers(a0,a1,a2,a3);c.finish();return c.done(0);
     }
-    case 167: { // vkFreeDescriptorSets
+    case 170: { // vkFreeDescriptorSets
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkDescriptorPool>(1);
         const auto a2=static_cast<uint32_t>(c.u32(2));
         auto* a3=static_cast<const VkDescriptorSet*>(c.in_array(3,static_cast<std::size_t>(a2),8,A_BYTES));
         const auto r=c.fn().vkFreeDescriptorSets(a0,a1,a2,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 168: { // vkFreeMemory
+    case 171: { // vkFreeMemory
         return custom_vkFreeMemory(c);
     }
-    case 169: { // vkGetBufferDeviceAddress
+    case 172: { // vkGetBufferDeviceAddress
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkBufferDeviceAddressInfo*>(c.in_struct(1,79,1));
         const auto r=c.fn().vkGetBufferDeviceAddress(a0,a1);c.finish();return c.done(static_cast<std::uint64_t>(r),true);
     }
-    case 170: { // vkGetBufferMemoryRequirements
+    case 173: { // vkGetBufferMemoryRequirements
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkBuffer>(1);
         auto* a2=static_cast<VkMemoryRequirements*>(c.out_struct(2,474,1));
         c.fn().vkGetBufferMemoryRequirements(a0,a1,a2);c.finish();return c.done(0);
     }
-    case 171: { // vkGetBufferMemoryRequirements2
+    case 174: { // vkGetBufferMemoryRequirements2
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkBufferMemoryRequirementsInfo2*>(c.in_struct(1,84,1));
         auto* a2=static_cast<VkMemoryRequirements2*>(c.out_struct(2,475,1));
         c.fn().vkGetBufferMemoryRequirements2(a0,a1,a2);c.finish();return c.done(0);
     }
-    case 172: { // vkGetBufferOpaqueCaptureAddress
+    case 175: { // vkGetBufferOpaqueCaptureAddress
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkBufferDeviceAddressInfo*>(c.in_struct(1,79,1));
         const auto r=c.fn().vkGetBufferOpaqueCaptureAddress(a0,a1);c.finish();return c.done(static_cast<std::uint64_t>(r),true);
     }
-    case 173: { // vkGetDescriptorSetLayoutSupport
+    case 176: { // vkGetDescriptorSetLayoutSupport
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkDescriptorSetLayoutCreateInfo*>(c.in_struct(1,233,1));
         auto* a2=static_cast<VkDescriptorSetLayoutSupport*>(c.out_struct(2,235,1));
         c.fn().vkGetDescriptorSetLayoutSupport(a0,a1,a2);c.finish();return c.done(0);
     }
-    case 174: { // vkGetDeviceBufferMemoryRequirements
+    case 177: { // vkGetDeviceBufferMemoryRequirements
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkDeviceBufferMemoryRequirements*>(c.in_struct(1,242,1));
         auto* a2=static_cast<VkMemoryRequirements2*>(c.out_struct(2,475,1));
         c.fn().vkGetDeviceBufferMemoryRequirements(a0,a1,a2);c.finish();return c.done(0);
     }
-    case 175: { // vkGetDeviceGroupPeerMemoryFeatures
+    case 178: { // vkGetDeviceGroupPeerMemoryFeatures
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=static_cast<uint32_t>(c.u32(1));
         const auto a2=static_cast<uint32_t>(c.u32(2));
@@ -41672,160 +41704,200 @@ std::optional<std::uint32_t> vulkan_dispatch(VulkanCall& c,unsigned index){
         auto* a4=static_cast<VkPeerMemoryFeatureFlags*>(c.out_array(4,static_cast<std::size_t>(1),4,A_BYTES));
         c.fn().vkGetDeviceGroupPeerMemoryFeatures(a0,a1,a2,a3,a4);c.finish();return c.done(0);
     }
-    case 176: { // vkGetDeviceGroupPresentCapabilitiesKHR
+    case 179: { // vkGetDeviceGroupPresentCapabilitiesKHR
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<VkDeviceGroupPresentCapabilitiesKHR*>(c.out_struct(1,258,1));
         const auto r=c.fn().vkGetDeviceGroupPresentCapabilitiesKHR(a0,a1);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 177: { // vkGetDeviceGroupSurfacePresentModesKHR
+    case 180: { // vkGetDeviceGroupSurfacePresentModesKHR
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkSurfaceKHR>(1);
         auto* a2=static_cast<VkDeviceGroupPresentModeFlagsKHR*>(c.out_array(2,static_cast<std::size_t>(1),4,A_BYTES));
         const auto r=c.fn().vkGetDeviceGroupSurfacePresentModesKHR(a0,a1,a2);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 178: { // vkGetDeviceImageMemoryRequirements
+    case 181: { // vkGetDeviceImageMemoryRequirements
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkDeviceImageMemoryRequirements*>(c.in_struct(1,263,1));
         auto* a2=static_cast<VkMemoryRequirements2*>(c.out_struct(2,475,1));
         c.fn().vkGetDeviceImageMemoryRequirements(a0,a1,a2);c.finish();return c.done(0);
     }
-    case 179: { // vkGetDeviceImageSparseMemoryRequirements
+    case 182: { // vkGetDeviceImageSparseMemoryRequirements
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkDeviceImageMemoryRequirements*>(c.in_struct(1,263,1));
         auto* a2=static_cast<uint32_t*>(c.out_array(2,1,4,A_BYTES));
         auto* a3=static_cast<VkSparseImageMemoryRequirements2*>(c.out_struct(3,1137,c.deref(2,4,A_BYTES)));
         c.fn().vkGetDeviceImageSparseMemoryRequirements(a0,a1,a2,a3);c.finish();return c.done(0);
     }
-    case 180: { // vkGetDeviceImageSubresourceLayout
+    case 183: { // vkGetDeviceImageSubresourceLayout
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkDeviceImageSubresourceInfo*>(c.in_struct(1,264,1));
         auto* a2=static_cast<VkSubresourceLayout2*>(c.out_struct(2,1160,1));
         c.fn().vkGetDeviceImageSubresourceLayout(a0,a1,a2);c.finish();return c.done(0);
     }
-    case 181: { // vkGetDeviceMemoryCommitment
+    case 184: { // vkGetDeviceMemoryCommitment
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkDeviceMemory>(1);
         auto* a2=static_cast<VkDeviceSize*>(c.out_array(2,static_cast<std::size_t>(1),8,A_BYTES));
         c.fn().vkGetDeviceMemoryCommitment(a0,a1,a2);c.finish();return c.done(0);
     }
-    case 182: { // vkGetDeviceMemoryOpaqueCaptureAddress
+    case 185: { // vkGetDeviceMemoryOpaqueCaptureAddress
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkDeviceMemoryOpaqueCaptureAddressInfo*>(c.in_struct(1,267,1));
         const auto r=c.fn().vkGetDeviceMemoryOpaqueCaptureAddress(a0,a1);c.finish();return c.done(static_cast<std::uint64_t>(r),true);
     }
-    case 183: { // vkGetDeviceProcAddr
+    case 186: { // vkGetDeviceProcAddr
         return custom_vkGetDeviceProcAddr(c);
     }
-    case 184: { // vkGetDeviceQueue
+    case 187: { // vkGetDeviceQueue
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=static_cast<uint32_t>(c.u32(1));
         const auto a2=static_cast<uint32_t>(c.u32(2));
         auto* a3=static_cast<VkQueue*>(c.out_array(3,static_cast<std::size_t>(1),8,A_DISPATCH));
         c.fn().vkGetDeviceQueue(a0,a1,a2,a3);c.finish();return c.done(0);
     }
-    case 185: { // vkGetDeviceQueue2
+    case 188: { // vkGetDeviceQueue2
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkDeviceQueueInfo2*>(c.in_struct(1,276,1));
         auto* a2=static_cast<VkQueue*>(c.out_array(2,static_cast<std::size_t>(1),8,A_DISPATCH));
         c.fn().vkGetDeviceQueue2(a0,a1,a2);c.finish();return c.done(0);
     }
-    case 186: { // vkGetEventStatus
+    case 189: { // vkGetDisplayModePropertiesKHR
+        const auto function=reinterpret_cast<PFN_vkGetDisplayModePropertiesKHR>(display_function(c,c.handle<VkPhysicalDevice>(0),"vkGetDisplayModePropertiesKHR"));
+        if(!function)return failure(c,VK_ERROR_EXTENSION_NOT_PRESENT);
+        const auto a0=c.handle<VkPhysicalDevice>(0);
+        const auto a1=c.handle<VkDisplayKHR>(1);
+        auto* a2=static_cast<uint32_t*>(c.out_array(2,1,4,A_BYTES));
+        auto* a3=static_cast<VkDisplayModePropertiesKHR*>(c.out_struct(3,289,c.deref(2,4,A_BYTES)));
+        const auto r=function(a0,a1,a2,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
+    }
+    case 190: { // vkGetDisplayPlaneCapabilitiesKHR
+        const auto function=reinterpret_cast<PFN_vkGetDisplayPlaneCapabilitiesKHR>(display_function(c,c.handle<VkPhysicalDevice>(0),"vkGetDisplayPlaneCapabilitiesKHR"));
+        if(!function)return failure(c,VK_ERROR_EXTENSION_NOT_PRESENT);
+        const auto a0=c.handle<VkPhysicalDevice>(0);
+        const auto a1=c.handle<VkDisplayModeKHR>(1);
+        const auto a2=static_cast<uint32_t>(c.u32(2));
+        auto* a3=static_cast<VkDisplayPlaneCapabilitiesKHR*>(c.out_struct(3,293,1));
+        const auto r=function(a0,a1,a2,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
+    }
+    case 191: { // vkGetDisplayPlaneSupportedDisplaysKHR
+        const auto function=reinterpret_cast<PFN_vkGetDisplayPlaneSupportedDisplaysKHR>(display_function(c,c.handle<VkPhysicalDevice>(0),"vkGetDisplayPlaneSupportedDisplaysKHR"));
+        if(!function)return failure(c,VK_ERROR_EXTENSION_NOT_PRESENT);
+        const auto a0=c.handle<VkPhysicalDevice>(0);
+        const auto a1=static_cast<uint32_t>(c.u32(1));
+        auto* a2=static_cast<uint32_t*>(c.out_array(2,1,4,A_BYTES));
+        auto* a3=static_cast<VkDisplayKHR*>(c.out_array(3,static_cast<std::size_t>(c.deref(2,4,A_BYTES)),8,A_BYTES));
+        const auto r=function(a0,a1,a2,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
+    }
+    case 192: { // vkGetEventStatus
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkEvent>(1);
         const auto r=c.fn().vkGetEventStatus(a0,a1);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 187: { // vkGetFenceStatus
+    case 193: { // vkGetFenceStatus
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkFence>(1);
         const auto r=c.fn().vkGetFenceStatus(a0,a1);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 188: { // vkGetImageMemoryRequirements
+    case 194: { // vkGetImageMemoryRequirements
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkImage>(1);
         auto* a2=static_cast<VkMemoryRequirements*>(c.out_struct(2,474,1));
         c.fn().vkGetImageMemoryRequirements(a0,a1,a2);c.finish();return c.done(0);
     }
-    case 189: { // vkGetImageMemoryRequirements2
+    case 195: { // vkGetImageMemoryRequirements2
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkImageMemoryRequirementsInfo2*>(c.in_struct(1,398,1));
         auto* a2=static_cast<VkMemoryRequirements2*>(c.out_struct(2,475,1));
         c.fn().vkGetImageMemoryRequirements2(a0,a1,a2);c.finish();return c.done(0);
     }
-    case 190: { // vkGetImageSparseMemoryRequirements
+    case 196: { // vkGetImageSparseMemoryRequirements
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkImage>(1);
         auto* a2=static_cast<uint32_t*>(c.out_array(2,1,4,A_BYTES));
         auto* a3=static_cast<VkSparseImageMemoryRequirements*>(c.out_struct(3,1136,c.deref(2,4,A_BYTES)));
         c.fn().vkGetImageSparseMemoryRequirements(a0,a1,a2,a3);c.finish();return c.done(0);
     }
-    case 191: { // vkGetImageSparseMemoryRequirements2
+    case 197: { // vkGetImageSparseMemoryRequirements2
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkImageSparseMemoryRequirementsInfo2*>(c.in_struct(1,402,1));
         auto* a2=static_cast<uint32_t*>(c.out_array(2,1,4,A_BYTES));
         auto* a3=static_cast<VkSparseImageMemoryRequirements2*>(c.out_struct(3,1137,c.deref(2,4,A_BYTES)));
         c.fn().vkGetImageSparseMemoryRequirements2(a0,a1,a2,a3);c.finish();return c.done(0);
     }
-    case 192: { // vkGetImageSubresourceLayout
+    case 198: { // vkGetImageSubresourceLayout
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkImage>(1);
         auto* a2=static_cast<const VkImageSubresource*>(c.in_struct(2,405,1));
         auto* a3=static_cast<VkSubresourceLayout*>(c.out_struct(3,1159,1));
         c.fn().vkGetImageSubresourceLayout(a0,a1,a2,a3);c.finish();return c.done(0);
     }
-    case 193: { // vkGetImageSubresourceLayout2
+    case 199: { // vkGetImageSubresourceLayout2
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkImage>(1);
         auto* a2=static_cast<const VkImageSubresource2*>(c.in_struct(2,406,1));
         auto* a3=static_cast<VkSubresourceLayout2*>(c.out_struct(3,1160,1));
         c.fn().vkGetImageSubresourceLayout2(a0,a1,a2,a3);c.finish();return c.done(0);
     }
-    case 194: { // vkGetInstanceProcAddr
+    case 200: { // vkGetInstanceProcAddr
         return custom_vkGetInstanceProcAddr(c);
     }
-    case 195: { // vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR
+    case 201: { // vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR
         return custom_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(c);
     }
-    case 196: { // vkGetPhysicalDeviceExternalBufferProperties
+    case 202: { // vkGetPhysicalDeviceDisplayPlanePropertiesKHR
+        const auto function=reinterpret_cast<PFN_vkGetPhysicalDeviceDisplayPlanePropertiesKHR>(display_function(c,c.handle<VkPhysicalDevice>(0),"vkGetPhysicalDeviceDisplayPlanePropertiesKHR"));
+        if(!function)return failure(c,VK_ERROR_EXTENSION_NOT_PRESENT);
+        const auto a0=c.handle<VkPhysicalDevice>(0);
+        auto* a1=static_cast<uint32_t*>(c.out_array(1,1,4,A_BYTES));
+        auto* a2=static_cast<VkDisplayPlanePropertiesKHR*>(c.out_struct(2,296,c.deref(1,4,A_BYTES)));
+        const auto r=function(a0,a1,a2);c.finish();return c.done(static_cast<std::uint32_t>(r));
+    }
+    case 203: { // vkGetPhysicalDeviceDisplayPropertiesKHR
+        const auto function=reinterpret_cast<PFN_vkGetPhysicalDeviceDisplayPropertiesKHR>(display_function(c,c.handle<VkPhysicalDevice>(0),"vkGetPhysicalDeviceDisplayPropertiesKHR"));
+        if(!function)return failure(c,VK_ERROR_EXTENSION_NOT_PRESENT);
+        return custom_vkGetPhysicalDeviceDisplayPropertiesKHR(c, function);
+    }
+    case 204: { // vkGetPhysicalDeviceExternalBufferProperties
         const auto a0=c.handle<VkPhysicalDevice>(0);
         auto* a1=static_cast<const VkPhysicalDeviceExternalBufferInfo*>(c.in_struct(1,625,1));
         auto* a2=static_cast<VkExternalBufferProperties*>(c.out_struct(2,322,1));
         c.fn().vkGetPhysicalDeviceExternalBufferProperties(a0,a1,a2);c.finish();return c.done(0);
     }
-    case 197: { // vkGetPhysicalDeviceExternalFenceProperties
+    case 205: { // vkGetPhysicalDeviceExternalFenceProperties
         const auto a0=c.handle<VkPhysicalDevice>(0);
         auto* a1=static_cast<const VkPhysicalDeviceExternalFenceInfo*>(c.in_struct(1,627,1));
         auto* a2=static_cast<VkExternalFenceProperties*>(c.out_struct(2,326,1));
         c.fn().vkGetPhysicalDeviceExternalFenceProperties(a0,a1,a2);c.finish();return c.done(0);
     }
-    case 198: { // vkGetPhysicalDeviceExternalSemaphoreProperties
+    case 206: { // vkGetPhysicalDeviceExternalSemaphoreProperties
         const auto a0=c.handle<VkPhysicalDevice>(0);
         auto* a1=static_cast<const VkPhysicalDeviceExternalSemaphoreInfo*>(c.in_struct(1,631,1));
         auto* a2=static_cast<VkExternalSemaphoreProperties*>(c.out_struct(2,335,1));
         c.fn().vkGetPhysicalDeviceExternalSemaphoreProperties(a0,a1,a2);c.finish();return c.done(0);
     }
-    case 199: { // vkGetPhysicalDeviceFeatures
+    case 207: { // vkGetPhysicalDeviceFeatures
         const auto a0=c.handle<VkPhysicalDevice>(0);
         auto* a1=static_cast<VkPhysicalDeviceFeatures*>(c.out_struct(1,636,1));
         c.fn().vkGetPhysicalDeviceFeatures(a0,a1);c.finish();return c.done(0);
     }
-    case 200: { // vkGetPhysicalDeviceFeatures2
+    case 208: { // vkGetPhysicalDeviceFeatures2
         const auto a0=c.handle<VkPhysicalDevice>(0);
         auto* a1=static_cast<VkPhysicalDeviceFeatures2*>(c.out_struct(1,637,1));
         c.fn().vkGetPhysicalDeviceFeatures2(a0,a1);c.finish();return c.done(0);
     }
-    case 201: { // vkGetPhysicalDeviceFormatProperties
+    case 209: { // vkGetPhysicalDeviceFormatProperties
         const auto a0=c.handle<VkPhysicalDevice>(0);
         const auto a1=static_cast<VkFormat>(c.u32(1));
         auto* a2=static_cast<VkFormatProperties*>(c.out_struct(2,340,1));
         c.fn().vkGetPhysicalDeviceFormatProperties(a0,a1,a2);c.finish();return c.done(0);
     }
-    case 202: { // vkGetPhysicalDeviceFormatProperties2
+    case 210: { // vkGetPhysicalDeviceFormatProperties2
         const auto a0=c.handle<VkPhysicalDevice>(0);
         const auto a1=static_cast<VkFormat>(c.u32(1));
         auto* a2=static_cast<VkFormatProperties2*>(c.out_struct(2,341,1));
         c.fn().vkGetPhysicalDeviceFormatProperties2(a0,a1,a2);c.finish();return c.done(0);
     }
-    case 203: { // vkGetPhysicalDeviceImageFormatProperties
+    case 211: { // vkGetPhysicalDeviceImageFormatProperties
         const auto a0=c.handle<VkPhysicalDevice>(0);
         const auto a1=static_cast<VkFormat>(c.u32(1));
         const auto a2=static_cast<VkImageType>(c.u32(2));
@@ -41835,48 +41907,48 @@ std::optional<std::uint32_t> vulkan_dispatch(VulkanCall& c,unsigned index){
         auto* a6=static_cast<VkImageFormatProperties*>(c.out_struct(6,394,1));
         const auto r=c.fn().vkGetPhysicalDeviceImageFormatProperties(a0,a1,a2,a3,a4,a5,a6);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 204: { // vkGetPhysicalDeviceImageFormatProperties2
+    case 212: { // vkGetPhysicalDeviceImageFormatProperties2
         const auto a0=c.handle<VkPhysicalDevice>(0);
         auto* a1=static_cast<const VkPhysicalDeviceImageFormatInfo2*>(c.in_struct(1,675,1));
         auto* a2=static_cast<VkImageFormatProperties2*>(c.out_struct(2,395,1));
         const auto r=c.fn().vkGetPhysicalDeviceImageFormatProperties2(a0,a1,a2);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 205: { // vkGetPhysicalDeviceMemoryProperties
+    case 213: { // vkGetPhysicalDeviceMemoryProperties
         const auto a0=c.handle<VkPhysicalDevice>(0);
         auto* a1=static_cast<VkPhysicalDeviceMemoryProperties*>(c.out_struct(1,724,1));
         c.fn().vkGetPhysicalDeviceMemoryProperties(a0,a1);c.finish();return c.done(0);
     }
-    case 206: { // vkGetPhysicalDeviceMemoryProperties2
+    case 214: { // vkGetPhysicalDeviceMemoryProperties2
         const auto a0=c.handle<VkPhysicalDevice>(0);
         auto* a1=static_cast<VkPhysicalDeviceMemoryProperties2*>(c.out_struct(1,725,1));
         c.fn().vkGetPhysicalDeviceMemoryProperties2(a0,a1);c.finish();return c.done(0);
     }
-    case 207: { // vkGetPhysicalDevicePresentRectanglesKHR
+    case 215: { // vkGetPhysicalDevicePresentRectanglesKHR
         return custom_vkGetPhysicalDevicePresentRectanglesKHR(c);
     }
-    case 208: { // vkGetPhysicalDeviceProperties
+    case 216: { // vkGetPhysicalDeviceProperties
         const auto a0=c.handle<VkPhysicalDevice>(0);
         auto* a1=static_cast<VkPhysicalDeviceProperties*>(c.out_struct(1,782,1));
         c.fn().vkGetPhysicalDeviceProperties(a0,a1);c.finish();return c.done(0);
     }
-    case 209: { // vkGetPhysicalDeviceProperties2
+    case 217: { // vkGetPhysicalDeviceProperties2
         const auto a0=c.handle<VkPhysicalDevice>(0);
         auto* a1=static_cast<VkPhysicalDeviceProperties2*>(c.out_struct(1,783,1));
         c.fn().vkGetPhysicalDeviceProperties2(a0,a1);c.finish();return c.done(0);
     }
-    case 210: { // vkGetPhysicalDeviceQueueFamilyProperties
+    case 218: { // vkGetPhysicalDeviceQueueFamilyProperties
         const auto a0=c.handle<VkPhysicalDevice>(0);
         auto* a1=static_cast<uint32_t*>(c.out_array(1,1,4,A_BYTES));
         auto* a2=static_cast<VkQueueFamilyProperties*>(c.out_struct(2,1045,c.deref(1,4,A_BYTES)));
         c.fn().vkGetPhysicalDeviceQueueFamilyProperties(a0,a1,a2);c.finish();return c.done(0);
     }
-    case 211: { // vkGetPhysicalDeviceQueueFamilyProperties2
+    case 219: { // vkGetPhysicalDeviceQueueFamilyProperties2
         const auto a0=c.handle<VkPhysicalDevice>(0);
         auto* a1=static_cast<uint32_t*>(c.out_array(1,1,4,A_BYTES));
         auto* a2=static_cast<VkQueueFamilyProperties2*>(c.out_struct(2,1046,c.deref(1,4,A_BYTES)));
         c.fn().vkGetPhysicalDeviceQueueFamilyProperties2(a0,a1,a2);c.finish();return c.done(0);
     }
-    case 212: { // vkGetPhysicalDeviceSparseImageFormatProperties
+    case 220: { // vkGetPhysicalDeviceSparseImageFormatProperties
         const auto a0=c.handle<VkPhysicalDevice>(0);
         const auto a1=static_cast<VkFormat>(c.u32(1));
         const auto a2=static_cast<VkImageType>(c.u32(2));
@@ -41887,70 +41959,70 @@ std::optional<std::uint32_t> vulkan_dispatch(VulkanCall& c,unsigned index){
         auto* a7=static_cast<VkSparseImageFormatProperties*>(c.out_struct(7,1132,c.deref(6,4,A_BYTES)));
         c.fn().vkGetPhysicalDeviceSparseImageFormatProperties(a0,a1,a2,a3,a4,a5,a6,a7);c.finish();return c.done(0);
     }
-    case 213: { // vkGetPhysicalDeviceSparseImageFormatProperties2
+    case 221: { // vkGetPhysicalDeviceSparseImageFormatProperties2
         const auto a0=c.handle<VkPhysicalDevice>(0);
         auto* a1=static_cast<const VkPhysicalDeviceSparseImageFormatInfo2*>(c.in_struct(1,883,1));
         auto* a2=static_cast<uint32_t*>(c.out_array(2,1,4,A_BYTES));
         auto* a3=static_cast<VkSparseImageFormatProperties2*>(c.out_struct(3,1133,c.deref(2,4,A_BYTES)));
         c.fn().vkGetPhysicalDeviceSparseImageFormatProperties2(a0,a1,a2,a3);c.finish();return c.done(0);
     }
-    case 214: { // vkGetPhysicalDeviceSurfaceCapabilities2KHR
+    case 222: { // vkGetPhysicalDeviceSurfaceCapabilities2KHR
         const auto a0=c.handle<VkPhysicalDevice>(0);
         auto* a1=static_cast<const VkPhysicalDeviceSurfaceInfo2KHR*>(c.in_struct(1,891,1));
         auto* a2=static_cast<VkSurfaceCapabilities2KHR*>(c.out_struct(2,1163,1));
         const auto r=c.fn().vkGetPhysicalDeviceSurfaceCapabilities2KHR(a0,a1,a2);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 215: { // vkGetPhysicalDeviceSurfaceCapabilitiesKHR
+    case 223: { // vkGetPhysicalDeviceSurfaceCapabilitiesKHR
         const auto a0=c.handle<VkPhysicalDevice>(0);
         const auto a1=c.handle<VkSurfaceKHR>(1);
         auto* a2=static_cast<VkSurfaceCapabilitiesKHR*>(c.out_struct(2,1164,1));
         const auto r=c.fn().vkGetPhysicalDeviceSurfaceCapabilitiesKHR(a0,a1,a2);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 216: { // vkGetPhysicalDeviceSurfaceFormats2KHR
+    case 224: { // vkGetPhysicalDeviceSurfaceFormats2KHR
         const auto a0=c.handle<VkPhysicalDevice>(0);
         auto* a1=static_cast<const VkPhysicalDeviceSurfaceInfo2KHR*>(c.in_struct(1,891,1));
         auto* a2=static_cast<uint32_t*>(c.out_array(2,1,4,A_BYTES));
         auto* a3=static_cast<VkSurfaceFormat2KHR*>(c.out_struct(3,1168,c.deref(2,4,A_BYTES)));
         const auto r=c.fn().vkGetPhysicalDeviceSurfaceFormats2KHR(a0,a1,a2,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 217: { // vkGetPhysicalDeviceSurfaceFormatsKHR
+    case 225: { // vkGetPhysicalDeviceSurfaceFormatsKHR
         const auto a0=c.handle<VkPhysicalDevice>(0);
         const auto a1=c.handle<VkSurfaceKHR>(1);
         auto* a2=static_cast<uint32_t*>(c.out_array(2,1,4,A_BYTES));
         auto* a3=static_cast<VkSurfaceFormatKHR*>(c.out_struct(3,1169,c.deref(2,4,A_BYTES)));
         const auto r=c.fn().vkGetPhysicalDeviceSurfaceFormatsKHR(a0,a1,a2,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 218: { // vkGetPhysicalDeviceSurfacePresentModesKHR
+    case 226: { // vkGetPhysicalDeviceSurfacePresentModesKHR
         const auto a0=c.handle<VkPhysicalDevice>(0);
         const auto a1=c.handle<VkSurfaceKHR>(1);
         auto* a2=static_cast<uint32_t*>(c.out_array(2,1,4,A_BYTES));
         auto* a3=static_cast<VkPresentModeKHR*>(c.out_array(3,static_cast<std::size_t>(c.deref(2,4,A_BYTES)),4,A_BYTES));
         const auto r=c.fn().vkGetPhysicalDeviceSurfacePresentModesKHR(a0,a1,a2,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 219: { // vkGetPhysicalDeviceSurfaceSupportKHR
+    case 227: { // vkGetPhysicalDeviceSurfaceSupportKHR
         const auto a0=c.handle<VkPhysicalDevice>(0);
         const auto a1=static_cast<uint32_t>(c.u32(1));
         const auto a2=c.handle<VkSurfaceKHR>(2);
         auto* a3=static_cast<VkBool32*>(c.out_array(3,static_cast<std::size_t>(1),4,A_BYTES));
         const auto r=c.fn().vkGetPhysicalDeviceSurfaceSupportKHR(a0,a1,a2,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 220: { // vkGetPhysicalDeviceToolProperties
+    case 228: { // vkGetPhysicalDeviceToolProperties
         const auto a0=c.handle<VkPhysicalDevice>(0);
         auto* a1=static_cast<uint32_t*>(c.out_array(1,1,4,A_BYTES));
         auto* a2=static_cast<VkPhysicalDeviceToolProperties*>(c.out_struct(2,908,c.deref(1,4,A_BYTES)));
         const auto r=c.fn().vkGetPhysicalDeviceToolProperties(a0,a1,a2);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 221: { // vkGetPhysicalDeviceWin32PresentationSupportKHR
+    case 229: { // vkGetPhysicalDeviceWin32PresentationSupportKHR
         return custom_vkGetPhysicalDeviceWin32PresentationSupportKHR(c);
     }
-    case 222: { // vkGetPipelineCacheData
+    case 230: { // vkGetPipelineCacheData
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkPipelineCache>(1);
         auto* a2=static_cast<size_t*>(c.out_array(2,1,8,A_SIZE));
         auto* a3=static_cast<void*>(c.out_array(3,static_cast<std::size_t>(c.deref(2,8,A_SIZE)),1,A_BYTES));
         const auto r=c.fn().vkGetPipelineCacheData(a0,a1,a2,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 223: { // vkGetPrivateData
+    case 231: { // vkGetPrivateData
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=static_cast<VkObjectType>(c.u32(1));
         const auto a2=static_cast<uint64_t>(c.u64(2));
@@ -41958,7 +42030,7 @@ std::optional<std::uint32_t> vulkan_dispatch(VulkanCall& c,unsigned index){
         auto* a4=static_cast<uint64_t*>(c.out_array(4,static_cast<std::size_t>(1),8,A_BYTES));
         c.fn().vkGetPrivateData(a0,a1,a2,a3,a4);c.finish();return c.done(0);
     }
-    case 224: { // vkGetQueryPoolResults
+    case 232: { // vkGetQueryPoolResults
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkQueryPool>(1);
         const auto a2=static_cast<uint32_t>(c.u32(2));
@@ -41969,119 +42041,119 @@ std::optional<std::uint32_t> vulkan_dispatch(VulkanCall& c,unsigned index){
         const auto a7=static_cast<VkQueryResultFlags>(c.u32(7));
         const auto r=c.fn().vkGetQueryPoolResults(a0,a1,a2,a3,a4,a5,a6,a7);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 225: { // vkGetRenderAreaGranularity
+    case 233: { // vkGetRenderAreaGranularity
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkRenderPass>(1);
         auto* a2=static_cast<VkExtent2D*>(c.out_struct(2,320,1));
         c.fn().vkGetRenderAreaGranularity(a0,a1,a2);c.finish();return c.done(0);
     }
-    case 226: { // vkGetRenderingAreaGranularity
+    case 234: { // vkGetRenderingAreaGranularity
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkRenderingAreaInfo*>(c.in_struct(1,1080,1));
         auto* a2=static_cast<VkExtent2D*>(c.out_struct(2,320,1));
         c.fn().vkGetRenderingAreaGranularity(a0,a1,a2);c.finish();return c.done(0);
     }
-    case 227: { // vkGetSemaphoreCounterValue
+    case 235: { // vkGetSemaphoreCounterValue
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkSemaphore>(1);
         auto* a2=static_cast<uint64_t*>(c.out_array(2,static_cast<std::size_t>(1),8,A_BYTES));
         const auto r=c.fn().vkGetSemaphoreCounterValue(a0,a1,a2);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 228: { // vkGetSwapchainImagesKHR
+    case 236: { // vkGetSwapchainImagesKHR
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkSwapchainKHR>(1);
         auto* a2=static_cast<uint32_t*>(c.out_array(2,1,4,A_BYTES));
         auto* a3=static_cast<VkImage*>(c.out_array(3,static_cast<std::size_t>(c.deref(2,4,A_BYTES)),8,A_BYTES));
         const auto r=c.fn().vkGetSwapchainImagesKHR(a0,a1,a2,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 229: { // vkInvalidateMappedMemoryRanges
+    case 237: { // vkInvalidateMappedMemoryRanges
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=static_cast<uint32_t>(c.u32(1));
         auto* a2=static_cast<const VkMappedMemoryRange*>(c.in_struct(2,453,a1));
         const auto r=c.fn().vkInvalidateMappedMemoryRanges(a0,a1,a2);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 230: { // vkMapMemory
+    case 238: { // vkMapMemory
         return custom_vkMapMemory(c);
     }
-    case 231: { // vkMapMemory2
+    case 239: { // vkMapMemory2
         return custom_vkMapMemory2(c);
     }
-    case 232: { // vkMergePipelineCaches
+    case 240: { // vkMergePipelineCaches
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkPipelineCache>(1);
         const auto a2=static_cast<uint32_t>(c.u32(2));
         auto* a3=static_cast<const VkPipelineCache*>(c.in_array(3,static_cast<std::size_t>(a2),8,A_BYTES));
         const auto r=c.fn().vkMergePipelineCaches(a0,a1,a2,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 233: { // vkQueueBindSparse
+    case 241: { // vkQueueBindSparse
         const auto a0=c.handle<VkQueue>(0);
         const auto a1=static_cast<uint32_t>(c.u32(1));
         auto* a2=static_cast<const VkBindSparseInfo*>(c.in_struct(2,65,a1));
         const auto a3=c.handle<VkFence>(3);
         const auto r=c.fn().vkQueueBindSparse(a0,a1,a2,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 234: { // vkQueuePresentKHR
+    case 242: { // vkQueuePresentKHR
         return custom_vkQueuePresentKHR(c);
     }
-    case 235: { // vkQueueSubmit
+    case 243: { // vkQueueSubmit
         const auto a0=c.handle<VkQueue>(0);
         const auto a1=static_cast<uint32_t>(c.u32(1));
         auto* a2=static_cast<const VkSubmitInfo*>(c.in_struct(2,1146,a1));
         const auto a3=c.handle<VkFence>(3);
         const auto r=c.fn().vkQueueSubmit(a0,a1,a2,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 236: { // vkQueueSubmit2
+    case 244: { // vkQueueSubmit2
         const auto a0=c.handle<VkQueue>(0);
         const auto a1=static_cast<uint32_t>(c.u32(1));
         auto* a2=static_cast<const VkSubmitInfo2*>(c.in_struct(2,1147,a1));
         const auto a3=c.handle<VkFence>(3);
         const auto r=c.fn().vkQueueSubmit2(a0,a1,a2,a3);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 237: { // vkQueueWaitIdle
+    case 245: { // vkQueueWaitIdle
         const auto a0=c.handle<VkQueue>(0);
         const auto r=c.fn().vkQueueWaitIdle(a0);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 238: { // vkResetCommandBuffer
+    case 246: { // vkResetCommandBuffer
         const auto a0=c.handle<VkCommandBuffer>(0);
         const auto a1=static_cast<VkCommandBufferResetFlags>(c.u32(1));
         const auto r=c.fn().vkResetCommandBuffer(a0,a1);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 239: { // vkResetCommandPool
+    case 247: { // vkResetCommandPool
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkCommandPool>(1);
         const auto a2=static_cast<VkCommandPoolResetFlags>(c.u32(2));
         const auto r=c.fn().vkResetCommandPool(a0,a1,a2);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 240: { // vkResetDescriptorPool
+    case 248: { // vkResetDescriptorPool
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkDescriptorPool>(1);
         const auto a2=static_cast<VkDescriptorPoolResetFlags>(c.u32(2));
         const auto r=c.fn().vkResetDescriptorPool(a0,a1,a2);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 241: { // vkResetEvent
+    case 249: { // vkResetEvent
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkEvent>(1);
         const auto r=c.fn().vkResetEvent(a0,a1);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 242: { // vkResetFences
+    case 250: { // vkResetFences
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=static_cast<uint32_t>(c.u32(1));
         auto* a2=static_cast<const VkFence*>(c.in_array(2,static_cast<std::size_t>(a1),8,A_BYTES));
         const auto r=c.fn().vkResetFences(a0,a1,a2);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 243: { // vkResetQueryPool
+    case 251: { // vkResetQueryPool
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkQueryPool>(1);
         const auto a2=static_cast<uint32_t>(c.u32(2));
         const auto a3=static_cast<uint32_t>(c.u32(3));
         c.fn().vkResetQueryPool(a0,a1,a2,a3);c.finish();return c.done(0);
     }
-    case 244: { // vkSetEvent
+    case 252: { // vkSetEvent
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkEvent>(1);
         const auto r=c.fn().vkSetEvent(a0,a1);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 245: { // vkSetPrivateData
+    case 253: { // vkSetPrivateData
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=static_cast<VkObjectType>(c.u32(1));
         const auto a2=static_cast<uint64_t>(c.u64(2));
@@ -42089,33 +42161,33 @@ std::optional<std::uint32_t> vulkan_dispatch(VulkanCall& c,unsigned index){
         const auto a4=static_cast<uint64_t>(c.u64(4));
         const auto r=c.fn().vkSetPrivateData(a0,a1,a2,a3,a4);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 246: { // vkSignalSemaphore
+    case 254: { // vkSignalSemaphore
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkSemaphoreSignalInfo*>(c.in_struct(1,1110,1));
         const auto r=c.fn().vkSignalSemaphore(a0,a1);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 247: { // vkTransitionImageLayout
+    case 255: { // vkTransitionImageLayout
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=static_cast<uint32_t>(c.u32(1));
         auto* a2=static_cast<const VkHostImageLayoutTransitionInfo*>(c.in_struct(2,378,a1));
         const auto r=c.fn().vkTransitionImageLayout(a0,a1,a2);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 248: { // vkTrimCommandPool
+    case 256: { // vkTrimCommandPool
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=c.handle<VkCommandPool>(1);
         const auto a2=static_cast<VkCommandPoolTrimFlags>(c.u32(2));
         c.fn().vkTrimCommandPool(a0,a1,a2);c.finish();return c.done(0);
     }
-    case 249: { // vkUnmapMemory
+    case 257: { // vkUnmapMemory
         return custom_vkUnmapMemory(c);
     }
-    case 250: { // vkUnmapMemory2
+    case 258: { // vkUnmapMemory2
         return custom_vkUnmapMemory2(c);
     }
-    case 251: { // vkUpdateDescriptorSetWithTemplate
+    case 259: { // vkUpdateDescriptorSetWithTemplate
         return custom_vkUpdateDescriptorSetWithTemplate(c);
     }
-    case 252: { // vkUpdateDescriptorSets
+    case 260: { // vkUpdateDescriptorSets
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=static_cast<uint32_t>(c.u32(1));
         auto* a2=static_cast<const VkWriteDescriptorSet*>(c.in_struct(2,1331,a1));
@@ -42123,7 +42195,7 @@ std::optional<std::uint32_t> vulkan_dispatch(VulkanCall& c,unsigned index){
         auto* a4=static_cast<const VkCopyDescriptorSet*>(c.in_struct(4,142,a3));
         c.fn().vkUpdateDescriptorSets(a0,a1,a2,a3,a4);c.finish();return c.done(0);
     }
-    case 253: { // vkWaitForFences
+    case 261: { // vkWaitForFences
         const auto a0=c.handle<VkDevice>(0);
         const auto a1=static_cast<uint32_t>(c.u32(1));
         auto* a2=static_cast<const VkFence*>(c.in_array(2,static_cast<std::size_t>(a1),8,A_BYTES));
@@ -42131,7 +42203,7 @@ std::optional<std::uint32_t> vulkan_dispatch(VulkanCall& c,unsigned index){
         const auto a4=static_cast<uint64_t>(c.u64(4));
         const auto r=c.fn().vkWaitForFences(a0,a1,a2,a3,a4);c.finish();return c.done(static_cast<std::uint32_t>(r));
     }
-    case 254: { // vkWaitSemaphores
+    case 262: { // vkWaitSemaphores
         const auto a0=c.handle<VkDevice>(0);
         auto* a1=static_cast<const VkSemaphoreWaitInfo*>(c.in_struct(1,1113,1));
         const auto a2=static_cast<uint64_t>(c.u64(2));

@@ -2,6 +2,7 @@
 #include "x64arm/windows_graphics.hpp"
 #include <algorithm>
 #include <functional>
+#include "texture_tiff.hpp"
 #ifdef __APPLE__
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
@@ -49,25 +50,6 @@ inline std::vector<std::uint8_t> dds(const GraphicsResourceDesc& d,const std::fu
     }
     return out;
 }
-// TIFF 6.0：以未壓縮 RGBA 與 ExtraSamples=2 保存未預乘 alpha，
-// 避免 ImageIO 的 8-bit 預乘／反預乘造成不可逆的色彩精度損失。
-inline std::vector<std::uint8_t> tiff_rgba(const GraphicsResourceDesc& d,const std::vector<std::uint8_t>& bytes){
-    constexpr std::uint32_t entries=11,bits=8+2+entries*12+4,pixels=bits+8;
-    std::vector<std::uint8_t> out(pixels);
-    auto short_at=[&](std::size_t at,std::uint16_t value){out.at(at)=value&255;out.at(at+1)=value>>8;};
-    short_at(0,0x4949);short_at(2,42);put(out,4,8);short_at(8,entries);
-    std::size_t at=10;
-    auto tag=[&](std::uint16_t id,std::uint16_t type,std::uint32_t count,std::uint32_t value){
-        short_at(at,id);short_at(at+2,type);put(out,at+4,count);put(out,at+8,value);at+=12;
-    };
-    tag(256,4,1,d.width);tag(257,4,1,d.height);tag(258,3,4,bits);
-    tag(259,3,1,1);tag(262,3,1,2);tag(273,4,1,pixels);
-    tag(277,3,1,4);tag(278,4,1,d.height);tag(279,4,1,static_cast<std::uint32_t>(bytes.size()));
-    tag(284,3,1,1);tag(338,3,1,2);
-    for(unsigned i=0;i<4;++i)short_at(bits+i*2,8);
-    out.insert(out.end(),bytes.begin(),bytes.end());
-    return out;
-}
 #ifdef __APPLE__
 template<class T> struct Cf {
     T value;
@@ -87,7 +69,7 @@ inline std::vector<std::uint8_t> encode(const GraphicsResourceDesc& d,std::uint3
         throw Error(0x88982f80U,"影像編碼器不支援此紋理像素格式；可改存 DDS");
     if(bytes.size()!=std::uint64_t{d.width}*d.height*4)throw Error(0x80070057U,"影像像素長度不符");
     for(std::size_t i=0;i<bytes.size();i+=4){if(d.format>=87)std::swap(bytes[i],bytes[i+2]);if(d.format==88 || d.format==93)bytes[i+3]=255;}
-    if(format==10 && options.tiff_compression==1)return tiff_rgba(d,bytes);
+    if(format==10 && options.tiff_compression==1)return tiff_page(d.width,d.height,bytes,0,1).bytes;
 #ifdef __APPLE__
     CFStringRef type=nullptr;
     switch(format){case 0:type=CFSTR("com.microsoft.bmp");break;case 1:type=CFSTR("public.jpeg");break;case 3:type=CFSTR("public.png");break;case 10:type=CFSTR("public.tiff");break;case 11:type=CFSTR("com.compuserve.gif");break;default:throw Error(0x88982f50U,"沒有對應的原生影像編碼器");}

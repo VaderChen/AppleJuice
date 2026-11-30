@@ -6,6 +6,7 @@
 #include "x64arm/windows_geometry.hpp"
 #include "windows_wmf.hpp"
 #include "windows_display_scale.h"
+#include "atl_devmode_layout.h"
 #include <algorithm>
 #include <bit>
 #include <utility>
@@ -54,6 +55,8 @@ void WindowsServices::read_gdi_device_caps(std::uint64_t dc,unsigned first,std::
         if(it!=metafile_playback_->recorder_caps.end())recorded=&it->second;
     }
     const bool printer=is_printer_dc(dc);
+    const auto recorder=gui_.emf_recorders.find(dc);
+    const bool classic_metafile=recorder!=gui_.emf_recorders.end() && recorder->second.wmf;
     const auto screen=printer || recorded?std::array<std::int32_t,4>{}:gui_screen_area();
     const auto context=gui_.contexts.find(dc);
     const auto values=context==gui_.contexts.end()?std::array<std::int32_t,4>{}:context->second.virtual_resolution;
@@ -62,7 +65,8 @@ void WindowsServices::read_gdi_device_caps(std::uint64_t dc,unsigned first,std::
         if(recorded && values[0]>0 && (index==4 || index==6 || index==8 || index==10)){
             const auto slot=index<8?index/2:index/2-4;
             value=static_cast<std::uint32_t>(values[slot]);
-        }else if(recorded)value=index<recorded->size()?(*recorded)[index]:0;
+        }else if(index==2 && classic_metafile)value=5; // DT_METAFILE；EMF 沿用參考裝置的能力。
+        else if(recorded)value=index<recorded->size()?(*recorded)[index]:0;
         else if(printer)value=*printer_device_cap(dc,index);
         else value=display_device_cap(index,screen,gui_.display_mode,values);
     }
@@ -70,6 +74,7 @@ void WindowsServices::read_gdi_device_caps(std::uint64_t dc,unsigned first,std::
 std::span<const WindowsServiceDescriptor> gdi_misc_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"internal-atl-metric","AtlHiMetricToPixel",2},{"internal-atl-metric","AtlPixelToHiMetric",2},
+        {"internal-atl-device","AtlCreateTargetDC",2},{"internal-atl-devmode","AtlDevModeW2A",2},
         {"gdi32.dll","GetDeviceCaps",2,0,0,2},{"win32u.dll","NtGdiGetDeviceCaps",2,0,0,2},
         {"win32u.dll","NtGdiGetDeviceCapsAll",2},{"win32u.dll","NtGdiGetDeviceWidth",1},
         {"win32u.dll","NtGdiGetDCPoint",3,0,0,2},{"win32u.dll","NtGdiGetDCDword",3,0,0,2},
@@ -87,6 +92,64 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi_misc(GuestState& state,
     const auto known_dc=[&](std::uint64_t dc){
         return dc && (gui_.contexts.contains(dc) || gui_.dc_objects.contains(dc) || (dc>=0x10000000 && gui_.windows.contains(dc-0x10000000)));
     };
+    if (name=="AtlDevModeW2A") {
+        const auto dest=arg(0), source=arg(1);
+        if (!dest || !source) return finish(0);
+        const auto extra=memory.load(GuestAddress{source+atl_dm_extra_w},16);
+        memory.check(GuestAddress{source},atl_device_size_w+extra,Access::Read);
+        memory.check(GuestAddress{dest},atl_device_size_a+extra,Access::Write);
+        const auto convert_name=[&](unsigned from,unsigned to) {
+            memory.store(GuestAddress{dest+to},8,0);
+            (void)nested_service(state,memory,"kernel32.dll","WideCharToMultiByte",
+                                 {3,0,source+from,UINT32_MAX,dest+to,atl_device_name_units,0,0});
+        };
+        const auto copy=[&](unsigned from,unsigned to,std::size_t size) {
+            std::vector<std::uint8_t> data(size);
+            memory.read(GuestAddress{source+from},data);
+            memory.write(GuestAddress{dest+to},data);
+        };
+        convert_name(0,0);
+        copy(2*atl_device_name_units,atl_device_name_units,atl_device_form_a-atl_device_name_units);
+        convert_name(atl_device_form_w,atl_device_form_a);
+        copy(atl_device_tail_w,atl_device_tail_a,atl_device_size_a-atl_device_tail_a+extra);
+        memory.store(GuestAddress{dest+atl_dm_size_a},16,atl_device_size_a);
+        return finish(dest);
+    }
+    if (name=="AtlCreateTargetDC") {
+        const auto dc=arg(0), target=arg(1);
+        GuestScratch temporary(*this,memory,state);
+        std::uint64_t driver=0, device=0, port=0, mode=0;
+        if (target) {
+            constexpr unsigned header_size=12;
+            const auto size=memory.load(GuestAddress{target},32);
+            if (size<header_size) return fail(87);
+            const auto string_at=[&](unsigned field,std::uint64_t& pointer) {
+                const auto offset=memory.load(GuestAddress{target+field},16);
+                if (!offset) return true;
+                if (offset<header_size || offset>=size) return false;
+                pointer=target+offset;
+                for (auto pos=offset; pos+2<=size; pos+=2)
+                    if (!memory.load(GuestAddress{target+pos},16)) return true;
+                return false;
+            };
+            if (!string_at(4,driver) || !string_at(6,device) || !string_at(8,port)) return fail(87);
+            const auto offset=memory.load(GuestAddress{target+10},16);
+            if (offset) {
+                if (offset<header_size || offset+atl_dm_extra_w+2>size) return fail(87);
+                mode=target+offset;
+                const auto section=memory.load(GuestAddress{mode+68},16);
+                const auto extra=memory.load(GuestAddress{mode+atl_dm_extra_w},16);
+                if (section<atl_dm_extra_w+2 || offset+section+extra>size) return fail(87);
+            }
+        } else if (dc && nested_service(state,memory,"gdi32.dll","GetDeviceCaps",{dc,2})!=5) {
+            return finish(dc);
+        }
+        if (!driver && !device) {
+            driver=temporary.text(u"DISPLAY");
+            if (!driver) return fail(8);
+        }
+        return finish(nested_service(state,memory,"gdi32.dll","CreateDCW",{driver,device,port,mode}));
+    }
     if(service.family=="internal-atl-metric"){
         const auto source=arg(0), dest=arg(1);
         if(!source || !dest){

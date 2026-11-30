@@ -3,6 +3,7 @@
 #include "gui_message_metadata.hpp"
 #include "gui_cursor_bounds.hpp"
 #include "gui_paint_region.hpp"
+#include "gui_visible_region.hpp"
 #include "window_class_name.hpp"
 #include "shared_window_order.hpp"
 #include "x64arm/windows_services.hpp"
@@ -121,6 +122,7 @@ std::span<const WindowsServiceDescriptor> gui_service_descriptors(){
         {"user32.dll","IsClipboardFormatAvailable",1},{"user32.dll","RegisterClipboardFormatA",1},{"user32.dll","RegisterClipboardFormatW",1},
         {"kernel32.dll","GlobalMemoryStatus",1},{"kernel32.dll","GlobalMemoryStatusEx",1},
         {"kernel32.dll","GetThreadTimes",5},{"kernel32.dll","GetProcessTimes",5},{"kernel32.dll","QueryProcessCycleTime",2},{"user32.dll","GetCursorPos",1},{"user32.dll","GetPhysicalCursorPos",1},{"user32.dll","SetPhysicalCursorPos",2},{"user32.dll","SetCursorPos",2},{"user32.dll","GetCursorInfo",1},{"win32u.dll","NtUserGetCursorInfo",1},{"user32.dll","GetCursor",0},
+        {"win32u.dll","NtUserSetProcessDefaultLayout",1},{"win32u.dll","NtUserGetProcessDefaultLayout",1},
         {"user32.dll","SetProcessDefaultLayout",1},{"user32.dll","GetProcessDefaultLayout",1},
         {"user32.dll","LoadImageA",6},{"user32.dll","LoadImageW",6},
         {"user32.dll","DisableProcessWindowsGhosting",0},
@@ -659,6 +661,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
         const auto window=gui_.windows.find(arg(0));if(window==gui_.windows.end())fail(1400);else {if(arg(1))memory.store(GuestAddress{arg(1)},32,process_id());result=thread_identifier(window->second.thread);}
     }
     else if(symbol=="GetQueueStatus"){
+        if(d(0)&~0x1dffU){fail(1004);arg.return_to(state,0);return std::nullopt;} // ERROR_INVALID_FLAGS
         pump_gui(memory,false);std::uint32_t bits=pending_gui_send(threads_.current)?0x40U:0,changed=bits;
         for(auto& message:gui_.queue)if(gui_message_matches(message,threads_.current)){const auto category=gui_queue_category(message);bits|=category;if(!message.queue_seen)changed|=category;if(category&d(0))message.queue_seen=true;}
         result=(static_cast<std::uint64_t>(bits&d(0))<<16)|(changed&d(0));
@@ -1306,9 +1309,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
                 }
             }
             gui_.dc_objects.try_emplace(result,0xb011);
+            if(!frame && window!=gui_.windows.end() && (flags&0x18U)){
+                dc.acquisition_clip=gui_visible_client_region(gui_,hwnd,gui_monitors(),(flags&0x10U)!=0,(flags&8U)!=0);
+                gui_refresh_dc_clip(dc);
+            }
             if(flags&0xc0U){
                 // GetDCEx 的可見範圍是系統裁剪，SelectClipRgn 不可將它擴張。
-                const auto surface=window!=gui_.windows.end()?gui_client_region(window->second):GuiRegion{gui_screen_area()};
+                const auto surface=dc.acquisition_clip.value_or(window!=gui_.windows.end()?gui_client_region(window->second):GuiRegion{gui_screen_area()});
                 auto input=region>1?gui_.regions.at(region):region==1?surface:GuiRegion{};
                 if(region>1 && window!=gui_.windows.end()){
                     const auto origin=gui_client_origin(gui_,hwnd);

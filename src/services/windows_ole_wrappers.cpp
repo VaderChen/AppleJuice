@@ -11,7 +11,10 @@
 #include "x64arm/unicode.hpp"
 #include "service_callback_task.hpp"
 #include "com_agile_layout.h"
+#include "adsi_enumerator_layout.h"
 #include "atl_runtime_settings.hpp"
+#include "atl_module_layout.h"
+#include "x64arm/windows_gui_abi.hpp"
 #include <algorithm>
 #include <array>
 
@@ -29,9 +32,41 @@ std::span<const WindowsServiceDescriptor> ole_wrapper_service_descriptors(){
 #include "atl_runtime_versions.inc"
 #undef ATL_REG_RUNTIME
 #undef ATL_RUNTIME
+#define ATL_RUNTIME(tag,dll,value) \
+    {"internal-atl-persist-" dll,"AtlIPersistStreamInit_Load",4},{"internal-atl-persist-" dll,"AtlIPersistStreamInit_Save",5}, \
+    {"internal-atl-persist-" dll,"AtlIPersistPropertyBag_Load",5},{"internal-atl-persist-" dll,"AtlIPersistPropertyBag_Save",6},
+#define ATL_REG_RUNTIME(tag,dll,value,slot) ATL_RUNTIME(tag,dll,value)
+#include "atl_runtime_versions.inc"
+#undef ATL_REG_RUNTIME
+#undef ATL_RUNTIME
+        {"internal-atl-ax","AtlAxGetControl",2},{"internal-atl-ax","AtlAxGetHost",2},
         {"internal-atl-wait","AtlWaitWithMessageLoop",1},
+        {"internal-atl-error","AtlSetErrorInfo",7},
+#define ATL_SERVER(dll,api,ord,argc) {"internal-atl-server-" dll,#api,argc},
+#include "atl_module_server_exports.inc"
+#undef ATL_SERVER
+        {"internal-atl-typelib","AtlUnRegisterModuleTypeLib",3},
+        {"internal-atl-categories","AtlRegisterClassCategoriesHelper",3},{"internal-atl-categories","AtlLegacyRegisterClassCategoriesHelper",3},
+        {"internal-atl-source","AtlGetObjectSourceInterface",5},{"internal-atl-source","AtlLegacyGetObjectSourceInterface",5},
         {"internal-atl-interface","AtlComPtrAssign",2},{"internal-atl-interface","AtlComQIPtrAssign",3},
         {"internal-atl-interface","AtlInternalQueryInterface",4},
+#define ATL_CLASS_GET(name,kind) {"internal-atl-class",#name,4},
+#define ATL_CLASS_REG(prefix) {"internal-atl-class",#prefix "RegisterClassObjects",3},{"internal-atl-class",#prefix "RevokeClassObjects",1},
+#include "atl_class_objects.inc"
+#undef ATL_CLASS_REG
+#undef ATL_CLASS_GET
+        {"internal-atl-typelib","AtlModuleLoadTypeLib",4},{"internal-atl-typelib","AtlLoadTypeLib",4},
+        {"internal-atl-typelib","AtlModuleRegisterTypeLib",2},{"internal-atl-typelib","AtlRegisterTypeLib",2},
+        {"internal-atl-typelib","AtlModuleUnRegisterTypeLib",2},{"internal-atl-typelib","AtlUnRegisterTypeLib",2},
+        {"internal-atl-module","AtlModuleInit",3},{"internal-atl-module","AtlModuleTerm",1},
+        {"internal-atl-module","AtlLegacyAddTermFunc",3},{"internal-atl-module","AtlModuleAddTermFunc",3},
+        {"internal-atl-module","AtlCallTermFunc",1},
+        {"internal-atl-window","AtlModuleAddCreateWndData",3},{"internal-atl-window","AtlModuleExtractCreateWndData",1},
+        {"internal-atl-window","AtlWinModuleAddCreateWndData",3},{"internal-atl-window","AtlWinModuleExtractCreateWndData",1},
+        {"internal-atl-window","AtlModuleRegisterWndClassInfoA",3},{"internal-atl-window","AtlModuleRegisterWndClassInfoW",3},
+        {"internal-atl-window","AtlWinModuleRegisterWndClassInfoA",4},{"internal-atl-window","AtlWinModuleRegisterWndClassInfoW",4},
+        {"internal-atl-window","AtlWinModuleRegisterClassExA",2},{"internal-atl-window","AtlWinModuleRegisterClassExW",2},
+        {"internal-atl-window","AtlWinModuleInit",1},{"internal-atl-window","AtlWinModuleTerm",2},
         {"internal-atl-marshal","AtlFreeMarshalStream",1},
         {"internal-atl-marshal","AtlMarshalPtrInProc",3},{"internal-atl-marshal","AtlUnmarshalPtr",3},
         {"ole32.dll","WdtpInterfacePointer_UserSize",5},
@@ -50,7 +85,9 @@ std::span<const WindowsServiceDescriptor> ole_wrapper_service_descriptors(){
         {"ole32.dll","ReadOleStg",6},{"ole32.dll","WriteOleStg",4,0,0,4},
         {"ole32.dll","OpenOrCreateStream",3},{"ole32.dll","ReadStringStream",2},{"ole32.dll","WriteStringStream",2},
         {"ole32.dll","FreePropVariantArray",2,0,0,0x1},{"ole32.dll","BindMoniker",4,0,0,0x2},{"ole32.dll","OleNoteObjectVisible",2,0,0,0x2},
-        {"ole32.dll","OleQueryCreateFromData",1},{"ole32.dll","OleQueryLinkFromData",1}};
+        {"ole32.dll","OleQueryCreateFromData",1},{"ole32.dll","OleQueryLinkFromData",1},
+        {"activeds.dll","ADsGetObject",3},{"activeds.dll","ADsOpenObject",6,0,0,8},
+        {"activeds.dll","ADsBuildEnumerator",2},{"activeds.dll","ADsEnumerateNext",4,0,0,2},{"activeds.dll","ADsFreeEnumerator",1}};
     return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_ole_wrappers(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
@@ -91,6 +128,143 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole_wrappers(GuestState& st
         const auto com=[&](std::uint64_t object,unsigned index,std::vector<std::uint64_t> arguments)->service_callback::Task<std::uint64_t>{
             arguments.insert(arguments.begin(),object);co_return co_await service_callback::call_value(method(object,index),std::move(arguments));
         };
+        if (service.family=="internal-atl-ax") {
+            const auto output=call(1);
+            if (!output) co_return finish(e_pointer);
+            const auto message=gui_registered_message(name=="AtlAxGetHost"?u"WM_ATLGETHOST":u"WM_ATLGETCONTROL");
+            const auto object=message?co_await api("user32.dll","SendMessageW",{call(0),message,0,0}):0;
+            m.store(GuestAddress{output},bits,object);
+            co_return finish(object?0:0x80004005U);
+        }
+        constexpr std::string_view atl_server_prefix="internal-atl-server-";
+        if (service.family.starts_with(atl_server_prefix)) {
+#include "windows_atl_module_server.inc"
+        }
+        constexpr std::string_view atl_persist_prefix="internal-atl-persist-";
+        if (service.family.starts_with(atl_persist_prefix)) {
+#include "windows_atl_persistence.inc"
+        }
+        if (service.family == "internal-atl-categories") {
+#include "windows_atl_class_categories.inc"
+        }
+        if (service.family == "internal-atl-source") {
+#include "windows_atl_object_source.inc"
+        }
+        if (service.family == "internal-atl-error") {
+            const auto clsid = call(0), help_file = call(3), iid = call(4), instance = call(6);
+            const auto help_id = static_cast<std::uint32_t>(call(2));
+            auto description = call(1);
+            auto status = static_cast<std::uint32_t>(call(5));
+            const bool use_resource = description <= UINT16_MAX;
+            if (!status) status = use_resource ? (0x80040000U | static_cast<std::uint32_t>(description))
+                                               : 0x80020009U; // DISP_E_EXCEPTION
+            constexpr WindowsGuid error_iid{0x20,0xb1,0xf2,0x1c,0x7d,0x54,0x1b,0x10,0x8e,0x65,8,0,0x2b,0x2b,0xd1,0x19};
+            std::uint64_t builder_at;
+            try {
+                builder_at = scratch(3 * unit + error_iid.size() + (use_resource ? 1024 * sizeof(char16_t) : 0));
+            } catch (const std::bad_alloc&) {
+                co_return finish(status);
+            }
+            const auto source_at = builder_at + unit, info_at = source_at + unit, error_type = info_at + unit;
+            m.write(GuestAddress{error_type},error_iid);
+            if (use_resource) {
+                const auto resource_id = description;
+                description = error_type + error_iid.size();
+                if (!(co_await api("user32.dll","LoadStringW",{instance,resource_id,description,1024})))
+                    m.write(GuestAddress{description},utf16_bytes(u"Unknown Error"));
+            }
+            // 三個輸出槽分開，讓既有 COM 服務處理字串、引用及每個執行緒的錯誤物件。
+            if (co_await api("oleaut32.dll","CreateErrorInfo",{builder_at})) co_return finish(status);
+            const auto builder = m.load(GuestAddress{builder_at},bits);
+            (void)co_await com(builder,3,{iid});
+            (void)co_await api("ole32.dll","ProgIDFromCLSID",{clsid,source_at});
+            const auto source = m.load(GuestAddress{source_at},bits);
+            if (source) {
+                (void)co_await com(builder,4,{source});
+                (void)co_await api("ole32.dll","CoTaskMemFree",{source});
+            }
+            if (help_id && help_file) {
+                (void)co_await com(builder,7,{help_id});
+                (void)co_await com(builder,6,{help_file});
+            }
+            (void)co_await com(builder,5,{description});
+            if (!(co_await com(builder,0,{error_type,info_at}))) {
+                const auto info = m.load(GuestAddress{info_at},bits);
+                (void)co_await api("oleaut32.dll","SetErrorInfo",{0,info});
+                (void)co_await com(info,2,{});
+            }
+            (void)co_await com(builder,2,{});
+            co_return finish(status);
+        }
+        if (service.family == "internal-atl-typelib") {
+#include "windows_atl_type_library.inc"
+        }
+        if (service.family == "internal-atl-class") {
+#include "windows_atl_class_objects.inc"
+        }
+        if (service.family == "internal-atl-module") {
+#include "windows_atl_module.inc"
+        }
+        if (service.family == "internal-atl-window") {
+            const auto module = call(0);
+            const bool legacy = name.starts_with("AtlModule");
+            const auto lock = module + atl_window_lock_offset(unit, legacy);
+            if (name.find("Register") != std::string_view::npos) {
+#include "windows_atl_window_class.inc"
+            }
+            const auto head = module + atl_window_head_offset(unit, legacy);
+            if (name == "AtlWinModuleInit" || name == "AtlWinModuleTerm") {
+                if (!module) co_return finish(e_invalidarg);
+                const auto size = m.load(GuestAddress{module}, 32);
+                if (name == "AtlWinModuleTerm" && !size) co_return finish(0);
+                if (size != atl_window_module_size(unit)) co_return finish(e_invalidarg);
+                if (name == "AtlWinModuleInit") {
+                    if (!(co_await api("kernel32.dll", "InitializeCriticalSectionEx", {lock, 0, 0}))) {
+                        const auto error = static_cast<std::uint32_t>(co_await api("kernel32.dll", "GetLastError", {}));
+                        co_return finish(static_cast<std::int32_t>(error) > 0 ? 0x80070000U | (error & 0xffffU) : error);
+                    }
+                    m.store(GuestAddress{head}, bits, 0);
+                } else {
+                    const auto atoms = m.load(GuestAddress{head + unit}, bits);
+                    const auto count = static_cast<std::int32_t>(m.load(GuestAddress{head + 2 * unit}, 32));
+                    const auto instance = call(1);
+                    auto address = atoms;
+                    for (std::int32_t i = 0; i < count; ++i, address += 2) {
+                        const auto atom = m.load(GuestAddress{address}, 16);
+                        (void)co_await api("user32.dll", "UnregisterClassW", {atom, instance});
+                    }
+                    if (atoms) (void)co_await api("msvcrt.dll", "free", {atoms});
+                    m.fill(GuestAddress{head + unit}, 0, unit + 8);
+                    (void)co_await api("kernel32.dll", "DeleteCriticalSection", {lock});
+                    m.store(GuestAddress{module}, 32, 0);
+                }
+                co_return finish(0);
+            }
+            const bool add = name.ends_with("AddCreateWndData");
+            const auto node = add ? call(1) : 0;
+            if (!module || (add && !node)) co_return finish(0);
+            auto object = add ? call(2) : 0;
+            const auto thread = thread_identifier(threads_.current);
+            (void)co_await api("kernel32.dll", "EnterCriticalSection", {lock});
+            if (add) {
+                m.store(GuestAddress{node}, bits, object);
+                m.store(GuestAddress{node + unit}, 32, thread);
+                m.store(GuestAddress{node + 2 * unit}, bits, m.load(GuestAddress{head}, bits));
+                m.store(GuestAddress{head}, bits, node);
+            } else {
+                auto link = head;
+                while (const auto current = m.load(GuestAddress{link}, bits)) {
+                    if (m.load(GuestAddress{current + unit}, 32) == thread) {
+                        object = m.load(GuestAddress{current}, bits);
+                        m.store(GuestAddress{link}, bits, m.load(GuestAddress{current + 2 * unit}, bits));
+                        break;
+                    }
+                    link = current + 2 * unit;
+                }
+            }
+            (void)co_await api("kernel32.dll", "LeaveCriticalSection", {lock});
+            co_return finish(object);
+        }
         if(service.family=="internal-atl-wait"){
             // 由 User32 的共同等待入口掛起客體執行緒；允許已看過的佇列輸入喚醒等待。
             GuestScratch temporary(*this,m,s);
@@ -159,6 +333,37 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole_wrappers(GuestState& st
             co_return finish(0);
         }
         try{
+            if (service.family=="activeds.dll" && (name=="ADsGetObject" || name=="ADsOpenObject")) {
+#include "windows_adsi_bind.inc"
+            }
+            if (service.family == "activeds.dll") {
+                constexpr std::uint32_t bad_parameter = 0x80005008U;
+                const auto object = call(0);
+                if (name == "ADsFreeEnumerator") {
+                    if (!object) co_return finish(bad_parameter);
+                    (void)co_await com(object,2,{});
+                    co_return finish(0);
+                }
+                if (name == "ADsEnumerateNext") {
+                    const auto count = static_cast<std::uint32_t>(call(1));
+                    if (!object || (!call(2) && count) || (!call(3) && count != 1))
+                        co_return finish(bad_parameter);
+                    co_return finish(static_cast<std::uint32_t>(co_await com(object,3,{count,call(2),call(3)})));
+                }
+                const auto output = call(1);
+                if (!output) co_return finish(bad_parameter);
+                m.store(GuestAddress{output},bits,0);
+                if (!object) co_return finish(bad_parameter);
+                const auto temporary = scratch(unit);
+                const auto iid = bytes(adsi_enum_iid);
+                const auto status = static_cast<std::uint32_t>(co_await com(object,8,{temporary}));
+                if (status & 0x80000000U) co_return finish(status);
+                const auto unknown = m.load(GuestAddress{temporary},bits);
+                if (!unknown) co_return finish(e_nointerface);
+                const auto result = static_cast<std::uint32_t>(co_await com(unknown,0,{iid,output}));
+                (void)co_await com(unknown,2,{});
+                co_return finish(result);
+            }
             if(service.family=="internal-atl-marshal"){
                 const bool create=name=="AtlMarshalPtrInProc", free_stream=name=="AtlFreeMarshalStream";
                 const auto input=call(0),iid=free_stream?0:call(1),output=free_stream?0:call(2);

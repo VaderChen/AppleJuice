@@ -33,6 +33,7 @@ std::span<const WindowsServiceDescriptor> registered_wait_service_descriptors(){
 void WindowsServices::release_registered_wait(std::uint64_t handle){
     const auto found=registered_waits_.find(handle);if(found==registered_waits_.end())return;
     const auto registration=found->second;auto& worker=threads_.items.at(registration.worker);
+    if(registration.mf_queue)worker.work_deadline_boost=0;
     if(registration.bluetooth_delivery)finish_bluetooth_delivery(registration.bluetooth_delivery);
     if(worker.status!=ThreadStatus::Exited){worker.status=ThreadStatus::Waiting;worker.wait={};worker.wait.kind=ThreadWaitKind::RegisteredWait;}
     worker.impersonation_token=0;collect_tokens();

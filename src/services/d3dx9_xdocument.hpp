@@ -5,10 +5,10 @@ using FileGuid=std::array<std::uint8_t,16>;
 struct Member {std::string type,name;std::vector<Token> dimensions;};
 struct Template {FileGuid id{};std::vector<Member> members;bool open{};std::set<std::string> children;};
 using Templates=std::map<std::string,Template>;
-struct DataNode {std::string name,type,reference;FileGuid id{},type_id{};std::vector<std::uint8_t> bytes;std::vector<unsigned> children;unsigned target{UINT32_MAX};std::uint64_t guest{};};
+struct DataNode {std::size_t source_token{};std::string name,type,reference;FileGuid id{},type_id{};std::vector<std::uint8_t> bytes;std::vector<unsigned> children;unsigned target{UINT32_MAX};std::uint64_t guest{};};
 struct Document {Templates templates;std::vector<DataNode> nodes;std::vector<unsigned> roots;};
 class DocumentParser {
-    std::vector<Token> tokens_;std::size_t cursor_{};Document document_;
+    std::vector<Token> tokens_;std::size_t cursor_{};Document document_;bool binary_{};
     static void check(bool condition){if(!condition)throw std::invalid_argument("X-file 模板／資料格式不符");}
     bool is(std::string_view value)const{return cursor_<tokens_.size() && tokens_[cursor_].text==value;}
     Token take(){check(cursor_<tokens_.size());return tokens_[cursor_++];}
@@ -28,14 +28,15 @@ class DocumentParser {
     double scalar(){separators();const auto token=take();check(token.numeric && std::isfinite(token.number));return token.number;}
     void primitive(DataNode& data,const std::string& type,std::map<std::string,std::uint64_t>& integers,const std::string& field,unsigned depth){
         check(depth<128);separators();
-        if(type=="STRING" || type=="LPSTR"){
+        if(type=="STRING" || type=="LPSTR" || type=="CSTRING"){
             const auto value=take();check(!value.numeric && !value.uuid);data.bytes.insert(data.bytes.end(),value.text.begin(),value.text.end());data.bytes.push_back(0);return;
         }
         if(type=="FLOAT" || type=="float"){append(data,static_cast<float>(scalar()));return;}
         if(type=="DOUBLE" || type=="double"){append(data,scalar());return;}
         const std::map<std::string,std::pair<unsigned,bool>> integral{{"WORD",{2,false}},{"DWORD",{4,false}},{"CHAR",{1,true}},{"UCHAR",{1,false}},{"BYTE",{1,false}},{"SWORD",{2,true}},{"SDWORD",{4,true}}};
         if(const auto it=integral.find(type);it!=integral.end()){
-            const auto value=scalar();const auto [bytes,signed_value]=it->second;const auto bits=bytes*8;const double low=signed_value?-std::ldexp(1.,static_cast<int>(bits)-1):0,high=std::ldexp(1.,static_cast<int>(bits)-(signed_value?1:0))-1;
+            auto value=scalar();const auto [bytes,signed_value]=it->second;
+            if(binary_ && signed_value && value>=2147483648. && value<=4294967295.)value-=4294967296.;const auto bits=bytes*8;const double low=signed_value?-std::ldexp(1.,static_cast<int>(bits)-1):0,high=std::ldexp(1.,static_cast<int>(bits)-(signed_value?1:0))-1;
             check(value>=low && value<=high && std::floor(value)==value);const auto number=static_cast<std::uint64_t>(static_cast<std::int64_t>(value));integers[field]=number;
             for(unsigned i=0;i<bytes;++i)append(data,static_cast<std::uint8_t>(number>>(i*8)));return;
         }
@@ -50,7 +51,7 @@ class DocumentParser {
         }
     }
     unsigned object(unsigned depth){
-        check(depth<128 && document_.nodes.size()<1048576);DataNode data;
+        check(depth<128 && document_.nodes.size()<1048576);DataNode data;data.source_token=cursor_;
         if(is("{")){++cursor_;const auto value=take();if(value.uuid){data.id=value.guid;data.reference="@guid";}else data.reference=value.text;expect("}");}
         else{
             data.type=name();check(document_.templates.contains(data.type));const auto definition=document_.templates.at(data.type);data.type_id=definition.id;
@@ -60,7 +61,7 @@ class DocumentParser {
         const auto index=static_cast<unsigned>(document_.nodes.size());document_.nodes.push_back(std::move(data));return index;
     }
 public:
-    DocumentParser(std::span<const std::uint8_t> bytes,const Templates& templates){const auto expanded=decompress(bytes);tokens_=Parser(expanded).token_stream();document_.templates=templates;}
+    DocumentParser(std::span<const std::uint8_t> bytes,const Templates& templates){const auto expanded=decompress(bytes);binary_=expanded.size()>=16 && !std::memcmp(expanded.data()+8,"bin ",4);tokens_=Parser(expanded).token_stream();document_.templates=templates;}
     Document parse(){
         while(cursor_<tokens_.size()){separators();if(cursor_==tokens_.size())break;if(is("template"))definition();else document_.roots.push_back(object(0));}
         for(auto& node:document_.nodes)if(!node.reference.empty()){
@@ -91,7 +92,7 @@ inline void node_tokens(const Document& document,unsigned index,std::vector<Toke
             }
             for(std::uint64_t i=0;i<count;++i){
                 const auto& type=member.type;
-                if(type=="STRING" || type=="LPSTR"){
+                if(type=="STRING" || type=="LPSTR" || type=="CSTRING"){
                     check(at<bytes.size());const auto begin=bytes.begin()+static_cast<std::ptrdiff_t>(at);const auto end=std::find(begin,bytes.end(),std::uint8_t{0});check(end!=bytes.end());
                     out.push_back({std::string(begin,end)});at=static_cast<std::size_t>(end-bytes.begin())+1;
                 }else if(type=="FLOAT" || type=="float"){float number{};std::memcpy(&number,bytes.data()+take(4),4);out.push_back(numeric(number));}

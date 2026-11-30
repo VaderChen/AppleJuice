@@ -42,28 +42,56 @@ std::span<const WindowsServiceDescriptor> iphelper_extra_service_descriptors(){
         {"iphlpapi.dll","AllocateAndGetIpForwardTableFromStack",4,0,0,0xa},{"iphlpapi.dll","AllocateAndGetIpNetTableFromStack",4,0,0,0xa},
         {"iphlpapi.dll","AllocateAndGetTcpTableFromStack",4,0,0,0xa},{"iphlpapi.dll","AllocateAndGetUdpTableFromStack",4,0,0,0xa},
         {"iphlpapi.dll","AllocateAndGetTcpExTableFromStack",5,0,0,0x1a},
+        {"iphlpapi.dll","SetIpTTL",1,0,0,1},{"iphlpapi.dll","SetIpStatistics",1},{"iphlpapi.dll","SetIpStatisticsEx",2,0,0,2},
         {"iphlpapi.dll","GetIpStatistics",1},{"iphlpapi.dll","GetIpStatisticsEx",2,0,0,0x2},{"iphlpapi.dll","GetIcmpStatistics",1},{"iphlpapi.dll","GetIcmpStatisticsEx",2,0,0,0x2},
         {"iphlpapi.dll","GetTcpStatistics",1},{"iphlpapi.dll","GetTcpStatisticsEx",2,0,0,0x2},{"iphlpapi.dll","GetUdpStatistics",1},{"iphlpapi.dll","GetUdpStatisticsEx",2,0,0,0x2},
         // iphelper_tables2.inc
-        {"iphlpapi.dll","GetIfEntry2Ex",2,0,0,0x1},{"iphlpapi.dll","GetIpInterfaceEntry",1},{"iphlpapi.dll","GetIpInterfaceTable",2,0,0,0x1},
-        {"iphlpapi.dll","GetIpForwardTable2",2,0,0,0x1},{"iphlpapi.dll","GetIpNetTable2",2,0,0,0x1},
+        {"iphlpapi.dll","SetIpInterfaceEntry",1},{"netio.sys","SetIpInterfaceEntry",1},{"netio.sys","NotifyIpInterfaceChange",5,0,0,0x9},
+        {"iphlpapi.dll","GetIpInterfaceEntry",1},{"netio.sys","GetIpInterfaceEntry",1},
+        {"iphlpapi.dll","GetIpInterfaceTable",2,0,0,0x1},{"netio.sys","GetIpInterfaceTable",2,0,0,0x1},
+        {"iphlpapi.dll","GetIpForwardEntry2",1},{"netio.sys","GetIpForwardEntry2",1},
+        {"netio.sys","GetIpForwardTable2",2,0,0,0x1},{"iphlpapi.dll","GetIpForwardTable2",2,0,0,0x1},
         {"iphlpapi.dll","GetTcpTable2",3,0,0,0x4},{"iphlpapi.dll","GetTcp6Table",3,0,0,0x4},{"iphlpapi.dll","GetTcp6Table2",3,0,0,0x4},
         {"iphlpapi.dll","GetOwnerModuleFromTcpEntry",4,0,0,0x2},{"iphlpapi.dll","GetOwnerModuleFromTcp6Entry",4,0,0,0x2},
         {"iphlpapi.dll","GetOwnerModuleFromUdpEntry",4,0,0,0x2},{"iphlpapi.dll","GetOwnerModuleFromUdp6Entry",4,0,0,0x2},
-        {"iphlpapi.dll","GetOwnerModuleFromPidAndInfo",5,0,0,0x5},{"iphlpapi.dll","CreateSortedAddressPairs",7,0,0,0x1a},
+        {"iphlpapi.dll","GetOwnerModuleFromPidAndInfo",5,0,0,0x5},{"iphlpapi.dll","CreateSortedAddressPairs",7,0,0,0x1a},{"netio.sys","CreateSortedAddressPairs",7,0,0,0x1a},
         {"iphlpapi.dll","NotifyIpInterfaceChange",5,0,0,0x9},{"iphlpapi.dll","NotifyRouteChange2",5,0,0,0x9},{"iphlpapi.dll","NotifyUnicastIpAddressChange",5,0,0,0x9},
+        {"netio.sys","NotifyUnicastIpAddressChange",5,0,0,0x9},{"netio.sys","NotifyStableUnicastIpAddressTable",5,0,0,1},
+        {"netio.sys","NotifyRouteChange2",5,0,0,0x9},{"netio.sys","CancelMibChangeNotify2",1},
         {"iphlpapi.dll","CancelMibChangeNotify2",1},{"iphlpapi.dll","NotifyStableUnicastIpAddressTable",5,0,0,0x1},
         {"iphlpapi.dll","GetRTTAndHopCount",4,0,0,0x5}};
     return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_iphelper_extras(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;
-    const auto finish=[&](std::uint64_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
+    const auto finish=[&](std::uint64_t value){arg.return_to(state,mib_status(service,value));return std::optional<std::uint32_t>{};};
     const auto d=[&](unsigned i){return static_cast<std::uint32_t>(arg(i));};
     const unsigned unit=x86_?4:8;
     const auto config=[&]()->NetworkConfiguration*{auto& c=*runtime_.network.configuration;return refresh_configuration(c,runtime_.network.external_io,false,false)?&c:nullptr;};
     try{
 #include "iphelper_tables2.inc"
+if(name=="SetIpTTL" || name=="SetIpStatistics" || name=="SetIpStatisticsEx"){
+    const bool ttl_only=name=="SetIpTTL";
+    const auto family=name=="SetIpStatisticsEx"?d(1):2u;
+    if((!ttl_only && !arg(0)) || (family!=2 && family!=23))return finish(87);
+    GlobalIpSettings change{UINT32_MAX,d(0)};
+    if(!ttl_only){
+        const auto address=arg(0);
+        change.forwarding=static_cast<unsigned>(memory.load(GuestAddress{address},32));
+        change.hops=static_cast<unsigned>(memory.load(GuestAddress{address+4},32));
+    }
+    if(change.forwarding!=1 && change.forwarding!=2 && change.forwarding!=UINT32_MAX)return finish(87);
+    if((ttl_only || change.hops!=UINT32_MAX) && (!change.hops || change.hops>255))return finish(87);
+    if(!runtime_.network.external_io)throw HostCallFault("compare 不支援沙箱 IP 全域設定異動");
+    initialize_tokens();
+    if(!elevated_administrator(runtime_.token_objects.at(effective_token_id())))return finish(5);
+    // 查詢核心協定是否已載入。介面可能暫時沒有配置位址。
+    StackDirectory probe{::socket(family==2?AF_INET:AF_INET6,SOCK_DGRAM,0)};
+    if(probe.fd<0)return finish(errno==EAFNOSUPPORT || errno==EPROTONOSUPPORT?50:31);
+    GlobalIpSettings result;
+    return finish(global_ip_settings(open_network_state_directory("ip-global"),family,result,&change));
+}
+
         if(name=="GetFriendlyIfIndex")return finish(d(0)&0x00ffffffU);
         if(name=="ConvertGuidToStringA" || name=="ConvertGuidToStringW"){
             if(!arg(0) || !arg(1))return finish(87);std::array<std::uint8_t,16> guid{};memory.read(GuestAddress{arg(0)},guid);
@@ -116,25 +144,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_iphelper_extras(GuestState&
         }
         if(name=="GetBestRoute"){
             if(!arg(2))return finish(87);memory.check(GuestAddress{arg(2)},56,Access::Write);
-            const auto size_cell=allocate_heap(memory,4);if(!size_cell)return finish(8);memory.store(GuestAddress{size_cell},32,0);
-            std::uint64_t buffer=0;std::uint32_t status=0;
-            for(unsigned attempt=0;attempt<4;++attempt){
-                status=static_cast<std::uint32_t>(nested_service(state,memory,"iphlpapi.dll","GetIpForwardTable",{buffer,size_cell,0}));
-                if(status!=122)break;if(buffer)(void)free_heap(memory,buffer,state);buffer=allocate_heap(memory,memory.load(GuestAddress{size_cell},32));if(!buffer){status=8;break;}
-            }
-            std::optional<std::array<std::uint8_t,56>> best;unsigned best_length=0;std::uint32_t best_metric=UINT32_MAX;
-            if(!status && buffer){
-                const auto rows=static_cast<std::uint32_t>(memory.load(GuestAddress{buffer},32));const auto destination=d(0);
-                for(std::uint32_t i=0;i<rows;++i){
-                    std::array<std::uint8_t,56> row{};memory.read(GuestAddress{buffer+4+i*56ULL},row);
-                    const auto word=[&](unsigned at){return static_cast<std::uint32_t>(row[at])|static_cast<std::uint32_t>(row[at+1])<<8|static_cast<std::uint32_t>(row[at+2])<<16|static_cast<std::uint32_t>(row[at+3])<<24;};
-                    const auto net=word(0),mask=word(4),metric=word(36);if((destination&mask)!=(net&mask))continue;
-                    const auto length=static_cast<unsigned>(std::popcount(mask));if(!best || length>best_length || (length==best_length && metric<best_metric)){best=row;best_length=length;best_metric=metric;}
-                }
-            }
-            if(buffer)(void)free_heap(memory,buffer,state);(void)free_heap(memory,size_cell,state);
-            if(status)return finish(status);if(!best)return finish(1231);
-            memory.write(GuestAddress{arg(2)},*best);return finish(0);
+            auto* c=config();if(!c)return finish(232);
+            std::array<std::uint8_t,28> dest{},src{};dest[0]=src[0]=2;
+            route_put(dest,4,d(0));route_put(src,4,d(1));
+            const auto route=best_ip_route(*c,0,0,d(1)?std::span<const std::uint8_t>(src):std::span<const std::uint8_t>{},dest);
+            if(route.status)return finish(route.status);
+            const auto* iface=neighbor_interface(*c,0,route_field<unsigned>(route.row,8));
+            if(!iface)return finish(1168);
+            IpInterfaceSettings settings;
+            if(runtime_.network.external_io)if(auto e=settings.snapshot(open_network_state_directory("ip-interfaces")))return finish(e);
+            memory.write(GuestAddress{arg(2)},old_forward(route.row,*iface,settings.metric(*iface,2)));return finish(0);
         }
         if(name.find("Statistics")!=std::string_view::npos){
             const bool ex=name.ends_with("Ex");const auto family=ex?d(1):2U;if(!arg(0) || (family!=2 && family!=23))return finish(87);const bool v6=family==23;
@@ -158,12 +177,30 @@ std::optional<std::uint32_t> WindowsServices::invoke_iphelper_extras(GuestState&
                 memory.check(GuestAddress{arg(0)},92,Access::Write);
                 auto values=host?host_network_statistics::ip(v6).value_or(std::array<std::uint32_t,23>{}):std::array<std::uint32_t,23>{};
                 if(!host){values[0]=2;values[1]=v6?64:128;values[13]=60;}
+                else{
+                    GlobalIpSettings settings;
+                    if(auto error=global_ip_settings(open_network_state_directory("ip-global"),family,settings))return finish(error);
+                    if(settings.forwarding)values[0]=settings.forwarding;
+                    if(settings.hops)values[1]=settings.hops;
+                }
                 if(const auto c=config()){
-                    std::uint32_t addresses=0,routes=0;for(const auto& item:c->interfaces){std::set<std::vector<std::uint8_t>> prefixes;
-                        for(const auto& a:item.addresses)if(a.bytes.size()==(v6?16U:4U)){++addresses;if(v6){auto p=a.bytes;for(std::size_t b=a.prefix;b<128;++b)p[b/8]=static_cast<std::uint8_t>(p[b/8]&~(0x80U>>(b%8)));prefixes.insert(p);}}
-                        if(v6)routes+=static_cast<std::uint32_t>(prefixes.size()+item.ipv6_gateways.size());}
-                    if(!v6){const auto forward=table("GetIpForwardTable",{0});routes=forward?entries(*forward):0;}
-                    values[20]=static_cast<std::uint32_t>(c->interfaces.size());values[21]=addresses;values[22]=routes;
+                    UnicastStore unicast;
+                    {
+                        StackDirectory dir{host?open_network_state_directory("ip-unicast"):-1};
+                        if(auto error=unicast.load(dir.fd,*c,host))return finish(error);
+                    }
+                    std::set<unsigned> interfaces;
+                    unsigned addresses=0;
+                    for(const auto& [key,row]:unicast.visible){
+                        if(row[0]!=family)continue;
+                        interfaces.insert(key.first);
+                        ++addresses;
+                    }
+                    std::vector<ForwardRow> routes;
+                    if(auto error=route_table_rows(*c,static_cast<std::uint16_t>(family),routes))return finish(error);
+                    values[20]=static_cast<unsigned>(interfaces.size());
+                    values[21]=addresses;
+                    values[22]=static_cast<unsigned>(routes.size());
                 }
                 store(values);return finish(0);
             }

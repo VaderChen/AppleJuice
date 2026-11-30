@@ -445,7 +445,7 @@ std::optional<std::uint32_t> WindowsServices::resume_mdi_move(GuestState& state,
     if(!gui_.windows.contains(move.window))finish();
     else if(move.stage==GuiMdiMove::Stage::Message) {
         if(value==0 || static_cast<std::uint32_t>(value)==UINT32_MAX) {
-            if(!value){GuiMessage quit{0,memory.load(GuestAddress{move.message_buffer+(x86_?8U:16U)},x86_?32:64),0,18};quit.thread=move.thread;enqueue_gui_message(quit);}
+            if(!value)post_gui_quit(move.thread,static_cast<std::uint32_t>(memory.load(GuestAddress{move.message_buffer+(x86_?8U:16U)},32)));
             finish();
         } else {
             const auto message=mdi_message(memory,move.message_buffer,x86_);

@@ -48,7 +48,7 @@ bool WindowsServices::promote_pointer_message(std::uint64_t window,std::uint64_t
     if(!pointer_input_)return false;auto& bridge=*pointer_input_;
     const auto delivered=bridge.delivered.find(threads_.current);if(delivered==bridge.delivered.end())return false;
     const auto found=bridge.packets.find(delivered->second);if(found==bridge.packets.end())return false;
-    const auto& packet=found->second;
+    const auto& packet=found->second.pointer();
     if(packet.id!=(wparam&0xffffU) || !(packet.flags&0x2000U) || packet.window!=window)return false;
     const auto device=bridge.devices.find(packet.device);if(device==bridge.devices.end() || device->second.device.type>3)return false;
     const bool touch=device->second.device.type==3;
@@ -166,22 +166,22 @@ bool WindowsServices::match_gui_hotkey(const GuiMessage& message){
     }
     return consumed;
 }
-bool WindowsServices::translate_gui_key(const GuiMessage& message){
+bool WindowsServices::translate_gui_key(const GuiMessage& message,std::uint32_t flags){
     if(message.message!=0x100 && message.message!=0x104 && message.message!=0x101 && message.message!=0x105)return false;
     std::u16string text;
     if(message.wparam==0xe7){
         if(message.message==0x100 || message.message==0x104)text.push_back(static_cast<char16_t>(message.lparam>>16));
     }else {
         const auto scan=static_cast<std::uint32_t>((message.lparam>>16)&255U)|((message.lparam&0x1000000U)?0x100U:0)|((message.message==0x101 || message.message==0x105)?0x8000U:0);
-        text=windows_key_text(static_cast<std::uint32_t>(message.wparam),scan,threads_.input_queue(threads_.current).keys,0,gui_.keyboard_translation[threads_.current]);
+        text=windows_key_text(static_cast<std::uint32_t>(message.wparam),scan,threads_.input_queue(threads_.current).keys,flags&5U,gui_.keyboard_translation[threads_.current]);
     }
     // 字元訊息沿用剛取出之按鍵訊息的輸入來源（GetCurrentInputMessageSource）。
     const auto& translating=threads_.items.at(threads_.current);
-    for(const auto character:text){GuiMessage output{message.window,character,message.wparam==0xe7?((message.lparam&65535U)|(message.message==0x104?0x20000000U:0)):message.lparam,message.message==0x104?0x106U:0x102U};output.thread=message.thread;
+    for(const auto character:text){GuiMessage output{message.window,character,message.wparam==0xe7?((message.lparam&65535U)|(message.message==0x104?0x20000000U:0)):message.lparam,message.message==0x104?0x106U:0x102U};output.thread=threads_.current;
         if(translating.message_source_device==1){output.source_device=1;output.source_origin=translating.message_source_origin;}
         enqueue_gui_message(std::move(output));}
-    // Win32 對四種 key message 回傳 TRUE，即使此鍵沒有產生字元。
-    return true;
+    // 延伸入口的位元 1 要求回報本次是否真的投遞了字元。
+    return !(flags&2U) || !text.empty();
 }
 void WindowsServices::swap_gui_mouse_buttons(const GuestMemory& memory,GuiMessage& message) const {
     // SwapMouseButton：左右鍵訊息（含非用戶區）互換，MK_LBUTTON／MK_RBUTTON 互換；非同步按鍵狀態與 Raw Input 仍是實體按鍵。

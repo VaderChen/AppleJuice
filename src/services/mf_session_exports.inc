@@ -17,6 +17,7 @@ if(name=="MFCreateMediaSession"){
 }else if(name=="MFPutWorkItem" || name=="MFPutWorkItem2" || name=="MFPutWorkItemEx" || name=="MFPutWorkItemEx2"){
     // 工作佇列共用 MF 工作執行緒，由 poll_media_foundation 派送；Invoke 不在呼叫端執行緒重入。
     // 標準佇列（MFASYNC_CALLBACK_QUEUE_*）或仍有參照的使用者佇列；其他識別碼回報 MF_E_INVALID_WORKQUEUE。
+    require(bridge.work_queues_available(),shutdown);
     const auto queue=d(0);require(queue<=8 || bridge.queues.contains(queue),0xc00d36ffU);
     const unsigned shift=name.ends_with('2')?1U:0U;std::uint64_t result_pointer=0;
     if(name.starts_with("MFPutWorkItemEx")){
@@ -25,7 +26,9 @@ if(name=="MFCreateMediaSession"){
         require(arg(1+shift)!=0,pointer_error);(void)foreign_method(arg(1+shift),4);
         result_pointer=make(mf::Async);auto completion=object(result_pointer,mf::Async);hold(arg(1+shift));hold(arg(2+shift));completion->callback=arg(1+shift);completion->state=arg(2+shift);
     }
-    const auto callback=object(result_pointer,mf::Async)->callback;bridge.work_items.push_back({result_pointer,foreign_method(callback,4),callback,queue});
+    const auto callback=object(result_pointer,mf::Async)->callback;
+    const auto priority=shift?static_cast<std::int32_t>(d(1)):0;
+    bridge.enqueue({result_pointer,foreign_method(callback,4),callback,queue,priority},runtime_.clock_ticks);
 }else if(name=="SessionPump"){
     session_pump(object(arg(0),mf::Session),arg(0));
 }else if(name=="SessionPumpDone"){

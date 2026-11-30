@@ -1,4 +1,5 @@
 #include "x64arm/windows_services.hpp"
+#include "crt_bounded_length.hpp"
 #include <algorithm>
 #include <functional>
 #include <set>
@@ -15,7 +16,8 @@ std::span<const WindowsServiceDescriptor> safearray_service_descriptors(){
         {"oleaut32.dll","SafeArrayLock",1},{"oleaut32.dll","SafeArrayUnlock",1},{"oleaut32.dll","SafeArrayAccessData",2},{"oleaut32.dll","SafeArrayUnaccessData",1},
         {"oleaut32.dll","SafeArrayGetElement",3},{"oleaut32.dll","SafeArrayPutElement",3},{"oleaut32.dll","SafeArrayPtrOfIndex",3},
         {"oleaut32.dll","SafeArrayCopy",2},{"oleaut32.dll","SafeArrayCopyData",2},{"oleaut32.dll","SafeArrayRedim",2},
-        {"oleaut32.dll","SafeArraySetIID",2},{"oleaut32.dll","SafeArrayGetIID",2}
+        {"oleaut32.dll","SafeArraySetIID",2},{"oleaut32.dll","SafeArrayGetIID",2},
+        {"activeds.dll","ADsBuildVarArrayStr",3,0,0,2},{"activeds.dll","ADsBuildVarArrayInt",3,0,0,2}
     };return table;
 }
 namespace {
@@ -52,7 +54,16 @@ public:
     }
     void own_array(const ArrayView& a){const auto i=state.arrays.find(a.address);if(i==state.arrays.end() || i->second.data!=a.data)throw ArrayError{invalid};}
     void add_callback(std::uint64_t object,unsigned method){if(!object)return;if(callbacks.size()>=65536)throw ArrayError{oom};const auto target=load(load(object,bits)+method*unit,bits);executable(target);callbacks.push_back({target,{object}});}
-    std::uint64_t bstr_copy(std::uint64_t p){if(!p)return 0;const auto length=load(p-4,32);if(length>WindowsServices::output_limit-10)throw ArrayError{oom};const auto target=alloc(length+10);store(target,32,0x52545342);store(target+4,32,length);copy_bytes(target+8,p,length);return target+8;}
+    std::uint64_t bstr_from_bytes(std::uint64_t p, std::uint64_t length) {
+        if (length > WindowsServices::output_limit - 10) throw ArrayError{oom};
+        const auto target = alloc(length + 10);
+        store(target,32,0x52545342);
+        store(target+4,32,length);
+        if (length) memory.move(GuestAddress{target+8},GuestAddress{p},length);
+        store(target+8+length,16,0);
+        return target + 8;
+    }
+    std::uint64_t bstr_copy(std::uint64_t p){return p?bstr_from_bytes(p,load(p-4,32)):0;}
     void bstr_validate(std::uint64_t p,bool clearing){if(!p)return;const auto length=load(p-4,32);if(length>WindowsServices::output_limit-10)throw ArrayError{oom};memory.check(GuestAddress{p},length,Access::Read);if(clearing && (!owned(p-8) || load(p-8,32)!=0x52545342))throw ArrayError{invalid};}
     void validate_value(unsigned type,std::uint64_t p,bool clearing,unsigned depth,std::set<std::uint64_t>& chain){
         if(depth>32)throw ArrayError{invalid};if(type==12){const auto vt=static_cast<unsigned>(load(p,16));if(vt&0x9000)throw ArrayError{badtype};const auto base=vt&0xfff;if(base==15 || (base>23 && base!=36) || ((vt&0x6000) && base<=1))throw ArrayError{badtype};if(vt&0x4000)return;if(vt&0x2000){validate_array(load(p+8,bits),clearing,depth+1,chain);return;}if(base==0 || base==1)return;if(base==12 || base==36)throw ArrayError{notimpl};(void)element_size(base);validate_value(base,p+(base==14?0:8),clearing,depth+1,chain);return;}
@@ -70,6 +81,41 @@ public:
         state.arrays.emplace(p,SafeArrayState::Allocation{dims,0});return p;
     }
     void allocate_data(std::uint64_t p){const auto a=view(p,false);own_array(a);if(a.data || !a.size)throw ArrayError{invalid};const auto data=alloc(a.count*a.size);store(p+(unit==4?12:16),bits,data);state.arrays.at(p).data=data;}
+    std::uint64_t vector_descriptor(unsigned type, std::uint32_t lower, std::uint32_t count) {
+        const auto p = descriptor(type, 1);
+        store(p+header,32,count);
+        store(p+header+4,32,lower);
+        store(p+2,16,load(p+2,16)|0x10);
+        return p;
+    }
+    void adsi_variant_array(std::uint64_t source, std::uint32_t count, std::uint64_t output, bool strings) {
+        constexpr std::uint32_t bad_parameter = 0x80005008U;
+        if (!output) throw ArrayError{bad_parameter};
+        memory.fill(GuestAddress{output}, 0, variant_size);
+        if (!source && count) throw ArrayError{bad_parameter};
+        if (count > WindowsServices::output_limit / variant_size) throw ArrayError{oom};
+        const unsigned stride = strings ? unit : 4U;
+        if (count) memory.check(GuestAddress{source}, std::uint64_t{count} * stride, Access::Read);
+        const auto array = vector_descriptor(12, 0, count);
+        allocate_data(array);
+        auto item = state.arrays.at(array).data;
+        for (std::uint32_t i = 0; i < count; ++i, item += variant_size, source += stride) {
+            const auto value = load(source, stride * 8);
+            if (strings) {
+                if (!value) throw ArrayError{bad_parameter};
+                const auto limit = (WindowsServices::output_limit - 10) / 2;
+                const auto length = crt_bounded_length(memory, value, limit + 1, 2);
+                store(item+8, bits, bstr_from_bytes(value, length * 2));
+                store(item, 16, 8);  // VT_BSTR
+            } else {
+                store(item+8, 32, value);
+                store(item, 16, 3);  // VT_I4
+            }
+        }
+        // 全部元素建立後才交給呼叫端；中途失敗由 provisional 釋放描述元與字串。
+        store(output+8,bits,array);
+        store(output,16,0x200c);  // VT_ARRAY | VT_VARIANT
+    }
     void copy_value(unsigned type,unsigned size,std::uint64_t dst,std::uint64_t src,unsigned depth=0){
         if(depth>32)throw ArrayError{invalid};copy_bytes(dst,src,size);
         if(type==12){const auto vt=static_cast<unsigned>(load(src,16));if(vt&0x4000)return;if(vt&0x2000){store(dst+8,bits,clone(load(src+8,bits),depth+1));return;}const auto base=vt&0xfff;if(base==0 || base==1 || base==14)return;copy_value(base,element_size(base),dst+8,src+8,depth+1);}
@@ -92,8 +138,7 @@ std::uint64_t WindowsServices::create_safearray_bytes(GuestState& guest,GuestMem
     if(!safe_arrays_)safe_arrays_=std::make_shared<SafeArrayState>();ArrayOperations op(memory,*safe_arrays_,x86_);
     op.allocate=[&](std::uint64_t size){return allocate_heap(memory,size);};op.release=[&](std::uint64_t p){(void)free_heap(memory,p,guest);};
     try{
-        if(bytes.size()>output_limit)return 0;const auto array=op.descriptor(17,1);
-        op.store(array+op.header,32,bytes.size());op.store(array+op.header+4,32,0);op.store(array+2,16,op.load(array+2,16)|0x10);
+        if(bytes.size()>output_limit)return 0;const auto array=op.vector_descriptor(17,0,static_cast<std::uint32_t>(bytes.size()));
         op.allocate_data(array);const auto view=op.view(array);
         if(!bytes.empty())memory.write(GuestAddress{view.data},bytes);op.committed=true;return array;
     }catch(const ArrayError&){return 0;}catch(const std::bad_alloc&){return 0;}
@@ -106,6 +151,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_safearray(GuestState& guest
     std::uint64_t callback_lock=0;
     const auto done=[&](std::uint64_t result)->std::optional<std::uint32_t>{op.committed=true;if(!op.callbacks.empty()){if(callback_lock)op.store(callback_lock+8,32,op.load(callback_lock+8,32)+1);start_callbacks(guest,memory,std::move(op.callbacks),callback_lock?Continuation::SafeArrayOperation:Continuation::Return,callback_lock?callback_lock:result);return std::nullopt;}arg.return_to(guest,result);return std::nullopt;};
     try{
+        if (service.family == "activeds.dll") {
+            try { op.adsi_variant_array(arg(0), d(1), arg(2), name == "ADsBuildVarArrayStr"); }
+            catch (const MemoryFault&) { throw ArrayError{0x80004003U}; }
+            return done(0);
+        }
         if(name=="VariantClear" || name=="VariantCopy"){
             const bool copying=name=="VariantCopy";if(!arg(0) || (copying && !arg(1)))throw ArrayError{invalid};if(copying && arg(0)==arg(1))return done(0);
             memory.check(GuestAddress{arg(0)},op.variant_size,Access::Write);op.validate_element(12,arg(0),true);
@@ -114,9 +164,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_safearray(GuestState& guest
         }
         if(creating || name=="SafeArrayAllocDescriptor" || name=="SafeArrayAllocDescriptorEx"){
             const bool untyped=name=="SafeArrayAllocDescriptor",vector=name.find("Vector")!=std::string_view::npos;const auto type=untyped?0U:static_cast<std::uint16_t>(arg(0));const auto dims=untyped?d(0):vector?1:d(1);const auto output=creating?0:arg(untyped?1:2);if(!creating){if(!output)throw ArrayError{invalid};op.store(output,op.bits,0);}
-            const auto p=op.descriptor(type,dims);if(creating){
-                if(vector){op.store(p+op.header,32,d(2));op.store(p+op.header+4,32,d(1));op.store(p+2,16,op.load(p+2,16)|0x10);}
-                else {if(!arg(2))throw ArrayError{invalid};for(unsigned i=0;i<dims;++i)op.copy_bytes(p+op.header+i*8,arg(2)+(dims-i-1)*8,8);}
+            const auto p=vector?op.vector_descriptor(type,d(1),d(2)):op.descriptor(type,dims);if(creating){
+                if(!vector){if(!arg(2))throw ArrayError{invalid};for(unsigned i=0;i<dims;++i)op.copy_bytes(p+op.header+i*8,arg(2)+(dims-i-1)*8,8);}
                 if(name.ends_with("Ex") && arg(3)){if(type!=9 && type!=13)throw ArrayError{invalid};op.copy_bytes(p-16,arg(3),16);}op.allocate_data(p);return done(p);
             }op.store(output,op.bits,p);return done(0);
         }

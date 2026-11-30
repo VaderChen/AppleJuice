@@ -3,6 +3,7 @@
 #include "gui_window_menu.hpp"
 #include "gui_message_metadata.hpp"
 #include "gui_cursor_bounds.hpp"
+#include "service_callback_task.hpp"
 #include "windows_input_layout.hpp"
 #include "x64arm/windows_services.hpp"
 #include "gui_lifecycle_trace.hpp"
@@ -104,6 +105,16 @@ GuiMessage gui_read_message(const GuestMemory& memory, std::uint64_t address) {
     result.queued_time=static_cast<std::uint32_t>(memory.load(GuestAddress{address+(x86?16:32)},32));
     for(unsigned i=0;i<2;++i)result.queued_cursor[i]=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(memory.load(GuestAddress{address+(x86?20:36)+i*4},32)));
     return result;
+}
+void WindowsServices::post_gui_quit(std::uint64_t thread,std::uint32_t code){
+    const auto previous=std::find_if(gui_.queue.begin(),gui_.queue.end(),[&](const GuiMessage& item){
+        return item.queue_priority==gui_quit_priority && item.thread==thread;
+    });
+    if(previous!=gui_.queue.end())gui_.queue.erase(previous);
+    GuiMessage message{0,code,0,18};
+    message.thread=thread;
+    message.queue_priority=gui_quit_priority;
+    enqueue_gui_message(std::move(message));
 }
 void WindowsServices::enqueue_gui_message(GuiMessage message) {
     detail::peek_idle_invalidate(); // worker 的 PeekMessage 空閒快取：有新訊息入列即作廢
@@ -613,11 +624,7 @@ void WindowsServices::destroy_window(GuestState& state, GuestMemory& memory, std
         callbacks=activate_mdi(window.parent,next_mdi_child(window.parent,handle,false),memory);
     if(gui_.clipboard_owner==handle && !gui_.clipboard_ole_object && std::any_of(gui_.clipboard.begin(),gui_.clipboard.end(),[](const auto& entry){return !entry.second;}))
         callbacks.push_back({resolve("user32.dll","SendMessageW").value,{handle,0x306,0,0}});
-    const bool mdi_frame=std::any_of(gui_.windows.begin(),gui_.windows.end(),[&](const auto& item){return item.second.parent==handle && item.second.mdi.has_value();});
-    if(window.mdi || mdi_frame)for(const auto& [child,model]:gui_.windows)if(model.parent==handle)callbacks.push_back({resolve("user32.dll","DestroyWindow").value,{child}});
-    if(window.builtin && !window.mdi && !mdi_frame && (!window.procedure || !stock_gui_class(window.procedure).empty())){auto release=revoke_gui_drop_targets(memory,handle);callbacks.insert(callbacks.end(),release.begin(),release.end());erase_window(handle);start_callbacks(state,memory,std::move(callbacks),Continuation::Return,default_proc?0:1);return;}
-    const auto procedure=window.procedure;
-    callbacks.push_back({procedure,{handle,2,0,0}});callbacks.push_back({procedure,{handle,0x82,0,0}});
+    callbacks.push_back({resolve("internal-window","NotifyDestruction").value,{handle}});
     start_callbacks(state, memory, std::move(callbacks), default_proc ? Continuation::GuiDestroyDefault : Continuation::GuiDestroy, handle);
 }
 std::optional<std::uint32_t> WindowsServices::resume_gui(GuestState& state, GuestMemory& memory, const CallbackFrame& frame, std::uint64_t value) {
@@ -776,7 +783,8 @@ std::span<const WindowsServiceDescriptor> gui_core_service_descriptors(){
         {"user32.dll", "CreateWindowExW", 12},{"user32.dll", "CreateWindowExA", 12},{"user32.dll", "DefWindowProcW", 4},{"user32.dll", "DefWindowProcA", 4},
         {"user32.dll", "ShowWindow", 2},{"user32.dll", "AnimateWindow", 3},{"user32.dll", "OpenIcon", 1},{"user32.dll", "UpdateWindow", 1},
         {"user32.dll", "DestroyWindow", 1},{"user32.dll", "PostQuitMessage", 1},{"user32.dll", "GetMessageW", 4},{"user32.dll", "GetMessageA", 4},
-        {"user32.dll", "PeekMessageW", 5},{"user32.dll", "PeekMessageA", 5},{"user32.dll", "TranslateMessage", 1},{"user32.dll", "DispatchMessageW", 1},
+        {"internal-window", "NotifyDestruction", 1},
+        {"user32.dll", "PeekMessageW", 5},{"user32.dll", "PeekMessageA", 5},{"user32.dll", "TranslateMessage", 1},{"user32.dll", "TranslateMessageEx", 2,0,0,2},{"user32.dll", "DispatchMessageW", 1},
         {"user32.dll", "DispatchMessageA", 1},{"user32.dll", "SendMessageTimeoutA",7},{"user32.dll", "SendMessageTimeoutW",7},{"user32.dll", "SendMessageW", 4},
         {"user32.dll", "SendMessageA", 4},{"user32.dll", "SendMessageCallbackA", 6},{"user32.dll", "SendMessageCallbackW", 6},{"user32.dll", "SendNotifyMessageA", 4},
         {"user32.dll", "SendNotifyMessageW", 4},{"user32.dll", "WaitMessage", 0},{"user32.dll", "PostThreadMessageW", 4},{"user32.dll", "PostThreadMessageA", 4},
@@ -787,6 +795,44 @@ std::span<const WindowsServiceDescriptor> gui_core_service_descriptors(){
     };return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service) {
+    if(service.symbol=="NotifyDestruction"){
+        return nested_continuation(state,memory,"NotifyDestruction",[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+            const WindowsCall call(s,m,service);
+            const auto handle=call(0);
+            const auto destroy=resolve("user32.dll","DestroyWindow").value;
+            const auto send=resolve("user32.dll","SendMessageW").value;
+            // 每一階段都重查視窗程序與親屬關係。回呼可以銷毀、改掛或重新 subclass 其他視窗。
+            const auto notify=[&](std::uint32_t message)->service_callback::Task<bool>{
+                const auto self=gui_.windows.find(handle);
+                if(self==gui_.windows.end())co_return false;
+                const auto& w=self->second;
+                if(w.procedure && (!w.builtin || w.mdi || stock_gui_class(w.procedure).empty()))
+                    (void)co_await service_callback::call(w.procedure,{handle,message,0,0});
+                co_return gui_.windows.contains(handle);
+            };
+            for(const bool owned:{true,false}){
+                if(!owned && !(co_await notify(2)))break; // WM_DESTROY 時仍可存取子視窗。
+                std::vector<std::uint64_t> dependents;
+                for(const auto& [child,w]:gui_.windows)
+                    if(child!=handle && (owned?w.owner:w.parent)==handle)dependents.push_back(child);
+                for(const auto child:dependents){
+                    const auto found=gui_.windows.find(child);
+                    if(found==gui_.windows.end() || found->second.destroying || (owned?found->second.owner:found->second.parent)!=handle)continue;
+                    if(found->second.thread==threads_.current){
+                        (void)co_await service_callback::call(destroy,{child});
+                    }else if(owned){
+                        found->second.owner=0;
+                        publish_gui_window(child);
+                    }else{
+                        (void)co_await service_callback::call(send,{child,gui_destroy_child_message,handle,0});
+                    }
+                }
+            }
+            (void)co_await notify(0x82); // WM_NCDESTROY 在子視窗釋放後送出。
+            call.return_to(s,1);
+            co_return std::nullopt;
+        });
+    }
     if(service.symbol=="InvalidateRect" || service.symbol=="InvalidateRgn")return invoke_graphics_compat(state,memory,service);
     const bool sends_message=service.symbol.starts_with("SendMessage") || service.symbol.starts_with("SendNotifyMessage");
     const bool post=service.symbol.starts_with("PostMessage");
@@ -856,7 +902,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, Gues
         const auto& window=gui_.windows.at(msg.window);const auto procedure=window.procedure;
         start_callbacks(state, memory, {{procedure, {msg.window, msg.message, msg.wparam, msg.lparam}}}, continuation, value);
     };
-    if (symbol == "PostQuitMessage" && gui_.queue.size() >= 10000) throw HostCallFault("GUI 訊息佇列超過上限");
     std::uint64_t result = 0;
     if (symbol.starts_with("RegisterClass")) {
         const auto address = arg(0); const bool extended = symbol.starts_with("RegisterClassEx");const GuiClassAbi abi{x86_,extended};
@@ -905,7 +950,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, Gues
                 if(!window.parent)window.menu=arg(9);
                 window.enabled=(arg(3)&0x8000000U)==0;
                 window.instance = arg(10); window.style = static_cast<std::uint32_t>(arg(3)); window.ex_style = static_cast<std::uint32_t>(arg(0));
-                if(!window.parent && !window.owner && gui_.process_default_layout)window.ex_style|=0x400000U;
+                if(!window.parent && !window.owner && (gui_.process_default_layout&1U))window.ex_style|=0x400000U;
                 if(window.parent && gui_.windows.contains(window.parent) && (gui_.windows.at(window.parent).ex_style&0x500000U)==0x400000U)window.ex_style|=0x400000U;
                 window.initial_size_pending=(window.style&0xc0000000U)==0;
                 if(gui_create_show_late() && (window.style&0x10000000U)){window.style&=~0x10000000U;window.show_after_create=true;}
@@ -941,7 +986,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, Gues
                 return start_gui_creation(state,memory,{std::move(plan)});
             }
         }
-    } else if (symbol == "PostQuitMessage") { GuiMessage message{0,static_cast<std::uint32_t>(arg(0)),0,18};message.thread=threads_.current;enqueue_gui_message(message); }
+    } else if (symbol == "PostQuitMessage") {post_gui_quit(threads_.current,dword(0));}
     else if (symbol.starts_with("GetMessage") || symbol.starts_with("PeekMessage")) {
         const bool peek = symbol.starts_with("PeekMessage");
         // PeekMessage 旗標：bit 0 PM_REMOVE、bit 1 PM_NOYIELD（不讓出，無作用），高 16 位元為 PM_QS_* 的佇列類別遮罩（0 為全部，
@@ -964,7 +1009,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, Gues
                 auto found=gui_.queue.end();
                 for(auto it=gui_.queue.begin();it!=gui_.queue.end();++it)
                     if(gui_message_matches(*it,threads_.current,arg(1),dword(2),dword(3)) && selected(*it) &&
-                       (found==gui_.queue.end() || it->queue_priority<found->queue_priority))found=it;
+                       (found==gui_.queue.end() || gui_retrieval_priority(it->queue_priority)<gui_retrieval_priority(found->queue_priority)))found=it;
                 if (found != gui_.queue.end()) {
                     if(remove){
                         consume_gui_input(*found);consume_shell_message(*found);
@@ -990,9 +1035,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, Gues
                 wait_gui_input(state,memory,std::move(wait));return std::nullopt;
             }
         }
-    } else if (symbol == "TranslateMessage") {
+    } else if (symbol == "TranslateMessage" || symbol=="TranslateMessageEx") {
         const auto msg=gui_read_message(memory,arg(0));
-        if(gui_.queue.size()>=9998)fail(1816);else result=translate_gui_key(msg)?1:0;
+        const auto flags=symbol=="TranslateMessageEx"?dword(1):0U;
+        if(flags&~7U)fail(1004);
+        else if(gui_.queue.size()>=9998)fail(1816);else result=translate_gui_key(msg,flags)?1:0;
     } else if (symbol.starts_with("DispatchMessage")) {
         auto msg = gui_read_message(memory, arg(0));
         trace_gui_input(trace_services_,"dispatch",msg,threads_.current,runtime_.clock_ticks);
@@ -1005,6 +1052,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, Gues
             callback.user_mode_callback=true;start_callbacks(state,memory,{std::move(callback)},Continuation::Return,0);return std::nullopt;
         }
         if (gui_.windows.contains(msg.window)) { dispatch(msg); return std::nullopt; }
+        if(msg.window)fail(1400);
     } else if(symbol.starts_with("PostThreadMessage")) {
         const auto id=thread_from_identifier(dword(0));const auto thread=threads_.items.find(id);
         if(gui_.exiting_message_threads.contains(id))result=1;

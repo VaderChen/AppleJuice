@@ -219,18 +219,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_icu_collation(GuestState& s
         if(!address)return std::nullopt;return read_ansi(memory,address,1024);};
 
     // ---- 沒有 UErrorCode 的入口 ----
-    if(name=="u_uastrncpy"){
-        // 預設碼頁（Windows 的 icu.dll 為系統 ANSI 碼頁）位元組字串轉為 UTF-16；不足 n 個字元時補 NUL 結尾，滿 n 個不補。
-        const auto destination=call(0),source=call(1);const auto limit=i(2);
-        if(!destination || limit<=0)return finish(destination);
-        std::string bytes;
-        for(std::int32_t n=0;n<limit;++n){const auto byte=static_cast<char>(memory.load(GuestAddress{source+static_cast<std::uint64_t>(n)},8));if(!byte)break;bytes.push_back(byte);}
-        auto text=ansi_to_utf16_lossy(bytes);
-        if(text.size()>static_cast<std::size_t>(limit))text.resize(static_cast<std::size_t>(limit));
-        if(text.size()<static_cast<std::size_t>(limit))text.push_back(u'\0');
-        memory.write(GuestAddress{destination},icu_bytes(text.data(),text.size()));
-        return finish(destination);
-    }
     const auto close=[&](auto& map){
         const auto found=map.find(call(0));
         if(found!=map.end()){

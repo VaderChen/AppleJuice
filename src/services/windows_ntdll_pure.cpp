@@ -1,6 +1,7 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include "guest_counted_string.hpp"
+#include "x64arm/windows_version.hpp"
 #include "message_digest.hpp"
 #include <algorithm>
 #include <array>
@@ -120,6 +121,7 @@ std::span<const WindowsServiceDescriptor> ntdll_pure_service_descriptors(){
         {"ntdll.dll","RtlImageNtHeader",1},{"ntdll.dll","RtlImageDirectoryEntryToData",4,0,0,0x6},{"ntdll.dll","RtlImageRvaToSection",3,0,0,0x4},
         {"ntdll.dll","RtlImageRvaToVa",4,0,0,0x4},{"ntdll.dll","RtlAddressInSectionTable",3,0,0,0x4},
         // 程序與執行緒狀態
+        {"ntdll.dll","RtlGetSuiteMask",0},{"ntoskrnl.exe","RtlGetSuiteMask",0},
         {"ntdll.dll","RtlGetNtProductType",1},{"ntdll.dll","RtlGetNtGlobalFlags",0},{"ntdll.dll","RtlIsCurrentProcess",1},{"ntdll.dll","RtlIsCurrentThread",1},
         {"ntdll.dll","RtlSetLastWin32ErrorAndNtStatusFromNtStatus",1,0,0,0x1},
     };return table;
@@ -794,9 +796,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_pure(GuestState& stat
             const auto section=section_for(nt,rva);if(!section)return done(0);
             return done(base+rva-memory.load(GuestAddress{section+12},32)+memory.load(GuestAddress{section+20},32));
         }
+        if(name=="RtlGetSuiteMask")return done(memory.load(GuestAddress{X64ARM_SHARED_SUITE_MASK},32));
         if(name=="RtlGetNtProductType"){
-            // 與 GetVersionEx 的 wProductType（VER_NT_WORKSTATION）一致：NtProductWinNt＝1。
-            if(arg(0))memory.store(GuestAddress{arg(0)},32,1);return done(1);
+            if(arg(0))memory.store(GuestAddress{arg(0)},32,memory.load(GuestAddress{X64ARM_SHARED_PRODUCT_TYPE},32));
+            return done(1);
         }
         if(name=="RtlGetNtGlobalFlags")return done(memory.load(GuestAddress{peb_base_.value+(x86_?0x68U:0xbcU)},32));
         if(name=="RtlIsCurrentProcess"){

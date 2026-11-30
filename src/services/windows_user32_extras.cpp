@@ -248,7 +248,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_user32_extra(GuestState& st
     }
     if(name=="GetTitleBarInfo"){
         // TITLEBARINFO（44 位元組）：標題列矩形（螢幕座標、不含外框）與六個狀態：標題列、保留、最小化、最大化、說明、關閉。
-        auto* window=window_of(arg(0));if(!window)return done(0);if(!arg(1) || memory.load(GuestAddress{arg(1)},32)!=44){last_error_=87;return done(0);}
+        if(!arg(1)){last_error_=998;return done(0);}
+        try{
+            if(memory.load(GuestAddress{arg(1)},32)!=44){last_error_=87;return done(0);}
+            memory.check(GuestAddress{arg(1)+4},40,Access::Write);
+        }catch(const MemoryFault&){last_error_=998;return done(0);}
+        auto* window=window_of(arg(0));if(!window)return done(0);
         GuestScratch scratch(*this,memory,state);const auto rect=scratch.allocate(16),frame=scratch.allocate(16);
         if(!host("user32.dll","GetWindowRect",{arg(0),rect}))return done(0);memory.fill(GuestAddress{frame},0,16);
         (void)host("user32.dll","AdjustWindowRectEx",{frame,window->style,0,window->ex_style});
@@ -256,13 +261,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_user32_extra(GuestState& st
         const bool caption=(window->style&0x00C00000U)==0x00C00000U,tool=window->ex_style&0x80U;
         const auto caption_height=caption?static_cast<std::int32_t>(host("user32.dll","GetSystemMetrics",{tool?51U:4U})):0;
         const auto border_x=-at(frame,0),border_top=-at(frame,1)-caption_height;
-        const std::array<std::int32_t,4> bar{at(rect,0)+border_x,at(rect,1)+border_top,at(rect,2)-border_x,at(rect,1)+border_top+caption_height};
+        const auto icon_width=caption && !tool?static_cast<std::int32_t>(host("user32.dll","GetSystemMetrics",{30})):0;
+        const std::array<std::int32_t,4> bar{at(rect,0)+border_x+icon_width,at(rect,1)+border_top,at(rect,2)-border_x,at(rect,1)+border_top+caption_height};
         for(unsigned i=0;i<4;++i)memory.store(GuestAddress{arg(1)+4+i*4},32,static_cast<std::uint32_t>(bar[i]));
         constexpr std::uint32_t unavailable=1,invisible=0x8000,focusable=0x100000;
         const bool sysmenu=caption && (window->style&0x80000U),minimize=sysmenu && (window->style&0x20000U),maximize=sysmenu && (window->style&0x10000U);
         const bool help=sysmenu && (window->ex_style&0x400U) && !minimize && !maximize;
-        const std::array<std::uint32_t,6> states{caption?focusable|(gui_.active==arg(0)?0U:0U):invisible,0,
-            minimize?0U:maximize?unavailable:invisible,maximize?0U:minimize?unavailable:invisible,help?0U:invisible,sysmenu?0U:invisible};
+        const auto* cls=gui_class_record(window->class_name);
+        const bool no_close=cls && (cls->style&0x200U);
+        const std::array<std::uint32_t,6> states{focusable|(caption?0U:invisible),caption?invisible:0U,
+            minimize?0U:maximize?unavailable:invisible,maximize?0U:minimize?unavailable:invisible,help?0U:invisible,
+            sysmenu?(no_close?unavailable:0U):invisible};
         for(unsigned i=0;i<6;++i)memory.store(GuestAddress{arg(1)+20+i*4},32,states[i]);return done(1);
     }
     if(name=="GetWindowWord" || name=="SetWindowWord"){

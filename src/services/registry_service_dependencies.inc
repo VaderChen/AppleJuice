@@ -108,6 +108,7 @@ bool registry_dependent_service(const WindowsServiceDescriptor& service) {
     if(contains(type_library_service_descriptors()) && !one_of(name,{"QueryInterface","AddRef","Release"}) &&
        !name.starts_with("Release"))return true;
     if(family=="internal-dwrite" && name=="Factory.GetEudcFontCollection")return true;
+    if(family=="windowscodecs.dll" && one_of(name,{"WICMatchMetadataContent","DllRegisterServer","DllUnregisterServer"}))return true;
     if((family=="dinput.dll" || family=="dinput8.dll" || family=="avifil32.dll") &&
        one_of(name,{"DllRegisterServer","DllUnregisterServer"}))return true;
     if(family=="internal-dinput" && one_of(name,{"BuildActionMap","SetActionMap","ConfigureDevices","EnumDevicesBySemantics"}))return true;

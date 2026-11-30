@@ -35,6 +35,15 @@ inline int copy_accept_options(int source,int target){
         if(::getsockopt(source,SOL_SOCKET,option,value.data(),&size)<0 || ::setsockopt(target,SOL_SOCKET,option,value.data(),size)<0)return -1;
     }
     int value=0;socklen_t size=sizeof(value);if(::getsockopt(source,IPPROTO_TCP,TCP_NODELAY,&value,&size)<0 || ::setsockopt(target,IPPROTO_TCP,TCP_NODELAY,&value,size)<0)return -1;
+    sockaddr_storage local{};
+    socklen_t local_size=sizeof(local);
+    if(::getsockname(source,reinterpret_cast<sockaddr*>(&local),&local_size)<0)return -1;
+    if(local.ss_family==AF_INET || local.ss_family==AF_INET6){
+        const int level=local.ss_family==AF_INET?IPPROTO_IP:IPPROTO_IPV6;
+        const int option=local.ss_family==AF_INET?IP_TTL:IPV6_UNICAST_HOPS;
+        size=sizeof(value);
+        if(::getsockopt(source,level,option,&value,&size)<0 || ::setsockopt(target,level,option,&value,size)<0)return -1;
+    }
     const auto flags=::fcntl(source,F_GETFL),target_flags=::fcntl(target,F_GETFL);if(flags<0 || target_flags<0 || ::fcntl(target,F_SETFL,(target_flags&~O_NONBLOCK)|(flags&O_NONBLOCK))<0)return -1;
     return 0;
 }

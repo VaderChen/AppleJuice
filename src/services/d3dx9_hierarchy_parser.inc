@@ -18,7 +18,7 @@
             if(type=="template"){check(cursor<tokens.size());++cursor;skip();}
             else if(type=="Frame"){Frame child;if(!is("{"))child.name=tokens.at(cursor).text;brace();hierarchy_objects(hierarchy,&child);(frame?frame->children:hierarchy.frames).push_back(std::move(child));}
             else if(type=="FrameTransformMatrix"){check(frame!=nullptr);brace();for(auto& value:frame->transform){value=static_cast<float>(number());check(std::isfinite(value));}punctuation();check(is("}"));++cursor;}
-            else if(type=="Mesh"){Mesh value;mesh(value,identity);if(frame)frame->meshes.push_back(std::move(value));else{Frame root;root.meshes.push_back(std::move(value));hierarchy.frames.push_back(std::move(root));}}
+            else if(type=="Mesh"){Mesh value;value.source_token=cursor-1;mesh(value,identity,nullptr,false,true);if(frame)frame->meshes.push_back(std::move(value));else{Frame root;root.meshes.push_back(std::move(value));hierarchy.frames.push_back(std::move(root));}}
             else if(type=="Material"){const auto id=is("{")?std::string{}:tokens[cursor].text;auto value=material();if(!id.empty())named_materials[id]=std::move(value);}
             else if(type=="AnimationSet")animation_set(hierarchy);
             else if(type=="AnimTicksPerSecond"){brace();hierarchy.ticks_per_second=number();check(std::isfinite(hierarchy.ticks_per_second) && hierarchy.ticks_per_second>0);punctuation();check(is("}"));++cursor;}

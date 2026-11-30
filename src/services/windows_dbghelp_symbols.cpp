@@ -124,6 +124,52 @@ bool symbol_match(std::u16string_view text,std::u16string_view pattern,bool exac
     std::size_t width=1;char16_t literal=pattern[0];if(literal==u'\\' && pattern.size()>1){literal=pattern[1];width=2;}
     return fold(text[0])==fold(literal) && symbol_match(text.substr(1),pattern.substr(width),exact_case);
 }
+// srcsrv 的每一個檔案列都是同一種 opaque token；列舉與具名查詢共用區段邊界。
+template<class Visitor> void visit_source_tokens(std::span<const std::uint8_t> bytes,Visitor&& visit){
+    if(bytes.empty())return;
+    std::string_view rows(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+    bool files=false;
+    while(!rows.empty()){
+        const auto end=rows.find('\n');
+        auto row=rows.substr(0,end);
+        rows=end==rows.npos?std::string_view{}:rows.substr(end+1);
+        if(!row.empty() && row.back()=='\r')row.remove_suffix(1);
+        if(row.starts_with("SRCSRV:")){
+            if(files)break;
+            files=row.starts_with("SRCSRV: source files");
+        }else if(files && !row.empty() && !visit(row))break;
+    }
+}
+bool symbol_contains(const SymbolEntry& symbol,std::uint64_t address){
+    // PE 匯出符號的長度為零，仍可依精確位址查得。相減避免位址上界溢位。
+    return address==symbol.address || (address>symbol.address && address-symbol.address<symbol.size);
+}
+std::vector<std::uint8_t> symbol_name_bytes(const std::string& name,bool wide){
+    const auto unicode=utf8_to_utf16_lossy(name);
+    if(wide)return utf16_bytes(unicode);
+    const auto ansi=utf16_to_ansi(unicode);
+    std::vector<std::uint8_t> bytes(ansi.begin(),ansi.end());
+    bytes.push_back(0);
+    return bytes;
+}
+// 輸入緩衝與列舉回呼共用 SYMBOL_INFO(W) 的版面；開始派送客體回呼前先建立完整記錄。
+std::vector<std::uint8_t> symbol_record(const SymbolModule& module,const SymbolEntry& symbol,bool wide,
+                                        std::optional<std::uint32_t> caller_capacity={}){
+    const auto name=symbol_name_bytes(symbol.name,wide);
+    const auto length=name.size()/(wide?2U:1U)-1;
+    const std::size_t capacity=caller_capacity?*caller_capacity:length+1;
+    if(capacity>32768)throw SymbolFailure{87};
+    if(capacity && capacity<=length)throw SymbolFailure{122};
+    std::vector<std::uint8_t> record(84,0);
+    const auto put=[&](unsigned at,std::uint64_t value,unsigned size=4){
+        for(unsigned i=0;i<size;++i)record[at+i]=static_cast<std::uint8_t>(value>>(i*8));
+    };
+    put(0,88);put(24,symbol.index);put(28,symbol.size);put(32,module.image.base,8);
+    put(40,symbol.flags);put(56,symbol.address,8);put(72,symbol.tag);put(76,length);put(80,capacity);
+    if(capacity)record.insert(record.end(),name.begin(),name.end());
+    if(!caller_capacity && record.size()<88)record.resize(88);
+    return record;
+}
 SymbolModule* containing(SymbolSession& session,std::uint64_t address){
     const auto found=session.images.upper_bound(address);if(found==session.images.begin())return nullptr;
     auto& module=std::prev(found)->second;return address-module.image.base<module.image.size?&module:nullptr;
@@ -172,7 +218,7 @@ std::span<const WindowsServiceDescriptor> dbghelp_symbol_service_descriptors(){
         {"dbghelp.dll","SymSetContext",3},{"dbghelp.dll","SymSetScopeFromAddr",2,2},{"dbghelp.dll","SymSetScopeFromIndex",3,2,0,0x4},{"dbghelp.dll","SymSetScopeFromInlineContext",3,2,0,0x4},
         {"dbghelp.dll","SymAddrIncludeInlineTrace",2,2},{"dbghelp.dll","SymFromInlineContext",5,2,0,0x4},{"dbghelp.dll","SymFromInlineContextW",5,2,0,0x4},
         {"dbghelp.dll","SymEnumSymbols",5,2},{"dbghelp.dll","SymEnumSymbolsW",5,2},{"dbghelp.dll","SymSearch",9,0x22,0,0x10c},{"dbghelp.dll","SymSearchW",9,0x22,0,0x10c},
-        {"dbghelp.dll","SymEnumerateSymbols",4,0,0,0x2},{"dbghelp.dll","SymEnumerateSymbols64",4,2},
+        {"dbghelp.dll","SymEnumerateSymbols",4},{"dbghelp.dll","SymEnumerateSymbols64",4,2},
         {"dbghelp.dll","SymEnumerateModules",3},{"dbghelp.dll","SymEnumerateModules64",3},{"dbghelp.dll","SymEnumerateModulesW64",3},
         {"dbghelp.dll","MakeSureDirectoryPathExists",1},{"dbghelp.dll","GetTimestampForLoadedLibrary",1},{"dbghelp.dll","SearchTreeForFile",3},{"dbghelp.dll","SearchTreeForFileW",3},
         // 檔案工具（windows_dbghelp_files.cpp）
@@ -188,7 +234,11 @@ std::span<const WindowsServiceDescriptor> dbghelp_symbol_service_descriptors(){
         {"dbghelp.dll","SymGetTypeFromName",4,2},{"dbghelp.dll","SymGetTypeFromNameW",4,2},
         // 事件回呼（UserContext 在 64 版是 ULONG64）與 32 位元位址的函式入口回呼。
         {"dbghelp.dll","SymRegisterCallback",3},{"dbghelp.dll","SymRegisterCallback64",3,4},{"dbghelp.dll","SymRegisterCallbackW64",3,4},
-        {"dbghelp.dll","SymRegisterFunctionEntryCallback",3}
+        {"dbghelp.dll","SymRegisterFunctionEntryCallback",3},
+        {"dbghelp.dll","SymEnumProcesses",2},{"dbghelp.dll","SymEnumSourceFileTokens",3,2},
+        {"dbghelp.dll","SymEnumSym",4,2},
+        {"dbghelp.dll","SymEnumSymbolsForAddr",4,2},{"dbghelp.dll","SymEnumSymbolsForAddrW",4,2},
+        {"dbghelp.dll","SymEnumerateSymbolsW",4},{"dbghelp.dll","SymEnumerateSymbolsW64",4,2}
     };return table;
 }
 void WindowsServices::refresh_symbol_modules(SymbolSession& session,const GuestMemory& memory){
@@ -377,15 +427,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_symbol_core(GuestSt
     if(found==runtime_.symbol_sessions.end())fail(6);
     else try{
         auto& session=found->second;
-        // SYMBOL_INFO(W)：SizeOfStruct 88、MaxNameLen 為字元數；與 SymFromAddr 共用填寫。
         const auto symbol_info=[&](const SymbolModule& module,const SymbolEntry& symbol,std::uint64_t out){
-            const auto capacity=memory.load(GuestAddress{out+80},32);
-            auto bytes=wide?utf16_bytes(utf8_to_utf16(symbol.name)):std::vector<std::uint8_t>(symbol.name.begin(),symbol.name.end());if(!wide)bytes.push_back(0);
-            const auto length=bytes.size()/(wide?2U:1U)-1;if(capacity>32768)throw SymbolFailure{87};if(capacity && capacity<=length)throw SymbolFailure{122};
-            memory.check(GuestAddress{out},std::max<std::size_t>(88,capacity?84+bytes.size():88),Access::Write);
-            memory.write(GuestAddress{out},std::array<std::uint8_t,84>{});memory.store(GuestAddress{out},32,88);memory.store(GuestAddress{out+24},32,symbol.index);memory.store(GuestAddress{out+28},32,symbol.size);
-            memory.store(GuestAddress{out+32},64,module.image.base);memory.store(GuestAddress{out+40},32,symbol.flags);memory.store(GuestAddress{out+56},64,symbol.address);memory.store(GuestAddress{out+72},32,symbol.tag);
-            memory.store(GuestAddress{out+76},32,length);memory.store(GuestAddress{out+80},32,capacity);if(capacity)memory.write(GuestAddress{out+84},bytes);
+            const auto capacity=static_cast<std::uint32_t>(memory.load(GuestAddress{out+80},32));
+            const auto data=symbol_record(module,symbol,wide,capacity);
+            memory.check(GuestAddress{out},std::max<std::size_t>(88,data.size()),Access::Write);
+            memory.write(GuestAddress{out},data);
         };
         // IMAGEHLP_SYMBOL(64)：SizeOfStruct、Address、Size、Flags、MaxNameLength、Name；名稱超過緩衝時截斷。
         const auto imagehlp_symbol=[&](const SymbolEntry& symbol,std::uint64_t out,bool wide_address){
@@ -406,10 +452,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_symbol_core(GuestSt
             return {nullptr,nullptr};
         };
         // 列舉：名稱字串與 SYMBOL_INFO 放在同一塊程序堆積，回呼回 FALSE 即停止（函式仍回傳 TRUE），結束後釋放。
-        const auto enumerate=[&](std::vector<std::vector<std::uint8_t>> payloads,const std::function<std::vector<std::uint64_t>(std::uint64_t,std::size_t)>& arguments,std::uint64_t target)->bool{
+        const auto enumerate=[&](std::vector<std::vector<std::uint8_t>> payloads,const std::function<std::vector<std::uint64_t>(std::uint64_t,std::size_t)>& arguments,std::uint64_t target,std::uint32_t wide_arguments=0)->bool{
             if(payloads.empty())return false;std::size_t size=0;for(const auto& payload:payloads)size+=(payload.size()+7)&~std::size_t{7};
             const auto block=allocate_heap(memory,size);if(!block)throw std::bad_alloc{};std::vector<GuestCallback> calls;calls.reserve(payloads.size());
-            try{auto at=block;for(std::size_t i=0;i<payloads.size();++i){memory.write(GuestAddress{at},payloads[i]);calls.push_back({target,arguments(at,i)});at+=(payloads[i].size()+7)&~std::size_t{7};}
+            try{auto at=block;for(std::size_t i=0;i<payloads.size();++i){memory.write(GuestAddress{at},payloads[i]);calls.push_back({target,arguments(at,i)});calls.back().wide_arguments=wide_arguments;at+=(payloads[i].size()+7)&~std::size_t{7};}
                 start_callbacks(state,memory,std::move(calls),Continuation::SymbolEnumeration,block);}catch(...){(void)free_heap(memory,block,state);throw;}
             return true;
         };
@@ -430,28 +476,63 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_symbol_core(GuestSt
             if(base && !session.images.contains(base))throw SymbolFailure{126};
             return out;
         };
-        if(name=="SymEnumSymbols" || name=="SymEnumSymbolsW" || name=="SymSearch" || name=="SymSearchW"){
+        if(name=="SymEnumSourceFileTokens"){
+            if(!arg(2))throw SymbolFailure{87};
+            const auto it=session.images.find(arg(1));
+            if(it==session.images.end())throw SymbolFailure{126};
+            materialize(it->second);
+            std::vector<std::vector<std::uint8_t>> tokens;
+            std::vector<std::size_t> sizes;
+            if(it->second.pdb)visit_source_tokens(it->second.pdb->source_server,[&](std::string_view row){
+                tokens.emplace_back(row.begin(),row.end());
+                tokens.back().push_back(0);
+                sizes.push_back(tokens.back().size());
+                return true;
+            });
+            if(enumerate(std::move(tokens),[&](std::uint64_t at,std::size_t i){
+                return std::vector<std::uint64_t>{at,sizes[i]};
+            },arg(2)))return std::nullopt;
+            result=1;
+        }else if(name=="SymEnumSym" || name=="SymEnumSymbols" || name=="SymEnumSymbolsW" || name.starts_with("SymEnumSymbolsForAddr") || name=="SymSearch" || name=="SymSearchW"){
             // SymEnumSymbols(hProcess, BaseOfDll, Mask, Callback, UserContext)；SymSearch(hProcess, BaseOfDll, Index, SymTag, Mask, Address, Callback, UserContext, Options)。
-            const bool search=name.starts_with("SymSearch");const auto callback=arg(search?6:3),context=arg(search?7:4),mask_pointer=arg(search?4:2);if(!callback)throw SymbolFailure{87};
-            const auto chosen=select(arg(1),mask_pointer?text(mask_pointer):std::u16string{},search?static_cast<std::uint32_t>(arg(2)):0U,search?static_cast<std::uint32_t>(arg(3)):0U,search?arg(5):0U);
-            std::vector<std::vector<std::uint8_t>> payloads;std::vector<std::uint32_t> sizes;
-            for(const auto& [module,symbol]:chosen){
-                const auto length=wide?utf8_to_utf16(symbol->name).size():symbol->name.size();std::vector<std::uint8_t> bytes(std::max<std::size_t>(88,84+(length+1)*(wide?2U:1U)));
-                bytes[0]=88;for(unsigned i=0;i<4;++i)bytes[80+i]=static_cast<std::uint8_t>((length+1)>>(8*i));payloads.push_back(std::move(bytes));sizes.push_back(symbol->size);
+            const bool search=name.starts_with("SymSearch");
+            const bool by_address=name.starts_with("SymEnumSymbolsForAddr");
+            const bool no_mask=by_address || name=="SymEnumSym";
+            const unsigned callback_index=no_mask?2U:search?6U:3U;
+            const auto callback=arg(callback_index),context=arg(callback_index+1);
+            if(!callback)throw SymbolFailure{87};
+            std::vector<std::pair<SymbolModule*,const SymbolEntry*>> chosen;
+            if(by_address){
+                const auto address=arg(1);
+                auto* module=containing(session,address);
+                if(!module)throw SymbolFailure{487};
+                materialize(*module);
+                for(const auto& symbol:module->symbols){
+                    if(visible(symbol) && symbol_contains(symbol,address))
+                        chosen.emplace_back(module,&symbol);
+                }
+            }else{
+                const auto mask=no_mask?0:arg(search?4:2);
+                chosen=select(arg(1),mask?text(mask):std::u16string{},search?static_cast<std::uint32_t>(arg(2)):0U,
+                              search?static_cast<std::uint32_t>(arg(3)):0U,search?arg(5):0U);
             }
-            // 先配置並填好每一個 SYMBOL_INFO，再依序回呼（每個回呼收到自己的結構）。
-            std::vector<std::uint64_t> addresses;
-            if(!enumerate(payloads,[&](std::uint64_t at,std::size_t i){addresses.push_back(at);return std::vector<std::uint64_t>{at,sizes[i],context};},callback))result=1;
-            else{for(std::size_t i=0;i<chosen.size();++i)symbol_info(*chosen[i].first,*chosen[i].second,addresses[i]);return std::nullopt;}
-        }else if(name=="SymEnumerateSymbols" || name=="SymEnumerateSymbols64"){
+            std::vector<std::vector<std::uint8_t>> payloads;
+            payloads.reserve(chosen.size());
+            for(const auto& [module,symbol]:chosen)payloads.push_back(symbol_record(*module,*symbol,wide));
+            if(enumerate(std::move(payloads),[&](std::uint64_t at,std::size_t i){
+                return std::vector<std::uint64_t>{at,chosen[i].second->size,context};
+            },callback))return std::nullopt;
+            result=1;
+        }else if(name.starts_with("SymEnumerateSymbols")){
             // 舊版：Callback(SymbolName, SymbolAddress, SymbolSize, UserContext)；64 位元版的位址在 x86 佔兩個堆疊格。
-            const bool legacy=name=="SymEnumerateSymbols";const auto base=legacy?static_cast<std::uint32_t>(arg(1)):arg(1);if(!arg(2))throw SymbolFailure{87};
+            const bool legacy=x86_ && !name.ends_with("64");const auto base=legacy?static_cast<std::uint32_t>(arg(1)):arg(1);if(!arg(2))throw SymbolFailure{87};
             auto* module=session.images.contains(base)?&session.images.at(base):nullptr;if(!module)throw SymbolFailure{126};materialize(*module);
             std::vector<std::vector<std::uint8_t>> payloads;std::vector<const SymbolEntry*> symbols;
-            for(const auto& symbol:module->symbols)if(visible(symbol) && (!legacy || symbol.address<=UINT32_MAX)){payloads.push_back(narrow_name(symbol.name));symbols.push_back(&symbol);}
-            if(!enumerate(std::move(payloads),[&](std::uint64_t at,std::size_t i){const auto address=symbols[i]->address;
-                if(x86_ && !legacy)return std::vector<std::uint64_t>{at,address&UINT32_MAX,address>>32,symbols[i]->size,arg(3)};return std::vector<std::uint64_t>{at,address,symbols[i]->size,arg(3)};},arg(2)))result=1;
-            else return std::nullopt;
+            for(const auto& symbol:module->symbols)if(visible(symbol) && (!legacy || symbol.address<=UINT32_MAX)){payloads.push_back(symbol_name_bytes(symbol.name,wide));symbols.push_back(&symbol);}
+            if(enumerate(std::move(payloads),[&](std::uint64_t at,std::size_t i){
+                return std::vector<std::uint64_t>{at,symbols[i]->address,symbols[i]->size,arg(3)};
+            },arg(2),legacy?0U:2U))return std::nullopt;
+            result=1;
         }else if(name.starts_with("SymEnumerateModules")){
             // Callback(ModuleName, BaseOfDll, UserContext)：依基底位址順序；W64 傳 UTF-16 名稱。
             const bool legacy=name=="SymEnumerateModules",unicode=name.ends_with("W64");if(!arg(1))throw SymbolFailure{87};
@@ -679,9 +760,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_symbol_core(GuestSt
             }else if(name=="SymAddSymbol" || name=="SymAddSymbolW"){
                 if(arg(1)!=module->image.base || !arg(2))throw SymbolFailure{87};const auto symbol=text(arg(2));const auto offset=arg(3)-module->image.base;
                 if(symbol.empty() || symbol.size()>2000 || arg(3)<module->image.base || offset>=module->image.size || arg(4)>module->image.size-offset)throw SymbolFailure{87};
-                materialize(*module);if(module->symbols.size()>=maximum_symbols)throw SymbolFailure{8};const auto ansi=utf16_to_ansi(symbol);
-                if(std::any_of(module->symbols.begin(),module->symbols.end(),[&](const auto& item){return item.name==ansi && item.address==arg(3);}))throw SymbolFailure{183};
-                module->symbols.push_back({ansi,arg(3),static_cast<std::uint32_t>(arg(4)),static_cast<std::uint32_t>(module->symbols.size()+1),0x1000,10});result=1;
+                materialize(*module);if(module->symbols.size()>=maximum_symbols)throw SymbolFailure{8};const auto utf8=utf16_to_utf8(symbol);
+                if(std::any_of(module->symbols.begin(),module->symbols.end(),[&](const auto& item){return item.name==utf8 && item.address==arg(3);}))throw SymbolFailure{183};
+                module->symbols.push_back({utf8,arg(3),static_cast<std::uint32_t>(arg(4)),static_cast<std::uint32_t>(module->symbols.size()+1),0x1000,10});result=1;
             }else if(name=="SymDeleteSymbol" || name=="SymDeleteSymbolW"){
                 if(arg(1)!=module->image.base)throw SymbolFailure{87};materialize(*module);const auto symbol=arg(2)?utf16_to_utf8(text(arg(2))):std::string{};
                 const auto item=std::find_if(module->symbols.begin(),module->symbols.end(),[&](const auto& candidate){return (candidate.flags&0x1000) && candidate.address==arg(3) && (!arg(2) || candidate.name==symbol);});

@@ -51,6 +51,7 @@
 #include "io_wait_policy.hpp"
 #include "monotonic_clock.hpp"
 #include "thread_ordering.hpp"
+namespace x64arm::detail {bool api_ring_enabled() noexcept;std::vector<std::array<std::uint64_t,4>> api_ring_snapshot(std::uint64_t rsp);}
 namespace x64arm {
 namespace {
 
@@ -307,6 +308,31 @@ std::FILE* idle_timeline_file() {
 }
 // 同一時間線另記單一客體執行緒連續占用排程器 10 ms 以上的區段（換人或閒置時結算）。
 struct RunTrace {std::uint64_t thread{},boundaries{},wake_zero{},wake_set{},last_wake{},interrupts{},arms{};std::chrono::steady_clock::time_point start{};};
+// 診斷：X64ARM_TRACE_SLOT_LOSS=<TEB 十六進位> 時，該執行緒在可執行狀態下失去 slot（單槽搶占受害、重選落選）各印一行，
+// 時間與客體探針（X64ARM_TRACE_GUEST_PROBE）同為 steady_clock 奈秒，用來對齊載入時間線上的空檔。預設關閉。
+// 交出工作（SetEvent／ReleaseSemaphore 成功）後保住 vCPU 的寬限（單調時鐘 100 ns）；X64ARM_WAKE_GRANT_GRACE_US=0 關閉。
+// 診斷：X64ARM_WAKE_GRANT_GRACE_FILE=<檔案> 時每秒重讀檔案內的微秒值（同一場景內開關對照用；檔案不存在時沿用環境變數）。
+std::uint64_t wake_grant_grace_ticks(){static const std::uint64_t grace=[] {const auto* value=std::getenv("X64ARM_WAKE_GRANT_GRACE_US");
+    return (value && *value?std::strtoull(value,nullptr,10):UINT64_C(1000))*10U;}();
+    static const char* const file=std::getenv("X64ARM_WAKE_GRANT_GRACE_FILE");
+    if(!file)return grace;
+    static std::atomic<std::uint64_t> cached{UINT64_MAX},checked{0};
+    const auto now=detail::monotonic_ticks();
+    if(now-checked.load(std::memory_order_relaxed)>=UINT64_C(10000000)){
+        checked.store(now,std::memory_order_relaxed);
+        std::uint64_t value=grace;
+        if(std::FILE* in=std::fopen(file,"r")){unsigned long long us=0;if(std::fscanf(in,"%llu",&us)==1)value=us*10U;std::fclose(in);}
+        cached.store(value,std::memory_order_relaxed);
+    }
+    const auto value=cached.load(std::memory_order_relaxed);return value==UINT64_MAX?grace:value;}
+// 診斷（X64ARM_TRACE_PREEMPT_PLAN）：重選時寬限內的執行緒取得 slot、而更高優先序的候選落選的次數。
+std::atomic<std::uint64_t> granted_displace_count{0};
+std::uint64_t slot_loss_teb(){static const std::uint64_t teb=[] {const auto* value=std::getenv("X64ARM_TRACE_SLOT_LOSS");return value && *value?std::strtoull(value,nullptr,16):UINT64_C(0);}();return teb;}
+void trace_slot_loss(const char* reason,std::uint64_t teb,int priority,std::uint64_t other_teb,int other_priority,bool granted){
+    std::fprintf(stderr,"slot_loss reason=%s teb=0x%llx prio=%d other=0x%llx other_prio=%d granted=%d ns=%llu\n",reason,static_cast<unsigned long long>(teb),priority,
+        static_cast<unsigned long long>(other_teb),other_priority,granted?1:0,
+        static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()));
+}
 RunTrace run_trace;
 long long idle_timeline_unix_us(std::chrono::steady_clock::time_point point);
 template<class Threads> void trace_run_switch(const Threads& threads, std::uint64_t next) {
@@ -1169,6 +1195,7 @@ struct RescheduleTrace {std::uint64_t calls{},after_ns{},between_ns{},between_ca
 RescheduleTrace& reschedule_trace() noexcept {static RescheduleTrace value;return value;}
 bool reschedule_trace_enabled() noexcept {static const bool value=std::getenv("X64ARM_TRACE_RESCHEDULE")!=nullptr;return value;}
 }
+namespace detail {const WindowsServiceDescriptor* runtime_stub_descriptor(GuestAddress stub_base,GuestAddress address) noexcept;}
 std::vector<GuestState *> WindowsServices::parallel_contexts(GuestState &state) {
     struct Timing {std::uint64_t start;~Timing(){
         if(!start)return;auto& t=reschedule_trace();const auto now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);t.contexts_ns+=now-start;
@@ -1213,13 +1240,18 @@ std::vector<GuestState *> WindowsServices::parallel_contexts(GuestState &state) 
     static const bool sticky_enabled=[] {const auto* value=std::getenv("X64ARM_PARALLEL_STICKY");return !value || std::string_view(value)!="0";}();
     const auto slice_ticks=parallel_slice_ticks();
     const auto now_ticks=detail::monotonic_ticks();
-    struct Candidate {std::int32_t priority;bool woken,sticky,wrapped;std::uint64_t id;GuestThread* thread;};
+    struct Candidate {std::int32_t priority;bool woken,sticky,wrapped,granted;std::uint64_t id;GuestThread* thread;};
     std::vector<Candidate> candidates;
+    // 剛以 SetEvent／ReleaseSemaphore 喚醒其他執行緒、仍在寬限內者（見 resident_preempt_plan 的 X64ARM_WAKE_GRANT_GRACE_US）重選時
+    // 先保住 slot：送出請求的低優先序載入執行緒不在送出後立刻被擠下，被喚醒者改由其他 slot 或下一次重選取得 vCPU。
+    const auto wake_grant_grace=wake_grant_grace_ticks();
     for (const auto& [id,entry] : live_threads())
         if (id != threads_.current && entry->status == ThreadStatus::Runnable && !entry->suspended)
             candidates.push_back({dispatch_priority(*entry,runtime_.process_priority_class,runtime_.process_background,now_ticks),entry->wake_pending,
-                sticky_enabled && entry->parallel_slice_deadline>now_ticks,id<=parallel_cursor_,id,entry});
+                sticky_enabled && entry->parallel_slice_deadline>now_ticks,id<=parallel_cursor_,
+                wake_grant_grace && entry->wake_grant_ticks && now_ticks-entry->wake_grant_ticks<wake_grant_grace,id,entry});
     std::sort(candidates.begin(),candidates.end(),[](const Candidate& left,const Candidate& right){
+        if(left.granted!=right.granted)return left.granted;
         if(left.priority!=right.priority)return left.priority>right.priority;
         if(left.woken!=right.woken)return left.woken;
         if(left.sticky!=right.sticky)return left.sticky;
@@ -1259,6 +1291,31 @@ std::vector<GuestState *> WindowsServices::parallel_contexts(GuestState &state) 
                 thread.effective_priority(runtime_.process_priority_class,runtime_.process_background),1));
         }
         thread.wake_pending=false;thread.last_dispatch_ticks=now_ticks;
+    }
+    if(const auto traced=slot_loss_teb()){
+        static bool traced_selected=false;bool seen=false;
+        for(const auto& candidate:candidates){
+            if(candidate.thread->teb!=traced)continue;
+            const bool selected=std::find(result.begin(),result.end(),&candidate.thread->context)!=result.end();
+            if(traced_selected && !selected){
+                // 落選當下停在哪個服務入口（guest＝在客體碼中、被更高優先序擠下；其他＝停在需要協調者的服務）。
+                const auto* descriptor=detail::runtime_stub_descriptor(stub_base_,candidate.thread->context.rip);
+                const std::string reason="reselect:"+(descriptor?std::string(descriptor->symbol):std::string("guest"));
+                trace_slot_loss(reason.c_str(),traced,candidate.priority,candidate.thread->context.rip.value,0,candidate.granted);
+            }
+            traced_selected=selected;seen=true;
+        }
+        // 目前執行緒固定在 slot 0；不在候選內（等待、停駐）時不算落選。
+        if(current.teb==traced)traced_selected=true;else if(!seen)traced_selected=false;
+    }
+    static const bool trace_displace=std::getenv("X64ARM_TRACE_PREEMPT_PLAN")!=nullptr;
+    if(trace_displace){
+        int highest_left=INT32_MIN;
+        for(const auto& candidate:candidates)
+            if(!candidate.granted && std::find(result.begin(),result.end(),&candidate.thread->context)==result.end())highest_left=std::max(highest_left,candidate.priority);
+        for(const auto& candidate:candidates)
+            if(candidate.granted && candidate.priority<highest_left && std::find(result.begin(),result.end(),&candidate.thread->context)!=result.end())
+                granted_displace_count.fetch_add(1,std::memory_order_relaxed);
     }
     // 停駐模式：還有空的 vCPU 時，把可由等待解析完成呼叫的等待中客體也選入。它們入場即停駐、喚醒後原地續跑，
     // 不必醒來後換手搶 slot（執行緒數不超過 vCPU 時每條執行緒固定持有自己的 slot，與 1:1 宿主執行緒相同）。
@@ -1432,11 +1489,31 @@ bool WindowsServices::resident_preempt_plan(GuestMemory& memory,std::span<GuestS
                 }else key="other"+std::to_string(static_cast<int>(thread.status));
                 ++state_samples[id][key];
             }
+            // X64ARM_TRACE_READY_TID=<客體執行緒 ID（十六進位）>：該執行緒可執行卻沒有 slot 時，記下每個 slot 的占用者
+            //（ID、有效優先序、run／slot-wait 停駐等待）與該執行緒自己的優先序，報告時列出最常見的占用者。
+            static const std::uint64_t ready_tid=[] {const auto* value=std::getenv("X64ARM_TRACE_READY_TID");return value && *value?std::strtoull(value,nullptr,16):UINT64_C(0);}();
+            if(ready_tid)if(const auto focus=threads_.items.find(ready_tid);focus!=threads_.items.end() && focus->first!=threads_.current &&
+                            focus->second.status==ThreadStatus::Runnable && !is_active(focus->second) && !handles(focus->second.context.rip)){
+                auto& occupants=state_samples[UINT64_MAX];
+                char own[48];std::snprintf(own,sizeof own,"self-prio%d",dispatch_priority(focus->second,runtime_.process_priority_class,runtime_.process_background,now));++occupants[own];
+                for(const auto* context:active){
+                    const auto occupant=threads_.items.find(resident_context_key(*context));if(occupant==threads_.items.end())continue;
+                    char text[64];std::snprintf(text,sizeof text,"%llx:p%d:%s",static_cast<unsigned long long>(occupant->first),
+                        dispatch_priority(occupant->second,runtime_.process_priority_class,runtime_.process_background,now),
+                        occupant->second.status==ThreadStatus::Waiting?"park":"run");
+                    ++occupants[text];
+                }
+            }
         }
         if(now>=next_report){
             if(next_report){
                 std::vector<std::pair<std::uint64_t,std::uint64_t>> busy;
-                for(const auto& [id,states]:state_samples){std::uint64_t active_samples=0;for(const auto& [k,v]:states)if(k=="run" || k.starts_with("ready"))active_samples+=v;busy.emplace_back(active_samples,id);}
+                for(const auto& [id,states]:state_samples){if(id==UINT64_MAX)continue;std::uint64_t active_samples=0;for(const auto& [k,v]:states)if(k=="run" || k.starts_with("ready"))active_samples+=v;busy.emplace_back(active_samples,id);}
+                if(const auto occupants=state_samples.find(UINT64_MAX);occupants!=state_samples.end()){
+                    std::vector<std::pair<std::uint64_t,std::string>> parts;for(const auto& [k,v]:occupants->second)parts.emplace_back(v,k);std::sort(parts.rbegin(),parts.rend());
+                    std::string line;for(std::size_t j=0;j<std::min<std::size_t>(parts.size(),14);++j)line+=" "+parts[j].second+"="+std::to_string(parts[j].first);
+                    std::fprintf(stderr,"[ready_occupants]%s\n",line.c_str());
+                }
                 std::sort(busy.rbegin(),busy.rend());
                 for(std::size_t i=0;i<std::min<std::size_t>(busy.size(),10);++i){
                     const auto& states=state_samples[busy[i].second];std::uint64_t total=0;for(const auto& [k,v]:states)total+=v;
@@ -1471,15 +1548,16 @@ bool WindowsServices::resident_preempt_plan(GuestMemory& memory,std::span<GuestS
     }
     // 診斷：X64ARM_TRACE_PREEMPT_PLAN=1 每秒印出搶占計畫各結果的次數（交回全停輪替的原因）。
     static const bool trace_plan=std::getenv("X64ARM_TRACE_PREEMPT_PLAN")!=nullptr;
-    struct PlanTrace {std::uint64_t calls{},no_best{},scheduled{},waiting_slice{},slot0{},no_victim{},wanted{},next{};};
+    struct PlanTrace {std::uint64_t calls{},no_best{},scheduled{},waiting_slice{},slot0{},no_victim{},wanted{},granted_skip{},granted_block{},next{};};
     static PlanTrace plan_trace;
     const auto plan_note=[&](std::uint64_t PlanTrace::*field){
         if(!trace_plan)return;++plan_trace.calls;++(plan_trace.*field);
         if(now>=plan_trace.next){
-            std::fprintf(stderr,"[preempt_plan] calls=%llu no_best=%llu scheduled=%llu waiting_slice=%llu slot0_higher=%llu no_victim=%llu wanted=%llu\n",
+            std::fprintf(stderr,"[preempt_plan] calls=%llu no_best=%llu scheduled=%llu waiting_slice=%llu slot0_higher=%llu no_victim=%llu wanted=%llu granted_skip=%llu granted_block=%llu granted_displace=%llu\n",
                 static_cast<unsigned long long>(plan_trace.calls),static_cast<unsigned long long>(plan_trace.no_best),static_cast<unsigned long long>(plan_trace.scheduled),
                 static_cast<unsigned long long>(plan_trace.waiting_slice),static_cast<unsigned long long>(plan_trace.slot0),static_cast<unsigned long long>(plan_trace.no_victim),
-                static_cast<unsigned long long>(plan_trace.wanted));
+                static_cast<unsigned long long>(plan_trace.wanted),static_cast<unsigned long long>(plan_trace.granted_skip),static_cast<unsigned long long>(plan_trace.granted_block),
+                static_cast<unsigned long long>(granted_displace_count.exchange(0,std::memory_order_relaxed)));
             std::fputs("[preempt_slots]",stderr);
             for(std::size_t k=0;k<active.size();++k)std::fprintf(stderr," slot%zu=thread%llu/cpu%u",k,
                 static_cast<unsigned long long>(resident_context_key(*active[k])),active[k]->processor_id);
@@ -1493,12 +1571,20 @@ bool WindowsServices::resident_preempt_plan(GuestMemory& memory,std::span<GuestS
         return false;
     }
     const int boosted=best_priority+(best_woken?1:0);
-    std::size_t victim=SIZE_MAX;int victim_priority=0;std::uint64_t victim_deadline=0;bool waiting_slice=false;
+    // 剛以 SetEvent／ReleaseSemaphore 交出工作的呼叫者在寬限內（預設 1 ms）不當受害者（有其他可搶的 slot 就換別人，沒有就等下一次計畫）。
+    // 多核 Windows 上被喚醒者派到閒置或理想處理器，送出請求的執行緒繼續跑；這裡原本固定換掉優先序最低者，而送出請求的載入執行緒常是最低者，
+    // 送出後就被換下數毫秒，期間 I/O 執行緒把請求全部完成，載入器回來後自己做最後一次計數、沒有人觸發完成回呼
+    //（FINAL FANTASY VII REBIRTH 讀檔卡住：子項第 1 組 15 個槽位、尾端空槽位由載入器直接遞增；連續送出時 I/O 執行緒已醒著，
+    // 所以不論有無等待者都給寬限）。X64ARM_WAKE_GRANT_GRACE_US=0 關閉。
+    const auto wake_grant_grace=wake_grant_grace_ticks();
+    const auto wake_granted=[&](const GuestThread& thread){return wake_grant_grace && thread.wake_grant_ticks && now-thread.wake_grant_ticks<wake_grant_grace;};
+    std::size_t victim=SIZE_MAX;int victim_priority=0;std::uint64_t victim_deadline=0;bool waiting_slice=false,granted_skipped=false;
     for(std::size_t k=1;k<active.size();++k){
         const auto found=threads_.items.find(resident_context_key(*active[k]));
         // 停駐 slot（客體在等待）由停駐喚醒與阻塞換手處理，核心也只換運算中的 slot。
         if(found==threads_.items.end() || found->second.status!=ThreadStatus::Runnable ||
            !(best->affinity&(UINT64_C(1)<<active[k]->processor_id)))continue;
+        if(wake_granted(found->second)){if(priority_of(found->second)<=boosted){++plan_trace.granted_skip;granted_skipped=true;}waiting_slice=true;continue;}
         const int priority=priority_of(found->second);const auto deadline=found->second.parallel_slice_deadline;
         // 較高優先序者不搶；同等者時間片未到期也不搶。兩者都表示有 slot 可等（較低者靠 dispatch_priority 的防飢餓提升）。
         if(priority>boosted || (priority==boosted && deadline>now)){waiting_slice=true;continue;}
@@ -1507,15 +1593,18 @@ bool WindowsServices::resident_preempt_plan(GuestMemory& memory,std::span<GuestS
         }
     }
     if(victim==SIZE_MAX){
+        if(trace_plan && granted_skipped)++plan_trace.granted_block;
         // 替換者優先於 slot 0 的目前執行緒（只有完整排程能換），或沒有任何親和性允許的運算中 slot：交回全停輪替。
         int current_priority=INT32_MAX;
-        if(const auto current=threads_.items.find(threads_.current);current!=threads_.items.end())current_priority=priority_of(current->second);
+        if(const auto current=threads_.items.find(threads_.current);current!=threads_.items.end() && !wake_granted(current->second))current_priority=priority_of(current->second);
         if(!waiting_slice || boosted>current_priority)plan.replacement=&best->context;
         else if(scheduled)plan.replacement=&scheduled->context;
         plan_note(!waiting_slice?&PlanTrace::no_victim:boosted>current_priority?&PlanTrace::slot0:&PlanTrace::waiting_slice);
         return false;
     }
     plan_note(&PlanTrace::wanted);
+    if(slot_loss_teb())if(const auto lost=threads_.items.find(resident_context_key(*active[victim]));lost!=threads_.items.end() && lost->second.teb==slot_loss_teb())
+        trace_slot_loss("preempt",lost->second.teb,victim_priority,best->teb,boosted,wake_granted(lost->second));
     plan.replacement=&best->context;plan.victim=victim;
     resident_preempt_pending_=&best->context;
     return true;
@@ -2385,6 +2474,12 @@ void WindowsServices::trace_guest_thread_waits(std::FILE* out,const GuestMemory*
             static_cast<unsigned long long>(thread.affinity),thread.context.processor_id,
             static_cast<unsigned long long>(pending==resident_service_requests_.end()?0:pending->second.value),
             thread.context.pending_cpu_trap?1:0,&thread.context==resident_preempt_pending_?1:0,id==threads_.current?1:0);
+        if(detail::api_ring_enabled()){
+            const auto now_ms=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+            for(const auto& item:detail::api_ring_snapshot(thread.context.reg(Gpr::Rsp))){const GuestAddress entry{item[0]&~(1ULL<<63)};
+                std::fprintf(out,"    api_ring age_ms=%llu %s%s a0=%llx a1=%llx\n",static_cast<unsigned long long>(now_ms-item[3]),(item[0]>>63)?"w:":"",handles(entry)?std::string(name(entry)).c_str():"?",
+                    static_cast<unsigned long long>(item[1]),static_cast<unsigned long long>(item[2]));}
+        }
         if(memory){
             // 僅在明確啟用的等待診斷中記錄快照；可辨識自旋鎖指標，不暫停或修改客體。
             std::fputs("    registers:",out);
@@ -2459,6 +2554,16 @@ void WindowsServices::trace_guest_thread_waits(std::FILE* out,const GuestMemory*
                         std::fprintf(out,"    critical=0x%llx guest=%d word=0x%x recursion=%u owner_tid=0x%llx host_owner=%llu\n",static_cast<unsigned long long>(handle),section->second.guest?1:0,
                             static_cast<unsigned>(memory->load(GuestAddress{handle+(x86_?4:8)},32)),static_cast<unsigned>(memory->load(GuestAddress{handle+(x86_?8:12)},32)),
                             static_cast<unsigned long long>(memory->load(GuestAddress{handle+(x86_?12:16)},x86_?32:64)),static_cast<unsigned long long>(section->second.owner));
+                        continue;
+                    }catch(...){}
+                }
+                if(memory && thread.wait.kind==ThreadWaitKind::Condition){
+                    // 條件變數等待：handles＝{條件變數, 鎖}；印出已通知／逾時旗標與兩個客體字組（SRW 字組 bit0 獨占、bit1 等待、>>2 共用數）。
+                    try{
+                        const auto word=memory->load(GuestAddress{handle},x86_?32:64);const bool lock=handle!=thread.wait.handles.front();
+                        std::fprintf(out,"    %s=0x%llx word=0x%llx signaled=%d timed_out=%d critical=%d shared=%d\n",lock?"lock":"condition",
+                            static_cast<unsigned long long>(handle),static_cast<unsigned long long>(word),thread.wait.signaled?1:0,thread.wait.timed_out?1:0,
+                            thread.wait.critical?1:0,thread.wait.shared?1:0);
                         continue;
                     }catch(...){}
                 }
@@ -3028,6 +3133,16 @@ void WindowsServices::dump_threads_on_signal(GuestMemory& memory) {
     if(auto* out=std::fopen((std::string(directory?directory:"/tmp")+"/x64arm-threads-"+std::to_string(::getpid())+".log").c_str(),"a")){
         std::fprintf(out,"thread_dump signal current=%llu threads=%zu\n",static_cast<unsigned long long>(threads_.current),threads_.items.size());
         trace_guest_thread_waits(out,&memory);trace_d3d12_fences(out);
+        {
+            // 只在完整排程（wake_threads）才輪詢的佇列：平行批次長時間不全停時，這些到期／完成的工作不會被派送。
+            const auto now=runtime_.clock_ticks;std::size_t timers_due=0,timers_active=0,io_open=0,registered_ready=0;
+            for(const auto& [handle,timer]:queue_timers_){(void)handle;if(timer.closing || timer.expired)continue;++timers_active;if(timer.deadline<=now)++timers_due;}
+            for(const auto& io:pending_file_io_)if(!io.done)++io_open;
+            for(const auto& [handle,wait]:registered_waits_){(void)handle;if(!wait.armed || wait.active || wait.ready || wait.closing)continue;
+                const auto object=runtime_.wait_objects.find(wait.target);if((object!=runtime_.wait_objects.end() && runtime_.wait_state(object->second).signaled()) || wait.deadline<=now)++registered_ready;}
+            std::fprintf(out,"  full_schedule_queues timers_active=%zu timers_due=%zu work_items=%zu file_io=%zu/%zu registered=%zu ready=%zu wait_packets=%zu\n",
+                timers_active,timers_due,pending_work_items_.size(),io_open,pending_file_io_.size(),registered_waits_.size(),registered_ready,wait_completion_packets_.size());
+        }
         // 客體記憶體查詢：$TMPDIR/x64arm-dump-request.txt 每行「<十六進位位址> [*｜+<十六進位位移>]… [n=<qword 數>]」，
         // * 取該位址的 64 位元值當新位址，+ 加位移；最後印出 n 個 qword（預設 8）。用來追卡住執行緒手上的物件與虛擬表。
         if(std::ifstream request{std::string(directory?directory:"/tmp")+"/x64arm-dump-request.txt"}){

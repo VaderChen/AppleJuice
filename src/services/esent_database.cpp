@@ -47,18 +47,28 @@ Node node(const Page& p,std::size_t tag){
     need(offset<=p.bytes.size()-p.count*4 && length<=p.bytes.size()-p.count*4-offset);auto b=slice(p.bytes,offset,length);
     return {b,p.base+offset,p.large?(b.size()>=2?static_cast<unsigned>(b[1]>>5):0):static_cast<unsigned>(raw>>13)};
 }
-std::vector<Row> tree(const Database& db,std::uint32_t root){
-    std::vector<Row> result;std::set<std::uint32_t> visited;const auto object=page(db,root).object;
+template<class Visit>
+void walk_tree(const Database& db,std::uint32_t root,std::uint32_t object,bool space,Visit visit){
+    std::set<std::uint32_t> visited;
     std::function<void(std::uint32_t,unsigned)> walk=[&](std::uint32_t number,unsigned depth){
-        need(depth<128 && visited.insert(number).second);const auto p=page(db,number);need(p.object==object && !(p.flags&0x20));
+        need(depth<128 && visited.insert(number).second);const auto p=page(db,number);
+        need(p.object==object && bool(p.flags&0x20)==space);
         auto prefix=node(p,0).bytes;
         for(std::size_t i=p.reserved;i<p.count;++i){const auto n=node(p,i);if(n.flags&2)continue;need(n.bytes.size()>=2);
             std::size_t at=0,common=0;if(n.flags&4){common=u16(n.bytes,0)&0x1fffU;at=2;need(common<=prefix.size());}
             const auto size=u16(n.bytes,at)&0x1fffU;at+=2;auto suffix=slice(n.bytes,at,size);at+=size;
-            if(p.flags&2){Binary key(prefix.begin(),prefix.begin()+static_cast<std::ptrdiff_t>(common));key.insert(key.end(),suffix.begin(),suffix.end());result.push_back({std::move(key),n.offset+at,n.bytes.size()-at});if(result.size()>1000000)throw Error{Failure::Limit,"ESE 資料列超過資源上限"};}
+            if(p.flags&2){Binary key(prefix.begin(),prefix.begin()+static_cast<std::ptrdiff_t>(common));key.insert(key.end(),suffix.begin(),suffix.end());visit(Row{std::move(key),n.offset+at,n.bytes.size()-at});}
             else {need(n.bytes.size()-at==4);walk(u32(n.bytes,at),depth+1);}
         }
-    };walk(root,0);return result;
+    };walk(root,0);
+}
+std::vector<Row> tree(const Database& db,std::uint32_t root){
+    std::vector<Row> result;
+    walk_tree(db,root,page(db,root).object,false,[&](Row row){
+        if(result.size()>=1000000)throw Error{Failure::Limit,"ESE 資料列超過資源上限"};
+        result.push_back(std::move(row));
+    });
+    return result;
 }
 Cell simple(Bytes b){return {false,{{copy(b),false,false}}};}
 Cell fallback(const Column& c){return c.default_value?simple(*c.default_value):Cell{};}
@@ -69,6 +79,62 @@ Cell tagged(Bytes b,std::uint8_t flags){
     if(flags&8){need(!(flags&0x14));const auto count=(u16(b,0)&0x7fffU)/2;need(count && count*2<=b.size());for(unsigned i=0;i<count;++i){const auto start=u16(b,i*2);const auto at=start&0x7fffU;const auto end=i+1<count?(u16(b,(i+1)*2)&0x7fffU):b.size();need(at>=count*2 && at<=end);out.values.push_back({copy(slice(b,at,end-at)),bool(start&0x8000),bool(!i && (flags&2))});}return out;}
     need(!(flags&0x10) && !((flags&4) && (flags&2)));out.values.push_back({copy(b),bool(flags&4),bool(flags&2)});return out;
 }
+}
+std::uint32_t space_pages(const Database& db,std::uint32_t root,SpaceCount kind){
+    const auto owner=page(db,root);
+    need((owner.flags&1) && !(owner.flags&0x20));
+    auto header=node(owner,0).bytes;
+    if(header.size()!=16){
+        // 擴充根標頭以旗標位元組開頭，空間標頭是第一個選用欄位。
+        need(header.size()>=17 && (header.front()&1));
+        header=header.subspan(1,16);
+    }
+    if(!(header[8]&1)){
+        const auto primary=u32(header,0);
+        need(primary>0);
+        if(kind==SpaceCount::Owned)return primary;
+        if(kind!=SpaceCount::Available)return 0;
+        const auto tracked=std::min(primary-1,32U);
+        const auto mask=tracked==32?UINT32_MAX:(1U<<tracked)-1;
+        return primary-1-tracked+static_cast<unsigned>(std::popcount(u32(header,12)&mask));
+    }
+    const auto owned=u32(header,12);
+    need(owned && owned!=UINT32_MAX);
+    const auto available=owned+1;
+    const auto split_count=[&](std::uint32_t number)->std::uint64_t {
+        const auto p=page(db,number);
+        need(p.object==owner.object && (p.flags&0x21)==0x21);
+        const auto split=node(p,0).bytes;
+        if(split.empty())return 0;
+        need(split.size()==16);
+        const auto first=u32(split,4),second=u32(split,12);
+        need(first<=u32(split,0) && second<=u32(split,8));
+        return std::uint64_t{first}+second;
+    };
+    std::uint64_t total=0;
+    if(kind==SpaceCount::SplitBuffers){
+        total=split_count(owned)+split_count(available);
+    }else{
+        const auto owned_tree=kind==SpaceCount::Owned;
+        const auto last_page=db.bytes->size()/db.page_size-2;
+        walk_tree(db,owned_tree?owned:available,owner.object,true,[&](const Row& row){
+            const auto key=Bytes(row.key);
+            need(key.size()==4 || (!owned_tree && key.size()==5 && (key[0]==0x81 || key[0]==0x82)));
+            const bool shelved=key.size()==5 && key[0]==0x82;
+            const auto extent=data(db,row);
+            need(extent.size()==4);
+            const auto count=u32(extent,0);
+            // Key 的頁碼採大端序，資料欄的頁數採小端序。連續配置池允許零長度標記。
+            const auto page_key=key.last(4);
+            std::uint32_t last=0;
+            for(auto byte:page_key)last=(last<<8)|byte;
+            need(last && count<=last && (count || (key.size()==5 && key[0]==0x81)));
+            if(shelved)need(count==1);
+            if(kind==SpaceCount::Shelved ? shelved && last>last_page : !shelved)total+=count;
+        });
+    }
+    need(total<=UINT32_MAX);
+    return static_cast<std::uint32_t>(total);
 }
 std::uint32_t header_checksum(std::span<const std::uint8_t> b){need(b.size()%4==0);std::uint32_t sum=0x89abcdef;for(std::size_t i=4;i<b.size();i+=4)sum^=u32(b,i);return sum;}
 // Microsoft ESE 的 HSIAO ECC/XOR 算法；改為有界、未對齊安全的 C++20 讀取。
@@ -98,23 +164,55 @@ Cell raw_cell(const Database& db,const Table& t,const Row& row,std::uint32_t id)
         if(db.page_size>8192 || (position&0x4000)){need(!part.empty());return tagged(part.subspan(1),part[0]);}return simple(part);
     }return fallback(c);
 }
-Database parse(Binary bytes,std::size_t limit){
-    if(bytes.size()>limit)throw Error{Failure::Limit,"ESE 資料庫超過資源上限"};Database db;bool valid=false;
-    for(const auto size:{2048U,4096U,8192U,16384U,32768U})for(unsigned backup=0;backup<2 && !valid;++backup){
-        const std::size_t at=backup*size;if(bytes.size()<at+size)continue;auto h=Bytes(bytes).subspan(at,size);
-        if(u32(h,4)!=0x89abcdef || u32(h,8)!=0x620 || u32(h,12)!=0 || (u32(h,236)?u32(h,236):4096)!=size || u32(h,0)!=header_checksum(h))continue;
-        db.version=u32(h,8);db.revision=u32(h,232);db.page_size=size;db.state=u32(h,52);db.backup_header=backup!=0;valid=true;
+Bytes file_header(Bytes bytes,bool database_only){
+    for(unsigned backup=0;backup<2;++backup)for(const auto size:{2048U,4096U,8192U,16384U,32768U}){
+        const auto offset=backup*size;
+        if(bytes.size()<offset+size)continue;
+        const auto h=bytes.subspan(offset,size);
+        const auto page_size=u32(h,236);
+        if((page_size?page_size:4096)!=size)continue;
+        if(database_only && (u32(h,4)!=0x89abcdef || u32(h,8)!=0x620 || u32(h,12)!=0))continue;
+        if(u32(h,0)==header_checksum(h))return h;
     }
-    if(!valid)throw Error{Failure::InvalidHeader,"ESE 主／備援標頭皆無效"};need(bytes.size()%db.page_size==0);db.bytes=std::make_shared<const Binary>(std::move(bytes));
+    return {};
+}
+Database parse(Binary bytes,std::size_t limit){
+    if(bytes.size()>limit)throw Error{Failure::Limit,"ESE 資料庫超過資源上限"};
+    const auto h=file_header(bytes,true);
+    if(h.empty())throw Error{Failure::InvalidHeader,"ESE 主／備援標頭皆無效"};
+    Database db;
+    db.version=u32(h,8);db.revision=u32(h,232);db.page_size=static_cast<std::uint32_t>(h.size());
+    db.state=u32(h,52);db.backup_header=h.data()!=bytes.data();
+    need(bytes.size()%db.page_size==0);db.bytes=std::make_shared<const Binary>(std::move(bytes));
     const auto catalog=tree(db,4);std::map<std::uint32_t,std::string> names;
     for(const auto& row:catalog){auto b=data(db,row);fixed_end(b);need(b[0]>=6);if(u16(b,8)!=1)continue;auto name=variable(b,128);need(name.has_value());Table t;t.object=u32(b,4);t.root=u32(b,14);t.flags=u32(b,22);t.name=string(*name);auto parent=variable(b,130);if(parent)t.template_name=string(*parent);if(b[0]>=12)t.chunk_max=u32(b,39);need(!t.name.empty() && !db.tables.contains(t.name) && !names.contains(t.object));names[t.object]=t.name;db.tables.emplace(t.name,std::move(t));}
     for(const auto& row:catalog){auto b=data(db,row);const auto object=u32(b,4);const auto type=u16(b,8);if(type==1)continue;const auto name=names.find(object);need(name!=names.end());auto& t=db.tables.at(name->second);
         if(type==2){auto n=variable(b,128);need(n.has_value() && b[0]>=7);Column c;c.id=u32(b,10);c.type=u32(b,14);c.maximum=u32(b,18);c.flags=u32(b,22);c.codepage=u32(b,26);c.name=string(*n);if(b[0]>=9)c.offset=u16(b,31);auto def=variable(b,131);if(def)c.default_value=copy(*def);need(c.id && c.id<=0xffff && !t.columns.contains(c.id));t.columns.emplace(c.id,std::move(c));}
+        else if(type==3){
+            if(u32(b,10)!=object)continue;
+            auto index_name=variable(b,128);
+            need(u32(b,14)==t.root && t.primary_index.empty() && index_name && !index_name->empty() && index_name->size()<=64);
+            t.primary_index=string(*index_name);
+            t.primary_key_max=255;
+            if(b[0]>=11){
+                const auto bitmap_size=(b[0]+7U)/8;
+                const auto end=fixed_end(b);
+                need(end>=39+bitmap_size);
+                if(!(b[end-bitmap_size+1]&4U))t.primary_key_max=u16(b,37);
+                const auto key_limit=std::min(db.page_size,8192U)/1024*250;
+                need(t.primary_key_max>0 && t.primary_key_max<=key_limit);
+            }
+        }
         else if(type==4){need(!t.long_root);t.long_root=u32(b,14);}
-        else need(type==3 || type==5);
+        else need(type==5);
     }
     std::set<std::string> done,active;
-    std::function<void(Table&)> inherit=[&](Table& t){if(done.contains(t.name))return;need(active.insert(t.name).second);if(!t.template_name.empty()){auto it=db.tables.find(t.template_name);need(it!=db.tables.end());inherit(it->second);for(const auto& [id,c]:it->second.columns){auto inherited=c;inherited.inherited=true;need(!t.columns.contains(id));t.columns.emplace(id,std::move(inherited));}}active.erase(t.name);done.insert(t.name);};
+    std::function<void(Table&)> inherit=[&](Table& t){if(done.contains(t.name))return;need(active.insert(t.name).second);if(!t.template_name.empty()){auto it=db.tables.find(t.template_name);need(it!=db.tables.end());inherit(it->second);
+        if(!it->second.primary_index.empty()){
+            t.primary_index=it->second.primary_index;
+            t.primary_key_max=it->second.primary_key_max;
+        }
+        for(const auto& [id,c]:it->second.columns){auto inherited=c;inherited.inherited=true;need(!t.columns.contains(id));t.columns.emplace(id,std::move(inherited));}}active.erase(t.name);done.insert(t.name);};
     for(auto& [name,t]:db.tables){(void)name;inherit(t);}return db;
 }
 Binary decompress(std::span<const std::uint8_t> b,std::size_t limit){

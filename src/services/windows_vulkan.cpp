@@ -1,10 +1,12 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/native_vulkan.hpp"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <string>
@@ -42,8 +44,10 @@ struct VulkanFunctions {
     X64ARM_VULKAN_FUNCTIONS(X64ARM_VULKAN_FIELD)
 #undef X64ARM_VULKAN_FIELD
 };
+struct GuestVulkanAllocator;
 }
 struct VulkanState {
+    using Allocator=std::shared_ptr<vulkan_detail::GuestVulkanAllocator>;
     void* library{};PFN_vkGetInstanceProcAddr loader{};bool attempted{},instance_loaded{};
     // 指標欄位位移表在建立狀態後第一次呼叫時一次算完（之後唯讀），worker 上的並行呼叫不會寫入。
     bool offsets_prepared{};
@@ -52,8 +56,9 @@ struct VulkanState {
     std::unordered_map<std::uint32_t,int> by_stype;
     std::unordered_map<std::string_view,int> by_name;
     std::vector<std::vector<std::size_t>> pointer_offsets;std::vector<bool> pointer_offsets_ready;
-    struct Device {VkPhysicalDevice physical{};};
+    struct Device {VkPhysicalDevice physical{};bool display_swapchain{};};
     std::unordered_map<std::uint64_t,Device> devices;
+    std::vector<Allocator> allocators;
     struct Mapped {std::uint64_t device{},guest{};std::size_t size{};};
     std::unordered_map<std::uint64_t,Mapped> mapped;
     std::unordered_map<std::uint64_t,VkDeviceSize> allocations;
@@ -67,12 +72,14 @@ struct VulkanState {
     std::uint32_t next_dispatch32{0x76000000};
     struct Instance {
         PFN_vkCreateMetalSurfaceEXT create_surface{};
-        bool win32{};
+        bool win32{},direct_display{};
+        std::unordered_map<VkDisplayKHR,std::uint64_t> display_names;
+        std::vector<Allocator> mode_allocators;
         std::shared_ptr<NativeVulkanSurface> probe_layer;
         VkSurfaceKHR probe{};
     };
-    struct Surface {VkInstance instance{};std::uint64_t window{};void* view{};std::shared_ptr<NativeVulkanSurface> layer;};
-    struct Swapchain {VkDevice device{};VkSurfaceKHR surface{};};
+    struct Surface {VkInstance instance{};std::uint64_t window{};void* view{};std::shared_ptr<NativeVulkanSurface> layer;Allocator allocator{};};
+    struct Swapchain {VkDevice device{};VkSurfaceKHR surface{};Allocator allocator{};};
     std::unordered_map<VkInstance,Instance> instances;
     std::unordered_map<VkPhysicalDevice,VkInstance> physical_instances;
     std::unordered_map<VkSurfaceKHR,Surface> surfaces;
@@ -86,9 +93,27 @@ void vulkan_pack32(VulkanCall&,int,const std::uint8_t*,std::uint8_t*);
 // 一次服務呼叫的轉換：配置宿主暫存、深層複製輸入結構，呼叫後把輸出寫回客體（保留客體原本的指標欄位）。
 class VulkanCall {
 public:
-    struct Host {std::function<std::uint64_t(std::string_view)> resolve;std::function<std::uint64_t(void*,std::size_t)> map;std::function<void(std::uint64_t,std::size_t)> unmap;std::function<VulkanWindow(std::uint64_t)> window;};
+    struct Host {
+        std::function<std::uint64_t(std::string_view)> resolve;
+        std::function<std::uint64_t(void*,std::size_t)> map;
+        std::function<void(std::uint64_t,std::size_t)> unmap;
+        std::function<VulkanWindow(std::uint64_t)> window;
+        std::function<std::uint64_t(std::string_view)> copy_name;
+        std::function<void(std::uint64_t)> free_name;
+        std::function<std::uint64_t(std::uint64_t,std::vector<std::uint64_t>)> callback;
+    };
     VulkanCall(GuestState& state,GuestMemory& memory,const WindowsCall& call,VulkanState& vulkan,Host host)
-        :state_(state),memory_(memory),call_(call),vulkan_(vulkan),host_(std::move(host)),small_(memory.execution_mode()==ExecutionMode::X86) {}
+        :state_(state),memory_(memory),call_(call),vulkan_(vulkan),host_(std::move(host)),small_(memory.execution_mode()==ExecutionMode::X86) {
+        if(!vulkan_.allocators.empty())enable_allocator_callbacks();
+    }
+    ~VulkanCall();
+    VulkanState::Allocator allocation_callbacks(unsigned index);
+    static VulkanCall* allocator_call() {return current_allocator_call_;}
+    std::uint64_t allocator_callback(std::uint64_t target,std::initializer_list<std::uint64_t> args) noexcept {
+        if(callback_error_)return 0;
+        try{return host_.callback(target,std::vector<std::uint64_t>(args));}
+        catch(...){callback_error_=std::current_exception();return 0;}
+    }
     std::uint64_t arg(unsigned i) const {return call_(i);}
     std::uint32_t u32(unsigned i) const {return static_cast<std::uint32_t>(call_(i));}
     std::uint64_t u64(unsigned i) const {return call_(i);}
@@ -164,7 +189,10 @@ public:
         }
         writebacks_.clear();
     }
-    std::optional<std::uint32_t> done(std::uint64_t value,bool wide=false) {result_=value;call_.return_to(state_,value,wide);return std::optional<std::uint32_t>{};}
+    std::optional<std::uint32_t> done(std::uint64_t value,bool wide=false) {
+        if(callback_error_)std::rethrow_exception(callback_error_);
+        result_=value;call_.return_to(state_,value,wide);return std::optional<std::uint32_t>{};
+    }
     std::uint64_t result() const {return result_;}
     int struct_id(std::string_view name) const {const auto found=vulkan_.by_name.find(name);return found==vulkan_.by_name.end()?-1:found->second;}
     void prepare_pointer_offsets(){for(int i=0;i<static_cast<int>(std::size(vulkan_structs));++i)(void)pointer_offsets(i);vulkan_.offsets_prepared=true;}
@@ -274,11 +302,19 @@ private:
         }
     }
     GuestState& state_;GuestMemory& memory_;const WindowsCall& call_;VulkanState& vulkan_;Host host_;bool small_{};std::uint64_t result_{};
+    inline static thread_local VulkanCall* current_allocator_call_{};
+    VulkanCall* previous_allocator_call_{};
+    bool allocator_callbacks_{};
+    std::exception_ptr callback_error_;
+    void enable_allocator_callbacks(){
+        if(!allocator_callbacks_){previous_allocator_call_=current_allocator_call_;current_allocator_call_=this;allocator_callbacks_=true;}
+    }
     std::vector<std::unique_ptr<std::uint8_t[]>> blocks_;std::vector<Writeback> writebacks_;
 };
 #define X64ARM_VULKAN_CONVERSIONS32
 #include "vulkan_generated.inc"
 #undef X64ARM_VULKAN_CONVERSIONS32
+#include "vulkan_guest_allocator.inc"
 bool load(VulkanState& vulkan) {
     if(vulkan.attempted)return vulkan.loader!=nullptr;
     vulkan.attempted=true;
@@ -366,17 +402,41 @@ std::optional<std::uint32_t> custom_vkEnumerateDeviceExtensionProperties(VulkanC
 }
 std::optional<std::uint32_t> custom_vkEnumerateInstanceLayerProperties(VulkanCall& c) {c.store32(c.arg(0),0);return c.done(VK_SUCCESS);}
 std::optional<std::uint32_t> custom_vkEnumerateDeviceLayerProperties(VulkanCall& c) {c.store32(c.arg(1),0);return c.done(VK_SUCCESS);}
-std::optional<std::uint32_t> proc_address(VulkanCall& c,unsigned name_index) {
+PFN_vkVoidFunction display_function(VulkanCall& c,VkInstance instance,const char* name) {
+    const auto it=c.vulkan().instances.find(instance);
+    if(it==c.vulkan().instances.end() || !it->second.direct_display)return nullptr;
+    return c.vulkan().loader(instance,name);
+}
+PFN_vkVoidFunction display_function(VulkanCall& c,VkPhysicalDevice physical,const char* name) {
+    const auto it=c.vulkan().physical_instances.find(physical);
+    return it==c.vulkan().physical_instances.end()?nullptr:display_function(c,it->second,name);
+}
+PFN_vkVoidFunction display_function(VulkanCall& c,VkDevice device,const char* name) {
+    const auto it=c.vulkan().devices.find(reinterpret_cast<std::uintptr_t>(device));
+    if(it==c.vulkan().devices.end() || !it->second.display_swapchain || !c.fn().vkGetDeviceProcAddr)return nullptr;
+    return c.fn().vkGetDeviceProcAddr(device,name);
+}
+std::optional<std::uint32_t> proc_address(VulkanCall& c,unsigned name_index,bool device) {
     const char* name=c.in_string(name_index);if(!name)return c.done(0);
     if(!c.vulkan().commands.contains(name)){
         static const bool trace=std::getenv("X64ARM_TRACE_VULKAN")!=nullptr;
         if(trace)std::fprintf(stderr,"[vulkan] 未提供 %s\n",name);
         return c.done(0);
     }
+    if(listed(vulkan_display_commands,name)){
+        if(device || !display_function(c,c.handle<VkInstance>(0),name))return c.done(0);
+    }else if(std::string_view(name)=="vkCreateSharedSwapchainsKHR"){
+        if(device){
+            if(!display_function(c,c.handle<VkDevice>(0),name))return c.done(0);
+        }else{
+            const auto instance=c.handle<VkInstance>(0);
+            if(!c.vulkan().instances.contains(instance) || !c.vulkan().loader(instance,name))return c.done(0);
+        }
+    }
     return c.done(c.host().resolve(name));
 }
-std::optional<std::uint32_t> custom_vkGetInstanceProcAddr(VulkanCall& c) {return proc_address(c,1);}
-std::optional<std::uint32_t> custom_vkGetDeviceProcAddr(VulkanCall& c) {return proc_address(c,1);}
+std::optional<std::uint32_t> custom_vkGetInstanceProcAddr(VulkanCall& c) {return proc_address(c,1,false);}
+std::optional<std::uint32_t> custom_vkGetDeviceProcAddr(VulkanCall& c) {return proc_address(c,1,true);}
 std::optional<std::uint32_t> custom_vkCreateInstance(VulkanCall& c) {
     auto& vulkan=c.vulkan();
     if(!load(vulkan))return failure(c,VK_ERROR_INCOMPATIBLE_DRIVER);
@@ -411,6 +471,7 @@ std::optional<std::uint32_t> custom_vkCreateInstance(VulkanCall& c) {
     if(result==VK_SUCCESS){
         load_instance(vulkan,instance);c.store_handle(c.arg(2),instance);
         auto& entry=vulkan.instances[instance];entry.win32=win32;
+        entry.direct_display=listed(names,std::string_view{VK_KHR_DISPLAY_EXTENSION_NAME});
         if(win32)entry.create_surface=reinterpret_cast<PFN_vkCreateMetalSurfaceEXT>(vulkan.loader(instance,"vkCreateMetalSurfaceEXT"));
         std::uint32_t count{};
         if(vulkan.fn.vkEnumeratePhysicalDevices(instance,&count,nullptr)==VK_SUCCESS){
@@ -425,10 +486,13 @@ std::optional<std::uint32_t> custom_vkDestroyInstance(VulkanCall& c) {
     const auto instance=c.handle<VkInstance>(0);auto& vulkan=c.vulkan();
     if(const auto found=vulkan.instances.find(instance);found!=vulkan.instances.end()){
         if(found->second.probe)c.fn().vkDestroySurfaceKHR(instance,found->second.probe,nullptr);
-        vulkan.instances.erase(found);
     }
     std::erase_if(vulkan.physical_instances,[&](const auto& item){return item.second==instance;});
     if(c.fn().vkDestroyInstance && instance)c.fn().vkDestroyInstance(instance,nullptr);
+    if(const auto found=vulkan.instances.find(instance);found!=vulkan.instances.end()){
+        for(const auto& item:found->second.display_names)c.host().free_name(item.second);
+        vulkan.instances.erase(found);
+    }
     std::erase_if(vulkan.surfaces,[&](const auto& item){return item.second.instance==instance;});
     c.forget_dispatch(c.arg(0));
     return c.done(0);
@@ -450,7 +514,10 @@ std::optional<std::uint32_t> custom_vkCreateDevice(VulkanCall& c) {
     VkDeviceCreateInfo request=*info;request.enabledLayerCount=0;request.ppEnabledLayerNames=nullptr;
     request.enabledExtensionCount=static_cast<std::uint32_t>(names.size());request.ppEnabledExtensionNames=names.data();
     VkDevice device{};const auto result=vulkan.fn.vkCreateDevice(physical,&request,nullptr,&device);
-    if(result==VK_SUCCESS){vulkan.devices[reinterpret_cast<std::uintptr_t>(device)]={physical};c.store_handle(c.arg(3),device);}
+    if(result==VK_SUCCESS){
+        vulkan.devices[reinterpret_cast<std::uintptr_t>(device)]={physical,listed(names,std::string_view{VK_KHR_DISPLAY_SWAPCHAIN_EXTENSION_NAME})};
+        c.store_handle(c.arg(3),device);
+    }
     return failure(c,result);
 }
 void release_mapping(VulkanCall& c,std::uint64_t memory) {
@@ -477,12 +544,91 @@ VkResult metal_surface(VulkanState::Instance& owner,const std::shared_ptr<Native
 }
 bool refresh_surface(VulkanCall& c,VkSurfaceKHR surface){
     const auto found=c.vulkan().surfaces.find(surface);if(found==c.vulkan().surfaces.end())return false;
+    if(!found->second.layer)return true; // 直接顯示的表面由宿主驅動管理。
     const auto window=c.host().window(found->second.window);if(!window.view || window.view!=found->second.view)return false;
     found->second.layer->resize(window.width,window.height);return true;
 }
 bool refresh_swapchain(VulkanCall& c,VkSwapchainKHR swapchain){
     const auto found=c.vulkan().swapchains.find(swapchain);
     return found!=c.vulkan().swapchains.end() && refresh_surface(c,found->second.surface);
+}
+std::optional<std::uint32_t> custom_vkGetPhysicalDeviceDisplayPropertiesKHR(VulkanCall& c,PFN_vkGetPhysicalDeviceDisplayPropertiesKHR function){
+    const auto physical=c.handle<VkPhysicalDevice>(0);
+    const auto count_at=c.arg(1),items=c.arg(2);
+    if(!count_at)return failure(c,VK_ERROR_INITIALIZATION_FAILED);
+    c.memory().check(GuestAddress{count_at},4,Access::Write);
+    std::uint32_t count{};
+    if(!items){
+        const auto rc=function(physical,&count,nullptr);
+        if(rc==VK_SUCCESS)c.store32(count_at,count);
+        return failure(c,rc);
+    }
+    const auto capacity=static_cast<std::uint32_t>(c.memory().load(GuestAddress{count_at},32));
+    const auto stride=c.small()?sizeof(Vk32_VkDisplayPropertiesKHR):sizeof(VkDisplayPropertiesKHR);
+    if(capacity>max_copy/sizeof(VkDisplayPropertiesKHR))return failure(c,VK_ERROR_OUT_OF_HOST_MEMORY);
+    if(capacity)c.memory().check(GuestAddress{items},capacity*stride,Access::Write);
+    std::vector<VkDisplayPropertiesKHR> props(std::max(1u,capacity));
+    count=capacity;
+    const auto rc=function(physical,&count,props.data());
+    if(rc!=VK_SUCCESS && rc!=VK_INCOMPLETE)return failure(c,rc);
+    if(count>capacity)return failure(c,VK_ERROR_INITIALIZATION_FAILED);
+    auto& names=c.vulkan().instances.at(c.vulkan().physical_instances.at(physical)).display_names;
+    for(std::uint32_t i=0;i<count;++i){
+        auto& row=props[i];
+        std::uint64_t guest_name{};
+        if(row.displayName){
+            auto [it,inserted]=names.try_emplace(row.display,0);
+            if(inserted){
+                it->second=c.host().copy_name(row.displayName);
+                if(!it->second){names.erase(it);return failure(c,VK_ERROR_OUT_OF_HOST_MEMORY);}
+            }
+            guest_name=it->second;
+        }
+        const GuestAddress out{items+i*stride};
+        if(c.small()){
+            Vk32_VkDisplayPropertiesKHR packed{};
+            vulkan_pack32(c,row,packed);
+            packed.displayName=static_cast<std::uint32_t>(guest_name);
+            c.memory().write(out,{reinterpret_cast<const std::uint8_t*>(&packed),sizeof packed});
+        }else{
+            row.displayName=reinterpret_cast<const char*>(static_cast<std::uintptr_t>(guest_name));
+            c.memory().write(out,{reinterpret_cast<const std::uint8_t*>(&row),sizeof row});
+        }
+    }
+    c.store32(count_at,count);
+    return failure(c,rc);
+}
+std::optional<std::uint32_t> custom_vkCreateDisplayModeKHR(VulkanCall& c,PFN_vkCreateDisplayModeKHR function){
+    const auto physical=c.handle<VkPhysicalDevice>(0);
+    const auto* info=static_cast<const VkDisplayModeCreateInfoKHR*>(c.in_struct(2,c.struct_id("VkDisplayModeCreateInfoKHR"),1));
+    if(!info || !c.arg(4))return failure(c,VK_ERROR_INITIALIZATION_FAILED);
+    c.memory().check(GuestAddress{c.arg(4)},sizeof(VkDisplayModeKHR),Access::Write);
+    auto allocator=c.allocation_callbacks(3);
+    if(c.arg(3) && !allocator)return failure(c,VK_ERROR_INITIALIZATION_FAILED);
+    auto& retained=c.vulkan().instances.at(c.vulkan().physical_instances.at(physical)).mode_allocators;
+    if(allocator && std::find(retained.begin(),retained.end(),allocator)==retained.end())retained.reserve(retained.size()+1);
+    VkDisplayModeKHR mode{};
+    const auto rc=function(physical,c.handle<VkDisplayKHR>(1),info,native_allocator(allocator),&mode);
+    if(rc==VK_SUCCESS){
+        if(allocator && std::find(retained.begin(),retained.end(),allocator)==retained.end())retained.push_back(allocator);
+        c.store_handle(c.arg(4),mode);
+    }
+    return failure(c,rc);
+}
+std::optional<std::uint32_t> custom_vkCreateDisplayPlaneSurfaceKHR(VulkanCall& c,PFN_vkCreateDisplayPlaneSurfaceKHR function){
+    const auto instance=c.handle<VkInstance>(0);
+    const auto* info=static_cast<const VkDisplaySurfaceCreateInfoKHR*>(c.in_struct(1,c.struct_id("VkDisplaySurfaceCreateInfoKHR"),1));
+    if(!info || !c.arg(3))return failure(c,VK_ERROR_INITIALIZATION_FAILED);
+    c.memory().check(GuestAddress{c.arg(3)},sizeof(VkSurfaceKHR),Access::Write);
+    auto allocator=c.allocation_callbacks(2);
+    if(c.arg(2) && !allocator)return failure(c,VK_ERROR_INITIALIZATION_FAILED);
+    VkSurfaceKHR surface{};
+    const auto rc=function(instance,info,native_allocator(allocator),&surface);
+    if(rc==VK_SUCCESS){
+        c.vulkan().surfaces.emplace(surface,VulkanState::Surface{instance,0,nullptr,{},std::move(allocator)});
+        c.store_handle(c.arg(3),surface);
+    }
+    return failure(c,rc);
 }
 std::optional<std::uint32_t> custom_vkCreateWin32SurfaceKHR(VulkanCall& c){
     const auto instance=c.handle<VkInstance>(0);auto owner=c.vulkan().instances.find(instance);
@@ -514,12 +660,23 @@ std::optional<std::uint32_t> custom_vkGetPhysicalDeviceWin32PresentationSupportK
 }
 std::optional<std::uint32_t> custom_vkDestroySurfaceKHR(VulkanCall& c){
     const auto surface=c.handle<VkSurfaceKHR>(1);
-    if(surface)c.fn().vkDestroySurfaceKHR(c.handle<VkInstance>(0),surface,nullptr);
+    const auto found=c.vulkan().surfaces.find(surface);
+    auto allocator=found==c.vulkan().surfaces.end()?nullptr:native_allocator(found->second.allocator);
+    if(surface)c.fn().vkDestroySurfaceKHR(c.handle<VkInstance>(0),surface,allocator);
     c.vulkan().surfaces.erase(surface);return c.done(0);
 }
 std::optional<std::uint32_t> custom_vkGetPhysicalDevicePresentRectanglesKHR(VulkanCall& c){
     const auto surface=c.handle<VkSurfaceKHR>(1);
     if(!c.arg(2) || !refresh_surface(c,surface))return failure(c,VK_ERROR_UNKNOWN);
+    if(!c.vulkan().surfaces.at(surface).layer){
+        if(!c.fn().vkGetPhysicalDevicePresentRectanglesKHR)return failure(c,VK_ERROR_EXTENSION_NOT_PRESENT);
+        auto count=c.arg(3)?static_cast<std::uint32_t>(c.memory().load(GuestAddress{c.arg(2)},32)):0U;
+        auto* rects=static_cast<VkRect2D*>(c.out_struct(3,c.struct_id("VkRect2D"),count));
+        if(c.arg(3) && !rects)return failure(c,VK_ERROR_OUT_OF_HOST_MEMORY);
+        const auto rc=c.fn().vkGetPhysicalDevicePresentRectanglesKHR(c.handle<VkPhysicalDevice>(0),surface,&count,rects);
+        if(rc==VK_SUCCESS || rc==VK_INCOMPLETE){c.finish();c.store32(c.arg(2),count);}
+        return failure(c,rc);
+    }
     // loader 對未提供此查詢的 ICD 可能回傳成功／零矩形；Win32 轉接持有實際視窗，
     // 以同一個原生 surface 的目前尺寸提供完整呈現區域，不漏掉任何須繪製的像素。
     VkSurfaceCapabilitiesKHR caps{};
@@ -545,8 +702,28 @@ std::optional<std::uint32_t> custom_vkCreateSwapchainKHR(VulkanCall& c){
 }
 std::optional<std::uint32_t> custom_vkDestroySwapchainKHR(VulkanCall& c){
     const auto swapchain=c.handle<VkSwapchainKHR>(1);
-    if(swapchain)c.fn().vkDestroySwapchainKHR(c.handle<VkDevice>(0),swapchain,nullptr);
+    const auto found=c.vulkan().swapchains.find(swapchain);
+    auto allocator=found==c.vulkan().swapchains.end()?nullptr:native_allocator(found->second.allocator);
+    if(swapchain)c.fn().vkDestroySwapchainKHR(c.handle<VkDevice>(0),swapchain,allocator);
     c.vulkan().swapchains.erase(swapchain);return c.done(0);
+}
+std::optional<std::uint32_t> custom_vkCreateSharedSwapchainsKHR(VulkanCall& c,PFN_vkCreateSharedSwapchainsKHR function){
+    const auto device=c.handle<VkDevice>(0);
+    const auto count=c.u32(1);
+    if(!count || !c.arg(4))return failure(c,VK_ERROR_INITIALIZATION_FAILED);
+    const auto* infos=static_cast<const VkSwapchainCreateInfoKHR*>(c.in_struct(2,c.struct_id("VkSwapchainCreateInfoKHR"),count));
+    if(!infos)return failure(c,VK_ERROR_INITIALIZATION_FAILED);
+    c.memory().check(GuestAddress{c.arg(4)},std::size_t(count)*sizeof(VkSwapchainKHR),Access::Write);
+    for(std::uint32_t i=0;i<count;++i)if(!refresh_surface(c,infos[i].surface))return failure(c,VK_ERROR_SURFACE_LOST_KHR);
+    auto allocator=c.allocation_callbacks(3);
+    if(c.arg(3) && !allocator)return failure(c,VK_ERROR_INITIALIZATION_FAILED);
+    std::vector<VkSwapchainKHR> chains(count);
+    const auto rc=function(device,count,infos,native_allocator(allocator),chains.data());
+    for(std::uint32_t i=0;i<count;++i){
+        if(rc==VK_SUCCESS)c.vulkan().swapchains.emplace(chains[i],VulkanState::Swapchain{device,infos[i].surface,allocator});
+        c.store_handle(c.arg(4)+i*sizeof(VkSwapchainKHR),rc==VK_SUCCESS?chains[i]:VK_NULL_HANDLE);
+    }
+    return failure(c,rc);
 }
 std::optional<std::uint32_t> custom_vkAcquireNextImageKHR(VulkanCall& c){
     if(!refresh_swapchain(c,c.handle<VkSwapchainKHR>(1)))return failure(c,VK_ERROR_SURFACE_LOST_KHR);
@@ -670,7 +847,7 @@ bool WindowsServices::vulkan_worker_ready() const noexcept {
 #if defined(__APPLE__)
     // X64ARM_TRACE_VULKAN（逐筆或統計）使用未加鎖的全域表，追蹤時全部留在協調者。
     static const bool tracing=std::getenv("X64ARM_TRACE_VULKAN")!=nullptr;
-    return !tracing && vulkan_ && vulkan_->instance_loaded && vulkan_->offsets_prepared;
+    return !tracing && vulkan_ && vulkan_->instance_loaded && vulkan_->offsets_prepared && vulkan_->allocators.empty();
 #else
     return false;
 #endif
@@ -708,6 +885,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_vulkan(GuestState& state,Gu
         return map_host_memory(memory,std::shared_ptr<void>(data,[](void*){}),std::span<std::uint8_t>(static_cast<std::uint8_t*>(data),size),checked);
     };
     host.unmap=[&memory](std::uint64_t address,std::size_t size){try{memory.unmap(GuestAddress{address},size);}catch(const std::exception&){}};
+    host.copy_name=[this,&memory](std::string_view name){
+        const auto address=allocate_heap(memory,name.size()+1);
+        if(address)memory.write(GuestAddress{address},{reinterpret_cast<const std::uint8_t*>(name.data()),name.size()+1});
+        return address;
+    };
+    struct CallbackContext {WindowsServices& services;GuestState& state;GuestMemory& memory;};
+    CallbackContext context{*this,state,memory};
+    host.free_name=[&context](std::uint64_t address){(void)context.services.free_heap(context.memory,address,context.state);};
+    host.callback=[&context](std::uint64_t target,std::vector<std::uint64_t> args){
+        return context.services.call_guest_nested(context.state,context.memory,target,std::move(args));
+    };
     VulkanCall call(state,memory,arg,vulkan,std::move(host));
     if(!vulkan.offsets_prepared)call.prepare_pointer_offsets();
     // 尚未載入宿主 loader 時只允許全域命令；其他命令不可能持有有效 handle。

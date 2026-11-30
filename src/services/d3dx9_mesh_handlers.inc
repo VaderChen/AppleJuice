@@ -1,12 +1,14 @@
         // D3DX9 網格以共用 D3D9 buffer 保存資料，鎖定後的改動直接供 CPU 前處理使用。
-        bool mesh_handled=symbol.starts_with("RenderToSurface.") || symbol.starts_with("RenderToEnvMap.") || symbol.starts_with("Effect.") || symbol.starts_with("EffectPool.") || symbol.starts_with("EffectCompiler.") || symbol.starts_with("Sprite.") || symbol.starts_with("Line.") || symbol.starts_with("Font.") || symbol.starts_with("Mesh.") || symbol.starts_with("Blob.") || symbol.starts_with("MatrixStack.") || symbol.starts_with("PRT.") || symbol.starts_with("PRTComp.") || symbol.starts_with("PRTEngine.") || symbol.starts_with("D3DX");
-        const auto declaration=[&](std::uint64_t address){
+        bool mesh_handled=symbol.starts_with("PMesh.") || symbol.starts_with("SPMesh.") || symbol.starts_with("RenderToSurface.") || symbol.starts_with("RenderToEnvMap.") || symbol.starts_with("Effect.") || symbol.starts_with("EffectPool.") || symbol.starts_with("EffectCompiler.") || symbol.starts_with("Sprite.") || symbol.starts_with("Line.") || symbol.starts_with("Font.") || symbol.starts_with("PatchMesh.") || symbol.starts_with("Mesh.") || symbol.starts_with("Blob.") || symbol.starts_with("MatrixStack.") || symbol.starts_with("PRT.") || symbol.starts_with("PRTComp.") || symbol.starts_with("PRTEngine.") || symbol.starts_with("D3DX");
+        const auto declaration=[&](std::uint64_t address,bool patch=false,bool displacement=false){
             std::vector<std::uint8_t> data;require(address!=0);
-            for(unsigned i=0;i<65;++i){auto e=read(address+i*8,8);data.insert(data.end(),e.begin(),e.end());if(e[0]==255 && e[1]==0 && e[4]==17)return data;require(i<64 && e[0]==0 && e[1]==0 && e[4]<17 && e[5]==0);}
+            for(unsigned i=0;i<65;++i){auto e=read(address+i*8,8);data.insert(data.end(),e.begin(),e.end());if(e[0]==255 && e[1]==0 && e[4]==17)return data;
+                const bool generated_uv=patch && (e[5]==4 || (displacement && e[5]==6)) && e[4]==17 && !e[2] && !e[3];
+                require(i<64 && e[0]==0 && e[1]==0 && (generated_uv || (e[4]<17 && (e[5]<=(patch?3:0) || (displacement && e[5]==5)))));}
             throw Failure{invalid};
         };
         const auto element_bytes=[](unsigned type){constexpr unsigned sizes[]{4,8,12,16,4,4,4,8,4,4,8,4,8,4,4,4,8};require(type<17);return sizes[type];};
-        const auto stride_of=[&](const auto& decl){unsigned stride=0;for(std::size_t i=0;i+8<decl.size();i+=8)stride=std::max(stride,unsigned(decl[i+2]|decl[i+3]<<8)+element_bytes(decl[i+4]));require(stride && stride<=4096);return stride;};
+        const auto stride_of=[&](const auto& decl){unsigned stride=0;for(std::size_t i=0;i+8<decl.size();i+=8)if(decl[i+4]!=17)stride=std::max(stride,unsigned(decl[i+2]|decl[i+3]<<8)+element_bytes(decl[i+4]));require(stride && stride<=4096);return stride;};
         const auto fvf_decl=[&](unsigned fvf){
             std::vector<std::uint8_t> d;unsigned offset=0;
             const auto add=[&](unsigned type,unsigned usage,unsigned index=0){d.insert(d.end(),{0,0,static_cast<std::uint8_t>(offset),static_cast<std::uint8_t>(offset>>8),static_cast<std::uint8_t>(type),0,static_cast<std::uint8_t>(usage),static_cast<std::uint8_t>(index)});offset+=element_bytes(type);};
@@ -40,15 +42,36 @@
             if(!(fvf&0x400e))return 0;
             try{return fvf_decl(fvf)==d?fvf:0;}catch(const Failure&){return 0;}
         };
-        const auto make_mesh=[&](unsigned faces,unsigned vertices,unsigned flags,const std::vector<std::uint8_t>& decl,std::uint64_t device){
+        const auto make_mesh=[&](unsigned faces,unsigned vertices,unsigned flags,const std::vector<std::uint8_t>& decl,std::uint64_t device,Kind kind=Kind::Mesh,unsigned controls=3){
             (void)get(device,Kind::Device);if(std::getenv("X64ARM_TRACE_GRAPHICS_ERRORS") && (!faces || !vertices || (!(flags&1) && vertices>65536)))std::fprintf(stderr,"[d3dx9 mesh] faces=%u vertices=%u flags=%x\n",faces,vertices,flags);require(faces && vertices && faces<=16777216 && vertices<=16777216 && ((flags&1) || vertices<=65536));
-            const auto stride=stride_of(decl);auto mesh=create(Kind::Mesh,device);mesh->width=vertices;mesh->height=faces;mesh->flags=flags;mesh->stream_stride=stride;mesh->presentation=decl;mesh->fvf=decl_fvf(decl);
+            const auto stride=stride_of(decl);
+            require(std::uint64_t(vertices)*stride<=UINT32_MAX && std::uint64_t(faces)*controls*((flags&1)?4U:2U)<=UINT32_MAX);
+            auto mesh=create(kind,device);mesh->width=vertices;mesh->height=faces;mesh->flags=flags;mesh->stream_stride=stride;mesh->presentation=decl;mesh->fvf=decl_fvf(decl);
             try{auto vb=create(Kind::VertexBuffer,device);mesh->vertex_buffer=vb->root;vb->pool=(flags&0x10)?2:(flags&0x20)?1:0;vb->usage=(flags&0x40)?8:0;vb->format=100;vb->storage=reserve_gpu_memory(std::size_t(vertices)*stride);vb->pixels.resize(std::size_t(vertices)*stride);
-                auto ib=create(Kind::IndexBuffer,device);mesh->index_buffer=ib->root;ib->pool=(flags&0x100)?2:(flags&0x200)?1:0;ib->format=(flags&1)?102:101;ib->storage=reserve_gpu_memory(std::size_t(faces)*3*((flags&1)?4:2));ib->pixels.resize(std::size_t(faces)*3*((flags&1)?4:2));mesh->pixels.resize(std::size_t(faces)*4);
+                auto ib=create(Kind::IndexBuffer,device);mesh->index_buffer=ib->root;ib->pool=(flags&0x100)?2:(flags&0x200)?1:0;ib->format=(flags&1)?102:101;ib->storage=reserve_gpu_memory(std::size_t(faces)*controls*((flags&1)?4:2));ib->pixels.resize(std::size_t(faces)*controls*((flags&1)?4:2));mesh->pixels.resize(std::size_t(faces)*4);
             }catch(...){release(mesh->root);throw;}return mesh;
         };
-        const auto mesh_indices=[&](const Object& mesh){auto ib=get(mesh.index_buffer,Kind::IndexBuffer);require(!ib->mapped);std::vector<unsigned> values(mesh.height*3);const unsigned bytes=(mesh.flags&1)?4:2;for(unsigned i=0;i<values.size();++i){values[i]=bytes==4?word(ib->pixels,i*4):unsigned(ib->pixels[i*2])|(unsigned(ib->pixels[i*2+1])<<8);require(values[i]<mesh.width);}return values;};
+        const auto mesh_indices=[&](const Object& mesh){auto ib=get(mesh.index_buffer,Kind::IndexBuffer);require(!ib->mapped);std::vector<unsigned> values(std::size_t(mesh.height)*(mesh.patch?mesh.patch->controls:3));const unsigned bytes=(mesh.flags&1)?4:2;for(unsigned i=0;i<values.size();++i){values[i]=bytes==4?word(ib->pixels,i*4):unsigned(ib->pixels[i*2])|(unsigned(ib->pixels[i*2+1])<<8);require(values[i]<mesh.width);}return values;};
         const auto offset_of=[](const Object& mesh,unsigned usage,unsigned index){for(std::size_t i=0;i+8<mesh.presentation.size();i+=8)if(mesh.presentation[i+6]==usage && mesh.presentation[i+7]==index)return unsigned(i);return UINT32_MAX;};
+        // 依 D3DDECLTYPE 解為數值；正規化型別換成 [0,1]／[-1,1]，與 epsilon 同尺度比較。
+        const auto decode_vertex_element=[&](unsigned type,const std::uint8_t* at){
+            const auto half=[](unsigned h){const unsigned e=(h>>10)&31,m=h&1023;const double v=e==0?std::ldexp(double(m),-24):e==31?(m?std::numeric_limits<double>::quiet_NaN():std::numeric_limits<double>::infinity()):std::ldexp(double(m|1024),int(e)-25);return (h&0x8000)?-v:v;};
+            std::array<double,4> v{};unsigned n=0;const auto u16=[&](unsigned i){return unsigned(at[i*2])|unsigned(at[i*2+1])<<8;};const auto s16=[&](unsigned i){return double(static_cast<std::int16_t>(u16(i)));};
+            std::uint32_t packed=0;std::memcpy(&packed,at,4);
+            switch(type){
+                case 0:case 1:case 2:case 3:n=type+1;for(unsigned c=0;c<n;++c){std::uint32_t bits_value;std::memcpy(&bits_value,at+c*4,4);v[c]=real(bits_value);}break;
+                case 4:case 8:n=4;for(unsigned c=0;c<4;++c)v[c]=at[c]/255.0;break;
+                case 5:n=4;for(unsigned c=0;c<4;++c)v[c]=at[c];break;
+                case 6:case 7:n=type==6?2:4;for(unsigned c=0;c<n;++c)v[c]=s16(c);break;
+                case 9:case 10:n=type==9?2:4;for(unsigned c=0;c<n;++c)v[c]=std::max(-1.0,s16(c)/32767.0);break;
+                case 11:case 12:n=type==11?2:4;for(unsigned c=0;c<n;++c)v[c]=u16(c)/65535.0;break;
+                case 13:n=3;for(unsigned c=0;c<3;++c)v[c]=(packed>>(c*10))&1023;break;
+                case 14:n=3;for(unsigned c=0;c<3;++c){int value=int((packed>>(c*10))&1023);if(value&512)value-=1024;v[c]=std::max(-1.0,value/511.0);}break;
+                case 15:case 16:n=type==15?2:4;for(unsigned c=0;c<n;++c)v[c]=half(u16(c));break;
+                default:require(false);
+            }
+            return std::pair{v,n};
+        };
         const auto positions=[&](const Object& mesh,unsigned usage=0,unsigned index=0,unsigned components=3){
             const auto e=offset_of(mesh,usage,index);require(e!=UINT32_MAX && mesh.presentation[e+4]<4 && unsigned(mesh.presentation[e+4])+1>=components);const auto at=unsigned(mesh.presentation[e+2]|mesh.presentation[e+3]<<8);auto vb=get(mesh.vertex_buffer,Kind::VertexBuffer);require(!vb->mapped);std::vector<Vector> values(mesh.width);for(unsigned i=0;i<mesh.width;++i)for(unsigned c=0;c<components;++c)values[i][c]=real(word(vb->pixels,std::size_t(i)*mesh.stream_stride+at+c*4));return values;
         };
@@ -61,14 +84,16 @@
             std::vector<unsigned> out(ix.size(),UINT32_MAX);std::map<std::pair<unsigned,unsigned>,std::vector<unsigned>> edges;
             for(unsigned i=0;i<ix.size();++i){const auto a=reps[ix[i]],b=reps[ix[i/3*3+(i%3+1)%3]];if(a==b)continue;auto& reverse=edges[{b,a}];auto found=std::find_if(reverse.begin(),reverse.end(),[&](unsigned j){return j/3!=i/3;});if(found!=reverse.end()){const auto j=*found;reverse.erase(found);out[i]=j/3;out[j]=i/3;}else edges[{a,b}].push_back(i);}return out;
         };
-        const auto adjacency=[&](const Object& mesh,float epsilon){
-            require(std::isfinite(epsilon) && epsilon>=0);const auto p=positions(mesh);const auto ix=mesh_indices(mesh);std::vector<unsigned> reps(mesh.width);std::map<std::array<long long,3>,std::vector<unsigned>> cells;
-            for(unsigned i=0;i<p.size();++i){reps[i]=i;if(epsilon==0){std::array<long long,3> key{bits(p[i][0]),bits(p[i][1]),bits(p[i][2])};auto& bucket=cells[key];if(bucket.empty())bucket.push_back(i);else reps[i]=bucket.front();continue;}
+        const auto vertex_representatives=[&](const auto& p,float epsilon){
+            require(std::isfinite(epsilon) && epsilon>=0);std::vector<unsigned> reps(p.size());std::map<std::array<long long,3>,std::vector<unsigned>> cells;
+            for(unsigned i=0;i<p.size();++i){reps[i]=i;if(epsilon==0){std::array<long long,3> key{bits(p[i][0]==0?0.F:p[i][0]),bits(p[i][1]==0?0.F:p[i][1]),bits(p[i][2]==0?0.F:p[i][2])};auto& bucket=cells[key];if(bucket.empty())bucket.push_back(i);else reps[i]=bucket.front();continue;}
                 std::array<long long,3> key{};for(unsigned c=0;c<3;++c){require(std::isfinite(p[i][c]) && std::abs(double(p[i][c])/epsilon)<9e18);key[c]=static_cast<long long>(std::floor(double(p[i][c])/epsilon));}
                 for(int x=-1;x<=1;++x)for(int y=-1;y<=1;++y)for(int z=-1;z<=1;++z){const auto it=cells.find({key[0]+x,key[1]+y,key[2]+z});if(it!=cells.end())for(auto j:it->second){auto delta=subtract(p[i],p[j]);if(dot3(delta,delta)<=epsilon*epsilon)reps[i]=std::min(reps[i],j);}}
                 cells[key].push_back(i);
             }
-            return adjacency_from_reps(ix,reps);
+            return reps;
+        };
+        const auto adjacency=[&](const Object& mesh,float epsilon){return adjacency_from_reps(mesh_indices(mesh),vertex_representatives(positions(mesh),epsilon));
         };
         // 依雙向鄰接配對共享邊並合併同位置頂點，代表點取群組最小索引；ConvertAdjacencyToPointReps 與 D3DXWeldVertices 共用。
         const auto point_reps=[&](const Object& mesh,const std::vector<unsigned>& ix,const std::vector<unsigned>& adj){
@@ -93,9 +118,9 @@
             const auto* owner=resource_image(found,true);require(owner!=nullptr);return read(owner->base+memory.load(GuestAddress{found},32),size);
         };
         // 著色器位元碼的 ID3DXConstantTable（D3DXCompileShader 與 D3DXGetShaderConstantTable 共用）。
-        const auto make_constant_table=[&](std::span<const std::uint8_t> bytecode){
-            auto parsed=std::make_shared<d3dx9::Constants>(std::vector<std::uint8_t>(bytecode.begin(),bytecode.end()));auto table=create(Kind::ConstantTable);
-            try{table->constant_table=std::move(parsed);table->pixels=table->constant_table->data;table->mapped=allocate_heap(memory,table->pixels.size()+table->constant_table->nodes.size()*4);
+        const auto make_constant_table=[&](std::span<const std::uint8_t> bytecode,bool texture=false){
+            auto parsed=std::make_shared<d3dx9::Constants>(bytecode,texture);auto table=create(texture?Kind::TextureShader:Kind::ConstantTable);
+            try{table->constant_table=std::move(parsed);table->pixels=table->constant_table->data;table->mapped=allocate_heap(memory,std::max<std::size_t>(1,table->pixels.size()+table->constant_table->nodes.size()*4));
                 require(table->mapped!=0,out_of_memory);memory.write(GuestAddress{table->mapped},table->pixels);}catch(...){release(table->root);throw;}
             return table;
         };
@@ -109,9 +134,15 @@
 #include "d3dx9_effect_handlers.inc"
 #include "d3dx9_mesh_clean.inc"
 #include "d3dx9_mesh_tessellation.inc"
+#include "d3dx9_rtpatch_handlers.inc"
+#include "d3dx9_progressive_level.inc"
+#include "d3dx9_patch_mesh.inc"
 #include "d3dx9_text_mesh.inc"
 #include "d3dx9_mesh_strips.inc"
 #include "d3dx9_mesh_concatenate.inc"
+#include "d3dx9_save_mesh.inc"
+#include "d3dx9_pmesh_file.inc"
+#include "d3dx9_pmesh_stream.inc"
 #include "d3dx9_file_handlers.inc"
 #include "d3dx9_atlas_handlers.inc"
 #include "d3dx9_gutter_handlers.inc"
@@ -120,12 +151,13 @@
 #include "d3dx9_animation_controller.inc"
 #include "d3dx9_frame_handlers.inc"
 #include "d3dx9_hierarchy_load.inc"
-#include "d3dx9_save_mesh.inc"
+#include "d3dx9_hierarchy_save.inc"
+
         bool prt_handled=false;
 #include "d3dx9_prt_handlers.inc"
 #include "d3dx9_prt_comp_handlers.inc"
 #include "d3dx9_prt_engine_handlers.inc"
-        if(concatenate_handled || render_env_handled || hierarchy_handled || animation_set_handled || animation_controller_handled || frame_handled || skin_handled || gutter_handled || save_mesh_handled || atlas_handled || file_handled || render_surface_handled || effect_handled || sprite_handled || shader_handled || prt_handled || texture_handled || clean_handled || tessellation_handled || text_mesh_handled || strips_handled){}
+        if(pm_stream_handled || hierarchy_save_handled || patch_handled || concatenate_handled || render_env_handled || hierarchy_handled || animation_set_handled || animation_controller_handled || frame_handled || skin_handled || gutter_handled || save_mesh_handled || atlas_handled || file_handled || render_surface_handled || effect_handled || sprite_handled || shader_handled || prt_handled || texture_handled || clean_handled || rtpatch_handled || tessellation_handled || text_mesh_handled || strips_handled){}
         else if(symbol.starts_with("D3DXLoadMeshFromX") && !symbol.ends_with("Xof")){
             // InMemory 多一個長度參數；Resource 版本為 (Module, Name, Type, ...)，多兩個參數。
             const bool from_memory=symbol.ends_with("InMemory"),from_resource=symbol.ends_with("Resource");const unsigned shift=from_resource?2:from_memory?1:0;output(7+shift);for(unsigned i=3+shift;i<6+shift;++i)if(arg(i))output(i);if(arg(6+shift))memory.store(GuestAddress{arg(6+shift)},32,0);
@@ -213,14 +245,18 @@
                 for(unsigned i=0;i<sides;++i){const std::array<unsigned,3> indices{0,i+1,(i+1)%sides+1};for(unsigned c=0;c<3;++c){const auto at=(i*3+c)*2;ib->pixels[at]=static_cast<std::uint8_t>(indices[c]);ib->pixels[at+1]=static_cast<std::uint8_t>(indices[c]>>8);}}
                 if(arg(4)){std::vector<unsigned> adj(sides*3);for(unsigned face=0;face<sides;++face){adj[face*3]=(face+sides-1)%sides;adj[face*3+1]=UINT32_MAX;adj[face*3+2]=(face+1)%sides;}store_pointer(arg(4),blob(std::span(reinterpret_cast<const std::uint8_t*>(adj.data()),adj.size()*4))->root);}store_pointer(arg(3),mesh->root);
             }catch(...){release(mesh->root);throw;}
-        }else if(symbol=="D3DXCreateBox" || symbol=="D3DXCreateSphere" || symbol=="D3DXCreateCylinder" || symbol=="D3DXCreateTorus"){
+        }else if(symbol=="D3DXCreateTeapot" || symbol=="D3DXCreateBox" || symbol=="D3DXCreateSphere" || symbol=="D3DXCreateCylinder" || symbol=="D3DXCreateTorus"){
             // 基本形狀（D3DFVF_XYZ｜D3DFVF_NORMAL、16 位元索引、受管理緩衝）：Box 為六面各 4 個頂點；Sphere 以 z 軸為極軸；
             // Cylinder 沿 z 軸，Radius1 在 -z 端、Radius2 在 +z 端，含兩端蓋；Torus 環繞 z 軸，InnerRadius 為管半徑、OuterRadius 為環中心半徑。
             // 每個三角形依頂點法線調成由外側看為順時針（D3D 預設 D3DCULL_CCW 時的正面）；鄰接以位置相同的頂點計算。
             constexpr float pi=3.14159265358979323846F;std::vector<Vector> points,normals;std::vector<unsigned> triangles;unsigned mesh_out=4,adjacency_out=5;
             const auto vertex=[&](Vector p,Vector n){points.push_back(p);normals.push_back(normalize(n));return static_cast<unsigned>(points.size()-1);};
             const auto triangle=[&](unsigned a,unsigned b,unsigned c){triangles.insert(triangles.end(),{a,b,c});};
-            if(symbol=="D3DXCreateBox"){
+            if(symbol=="D3DXCreateTeapot"){
+                mesh_out=1;adjacency_out=2;
+                const auto& shape=d3dx9_teapot::geometry();
+                points=shape.positions;normals=shape.normals;triangles=shape.indices;
+            }else if(symbol=="D3DXCreateBox"){
                 const float w=scalar_arg(1),h=scalar_arg(2),d=scalar_arg(3);require(std::isfinite(w) && std::isfinite(h) && std::isfinite(d) && w>=0 && h>=0 && d>=0);
                 const std::array<float,3> half{w/2,h/2,d/2};
                 for(const auto& [axis,sign]:std::array<std::pair<unsigned,float>,6>{{{0,-1},{1,1},{0,1},{1,-1},{2,1},{2,-1}}}){
@@ -277,6 +313,8 @@
         else if(symbol=="D3DXGetFVFVertexSize")result=stride_of(fvf_decl(u(0)));
         else if(symbol=="D3DXCreateMesh" || symbol=="D3DXCreateMeshFVF"){
             output(5);const bool fvf=symbol.ends_with("FVF");auto mesh=make_mesh(u(0),u(1),u(2),fvf?fvf_decl(u(3)):declaration(arg(3)),arg(4));if(fvf)mesh->fvf=u(3);store_pointer(arg(5),mesh->root);
+        }else if(symbol=="D3DXSimplifyMesh" || symbol=="D3DXGeneratePMesh" || symbol=="D3DXCreateSPMesh"){
+#include "d3dx9_simplify_handler.inc"
         }else if(symbol=="D3DXSplitMesh"){
 #include "d3dx9_mesh_split.inc"
         }else if(symbol=="D3DXComputeTangent" || symbol=="D3DXComputeTangentFrame" || symbol=="D3DXComputeTangentFrameEx"){
@@ -288,9 +326,11 @@
             for(auto& n:normals)n=normalize(n);write_vectors(*mesh,3,0,normals);
         }else if(symbol=="D3DXWeldVertices"){
 #include "d3dx9_weld_vertices.inc"
-        }else if(symbol.starts_with("Mesh.")){
-            auto mesh=get(arg(0),Kind::Mesh);const auto name=symbol.substr(5);
-            if(name=="DrawSubset"){
+        }else if(symbol.starts_with("Mesh.") || symbol.starts_with("PatchMesh.") || symbol.starts_with("PMesh.") || symbol.starts_with("SPMesh.")){
+            auto mesh=get(arg(0),symbol.starts_with("PMesh.")?Kind::PMesh:symbol.starts_with("SPMesh.")?Kind::SPMesh:symbol.starts_with("PatchMesh.")?Kind::PatchMesh:Kind::Mesh);const auto name=symbol.substr(symbol.find('.')+1);
+#include "d3dx9_progressive_methods.inc"
+            if(progressive_handled){}
+            else if(name=="DrawSubset"){
                 auto device=get(mesh->parent,Kind::Device);require(device->scene && !mesh->mapped);auto vb=get(mesh->vertex_buffer,Kind::VertexBuffer),ib=get(mesh->index_buffer,Kind::IndexBuffer);require(!vb->mapped && !ib->mapped);
                 const auto ix=mesh_indices(*mesh);std::vector<GuestCallback> draws;
                 const auto entry=resolve("internal-d3d9",device->ex?"DeviceEx.DrawIndexedPrimitive":"Device.DrawIndexedPrimitive").value;
@@ -302,22 +342,25 @@
                     start_callbacks(state,memory,std::move(draws),Continuation::ReturnUntilFailure);return std::nullopt;
                 }
             }else if(name=="AddRef")result=hold(mesh);else if(name=="Release")result=release(mesh->root);
-            else if(name=="QueryInterface"){output(2);Guid requested{};memory.read(GuestAddress{arg(1)},requested);constexpr Guid mesh_iid{0xc2,0xe5,0x20,0x40,3,0x14,0x29,0x49,0x88,0x3f,0xe2,0xe8,0x49,0xfa,0xc1,0x95};constexpr Guid base_iid{0xdd,0x43,0xd9,0x7e,0xe8,0x52,0xb5,0x40,0xa8,0xd8,0x76,0x68,0x5c,0x40,0x63,0x30};if(requested==unknown || requested==mesh_iid || requested==base_iid){hold(mesh);store_pointer(arg(2),mesh->root);}else result=no_interface;}
-            else if(name=="GetNumFaces")result=mesh->height;else if(name=="GetNumVertices")result=mesh->width;else if(name=="GetOptions")result=mesh->flags;else if(name=="GetFVF")result=mesh->fvf;else if(name=="GetNumBytesPerVertex")result=mesh->stream_stride;
+            else if(name=="QueryInterface"){output(2);Guid requested{};memory.read(GuestAddress{arg(1)},requested);constexpr Guid mesh_iid{0xc2,0xe5,0x20,0x40,3,0x14,0x29,0x49,0x88,0x3f,0xe2,0xe8,0x49,0xfa,0xc1,0x95};constexpr Guid base_iid{0xdd,0x43,0xd9,0x7e,0xe8,0x52,0xb5,0x40,0xa8,0xd8,0x76,0x68,0x5c,0x40,0x63,0x30};if(requested==unknown || (mesh->progressive?(requested==iid(mesh->kind) || (mesh->kind==Kind::PMesh && requested==base_iid)):mesh->patch?requested==iid(Kind::PatchMesh):(requested==mesh_iid || requested==base_iid))){hold(mesh);store_pointer(arg(2),mesh->root);}else result=no_interface;}
+            else if(name=="GetNumFaces")result=mesh->height;else if(name=="GetNumVertices")result=mesh->width;else if(name=="GetOptions")result=mesh->flags;else if(name=="GetFVF" || name=="GetNumFVF")result=mesh->fvf;else if(name=="GetNumBytesPerVertex")result=mesh->stream_stride;
             else if(name=="GetDeclaration")memory.write(GuestAddress{arg(1)},mesh->presentation);
             else if(name=="GetDevice" || name=="GetVertexBuffer" || name=="GetIndexBuffer"){const auto pointer=name=="GetDevice"?mesh->parent:name=="GetVertexBuffer"?mesh->vertex_buffer:mesh->index_buffer;output(1);hold(bridge.objects.at(pointer));store_pointer(arg(1),pointer);}
             else if(name.starts_with("Lock") || name.starts_with("Unlock")){
                 const bool lock=name.starts_with("Lock"),vertex=name.find("Vertex")!=name.npos,index=name.find("Index")!=name.npos;auto buffer=vertex?get(mesh->vertex_buffer,Kind::VertexBuffer):index?get(mesh->index_buffer,Kind::IndexBuffer):mesh;
                 if(lock){output(2);require(!buffer->mapped);buffer->mapped=allocate_heap(memory,buffer->pixels.size());require(buffer->mapped!=0,out_of_memory);memory.write(GuestAddress{buffer->mapped},buffer->pixels);buffer->lock_writable=!(u(1)&0x10);buffer->lock_count=1;store_pointer(arg(2),buffer->mapped);}
-                else{require(buffer->mapped && buffer->lock_count==1);if(buffer->lock_writable)buffer->pixels=read(buffer->mapped,buffer->pixels.size());(void)free_heap(memory,buffer->mapped,state);buffer->mapped=0;buffer->lock_count=0;}
+                else{require(buffer->mapped && buffer->lock_count==1);if(buffer->lock_writable){buffer->pixels=read(buffer->mapped,buffer->pixels.size());if(vertex || index){if(buffer->lock_shadow)memory.write(GuestAddress{buffer->lock_shadow},buffer->pixels);++buffer->content_generation;buffer->upload_rename=true;buffer->upload_begin=0;buffer->upload_end=static_cast<unsigned>(buffer->pixels.size());}else mesh->attributes.clear();}(void)free_heap(memory,buffer->mapped,state);buffer->mapped=0;buffer->lock_count=0;}
             }else if(name=="Optimize" || name=="OptimizeInplace"){
                 const bool inplace=name=="OptimizeInplace";
-                if(arg(5))store_pointer(arg(5),0);if(!inplace)output(6);
+                const bool pm=mesh->kind==Kind::PMesh;
+                const unsigned adj_out=pm?2:3,face_out=pm?3:4,vertex_out=pm?4:5,dest=pm?5:6;
+                if(arg(vertex_out))output(vertex_out);if(!inplace)output(dest);
                 auto vb=get(mesh->vertex_buffer,Kind::VertexBuffer),ib=get(mesh->index_buffer,Kind::IndexBuffer);
                 require(!mesh->mapped && !vb->mapped && !ib->mapped);
                 if(inplace && !(u(1)&0x10000000))for(const auto& [pointer,other]:bridge.objects){(void)pointer;require(other->kind!=Kind::Mesh || other->root==mesh->root || other->vertex_buffer!=mesh->vertex_buffer);}
                 const auto ix=mesh_indices(*mesh);std::vector<unsigned> adj,attrs(mesh->height);
-                if(arg(2)){adj.resize(ix.size());memory.read(GuestAddress{arg(2)},std::span(reinterpret_cast<std::uint8_t*>(adj.data()),adj.size()*4));}
+                if(!pm && arg(2)){adj.resize(ix.size());memory.read(GuestAddress{arg(2)},std::span(reinterpret_cast<std::uint8_t*>(adj.data()),adj.size()*4));}
+                else if(pm && (arg(adj_out) || (u(1)&0xc000000)))mesh->progressive->topology->geometry(mesh->progressive->level,&adj);
                 else if(u(1)&0xc000000)adj=adjacency(*mesh,0.F);
                 for(unsigned i=0;i<mesh->height;++i)attrs[i]=word(mesh->pixels,i*4);
                 d3dx_mesh::Optimized optimized;const auto hr=d3dx_mesh::optimize(ix,mesh->width,adj,attrs,u(1)&0x3f400000,optimized);require(!(hr&0x80000000),hr);
@@ -329,14 +372,14 @@
                 for(unsigned i=0;i<attrs.size();++i)put(attributes,i*4,optimized.attributes[i]);
                 const auto write_words=[&](unsigned index,const auto& words){if(arg(index))memory.write(GuestAddress{arg(index)},std::span(reinterpret_cast<const std::uint8_t*>(words.data()),words.size()*4));};
                 // 輸出先完成檢查；原地更新只在所有資料均已成功準備後提交。
-                if(arg(3)){require(!optimized.adjacency.empty());write_words(3,optimized.adjacency);}write_words(4,optimized.faces);
+                if(arg(adj_out)){require(!optimized.adjacency.empty());write_words(adj_out,optimized.adjacency);}write_words(face_out,optimized.faces);
                 auto target=inplace?mesh:make_mesh(mesh->height,static_cast<unsigned>(optimized.vertices.size()),(mesh->flags&1)|(u(1)&0xffe),mesh->presentation,mesh->parent);
                 try{
                     auto target_vb=get(target->vertex_buffer,Kind::VertexBuffer),target_ib=get(target->index_buffer,Kind::IndexBuffer);
                     auto storage=reserve_gpu_memory(vertices.size());
-                    if(arg(5)){auto remap_blob=create(Kind::Blob);remap_blob->pixels.resize(optimized.vertices.size()*4);std::memcpy(remap_blob->pixels.data(),optimized.vertices.data(),remap_blob->pixels.size());store_pointer(arg(5),remap_blob->root);}
+                    if(arg(vertex_out)){auto remap_blob=create(Kind::Blob);remap_blob->pixels.resize(optimized.vertices.size()*4);std::memcpy(remap_blob->pixels.data(),optimized.vertices.data(),remap_blob->pixels.size());store_pointer(arg(vertex_out),remap_blob->root);}
                     target_vb->storage=std::move(storage);target_vb->pixels=std::move(vertices);target_ib->pixels=std::move(indices);target->pixels=std::move(attributes);target->width=static_cast<unsigned>(optimized.vertices.size());target->fvf=mesh->fvf;target->attributes.clear();
-                    if(!inplace)store_pointer(arg(6),target->root);
+                    if(!inplace)store_pointer(arg(dest),target->root);
                 }catch(...){if(!inplace)release(target->root);throw;}
             }else if(name=="GenerateAdjacency"){const auto values=adjacency(*mesh,scalar_arg(1));memory.write(GuestAddress{arg(2)},std::span(reinterpret_cast<const std::uint8_t*>(values.data()),values.size()*4));}
             else if(name=="ConvertPointRepsToAdjacency" || name=="ConvertAdjacencyToPointReps"){
@@ -349,12 +392,60 @@
                     reps=point_reps(*mesh,ix,adj);memory.write(GuestAddress{arg(2)},std::span(reinterpret_cast<const std::uint8_t*>(reps.data()),reps.size()*4));
                 }
             }
-            else if(name=="CloneMesh" || name=="CloneMeshFVF"){
-                output(4);const bool fvf=name=="CloneMeshFVF";auto clone=make_mesh(mesh->height,mesh->width,u(1),fvf?fvf_decl(u(2)):declaration(arg(2)),arg(3));if(fvf)clone->fvf=u(2);
-                try{auto from=get(mesh->vertex_buffer,Kind::VertexBuffer),to=get(clone->vertex_buffer,Kind::VertexBuffer);require(!from->mapped);for(std::size_t e=0;e+8<clone->presentation.size();e+=8){auto source=offset_of(*mesh,clone->presentation[e+6],clone->presentation[e+7]);if(source==UINT32_MAX)continue;const auto st=mesh->presentation[source+4],dt=clone->presentation[e+4];require(st==dt || (st<4 && dt<4));const unsigned size=std::min(element_bytes(st),element_bytes(dt)),s=unsigned(mesh->presentation[source+2])|unsigned(mesh->presentation[source+3])<<8,d=unsigned(clone->presentation[e+2])|unsigned(clone->presentation[e+3])<<8;for(unsigned i=0;i<mesh->width;++i)std::copy_n(from->pixels.data()+std::size_t(i)*mesh->stream_stride+s,size,to->pixels.data()+std::size_t(i)*clone->stream_stride+d);}
+            else if(name=="CloneMesh" || name=="CloneMeshFVF" || name=="ClonePMesh" || name=="ClonePMeshFVF"){
+                const bool sp=mesh->kind==Kind::SPMesh, pm=name.starts_with("ClonePMesh");
+                const unsigned dest=sp?6:4;
+                output(dest);
+                const bool fvf=name.ends_with("FVF");
+                const auto& lod=mesh->progressive;
+                const auto vertices=pm?lod->topology->vertices(lod->first):mesh->width;
+                const auto faces=pm?lod->topology->face_counts[lod->first]:mesh->height;
+                auto clone=make_mesh(faces,vertices,u(1),fvf?fvf_decl(u(2)):declaration(arg(2)),arg(3),pm?Kind::PMesh:Kind::Mesh);
+                if(fvf)clone->fvf=u(2);
+                try{
+                    auto from=get(mesh->vertex_buffer,Kind::VertexBuffer),to=get(clone->vertex_buffer,Kind::VertexBuffer);
+                    require(!from->mapped);
+                    for(std::size_t e=0;e+8<clone->presentation.size();e+=8){
+                        const auto source=offset_of(*mesh,clone->presentation[e+6],clone->presentation[e+7]);
+                        if(source==UINT32_MAX)continue;
+                        const auto st=mesh->presentation[source+4],dt=clone->presentation[e+4];
+                        const unsigned size=element_bytes(st),src_offset=unsigned(mesh->presentation[source+2])|(unsigned(mesh->presentation[source+3])<<8),
+                            dst_offset=unsigned(clone->presentation[e+2])|(unsigned(clone->presentation[e+3])<<8);
+                        for(unsigned i=0;i<vertices;++i){
+                            const auto* input=from->pixels.data()+std::size_t(i)*mesh->stream_stride+src_offset;
+                            auto* target=to->pixels.data()+std::size_t(i)*clone->stream_stride+dst_offset;
+                            if(st==dt){std::copy_n(input,size,target);continue;}
+                            auto [v,components]=decode_vertex_element(st,input);
+                            if(st==4)std::swap(v[0],v[2]);
+                            if(components<4)v[3]=1;
+                            rtpatch::encode(target,dt,v);
+                        }
+                    }
+                    if(pm){
+                        clone->progressive=std::make_shared<mesh_simplify::ProgressiveMesh>(*lod);
+                        if(sp)clone->progressive->last=lod->level;
+                        set_progressive_level(clone,sp?lod->first:lod->level);
+                    }else{
                     const auto ix=mesh_indices(*mesh);auto ib=get(clone->index_buffer,Kind::IndexBuffer);for(unsigned i=0;i<ix.size();++i)if(clone->flags&1)put(ib->pixels,i*4,ix[i]);else{require(ix[i]<=65535);ib->pixels[i*2]=static_cast<std::uint8_t>(ix[i]);ib->pixels[i*2+1]=static_cast<std::uint8_t>(ix[i]>>8);}clone->pixels=mesh->pixels;clone->attributes=mesh->attributes;
+                    }
                     if(u(1)&0x1000){require(clone->presentation==mesh->presentation);hold(from);release(clone->vertex_buffer);clone->vertex_buffer=from->root;}
-                    store_pointer(arg(4),clone->root);
+                    if(sp){
+                        const auto& topology=*lod->topology;
+                        const auto write=[&](unsigned index,const auto& data,std::size_t count){
+                            if(arg(index) && count)memory.write(GuestAddress{arg(index)},std::span(reinterpret_cast<const std::uint8_t*>(data.data()),count*sizeof(data[0])));
+                        };
+                        write(pm?4:5,topology.original_vertices,vertices);
+                        if(pm && arg(5)){
+                            std::vector<float> errors(faces,0.F);
+                            float accumulated=0;
+                            for(unsigned l=lod->first+1;l<=lod->level;++l){
+                                accumulated=std::max(accumulated,topology.errors[l]);
+                                std::fill(errors.begin()+topology.face_counts[l],errors.begin()+topology.face_counts[l-1],accumulated);
+                            }
+                            write(5,errors,errors.size());
+                        }else if(!pm && arg(4)){std::vector<unsigned> adj;topology.geometry(lod->level,&adj);write(4,adj,adj.size());}
+                    }
+                    store_pointer(arg(dest),clone->root);
                 }catch(...){release(clone->root);throw;}
             }else if(name=="GetAttributeTable"){
                 require(arg(1) || arg(2));const auto ix=mesh_indices(*mesh);std::vector<std::array<unsigned,5>> table;

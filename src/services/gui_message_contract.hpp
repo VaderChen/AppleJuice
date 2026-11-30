@@ -2,7 +2,13 @@
 #include <cstdint>
 
 namespace x64arm {
+inline constexpr std::uint8_t gui_quit_priority=4; // 每條執行緒最多一筆由 PostQuitMessage 產生的 WM_QUIT。
+inline unsigned gui_retrieval_priority(std::uint8_t priority){
+    if(priority==gui_quit_priority)return 1;
+    return priority?1U+priority:0U;
+}
 inline constexpr std::uint32_t gui_show_window_message=0x80000002U; // 內部顯示視窗訊息
+inline constexpr std::uint32_t gui_destroy_child_message=0x81000003U;
 // 僅引擎間傳送，讓目標程序核對私有的快顯視窗恢復狀態。
 inline constexpr std::uint32_t gui_owned_popup_request=0x81000001U;
 inline constexpr std::uint32_t gui_move_minimized_window=0x81000002U;

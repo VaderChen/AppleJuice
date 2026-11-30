@@ -1,6 +1,5 @@
-// ICU 排序規則（ucol）、字串搜尋（usearch）與預設碼頁字串複製（u_uastrncpy）。
+// ICU 排序規則（ucol）與字串搜尋（usearch）。
 // 物件在宿主 ICU 建立，客體 handle 是客體 heap 上的小區塊位址。第三欄為舊版 ICU 分拆 DLL（icuuc／icuin）的別名。
-ICU_COLL_API(u_uastrncpy,3,icuuc)
 ICU_COLL_API(ucol_clone,2,icuin)
 ICU_COLL_API(ucol_cloneBinary,4,icuin)
 ICU_COLL_API(ucol_close,1,icuin)

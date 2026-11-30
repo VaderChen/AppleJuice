@@ -1,4 +1,5 @@
 #include "windows_callback_stack.hpp"
+#include "component_category_defaults.hpp"
 #include "x64arm/windows_services.hpp"
 #include "crt_program_data.hpp"
 #include "crt_guest_buffer.hpp"
@@ -664,6 +665,18 @@ std::vector<WindowsServiceDescriptor> legacy_output_descriptors(std::span<const 
     std::vector<WindowsServiceDescriptor> result;
     for(const auto& op:crt_output_format::debug_new_exports)
         result.push_back({"msvcrtd.dll",op.name,op.arguments,0,0,0,true});
+    for(const auto& owner:crt_output_format::vc7_allocators){
+        for(auto entry:base){
+            if(entry.family!="crt")continue;
+            const bool allocator=crt_output_format::allocation_service(entry.symbol) &&
+                                 entry.symbol.find("recalloc")==entry.symbol.npos;
+            if(!allocator && !crt_output_format::new_handler_service(entry.symbol))continue;
+            entry.family=owner.module;
+            entry.caller_cleanup=true;
+            result.push_back(entry);
+        }
+        result.push_back({owner.module,"?set_new_handler@@YAP6AXXZP6AXXZ@Z",1,0,0,0,true});
+    }
     for(const auto& owner:crt_output_format::providers){
         result.push_back({owner.module,"_get_output_format",0,0,0,0,true});
         result.push_back({owner.module,"_set_output_format",1,0,0,1,true});
@@ -1066,6 +1079,7 @@ void WindowsServices::initialize_runtime(GuestMemory& memory, std::u16string_vie
         auto data=utf16_bytes(u"C:\\Program Files");runtime_.registry.bytes+=data.size();++runtime_.registry.values;
         runtime_.registry.keys[key][name]={1,std::move(data)};
     }
+    if(!category_manager_provisioned(runtime_.registry))provision_category_manager(runtime_.registry);
     {startup_profile::Scope network("services","network_configuration",true);
         if(runtime_.network.external_io && !runtime_.network.configuration->captured)
             (void)snapshot_network_configuration(*runtime_.network.configuration);

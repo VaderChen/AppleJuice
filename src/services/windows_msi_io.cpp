@@ -21,18 +21,41 @@ std::optional<std::uint32_t> WindowsServices::resume_msi(GuestState& state,Guest
         std::uint32_t status=op.error;std::uint64_t installed_document{};std::uint32_t installed_handle{};
         try{
             if(!status && op.kind==Kind::Open){
-                MsiState::Document document;document.data=std::move(op.initial);document.committed=std::move(op.bytes);document.path=op.destination.empty()?op.path:op.destination;document.file=op.file;document.mode=op.mode;
+                MsiState::Document document;document.data=std::move(op.initial);document.committed=std::move(op.bytes);document.path=op.destination.empty()?op.path:op.destination;document.file=op.file;document.mode=op.mode;document.raw_summary=op.summary_only;
                 installed_document=bridge.next_document++;bridge.documents.emplace(installed_document,std::move(document));
-                MsiState::Object object;object.type=MsiState::Type::Database;object.owner=op.owner;object.document=installed_document;installed_handle=bridge.add(std::move(object));
+                MsiState::Object object;object.type=MsiState::Type::Database;object.owner=op.owner;object.document=installed_document;
+                if(op.summary_only){
+                    object.type=MsiState::Type::Summary;
+                    object.summary=msi::summary::Editor::read(bridge.documents.at(installed_document).data.storage,op.updates,process_ansi_codepage());
+                }
+                installed_handle=bridge.add(std::move(object));
                 memory.store(GuestAddress{op.output},32,installed_handle);op.owned=false;
             }else if(!status && op.kind==Kind::Stream){
                 auto& record=bridge.get(op.record,MsiState::Type::Record);if(op.field>=record.fields.size())throw msi::Error{87,"MSI 串流欄位無效"};
                 record.fields[op.field]=std::move(op.bytes);record.positions.erase(op.field);
             }
-        }catch(const MemoryFault&){status=87;}catch(const msi::Error& error){status=error.code;}catch(const std::bad_alloc&){status=8;}
+        }catch(const property_set::Invalid&){status=1627;}catch(const MemoryFault&){status=87;}catch(const msi::Error& error){status=error.code;}catch(const std::bad_alloc&){status=8;}
         if(status && installed_document){bridge.objects.erase(installed_handle);bridge.documents.erase(installed_document);}
-        if(op.kind==Kind::Commit){auto& document=bridge.documents.at(op.document);document.busy=0;document.failed|=op.restore_failed;
-            if(op.published){document.committed=std::move(op.bytes);++document.data.storage.transaction;}}
+        if(op.kind==Kind::Commit && op.document){auto& document=bridge.documents.at(op.document);document.busy=0;document.failed|=op.restore_failed;
+            if(op.published){
+                document.committed=std::move(op.bytes);
+                if(op.summary_only){
+                    document.data.storage=std::move(op.initial.storage);
+                    if(auto it=bridge.objects.find(op.record);it!=bridge.objects.end())it->second.summary.edits.clear();
+                }else ++document.data.storage.transaction;
+            }}
+        if(op.track_error){
+            auto& fields=bridge.last_error_fields;fields.clear();
+            if(status){
+                if(op.phase==Phase::Opened || op.phase==Phase::Destination)
+                    fields={{},std::int32_t{2203},op.phase==Phase::Opened?op.path:op.destination,
+                            static_cast<std::int32_t>(last_error_)};
+                else if(op.transform)fields={{},std::int32_t{2271}};
+                else if(op.kind==Kind::Open)fields={{},std::int32_t{2219},op.path};
+                else if(op.kind==Kind::Commit)fields={{},std::int32_t{2265},{},static_cast<std::int32_t>(status)};
+                else fields={{},static_cast<std::int32_t>(status)};
+            }
+        }
         if(op.owned && op.file)close_transfer_handle(memory,op.file);
         const auto saved=op.saved_error;if(op.scratch)(void)free_heap(memory,op.scratch,state);if(op.buffer)(void)free_heap(memory,op.buffer,state);
         bridge.operations.erase(token);collect_msi(memory);last_error_=saved;complete_call(state,memory,status);return std::optional<std::uint32_t>{};
@@ -52,8 +75,27 @@ std::optional<std::uint32_t> WindowsServices::resume_msi(GuestState& state,Guest
     const auto loaded=[&](){
         if(op.kind==Kind::Stream)return finish();
         const unsigned invalid=op.kind==Kind::Verify?1620U:110U;
-        try{op.initial=msi::parse(op.bytes,65001);const bool patch=op.initial.storage.nodes.at(0).clsid[0]==0x86;if(patch!=op.patch)return failure(invalid);}
-        catch(const msi::Error&){return failure(invalid);}catch(const compound::Error&){return failure(invalid);}
+        try{
+            if(op.summary_only){
+                op.initial.storage=compound::parse(op.bytes);
+                auto clsid=op.initial.storage.nodes.at(0).clsid;
+                const auto kind=clsid[0];
+                if(kind!=0x82 && kind!=0x84 && kind!=0x86)return failure(invalid);
+                clsid[0]=0x84;
+                if(clsid!=msi::create(0,65001).storage.nodes.at(0).clsid)return failure(invalid);
+                if(op.transform){
+                    if(kind!=0x82)return failure(1620);
+                    op.transform_fields.publish(op.initial.storage,process_ansi_codepage());
+                    ++op.initial.storage.transaction;
+                    auto packed=compound::serialize_append(op.initial.storage,op.bytes);
+                    op.kind=Kind::Commit;op.previous=std::move(op.bytes);op.bytes=std::move(packed);
+                    op.offset=op.previous.size();op.header_size=512;
+                    return seek(Phase::SeekBody,op.offset);
+                }
+                return finish();
+            }
+            op.initial=msi::parse(op.bytes,65001);const bool patch=op.initial.storage.nodes.at(0).clsid[0]==0x86;if(patch!=op.patch)return failure(invalid);}
+        catch(const property_set::Invalid&){return failure(1627);}catch(const msi::Error&){return failure(invalid);}catch(const compound::Error&){return failure(invalid);}
         if(op.destination.empty())return finish();
         // 複製輸出模式仍由同一組檔案服務處理權限／分享，不把輸入檔當輸出改寫。
         close_transfer_handle(memory,op.file);op.file=0;op.owned=false;memory.write(GuestAddress{op.scratch+128},utf16_bytes(op.destination));
@@ -99,6 +141,6 @@ std::optional<std::uint32_t> WindowsServices::resume_msi(GuestState& state,Guest
         if(op.phase==Phase::RestoreEnd){if(!result)return failure(last_error_?last_error_:29);return callback(Phase::RestoreFlush,"FlushFileBuffers",{op.file});}
         if(op.phase==Phase::RestoreFlush){if(!result)op.restore_failed=true;return finish();}
         return failure(1627);
-    }catch(const msi::Error& error){return failure(error.code);}catch(const compound::Error&){return failure(1627);}catch(const MemoryFault&){return failure(87);}catch(const std::bad_alloc&){return failure(8);}
+    }catch(const property_set::Invalid&){return failure(1627);}catch(const msi::Error& error){return failure(error.code);}catch(const compound::Error&){return failure(1627);}catch(const MemoryFault&){return failure(87);}catch(const std::bad_alloc&){return failure(8);}
 }
 }

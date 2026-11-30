@@ -71,6 +71,7 @@ struct GuestThread {
     ThreadStackGuard stack_guard;
     bool owns_stack{true},skip_thread_attach{};
     bool async_shell_registration{};
+    std::uint32_t strong_name_error{}; // CLR 強式名稱作業的 HRESULT，與 Win32 LastError 各自保存。
     std::uint64_t static_tls_base{},static_tls_size{};
     std::uint64_t fiber{},fiber_stack_allocation{},desktop_handle{};
     std::uint64_t msvc_exception_cells{},msvc_exception_area{};
@@ -93,10 +94,12 @@ struct GuestThread {
     std::uint32_t suspended{}, exit_code{}, ideal_processor{};
     std::int32_t priority{};
     MultimediaThreadTask multimedia;
+    unsigned work_deadline_boost{}; // 僅在派送有期限的工作時套用，不更改客體設定的執行緒優先序。
     int effective_priority(std::uint32_t process_class,bool background) const {
-        if(multimedia.handle)return std::clamp(multimedia.base+multimedia.relative,multimedia.minimum,multimedia.maximum);
+        if(multimedia.handle)return std::clamp(multimedia.base+multimedia.relative+static_cast<int>(work_deadline_boost),multimedia.minimum,multimedia.maximum);
         const int base=background || process_class==0x40?4:process_class==0x4000?6:process_class==0x8000?10:process_class==0x80?13:8;
-        return priority==-15?1:priority==15?15:std::clamp(base+priority+static_cast<int>(dynamic_priority_boost),1,15);
+        const int normal=priority==-15?1:priority==15?15:std::clamp(base+priority+static_cast<int>(dynamic_priority_boost),1,15);
+        return std::min(15,normal+static_cast<int>(work_deadline_boost));
     }
     // 等待剛完成而尚未 dispatch；與 Windows 可停用的動態優先序提升分開。
     bool wake_pending{};
@@ -108,6 +111,8 @@ struct GuestThread {
     // 常駐平行 worker slot 的時間片期限（單調時鐘 100 ns）：期限內重新選取客體時保留原 slot，避免每次集合都輪替。
     std::uint64_t parallel_slice_deadline{};
     std::uint64_t null_wait_ticks{}; // 上次對 NULL handle 等待的單調時鐘（100 ns），判定是否在自旋。
+    // 上次 SetEvent／ReleaseSemaphore 成功（交出工作）的單調時鐘（100 ns）：寬限內不當單槽搶占的受害者、重選時先保住 slot（見 resident_preempt_plan）。
+    std::uint64_t wake_grant_ticks{};
     std::uint64_t sleep_zero_ticks{}; // 上次 Sleep(0) 的單調時鐘（100 ns）與連續次數，判定是否與其他執行緒互相讓出（見 resident_block_service_impl）。
     std::uint32_t sleep_zero_streak{};
     std::uint32_t dynamic_priority_boost{};

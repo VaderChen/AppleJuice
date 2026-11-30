@@ -234,6 +234,9 @@ class NativeInput final:public Backend {
             const auto axis=[&](unsigned u){return std::find_if(d.objects.begin(),d.objects.end(),[&](const auto& o){return o.usage_page==1 && o.usage==u && !o.relative && o.minimum<o.maximum;});};
             const auto x=axis(0x30),y=axis(0x31);const bool tip=std::any_of(d.objects.begin(),d.objects.end(),[](const auto& o){return o.usage_page==0x0d && o.usage==0x42;});
             if(x!=d.objects.end() && y!=d.objects.end() && tip){PointerDevice pointer;pointer.device=d.instance;pointer.type=2;pointer.name=d.name;pointer.logical_rectangle={x->minimum,y->minimum,x->maximum,y->maximum};
+                pointer.has_eraser=std::any_of(d.objects.begin(),d.objects.end(),[](const auto& o){
+                    return o.usage_page==0x0d && (o.usage==0x3c || o.usage==0x45);
+                });
                 if(h.physical[0] && h.physical[1])pointer.himetric_rectangle=std::array<std::int32_t,4>{(*h.physical[0])[0],(*h.physical[1])[0],(*h.physical[0])[1],(*h.physical[1])[1]};
                 h.pointer=std::move(pointer);pointer_dirty_.insert(d.instance);}
         }
@@ -280,6 +283,7 @@ public:
             const auto value=[&](unsigned page,unsigned usage,std::int64_t fallback=0){const auto i=find(page,usage);return i?h.device.values[*i]:fallback;};
             PointerSample sample;sample.device=h.device.instance;sample.x=static_cast<std::int32_t>(value(1,0x30));sample.y=static_cast<std::int32_t>(value(1,0x31));
             sample.in_contact=value(0x0d,0x42)!=0;sample.in_range=value(0x0d,0x32,sample.in_contact?1:0)!=0;sample.barrel=value(0x0d,0x44)!=0;sample.eraser=value(0x0d,0x45)!=0;
+            sample.inverted=value(0x0d,0x3c)!=0;
             if(const auto i=find(0x0d,0x30)){const auto& o=h.device.objects[*i];if(o.minimum<o.maximum){sample.mask|=1;sample.pressure=static_cast<std::uint32_t>(std::clamp<std::int64_t>((h.device.values[*i]-o.minimum)*1024/(static_cast<std::int64_t>(o.maximum)-o.minimum),0,1024));}}
             if(find(0x0d,0x3d)){sample.mask|=4;sample.tilt_x=static_cast<std::int32_t>(std::clamp<std::int64_t>(value(0x0d,0x3d),-90,90));}
             if(find(0x0d,0x3e)){sample.mask|=8;sample.tilt_y=static_cast<std::int32_t>(std::clamp<std::int64_t>(value(0x0d,0x3e),-90,90));}

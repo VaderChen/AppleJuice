@@ -1,5 +1,6 @@
 #include "icu_idna_layout.hpp"
 #include <unicode/uidna.h>
+#include <unicode/usprep.h>
 
 namespace {
 using namespace x64arm::icu_idna;
@@ -79,3 +80,30 @@ int32_t convert(const UIDNA* idna,const Char* input,int32_t length,Char* output,
 #include "icu_idna_services.inc"
 #undef ICU_IDNA_QUERY
 #undef ICU_IDNA_API
+
+extern "C" int32_t usprep_prepare(const UStringPrepProfile* profile,const UChar* input,int32_t length,
+                                  UChar* output,int32_t capacity,int32_t options,UParseError* detail,UErrorCode* status){
+    if(!status || U_FAILURE(*status))return 0;
+    const auto* view=reinterpret_cast<const x64arm::icu_idna::StringPrepView*>(profile);
+    if(!view || view->magic!=view->signature){*status=U_ILLEGAL_ARGUMENT_ERROR;return 0;}
+    // 內建設定檔的可列印 ASCII 結果由同一物件產生。這些碼點串接後不涉及組合或雙向衝突。
+    if(view->builtin && *status==U_ZERO_ERROR && input && output && length>=-1 && capacity>0 && length<capacity){
+        const auto limit=length<0?capacity:length;
+        int32_t size=0;
+        for(;size<limit;++size){
+            const auto c=input[size];
+            if(c<0x20 || c>0x7e || !view->ascii[c-0x20])break;
+        }
+        if(size<capacity && (length==size || (length<0 && !input[size]))){
+            const auto bytes=(static_cast<size_t>(size)+1)*sizeof(UChar);
+            if((input==output || !overlaps(input,bytes,output,bytes)) &&
+               !overlaps(output,bytes,view,sizeof(*view)) && !overlaps(output,bytes,status,sizeof(*status))){
+                for(int32_t i=0;i<size;++i)output[i]=view->ascii[input[i]-0x20];
+                output[size]=0;
+                return size;
+            }
+        }
+    }
+    auto fallback=reinterpret_cast<decltype(&usprep_prepare)>(static_cast<uintptr_t>(view->fallback));
+    return fallback(profile,input,length,output,capacity,options,detail,status);
+}

@@ -76,7 +76,7 @@ else if(name.starts_with("TN_")){
         // 等候中的 BeginGetEvent 以工作項目通知；EndGetEvent 回傳 MF_E_SHUTDOWN。
         if(item->callback){
             const auto p=make(mf::Async);auto notice=object(p,mf::Async);notice->queue_owner=item->pointers.at(mf::Session);notice->callback=item->callback;notice->state=item->state;
-            bridge.work_items.push_back({p,foreign_method(item->callback,4),item->callback});item->callback=item->state=0;
+            bridge.enqueue({p,foreign_method(item->callback,4),item->callback},runtime_.clock_ticks);item->callback=item->state=0;
         }
         if(!item->poll_queued)session_teardown(item);
         session_sync_job(item);

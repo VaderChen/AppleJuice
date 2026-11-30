@@ -542,8 +542,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_type_library(GuestState& st
             if(type)memory.store(GuestAddress{arg(2)},32,lib.types[index].kind);else put(arg(2),type_library_info(memory,view.library,index));return done(0);
         }
         if(name=="GetContainingTypeLib"){
-            output(arg(1),unit);output(arg(2),4);auto& parent=bridge.views.at(view.library);if(parent.references==UINT32_MAX)return done(nomemory);
-            ++parent.references;put(arg(1),view.library);memory.store(GuestAddress{arg(2)},32,static_cast<std::uint32_t>(view.index));return done(0);
+            if(arg(1))output(arg(1),unit);
+            if(arg(2))output(arg(2),4);
+            if(arg(1)){
+                auto& parent=bridge.views.at(view.library);
+                if(parent.references==UINT32_MAX)return done(nomemory);
+                ++parent.references;put(arg(1),view.library);
+            }
+            if(arg(2))memory.store(GuestAddress{arg(2)},32,static_cast<std::uint32_t>(view.index));
+            return done(0);
         }
         if(name=="GetRefTypeOfImplType" || name=="GetImplTypeFlags"){
             output(arg(2),4);const auto index=static_cast<std::uint32_t>(arg(1));

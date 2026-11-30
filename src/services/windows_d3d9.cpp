@@ -9,7 +9,12 @@
 #include "x64arm/gpu_memory.hpp"
 #include "x64arm/graphics_index_range.hpp"
 #include "d3d9_interfaces.hpp"
+#include "windows_display_identity.hpp"
 #include "d3d9_perf.hpp"
+#include "d3dx9_teapot.hpp"
+#include "d3dx9_progressive_mesh.hpp"
+#include "d3dx9_rtpatch.hpp"
+#include "d3dx9_pn_triangle.hpp"
 #include "x64arm/unicode.hpp"
 #include "x64arm/windows_paths.hpp"
 #include "x64arm/windows_geometry.hpp"
@@ -43,7 +48,11 @@ extern "C" {
 #include "softfloat.h"
 }
 #include "d3dx9_xdocument.hpp"
+#include "d3dx9_xsave.hpp"
+#include "d3dx9_pminfo.hpp"
+#include "d3dx9_hierarchy_templates.hpp"
 #include "d3dx9_constants.hpp"
+#include "d3dx9_texture_constants.hpp"
 #include "d3dx9_effect.hpp"
 #include "d3d9_shader.hpp"
 #include "d3d9_validator.hpp"
@@ -68,7 +77,7 @@ extern "C" {
 #include "d3d9_frame_capture.hpp"
 
 namespace x64arm {
-void d3d9_formats::initialize(GuestMemory& memory,std::map<std::uint64_t,RuntimeImage>& images,bool x86,std::uint64_t gateway,const std::array<std::uint64_t,2>& trig){
+void d3d9_formats::initialize(GuestMemory& memory,std::map<std::uint64_t,RuntimeImage>& images,bool x86,std::uint64_t gateway,const std::array<std::uint64_t,4>& imports){
     const auto bytes=x86?std::span<const std::uint8_t>{image_x86}:std::span<const std::uint8_t>{image_x64};
     const auto base=gateway+image_offset;auto parsed=parse_pe_image(bytes,GuestAddress{base},true,memory.limit());
     if(!parsed.imports.empty() || !parsed.delay_imports.empty() || parsed.metadata.image_size>0x10000)
@@ -77,16 +86,16 @@ void d3d9_formats::initialize(GuestMemory& memory,std::map<std::uint64_t,Runtime
         throw std::logic_error("D3D9 格式常式與既有常駐映像重疊");
     auto image=parsed.runtime;image.private_code=true;image.path=u"[guest-d3d9-formats]";image.export_names.clear();image.export_ordinals.clear();
     for(const auto& [name,ordinal]:parsed.runtime.export_names)image.export_names.emplace(name,parsed.runtime.export_ordinals.at(ordinal));
-    const auto cell=image.export_names.at("sh_light_trig");
-    image.export_names.erase("sh_light_trig");
+    const auto cell=image.export_names.at("d3d_math_imports");
+    image.export_names.erase("d3d_math_imports");
     const unsigned width=x86?4U:8U;
     const auto table_mapping=std::find_if(parsed.mappings.begin(),parsed.mappings.end(),[&](const PeMapping& m){
-        return cell>=m.rva && cell-m.rva+width*trig.size()<=m.bytes.size();
+        return cell>=m.rva && cell-m.rva+width*imports.size()<=m.bytes.size();
     });
-    if(table_mapping==parsed.mappings.end())throw std::logic_error("D3DX 光照三角函式表超出資料區");
-    for(unsigned i=0;i<trig.size();++i){
-        if(!trig[i] || (x86 && trig[i]>UINT32_MAX))throw std::logic_error("D3DX 光照三角函式入口無效");
-        for(unsigned n=0;n<width;++n)table_mapping->bytes[cell-table_mapping->rva+i*width+n]=static_cast<std::uint8_t>(trig[i]>>(8*n));
+    if(table_mapping==parsed.mappings.end())throw std::logic_error("Direct3D 數學函式表超出資料區");
+    for(unsigned i=0;i<imports.size();++i){
+        if(!imports[i] || (x86 && imports[i]>UINT32_MAX))throw std::logic_error("Direct3D 數學函式入口無效");
+        for(unsigned n=0;n<width;++n)table_mapping->bytes[cell-table_mapping->rva+i*width+n]=static_cast<std::uint8_t>(imports[i]>>(8*n));
     }
     for(auto& mapping:parsed.mappings)mapping.permissions=(mapping.permissions&permission(Access::Execute))?read_execute:permission(Access::Read);
     map_pe_image(memory,parsed);images.emplace(base,std::move(image));
@@ -109,16 +118,16 @@ bool color_format(std::uint32_t value){return d9_color(value);}
 bool render_color_format(unsigned value){return d9_render_color(value);}
 unsigned depth_format(unsigned value){return d9_depth_format(value);}
 
-std::span<const WindowsServiceDescriptor> methods(Kind kind,bool ex=false){if(ex){if(kind==Kind::Factory)return factoryExMethods;if(kind==Kind::Device)return deviceExMethods;if(kind==Kind::SwapChain)return swapChainExMethods;}switch(kind){case Kind::ShaderValidator:return shaderValidatorMethods;case Kind::Query:return queryMethods;case Kind::PRTEngine:return prtEngineMethods;case Kind::RenderToEnvMap:return renderEnvMethods;case Kind::PRTComp:return prtCompMethods;case Kind::AnimSet:return animationSetMethods;case Kind::CompressedSet:return compressedSetMethods;case Kind::AnimController:return animationControllerMethods;case Kind::Skin:return skinMethods;case Kind::Gutter:return gutterMethods;case Kind::XFile:return fileMethods;case Kind::XEnum:return fileEnumMethods;case Kind::XData:return fileDataMethods;case Kind::RenderToSurface:return renderToSurfaceMethods;case Kind::Effect:return effectMethods;case Kind::EffectPool:return effectPoolMethods;case Kind::StateBlock:return stateBlockMethods;case Kind::Sprite:return spriteMethods;case Kind::Line:return lineMethods;case Kind::EffectCompiler:return effectCompilerMethods;case Kind::Font:return fontMethods;case Kind::ConstantTable:return constantTableMethods;case Kind::VertexShader:return vertexShaderMethods;case Kind::PixelShader:return pixelShaderMethods;case Kind::VertexDeclaration:return vertexDeclarationMethods;case Kind::PRT:return prtMethods;case Kind::Mesh:return meshMethods;case Kind::Blob:return blobMethods;case Kind::MatrixStack:return matrixStackMethods;case Kind::Factory:return factoryMethods;case Kind::Device:return deviceMethods;case Kind::Surface:return surfaceMethods;case Kind::Texture:return textureMethods;case Kind::CubeTexture:return cubeTextureMethods;case Kind::VolumeTexture:return volumeTextureMethods;case Kind::Volume:return volumeMethods;case Kind::VertexBuffer:return vertexBufferMethods;case Kind::IndexBuffer:return indexBufferMethods;case Kind::SwapChain:return swapChainMethods;}return {};}
+std::span<const WindowsServiceDescriptor> methods(Kind kind,bool ex=false){if(ex){if(kind==Kind::Factory)return factoryExMethods;if(kind==Kind::Device)return deviceExMethods;if(kind==Kind::SwapChain)return swapChainExMethods;}switch(kind){case Kind::PMesh:return progressiveMeshMethods;case Kind::SPMesh:return simplificationMeshMethods;case Kind::PatchMesh:return patchMeshMethods;case Kind::ShaderValidator:return shaderValidatorMethods;case Kind::Query:return queryMethods;case Kind::PRTEngine:return prtEngineMethods;case Kind::RenderToEnvMap:return renderEnvMethods;case Kind::PRTComp:return prtCompMethods;case Kind::AnimSet:return animationSetMethods;case Kind::CompressedSet:return compressedSetMethods;case Kind::AnimController:return animationControllerMethods;case Kind::Skin:return skinMethods;case Kind::Gutter:return gutterMethods;case Kind::XSave:return fileSaveMethods;case Kind::XSaveData:return fileSaveDataMethods;case Kind::XFile:return fileMethods;case Kind::XEnum:return fileEnumMethods;case Kind::XData:return fileDataMethods;case Kind::RenderToSurface:return renderToSurfaceMethods;case Kind::Effect:return effectMethods;case Kind::EffectPool:return effectPoolMethods;case Kind::StateBlock:return stateBlockMethods;case Kind::Sprite:return spriteMethods;case Kind::Line:return lineMethods;case Kind::EffectCompiler:return effectCompilerMethods;case Kind::Font:return fontMethods;case Kind::TextureShader:return textureShaderMethods;case Kind::ConstantTable:return constantTableMethods;case Kind::VertexShader:return vertexShaderMethods;case Kind::PixelShader:return pixelShaderMethods;case Kind::VertexDeclaration:return vertexDeclarationMethods;case Kind::PRT:return prtMethods;case Kind::Mesh:return meshMethods;case Kind::Blob:return blobMethods;case Kind::MatrixStack:return matrixStackMethods;case Kind::Factory:return factoryMethods;case Kind::Device:return deviceMethods;case Kind::Surface:return surfaceMethods;case Kind::Texture:return textureMethods;case Kind::CubeTexture:return cubeTextureMethods;case Kind::VolumeTexture:return volumeTextureMethods;case Kind::Volume:return volumeMethods;case Kind::VertexBuffer:return vertexBufferMethods;case Kind::IndexBuffer:return indexBufferMethods;case Kind::SwapChain:return swapChainMethods;}return {};}
 Guid iid(Kind kind){switch(kind){
 case Kind::ShaderValidator:return unknown;
 case Kind::Query:return {0x60,0x14,0x77,0xd9,0x95,0xa6,0x26,0x4f,0xbb,0xd3,0x27,0xb8,0x40,0xb5,0x41,0xcc};
 case Kind::MatrixStack:return {0xa7,0x5b,0x88,0xc7,0x90,0xf9,0xe7,0x4f,0x92,0x2d,0x85,0x15,0xe4,0x77,0xdd,0x85}; // IID_ID3DXMatrixStack
 case Kind::AnimSet:return {0x3a,0x8e,0x4e,0xfa,0x86,0x97,0x7d,0x40,0x8b,0x4c,0x59,0x95,0x89,0x37,0x64,0xaf};
 case Kind::CompressedSet:return {0x0d,0x48,0xc2,0x6c,0x08,0x38,0x39,0x47,0x9f,0x88,0xde,0x49,0xfa,0xcd,0x8d,0x4c};
-case Kind::RenderToEnvMap:return {0x4b,0x1b,0x3f,0x31,0xb0,0xc7,0xa2,0x4f,0x9d,0x9d,0x8d,0x38,0x0b,0x64,0x38,0x5e};case Kind::PRTEngine:return {0x78,0x42,0x3a,0x68,0x5f,0xcd,0x24,0x4d,0x90,0xad,0xc4,0xe1,0xb6,0x85,0x5d,0x53};case Kind::PRTComp:return {0x65,0xd4,0x58,0xa7,0x8d,0xfe,0xad,0x45,0x9c,0xf0,0xd0,0x1e,0x56,0x26,0x6a,0x07};case Kind::AnimController:return {0xec,0x48,0x89,0xac,0x6d,0xf8,0xe2,0x43,0x96,0xde,0x31,0xfc,0x35,0xf9,0x6d,0x9e};case Kind::Skin:return {0x40,0xa5,0xea,0x11,0xa6,0xf9,0x49,0x4d,0xae,0x6a,0xe1,0x92,0x21,0xf7,0x0c,0xc4};case Kind::Gutter:return {0xec,0x01,0x8f,0x83,0x29,0x97,0x27,0x45,0xaa,0xdb,0xdf,0x70,0xad,0xe7,0xfe,0xa9};case Kind::XFile:case Kind::XEnum:case Kind::XData:return {static_cast<std::uint8_t>(kind==Kind::XFile?0xf9:kind==Kind::XEnum?0xfc:0xfd),0x8c,0xf0,0xce,0x4f,0x7b,0x29,0x44,0x96,0x24,0x2a,0x69,0x0a,0x93,0x32,0x01};case Kind::RenderToSurface:return {0x46,0xf3,0x85,0x69,0x3d,0x2c,0xb3,0x43,0xbe,0x8b,0xda,0xae,0x8a,0x03,0xd8,0x94};case Kind::Effect:return {0xb3,0xb4,0xce,0xf6,0x4c,0x4e,0xdd,0x40,0xb8,0x83,0x8d,0x8d,0xe5,0xea,0x0c,0xd5};case Kind::EffectPool:return {0x04,0xab,0x37,0x95,0x50,0x32,0x2e,0x41,0x82,0x13,0xfc,0xd2,0xf8,0x67,0x79,0x33};case Kind::StateBlock:return {0xe5,0x4f,0x7c,0xb0,0x0d,0x31,0xa8,0x4b,0xa2,0x3c,0x4f,0x0f,0x20,0x6f,0x21,0x8b};case Kind::Line:return {0x7f,0xba,0x79,0xd3,0x42,0x90,0xc4,0x4a,0x9f,0x5e,0x58,0x19,0x2a,0x4c,0x6b,0xd8}; // IID_ID3DXLine
+case Kind::RenderToEnvMap:return {0x4b,0x1b,0x3f,0x31,0xb0,0xc7,0xa2,0x4f,0x9d,0x9d,0x8d,0x38,0x0b,0x64,0x38,0x5e};case Kind::PRTEngine:return {0x78,0x42,0x3a,0x68,0x5f,0xcd,0x24,0x4d,0x90,0xad,0xc4,0xe1,0xb6,0x85,0x5d,0x53};case Kind::PRTComp:return {0x65,0xd4,0x58,0xa7,0x8d,0xfe,0xad,0x45,0x9c,0xf0,0xd0,0x1e,0x56,0x26,0x6a,0x07};case Kind::AnimController:return {0xec,0x48,0x89,0xac,0x6d,0xf8,0xe2,0x43,0x96,0xde,0x31,0xfc,0x35,0xf9,0x6d,0x9e};case Kind::Skin:return {0x40,0xa5,0xea,0x11,0xa6,0xf9,0x49,0x4d,0xae,0x6a,0xe1,0x92,0x21,0xf7,0x0c,0xc4};case Kind::Gutter:return {0xec,0x01,0x8f,0x83,0x29,0x97,0x27,0x45,0xaa,0xdb,0xdf,0x70,0xad,0xe7,0xfe,0xa9};case Kind::XFile:case Kind::XSave:case Kind::XSaveData:case Kind::XEnum:case Kind::XData:return {static_cast<std::uint8_t>(kind==Kind::XFile?0xf9:kind==Kind::XSave?0xfa:kind==Kind::XSaveData?0xfb:kind==Kind::XEnum?0xfc:0xfd),0x8c,0xf0,0xce,0x4f,0x7b,0x29,0x44,0x96,0x24,0x2a,0x69,0x0a,0x93,0x32,0x01};case Kind::RenderToSurface:return {0x46,0xf3,0x85,0x69,0x3d,0x2c,0xb3,0x43,0xbe,0x8b,0xda,0xae,0x8a,0x03,0xd8,0x94};case Kind::Effect:return {0xb3,0xb4,0xce,0xf6,0x4c,0x4e,0xdd,0x40,0xb8,0x83,0x8d,0x8d,0xe5,0xea,0x0c,0xd5};case Kind::EffectPool:return {0x04,0xab,0x37,0x95,0x50,0x32,0x2e,0x41,0x82,0x13,0xfc,0xd2,0xf8,0x67,0x79,0x33};case Kind::StateBlock:return {0xe5,0x4f,0x7c,0xb0,0x0d,0x31,0xa8,0x4b,0xa2,0x3c,0x4f,0x0f,0x20,0x6f,0x21,0x8b};case Kind::Line:return {0x7f,0xba,0x79,0xd3,0x42,0x90,0xc4,0x4a,0x9f,0x5e,0x58,0x19,0x2a,0x4c,0x6b,0xd8}; // IID_ID3DXLine
 case Kind::EffectCompiler:return {0x49,0xa9,0xb8,0x51,0x31,0x1a,0xe6,0x47,0xbe,0xa0,0x4b,0x30,0xdb,0x53,0xf1,0xe0}; // IID_ID3DXEffectCompiler
-case Kind::Sprite:return {0x2d,0x76,0x0b,0xba,0x28,0x7d,0xec,0x43,0xb9,0xdc,0x2f,0x84,0x44,0x3b,0x06,0x14};case Kind::Font:return {0x70,0xbb,0x9d,0xd7,0x21,0x5f,0x36,0x4d,0xbb,0xc2,0xff,0x52,0x5c,0x21,0x3c,0xdc};case Kind::Factory:return iidFactory;case Kind::Device:return iidDevice;case Kind::Surface:return iidSurface;case Kind::Texture:return iidTexture;case Kind::CubeTexture:return iidCubeTexture;case Kind::VolumeTexture:return iidVolumeTexture;case Kind::Volume:return iidVolume;case Kind::VertexBuffer:return iidVertexBuffer;case Kind::IndexBuffer:return iidIndexBuffer;case Kind::SwapChain:return iidSwapChain;case Kind::VertexShader:return {0x7e,0x55,0xc5,0xef,0x65,0x62,0x13,0x46,0x8a,0x94,0x43,0x85,0x78,0x89,0xeb,0x36};case Kind::PixelShader:return {0xdc,0xdb,0x3b,0x6d,0x2,0x5b,0x15,0x44,0xb8,0x52,0xce,0x5e,0x8b,0xcc,0xb2,0x89};case Kind::VertexDeclaration:return {0x9c,0xc5,0x13,0xdd,0xfa,0x36,0x98,0x40,0xa8,0xfb,0xc7,0xed,0x39,0xdc,0x85,0x46};case Kind::ConstantTable:case Kind::Mesh:case Kind::Blob:case Kind::PRT:return {};}return {};}
+case Kind::Sprite:return {0x2d,0x76,0x0b,0xba,0x28,0x7d,0xec,0x43,0xb9,0xdc,0x2f,0x84,0x44,0x3b,0x06,0x14};case Kind::Font:return {0x70,0xbb,0x9d,0xd7,0x21,0x5f,0x36,0x4d,0xbb,0xc2,0xff,0x52,0x5c,0x21,0x3c,0xdc};case Kind::Factory:return iidFactory;case Kind::Device:return iidDevice;case Kind::Surface:return iidSurface;case Kind::Texture:return iidTexture;case Kind::CubeTexture:return iidCubeTexture;case Kind::VolumeTexture:return iidVolumeTexture;case Kind::Volume:return iidVolume;case Kind::VertexBuffer:return iidVertexBuffer;case Kind::IndexBuffer:return iidIndexBuffer;case Kind::SwapChain:return iidSwapChain;case Kind::VertexShader:return {0x7e,0x55,0xc5,0xef,0x65,0x62,0x13,0x46,0x8a,0x94,0x43,0x85,0x78,0x89,0xeb,0x36};case Kind::PixelShader:return {0xdc,0xdb,0x3b,0x6d,0x2,0x5b,0x15,0x44,0xb8,0x52,0xce,0x5e,0x8b,0xcc,0xb2,0x89};case Kind::VertexDeclaration:return {0x9c,0xc5,0x13,0xdd,0xfa,0x36,0x98,0x40,0xa8,0xfb,0xc7,0xed,0x39,0xdc,0x85,0x46};case Kind::TextureShader:return {0xf8,0x67,0x3d,0x3e,0x7a,0xaa,0x5d,0x40,0xa8,0x57,0xba,0x01,0xd4,0x75,0x84,0x26};case Kind::PMesh:return {0x9a,0x76,0x75,0x88,0x79,0xd5,0x88,0x40,0xaa,0xeb,0x53,0x4d,0x1a,0xd8,0x4e,0x96};case Kind::SPMesh:return {0xc7,0xa4,0x7e,0x66,0xcd,0xf1,0x86,0x43,0xb5,0x23,0x7c,0x02,0x90,0xb8,0x3c,0xc5};case Kind::PatchMesh:return {0x22,0xcc,0xe6,0x3c,0xf2,0xdb,0xf4,0x44,0x89,0x4d,0xf9,0xc3,0x4a,0x33,0x71,0x39};case Kind::ConstantTable:case Kind::Mesh:case Kind::Blob:case Kind::PRT:return {};}return {};}
 bool texture_kind(Kind kind){return kind==Kind::Texture || kind==Kind::CubeTexture || kind==Kind::VolumeTexture;}
 bool resource(Kind kind){return kind==Kind::Surface || kind==Kind::Volume || texture_kind(kind) || kind==Kind::VertexBuffer || kind==Kind::IndexBuffer || kind==Kind::VertexShader || kind==Kind::PixelShader || kind==Kind::VertexDeclaration;}
 bool resource_interface(Kind kind){return kind==Kind::Surface || texture_kind(kind) || kind==Kind::VertexBuffer || kind==Kind::IndexBuffer;}
@@ -144,7 +153,19 @@ struct QuerySlot {std::shared_ptr<GraphicsResource> buffer;std::uint32_t offset{
 // 不帶裝置狀態表的物件（頂點宣告等）：Object 的取樣器／階段／變換／render 預設表只有裝置會用，
 // 建構一次要建立數十個暫時表與數百筆節點（SetFVF 每次新建內部宣告，三國志 XI 每幀十多次）。
 struct LightObject {};
+struct PatchMeshState {
+    unsigned type{}, degree{}, basis{}, controls{};
+    std::array<unsigned,5> displacement{1,1,0,1,0};
+    std::vector<unsigned> neighbors;
+    bool optimized{};
+    std::array<float,4> cached_factors{};
+    std::shared_ptr<const rtpatch::Topology> cached_topology;
+    std::uint64_t vb_generation{}, ib_generation{};
+    float tolerance{};
+};
 struct Object {
+    std::shared_ptr<PatchMeshState> patch;
+
     Object()=default;
     explicit Object(LightObject):sampler{},stage{},transforms{},render{} {}
     std::shared_ptr<d3d9_validator::Shader> validator;
@@ -156,11 +177,12 @@ struct Object {
     std::shared_ptr<GraphicsResource> visibility_pool;std::uint32_t visibility_cursor{};
     std::shared_ptr<d3dx_animation::Set> animation_set;
     std::shared_ptr<d3dx_animation::Controller> animation_controller;
+    std::shared_ptr<mesh_simplify::ProgressiveMesh> progressive;
     std::shared_ptr<d3dx_skin::Info> skin;
     std::shared_ptr<d3dx_gutter::Map> gutter;
     std::array<std::uint64_t,4> render_targets{};std::uint64_t depth_target{},depth_back{};
     std::shared_ptr<d3d9_xfile::Templates> x_templates;
-    std::shared_ptr<d3d9_xfile::Document> x_document;unsigned x_index{};
+    std::shared_ptr<d3d9_xfile::Document> x_document;unsigned x_index{};std::string x_save_path;
     GraphicsView native_view;unsigned multisample{};bool lockable{};
     std::shared_ptr<GraphicsResource> cached_resource;
     std::vector<std::vector<std::uint8_t>> cached_pixels;
@@ -208,6 +230,7 @@ struct Object {
     std::shared_ptr<d3dx_prt::Engine> prt_engine;
     std::shared_ptr<d3dx_prt::Compressed> compressed_prt;
     std::shared_ptr<d3dx9::Constants> constant_table;
+    std::shared_ptr<d3dx9::Preshader> texture_shader;
     std::shared_ptr<GraphicsShader> shader;
     std::map<std::string,std::shared_ptr<GraphicsShader>> fixed_shaders;
     // 固定像素管線依精簡狀態鍵快取（d3d9_fixed::pixel_key），命中時不重建 HLSL；頂點著色器的輸出語意在第一次使用時掃描並保存。
@@ -277,6 +300,9 @@ void caps(GuestMemory& memory,std::uint64_t address){
 }
 }
 struct D3DXAtlasOperation {
+    std::shared_ptr<d3dx_atlas::SignalSample> sample;
+    std::uint64_t signal_callback{},signal_context{},sample_buffer{};
+    std::optional<std::uint32_t> callback_result;
     WindowsServiceDescriptor service{};std::uint64_t id{},thread{},stack{},callback{},context{};
     std::shared_ptr<Object> mesh;
     std::vector<std::uint8_t> vertices,attributes,declaration;
@@ -284,11 +310,20 @@ struct D3DXAtlasOperation {
     std::shared_ptr<d3dx_atlas::Result> output;
     std::unique_ptr<NativeProgressJob> worker;
 };
+struct D3DXMeshStreamOperation {
+    WindowsServiceDescriptor service{};
+    std::uint64_t thread{},stack{},buffer{};
+    std::vector<std::uint8_t> bytes;
+    std::size_t offset{};
+    unsigned requested{},hr{};
+    bool returned{},eof{};
+};
 struct D3DXHierarchyOperation {
     struct Frame {const d3d9_xfile::Frame* source{};unsigned parent{UINT32_MAX};std::uint64_t address{},last_child{},last_mesh{};};
     WindowsServiceDescriptor service{};std::uint64_t id{},thread{},stack{},pending_output{},last_root{};
+    std::shared_ptr<d3d9_xfile::Document> pm_document;std::map<std::size_t,unsigned> pm_nodes;
     std::shared_ptr<d3d9_xfile::Hierarchy> source;std::vector<Frame> frames;std::vector<std::pair<unsigned,unsigned>> meshes;
-    std::vector<std::uint64_t> temporaries,owned,containers;std::vector<GuestCallback> cleanup;
+    std::vector<std::uint64_t> temporaries,owned,containers;std::vector<GuestCallback> cleanup,save_callbacks;
     unsigned phase{},index{},callback_result{},failure{};bool awaiting{},returned{};
 };
 struct D3DXFillOperation {
@@ -303,20 +338,43 @@ struct D3DXPRTEngineOperation {
     WindowsServiceDescriptor service{};std::uint64_t id{},thread{},stack{},callback{},context{};
     std::shared_ptr<Object> target,total;std::shared_ptr<std::vector<float>> output;std::unique_ptr<NativeProgressJob> worker;
 };
-struct D3D9State {std::map<std::uint64_t,D3DXPRTEngineOperation> prt_engine_operations;std::map<std::uint64_t,D3DXPRTCompOperation> prt_comp_operations;std::map<std::uint64_t,D3DXFillOperation> fill_operations;std::map<std::uint64_t,D3DXHierarchyOperation> hierarchy_operations;std::map<std::uint64_t,D3DXAtlasOperation> atlas_operations;std::uint64_t next_atlas_operation{};std::map<std::uint64_t,std::shared_ptr<Object>> objects;std::map<std::pair<Kind,bool>,std::uint64_t> tables;std::vector<std::string> completed;D3D9Perf perf;
+struct D3D9State {std::map<std::uint64_t,D3DXMeshStreamOperation> pm_streams;std::map<std::uint64_t,D3DXPRTEngineOperation> prt_engine_operations;std::map<std::uint64_t,D3DXPRTCompOperation> prt_comp_operations;std::map<std::uint64_t,D3DXFillOperation> fill_operations;std::map<std::uint64_t,D3DXHierarchyOperation> hierarchy_operations;std::map<std::uint64_t,D3DXAtlasOperation> atlas_operations;std::uint64_t next_atlas_operation{};std::map<std::uint64_t,std::shared_ptr<Object>> objects;std::map<std::pair<Kind,bool>,std::uint64_t> tables;std::vector<std::string> completed;D3D9Perf perf;
     std::uint64_t texture_cache_fast_hits{},texture_cache_compares{},texture_cache_compare_bytes{},texture_cache_uploads{};
     // 協調者本地呼叫中失去最後引用與綁定的物件，依發生順序在下一次完整 D3D9 呼叫銷毀（子物件先於父物件）。
     std::vector<std::uint64_t> deferred_destroys;
 };
-void WindowsServices::discard_d3dx_progress(GuestState& state,GuestMemory& memory,std::uint64_t key){if(d3d9_){if(const auto found=d3d9_->fill_operations.find(key);found!=d3d9_->fill_operations.end() && found->second.temporary)(void)free_heap(memory,found->second.temporary,state);d3d9_->prt_engine_operations.erase(key);d3d9_->prt_comp_operations.erase(key);d3d9_->fill_operations.erase(key);d3d9_->atlas_operations.erase(key);d3d9_->hierarchy_operations.erase(key);}}
+void WindowsServices::discard_d3dx_progress(GuestState& state,GuestMemory& memory,std::uint64_t key){if(d3d9_){if(const auto found=d3d9_->fill_operations.find(key);found!=d3d9_->fill_operations.end() && found->second.temporary)(void)free_heap(memory,found->second.temporary,state);d3d9_->prt_engine_operations.erase(key);d3d9_->prt_comp_operations.erase(key);d3d9_->fill_operations.erase(key);if(const auto it=d3d9_->atlas_operations.find(key);it!=d3d9_->atlas_operations.end()){
+        if(it->second.sample_buffer)(void)free_heap(memory,it->second.sample_buffer,state);
+        d3d9_->atlas_operations.erase(it);
+    }
+    if(const auto it=d3d9_->pm_streams.find(key);it!=d3d9_->pm_streams.end()){
+        if(it->second.buffer)(void)free_heap(memory,it->second.buffer,state);
+        d3d9_->pm_streams.erase(it);
+    }
+    if(const auto it=d3d9_->hierarchy_operations.find(key);it!=d3d9_->hierarchy_operations.end()){
+        // 儲存回呼被客體例外中斷時，依一般 COM 引用規則退還本輪暫持的子節點與父物件。
+        if(it->second.service.symbol.starts_with("D3DXSaveMeshHierarchy")){
+            for(auto ptr:it->second.owned)while(ptr){
+                auto node=d3d9_->objects.at(ptr);
+                if(--node->references)break;
+                d3d9_->deferred_destroys.push_back(ptr);ptr=node->parent;
+            }
+        }
+        d3d9_->hierarchy_operations.erase(it);
+    }
+}}
 std::optional<std::uint32_t> WindowsServices::resume_d3dx_progress(GuestState& state,GuestMemory& memory,std::uint64_t key,std::uint32_t result){
     if(d3d9_ && d3d9_->prt_engine_operations.contains(key)){auto& operation=d3d9_->prt_engine_operations.at(key);if(operation.thread!=threads_.current)throw HostCallFault("PRT 模擬回呼執行緒不符");operation.worker->reply(result);const auto service=operation.service;return invoke_d3d9(state,memory,service);}
     if(d3d9_ && d3d9_->prt_comp_operations.contains(key)){auto& operation=d3d9_->prt_comp_operations.at(key);if(operation.thread!=threads_.current)throw HostCallFault("PRT 壓縮回呼執行緒不符");operation.worker->reply(result);const auto service=operation.service;return invoke_d3d9(state,memory,service);}
     if(d3d9_ && d3d9_->fill_operations.contains(key)){auto& operation=d3d9_->fill_operations.at(key);if(operation.thread!=threads_.current)throw HostCallFault("D3DX 貼圖回呼執行緒不符");operation.returned=true;const auto service=operation.service;return invoke_d3d9(state,memory,service);}
+    if(d3d9_ && d3d9_->pm_streams.contains(key)){
+        auto& op=d3d9_->pm_streams.at(key);if(op.thread!=threads_.current)throw HostCallFault("D3DX 串流回呼執行緒不符");
+        op.hr=result;op.returned=true;const auto service=op.service;return invoke_d3d9(state,memory,service);
+    }
     if(d3d9_ && d3d9_->hierarchy_operations.contains(key)){auto& operation=d3d9_->hierarchy_operations.at(key);if(operation.thread!=threads_.current)throw HostCallFault("D3DX 階層回呼執行緒不符");operation.callback_result=result;operation.returned=true;const auto service=operation.service;return invoke_d3d9(state,memory,service);}
     if(!d3d9_ || !d3d9_->atlas_operations.contains(key))throw HostCallFault("D3DX 進度回呼缺少運算狀態");
     auto& operation=d3d9_->atlas_operations.at(key);if(operation.thread!=threads_.current)throw HostCallFault("D3DX 進度回呼執行緒不符");
-    operation.worker->reply(result);const auto service=operation.service;return invoke_d3d9(state,memory,service);
+    operation.callback_result=result;const auto service=operation.service;return invoke_d3d9(state,memory,service);
 }
 std::optional<MediaSurface> WindowsServices::media_d3d9_surface(std::uint64_t pointer) const {
     // 只接受單一取樣的 2D 表面；原生資源以 graphics_read／graphics_write 讀寫，CPU 表面直接用 pixels（與 LockRect 相同的列距）。
@@ -353,10 +411,17 @@ std::span<const WindowsServiceDescriptor> d3d9_service_descriptors(){
         for(const auto entry:{WindowsServiceDescriptor{"d3d9.dll","D3DPERF_BeginEvent",2},{"d3d9.dll","D3DPERF_EndEvent",0},{"d3d9.dll","D3DPERF_GetStatus",0},{"d3d9.dll","D3DPERF_SetMarker",2},{"d3d9.dll","D3DPERF_SetRegion",2},{"d3d9.dll","D3DPERF_SetOptions",1},{"d3d9.dll","D3DPERF_QueryRepeatFrame",0}})value.push_back(entry);
         for(auto family:{"d3dx9_42.dll","d3dx9_43.dll"}){value.push_back({family,"D3DXCreatePRTEngine",5});value.push_back({family,"D3DXConcatenateMeshes",8});value.push_back({family,"D3DXCreateRenderToEnvMap",7});value.push_back({family,"D3DXCreateRenderToSurface",7});value.push_back({family,"D3DXFileCreate",1});value.push_back({family,"D3DXCreateSkinInfo",4});value.push_back({family,"D3DXCreateSkinInfoFVF",4});value.push_back({family,"D3DXCreateTextureGutterHelper",5});}
         for(auto family:{"d3dx9_42.dll","d3dx9_43.dll"})for(auto entry:{WindowsServiceDescriptor{family,"D3DXCreateMesh",6},{family,"D3DXCreateMeshFVF",6},{family,"D3DXGetDeclLength",1},{family,"D3DXGetFVFVertexSize",1},{family,"D3DXComputeNormals",2},{family,"D3DXWeldVertices",7},{family,"D3DXComputeTangent",6},{family,"D3DXComputeTangentFrame",2},{family,"D3DXComputeTangentFrameEx",16},{family,"D3DXTessellateNPatches",6}})value.push_back(entry);
+        for (auto name : {"D3DXRectPatchSize","D3DXTriPatchSize"}) value.push_back({"d3dx9_43.dll",name,3});
+        for (auto name : {"D3DXTessellateRectPatch","D3DXTessellateTriPatch"}) value.push_back({"d3dx9_43.dll",name,5});
+        value.push_back({"d3dx9_43.dll","D3DXSimplifyMesh",7,0,0,0x30});
+        value.push_back({"d3dx9_43.dll","D3DXGeneratePMesh",7,0,0,0x30});
+        value.push_back({"d3dx9_43.dll","D3DXCreateSPMesh",5});
+        value.push_back({"d3dx9_43.dll","D3DXCreatePMeshFromStream",7});
+        value.push_back({"d3dx9_43.dll","D3DXCreateSkinInfoFromBlendedMesh",4,0,0,0x02});
         value.push_back({"d3dx9_43.dll","D3DXSplitMesh",9,0,0,0xc});
         for(auto family:{"d3dx9_42.dll","d3dx9_43.dll"})for(auto entry:{WindowsServiceDescriptor{family,"D3DXCreatePRTCompBuffer",7},{family,"D3DXLoadPRTCompBufferFromFileA",2},{family,"D3DXLoadPRTCompBufferFromFileW",2},{family,"D3DXSavePRTCompBufferToFileA",2},{family,"D3DXSavePRTCompBufferToFileW",2}})value.push_back(entry);
         for(auto family:{"d3dx9_42.dll","d3dx9_43.dll"})for(auto entry:{WindowsServiceDescriptor{family,"D3DXLoadPRTBufferFromFileW",2},{family,"D3DXLoadPRTBufferFromFileA",2},{family,"D3DXCreatePRTBuffer",4},{family,"D3DXCreatePRTBufferTex",5},{family,"D3DXSavePRTBufferToFileW",2},{family,"D3DXSavePRTBufferToFileA",2}})value.push_back(entry);
-        for(auto family:{"d3dx9_42.dll","d3dx9_43.dll"})for(auto entry:{WindowsServiceDescriptor{family,"D3DXGetDeclVertexSize",2},{family,"D3DXGenerateOutputDecl",2},{family,"D3DXCreateBuffer",2},{family,"D3DXIntersect",10},{family,"D3DXIntersectSubset",11},{family,"D3DXCreatePolygon",5},{family,"D3DXCreateBox",6},{family,"D3DXCreateSphere",6},{family,"D3DXCreateCylinder",8},{family,"D3DXCreateTorus",7},{family,"D3DXCreateMatrixStack",2},
+        for(auto family:{"d3dx9_42.dll","d3dx9_43.dll"})for(auto entry:{WindowsServiceDescriptor{family,"D3DXGetDeclVertexSize",2},{family,"D3DXGenerateOutputDecl",2},{family,"D3DXCreateBuffer",2},{family,"D3DXIntersect",10},{family,"D3DXIntersectSubset",11},{family,"D3DXCreatePolygon",5},{family,"D3DXCreateTeapot",3},{family,"D3DXCreateBox",6},{family,"D3DXCreateSphere",6},{family,"D3DXCreateCylinder",8},{family,"D3DXCreateTorus",7},{family,"D3DXCreateMatrixStack",2},
             {family,"D3DXPreprocessShader",6},{family,"D3DXPreprocessShaderFromFileA",5},{family,"D3DXPreprocessShaderFromFileW",5},{family,"D3DXPreprocessShaderFromResourceA",6},{family,"D3DXPreprocessShaderFromResourceW",6},
             {family,"D3DXDisassembleShader",4},{family,"D3DXGetShaderSamplers",3},
             {family,"D3DXSaveSurfaceToFileA",5},{family,"D3DXSaveSurfaceToFileW",5},{family,"D3DXSaveSurfaceToFileInMemory",5},{family,"D3DXSaveVolumeToFileA",5},{family,"D3DXSaveVolumeToFileW",5},{family,"D3DXSaveVolumeToFileInMemory",5},
@@ -369,6 +434,8 @@ std::span<const WindowsServiceDescriptor> d3d9_service_descriptors(){
             {family,"D3DXCompileShaderFromResourceA",10},{family,"D3DXCompileShaderFromResourceW",10},{family,"D3DXCreateEffectFromResourceA",9},{family,"D3DXCreateEffectFromResourceW",9},
             {family,"D3DXCreateEffectEx",10},{family,"D3DXCreateEffectFromFileExA",9},{family,"D3DXCreateEffectFromFileExW",9},{family,"D3DXCreateEffectFromResourceExA",10},{family,"D3DXCreateEffectFromResourceExW",10},
             {family,"D3DXLoadMeshFromXResource",10},
+            {family,"D3DXCreatePatchMesh",7},{family,"D3DXCreateNPatchMesh",2},{family,"D3DXLoadPatchMeshFromXof",7},
+            {family,"D3DXCreateTextureShader",2},{family,"D3DXFillTextureTX",2},{family,"D3DXFillCubeTextureTX",2},{family,"D3DXFillVolumeTextureTX",2},
             {family,"D3DXFindShaderComment",4},{family,"D3DXGetShaderConstantTable",2},{family,"D3DXGetShaderConstantTableEx",3},{family,"D3DXGetPixelShaderProfile",1},
             {family,"D3DXGetVertexShaderProfile",1},{family,"D3DXGetDriverLevel",1},{family,"D3DXDeclaratorFromFVF",2},{family,"D3DXFVFFromDeclarator",2}})value.push_back(entry);
         for(auto family:{"d3dx9_42.dll","d3dx9_43.dll"})for(auto entry:{WindowsServiceDescriptor{family,"D3DXGetShaderInputSemantics",3},{family,"D3DXGetShaderOutputSemantics",3},{family,"D3DXGetShaderSize",1},{family,"D3DXGetShaderVersion",1}})value.push_back(entry);
@@ -388,12 +455,12 @@ std::span<const WindowsServiceDescriptor> d3d9_service_descriptors(){
         for(auto family:{"d3dx9_42.dll","d3dx9_43.dll"})for(auto entry:{WindowsServiceDescriptor{family,"D3DXCreateSprite",2},{family,"D3DXCreateFontA",12},{family,"D3DXCreateFontW",12},{family,"D3DXCreateFontIndirectA",3},{family,"D3DXCreateFontIndirectW",3}})value.push_back(entry);
         for(auto family:{"d3dx9_42.dll","d3dx9_43.dll"})for(auto entry:{WindowsServiceDescriptor{family,"D3DXCreateEffectPool",1},{family,"D3DXCreateEffect",9},{family,"D3DXCreateEffectFromFileA",8},{family,"D3DXCreateEffectFromFileW",8}})value.push_back(entry);
         for(auto family:{"d3dx9_42.dll","d3dx9_43.dll"})for(auto entry:{WindowsServiceDescriptor{family,"D3DXSaveMeshToXA",7},{family,"D3DXSaveMeshToXW",7},{family,"D3DXSaveTextureToFileA",4},{family,"D3DXSaveTextureToFileW",4},{family,"D3DXSaveTextureToFileInMemory",4}})value.push_back(entry);
-        for(auto family:{"d3dx9_42.dll","d3dx9_43.dll"})for(auto entry:{WindowsServiceDescriptor{family,"D3DXUVAtlasCreate",19},{family,"D3DXComputeIMTFromPerVertexSignal",8},{family,"D3DXComputeIMTFromPerTexelSignal",11},{family,"D3DXComputeIMTFromTexture",7}})value.push_back(entry);
+        for(auto family:{"d3dx9_42.dll","d3dx9_43.dll"})for(auto entry:{WindowsServiceDescriptor{family,"D3DXUVAtlasCreate",19},{family,"D3DXUVAtlasPartition",17},{family,"D3DXUVAtlasPack",11},{family,"D3DXComputeIMTFromPerVertexSignal",8},{family,"D3DXComputeIMTFromPerTexelSignal",11},{family,"D3DXComputeIMTFromTexture",7},{family,"D3DXComputeIMTFromSignal",10}})value.push_back(entry);
         for(auto family:{"d3dx9_42.dll","d3dx9_43.dll"})for(auto entry:{WindowsServiceDescriptor{family,"D3DXFrameFind",2},{family,"D3DXFrameDestroy",2},{family,"D3DXFrameAppendChild",2},{family,"D3DXFrameRegisterNamedMatrices",2},{family,"D3DXFrameNumNamedMatrices",1},{family,"D3DXFrameCalculateBoundingSphere",3}})value.push_back(entry);
         for(auto family:{"d3dx9_42.dll","d3dx9_43.dll"})for(auto entry:{WindowsServiceDescriptor{family,"D3DXCreateKeyframedAnimationSet",7,2},{family,"D3DXCreateCompressedAnimationSet",7,2},{family,"D3DXCreateAnimationController",5}})value.push_back(entry);
-        for(auto family:{"d3dx9_42.dll","d3dx9_43.dll"})for(auto entry:{WindowsServiceDescriptor{family,"D3DXLoadMeshHierarchyFromXA",7},{family,"D3DXLoadMeshHierarchyFromXW",7},{family,"D3DXLoadMeshHierarchyFromXInMemory",8}})value.push_back(entry);
+        for(auto family:{"d3dx9_42.dll","d3dx9_43.dll"})for(auto entry:{WindowsServiceDescriptor{family,"D3DXLoadMeshHierarchyFromXA",7},{family,"D3DXLoadMeshHierarchyFromXW",7},{family,"D3DXLoadMeshHierarchyFromXInMemory",8},{family,"D3DXSaveMeshHierarchyToFileA",5},{family,"D3DXSaveMeshHierarchyToFileW",5}})value.push_back(entry);
         for(auto family:{"d3dx9_42.dll","d3dx9_43.dll"})for(auto entry:{WindowsServiceDescriptor{family,"D3DXCreateVolumeTexture",9},{family,"D3DXCreateVolumeTextureFromFileW",3},{family,"D3DXCreateVolumeTextureFromFileA",3},{family,"D3DXCreateVolumeTextureFromFileExW",15},{family,"D3DXCreateVolumeTextureFromFileExA",15},{family,"D3DXCreateVolumeTextureFromFileInMemory",4},{family,"D3DXCreateVolumeTextureFromFileInMemoryEx",16},{family,"D3DXCreateVolumeTextureFromResourceW",4},{family,"D3DXCreateVolumeTextureFromResourceA",4},{family,"D3DXCreateVolumeTextureFromResourceExW",16},{family,"D3DXCreateVolumeTextureFromResourceExA",16}})value.push_back(entry);
-        for(auto kind:{Kind::MatrixStack,Kind::VolumeTexture,Kind::Volume,Kind::PRTEngine,Kind::RenderToEnvMap,Kind::PRTComp,Kind::AnimSet,Kind::CompressedSet,Kind::AnimController,Kind::Skin,Kind::Gutter,Kind::XFile,Kind::XEnum,Kind::XData,Kind::RenderToSurface,Kind::Factory,Kind::Device,Kind::Surface,Kind::Texture,Kind::CubeTexture,Kind::VertexBuffer,Kind::IndexBuffer,Kind::SwapChain,Kind::Mesh,Kind::Blob,Kind::PRT,Kind::VertexShader,Kind::PixelShader,Kind::VertexDeclaration,Kind::ConstantTable,Kind::Sprite,Kind::Line,Kind::EffectCompiler,Kind::Font,Kind::StateBlock,Kind::Effect,Kind::EffectPool,Kind::Query,Kind::ShaderValidator})for(auto entry:methods(kind))value.push_back(entry);
+        for(auto kind:{Kind::MatrixStack,Kind::VolumeTexture,Kind::Volume,Kind::PRTEngine,Kind::RenderToEnvMap,Kind::PRTComp,Kind::AnimSet,Kind::CompressedSet,Kind::AnimController,Kind::Skin,Kind::Gutter,Kind::XFile,Kind::XEnum,Kind::XData,Kind::XSave,Kind::XSaveData,Kind::RenderToSurface,Kind::Factory,Kind::Device,Kind::Surface,Kind::Texture,Kind::CubeTexture,Kind::VertexBuffer,Kind::IndexBuffer,Kind::SwapChain,Kind::Mesh,Kind::Blob,Kind::PRT,Kind::VertexShader,Kind::PixelShader,Kind::VertexDeclaration,Kind::ConstantTable,Kind::TextureShader,Kind::Sprite,Kind::Line,Kind::EffectCompiler,Kind::Font,Kind::StateBlock,Kind::Effect,Kind::EffectPool,Kind::Query,Kind::ShaderValidator,Kind::PatchMesh,Kind::SPMesh,Kind::PMesh})for(auto entry:methods(kind))value.push_back(entry);
         for(auto family:{"d3dx9_42.dll","d3dx9_43.dll"})value.push_back({family,"D3DXCreateLine",2});
         for(auto family:{"d3dx9_42.dll","d3dx9_43.dll"}){value.push_back({family,"D3DXLoadMeshFromXof",8});value.push_back({family,"D3DXLoadSkinMeshFromXof",9});}
         for(auto family:{"d3dx9_42.dll","d3dx9_43.dll"})for(auto entry:{WindowsServiceDescriptor{family,"D3DXCreateEffectCompiler",7},{family,"D3DXCreateEffectCompilerFromFileA",6},{family,"D3DXCreateEffectCompilerFromFileW",6},
@@ -733,7 +800,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d9(GuestState& state,Gues
         else {const std::uint64_t raw=single?std::bit_cast<std::uint32_t>(static_cast<float>(value)):std::bit_cast<std::uint64_t>(value);for(unsigned i=0;i<(single?4U:8U);++i)state.xmm[0][i]=static_cast<std::uint8_t>(raw>>(8*i));}
     };
     const auto read=[&](std::uint64_t address,std::size_t size){std::vector<std::uint8_t> data(size);memory.read(GuestAddress{address},data);return data;};
-    const auto shader_code=[&](std::uint64_t address){require(address);auto code=read(address,4);const auto version=word(code,0);const bool pixel=(version>>16)==0xffff;require(pixel || (version>>16)==0xfffe);
+    const auto shader_code=[&](std::uint64_t address){require(address);auto code=read(address,4);const auto version=word(code,0);const bool pixel=(version>>16)==0xffff;require(pixel || (version>>16)==0xfffe || version==0x54580100);
                     // SM2/3 指令內帶 operand 長度；SM1 由公開 token 規則掃描至 END，完整合法性由編譯器檢查。
                     bool ended=false;
                     for(std::size_t at=1;at<1048576;){
@@ -784,7 +851,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d9(GuestState& state,Gues
         for(const auto& item:value->sprites)if(item.retained)release(item.texture);
         for(const auto& [key,pointer]:value->font_textures){(void)key;release(pointer);}
         if(value->font_dc){auto it=gui_.contexts.find(value->font_dc);if(it!=gui_.contexts.end()){if(it->second.bitmap)gui_.bitmaps.erase(it->second.bitmap);gui_.contexts.erase(it);}gui_.fonts.erase(value->font_handle);}
-        if(value->kind==Kind::Mesh){if(value->vertex_buffer)release(value->vertex_buffer);if(value->index_buffer)release(value->index_buffer);}
+        if(value->kind==Kind::Mesh || value->kind==Kind::PatchMesh || value->kind==Kind::PMesh || value->kind==Kind::SPMesh){if(value->vertex_buffer)release(value->vertex_buffer);if(value->index_buffer)release(value->index_buffer);}
         if(value->kind==Kind::Device){require(restore_graphics_fullscreen(*value),unavailable);unbind_targets(*value);if(value->recording)unbind(*value->recording);unbind(*value);if(bridge.completed.size()<64)bridge.completed.push_back("d3d9_backend=Metal draws="+std::to_string(value->draws)+" frames="+std::to_string(value->frames)+"\n");
             for(auto address:value->swap_buffers)if(address!=value->back){const auto back=get(address,Kind::Surface);require(!back->references);if(back->mapped)(void)free_heap(memory,back->mapped,state);bridge.objects.erase(address);(void)free_heap(memory,address,state);}}
         if(value->chain){auto chain=get(value->chain,Kind::SwapChain);require(!chain->references);bridge.objects.erase(chain->root);(void)free_heap(memory,chain->root,state);}
@@ -1132,7 +1199,7 @@ const auto d3dx_path=[&](std::string_view path){return utf16_to_utf8(normalized_
                 else if(symbol=="GetAdapterIdentifier"){
                     require(!u(1) && !(u(2)&~2U) && arg(3));std::vector<std::uint8_t> data(x86_?1100:1104);
                     const auto text=[&](unsigned offset,unsigned size,std::string source){source.resize(std::min<std::size_t>(source.size(),size-1));std::copy(source.begin(),source.end(),data.begin()+offset);};
-                    text(0,512,"x64arm Metal");text(512,512,object.native->info().renderer);text(1024,32,"\\\\.\\DISPLAY1");put(data,1064,0x106b);std::copy(iidFactory.begin(),iidFactory.end(),data.begin()+1080);memory.write(GuestAddress{arg(3)},data);
+                    text(0,512,"x64arm Metal");text(512,512,object.native->info().renderer);text(1024,32,"\\\\.\\DISPLAY1");put(data,1064,0x106b);constexpr auto identifier=display_identity::directdraw_identifier(1);std::copy(identifier.begin(),identifier.end(),data.begin()+1080);memory.write(GuestAddress{arg(3)},data);
                 }else if(symbol=="GetAdapterDisplayMode"){require(!u(1));display(arg(2));}
                 else if(symbol=="EnumAdapterModes"){require(!u(1) && d9_display(u(2)));const auto modes=display_modes();require(u(3)<modes.size());display(arg(4),modes[u(3)],u(2));}
                 else if(symbol=="GetDeviceCaps"){require(!u(1) && (u(2)==1 || u(2)==4) && arg(3));caps(memory,arg(3));memory.store(GuestAddress{arg(3)},32,u(2));}
@@ -1592,8 +1659,18 @@ const auto d3dx_path=[&](std::string_view path){return utf16_to_utf8(normalized_
     for(auto it=bridge.prt_engine_operations.begin();it!=bridge.prt_engine_operations.end();)if(it->second.thread==threads_.current && it->second.stack==state.reg(Gpr::Rsp) && it->second.service.symbol==service.symbol)it=bridge.prt_engine_operations.erase(it);else ++it;
     for(auto it=bridge.prt_comp_operations.begin();it!=bridge.prt_comp_operations.end();)if(it->second.thread==threads_.current && it->second.stack==state.reg(Gpr::Rsp) && it->second.service.symbol==service.symbol)it=bridge.prt_comp_operations.erase(it);else ++it;
     for(auto it=bridge.fill_operations.begin();it!=bridge.fill_operations.end();)if(it->second.thread==threads_.current && it->second.stack==state.reg(Gpr::Rsp) && it->second.service.symbol==service.symbol){if(it->second.temporary)(void)free_heap(memory,it->second.temporary,state);it=bridge.fill_operations.erase(it);}else ++it;
+    for(auto it=bridge.pm_streams.begin();it!=bridge.pm_streams.end();){
+        const auto& op=it->second;
+        if(op.thread==threads_.current && op.stack==state.reg(Gpr::Rsp) && op.service.symbol==service.symbol){
+            if(op.buffer)(void)free_heap(memory,op.buffer,state);
+            it=bridge.pm_streams.erase(it);
+        }else ++it;
+    }
     for(auto it=bridge.hierarchy_operations.begin();it!=bridge.hierarchy_operations.end();)if(it->second.thread==threads_.current && it->second.stack==state.reg(Gpr::Rsp) && it->second.service.symbol==service.symbol){for(auto pointer:it->second.owned)release(pointer);for(auto pointer:it->second.temporaries)(void)free_heap(memory,pointer,state);it=bridge.hierarchy_operations.erase(it);}else ++it;
-    for(auto it=bridge.atlas_operations.begin();it!=bridge.atlas_operations.end();)if(it->second.thread==threads_.current && it->second.stack==state.reg(Gpr::Rsp) && it->second.service.symbol==service.symbol)it=bridge.atlas_operations.erase(it);else ++it;
+    for(auto it=bridge.atlas_operations.begin();it!=bridge.atlas_operations.end();)if(it->second.thread==threads_.current && it->second.stack==state.reg(Gpr::Rsp) && it->second.service.symbol==service.symbol){
+        if(it->second.sample_buffer)(void)free_heap(memory,it->second.sample_buffer,state);
+        it=bridge.atlas_operations.erase(it);
+    }else ++it;
     // 診斷：X64ARM_TRACE_D3D9_FACTORY=1 列出 IDirect3D9 方法（Factory.*）的前五個參數與回傳值。
     if(service.symbol.starts_with("Factory")){static const bool trace_factory=std::getenv("X64ARM_TRACE_D3D9_FACTORY")!=nullptr;
         if(trace_factory){const WindowsCall args(state,memory,service);std::uint64_t caller=0;try{caller=memory.load(GuestAddress{state.reg(Gpr::Rsp)},x86_?32:64);}catch(const MemoryFault&){}

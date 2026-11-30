@@ -18,6 +18,7 @@
 #include "x64arm/startup_profile.hpp"
 #include "x64arm/pe_loader.hpp"
 #include "windows_loader_lock.hpp"
+#include "guest_counted_string.hpp"
 #ifdef X64ARM_HOST_SERVICES_TRANSLATION_IMAGE
 #include "x64arm/smap.hpp"
 #endif
@@ -999,7 +1000,7 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
     // 遊戲目錄自帶的 HLSL 編譯器（d3dcompiler_43／46／47）也優先載入：內建編譯器（vkd3d）不支援部分 FXC 寫法
     //（例如展開後才成為常數的取樣偏移），遊戲隨附的編譯器才保證得到它預期的位元組碼。目錄沒有時沿用內建實作。
     const bool legacy_vcomp=std::ranges::binary_search(detail::vcomp_legacy_forwarders,name,{},&detail::ForwardedExports::source);
-    const bool redistributable=legacy_vcomp || name=="msvcirt.dll" || name==msvcp_locale_ids::satellite || name=="msvcp140.dll" || name=="msvcp140_1.dll" || name=="msvcp140_2.dll" || name=="vcruntime140.dll" || name=="vcruntime140_1.dll" ||
+    const bool redistributable=legacy_vcomp || name=="winsqlite3.dll" || name=="msvcirt.dll" || name==msvcp_locale_ids::satellite || name=="msvcp140.dll" || name=="msvcp140_1.dll" || name=="msvcp140_2.dll" || name=="vcruntime140.dll" || name=="vcruntime140_1.dll" ||
         name=="d3dcompiler_43.dll" || name=="d3dcompiler_46.dll" || name=="d3dcompiler_47.dll" ||
         // 應用程式隨附的 ICU（icuuc／icuin／icuio／icudt，匯出名稱帶版本後綴如 u_init_65）不是 KnownDLL，依 Windows 搜尋順序
         // 應用程式目錄優先於系統的 icu.dll 家族；內建 ICU 只有無後綴的系統匯出（電馭叛客呼叫 u_setMemoryFunctions_65 即中止）。
@@ -1498,9 +1499,28 @@ std::optional<std::uint32_t> WindowsServices::invoke_module(GuestState& state,Gu
             try{self.publish_loader_data(memory);}catch(...){}}} scope{*this,memory};
     const WindowsCall call(state,memory,service);const auto arg=[&](unsigned i){return call(i);};
     const auto symbol=service.symbol.starts_with("K32")?service.symbol.substr(3):service.symbol;const bool wide=symbol.ends_with('W');std::uint64_t result=0;
+    const auto previous_error=last_error_;
     std::vector<std::uint64_t> created;
     try {
-        if(symbol.starts_with("EnumProcessModules") || symbol=="GetModuleInformation") {
+        if(symbol=="MmGetSystemRoutineAddress"){
+            const auto descriptor=arg(0)?read_counted_header(memory,arg(0),x86_):GuestCountedString{};
+            if(descriptor.buffer && descriptor.length && !(descriptor.length&1) && descriptor.length<=descriptor.capacity){
+                const auto routine=utf16_to_utf8(read_counted_wide(memory,descriptor));
+                // 兩個系統映像共用載入鎖與具名 PE 匯出解析。保留名稱大小寫及實際轉送目的位址。
+                for(const auto path:{u"C:\\Windows\\System32\\ntoskrnl.exe",u"C:\\Windows\\System32\\hal.dll"}){
+                    const auto handle=load_module(memory,path,0x800,created,{},&state);
+                    const auto image=runtime_.builtin_images.find(handle);
+                    if(image==runtime_.builtin_images.end() || !image->second.export_names.contains(routine))continue;
+                    result=module_export(memory,handle,routine,std::nullopt,created,0,&state);
+                    break;
+                }
+            }
+            if(!created.empty()){
+                ModuleOperation operation;operation.created=std::move(created);operation.result=result;
+                last_error_=previous_error;
+                return start_module_operation(state,memory,std::move(operation));
+            }
+        }else if(symbol.starts_with("EnumProcessModules") || symbol=="GetModuleInformation") {
             if(!current_process_handle(arg(0),0x410))throw ModuleError(current_process_handle(arg(0))?5:process_object_type(arg(0))==u"Process"?50:6,"程序模組查詢權限不足或不支援遠端程序");
             const unsigned width=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(width*8);
             if(symbol=="GetModuleInformation") {
@@ -1668,6 +1688,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_module(GuestState& state,Gu
         for(auto it=created.rbegin();it!=created.rend();++it)unmap_module(memory,*it,&state);
         last_error_=8;result=0;module_event(runtime_.module_events,"module_error=8 模組／TLS 配置超過客體記憶體預算");
     }
+    if(symbol=="MmGetSystemRoutineAddress")last_error_=previous_error;
     if(symbol=="FreeLibraryAndExitThread")return exit_thread(state,memory,static_cast<std::uint32_t>(arg(1)));
     call.return_to(state,result);return std::nullopt;
 }

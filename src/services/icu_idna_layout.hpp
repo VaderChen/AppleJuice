@@ -19,5 +19,12 @@ struct View {
     uint64_t fallback[static_cast<size_t>(Conversion::count)]{};
 };
 
+struct StringPrepView {
+    static constexpr uint32_t signature=0x31525053;
+    uint32_t magic{signature},builtin{};
+    uint64_t fallback{};
+    uint8_t ascii[95]{};
+};
+static_assert(offsetof(StringPrepView,ascii)==16);
 static_assert(offsetof(View,fallback)==8);
 }

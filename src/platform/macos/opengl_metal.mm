@@ -219,6 +219,15 @@ class MetalGl final:public NativeOpenGlContext {
     id present_scaler_=nil;id<MTLTexture> present_upscaled_=nil,present_upscaled_generated_=nil;unsigned present_scale_=1;
     // 畫面內插（見 metal_frame_interpolation.inc）：graphics_present 取得生成畫面後交給 swap 先行呈現。尺寸改變時重建。
     std::unique_ptr<MetalFrameInterpolation> interpolation_;std::atomic<bool> interpolation_active_{false};bool interpolation_tried_=false;
+    // 程式不要求垂直同步（呈現間隔 0）而兩組呈現快照都還在送出時，這一張不交給內插器也不送出（見 interpolation_skip）。
+    bool interpolation_drop_=false;
+    bool interpolation_skip(){
+        // 內插把真實幀率壓在更新率的一半；讀取畫面這類以數百 FPS 空轉、進度逐幀推進的階段會被拖慢數倍
+        //（FINAL FANTASY VII REBIRTH 讀檔 107 → 459 秒）。程式自己不等垂直同步時，來不及送出的畫面直接略過，程式不被擋住；
+        // 幀率低於更新率一半的一般場景永遠有空的快照，行為不變。X64ARM_PRESENT_INTERPOLATION_DROP=0 恢復一律等待。
+        static const bool enabled=[] {const char* text=std::getenv("X64ARM_PRESENT_INTERPOLATION_DROP");return !text || std::string_view(text)!="0";}();
+        return enabled && interval_==0 && interpolation_ && interpolation_presenter_ && !interpolation_presenter_->ready();
+    }
     bool interpolation_fed_=false; // 交換鏈呈現（graphics_present）已把這張畫面交給內插器；直接呼叫 swap 的 D3D9／OpenGL 由 swap 自己交付。 // interpolation_active_：這個表面已建立內插器（才強制垂直同步、每幀取兩個 drawable）。
     id<MTLTexture> interpolated_=nil;static inline std::atomic<std::uint64_t> interpolated_frames_{0},interpolation_missed_{0};
     CFTimeInterval present_last_=0,present_interval_=0;
@@ -1140,7 +1149,8 @@ public:
                     interpolation_tried_=true;interpolation_=metal_frame_interpolation_create(device_,width_,height_,color_.pixelFormat);
                     if(interpolation_){finish_immediate_present();interpolation_active_.store(true,std::memory_order_release);layer_.displaySyncEnabled=YES;}
                 }
-                if(interpolation_)interpolated_=interpolation_->encode(commands_,color_);
+                interpolation_drop_=interpolation_skip();
+                if(interpolation_ && !interpolation_drop_)interpolated_=interpolation_->encode(commands_,color_);
             }
         }
         interpolation_fed_=false;
@@ -1177,6 +1187,7 @@ public:
                 interpolation_presenter_.reset();
                 interpolation_presenter_=std::make_unique<MetalInterpolationPresenter>(device_,layer_,shown_width,shown_height,color_.pixelFormat);present_queue_active_.store(true,std::memory_order_release);
             }
+            if(interpolating && std::exchange(interpolation_drop_,false)){interpolated_=nil;flush(false);return true;}
             auto generated=interpolated_;interpolated_=nil;
             const auto index=interpolation_presenter_->prepare();
             begin_commands();

@@ -35,7 +35,8 @@ Bytes word(std::uint32_t value){return {static_cast<std::uint8_t>(value),static_
 Key decode_key(const LegacyCryptKey& key){
     const auto* data=key.der.data();return Key(key.private_key?d2i_AutoPrivateKey(nullptr,&data,static_cast<long>(key.der.size())):d2i_PUBKEY(nullptr,&data,static_cast<long>(key.der.size())),EVP_PKEY_free);
 }
-std::optional<LegacyCryptKey> import_rsa(const Bytes& bytes){
+}
+std::optional<LegacyCryptKey> legacy_crypto::import_rsa(const Bytes& bytes){
     if(bytes.size()<20 || (bytes[0]!=6 && bytes[0]!=7) || bytes[1]!=2 || bytes[2] || bytes[3])return {};
     const bool priv=bytes[0]==7;const auto alg=word(bytes,4),bits=word(bytes,12),exponent=word(bytes,16);
     if((alg!=0x2400 && alg!=0xa400) || bits<512 || bits>8192 || bits%16 || exponent<3 || !(exponent&1) || word(bytes,8)!=(priv?0x32415352U:0x31415352U))return {};
@@ -58,7 +59,7 @@ std::optional<LegacyCryptKey> import_rsa(const Bytes& bytes){
     LegacyCryptKey result;result.algorithm=alg;result.bits=bits;result.private_key=priv;result.der.resize(static_cast<std::size_t>(size));
     auto* output=result.der.data();if((priv?i2d_PrivateKey(key.get(),&output):i2d_PUBKEY(key.get(),&output))!=size)return {};return result;
 }
-Bytes export_rsa(const LegacyCryptKey& stored,bool priv){
+Bytes legacy_crypto::export_rsa(const LegacyCryptKey& stored,bool priv){
     auto key=decode_key(stored);if(!key)return {};
     Bytes output{static_cast<std::uint8_t>(priv?7:6),2,0,0};
     const auto put=[&](std::uint32_t value){const auto bytes=word(value);output.insert(output.end(),bytes.begin(),bytes.end());};
@@ -74,7 +75,13 @@ Bytes export_rsa(const LegacyCryptKey& stored,bool priv){
     if(priv && (!append(OSSL_PKEY_PARAM_RSA_FACTOR1,width/2) || !append(OSSL_PKEY_PARAM_RSA_FACTOR2,width/2) || !append(OSSL_PKEY_PARAM_RSA_EXPONENT1,width/2) || !append(OSSL_PKEY_PARAM_RSA_EXPONENT2,width/2) || !append(OSSL_PKEY_PARAM_RSA_COEFFICIENT1,width/2) || !append(OSSL_PKEY_PARAM_RSA_D,width)))return {};
     return output;
 }
+std::uint32_t legacy_crypto::rsa_public_bits(std::span<const std::uint8_t> blob) {
+    if (blob.empty() || blob.front() != 6 || blob.size() > 20 + 8192 / 8)
+        return 0;
+    const auto key = import_rsa(Bytes(blob.begin(), blob.end()));
+    return key ? key->bits : 0;
 }
+
 std::uint32_t WindowsServices::legacy_crypto_call(GuestMemory& memory,const WindowsCall& arg,std::string_view symbol){
     ERR_clear_error();
     const auto fail=[&](std::uint32_t error){last_error_=error;return 0U;};
@@ -97,7 +104,7 @@ std::uint32_t WindowsServices::legacy_crypto_call(GuestMemory& memory,const Wind
         if(arg(3))return fail(bad_key);if(u32(4)&~0x11U)return fail(bad_flags);
         if(!arg(1) || !arg(5))return fail(87);if(u32(2)>16384)return fail(bad_data);
         memory.check(GuestAddress{arg(5)},x86_?4:8,Access::Write);
-        const auto blob=read(arg(1),u32(2));auto key=import_rsa(blob);
+        const auto blob=read(arg(1),u32(2));auto key=legacy_crypto::import_rsa(blob);
         if(!key && blob.size()>=12 && blob[0]==8 && blob[1]==2 && !blob[2] && !blob[3]){
             const auto algorithm=legacy_crypto::algorithm_for(word(blob,4),provider->second);const auto size=word(blob,8);
             if(!algorithm || !algorithm->cipher)return fail(bad_algorithm);
@@ -147,7 +154,7 @@ std::uint32_t WindowsServices::legacy_crypto_call(GuestMemory& memory,const Wind
         }
         if((u32(2)!=6 && u32(2)!=7) || !key.secret.empty())return fail(bad_type);
         if(u32(2)==7 && (!key.private_key || !key.exportable || !(key.permissions&4)))return fail(bad_key_state);
-        const auto bytes=export_rsa(key,u32(2)==7);if(bytes.empty())return fail(bad_key);return write(bytes,arg(4),arg(5));
+        const auto bytes=legacy_crypto::export_rsa(key,u32(2)==7);if(bytes.empty())return fail(bad_key);return write(bytes,arg(4),arg(5));
     }
     if(symbol=="CryptDeriveKey"){
         // (hProv, Algid, hBaseData, dwFlags, phKey)：金鑰取自雜湊值的前 n 位元組；雜湊不是 SHA-2 而金鑰為 3DES／AES，或雜湊值不夠長時，

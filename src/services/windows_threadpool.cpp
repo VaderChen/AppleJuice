@@ -79,6 +79,17 @@ std::uint64_t WindowsServices::acquire_threadpool_worker(const GuestState& state
     auto& thread=threads_.items.at(worker);thread.status=ThreadStatus::Waiting;thread.wait={};thread.wait.kind=ThreadWaitKind::RegisteredWait;
     return worker;
 }
+bool WindowsServices::prepare_long_callback_worker(const GuestState& state,GuestMemory& memory,std::uint64_t owner){
+    if(!owner && registered_waits_.size()>=64)return false;
+    const auto worker=acquire_threadpool_worker(state,memory,owner);
+    if(!worker)return false;
+    wait_workers_[worker]=0;
+    auto& thread=threads_.items.at(worker);
+    thread.status=ThreadStatus::Waiting;
+    thread.wait={};
+    thread.wait.kind=ThreadWaitKind::RegisteredWait;
+    return true;
+}
 bool WindowsServices::threadpool_callbacks_pending(std::uint64_t handle) const {
     if(!threadpool_)return false;const auto found=threadpool_->objects.find(handle);
     // I/O 物件另計已開始但尚未完成的操作：完成後一定會排入回呼（含取消後的 ERROR_OPERATION_ABORTED）。
@@ -331,11 +342,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_threadpool(GuestState& stat
         }
         if(name=="CallbackMayRunLong"){
             if(instance.long_running)return finish(0);instance.long_running=true;
-            if(!object.owner && registered_waits_.size()>=64)return finish(0);
-            const auto worker=acquire_threadpool_worker(state,memory,object.owner);
-            if(!worker)return finish(0);
-            wait_workers_[worker]=0;auto& thread=threads_.items.at(worker);thread.status=ThreadStatus::Waiting;thread.wait={};thread.wait.kind=ThreadWaitKind::RegisteredWait;
-            return finish(1);
+            return finish(prepare_long_callback_worker(state,memory,object.owner));
         }
         if(instance.cleanup.size()>=64)throw HostCallFault("Threadpool 延後清理數量超過上限");
         std::string_view api;std::vector<std::uint64_t> arguments{arg(1)};

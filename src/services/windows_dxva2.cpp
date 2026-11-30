@@ -19,6 +19,9 @@ const Guid processor_iid=guid(0xfc51a552,0xd5e7,0x11d9,{0xaf,0x55,0x00,0x05,0x4e
 std::span<const WindowsServiceDescriptor> dxva2_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"dxva2.dll","DXVA2CreateDirect3DDeviceManager9",2},{"dxva2.dll","DXVA2CreateVideoService",3},
+        {"dxva2.dll","DestroyPhysicalMonitor",1},{"dxva2.dll","DestroyPhysicalMonitors",2},
+        {"dxva2.dll","GetNumberOfPhysicalMonitorsFromHMONITOR",2},{"dxva2.dll","GetPhysicalMonitorsFromHMONITOR",3},
+        {"dxva2.dll","GetNumberOfPhysicalMonitorsFromIDirect3DDevice9",2},{"dxva2.dll","GetPhysicalMonitorsFromIDirect3DDevice9",3},
         {"internal-dxva2-manager","QueryInterface",3},{"internal-dxva2-manager","AddRef",1},{"internal-dxva2-manager","Release",1},
         {"internal-dxva2-manager","ResetDevice",3},{"internal-dxva2-manager","OpenDeviceHandle",2},{"internal-dxva2-manager","CloseDeviceHandle",2},
         {"internal-dxva2-manager","TestDevice",2},{"internal-dxva2-manager","LockDevice",4},{"internal-dxva2-manager","UnlockDevice",3},
@@ -34,6 +37,8 @@ std::span<const WindowsServiceDescriptor> dxva2_service_descriptors(){
     };return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_dxva2(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if(service.family=="dxva2.dll" && service.symbol.find("PhysicalMonitor")!=std::string_view::npos)
+        return invoke_device_configuration(state,memory,service);
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;const unsigned unit=x86_?4:8;const auto bits=static_cast<std::uint8_t>(unit*8);
     const auto finish=[&](std::uint32_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
     const auto method=[&](std::uint64_t object,unsigned slot){const auto table=memory.load(GuestAddress{object},bits);return memory.load(GuestAddress{table+std::uint64_t{slot}*unit},bits);};

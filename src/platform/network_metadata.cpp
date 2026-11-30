@@ -4,12 +4,16 @@
 #include <arpa/inet.h>
 #include <cstring>
 #include <limits>
+#include <filesystem>
 #include <net/if.h>
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <SystemConfiguration/SystemConfiguration.h>
 #include <SystemConfiguration/SCDynamicStoreCopyDHCPInfo.h>
 #include <net/route.h>
+#include <net/if_types.h>
+#include <sys/sockio.h>
+#include <sys/ioctl.h>
 #include <sys/sysctl.h>
 #endif
 
@@ -151,6 +155,7 @@ bool dns(NetworkConfiguration& config,CFTypeRef value){
 }
 #endif
 }
+#include "network_interface_stack.inc"
 void capture_interface_descriptions(NetworkConfiguration& config){
 #if defined(__APPLE__)
     startup_profile::Scope devices("network_startup","interfaces",true);

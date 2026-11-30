@@ -375,8 +375,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_volume(GuestState& state, G
             const auto info = filesystem_.target_information(text(0));
             if (info.error || (info.metadata.attributes & 0x10)) { fail(info.error ? info.error : 5); result = UINT32_MAX; }
             else {
-                if (arg(1)) memory.store(GuestAddress{arg(1)}, 32, info.metadata.size >> 32);
-                result = static_cast<std::uint32_t>(info.metadata.size); last_error_ = 0;
+                const auto bytes=info.metadata.compressed_file_size();
+                if (arg(1)) memory.store(GuestAddress{arg(1)}, 32, bytes >> 32);
+                result = static_cast<std::uint32_t>(bytes); last_error_ = 0;
             }
         }
     } else if (symbol.starts_with("GetTempFileName")) {

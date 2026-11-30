@@ -1,26 +1,24 @@
-#include "windows_esent_state.hpp"
+#include "windows_esent_session.hpp"
+#include "windows_esent_open_info.hpp"
+#include "windows_esent_instance_info.hpp"
+#include "windows_locale_data.hpp"
 #include "x64arm/windows_paths.hpp"
+#include "x64arm/windows_version.hpp"
 #include <bit>
 
 namespace x64arm {
+namespace {
+constexpr WindowsServiceDescriptor ese_descriptor(std::string_view name,unsigned stack_bytes,std::uint32_t wide=0){
+    return {"esent.dll",name,stack_bytes/4-static_cast<unsigned>(std::popcount(wide)),wide};
+}
+}
 std::span<const WindowsServiceDescriptor> esent_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
-        {"esent.dll","JetCreateInstanceA",2},{"esent.dll","JetCreateInstanceW",2},
-        {"esent.dll","JetCreateInstance2A",4},{"esent.dll","JetCreateInstance2W",4},
-        {"esent.dll","JetInit",1},{"esent.dll","JetInit2",2},{"esent.dll","JetTerm",1},{"esent.dll","JetTerm2",2},
-        {"esent.dll","JetSetSystemParameterA",5},{"esent.dll","JetSetSystemParameterW",5},
-        {"esent.dll","JetGetSystemParameterA",6},{"esent.dll","JetGetSystemParameterW",6},
-        {"esent.dll","JetBeginSessionA",4},{"esent.dll","JetBeginSessionW",4},{"esent.dll","JetEndSession",2},{"esent.dll","JetDupSession",2},
-        {"esent.dll","JetAttachDatabaseA",3},{"esent.dll","JetAttachDatabaseW",3},
-        {"esent.dll","JetAttachDatabase2A",4},{"esent.dll","JetAttachDatabase2W",4},
-        {"esent.dll","JetDetachDatabaseA",2},{"esent.dll","JetDetachDatabaseW",2},
-        {"esent.dll","JetDetachDatabase2A",3},{"esent.dll","JetDetachDatabase2W",3},
-        {"esent.dll","JetOpenDatabaseA",5},{"esent.dll","JetOpenDatabaseW",5},{"esent.dll","JetCloseDatabase",3},
-        {"esent.dll","JetOpenTableA",7},{"esent.dll","JetOpenTableW",7},{"esent.dll","JetCloseTable",2},{"esent.dll","JetDupCursor",4},
-        {"esent.dll","JetGetTableColumnInfoA",6},{"esent.dll","JetGetTableColumnInfoW",6},
-        {"esent.dll","JetGetColumnInfoA",7},{"esent.dll","JetGetColumnInfoW",7},
-        {"esent.dll","JetMove",4},{"esent.dll","JetRetrieveColumn",8},{"esent.dll","JetRetrieveColumns",4},
-        {"esent.dll","JetGetBookmark",5},{"esent.dll","JetGotoBookmark",4}
+#define ESE_API(name, ...) ese_descriptor(#name, __VA_ARGS__),
+#define ESE_TEXT(name, bytes) {"esent.dll", #name "A", bytes / 4}, {"esent.dll", #name "W", bytes / 4},
+#include "esent_exports.inc"
+#undef ESE_TEXT
+#undef ESE_API
     };return table;
 }
 EsentState& WindowsServices::esent_bridge(){if(!esent_)esent_=std::make_shared<EsentState>();else if(esent_.use_count()>1)esent_=std::make_shared<EsentState>(*esent_);return *esent_;}
@@ -35,6 +33,37 @@ std::optional<std::uint32_t> WindowsServices::invoke_esent(GuestState& state,Gue
         auto& bridge=esent_bridge();
         const auto path=[&](unsigned i){auto value=text(i);require(!value.empty(),-1217);return full_windows_environment_path(std::move(value),runtime_.current_directory,runtime_.environment);};
         const auto output_handle=[&](unsigned i){ese_api::writable(memory,args(i),bits/8);};
+        if(name=="JetFreeBuffer"){
+            const auto buffer=args(0);
+            if(buffer){
+                require(bridge.info_buffers.contains(buffer));
+                require(free_heap(memory,buffer,state));
+                bridge.info_buffers.erase(buffer);
+            }
+            return done(0);
+        }
+        if(name.starts_with("JetGetInstanceInfo")){
+            const auto count_out=args(0),array_out=args(1);
+            ese_api::writable(memory,count_out,4);
+            ese_api::writable(memory,array_out,bits/8);
+            if(wide){
+                memory.store(GuestAddress{count_out},32,0);
+                memory.store(GuestAddress{array_out},bits,0);
+            }
+            ese_api::InstanceInfoImage image(bridge,wide,bits/8);
+            std::uint64_t buffer=0;
+            if(image.size() || !wide){
+                buffer=allocate_heap(memory,std::max<std::size_t>(image.size(),1));
+                require(buffer!=0,-1011);
+                try{
+                    image.write(memory,buffer);
+                    bridge.info_buffers.insert(buffer);
+                }catch(...){(void)free_heap(memory,buffer,state);throw;}
+            }
+            memory.store(GuestAddress{count_out},32,bridge.instances.size());
+            memory.store(GuestAddress{array_out},bits,buffer);
+            return done(0);
+        }
         if(name.starts_with("JetSetSystemParameter") || name.starts_with("JetGetSystemParameter")){
             const bool set=name.starts_with("JetSet");const auto id=d(2);std::uint64_t instance{};
             const auto nil=x86_?std::uint64_t{UINT32_MAX}:UINT64_MAX;
@@ -44,6 +73,54 @@ std::optional<std::uint32_t> WindowsServices::invoke_esent(GuestState& state,Gue
             if(instance==nil)instance=0;
             if(!instance && !bridge.multi_instance)instance=bridge.legacy_instance;
             auto* inst=instance?&bridge.instance(instance):nullptr;
+            if(id==72){
+                auto& index=(inst?inst->parameters:bridge.defaults).at(id);
+                if(!set){
+                    require(args(3)!=0);
+                    require(d(5)>=8,-1038);
+                    ese_api::writable(memory,args(3),8);
+                    memory.store(GuestAddress{args(3)},32,index.number);
+                    memory.store(GuestAddress{args(3)+4},32,index.mapping_flags);
+                }else if(!args(3)){
+                    index=EsentState::default_unicode_index();
+                }else{
+                    const auto id_in=static_cast<std::uint32_t>(memory.load(GuestAddress{args(3)},32));
+                    const auto locale=windows_resolved_locale_id(id_in);
+                    if(!inst)require(locale.has_value());
+                    auto flags=static_cast<std::uint32_t>(memory.load(GuestAddress{args(3)+4},32));
+                    // ESE 會在呼叫端的 JET_UNICODEINDEX 補上 LCMAP_SORTKEY。
+                    if(flags!=0x200)flags|=0x400;
+                    memory.store(GuestAddress{args(3)+4},32,flags);
+                    constexpr std::uint32_t sort_modifiers=0x0803183f;
+                    require((flags&~sort_modifiers)==0x400);
+                    index.mapping_flags=flags;
+                    require(locale.has_value());
+                    index.number=*locale;
+                }
+                return done(0);
+            }
+            if(id==16 || id==177 || id==38){
+                auto* session=args(1) && args(1)!=nil?&bridge.session(args(1)):nullptr;
+                if(id==38){
+                    require(session && !set);
+                    ese_api::writable(memory,args(3),bits/8);
+                    memory.store(GuestAddress{args(3)},bits,session->transaction_level);
+                }else{
+                    auto& value=(inst?inst->parameters:bridge.defaults).at(id).number;
+                    if(set){
+                        if(id==16){
+                            require(!(d(3)&~0x3bU));
+                            if(session)session->commit_default=d(3);
+                            else value=d(3);
+                        }else{require(args(3)<=1000);value=args(3);}
+                    }else{
+                        const std::uint8_t width=id==16?32:bits;
+                        ese_api::writable(memory,args(3),width/8);
+                        memory.store(GuestAddress{args(3)},width,id==16 && session?session->commit_default:value);
+                    }
+                }
+                return done(0);
+            }
             if(id==104){
                 if(set){require(args(3)>=1 && args(3)<=1024);require(bridge.instances.empty() || args(3)==bridge.maximum_instances,-1030);bridge.maximum_instances=static_cast<std::uint32_t>(args(3));}
                 else {ese_api::writable(memory,args(3),bits/8);memory.store(GuestAddress{args(3)},bits,bridge.maximum_instances);}return done(0);
@@ -56,14 +133,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_esent(GuestState& state,Gue
             if(id==70){
                 require(!set && args(3));const auto error=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(memory.load(GuestAddress{args(3)},bits)));
                 static const std::map<std::int32_t,std::u16string_view> names{
+                    {-602,u"JET_errUnicodeTranslationFail"},
                     {0,u"JET_errSuccess"},{1004,u"JET_wrnColumnNull"},{1006,u"JET_wrnBufferTruncated"},{1007,u"JET_wrnDatabaseAttached"},{1813,u"JET_wrnFileOpenReadOnly"},
                     {-550,u"JET_errDatabaseDirtyShutdown"},{-900,u"JET_errInvalidGrbit"},{-1001,u"JET_errFeatureNotAvailable"},{-1002,u"JET_errInvalidName"},{-1003,u"JET_errInvalidParameter"},
                     {-1008,u"JET_errDatabaseFileReadOnly"},{-1010,u"JET_errInvalidDatabaseId"},{-1011,u"JET_errOutOfMemory"},{-1013,u"JET_errOutOfCursors"},{-1018,u"JET_errReadVerifyFailure"},
                     {-1022,u"JET_errDiskIO"},{-1028,u"JET_errInvalidDatabase"},{-1029,u"JET_errNotInitialized"},{-1030,u"JET_errAlreadyInitialized"},{-1032,u"JET_errFileAccessDenied"},
-                    {-1038,u"JET_errBufferTooSmall"},{-1086,u"JET_errInstanceNameInUse"},{-1101,u"JET_errOutOfSessions"},{-1104,u"JET_errInvalidSesid"},{-1115,u"JET_errInvalidInstance"},
+                    {-1038,u"JET_errBufferTooSmall"},{-1047,u"JET_errInvalidBufferSize"},{-1086,u"JET_errInstanceNameInUse"},{-1093,u"JET_errInvalidSesparamId"},{-1101,u"JET_errOutOfSessions"},{-1104,u"JET_errInvalidSesid"},{-1115,u"JET_errInvalidInstance"},
                     {-1202,u"JET_errDatabaseInUse"},{-1203,u"JET_errDatabaseNotFound"},{-1206,u"JET_errDatabaseCorrupted"},{-1207,u"JET_errDatabaseLocked"},{-1213,u"JET_errPageSizeMismatch"},
                     {-1217,u"JET_errDatabaseInvalidPath"},{-1302,u"JET_errTableLocked"},{-1305,u"JET_errObjectNotFound"},{-1310,u"JET_errInvalidTableId"},{-1311,u"JET_errTooManyOpenTables"},
-                    {-1507,u"JET_errColumnNotFound"},{-1601,u"JET_errRecordNotFound"},{-1603,u"JET_errNoCurrentRecord"},{-1811,u"JET_errFileNotFound"},{-1910,u"JET_errSessionSharingViolation"},{-1916,u"JET_errOneDatabasePerSession"}};
+                    {-1507,u"JET_errColumnNotFound"},{-1601,u"JET_errRecordNotFound"},{-1603,u"JET_errNoCurrentRecord"},{-1811,u"JET_errFileNotFound"},{-1910,u"JET_errSessionSharingViolation"},{-1912,u"JET_errSessionContextAlreadySet"},{-1913,u"JET_errSessionContextNotSetByThisThread"},{-1914,u"JET_errSessionInUse"},{-1916,u"JET_errOneDatabasePerSession"}};
                 const auto found=names.find(error);require(found!=names.end());return done(ese_api::text_output(memory,found->second,wide,args(4),d(5)));
             }
             auto& params=inst?inst->parameters:bridge.defaults;const auto found=params.find(id);require(found!=params.end());auto& parameter=found->second;
@@ -107,7 +185,74 @@ std::optional<std::uint32_t> WindowsServices::invoke_esent(GuestState& state,Gue
             else {if(!instance && !bridge.multi_instance)instance=bridge.legacy_instance;}
             const auto id=bridge.add_session(instance);memory.store(GuestAddress{args(1)},bits,id);return done(0);
         }
-        if(name=="JetEndSession"){require(!(d(1)&~1U),-900);(void)bridge.session(args(0));bridge.end_session(args(0));return done(0);}
+        if(name=="JetSetSessionContext"){
+            bridge.session(args(0)).set_context(args(1),x86_?UINT32_MAX:UINT64_MAX,thread_identifier(threads_.current));
+            return done(0);
+        }
+        if(name=="JetResetSessionContext"){
+            bridge.session(args(0)).reset_context(thread_identifier(threads_.current));
+            return done(0);
+        }
+        if(name=="JetGetSessionInfo"){
+            bridge.session(args(0)).write_info(memory,args(1),d(2),d(3),bits);
+            return done(0);
+        }
+        if(name=="JetGetVersion"){
+            (void)bridge.session(args(0));
+            ese_api::writable(memory,args(1),4);
+            constexpr auto version=((windows_version_major&15U)<<28) | ((windows_version_minor&15U)<<24) |
+                                   ((windows_version_build&65535U)<<8) | (X64ARM_NT_SERVICE_PACK&255U);
+            memory.store(GuestAddress{args(1)},32,version);
+            return done(0);
+        }
+        if(name=="JetSetSessionParameter"){
+            return done(ese_api::set_session_parameter(bridge.session(args(0)),memory,
+                        static_cast<ese_api::SessionParam>(d(1)),args(2),d(3)));
+        }
+        if(name=="JetGetSessionParameter"){
+            const auto& s=bridge.inspect_session(args(0));
+            const auto priority=bridge.instance(s.instance).parameters.at(177).number;
+            ese_api::get_session_parameter(s,memory,static_cast<ese_api::SessionParam>(d(1)),
+                                           args(2),d(3),args(4),static_cast<std::uint32_t>(priority));
+            return done(0);
+        }
+        if(name=="JetEndSession"){require(!(d(1)&~1U),-900);bridge.end_session(args(0));return done(0);}
+        if(name.starts_with("JetGetDatabaseFileInfo")){
+            EsentState::Operation op;
+            op.path=path(0);
+            op.key=ese_api::folded(op.path);
+            op.query=EsentState::FileQuery{args(1),0,d(2),d(3)};
+            op.saved_error=saved;
+            const auto token=bridge.next_operation++;
+            bridge.operations.emplace(token,std::move(op));
+            return resume_esent(state,memory,token,0);
+        }
+        if(name=="JetGetMaxDatabaseSize"){
+            const auto& document=bridge.document(args(0),d(1));
+            ese_api::writable(memory,args(2),4);
+            memory.store(GuestAddress{args(2)},32,document.maximum_pages);
+            return done(0);
+        }
+        if(name.starts_with("JetGetDatabaseInfo")){
+            const auto dbid=d(1);
+            const auto& doc=bridge.document(args(0),dbid);
+            const auto level=ese_api::open_db_info_level(d(4));
+            std::optional<FileMetadata> file;
+            if(level==ese_api::OpenDbInfo::FileSize || level==ese_api::OpenDbInfo::FileSizeOnDisk){
+                const auto info=file_handle_information(doc.file);
+                require(!info.error,-1022);
+                file=info.metadata;
+            }
+            const auto index_lcid=static_cast<std::uint32_t>(bridge.instance(doc.instance).parameters.at(72).number);
+            ese_api::write_open_info(memory,doc,bridge.session(args(0)).databases.at(dbid).flags,index_lcid,
+                                     wide,args(2),d(3),d(4),file?&*file:nullptr);
+            return done(0);
+        }
+        if(name=="JetSetMaxDatabaseSize"){
+            const auto& session=bridge.session(args(0));
+            bridge.attached_document(session,d(1)).maximum_pages=d(2);
+            return done(0);
+        }
         if(name.starts_with("JetAttachDatabase")){
             auto& session=bridge.session(args(0));const bool extended=name.starts_with("JetAttachDatabase2");const auto flags=d(extended?3U:2U);require(!(flags&~1U),-900);
             auto value=path(1);const auto key=ese_api::folded(value);

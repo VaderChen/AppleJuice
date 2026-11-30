@@ -1,4 +1,6 @@
 #include "icu_formatted_layout.hpp"
+#include "icu_transliteration_layout.hpp"
+#include <unicode/utrans.h>
 #include "icu_modern_number_layout.hpp"
 
 namespace {
@@ -76,4 +78,13 @@ extern "C" UNumberRangeIdentityResult unumrf_resultGetIdentityResult(
         const UFormattedNumberRange* result,UErrorCode* error){
     const auto* view=checked<const x64arm::icu_modern_number::RangeView>(result,error);
     return view?view->identity:UNUM_IDENTITY_RESULT_COUNT;
+}
+
+
+// 轉寫器的 UTF-16 識別碼與物件一起配置，兩種 Windows ABI 使用相同的位移。
+extern "C" const UChar* utrans_getUnicodeID(const UTransliterator* handle,int32_t* length){
+    const auto* view=reinterpret_cast<const x64arm::icu_transliteration::Identity*>(handle);
+    if(!view || view->magic!=view->signature)return nullptr;
+    if(length)*length=view->length;
+    return reinterpret_cast<const UChar*>(view+1);
 }

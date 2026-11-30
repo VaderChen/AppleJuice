@@ -54,8 +54,22 @@ if(symbol=="GdipImageGetFrameDimensionsCount"){image_of(arg(0));if(!arg(1))retur
 if(symbol=="GdipImageGetFrameDimensionsList"){
     const auto& b=image_of(arg(0));if(!arg(1) || u32(2)!=1)return finish(invalid_parameter);const auto [d1,d2,d3,d4]=frame_dimension(b);store_guid(arg(1),d1,d2,d3,d4);return finish(ok);}
 if(symbol=="GdipImageGetFrameCount"){
-    const auto& b=image_of(arg(0));if(!arg(1) || !arg(2) || !same_dimension(b,arg(1)))return finish(invalid_parameter);memory.store(GuestAddress{arg(2)},32,1);return finish(ok);}
-if(symbol=="GdipImageSelectActiveFrame"){const auto& b=image_of(arg(0));if(!arg(1) || !same_dimension(b,arg(1)) || u32(2)!=0)return finish(invalid_parameter);return finish(ok);}
+    const auto& b=image_of(arg(0));if(!arg(1) || !arg(2) || !same_dimension(b,arg(1)))return finish(invalid_parameter);memory.store(GuestAddress{arg(2)},32,b.frame_count);return finish(ok);}
+if(symbol=="GdipImageSelectActiveFrame"){
+    auto& b=image_of(arg(0));const auto index=u32(2);
+    if(!arg(1) || !same_dimension(b,arg(1)) || index>=b.frame_count)return finish(invalid_parameter);
+    if(index==b.active_frame)return finish(ok);
+    if(b.lock || attached(arg(0)))return finish(object_busy);
+    auto frame=texture_image::decode_frame(*b.frames,index,nullptr);
+    auto& pixels=frame.pixels.front();bool alpha=false;
+    for(std::size_t i=0;i<pixels.size();i+=4){std::swap(pixels[i],pixels[i+2]);alpha|=pixels[i+3]!=255;}
+    const auto scan=allocate_heap(memory,pixels.size());if(!scan)return finish(out_of_memory);
+    try{memory.write(GuestAddress{scan},pixels);}catch(...){release_handle(scan);throw;}
+    if(b.owned)release_handle(b.scan0);
+    b.scan0=scan;b.owned=true;b.width=frame.desc.width;b.height=frame.desc.height;b.stride=b.width*4;
+    b.format=argb32;b.image_flags=0x2010U|(alpha?2U:0U);b.active_frame=index;
+    return finish(ok);
+}
 // ---- 調色盤 ----
 if(symbol=="GdipSetImagePalette"){
     auto& b=image_of(arg(0));if(!arg(1))return finish(invalid_parameter);

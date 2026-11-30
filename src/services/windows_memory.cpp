@@ -101,9 +101,14 @@ VirtualMemoryInformation WindowsServices::virtual_memory_information(const Guest
 }
 std::uint64_t WindowsServices::find_free_virtual_range(const GuestMemory& memory,std::uint64_t size,
         std::uint64_t alignment,std::uint64_t lowest,std::uint64_t limit,std::uint64_t preferred,bool descending) const {
-    if(!size || !alignment || (alignment&(alignment-1)) || lowest>=limit || size>limit-lowest)return 0;
-    const auto mask=alignment-1;
-    const auto align_up=[&](std::uint64_t value){return value>UINT64_MAX-mask?UINT64_MAX:(value+mask)&~mask;};
+    if(!size || !alignment || lowest>=limit || size>limit-lowest)return 0;
+    const auto align_down=[alignment](std::uint64_t value){return value-value%alignment;};
+    const auto align_up=[alignment](std::uint64_t value){
+        const auto remainder=value%alignment;
+        if(!remainder)return value;
+        const auto extra=alignment-remainder;
+        return value>UINT64_MAX-extra?UINT64_MAX:value+extra;
+    };
     const auto search=[&](std::uint64_t begin)->std::uint64_t {
         while(begin>=lowest && begin<limit && size<=limit-begin){
             bool conflict=false;auto low=begin,high=begin;
@@ -115,13 +120,15 @@ std::uint64_t WindowsServices::find_free_virtual_range(const GuestMemory& memory
             for(;region!=runtime_.virtual_regions.end() && region->first<begin+size;++region)include(region->first,region->second.size);
             if(const auto mapped=memory.query(GuestAddress{begin}))include(mapped->base.value,mapped->size);
             if(const auto mapped=memory.next_mapping(GuestAddress{begin}))include(mapped->base.value,mapped->size);
+            const auto [mdl_start,mdl_end]=mdl_mapping_conflict(begin,size);
+            if(mdl_end)include(mdl_start,mdl_end-mdl_start);
             if(!conflict)return begin;
-            if(descending){if(low<size || low-size<lowest)return 0;begin=(low-size)&~mask;}
+            if(descending){if(low<size || low-size<lowest)return 0;begin=align_down(low-size);}
             else begin=align_up(high);
         }
         return 0;
     };
-    if(descending)return search((limit-size)&~mask);
+    if(descending)return search(align_down(limit-size));
     const auto start=align_up(std::max(lowest,preferred));
     if(const auto found=search(start))return found;
     // cursor 只是搜尋提示；走到位址上限後，已釋放的低位址空洞仍可使用。
@@ -192,6 +199,8 @@ std::uint32_t WindowsServices::local_memory_operation(GuestMemory& memory,std::u
 #endif
     }
     const auto arg=[&](unsigned index){return values.at(index);};std::uint64_t result=0;std::uint32_t error=0;
+    // 核心的保留映射由 MDL 管理，不允許 VirtualAlloc、VirtualFree 或 VirtualProtect 改變其壽命。
+    if(operation>=2 && operation<=4 && arg(0) && overlaps_kernel_mapping(arg(0),arg(1)))return 487;
     const auto fail=[&](std::uint32_t code){
         error=code;result=0;
         if(operation==2 && std::getenv("X64ARM_TRACE_VIRTUAL_FAILURES")){

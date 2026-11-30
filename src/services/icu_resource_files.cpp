@@ -332,7 +332,54 @@ bool item_name(std::string_view name){
     }) && name!="." && name!="..";
 }
 
-Files unpack(Input bytes,std::string_view tree,UErrorCode& status){
+// SPRP 使用舊版的 16 位元 UTrie。宿主 ICU 借用表內的偏移，先驗證客體提供的整份資料。
+bool valid_stringprep(Input bytes){
+    const auto start=header(bytes,"SPRP");
+    if(!start || bytes[16]!=3 || bytes[18]!=5 || bytes[19]!=2 || bytes.size()-start<64)return false;
+    const auto body=bytes.subspan(start);
+    const auto trie_size=word(body,0,4),map_size=word(body,4,4);
+    if(trie_size<16 || trie_size>INT32_MAX || trie_size%2 || map_size%2 ||
+       !fits(body,64,trie_size) || !fits(body,64+trie_size,map_size))return false;
+    const auto trie=body.subspan(64,trie_size),maps=body.subspan(64+trie_size,map_size);
+    const auto index_count=word(trie,8,4),data_count=word(trie,12,4);
+    if(word(trie,0,4)!=0x54726965 || (word(trie,4,4)&~0x200U)!=0x25 ||
+       index_count<2080 || !data_count || 16+2ULL*(std::uint64_t(index_count)+data_count)>trie.size())return false;
+    const auto unit=[&](std::size_t i){return word(trie,16+2*i,2);};
+    const auto map_units=map_size/2;
+    const auto one=word(body,12,4),two=word(body,16,4),three=word(body,20,4),four=word(body,24,4);
+    if(std::max({one,two,three,four})>INT32_MAX)return false;
+    const auto valid_mapping=[&](unsigned value){
+        if(value>=0xfff0 || !(value&2) || (value>>2)==0x3fbf)return true;
+        auto index=value>>2;
+        if(index>=map_units)return false;
+        unsigned length;
+        if(index>=one && index<two)length=1;
+        else if(index>=two && index<three)length=2;
+        else if(index>=three && index<four)length=3;
+        else{length=word(maps,2*index,2);++index;}
+        return length<=map_units-index;
+    };
+    if(!valid_mapping(unit(index_count)))return false;
+    std::array<bool,65536> checked{};
+    for(unsigned i=0;i<index_count;++i){
+        const auto block=unit(i),first=4*block;
+        if(first<index_count || first+32>index_count+data_count)return false;
+        // 前導代理字元的原始區塊存放補充平面的索引，其獨立碼點值另存於 BMP 後方。
+        const bool folding=i>=0xd800/32 && i<0xdc00/32;
+        if(!folding && checked[block])continue;
+        for(unsigned j=0;j<32;++j){
+            const auto value=unit(first+j);
+            if(folding){
+                if(value && (value<2080 || value+32>index_count))return false;
+            }else if(!valid_mapping(value))return false;
+        }
+        if(!folding)checked[block]=true;
+    }
+    return true;
+}
+
+Files unpack(Input bytes,std::string_view tree,UErrorCode& status,ItemType type,std::string_view selected){
+    const std::string_view suffix=type==ItemType::Resource?".res":".spp";
     const auto invalid=[&](){status=U_INVALID_FORMAT_ERROR;return Files{};};
     const auto start=header(bytes,"CmnD");
     if(!start || bytes[16]!=1 || bytes.size()-start<4)return invalid();
@@ -356,7 +403,7 @@ Files unpack(Input bytes,std::string_view tree,UErrorCode& status){
         auto next=i+1==entries.size()?data.size():std::size_t(entries[i+1].data);
         const auto begin=entries[i].data;
         if(name.empty() || next<=begin)return invalid();
-        if(!name.ends_with(".res"))continue;
+        if(!name.ends_with(suffix) || (!selected.empty() && name!=selected))continue;
         const auto slash=name.find('/');
         if(slash==name.npos || !item_name(name.substr(0,slash)))return invalid();
         name.remove_prefix(slash+1);
@@ -365,7 +412,7 @@ Files unpack(Input bytes,std::string_view tree,UErrorCode& status){
             if(separator==name.npos || name.substr(0,separator)!=tree)continue;
             name.remove_prefix(separator+1);
         }else if(name.find('/')!=name.npos)continue;
-        name.remove_suffix(4);
+        name.remove_suffix(suffix.size());
         if(!item_name(name) || !files.emplace(std::string(name),Bytes(data.begin()+begin,data.begin()+std::ptrdiff_t(next))).second)
             return invalid();
     }
@@ -419,7 +466,7 @@ Package::~Package(){
     std::filesystem::remove_all(directory,ignored);
 }
 
-std::shared_ptr<const Package> stage(const Files& files,std::string direct_locale,UErrorCode& status){
+std::shared_ptr<const Package> stage(const Files& files,std::string direct_locale,UErrorCode& status,ItemType type){
 #if !defined(_WIN32)
     std::error_code error;
     auto pattern=(std::filesystem::temp_directory_path(error)/"x64arm-icu-XXXXXX").string();
@@ -432,17 +479,18 @@ std::shared_ptr<const Package> stage(const Files& files,std::string direct_local
     package->direct_locale=std::move(direct_locale);
     for(const auto& [name,contents]:files){
         if(!item_name(name)){status=U_INVALID_FORMAT_ERROR;return {};}
-        std::ofstream output(package->directory/(name+".res"),std::ios::binary);
+        const auto file=package->directory/(name+(type==ItemType::Resource?".res":".spp"));
+        std::ofstream output(file,std::ios::binary);
         output.write(reinterpret_cast<const char*>(contents.data()),static_cast<std::streamsize>(contents.size()));
         output.close();
         if(!output){status=U_FILE_ACCESS_ERROR;return {};}
-        std::filesystem::permissions(package->directory/(name+".res"),std::filesystem::perms::owner_read,
+        std::filesystem::permissions(file,std::filesystem::perms::owner_read,
                                      std::filesystem::perm_options::replace,error);
         if(error){status=U_FILE_ACCESS_ERROR;return {};}
     }
     return package;
 #else
-    (void)files;(void)direct_locale;
+    (void)files;(void)direct_locale;(void)type;
     status=U_UNSUPPORTED_ERROR;
     return {};
 #endif

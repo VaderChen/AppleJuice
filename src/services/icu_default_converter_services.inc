@@ -1,0 +1,7 @@
+ICU_DEFAULT_FAST(ucnv_getDefaultName,0)
+ICU_DEFAULT_FAST(u_austrcpy,2)
+ICU_DEFAULT_FAST(u_austrncpy,3)
+ICU_DEFAULT_FAST(u_uastrcpy,2)
+ICU_DEFAULT_FAST(u_uastrncpy,3)
+ICU_DEFAULT_API(ucnv_setDefaultName,1)
+ICU_DEFAULT_API(ucnv_convert,7)

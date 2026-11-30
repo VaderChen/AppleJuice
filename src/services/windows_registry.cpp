@@ -33,6 +33,7 @@
 #include <sys/file.h>
 #include <unistd.h>
 
+#include "component_category_defaults.hpp"
 namespace x64arm {
 #include "windows_registry_io.inc"
 void WindowsServices::set_registry_file(std::filesystem::path path) {
@@ -42,10 +43,14 @@ void WindowsServices::set_registry_file(std::filesystem::path path) {
     // 初始化與其他程序的讀寫共用 RegistryTransaction 的鎖及原子提交。
     RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_);
     if(transaction.error) return; // API 呼叫仍以同一後端回報實際 I/O 錯誤。
-    if(network_registry_present(runtime_.registry)) return;
+    const bool install_categories=!category_manager_provisioned(runtime_.registry);
+    const bool install_network=!network_registry_present(runtime_.registry);
+    if(!install_categories && !install_network) return;
     const auto before=runtime_.registry;
     try {
-        if(initialize_network_registry(runtime_.registry,*runtime_.network.configuration))
+        if(install_categories)provision_category_manager(runtime_.registry);
+        const bool network_changed=install_network && initialize_network_registry(runtime_.registry,*runtime_.network.configuration);
+        if(install_categories || network_changed)
             if(transaction.commit()) runtime_.registry=before;
     } catch(...) {runtime_.registry=before;throw;}
 }
@@ -321,7 +326,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,
     }
     // 僅登錄 API 家族保留原生堆疊讓出 I/O；其他 consumer 在共同入口等待 store 門閂。
     RegistryIoScope io([&](const auto& work){await_registry_io(state,memory,work);});
-    if(service.symbol=="GetCurrentHwProfileA" || service.symbol=="GetCurrentHwProfileW"){
+    if(service.symbol=="GetCurrentHwProfileA" || service.symbol=="GetCurrentHwProfileW" ||
+       service.symbol.starts_with("CM_Get_Hardware_Profile_Info") || service.symbol.starts_with("SetupDiGetHwProfile")){
 #include "windows_hardware_profile.inc"
     }
     if(service.symbol=="NtApphelpCacheControl" || service.symbol=="ZwApphelpCacheControl"){

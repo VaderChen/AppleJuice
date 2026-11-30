@@ -25,9 +25,13 @@ inline const Provider* provider(std::string_view module) {
 constexpr std::string_view new_handler_integer(bool x86){
     return x86?"?_set_new_handler@@YAP6AHI@ZH@Z":"?_set_new_handler@@YAP6AH_K@ZH@Z";
 }
+inline constexpr Provider vc7_allocators[]{
+    {"msvcr70.dll","vc7_",7},{"msvcr71.dll","vc71_",8}
+};
 inline const Provider* allocation_provider(std::string_view module){
     static constexpr Provider debug{"msvcrtd.dll","debug_",6};
     if(module==debug.module)return &debug;
+    for(const auto& p:vc7_allocators)if(module==p.module)return &p;
     const auto* owner=provider(module);
     return owner && owner->index!=0?owner:nullptr;
 }

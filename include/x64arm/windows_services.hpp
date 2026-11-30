@@ -207,6 +207,7 @@ struct ConcrtContext {
 };
 struct DxDiagState;
 struct CrtLocaleContexts;
+struct ClrKeySettings;
 class WindowsServices final : public HostServices {
     friend struct WindowsNetworkTestAccess;
     friend struct WindowsHeapTestAccess;
@@ -448,6 +449,22 @@ public:
     ResidentThreadIndex& resident_thread_index(std::unique_lock<std::mutex>&) const;
     std::vector<std::pair<std::uint64_t,GuestThread*>> live_threads();
     int mapping_session_descriptor();
+    std::optional<std::uint32_t> invoke_ip_neighbor(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::uint32_t route_table_rows(const NetworkConfiguration&,std::uint16_t,std::vector<std::array<std::uint8_t,104>>&);
+    std::uint32_t mib_snapshot(const NetworkConfiguration&,std::uint32_t,std::uint16_t,std::map<std::vector<std::uint8_t>,std::vector<std::uint8_t>>&);
+    std::optional<std::vector<std::uint8_t>> ipv4_route_snapshot();
+    std::optional<std::uint32_t> invoke_ip_path(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    void remember_ip_path(const NetworkConfiguration&,const NetworkRoute&,std::span<const std::uint8_t>,int,bool,const std::array<std::uint64_t,2>&);
+    void observe_socket_path(int,std::span<const std::uint8_t>,bool);
+    NetworkRoute select_ip_route(NetworkConfiguration&,std::uint64_t,std::uint32_t,std::span<const std::uint8_t>,std::span<const std::uint8_t>,std::array<std::uint64_t,2>&);
+    NetworkRoute best_ip_route(NetworkConfiguration&,std::uint64_t,std::uint32_t,std::span<const std::uint8_t>,std::span<const std::uint8_t>);
+    std::uint32_t change_ip_route(const NetworkConfiguration&,std::array<std::uint8_t,104>,bool,bool,bool);
+    std::optional<std::uint32_t> invoke_multicast(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> invoke_anycast(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> invoke_unicast(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::vector<std::uint8_t>> ipv4_unicast_snapshot();
+    int open_network_state_directory(const char* resource);
+    unsigned default_ip_socket_hops(int family,int& hops);
     void set_mapping_session(const std::string&,int inherited_descriptor=-1);
     void configure_handle_transfer();
     void configure_process_identity();
@@ -547,6 +564,7 @@ private:
     std::shared_ptr<struct IcuResourceBundleState> icu_resources_;
     std::optional<std::uint32_t> invoke_icu_resources(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::shared_ptr<struct IcuConverterSelectorState> icu_converter_selectors_;
+    std::optional<std::uint32_t> invoke_icu_converter_object(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_icu_converter_selector(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::shared_ptr<struct IcuSpoofState> icu_spoof_;
     std::optional<std::uint32_t> invoke_icu_spoof(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -555,6 +573,7 @@ private:
     std::optional<std::uint32_t> invoke_icu_regex(GuestState&,GuestMemory&,const WindowsServiceDescriptor&,
                                                   std::shared_ptr<const icu_text::Projection>);
     std::shared_ptr<struct IcuMessageState> icu_messages_;
+    std::optional<std::uint32_t> invoke_icu_transliteration(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_icu_message(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::shared_ptr<NativeAngle> native_angle_;
     std::optional<std::uint32_t> invoke_angle(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -661,7 +680,8 @@ private:
     std::uint64_t selected_keyboard_layout(std::uint64_t thread) const;
     std::vector<std::uint64_t> keyboard_layouts() const;
     std::uint32_t touch_injection_feedback_{};
-    void deliver_pointer_sample(const input::PointerSample&);
+    void notify_pointer_devices(std::uint32_t message,std::uint64_t device,std::uint32_t change);
+    void deliver_pointer_frame(std::span<const input::PointerSample>,std::uint64_t ticks);
     bool promote_pointer_message(std::uint64_t window,std::uint64_t wparam,std::uint32_t message);
     struct ComSpyOperation {
         enum class Phase {Register,Before,Call,After} phase{};
@@ -1288,6 +1308,7 @@ private:
     bool d3d12_record(GuestMemory&,std::uint64_t list,D3D12Replay replay);
     std::uint64_t d3d12_device_of(std::uint64_t object) const;
     bool d3d12_resource_width(std::uint64_t resource,std::uint64_t& width) const;
+    bool d3d12_swap_windowed(std::uint64_t swap) const;
     std::optional<std::uint32_t> invoke_webview2(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_webbrowser(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     bool begin_webbrowser_com(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -1592,6 +1613,7 @@ private:
     std::shared_ptr<MediaFoundationState> media_foundation_;
     std::optional<std::uint32_t> invoke_media_foundation(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     void poll_media_foundation(GuestMemory&);
+    void refresh_work_deadlines();
     bool media_foundation_waiting() const;
     bool media_foundation_ready(std::uint64_t,std::uint64_t=0) const;
     std::optional<std::uint32_t> resume_media_foundation_query(GuestState&,GuestMemory&,std::uint64_t,std::uint32_t);
@@ -2001,6 +2023,8 @@ private:
     std::uint64_t next_registry_notification_{1},registry_poll_time_{};
     void poll_registry_notifications(bool reload=true,std::u16string_view mutation={},std::uint32_t filter=0,GuestMemory* memory=nullptr);
     struct RegisteredWait {
+        std::uint32_t mf_queue{}; // 預設佇列已正規化為 1，0 代表其他來源的工作。
+        std::uint64_t mf_submitted{};
         std::uint64_t target{},callback{},parameter{},worker{},deadline{},completion_event{},timer_owner{},pool_instance{},power_owner{},etw_operation{},device_owner{},perflib_operation{},bluetooth_delivery{},pdh_query{},mib_owner{};
         // 共用 100 ns 間隔，避免 PDH 的 DWORD 秒數在轉成 DWORD 毫秒時溢位。
         std::uint64_t interval_ticks{UINT64_MAX};
@@ -2036,6 +2060,7 @@ private:
     std::shared_ptr<ThreadpoolState> threadpool_;
     bool threadpool_worker_reserved(std::uint64_t) const;
     std::uint64_t acquire_threadpool_worker(const GuestState&,GuestMemory&,std::uint64_t);
+    bool prepare_long_callback_worker(const GuestState&,GuestMemory&,std::uint64_t owner);
     void collect_threadpools();
     void poll_threadpool(GuestMemory&);
     std::uint64_t threadpool_next_deadline() const;
@@ -2047,6 +2072,7 @@ private:
     // 在執行緒池 worker 上執行一次性完成常式（例如 GetAddrInfoExW 的 lpCompletionRoutine）；失敗回 Win32 錯誤碼。
     std::uint32_t queue_pool_callback(const GuestState&,GuestMemory&,GuestCallback);
     void poll_timer_queues(GuestMemory&);
+    std::uint64_t create_queue_timer(const QueueTimer& timer);
     void collect_timer_queues();
     std::optional<std::uint32_t> invoke_timer_queue(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::uint64_t thread_stack_reservation(std::uint64_t parameter, bool reservation) const noexcept;
@@ -2216,6 +2242,7 @@ private:
     // only 非零時只抽取該 socket 的監看（WSAEnumNetworkEvents）；為零時全量抽取，距上次未滿 X64ARM_NETWORK_PUMP_US 則略過。
     void pump_gui_network(std::uint64_t only=0);
     void enqueue_gui_message(GuiMessage);
+    void post_gui_quit(std::uint64_t thread,std::uint32_t code);
     void remember_gui_message(GuestMemory&,const GuiMessage&);
     // 游標：控制代碼解析（自訂、被 SetSystemCursor 取代或原生系統游標）、依目前游標重設原生游標、回收動畫幀控制代碼。
     const GuiIcon* resolve_gui_cursor(std::uint64_t handle,GuiIcon& system) const;
@@ -2243,7 +2270,7 @@ private:
     void observe_gui_key(GuiMessage&,bool);
     void consume_gui_input(const GuiMessage&);
     bool match_gui_hotkey(const GuiMessage&);
-    bool translate_gui_key(const GuiMessage&);
+    bool translate_gui_key(const GuiMessage&,std::uint32_t flags);
     std::optional<std::uint64_t> gui_edit_input(GuestMemory&,const GuiMessage&,bool);
     void refresh_clipboard(bool local = false);
     void notify_clipboard(const GuiClipboardNoticeResult* published=nullptr);
@@ -2320,6 +2347,8 @@ private:
     struct KernelDriverState;
     std::shared_ptr<KernelDriverState> kernel_;bool kernel_image_load_{};
     KernelDriverState& kernel_state();
+    std::pair<std::uint64_t,std::uint64_t> mdl_mapping_conflict(std::uint64_t address,std::uint64_t size) const;
+    bool overlaps_kernel_mapping(std::uint64_t address,std::uint64_t size) const;
     std::optional<std::uint32_t> invoke_kernel_api(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> start_kernel_driver(GuestState&,GuestMemory&,const std::u16string& service,const std::u16string& image_path);
     std::optional<std::uint32_t> stop_kernel_driver(GuestState&,GuestMemory&,const std::u16string& service,std::uint64_t status_output);
@@ -2330,7 +2359,7 @@ private:
     std::optional<std::uint32_t> close_kernel_device(GuestState&,GuestMemory&,std::uint64_t handle);
     std::optional<std::uint32_t> resume_kernel_request(GuestState&,GuestMemory&,std::uint64_t id,std::uint64_t value);
     bool emulate_kernel_instruction(GuestState&,GuestMemory&);
-    std::uint64_t kernel_irp(GuestMemory&,std::uint8_t major,std::uint64_t device,std::uint64_t file_object);
+    std::uint64_t kernel_irp(GuestMemory&,std::uint8_t major,std::uint64_t device,std::uint64_t file_object,std::uint64_t pfn_bytes=0);
     std::uint64_t kernel_dispatch(GuestMemory&,std::uint64_t device,std::uint8_t major);
     std::vector<std::uint8_t> physical_memory_snapshot(std::uint64_t physical,std::size_t size,GuestMemory&);
     std::pair<std::uint64_t,std::uint32_t> load_kernel_image(GuestMemory&,const std::u16string& path);
@@ -3042,6 +3071,10 @@ private:
     // WinVerifyTrust 與 SIP 共用的主體檔案內容（handle 或檔名）；SIP（CryptSIP*）的實作在 windows_sip.inc。
     std::vector<std::uint8_t> trust_file_contents(GuestMemory&,std::uint64_t handle,std::uint64_t path);
     std::optional<std::uint32_t> invoke_sip(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    ClrKeySettings clr_key_settings();
+    std::uint32_t clr_sign_call(GuestState&,GuestMemory&,const WindowsCall&,std::string_view);
+    std::uint32_t clr_key_pair_call(GuestState&,GuestMemory&,const WindowsCall&,std::string_view);
+    std::uint32_t clr_hash_call(GuestState&,GuestMemory&,const WindowsCall&,std::string_view);
     std::uint32_t image_certificate_call(GuestMemory&,const WindowsCall&,std::string_view);
     std::uint32_t cng_configuration_call(GuestState&,GuestMemory&,const WindowsCall&,const WindowsServiceDescriptor&);
     bool cng_function_enabled(std::u16string_view);
@@ -3087,6 +3120,8 @@ private:
     std::uint32_t udp_table_call(GuestMemory&,const WindowsCall&,std::string_view);
     // GetOwnerModuleFromTcpEntry／Tcp6Entry／UdpEntry／Udp6Entry／PidAndInfo：依列中的 dwOwningPid 回報程序映像名稱與路徑。
     std::uint32_t owner_module_call(GuestMemory&,const WindowsCall&,std::string_view);
+    std::uint32_t publish_mib_table(GuestState& state,GuestMemory& memory,std::uint64_t output,
+                                    std::size_t count,std::span<const std::uint8_t> rows,unsigned row_offset=8);
     std::optional<std::uint32_t> invoke_network_config(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service);
     std::optional<std::uint32_t> invoke_tls(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service);
     std::optional<std::uint32_t> invoke_digest(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);

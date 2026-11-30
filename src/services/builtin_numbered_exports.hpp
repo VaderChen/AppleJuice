@@ -658,6 +658,13 @@ inline std::span<const std::string_view> builtin_numbered_exports(std::string_vi
         {}, "OleUIAddVerbMenuA", {}, {}, {}, {}, {}, {}, "OleUIBusyA", {}, {}, {}, {}, {},
         "OleUIAddVerbMenuW", "OleUIBusyW"
     };
+    static constexpr std::string_view retained_math[]{
+        {},
+#define RM_MATH_EXPORT(name,n) #name,
+#include "d3drm_math_exports.inc"
+#undef RM_MATH_EXPORT
+    };
+    if(module=="d3drm.dll")return retained_math;
     if(module=="oledlg.dll")return ole_dialog;
     if(module=="wldap32.dll")return wldap32_ordinals;
     if(module=="wsock32.dll")return wsock32_exports::ordinals;

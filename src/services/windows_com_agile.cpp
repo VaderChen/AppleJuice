@@ -54,7 +54,7 @@ void WindowsServices::initialize_guest_com_agile(GuestMemory& memory){
         }
         if(table>=mapping.rva && table-mapping.rva<mapping.bytes.size()){
             const auto at=table-mapping.rva;
-            static constexpr struct { const char *family, *symbol; } targets[]{
+            static constexpr struct { const char *family, *symbol; bool prefer_resident = false; } targets[]{
                 {"ole32.dll","CLSIDFromString"}, {"internal-shell-guid","GUIDFromStringA"},
                 {"internal-shell-guid","GUIDFromStringW"}, {"internal-mapi-property","FEqualNames"},
                 {"internal-mapi-buffer","MAPIFreeBuffer"}, {"internal-mapi-property","LPropCompareProp"},
@@ -68,13 +68,25 @@ void WindowsServices::initialize_guest_com_agile(GuestMemory& memory){
                 {"user32.dll","CharToOemBuffA"}, {"user32.dll","CharToOemBuffW"},
                 {"user32.dll","OemToCharBuffA"}, {"user32.dll","OemToCharBuffW"},
                 {"kernel32.dll","GetACP"},
-                {"internal-atl-metric","AtlHiMetricToPixel"},{"internal-atl-metric","AtlPixelToHiMetric"}
+                {"internal-atl-metric","AtlHiMetricToPixel"},{"internal-atl-metric","AtlPixelToHiMetric"},
+                {"shell32.dll","IsNetDrive"},
+                {"kernel32.dll","GetCurrentThreadId",true}, {"kernel32.dll","EnterCriticalSection",true},
+                {"kernel32.dll","LeaveCriticalSection",true},
+                {"msvcrt.dll","malloc",true}, {"msvcrt.dll","free",true}, {"kernel32.dll","RaiseException",true},
+                {"kernel32.dll","DecodePointer",true},
+#define ATL_CLASS_GET(name,kind) {"internal-atl-class",#name},
+#include "atl_class_objects.inc"
+#undef ATL_CLASS_GET
+                {"internal-atl-window","AtlModuleRegisterWndClassInfoA"},{"internal-atl-window","AtlModuleRegisterWndClassInfoW"},
+                {"internal-atl-window","AtlWinModuleRegisterWndClassInfoA"},{"internal-atl-window","AtlWinModuleRegisterWndClassInfoW"},
+                {"internal-atl-devmode","AtlDevModeW2A"},
+                {"user32.dll","RegisterWindowMessageW",true},{"user32.dll","SendMessageW",true}
             };
             if(mapping.bytes.size()-at<std::size(targets)*unit || (mapping.permissions&permission(Access::Execute)))
                 throw std::logic_error("常駐服務慢路徑表的區段不正確");
             unsigned pos=at;
-            for(const auto& [family,name]:targets){
-                const auto address=host_service_stub(family,name);
+            for(const auto& [family,name,prefer_resident]:targets){
+                const auto address=prefer_resident ? resolve_service(family,name,true) : host_service_stub(family,name);
                 if(!address.value)throw std::logic_error("常駐服務缺少宿主入口");
                 for(unsigned byte=0;byte<unit;++byte)mapping.bytes[pos++]=static_cast<std::uint8_t>(address.value>>(byte*8));
             }

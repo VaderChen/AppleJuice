@@ -31,6 +31,11 @@ void* memset(void* destination,int value,size_t size){
     return destination;
 }
 
+int strcmp(const char* left,const char* right){
+    while(*left && *left==*right){++left;++right;}
+    return static_cast<unsigned char>(*left)-static_cast<unsigned char>(*right);
+}
+
 size_t strlen(const char* text){
     const auto* end=text;
     while(*end)++end;

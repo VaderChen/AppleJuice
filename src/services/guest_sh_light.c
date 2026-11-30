@@ -40,10 +40,6 @@ EXPORT D3DXSHEvalHemisphereLight(unsigned order, const float *dir, ShColor top, 
     return 0;
 }
 
-/* 大角度的三角函式交給引擎已有的 CRT 實作，映射後的入口表為唯讀。 */
-__declspec(dllexport) __UINTPTR_TYPE__ sh_light_trig[2]={1,1};
-typedef double (__attribute__((cdecl)) *ShTrig)(double);
-
 static unsigned sh_light_project(unsigned order,const float *dir,const float *weights,
                                  float r,float g,float b,float *red,float *green,float *blue)
 {
@@ -63,7 +59,7 @@ EXPORT D3DXSHEvalConeLight(unsigned order,const float *dir,float angle,float r,f
     if(order<2 || order>6)return 0;
     if(!dir || !red)return 0x8876086cU;
     if(angle<=0)return D3DXSHEvalDirectionalLight(order,dir,r,g,b,red,green,blue);
-    const ShTrig sine=(ShTrig)sh_light_trig[0], cosine=(ShTrig)sh_light_trig[1];
+    const D3dUnaryMath sine=(D3dUnaryMath)d3d_math_imports[0], cosine=(D3dUnaryMath)d3d_math_imports[1];
     const double s=sine(angle), h=sine(0.5*(double)angle);
     float weights[6];
     sh_light_cap(weights,order,cosine(angle),s*s,2*h*h,angle<=SH_LIGHT_PI/2?s*s:1);

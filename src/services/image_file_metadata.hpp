@@ -59,7 +59,8 @@ private:
 };
 
 struct PeHeader {std::uint64_t at{};std::uint16_t machine{},sections{},optional_size{},flags{},magic{},subsystem{};};
-inline PeHeader pe_header(Reader& file,std::uint64_t at){
+template<class Source>
+inline PeHeader pe_header(Source& file,std::uint64_t at){
     file.check(at,24);if(at<64 || file.integer(at,4)!=0x4550)invalid();
     PeHeader result{at,static_cast<std::uint16_t>(file.integer(at+4,2)),static_cast<std::uint16_t>(file.integer(at+6,2)),
         static_cast<std::uint16_t>(file.integer(at+20,2)),static_cast<std::uint16_t>(file.integer(at+22,2))};
@@ -92,20 +93,24 @@ inline std::optional<std::uint32_t> binary_type(Reader& file,std::string_view pa
 
 // 只建立固定大小的 RVA→檔案範圍描述。執行時的匯入、重定位、TLS、
 // 指令與完整資源驗證仍交給既有 SDK 載入器，不建立第二份映像。
-class PeMetadata {
+template<class Source>
+class PeMetadataView {
 public:
     static constexpr std::size_t section_capacity=96;
-    explicit PeMetadata(Reader& file):file_(file){
+    enum class Use { GuestImage, DataFile };
+    explicit PeMetadataView(Source& file,Use use=Use::GuestImage):file_(file){
         file.check(0,64);if(file.integer(0,2)!=0x5a4d)invalid();header_=pe_header(file,file.integer(60,4));
-        const bool small=header_.machine==0x14c;
-        if((!small && header_.machine!=0x8664) || header_.magic!=(small?0x10b:0x20b) ||
+        const bool small=header_.magic==0x10b;
+        if((!small && header_.magic!=0x20b) || !header_.machine ||
+           (use==Use::GuestImage && header_.machine!=(small?0x14c:0x8664)) ||
            !header_.sections || header_.sections>section_capacity || !(header_.flags&2U) || (header_.flags&0x1000U))invalid();
         const auto opt=header_.at+24;const unsigned directory_offset=small?96U:112U;
         if(header_.optional_size<directory_offset)invalid();
         const auto alignment=file.integer(opt+32,4),file_alignment=file.integer(opt+36,4);
         image_size_=file.integer(opt+56,4);headers_=file.integer(opt+60,4);
         const auto power2=[](std::uint64_t value){return value && !(value&(value-1));};
-        if(!power2(alignment) || alignment<4096 || !power2(file_alignment) || file_alignment<512 ||
+        const bool flat=use==Use::DataFile && alignment<4096 && alignment==file_alignment;
+        if(!power2(alignment) || (alignment<4096 && !flat) || !power2(file_alignment) || (file_alignment<512 && !flat) ||
            file_alignment>65536 || file_alignment>alignment || !image_size_ || image_size_%alignment ||
            !headers_ || headers_>image_size_ || headers_%file_alignment)invalid();
         const auto directories=file.integer(opt+directory_offset-4,4),table=opt+header_.optional_size;
@@ -117,7 +122,8 @@ public:
         for(unsigned n=0;n<header_.sections;++n){
             const auto at=table+n*40,virtual_size=file.integer(at+8,4),rva=file.integer(at+12,4),raw_size=file.integer(at+16,4),raw=file.integer(at+20,4);
             const auto extent=virtual_size?virtual_size:raw_size;if(!extent)continue;
-            const auto rounded=(extent+4095)&~UINT64_C(4095),source_size=raw?raw_size:0;
+            const auto round_to=flat?alignment:4096;
+            const auto rounded=(extent+round_to-1)&~(round_to-1),source_size=raw?raw_size:0;
             if(rva%alignment || rva<headers_ || rva>=image_size_ || rounded>image_size_-rva ||
                (source_size && raw%file_alignment))invalid();
             if(source_size)file.check(raw,source_size);
@@ -125,12 +131,20 @@ public:
                 if((rva<other.rva+other.size && other.rva<rva+rounded) ||
                    (source_size && other.raw_size && raw<other.raw+other.raw_size && other.raw<raw+source_size))invalid();
             }
-            sections_[count_++]={rva,rounded,raw,source_size};
+            sections_[count_++]={rva,rounded,raw,source_size,static_cast<std::uint32_t>(file.integer(at+36,4))};
         }
         if(directories>2){resource_=file.integer(opt+directory_offset+16,4);resource_size_=file.integer(opt+directory_offset+20,4);}
         if((resource_==0)!=(resource_size_==0))invalid();if(resource_)locate(resource_,resource_size_);
     }
     const PeHeader& header()const{return header_;}
+    // 中繼資料雜湊需要檔案中的實際位元組，不能將區段未初始化的尾端補零。
+    std::uint64_t raw_offset(std::uint64_t rva,std::uint64_t size,std::uint32_t required=0,std::uint32_t forbidden=0)const{
+        const auto section=locate(rva,size);
+        const auto delta=rva-section.rva;
+        if(delta>section.raw_size || size>section.raw_size-delta ||
+           (section.flags&required)!=required || (section.flags&forbidden))invalid();
+        return section.raw+delta;
+    }
     struct ResourceLocation {std::uint64_t rva{},size{};};
     std::optional<ResourceLocation> resource_location(std::uint16_t type,std::uint16_t id,std::size_t maximum,std::uint16_t language=0){
         if(!resource_)return {};
@@ -157,7 +171,7 @@ public:
         std::vector<std::uint8_t> payload(static_cast<std::size_t>(location->size));read_rva(location->rva,payload);return payload;
     }
 private:
-    struct Section{std::uint64_t rva{},size{},raw{},raw_size{};};
+    struct Section{std::uint64_t rva{},size{},raw{},raw_size{};std::uint32_t flags{};};
     struct Entry{std::uint32_t name{},target{};};
     Section locate(std::uint64_t rva,std::uint64_t size)const{
         if(rva>image_size_ || size>image_size_-rva)invalid();
@@ -193,7 +207,8 @@ private:
         for(std::size_t n=0;n<text.size();++n)if(integer(at+2+n*2,2)!=static_cast<unsigned char>(text[n]))return false;return true;
     }
     static std::uint32_t child(Entry entry){if(!(entry.target&0x80000000U))invalid();return entry.target&0x7fffffffU;}
-    Reader& file_;PeHeader header_;std::array<Section,section_capacity> sections_{};std::size_t count_{};
+    Source& file_;PeHeader header_;std::array<Section,section_capacity> sections_{};std::size_t count_{};
     std::uint64_t headers_{},image_size_{},resource_{},resource_size_{};
 };
+using PeMetadata=PeMetadataView<Reader>;
 }

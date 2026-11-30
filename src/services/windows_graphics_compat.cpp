@@ -58,7 +58,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_graphics_compat(GuestState&
         const auto found=gui_.windows.find(arg(0));if(found==gui_.windows.end())return done(1400);const auto flags=static_cast<std::uint32_t>(arg(2));if(flags&~3U)return done(87);
         if(found->second.display_affinity==0x11U)return done(5);
         if(!gui_.contexts.contains(arg(1)) && !gui_.dc_objects.contains(arg(1)) && !(arg(1)>=0x10000000U && gui_.windows.contains(arg(1)-0x10000000U)))return done(6);
-        const auto& window=found->second;if(window.thread!=threads_.current)return done(50);
+        const auto& window=found->second;
         if(window.display_affinity==1){
             try{
                 gui_.contexts.try_emplace(arg(1));const auto target=raster_surface(memory,arg(1));if(!target)return done(50);
@@ -68,13 +68,31 @@ std::optional<std::uint32_t> WindowsServices::invoke_graphics_compat(GuestState&
                 target->blit(*black,rectangle,rectangle,gui_.contexts.at(arg(1)),UINT32_MAX);return done(0);
             }catch(const std::bad_alloc&){return done(8);}catch(const std::runtime_error&){return done(50);}
         }
-        if(window.procedure && stock_gui_class(window.procedure).empty()){
+        const bool has_layer=window.width && window.height && window.layered_stride==window.width &&
+                             window.layered_pixels.size()==std::uint64_t{window.width}*window.height;
+        if(!(has_layer && (flags&2U)) && window.procedure && stock_gui_class(window.procedure).empty()){
+            if(window.thread!=threads_.current){
+                // 在視窗所屬執行緒繪入呼叫者的 DC，傳送是否完成與視窗程序的 LRESULT 分開。
+                start_callbacks(state,memory,{{resolve("user32.dll","SendMessageTimeoutW").value,
+                    {arg(0),flags&1U?0x318U:0x317U,arg(1),flags&1U?28U:30U,0x20U,UINT32_MAX,0}}},Continuation::ReturnCallback);
+                return {};
+            }
             start_callbacks(state,memory,{{window.procedure,{arg(0),flags&1U?0x318U:0x317U,arg(1),flags&1U?28U:30U}}},Continuation::Return,1);return {};
         }
-        const auto frame=gui_frame_insets(window);if(!native_gui_ || (!(flags&1U) && (frame.left || frame.top || frame.right || frame.bottom)))return done(50);
+        const auto frame=gui_frame_insets(window);
+        if(!(flags&1U) && (frame.left || frame.top || frame.right || frame.bottom))return done(50);
         try{
-            const auto image=native_gui_->capture_client(arg(0));if(!image)return done(50);gui_.contexts.try_emplace(arg(1));const auto destination=raster_surface(memory,arg(1));if(!destination)return done(50);
-            const auto source=make_hardware_raster(image->width,image->height,image->pixels);const auto rectangle=std::array<std::int32_t,4>{0,0,static_cast<std::int32_t>(image->width),static_cast<std::int32_t>(image->height)};
+            std::shared_ptr<RasterSurface> source;
+            // 分層視窗的內容已由 UpdateLayeredWindow 保存，可直接複製到輸出 DC。
+            if(has_layer)
+                source=raster_surface(memory,0x10000000U+arg(0),false);
+            if(!source && native_gui_){
+                if(const auto image=native_gui_->capture_client(arg(0)))source=make_hardware_raster(image->width,image->height,image->pixels);
+            }
+            if(!source)return done(50);
+            gui_.contexts.try_emplace(arg(1));
+            const auto destination=raster_surface(memory,arg(1));if(!destination)return done(50);
+            const auto rectangle=std::array<std::int32_t,4>{0,0,static_cast<std::int32_t>(source->width()),static_cast<std::int32_t>(source->height())};
             destination->blit(*source,rectangle,rectangle,gui_.contexts.at(arg(1)),UINT32_MAX);return done(0);
         }catch(const std::bad_alloc&){return done(8);}catch(const std::runtime_error&){return done(50);}
     }else if(symbol=="UpdateLayeredWindow" || symbol=="UpdateLayeredWindowIndirect" || symbol=="NtUserUpdateLayeredWindow"){

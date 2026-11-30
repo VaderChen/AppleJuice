@@ -104,6 +104,37 @@ std::vector<std::uint64_t> disassembly_offsets(const ShaderDisassemblyInput& inp
     return offsets;
 }
 
+void append_disassembly_layout(std::string& header,const dxbc::Reflection& reflection){
+    for(const auto& buffer:reflection.buffers){
+        header+="// Buffer "+buffer.name+" ("+std::to_string(buffer.size)+" bytes)\n";
+        for(const auto& variable:buffer.variables)
+            header+="//   "+variable.name+"  Offset: "+std::to_string(variable.offset)+"  Size: "+std::to_string(variable.size)+'\n';
+    }
+    if(!reflection.bindings.empty())header+="// Resource Bindings:\n";
+    for(const auto& binding:reflection.bindings){
+        // D3D_SHADER_INPUT_TYPE 依資源類別分別使用 b、t、s 或 u 暫存器。
+        static constexpr char registers[]={'b','t','t','s','u','t','u','t','u','u','u','u','t','u'};
+        header+="//   "+binding.name+"  ";
+        if(binding.type<std::size(registers))header+=registers[binding.type];
+        else header+="slot ";
+        header+=std::to_string(binding.slot);
+        if(binding.space)header+=", space"+std::to_string(binding.space);
+        header+="  Count: "+std::to_string(binding.count)+'\n';
+    }
+    constexpr std::array headings{"Input signature","Output signature","Patch constant signature"};
+    for(std::size_t i=0;i<headings.size();++i){
+        if(reflection.signatures[i].empty())continue;
+        header+="// ";header+=headings[i];header+=":\n";
+        for(const auto& parameter:reflection.signatures[i]){
+            header+="//   "+parameter.name+" "+std::to_string(parameter.index)+"  Register: ";
+            header+=parameter.reg==UINT32_MAX?"N/A":std::to_string(parameter.reg);
+            header+="  Mask: ";
+            for(unsigned n=0;n<4;++n)if(parameter.mask&(1U<<n))header+="xyzw"[n];
+            header+='\n';
+        }
+    }
+}
+
 std::string disassemble_shader(std::span<const std::uint8_t> bytes,vkd3d_shader_source_type source,
     std::uint32_t flags,std::string_view comments,std::span<const std::uint64_t> offsets,
     std::optional<shader_disassembly::InstructionRange> range={}){
@@ -121,6 +152,7 @@ std::string disassemble_shader(std::span<const std::uint8_t> bytes,vkd3d_shader_
     std::string header;
     if(!(flags&0x40U) && source==VKD3D_SHADER_SOURCE_DXBC_TPF){
         const dxbc::Reflection reflection{bytes};if(!reflection.creator.empty())header+="// "+reflection.creator+"\n";
+        append_disassembly_layout(header,reflection);
         if(flags&2U)for(const auto& buffer:reflection.buffers)for(const auto& variable:buffer.variables)if(!variable.initial.empty()){
             header+="// "+buffer.name+"."+variable.name+" = ";for(std::size_t at=0;at<variable.initial.size();at+=4){
                 std::uint32_t value=0;for(std::size_t i=0;i<4 && at+i<variable.initial.size();++i)value|=std::uint32_t{variable.initial[at+i]}<<(i*8);

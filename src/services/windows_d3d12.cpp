@@ -928,6 +928,12 @@ std::shared_ptr<GraphicsResource> on12_resource(D3D12State* state,std::uint64_t 
 bool WindowsServices::d3d12_resource_width(std::uint64_t resource,std::uint64_t& width) const{
     if(!d3d12_)return false;const auto found=d3d12_->resources.find(resource);if(found==d3d12_->resources.end())return false;width=found->second.width;return true;
 }
+// D3D12 交換鏈目前是否為視窗模式（與 GetFullscreenState 相同讀 D3D11／DXGI 橋接層的顯示身分）；查無交換鏈時視為否。
+bool WindowsServices::d3d12_swap_windowed(std::uint64_t swap) const{
+    if(!d3d12_)return false;const auto found=d3d12_->swaps.find(swap);if(found==d3d12_->swaps.end())return false;
+    std::array<std::uint8_t,20> current=found->second.fullscreen;(void)detail::dxgi_display_swap_fullscreen_desc(d3d11_.get(),swap,current);
+    std::uint32_t windowed;std::memcpy(&windowed,current.data()+16,4);return windowed!=0;
+}
 namespace {
 // CPU 可見堆積（UPLOAD／READBACK／CPU 可見 CUSTOM）的零複製後備：匿名宿主分頁（初始為零、宿主分頁對齊），
 // 同時映入客體位址空間並作為 Metal 緩衝內容，與 UMA 上實體 D3D12 的系統記憶體堆積相同。
@@ -1998,10 +2004,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
         // 轉交 D3D11 交換鏈的同一組處理器（d3d11_display_handlers.inc；該處寫回返回值，完成全螢幕啟用通知）。
         const auto display=[&](std::string_view name,unsigned count){return invoke_d3d11_full(state,memory,WindowsServiceDescriptor{"internal-d3d12-swap",name,count});};
         if(member=="GetFullscreenState"){
-            // 不取回輸出時只讀狀態（UE 每幀一次，協調者本地路徑不取圖形鎖）；取回輸出要持有物件參照，走共用處理器。
-            if(arg(2))return display("GetFullscreenState",3);
+            // 只讀狀態（UE 每幀一次，協調者本地路徑不取圖形鎖）。視窗模式時 ppTarget 依 DXGI 規格寫 NULL，不必持有輸出物件；
+            // 只有全螢幕要取回輸出參照時才轉交共用處理器（FINAL FANTASY VII REBIRTH 每幀帶 ppTarget 呼叫，原本每幀全停一次）。
             std::array<std::uint8_t,20> current=swap.fullscreen;(void)detail::dxgi_display_swap_fullscreen_desc(d3d11_.get(),self,current);
-            if(arg(1)){std::uint32_t windowed;std::memcpy(&windowed,current.data()+16,4);store(arg(1),32,windowed?0:1);}
+            std::uint32_t windowed;std::memcpy(&windowed,current.data()+16,4);
+            if(arg(2) && !windowed)return display("GetFullscreenState",3);
+            if(arg(1))store(arg(1),32,windowed?0:1);
+            if(arg(2))store(arg(2),64,0);
             return finish(ok);
         }
         if(member=="SetFullscreenState")return display("SetFullscreenState",3);

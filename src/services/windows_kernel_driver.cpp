@@ -1,4 +1,8 @@
 #include "kernel_clock_layout.h"
+#include "x64arm/windows_version.hpp"
+#include "fsrtl_mcb_guest.hpp"
+#include "ndis_buffers_guest.hpp"
+#include "kernel_mdl_pages.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include "guest_service_store.hpp"
@@ -6,9 +10,11 @@
 #include "x64arm/security_access.hpp"
 #include "x64arm/processor_information.hpp"
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <map>
+#include <numeric>
 #include <thread>
 
 namespace x64arm {
@@ -21,7 +27,7 @@ struct WindowsServices::KernelDriverState {
     struct OpenFile {std::uint64_t device{},file_object{};std::uint32_t access{};};
     struct Request {
         enum class Kind {Entry,Create,Control,Close,Unload} kind{};
-        std::u16string service;std::uint64_t driver{},handle{},device{},file_object{},block{},system_buffer{};
+        std::u16string service;std::uint64_t driver{},handle{},device{},file_object{},block{},system_buffer{},direct_mdl{};
         std::uint64_t input{},output{},returned{},overlapped{},iosb{},event{};std::uint32_t input_size{},output_size{},code{},access{};bool nt{};
         std::vector<std::uint64_t> irps;std::size_t index{};
     };
@@ -29,18 +35,153 @@ struct WindowsServices::KernelDriverState {
     std::map<std::uint64_t,Device> devices;  // DEVICE_OBJECT 位址。
     std::map<std::u16string,std::uint64_t> links; // 摺疊後的 DOS 裝置名稱 → DEVICE_OBJECT。
     std::map<std::uint64_t,OpenFile> files;  // 客體 handle。
-    std::map<std::uint64_t,std::uint64_t> io_mappings; // MmMapIoSpace 的虛擬位址 → 配置。
+    enum class IoStorage {Heap,Alias,Existing};
+    struct IoView {std::uint64_t size,physical;IoStorage storage;};
+    std::multimap<std::uint64_t,IoView> io_mappings;
+    struct ReservedMapping {
+        std::uint64_t size;
+        std::uint32_t tag;
+        std::uint64_t data{};
+        KernelMdlPages::View view{};
+    };
+    std::map<std::uint64_t,ReservedMapping> reserved_mappings;
+    KernelPhysicalPages physical_pages;
+    KernelMdlPages mdl_pages;
     std::map<std::uint64_t,Request> requests;std::uint64_t next_request{1};
     std::uint32_t pci_address{}; // 0xCF8 CONFIG_ADDRESS 鎖存值。
+    std::uint32_t read_port(std::uint16_t port,unsigned width) const;
+    void write_port(std::uint16_t port,unsigned width,std::uint32_t value);
     std::chrono::steady_clock::time_point shared_refresh{};
 };
 std::span<const WindowsServiceDescriptor> kernel_driver_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
+        {"ndis.sys","NdisAllocateBuffer",5,0,0,0x10},
+        {"ndis.sys","NdisAllocateMdl",3,0,0,4},{"ndis.sys","NdisFreeMdl",1},
+        {"ntoskrnl.exe","MmProbeAndLockPages",3,0,0,6},
+        {"ntoskrnl.exe","MmProbeAndLockSelectedPages",4,0,0,0xc},
+        {"ntoskrnl.exe","MmGetSystemRoutineAddress",1},{"ntoskrnl.exe","MmUnlockPages",1},{"ntoskrnl.exe","MmAdvanceMdl",2,0,0,2},
+        {"ntoskrnl.exe","MmAllocateMappingAddress",2,0,0,2},
+        {"ntoskrnl.exe","MmAllocateMappingAddressEx",3,0,0,6},
+        {"ntoskrnl.exe","MmFreeMappingAddress",2,0,0,2},
+        {"ntoskrnl.exe","MmMapLockedPagesWithReservedMapping",4,0,0,0xa},
+        {"ntoskrnl.exe","MmUnmapReservedMapping",3,0,0,2},
+        {"ntoskrnl.exe","MmBuildMdlForNonPagedPool",1},{"ntoskrnl.exe","MmGetPhysicalAddress",1},
+        {"ntoskrnl.exe","MmGetVirtualForPhysical",1,1},
+        {"ndis.sys","NdisAllocateBufferPool",3,0,0,4},
+        {"ndis.sys","NdisFreeBufferPool",1},
+        {"ndis.sys","NdisCopyBuffer",6,0,0,0x30},
+        {"ndis.sys","NdisFreeBuffer",1},
+        {"ndis.sys","NdisAllocatePacketPool",4,0,0,0xc},
+        {"ndis.sys","NdisAllocatePacketPoolEx",5,0,0,0x1c},
+        {"ndis.sys","NdisFreePacketPool",1,0,0,0x0},
+        {"ndis.sys","NdisPacketPoolUsage",1,0,0,0x0},
+        {"ndis.sys","NdisPacketSize",1,0,0,0x1},
+        {"ndis.sys","NdisSetPacketPoolProtocolId",2,0,0,0x2},
+        {"ndis.sys","NdisAllocatePacket",3,0,0,0x0},
+        {"ndis.sys","NdisDprAllocatePacket",3,0,0,0x0},
+        {"ndis.sys","NdisDprAllocatePacketNonInterlocked",3,0,0,0x0},
+        {"ndis.sys","NdisFreePacket",1,0,0,0x0},
+        {"ndis.sys","NdisDprFreePacket",1,0,0,0x0},
+        {"ndis.sys","NdisDprFreePacketNonInterlocked",1,0,0,0x0},
+        {"ntoskrnl.exe","MmSizeOfMdl",2,0,0,0x0},
+        {"ntoskrnl.exe","MmCreateMdl",3,0,0,0x0},
+        {"ntoskrnl.exe","IoAllocateMdl",5,0,0,0xe},
+        {"ntoskrnl.exe","IoFreeMdl",1,0,0,0x0},
+        {"ntoskrnl.exe","IoBuildPartialMdl",4,0,0,0x8},
+        {"ntoskrnl.exe","MmMapLockedPages",2,0,0,0x2},
+        {"ntoskrnl.exe","MmUnmapLockedPages",2,0,0,0x0},
+        {"ndis.sys","NdisGetPoolFromPacket",1},
+        {"ndis.sys","NdisGetPacketCancelId",1},
+        {"ndis.sys","NdisSetPacketCancelId",2},
+        {"ndis.sys","NdisSetPacketStatus",4,0,0,0xa},
+        {"ndis.sys","NdisIMCopySendPerPacketInfo",2},
+        {"ndis.sys","NdisIMCopySendCompletePerPacketInfo",2},
+        {"ndis.sys","NDIS_BUFFER_TO_SPAN_PAGES",1,0,0,0x0},
+        {"ndis.sys","NdisGetBufferPhysicalArraySize",2,0,0,0x0},
+        {"ndis.sys","NdisBufferLength",1,0,0,0x0},
+        {"ndis.sys","NdisAdjustBufferLength",2,0,0,0x2},
+        {"ndis.sys","NdisBufferVirtualAddress",1,0,0,0x0},
+        {"ndis.sys","NdisQueryBufferOffset",3,0,0,0x0},
+        {"ndis.sys","NdisQueryBuffer",3,0,0,0x0},
+        {"ndis.sys","NdisQueryBufferSafe",4,0,0,0x8},
+        {"ndis.sys","NdisGetFirstBufferFromPacket",5,0,0,0x0},
+        {"ndis.sys","NdisGetFirstBufferFromPacketSafe",6,0,0,0x20},
+        {"ndis.sys","NdisUnchainBufferAtFront",2,0,0,0x0},
+        {"ndis.sys","NdisUnchainBufferAtBack",2,0,0,0x0},
+        {"ndis.sys","NdisCopyFromPacketToPacket",6,0,0,0x16},
+        {"ndis.sys","NdisCopyFromPacketToPacketSafe",7,0,0,0x56},
+        {"ntoskrnl.exe","FsRtlAddBaseMcbEntry",4,0xe,0,0x0},
+        {"ntoskrnl.exe","FsRtlAddBaseMcbEntryEx",4,0xe,0,0x0},
+        {"ntoskrnl.exe","FsRtlAddLargeMcbEntry",4,0xe,0,0x0},
+        {"ntoskrnl.exe","FsRtlAddMcbEntry",4,0x0,0,0xe},
+        {"ntoskrnl.exe","FsRtlGetNextBaseMcbEntry",5,0x0,0,0x2},
+        {"ntoskrnl.exe","FsRtlGetNextLargeMcbEntry",5,0x0,0,0x2},
+        {"ntoskrnl.exe","FsRtlGetNextMcbEntry",5,0x0,0,0x2},
+        {"ntoskrnl.exe","FsRtlInitializeBaseMcb",2,0x0,0,0x2},
+        {"ntoskrnl.exe","FsRtlInitializeBaseMcbEx",3,0x0,0,0x6},
+        {"ntoskrnl.exe","FsRtlInitializeLargeMcb",2,0x0,0,0x2},
+        {"ntoskrnl.exe","FsRtlInitializeMcb",2,0x0,0,0x2},
+        {"ntoskrnl.exe","FsRtlLookupBaseMcbEntry",7,0x2,0,0x0},
+        {"ntoskrnl.exe","FsRtlLookupLargeMcbEntry",7,0x2,0,0x0},
+        {"ntoskrnl.exe","FsRtlLookupLastBaseMcbEntry",3,0x0,0,0x0},
+        {"ntoskrnl.exe","FsRtlLookupLastBaseMcbEntryAndIndex",4,0x0,0,0x0},
+        {"ntoskrnl.exe","FsRtlLookupLastLargeMcbEntry",3,0x0,0,0x0},
+        {"ntoskrnl.exe","FsRtlLookupLastLargeMcbEntryAndIndex",4,0x0,0,0x0},
+        {"ntoskrnl.exe","FsRtlLookupLastMcbEntry",3,0x0,0,0x0},
+        {"ntoskrnl.exe","FsRtlLookupMcbEntry",5,0x0,0,0x2},
+        {"ntoskrnl.exe","FsRtlNumberOfRunsInBaseMcb",1,0x0,0,0x0},
+        {"ntoskrnl.exe","FsRtlNumberOfRunsInLargeMcb",1,0x0,0,0x0},
+        {"ntoskrnl.exe","FsRtlNumberOfRunsInMcb",1,0x0,0,0x0},
+        {"ntoskrnl.exe","FsRtlRemoveBaseMcbEntry",3,0x6,0,0x0},
+        {"ntoskrnl.exe","FsRtlRemoveLargeMcbEntry",3,0x6,0,0x0},
+        {"ntoskrnl.exe","FsRtlRemoveMcbEntry",3,0x0,0,0x6},
+        {"ntoskrnl.exe","FsRtlResetBaseMcb",1,0x0,0,0x0},
+        {"ntoskrnl.exe","FsRtlResetLargeMcb",2,0x0,0,0x2},
+        {"ntoskrnl.exe","FsRtlSplitBaseMcb",3,0x6,0,0x0},
+        {"ntoskrnl.exe","FsRtlSplitLargeMcb",3,0x6,0,0x0},
+        {"ntoskrnl.exe","FsRtlTruncateBaseMcb",2,0x2,0,0x0},
+        {"ntoskrnl.exe","FsRtlTruncateLargeMcb",2,0x2,0,0x0},
+        {"ntoskrnl.exe","FsRtlTruncateMcb",2,0x0,0,0x2},
+        {"ntoskrnl.exe","FsRtlUninitializeBaseMcb",1,0x0,0,0x0},
+        {"ntoskrnl.exe","FsRtlUninitializeLargeMcb",1,0x0,0,0x0},
+        {"ntoskrnl.exe","FsRtlUninitializeMcb",1,0x0,0,0x0},
         {"ntoskrnl.exe","IoCreateDevice",7},{"ntoskrnl.exe","IoDeleteDevice",1},{"ntoskrnl.exe","IoCreateSymbolicLink",2},{"ntoskrnl.exe","IoDeleteSymbolicLink",1},
         {"ntoskrnl.exe","IofCompleteRequest",2},{"ntoskrnl.exe","RtlInitUnicodeString",2},{"ntoskrnl.exe","RtlUnwindEx",6},{"ntoskrnl.exe","PsGetVersion",4},
-        {"ntoskrnl.exe","SeSinglePrivilegeCheck",2},{"ntoskrnl.exe","KeBugCheckEx",5},{"ntoskrnl.exe","MmMapIoSpace",3},{"ntoskrnl.exe","MmUnmapIoSpace",2},
+        {"ntoskrnl.exe","ExVerifySuite",1,0,0,1},{"ntoskrnl.exe","MmIsThisAnNtAsSystem",0},
+        {"ntoskrnl.exe","IoIsWdmVersionAvailable",2,0,0,3},{"ntoskrnl.exe","RtlIsNtDdiVersionAvailable",1,0,0,1},
+        {"ntoskrnl.exe","RtlIsServicePackVersionInstalled",1,0,0,1},
+        {"ntoskrnl.exe","SeSinglePrivilegeCheck",2},{"ntoskrnl.exe","KeBugCheckEx",5},{"ntoskrnl.exe","MmMapIoSpace",3,1,0,4},{"ntoskrnl.exe","MmUnmapIoSpace",2},
         {"ntoskrnl.exe","ExAllocatePool",2},{"ntoskrnl.exe","ExAllocatePoolWithTag",3},{"ndis.sys","NdisFreeMemory",3},{"ntoskrnl.exe","ExFreePool",1},{"ntoskrnl.exe","ExFreePoolWithTag",2},
-        {"ntoskrnl.exe","KeGetCurrentIrql",0},{"ntoskrnl.exe","MmMapLockedPagesSpecifyCache",6},{"ntoskrnl.exe","DbgPrint",1,0,0,0,true},
+        {"ntoskrnl.exe","KeGetCurrentIrql",0},{"ntoskrnl.exe","MmMapLockedPagesSpecifyCache",6,0,0,0x36},{"ntoskrnl.exe","DbgPrint",1,0,0,0,true},
+        {"ntoskrnl.exe","READ_REGISTER_UCHAR",1,0,0,0},
+        {"ntoskrnl.exe","READ_REGISTER_BUFFER_UCHAR",3,0,0,4},
+        {"ntoskrnl.exe","WRITE_REGISTER_UCHAR",2,0,0,2},
+        {"ntoskrnl.exe","WRITE_REGISTER_BUFFER_UCHAR",3,0,0,4},
+        {"ntoskrnl.exe","READ_REGISTER_USHORT",1,0,0,0},
+        {"ntoskrnl.exe","READ_REGISTER_BUFFER_USHORT",3,0,0,4},
+        {"ntoskrnl.exe","WRITE_REGISTER_USHORT",2,0,0,2},
+        {"ntoskrnl.exe","WRITE_REGISTER_BUFFER_USHORT",3,0,0,4},
+        {"ntoskrnl.exe","READ_REGISTER_ULONG",1,0,0,0},
+        {"ntoskrnl.exe","READ_REGISTER_BUFFER_ULONG",3,0,0,4},
+        {"ntoskrnl.exe","WRITE_REGISTER_ULONG",2,0,0,2},
+        {"ntoskrnl.exe","WRITE_REGISTER_BUFFER_ULONG",3,0,0,4},
+        {"ntoskrnl.exe","READ_REGISTER_ULONG64",1,0,0,0},
+        {"ntoskrnl.exe","READ_REGISTER_BUFFER_ULONG64",3,0,0,4},
+        {"ntoskrnl.exe","WRITE_REGISTER_ULONG64",2,0,0,0},
+        {"ntoskrnl.exe","WRITE_REGISTER_BUFFER_ULONG64",3,0,0,4},
+        {"hal.dll","READ_PORT_UCHAR",1,0,0,0},
+        {"hal.dll","READ_PORT_USHORT",1,0,0,0},
+        {"hal.dll","READ_PORT_ULONG",1,0,0,0},
+        {"hal.dll","READ_PORT_BUFFER_UCHAR",3,0,0,4},
+        {"hal.dll","READ_PORT_BUFFER_USHORT",3,0,0,4},
+        {"hal.dll","READ_PORT_BUFFER_ULONG",3,0,0,4},
+        {"hal.dll","WRITE_PORT_UCHAR",2,0,0,2},
+        {"hal.dll","WRITE_PORT_USHORT",2,0,0,2},
+        {"hal.dll","WRITE_PORT_ULONG",2,0,0,2},
+        {"hal.dll","WRITE_PORT_BUFFER_UCHAR",3,0,0,4},
+        {"hal.dll","WRITE_PORT_BUFFER_USHORT",3,0,0,4},
+        {"hal.dll","WRITE_PORT_BUFFER_ULONG",3,0,0,4},
+        {"hal.dll","HalGetBusData",5,0,0,0x17},{"hal.dll","HalSetBusData",5,0,0,0x17},
         {"hal.dll","HalGetBusDataByOffset",6},{"hal.dll","HalSetBusDataByOffset",6},{"hal.dll","KeStallExecutionProcessor",1}
     };return table;
 }
@@ -60,6 +201,19 @@ std::u16string link_key(std::u16string_view name){
 // 虛擬平台：未建模的 I/O 埠如同沒有裝置回應的 LPC 匯流排，讀回全 1、寫入忽略；PCI 匯流排目前沒有裝置。
 std::uint32_t pci_config_read(std::uint32_t,std::uint32_t,std::uint32_t,std::uint32_t,unsigned width){return width>=4?UINT32_MAX:(1U<<(width*8))-1U;}
 }
+std::uint32_t WindowsServices::KernelDriverState::read_port(std::uint16_t port,unsigned width) const {
+    const auto open_bus=width==4?UINT32_MAX:(1U<<(width*8))-1U;
+    if(port==0xcf8 && width==4)return pci_address;
+    if(port<0xcfc || port>0xcff || !(pci_address&0x80000000U))return open_bus;
+    const auto bus=(pci_address>>16)&255U,device=(pci_address>>11)&31U,function=(pci_address>>8)&7U;
+    const auto offset=(pci_address&0xfcU)+(port-0xcfc);
+    return pci_config_read(bus,device,function,offset,width);
+}
+
+void WindowsServices::KernelDriverState::write_port(std::uint16_t port,unsigned width,std::uint32_t value){
+    if(port==0xcf8 && width==4)pci_address=value&0x80fffffcU;
+}
+
 void WindowsServices::sync_kernel_shared_data(GuestMemory& memory,bool throttled){
     // KUSER_SHARED_DATA 的核心模式別名（KeQueryTickCount 等巨集直接讀取）；內容與使用者頁同步，TickCount 依 InterruptTime 換算。
     constexpr std::uint64_t alias=UINT64_C(0xfffff78000000000),user=0x7ffe0000;
@@ -79,6 +233,19 @@ WindowsServices::KernelDriverState& WindowsServices::kernel_state(){
     if(!kernel_)kernel_=std::make_shared<KernelDriverState>();else if(kernel_.use_count()>1)kernel_=std::make_shared<KernelDriverState>(*kernel_);
     return *kernel_;
 }
+std::pair<std::uint64_t,std::uint64_t> WindowsServices::mdl_mapping_conflict(std::uint64_t address,std::uint64_t size) const {
+    return kernel_?kernel_->mdl_pages.conflict(address,size):std::pair<std::uint64_t,std::uint64_t>{};
+}
+bool WindowsServices::overlaps_kernel_mapping(std::uint64_t address,std::uint64_t size) const {
+    if(!kernel_)return false;
+    if(mdl_mapping_conflict(address,size).second)return true;
+    const auto& ranges=kernel_->reserved_mappings;
+    const auto next=ranges.upper_bound(address);
+    if(next!=ranges.end() && next->first-address<size)return true;
+    if(next==ranges.begin())return false;
+    const auto& [base,range]=*std::prev(next);
+    return address-base<range.size;
+}
 std::vector<WindowsServices::KernelModuleRecord> WindowsServices::local_kernel_modules() const{
     std::vector<KernelModuleRecord> result;std::set<std::uint64_t> seen;std::map<std::uint64_t,std::uint32_t> references;
     if(!kernel_)return result;
@@ -96,11 +263,63 @@ std::vector<WindowsServices::KernelModuleRecord> WindowsServices::local_kernel_m
     return result;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_kernel_api(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if(ndis_buffers::handles(service.family,service.symbol)){
+        const auto entry=ndis_buffers::lookup(runtime_.builtin_images,x86_,service.symbol);
+        if(entry.value){state.rip=entry;return std::nullopt;}
+    }
+    if(fsrtl_mcb::service(service.symbol)){
+        const auto base=fsrtl_mcb::image_address(x86_);
+        state.rip=GuestAddress{base+runtime_.builtin_images.at(base).export_names.at(std::string(service.symbol))};
+        return std::nullopt;
+    }
+    if(service.symbol=="MmGetSystemRoutineAddress")return invoke_module(state,memory,service);
     if(service.symbol=="RtlUnwindEx")return invoke_runtime(state,memory,{"kernel32.dll","RtlUnwindEx",6});
     if(service.symbol=="RtlInitUnicodeString")return invoke_runtime(state,memory,{"ntdll.dll","RtlInitUnicodeString",2});
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;
     const auto finish=[&](std::uint64_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
+    if(name.starts_with("READ_REGISTER_") || name.starts_with("WRITE_REGISTER_")){
+        const bool read=name.starts_with("READ_");
+        const bool buffer=name.find("_BUFFER_")!=name.npos;
+        const unsigned width=name.ends_with("ULONG64")?8U:name.ends_with("ULONG")?4U:name.ends_with("USHORT")?2U:1U;
+        const auto bits=static_cast<std::uint8_t>(width*8);
+        const auto reg=arg(0);
+        std::uint64_t result=0;
+        if(buffer){
+            const auto data=arg(1);
+            const auto count=static_cast<std::uint32_t>(arg(2));
+            const auto element=[&](std::uint64_t base,std::uint32_t i){
+                const auto at=base+std::uint64_t{i}*width;
+                return GuestAddress{x86_?static_cast<std::uint32_t>(at):at};
+            };
+            const auto src=read?reg:data,dst=read?data:reg;
+            for(std::uint32_t i=0;i<count;++i)memory.store(element(dst,i),bits,memory.load(element(src,i),bits));
+        }else if(read)result=memory.load(GuestAddress{reg},bits);
+        else memory.store(GuestAddress{reg},bits,arg(1));
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        return finish(result);
+    }
     auto& k=kernel_state();
+    if(name.starts_with("READ_PORT_") || name.starts_with("WRITE_PORT_")){
+        const bool read=name.starts_with("READ_");
+        const auto port=static_cast<std::uint16_t>(arg(0));
+        const unsigned width=name.ends_with("UCHAR")?1U:name.ends_with("USHORT")?2U:4U;
+        if(name.find("_BUFFER_")==name.npos){
+            if(read)return finish(k.read_port(port,width));
+            k.write_port(port,width,static_cast<std::uint32_t>(arg(1)));
+        }else{
+            const auto buffer=arg(1);
+            const auto count=static_cast<std::uint32_t>(arg(2));
+            const auto bits=static_cast<std::uint8_t>(width*8);
+            // Count 為元素數；埠號固定，只有客體記憶體位置逐元素前進。
+            for(std::uint32_t i=0;i<count;++i){
+                const auto next=buffer+std::uint64_t{i}*width;
+                const GuestAddress element{x86_?static_cast<std::uint32_t>(next):next};
+                if(read)memory.store(element,bits,k.read_port(port,width));
+                else k.write_port(port,width,static_cast<std::uint32_t>(memory.load(element,bits)));
+            }
+        }
+        return finish(0);
+    }
     const auto read_string=[&](std::uint64_t unicode)->std::u16string{
         if(!unicode)return {};const auto length=memory.load(GuestAddress{unicode},16),buffer=memory.load(GuestAddress{unicode+8},64);
         std::u16string text;for(std::uint64_t i=0;i<length/2;++i)text.push_back(static_cast<char16_t>(memory.load(GuestAddress{buffer+i*2},16)));return text;
@@ -137,12 +356,30 @@ std::optional<std::uint32_t> WindowsServices::invoke_kernel_api(GuestState& stat
             k.links[key]=device->first;return finish(status_success);
         }
         if(name=="IofCompleteRequest")return finish(0); // 同步完成：IoStatus 已由驅動寫入 IRP，由分派返回後讀取。
+        if(name=="ExVerifySuite"){
+            const auto suite=static_cast<std::uint32_t>(arg(0));
+            return finish(suite<32 && ((memory.load(GuestAddress{X64ARM_SHARED_SUITE_MASK},32)>>suite)&1U));
+        }
+        if(name=="MmIsThisAnNtAsSystem"){
+            const auto type=memory.load(GuestAddress{X64ARM_SHARED_PRODUCT_TYPE},32);
+            return finish(type==2 || type==3); // 網域控制站與伺服器
+        }
+        if(name=="IoIsWdmVersionAvailable"){
+            const auto version=((arg(0)&0xffU)<<8)|(arg(1)&0xffU);
+            return finish(version<=X64ARM_WDM_VERSION);
+        }
+        if(name=="RtlIsNtDdiVersionAvailable" || name=="RtlIsServicePackVersionInstalled"){
+            const auto version=static_cast<std::uint32_t>(arg(0));
+            const auto os=version>>16;
+            if(name=="RtlIsNtDdiVersionAvailable")return finish(os<=X64ARM_NT_VERSION_PAIR);
+            return finish(os==X64ARM_NT_VERSION_PAIR && ((version>>8)&0xffU)<=X64ARM_NT_SERVICE_PACK);
+        }
         if(name=="PsGetVersion"){
-            const auto info=allocate_heap(memory,0x120);if(!info)return finish(0);memory.fill(GuestAddress{info},0,0x120);memory.store(GuestAddress{info},32,0x11c);
-            (void)nested_service(state,memory,"ntdll.dll","RtlGetVersion",{info});
-            for(unsigned i=0;i<3;++i)if(arg(i))memory.store(GuestAddress{arg(i)},32,memory.load(GuestAddress{info+4+i*4},32));
-            if(arg(3))memory.fill(GuestAddress{arg(3)},0,16);
-            (void)free_heap(memory,info,state);return finish(0); // FALSE：非 checked build。
+            if(arg(0))memory.store(GuestAddress{arg(0)},32,windows_version_major);
+            if(arg(1))memory.store(GuestAddress{arg(1)},32,windows_version_minor);
+            if(arg(2))memory.store(GuestAddress{arg(2)},32,windows_version_build);
+            if(arg(3))memory.fill(GuestAddress{arg(3)},0,x86_?8:16);
+            return finish(0); // free build，沒有 Service Pack 說明字串。
         }
         if(name=="SeSinglePrivilegeCheck"){
             if(!(arg(1)&255))return finish(1); // KernelMode
@@ -152,26 +389,258 @@ std::optional<std::uint32_t> WindowsServices::invoke_kernel_api(GuestState& stat
             char text[160];std::snprintf(text,sizeof text,"核心驅動呼叫 KeBugCheckEx：0x%llx (0x%llx, 0x%llx, 0x%llx, 0x%llx)",static_cast<unsigned long long>(arg(0)),static_cast<unsigned long long>(arg(1)),static_cast<unsigned long long>(arg(2)),static_cast<unsigned long long>(arg(3)),static_cast<unsigned long long>(arg(4)));
             throw HostCallFault(text);
         }
+        if(name=="MmGetPhysicalAddress"){
+            auto address=arg(0);
+            for(const auto& [base,view]:k.io_mappings){
+                if(address>=base && address-base<view.size){
+                    arg.return_to(state,view.physical+(address-base),true);return {};
+                }
+            }
+            arg.return_to(state,k.physical_pages.physical(memory,address),true);return {};
+        }
+        if(name=="MmGetVirtualForPhysical"){
+            auto physical=arg(0);
+            if(auto va=k.physical_pages.virtual_address(memory,physical))return finish(va);
+            for(const auto& [base,view]:k.io_mappings)
+                if(physical>=view.physical && physical-view.physical<view.size)return finish(base+(physical-view.physical));
+            return finish(0);
+        }
+        if(name=="MmBuildMdlForNonPagedPool"){
+            k.physical_pages.build_nonpaged_mdl(memory,arg(0),x86_);
+            return finish(0);
+        }
+        if(name=="MmAdvanceMdl"){
+            const auto l=KernelMdlPages::layout(memory,arg(0),x86_);
+            const auto it=std::find_if(k.reserved_mappings.begin(),k.reserved_mappings.end(),
+                [&](const auto& item){return item.second.view.mdl==l.mdl;});
+            return finish(k.mdl_pages.advance(memory,l,static_cast<std::uint32_t>(arg(1)),
+                          it==k.reserved_mappings.end()?nullptr:&it->second.view));
+        }
+        if(name=="MmProbeAndLockPages" || name=="MmProbeAndLockSelectedPages" || name=="MmUnlockPages"){
+            std::uint32_t error=0;
+            try{
+                k.mdl_pages.rebind(memory);
+                const auto l=KernelMdlPages::layout(memory,arg(0),x86_);
+                if(name=="MmUnlockPages"){
+                    k.mdl_pages.unlock(memory,l);
+                }else{
+                    const bool selected=name=="MmProbeAndLockSelectedPages";
+                    const auto mode=static_cast<std::uint8_t>(arg(selected?2:1));
+                    const auto operation=arg(selected?3:2);
+                    if(mode>1 || operation>2 || (selected && !arg(1)))throw std::invalid_argument("鎖頁參數無效");
+                    const auto anchor=find_free_virtual_range(memory,l.span(),4096,65536,user_address_limit(),runtime_.next_virtual);
+                    if(!anchor)throw std::bad_alloc();
+                    const auto limit=mode?user_address_limit():(x86_?UINT64_C(1)<<32:UINT64_MAX);
+                    k.mdl_pages.lock(memory,k.physical_pages,l,anchor,selected?arg(1):0,limit,
+                                     operation?Access::Write:Access::Read);
+                    runtime_.next_virtual=anchor+l.span();
+                }
+                return finish(0);
+            }catch(const MemoryFault&){error=0xc0000005U;}
+            catch(const std::invalid_argument&){error=0xc000000dU;}
+            catch(const std::bad_alloc&){error=0xc000009aU;}
+            catch(const std::system_error&){error=0xc000009aU;}
+            begin_exception(state,memory,error,1,{});
+            enter_user_exception(state,memory);
+            return {};
+        }
+        if(name=="MmAllocateMappingAddress" || name=="MmAllocateMappingAddressEx"){
+            const auto bytes=arg(0),limit=user_address_limit();
+            const auto tag=static_cast<std::uint32_t>(arg(1));
+            const auto flags=name=="MmAllocateMappingAddressEx"?arg(2):0;
+            constexpr auto page=KernelPhysicalPages::page_size;
+            if(!bytes || !tag || flags>1 || bytes>limit || bytes>UINT64_MAX-(page-1))return finish(0);
+            const auto span=(bytes+page-1)&~(page-1);
+            if(span/page>UINT32_MAX)return finish(0);
+            const auto factor=flags?bytes/std::gcd(bytes,page):1;
+            if(factor>limit/page)return finish(0);
+            const auto base=find_free_virtual_range(memory,span,page*factor,65536,limit,runtime_.next_virtual);
+            if(!base)return finish(0);
+            try{
+                k.reserved_mappings.emplace(base,KernelDriverState::ReservedMapping{span,tag});
+                runtime_.virtual_regions.emplace(base,VirtualRegion{span,1U});
+                memory.reserve_virtual_range(GuestAddress{base},span);
+            }catch(const std::exception&){
+                runtime_.virtual_regions.erase(base);
+                k.reserved_mappings.erase(base);
+                return finish(0);
+            }
+            runtime_.next_virtual=base+span;
+            return finish(base);
+        }
+        if(name=="MmFreeMappingAddress"){
+            const auto base=arg(0);
+            auto entry=k.reserved_mappings.find(base);
+            if(entry!=k.reserved_mappings.end() && entry->second.tag==arg(1) && !entry->second.view.mdl){
+                memory.release_virtual_range(GuestAddress{base},entry->second.size);
+                runtime_.virtual_regions.erase(base);
+                k.reserved_mappings.erase(entry);
+            }
+            return finish(0);
+        }
+        if(name=="MmMapLockedPagesWithReservedMapping" || name=="MmUnmapReservedMapping"){
+            const bool map=name=="MmMapLockedPagesWithReservedMapping";
+            const auto address=arg(0),mdl=arg(2);
+            const auto base=address&~KernelPhysicalPages::mask;
+            const auto entry=map?k.reserved_mappings.find(base):
+                std::find_if(k.reserved_mappings.begin(),k.reserved_mappings.end(),[&](const auto& item){
+                    const auto& r=item.second;
+                    return r.view.mdl==mdl && (r.data==address || r.data+r.view.advanced==address);
+                });
+            if(entry==k.reserved_mappings.end() || entry->second.tag!=arg(1) || !mdl)return finish(0);
+            auto& range=entry->second;
+            const unsigned unit=x86_?4U:8U;
+            const auto bits=static_cast<std::uint8_t>(unit*8);
+            const GuestAddress flags_at{mdl+unit+2},mapped_at{mdl+3*unit};
+            std::uint64_t installed=0;
+            std::uint64_t span=0;
+            try{
+                if(map && (range.view.mdl || address!=base || arg(3)>5))return finish(0);
+                const auto flags=memory.load(flags_at,16);
+                memory.check(flags_at,2,Access::Write);
+                memory.check(mapped_at,unit,Access::Write);
+                if(!map){
+                    range.view.unmap(memory);
+                    memory.store(mapped_at,bits,0);
+                    memory.store(flags_at,16,flags&~0x221U);
+                    range.data=0;
+                    range.view={};
+                    return finish(0);
+                }
+                // 已有系統映射的 MDL 不能再次映射。部分 MDL 可繼承父描述元已鎖定的頁框。
+                if(!(flags&(0x02U|0x10U)) || (flags&(0x01U|0x04U)))return finish(0);
+                const auto length=memory.load(GuestAddress{mdl+5*unit},32);
+                const auto offset=memory.load(GuestAddress{mdl+5*unit+4},32);
+                if(!length || offset>KernelPhysicalPages::mask || offset+length>range.size)return finish(0);
+                span=(offset+length+KernelPhysicalPages::mask)&~KernelPhysicalPages::mask;
+                if(!memory.range_available(GuestAddress{base},span))return finish(0);
+                const auto l=KernelMdlPages::layout(memory,mdl,x86_);
+                if(KernelMdlPages::map_frames(memory,k.physical_pages,l,base))installed=length;
+                if(installed==length){
+                    // Windows 在 MDL 中保存頁首，回傳值則包含 ByteOffset。
+                    memory.store(mapped_at,bits,base);
+                    memory.store(flags_at,16,flags|0x01U|((flags&0x10U)?0x20U:0U));
+                    range.view={mdl,base,span,false};
+                    range.data=base+offset;
+                    return finish(range.data);
+                }
+            }catch(const std::exception&){
+                // PFN 陣列的後段可能未提交。先前建立的別名也須一起撤銷。
+            }
+            if(installed)memory.discard(GuestAddress{base},span);
+            return finish(0);
+        }
         if(name=="MmMapIoSpace"){
-            const auto physical=arg(0),size=arg(1);if(!size || size>16U*1024U*1024U || physical>UINT64_MAX-size)return finish(0);
+            const auto physical=arg(0),size=arg(1);
+            if(!size || physical>UINT64_MAX-size)return finish(0);
+            if(k.physical_pages.assigned_range(physical,size)){
+                auto offset=physical&KernelPhysicalPages::mask;
+                if(size>UINT64_MAX-offset)return finish(0);
+                auto base=find_free_virtual_range(memory,size+offset,65536,65536,user_address_limit(),runtime_.next_virtual);
+                std::optional<KernelPhysicalPages::View> mapped;
+                try{
+                    mapped=k.physical_pages.map(memory,physical,size,base?base+offset:0);
+                    if(!mapped)return finish(0);
+                    const auto storage=mapped->alias?KernelDriverState::IoStorage::Alias:KernelDriverState::IoStorage::Existing;
+                    k.io_mappings.emplace(mapped->address,KernelDriverState::IoView{size,physical,storage});
+                }catch(const std::exception&){
+                    if(mapped && mapped->alias)memory.discard(GuestAddress{mapped->address},size);
+                    return finish(0);
+                }
+                if(mapped->alias)runtime_.next_virtual=base+offset+size;
+                return finish(mapped->address);
+            }
+            if(size>16U*1024U*1024U)return finish(0);
             const auto bytes=physical_memory_snapshot(physical,static_cast<std::size_t>(size),memory);
             const auto address=allocate_heap(memory,size);if(!address)return finish(0);memory.write(GuestAddress{address},bytes);
-            k.io_mappings[address]=size;return finish(address);
+            try{k.io_mappings.emplace(address,KernelDriverState::IoView{size,physical,KernelDriverState::IoStorage::Heap});}
+            catch(...){(void)free_heap(memory,address,state);throw;}
+            return finish(address);
+        }
+        if(name=="MmUnmapLockedPages"){
+            const auto address=arg(0);
+            const auto l=KernelMdlPages::layout(memory,arg(1),x86_);
+            const auto flags=memory.load(GuestAddress{l.flags()},16);
+            auto view=k.mdl_pages.find_view(l.mdl,address);
+            if(view!=k.mdl_pages.views.end() && view->second.mdl==l.mdl){
+                const bool user=view->second.user;
+                view->second.unmap(memory);
+                k.mdl_pages.views.erase(view);
+                if(user)return finish(0);
+            }else if((flags&4) || ((flags&16) && !(flags&32)) || !(flags&1) ||
+                     memory.load(GuestAddress{l.mapped()},l.bits)!=address)return finish(0);
+            memory.store(GuestAddress{l.mapped()},l.bits,0);
+            memory.store(GuestAddress{l.flags()},16,flags&~0x221U);
+            return finish(0);
         }
         if(name=="MmMapLockedPagesSpecifyCache"){
-            // 使用者緩衝與驅動共用同一客體位址空間：已映射者回 MappedSystemVa，否則為 StartVa＋ByteOffset。
-            const auto mdl=arg(0);if(!mdl)return finish(0);
-            if(memory.load(GuestAddress{mdl+0xa},16)&1U)return finish(memory.load(GuestAddress{mdl+0x18},64));
-            return finish(memory.load(GuestAddress{mdl+0x20},64)+memory.load(GuestAddress{mdl+0x2c},32));
+            // 驅動與使用者緩衝共用客體位址空間；MDL 中指標與欄位偏移隨 ABI 改變。
+            const auto mdl=arg(0);
+            if(!mdl)return finish(0);
+            const unsigned unit=x86_?4:8;
+            const auto bits=static_cast<std::uint8_t>(unit*8);
+            const GuestAddress flags_at{mdl+unit+2},mapped_at{mdl+3*unit};
+            const auto flags=memory.load(flags_at,16);
+            const auto user=(arg(1)&255U)!=0;
+            if(!user && (flags&(0x01U|0x04U)))return finish(memory.load(mapped_at,bits));
+            const auto l=KernelMdlPages::layout(memory,mdl,x86_);
+            const auto pfn=(flags&(2|16)) && l.length?memory.load(GuestAddress{l.pfns()},bits):0;
+            if(k.mdl_pages.owns(mdl) || (pfn>=KernelPhysicalPages::first_frame && pfn<=UINT32_MAX &&
+                k.physical_pages.virtual_address(memory,pfn*4096+l.offset))){
+                k.mdl_pages.rebind(memory);
+                const auto span=l.span();
+                const auto preferred=user && arg(3)?arg(3)&~UINT64_C(65535):0;
+                const auto base=find_free_virtual_range(memory,span,preferred?65536:4096,65536,user_address_limit(),
+                                                        preferred?preferred:runtime_.next_virtual);
+                if(base && (!preferred || base==preferred)){
+                    const auto data=k.mdl_pages.map_view(memory,k.physical_pages,l,base,user,(arg(5)&0x40000000U)!=0);
+                    if(data){runtime_.next_virtual=base+span;return finish(data);}
+                }
+                if(user){
+                    begin_exception(state,memory,0xc000009aU,1,{});
+                    enter_user_exception(state,memory);
+                    return {};
+                }
+                if(arg(4))throw HostCallFault("無法映射已鎖定的實體頁");
+                return finish(0);
+            }
+            if(flags&(0x01U|0x04U))return finish(memory.load(mapped_at,bits));
+            const auto start=memory.load(GuestAddress{mdl+4*unit},bits);
+            const auto count=memory.load(GuestAddress{mdl+5*unit},32);
+            const auto offset=memory.load(GuestAddress{mdl+5*unit+4},32);
+            const auto address=start+offset;
+            bool available=start && address>=start && (!x86_ || address<=UINT32_MAX);
+            if(available && count){
+                try{memory.check(GuestAddress{address},count,Access::Read);}
+                catch(const MemoryFault&){available=false;}
+            }
+            if(!available){
+                if(arg(4))throw HostCallFault("無法建立核心 MDL 的客體位址映射");
+                return finish(0);
+            }
+            memory.store(mapped_at,bits,address);
+            memory.store(flags_at,16,flags|0x01U|((flags&0x10U)?0x20U:0U));
+            return finish(address);
         }
-        if(name=="MmUnmapIoSpace"){if(k.io_mappings.erase(arg(0)))(void)free_heap(memory,arg(0),state);return finish(0);}
+        if(name=="MmUnmapIoSpace"){
+            auto [begin,end]=k.io_mappings.equal_range(arg(0));
+            auto at=std::find_if(begin,end,[&](const auto& item){return item.second.size==arg(1);});
+            if(at!=end){
+                if(at->second.storage==KernelDriverState::IoStorage::Alias)memory.discard(GuestAddress{at->first},at->second.size);
+                else if(at->second.storage==KernelDriverState::IoStorage::Heap)(void)free_heap(memory,at->first,state);
+                k.io_mappings.erase(at);
+            }
+            return finish(0);
+        }
         if(name.starts_with("ExAllocatePool")){const auto size=std::max<std::uint64_t>(arg(1),1);const auto p=allocate_heap(memory,size);if(p)memory.fill(GuestAddress{p},0,static_cast<std::size_t>(size));return finish(p);}
         if(name.starts_with("ExFreePool") || name=="NdisFreeMemory"){if(arg(0))(void)free_heap(memory,arg(0),state);return finish(0);}
         if(name=="KeGetCurrentIrql")return finish(0); // PASSIVE_LEVEL：IRP 分派與 DriverEntry 皆在呼叫端執行緒。
         if(name=="DbgPrint"){std::fprintf(stderr,"[kernel] DbgPrint %s\n",read_ansi(memory,arg(0),1024).c_str());return finish(0);}
-        if(name=="HalGetBusDataByOffset" || name=="HalSetBusDataByOffset"){
-            const bool set=name=="HalSetBusDataByOffset";const auto type=static_cast<std::uint32_t>(arg(0)),bus=static_cast<std::uint32_t>(arg(1)),slot=static_cast<std::uint32_t>(arg(2));
-            const auto buffer=arg(3);const auto offset=static_cast<std::uint32_t>(arg(4)),length=static_cast<std::uint32_t>(arg(5));
+        if(name.starts_with("HalGetBusData") || name.starts_with("HalSetBusData")){
+            const bool set=name.starts_with("HalSet");const auto type=static_cast<std::uint32_t>(arg(0)),bus=static_cast<std::uint32_t>(arg(1)),slot=static_cast<std::uint32_t>(arg(2));
+            const auto buffer=arg(3);const bool by_offset=name.ends_with("ByOffset");
+            const auto offset=by_offset?static_cast<std::uint32_t>(arg(4)):0U;
+            const auto length=static_cast<std::uint32_t>(arg(by_offset?5:4));
             if(type!=4 || bus>255 || offset>=256 || !buffer)return finish(0); // 只有 PCIConfiguration。
             const auto device=slot&31U,function=(slot>>5)&7U;const auto count=std::min<std::uint32_t>(length,256-offset);
             if(pci_config_read(bus,device,function,0,2)==0xffffU){
@@ -229,28 +698,17 @@ bool WindowsServices::emulate_kernel_instruction(GuestState& state,GuestMemory& 
     const auto op=code[at];
     const auto rax=state.reg(Gpr::Rax);
     const auto port_width=[&](bool byte){return byte?1U:operand16?2U:4U;};
-    const auto read_port=[&](std::uint32_t port,unsigned width)->std::uint32_t{
-        // PCI 設定機制 #1：0xCF8 鎖存位址，0xCFC–0xCFF 為資料視窗。
-        if(port==0xcf8 && width==4)return k.pci_address;
-        if(port>=0xcfc && port<=0xcff){
-            if(!(k.pci_address&0x80000000U))return width>=4?UINT32_MAX:(1U<<(width*8))-1U;
-            const auto bus=(k.pci_address>>16)&255U,device=(k.pci_address>>11)&31U,function=(k.pci_address>>8)&7U,offset=(k.pci_address&0xfcU)+(port-0xcfc);
-            std::uint32_t value=0;for(unsigned i=0;i<width;++i)value|=pci_config_read(bus,device,function,offset+i,1)<<(i*8);return value;
-        }
-        return width>=4?UINT32_MAX:(1U<<(width*8))-1U;
-    };
-    const auto write_port=[&](std::uint32_t port,unsigned width,std::uint32_t value){if(port==0xcf8 && width==4)k.pci_address=value&0x80fffffcU;};
     const auto store_result=[&](unsigned width,std::uint32_t value){
         if(width==4)state.reg(Gpr::Rax)=value; // 32 位寫入清除上半部。
         else if(width==2)state.reg(Gpr::Rax)=(rax&~std::uint64_t{0xffff})|value;
         else state.reg(Gpr::Rax)=(rax&~std::uint64_t{0xff})|value;
     };
-    const auto dx=static_cast<std::uint32_t>(state.reg(Gpr::Rdx)&0xffffU);
+    const auto dx=static_cast<std::uint16_t>(state.reg(Gpr::Rdx));
     std::size_t size=0;
-    if(op==0xe4 || op==0xe5){if(at+1>=length)return false;store_result(port_width(op==0xe4),read_port(code[at+1],port_width(op==0xe4)));size=at+2;}
-    else if(op==0xec || op==0xed){store_result(port_width(op==0xec),read_port(dx,port_width(op==0xec)));size=at+1;}
-    else if(op==0xe6 || op==0xe7){if(at+1>=length)return false;write_port(code[at+1],port_width(op==0xe6),static_cast<std::uint32_t>(rax));size=at+2;}
-    else if(op==0xee || op==0xef){write_port(dx,port_width(op==0xee),static_cast<std::uint32_t>(rax));size=at+1;}
+    if(op==0xe4 || op==0xe5){if(at+1>=length)return false;store_result(port_width(op==0xe4),k.read_port(code[at+1],port_width(op==0xe4)));size=at+2;}
+    else if(op==0xec || op==0xed){store_result(port_width(op==0xec),k.read_port(dx,port_width(op==0xec)));size=at+1;}
+    else if(op==0xe6 || op==0xe7){if(at+1>=length)return false;k.write_port(code[at+1],port_width(op==0xe6),static_cast<std::uint32_t>(rax));size=at+2;}
+    else if(op==0xee || op==0xef){k.write_port(dx,port_width(op==0xee),static_cast<std::uint32_t>(rax));size=at+1;}
     else if(op==0xfa || op==0xfb){size=at+1;} // CLI／STI：驅動在呼叫端執行緒以 PASSIVE_LEVEL 執行，不改變宿主中斷。
     else if(op==0x0f && at+1<length && (code[at+1]==0x09 || code[at+1]==0x08)){size=at+2;} // WBINVD／INVD：宿主快取一致。
     else if(op==0x0f && at+2<length && code[at+1]==0x20 && (code[at+2]&0xc0U)==0xc0U && ((code[at+2]>>3)&7U)==0 && (rex&4U)){
@@ -276,9 +734,9 @@ std::optional<WindowsServices::ObjectMetadata> WindowsServices::kernel_device_me
     if(!kernel_device_handle(handle))return {};const auto& file=kernel_->files.at(handle);
     ObjectMetadata out;out.access=file.access;out.handles=1;out.pointers=1;out.identity=file.file_object;return out;
 }
-std::uint64_t WindowsServices::kernel_irp(GuestMemory& memory,std::uint8_t major,std::uint64_t device,std::uint64_t file_object){
-    const auto block=allocate_heap(memory,irp_size+stack_size+mdl_size+security_context_size);if(!block)throw std::bad_alloc();
-    memory.fill(GuestAddress{block},0,static_cast<std::size_t>(irp_size+stack_size+mdl_size+security_context_size));
+std::uint64_t WindowsServices::kernel_irp(GuestMemory& memory,std::uint8_t major,std::uint64_t device,std::uint64_t file_object,std::uint64_t pfn_bytes){
+    const auto block=allocate_heap(memory,irp_size+stack_size+mdl_size+security_context_size+pfn_bytes);if(!block)throw std::bad_alloc();
+    memory.fill(GuestAddress{block},0,static_cast<std::size_t>(irp_size+stack_size+mdl_size+security_context_size+pfn_bytes));
     const auto stack=block+irp_size;
     memory.store(GuestAddress{block},16,6);memory.store(GuestAddress{block+2},16,static_cast<std::uint16_t>(irp_size+stack_size));
     memory.store(GuestAddress{block+0x40},8,1); // RequestorMode=UserMode
@@ -364,7 +822,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_kernel_device_io(GuestState
     const auto input_size=static_cast<std::uint32_t>(arg(nt?7:3)),output_size=static_cast<std::uint32_t>(arg(nt?9:5));
     const auto fail=[&](std::uint32_t error){last_error_=error;arg.return_to(state,nt?0xc000000dU:0U);return std::optional<std::uint32_t>{};};
     if(!nt && !arg(6) && !arg(7))return fail(87);if((input_size && !input) || (output_size && !output))return fail(998);
-    const auto method=code&3U;const auto irp=kernel_irp(memory,0xe,file.device,file.file_object);const auto stack=irp+irp_size;
+    const auto method=code&3U;
+    const bool direct=(method==1 || method==2) && output_size;
+    if(direct){
+        try{memory.check(GuestAddress{output},output_size,Access::Read);
+            if(method==2)memory.check(GuestAddress{output},output_size,Access::Write);}
+        catch(const MemoryFault&){return fail(998);}
+    }
+    const auto pfn_bytes=direct?(((output&4095U)+output_size+4095U)>>12)*8:0;
+    const auto irp=kernel_irp(memory,0xe,file.device,file.file_object,pfn_bytes);const auto stack=irp+irp_size;
     const auto id=k.next_request++;auto& request=k.requests[id];request.kind=KernelDriverState::Request::Kind::Control;request.irps={irp};request.nt=nt;
     request.output=output;request.output_size=output_size;request.code=code;request.device=file.device;
     if(nt){request.iosb=arg(4);request.event=arg(1);}else{request.returned=arg(6);request.overlapped=arg(7);}
@@ -375,8 +841,27 @@ std::optional<std::uint32_t> WindowsServices::invoke_kernel_device_io(GuestState
         if(size){system_buffer=allocate_heap(memory,size);if(!system_buffer){k.requests.erase(id);(void)free_heap(memory,irp,state);return fail(8);}
             memory.fill(GuestAddress{system_buffer},0,size);if(input_size){std::vector<std::uint8_t> bytes(input_size);memory.read(GuestAddress{input},bytes);memory.write(GuestAddress{system_buffer},bytes);}}
         if(method!=0 && output_size){
-            const auto mdl=irp+irp_size+stack_size;memory.store(GuestAddress{mdl+8},16,mdl_size);memory.store(GuestAddress{mdl+0xa},16,0x5); // MAPPED_TO_SYSTEM_VA|SOURCE_IS_NONPAGED_POOL
-            memory.store(GuestAddress{mdl+0x18},64,output);memory.store(GuestAddress{mdl+0x20},64,output&~std::uint64_t{4095});memory.store(GuestAddress{mdl+0x28},32,output_size);memory.store(GuestAddress{mdl+0x2c},32,static_cast<std::uint32_t>(output&4095U));
+            const auto mdl=irp+irp_size+stack_size;memory.store(GuestAddress{mdl+8},16,mdl_size+pfn_bytes);
+            memory.store(GuestAddress{mdl+0x20},64,output&~UINT64_C(4095));
+            memory.store(GuestAddress{mdl+0x28},32,output_size);
+            memory.store(GuestAddress{mdl+0x2c},32,output&4095);
+            const auto l=KernelMdlPages::layout(memory,mdl,false);
+            try{
+                k.mdl_pages.rebind(memory);
+                const auto anchor=find_free_virtual_range(memory,l.span(),4096,65536,user_address_limit(),runtime_.next_virtual);
+                if(!anchor)throw std::bad_alloc();
+                k.mdl_pages.lock(memory,k.physical_pages,l,anchor,0,user_address_limit(),method==2?Access::Write:Access::Read);
+                const auto view=find_free_virtual_range(memory,l.span(),4096,65536,user_address_limit(),anchor+l.span());
+                if(!k.mdl_pages.map_view(memory,k.physical_pages,l,view,false,false))throw std::bad_alloc();
+                runtime_.next_virtual=view+l.span();
+                request.direct_mdl=mdl;
+            }catch(const std::exception& error){
+                if(k.mdl_pages.owns(mdl))k.mdl_pages.unlock(memory,l);
+                if(system_buffer)(void)free_heap(memory,system_buffer,state);
+                k.requests.erase(id);
+                (void)free_heap(memory,irp,state);
+                return fail(dynamic_cast<const MemoryFault*>(&error)?998:8);
+            }
             memory.store(GuestAddress{irp+8},64,mdl);
         }
     }else memory.store(GuestAddress{stack+0x20},64,input);
@@ -403,7 +888,12 @@ std::optional<std::uint32_t> WindowsServices::resume_kernel_request(GuestState& 
     auto& k=kernel_state();auto request=std::move(k.requests.at(id));k.requests.erase(id);
     const auto status=static_cast<std::uint32_t>(value);
     const auto dos=[&](std::uint32_t code){return static_cast<std::uint32_t>(nested_service(state,memory,"ntdll.dll","RtlNtStatusToDosError",{code}));};
-    const auto release=[&]{for(const auto irp:request.irps)(void)free_heap(memory,irp,state);if(request.system_buffer)(void)free_heap(memory,request.system_buffer,state);};
+    const auto release=[&]{
+        if(request.direct_mdl && k.mdl_pages.owns(request.direct_mdl))
+            k.mdl_pages.unlock(memory,KernelMdlPages::layout(memory,request.direct_mdl,false));
+        for(const auto irp:request.irps)(void)free_heap(memory,irp,state);
+        if(request.system_buffer)(void)free_heap(memory,request.system_buffer,state);
+    };
     using Kind=KernelDriverState::Request::Kind;
     if(request.kind==Kind::Entry || request.kind==Kind::Unload){
         auto& driver=k.drivers.at(fold(request.service));const bool entry=request.kind==Kind::Entry;const bool ok=!entry || nt_success(status);

@@ -2365,7 +2365,8 @@ void MetalGl::graphics_present(const GraphicsView& v){@autoreleasepool{
             // 只有內插器建立成功的表面才強制垂直同步並停用立即呈現；不支援時維持程式原本的呈現間隔。
             if(interpolation_){finish_immediate_present();interpolation_active_.store(true,std::memory_order_release);layer_.displaySyncEnabled=YES;}
         }
-        if(interpolation_){
+        interpolation_drop_=interpolation_skip();
+        if(interpolation_ && !interpolation_drop_){
             // 診斷：X64ARM_PRESENT_INTERPOLATION_SYNC=1 時先等來源平面在 GPU 上完成，再編入內插（分辨內插器是否在命令緩衝執行前就讀取來源）。
             static const bool sync=[] {const char* text=std::getenv("X64ARM_PRESENT_INTERPOLATION_SYNC");return text && std::string_view(text)=="1";}();
             if(!sync)interpolated_=interpolation_->encode(commands_,texture);

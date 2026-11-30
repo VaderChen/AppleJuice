@@ -748,11 +748,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_path_extra(GuestState& stat
                     static_cast<GuestMemory*>(ctx)->store(GuestAddress{at},static_cast<std::uint8_t>(width*8),value);
                 }));
         }
-        if(name.starts_with("PathGetDriveNumber")){
-            const int number=shell_drive_number(&memory,arg(0),unit,
+        if(name.starts_with("PathGetDriveNumber") || name.starts_with("PathIsNetworkPath")){
+            const bool network=name.starts_with("PathIsNetworkPath");
+            const auto query=network?shell_network_drive:shell_drive_number;
+            const int number=query(&memory,arg(0),unit,
                 [](void* ctx,unsigned long long at,unsigned width)->unsigned{
                     return static_cast<unsigned>(static_cast<GuestMemory*>(ctx)->load(GuestAddress{at},static_cast<std::uint8_t>(width*8)));
                 });
+            if(network){
+                if(number<0)return done(number==ShellNetworkUNC);
+                return done(nested_service(state,memory,"shell32.dll","IsNetDrive",{static_cast<unsigned>(number)}));
+            }
             return done(static_cast<std::uint32_t>(number));
         }
         if(name.starts_with("PathIsUNC") || name.starts_with("PathIsRelative")){
@@ -840,11 +846,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_path_extra(GuestState& stat
             auto rest=to.substr(common);if(!rest.empty() && rest.front()!=u'\\')rest.insert(rest.begin(),u'\\');
             result=ups?result+rest:u"."+rest;if(result.size()>=260)return done(0);
             write(arg(0),result);return done(1);
-        }
-        if(name.starts_with("PathIsNetworkPath")){
-            const auto path=read(arg(0));if(path.starts_with(u"\\\\"))return done(1);if(!drive(path))return done(0);
-            GuestScratch temporary(*this,memory,state);const auto text=temporary.text(std::u16string{path[0],u':',u'\\'});if(!text)return done(0);
-            return done(host("GetDriveTypeW",{text})==4?1U:0U); // DRIVE_REMOTE
         }
         if(name.starts_with("PathIsLFNFileSpec")){
             // 不符合 8.3（主檔名 1～8、副檔名 0～3、無空白、至多一個點）即為長檔名。

@@ -22,17 +22,7 @@
                 };
                 for(unsigned face=0;face<source->height;++face){
                     const std::array ids{ix[face*3],ix[face*3+1],ix[face*3+2]};
-                    std::array<Vector,3> points{p[ids[0]],p[ids[1]],p[ids[2]]},n{normalize(normals[ids[0]]),normalize(normals[ids[1]]),normalize(normals[ids[2]])};
-                    Vector edge[3][3]{},middle{},normal_edge[3][3]{};
-                    for(unsigned a=0;a<3;++a)for(unsigned b=0;b<3;++b)if(a!=b){
-                        const auto delta=subtract(points[b],points[a]);const auto projection=dot3(delta,n[a]);
-                        for(unsigned c=0;c<3;++c){edge[a][b][c]=(2*points[a][c]+points[b][c]-projection*n[a][c])/3;middle[c]+=edge[a][b][c]/6;}
-                        const auto length=dot3(delta,delta);Vector sum{};for(unsigned c=0;c<3;++c)sum[c]=n[a][c]+n[b][c];
-                        const auto correction=length>0?2*dot3(delta,sum)/length:0;
-                        for(unsigned c=0;c<3;++c)normal_edge[a][b][c]=sum[c]-correction*delta[c];
-                        normal_edge[a][b]=normalize(normal_edge[a][b]);
-                    }
-                    for(unsigned c=0;c<3;++c)middle[c]=1.5F*middle[c]-(points[0][c]+points[1][c]+points[2][c])/6;
+                    const rtpatch::PnTriangle triangle({p[ids[0]],p[ids[1]],p[ids[2]]},{normals[ids[0]],normals[ids[1]],normals[ids[2]]});
                     const auto vertex=[&](unsigned row,unsigned column){return static_cast<unsigned>(face*per_face+std::uint64_t(row)*(count+1)-std::uint64_t(row)*(row?row-1:0)/2+column);};
                     for(unsigned row=0;row<=count;++row)for(unsigned column=0;column<=count-row;++column){
                         const std::array weights{float(count-row-column)/count,float(column)/count,float(row)/count};
@@ -43,12 +33,9 @@
                             if(type<=3){
                                 Vector value{};
                                 if(usage==0 && !index){
-                                    for(unsigned c=0;c<3;++c){value[c]=6*weights[0]*weights[1]*weights[2]*middle[c];
-                                        for(unsigned a=0;a<3;++a){value[c]+=weights[a]*weights[a]*weights[a]*points[a][c];for(unsigned b=0;b<3;++b)if(a!=b)value[c]+=3*weights[a]*weights[a]*weights[b]*edge[a][b][c];}}
-                                    value[3]=1;
+                                    value=triangle.position(weights);
                                 }else if(usage==3 && !index){
-                                    for(unsigned c=0;c<3;++c)for(unsigned a=0;a<3;++a){value[c]+=(u(3)?weights[a]*weights[a]:weights[a])*n[a][c];if(u(3))for(unsigned b=a+1;b<3;++b)value[c]+=2*weights[a]*weights[b]*normal_edge[a][b][c];}
-                                    value=normalize(value);
+                                    value=triangle.normal(weights,u(3)!=0);
                                 }else for(unsigned c=0;c<=type;++c)for(unsigned a=0;a<3;++a)value[c]+=weights[a]*real(word(input->pixels,std::size_t(ids[a])*source->stream_stride+offset+c*4));
                                 for(unsigned c=0;c<=type;++c)put(vb->pixels,destination+offset+c*4,bits(value[c]));
                             }else for(unsigned c=0;c<4;++c){float value=0;for(unsigned a=0;a<3;++a)value+=weights[a]*input->pixels[std::size_t(ids[a])*source->stream_stride+offset+c];vb->pixels[destination+offset+c]=static_cast<std::uint8_t>(std::clamp(std::lround(value),0L,255L));}

@@ -31,7 +31,7 @@ namespace x64arm {
 namespace {
 // 與虛擬 Windows 的本機帳號／電腦名稱一致；沒有網域加入或 AD 升級作業。
 struct VirtualDomainState {
-    std::u16string_view computer{u"X64ARM"};
+    std::u16string_view computer{guest_computer_name};
     std::uint32_t join_status{1},role{},flags{},upgrade{},operation{};
 };
 constexpr VirtualDomainState virtual_domain;
@@ -901,7 +901,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
         if(type>7 || !size)last_error_=87;
         else {
             // 客體目前是獨立的虛擬電腦，沒有設定 DNS 網域或叢集名稱。
-            const auto bytes=encode(type==2 || type==6?u"":u"X64ARM");
+            const auto bytes=encode(type==2 || type==6?u"":guest_computer_name);
             const auto required=bytes.size()/(wide?2U:1U);
             const auto capacity=memory.load(GuestAddress{size},32);
             memory.check(GuestAddress{size},4,Access::Write);

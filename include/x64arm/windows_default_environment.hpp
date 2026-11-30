@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include "x64arm/unicode.hpp"
 namespace x64arm {
+inline constexpr char16_t guest_computer_name[]=u"X64ARM";
 using GuestEnvironment=std::map<std::u16string,std::pair<std::u16string,std::u16string>>;
 // 環境名稱與 Win32 共用 ASCII 大小寫契約；未知名稱保留原文，不遞迴展開。
 inline std::u16string expand_guest_environment(std::u16string_view source,const GuestEnvironment& environment){

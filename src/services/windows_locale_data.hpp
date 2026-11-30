@@ -10,6 +10,7 @@
 namespace x64arm {
 // 與 IsValidLocaleName 使用同一份 Windows 名稱／宿主地區對照。
 bool windows_locale_name_valid(std::u16string_view name);
+std::optional<std::uint32_t> windows_resolved_locale_id(std::uint32_t id);
 // 與語言群組列舉共用已安裝的 NLS 目錄；bit 0 對應 LGRPID 1。
 std::uint32_t windows_nls_language_group_mask();
 // Shell 與 NLS 使用相同的語系排序；回傳負值、零或正值。

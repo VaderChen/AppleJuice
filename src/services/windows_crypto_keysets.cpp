@@ -1,6 +1,11 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/private_key_store.hpp"
+#include "x64arm/registry_store.hpp"
+#include "x64arm/security_descriptor.hpp"
 #include "legacy_crypto_catalog.hpp"
+#include "legacy_rsa_generation.hpp"
+#include "clr_signing_image.hpp"
+#include "x64arm/unicode.hpp"
 #include <openssl/evp.h>
 namespace x64arm {
 PrivateKeyStoreContext WindowsServices::private_key_context(std::string user_sid){initialize_tokens();return {filesystem_,user_sid.empty()?token_user_sid_string(effective_token_id()):std::move(user_sid)};}
@@ -56,4 +61,6 @@ bool WindowsServices::store_crypto_user_key(std::uint64_t handle,std::uint32_t s
     });if(status){last_error_=status;return false;}}
     runtime_.legacy_crypto_user_keys.insert_or_assign({handle,spec},key);return true;
 }
+#include "windows_clr_key_pairs.inc"
+#include "windows_clr_signing.inc"
 }

@@ -4,12 +4,21 @@
 #include "x64arm/registry_store.hpp"
 #include "x64arm/security_descriptor.hpp"
 #include "iphelper_legacy.hpp"
+#include "netio_interface_name.h"
+#include "netio_mib.h"
+#include "token_elevation.hpp"
+#include <bit>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include "ipv4_prefix.h"
 #include "http_proxy_configuration.hpp"
 #include "x64arm/dhcp_lease.hpp"
 #include "../platform/network_statistics.hpp"
 #include <arpa/inet.h>
 #include <ifaddrs.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include "x64arm/shared_event.hpp"
 #include <net/if.h>
 #include <resolv.h>
 #include <sys/ioctl.h>
@@ -18,7 +27,10 @@
 #if defined(__APPLE__)
 #include <net/if_dl.h>
 #include <net/route.h>
+#include <netinet/tcp.h>
+#include <netinet/tcp_fsm.h>
 #include <netinet/in.h>
+#include <netinet6/in6_var.h>
 #include <sys/sysctl.h>
 #include <notify.h>
 #else
@@ -38,7 +50,45 @@
 namespace x64arm {
 namespace {
 std::uint64_t interface_luid(const NetworkInterface& item){return (std::uint64_t{item.type}<<48)|(std::uint64_t{item.index}<<24);}
-constexpr unsigned unicast_row_size=80;
+std::uint64_t read_interface_name(const GuestMemory& memory,std::uint64_t address,bool wide){
+    char name[257];
+    if(!address)return 0;
+    for(unsigned i=0;i<sizeof name;i++){
+        auto unit=memory.load(GuestAddress{address+i*(wide?2u:1u)},wide?16:8);
+        if(unit>127)return 0;
+        name[i]=static_cast<char>(unit);
+        if(!unit)return netio_parse_name(name);
+    }
+    return 0;
+}
+unsigned write_interface_name(GuestMemory& memory,std::uint64_t address,std::uint64_t length,bool wide,std::uint64_t luid){
+    char name[32];
+    auto size=netio_format_name(luid,name);
+    if(!size || !address)return 87;
+    if(size>length)return 8;
+    if(wide)memory.write(GuestAddress{address},utf16_bytes(utf8_to_utf16(name)));
+    else memory.write(GuestAddress{address},{reinterpret_cast<const std::uint8_t*>(name),size});
+    return 0;
+}
+std::uint64_t mib_status(const WindowsServiceDescriptor& service,std::uint64_t error){
+    if(service.family!="netio.sys" || !error)return error;
+    switch(error){
+    case 2:case 1168:return 0xc0000225u; // STATUS_NOT_FOUND
+    case 6:return 0xc0000008u; // STATUS_INVALID_HANDLE
+    case 5:return 0xc0000022u; // STATUS_ACCESS_DENIED
+    case 67:return 0xc00000ccu; // STATUS_BAD_NETWORK_NAME
+    case 5010:return 0xc000022bu; // STATUS_OBJECTID_EXISTS
+    case 13:return 0xc000003eu; // STATUS_DATA_ERROR
+    case 31:return 0xc0000001u; // STATUS_UNSUCCESSFUL
+    case 50:return 0xc00000bbu; // STATUS_NOT_SUPPORTED
+    case 1231:return 0xc000023cu; // STATUS_NETWORK_UNREACHABLE
+    case 1237:return 0xc000022du; // STATUS_RETRY
+    case 997:return 0x103u; // STATUS_PENDING
+    case 998:return 0xc0000005u; // STATUS_ACCESS_VIOLATION
+    default:return netio_identity_status(true,static_cast<unsigned>(error));
+    }
+}
+constexpr unsigned unicast_row_size=netio_unicast_size;
 std::array<std::uint8_t,unicast_row_size> unicast_row(const NetworkInterface& item,const InterfaceAddress& address){
     std::array<std::uint8_t,unicast_row_size> bytes{};
     const auto put=[&](unsigned at,std::uint64_t value,unsigned width=4){for(unsigned i=0;i<width;++i)bytes[at+i]=static_cast<std::uint8_t>(value>>(8*i));};
@@ -55,7 +105,7 @@ std::array<std::uint8_t,unicast_row_size> unicast_row(const NetworkInterface& it
 std::array<std::uint8_t,16> interface_guid(const NetworkInterface& item){
     return network_interface_guid(item.name);
 }
-std::vector<std::uint8_t> interface_row(const NetworkInterface& item){
+std::vector<std::uint8_t> interface_row(const NetworkInterface& item,bool statistics){
     std::vector<std::uint8_t> bytes(1352);const auto put=[&](unsigned at,std::uint64_t value,unsigned count){for(unsigned i=0;i<count;++i)bytes[at+i]=static_cast<std::uint8_t>(value>>(i*8));};
     put(0,interface_luid(item),8);put(8,item.index,4);const auto guid=interface_guid(item);std::copy(guid.begin(),guid.end(),bytes.begin()+12);
     const auto name=utf16_bytes(utf8_to_utf16(item.name).substr(0,256));std::copy(name.begin(),name.end(),bytes.begin()+28);
@@ -66,7 +116,7 @@ std::vector<std::uint8_t> interface_row(const NetworkInterface& item){
     put(1144,item.type==24?1:item.type==131?3:2,4);put(1148,0,4);
     bytes[1152]=static_cast<std::uint8_t>((item.hardware?5:0)|(item.media_state==2?16:0));
     put(1156,item.status,4);put(1160,item.admin_status,4);put(1164,item.media_state,4);put(1184,1,4);
-    put(1192,item.speed,8);put(1200,item.speed,8);for(unsigned i=0;i<item.statistics.size();++i)put(1208+i*8,item.statistics[i],8);return bytes;
+    put(1192,item.speed,8);put(1200,item.speed,8);if(statistics)for(unsigned i=0;i<item.statistics.size();++i)put(1208+i*8,item.statistics[i],8);return bytes;
 }
 std::vector<std::uint8_t> socket_bytes(const sockaddr* value) {
     if (!value) return {};
@@ -101,6 +151,8 @@ std::optional<std::vector<std::uint8_t>> ipv4_snapshot(){
 // 宿主網路設定變更：configd 於介面、位址、路由或 DNS 變更時發出此通知；
 // notify_check 只讀共享記憶體不進核心，可在每次查詢時核對。無法登錄時每次查詢都視為已變更。
 std::uint64_t host_network_generation() {
+    static std::mutex lock;
+    const std::lock_guard guard(lock);
 #if defined(__APPLE__)
     static int token=NOTIFY_TOKEN_INVALID;
     static const bool registered=::notify_register_check("com.apple.system.config.network_change",&token)==NOTIFY_STATUS_OK;
@@ -143,11 +195,48 @@ void refresh_interface_statistics(std::vector<NetworkInterface>& interfaces) {
     }
 #endif
 }
+// macOS 的 IPv6 任播標記屬於個別位址；同一張介面可同時有單播與任播。
+using NativeAnycast=std::map<std::string,std::set<std::vector<std::uint8_t>>,std::less<>>;
+using NativeDadStates=std::map<std::pair<std::string,std::vector<std::uint8_t>>,unsigned>;
+thread_local NativeDadStates native_dad_states;
+const NativeAnycast* native_anycast(std::uint64_t generation,const ifaddrs* list=nullptr){
+    struct Cache{std::optional<std::uint64_t> generation;NativeAnycast addresses;};
+    static thread_local Cache cache;
+    if(!list && cache.generation==generation)return &cache.addresses;
+    NativeAnycast result;NativeDadStates dad;
+#if defined(__APPLE__)
+    ifaddrs* owned=nullptr;
+    if(!list){if(::getifaddrs(&owned))return nullptr;list=owned;}
+    struct Release{ifaddrs* p;~Release(){if(p)::freeifaddrs(p);}} release{owned};
+    const int fd=::socket(AF_INET6,SOCK_DGRAM,0);
+    struct Close{int fd;~Close(){if(fd>=0)::close(fd);}} close{fd};
+    for(const auto* entry=list;entry;entry=entry->ifa_next){
+        if(!entry->ifa_addr || entry->ifa_addr->sa_family!=AF_INET6 || !entry->ifa_name)continue;
+        in6_ifreq req{};std::strncpy(req.ifr_name,entry->ifa_name,sizeof(req.ifr_name)-1);
+        std::memcpy(&req.ifr_ifru.ifru_addr,entry->ifa_addr,sizeof(sockaddr_in6));
+        if(fd<0)return nullptr;
+        if(::ioctl(fd,SIOCGIFAFLAG_IN6,&req)){
+            if(errno==EADDRNOTAVAIL || errno==ENXIO || errno==ENODEV)continue;
+            return nullptr;
+        }
+        const auto flags=req.ifr_ifru.ifru_flags6;
+        auto address=socket_bytes(entry->ifa_addr);clear_embedded_scope(address);
+        if(flags&(IN6_IFF_DUPLICATED|IN6_IFF_TENTATIVE|IN6_IFF_DEPRECATED))
+            dad[{entry->ifa_name,address}]=(flags&IN6_IFF_DUPLICATED)?2u:(flags&IN6_IFF_TENTATIVE)?1u:3u;
+        if(req.ifr_ifru.ifru_flags6&IN6_IFF_ANYCAST){
+            auto bytes=socket_bytes(entry->ifa_addr);clear_embedded_scope(bytes);
+            result[entry->ifa_name].insert(std::move(bytes));
+        }
+    }
+#endif
+    native_dad_states=std::move(dad);cache.addresses=std::move(result);cache.generation=generation;return &cache.addresses;
+}
 bool capture(NetworkConfiguration& result) {
     startup_profile::Scope phase("network_startup","capture",true);
     const auto generation=host_network_generation();
     ifaddrs* list=nullptr;if (::getifaddrs(&list)!=0) return false;
     struct FreeList {ifaddrs* value;~FreeList(){::freeifaddrs(value);}} cleanup{list};
+    const auto* anycast=native_anycast(generation,list);
     std::map<std::string,NetworkInterface> interfaces;
     const auto control=::socket(AF_INET,SOCK_DGRAM,0);
     struct CloseSocket {int value;~CloseSocket(){if(value>=0)::close(value);}} socket{control};
@@ -166,6 +255,14 @@ bool capture(NetworkConfiguration& result) {
 
         auto bytes=socket_bytes(entry->ifa_addr);
         if (!bytes.empty()) {
+            if(bytes[0]==23 && anycast){
+                const auto it=anycast->find(item.name);
+                if(it!=anycast->end()){
+                    auto canonical=bytes;clear_embedded_scope(canonical);
+                    if(it->second.contains(canonical))continue;
+                }
+            }
+            clear_embedded_scope(bytes);
             const auto mask=socket_bytes(entry->ifa_netmask);unsigned prefix=0;
             if (!mask.empty()) {
                 const auto begin=bytes[0]==2?4U:8U,end=bytes[0]==2?8U:24U;bool ended=false;
@@ -319,7 +416,6 @@ NetworkRoute query_route(const NetworkConfiguration& config,std::uint64_t luid,s
 #endif
     return result;
 }
-#include "windows_ip_neighbors.inc"
 #include "windows_route_table.inc"
 }
 bool snapshot_network_configuration(NetworkConfiguration& result){return capture(result);}
@@ -335,7 +431,7 @@ void WindowsServices::poll_address_notifications(GuestMemory& memory){
     for(auto& [handle,watch]:address_notifications_){
         (void)handle;if(!watch.pending)continue;
         auto& snapshot=watch.routes?routes:addresses;auto& read=watch.routes?routes_read:addresses_read;
-        if(!read){snapshot=watch.routes?ipv4_route_snapshot():ipv4_snapshot();read=true;}
+        if(!read){snapshot=watch.routes?ipv4_route_snapshot():ipv4_unicast_snapshot();read=true;}
         if(!snapshot || watch.snapshot==*snapshot)continue;watch.pending=false;
         memory.store(GuestAddress{watch.overlapped},x86_?32:64,0);
         if(const auto e=runtime_.wait_objects.find(watch.event);e!=runtime_.wait_objects.end())e->second.set_signal(true);
@@ -347,55 +443,102 @@ std::span<const WindowsServiceDescriptor> network_config_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"iphlpapi.dll","GetAdaptersAddresses",5},{"iphlpapi.dll","GetExtendedTcpTable",6,0,0,60},{"iphlpapi.dll","GetTcpTable",3,0,0,4},{"iphlpapi.dll","GetExtendedUdpTable",6,0,0,60},{"iphlpapi.dll","GetUdpTable",3,0,0,4},{"iphlpapi.dll","GetUdp6Table",3,0,0,4},{"iphlpapi.dll","GetAdaptersInfo",2},
         {"iphlpapi.dll","GetNetworkParams",2},{"iphlpapi.dll","GetIpAddrTable",3},{"iphlpapi.dll","GetIpForwardTable",3},{"iphlpapi.dll","IpReleaseAddress",1},
-        {"iphlpapi.dll","IpRenewAddress",1},{"iphlpapi.dll","GetIfEntry",1},{"iphlpapi.dll","GetIfTable",3},{"iphlpapi.dll","GetIfTable2",1},
-        {"iphlpapi.dll","GetIfTable2Ex",2},{"iphlpapi.dll","GetIfEntry2",1},{"iphlpapi.dll","FreeMibTable",1},{"iphlpapi.dll","GetInterfaceInfo",2},
-        {"iphlpapi.dll","if_indextoname",2},{"iphlpapi.dll","if_nametoindex",1},{"iphlpapi.dll","GetUnicastIpAddressTable",2},{"iphlpapi.dll","GetUnicastIpAddressEntry",1},
-        {"iphlpapi.dll","GetAnycastIpAddressTable",2},{"iphlpapi.dll","InitializeUnicastIpAddressEntry",1},{"iphlpapi.dll","ConvertInterfaceIndexToLuid",2},{"iphlpapi.dll","ConvertInterfaceLuidToIndex",2},
-        {"iphlpapi.dll","ConvertLengthToIpv4Mask",2,0,0,1},{"iphlpapi.dll","ConvertIpv4MaskToLength",2,0,0,1},{"iphlpapi.dll","ConvertInterfaceLuidToNameA",3},{"iphlpapi.dll","ConvertInterfaceLuidToNameW",3},
-        {"iphlpapi.dll","ConvertInterfaceNameToLuidA",2},{"iphlpapi.dll","ConvertInterfaceNameToLuidW",2},{"iphlpapi.dll","ConvertInterfaceAliasToLuid",2},{"iphlpapi.dll","ConvertInterfaceLuidToAlias",3},
-        {"iphlpapi.dll","ConvertInterfaceLuidToGuid",2},{"iphlpapi.dll","ConvertInterfaceGuidToLuid",2},{"winhttp.dll","WinHttpGetIEProxyConfigForCurrentUser",1},{"winhttp.dll","WinHttpGetDefaultProxyConfiguration",1},
-        {"winhttp.dll","WinHttpSetDefaultProxyConfiguration",1},{"iphlpapi.dll","GetBestRoute2",7},{"dhcpcsvc.dll","DhcpCApiInitialize",1},{"dhcpcsvc.dll","DhcpCApiCleanup",0},
-        {"dhcpcsvc.dll","DhcpRequestParams",9,(1U<<4)|(1U<<5)},{"iphlpapi.dll","GetBestInterface",2},{"iphlpapi.dll","GetBestInterfaceEx",2},{"iphlpapi.dll","NotifyAddrChange",2},
+        {"iphlpapi.dll","IpRenewAddress",1},{"iphlpapi.dll","GetIfEntry",1},{"iphlpapi.dll","GetIfTable",3},
+        {"iphlpapi.dll","GetInterfaceInfo",2},
+#define NETIO_INTERFACE(name,count) {"iphlpapi.dll",#name,count}, {"netio.sys",#name,count}
+        NETIO_INTERFACE(ConvertInterfaceAliasToLuid,2),
+        NETIO_INTERFACE(ConvertInterfaceGuidToLuid,2),
+        NETIO_INTERFACE(ConvertInterfaceIndexToLuid,2),
+        NETIO_INTERFACE(ConvertInterfaceLuidToAlias,3),
+        NETIO_INTERFACE(ConvertInterfaceLuidToGuid,2),
+        NETIO_INTERFACE(ConvertInterfaceLuidToIndex,2),
+        NETIO_INTERFACE(ConvertInterfaceLuidToNameA,3),
+        NETIO_INTERFACE(ConvertInterfaceLuidToNameW,3),
+        NETIO_INTERFACE(ConvertInterfaceNameToLuidA,2),
+        NETIO_INTERFACE(ConvertInterfaceNameToLuidW,2),
+        NETIO_INTERFACE(if_indextoname,2),
+        NETIO_INTERFACE(if_nametoindex,1),
+        NETIO_INTERFACE(GetIfTable2,1),
+        NETIO_INTERFACE(GetIfTable2Ex,2),
+        NETIO_INTERFACE(GetIfEntry2,1),
+        NETIO_INTERFACE(GetIfEntry2Ex,2),
+        NETIO_INTERFACE(FreeMibTable,1),
+        NETIO_INTERFACE(GetIfStackTable,1),
+        NETIO_INTERFACE(GetInvertedIfStackTable,1),
+        {"ndis.sys","NdisIfAddIfStackEntry",2,0,0,3},{"ndis.sys","NdisIfDeleteIfStackEntry",2,0,0,3},
+        NETIO_INTERFACE(CreateAnycastIpAddressEntry,1),
+        NETIO_INTERFACE(DeleteAnycastIpAddressEntry,1),
+        NETIO_INTERFACE(GetAnycastIpAddressEntry,1),
+        NETIO_INTERFACE(GetIpPathEntry,1),
+        {"iphlpapi.dll","GetIpPathTable",2,0,0,1},{"netio.sys","GetIpPathTable",2,0,0,1},
+        {"iphlpapi.dll","FlushIpPathTable",1,0,0,1},{"netio.sys","FlushIpPathTable",1,0,0,1},
+        NETIO_INTERFACE(GetMulticastIpAddressEntry,1),
+        {"iphlpapi.dll","GetMulticastIpAddressTable",2,0,0,1},{"netio.sys","GetMulticastIpAddressTable",2,0,0,1},
+        {"iphlpapi.dll","GetAnycastIpAddressTable",2,0,0,1},{"netio.sys","GetAnycastIpAddressTable",2,0,0,1},
+        NETIO_INTERFACE(CreateUnicastIpAddressEntry,1),
+        NETIO_INTERFACE(SetUnicastIpAddressEntry,1),
+        NETIO_INTERFACE(DeleteUnicastIpAddressEntry,1),
+        {"iphlpapi.dll","AddIPAddress",5,0,0,7},{"iphlpapi.dll","DeleteIPAddress",1,0,0,1},
+        NETIO_INTERFACE(GetUnicastIpAddressTable,2),
+        NETIO_INTERFACE(GetUnicastIpAddressEntry,1),
+        NETIO_INTERFACE(InitializeUnicastIpAddressEntry,1),
+        NETIO_INTERFACE(InitializeIpInterfaceEntry,1),
+        NETIO_INTERFACE(InitializeIpForwardEntry,1),
+        NETIO_INTERFACE(CreateIpForwardEntry2,1),
+        NETIO_INTERFACE(SetIpForwardEntry2,1),
+        NETIO_INTERFACE(DeleteIpForwardEntry2,1),
+        {"iphlpapi.dll","CreateIpForwardEntry",1},{"iphlpapi.dll","SetIpForwardEntry",1},{"iphlpapi.dll","DeleteIpForwardEntry",1},
+        NETIO_INTERFACE(CreateIpNetEntry2,1),
+        NETIO_INTERFACE(SetIpNetEntry2,1),
+        NETIO_INTERFACE(DeleteIpNetEntry2,1),
+        NETIO_INTERFACE(GetIpNetEntry2,1),
+        NETIO_INTERFACE(ResolveIpNetEntry2,2),
+        {"iphlpapi.dll","GetIpNetTable2",2,0,0,1},{"netio.sys","GetIpNetTable2",2,0,0,1},
+        {"iphlpapi.dll","FlushIpNetTable2",2,0,0,3},{"netio.sys","FlushIpNetTable2",2,0,0,3},
+        {"iphlpapi.dll","CreateIpNetEntry",1},{"iphlpapi.dll","SetIpNetEntry",1},
+        {"iphlpapi.dll","DeleteIpNetEntry",1},{"iphlpapi.dll","FlushIpNetTable",1,0,0,1},
+        {"netio.sys","GetBestInterface",2,0,0,1},{"netio.sys","GetBestInterfaceEx",2},
+        {"netio.sys","GetBestRoute2",7,0,0,0x12},
+#undef NETIO_INTERFACE
+        {"iphlpapi.dll","ConvertLengthToIpv4Mask",2,0,0,1},{"iphlpapi.dll","ConvertIpv4MaskToLength",2,0,0,1},
+        {"winhttp.dll","WinHttpGetIEProxyConfigForCurrentUser",1},{"winhttp.dll","WinHttpGetDefaultProxyConfiguration",1},
+        {"winhttp.dll","WinHttpSetDefaultProxyConfiguration",1},{"iphlpapi.dll","GetBestRoute2",7,0,0,0x12},{"dhcpcsvc.dll","DhcpCApiInitialize",1},{"dhcpcsvc.dll","DhcpCApiCleanup",0},
+        {"dhcpcsvc.dll","DhcpRequestParams",9,(1U<<4)|(1U<<5)},{"iphlpapi.dll","GetBestInterface",2,0,0,1},{"iphlpapi.dll","GetBestInterfaceEx",2},{"iphlpapi.dll","NotifyAddrChange",2},
         {"iphlpapi.dll","NotifyRouteChange",2},{"iphlpapi.dll","CancelIPChangeNotify",1},
         {"iphlpapi.dll","SendARP",4,0,0,3},{"iphlpapi.dll","GetIpNetTable",3,0,0,4},
     };return table;
 }
+#include "netio_stack.inc"
+#include "netio_records.inc"
+#include "netio_global_settings.inc"
+#include "windows_ip_neighbors.inc"
+#include "netio_interface_settings.inc"
+#include "netio_forward.inc"
+#include "netio_paths.inc"
+#include "netio_anycast.inc"
+#include "netio_unicast.inc"
+#include "netio_multicast.inc"
+#include "windows_ip_neighbor_calls.inc"
+std::uint32_t WindowsServices::publish_mib_table(GuestState& state,GuestMemory& memory,std::uint64_t output,
+                                                 std::size_t count,std::span<const std::uint8_t> rows,unsigned row_offset){
+    const auto base=allocate_heap(memory,row_offset+rows.size());
+    if(!base)return 8;
+    try{
+        memory.store(GuestAddress{base},row_offset==4?32:64,count);
+        if(!rows.empty())memory.write(GuestAddress{base+row_offset},rows);
+        runtime_.network.addresses.insert(base);
+        memory.store(GuestAddress{output},x86_?32:64,base);
+    }catch(...){
+        runtime_.network.addresses.erase(base);
+        (void)free_heap(memory,base,state);
+        throw;
+    }
+    return 0;
+}
 std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) {
     const WindowsCall arg(state,memory,service);std::uint64_t result=0;
-    if(service.symbol=="SendARP"){
-        // Vista+：空指標產生存取違規；失敗不覆寫 MAC，長度歸零。
-        const auto capacity=memory.load(GuestAddress{arg(3)},32);memory.check(GuestAddress{arg(3)},4,Access::Write);
-        memory.check(GuestAddress{arg(2)},std::min<std::uint64_t>(std::max<std::uint64_t>(1,capacity),8),Access::Write);
-        std::vector<std::uint8_t> physical;
-        if(capacity<6)result=111;
-        else {auto& config=*runtime_.network.configuration;
-            if(!runtime_.network.external_io)throw HostCallFault("compare 不允許原生 ARP 查詢");
-            result=refresh_configuration(config,true,false)?resolve_ipv4_neighbor(config,static_cast<std::uint32_t>(arg(0)),static_cast<std::uint32_t>(arg(1)),physical):31;
-            if(!result && capacity<physical.size())result=111;
-        }
-        if(!result)memory.write(GuestAddress{arg(2)},physical);
-        memory.store(GuestAddress{arg(3)},32,result?0:physical.size());arg.return_to(state,result);return std::nullopt;
-    }
-    if(service.symbol=="GetIpNetTable"){
-        try{
-            if(!arg(1))result=87;
-            else {
-                const auto capacity=memory.load(GuestAddress{arg(1)},32);memory.check(GuestAddress{arg(1)},4,Access::Write);
-                if(!runtime_.network.external_io)throw HostCallFault("compare 不允許原生 ARP 查詢");
-                std::vector<Ipv4Neighbor> entries;result=ipv4_neighbors(entries);
-                if(!result){
-                    if(arg(2))std::stable_sort(entries.begin(),entries.end(),[](const auto& a,const auto& b){return ntohl(a.address)<ntohl(b.address);});
-                    const auto required=4+entries.size()*24;memory.store(GuestAddress{arg(1)},32,required);
-                    if(entries.empty())result=232;
-                    else if(!arg(0) || capacity<required)result=122;
-                    else {memory.write(GuestAddress{arg(0)},std::vector<std::uint8_t>(required));memory.store(GuestAddress{arg(0)},32,entries.size());
-                        for(std::size_t i=0;i<entries.size();++i){const auto at=arg(0)+4+i*24;const auto& item=entries[i];memory.store(GuestAddress{at},32,item.index);memory.store(GuestAddress{at+4},32,item.physical.size());memory.write(GuestAddress{at+8},item.physical);memory.store(GuestAddress{at+16},32,item.address);memory.store(GuestAddress{at+20},32,item.type);}
-                    }
-                }
-            }
-        }catch(const MemoryFault&){result=87;}catch(const std::bad_alloc&){result=8;}
-        arg.return_to(state,result);return std::nullopt;
-    }
+    if(service.symbol=="SendARP" || service.symbol.find("IpNet")!=std::string_view::npos)
+        return invoke_ip_neighbor(state,memory,service);
     if(service.symbol=="ConvertLengthToIpv4Mask" || service.symbol=="ConvertIpv4MaskToLength"){
         try {
             if(!arg(1))result=87;
@@ -534,7 +677,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
                     if(old!=address_notifications_.end() && old->second.pending)result=87;
                     else if(event && (e==runtime_.wait_objects.end() || e->second.kind!=WaitObject::Kind::Event))result=87;
                     else if(address_notifications_.size()>=1024 && old==address_notifications_.end())result=8;
-                    else if(const auto snapshot=routes?ipv4_route_snapshot():ipv4_snapshot()){
+                    else if(const auto snapshot=routes?ipv4_route_snapshot():ipv4_unicast_snapshot()){
                         const auto handle=old==address_notifications_.end()?next_address_notification_++:old->first;
                         address_notifications_[handle]={arg(1),event,*snapshot,true,routes};
                         memory.store(GuestAddress{arg(1)},bits,0x103);memory.store(GuestAddress{arg(1)+unit},bits,0);memory.store(GuestAddress{arg(0)},bits,handle);
@@ -570,38 +713,52 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
         }catch(const MemoryFault&){result=87;}catch(const std::bad_alloc&){result=8;}
         arg.return_to(state,result);return std::nullopt;
     }
+    if(symbol.starts_with("CreateIpForwardEntry") || symbol.starts_with("SetIpForwardEntry") || symbol.starts_with("DeleteIpForwardEntry")){
+        try{
+            const bool legacy=!symbol.ends_with('2'),erase=symbol.starts_with("Delete"),create=symbol.starts_with("Create");
+            if(!arg(0)){arg.return_to(state,mib_status(service,87));return {};}
+            ForwardRow row{};
+            if(legacy){
+                OldForwardRow old;memory.read(GuestAddress{arg(0)},old);
+                const auto mask=route_field<unsigned>(old,4),prefix=x64arm_ipv4_length(mask);
+                if(prefix==UINT32_MAX || (!erase && route_field<unsigned>(old,24)!=3)){
+                    arg.return_to(state,87);return {};
+                }
+                netio_initialize_forward(row.data());row[12]=row[44]=2;row[40]=static_cast<std::uint8_t>(prefix);
+                route_put(row,8,route_field<unsigned>(old,16));route_put(row,16,route_field<unsigned>(old,0));
+                route_put(row,48,route_field<unsigned>(old,12));route_put(row,84,route_field<unsigned>(old,36));
+                row[92]=row[93]=row[94]=0;
+            }else memory.read(GuestAddress{arg(0)},row);
+            if(service.family=="iphlpapi.dll"){
+                initialize_tokens();
+                if(!elevated_administrator(runtime_.token_objects.at(effective_token_id()))){arg.return_to(state,5);return {};}
+            }
+            auto& config=*runtime_.network.configuration;
+            if(!runtime_.network.external_io)throw HostCallFault("compare 不支援沙箱路由異動");
+            result=refresh_configuration(config,true,false)?change_ip_route(config,row,create,erase,legacy):31;
+            if(!result){mib_poll_time_=0;address_poll_time_=0;}
+        }catch(const MemoryFault&){result=87;}catch(const std::bad_alloc&){result=8;}
+        arg.return_to(state,mib_status(service,result));return {};
+    }
     if(symbol=="GetIpForwardTable"){
-        // MIB_IPFORWARDTABLE：由目前介面的位址與閘道產生（子網路、本機與預設路由），位址維持網路位元組順序。
         try{
             if(!arg(1)){arg.return_to(state,87);return {};}
             const auto capacity=memory.load(GuestAddress{arg(1)},32);memory.check(GuestAddress{arg(1)},4,Access::Write);
-            auto& config=*runtime_.network.configuration;
-            if(!refresh_configuration(config,runtime_.network.external_io,false,false))result=232;
-            else{
-                std::vector<std::array<std::uint8_t,56>> rows;
-                const auto add=[&](const std::array<std::uint8_t,4>& destination,const std::array<std::uint8_t,4>& mask,const std::array<std::uint8_t,4>& next,std::uint32_t index,std::uint32_t type){
-                    std::array<std::uint8_t,56> row{};std::copy(destination.begin(),destination.end(),row.begin());std::copy(mask.begin(),mask.end(),row.begin()+4);std::copy(next.begin(),next.end(),row.begin()+12);
-                    const auto word=[&](unsigned offset,std::uint32_t value){for(unsigned i=0;i<4;++i)row[offset+i]=static_cast<std::uint8_t>(value>>(i*8));};
-                    word(16,index);word(20,type);word(24,3);word(36,25); // 類型 3 直接、4 間接；協定 3 為網管設定；躍點 25。
-                    for(unsigned offset=40;offset<56;offset+=4)word(offset,UINT32_MAX); // 未使用的 Metric2～5 為 -1。
-                    rows.push_back(row);
-                };
-                for(const auto& item:config.interfaces){
-                    if(item.status!=1)continue;
-                    for(const auto& address:item.addresses){
-                        if(address.bytes.size()<8 || address.bytes[0]!=2 || address.prefix>32)continue;
-                        std::array<std::uint8_t,4> ip{},mask{},network{};std::copy_n(address.bytes.begin()+4,4,ip.begin());
-                        for(unsigned i=0;i<4;++i){const auto bits=std::min(8U,address.prefix>i*8?address.prefix-i*8:0U);mask[i]=static_cast<std::uint8_t>(bits?0xffU<<(8-bits):0U);network[i]=ip[i]&mask[i];}
-                        add(network,mask,ip,item.index,3);
-                        if(address.prefix<32)add(ip,{0xff,0xff,0xff,0xff},ip,item.index,3);
-                    }
-                    for(const auto& gateway:item.gateways)add({},{},gateway,item.index,4);
-                }
-                if(arg(2))std::stable_sort(rows.begin(),rows.end(),[](const auto& a,const auto& b){return std::lexicographical_compare(a.begin(),a.begin()+4,b.begin(),b.begin()+4);});
-                const auto size=4+rows.size()*56;
-                if(rows.empty())result=232;
-                else if(!arg(0) || capacity<size){memory.store(GuestAddress{arg(1)},32,size);result=122;}
-                else {memory.check(GuestAddress{arg(0)},size,Access::Write);memory.store(GuestAddress{arg(0)},32,rows.size());for(std::size_t i=0;i<rows.size();++i)memory.write(GuestAddress{arg(0)+4+i*56},rows[i]);memory.store(GuestAddress{arg(1)},32,size);}
+            auto& config=*runtime_.network.configuration;std::vector<ForwardRow> rows;
+            result=refresh_configuration(config,runtime_.network.external_io,false)?route_table_rows(config,2,rows):232;
+            if(!result){
+                IpInterfaceSettings settings;
+                if(runtime_.network.external_io)if(auto e=settings.snapshot(open_network_state_directory("ip-interfaces"))){arg.return_to(state,e);return {};}
+                std::vector<OldForwardRow> old;
+                for(const auto& row:rows)if(const auto* iface=neighbor_interface(config,0,route_field<unsigned>(row,8)))old.push_back(old_forward(row,*iface,settings.metric(*iface,2)));
+                if(arg(2))std::stable_sort(old.begin(),old.end(),[](const auto& a,const auto& b){
+                    return std::lexicographical_compare(a.begin(),a.begin()+20,b.begin(),b.begin()+20);
+                });
+                const auto size=4+old.size()*sizeof(OldForwardRow);memory.store(GuestAddress{arg(1)},32,size);
+                if(old.empty())result=232;
+                else if(!arg(0) || capacity<size)result=122;
+                else{memory.check(GuestAddress{arg(0)},size,Access::Write);memory.store(GuestAddress{arg(0)},32,old.size());
+                    memory.write(GuestAddress{arg(0)+4},{reinterpret_cast<const std::uint8_t*>(old.data()),size-4});}
             }
         }catch(const MemoryFault&){result=87;}catch(const std::bad_alloc&){result=8;}
         arg.return_to(state,result);return {};
@@ -613,8 +770,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
             auto& config=*runtime_.network.configuration;
             if(!refresh_configuration(config,runtime_.network.external_io,false,false))result=232;
             else{
+                UnicastStore unicast;
+                {
+                    StackDirectory dir{runtime_.network.external_io?open_network_state_directory("ip-unicast"):-1};
+                    if(auto e=unicast.load(dir.fd,config,runtime_.network.external_io)){arg.return_to(state,e);return {};}
+                }
+                auto effective=config;unicast.apply(effective);
                 std::vector<std::array<std::uint8_t,24>> rows;
-                for(const auto& item:config.interfaces){bool primary=true;
+                for(const auto& item:effective.interfaces){bool primary=true;
                     for(const auto& address:item.addresses){
                         if(address.bytes.size()<8 || address.bytes[0]!=2 || address.prefix>32)continue;
                         std::array<std::uint8_t,24> row{};std::copy_n(address.bytes.begin()+4,4,row.begin());
@@ -651,7 +814,21 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
                 if(symbol!="GetIfTable" && !config.metadata_available)result=232;
                 else if(symbol=="GetIfTable" && std::any_of(config.interfaces.begin(),config.interfaces.end(),[](const auto& item){return !item.statistics_available;}))result=50;
                 else{
-                    auto blob=symbol=="GetAdaptersInfo"?iphelper::adapters(config,x86_):symbol=="GetNetworkParams"?iphelper::fixed_info(config,x86_):iphelper::interface_table(config,arg(2)!=0);
+                    NetworkConfiguration effective;
+                    if(symbol=="GetAdaptersInfo"){
+                        StackDirectory dir{runtime_.network.external_io?open_network_state_directory("ip-unicast"):-1};UnicastStore view;
+                        if(auto e=view.load(dir.fd,config,runtime_.network.external_io)){arg.return_to(state,e);return {};}
+                        effective=config;view.apply(effective);
+                    }
+                    if(symbol=="GetNetworkParams"){
+                        effective=config;
+                        if(runtime_.network.external_io){
+                            GlobalIpSettings settings;
+                            if(auto e=global_ip_settings(open_network_state_directory("ip-global"),2,settings)){arg.return_to(state,e);return {};}
+                            if(settings.forwarding)effective.routing_enabled=settings.forwarding==1;
+                        }
+                    }
+                    auto blob=symbol=="GetAdaptersInfo"?iphelper::adapters(effective,x86_):symbol=="GetNetworkParams"?iphelper::fixed_info(effective,x86_):iphelper::interface_table(config,arg(2)!=0);
                     if(blob.bytes.empty()){memory.store(GuestAddress{arg(1)},32,0);result=232;}
                     else if(!arg(0) || capacity<blob.bytes.size()){memory.store(GuestAddress{arg(1)},32,blob.bytes.size());result=symbol=="GetIfTable"?122:111;}
                     else {
@@ -665,11 +842,71 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
         catch(const std::length_error&){result=8;}catch(const std::bad_alloc&){result=8;}
         arg.return_to(state,result);return std::nullopt;
     }
+    if(symbol=="GetIfStackTable" || symbol=="GetInvertedIfStackTable" ||
+       symbol=="NdisIfAddIfStackEntry" || symbol=="NdisIfDeleteIfStackEntry"){
+        const bool driver=service.family=="ndis.sys";
+        const bool inverted=symbol=="GetInvertedIfStackTable";
+        try{
+            const auto output=arg(0);
+            if(!driver){
+                if(!output){arg.return_to(state,mib_status(service,87));return std::nullopt;}
+                memory.store(GuestAddress{output},x86_?32:64,0);
+            }
+            auto& config=*runtime_.network.configuration;
+            StackDirectory directory{open_network_state_directory("interface-stack")};
+            if(directory.fd<0)result=8;
+            else{
+                iphelper::InterfaceStack edges;
+                if(!refresh_configuration(config,runtime_.network.external_io,false))result=31;
+                else result=iphelper::interface_stack(config,edges);
+                if(!result && driver){
+                    const auto lookup=[&](std::uint32_t index){
+                        return std::find_if(config.interfaces.begin(),config.interfaces.end(),[&](const auto& i){return i.index==index;});
+                    };
+                    const auto upper=lookup(static_cast<std::uint32_t>(arg(0))),lower=lookup(static_cast<std::uint32_t>(arg(1)));
+                    if(upper==config.interfaces.end() || lower==config.interfaces.end())result=1168;
+                    else if(upper==lower)result=87;
+                    else{
+                        SharedEventLock lock(directory.fd);
+                        result=change_stack(directory.fd,*upper,*lower,edges.contains({upper->index,lower->index}),symbol=="NdisIfAddIfStackEntry");
+                    }
+                }else if(!result){
+                    {
+                        SharedEventLock lock(directory.fd);
+                        result=stack_rows(directory.fd,config,edges);
+                    }
+                    if(!result && edges.empty())result=1168;
+                    if(!result){
+                        std::vector<std::array<std::uint32_t,2>> rows;
+                        rows.reserve(edges.size());
+                        for(const auto& [upper,lower]:edges)rows.push_back(inverted?std::array{lower,upper}:std::array{upper,lower});
+                        if(inverted)std::sort(rows.begin(),rows.end());
+                        const auto* bytes=reinterpret_cast<const std::uint8_t*>(rows.data());
+                        result=publish_mib_table(state,memory,output,rows.size(),{bytes,rows.size()*sizeof(rows[0])},4);
+                    }
+                }
+            }
+        }catch(const MemoryFault&){result=87;}catch(const std::bad_alloc&){result=8;}
+        if(driver){
+            const auto status=result==1168?0xc023002bu:result==87?0xc000000du:result?0xc000009au:0u;
+            arg.return_to(state,symbol=="NdisIfAddIfStackEntry"?status:0);
+        }else arg.return_to(state,mib_status(service,result));
+        return std::nullopt;
+    }
     if(symbol=="FreeMibTable"){if(arg(0) && runtime_.network.addresses.erase(arg(0)))(void)free_heap(memory,arg(0),state);arg.return_to(state,0);return std::nullopt;}
     if(symbol=="InitializeUnicastIpAddressEntry"){
         std::array<std::uint8_t,unicast_row_size> row{};
-        row[44]=row[48]=16;row[60]=0xff;
-        std::fill(row.begin()+52,row.begin()+60,0xff);
+        netio_initialize_unicast(row.data());
+        memory.write(GuestAddress{arg(0)},row);arg.return_to(state,0);return std::nullopt;
+    }
+    if(symbol=="InitializeIpForwardEntry"){
+        std::array<std::uint8_t,netio_forward_size> row;
+        netio_initialize_forward(row.data());
+        memory.write(GuestAddress{arg(0)},row);arg.return_to(state,0);return std::nullopt;
+    }
+    if(symbol=="InitializeIpInterfaceEntry"){
+        std::array<std::uint8_t,netio_ip_interface_size> row;
+        netio_initialize_ip_interface(row.data());
         memory.write(GuestAddress{arg(0)},row);arg.return_to(state,0);return std::nullopt;
     }
     if(symbol=="if_indextoname" || symbol=="if_nametoindex"){
@@ -677,113 +914,124 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
         try{
             auto& config=*runtime_.network.configuration;
             if(arg(0) && (symbol=="if_nametoindex" || arg(1)) && refresh_configuration(config,runtime_.network.external_io,false)){
-                const auto name=symbol=="if_nametoindex"?read_ansi(memory,arg(0),256):std::string{};
-                const auto item=std::find_if(config.interfaces.begin(),config.interfaces.end(),[&](const auto& p){return symbol=="if_nametoindex"?p.name==name:p.index==static_cast<std::uint32_t>(arg(0));});
+                const bool from_name=symbol=="if_nametoindex";
+                const auto key=from_name?read_interface_name(memory,arg(0),false):static_cast<std::uint32_t>(arg(0));
+                const auto item=std::find_if(config.interfaces.begin(),config.interfaces.end(),[&](const auto& p){
+                    return (from_name?interface_luid(p):p.index)==key;
+                });
                 if(item!=config.interfaces.end()){
-                    if(symbol=="if_nametoindex")value=item->index;
-                    else if(item->name.size()<256){std::vector<std::uint8_t> bytes(item->name.begin(),item->name.end());bytes.push_back(0);memory.write(GuestAddress{arg(1)},bytes);value=arg(1);}
+                    if(from_name)value=item->index;
+                    else if(!write_interface_name(memory,arg(1),257,false,interface_luid(*item)))value=arg(1);
                 }
             }
         }catch(const MemoryFault&){}catch(const std::invalid_argument&){}catch(const std::bad_alloc&){}
         arg.return_to(state,value);return std::nullopt;
     }
-    if(symbol=="GetAnycastIpAddressTable"){
-        // MIB_ANYCASTIPADDRESS_TABLE：宿主介面設定不含任播位址，依位址家族檢查後回傳 NumEntries=0 的表（由 FreeMibTable 釋放）。
+    if(symbol=="GetIpPathEntry" || symbol=="GetIpPathTable" || symbol=="FlushIpPathTable")return invoke_ip_path(state,memory,service);
+    if(symbol.find("MulticastIpAddress")!=std::string_view::npos)return invoke_multicast(state,memory,service);
+    if(symbol.find("AnycastIpAddress")!=std::string_view::npos)return invoke_anycast(state,memory,service);
+    if(symbol.find("UnicastIpAddress")!=std::string_view::npos || symbol=="AddIPAddress" || symbol=="DeleteIPAddress")
+        return invoke_unicast(state,memory,service);
+    if(symbol.starts_with("ConvertInterface")){
+        const bool to_name=symbol.starts_with("ConvertInterfaceLuidToName");
+        const bool from_name=symbol.starts_with("ConvertInterfaceNameToLuid");
+        const bool wide=symbol.ends_with('W');
         try{
-            const auto family=static_cast<std::uint16_t>(arg(0));const auto output=arg(1);
-            if(!output || (family!=0 && family!=2 && family!=23))result=87;
-            else{
-                memory.check(GuestAddress{output},x86_?4:8,Access::Write);memory.store(GuestAddress{output},x86_?32:64,0);
-                if(!refresh_configuration(*runtime_.network.configuration,runtime_.network.external_io,false))result=232;
-                else{
-                    const auto base=allocate_heap(memory,8);if(!base)result=8;
-                    else{memory.store(GuestAddress{base},64,0);runtime_.network.addresses.insert(base);memory.store(GuestAddress{output},x86_?32:64,base);}
-                }
-            }
-        }catch(const MemoryFault&){result=87;}catch(const std::bad_alloc&){result=8;}
-        arg.return_to(state,result);return std::nullopt;
-    }
-    if(symbol=="GetUnicastIpAddressTable" || symbol=="GetUnicastIpAddressEntry"){
-        try{
-            const bool table=symbol=="GetUnicastIpAddressTable";const auto output=arg(table?1:0);
-            if(!output){arg.return_to(state,87);return std::nullopt;}
-            memory.check(GuestAddress{output},table?(x86_?4:8):unicast_row_size,Access::Write);
-            const auto family=table?static_cast<std::uint16_t>(arg(0)):static_cast<std::uint16_t>(memory.load(GuestAddress{output},16));
-            if((family!=2 && family!=23 && (!table || family!=0))){arg.return_to(state,87);return std::nullopt;}
-            if(table)memory.store(GuestAddress{output},x86_?32:64,0);
-            std::uint64_t luid=0;std::uint32_t index=0;std::array<std::uint8_t,28> wanted{};
-            if(!table){
-                luid=memory.load(GuestAddress{output+32},64);index=static_cast<std::uint32_t>(memory.load(GuestAddress{output+40},32));memory.read(GuestAddress{output},wanted);
-                const auto offset=family==2?4U:8U,count=family==2?4U:16U;
-                const bool unspecified=std::all_of(wanted.begin()+offset,wanted.begin()+offset+count,[](auto byte){return byte==0;});
-                if((!luid && !index) || unspecified || (family==2?wanted[4]>=224:wanted[8]==255)){arg.return_to(state,87);return std::nullopt;}
-            }
-            auto& config=*runtime_.network.configuration;
-            if(!refresh_configuration(config,runtime_.network.external_io,false))result=232;
-            else{
-                std::vector<std::uint8_t> rows;bool interface_found=table;
-                for(const auto& item:config.interfaces){
-                    if(!table && (luid?interface_luid(item)!=luid:item.index!=index))continue;
-                    interface_found=true;
-                    for(const auto& address:item.addresses){
-                        if(address.bytes.size()!=16 && address.bytes.size()!=28)continue;
-                        if(family && address.bytes[0]!=family)continue;
-                        const auto offset=family==2?4U:8U,count=family==2?4U:16U;
-                        if(!table && !std::equal(wanted.begin()+offset,wanted.begin()+offset+count,address.bytes.begin()+offset))continue;
-                        const auto row=unicast_row(item,address);rows.insert(rows.end(),row.begin(),row.end());if(!table)break;
+            const auto input=arg(0),output=arg(1);
+            if(!output)result=87;
+            else if(from_name){
+                const auto luid=read_interface_name(memory,input,wide);
+                memory.store(GuestAddress{output},64,luid);
+                result=luid?0:123;
+            }else if(to_name){
+                result=input?write_interface_name(memory,output,arg(2),wide,memory.load(GuestAddress{input},64)):87;
+            }else{
+                const bool from_alias=symbol=="ConvertInterfaceAliasToLuid";
+                const bool from_guid=symbol=="ConvertInterfaceGuidToLuid";
+                const bool from_index=symbol=="ConvertInterfaceIndexToLuid";
+                const bool to_guid=symbol=="ConvertInterfaceLuidToGuid";
+                const bool to_index=symbol=="ConvertInterfaceLuidToIndex";
+                auto& config=*runtime_.network.configuration;
+                const NetworkInterface* found=nullptr;
+                if(input && refresh_configuration(config,runtime_.network.external_io,false)){
+                    std::array<std::uint8_t,16> guid{};
+                    std::u16string alias;
+                    std::uint64_t luid=0;
+                    if(from_guid)memory.read(GuestAddress{input},guid);
+                    else if(from_alias)alias=read_utf16(memory,GuestAddress{input},257);
+                    else if(!from_index)luid=memory.load(GuestAddress{input},64);
+                    for(const auto& item:config.interfaces){
+                        if(from_alias){
+                            const auto name=utf8_to_utf16(item.name);
+                            if(!std::equal(alias.begin(),alias.end(),name.begin(),name.end(),
+                                [](char16_t a,char16_t b){return unicode_case_unit(a,true)==unicode_case_unit(b,true);}))continue;
+                        }else if(from_guid){if(interface_guid(item)!=guid)continue;}
+                        else if(from_index){if(item.index!=static_cast<std::uint32_t>(input))continue;}
+                        else if(interface_luid(item)!=luid)continue;
+                        found=&item;
+                        break;
                     }
-                    if(!table && !rows.empty())break;
                 }
-                if(!interface_found)result=2;
-                else if(rows.empty())result=1168;
-                else if(!table)memory.write(GuestAddress{output},rows);
-                else{
-                    const auto base=allocate_heap(memory,8+rows.size());if(!base)result=8;
-                    else{memory.store(GuestAddress{base},64,rows.size()/unicast_row_size);memory.write(GuestAddress{base+8},rows);runtime_.network.addresses.insert(base);memory.store(GuestAddress{output},x86_?32:64,base);}
+                result=found?0:87;
+                if(!found && from_index && static_cast<std::uint32_t>(input) && service.family=="iphlpapi.dll")result=2;
+                if(from_alias || from_guid || from_index)memory.store(GuestAddress{output},64,found?interface_luid(*found):0);
+                else if(to_guid)memory.write(GuestAddress{output},found?interface_guid(*found):std::array<std::uint8_t,16>{});
+                else if(to_index)memory.store(GuestAddress{output},32,found?found->index:0);
+                else if(found){
+                    const auto bytes=utf16_bytes(utf8_to_utf16(found->name));
+                    if(arg(2)<bytes.size()/2)result=8;
+                    else memory.write(GuestAddress{output},bytes);
                 }
             }
         }catch(const MemoryFault&){result=87;}catch(const std::invalid_argument&){result=87;}catch(const std::bad_alloc&){result=8;}
-        arg.return_to(state,result);return std::nullopt;
+        arg.return_to(state,netio_identity_status(service.family=="netio.sys",static_cast<unsigned>(result)));return std::nullopt;
     }
-    if(symbol.starts_with("ConvertInterface") || symbol=="GetIfTable2" || symbol=="GetIfTable2Ex" || symbol=="GetIfEntry2" || symbol=="GetInterfaceInfo"){
+    if(symbol=="GetIfTable2" || symbol=="GetIfTable2Ex" || symbol=="GetIfEntry2" || symbol=="GetIfEntry2Ex"){
+        try{
+            const bool table=symbol.starts_with("GetIfTable");
+            const bool ex=symbol.ends_with("Ex");
+            const auto level=ex?static_cast<std::uint32_t>(arg(0)):0;
+            const auto output=arg(ex?1:0);
+            const bool statistics=level!=2;
+            auto& config=*runtime_.network.configuration;
+            if(!output || level>2 || (!table && level==1))result=87;
+            else{
+                memory.check(GuestAddress{output},table?(x86_?4u:8u):1352u,Access::Write);
+                if(table)memory.store(GuestAddress{output},x86_?32:64,0);
+                if(!refresh_configuration(config,runtime_.network.external_io,statistics))result=232;
+                else if(table){
+                    std::vector<std::uint8_t> rows;
+                    rows.reserve(config.interfaces.size()*1352);
+                    for(const auto& item:config.interfaces){
+                        if(statistics && !item.statistics_available){result=50;break;}
+                        const auto row=interface_row(item,statistics);
+                        rows.insert(rows.end(),row.begin(),row.end());
+                    }
+                    if(!result)result=publish_mib_table(state,memory,output,config.interfaces.size(),rows);
+                }else{
+                    const auto luid=memory.load(GuestAddress{output},64),index=memory.load(GuestAddress{output+8},32);
+                    const auto item=std::find_if(config.interfaces.begin(),config.interfaces.end(),[&](const auto& p){
+                        return luid?interface_luid(p)==luid:p.index==index;
+                    });
+                    if(!luid && !index)result=87;
+                    else if(item==config.interfaces.end())result=2;
+                    else if(statistics && !item->statistics_available)result=50;
+                    else memory.write(GuestAddress{output},interface_row(*item,statistics));
+                }
+            }
+        }catch(const MemoryFault&){result=symbol=="GetIfEntry2Ex"?998:87;}
+        catch(const std::invalid_argument&){result=87;}catch(const std::bad_alloc&){result=8;}
+        arg.return_to(state,mib_status(service,result));return std::nullopt;
+    }
+    if(symbol=="GetInterfaceInfo"){
         try{
             auto& config=*runtime_.network.configuration;
-            // 介面表與單筆查詢回傳流量計數，重用快照時仍重讀統計；LUID／名稱轉換只用穩定的識別資料。
-            const bool statistics=symbol=="GetIfTable2" || symbol=="GetIfTable2Ex" || symbol=="GetIfEntry2";
-            if(!refresh_configuration(config,runtime_.network.external_io,statistics))result=232;
-            else if(symbol.starts_with("ConvertInterface")){
-                if(!arg(0) || !arg(1))result=87;
-                else{
-                    auto item=config.interfaces.end();const bool to_luid=symbol.ends_with("ToLuid") || symbol.ends_with("ToLuidA") || symbol.ends_with("ToLuidW");
-                    if(symbol=="ConvertInterfaceIndexToLuid")item=std::find_if(config.interfaces.begin(),config.interfaces.end(),[&](const auto& p){return p.index==static_cast<std::uint32_t>(arg(0));});
-                    else if(symbol=="ConvertInterfaceGuidToLuid"){std::array<std::uint8_t,16> guid{};memory.read(GuestAddress{arg(0)},guid);item=std::find_if(config.interfaces.begin(),config.interfaces.end(),[&](const auto& p){return interface_guid(p)==guid;});}
-                    else if(to_luid){const auto name=symbol.ends_with('A')?read_ansi(memory,arg(0),257):utf16_to_utf8(read_utf16(memory,GuestAddress{arg(0)},257));item=std::find_if(config.interfaces.begin(),config.interfaces.end(),[&](const auto& p){return p.name==name;});}
-                    else {const auto luid=memory.load(GuestAddress{arg(0)},64);item=std::find_if(config.interfaces.begin(),config.interfaces.end(),[&](const auto& p){return interface_luid(p)==luid;});}
-                    if(item==config.interfaces.end())result=87;
-                    else if(to_luid)memory.store(GuestAddress{arg(1)},64,interface_luid(*item));
-                    else if(symbol=="ConvertInterfaceLuidToIndex")memory.store(GuestAddress{arg(1)},32,item->index);
-                    else if(symbol=="ConvertInterfaceLuidToGuid")memory.write(GuestAddress{arg(1)},interface_guid(*item));
-                    else {const bool ansi=symbol.ends_with('A');const auto wide_name=utf16_bytes(utf8_to_utf16(item->name));std::vector<std::uint8_t> text=ansi?std::vector<std::uint8_t>(item->name.begin(),item->name.end()):wide_name;if(ansi)text.push_back(0);
-                        if(arg(2)<text.size()/(ansi?1:2))result=8;else memory.write(GuestAddress{arg(1)},text);}
-                }
-            }else if(symbol=="GetIfEntry2"){
-                if(!arg(0))result=87;else {memory.check(GuestAddress{arg(0)},1352,Access::Write);const auto luid=memory.load(GuestAddress{arg(0)},64),index=memory.load(GuestAddress{arg(0)+8},32);
-                    const auto item=std::find_if(config.interfaces.begin(),config.interfaces.end(),[&](const auto& p){return luid?interface_luid(p)==luid:p.index==index;});
-                    if(!luid && !index)result=87;else if(item==config.interfaces.end())result=2;else if(!item->statistics_available)result=50;else memory.write(GuestAddress{arg(0)},interface_row(*item));}
-            }else if(symbol=="GetInterfaceInfo"){
+            if(!refresh_configuration(config,runtime_.network.external_io,false))result=232;
+            else{
                 if(!arg(1))result=87;else {std::vector<const NetworkInterface*> items;for(const auto& item:config.interfaces)if(item.type!=24 && std::any_of(item.addresses.begin(),item.addresses.end(),[](const auto& a){return a.bytes[0]==2;}))items.push_back(&item);
                     const auto capacity=memory.load(GuestAddress{arg(1)},32);const auto size=4+std::max<std::size_t>(1,items.size())*260;memory.store(GuestAddress{arg(1)},32,size);
                     if(items.empty())result=232;else if(!arg(0) || capacity<size)result=122;
                     else {memory.write(GuestAddress{arg(0)},std::vector<std::uint8_t>(size));memory.store(GuestAddress{arg(0)},32,items.size());for(std::size_t i=0;i<items.size();++i){const auto at=arg(0)+4+i*260;memory.store(GuestAddress{at},32,items[i]->index);memory.write(GuestAddress{at+4},utf16_bytes(utf8_to_utf16(items[i]->name).substr(0,127)));}}
-                }
-            }else {
-                const bool ex=symbol=="GetIfTable2Ex";const auto output=arg(ex?1:0);
-                if(!output || (ex && static_cast<std::uint32_t>(arg(0))>1))result=87;
-                else if(std::any_of(config.interfaces.begin(),config.interfaces.end(),[](const auto& item){return !item.statistics_available;}))result=50;
-                else{memory.check(GuestAddress{output},x86_?4:8,Access::Write);memory.store(GuestAddress{output},x86_?32:64,0);
-                    const auto size=8+config.interfaces.size()*1352;const auto base=allocate_heap(memory,size);if(!base)result=8;
-                    else{memory.write(GuestAddress{base},std::vector<std::uint8_t>(8));memory.store(GuestAddress{base},32,config.interfaces.size());for(std::size_t i=0;i<config.interfaces.size();++i)memory.write(GuestAddress{base+8+i*1352},interface_row(config.interfaces[i]));
-                        runtime_.network.addresses.insert(base);memory.store(GuestAddress{output},x86_?32:64,base);}
                 }
             }
         }catch(const MemoryFault&){result=87;}catch(const std::invalid_argument&){result=87;}
@@ -791,16 +1039,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
     }
     if(service.symbol=="GetBestInterface" || service.symbol=="GetBestInterfaceEx") {
         try {
-            if(!arg(1)){arg.return_to(state,87);return std::nullopt;}
+            if(!arg(1)){arg.return_to(state,mib_status(service,87));return std::nullopt;}
             memory.check(GuestAddress{arg(1)},4,Access::Write);
             std::array<std::uint8_t,28> destination{};
             if(service.symbol=="GetBestInterface"){
                 destination[0]=2;const auto address=static_cast<std::uint32_t>(arg(0));
                 for(unsigned i=0;i<4;++i)destination[4+i]=static_cast<std::uint8_t>(address>>(8*i));
             }else{
-                if(!arg(0)){arg.return_to(state,87);return std::nullopt;}
+                if(!arg(0)){arg.return_to(state,mib_status(service,87));return std::nullopt;}
                 const auto family=memory.load(GuestAddress{arg(0)},16);
-                if(family!=2 && family!=23){arg.return_to(state,87);return std::nullopt;}
+                if(family!=2 && family!=23){arg.return_to(state,mib_status(service,87));return std::nullopt;}
                 memory.read(GuestAddress{arg(0)},std::span(destination).first(family==2?16:28));
                 // 選路 API 不以 socket port／IPv6 flow label 決定介面。
                 std::fill(destination.begin()+2,destination.begin()+4,0);
@@ -810,34 +1058,27 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
             if(!runtime_.network.external_io)throw HostCallFault("compare 不允許原生路由查詢");
             if(!refresh_configuration(config,true,false))result=232;
             else{
-                const auto route=query_route(config,0,0,{},destination);result=route.status;
+                const auto route=best_ip_route(config,0,0,{},destination);result=route.status;
                 if(!result){std::uint32_t index=0;for(unsigned i=0;i<4;++i)index|=std::uint32_t(route.row[8+i])<<(8*i);memory.store(GuestAddress{arg(1)},32,index);}
             }
         }catch(const MemoryFault&){result=87;}catch(const std::invalid_argument&){result=87;}catch(const std::bad_alloc&){result=8;}
-        arg.return_to(state,result);return std::nullopt;
+        arg.return_to(state,mib_status(service,result));return std::nullopt;
     }
     if(service.symbol=="GetBestRoute2") {
-        if(!arg(3) || !arg(5) || !arg(6)) {arg.return_to(state,87);return std::nullopt;}
+        if(!arg(3) || !arg(5) || !arg(6)) {arg.return_to(state,mib_status(service,87));return std::nullopt;}
         const auto luid=arg(0)?memory.load(GuestAddress{arg(0)},64):0;
         const auto index=static_cast<std::uint32_t>(arg(1));
-        std::vector<std::uint8_t> source(arg(2)?28:0),destination(28),key;
+        if(service.family=="netio.sys" && !luid && !index){arg.return_to(state,mib_status(service,87));return std::nullopt;}
+        std::vector<std::uint8_t> source(arg(2)?28:0),destination(28);
         if(arg(2))memory.read(GuestAddress{arg(2)},source);memory.read(GuestAddress{arg(3)},destination);
         memory.check(GuestAddress{arg(5)},104,Access::Write);memory.check(GuestAddress{arg(6)},28,Access::Write);
         auto& config=*runtime_.network.configuration;
-        if(!config.captured && !capture(config))result=232;
+        if(!refresh_configuration(config,runtime_.network.external_io,false))result=232;
         else {
-            for(unsigned i=0;i<8;++i)key.push_back(static_cast<std::uint8_t>(luid>>(i*8)));
-            for(unsigned i=0;i<4;++i)key.push_back(static_cast<std::uint8_t>(index>>(i*8)));
-            key.insert(key.end(),source.begin(),source.end());key.insert(key.end(),destination.begin(),destination.end());
-            auto found=config.routes.find(key);
-            if(found==config.routes.end()) {
-                if(config.routes.size()>=4096){arg.return_to(state,8);return std::nullopt;}
-                found=config.routes.emplace(std::move(key),query_route(config,luid,index,source,destination)).first;
-            }
-            result=found->second.status;
-            if(!result){memory.write(GuestAddress{arg(5)},found->second.row);memory.write(GuestAddress{arg(6)},found->second.source);}
+            const auto route=best_ip_route(config,luid,index,source,destination);result=route.status;
+            if(!result){memory.write(GuestAddress{arg(5)},route.row);memory.write(GuestAddress{arg(6)},route.source);}
         }
-        arg.return_to(state,result);return std::nullopt;
+        arg.return_to(state,mib_status(service,result));return std::nullopt;
     }
     const auto family=static_cast<std::uint32_t>(arg(0)),flags_value=static_cast<std::uint32_t>(arg(1));
     if ((family!=0 && family!=2 && family!=23) || arg(2) || !arg(4)) result=87;
@@ -846,8 +1087,23 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
     else if (flags_value&~0x7ffU) result=50;
     else {
         auto& config=*runtime_.network.configuration;
-        if (!config.captured && !capture(config)) result=232;
+        if (!refresh_configuration(config,runtime_.network.external_io,false)) result=232;
         else {
+            UnicastStore unicast;
+                {
+                    StackDirectory dir{runtime_.network.external_io?open_network_state_directory("ip-unicast"):-1};
+                    if(auto e=unicast.load(dir.fd,config,runtime_.network.external_io)){arg.return_to(state,e);return {};}
+                }
+                auto effective=config;unicast.apply(effective);
+            IpInterfaceSettings settings;
+            if(runtime_.network.external_io)if(auto e=settings.snapshot(open_network_state_directory("ip-interfaces"))){arg.return_to(state,e);return {};}
+            MulticastTable multicast;
+            if(runtime_.network.external_io)if(auto e=multicast_memberships(config,settings,multicast)){arg.return_to(state,e);return {};}
+            AnycastTable anycast;
+            {
+                StackDirectory dir{runtime_.network.external_io?open_network_state_directory("ip-anycast"):-1};
+                if(auto error=anycast.load(dir.fd,config,runtime_.network.external_io,false)){arg.return_to(state,error);return {};}
+            }
             std::vector<std::uint8_t> bytes;std::vector<std::size_t> pointers;
             const unsigned unit=x86_?4:8,adapter_size=x86_?376:448,physical=8+9*unit;
             const unsigned node_socket=8+unit,node_fields=8+3*unit;
@@ -856,9 +1112,22 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
             const auto pointer=[&](std::size_t at,std::size_t offset) {put(at,offset,unit);pointers.push_back(at);};
             const auto append=[&](std::span<const std::uint8_t> content) {const auto offset=allocate(content.size());std::copy(content.begin(),content.end(),bytes.begin()+static_cast<std::ptrdiff_t>(offset));return offset;};
             std::optional<std::size_t> previous;
-            for (const auto& item:config.interfaces) {
-                const auto matches=[&](const auto& address){return !family || address.bytes[0]==family;};
-                if (!(flags_value&0x100) && std::none_of(item.addresses.begin(),item.addresses.end(),matches)) continue;
+            for (const auto& item:effective.interfaces) {
+
+                std::vector<std::vector<std::uint8_t>> anycast_list;
+                unsigned enabled=0;
+                for(const auto& address:item.addresses)enabled|=address.bytes[0]==2?128u:256u;
+                for(auto it=anycast.visible.lower_bound({item.index,{}});it!=anycast.visible.end() && it->first.first==item.index;++it){
+                    const auto& addr=it->first.second;enabled|=addr[0]==2?128u:256u;
+                    if(!(flags_value&2) && (!family || addr[0]==family))anycast_list.emplace_back(addr.begin(),addr.begin()+(addr[0]==2?16:28));
+                }
+                std::vector<std::vector<std::uint8_t>> multicast_list;
+                for(auto it=multicast.lower_bound({item.index,{}});it!=multicast.end() && it->first.first==item.index;++it){
+                    const auto& addr=it->first.second;enabled|=addr[0]==2?128u:256u;
+                    if(!(flags_value&4) && (!family || addr[0]==family))multicast_list.emplace_back(addr.begin(),addr.begin()+(addr[0]==2?16:28));
+                }
+                const unsigned requested=family==2?128u:family==23?256u:384u;
+                if(!(flags_value&0x100) && !(enabled&requested))continue;
                 const auto at=allocate(adapter_size);if(previous)pointer(*previous+8,at);previous=at;
                 put(at,adapter_size,4);put(at+4,item.index,4);
                 std::vector<std::uint8_t> name(item.name.begin(),item.name.end());name.push_back(0);const auto name_at=append(name);pointer(at+8+unit,name_at);
@@ -866,22 +1135,26 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
                 const auto description=utf16_bytes(utf8_to_utf16(item.description.empty()?item.name:item.description));const auto description_at=append(description);
                 pointer(at+8+6*unit,empty_at);pointer(at+8+7*unit,description_at);if (!(flags_value&32))pointer(at+8+8*unit,wide_at);
                 std::copy(item.physical.begin(),item.physical.end(),bytes.begin()+static_cast<std::ptrdiff_t>(at+physical));put(at+physical+8,item.physical.size(),4);
-                unsigned enabled=0;for(const auto& address:item.addresses) enabled|=address.bytes[0]==2?128U:256U;
-                put(at+physical+12,enabled|(item.multicast?0U:16U)|(item.dhcp_enabled?4U:0U),4);put(at+physical+16,item.mtu,4);put(at+physical+20,item.type,4);put(at+physical+24,item.status,4);
+                put(at+physical+12,enabled|(item.multicast?0U:16U)|(item.dhcp_enabled?4U:0U),4);put(at+physical+16,settings.value(item,(family==23 || !(enabled&128u))?23:2,152,item.mtu),4);put(at+physical+20,item.type,4);put(at+physical+24,item.status,4);
                 // 有 IPv6 位址才有 IPv6 介面索引；ZoneIndices 依 SCOPE_LEVEL：介面／鏈路／子網為該介面，
                 // 管理至組織層級使用預設區域 1，全域層級為 0。
-                const bool ipv6=std::any_of(item.addresses.begin(),item.addresses.end(),[](const auto& address){return address.bytes[0]==23;});
+                const bool ipv6=(enabled&256u)!=0;
                 put(at+physical+28,ipv6?item.index:0,4);
-                if(ipv6)for(unsigned level=1;level<14;++level)put(at+physical+32+level*4,level<=3?item.index:1,4);
+                if(ipv6)for(unsigned level=0;level<16;++level)
+                    put(at+physical+32+level*4,settings.value(item,23,80+4*level,level && level<14?(level<=3?item.index:1u):0u),4);
+                if(enabled&128u)put(at+(x86_?168:216),settings.metric(item,2),4);
+                if(ipv6)put(at+(x86_?172:220),settings.metric(item,23),4);
                 put(at+(x86_?176:224),interface_luid(item),8);put(at+(x86_?192:248),1,4);
                 put(at+(x86_?144:184),item.speed,8);put(at+(x86_?152:192),item.speed,8);put(at+(x86_?212:268),1,4);put(at+(x86_?216:272),item.type==131?1:0,4);
                 std::optional<std::size_t> last_unicast,last_prefix,last_dns;
                 for(const auto& address:item.addresses) {
-                    if(!matches(address))continue;
+                    if(family && address.bytes[0]!=family)continue;
                     if (!(flags_value&1)) {
                         const auto node=allocate(x86_?48:64);pointer(last_unicast?*last_unicast+8:at+8+2*unit,node);last_unicast=node;
                         put(node,x86_?48:64,4);put(node+4,1,4);const auto socket_at=append(address.bytes);pointer(node+node_socket,socket_at);put(node+node_socket+unit,address.bytes.size(),4);
-                        put(node+node_fields+8,4,4);put(node+node_fields+12,UINT32_MAX,4);put(node+node_fields+16,UINT32_MAX,4);put(node+node_fields+20,UINT32_MAX,4);put(node+node_fields+24,address.prefix,1);
+                        const auto& row=unicast.visible.at(local_address_key(unicast_row(item,address)));
+                        put(node+node_fields,route_field<unsigned>(row,44),4);put(node+node_fields+4,route_field<unsigned>(row,48),4);
+                        put(node+node_fields+8,row[64],4);put(node+node_fields+12,route_field<unsigned>(row,52),4);put(node+node_fields+16,route_field<unsigned>(row,56),4);put(node+node_fields+20,UINT32_MAX,4);put(node+node_fields+24,address.prefix,1);
                     }
                     if (flags_value&16) {
                         const auto node=allocate(x86_?24:40);pointer(last_prefix?*last_prefix+8:at+physical+96,node);last_prefix=node;put(node,x86_?24:40,4);
@@ -909,6 +1182,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
                     for(const auto& ip:values){std::vector<std::uint8_t> bytes(16);bytes[0]=2;std::copy(ip.begin(),ip.end(),bytes.begin()+4);result.push_back(std::move(bytes));}
                     return result;
                 };
+                address_list(at+8+3*unit,anycast_list);
+                address_list(at+8+4*unit,multicast_list);
                 if (flags_value&0x40) address_list(at+(x86_?160:200),ipv4_list(item.wins));
                 if (flags_value&0x80) {
                     auto gateways=ipv4_list(item.gateways);gateways.insert(gateways.end(),item.ipv6_gateways.begin(),item.ipv6_gateways.end());

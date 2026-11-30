@@ -108,6 +108,70 @@ inline std::string_view builtin_module_forwarder(std::string_view module){
     return {};
 }
 inline constexpr ServiceExportAlias service_export_aliases[]{
+    // 即時工作佇列與 Media Foundation 共用同一組佇列、完成埠、計時器與 COM 結果。
+    // 右側是實際處理呼叫的服務，含 x86 的 64 位元工作鍵與逾時參數描述。
+    {"rtworkq.dll","RtwqAddPeriodicCallback","mfplat.dll","MFAddPeriodicCallback"},
+    {"rtworkq.dll","RtwqAllocateSerialWorkQueue","mfplat.dll","MFAllocateSerialWorkQueue"},
+    {"rtworkq.dll","RtwqAllocateWorkQueue","mfplat.dll","MFAllocateWorkQueueEx"},
+    {"rtworkq.dll","RtwqBeginRegisterWorkQueueWithMMCSS","mfplat.dll","MFBeginRegisterWorkQueueWithMMCSSEx"},
+    {"rtworkq.dll","RtwqBeginUnregisterWorkQueueWithMMCSS","mfplat.dll","MFBeginUnregisterWorkQueueWithMMCSS"},
+    {"rtworkq.dll","RtwqCancelWorkItem","mfplat.dll","MFCancelWorkItem"},
+    {"rtworkq.dll","RtwqCreateAsyncResult","mfplat.dll","MFCreateAsyncResult"},
+    {"rtworkq.dll","RtwqEndRegisterWorkQueueWithMMCSS","mfplat.dll","MFEndRegisterWorkQueueWithMMCSS"},
+    {"rtworkq.dll","RtwqEndUnregisterWorkQueueWithMMCSS","mfplat.dll","MFEndUnregisterWorkQueueWithMMCSS"},
+    {"rtworkq.dll","RtwqGetWorkQueueMMCSSClass","mfplat.dll","MFGetWorkQueueMMCSSClass"},
+    {"rtworkq.dll","RtwqGetWorkQueueMMCSSPriority","mfplat.dll","MFGetWorkQueueMMCSSPriority"},
+    {"rtworkq.dll","RtwqGetWorkQueueMMCSSTaskId","mfplat.dll","MFGetWorkQueueMMCSSTaskId"},
+    {"rtworkq.dll","RtwqInvokeCallback","mfplat.dll","MFInvokeCallback"},
+    {"rtworkq.dll","RtwqJoinWorkQueue","mfplat.dll","MFJoinWorkQueue"},
+    {"rtworkq.dll","RtwqLockPlatform","mfplat.dll","MFLockPlatform"},
+    {"rtworkq.dll","RtwqLockSharedWorkQueue","mfplat.dll","MFLockSharedWorkQueue"},
+    {"rtworkq.dll","RtwqLockWorkQueue","mfplat.dll","MFLockWorkQueue"},
+    {"rtworkq.dll","RtwqPutWaitingWorkItem","mfplat.dll","MFPutWaitingWorkItem"},
+    {"rtworkq.dll","RtwqPutWorkItem","mfplat.dll","MFPutWorkItemEx2"},
+    {"rtworkq.dll","RtwqRegisterPlatformWithMMCSS","mfplat.dll","MFRegisterPlatformWithMMCSS"},
+    {"rtworkq.dll","RtwqRemovePeriodicCallback","mfplat.dll","MFRemovePeriodicCallback"},
+    {"rtworkq.dll","RtwqScheduleWorkItem","mfplat.dll","MFScheduleWorkItemEx"},
+    {"rtworkq.dll","RtwqUnjoinWorkQueue","mfplat.dll","MFUnjoinWorkQueue"},
+    {"rtworkq.dll","RtwqUnlockPlatform","mfplat.dll","MFUnlockPlatform"},
+    {"rtworkq.dll","RtwqUnlockWorkQueue","mfplat.dll","MFUnlockWorkQueue"},
+    {"rtworkq.dll","RtwqUnregisterPlatformFromMMCSS","mfplat.dll","MFUnregisterPlatformFromMMCSS"},
+// ESENT 的舊式名稱與 ANSI 入口同址。x86 額外匯出包含堆疊大小的名稱。
+#define ESE_API(name, bytes, ...) {"esent.dll", #name "@" #bytes, "esent.dll", #name, AliasArchitecture::X86},
+#define ESE_TEXT(name, bytes) \
+    {"esent.dll", #name, "esent.dll", #name "A"}, \
+    {"esent.dll", #name "A@" #bytes, "esent.dll", #name "A", AliasArchitecture::X86}, \
+    {"esent.dll", #name "W@" #bytes, "esent.dll", #name "W", AliasArchitecture::X86},
+#include "esent_exports.inc"
+#undef ESE_TEXT
+#undef ESE_API
+    {"activeds.dll","#3","activeds.dll","ADsGetObject"},
+    {"activeds.dll","#9","activeds.dll","ADsOpenObject"},
+    {"activeds.dll","#12","activeds.dll","ADsSetLastError"},
+    {"activeds.dll","#13","activeds.dll","ADsGetLastError"},
+    {"adsldpc.dll","ADsSetLastError","activeds.dll","ADsSetLastError"},
+    {"adsldpc.dll","ADsGetLastError","activeds.dll","ADsGetLastError"},
+    {"activeds.dll","#4","activeds.dll","ADsBuildEnumerator"},
+    {"activeds.dll","#5","activeds.dll","ADsFreeEnumerator"},
+    {"activeds.dll","#6","activeds.dll","ADsEnumerateNext"},
+    {"activeds.dll","#7","activeds.dll","ADsBuildVarArrayStr"},
+    {"activeds.dll","#8","activeds.dll","ADsBuildVarArrayInt"},
+    {"activeds.dll","#14","activeds.dll","AllocADsMem"},
+    {"activeds.dll","#15","activeds.dll","FreeADsMem"},
+    {"activeds.dll","#16","activeds.dll","ReallocADsMem"},
+    {"activeds.dll","#17","activeds.dll","AllocADsStr"},
+    {"activeds.dll","#18","activeds.dll","FreeADsStr"},
+    {"activeds.dll","#19","activeds.dll","ReallocADsStr"},
+    {"activeds.dll","#20","activeds.dll","ADsEncodeBinaryData"},
+    {"activeds.dll","#24","activeds.dll","ADsDecodeBinaryData"},
+    {"adsldpc.dll","ADsEncodeBinaryData","activeds.dll","ADsEncodeBinaryData"},
+    {"adsldpc.dll","ADsDecodeBinaryData","activeds.dll","ADsDecodeBinaryData"},
+    {"adsldpc.dll","AllocADsMem","activeds.dll","AllocADsMem"},
+    {"adsldpc.dll","FreeADsMem","activeds.dll","FreeADsMem"},
+    {"adsldpc.dll","ReallocADsMem","activeds.dll","ReallocADsMem"},
+    {"adsldpc.dll","AllocADsStr","activeds.dll","AllocADsStr"},
+    {"adsldpc.dll","FreeADsStr","activeds.dll","FreeADsStr"},
+    {"adsldpc.dll","ReallocADsStr","activeds.dll","ReallocADsStr"},
     // VC11／VC12 的 release CRT 在建構失敗時以一般 heap 釋放配置。
     // blockType、file、line 屬於 placement new 的配對簽名，cdecl 由呼叫端清理。
 #define CRT_PLACEMENT_DELETE(dll, op) \
@@ -152,6 +216,55 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     PROPSYS_GUEST(PSGetPropertyValue) PROPSYS_GUEST(PSSetPropertyValue) PROPSYS_GUEST(PSFormatPropertyValue)
     PROPSYS_GUEST(ClearPropVariantArray) PROPSYS_GUEST(ClearVariantArray)
     PROPSYS_GUEST(InitPropVariantFromStringAsVector) PROPSYS_GUEST(InitPropVariantVectorFromPropVariant)
+// Shell 的舊序號與屬性系統的具名入口共用客體 IPropertyBag 實作。
+    {"shlwapi.dll","#190","internal-propsys-bag","ShellHandleRestriction"},
+    {"shlwapi.dll","#514","internal-propsys-bag","ShellProfferService"},
+    {"shcore.dll","#140","internal-propsys-bag","ShellProfferService"},
+    {"shlwapi.dll","#536","internal-propsys-bag","ShellQueryServicePropertyBag"},
+    {"shlwapi.dll","#538","internal-propsys-bag","ShellQueryWebBrowserApp"},
+    {"shlwapi.dll","#539","internal-propsys-bag","ShellShowBrowserBar"},
+    {"shlwapi.dll","#187","internal-propsys-bag","BagLoadPersisted"},
+    {"shlwapi.dll","#471","internal-propsys-bag","BagCreateOnRegKey"},
+    {"shlwapi.dll","#472","internal-propsys-bag","BagCreateOnProfileSection"},
+    {"shlwapi.dll","#477","internal-propsys-bag","BagCreateOnMemory"},
+#define BAG_PUBLIC(label) {"propsys.dll","PSPropertyBag_" #label,"internal-propsys-bag","GuestBag_" #label},
+#define BAG_PAIR(n, label) BAG_PUBLIC(label) {"shlwapi.dll","#" #n,"internal-propsys-bag","GuestBag_" #label},
+    BAG_PAIR(493,ReadType)
+    BAG_PAIR(494,ReadStr)
+    BAG_PAIR(495,WriteStr)
+    BAG_PAIR(496,ReadLONG)
+    BAG_PAIR(497,WriteLONG)
+    {"shlwapi.dll","#498","internal-propsys-bag","BagReadBOOLOld"},
+    BAG_PAIR(499,WriteBOOL)
+    BAG_PAIR(505,ReadGUID)
+    BAG_PAIR(506,WriteGUID)
+    BAG_PAIR(507,ReadDWORD)
+    BAG_PAIR(508,WriteDWORD)
+    BAG_PAIR(520,ReadBSTR)
+    BAG_PAIR(521,ReadPOINTL)
+    BAG_PAIR(522,WritePOINTL)
+    BAG_PAIR(523,ReadRECTL)
+    BAG_PAIR(524,WriteRECTL)
+    BAG_PAIR(525,ReadPOINTS)
+    BAG_PAIR(526,WritePOINTS)
+    BAG_PAIR(527,ReadSHORT)
+    BAG_PAIR(528,WriteSHORT)
+    BAG_PAIR(529,ReadInt)
+    BAG_PAIR(530,WriteInt)
+    BAG_PAIR(531,ReadStream)
+    BAG_PAIR(532,WriteStream)
+    BAG_PAIR(534,ReadBOOL)
+    BAG_PAIR(535,Delete)
+#undef BAG_PAIR
+    BAG_PUBLIC(ReadPropertyKey)
+    BAG_PUBLIC(ReadStrAlloc)
+    BAG_PUBLIC(ReadULONGLONG)
+    BAG_PUBLIC(ReadUnknown)
+    BAG_PUBLIC(WriteBSTR)
+    BAG_PUBLIC(WritePropertyKey)
+    BAG_PUBLIC(WriteULONGLONG)
+    BAG_PUBLIC(WriteUnknown)
+#undef BAG_PUBLIC
 #undef PROPSYS_ELEMENTS
 #undef PROPSYS_EXTRACT_PAIR
 #undef PROPSYS_SEQUENCE
@@ -224,12 +337,73 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     ATL_COM_ENTRY(dll, marshal, AtlFreeMarshalStream, 12) \
     ATL_COM_ENTRY(dll, marshal, AtlMarshalPtrInProc, 13) \
     ATL_COM_ENTRY(dll, marshal, AtlUnmarshalPtr, 14) \
+    ATL_COM_ENTRY(dll, ax, AtlAxGetControl, 47) \
+    ATL_COM_ENTRY(dll, ax, AtlAxGetHost, 48) \
     ATL_COM_ENTRY(dll, wait, AtlWaitWithMessageLoop, 24) \
+    ATL_COM_ENTRY(dll, error, AtlSetErrorInfo, 25) \
+    ATL_COM_ENTRY(dll, device, AtlCreateTargetDC, 26) \
     ATL_COM_ENTRY(dll, metric, AtlHiMetricToPixel, 27) \
     ATL_COM_ENTRY(dll, metric, AtlPixelToHiMetric, 28) \
+    ATL_COM_ENTRY(dll, devmode, AtlDevModeW2A, 29) \
     ATL_COM_ENTRY(dll, interface, AtlComPtrAssign, 30) \
     ATL_COM_ENTRY(dll, interface, AtlComQIPtrAssign, 31) \
     ATL_COM_ENTRY(dll, interface, AtlInternalQueryInterface, 32)
+#define ATL_CLASS_ALIAS(dll,name,num,target) {dll,#name,"internal-atl-class",#target},{dll,"#" #num,"internal-atl-class",#target},
+#define ATL_CLASS_DLL(dll,api,get,reg) \
+    ATL_CLASS_ALIAS(dll,api##GetClassObject,15,get##GetClassObject) \
+    ATL_CLASS_ALIAS(dll,api##RegisterClassObjects,17,reg##RegisterClassObjects) \
+    ATL_CLASS_ALIAS(dll,api##RevokeClassObjects,20,reg##RevokeClassObjects)
+#include "atl_class_objects.inc"
+#undef ATL_CLASS_DLL
+#undef ATL_CLASS_ALIAS
+#define ATL_SERVER(dll,api,ord,argc) {dll,#api,"internal-atl-server-" dll,#api},{dll,"#" #ord,"internal-atl-server-" dll,#api},
+#include "atl_module_server_exports.inc"
+#undef ATL_SERVER
+#define ATL_PERSIST_ALIAS(dll,api,ord) {dll,#api,"internal-atl-persist-" dll,#api},{dll,"#" #ord,"internal-atl-persist-" dll,#api},
+#define ATL_RUNTIME(tag,dll,value) \
+    ATL_PERSIST_ALIAS(dll,AtlIPersistStreamInit_Load,50) ATL_PERSIST_ALIAS(dll,AtlIPersistStreamInit_Save,51) \
+    ATL_PERSIST_ALIAS(dll,AtlIPersistPropertyBag_Load,52) ATL_PERSIST_ALIAS(dll,AtlIPersistPropertyBag_Save,53)
+#define ATL_REG_RUNTIME(tag,dll,value,slot) ATL_RUNTIME(tag,dll,value)
+#include "atl_runtime_versions.inc"
+#undef ATL_REG_RUNTIME
+#undef ATL_RUNTIME
+#undef ATL_PERSIST_ALIAS
+#define ATL_WINDOW_DATA(dll,prefix) \
+    ATL_COM_ENTRY(dll, window, prefix##AddCreateWndData, 43) \
+    ATL_COM_ENTRY(dll, window, prefix##ExtractCreateWndData, 44) \
+    ATL_COM_ENTRY(dll, window, prefix##RegisterWndClassInfoW, 45) \
+    ATL_COM_ENTRY(dll, window, prefix##RegisterWndClassInfoA, 46)
+#define ATL_MODERN_MODULE(dll) \
+    ATL_WINDOW_DATA(dll,AtlWinModule) \
+    ATL_COM_ENTRY(dll, categories, AtlRegisterClassCategoriesHelper, 49) \
+    ATL_COM_ENTRY(dll, source, AtlGetObjectSourceInterface, 54) \
+    ATL_COM_ENTRY(dll, typelib, AtlLoadTypeLib, 56) \
+    ATL_COM_ENTRY(dll, window, AtlWinModuleRegisterClassExW, 62) \
+    ATL_COM_ENTRY(dll, window, AtlWinModuleRegisterClassExA, 63) \
+    ATL_COM_ENTRY(dll, window, AtlWinModuleInit, 65) \
+    ATL_COM_ENTRY(dll, window, AtlWinModuleTerm, 66) \
+    ATL_COM_ENTRY(dll, module, AtlModuleAddTermFunc, 58) \
+    ATL_COM_ENTRY(dll, module, AtlCallTermFunc, 64)
+    {"atl.dll","AtlRegisterClassCategoriesHelper","internal-atl-categories","AtlLegacyRegisterClassCategoriesHelper"},
+    {"atl.dll","#49","internal-atl-categories","AtlLegacyRegisterClassCategoriesHelper"},
+    {"atl.dll","AtlGetObjectSourceInterface","internal-atl-source","AtlLegacyGetObjectSourceInterface"},
+    {"atl.dll","#54","internal-atl-source","AtlLegacyGetObjectSourceInterface"},
+    ATL_COM_ENTRY("atl.dll", typelib, AtlModuleRegisterTypeLib, 19)
+    ATL_COM_ENTRY("atl.dll", typelib, AtlModuleUnRegisterTypeLib, 55)
+    ATL_COM_ENTRY("atl.dll", typelib, AtlModuleLoadTypeLib, 56)
+    ATL_COM_ENTRY("atl80.dll", typelib, AtlRegisterTypeLib, 19)
+    ATL_COM_ENTRY("atl80.dll", typelib, AtlUnRegisterTypeLib, 55)
+    ATL_COM_ENTRY("atl.dll", module, AtlModuleInit, 16)
+    ATL_COM_ENTRY("atl.dll", module, AtlModuleTerm, 21)
+    {"atl.dll","AtlModuleAddTermFunc","internal-atl-module","AtlLegacyAddTermFunc"},
+    {"atl.dll","#58","internal-atl-module","AtlLegacyAddTermFunc"},
+    ATL_WINDOW_DATA("atl.dll",AtlModule)
+    ATL_MODERN_MODULE("atl80.dll")
+    ATL_MODERN_MODULE("atl90.dll")
+    ATL_MODERN_MODULE("atl100.dll")
+    ATL_MODERN_MODULE("atl110.dll")
+#undef ATL_MODERN_MODULE
+#undef ATL_WINDOW_DATA
 #define ATL_VERSIONED_ENTRY(dll,name,ordinal,target) {dll,#name,"internal-atl-config",target},{dll,"#" #ordinal,"internal-atl-config",target},
 #define ATL_RUNTIME(tag,dll,value) ATL_COM_EXPORTS(dll) ATL_VERSIONED_ENTRY(dll,AtlGetVersion,34,"AtlV" #tag)
 #define ATL_REG_RUNTIME(tag,dll,value,slot) ATL_RUNTIME(tag,dll,value) \
@@ -250,6 +424,9 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"icuuc.dll","uset_add","icu.dll","uset_add"},
 #define ICU_ENUM_API(name,count) {"icuuc.dll",#name,"icu.dll",#name},
 #include "icu_enumeration_services.inc"
+#define ICU_CONVERTER_API ICU_ENUM_API
+#include "icu_converter_catalog_services.inc"
+#undef ICU_CONVERTER_API
 #undef ICU_ENUM_API
 #define ICU_LOCALE_ALIAS_icu(name)
 #define ICU_LOCALE_ALIAS_icuuc(name) {"icuuc.dll",#name,"icu.dll",#name},
@@ -360,12 +537,27 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
 #undef ICU_RES_API
 #define ICU_SELECTOR_API(name,count) {"icuuc.dll",#name,"icu.dll",#name},
 #include "icu_converter_selector_services.inc"
+#define ICU_CNV_QUERY ICU_SELECTOR_API
+#define ICU_CNV_OBJECT ICU_SELECTOR_API
+#define ICU_CNV_CURRENT(name,count)
+#include "icu_converter_object_services.inc"
+#undef ICU_CNV_CURRENT
+#undef ICU_CNV_QUERY
+#undef ICU_CNV_OBJECT
+#define ICU_DEFAULT_FAST ICU_SELECTOR_API
+#define ICU_DEFAULT_API ICU_SELECTOR_API
+#include "icu_default_converter_services.inc"
+#undef ICU_DEFAULT_FAST
+#undef ICU_DEFAULT_API
 #undef ICU_SELECTOR_API
 #define ICU_SPOOF_API(name,count) {"icuin.dll",#name,"icu.dll",#name},
 #include "icu_spoof_services.inc"
 #undef ICU_SPOOF_API
 #define ICU_MESSAGE_API(name,count) {"icuin.dll",#name,"icu.dll",#name},
 #include "icu_message_services.inc"
+#define ICU_TRANS_API ICU_MESSAGE_API
+#include "icu_transliteration_services.inc"
+#undef ICU_TRANS_API
 #undef ICU_MESSAGE_API
 #define ICU_REGEX_API(name) {"icuin.dll",#name,"icu.dll",#name},
 #define ICU_REGEX_SCALAR ICU_REGEX_API
@@ -1111,6 +1303,7 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"sspicli.dll","LsaRegisterLogonProcess","secur32.dll","LsaRegisterLogonProcess"},
     {"sspicli.dll","LsaLookupAuthenticationPackage","secur32.dll","LsaLookupAuthenticationPackage"},
     {"sspicli.dll","LsaDeregisterLogonProcess","secur32.dll","LsaDeregisterLogonProcess"},
+    {"sspicli.dll","LsaLogonUser","secur32.dll","LsaLogonUser"},
     {"sspicli.dll","LsaEnumerateLogonSessions","secur32.dll","LsaEnumerateLogonSessions"},
     {"sspicli.dll","LsaGetLogonSessionData","secur32.dll","LsaGetLogonSessionData"},
     {"sspicli.dll","LsaFreeReturnBuffer","secur32.dll","LsaFreeReturnBuffer"},
@@ -1585,6 +1778,17 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"d3d12.dll","#115","d3d12.dll","D3D12SerializeRootSignature"},
     {"d3d12.dll","#116","d3d12.dll","D3D12SerializeVersionedRootSignature"},
     // MSI 的序號匯出與具名 API 共用同一實作及 ABI。
+    {"msi.dll","#185","msi.dll","MsiCreateTransformSummaryInfoA"},
+    {"msi.dll","#186","msi.dll","MsiCreateTransformSummaryInfoW"},
+    {"msi.dll","#48","msi.dll","MsiGetLastErrorRecord"},
+    {"msi.dll","#77","msi.dll","MsiGetSummaryInformationA"},
+    {"msi.dll","#78","msi.dll","MsiGetSummaryInformationW"},
+    {"msi.dll","#148","msi.dll","MsiSummaryInfoGetPropertyA"},
+    {"msi.dll","#149","msi.dll","MsiSummaryInfoGetPropertyCount"},
+    {"msi.dll","#150","msi.dll","MsiSummaryInfoGetPropertyW"},
+    {"msi.dll","#151","msi.dll","MsiSummaryInfoPersist"},
+    {"msi.dll","#152","msi.dll","MsiSummaryInfoSetPropertyA"},
+    {"msi.dll","#153","msi.dll","MsiSummaryInfoSetPropertyW"},
     {"msi.dll","#7","msi.dll","MsiCloseAllHandles"},
     {"msi.dll","#8","msi.dll","MsiCloseHandle"},
     {"msi.dll","#17","msi.dll","MsiCreateRecord"},
@@ -1929,6 +2133,11 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"win32u.dll","NtUserSetWindowDisplayAffinity","user32.dll","SetWindowDisplayAffinity"},
     {"win32u.dll","NtUserGetWindowPlacement","user32.dll","GetWindowPlacement"},
     {"win32u.dll","NtUserSetWindowPlacement","user32.dll","SetWindowPlacement"},
+    {"win32u.dll","NtUserSetParent","user32.dll","SetParent"},
+    {"win32u.dll","NtUserEnableWindow","user32.dll","EnableWindow"},
+    {"win32u.dll","NtUserDestroyWindow","user32.dll","DestroyWindow"},
+    {"win32u.dll","NtUserGetTitleBarInfo","user32.dll","GetTitleBarInfo"},
+    {"win32u.dll","NtUserPrintWindow","user32.dll","PrintWindow"},
     {"win32u.dll","NtUserGetInternalWindowPos","user32.dll","GetInternalWindowPos"},
     {"win32u.dll","NtUserSetInternalWindowPos","user32.dll","SetInternalWindowPos"},
     {"win32u.dll","NtUserInternalGetWindowIcon","user32.dll","InternalGetWindowIcon"},
@@ -1972,6 +2181,17 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"win32u.dll","NtUserValidateRect","user32.dll","ValidateRect"},
     {"win32u.dll","NtUserValidateRgn","user32.dll","ValidateRgn"},
     {"win32u.dll","NtUserGetMessagePos","user32.dll","GetMessagePos"},
+    {"win32u.dll","NtUserPostMessage","user32.dll","PostMessageW"},
+    {"win32u.dll","NtUserPostThreadMessage","user32.dll","PostThreadMessageW"},
+    {"win32u.dll","NtUserPostQuitMessage","user32.dll","PostQuitMessage"},
+    {"win32u.dll","NtUserPeekMessage","user32.dll","PeekMessageW"},
+    {"win32u.dll","NtUserGetMessage","user32.dll","GetMessageW"},
+    {"win32u.dll","NtUserDispatchMessage","user32.dll","DispatchMessageW"},
+    {"win32u.dll","NtUserTranslateMessage","user32.dll","TranslateMessageEx"},
+    {"win32u.dll","NtUserGetQueueStatus","user32.dll","GetQueueStatus"},
+    {"win32u.dll","NtUserWaitMessage","user32.dll","WaitMessage"},
+    {"win32u.dll","NtUserMsgWaitForMultipleObjectsEx","user32.dll","MsgWaitForMultipleObjectsEx"},
+    {"win32u.dll","NtUserReplyMessage","user32.dll","ReplyMessage"},
     {"win32u.dll","NtUserGetUnpredictedMessagePos","user32.dll","GetMessagePos"},
     {"win32u.dll","NtUserSetMessageExtraInfo","user32.dll","SetMessageExtraInfo"},
     {"win32u.dll","NtUserTrackMouseEvent","user32.dll","TrackMouseEvent"},
@@ -2120,6 +2340,9 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"shlwapi.dll","#172","shlwapi.dll","IUnknown_GetWindow"},
     {"shlwapi.dll","#175","internal-shell-persist","IUnknown_GetClassID"},
     {"shcore.dll","#142","internal-shell-persist","IUnknown_GetClassID"},
+    {"shcore.dll","#143","shlwapi.dll","StrRetToStrW"},
+    {"shcore.dll","#144","shlwapi.dll","StrRetToBSTR"},
+    {"shcore.dll","#145","shlwapi.dll","StrRetToBufW"},
     {"shlwapi.dll","#173","internal-shell-owner","IUnknown_SetOwner"},
     {"shlwapi.dll","#171","internal-shell-identity","SHIsSameObject"},
     {"shlwapi.dll","#168","shlwapi.dll","ConnectToConnectionPoint"},
@@ -2128,6 +2351,10 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"shlwapi.dll","#170","internal-shell-slashes","PathSkipLeadingSlashesA"},
     {"shlwapi.dll","#447","internal-shell-slashes","FixSlashesAndColonA"},
     {"shlwapi.dll","#448","internal-shell-slashes","FixSlashesAndColonW"},
+    {"shlwapi.dll","#284","internal-propsys-bag","ShellPointInvoke"},
+    {"shlwapi.dll","#285","internal-propsys-bag","ShellPointChanged"},
+    {"shlwapi.dll","#286","internal-propsys-bag","ShellContainerInvokeParam"},
+    {"shlwapi.dll","#287","internal-propsys-bag","ShellContainerChanged"},
     {"shlwapi.dll","#281","internal-shell-dispatch","SHPackDispParamsV"},
     {"shlwapi.dll","#282","internal-shell-dispatch","SHPackDispParams"},
     {"shlwapi.dll","#198","internal-shell-map","SHSearchMapInt"},
@@ -2726,6 +2953,8 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"shell32.dll","#33","shlwapi.dll","PathRemoveBlanksW"},
     {"shell32.dll","#30","shlwapi.dll","PathBuildRootW"},
     {"shell32.dll","#57","shlwapi.dll","PathGetDriveNumberW"},
+    {"shcore.dll","#170","shlwapi.dll","PathIsNetworkPathW"},
+    {"shcore.dll","#171","shlwapi.dll","PathIsNetworkPathA"},
     {"shcore.dll","#172","shlwapi.dll","PathBuildRootW"},
     {"shcore.dll","#173","shlwapi.dll","PathBuildRootA"},
     {"shell32.dll","#34","shlwapi.dll","PathFindFileNameW"},
@@ -2851,6 +3080,21 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"win32u.dll","NtUserGetRawInputDeviceList","user32.dll","GetRawInputDeviceList"},
     {"win32u.dll","NtUserGetRegisteredRawInputDevices","user32.dll","GetRegisteredRawInputDevices"},
     {"win32u.dll","NtUserRegisterRawInputDevices","user32.dll","RegisterRawInputDevices"},
+    {"win32u.dll","NtUserRegisterPointerDeviceNotifications","user32.dll","RegisterPointerDeviceNotifications"},
+    {"win32u.dll","NtUserGetPointerDevices","user32.dll","GetPointerDevices"},
+    {"win32u.dll","NtUserGetPointerDevice","user32.dll","GetPointerDevice"},
+    {"win32u.dll","NtUserGetPointerDeviceRects","user32.dll","GetPointerDeviceRects"},
+    {"win32u.dll","NtUserGetPointerDeviceProperties","user32.dll","GetPointerDeviceProperties"},
+    {"win32u.dll","NtUserGetPointerDeviceCursors","user32.dll","GetPointerDeviceCursors"},
+    {"win32u.dll","NtUserGetPointerCursorId","user32.dll","GetPointerCursorId"},
+    {"win32u.dll","NtUserDiscardPointerFrameMessages","user32.dll","SkipPointerFrameMessages"},
+    {"win32u.dll","NtUserGetPointerType","user32.dll","GetPointerType"},
+    {"win32u.dll","NtUserGetRawPointerDeviceData","user32.dll","GetRawPointerDeviceData"},
+    {"win32u.dll","NtUserGetCurrentInputMessageSource","user32.dll","GetCurrentInputMessageSource"},
+    {"win32u.dll","NtUserGetCIMSSM","user32.dll","GetCIMSSM"},
+    {"win32u.dll","NtUserInitializeTouchInjection","user32.dll","InitializeTouchInjection"},
+    {"win32u.dll","NtUserInjectTouchInput","user32.dll","InjectTouchInput"},
+    {"win32u.dll","NtUserInjectPointerInput","user32.dll","InjectSyntheticPointerInput"},
     {"win32u.dll","NtUserGetProp","user32.dll","GetPropW"},
     {"win32u.dll","NtUserSetProp","user32.dll","SetPropW"},
     {"win32u.dll","NtUserRemoveProp","user32.dll","RemovePropW"},
@@ -3490,6 +3734,9 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     // crypt32 的 Unicode 包裝與 TLS 內部輔助：簽章與 kernel32／advapi32 相同，沿用同一實作。
     {"kernelbase.dll","SetLocaleInfoW","kernel32.dll","SetLocaleInfoW"},
     // cryptbase 是 advapi32 SystemFunction 加密輔助函式的實際提供者；兩邊同簽章同語義，共用 advapi32 的實作。
+#define CRYPTSP_PROVIDER_API(name,argc) {"cryptsp.dll",#name,"advapi32.dll",#name},
+#include "cryptsp_provider_exports.inc"
+#undef CRYPTSP_PROVIDER_API
     {"cryptbase.dll","SystemFunction001","advapi32.dll","SystemFunction001"},{"cryptbase.dll","SystemFunction002","advapi32.dll","SystemFunction002"},{"cryptbase.dll","SystemFunction003","advapi32.dll","SystemFunction003"},{"cryptbase.dll","SystemFunction004","advapi32.dll","SystemFunction004"},{"cryptbase.dll","SystemFunction005","advapi32.dll","SystemFunction005"},{"cryptbase.dll","SystemFunction036","advapi32.dll","SystemFunction036"},
     {"crypt32.dll","CreateFileU","kernel32.dll","CreateFileW"},{"crypt32.dll","CryptAcquireContextU","advapi32.dll","CryptAcquireContextW"},
     {"crypt32.dll","I_CryptAllocTls","kernel32.dll","TlsAlloc"},{"crypt32.dll","I_CryptGetTls","kernel32.dll","TlsGetValue"},{"crypt32.dll","I_CryptSetTls","kernel32.dll","TlsSetValue"},
@@ -3497,7 +3744,9 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"combase.dll","CoCopyProxy","ole32.dll","CoCopyProxy"},
     {"combase.dll","CoQueryProxyBlanket","ole32.dll","CoQueryProxyBlanket"},{"d3d10_1.dll","D3D10CreateEffectFromMemory","d3d10.dll","D3D10CreateEffectFromMemory"},
     {"d3d10_1.dll","D3D10CreateEffectPoolFromMemory","d3d10.dll","D3D10CreateEffectPoolFromMemory"},
-    // D3D10 的著色器工具：簽章與 d3dcompiler 相同者直接共用（D3D10DisassembleShader 的 EnableColorCode 即 D3D_DISASM_ENABLE_COLOR_CODE）；d3d10_1 轉送 d3d10。
+    // D3D10 與 D3DX10 的反組譯入口共用 BOOL 著色選項。D3DCompiler 的同類入口另接受旗標。
+    {"d3d10.dll","D3D10DisassembleEffect","d3dx10_39.dll","D3DX10DisassembleEffect"},
+    {"d3d10_1.dll","D3D10DisassembleEffect","d3dx10_39.dll","D3DX10DisassembleEffect"},
     {"d3dcompiler_41.dll","D3DAssemble","d3dcompiler_47.dll","D3DAssemble"},
     {"d3dcompiler_42.dll","D3DAssemble","d3dcompiler_47.dll","D3DAssemble"},
     {"d3dcompiler_46.dll","D3DAssemble","d3dcompiler_47.dll","D3DAssemble"},
@@ -3591,10 +3840,10 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"d3dcompiler_46.dll","D3DGetInputSignatureBlob","d3dcompiler_47.dll","D3DGetInputSignatureBlob"},
     {"d3dcompiler_46.dll","D3DGetOutputSignatureBlob","d3dcompiler_47.dll","D3DGetOutputSignatureBlob"},
     {"d3dcompiler_46.dll","D3DGetInputAndOutputSignatureBlob","d3dcompiler_47.dll","D3DGetInputAndOutputSignatureBlob"},
-    {"d3d10.dll","D3D10CreateBlob","d3dcompiler_47.dll","D3DCreateBlob"},{"d3d10.dll","D3D10DisassembleShader","d3dcompiler_47.dll","D3DDisassemble"},
+    {"d3d10.dll","D3D10CreateBlob","d3dcompiler_47.dll","D3DCreateBlob"},{"d3d10.dll","D3D10DisassembleShader","d3dx10_39.dll","D3DX10DisassembleShader"},
     {"d3d10.dll","D3D10GetInputSignatureBlob","d3dcompiler_47.dll","D3DGetInputSignatureBlob"},{"d3d10.dll","D3D10GetOutputSignatureBlob","d3dcompiler_47.dll","D3DGetOutputSignatureBlob"},
     {"d3d10.dll","D3D10GetInputAndOutputSignatureBlob","d3dcompiler_47.dll","D3DGetInputAndOutputSignatureBlob"},
-    {"d3d10_1.dll","D3D10CreateBlob","d3dcompiler_47.dll","D3DCreateBlob"},{"d3d10_1.dll","D3D10DisassembleShader","d3dcompiler_47.dll","D3DDisassemble"},
+    {"d3d10_1.dll","D3D10CreateBlob","d3dcompiler_47.dll","D3DCreateBlob"},{"d3d10_1.dll","D3D10DisassembleShader","d3dx10_39.dll","D3DX10DisassembleShader"},
     {"d3d10_1.dll","D3D10GetInputSignatureBlob","d3dcompiler_47.dll","D3DGetInputSignatureBlob"},{"d3d10_1.dll","D3D10GetOutputSignatureBlob","d3dcompiler_47.dll","D3DGetOutputSignatureBlob"},
     {"d3d10_1.dll","D3D10GetInputAndOutputSignatureBlob","d3dcompiler_47.dll","D3DGetInputAndOutputSignatureBlob"},
     {"d3d10_1.dll","D3D10CompileShader","d3d10.dll","D3D10CompileShader"},{"d3d10_1.dll","D3D10CompileEffectFromMemory","d3d10.dll","D3D10CompileEffectFromMemory"},

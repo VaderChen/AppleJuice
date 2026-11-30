@@ -785,6 +785,10 @@ const CrtCharacterTable& windows_crt_character_table(const CrtLocaleCategory& lo
     }return cache.emplace(key,std::move(table)).first->second;
 }
 bool windows_locale_name_valid(std::u16string_view name){return named(name).has_value();}
+std::optional<std::uint32_t> windows_resolved_locale_id(std::uint32_t id){
+    if(const auto locale=numbered(id))return locale->id;
+    return {};
+}
 std::uint16_t windows_nls_character_type(char16_t value,unsigned type){return static_cast<std::uint16_t>(character_type(value,type));}
 std::optional<CrtLocaleCategory> windows_crt_locale_id(std::uint32_t id){
     if(!id)return CrtLocaleCategory{};

@@ -14,6 +14,9 @@
 #include "x64arm/unicode.hpp"
 #include "x64arm/windows_services.hpp"
 #include "crt_search_guest.hpp"
+#include "crt_legacy_type_info.hpp"
+#include "crt_output_format_guest.hpp"
+#include "crt_std_new_handler.hpp"
 #include "crt_ieee_context.hpp"
 #include "crt_frame_layout.h"
 #include "crt_catch_flags.h"
@@ -296,7 +299,7 @@ std::span<const WindowsServiceDescriptor> msvc_service_descriptors(){
         {"crt","?what@exception@std@@UEBAPEBDXZ",1},
         {"crt","?what@exception@std@@UBEPBDXZ",1},
         {"crt","?_type_info_dtor_internal_method@type_info@@QEAAXXZ",1},
-        {"crt","?_type_info_dtor_internal_method@type_info@@QAEXXZ",1},
+        {"crt","?_type_info_dtor_internal_method@type_info@@QAEXXZ",0},
         {"msvcp140.dll","?_Xbad_alloc@std@@YAXXZ",0,0,0,0,true},
         {"msvcp140.dll","?_Xbad_function_call@std@@YAXXZ",0,0,0,0,true},
         {"msvcp140.dll","?_Xlength_error@std@@YAXPEBD@Z",1,0,0,0,true},
@@ -363,6 +366,24 @@ std::span<const WindowsServiceDescriptor> msvc_service_descriptors(){
         all.push_back({"x64arm.msvc","GuardCatchConstruction",6,0,0,0,true});
         all.push_back({"x64arm.msvc","DecodeIeeeSimd",3,0,0,0,true});
         all.push_back({"x64arm.msvc","GuardTerminationHandler",1,0,0,0,true});
+        all.push_back({"x64arm.msvc","ThrowCppAllocationFailure",1,0,0,0,true});
+        for(const auto& owner:crt_std_new::providers){
+            all.push_back({owner.library,crt_std_new::set_handler,1,0,0,0,true});
+            if(owner.has_reset)all.push_back({owner.library,crt_std_new::reset_handler,1,0,0,0,true});
+            for(const auto& name:crt_std_new::allocation_overloads){
+                all.push_back({owner.crt,name.x86,1,0,0,0,true});
+                if(!owner.win32_only)all.push_back({owner.crt,name.x64,1,0,0,0,true});
+            }
+        }
+        for (const auto& owner : crt_search::frame_owners) {
+            if (owner.bank >= 5) continue;
+            for (const auto& entry : crt_legacy_type_info::entries) {
+                if (!entry.is_static) continue;
+                const unsigned arguments = entry.method == crt_legacy_type_info::Method::Name ? 2U : 1U;
+                for (bool win32 : {true, false})
+                    all.push_back({owner.dll,entry.symbol(win32),arguments,0,0,0,true});
+            }
+        }
         for(auto owner:crt_search::legacy_init_owners)for(auto entry:crt_search::legacy_init_deletes)
             all.push_back({owner,entry.name,1});
         const auto add_termination=[&](const crt_search::FrameOwner& owner){
@@ -1037,6 +1058,22 @@ std::optional<std::uint32_t> WindowsServices::rethrow_msvc_exception(GuestState&
     return {};
 }
 std::optional<std::uint32_t> WindowsServices::invoke_msvc(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if(service.family=="x64arm.msvc" && service.symbol=="ThrowCppAllocationFailure"){
+        const auto slot=WindowsCall(state,memory,service)(0);
+        for(const auto& owner:crt_std_new::providers)if(owner.slot==slot && (x86_ || !owner.win32_only)){
+            auto caller=service;
+            caller.family=owner.library;
+            throw_msvc_exception(state,memory,caller,MsvcExceptionKind::BadAlloc);
+            return {};
+        }
+        throw HostCallFault("C++ 配置失敗的 CRT 欄位無效");
+    }
+    if(const auto binding=crt_std_new::bind(service.family,service.symbol,x86_);!binding.routine.empty()){
+        const auto base=crt_output_format::image_address(x86_);
+        state.rip=GuestAddress{base+runtime_.builtin_images.at(base).export_names.at(binding.guest_name())};
+        return {};
+    }
+    if(crt_legacy_type_info::find(service.symbol))return invoke_demangle(state,memory,service);
     if(service.family=="x64arm.msvc" && service.symbol=="DecodeIeeeSimd"){
         const WindowsCall arg(state,memory,service);
         const auto plan=crt_ieee::read_simd_context(memory,state,arg(0),arg(2)!=0);
@@ -1254,7 +1291,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvc(GuestState& state,Gues
     const auto owner=service.symbol.find('@');
     const bool std_throw=service.symbol.starts_with("?_X") && owner!=service.symbol.npos && service.symbol.substr(owner).starts_with("@std@@YA");
     if(service.symbol.starts_with("??0exception@") || service.symbol.starts_with("??1exception@") || service.symbol.starts_with("??4exception@") || service.symbol.starts_with("??0bad_") || service.symbol.starts_with("??1bad_") ||
-       service.symbol.starts_with("??4bad_") || service.symbol.starts_with("??_Fbad_") || service.symbol.find("__non_rtti_object@")!=std::string_view::npos || service.symbol.starts_with("?what@exception@") || service.symbol.starts_with("?_type_info_dtor_internal_method@") || service.family=="x64arm.msvc" || service.symbol.starts_with("__RT") || std_throw || service.symbol=="?_Random_device@std@@YAIXZ")return invoke_rtti(state,memory,service);
+       service.symbol.starts_with("??4bad_") || service.symbol.starts_with("??_Fbad_") || service.symbol.find("__non_rtti_object@")!=std::string_view::npos || service.symbol.starts_with("?what@exception@") || service.family=="x64arm.msvc" || service.symbol.starts_with("__RT") || std_throw || service.symbol=="?_Random_device@std@@YAIXZ")return invoke_rtti(state,memory,service);
 #include "msvcp_tr2_file_handlers.inc"
 #include "msvcp_legacy_locale_value_handlers.inc"
     const auto abi_version=msvcp_detail::stream_version(service.family);
@@ -1657,8 +1694,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvc(GuestState& state,Gues
         if(static_cast<std::uint32_t>(arg(0))!=cpp_code){arg.return_to(state,0);return std::nullopt;}
         return invoke_msvc(state,memory,WindowsServiceDescriptor{"crt","_XcptFilter",2});
     }
-    if(symbol=="__unDName" || symbol=="__unDNameEx" || symbol=="__clean_type_info_names_internal" || symbol.starts_with("__std_type_info_") ||
-       symbol.starts_with("?name@type_info@@") || symbol.starts_with("?_name_internal_method@type_info@@"))return invoke_demangle(state,memory,service);
+    if(symbol=="__unDName" || symbol=="__unDNameEx" || symbol=="__clean_type_info_names_internal" || symbol.starts_with("__std_type_info_"))return invoke_demangle(state,memory,service);
     if(symbol=="_set_se_translator" || symbol==crt_search::se_translator_integer(x86_)){
         const bool integer=symbol!="_set_se_translator";
         if(integer && static_cast<std::uint32_t>(arg(0))!=0){arg.return_to(state,0);return std::nullopt;}
@@ -1684,14 +1720,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvc(GuestState& state,Gues
         start_callbacks(state,memory,{{runtime_.purecall_handler,{}}},Continuation::Exit,3);return std::nullopt;
     }
     if(symbol=="_purecall")return 3;
-    if(symbol=="??1type_info@@UEAA@XZ" || symbol=="??1type_info@@UAE@XZ"){
-        // Win32 的零明確參數 thiscall 從 ECX 取得 this，只彈出返回位址。
-        const auto object=symbol=="??1type_info@@UAE@XZ"?(x86_?state.reg(Gpr::Rcx)&UINT32_MAX:state.reg(Gpr::Rcx)):arg(0);
-        const auto cell=add_offset(object,x86_?4:8);const std::uint8_t width=x86_?32:64;
-        memory.check(GuestAddress{cell},x86_?4:8,Access::Write);
-        const auto cached=memory.load(GuestAddress{cell},width);if(cached && !free_heap(memory,cached,state))throw HostCallFault("type_info cache 不是有效 CRT 配置");
-        memory.store(GuestAddress{cell},width,0);arg.return_to(state,0);return std::nullopt;
-    }
     if(symbol=="_XcptFilter" || symbol=="_seh_filter_exe"){
         // 未安裝對應 CRT signal handler 時，保留 Windows SEH 的繼續搜尋契約。
         const auto code=static_cast<std::uint32_t>(arg(0));const auto signal=code==0xc0000005U?11U:(code==0xc000001dU || code==0xc0000096U)?4U:(code>=0xc000008dU && code<=0xc0000095U)?8U:0U;

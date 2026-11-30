@@ -3,6 +3,7 @@
 #include "icu_resources_layout.hpp"
 #include "icu_resource_files.hpp"
 #include "service_callback_task.hpp"
+#include <unicode/ucat.h>
 #include <unicode/uenum.h>
 #include <unicode/ustring.h>
 
@@ -211,7 +212,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_icu_resources(GuestState& s
     const auto address=call(0);
     auto* owner=get(address);
     auto* native=owner?owner->native.get():nullptr;
-    if(name=="ures_close"){
+    if(name=="ures_close" || name=="u_catclose"){
         if(owner){
             for(const auto pointer:owner->allocations)(void)free_heap(memory,pointer,state);
             records.erase(address);
@@ -249,7 +250,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_icu_resources(GuestState& s
     auto* fill=get(fill_address);
     IcuStatus status(memory,call(service.arguments-1));
     const auto initial=status.value;
-    if(U_FAILURE(initial))return finish(integer?UINT32_MAX:(fill?fill_address:0));
+    const bool message=name=="u_catgets";
+    const auto default_message=[&](){
+        const auto text=call(3),length_pointer=call(4);
+        if(length_pointer){
+            std::uint32_t units=0;
+            while(memory.load(GuestAddress{text+std::uint64_t{units}*2},16))++units;
+            memory.store(GuestAddress{length_pointer},32,units);
+        }
+        return text;
+    };
+    if(U_FAILURE(initial)){
+        if(message)return finish(default_message());
+        return finish(integer?UINT32_MAX:(fill?fill_address:0));
+    }
     const auto done=[&](std::uint64_t result=0){
         if(status.value!=initial)status.commit();
         return finish(result);
@@ -307,7 +321,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_icu_resources(GuestState& s
     };
 
     try{
-        if(name=="ures_open" || name=="ures_openDirect" || name=="ures_openU"){
+        if(name=="ures_open" || name=="ures_openDirect" || name=="ures_openU" || name=="u_catopen"){
             std::string package;
             if(call(0))package=name=="ures_openU"?utf16_to_utf8(read_utf16(memory,GuestAddress{call(0)})):
                                                  read_ansi(memory,call(0));
@@ -322,6 +336,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_icu_resources(GuestState& s
             return done(adopt(OwnedBundle(name=="ures_openDirect"?ures_openDirect(source.provider,id,&status.value):
                                                                 ures_open(source.provider,id,&status.value),ures_close),
                               source.package));
+        }
+        if(message){
+            // 由 ICU 在同一個資源包查找；只在失敗且要求長度時才讀取客體預設字串。
+            static constexpr UChar empty[]={0};
+            std::int32_t length=0;
+            const auto* text=u_catgets(native,number(1),number(2),empty,&length,&status.value);
+            if(U_FAILURE(status.value))return done(default_message());
+            const auto pointer=copy(*owner,text,(static_cast<std::size_t>(length)+1)*sizeof(UChar));
+            if(!pointer)return done(default_message());
+            if(call(4))memory.store(GuestAddress{call(4)},32,static_cast<std::uint32_t>(length));
+            return done(pointer);
         }
         if(!native)return illegal(integer?UINT32_MAX:(fill?fill_address:0));
         if(child){
@@ -433,7 +458,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_icu_resources(GuestState& s
         return done(result?start:0);
     }catch(const std::bad_alloc&){
         status.value=U_MEMORY_ALLOCATION_ERROR;
-        return done();
+        return done(message?default_message():0);
     }
 }
 }

@@ -1,7 +1,12 @@
 #include "builtin_pe_images.hpp"
 #include "guest_atl_thunk_code.hpp"
+#include "guest_comcat_code.hpp"
+#include "guest_ddraw_clipper_code.hpp"
+#include "guest_cm_range_code.hpp"
+#include "guest_winsqlite3_code.hpp"
 #include "guest_olecli32_code.hpp"
 #include "guest_msvcirt_code.hpp"
+#include "guest_stl_atomic_wait_code.hpp"
 #include "guest_vcomp_legacy_code.hpp"
 #include "guest_vcomp_vector_code.hpp"
 #include "x64arm/pe_loader.hpp"
@@ -45,6 +50,11 @@ VCOMP_IMAGE(vc11,vcomp_vector,"vcomp110.dll")
 VCOMP_IMAGE(vc12,vcomp_vector,"vcomp120.dll")
 #undef VCOMP_IMAGE
 const std::array images{BuiltinImage{"atlthunk.dll",atl_thunk::image_x86,atl_thunk::image_x64},
+    BuiltinImage{"applejuice-cm-range.dll",cm_range::image_x86,cm_range::image_x64},
+    BuiltinImage{"applejuice-ddraw.dll",ddraw_clipper::image_x86,ddraw_clipper::image_x64},
+    BuiltinImage{"comcat.dll",comcat::image_x86,comcat::image_x64},
+    BuiltinImage{"msvcp140_atomic_wait.dll",stl_atomic_wait::image_x86,stl_atomic_wait::image_x64},
+    BuiltinImage{"winsqlite3.dll",winsqlite3::image_x86,winsqlite3::image_x64},
     BuiltinImage{"msvcirt.dll",msvcirt::image_x86,msvcirt::image_x64},BuiltinImage{"olecli32.dll",olecli32::image_x86,{}},vc8,vc9,vc10,vc11,vc12};
 
 auto find_image(std::string_view module) {

@@ -77,13 +77,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_extra(
     const auto dword = [&](unsigned index) { return static_cast<std::uint32_t>(arg(index)); };
     std::uint64_t result = 0;
     const auto fail = [&](std::uint32_t error) { last_error_ = error; result = 0; };
-    if(symbol=="SetProcessDefaultLayout"){
-        if(dword(0)&~1U){last_error_=87;arg.return_to(state,0);return std::nullopt;}
+    if(symbol=="SetProcessDefaultLayout" || symbol=="NtUserSetProcessDefaultLayout"){
+        if(symbol=="SetProcessDefaultLayout" && (dword(0)&~1U)){last_error_=87;arg.return_to(state,0);return std::nullopt;}
         gui_.process_default_layout=dword(0);arg.return_to(state,1);return std::nullopt;
     }
-    if(symbol=="GetProcessDefaultLayout"){
-        if(!arg(0)){last_error_=87;arg.return_to(state,0);return std::nullopt;}
-        memory.store(GuestAddress{arg(0)},32,gui_.process_default_layout);arg.return_to(state,1);return std::nullopt;
+    if(symbol=="GetProcessDefaultLayout" || symbol=="NtUserGetProcessDefaultLayout"){
+        if(!arg(0)){last_error_=symbol=="GetProcessDefaultLayout"?87:998;arg.return_to(state,0);return std::nullopt;}
+        try{memory.store(GuestAddress{arg(0)},32,gui_.process_default_layout);}
+        catch(const MemoryFault&){last_error_=998;arg.return_to(state,0);return std::nullopt;}
+        arg.return_to(state,1);return std::nullopt;
     }
     const auto cursor_access=[&](unsigned access){
         return interactive_station() && gui_.input_desktop==thread_desktop_object(threads_.current) &&

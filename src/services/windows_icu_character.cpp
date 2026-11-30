@@ -2,6 +2,7 @@
 #include "x64arm/unicode.hpp"
 #include "builtin_module_data.hpp"
 #include "icu_guest_abi.hpp"
+#include "icu_binary_property_query.hpp"
 #include "service_callback_task.hpp"
 #include "windows_math_environment.hpp"
 #include <unicode/icudataver.h>
@@ -66,7 +67,7 @@ std::span<const WindowsServiceDescriptor> icu_character_service_descriptors(){
             {"u_UCharsToChars",3},{"u_enumCharNames",6},{"u_enumCharTypes",2},{"u_errorName",1},
             {"u_getDataVersion",2},{"u_getFC_NFKC_Closure",4},{"u_getNumericValue",1},
             {"u_getPropertyEnum",1},{"u_getPropertyName",2},{"u_getPropertyValueEnum",2},
-            {"u_getPropertyValueName",3},{"u_getUnicodeVersion",1},{"u_getVersion",1},
+            {"u_stringHasBinaryProperty",3},{"u_getPropertyValueName",3},{"u_getUnicodeVersion",1},{"u_getVersion",1},
             {"u_versionFromString",2},{"u_versionFromUString",2},{"u_versionToString",2},
             {"uscript_getCode",4},{"uscript_getName",1},{"uscript_getSampleString",4},{"uscript_getScript",2},
             {"uscript_getScriptExtensions",4},{"uscript_getShortName",1},
@@ -149,6 +150,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_icu_character(GuestState& s
     const auto i=[&](unsigned n){return signed_argument(arg(n));};
     const auto finish=[&](std::uint64_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
     for(const auto& entry:scalar_calls)if(entry.descriptor.symbol==name)return finish(entry.invoke(arg));
+    if(name=="u_stringHasBinaryProperty"){
+        const auto address=arg(0);
+        return finish(icu_binary_property::query(address!=0,i(1),static_cast<UProperty>(i(2)),
+            [&](int n){return static_cast<UChar>(memory.load(GuestAddress{address+2u*static_cast<unsigned>(n)},16));},
+            u_hasBinaryProperty));
+    }
     const auto literal=[&](const char* text){return publish_icu_literal(memory,text);};
     if(name=="u_getNumericValue"){
         windows_floating_return(state,x86_,u_getNumericValue(i(0)),false);

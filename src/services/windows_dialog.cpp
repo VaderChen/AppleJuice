@@ -201,7 +201,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_dialog(GuestState& stat
         }
         window.title=title.text;window.visible=(window.style&0x10000000)!=0;window.enabled=(window.style&0x08000000)==0;
         if(window.style&0x40000000){window.parent=window.owner;window.owner=0;}
-        if(!window.parent && !window.owner && gui_.process_default_layout)window.ex_style|=0x400000U;
+        if(!window.parent && !window.owner && (gui_.process_default_layout&1U))window.ex_style|=0x400000U;
         if(window.parent && gui_.windows.contains(window.parent) && (gui_.windows.at(window.parent).ex_style&0x500000U)==0x400000U)window.ex_style|=0x400000U;
         if(window.style&0x40){(void)reader.number(2);if(extended){(void)reader.number(2);(void)reader.number(1);(void)reader.number(1);}if(reader.field().ordinal)throw DialogFailure{13};}
         const auto layout=gui_dialog_layout(memory,begin,size);window.dialog_base_x=layout.base_x;window.dialog_base_y=layout.base_y;

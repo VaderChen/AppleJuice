@@ -3,7 +3,8 @@
 #include "x64arm/unicode.hpp"
 #include "x64arm/registry_store.hpp"
 #include "x64arm/security_descriptor.hpp"
-#include "mpr_state.hpp"
+#include "adsi_provider_error.hpp"
+#include "x64arm/windows_error_support.hpp"
 #include "service_callback_task.hpp"
 #include "x64arm/network_provider_error.hpp"
 #include <system_error>
@@ -69,6 +70,7 @@ std::span<const WindowsServiceDescriptor> mpr_service_descriptors(){
         {"mpr.dll","WNetOpenEnumA",5},{"mpr.dll","WNetOpenEnumW",5},{"mpr.dll","WNetEnumResourceA",4},{"mpr.dll","WNetEnumResourceW",4},{"mpr.dll","WNetCloseEnum",1},
         {"mpr.dll","WNetGetResourceParentA",3},{"mpr.dll","WNetGetResourceParentW",3},{"mpr.dll","WNetGetResourceInformationA",4},{"mpr.dll","WNetGetResourceInformationW",4},
         {"shell32.dll","SHValidateUNC",3,0,0,4},
+        {"activeds.dll","ADsSetLastError",3,0,0,1},{"activeds.dll","ADsGetLastError",5,0,0,0x14},
         {"mpr.dll","WNetGetLastErrorA",5},{"mpr.dll","WNetGetLastErrorW",5},
         {"mpr.dll","WNetSetLastErrorA",3},{"mpr.dll","WNetSetLastErrorW",3},{"mpr.dll","NPSSetExtendedErrorA",2},
         {"mpr.dll","WNetGetProviderNameA",3},{"mpr.dll","WNetGetProviderNameW",3},
@@ -99,6 +101,15 @@ network_resources::Credentials MprState::credentials_for(const std::string& scop
 void WindowsServices::set_network_resource_backend(std::shared_ptr<Backend> backend){if(!mpr_)mpr_=std::make_shared<MprState>();mpr_->backend=std::move(backend);}
 std::optional<std::uint32_t> WindowsServices::invoke_mpr(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto& symbol=service.symbol;const bool validate=symbol=="SHValidateUNC",wide=validate || symbol.ends_with('W');const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
+    if (service.family == "activeds.dll") {
+        std::uint32_t status;
+        try {
+            if (!mpr_) mpr_ = std::make_shared<MprState>();
+            status = adsi::provider_error(memory,arg,symbol=="ADsSetLastError",*mpr_,threads_.current,windows_error_message);
+        } catch (const std::bad_alloc&) { status = 0x8007000eU; }
+        arg.return_to(state,status);
+        return {};
+    }
     if(symbol=="#22" || symbol=="#23" || symbol=="#24"){
         // MPR 匯出使用 stdcall，內部配置器沿用客體 CRT 的呼叫慣例、堆積及配置失敗處理。
         return nested_continuation(state,memory,"MPR heap",[this,service](GuestState& cpu,GuestMemory& mem)->service_callback::Task<std::optional<std::uint32_t>>{
@@ -125,7 +136,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_mpr(GuestState& state,Guest
         if(code==1208 && mpr_){
             const int native=native_provider_error;
             const auto message=native?std::error_code(native,std::system_category()).message():"Invalid network provider response";
-            mpr_->errors[threads_.current]={native?static_cast<std::uint32_t>(native):code,
+            mpr_->errors[threads_.current].network={native?static_cast<std::uint32_t>(native):code,
                                              utf8_to_utf16_lossy(message),std::u16string(provider_name)};
         }
         arg.return_to(state,validate?static_cast<unsigned>(!code):code);
@@ -137,14 +148,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_mpr(GuestState& state,Guest
         const auto encode=[&](std::u16string_view value){if(wide)return utf16_bytes(value);const auto s=utf16_to_utf8(value);std::vector<std::uint8_t> bytes(s.begin(),s.end());bytes.push_back(0);return bytes;};
         if(symbol.starts_with("WNetSetLastError") || symbol=="NPSSetExtendedErrorA"){
             const auto provider=symbol=="NPSSetExtendedErrorA"?std::u16string(provider_name):text(arg(2));
-            mpr_->errors[threads_.current]={static_cast<std::uint32_t>(arg(0)),text(arg(1)),provider};
+            mpr_->errors[threads_.current].network={static_cast<std::uint32_t>(arg(0)),text(arg(1)),provider};
             return done(0);
         }
         if(symbol.starts_with("WNetGetLastError")){
             require(arg(0) && arg(1) && arg(3) && static_cast<std::uint32_t>(arg(2)) && static_cast<std::uint32_t>(arg(4)),487);
             const auto found=mpr_->errors.find(threads_.current);
             const MprState::ExtendedError empty;
-            const auto& error=found==mpr_->errors.end()?empty:found->second;
+            const auto& error=found==mpr_->errors.end()?empty:found->second.network;
             const auto bounded=[&](const std::u16string& value,std::uint32_t capacity){
                 auto bytes=encode(value);
                 const unsigned width=wide?2U:1U;

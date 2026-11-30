@@ -1,4 +1,5 @@
 #include "ansi_codepage.hpp"
+#include "service_callback_task.hpp"
 #include "gui_window_menu.hpp"
 #include "windows_input_layout.hpp"
 #include "windows_display_identity.hpp"
@@ -56,6 +57,8 @@ std::span<const WindowsServiceDescriptor> resource_service_descriptors(){
         {"user32.dll","GetMenu",1},{"user32.dll","SetMenu",2},{"user32.dll","DrawMenuBar",1},
         {"user32.dll","MonitorFromWindow",2},{"user32.dll","MonitorFromPoint",2,1},{"user32.dll","MonitorFromRect",2},
         {"user32.dll","ChangeWindowMessageFilter",2},{"user32.dll","ChangeWindowMessageFilterEx",4},{"user32.dll","RegisterDeviceNotificationA",3},{"user32.dll","RegisterDeviceNotificationW",3},{"user32.dll","UnregisterDeviceNotification",1},{"user32.dll","EnumDisplayDevicesA",4},{"user32.dll","EnumDisplayDevicesW",4},{"user32.dll","ChangeDisplaySettingsA",2},{"user32.dll","ChangeDisplaySettingsW",2},{"user32.dll","ChangeDisplaySettingsExA",5},{"user32.dll","ChangeDisplaySettingsExW",5},{"user32.dll","EnumDisplaySettingsA",3},{"user32.dll","EnumDisplaySettingsW",3},{"user32.dll","EnumDisplaySettingsExA",4},{"user32.dll","EnumDisplaySettingsExW",4},{"user32.dll","EnumDisplayMonitors",4},{"user32.dll","GetMonitorInfoA",2},{"user32.dll","GetMonitorInfoW",2},
+        {"ddraw.dll","DirectDrawEnumerateA",2},{"ddraw.dll","DirectDrawEnumerateW",2},
+        {"ddraw.dll","DirectDrawEnumerateExA",3,0,0,4},{"ddraw.dll","DirectDrawEnumerateExW",3,0,0,4},
         {"win32u.dll","NtUserEnumDisplayDevices",4},{"win32u.dll","NtUserEnumDisplaySettings",4},{"win32u.dll","NtUserChangeDisplaySettings",5},
         {"user32.dll","SetDisplayConfig",5},{"win32u.dll","NtUserSetDisplayConfig",5},
         {"win32u.dll","NtUserDisplayConfigGetDeviceInfo",1},{"win32u.dll","NtUserDisplayConfigSetDeviceInfo",1},
@@ -317,6 +320,47 @@ std::uint64_t WindowsServices::effective_dpi_context() const {
 }
 #include "windows_resource_update.inc"
 std::optional<std::uint32_t> WindowsServices::invoke_resource(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if(service.family=="ddraw.dll"){
+        return nested_continuation(state,memory,service.symbol,[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+            const WindowsCall call(s,m,service);
+            const bool extended=service.symbol.starts_with("DirectDrawEnumerateEx");
+            const bool wide=service.symbol.ends_with("W");
+            const auto callback=call(0),context=call(1);
+            const auto flags=extended?static_cast<std::uint32_t>(call(2)):0U;
+            const auto finish=[&](std::uint32_t hr){call.return_to(s,hr);return std::optional<std::uint32_t>{};};
+            if(!callback || (flags&~7U))co_return finish(0x80070057U);
+            try{m.check(GuestAddress{callback},1,Access::Execute);}
+            catch(const MemoryFault&){co_return finish(0x80070057U);}
+
+            GuestScratch scratch(*this,m,s);
+            const auto text=[&](std::u16string_view value){
+                if(wide)return scratch.text(value);
+                const auto ansi=utf16_to_ansi(value);
+                const auto address=scratch.allocate(ansi.size()+1);
+                if(address)m.write(GuestAddress{address},std::span{reinterpret_cast<const std::uint8_t*>(ansi.data()),ansi.size()});
+                return address;
+            };
+            // 第 0 項是與 GDI 共用的邏輯主裝置。指定 attached 時再列舉 User32 的具名輸出。
+            // 回呼允許重入及更新顯示模式，先固定本輪的輸出數量；配置的 GUID／文字在整輪列舉期間有效。
+            const auto outputs=(flags&1U)?gui_monitors().size():0U;
+            for(std::size_t index=0;index<=outputs;++index){
+                const auto number=static_cast<std::uint32_t>(index);
+                const auto description=text(number?display_identity::adapter_name:u"Primary Display Driver");
+                const auto driver=text(number?u"\\\\.\\DISPLAY"+display_identity::monitor_digits(number,10,1):u"display");
+                std::uint64_t guid=0;
+                if(number){
+                    guid=scratch.allocate(16);
+                    if(guid)m.write(GuestAddress{guid},display_identity::directdraw_identifier(number));
+                }
+                if(!description || !driver || (number && !guid))co_return finish(0x8007000eU);
+                std::vector<std::uint64_t> arguments{guid,description,driver,context};
+                if(extended)arguments.push_back(number);
+                const auto more=co_await service_callback::call_value(callback,std::move(arguments));
+                if(!static_cast<std::uint32_t>(more))break;
+            }
+            co_return finish(0);
+        });
+    }
     if(service.symbol.starts_with("BeginUpdateResource") || service.symbol.starts_with("UpdateResource") || service.symbol.starts_with("EndUpdateResource"))return invoke_resource_update(state,memory,service);
     const WindowsCall arg(state,memory,service);
     auto symbol=service.symbol;

@@ -6,6 +6,7 @@
 #include "icmp_echo.hpp"
 #include "socket_address_text.hpp"
 #include "socket_database.hpp"
+#include "ntds_target_spn.hpp"
 #include "dns_query.hpp"
 #include "socket_message.hpp"
 #include "socket_fragmentation_option.hpp"
@@ -346,6 +347,7 @@ void WindowsServices::pump_gui_network(std::uint64_t only){
 std::span<const WindowsServiceDescriptor> network_service_descriptors() {
     static constexpr WindowsServiceDescriptor table[]{
         
+        {"ntdsapi.dll","DsClientMakeSpnForTargetServerA",4},{"ntdsapi.dll","DsClientMakeSpnForTargetServerW",4},
         {"iphlpapi.dll","GetCurrentThreadCompartmentId",0},{"iphlpapi.dll","SetCurrentThreadCompartmentId",1},
         {"iphlpapi.dll","IcmpCreateFile",0},{"iphlpapi.dll","Icmp6CreateFile",0},{"iphlpapi.dll","IcmpSendEcho2",11},{"iphlpapi.dll","IcmpSendEcho2Ex",12},{"iphlpapi.dll","Icmp6SendEcho2",12},{"iphlpapi.dll","Icmp6ParseReplies",2},{"iphlpapi.dll","IcmpCloseHandle",1},{"iphlpapi.dll","IcmpSendEcho",8},{"iphlpapi.dll","IcmpParseReplies",2},
         
@@ -521,6 +523,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                         options.resize(length);memory.read(GuestAddress{data},options);
                     }
                 }
+                if(!hops){
+                    int configured=0;
+                    if(default_ip_socket_hops(v6?AF_INET6:AF_INET,configured)){
+                        handle_error(11050);arg.return_to(state,0);return {};
+                    }
+                    hops=static_cast<std::uint8_t>(configured);
+                }
                 request->send(packet,source,static_cast<std::uint32_t>(arg(dest+6)),hops,traffic,flags,options);
                 if(request->status)handle_error(request->status);
                 else if(request->event || request->apc){
@@ -586,8 +595,31 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
         if(!found->second->ready.load(std::memory_order_acquire))return std::shared_ptr<socket_database::Job>{};
         auto job=std::move(found->second);network.resolvers.erase(found);return job;
     };
+    const auto cancel_resolver=[&] {
+        if (auto pending=network.resolvers.extract(threads_.current);!pending.empty())
+            pending.mapped()->cancelled.store(true);
+    };
     const auto wait_resolver=[&]{auto& thread=threads_.items.at(threads_.current);thread.status=ThreadStatus::Waiting;thread.wait={};thread.wait.kind=ThreadWaitKind::Resolver;schedule(state,memory);};
+    if (service.family=="ntdsapi.dll") {
+        std::optional<std::uint32_t> status;
+        try {
+            status=ntds_target_spn(arg,memory,wide,network.external_io,resolver);
+        } catch (...) {
+            cancel_resolver();
+            throw;
+        }
+        if (!status) { wait_resolver(); return {}; }
+        cancel_resolver();
+        arg.return_to(state,*status);
+        return {};
+    }
     const auto make_socket=[&](int fd,int family,int type,int protocol) {
+        int hops;
+        if(auto error=default_ip_socket_hops(family,hops)){::close(fd);fail(error);return;}
+        if(hops && ::setsockopt(fd,family==AF_INET?IPPROTO_IP:IPPROTO_IPV6,
+                               family==AF_INET?IP_TTL:IPV6_UNICAST_HOPS,&hops,sizeof(hops))<0){
+            const auto error=socket_error(errno);::close(fd);fail(error);return;
+        }
         std::shared_ptr<NativeSocket> value;try{value=std::make_shared<NativeSocket>(fd,family,type,protocol);}catch(...){::close(fd);throw;}
         if (::fcntl(fd,F_SETFD,FD_CLOEXEC)<0) {fail(socket_error(errno));return;}
 #ifdef SO_NOSIGPIPE
@@ -957,6 +989,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                                 const auto address=address_bytes(reinterpret_cast<const sockaddr*>(&source));
                                 write_receive_message(memory,received.pointer,x86_,received.name,received.control,address,std::span(control).first(used),flags);
                                 memory.store(GuestAddress{arg(2)},32,static_cast<std::uint64_t>(size));
+                                observe_socket_path(fd,address,true);
                                 process_io::record(process_io::Kind::Read,static_cast<std::uint64_t>(size));record_network_transfer(received.flags&2?0:static_cast<std::uint64_t>(size),0);
                                 if(flags&(guest_message_truncated|guest_control_truncated))fail(10040);
                             }
@@ -994,6 +1027,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                             if(sending && size<0 && errno==EAGAIN)socket->shared->data().watch_rearm.fetch_or(2);
                             if(size<0){if(!sending){const auto error=receive_error(*socket,errno);if(!error)return std::nullopt;fail(*error);}else fail(socket_error(errno));}
                             else {
+                                if(message.msg_name)observe_socket_path(fd,address_bytes(static_cast<const sockaddr*>(message.msg_name)),!sending);
+                                else observe_socket_path(fd,{},!sending);
                                 record_network_transfer(!sending && !(flags_host&MSG_PEEK)?static_cast<std::uint64_t>(size):0,sending?static_cast<std::uint64_t>(size):0);
                                 auto remaining=static_cast<std::size_t>(size);
                                 if(!sending)for(unsigned i=0;i<count && remaining;++i){const auto copied=std::min(remaining,buffers[i].size());memory.write(GuestAddress{pointers[i]},std::span(buffers[i]).first(copied));remaining-=copied;}
@@ -1040,7 +1075,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                             socket->shared->data().connect_result.store(status?1:2);
                             if(gui_.socket_watches.contains(arg(0)))gui_.socket_watches.at(arg(0)).connecting=true;
                         }
-                        if (status<0) fail(errno==EINPROGRESS?10035U:socket_error(errno));else if(connecting)socket->accepted_at=socket_clock_ticks();else{sockaddr_storage local{};socklen_t size=sizeof(local);if(::getsockname(fd,reinterpret_cast<sockaddr*>(&local),&size)==0)socket->set_bound_address(address_bytes(reinterpret_cast<sockaddr*>(&local)));}}
+                        if (status<0) fail(errno==EINPROGRESS?10035U:socket_error(errno));else if(connecting){socket->accepted_at=socket_clock_ticks();observe_socket_path(fd,{},socket->type==SOCK_STREAM);}else{sockaddr_storage local{};socklen_t size=sizeof(local);if(::getsockname(fd,reinterpret_cast<sockaddr*>(&local),&size)==0)socket->set_bound_address(address_bytes(reinterpret_cast<sockaddr*>(&local)));}}
                 } else if (symbol=="listen") {if (::listen(fd,sint(1))<0) fail(socket_error(errno));else socket->listening=true;}
                 else if (symbol=="shutdown") {if (u32(1)>2) fail(10022);else if (::shutdown(fd,sint(1))<0) fail(socket_error(errno));else if(u32(1))socket->send_shutdown=true;}
                 else if (symbol=="getsockname" || symbol=="getpeername") {
@@ -1185,6 +1220,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                         }
                     } else if (u32(1)==6 && u32(2)==1) {level=IPPROTO_TCP;option=TCP_NODELAY;}
                     else if (u32(1)==41 && u32(2)==27) {level=IPPROTO_IPV6;option=IPV6_V6ONLY;}
+                    else if (u32(1)==0 && u32(2)==4 && socket->family==AF_INET) {level=IPPROTO_IP;option=IP_TTL;}
+                    else if (u32(1)==41 && u32(2)==4 && socket->family==AF_INET6) {level=IPPROTO_IPV6;option=IPV6_UNICAST_HOPS;}
                     else if (fragmentation.option) {level=fragmentation.level;option=fragmentation.option;}
                     const auto capacity=get?memory.load(GuestAddress{arg(4)},32):u32(4);
                     if (!option) fail(10042);
@@ -1219,7 +1256,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                             const auto number=timeout?static_cast<std::uint32_t>(time.tv_sec*1000+time.tv_usec/1000):linger_value?
                                 (static_cast<std::uint32_t>(linger_option.l_linger)<<16)|static_cast<std::uint16_t>(linger_option.l_onoff!=0):
                                 level==SOL_SOCKET && option==SO_ERROR?socket_error(integer):
-                                ((level==SOL_SOCKET && (u32(2)==4 || u32(2)==8 || u32(2)==16 || u32(2)==32 || u32(2)==256)) || level==IPPROTO_TCP || level==IPPROTO_IPV6 || fragmentation.option || randomize)?static_cast<std::uint32_t>(integer!=0):static_cast<std::uint32_t>(integer);
+                                ((level==SOL_SOCKET && (u32(2)==4 || u32(2)==8 || u32(2)==16 || u32(2)==32 || u32(2)==256)) || (level==IPPROTO_TCP && option==TCP_NODELAY) || (level==IPPROTO_IPV6 && option==IPV6_V6ONLY) || fragmentation.option || randomize)?static_cast<std::uint32_t>(integer!=0):static_cast<std::uint32_t>(integer);
                             memory.store(GuestAddress{arg(3)},32,number);memory.store(GuestAddress{arg(4)},32,4);
                         }
                         else if(send_buffer)socket->shared->data().zero_send_buffer.store(zero_buffer?1U:0U);
@@ -1257,6 +1294,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                         process_io::record(send?process_io::Kind::Write:process_io::Kind::Read,size<0?0:static_cast<std::uint64_t>(size));
                         if (size<0) {if(send && errno==EAGAIN)socket->shared->data().watch_rearm.fetch_or(2);if(!send){const auto error=receive_error(*socket,errno);if(!error)return std::nullopt;fail(*error);}else fail(socket_error(errno));}
                         else {
+                            const auto* path_peer=send?reinterpret_cast<const sockaddr*>(&destination.storage):reinterpret_cast<const sockaddr*>(&source);
+                            observe_socket_path(fd,address_bytes(path_peer),!send);
                             record_network_transfer(!send && !(flags_host&MSG_PEEK)?static_cast<std::uint64_t>(size):0,send?static_cast<std::uint64_t>(size):0);
                             result=static_cast<std::uint64_t>(size);
                             if (!send) {memory.write(GuestAddress{arg(1)},std::span(bytes).first(static_cast<std::size_t>(size)));
@@ -1272,11 +1311,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
     catch (const std::bad_alloc&) {fail(symbol.starts_with("WSAStringToAddress")?8:10055);}
     catch (const std::invalid_argument&) {fail(10022);}
     catch (const std::system_error& error) {fail(socket_error(error.code().value()));}
-    if(resolve_address || resolve_name){
-        if(const auto pending=network.resolvers.find(threads_.current);pending!=network.resolvers.end()){
-            pending->second->cancelled.store(true);network.resolvers.erase(pending);
-        }
-    }
+    if(resolve_address || resolve_name)cancel_resolver();
     if((symbol=="select" || symbol=="recv" || symbol=="recvfrom" || symbol=="WSARecv" || symbol=="WSARecvFrom" || symbol=="WSARecvMsg") && threads_.items.at(threads_.current).wait.kind==ThreadWaitKind::SocketSelect)threads_.items.at(threads_.current).wait={};
     if(catalog_spi && catalog_error && arg(3)){try{memory.store(GuestAddress{arg(3)},32,catalog_error);}catch(const MemoryFault&) {}}
     arg.return_to(state,result);return std::nullopt;

@@ -1,4 +1,5 @@
 #include "crt_random.hpp"
+#include "monotonic_clock.hpp"
 #include "crt_bounded_length.hpp"
 #include "ansi_codepage.hpp"
 #include "mapi_property_tag.h"
@@ -198,6 +199,17 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"cfgmgr32.dll","DevGetObjects",8},{"cfgmgr32.dll","DevGetObjectsEx",10},{"cfgmgr32.dll","DevGetObjectProperties",7},{"cfgmgr32.dll","DevGetObjectPropertiesEx",9},
         {"cfgmgr32.dll","DevFreeObjects",2},{"cfgmgr32.dll","DevFreeObjectProperties",2},{"cfgmgr32.dll","DevFindProperty",5},
         {"cfgmgr32.dll","DevCreateObjectQuery",9},{"cfgmgr32.dll","DevCreateObjectQueryEx",11},{"cfgmgr32.dll","DevCloseObjectQuery",1},{"internal-devquery","Deliver",1},
+        CM_SERVICE("CM_Get_Hardware_Profile_InfoA",3,5),CM_SERVICE("CM_Get_Hardware_Profile_InfoW",3,5),
+        CM_SERVICE("CM_Get_Hardware_Profile_Info_ExA",4,5),CM_SERVICE("CM_Get_Hardware_Profile_Info_ExW",4,5),
+        {"setupapi.dll","SetupDiGetHwProfileList",4,0,0,2},
+        {"setupapi.dll","SetupDiGetHwProfileListExA",6,0,0,2},{"setupapi.dll","SetupDiGetHwProfileListExW",6,0,0,2},
+        {"setupapi.dll","SetupDiGetHwProfileFriendlyNameA",4,0,0,5},{"setupapi.dll","SetupDiGetHwProfileFriendlyNameW",4,0,0,5},
+        {"setupapi.dll","SetupDiGetHwProfileFriendlyNameExA",6,0,0,5},{"setupapi.dll","SetupDiGetHwProfileFriendlyNameExW",6,0,0,5},
+        CM_SERVICE("CM_Is_Dock_Station_Present",1,0),{"cfgmgr32.dll","CM_Is_Dock_Station_Present_Ex",2,0,0,0},
+        CM_SERVICE("CM_Get_Version_Ex",1,0),
+        {"cfgmgr32.dll","CM_Is_Version_Available",1,0,0,1},{"cfgmgr32.dll","CM_Is_Version_Available_Ex",2,0,0,1},
+        CM_SERVICE("CM_Add_IDA",3,5),CM_SERVICE("CM_Add_IDW",3,5),
+        CM_SERVICE("CM_Add_ID_ExA",4,5),CM_SERVICE("CM_Add_ID_ExW",4,5),
         CM_SERVICE("CM_Create_DevNodeA",4,0xc),CM_SERVICE("CM_Create_DevNodeW",4,0xc),CM_SERVICE("CM_Create_DevNode_ExA",5,0xc),CM_SERVICE("CM_Create_DevNode_ExW",5,0xc),
         {"cfgmgr32.dll","CM_Get_DevNode_Property_Keys",4,0,0,9},{"cfgmgr32.dll","CM_Get_DevNode_Property_Keys_Ex",5,0,0,9},
         {"cfgmgr32.dll","CM_Get_Class_PropertyW",6,0,0,32},{"cfgmgr32.dll","CM_Get_Class_Property_ExW",7,0,0,32},{"cfgmgr32.dll","CM_Get_Class_Property_Keys",4,0,0,8},{"cfgmgr32.dll","CM_Get_Class_Property_Keys_Ex",5,0,0,8},
@@ -935,7 +947,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
             memory.store(GuestAddress{arg(0)},32,size);memory.store(GuestAddress{arg(0)+4},32,version.major);
             memory.store(GuestAddress{arg(0)+8},32,version.minor);
             memory.store(GuestAddress{arg(0)+12},32,version.build);memory.store(GuestAddress{arg(0)+16},32,2);
-            if (size==base_size+8U) memory.store(GuestAddress{arg(0)+base_size+6U},8,1);
+            if(size==base_size+8U){
+                memory.store(GuestAddress{arg(0)+base_size+4U},16,memory.load(GuestAddress{X64ARM_SHARED_SUITE_MASK},32));
+                memory.store(GuestAddress{arg(0)+base_size+6U},8,memory.load(GuestAddress{X64ARM_SHARED_PRODUCT_TYPE},32));
+            }
             result=native?0:1;
         }
     } else if (symbol == "RtlGetNtVersionNumbers") {
@@ -1000,9 +1015,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
             const auto op=condition(index);
             const auto offset=index==7?extra+6U:index==6?extra+4U:index==3?16U:12U;
             const auto wanted=memory.load(GuestAddress{arg(0)+offset},index==7?8:index==6?16:32);
-            if(index==6){if(op!=6 && op!=7)error=87;else if(wanted)error=1150;}
+            if(index==6){
+                const auto present=memory.load(GuestAddress{X64ARM_SHARED_SUITE_MASK},32)&wanted;
+                if(op!=6 && op!=7)error=87;
+                else if(op==6?present!=wanted:(wanted && !present))error=1150;
+            }
             else if(op<1 || op>5)error=87;
-            else if(!compare(index==7?1U:index==3?2U:(native?windows_version_build:compat_version_.build),wanted,op))error=1150;
+            else if(!compare(index==7?memory.load(GuestAddress{X64ARM_SHARED_PRODUCT_TYPE},32):index==3?2U:(native?windows_version_build:compat_version_.build),wanted,op))error=1150;
         }
         // major/minor/SP 是同一版本 tuple；不同的高階值決定結果，不再比較低階。
         unsigned direction=0;bool matches=true;
@@ -1474,6 +1493,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
         else {
             found->second.set_signal(symbol=="SetEvent");result=1;
             trace_event_operation(symbol=="SetEvent"?'S':'R',arg(0),threads_.current,memory.load(GuestAddress{state.reg(Gpr::Rsp)},x86_?32:64));
+            // 發出訊號的呼叫者短暫保住 vCPU（與本地路徑相同，見 resident_preempt_plan）。
+            if(symbol=="SetEvent")if(const auto caller=threads_.items.find(threads_.current);caller!=threads_.items.end())caller->second.wake_grant_ticks=detail::monotonic_ticks();
             // 持互斥鎖時喚醒等待者：與本地路徑相同地讓被喚醒者先跑（單核與全停路徑；排程的 awakened 會選到加權的被喚醒者）。
             static const bool wake_handoff=[] {const auto* value=std::getenv("X64ARM_MUTEX_WAKE_HANDOFF");return !value || std::string_view(value)!="0";}();
             if(symbol=="SetEvent" && wake_handoff && !found->second.shared_event && owns_local_mutex(threads_.current) &&

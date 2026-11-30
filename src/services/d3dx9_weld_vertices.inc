@@ -16,25 +16,6 @@
                 switch(usage){case 0:case 9:return epsilon[0];case 1:return epsilon[1];case 3:return epsilon[2];case 4:return epsilon[3];case 5:return index<8?epsilon[6+index]:0.F;
                     case 6:return epsilon[14];case 7:return epsilon[15];case 8:return epsilon[16];case 10:return index==0?epsilon[5]:index==1?epsilon[4]:0.F;default:return 0.F;}
             };
-            const auto half=[](unsigned h){const unsigned e=(h>>10)&31,m=h&1023;const double v=e==0?std::ldexp(double(m),-24):e==31?(m?std::numeric_limits<double>::quiet_NaN():std::numeric_limits<double>::infinity()):std::ldexp(double(m|1024),int(e)-25);return (h&0x8000)?-v:v;};
-            // 依 D3DDECLTYPE 解為數值；正規化型別換成 [0,1]／[-1,1]，與 epsilon 同尺度比較。
-            const auto decode=[&](unsigned type,const std::uint8_t* at){
-                std::array<double,4> v{};unsigned n=0;const auto u16=[&](unsigned i){return unsigned(at[i*2])|unsigned(at[i*2+1])<<8;};const auto s16=[&](unsigned i){return double(static_cast<std::int16_t>(u16(i)));};
-                std::uint32_t packed=0;std::memcpy(&packed,at,4);
-                switch(type){
-                    case 0:case 1:case 2:case 3:n=type+1;for(unsigned c=0;c<n;++c){std::uint32_t bits_value;std::memcpy(&bits_value,at+c*4,4);v[c]=real(bits_value);}break;
-                    case 4:case 8:n=4;for(unsigned c=0;c<4;++c)v[c]=at[c]/255.0;break;
-                    case 5:n=4;for(unsigned c=0;c<4;++c)v[c]=at[c];break;
-                    case 6:case 7:n=type==6?2:4;for(unsigned c=0;c<n;++c)v[c]=s16(c);break;
-                    case 9:case 10:n=type==9?2:4;for(unsigned c=0;c<n;++c)v[c]=std::max(-1.0,s16(c)/32767.0);break;
-                    case 11:case 12:n=type==11?2:4;for(unsigned c=0;c<n;++c)v[c]=u16(c)/65535.0;break;
-                    case 13:n=3;for(unsigned c=0;c<3;++c)v[c]=(packed>>(c*10))&1023;break;
-                    case 14:n=3;for(unsigned c=0;c<3;++c){int value=int((packed>>(c*10))&1023);if(value&512)value-=1024;v[c]=std::max(-1.0,value/511.0);}break;
-                    case 15:case 16:n=type==15?2:4;for(unsigned c=0;c<n;++c)v[c]=half(u16(c));break;
-                    default:require(false);
-                }
-                return std::pair{v,n};
-            };
             const auto stride=mesh->stream_stride;auto data=vb->pixels;std::vector<unsigned> target(mesh->width);
             for(unsigned v=0;v<mesh->width;++v){
                 target[v]=v;const auto r=reps[v];if(r==v)continue;
@@ -44,7 +25,7 @@
                     const unsigned offset=unsigned(mesh->presentation[e+2])|unsigned(mesh->presentation[e+3])<<8,type=mesh->presentation[e+4],size=element_bytes(type);
                     if(std::memcmp(mine+offset,rep+offset,size)==0)continue;
                     bool within=weld_all;
-                    if(!within){const auto [a,count]=decode(type,mine+offset);const auto [b,unused]=decode(type,rep+offset);(void)unused;const double limit=tolerance(mesh->presentation[e+6],mesh->presentation[e+7]);within=true;for(unsigned c=0;c<count;++c)if(!(std::abs(a[c]-b[c])<=limit))within=false;}
+                    if(!within){const auto [a,count]=decode_vertex_element(type,mine+offset);const auto [b,unused]=decode_vertex_element(type,rep+offset);(void)unused;const double limit=tolerance(mesh->presentation[e+6],mesh->presentation[e+7]);within=true;for(unsigned c=0;c<count;++c)if(!(std::abs(a[c]-b[c])<=limit))within=false;}
                     if(within)close.push_back({offset,size});else equal=false;
                 }
                 if(partial)for(const auto& [offset,size]:close)std::memcpy(mine+offset,rep+offset,size);

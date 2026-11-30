@@ -23,6 +23,8 @@ inline constexpr WindowsApiSetFamily windows_api_set_families[]{
     {"api-ms-win-core-path","pathcch.dll"},
     {"api-ms-win-core-shlwapi-","shlwapi.dll"},{"api-ms-win-core-url","shlwapi.dll"},
     {"api-ms-win-core-winrt-","combase.dll"},{"api-ms-win-core-winrt","combase.dll"},
+    // 目錄服務用戶端的合約由 ntdsapi 承接，優先於一般安全性合約。
+    {"api-ms-win-security-activedirectoryclient","ntdsapi.dll"},
     // 安全、事件、服務：advapi32（Windows 由 sechost／kernelbase 承接）。
     {"api-ms-win-security-","advapi32.dll"},{"api-ms-win-eventing-","advapi32.dll"},{"api-ms-win-service-","advapi32.dll"},
     // Windows 錯誤報告的報告 API 由 wer.dll 承接。

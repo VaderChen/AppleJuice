@@ -28,8 +28,12 @@ EXPORT SHGetInstanceExplorer(void **output){
     ((One)(*(Pointer**)object)[1])(object);
     return 0;
 }
-static int guid_equal(const unsigned char* a,const unsigned char* b){
-    unsigned different=0;for(unsigned i=0;i<16;++i)different|=a[i]^b[i];return different==0;
+static __attribute__((noinline)) int guid_equal(const unsigned char *a, const unsigned char *b) {
+    /* GUID 可未對齊。固定長度的讀取讓客體編譯器直接使用整數或向量比較。 */
+    unsigned long long left[2], right[2];
+    __builtin_memcpy(left, a, sizeof(left));
+    __builtin_memcpy(right, b, sizeof(right));
+    return left[0] == right[0] && left[1] == right[1];
 }
 EXPORT AddRef(void* self){return __atomic_add_fetch((Word*)((unsigned char*)self+COM_AGILE_REFS),1,__ATOMIC_SEQ_CST);}
 EXPORT Release(void* self){
@@ -98,7 +102,168 @@ EXPORT SHStringFromGUIDW(const unsigned char *guid,unsigned short *dest,int capa
 
 /* ProgID 需要查詢登錄服務，映射時將對應的宿主入口填入唯讀表。 */
 typedef Word (CALL *GuidParser)(const void*,unsigned char*);
-__declspec(dllexport) const volatile Pointer GuestServiceFallbacks[26]={0};
+__declspec(dllexport) const volatile Pointer GuestServiceFallbacks[45]={0};
+
+/* 視窗程序持有控制項與容器，處理註冊訊息時將一份引用交給呼叫端。 */
+typedef Word (CALL *RegisterAxMessage)(const unsigned short *);
+typedef Pointer (CALL *SendAxMessage)(Pointer,Word,Pointer,Pointer);
+static Word atl_ax_query(Pointer window,void **output,const unsigned short *name) {
+    if (!output) return 0x80004003U;
+    Word message=((RegisterAxMessage)GuestServiceFallbacks[43])(name);
+    Pointer result=message?((SendAxMessage)GuestServiceFallbacks[44])(window,message,0,0):0;
+    *output=(void *)result;
+    return result?0:0x80004005U;
+}
+EXPORT AtlAxGetControl(Pointer window,void **output) {
+    return atl_ax_query(window,output,L"WM_ATLGETCONTROL");
+}
+EXPORT AtlAxGetHost(Pointer window,void **output) {
+    return atl_ax_query(window,output,L"WM_ATLGETHOST");
+}
+
+#include "atl_devmode_layout.h"
+static unsigned atl_ascii_name_size(const unsigned char *wide) {
+    for (unsigned i=0; i<atl_device_name_units; ++i) {
+        if (wide[2*i+1] || wide[2*i]>0x7f) break;
+        if (!wide[2*i]) return i+1;
+    }
+    return 0;
+}
+
+__declspec(dllexport) void *CALL AtlDevModeW2A(unsigned char *dest,const unsigned char *source) {
+    if (!dest || !source) return 0;
+    const unsigned device = atl_ascii_name_size(source);
+    const unsigned form = atl_ascii_name_size(source+atl_device_form_w);
+    if (!device || !form) {
+        typedef void *(CALL *Convert)(unsigned char *,const unsigned char *);
+        return ((Convert)GuestServiceFallbacks[42])(dest,source);
+    }
+    const unsigned extra = source[atl_dm_extra_w] | ((unsigned)source[atl_dm_extra_w+1]<<8);
+    for (unsigned i=0; i<device; ++i) dest[i]=source[2*i];
+    __builtin_memcpy(dest+atl_device_name_units,source+2*atl_device_name_units,atl_device_form_a-atl_device_name_units);
+    for (unsigned i=0; i<form; ++i) dest[atl_device_form_a+i]=source[atl_device_form_w+2*i];
+    for (unsigned i=0; i<atl_device_size_a-atl_device_tail_a+extra; ++i)
+        dest[atl_device_tail_a+i]=source[atl_device_tail_w+i];
+    dest[atl_dm_size_a]=atl_device_size_a;
+    dest[atl_dm_size_a+1]=0;
+    return dest;
+}
+
+#include "atl_module_layout.h"
+struct AtlWindowNode {
+    void *object;
+    Word thread;
+    struct AtlWindowNode *next;
+};
+static void *atl_window_data(void *module, int legacy, struct AtlWindowNode *node, void *object) {
+    if (!module) return 0;
+    unsigned char *base = module;
+    void *lock = base + atl_window_lock_offset(sizeof(void *), legacy);
+    struct AtlWindowNode **head = (void *)(base + atl_window_head_offset(sizeof(void *), legacy));
+    typedef Word (CALL *ThreadId)(void);
+    typedef void (CALL *Section)(void *);
+    Word thread = ((ThreadId)GuestServiceFallbacks[27])();
+    ((Section)GuestServiceFallbacks[28])(lock);
+    if (node) {
+        node->object = object;
+        node->thread = thread;
+        node->next = *head;
+        *head = node;
+    } else {
+        struct AtlWindowNode **link = head;
+        while (*link && (*link)->thread != thread) link = &(*link)->next;
+        if (*link) {
+            object = (*link)->object;
+            *link = (*link)->next;
+        }
+    }
+    ((Section)GuestServiceFallbacks[29])(lock);
+    return object;
+}
+#define ATL_WINDOW_ENTRIES(prefix,legacy) \
+    __declspec(dllexport) void CALL prefix##AddCreateWndData(void *module, struct AtlWindowNode *node, void *object) { \
+        if (node) atl_window_data(module, legacy, node, object); \
+    } \
+    __declspec(dllexport) void *CALL prefix##ExtractCreateWndData(void *module) { \
+        return atl_window_data(module, legacy, 0, 0); \
+    }
+ATL_WINDOW_ENTRIES(AtlModule,1)
+ATL_WINDOW_ENTRIES(AtlWinModule,0)
+#undef ATL_WINDOW_ENTRIES
+#include "guest_atl_class_objects.h"
+
+/* 註冊過的類別直接取回 atom，衍生類別亦須回填原來的視窗程序。 */
+static unsigned short atl_existing_class(void *info, void **proc) {
+    unsigned char *p = info;
+    unsigned short atom = __atomic_load_n((unsigned short *)(p + atl_window_atom_offset(sizeof(void *))), __ATOMIC_ACQUIRE);
+    void **extra = (void **)(p + (sizeof(void *) == 4 ? 48 : 80));
+    if (atom && extra[0] && proc) *proc = extra[1];
+    return atom;
+}
+typedef Word (CALL *AtlOldClass)(void *, void *, void **);
+typedef Word (CALL *AtlNewClass)(void *, void *, void *, void **);
+#define ATL_CLASS_INFO(suffix,slot) \
+    EXPORT AtlModuleRegisterWndClassInfo##suffix(void *module, void *info, void **proc) { \
+        Word atom = module && info ? atl_existing_class(info, proc) : 0; \
+        return atom ? atom : ((AtlOldClass)GuestServiceFallbacks[38 + slot])(module, info, proc); \
+    } \
+    EXPORT AtlWinModuleRegisterWndClassInfo##suffix(void *module, void *base, void *info, void **proc) { \
+        Word atom = module && base && info && proc ? atl_existing_class(info, proc) : 0; \
+        return atom ? atom : ((AtlNewClass)GuestServiceFallbacks[40 + slot])(module, base, info, proc); \
+    }
+ATL_CLASS_INFO(A,0)
+ATL_CLASS_INFO(W,1)
+#undef ATL_CLASS_INFO
+
+typedef void (CALL *AtlTermCallback)(Pointer);
+struct AtlTermNode {
+    AtlTermCallback callback;
+    Pointer value;
+    struct AtlTermNode *next;
+};
+static Word atl_register_term(unsigned char *module, int legacy, AtlTermCallback callback, Pointer value) {
+    if (!module) return 0x80070057U;
+    if (legacy) {
+        Word size = *(Word *)module;
+        if (!atl_module_valid_size(sizeof(void *), size)) return 0x80070057U;
+        if (size == atl_module_v1_size(sizeof(void *))) return 0;
+    }
+    typedef void *(*Allocate)(Pointer);
+    typedef void (CALL *Section)(void *);
+    struct AtlTermNode *node = ((Allocate)GuestServiceFallbacks[30])(sizeof(*node));
+    if (!node) return 0x8007000eU;
+    node->callback = callback;
+    node->value = value;
+    void *lock = module + atl_module_term_lock(sizeof(void *), legacy);
+    struct AtlTermNode **head = (void *)(module + atl_module_term_head(sizeof(void *), legacy));
+    ((Section)GuestServiceFallbacks[28])(lock);
+    node->next = *head;
+    *head = node;
+    ((Section)GuestServiceFallbacks[29])(lock);
+    return 0;
+}
+EXPORT AtlModuleAddTermFunc(unsigned char *module, AtlTermCallback callback, Pointer value) {
+    return atl_register_term(module, 0, callback, value);
+}
+EXPORT AtlLegacyAddTermFunc(unsigned char *module, AtlTermCallback callback, Pointer value) {
+    return atl_register_term(module, 1, callback, value);
+}
+__declspec(dllexport) void CALL AtlCallTermFunc(unsigned char *module) {
+    if (!module) {
+        typedef void (CALL *Raise)(Word, Word, Word, const Pointer *);
+        ((Raise)GuestServiceFallbacks[32])(0xc0000005U, 1, 0, 0);
+        return;
+    }
+    typedef void (*Free)(void *);
+    struct AtlTermNode **head = (void *)(module + atl_module_term_head(sizeof(void *), 0));
+    for (struct AtlTermNode *node = *head; node;) {
+        node->callback(node->value);
+        struct AtlTermNode *done = node;
+        node = node->next;
+        ((Free)GuestServiceFallbacks[31])(done);
+    }
+    *head = 0;
+}
 
 enum { atl_registration_count=0
 #define ATL_RUNTIME(tag,dll,value)
@@ -546,6 +711,14 @@ __declspec(dllexport) void CALL PathRemoveBlanksA(unsigned char *path){shell_rem
 __declspec(dllexport) void CALL PathRemoveBlanksW(unsigned short *path){shell_remove_blanks(0,(Pointer)path,2,read_quote_unit,write_quote_unit);}
 
 #include "shell_drive_root.h"
+static inline Word network_path(const void *path, unsigned unit){
+    int drive=shell_network_drive(0,(Pointer)path,unit,read_quote_unit);
+    if(drive<0)return drive==ShellNetworkUNC;
+    typedef Word (CALL *NetDrive)(int);
+    return ((NetDrive)GuestServiceFallbacks[26])(drive);
+}
+EXPORT PathIsNetworkPathA(const unsigned char *path){return network_path(path,1);}
+EXPORT PathIsNetworkPathW(const unsigned short *path){return network_path(path,2);}
 __declspec(dllexport) Pointer CALL PathBuildRootA(unsigned char *path, Word drive){
     return (Pointer)shell_build_drive_root(0,(Pointer)path,1,drive,write_quote_unit);
 }

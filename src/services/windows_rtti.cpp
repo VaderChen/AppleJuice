@@ -604,7 +604,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_rtti(GuestState& state,Gues
     const auto throw_exception=[&](unsigned kind,std::uint64_t custom_message=0,std::uint32_t error_code=0,bool random_error=false){throw_msvc_exception(state,memory,service,static_cast<MsvcExceptionKind>(kind),custom_message,error_code,0,random_error);};
     // VC10～VC12 exception 物件採 vptr、訊息指標、擁有權欄位；
     // x86 成員使用 ECX this 與 callee-pop，x64 使用統一暫存器 ABI。
-    if(symbol.starts_with("??0exception@") || symbol.starts_with("??1exception@") || symbol.starts_with("??4exception@") || symbol.starts_with("??0bad_") || symbol.starts_with("??1bad_") || symbol.starts_with("?what@exception@") || symbol.starts_with("?_type_info_dtor_internal_method@") ||
+    if(symbol.starts_with("??0exception@") || symbol.starts_with("??1exception@") || symbol.starts_with("??4exception@") || symbol.starts_with("??0bad_") || symbol.starts_with("??1bad_") || symbol.starts_with("?what@exception@") ||
        symbol.starts_with("??4bad_") || symbol.starts_with("??_Fbad_") || symbol.find("__non_rtti_object@")!=std::string_view::npos){
         // ??_F 是預設建構閉包：以預設訊息（"bad cast"／"bad typeid"）建構，沒有參數也沒有回傳值。
         const bool closure=symbol.starts_with("??_F"),ctor=symbol.starts_with("??0") || closure,copy=ctor && (symbol.find("AEBV01")!=std::string_view::npos || symbol.find("ABV01")!=std::string_view::npos);
@@ -613,37 +613,31 @@ std::optional<std::uint32_t> WindowsServices::invoke_rtti(GuestState& state,Gues
         const WindowsCall method(state,memory,((ctor && !default_ctor) || assignment?1U:0U)+(x86_?0U:1U)+(borrowed?1U:0U));
         const auto object=x86_?static_cast<std::uint32_t>(state.reg(Gpr::Rcx)):method(0);
         const auto argument=(ctor && !default_ctor) || assignment?method(x86_?0U:1U):0;
-        if(symbol.starts_with("?_type_info_dtor_internal_method@")){
-            const auto cached=memory.load(GuestAddress{object+unit},bits);
-            if(cached && allocations_.contains(cached))(void)free_heap(memory,cached,state);
-            memory.store(GuestAddress{object+unit},bits,0);
-        }else{
-            ensure_exception_types();const auto& data=runtime_.cxx_exceptions;
-            const auto kind=symbol.find("bad_cast@")!=std::string_view::npos?BadCast:symbol.find("bad_typeid@")!=std::string_view::npos?BadTypeid:
-                symbol.find("__non_rtti_object@")!=std::string_view::npos?NonRtti:Exception;
-            if(assignment){
-                if(object!=argument){crt_exception_data(state,memory,object+unit,object+unit,true);crt_exception_data(state,memory,argument+unit,object+unit,false);}
-            }else if(ctor){
-                memory.check(GuestAddress{object},3*unit,Access::Write);
-                if(copy)crt_exception_data(state,memory,argument+unit,object+unit,false);
-                else if(closure){
-                    const std::string_view text=kind==BadCast?"bad cast":"bad typeid";const auto copy_text=allocate_heap(memory,text.size()+1);
-                    if(!copy_text)throw std::bad_alloc{};memory.write(GuestAddress{copy_text},std::span(reinterpret_cast<const std::uint8_t*>(text.data()),text.size()));memory.store(GuestAddress{copy_text+text.size()},8,0);
-                    memory.store(GuestAddress{object+unit},bits,copy_text);memory.store(GuestAddress{object+2*unit},bits,1);
-                }else{
-                    // bad_cast(const char* const*) 是 __RTDynamicCast 用的私有建構子：借用指標指向的靜態訊息，不另配置。
-                    const bool pointer_message=symbol.find("PEBQEBD")!=std::string_view::npos || symbol.find("PBQBD")!=std::string_view::npos;
-                    const bool indirect=pointer_message || symbol.find("AEBQEBD")!=std::string_view::npos || symbol.find("ABQBD")!=std::string_view::npos;
-                    const auto source=indirect?memory.load(GuestAddress{argument},bits):argument;
-                    // Microsoft 的 int overload 借用訊息；int 數值不影響行為，析構不釋放借用資料。
-                    const bool shared=borrowed || pointer_message;const auto text=shared?source:source?crt_duplicate_string(memory,source):0;
-                    memory.store(GuestAddress{object+unit},bits,text);memory.store(GuestAddress{object+2*unit},bits,text && !shared?1:0);
-                }
-                memory.store(GuestAddress{object},bits,data.vtable[kind]);
-            }else if(symbol.starts_with("?what@")){
-                const auto text=memory.load(GuestAddress{object+unit},bits);method.return_to(state,text?text:data.message[kind]);return std::nullopt;
-            }else crt_exception_data(state,memory,object+unit,object+unit,true);
-        }
+        ensure_exception_types();const auto& data=runtime_.cxx_exceptions;
+        const auto kind=symbol.find("bad_cast@")!=std::string_view::npos?BadCast:symbol.find("bad_typeid@")!=std::string_view::npos?BadTypeid:
+            symbol.find("__non_rtti_object@")!=std::string_view::npos?NonRtti:Exception;
+        if(assignment){
+            if(object!=argument){crt_exception_data(state,memory,object+unit,object+unit,true);crt_exception_data(state,memory,argument+unit,object+unit,false);}
+        }else if(ctor){
+            memory.check(GuestAddress{object},3*unit,Access::Write);
+            if(copy)crt_exception_data(state,memory,argument+unit,object+unit,false);
+            else if(closure){
+                const std::string_view text=kind==BadCast?"bad cast":"bad typeid";const auto copy_text=allocate_heap(memory,text.size()+1);
+                if(!copy_text)throw std::bad_alloc{};memory.write(GuestAddress{copy_text},std::span(reinterpret_cast<const std::uint8_t*>(text.data()),text.size()));memory.store(GuestAddress{copy_text+text.size()},8,0);
+                memory.store(GuestAddress{object+unit},bits,copy_text);memory.store(GuestAddress{object+2*unit},bits,1);
+            }else{
+                // bad_cast(const char* const*) 是 __RTDynamicCast 用的私有建構子：借用指標指向的靜態訊息，不另配置。
+                const bool pointer_message=symbol.find("PEBQEBD")!=std::string_view::npos || symbol.find("PBQBD")!=std::string_view::npos;
+                const bool indirect=pointer_message || symbol.find("AEBQEBD")!=std::string_view::npos || symbol.find("ABQBD")!=std::string_view::npos;
+                const auto source=indirect?memory.load(GuestAddress{argument},bits):argument;
+                // Microsoft 的 int overload 借用訊息；int 數值不影響行為，析構不釋放借用資料。
+                const bool shared=borrowed || pointer_message;const auto text=shared?source:source?crt_duplicate_string(memory,source):0;
+                memory.store(GuestAddress{object+unit},bits,text);memory.store(GuestAddress{object+2*unit},bits,text && !shared?1:0);
+            }
+            memory.store(GuestAddress{object},bits,data.vtable[kind]);
+        }else if(symbol.starts_with("?what@")){
+            const auto text=memory.load(GuestAddress{object+unit},bits);method.return_to(state,text?text:data.message[kind]);return std::nullopt;
+        }else crt_exception_data(state,memory,object+unit,object+unit,true);
         method.return_to(state,closure?0:object);return std::nullopt;
     }
     if(symbol.find("@Concurrency@@")!=std::string_view::npos && (symbol.starts_with("??0") || symbol.starts_with("?get_error_code@"))){

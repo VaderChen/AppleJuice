@@ -12,6 +12,7 @@
 #include "guest_mf_buffer_code.hpp"
 #include "x64arm/pe_loader.hpp"
 #include "mf_h264.hpp"
+#include "mf_work_deadlines.hpp"
 #include "mf_mp4_demux.hpp"
 #include "mf_asf_demux.hpp"
 #include "x64arm/media_decode.hpp"
@@ -196,18 +197,53 @@ struct Entry {std::shared_ptr<Object> object;mf::Kind kind;};
 struct MediaFoundationState {
     std::map<std::uint64_t,Entry> objects;std::map<mf::Kind,std::uint64_t> tables;
     std::vector<std::uint32_t> startups;
+    std::uint32_t rt_startups{};
+    bool platform_stopping{};
+    std::uint64_t async_results{},platform_unlock_event{};
+    bool work_platform_locked() const { return platform_locks || async_results; }
+    bool work_queues_available() const { return work_platform_active() && !platform_stopping; }
+    bool work_platform_active() const { return rt_startups || !startups.empty(); }
+    struct PlatformListener {
+        std::uint64_t object;
+        unsigned invoking{};
+        bool registered{true};
+    };
+    std::map<std::uint32_t,PlatformListener> platform_listeners;
+    std::uint32_t next_listener{1};
     std::uint64_t shared_manager{},next_device_handle{0x10000},next_query{1};std::uint32_t manager_locks{},next_reset_token{1};
     struct Query {std::shared_ptr<Object> manager;std::uint64_t handle{},generation{},output{},owner{};bool locking{};std::uint64_t scratch{},service_pointer{};unsigned service_stage{};std::uint32_t service_status{};};
     std::map<std::uint64_t,Query> queries;
     std::uint64_t next_topology_id{1};
     // MFPutWorkItem 系列：由 poll_media_foundation 派送到客體工作執行緒。
-    struct WorkItem {std::uint64_t result{},invoke{},callback{};std::uint32_t queue{};};
+    struct WorkItem {
+        std::uint64_t result{},invoke{},callback{};
+        std::uint32_t queue{};
+        std::int32_t priority{};
+        std::uint64_t result_release{}; // 客體自建非同步結果的 IUnknown::Release
+        std::uint64_t submitted{};
+    };
     std::deque<WorkItem> work_items;
+
+    mf::WorkDeadlines deadlines;
+
+    void enqueue(WorkItem item,std::uint64_t now) {
+        item.submitted=now;
+        // 待派送工作分成三種優先權，同一優先權保留提交順序。
+        item.priority = std::clamp(item.priority, -1, 1);
+        if (work_items.empty() || work_items.back().priority >= item.priority) {
+            work_items.push_back(item);
+            return;
+        }
+        const auto position = std::upper_bound(work_items.begin(), work_items.end(), item.priority,
+            [](std::int32_t priority, const WorkItem& queued) { return priority > queued.priority; });
+        work_items.insert(position, item);
+    }
     // MFAllocateWorkQueue 系列的使用者佇列：type 0 標準、1 視窗、2 多執行緒；非多執行緒佇列一次只派送一個工作（busy）。
     // mmcss 非空時為 MMCSS 工作佇列：task 是工作索引，mmcss_task 在派送工作時套用到工作執行緒（MmcssEnter／MmcssLeave）。
     struct WorkQueue {std::uint32_t type{},target{},locks{1},task{};bool busy{};std::u16string mmcss;MultimediaThreadTask mmcss_task{};};
     std::map<std::uint32_t,WorkQueue> queues;std::map<std::u16string,std::uint32_t> shared_queues;
     std::uint32_t next_queue{0x10001},platform_locks{};
+    std::set<std::uint32_t> long_running_queues;
     // MFRegisterPlatformWithMMCSS：標準佇列（識別碼 0～8）共用的 MMCSS 設定；mmcss_threads 記錄目前套用中的工作執行緒與工作 handle。
     WorkQueue platform;std::map<std::uint64_t,std::uint64_t> mmcss_threads;
     // MFTRegisterLocal／MFTRegisterLocalByCLSID 的本機登錄（factory 非零時持有類別工廠的參照）；登錄表中的 MFT 也以同一結構讀出。
@@ -223,7 +259,7 @@ struct MediaFoundationState {
     std::uint64_t plugin_control{};
     struct Plugins {std::map<std::pair<std::uint32_t,std::u16string>,std::pair<std::u16string,mf::Guid>> preferred;std::vector<std::pair<std::uint32_t,mf::Guid>> disabled;std::uint32_t policy{};} plugins;
     // 排程、等待與週期工作：handle 是計時器佇列計時器或 RegisterWaitForSingleObject 的等待物件。
-    struct Timed {std::uint64_t handle{},result{},callback{},context{};bool waiting{},periodic{};};
+    struct Timed {std::uint64_t handle{},result{},callback{},context{};bool waiting{},periodic{};std::int32_t priority{};};
     std::map<std::uint64_t,Timed> timed;std::uint64_t next_key{1};
 };
 bool WindowsServices::media_foundation_ready(std::uint64_t pointer,std::uint64_t thread) const {
@@ -238,14 +274,29 @@ bool WindowsServices::media_foundation_waiting() const {
     if(!media_foundation_)return false;if(!media_foundation_->work_items.empty())return true;
     if(media_foundation_->io_port)if(const auto port=runtime_.completion_ports.find(media_foundation_->io_port);port!=runtime_.completion_ports.end() && !port->second.packets.empty())return true;for(const auto& [id,thread]:threads_.items){(void)id;if(thread.status==ThreadStatus::Waiting && thread.wait.kind==ThreadWaitKind::MediaFoundation && !thread.wait.handles.empty()){const auto found=media_foundation_->objects.find(thread.wait.handles.front());if(found!=media_foundation_->objects.end() && (found->second.object->kind==mf::Reader || found->second.object->kind==mf::Session))return true;}}for(const auto& [pointer,entry]:media_foundation_->objects){(void)pointer;if(entry.kind==entry.object->kind && entry.object->job_held)return true;}return false;
 }
+void WindowsServices::refresh_work_deadlines(){
+    const auto& deadlines=media_foundation_->deadlines;
+    for(const auto& [id,work]:registered_waits_){
+        if(!work.mf_queue)continue;
+        auto& thread=threads_.items.at(work.worker);
+        const auto boost=deadlines.boost(work.mf_queue,work.mf_submitted,runtime_.clock_ticks);
+        if(thread.work_deadline_boost==boost)continue;
+        thread.work_deadline_boost=boost;
+        threads_.yield=true;
+    }
+}
 void WindowsServices::poll_media_foundation(GuestMemory& memory){
-    if(!media_foundation_ || threads_.items.empty() || registered_waits_.size()>=64)return;
-    const auto dispatch=[&](std::vector<GuestCallback> batch){
+    if(!media_foundation_ || threads_.items.empty())return;
+    if(!media_foundation_->deadlines.empty())refresh_work_deadlines();
+    if(registered_waits_.size()>=64)return;
+    const auto dispatch=[&](std::vector<GuestCallback> batch,const MediaFoundationState::WorkItem* item=nullptr){
         if(registered_waits_.size()>=64)return false;const auto saved_error=last_error_;
         const auto worker=acquire_wait_worker(threads_.items.at(threads_.current).context,memory,std::max(UINT64_C(65536),runtime_.image.stack_size));last_error_=saved_error;if(!worker)return false;
         RegisteredWait work;work.worker=worker;work.callback_batch=std::move(batch);work.armed=false;work.ready=true;work.closing=true;work.work_item=true;
+        if(item){work.mf_queue=item->queue?item->queue:1U;work.mf_submitted=item->submitted;}
+        const auto boost=item && !media_foundation_->deadlines.empty()?media_foundation_->deadlines.boost(work.mf_queue,work.mf_submitted,runtime_.clock_ticks):0U;
         const auto id=next_registered_wait_++;registered_waits_.emplace(id,std::move(work));wait_workers_[worker]=id;
-        auto& thread=threads_.items.at(worker);thread.status=ThreadStatus::Runnable;thread.wait={};return true;
+        auto& thread=threads_.items.at(worker);thread.work_deadline_boost=boost;thread.status=ThreadStatus::Runnable;thread.wait={};if(boost)threads_.yield=true;return true;
     };
     auto& work_items=media_foundation_->work_items;
     // MFJoinWorkQueue 的 I/O 完成：依 OVERLAPPED 找回 MFASYNCRESULT（本引擎的非同步結果物件），寫回 hrStatusResult／dwBytesTransferred 後交給加入的佇列。
@@ -260,24 +311,39 @@ void WindowsServices::poll_media_foundation(GuestMemory& memory){
             auto& item=*found->second.object;const auto error=completion_packet_error(packet.status);item.status=error?0x80070000U|(error&0xffffU):0U;
             memory.store(GuestAddress{result+(x86_?28U:48U)},32,item.status);memory.store(GuestAddress{result+(x86_?32U:52U)},32,static_cast<std::uint32_t>(packet.bytes));
             ++item.refs;const auto table=memory.load(GuestAddress{item.callback},width);
-            work_items.push_back({result,memory.load(GuestAddress{table+4*unit},width),item.callback,join->second.queue});
+            media_foundation_->enqueue({result,memory.load(GuestAddress{table+4*unit},width),item.callback,join->second.queue},runtime_.clock_ticks);
         }
     }
     // 非多執行緒的使用者佇列依提交順序一次派送一個，工作結束時由 internal-mf!QueueDone 解除；其他佇列可並行。
     for(auto it=work_items.begin();it!=work_items.end();){
+        if(!media_foundation_->deadlines.empty()){
+            it=media_foundation_->deadlines.next(work_items,runtime_.clock_ticks,[&](std::uint32_t id){
+                const auto q=media_foundation_->queues.find(id);
+                return q==media_foundation_->queues.end() || q->second.type==2 || !q->second.busy;
+            });
+            if(it==work_items.end())break;
+        }
         const auto item=*it;const auto queue=media_foundation_->queues.find(item.queue);
         const bool serial=queue!=media_foundation_->queues.end() && queue->second.type!=2;
         if(serial && queue->second.busy){++it;continue;}
-        std::vector<GuestCallback> batch{{item.invoke,{item.callback,item.result}},{resolve("internal-mf","Release").value,{item.result}}};
+        const auto release_method=item.result_release?item.result_release:resolve("internal-mf","Release").value;
+        std::vector<GuestCallback> batch{{item.invoke,{item.callback,item.result}},{release_method,{item.result}}};
         // MMCSS 工作佇列：工作執行緒在 Invoke 前套用該佇列的 MMCSS 工作設定，結束後還原（工作執行緒由多個佇列共用）。
         const auto& owner=item.queue<=8?media_foundation_->platform:queue!=media_foundation_->queues.end()?queue->second:media_foundation_->platform;
         if((item.queue<=8 || queue!=media_foundation_->queues.end()) && owner.mmcss_task.handle){
             batch.insert(batch.begin(),{resolve("internal-mf","MmcssEnter").value,{item.queue}});batch.push_back({resolve("internal-mf","MmcssLeave").value,{item.queue}});
         }
         if(serial)batch.push_back({resolve("internal-mf","QueueDone").value,{item.queue}});
-        if(!dispatch(std::move(batch)))return;
+        if(!dispatch(std::move(batch),&item))return;
         if(serial)queue->second.busy=true;
         it=work_items.erase(it);
+        if(!media_foundation_->deadlines.empty())it=work_items.begin();
+        if(media_foundation_->long_running_queues.contains(item.queue?item.queue:1U)){
+            // 與 CallbackMayRunLong 一樣，預備一個閒置的客體 worker 供後續工作使用。
+            const auto saved_error=last_error_;
+            (void)prepare_long_callback_worker(threads_.items.at(threads_.current).context,memory,0);
+            last_error_=saved_error;
+        }
     }
     std::vector<std::uint64_t> ready,session_pumps,session_events;
     for(const auto& [pointer,entry]:media_foundation_->objects){
@@ -344,6 +410,13 @@ std::span<const WindowsServiceDescriptor> media_foundation_service_descriptors()
     static const auto table=[] {
         std::vector<WindowsServiceDescriptor> result{
             {"mfplat.dll","MFStartup",2,0,0,3},{"mfplat.dll","MFShutdown",0},
+            {"rtworkq.dll","RtwqSetLongRunning",2,0,0,3},
+            {"rtworkq.dll","RtwqSetDeadline",3,0x2,0,1},{"rtworkq.dll","RtwqSetDeadline2",4,0x6,0,1},
+            {"rtworkq.dll","RtwqCancelDeadline",1},
+            {"rtworkq.dll","RtwqStartup",0},{"rtworkq.dll","RtwqShutdown",0},
+            {"rtworkq.dll","RtwqRegisterPlatformEvents",1},{"rtworkq.dll","RtwqUnregisterPlatformEvents",1},
+            {"internal-mf","PlatformEvent",2,0,0,3},{"internal-mf","PlatformEventDone",1,0,0,1},
+            {"internal-mf","PlatformDrain",0},{"internal-mf","PlatformStop",0},
             {"mfplat.dll","MFGetSystemTime",0},{"mfplat.dll","MFFrameRateToAverageTimePerFrame",3,0,0,3},
             {"mfplat.dll","MFGetStrideForBitmapInfoHeader",3,0,0,3},{"mfplat.dll","MFGetPlaneSize",4,0,0,7},
             {"mfplat.dll","MFCalculateImageSize",4,0,0,6},{"mfplat.dll","MFCopyImage",6,0,0,0x3a},
@@ -455,6 +528,67 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
         a.return_to(state,status);return std::nullopt;
     }
     if(!media_foundation_)media_foundation_=std::make_shared<MediaFoundationState>();auto& bridge=*media_foundation_;
+    if(service.symbol=="MFInvokeCallback" || service.symbol=="MFPutWorkItemEx" || service.symbol=="MFPutWorkItemEx2"){
+        const WindowsCall probe(state,memory,service);
+        const bool invoke=service.symbol=="MFInvokeCallback";
+        const bool with_priority=service.symbol=="MFPutWorkItemEx2";
+        const auto result_ptr=probe(invoke?0:with_priority?2:1);
+        if(!result_ptr){probe.return_to(state,pointer_error);return std::nullopt;}
+        if(invoke || !bridge.objects.contains(result_ptr)){
+            const auto requested_queue=invoke?1U:static_cast<std::uint32_t>(probe(0));
+            const auto priority=with_priority?static_cast<std::int32_t>(probe(1)):0;
+            return nested_continuation(state,memory,service.symbol,[this,service,invoke,result_ptr,requested_queue,priority]
+                (GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+                const WindowsCall call(s,m,service);
+                auto& platform=*media_foundation_;
+                const std::uint8_t width=x86_?32:64;
+                const auto method=[&](std::uint64_t ptr,unsigned slot){
+                    const auto table=m.load(GuestAddress{ptr},width);
+                    return m.load(GuestAddress{table+slot*(width/8U)},width);
+                };
+                std::uint32_t hr=0;
+                std::uint64_t drop=0;
+                bool retained=false;
+                try{
+                    const auto local=platform.objects.find(result_ptr);
+                    std::uint64_t callback=0;
+                    if(local!=platform.objects.end()){
+                        if(local->second.object->kind!=mf::Async)throw Failure{no_interface};
+                        callback=local->second.object->callback;
+                    }else{
+                        // 客體自建 RTWQASYNCRESULT 的回呼指標緊接在 OVERLAPPED 後。
+                        callback=m.load(GuestAddress{result_ptr+(x86_?24U:40U)},width);
+                    }
+                    if(!callback)throw Failure{invalid};
+                    auto queue=requested_queue;
+                    if(invoke){
+                        GuestScratch scratch(*this,m,s);
+                        const auto params=scratch.allocate(8);
+                        m.store(GuestAddress{params},32,0);
+                        m.store(GuestAddress{params+4},32,1);
+                        const auto status=static_cast<std::uint32_t>(co_await service_callback::call_value(method(callback,3),{callback,params,params+4}));
+                        if(!(status&0x80000000U))queue=static_cast<std::uint32_t>(m.load(GuestAddress{params+4},32));
+                    }
+                    drop=method(result_ptr,2);
+                    const auto target=method(callback,4);
+                    (void)co_await service_callback::call_value(method(result_ptr,1),{result_ptr});
+                    retained=true;
+                    if(!platform.work_queues_available())throw Failure{shutdown};
+                    if(queue>8 && !platform.queues.contains(queue)){
+                        if(!invoke)throw Failure{0xc00d36ffU};
+                        queue=1;
+                    }
+                    platform.enqueue({result_ptr,target,callback,queue,priority,drop},runtime_.clock_ticks);
+                    retained=false;
+                }catch(const Failure& error){hr=error.code;}
+                catch(const MemoryFault&){hr=pointer_error;}
+                catch(const std::bad_alloc&){hr=0x8007000eU;}
+                if(retained)(void)co_await service_callback::call_value(drop,{result_ptr});
+                call.return_to(s,hr);
+                co_return std::nullopt;
+            });
+        }
+    }
     if(service.symbol=="V_ActivateObject"){
         // 登錄或本機登錄的 MFT（identifier 6：CoCreateInstance；7：本機類別工廠）：建立後保留，之後以該物件的 QueryInterface 取得要求的介面。
         const WindowsCall probe(state,memory,service);
@@ -537,8 +671,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
     const auto hold=[&](std::uint64_t p){if(!p)return;if(const auto found=bridge.objects.find(p);found!=bridge.objects.end()){require(found->second.object->refs<UINT32_MAX);++found->second.object->refs;}else callbacks.push_back({foreign_method(p,1),{p}});};
     std::function<void(std::uint64_t)> release;
     std::function<void(const std::shared_ptr<Object>&)> close_source,close_session;
+    const auto signal_platform_unlock=[&]{
+        if(bridge.platform_unlock_event && !bridge.work_platform_locked())
+            (void)nested_service(state,memory,"kernel32.dll","SetEvent",{bridge.platform_unlock_event});
+    };
     const auto destroy=[&](std::uint64_t p){
         auto item=entry(p).object;
+        if(item->kind==mf::Async){
+            --bridge.async_results;
+            signal_platform_unlock();
+        }
         if(item->session && close_session)close_session(item);
         if(item->kind==mf::Reader && !item->disconnect_source && item->parent && bridge.objects.contains(item->parent) && close_source)close_source(bridge.objects.at(item->parent).object);
         for(const auto& [kind,pointer]:item->pointers){(void)kind;bridge.objects.erase(pointer);runtime_.critical_sections.erase(pointer);(void)free_heap(memory,pointer,state);}
@@ -597,7 +739,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
         }
         item->pointers.emplace(kind,p);bridge.objects.emplace(p,Entry{item,kind});return p;
     };
-    const auto make=[&](mf::Kind kind){auto item=std::make_shared<Object>();item->kind=kind;return create(item,kind);};
+    const auto make=[&](mf::Kind kind){
+        auto item=std::make_shared<Object>();item->kind=kind;
+        const auto pointer=create(item,kind);
+        if(kind==mf::Async)++bridge.async_results;
+        return pointer;
+    };
     release=[&](std::uint64_t p){
         if(!p)return;const auto found=bridge.objects.find(p);if(found==bridge.objects.end()){callbacks.push_back({foreign_method(p,2),{p}});return;}
         auto& item=*found->second.object;if(--item.refs)return;
@@ -611,7 +758,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
         if(item.kind==mf::Sample && item.tracker){
             const auto callback=item.tracker,context=item.tracker_state;item.tracker=item.tracker_state=0;item.refs=1;
             const auto r=make(mf::Async);auto completion=object(r,mf::Async);completion->result_object=item.pointers.at(mf::Sample);completion->callback=callback;completion->state=context;
-            bridge.work_items.push_back({r,foreign_method(callback,4),callback,1});return;
+            bridge.enqueue({r,foreign_method(callback,4),callback,1},runtime_.clock_ticks);return;
         }
         destroy(p);
     };
@@ -712,6 +859,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
         else
         #include "mf_pipeline_exports.inc"
         else
+        #include "mf_platform_exports.inc"
+        else
         #include "mf_work_queue_exports.inc"
         else
         #include "mf_attribute_exports.inc"
@@ -731,12 +880,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
                 put(scratch+16,0,bits);memory.write(GuestAddress{scratch+24},service_id);memory.write(GuestAddress{scratch+40},iid);
                 start_callbacks(state,memory,{{foreign_method(arg(0),0),{arg(0),scratch,scratch+16}}},Continuation::MediaFoundationQuery,token);
             }catch(...){discard_media_foundation_query(token,memory,state);throw;}return std::nullopt;
-        }else if(name=="MFStartup"){
-            require(d(0)==0x20070U || d(0)==0x10070U,0xc00d36e3U);require(d(1)<=1);require(bridge.startups.size()<65536,0x8007000eU);
-            if(!d(1)){require(runtime_.network.startups<UINT32_MAX,0x8007000eU);++runtime_.network.startups;}
-            bridge.startups.push_back(d(1));
-        }else if(name=="MFShutdown"){
-            require(!bridge.startups.empty(),not_initialized);const auto flags=bridge.startups.back();bridge.startups.pop_back();if(!flags && runtime_.network.startups)--runtime_.network.startups;
         }else if(name=="MFGetSystemTime")result=runtime_.clock_ticks;
         else if(name=="MFFrameRateToAverageTimePerFrame"){require(d(0)!=0 && d(1)!=0);put(arg(2),(UINT64_C(10000000)*d(1)+d(0)/2)/d(0),64);}
         else if(name=="MFCreateAttributes" || name=="MFCreateMediaType" || name=="MFCreateSample" || name=="MFCreateEventQueue"){
@@ -749,8 +892,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
         }else if(name=="MFCreateAsyncResult"){
             out(arg(3));const auto p=make(mf::Async);auto item=object(p,mf::Async);hold(arg(0));hold(arg(1));hold(arg(2));item->result_object=arg(0);item->callback=arg(1);item->state=arg(2);
             put(p+(x86_?24U:40U),arg(1),bits);put(arg(3),p,bits);
-        }else if(name=="MFInvokeCallback"){
-            auto item=object(arg(0),mf::Async);require(item->callback!=0);callbacks.push_back({foreign_method(item->callback,4),{item->callback,arg(0)}});
         }else if(name=="MFCreateMediaEvent"){out(arg(4));put(arg(4),event(d(0),guid(arg(1)),d(2),arg(3)?read_value(arg(3)):Value{}),bits);}
         else if(name=="MFCreateStreamDescriptor" || name=="MFCreatePresentationDescriptor"){
             const bool stream=name=="MFCreateStreamDescriptor";const auto count=d(stream?1:0);const auto list=arg(stream?2:1),output=arg(stream?3:2);out(output);require(count && count<=65536);memory.check(GuestAddress{list},count*unit,Access::Read);

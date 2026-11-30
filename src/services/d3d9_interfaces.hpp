@@ -1,7 +1,35 @@
 // D3D9 COM ABI；參照 Microsoft d3d9.h 與 MinGW-w64 宣告。
 #pragma once
 namespace x64arm::d3d9_abi {
-enum class Kind { Factory, Device, Surface, Texture, CubeTexture, VertexBuffer, IndexBuffer, SwapChain, Mesh, Blob, PRT, VertexShader, PixelShader, VertexDeclaration, ConstantTable, Sprite, Font, StateBlock, Effect, EffectPool, RenderToSurface, XFile, XEnum, XData, Gutter, Skin, AnimSet, CompressedSet, AnimController, PRTComp, RenderToEnvMap, PRTEngine, VolumeTexture, Volume, Query, MatrixStack, Line, EffectCompiler, ShaderValidator };
+enum class Kind { Factory, Device, Surface, Texture, CubeTexture, VertexBuffer, IndexBuffer, SwapChain, Mesh, Blob, PRT, VertexShader, PixelShader, VertexDeclaration, ConstantTable, TextureShader, Sprite, Font, StateBlock, Effect, EffectPool, RenderToSurface, XFile, XEnum, XData, Gutter, Skin, AnimSet, CompressedSet, AnimController, PRTComp, RenderToEnvMap, PRTEngine, VolumeTexture, Volume, Query, MatrixStack, Line, EffectCompiler, ShaderValidator, PatchMesh, XSave, XSaveData, PMesh, SPMesh };
+constexpr WindowsServiceDescriptor patchMeshMethods[]{
+    {"internal-d3d9","PatchMesh.QueryInterface",3},
+    {"internal-d3d9","PatchMesh.AddRef",1},
+    {"internal-d3d9","PatchMesh.Release",1},
+    {"internal-d3d9","PatchMesh.GetNumPatches",1},
+    {"internal-d3d9","PatchMesh.GetNumVertices",1},
+    {"internal-d3d9","PatchMesh.GetDeclaration",2},
+    {"internal-d3d9","PatchMesh.GetControlVerticesPerPatch",1},
+    {"internal-d3d9","PatchMesh.GetOptions",1},
+    {"internal-d3d9","PatchMesh.GetDevice",2},
+    {"internal-d3d9","PatchMesh.GetPatchInfo",2},
+    {"internal-d3d9","PatchMesh.GetVertexBuffer",2},
+    {"internal-d3d9","PatchMesh.GetIndexBuffer",2},
+    {"internal-d3d9","PatchMesh.LockVertexBuffer",3},
+    {"internal-d3d9","PatchMesh.UnlockVertexBuffer",1},
+    {"internal-d3d9","PatchMesh.LockIndexBuffer",3},
+    {"internal-d3d9","PatchMesh.UnlockIndexBuffer",1},
+    {"internal-d3d9","PatchMesh.LockAttributeBuffer",3},
+    {"internal-d3d9","PatchMesh.UnlockAttributeBuffer",1},
+    {"internal-d3d9","PatchMesh.GetTessSize",5,0,0,2},
+    {"internal-d3d9","PatchMesh.GenerateAdjacency",2,0,0,2},
+    {"internal-d3d9","PatchMesh.CloneMesh",4},
+    {"internal-d3d9","PatchMesh.Optimize",2},
+    {"internal-d3d9","PatchMesh.SetDisplaceParam",7},
+    {"internal-d3d9","PatchMesh.GetDisplaceParam",7},
+    {"internal-d3d9","PatchMesh.Tessellate",3,0,0,2},
+    {"internal-d3d9","PatchMesh.TessellateAdaptive",5},
+};
 constexpr WindowsServiceDescriptor shaderValidatorMethods[]{
     {"internal-d3d9","ShaderValidator.QueryInterface",3},
     {"internal-d3d9","ShaderValidator.AddRef",1},
@@ -71,6 +99,33 @@ constexpr WindowsServiceDescriptor constantTableMethods[]{
 {"internal-d3d9","ConstantTable.SetMatrixTranspose",4},
 {"internal-d3d9","ConstantTable.SetMatrixTransposeArray",5},
 {"internal-d3d9","ConstantTable.SetMatrixTransposePointerArray",5}};
+constexpr WindowsServiceDescriptor textureShaderMethods[]{
+{"internal-d3d9","TextureShader.QueryInterface",3},
+{"internal-d3d9","TextureShader.AddRef",1},
+{"internal-d3d9","TextureShader.Release",1},
+{"internal-d3d9","TextureShader.GetFunction",2},
+{"internal-d3d9","TextureShader.GetConstantBuffer",2},
+{"internal-d3d9","TextureShader.GetDesc",2},
+{"internal-d3d9","TextureShader.GetConstantDesc",4},
+{"internal-d3d9","TextureShader.GetConstant",3},
+{"internal-d3d9","TextureShader.GetConstantByName",3},
+{"internal-d3d9","TextureShader.GetConstantElement",3},
+{"internal-d3d9","TextureShader.SetDefaults",1},
+{"internal-d3d9","TextureShader.SetValue",4},
+{"internal-d3d9","TextureShader.SetBool",3},
+{"internal-d3d9","TextureShader.SetBoolArray",4},
+{"internal-d3d9","TextureShader.SetInt",3},
+{"internal-d3d9","TextureShader.SetIntArray",4},
+{"internal-d3d9","TextureShader.SetFloat",3,0,0,4},
+{"internal-d3d9","TextureShader.SetFloatArray",4},
+{"internal-d3d9","TextureShader.SetVector",3},
+{"internal-d3d9","TextureShader.SetVectorArray",4},
+{"internal-d3d9","TextureShader.SetMatrix",3},
+{"internal-d3d9","TextureShader.SetMatrixArray",4},
+{"internal-d3d9","TextureShader.SetMatrixPointerArray",4},
+{"internal-d3d9","TextureShader.SetMatrixTranspose",3},
+{"internal-d3d9","TextureShader.SetMatrixTransposeArray",4},
+{"internal-d3d9","TextureShader.SetMatrixTransposePointerArray",4}};
 // ID3DXMatrixStack（vtable 順序）：IUnknown、Pop、Push、LoadIdentity、LoadMatrix、MultMatrix、MultMatrixLocal、RotateAxis(Local)、RotateYawPitchRoll(Local)、Scale(Local)、Translate(Local)、GetTop。
 constexpr WindowsServiceDescriptor matrixStackMethods[]{
     {"internal-d3d9","MatrixStack.QueryInterface",3},{"internal-d3d9","MatrixStack.AddRef",1},{"internal-d3d9","MatrixStack.Release",1},

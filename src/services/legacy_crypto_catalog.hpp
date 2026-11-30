@@ -5,6 +5,9 @@
 #include <optional>
 #include <string_view>
 namespace x64arm::legacy_crypto {
+std::optional<LegacyCryptKey> import_rsa(const std::vector<std::uint8_t>&);
+std::vector<std::uint8_t> export_rsa(const LegacyCryptKey&, bool private_blob);
+std::uint32_t rsa_public_bits(std::span<const std::uint8_t> blob);
 struct Algorithm {
     std::uint32_t id,default_bits,min_bits,max_bits,block;
     const char* name;const char* description;const char* cipher;

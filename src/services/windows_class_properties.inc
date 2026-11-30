@@ -56,7 +56,7 @@ try {
                     {abi.procedure,procedure},{abi.instance,cls->instance},{abi.icon,cls->icon},{abi.cursor,cls->cursor},
                     {abi.background,cls->background},{abi.menu,menu},{abi.name,name_buffer},{abi.small_icon,cls->small_icon}}})
                     if(offset<abi.size)memory.store(GuestAddress{arg(2)+offset},abi.pointer_bits,value);
-                result=1;
+                result=cls->atom;
             }
         }else {
             const bool set=symbol.starts_with("Set"),word=symbol.ends_with("Word"),pointer=symbol.find("Ptr")!=std::string_view::npos;

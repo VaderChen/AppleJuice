@@ -6,6 +6,24 @@
 #define CALL
 #endif
 #define EXPORT __declspec(dllexport) unsigned CALL
+#include "d3dx9_patch_layout.h"
+static unsigned patch_size(unsigned sides, const float *factors, unsigned *faces, unsigned *vertices)
+{
+    struct D3dxPatchLayout layout;
+    if (!factors || !faces || !vertices || !d3dx_patch_layout(sides, factors, &layout))
+        return 0x8876086cU;
+    *faces = layout.faces;
+    *vertices = layout.vertices;
+    return 0;
+}
+EXPORT D3DXRectPatchSize(const float *factors, unsigned *faces, unsigned *vertices)
+{
+    return patch_size(4, factors, faces, vertices);
+}
+EXPORT D3DXTriPatchSize(const float *factors, unsigned *faces, unsigned *vertices)
+{
+    return patch_size(3, factors, faces, vertices);
+}
 EXPORT CheckDeviceFormat(void* self,unsigned adapter,unsigned device,unsigned display,unsigned usage,unsigned type,unsigned format){
     (void)self;return d9_check_format(adapter,device,display,usage,type,format);
 }
@@ -42,7 +60,11 @@ __declspec(dllexport) void *CALL D3DXFloat16To32Array(void *out,const void *in,u
     EXPORT D3DX10CheckVersion##version(unsigned d3d,unsigned d3dx){return d3dx10_check_version(d3d,d3dx,version);}
 D3DX10_SDK_VERSIONS(D3DX10_VERSION_ENTRY)
 #undef D3DX10_VERSION_ENTRY
+/* 共用映射後唯讀的 CRT 入口表，依序為 sin、cos、acos、rand。 */
+__declspec(dllexport) __UINTPTR_TYPE__ d3d_math_imports[4]={1,1,1,1};
+typedef double (__attribute__((cdecl)) *D3dUnaryMath)(double);
 #include "guest_sh_light.c"
+#include "guest_d3drm_math.c"
 /* 同一常駐映像沿用既有 PE 載入、COM 轉發與 AOT 產碼。 */
 #undef EXPORT
 #undef CALL

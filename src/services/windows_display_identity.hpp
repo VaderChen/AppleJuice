@@ -25,6 +25,13 @@ inline constexpr std::uint64_t date_filetime=UINT64_C(0x01dd5525a1578000);
 inline constexpr std::uint64_t version_number=UINT64_C(1)<<32;
 // DXGI、DXCore 與 D3D12 使用相同的虛擬配接器 LUID。
 inline constexpr std::uint64_t adapter_luid=0x78363461;
+// 沿用 D3D9 已公開的第一個輸出識別碼。各 DirectDraw 輸出的 Data1 使用同一基底和穩定的 DISPLAY 序號。
+inline constexpr std::array<std::uint8_t,16> directdraw_identifier(std::uint32_t display_number) {
+    std::array<std::uint8_t,16> guid{0,0,0,0,0xd4,0x64,0x6d,0x42,0xae,0x8d,0xad,0x01,0x47,0xf4,0x27,0x5c};
+    const auto data1=0x81bdcbcaU+(display_number-1);
+    for(unsigned i=0;i<4;++i)guid[i]=static_cast<std::uint8_t>(data1>>(8*i));
+    return guid;
+}
 inline constexpr std::uint32_t vendor_id=0x106b;
 inline constexpr std::u16string_view vendor_name=u"Apple";
 // DXGI_ADAPTER_DESC 的 DeviceId、SubSysId、Revision 均為 0（配接器描述零初始化）。

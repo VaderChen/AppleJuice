@@ -117,6 +117,28 @@ public:
     void map(GuestAddress base, std::size_t size, Permissions permissions, std::span<const std::uint8_t> initial = {});
     void map_shared(GuestAddress base, std::size_t size, Permissions permissions,
                     const std::shared_ptr<MemoryBacking>& backing, std::size_t offset = 0);
+    // 在已停止客體 worker 的服務邊界取得一段可分享的穩定資料，offset 相對同一 backing。
+    // 上限到當前 Region 末端。COW、宿主維護及可執行映射沿用原有記憶體路徑。
+    struct BackingSlice {
+        std::shared_ptr<MemoryBacking> backing;
+        std::size_t offset, size;
+        Permissions permissions;
+    };
+    // 每段保留其實際 backing 與原生頁鎖。位址被釋放或重用後，持有者仍可映射原資料。
+    // 段落依客體位址排序，在客體頁界與映射邊界切開，可逐頁釋放前段。
+    struct PinnedSlice {
+        BackingSlice storage;
+        std::shared_ptr<void> lease;
+    };
+    std::vector<PinnedSlice> pin_data_pages(GuestAddress address,std::size_t size,Access access);
+    std::optional<BackingSlice> backing_slice(GuestAddress address) const noexcept {
+        const auto* region=locate(address);
+        if (!region || region->copy_on_write || region->host_updated ||
+            (region->permissions & permission(Access::Execute)) || !(region->permissions & permission(Access::Read)))
+            return std::nullopt;
+        const auto delta=static_cast<std::size_t>(address.value-region->base.value);
+        return BackingSlice{region->backing,region->offset+delta,region->length-delta,region->permissions};
+    }
     void check(GuestAddress address, std::size_t size, Access access) const;
     void read(GuestAddress address, std::span<std::uint8_t> destination, Access access = Access::Read) const;
     // 短期唯讀視圖：檢查第一個 byte，最多到目前映射尾端，不探查後方映射。

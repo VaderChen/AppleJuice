@@ -524,6 +524,14 @@ std::shared_ptr<SharedWake> WindowsServices::mapping_wake() const {
     return {};
 #endif
 }
+int WindowsServices::open_network_state_directory(const char* resource) {
+    (void)mapping_session();
+#if !defined(_WIN32)
+    return resource_directory(*mappings_->name_space,resource);
+#else
+    return -1;
+#endif
+}
 int WindowsServices::mapping_session_descriptor() {
     (void)mapping_session();
 #if !defined(_WIN32)

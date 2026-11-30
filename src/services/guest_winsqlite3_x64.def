@@ -1,0 +1,54 @@
+LIBRARY winsqlite3.dll
+EXPORTS
+    sqlite3_complete      @64
+    sqlite3_complete16    @65
+    sqlite3_keyword_check @111
+    sqlite3_keyword_count @112
+    sqlite3_keyword_name  @113
+    sqlite3_strglob       @206
+    sqlite3_stricmp       @207
+    sqlite3_strlike       @208
+    sqlite3_strnicmp      @209
+    sqlite3_free                 @102
+    sqlite3_malloc               @120
+    sqlite3_malloc64             @121
+    sqlite3_msize                @126
+    sqlite3_memory_highwater     @123
+    sqlite3_memory_used          @124
+    sqlite3_realloc              @148
+    sqlite3_realloc64            @149
+    sqlite3_soft_heap_limit      @184
+    sqlite3_soft_heap_limit64    @185
+    sqlite3_status               @188
+    sqlite3_status64             @189
+    ; 舊版未匯出的具名入口另配置槽位，保留既有序號。
+    sqlite3_hard_heap_limit64    @512
+    sqlite3_mutex_alloc          @127
+    sqlite3_mutex_enter          @128
+    sqlite3_mutex_free           @129
+    sqlite3_mutex_leave          @130
+    sqlite3_mutex_try            @131
+    sqlite3_threadsafe           @215
+    sqlite3_uri_boolean          @221
+    sqlite3_uri_int64            @222
+    sqlite3_uri_parameter        @223
+    sqlite3_create_filename      @513
+    sqlite3_free_filename        @514
+    sqlite3_filename_database    @515
+    sqlite3_filename_journal     @516
+    sqlite3_filename_wal         @517
+    sqlite3_uri_key              @518
+    sqlite3_data_directory         @78 DATA
+    sqlite3_temp_directory         @212 DATA
+    sqlite3_win32_is_nt            @257
+    sqlite3_win32_mbcs_to_utf8     @258
+    sqlite3_win32_mbcs_to_utf8_v2  @259
+    sqlite3_win32_set_directory    @260
+    sqlite3_win32_set_directory16  @261
+    sqlite3_win32_set_directory8   @262
+    sqlite3_win32_sleep            @263
+    sqlite3_win32_unicode_to_utf8  @264
+    sqlite3_win32_utf8_to_mbcs     @265
+    sqlite3_win32_utf8_to_mbcs_v2  @266
+    sqlite3_win32_utf8_to_unicode  @267
+    sqlite3_win32_write_debug      @268

@@ -9,6 +9,7 @@
 #include "x64arm/windows_raw_input.hpp"
 #include "x64arm/usb.hpp"
 #include "x64arm/windows_guid.hpp"
+#include "x64arm/windows_version.hpp"
 #include "x64arm/security_descriptor.hpp"
 #include "windows_display_identity.hpp"
 #include "x64arm/windows_default_environment.hpp"
@@ -79,9 +80,8 @@ std::uint32_t setup_problem(const DeviceNode& node){
     return node.properties.contains(10)?39U:28U;
 }
 // 寫入一個登錄鍵：display_path 為含根代碼的原始大小寫路徑；values 覆寫、remove 刪除，其餘值保留。
-std::uint32_t write_registry_key(RegistryState& registry,const std::filesystem::path& file,const std::u16string& display_path,
+std::uint32_t write_registry_key_locked(RegistryState& registry,RegistryTransaction& transaction,const std::u16string& display_path,
                                  const std::vector<std::pair<std::u16string,RegistryValue>>& values,const std::vector<std::u16string>& remove,std::size_t limit){
-    RegistryTransaction transaction(registry,file);if(transaction.error)return transaction.error;
     const auto before=registry;const auto path=folded(display_path);
     for(std::size_t end=1;;end=path.find(u'\\',end+1)){
         const auto key=path.substr(0,end==path.npos?path.size():end);
@@ -91,11 +91,16 @@ std::uint32_t write_registry_key(RegistryState& registry,const std::filesystem::
     auto& entries=registry.keys[path];
     for(const auto& name:remove)if(const auto old=entries.find(folded(name));old!=entries.end()){registry.bytes-=old->second.bytes.size();--registry.values;entries.erase(old);}
     for(const auto& [name,value]:values){
-        if(registry.bytes+value.bytes.size()>limit || registry.values>=4096){registry=before;return 8;}
         const auto key=folded(name);if(const auto old=entries.find(key);old!=entries.end()){registry.bytes-=old->second.bytes.size();--registry.values;}
+        if(registry.bytes+value.bytes.size()>limit || registry.values>=4096){registry=before;return 8;}
         entries.insert_or_assign(key,value);registry.bytes+=value.bytes.size();++registry.values;
     }
     if(const auto error=transaction.commit();error){registry=before;return error;}return 0;
+}
+std::uint32_t write_registry_key(RegistryState& registry,const std::filesystem::path& file,const std::u16string& display_path,
+                                 const std::vector<std::pair<std::u16string,RegistryValue>>& values,const std::vector<std::u16string>& remove,std::size_t limit){
+    RegistryTransaction transaction(registry,file);if(transaction.error)return transaction.error;
+    return write_registry_key_locked(registry,transaction,display_path,values,remove,limit);
 }
 std::uint32_t erase_registry_tree(RegistryState& registry,const std::filesystem::path& file,const std::u16string& display_path){
     RegistryTransaction transaction(registry,file);if(transaction.error)return transaction.error;
@@ -112,6 +117,58 @@ std::uint32_t write_enum_key(RegistryState& registry,const std::filesystem::path
     for(const auto& [property,value_name]:setup_property_names){(void)property;remove.emplace_back(value_name);}
     for(const auto& [property,entry]:node.properties)if(property!=23)values.emplace_back(entry.first,entry.second);
     return write_registry_key(registry,file,std::u16string(1,2)+u"\\SYSTEM\\CurrentControlSet\\Enum\\"+node.id,values,remove,limit);
+}
+// 在同一筆登錄交易內讀取與追加，避免兩個客體程序同時加入 ID 時覆蓋對方。
+std::uint32_t append_device_id(RegistryState& registry,const std::filesystem::path& file,DeviceNode& node,
+                               bool compatible,const std::u16string& id,std::size_t limit){
+    const unsigned property=compatible?3:2;
+    const std::u16string name=compatible?u"CompatibleIDs":u"HardwareID";
+    const auto path=std::u16string(1,2)+u"\\SYSTEM\\CurrentControlSet\\Enum\\"+node.id;
+    RegistryTransaction transaction(registry,file);
+    if(transaction.error)return 0x1d; // CR_REGISTRY_ERROR
+    const RegistryValue* previous=nullptr;
+    const auto key=registry.keys.find(folded(path));
+    if(key!=registry.keys.end()){
+        const auto value=key->second.find(folded(name));
+        if(value!=key->second.end())previous=&value->second;
+    }else if(node.setup_created)return 13; // 在取得登錄鎖之前已被移除
+    if(!previous && !node.setup_created){
+        const auto base=node.properties.find(property);
+        if(base!=node.properties.end())previous=&base->second.second;
+    }
+    std::u16string list;
+    std::size_t count=0;
+    if(previous){
+        if(previous->type!=7 || previous->bytes.size()%2 || previous->bytes.size()>2048)return 31;
+        for(std::size_t at=0;at<previous->bytes.size();at+=2)
+            list.push_back(static_cast<char16_t>(previous->bytes[at]|(previous->bytes[at+1]<<8)));
+        // REG_MULTI_SZ 的空列可只有一個終止字元。
+        if(list.empty() || list.back()!=0)return 31;
+        const auto wanted=registry_text_fold(id);
+        std::size_t at=0;
+        bool duplicate=false;
+        while(at<list.size() && list[at]){
+            const auto end=list.find(char16_t{},at);
+            duplicate|=registry_text_fold(list.substr(at,end-at))==wanted;
+            ++count;
+            at=end+1;
+        }
+        if(at==list.size() || list.find_first_not_of(char16_t{},at)!=list.npos)return 31;
+        if(duplicate)return 0;
+        list.resize(at);
+    }
+    if(count>=64 || list.size()+id.size()+2>1024)return 0x1a;
+    list+=id;
+    list.push_back(0);
+    RegistryValue value;value.type=7;value.display_name=name;value.bytes=utf16_bytes(list);
+    std::vector<std::pair<std::u16string,RegistryValue>> values;
+    if(key==registry.keys.end())
+        for(const auto& [index,entry]:node.properties)if(index!=property)values.push_back(entry);
+    values.emplace_back(name,value);
+    const auto error=write_registry_key_locked(registry,transaction,path,values,{},limit);
+    if(error)return error==8?2:0x1d;
+    node.properties.insert_or_assign(property,std::pair{name,std::move(value)});
+    return 0;
 }
 // 驅動鍵與硬體鍵的摺疊路徑。有 hardware 值表的節點使用 Device Parameters；其餘節點維持 Enum\<id>，在同一鍵讀取屬性。
 std::u16string device_key_path(const DeviceNode& node,bool driver){
@@ -141,6 +198,7 @@ struct DeviceConfigurationState {
     // 監視器：顯示器序號（0 起算）→ devnode，拔除後保留為不存在；monitors 為最近一次同步的顯示器狀態。
     std::vector<std::uint32_t> monitor_nodes;
     std::vector<GuiMonitor> monitors;
+    std::map<std::uint64_t,std::uint64_t> physical_monitors; // DXVA2 持有的 handle → HMONITOR
     // USB：IOKit registry ID／介面編號 → devnode，主控制器 locationID → devnode；拔除後保留為不存在。
     std::optional<std::vector<usb::Device>> usb_snapshot;
     std::vector<std::pair<std::string,std::uint32_t>> usb_paths; // IOService 路徑 → USB devnode
@@ -346,6 +404,18 @@ void WindowsServices::refresh_device_configuration(bool enumerate_hid){
     // 只走到這裡的呼叫（查 HID、開 USB 裝置等）不可碰 gui_monitors()，否則無視窗程序會因此建立 AppKit。
     if(!config.monitor_nodes.empty() || std::any_of(config.notifications.begin(),config.notifications.end(),[](const auto& item){return watches_monitor_nodes(item.second);}))
         sync_monitor_nodes(config,gui_monitors());
+    // 宿主列舉的 root 裝置每次由硬體重建，套回沙箱為它保存的 ID。登錄快照已在本輪盤點時載入。
+    for(auto& [handle,node]:config.nodes){
+        if(node.setup_created || !node.parent || node.enumerator!=u"ROOT")continue;
+        const auto path=folded(std::u16string(1,2)+u"\\SYSTEM\\CurrentControlSet\\Enum\\"+node.id);
+        const auto key=runtime_.registry.keys.find(path);
+        if(key==runtime_.registry.keys.end())continue;
+        for(const auto property:{2u,3u}){
+            const std::u16string name=property==2?u"HardwareID":u"CompatibleIDs";
+            if(const auto value=key->second.find(folded(name));value!=key->second.end())
+                node.properties.insert_or_assign(property,std::pair{name,value->second});
+        }
+    }
     // 映射消失亦須更新既有 devnode，讓列舉與通知看到同一個移除狀態。
     for(auto& [id,node]:device_configuration_->nodes){
         if(node.enumerator==u"ROOT" && node.service==u"x64armSerial" && !serial_ports_.contains(id-0x10000U)){
@@ -354,6 +424,7 @@ void WindowsServices::refresh_device_configuration(bool enumerate_hid){
     }
 }
 #include "windows_device_notifications.inc"
+#include "windows_physical_monitors.inc"
 std::optional<usb::Target> WindowsServices::usb_target(const std::u16string& path){
     refresh_device_configuration(false);const auto found=device_configuration_->usb_targets.find(folded(path));
     if(found==device_configuration_->usb_targets.end())return std::nullopt;
@@ -363,13 +434,83 @@ std::optional<usb::Target> WindowsServices::usb_target(const std::u16string& pat
 }
 std::optional<std::uint32_t> WindowsServices::invoke_device_configuration(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);
+    if(service.family=="dxva2.dll"){
+        const unsigned unit=x86_?4:8;
+        const auto name=service.symbol;
+        const bool count=name.starts_with("GetNumber"),d3d=name.ends_with("IDirect3DDevice9");
+        const auto enumerate=[this,count,unit](GuestMemory& m,const std::vector<std::uint64_t>& monitors,
+                                               std::uint32_t capacity,std::uint64_t out)->std::uint32_t{
+            const auto size=gui_monitors().size();
+            for(const auto monitor:monitors)if(!monitor || monitor>size)return 1461; // ERROR_INVALID_MONITOR_HANDLE
+            if(count){m.store(GuestAddress{out},32,monitors.size());return 0;}
+            if(capacity<monitors.size())return 122;
+            if(!device_configuration_)refresh_device_configuration(false);
+            return acquire_physical_monitors(m,unit,device_configuration_->physical_monitors,gui_.next_object,monitors,out);
+        };
+        if(d3d){
+            return nested_continuation(state,memory,name,[this,service,enumerate,count,unit](GuestState& s,GuestMemory& m)
+                    ->service_callback::Task<std::optional<std::uint32_t>>{
+                const WindowsCall call(s,m,service);
+                std::uint32_t hr=0;
+                try{
+                    const auto device=call(0),out=call(count?1:2);
+                    const auto capacity=count?0:static_cast<std::uint32_t>(call(1));
+                    if(!device || !out)hr=0x80070057;
+                    else{
+                        if(count)m.check(GuestAddress{out},4,Access::Write);
+                        GuestScratch scratch(*this,m,s);
+                        std::vector<std::uint64_t> monitors;
+                        hr=co_await physical_device_monitors(m,scratch,unit,device,monitors);
+                        if(!(hr & 0x80000000U)){
+                            const auto error=enumerate(m,monitors,capacity,out);
+                            hr=error?0x80070000U|error:0;
+                        }
+                    }
+                }catch(const MemoryFault&){hr=0x80004003;}catch(const std::bad_alloc&){hr=0x8007000e;}
+                call.return_to(s,hr);co_return std::optional<std::uint32_t>{};
+            });
+        }
+        std::uint32_t error=0;
+        try{
+            if(name.starts_with("Destroy")){
+                const bool bulk=name=="DestroyPhysicalMonitors";
+                const auto n=bulk?static_cast<std::uint32_t>(arg(0)):1;
+                if(bulk && !arg(1) && n)error=87;
+                else if(n && (!device_configuration_ || n>device_configuration_->physical_monitors.size()))error=6;
+                else if(n){
+                    auto& live=device_configuration_->physical_monitors;
+                    std::set<std::uint64_t> handles;
+                    for(std::uint32_t i=0;i<n;++i){
+                        const auto handle=bulk?memory.load(GuestAddress{arg(1)+std::uint64_t{i}*(unit+256)},static_cast<std::uint8_t>(unit*8)):arg(0);
+                        if(!live.contains(handle) || !handles.insert(handle).second){error=6;break;}
+                    }
+                    if(!error)for(const auto handle:handles)live.erase(handle);
+                }
+            }else{
+                const auto out=arg(count?1:2);
+                error=out?enumerate(memory,{arg(0)},count?0:static_cast<std::uint32_t>(arg(1)),out):87;
+            }
+        }catch(const MemoryFault&){error=998;}catch(const std::bad_alloc&){error=8;}
+        if(error)last_error_=error;
+        arg.return_to(state,error==0);return std::nullopt;
+    }
     // CM_*_Ex 只比基本版多最後一個 hMachine：NULL 或 CM_Connect_Machine 取得的本機 handle 有效，之後與基本版共用同一實作。
     std::string base_name{service.symbol};bool machine_variant=false;
     if(base_name.starts_with("CM_"))if(const auto at=base_name.rfind("_Ex");at!=std::string::npos && (at+3==base_name.size() || (at+4==base_name.size() && (base_name[at+3]=='A' || base_name[at+3]=='W')))){base_name.erase(at,3);machine_variant=true;}
     const std::string_view name=base_name;const bool wide=name.ends_with('W');
     const auto finish=[&](std::uint64_t result)->std::optional<std::uint32_t>{arg.return_to(state,result);return std::nullopt;};
     const auto machine_valid=[&](std::uint64_t handle){return !handle || (device_configuration_ && device_configuration_->machines.contains(handle));};
+    if(name=="CM_Get_Version" || name=="CM_Is_Version_Available"){
+        if(machine_variant && !machine_valid(arg(service.arguments-1))){
+            last_error_=6; // ERROR_INVALID_HANDLE；這兩個入口回傳 WORD／BOOL。
+            return finish(0);
+        }
+        if(name=="CM_Get_Version")return finish(X64ARM_CM_LEGACY_VERSION);
+        return finish(static_cast<std::uint16_t>(arg(0))<=X64ARM_NT_VERSION_PAIR);
+    }
     if(machine_variant && !machine_valid(arg(service.arguments-1)))return finish(49);
+    if(name.starts_with("CM_Get_Hardware_Profile_Info") || name.starts_with("SetupDiGetHwProfile"))
+        return invoke_registry(state,memory,service);
     // 已提升的系統管理員權杖：裝置啟用／停用與類別屬性寫入共用。
     const auto administrator=[&]{initialize_tokens();return elevated_administrator(runtime_.token_objects.at(effective_token_id()));};
     const auto read=[&](std::uint64_t pointer){return pointer?(wide?read_utf16(memory,GuestAddress{pointer},32768):ansi_to_utf16(read_ansi(memory,pointer,32768))):std::u16string{};};
@@ -506,7 +647,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_device_configuration(GuestS
             (name=="SetupDiEnumDeviceInterfaces" || name=="SetupDiGetDeviceInterfaceDetailW" || name=="SetupDiGetDeviceInterfaceDetailA" ||
              name=="SetupDiEnumDeviceInfo" || name=="SetupDiDestroyDeviceInfoList");
         if(!set_member_read)refresh_device_configuration(enumerate_hid);
-        const auto& nodes=device_configuration_->nodes;
+        auto& nodes=device_configuration_->nodes;
         // 裝置介面的 Device Parameters 鍵（SetupDiOpenDeviceInterfaceRegKey 與 CM_Open_Device_Interface_Key 共用）：第一次開啟時寫入 DeviceInstance、SymbolicLink（序列埠另有 PortName），
         // 因此每個介面的鍵在此模型中都存在。回傳 Win32 錯誤與 HKEY。
         const auto open_interface_key=[&](const DeviceNode& node,const std::array<std::uint8_t,16>& guid,std::uint32_t sam)->std::pair<std::uint32_t,std::uint64_t>{
@@ -571,6 +712,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_device_configuration(GuestS
             return false;
         };
         if(device_configuration_->monitor_nodes.empty() && sees_monitor_nodes())sync_monitor_nodes(*device_configuration_,gui_monitors());
+        if(name=="CM_Is_Dock_Station_Present"){
+            if(!arg(0))return finish(3);
+            const bool docked=std::any_of(nodes.begin(),nodes.end(),[](const auto& entry){
+                const auto& node=entry.second;
+                if(!node.present || node.pending_set)return false;
+                // CM_DRP_CAPABILITIES 的 REG_DWORD 由匯流排列舉子提供，DockDevice 是第 3 位元。
+                const auto item=node.properties.find(16);
+                if(item==node.properties.end())return false;
+                const auto& value=item->second.second;
+                return value.type==4 && value.bytes.size()==4 && (value.bytes.front()&8U)!=0;
+            });
+            memory.store(GuestAddress{arg(0)},32,docked);
+            return finish(0);
+        }
         if(name=="CM_Connect_MachineA" || name=="CM_Connect_MachineW"){
             // 自 Windows 8 起不能連線遠端電腦；本機（NULL、空字串、"."、LOCALHOST 或電腦名稱，可帶 \\ 前綴）取得 handle。
             if(!arg(1))return finish(3);memory.check(GuestAddress{arg(1)},x86_?4:8,Access::Write);auto server=folded(read(arg(0)));if(server.starts_with(u"\\\\"))server.erase(0,2);
@@ -581,7 +736,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_device_configuration(GuestS
         if(name=="CM_Disconnect_Machine"){
             if(!arg(0))return finish(0);if(!device_configuration_->machines.erase(arg(0)))return finish(49);(void)free_heap(memory,arg(0),state);return finish(0);
         }
-        if(name=="CM_Get_Version")return finish(0x0400); // Windows 2000 起的 Configuration Manager 版本。
         if(name=="CMP_WaitNoPendingInstallEvents")return finish(0); // 裝置安裝在 SetupAPI 呼叫內同步完成，沒有排隊中的安裝事件：WAIT_OBJECT_0。
         if(name.starts_with("CM_Enumerate_Enumerators")){
             // (ulEnumIndex, Buffer, pulLength, ulFlags)：Enum 鍵下的列舉子名稱（依名稱排序，不分大小寫去重）。
@@ -688,6 +842,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_device_configuration(GuestS
             if(name=="CM_Get_Parent")next=node.parent;
             else for(const auto& [handle,candidate]:nodes)if(!candidate.pending_set && (name=="CM_Get_Child"?candidate.parent==found->first:handle>found->first && node.parent && candidate.parent==node.parent)){next=handle;break;}
             if(!next)return finish(13);memory.store(GuestAddress{arg(0)},32,next);return finish(0);
+        }
+        if(name=="CM_Add_IDA" || name=="CM_Add_IDW"){
+            if(!arg(1))return finish(3);
+            if(arg(2)>1)return finish(4);
+            if(node.pending_set)return finish(13);
+            initialize_tokens();
+            if(!runtime_.token_objects.at(effective_token_id()).has_privilege(10,true))return finish(51);
+            if(!node.parent || folded(node.enumerator)!=u"root")return finish(5);
+            const auto id=read(arg(1));
+            if(id.empty() || id.size()>=200)return finish(0x1e);
+            return finish(append_device_id(runtime_.registry,registry_file_,found->second,arg(2)!=0,id,output_limit));
         }
         if(name=="CM_Enable_DevNode" || name=="CM_Disable_DevNode"){
             const bool enable=name=="CM_Enable_DevNode";const auto flags=static_cast<std::uint32_t>(arg(1));

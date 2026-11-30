@@ -1,4 +1,4 @@
-#include "windows_esent_state.hpp"
+#include "windows_esent_position.hpp"
 #include <bit>
 
 namespace x64arm {
@@ -47,6 +47,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_esent_cursor(GuestState& st
         for(const auto& [id,c]:bridge.cursors){(void)id;if(c.database!=d(1) || c.table!=table.name || c.session==args(0))continue;
             require(!(c.flags&2) && !(flags&2),-1302);require(!((c.flags&1) && !(flags&4)) && !((flags&1) && !(c.flags&4)),-1302);}
         EsentState::Cursor cursor;cursor.instance=session.instance;cursor.session=args(0);cursor.database=d(1);cursor.table=table.name;cursor.flags=flags;cursor.rows=esent::rows(doc.data,table);
+        if(flags&0x8000)ese_api::set_sequential(cursor,0);
         const auto id=bridge.add_cursor(std::move(cursor));memory.store(GuestAddress{args(6)},bits,id);return done(0);
     }
     if(name.starts_with("JetGetTableColumnInfo") || name.starts_with("JetGetColumnInfo")){
@@ -65,13 +66,68 @@ std::optional<std::uint32_t> WindowsServices::invoke_esent_cursor(GuestState& st
         memory.write(GuestAddress{args(3+shift)},bytes);return done(0);
     }
     auto& cursor=bridge.cursor(args(0),args(1));
+    if(name=="JetPrereadKeys"){
+        ese_api::preread_keys(cursor,bridge.documents.at(cursor.database).data,memory,args,bits);
+        return done(0);
+    }
+    if(name.starts_with("JetGetCurrentIndex")){
+        const auto& database=bridge.documents.at(cursor.database).data;
+        const auto& index=esent::table(database,cursor.table).primary_index;
+        const auto capacity=d(3);
+        if(wide){
+            const auto units=capacity/2;
+            require(units,-1038);
+            require(args(2)!=0);
+            if(index.size()>=units){
+                ese_api::writable(memory,args(2),units*2);
+                memory.store(GuestAddress{args(2)+2ULL*(units-1)},16,0);
+                return done(-1038);
+            }
+            memory.write(GuestAddress{args(2)},utf16_bytes(cp1252_to_utf16(index)));
+        }else{
+            if(!capacity)return done(1006);
+            require(args(2)!=0);
+            const auto length=std::min<std::size_t>(capacity-1,index.size());
+            // ANSI 入口截斷仍回傳成功，並寫入結尾的零。
+            ese_api::writable(memory,args(2),length+1);
+            if(length)memory.write(GuestAddress{args(2)},std::span(reinterpret_cast<const std::uint8_t*>(index.data()),length));
+            memory.store(GuestAddress{args(2)+length},8,0);
+        }
+        return done(0);
+    }
     if(name=="JetCloseTable"){bridge.cursors.erase(args(1));return done(0);}
-    if(name=="JetDupCursor"){require(d(3)==0,-900);ese_api::writable(memory,args(2),bits/8);auto copy=cursor;copy.position=0;const auto id=bridge.add_cursor(std::move(copy));memory.store(GuestAddress{args(2)},bits,id);return done(0);}
+    if(name=="JetDupCursor"){require(d(3)==0,-900);ese_api::writable(memory,args(2),bits/8);auto copy=cursor;copy.position=0;copy.scan=EsentState::Scan::Off;const auto id=bridge.add_cursor(std::move(copy));memory.store(GuestAddress{args(2)},bits,id);return done(0);}
     const auto count=static_cast<std::int64_t>(cursor.rows.size());
     const auto current=[&]()->const esent::Row& {require(cursor.position>=0 && cursor.position<count,-1603);return cursor.rows.at(static_cast<std::size_t>(cursor.position));};
+    if(name=="JetGetCursorInfo"){
+        require(!d(3) && !d(4));
+        (void)current();
+        return done(0);
+    }
+    const auto preread=[&](int direction=0){
+        if(cursor.scan!=EsentState::Scan::Off)
+            ese_api::preread_next(cursor,bridge.documents.at(cursor.database).data,direction);
+    };
+    if(name=="JetSetTableSequential"){
+        ese_api::set_sequential(cursor,d(2));preread();return done(0);
+    }
+    if(name=="JetResetTableSequential"){
+        cursor.scan=EsentState::Scan::Off;return done(0);
+    }
+    if(name=="JetGetRecordPosition"){
+        ese_api::get_record_position(cursor,memory,args(2),d(3));return done(0);
+    }
+    if(name=="JetGotoPosition"){
+        ese_api::goto_position(cursor,memory,args(2));preread();return done(0);
+    }
+    if(name=="JetIndexRecordCount" || name=="JetIndexRecordCount2"){
+        const bool extended=name=="JetIndexRecordCount2";
+        ese_api::index_record_count(cursor,memory,args(2),extended?args(3):d(3),extended);return done(0);
+    }
     if(name=="JetMove"){
         require(!(d(3)&~1U),-900);const auto delta=std::bit_cast<std::int32_t>(d(2));
         if(delta==INT32_MIN)cursor.position=0;else if(delta==INT32_MAX)cursor.position=count-1;else cursor.position=std::clamp(cursor.position+delta,std::int64_t{-1},count);
+        if(delta==INT32_MIN)preread(1);else if(delta==INT32_MAX)preread(-1);else preread((delta>0)-(delta<0));
         return done(cursor.position>=0 && cursor.position<count?0:-1603);
     }
     if(name=="JetGetBookmark"){
@@ -80,7 +136,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_esent_cursor(GuestState& st
     }
     if(name=="JetGotoBookmark"){
         require(args(2) && d(3) && d(3)<=32768,-1045);esent::Binary key(d(3));memory.read(GuestAddress{args(2)},key);
-        const auto it=std::find_if(cursor.rows.begin(),cursor.rows.end(),[&](const auto& row){return row.key==key;});if(it==cursor.rows.end()){cursor.position=count;return done(-1601);}cursor.position=std::distance(cursor.rows.begin(),it);return done(0);
+        const auto it=std::find_if(cursor.rows.begin(),cursor.rows.end(),[&](const auto& row){return row.key==key;});if(it==cursor.rows.end()){cursor.position=count;return done(-1601);}cursor.position=std::distance(cursor.rows.begin(),it);preread();return done(0);
     }
     const auto& row=current();const auto& database=bridge.documents.at(cursor.database).data;const auto& table=esent::table(database,cursor.table);
     if(name=="JetRetrieveColumn"){

@@ -1,5 +1,9 @@
 #include "x64arm/windows_services.hpp"
 #include "icu_converter_selector_binary.hpp"
+#include "icu_converter_object_io.hpp"
+#include "icu_converter_catalog_guest.hpp"
+#include "icu_default_converter.hpp"
+#include "icu_default_converter_layout.hpp"
 #include "icu_guest_abi.hpp"
 #include "icu_set_state.hpp"
 #include "service_callback_task.hpp"
@@ -54,6 +58,8 @@ UEnumeration* select_text(const GuestMemory& memory,const WindowsCall& call,cons
 }
 
 struct IcuConverterSelectorState {
+    std::string default_name;
+    std::map<std::uint64_t,icu_converter_object::Object> converters;
     std::map<std::uint64_t,std::shared_ptr<Selector>> handles;
 
     std::shared_ptr<Selector> get(std::uint64_t handle)const{
@@ -62,10 +68,24 @@ struct IcuConverterSelectorState {
     }
 };
 
+#include "windows_icu_converter_objects.inc"
+
 std::span<const WindowsServiceDescriptor> icu_converter_selector_service_descriptors(){
     static constexpr WindowsServiceDescriptor entries[]{
 #define ICU_SELECTOR_API(name,count) {"icu.dll",#name,count,0,0,0,true},
 #include "icu_converter_selector_services.inc"
+#define ICU_CNV_QUERY ICU_SELECTOR_API
+#define ICU_CNV_OBJECT ICU_SELECTOR_API
+#define ICU_CNV_CURRENT ICU_SELECTOR_API
+#include "icu_converter_object_services.inc"
+#undef ICU_CNV_CURRENT
+#undef ICU_CNV_QUERY
+#undef ICU_CNV_OBJECT
+#define ICU_DEFAULT_FAST ICU_SELECTOR_API
+#define ICU_DEFAULT_API ICU_SELECTOR_API
+#include "icu_default_converter_services.inc"
+#undef ICU_DEFAULT_API
+#undef ICU_DEFAULT_FAST
 #undef ICU_SELECTOR_API
     };
     return entries;
@@ -105,6 +125,45 @@ std::optional<std::uint32_t> WindowsServices::invoke_icu_converter_selector(Gues
         call.return_to(state,result);
         return std::optional<std::uint32_t>{};
     };
+    if(name.starts_with("ucnv_") && name!="ucnv_convert" && name!="ucnv_getDefaultName" && name!="ucnv_setDefaultName")
+        return invoke_icu_converter_object(state,memory,service);
+    if(!name.starts_with("ucnvsel_")){
+        using namespace icu_default_converter;
+        if(!icu_converter_selectors_)icu_converter_selectors_=std::make_shared<IcuConverterSelectorState>();
+        auto& selected=icu_converter_selectors_->default_name;
+        const auto base=icu_converter_catalog::image_address(x86_);
+        const auto view=base+runtime_.builtin_images.at(base).export_names.at("x64arm_default_converter");
+        const auto address=view+offsetof(View,name);
+        const auto select=[&](std::string value){
+            if(value.empty() || value.size()>=sizeof(View::name))return;
+            memory.write(GuestAddress{address},icu_bytes(value.c_str(),value.size()+1));
+            memory.store(GuestAddress{view+offsetof(View,ascii_utf8)},8,value=="UTF-8");
+            selected=std::move(value);
+        };
+        if(name=="ucnv_setDefaultName"){
+            if(!call(0))select(initial_name());
+            else{
+                auto candidate=open(read_ansi(memory,call(0)).c_str());
+                UErrorCode error=U_ZERO_ERROR;
+                if(candidate)select(ucnv_getName(candidate.get(),&error));
+            }
+            return finish();
+        }
+        if(selected.empty())select(initial_name());
+        if(name=="ucnv_getDefaultName")return finish(address);
+        if(name=="ucnv_convert")return finish(convert_bytes(memory,call,selected));
+        const bool bounded=service.arguments==3;
+        const auto limit=bounded?signed_argument(call(2)):INT32_MAX;
+        if(limit<0)memory.store(GuestAddress{call(0)},name.starts_with("u_austr")?8:16,0);
+        if(limit>0){
+            auto converter=open(selected.c_str());
+            if(name.starts_with("u_austr"))
+                copy<UChar,char>(memory,converter.get(),call(0),call(1),limit,bounded,ucnv_fromUnicode);
+            else
+                copy<char,UChar>(memory,converter.get(),call(0),call(1),limit,bounded,ucnv_toUnicode);
+        }
+        return finish(call(0));
+    }
     if(name=="ucnvsel_close"){
         const auto handle=call(0);
         if(icu_converter_selectors_ && icu_converter_selectors_->handles.contains(handle) && free_heap(memory,handle,state))

@@ -81,11 +81,12 @@ struct PointerDevice {
     std::array<std::int32_t,4> logical_rectangle{};
     std::optional<std::array<std::int32_t,4>> himetric_rectangle{};
     std::uint16_t max_contacts{1};
+    bool has_eraser{};
 };
 struct PointerSample {
     Guid device{};std::uint32_t contact{};
     std::int32_t x{},y{};
-    bool in_range{},in_contact{},barrel{},inverted{},eraser{};
+    bool in_range{},in_contact{},barrel{},inverted{},eraser{},canceled{};
     std::uint32_t mask{},pressure{},rotation{};
     std::int32_t tilt_x{},tilt_y{};
     std::array<std::int32_t,4> contact_rectangle{};

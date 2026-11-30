@@ -94,6 +94,7 @@ constexpr ProxyEntry entries[]{
     {"windowscodecs.dll","IWICBitmap_Lock_Proxy",8,4},
     {"windowscodecs.dll","IWICBitmap_SetPalette_Proxy",9,2},
     {"windowscodecs.dll","IWICBitmap_SetResolution_Proxy",10,5},
+    {"windowscodecsext.dll","IWICColorTransform_Initialize_Proxy",8,5},
     {"windowscodecs.dll","IWICColorContext_InitializeFromMemory_Proxy",4,3},
     {"windowscodecs.dll","IWICComponentFactory_CreateMetadataWriterFromReader_Proxy",31,4},
     {"windowscodecs.dll","IWICComponentFactory_CreateQueryWriterFromBlockWriter_Proxy",33,3},

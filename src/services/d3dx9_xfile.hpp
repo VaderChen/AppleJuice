@@ -1,12 +1,35 @@
 #pragma once
 #include <source_location>
+#include <numeric>
 // X-file 文字／二進位 tokenizer；數值列表展開後共用同一組 mesh parser。
 namespace x64arm::d3d9_xfile {
 struct Token {std::string text;double number{};bool numeric{};std::array<std::uint8_t,16> guid{};bool uuid{};};
 struct EffectDefault {std::string name;unsigned type{1};std::vector<std::uint8_t> bytes;};
 struct Material {std::array<float,17> values{};std::string texture,effect;std::vector<EffectDefault> defaults;};
 struct SkinWeights {std::string name;std::vector<unsigned> vertices;std::vector<float> weights;std::array<float,16> offset{};};
-struct Mesh {std::string name;std::vector<unsigned> original_vertices;std::vector<SkinWeights> bones;std::vector<std::array<float,8>> vertices;std::vector<unsigned> indices,attributes,colors;std::vector<Material> materials;bool normals{},uv{},has_colors{};};
+struct Mesh {std::size_t source_token{};bool has_pm_info{};std::string name;std::vector<unsigned> original_vertices;std::vector<SkinWeights> bones;std::vector<std::array<float,8>> vertices;std::vector<unsigned> indices,attributes,colors;std::vector<Material> materials;bool normals{},uv{},has_colors{};};
+struct PatchFile {unsigned type{},degree{},basis{},vertices{};bool legacy{};};
+inline std::vector<unsigned> patch_file_order(unsigned type,unsigned d,unsigned controls){
+    std::vector<unsigned> order(controls);
+    if(type==3){std::iota(order.begin(),order.end(),0U);return order;}
+                    unsigned k=0;
+                    const auto append=[&](unsigned x,unsigned y){
+                        const auto row=x+y;
+                        const auto at=type==1?y*(d+1)+x:row*(row+1)/2+x;
+                        order[k++]=at;
+                    };
+                    for(unsigned r=0;k<controls;++r){
+                        const unsigned end=type==1?d-r:d-2*r;
+                        if(end==r){append(r,r);break;}
+                        for(unsigned j=r;j<end;++j)append(j,r);
+                        if(type==1){
+                            for(unsigned j=r;j<end;++j)append(end,j);
+                            for(unsigned j=end;j>r;--j)append(j,end);
+                        }else for(unsigned j=r;j<end;++j)append(end-(j-r),j);
+                        for(unsigned j=end;j>r;--j)append(r,j);
+                    }
+    return order;
+}
 struct Frame {std::string name;std::array<float,16> transform{};std::vector<Mesh> meshes;std::vector<Frame> children;Frame(){transform[0]=transform[5]=transform[10]=transform[15]=1;}};
 struct AnimationKey {double time{};std::vector<float> values;};
 struct Animation {std::string name;std::map<unsigned,std::vector<AnimationKey>> keys;};
@@ -45,15 +68,17 @@ class Parser {
     }
     Material material(){Material m;brace();for(unsigned i=0;i<4;++i)m.values[i]=static_cast<float>(number());m.values[16]=static_cast<float>(number());for(unsigned i=8;i<11;++i)m.values[i]=static_cast<float>(number());for(unsigned i=12;i<15;++i)m.values[i]=static_cast<float>(number());std::copy_n(m.values.begin(),4,m.values.begin()+4);
         while(cursor<tokens.size()){punctuation();if(is("}")){++cursor;break;}const auto name=tokens[cursor++].text;if(name=="TextureFilename"){brace();check(cursor<tokens.size());m.texture=tokens[cursor++].text;punctuation();check(is("}"));++cursor;}else if(name=="EffectInstance")effect_instance(m);else skip();}return m;}
-    void mesh(Mesh& result,const std::array<float,16>& matrix){
+    void mesh(Mesh& result,const std::array<float,16>& matrix,PatchFile* patch=nullptr,bool preserve_vertices=false,bool in_hierarchy=false){
         const auto vertex_base=result.vertices.size();if(!is("{"))result.name=tokens.at(cursor).text;std::vector<SkinWeights> skin_weights;
-        brace();const auto n=integer();std::vector<std::array<float,3>> pos(n),norm;std::vector<std::array<float,2>> uv;std::vector<unsigned> colors;for(auto& p:pos)for(auto& c:p)c=static_cast<float>(number());
+        brace();if(patch && !patch->legacy){patch->type=integer();patch->degree=integer();patch->basis=integer();}
+        const auto n=integer();std::vector<std::array<float,3>> pos(n),norm;std::vector<std::array<float,2>> uv;std::vector<unsigned> colors;for(auto& p:pos)for(auto& c:p)c=static_cast<float>(number());
         const auto faces=integer();std::vector<std::vector<unsigned>> polygons(faces),normal_faces;
         for(auto& face:polygons){const auto count=integer();check(count>=3 && count<=65536);face.resize(count);for(auto& i:face){i=integer();check(i<n);}}
         std::vector<unsigned> attributes(faces);std::vector<Material> materials;
         while(cursor<tokens.size()){
             punctuation();if(is("}")){++cursor;break;}check(cursor<tokens.size());const auto name=tokens[cursor++].text;
-            if(name=="SkinWeights"){brace();punctuation();check(cursor<tokens.size());SkinWeights bone;bone.name=tokens[cursor++].text;const auto count=integer();check(count<=n);bone.vertices.resize(count);bone.weights.resize(count);for(auto& v:bone.vertices){v=integer();check(v<n);}for(auto& weight:bone.weights){weight=static_cast<float>(number());check(std::isfinite(weight) && weight>=0);}for(auto& value:bone.offset){value=static_cast<float>(number());check(std::isfinite(value));}punctuation();check(is("}"));++cursor;skin_weights.push_back(std::move(bone));}
+            if(name=="PMInfo"){if(in_hierarchy){result.has_pm_info=true;preserve_vertices=true;}skip();}
+            else if(name=="SkinWeights"){brace();punctuation();check(cursor<tokens.size());SkinWeights bone;bone.name=tokens[cursor++].text;const auto count=integer();check(count<=n);bone.vertices.resize(count);bone.weights.resize(count);for(auto& v:bone.vertices){v=integer();check(v<n);}for(auto& weight:bone.weights){weight=static_cast<float>(number());check(std::isfinite(weight) && weight>=0);}for(auto& value:bone.offset){value=static_cast<float>(number());check(std::isfinite(value));}punctuation();check(is("}"));++cursor;skin_weights.push_back(std::move(bone));}
             else if(name=="MeshNormals"){brace();norm.resize(integer());for(auto& p:norm)for(auto& c:p)c=static_cast<float>(number());normal_faces.resize(integer());check(normal_faces.size()==faces);for(unsigned f=0;f<faces;++f){auto& v=normal_faces[f];v.resize(integer());check(v.size()==polygons[f].size());for(auto& i:v){i=integer();check(i<norm.size());}}punctuation();check(is("}"));++cursor;}
             else if(name=="MeshTextureCoords"){brace();uv.resize(integer());check(uv.size()==n);for(auto& p:uv)for(auto& c:p)c=static_cast<float>(number());punctuation();check(is("}"));++cursor;}
             else if(name=="MeshVertexColors"){brace();const auto count=integer();check(count<=n);colors.assign(n,0xffffffffU);for(unsigned i=0;i<count;++i){const auto index=integer();check(index<n);unsigned color=0;constexpr unsigned shifts[]{16,8,0,24};for(unsigned c=0;c<4;++c){const auto value=number();check(std::isfinite(value));color|=static_cast<unsigned>(std::clamp(value,0.,1.)*255.+0.5)<<shifts[c];}colors[index]=color;}punctuation();check(is("}"));++cursor;}
@@ -69,6 +94,18 @@ class Parser {
         }
         const auto material_base=static_cast<unsigned>(result.materials.size());result.materials.insert(result.materials.end(),materials.begin(),materials.end());
         std::map<std::pair<unsigned,unsigned>,unsigned> remap;
+        // 鎖定控制網格時仍能取得原始頂點編號，包括未參與任何曲面的頂點。
+        std::vector<bool> assigned;
+        if(patch || preserve_vertices){
+            check(n && n<=16777216 && faces);if(patch)patch->vertices=n;assigned.resize(n);
+            result.vertices.resize(n);result.original_vertices.resize(n);result.colors.resize(n,0xffffffffU);
+            for(unsigned i=0;i<n;++i){
+                std::copy(pos[i].begin(),pos[i].end(),result.vertices[i].begin());
+                if(!uv.empty())std::copy(uv[i].begin(),uv[i].end(),result.vertices[i].begin()+6);
+                if(!colors.empty())result.colors[i]=colors[i];
+                result.original_vertices[i]=i;
+            }
+        }
         for(unsigned f=0;f<faces;++f){std::vector<unsigned> face;for(unsigned corner=0;corner<polygons[f].size();++corner){const auto v=polygons[f][corner],ni=normal_faces.empty()?UINT32_MAX:normal_faces[f][corner];const auto key=std::pair{v,ni};auto it=remap.find(key);if(it==remap.end()){
                     std::array<float,8> data{};for(unsigned c=0;c<3;++c){data[c]=matrix[12+c];for(unsigned r=0;r<3;++r)data[c]+=pos[v][r]*matrix[r*4+c];}
                     if(ni!=UINT32_MAX){
@@ -77,9 +114,24 @@ class Parser {
                         for(unsigned c=0;c<3;++c)for(unsigned r=0;r<3;++r){const auto r1=(r+1)%3,r2=(r+2)%3,c1=(c+1)%3,c2=(c+2)%3;data[3+c]+=static_cast<float>(norm[ni][r]*(double(matrix[r1*4+c1])*matrix[r2*4+c2]-double(matrix[r1*4+c2])*matrix[r2*4+c1])/determinant);}
                         const auto length=std::sqrt(data[3]*data[3]+data[4]*data[4]+data[5]*data[5]);if(length>0)for(unsigned c=3;c<6;++c)data[c]/=length;
                     }
-                    if(!uv.empty()){data[6]=uv[v][0];data[7]=uv[v][1];}const auto index=static_cast<unsigned>(result.vertices.size());result.vertices.push_back(data);result.original_vertices.push_back(v);result.colors.push_back(colors.empty()?0xffffffffU:colors[v]);it=remap.emplace(key,index).first;
+                    if(!uv.empty()){data[6]=uv[v][0];data[7]=uv[v][1];}unsigned index=static_cast<unsigned>(result.vertices.size());
+                    if((patch || preserve_vertices) && !assigned[v]){index=v;assigned[v]=true;result.vertices[v]=data;}
+                    else{result.vertices.push_back(data);result.original_vertices.push_back(v);result.colors.push_back(colors.empty()?0xffffffffU:colors[v]);}
+                    it=remap.emplace(key,index).first;
                 }face.push_back(it->second);}
-            for(unsigned j=1;j+1<face.size();++j){result.indices.insert(result.indices.end(),{face[0],face[j],face[j+1]});result.attributes.push_back(material_base+attributes[f]);}
+            if(patch){
+                if(patch->legacy && !f){
+                    check(face.size()==10 || face.size()==15 || face.size()==16);
+                    patch->type=face.size()==16?1U:2U;patch->degree=face.size()==15?4U:3U;
+                }
+                const auto d=patch->degree;check(d>=1 && d<=5 && patch->type>=1 && patch->type<=3);
+                const unsigned controls=patch->type==1?(d+1)*(d+1):patch->type==2?(d+1)*(d+2)/2:3;
+                check(controls==face.size());std::vector<unsigned> ordered(controls);
+                const auto order=patch_file_order(patch->type,d,controls);
+                for(unsigned i=0;i<controls;++i)ordered[order[i]]=face[i];
+                result.indices.insert(result.indices.end(),ordered.begin(),ordered.end());
+                result.attributes.push_back(material_base+attributes[f]);
+            }else for(unsigned j=1;j+1<face.size();++j){result.indices.insert(result.indices.end(),{face[0],face[j],face[j+1]});result.attributes.push_back(material_base+attributes[f]);}
         }
         for(auto& original:skin_weights){SkinWeights bone;bone.name=std::move(original.name);bone.offset=original.offset;std::map<unsigned,float> weights;for(std::size_t i=0;i<original.vertices.size();++i){check(weights.emplace(original.vertices[i],original.weights[i]).second);}for(std::size_t i=vertex_base;i<result.vertices.size();++i)if(auto found=weights.find(result.original_vertices[i]);found!=weights.end()){bone.vertices.push_back(static_cast<unsigned>(i));bone.weights.push_back(found->second);}result.bones.push_back(std::move(bone));}
         result.normals|=!norm.empty();result.uv|=!uv.empty();result.has_colors|=!colors.empty();
@@ -143,6 +195,16 @@ public:
     }
     Hierarchy hierarchy(){cursor=0;Hierarchy result;hierarchy_objects(result,nullptr);return result;}
     const std::vector<Token>& token_stream()const{return tokens;}
+    Mesh parse_progressive(){
+        check(is("Mesh"));++cursor;Mesh out;std::array<float,16> identity{};
+        identity[0]=identity[5]=identity[10]=identity[15]=1;
+        mesh(out,identity,nullptr,true);check(cursor==tokens.size() && !out.indices.empty());return out;
+    }
+    Mesh parse_patch(PatchFile& info){
+        check(is("PatchMesh") || is("PatchMesh9"));info.legacy=is("PatchMesh");++cursor;
+        Mesh out;std::array<float,16> identity{};identity[0]=identity[5]=identity[10]=identity[15]=1;
+        mesh(out,identity,&info);check(cursor==tokens.size() && !out.indices.empty());return out;
+    }
     Mesh parse(){Mesh out;std::array<float,16> identity{};identity[0]=identity[5]=identity[10]=identity[15]=1;objects(out,identity,false);check(!out.vertices.empty() && !out.indices.empty());return out;}
 };
 }

@@ -5,6 +5,16 @@
 namespace x64arm {
 std::span<const WindowsServiceDescriptor> msi_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
+        {"msi.dll","MsiCreateTransformSummaryInfoA",5},{"msi.dll","MsiCreateTransformSummaryInfoW",5},
+        {"msi.dll","MsiGetLastErrorRecord",0},
+        {"msi.dll","MsiGetSummaryInformationA",4},
+        {"msi.dll","MsiGetSummaryInformationW",4},
+        {"msi.dll","MsiSummaryInfoGetPropertyA",7},
+        {"msi.dll","MsiSummaryInfoGetPropertyCount",2},
+        {"msi.dll","MsiSummaryInfoGetPropertyW",7},
+        {"msi.dll","MsiSummaryInfoPersist",1},
+        {"msi.dll","MsiSummaryInfoSetPropertyA",6},
+        {"msi.dll","MsiSummaryInfoSetPropertyW",6},
         {"msi.dll","MsiCloseHandle",1},{"msi.dll","MsiCloseAllHandles",0},{"msi.dll","MsiCreateRecord",1},
         {"msi.dll","MsiRecordClearData",1},{"msi.dll","MsiRecordGetFieldCount",1},{"msi.dll","MsiRecordDataSize",2},{"msi.dll","MsiRecordIsNull",2},
         {"msi.dll","MsiRecordGetInteger",2},{"msi.dll","MsiRecordSetInteger",3},{"msi.dll","MsiRecordGetStringA",4},{"msi.dll","MsiRecordGetStringW",4},
@@ -35,7 +45,16 @@ void WindowsServices::collect_msi(GuestMemory& memory){
 std::optional<std::uint32_t> WindowsServices::invoke_msi(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall args(state,memory,service);const auto name=service.symbol;const bool wide=name.ends_with('W');const auto saved_error=last_error_;
     const auto d=[&](unsigned i){return static_cast<std::uint32_t>(args(i));};
-    const auto done=[&](std::uint64_t result){last_error_=saved_error;args.return_to(state,result);return std::optional<std::uint32_t>{};};
+    const bool track_error=name.starts_with("MsiGetSummaryInformation") || name.starts_with("MsiCreateTransformSummaryInfo") ||
+        name.starts_with("MsiOpenDatabase") || name=="MsiDatabaseCommit" || name.starts_with("MsiDatabaseOpenView") ||
+        name=="MsiViewExecute" || name.starts_with("MsiRecordSetStream");
+    const auto done=[&](std::uint64_t result){
+        if(track_error){
+            auto& fields=msi_bridge().last_error_fields;
+            fields.clear();
+            if(result)fields={{},static_cast<std::int32_t>(result)};
+        }
+        last_error_=saved_error;args.return_to(state,result);return std::optional<std::uint32_t>{};};
     using Type=MsiState::Type;using Kind=MsiState::Kind;
     try{
         auto& bridge=msi_bridge();
@@ -43,11 +62,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_msi(GuestState& state,Guest
             if(!output)throw msi::Error{87,"MSI 輸出指標無效"};memory.check(GuestAddress{output},4,Access::Write);
             MsiState::Object object;object.owner=threads_.current;object.fields=std::move(fields);const auto id=bridge.add(std::move(object));memory.store(GuestAddress{output},32,id);return id;
         };
-        const auto start=[&](MsiState::Operation op){op.saved_error=saved_error;op.owner=threads_.current;const auto id=bridge.next_operation++;bridge.operations.emplace(id,std::move(op));return resume_msi(state,memory,id,0);};
+        const auto start=[&](MsiState::Operation op){op.saved_error=saved_error;op.owner=threads_.current;op.track_error=track_error;const auto id=bridge.next_operation++;bridge.operations.emplace(id,std::move(op));return resume_msi(state,memory,id,0);};
         if(name.starts_with("MsiGetProductInfo") || name.starts_with("MsiGetComponentPath"))return begin_msi_registry(state,memory,service);
         if(name.starts_with("MsiEnumProducts") || name.starts_with("MsiQueryProductState") || name.starts_with("MsiEnumRelatedProducts") ||
            name.starts_with("MsiGetFileVersion") || name.starts_with("MsiGetFileHash") || name.starts_with("MsiEnumComponents") || name.starts_with("MsiEnumClients") ||
            name.starts_with("MsiGetProductCode") || name.starts_with("MsiLocateComponent") || name.starts_with("MsiGetUserInfo"))return invoke_msi_query(state,memory,service);
+#include "msi_summary_calls.inc"
         if(name.starts_with("MsiVerifyPackage")){
             if(!args(0))return done(87);
             MsiState::Operation op;
@@ -55,6 +75,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_msi(GuestState& state,Guest
             op.path=msi_api::input(memory,args(0),wide);
             if(op.path.empty())return done(1619);
             return start(std::move(op));
+        }
+        if(name=="MsiGetLastErrorRecord"){
+            if(bridge.last_error_fields.empty())return done(0);
+            MsiState::Object value;value.owner=threads_.current;value.fields=bridge.last_error_fields;
+            const auto id=bridge.add(std::move(value));bridge.last_error_fields.clear();return done(id);
         }
         if(name=="MsiCloseHandle"){
             if(!bridge.objects.erase(d(0)))return done(6);collect_msi(memory);return done(0);
@@ -133,7 +158,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_msi(GuestState& state,Guest
             const auto id=bridge.add(std::move(view));memory.store(GuestAddress{args(2)},32,id);return done(0);
         }
         return done(120);
-    }catch(const msi::Error& error){if(name=="MsiCreateRecord")return done(0);if(name=="MsiGetDatabaseState")return done(UINT32_MAX);if(name.starts_with("MsiDatabaseIsTablePersistent"))return done(3);return done(error.code);}
-    catch(const compound::Error&){return done(1627);}catch(const MemoryFault&){return done(87);}catch(const std::invalid_argument&){return done(87);}catch(const std::bad_alloc&){return done(name=="MsiCreateRecord"?0:8);}
+    }catch(const msi::Error& error){if(name=="MsiCreateRecord" || name=="MsiGetLastErrorRecord")return done(0);if(name=="MsiGetDatabaseState")return done(UINT32_MAX);if(name.starts_with("MsiDatabaseIsTablePersistent"))return done(3);return done(error.code);}
+    catch(const property_set::Invalid&){return done(1627);}
+    catch(const compound::Error&){return done(1627);}catch(const MemoryFault&){return done(87);}catch(const std::invalid_argument&){return done(87);}catch(const std::bad_alloc&){return done(name=="MsiCreateRecord" || name=="MsiGetLastErrorRecord"?0:8);}
 }
 }

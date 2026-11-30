@@ -41,7 +41,7 @@ bool listed_route(const RouteMessage& message){
 }
 #endif
 // family：AF_UNSPEC（0）、AF_INET（2）、AF_INET6（23）；依位址家族、前置位址、前置長度與介面索引排序，相同列只留一筆。
-std::uint32_t route_table_rows(const NetworkConfiguration& config,std::uint16_t family,std::vector<std::array<std::uint8_t,104>>& rows){
+std::uint32_t host_route_rows(const NetworkConfiguration& config,std::uint16_t family,std::vector<std::array<std::uint8_t,104>>& rows){
 #if defined(__APPLE__)
     for(const auto [windows,native]:std::array<std::pair<std::uint16_t,int>,2>{{{2,AF_INET},{23,AF_INET6}}}){
         if(family && family!=windows)continue;
@@ -63,28 +63,6 @@ std::uint32_t route_table_rows(const NetworkConfiguration& config,std::uint16_t 
     return 0;
 #else
     (void)config;(void)family;(void)rows;return 50;
-#endif
-}
-// NotifyRouteChange 的比較快照：只取 IPv4 路由的穩定欄位（目的、遮罩、閘道、介面、旗標），不含使用計數與存活時間。
-std::optional<std::vector<std::uint8_t>> ipv4_route_snapshot(){
-#if defined(__APPLE__)
-    std::vector<RouteMessage> messages;if(route_messages(AF_INET,NET_RT_DUMP,0,messages))return std::nullopt;
-    std::set<std::vector<std::uint8_t>> entries;
-    for(const auto& message:messages){
-        if(!listed_route(message))continue;
-        std::vector<std::uint8_t> entry;const auto flags=static_cast<std::uint32_t>(message.header.rtm_flags)&(RTF_UP|RTF_GATEWAY|RTF_HOST|RTF_STATIC);
-        for(unsigned i=0;i<4;++i)entry.push_back(static_cast<std::uint8_t>(flags>>(8*i)));
-        entry.push_back(static_cast<std::uint8_t>(message.header.rtm_index));entry.push_back(static_cast<std::uint8_t>(message.header.rtm_index>>8));
-        for(const auto slot:{RTAX_DST,RTAX_NETMASK,RTAX_GATEWAY}){
-            const auto* bytes=reinterpret_cast<const std::uint8_t*>(&message.addresses[static_cast<std::size_t>(slot)]);const auto length=std::min<unsigned>(bytes[0],sizeof(sockaddr_storage));
-            entry.push_back(static_cast<std::uint8_t>(length));entry.insert(entry.end(),bytes,bytes+length);
-        }
-        entries.insert(std::move(entry));
-    }
-    std::vector<std::uint8_t> result;for(const auto& e:entries){result.push_back(static_cast<std::uint8_t>(e.size()));result.push_back(static_cast<std::uint8_t>(e.size()>>8));result.insert(result.end(),e.begin(),e.end());}
-    return result;
-#else
-    return std::nullopt;
 #endif
 }
 // MIB_IPNET_ROW2（88 位元組）：Address（SOCKADDR_INET）、InterfaceIndex、InterfaceLuid、PhysicalAddress[32]、長度、State、旗標、ReachabilityTime。
@@ -151,6 +129,14 @@ struct IpInterfaceHost {
 bool ip_interface_bound(const NetworkInterface& item,std::uint16_t family){
     return std::any_of(item.addresses.begin(),item.addresses.end(),[&](const auto& a){return a.bytes.size()>=2 && a.bytes[0]==family;});
 }
+std::uint32_t ip_interface_metric(const NetworkInterface& item){
+    std::uint32_t metric=65;
+    if(item.type==24)metric=75;
+    else {constexpr std::array<std::pair<std::uint64_t,std::uint32_t>,12> levels{{{200000000000ULL,5},{80000000000ULL,10},{20000000000ULL,15},{10000000000ULL,20},{4000000000ULL,25},
+            {2000000000ULL,30},{500000000ULL,35},{200000000ULL,40},{80000000ULL,45},{20000000ULL,50},{4000000ULL,55},{500000ULL,60}}};
+        for(const auto& [threshold,value]:levels)if(item.speed>=threshold){metric=value;break;}}
+    return metric;
+}
 std::array<std::uint8_t,168> ip_interface_row(const NetworkInterface& item,std::uint16_t family,const IpInterfaceHost& host){
     std::array<std::uint8_t,168> row{};const auto put=[&](unsigned at,std::uint64_t value,unsigned width){for(unsigned i=0;i<width;++i)row[at+i]=static_cast<std::uint8_t>(value>>(8*i));};
     const bool v6=family==23,loopback=item.type==24;
@@ -160,12 +146,7 @@ std::array<std::uint8_t,168> ip_interface_row(const NetworkInterface& item,std::
     put(52,v6?1U:2U,4);put(56,v6?static_cast<std::uint32_t>(std::max(host.dad6,0)):3U,4);put(60,30000,4);put(64,1000,4);put(68,600000,4);
     put(72,v6?2U:1U,4);put(76,v6?0U:6000U,4);
     for(unsigned level=1;level<14;++level)put(80+level*4,level<=3?item.index:1U,4);
-    std::uint32_t metric=65;
-    if(loopback)metric=75;
-    else {constexpr std::array<std::pair<std::uint64_t,std::uint32_t>,12> levels{{{200000000000ULL,5},{80000000000ULL,10},{20000000000ULL,15},{10000000000ULL,20},{4000000000ULL,25},
-            {2000000000ULL,30},{500000000ULL,35},{200000000ULL,40},{80000000ULL,45},{20000000ULL,50},{4000000ULL,55},{500000ULL,60}}};
-        for(const auto& [threshold,value]:levels)if(item.speed>=threshold){metric=value;break;}}
-    put(144,v6?64U:0U,4);put(148,metric,4);put(152,item.mtu,4);row[156]=item.status==1;row[158]=!loopback;row[159]=!loopback;put(160,30000,4);
+    put(144,v6?64U:0U,4);put(148,ip_interface_metric(item),4);put(152,item.mtu,4);row[156]=item.status==1;row[158]=!loopback;row[159]=!loopback;put(160,30000,4);
 #if defined(__APPLE__)
     // NL_INTERFACE_OFFLOAD_ROD 位元：0 NlChecksum、2 TlDatagramChecksum、3 TlStreamChecksum、6 TlLargeSendOffload。
     if(const int s=::socket(AF_INET,SOCK_DGRAM,0);s>=0){
@@ -182,23 +163,9 @@ void ip_interface_rows(const NetworkConfiguration& config,std::uint16_t family,s
     for(const std::uint16_t f:{std::uint16_t{2},std::uint16_t{23}}){if(family && family!=f)continue;
         for(const auto& item:config.interfaces)if(ip_interface_bound(item,f))rows.push_back(ip_interface_row(item,f,host));}
 }
-// 變更通知的比較快照：鍵 → 列。IP 介面以家族＋LUID、路由以 LUID＋前置＋下一躍點、單播位址以位址＋LUID 為鍵。
-std::uint32_t mib_snapshot(const NetworkConfiguration& config,std::uint32_t kind,std::uint16_t family,std::map<std::vector<std::uint8_t>,std::vector<std::uint8_t>>& result){
-    result.clear();
-    const auto add=[&](std::span<const std::uint8_t> row,std::initializer_list<std::pair<unsigned,unsigned>> ranges){
-        std::vector<std::uint8_t> key;for(const auto& [at,size]:ranges)key.insert(key.end(),row.begin()+at,row.begin()+at+size);
-        result.emplace(std::move(key),std::vector<std::uint8_t>(row.begin(),row.end()));};
-    if(kind==0){std::vector<std::array<std::uint8_t,168>> rows;ip_interface_rows(config,family,rows);for(const auto& row:rows)add(row,{{0,2},{8,8}});return 0;}
-    if(kind==1){std::vector<std::array<std::uint8_t,104>> rows;if(const auto error=route_table_rows(config,family,rows))return error;for(const auto& row:rows)add(row,{{0,8},{12,60}});return 0;}
-    for(const auto& item:config.interfaces)for(const auto& address:item.addresses){
-        if((address.bytes.size()!=16 && address.bytes.size()!=28) || (family && address.bytes[0]!=family))continue;
-        const auto row=unicast_row(item,address);add(row,{{0,28},{32,8}});
-    }
-    return 0;
-}
 // 參數變更只比較穩定欄位：路由與單播位址的有效／偏好存留時間會隨時間遞減，不視為變更。
 std::vector<std::uint8_t> mib_stable(std::uint32_t kind,std::vector<std::uint8_t> row){
     const auto clear=[&](unsigned at,unsigned size){if(row.size()>=at+size)std::fill(row.begin()+at,row.begin()+at+size,0);};
-    if(kind==1)clear(76,8);else if(kind==2)clear(52,8);
+    if(kind==1){clear(76,8);clear(96,4);}else if(kind==2)clear(52,8);
     return row;
 }

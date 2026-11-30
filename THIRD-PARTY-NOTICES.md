@@ -22,6 +22,7 @@ AppleJuice 的[自訂授權](LICENSE.md)適用於著作權人有權提供的自�
 | DirectXTex／DirectXMath／DirectX-Headers | [DirectXTex](third_party/DIRECTXTEX-LICENSE)、[DirectXMath](third_party/DIRECTXMATH-LICENSE)、[Headers](third_party/DIRECTX-HEADERS-LICENSE) |
 | Vulkan-Headers 1.4.357（標頭與 vk.xml，供內建 vulkan-1.dll 及產生器使用） | [Vulkan-Headers](third_party/vulkan-headers-1.4.357/LICENSE.md) |
 | DirectML 1.15.4 標頭（`include/`，MIT）與 DirectMLSchema.h／DirectMLX.h（microsoft/DirectML，MIT）；不含 DirectML.dll | [DirectML 標頭](third_party/directml-1.15.4/LICENSE-CODE.txt)、[microsoft/DirectML](third_party/directml-1.15.4/schema/LICENSE) |
+| DirectX Tool Kit 茶壺曲面控制點（TeapotData.inc） | [MIT 授權](third_party/DIRECTXMATH-LICENSE) |
 | DirectXMesh／UVAtlas／SAL header | [DirectXMesh](third_party/DIRECTXMESH-LICENSE)、[UVAtlas](third_party/UVATLAS-LICENSE)、[SAL](third_party/directx-sal/LICENSE) |
 
 LLVM demangler 的聲明對應專案保存的 demangler 來源；另外使用的系統工具鏈與 LLVM 執行期來源，應依各自隨附的授權處理，不以 demangler 聲明代替其授權範圍。

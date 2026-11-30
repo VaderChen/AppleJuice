@@ -47,10 +47,12 @@ inline std::uint32_t get32(std::span<const std::uint8_t> bytes,std::size_t at){
     if(at>bytes.size() || bytes.size()-at<4)throw Error(0x88760b59U,"影像標頭遭截斷");
     std::uint32_t value=0;for(unsigned i=0;i<4;++i)value|=std::uint32_t{bytes[at+i]}<<(8*i);return value;
 }
-inline Decoded decode(std::span<const std::uint8_t> bytes){
+inline Decoded decode_frame(std::span<const std::uint8_t> bytes,unsigned frame,unsigned* count){
+    if(count)*count=1;
     Decoded out;auto& d=out.desc;d.dimension=3;d.bind=8;
     if(bytes.empty())throw Error(0x88760b59U,"影像資料為空");
     if(bytes.size()>=4 && get32(bytes,0)==0x20534444U){
+        if(frame)throw Error(0x80070057U,"DDS 沒有對應的影像畫格");
         out.file_format=4;decode_dds(bytes,d,out.pixels);
         return out;
     }
@@ -65,7 +67,7 @@ inline Decoded decode(std::span<const std::uint8_t> bytes){
         if(offset>bytes.size()+14ULL || bytes.size()>512U*1024U*1024U-14)throw Error(0x88760b59U,"DIB 色盤或資料長度不合法");
         std::vector<std::uint8_t> bitmap(bytes.size()+14);bitmap[0]='B';bitmap[1]='M';
         put(bitmap,2,static_cast<unsigned>(bitmap.size()));put(bitmap,10,static_cast<unsigned>(offset));
-        std::copy(bytes.begin(),bytes.end(),bitmap.begin()+14);auto decoded=decode(bitmap);decoded.file_format=6;return decoded;
+        std::copy(bytes.begin(),bytes.end(),bitmap.begin()+14);auto decoded=decode_frame(bitmap,frame,count);decoded.file_format=6;return decoded;
     }
 #ifdef __APPLE__
     Cf data(CFDataCreate(nullptr,bytes.data(),static_cast<CFIndex>(bytes.size())));if(!data.value)throw std::bad_alloc{};
@@ -73,7 +75,12 @@ inline Decoded decode(std::span<const std::uint8_t> bytes){
     // 無法辨識的資料（含空資料）沒有 UTI；CFEqual 不接受 NULL。
     const auto type=CGImageSourceGetType(source.value);if(!type)throw Error(0x88760b59U,"影像格式無法辨識");
     out.file_format=CFEqual(type,CFSTR("public.png"))?3:CFEqual(type,CFSTR("public.jpeg"))?1:CFEqual(type,CFSTR("public.tiff"))?10:CFEqual(type,CFSTR("com.compuserve.gif"))?11:0;
-    Cf image(CGImageSourceCreateImageAtIndex(source.value,0,nullptr));if(!image.value)throw Error(0x88760b59U,"影像解碼失敗");
+    if(count){
+        const auto frames=CGImageSourceGetCount(source.value);
+        if(frame>=frames || frames>UINT32_MAX)throw Error(0x80070057U,"影像畫格索引超出範圍");
+        *count=static_cast<unsigned>(frames);
+    }
+    Cf image(CGImageSourceCreateImageAtIndex(source.value,frame,nullptr));if(!image.value)throw Error(0x88760b59U,"影像解碼失敗");
     const auto width=CGImageGetWidth(image.value),height=CGImageGetHeight(image.value);if(!width || !height || width>16384 || height>16384 || width*height>64*1024*1024)throw Error(0x80070057U,"影像尺寸超限");
     d.width=static_cast<std::uint32_t>(width);d.height=static_cast<std::uint32_t>(height);d.format=28;
     out.pixels.emplace_back(width*height*4);auto& pixels=out.pixels[0];Cf colors(CGColorSpaceCreateWithName(kCGColorSpaceSRGB));
@@ -86,4 +93,6 @@ inline Decoded decode(std::span<const std::uint8_t> bytes){
     throw Error(0x88982f50U,"此平台未提供影像解碼器");
 #endif
 }
+inline Decoded decode(std::span<const std::uint8_t> bytes){return decode_frame(bytes,0,nullptr);}
+
 }

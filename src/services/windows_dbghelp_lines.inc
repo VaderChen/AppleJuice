@@ -110,18 +110,19 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_lines(GuestState& s
             if(!arg(2) || !arg(3) || !arg(4))throw SymbolFailure{87};
             auto* module=session.images.contains(arg(1))?&session.images.at(arg(1)):nullptr;if(!module)throw SymbolFailure{126};materialize(*module);
             if(!module->pdb || module->pdb->source_server.empty())throw SymbolFailure{1168};
-            const std::string_view data(reinterpret_cast<const char*>(module->pdb->source_server.data()),module->pdb->source_server.size());
-            const auto wanted=text(arg(2));bool files=false;
-            for(std::size_t at=0;at<data.size();){
-                auto end=data.find('\n',at);if(end==data.npos)end=data.size();auto row=data.substr(at,end-at);if(!row.empty() && row.back()=='\r')row.remove_suffix(1);at=end+1;
-                if(row.starts_with("SRCSRV: source files")){files=true;continue;}if(row.starts_with("SRCSRV:")){if(files)break;continue;}
-                if(!files)continue;const auto star=row.find('*');
-                if(line_file_match(row.substr(0,star),wanted,true)){
-                    std::vector<std::uint8_t> token(row.begin(),row.end());token.push_back(0);const auto block=allocate_heap(memory,token.size());if(!block)throw SymbolFailure{8};
-                    memory.write(GuestAddress{block},token);memory.store(GuestAddress{arg(3)},bits,block);memory.store(GuestAddress{arg(4)},32,token.size());return finish(1);
-                }
-            }
-            throw SymbolFailure{1168};
+            const auto wanted=text(arg(2));
+            std::string_view match;
+            visit_source_tokens(module->pdb->source_server,[&](std::string_view row){
+                if(!line_file_match(row.substr(0,row.find('*')),wanted,true))return true;
+                match=row;return false;
+            });
+            if(match.empty())throw SymbolFailure{1168};
+            memory.check(GuestAddress{arg(3)},unit,Access::Write);
+            memory.check(GuestAddress{arg(4)},4,Access::Write);
+            std::vector<std::uint8_t> token(match.begin(),match.end());token.push_back(0);
+            const auto block=allocate_heap(memory,token.size());if(!block)throw SymbolFailure{8};
+            memory.write(GuestAddress{block},token);memory.store(GuestAddress{arg(3)},bits,block);
+            memory.store(GuestAddress{arg(4)},32,token.size());return finish(1);
         }
         // 列舉：先實體化模組（可能送出延遲載入事件），回呼在協程中依序執行。
         const bool files_only=name.starts_with("SymEnumSourceFiles"),source_lines=name.starts_with("SymEnumSourceLines");

@@ -94,15 +94,35 @@
             else{auto code=blob(compiled.bytecode);std::shared_ptr<Object> table;
                 try{if(arg(8+shift)){table=make_constant_table(compiled.bytecode);store_pointer(arg(8+shift),table->root);}store_pointer(arg(6+shift),code->root);}catch(...){if(table)release(table->root);release(code->root);throw;}
             }
-        }else if(symbol.starts_with("ConstantTable.")){
-            shader_handled=true;mesh_handled=true;auto table=get(arg(0),Kind::ConstantTable);auto& data=*table->constant_table;const auto name=symbol.substr(14);
+        }else if(symbol=="D3DXCreateTextureShader"){
+            shader_handled=mesh_handled=true;
+            require(arg(0) && arg(1));
+            require(memory.load(GuestAddress{arg(0)},32)==0x54580100,0x88760b59U);
+            const auto code=shader_code(arg(0));
+            try{
+                auto program=std::make_shared<d3dx9::Preshader>(code);
+                auto table=make_constant_table(code,true);
+                try{
+                    table->texture_shader=std::move(program);
+                    table->helper_refs[0]=blob(code)->root;
+                    table->helper_refs[1]=blob(d3dx9::texture_defaults(*table->constant_table))->root;
+                    store_pointer(arg(1),table->root);
+                }catch(...){release(table->root);throw;}
+            }catch(const std::invalid_argument&){result=0x88760b59U;}
+        }else if(symbol.starts_with("ConstantTable.") || symbol.starts_with("TextureShader.")){
+            shader_handled=mesh_handled=true;
+            const bool texture=symbol.starts_with("TextureShader.");
+            auto table=get(arg(0),texture?Kind::TextureShader:Kind::ConstantTable);
+            auto& data=*table->constant_table;
+            const auto name=symbol.substr(symbol.find('.')+1);
             const auto handle=[&](unsigned index){return table->mapped+table->pixels.size()+std::uint64_t{index}*4;};
             const auto lookup=[&](std::uint64_t pointer)->unsigned{const auto begin=table->mapped+table->pixels.size();if(pointer>=begin && pointer<begin+data.nodes.size()*4 && (pointer-begin)%4==0)return static_cast<unsigned>((pointer-begin)/4);if(!pointer)return UINT32_MAX;const auto text=read_ansi(memory,pointer);for(auto i:data.roots)if(data.nodes[i].name==text)return i;return UINT32_MAX;};
             if(name=="AddRef")result=hold(table);else if(name=="Release")result=release(table->root);
-            else if(name=="QueryInterface"){output(2);Guid requested{};memory.read(GuestAddress{arg(1)},requested);constexpr Guid iid{0x8f,0x75,0x3c,0xab,0x3e,0x09,0x56,0x43,0xb7,0x62,0x4d,0xb1,0x8f,0x1b,0x3a,0x01};if(requested==unknown || requested==iid){hold(table);store_pointer(arg(2),table->root);}else result=no_interface;}
+            else if(name=="QueryInterface"){output(2);Guid requested{};memory.read(GuestAddress{arg(1)},requested);constexpr Guid table_iid{0x8f,0x75,0x3c,0xab,0x3e,0x09,0x56,0x43,0xb7,0x62,0x4d,0xb1,0x8f,0x1b,0x3a,0x01};if(requested==unknown || requested==(texture?iid(Kind::TextureShader):table_iid)){hold(table);store_pointer(arg(2),table->root);}else result=no_interface;}
+            else if(texture && (name=="GetFunction" || name=="GetConstantBuffer")){output(1);auto buffer=get(table->helper_refs[name=="GetConstantBuffer"],Kind::Blob);hold(buffer);store_pointer(arg(1),buffer->root);}
             else if(name=="GetBufferPointer")result=table->mapped;
             else if(name=="GetBufferSize")result=table->pixels.size();
-            else if(name=="GetDesc"){store_pointer(arg(1),table->mapped+data.creator);memory.store(GuestAddress{arg(1)+ps},32,data.version);memory.store(GuestAddress{arg(1)+ps+4},32,data.roots.size());}
+            else if(name=="GetDesc"){store_pointer(arg(1),data.data.empty()?0:table->mapped+data.creator);memory.store(GuestAddress{arg(1)+ps},32,data.version);memory.store(GuestAddress{arg(1)+ps+4},32,data.roots.size());}
             else if(name=="GetConstant" || name=="GetConstantElement" || name=="GetConstantByName"){
                 const auto parent=lookup(arg(1));const auto& children=parent==UINT32_MAX?data.roots:name=="GetConstantElement"?data.nodes[parent].array:data.nodes[parent].members;result=0;
                 if(name=="GetConstantByName"){require(arg(2));const auto found=data.find(parent,read_ansi(memory,arg(2)));if(found!=UINT32_MAX)result=handle(found);}
@@ -110,6 +130,8 @@
             }else if(name=="GetSamplerIndex"){const auto i=lookup(arg(1));result=i!=UINT32_MAX && data.nodes[i].set==3?data.nodes[i].index:UINT32_MAX;}
             else if(name=="GetConstantDesc"){
                 const auto i=lookup(arg(1));require(i!=UINT32_MAX && arg(3));if(arg(2)){require(memory.load(GuestAddress{arg(3)},32)>=1);const auto& n=data.nodes[i];std::vector<std::uint8_t> desc(x86_?48:56);const auto pointer=table->mapped+n.name_offset;std::memcpy(desc.data(),&pointer,ps);const std::array<unsigned,10> values{n.set,n.index,n.registers,n.klass,n.type,n.rows,n.columns,n.elements,static_cast<unsigned>(n.members.size()),n.bytes};for(unsigned j=0;j<values.size();++j)put(desc,ps+j*4,values[j]);const auto defaults=n.default_offset?table->mapped+n.default_offset:0;std::memcpy(desc.data()+ps+40,&defaults,ps);memory.write(GuestAddress{arg(2)},desc);}memory.store(GuestAddress{arg(3)},32,1);
+            }else if(texture && name.starts_with("Set")){
+#include "d3dx9_texture_setter.inc"
             }else if(name=="SetDefaults"){
                 auto device=get(arg(1),Kind::Device);const unsigned stage=(data.version>>16)==0xffff?1:0;for(auto i:data.roots){const auto& n=data.nodes[i];if(!n.default_offset || n.set==3)continue;const auto kind=n.set==2?0U:n.set==1?1U:2U,stride=n.set==0?4U:16U;const unsigned limit=d9_constant_limit(stage,kind);require(n.index<=limit && n.registers<=limit-n.index);const auto length=n.registers*stride;require(n.default_offset<=data.data.size() && length<=data.data.size()-n.default_offset);set_constants(*device,stage,kind,n.index,std::span(data.data).subspan(n.default_offset,length));}
             }else if(name.starts_with("Set")){

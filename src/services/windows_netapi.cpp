@@ -2,6 +2,10 @@
 #include "x64arm/security_descriptor.hpp"
 #include "x64arm/unicode.hpp"
 #include "mpr_state.hpp"
+#include "ntds_mangled_service.hpp"
+#include "ntds_rdn_service.hpp"
+#include "ntds_spn_service.hpp"
+#include "ntds_spn_parse_service.hpp"
 #include "x64arm/windows_version.hpp"
 #include <algorithm>
 #include <optional>
@@ -25,6 +29,17 @@ constexpr LocalGroup local_groups[]{
 
 std::span<const WindowsServiceDescriptor> netapi_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
+        {"ntdsapi.dll","DsCrackSpnA",8},{"ntdsapi.dll","DsCrackSpnW",8},
+        {"ntdsapi.dll","DsCrackSpn2A",9,0,0,2},{"ntdsapi.dll","DsCrackSpn2W",9,0,0,2},
+        {"ntdsapi.dll","DsMakeSpnA",7,0,0,8},{"ntdsapi.dll","DsMakeSpnW",7,0,0,8},
+        {"ntdsapi.dll","DsGetSpnA",9,0,0,0x19},{"ntdsapi.dll","DsGetSpnW",9,0,0,0x19},
+        {"ntdsapi.dll","DsFreeSpnArrayA",2,0,0,1},{"ntdsapi.dll","DsFreeSpnArrayW",2,0,0,1},
+        {"ntdsapi.dll","DsGetRdnW",6},
+        {"ntdsapi.dll","DsQuoteRdnValueA",4,0,0,1},{"ntdsapi.dll","DsQuoteRdnValueW",4,0,0,1},
+        {"ntdsapi.dll","DsUnquoteRdnValueA",4,0,0,1},{"ntdsapi.dll","DsUnquoteRdnValueW",4,0,0,1},
+        {"ntdsapi.dll","DsCrackUnquotedMangledRdnA",4,0,0,2},{"ntdsapi.dll","DsCrackUnquotedMangledRdnW",4,0,0,2},
+        {"ntdsapi.dll","DsIsMangledRdnValueA",3,0,0,6},{"ntdsapi.dll","DsIsMangledRdnValueW",3,0,0,6},
+        {"ntdsapi.dll","DsIsMangledDnA",2,0,0,2},{"ntdsapi.dll","DsIsMangledDnW",2,0,0,2},
         {"netapi32.dll","NetApiBufferAllocate",2,0,0,1},{"netapi32.dll","NetapipBufferAllocate",2,0,0,1},{"netapi32.dll","NetApiBufferReallocate",3,0,0,2},{"netapi32.dll","NetApiBufferSize",2},
         {"netapi32.dll","NetWkstaGetInfo",3,0,0,2},{"netapi32.dll","NetServerGetInfo",3,0,0,2},{"netapi32.dll","NetWkstaUserGetInfo",3,0,0,2},
         {"netapi32.dll","NetWkstaUserEnum",7,0,0,0xa},{"netapi32.dll","NetWkstaTransportEnum",7,0,0,0xa},
@@ -42,6 +57,22 @@ std::span<const WindowsServiceDescriptor> netapi_service_descriptors(){
 }
 
 std::optional<std::uint32_t> WindowsServices::invoke_netapi(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if (service.family=="ntdsapi.dll") {
+        const WindowsCall call(state,memory,service);
+        const auto name=service.symbol;
+        if (name.starts_with("DsGetSpn") || name.starts_with("DsFreeSpnArray")) {
+            const auto allocate=[&](std::size_t bytes){return allocate_heap(memory,bytes);};
+            const auto release=[&](std::uint64_t p){(void)free_heap(memory,p,state);};
+            call.return_to(state,ntds_spn_service(call,memory,name,allocate,release));
+            return {};
+        }
+        const auto handler=name.starts_with("DsMakeSpn")?ntds_make_spn_service:
+            name.starts_with("DsCrackSpn")?ntds_crack_spn_service:
+            name=="DsGetRdnW"?ntds_get_rdn_service:
+            name.starts_with("DsQuote") || name.starts_with("DsUnquote")?ntds_rdn_service:ntds_mangled_service;
+        call.return_to(state,handler(call,memory,name));
+        return {};
+    }
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;const unsigned unit=x86_?4U:8U;const auto width=static_cast<std::uint8_t>(unit*8);
     const auto finish=[&](std::uint64_t value)->std::optional<std::uint32_t>{arg.return_to(state,value);return std::nullopt;};
     const auto u32=[&](unsigned index){return static_cast<std::uint32_t>(arg(index));};

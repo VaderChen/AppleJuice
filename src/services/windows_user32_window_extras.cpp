@@ -22,6 +22,7 @@ std::span<const WindowsServiceDescriptor> user32_window_extra_service_descriptor
     static constexpr WindowsServiceDescriptor table[]{
         {"user32.dll","InternalGetWindowIcon",2,0,0,0x2},
         {"user32.dll","DrawCaption",4,0,0,0x8},{"user32.dll","DrawCaptionTempA",7,0,0,0x40},{"user32.dll","DrawCaptionTempW",7,0,0,0x40},
+        {"win32u.dll","NtUserDrawCaptionTemp",7,0,0,0x40},
         {"user32.dll","GetAutoRotationState",1},{"user32.dll","GetDisplayAutoRotationPreferences",1},{"user32.dll","SetDisplayAutoRotationPreferences",1,0,0,0x1},
         {"user32.dll","IsHungAppWindow",1},
         {"user32.dll","RegisterShellHookWindow",1},{"user32.dll","DeregisterShellHookWindow",1}};
@@ -139,12 +140,25 @@ std::optional<std::uint32_t> WindowsServices::invoke_user32_window_extras(GuestS
             gui_.orientation_preference=value;co_return finish(1);
         }
         // DrawCaption(hwnd, hdc, lprect, flags)／DrawCaptionTemp(hwnd, hdc, lprect, hFont, hIcon, str, flags)。
-        const bool temp=name.starts_with("DrawCaptionTemp"),ansi=name.ends_with('A');
+        const bool counted=name=="NtUserDrawCaptionTemp";
+        const bool temp=counted || name.starts_with("DrawCaptionTemp"),ansi=name.ends_with('A');
         const auto hwnd=call(0),dc=call(1),source=call(2);
-        const auto font_handle=temp?call(3):0,icon_handle=temp?call(4):0,text=temp?call(5):0;
+        const auto font_handle=temp?call(3):0,icon_handle=temp?call(4):0;
+        auto text=temp?call(5):0;
+        std::uint32_t text_length=UINT32_MAX;
         const auto flags=static_cast<std::uint32_t>(call(temp?6:3));
         if(!source || !gui_.contexts.contains(dc))co_return finish(0);
         if(hwnd && !gui_.windows.contains(hwnd)){last_error_=1400;co_return finish(0);}
+        // 原生入口的第六個參數是 UNICODE_STRING，緩衝區不必以 NUL 結尾。
+        if(counted && text && (flags&8U)){
+            try{
+                const auto length=m.load(GuestAddress{text},16),maximum=m.load(GuestAddress{text+2},16);
+                const auto buffer=m.load(GuestAddress{text+(x86_?4U:8U)},x86_?32:64);
+                if((length&1U) || length>maximum || (length && !buffer)){last_error_=87;co_return finish(0);}
+                if(length)m.check(GuestAddress{buffer},static_cast<std::size_t>(length),Access::Read);
+                text=buffer;text_length=static_cast<std::uint32_t>(length/2);
+            }catch(const MemoryFault&){last_error_=998;co_return finish(0);}
+        }
         std::array<std::int32_t,4> r{};for(unsigned i=0;i<4;++i)r[i]=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(m.load(GuestAddress{source+i*4},32)));
         const auto rect=scratch(16);const auto store_rect=[&](const std::array<std::int32_t,4>& value){for(unsigned i=0;i<4;++i)m.store(GuestAddress{rect+i*4},32,static_cast<std::uint32_t>(value[i]));};
         store_rect(r);
@@ -179,7 +193,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_user32_window_extras(GuestS
             const auto color=api("gdi32.dll","SetTextColor",{dc,gui_system_color(button?18U:active?9U:19U)});const auto mode=api("gdi32.dll","SetBkMode",{dc,1});
             store_rect({x,r[1],r[2]-2,r[3]});
             constexpr std::uint32_t format=0x20U|0x4U|0x8000U|0x800U; // DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX
-            if(text)(void)api("user32.dll",ansi?"DrawTextA":"DrawTextW",{dc,text,UINT32_MAX,rect,format});
+            if(text)(void)api("user32.dll",ansi?"DrawTextA":"DrawTextW",{dc,text,text_length,rect,format});
             else if(hwnd){
                 const auto buffer=scratch(512*2);
                 if(co_await guest("user32.dll","GetWindowTextW",{hwnd,buffer,512}))(void)api("user32.dll","DrawTextW",{dc,buffer,UINT32_MAX,rect,format});

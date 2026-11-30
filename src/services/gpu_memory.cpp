@@ -2,6 +2,7 @@
 #include "x64arm/gpu_memory.hpp"
 #include "x64arm/platform.hpp"
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <sstream>

@@ -184,6 +184,24 @@ bool peek_idle_enabled() noexcept {
 }
 }
 void peek_idle_invalidate() noexcept {peek_idle_cache().until.store(0,std::memory_order_release);}
+// 診斷（X64ARM_TRACE_API_RING=1，預設關閉）：每條客體執行緒（以堆疊位址高位辨識）保留最近 24 次服務呼叫的進入點與前兩個引數，
+// SIGUSR2 傾印時列出，用來看卡住前各執行緒最後做了什麼。
+bool api_ring_enabled() noexcept {static const bool value=std::getenv("X64ARM_TRACE_API_RING")!=nullptr;return value;}
+namespace {
+struct ApiRing {std::array<std::array<std::uint64_t,4>,24> items{};std::uint32_t next{};};
+std::mutex& api_ring_mutex(){static std::mutex value;return value;}
+std::unordered_map<std::uint64_t,ApiRing>& api_rings(){static std::unordered_map<std::uint64_t,ApiRing> value;return value;}
+}
+void api_ring_record(std::uint64_t rsp,std::uint64_t rip,std::uint64_t first,std::uint64_t second) noexcept {
+    try{const std::lock_guard lock(api_ring_mutex());auto& ring=api_rings()[rsp>>20];
+        ring.items[ring.next%ring.items.size()]={rip,first,second,static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count())};++ring.next;}catch(...){}
+}
+std::vector<std::array<std::uint64_t,4>> api_ring_snapshot(std::uint64_t rsp){
+    std::vector<std::array<std::uint64_t,4>> result;const std::lock_guard lock(api_ring_mutex());const auto found=api_rings().find(rsp>>20);if(found==api_rings().end())return result;
+    const auto& ring=found->second;const auto count=std::min<std::uint32_t>(ring.next,static_cast<std::uint32_t>(ring.items.size()));
+    for(std::uint32_t i=0;i<count;++i)result.push_back(ring.items[(ring.next-count+i)%ring.items.size()]);
+    return result;
+}
 void peek_idle_record(const GuestState& state,std::uint64_t generation,const std::uint8_t* stack,std::uint32_t flags,std::uint64_t until) noexcept {
     if(!peek_idle_enabled() || !stack || (state.reg(Gpr::Rsp)&0xfffU)+0x30U>0x1000U)return; // 返回位址與旗標要在同一客體頁
     auto& cache=peek_idle_cache();
@@ -473,6 +491,14 @@ bool memory_probe_worker_service(std::string_view symbol) noexcept {
     return enabled && (symbol=="IsBadReadPtr" || symbol=="IsBadWritePtr" || symbol=="IsBadHugeReadPtr" || symbol=="IsBadHugeWritePtr" ||
         symbol=="IsBadCodePtr");
 }
+// ETW 啟用查詢（EventEnabled／EventProviderEnabled）：provider 未註冊、classic 或沒有啟用中的 session 時回 FALSE，只讀
+// provider 表與 session 彙總（協調者只在全停或獨占映射鎖下修改），worker 在共用映射鎖下即可完成；有啟用 session 時
+// 交回協調者讀事件描述元並比對層級／關鍵字。FINAL FANTASY VII REBIRTH 場景每幀約 6 次，原本每次全停。
+// X64ARM_PARALLEL_ETW_ENABLED=0 交回協調者（x64）。
+bool etw_enabled_worker_service(std::string_view symbol) noexcept {
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_PARALLEL_ETW_ENABLED");return !value || std::string_view(value)!="0";}();
+    return enabled && (symbol=="EventEnabled" || symbol=="EventProviderEnabled");
+}
 bool process_query_worker_service(std::string_view symbol) noexcept {
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_PARALLEL_PROCESS_QUERIES");return !value || std::string_view(value)!="0";}();
     return enabled && (symbol=="GetCurrentProcessId" || symbol=="GetProcessHeap" || symbol=="GetModuleHandleW" || symbol=="GetModuleHandleA" ||
@@ -543,7 +569,8 @@ namespace x64arm {
 // 驗證整段範圍後直接處理；跨映射、COW、可執行頁或覆蓋返回槽時交回協調者。X64ARM_PARALLEL_CRT_MEMORY=0 關閉（x64）。
 bool crt_memory_worker_service(std::string_view symbol) noexcept {
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_PARALLEL_CRT_MEMORY");return !value || std::string_view(value)!="0";}();
-    return enabled && (symbol=="memcpy" || symbol=="memmove" || symbol=="memset");
+    return enabled && (symbol=="memcpy" || symbol=="memmove" || symbol=="memset" ||
+                       symbol=="memcpy_s" || symbol=="memmove_s" || symbol=="wmemcpy_s" || symbol=="wmemmove_s");
 }
 // CRT strcpy／strncpy：與 memcpy 相同的範圍規則，由來源讀到 NUL、補零後先取得目的每一頁的原生視窗再一次寫入，COW、跨映射、可執行頁、覆蓋返回槽
 // 或超過 provider 上限（1 MiB）時，在寫入前交回協調者（本地路徑見 plain_local_service）。33 號遠征隊 200 秒 strncpy 約 2.4 萬次。
@@ -769,7 +796,7 @@ bool WindowsServices::parallel_service_static(GuestAddress address) const noexce
     if(thrd_tail_service(symbol) || parallel_event_service(symbol) || parallel_wait_service(symbol) || parallel_null_wait_service(symbol) || parallel_semaphore_service(symbol) ||
        parallel_wait_multiple_service(symbol))return true;
     if(thread_priority_worker_service(symbol) || crt_string_copy_worker_service(symbol) || process_query_worker_service(symbol) ||
-       memory_probe_worker_service(symbol))return true;
+       memory_probe_worker_service(symbol) || etw_enabled_worker_service(symbol))return true;
     return symbol=="TlsGetValue" || symbol=="TlsGetValue2" || symbol=="TlsSetValue" ||
         symbol=="FlsGetValue" || symbol=="FlsGetValue2" || symbol=="FlsSetValue" ||
         symbol=="InitOnceBeginInitialize" || symbol=="InitOnceExecuteOnce" ||
@@ -813,6 +840,7 @@ ResidentServiceProgress WindowsServices::resident_parallel_service(GuestState& s
 bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory& memory,ResidentServiceProgress& progress,
                                                   std::span<GuestState* const> active) {
     if(!parallel_service(state.rip))return false;
+    if(detail::api_ring_enabled())detail::api_ring_record(state.reg(Gpr::Rsp),state.rip.value|(1ULL<<63),state.reg(Gpr::Rcx),state.reg(Gpr::Rdx));
     // PeekMessage 空閒快取：命中時不取映射鎖（見 peek_idle_fast）。
     if(!x86_ && detail::peek_idle_fast(state,memory.native_borrow_generation())){state.rep_compare={};return true;}
     // XAudio Render 回呼：混音不碰客體記憶體，在取映射鎖之前於本地完成，其餘（事件、回呼）仍由協調者處理。
@@ -1036,8 +1064,13 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
             if(!out || memory.is_copy_on_write(GuestAddress{out}) || memory.is_copy_on_write(GuestAddress{last}))return false;
         }
         if(submit && !d3d12_submitter_)return false;
-        const bool unlocked=record_unlocked && (symbol.starts_with("List.") || symbol=="Resource.GetGPUVirtualAddress" || symbol=="Device.GetDescriptorHandleIncrementSize" ||
-            symbol=="Allocator.Reset" || descriptor_write || reference || submit || map || named || heap_start || allocation_info || fence_value || description || residency);
+        // 診斷（X64ARM_TRACE_D3D12_UNLOCKED_MASK=<位元>，預設全開）：逐類關閉免鎖，用來二分與提交執行緒重播的競爭。
+        // 1 命令清單錄製、2 描述元寫入、4 參照計數、8 ExecuteCommandLists、16 Map／Unmap、32 其他只讀方法。
+        static const unsigned unlocked_mask=[] {const auto* value=std::getenv("X64ARM_TRACE_D3D12_UNLOCKED_MASK");return value?static_cast<unsigned>(std::strtoul(value,nullptr,0)):63U;}();
+        const bool unlocked=record_unlocked && (((unlocked_mask&1U) && symbol.starts_with("List.")) || ((unlocked_mask&2U) && descriptor_write) || ((unlocked_mask&4U) && reference) ||
+            ((unlocked_mask&8U) && submit) || ((unlocked_mask&16U) && map) ||
+            ((unlocked_mask&32U) && (symbol=="Resource.GetGPUVirtualAddress" || symbol=="Device.GetDescriptorHandleIncrementSize" ||
+            symbol=="Allocator.Reset" || named || heap_start || allocation_info || fence_value || description || residency)));
         std::unique_lock<GraphicsMutex> graphics_lock(graphics_mutex(),std::defer_lock);if(!unlocked)lock_graphics(graphics_lock);
         if(symbol.ends_with(".AddRef") || symbol.ends_with(".Release") || symbol=="Resource.Map" || symbol=="Resource.Unmap"){
             bool done=false;
@@ -1866,7 +1899,15 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
         };
         if(!(x86_?operate(static_cast<std::uint32_t*>(word)):operate(static_cast<std::uint64_t*>(word))))return false;
     }else if(!x86_ && crt_memory_worker_service(symbol)){
-        const auto destination=first,count=arguments[2];
+        // memcpy_s／memmove_s（含寬字元版）：容量與筆數以元素計（RDX 容量、R8 來源、R9 筆數），worker 只完成成功路徑；
+        // NULL 指標、容量不足等要清除目的並走無效參數處理的錯誤路徑，在寫入前交回協調者（secure_memory_copy）。
+        //（FINAL FANTASY VII REBIRTH 場景每幀約 20 次 memcpy_s，原本每次全停。）
+        const bool secure=symbol.ends_with("_s");
+        const std::uint64_t element=secure && symbol.starts_with('w')?2:1;
+        const auto destination=first,source=secure?arguments[2]:second;
+        std::uint64_t count=secure?state.reg(Gpr::R9):arguments[2];
+        if(secure && count && (!destination || !source || second<count || count>UINT64_MAX/element))return false;
+        count*=element;
         if(count){
             // 原生視窗以客體頁為單位：先逐頁取得目的（可寫）與來源（可讀）的全部片段，任何一頁不符就在寫入前
             // 交回協調者；寫入不得覆蓋返回位址槽。過大的範圍（>64 MiB）也交回，避免片段表過長。
@@ -1876,9 +1917,9 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
             if(symbol=="memset"){
                 for(const auto& [data,size]:target_segments)std::memset(data,static_cast<int>(static_cast<std::uint8_t>(second)),size);
             }else{
-                if(second>UINT64_MAX-count || !collect_native_segments(memory,second,count,1,source_segments))return false;
+                if(source>UINT64_MAX-count || !collect_native_segments(memory,source,count,1,source_segments))return false;
                 // 目的在來源之後且重疊時由尾端往前分段複製，維持 memmove 語義；片段內交給 std::memmove。
-                const bool backward=destination>second && destination<second+count;
+                const bool backward=destination>source && destination<source+count;
                 std::size_t ti=0,si=0,to=0,so=0;
                 if(backward){ti=target_segments.size();si=source_segments.size();}
                 for(auto remaining=count;remaining;){
@@ -1898,7 +1939,7 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
                 }
             }
         }
-        result=destination;
+        result=secure?0:destination;
     }else if(!x86_ && crt_string_copy_worker_service(symbol)){
         // 與 provider 相同先把來源讀進暫存（strncpy 在 NUL 之後補零、不一定有終止字元；strcpy 含 NUL），之後才寫目的，
         // 重疊範圍的結果也相同。全部驗證通過前沒有副作用，可由協調者完整重做。
@@ -2087,6 +2128,11 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
         auto* object=static_cast<std::uint8_t*>(pointer(first,16,3));if(!first || !object)return false;
         if(symbol=="?__ExceptionPtrDestroy@@YAXPEAX@Z" && load(object+8,8))return false; // 釋放控制區引用交回協調者。
         put(object,0,8);put(object+8,0,8);
+    }
+    else if(!x86_ && etw_enabled_worker_service(symbol)){
+        const auto registration=runtime_.event_providers.find(first);
+        if(registration!=runtime_.event_providers.end() && !registration->second.classic && runtime_.traces.aggregate(first).enabled)return false;
+        result=0;
     }
     else if(memory_probe_worker_service(symbol)){
         // 與協調者相同：長度為 0 視為有效、範圍越過位址上限視為無效，其餘逐區段核對權限（IsBadCodePtr 只看 1 位元組的讀取權限）。

@@ -4,6 +4,9 @@
 #include "x64arm/unicode.hpp"
 #include "crypto_text.hpp"
 #include "crypto_digest.hpp"
+#include "x64arm/registry_store.hpp"
+#include "clr_signature_verification.hpp"
+#include "legacy_crypto_catalog.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +29,7 @@ constexpr std::uint64_t rng_algorithm_handle=0x81U;
 constexpr unsigned object_length=256;
 }
 #include "windows_system_function.inc"
+#include "windows_clr_hash.inc"
 std::span<const WindowsServiceDescriptor> crypto_service_descriptors() {
     static constexpr WindowsServiceDescriptor table[]{
         {"crypt32.dll","CryptHashCertificate",7},{"crypt32.dll","CryptHashCertificate2",7},
@@ -103,7 +107,22 @@ std::span<const WindowsServiceDescriptor> crypto_service_descriptors() {
         {"crypt32.dll","CryptSIPAddProvider",1},{"crypt32.dll","CryptSIPRemoveProvider",1},{"crypt32.dll","CryptSIPGetSignedDataMsg",5},
         {"crypt32.dll","CryptSIPPutSignedDataMsg",5},{"crypt32.dll","CryptSIPRemoveSignedDataMsg",2},{"crypt32.dll","CryptSIPCreateIndirectData",3},
         {"crypt32.dll","CryptSIPVerifyIndirectData",2},{"wintrust.dll","CryptSIPGetSignedDataMsg",5},{"wintrust.dll","CryptSIPPutSignedDataMsg",5},
-        {"wintrust.dll","CryptSIPRemoveSignedDataMsg",2},{"wintrust.dll","CryptSIPCreateIndirectData",3},{"wintrust.dll","CryptSIPVerifyIndirectData",2}
+        {"wintrust.dll","CryptSIPRemoveSignedDataMsg",2},{"wintrust.dll","CryptSIPCreateIndirectData",3},{"wintrust.dll","CryptSIPVerifyIndirectData",2},
+#define CLR_HASH(name, args) {"mscoree.dll",name,args},{"mscorwks.dll",name,args}
+        CLR_HASH("GetHashFromAssemblyFile",5), CLR_HASH("GetHashFromAssemblyFileW",5),
+        CLR_HASH("GetHashFromFile",5), CLR_HASH("GetHashFromFileW",5),
+        CLR_HASH("GetHashFromHandle",5), CLR_HASH("GetHashFromBlob",6),
+        CLR_HASH("StrongNameHashSize",2), CLR_HASH("StrongNameErrorInfo",0),
+        CLR_HASH("StrongNameTokenFromPublicKey",4), CLR_HASH("StrongNameTokenFromAssembly",3),
+        CLR_HASH("StrongNameTokenFromAssemblyEx",5), CLR_HASH("StrongNameFreeBuffer",1),
+        CLR_HASH("StrongNameSignatureSize",3), CLR_HASH("StrongNameGetBlob",3),
+        CLR_HASH("StrongNameGetBlobFromImage",4), CLR_HASH("StrongNameCompareAssemblies",3),
+        CLR_HASH("StrongNameKeyGen",4), CLR_HASH("StrongNameKeyGenEx",5), CLR_HASH("StrongNameKeyInstall",3),
+        CLR_HASH("StrongNameKeyDelete",1), CLR_HASH("StrongNameGetPublicKey",5),
+        CLR_HASH("StrongNameSignatureGeneration",6), CLR_HASH("StrongNameSignatureGenerationEx",7),
+        CLR_HASH("StrongNameSignatureVerification",3), CLR_HASH("StrongNameSignatureVerificationEx",3),
+        CLR_HASH("StrongNameSignatureVerificationFromImage",4)
+#undef CLR_HASH
     };return table;
 }
 bool WindowsServices::fill_random(GuestMemory& memory,std::uint64_t address,std::uint64_t size) {
@@ -133,6 +152,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_crypto(GuestState& state,Gu
         if (count>output_limit) throw HostCallFault("單次密碼服務資料超過 16 MiB 上限");
         std::vector<std::uint8_t> bytes(count);memory.read(GuestAddress{pointer},bytes);return bytes;
     };
+    if(service.family=="mscoree.dll" || service.family=="mscorwks.dll"){
+        if (symbol.starts_with("StrongNameSignatureGeneration"))
+            status = clr_sign_call(state, memory, arg, symbol);
+        else if (symbol.starts_with("StrongNameKey") || symbol == "StrongNameGetPublicKey")
+            status = clr_key_pair_call(state, memory, arg, symbol);
+        else
+            status = clr_hash_call(state, memory, arg, symbol);
+        arg.return_to(state, status);
+        return std::nullopt;
+    }
     if(symbol.starts_with("CryptSIP"))return invoke_sip(state,memory,service);
     if(symbol.starts_with("SystemFunction0") && symbol!="SystemFunction036"){
         if(symbol=="SystemFunction035"){

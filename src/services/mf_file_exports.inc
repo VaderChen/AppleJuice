@@ -24,7 +24,7 @@ if(name=="MFCreateFile" || name=="MFBeginCreateFile" || name=="MFEndCreateFile" 
         std::uint64_t stream=0;std::uint32_t status=0;
         try{stream=open_stream(d(0),d(1),d(2),read_utf16(memory,GuestAddress{arg(3)}),0);}catch(const Failure& failure){if(failure.code==invalid || failure.code==pointer_error)throw;status=failure.code;}
         const auto p=make(mf::Async);auto completion=object(p,mf::Async);hold(arg(4));hold(arg(5));completion->callback=arg(4);completion->state=arg(5);
-        completion->result_object=stream;completion->status=status;bridge.work_items.push_back({p,foreign_method(arg(4),4),arg(4),1});
+        completion->result_object=stream;completion->status=status;bridge.enqueue({p,foreign_method(arg(4),4),arg(4),1},runtime_.clock_ticks);
         if(arg(6)){hold(p);put(arg(6),p,bits);}
     }else if(name=="MFEndCreateFile"){
         out(arg(1));auto completion=object(arg(0),mf::Async);require(!completion->status,completion->status);require(completion->result_object!=0,0x8000ffffU);

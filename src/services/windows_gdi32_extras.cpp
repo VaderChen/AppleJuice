@@ -11,9 +11,27 @@
 // 複合線段交給 GDI 路徑處理，其他繪圖操作沿用 ExtTextOut、座標轉換、字元寬度與 CreateBitmap。
 // 只有 LineDDA 需要逐點回呼客體。
 namespace x64arm {
+namespace {
+// 每筆由四個 DWORD 暫存。Win32 的 LOGBRUSH 只使用前三個 DWORD。
+constexpr std::array<std::uint32_t,16> enum_colors{
+    0x000000,0x000080,0x008000,0x008080,0x800000,0x800080,0x808000,0xc0c0c0,
+    0x808080,0x0000ff,0x00ff00,0x00ffff,0xff0000,0xff00ff,0xffff00,0xffffff};
+std::size_t object_count(std::uint32_t type){
+    if(type==1)return enum_colors.size();
+    if(type==2)return enum_colors.size()+6;
+    return 0;
+}
+void write_enum_object(GuestMemory& memory,std::uint64_t address,std::uint32_t type,unsigned index,std::size_t stride){
+    std::array<std::uint32_t,4> fields{};
+    if(type==1)fields={0,1,0,enum_colors[index]};
+    else if(index<enum_colors.size())fields={0,enum_colors[index],0,0};
+    else fields={2,0,index-static_cast<unsigned>(enum_colors.size()),0};
+    for(std::size_t i=0;i<stride/4;++i)memory.store(GuestAddress{address+i*4},32,fields[i]);
+}
+}
 std::span<const WindowsServiceDescriptor> gdi32_extra_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
-        {"win32u.dll","NtGdiFlush",0},{"win32u.dll","NtGdiPolyTextOutW",4,0,0,0xc},
+        {"win32u.dll","NtGdiEnumObjects",4,0,0,0x6},{"win32u.dll","NtGdiFlush",0},{"win32u.dll","NtGdiPolyTextOutW",4,0,0,0xc},
         {"gdi32.dll","PolyTextOutA",3,0,0,0x4},{"gdi32.dll","PolyTextOutW",3,0,0,0x4},{"gdi32.dll","PolyDraw",4,0,0,0x8},
         {"gdi32.dll","LineDDA",6,0,0,0xf},{"gdi32.dll","GetTransform",3,0,0,0x2},
         {"gdi32.dll","GetCharWidthFloatA",4,0,0,0x6},{"gdi32.dll","GetCharWidthFloatW",4,0,0,0x6},
@@ -32,21 +50,19 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi32_extra(GuestState& sta
         // 回呼傳回 0 即停止，函式回傳最後一次回呼的值。
         return nested_continuation(state,memory,"EnumObjects",[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
             const WindowsCall call(s,m,service);const auto type=static_cast<std::uint32_t>(call(1));
-            if(!gui_.contexts.contains(call(0)) || (type!=1 && type!=2)){last_error_=87;call.return_to(s,0);co_return std::optional<std::uint32_t>{};}
-            static constexpr std::array<std::uint32_t,16> colors{0x000000,0x000080,0x008000,0x008080,0x800000,0x800080,0x808000,0xc0c0c0,
-                                                                0x808080,0x0000ff,0x00ff00,0x00ffff,0xff0000,0xff00ff,0xffff00,0xffffff};
-            const unsigned unit=x86_?4U:8U;const auto record=allocate_heap(m,16);if(!record){last_error_=8;call.return_to(s,0);co_return std::optional<std::uint32_t>{};}
-            std::uint64_t last=0;std::vector<std::array<std::uint64_t,3>> objects;
-            if(type==1)for(const auto color:colors)objects.push_back({0,1,color});
-            else {for(const auto color:colors)objects.push_back({0,color,0});for(unsigned hatch=0;hatch<6;++hatch)objects.push_back({2,0,hatch});}
-            for(const auto& object:objects){
-                m.write(GuestAddress{record},std::vector<std::uint8_t>(16));
-                if(type==1){m.store(GuestAddress{record},32,object[0]);m.store(GuestAddress{record+4},32,object[1]);m.store(GuestAddress{record+12},32,object[2]);}
-                else {m.store(GuestAddress{record},32,object[0]);m.store(GuestAddress{record+4},32,object[1]);m.store(GuestAddress{record+8},static_cast<std::uint8_t>(unit*8),object[2]);}
+            const auto count=object_count(type);
+            if(!gui_.contexts.contains(call(0)) || !count){last_error_=87;call.return_to(s,0);co_return std::optional<std::uint32_t>{};}
+            const unsigned stride=type==2 && x86_?12:16;
+            GuestScratch scratch(*this,m,s);
+            const auto record=scratch.allocate(stride);
+            if(!record){last_error_=8;call.return_to(s,0);co_return std::optional<std::uint32_t>{};}
+            std::uint64_t last=0;
+            for(unsigned i=0;i<count;++i){
+                write_enum_object(m,record,type,i,stride);
                 last=static_cast<std::uint32_t>(co_await service_callback::call(call(2),{record,call(3)}));
                 if(!last)break;
             }
-            (void)free_heap(m,record,s);call.return_to(s,last);co_return std::optional<std::uint32_t>{};
+            call.return_to(s,last);co_return std::optional<std::uint32_t>{};
         });
     }
     if(name.starts_with("GetCharWidthFloat"))return invoke_fonts(state,memory,service);
@@ -75,6 +91,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi32_extra(GuestState& sta
     const auto u32=[&](unsigned index){return static_cast<std::uint32_t>(arg(index));};
     GuestScratch temporary(*this,memory,state);
     try{
+        if(name=="NtGdiEnumObjects"){
+            const auto type=u32(1);
+            const auto count=object_count(type);
+            if(!count || !gui_.contexts.contains(arg(0)))return fail(87);
+            if(!arg(3))return done(count);
+            const unsigned stride=type==2 && x86_?12:16;
+            if(u32(2)<count*stride)return fail(122);
+            memory.check(GuestAddress{arg(3)},count*stride,Access::Write);
+            for(unsigned i=0;i<count;++i)write_enum_object(memory,arg(3)+i*stride,type,i,stride);
+            return done(count);
+        }
         if(name.find("ColorSpace")!=name.npos){
             // LOGCOLORSPACE｛簽章 'PSOC', 版本 0x400, 大小, 類型, 意圖, CIEXYZTRIPLE, 三個 gamma, 檔名[260]｝；A 版檔名為 ACP 位元組。
             // 物件保存 W 版面；DC 預設選入程序共用的 sRGB 色彩空間（LCS_sRGB、LCS_GM_IMAGES）。

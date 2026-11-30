@@ -8,7 +8,7 @@ bool WindowsServices::gui_message_matches(const GuiMessage& message,std::uint64_
     const auto target=gui_.windows.find(message.window);
     const auto owner=message.window?(target==gui_.windows.end()?0:target->second.thread):(message.thread?message.thread:1);
     if(owner!=thread)return false;
-    if(message.message==18)return true;
+    if(message.queue_priority==gui_quit_priority)return true;
     if(window==UINT64_MAX && message.window)return false;
     if(window && window!=UINT64_MAX){
         auto child=message.window;bool belongs=false;
@@ -229,6 +229,15 @@ bool WindowsServices::dispatch_gui_send(GuestState& state,GuestMemory& memory,st
         if(target==gui_.windows.end() || target->second.thread!=threads_.current){cancel_gui_send(token,1400);continue;}
         const auto message=request.message;
         request.active=true;request.resume_modal=modal;request.resume_wait=wait_message;
+        if(message.message==gui_destroy_child_message){
+            const auto parent=gui_.windows.find(message.wparam);
+            if(request.remote_server || parent==gui_.windows.end() || !parent->second.destroying ||
+               parent->second.thread!=request.sender || target->second.parent!=message.wparam){
+                finish_gui_send(memory,token,0);continue;
+            }
+            start_callbacks(state,memory,{{resolve("user32.dll","DestroyWindow").value,{message.window}}},Continuation::GuiSentMessage,token);
+            return true;
+        }
         if(message.message==gui_move_minimized_window){
             if(!(target->second.style&0x20000000U)){finish_gui_send(memory,token,0);continue;}
             start_callbacks(state,memory,{{resolve("user32.dll","SetWindowPos").value,

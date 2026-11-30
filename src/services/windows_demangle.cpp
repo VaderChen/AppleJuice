@@ -1,4 +1,5 @@
 #include "ansi_codepage.hpp"
+#include "crt_legacy_type_info.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include "microsoft_demangle.hpp"
@@ -26,7 +27,12 @@ std::uint64_t offset(std::uint64_t base, unsigned bytes) {
     return base + bytes;
 }
 }
-struct DemangleState {std::map<std::uint64_t,DemangleOperation> operations;std::uint64_t next{1};};
+struct DemangleState {
+    struct LegacyName { GuestAddress cache; std::uint64_t node; };
+    std::map<std::uint64_t,LegacyName> legacy_names;
+    std::map<std::uint64_t,DemangleOperation> operations;
+    std::uint64_t next{1};
+};
 void WindowsServices::discard_demangle(std::uint64_t token) {
     if (demangle_) demangle_->operations.erase(token);
 }
@@ -78,29 +84,80 @@ std::optional<std::uint32_t> WindowsServices::invoke_demangle(GuestState& state,
             else if(!allocations_.contains(block))throw HostCallFault("CRT 舊型別名稱不是有效配置");
         }
         memory.store(GuestAddress{offset(root,unit)},bits,0);
-        for(const auto block:blocks)if(!free_heap(memory,block,state))throw HostCallFault("CRT 舊型別名稱釋放失敗");
+        for(const auto block:blocks) {
+            if(demangle_)if(auto owner=demangle_->legacy_names.extract(block);!owner.empty()){
+                // 根節點可能比定義型別的模組晚卸載。僅清除仍然指向本次配置的可寫快取。
+                const auto cell=owner.mapped().cache;
+                const auto mapping=memory.query(cell);
+                if(mapping && (mapping->permissions&read_write)==read_write &&
+                   mapping->size-(cell.value-mapping->base.value)>=unit && memory.load(cell,bits)==block)
+                    memory.store(cell,bits,0);
+            }
+            if(!free_heap(memory,block,state))throw HostCallFault("CRT 舊型別名稱釋放失敗");
+        }
         return done(0);
     }
-    if(name.starts_with("?name@type_info@@") || name.starts_with("?_name_internal_method@type_info@@")) {
-        // VC6～VC12 type_info：{vptr, 反修飾名稱快取, 修飾名稱}。name() 第一次呼叫時反修飾並快取；name(__type_info_node*) 另把配置
-        // 掛在模組的 {名稱配置, 下一節點} 清單（根節點之後），由 __clean_type_info_names_internal 釋放。
-        // crt 家族描述元預設由呼叫端清理；thiscall 成員改以被呼叫端清理的成員規格取參數與返回。
-        const unsigned explicit_arguments=name.ends_with("XZ")?0U:1U;const WindowsCall member(state,memory,explicit_arguments+(x86_?0U:1U));
-        const auto finish=[&](std::uint64_t result)->std::optional<std::uint32_t>{member.return_to(state,result);return std::nullopt;};
-        const auto self=x86_?state.reg(Gpr::Rcx)&UINT32_MAX:member(0);const auto node=explicit_arguments?member(x86_?0U:1U):0;
-        memory.check(GuestAddress{self},2*unit,Access::Write);
-        if(const auto cached=memory.load(GuestAddress{offset(self,unit)},bits))return finish(cached);
+    if(const auto* entry=crt_legacy_type_info::find(name)) {
+        using crt_legacy_type_info::Method;
+        const bool ecx_this=x86_ && !entry->is_static;
+        const bool has_root=entry->method==Method::Name;
+        const WindowsCall abi(state,memory,unsigned(!ecx_this)+unsigned(has_root),!entry->is_static);
+        const auto finish=[&](std::uint64_t result)->std::optional<std::uint32_t>{abi.return_to(state,result);return std::nullopt;};
+        const auto self=ecx_this?state.reg(Gpr::Rcx)&UINT32_MAX:abi(0);
+        const GuestAddress cell{offset(self,unit)};
+        const auto cached=memory.load(cell,bits);
+        if(entry->method==Method::Destroy){
+            if(cached){
+                memory.check(cell,unit,Access::Write);
+                if(demangle_){
+                    const auto owner=demangle_->legacy_names.find(cached);
+                    if(owner!=demangle_->legacy_names.end()){
+                        // 清單仍擁有節點，解構子只收回名稱。稍後清理會釋放空的節點。
+                        memory.store(GuestAddress{owner->second.node},bits,0);
+                        demangle_->legacy_names.erase(owner);
+                    }
+                }
+                if(!free_heap(memory,cached,state))throw HostCallFault("type_info 名稱不是有效 CRT 配置");
+                memory.store(cell,bits,0);
+            }
+            return finish(entry->is_static?0:self);
+        }
+        if(cached)return finish(cached);
+        memory.check(cell,unit,Access::Write);
+        const auto root=has_root?abi(unsigned(!ecx_this)):0;
+        const GuestAddress head{root?offset(root,unit):0};
+        if(root)memory.check(head,unit,Access::Write);
+        const auto previous=root?memory.load(head,bits):0;
         const auto raw=read_ansi(memory,offset(self,2*unit),microsoft_name_limit);
         const auto parsed=demangle_microsoft_name(raw.empty()?std::string_view{}:std::string_view(raw).substr(1),0x2800,true);
         if(!parsed)return finish(0);
         auto value=*parsed;while(!value.empty() && value.back()==' ')value.pop_back();
         const auto bytes=terminated(value);const auto allocation=allocate_heap(memory,bytes.size());if(!allocation)return finish(0);
+        std::uint64_t node=0;
+        bool linked=false;
         try{
             memory.write(GuestAddress{allocation},bytes);
-            if(node){memory.check(GuestAddress{node},2*unit,Access::Write);const auto entry=allocate_heap(memory,2*unit);if(!entry)throw std::bad_alloc{};
-                memory.store(GuestAddress{entry},bits,allocation);memory.store(GuestAddress{offset(entry,unit)},bits,memory.load(GuestAddress{offset(node,unit)},bits));memory.store(GuestAddress{offset(node,unit)},bits,entry);}
-        }catch(...){(void)free_heap(memory,allocation,state);throw;}
-        memory.store(GuestAddress{offset(self,unit)},bits,allocation);return finish(allocation);
+            if(root){
+                node=allocate_heap(memory,2*unit);
+                if(!node){(void)free_heap(memory,allocation,state);return finish(0);}
+                memory.store(GuestAddress{node},bits,allocation);
+                memory.store(GuestAddress{offset(node,unit)},bits,previous);
+                if(!demangle_)demangle_=std::make_shared<DemangleState>();
+                demangle_->legacy_names.emplace(allocation,DemangleState::LegacyName{cell,node});
+                memory.store(head,bits,node);
+                linked=true;
+            }
+            memory.store(cell,bits,allocation);
+        }catch(...){
+            if(linked)memory.store(head,bits,previous);
+            if(node){
+                if(demangle_)demangle_->legacy_names.erase(allocation);
+                (void)free_heap(memory,node,state);
+            }
+            (void)free_heap(memory,allocation,state);
+            throw;
+        }
+        return finish(allocation);
     }
     if(name.starts_with("__std_type_info_")) {
         if(name=="__std_type_info_destroy_list") {

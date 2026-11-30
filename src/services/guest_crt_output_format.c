@@ -30,8 +30,10 @@ ENTRY __attribute__((section(".data"))) unsigned output_flags[provider_count];
 
 typedef int (__cdecl *NewHandler)(Size);
 /* 指標與模式屬於程序中的各版 CRT。客體快路徑與宿主配置失敗回退都使用這些格位。 */
-ENTRY __attribute__((section(".data"))) NewHandler new_handlers[provider_count+1];
-ENTRY __attribute__((section(".data"))) int new_modes[provider_count+1];
+/* VC7／VC7.1 各有自己的欄位，偵錯 CRT 沿用第 6 欄。 */
+#include "crt_new_handler_layout.h"
+ENTRY __attribute__((section(".data"))) NewHandler new_handlers[new_provider_count];
+ENTRY __attribute__((section(".data"))) int new_modes[new_provider_count];
 /* 宿主在映像初始化時綁定各版 CRT 的原始配置入口。等待交由客體排程器處理。 */
 typedef struct {
     void* (__cdecl *allocate)(Size);
@@ -83,7 +85,7 @@ static int retry_after_failure(unsigned index, unsigned* delay) {
 #else
 #define HEAP_ENTRY(tag, name)
 #endif
-#define CRT_ALLOCATION_PROVIDER(tag, module, i) \
+#define NEW_HANDLER_ENTRY(tag, i) \
     ENTRY NewHandler __cdecl tag##__set_new_handler(NewHandler next) {return __atomic_exchange_n(new_handlers+i,next,__ATOMIC_SEQ_CST);} \
     ENTRY NewHandler __cdecl tag##_clear_new_handler(int unused) {(void)unused;return tag##__set_new_handler(0);} \
     ENTRY NewHandler __cdecl tag##__query_new_handler(void) {return __atomic_load_n(new_handlers+i,__ATOMIC_ACQUIRE);} \
@@ -92,7 +94,8 @@ static int retry_after_failure(unsigned index, unsigned* delay) {
     ENTRY int __cdecl tag##__set_new_mode(int next) { \
         if ((unsigned)next<=1) return __atomic_exchange_n(new_modes+i,next,__ATOMIC_SEQ_CST); \
         _invalid_parameter_noinfo();_set_errno(22);return -1; \
-    } \
+    }
+#define CRT_ALLOCATION_PROVIDER(tag, module, i) NEW_HANDLER_ENTRY(tag,i) \
     HEAP_ENTRY(tag,malloc) HEAP_ENTRY(tag,_aligned_malloc)
 #ifndef _WIN64
 #define CRT_ALLOCATION_DEBUG CRT_ALLOCATION_PROVIDER
@@ -101,6 +104,12 @@ static int retry_after_failure(unsigned index, unsigned* delay) {
 #undef CRT_ALLOCATION_DEBUG
 #undef CRT_ALLOCATION_PROVIDER
 #undef HEAP_ENTRY
+#ifdef __i386__
+NEW_HANDLER_ENTRY(vc7,7)
+NEW_HANDLER_ENTRY(vc71,8)
+#endif
+#undef NEW_HANDLER_ENTRY
+
 #ifndef _WIN64
 #include "guest_crt_debug_report.inc"
 #include "guest_crt_debug_heap.inc"

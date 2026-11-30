@@ -1,5 +1,6 @@
 #include "x64arm/windows_services.hpp"
 #include "texture_load.hpp"
+#include "service_callback_task.hpp"
 #include "gdiplus_codecs.hpp"
 #include "gdiplus_metafile.hpp"
 #include "gdiplus_brush.hpp"
@@ -29,7 +30,9 @@ namespace x64arm {
 // GDI+ 平面 API：啟動／關閉、記憶體配置、記憶體點陣圖與繪製到 HDC。
 // 點陣圖像素保留在客體記憶體（Scan0 由呼叫端提供或由此配置），繪製經共用 raster surface 合成。
 // 參考：https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat
+struct TiffOutput;
 struct GdiplusState {
+    std::map<std::uint64_t,std::shared_ptr<TiffOutput>> tiff_outputs;
     struct Path {std::vector<GuiPathPoint> points;unsigned fill{};bool new_figure{true};};
     // 自訂線端（座標以筆寬為單位，+Y 指向線外）：type 0 為 CustomLineCap、1 為 AdjustableArrowCap。
     struct CustomCap {unsigned type{};Path fill{},stroke{};unsigned base_cap{},start_cap{},end_cap{},join{};double inset{},scale{1};
@@ -64,7 +67,8 @@ struct GdiplusState {
     // 點陣圖：索引色格式附調色盤；raw 為 ImageFormat GUID 的末位元組（MemoryBMP 0xaa、BMP 0xab、JPEG 0xae、PNG 0xaf、GIF 0xb0、TIFF 0xb1、Icon 0xb5）。
     struct Property {std::uint32_t id{};std::uint16_t type{};std::vector<std::uint8_t> value{};};
     struct Bitmap {std::uint32_t width{},height{},format{};std::int64_t stride{};std::uint64_t scan0{};bool owned{};std::optional<Lock> lock{};
-        std::vector<std::uint32_t> palette{};std::uint32_t palette_flags{};double dpi_x{96},dpi_y{96};std::uint8_t raw{0xaa};std::uint32_t image_flags{};std::vector<Property> properties{};};
+        std::vector<std::uint32_t> palette{};std::uint32_t palette_flags{};double dpi_x{96},dpi_y{96};std::uint8_t raw{0xaa};std::uint32_t image_flags{};std::vector<Property> properties{};
+        std::shared_ptr<const std::vector<std::uint8_t>> frames{};unsigned frame_count{1},active_frame{};};
     std::map<std::uint64_t,Bitmap> bitmaps;
     std::map<std::uint64_t,gdiplus_meta::Image> metafiles;
     // ImageAttributes 與 CachedBitmap（建立時複製成 32bppPARGB 的自有點陣圖）。
@@ -122,13 +126,18 @@ std::uint32_t store_bitmap(GdiplusState& g,GuestMemory& memory,std::span<const s
 }
 template<class Allocate,class Release>
 std::uint32_t decode_bitmap(GdiplusState& g,GuestMemory& memory,std::span<const std::uint8_t> bytes,std::uint64_t output,std::uint8_t pointer_bits,Allocate allocate,Release release){
-    texture_image::Decoded image;
-    try{image=texture_image::decode(bytes);}catch(const texture_image::Error&){return unknown_image_format;}
+    texture_image::Decoded image;unsigned count=1;const auto raw=raw_format(bytes);
+    try{image=texture_image::decode_frame(bytes,0,(raw==0xb1 || raw==0xb0)?&count:nullptr);}catch(const texture_image::Error&){return unknown_image_format;}
     if(image.desc.format!=28 || image.pixels.empty())return unknown_image_format;
     auto& pixels=image.pixels.front();for(std::size_t i=0;i+3<pixels.size();i+=4)std::swap(pixels[i],pixels[i+2]);
     // 解碼影像：ImageFlagsColorSpaceRGB 0x10、HasRealPixelSize 0x2000；含透明像素時 HasAlpha 0x2。
     bool translucent=false;for(std::size_t i=3;i<pixels.size();i+=4)if(pixels[i]!=255){translucent=true;break;}
-    return store_bitmap(g,memory,pixels,image.desc.width,image.desc.height,output,pointer_bits,allocate,release,raw_format(bytes),0x2010U|(translucent?2U:0U));
+    const auto frames=(count>1 && (image.file_format==10 || image.file_format==11))?std::make_shared<const std::vector<std::uint8_t>>(bytes.begin(),bytes.end()):nullptr;
+    const auto status=store_bitmap(g,memory,pixels,image.desc.width,image.desc.height,output,pointer_bits,allocate,release,raw,0x2010U|(translucent?2U:0U));
+    if(status==ok && frames){
+        auto& bitmap=g.bitmaps.at(memory.load(GuestAddress{output},pointer_bits));bitmap.frames=frames;bitmap.frame_count=count;
+    }
+    return status;
 }
 }
 std::span<const WindowsServiceDescriptor> gdiplus_service_descriptors(){
@@ -146,7 +155,7 @@ std::span<const WindowsServiceDescriptor> gdiplus_service_descriptors(){
         {"gdiplus.dll","GdipGetImageEncodersSize",2},{"gdiplus.dll","GdipGetImageEncoders",3},
         {"gdiplus.dll","GdipGetImageDecodersSize",2},{"gdiplus.dll","GdipGetImageDecoders",3},
         {"gdiplus.dll","GdipGetEncoderParameterListSize",3},{"gdiplus.dll","GdipGetEncoderParameterList",4},
-        {"gdiplus.dll","GdipSaveImageToFile",4},{"gdiplus.dll","GdipSaveImageToStream",4},
+        {"gdiplus.dll","GdipSaveAdd",2},{"gdiplus.dll","GdipSaveAddImage",3},{"gdiplus.dll","GdipSaveImageToFile",4},{"gdiplus.dll","GdipSaveImageToStream",4},
         {"gdiplus.dll","GdipGetMetafileHeaderFromEmf",2},{"gdiplus.dll","GdipGetMetafileHeaderFromWmf",3},
         {"gdiplus.dll","GdipGetMetafileHeaderFromFile",2},{"gdiplus.dll","GdipGetMetafileHeaderFromStream",2},
         {"gdiplus.dll","GdipGetMetafileHeaderFromMetafile",2},{"gdiplus.dll","GdipGetHemfFromMetafile",2},
@@ -195,6 +204,7 @@ std::span<const WindowsServiceDescriptor> gdiplus_service_descriptors(){
         {"gdiplus.dll","GdipSetPenDashArray",3},{"gdiplus.dll","GdipGetPenDashArray",3},{"gdiplus.dll","GdipGetPenDashCount",2},{"gdiplus.dll","GdipGetPenDashOffset",2},{"gdiplus.dll","GdipSetPenDashOffset",2},{"gdiplus.dll","GdipSetPenCompoundArray",3},{"gdiplus.dll","GdipGetPenCompoundArray",3},{"gdiplus.dll","GdipGetPenCompoundCount",2},{"gdiplus.dll","GdipSetPenTransform",2},{"gdiplus.dll","GdipGetPenTransform",2},{"gdiplus.dll","GdipResetPenTransform",1},{"gdiplus.dll","GdipMultiplyPenTransform",3},{"gdiplus.dll","GdipTranslatePenTransform",4},{"gdiplus.dll","GdipScalePenTransform",4},{"gdiplus.dll","GdipRotatePenTransform",3},{"gdiplus.dll","GdipGetPenMode",2},{"gdiplus.dll","GdipSetPenMode",2},{"gdiplus.dll","GdipSetPenCustomStartCap",2},{"gdiplus.dll","GdipGetPenCustomStartCap",2},{"gdiplus.dll","GdipSetPenCustomEndCap",2},{"gdiplus.dll","GdipGetPenCustomEndCap",2},{"gdiplus.dll","GdipCreateCustomLineCap",5},{"gdiplus.dll","GdipCloneCustomLineCap",2},{"gdiplus.dll","GdipDeleteCustomLineCap",1},{"gdiplus.dll","GdipGetCustomLineCapBaseCap",2},{"gdiplus.dll","GdipSetCustomLineCapBaseCap",2},{"gdiplus.dll","GdipGetCustomLineCapBaseInset",2},{"gdiplus.dll","GdipSetCustomLineCapBaseInset",2},{"gdiplus.dll","GdipGetCustomLineCapStrokeJoin",2},{"gdiplus.dll","GdipSetCustomLineCapStrokeJoin",2},{"gdiplus.dll","GdipGetCustomLineCapStrokeCaps",3},{"gdiplus.dll","GdipSetCustomLineCapStrokeCaps",3},{"gdiplus.dll","GdipGetCustomLineCapType",2},{"gdiplus.dll","GdipGetCustomLineCapWidthScale",2},{"gdiplus.dll","GdipSetCustomLineCapWidthScale",2},{"gdiplus.dll","GdipCreateAdjustableArrowCap",4},{"gdiplus.dll","GdipGetAdjustableArrowCapHeight",2},{"gdiplus.dll","GdipSetAdjustableArrowCapHeight",2},{"gdiplus.dll","GdipGetAdjustableArrowCapWidth",2},{"gdiplus.dll","GdipSetAdjustableArrowCapWidth",2},{"gdiplus.dll","GdipGetAdjustableArrowCapMiddleInset",2},{"gdiplus.dll","GdipSetAdjustableArrowCapMiddleInset",2},{"gdiplus.dll","GdipGetAdjustableArrowCapFillState",2},{"gdiplus.dll","GdipSetAdjustableArrowCapFillState",2},{"gdiplus.dll","GdipCreatePathIter",2},{"gdiplus.dll","GdipDeletePathIter",1},{"gdiplus.dll","GdipPathIterCopyData",6},{"gdiplus.dll","GdipPathIterEnumerate",5},{"gdiplus.dll","GdipPathIterGetCount",2},{"gdiplus.dll","GdipPathIterGetSubpathCount",2},{"gdiplus.dll","GdipPathIterHasCurve",2},{"gdiplus.dll","GdipPathIterIsValid",2},{"gdiplus.dll","GdipPathIterNextMarker",4},{"gdiplus.dll","GdipPathIterNextMarkerPath",3},{"gdiplus.dll","GdipPathIterNextPathType",5},{"gdiplus.dll","GdipPathIterNextSubpath",5},{"gdiplus.dll","GdipPathIterNextSubpathPath",4},{"gdiplus.dll","GdipPathIterRewind",1},{"gdiplus.dll","GdipGetPathData",2},{"gdiplus.dll","GdipSetPathMarker",1},{"gdiplus.dll","GdipClearPathMarkers",1},{"gdiplus.dll","GdipIsOutlineVisiblePathPoint",6},{"gdiplus.dll","GdipIsOutlineVisiblePathPointI",6},{"gdiplus.dll","GdipWidenPath",4},{"gdiplus.dll","GdipWarpPath",10},{"gdiplus.dll","GdipWindingModeOutline",3},{"gdiplus.dll","GdipBeginContainer",5},{"gdiplus.dll","GdipBeginContainer2",2},{"gdiplus.dll","GdipBeginContainerI",5},{"gdiplus.dll","GdipEndContainer",2},{"gdiplus.dll","GdipResetPageTransform",1},
     };return table;
 }
+#include "gdiplus_tiff_io.inc"
 #include "gdiplus_metafile_read.inc"
 std::optional<std::uint32_t> WindowsServices::invoke_gdiplus(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto symbol=service.symbol;
@@ -209,6 +219,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdiplus(GuestState& state,G
     const auto new_handle=[&]{return allocate_heap(memory,16);};
     const auto release_handle=[&](std::uint64_t handle){(void)free_heap(memory,handle,state);};
     try{
+#include "gdiplus_tiff_dispatch.inc"
         if(symbol=="GdipAlloc")return finish(allocate_heap(memory,std::max<std::uint64_t>(arg(0),1)));
         if(symbol=="GdipFree"){if(arg(0))(void)free_heap(memory,arg(0),state);return finish(0);}
         if(symbol=="GdiplusStartup"){
@@ -325,14 +336,21 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdiplus(GuestState& state,G
         if(symbol=="GdipGetEncoderParameterListSize" || symbol=="GdipGetEncoderParameterList"){
             if(!bitmap_of(arg(0)) || !arg(1))return finish(invalid_parameter);const auto* codec=codec_of(arg(1));if(!codec)return finish(unknown_image_format);
             const bool jpeg=codec->format==1,tiff=codec->format==10;const unsigned header=x86_?4:8,entry=x86_?28:32;
-            const auto size=(jpeg || tiff)?header+entry+8:header;
+            const auto size=tiff?header+2*entry+24:jpeg?header+entry+8:header;
             if(symbol=="GdipGetEncoderParameterListSize"){if(!arg(2))return finish(invalid_parameter);memory.store(GuestAddress{arg(2)},32,size);return finish(ok);}
             if(!arg(3))return finish(invalid_parameter);if(u32(2)<size)return finish(insufficient_buffer);
-            const auto out=arg(3);memory.fill(GuestAddress{out},0,size);memory.store(GuestAddress{out},32,jpeg || tiff?1:0);
+            const auto out=arg(3);memory.fill(GuestAddress{out},0,size);memory.store(GuestAddress{out},32,tiff?2:jpeg?1:0);
             if(jpeg || tiff){
-                const auto parameter=out+header,values=parameter+entry;memory.write(GuestAddress{parameter},jpeg?gdiplus_codec::quality:gdiplus_codec::compression);
+                const auto parameter=out+header,values=parameter+(tiff?2:1)*entry;memory.write(GuestAddress{parameter},jpeg?gdiplus_codec::quality:gdiplus_codec::compression);
                 memory.store(GuestAddress{parameter+16},32,jpeg?1:2);memory.store(GuestAddress{parameter+20},32,jpeg?6:4);
                 memory.store(GuestAddress{parameter+24},pointer_bits,values);memory.store(GuestAddress{values},32,jpeg?0:2);memory.store(GuestAddress{values+4},32,jpeg?100:6);
+            }
+            if(tiff){
+                const auto second=out+header+entry,values=second+entry+8;
+                memory.write(GuestAddress{second},gdiplus_codec::save_flag);
+                memory.store(GuestAddress{second+16},32,4);memory.store(GuestAddress{second+20},32,4);
+                memory.store(GuestAddress{second+24},pointer_bits,values);
+                for(unsigned i=0;i<4;++i)memory.store(GuestAddress{values+4*i},32,std::array{18U,19U,20U,23U}[i]);
             }
             return finish(ok);
         }
@@ -368,9 +386,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdiplus(GuestState& state,G
         };
         {
             // 讀取點陣圖像素的呼叫：來源點陣圖的參數位置依 API 而定。
-            const auto source=symbol.starts_with("GdipCloneBitmapArea")?arg(5):symbol.starts_with("GdipDrawImage")?arg(1):arg(0);
+            const auto source=symbol.starts_with("GdipCloneBitmapArea")?arg(5):(symbol.starts_with("GdipDrawImage") || symbol=="GdipSaveAddImage")?arg(1):arg(0);
             if(g.bitmaps.contains(source) && (symbol.starts_with("GdipBitmap") || symbol.starts_with("GdipCloneImage") || symbol.starts_with("GdipCloneBitmapArea") ||
-               symbol=="GdipCreateHBITMAPFromBitmap" || symbol=="GdipCreateHICONFromBitmap" || symbol.starts_with("GdipSaveImage") || symbol.starts_with("GdipCreateTexture") ||
+               symbol=="GdipCreateHBITMAPFromBitmap" || symbol=="GdipCreateHICONFromBitmap" || symbol.starts_with("GdipSave") || symbol.starts_with("GdipCreateTexture") ||
                symbol=="GdipGetImageGraphicsContext" || symbol.starts_with("GdipImage") || symbol=="GdipGetImageThumbnail" || symbol.starts_with("GdipDrawImage") || symbol=="GdipCreateCachedBitmap"))
                 for(auto& [handle,target]:g.image_graphics){(void)handle;if(target.bitmap==source && (target.dirty || target.held))copy_back(target);}
         }
@@ -400,28 +418,66 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdiplus(GuestState& state,G
                 memory.store(GuestAddress{arg(1)},pointer_bits,dib);return finish(ok);
             }catch(...){(void)nested_service(state,memory,"gdi32.dll","DeleteObject",{dib});throw;}
         }
-        if(symbol=="GdipSaveImageToFile" || symbol=="GdipSaveImageToStream"){
-            const auto* b=bitmap_of(arg(0));if(!b || !arg(1) || !arg(2))return finish(invalid_parameter);if(b->lock)return finish(object_busy);
-            const auto* codec=codec_of(arg(2));if(!codec)return finish(unknown_image_format);
+        if(symbol=="GdipSaveImageToFile" || symbol=="GdipSaveImageToStream" || symbol=="GdipSaveAdd" || symbol=="GdipSaveAddImage"){
+            const bool adding=symbol=="GdipSaveAdd" || symbol=="GdipSaveAddImage";
+            const auto owner=arg(0);
+            const auto* b=bitmap_of(symbol=="GdipSaveAddImage"?arg(1):owner);
+            if(!b || !bitmap_of(owner))return finish(invalid_parameter);
+            const auto found=g.tiff_outputs.find(owner);
+            if(found!=g.tiff_outputs.end() && (found->second->busy || !adding))return finish(object_busy);
+            if(adding && found==g.tiff_outputs.end())return finish(wrong_state);
+            if(!adding && (!arg(1) || !arg(2)))return finish(invalid_parameter);
+            const auto* codec=adding?nullptr:codec_of(arg(2));
+            if(!adding && !codec)return finish(unknown_image_format);
+            const auto format=adding?10U:codec->format;
+            const auto parameters=arg(adding?(symbol=="GdipSaveAdd"?1:2):3);
+            std::optional<unsigned> flag;
             texture_image::EncodeOptions options;
-            if(codec->format==1)options.quality=.75;
-            if(arg(3)){
-                const auto count=memory.load(GuestAddress{arg(3)},32);if(count>64)return finish(invalid_parameter);
+            if(format==1)options.quality=.75;
+            if(adding)options.tiff_compression=found->second->compression;
+            if(parameters){
+                const auto count=memory.load(GuestAddress{parameters},32);if(count>64)return finish(invalid_parameter);
                 bool quality_seen=false,compression_seen=false;
                 for(unsigned i=0;i<count;++i){
-                    const auto at=arg(3)+(x86_?4U:8U)+i*(x86_?28U:32U);gdiplus_codec::Guid id{};memory.read(GuestAddress{at},id);
+                    const auto at=parameters+(x86_?4U:8U)+i*(x86_?28U:32U);gdiplus_codec::Guid id{};memory.read(GuestAddress{at},id);
                     const auto number=memory.load(GuestAddress{at+16},32),type=memory.load(GuestAddress{at+20},32),value=memory.load(GuestAddress{at+24},pointer_bits);
                     if(number!=1 || type!=4 || !value)return finish(invalid_parameter);const auto scalar=memory.load(GuestAddress{value},32);
-                    if(id==gdiplus_codec::quality && codec->format==1){if(quality_seen || scalar>100)return finish(invalid_parameter);quality_seen=true;options.quality=static_cast<double>(scalar)/100;}
-                    else if(id==gdiplus_codec::compression && codec->format==10){if(compression_seen || (scalar!=2 && scalar!=6))return finish(invalid_parameter);compression_seen=true;options.tiff_compression=scalar==2?5:1;}
+                    if(id==gdiplus_codec::quality && format==1){if(quality_seen || scalar>100)return finish(invalid_parameter);quality_seen=true;options.quality=static_cast<double>(scalar)/100;}
+                    else if(id==gdiplus_codec::compression && format==10){if(compression_seen || (scalar!=2 && scalar!=6))return finish(invalid_parameter);compression_seen=true;options.tiff_compression=scalar==2?5:1;}
+                    else if(id==gdiplus_codec::save_flag && format==10){if(flag)return finish(invalid_parameter);flag=static_cast<unsigned>(scalar);}
                     else return finish(not_implemented);
                 }
             }
+            if(adding && (flag!=19 && flag!=20 && flag!=23))return finish(invalid_parameter);
+            if(!adding && flag && flag!=18)return finish(invalid_parameter);
+            if(adding && flag==20){
+                if(symbol=="GdipSaveAddImage")return finish(invalid_parameter);
+                found->second->busy=true;return tiff_operation(owner,found->second,TiffOperation::Close);
+            }
+            if(b->lock)return finish(object_busy);
+            if(adding && found->second->broken)return finish(wrong_state);
             const auto count=std::uint64_t{b->width}*b->height;if(count>stream_limit/4)return finish(out_of_memory);
             std::vector<std::uint8_t> pixels(static_cast<std::size_t>(count)*4);
             for(unsigned y=0;y<b->height;++y)for(unsigned x=0;x<b->width;++x){const auto color=read_pixel(*b,x,y);const auto at=(std::size_t{y}*b->width+x)*4;for(unsigned n=0;n<4;++n)pixels[at+n]=static_cast<std::uint8_t>(color>>(n*8));}
+            if(flag){
+                auto output=adding?found->second:std::make_shared<TiffOutput>();
+                for(std::size_t i=0;i<pixels.size();i+=4)std::swap(pixels[i],pixels[i+2]);
+                auto page=texture_image::tiff_page(b->width,b->height,pixels,output->length,options.tiff_compression);
+                if(!adding){
+                    output->compression=options.tiff_compression;
+                    if(symbol=="GdipSaveImageToFile"){
+                        const auto path=read_utf16(memory,GuestAddress{arg(1)});if(path.empty())return finish(invalid_parameter);
+                        const auto opened=filesystem_.open_host(utf16_to_utf8(normalized_windows_path(path,runtime_.current_directory)),0x40000000U,2,0x80,0);
+                        if(opened.error)return finish(opened.error==5?12:7);
+                        output->file=opened.file;
+                    }else output->stream=arg(1);
+                    g.tiff_outputs.emplace(owner,output);
+                }
+                output->busy=true;
+                return tiff_operation(owner,output,adding?(*flag==19?TiffOperation::Last:TiffOperation::Append):TiffOperation::First,std::move(page));
+            }
             GraphicsResourceDesc description;description.dimension=3;description.width=b->width;description.height=b->height;description.format=87;
-            auto bytes=texture_image::encode(description,codec->format,[&](unsigned){return std::move(pixels);},options);
+            auto bytes=texture_image::encode(description,format,[&](unsigned){return std::move(pixels);},options);
             if(symbol=="GdipSaveImageToFile"){
                 const auto path=read_utf16(memory,GuestAddress{arg(1)});if(path.empty())return finish(invalid_parameter);
                 const auto opened=filesystem_.open_host(utf16_to_utf8(normalized_windows_path(path,runtime_.current_directory)),0x40000000U,2,0x80,0);
@@ -519,8 +575,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdiplus(GuestState& state,G
         }
         if(symbol=="GdipDisposeImage"){
             const auto found=g.bitmaps.find(arg(0));if(found==g.bitmaps.end())return finish(invalid_parameter);
+            const auto session=g.tiff_outputs.find(arg(0));
+            if(session!=g.tiff_outputs.end() && session->second->busy)return finish(object_busy);
             if(found->second.owned)(void)free_heap(memory,found->second.scan0,state);
-            g.bitmaps.erase(found);release_handle(arg(0));return finish(ok);
+            g.bitmaps.erase(found);release_handle(arg(0));
+            if(session!=g.tiff_outputs.end()){
+                session->second->busy=true;return tiff_operation(arg(0),session->second,TiffOperation::Close);
+            }
+            return finish(ok);
         }
         if(symbol=="GdipCreateFromHDC"){
             if(!arg(1) || !gui_.contexts.contains(arg(0)))return finish(invalid_parameter);

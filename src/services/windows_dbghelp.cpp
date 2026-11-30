@@ -306,6 +306,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp(GuestState& state,G
         for(const auto& [process,session]:runtime_.symbol_sessions)if(session.event_callback)events.push_back({process,8,0,result,0,0,{}});
         if(!events.empty() && start_symbol_events(state,memory,events,std::array<std::uint64_t,3>{result,last_error_,0}))return std::nullopt;
     }
+    else if(name=="SymEnumProcesses"){
+        if(!arg(0))fail(87);
+        else{
+            std::vector<GuestCallback> calls;
+            for(const auto& entry:runtime_.symbol_sessions)calls.push_back({arg(0),{entry.first,arg(1)}});
+            if(!calls.empty()){
+                start_callbacks(state,memory,std::move(calls),Continuation::ReturnUntilFalse,1);
+                return std::nullopt;
+            }
+            result=1;
+        }
+    }
     else if(name=="SymGetOptions")result=runtime_.symbol_options;
     else if(name=="SymInitialize" || name=="SymInitializeW"){
         if(!arg(0) || runtime_.symbol_sessions.contains(arg(0)))fail(87);

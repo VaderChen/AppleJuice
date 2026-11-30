@@ -1,0 +1,14 @@
+LIBRARY applejuice-cm-range.dll
+EXPORTS
+    CM_Add_Range
+    CM_Create_Range_List
+    CM_Delete_Range
+    CM_Dup_Range_List
+    CM_Find_Range
+    CM_First_Range
+    CM_Free_Range_List
+    CM_Intersect_Range_List
+    CM_Invert_Range_List
+    CM_Merge_Range_List
+    CM_Next_Range
+    CM_Test_Range_Available

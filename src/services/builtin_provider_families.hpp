@@ -21,6 +21,10 @@ constexpr std::string_view builtin_provider_family(std::string_view name){
 }
 // ImageHlp 的符號／堆疊家族轉送 DbgHelp；憑證等本身的服務仍留在 ImageHlp。
 constexpr std::string_view builtin_provider_export_family(std::string_view family,std::string_view symbol){
+    // UV 圖集從 D3DX9_25 加入；_24 沒有這組匯出。
+    if(family=="d3dx9_24.dll" && symbol.starts_with("D3DXUVAtlas"))return family;
+    // IMT 四種訊號來源從 D3DX9_26 開始提供。
+    if((family=="d3dx9_24.dll" || family=="d3dx9_25.dll") && symbol.starts_with("D3DXComputeIMTFrom"))return family;
     // VC10～VC12 把 ConcRT 匯出放在 msvcr100／110／120，並行容器基底放在 msvcp100／110／120；同名匯出的物件版面與 concrt140 相同。
     if((family=="msvcr100.dll" || family=="msvcr110.dll" || family=="msvcr120.dll" || family=="msvcp100.dll" || family=="msvcp110.dll" || family=="msvcp120.dll") &&
        symbol.find("@Concurrency@@")!=symbol.npos && symbol.find("@platform@details@Concurrency@@")==symbol.npos)return "concrt140.dll";

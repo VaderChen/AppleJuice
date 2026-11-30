@@ -46,6 +46,11 @@ ExternalProject_Add_Step(x64arm_icu_build regex_native_indices
     -P "${CMAKE_CURRENT_LIST_DIR}/FixICURegexIndices.cmake"
   DEPENDS "${CMAKE_CURRENT_LIST_DIR}/FixICURegexIndices.cmake"
   DEPENDEES configure DEPENDERS build)
+ExternalProject_Add_Step(x64arm_icu_build transliteration_registry
+  COMMAND "${CMAKE_COMMAND}" "-DICU_SOURCE=${x64arm_icu_source_SOURCE_DIR}/source/i18n/translit.cpp"
+    -P "${CMAKE_CURRENT_LIST_DIR}/ScopeICUTransliteration.cmake"
+  DEPENDS "${CMAKE_CURRENT_LIST_DIR}/ScopeICUTransliteration.cmake"
+  DEPENDEES configure DEPENDERS build)
 foreach(component uc i18n data)
   add_library(ICU::${component} STATIC IMPORTED GLOBAL)
   set_target_properties(ICU::${component} PROPERTIES

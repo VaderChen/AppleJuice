@@ -133,6 +133,8 @@ if(service.symbol.find("IoRing")!=std::string_view::npos){
                 if(const auto error=resolve_file(entry,handle))completion.result=error;
                 else{const auto saved=last_error_;const auto ok=co_await service_callback::call(kernel("FlushFileBuffers"),{handle});const auto flush_error=last_error_;last_error_=saved;
                     if(!ok && entry.op==6)completion.result=hr(flush_error);}}
+            // 失敗的作業留下紀錄（罕見；讀寫失敗時呼叫端常只看到請求未完成）。
+            if(completion.result)std::fprintf(stderr,"ioring_failure op=%u result=%08x file_kind=%u file=%llx buffer_kind=%u buffer=%llx bytes=%u offset=%llu\n",entry.op,completion.result,entry.file_kind,static_cast<unsigned long long>(entry.file),entry.buffer_kind,static_cast<unsigned long long>(entry.buffer),entry.bytes,static_cast<unsigned long long>(entry.offset));
             if(!ring())break;ring()->completions.push_back(completion);++processed;
         }
         if(auto* target=ring()){target->pending.erase(target->pending.begin(),target->pending.begin()+static_cast<std::ptrdiff_t>(processed));

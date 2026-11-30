@@ -91,6 +91,19 @@ std::uint32_t private_key_store_read(const PrivateKeyStoreContext& context,std::
 std::uint32_t private_key_store_write(const PrivateKeyStoreContext& context,std::uint32_t type,const std::string& name,bool machine,std::span<const std::uint8_t> bytes,bool create,PrivateKeyAccess access){
     return attempt([&]{require(context.files.writable(),5);(void)filename(name);require(bytes.size()<=limit,8);const auto parent=directory(context,type,machine,true);Lock lock(context,parent,machine);commit(context,parent,name,machine,bytes,create,access);});
 }
+// 具名暫時金鑰只在呼叫期間存在。在相同的容器鎖下核對獨佔建立資格，私鑰始終留在記憶體。
+std::uint32_t private_key_store_check_create(const PrivateKeyStoreContext& context, std::uint32_t type,
+                                             const std::string& name, bool machine) {
+    return attempt([&] {
+        require(context.files.writable(), 5);
+        const auto parent = directory(context, type, machine, true);
+        Lock lock(context, parent, machine);
+        const auto info = context.files.information(parent + "/" + filename(name));
+        require(info.error != 0, exists);
+        if (info.error != 2 && info.error != 3) check(info.error);
+        check(context.files.security_access(parent, 2)); // FILE_ADD_FILE
+    });
+}
 std::uint32_t private_key_store_modify(const PrivateKeyStoreContext& context,std::uint32_t type,const std::string& name,bool machine,const std::function<std::uint32_t(Bytes&)>& modify){
     return attempt([&]{require(context.files.writable(),5);const auto leaf=filename(name),parent=directory(context,type,machine,false);Lock lock(context,parent,machine);
         auto current=read(context,parent+"/"+leaf);require(current.name==name);check(modify(current.data.bytes));commit(context,parent,name,machine,current.data.bytes,false,PrivateKeyAccess::Application);

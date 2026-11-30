@@ -1289,11 +1289,14 @@ end CxxUncaughtVC6
 #include "guest_security_rm_control.inc"
 #include "guest_nt_time_bias.inc"
 #include "guest_kernel_processor.inc"
+#include "guest_kernel_registers.inc"
 #include "kernel_clock_layout.h"
 entry KeQueryTimeIncrement
     mov eax, X64ARM_KERNEL_TICK_INCREMENT
     ret
 end KeQueryTimeIncrement
+
+#include "guest_driver_version.inc"
 
 .globl _guest_thread_end
 _guest_thread_end:

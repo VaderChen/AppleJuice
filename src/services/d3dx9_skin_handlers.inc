@@ -1,11 +1,22 @@
         const auto make_skin=[&](unsigned vertices,const std::vector<std::uint8_t>& layout,unsigned bones){
-            require(vertices<=16777216 && bones<=65536);const auto stride=stride_of(layout);auto object=create(Kind::Skin);
-            object->skin=std::make_shared<d3dx_skin::Info>();object->skin->vertices=vertices;object->skin->bones.resize(bones);object->presentation=layout;object->stream_stride=stride;object->fvf=decl_fvf(layout);return object;
+            require(vertices<=16777216 && bones<=65536);const auto stride=stride_of(layout);
+            auto info=std::make_shared<d3dx_skin::Info>();info->vertices=vertices;info->bones.resize(bones);
+            auto object=create(Kind::Skin);
+            try{object->presentation=layout;object->skin=std::move(info);object->stream_stride=stride;object->fvf=decl_fvf(layout);}
+            catch(...){release(object->root);throw;}
+            return object;
         };
-        const bool skin_handled=symbol=="D3DXCreateSkinInfo" || symbol=="D3DXCreateSkinInfoFVF" || symbol.starts_with("Skin.");
+        const bool skin_handled=symbol=="D3DXCreateSkinInfo" || symbol=="D3DXCreateSkinInfoFVF" ||
+                                symbol=="D3DXCreateSkinInfoFromBlendedMesh" || symbol.starts_with("Skin.");
         if(skin_handled){
             mesh_handled=true;
-            if(symbol.starts_with("D3DXCreateSkinInfo")){output(3);store_pointer(arg(3),make_skin(u(0),symbol.ends_with("FVF")?fvf_decl(u(1)):declaration(arg(1)),u(2))->root);}
+            if(symbol=="D3DXCreateSkinInfoFromBlendedMesh"){
+#include "d3dx9_skin_from_mesh.inc"
+            }else if(symbol.starts_with("D3DXCreateSkinInfo")){
+                output(3);
+                auto skin=make_skin(u(0),symbol.ends_with("FVF")?fvf_decl(u(1)):declaration(arg(1)),u(2));
+                try{store_pointer(arg(3),skin->root);}catch(...){release(skin->root);throw;}
+            }
             else {
                 auto object=get(arg(0),Kind::Skin);auto& info=*object->skin;const auto method=symbol.substr(5);
                 const auto bone_at=[&](unsigned index)->d3dx_skin::Bone&{require(index<info.bones.size());return info.bones[index];};

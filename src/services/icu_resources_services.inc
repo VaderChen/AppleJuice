@@ -1,3 +1,6 @@
+ICU_RES_API(u_catopen,3)
+ICU_RES_API(u_catgets,6)
+ICU_RES_API(u_catclose,1)
 ICU_RES_API(ures_close,1)
 ICU_RES_API(ures_getBinary,3)
 ICU_RES_API(ures_getByIndex,4)

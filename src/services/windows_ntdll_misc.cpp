@@ -2,6 +2,7 @@
 #include "x64arm/unicode.hpp"
 #include "service_callback_task.hpp"
 #include "rtl_compression.hpp"
+#include "rtl_ip_literal.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -100,6 +101,37 @@ bool ipv6_parse(std::u16string_view text,std::size_t& end,std::array<std::uint8_
     for(unsigned i=0;i<8;++i){address[2*i]=static_cast<std::uint8_t>(words[i]>>8);address[2*i+1]=static_cast<std::uint8_t>(words[i]);}
     end=at;return true;
 }
+bool ipv4_endpoint_port(std::u16string_view text,std::size_t at,std::uint16_t& port) {
+    port=0;
+    if (at==text.size()) return true;
+    if (text[at++]!=u':') return false;
+    std::uint32_t value=0;
+    if (!ipv4_component(text,at,false,value) || !value || value>0xffffU || at!=text.size()) return false;
+    port=static_cast<std::uint16_t>(((value&0xffU)<<8)|(value>>8));
+    return true;
+}
+
+bool ipv6_endpoint(std::u16string_view text,std::array<std::uint8_t,16>& address,
+                   std::uint32_t& scope,std::uint32_t& port) {
+    std::size_t used=0;
+    const bool bracket=text.starts_with(u'[');
+    std::size_t at=bracket?1:0;
+    if (!ipv6_parse(text.substr(at),used,address)) return false;
+    at+=used;
+    scope=0;
+    port=0;
+    if (at<text.size() && text[at]==u'%') {
+        ++at;
+        if (!ipv4_component(text,at,true,scope)) return false;
+    }
+    if (bracket) {
+        if (at==text.size() || text[at++]!=u']') return false;
+        if (at<text.size()) {
+            if (text[at++]!=u':' || !ipv4_component(text,at,true,port) || !port || port>0xffffU) return false;
+        }
+    }
+    return at==text.size();
+}
 // NtQueryLicenseValue 的產品政策：與 GetProductInfo（Professional，0x30）及 RtlGetDeviceFamilyInfoEnum（Windows.Desktop）同一份虛擬 Windows 設定。
 // 型別為登錄值型別（REG_SZ=1、REG_DWORD=4）。未列出的名稱與 Windows 相同回 STATUS_OBJECT_NAME_NOT_FOUND。
 struct LicenseValue {std::u16string_view name;std::uint32_t type;std::uint32_t number;std::u16string_view text;};
@@ -110,6 +142,16 @@ constexpr LicenseValue license_values[]{
     {u"Security-SPP-GenuineLocalStatus",4,1,{}},
 };
 }
+bool rtl_ip_literal(std::u16string_view text) {
+    std::size_t end=0;
+    std::array<std::uint8_t,4> v4{};
+    std::uint16_t port4=0;
+    if (ipv4_parse(text,false,end,v4) && ipv4_endpoint_port(text,end,port4)) return true;
+    std::array<std::uint8_t,16> v6{};
+    std::uint32_t scope=0,port6=0;
+    return ipv6_endpoint(text,v6,scope,port6);
+}
+
 std::span<const WindowsServiceDescriptor> ntdll_misc_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"ntdll.dll","RtlIpv4AddressToStringA",2},{"ntdll.dll","RtlIpv4AddressToStringW",2},
@@ -170,14 +212,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_misc(GuestState& stat
                 if(!parsed)return done(status_invalid_parameter);
                 memory.write(GuestAddress{output},address);return done(0);
             }
-            if(!parsed)return done(status_invalid_parameter);
             std::uint16_t port=0;
-            if(terminator<text.size()){
-                if(text[terminator]!=u':')return done(status_invalid_parameter);
-                std::size_t at=terminator+1;std::uint32_t value=0;
-                if(!ipv4_component(text,at,false,value) || !value || value>0xffffU || at!=text.size())return done(status_invalid_parameter);
-                port=static_cast<std::uint16_t>(((value&0xffU)<<8)|(value>>8));
-            }
+            if (!parsed || !ipv4_endpoint_port(text,terminator,port)) return done(status_invalid_parameter);
             memory.write(GuestAddress{output},address);memory.store(GuestAddress{extra},16,port);return done(0);
         }
         if(name.starts_with("RtlIpv6AddressToString")){
@@ -195,18 +231,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_misc(GuestState& stat
         if(name.starts_with("RtlIpv6StringToAddress")){
             const bool ex=name.find("Ex")!=name.npos;std::array<std::uint8_t,16> address{};std::size_t end=0;
             if(!arg(0) || !arg(ex?1:2) || (!ex && !arg(1)))return done(status_invalid_parameter);
-            const auto text=read_text(arg(0));const bool parsed=ipv6_parse(text,end,address);
-            if(!ex){memory.store(GuestAddress{arg(1)},bits,arg(0)+end*(wide?2:1));if(!parsed)return done(status_invalid_parameter);memory.write(GuestAddress{arg(2)},address);return done(0);}
+            const auto text=read_text(arg(0));
+            if(!ex){const bool parsed=ipv6_parse(text,end,address);memory.store(GuestAddress{arg(1)},bits,arg(0)+end*(wide?2:1));if(!parsed)return done(status_invalid_parameter);memory.write(GuestAddress{arg(2)},address);return done(0);}
             // (AddressString, Address*, ScopeId*, Port*)：接受「位址」、「位址%範圍」或「[位址%範圍]:埠」，整個字串都必須被使用。
             if(!arg(2) || !arg(3))return done(status_invalid_parameter);
-            const bool bracket=!text.empty() && text[0]==u'[';std::size_t at=bracket?1:0;
-            if(!ipv6_parse(std::u16string_view(text).substr(at),end,address))return done(status_invalid_parameter);at+=end;
             std::uint32_t scope=0,port=0;
-            const auto number=[&](std::uint32_t& value,std::uint32_t maximum){const auto begin=at;std::uint64_t current=0;while(at<text.size() && text[at]>=u'0' && text[at]<=u'9'){current=current*10+(text[at]-u'0');if(current>maximum)return false;++at;}value=static_cast<std::uint32_t>(current);return at>begin;};
-            if(at<text.size() && text[at]==u'%'){++at;if(!number(scope,UINT32_MAX))return done(status_invalid_parameter);}
-            if(bracket){if(at>=text.size() || text[at]!=u']')return done(status_invalid_parameter);++at;
-                if(at<text.size()){if(text[at]!=u':')return done(status_invalid_parameter);++at;if(!number(port,0xffff) || !port)return done(status_invalid_parameter);}}
-            if(at!=text.size())return done(status_invalid_parameter);
+            if (!ipv6_endpoint(text,address,scope,port)) return done(status_invalid_parameter);
             memory.write(GuestAddress{arg(1)},address);memory.store(GuestAddress{arg(2)},32,scope);memory.store(GuestAddress{arg(3)},16,static_cast<std::uint16_t>(((port&0xffU)<<8)|(port>>8)));return done(0);
         }
         if(name=="RtlGetCompressionWorkSpaceSize" || name=="RtlCompressBuffer" || name=="RtlDecompressBuffer" || name=="RtlDecompressFragment"){

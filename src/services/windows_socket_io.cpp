@@ -180,7 +180,7 @@ void WindowsServices::poll_socket_io(GuestMemory& memory) {
                         else if(::getsockopt(fd,SOL_SOCKET,SO_ERROR,&error,&size)<0)io.error=socket_error(errno);else if(error)io.error=socket_error(error);else io.connected=true;}
                 }
                 if(io.error || io.connected)socket.shared->data().connect_result.store(static_cast<std::uint16_t>(io.error?io.error:2));
-                if(!io.error && io.connected){socket.accepted_at=socket.accepted_at==UINT64_MAX?socket_clock_ticks():socket.accepted_at;socket.connect_context=false;socket.reusable=false;
+                if(!io.error && io.connected){observe_socket_path(fd,io.address,socket.type==SOCK_STREAM);socket.accepted_at=socket.accepted_at==UINT64_MAX?socket_clock_ticks():socket.accepted_at;socket.connect_context=false;socket.reusable=false;
                     if(io.transferred<io.data.size()){const auto size=::send(fd,io.data.data()+io.transferred,io.data.size()-io.transferred,send_flags(0));
                         if(size<0){if(errno==EAGAIN || errno==EWOULDBLOCK || errno==EINTR)continue;io.error=socket_error(errno);}
                         else{io.transferred+=static_cast<std::uint32_t>(size);record_network_transfer(0,static_cast<std::uint64_t>(size));if(io.transferred<io.data.size())continue;}
@@ -203,7 +203,10 @@ void WindowsServices::poll_socket_io(GuestMemory& memory) {
                     if(io.message_pointer){std::size_t used{};size=socket_receive_guest_message(socket,message,flags,x86_,io.control,used,io.result_flags);io.control_used=static_cast<std::uint32_t>(used);if(size>=0){io.address=address_bytes(reinterpret_cast<const sockaddr*>(&source));if(io.result_flags&(guest_message_truncated|guest_control_truncated))io.error=10040;}}
                     else{size=socket_receive_message(socket,message,flags);io.result_flags=message.msg_flags&MSG_OOB?1:0;if(size>=0 && (message.msg_flags&MSG_TRUNC))io.error=10040;}}
                 if(size<0){if(errno==EAGAIN || errno==EWOULDBLOCK || errno==EINTR || errno==EINPROGRESS)continue;io.error=socket_error(errno);}
-                else {io.transferred+=static_cast<std::uint32_t>(size);record_network_transfer(!sending && !(io.flags&2)?static_cast<std::uint64_t>(size):0,sending?static_cast<std::uint64_t>(size):0);
+                else {
+                    if(sending)observe_socket_path(fd,io.address,false);
+                    else observe_socket_path(fd,address_bytes(reinterpret_cast<const sockaddr*>(&source)),true);
+                    io.transferred+=static_cast<std::uint32_t>(size);record_network_transfer(!sending && !(io.flags&2)?static_cast<std::uint64_t>(size):0,sending?static_cast<std::uint64_t>(size):0);
                     if(io.addressed && !sending && io.address_pointer && !io.message_pointer){const auto bytes=address_bytes(reinterpret_cast<sockaddr*>(&source));memory.write(GuestAddress{io.address_pointer},bytes);memory.store(GuestAddress{io.address_size_pointer},32,bytes.size());}
                     if(!io.error && socket.type==SOCK_STREAM && (sending || (io.flags&8)) && size && io.transferred<io.data.size())continue;
                 }

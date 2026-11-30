@@ -24,6 +24,9 @@ struct FileMetadata {
     std::uint64_t allocation_size{};
     std::uint32_t reparse_tag{};
     std::uint64_t valid_data_size{};
+    std::uint64_t compressed_file_size() const noexcept {
+        return (attributes & (0x200U|0x800U)) ? allocation_size : size;
+    }
     bool operator==(const FileMetadata&) const = default;
 };
 struct FileInformation {

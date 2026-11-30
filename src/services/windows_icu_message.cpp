@@ -1,6 +1,8 @@
 #include "x64arm/windows_services.hpp"
 #include "icu_guest_abi.hpp"
 #include "icu_message_format.hpp"
+#include "icu_transliteration.hpp"
+#include "icu_set_state.hpp"
 #include <cstring>
 
 namespace x64arm {
@@ -19,19 +21,28 @@ static_assert(sizeof(UParseError)==72 && offsetof(UParseError,postContext)==40);
 struct IcuMessageState {
     std::map<std::uint64_t,Message> objects;
     std::uint64_t empty_locale{};
+    std::unique_ptr<icu_transliteration::State> transliteration;
 };
 
 std::span<const WindowsServiceDescriptor> icu_message_service_descriptors(){
     static constexpr WindowsServiceDescriptor entries[]{
 #define ICU_MESSAGE_API(name,count) {"icu.dll",#name,count,0,0,0,true},
 #include "icu_message_services.inc"
+#define ICU_TRANS_API ICU_MESSAGE_API
+#include "icu_transliteration_services.inc"
+#undef ICU_TRANS_API
 #undef ICU_MESSAGE_API
+        {"internal-icu-trans","Close",1,0,0,0,true},{"internal-icu-trans","Count",2,0,0,0,true},
+        {"internal-icu-trans","NextW",3,0,0,0,true},{"internal-icu-trans","NextA",3,0,0,0,true},
+        {"internal-icu-trans","Reset",2,0,0,0,true},
     };
     return entries;
 }
 
 std::optional<std::uint32_t> WindowsServices::invoke_icu_message(GuestState& state,GuestMemory& memory,
         const WindowsServiceDescriptor& service){
+    if(service.symbol.starts_with("utrans_") || service.family=="internal-icu-trans")
+        return invoke_icu_transliteration(state,memory,service);
     const WindowsCall call(state,memory,service);
     const auto name=service.symbol;
     const auto finish=[&](std::uint64_t result=0){
@@ -187,4 +198,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_icu_message(GuestState& sta
         return done(failure_result);
     }
 }
+
+#include "windows_icu_transliteration.inc"
 }

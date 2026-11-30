@@ -1,4 +1,5 @@
 #include "ansi_codepage.hpp"
+#include "sspi_identity_storage.hpp"
 #include "sandbox_certificate_roots.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
@@ -185,6 +186,8 @@ std::span<const WindowsServiceDescriptor> tls_service_descriptors() {
         {"secur32.dll","InitSecurityInterfaceW",0},{"secur32.dll","InitSecurityInterfaceA",0},
         {"secur32.dll","QueryCredentialsAttributesA",3,0,0,0x2},{"secur32.dll","QueryCredentialsAttributesW",3,0,0,0x2},
         {"sspicli.dll","QueryCredentialsAttributesExA",4,0,0,0xa},{"sspicli.dll","QueryCredentialsAttributesExW",4,0,0,0xa},
+        {"ntdsapi.dll","DsMakePasswordCredentialsA",4},{"ntdsapi.dll","DsMakePasswordCredentialsW",4},
+        {"ntdsapi.dll","DsFreePasswordCredentials",1},
         {"secur32.dll","SspiEncodeStringsAsAuthIdentity",4},{"secur32.dll","SspiEncodeAuthIdentityAsStrings",4},{"secur32.dll","SspiFreeAuthIdentity",1},
         {"secur32.dll","SspiZeroAuthIdentity",1},{"secur32.dll","SspiLocalFree",1},{"secur32.dll","SspiMarshalAuthIdentity",3},
         {"secur32.dll","SspiUnmarshalAuthIdentity",3,0,0,0x1},{"secur32.dll","SspiPrepareForCredWrite",7}
@@ -216,14 +219,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_tls(GuestState& state,Guest
         }
         arg.return_to(state,table);return std::nullopt;
     }
-    if(symbol.starts_with("Sspi")){
+    if(symbol.starts_with("Sspi") || service.family=="ntdsapi.dll"){
         // SSPI 認證身分輔助函式：不透明身分為 SEC_WINNT_AUTH_IDENTITY_W（UNICODE，結構與字串在同一 LocalAlloc 區塊），可直接交給 AcquireCredentialsHandle；
         // 輸入另接受 SEC_WINNT_AUTH_IDENTITY_EXW（Version 0x200）與 ANSI 旗標。序列化為 SEC_WINNT_AUTH_IDENTITY_EX2（Version 0x201，長度以位元組計），
         // 密碼放在型別 SEC_WINNT_AUTH_DATA_TYPE_PASSWORD 的 SEC_WINNT_AUTH_PACKED_CREDENTIALS。所有輸出以 LocalAlloc 配置，SspiFreeAuthIdentity／SspiLocalFree 以 LocalFree 釋放。
         constexpr std::uint32_t ok=0,no_memory=0x80090300,bad_parameter=0x8009035d;
         const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
         constexpr std::array<std::uint8_t,16> password_type{0x2f,0xc3,0xbf,0x28,0xf6,0x10,0x38,0x47,0x98,0xd1,0x1a,0xc0,0x61,0xdf,0x71,0x6a};
-        struct Identity {std::optional<std::u16string> user,domain,password;};
+        using sspi::Identity;
         const auto local_alloc=[&](std::size_t size)->std::uint64_t{if(size>0x100000)return 0;return nested_service(state,memory,"kernel32.dll","LocalAlloc",{0x40,static_cast<std::uint32_t>(std::max<std::size_t>(size,1))});};
         const auto local_free=[&](std::uint64_t pointer){if(pointer)(void)nested_service(state,memory,"kernel32.dll","LocalFree",{pointer});};
         const auto read_identity=[&](std::uint64_t at)->std::optional<Identity>{
@@ -240,15 +243,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_tls(GuestState& state,Guest
             };
             identity.user=field(0);identity.domain=field(1);identity.password=field(2);return identity;
         };
-        const auto store_identity=[&](const Identity& identity)->std::uint64_t{
-            const unsigned header=x86_?28U:48U;std::size_t size=header;for(const auto* part:{&identity.user,&identity.domain,&identity.password})if(*part)size+=((*part)->size()+1)*2;
-            const auto block=local_alloc(size);if(!block)return 0;std::uint64_t cursor=block+header;
-            const auto put=[&](unsigned index,const std::optional<std::u16string>& text){if(!text)return;memory.write(GuestAddress{cursor},utf16_bytes(*text));
-                memory.store(GuestAddress{block+index*(x86_?8U:16U)},bits,cursor);memory.store(GuestAddress{block+index*(x86_?8U:16U)+unit},32,text->size());cursor+=(text->size()+1)*2;};
-            put(0,identity.user);put(1,identity.domain);put(2,identity.password);memory.store(GuestAddress{block+(x86_?24U:44U)},32,2);return block;
+        const auto store_identity=[&](const Identity& identity){
+            return sspi::store_identity(memory,identity,local_alloc,local_free);
         };
         const auto store_text=[&](const std::u16string& text)->std::uint64_t{const auto block=local_alloc((text.size()+1)*2);if(block)memory.write(GuestAddress{block},utf16_bytes(text));return block;};
         const auto finish=[&](std::uint32_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
+        if (service.family=="ntdsapi.dll") {
+            try {
+                const auto size=[&](std::uint64_t p){return nested_service(state,memory,"kernel32.dll","LocalSize",{p});};
+                return finish(sspi::directory_identity_service(arg,memory,symbol,local_alloc,local_free,size));
+            } catch (const std::bad_alloc&) {return finish(8);}
+              catch (const std::invalid_argument&) {return finish(87);}
+        }
         try{
             if(symbol=="SspiEncodeStringsAsAuthIdentity"){
                 // (pszUserName, pszDomainName, pszPackedCredentialsString, ppAuthIdentity)

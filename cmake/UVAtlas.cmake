@@ -23,6 +23,60 @@ if(NOT X64ARM_UVATLAS_TYPES_TEXT MATCHES "x64arm: complete geodesic types")
   string(APPEND X64ARM_UVATLAS_TYPES_TEXT "${X64ARM_UVATLAS_LATE_DEFINITIONS}}\n")
   file(WRITE "${X64ARM_UVATLAS_TYPES}" "${X64ARM_UVATLAS_TYPES_TEXT}")
 endif()
+# UVAtlasPartitionInt 遇到圖塊數上限時，將演算法算出的數量與伸展率傳回 D3DX 呼叫端。
+set(X64ARM_UVATLAS_WRAPPER "${uvatlas_SOURCE_DIR}/UVAtlas/isochart/UVAtlas.cpp")
+file(READ "${X64ARM_UVATLAS_WRAPPER}" wrapper)
+if(NOT wrapper MATCHES "x64arm: partition chart limit")
+  set(anchor "            falseEdgeAdjacency,\n            options);\n        if (FAILED(hr))\n            return hr;")
+  string(FIND "${wrapper}" "${anchor}" location)
+  if(location LESS 0)
+    message(FATAL_ERROR "UVAtlas 找不到圖塊數上限的錯誤回傳位置")
+  endif()
+  string(REPLACE "            return hr;" [=[        {
+            // x64arm: partition chart limit
+            if (maxChartNumber && numCharts > maxChartNumber)
+            {
+                if (numChartsOut) *numChartsOut = numCharts;
+                if (maxStretchOut) *maxStretchOut = maxChartingStretch;
+            }
+            return hr;
+        }]=] replacement "${anchor}")
+  string(REPLACE "${anchor}" "${replacement}" wrapper "${wrapper}")
+  file(WRITE "${X64ARM_UVATLAS_WRAPPER}" "${wrapper}")
+endif()
+# IMT 取樣依每點的分量數定址，使用有向雙倍面積求梯度，最後輸出面積加權的平均。
+function(x64arm_fix_uvatlas_signal path)
+  file(READ "${path}" source)
+  set(before
+    "double dTotalIMT[3]\;"
+    "pfSignalBase.get() + pCurrFace->dwVertIdx[jj],"
+    "double((*pfIMTArray)[ii]) / d3dArea"
+    ") / f2D\;")
+  set(after
+    "double dTotalIMT[3]{}\;"
+    "pfSignalBase.get() + pCurrFace->dwVertIdx[jj] * dwSignalDimension,"
+    "dTotalIMT[ii] / d3dArea"
+    ") / (2 * f2D)\;")
+  # CMake 的清單以分號分隔，逐項比對時保留 C++ 原有的分號。
+  foreach(index RANGE 0 3)
+    list(GET before ${index} original)
+    list(GET after ${index} fixed)
+    string(FIND "${source}" "${original}" at)
+    if(at GREATER_EQUAL 0)
+      string(REPLACE "${original}" "${fixed}" source "${source}")
+      set(changed TRUE)
+    else()
+      string(FIND "${source}" "${fixed}" at)
+      if(at LESS 0)
+        message(FATAL_ERROR "UVAtlas IMT 找不到預期的取樣或積分算式")
+      endif()
+    endif()
+  endforeach()
+  if(changed)
+    file(WRITE "${path}" "${source}")
+  endif()
+endfunction()
+x64arm_fix_uvatlas_signal("${uvatlas_SOURCE_DIR}/UVAtlas/isochart/imtcomputation.cpp")
 file(GLOB X64ARM_UVATLAS_SOURCES "${uvatlas_SOURCE_DIR}/UVAtlas/geodesics/*.cpp" "${uvatlas_SOURCE_DIR}/UVAtlas/isochart/*.cpp")
 add_library(x64arm_uvatlas STATIC ${X64ARM_UVATLAS_SOURCES} "${PROJECT_SOURCE_DIR}/src/services/d3dx_atlas.cpp")
 target_include_directories(x64arm_uvatlas SYSTEM PRIVATE "${uvatlas_SOURCE_DIR}/UVAtlas/inc")

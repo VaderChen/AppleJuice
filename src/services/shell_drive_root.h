@@ -1,5 +1,7 @@
 #pragma once
 
+#include "shell_unc_path.h"
+
 static inline unsigned long long shell_build_drive_root(void *ctx, unsigned long long path,
     unsigned unit, unsigned drive, void (*write_unit)(void *, unsigned long long, unsigned, unsigned))
 {
@@ -27,4 +29,13 @@ static inline int shell_drive_number(void *ctx, unsigned long long path, unsigne
     if (letter >= 'a' && letter <= 'z') return (int)(letter - 'a');
     if (letter >= 'A' && letter <= 'Z') return (int)(letter - 'A');
     return -1;
+}
+
+/* UNC 可直接判定；磁碟機代號須查詢目前使用者的網路連線。 */
+enum { ShellNetworkUNC = -2 };
+static inline int shell_network_drive(void *ctx, unsigned long long path, unsigned unit,
+    unsigned (*read_unit)(void *, unsigned long long, unsigned))
+{
+    if (shell_unc_query(ctx, path, unit, ShellUNC, read_unit)) return ShellNetworkUNC;
+    return shell_drive_number(ctx, path, unit, read_unit);
 }

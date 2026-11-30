@@ -164,11 +164,28 @@ inline constexpr ForwardedExportName managed_collation[]{
     {"?_Wcsxfrm@@YA_KPEAG0PEBG1PEBU_Collvec@@@Z",2,"_Wcsxfrm"},
     {"?_Wcsxfrm@@YA_KPEA_W0PEB_W1PEBU_Collvec@@@Z",2,"_Wcsxfrm"},
 };
+// VC8 混合模式的浮點輔助函式以 cdecl 進入同版原生 STL。
+// Windows 的 long double 與 double 同寬；保留各自的修飾名稱及指標 ABI。
+inline constexpr ForwardedExportName managed_xmath[]{
+    {"?_Cosh@@YANNN@Z",3,"_Cosh"},
+    {"?_Exp@@YAFPANNF@Z",1,"_Exp"},
+    {"?_Exp@@YAFPEANNF@Z",2,"_Exp"},
+    {"?_FCosh@@YAMMM@Z",3,"_FCosh"},
+    {"?_FExp@@YAFPAMMF@Z",1,"_FExp"},
+    {"?_FExp@@YAFPEAMMF@Z",2,"_FExp"},
+    {"?_FSinh@@YAMMM@Z",3,"_FSinh"},
+    {"?_LCosh@@YAOOO@Z",3,"_LCosh"},
+    {"?_LExp@@YAFPAOOF@Z",1,"_LExp"},
+    {"?_LExp@@YAFPEAOOF@Z",2,"_LExp"},
+    {"?_LSinh@@YAOOO@Z",3,"_LSinh"},
+    {"?_Sinh@@YANNN@Z",3,"_Sinh"},
+};
 inline constexpr ForwardedExportName managed_wide_properties[]{{"towctrans",3},{"wctrans",3},{"wctype",3}};
 inline constexpr ForwardedExportName managed_uncaught[]{{"?_uncaught_exception_m@std@@YA_NXZ",3,"__uncaught_exception"}};
 inline constexpr ForwardedExports managed_facet_forwarders[]{
     {"msvcm80.dll","msvcr80.dll",managed_uncaught},
     {"msvcm80.dll","msvcp80.dll",managed_wide_properties},
+    {"msvcm80.dll","msvcp80.dll",managed_xmath},
     {"msvcm80.dll","msvcp80.dll",managed_ctype},
     {"msvcm80.dll","msvcp80.dll",managed_conversion},
     {"msvcm80.dll","msvcp80.dll",managed_collation},
@@ -354,7 +371,27 @@ inline constexpr ForwardedExportName kernel_nls_shared[]{
     {"NlsAnsiCodePage",3},{"NlsMbCodePageTag",3},{"NlsMbOemCodePageTag",3}
 };
 inline constexpr ForwardedExports kernel_nls_forwarders[]{{"ntoskrnl.exe","ntdll.dll",kernel_nls_shared}};
-inline constexpr std::span<const ForwardedExports> builtin_forwarder_tables[]{kernel_nls_forwarders,driver_string_forwarders,kernel_cng_forwarders,icmp_query_forwarders,net_management_forwarders,shell_ordinal_forwarders,d3dx10_forwarders,crt_forwarders,wmi_trace_forwarders,urlmon_property_forwarders,managed_facet_forwarders,codecvt_id_forwarders,unicows_forwarders,updspapi_forwarders,mscat32_forwarders,cryptdll_forwarders,comctl_string_forwarders,rich_edit_forwarders,olepro_forwarders,sspi_credential_forwarders,vcomp_legacy_forwarders,wsock32_exports::forwarders};
+inline constexpr ForwardedExportName cm_range_names[]{
+    {"CM_Add_Range",3},
+    {"CM_Create_Range_List",3},
+    {"CM_Delete_Range",3},
+    {"CM_Dup_Range_List",3},
+    {"CM_Find_Range",3},
+    {"CM_First_Range",3},
+    {"CM_Free_Range_List",3},
+    {"CM_Intersect_Range_List",3},
+    {"CM_Invert_Range_List",3},
+    {"CM_Merge_Range_List",3},
+    {"CM_Next_Range",3},
+    {"CM_Test_Range_Available",3},
+};
+inline constexpr ForwardedExports cm_range_forwarders[]{
+    {"cfgmgr32.dll","applejuice-cm-range.dll",cm_range_names},
+    {"setupapi.dll","cfgmgr32.dll",cm_range_names}
+};
+inline constexpr ForwardedExportName ddraw_clipper_names[]{{"DirectDrawCreateClipper",3}};
+inline constexpr ForwardedExports ddraw_clipper_forwarders[]{{"ddraw.dll","applejuice-ddraw.dll",ddraw_clipper_names}};
+inline constexpr std::span<const ForwardedExports> builtin_forwarder_tables[]{cm_range_forwarders,ddraw_clipper_forwarders,kernel_nls_forwarders,driver_string_forwarders,kernel_cng_forwarders,icmp_query_forwarders,net_management_forwarders,shell_ordinal_forwarders,d3dx10_forwarders,crt_forwarders,wmi_trace_forwarders,urlmon_property_forwarders,managed_facet_forwarders,codecvt_id_forwarders,unicows_forwarders,updspapi_forwarders,mscat32_forwarders,cryptdll_forwarders,comctl_string_forwarders,rich_edit_forwarders,olepro_forwarders,sspi_credential_forwarders,vcomp_legacy_forwarders,wsock32_exports::forwarders};
 
 inline std::span<const ForwardedExports> builtin_forwarders(std::string_view source){
     for(const auto table:builtin_forwarder_tables){

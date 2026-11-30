@@ -31,6 +31,36 @@ static void* search(const void* key, const void* base, unsigned* count, Size wid
 #define ENTRY __declspec(dllexport)
 __declspec(dllimport) void __cdecl free(void*);
 
+/* VC8～VC12 的靜態入口由呼叫端清理參數，Win32 成員則從 ECX 取 this。
+   快取與宿主第一次反修飾、模組卸載時使用的客體欄位相同。 */
+typedef struct { void* vtable; const char* cached; } LegacyTypeInfo;
+typedef const char* (__cdecl *TypeInfoName)(LegacyTypeInfo*, void*);
+typedef void (__cdecl *TypeInfoDestroy)(LegacyTypeInfo*);
+typedef struct { TypeInfoName name; TypeInfoDestroy destroy; } TypeInfoServices;
+ENTRY __attribute__((section(".rdata$typeinfo"))) const volatile TypeInfoServices typeInfoServices = {0, 0};
+ENTRY const char* __cdecl typeInfoName(LegacyTypeInfo* type, void* root) {
+    const char* name = __atomic_load_n(&type->cached, __ATOMIC_ACQUIRE);
+    return name ? name : typeInfoServices.name(type, root);
+}
+ENTRY void __cdecl typeInfoDestroy(LegacyTypeInfo* type) {
+    if (__atomic_load_n(&type->cached, __ATOMIC_ACQUIRE)) typeInfoServices.destroy(type);
+}
+#ifdef __i386__
+#define TYPEINFO_MEMBER __attribute__((thiscall))
+#else
+#define TYPEINFO_MEMBER
+#endif
+ENTRY const char* TYPEINFO_MEMBER typeInfoMemberName(LegacyTypeInfo* type, void* root) {
+    return typeInfoName(type, root);
+}
+ENTRY const char* TYPEINFO_MEMBER typeInfoMemberNameNoRoot(LegacyTypeInfo* type) {
+    return typeInfoName(type, 0);
+}
+ENTRY void* TYPEINFO_MEMBER typeInfoMemberDestroy(LegacyTypeInfo* type) {
+    typeInfoDestroy(type);
+    return type;
+}
+
 /* _malloca 在資料前保留兩個指標寬度，第一個 DWORD 指定配置來源。 */
 ENTRY void __cdecl frameFreea(void* data) {
     if (!data) return;

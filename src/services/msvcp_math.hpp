@@ -32,7 +32,8 @@ template<class T> std::int16_t scaled_exp(T& x,T y,int eoff){
     x=static_cast<T>(std::scalbn(static_cast<double>(y)*std::exp(reduced),power+eoff));
     const auto code=float_class(x);
     if(!code)x=std::copysign(T{},y);else if(code==1)x=std::copysign(infinity,y);
-    return code;
+    // _Exp 沿用 _Dscale 的狀態碼：任何有限非零結果（含次正規數）均回傳 -1。
+    return code<0?-1:code;
 }
 // e^-x 相對 e^x 小於一個最低有效位的門檻：(有效位數＋2)/2·ln2。
 template<class T> inline constexpr T exponential_negligible=sizeof(T)==4?static_cast<T>(9.01091):static_cast<T>(18.7149);

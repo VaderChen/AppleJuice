@@ -1,0 +1,3 @@
+LIBRARY applejuice-ddraw.dll
+EXPORTS
+    DirectDrawCreateClipper

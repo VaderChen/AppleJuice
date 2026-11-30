@@ -12,6 +12,12 @@ std::uint64_t WindowsServices::acquire_wait_worker(const GuestState& state,Guest
     if(!handle)return 0;
     const auto worker=thread_id(handle);runtime_.process_thread_handles.erase(handle);return worker;
 }
+std::uint64_t WindowsServices::create_queue_timer(const QueueTimer& timer){
+    if(queue_timers_.size()>=4096)return 0;
+    const auto handle=next_timer_queue_handle_++;
+    queue_timers_.emplace(handle,timer);
+    return handle;
+}
 void WindowsServices::collect_timer_queues(){
     const auto signal=[&](std::uint64_t handle){
         if(const auto event=runtime_.wait_objects.find(handle);event!=runtime_.wait_objects.end())event->second.set_signal(true);
@@ -107,10 +113,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_timer_queue(GuestState& sta
             // Vista 之後 I/O-thread 位元被忽略；timer-thread APC、權杖移交及調整池上限尚未提供。
             if(u32(6)&~0x99U)return finish(0,50);
             memory.check(GuestAddress{arg(0)},x86_?4:8,Access::Write);memory.check(GuestAddress{arg(2)},1,Access::Execute);
-            if(queue_timers_.size()>=4096)return finish(0,8);
             QueueTimer timer;timer.queue=queue;timer.callback=arg(2);timer.parameter=arg(3);timer.period=u32(5);timer.flags=u32(6);
             timer.deadline=runtime_.clock_ticks+std::uint64_t{u32(4)}*10000;
-            const auto handle=next_timer_queue_handle_++;queue_timers_.emplace(handle,timer);memory.store(GuestAddress{arg(0)},x86_?32:64,handle);return finish(1);
+            const auto handle=create_queue_timer(timer);if(!handle)return finish(0,8);
+            memory.store(GuestAddress{arg(0)},x86_?32:64,handle);return finish(1);
         }
         const auto found=queue_timers_.find(arg(1));
         if(found==queue_timers_.end() || found->second.queue!=queue || found->second.closing)return finish(0,6);

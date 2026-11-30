@@ -1,11 +1,16 @@
 #include "x64arm/windows_services.hpp"
 #include "ldap_api.hpp"
+#include "adsi_memory.hpp"
 #include "guest_heap_inspection.hpp"
 #include <algorithm>
 
 namespace x64arm {
 std::span<const WindowsServiceDescriptor> heap_service_descriptors(){
-    static constexpr WindowsServiceDescriptor table[]{{"kernel32.dll","HeapCompact",2,0,0,2},{"crt","_get_heap_handle",0},{"crt","_heapchk",0},{"crt","_heapmin",0},{"crt","_heapwalk",1},{"crt","_heapset",1}};return table;
+    static constexpr WindowsServiceDescriptor table[]{{"kernel32.dll","HeapCompact",2,0,0,2},{"crt","_get_heap_handle",0},{"crt","_heapchk",0},{"crt","_heapmin",0},{"crt","_heapwalk",1},{"crt","_heapset",1},
+        {"activeds.dll","AllocADsMem",1,0,0,1},{"activeds.dll","FreeADsMem",1},
+        {"activeds.dll","ReallocADsMem",3,0,0,6},{"activeds.dll","AllocADsStr",1},
+        {"activeds.dll","FreeADsStr",1},{"activeds.dll","ReallocADsStr",2},
+        {"activeds.dll","ADsEncodeBinaryData",3,0,0,2},{"activeds.dll","ADsDecodeBinaryData",3}};return table;
 }
 bool WindowsServices::validate_heap(GuestMemory& memory,std::uint64_t heap,std::uint64_t pointer) const{
     if(heap!=process_heap && !runtime_.private_heaps.contains(heap))return false;
@@ -50,6 +55,18 @@ bool WindowsServices::for_each_free_heap_page(GuestMemory& memory,const std::fun
     return true;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_heap(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if (service.family == "activeds.dll") {
+        const WindowsCall arg(state, memory, service);
+        const auto result = adsi::memory_call(memory, arg, service.symbol, x86_,
+            [&](std::uint64_t size) { return allocate_heap(memory, size); },
+            [&](std::uint64_t pointer) { return free_heap(memory, pointer, state); },
+            [&](std::uint64_t pointer) {
+                const auto block = allocations_.find(pointer);
+                return block == allocations_.end() ? std::size_t{0} : block->second;
+            });
+        arg.return_to(state, result);
+        return std::nullopt;
+    }
     if(service.family=="crt"){
         const WindowsCall arg(state,memory,service);
         if(service.symbol=="_heapwalk"){
@@ -162,6 +179,9 @@ bool WindowsServices::await_heap_service(GuestState& state,GuestMemory& memory,c
     const bool explicit_heap=name=="HeapCompact" || name=="HeapLock" || name=="HeapDestroy" || name=="HeapAlloc" || name=="HeapReAlloc" || name=="HeapFree" || name=="HeapSize" || name=="HeapValidate" || name=="HeapWalk" || name=="HeapSetInformation" || name=="HeapQueryInformation";
     // 這些入口共用本引擎的 process heap，不能在另一執行緒持有 HeapLock 時穿越。
     static constexpr std::string_view process_allocators[]{
+        "AllocADsMem","FreeADsMem","ReallocADsMem","AllocADsStr","FreeADsStr","ReallocADsStr",
+        "ADsEncodeBinaryData","ADsDecodeBinaryData",
+        "ADsBuildVarArrayStr","ADsBuildVarArrayInt",
         "malloc","calloc","realloc","free","_aligned_malloc","_aligned_realloc","_aligned_free","_aligned_offset_malloc","_aligned_offset_realloc","_aligned_recalloc","_aligned_offset_recalloc","_aligned_msize","_strdup","_wcsdup","_heapchk","_heapmin","_heapwalk","_heapset",
         "setlocale","_wsetlocale","localeconv","_Getdays","_Getmonths","_W_Getdays","_W_Getmonths","_Gettnames","_W_Gettnames",
         "_tempnam","_wtempnam","tmpnam","_wtmpnam","tmpnam_s","_wtmpnam_s",
