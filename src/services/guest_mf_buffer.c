@@ -22,7 +22,7 @@ EXPORT BufferRelease(void* self){
     if(!refs)((One)PTR(self,MF_BUFFER_DESTROY))(self);return refs;
 }
 EXPORT BufferQueryInterface(void* self,const unsigned char* iid,void** output){
-    if(!*CELL(self,MF_BUFFER_PLAIN))return ((Query)PTR(self,MF_BUFFER_QUERY_HOST))(self,iid,output);
+    if(*CELL(self,MF_BUFFER_MODE)!=MF_BUFFER_LINEAR)return ((Query)PTR(self,MF_BUFFER_QUERY_HOST))(self,iid,output);
     if(!output)return 0x80004003U;
     if(!iid)return 0x80004003U;
     const int known=equal(iid,mf_buffer_iunknown)||equal(iid,mf_buffer_interface);
@@ -30,7 +30,8 @@ EXPORT BufferQueryInterface(void* self,const unsigned char* iid,void** output){
     BufferAddRef(self);*output=self;return 0;
 }
 EXPORT B_Lock(void* self,void** data,Word* maximum,Word* length){
-    if(!*CELL(self,MF_BUFFER_PLAIN))return ((Lock)PTR(self,MF_BUFFER_LOCK_HOST))(self,data,maximum,length);
+    if(*CELL(self,MF_BUFFER_MODE)==MF_BUFFER_EVR_SURFACE)return 0x80004001U;
+    if(*CELL(self,MF_BUFFER_MODE)!=MF_BUFFER_LINEAR)return ((Lock)PTR(self,MF_BUFFER_LOCK_HOST))(self,data,maximum,length);
     if(!data)return 0x80004003U;
     /* 寫入探測先於計數變更，保留錯誤指標造成存取例外時的狀態。 */
     void* old=*(void* volatile*)data;*(void* volatile*)data=old;
@@ -45,7 +46,8 @@ EXPORT B_Lock(void* self,void** data,Word* maximum,Word* length){
     return 0;
 }
 EXPORT B_Unlock(void* self){
-    if(!*CELL(self,MF_BUFFER_PLAIN))return ((One)PTR(self,MF_BUFFER_UNLOCK_HOST))(self);
+    if(*CELL(self,MF_BUFFER_MODE)==MF_BUFFER_EVR_SURFACE)return 0x80004001U;
+    if(*CELL(self,MF_BUFFER_MODE)!=MF_BUFFER_LINEAR)return ((One)PTR(self,MF_BUFFER_UNLOCK_HOST))(self);
     Word locks=__atomic_load_n(CELL(self,MF_BUFFER_LOCKS),__ATOMIC_SEQ_CST);
     do {if(!locks)return 0x80070057U;}
     while(!__atomic_compare_exchange_n(CELL(self,MF_BUFFER_LOCKS),&locks,locks-1,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST));
@@ -55,9 +57,10 @@ EXPORT B_GetCurrentLength(void* self,Word* result){
     if(!result)return 0x80004003U;*result=__atomic_load_n(CELL(self,MF_BUFFER_LENGTH),__ATOMIC_SEQ_CST);return 0;
 }
 EXPORT B_GetMaxLength(void* self,Word* result){
+    if(*CELL(self,MF_BUFFER_MODE)==MF_BUFFER_EVR_SURFACE)return 0x80004001U;
     if(!result)return 0x80004003U;*result=*CELL(self,MF_BUFFER_MAXIMUM);return 0;
 }
 EXPORT B_SetCurrentLength(void* self,Word length){
-    if(length>*CELL(self,MF_BUFFER_MAXIMUM))return 0x80070057U;
+    if(*CELL(self,MF_BUFFER_MODE)!=MF_BUFFER_EVR_SURFACE && length>*CELL(self,MF_BUFFER_MAXIMUM))return 0x80070057U;
     __atomic_store_n(CELL(self,MF_BUFFER_LENGTH),length,__ATOMIC_SEQ_CST);return 0;
 }

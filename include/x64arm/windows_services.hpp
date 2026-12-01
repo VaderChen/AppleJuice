@@ -353,6 +353,7 @@ public:
     void restrict_comparison() { runtime_.detach_machine_clock();machine_shutdown_.reset();runtime_.network.external_io=false;shared_tokens_.clear();mutating_shared_token_=0; }
     // 唯讀檢查；名稱須為 loader 使用的小寫 DLL basename。
     bool builtin_module(std::string_view name) const;
+    bool synthetic_module(std::uint64_t base) const;
     bool builtin_pe_export(std::string_view module, std::string_view symbol) const;
     GuestAddress resolve(std::string_view dll, std::string_view symbol) const;
     GuestAddress bind_import(std::string_view dll, std::string_view symbol, bool trap_unresolved);

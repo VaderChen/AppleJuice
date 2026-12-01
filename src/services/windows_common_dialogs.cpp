@@ -7,6 +7,7 @@
 #include "x64arm/unicode.hpp"
 #include "service_callback_task.hpp"
 #include "avi_preview.hpp"
+#include "builtin_com_registry.hpp"
 #include <algorithm>
 #include <bit>
 #include <charconv>
@@ -25,7 +26,8 @@ std::span<const WindowsServiceDescriptor> common_dialog_service_descriptors() {
         {"msvfw32.dll","GetSaveFileNamePreviewW",1},
         {"comdlg32.dll","CommDlgExtendedError",0},
         {"comdlg32.dll","FindTextA",1},{"comdlg32.dll","FindTextW",1},{"comdlg32.dll","ReplaceTextA",1},{"comdlg32.dll","ReplaceTextW",1},{"internal-find-replace","DialogProc",4},
-        {"comdlg32.dll","DllGetClassObject",3},{"internal-file-dialog-factory","QueryInterface",3},{"internal-file-dialog-factory","AddRef",1},{"internal-file-dialog-factory","Release",1},{"internal-file-dialog-factory","CreateInstance",4},{"internal-file-dialog-factory","LockServer",2},
+        {"comdlg32.dll","DllGetClassObject",3},{"comdlg32.dll","DllRegisterServer",0},{"comdlg32.dll","DllUnregisterServer",0},
+        {"internal-file-dialog-factory","QueryInterface",3},{"internal-file-dialog-factory","AddRef",1},{"internal-file-dialog-factory","Release",1},{"internal-file-dialog-factory","CreateInstance",4},{"internal-file-dialog-factory","LockServer",2},
         {"internal-file-dialog","QueryInterface",3},{"internal-file-dialog","AddRef",1},{"internal-file-dialog","Release",1},{"internal-file-dialog","Show",2},{"internal-file-dialog","SetFileTypes",3},{"internal-file-dialog","SetFileTypeIndex",2},
         {"internal-file-dialog","GetFileTypeIndex",2},{"internal-file-dialog","Advise",3},{"internal-file-dialog","Unadvise",2},{"internal-file-dialog","SetOptions",2},{"internal-file-dialog","GetOptions",2},{"internal-file-dialog","SetDefaultFolder",2},
         {"internal-file-dialog","SetFolder",2},{"internal-file-dialog","GetFolder",2},{"internal-file-dialog","GetCurrentSelection",2},{"internal-file-dialog","SetFileName",2},{"internal-file-dialog","GetFileName",2},{"internal-file-dialog","SetTitle",2},
@@ -39,6 +41,8 @@ std::span<const WindowsServiceDescriptor> common_dialog_service_descriptors() {
 }
 namespace {
 using Kind=GuiCommonDialog::Kind;
+constexpr com_registry::Guid file_open_clsid{0x9c,0x5a,0x1c,0xdc,0x8a,0xe8,0xde,0x4d,0xa5,0xa1,0x60,0xf8,0x2a,0x20,0xae,0xf7};
+constexpr com_registry::Guid file_save_clsid{0xf3,0xe2,0xb4,0xc0,0x21,0xba,0x73,0x47,0x8d,0xba,0x33,0x5e,0xc9,0x46,0xeb,0x8b};
 constexpr unsigned file_name_edit=411,preview_button=418,preview_screen=419;
 struct CommonDialogAbi {
     unsigned size,legacy_size,owner,flags,font,point_size,font_type,min_size,max_size,color,custom_colors;
@@ -196,6 +200,22 @@ void WindowsServices::common_dialog_refresh(std::uint64_t handle){
     present_gui(gui_child(handle,412));present_gui(gui_child(handle,499));
 }
 std::optional<std::uint32_t> WindowsServices::invoke_common_dialog(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if(service.family=="comdlg32.dll" &&
+       (service.symbol=="DllRegisterServer" || service.symbol=="DllUnregisterServer")){
+        if(!runtime_.network.external_io && !registry_file_.empty())throw HostCallFault("比較模式不寫入持久 COM 登錄");
+        static constexpr com_registry::ClassEntry classes[]{
+            {file_open_clsid,u"File Open Dialog",{},{}},
+            {file_save_clsid,u"File Save Dialog",{},{}}
+        };
+        static const com_registry::Catalog catalog;
+        const auto result=com_registry::update(runtime_.registry,registry_file_,registry_store_cache_,
+            registry_view(0,x86_),classes,u"comdlg32.dll",service.symbol=="DllUnregisterServer",
+            runtime_.system_filetime(),&catalog,u"Apartment");
+        if((result.error&0x80000000U)==0)
+            for(const auto& path:result.changed)poll_registry_notifications(true,path,5);
+        WindowsCall(state,memory,service).return_to(state,result.error);
+        return std::nullopt;
+    }
     if(service.symbol=="GetFileNameFromBrowse"){
         return nested_continuation(state,memory,"Shell 開啟檔案",[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
             const WindowsCall call(s,m,service);
@@ -394,9 +414,8 @@ bool WindowsServices::common_dialog_message(GuestMemory& memory,const GuiMessage
 // 與直接向 DLL 取得工廠共用同一流程。
 bool WindowsServices::begin_file_dialog_com(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);if(!arg(0))return false;
-    static constexpr std::array<std::uint8_t,16> open{0x9c,0x5a,0x1c,0xdc,0x8a,0xe8,0xde,0x4d,0xa5,0xa1,0x60,0xf8,0x2a,0x20,0xae,0xf7},
-        save{0xf3,0xe2,0xb4,0xc0,0x21,0xba,0x73,0x47,0x8d,0xba,0x33,0x5e,0xc9,0x46,0xeb,0x8b},factory_iid{1,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
-    std::array<std::uint8_t,16> clsid{};memory.read(GuestAddress{arg(0)},clsid);if(clsid!=open && clsid!=save)return false;
+    static constexpr com_registry::Guid factory_iid{1,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
+    com_registry::Guid clsid{};memory.read(GuestAddress{arg(0)},clsid);if(clsid!=file_open_clsid && clsid!=file_save_clsid)return false;
     const bool create=service.symbol=="CoCreateInstance";const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);const auto output=arg(4);
     const auto done=[&](std::uint64_t hr){arg.return_to(state,hr&UINT32_MAX);return true;};
     if(!output)return done(0x80004003U);memory.store(GuestAddress{output},bits,0);if(!arg(3))return done(0x80070057U);

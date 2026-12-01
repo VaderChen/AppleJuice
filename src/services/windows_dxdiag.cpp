@@ -12,6 +12,7 @@
 #include "x64arm/processor_information.hpp"
 #include "x64arm/windows_version.hpp"
 #include "dxdiag_interfaces.hpp"
+#include "builtin_com_registry.hpp"
 #include "virtual_firmware.hpp"
 #include "windows_display_identity.hpp"
 #include <algorithm>
@@ -52,6 +53,7 @@ struct DxDiagState {
 std::span<const WindowsServiceDescriptor> dxdiag_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"dxdiagn.dll","DllGetClassObject",3},{"dxdiagn.dll","DllCanUnloadNow",0},
+        {"dxdiagn.dll","DllRegisterServer",0},{"dxdiagn.dll","DllUnregisterServer",0},
         {"internal-dxdiag-factory","QueryInterface",3},{"internal-dxdiag-factory","AddRef",1},{"internal-dxdiag-factory","Release",1},
         {"internal-dxdiag-factory","CreateInstance",4},{"internal-dxdiag-factory","LockServer",2},
         {"internal-dxdiag-provider","QueryInterface",3},{"internal-dxdiag-provider","AddRef",1},{"internal-dxdiag-provider","Release",1},
@@ -64,6 +66,22 @@ std::span<const WindowsServiceDescriptor> dxdiag_service_descriptors(){
 }
 
 std::optional<std::uint32_t> WindowsServices::invoke_dxdiag(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if(service.family=="dxdiagn.dll" &&
+       (service.symbol=="DllRegisterServer" || service.symbol=="DllUnregisterServer")){
+        if(!runtime_.network.external_io && !registry_file_.empty())throw HostCallFault("比較模式不寫入持久 COM 登錄");
+        static constexpr com_registry::ClassEntry classes[]{
+            {dxdiag::clsid_provider,u"DxDiagProvider Class",u"DxDiag.DxDiagProvider.1",u"DxDiag.DxDiagProvider"}
+        };
+        // 撤銷時保留仍由其他元件或使用者擁有的值與子鍵。
+        static const com_registry::Catalog catalog;
+        const auto result=com_registry::update(runtime_.registry,registry_file_,registry_store_cache_,
+            registry_view(0,x86_),classes,u"dxdiagn.dll",service.symbol=="DllUnregisterServer",
+            runtime_.system_filetime(),&catalog,u"Apartment");
+        if((result.error&0x80000000U)==0)
+            for(const auto& path:result.changed)poll_registry_notifications(true,path,5);
+        WindowsCall(state,memory,service).return_to(state,result.error);
+        return std::nullopt;
+    }
     if(!dxdiag_)dxdiag_=std::make_shared<DxDiagState>();
     auto& dx=*dxdiag_;
     const WindowsCall arg(state,memory,service);const auto symbol=service.symbol;const auto family=service.family;

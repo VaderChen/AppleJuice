@@ -4,6 +4,7 @@
 #include <numeric>
 #include "mf_interfaces.hpp"
 #include "mf_image_layout.h"
+#include "mf_video_layout.h"
 #include "mf_fp16_layout.h"
 #include "guest_mf_image.hpp"
 #include "guest_mf_image_code.hpp"
@@ -153,7 +154,7 @@ public:
 };
 // MFCreateVideoSampleAllocatorEx 的樣本池：owned 是配置器建立且仍歸它管理的樣本，free 是參照歸零後回收的閒置樣本。
 struct SamplePool {std::vector<std::uint64_t> free;std::set<std::uint64_t> owned;std::uint64_t manager{},notify{},type{};
-    std::uint32_t maximum{},width{},height{},code{},format{},bind{},usage{},misc{};bool initialized{},bottom_up{};};
+    std::uint32_t maximum{},width{},height{},code{},format{},bind{},usage{},misc{};bool initialized{},bottom_up{},legacy{},configuring{};};
 struct Object {
     mf::Kind kind{};BufferCell<32> refs{1};std::map<mf::Kind,std::uint64_t> pointers;std::map<Guid,Value> attributes;
     std::uint64_t allocation{},parent{},state{},callback{},result_object{},queue_owner{};BufferCell<64> data{};
@@ -188,7 +189,9 @@ struct Object {
     // MFCreateSystemTimeSource：state 為 MFCLOCK_STATE（0 無效、1 執行、2 停止、3 暫停），clock／system 是最近一次轉換時的時鐘與系統時間。
     struct Timing {std::uint32_t state{};std::int64_t clock{},system{};float rate{1};} timing;
     // IMFTrackedSample（tracked 為 MFCreateTrackedSample 建立）與樣本池歸屬。
-    bool tracked{};std::uint64_t tracker{},tracker_state{},pool_owner{};std::shared_ptr<SamplePool> pool;
+    bool tracked{},evr_sample{},surface_reference{},evr_memory_buffer{};
+    std::optional<std::pair<std::uint64_t,std::uint64_t>> desired_time;
+    std::uint64_t tracker{},tracker_state{},pool_owner{};std::shared_ptr<SamplePool> pool;
     // MFCreateD3D12SynchronizationObject：就緒與釋放各一個 ID3D12Fence，數值單調遞增。
     struct D3D12Sync {std::uint64_t device{},ready{},release{},ready_value{},release_value{};};std::shared_ptr<D3D12Sync> d3d12;
 };
@@ -196,6 +199,13 @@ struct Entry {std::shared_ptr<Object> object;mf::Kind kind;};
 }
 struct MediaFoundationState {
     std::map<std::uint64_t,Entry> objects;std::map<mf::Kind,std::uint64_t> tables;
+    // 已配發的樣本仍歸呼叫者；只收回閒置樣本與配置器持有的媒體型別。
+    auto retire_sample_pool(SamplePool& pool){
+        for(const auto p:pool.owned)if(const auto f=objects.find(p);f!=objects.end())f->second.object->pool_owner=0;
+        auto idle=std::exchange(pool.free,{});pool.owned.clear();
+        for(const auto p:idle)objects.at(p).object->refs=1;
+        pool.initialized=false;return std::pair{std::move(idle),std::exchange(pool.type,0)};
+    }
     std::vector<std::uint32_t> startups;
     std::uint32_t rt_startups{};
     bool platform_stopping{};
@@ -419,6 +429,8 @@ std::span<const WindowsServiceDescriptor> media_foundation_service_descriptors()
             {"internal-mf","PlatformDrain",0},{"internal-mf","PlatformStop",0},
             {"mfplat.dll","MFGetSystemTime",0},{"mfplat.dll","MFFrameRateToAverageTimePerFrame",3,0,0,3},
             {"mfplat.dll","MFGetStrideForBitmapInfoHeader",3,0,0,3},{"mfplat.dll","MFGetPlaneSize",4,0,0,7},
+            {"mfplat.dll","MFCalculateBitmapImageSize",4,0,0,2},{"mfplat.dll","MFConvertColorInfoFromDXVA",2,0,0,2},
+            {"mfplat.dll","MFGetUncompressedVideoFormat",1},{"evr.dll","MFIsFormatYUV",1,0,0,1},
             {"mfplat.dll","MFCalculateImageSize",4,0,0,6},{"mfplat.dll","MFCopyImage",6,0,0,0x3a},
             {"mfplat.dll","MFConvertFromFP16Array",3,0,0,4},{"mfplat.dll","MFConvertToFP16Array",3,0,0,4},
             {"mfplat.dll","MFCreateAttributes",2,0,0,2},{"mfplat.dll","MFCreateMediaType",1},
@@ -449,6 +461,9 @@ std::span<const WindowsServiceDescriptor> media_foundation_service_descriptors()
             {"mfplat.dll","MFCreatePathFromURL",2},
             {"mfplat.dll","MFCreateVideoMediaTypeFromSubtype",2},{"mfplat.dll","MFCreateVideoMediaType",2},{"mfplat.dll","MFCreateAudioMediaType",2},
             {"mfplat.dll","MFCreateVideoMediaTypeFromVideoInfoHeader",8,0x20,0,0x1e},{"mfplat.dll","MFInitMediaTypeFromVideoInfoHeader",4,0,0,4},
+            {"mfplat.dll","MFCreateVideoMediaTypeFromVideoInfoHeader2",5,0x4,0,0x2},
+            {"mfplat.dll","MFCreateVideoMediaTypeFromBitMapInfoHeader",9,0x70,0,0x8e},
+            {"mfplat.dll","MFCreateVideoMediaTypeFromBitMapInfoHeaderEx",10,0x20,0,0x1de},
             {"mfplat.dll","MFInitMediaTypeFromVideoInfoHeader2",4,0,0,4},{"mfplat.dll","MFInitMediaTypeFromMPEG1VideoInfo",4,0,0,4},{"mfplat.dll","MFInitMediaTypeFromMPEG2VideoInfo",4,0,0,4},
             {"mfplat.dll","MFInitMediaTypeFromMFVideoFormat",3,0,0,4},{"mfplat.dll","MFInitMediaTypeFromAMMediaType",2},{"mfplat.dll","MFInitAMMediaTypeFromMFMediaType",3,0,2},
             {"mfplat.dll","MFCreateAMMediaTypeFromMFMediaType",3,0,2},{"mfplat.dll","MFCreateMFVideoFormatFromMFMediaType",3},{"mfplat.dll","MFCreateMediaTypeFromRepresentation",3,0,1},
@@ -457,7 +472,7 @@ std::span<const WindowsServiceDescriptor> media_foundation_service_descriptors()
             {"mfplat.dll","MFBeginCreateFile",7,0,0,7},{"mfplat.dll","MFEndCreateFile",2},{"mfplat.dll","MFCancelCreateFile",1},{"mfplat.dll","MFCreateTempFile",4,0,0,7},
             {"mfplat.dll","MFCreate2DMediaBuffer",5,0,0,0xf},{"mfplat.dll","MFCreateMediaBufferFromMediaType",5,0x2,0,0xc},{"mfplat.dll","MFCreateLegacyMediaBufferOnMFMediaBuffer",4,0,0,4},
             {"mfplat.dll","CreatePropertyStore",1},{"mfplat.dll","MFCreateTransformActivate",1},{"mfplat.dll","MFCreateMFByteStreamWrapper",2},
-            {"mfplat.dll","MFGetPluginControl",1},{"mfplat.dll","MFCreateSystemTimeSource",1},{"mfplat.dll","MFCreateTrackedSample",1},{"mfplat.dll","MFCreateD3D12SynchronizationObject",3},{"mfplat.dll","MFCreateDXSurfaceBuffer",4,0,0,4},{"mfplat.dll","MFJoinWorkQueue",3,0,0,1},{"mfplat.dll","MFUnjoinWorkQueue",2,0,0,1},{"mfplat.dll","MFRegisterLocalSchemeHandler",2},{"mfplat.dll","MFRegisterLocalByteStreamHandler",3},
+            {"mfplat.dll","MFGetPluginControl",1},{"mfplat.dll","MFCreateSystemTimeSource",1},{"mfplat.dll","MFCreateTrackedSample",1},{"evr.dll","MFCreateVideoSampleFromSurface",2},{"evr.dll","MFCreateVideoSampleAllocator",2},{"mfplat.dll","MFCreateD3D12SynchronizationObject",3},{"mfplat.dll","MFCreateDXSurfaceBuffer",4,0,0,4},{"mfplat.dll","MFJoinWorkQueue",3,0,0,1},{"mfplat.dll","MFUnjoinWorkQueue",2,0,0,1},{"mfplat.dll","MFRegisterLocalSchemeHandler",2},{"mfplat.dll","MFRegisterLocalByteStreamHandler",3},
             {"internal-mf","ResolverDeliver",4,0,0,0xc},{"mfplat.dll","MFCreateVideoSampleAllocatorEx",2},
             {"internal-mf","TimedFire",2,0,0,2},{"internal-mf","PeriodicFire",2,0,0,2},{"internal-mf","QueueDone",1,0,0,1},{"internal-mf","MmcssEnter",1,0,0,1},{"internal-mf","MmcssLeave",1,0,0,1},
             {"mfplat.dll","MFBeginRegisterWorkQueueWithMMCSS",5,0,0,5},{"mfplat.dll","MFBeginRegisterWorkQueueWithMMCSSEx",6,0,0,0xd},
@@ -466,7 +481,7 @@ std::span<const WindowsServiceDescriptor> media_foundation_service_descriptors()
             {"mfplat.dll","MFRegisterPlatformWithMMCSS",3,0,0,4},{"mfplat.dll","MFUnregisterPlatformFromMMCSS",0},
             {"internal-mf","BufferDestroy",1},{"internal-mf","B_LockHost",4},{"internal-mf","B_UnlockHost",1}};
         std::set<std::string_view> names;const auto append=[&](const auto& methods){for(const auto& m:methods)if(names.insert(m.name).second)result.push_back({"internal-mf",m.name,m.args,m.wide,m.aggregate,m.narrow});};
-        append(mf::common);for(unsigned k=0;k<=mf::D3D12SyncObject;++k)append(mf::methods(static_cast<mf::Kind>(k)));
+        append(mf::common);for(unsigned k=0;k<=mf::DesiredSample;++k)append(mf::methods(static_cast<mf::Kind>(k)));
         return result;
     }();return table;
 }
@@ -501,6 +516,44 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
         return std::nullopt;
     }
     // 純影像工具保留完整宿主回退，不配置 COM／解碼器狀態。
+    if(service.symbol=="MFCalculateBitmapImageSize" || service.symbol=="MFGetUncompressedVideoFormat" ||
+       service.symbol=="MFIsFormatYUV" || service.symbol=="MFConvertColorInfoFromDXVA" || service.symbol=="MFConvertColorInfoToDXVA"){
+        const WindowsCall call(state,memory,service);
+        std::uint32_t status=0;
+        if(service.symbol=="MFIsFormatYUV")status=static_cast<std::uint32_t>(mf_evr_yuv_format(static_cast<std::uint32_t>(call(0))));
+        else if(service.symbol=="MFCalculateBitmapImageSize"){
+            if(!call(0) || !call(2))status=MF_IMAGE_POINTER;
+            else{
+                std::array<std::uint8_t,40> header{};
+                const auto bytes=static_cast<std::uint32_t>(call(1));
+                if(bytes>=header.size())memory.read(GuestAddress{call(0)},header);
+                MfImageWord size=0,known=0;
+                status=mf_bitmap_image_size(header.data(),bytes,&size,&known);
+                memory.store(GuestAddress{call(2)},32,size);
+                if(call(3))memory.store(GuestAddress{call(3)},32,known);
+            }
+        }else if(service.symbol=="MFGetUncompressedVideoFormat"){
+            if(call(0) && memory.load(GuestAddress{call(0)},32)>=MF_VIDEO_SURFACE_OFFSET+4){
+                auto code=static_cast<MfImageWord>(memory.load(GuestAddress{call(0)+MF_VIDEO_SURFACE_OFFSET},32));
+                if(!code){
+                    std::array<std::uint8_t,16> subtype{};
+                    memory.read(GuestAddress{call(0)+MF_VIDEO_SUBTYPE_OFFSET},subtype);
+                    code=mf_image_guid_format(subtype.data());
+                }
+                if(mf_video_has_layout(code))status=code;
+            }
+        }else if(!call(0) || (service.symbol=="MFConvertColorInfoToDXVA" && !call(1)))status=MF_IMAGE_POINTER;
+        else if(service.symbol=="MFConvertColorInfoFromDXVA"){
+            const auto dxva=static_cast<std::uint32_t>(call(1));
+            for(const auto field:mf_dxva_color_fields)
+                memory.store(GuestAddress{call(0)+field.offset},32,(dxva>>field.shift)&field.mask);
+        }else{
+            std::array<std::uint8_t,60> fields{};
+            memory.read(GuestAddress{call(1)},fields);
+            memory.store(GuestAddress{call(0)},32,mf_video_pack_color(fields.data()));
+        }
+        call.return_to(state,status);return std::nullopt;
+    }
     if(service.symbol=="MFGetStrideForBitmapInfoHeader" || service.symbol=="MFGetPlaneSize" || service.symbol=="MFCalculateImageSize" || service.symbol=="MFCopyImage"){
         const WindowsCall a(state,memory,service);const auto d=[&](unsigned i){return static_cast<std::uint32_t>(a(i));};std::uint32_t status=0;
         if(service.symbol=="MFCopyImage"){
@@ -528,6 +581,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
         a.return_to(state,status);return std::nullopt;
     }
     if(!media_foundation_)media_foundation_=std::make_shared<MediaFoundationState>();auto& bridge=*media_foundation_;
+#include "mf_evr_allocator.inc"
     if(service.symbol=="MFInvokeCallback" || service.symbol=="MFPutWorkItemEx" || service.symbol=="MFPutWorkItemEx2"){
         const WindowsCall probe(state,memory,service);
         const bool invoke=service.symbol=="MFInvokeCallback";
@@ -701,9 +755,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
         if(item->pool){
             // 配置器銷毀：閒置樣本一併銷毀，仍在使用的樣本脫離（之後照一般樣本釋放）。
             auto pool=item->pool;item->pool.reset();
-            for(const auto sample:pool->owned)if(const auto found=bridge.objects.find(sample);found!=bridge.objects.end())found->second.object->pool_owner=0;
-            for(const auto sample:pool->free)if(const auto found=bridge.objects.find(sample);found!=bridge.objects.end()){found->second.object->refs=1;release(sample);}
-            release(pool->manager);release(pool->notify);release(pool->type);
+            auto [idle,type]=bridge.retire_sample_pool(*pool);
+            for(const auto sample:idle)release(sample);
+            release(pool->manager);release(pool->notify);release(type);
         }
     };
     const auto create=[&](const std::shared_ptr<Object>& item,mf::Kind kind){
@@ -750,8 +804,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
         auto& item=*found->second.object;if(--item.refs)return;
         // 樣本配置器的樣本：參照歸零時回到配置器的閒置清單（不銷毀），並通知 IMFVideoSampleAllocatorNotify::NotifyRelease。
         if(item.kind==mf::Sample && item.pool_owner){
-            if(const auto owner=bridge.objects.find(item.pool_owner);owner!=bridge.objects.end() && owner->second.object->pool && owner->second.object->pool->owned.contains(p)){
-                auto& pool=*owner->second.object->pool;pool.free.push_back(p);if(pool.notify)callbacks.push_back({foreign_method(pool.notify,3),{pool.notify}});return;}
+            const auto sample=item.pointers.at(mf::Sample);
+            if(const auto owner=bridge.objects.find(item.pool_owner);owner!=bridge.objects.end() && owner->second.object->pool && owner->second.object->pool->owned.contains(sample)){
+                auto& pool=*owner->second.object->pool;pool.free.push_back(sample);if(pool.notify)callbacks.push_back({foreign_method(pool.notify,3),{pool.notify}});return;}
             item.pool_owner=0;
         }
         // IMFTrackedSample：參照歸零時不銷毀，改由非同步結果持有並經標準工作佇列呼叫 SetAllocator 給的回呼（一次性）。
@@ -764,6 +819,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
     };
     const auto query=[&](std::uint64_t p,const Guid& iid,std::uint64_t output){
         out(output);const auto& source=entry(p);auto item=source.object;std::uint64_t pointer=0;
+        if(item->pool && item->pool->legacy && iid==mf::iid_SampleAllocatorEx)throw Failure{no_interface};
         if(iid==mf::unknown || iid==mf::iid(item->kind) || (iid==mf::iid_Attributes && mf::attributes(item->kind)))pointer=item->pointers.at(item->kind);
         // IMFAudioMediaType：只有主類型為音訊的媒體類型提供，與 IMFMediaType 是同一個物件（GetAudioFormat 接在 IMFMediaType 的方法之後）。
         else if(iid==mf::iid_AudioMediaType && item->kind==mf::MediaType && item->attributes.contains(mf::MF_MT_MAJOR_TYPE) && item->attributes.at(mf::MF_MT_MAJOR_TYPE).id==mf::MFMediaType_Audio)pointer=item->pointers.at(mf::MediaType);
@@ -771,6 +827,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
         // DMO IMediaBuffer 包裝：建立時給了樣本則可查出 IMFSample。
         else if(item->kind==mf::LegacyBuffer && iid==mf::iid(mf::Sample) && item->state)pointer=item->state;
         else if(item->kind==mf::PluginControl && iid==mf::iid_PluginControl)pointer=item->pointers.at(mf::PluginControl);
+        else if(item->evr_sample && iid==mf::iid_DesiredSample)pointer=create(item,mf::DesiredSample);
         else if(item->kind==mf::Sample && item->tracked && iid==mf::iid_TrackedSample)pointer=create(item,mf::TrackedSample);
         else if(item->kind==mf::SampleAllocator && iid==mf::iid_SampleAllocator)pointer=item->pointers.at(mf::SampleAllocator);
         else if(item->kind==mf::SampleAllocator && iid==mf::iid_AllocatorCallback)pointer=create(item,mf::AllocatorCallback);
@@ -788,7 +845,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
         else if(item->kind==mf::Session && iid==mf::iid_RateSupport)pointer=create(item,mf::RateSupport);
         else if(item->kind==mf::Session && iid==mf::iid_GetService)pointer=create(item,mf::GetService);
         // D3D9 表面緩衝提供 IMFGetService（MR_BUFFER_SERVICE），不提供 IMFDXGIBuffer。
-        else if(item->kind==mf::Buffer && item->extended==mf::iid_D3D9Surface && iid==mf::iid_GetService)pointer=create(item,mf::GetService);
+        else if(item->kind==mf::Buffer && (item->extended==mf::iid_D3D9Surface || item->evr_memory_buffer) && iid==mf::iid_GetService)pointer=create(item,mf::GetService);
         else if(item->surface && ((iid==mf::iid_Surface && item->extended!=mf::iid_D3D9Surface) || iid==mf::iid_TwoD || iid==mf::iid_TwoD2))pointer=create(item,iid==mf::iid_Surface?mf::Surface:iid==mf::iid_TwoD?mf::TwoD:mf::TwoD2);
         else throw Failure{no_interface};hold(pointer);put(output,pointer,bits);
     };
@@ -816,11 +873,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
     };
     const auto get=[&](const Object& item,const Guid& key,std::uint32_t type=0)->const Value&{const auto found=item.attributes.find(key);require(found!=item.attributes.end(),missing);require(!type || type==found->second.type,type_error);return found->second;};
     const auto memory_buffer=[&](std::uint32_t size,std::uint32_t mask){
-        require(mask<=8191 && (mask&(mask+1))==0);const auto p=make(mf::Buffer);auto item=object(p,mf::Buffer);item->allocation=allocate(static_cast<std::size_t>(size)+mask);item->data=(item->allocation+mask)&~static_cast<std::uint64_t>(mask);item->maximum=size;put(p+MF_BUFFER_PLAIN,1);return p;
+        require(mask<=8191 && (mask&(mask+1))==0);const auto p=make(mf::Buffer);auto item=object(p,mf::Buffer);item->allocation=allocate(static_cast<std::size_t>(size)+mask);item->data=(item->allocation+mask)&~static_cast<std::uint64_t>(mask);item->maximum=size;put(p+MF_BUFFER_MODE,MF_BUFFER_LINEAR);return p;
     };
     const auto flip=[](std::vector<std::uint8_t>& bytes,const Object& item){if(item.bottom_up && item.surface->format!=103){const auto pitch=item.surface->row_pitch,height=item.surface->height;for(unsigned y=0;y<height/2;++y)for(unsigned x=0;x<pitch;++x)std::swap(bytes[static_cast<std::size_t>(y)*pitch+x],bytes[static_cast<std::size_t>(height-y-1)*pitch+x]);}};
     std::function<void(Object&,bool,bool)> map_buffer;
     map_buffer=[&](Object& item,bool linear,bool write_only){
+        require(!item.surface_reference,0x80004001U);
         if(item.surface){
             if(!item.allocation){item.allocation=allocate(item.maximum);item.data=item.allocation;}
             if(!item.locks && !item.locks_2d && !write_only){auto bytes=item.surface->read();require(bytes.size()==item.maximum,0x80004005U);if(linear)flip(bytes,item);memory.write(GuestAddress{item.data},bytes);}
@@ -871,7 +929,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
         else
         #include "mf_runtime_exports.inc"
         else
-        if(name=="MFGetService"){
+        if(name=="MFCreateVideoSampleFromSurface"){
+            out(arg(1));const auto p=make(mf::Sample);
+            try{
+                auto sample=object(p,mf::Sample);sample->evr_sample=sample->tracked=true;
+                if(arg(0)){
+                    sample->children.reserve(1);
+                    const auto buffer=make(mf::Buffer);sample->children.push_back(buffer);
+                    auto item=object(buffer,mf::Buffer);item->surface_reference=true;
+                    item->extended=mf::iid_D3D9Surface;put(buffer+MF_BUFFER_MODE,MF_BUFFER_EVR_SURFACE);
+                    hold(arg(0));item->parent=arg(0);
+                }
+                put(arg(1),p,bits);
+            }catch(...){release(p);throw;}
+        }else if(name=="MFGetService"){
             out(arg(3));require(arg(0)!=0,pointer_error);const auto service_id=guid(arg(1)),iid=guid(arg(2));
             const auto scratch=allocate(56);const auto token=bridge.next_query++;
             MediaFoundationState::Query pending;pending.output=arg(3);pending.scratch=scratch;bridge.queries.emplace(token,pending);
@@ -888,7 +959,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
         }else if(name=="MFCreateMemoryBuffer" || name=="MFCreateAlignedMemoryBuffer"){
             const auto output=arg(name=="MFCreateMemoryBuffer"?1:2);out(output);put(output,memory_buffer(d(0),name=="MFCreateMemoryBuffer"?0:d(1)),bits);
         }else if(name=="MFCreateMediaBufferWrapper"){
-            out(arg(3));auto parent=object(arg(0),mf::Buffer);require(d(1)<=parent->length && d(2)<=parent->length-d(1));map_buffer(*parent,true,false);const auto p=make(mf::Buffer);auto item=object(p,mf::Buffer);hold(arg(0));item->parent=arg(0);item->identifier=d(1);item->data=parent->data+d(1);item->length=item->maximum=d(2);put(p+MF_BUFFER_PLAIN,memory.load(GuestAddress{arg(0)+MF_BUFFER_PLAIN},32));put(arg(3),p,bits);
+            out(arg(3));auto parent=object(arg(0),mf::Buffer);require(d(1)<=parent->length && d(2)<=parent->length-d(1));map_buffer(*parent,true,false);const auto p=make(mf::Buffer);auto item=object(p,mf::Buffer);hold(arg(0));item->parent=arg(0);item->identifier=d(1);item->data=parent->data+d(1);item->length=item->maximum=d(2);put(p+MF_BUFFER_MODE,memory.load(GuestAddress{arg(0)+MF_BUFFER_MODE},32));put(arg(3),p,bits);
         }else if(name=="MFCreateAsyncResult"){
             out(arg(3));const auto p=make(mf::Async);auto item=object(p,mf::Async);hold(arg(0));hold(arg(1));hold(arg(2));item->result_object=arg(0);item->callback=arg(1);item->state=arg(2);
             put(p+(x86_?24U:40U),arg(1),bits);put(arg(3),p,bits);
@@ -962,11 +1033,23 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
                 }
             }else if(name.starts_with("B_")){
                 require(item->kind==mf::Buffer,no_interface);
+                if(item->surface_reference && (name=="B_Lock" || name=="B_Unlock" || name=="B_GetMaxLength"))throw Failure{0x80004001U};
                 if(name=="B_Lock"){check(arg(1),unit);if(arg(2))check(arg(2),4);if(arg(3))check(arg(3),4);require(item->locks<UINT32_MAX && !item->locks_2d,0xc00d36b2U);map_buffer(*item,true,false);++item->locks;put(arg(1),item->data,bits);if(arg(2))put(arg(2),item->maximum);if(arg(3))put(arg(3),item->length);}
                 else if(name=="B_Unlock"){require(item->locks);if(!--item->locks)flush_buffer(*item,true);}
                 else if(name=="B_GetCurrentLength")put(arg(1),item->length);
                 else if(name=="B_GetMaxLength")put(arg(1),item->maximum);
-                else if(name=="B_SetCurrentLength"){require(d(1)<=item->maximum);item->length=d(1);}
+                else if(name=="B_SetCurrentLength"){require(item->surface_reference || d(1)<=item->maximum);item->length=d(1);}
+            }else if(name.starts_with("Desired_")){
+                require(item->evr_sample,no_interface);
+                if(name=="Desired_GetTimeAndDuration"){
+                    check(arg(1),8);check(arg(2),8);require(item->desired_time.has_value(),0xc00d36d6U);
+                    put(arg(1),item->desired_time->first,64);put(arg(2),item->desired_time->second,64);
+                }else if(name=="Desired_SetTimeAndDuration")item->desired_time=std::pair{arg(1),arg(2)};
+                else{
+                    item->desired_time.reset();item->time.reset();item->duration.reset();item->flags=0;
+                    for(const auto& [key,value]:item->attributes)if(value.type==13)release(value.scalar);
+                    item->attributes.clear();
+                }
             }else if(name.starts_with("S_")){
                 require(item->kind==mf::Sample,no_interface);
                 if(name=="S_GetSampleFlags")put(arg(1),item->flags);else if(name=="S_SetSampleFlags")item->flags=d(1);
@@ -1123,17 +1206,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
                 }
             }else if(name.starts_with("TK_")){
                 // IMFTrackedSample::SetAllocator：已有擁有者時回報 MF_E_NOTACCEPTING。
-                require(item->kind==mf::Sample && item->tracked,no_interface);require(arg(1)!=0,pointer_error);require(!item->tracker,0xc00d36b5U);
+                require(item->kind==mf::Sample && item->tracked,no_interface);require(arg(1)!=0,pointer_error);require(!item->tracker && !item->pool_owner,0xc00d36b5U);
                 (void)foreign_method(arg(1),4);hold(arg(1));hold(arg(2));item->tracker=arg(1);item->tracker_state=arg(2);
             }else if(name.starts_with("SA_") || name.starts_with("SC_")){
                 // IMFVideoSampleAllocatorEx：每個樣本一個緩衝；有 DXGI 裝置管理員時為 D3D11 材質（DXGI surface 緩衝），否則為記憶體 2D 緩衝。
                 require(item->kind==mf::SampleAllocator,no_interface);if(!item->pool)item->pool=std::make_shared<SamplePool>();auto& pool=*item->pool;
                 const auto allocator=item->pointers.at(mf::SampleAllocator);
                 const auto uninitialize=[&]{
-                    for(const auto sample:pool.owned)if(const auto found=bridge.objects.find(sample);found!=bridge.objects.end())found->second.object->pool_owner=0;
-                    auto idle=std::move(pool.free);pool.free.clear();pool.owned.clear();
-                    for(const auto sample:idle)if(const auto found=bridge.objects.find(sample);found!=bridge.objects.end()){found->second.object->refs=1;release(sample);}
-                    release(pool.type);pool.type=0;pool.initialized=false;};
+                    auto [idle,type]=bridge.retire_sample_pool(pool);
+                    for(const auto sample:idle)release(sample);
+                    release(type);};
                 const auto new_sample=[&]{
                     std::uint64_t buffer=0;
                     if(pool.manager){
@@ -1151,7 +1233,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
                 if(name=="SA_SetDirectXManager"){
                     if(arg(1)){require(bridge.objects.contains(arg(1)) && entry(arg(1)).object->kind==mf::Manager,0xc00d6d76U);}
                     if(arg(1)!=pool.manager){uninitialize();hold(arg(1));release(pool.manager);pool.manager=arg(1);}
-                }else if(name=="SA_UninitializeSampleAllocator")uninitialize();
+                }else if(name=="SA_UninitializeSampleAllocator"){require(!pool.configuring,0xc00d36b2U);uninitialize();}
                 else if(name=="SA_InitializeSampleAllocator" || name=="SA_InitializeSampleAllocatorEx"){
                     // InitializeSampleAllocator(cRequestedFrames, pMediaType)＝Ex(cRequestedFrames, cRequestedFrames, NULL, pMediaType)。
                     const bool extended=name.ends_with("Ex");const auto initial=d(1),maximum=extended?d(2):d(1);const auto attributes=extended?arg(3):0,type_pointer=arg(extended?4:2);

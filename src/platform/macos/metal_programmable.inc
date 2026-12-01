@@ -206,6 +206,18 @@ GraphicsTiling MetalGl::graphics_resource_tiling(const std::shared_ptr<GraphicsR
 }
 // 在命令執行緒執行：先把已錄製的工作提交並在結尾送出事件值，Metal 4 佇列等到該值才更新對映、再送出下一個值，
 // 之後主佇列的命令緩衝在開頭等這個值（ensure_commands）。對映到的 heap 與資源本身加入 residency set。
+// 兩個以一般緩衝承載的保留緩衝共用 heap 磚：把來源磚的內容複製到目的磚（見介面說明）。X64ARM_METAL_RESERVED_ALIAS_COPY=0 關閉作對照。
+void MetalGl::graphics_tile_alias_copy(const std::shared_ptr<GraphicsResource>& target_object,std::uint32_t target_tile,const std::shared_ptr<GraphicsResource>& source_object,std::uint32_t source_tile){@autoreleasepool{
+    static const bool enabled=[] {const auto* text=std::getenv("X64ARM_METAL_RESERVED_ALIAS_COPY");return !text || std::string_view(text)!="0";}();
+    auto* target=dynamic_cast<MetalResource*>(target_object.get());auto* source=dynamic_cast<MetalResource*>(source_object.get());
+    if(!enabled || !target || !source || !target->committed_tiles || !source->committed_tiles || !target->buffer || !source->buffer)return;
+    const auto from=std::uint64_t{source_tile}*65536,to=std::uint64_t{target_tile}*65536;
+    if(from>=source->buffer.length || to>=target->buffer.length || (target==source && from==to))return;
+    const auto bytes=std::min<std::uint64_t>({65536,source->buffer.length-from,target->buffer.length-to});
+    begin_commands(true,"reserved_alias_copy");id<MTLBlitCommandEncoder> encoder=[commands_ blitCommandEncoder];MetalEncoderScope scope(encoder);if(metal_labels())encoder.label=@"reserved-alias-copy";
+    [encoder copyFromBuffer:source->buffer sourceOffset:from toBuffer:target->buffer destinationOffset:to size:bytes];
+    scope.end();graphics_pending_.push_back(target_object);graphics_pending_.push_back(source_object);target->gpu_written=true;note_gpu_buffer_write(*target);target->constant_bytes_valid=false;
+}}
 void MetalGl::graphics_update_tile_mappings(const std::shared_ptr<GraphicsResource>& object,const std::shared_ptr<GraphicsHeap>& heap_object,std::vector<GraphicsTileMapping> operations){@autoreleasepool{
     auto* r=dynamic_cast<MetalResource*>(object.get());if(!r || !r->sparse || operations.empty())return;
     if(r->committed_tiles){
@@ -1996,8 +2008,22 @@ void MetalGl::graphics_draw(const GraphicsDraw& original){@autoreleasepool{
         NSError* error=nil;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
+        // 只寫深度的 mesh 繪製（沒有像素著色器，例如陰影／深度預先繪製）：Metal 的 mesh 管線必須有片段函式，缺少時驗證直接中止程序
+        //（FINAL FANTASY VII REBIRTH 實際操作時當機）。補一支不輸出顏色的片段函式；編不出來就當成管線建立失敗、略過這次繪製。
+        auto mesh_desc=desc;
+        if((mesh || d.mesh) && !mesh_desc.fragmentFunction){
+            static std::mutex empty_lock;static id<MTLDevice> empty_device=nil;static id<MTLFunction> empty_function=nil;
+            const std::lock_guard lock(empty_lock);
+            if(empty_device!=device_){
+                NSError* empty_error=nil;
+                id<MTLLibrary> library=[device_ newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nfragment void x64arm_depth_only_fragment(){}\n" options:nil error:&empty_error];
+                empty_function=library?[library newFunctionWithName:@"x64arm_depth_only_fragment"]:nil;empty_device=device_;
+                if(!empty_function && std::getenv("X64ARM_TRACE_GRAPHICS_ERRORS"))std::fprintf(stderr,"[metal_mesh] 深度專用片段函式編譯失敗：%s\n",empty_error?empty_error.localizedDescription.UTF8String:"");
+            }
+            mesh_desc.fragmentFunction=empty_function;
+        }
         if(mesh){
-            pipeline=[device_ newRenderPipelineStateWithMeshDescriptor:desc.make_mesh(mesh->object,mesh->mesh,mesh->per_mesh,32) options:MTLPipelineOptionNone reflection:nil error:&error];
+            if(mesh_desc.fragmentFunction)pipeline=[device_ newRenderPipelineStateWithMeshDescriptor:mesh_desc.make_mesh(mesh->object,mesh->mesh,mesh->per_mesh,32) options:MTLPipelineOptionNone reflection:nil error:&error];
             // mesh 管線建立失敗（例如輸出超過裝置上限）：這個 GS 改走 compute 展開，重新處理這次繪製。
             if(!pipeline){const auto serial=dynamic_cast<MetalShader&>(*d.stages[2].shader).serial;
                 std::fprintf(stderr,"[metal_geometry_mesh] gs=%llu 管線建立失敗，改走 compute 展開：%s\n",static_cast<unsigned long long>(serial),error.localizedDescription.UTF8String);
@@ -2009,7 +2035,7 @@ void MetalGl::graphics_draw(const GraphicsDraw& original){@autoreleasepool{
             const auto* as=d.stages[5].shader?&dynamic_cast<MetalShader&>(*d.stages[5].shader):nullptr;
             const auto threads=[](const MetalShader& shader){return NSUInteger{shader.threads[0]}*shader.threads[1]*shader.threads[2];};
             const NSUInteger payload=as?(NSUInteger{std::max(ms.mesh_info[3],as->mesh_info[3])}+15U)&~NSUInteger{15}:0U;
-            pipeline=[device_ newRenderPipelineStateWithMeshDescriptor:desc.make_mesh(as?as->function:nil,ms.function,threads(ms),payload,as?threads(*as):0U)
+            if(mesh_desc.fragmentFunction)pipeline=[device_ newRenderPipelineStateWithMeshDescriptor:mesh_desc.make_mesh(as?as->function:nil,ms.function,threads(ms),payload,as?threads(*as):0U)
                                                                options:MTLPipelineOptionNone reflection:nil error:&error];
             if(!pipeline){const std::lock_guard lock(failed_mesh_lock);failed_mesh.insert(k);}
             if(!pipeline && std::getenv("X64ARM_TRACE_GRAPHICS_ERRORS"))

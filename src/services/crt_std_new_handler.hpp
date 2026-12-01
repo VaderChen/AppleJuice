@@ -5,6 +5,7 @@
 namespace x64arm::crt_std_new {
 inline constexpr std::string_view set_handler="?set_new_handler@std@@YAP6AXXZP6AXXZ@Z";
 inline constexpr std::string_view reset_handler="?set_new_handler@std@@YAP6AXXZH@Z";
+inline constexpr std::string_view get_handler="?get_new_handler@std@@YAP6AXXZXZ";
 struct NewOverload { std::string_view x86, x64; unsigned arguments; };
 inline constexpr NewOverload allocation_overloads[]{
     {"??2@YAPAXI@Z","??2@YAPEAX_K@Z",1}, {"??_U@YAPAXI@Z","??_U@YAPEAX_K@Z",1},
@@ -22,6 +23,8 @@ inline constexpr Provider providers[]{
 #include "crt_std_new_handlers.inc"
 #undef CRT_STD_NEW
 };
+// 系統 STL 的 setter 轉送 VC14。其 x86／x64 模組另公開同一欄位的 getter。
+inline constexpr Provider system_stl{"msvcp_win.dll",{},"vc14_",0,false,140};
 inline const Provider* library(std::string_view dll) {
     if(dll=="msvcp120_app.dll")dll="msvcp120.dll";
     for(const auto& p:providers)if(dll==p.library)return &p;
@@ -41,7 +44,10 @@ struct Binding {
     std::string_view family() const { return allocation?owner->crt:owner->library; }
 };
 inline Binding bind(std::string_view dll,std::string_view symbol,bool x86) {
-    if(symbol==set_handler || symbol==reset_handler) {
+    if(symbol==get_handler){
+        if(dll==system_stl.library)return {&system_stl,"std_get_handler"};
+        if(const auto* p=library(dll))return {p,p->version>=110?"std_get_handler":""};
+    } else if(symbol==set_handler || symbol==reset_handler) {
         if(const auto* p=library(dll)){
             if((p->version<80 && !x86) || (symbol==reset_handler && !p->has_reset))return {p,{}};
             return {p,symbol==set_handler?"std_set_handler":"std_reset_handler"};

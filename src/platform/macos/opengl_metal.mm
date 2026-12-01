@@ -1289,6 +1289,7 @@ public:
     std::shared_ptr<GraphicsResource> graphics_resource_reserved(const GraphicsResourceDesc&,std::uint64_t)override;
     GraphicsTiling graphics_resource_tiling(const std::shared_ptr<GraphicsResource>&)override;
     void graphics_update_tile_mappings(const std::shared_ptr<GraphicsResource>&,const std::shared_ptr<GraphicsHeap>&,std::vector<GraphicsTileMapping>)override;
+    void graphics_tile_alias_copy(const std::shared_ptr<GraphicsResource>&,std::uint32_t,const std::shared_ptr<GraphicsResource>&,std::uint32_t)override;
     // 分塊對映更新：Metal 4 佇列（id<MTL4CommandQueue>，macOS 26 才有，以 id 保存）與排序用事件。
     // sparse_signal_：下一次提交的命令緩衝結尾要送出的值；sparse_wait_：之後的命令緩衝要等的值（sparse_waited_ 為已編碼的最大值）。
     id sparse_queue_;id<MTLSharedEvent> sparse_event_;std::uint64_t sparse_value_{},sparse_signal_{},sparse_wait_{},sparse_waited_{};

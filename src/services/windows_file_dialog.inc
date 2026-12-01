@@ -5,8 +5,7 @@ if(service.family=="internal-file-dialog" || service.family=="internal-file-dial
     using DialogGuid=std::array<std::uint8_t,16>;
     static constexpr auto make=[](std::uint32_t a,std::uint16_t b,std::uint16_t c,std::array<std::uint8_t,8> tail){DialogGuid g{};for(unsigned i=0;i<4;++i)g[i]=static_cast<std::uint8_t>(a>>(8*i));
         g[4]=static_cast<std::uint8_t>(b);g[5]=static_cast<std::uint8_t>(b>>8);g[6]=static_cast<std::uint8_t>(c);g[7]=static_cast<std::uint8_t>(c>>8);for(unsigned i=0;i<8;++i)g[8+i]=tail[i];return g;};
-    static constexpr DialogGuid open_clsid=make(0xdc1c5a9cU,0xe88a,0x4dde,{0xa5,0xa1,0x60,0xf8,0x2a,0x20,0xae,0xf7}),save_clsid=make(0xc0b4e2f3U,0xba21,0x4773,{0x8d,0xba,0x33,0x5e,0xc9,0x46,0xeb,0x8b}),
-        unknown_iid=make(0,0,0,{0xc0,0,0,0,0,0,0,0x46}),factory_iid=make(1,0,0,{0xc0,0,0,0,0,0,0,0x46}),modal_iid=make(0xb4db1657U,0x70d7,0x485e,{0x8e,0x3e,0x6f,0xcb,0x5a,0x5c,0x18,0x02}),
+    static constexpr DialogGuid unknown_iid=make(0,0,0,{0xc0,0,0,0,0,0,0,0x46}),factory_iid=make(1,0,0,{0xc0,0,0,0,0,0,0,0x46}),modal_iid=make(0xb4db1657U,0x70d7,0x485e,{0x8e,0x3e,0x6f,0xcb,0x5a,0x5c,0x18,0x02}),
         dialog_iid=make(0x42f85136U,0xdb7e,0x439c,{0x85,0xf1,0xe4,0x07,0x5d,0x13,0x5f,0xc8}),open_iid=make(0xd57c7288U,0xd4ad,0x4768,{0xbe,0x02,0x9d,0x96,0x95,0x32,0xd9,0x60}),
         save_iid=make(0x84bccd23U,0x5fde,0x4cdb,{0xae,0xa4,0xaf,0x64,0xb8,0x3d,0x78,0xab});
     static constexpr std::uint32_t s_ok=0,s_false=1,e_notimpl=0x80004001U,e_nointerface=0x80004002U,e_pointer=0x80004003U,e_fail=0x80004005U,e_unexpected=0x8000ffffU,
@@ -25,14 +24,14 @@ if(service.family=="internal-file-dialog" || service.family=="internal-file-dial
         const auto read_guid=[&](std::uint64_t at){DialogGuid g{};memory.read(GuestAddress{at},g);return g;};
         if(service.family=="comdlg32.dll"){
             if(!arg(2))return done(e_pointer);memory.store(GuestAddress{arg(2)},bits,0);if(!arg(0) || !arg(1))return done(e_invalidarg);
-            const auto clsid=read_guid(arg(0));if(clsid!=open_clsid && clsid!=save_clsid)return done(class_unavailable);
+            const auto clsid=read_guid(arg(0));if(clsid!=file_open_clsid && clsid!=file_save_clsid)return done(class_unavailable);
             const auto iid=read_guid(arg(1));if(iid!=unknown_iid && iid!=factory_iid)return done(e_nointerface);
             if(gui_.file_dialog_factories.size()>=4096)return done(e_outofmemory);
             if(!gui_.file_dialog_factory_vtable){const auto table=runtime_allocate(memory,{},5*unit);unsigned i=0;
                 for(const auto name:{"QueryInterface","AddRef","Release","CreateInstance","LockServer"})memory.store(GuestAddress{table+unit*i++},bits,resolve("internal-file-dialog-factory",name).value);
                 gui_.file_dialog_factory_vtable=table;}
             const auto factory=allocate_heap(memory,unit);if(!factory)return done(e_outofmemory);memory.store(GuestAddress{factory},bits,gui_.file_dialog_factory_vtable);
-            gui_.file_dialog_factories.emplace(factory,GuiFileDialogFactory{clsid==save_clsid,1});memory.store(GuestAddress{arg(2)},bits,factory);return done(s_ok);
+            gui_.file_dialog_factories.emplace(factory,GuiFileDialogFactory{clsid==file_save_clsid,1});memory.store(GuestAddress{arg(2)},bits,factory);return done(s_ok);
         }
         const auto found=gui_.file_dialog_factories.find(arg(0));
         if(found==gui_.file_dialog_factories.end())return done(service.symbol=="AddRef" || service.symbol=="Release"?0:e_pointer);

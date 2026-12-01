@@ -3,7 +3,8 @@
 #include "service_callback_task.hpp"
 #include "gdiplus_codecs.hpp"
 #include "gdiplus_image_items.hpp"
-#include "gdiplus_metafile.hpp"
+#include "gdiplus_metafile_convert.hpp"
+#include "builtin_version.hpp"
 #include "gdiplus_brush.hpp"
 #include "gdiplus_pixels.hpp"
 #include "gdiplus_image_attributes.hpp"
@@ -33,6 +34,7 @@ namespace x64arm {
 // 參考：https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat
 struct TiffOutput;
 struct GdiplusState {
+    bool force_bilinear{},ignore_profiles{};
     std::map<std::uint64_t,std::shared_ptr<TiffOutput>> tiff_outputs;
     struct Path {std::vector<GuiPathPoint> points;unsigned fill{};bool new_figure{true};};
     // 自訂線端（座標以筆寬為單位，+Y 指向線外）：type 0 為 CustomLineCap、1 為 AdjustableArrowCap。
@@ -70,7 +72,7 @@ struct GdiplusState {
     struct Bitmap {std::uint32_t width{},height{},format{};std::int64_t stride{};std::uint64_t scan0{};bool owned{};std::optional<Lock> lock{};
         std::vector<std::uint32_t> palette{};std::uint32_t palette_flags{};double dpi_x{96},dpi_y{96};std::uint8_t raw{0xaa};std::uint32_t image_flags{};std::vector<Property> properties{};
         std::shared_ptr<const std::vector<std::uint8_t>> encoded{};unsigned frame_count{1},active_frame{};
-        std::shared_ptr<const gdiplus_items::Items> items{};};
+        std::shared_ptr<const gdiplus_items::Items> items{};bool use_embedded_profile{};};
     std::map<std::uint64_t,Bitmap> bitmaps;
     struct DirectDrawSource {
         std::uint64_t surface{},operation{};
@@ -150,9 +152,9 @@ std::uint32_t store_bitmap(GdiplusState& g,GuestMemory& memory,std::span<const s
     }catch(...){if(handle){g.bitmaps.erase(handle);release(handle);}release(bitmap.scan0);throw;}
 }
 template<class Allocate,class Release>
-std::uint32_t decode_bitmap(GdiplusState& g,GuestMemory& memory,std::span<const std::uint8_t> bytes,std::uint64_t output,std::uint8_t pointer_bits,Allocate allocate,Release release){
+std::uint32_t decode_bitmap(GdiplusState& g,GuestMemory& memory,std::span<const std::uint8_t> bytes,std::uint64_t output,std::uint8_t pointer_bits,bool use_embedded_profile,Allocate allocate,Release release){
     texture_image::Decoded image;unsigned count=1;const auto raw=raw_format(bytes);
-    try{image=texture_image::decode_frame(bytes,0,(raw==0xb1 || raw==0xb0)?&count:nullptr);}catch(const texture_image::Error&){return unknown_image_format;}
+    try{image=texture_image::decode_frame(bytes,0,(raw==0xb1 || raw==0xb0)?&count:nullptr,use_embedded_profile);}catch(const texture_image::Error&){return unknown_image_format;}
     if(image.desc.format!=28 || image.pixels.empty())return unknown_image_format;
     auto& pixels=image.pixels.front();for(std::size_t i=0;i+3<pixels.size();i+=4)std::swap(pixels[i],pixels[i+2]);
     // 解碼影像：ImageFlagsColorSpaceRGB 0x10、HasRealPixelSize 0x2000；含透明像素時 HasAlpha 0x2。
@@ -163,6 +165,7 @@ std::uint32_t decode_bitmap(GdiplusState& g,GuestMemory& memory,std::span<const 
     const auto status=store_bitmap(g,memory,pixels,image.desc.width,image.desc.height,output,pointer_bits,allocate,release,raw,0x2010U|(translucent?2U:0U));
     if(status==ok && encoded){
         auto& bitmap=g.bitmaps.at(memory.load(GuestAddress{output},pointer_bits));bitmap.encoded=encoded;bitmap.frame_count=count;
+        bitmap.use_embedded_profile=use_embedded_profile;
     }
     return status;
 }
@@ -196,6 +199,9 @@ std::span<const WindowsServiceDescriptor> gdiplus_service_descriptors(){
         {"gdiplus.dll","GdipEnumerateMetafileSrcRectDestPoints",9,0,0,0x28},{"gdiplus.dll","GdipEnumerateMetafileSrcRectDestPointsI",9,0,0,0x28},
         {"gdiplus.dll","GdipPlayMetafileRecord",5,0,0,0xe},
         {"gdiplus.dll","GdipComment",3,0,0,2},
+        {"gdiplus.dll","GdipTestControl",2,0,0,1},
+        {"gdiplus.dll","GdipConvertToEmfPlus",6,0,0,8},{"gdiplus.dll","GdipConvertToEmfPlusToFile",7,0,0,16},
+        {"gdiplus.dll","GdipConvertToEmfPlusToStream",7,0,0,16},
         {"gdiplus.dll","GdipRecordMetafile",6,0,0,0xa},{"gdiplus.dll","GdipRecordMetafileI",6,0,0,0xa},
         {"gdiplus.dll","GdipRecordMetafileFileName",7,0,0,0x14},{"gdiplus.dll","GdipRecordMetafileFileNameI",7,0,0,0x14},
         {"gdiplus.dll","GdipRecordMetafileStream",7,0,0,0x14},{"gdiplus.dll","GdipRecordMetafileStreamI",7,0,0,0x14},
@@ -301,6 +307,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdiplus(GuestState& state,G
              catch(const std::bad_alloc&){return finish(0);}
         }
         if(!g.startups)return finish(not_initialized);
+        if(symbol=="GdipTestControl"){
+            if(!arg(1) || u32(0)>2)return finish(invalid_parameter);
+            if(u32(0)==2)memory.store(GuestAddress{arg(1)},32,builtin_file_version("gdiplus.dll")[2]);
+            else{
+                const bool enabled=memory.load(GuestAddress{arg(1)},32)!=0;
+                if(u32(0)==0)g.force_bilinear=enabled;else g.ignore_profiles=enabled;
+            }
+            return finish(ok);
+        }
 #include "gdiplus_directdraw_dispatch.inc"
         if(const auto target=g.image_graphics.find(arg(0));target!=g.image_graphics.end()){
             if(symbol.starts_with("GdipDraw") || symbol.starts_with("GdipFill") || symbol=="GdipGraphicsClear")target->second.dirty=true;

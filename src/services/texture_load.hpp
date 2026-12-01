@@ -47,7 +47,26 @@ inline std::uint32_t get32(std::span<const std::uint8_t> bytes,std::size_t at){
     if(at>bytes.size() || bytes.size()-at<4)throw Error(0x88760b59U,"影像標頭遭截斷");
     std::uint32_t value=0;for(unsigned i=0;i<4;++i)value|=std::uint32_t{bytes[at+i]}<<(8*i);return value;
 }
-inline Decoded decode_frame(std::span<const std::uint8_t> bytes,unsigned frame,unsigned* count){
+#ifdef __APPLE__
+inline CGColorSpaceRef unprofiled_color_space(CGColorSpaceRef original){
+    if(!original)return nullptr;
+    switch(CGColorSpaceGetModel(original)){
+    case kCGColorSpaceModelRGB:return CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    case kCGColorSpaceModelMonochrome:return CGColorSpaceCreateWithName(kCGColorSpaceGenericGrayGamma2_2);
+    case kCGColorSpaceModelCMYK:return CGColorSpaceCreateDeviceCMYK();
+    case kCGColorSpaceModelIndexed:{
+        const auto entries=CGColorSpaceGetColorTableCount(original);
+        Cf base(unprofiled_color_space(CGColorSpaceGetBaseColorSpace(original)));
+        if(!base.value || !entries || entries>256)return nullptr;
+        std::vector<std::uint8_t> palette(entries*CGColorSpaceGetNumberOfComponents(base.value));
+        CGColorSpaceGetColorTable(original,palette.data());
+        return CGColorSpaceCreateIndexed(base.value,entries-1,palette.data());
+    }
+    default:return nullptr;
+    }
+}
+#endif
+inline Decoded decode_frame(std::span<const std::uint8_t> bytes,unsigned frame,unsigned* count,bool use_embedded_profile){
     if(count)*count=1;
     Decoded out;auto& d=out.desc;d.dimension=3;d.bind=8;
     if(bytes.empty())throw Error(0x88760b59U,"影像資料為空");
@@ -67,7 +86,7 @@ inline Decoded decode_frame(std::span<const std::uint8_t> bytes,unsigned frame,u
         if(offset>bytes.size()+14ULL || bytes.size()>512U*1024U*1024U-14)throw Error(0x88760b59U,"DIB 色盤或資料長度不合法");
         std::vector<std::uint8_t> bitmap(bytes.size()+14);bitmap[0]='B';bitmap[1]='M';
         put(bitmap,2,static_cast<unsigned>(bitmap.size()));put(bitmap,10,static_cast<unsigned>(offset));
-        std::copy(bytes.begin(),bytes.end(),bitmap.begin()+14);auto decoded=decode_frame(bitmap,frame,count);decoded.file_format=6;return decoded;
+        std::copy(bytes.begin(),bytes.end(),bitmap.begin()+14);auto decoded=decode_frame(bitmap,frame,count,use_embedded_profile);decoded.file_format=6;return decoded;
     }
 #ifdef __APPLE__
     Cf data(CFDataCreate(nullptr,bytes.data(),static_cast<CFIndex>(bytes.size())));if(!data.value)throw std::bad_alloc{};
@@ -86,12 +105,18 @@ inline Decoded decode_frame(std::span<const std::uint8_t> bytes,unsigned frame,u
     out.pixels.emplace_back(width*height*4);auto& pixels=out.pixels[0];Cf colors(CGColorSpaceCreateWithName(kCGColorSpaceSRGB));
     Cf context(CGBitmapContextCreate(pixels.data(),width,height,8,width*4,colors.value,static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast)|kCGBitmapByteOrder32Big));
     if(!context.value)throw Error(0x80004005U,"無法建立影像解碼表面");
-    CGContextDrawImage(context.value,CGRectMake(0,0,static_cast<CGFloat>(width),static_cast<CGFloat>(height)),image.value);
+    Cf neutral(use_embedded_profile?nullptr:unprofiled_color_space(CGImageGetColorSpace(image.value)));
+    Cf raw(neutral.value?CGImageCreateCopyWithColorSpace(image.value,neutral.value):nullptr);
+    if(neutral.value && !raw.value)throw Error(0x80004005U,"無法以原始取樣值解碼影像");
+    CGContextDrawImage(context.value,CGRectMake(0,0,static_cast<CGFloat>(width),static_cast<CGFloat>(height)),raw.value?raw.value:image.value);
     for(std::size_t i=0;i<pixels.size();i+=4){const auto alpha=pixels[i+3];if(alpha && alpha!=255)for(unsigned c=0;c<3;++c)pixels[i+c]=pixel_ops::unpremultiply_channel(pixels[i+c],alpha);}
     return out;
 #else
     throw Error(0x88982f50U,"此平台未提供影像解碼器");
 #endif
+}
+inline Decoded decode_frame(std::span<const std::uint8_t> bytes,unsigned frame,unsigned* count){
+    return decode_frame(bytes,frame,count,true);
 }
 inline Decoded decode(std::span<const std::uint8_t> bytes){return decode_frame(bytes,0,nullptr);}
 

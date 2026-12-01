@@ -50,7 +50,8 @@ inline std::u16string format_guid(const Guid& id)
 }
 
 inline UpdateResult update(RegistryState& state,const std::filesystem::path& file,RegistryStoreCache& cache,
-    RegistryView view,std::span<const ClassEntry> classes,std::u16string_view module,bool remove,std::uint64_t time,const Catalog* catalog=nullptr)
+    RegistryView view,std::span<const ClassEntry> classes,std::u16string_view module,bool remove,std::uint64_t time,const Catalog* catalog=nullptr,
+    std::u16string_view threading_model=u"Both")
 {
     RegistryTransaction transaction(state,file,&cache);
     if(transaction.error)return {0x80070000U|(transaction.error&0xffffU),{}};
@@ -121,7 +122,7 @@ inline UpdateResult update(RegistryState& state,const std::filesystem::path& fil
             const auto server=key+u"\\inprocserver32";
             save(key,u"",klass.name);
             save(server,u"",module);
-            save(server,u"threadingmodel",u"Both");
+            save(server,u"threadingmodel",threading_model);
         }
         for(const auto value:{klass.progid,klass.version_independent}){
             if(value.empty())continue;

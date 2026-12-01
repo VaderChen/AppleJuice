@@ -188,6 +188,7 @@ ENTRY int CALL InitPropVariantFromFileTime(const unsigned *input,Value *out){
 }
 
 #include "guest_propsys_lifecycle.inc"
+#include "guest_propsys_wire.inc"
 #include "guest_propsys_shell.inc"
 #include "guest_propsys_described.inc"
 

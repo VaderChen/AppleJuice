@@ -9,8 +9,10 @@
 #include "crt_locale_pointers.hpp"
 #include "crt_legacy_decimal.hpp"
 #include "crt_nls_exports.hpp"
+#include "crt_output_format_guest.hpp"
 #include "msvcp_lockit_exports.hpp"
 #include "msvcp_tss.hpp"
+#include "msvcp_atexit.hpp"
 #include "msvcp_xprec.hpp"
 #include "msvcp_xprec_exact.hpp"
 #include "ansi_codepage.hpp"
@@ -95,6 +97,16 @@ constexpr CrtWrapper crt_wrappers[]{
 std::span<const WindowsServiceDescriptor> msvcp_runtime_service_descriptors(){
     static const auto table=[] {
         std::vector<WindowsServiceDescriptor> rows;
+        for(const auto dll:crt_output_format::package_owners)
+            rows.push_back({dll,crt_output_format::package_query,0,0,0,0,true});
+        for(const auto dll:crt_output_format::pointer_check_owners)
+            for(const auto& check:crt_output_format::pointer_checks)
+                for(const auto name:{check.win32,check.win64})
+                    rows.push_back({dll,name,check.arguments,0,0,0,true});
+        for(const auto& p:msvcp_atexit::providers){
+            rows.push_back({p.dll,p.symbol(),1,0,0,0,true});
+            rows.push_back({"internal-msvcp-lifetime",p.module_entry,3});
+        }
         for(const auto& provider:msvcp_mp_integer::providers)
             for(bool x86:{true,false})rows.push_back({provider.dll,provider.rng_abort(x86),1,0,0,0,true});
         for(const auto& provider:legacy_decimal::providers)
@@ -194,6 +206,19 @@ void msvcp_tss::append_destructors(bool x86,const RuntimeState& runtime,GuestMem
 }
 
 std::optional<std::uint32_t> WindowsServices::invoke_msvcp_runtime(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if(service.family=="internal-msvcp-lifetime" || msvcp_atexit::find(service.family,service.symbol,x86_)){
+        const auto* p=msvcp_atexit::find(service.family,service.symbol,x86_);
+        const auto routine=p?std::string(p->registration):std::string(service.symbol);
+        const auto base=msvcp_lockit::image_address(x86_);
+        state.rip=GuestAddress{base+runtime_.builtin_images.at(base).export_names.at(routine)};
+        return {};
+    }
+    const auto* check=crt_output_format::pointer_check(service.family,service.symbol,x86_);
+    if(check || service.symbol==crt_output_format::package_query){
+        const auto base=crt_output_format::image_address(x86_);
+        state.rip=GuestAddress{base+runtime_.builtin_images.at(base).export_names.at(check?check->routine:crt_output_format::package_routine)};
+        return {};
+    }
     if(service.family=="internal-msvcp-expansion"){
         const WindowsCall args(state,memory,service);
         const auto op=static_cast<StlExpansionOp>(args(0));

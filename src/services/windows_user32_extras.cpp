@@ -466,19 +466,59 @@ std::optional<std::uint32_t> WindowsServices::invoke_user32_extra(GuestState& st
         // GESTURECONFIG（dwID、dwWant、dwBlock，12 位元組）。預設：縮放與雙指點按、按住點按開啟，平移允許單指垂直、邊界回饋與慣性，旋轉封鎖。
         auto* window=window_of(arg(0));if(!window)return done(0);
         const auto defaults=[](std::uint32_t id)->std::pair<std::uint32_t,std::uint32_t>{switch(id){case 3:return {1,0};case 4:return {0x1bU,0x4U};case 5:return {0,1};case 6:case 7:return {1,0};default:return {0,0};}};
+        const auto invalid_config=[&](){last_error_=87;return done(0);};
+        constexpr std::uint32_t max_count=256;
+        if(u32(1))return invalid_config();
         if(name=="SetGestureConfig"){
-            const auto count=u32(2);if(u32(4)!=12 || !arg(3) || !count || count>64){last_error_=87;return done(0);}
-            for(std::uint32_t i=0;i<count;++i){const auto at=arg(3)+i*12;const auto id=static_cast<std::uint32_t>(memory.load(GuestAddress{at},32));
-                const auto want=static_cast<std::uint32_t>(memory.load(GuestAddress{at+4},32)),block=static_cast<std::uint32_t>(memory.load(GuestAddress{at+8},32));
-                if(id==0){for(std::uint32_t g=3;g<=7;++g)window->gesture_config[g]={want,block};}else if(id>=3 && id<=7)window->gesture_config[id]={want,block};else {last_error_=87;return done(0);}}
-            return done(1);
+            const auto count=u32(2);
+            if(u32(4)!=12 || !arg(3) || !count || count>max_count)return invalid_config();
+            memory.check(GuestAddress{arg(3)},count*12,Access::Read);
+            auto next=window->gesture_config;
+            for(std::uint32_t i=0;i<count;++i){
+                const auto at=arg(3)+i*12;
+                const auto field=[&](unsigned off){return static_cast<std::uint32_t>(memory.load(GuestAddress{at+off},32));};
+                const auto id=field(0),want=field(4),block=field(8);
+                if((id && (id<3 || id>7)) || (!id && count!=1))return invalid_config();
+                if(!id){for(std::uint32_t g=3;g<=7;++g)next[g]={want,block};}
+                else next[id]={want,block};
+            }
+            window->gesture_config=std::move(next);return done(1);
         }
-        // (hwnd, reserved, flags, count*, configs, cbSize)：依呼叫端填入的 dwID 取回；GID_ALL（0）取全部。
-        if(u32(5)!=12 || !arg(3) || !arg(4)){last_error_=87;return done(0);}const auto capacity=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(3)},32));
-        std::vector<std::uint32_t> ids;for(std::uint32_t i=0;i<capacity;++i)ids.push_back(static_cast<std::uint32_t>(memory.load(GuestAddress{arg(4)+i*12},32)));
-        if(std::all_of(ids.begin(),ids.end(),[](auto id){return id==0;})){ids.clear();for(std::uint32_t g=3;g<=7;++g)ids.push_back(g);if(capacity<ids.size()){memory.store(GuestAddress{arg(3)},32,ids.size());last_error_=122;return done(0);}}
-        for(std::size_t i=0;i<ids.size();++i){const auto found=window->gesture_config.find(ids[i]);const auto value=found!=window->gesture_config.end()?found->second:defaults(ids[i]);
-            memory.store(GuestAddress{arg(4)+i*12},32,ids[i]);memory.store(GuestAddress{arg(4)+i*12+4},32,value.first);memory.store(GuestAddress{arg(4)+i*12+8},32,value.second);}
+        if(u32(5)!=12 || !arg(3) || !arg(4) || (u32(2)&~1U))return invalid_config();
+        const auto capacity=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(3)},32));
+        if(capacity>max_count)return invalid_config();
+        memory.check(GuestAddress{arg(3)},4,Access::Write);
+        memory.check(GuestAddress{arg(4)},capacity*12,Access::Read);
+        std::vector<std::uint32_t> ids;
+        for(std::uint32_t i=0;i<capacity;++i)ids.push_back(static_cast<std::uint32_t>(memory.load(GuestAddress{arg(4)+i*12},32)));
+        if(std::all_of(ids.begin(),ids.end(),[](auto id){return id==0;})){
+            ids={3,4,5,6,7};
+            if(capacity<ids.size()){memory.store(GuestAddress{arg(3)},32,ids.size());last_error_=122;return done(0);}
+        }else if(std::any_of(ids.begin(),ids.end(),[](auto id){return id<3 || id>7;}))return invalid_config();
+        // 未指定的旗標由父視窗補上。較近的視窗已選取或封鎖的旗標優先。
+        const auto configuration=[&](std::uint32_t id){
+            auto value=defaults(id);
+            if(!u32(2)){
+                const auto local=window->gesture_config.find(id);
+                return local==window->gesture_config.end()?value:local->second;
+            }
+            std::uint32_t decided=0,want=0,block=0;
+            auto* current=window;
+            for(std::size_t visited=0;current && visited<gui_.windows.size();++visited){
+                if(const auto it=current->gesture_config.find(id);it!=current->gesture_config.end()){
+                    want|=it->second.first&~decided;block|=it->second.second&~decided;
+                    decided|=want|block;
+                }
+                const auto parent=gui_.windows.find(current->parent);
+                current=parent==gui_.windows.end()?nullptr:&parent->second;
+            }
+            return std::pair{want|(value.first&~decided),block|(value.second&~decided)};
+        };
+        memory.check(GuestAddress{arg(4)},ids.size()*12,Access::Write);
+        for(std::size_t i=0;i<ids.size();++i){
+            const auto value=configuration(ids[i]);const auto slot=arg(4)+i*12;
+            memory.store(GuestAddress{slot},32,ids[i]);memory.store(GuestAddress{slot+4},32,value.first);memory.store(GuestAddress{slot+8},32,value.second);
+        }
         memory.store(GuestAddress{arg(3)},32,ids.size());return done(1);
     }
     if(name=="GetGestureInfo" || name=="GetGestureExtraArgs" || name=="CloseGestureInfoHandle"){

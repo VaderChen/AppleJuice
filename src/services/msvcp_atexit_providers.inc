@@ -1,0 +1,13 @@
+// 模組各自擁有 STL 結束回呼。最後一欄表示 VC7 的 Win32 C 名稱。
+STL_ATEXIT(vc70,  "msvcp70.dll",      true)
+STL_ATEXIT(vc71,  "msvcp71.dll",      true)
+STL_ATEXIT(vc80,  "msvcp80.dll",      false)
+STL_ATEXIT(vc90,  "msvcp90.dll",      false)
+STL_ATEXIT(vc100, "msvcp100.dll",     false)
+STL_ATEXIT(vc110, "msvcp110.dll",     false)
+STL_ATEXIT(vc120, "msvcp120.dll",     false)
+STL_ATEXIT(app12, "msvcp120_app.dll", false)
+STL_ATEXIT(vc140, "msvcp140.dll",     false)
+STL_ATEXIT(sys14, "msvcp_win.dll",    false)
+STL_ATEXIT(clr80, "msvcm80.dll",      false)
+STL_ATEXIT(clr90, "msvcm90.dll",      false)

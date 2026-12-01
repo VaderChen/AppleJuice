@@ -31,6 +31,7 @@
 #include "msvcp_stream_abi.hpp"
 #include "msvcp_standard_outputs.hpp"
 #include "crt_onexit_table.hpp"
+#include "crt_output_format_guest.hpp"
 #include "msvcp_streambuf_cursor_exports.hpp"
 #include "msvcp_streambuf_host.hpp"
 #include "msvcp_stringbuf_exports.hpp"
@@ -254,7 +255,6 @@ struct Msvcp100State {
     std::map<unsigned,std::array<std::uint64_t,4>> ctype_tables;
     std::uint64_t ctype60_cell{};
 
-    std::uint64_t std_new_handler{};
     struct Tables {std::uint64_t buffer{},ushort_buffer{},ios{},codecvt{},codecvt16{},codecvt32{},codecvt_ushort{},ctype{},ctype16{},num_put{},num_put16{},num_get{},num_get16{},numpunct{},numpunct_byname{};};
     // VC14 與 VC12 各自的常駐物件：虛擬表指向各自的內部家族，locale 物件與標準串流依各自版面建立（索引見 StreamAbi::variant）。
     struct ModernRuntime {
@@ -2422,14 +2422,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
         memory.store(at,32,msvcp_ios::apply_flags(layout,op,static_cast<unsigned>(memory.load(at,32)),static_cast<unsigned>(a(1))));
         return done(0);
     }
-    if(name=="?set_new_handler@std@@YAP6AXXZP6AXXZ@Z"){
-        // 與 MSVC 相同經 _set_new_handler 安裝轉接函式：operator new 配置失敗時轉接函式呼叫 void() 處理常式並回 1（重試）。
-        const auto previous=s.std_new_handler;s.std_new_handler=a(0);
-        runtime_.new_handler=a(0)?resolve("internal-msvcp140",x86_?"DNewHandlerAdapter32":"DNewHandlerAdapter64").value:0;return done(previous);
-    }
-    if(method=="NewHandlerAdapter"){
-        if(!s.std_new_handler)return done(0);
-        start_callbacks(state,memory,{{s.std_new_handler,{}}},Continuation::Return,1);return {};
+    if(name=="?set_new_handler@std@@YAP6AXXZP6AXXZ@Z" || method=="NewHandlerAdapter"){
+        const auto base=crt_output_format::image_address(x86_);
+        const GuestAddress cell{base+runtime_.builtin_images.at(base).export_names.at("vc14StdNewHandler")};
+        const auto handler=memory.load(cell,x86_?32:64);
+        if(method=="NewHandlerAdapter"){
+            if(!handler)return done(0);
+            start_callbacks(state,memory,{{handler,{}}},Continuation::Return,1);return {};
+        }
+        const auto next=a(0);
+        const auto adapter=next?resolve("internal-msvcp140",x86_?"DNewHandlerAdapter32":"DNewHandlerAdapter64").value:0;
+        memory.store(cell,x86_?32:64,next);
+        runtime_.new_handler=adapter;return done(handler);
     }
     if(name.starts_with("?_Getcat@facet@locale@"))return done(x86_?UINT32_MAX:UINT64_MAX); // locale::facet 本身沒有類別：(size_t)-1。
     if(l.modern && (name.starts_with("??0ctype_base@") || name.starts_with("??_Fctype_base@") || name.starts_with("??1ctype_base@"))){

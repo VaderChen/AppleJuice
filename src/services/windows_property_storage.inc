@@ -1,5 +1,7 @@
 // 屬性儲存沿用客體提供的 IStorage／IStream；內建與應用程式自訂物件共用同一路徑。
-if (service.family.starts_with("internal-prop-") || service.symbol=="StgCreatePropSetStg" ||
+if (service.family.starts_with("internal-prop-") || service.symbol=="StgSerializePropVariant" ||
+    service.symbol=="StgDeserializePropVariant" || service.symbol=="StgConvertVariantToProperty" ||
+    service.symbol=="StgConvertPropertyToVariant" || service.symbol=="StgCreatePropSetStg" ||
     service.symbol=="StgCreatePropStg" || service.symbol=="StgOpenPropStg") {
     return nested_continuation(state,memory,"屬性儲存",[this,service](GuestState& s,GuestMemory& m)
         -> service_callback::Task<std::optional<std::uint32_t>> {
@@ -74,6 +76,10 @@ if (service.family.starts_with("internal-prop-") || service.symbol=="StgCreatePr
             co_return 0;
         };
         constexpr std::uint32_t invalid=0x80070057, pointer=0x80004003, no_interface=0x80004002;
+        const unsigned variant_stride=x86_?16U:24U;
+#include "windows_property_allocation.inc"
+#include "windows_property_vector.inc"
+#include "windows_property_value.inc"
         // 承接一份底層介面參照；非簡單屬性集另外持有 CONTENTS 串流。
         const auto attach=[&](std::uint64_t owned,PropertyGuid format,std::uint64_t clsid,unsigned flags,
                               unsigned mode,bool opening,std::uint64_t output)->service_callback::Task<std::uint32_t>{
@@ -120,6 +126,7 @@ if (service.family.starts_with("internal-prop-") || service.symbol=="StgCreatePr
             co_return status;
         };
         try {
+#include "windows_property_wire.inc"
             if(service.family=="ole32.dll"){
                 const bool collection=name=="StgCreatePropSetStg", opening=name=="StgOpenPropStg";
                 const auto output=arg(collection?2:opening?4:5);
@@ -295,10 +302,9 @@ if (service.family.starts_with("internal-prop-") || service.symbol=="StgCreatePr
             }
             if(name=="ReadMultiple" || name=="WriteMultiple" || name=="DeleteMultiple"){
                 bool reading=name=="ReadMultiple",deleting=name=="DeleteMultiple";
-                const auto property_count=static_cast<unsigned>(arg(1)),stride=x86_?16U:24U;
+                const auto property_count=static_cast<unsigned>(arg(1));
                 if(property_count && (!arg(2) || (!deleting && !arg(3))))co_return done(pointer);
 #include "windows_property_indirect.inc"
-#include "windows_property_vector.inc"
                 const auto operate=[&]()->service_callback::Task<std::uint32_t>{
                 auto& values=section.properties;
                 std::map<std::uint32_t,property_set::Bytes> updates;
@@ -309,8 +315,8 @@ if (service.family.starts_with("internal-prop-") || service.symbol=="StgCreatePr
                 std::uint32_t status=reading?1:0;
                 for(unsigned i=0;i<property_count;++i){
                     auto spec=arg(2)+2ULL*unit*i;
-                    auto at=deleting?0:arg(3)+std::uint64_t{i}*stride;
-                    if(reading)m.fill(GuestAddress{at},0,stride);
+                    auto at=deleting?0:arg(3)+std::uint64_t{i}*variant_stride;
+                    if(reading)m.fill(GuestAddress{at},0,variant_stride);
                     const auto kind=m.load(GuestAddress{spec},32);
                     std::uint32_t id=0;
                     if(kind==1){
@@ -357,7 +363,6 @@ if (service.family.starts_with("internal-prop-") || service.symbol=="StgCreatePr
                         status=0;
                         const auto& bytes=value->second;
                         auto type=property_set::read(bytes,0);
-                        const auto size=property_set::scalar_width(type);
                         if(indirect(type)){
                             if(!object.container)co_return storage::invalid_header;
                             const auto expected=indirect_record(type,id,property_set::dictionary_page(section));
@@ -378,33 +383,8 @@ if (service.family.starts_with("internal-prop-") || service.symbol=="StgCreatePr
                                 m.store(GuestAddress{wrapper+16},bits,result);result=wrapper;
                             }
                             m.store(GuestAddress{at+8},bits,result);
-                        }else if((type&0xf000U)==0x1000U){
-                            unpack_vector(bytes,type,at,property_set::dictionary_page(section));
-                        }else if(text_element(type)){
-                            size_t pos=4;
-                            const auto address=unpack_text(bytes,pos,type,property_set::dictionary_page(section));
-                            m.store(GuestAddress{at+8},bits,address);
-                        }else if(type==71){
-                            const auto clip=allocate_heap(m,8+unit);if(!clip)co_return storage::no_memory;
-                            m.fill(GuestAddress{clip},0,8+unit);
-                            m.store(GuestAddress{at+8},bits,clip);m.store(GuestAddress{at},16,type);
-                            size_t pos=4;unpack_clip(bytes,pos,clip);
-                        }else if(size){
-                            if(*size>bytes.size()-4)co_return storage::invalid_header;
-                            m.write(GuestAddress{at+8},std::span(bytes).subspan(4,*size));
-                        }else if(type==65 || type==72){
-                            const size_t offset=type==72?4:8;
-                            const std::uint64_t count=type==72?16:property_set::read(bytes,4);
-                            const auto length=count;
-                            if(offset>bytes.size() || length>bytes.size()-offset)co_return storage::invalid_header;
-                            const auto payload=std::span(bytes).subspan(offset,static_cast<size_t>(length));
-                            const auto address=length?allocate_heap(m,length):0;
-                            if(length && !address)co_return storage::no_memory;
-                            if(length)m.write(GuestAddress{address},payload);
-                            if(type==65)m.store(GuestAddress{at+8},32,count);
-                            m.store(GuestAddress{at+8+(type==65?unit:0)},bits,address);
-                        }else co_return storage::invalid_function;
-                        m.store(GuestAddress{at},16,type);
+                            m.store(GuestAddress{at},16,type);
+                        }else (void)co_await unpack_value(bytes,at,property_set::dictionary_page(section));
                     }else{
                         const auto type=static_cast<std::uint16_t>(m.load(GuestAddress{at},16));
                         if(indirect(type)){
@@ -418,42 +398,8 @@ if (service.family.starts_with("internal-prop-") || service.symbol=="StgCreatePr
                             }
                             sources[id]=source;updates[id]=std::move(record);continue;
                         }
-                        if((type&0xf000U)==0x1000U || text_element(type)){
-                            const auto page=updates.contains(1)?property_set::read(updates.at(1),4,2):property_set::dictionary_page(section);
-                            if(text_element(type)){
-                                property_set::Bytes record(4);store_dword(record,0,type);
-                                append_text(record,type,ptr(at+8),page);updates[id]=std::move(record);
-                            }else updates[id]=pack_vector(type,at,page,version_one);
-                            continue;
-                        }
-                        if(type==71){
-                            property_set::Bytes record(4);store_dword(record,0,type);
-                            append_clip(record,ptr(at+8));updates[id]=std::move(record);continue;
-                        }
-                        const auto width=property_set::scalar_width(type);
-                        property_set::Bytes payload;
-                        if(width){
-                            payload.resize(*width);
-                            m.read(GuestAddress{at+8},payload);
-                        }else if(type==65 || type==72){
-                            const auto address=ptr(at+8+(type==65?unit:0));
-                            const auto length=type==72?16:m.load(GuestAddress{at+8},32);
-                            if(length){
-                                if(!address)co_return invalid;
-                                m.check(GuestAddress{address},length,Access::Read);
-                                payload.resize(length);m.read(GuestAddress{address},payload);
-                            }
-                        }else co_return storage::invalid_function;
-                        const bool counted=type==65;
-                        const size_t offset=counted?8:4;
-                        property_set::Bytes bytes(offset+((payload.size()+3)&~size_t{3}));
-                        bytes[0]=static_cast<std::uint8_t>(type);
-                        if(counted){
-                            auto count=payload.size();
-                            for(unsigned j=0;j<4;++j)bytes[4+j]=static_cast<std::uint8_t>(count>>(8*j));
-                        }
-                        std::copy(payload.begin(),payload.end(),bytes.data()+offset);
-                        updates[id]=std::move(bytes);
+                        const auto page=updates.contains(1)?property_set::read(updates.at(1),4,2):property_set::dictionary_page(section);
+                        updates[id]=pack_value(type,at,page,version_one);
                     }
                 }
                 if(names_changed){
@@ -484,11 +430,11 @@ if (service.family.starts_with("internal-prop-") || service.symbol=="StgCreatePr
                 };
                 std::uint32_t hr=0;
                 std::exception_ptr failure;
-                if(reading && property_count)m.fill(GuestAddress{arg(3)},0,std::uint64_t{property_count}*stride);
+                if(reading && property_count)m.fill(GuestAddress{arg(3)},0,std::uint64_t{property_count}*variant_stride);
                 try{hr=co_await operate();}catch(...){failure=std::current_exception();}
                 if(reading && (failure || (hr>>31))){
                     for(unsigned i=0;i<property_count;++i){
-                        const auto at=arg(3)+std::uint64_t{i}*stride;
+                        const auto at=arg(3)+std::uint64_t{i}*variant_stride;
                         if(m.load(GuestAddress{at},16))(void)co_await service_callback::call(resolve("ole32.dll","PropVariantClear").value,{at});
                     }
                 }

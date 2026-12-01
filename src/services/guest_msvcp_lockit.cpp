@@ -25,6 +25,7 @@ extern "C" __declspec(dllimport) void __cdecl _lock_locales();
 extern "C" __declspec(dllimport) void __cdecl _unlock_locales();
 
 #include "guest_msvcp_tss.inc"
+#include "guest_msvcp_atexit.inc"
 
 static int __stdcall initialize_lock_bank(void*,void* data,void**){
     auto* bank=static_cast<StlLockBank*>(data);

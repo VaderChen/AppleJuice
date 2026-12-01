@@ -6,6 +6,37 @@ typedef __SIZE_TYPE__ Size;
 typedef unsigned long long Options;
 #define ENTRY __declspec(dllexport)
 #define IMPORT __declspec(dllimport)
+IMPORT int __stdcall IsBadReadPtr(const void *,Size);
+IMPORT int __stdcall IsBadWritePtr(void *,Size);
+typedef __INTPTR_TYPE__ (__stdcall *CrtCodePointer)(void);
+IMPORT int __stdcall IsBadCodePtr(CrtCodePointer);
+
+/* EH 使用的資料長度在兩種 ABI 都是 UINT，頁面權限由客體記憶體服務判定。 */
+ENTRY int __cdecl crtValidateRead(const void *address,unsigned bytes) {
+    return !IsBadReadPtr(address,bytes);
+}
+ENTRY int __cdecl crtValidateWrite(void *address,unsigned bytes) {
+    return !IsBadWritePtr(address,bytes);
+}
+ENTRY int __cdecl crtValidateExecute(CrtCodePointer address) {
+    return !IsBadCodePtr(address);
+}
+
+IMPORT long __stdcall GetCurrentPackageId(unsigned*,unsigned char*);
+/* 程序套件身分在整個生命週期內固定，所有版本的 CRT 查詢同一個客體程序。 */
+ENTRY int __cdecl crtIsPackagedApp(void) {
+    enum { unknown, desktop, packaged };
+    static unsigned identity __attribute__((section(".data")));
+    unsigned result=__atomic_load_n(&identity,__ATOMIC_ACQUIRE);
+    if(result==unknown){
+        unsigned length=0;
+        long status=GetCurrentPackageId(&length,0);
+        if(status==0 || status==122)result=packaged;
+        else if(status==15700)result=desktop;
+        if(result!=unknown)__atomic_store_n(&identity,result,__ATOMIC_RELEASE);
+    }
+    return result==packaged;
+}
 IMPORT int __cdecl _set_errno(int);
 IMPORT void __cdecl _invalid_parameter_noinfo(void);
 #define COMMON(name) IMPORT int __cdecl name(Options,void*,Size,const void*,void*,va_list)

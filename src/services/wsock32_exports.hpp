@@ -28,7 +28,7 @@ inline constexpr Export entries[]{
     {151,"__WSAFDIsSet",Winsock2},{500,"WEP",Winsock2},{1001,"WsControl"},
     {1100,"inet_network"},{1101,"getnetbyname"},{1107,"WSARecvEx"},{1108,"s_perror"},
     {1109,"GetAddressByNameA"},{1110,"GetAddressByNameW"},{1111,"EnumProtocolsA"},{1112,"EnumProtocolsW"},
-    {1113,"GetTypeByNameA"},{1114,"GetTypeByNameW"},{1117,"SetServiceA"},{1118,"SetServiceW"},
+    {1113,"GetTypeByNameA",Mswsock},{1114,"GetTypeByNameW",Mswsock},{1117,"SetServiceA"},{1118,"SetServiceW"},
     {1119,"GetServiceA"},{1120,"GetServiceW"},{1140,"TransmitFile",Mswsock},
     {1141,"AcceptEx",Mswsock},{1142,"GetAcceptExSockaddrs",Mswsock}
 };

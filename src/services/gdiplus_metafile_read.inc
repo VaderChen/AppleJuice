@@ -9,7 +9,7 @@ std::uint32_t WindowsServices::read_gdiplus_image(GuestState& state,GuestMemory&
     const bool emf=bytes.size()>=44 && emf_get(bytes,0)==1 && emf_get(bytes,40)==0x464d4520;
     if(!emf && !placeable_file && !valid_windows_metafile(bytes)){
         if(wants_meta)return generic_error;
-        return decode_bitmap(*gdiplus_,memory,bytes,output,bits,[&](auto n){return allocate_heap(memory,n);},
+        return decode_bitmap(*gdiplus_,memory,bytes,output,bits,operation.ends_with("ICM") && !gdiplus_->ignore_profiles,[&](auto n){return allocate_heap(memory,n);},
                              [&](auto at){(void)free_heap(memory,at,state);});
     }
     if(operation.starts_with("GdipCreateBitmap"))return generic_error;

@@ -976,5 +976,7 @@ end KeQueryTimeIncrement
 
 #include "guest_driver_version.inc"
 
+#include "guest_rtl_sid_array.inc"
+
 .globl _guest_thread_end
 _guest_thread_end:

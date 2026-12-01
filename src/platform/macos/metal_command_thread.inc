@@ -116,6 +116,7 @@ public:
     bool graphics_fixed_sampler(const std::shared_ptr<GraphicsSampler>& sampler) override {graphics_sync();return inner_->graphics_fixed_sampler(sampler);}
     void graphics_fixed_stencil(const std::array<std::uint32_t,12>& state) override {graphics_sync();inner_->graphics_fixed_stencil(state);}
     void graphics_fixed_draw(const FixedGraphicsDraw& draw) override {graphics_sync();inner_->graphics_fixed_draw(draw);}
+    void graphics_fixed_visibility(const std::shared_ptr<GraphicsResource>& resource,std::uint32_t offset) override {graphics_sync();inner_->graphics_fixed_visibility(resource,offset);}
     // 建立資源只配置新的 Metal 物件（GPU 記憶體額度有自己的鎖），不碰編碼狀態，不必等佇列清空。額度不足時才補救：非等待提交排入後，已完成批次的回收
     // 在命令執行緒稍後才執行，這裡先排空佇列（放掉工作持有的資源），再提交一次回收已完成批次，然後重試；仍失敗才讓 bad_alloc 往外傳。
     std::shared_ptr<GraphicsResource> graphics_resource(const GraphicsResourceDesc& desc) override {
@@ -135,6 +136,9 @@ public:
     // 對映更新與命令錄製同序：排在之前張貼的繪製／複製之後，於命令執行緒提交。
     void graphics_update_tile_mappings(const std::shared_ptr<GraphicsResource>& resource,const std::shared_ptr<GraphicsHeap>& heap,std::vector<GraphicsTileMapping> operations) override {
         post([this,resource,heap,operations=std::move(operations)]() mutable {inner_->graphics_update_tile_mappings(resource,heap,std::move(operations));});
+    }
+    void graphics_tile_alias_copy(const std::shared_ptr<GraphicsResource>& target,std::uint32_t target_tile,const std::shared_ptr<GraphicsResource>& source,std::uint32_t source_tile) override {
+        post([this,target,target_tile,source,source_tile]{inner_->graphics_tile_alias_copy(target,target_tile,source,source_tile);});
     }
     GraphicsResourceAllocation graphics_resource_allocation(const GraphicsResourceDesc& desc) override {return inner_->graphics_resource_allocation(desc);}
     void graphics_submission_depth(std::uint32_t depth) override {graphics_sync();inner_->graphics_submission_depth(depth);}

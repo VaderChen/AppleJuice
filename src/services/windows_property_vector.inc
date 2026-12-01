@@ -1,4 +1,6 @@
 // MS-OLEPS：定寬元素連排，只有向量尾端對齊；字串各自攜帶長度與填充。
+std::function<property_set::Bytes(unsigned,std::uint64_t,unsigned,bool&)> pack_value;
+std::function<service_callback::Task<bool>(std::span<const std::uint8_t>,std::uint64_t,unsigned)> unpack_value;
 const auto text_element=[](unsigned type){return type==8 || type==30 || type==31;};
 const auto element_width=[](unsigned type){
     if(type==72)return 16U;
@@ -33,9 +35,9 @@ const auto append_text=[&](property_set::Bytes& record,unsigned type,std::uint64
     }
     record.resize((record.size()+3)&~size_t{3});
 };
-const auto unpack_text=[&](std::span<const std::uint8_t> record,size_t& pos,unsigned type,unsigned page){
+const auto unpack_text=[&](std::span<const std::uint8_t> record,size_t& pos,unsigned type,unsigned page)->service_callback::Task<std::uint64_t>{
     const size_t count=property_set::read(record,pos);pos+=4;
-    if(!count)return std::uint64_t{};
+    if(!count)co_return 0;
     const size_t bytes=count*(type==31?2U:1U),padded=(bytes+3)&~size_t{3};
     if(padded>record.size()-pos)throw property_set::Invalid{};
     auto data=record.subspan(pos,bytes);pos+=padded;
@@ -52,17 +54,18 @@ const auto unpack_text=[&](std::span<const std::uint8_t> record,size_t& pos,unsi
     }
     auto payload=utf16_bytes(text);
     if(type==8){
-        const auto address=allocate_bstr(m,payload.size()-2,payload);
+        prepare_wire();
+        const auto address=remember_wire(WireOwner::Bstr,allocate_bstr(m,payload.size()-2,payload));
         if(!address)throw std::bad_alloc{};
-        return address;
+        co_return address;
     }
     if(type==30){
-        const auto narrow=utf16_to_utf8_lossy(text);
+        const auto narrow=utf16_to_ansi(text);
         payload.assign(narrow.begin(),narrow.end());payload.push_back(0);
     }
-    const auto address=allocate_heap(m,payload.size());
+    const auto address=co_await allocate_value(payload.size());
     if(!address)throw std::bad_alloc{};
-    m.write(GuestAddress{address},payload);return address;
+    m.write(GuestAddress{address},payload);co_return address;
 };
 const auto append_clip=[&](property_set::Bytes& record,std::uint64_t clip){
     if(!clip)throw storage::Error{invalid};
@@ -76,61 +79,37 @@ const auto append_clip=[&](property_set::Bytes& record,std::uint64_t clip){
     store_dword(record,start+4,m.load(GuestAddress{clip+4},32));
     if(size>4)m.read(GuestAddress{source},std::span(record).subspan(start+8,size-4));
 };
-const auto unpack_clip=[&](std::span<const std::uint8_t> record,size_t& pos,std::uint64_t clip){
+const auto unpack_clip=[&](std::span<const std::uint8_t> record,size_t& pos,std::uint64_t clip)->service_callback::Task<bool>{
     const size_t size=property_set::read(record,pos);pos+=4;
     const auto padded=(size+3)&~size_t{3};
     if(size<4 || padded>record.size()-pos)throw property_set::Invalid{};
     m.store(GuestAddress{clip},32,size);
     m.store(GuestAddress{clip+4},32,property_set::read(record,pos));
     if(size>4){
-        const auto data=allocate_heap(m,size-4);
+        const auto data=co_await allocate_value(size-4);
         if(!data)throw std::bad_alloc{};
         m.store(GuestAddress{clip+8},bits,data);
         m.write(GuestAddress{data},record.subspan(pos+4,size-4));
     }
-    pos+=padded;
+    pos+=padded;co_return true;
 };
 const auto pack_item=[&](property_set::Bytes& record,std::uint64_t item,unsigned page,bool& version_one){
     const auto type=static_cast<unsigned>(m.load(GuestAddress{item},16));
-    const auto start=record.size();
-    record.resize(start+4);store_dword(record,start,type);
-    if(type==16)version_one=true;
-    if(text_element(type))append_text(record,type,ptr(item+8),page);
-    else if(type==71)append_clip(record,ptr(item+8));
-    else{
-        const auto width=element_width(type);
-        if(!width)throw storage::Error{storage::invalid_function};
-        record.resize(start+4+((width+3U)&~3U));
-        const auto payload=type==72?ptr(item+8):item+8;
-        m.read(GuestAddress{payload},std::span(record).subspan(start+4,width));
-    }
+    const auto encoded=pack_value(type,item,page,version_one);
+    record.insert(record.end(),encoded.begin(),encoded.end());
 };
-const auto unpack_item=[&](std::span<const std::uint8_t> record,size_t& pos,unsigned page,std::uint64_t item){
-    const auto type=property_set::read(record,pos);pos+=4;
-    if(text_element(type)){
-        m.store(GuestAddress{item+8},bits,unpack_text(record,pos,type,page));
-    }else if(type==71){
-        const auto clip=allocate_heap(m,8+unit);
-        if(!clip)throw std::bad_alloc{};
-        m.fill(GuestAddress{clip},0,8+unit);m.store(GuestAddress{item+8},bits,clip);
-        m.store(GuestAddress{item},16,type);unpack_clip(record,pos,clip);
-    }else{
-        const auto width=element_width(type),padded=(width+3U)&~3U;
-        if(!width || padded>record.size()-pos)throw property_set::Invalid{};
-        auto payload=item+8;
-        if(type==72){
-            payload=allocate_heap(m,width);if(!payload)throw std::bad_alloc{};
-            m.store(GuestAddress{item+8},bits,payload);
-        }
-        m.write(GuestAddress{payload},record.subspan(pos,width));pos+=padded;
-    }
-    m.store(GuestAddress{item},16,type);
+const auto unpack_item=[&](std::span<const std::uint8_t> record,size_t& pos,unsigned page,std::uint64_t item)->service_callback::Task<bool>{
+    const auto remaining=record.subspan(pos);
+    const auto read_word=[&](std::uint64_t offset){return property_set::read(remaining,static_cast<size_t>(offset));};
+    const auto size=property_set::ValueExtent{read_word,remaining.size()}.measure();
+    (void)co_await unpack_value(remaining.first(size),item,page);pos+=size;co_return true;
 };
 const auto pack_vector=[&](unsigned type,std::uint64_t at,unsigned page,bool& version_one){
     const auto element=type&0xfffU,width=element_width(element);
     if(!width && !text_element(element) && element!=12 && element!=71)throw storage::Error{storage::invalid_function};
     const auto count=m.load(GuestAddress{at+8},32),elements=ptr(at+8+unit);
     if(count>1048576 || (count && !elements))throw storage::Error{invalid};
+    if(element==16)version_one=true;
     property_set::Bytes record(8);
     store_dword(record,0,type);store_dword(record,4,count);
     if(width){
@@ -138,7 +117,7 @@ const auto pack_vector=[&](unsigned type,std::uint64_t at,unsigned page,bool& ve
         record.resize(8+((bytes+3)&~size_t{3}));
         if(bytes)m.read(GuestAddress{elements},std::span(record).subspan(8,bytes));
     }else if(element==12){
-        for(size_t i=0;i<count;++i)pack_item(record,elements+i*stride,page,version_one);
+        for(size_t i=0;i<count;++i)pack_item(record,elements+i*variant_stride,page,version_one);
     }else if(element==71){
         for(size_t i=0;i<count;++i)append_clip(record,elements+i*(8+unit));
     }else{
@@ -146,16 +125,16 @@ const auto pack_vector=[&](unsigned type,std::uint64_t at,unsigned page,bool& ve
     }
     return record;
 };
-const auto unpack_vector=[&](std::span<const std::uint8_t> record,unsigned type,std::uint64_t at,unsigned page){
+const auto unpack_vector=[&](std::span<const std::uint8_t> record,unsigned type,std::uint64_t at,unsigned page)->service_callback::Task<bool>{
     const auto element=type&0xfffU,width=element_width(element);
     if(!width && !text_element(element) && element!=12 && element!=71)throw storage::Error{storage::invalid_function};
     const size_t count=property_set::read(record,4);
     if(count>1048576 || count>(record.size()-8)/(width?width:4))throw property_set::Invalid{};
     m.store(GuestAddress{at},16,type);
-    if(!count)return;
-    const unsigned guest_width=width?width:element==12?stride:element==71?8+unit:unit;
+    if(!count)co_return true;
+    const unsigned guest_width=width?width:element==12?variant_stride:element==71?8+unit:unit;
     const size_t extent=count*guest_width;
-    const auto elements=allocate_heap(m,extent);
+    const auto elements=co_await allocate_value(extent);
     if(!elements)throw std::bad_alloc{};
     m.store(GuestAddress{at+8+unit},bits,elements);
     if(width){
@@ -168,9 +147,10 @@ const auto unpack_vector=[&](std::span<const std::uint8_t> record,unsigned type,
             const auto item=elements+i*guest_width;
             // 先公布已歸零的元素，內層配置失敗時由 PropVariantClear 統一回收。
             m.store(GuestAddress{at+8},32,i+1);
-            if(element==12)unpack_item(record,pos,page,item);
-            else if(element==71)unpack_clip(record,pos,item);
-            else m.store(GuestAddress{item},bits,unpack_text(record,pos,element,page));
+            if(element==12)(void)co_await unpack_item(record,pos,page,item);
+            else if(element==71)(void)co_await unpack_clip(record,pos,item);
+            else m.store(GuestAddress{item},bits,co_await unpack_text(record,pos,element,page));
         }
     }
+    co_return true;
 };

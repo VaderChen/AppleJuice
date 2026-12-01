@@ -1,6 +1,8 @@
 #include "x64arm/socket_namespace.hpp"
 #include "x64arm/unicode.hpp"
 #include "x64arm/network.hpp"
+#include "socket_database.hpp"
+#include <arpa/inet.h>
 #include <algorithm>
 #include <chrono>
 #include <stdexcept>
@@ -32,6 +34,68 @@ const RegistryValue* stored(const RegistryState& state,const std::u16string& key
     if(value->second.type!=3 || value->second.bytes.size()>limit)throw std::invalid_argument("Winsock 目錄值型別無效");return &value->second;
 }
 bool identity(const Record& a,const Record& b){return a.service_class==b.service_class && fold(a.name)==fold(b.name) && fold(a.context)==fold(b.context);}
+
+// 可由名稱查詢的固定服務類別。前四個 GUID 位元組為 SDK 的 SVCID 值。
+struct KnownType {std::u16string_view name;std::uint32_t id;};
+constexpr KnownType known_types[]{
+    {u"hostname",0x2a800},{u"printqueue",0xb0003},{u"fileserver",0xb0004},
+    {u"jobserver",0xb0005},{u"gateway",0xb0006},{u"printserver",0xb0007},
+    {u"archivequeue",0xb0008},{u"archiveserver",0xb0009},{u"jobqueue",0xb000a},
+    {u"administration",0xb000b},{u"snagateway",0xb0021},{u"remotebridge",0xb0024},
+    {u"timesyncserver",0xb002d},{u"archiveserversap",0xb002e},{u"advprintserver",0xb0047},
+    {u"btrievevap",0xb004b},{u"directoryserver",0xb0278},{u"netware386",0xb0107},
+    {u"hpprintserver",0xb030c},{u"snaserver",0xb0444},{u"saaserver",0xb0130}
+};
+}
+std::vector<ServiceClass> legacy_service_classes(const RegistryState& registry){
+    // 登錄 API 保存鍵名的原始大小寫。只讀取 ServiceTypes 的直接子鍵。
+    static const auto prefix=std::u16string(1,2)+u"\\system\\currentcontrolset\\control\\serviceprovider\\servicetypes\\";
+    std::vector<ServiceClass> classes;
+    for(auto it=registry.keys.lower_bound(prefix);it!=registry.keys.end() && it->first.starts_with(prefix);++it){
+        const auto name=std::u16string_view(it->first).substr(prefix.size());
+        if(name.empty() || name.find(u'\\')!=name.npos)continue;
+        const auto guid=it->second.find(u"guid");
+        if(guid==it->second.end() || guid->second.type!=1)continue;
+        const auto& bytes=guid->second.bytes;
+        // 正常 REG_SZ 包含結尾 NUL，部分程式只寫入 38 個可見字元。
+        if(bytes.size()!=76 && (bytes.size()!=78 || bytes[76] || bytes[77]))continue;
+        std::u16string text;
+        for(unsigned i=0;i<76;i+=2)text.push_back(static_cast<char16_t>(bytes[i]|(bytes[i+1]<<8)));
+        if(const auto id=parse_windows_guid(text,true)){
+            const auto display=registry.display_names.find(it->first);
+            classes.push_back({*id,display==registry.display_names.end()?std::u16string(name):display->second,{}});
+        }
+    }
+    for(auto& installed:load_classes(registry))classes.push_back(std::move(installed));
+    return classes;
+}
+std::optional<WindowsGuid> service_type_by_name(const std::vector<ServiceClass>& classes,std::u16string_view name){
+    const auto folded=fold(name);
+    for(const auto& item:classes)if(fold(item.name)==folded)return item.id;
+    socket_database::Query query;
+    query.kind=socket_database::Kind::ServiceName;query.name=utf16_to_utf8(folded);query.has_protocol=true;
+    for(const auto* protocol:{"tcp","udp"}){
+        query.protocol=protocol;
+        const auto result=socket_database::lookup(query);
+        if(!result.error)return ole_standard_guid((query.protocol=="tcp"?0x90000U:0xa0000U)|ntohs(static_cast<std::uint16_t>(result.number)));
+    }
+    for(const auto& item:known_types)if(item.name==folded)return ole_standard_guid(item.id);
+    return std::nullopt;
+}
+std::optional<std::u16string> service_name_by_type(const std::vector<ServiceClass>& classes,const WindowsGuid& id){
+    for(const auto& item:classes)if(item.id==id)return item.name;
+    for(const auto& item:known_types)if(ole_standard_guid(item.id)==id)return std::u16string(item.name);
+    // SVCID_TCP_RR／SVCID_UDP_RR 的 Data3 可帶 DNS RR，連接埠位於 Data1 低半部。
+    const auto port=static_cast<std::uint16_t>(id[0]|(id[1]<<8));
+    const auto prefix=static_cast<std::uint32_t>(id[2])<<16;
+    auto expected=ole_standard_guid(prefix|port);expected[6]=id[6];expected[7]=id[7];
+    if((prefix!=0x90000 && prefix!=0xa0000) || expected!=id)return std::nullopt;
+    socket_database::Query query;
+    query.kind=socket_database::Kind::ServicePort;query.number=htons(port);
+    query.has_protocol=true;query.protocol=prefix==0x90000?"tcp":"udp";
+    const auto result=socket_database::lookup(query);
+    if(result.error)return std::nullopt;
+    return utf8_to_utf16(result.name);
 }
 std::vector<ServiceClass> load_classes(const RegistryState& state){
     const auto* value=stored(state,index,u"classes");if(!value)return {};Reader r{value->bytes};

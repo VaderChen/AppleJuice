@@ -26,6 +26,10 @@ static void* allocate_cpp(unsigned slot,unsigned version,Size size) {
 
 typedef void (__cdecl *StdNewHandler)(void);
 static StdNewHandler std_new_handlers[new_provider_count] __attribute__((section(".data")));
+ENTRY StdNewHandler vc14StdNewHandler __attribute__((section(".data")));
+ENTRY StdNewHandler __cdecl vc14_std_get_handler(void) {
+    return __atomic_load_n(&vc14StdNewHandler,__ATOMIC_ACQUIRE);
+}
 static unsigned std_handler_locks[new_provider_count] __attribute__((section(".data")));
 /* C++ 安裝 void() 處理常式，所屬 CRT 以 int(size_t) 轉接。只在替換兩個欄位時持鎖，
    呼叫處理常式前已放鎖，處理常式可自行更換設定或拋出例外。 */
@@ -41,6 +45,7 @@ static StdNewHandler set_std_handler(unsigned slot, StdNewHandler next, NewHandl
     ENTRY StdNewHandler __cdecl tag##_std_reset_handler(int zero) {(void)zero;return set_std_handler(slot,0,0);}
 #define CRT_STD_NEW(tag, library, crt, slot, reset, version) \
     _Static_assert(slot<new_provider_count,"CRT new-handler slot"); \
+    enum {tag##_slot=slot}; \
     static int __cdecl tag##_std_adapter(Size unused) { \
         (void)unused; \
         StdNewHandler h=__atomic_load_n(std_new_handlers+slot,__ATOMIC_ACQUIRE); \
@@ -52,3 +57,8 @@ static StdNewHandler set_std_handler(unsigned slot, StdNewHandler next, NewHandl
     ENTRY void* __cdecl tag##_cpp_new(Size size) {return allocate_cpp(slot,version,size);}
 #include "crt_std_new_handlers.inc"
 #undef CRT_STD_NEW
+#define STD_QUERY(tag) ENTRY StdNewHandler __cdecl tag##_std_get_handler(void) { \
+    return __atomic_load_n(std_new_handlers+tag##_slot,__ATOMIC_ACQUIRE); }
+STD_QUERY(vc11)
+STD_QUERY(vc12)
+#undef STD_QUERY

@@ -105,6 +105,7 @@ std::span<const WindowsServiceDescriptor> ntdll_pure_service_descriptors(){
         {"ntdll.dll","RtlFindSetRuns",4,0,0,0xc},{"ntdll.dll","RtlFindClearRuns",4,0,0,0xc},
         {"ntdll.dll","RtlFindMostSignificantBit",1,0x1},{"ntdll.dll","RtlFindLeastSignificantBit",1,0x1},
         // LUID
+        {"ntdll.dll","RtlCopySidAndAttributesArray",7,0,0,0x5},
         {"ntdll.dll","RtlCopyLuid",2},{"ntdll.dll","RtlEqualLuid",2},{"ntdll.dll","RtlCopyLuidAndAttributesArray",3,0,0,0x1},
         // TIME_FIELDS 與秒數換算
         {"ntdll.dll","RtlTimeToTimeFields",2},{"ntdll.dll","RtlTimeFieldsToTime",2},{"ntdll.dll","RtlTimeToElapsedTimeFields",2},
@@ -610,6 +611,26 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_pure(GuestState& stat
         }
         if(name=="RtlCopyLuid"){memory.store(GuestAddress{arg(0)},64,memory.load(GuestAddress{arg(1)},64));return done(0);}
         if(name=="RtlEqualLuid")return done(memory.load(GuestAddress{arg(0)},64)==memory.load(GuestAddress{arg(1)},64)?1U:0U);
+        if(name=="RtlCopySidAndAttributesArray"){
+            auto source=arg(1),destination=arg(3),area=arg(4);
+            auto remaining=u32(2);
+            for(auto count=u32(0);count;--count){
+                const auto sid=memory.load(GuestAddress{source},bits);
+                const auto length=8U+4U*static_cast<unsigned>(memory.load(GuestAddress{sid+1},8));
+                if(length>remaining)return done(status_buffer_too_small);
+                const auto attributes=memory.load(GuestAddress{source+unit},32);
+                memory.store(GuestAddress{destination},bits,area);
+                memory.store(GuestAddress{destination+unit},32,attributes);
+                memory.move(GuestAddress{area},GuestAddress{sid},length);
+                remaining-=length;
+                area+=length;
+                source+=2*unit;
+                destination+=2*unit;
+            }
+            memory.store(GuestAddress{arg(5)},bits,area);
+            memory.store(GuestAddress{arg(6)},32,remaining);
+            return done(0);
+        }
         if(name=="RtlCopyLuidAndAttributesArray"){
             const auto count=u32(0);std::vector<std::uint8_t> data(static_cast<std::size_t>(count)*12);
             if(count){memory.read(GuestAddress{arg(1)},data);memory.write(GuestAddress{arg(2)},data);}return done(0);

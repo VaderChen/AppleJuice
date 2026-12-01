@@ -21,8 +21,9 @@ bool registry_dependent_service(const WindowsServiceDescriptor& service) {
 
     // 串流供給、完成事件與既有 MMCSS 優先權操作不可因登錄 I/O 暫停。
     // 一般 COM 啟用另於下方分類；它在選擇內建音訊工廠前仍會查詢登錄。
-    if(family=="internal-wasapi" || family=="mmdevapi.dll" || family=="audioses.dll" ||
-       family=="internal-dsound" || family=="dsound.dll")return false;
+    if(family=="mmdevapi.dll" || family=="dsound.dll")
+        return one_of(name,{"DllRegisterServer","DllUnregisterServer"});
+    if(family=="internal-wasapi" || family=="audioses.dll" || family=="internal-dsound")return false;
     if(family=="avrt.dll")return one_of(name,{"AvSetMmThreadCharacteristicsA","AvSetMmThreadCharacteristicsW"});
     if(family=="winmm.dll")return name.starts_with("PlaySound") || name.starts_with("sndPlaySound");
 
@@ -109,7 +110,8 @@ bool registry_dependent_service(const WindowsServiceDescriptor& service) {
        !name.starts_with("Release"))return true;
     if(family=="internal-dwrite" && name=="Factory.GetEudcFontCollection")return true;
     if(family=="windowscodecs.dll" && one_of(name,{"WICMatchMetadataContent","DllRegisterServer","DllUnregisterServer"}))return true;
-    if((family=="dinput.dll" || family=="dinput8.dll" || family=="avifil32.dll") &&
+    if((family=="dinput.dll" || family=="dinput8.dll" || family=="avifil32.dll" ||
+        family=="dxdiagn.dll" || family=="comdlg32.dll") &&
        one_of(name,{"DllRegisterServer","DllUnregisterServer"}))return true;
     if(family=="internal-dinput" && one_of(name,{"BuildActionMap","SetActionMap","ConfigureDevices","EnumDevicesBySemantics"}))return true;
 

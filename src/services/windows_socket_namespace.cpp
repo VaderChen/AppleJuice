@@ -79,6 +79,35 @@ std::optional<std::uint32_t> WindowsServices::invoke_socket_namespace(GuestState
         call.return_to(state,error?UINT32_MAX:0U);return std::nullopt;
     }
     try{
+        if(symbol.starts_with("GetTypeByName") || symbol.starts_with("GetNameByType")){
+            if(!call(0) || !call(1))throw Error{87};
+            if(!network.external_io)throw HostCallFault("比較模式不讀取宿主及持久 Winsock 服務目錄");
+            std::vector<ServiceClass> classes;
+            {
+                RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);
+                require(registry_error(transaction.error));
+                classes=legacy_service_classes(runtime_.registry);
+            }
+            if(symbol.starts_with("GetTypeByName")){
+                const auto id=service_type_by_name(classes,text(call(0)));
+                if(!id)throw Error{1060};
+                memory.check(GuestAddress{call(1)},id->size(),Access::Write);
+                memory.write(GuestAddress{call(1)},*id);
+            }else{
+                WindowsGuid id{};memory.read(GuestAddress{call(0)},id);
+                const auto name=service_name_by_type(classes,id);
+                if(!name)throw Error{1060};
+                const auto bytes=[&](){
+                    if(wide)return utf16_bytes(*name);
+                    auto narrow=utf16_to_ansi(*name);narrow.push_back('\0');
+                    return std::vector<std::uint8_t>(narrow.begin(),narrow.end());
+                }();
+                if(d(2)<bytes.size())throw Error{122};
+                memory.check(GuestAddress{call(1)},bytes.size(),Access::Write);
+                memory.write(GuestAddress{call(1)},bytes);
+            }
+            call.return_to(state,0);return std::nullopt;
+        }
         if(!network.startups)throw Error{10093};
         if(symbol=="WSAEnumNameSpaceProvidersA" || symbol=="WSAEnumNameSpaceProvidersW"){
             if(!call(0))throw Error{10014};const auto capacity=memory.load(GuestAddress{call(0)},32);memory.check(GuestAddress{call(0)},4,Access::Write);const auto bytes=providers(wide,x86_,call(1));

@@ -1,6 +1,7 @@
 #include "ansi_codepage.hpp"
 #include "windows_storage_state.hpp"
 #include "property_set_dictionary.hpp"
+#include "property_value_extent.hpp"
 #include "service_callback_task.hpp"
 #include "x64arm/windows_paths.hpp"
 #include <algorithm>
@@ -42,6 +43,8 @@ std::span<const WindowsServiceDescriptor> storage_service_descriptors(){
         {"ntdll.dll","RtlGuidToPropertySetName",2},{"ntdll.dll","RtlPropertySetNameToGuid",3,0,0,1},
         {"ole32.dll","ReadClassStg",2},{"ole32.dll","WriteClassStg",2},{"ole32.dll","FmtIdToPropStgName",2},{"ole32.dll","PropStgNameToFmtId",2},
         {"ole32.dll","StgCreatePropSetStg",3,0,0,0x2},
+        {"ole32.dll","StgConvertVariantToProperty",7,0,0,0x32},{"ole32.dll","StgConvertPropertyToVariant",4,0,0,0x2},
+        {"propsys.dll","StgSerializePropVariant",3},{"propsys.dll","StgDeserializePropVariant",3,0,0,0x2},
         {"ole32.dll","StgCreatePropStg",6,0,0,0x18},
         {"ole32.dll","StgOpenPropStg",5,0,0,0xc},
         {"internal-prop-enum","QueryInterface",3},

@@ -1,9 +1,27 @@
 // 錄製期間沿用 GDI 的 EMF DC。檔案走客體磁碟，IStream 保留到最後一筆資料寫完。
 if(service_callback::completed(this,threads_.current,"GdiPlusRecordStream",state))
     return nested_continuation(state,memory,"GdiPlusRecordStream",{});
+const auto write_metafile_stream=[this](GuestState& s,GuestMemory& m,std::uint64_t stream,std::uint64_t write,
+                                         std::span<const std::uint8_t> bytes)->service_callback::Task<std::uint32_t>{
+    try{
+        GuestScratch scratch(*this,m,s);
+        const auto buffer=scratch.allocate(std::min<std::size_t>(stream_chunk,bytes.size())),written=scratch.allocate(4);
+        if(!buffer || !written)co_return out_of_memory;
+        for(std::size_t at=0;at<bytes.size();){
+            const auto part=bytes.subspan(at,std::min<std::size_t>(stream_chunk,bytes.size()-at));
+            m.write(GuestAddress{buffer},part);m.store(GuestAddress{written},32,0);
+            const auto hr=co_await service_callback::call(write,{stream,buffer,part.size(),written});
+            const auto count=m.load(GuestAddress{written},32);
+            if((hr&0x80000000U) || !count || count>part.size())co_return generic_error;
+            at+=count;
+        }
+        co_return ok;
+    }catch(const MemoryFault&){co_return invalid_parameter;}
+    catch(const std::bad_alloc&){co_return out_of_memory;}
+};
 const auto record_stream=[&](std::uint64_t handle,std::uint64_t output,bool dispose,std::uint32_t initial){
     const auto stream=g.metafiles.at(handle).recording->stream;
-    return nested_continuation(state,memory,"GdiPlusRecordStream",[this,service,handle,output,dispose,initial,stream]
+    return nested_continuation(state,memory,"GdiPlusRecordStream",[this,service,handle,output,dispose,initial,stream,write_metafile_stream]
         (GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
         const WindowsCall call(s,m,service);const auto bits=static_cast<std::uint8_t>(x86_?32:64);
         const auto table=m.load(GuestAddress{stream},bits);
@@ -19,17 +37,7 @@ const auto record_stream=[&](std::uint64_t handle,std::uint64_t output,bool disp
                     const auto emf=gdiplus_->metafiles.at(handle).emf;
                     // Write 回呼可以進入其他服務，錄製狀態在最後的 Release 以前都維持 busy。
                     const auto bytes=gui_.metafiles.at(emf).bytes;
-                    GuestScratch scratch(*this,m,s);
-                    const auto buffer=scratch.allocate(std::min<std::size_t>(stream_chunk,bytes.size())),written=scratch.allocate(4);
-                    if(!buffer || !written)status=out_of_memory;
-                    for(std::size_t at=0;status==ok && at<bytes.size();){
-                        const auto part=std::span(bytes).subspan(at,std::min<std::size_t>(stream_chunk,bytes.size()-at));
-                        m.write(GuestAddress{buffer},part);m.store(GuestAddress{written},32,0);
-                        const auto hr=co_await service_callback::call(method(4),{stream,buffer,part.size(),written});
-                        const auto count=m.load(GuestAddress{written},32);
-                        if((hr&0x80000000U) || !count || count>part.size())status=generic_error;
-                        else at+=count;
-                    }
+                    status=co_await write_metafile_stream(s,m,stream,method(4),bytes);
                 }
             }catch(const MemoryFault&){status=invalid_parameter;}
             catch(const std::bad_alloc&){status=out_of_memory;}
@@ -41,6 +49,64 @@ const auto record_stream=[&](std::uint64_t handle,std::uint64_t output,bool disp
         call.return_to(s,status);co_return std::nullopt;
     });
 };
+if(symbol.starts_with("GdipConvertToEmfPlus")){
+    if(service_callback::completed(this,threads_.current,"GdiPlusConvertStream",state))
+        return nested_continuation(state,memory,"GdiPlusConvertStream",{});
+    const bool file=symbol.ends_with("ToFile"),stream=symbol.ends_with("ToStream");
+    const unsigned type_arg=(file || stream)?4:3;
+    const auto type=u32(type_arg);
+    const auto success=arg(2),description=arg(type_arg+1),output=arg(type_arg+2);
+    const auto graphic=g.graphics.find(arg(0));
+    const auto entry=g.metafiles.find(arg(1));
+    if(graphic==g.graphics.end() || entry==g.metafiles.end() || entry->second.header.type>=4 ||
+       type<4 || type>5 || !output || ((file || stream) && !arg(3)))return finish(invalid_parameter);
+    memory.check(GuestAddress{output},pointer_bits/8,Access::Write);
+    if(success)memory.check(GuestAddress{success},4,Access::Write);
+    const auto& image=entry->second;
+    GuiMetafile preview;
+    const GuiMetafile* source=nullptr;
+    if(image.recording){
+        if(image.recording->busy)return finish(object_busy);
+        preview=gui_.emf_recorders.at(image.recording->dc);emf_finish(preview);source=&preview;
+    }else{
+        const auto original=gui_.metafiles.find(image.emf);
+        if(original==gui_.metafiles.end())return finish(invalid_parameter);
+        source=&original->second;
+    }
+    auto label=description?read_utf16(memory,GuestAddress{description}):std::u16string{};
+    if(!label.empty())label.push_back(0);
+    std::array<std::uint32_t,3> caps{};read_gdi_device_caps(graphic->second,88,caps);
+    const auto& info=g.graphics_state.at(arg(0));const auto smoothing=g.smoothing[arg(0)];
+    using enum gdiplus_meta::RecordType;
+    const std::array<std::pair<unsigned,unsigned>,7> settings{{
+        {SetAntiAliasMode,(smoothing<<1)|(smoothing==2 || smoothing==4?1U:0U)},
+        {SetTextRenderingHint,info.text_hint},{SetTextContrast,info.text_contrast},
+        {SetInterpolationMode,info.interpolation},{SetPixelOffsetMode,info.pixel_offset},
+        {SetCompositingMode,info.compositing},{SetCompositingQuality,info.quality}}};
+    auto result=gdiplus_meta::convert_emf(source->bytes,std::move(label),type==5,
+                                          is_printer_dc(graphic->second)?0U:1U,caps[0],caps[2],settings);
+    if(!stream){
+        if(file && !write_guest_file(state,memory,read_utf16(memory,GuestAddress{arg(3)}),result.bytes))return finish(generic_error);
+        const auto status=read_gdiplus_image(state,memory,result.bytes,output,symbol,0,false,0);
+        if(status==ok && success)memory.store(GuestAddress{success},32,result.converted);
+        return finish(status);
+    }
+    const auto sink=arg(3),table=memory.load(GuestAddress{sink},pointer_bits);
+    const auto slot=[&](unsigned i){return memory.load(GuestAddress{table+i*(pointer_bits/8)},pointer_bits);};
+    const auto add=slot(1),release=slot(2),write=slot(4);
+    if(!add || !release || !write)return finish(invalid_parameter);
+    return nested_continuation(state,memory,"GdiPlusConvertStream",[this,service,write_metafile_stream,
+        add,release,write,sink,output,success,result=std::move(result)](GuestState& s,GuestMemory& m)
+        ->service_callback::Task<std::optional<std::uint32_t>>{
+        const WindowsCall call(s,m,service);
+        (void)co_await service_callback::call(add,{sink});
+        auto status=co_await write_metafile_stream(s,m,sink,write,result.bytes);
+        (void)co_await service_callback::call(release,{sink});
+        if(status==ok)status=read_gdiplus_image(s,m,result.bytes,output,service.symbol,0,false,0);
+        if(status==ok && success)m.store(GuestAddress{success},32,result.converted);
+        call.return_to(s,status);co_return std::nullopt;
+    });
+}
 if(symbol.starts_with("GdipRecordMetafile")){
     const bool file=symbol.find("FileName")!=symbol.npos,stream=symbol.find("Stream")!=symbol.npos;
     const unsigned base=(file || stream)?1:0;

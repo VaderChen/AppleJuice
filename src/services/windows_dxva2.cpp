@@ -1,6 +1,7 @@
 #include "x64arm/windows_services.hpp"
 #include "ddcci_windows.hpp"
 #include "mccs_windows.hpp"
+#include "mf_interfaces.hpp"
 #include <algorithm>
 
 namespace x64arm {
@@ -13,7 +14,6 @@ constexpr std::uint32_t not_initialized=0x80041000U,new_device=0x80041001U,devic
 using Guid=std::array<std::uint8_t,16>;
 constexpr Guid unknown_iid{0,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
 Guid guid(std::uint32_t a,std::uint16_t b,std::uint16_t c,std::array<std::uint8_t,8> d){Guid r{};for(unsigned i=0;i<4;++i)r[i]=static_cast<std::uint8_t>(a>>(i*8));r[4]=static_cast<std::uint8_t>(b);r[5]=static_cast<std::uint8_t>(b>>8);r[6]=static_cast<std::uint8_t>(c);r[7]=static_cast<std::uint8_t>(c>>8);std::copy(d.begin(),d.end(),r.begin()+8);return r;}
-const Guid device_manager_iid=guid(0xa0cade0f,0x06d5,0x4cf4,{0xa1,0xc7,0xf3,0xcd,0xd1,0xb5,0xd7,0x9a});
 const Guid acceleration_iid=guid(0xfc51a550,0xd5e7,0x11d9,{0xaf,0x55,0x00,0x05,0x4e,0x43,0xff,0x02});
 const Guid decoder_iid=guid(0xfc51a551,0xd5e7,0x11d9,{0xaf,0x55,0x00,0x05,0x4e,0x43,0xff,0x02});
 const Guid processor_iid=guid(0xfc51a552,0xd5e7,0x11d9,{0xaf,0x55,0x00,0x05,0x4e,0x43,0xff,0x02});
@@ -87,7 +87,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_dxva2(GuestState& state,Gue
             const auto found=dxva2_managers_.find(arg(0));if(found==dxva2_managers_.end())return finish(invalid);auto& manager=found->second;
             if(name=="QueryInterface"){
                 if(!arg(2))return finish(pointer_error);memory.store(GuestAddress{arg(2)},bits,0);if(!arg(1))return finish(pointer_error);
-                const auto iid=read_guid(arg(1));if(iid!=unknown_iid && iid!=device_manager_iid)return finish(no_interface);
+                const auto iid=read_guid(arg(1));if(iid!=unknown_iid && iid!=mf::iid_D3D9DeviceManager)return finish(no_interface);
                 ++manager.references;memory.store(GuestAddress{arg(2)},bits,arg(0));return finish(0);
             }
             if(name=="AddRef")return finish(++manager.references);

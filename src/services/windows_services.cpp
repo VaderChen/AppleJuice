@@ -151,12 +151,14 @@
 #include "crt_search_guest.hpp"
 #include "crt_legacy_type_info.hpp"
 #include "crt_std_new_handler.hpp"
+#include "msvcp_atexit.hpp"
 #include "crt_token_exports.hpp"
 #include "shell_scan_guest.hpp"
 #include "guest_shell_scan_code.hpp"
 #include "guest_comctl_array_code.hpp"
 #include "guest_propsys_scalar_code.hpp"
 #include "guest_propsys_bag_code.hpp"
+#include "guest_propsys_memstore_code.hpp"
 #include "guest_bluetooth_sdp_code.hpp"
 #include "guest_msvcp_lockit_code.hpp"
 #include "guest_msvcp_facet_dispatch_code.hpp"
@@ -706,6 +708,11 @@ constexpr std::uint64_t bluetooth_sdp_base(bool x86){
     static_assert(slot<windows_address_layout::private_code_slots);
     return windows_address_layout::private_code_address(x86?ExecutionMode::X86:ExecutionMode::X64,slot);
 }
+constexpr std::uint64_t propsys_memstore_base(bool x86){
+    constexpr std::size_t slot=60;
+    static_assert(slot<windows_address_layout::private_code_slots);
+    return windows_address_layout::private_code_address(x86?ExecutionMode::X86:ExecutionMode::X64,slot);
+}
 constexpr std::uint64_t propsys_scalar_base(bool x86){
     constexpr std::size_t slot=33;
     static_assert(slot<windows_address_layout::private_code_slots);
@@ -1085,7 +1092,7 @@ void WindowsServices::initialize(GuestMemory& memory, std::u16string_view comman
                parsed.imports.size()!=heap_imports.size()+other_imports.size() ||
                !std::ranges::all_of(heap_imports,[&](auto name){return allowed("KERNEL32.dll",name);}) ||
                !std::ranges::all_of(other_imports,[&](const auto& item){return allowed(item.module,item.symbol);}))
-                throw std::logic_error("唯讀常駐映像的大小或匯入不符");
+                throw std::logic_error("常駐映像的大小或匯入不符："+utf16_to_utf8(path));
             auto image=parsed.runtime;
             image.private_code=true;
             image.path=path;
@@ -1156,6 +1163,7 @@ void WindowsServices::initialize(GuestMemory& memory, std::u16string_view comman
             {"msvcp140.dll","_Towlower",true},{"msvcp140.dll","_Towupper",true},
             {"msvcp140.dll","_Mbrtowc",true},{"msvcp140.dll","_Wcrtomb",true},{"ucrtbase.dll","memcpy_s",true},
             {"KERNEL32.dll","EnterCriticalSection"},{"KERNEL32.dll","LeaveCriticalSection"},
+            {"KERNEL32.dll","EncodePointer"},{"KERNEL32.dll","DecodePointer"},{"ucrtbase.dll","abort"},
             {"KERNEL32.dll","InitOnceExecuteOnce"},{"KERNEL32.dll","InitializeCriticalSection"},{"KERNEL32.dll","GetStringTypeW"},
             {"KERNEL32.dll","GetLastError"},{"KERNEL32.dll","SetLastError"},
             {"KERNEL32.dll","DeleteCriticalSection"},{"KERNEL32.dll","InitOnceInitialize"},
@@ -1174,6 +1182,7 @@ void WindowsServices::initialize(GuestMemory& memory, std::u16string_view comman
             {"PROPSYS.dll","PropVariantToInt64",true},{"PROPSYS.dll","PropVariantToUInt64",true},
             {"PROPSYS.dll","PropVariantToDouble",true},{"PROPSYS.dll","PropVariantToBoolean",true},
             {"PROPSYS.dll","PropVariantToVariant",true},{"PROPSYS.dll","PropVariantGetStringElem",true},
+            {"ole32.dll","StgConvertPropertyToVariant",true},{"ole32.dll","StgConvertVariantToProperty",true},
             {"SHLWAPI.dll","StrRetToBSTR"},{"SHLWAPI.dll","StrRetToStrW"},{"OLEAUT32.dll","VariantTimeToDosDateTime"},
             {"PROPSYS.dll","PropVariantCompareEx",true},{"PROPSYS.dll","PropVariantChangeType",true},{"PROPSYS.dll","PropVariantToFileTime",true},
             {"PROPSYS.dll","PropVariantToStringAlloc",true},{"KERNEL32.dll","lstrcmpW"},{"OLEAUT32.dll","SysFreeString"},
@@ -1198,6 +1207,13 @@ void WindowsServices::initialize(GuestMemory& memory, std::u16string_view comman
         };
         initialize_guest_image(propsys_bag_base(x86_),x86_?std::span<const std::uint8_t>{propsys_bag::image_x86}:
             std::span<const std::uint8_t>{propsys_bag::image_x64},u"[guest-propsys-bag]",{},bag_imports);
+        static constexpr PrivateImageImport store_imports[]{
+#define STORE_IMPORT(module,name) {module,#name},
+#include "propsys_memstore_imports.inc"
+#undef STORE_IMPORT
+        };
+        initialize_guest_image(propsys_memstore_base(x86_),x86_?std::span<const std::uint8_t>{propsys_memstore::image_x86}:
+            std::span<const std::uint8_t>{propsys_memstore::image_x64},u"[guest-propsys-memstore]",{},store_imports);
         static constexpr PrivateImageImport sdp_imports[]{
             {"KERNEL32.dll","GetLocaleInfoW"},{"KERNEL32.dll","GetThreadLocale"},
             {"KERNEL32.dll","MultiByteToWideChar"},{"KERNEL32.dll","SetLastError"}};
@@ -1355,6 +1371,8 @@ void WindowsServices::initialize(GuestMemory& memory, std::u16string_view comman
         initialize_guest_image(crt_complex::image_address(x86_),x86_?std::span<const std::uint8_t>{crt_complex::image_x86}:
             std::span<const std::uint8_t>{crt_complex::image_x64},u"[guest-crt-complex]",{},complex_imports);
         static constexpr PrivateImageImport output_imports[]{
+            {"KERNEL32.dll","GetCurrentPackageId"},{"KERNEL32.dll","IsBadCodePtr"},
+            {"KERNEL32.dll","IsBadReadPtr"},{"KERNEL32.dll","IsBadWritePtr"},
             {"KERNEL32.dll","Sleep"},{"KERNEL32.dll","GetProcessHeap"},{"KERNEL32.dll","HeapAlloc"},
             {"ucrtbase.dll","_set_errno"},{"ucrtbase.dll","_invalid_parameter_noinfo"},
             {"ucrtbase.dll","__stdio_common_vsprintf"},{"ucrtbase.dll","__stdio_common_vswprintf"},
@@ -1362,7 +1380,7 @@ void WindowsServices::initialize(GuestMemory& memory, std::u16string_view comman
             {"ucrtbase.dll","__stdio_common_vsnprintf_s"},{"ucrtbase.dll","__stdio_common_vsnwprintf_s"}};
         std::vector<PrivateImageImport> format_imports(std::begin(output_imports),std::end(output_imports));
         if(x86_){
-            for(const auto name:{"HeapReAlloc","HeapFree","HeapSize","HeapValidate","OutputDebugStringA","DebugBreak","IsBadReadPtr","IsBadWritePtr","WriteFile"})
+            for(const auto name:{"HeapReAlloc","HeapFree","HeapSize","HeapValidate","OutputDebugStringA","DebugBreak","WriteFile"})
                 format_imports.push_back({"KERNEL32.dll",name});
             format_imports.push_back({"USER32.dll","MessageBoxA"});
             for(const auto name:{"_lock","_unlock","_snprintf","_get_osfhandle","abort","_tempnam","_wtempnam","tmpnam","_wtmpnam","free"})format_imports.push_back({"msvcrt.dll",name});
@@ -2677,6 +2695,27 @@ GuestAddress WindowsServices::resolve_service(std::string_view dll,std::string_v
     if(angle_module(lower) && (!native_angle_ || !native_angle_->supports(symbol))){if(!required)return GuestAddress{};throw std::invalid_argument("ANGLE Metal 入口未啟用："+lower+"!"+std::string(symbol));}
     if(native_library_module(lower) && !native_libraries_.enabled(lower)){if(!required)return GuestAddress{};throw std::invalid_argument("原生函式庫代理未啟用："+lower+"!"+std::string(symbol));}
     if(const auto host=windows_api_set_host(lower);host!=lower)lower=host;
+    if(const auto* p=msvcp_atexit::find(lower,symbol,x86_)){
+        const auto base=msvcp_lockit::image_address(x86_);
+        if(allow_resident && trace_services_.empty() && !startup_profile::enabled()){
+            if(const auto image=runtime_.builtin_images.find(base);image!=runtime_.builtin_images.end())
+                return GuestAddress{base+image->second.export_names.at(p->registration)};
+        }
+        return host_service_stub(lower,symbol);
+    }
+    const auto* pointer_check=crt_output_format::pointer_check(lower,symbol,x86_);
+    if(!pointer_check && crt_output_format::pointer_check(lower,symbol,!x86_)){
+        if(required)throw std::invalid_argument("此 CRT 指標驗證入口不支援目前的客體架構");
+        return GuestAddress{};
+    }
+    if(pointer_check || crt_output_format::has_package_query(lower,symbol)){
+        const auto base=crt_output_format::image_address(x86_);
+        if(allow_resident && trace_services_.empty() && !startup_profile::enabled()){
+            if(const auto image=runtime_.builtin_images.find(base);image!=runtime_.builtin_images.end())
+                return GuestAddress{base+image->second.export_names.at(pointer_check?pointer_check->routine:crt_output_format::package_routine)};
+        }
+        return host_service_stub(lower,symbol);
+    }
     if(const auto binding=crt_std_new::bind(lower,symbol,x86_);binding.owner){
         if(binding.routine.empty()){
             if(required)throw std::invalid_argument("此 CRT 版本或架構沒有該 C++ 配置多載");
@@ -3199,10 +3238,13 @@ GuestAddress WindowsServices::resolve_service(std::string_view dll,std::string_v
             if(const auto entry=image->second.export_names.find("Guest"+std::string(symbol));entry!=image->second.export_names.end())
                 return GuestAddress{base+entry->second};
     }
-    if(lower=="internal-propsys-scalar" || lower=="internal-propsys-bag" || (allow_resident && lower=="propsys.dll" && (symbol.starts_with("PropVariantTo") || symbol=="PropVariantGetStringElem"))){
-        const auto base=lower=="internal-propsys-bag"?propsys_bag_base(x86_):propsys_scalar_base(x86_);
+    const bool property_wire=allow_resident && lower=="ole32.dll" && trace_services_.empty() && !startup_profile::enabled() &&
+        (symbol=="StgConvertPropertyToVariant" || symbol=="StgConvertVariantToProperty");
+    if(property_wire || lower=="internal-propsys-scalar" || lower=="internal-propsys-bag" || lower=="internal-propsys-memstore" || (allow_resident && lower=="propsys.dll" && (symbol.starts_with("PropVariantTo") || symbol=="PropVariantGetStringElem"))){
+        const auto base=lower=="internal-propsys-memstore"?propsys_memstore_base(x86_):
+                        lower=="internal-propsys-bag"?propsys_bag_base(x86_):propsys_scalar_base(x86_);
         if(const auto image=runtime_.builtin_images.find(base);image!=runtime_.builtin_images.end()){
-            const auto routine=lower=="propsys.dll"?"Read"+std::string(symbol):std::string(symbol);
+            const auto routine=property_wire || lower=="propsys.dll"?"Read"+std::string(symbol):std::string(symbol);
             if(const auto entry=image->second.export_names.find(routine);entry!=image->second.export_names.end())
                 return GuestAddress{base+entry->second};
         }
@@ -3271,7 +3313,7 @@ GuestAddress WindowsServices::resolve_service(std::string_view dll,std::string_v
             const auto entries=[](const auto& source) {
                 std::unordered_map<std::string_view,std::size_t> table;
                 for(const auto& routine:source)
-                    if(!routine.symbol.starts_with("CM_") && !routine.symbol.starts_with("KeQuery") && !routine.symbol.starts_with("KeGet") && !routine.symbol.starts_with("Ndis") && routine.symbol!="ExIsProcessorFeaturePresent" && !nt_time_conversion(routine.symbol) && !routine.symbol.ends_with("SecurityDescriptorRMControl") && !routine.symbol.starts_with("Alpc") && !prefix_table_routine(routine.symbol) && !generic_table_query(routine.symbol) && !kernel_bitmap_routine(routine.symbol) && routine.symbol!="_chkstk" && routine.symbol!="__chkstk" && !routine.symbol.ends_with("InterlockedCompareExchange64") && !routine.symbol.starts_with("ByteSwap") && !routine.symbol.starts_with("CrtInteger") &&
+                    if(!routine.symbol.starts_with("CM_") && !routine.symbol.starts_with("KeQuery") && !routine.symbol.starts_with("KeGet") && !routine.symbol.starts_with("Ndis") && routine.symbol!="ExIsProcessorFeaturePresent" && !nt_time_conversion(routine.symbol) && !routine.symbol.ends_with("SecurityDescriptorRMControl") && routine.symbol!="RtlCopySidAndAttributesArray" && !routine.symbol.starts_with("Alpc") && !prefix_table_routine(routine.symbol) && !generic_table_query(routine.symbol) && !kernel_bitmap_routine(routine.symbol) && routine.symbol!="_chkstk" && routine.symbol!="__chkstk" && !routine.symbol.ends_with("InterlockedCompareExchange64") && !routine.symbol.starts_with("ByteSwap") && !routine.symbol.starts_with("CrtInteger") &&
                        !routine.symbol.starts_with("_difftime") && !detail::crt_startup_cell_offset(routine.symbol))table.try_emplace(routine.symbol,routine.entry);
                 return table;
             };
@@ -3615,7 +3657,7 @@ GuestAddress WindowsServices::resolve_service(std::string_view dll,std::string_v
         if(descriptor.family=="ntoskrnl.exe" && (descriptor.symbol.starts_with("KeQuery") || descriptor.symbol.starts_with("KeGet") || descriptor.symbol=="ExIsProcessorFeaturePresent")){
             if(const auto entry=guest_thread_routine(descriptor.symbol);entry.value)return entry;
         }
-        if(descriptor.family=="ntdll.dll" && nt_time_conversion(descriptor.symbol)){
+        if(descriptor.family=="ntdll.dll" && (nt_time_conversion(descriptor.symbol) || descriptor.symbol=="RtlCopySidAndAttributesArray")){
             if(const auto entry=guest_thread_routine(descriptor.symbol);entry.value)return entry;
         }
         if((descriptor.family=="advapi32.dll" || descriptor.family=="ntdll.dll") && descriptor.symbol.ends_with("SecurityDescriptorRMControl")){
@@ -3733,7 +3775,7 @@ GuestAddress WindowsServices::resolve_service(std::string_view dll,std::string_v
                 return GuestAddress{image->first+entry->second};
         }
         const auto guest_offset=[&]() -> std::uint64_t {
-            if(descriptor.family=="mfplat.dll")return mf_image::image_offset;
+            if(descriptor.family=="mfplat.dll" || descriptor.family=="evr.dll")return mf_image::image_offset;
             if(descriptor.family=="hid.dll")return hid_arrays_offset;
             if(descriptor.family=="winusb.dll" || descriptor.family=="usbd.sys")return usb_descriptors_offset;
             if(descriptor.family=="icu.dll")return icu_character_offset;
@@ -4069,7 +4111,7 @@ std::map<std::string,std::uint64_t> WindowsServices::builtin_export_targets(std:
             for(const auto& [name,entry]:image->second.export_names){(void)name;if(target.value==image->first+entry)return true;}
         if(const auto image=runtime_.builtin_images.find(callback_return_.value+mf_image::image_offset);image!=runtime_.builtin_images.end())
             for(const auto& [name,entry]:image->second.export_names){(void)name;if(target.value==image->first+entry)return true;}
-        for(const auto base:{adsi_enumerator_base(x86_),msvcp_float::image_address(x86_),msvcp_collate::image_address(x86_),msvcp_numeric_lifetime::money_image_address(x86_),msvcp_numeric_lifetime::image_address(x86_),msvcp_iostream::image_address(x86_),msvcp_filebuf::stream_image_address(x86_),msvcp_classic::image_address(x86_),propsys_scalar_base(x86_),propsys_bag_base(x86_),msvcp_numeric_dispatch::base_image_address(x86_),msvcp_numeric_dispatch::image_address(x86_),msvcp_lockit::image_address(x86_),callback_return_.value+comctl_array_offset,callback_return_.value+hid_arrays_offset,callback_return_.value+usb_descriptors_offset,
+        for(const auto base:{adsi_enumerator_base(x86_),msvcp_float::image_address(x86_),msvcp_collate::image_address(x86_),msvcp_numeric_lifetime::money_image_address(x86_),msvcp_numeric_lifetime::image_address(x86_),msvcp_iostream::image_address(x86_),msvcp_filebuf::stream_image_address(x86_),msvcp_classic::image_address(x86_),propsys_scalar_base(x86_),propsys_bag_base(x86_),propsys_memstore_base(x86_),msvcp_numeric_dispatch::base_image_address(x86_),msvcp_numeric_dispatch::image_address(x86_),msvcp_lockit::image_address(x86_),callback_return_.value+comctl_array_offset,callback_return_.value+hid_arrays_offset,callback_return_.value+usb_descriptors_offset,
                 bluetooth_sdp_base(x86_),callback_return_.value+icu_character_offset,icu_trie::image_address(x86_),icu_string::image_address(x86_),
                 icu_text::image_address(x86_),icu_case::image_address(x86_),icu_normalization::image_address(x86_),
                 icu_converter_catalog::image_address(x86_),icu_enumeration::image_address(x86_),icu_locale::image_address(x86_),icu_currency::image_address(x86_),

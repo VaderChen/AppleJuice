@@ -353,7 +353,7 @@ std::span<const WindowsServiceDescriptor> gdi_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"user32.dll","GrayStringA",9},{"user32.dll","GrayStringW",9},
         {"user32.dll","DrawStateA",10},{"user32.dll","DrawStateW",10},
-        {"user32.dll","DrawTextW",5},{"user32.dll","DrawTextA",5},{"user32.dll","DrawTextExW",6},{"user32.dll","DrawTextExA",6},
+        {"comctl32.dll","DrawShadowText",9,0,0,0x1f4},{"user32.dll","DrawTextW",5},{"user32.dll","DrawTextA",5},{"user32.dll","DrawTextExW",6},{"user32.dll","DrawTextExA",6},
         {"user32.dll","TabbedTextOutW",8},{"user32.dll","TabbedTextOutA",8},{"user32.dll","GetTabbedTextExtentW",5},{"user32.dll","GetTabbedTextExtentA",5},
         {"user32.dll","FillRect",3},{"user32.dll","FrameRect",3},{"user32.dll","InvertRect",2},{"user32.dll","DrawFocusRect",2},{"user32.dll","DrawEdge",4},{"user32.dll","DrawFrameControl",4},{"gdi32.dll","GdiFlush",0},{"gdi32.dll","BitBlt",9},{"gdi32.dll","StretchBlt",11},{"msimg32.dll","AlphaBlend",11},{"gdi32.dll","GdiAlphaBlend",11},{"msimg32.dll","TransparentBlt",11},{"gdi32.dll","PatBlt",6},{"gdi32.dll","CreateHatchBrush",2},{"gdi32.dll","Ellipse",5},
         {"user32.dll","DrawIcon",4},{"user32.dll","DrawIconEx",9},
@@ -443,16 +443,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
     if(uses_dc && known_dc && existing_dc==gui_.contexts.end())existing_dc=gui_.contexts.try_emplace(arg(0)).first;
     auto& dc=uses_dc && known_dc?existing_dc->second:unused_dc;
     if(window!=gui_.windows.end() && !gui_.dc_objects.contains(arg(0))) {dc.color=window->second.text_color;dc.mode=window->second.background_mode;}
-    const bool text_calculation=symbol.starts_with("DrawText") && (d(4)&0x400U) && (symbol.starts_with("DrawTextEx") || !(d(4)&0x80U));
-    if(is_printer_dc(arg(0)) && !printer_drawing_enabled(arg(0)) && (symbol=="FillRect" || symbol=="FrameRect" || symbol=="InvertRect" || symbol=="DrawFocusRect" || symbol=="DrawEdge" || symbol=="DrawFrameControl" || symbol=="SetPixel" || symbol=="LineTo" || symbol=="Polyline" || symbol=="Rectangle" || symbol=="Ellipse" || symbol.find("Blt")!=symbol.npos || symbol.find("Blend")!=symbol.npos || symbol.starts_with("TextOut") || symbol.starts_with("ExtTextOut") || (symbol.starts_with("DrawText") && !text_calculation) || symbol.starts_with("TabbedTextOut") || symbol.starts_with("DrawIcon")) && !prepare_legacy_printer_page(memory,arg(0))){arg.return_to(state,symbol=="SetPixel"?UINT32_MAX:0);return std::nullopt;}
+    const bool formatted_text=symbol.starts_with("DrawText") || symbol=="DrawShadowText";
+    const bool text_calculation=formatted_text && (d(4)&0x400U) && (symbol.starts_with("DrawTextEx") || !(d(4)&0x80U));
+    if(is_printer_dc(arg(0)) && !printer_drawing_enabled(arg(0)) && (symbol=="FillRect" || symbol=="FrameRect" || symbol=="InvertRect" || symbol=="DrawFocusRect" || symbol=="DrawEdge" || symbol=="DrawFrameControl" || symbol=="SetPixel" || symbol=="LineTo" || symbol=="Polyline" || symbol=="Rectangle" || symbol=="Ellipse" || symbol.find("Blt")!=symbol.npos || symbol.find("Blend")!=symbol.npos || symbol.starts_with("TextOut") || symbol.starts_with("ExtTextOut") || (formatted_text && !text_calculation) || symbol.starts_with("TabbedTextOut") || symbol.starts_with("DrawIcon")) && !prepare_legacy_printer_page(memory,arg(0))){arg.return_to(state,symbol=="SetPixel"?UINT32_MAX:0);return std::nullopt;}
     if(const auto pen=gui_.pen_definitions.find(dc.pen);pen!=gui_.pen_definitions.end() && (pen->second.extended || pen->second.style!=0) && (symbol=="LineTo" || symbol=="Polyline" || symbol=="Rectangle" || symbol=="Ellipse"))return invoke_gdi_path(state,memory,service);
     if(dc.path.state==1){
         if(symbol=="MoveToEx" || symbol=="LineTo" || symbol=="Polyline" || symbol=="Rectangle" || symbol=="Ellipse")return invoke_gdi_path(state,memory,service);
-        if(symbol.starts_with("TextOut") || symbol.starts_with("ExtTextOut") || (symbol.starts_with("DrawText") && !text_calculation) || symbol.starts_with("TabbedTextOut")){last_error_=50;arg.return_to(state,0);return std::nullopt;}
+        if(symbol.starts_with("TextOut") || symbol.starts_with("ExtTextOut") || (formatted_text && !text_calculation) || symbol.starts_with("TabbedTextOut")){last_error_=50;arg.return_to(state,0);return std::nullopt;}
     }
     if(symbol=="GrayStringA" || symbol=="GrayStringW")return invoke_gray_string(state,memory,service);
     if(symbol=="DrawStateA" || symbol=="DrawStateW")return invoke_draw_state(state,memory,service);
-    if(symbol.starts_with("DrawText") || symbol.starts_with("TabbedTextOut") || symbol.starts_with("GetTabbedTextExtent"))return invoke_gdi_text(state,memory,service);
+    if(formatted_text || symbol.starts_with("TabbedTextOut") || symbol.starts_with("GetTabbedTextExtent"))return invoke_gdi_text(state,memory,service);
     if(symbol=="GetDIBColorTable" || symbol=="SetDIBColorTable"){
         const bool set=symbol=="SetDIBColorTable";const auto selected=gui_.bitmaps.find(dc.bitmap);
         if(!known_dc)last_error_=6;

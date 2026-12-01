@@ -538,6 +538,22 @@ bool WindowsServices::d3d9_local_eligible(const GuestState& state,GuestMemory& m
         "SetRenderTarget","SetDepthStencilSurface",
         // 唯讀查詢：FVF。TestCooperativeLevel 保留完整路徑（應用程式常以它當同步點，延後銷毀在完整呼叫時處理）。
         "GetFVF"};
+    // Present：一般的整個後緩衝呈現（沒有來源／目的矩形、覆寫視窗與髒區）只做 Metal 複製與交換，不改視窗模型；可以不經全停執行。
+    // 實測（Tales of Zestiria 野外，2026-12-01）：渲染執行緒等 Present 的 12 ms 消失，但改成等上游執行緒送工作，幀率不變（15.9 對 16.4），所以預設關閉。與 D3D11 命令串流的 Present 相同，
+    // 測試用的關閉幀數與畫面擷取開啟時照舊走完整路徑。X64ARM_D3D9_LOCAL_PRESENT=1 開啟（對照用）。
+    if(method=="Present"){
+        static const bool enabled=[] {const auto* value=std::getenv("X64ARM_D3D9_LOCAL_PRESENT");return value && std::string_view(value)=="1";}();
+        static const bool capturing=std::getenv("X64ARM_D3D9_CAPTURE_DIR")!=nullptr || D3D9FrameCapture::enabled();
+        if(!enabled || capturing || prefix!="Device" || graphics_close_frame_limit())return false;
+        const WindowsCall arg(state,memory,service);
+        const auto found=d3d9_->objects.find(arg(0));
+        if(found==d3d9_->objects.end() || !found->second || found->second->kind!=Kind::Device || found->second->recording)return false;
+        const auto& device=*found->second;
+        if(device.scene || device.device_type==4 || arg(1) || arg(2) || (arg(3) && arg(3)!=device.window) || arg(4) || !device.native)return false;
+        if(!gui_.windows.contains(device.window))return false;
+        const auto back=d3d9_->objects.find(device.back);
+        return back!=d3d9_->objects.end() && back->second && back->second->kind==Kind::Surface && !back->second->mapped;
+    }
     const bool same_fvf_candidate=method=="SetFVF";
     if(!same_fvf_candidate && std::find(std::begin(methods),std::end(methods),method)==std::end(methods))return false;
     const WindowsCall arg(state,memory,service);
@@ -1225,6 +1241,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d9(GuestState& state,Gues
         if(!windowed && !enter_graphics_fullscreen(device,mode)){device.window=old_window;throw Failure{unavailable};}
         unbind_targets(device);
         if(!preserve){memory.fill(GuestAddress{device.root+D9_MIRROR_SAMPLER_VALID},0,640);unbind(device);device.constants.clear();device.sampler=Object{}.sampler;device.stage=d3d9_fixed::default_stage_states();}
+        // D3D9 裝置的 Metal 編碼移到專用宿主執行緒（與 D3D11 相同的 metal_command_thread 代理）：繪製、寫入、複製與清除依序排入，
+        // 讀回、呈現與固定管線先等佇列清空。X64ARM_D3D9_COMMAND_THREAD=0 改回在呼叫端執行緒直接編碼。
+        static const bool d3d9_command_thread=[] {const auto* value=std::getenv("X64ARM_D3D9_COMMAND_THREAD");return !value || std::string_view(value)!="0";}();
+        if(d3d9_command_thread && device.device_type!=4)native=make_metal_command_thread(std::move(native));
         device.native=std::move(native);device.sampler_cache={};device.constant_resources={};device.constant_values={};device.fixed_constant_resources={};device.fixed_constant_values={};device.window=target;device.width=width;device.height=height;device.format=format;device.auto_depth=n(tail+4)!=0;
         device.presentation_mode=mode;device.flip_front=std::move(front);device.depth_back=depth_id;
         for(std::size_t i=count;i<slots.size();++i){auto surface=get(slots[i],Kind::Surface);if(surface->references)surface->implicit=false;else{bridge.objects.erase(surface->root);(void)free_heap(memory,surface->root,state);}}

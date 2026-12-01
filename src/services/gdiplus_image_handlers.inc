@@ -60,7 +60,7 @@ if(symbol=="GdipImageSelectActiveFrame"){
     if(!arg(1) || !same_dimension(b,arg(1)) || index>=b.frame_count)return finish(invalid_parameter);
     if(index==b.active_frame)return finish(ok);
     if(b.lock || attached(arg(0)))return finish(object_busy);
-    auto frame=texture_image::decode_frame(*b.encoded,index,nullptr);
+    auto frame=texture_image::decode_frame(*b.encoded,index,nullptr,b.use_embedded_profile);
     auto& pixels=frame.pixels.front();bool alpha=false;
     for(std::size_t i=0;i<pixels.size();i+=4){std::swap(pixels[i],pixels[i+2]);alpha|=pixels[i+3]!=255;}
     const auto scan=allocate_heap(memory,pixels.size());if(!scan)return finish(out_of_memory);

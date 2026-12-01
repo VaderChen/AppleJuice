@@ -9,11 +9,11 @@
 // - MFCreateTrackedSample：可查出 IMFTrackedSample 的樣本；SetAllocator 後參照歸零時改經工作佇列呼叫回呼（非同步結果的物件即該樣本）。
 // - MFCreateVideoSampleAllocatorEx：IMFVideoSampleAllocatorEx／IMFVideoSampleAllocatorCallback，樣本參照歸零時回到閒置清單。
 if(name=="CreatePropertyStore" || name=="MFCreateTransformActivate" || name=="MFCreateMFByteStreamWrapper" || name=="MFGetPluginControl" || name=="MFCreateSystemTimeSource" ||
-   name=="MFCreateTrackedSample" || name=="MFCreateVideoSampleAllocatorEx" || name=="MFCreateD3D12SynchronizationObject"){
+   name=="MFCreateTrackedSample" || name=="MFCreateVideoSampleAllocator" || name=="MFCreateVideoSampleAllocatorEx" || name=="MFCreateD3D12SynchronizationObject"){
     if(name=="CreatePropertyStore"){
-        require(arg(0)!=0,pointer_error);GuestScratch scratch(*this,memory,state);const auto iid=scratch.allocate(16);require(iid!=0,0x8007000eU);
-        memory.write(GuestAddress{iid},mf::guid(0x886d8eeb,0x8cf2,0x4446,{0x8d,0x02,0xcd,0xba,0x1d,0xbd,0xcf,0x99}));
-        const auto status=static_cast<std::uint32_t>(nested_service(state,memory,"propsys.dll","PSCreateMemoryPropertyStore",{iid,arg(0)}));require(!status,status);
+        const auto target=resolve("internal-propsys-memstore","GuestMFCreatePropertyStore");
+        start_callbacks(state,memory,{{target.value,{arg(0)}}},Continuation::ReturnCallback);
+        return std::nullopt;
     }else if(name=="MFCreateTransformActivate"){
         out(arg(0));const auto p=make(mf::Activate);object(p,mf::Activate)->identifier=6;put(arg(0),p,bits);
     }else if(name=="MFCreateMFByteStreamWrapper"){
@@ -58,9 +58,12 @@ if(name=="CreatePropertyStore" || name=="MFCreateTransformActivate" || name=="MF
             (void)co_await service_callback::call_value(resolve("internal-mf","Release").value,{p});
             call.return_to(s,hr);co_return std::nullopt;
         });
-    }else if(name=="MFCreateVideoSampleAllocatorEx"){
+    }else if(name=="MFCreateVideoSampleAllocator" || name=="MFCreateVideoSampleAllocatorEx"){
         // (riid, ppSampleAllocator)
-        out(arg(1));const auto p=make(mf::SampleAllocator);object(p,mf::SampleAllocator)->pool=std::make_shared<SamplePool>();
-        try{query(p,guid(arg(0)),arg(1));}catch(...){release(p);throw;}release(p);
+        out(arg(1));const auto p=make(mf::SampleAllocator);
+        try{
+            auto pool=std::make_shared<SamplePool>();pool->legacy=name=="MFCreateVideoSampleAllocator";
+            object(p,mf::SampleAllocator)->pool=std::move(pool);query(p,guid(arg(0)),arg(1));
+        }catch(...){release(p);throw;}release(p);
     }
 }

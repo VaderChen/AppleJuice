@@ -113,7 +113,7 @@ struct RuntimeModule {
     std::set<std::uint64_t> dependencies;
     std::vector<std::pair<std::uint64_t,std::size_t>> mappings;
     std::uint32_t references{}, tls_slot{UINT32_MAX};
-    bool loading{}, attached{}, pinned{}, no_thread_calls{}, notification_ready{};
+    bool loading{}, attached{}, pinned{}, no_thread_calls{}, notification_ready{}, synthetic{};
     bool operator==(const RuntimeModule&) const = default;
 };
 struct ModuleStep {

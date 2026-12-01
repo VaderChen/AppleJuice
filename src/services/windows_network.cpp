@@ -386,6 +386,8 @@ std::span<const WindowsServiceDescriptor> network_service_descriptors() {
         
         {"ws2_32.dll","WSAPoll",3},{"ws2_32.dll","WSASendDisconnect",2},{"ws2_32.dll","WSARecvDisconnect",2},{"ws2_32.dll","WSAJoinLeaf",8},
         {"mswsock.dll","WSARecvEx",4},{"mswsock.dll","EnumProtocolsA",3},{"mswsock.dll","EnumProtocolsW",3},
+        {"mswsock.dll","GetTypeByNameA",2},{"mswsock.dll","GetTypeByNameW",2},
+        {"mswsock.dll","GetNameByTypeA",3},{"mswsock.dll","GetNameByTypeW",3},
         {"ws2_32.dll","WSAConnectByNameA",9},{"ws2_32.dll","WSAConnectByNameW",9},{"ws2_32.dll","GetHostNameW",2},
         {"ws2_32.dll","getprotobyname",1},{"ws2_32.dll","getprotobynumber",1},
         {"ws2_32.dll","WSAAsyncGetHostByName",5},{"ws2_32.dll","WSAAsyncGetHostByAddr",7},
@@ -437,6 +439,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
     if(service.symbol=="accept" || service.symbol=="WSAAccept")return invoke_socket_accept(state,memory,service);
     if(service.symbol.starts_with("WSALookupService") || service.symbol.starts_with("WSASetService") || service.symbol.starts_with("WSAEnumNameSpaceProviders") ||
        service.symbol.starts_with("WSAInstallServiceClass") || service.symbol=="WSARemoveServiceClass" || service.symbol.starts_with("WSAGetServiceClass") ||
+       service.symbol.starts_with("GetTypeByName") || service.symbol.starts_with("GetNameByType") ||
        service.symbol=="WSCGetApplicationCategory" || service.symbol=="WSCSetApplicationCategory")return invoke_socket_namespace(state,memory,service);
     if(service.symbol=="WSAPoll" || service.symbol=="WSASendDisconnect" || service.symbol=="WSARecvDisconnect" || service.symbol=="WSAJoinLeaf")return invoke_socket_poll(state,memory,service);
     if(service.symbol.starts_with("WSAAsyncGet") || service.symbol=="WSACancelAsyncRequest" || service.symbol=="gethostbyname" || service.symbol=="gethostbyaddr" || service.symbol=="getservbyname" || service.symbol=="getservbyport" || service.symbol=="getprotobyname" || service.symbol=="getprotobynumber")return invoke_socket_database(state,memory,service);

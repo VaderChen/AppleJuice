@@ -232,6 +232,9 @@ public:
     virtual std::shared_ptr<GraphicsResource> graphics_resource_reserved(const GraphicsResourceDesc&,std::uint64_t){return nullptr;}
     virtual GraphicsTiling graphics_resource_tiling(const std::shared_ptr<GraphicsResource>&){return {};}
     virtual void graphics_update_tile_mappings(const std::shared_ptr<GraphicsResource>&,const std::shared_ptr<GraphicsHeap>&,std::vector<GraphicsTileMapping>){throw std::runtime_error("後端缺少分塊資源");}
+    // 保留緩衝的一塊磚（64 KiB）對映到「另一個保留緩衝仍對映著」的 heap 磚：真實的分塊對映讓兩者共用同一塊記憶體，程式據此把資料搬到
+    // 新緩衝。後端若不以實際的磚對映承載這兩個緩衝（各有自己的儲存），就依命令順序把來源磚的內容複製到目的磚；以實際對映承載時不做事。
+    virtual void graphics_tile_alias_copy(const std::shared_ptr<GraphicsResource>&,std::uint32_t,const std::shared_ptr<GraphicsResource>&,std::uint32_t){}
     // 在途命令緩衝上限：每幀多次提交、由應用程式以 fence 控制幀數的 API（D3D12）可提高，CPU 不必每幾次提交就等 GPU。
     // 預設後端不限制；明確設定的環境變數優先。
     virtual void graphics_submission_depth(std::uint32_t){}

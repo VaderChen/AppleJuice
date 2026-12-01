@@ -85,13 +85,25 @@ const auto init_video=[&](Object& item,const VideoHeader& header){
     const auto depth=static_cast<std::uint32_t>(fmt_le(bitmap,14,2)),compression=static_cast<std::uint32_t>(fmt_le(bitmap,16,4));
     const auto image=static_cast<std::uint32_t>(fmt_le(bitmap,20,4)),used=static_cast<std::uint32_t>(fmt_le(bitmap,32,4));
     require(width>0 && height!=0 && height!=INT32_MIN,invalid_media_type);const auto rows=static_cast<std::uint32_t>(height<0?-static_cast<std::int64_t>(height):height);
-    std::size_t extra=compression==3?size+12:size;Guid subtype{};
+    const bool masked=compression==3 || compression==6;
+    std::size_t extra=size;
+    if(masked){
+        const unsigned end=compression==6?56U:52U;
+        require((size==40 || size>=end) && bitmap.size()>=end,invalid_media_type);
+        extra=std::max<std::size_t>(size,end);
+    }
+    Guid subtype{};
     if(header.subtype && *header.subtype!=Guid{})subtype=from_dshow(*header.subtype);
     else if(compression==0){
         switch(depth){case 32:subtype=media_guid(22);break;case 24:subtype=media_guid(20);break;case 16:subtype=media_guid(24);break;case 8:subtype=media_guid(41);break;
             case 4:subtype=media_guid(MF_IMAGE_FOURCC('4','P','x','x'));break;case 1:subtype=media_guid(118);break;default:throw Failure{invalid_media_type};}
-    }else if(compression==3){
-        require(depth==16 || depth==32,invalid_media_type);const auto red=fmt_le(bitmap,size,4),green=fmt_le(bitmap,size+4,4),alpha=depth==32 && bitmap.size()>=size+16?fmt_le(bitmap,size+12,4):0;
+    }else if(masked){
+        require(depth==16 || depth==32,invalid_media_type);const auto red=fmt_le(bitmap,40,4),green=fmt_le(bitmap,44,4);
+        auto alpha=depth==32 && (size>=56 || compression==6)?fmt_le(bitmap,52,4):0;
+        if(depth==32 && size==40 && compression==3 && !used && bitmap.size()>=56){
+            const auto optional=fmt_le(bitmap,52,4);
+            if(optional && !(optional&(red|green|fmt_le(bitmap,48,4)))){alpha=optional;extra=56;}
+        }
         subtype=media_guid(depth==16?(red==0xf800 && green==0x7e0?23U:24U):alpha?21U:22U);
     }else subtype=media_guid(compression);
     const auto code=media_code(subtype);

@@ -285,7 +285,11 @@ struct D3D12State {
     // gpu：GPU 專用 heap（DEFAULT／CUSTOM NOT_AVAILABLE）的後端記憶體，placed 資源依偏移共用（別名）。
     struct MemoryHeap {std::uint64_t size{},cpu{};std::uint32_t type{},cpu_page{};std::vector<std::uint8_t> desc;bool external{};std::shared_ptr<void> host;std::span<std::uint8_t> host_bytes;std::shared_ptr<GraphicsHeap> gpu;};
     // UpdateTileMappings／CopyTileMappings 解析後的後端對映：呼叫當下快照（客體陣列之後可能改變），依佇列順序套用；每個 heap 一批。
-    struct TileUpdate {std::shared_ptr<GraphicsResource> resource;std::vector<std::pair<std::shared_ptr<GraphicsHeap>,std::vector<GraphicsTileMapping>>> batches;};
+    // aliases：對映到的 heap 磚仍被另一個保留緩衝對映著（共用磚）時，套用對映前要先交給後端的 graphics_tile_alias_copy（目的磚、來源資源、來源磚）。
+    struct TileAlias {std::uint32_t tile{};std::shared_ptr<GraphicsResource> source;std::uint32_t source_tile{};};
+    struct TileUpdate {std::shared_ptr<GraphicsResource> resource;std::vector<std::pair<std::shared_ptr<GraphicsHeap>,std::vector<GraphicsTileMapping>>> batches;std::vector<TileAlias> aliases;};
+    // heap 磚目前（最後一次）被哪個保留資源的哪塊磚對映：（heap 物件、heap 磚）→（資源、磚）。使用前以該資源現有的對映核對是否仍有效。
+    std::map<std::pair<std::uint64_t,std::uint64_t>,std::pair<std::uint64_t,std::uint32_t>> tile_holders;
     // 查詢堆積：TIMESTAMP 存 GPU 時戳；OCCLUSION 每個索引一個 visibility 緩衝，期間每次繪製各佔一格。
     struct QueryHeap {
         std::uint32_t type{},count{};std::vector<std::uint64_t> timestamps;
@@ -3258,7 +3262,29 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                     else actions[0][to[i]]=std::nullopt;
                 }
             }
+            // heap 磚換手：這次對映到的 heap 磚若仍被另一個保留緩衝（或同一緩衝的另一塊磚）對映著，真實的分塊對映會讓兩者共用內容
+            //（FINAL FANTASY VII REBIRTH 走動時以此把實例／meshlet 資料池搬到新緩衝；缺少時新緩衝是空的，一批植被時有時無）。
+            // 記下來源交給後端依命令順序處理。診斷 X64ARM_TRACE_D3D12_TILE_REUSE=1 列出換手與累計次數。
             auto update=std::make_shared<D3D12State::TileUpdate>();update->resource=target.gpu;
+            {
+                static const bool reuse_trace=std::getenv("X64ARM_TRACE_D3D12_TILE_REUSE")!=nullptr;static std::atomic<std::uint64_t> counts[5]{},printed{};
+                counts[copy?4:3].fetch_add(1,std::memory_order_relaxed);
+                for(const auto& [object,batch]:actions){if(!object)continue;
+                    for(const auto& [tile,heap_tile]:batch){if(!heap_tile)continue;
+                        auto& holder=bridge.tile_holders[{object,*heap_tile}];
+                        if(holder.first && (holder.first!=arg(1) || holder.second!=tile)){
+                            const auto old=bridge.resources.find(holder.first);bool live=false;
+                            if(old!=bridge.resources.end() && old->second.reserved)if(const auto mapped=old->second.tiles.find(holder.second);mapped!=old->second.tiles.end())live=mapped->second.first==object && mapped->second.second==*heap_tile;
+                            if(live && old->second.gpu && target.gpu && target.dimension==1 && old->second.dimension==1)update->aliases.push_back({tile,old->second.gpu,holder.second});
+                            if(reuse_trace){counts[live?0:old!=bridge.resources.end()?1:2].fetch_add(1,std::memory_order_relaxed);
+                                if(printed.fetch_add(1,std::memory_order_relaxed)<40)std::fprintf(stderr,"[d3d12_tile_reuse] %s heap=%llx 磚=%llu 原 資源=%llx 磚=%u（%s） 新 資源=%llx 磚=%u\n",std::string(member).c_str(),static_cast<unsigned long long>(object),static_cast<unsigned long long>(*heap_tile),
+                                    static_cast<unsigned long long>(holder.first),holder.second,live?"仍對映":old!=bridge.resources.end()?"已解除":"資源已釋放",static_cast<unsigned long long>(arg(1)),tile);}
+                        }
+                        holder={arg(1),tile};
+                    }}
+                if(reuse_trace && !((counts[3].load()+counts[4].load())%500))std::fprintf(stderr,"[d3d12_tile_reuse] 累計 Update=%llu Copy=%llu 換手：原持有者仍對映=%llu 已解除=%llu 資源已釋放=%llu\n",static_cast<unsigned long long>(counts[3].load()),static_cast<unsigned long long>(counts[4].load()),
+                    static_cast<unsigned long long>(counts[0].load()),static_cast<unsigned long long>(counts[1].load()),static_cast<unsigned long long>(counts[2].load()));
+            }
             for(const auto& [object,batch]:actions){
                 if(batch.empty())continue;
                 for(const auto& [tile,heap_tile]:batch){if(heap_tile)target.tiles[tile]={object,*heap_tile};else target.tiles.erase(tile);}
@@ -3267,15 +3293,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
             for(const auto& [heap,operations]:update->batches)for(const auto& o:operations)
                 trace("[d3d12_tiles] %s level=%u slice=%u origin=%u,%u,%u size=%u,%u,%u heap=%llu map=%d submitter=%d\n",std::string(member).c_str(),o.level,o.slice,o.origin[0],o.origin[1],o.origin[2],o.size[0],o.size[1],o.size[2],
                       static_cast<unsigned long long>(o.heap_tile),o.map?1:0,d3d12_submitter_?1:0);
-            if(update->batches.empty())return finish(0);
+            if(update->batches.empty() && update->aliases.empty())return finish(0);
             if(d3d12_submitter_){
                 D3D12Submitter::Job job;job.arguments={self,0,0,0};job.method=&d3d12_tile_method;job.tiles=std::move(update);
                 d3d12_enqueue(*d3d12_submitter_,std::move(job),false);
-            }else for(const auto& [heap,operations]:update->batches)native.graphics_update_tile_mappings(update->resource,heap,operations);
+            }else{for(const auto& alias:update->aliases)native.graphics_tile_alias_copy(update->resource,alias.tile,alias.source,alias.source_tile);for(const auto& [heap,operations]:update->batches)native.graphics_update_tile_mappings(update->resource,heap,operations);}
             return finish(0);
         }
         if(member=="ApplyTileMappings"){
-            if(submit_job && submit_job->tiles)for(const auto& [heap,operations]:submit_job->tiles->batches)native.graphics_update_tile_mappings(submit_job->tiles->resource,heap,operations);
+            if(submit_job && submit_job->tiles){for(const auto& alias:submit_job->tiles->aliases)native.graphics_tile_alias_copy(submit_job->tiles->resource,alias.tile,alias.source,alias.source_tile);for(const auto& [heap,operations]:submit_job->tiles->batches)native.graphics_update_tile_mappings(submit_job->tiles->resource,heap,operations);}
             return finish(0);
         }
         if(member=="Wait"){

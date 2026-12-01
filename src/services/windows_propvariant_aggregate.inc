@@ -47,7 +47,10 @@ if(name=="PropVariantClear" || name=="PropVariantCopy"){
                         std::vector<std::uint8_t> bytes_to_copy(n);
                         m.read(GuestAddress{data},bytes_to_copy);m.write(GuestAddress{address},bytes_to_copy);
                     }
-                }else if(data && !free_heap(m,data,s))status=e_invalidarg;
+                }else if(data){
+                    if(!free_heap(m,data,s))status=e_invalidarg;
+                    else gui_.task_allocations.erase(data);
+                }
             }
             if(copy && status)break;
         }
@@ -55,7 +58,10 @@ if(name=="PropVariantClear" || name=="PropVariantCopy"){
     if(copy && (failure || status))
         (void)co_await api("ole32.dll","PropVariantClear",{output});
     if(!copy){
-        if(first && !free_heap(m,first,s))status=e_invalidarg;
+        if(first){
+            if(!free_heap(m,first,s))status=e_invalidarg;
+            else gui_.task_allocations.erase(first);
+        }
         m.fill(GuestAddress{output},0,variant_size);
     }
     if(failure)std::rethrow_exception(failure);

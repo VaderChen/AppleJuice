@@ -1,5 +1,6 @@
 /* 所有入口均為 Windows ABI；純運算、逐列複製由 resident AOT 降為 ARM64。 */
 #include "mf_image_layout.h"
+#include "mf_video_layout.h"
 #include "mf_fp16_layout.h"
 #include <emmintrin.h>
 #if defined(__i386__)
@@ -8,6 +9,27 @@
 #define MF_CALL
 #endif
 #define MF_EXPORT __declspec(dllexport) MfImageWord MF_CALL
+MF_EXPORT MFConvertColorInfoFromDXVA(MfImageByte *format,MfImageWord dxva){
+    if(!format)return MF_IMAGE_POINTER;
+    mf_video_unpack_color(format,dxva);return 0;
+}
+MF_EXPORT MFConvertColorInfoToDXVA(MfImageWord *dxva,const MfImageByte *format){
+    if(!format || !dxva)return MF_IMAGE_POINTER;
+    *dxva=mf_video_pack_color(format);return 0;
+}
+MF_EXPORT MFGetUncompressedVideoFormat(const MfImageByte *format){
+    return format?mf_video_uncompressed_format(format):0;
+}
+MF_EXPORT MFIsFormatYUV(MfImageWord format){
+    return (MfImageWord)mf_evr_yuv_format(format);
+}
+MF_EXPORT MFCalculateBitmapImageSize(const MfImageByte *bitmap,MfImageWord bytes,MfImageWord *result,MfImageWord *known){
+    if(!bitmap || !result)return MF_IMAGE_POINTER;
+    MfImageWord size=0,recognized=0;
+    const MfImageWord status=mf_bitmap_image_size(bitmap,bytes,&size,&recognized);
+    *result=size;if(known)*known=recognized;
+    return status;
+}
 MF_EXPORT MFGetStrideForBitmapInfoHeader(MfImageWord format,MfImageWord width,MfImageLong* result){
     if(!result)return MF_IMAGE_POINTER;return mf_image_stride(format,width,result);
 }

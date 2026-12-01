@@ -380,7 +380,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell(GuestState& state,Gue
             if(!(type&0x1000U) || (type&~0x1fffU))return 0;const auto element=type&0xfffU;
             if(element==8 || element==30 || element==31)return unit;if(element==72)return 16;if(element<2 || element==14)return 0;
             const auto n=scalar_size(element);return n==99?0:n;};
-        const auto indirect=[&](unsigned type){return type==8 || type==30 || type==31 || type==65 || type==72 || vector_stride(type)!=0;};
+        const auto blob=[](unsigned type){return type==65 || type==70;};
+        const auto indirect=[&](unsigned type){return type==8 || type==30 || type==31 || blob(type) || type==72 || vector_stride(type)!=0;};
         const auto make_bstr=[&](std::span<const std::uint8_t> bytes){
             const auto base=allocate_heap(memory,bytes.size()+10);if(!base)throw std::bad_alloc{};
             memory.store(GuestAddress{base},32,0x52545342U);memory.store(GuestAddress{base+4},32,bytes.size());if(!bytes.empty())memory.write(GuestAddress{base+8},bytes);
@@ -404,7 +405,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell(GuestState& state,Gue
                 }
                 return v;
             }
-            const bool counted=v.type==65 || v.type==0x1011;const auto pointer=memory.load(GuestAddress{payload+(counted?unit:0)},bits);
+            const bool counted=blob(v.type) || v.type==0x1011;const auto pointer=memory.load(GuestAddress{payload+(counted?unit:0)},bits);
             std::size_t length=0;
             if(counted)length=memory.load(GuestAddress{payload},32);
             else if(pointer){if(v.type==8)length=memory.load(GuestAddress{pointer-4},32);else if(v.type==72)length=16;else if(v.type==31){v.payload=utf16_bytes(read_utf16(memory,GuestAddress{pointer}));return v;}else {const auto text=read_ansi(memory,pointer);v.payload.assign(text.begin(),text.end());v.payload.push_back(0);return v;}}
@@ -443,16 +444,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell(GuestState& state,Gue
                 if(count>1048576 || (count && !elements))return invalid_argument;
                 for(std::uint64_t i=0;i<count;++i)if(const auto item=memory.load(GuestAddress{elements+i*unit},bits)){
                     const auto base=element==8?item-8:item;if(!allocations_.contains(base) || (element==8 && memory.load(GuestAddress{base},32)!=0x52545342U))return invalid_argument;
-                    if(!free_heap(memory,base,state))return invalid_argument;}
+                    if(!free_heap(memory,base,state))return invalid_argument;gui_.task_allocations.erase(base);}
                 if(elements && (!allocations_.contains(elements) || !free_heap(memory,elements,state)))return invalid_argument;
+                gui_.task_allocations.erase(elements);
                 memory.write(GuestAddress{at},std::vector<std::uint8_t>(size));return 0;
             }
             if(scalar_size(type)==99){
                 if(!indirect(type))return not_implemented;
-                const auto pointer=memory.load(GuestAddress{at+8+((type==65 || vector_stride(type))?unit:0)},bits);
+                const auto pointer=memory.load(GuestAddress{at+8+((blob(type) || vector_stride(type))?unit:0)},bits);
                 if(pointer){const auto base=type==8?pointer-8:pointer;
                     if(!allocations_.contains(base) || (type==8 && memory.load(GuestAddress{base},32)!=0x52545342U))return invalid_argument;
                     if(!free_heap(memory,base,state))return invalid_argument;
+                    gui_.task_allocations.erase(base);
                 }
             }
             memory.write(GuestAddress{at},std::vector<std::uint8_t>(size));return 0;
@@ -483,7 +486,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell(GuestState& state,Gue
                 const auto base=allocate_heap(memory,v.payload.size());if(!base)throw std::bad_alloc{};pointer=base;memory.write(GuestAddress{pointer},v.payload);
             }
             data[0]=v.type&255;data[1]=v.type>>8;
-            if(n==99){const auto stride=vector_stride(v.type);const bool counted=v.type==65 || stride;const auto offset=8+(counted?unit:0);for(unsigned i=0;i<unit;++i)data[offset+i]=static_cast<std::uint8_t>(pointer>>(8*i));if(counted)for(unsigned i=0;i<4;++i)data[8+i]=static_cast<std::uint8_t>((stride?v.payload.size()/stride:v.payload.size())>>(8*i));}
+            if(n==99){const auto stride=vector_stride(v.type);const bool counted=blob(v.type) || stride;const auto offset=8+(counted?unit:0);for(unsigned i=0;i<unit;++i)data[offset+i]=static_cast<std::uint8_t>(pointer>>(8*i));if(counted)for(unsigned i=0;i<4;++i)data[8+i]=static_cast<std::uint8_t>((stride?v.payload.size()/stride:v.payload.size())>>(8*i));}
             memory.write(GuestAddress{at},data);
         };
         try{
@@ -581,16 +584,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell(GuestState& state,Gue
                 if(arg(0)==arg(1))return finish(0);const auto value=read_variant(arg(1));const auto error=clear_variant(arg(0));if(error)return finish(error);write_variant(arg(0),value);return finish(0);
             }
             if(symbol=="PSCreateMemoryPropertyStore"){
-                if(!arg(1))return finish(pointer_error);memory.store(GuestAddress{arg(1)},bits,0);if(!arg(0))return finish(pointer_error);
-                std::array<std::uint8_t,16> requested{};memory.read(GuestAddress{arg(0)},requested);
-                if(requested!=iid && requested!=unknown)return finish(no_interface);
-                if(gui_.shell_property_stores.size()>=65536)return finish(0x8007000eU);
-                if(!gui_.shell_property_vtable){
-                    constexpr std::array names{"QueryInterface","AddRef","Release","GetCount","GetAt","GetValue","SetValue","Commit"};
-                    const auto table=runtime_allocate(memory,{},names.size()*unit);for(unsigned i=0;i<names.size();++i)memory.store(GuestAddress{table+i*unit},bits,resolve("internal-shell",std::string("IPropertyStore.")+names[i]).value);gui_.shell_property_vtable=table;
-                }
-                const auto object=allocate_heap(memory,unit);if(!object)return finish(0x8007000eU);memory.store(GuestAddress{object},bits,gui_.shell_property_vtable);
-                GuiPropertyStore store;store.memory=true;gui_.shell_property_stores.emplace(object,std::move(store));memory.store(GuestAddress{arg(1)},bits,object);return finish(0);
+                const auto target=resolve("internal-propsys-memstore","GuestPSCreateMemoryPropertyStore");
+                start_callbacks(state,memory,{{target.value,{arg(0),arg(1)}}},Continuation::ReturnCallback);
+                return std::nullopt;
             }
             if(symbol=="SHGetPropertyStoreForWindow"){
                 if(!arg(2))return finish(pointer_error);memory.store(GuestAddress{arg(2)},bits,0);

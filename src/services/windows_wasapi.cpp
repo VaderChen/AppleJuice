@@ -6,6 +6,7 @@
 #include "x64arm/shared_wake.hpp"
 #include "x64arm/unicode.hpp"
 #include "wasapi_interfaces.hpp"
+#include "builtin_com_registry.hpp"
 #include "audio_endpoints.hpp"
 #include "wave_device_message.hpp"
 #include "pcm_wave_format.hpp"
@@ -173,7 +174,8 @@ void advance(Stream& s){
 struct WasapiState {std::map<std::uint64_t,Entry> objects;std::map<Kind,std::uint64_t> tables;std::map<Guid,std::weak_ptr<Session>> sessions;std::uint32_t locks{};};
 std::span<const WindowsServiceDescriptor> wasapi_service_descriptors(){
     static const auto table=[] {
-        std::vector<WindowsServiceDescriptor> result{{"mmdevapi.dll","DllGetClassObject",3},{"mmdevapi.dll","DllCanUnloadNow",0},{"mmdevapi.dll","ActivateAudioInterfaceAsync",5},{"audioses.dll","DllGetClassObject",3},{"audioses.dll","DllCanUnloadNow",0},{"internal-wasapi","ActivateWorker",1},{"internal-wasapi","ActivateReady",1}};
+        std::vector<WindowsServiceDescriptor> result{{"mmdevapi.dll","DllRegisterServer",0},{"mmdevapi.dll","DllUnregisterServer",0},
+            {"mmdevapi.dll","DllGetClassObject",3},{"mmdevapi.dll","DllCanUnloadNow",0},{"mmdevapi.dll","ActivateAudioInterfaceAsync",5},{"audioses.dll","DllGetClassObject",3},{"audioses.dll","DllCanUnloadNow",0},{"internal-wasapi","ActivateWorker",1},{"internal-wasapi","ActivateReady",1}};
         for(const auto& m:common)result.push_back({"internal-wasapi",m.name,m.args,m.wide,0,m.narrow});
         for(unsigned k=0;k<=Factory;++k)for(const auto& m:methods(static_cast<Kind>(k)))result.push_back({"internal-wasapi",m.name,m.args,m.wide,0,m.narrow});
         return result;
@@ -226,6 +228,15 @@ void WindowsServices::poll_wasapi(){
     }
 }
 std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if(service.symbol=="DllRegisterServer" || service.symbol=="DllUnregisterServer"){
+        if(!runtime_.network.external_io && !registry_file_.empty())throw HostCallFault("比較模式不寫入持久 COM 登錄");
+        static constexpr com_registry::ClassEntry classes[]{{wasapi::clsid,u"MMDeviceEnumerator class"}};
+        const auto update=com_registry::update(runtime_.registry,registry_file_,registry_store_cache_,
+            registry_view(0,x86_),classes,u"mmdevapi.dll",service.symbol=="DllUnregisterServer",runtime_.system_filetime());
+        if(!update.error)for(const auto& path:update.changed)poll_registry_notifications(true,path,5);
+        WindowsCall(state,memory,service).return_to(state,update.error);
+        return std::nullopt;
+    }
     if(!runtime_.network.external_io)throw HostCallFault("WASAPI 原生輸出不支援 deterministic compare");
     if(!wasapi_)wasapi_=std::make_shared<WasapiState>();auto& bridge=*wasapi_;
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;

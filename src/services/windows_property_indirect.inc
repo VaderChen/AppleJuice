@@ -1,23 +1,3 @@
-// MS-OLEPS：CONTENTS 保存間接名稱；同層的 prop<十進位 ID> 持有實際內容。
-const auto indirect=[](unsigned type){return (type>=66 && type<=69) || type==73;};
-const auto storage_value=[](unsigned type){return type==67 || type==69;};
-const auto element_name=[](std::uint32_t id){return utf8_to_utf16("prop"+std::to_string(id));};
-const auto indirect_record=[&](unsigned type,std::uint32_t id,unsigned page){
-    auto text=element_name(id);
-    property_set::Bytes bytes;
-    if(page==1200)bytes=utf16_bytes(text);
-    else{
-        auto encoded=windows_crt_encode(text,page);
-        if(!encoded)throw property_set::Invalid{};
-        bytes=std::move(*encoded);bytes.push_back(0);
-    }
-    const size_t length_at=type==73?20:4;
-    property_set::Bytes record(length_at+4+((bytes.size()+3)&~size_t{3}));
-    record[0]=static_cast<std::uint8_t>(type);
-    for(unsigned j=0;j<4;++j)record[length_at+j]=static_cast<std::uint8_t>(bytes.size()>>(8*j));
-    std::copy(bytes.begin(),bytes.end(),record.data()+length_at+4);
-    return record;
-};
 // 先在同一 IStorage 複製，再以 RenameElement 換入；CopyTo 失敗時舊物件仍可開啟。
 const auto replace_element=[&](std::uint32_t id,unsigned type,std::uint64_t source,bool had_old)
     ->service_callback::Task<std::uint32_t>{

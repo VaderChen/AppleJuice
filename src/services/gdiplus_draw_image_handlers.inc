@@ -52,20 +52,37 @@ const auto draw_image=[&](std::uint64_t graphics,const GdiplusState::Bitmap& b,c
     const auto det=e1[0]*e2[1]-e1[1]*e2[0];if(det==0)return ok;
     const auto& info=g.graphics_state[graphics];const auto surface=info.recording?std::shared_ptr<RasterSurface>{}:raster_surface(memory,found->second);
     if(!surface && !info.recording)return generic_error;
-    // 需要的來源視窗（雙線性取樣多取一圈）。
-    const auto x0=static_cast<std::int64_t>(std::floor(src[0]))-1,y0=static_cast<std::int64_t>(std::floor(src[1]))-1,x1=static_cast<std::int64_t>(std::ceil(src[0]+src[2]))+1,y1=static_cast<std::int64_t>(std::ceil(src[1]+src[3]))+1;
+    const bool nearest=info.interpolation==5;
+    const bool cubic=!g.force_bilinear && (info.interpolation==2 || info.interpolation==4 || info.interpolation==7);
+    const auto radius=cubic?2:nearest?0:1;
+    const auto x0=static_cast<std::int64_t>(std::floor(src[0]))-radius,y0=static_cast<std::int64_t>(std::floor(src[1]))-radius;
+    const auto x1=static_cast<std::int64_t>(std::ceil(src[0]+src[2]))+radius,y1=static_cast<std::int64_t>(std::ceil(src[1]+src[3]))+radius;
     const auto integral=[](double v){return std::abs(v-std::round(v))<1e-6;};
     const bool fast=surface && !attributes && !info.clip && e1[1]==0 && e2[0]==0 && e1[0]>0 && e2[1]>0 && integral(d[0][0]) && integral(d[0][1]) && integral(d[3][0]) && integral(d[3][1]) &&
         integral(src[0]) && integral(src[1]) && integral(src[2]) && integral(src[3]) && src[0]>=0 && src[1]>=0 && src[0]+src[2]<=b.width && src[1]+src[3]<=b.height;
     if(fast){
         const auto sx=static_cast<std::uint32_t>(std::lround(src[0])),sy=static_cast<std::uint32_t>(std::lround(src[1])),sw=static_cast<std::uint32_t>(std::lround(src[2])),sh=static_cast<std::uint32_t>(std::lround(src[3]));
-        std::vector<std::uint32_t> pixels(static_cast<std::size_t>(sw)*sh);
-        for(std::uint32_t y=0;y<sh;++y)for(std::uint32_t x=0;x<sw;++x){const auto c=premultiply(read_pixel(b,sx+x,sy+y));pixels[std::size_t{y}*sw+x]=(c&0xff00ff00U)|((c&255U)<<16)|((c>>16)&255U);}
-        const auto source=make_hardware_raster(sw,sh,pixels);auto target=gui_.contexts.at(found->second);
+        const bool scaled=e1[0]!=sw || e2[1]!=sh;
+        const unsigned border=scaled?static_cast<unsigned>(radius):0;
+        const auto left=sx-std::min(sx,border),top=sy-std::min(sy,border);
+        const auto right=std::min(b.width,sx+sw+border),bottom=std::min(b.height,sy+sh+border);
+        const auto w=right-left,h=bottom-top;
+        std::vector<std::uint32_t> pixels(static_cast<std::size_t>(w)*h);
+        for(std::uint32_t y=0;y<h;++y)for(std::uint32_t x=0;x<w;++x){
+            const auto c=premultiply(read_pixel(b,left+x,top+y));
+            pixels[std::size_t{y}*w+x]=(c&0xff00ff00U)|((c&255U)<<16)|((c>>16)&255U);
+        }
+        const auto source=make_hardware_raster(w,h);source->upload(pixels,true);
+        auto target=gui_.contexts.at(found->second);
         target.world=gui_identity;target.viewport_extent=target.window_extent={1,1};target.viewport_origin=target.window_origin={0,0};
         const std::array<std::int32_t,4> rect{static_cast<std::int32_t>(std::lround(d[0][0])),static_cast<std::int32_t>(std::lround(d[0][1])),static_cast<std::int32_t>(std::lround(d[3][0])),static_cast<std::int32_t>(std::lround(d[3][1]))};
-        target.stretch_mode=info.interpolation==5 || (rect[2]-rect[0]==static_cast<std::int32_t>(sw) && rect[3]-rect[1]==static_cast<std::int32_t>(sh))?3U:4U;
-        RasterBlit options;options.operation=0xcc;surface->blit(*source,rect,{0,0,static_cast<std::int32_t>(sw),static_cast<std::int32_t>(sh)},target,0x01ff0000U,options);return ok;
+        target.stretch_mode=3;
+        RasterBlit options;
+        if(scaled && !nearest)options.operation|=cubic?RasterBlit::bicubic:RasterBlit::bilinear;
+        const auto u=static_cast<std::int32_t>(sx-left),v=static_cast<std::int32_t>(sy-top);
+        surface->blit(*source,rect,{u,v,u+static_cast<std::int32_t>(sw),v+static_cast<std::int32_t>(sh)},
+                      target,info.compositing==1?UINT32_MAX:0x01ff0000U,options);
+        return ok;
     }
     // 來源視窗先解碼並重新著色；超出影像的位置依 ImageAttributes 外圍模式（預設 Clamp 透明）。
     const auto cx0=std::clamp<std::int64_t>(x0,0,b.width),cy0=std::clamp<std::int64_t>(y0,0,b.height),cx1=std::clamp<std::int64_t>(x1,0,b.width),cy1=std::clamp<std::int64_t>(y1,0,b.height);
@@ -80,15 +97,26 @@ const auto draw_image=[&](std::uint64_t graphics,const GdiplusState::Bitmap& b,c
             if((wrap==1 || wrap==3) && (tile_x&1))px=tw-1-px;if((wrap==2 || wrap==3) && (tile_y&1))py=th-1-py;return texels[static_cast<std::size_t>(py*tw+px)];}
         if(x<0 || y<0 || x>=bw || y>=bh || x<ox || y<oy || x>=ox+tw || y>=oy+th)return outside;
         return texels[static_cast<std::size_t>((y-oy)*tw+(x-ox))];};
-    const bool nearest=info.interpolation==5;
-    const auto shader=[nearest,d,e1,e2,det,src,&fetch](double x,double y)->std::uint32_t{
+    const auto shader=[nearest,cubic,d,e1,e2,det,src,&fetch](double x,double y)->std::uint32_t{
         const auto dx=x-d[0][0],dy=y-d[0][1];const auto u=(dx*e2[1]-dy*e2[0])/det,v=(e1[0]*dy-e1[1]*dx)/det;
         const auto sx=src[0]+u*src[2],sy=src[1]+v*src[3];
         if(nearest)return fetch(static_cast<std::int64_t>(std::floor(sx)),static_cast<std::int64_t>(std::floor(sy)));
         const auto fx=sx-0.5,fy=sy-0.5;const auto ix=static_cast<std::int64_t>(std::floor(fx)),iy=static_cast<std::int64_t>(std::floor(fy));const auto ax=fx-static_cast<double>(ix),ay=fy-static_cast<double>(iy);
-        std::array<double,4> sum{};const std::array<std::pair<std::array<std::int64_t,2>,double>,4> taps{{{{ix,iy},(1-ax)*(1-ay)},{{ix+1,iy},ax*(1-ay)},{{ix,iy+1},(1-ax)*ay},{{ix+1,iy+1},ax*ay}}};
-        for(const auto& [at,weight]:taps){const auto c=premultiply(fetch(at[0],at[1]));for(unsigned k=0;k<4;++k)sum[k]+=static_cast<double>((c>>(8*k))&255U)*weight;}
-        std::uint32_t c=0;for(unsigned k=0;k<4;++k)c|=static_cast<std::uint32_t>(std::lround(std::clamp(sum[k],0.0,255.0)))<<(8*k);return unpremultiply(c);};
+        const auto weight=[cubic](int tap,double fraction){
+            const double d=std::abs(tap-fraction);
+            if(!cubic)return 1-d;
+            return d<=1?(1.5*d-2.5)*d*d+1:d<2?((-0.5*d+2.5)*d-4)*d+2:0;
+        };
+        std::array<double,4> sum{};
+        for(int j=cubic?-1:0;j<=(cubic?2:1);++j)for(int i=cubic?-1:0;i<=(cubic?2:1);++i){
+            const double w=weight(i,ax)*weight(j,ay);const auto c=premultiply(fetch(ix+i,iy+j));
+            for(unsigned k=0;k<4;++k)sum[k]+=static_cast<double>((c>>(8*k))&255U)*w;
+        }
+        const auto alpha=std::clamp(sum[3],0.0,255.0);
+        std::uint32_t c=static_cast<std::uint32_t>(std::lround(alpha))<<24;
+        for(unsigned k=0;k<3;++k)c|=static_cast<std::uint32_t>(std::lround(std::clamp(sum[k],0.0,alpha)))<<(8*k);
+        return unpremultiply(c);
+    };
     // 目的平行四邊形先裁到表面範圍再轉成區域，避免超大目的矩形配置遮罩。
     std::vector<std::array<double,2>> polygon{d[0],d[1],d[3],d[2]};
     const auto bounds=surface_region(graphics);const auto box=gui_region_bounds(bounds);

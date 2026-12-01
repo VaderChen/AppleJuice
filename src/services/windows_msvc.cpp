@@ -369,6 +369,7 @@ std::span<const WindowsServiceDescriptor> msvc_service_descriptors(){
         all.push_back({"x64arm.msvc","ThrowCppAllocationFailure",1,0,0,0,true});
         for(const auto& owner:crt_std_new::providers){
             all.push_back({owner.library,crt_std_new::set_handler,1,0,0,0,true});
+            if(owner.version>=110)all.push_back({owner.library,crt_std_new::get_handler,0,0,0,0,true});
             if(owner.has_reset)all.push_back({owner.library,crt_std_new::reset_handler,1,0,0,0,true});
             for(const auto& name:crt_std_new::allocation_overloads){
                 if(!owner.supports(name))continue;
@@ -376,6 +377,8 @@ std::span<const WindowsServiceDescriptor> msvc_service_descriptors(){
                 if(owner.version>=80)all.push_back({owner.crt,name.x64,name.arguments,0,0,0,true});
             }
         }
+        for(const auto dll:{std::string_view{"msvcp120_app.dll"},crt_std_new::system_stl.library})
+            all.push_back({dll,crt_std_new::get_handler,0,0,0,0,true});
         for (const auto& owner : crt_search::frame_owners) {
             if (owner.bank >= 5) continue;
             for (const auto& entry : crt_legacy_type_info::entries) {

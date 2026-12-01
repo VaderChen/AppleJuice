@@ -1,5 +1,6 @@
 #pragma once
 #include "x64arm/registry.hpp"
+#include "x64arm/windows_guid.hpp"
 #include <array>
 #include <optional>
 #include <span>
@@ -56,6 +57,9 @@ struct ApplicationCategory {
 std::u16string fold(std::u16string_view);
 std::vector<ServiceClass> load_classes(const RegistryState&);
 void save_classes(RegistryState&,const std::vector<ServiceClass>&);
+std::vector<ServiceClass> legacy_service_classes(const RegistryState&);
+std::optional<WindowsGuid> service_type_by_name(const std::vector<ServiceClass>&,std::u16string_view);
+std::optional<std::u16string> service_name_by_type(const std::vector<ServiceClass>&,const WindowsGuid&);
 // WSASERVICECLASSINFO＋結構描述的連續版面；namespace_id 不為 0 時只列該名稱空間與 NS_ALL 的項目。
 std::vector<std::uint8_t> class_information(const ServiceClass&,bool wide,bool x86,std::uint64_t base,std::uint32_t namespace_id);
 std::vector<ApplicationCategory> load_categories(const RegistryState&);

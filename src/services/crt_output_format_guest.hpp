@@ -12,6 +12,38 @@ inline constexpr auto image_address(bool x86) {
     return windows_address_layout::private_code_address(x86?ExecutionMode::X86:ExecutionMode::X64,slot);
 }
 struct Provider {std::string_view module,prefix; unsigned index;};
+inline constexpr std::string_view package_owners[]{"msvcr110.dll","msvcr120.dll","msvcr120_app.dll","msvcp140.dll"};
+inline constexpr std::string_view package_query="__crtIsPackagedApp";
+inline constexpr char package_routine[]="crtIsPackagedApp";
+inline bool has_package_query(std::string_view dll,std::string_view symbol){
+    return symbol==package_query && std::find(std::begin(package_owners),std::end(package_owners),dll)!=std::end(package_owners);
+}
+struct PointerCheck {
+    std::string_view win32,win64;
+    const char* routine;
+    unsigned arguments;
+};
+inline constexpr PointerCheck pointer_checks[]{
+    {"?_ValidateRead@@YAHPBXI@Z","?_ValidateRead@@YAHPEBXI@Z","crtValidateRead",2},
+    {"?_ValidateWrite@@YAHPAXI@Z","?_ValidateWrite@@YAHPEAXI@Z","crtValidateWrite",2},
+    {"?_ValidateExecute@@YAHP6GHXZ@Z","?_ValidateExecute@@YAHP6A_JXZ@Z","crtValidateExecute",1}
+};
+inline constexpr std::string_view pointer_check_owners[]{
+#define CRT_ALLOCATION_PROVIDER(tag, module, index) module,
+#include "crt_allocation_providers.inc"
+#undef CRT_ALLOCATION_PROVIDER
+    "msvcr120_app.dll"
+};
+constexpr const PointerCheck* pointer_check(std::string_view dll,std::string_view symbol,bool x86) {
+    if(!symbol.starts_with("?_Validate") ||
+       std::ranges::find(pointer_check_owners,dll)==std::end(pointer_check_owners))return nullptr;
+    for(const auto& check:pointer_checks){
+        if(symbol==(x86?check.win32:check.win64))return &check;
+        // VC10 x64 另保留舊拼法，函式指標仍依 Win64 ABI 傳遞。
+        if(!x86 && dll=="msvcr100.dll" && check.arguments==1 && symbol==check.win32)return &check;
+    }
+    return nullptr;
+}
 inline constexpr Provider providers[]{
 #define CRT_FORMAT_PROVIDER(tag, module, index) {module,#tag "_",index},
 #include "crt_output_format_providers.inc"

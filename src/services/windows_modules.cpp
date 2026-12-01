@@ -21,6 +21,7 @@
 #include "guest_counted_string.hpp"
 #ifdef X64ARM_HOST_SERVICES_TRANSLATION_IMAGE
 #include "x64arm/smap.hpp"
+#include "msvcp_atexit.hpp"
 #endif
 #include "crt_library.hpp"
 #include "crt_search_guest.hpp"
@@ -116,7 +117,7 @@ std::string read_string(const GuestMemory& memory,std::uint64_t at) {
 std::u16string read_name(const GuestMemory& memory,std::uint64_t at,bool wide) {return wide?read_utf16(memory,GuestAddress{at}):utf8_to_utf16(read_string(memory,at));}
 struct BuiltinImage {
     std::vector<std::uint8_t> bytes;
-    std::size_t code{}, code_end{}, writable{}, resource{}, provider_data{},provider_data_size{};
+    std::size_t code{}, code_end{}, entry{}, writable{}, resource{}, provider_data{},provider_data_size{};
     std::map<std::string,std::uint32_t> names;
     std::map<std::uint32_t,std::uint32_t> ordinals;
     std::map<std::uint32_t,std::string> forwarders;
@@ -320,7 +321,7 @@ const auto& builtin_layouts(){
             for(const auto& symbol:msvcp_stringbuf::own_tables(name)){++named;strings+=symbol.size()+1;}
             const auto functions=std::max(ordinal_max,detail::builtin_data_or_forwarder_ordinals(name).size())+named;
             const auto code=align((constants.empty() && blocks.empty() && texts.empty() && stream_tables.empty() && facet_tables.empty()?4096:4096+msvcp_iostream::readonly_size(name))+40+functions*4+named*6+name.size()+1+strings);
-            const auto code_end=align(code+symbols.size()*32U);
+            const auto code_end=align(code+symbols.size()*32U+(msvcp_atexit::module(name,true)?5U:0U));
             const bool writable=!pointers.empty() || !locale_fields.empty() || !version_fields.empty() ||
                 crt_exit_exports::provider(name) || atl::has_registration_state(name);
             const auto resource=code_end+(name=="ntdll.dll" || writable?4096:0)+detail::builtin_module_data_capacity(name);
@@ -337,7 +338,7 @@ const auto& builtin_layouts(){
 }
 BuiltinImage builtin_headers(std::uint64_t base,std::string_view name,bool x86,std::size_t pointer_rva,const std::map<std::string,std::uint64_t>& targets,const std::map<std::uint64_t,BuiltinSystemCall>& system_calls,std::uint64_t x86_transition,
                              const std::map<std::string,std::string>& forwarded_exports,bool direct_crt_queries,
-                             const std::array<std::uint32_t,5>& version_values,unsigned processor_count) {
+                             const std::array<std::uint32_t,5>& version_values,unsigned processor_count,std::uint64_t module_entry) {
     // PE 的 RVA 僅 32 位元；模組內的實際唯讀跳躍入口轉接至既有 API gateway，
     // 保留所有參數／暫存器與回傳框架；資料匯出另置於唯讀區段。
     std::map<std::uint32_t,std::uint64_t> ordinals;
@@ -520,7 +521,8 @@ BuiltinImage builtin_headers(std::uint64_t base,std::string_view name,bool x86,s
     // x64 每槽 32 bytes：NT 系統呼叫含 int 2e 備援，普通函式容納 8-byte
     // 無副作用入口與間接尾跳躍；x86 仍使用 16-byte 槽。
     const std::size_t stride=x86 && version_fields.empty()?16:32;
-    const auto code_end=(code+assigned.size()*stride+4095)&~std::size_t{4095};
+    const auto after_exports=code+assigned.size()*stride;
+    const auto code_end=(after_exports+(module_entry?5U:0U)+4095)&~std::size_t{4095};
     // 採 PE 的程式碼、可寫資料、資源順序，資料位於程式碼之後，資源保留獨立唯讀頁。
     const auto writable=pointer_rva?pointer_rva:code_end;
     if(writable<code_end)throw ModuleError(8,"內建 DLL 程式區段超過可寫資料配置");
@@ -537,6 +539,13 @@ BuiltinImage builtin_headers(std::uint64_t base,std::string_view name,bool x86,s
     put(0,2,0x5a4d);put(0x3c,4,nt);put(nt,4,0x4550);put(nt+4,2,x86?0x14c:0x8664);put(nt+6,2,(assigned.empty()?2:3)+(constant_data?1:0)+(writable_data?1:0)+(provider_size?1:0));
     put(nt+20,2,x86?224:240);put(nt+22,2,x86?0x2102:0x2022);
     put(optional,2,x86?0x10b:0x20b);put(optional+4,4,code_end-code);put(optional+8,4,size-4096-(code_end-code));put(optional+20,4,code);
+    if(module_entry){
+        result.entry=after_exports;
+        // 內建映像和服務入口均在同一固定配置區，保留呼叫者完整的 DllMain 框架。
+        const auto delta=static_cast<std::int64_t>(module_entry)-static_cast<std::int64_t>(base+after_exports+5);
+        if(delta<INT32_MIN || delta>INT32_MAX)throw ModuleError(8,"內建 DLL 進入點超出相對跳躍範圍");
+        put(optional+16,4,after_exports);bytes[after_exports]=0xe9;put(after_exports+1,4,static_cast<std::uint32_t>(delta));
+    }
     put(optional+(x86?28:24),x86?4:8,base);put(optional+32,4,4096);put(optional+36,4,512);
     put(optional+40,2,6);put(optional+42,2,1);put(optional+48,2,6);put(optional+50,2,1);
     put(optional+56,4,size);put(optional+60,4,4096);put(optional+68,2,3);put(optional+70,2,0x100);
@@ -802,6 +811,11 @@ bool WindowsServices::builtin_module(std::string_view name) const {
     }();
     return families.contains(name);
 }
+bool WindowsServices::synthetic_module(std::uint64_t base)const{
+    if(runtime_.builtin_images.contains(base))return true;
+    const auto it=runtime_.loaded_modules.find(base);
+    return it!=runtime_.loaded_modules.end() && it->second.synthetic;
+}
 const RuntimeImage* WindowsServices::module_image(std::uint64_t address,bool containing) const {
     const auto matches=[&](const RuntimeImage& image){return image.base && (containing?address>=image.base && address-image.base<image.size:address==image.base);};
     if(matches(runtime_.image))return &runtime_.image;
@@ -894,7 +908,8 @@ std::uint64_t WindowsServices::socket_extension_entry(GuestState& state,GuestMem
 std::uint64_t WindowsServices::module_export(GuestMemory& memory,std::uint64_t handle,std::string_view symbol,std::optional<std::uint16_t> ordinal,std::vector<std::uint64_t>& created,unsigned depth,GuestState* state) {
     if(depth>=32)throw ModuleError(127,"DLL export forwarder 循環或超過深度");
     const auto* image=module_image(handle);
-    const bool builtin=runtime_.builtin_images.contains(handle);
+    const bool resident_builtin=runtime_.builtin_images.contains(handle);
+    const bool builtin=synthetic_module(handle);
     if(builtin && !ordinal && !symbol.starts_with("Dll")){
         // ole32 的既有整組轉送與 PE 內明列的轉送共用目標匯出解析。
         const auto module=module_key(image->path.substr(image->path.find_last_of(u'\\')+1));
@@ -923,7 +938,7 @@ std::uint64_t WindowsServices::module_export(GuestMemory& memory,std::uint64_t h
             }
             const auto address=module_export(memory,target,exported,index,created,depth+1,state);
             // 內建模組常駐，其匯入的 app-local 目標也必須與程序同壽，避免失效位址。
-            if(handle==runtime_.image.base || builtin)runtime_.main_dependencies.insert(target);
+            if(handle==runtime_.image.base || resident_builtin)runtime_.main_dependencies.insert(target);
             else if(const auto owner=runtime_.loaded_modules.find(handle);owner!=runtime_.loaded_modules.end())owner->second.dependencies.insert(target);
             return address;
         }
@@ -1112,9 +1127,11 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
                 system_calls.at(target).stack_bytes=detail::nt_entry_stack_bytes(service);
             }
         }
+        const auto* lifetime=msvcp_atexit::module(name,x86_);
+        const auto module_entry=lifetime?host_service_stub("internal-msvcp-lifetime",lifetime->module_entry).value:0;
         auto headers=builtin_headers(base,name,x86_,slot->second.pointer_rva,targets,system_calls,callback_return_.value+0xf8,forwarded_exports,
                                      trace_services_.empty() && !startup_profile::enabled(),
-                                     crt_version_exports::initial_values(compat_version_.major,compat_version_.minor,compat_version_.build),runtime_.processor_count);
+                                     crt_version_exports::initial_values(compat_version_.major,compat_version_.minor,compat_version_.build),runtime_.processor_count,module_entry);
         if(name=="ntoskrnl.exe" && memory.mapped(GuestAddress{0x7ffe0000})){
             const auto offset=builtin_constant_address(name,"KeTickCount").value-base;
             memory.read(GuestAddress{0x7ffe0320},std::span(headers.bytes).subspan(offset,12));
@@ -1214,8 +1231,30 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
                     memory.store(GuestAddress{sites+i*width},static_cast<std::uint8_t>(width*8),base+rva);
                 }
             }
-        }catch(...){if(readonly_mapped)memory.unmap(GuestAddress{base+headers.resource});if(provider_mapped)memory.unmap(GuestAddress{base+headers.provider_data});if(data_mapped)memory.unmap(GuestAddress{base+headers.writable});if(code_mapped)memory.unmap(GuestAddress{base+headers.code});memory.unmap(GuestAddress{base});runtime_.builtin_images.erase(base);runtime_.modules.erase(name);throw;}
-        if(state)notify_dll(*state,memory,runtime_.builtin_images.at(base),1);
+            if(headers.entry){
+                // 有 DllMain 的內建 PE 與一般 DLL 使用同一套引用計數、相依圖與卸載順序。
+                auto& module=runtime_.loaded_modules.try_emplace(base).first->second;
+                module.image=std::move(runtime_.builtin_images.at(base));runtime_.builtin_images.erase(base);
+                module.image.entry=base+headers.entry;module.name=name;module.synthetic=true;
+                module.no_thread_calls=true;module.notification_ready=true;
+                module.mappings.emplace_back(base,prefix_size);
+                if(code_mapped)module.mappings.emplace_back(base+headers.code,headers.code_end-headers.code);
+                if(data_mapped)module.mappings.emplace_back(base+headers.writable,4096);
+                if(provider_mapped)module.mappings.emplace_back(base+headers.provider_data,headers.provider_data_size);
+                module.mappings.emplace_back(base+headers.resource,headers.bytes.size()-headers.resource);
+                runtime_.modules.emplace(module_key(module.image.path),base);
+                created.push_back(base);runtime_.module_order.push_back(base);
+            }
+        }catch(...){
+            if(readonly_mapped)memory.unmap(GuestAddress{base+headers.resource});
+            if(provider_mapped)memory.unmap(GuestAddress{base+headers.provider_data});
+            if(data_mapped)memory.unmap(GuestAddress{base+headers.writable});
+            if(code_mapped)memory.unmap(GuestAddress{base+headers.code});
+            memory.unmap(GuestAddress{base});runtime_.builtin_images.erase(base);runtime_.loaded_modules.erase(base);
+            std::erase_if(runtime_.modules,[&](const auto& item){return item.second==base;});
+            std::erase(created,base);std::erase(runtime_.module_order,base);throw;
+        }
+        if(state)notify_dll(*state,memory,*module_image(base),1);
         return base;
     }
     const bool resource_only=(flags&0x20)!=0;
@@ -1311,7 +1350,7 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
             loaded.dependencies.insert(dependency);
             try{return GuestAddress{module_export(memory,dependency,imported.symbol,imported.by_ordinal?std::optional{imported.ordinal}:std::nullopt,created,0,state)};}
             catch(const ModuleError&) {
-                if((!module_image(dependency) || runtime_.builtin_images.contains(dependency)) && runtime_.trap_unresolved_imports)return bind_import(imported.dll,imported.by_ordinal?"#"+std::to_string(imported.ordinal):imported.symbol,true);
+                if((!module_image(dependency) || synthetic_module(dependency)) && runtime_.trap_unresolved_imports)return bind_import(imported.dll,imported.by_ordinal?"#"+std::to_string(imported.ordinal):imported.symbol,true);
                 throw;
             }
         });
@@ -1331,7 +1370,7 @@ GuestAddress WindowsServices::bind_image_import(GuestMemory& memory,const PeImpo
         if(owner==runtime_.image.base)runtime_.main_dependencies.insert(handle);else runtime_.loaded_modules.at(owner).dependencies.insert(handle);
         try{return GuestAddress{module_export(memory,handle,imported.symbol,imported.by_ordinal?std::optional{imported.ordinal}:std::nullopt,created)};}
         catch(const ModuleError&) {
-            if((!module_image(handle) || runtime_.builtin_images.contains(handle)) && runtime_.trap_unresolved_imports)return bind_import(imported.dll,imported.by_ordinal?"#"+std::to_string(imported.ordinal):imported.symbol,true);
+            if((!module_image(handle) || synthetic_module(handle)) && runtime_.trap_unresolved_imports)return bind_import(imported.dll,imported.by_ordinal?"#"+std::to_string(imported.ordinal):imported.symbol,true);
             throw;
         }
     }catch(const ModuleError& error) {
@@ -1640,7 +1679,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_module(GuestState& state,Gu
                 const auto name=read_name(memory,pointer,wide);result=find_module(name);
                 const auto key=module_key(name);
                 // GetModuleHandle 只查詢已載入的完整 PE；合成系統模組沿用延後具現化。
-                if(!result && key.find('\\')==key.npos && detail::builtin_pe_bytes(key,x86_).empty() && builtin_module(key))
+                if(!result && key.find('\\')==key.npos && detail::builtin_pe_bytes(key,x86_).empty() &&
+                   !msvcp_atexit::module(key,x86_) && builtin_module(key))
                     result=load_module(memory,name,0,created,{},&state);
             }
             if(extended) {

@@ -1,5 +1,11 @@
 #include <metal_stdlib>
 using namespace metal;
+float raster_cubic_weight(float distance){
+ float x=abs(distance);
+ if(x<=1.0)return (1.5*x-2.5)*x*x+1.0;
+ if(x<2.0)return ((-0.5*x+2.5)*x-4.0)*x+2.0;
+ return 0.0;
+}
 struct Params { int4 rect, source, clip; uint kind, color, fill, width; int hatch; uint opaque, background, blend, excludes; int2 brush_origin; uint stretch, bitmap_pattern, pattern_color, dst_dib; uint operation, transparent; float4 inverse_linear; float2 inverse_offset; uint transformed, rop2; };
 float4 mix_rop2(float4 paint,float4 dest,uint mode){
  uint3 P=uint3(round(paint.rgb*255.0)),D=uint3(round(dest.rgb*255.0)),R=0;uint table=mode-1;
@@ -38,8 +44,23 @@ kernel void raster(texture2d<float,access::read_write> dst [[texture(0)]],textur
   bool reads_source=a.kind==5 || a.transparent!=0xffffffffu || ((rop^(rop>>2))&0x33u)!=0;
   if(reads_source && (any(q<0) || q.x>=int(src.get_width()) || q.y>=int(src.get_height())))return;
   c=reads_source?src.read(uint2(q)):float4(0);
+  if(a.operation & 0x600u){
+   float2 scale=float2(a.source.zw-a.source.xy)/float2(a.rect.zw-a.rect.xy);
+   float2 center=float2(a.source.xy)+(sample-float2(a.rect.xy))*scale-0.5;
+   int2 base=int2(floor(center)),extent=int2(src.get_width(),src.get_height());
+   float2 f=fract(center);bool cubic=(a.operation & 0x400u)!=0;
+   int first=cubic?-1:0,last=cubic?2:1;
+   float4 sum=0;
+   for(int j=first;j<=last;++j)for(int i=first;i<=last;++i){
+    int2 p=base+int2(i,j);if(any(p<0) || any(p>=extent))continue;
+    float wx=cubic?raster_cubic_weight(float(i)-f.x):(i==0?1.0-f.x:f.x);
+    float wy=cubic?raster_cubic_weight(float(j)-f.y):(j==0?1.0-f.y:f.y);
+    sum+=src.read(uint2(p))*(wx*wy);
+   }
+   c=clamp(sum,0.0,1.0);c.rgb=min(c.rgb,float3(c.a));
+  }
   if(a.transparent!=0xffffffffu && all(uint3(round(c.rgb*255.0))==uint3(a.transparent&255,(a.transparent>>8)&255,(a.transparent>>16)&255)))return;
-  if(a.kind==4 && !repeat_source && reads_source && a.stretch!=3 && any(abs(a.source.zw-a.source.xy)>abs(a.rect.zw-a.rect.xy))){
+  if(a.kind==4 && !(a.operation&0x600u) && !repeat_source && reads_source && a.stretch!=3 && any(abs(a.source.zw-a.source.xy)>abs(a.rect.zw-a.rect.xy))){
    float2 scale=float2(a.source.zw-a.source.xy)/float2(a.rect.zw-a.rect.xy);
    float2 begin=float2(a.source.xy)+(sample-0.5-float2(a.rect.xy))*scale,end=begin+scale;
    float2 low=max(min(begin,end),float2(0)),high=min(max(begin,end),float2(src.get_width(),src.get_height()));

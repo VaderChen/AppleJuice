@@ -4,12 +4,12 @@
 // - MFInitMediaTypeFromVideoInfoHeader／2、MFInitMediaTypeFromMPEG1VideoInfo／MPEG2VideoInfo、MFInitMediaTypeFromMFVideoFormat、MFInitMediaTypeFromAMMediaType：設定屬性。
 // - MFInitAMMediaTypeFromMFMediaType／MFCreateAMMediaTypeFromMFMediaType、MFCreateMFVideoFormatFromMFMediaType：格式區塊以 CoTaskMemAlloc 配置。
 // - MFCreateMediaTypeFromRepresentation：只接受 AM_MEDIA_TYPE_REPRESENTATION。MFInitVideoFormat_RGB：RGB 的預設 MFVIDEOFORMAT。
-// - MFConvertColorInfoToDXVA：DXVA_ExtendedFormat 位元欄位（SampleFormat 8、ChromaSubsampling 4、NominalRange 3、TransferMatrix 3、Lighting 4、Primaries 5、TransferFunction 5）。
 // - MFMapDX9FormatToDXGIFormat／MFMapDXGIFormatToDX9Format：D3DFORMAT 與 DXGI_FORMAT 對照，未知格式為 0。
 if(name=="MFCreateVideoMediaTypeFromSubtype" || name=="MFCreateVideoMediaType" || name=="MFCreateAudioMediaType" || name=="MFCreateVideoMediaTypeFromVideoInfoHeader" ||
+   name=="MFCreateVideoMediaTypeFromVideoInfoHeader2" || name=="MFCreateVideoMediaTypeFromBitMapInfoHeader" || name=="MFCreateVideoMediaTypeFromBitMapInfoHeaderEx" ||
    name=="MFInitMediaTypeFromVideoInfoHeader" || name=="MFInitMediaTypeFromVideoInfoHeader2" || name=="MFInitMediaTypeFromMPEG1VideoInfo" || name=="MFInitMediaTypeFromMPEG2VideoInfo" ||
    name=="MFInitMediaTypeFromMFVideoFormat" || name=="MFInitMediaTypeFromAMMediaType" || name=="MFInitAMMediaTypeFromMFMediaType" || name=="MFCreateAMMediaTypeFromMFMediaType" ||
-   name=="MFCreateMFVideoFormatFromMFMediaType" || name=="MFCreateMediaTypeFromRepresentation" || name=="MFInitVideoFormat_RGB" || name=="MFConvertColorInfoToDXVA" ||
+   name=="MFCreateMFVideoFormatFromMFMediaType" || name=="MFCreateMediaTypeFromRepresentation" || name=="MFInitVideoFormat_RGB" ||
    name=="MFMapDX9FormatToDXGIFormat" || name=="MFMapDXGIFormatToDX9Format"){
     // 新建立的媒體型別：設定失敗時釋放。
     const auto create_type=[&](std::uint64_t output,const auto& fill){
@@ -25,13 +25,44 @@ if(name=="MFCreateVideoMediaTypeFromSubtype" || name=="MFCreateVideoMediaType" |
         require(arg(0)!=0,pointer_error);const auto tag=memory.load(GuestAddress{arg(0)},16);
         const auto size=tag==1?16U:18U+static_cast<std::uint32_t>(memory.load(GuestAddress{arg(0)+16},16));const auto bytes=data(arg(0),size);
         create_type(arg(1),[&](Object& item){init_wave(item,bytes);});
-    }else if(name=="MFCreateVideoMediaTypeFromVideoInfoHeader"){
-        // (KS_VIDEOINFOHEADER*, cbVideoInfoHeader, dwPixelAspectRatioX, dwPixelAspectRatioY, InterlaceMode, VideoFlags, pSubtype, ppIVideoMediaType)
-        require(arg(0)!=0,pointer_error);const auto bytes=data(arg(0),d(1));auto header=video_header_of(bytes,1);if(arg(6))header.subtype=guid(arg(6));
-        const auto flags=arg(5);
-        create_type(arg(7),[&](Object& item){
-            init_video(item,header);if(d(2) && d(3))set(item,mf::MF_MT_PIXEL_ASPECT_RATIO,value64(static_cast<std::uint64_t>(d(2))<<32|d(3)));
-            if(d(4))set(item,mf::MF_MT_INTERLACE_MODE,value32(d(4)));apply_video_flags(item,flags);});
+    }else if(name=="MFCreateVideoMediaTypeFromVideoInfoHeader" || name=="MFCreateVideoMediaTypeFromVideoInfoHeader2"){
+        const bool extended=name.ends_with('2');
+        create_type(arg(extended?4:7),[&](Object& item){
+            require(arg(0)!=0,pointer_error);const auto bytes=data(arg(0),d(1));
+            auto header=video_header_of(bytes,extended?2:1);
+            if(const auto id=arg(extended?3:6))header.subtype=guid(id);
+            init_video(item,header);
+            if(!extended){
+                if(d(2) && d(3))set(item,mf::MF_MT_PIXEL_ASPECT_RATIO,value64(static_cast<std::uint64_t>(d(2))<<32|d(3)));
+                if(d(4))set(item,mf::MF_MT_INTERLACE_MODE,value32(d(4)));
+            }
+            apply_video_flags(item,arg(extended?2:5));
+        });
+    }else if(name=="MFCreateVideoMediaTypeFromBitMapInfoHeader" || name=="MFCreateVideoMediaTypeFromBitMapInfoHeaderEx"){
+        const bool extended=name.ends_with("Ex");
+        const unsigned first=extended?2U:1U;
+        create_type(arg(first+7),[&](Object& item){
+            require(arg(0)!=0,pointer_error);
+            if(extended)require(d(1)>=40);
+            std::array<std::uint8_t,40> prefix{};memory.read(GuestAddress{arg(0)},prefix);
+            MfImageWord required=0;require(!mf_bitmap_required_bytes(prefix.data(),&required));
+            const auto length=extended?d(1):required;require(required<=length);
+            const auto bytes=data(arg(0),length);
+            VideoHeader header;header.bitmap=bytes;header.bitrate=d(first+6);
+            init_video(item,header);
+            if(d(first) && d(first+1))set(item,mf::MF_MT_PIXEL_ASPECT_RATIO,value64((static_cast<std::uint64_t>(d(first))<<32)|d(first+1)));
+            if(d(first+2))set(item,mf::MF_MT_INTERLACE_MODE,value32(d(first+2)));
+            apply_video_flags(item,arg(first+3));
+            auto numerator=arg(first+4),denominator=arg(first+5);
+            if(numerator || denominator){
+                require(numerator && denominator);
+                if(numerator>UINT32_MAX || denominator>UINT32_MAX){
+                    const auto common=std::gcd(numerator,denominator);numerator/=common;denominator/=common;
+                    require(numerator<=UINT32_MAX && denominator<=UINT32_MAX);
+                }
+                set(item,mf::MF_MT_FRAME_RATE,value64((numerator<<32)|denominator));
+            }
+        });
     }else if(name=="MFInitMediaTypeFromVideoInfoHeader" || name=="MFInitMediaTypeFromVideoInfoHeader2"){
         auto item=object(arg(0),mf::MediaType);require(arg(1)!=0,pointer_error);const auto bytes=data(arg(1),d(2));
         auto header=video_header_of(bytes,name.ends_with('2')?2:1);if(arg(3))header.subtype=guid(arg(3));init_video(*item,header);
@@ -56,10 +87,6 @@ if(name=="MFCreateVideoMediaTypeFromSubtype" || name=="MFCreateVideoMediaType" |
         fmt_put(bytes,28,2,4);fmt_put(bytes,32,7,4);fmt_put(bytes,36,2,4);fmt_put(bytes,56,1,4);
         const auto subtype=media_guid(format);std::copy(subtype.begin(),subtype.end(),bytes.begin()+120);fmt_put(bytes,160,format,4);
         check(arg(0),bytes.size());memory.write(GuestAddress{arg(0)},bytes);
-    }else if(name=="MFConvertColorInfoToDXVA"){
-        require(arg(0)!=0 && arg(1)!=0,pointer_error);const auto bytes=data(arg(1),60);const auto field=[&](std::size_t at){return static_cast<std::uint32_t>(fmt_le(bytes,at,4));};
-        const auto value=(field(28)&0xff)|(field(24)&0xf)<<8|(field(56)&7)<<12|(field(40)&7)<<15|(field(44)&0xf)<<18|(field(36)&0x1f)<<22|(field(32)&0x1f)<<27;
-        put(arg(0),value);
     }else if(name=="MFMapDX9FormatToDXGIFormat"){result=0;for(const auto& [dx9,format]:dxgi)if(dx9==d(0)){result=format;break;}}
     else if(name=="MFMapDXGIFormatToDX9Format"){result=0;for(const auto& [dx9,format]:dxgi)if(format==d(0)){result=dx9;break;}}
 }

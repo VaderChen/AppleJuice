@@ -157,7 +157,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi_text(GuestState& state,
     const auto integer=[&](unsigned index){return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(arg(index)));};
     const auto finish=[&](std::uint32_t value,std::uint32_t error=0)->std::optional<std::uint32_t>{if(error)last_error_=error;arg.return_to(state,value);return std::nullopt;};
     const auto context=gui_.contexts.find(arg(0));if(context==gui_.contexts.end())return finish(0,6);auto& dc=context->second;
-    const bool formatted=symbol.starts_with("DrawText"),extent=symbol.starts_with("GetTabbed"),wide=symbol.ends_with('W');
+    const bool shadow=symbol=="DrawShadowText";
+    const bool formatted=shadow || symbol.starts_with("DrawText"),extent=symbol.starts_with("GetTabbed"),wide=shadow || symbol.ends_with('W');
     const auto count=integer(extent?2:formatted?2:4);const auto pointer=arg(extent || formatted?1:3);
     if(count<(formatted?-1:0) || count>65536 || (!pointer && count))return finish(0,87);
     auto flags=formatted?static_cast<std::uint32_t>(arg(4)):0U;const bool extended=symbol.starts_with("DrawTextEx");
@@ -181,9 +182,23 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi_text(GuestState& state,
     const auto input=read_text(memory,pointer,count,wide,font.charset);
     const bool drawing=!extent && !(flags&calculate);
     if(drawing && !input.text.empty() && !gui_.emf_recorders.contains(arg(0)) && !raster_surface(memory,arg(0)))return finish(0,50);
-    const auto emit=[&](GuiDraw draw,const std::optional<GuiRect>& rect){clip_text(draw,dc,rect);if(!raster_draw(memory,arg(0),draw))throw HostCallFault("GDI 文字沒有可用的繪製表面");};
+    const auto paint=[&](GuiDraw& draw){if(!raster_draw(memory,arg(0),draw))throw HostCallFault("GDI 文字沒有可用的繪製表面");};
+    std::vector<GuiDraw> foreground;
+    const auto emit=[&](GuiDraw draw,const std::optional<GuiRect>& rect){
+        clip_text(draw,dc,rect);
+        if(!shadow){paint(draw);return;}
+        draw.color=static_cast<std::uint32_t>(arg(5));foreground.push_back(draw);
+        const auto offset=[](std::int32_t point,std::int32_t delta){
+            return static_cast<std::int32_t>(std::clamp<std::int64_t>(std::int64_t{point}+delta,INT32_MIN,INT32_MAX));
+        };
+        draw.x=offset(draw.x,integer(7));draw.y=offset(draw.y,integer(8));
+        if(draw.kind==GuiDraw::Kind::Fill){
+            draw.right=offset(draw.right,integer(7));draw.bottom=offset(draw.bottom,integer(8));
+        }
+        draw.color=static_cast<std::uint32_t>(arg(6));paint(draw);
+    };
     const auto draw_line=[&](std::u16string_view text,std::int32_t x,std::int32_t y,const TabLayout& layout,const std::optional<GuiRect>& rect,bool only_prefix){
-        if(dc.mode==2 && !only_prefix && layout.width>0){GuiDraw background;background.kind=GuiDraw::Kind::Fill;background.x=x;background.y=y;background.right=coordinate(static_cast<std::int64_t>(x)+layout.width);background.bottom=coordinate(static_cast<std::int64_t>(y)+metrics.height);background.color=dc.background;emit(background,rect);}
+        if(!shadow && dc.mode==2 && !only_prefix && layout.width>0){GuiDraw background;background.kind=GuiDraw::Kind::Fill;background.x=x;background.y=y;background.right=coordinate(static_cast<std::int64_t>(x)+layout.width);background.bottom=coordinate(static_cast<std::int64_t>(y)+metrics.height);background.color=dc.background;emit(background,rect);}
         if(only_prefix)return;
         for(const auto& run:layout.runs){GuiDraw draw;draw.kind=GuiDraw::Kind::Text;draw.font=font;draw.text=run.text;draw.color=dc.color;draw.x=coordinate(static_cast<std::int64_t>(x)+run.x);draw.y=y;if(metrics.fixed_pitch)draw.cell_width=static_cast<std::uint32_t>(metrics.average_width);
             if((flags&rtl) && native_gui_){const auto shape=native_shape_text(font,run.text,true,true);for(const auto& item:shape.runs){auto physical=draw;physical.font=item.font;physical.text=item.text;physical.x=coordinate(static_cast<std::int64_t>(draw.x)+item.x);physical.y=coordinate(static_cast<std::int64_t>(y)+item.top);emit(physical,rect);}}
@@ -248,6 +263,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi_text(GuestState& state,
             }
         }}
     }
+    // 先合成所有陰影再畫前景，下一行或下一字群的陰影不覆寫已繪出的文字。
+    for(auto& draw:foreground)paint(draw);
     if(!replacement.empty())memory.write(GuestAddress{pointer},replacement);if(parameters)memory.store(GuestAddress{parameters+16},32,consumed);
     return finish(static_cast<std::uint32_t>(coordinate(static_cast<std::int64_t>(bottom)-rect[1])));
 }

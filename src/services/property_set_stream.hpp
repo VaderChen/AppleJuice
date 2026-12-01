@@ -1,5 +1,6 @@
 // OLE 屬性集串流格式（MS-OLEPS）。屬性值保留序列化資料，包含字典與未知型別。
 #pragma once
+#include "property_value_width.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -35,14 +36,9 @@ inline std::uint32_t read(std::span<const std::uint8_t> data, size_t offset, uns
     return value;
 }
 inline std::optional<unsigned> scalar_width(std::uint32_t type) {
-    switch(type) {
-    case 0:case 1:return 0;
-    case 16:case 17:return 1;
-    case 2:case 11:case 18:return 2;
-    case 3:case 4:case 10:case 19:case 22:case 23:return 4;
-    case 5:case 6:case 7:case 20:case 21:case 64:return 8;
-    default:return std::nullopt;
-    }
+    const auto width=property_value_width(type);
+    if(width<0)return std::nullopt;
+    return static_cast<unsigned>(width);
 }
 inline Stream decode(std::span<const std::uint8_t> data) {
     if (read(data, 0, 2) != 0xfffe) throw Invalid{};

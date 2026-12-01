@@ -191,7 +191,7 @@ if(type==0x401a || type==0x401b){
     const auto encoding=emf_get(object,24);
     if(encoding==1){
         const auto output=scratch.allocate(pointer_bits/8);if(!output)return finish(out_of_memory);
-        const auto status=decode_bitmap(g,memory,pixels,output,pointer_bits,[&](std::size_t n){return scratch.allocate(n);},[](auto){});
+        const auto status=decode_bitmap(g,memory,pixels,output,pointer_bits,!g.ignore_profiles,[&](std::size_t n){return scratch.allocate(n);},[](auto){});
         if(status!=ok)return finish(status);
         const auto handle=memory.load(GuestAddress{output},pointer_bits);
         const auto drop=[&](void*){g.bitmaps.erase(handle);};std::unique_ptr<void,decltype(drop)> cleanup{&g,drop};
