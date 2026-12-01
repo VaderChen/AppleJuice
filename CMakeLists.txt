@@ -215,6 +215,8 @@ target_link_libraries(x64arm_windows PUBLIC x64arm_core PRIVATE x64arm_options x
 find_package(ZLIB 1.2.9 REQUIRED)
 target_sources(x64arm_windows PRIVATE src/services/native_library.cpp src/services/windows_native_library.cpp)
 target_link_libraries(x64arm_windows PRIVATE ZLIB::ZLIB)
+include(cmake/SQLite.cmake)
+target_sources(x64arm_windows PRIVATE src/services/sqlite_guest_vfs.cpp src/services/sqlite_database.cpp)
 include(cmake/NativeV8.cmake)
 include(cmake/OpenSSL.cmake)
 if(APPLE)

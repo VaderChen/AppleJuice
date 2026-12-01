@@ -1,5 +1,6 @@
 #include "ansi_codepage.hpp"
 #include "gui_cursor_bounds.hpp"
+#include "gui_listbox_scroll.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_geometry.hpp"
 #include "x64arm/unicode.hpp"
@@ -69,6 +70,8 @@ std::uint32_t WindowsServices::gui_registered_message(std::u16string_view name){
     if(!id)last_error_=8;
     return id;
 }
+
+#include "gui_drag_insertion.inc"
 
 std::optional<std::uint32_t> WindowsServices::invoke_gui_extra(
     GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service) {
@@ -635,8 +638,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_extra(
         else {
             const auto rect=gui_.cursor_clip?*gui_.cursor_clip:gui_virtual_screen_bounds(gui_monitors());
             const auto point=gui_clip_cursor_point({signed_word(arg(0)),signed_word(arg(1))},rect);
+            const auto before=gui_.pointer_position;
             if(native_gui_ && !native_gui_->set_cursor_position(point[0],point[1]))fail(5);
-            else{gui_.pointer_position=point;record_mouse_move_point(point[0],point[1],static_cast<std::uint32_t>(runtime_.clock_ticks/10000),0);if(native_gui_)dinput_cursor_warped();result=1;}
+            else{gui_.pointer_position=point;record_mouse_move_point(point[0],point[1],static_cast<std::uint32_t>(runtime_.clock_ticks/10000),0);if(native_gui_)dinput_cursor_warped();
+                if(point!=before)post_cursor_move(point,static_cast<std::uint32_t>(runtime_.clock_ticks/10000));result=1;}
         }
     } else if(symbol=="GetCursorInfo" || symbol=="NtUserGetCursorInfo"){
         const bool native=symbol=="NtUserGetCursorInfo";
@@ -715,22 +720,30 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_extra(
     } else if (symbol == "LBItemFromPt") {
         result = UINT64_MAX;
         const auto found = gui_.windows.find(arg(0));
-        if (found != gui_.windows.end() && found->second.class_name == u"listbox") {
-            const auto& window = found->second;
+        if (found != gui_.windows.end() && gui_control_class(found->second) == u"listbox") {
+            auto& window = found->second;
             auto x = static_cast<std::int64_t>(signed_word(arg(1))), y = static_cast<std::int64_t>(signed_word(arg(1) >> 32));
             const auto origin=gui_client_origin(gui_,arg(0));x-=origin[0];y-=origin[1];
-            const auto row = y / 16;
-            if (x >= 0 && y >= 0 && static_cast<std::uint64_t>(x) < window.width && static_cast<std::uint64_t>(y) < window.height && static_cast<std::uint64_t>(row) < window.items.size()) result = static_cast<std::uint64_t>(row);
+            if(x>=0 && x<window.width){
+                const auto top=listbox_top(native_gui_.get(),arg(0),window);
+                if(y>=0 && y<window.height){
+                    std::int64_t row=top+y/16;
+                    if(native_gui_)if(const auto hit=native_gui_->list_hit_test(arg(0),static_cast<std::int32_t>(x),static_cast<std::int32_t>(y)))row=(*hit)[0];
+                    if(row>=0 && static_cast<std::uint64_t>(row)<window.items.size())result=static_cast<std::uint64_t>(row);
+                }else if(arg(2) && !window.items.empty()){
+                    const auto now=static_cast<std::uint32_t>(runtime_.clock_ticks/10000);
+                    if(!window.list_drag_scrolled || now-window.list_drag_scroll_time>=50){
+                        const auto next=y<0?(top?top-1:0):std::min(top+1,static_cast<std::uint32_t>(window.items.size()-1));
+                        listbox_set_top(native_gui_.get(),arg(0),window,next);
+                        window.list_drag_scrolled=true;window.list_drag_scroll_time=now;
+                    }
+                }
+            }
         } else last_error_ = 1400;
     } else if (symbol == "DrawInsert") {
         const auto found = gui_.windows.find(arg(1));
         if (found == gui_.windows.end() || found->second.parent != arg(0) || !gui_.drag_lists.contains(arg(1))) last_error_ = 1400;
-        else {
-            const auto position = signed_word(arg(2));
-            if (position < 0) gui_.drag_insertions.erase(arg(1));
-            else if (static_cast<std::size_t>(position) <= found->second.items.size()) gui_.drag_insertions[arg(1)] = position;
-            else last_error_ = 87;
-        }
+        else draw_drag_insertion(memory,arg(0),arg(1),signed_word(arg(2)));
     } else throw HostCallFault("尚未實作 GUI 延伸服務：" + std::string(symbol));
     arg.return_to(state, result);
     return std::nullopt;

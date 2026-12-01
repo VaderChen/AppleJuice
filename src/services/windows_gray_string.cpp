@@ -12,10 +12,10 @@ bool gray_brush(const GuiState& gui,std::uint64_t handle){return gui.brushes.con
 void WindowsServices::discard_gray_string(std::uint64_t id,GuestMemory& memory,const GuestState& state){
     const auto found=gui_.gray_strings.find(id);if(found==gui_.gray_strings.end())return;
     const auto operation=found->second;gui_.gray_strings.erase(found);
-    gui_.contexts.erase(operation.temporary_dc);gui_.dc_objects.erase(operation.temporary_dc);gui_.saved_contexts.erase(operation.temporary_dc);
+    erase_gui_dc(operation.temporary_dc);gui_.dc_objects.erase(operation.temporary_dc);gui_.saved_contexts.erase(operation.temporary_dc);
     // callback 借用的字型與應用程式位圖仍由客體持有，只釋放本次配置。
     gui_.bitmaps.erase(operation.bitmap);rasters_.erase(operation.bitmap);raster_shared_.erase(operation.bitmap);rasters_.erase(operation.temporary_dc);
-    if(operation.source_dc){gui_.contexts.erase(operation.source_dc);gui_.dc_objects.erase(operation.source_dc);gui_.saved_contexts.erase(operation.source_dc);rasters_.erase(operation.source_dc);}
+    if(operation.source_dc){erase_gui_dc(operation.source_dc);gui_.dc_objects.erase(operation.source_dc);gui_.saved_contexts.erase(operation.source_dc);rasters_.erase(operation.source_dc);}
     if(operation.scratch)(void)free_heap(memory,operation.scratch,state);
 }
 std::optional<std::uint32_t> WindowsServices::invoke_gray_string(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){

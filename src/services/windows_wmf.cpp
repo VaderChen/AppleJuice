@@ -203,6 +203,72 @@ std::optional<std::vector<std::uint8_t>> wmf_embedded_emf(std::span<const std::u
     return emf;
 }
 
+std::vector<std::uint8_t> wmf_from_emf(const GuiMetafile& emf,unsigned mode,unsigned flags,bool emf_plus_dual){
+    if(mode<1 || mode>8 || (flags&~7U))throw std::invalid_argument("WMF 轉換模式無效");
+    const auto records=emf_validate(emf.bytes);
+    const double frame_x=emf_frame_units_per_pixel(emf,0),frame_y=emf_frame_units_per_pixel(emf,1);
+    GuiRect frame{};
+    for(unsigned i=0;i<4;++i)frame[i]=static_cast<std::int32_t>(emf_get(emf.bytes,24+4*i));
+    // EMF 畫框以 0.01 mm 記錄。固定度量模式的 Y 軸向上，可縮放模式的視窗座標限於 16 位元。
+    constexpr unsigned units_per_inch[]{0,0,254,2540,100,1000,1440,2540,2540};
+    double units=mode==1?std::clamp(std::round(2540/frame_x),1.0,65535.0):units_per_inch[mode];
+    if(mode>=7){
+        double span=std::max(std::abs(double(frame[2])-frame[0]),std::abs(double(frame[3])-frame[1]));
+        for(const auto value:frame)span=std::max(span,std::abs(double(value)));
+        if(span>32767)units=std::floor(32767.0*2540/span);
+        if(units<1)throw std::range_error("WMF 畫框超過可表示的實體尺寸");
+    }
+    const double scale=units/2540;
+    const double x=mode==1?1:frame_x*scale,y=mode==1?1:frame_y*scale;
+    const GuiTransform output{x,0,0,mode>=2 && mode<=6?-y:y,0,0};
+    GuiMetafile out;
+    wmf_begin(out,false);
+    if(flags&1U)wmf_embed_emf(out,emf.bytes);
+    const std::uint16_t map_mode[]{static_cast<std::uint16_t>(mode)};
+    wmf_record(out,0x0103,map_mode);
+    if(mode>=7){
+        const std::uint16_t origin[]{s16(frame[1]*scale),s16(frame[0]*scale)};
+        const std::uint16_t extent[]{s16(std::max(1.0,(double(frame[3])-frame[1])*scale)),
+                                     s16(std::max(1.0,(double(frame[2])-frame[0])*scale))};
+        wmf_record(out,0x020b,origin);wmf_record(out,0x020c,extent);
+    }
+    EmfDecoder decoder;
+    for(const auto& [at,length]:records){
+        const auto record=std::span(emf.bytes).subspan(at,length);
+        if(emf_plus_dual && length>=16 && emf_get(record,0)==70 && emf_get(record,12)==0x2b464d45U){
+            if(emf_get(record,8)<4 || emf_get(record,8)>length-12)throw std::invalid_argument("EMF+ 註解越界");
+            continue;
+        }
+        for(auto& draw:emf_decode_record(decoder,record)){
+            // 一般填色可直接輸出可見區域。要求傳統裁切時則保留原始繪圖與裁切記錄。
+            const bool solid_rect=draw.kind==GuiDraw::Kind::Rectangle && !draw.pen_width && draw.filled;
+            if(!(flags&4U) && (draw.kind==GuiDraw::Kind::Fill || solid_rect) && draw.clipped &&
+               (draw.device_coordinates || draw.transform==gui_identity)){
+                auto visible=gui_region_combine(GuiRegion{{draw.x,draw.y,draw.right,draw.bottom}},GuiRegion{draw.clip},1);
+                visible=gui_region_combine(visible,draw.excluded,4);
+                auto piece=draw;
+                if(solid_rect){piece.kind=GuiDraw::Kind::Fill;piece.color=draw.fill_color;}
+                piece.clipped=false;piece.excluded.clear();
+                for(const auto& r:visible){
+                    piece.x=r[0];piece.y=r[1];piece.right=r[2];piece.bottom=r[3];
+                    wmf_draw(out,piece,output);
+                }
+            }else wmf_draw(out,draw,output);
+        }
+    }
+    wmf_finish(out);
+    if(flags&2U){
+        out.bytes.insert(out.bytes.begin(),22,0);
+        emf_put(out.bytes,0,0x9ac6cdd7);
+        for(unsigned i=0;i<4;++i)emf_put(out.bytes,6+2*i,s16(frame[i]*scale),2);
+        emf_put(out.bytes,14,static_cast<std::uint16_t>(units),2);
+        std::uint16_t checksum{};
+        for(unsigned i=0;i<20;i+=2)checksum^=wmf_word(out.bytes,i);
+        emf_put(out.bytes,20,checksum,2);
+    }
+    return std::move(out.bytes);
+}
+
 std::span<const WindowsServiceDescriptor> windows_metafile_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"gdi32.dll","CreateMetaFileA",1},{"gdi32.dll","CreateMetaFileW",1},{"gdi32.dll","CloseMetaFile",1},{"gdi32.dll","PlayMetaFile",2},
@@ -489,7 +555,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_windows_metafile(GuestState
         }
         if(name=="CloseMetaFile"){
             const auto recorder=wmf_recorder(arg(0));if(!recorder)return fail(6);auto meta=std::move(*recorder);
-            gui_.emf_recorders.erase(arg(0));gui_.contexts.erase(arg(0));gui_.dc_objects.erase(arg(0));gui_.saved_contexts.erase(arg(0));
+            gui_.emf_recorders.erase(arg(0));erase_gui_dc(arg(0));gui_.dc_objects.erase(arg(0));gui_.saved_contexts.erase(arg(0));
             wmf_finish(meta);if(!meta.file.empty() && !write_guest_file(state,memory,meta.file,meta.bytes))return finish(0);
             const auto handle=gui_.next_object++;gui_.windows_metafiles.emplace(handle,std::move(meta.bytes));return finish(handle);
         }
@@ -535,22 +601,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_windows_metafile(GuestState
         }
         if(name=="GetWinMetaFileBits"){
             const auto found=gui_.metafiles.find(arg(0));if(found==gui_.metafiles.end())return fail(6);const auto mode=static_cast<std::uint32_t>(arg(3));if(mode<1 || mode>8)return fail(87);
-            const auto& emf=found->second;const auto draws=emf_decode(emf.bytes);
-            // 將 EMF 參考裝置的像素換成 WMF 映射單位；固定度量模式的 Y 軸向上。
-            constexpr double per_frame_unit[]{0,0.1,1,100.0/2540,1000.0/2540,1440.0/2540,1,1};
-            const auto x=mode==1?1.0:emf_frame_units_per_pixel(emf,0)*per_frame_unit[mode-1];
-            const auto y=mode==1?1.0:emf_frame_units_per_pixel(emf,1)*per_frame_unit[mode-1];
-            const GuiTransform output{x,0,0,mode>=2 && mode<=6?-y:y,0,0};
-            GuiMetafile out;wmf_begin(out,false);wmf_embed_emf(out,emf.bytes);
-            const std::uint16_t map_mode[]{static_cast<std::uint16_t>(mode)};wmf_record(out,0x0103,map_mode);
-            if(mode>=7){
-                GuiRect frame{};for(unsigned i=0;i<4;++i)frame[i]=static_cast<std::int32_t>(emf_get(emf.bytes,24+i*4));
-                const std::uint16_t origin[]{s16(frame[1]),s16(frame[0])},extent[]{s16(std::max(1.0,static_cast<double>(frame[3])-frame[1])),s16(std::max(1.0,static_cast<double>(frame[2])-frame[0]))};
-                wmf_record(out,0x020b,origin);wmf_record(out,0x020c,extent);
-            }
-            for(const auto& draw:draws)wmf_draw(out,draw,output);
-            wmf_finish(out);if(!arg(2))return finish(out.bytes.size());if(static_cast<std::uint32_t>(arg(1))<out.bytes.size())return fail(122);
-            memory.write(GuestAddress{arg(2)},out.bytes);return finish(out.bytes.size());
+            const auto bytes=wmf_from_emf(found->second,mode,1U|4U);
+            if(!arg(2))return finish(bytes.size());if(static_cast<std::uint32_t>(arg(1))<bytes.size())return fail(122);
+            memory.write(GuestAddress{arg(2)},bytes);return finish(bytes.size());
         }
         const auto found=gui_.windows_metafiles.find(arg(1));if(found==gui_.windows_metafiles.end())return fail(6);const auto bytes=found->second;
         if(name=="PlayMetaFile"){if(!valid_dc(arg(0)))return fail(6);return finish(play_windows_metafile(state,memory,arg(0),bytes));}

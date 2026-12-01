@@ -7,6 +7,10 @@
 #include "msvcp_mp_integer.hpp"
 #include "msvcp_future_exports.hpp"
 #include "concrt_identity.hpp"
+#include "concrt_exception.hpp"
+#include "concrt_resource.hpp"
+#include "concrt_runtime_helpers.hpp"
+#include "concrt_timer.hpp"
 #include "msvcp_empty_base_assignment.hpp"
 #include "msvcp_money_string_methods.hpp"
 #include "msvcp_messages.hpp"
@@ -43,6 +47,8 @@
 #include "builtin_export_forwarders.hpp"
 #include "builtin_numbered_exports.hpp"
 #include "msvcp_lockit_exports.hpp"
+#include "msvcp_tss.hpp"
+#include "msvcp_xprec.hpp"
 #include "msvcp_float_exports.hpp"
 #include "ucrt_float_exports.hpp"
 #include "crt_x87_exports.hpp"
@@ -151,6 +157,7 @@
 #include "guest_comctl_array_code.hpp"
 #include "guest_propsys_scalar_code.hpp"
 #include "guest_propsys_bag_code.hpp"
+#include "guest_bluetooth_sdp_code.hpp"
 #include "guest_msvcp_lockit_code.hpp"
 #include "guest_msvcp_facet_dispatch_code.hpp"
 #include "guest_msvcp_numeric_lifetime_code.hpp"
@@ -694,6 +701,11 @@ constexpr std::uint64_t propsys_bag_base(bool x86){
     static_assert(slot<windows_address_layout::private_code_slots);
     return windows_address_layout::private_code_address(x86?ExecutionMode::X86:ExecutionMode::X64,slot);
 }
+constexpr std::uint64_t bluetooth_sdp_base(bool x86){
+    constexpr std::size_t slot=59;
+    static_assert(slot<windows_address_layout::private_code_slots);
+    return windows_address_layout::private_code_address(x86?ExecutionMode::X86:ExecutionMode::X64,slot);
+}
 constexpr std::uint64_t propsys_scalar_base(bool x86){
     constexpr std::size_t slot=33;
     static_assert(slot<windows_address_layout::private_code_slots);
@@ -1115,6 +1127,17 @@ void WindowsServices::initialize(GuestMemory& memory, std::u16string_view comman
                     const auto spec=std::ranges::find_if(other_imports,[&](const auto& entry){
                         return entry.module==item.dll && entry.symbol==item.symbol;
                     });
+                    // 內建客體映像的 GetLastError／SetLastError 直接綁到客體執行緒常式（只讀寫 TEB）。這裡在主映像載入前執行，
+                    // guest_thread_routine() 還不會回傳位址，原本因此綁到服務入口：std::_Lockit 的客體常式每次建構／解構各呼叫一次，
+                    // 用到 iostream／locale 的程式每幀上萬次（Tales of Symphonia 約 7000＋7000）都離開轉譯碼。
+                    // X64ARM_GUEST_IMAGE_THREAD_ROUTINES=0 關閉。2026-12-01 Tales of Symphonia 教室場景 4 vCPU：關 22.3、開 29.0～29.2 FPS（遊戲鎖 30），
+                    // 程序 CPU 約 145% 不變（開場動畫段吃 CPU 是 LOOP 指令與遊戲自己的 Sleep(0) 忙等，與此無關）。
+                    static const bool image_thread_routines=[] {const auto* value=std::getenv("X64ARM_GUEST_IMAGE_THREAD_ROUTINES");return !value || std::string_view(value)!="0";}();
+                    if(image_thread_routines && guest_thread_routines_.value && (item.symbol=="GetLastError" || item.symbol=="SetLastError") &&
+                       (item.dll=="KERNEL32.dll" || item.dll=="kernel32.dll")){
+                        if(x86_){for(const auto& routine:detail::guest_thread_x86_routines)if(routine.symbol==item.symbol)return GuestAddress{guest_thread_routines_.value+guest_thread_offset(routine.entry)};}
+                        else for(const auto& routine:detail::guest_thread_routines)if(routine.symbol==item.symbol)return GuestAddress{guest_thread_routines_.value+guest_thread_offset(routine.entry)};
+                    }
                     if(spec==other_imports.end())return resolve_service(item.dll,item.symbol,true);
                     return resolve_service(spec->service_family.empty()?std::string_view(item.dll):spec->service_family,
                                            item.symbol,true,!spec->host_only);
@@ -1137,6 +1160,8 @@ void WindowsServices::initialize(GuestMemory& memory, std::u16string_view comman
             {"KERNEL32.dll","GetLastError"},{"KERNEL32.dll","SetLastError"},
             {"KERNEL32.dll","DeleteCriticalSection"},{"KERNEL32.dll","InitOnceInitialize"},
             {"KERNEL32.dll","AcquireSRWLockExclusive"},{"KERNEL32.dll","ReleaseSRWLockExclusive"},
+            {"KERNEL32.dll","AcquireSRWLockShared"},{"KERNEL32.dll","ReleaseSRWLockShared"},
+            {"KERNEL32.dll","TlsAlloc"},{"KERNEL32.dll","TlsFree"},{"KERNEL32.dll","TlsGetValue"},{"KERNEL32.dll","TlsSetValue"},
             {"KERNEL32.dll","CompareStringA"},{"KERNEL32.dll","CompareStringW"},{"KERNEL32.dll","CompareStringEx"},
             {"KERNEL32.dll","LCMapStringW"},{"KERNEL32.dll","LCMapStringEx"},{"KERNEL32.dll","GetLocaleInfoW"},
             {"KERNEL32.dll","GetCPInfo"},{"KERNEL32.dll","MultiByteToWideChar"},{"KERNEL32.dll","WideCharToMultiByte"},
@@ -1173,6 +1198,11 @@ void WindowsServices::initialize(GuestMemory& memory, std::u16string_view comman
         };
         initialize_guest_image(propsys_bag_base(x86_),x86_?std::span<const std::uint8_t>{propsys_bag::image_x86}:
             std::span<const std::uint8_t>{propsys_bag::image_x64},u"[guest-propsys-bag]",{},bag_imports);
+        static constexpr PrivateImageImport sdp_imports[]{
+            {"KERNEL32.dll","GetLocaleInfoW"},{"KERNEL32.dll","GetThreadLocale"},
+            {"KERNEL32.dll","MultiByteToWideChar"},{"KERNEL32.dll","SetLastError"}};
+        initialize_guest_image(bluetooth_sdp_base(x86_),x86_?std::span<const std::uint8_t>{bluetooth_sdp::image_x86}:
+            std::span<const std::uint8_t>{bluetooth_sdp::image_x64},u"[guest-bluetooth-sdp]",{},sdp_imports);
         const auto lockit_base=msvcp_lockit::image_address(x86_);
         initialize_guest_image(lockit_base,x86_?std::span<const std::uint8_t>{msvcp_lockit::image_x86}:
             std::span<const std::uint8_t>{msvcp_lockit::image_x64},u"[guest-msvcp-lockit]",{},lockit_imports,msvcp_lockit::image_slots,"guest_stl_lock_banks");
@@ -1325,14 +1355,14 @@ void WindowsServices::initialize(GuestMemory& memory, std::u16string_view comman
         initialize_guest_image(crt_complex::image_address(x86_),x86_?std::span<const std::uint8_t>{crt_complex::image_x86}:
             std::span<const std::uint8_t>{crt_complex::image_x64},u"[guest-crt-complex]",{},complex_imports);
         static constexpr PrivateImageImport output_imports[]{
-            {"KERNEL32.dll","Sleep"},
+            {"KERNEL32.dll","Sleep"},{"KERNEL32.dll","GetProcessHeap"},{"KERNEL32.dll","HeapAlloc"},
             {"ucrtbase.dll","_set_errno"},{"ucrtbase.dll","_invalid_parameter_noinfo"},
             {"ucrtbase.dll","__stdio_common_vsprintf"},{"ucrtbase.dll","__stdio_common_vswprintf"},
             {"ucrtbase.dll","__stdio_common_vsprintf_s"},{"ucrtbase.dll","__stdio_common_vswprintf_s"},
             {"ucrtbase.dll","__stdio_common_vsnprintf_s"},{"ucrtbase.dll","__stdio_common_vsnwprintf_s"}};
         std::vector<PrivateImageImport> format_imports(std::begin(output_imports),std::end(output_imports));
         if(x86_){
-            for(const auto name:{"GetProcessHeap","HeapAlloc","HeapReAlloc","HeapFree","HeapSize","HeapValidate","OutputDebugStringA","DebugBreak","IsBadReadPtr","IsBadWritePtr","WriteFile"})
+            for(const auto name:{"HeapReAlloc","HeapFree","HeapSize","HeapValidate","OutputDebugStringA","DebugBreak","IsBadReadPtr","IsBadWritePtr","WriteFile"})
                 format_imports.push_back({"KERNEL32.dll",name});
             format_imports.push_back({"USER32.dll","MessageBoxA"});
             for(const auto name:{"_lock","_unlock","_snprintf","_get_osfhandle","abort","_tempnam","_wtempnam","tmpnam","_wtmpnam","free"})format_imports.push_back({"msvcrt.dll",name});
@@ -1497,10 +1527,6 @@ void WindowsServices::initialize(GuestMemory& memory, std::u16string_view comman
         const auto numeric_base=crt_complex::image_address(x86_);
         const auto allocator_base=crt_output_format::image_address(x86_);
         const auto& allocation_exports=runtime_.builtin_images.at(allocator_base).export_names;
-        const auto allocator_table=allocator_base+allocation_exports.at("cppNewAllocators");
-        for(const auto& owner:crt_std_new::providers)
-            if(x86_ || !owner.win32_only)
-                bind_file_service(allocator_table,owner.slot,resolve_service(owner.crt,"malloc",true));
         bind_file_service(allocator_base+allocation_exports.at("cppNewFailure"),0,
                           host_service_stub("x64arm.msvc","ThrowCppAllocationFailure"));
         const auto type_info_services=search_base+runtime_.builtin_images.at(search_base).export_names.at("typeInfoServices");
@@ -1512,6 +1538,8 @@ void WindowsServices::initialize(GuestMemory& memory, std::u16string_view comman
         bind_file_service(simd_filters,1,
                           GuestAddress{numeric_base+runtime_.builtin_images.at(numeric_base).export_names.at("frameFilterSimd90")});
         const auto sto_base=msvcp_float::image_address(x86_);
+        const auto exact=sto_base+runtime_.builtin_images.at(sto_base).export_names.at("xp_exact_service");
+        bind_file_service(exact,0,host_service_stub("internal-msvcp-expansion","Compute"));
         const auto float_table=sto_base+runtime_.builtin_images.at(sto_base).export_names.at("ucrt_float_services");
         unsigned float_slot=0;
 #define UCRT_MATH(name) bind_file_service(float_table,float_slot++,resolve("crt",#name));
@@ -1814,14 +1842,19 @@ void WindowsServices::initialize(GuestMemory& memory, std::u16string_view comman
             d3d9_formats::initialize(memory,runtime_.builtin_images,x86_,callback_return_.value,
                 {resolve("crt","sin").value,resolve("crt","cos").value,resolve("crt","acos").value,resolve("msvcrt.dll","rand").value});
         // ConcRT concurrent_queue 基底只有客體實作（宿主僅承接 bad_alloc 拋出），追蹤服務或啟動剖析時同樣映射。
-        concrt_queue::initialize(memory,runtime_.builtin_images,x86_,callback_return_.value,{
+        concrt_resource_ids_rva_=concrt_queue::initialize(memory,runtime_.builtin_images,x86_,callback_return_.value,
+            concrt_resource::node_count(runtime_.processor_count),{
             resolve("crt","_aligned_malloc").value,resolve("crt","_aligned_free").value,resolve("kernel32.dll","SwitchToThread").value,
             resolve("concrt140.dll",x86_?concrt_queue::throw_exception_x86:concrt_queue::throw_exception_x64).value,
             resolve("crt","_purecall").value,
             resolve("msvcp140.dll",x86_?"?_Xlength_error@std@@YAXPBD@Z":"?_Xlength_error@std@@YAXPEBD@Z").value,resolve("msvcp140.dll","?_Xbad_alloc@std@@YAXXZ").value,
             resolve("crt","malloc").value,resolve("crt","free").value,
             resolve("concrt140.dll","?GetNumberOfVirtualProcessors@CurrentScheduler@Concurrency@@SAIXZ").value,
-            resolve("ntdll.dll","RtlCaptureStackBackTrace").value});
+            resolve("ntdll.dll","RtlCaptureStackBackTrace").value,
+            resolve("kernel32.dll","CreateTimerQueue").value,resolve("kernel32.dll","DeleteTimerQueueEx").value,
+            resolve("kernel32.dll","CreateThreadpoolTimer").value,resolve("kernel32.dll","SetThreadpoolTimer").value,
+            resolve("kernel32.dll","WaitForThreadpoolTimerCallbacks").value,resolve("kernel32.dll","CloseThreadpoolTimer").value,
+            resolve("concrt140.dll",x86_?"?CurrentContext@Context@Concurrency@@SAPAV12@XZ":"?CurrentContext@Context@Concurrency@@SAPEAV12@XZ").value});
         {
             const auto base=callback_return_.value+vcomp_image_offset;
             const auto bytes=x86_?std::span<const std::uint8_t>{vcomp::image_x86}:std::span<const std::uint8_t>{vcomp::image_x64};
@@ -2388,6 +2421,98 @@ GuestAddress WindowsServices::resolve_service(std::string_view dll,std::string_v
         }
         return host_service_stub(lower,symbol);
     }
+    if(const auto* timer=concrt_timer::find(symbol)){
+        const auto* provider=concrt_timer::provider(lower);
+        if(!provider || !concrt_timer::supports(*timer,*provider) || symbol!=(x86_?timer->win32:timer->win64)){
+            if(required)throw std::invalid_argument("此 CRT 或架構未提供該 ConcRT 計時器入口");
+            return GuestAddress{};
+        }
+        if(allow_resident && trace_services_.empty() && !startup_profile::enabled()){
+            const auto base=callback_return_.value+concrt_queue::image_offset;
+            if(const auto image=runtime_.builtin_images.find(base);image!=runtime_.builtin_images.end())
+                return GuestAddress{base+image->second.export_names.at(std::string(concrt_timer::routine(*timer,*provider)))};
+        }
+        return host_service_stub(lower=="msvcr120_app.dll"?"msvcr120.dll":lower,symbol);
+    }
+    if(symbol==concrt_helpers::reverse_table){
+        if(concrt_helpers::supplies_table(lower))
+            return builtin_constant_address(lower=="msvcp120_app.dll"?"msvcp120.dll":lower,symbol);
+        if(required)throw std::invalid_argument("此 CRT 未提供 ConcRT 位元反轉表");
+        return GuestAddress{};
+    }
+    if(symbol==concrt_helpers::yield){
+        if(concrt_resource::supported(lower) && (x86_ || lower!="msvcr100.dll"))
+            return resolve_service("kernel32.dll","SwitchToThread",required,allow_resident);
+        if(required)throw std::invalid_argument("此 CRT 或架構未提供 ConcRT 讓出執行入口");
+        return GuestAddress{};
+    }
+    if(const auto* op=concrt_queue::vector_operation(symbol)){
+        if(symbol!=(x86_?op->x86:op->x64) ||
+           std::ranges::find(concrt_queue::container_providers,lower)==std::end(concrt_queue::container_providers)){
+            if(required)throw std::invalid_argument("此 CRT 或架構未提供該 ConcRT 容器成員");
+            return GuestAddress{};
+        }
+        if(!op->native.empty() && allow_resident && trace_services_.empty() && !startup_profile::enabled()){
+            const auto base=callback_return_.value+concrt_queue::image_offset;
+            if(const auto image=runtime_.builtin_images.find(base);image!=runtime_.builtin_images.end())
+                return GuestAddress{base+image->second.export_names.at(std::string(symbol))};
+        }
+        return host_service_stub("concrt140.dll",symbol);
+    }
+    if(symbol==concrt_helpers::oversubscribe){
+        if(concrt_helpers::supports_context_wrapper(lower))
+            return host_service_stub("concrt140.dll","?Oversubscribe@Context@Concurrency@@SAX_N@Z");
+        if(required)throw std::invalid_argument("此 CRT 未提供私有 Context 超額訂閱入口");
+        return GuestAddress{};
+    }
+    if(const auto* member=concrt_helpers::resident_member(symbol)){
+        if(!member->supports(lower) || symbol!=(x86_?member->win32:member->win64)){
+            if(required)throw std::invalid_argument("此 CRT 或架構未提供該 ConcRT 成員");
+            return GuestAddress{};
+        }
+        if(allow_resident && trace_services_.empty() && !startup_profile::enabled()){
+            const auto base=callback_return_.value+concrt_queue::image_offset;
+            if(const auto image=runtime_.builtin_images.find(base);image!=runtime_.builtin_images.end())
+                return GuestAddress{base+image->second.export_names.at(std::string(member->routine))};
+        }
+        return host_service_stub("concrt140.dll",symbol);
+    }
+    if(const auto* assignment=concrt_helpers::assignment(symbol)){
+        if(!concrt_resource::supported(lower) || (assignment->move && lower!="concrt140.dll") ||
+           symbol!=(x86_?assignment->win32:assignment->win64)){
+            if(required)throw std::invalid_argument("此 CRT 或架構未提供該 SpinWait 指派入口");
+            return GuestAddress{};
+        }
+        if(allow_resident && trace_services_.empty() && !startup_profile::enabled()){
+            const auto base=callback_return_.value+concrt_queue::image_offset;
+            if(const auto image=runtime_.builtin_images.find(base);image!=runtime_.builtin_images.end())
+                return GuestAddress{base+image->second.export_names.at("spin_wait_assign")};
+        }
+        return host_service_stub("concrt140.dll",symbol);
+    }
+    if(const auto* entry=concrt_resource::find(symbol)){
+        if(!concrt_resource::supported(lower) || entry->symbol(x86_)!=symbol){
+            if(required)throw std::invalid_argument("此模組或架構沒有該 ConcRT 資源管理入口");
+            return GuestAddress{};
+        }
+        if(allow_resident && trace_services_.empty() && !startup_profile::enabled()){
+            const auto base=callback_return_.value+concrt_queue::image_offset;
+            if(const auto image=runtime_.builtin_images.find(base);image!=runtime_.builtin_images.end())
+                return GuestAddress{base+image->second.export_names.at(std::string(concrt_resource::routine(*entry,lower)))};
+        }
+        const auto owner=(entry->query==concrt_resource::Query::OsVersion && lower=="msvcr100.dll")?"msvcr100.dll":"concrt140.dll";
+        return host_service_stub(owner,symbol);
+    }
+    if(const auto* type=concrt_exception::find(symbol)){
+        const bool message=type->name(x86_,true)==symbol;
+        if(!concrt_exception::provides(*type,lower) || (!message && type->name(x86_,false)!=symbol)){
+            if(required)throw std::invalid_argument("此模組或架構沒有該 Concurrency 例外建構子");
+            return GuestAddress{};
+        }
+        if(!message && allow_resident && trace_services_.empty() && !startup_profile::enabled())
+            if(const auto entry=concrt_exception::constructor(runtime_.cxx_exceptions.image.base,*type))return GuestAddress{entry};
+        return host_service_stub(concrt_exception::owner(*type),symbol);
+    }
     if(symbol.starts_with("?CaptureCallstack@platform@details@Concurrency@@")){
         if(symbol!=concrt_queue::capture_name(lower,x86_)){
             if(required)throw std::invalid_argument("此版本或架構未提供該堆疊擷取入口");
@@ -2751,6 +2876,33 @@ GuestAddress WindowsServices::resolve_service(std::string_view dll,std::string_v
         if(entry->method==msvcp_timevec::Method::Names || entry->method==msvcp_timevec::Method::WideNames)
             if(auto target=host_service_stub(lower,symbol);target.value)return target;
     }
+    if(const auto* power=msvcp_xprec::decimal(symbol)){
+        if(power->spelling(lower,x86_)!=symbol){
+            if(required)throw std::invalid_argument("此版本或客體架構沒有該十進位冪次入口");
+            return GuestAddress{};
+        }
+        const auto base=msvcp_float::image_address(x86_);
+        if(allow_resident && trace_services_.empty() && !startup_profile::enabled()){
+            const auto entry=symbol==power->words?power->word_routine:power->scalar_routine;
+            if(const auto image=runtime_.builtin_images.find(base);image!=runtime_.builtin_images.end())
+                return GuestAddress{base+image->second.export_names.at(std::string(entry))};
+        }
+        return host_service_stub(lower,symbol);
+    }
+    if(const auto* xp=msvcp_xprec::find(lower,symbol)){
+        const auto base=msvcp_float::image_address(x86_);
+        if(allow_resident && trace_services_.empty() && !startup_profile::enabled()){
+            if(const auto image=runtime_.builtin_images.find(base);image!=runtime_.builtin_images.end())
+                return GuestAddress{base+image->second.export_names.at(std::string(xp->routine))};
+        }
+        return host_service_stub(lower,symbol);
+    }
+    if(msvcp_tss::provides(lower,symbol)){
+        const auto base=msvcp_lockit::image_address(x86_);
+        if(allow_resident)if(const auto image=runtime_.builtin_images.find(base);image!=runtime_.builtin_images.end())
+            return GuestAddress{base+image->second.export_names.at(std::string(symbol))};
+        return host_service_stub(lower,symbol);
+    }
     if (allow_resident) if (const auto* entry=crt_nls::binding(lower,symbol)) {
         const auto base=msvcp_lockit::image_address(x86_);
         if (const auto image=runtime_.builtin_images.find(base); image!=runtime_.builtin_images.end())
@@ -3033,6 +3185,19 @@ GuestAddress WindowsServices::resolve_service(std::string_view dll,std::string_v
         const auto& alias=*found->second;lower=alias.target_family;symbol=alias.target_symbol;
         // STL mutex 的常駐選擇在別名展開之前；轉送到同一個解析流程也保留宿主追蹤。
         if(msvcp_mutex::find(symbol))return resolve_service(lower,symbol,required,allow_resident);
+    }
+    if(allow_resident && lower=="shell32.dll" && (symbol.starts_with("SH") || symbol=="CIDLData_CreateFromIDArray")){
+        const auto base=propsys_bag_base(x86_);
+        if(const auto image=runtime_.builtin_images.find(base);image!=runtime_.builtin_images.end())
+            if(const auto entry=image->second.export_names.find("Guest"+std::string(symbol));entry!=image->second.export_names.end())
+                return GuestAddress{base+entry->second};
+    }
+    if(lower=="internal-bluetooth-sdp" || (allow_resident && trace_services_.empty() && !startup_profile::enabled() &&
+            (lower=="bthprops.cpl" || lower=="bluetoothapis.dll") && symbol.starts_with("BluetoothSdp"))){
+        const auto base=bluetooth_sdp_base(x86_);
+        if(const auto image=runtime_.builtin_images.find(base);image!=runtime_.builtin_images.end())
+            if(const auto entry=image->second.export_names.find("Guest"+std::string(symbol));entry!=image->second.export_names.end())
+                return GuestAddress{base+entry->second};
     }
     if(lower=="internal-propsys-scalar" || lower=="internal-propsys-bag" || (allow_resident && lower=="propsys.dll" && (symbol.starts_with("PropVariantTo") || symbol=="PropVariantGetStringElem"))){
         const auto base=lower=="internal-propsys-bag"?propsys_bag_base(x86_):propsys_scalar_base(x86_);
@@ -3827,6 +3992,26 @@ const std::map<std::string_view,std::set<std::string>>& detail::builtin_export_c
                 if(!table[ordinal].empty())symbols.emplace("#"+std::to_string(ordinal));
         }
         for(const auto& [ordinal,name]:detail::ole_ordinal_exports){(void)name;index["oleaut32.dll"].emplace("#"+std::to_string(ordinal));}
+        for(const auto& provider:concrt_timer::providers)for(const auto& entry:concrt_timer::methods)
+            if(concrt_timer::supports(entry,provider)){
+                index[provider.dll].emplace(entry.win32);index[provider.dll].emplace(entry.win64);
+            }
+        for(const auto module:concrt_resource::providers){
+            index[module].emplace(concrt_helpers::yield);
+            if(concrt_helpers::supports_context_wrapper(module))index[module].emplace(concrt_helpers::oversubscribe);
+            for(const auto& member:concrt_helpers::resident_members)if(member.supports(module)){
+                index[module].emplace(member.win32);index[module].emplace(member.win64);
+            }
+            for(const auto& entry:concrt_helpers::assignments)if(!entry.move || module=="concrt140.dll"){
+                index[module].emplace(entry.win32);index[module].emplace(entry.win64);
+            }
+            for(const auto& e:concrt_resource::entries){
+                index[module].emplace(e.win32);index[module].emplace(e.win64);
+            }
+        }
+        for(const auto& provider:concrt_exception::providers)for(const auto& type:concrt_exception::classes)
+            if(type.versions&provider.version)for(bool win32:{false,true})for(bool message:{false,true})
+                index[provider.dll].emplace(type.name(win32,message));
         for(const auto* module:{"msvcr100.dll","msvcr110.dll","msvcr120.dll","msvcp100.dll","msvcp110.dll","msvcp120.dll"})
             for(const auto& symbol:index["concrt140.dll"])if(detail::builtin_provider_export_family(module,symbol)=="concrt140.dll")index[module].emplace(symbol);
         for(const auto* module:{"xaudio2_9.dll","xaudio2_9redist.dll"}){index[module].emplace("XAudio2Create");index[module].emplace("#1");index[module].emplace("CreateFX");index[module].emplace("#4");
@@ -3853,7 +4038,8 @@ std::map<std::string,std::uint64_t> WindowsServices::builtin_export_targets(std:
     const auto& names=detail::builtin_export_catalog();
     std::map<std::string,std::uint64_t> result;
     const auto guest_entry=[&](GuestAddress target){
-        if(target.value==runtime_.cxx_exceptions.image.entry)return true;
+        if(target.value==runtime_.cxx_exceptions.image.entry ||
+           concrt_exception::constructor_address(runtime_.cxx_exceptions.image.base,target.value))return true;
         // 與 resolve_service 共用架構對應的執行緒函式目錄，包含直接返回與同步原語。
         if(guest_thread_routines_.value){
             const auto contains=[&](const auto& routines){
@@ -3884,7 +4070,7 @@ std::map<std::string,std::uint64_t> WindowsServices::builtin_export_targets(std:
         if(const auto image=runtime_.builtin_images.find(callback_return_.value+mf_image::image_offset);image!=runtime_.builtin_images.end())
             for(const auto& [name,entry]:image->second.export_names){(void)name;if(target.value==image->first+entry)return true;}
         for(const auto base:{adsi_enumerator_base(x86_),msvcp_float::image_address(x86_),msvcp_collate::image_address(x86_),msvcp_numeric_lifetime::money_image_address(x86_),msvcp_numeric_lifetime::image_address(x86_),msvcp_iostream::image_address(x86_),msvcp_filebuf::stream_image_address(x86_),msvcp_classic::image_address(x86_),propsys_scalar_base(x86_),propsys_bag_base(x86_),msvcp_numeric_dispatch::base_image_address(x86_),msvcp_numeric_dispatch::image_address(x86_),msvcp_lockit::image_address(x86_),callback_return_.value+comctl_array_offset,callback_return_.value+hid_arrays_offset,callback_return_.value+usb_descriptors_offset,
-                callback_return_.value+icu_character_offset,icu_trie::image_address(x86_),icu_string::image_address(x86_),
+                bluetooth_sdp_base(x86_),callback_return_.value+icu_character_offset,icu_trie::image_address(x86_),icu_string::image_address(x86_),
                 icu_text::image_address(x86_),icu_case::image_address(x86_),icu_normalization::image_address(x86_),
                 icu_converter_catalog::image_address(x86_),icu_enumeration::image_address(x86_),icu_locale::image_address(x86_),icu_currency::image_address(x86_),
                 icu_calendar::image_address(x86_),icu_date_pattern::image_address(x86_),icu_number::image_address(x86_),
@@ -5574,6 +5760,50 @@ std::optional<std::uint32_t> WindowsServices::invoke_boundary(GuestState& state,
     // worker 的窄服務不經這裡，也不能提早清掉尚未處理的協調請求。
     resident_service_requests_.erase(threads_.current);graphics_service_epilogue_=false;
     d3d11_stream_quiesced();d3d11_stream_rethrow();
+    // 協調者自己的客體狀態（視窗程序、計時器等宿主啟動的回呼內執行的客體碼）不經 worker 的窄服務，每個服務都走下面的完整流程。
+    // 程式把整個主迴圈放在訊息回呼裡時（Tales of Symphonia 每幀約 2.5 萬次 GetLastError／SetLastError／locale::id），這些只讀寫
+    // TEB 或客體記憶體、不碰排程狀態的服務先試同一份 worker 實作；拒絕（回 false）沒有副作用，照舊往下走。
+    // 協調者正持獨占映射鎖時不試（窄服務要取共用鎖）。X64ARM_BOUNDARY_NARROW=0 關閉。
+    {
+        static const bool narrow=[] {const auto* value=std::getenv("X64ARM_BOUNDARY_NARROW");return !value || std::string_view(value)!="0";}();
+        if(narrow && trace_services_.empty() && !service_counts_enabled_ && !detail::parallel_mapping_mutex().writer_waiting()){
+            const auto symbol=name(state.rip);
+            if(symbol=="GetLastError" || symbol=="SetLastError" || symbol=="??Bid@locale@std@@QAEIXZ" || symbol=="??Bid@locale@std@@QEAA_KXZ"){
+                ResidentServiceProgress progress=ResidentServiceProgress::Coordinator;
+                if(invoke_parallel_service_impl(state,memory,progress))return std::nullopt;
+            }
+            // CRT 的 locale 鎖（狀態在宿主的 file_locks；客體狀態格啟用時由客體常式自己處理）：無人持有或自己重入的取得、
+            // 以及沒有等待者的釋放只改擁有者與遞迴次數，與完整路徑寫入相同的狀態；要等待、釋放時有人在等或狀態不符照舊往下走。
+            // Tales of Symphonia 每幀各約 3850 次。
+            else if((symbol=="_lock_locales" || symbol=="_unlock_locales") && !guest_locale_lock_state_.value){
+                const auto found=runtime_.file_locks.find(UINT64_MAX);
+                bool done=false;
+                if(symbol=="_lock_locales"){
+                    if(found==runtime_.file_locks.end() || !found->second.owner || found->second.owner==threads_.current){
+                        auto& lock=runtime_.file_locks[UINT64_MAX];
+                        if(lock.recursion!=UINT32_MAX){lock.owner=threads_.current;++lock.recursion;done=true;}
+                    }
+                }else if(found!=runtime_.file_locks.end() && found->second.owner==threads_.current && found->second.recursion){
+                    auto& lock=found->second;
+                    const bool last=lock.recursion==1;
+                    const bool waited=last && std::any_of(threads_.items.begin(),threads_.items.end(),[](const auto& item){
+                        return item.second.status==ThreadStatus::Waiting && item.second.wait.kind==ThreadWaitKind::CrtLock &&
+                            !item.second.wait.handles.empty() && item.second.wait.handles[0]==UINT64_MAX;});
+                    if(!waited){if(!--lock.recursion)lock.owner=0;done=true;}
+                }
+                if(done)try{
+                    const auto sp=state.reg(Gpr::Rsp);
+                    const auto target=memory.load(GuestAddress{sp},x86_?32:64);
+                    state.rip=GuestAddress{target};state.reg(Gpr::Rsp)=x86_?static_cast<std::uint32_t>(sp+4):sp+8;
+                    return std::nullopt;
+                }catch(const MemoryFault&){
+                    // 返回位址讀不到：復原鎖狀態，交給完整路徑依原契約處理。
+                    auto& lock=runtime_.file_locks[UINT64_MAX];
+                    if(symbol=="_lock_locales"){if(!--lock.recursion)lock.owner=0;}else{lock.owner=threads_.current;++lock.recursion;}
+                }
+            }
+        }
+    }
 #ifdef X64ARM_HOST_SERVICES_MANAGED_FP
     if(registry_io_busy_ && environment){environment->restore();environment=nullptr;}
 #endif

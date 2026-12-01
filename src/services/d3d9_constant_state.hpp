@@ -23,7 +23,16 @@ public:
     }
     D3D9ConstantState(D3D9ConstantState&&)=default;
     D3D9ConstantState& operator=(D3D9ConstantState&&)=default;
-    void bind(GuestMemory& memory,std::uint64_t address){memory_=&memory;address_=address;}
+    void bind(GuestMemory& memory,std::uint64_t address){memory_=&memory;address_=address;mark_dirty();}
+    // 宿主端寫入（狀態區塊、診斷路徑、清除）後標記全部組別；客體常式只標記自己寫的那一組。
+    void mark_dirty(){if(memory_)for(unsigned i=0;i<6;++i)memory_->store(GuestAddress{address_-D9_CONSTANT_DATA+D9_CONSTANT_DIRTY+i},8,1);}
+    // 繪製取用：回傳該組自上次取用後是否寫過，並清除旗標（先清再讀資料，之後才完成的寫入會再設回）。未綁定客體資料時一律視為寫過。
+    bool take_dirty(unsigned stage,unsigned kind){
+        if(!memory_)return true;
+        const GuestAddress flag{address_-D9_CONSTANT_DATA+D9_CONSTANT_DIRTY+stage*3+kind};
+        if(!memory_->load(flag,8))return false;
+        memory_->store(flag,8,0);return true;
+    }
     void read_into(unsigned stage,unsigned kind,unsigned first,std::span<std::uint8_t> result)const{
         if(memory_){
             // 多執行緒裝置的客體常式在寫入前後各遞增序號（奇數＝寫入中，見 guest_d3d9_constants.c）：序號前後相同且為偶數才是一致的快照。
@@ -46,11 +55,11 @@ public:
         return result;
     }
     void write(unsigned stage,unsigned kind,unsigned first,std::span<const std::uint8_t> bytes){
-        if(memory_)memory_->write(GuestAddress{address_+d9_constant_offset(stage,kind)+first},bytes);
+        if(memory_){memory_->write(GuestAddress{address_+d9_constant_offset(stage,kind)+first},bytes);memory_->store(GuestAddress{address_-D9_CONSTANT_DATA+D9_CONSTANT_DIRTY+stage*3+kind},8,1);}
         else {auto& saved=saved_[stage][kind];if(saved.empty())saved.resize(d9_constant_limit(stage,kind)*d9_constant_stride(kind));std::copy(bytes.begin(),bytes.end(),saved.begin()+first);}
     }
     void clear(){
-        if(memory_)memory_->fill(GuestAddress{address_},0,D9_CONSTANT_BYTES);
+        if(memory_){memory_->fill(GuestAddress{address_},0,D9_CONSTANT_BYTES);mark_dirty();}
         else for(auto& stage:saved_)for(auto& values:stage)values.clear();
     }
 };

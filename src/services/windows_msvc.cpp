@@ -371,8 +371,9 @@ std::span<const WindowsServiceDescriptor> msvc_service_descriptors(){
             all.push_back({owner.library,crt_std_new::set_handler,1,0,0,0,true});
             if(owner.has_reset)all.push_back({owner.library,crt_std_new::reset_handler,1,0,0,0,true});
             for(const auto& name:crt_std_new::allocation_overloads){
-                all.push_back({owner.crt,name.x86,1,0,0,0,true});
-                if(!owner.win32_only)all.push_back({owner.crt,name.x64,1,0,0,0,true});
+                if(!owner.supports(name))continue;
+                all.push_back({owner.crt,name.x86,name.arguments,0,0,0,true});
+                if(owner.version>=80)all.push_back({owner.crt,name.x64,name.arguments,0,0,0,true});
             }
         }
         for (const auto& owner : crt_search::frame_owners) {
@@ -910,6 +911,30 @@ std::uint64_t rva(const GuestMemory& memory,const RuntimeImage& image,std::uint6
     const auto address=add_offset(image.base,static_cast<std::int64_t>(offset));memory.check(GuestAddress{address},size,Access::Read);return address;
 }
 std::uint32_t dword(const GuestMemory& memory,std::uint64_t at){return static_cast<std::uint32_t>(memory.load(GuestAddress{at},32));}
+constexpr unsigned winrt_throw_flag=0x10;
+// 記錄中的 exception object 是 handle 的位址；實例前一格才是 WINRTEXCEPTIONINFO*。
+std::uint64_t winrt_info_slot(const GuestMemory& memory,std::uint64_t object,bool x86){
+    const auto instance=memory.load(GuestAddress{object},x86?32:64);
+    return add_offset(instance,x86?-4:-8);
+}
+std::optional<GuestCallback> msvc_catch_cleanup(const GuestMemory& memory,bool x86,std::uint64_t record,
+                                                std::uint64_t object,std::uint64_t destructor){
+    if(destructor){
+        GuestCallback call{destructor,{object}};
+        if(x86){call.x86_register_arguments=1;call.exception_policy=GuestExceptionPolicy::NoexceptCpp;}
+        return call;
+    }
+    if(dword(memory,record)!=cpp_code || dword(memory,record+(x86?16:24))<3)return {};
+    const auto bits=static_cast<std::uint8_t>(x86?32:64);
+    const auto info=memory.load(GuestAddress{record+(x86?28:48)},bits);
+    if(!info || !(dword(memory,info)&winrt_throw_flag))return {};
+    const auto instance=memory.load(GuestAddress{object},bits);
+    if(!instance)return {};
+    const auto table=memory.load(GuestAddress{instance},bits);
+    GuestCallback release{memory.load(GuestAddress{table+(x86?8:16)},bits),{instance}};
+    release.exception_policy=GuestExceptionPolicy::NoexceptCpp;
+    return release;
+}
 using msvc_eh::CatchEntry;using msvc_eh::TryEntry;using msvc_eh::FunctionInfo;using msvc_eh::UnwindEntry;
 std::uint64_t eh_reference(const GuestMemory& memory,const RuntimeImage& image,std::uint32_t value,std::size_t size,bool x86){
     if(!size && !value)return 0;
@@ -1060,7 +1085,7 @@ std::optional<std::uint32_t> WindowsServices::rethrow_msvc_exception(GuestState&
 std::optional<std::uint32_t> WindowsServices::invoke_msvc(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     if(service.family=="x64arm.msvc" && service.symbol=="ThrowCppAllocationFailure"){
         const auto slot=WindowsCall(state,memory,service)(0);
-        for(const auto& owner:crt_std_new::providers)if(owner.slot==slot && (x86_ || !owner.win32_only)){
+        for(const auto& owner:crt_std_new::providers)if(owner.slot==slot && owner.version>=80){
             auto caller=service;
             caller.family=owner.library;
             throw_msvc_exception(state,memory,caller,MsvcExceptionKind::BadAlloc);
@@ -1640,7 +1665,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvc(GuestState& state,Gues
                 const auto address=[&](std::uint64_t at){const auto raw=memory.load(GuestAddress{at},32);return x86_?raw:(raw?image+raw:0);};
                 if(throw_info){
                     const auto attributes=memory.load(GuestAddress{throw_info},32);
-                    if(attributes&8U){const auto slot=memory.load(GuestAddress{object-unit},bits);result=slot?memory.load(GuestAddress{slot},bits):0;}
+                    if(attributes&winrt_throw_flag)result=memory.load(GuestAddress{winrt_info_slot(memory,object,x86_)},bits);
                     else if(const auto types=address(throw_info+12)){
                         const auto entries=memory.load(GuestAddress{types},32);constexpr std::string_view bad_alloc=".?AVbad_alloc@std@@";
                         for(std::uint64_t i=0;i<std::min<std::uint64_t>(entries,64);++i){
@@ -1730,11 +1755,30 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvc(GuestState& state,Gues
     }
     if(symbol=="_CxxThrowException"){
         if(!arg(0) && !arg(1))return rethrow_msvc_exception(state,memory,service);
-        auto caller=state;arg.return_to(caller,0);
-        const auto* image=module_image(arg(1),true);if(!image || !arg(0))throw HostCallFault("MSVC ThrowInfo 沒有所屬客體映像");
-        (void)rva(memory,*image,arg(1)-image->base,16);
-        const std::array<std::uint64_t,4> parameters{0x19930520U,arg(0),arg(1),image->base};
-        begin_exception(caller,memory,cpp_code,1,std::span(parameters).first(x86_?3U:4U));state=caller;return std::nullopt;
+        const auto object=arg(0),declared=arg(1);
+        const auto raise=[this,object,service](GuestState& cpu,GuestMemory& guest,std::uint64_t info){
+            const auto* image=module_image(info,true);
+            if(!image || !object)throw HostCallFault("MSVC ThrowInfo 沒有所屬客體映像");
+            (void)rva(guest,*image,info-image->base,16);
+            const std::array<std::uint64_t,4> parameters{0x19930520U,object,info,image->base};
+            WindowsCall(cpu,guest,service).return_to(cpu,0);
+            begin_exception(cpu,guest,cpp_code,1,std::span(parameters).first(x86_?3U:4U));
+        };
+        if(declared && (dword(memory,declared)&winrt_throw_flag)){
+            return nested_continuation(state,memory,"WinRT C++ throw",
+                [this,object,raise](GuestState& cpu,GuestMemory& guest)->service_callback::Task<std::optional<std::uint32_t>>{
+                    const unsigned unit=x86_?4:8;
+                    const auto bits=static_cast<std::uint8_t>(8*unit);
+                    const auto slot=winrt_info_slot(guest,object,x86_);
+                    const auto info=guest.load(GuestAddress{slot},bits);
+                    const auto dynamic_type=guest.load(GuestAddress{info+6*unit},bits);
+                    const auto prepare=guest.load(GuestAddress{info+8*unit},bits);
+                    (void)co_await service_callback::call(prepare,{slot});
+                    raise(cpu,guest,dynamic_type);
+                    co_return std::nullopt;
+                });
+        }
+        raise(state,memory,declared);return std::nullopt;
     }
     if(symbol!="__CxxFrameHandler" && symbol!="__CxxFrameHandler3" && symbol!="__CxxFrameHandler4")throw HostCallFault("未實作的 MSVC 執行階段服務");
     if(exceptions_.stack.empty())throw HostCallFault("MSVC personality 缺少例外派送狀態");
@@ -1793,9 +1837,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvc(GuestState& state,Gues
                 old.catching=false;memory.store(GuestAddress{frame-4},32,old.saved_stack);
                 if(target)dispatch.msvc.saved_stack=old.saved_stack;
                 const auto object=dword(memory,outer->record+24);
-                if(old.destructor && (!cpp || object!=record.parameters[1])){
-                    GuestCallback destroy{old.destructor,{object}};destroy.x86_register_arguments=1;destroy.exception_policy=GuestExceptionPolicy::NoexceptCpp;
-                    destroy.writebacks.push_back({frame+8,UINT32_MAX,static_cast<std::uint32_t>(item.next)});callbacks.push_back(std::move(destroy));
+                if(!cpp || object!=record.parameters[1]){
+                    if(auto destroy=msvc_catch_cleanup(memory,true,outer->record,object,old.destructor)){
+                        destroy->writebacks.push_back({frame+8,UINT32_MAX,static_cast<std::uint32_t>(item.next)});callbacks.push_back(std::move(*destroy));
+                    }
                 }
             }
             current=item.next;
@@ -1818,7 +1863,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvc(GuestState& state,Gues
             // FH4 沒有 frame 上的 UnwindHelp；進 catch 前已展開至 tryLow。
             current=abandoned.compressed?abandoned.target_state:abandoned.catch_state;abandoned.catching=false;
             const auto old_object=memory.load(GuestAddress{outer->record+40},64),new_object=cpp?memory.load(GuestAddress{dispatch.record+40},64):0;
-            if(abandoned.destructor && old_object!=new_object)callbacks.push_back({abandoned.destructor,{old_object}});
+            if(old_object!=new_object){
+                if(auto destroy=msvc_catch_cleanup(memory,false,outer->record,old_object,abandoned.destructor))callbacks.push_back(std::move(*destroy));
+            }
         }
         while(current>target){if(current<0 || static_cast<std::size_t>(current)>=info.unwind.size())throw HostCallFault("MSVC unwind current state 不合法");const auto& item=info.unwind[static_cast<std::size_t>(current)];
             if(item.action){
@@ -1868,7 +1915,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvc(GuestState& state,Gues
     if(cpp && (!thrown || throw_info<thrown->base))throw HostCallFault("MSVC 例外物件 metadata 沒有所屬映像");
     std::uint32_t throw_flags=0;std::uint64_t destructor=0,types=0;std::uint32_t type_count=0;
     if(cpp){(void)rva(memory,*thrown,throw_info-thrown->base,16);throw_flags=dword(memory,throw_info);const auto destroy=dword(memory,throw_info+4);destructor=destroy?eh_reference(memory,*thrown,destroy,1,x86_):0;
-        if(dword(memory,throw_info+8) || (throw_flags&~7U))throw HostCallFault("尚未提供 MSVC WinRT／forward-compatible throw metadata");
+        if(dword(memory,throw_info+8) || (throw_flags&~(7U|winrt_throw_flag)))throw HostCallFault("尚未提供此 MSVC 延伸 ThrowInfo 格式");
         types=eh_reference(memory,*thrown,dword(memory,throw_info+12),4,x86_);type_count=dword(memory,types);if(!type_count || type_count>4096)throw HostCallFault("MSVC catchable type table 數量不合法");
         (void)rva(memory,*thrown,types-thrown->base+4,static_cast<std::size_t>(type_count)*4);
     }
@@ -1974,9 +2021,8 @@ std::optional<std::uint32_t> WindowsServices::resume_msvc(GuestState& state,Gues
         const auto object=memory.load(GuestAddress{dispatch.record+(x86_?24:40)},x86_?32:64);
         const auto retained=std::find_if(exceptions_.stack.begin(),exceptions_.stack.end()-1,[&](const ExceptionDispatch& outer){return outer.msvc.catching && memory.load(GuestAddress{outer.record+(x86_?24:40)},x86_?32:64)==object;});
         if(retained!=exceptions_.stack.end()-1){if(dispatch.msvc_owned_object){retained->msvc_owned_object=dispatch.msvc_owned_object;dispatch.msvc_owned_object=0;}}
-        else if(plan.destructor){GuestCallback destroy{plan.destructor,{object}};
-            if(x86_){destroy.x86_register_arguments=1;destroy.exception_policy=GuestExceptionPolicy::NoexceptCpp;}
-            start_callbacks(state,memory,{std::move(destroy)},Continuation::MsvcDestroy);return std::nullopt;}
+        else if(auto destroy=msvc_catch_cleanup(memory,x86_,dispatch.record,object,plan.destructor)){
+            start_callbacks(state,memory,{std::move(*destroy)},Continuation::MsvcDestroy);return std::nullopt;}
     }
     if(plan.unwind_help){memory.store(GuestAddress{plan.unwind_help},32,0xfffffffeU);memory.store(GuestAddress{plan.unwind_help+4},32,UINT32_MAX);}
     if(dispatch.msvc_owned_object){(void)free_heap(memory,dispatch.msvc_owned_object,state);dispatch.msvc_owned_object=0;}

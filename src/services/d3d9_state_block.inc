@@ -16,7 +16,9 @@
         auto captured=std::make_shared<Object>();state_copy(*captured,source,block->state_mask,false);for(auto pointer:saved_bindings(*captured))if(pointer)hold(bridge.objects.at(pointer));
         if(block->saved)for(auto pointer:saved_bindings(*block->saved))if(pointer)release(pointer);block->saved=std::move(captured);
     };
-    const auto apply_state=[&](Object& target,const Object& source,const auto& mask){state_copy(target,source,mask,true);};
+    const auto apply_state=[&](Object& target,const Object& source,const auto& mask){state_copy(target,source,mask,true);
+        // 狀態區塊直接改寫 render／sampler：客體端鏡像全部失效，之後由完整路徑逐項重建。
+        if(target.kind==Kind::Device){memory.fill(GuestAddress{target.root+D9_MIRROR_RENDER_VALID},0,256);memory.fill(GuestAddress{target.root+D9_MIRROR_SAMPLER_VALID},0,640);}};
     const auto state_mask=[](const Object& device,unsigned type){
         std::set<std::pair<unsigned,unsigned>> mask;
         // 依 Microsoft 的 vertex/pixel stateblock 分類；只列本引擎實際持有的狀態。

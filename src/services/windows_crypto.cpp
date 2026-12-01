@@ -27,6 +27,7 @@ constexpr std::uint32_t invalid_parameter=0xc000000dU, invalid_handle=0xc0000008
 // Windows 10 的預定義 RNG algorithm handle；不需開啟 provider，亦不擁有物件。
 constexpr std::uint64_t rng_algorithm_handle=0x81U;
 constexpr unsigned object_length=256;
+#include "cng_hash_operations.inc"
 }
 #include "windows_system_function.inc"
 #include "windows_clr_hash.inc"
@@ -60,10 +61,12 @@ std::span<const WindowsServiceDescriptor> crypto_service_descriptors() {
         {"advapi32.dll","CryptVerifySignatureA",6},{"advapi32.dll","CryptVerifySignatureW",6},
         {"bcrypt.dll","BCryptEnumProviders",4},{"cng.sys","BCryptEnumProviders",4},
         {"bcrypt.dll","BCryptEnumRegisteredProviders",2},{"bcrypt.dll","BCryptEnumContextFunctionProviders",6},
+        {"bcrypt.dll","BCryptQueryProviderRegistration",5},{"bcrypt.dll","BCryptResolveProviders",8},
         {"bcrypt.dll","BCryptEnumContexts",3},{"cng.sys","BCryptOpenAlgorithmProvider",4},
         {"bcrypt.dll","BCryptGenRandom",4},
         {"bcrypt.dll","BCryptOpenAlgorithmProvider",4},{"bcrypt.dll","BCryptCloseAlgorithmProvider",2},
         {"bcrypt.dll","BCryptGetProperty",6},{"bcrypt.dll","BCryptCreateHash",7},
+        {"bcrypt.dll","BCryptCreateMultiHash",8},{"bcrypt.dll","BCryptProcessMultiOperations",5},
         {"bcrypt.dll","BCryptHashData",4},{"bcrypt.dll","BCryptFinishHash",4},
         {"bcrypt.dll","BCryptDestroyHash",1},{"bcrypt.dll","BCryptDuplicateHash",5},
         {"bcrypt.dll","BCryptDeriveKeyPBKDF2",9,32},
@@ -76,6 +79,9 @@ std::span<const WindowsServiceDescriptor> crypto_service_descriptors() {
         {"bcrypt.dll","BCryptDecrypt",10},{"bcrypt.dll","BCryptVerifySignature",7},{"bcrypt.dll","BCryptSignHash",8},
         {"bcrypt.dll","BCryptHash",7},{"bcrypt.dll","BCryptDuplicateKey",5},{"bcrypt.dll","BCryptEnumAlgorithms",4},{"bcrypt.dll","BCryptFreeBuffer",1},
         // CNG 設定（windows_cng_configuration.cpp）；ncrypt 的同名匯出經服務解析轉到 bcrypt。
+#define CNG_OPTION(name,args,action,function) {"bcrypt.dll",#name,args},
+#include "cng_context_options.inc"
+#undef CNG_OPTION
         {"bcrypt.dll","BCryptEnumContextFunctions",5},{"bcrypt.dll","BCryptAddContextFunction",5},{"bcrypt.dll","BCryptRemoveContextFunction",4},
         {"bcrypt.dll","BCryptAddContextFunctionProvider",6},{"bcrypt.dll","BCryptRemoveContextFunctionProvider",5},{"bcrypt.dll","BCryptRegisterProvider",3},{"bcrypt.dll","BCryptUnregisterProvider",1},
         {"bcrypt.dll","BCryptGetFipsAlgorithmMode",1},{"bcrypt.dll","BCryptDeriveKeyCapi",5},{"bcrypt.dll","BCryptKeyDerivation",6},
@@ -214,8 +220,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_crypto(GuestState& state,Gu
         arg.return_to(state,result);return std::nullopt;
     }
     if(service.family=="imagehlp.dll")status=image_certificate_call(memory,arg,symbol);
-    else if(symbol.find("ContextFunction")!=std::string_view::npos || symbol=="BCryptRegisterProvider" || symbol=="BCryptUnregisterProvider" ||
-            symbol=="BCryptEnumProviders" || symbol=="BCryptEnumRegisteredProviders" || symbol=="BCryptEnumContexts")
+    else if((symbol.starts_with("BCrypt") && symbol.find("Context")!=symbol.npos) ||
+            symbol=="BCryptRegisterProvider" || symbol=="BCryptUnregisterProvider" ||
+            symbol=="BCryptEnumProviders" || symbol=="BCryptEnumRegisteredProviders" ||
+            symbol=="BCryptQueryProviderRegistration" || symbol=="BCryptResolveProviders")
         status=cng_configuration_call(state,memory,arg,service);
     else if(symbol.starts_with("CryptBinaryToString") || symbol.starts_with("CryptStringToBinary")){
         const bool encoding=symbol.starts_with("CryptBinaryToString"),unicode=symbol.ends_with("W");
@@ -308,7 +316,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_crypto(GuestState& state,Gu
     } else if (symbol=="BCryptOpenAlgorithmProvider") {
         const auto name=arg(1)?wide(1):std::string{};const auto flags_value=u32(3);
         const bool kernel=service.family=="cng.sys";
-        if (!arg(0) || !arg(1) || flags_value&~(kernel?0x29U:0x28U)) status=invalid_parameter;
+        if (!arg(0) || !arg(1) || flags_value&~(kernel?0x69U:0x68U)) status=invalid_parameter;
         // 目前客體驅動分派在 PASSIVE_LEVEL 執行，宿主提供者沒有非分頁集區。
         else if (kernel && (flags_value&1U)) status=not_supported;
         else if (flags_value && !hash_info(name)) status=invalid_parameter;
@@ -318,25 +326,29 @@ std::optional<std::uint32_t> WindowsServices::invoke_crypto(GuestState& state,Gu
         else {
             memory.check(GuestAddress{arg(0)},x86_?4:8,Access::Write);
             const auto handle=runtime_.next_crypto_handle++;
-            runtime_.crypto_algorithms.emplace(handle,CryptoAlgorithm{name,bool(flags_value&8),bool(flags_value&32)});
+            runtime_.crypto_algorithms.emplace(handle,CryptoAlgorithm{name,bool(flags_value&8),bool(flags_value&32),bool(flags_value&0x40)});
             memory.store(GuestAddress{arg(0)},x86_?32:64,handle);
         }
     } else if (symbol=="BCryptCloseAlgorithmProvider") {
         if (u32(1)) status=invalid_parameter;
         else if (!runtime_.crypto_algorithms.erase(arg(0))) status=invalid_handle;
     } else if (symbol=="BCryptGetProperty") {
-        const auto algorithm=runtime_.crypto_algorithms.find(arg(0));const auto hash=runtime_.crypto_hashes.find(arg(0));
-        if (runtime_.crypto_keys.contains(arg(0)) || (algorithm!=runtime_.crypto_algorithms.end() && !hash_info(algorithm->second.name) && algorithm->second.name!="RNG")) {
+        const auto* algorithm=find_crypto_provider(runtime_,arg(0));const auto hash=runtime_.crypto_hashes.find(arg(0));
+        if (runtime_.crypto_keys.contains(arg(0)) || (algorithm && !hash_info(algorithm->name) && algorithm->name!="RNG")) {
             status=crypto_key_call(memory,arg,symbol);arg.return_to(state,status);return std::nullopt;
         }
-        if (algorithm==runtime_.crypto_algorithms.end() && hash==runtime_.crypto_hashes.end()) status=invalid_handle;
+        if (!algorithm && hash==runtime_.crypto_hashes.end()) status=invalid_handle;
         else if (u32(5) || !arg(4)) status=invalid_parameter;
         else {
-            const auto& name=algorithm!=runtime_.crypto_algorithms.end()?algorithm->second.name:hash->second.algorithm.name;
+            const auto& name=algorithm?algorithm->name:hash->second.algorithm.name;
             const auto* info=hash_info(name);const auto property=wide(1);std::vector<std::uint8_t> bytes;
             if (property=="AlgorithmName") bytes=utf16_bytes(utf8_to_utf16(name));
+            else if(property=="MultiObjectLength" && algorithm && algorithm->multi && info){
+                for(const auto value:{multi_header_length,object_length})
+                    for(unsigned i=0;i<4;++i)bytes.push_back(static_cast<std::uint8_t>(value>>(i*8)));
+            }
             else {
-                const auto value=property=="ObjectLength"?object_length:property=="HashDigestLength" && info?info->digest:property=="HashBlockLength" && info?info->block:0;
+                const auto value=property=="ObjectLength"?hash_buffer_length(algorithm?0:hash->second.lanes.size()):property=="HashDigestLength" && info?info->digest:property=="HashBlockLength" && info?info->block:0;
                 if (!value) status=not_supported;
                 else for (unsigned i=0;i<4;++i) bytes.push_back(static_cast<std::uint8_t>(value>>(i*8)));
             }
@@ -347,48 +359,32 @@ std::optional<std::uint32_t> WindowsServices::invoke_crypto(GuestState& state,Gu
                 if (arg(2)) {if (u32(3)<bytes.size()) status=0xc0000023U;else memory.write(GuestAddress{arg(2)},bytes);}
             }
         }
-    } else if (symbol=="BCryptCreateHash" || symbol=="BCryptDuplicateHash") {
-        const bool duplicate=symbol=="BCryptDuplicateHash";
-        const auto algorithm=runtime_.crypto_algorithms.find(arg(0));const auto source=runtime_.crypto_hashes.find(arg(0));
-        if (duplicate?source==runtime_.crypto_hashes.end():algorithm==runtime_.crypto_algorithms.end()) status=invalid_handle;
-        else if (!arg(1) || u32(duplicate?4:6)&~(duplicate?0U:32U) || (arg(2)?u32(3)<object_length:u32(3)!=0)) status=invalid_parameter;
-        else if (!duplicate && !hash_info(algorithm->second.name)) status=not_supported;
-        else if (runtime_.crypto_hashes.size()>=4096) status=0xc0000017U;
-        else {
-            memory.check(GuestAddress{arg(1)},x86_?4:8,Access::Write);
-            if (arg(2)) memory.check(GuestAddress{arg(2)},object_length,Access::Write);
-            CryptoHashObject object;
-            if (duplicate) object=source->second;
-            else {
-                object.algorithm=algorithm->second;object.algorithm.reusable|=bool(u32(6)&32);
-                if (object.algorithm.hmac) object.key=buffer(arg(4),u32(5));
-                object.hash=CryptoHash(object.algorithm.name,object.algorithm.hmac,object.key);
-            }
-            object.buffer=arg(2);const auto handle=runtime_.next_crypto_handle++;
-            runtime_.crypto_hashes.emplace(handle,std::move(object));
-            if (arg(2)) {memory.write(GuestAddress{arg(2)},std::array<std::uint8_t,object_length>{});memory.store(GuestAddress{arg(2)},64,handle);}
-            memory.store(GuestAddress{arg(1)},x86_?32:64,handle);
-        }
+    } else if (symbol=="BCryptCreateHash" || symbol=="BCryptDuplicateHash" || symbol=="BCryptCreateMultiHash" || symbol=="BCryptProcessMultiOperations") {
+        try {
+            status=symbol=="BCryptProcessMultiOperations"?process_hash_operations(runtime_,memory,arg,x86_,output_limit):
+                create_hash_object(runtime_,memory,arg,x86_,symbol,output_limit);
+        }catch(const MemoryFault&){status=0xc0000005U;}
+         catch(const std::bad_alloc&){status=0xc0000017U;}
     } else if (symbol=="BCryptDeriveKeyPBKDF2") {
         // RFC 8018 PBKDF2：PRF 為以 BCRYPT_ALG_HANDLE_HMAC_FLAG 開啟的 HMAC 演算法；每個區塊 T_i = U_1 ^ … ^ U_c，
         // U_1 = PRF(密碼, 鹽 ‖ INT(i))、U_j = PRF(密碼, U_{j-1})。以密碼金鑰化一次，之後每次複製雜湊狀態。
-        const auto algorithm=runtime_.crypto_algorithms.find(arg(0));const auto iterations=arg(5);const auto length=u32(7);
-        if (algorithm==runtime_.crypto_algorithms.end()) status=invalid_handle;
-        else if (!algorithm->second.hmac || !hash_info(algorithm->second.name) || !iterations || u32(8) || (length && !arg(6)) || (u32(2) && !arg(1)) || (u32(4) && !arg(3))) status=invalid_parameter;
+        const auto* algorithm=find_crypto_provider(runtime_,arg(0));const auto iterations=arg(5);const auto length=u32(7);
+        if (!algorithm) status=invalid_handle;
+        else if (!algorithm->hmac || !hash_info(algorithm->name) || !iterations || u32(8) || (length && !arg(6)) || (u32(2) && !arg(1)) || (u32(4) && !arg(3))) status=invalid_parameter;
         else {
             memory.check(GuestAddress{arg(6)},length,Access::Write);
             const auto password=buffer(arg(1),u32(2)),salt=buffer(arg(3),u32(4));
-            memory.write(GuestAddress{arg(6)},crypto_kdf::pbkdf2(algorithm->second.name,password,salt,iterations,length));
+            memory.write(GuestAddress{arg(6)},crypto_kdf::pbkdf2(algorithm->name,password,salt,iterations,length));
         }
     } else if (symbol=="BCryptHash") {
         // (hAlgorithm, pbSecret, cbSecret, pbInput, cbInput, pbOutput, cbOutput)：一次完成雜湊或 HMAC（HMAC 演算法以 pbSecret 為金鑰）。
-        const auto algorithm=runtime_.crypto_algorithms.find(arg(0));
-        if (algorithm==runtime_.crypto_algorithms.end()) status=invalid_handle;
-        else if (!hash_info(algorithm->second.name)) status=not_supported;
-        else if (!arg(5) || u32(6)!=hash_info(algorithm->second.name)->digest || (!algorithm->second.hmac && u32(2)) || (u32(2) && !arg(1)) || (u32(4) && !arg(3))) status=invalid_parameter;
+        const auto* algorithm=find_crypto_provider(runtime_,arg(0));
+        if (!algorithm) status=invalid_handle;
+        else if (!hash_info(algorithm->name)) status=not_supported;
+        else if (!arg(5) || u32(6)!=hash_info(algorithm->name)->digest || (!algorithm->hmac && u32(2)) || (u32(2) && !arg(1)) || (u32(4) && !arg(3))) status=invalid_parameter;
         else {
             memory.check(GuestAddress{arg(5)},u32(6),Access::Write);
-            CryptoHash hash(algorithm->second.name,algorithm->second.hmac,buffer(arg(1),u32(2)));hash.update(buffer(arg(3),u32(4)));memory.write(GuestAddress{arg(5)},hash.digest());
+            CryptoHash hash(algorithm->name,algorithm->hmac,buffer(arg(1),u32(2)));hash.update(buffer(arg(3),u32(4)));memory.write(GuestAddress{arg(5)},hash.digest());
         }
     } else if (symbol=="BCryptEnumAlgorithms") {
         // (dwAlgOperations, pAlgCount, ppAlgList, dwFlags)：BCRYPT_ALGORITHM_IDENTIFIER 陣列與名稱放在同一塊程序堆積，以 BCryptFreeBuffer 釋放。
@@ -434,7 +430,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_crypto(GuestState& state,Gu
     } else if (symbol=="BCryptDeriveKeyCapi") {
         // (hHash, hTargetAlg, pbDerivedKey, cbDerivedKey, dwFlags)：與 CryptDeriveKey 相同，完成雜湊後取雜湊值，需要更長時以 0x36／0x5C 延伸；雜湊隨之結束。
         const auto found=runtime_.crypto_hashes.find(arg(0));
-        if (found==runtime_.crypto_hashes.end()) status=invalid_handle;
+        if (found==runtime_.crypto_hashes.end() || !found->second.lanes.empty()) status=invalid_handle;
         else if (arg(1) && !runtime_.crypto_algorithms.contains(arg(1))) status=invalid_handle;
         else if (u32(4) || !arg(2) || !u32(3) || found->second.finished || !hash_info(found->second.algorithm.name) || u32(3)>hash_info(found->second.algorithm.name)->digest*2U) status=invalid_parameter;
         else {
@@ -448,7 +444,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_crypto(GuestState& state,Gu
         status=crypto_key_call(memory,arg,symbol);
     } else {
         const auto found=runtime_.crypto_hashes.find(arg(0));
-        if (found==runtime_.crypto_hashes.end()) status=invalid_handle;
+        if (found==runtime_.crypto_hashes.end() || !found->second.lanes.empty()) status=invalid_handle;
         else if (found->second.finished) status=invalid_parameter;
         else if (u32(3)) status=invalid_parameter;
         else if (symbol=="BCryptHashData") found->second.hash.update(buffer(arg(1),u32(2)));

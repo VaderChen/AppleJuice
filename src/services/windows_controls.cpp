@@ -1,3 +1,4 @@
+#include "gui_listbox_scroll.hpp"
 #include "ansi_codepage.hpp"
 #include "service_callback_task.hpp"
 #include "x64arm/windows_services.hpp"
@@ -1394,7 +1395,7 @@ std::optional<std::uint64_t> WindowsServices::gui_control_message(GuestMemory& m
         const bool strings=!(w.style&0x30U) || (w.style&(combo?0x200U:0x40U));
         const auto is=[&](unsigned list,unsigned cb){return m==(combo?cb:list);};
         const auto index=static_cast<std::size_t>(wp);const auto count=w.items.size();
-        if(is(0x184,0x14b)){w.items.clear();w.selection=-1;if(combo)w.title.clear();return update(0);}
+        if(is(0x184,0x14b)){w.items.clear();w.selection=-1;w.list_top_index=0;if(combo)w.title.clear();return update(0);}
         // LB_ADDSTRING／LB_INSERTSTRING 與 LB_DIR 共用：排序樣式的附加依字串排序插入，並維持目前選取。
         const auto insert=[&](GuiItem item,bool append,std::size_t position){
             std::size_t at=append?w.items.size():std::min(position,w.items.size());
@@ -1482,9 +1483,14 @@ std::optional<std::uint64_t> WindowsServices::gui_control_message(GuestMemory& m
         }
         if(!combo && m==0x19f)return static_cast<std::uint64_t>(static_cast<std::int64_t>(w.selection)); // LB_GETCARETINDEX
         if(!combo && m==0x19e){if(index>=count)return UINT64_MAX;w.selection=static_cast<std::int32_t>(wp);return update(0);}
-        if(is(0x192,0x153) || is(0x19e,0x160) || is(0x197,0x154))return 1;
+        if(!combo && m==0x18e)return listbox_top(native_gui_.get(),msg.window,w);
+        if(!combo && m==0x197){
+            if(index>=count)return UINT64_MAX;
+            listbox_set_top(native_gui_.get(),msg.window,w,static_cast<std::uint32_t>(index));
+            return 0;
+        }
+        if(is(0x192,0x153) || is(0x19e,0x160) || (combo && m==0x154))return 1;
         if(is(0x198,0x153))return 16;
-        if(!combo && m==0x18e)return update(1);
     }
     if(gui_control_class(w)==u"systreeview32"){
         const auto signed32=[](std::uint64_t value){return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(value));};

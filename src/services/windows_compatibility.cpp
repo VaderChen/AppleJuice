@@ -1,4 +1,6 @@
 #include "crt_random.hpp"
+#include "sqlite_format.hpp"
+#include "sqlite_heap_call.h"
 #include "monotonic_clock.hpp"
 #include "crt_bounded_length.hpp"
 #include "ansi_codepage.hpp"
@@ -7,6 +9,7 @@
 #include "x64arm/network_files.hpp"
 #include "mapi_scalar_compare.h"
 #include "mapi_hex.h"
+#include "mapi_filetime.h"
 #include "ole_build_version.h"
 #include "windows_path_character.h"
 #include "windows_system_info_layout.hpp"
@@ -43,6 +46,11 @@ namespace x64arm {
 std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
 #define CM_SERVICE(symbol,count,narrow) {"setupapi.dll",symbol,count,0,0,narrow},{"cfgmgr32.dll",symbol,count,0,0,narrow}
     static constexpr WindowsServiceDescriptor table[]{
+        {"applejuice-sqlite.dll","FormatSqlField",4,0,0,0xc},
+        {"applejuice-sqlite.dll","QuerySqlLibrary",5,0,0,0x13},
+        {"applejuice-sqlite.dll","RandomSqlBytes",2,0,0,1},
+        {"applejuice-sqlite.dll","DatabaseCall",3},
+        {"applejuice-sqlite.dll","HeapCall",1},
         {"wldap32.dll","ldap_init",2,0,0,0,true},
         {"wldap32.dll","ldap_initA",2,0,0,0,true},
         {"wldap32.dll","ldap_initW",2,0,0,0,true},
@@ -117,9 +125,13 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"bthprops.cpl","BluetoothSdpGetElementData",3},
         {"bthprops.cpl","BluetoothSdpGetContainerElementData",4},
         {"bthprops.cpl","BluetoothSdpGetAttributeValue",4},
+        {"bthprops.cpl","BluetoothSdpEnumAttributes",4,0,0,2},
+        {"bthprops.cpl","BluetoothSdpGetString",6,0,0,10},
         {"bluetoothapis.dll","BluetoothSdpGetElementData",3},
         {"bluetoothapis.dll","BluetoothSdpGetContainerElementData",4},
         {"bluetoothapis.dll","BluetoothSdpGetAttributeValue",4},
+        {"bluetoothapis.dll","BluetoothSdpEnumAttributes",4,0,0,2},
+        {"bluetoothapis.dll","BluetoothSdpGetString",6,0,0,10},
 #include "bluetooth_descriptors.inc"
 
         {"setupapi.dll","SetupDiGetClassDevsA",4,0,0,8},
@@ -269,6 +281,7 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"internal-mapi-property","FBadColumnSet",1},{"internal-mapi-property","FBadSortOrderSet",1},
         {"internal-mapi-index","ScCreateConversationIndex",4,0,0,1},{"internal-mapi-index","ScGenerateMuid",1},
         {"internal-mapi-filetime","FtAddFt",2,3},{"internal-mapi-filetime","FtSubFt",2,3},
+        {"internal-mapi-filetime","FtAdcFt",3,3},
         {"internal-mapi-filetime","FtMulDw",2,2,0,1},{"internal-mapi-filetime","FtMulDwDw",2,0,0,3},
         {"internal-mapi-filetime","FtNegFt",1,1},
         {"internal-mapi-property","FEqualNames",2},{"internal-mapi-property","FBadRglpNameID",2,0,0,2},
@@ -453,10 +466,33 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
     // 沒有 Windows 錯誤回報（Dr. Watson）服務：回報 frrvErrNoDW，呼叫端照常走自己的崩潰處理。
     if(service.symbol=="ReportFault"){WindowsCall(state,memory,service).return_to(state,4);return std::nullopt;}
     const auto module_api=service.symbol;
+    if(service.family=="applejuice-sqlite.dll"){
+        if(module_api=="DatabaseCall")return invoke_sqlite_database(state,memory,service);
+        const WindowsCall call(state,memory,service);
+        int result=0;
+        if(module_api=="HeapCall"){
+            static_assert(sizeof(SqlHeapRequest)==24);
+            const GuestAddress at{call(0)};
+            std::array<std::uint8_t,sizeof(SqlHeapRequest)> bytes;
+            memory.check(at,bytes.size(),Access::Write);
+            memory.read(at,bytes);
+            auto request=std::bit_cast<SqlHeapRequest>(bytes);
+            result=applejuice_sqlite_heap(&request);
+            if(!result)memory.write(at,std::bit_cast<decltype(bytes)>(request));
+        }else if(module_api=="RandomSqlBytes")sqlite_random_bytes(memory,static_cast<int>(call(0)),call(1));
+        else if(module_api=="QuerySqlLibrary")result=sqlite_library_info(memory,static_cast<unsigned>(call(0)),
+            static_cast<int>(call(1)),call(2),call(3),static_cast<unsigned>(call(4)));
+        else result=sqlite_format_field(memory,call(0),call(1),static_cast<unsigned>(call(2)),call(3)!=0);
+        call.return_to(state,static_cast<std::uint32_t>(result));
+        return std::nullopt;
+    }
     if(service.family=="x3daudio1_0.dll" || service.family=="x3daudio1_7.dll"){
         const WindowsCall call(state,memory,service);
         call.return_to(state,x3daudio::invoke(memory,call,state,module_api=="X3DAudioInitialize",x86_));
         return std::nullopt;
+    }
+    if(module_api=="BluetoothSdpEnumAttributes" || module_api=="BluetoothSdpGetString"){
+        state.rip=resolve("internal-bluetooth-sdp",module_api);return std::nullopt;
     }
     if(module_api.starts_with("BluetoothSdp")){const WindowsCall call(state,memory,service);call.return_to(state,bluetooth_sdp::invoke(memory,call,module_api,x86_));return std::nullopt;}
     if(module_api.starts_with("Bluetooth"))return invoke_bluetooth(state,memory,service);
@@ -1687,6 +1723,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
         const auto left=arg(0);
         if(symbol=="FtNegFt")result=0-left;
         else if(symbol=="FtAddFt")result=left+arg(1);
+        else if(symbol=="FtAdcFt"){
+            const GuestAddress address{arg(2)};
+            std::uint16_t carry=address.value?static_cast<std::uint16_t>(memory.load(address,16)):0;
+            result=mapi_add_filetime(left,arg(1),&carry);
+            if(address.value)memory.store(address,16,carry);
+        }
         else if(symbol=="FtSubFt")result=left-arg(1);
         else result=left*arg(1);
         arg.return_to(state,result,true);

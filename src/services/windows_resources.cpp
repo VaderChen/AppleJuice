@@ -68,14 +68,6 @@ std::span<const WindowsServiceDescriptor> resource_service_descriptors(){
     };return table;
 }
 namespace {
-// 已轉小寫的 "\\.\displayN" → N（1 起算）；格式不符回 0。
-std::uint64_t display_device_index(std::u16string_view name){
-    constexpr std::u16string_view prefix=u"\\\\.\\display";
-    if(!name.starts_with(prefix) || name.size()==prefix.size() || name.size()>prefix.size()+3)return 0;
-    std::uint64_t value=0;
-    for(const auto c:name.substr(prefix.size())){if(c<u'0' || c>u'9')return 0;value=value*10+(c-u'0');}
-    return value;
-}
 // 與現有 GDI 單一虛擬桌面一致，並非宿主螢幕 EDID／硬體時序。
 constexpr std::uint64_t display_adapter_luid=UINT64_C(0x58464d0000000001);
 constexpr unsigned display_width=1440,display_height=900,display_refresh=60;
@@ -856,7 +848,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_resource(GuestState& state,
         for(auto& c:device)if(c>=u'A' && c<=u'Z')c=static_cast<char16_t>(c+32);
         const unsigned stride=wide?2:1,size=wide?840:424;
         // lpDevice 為 NULL 時依 iDevNum 列舉各顯示器的轉接輸出 \\.\DISPLAYn；指定裝置時回報其唯一的監視器。
-        const auto& monitors=gui_monitors();const auto adapter=device.empty()?0:display_device_index(device);
+        const auto& monitors=gui_monitors();const auto adapter=device.empty()?0:display_identity::device_index(device);
         const auto capacity=arg(2)?memory.load(GuestAddress{arg(2)},32):0;
         if(!capacity || (d(3)&~1U)){if(!native_devices)fail(87);}
         else if(device.empty()?d(1)>=monitors.size():(!adapter || adapter>monitors.size() || d(1)))result=0;
@@ -907,7 +899,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_resource(GuestState& state,
         const auto native=native_gui_?native_gui_->current_display_mode():std::optional<GuiDisplayMode>{};
         auto device=native_devices || native_modes?native_device:arg(0)?(wide?read_utf16(memory,GuestAddress{arg(0)}):ansi_to_utf16(read_ansi(memory,arg(0)))):std::u16string{};
         for(auto& c:device)if(c>=u'A' && c<=u'Z')c=static_cast<char16_t>(c+32);
-        const auto& monitors=gui_monitors();const auto index=device.empty()?1:display_device_index(device);
+        const auto& monitors=gui_monitors();const auto index=device.empty()?1:display_identity::device_index(device);
         const unsigned name_bytes=wide?64:32,total=wide?220:156,pixels=wide?168:104;
         if(!arg(2) || (symbol.starts_with("EnumDisplaySettingsEx") && (d(3)&~3U)))fail(87);
         else if(!index || index>monitors.size())fail(1168);

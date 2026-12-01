@@ -4,6 +4,7 @@
 #include "crt_library.hpp"
 #include "x64arm/windows_guid.hpp"
 #include "msvcp_numeric_limits.hpp"
+#include "concrt_runtime_helpers.hpp"
 namespace x64arm::detail {
 // 不可變資料與可呼叫服務分別發布；資料保持真正的 PE RVA 及唯讀頁面。
 inline std::span<const msvcp_numeric::Constant> builtin_constant_exports(std::string_view family){
@@ -29,13 +30,31 @@ inline std::span<const msvcp_numeric::Constant> builtin_constant_exports(std::st
     if(crt_library(family))return crt;
     return {};
 }
-// 每個唯讀結構使用 16 位元組的欄位，與純量常數共用 .rdata 頁。
-struct ReadonlyBlock {std::string_view name;std::array<std::uint8_t,16> bytes;};
+// GUID 與匯出的查找表都放在所屬模組的 .rdata。每個區塊保留 16 位元組倍數的空間。
+struct ReadonlyBlock {
+    std::string_view name;
+    std::array<std::uint8_t,16> bytes;
+    std::span<const std::uint8_t> table{};
+    std::span<const std::uint8_t> contents() const {return table.empty()?std::span<const std::uint8_t>{bytes}:table;}
+    std::size_t storage_size() const {return (contents().size()+15)&~std::size_t{15};}
+};
+inline std::size_t readonly_block_size(std::span<const ReadonlyBlock> blocks){
+    std::size_t total=0;
+    for(const auto& block:blocks)total+=block.storage_size();
+    return total;
+}
 constexpr std::array<std::uint8_t,16> guid_bytes(std::uint32_t a,std::uint16_t b,std::uint16_t c,std::array<std::uint8_t,8> d){
     return {static_cast<std::uint8_t>(a),static_cast<std::uint8_t>(a>>8),static_cast<std::uint8_t>(a>>16),static_cast<std::uint8_t>(a>>24),
         static_cast<std::uint8_t>(b),static_cast<std::uint8_t>(b>>8),static_cast<std::uint8_t>(c),static_cast<std::uint8_t>(c>>8),d[0],d[1],d[2],d[3],d[4],d[5],d[6],d[7]};
 }
 inline std::span<const ReadonlyBlock> builtin_readonly_blocks(std::string_view family){
+    static constexpr auto reverse=[]{
+        std::array<std::uint8_t,256> table{};
+        for(unsigned i=1;i<table.size();++i)table[i]=static_cast<std::uint8_t>((table[i>>1]>>1)|((i&1U)<<7));
+        return table;
+    }();
+    static constexpr ReadonlyBlock concurrency[]{{concrt_helpers::reverse_table,{},reverse}};
+    if(family!="msvcp120_app.dll" && concrt_helpers::supplies_table(family))return concurrency;
     static constexpr ReadonlyBlock kernel[]{{"KeTickCount",{}}};
     if(family=="ntoskrnl.exe")return kernel;
     static constexpr ReadonlyBlock oleacc[]{

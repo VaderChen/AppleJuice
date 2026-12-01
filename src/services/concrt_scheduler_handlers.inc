@@ -1,5 +1,27 @@
 // ConcRT 排程入口：ScheduleTask 把 TaskProc 與參數交給既有的 QueueUserWorkItem 執行緒池，內部轉接服務在工作執行緒上呼叫 TaskProc(data)；
 // 第一次排程或查詢內部 _CurrentScheduler 時，呼叫端隱含附加預設排程器（每執行緒記錄）。公開的 GetNumberOfVirtualProcessors／Id 在沒有附加時回 -1。
+if(const auto* timer=concrt_timer::find(name)){
+    const auto* provider=concrt_timer::provider(service.family);
+    if(!provider || !concrt_timer::supports(*timer,*provider))throw HostCallFault("ConcRT 計時器版本不符");
+    const auto base=callback_return_.value+concrt_queue::image_offset;
+    state.rip=GuestAddress{base+runtime_.builtin_images.at(base).export_names.at(std::string(concrt_timer::routine(*timer,*provider)))};
+    return std::nullopt;
+}
+if(const auto* query=concrt_resource::find(name)){
+    using Query=concrt_resource::Query;
+    switch(query->query){
+    case Query::ContextId:return finish(concrt_next_resource_id(memory,false));
+    case Query::SchedulerId:return finish(concrt_next_resource_id(memory,true));
+    case Query::Processors:return finish(memory.load(GuestAddress{CONCRT_SHARED_PROCESSORS},32));
+    case Query::Nodes:return finish(concrt_resource::node_count(runtime_.processor_count));
+    case Query::OsVersion:return finish(concrt_resource_os(static_cast<unsigned>(memory.load(GuestAddress{CONCRT_SHARED_NT_MAJOR},32)),
+        static_cast<unsigned>(memory.load(GuestAddress{CONCRT_SHARED_NT_MINOR},32)),service.family=="msvcr100.dll"));
+    case Query::Log2:{
+        const auto value=call(0)&(x86_?UINT32_MAX:UINT64_MAX);
+        return finish(static_cast<unsigned>(std::bit_width(value|UINT64_C(1))-1));
+    }
+    }
+}
 // 取消查詢看目前執行緒正在執行 chore 的結構化集合（concrt_task_collection.inc）；追蹤函式在沒有啟用 ConcRT 追蹤時不輸出事件。
 if(service.family=="internal-concrt-scheduler" && name=="TaskThunk"){
     return nested_continuation(state,memory,"ConcRT 工作",[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{

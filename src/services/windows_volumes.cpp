@@ -108,6 +108,14 @@ std::u16string temp_absolute(std::u16string path) {
     return prefix;
 }
 }
+std::u16string WindowsServices::temporary_file_directory() const {
+    std::u16string path=u"C:\\Windows";
+    for(const auto* key:{u"TMP",u"TEMP",u"USERPROFILE"}){
+        const auto found=runtime_.environment.find(key);
+        if(found!=runtime_.environment.end() && !found->second.second.empty()){path=found->second.second;break;}
+    }
+    return temp_absolute(full_windows_environment_path(std::move(path),runtime_.current_directory,runtime_.environment));
+}
 std::optional<std::uint32_t> WindowsServices::invoke_volume(GuestState& state, GuestMemory& memory,
                                                          const WindowsServiceDescriptor& service) {
     const WindowsCall arg(state, memory, service);
@@ -123,14 +131,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_volume(GuestState& state, G
     std::uint64_t result = 0;
     const auto fail = [&](std::uint32_t code) { last_error_ = code; result = 0; };
     // Win32 與 CRT 使用同一份 Windows 環境與路徑解析，從不建立宿主暫存檔。
-    const auto temporary_directory=[&]{
-        std::u16string path=u"C:\\Windows";
-        for(const auto* key:{u"TMP",u"TEMP",u"USERPROFILE"}){
-            const auto found=runtime_.environment.find(key);
-            if(found!=runtime_.environment.end() && !found->second.second.empty()){path=found->second.second;break;}
-        }
-        return temp_absolute(full_windows_environment_path(std::move(path),runtime_.current_directory,runtime_.environment));
-    };
     const bool legacy_tmpnam=service.family=="msvcrt.dll";
     if(service.family=="crt" || legacy_tmpnam){
         const bool allocated=symbol=="_tempnam" || symbol=="_wtempnam",secure=symbol.ends_with("_s");
@@ -163,7 +163,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_volume(GuestState& state, G
                 prefix=arg(1)?utf8_to_utf16(text(1)):std::u16string{};
                 if(prefix.find_first_of(u"\\/:*?\"<>|")!=prefix.npos)return error(22);
                 directory=temp_absolute(full_windows_environment_path(std::move(directory),runtime_.current_directory,runtime_.environment));
-            }else directory=legacy_tmpnam?u"\\":temporary_directory();
+            }else directory=legacy_tmpnam?u"\\":temporary_file_directory();
             auto& sequence=allocated?runtime_.crt_tempnam_sequence:runtime_.crt_tmpnam_sequence;
             const std::uint64_t maximum=allocated?UINT64_MAX:secure?INT32_MAX:32767U;
             const auto base32=[](std::uint64_t value){
@@ -412,7 +412,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_volume(GuestState& state, G
         }
     } else if (symbol.starts_with("GetTempPath")) {
         try {
-            const auto path = temporary_directory();
+            const auto path = temporary_file_directory();
             if (path.size() >= 260) fail(206);
             else {
                 auto bytes = encoded(path); const auto count = bytes.size() / (wide ? 2U : 1U);

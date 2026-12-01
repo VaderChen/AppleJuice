@@ -1,4 +1,6 @@
 #include "x64arm/windows_services.hpp"
+#include "ddcci_windows.hpp"
+#include "mccs_windows.hpp"
 #include <algorithm>
 
 namespace x64arm {
@@ -34,10 +36,19 @@ std::span<const WindowsServiceDescriptor> dxva2_service_descriptors(){
         {"internal-dxva2-processor","GetVideoProcessorDeviceGuids",4},{"internal-dxva2-processor","GetVideoProcessorRenderTargets",5},
         {"internal-dxva2-processor","GetVideoProcessorSubStreamFormats",6},{"internal-dxva2-processor","GetVideoProcessorCaps",5},
         {"internal-dxva2-processor","GetProcAmpRange",5},{"internal-dxva2-processor","GetFilterPropertyRange",5},{"internal-dxva2-processor","CreateVideoProcessor",6}
-    };return table;
+    };
+    static const auto all=[]{
+        std::vector<WindowsServiceDescriptor> result(std::begin(table),std::end(table));
+        for(const auto& item:ddcci::entries)result.push_back(item.descriptor);
+        for(const auto& item:ddcci::physical_entries)result.push_back(item.descriptor);
+        for(const auto& item:mccs::controls)result.push_back(item.descriptor);
+        return result;
+    }();
+    return all;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_dxva2(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
-    if(service.family=="dxva2.dll" && service.symbol.find("PhysicalMonitor")!=std::string_view::npos)
+    if((service.family=="dxva2.dll" && service.symbol.find("PhysicalMonitor")!=std::string_view::npos) ||
+       ddcci::operation(service) || mccs::control(service) || ddcci::physical_query(service))
         return invoke_device_configuration(state,memory,service);
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;const unsigned unit=x86_?4:8;const auto bits=static_cast<std::uint8_t>(unit*8);
     const auto finish=[&](std::uint32_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};

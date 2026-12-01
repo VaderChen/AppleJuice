@@ -1,0 +1,8 @@
+LIBRARY applejuice-winrt-foundation.dll
+EXPORTS
+    DllGetActivationFactory
+    DllCanUnloadNow
+    RoFreeParameterizedTypeExtra
+    RoGetParameterizedTypeInstanceIID
+    RoParameterizedTypeExtraGetTypeSignature
+    RoParseTypeName

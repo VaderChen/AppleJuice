@@ -25,6 +25,7 @@ private:
 std::size_t gpu_memory_limit_for_system(std::uint64_t physical_bytes);
 std::size_t host_gpu_memory_limit();
 void configure_gpu_memory(std::size_t bytes);
+std::size_t gpu_memory_charge(std::size_t bytes);
 std::shared_ptr<GpuMemoryReservation> reserve_gpu_memory(std::size_t bytes);
 GpuMemoryStats gpu_memory_stats();
 // UMA 的 local segment 與所有圖形 API 共用配額；reservation 是工作集提示，不配置資源。

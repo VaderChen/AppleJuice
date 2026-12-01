@@ -32,6 +32,8 @@ std::span<const WindowsServiceDescriptor> nt_process_service_descriptors(){
 }
 std::uint32_t WindowsServices::local_process_information(std::uint32_t operation,std::array<std::uint64_t,5>& values,std::uint32_t& bits,int descriptor){
     bits=x86_?32U:64U;
+    if(operation==gpu_budget_request::offer_info || operation==gpu_budget_request::trim)
+        return kmt_process_offers(operation==gpu_budget_request::trim,values);
     if(operation==gpu_budget_request::query || operation==gpu_budget_request::change){
         if(values[0]>1)return 87;
         const bool local=values[0]==0;

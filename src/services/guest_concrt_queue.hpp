@@ -32,6 +32,16 @@ inline constexpr ContainerExport container_exports[]{
     {{"?NFS_GetLineSize@details@Concurrency@@YA_KXZ","?NFS_GetLineSize@details@Concurrency@@YAIXZ","nfs_line_size"},0}
 };
 inline constexpr std::string_view container_providers[]{"msvcp100.dll","msvcp110.dll","msvcp120.dll","msvcp120_app.dll","concrt140.dll"};
+inline constexpr Binding vector_operations[]{
+#define VECTOR_OP(name,x86,x64,routine,args) {"?_Internal_" name "@_Concurrent_vector_base_v4@details@Concurrency@@" x64,"?_Internal_" name "@_Concurrent_vector_base_v4@details@Concurrency@@" x86,routine},
+#include "concrt_vector_exports.inc"
+#undef VECTOR_OP
+};
+inline constexpr const Binding* vector_operation(std::string_view symbol){
+    if(symbol.find("@_Concurrent_vector_base_v4@")==symbol.npos)return nullptr;
+    for(const auto& op:vector_operations)if(symbol==op.x86 || symbol==op.x64)return &op;
+    return nullptr;
+}
 inline constexpr const Binding* container_binding(std::string_view dll,std::string_view name,bool x86){
     for(const auto provider:container_providers)if(provider==dll){
         for(const auto& e:container_exports)if(name==(x86?e.binding.x86:e.binding.x64))return &e.binding;
@@ -65,6 +75,6 @@ inline constexpr std::array<Binding,19> bindings{{
 inline constexpr std::string_view throw_exception_x64="?_Internal_throw_exception@_Concurrent_queue_base_v4@details@Concurrency@@IEBAXXZ",
     throw_exception_x86="?_Internal_throw_exception@_Concurrent_queue_base_v4@details@Concurrency@@IBEXXZ";
 // host：依 CONCRT_QUEUE_HOST_* 順序的客體入口（配置、釋放、讓出、bad_alloc、_purecall、length_error、std::_Xbad_alloc），映射前寫入映像。
-void initialize(GuestMemory&,std::map<std::uint64_t,RuntimeImage>&,bool x86,std::uint64_t gateway,
-                const std::array<std::uint64_t,CONCRT_QUEUE_HOST_COUNT>& host);
+std::uint32_t initialize(GuestMemory&,std::map<std::uint64_t,RuntimeImage>&,bool x86,std::uint64_t gateway,
+                         unsigned resource_nodes,const std::array<std::uint64_t,CONCRT_QUEUE_HOST_COUNT>& host);
 }

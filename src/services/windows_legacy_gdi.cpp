@@ -1,4 +1,5 @@
 #include "ansi_codepage.hpp"
+#include "adapter_clock.hpp"
 #include "adapter_multisampling.hpp"
 #include "d3d9_format_contract.h"
 #include "gpu_budget_request.hpp"
@@ -35,10 +36,12 @@ std::span<const WindowsServiceDescriptor> legacy_gdi_service_descriptors(){
         {"gdi32.dll","D3DKMTGetDisplayModeList",1},{"gdi32.dll","D3DKMTGetMultisampleMethodList",1},
         {"gdi32.dll","D3DKMTQueryAdapterInfo",1},{"gdi32.dll","D3DKMTQueryStatistics",1},
         {"gdi32.dll","D3DKMTEnumAdapters",1},{"gdi32.dll","D3DKMTQueryVideoMemoryInfo",1},{"gdi32.dll","D3DKMTCheckOcclusion",1},
+        {"gdi32.dll","D3DKMTQueryProcessOfferInfo",1},{"gdi32.dll","D3DKMTTrimProcessCommitment",1},
         {"d3d8thk.dll","OsThunkDdCreateDirectDrawObject",1},{"d3d8thk.dll","OsThunkDdDeleteDirectDrawObject",1},
         {"d3d8thk.dll","OsThunkDdWaitForVerticalBlank",2},{"gdi32.dll","D3DKMTWaitForVerticalBlankEvent",1},
         {"gdi32.dll","D3DKMTWaitForVerticalBlankEvent2",1},{"gdi32.dll","D3DKMTGetDWMVerticalBlankEvent",1},
         {"d3d8thk.dll","OsThunkDdGetScanLine",2},{"gdi32.dll","D3DKMTGetScanLine",1},
+        {"gdi32.dll","D3DKMTQueryClockCalibration",1},{"win32u.dll","NtGdiDdDDIQueryClockCalibration",1},
         {"gdi32.dll","D3DKMTCreateDevice",1},{"gdi32.dll","D3DKMTSetQueuedLimit",1},
         {"win32u.dll","NtGdiDdDDIChangeVideoMemoryReservation",1},
         {"win32u.dll","NtGdiDdDDICheckExclusiveOwnership",0},{"win32u.dll","NtGdiDdDDIQueryVidPnExclusiveOwnership",1},
@@ -127,6 +130,24 @@ std::optional<std::uint32_t> WindowsServices::invoke_legacy_gdi(GuestState& stat
     struct Release {WindowsServices& self;GuestMemory& memory;const GuestState& state;std::vector<std::uint64_t>& pointers;~Release(){for(const auto p:pointers)(void)self.free_heap(memory,p,state);}} release{*this,memory,state,scratch};
     const auto temporary=[&](std::size_t size){const auto p=allocate_heap(memory,std::max<std::size_t>(size,8));if(!p)throw std::bad_alloc();scratch.push_back(p);return p;};
     try {
+        if(name=="D3DKMTQueryClockCalibration" || name=="NtGdiDdDDIQueryClockCalibration"){
+            const auto p=arg(0);
+            try{
+                if(!p || !gui_.kmt_adapters.contains(static_cast<std::uint32_t>(memory.load(GuestAddress{p},32))) ||
+                   memory.load(GuestAddress{p+4},32) || memory.load(GuestAddress{p+8},32))return finish(0xc000000dU);
+                // WDDM 1.3 呼叫端的結構到第三個時鐘為止，後面的驅動欄位不在輸出範圍。
+                const GuestAddress output{p+16};
+                using ClockData=std::array<std::uint64_t,3>;
+                memory.check(output,sizeof(ClockData),Access::Write);
+                const auto sample=adapter_clock_calibration();
+                if(!sample)return finish(0xc00000bbU);
+                const ClockData data{sample->gpu_frequency,sample->gpu_counter,
+                                     runtime_.host_clock?sample->host_qpc:runtime_.clock_ticks};
+                memory.write(output,std::bit_cast<std::array<std::uint8_t,sizeof(ClockData)>>(data));
+                return finish(0);
+            }catch(const MemoryFault&){return finish(0xc0000005U);}
+             catch(const std::bad_alloc&){return finish(0xc0000017U);}
+        }
         if(name=="D3DKMTGetDisplayModeList"){
             const auto p=arg(0);
             if(!p || !gui_.kmt_adapters.contains(static_cast<unsigned>(memory.load(GuestAddress{p},32))) ||
@@ -444,6 +465,42 @@ std::optional<std::uint32_t> WindowsServices::invoke_legacy_gdi(GuestState& stat
             if(count!=1 || !types || !sources || memory.load(GuestAddress{sources},32))return finish(invalid);
             return finish(owner(process_id(),handle,static_cast<std::uint32_t>(memory.load(GuestAddress{types},32))));
         }
+        const auto gpu_process_request=[&](std::uint64_t process,std::uint32_t access,std::uint32_t operation,std::array<std::uint64_t,5>& values){
+            std::uint32_t pid=process_id(),bits=0;
+            std::uint64_t birth=0;
+            auto error=process?process_memory_target(memory,process,access,pid,birth):0U;
+            if(!error)error=pid==process_id()?local_process_information(operation,values,bits,-1):
+                remote_process_request(memory,pid,birth,14,operation,values,bits);
+            switch(error){
+            case 0:return 0U;
+            case 5:return 0xc0000022U;
+            case 6:return 0xc0000008U;
+            case 8:return 0xc0000017U;
+            case 50:return 0xc00000bbU;
+            case 121:return 0xc00000b5U;
+            default:return 0xc000000dU;
+            }
+        };
+        if(name=="D3DKMTQueryProcessOfferInfo" || name=="D3DKMTTrimProcessCommitment")try{
+            const auto p=arg(0);
+            const bool trim=name=="D3DKMTTrimProcessCommitment";
+            const unsigned unit=x86_?4:8,first=trim?(x86_?16:24):2*unit;
+            if(!p || memory.load(GuestAddress{p},32)!=first+16)return finish(0xc000000dU);
+            const auto handle=memory.load(GuestAddress{p+unit},static_cast<std::uint8_t>(unit*8));
+            const auto output=p+first+(trim?8:0);
+            memory.check(GuestAddress{output},trim?8:16,Access::Write);
+            std::array<std::uint64_t,5> values{};
+            if(trim){
+                values[0]=memory.load(GuestAddress{p+2*unit},32);
+                values[1]=memory.load(GuestAddress{p+first},64);
+                if(values[0]>3)return finish(0xc000000dU);
+            }
+            const auto status=gpu_process_request(handle,trim?0x100U:0x400U,trim?gpu_budget_request::trim:gpu_budget_request::offer_info,values);
+            if(status)return finish(status);
+            memory.store(GuestAddress{output},64,values[0]);
+            if(!trim)memory.store(GuestAddress{output+8},64,values[1]);
+            return finish(0);
+        }catch(const MemoryFault&){return finish(0xc0000005U);}
         if(name=="D3DKMTQueryVideoMemoryInfo" || name=="NtGdiDdDDIChangeVideoMemoryReservation"){
             const bool change=name=="NtGdiDdDDIChangeVideoMemoryReservation";
             const unsigned unit=x86_?4U:8U;
@@ -455,23 +512,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_legacy_gdi(GuestState& stat
             if(!gui_.kmt_adapters.contains(adapter) || group>1 || memory.load(GuestAddress{p+(change?24U:48U)},32))return finish(0xc000000dU);
             if(!change)memory.check(GuestAddress{p+16},32,Access::Write);
             std::array<std::uint64_t,5> values{group,change?memory.load(GuestAddress{p+16},64):0,0,0,0};
-            std::uint32_t pid=process_id(),bits=0;
-            std::uint64_t birth=0;
-            auto error=process?process_memory_target(memory,process,change?0x200U:0x400U,pid,birth):0U;
-            if(!error){
-                const auto operation=change?gpu_budget_request::change:gpu_budget_request::query;
-                error=pid==process_id()?local_process_information(operation,values,bits,-1):
-                    remote_process_request(memory,pid,birth,14,operation,values,bits);
-            }
-            if(error){
-                switch(error){
-                case 5:return finish(0xc0000022U);
-                case 6:return finish(0xc0000008U);
-                case 50:return finish(0xc00000bbU);
-                case 121:return finish(0xc00000b5U);
-                default:return finish(0xc000000dU);
-                }
-            }
+            const auto status=gpu_process_request(process,change?0x200U:0x400U,change?gpu_budget_request::change:gpu_budget_request::query,values);
+            if(status)return finish(status);
             if(!change)for(unsigned i=0;i<4;++i)memory.store(GuestAddress{p+16+i*8},64,values[i]);
             return finish(0);
         }

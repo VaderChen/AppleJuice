@@ -26,6 +26,8 @@
 #if !defined(_WIN32)
 #include <ctime>
 #include <dirent.h>
+#include <dispatch/dispatch.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/mman.h>
@@ -44,6 +46,9 @@ struct Session {
     std::filesystem::path path;
     std::shared_ptr<SharedWake> wake;
     int directory{-1},lease{-1}; bool owner{};
+    // 系統的暫存目錄每日清理會刪除數天未存取、未修改的檔案；.lifetime 建立後不再寫入，長時間執行的程序（例如開著數天的 Steam）
+    // 會因此失去它，之後新程序無法加入同一命名空間。參與者定期更新它的時間戳。
+    dispatch_queue_t keepalive_queue{};dispatch_source_t keepalive{};
     ~Session();
 };
 struct DirectoryLock {
@@ -56,6 +61,7 @@ struct DirectoryLock {
 Session::~Session() {
     // 關閉自己的 shared lease；不可 LOCK_UN，因為尚未完成啟動的子程序
     // 可能持有相同 open-file description 的繼承副本。
+    if(keepalive){dispatch_source_cancel(keepalive);dispatch_sync_f(keepalive_queue,nullptr,[](void*){});dispatch_release(keepalive);dispatch_release(keepalive_queue);}
     if(lease>=0)::close(lease);
     if(owner && directory>=0)try {
         DirectoryLock lock(directory);
@@ -106,6 +112,16 @@ std::shared_ptr<Session> session(std::string path = {},int inherited_descriptor=
     while(::flock(result->lease,LOCK_SH)<0)if(errno!=EINTR)throw HostCallFault("無法保留共用命名空間");
     // 只有引擎 mkdtemp 建立的命名空間可由最後一個參與者回收。
     result->owner=header[1]!=0;result->wake=SharedWake::open(path);
+    (void)::futimens(result->lease,nullptr);
+    result->keepalive_queue=dispatch_queue_create("x64arm.mapping.lifetime",DISPATCH_QUEUE_SERIAL);
+    result->keepalive=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,result->keepalive_queue);
+    if(result->keepalive){
+        constexpr std::uint64_t interval=UINT64_C(6)*3600*NSEC_PER_SEC;
+        dispatch_set_context(result->keepalive,reinterpret_cast<void*>(static_cast<std::intptr_t>(result->lease)));
+        dispatch_source_set_event_handler_f(result->keepalive,[](void* context){(void)::futimens(static_cast<int>(reinterpret_cast<std::intptr_t>(context)),nullptr);});
+        dispatch_source_set_timer(result->keepalive,dispatch_time(DISPATCH_TIME_NOW,static_cast<std::int64_t>(interval)),interval,60*NSEC_PER_SEC);
+        dispatch_resume(result->keepalive);
+    }
     return result;
 }
 bool reclaim_name(std::string_view name,std::string_view prefix){
@@ -389,10 +405,16 @@ bool allows(std::uint32_t protection, std::uint32_t access) {
 }
 #endif
 }
+struct RetainedFileMapping {
+#if !defined(_WIN32)
+    std::shared_ptr<Mapping> object;
+    std::uint32_t access;
+#endif
+};
 struct FileMappingState {
 #if !defined(_WIN32)
     struct Table {std::u16string generation;std::shared_ptr<Mapping> object;};
-    struct Handle { std::shared_ptr<Mapping> object; std::uint32_t access; };
+    using Handle=RetainedFileMapping;
     struct View { std::shared_ptr<Mapping> object; std::uint64_t size{}, offset{}; bool copy{},dib{}; std::uint32_t protection{}; bool placeholder{}; };
     std::shared_ptr<Session> name_space,module_files;
     std::map<std::uint64_t,Handle> handles;
@@ -606,14 +628,17 @@ std::u16string WindowsServices::mapping_object_name(std::uint64_t handle) const 
 #endif
     return {};
 }
-std::shared_ptr<const void> WindowsServices::retain_mapping_object(std::uint64_t handle) const {
+std::shared_ptr<const RetainedFileMapping> WindowsServices::retain_mapping_object(std::uint64_t handle,std::uint64_t& size) const {
 #if !defined(_WIN32)
     if(mappings_){
         const auto found=mappings_->handles.find(handle);
-        if(found!=mappings_->handles.end())return found->second.object;
+        if(found!=mappings_->handles.end() && !found->second.object->image){
+            size=found->second.object->size;
+            return std::make_shared<RetainedFileMapping>(found->second);
+        }
     }
 #else
-    (void)handle;
+    (void)handle;(void)size;
 #endif
     return {};
 }
@@ -705,16 +730,28 @@ std::uint64_t WindowsServices::map_shared_table(GuestMemory& memory,std::u16stri
 #endif
 }
 std::uint64_t WindowsServices::map_file_view(GuestMemory& memory,std::uint64_t id,std::uint32_t access,std::uint64_t offset,std::uint64_t size,std::uint64_t address,bool dib,bool copy_override,bool replace_placeholder,const VirtualAddressRequirements* requirements){
+#if !defined(_WIN32)
+    if(!runtime_.network.external_io)throw HostCallFault("共用映射不支援 deterministic compare");
+    if(mappings_){
+        const auto found=mappings_->handles.find(id);
+        if(found!=mappings_->handles.end())return map_file_view(memory,found->second,access,offset,size,address,dib,copy_override,replace_placeholder,requirements);
+    }
+    last_error_=6;
+#else
+    (void)memory;(void)id;(void)access;(void)offset;(void)size;(void)address;(void)dib;(void)copy_override;(void)replace_placeholder;(void)requirements;last_error_=50;
+#endif
+    return 0;
+}
+std::uint64_t WindowsServices::map_file_view(GuestMemory& memory,const RetainedFileMapping& handle,std::uint32_t access,std::uint64_t offset,std::uint64_t size,std::uint64_t address,bool dib,bool copy_override,bool replace_placeholder,const VirtualAddressRequirements* requirements){
     const auto fail=[&](std::uint32_t error){last_error_=error;return UINT64_C(0);};
 #if defined(_WIN32)
-    (void)memory;(void)id;(void)access;(void)offset;(void)size;(void)address;(void)dib;(void)copy_override;(void)replace_placeholder;(void)requirements;return fail(50);
+    (void)memory;(void)handle;(void)access;(void)offset;(void)size;(void)address;(void)dib;(void)copy_override;(void)replace_placeholder;(void)requirements;return fail(50);
 #else
     if(!runtime_.network.external_io)throw HostCallFault("共用映射不支援 deterministic compare");
-    if(!mappings_)return fail(6);const auto handle=mappings_->handles.find(id);
-    if(handle==mappings_->handles.end())return fail(6);const auto alignment=replace_placeholder?UINT64_C(4096):granularity;if(offset%alignment)return fail(1132);
-    if(!allows(handle->second.object->protection,access) || ((access&0x1fU)&~handle->second.access))return fail(5);
-    if((access&0x20U) && !(handle->second.access&0x28U))return fail(5);
-    auto object=handle->second.object;if(const auto error=refresh_mapping_size(*object))return fail(error);
+    const auto alignment=replace_placeholder?UINT64_C(4096):granularity;if(offset%alignment)return fail(1132);
+    if(!allows(handle.object->protection,access) || ((access&0x1fU)&~handle.access))return fail(5);
+    if((access&0x20U) && !(handle.access&0x28U))return fail(5);
+    auto object=handle.object;if(const auto error=refresh_mapping_size(*object))return fail(error);
     if(object->image && (offset || replace_placeholder || dib))return fail(50);
     if(offset>=object->size || size>object->size-offset)return fail(87);
     if(object->image)size=object->size;

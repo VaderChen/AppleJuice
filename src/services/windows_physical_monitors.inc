@@ -1,20 +1,28 @@
 // PHYSICAL_MONITOR 的 ABI 是一個 HANDLE 接 128 個 WCHAR，不含尾端填補。
 namespace {
-std::uint32_t acquire_physical_monitors(GuestMemory& memory,unsigned unit,std::map<std::uint64_t,std::uint64_t>& live,
-                                        std::uint64_t& next,const std::vector<std::uint64_t>& monitors,std::uint64_t out){
+std::array<std::uint8_t,256> physical_monitor_description(){
+    std::array<std::uint8_t,256> result{};
+    static_assert(display_identity::monitor_name.size()<128);
+    const auto name=utf16_bytes(display_identity::monitor_name);
+    std::copy(name.begin(),name.end(),result.begin());return result;
+}
+enum class PhysicalLayout {records,handles};
+std::uint32_t acquire_physical_monitors(GuestMemory& memory,unsigned unit,std::map<std::uint64_t,std::shared_ptr<ddcci::Channel>>& live,
+                                        std::uint64_t& next,const std::vector<std::uint64_t>& monitors,std::uint64_t out,bool native,
+                                        PhysicalLayout layout=PhysicalLayout::records){
     if(next>UINT32_MAX || monitors.size()>UINT32_MAX-next)return 8;
-    const auto stride=unit+256;
+    const auto stride=layout==PhysicalLayout::records?unit+256:unit;
+    memory.check(GuestAddress{out},monitors.size()*stride,Access::Write);
     std::vector<std::uint8_t> records(monitors.size()*stride);
-    const auto description=utf16_bytes(display_identity::monitor_name);
-    std::map<std::uint64_t,std::uint64_t> pending;
+    const auto description=physical_monitor_description();
+    std::map<std::uint64_t,std::shared_ptr<ddcci::Channel>> pending;
     for(std::size_t i=0;i<monitors.size();++i){
         const auto handle=next+i;
         auto record=records.data()+i*stride;
         for(unsigned b=0;b<unit;++b)record[b]=static_cast<std::uint8_t>(handle>>(8*b));
-        std::copy(description.begin(),description.end(),record+unit);
-        pending.emplace(handle,monitors[i]);
+        if(layout==PhysicalLayout::records)std::copy(description.begin(),description.end(),record+unit);
+        pending.emplace(handle,native?ddcci::native_monitor_channel(monitors[i]):nullptr);
     }
-    memory.check(GuestAddress{out},records.size(),Access::Write);
     memory.write(GuestAddress{out},records);
     live.merge(pending);next+=monitors.size();
     return 0;

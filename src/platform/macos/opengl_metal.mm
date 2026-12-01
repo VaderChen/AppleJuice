@@ -2,6 +2,7 @@
 #include "metal_shared_frame.hpp"
 #include "metal_command_encoder.hpp"
 #include "metal_gpu_counter.hpp"
+#include "metal_clock_calibration.hpp"
 #include "metal_frame_timing.hpp"
 #include "metal_stencil.hpp"
 #include "metal_gl_shared_names.hpp"
@@ -12,6 +13,7 @@
 #include "resource_usage.hpp"
 #include "x64arm/windows_opengl.hpp"
 #include "x64arm/gpu_memory.hpp"
+#include "x64arm/kmt_command_context.hpp"
 #include "x64arm/bounded_cache.hpp"
 #include "x64arm/resource_cache.hpp"
 #include <CommonCrypto/CommonDigest.h>
@@ -1670,6 +1672,9 @@ std::optional<std::pair<std::string,std::string>> metal_opengl_identity(){
     if(count!=1 || !model)return std::nullopt;
     return std::pair<std::string,std::string>{*model+" (Metal)","MacWin"};
 }
+std::optional<AdapterClockCalibration> adapter_clock_calibration(){@autoreleasepool{
+    return calibrate_metal_clock(MTLCreateSystemDefaultDevice());
+}}
 std::optional<std::uint32_t> adapter_multisample_mask(std::uint32_t format){@autoreleasepool{
     const auto device=MTLCreateSystemDefaultDevice();
     if(!device)return std::nullopt;
@@ -1678,6 +1683,7 @@ std::optional<std::uint32_t> adapter_multisample_mask(std::uint32_t format){@aut
         if(metal_samples_supported(device,format,samples))mask|=1U<<samples;
     return mask;
 }}
+#include "metal_kmt_queue.inc"
 std::shared_ptr<NativeOpenGlContext> make_metal_opengl(void* view,std::uint32_t w,std::uint32_t h){return std::make_shared<MetalGl>(view,w,h);}
 std::shared_ptr<NativeOpenGlContext> make_metal_command_thread(std::shared_ptr<NativeOpenGlContext> inner,std::function<void(const std::string&)> on_error){
     return std::make_shared<MetalCommandThread>(std::move(inner),std::move(on_error));}

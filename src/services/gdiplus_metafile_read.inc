@@ -49,6 +49,7 @@ std::uint32_t WindowsServices::read_gdiplus_image(GuestState& state,GuestMemory&
             if(!temporary_emf)return generic_error;
             image=gdiplus_meta::emf_image(gui_.metafiles.at(temporary_emf).bytes);
             gdiplus_meta::set_wmf_header(image,bytes,frame);
+            if(!header)image.wmf_bytes=std::make_shared<const std::vector<std::uint8_t>>(bytes.begin(),bytes.end());
             image.emf=temporary_emf;image.own_emf=true;
             // 裸 WMF 由影像解碼器載入時回報 EMF 格式；WMF handle 與 placeable 保留 WMF。
             if(source_handle || placeable_file || operation.ends_with("WmfFile"))image.format=0xad;

@@ -35,6 +35,8 @@ if(service.family=="internal-msvcp" && name=="ThreadRunner"){
 if(service.family=="internal-msvcp" && name=="TaskSchedulerCallback"){
     // _Task_scheduler_callback(instance, _Threadpool_chore*, work)：呼叫 chore 的 _M_callback(_M_data)。
     const auto chore=call(1);const auto callback=memory.load(GuestAddress{chore+unit},bits),data=memory.load(GuestAddress{chore+2*unit},bits);
+    if(const auto* image=module_image(callback,true);image && runtime_.loaded_modules.contains(image->base))
+        (void)nested_service(state,memory,"kernel32.dll","FreeLibraryWhenCallbackReturns",{call(0),image->base});
     start_callbacks(state,memory,{{callback,{data}}},Continuation::Return,0);return std::nullopt;
 }
 if(service.family=="msvcp140.dll" && name.find("@Concurrency@@")!=name.npos){
@@ -64,6 +66,28 @@ if(service.family=="msvcp140.dll" && name.find("@Concurrency@@")!=name.npos){
     if(name.starts_with("?_Schedule_chore@")){
         memory.check(GuestAddress{call(0)},unit*3,Access::Write);
         return start("kernel32.dll","CreateThreadpoolWork",{resolve("internal-msvcp","TaskSchedulerCallback").value,call(0),0});
+    }
+    if(name.starts_with("?_Reschedule_chore@")){
+        const auto work=memory.load(GuestAddress{call(0)},bits);
+        if(!work)return finish(6);
+        const auto callback=memory.load(GuestAddress{call(0)+unit},bits);
+        memory.check(GuestAddress{callback},1,Access::Execute);
+        // 每次提交各自持有回呼所在的客體 DLL，執行緒池在該次回呼返回後解除。
+        std::uint64_t retained{};
+        if(const auto* image=module_image(callback,true);image && runtime_.loaded_modules.contains(image->base)){
+            GuestScratch temp(*this,memory,state);
+            const auto slot=temp.allocate(unit);
+            if(!slot)return finish(8);
+            if(!nested_service(state,memory,"kernel32.dll","GetModuleHandleExW",{4,callback,slot}))return finish(last_error_);
+            retained=memory.load(GuestAddress{slot},bits);
+        }
+        try{
+            (void)nested_service(state,memory,"kernel32.dll","SubmitThreadpoolWork",{work});
+        }catch(...){
+            if(retained)(void)nested_service(state,memory,"kernel32.dll","FreeLibrary",{retained});
+            throw;
+        }
+        return finish(0);
     }
     if(name.starts_with("?_Release_chore@")){
         const auto work=memory.load(GuestAddress{call(0)},bits);if(!work)return finish(0);

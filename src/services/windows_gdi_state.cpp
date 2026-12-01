@@ -1,4 +1,5 @@
 #include "x64arm/windows_services.hpp"
+#include "windows_icm_store.hpp"
 #include "x64arm/windows_geometry.hpp"
 #include <algorithm>
 #include <bit>
@@ -70,6 +71,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi_state(GuestState& state
         std::uint32_t width=1,height=1;
         if(window!=gui_.windows.end()){width=window->second.width;height=window->second.height;}
         else if(remote){width=remote->width;height=remote->height;}
+        else if(gui_.emf_recorders.contains(arg(0))){
+            std::array<std::uint32_t,3> caps{};
+            read_gdi_device_caps(arg(0),8,caps);
+            width=caps[0];height=caps[2];
+        }
         else if(const auto bitmap=gui_.bitmaps.find(dc.bitmap);bitmap!=gui_.bitmaps.end()){width=bitmap->second.width;height=bitmap->second.height;}
         else if(dc.display || arg(0)==0x10000000U)return GuiRegion{gui_virtual_screen_bounds(gui_monitors())};
         return width && height?GuiRegion{{0,0,static_cast<std::int32_t>(width),static_cast<std::int32_t>(height)}}:GuiRegion{};
@@ -231,14 +237,35 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi_state(GuestState& state
             return finish(1);
         }
         if(name=="SaveDC"){
-            auto& saved=gui_.saved_contexts[arg(0)];if(saved.size()>=4096)return failure(8);saved.push_back(dc);return finish(saved.size());
+            auto& saved=gui_.saved_contexts[arg(0)];if(saved.size()>=4096)return failure(8);saved.push_back(dc);
+            if(icm_profiles_){
+                const auto current=icm_profiles_->dc_colors.find(arg(0));
+                if(current!=icm_profiles_->dc_colors.end()){
+                    try{icm_profiles_->saved_colors.insert_or_assign({arg(0),saved.size()},current->second);}
+                    catch(...){saved.pop_back();throw;}
+                }
+            }
+            return finish(saved.size());
         }
         if(name=="RestoreDC"){
             const auto found=gui_.saved_contexts.find(arg(0));const auto level=integer(1);
             if(!level || found==gui_.saved_contexts.end())return failure(87);auto& saved=found->second;
             const auto index=level>0?static_cast<std::int64_t>(level)-1:static_cast<std::int64_t>(saved.size())+level;
             if(index<0 || static_cast<std::uint64_t>(index)>=saved.size())return failure(87);
-            auto restored=saved[static_cast<std::size_t>(index)];restored.copy_count=dc.copy_count;restored.paint_clip=dc.paint_clip;restored.acquisition_clip=dc.acquisition_clip;restored.acquisition_region=dc.acquisition_region;update(restored);dc=std::move(restored);saved.resize(static_cast<std::size_t>(index));
+            auto restored=saved[static_cast<std::size_t>(index)];restored.copy_count=dc.copy_count;restored.paint_clip=dc.paint_clip;restored.acquisition_clip=dc.acquisition_clip;restored.acquisition_region=dc.acquisition_region;update(restored);
+            if(icm_profiles_){
+                const auto level_index=static_cast<std::size_t>(index)+1;
+                const auto snapshot=icm_profiles_->saved_colors.find({arg(0),level_index});
+                if(snapshot==icm_profiles_->saved_colors.end())icm_profiles_->dc_colors.erase(arg(0));
+                else icm_profiles_->dc_colors.insert_or_assign(arg(0),snapshot->second);
+                std::erase_if(icm_profiles_->saved_colors,[&](const auto& item){return item.first.first==arg(0) && item.first.second>=level_index;});
+            }
+            dc=std::move(restored);saved.resize(static_cast<std::size_t>(index));
+            if(dc.color_space && !gui_.color_spaces.contains(dc.color_space)){
+                dc.color_space=0;
+                if(!IcmStore(*this,state,memory).refresh_dc_colors(arg(0)) && icm_profiles_)
+                    icm_profiles_->dc_colors[arg(0)].normal.reset();
+            }
             if(window!=gui_.windows.end()){window->second.text_color=dc.color;window->second.background_mode=dc.mode;}
             gui_.dc_objects[arg(0)]=dc.font;return finish(1);
         }
@@ -315,7 +342,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi_state(GuestState& state
             for(auto& r:region)for(unsigned i=0;i<4;++i){const auto value=static_cast<std::int64_t>(r[i])+(*delta)[i%2];if(value<-(1<<26) || value>=(1<<26))return failure(87);r[i]=static_cast<std::int32_t>(value);}changed.application_clip=std::move(region);
         }else {
             const GuiRect rectangle{integer(1),integer(2),integer(3),integer(4)};GuiRegion region=gui_transform_region_rect(gui_device_transform(dc),rectangle);
-            changed.application_clip=gui_region_combine(dc.application_clip.value_or(visible()),region,name=="IntersectClipRect"?1:4);
+            if(name=="IntersectClipRect" && !dc.application_clip)changed.application_clip=std::move(region);
+            else changed.application_clip=gui_region_combine(dc.application_clip.value_or(visible()),region,name=="IntersectClipRect"?1:4);
         }
         update(changed);const auto kind=gui_region_kind(effective(changed,false));dc=std::move(changed);return finish(kind);
     }catch(const MemoryFault&){

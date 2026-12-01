@@ -91,10 +91,7 @@
                 else if(!native_gui_)result=0x887a0022U;
                 else if(set){
                     const auto load=[&](std::uint64_t at){return std::bit_cast<float>(static_cast<std::uint32_t>(memory.load(GuestAddress{at},32)));};
-                    std::array<std::uint16_t,768> ramp{};
-                    for(unsigned c=0;c<3;++c){const auto scale=load(arg(1)+4ULL*c),offset=load(arg(1)+12+4ULL*c);
-                        for(unsigned i=0;i<256;++i){auto value=load(arg(1)+24+12ULL*i+4ULL*c)*scale+offset;if(!std::isfinite(value))value=0;
-                            ramp[c*256+i]=static_cast<std::uint16_t>(std::lround(std::clamp(value,0.0F,1.0F)*65535.0F));}}
+                    const auto ramp=dxgi_display_gamma([&](unsigned offset){return load(arg(1)+offset);});
                     if(!native_gui_->set_gamma_ramp(ramp))result=0x887a0022U;
                 }else if(const auto ramp=native_gui_->gamma_ramp()){
                     for(unsigned c=0;c<3;++c){put_float(arg(1)+4ULL*c,1.0F);put_float(arg(1)+12+4ULL*c,0.0F);}

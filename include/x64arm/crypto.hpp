@@ -25,7 +25,7 @@ private:
 };
 struct CryptoAlgorithm {
     std::string name;
-    bool hmac{}, reusable{};
+    bool hmac{}, reusable{}, multi{};
     std::string chaining{"ChainingModeCBC"};
     bool operator==(const CryptoAlgorithm&) const = default;
 };
@@ -81,6 +81,8 @@ struct CryptoHashObject {
     std::vector<std::uint8_t> key;
     std::uint64_t buffer{};
     bool finished{};
+    // 多重雜湊以 hash 保存初始狀態。各路共用初始狀態，寫入時沿用 CryptoHash 的複製語義。
+    std::vector<CryptoHash> lanes;
     bool operator==(const CryptoHashObject&) const = default;
 };
 }

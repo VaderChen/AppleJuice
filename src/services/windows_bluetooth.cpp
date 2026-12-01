@@ -67,10 +67,14 @@ std::optional<std::uint32_t> WindowsServices::finish_bluetooth_operation(GuestSt
     if(reply.last_error)last_error_=*reply.last_error;WindowsCall(state,memory,service).return_to(state,reply.value);return std::nullopt;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_bluetooth(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
-    const WindowsCall call(state,memory,service);const auto name=service.symbol;const bool gatt=name.starts_with("BluetoothGATT"),direct=name=="BluetoothGetRadioInfo";
+    const WindowsCall call(state,memory,service);const auto name=service.symbol;const bool gatt=name.starts_with("BluetoothGATT"),direct=name=="BluetoothGetRadioInfo" || name=="BluetoothGetDeviceInfo";
     const auto finish=[&](std::uint64_t value,std::optional<std::uint32_t> error={}){if(error)last_error_=*error;call.return_to(state,value);return std::optional<std::uint32_t>{};};
     const auto failed=[&](std::uint32_t error){return finish(gatt?hresult(error):direct?error:0U,gatt || direct?std::nullopt:std::optional{error});};
     try{
+        if(name=="BluetoothGetDeviceInfo" && (!bluetooth_ || !bluetooth_->operations.contains(threads_.current))){
+            sized_output(memory,call(1),560);
+            if(!memory.load(GuestAddress{call(1)+8},64))return finish(1168);
+        }
         if(!prepare_bluetooth())return failed(50);auto& bt=*bluetooth_;bt.family.pump();
         if(bt.operations.contains(threads_.current))return finish_bluetooth_operation(state,memory,service);
         const auto submit=[&]<class T,class Finish>(Pending<T> request,Finish complete,std::function<void()> discard={}){
@@ -95,6 +99,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_bluetooth(GuestState& state
         }
         if(name=="BluetoothFindRadioClose" || name=="BluetoothFindDeviceClose"){
             const auto result=bt.family.close_search(call(0),name=="BluetoothFindRadioClose");return result.error?failed(win_error(result.error)):finish(1);
+        }
+        if(name=="BluetoothGetDeviceInfo"){
+            const auto target=call(1),address=memory.load(GuestAddress{target+8},64);
+            return submit(bt.family.device_information(call(0),address),[target](GuestMemory& mem,const Result<Device>& result)->Reply{
+                if(result.error)return {win_error(result.error),{}};
+                sized_output(mem,target,560);mem.write(GuestAddress{target},wire::device(result.value));return {0,{}};
+            });
         }
         if(name=="BluetoothGetRadioInfo"){
             sized_output(memory,call(1),520);const auto result=bt.family.radio_info(call(0));if(result.error)return finish(win_error(result.error));memory.write(GuestAddress{call(1)},wire::radio(result.value));return finish(0);

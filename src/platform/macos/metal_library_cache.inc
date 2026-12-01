@@ -26,7 +26,9 @@ struct MetalLibraryCompilation {
 MetalLibraryCompilation metal_library_compilation(std::string_view source,MTLCompileOptions* options){
     static const bool enabled=[] {const auto* text=std::getenv("X64ARM_METAL_POSITION_INVARIANCE");return !text || std::string_view(text)!="0";}();
     if(!enabled)return {};
-    static const std::regex vertex(R"(\bvertex\s+)");
+    // mesh shader 同樣輸出 [[position]]（可見性 pass 與以深度 EQUAL 重畫的材質 pass 各是一支 mesh shader）：relaxed 數學下兩支的
+    // 位置運算可能差 1 ULP，會動的幾何（風吹植被）逐幀有部分像素通不過深度測試而閃爍，所以一併納入。
+    static const std::regex vertex(R"(\bvertex\s+|\[\[\s*mesh\s*\]\])");
     if(!std::regex_search(source.begin(),source.end(),vertex))return {};
     static const std::regex position(R"(\[\[\s*position\s*\]\])");
     std::string prepared=std::regex_replace(std::string(source),position,"[[position, invariant]]");

@@ -39,7 +39,15 @@
 {"concrt140.dll","?_Release@_ReentrantPPLLock@details@Concurrency@@QEAAXXZ",1},{"concrt140.dll","?_Release@_ReentrantPPLLock@details@Concurrency@@QAEXXZ",0},
 {"concrt140.dll","??0_Scoped_lock@_ReentrantPPLLock@details@Concurrency@@QEAA@AEAV123@@Z",2},{"concrt140.dll","??0_Scoped_lock@_ReentrantPPLLock@details@Concurrency@@QAE@AAV123@@Z",1},
 {"concrt140.dll","??1_Scoped_lock@_ReentrantPPLLock@details@Concurrency@@QEAA@XZ",1},{"concrt140.dll","??1_Scoped_lock@_ReentrantPPLLock@details@Concurrency@@QAE@XZ",0},
-{"concrt140.dll","??0_ReaderWriterLock@details@Concurrency@@QEAA@XZ",1},{"concrt140.dll","??0_ReaderWriterLock@details@Concurrency@@QAE@XZ",0},
+#define CONCRT_PRIVATE_MEMBER(prefix,type,abi32,abi64,routine,args,vc10) \
+    {"concrt140.dll",prefix type "@details@Concurrency@@" abi32,args},{"concrt140.dll",prefix type "@details@Concurrency@@" abi64,1+args},
+#include "concrt_private_lock_exports.inc"
+#undef CONCRT_PRIVATE_MEMBER
+{"concrt140.dll",concrt_helpers::inline_depth.win32,0,0,0,0,true},
+{"concrt140.dll",concrt_helpers::inline_depth.win64,0,0,0,0,true},
+#define CONCRT_SPIN_DESCRIPTOR(i) {"concrt140.dll",concrt_helpers::assignments[i].win32,1},{"concrt140.dll",concrt_helpers::assignments[i].win64,2}
+CONCRT_SPIN_DESCRIPTOR(0),CONCRT_SPIN_DESCRIPTOR(1),CONCRT_SPIN_DESCRIPTOR(2),CONCRT_SPIN_DESCRIPTOR(3),
+#undef CONCRT_SPIN_DESCRIPTOR
 {"concrt140.dll","??0?$_SpinWait@$00@details@Concurrency@@QEAA@P6AXXZ@Z",2},{"concrt140.dll","??0?$_SpinWait@$00@details@Concurrency@@QAE@P6AXXZ@Z",1},
 {"concrt140.dll","??0?$_SpinWait@$0A@@details@Concurrency@@QEAA@P6AXXZ@Z",2},{"concrt140.dll","??0?$_SpinWait@$0A@@details@Concurrency@@QAE@P6AXXZ@Z",1},
 {"concrt140.dll","??_F?$_SpinWait@$00@details@Concurrency@@QEAAXXZ",1},{"concrt140.dll","??_F?$_SpinWait@$00@details@Concurrency@@QAEXXZ",0},
@@ -63,6 +71,24 @@
 {"concrt140.dll","?Free@Concurrency@@YAXPEAX@Z",1,0,0,0,true},{"concrt140.dll","?Free@Concurrency@@YAXPAX@Z",1,0,0,0,true},
 {"concrt140.dll","?wait@Concurrency@@YAXI@Z",1,0,0,0,true},
 {"concrt140.dll","?_GetConcurrency@details@Concurrency@@YAIXZ",0,0,0,0,true},
+// 建構子的宿主入口依各版本實際匯出共用；無訊息版本另有常駐客體入口。
+#define CONCRT_OWNER_All "concrt140.dll"
+#define CONCRT_OWNER_Since11 "concrt140.dll"
+#define CONCRT_OWNER_Legacy "msvcr120.dll"
+#define CONCRT_OWNER_Legacy11 "msvcr120.dll"
+#define CONCRT_OWNER_Vc10 "msvcr100.dll"
+#define CONCRT_CTORS_Plain(dll,s) {dll,"??0" s "@@QAE@XZ",0},{dll,"??0" s "@@QAE@PBD@Z",1},{dll,"??0" s "@@QEAA@XZ",1},{dll,"??0" s "@@QEAA@PEBD@Z",2},
+#define CONCRT_CTORS_Hresult(dll,s) {dll,"??0" s "@@QAE@J@Z",1},{dll,"??0" s "@@QAE@PBDJ@Z",2},{dll,"??0" s "@@QEAA@J@Z",2},{dll,"??0" s "@@QEAA@PEBDJ@Z",3},
+#define CONCRT_EXCEPTION(kind,scope,versions,parent,sig) CONCRT_CTORS_##sig(CONCRT_OWNER_##versions,scope)
+#include "concrt_exception_types.inc"
+#undef CONCRT_EXCEPTION
+#undef CONCRT_CTORS_Hresult
+#undef CONCRT_CTORS_Plain
+#undef CONCRT_OWNER_Legacy11
+#undef CONCRT_OWNER_Vc10
+#undef CONCRT_OWNER_Legacy
+#undef CONCRT_OWNER_Since11
+#undef CONCRT_OWNER_All
 // Concurrency 例外類別建構（invoke_rtti）與 SchedulerPolicy（政策值袋：鍵 0～9 的 unsigned 值）、Scheduler 的預設政策。
 {"concrt140.dll","??0SchedulerPolicy@Concurrency@@QEAA@XZ",1},{"concrt140.dll","??0SchedulerPolicy@Concurrency@@QAE@XZ",0},
 {"concrt140.dll","??0SchedulerPolicy@Concurrency@@QEAA@_KZZ",2,0,0,0,true},{"concrt140.dll","??0SchedulerPolicy@Concurrency@@QAA@IZZ",2,0,0,0,true},

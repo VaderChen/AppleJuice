@@ -16,6 +16,7 @@
 #include "window_presentation_fault.hpp"
 #include "graphics_frame_test_control.hpp"
 #include "x64arm/windows_services.hpp"
+#include "x64arm/display_gamma.hpp"
 #include <atomic>
 #include <deque>
 #include <mutex>
@@ -1206,7 +1207,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
         if(!id->weak_bindings)for(auto& [name,values]:id->bindings){for(auto pointer:values)if(pointer)self(self,pointer,internal_binding(*id,name));}
         for(const auto& item:id->sprite.items)if(item.retained)self(self,item.texture);
         for(auto& [guid,pointer]:id->private_interfaces){(void)guid;if(pointer)self(self,pointer);}
-        if(id->font_dc){const auto found=gui_.contexts.find(id->font_dc);if(found!=gui_.contexts.end()){const auto bitmap=found->second.bitmap;rasters_.erase(bitmap);gui_.bitmaps.erase(bitmap);gui_.contexts.erase(found);}gui_.fonts.erase(id->font_handle);}
+        if(id->font_dc){const auto found=gui_.contexts.find(id->font_dc);if(found!=gui_.contexts.end()){const auto bitmap=found->second.bitmap;rasters_.erase(bitmap);gui_.bitmaps.erase(bitmap);erase_gui_dc(id->font_dc);}gui_.fonts.erase(id->font_handle);}
         if(id->sprite_saved)for(const auto& [key,values]:id->sprite_saved->bindings){(void)key;for(auto pointer:values)if(pointer)self(self,pointer);}
         if(id->factory)self(self,id->factory);
         if(id->adapter)self(self,id->adapter);

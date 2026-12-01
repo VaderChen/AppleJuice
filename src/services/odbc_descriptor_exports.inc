@@ -1,0 +1,12 @@
+/* 描述子記錄、欄位及跨驅動複製。 */
+ODBC_API(SQLCopyDesc, 8, 28)
+ODBC_API(SQLGetDescField, 24, 33)
+ODBC_API(SQLGetDescFieldA, 24, 233)
+ODBC_API(SQLGetDescFieldW, 24, 133)
+ODBC_API(SQLGetDescRec, 44, 34)
+ODBC_API(SQLGetDescRecA, 44, 234)
+ODBC_API(SQLGetDescRecW, 44, 134)
+ODBC_API(SQLSetDescField, 20, 73)
+ODBC_API(SQLSetDescFieldA, 20, 273)
+ODBC_API(SQLSetDescFieldW, 20, 173)
+ODBC_API(SQLSetDescRec, 40, 74)

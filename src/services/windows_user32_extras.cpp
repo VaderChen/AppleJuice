@@ -12,6 +12,7 @@ namespace x64arm {
 std::span<const WindowsServiceDescriptor> user32_extra_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"user32.dll","SetWindowsHookA",2,0,0,0x1},{"user32.dll","SetWindowsHookW",2,0,0,0x1},{"user32.dll","UnhookWindowsHook",2,0,0,0x1},
+        {"win32u.dll","NtUserSetWindowsHookAW",3,0,0,0x5},
         {"user32.dll","MessageBoxExA",5,0,0,0x18},{"user32.dll","MessageBoxExW",5,0,0,0x18},
         {"user32.dll","ShowWindowAsync",2,0,0,0x2},{"user32.dll","CloseWindow",1},{"user32.dll","GetInputState",0},
         {"user32.dll","GetWindowModuleFileName",3,0,0,0x4},{"user32.dll","GetWindowModuleFileNameA",3,0,0,0x4},{"user32.dll","GetWindowModuleFileNameW",3,0,0,0x4},
@@ -186,17 +187,24 @@ std::optional<std::uint32_t> WindowsServices::invoke_user32_extra(GuestState& st
     const auto done=[&](std::uint64_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
     const auto host=[&](std::string_view family,std::string_view symbol,std::initializer_list<std::uint64_t> args){return nested_service(state,memory,family,symbol,args);};
     const auto u32=[&](unsigned index){return static_cast<std::uint32_t>(arg(index));};
-    if(name=="SetWindowsHookA" || name=="SetWindowsHookW"){
-        // 舊式掛鉤：(idHook, HookProc) 等同只掛在目前執行緒的 SetWindowsHookEx；記住 HHOOK 供 UnhookWindowsHook 以程序位址找回。
+    if(name=="SetWindowsHookA" || name=="SetWindowsHookW" || name=="NtUserSetWindowsHookAW"){
+        // 舊式掛鉤只安裝在目前執行緒，與 Ex 入口共用安裝與解除順序。
         const auto thread=thread_identifier(threads_.current);
-        auto hook=host("user32.dll",name.ends_with('A')?"SetWindowsHookExA":"SetWindowsHookExW",{u32(0),arg(1),0,thread});if(x86_)hook&=UINT32_MAX;
-        if(hook)legacy_hooks_[{threads_.current,u32(0),arg(1)}]=hook;
-        return done(hook);
+        const bool ansi=name=="NtUserSetWindowsHookAW"?u32(2)!=0:name.ends_with('A');
+        return done(host("user32.dll",ansi?"SetWindowsHookExA":"SetWindowsHookExW",{u32(0),arg(1),0,thread}));
     }
     if(name=="UnhookWindowsHook"){
-        const auto found=legacy_hooks_.find({threads_.current,u32(0),arg(1)});
-        if(found==legacy_hooks_.end()){last_error_=1404;return done(0);} // ERROR_INVALID_HOOK_HANDLE
-        const auto result=host("user32.dll","UnhookWindowsHookEx",{found->second});legacy_hooks_.erase(found);return done(result);
+        // 同一鏈可混用舊式及 Ex 註冊，依安裝順序解除最新的相符程序。
+        const auto type=static_cast<std::int32_t>(u32(0));const auto procedure=arg(1);
+        const auto indexed=legacy_hooks_.find({threads_.current,u32(0),procedure});
+        if(indexed!=legacy_hooks_.end() && gui_.hooks.contains(indexed->second))
+            return done(host("user32.dll","UnhookWindowsHookEx",{indexed->second}));
+        const auto found=std::find_if(gui_.hooks.rbegin(),gui_.hooks.rend(),[&](const auto& item){
+            const auto& hook=item.second;
+            return hook.type==type && hook.procedure==procedure && hook.thread==threads_.current;
+        });
+        if(found==gui_.hooks.rend()){last_error_=1404;return done(0);}
+        return done(host("user32.dll","UnhookWindowsHookEx",{found->first}));
     }
     if(name=="GetInputState"){
         // 佇列中有滑鼠按鍵或鍵盤訊息時回非零（GetQueueStatus 的 QS_KEY｜QS_MOUSEBUTTON 高位字）。

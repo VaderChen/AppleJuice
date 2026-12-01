@@ -409,7 +409,7 @@ void WindowsServices::discard_gui_control(std::uint64_t token){
     if(found->second.calendar && found->second.calendar->callback_active){const auto window=gui_.windows.find(found->second.message.window);if(window!=gui_.windows.end() && window->second.calendar && window->second.calendar->callback_depth)--window->second.calendar->callback_depth;}
     if(found->second.header && found->second.header->filter_buffer)gui_.control_notification_buffers.push_back(found->second.header->filter_buffer);
     if(found->second.header && found->second.header->drag_image){const auto& paint=*found->second.header;
-        rasters_.erase(paint.paint_bitmap);raster_shared_.erase(paint.paint_bitmap);gui_.bitmaps.erase(paint.paint_bitmap);gui_.contexts.erase(paint.paint_dc);gui_.dc_objects.erase(paint.paint_dc);gui_.saved_contexts.erase(paint.paint_dc);
+        rasters_.erase(paint.paint_bitmap);raster_shared_.erase(paint.paint_bitmap);gui_.bitmaps.erase(paint.paint_bitmap);erase_gui_dc(paint.paint_dc);gui_.dc_objects.erase(paint.paint_dc);gui_.saved_contexts.erase(paint.paint_dc);
     }
     if(found->second.header && found->second.header->kind==GuiControlOperation::Header::Kind::Paint && found->second.parameter){
         const auto& paint=*found->second.header;const auto window=gui_.windows.find(found->second.message.window);

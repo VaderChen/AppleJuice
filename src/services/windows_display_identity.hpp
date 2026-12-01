@@ -10,6 +10,14 @@
 #include "x64arm/unicode.hpp"
 
 namespace x64arm::display_identity {
+// 已轉小寫的 "\\.\displayN" → N（1 起算）；格式不符回 0。
+inline std::uint64_t device_index(std::u16string_view name){
+    constexpr std::u16string_view prefix=u"\\\\.\\display";
+    if(!name.starts_with(prefix) || name.size()==prefix.size() || name.size()>prefix.size()+3)return 0;
+    std::uint64_t value=0;
+    for(const auto c:name.substr(prefix.size())){if(c<u'0' || c>u'9')return 0;value=value*10+(c-u'0');}
+    return value;
+}
 // 顯示配接器列在 PCI 列舉器下：程式常以 SetupDiGetClassDevs(…, L"PCI", …) 找顯示卡，再以 DXGI 描述比對硬體 ID。
 // 廠商碼就是 DXGI 回報的 Apple，不冒充其他廠商。User32、SetupAPI、CM 與 DXGI 共用此身分。
 inline constexpr std::u16string_view instance=u"PCI\\VEN_106B&DEV_0000&SUBSYS_00000000&REV_00\\0&0&0000";

@@ -188,4 +188,7 @@ BAG(WriteRECTL)(KEY,const RECTL *r){
 
 #include "guest_propsys_bag_storage.inc"
 #include "guest_shell_browser_services.inc"
+#include "guest_shell_folder_bind.inc"
+#include "guest_shell_data_array.inc"
+#include "guest_shell_data_object.inc"
 #include "guest_shell_connection_events.inc"

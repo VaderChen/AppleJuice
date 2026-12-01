@@ -17,6 +17,7 @@ constexpr Guid stream_handler{0xab,0xb3,0xeb,0x1c,0x10,0x7c,0x9a,0x49,0xa4,0x17,
 constexpr Guid enum_handler{0x19,0x05,0xf6,0x94,0x50,0x28,0x24,0x49,0xaa,0x5a,0xd1,0x5e,0x84,0x86,0x80,0x39};
 constexpr Guid storage_enum_handler{0xe3,0xa4,0x21,0x46,0xd6,0xf0,0x73,0x47,0x8a,0x9c,0x46,0xe7,0x7b,0x17,0x48,0x40};
 constexpr Guid folder_iid{0xe6,0x14,0x02,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
+constexpr Guid data_object_iid{0x0e,0x01,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
 constexpr Guid persist_iid{0x0c,0x01,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46},persist_folder_iid{0xea,0x14,0x02,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
 constexpr Guid idlist_enum_iid{0xf2,0x14,0x02,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46},extract_icon_iid{0xfa,0x14,0x02,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
 constexpr Guid fs_folder_clsid{0xa0,0x4b,0x36,0xf3,0xb9,0x65,0xce,0x11,0xa9,0xba,0x00,0xaa,0x00,0x4a,0xe8,0x37},desktop_clsid{0x00,0x14,0x02,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
@@ -80,6 +81,9 @@ std::span<const WindowsServiceDescriptor> shell_item_service_descriptors(){
         {"shell32.dll","SHCreateShellItemArray",5,0,0,0x4},{"shell32.dll","SHCreateShellItemArrayFromIDLists",3,0,0,0x1},{"shell32.dll","SHCreateShellItemArrayFromShellItem",3},
         {"shell32.dll","SHGetIDListFromObject",2},{"shell32.dll","SHGetItemFromObject",3},{"shell32.dll","SHGetFolderPathEx",5,0,0,0x12},
         {"shell32.dll","SHGetDesktopFolder",1},{"shell32.dll","SHBindToParent",4},{"shell32.dll","SHBindToObject",5},{"shell32.dll","SHBindToFolderIDListParent",5},
+        {"shell32.dll","SHBindToFolderIDListParentEx",6},
+        {"shell32.dll","SHCreateDataObject",6,0,0,0x2},{"shell32.dll","CIDLData_CreateFromIDArray",4,0,0,0x2},
+        {"shell32.dll","SHCreateShellItemArrayFromDataObject",3},
         {"shell32.dll","SHGetDataFromIDListA",5,0,0,0x14},{"shell32.dll","SHGetDataFromIDListW",5,0,0,0x14},{"shell32.dll","SHMapPIDLToSystemImageListIndex",3},
         {"internal-shell-folder","QueryInterface",3},{"internal-shell-folder","AddRef",1},{"internal-shell-folder","Release",1},
         {"internal-shell-folder","ParseDisplayName",7},{"internal-shell-folder","EnumObjects",4,0,0,0x4},{"internal-shell-folder","BindToObject",5},{"internal-shell-folder","BindToStorage",5},
@@ -304,23 +308,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell_item(GuestState& stat
             if(storage)return no_interface;if(!(info.metadata.attributes&16U))return invalid;return folder_out(path,riid,out);};
         const auto folder_of=[&](std::uint64_t object)->std::optional<std::u16string>{if(!object)return std::u16string{};const auto found=gui_.shell_folders.find(object);if(found==gui_.shell_folders.end())return std::nullopt;return found->second.path;};
         const auto parent_of=[](const std::u16string& path){if(path.size()<=3)return std::u16string{};const auto slash=path.find_last_of(u'\\');return path.substr(0,slash<3?3:slash);};
-        const auto last_item=[&](std::uint64_t pidl)->std::uint64_t{std::uint64_t at=pidl,last=pidl;for(unsigned guard=0;guard<4096;++guard){const auto cb=memory.load(GuestAddress{at},16);if(!cb)break;last=at;at+=cb;}return last;};
         if(symbol=="SHGetDesktopFolder"){if(!arg(0))return finish(pointer_error);output(arg(0));memory.store(GuestAddress{arg(0)},bits,create_shell_folder(memory,u""));return finish(0);}
-        if(symbol=="SHBindToParent" || symbol=="SHBindToFolderIDListParent"){
-            // 繫結到 PIDL 最後一段的父資料夾，ppidlLast 指向原 PIDL 中的最後一個項目。
-            const bool root=symbol=="SHBindToFolderIDListParent";const auto pidl=arg(root?1:0),riid=arg(root?2:1),out=arg(root?3:2),last=arg(root?4:3);
-            if(last)output(last);if(!out)return finish(pointer_error);output(out);if(!pidl || !memory.load(GuestAddress{pidl},16))return finish(invalid);
-            const auto base=root?folder_of(arg(0)):std::optional<std::u16string>{std::u16string{}};if(!base)return finish(invalid);
-            const auto path=child_path(*base,pidl);if(!path)return finish(invalid);const auto status=folder_out(parent_of(*path),riid,out);
-            if(!status && last)memory.store(GuestAddress{last},bits,last_item(pidl));return finish(status);
-        }
-        if(symbol=="SHBindToObject"){
-            // (psf, pidl, pbc, riid, ppv)：psf 為 NULL 時以桌面為根；其他實作的資料夾直接轉到其 BindToObject（參數順序相同）。空 PIDL 回傳資料夾本身。
-            const auto base=folder_of(arg(0));
-            if(!base){state.rip=GuestAddress{method(memory,arg(0),5)};return std::nullopt;}
-            if(!arg(4))return finish(pointer_error);output(arg(4));
-            if(!arg(1) || !memory.load(GuestAddress{arg(1)},16))return finish(folder_out(*base,arg(3),arg(4)));
-            const auto path=child_path(*base,arg(1));if(!path)return finish(invalid);return finish(bind_path(*path,arg(3),arg(4),false));
+        if(symbol.starts_with("SHBindTo") || symbol=="SHCreateDataObject" || symbol=="CIDLData_CreateFromIDArray" ||
+           symbol=="SHCreateShellItemArrayFromDataObject"){
+            state.rip=resolve("internal-propsys-bag","Guest"+std::string(symbol));
+            return std::nullopt;
         }
         if(symbol.starts_with("SHGetDataFromIDList") || symbol=="SHMapPIDLToSystemImageListIndex"){
             const auto base=folder_of(arg(0));if(!base || !arg(1))return finish(invalid);const auto path=child_path(*base,arg(1));if(!path)return finish(invalid);
@@ -433,8 +425,22 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell_item(GuestState& stat
                 memory.store(GuestAddress{arg(3)},32,combined);return finish(0);
             }
             if(symbol=="GetUIObjectOf"){
-                // 單一子項目的 IExtractIconW 交給 SHCreateFileExtractIconW；其他 UI 物件（IContextMenu、IDataObject 等）尚無後端。
-                if(!arg(6))return finish(pointer_error);output(arg(6));if(!arg(4))return finish(invalid);if(guid(memory,arg(4))!=extract_icon_iid || d(2)!=1)return finish(no_interface);
+                if(!arg(6))return finish(pointer_error);output(arg(6));if(!arg(4))return finish(invalid);
+                const auto iid=guid(memory,arg(4));
+                if(iid==data_object_iid){
+                    if(!d(2) || !arg(3))return finish(invalid);
+                    const auto create=resolve("shell32.dll","SHCreateDataObject").value;
+                    const auto parent=base.empty()?0:shell_make_pidl(memory,base);
+                    if(!base.empty() && !parent)return finish(no_memory);
+                    // 父 PIDL 只借給本次回呼，返回或取消時由同一個 continuation 釋放。
+                    gui_.task_allocations.erase(parent);gui_.shell_pidls.erase(parent);
+                    try {
+                        start_callbacks(state,memory,{{create,{parent,d(2),arg(3),0,arg(4),arg(6)}}},
+                                        parent?Continuation::ReturnCallbackFreeHeap:Continuation::ReturnCallback,parent);
+                    }catch(...){(void)free_heap(memory,parent,state);throw;}
+                    return std::nullopt;
+                }
+                if(iid!=extract_icon_iid || d(2)!=1)return finish(no_interface);
                 const auto path=child_path(base,memory.load(GuestAddress{arg(3)},bits));if(!path)return finish(invalid);const auto info=filesystem_.information(utf16_to_utf8(*path));
                 GuestScratch temporary(*this,memory,state);const auto text=temporary.text(*path);if(!text)return finish(no_memory);
                 return finish(nested_service(state,memory,"shell32.dll","SHCreateFileExtractIconW",{text,info.error?0U:info.metadata.attributes,arg(4),arg(6)})&UINT32_MAX);
@@ -483,7 +489,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell_item(GuestState& stat
             const bool parsing=symbol=="SHCreateItemFromParsingName",name=symbol=="SHGetNameFromIDList";const auto out=arg(parsing?3:2);
             if(!out)return finish(pointer_error);memory.check(GuestAddress{out},unit,Access::Write);failure_output=out;Guid iid{};if(!name){if(!arg(parsing?2:1)){output(out);return finish(pointer_error);}iid=guid(memory,arg(parsing?2:1));}
             std::u16string path;if(parsing){if(!arg(0)){output(out);return finish(invalid);}path=canonical(read_utf16(memory,GuestAddress{arg(0)},32767),runtime_.current_directory);}
-            else {const auto pidl=gui_.shell_pidls.find(arg(0));if(pidl==gui_.shell_pidls.end() || !allocations_.contains(arg(0))){output(out);return finish(invalid);}path=pidl->second;}
+            else {auto decoded=shell_pidl_path(memory,arg(0));if(!decoded){output(out);return finish(invalid);}path=std::move(*decoded);}
             output(out);if(name)return text_output(out,display(path,d(1)));
             if(iid!=unknown && iid!=item_iid)return finish(no_interface);
             if(parsing && arg(1))return finish(0x80004001U); // 自訂 namespace bind 資料尚未實作，不能假裝已採用。

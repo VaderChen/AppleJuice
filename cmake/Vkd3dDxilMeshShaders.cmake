@@ -1025,6 +1025,48 @@ x64arm_vkd3d_patch("${X64ARM_VKD3D_MESH_SPIRV}"
   [=[    init_id = t->zero_init ? vkd3d_spirv_get_op_constant_null(builder, array_type_id) : 0;]=]
   [=[    init_id = t->zero_init && !t->x64arm_payload ? vkd3d_spirv_get_op_constant_null(builder, array_type_id) : 0;]=])
 
+# SetMeshOutputCounts 超出宣告上限（D3D12 未定義）：2026-11-30 起由「夾到上限」改為整個放棄該 meshlet（兩個數量都設為 0），
+# 資料池讀到無效內容的 meshlet 不再畫出一整批無效的頂點／圖元。既有依賴快取裡的舊版先就地升級，下方的插入修補才會判定已套用。
+file(READ "${X64ARM_VKD3D_MESH_SPIRV}" x64arm_mesh_spirv_source)
+set(x64arm_mesh_clamp_block [=[        /* Counts above the declared maxima are undefined in D3D12; the Metal copy-out loops index the
+         * threadgroup output arrays with them, so clamp to the declared limits. */
+        uint32_t type_id = spirv_get_type_id(compiler, VSIR_DATA_U32, 1);
+
+        for (i = 0; i < 2; ++i)
+        {
+            if (instruction->src[i].reg.data_type != VSIR_DATA_U32)
+                ids[i] = vkd3d_spirv_build_op_bitcast(builder, type_id, ids[i]);
+            ids[i] = vkd3d_spirv_build_op_glsl_std450_umin(builder, type_id, ids[i], spirv_compiler_get_constant_uint(compiler,
+                    i ? program->x64arm_mesh_max_primitives : program->x64arm_mesh_max_vertices));
+        }
+        vkd3d_spirv_build_op2(&builder->function_stream, SpvOpSetMeshOutputsEXT, ids[0], ids[1]);]=])
+string(FIND "${x64arm_mesh_spirv_source}" "${x64arm_mesh_clamp_block}" x64arm_mesh_clamp_found)
+if(NOT x64arm_mesh_clamp_found EQUAL -1)
+  string(REPLACE "${x64arm_mesh_clamp_block}" [=[        /* Counts above the declared maxima are undefined in D3D12; the Metal copy-out loops index the
+         * threadgroup output arrays with them. A meshlet that asks for more than the declared limits is
+         * dropped as a whole (both counts become zero) instead of emitting a clamped, invalid batch. */
+        uint32_t type_id = spirv_get_type_id(compiler, VSIR_DATA_U32, 1);
+        uint32_t bool_id = vkd3d_spirv_get_op_type_bool(builder), valid_id = 0;
+
+        for (i = 0; i < 2; ++i)
+        {
+            uint32_t within_id;
+
+            if (instruction->src[i].reg.data_type != VSIR_DATA_U32)
+                ids[i] = vkd3d_spirv_build_op_bitcast(builder, type_id, ids[i]);
+            within_id = vkd3d_spirv_build_op_tr2(builder, &builder->function_stream, SpvOpULessThanEqual, bool_id, ids[i],
+                    spirv_compiler_get_constant_uint(compiler,
+                    i ? program->x64arm_mesh_max_primitives : program->x64arm_mesh_max_vertices));
+            valid_id = valid_id ? vkd3d_spirv_build_op_tr2(builder, &builder->function_stream, SpvOpLogicalAnd,
+                    bool_id, valid_id, within_id) : within_id;
+        }
+        for (i = 0; i < 2; ++i)
+            ids[i] = vkd3d_spirv_build_op_select(builder, type_id, valid_id, ids[i],
+                    spirv_compiler_get_constant_uint(compiler, 0));
+        vkd3d_spirv_build_op2(&builder->function_stream, SpvOpSetMeshOutputsEXT, ids[0], ids[1]);]=] x64arm_mesh_spirv_source "${x64arm_mesh_spirv_source}")
+  file(WRITE "${X64ARM_VKD3D_MESH_SPIRV}" "${x64arm_mesh_spirv_source}")
+endif()
+
 x64arm_vkd3d_patch("${X64ARM_VKD3D_MESH_SPIRV}"
   [=[static void spirv_compiler_handle_instruction(struct spirv_compiler *compiler,]=]
   [=[/* x64arm: SetMeshOutputCounts and DispatchMesh (SPV_EXT_mesh_shader, cmake/Vkd3dDxilMeshShaders.cmake). */
@@ -1043,16 +1085,26 @@ static void x64arm_spirv_emit_mesh(struct spirv_compiler *compiler, const struct
     if (instruction->opcode == VSIR_OP_X64ARM_SET_MESH_OUTPUTS)
     {
         /* Counts above the declared maxima are undefined in D3D12; the Metal copy-out loops index the
-         * threadgroup output arrays with them, so clamp to the declared limits. */
+         * threadgroup output arrays with them. A meshlet that asks for more than the declared limits is
+         * dropped as a whole (both counts become zero) instead of emitting a clamped, invalid batch. */
         uint32_t type_id = spirv_get_type_id(compiler, VSIR_DATA_U32, 1);
+        uint32_t bool_id = vkd3d_spirv_get_op_type_bool(builder), valid_id = 0;
 
         for (i = 0; i < 2; ++i)
         {
+            uint32_t within_id;
+
             if (instruction->src[i].reg.data_type != VSIR_DATA_U32)
                 ids[i] = vkd3d_spirv_build_op_bitcast(builder, type_id, ids[i]);
-            ids[i] = vkd3d_spirv_build_op_glsl_std450_umin(builder, type_id, ids[i], spirv_compiler_get_constant_uint(compiler,
+            within_id = vkd3d_spirv_build_op_tr2(builder, &builder->function_stream, SpvOpULessThanEqual, bool_id, ids[i],
+                    spirv_compiler_get_constant_uint(compiler,
                     i ? program->x64arm_mesh_max_primitives : program->x64arm_mesh_max_vertices));
+            valid_id = valid_id ? vkd3d_spirv_build_op_tr2(builder, &builder->function_stream, SpvOpLogicalAnd,
+                    bool_id, valid_id, within_id) : within_id;
         }
+        for (i = 0; i < 2; ++i)
+            ids[i] = vkd3d_spirv_build_op_select(builder, type_id, valid_id, ids[i],
+                    spirv_compiler_get_constant_uint(compiler, 0));
         vkd3d_spirv_build_op2(&builder->function_stream, SpvOpSetMeshOutputsEXT, ids[0], ids[1]);
         return;
     }

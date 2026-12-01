@@ -39,22 +39,23 @@ if(symbol=="GdipGetImageAttributesAdjustedPalette"){
 }
 // ---- 共用繪製 ----
 // 來源單位換成像素：Point 3（1/72 吋）、Inch 4、Document 5（1/300 吋）、Millimeter 6 依影像 DPI；World 0、Display 1、Pixel 2 視為像素。
-const auto source_pixels=[&](const GdiplusState::Bitmap& b,std::array<double,4> r,std::uint32_t unit){
+const auto source_pixels=[&](const auto& b,std::array<double,4> r,std::uint32_t unit){
     static constexpr double per_inch[]{0,0,0,72,1,300,25.4};if(unit>6)throw std::invalid_argument("GDI+ 來源單位無效");
     if(unit>=3){for(unsigned i=0;i<4;i+=2)r[i]*=b.dpi_x/per_inch[unit];for(unsigned i=1;i<4;i+=2)r[i]*=b.dpi_y/per_inch[unit];}return r;};
 // 影像（或其中一塊像素）的實際大小換成世界座標：依影像 DPI 換成吋，再以 96 DPI 與頁面單位換算。
-const auto physical_size=[&](std::uint64_t graphics,const GdiplusState::Bitmap& b,double w,double h){const auto factor=page_factor(graphics_of(graphics));return std::array<double,2>{w*96/b.dpi_x/factor,h*96/b.dpi_y/factor};};
+const auto physical_size=[&](std::uint64_t graphics,const auto& b,double w,double h){const auto factor=page_factor(graphics_of(graphics));return std::array<double,2>{w*96/b.dpi_x/factor,h*96/b.dpi_y/factor};};
 const auto draw_image=[&](std::uint64_t graphics,const GdiplusState::Bitmap& b,const std::array<std::array<double,2>,3>& points,const std::array<double,4>& src,const GdiplusImageAttributes* attributes)->std::uint32_t{
     const auto found=g.graphics.find(graphics);if(found==g.graphics.end() || !gui_.contexts.contains(found->second))return invalid_parameter;if(b.lock)return wrong_state;
     if(!(src[2]>0) || !(src[3]>0))return ok;
     const auto m=device_of(graphics);std::array<std::array<double,2>,4> d{};for(unsigned i=0;i<3;++i)d[i]=gui_point(m,points[i][0],points[i][1]);
     const std::array<double,2> e1{d[1][0]-d[0][0],d[1][1]-d[0][1]},e2{d[2][0]-d[0][0],d[2][1]-d[0][1]};d[3]={d[1][0]+e2[0],d[1][1]+e2[1]};
     const auto det=e1[0]*e2[1]-e1[1]*e2[0];if(det==0)return ok;
-    const auto& info=g.graphics_state[graphics];const auto surface=raster_surface(memory,found->second);if(!surface)return generic_error;
+    const auto& info=g.graphics_state[graphics];const auto surface=info.recording?std::shared_ptr<RasterSurface>{}:raster_surface(memory,found->second);
+    if(!surface && !info.recording)return generic_error;
     // 需要的來源視窗（雙線性取樣多取一圈）。
     const auto x0=static_cast<std::int64_t>(std::floor(src[0]))-1,y0=static_cast<std::int64_t>(std::floor(src[1]))-1,x1=static_cast<std::int64_t>(std::ceil(src[0]+src[2]))+1,y1=static_cast<std::int64_t>(std::ceil(src[1]+src[3]))+1;
     const auto integral=[](double v){return std::abs(v-std::round(v))<1e-6;};
-    const bool fast=!attributes && !info.clip && e1[1]==0 && e2[0]==0 && e1[0]>0 && e2[1]>0 && integral(d[0][0]) && integral(d[0][1]) && integral(d[3][0]) && integral(d[3][1]) &&
+    const bool fast=surface && !attributes && !info.clip && e1[1]==0 && e2[0]==0 && e1[0]>0 && e2[1]>0 && integral(d[0][0]) && integral(d[0][1]) && integral(d[3][0]) && integral(d[3][1]) &&
         integral(src[0]) && integral(src[1]) && integral(src[2]) && integral(src[3]) && src[0]>=0 && src[1]>=0 && src[0]+src[2]<=b.width && src[1]+src[3]<=b.height;
     if(fast){
         const auto sx=static_cast<std::uint32_t>(std::lround(src[0])),sy=static_cast<std::uint32_t>(std::lround(src[1])),sw=static_cast<std::uint32_t>(std::lround(src[2])),sh=static_cast<std::uint32_t>(std::lround(src[3]));
@@ -105,42 +106,49 @@ const auto draw_image=[&](std::uint64_t graphics,const GdiplusState::Bitmap& b,c
     return paint_region(graphics,shader,native_path_region(outline,1),1);
 };
 const auto rect_points=[](double x,double y,double w,double h){return std::array<std::array<double,2>,3>{{{x,y},{x+w,y},{x,y+h}}};};
-if(symbol=="GdipDrawImage" || symbol=="GdipDrawImageI" || symbol=="GdipDrawImageRect" || symbol=="GdipDrawImageRectI"){
-    // DrawImage(x, y) 以影像實際大小繪製；DrawImageRect 縮放到指定矩形。
-    const auto& b=image_of(arg(1));const bool integer=symbol.ends_with('I'),rectangle=symbol.find("Rect")!=symbol.npos;const auto x=coordinate(2,integer),y=coordinate(3,integer);
-    const auto size=rectangle?std::array<double,2>{coordinate(4,integer),coordinate(5,integer)}:physical_size(arg(0),b,b.width,b.height);
-    return finish(draw_image(arg(0),b,rect_points(x,y,size[0],size[1]),{0,0,static_cast<double>(b.width),static_cast<double>(b.height)},nullptr));
-}
-if(symbol=="GdipDrawImagePoints" || symbol=="GdipDrawImagePointsI"){
-    // 三點：左上、右上、左下。
-    const auto& b=image_of(arg(1));if(!arg(2) || s32(3)!=3)return finish(invalid_parameter);const auto p=point_array(arg(2),3,symbol.ends_with('I'));
-    return finish(draw_image(arg(0),b,{{p[0],p[1],p[2]}},{0,0,static_cast<double>(b.width),static_cast<double>(b.height)},nullptr));
-}
-if(symbol=="GdipDrawImagePointRect" || symbol=="GdipDrawImagePointRectI"){
-    // (x, y, srcx, srcy, srcwidth, srcheight, srcUnit)：來源區塊以實際大小繪製。
-    const auto& b=image_of(arg(1));const bool integer=symbol.ends_with('I');
-    const auto src=source_pixels(b,{coordinate(4,integer),coordinate(5,integer),coordinate(6,integer),coordinate(7,integer)},u32(8));const auto size=physical_size(arg(0),b,src[2],src[3]);
-    return finish(draw_image(arg(0),b,rect_points(coordinate(2,integer),coordinate(3,integer),size[0],size[1]),src,nullptr));
-}
-if(symbol=="GdipDrawImageRectRect" || symbol=="GdipDrawImageRectRectI"){
-    // (dst x, y, w, h, src x, y, w, h, srcUnit, attributes, callback, data)
-    const auto& b=image_of(arg(1));const bool integer=symbol.ends_with('I');const auto* attributes=arg(11)?&attributes_of(arg(11)):nullptr;
-    const auto src=source_pixels(b,{coordinate(6,integer),coordinate(7,integer),coordinate(8,integer),coordinate(9,integer)},u32(10));
-    return finish(draw_image(arg(0),b,rect_points(coordinate(2,integer),coordinate(3,integer),coordinate(4,integer),coordinate(5,integer)),src,attributes));
-}
-if(symbol=="GdipDrawImagePointsRect" || symbol=="GdipDrawImagePointsRectI"){
-    // (points, count, src x, y, w, h, srcUnit, attributes, callback, data)
-    const auto& b=image_of(arg(1));const bool integer=symbol.ends_with('I');if(!arg(2) || s32(3)!=3)return finish(invalid_parameter);
-    const auto p=point_array(arg(2),3,integer);const auto* attributes=arg(9)?&attributes_of(arg(9)):nullptr;
-    const auto src=source_pixels(b,{coordinate(4,integer),coordinate(5,integer),coordinate(6,integer),coordinate(7,integer)},u32(8));
-    return finish(draw_image(arg(0),b,{{p[0],p[1],p[2]}},src,attributes));
-}
-if(symbol=="GdipDrawImageFX"){
-    // (image, source, xForm, effect, attributes, srcUnit)：來源矩形（預設整張）經 xForm 變換後即目的位置；效果物件尚未建立任何實例。
-    const auto& b=image_of(arg(1));if(arg(4))return finish(invalid_parameter);const auto* attributes=arg(5)?&attributes_of(arg(5)):nullptr;
-    auto src=arg(2)?rect_array(arg(2),1,false)[0]:std::array<double,4>{0,0,static_cast<double>(b.width),static_cast<double>(b.height)};src=source_pixels(b,src,u32(6));
-    auto points=rect_points(src[0],src[1],src[2],src[3]);if(arg(3)){const auto& m=matrix_of(arg(3));for(auto& p:points){const auto q=gui_point(m,p[0],p[1]);p={q[0],q[1]};}}
-    return finish(draw_image(arg(0),b,points,src,attributes));
+#include "gdiplus_metafile_playback.inc"
+if(symbol.starts_with("GdipDrawImage")){
+    const auto graphics=arg(0),image=arg(1);
+    if(!g.graphics.contains(graphics))return finish(invalid_parameter);
+    const auto meta=g.metafiles.find(image);
+    const auto* bitmap=meta==g.metafiles.end()?&image_of(image):nullptr;
+    struct Resolution {double dpi_x,dpi_y;};
+    const Resolution resolution=bitmap?Resolution{bitmap->dpi_x,bitmap->dpi_y}:Resolution{meta->second.header.dpi_x,meta->second.header.dpi_y};
+    std::array<double,4> src;
+    if(bitmap)src={0,0,static_cast<double>(bitmap->width),static_cast<double>(bitmap->height)};
+    else std::ranges::copy(meta->second.bounds,src.begin());
+    const bool integer=symbol.ends_with('I');
+    const bool points=symbol.starts_with("GdipDrawImagePoints");
+    const bool rect=symbol.starts_with("GdipDrawImageRect");
+    const bool cropped=symbol.starts_with("GdipDrawImagePointRect") || symbol.starts_with("GdipDrawImageRectRect") ||
+                       symbol.starts_with("GdipDrawImagePointsRect");
+    std::array<std::array<double,2>,3> dest;
+    std::uint64_t attributes=0,abort=0,user=0;
+    if(symbol=="GdipDrawImageFX"){
+        if(arg(4))return finish(invalid_parameter);
+        if(arg(2))src=source_pixels(resolution,rect_array(arg(2),1,false)[0],u32(6));
+        else if(u32(6)>6)return finish(invalid_parameter);
+        dest=rect_points(src[0],src[1],src[2],src[3]);
+        if(arg(3))for(auto& point:dest)point=gui_point(matrix_of(arg(3)),point[0],point[1]);
+        attributes=arg(5);
+    }else{
+        if(cropped){
+            const unsigned first=rect?6:4;
+            src=source_pixels(resolution,{coordinate(first,integer),coordinate(first+1,integer),
+                                        coordinate(first+2,integer),coordinate(first+3,integer)},u32(first+4));
+            if(rect || points){attributes=arg(first+5);abort=arg(first+6);user=arg(first+7);}
+        }
+        if(points){
+            if(!arg(2) || s32(3)!=3)return finish(invalid_parameter);
+            const auto p=point_array(arg(2),3,integer);dest={p[0],p[1],p[2]};
+        }else{
+            const auto size=rect?std::array<double,2>{coordinate(4,integer),coordinate(5,integer)}:physical_size(graphics,resolution,src[2],src[3]);
+            dest=rect_points(coordinate(2,integer),coordinate(3,integer),size[0],size[1]);
+        }
+    }
+    const auto* colors=attributes?&attributes_of(attributes):nullptr;
+    if(!bitmap)return replay_metafile(graphics,image,dest,src,colors,0,abort,user);
+    return finish(draw_image(graphics,*bitmap,dest,src,colors));
 }
 // ---- CachedBitmap：建立時複製像素；繪製只允許平移的世界變換 ----
 if(symbol=="GdipCreateCachedBitmap"){

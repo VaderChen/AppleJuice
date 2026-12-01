@@ -5,17 +5,20 @@
 namespace x64arm::crt_std_new {
 inline constexpr std::string_view set_handler="?set_new_handler@std@@YAP6AXXZP6AXXZ@Z";
 inline constexpr std::string_view reset_handler="?set_new_handler@std@@YAP6AXXZH@Z";
-struct NewOverload { std::string_view x86, x64; };
+struct NewOverload { std::string_view x86, x64; unsigned arguments; };
 inline constexpr NewOverload allocation_overloads[]{
-    {"??2@YAPAXI@Z","??2@YAPEAX_K@Z"}, {"??_U@YAPAXI@Z","??_U@YAPEAX_K@Z"}
+    {"??2@YAPAXI@Z","??2@YAPEAX_K@Z",1}, {"??_U@YAPAXI@Z","??_U@YAPEAX_K@Z",1},
+    {"??2@YAPAXIHPBDH@Z","??2@YAPEAX_KHPEBDH@Z",4}, {"??_U@YAPAXIHPBDH@Z","??_U@YAPEAX_KHPEBDH@Z",4}
 };
 struct Provider {
     std::string_view library, crt, prefix;
     unsigned slot;
-    bool has_reset, win32_only;
+    bool has_reset;
+    unsigned version;
+    bool supports(const NewOverload& op) const {return op.arguments==1 || version>=80;}
 };
 inline constexpr Provider providers[]{
-#define CRT_STD_NEW(tag, library, crt, slot, reset, win32) {library,crt,#tag "_",slot,reset,win32},
+#define CRT_STD_NEW(tag, library, crt, slot, reset, version) {library,crt,#tag "_",slot,reset,version},
 #include "crt_std_new_handlers.inc"
 #undef CRT_STD_NEW
 };
@@ -40,14 +43,15 @@ struct Binding {
 inline Binding bind(std::string_view dll,std::string_view symbol,bool x86) {
     if(symbol==set_handler || symbol==reset_handler) {
         if(const auto* p=library(dll)){
-            if((p->win32_only && !x86) || (symbol==reset_handler && !p->has_reset))return {p,{}};
+            if((p->version<80 && !x86) || (symbol==reset_handler && !p->has_reset))return {p,{}};
             return {p,symbol==set_handler?"std_set_handler":"std_reset_handler"};
         }
     } else if(symbol.starts_with("??")) {
         for(const auto& name:allocation_overloads){
             if(symbol!=name.x86 && symbol!=name.x64)continue;
             if(const auto* p=runtime(dll)){
-                if((p->win32_only && !x86) || symbol!=(x86?name.x86:name.x64))return {p,{},true};
+                if((p->version<80 && !x86) || !p->supports(name) || symbol!=(x86?name.x86:name.x64))return {p,{},true};
+                // 發行 CRT 的四參數 cdecl 入口由呼叫端清理，檔名、行號與區塊類別只在偵錯 CRT 中保存。
                 return {p,"cpp_new",true};
             }
         }

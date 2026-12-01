@@ -1,0 +1,13 @@
+// OID 的編碼、字串、固定及串列表示法。
+ASN1_API(ASN1BERDecEoid, 12)
+ASN1_API(ASN1BERDecObjectIdentifier, 12)
+ASN1_API(ASN1BERDecObjectIdentifier2, 12)
+ASN1_API(ASN1BERDotVal2Eoid, 12)
+ASN1_API(ASN1BEREncEoid, 12)
+ASN1_API(ASN1BEREncObjectIdentifier, 12)
+ASN1_API(ASN1BEREncObjectIdentifier2, 12)
+ASN1_API(ASN1BEREoid2DotVal, 12)
+ASN1_API(ASN1BEREoid_free, 4)
+ASN1_API(ASN1objectidentifier2_cmp, 8)
+ASN1_API(ASN1objectidentifier_cmp, 8)
+ASN1_API(ASN1objectidentifier_free, 4)

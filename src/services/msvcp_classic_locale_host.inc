@@ -34,6 +34,14 @@
         const auto unlock=ver==60?resolve(dll,x86_?"??1_Lockit@std@@QAE@XZ":"??1_Lockit@std@@QEAA@XZ").value:
                                     resolve("crt","_unlock_locales").value;
         const auto imp_table=ver>=120?msvcp100_->runtimes[ver==120].locimp_table14:(ver==80 || ver==90)?builtin_constant_address(dll,msvcp_classic::vtable).value:profile.table;
+        // VC10／VC11 的 locale::_Init()／classic()：全域 locale 已建立時只回傳現有指標（官方實作在 _Lockit 內做同一個讀取）。服務本身已由
+        // 協調者序列化，不必為了取鎖啟動客體回呼與巢狀續行（每次約 45 µs；Tales of Symphonia 每幀約 210 次，占每幀近 10 ms）。
+        // 尚未建立、要調整引用計數或其他操作照舊走完整路徑。X64ARM_MSVCP_LOCALE_INIT_FAST=0 關閉。
+        if(compact && (op==Op::Init || op==Op::Classic)){
+            static const bool fast=[] {const auto* value=std::getenv("X64ARM_MSVCP_LOCALE_INIT_FAST");return !value || std::string_view(value)!="0";}();
+            const auto global=ver==100?msvcp100_->global:msvcp100_->stream_global11;
+            if(fast && global){call.return_to(state,op==Op::Classic?profile.object:global);return {};}
+        }
         return nested_continuation(state,memory,"classic locale",
             [=,this,&profile](GuestState& cpu,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
                 struct Lookup : msvcp_streambuf::HostMemory {unsigned byte(Word at)const{return read_unit(at,1);}};

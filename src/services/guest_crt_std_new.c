@@ -5,19 +5,20 @@ typedef int (__cdecl *NewHandler)(Size);
 #include "crt_new_handler_layout.h"
 extern NewHandler new_handlers[new_provider_count];
 __declspec(dllimport) void __stdcall Sleep(unsigned);
+__declspec(dllimport) void* __stdcall GetProcessHeap(void);
+__declspec(dllimport) void* __stdcall HeapAlloc(void*,unsigned,Size);
 
-typedef void* (__cdecl *Allocate)(Size);
 typedef void (__cdecl *ThrowBadAlloc)(unsigned);
-ENTRY __attribute__((section(".rdata$stdnew"))) const volatile Allocate cppNewAllocators[new_provider_count]={0};
 ENTRY __attribute__((section(".rdata$stdthrow"))) const volatile ThrowBadAlloc cppNewFailure=0;
-static void* allocate_cpp(unsigned slot,Size size) {
-    if(!size)size=1;
+static void* allocate_cpp(unsigned slot,unsigned version,Size size) {
+    void* heap=GetProcessHeap();
     for(;;){
-        void* block=cppNewAllocators[slot](size);
+        /* 直接使用 CRT 共用的程序 heap，malloc 的 _new_mode 不參與 C++ 重試。 */
+        void* block=HeapAlloc(heap,0,size?size:1);
         if(block)return block;
         NewHandler handler=__atomic_load_n(new_handlers+slot,__ATOMIC_ACQUIRE);
         if(!handler || !handler(size)){
-            cppNewFailure(slot);
+            if(version>=80)cppNewFailure(slot);
             return 0;
         }
     }
@@ -38,7 +39,7 @@ static StdNewHandler set_std_handler(unsigned slot, StdNewHandler next, NewHandl
 #define STD_RESET_false(tag,slot)
 #define STD_RESET_true(tag,slot) \
     ENTRY StdNewHandler __cdecl tag##_std_reset_handler(int zero) {(void)zero;return set_std_handler(slot,0,0);}
-#define CRT_STD_NEW(tag, library, crt, slot, reset, win32) \
+#define CRT_STD_NEW(tag, library, crt, slot, reset, version) \
     _Static_assert(slot<new_provider_count,"CRT new-handler slot"); \
     static int __cdecl tag##_std_adapter(Size unused) { \
         (void)unused; \
@@ -48,6 +49,6 @@ static StdNewHandler set_std_handler(unsigned slot, StdNewHandler next, NewHandl
     } \
     ENTRY StdNewHandler __cdecl tag##_std_set_handler(StdNewHandler next) {return set_std_handler(slot,next,tag##_std_adapter);} \
     STD_RESET_##reset(tag,slot) \
-    ENTRY void* __cdecl tag##_cpp_new(Size size) {return allocate_cpp(slot,size);}
+    ENTRY void* __cdecl tag##_cpp_new(Size size) {return allocate_cpp(slot,version,size);}
 #include "crt_std_new_handlers.inc"
 #undef CRT_STD_NEW

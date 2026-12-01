@@ -88,7 +88,10 @@ State::File parse_file(std::u16string path,std::span<const std::uint8_t> bytes,s
     for(std::size_t at=0;at<=text.size();){
         const auto stop=text.find(u'\n',at),end=stop==text.npos?text.size():stop;auto line=text.substr(at,end-at);at=end+1;++number;
         if(!line.empty() && line.back()==u'\r')line.pop_back();
-        bool quote=false;for(std::size_t i=0;i<line.size();++i){if(line[i]==u'"')quote=!quote;else if(line[i]==u';' && !quote){line.resize(i);break;}}
+        // ODBC 安裝媒體的區段名稱可含分號，例如以多個副檔名描述同一個驅動程式。
+        const auto first=line.find_first_not_of(u" \t");
+        const auto section_end=first!=line.npos && line[first]==u'['?line.find(u']',first+1):line.npos;
+        bool quote=false;for(std::size_t i=section_end==line.npos?0:section_end+1;i<line.size();++i){if(line[i]==u'"')quote=!quote;else if(line[i]==u';' && !quote){line.resize(i);break;}}
         line=driver_store::trim(std::move(line));
         if(!line.empty() && line.back()==u'\\'){line.pop_back();if(pending.empty())continued_from=number;pending+=line;if(stop!=text.npos)continue;line.clear();}
         if(!pending.empty()){line=pending+line;pending.clear();}else continued_from=number;

@@ -23,6 +23,7 @@ std::uint64_t method(const GuestMemory& memory,std::uint64_t object,unsigned ind
 }
 
 std::optional<std::uint64_t> WindowsServices::com_apartment(std::uint64_t thread) const {
+    if(auto entered=runtime_.com_contexts.entered_apartment(thread))return entered;
     const auto found=gui_.com_initializations.find(thread);
     if(found==gui_.com_initializations.end() || found->second<16)return std::nullopt;
     return (found->second&2U)?thread:0;

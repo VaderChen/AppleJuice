@@ -21,6 +21,9 @@ std::span<const WindowsServiceDescriptor> mscms_service_descriptors(){
         {"mscms.dll","RegisterCMMA",3},{"mscms.dll","RegisterCMMW",3},{"mscms.dll","UnregisterCMMA",2},{"mscms.dll","UnregisterCMMW",2},{"mscms.dll","SelectCMM",1},
         {"mscms.dll","WcsGetDefaultColorProfile",7},{"mscms.dll","WcsGetDefaultColorProfileSize",6},{"mscms.dll","WcsEnumColorProfilesSize",3},
         {"mscms.dll","WcsGetDefaultRenderingIntent",2},{"mscms.dll","WcsGetUsePerUserProfiles",3},{"mscms.dll","WcsGetCalibrationManagementState",1},
+        {"mscms.dll","WcsSetDefaultRenderingIntent",2},{"mscms.dll","WcsSetUsePerUserProfiles",3},{"mscms.dll","WcsSetCalibrationManagementState",1},
+        {"mscms.dll","WcsAssociateColorProfileWithDevice",3},{"mscms.dll","WcsDisassociateColorProfileFromDevice",3},
+        {"mscms.dll","WcsSetDefaultColorProfile",6},{"mscms.dll","WcsEnumColorProfiles",5},
         {"mscms.dll","CreateProfileFromLogColorSpaceA",2},{"mscms.dll","CreateProfileFromLogColorSpaceW",2},{"mscms.dll","DllCanUnloadNow",0},
     };return table;
 }
@@ -128,18 +131,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_mscms(GuestState& state,Gue
             // LCS_CALIBRATED_RGB 以端點與 gamma 產生矩陣／TRC 設定檔，LCS_sRGB／LCS_WINDOWS_COLOR_SPACE 產生 sRGB；以 GlobalAlloc 交回，呼叫端 GlobalFree。
             if(!arg(0) || !arg(1))return fail(87);std::array<std::uint32_t,17> fields{};for(unsigned i=0;i<17;++i)fields[i]=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(0)+i*4},32));
             if(fields[0]!=0x50534f43)return fail(87);
-            IccRgbParameters parameters;
-            if(fields[3]==lcs_srgb || fields[3]==lcs_windows_color_space)parameters=icc_srgb_parameters();
-            else if(fields[3]==lcs_calibrated_rgb){
-                for(unsigned c=0;c<3;++c)for(unsigned i=0;i<3;++i)parameters.colorants[c][i]=static_cast<std::int32_t>(fields[5+c*3+i])/1073741824.0;
-                for(unsigned i=0;i<3;++i){parameters.gamma[i]=fields[14+i]/65536.0;if(parameters.gamma[i]<=0)return fail(87);}
-                for(unsigned i=0;i<3;++i)parameters.white[i]=parameters.colorants[0][i]+parameters.colorants[1][i]+parameters.colorants[2][i];
-                parameters.description="Calibrated RGB";
-            }else return fail(87);
-            // LCS_GM_BUSINESS→飽和度、GRAPHICS→相對色度、IMAGES→感知、ABS_COLORIMETRIC→絕對色度。
-            parameters.intent=fields[4]==1?2U:fields[4]==2?1U:fields[4]==8?3U:0U;
-            const auto bytes=icc_rgb_profile(parameters);const auto block=nested_service(state,memory,"kernel32.dll","GlobalAlloc",{0,bytes.size()});if(!block)return fail(8);
-            memory.write(GuestAddress{block},bytes);memory.store(GuestAddress{arg(1)},bits,block);return finish(1);
+            const auto bytes=icc_logical_rgb(fields);if(!bytes)return fail(87);
+            const auto block=nested_service(state,memory,"kernel32.dll","GlobalAlloc",{0,bytes->size()});if(!block)return fail(8);
+            memory.write(GuestAddress{block},*bytes);memory.store(GuestAddress{arg(1)},bits,block);return finish(1);
         }
         // 以下為裝置與系統層級的管理；第一個參數多為 pMachineName，只支援本機。
         const bool machine=name.starts_with("GetColorDirectory") || name.starts_with("InstallColorProfile") || name.starts_with("UninstallColorProfile") || name.starts_with("AssociateColorProfile") ||
@@ -160,39 +154,94 @@ std::optional<std::uint32_t> WindowsServices::invoke_mscms(GuestState& state,Gue
             const auto id=static_cast<std::uint32_t>(arg(0));if(id!=0x57696e20 && !store.cmm(id))return fail(icm_error_invalid_cmm);
             char16_t value[5]{};for(unsigned i=0;i<4;++i)value[i]=static_cast<char16_t>((id>>(24-8*i))&0xffU);return finish(store.write_string(u"Settings",u"SelectedCMM",value));
         }
-        if(name.starts_with("EnumColorProfiles") || name=="WcsEnumColorProfilesSize"){
+        const auto scope_value=static_cast<std::uint32_t>(arg(0));
+        const auto scope=static_cast<IcmScope>(scope_value);
+        const auto elevated=[&]{
+            initialize_tokens();
+            return runtime_.token_objects.at(effective_token_id()).integrity>=0x3000U &&
+                   nested_service(state,memory,"shell32.dll","IsUserAnAdmin",{})!=0;
+        };
+        if(name=="WcsAssociateColorProfileWithDevice" || name=="WcsDisassociateColorProfileFromDevice"){
+            if(scope_value>1 || !arg(1) || !arg(2))return fail(87);
+            if(scope==IcmScope::System && !elevated())return fail(5);
+            const auto file=text(arg(1),true),device=text(arg(2),true);
+            if(file.empty() || device.empty())return fail(87);
+            if(!store.installed(file))return fail(icm_error_profile_not_found);
+            const auto info=store.profile_info(icm_profile_path(icm_file_part(file)));if(!info)return finish(0);
+            if(info->type>1)return fail(icm_error_invalid_profile);
+            return finish(name=="WcsAssociateColorProfileWithDevice"?store.associate(file,device,false,scope):store.disassociate(file,device,scope));
+        }
+        if(name.starts_with("EnumColorProfiles") || name.starts_with("WcsEnumColorProfiles")){
             // ENUMTYPE {dwSize, dwVersion, dwFields, pDeviceName, dwMediaType, dwDitheringMode, dwResolution[2], dwCMMType, dwClass, dwDataColorSpace, dwConnectionSpace,
             // dwSignature, dwPlatform, dwProfileFlags, dwManufacturer, dwModel, dwAttributes[2], dwRenderingIntent, dwCreator, dwDeviceClass}：輸出為檔名的 multi-sz。
-            const bool size_only=name=="WcsEnumColorProfilesSize",unicode=wide || size_only;const auto record=arg(1);if(!record)return fail(87);
+            const bool wcs=name.starts_with("Wcs"),size_only=name=="WcsEnumColorProfilesSize",unicode=wide || wcs;
+            const auto record=arg(1);if(!record || (wcs && scope_value>1))return fail(87);
+            if(wcs && (memory.load(GuestAddress{record},32)<(x86_?88U:96U) || memory.load(GuestAddress{record+4},32)!=0x300))return fail(87);
             const auto fields=static_cast<std::uint32_t>(memory.load(GuestAddress{record+8},32));const auto device=memory.load(GuestAddress{record+(x86_?12U:16U)},bits);const auto base=x86_?16U:24U;
             const auto field=[&](unsigned at){return static_cast<std::uint32_t>(memory.load(GuestAddress{record+base+at},32));};
-            std::vector<std::u16string> candidates;if((fields&1U) && device)candidates=store.associations(text(device,unicode));else candidates=store.registered();
+            std::vector<std::u16string> candidates;
+            if(fields&1U){
+                if(!device)return fail(87);
+                const auto dev=text(device,unicode);
+                if(!wcs || scope==IcmScope::System || store.per_user(dev))candidates=store.associations(dev,wcs?scope:IcmScope::System);
+            }else candidates=store.registered();
             // 媒體、混色與解析度需要印表機 DEVMODE，設定檔標頭沒有對應欄位，不參與比對。
             static constexpr std::array<std::tuple<std::uint32_t,unsigned,unsigned>,12> header_fields{{{0x10,16,4},{0x20,20,12},{0x40,24,16},{0x80,28,20},{0x100,32,36},{0x200,36,40},{0x400,40,44},{0x800,44,48},{0x1000,48,52},{0x4000,60,64},{0x8000,64,80},{0x10000,68,12}}};
             std::vector<std::u16string> matched;
             for(const auto& file:candidates){
-                const auto bytes=store.read_profile(icm_profile_path(file));if(!bytes)continue;bool ok=true;
-                for(const auto& [bit,at,offset]:header_fields)if((fields&bit) && field(at)!=icc_u32(*bytes,offset))ok=false;
-                if((fields&0x2000U) && (field(52)!=icc_u32(*bytes,56) || field(56)!=icc_u32(*bytes,60)))ok=false;
+                const auto info=store.profile_info(icm_profile_path(file));if(!info)continue;bool ok=true;
+                for(const auto& [bit,at,offset]:header_fields)if((fields&bit) && field(at)!=icc_u32(info->header,offset))ok=false;
+                if((fields&0x2000U) && (field(52)!=icc_u32(info->header,56) || field(56)!=icc_u32(info->header,60)))ok=false;
                 if(ok)matched.push_back(file);
             }
             std::vector<std::uint8_t> bytes;for(const auto& file:matched){const auto item=encode(file,unicode);bytes.insert(bytes.end(),item.begin(),item.end());}bytes.resize(bytes.size()+(unicode?2:1));
+            if(wcs && matched.empty())bytes.resize(4);
             if(size_only){if(!arg(2))return fail(87);memory.store(GuestAddress{arg(2)},32,bytes.size());return finish(1);}
+            if(wcs){
+                if(!arg(2))return fail(87);
+                if(static_cast<std::uint32_t>(arg(3))<bytes.size())return fail(122);
+                if(arg(4))memory.check(GuestAddress{arg(4)},4,Access::Write);
+                memory.write(GuestAddress{arg(2)},bytes);
+                if(arg(4))memory.store(GuestAddress{arg(4)},32,matched.size());
+                return finish(1);
+            }
             if(arg(4))memory.store(GuestAddress{arg(4)},32,matched.size());return output(arg(2),arg(3),bytes);
         }
-        if(name.starts_with("WcsGetDefaultColorProfile")){
-            // {scope, pDeviceName, cptColorProfileType, cpstColorProfileSubType, dwProfileID, cbProfileName／pcbProfileName[, pProfileName]}：只有 ICC 設定檔（CPT_ICC 0）；
-            // 沒有裝置名稱時為系統預設 sRGB。回傳檔名（UTF-16）。
-            if(static_cast<std::uint32_t>(arg(2))!=0)return fail(2);const auto device=arg(1)?read_utf16(memory,GuestAddress{arg(1)}):std::u16string{};
-            const auto path=device.empty()?store.standard_profile(lcs_srgb):store.device_default(device);if(!path)return fail(2);const auto bytes=utf16_bytes(icm_file_part(*path));
+        if(name.starts_with("WcsGetDefaultColorProfile") || name=="WcsSetDefaultColorProfile"){
+            if(scope_value>1)return fail(87);
+            const auto device=arg(1)?text(arg(1),true):std::u16string{};
+            const auto type=static_cast<std::uint32_t>(arg(2)),subtype=static_cast<std::uint32_t>(arg(3)),id=static_cast<std::uint32_t>(arg(4));
+            if(arg(1) && device.empty())return fail(87);
+            if(name=="WcsSetDefaultColorProfile"){
+                if(scope==IcmScope::System && !elevated())return fail(5);
+                return finish(store.set_default(scope,device,type,subtype,id,arg(5)?std::optional{text(arg(5),true)}:std::nullopt));
+            }
+            const auto file=store.default_profile(scope,device,type,subtype,id);if(!file)return finish(0);const auto bytes=utf16_bytes(*file);
             if(name.ends_with("Size")){if(!arg(5))return fail(87);memory.store(GuestAddress{arg(5)},32,bytes.size());return finish(1);}
             if(!arg(6))return fail(87);if(static_cast<std::uint32_t>(arg(5))<bytes.size())return fail(122);memory.write(GuestAddress{arg(6)},bytes);return finish(1);
         }
-        if(name=="WcsGetDefaultRenderingIntent"){if(!arg(1))return fail(87);memory.store(GuestAddress{arg(1)},32,store.read_number(u"Settings",u"DefaultRenderingIntent").value_or(0));return finish(1);}
+        if(name=="WcsGetDefaultRenderingIntent"){
+            if(scope_value>1 || !arg(1))return fail(87);
+            const auto intent=store.read_number(u"Settings",u"DefaultRenderingIntent",scope);
+            if(!intent && scope==IcmScope::User)return fail(2);
+            memory.store(GuestAddress{arg(1)},32,intent.value_or(0));return finish(1);
+        }
+        if(name=="WcsSetDefaultRenderingIntent"){
+            const auto intent=static_cast<std::uint32_t>(arg(1));if(scope_value>1 || (intent>3 && intent!=UINT32_MAX))return fail(87);
+            if(scope==IcmScope::System && !elevated())return fail(5);
+            if(intent==UINT32_MAX)return finish(store.remove(u"Settings",u"DefaultRenderingIntent",scope));
+            return finish(store.write_number(u"Settings",u"DefaultRenderingIntent",intent,scope));
+        }
         if(name=="WcsGetCalibrationManagementState"){if(!arg(0))return fail(87);memory.store(GuestAddress{arg(0)},32,store.read_number(u"Settings",u"CalibrationManagement").value_or(0)!=0);return finish(1);}
-        if(name=="WcsGetUsePerUserProfiles"){
-            // 依裝置保存於 ICM\UsePerUserProfiles；沙箱的使用者與系統設定檔共用同一份儲存，預設為 FALSE。
-            if(!arg(0) || !arg(2))return fail(87);memory.store(GuestAddress{arg(2)},32,store.read_number(u"UsePerUserProfiles",read_utf16(memory,GuestAddress{arg(0)})).value_or(0)!=0);return finish(1);
+        if(name=="WcsSetCalibrationManagementState"){
+            if(!elevated())return fail(5);
+            return finish(store.write_number(u"Settings",u"CalibrationManagement",static_cast<std::uint32_t>(arg(0))!=0));
+        }
+        if(name=="WcsGetUsePerUserProfiles" || name=="WcsSetUsePerUserProfiles"){
+            if(!arg(0))return fail(87);
+            const auto device=text(arg(0),true);if(!store.matches_device_class(device,static_cast<std::uint32_t>(arg(1))))return fail(87);
+            if(name=="WcsSetUsePerUserProfiles")return finish(store.set_per_user(device,static_cast<std::uint32_t>(arg(2))!=0));
+            if(!arg(2))return fail(87);memory.store(GuestAddress{arg(2)},32,store.per_user(device));return finish(1);
         }
         return fail(50);
     }catch(const MemoryFault&){return fail(998);}catch(const std::bad_alloc&){return fail(8);}catch(const std::invalid_argument&){return fail(icm_error_invalid_profile);}

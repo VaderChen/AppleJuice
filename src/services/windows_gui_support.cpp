@@ -7,6 +7,7 @@
 #include "window_class_name.hpp"
 #include "shared_window_order.hpp"
 #include "x64arm/windows_services.hpp"
+#include "windows_icm_store.hpp"
 #include "windows_display_scale.h"
 #include "x64arm/windows_icon.hpp"
 #include "windows_slist.hpp"
@@ -106,7 +107,7 @@ std::span<const WindowsServiceDescriptor> gui_service_descriptors(){
         {"user32.dll","MessageBoxA",4},{"user32.dll","MessageBoxW",4},
         {"user32.dll","MessageBoxIndirectA",1},{"user32.dll","MessageBoxIndirectW",1},{"user32.dll","MessageBeep",1},
         {"user32.dll","MessageBoxTimeoutA",6,0,0,0x38},{"user32.dll","MessageBoxTimeoutW",6,0,0,0x38},
-        {"comctl32.dll","MakeDragList",1},{"comctl32.dll","LBItemFromPt",3},{"comctl32.dll","DrawInsert",3},
+        {"comctl32.dll","MakeDragList",1},{"comctl32.dll","LBItemFromPt",3,2,0,4},{"comctl32.dll","DrawInsert",3},
         {"ole32.dll","OleDuplicateData",3},
         {"shell32.dll","DragAcceptFiles",2},{"user32.dll","ClipCursor",1},{"user32.dll","GetClipCursor",1},{"user32.dll","AttachThreadInput",3},{"user32.dll","GetScrollPos",2},{"shell32.dll","DragQueryFileA",4},{"shell32.dll","DragQueryFileAorW",6},{"shell32.dll","DragQueryFileW",4},{"shell32.dll","DragQueryPoint",2},{"shell32.dll","DragFinish",1},
         {"kernel32.dll","GlobalAlloc",2},{"kernel32.dll","GlobalFree",1},{"kernel32.dll","GlobalLock",1},{"kernel32.dll","GlobalUnlock",1},
@@ -459,9 +460,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
             }
         }
         else if(symbol=="DwmIsCompositionEnabled"){
-            if(!arg(0))result=0x80070057U;else memory.store(GuestAddress{arg(0)},32,0);
+            if(!arg(0))result=0x80070057U;else memory.store(GuestAddress{arg(0)},32,dwm_composition_aware_);
         } else if(symbol=="DwmDefWindowProc")result=0; // FALSE：交回客體一般視窗程序處理。
-        else if(symbol=="DwmEnableComposition")result=d(0)>1?0x80070057U:d(0)?0x80263001U:0U;
+        // Windows 8 以後合成持續運作，舊式的兩種要求都不會切換呈現後端。
+        else if(symbol=="DwmEnableComposition")result=d(0)>1?0x80070057U:0U;
         else result=0x80263001U; // DWM_E_COMPOSITIONDISABLED；不回填不存在的合成資訊。
     }
     else if(symbol.starts_with("FindWindow") || symbol=="NtUserFindWindowEx"){
@@ -1301,6 +1303,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
             if(dc.acquisition_region && dc.acquisition_region!=region)gui_.regions.erase(dc.acquisition_region);
             dc.acquisition_region=0;dc.acquisition_clip.reset();gui_refresh_dc_clip(dc);
             if(frame || dc.window_frame){
+                if(icm_profiles_)icm_profiles_->release_dc(result);
                 dc=GuiDc{};gui_.saved_contexts.erase(result);gui_.dc_objects[result]=0xb011;
                 if(frame && window!=gui_.windows.end()){
                     const auto insets=gui_frame_insets(window->second);
@@ -1336,6 +1339,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
         if(found!=gui_.contexts.end()){
             if(found->second.acquisition_region)gui_.regions.erase(found->second.acquisition_region);
             found->second.acquisition_region=0;found->second.acquisition_clip.reset();
+            const auto window=gui_.windows.find(dc-0x10000000U);
+            const auto cls=window==gui_.windows.end()?gui_.classes.end():gui_.classes.find(window->second.class_name);
+            const bool retained=cls!=gui_.classes.end() && (cls->second.style&0x60U);
+            if(found->second.window_frame || !retained){
+                if(icm_profiles_)icm_profiles_->release_dc(dc);
+                gui_.saved_contexts.erase(dc);
+                found->second.color_space=0;found->second.icm_profile.clear();found->second.icm_mode=1;
+            }
             if(found->second.window_frame){found->second=GuiDc{};gui_.dc_objects[arg(1)]=0xb011;}
             found->second.application_clip.reset();found->second.meta_clip.reset();
             gui_refresh_dc_clip(found->second);

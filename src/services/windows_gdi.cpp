@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <cstdlib>
 #include <chrono>
 #include <cstdio>
@@ -181,14 +182,32 @@ void WindowsServices::export_dib_bitmap(GuestMemory& memory,std::uint64_t handle
 }
 std::shared_ptr<RasterSurface> WindowsServices::raster_surface(GuestMemory& memory,std::uint64_t hdc,bool writing){
     const auto dc=gui_.contexts.find(hdc);if(dc==gui_.contexts.end())return {};
-    if(!writing && hdc>=0x10000000 && !gui_.windows.contains(hdc-0x10000000) && gui_.dc_objects.contains(hdc))
+    if(!writing && hdc>0x10000000 && !gui_.windows.contains(hdc-0x10000000) && gui_.dc_objects.contains(hdc))
         return remote_raster_snapshot(memory,hdc);
     if(writing && !printer_drawing_enabled(hdc) && !prepare_legacy_printer_page(memory,hdc))return {};
-    import_dib_bitmap(memory,dc->second.bitmap);
+    auto surface=raster_for_target(memory,hdc,dc->second.bitmap,writing);
+    if(writing && dc->second.icm_mode==2 && icm_profiles_)
+        return icm_drawing_surface(std::move(surface),icm_profiles_->drawing_mapping(hdc));
+    return surface;
+}
+std::shared_ptr<RasterSurface> WindowsServices::raster_for_target(GuestMemory& memory,std::uint64_t hdc,std::uint64_t bitmap_handle,bool writing){
+    const auto context=gui_.contexts.find(hdc);
+    constexpr std::uint64_t screen_dc=0x10000000U;
+    if(!bitmap_handle && context!=gui_.contexts.end() && !context->second.information && (hdc==screen_dc || context->second.display)){
+        // CreateDC(DISPLAY) 與 GetDC(NULL) 指向同一個沙箱主顯示表面。
+        const auto area=gui_screen_area();
+        const auto width=static_cast<std::uint32_t>(area[2]-area[0]),height=static_cast<std::uint32_t>(area[3]-area[1]);
+        if(!width || !height)return {};
+        auto& display=rasters_[screen_dc];
+        if(!display || display->width()!=width || display->height()!=height)display=make_hardware_raster(width,height);
+        if(writing)mark_gdi_surface(memory,screen_dc);
+        return display;
+    }
+    import_dib_bitmap(memory,bitmap_handle);
     const auto window=hdc>=0x10000000?gui_.windows.find(hdc-0x10000000):gui_.windows.end();
     // 離屏點陣圖不依賴視窗系統，使用相同的 DIB 上傳、繪製及批次發布流程。
-    if(!native_gui_ && window==gui_.windows.end() && !gui_.bitmaps.contains(dc->second.bitmap)){
-        const auto key=dc->second.bitmap?dc->second.bitmap:hdc;
+    if(!native_gui_ && window==gui_.windows.end() && !gui_.bitmaps.contains(bitmap_handle)){
+        const auto key=bitmap_handle?bitmap_handle:hdc;
         const auto found=rasters_.find(key);
         if(found!=rasters_.end() && writing)mark_gdi_surface(memory,key);
         return found==rasters_.end()?std::shared_ptr<RasterSurface>{}:found->second;
@@ -197,7 +216,7 @@ std::shared_ptr<RasterSurface> WindowsServices::raster_surface(GuestMemory& memo
     if(window!=gui_.windows.end()){width=window->second.width;height=window->second.height;
         if(native_gui_)view=native_gui_->graphics_view(window->first);
         else if(window->second.layered_stride==width && window->second.layered_pixels.size()==std::uint64_t{width}*height)pixels=window->second.layered_pixels;}
-    else {const auto bitmap=gui_.bitmaps.find(dc->second.bitmap);if(bitmap==gui_.bitmaps.end())return {};key=dc->second.bitmap;width=bitmap->second.width;height=bitmap->second.height;pixels=bitmap->second.pixels;resource=bitmap->second.resource_id;}
+    else {const auto bitmap=gui_.bitmaps.find(bitmap_handle);if(bitmap==gui_.bitmaps.end())return {};key=bitmap_handle;width=bitmap->second.width;height=bitmap->second.height;pixels=bitmap->second.pixels;resource=bitmap->second.resource_id;}
     if(!width || !height)return {};
     const auto found=rasters_.find(key);
     auto surface=found==rasters_.end()?std::shared_ptr<RasterSurface>{}:found->second;
@@ -285,8 +304,11 @@ std::shared_ptr<RasterSurface> WindowsServices::gdi_brush_raster(std::uint64_t h
     const auto found=gui_.brush_patterns.find(handle);
     if(found==gui_.brush_patterns.end())return {};
     const auto& dc=gui_.contexts.at(hdc);
-    if(dc.icm_mode==2){
-        if(auto translated=gdi_translated_brush(handle,hdc)){
+    const auto mapping=dc.icm_mode==2 && icm_profiles_?icm_profiles_->drawing_mapping(hdc):nullptr;
+    if(dc.icm_mode==2 && icm_profiles_){
+        const auto state=icm_profiles_->dc_colors.find(hdc);
+        const bool proof=state!=icm_profiles_->dc_colors.end() && state->second.proof_enabled;
+        if(auto translated=proof?nullptr:gdi_translated_brush(handle,hdc)){
             draw.pattern_brush=handle;draw.pattern_monochrome=false;return translated;
         }
     }
@@ -294,10 +316,12 @@ std::shared_ptr<RasterSurface> WindowsServices::gdi_brush_raster(std::uint64_t h
     const auto dib=gui_.brush_dib_patterns.find(handle);
     draw.pattern_brush=handle;
     draw.pattern_monochrome=pattern.bits_per_pixel==1 && dib==gui_.brush_dib_patterns.end();
-    if(dib!=gui_.brush_dib_patterns.end() && dib->second[0] && pattern.bits_per_pixel<=8){
-        // DIB_PAL_COLORS 保留的是邏輯色盤索引，每個目的 DC 可以選入不同的色盤。
+    const bool indexed=dib!=gui_.brush_dib_patterns.end() && dib->second[0] && pattern.bits_per_pixel<=8;
+    if(indexed || (mapping && !draw.pattern_monochrome)){
+        // 先解析目的 DC 的邏輯色盤，再轉換原始筆刷。NT 已轉成裝置色的圖樣直接沿用。
         auto colors=pattern.pixels;
-        for(auto& color:colors)color=gui_resolve_color(gui_,dc,0x01000000U|(color&0xffffU));
+        if(indexed)for(auto& color:colors)color=gui_resolve_color(gui_,dc,0x01000000U|(color&0xffffU));
+        if(mapping && !draw.pattern_monochrome && !mapping->convert(colors))throw HostCallFault("圖樣色彩轉換失敗");
         return make_hardware_raster(pattern.width,pattern.height,colors);
     }
     const auto cached=rasters_.find(handle);
@@ -311,8 +335,17 @@ bool WindowsServices::raster_draw(GuestMemory& memory,std::uint64_t dc,GuiDraw& 
     gui_resolve_draw_colors(gui_,gui_.contexts.at(dc),draw);
     if(!draw.device_coordinates)draw.transform=gui_device_transform(gui_.contexts.at(dc));
     accumulate_dc_bounds(gui_.contexts.at(dc),draw);
-    if(record_metafile_draw(dc,draw))return true;
-    const auto surface=raster_surface(memory,dc);if(!surface)return false;
+    if(gui_.emf_recorders.contains(dc) && icm_profiles_ && gui_.contexts.at(dc).icm_mode==2){
+        auto recorded=draw;
+        if(const auto mapping=icm_profiles_->drawing_mapping(dc);mapping && !mapping->convert(recorded))return false;
+        if(record_metafile_draw(dc,recorded))return true;
+    }else if(record_metafile_draw(dc,draw))return true;
+    const auto surface=raster_surface(memory,dc);
+    if(!surface){
+        if(icm_profiles_ && gui_.contexts.at(dc).icm_mode==2)
+            if(const auto mapping=icm_profiles_->drawing_mapping(dc))mapping->convert(draw);
+        return false;
+    }
     const auto pattern=gdi_brush_raster(draw.pattern_brush,dc,draw);
     surface->draw(draw,pattern.get());if(native_gui_ && draw.kind==GuiDraw::Kind::Text && dc>=0x10000000)native_gui_->graphics_text(dc-0x10000000,draw);return true;
 }
@@ -353,6 +386,7 @@ std::span<const WindowsServiceDescriptor> gdi_service_descriptors(){
         {"msimg32.dll","GradientFill",6,0,0,52},{"gdi32.dll","GdiGradientFill",6,0,0,52},
         {"win32u.dll","NtGdiBitBlt",11,0,0,0x7de},{"win32u.dll","NtGdiStretchBlt",12,0,0,0xfde},
         {"win32u.dll","NtGdiAlphaBlend",12,0,0,0x7de},
+        {"win32u.dll","NtGdiDrawStream",3,0,0,2},
         {"win32u.dll","NtGdiExtTextOutW",9,0,0,0x14e},
         {"gdi32.dll","ExtTextOutA",8},{"gdi32.dll","ExtTextOutW",8},{"gdi32.dll","TextOutA",5},{"gdi32.dll","TextOutW",5},
         {"gdi32.dll","GetPixel",3},{"gdi32.dll","SetPixel",4},{"gdi32.dll","MoveToEx",4},{"gdi32.dll","LineTo",3},{"gdi32.dll","Polyline",3},
@@ -582,7 +616,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
     else if(symbol=="SetICMMode"){
         // ICM_OFF 1、ICM_ON 2、ICM_QUERY 3、ICM_DONE_OUTSIDEDC 4；QUERY 回目前模式，其餘回傳設定前模式。
         if(!known_dc)last_error_=6;else if(d(1)<1 || d(1)>4)last_error_=87;
-        else if(d(1)==3)result=dc.icm_mode;else {result=dc.icm_mode;dc.icm_mode=d(1);}
+        else if(d(1)==3)result=dc.icm_mode;
+        else {
+            const auto previous=dc.icm_mode;dc.icm_mode=d(1);
+            if(dc.icm_mode==2 && !IcmStore(*this,state,memory).refresh_dc_colors(arg(0)))dc.icm_mode=previous;
+            else result=previous;
+        }
     }
     else if(symbol=="SetColorAdjustment" || symbol=="GetColorAdjustment"){
         // COLORADJUSTMENT（24 位元組）：StretchBlt 的 HALFTONE 模式使用；設定時依文件範圍檢查各欄位。
@@ -629,6 +668,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
         }
     }
 #include "windows_gdi_gradient.inc"
+#include "windows_gdi_draw_stream.inc"
     else if(symbol=="BitBlt" || symbol=="StretchBlt" || (symbol=="AlphaBlend" || symbol=="GdiAlphaBlend") || symbol=="TransparentBlt" || symbol=="PatBlt"){
         const bool pat=symbol=="PatBlt",stretch=symbol!="BitBlt" && !pat,alpha=(symbol=="AlphaBlend" || symbol=="GdiAlphaBlend"),transparent=symbol=="TransparentBlt";
         const auto mode=d(pat?5:stretch?10:8),rop=alpha || transparent?0xccU:(mode>>16)&255U;
@@ -918,8 +958,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
             }
         }
     }else if(symbol=="DeleteDC"){
-        if(icm_profiles_)std::erase_if(icm_profiles_->brush_translations,[&](const auto& item){return item.first.second==arg(0);});
-        delete_printer_dc(arg(0));discard_metafile_recorder(arg(0));result=gui_.contexts.erase(arg(0))?1:0;gui_.dc_objects.erase(arg(0));gui_.saved_contexts.erase(arg(0));}
+        delete_printer_dc(arg(0));discard_metafile_recorder(arg(0));result=erase_gui_dc(arg(0));gui_.dc_objects.erase(arg(0));gui_.saved_contexts.erase(arg(0));}
     else if(symbol=="DeleteObject" && ((arg(0)>=0xb006 && arg(0)<=0xb008) || arg(0)==0xb013))result=1;
     else if(symbol=="DeleteObject" &&
             (arg(0)-gui_system_brush_base<=gui_system_color_count || arg(0)-gui_system_pen_base<gui_system_color_count)){
@@ -968,6 +1007,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
     else if(symbol=="SetTextAlign"){result=dc.alignment;dc.alignment=d(1);}
     else if(symbol=="GetPixel" || symbol=="SetPixel"){
         const auto bitmap=gui_.bitmaps.find(dc.bitmap);result=UINT32_MAX;const auto pixel_color=symbol=="SetPixel"?gui_resolve_color(gui_,dc,d(3)):0;
+        auto device_color=pixel_color;
+        if(symbol=="SetPixel" && dc.icm_mode==2 && icm_profiles_){
+            if(const auto mapping=icm_profiles_->drawing_mapping(arg(0));mapping && !mapping->convert(std::span(&device_color,1))){
+                last_error_=icm_error_invalid_cmm;arg.return_to(state,result);return std::nullopt;
+            }
+        }
         const auto point=gui_integer_point(gui_device_transform(dc),si(1),si(2));if(!point){last_error_=87;arg.return_to(state,result);return std::nullopt;}const auto px=(*point)[0],py=(*point)[1];const bool clipped=(dc.clipped && (px<dc.clip[0] || px>=dc.clip[2] || py<dc.clip[1] || py>=dc.clip[3])) || std::any_of(dc.excluded.begin(),dc.excluded.end(),[&](const auto& r){return px>=r[0] && px<r[2] && py>=r[1] && py<r[3];});
         if(clipped){arg.return_to(state,result);return std::nullopt;}
         if(const auto surface=raster_surface(memory,arg(0),symbol=="SetPixel");surface && px>=0 && py>=0 && static_cast<unsigned>(px)<surface->width() && static_cast<unsigned>(py)<surface->height()){
@@ -976,10 +1021,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
                 // 原生 raster 是 BGRA8 UNORM，已解析的 RGB 可精確表示。
                 // 無須為回傳同一顏色而逐點等待 GPU；GetPixel／GdiFlush 仍保留讀回屏障。
                 static const bool readback=[] {const auto v=std::getenv("X64ARM_GDI_PIXEL_READBACK");return v && std::string_view(v)=="1";}();
-                result=readback?surface->pixel(static_cast<unsigned>(px),static_cast<unsigned>(py)):pixel_color;
+                result=readback?surface->pixel(static_cast<unsigned>(px),static_cast<unsigned>(py)):device_color;
             }else result=surface->pixel(static_cast<unsigned>(px),static_cast<unsigned>(py));
-        }else if(window!=gui_.windows.end() && !window->second.layered_pixels.empty() && px>=0 && py>=0 && static_cast<unsigned>(px)<window->second.width && static_cast<unsigned>(py)<window->second.height && static_cast<unsigned>(px)<window->second.layered_stride && static_cast<unsigned>(py)<window->second.layered_pixels.size()/window->second.layered_stride){auto& pixel=window->second.layered_pixels[static_cast<std::size_t>(py)*window->second.layered_stride+static_cast<unsigned>(px)];if(symbol=="SetPixel")pixel=0xff000000U|pixel_color;result=pixel&0xffffffU;
-        }else if(bitmap!=gui_.bitmaps.end() && px>=0 && py>=0 && static_cast<unsigned>(px)<bitmap->second.width && static_cast<unsigned>(py)<bitmap->second.height){auto& pixel=bitmap->second.pixels[static_cast<std::size_t>(py)*bitmap->second.width+static_cast<unsigned>(px)];if(symbol=="SetPixel"){pixel=pixel_color;export_dib_bitmap(memory,dc.bitmap);}result=pixel&0xffffff;}
+        }else if(window!=gui_.windows.end() && !window->second.layered_pixels.empty() && px>=0 && py>=0 && static_cast<unsigned>(px)<window->second.width && static_cast<unsigned>(py)<window->second.height && static_cast<unsigned>(px)<window->second.layered_stride && static_cast<unsigned>(py)<window->second.layered_pixels.size()/window->second.layered_stride){auto& pixel=window->second.layered_pixels[static_cast<std::size_t>(py)*window->second.layered_stride+static_cast<unsigned>(px)];if(symbol=="SetPixel")pixel=0xff000000U|device_color;result=pixel&0xffffffU;
+        }else if(bitmap!=gui_.bitmaps.end() && px>=0 && py>=0 && static_cast<unsigned>(px)<bitmap->second.width && static_cast<unsigned>(py)<bitmap->second.height){auto& pixel=bitmap->second.pixels[static_cast<std::size_t>(py)*bitmap->second.width+static_cast<unsigned>(px)];if(symbol=="SetPixel"){pixel=device_color;export_dib_bitmap(memory,dc.bitmap);}result=pixel&0xffffff;}
     }else if(symbol.starts_with("ExtTextOut") || symbol.starts_with("TextOut")){
         const bool ext=symbol.starts_with("Ext"),wide=symbol.ends_with('W');const auto count=d(ext?6:4),options=ext?d(3):0;
         const auto fail_text=[&](unsigned error){last_error_=error;arg.return_to(state,0);return std::optional<std::uint32_t>{};};
@@ -1165,7 +1210,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
            service.symbol!="NtGdiDoPalette" && symbol!="NtGdiCreatePaletteInternal" && symbol!="CreatePalette" &&
            symbol!="GetColorAdjustment" && symbol!="SetColorAdjustment" && symbol!="GetRasterizerCaps" &&
            symbol!="GetDeviceGammaRamp" && symbol!="SetDeviceGammaRamp" &&
-           symbol!="GradientFill" && symbol!="GdiGradientFill" &&
+           symbol!="GradientFill" && symbol!="GdiGradientFill" && symbol!="NtGdiDrawStream" &&
            symbol!="NtGdiCreateDIBSection" && symbol!="CreateDIBSection" && symbol!="GetBitmapBits" && symbol!="SetBitmapBits" &&
            symbol!="SetBitmapDimensionEx" && symbol!="GetBitmapDimensionEx" && symbol!="SetBrushOrgEx")throw;
         last_error_=998;result=0;

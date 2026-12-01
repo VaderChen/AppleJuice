@@ -27,12 +27,19 @@ kernel void raster(texture2d<float,access::read_write> dst [[texture(0)]],textur
  else if(a.kind==3){if(!a.width)return;float2 d=float2(a.rect.zw-a.rect.xy),q=sample-0.5-float2(a.rect.xy);float l=dot(d,d);float t=l>0?dot(q,d)/l:0;if(t<0 || t>=1)return;float2 e=q-t*d;covered=dot(e,e)<=max(0.5,float(a.width)*0.5)*max(0.5,float(a.width)*0.5);}
  else if(a.kind==4 || a.kind==5){
   if(!inside(p,int4(min(a.rect.xy,a.rect.zw),max(a.rect.xy,a.rect.zw))))return;
-  float2 t=(sample-float2(a.rect.xy))/float2(a.rect.zw-a.rect.xy);int2 q=int2(floor(float2(a.source.xy)+t*float2(a.source.zw-a.source.xy)));
-  bool reads_source=a.kind==5 || a.transparent!=0xffffffffu || ((a.operation^(a.operation>>2))&0x33u)!=0;
+  uint rop=a.operation&255u;bool repeat_source=(a.operation&0x100u)!=0;
+  int2 q;
+  if(repeat_source){
+   int2 size=a.source.zw-a.source.xy;if(any(size<=0))return;
+   q=a.source.xy+(p-a.rect.xy)%size;
+  }else{
+   float2 t=(sample-float2(a.rect.xy))/float2(a.rect.zw-a.rect.xy);q=int2(floor(float2(a.source.xy)+t*float2(a.source.zw-a.source.xy)));
+  }
+  bool reads_source=a.kind==5 || a.transparent!=0xffffffffu || ((rop^(rop>>2))&0x33u)!=0;
   if(reads_source && (any(q<0) || q.x>=int(src.get_width()) || q.y>=int(src.get_height())))return;
   c=reads_source?src.read(uint2(q)):float4(0);
   if(a.transparent!=0xffffffffu && all(uint3(round(c.rgb*255.0))==uint3(a.transparent&255,(a.transparent>>8)&255,(a.transparent>>16)&255)))return;
-  if(a.kind==4 && reads_source && a.stretch!=3 && any(abs(a.source.zw-a.source.xy)>abs(a.rect.zw-a.rect.xy))){
+  if(a.kind==4 && !repeat_source && reads_source && a.stretch!=3 && any(abs(a.source.zw-a.source.xy)>abs(a.rect.zw-a.rect.xy))){
    float2 scale=float2(a.source.zw-a.source.xy)/float2(a.rect.zw-a.rect.xy);
    float2 begin=float2(a.source.xy)+(sample-0.5-float2(a.rect.xy))*scale,end=begin+scale;
    float2 low=max(min(begin,end),float2(0)),high=min(max(begin,end),float2(src.get_width(),src.get_height()));
@@ -44,14 +51,14 @@ kernel void raster(texture2d<float,access::read_write> dst [[texture(0)]],textur
    }
    if(a.stretch==4){if(weight>0)c=sum/weight;}else c=float4(bits)/255.0;
   }
-  if(a.kind==4 && a.blend==0xffffffffu && a.operation!=0xccu){
-   float4 paint=color(a.color);bool reads_pattern=((a.operation^(a.operation>>4))&15u)!=0;
+  if(a.kind==4 && a.blend==0xffffffffu && rop!=0xccu){
+   float4 paint=color(a.color);bool reads_pattern=((rop^(rop>>4))&15u)!=0;
    if(reads_pattern){
     if(a.bitmap_pattern){int2 size=int2(brush.get_width(),brush.get_height()),q=((device_point-a.brush_origin)%size+size)%size;paint=brush.read(uint2(q));if(a.bitmap_pattern==2)paint=color(paint.r>0.5?a.background:a.pattern_color);}
     else if(!pattern(device_point-a.brush_origin,a.hatch)){if(!a.opaque)return;paint=color(a.background);}
    }
    uint3 P=uint3(round(paint.rgb*255.0)),S=uint3(round(c.rgb*255.0)),D=uint3(round(dst.read(uint2(device_point)).rgb*255.0)),R=0;
-   for(uint bit=0;bit<8;++bit)if(a.operation&(1u<<bit))R|=((bit&4)?P:~P)&((bit&2)?S:~S)&((bit&1)?D:~D);
+   for(uint bit=0;bit<8;++bit)if(rop&(1u<<bit))R|=((bit&4)?P:~P)&((bit&2)?S:~S)&((bit&1)?D:~D);
    c=float4(float3(R&255u)/255.0,0);
   }
   if(a.kind==5)c.rgb=color(a.color).rgb*c.a;covered=true;

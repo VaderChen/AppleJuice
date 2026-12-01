@@ -42,6 +42,7 @@
 namespace x64arm {
 // 定義於 windows_rtti.cpp：__RTDynamicCast 的純計算版，供 worker 路徑使用。
 std::optional<std::uint64_t> rtti_dynamic_cast_x64(const GuestMemory& memory,std::uint64_t object,std::uint64_t vf_delta,std::uint64_t source_type,std::uint64_t target_type) noexcept;
+std::optional<std::uint64_t> rtti_dynamic_cast_x86(const GuestMemory& memory,std::uint64_t object,std::uint64_t vf_delta,std::uint64_t source_type,std::uint64_t target_type) noexcept;
 bool d3d12_worker_residency_service(std::string_view symbol) noexcept;
 
 #ifdef X64ARM_HOST_SERVICES_RESIDENT_HEAP
@@ -511,8 +512,20 @@ bool parallel_tick_clock_enabled() noexcept {
 }
 // 同一組執行緒內服務共用 Win32 stdcall 框架；配置擴充、回呼、等待與映射
 // 仍交回協調者。Win64 沿用暫存器 ABI，不因擴充 Win32 改變原有資格。
+static bool crt_memory_x86_worker_enabled() noexcept {
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_PARALLEL_CRT_MEMORY_X86");return !value || std::string_view(value)!="0";}();
+    return enabled;
+}
 std::optional<unsigned> context_service_arguments(std::string_view symbol) noexcept {
     if(symbol=="HeapAlloc" || symbol=="HeapFree" || symbol=="HeapSize")return 3;
+    // CRT 的 memcpy／memmove／memset（cdecl：返回時不彈出引數，見 invoke_parallel_service_impl 的收尾）。
+    if(symbol=="memcpy" || symbol=="memmove" || symbol=="memset")return 3;
+    // __RTDynamicCast（cdecl，五個引數）：前三個走共用引數槽，目標型別與 isReference 由服務本身讀取。
+    if(symbol=="__RTDynamicCast")return 3;
+    // _setjmp3（cdecl、可變引數）：緩衝區與額外引數個數走共用引數槽，其餘由服務本身讀取。
+    if(symbol=="_setjmp3")return 2;
+    // std::locale::id::operator size_t（Win32 thiscall，this 在 ECX）：id 已指派時只讀回；尚未指派交回協調者加鎖指派。
+    if(symbol=="??Bid@locale@std@@QAEIXZ")return 0;
     if(process_query_worker_service(symbol))return symbol=="GetCurrentProcessId" || symbol=="GetProcessHeap"?0U:1U;
     if(memory_probe_worker_service(symbol))return symbol=="IsBadCodePtr"?1U:2U;
     if(symbol=="GetLastError" || symbol=="GetCurrentThreadId" || symbol=="SwitchToThread" || tick_clock_service(symbol) || crt_clock_service(symbol) || msvcp_clock_service(symbol))return 0;
@@ -691,10 +704,16 @@ static bool vulkan_worker_symbol(std::string_view symbol) noexcept {
 // D3DX 的向量、矩陣、四元數、平面與色彩運算：只讀輸入、寫入參數指向的固定大小輸出，不寫 errno 也不配置。
 // 陣列版本的輸出可跨越多頁，留在協調者；矩陣堆疊是物件。指標參數頁都不得是寫入時複製頁（執行前核對）。
 //《緋夜傳奇》標題場景每秒數萬次 D3DXVec3／Vec4Transform 原本每次都經協調者往返。X64ARM_WORKER_D3DX_MATH=0 關閉。
-static bool d3dx_math_worker_service(const WindowsServiceDescriptor& descriptor) noexcept {
+// x86（2026-11-30 起）同樣走 worker：回傳值是指標或無回傳者與 x64 共用同一實作；回傳 FLOAT 的函式在 x86 以 x87 ST(0) 回傳，
+// 仍留在協調者（Determinant、Dot、Length、CCW、Fresnel）。Tales of Zestiria 過場每秒約 12 萬次 D3DXVec3／Vec4Transform 等
+// 原本每次都經協調者往返，worker 大半時間在等回覆。X64ARM_WORKER_D3DX_MATH_X86=0 只關閉 x86。
+static bool d3dx_math_worker_service(const WindowsServiceDescriptor& descriptor,bool x86=false) noexcept {
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_WORKER_D3DX_MATH");return !value || std::string_view(value)!="0";}();
+    static const bool enabled_x86=[] {const auto* value=std::getenv("X64ARM_WORKER_D3DX_MATH_X86");return !value || std::string_view(value)!="0";}();
     if(!enabled || !descriptor.family.starts_with("d3dx9_"))return false;
     const auto symbol=descriptor.symbol;
+    if(x86 && (!enabled_x86 || symbol.find("Determinant")!=std::string_view::npos || symbol.find("Dot")!=std::string_view::npos ||
+               symbol.find("Length")!=std::string_view::npos || symbol.find("CCW")!=std::string_view::npos || symbol.find("Fresnel")!=std::string_view::npos))return false;
     if(symbol.find("Array")!=std::string_view::npos || symbol.starts_with("D3DXMatrixStack"))return false;
     return symbol.starts_with("D3DXVec") || symbol.starts_with("D3DXMatrix") || symbol.starts_with("D3DXQuaternion") ||
            symbol.starts_with("D3DXPlane") || symbol.starts_with("D3DXColor");
@@ -723,6 +742,11 @@ static bool d3d9_worker_enabled() noexcept {
 // 一般檔案的同步 ReadFile 在 worker 執行（見 file_read_worker）。X64ARM_WORKER_READFILE=1 開啟（待驗證，預設關閉）。
 static bool file_read_worker_enabled() noexcept {
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_WORKER_READFILE");return value && std::string_view(value)=="1";}();
+    return enabled;
+}
+// Win32 的同步 ReadFile 同樣走 file_read_worker（X64ARM_X86_FILE_READ_WORKER=0 關閉；與上面 x64 的待驗證開關分開）。
+static bool x86_file_read_worker_enabled() noexcept {
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_X86_FILE_READ_WORKER");return !value || std::string_view(value)!="0";}();
     return enabled;
 }
 // PeekNamedPipe 在 worker 執行（見 pipe_peek_worker）。X64ARM_WORKER_PIPE_PEEK=0 關閉。
@@ -769,6 +793,7 @@ bool WindowsServices::parallel_service_static(GuestAddress address) const noexce
     if(parallel_crt_format_service(address))return true;
     // x86 D3D9 也走 worker（FF XIII 每秒約 18 萬次 Set*／Draw 原本都要往返協調者）；資格與返回彈出量與 x64 共用。
     if(x86_ && d3d9_worker_enabled())if(const auto* runtime=detail::runtime_stub_descriptor(stub_base_,address);runtime && runtime->family=="internal-d3d9")return true;
+    if(x86_)if(const auto* runtime=detail::runtime_stub_descriptor(stub_base_,address);runtime && d3dx_math_worker_service(*runtime,true))return true;
     if(!x86_)if(const auto* runtime=detail::runtime_stub_descriptor(stub_base_,address);runtime &&
        (dsound_worker_symbol(*runtime) || xaudio_worker_symbol(*runtime) || d3dx_math_worker_service(*runtime) || (d3d9_worker_enabled() && runtime->family=="internal-d3d9") ||
         (pipe_peek_worker_enabled() && runtime->family=="kernel32.dll" && runtime->symbol=="PeekNamedPipe")))return true;
@@ -784,6 +809,11 @@ bool WindowsServices::parallel_service_static(GuestAddress address) const noexce
         if(tick_clock_service(symbol) || crt_clock_service(symbol))return win32 && parallel_tick_clock_enabled();
         if(msvcp_clock_service(symbol))return false; // Win32 以 EDX:EAX 返回 64 位元值，留在協調者。
         if(symbol=="WaitForSingleObject" || symbol=="WaitForSingleObjectEx")return win32 && parallel_wait_service(symbol);
+        if(symbol=="memcpy" || symbol=="memmove" || symbol=="memset")return win32 && crt_memory_x86_worker_enabled() && crt_memory_worker_service(symbol);
+        if(symbol=="__RTDynamicCast")return win32 && rtti_cast_worker_service(symbol);
+        // 同步 ReadFile（一般磁碟檔）：與 x64 共用 file_read_worker。素材串流在協調者上每次讀檔數毫秒到數十毫秒，期間全部 worker 停住
+        //（Tales of Zestiria 第一次轉動視角時平均 12.8 ms／次，畫面掉到 15 FPS）。X64ARM_X86_FILE_READ_WORKER=0 關閉。
+        if(symbol=="ReadFile")return win32 && x86_file_read_worker_enabled();
         return win32 && context_service_arguments(symbol).has_value() && (!srw_service(symbol) || parallel_srw_enabled());
     }
     if(tick_clock_service(symbol) || crt_clock_service(symbol) || msvcp_clock_service(symbol))return parallel_tick_clock_enabled();
@@ -917,6 +947,7 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
     }
     if(d3d9_worker_enabled())if(const auto* runtime=detail::runtime_stub_descriptor(stub_base_,state.rip);runtime && runtime->family=="internal-d3d9"){
         std::unique_lock<GraphicsMutex> graphics_lock(graphics_mutex(),std::defer_lock);lock_graphics(graphics_lock);
+        if(trace_services_.empty() && d3d9_redundant_state(state,memory,*runtime)){state.rep_compare={};return true;}
         // 資格不符或輸出頁是寫入時複製頁時交回協調者（本地或完整路徑），尚未改任何狀態。
         if(!d3d9_local_eligible(state,memory,*runtime) || !worker_pointer_arguments_private(state,memory,*runtime)){count_scope.accepted=false;return false;}
         // 失去最後引用／綁定的物件延到下一次完整呼叫銷毀（同協調者本地路徑）；旗標只在持圖形鎖的執行者間傳遞。
@@ -1124,7 +1155,7 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
         state.rep_compare={};
         return true;
     }
-    if(const auto* runtime=x86_?nullptr:detail::runtime_stub_descriptor(stub_base_,state.rip);runtime && d3dx_math_worker_service(*runtime)){
+    if(const auto* runtime=detail::runtime_stub_descriptor(stub_base_,state.rip);runtime && d3dx_math_worker_service(*runtime,x86_)){
         std::optional<std::uint32_t> result;
         try{
             if(!worker_pointer_arguments_private(state,memory,*runtime))return false;
@@ -1270,7 +1301,19 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
         if(const auto context=index.contexts.find(&state);context!=index.contexts.end()){key=context->second;identity={this,&state,key};}
         found=threads_.items.find(key);
     }
-    if(found==threads_.items.end() || found->second.teb!=teb)return false;
+    if(found==threads_.items.end() || found->second.teb!=teb){
+        // 診斷：X64ARM_TRACE_PARALLEL_IDENTITY=1 列出前 40 次「context 對不到執行緒」的拒絕（服務名稱、查到的執行緒與 TEB）。
+        if(static const bool trace_identity=std::getenv("X64ARM_TRACE_PARALLEL_IDENTITY")!=nullptr;trace_identity){
+            static std::atomic<unsigned> shown{};
+            if(shown.fetch_add(1,std::memory_order_relaxed)<40){
+                const auto symbol_name=name(state.rip);
+                std::fprintf(stderr,"[parallel-identity] 服務=%.*s key=%llu current=%llu cached=%d 找到=%d teb=%llx 表內teb=%llx\n",static_cast<int>(symbol_name.size()),symbol_name.data(),
+                    static_cast<unsigned long long>(key),static_cast<unsigned long long>(threads_.current),cached?1:0,found!=threads_.items.end()?1:0,
+                    static_cast<unsigned long long>(teb),static_cast<unsigned long long>(found!=threads_.items.end()?found->second.teb:0));
+            }
+        }
+        return false;
+    }
     auto& thread=found->second;const auto tid=found->first;const bool current=tid==threads_.current;
     // 本程序互斥鎖是否有人在等：執行緒等待、執行緒池已登錄等待與已武裝的等待封包都算。worker 的本地取得／釋放遇到就交回協調者，
     // 由協調者的 hand_off_released_mutex／resolve_thread_waits 依原本順序交接。
@@ -1306,11 +1349,11 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
         count_scope.accepted=true;state.rep_compare={};
         return true;
     }
-    if(!x86_ && (symbol=="ReadFile" || symbol=="WriteFile")){
+    if((!x86_ && (symbol=="ReadFile" || symbol=="WriteFile")) || (x86_ && symbol=="ReadFile")){
         bool completed=false;
         try{
-            if(pipe_io_worker_enabled() && thread.wait.kind!=ThreadWaitKind::FileIo)completed=pipe_io_worker(state,memory,symbol=="WriteFile");
-            if(!completed && symbol=="ReadFile" && file_read_worker_enabled())completed=file_read_worker(state,memory);
+            if(!x86_ && pipe_io_worker_enabled() && thread.wait.kind!=ThreadWaitKind::FileIo)completed=pipe_io_worker(state,memory,symbol=="WriteFile");
+            if(!completed && symbol=="ReadFile" && (x86_?x86_file_read_worker_enabled():file_read_worker_enabled()))completed=file_read_worker(state,memory);
         }catch(const MemoryFault&){completed=false;}catch(const HostCallFault&){completed=false;}
         catch(const std::runtime_error&){completed=false;}
         count_scope.accepted=completed;
@@ -1734,11 +1777,23 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
                 return other!=runtime_.wait_objects.end() &&
                     (other->second.shared_event || (event->second.identity && other->second.identity==event->second.identity));
             };
-            for(const auto& [id,other]:threads_.items){
-                (void)id;if(other.status==ThreadStatus::Waiting && std::any_of(other.wait.handles.begin(),other.wait.handles.end(),same_object))return false;
-            }
+            // 執行緒池登記的等待與等待完成封包只在完整排程輪詢，交回協調者。
             for(const auto& [id,wait]:registered_waits_){(void)id;if(same_object(wait.target))return false;}
             for(const auto& [id,wait]:wait_completion_packets_){(void)id;if(wait.phase==WaitCompletionPacketState::Phase::Armed && same_object(wait.target))return false;}
+            // 有執行緒在等：與號誌釋放相同，等待者都停駐在自己的 slot（或有空 slot）時在 worker 設為已觸發並回報 CompletedResolve，
+            // 由協調者稍後解析等待（自動重設事件在解析時由等待者取用）；等待者已離開 slot 且 slot 全滿時交回協調者同步喚醒。
+            // Tales of Zestiria 4 vCPU 每秒約 220 次，原本每次等待協調者約 0.8 ms。X64ARM_PARALLEL_EVENT_RESOLVE=0 一律交回協調者。
+            static const bool event_resolve=[] {const auto* value=std::getenv("X64ARM_PARALLEL_EVENT_RESOLVE");return !value || std::string_view(value)!="0";}();
+            bool waiters=false,off_slot=false;
+            for(const auto& [id,other]:threads_.items){
+                if(other.status!=ThreadStatus::Waiting || !std::any_of(other.wait.handles.begin(),other.wait.handles.end(),same_object))continue;
+                waiters=true;
+                if(id!=threads_.current && std::find(active.begin(),active.end(),&other.context)==active.end()){off_slot=true;break;}
+            }
+            if(waiters){
+                const bool empty_slot=active.size()<runtime_.processor_count;
+                if(!event_resolve || (off_slot && !empty_slot) || !complete_with_resolve(progress))return false;
+            }
         }
         std::atomic_ref(event->second.count).store(symbol=="SetEvent"?1U:0U,std::memory_order_release);
         trace_event_operation(symbol=="SetEvent"?'s':'r',first,tid,0);
@@ -1898,7 +1953,10 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
         return true;
         };
         if(!(x86_?operate(static_cast<std::uint32_t*>(word)):operate(static_cast<std::uint64_t*>(word))))return false;
-    }else if(!x86_ && crt_memory_worker_service(symbol)){
+    }else if(crt_memory_worker_service(symbol) && (!x86_ || (crt_memory_x86_worker_enabled() && !symbol.ends_with("_s")))){
+        // x86（2026-11-30 起）：memcpy／memmove／memset 的引數已由上方依 4 位元組堆疊槽讀入，與 x64 共用同一段實作；
+        // _s 版本的第四個引數在這裡以 x64 暫存器讀取，x86 仍交回協調者。Tales of Zestiria 場景每秒約 7 萬次 memcpy
+        // 原本都經協調者往返（worker 大半時間在等回覆）。X64ARM_PARALLEL_CRT_MEMORY_X86=0 只關閉 x86。
         // memcpy_s／memmove_s（含寬字元版）：容量與筆數以元素計（RDX 容量、R8 來源、R9 筆數），worker 只完成成功路徑；
         // NULL 指標、容量不足等要清除目的並走無效參數處理的錯誤路徑，在寫入前交回協調者（secure_memory_copy）。
         //（FINAL FANTASY VII REBIRTH 場景每幀約 20 次 memcpy_s，原本每次全停。）
@@ -2086,10 +2144,40 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
         result=0;
         detail::peek_idle_record(state,memory.native_borrow_generation(),static_cast<const std::uint8_t*>(static_cast<const void*>(stack)),flags,gui_peek_idle_until_);
     }else if(symbol=="GetCurrentThreadId" || msvcp_thread_id_worker_service(symbol))result=thread_identifier(tid);
+    else if(x86_ && symbol=="_setjmp3"){
+        // 與 invoke_x86_jump 的儲存格式相同：只讀暫存器、TEB 例外鏈與引數並寫入 64 位元組的 jmp_buf，沒有其他狀態。
+        // 原本每次交回協調者並全停（Tales of Zestiria 每秒約 170 次，每次等待約 1.4 ms，同時停住其他 worker）。
+        static const bool enabled=[] {const auto* value=std::getenv("X64ARM_PARALLEL_SETJMP");return !value || std::string_view(value)!="0";}();
+        const auto count=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(second));
+        if(!enabled || count>8)return false;
+        auto* buffer=static_cast<std::uint8_t*>(pointer(first,64,2));if(!buffer)return false;
+        std::array<std::uint32_t,8> extra{};
+        for(int i=0;i<count;++i){const auto* slot=pointer(sp+(3U+static_cast<unsigned>(i))*4U,4,1);if(!slot)return false;extra[static_cast<unsigned>(i)]=static_cast<std::uint32_t>(load(slot,4));}
+        const auto* chain=pointer(state.fs_base,4,1);if(!chain)return false;
+        const auto registration=static_cast<std::uint32_t>(load(chain,4));
+        std::uint32_t level=UINT32_MAX;
+        if(registration!=UINT32_MAX){
+            const auto* handler=pointer(std::uint64_t{registration}+4,4,1);if(!handler)return false;
+            // 引擎的 nested-exception guard 是 8-byte record，沒有 scope／TryLevel。
+            if(load(handler,4)!=callback_return_.value+0x90){const auto* scope=pointer(std::uint64_t{registration}+12,4,1);if(!scope)return false;level=static_cast<std::uint32_t>(load(scope,4));}
+        }
+        std::array<std::uint32_t,16> words{};
+        words[0]=static_cast<std::uint32_t>(state.reg(Gpr::Rbp));words[1]=static_cast<std::uint32_t>(state.reg(Gpr::Rbx));words[2]=static_cast<std::uint32_t>(state.reg(Gpr::Rdi));
+        words[3]=static_cast<std::uint32_t>(state.reg(Gpr::Rsi));words[4]=static_cast<std::uint32_t>(sp+4);words[5]=static_cast<std::uint32_t>(target);words[6]=registration;
+        words[8]=0x56433230U;
+        if(count>0)words[9]=extra[0];
+        if(count>1)level=extra[1];
+        for(int i=2;i<count && i<8;++i)words[10+static_cast<unsigned>(i-2)]=extra[static_cast<unsigned>(i)];
+        words[7]=level;
+        for(unsigned i=0;i<16;++i)put(buffer+i*4,words[i],4);
+        result=0;
+    }
     else if(rtti_cast_worker_service(symbol)){
         // 引數：物件、vfDelta、來源型別、目標型別（R9）、isReference（[rsp+0x28]）。
-        const auto* reference=pointer(sp+0x28,4,1);if(!reference)return false;
-        const auto value=rtti_dynamic_cast_x64(memory,first,second,arguments[2],state.reg(Gpr::R9));
+        // Win32（cdecl）：目標型別在 [esp+16]、isReference 在 [esp+20]。Tales of Zestiria 每幀約 50～60 次，原本每次交回協調者（等待約 0.2 ms）。
+        const auto* reference=pointer(sp+(x86_?20U:0x28U),4,1);if(!reference)return false;
+        const void* target_slot=x86_?pointer(sp+16,4,1):nullptr;if(x86_ && !target_slot)return false;
+        const auto value=x86_?rtti_dynamic_cast_x86(memory,first,second,arguments[2],load(target_slot,4)):rtti_dynamic_cast_x64(memory,first,second,arguments[2],state.reg(Gpr::R9));
         if(!value || (!*value && first && load(reference,4)))return false;
         result=*value;
     }else if(process_memory_worker_service(symbol)){
@@ -2117,6 +2205,12 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
         const auto& queue=thread.keyboard_queue_owner?threads_.items.at(thread.keyboard_queue_owner).keyboard_queue:thread.keyboard_queue;
         const auto byte=virtual_key<256?queue.keys[virtual_key]:0U;
         result=((byte&0x80U)?0x8000U:0U)|(byte&1U);
+    }
+    else if(x86_ && symbol=="??Bid@locale@std@@QAEIXZ"){
+        // 與 provider 的快路徑相同：id 非零直接回傳（官方實作也是先檢查再取 _Lockit）。Tales of Symphonia 每幀約 1500 次。
+        const auto self=first&UINT32_MAX;if(!self)return false;
+        const auto* cell=pointer(self,4,1);if(!cell)return false;
+        result=load(cell,4);if(!result)return false;
     }
     else if(type_info_name_worker_service(symbol)){
         if(!first)return false;
@@ -2219,7 +2313,9 @@ else if(symbol=="QueryPerformanceCounter" || symbol=="QueryPerformanceFrequency"
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     state.rip=GuestAddress{target};
-    state.reg(Gpr::Rsp)=x86_?static_cast<std::uint32_t>(sp+4+argument_count*4):sp+8;
+    // x86：Win32 服務是 stdcall（被呼叫端彈出引數）；CRT 的 memcpy／memmove／memset 是 cdecl，只彈出返回位址。
+    const bool caller_cleans=x86_ && (symbol=="memcpy" || symbol=="memmove" || symbol=="memset" || symbol=="__RTDynamicCast" || symbol=="_setjmp3");
+    state.reg(Gpr::Rsp)=x86_?static_cast<std::uint32_t>(sp+4+(caller_cleans?0U:argument_count*4)):sp+8;
     state.reg(Gpr::Rax)=x86_?static_cast<std::uint32_t>(result):result;
     if(x86_ && symbol=="GetTickCount64")state.reg(Gpr::Rdx)=static_cast<std::uint32_t>(result>>32);
     return true;

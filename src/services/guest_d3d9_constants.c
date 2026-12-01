@@ -37,6 +37,7 @@ static Word constants(void* self,Word first,void* data,Word count,unsigned stage
         if(flags)__atomic_fetch_add(sequence,1U,__ATOMIC_RELEASE);
         for(unsigned i=0;i<length;++i)state[i]=temporary[i];
         if(flags)__atomic_fetch_add(sequence,1U,__ATOMIC_RELEASE);
+        __atomic_store_n(object+D9_CONSTANT_DIRTY+stage*3+kind,(unsigned char)1,__ATOMIC_RELEASE);
     }
     if(flags)__atomic_store_n(lock,0U,__ATOMIC_RELEASE);
     if(write){}
@@ -57,3 +58,20 @@ METHODS(Vertex,0,B,2)
 METHODS(Pixel,1,F,0)
 METHODS(Pixel,1,I,1)
 METHODS(Pixel,1,B,2)
+
+/* 相同值的 SetRenderState／SetSamplerState 留在客體（見 d3d9_constant_layout.h 的鏡像說明）；其餘回宿主入口。 */
+typedef Word (CALL *HostRender)(void*,Word,Word);
+typedef Word (CALL *HostSampler)(void*,Word,Word,Word);
+EXPORT SetRenderState(void* self,Word key,Word value){
+    unsigned char* object=self;
+    if(!(*(Word*)(object+D9_CONSTANT_FLAGS)&~4U) && key<256 && object[D9_MIRROR_RENDER_VALID+key] && ((Word*)(object+D9_MIRROR_RENDER))[key]==value)return 0;
+    return ((HostRender)*(Pointer*)(object+D9_MIRROR_HOST))(self,key,value);
+}
+EXPORT SetSamplerState(void* self,Word sampler,Word type,Word value){
+    unsigned char* object=self;
+    if(!(*(Word*)(object+D9_CONSTANT_FLAGS)&~4U) && type<32 && (sampler<16 || (sampler>=257 && sampler<=260))){
+        const Word index=(sampler<16?sampler:sampler-241)*32+type;
+        if(object[D9_MIRROR_SAMPLER_VALID+index] && ((Word*)(object+D9_MIRROR_SAMPLER))[index]==value)return 0;
+    }
+    return ((HostSampler)*(Pointer*)(object+D9_MIRROR_HOST+8))(self,sampler,type,value);
+}

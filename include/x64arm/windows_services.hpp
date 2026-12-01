@@ -41,6 +41,7 @@ struct UFieldPositionIterator;
 struct UFormattedValue;
 
 namespace x64arm {
+namespace concrt_exception {enum class Kind : unsigned;}
 namespace mlang {struct ConversionState;}
 namespace icu_text { struct Projection; }
 namespace icu_abi {struct IcuStatus;}
@@ -650,7 +651,9 @@ private:
     std::map<std::uint64_t,ConcrtContext> concrt_contexts_;
     std::uint64_t concrt_default_scheduler_{};
     std::array<std::uint64_t,3> concrt_vtables_{};
-    std::uint32_t concrt_next_scheduler_{2}, concrt_next_group_{1};
+    std::uint32_t concrt_resource_ids_rva_{},concrt_next_group_{1};
+    std::uint32_t concrt_next_resource_id(GuestMemory&,bool scheduler);
+    std::uint32_t concrt_context_id(GuestMemory&,std::uint64_t thread);
     bool concrt_canceling(std::uint64_t collection) const {
         for(unsigned depth=0;collection && depth<256;++depth){const auto found=concrt_collections_.find(collection);if(found==concrt_collections_.end())return false;if(found->second.canceled)return true;collection=found->second.parent;}
         return false;
@@ -1369,6 +1372,8 @@ private:
     bool same_storage(const WindowsServices&) const;
     std::shared_ptr<MsiState> msi_;
     std::shared_ptr<EsentState> esent_;
+    std::u16string temporary_file_directory() const;
+    std::optional<std::uint32_t> invoke_sqlite_database(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     EsentState& esent_bridge();
     bool same_esent(const WindowsServices&) const;
     std::optional<std::uint32_t> invoke_esent(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -1737,6 +1742,7 @@ private:
     bool d3d11_local_eligible(const GuestState&,GuestMemory&,const WindowsServiceDescriptor&,bool coordinator=false) const;
     // D3D9 裝置方法能否在其他 worker 執行期間由協調者本地完成（見 resident_coordinated_service）；只讀物件表，不改狀態。
     bool d3d9_local_eligible(const GuestState&,GuestMemory&,const WindowsServiceDescriptor&) const;
+    bool d3d9_redundant_state(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     // object 是 DXGI 介面卡（只在協調者建立，worker 可不取圖形鎖查詢）。
     bool d3d11_adapter(std::uint64_t object) const;
     // worker 上的 D3D11 方法為 true；延後需要改動客體 heap 的銷毀，協調者本地路徑則可處理。
@@ -1869,6 +1875,7 @@ private:
     // 主程式清單決定的相容版本（GetVersion(Ex)、VerifyVersionInfo、PEB 的 OS 版本欄位）：未宣告 Windows 8.1／10 的 supportedOS 時為 6.2.9200，
     // 與 Windows 8.1 之後的行為相同。RtlGetVersion／RtlGetNtVersionNumbers／RtlVerifyVersionInfo 與 KUSER_SHARED_DATA 維持真實版本。
     struct CompatibilityVersion {std::uint32_t major{10},minor{0},build{19045};} compat_version_;
+    bool dwm_composition_aware_{};
     void resolve_compat_version(const GuestMemory& memory);
     std::map<std::uint64_t,GuestAddress> resident_service_requests_;
     std::uint64_t thread_id(std::uint64_t handle) const;
@@ -2185,7 +2192,8 @@ private:
     bool finish_duplicate_remote_handle(GuestState&,GuestMemory&,std::uint64_t);
     void cancel_duplicate_remote_handle(GuestMemory&,std::uint64_t);
     bool mapping_handle(std::uint64_t) const;
-    std::shared_ptr<const void> retain_mapping_object(std::uint64_t) const;
+    std::shared_ptr<const RetainedFileMapping> retain_mapping_object(std::uint64_t,std::uint64_t& size) const;
+    std::uint64_t map_file_view(GuestMemory&,const RetainedFileMapping&,std::uint32_t access,std::uint64_t offset,std::uint64_t size,std::uint64_t address,bool dib,bool copy_override=false,bool replace_placeholder=false,const VirtualAddressRequirements* requirements=nullptr);
     bool shared_mapping_page(std::uint64_t) const;
     struct MappingViewInfo {std::uint64_t base{},size{};std::uint32_t protection{};};
     std::optional<MappingViewInfo> mapping_view_info(std::uint64_t) const;
@@ -2224,10 +2232,12 @@ private:
     bool import_dib_bitmap(GuestMemory&,std::uint64_t handle);
     void export_dib_bitmap(GuestMemory&,std::uint64_t handle);
     std::shared_ptr<RasterSurface> raster_surface(GuestMemory&,std::uint64_t dc,bool writing=true);
+    std::shared_ptr<RasterSurface> raster_for_target(GuestMemory&,std::uint64_t dc,std::uint64_t bitmap,bool writing);
     std::optional<std::uint32_t> invoke_script(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     void read_gdi_device_caps(std::uint64_t,unsigned,std::span<std::uint32_t>);
     bool delete_server_metafile(std::uint64_t);
     std::uint64_t server_metafile_call(GuestState&,GuestMemory&,const WindowsCall&,std::string_view);
+    bool erase_gui_dc(std::uint64_t);
     void discard_metafile_recorder(std::uint64_t);
     bool record_metafile_draw(std::uint64_t, const GuiDraw&);
     bool record_metafile_escape(std::uint64_t,std::uint16_t,std::span<const std::uint8_t>);
@@ -2314,10 +2324,13 @@ private:
     bool route_gui_send(GuestState&,GuestMemory&,const GuiMessage&,bool wide,bool timed = false,std::uint32_t flags = 0,std::uint32_t timeout = 0,std::uint64_t result_pointer = 0);
     bool dispatch_gui_send(GuestState&,GuestMemory&,std::uint64_t modal=0,bool callbacks=true,bool wait_message=false);
     void queue_gui_mouse(GuiMessage,bool native_activation=false);
+    void post_cursor_move(std::array<std::int32_t,2> point,std::uint32_t time);
     bool dispatch_gui_mouse(GuestState&,GuestMemory&,std::uint64_t,bool);
     std::optional<std::uint32_t> resume_gui_mouse(GuestState&,GuestMemory&,std::uint64_t,std::uint64_t);
     std::uint64_t gui_root_window(std::uint64_t)const;
     void raise_gui_window(std::uint64_t);
+    enum class WindowObjectEvent : std::uint32_t { Create=0x8000,Destroy=0x8001,Show=0x8002,Hide=0x8003,Reorder=0x8004,Location=0x800b };
+    void append_window_event(std::vector<GuestCallback>&,std::uint64_t,WindowObjectEvent);
     std::vector<GuestCallback> activate_gui_window(std::uint64_t,bool mouse=false,bool native=true);
     std::optional<std::uint32_t> begin_gui_move_size(GuestState&,GuestMemory&,std::uint64_t,std::uint32_t,std::uint64_t);
     std::optional<std::uint32_t> resume_gui_move_size(GuestState&,GuestMemory&,std::uint64_t,std::uint64_t);
@@ -2576,7 +2589,12 @@ private:
     std::optional<std::uint32_t> invoke_icm(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_mscms(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_mscms_transform(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
-    void kmt_wake_waiters(GuestState&,GuestMemory&);
+    void kmt_wake_waiters();
+    std::uint32_t kmt_process_offers(bool trim,std::array<std::uint64_t,5>& values);
+    void kmt_cancel_queue(std::uint32_t);
+    void kmt_release_packet(const GuiState::KmtWaiter&);
+    std::uint32_t kmt_open_sync_handle(std::uint64_t,std::uint32_t);
+    void kmt_close_sync_handle(GuestMemory&,std::uint32_t);
     void msvcp_ctype_vector(GuestState&,GuestMemory&,std::uint64_t output,bool legacy=false);
     std::uint64_t msvcp_cvt_snapshot(GuestMemory&,const CrtLocaleCategory&);
     void msvcp_cvt_vector(GuestState&,GuestMemory&,std::uint64_t output);
@@ -2624,9 +2642,11 @@ private:
     struct MsvcpStringMemory;
     void copy_msvc_exception_value(GuestState&,GuestMemory&,unsigned,std::uint64_t,std::uint64_t);
     void throw_msvc_ios_value(GuestState&,GuestMemory&,const WindowsServiceDescriptor&,unsigned,std::uint64_t,std::uint64_t,std::uint64_t);
+    void throw_concrt_vector_exception(GuestState&,GuestMemory&,const WindowsServiceDescriptor&,unsigned);
     std::optional<std::uint32_t> change_msvc_ios_exception(GuestState&,GuestMemory&,const WindowsServiceDescriptor&,unsigned,unsigned,bool,std::uint64_t);
     std::optional<std::uint32_t> rethrow_msvc_exception(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::uint64_t begin_msvc_value_exception(GuestState&,GuestMemory&,const WindowsServiceDescriptor&,std::uint64_t throw_info);
+    void throw_concrt_exception(GuestState&,GuestMemory&,const WindowsServiceDescriptor&,concrt_exception::Kind,std::uint32_t error=0);
     void throw_atl_exception(GuestState&,GuestMemory&,const WindowsServiceDescriptor&,std::uint32_t hresult);
     void throw_msvc_exception(GuestState&,GuestMemory&,const WindowsServiceDescriptor&,MsvcExceptionKind,std::uint64_t message=0,std::uint32_t error=0,std::uint64_t category=0,bool random_error=false);
     std::uint64_t crt_duplicate_string(GuestMemory&,std::uint64_t,bool wide=false);
@@ -2787,6 +2807,9 @@ private:
     void update_window_region(std::uint64_t handle,GuiRegion region);
     void finish_gui_erase_callback(const CallbackFrame&,std::uint64_t result);
     void erase_window(std::uint64_t handle,bool destroy_menus=true);
+    void remove_drag_insertion(std::uint64_t list);
+    void paint_drag_insertions(std::uint64_t parent,bool restore);
+    void draw_drag_insertion(GuestMemory&,std::uint64_t parent,std::uint64_t list,std::int32_t row);
     void destroy_window(GuestState& state, GuestMemory& memory, std::uint64_t handle, bool default_proc);
     std::optional<std::uint32_t> invoke_gui(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service);
     std::optional<std::uint32_t> invoke_mdi(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -3378,5 +3401,6 @@ private:
     std::shared_ptr<struct D3D12Submitter> d3d12_submitter_;
     // 同樣最後宣告：解構時先停止 D3D11 命令串流執行緒，它仍會使用 d3d11_ 與客體記憶體。
     std::shared_ptr<struct D3D11CommandStream> d3d11_stream_;
+    std::shared_ptr<struct SqliteServices> sqlite_database_;
 };
 }

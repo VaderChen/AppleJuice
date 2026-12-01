@@ -22,6 +22,10 @@
 #include "x64arm/shared_job.hpp"
 #include "guest_concrt_queue.hpp"
 #include "concrt_identity.hpp"
+#include "concrt_exception.hpp"
+#include "concrt_resource.hpp"
+#include "concrt_runtime_helpers.hpp"
+#include "concrt_timer.hpp"
 #include "msvc_rtti_storage.hpp"
 #include "guest_concrt_queue_code.hpp"
 #include "resource_directory.hpp"
@@ -125,8 +129,8 @@ ObjectAttributes object_attributes(const GuestMemory& memory,std::uint64_t addre
 }
 }
 // 映射 ConcRT concurrent_queue 基底的客體常式映像；映像沒有匯入表，宿主入口在映射前寫進 guest_concrt_host[]，只有獨立的識別碼區段可寫。
-void concrt_queue::initialize(GuestMemory& memory,std::map<std::uint64_t,RuntimeImage>& images,bool x86,std::uint64_t gateway,
-                              const std::array<std::uint64_t,CONCRT_QUEUE_HOST_COUNT>& host){
+std::uint32_t concrt_queue::initialize(GuestMemory& memory,std::map<std::uint64_t,RuntimeImage>& images,bool x86,std::uint64_t gateway,
+                                      unsigned resource_nodes,const std::array<std::uint64_t,CONCRT_QUEUE_HOST_COUNT>& host){
     const auto bytes=x86?std::span<const std::uint8_t>{image_x86}:std::span<const std::uint8_t>{image_x64};
     const auto base=gateway+image_offset;auto parsed=parse_pe_image(bytes,GuestAddress{base},true,memory.limit());
     if(!parsed.imports.empty() || !parsed.delay_imports.empty() || parsed.metadata.image_size>image_capacity)
@@ -140,12 +144,23 @@ void concrt_queue::initialize(GuestMemory& memory,std::map<std::uint64_t,Runtime
     };
     auto image=parsed.runtime;image.private_code=true;image.path=u"[guest-concrt-queue]";image.export_names.clear();image.export_ordinals.clear();
     for(const auto& binding:bindings)image.export_names.emplace(std::string(x86?binding.x86:binding.x64),native(binding.native));
+    for(const auto& op:vector_operations)if(!op.native.empty())
+        image.export_names.emplace(std::string(x86?op.x86:op.x64),native(op.native));
     for(const auto& e:container_exports)
         image.export_names.emplace(std::string(e.binding.native),native(e.binding.native));
     image.export_names.emplace(capture_stack.native,native(capture_stack.native));
     for(const auto& p:concrt_identity::providers)
         for(const auto name:{p.init,p.init_id,p.increment})
             if(!name.empty())image.export_names.emplace(std::string(name),native(name));
+    for(const auto& query:concrt_resource::entries)image.export_names.emplace(query.routine,native(query.routine));
+    image.export_names.emplace("resource_os_version10",native("resource_os_version10"));
+    image.export_names.emplace("spin_wait_assign",native("spin_wait_assign"));
+    for(const auto& member:concrt_helpers::resident_members)image.export_names.emplace(member.routine,native(member.routine));
+    for(const auto& provider:concrt_timer::providers)for(const auto& entry:concrt_timer::methods)
+        if(concrt_timer::supports(entry,provider)){
+            const auto routine=concrt_timer::routine(entry,provider);
+            image.export_names.emplace(routine,native(routine));
+        }
     const unsigned unit=x86?4U:8U;
     const auto slot=[&](std::uint32_t rva,std::size_t size){
         for(auto& mapping:parsed.mappings){
@@ -163,12 +178,15 @@ void concrt_queue::initialize(GuestMemory& memory,std::map<std::uint64_t,Runtime
     };
     const auto cells=native("guest_concrt_host");
     for(unsigned i=0;i<host.size();++i)put(cells+i*unit,host[i]);
+    auto nodes=slot(native("resource_node_count"),4);
+    for(unsigned i=0;i<4;++i)nodes[i]=static_cast<std::uint8_t>(resource_nodes>>(8*i));
 
     const auto meta=native("identity_rtti"),tables=native("identity_tables");
     msvc_rtti::Storage rtti(unit);
     // 讓 x64 locator 的 self RVA 與真正的映像基址一致。
     rtti.bytes.resize(meta);
     const auto locator=rtti.add({{{".?AV_Runtime_object@details@Concurrency@@"}}});
+    const auto timer_locator=rtti.add({{{".?AV_Timer@details@Concurrency@@"}}});
     rtti.relocate(base);
     const auto bytes_used=rtti.bytes.size()-meta;
     if(bytes_used>CONCRT_IDENTITY_RTTI_BYTES)throw std::logic_error("ConcRT RTTI 空間不足");
@@ -177,6 +195,12 @@ void concrt_queue::initialize(GuestMemory& memory,std::map<std::uint64_t,Runtime
         put(tables+2*i*unit,base+locator);
         put(tables+(2*i+1)*unit,base+native("identity_get"));
     }
+    const auto timer_tables=native("timer_tables");
+    put(timer_tables,base+timer_locator);
+    put(timer_tables+unit,host[CONCRT_QUEUE_HOST_PURECALL]);
+    put(timer_tables+2*unit,base+timer_locator);
+    put(timer_tables+3*unit,base+native("timer_delete"));
+    put(timer_tables+4*unit,host[CONCRT_QUEUE_HOST_PURECALL]);
 
     const auto counters=native("identity_counters");
     for(auto& mapping:parsed.mappings){
@@ -184,6 +208,19 @@ void concrt_queue::initialize(GuestMemory& memory,std::map<std::uint64_t,Runtime
         mapping.permissions=(mapping.permissions&permission(Access::Execute))?read_execute:permission(Access::Read);
     }
     map_pe_image(memory,parsed);images.emplace(base,std::move(image));
+    return counters;
+}
+std::uint32_t WindowsServices::concrt_next_resource_id(GuestMemory& memory,bool scheduler){
+    const GuestAddress cell{callback_return_.value+concrt_queue::image_offset+concrt_resource_ids_rva_+(scheduler?4U:0U)};
+    std::uint32_t id;
+    do {id=static_cast<std::uint32_t>(memory.atomic_rmw(cell,32,GuestMemory::AtomicRmw::Add,1));}
+    while(id==UINT32_MAX || (scheduler && id<2U));
+    return id;
+}
+std::uint32_t WindowsServices::concrt_context_id(GuestMemory& memory,std::uint64_t thread){
+    const auto [entry,inserted]=concrt_context_ids_.try_emplace(thread);
+    if(inserted)entry->second=concrt_next_resource_id(memory,false);
+    return entry->second;
 }
 // 物件命名空間（windows_object_namespace.inc）：目錄、符號連結、私有命名空間與邊界描述元。
 static bool object_namespace_service(std::string_view symbol){
@@ -326,6 +363,7 @@ std::span<const WindowsServiceDescriptor> nt_native_service_descriptors(){
         {"msvcp140.dll","?_LogWorkItemCompleted@_TaskEventLogger@details@Concurrency@@QAEXXZ",0},{"msvcp140.dll","?_LogWorkItemStarted@_TaskEventLogger@details@Concurrency@@QAEXXZ",0},
         {"msvcp140.dll","?_ReportUnobservedException@details@Concurrency@@YAXXZ",0,0,0,0,true},
         {"msvcp140.dll","?_Schedule_chore@details@Concurrency@@YAHPEAU_Threadpool_chore@12@@Z",1,0,0,0,true},{"msvcp140.dll","?_Schedule_chore@details@Concurrency@@YAHPAU_Threadpool_chore@12@@Z",1,0,0,0,true},
+        {"msvcp140.dll","?_Reschedule_chore@details@Concurrency@@YAHPEBU_Threadpool_chore@12@@Z",1,0,0,0,true},{"msvcp140.dll","?_Reschedule_chore@details@Concurrency@@YAHPBU_Threadpool_chore@12@@Z",1,0,0,0,true},
         {"msvcp140.dll","?_Release_chore@details@Concurrency@@YAXPEAU_Threadpool_chore@12@@Z",1,0,0,0,true},{"msvcp140.dll","?_Release_chore@details@Concurrency@@YAXPAU_Threadpool_chore@12@@Z",1,0,0,0,true},
         {"msvcp140.dll","?_Execute_once@std@@YAHAEAUonce_flag@1@P6AHPEAX1PEAPEAX@Z1@Z",3,0,0,0,true},
         {"msvcp140.dll","?_Execute_once@std@@YAHAAUonce_flag@1@P6GHPAX1PAPAX@Z1@Z",3,0,0,0,true},
@@ -1243,9 +1281,16 @@ std::optional<std::uint32_t> WindowsServices::resume_nt_native(GuestState& state
         if(!op.information){
             if(!value){const auto error=last_error_?last_error_:8U;last_error_=op.saved_error;complete_call(state,memory,error);return std::nullopt;}
             memory.store(GuestAddress{a[0]},bits,value);op.information=1;const auto token=next_native_operation_++;native_operations_.emplace(token,op);
-            start_callbacks(state,memory,{{resolve("kernel32.dll","SubmitThreadpoolWork").value,{value}}},Continuation::NativeOperation,token);return std::nullopt;
+            const auto submit=x86_?"?_Reschedule_chore@details@Concurrency@@YAHPBU_Threadpool_chore@12@@Z":
+                                   "?_Reschedule_chore@details@Concurrency@@YAHPEBU_Threadpool_chore@12@@Z";
+            start_callbacks(state,memory,{{resolve("msvcp140.dll",submit).value,{a[0]}}},Continuation::NativeOperation,token);return std::nullopt;
         }
-        last_error_=op.saved_error;complete_call(state,memory,0);return std::nullopt;
+        if(value){
+            const auto work=memory.load(GuestAddress{a[0]},bits);
+            memory.store(GuestAddress{a[0]},bits,0);
+            (void)nested_service(state,memory,"kernel32.dll","CloseThreadpoolWork",{work});
+        }
+        last_error_=op.saved_error;complete_call(state,memory,value);return std::nullopt;
     }
     if(name.starts_with("?_Release_chore@")){last_error_=op.saved_error;complete_call(state,memory,0);return std::nullopt;}
     if(name=="CoWaitForMultipleHandles" || name=="CoWaitForMultipleObjects"){

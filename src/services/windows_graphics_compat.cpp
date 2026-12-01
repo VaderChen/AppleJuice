@@ -177,11 +177,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_graphics_compat(GuestState&
                 auto& w=window->second;w.window_region=std::move(shape);
                 if(arg(1))gui_.regions.erase(region); // 成功後所有權移交系統，客體不再持有 HRGN。
                 if(arg(2)){invalidate_window(arg(0));w.paint_frame=true;}present_gui(arg(0));result=1;
+                std::vector<GuestCallback> callbacks;
+                append_window_event(callbacks,arg(0),WindowObjectEvent::Location);
                 if(w.procedure){
                     const unsigned unit=x86_?4U:8U;const std::uint8_t bits=x86_?32:64;const auto data=runtime_allocate(memory,{},x86_?28:40);const auto outer=gui_outer_size(w);
                     memory.store(GuestAddress{data},bits,arg(0));memory.store(GuestAddress{data+2*unit},32,static_cast<std::uint32_t>(w.x));memory.store(GuestAddress{data+2*unit+4},32,static_cast<std::uint32_t>(w.y));memory.store(GuestAddress{data+2*unit+8},32,outer[0]);memory.store(GuestAddress{data+2*unit+12},32,outer[1]);memory.store(GuestAddress{data+2*unit+16},32,0x37);
-                    start_callbacks(state,memory,{{w.procedure,{arg(0),0x46,0,data}},{w.procedure,{arg(0),0x47,0,data}}},Continuation::Return,1);return std::nullopt;
+                    callbacks.push_back({w.procedure,{arg(0),0x46,0,data}});callbacks.push_back({w.procedure,{arg(0),0x47,0,data}});
                 }
+                if(!callbacks.empty()){start_callbacks(state,memory,std::move(callbacks),Continuation::Return,1);return std::nullopt;}
             }
         }
     } else if(symbol=="CreateRectRgn" || symbol=="CreateRectRgnIndirect" || symbol=="SetRectRgn" || symbol=="CombineRgn" || symbol=="OffsetRgn" || symbol=="GetRgnBox" || symbol=="PtInRegion" || symbol=="RectInRegion" || symbol=="EqualRgn" || symbol=="GetRegionData" || symbol=="GetWindowRgn" || symbol=="GetWindowRgnBox"){

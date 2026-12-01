@@ -106,7 +106,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_metafile(GuestState& state,
             return finish(handle);
         }
         if(name=="CloseEnhMetaFile"){
-            const auto found=gui_.emf_recorders.find(arg(0));if(found==gui_.emf_recorders.end() || found->second.wmf)return fail(6);auto meta=found->second;emf_finish(meta);discard_metafile_recorder(arg(0));gui_.contexts.erase(arg(0));gui_.dc_objects.erase(arg(0));gui_.saved_contexts.erase(arg(0));
+            const auto found=gui_.emf_recorders.find(arg(0));if(found==gui_.emf_recorders.end() || found->second.wmf)return fail(6);auto meta=found->second;emf_finish(meta);discard_metafile_recorder(arg(0));erase_gui_dc(arg(0));gui_.dc_objects.erase(arg(0));gui_.saved_contexts.erase(arg(0));
             if(!meta.file.empty() && !write_guest_file(state,memory,meta.file,meta.bytes))return finish(0);
             const auto handle=gui_.next_object++;gui_.metafiles.emplace(handle,std::move(meta));return finish(handle);
         }

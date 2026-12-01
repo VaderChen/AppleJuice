@@ -65,6 +65,7 @@ __declspec(dllexport) __UINTPTR_TYPE__ d3d_math_imports[4]={1,1,1,1};
 typedef double (__attribute__((cdecl)) *D3dUnaryMath)(double);
 #include "guest_sh_light.c"
 #include "guest_d3drm_math.c"
+#include "guest_d3dx_vector.c"
 /* 同一常駐映像沿用既有 PE 載入、COM 轉發與 AOT 產碼。 */
 #undef EXPORT
 #undef CALL

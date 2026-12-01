@@ -90,6 +90,7 @@ std::optional<std::uint32_t> WindowsServices::finish_gui_window_pos(GuestState& 
     if(op.phase<3) {
         // 回呼可能銷毀其他待更新視窗；先重新核對整批，避免一半已套用才發現無效 HWND。
         for(const auto& item:op.items)if(const auto error=validate(item))return fail(error);
+        std::vector<GuestCallback> events;
         for(auto& item:op.items) {
             auto& window=gui_.windows.at(item.window);auto& flags=item.flags;
             const auto old_outer=gui_outer_size(window);const bool was_visible=window.visible;
@@ -119,6 +120,9 @@ std::optional<std::uint32_t> WindowsServices::finish_gui_window_pos(GuestState& 
             }
             const auto outer=gui_outer_size(window);item.width=outer[0];item.height=outer[1];write(item);
             item.changed=(flags&3U)!=3U || (flags&(0xc0U|0x20U)) || !(flags&4U);
+            if(was_visible!=window.visible)append_window_event(events,item.window,window.visible?WindowObjectEvent::Show:WindowObjectEvent::Hide);
+            if(moved || sized || (flags&0x20U))append_window_event(events,item.window,WindowObjectEvent::Location);
+            if(!(flags&4U) && item.after!=item.window)append_window_event(events,item.window,WindowObjectEvent::Reorder);
             if(!window.parent && window.visible && window.enabled && !(flags&(0x10U|0x80U)))op.activate=item.window;
             if(!(flags&8U) && window.visible && (moved || sized || !was_visible || (flags&0x20U)))invalidate_window(item.window);
         }
@@ -128,6 +132,7 @@ std::optional<std::uint32_t> WindowsServices::finish_gui_window_pos(GuestState& 
             if(native_gui_ && (item.flags&0xc0U))show_native_window(item.window,gui_.windows.at(item.window).visible,!(item.flags&0x10U));
         }
         op.index=0;op.phase=3;
+        if(!events.empty()){start_callbacks(state,memory,std::move(events),Continuation::GuiWindowPos,id);return {};}
     }
     if(op.phase==3) {
         while(op.index<op.items.size()) {

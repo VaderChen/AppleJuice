@@ -1,0 +1,13 @@
+// 標準時間表示與 CER／DER 集合排序。
+ASN1_API(ASN1BERDecGeneralizedTime, 12)
+ASN1_API(ASN1BERDecUTCTime, 12)
+ASN1_API(ASN1BEREncGeneralizedTime, 12)
+ASN1_API(ASN1BEREncUTCTime, 12)
+ASN1_API(ASN1CEREncBeginBlk, 12)
+ASN1_API(ASN1CEREncEndBlk, 4)
+ASN1_API(ASN1CEREncFlushBlkElement, 4)
+ASN1_API(ASN1CEREncGeneralizedTime, 12)
+ASN1_API(ASN1CEREncNewBlkElement, 8)
+ASN1_API(ASN1CEREncUTCTime, 12)
+ASN1_API(ASN1generalizedtime_cmp, 8)
+ASN1_API(ASN1utctime_cmp, 8)

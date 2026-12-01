@@ -346,7 +346,7 @@ std::optional<std::uint32_t> WindowsServices::resume_gui_header(GuestState& stat
         const auto canvas=[&]{return request.drag_image?std::array<std::int32_t,4>{0,0,static_cast<std::int32_t>(request.paint_surface->width()),static_cast<std::int32_t>(request.paint_surface->height())}:bounds();};
         const auto paint_items=[&]{op.identities.clear();if(request.drag_image){if(locate()!=items.end())op.identities.push_back(op.item);}else for(const auto index:display_order(items))op.identities.push_back(items[index].identity);};
         const auto prepare_dc=[&](const std::array<std::int32_t,4>& rectangle){
-            auto& dc=gui_.contexts.at(request.paint_dc);dc=GuiDc{};dc.font=w.font?w.font:0xb011;dc.color=gui_system_color(w.enabled?18U:17U);dc.background=gui_system_color(15);dc.mode=1;
+            erase_gui_dc(request.paint_dc);auto& dc=gui_.contexts[request.paint_dc];dc.font=w.font?w.font:0xb011;dc.color=gui_system_color(w.enabled?18U:17U);dc.background=gui_system_color(15);dc.mode=1;
             dc.clipped=true;if(request.drag_image){dc.bitmap=request.paint_bitmap;dc.viewport_origin={-request.paint_rectangle[0],-request.paint_rectangle[1]};dc.clip=canvas();}
             else dc.clip={std::max(0,rectangle[0]),std::max(0,rectangle[1]),std::min(static_cast<std::int32_t>(w.width),rectangle[2]),std::min(static_cast<std::int32_t>(w.height),rectangle[3])};
             gui_.dc_objects[request.paint_dc]=dc.font;if(!request.drag_image){w.text_color=dc.color;w.background_mode=dc.mode;}

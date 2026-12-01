@@ -10,6 +10,8 @@ namespace x64arm {
 std::span<const WindowsServiceDescriptor> hook_service_descriptors() {
     static constexpr WindowsServiceDescriptor table[]{
         {"win32u.dll","NtUserSetWinEventHook",8},
+        {"win32u.dll","NtUserSetWindowsHookEx",6,0,0,0x2c},
+        {"win32u.dll","NtUserCallNextHookEx",4,0,0,0x9},
         {"user32.dll","NotifyWinEvent",4},{"user32.dll","SetWinEventHook",7},{"user32.dll","UnhookWinEvent",1},{"user32.dll","IsWinEventHookInstalled",1},
         {"user32.dll","SetWindowsHookExA",4},{"user32.dll","SetWindowsHookExW",4},
         {"user32.dll","UnhookWindowsHookEx",1},{"user32.dll","CallNextHookEx",4},
@@ -25,14 +27,20 @@ bool WindowsServices::enter_gui_hook(GuestState& state,GuestMemory& memory,GuiHo
     const auto& hook=gui_.hooks.at(frame.handles[frame.index]);const auto procedure=hook.procedure;
     try{
     if(frame.type==5 && code==3 && hook.wide!=frame.wide){
-        const auto source=memory.load(GuestAddress{lparam},64);std::array<std::uint8_t,80> data{};memory.read(GuestAddress{source},data);
+        const unsigned unit=x86_?4U:8U;
+        const std::uint8_t bits=x86_?32:64;
+        const auto source=memory.load(GuestAddress{lparam},bits);
+        std::vector<std::uint8_t> data(x86_?48:80);memory.read(GuestAddress{source},data);
         const auto target=allocate_gui_scratch(memory,frame.scratch,data);
-        for(const auto offset:{56U,64U}){const auto pointer=memory.load(GuestAddress{source+offset},64);if(pointer<=65535)continue;
+        const unsigned name_offset=x86_?36U:56U;
+        for(const auto offset:{name_offset,name_offset+unit}){const auto pointer=memory.load(GuestAddress{source+offset},bits);if(pointer<=65535)continue;
             const auto text=frame.wide?read_utf16(memory,GuestAddress{pointer}):ansi_to_utf16_lossy(read_ansi(memory,pointer));std::uint64_t encoded;
-            if(hook.wide)encoded=allocate_gui_scratch(memory,frame.scratch,utf16_bytes(text));else {const auto utf8=utf16_to_utf8(text);std::vector<std::uint8_t> bytes(utf8.begin(),utf8.end());bytes.push_back(0);encoded=allocate_gui_scratch(memory,frame.scratch,bytes);}
-            memory.store(GuestAddress{target+offset},64,encoded);
+            if(hook.wide)encoded=allocate_gui_scratch(memory,frame.scratch,utf16_bytes(text));else {const auto ansi=utf16_to_ansi(text);std::vector<std::uint8_t> bytes(ansi.begin(),ansi.end());bytes.push_back(0);encoded=allocate_gui_scratch(memory,frame.scratch,bytes);}
+            memory.store(GuestAddress{target+offset},bits,encoded);
         }
-        frame.cbt_source=lparam;frame.cbt_marshaled=allocate_gui_scratch(memory,frame.scratch,{},16);memory.store(GuestAddress{frame.cbt_marshaled},64,target);memory.store(GuestAddress{frame.cbt_marshaled+8},64,memory.load(GuestAddress{lparam+8},64));lparam=frame.cbt_marshaled;
+        frame.cbt_source=lparam;frame.cbt_marshaled=allocate_gui_scratch(memory,frame.scratch,{},2*unit);
+        memory.store(GuestAddress{frame.cbt_marshaled},bits,target);
+        memory.store(GuestAddress{frame.cbt_marshaled+unit},bits,memory.load(GuestAddress{lparam+unit},bits));lparam=frame.cbt_marshaled;
     }
     frame.wide=hook.wide;
     start_callbacks(state,memory,{{procedure,{static_cast<std::uint32_t>(code),wparam,lparam}}},Continuation::GuiHook);
@@ -58,9 +66,14 @@ std::optional<std::uint32_t> WindowsServices::resume_gui_hook(GuestState& state,
         arg.return_to(state,result?1U:0U);return std::nullopt;
     }
     try{if(finished.hook.cbt_source){
-        const auto source=memory.load(GuestAddress{finished.hook.cbt_marshaled},64),target=memory.load(GuestAddress{finished.hook.cbt_source},64);
-        for(const auto offset:{32U,36U,40U,44U})memory.store(GuestAddress{target+offset},32,memory.load(GuestAddress{source+offset},32));
-        memory.store(GuestAddress{finished.hook.cbt_source+8},64,memory.load(GuestAddress{finished.hook.cbt_marshaled+8},64));
+        const unsigned unit=x86_?4U:8U;
+        const std::uint8_t bits=x86_?32:64;
+        const auto source=memory.load(GuestAddress{finished.hook.cbt_marshaled},bits),target=memory.load(GuestAddress{finished.hook.cbt_source},bits);
+        for(unsigned i=0;i<4;++i){
+            const auto offset=4*unit+4*i;
+            memory.store(GuestAddress{target+offset},32,memory.load(GuestAddress{source+offset},32));
+        }
+        memory.store(GuestAddress{finished.hook.cbt_source+unit},bits,memory.load(GuestAddress{finished.hook.cbt_marshaled+unit},bits));
     }
     }catch(...){release_gui_scratch(memory,state,finished.hook.scratch);
         if(finished.hook.continuation==Continuation::GuiCbtCreate)cancel_gui_creation(finished.hook.value,memory,state);
@@ -143,39 +156,62 @@ std::optional<std::uint32_t> WindowsServices::invoke_hooks(GuestState& state,Gue
             }
             call.return_to(s,0);co_return std::nullopt;
         });
-    }else if(symbol.starts_with("SetWindowsHookEx")) {
-        const auto type=std::bit_cast<std::int32_t>(dword(0));const auto identifier=dword(3);const auto thread=thread_from_identifier(identifier);
+    }else if(symbol.starts_with("SetWindowsHookEx") || symbol=="NtUserSetWindowsHookEx") {
+        const bool native=symbol=="NtUserSetWindowsHookEx";
+        const auto type=std::bit_cast<std::int32_t>(dword(native?3:0));
+        const auto identifier=dword(native?2:3);
+        const auto thread=thread_from_identifier(identifier);
+        const auto module=arg(native?0:2),procedure=arg(native?4:1);
+        const bool wide=native?!dword(5):symbol.ends_with('W');
         if(type < -1 || type>14 || type==8)fail(1426);
-        else if(!arg(1))fail(1427);
+        else if(!procedure)fail(1427);
         else if(identifier && !thread)fail(1444);
         else if(thread && thread!=threads_.current && (!threads_.items.contains(thread) || threads_.items.at(thread).status==ThreadStatus::Exited))fail(1444);
-        else if(!thread && !arg(2))fail(1428);
-        else if(arg(2) && !module_image(arg(2)))fail(126);
+        else if(!thread && !module)fail(1428);
+        else if(module && !module_image(module))fail(126);
         else if(type==6 && thread)fail(1429);
         else if(type!=-1 && type!=3 && type!=6 && type!=5)fail(50); // 尚無事件來源的 hook 不宣稱安裝成功。
         else if(gui_.hooks.size()>=4096)fail(8);
-        else {
-            memory.check(GuestAddress{arg(1)},1,Access::Execute);
+        else try{
+            if(native && arg(1)){
+                const auto path=read_counted_header(memory,arg(1),x86_);
+                if((path.length&1) || path.length>path.capacity || (path.length && !path.buffer)){
+                    fail(87);arg.return_to(state,0);return std::nullopt;
+                }
+                if(path.length)memory.check(GuestAddress{path.buffer},path.length,Access::Read);
+            }
+            memory.check(GuestAddress{procedure},1,Access::Execute);
             result=gui_.next_object++;
-            gui_.hooks.emplace(result,GuiHook{type,arg(1),arg(2),thread,threads_.current,symbol.ends_with('W')});
-        }
+            gui_.hooks.emplace(result,GuiHook{type,procedure,module,thread,threads_.current,wide});
+            if(thread)legacy_hooks_[{thread,static_cast<std::uint32_t>(type),procedure}]=result;
+        }catch(const MemoryFault&){fail(998);}
+         catch(const std::bad_alloc&){if(result)gui_.hooks.erase(result);result=0;fail(8);}
     } else if(symbol=="UnhookWindowsHookEx") {
-        if(gui_.hooks.erase(arg(0)))result=1;else fail(1404);
-    } else if(symbol=="CallNextHookEx") {
+        if(const auto found=gui_.hooks.find(arg(0));found!=gui_.hooks.end()){
+            const auto& hook=found->second;
+            const auto indexed=legacy_hooks_.find({hook.thread,static_cast<std::uint32_t>(hook.type),hook.procedure});
+            if(indexed!=legacy_hooks_.end() && indexed->second==found->first)legacy_hooks_.erase(indexed);
+            gui_.hooks.erase(found);
+            result=1;
+        }else fail(1404);
+    } else if(symbol=="CallNextHookEx" || symbol=="NtUserCallNextHookEx") {
         // hhk 依 Win32 契約不參與查找；鏈由此執行緒最內層 hook callback 決定。
         for(auto it=runtime_.callbacks.rbegin();it!=runtime_.callbacks.rend();++it)if(it->continuation==Continuation::GuiHook) {
             auto frame=it->hook;frame.scratch.clear();++frame.index;frame.continuation=Continuation::ReturnCallback;frame.value=0;frame.cbt_source=0;frame.cbt_marshaled=0;
-            if(enter_gui_hook(state,memory,std::move(frame),std::bit_cast<std::int32_t>(dword(1)),arg(2),arg(3)))return std::nullopt;
+            const bool native=symbol=="NtUserCallNextHookEx";
+            if(native)frame.wide=!dword(3);
+            const unsigned code=native?0U:1U;
+            if(enter_gui_hook(state,memory,std::move(frame),std::bit_cast<std::int32_t>(dword(code)),arg(code+1),arg(code+2)))return std::nullopt;
             break;
         }
     } else {
         if(!arg(0))fail(87);
-        else {
+        else try{
             memory.check(GuestAddress{arg(0)},x86_?28:48,Access::Read);
             const auto code=std::bit_cast<std::int32_t>(dword(1));
             if(start_gui_hooks(state,memory,6,code,0,arg(0),Continuation::GuiMsgFilterSystem) ||
                start_gui_hooks(state,memory,-1,code,0,arg(0),Continuation::GuiMsgFilterSystem,1))return std::nullopt;
-        }
+        }catch(const MemoryFault&){fail(998);}
     }
     arg.return_to(state,result);return std::nullopt;
 }

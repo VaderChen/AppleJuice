@@ -383,16 +383,18 @@ BuiltinImage builtin_headers(std::uint64_t base,std::string_view name,bool x86,s
         if((i+1)*8>4096 || !names.emplace(constants[i].name,ordinal).second)throw ModuleError(8,"內建 DLL 常數匯出超過容量或重複");
         data_ordinals.emplace(ordinal,detail::builtin_constant_rva+static_cast<std::uint32_t>(i*8));
     }
-    // 16 位元組結構資料接在 8 位元組常數之後。
+    // 結構與查找表接在純量常數之後，後面的文字表沿用相同的大小計算。
     const auto blocks=detail::builtin_readonly_blocks(name);const auto block_base=constants.size()*8;
-    for(std::size_t i=0;i<blocks.size();++i){
-        const auto ordinal=fixed_or_next_ordinal(blocks[i].name);
-        if(block_base+(i+1)*16>4096 || !names.emplace(blocks[i].name,ordinal).second)throw ModuleError(8,"內建 DLL 結構資料匯出超過容量或重複");
-        data_ordinals.emplace(ordinal,detail::builtin_constant_rva+static_cast<std::uint32_t>(block_base+i*16));
+    auto block_end=block_base;
+    for(const auto& block:blocks){
+        const auto ordinal=fixed_or_next_ordinal(block.name);
+        if(!names.emplace(block.name,ordinal).second)throw ModuleError(8,"內建 DLL 結構資料匯出重複");
+        data_ordinals.emplace(ordinal,detail::builtin_constant_rva+static_cast<std::uint32_t>(block_end));
+        block_end+=block.storage_size();
     }
     const auto stream_tables=msvcp_streambuf::own_table_symbols(name);
     const auto texts=msvcp_num_get::tables(name);
-    const auto text_base=block_base+blocks.size()*16;
+    const auto text_base=block_end;
     const auto text_size=texts.empty()?0:texts.back().offset+texts.back().bytes.size()+1;
     if(text_base+text_size>4096)throw ModuleError(8,"內建 DLL 唯讀資料匯出超過容量");
     for(const auto& entry:texts){
@@ -568,7 +570,11 @@ BuiltinImage builtin_headers(std::uint64_t base,std::string_view name,bool x86,s
         else put(detail::builtin_constant_rva+i*8,item.bytes,x86?item.value:item.win64_value.value_or(item.value));
     }
     for(std::size_t i=0;i<dbcs.size();++i)put(provider_at+i*2,2,dbcs[i]);
-    for(std::size_t i=0;i<blocks.size();++i)std::copy(blocks[i].bytes.begin(),blocks[i].bytes.end(),bytes.begin()+static_cast<std::ptrdiff_t>(detail::builtin_constant_rva+block_base+i*16));
+    auto block_at=detail::builtin_constant_rva+block_base;
+    for(const auto& block:blocks){
+        std::ranges::copy(block.contents(),bytes.begin()+static_cast<std::ptrdiff_t>(block_at));
+        block_at+=block.storage_size();
+    }
     for(const auto& entry:texts){
         auto dest=bytes.begin()+static_cast<std::ptrdiff_t>(detail::builtin_constant_rva+text_base+entry.offset);
         *std::copy(entry.bytes.begin(),entry.bytes.end(),dest)=0;
@@ -749,10 +755,11 @@ GuestAddress WindowsServices::builtin_constant_address(std::string_view family,s
     if(buffer!=buffers.end())return GuestAddress{base+detail::builtin_constant_rva+
         msvcp_stringbuf::table_offset(static_cast<unsigned>(buffer-buffers.begin()),x86_?4U:8U)};
     if(facet_table)return GuestAddress{base+detail::builtin_constant_rva+msvcp_facet_tables::table_offset(symbol,x86_?4:8,family)};
-    if(text!=texts.end())return GuestAddress{base+detail::builtin_constant_rva+constants.size()*8+blocks.size()*16+text->offset};
+    if(text!=texts.end())return GuestAddress{base+detail::builtin_constant_rva+constants.size()*8+detail::readonly_block_size(blocks)+text->offset};
     if(table!=tables.end())return GuestAddress{base+detail::builtin_constant_rva+msvcp_streambuf::table_offset(static_cast<unsigned>(table-tables.begin()),x86_?4U:8U)};
     if(pointer!=pointers.end())return GuestAddress{base+slot->second.pointer_rva+static_cast<std::size_t>(pointer-pointers.begin())*8};
-    const auto offset=value!=constants.end()?static_cast<std::uint64_t>(value-constants.begin())*8:constants.size()*8+static_cast<std::uint64_t>(block-blocks.begin())*16;
+    const auto offset=value!=constants.end()?static_cast<std::uint64_t>(value-constants.begin())*8:
+        constants.size()*8+detail::readonly_block_size(blocks.first(static_cast<std::size_t>(block-blocks.begin())));
     return GuestAddress{base+detail::builtin_constant_rva+offset};
 }
 bool WindowsServices::builtin_pe_export(std::string_view module, std::string_view symbol) const {
@@ -761,6 +768,10 @@ bool WindowsServices::builtin_pe_export(std::string_view module, std::string_vie
         if(!detail::builtin_arch_supported(module,x86_))return false;
         if(!detail::builtin_pe_bytes(module,x86_).empty())
             return detail::builtin_pe_has_export(module,symbol,x86_);
+        if(symbol.starts_with('#')){
+            const auto named=detail::numbered_export(detail::builtin_data_or_forwarder_ordinals(module),symbol);
+            if(!named.empty())symbol=named;
+        }
         const auto chain=detail::builtin_forwarders(module);
         const auto next=std::find_if(chain.begin(),chain.end(),[&](const auto& f){
             return !f.destination(symbol,x86_).empty();

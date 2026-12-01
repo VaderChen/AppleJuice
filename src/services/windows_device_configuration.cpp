@@ -1,4 +1,7 @@
 #include "ansi_codepage.hpp"
+#include "ddcci_windows.hpp"
+#include "guest_counted_string.hpp"
+#include "mccs_windows.hpp"
 #include "service_callback_task.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/gpu_memory.hpp"
@@ -198,7 +201,7 @@ struct DeviceConfigurationState {
     // 監視器：顯示器序號（0 起算）→ devnode，拔除後保留為不存在；monitors 為最近一次同步的顯示器狀態。
     std::vector<std::uint32_t> monitor_nodes;
     std::vector<GuiMonitor> monitors;
-    std::map<std::uint64_t,std::uint64_t> physical_monitors; // DXVA2 持有的 handle → HMONITOR
+    std::map<std::uint64_t,std::shared_ptr<ddcci::Channel>> physical_monitors;
     // USB：IOKit registry ID／介面編號 → devnode，主控制器 locationID → devnode；拔除後保留為不存在。
     std::optional<std::vector<usb::Device>> usb_snapshot;
     std::vector<std::pair<std::string,std::uint32_t>> usb_paths; // IOService 路徑 → USB devnode
@@ -434,6 +437,72 @@ std::optional<usb::Target> WindowsServices::usb_target(const std::u16string& pat
 }
 std::optional<std::uint32_t> WindowsServices::invoke_device_configuration(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);
+    if(const auto query=ddcci::physical_query(service)){
+        using Query=ddcci::PhysicalQuery;
+        constexpr std::uint32_t bad_name=0xc01e05e1,bad_pointer=0xc01e05e4,small=0xc01e05e6;
+        constexpr auto bad_handle=static_cast<std::uint32_t>(ddcci::Status::invalid_handle);
+        const unsigned unit=x86_?4:8;
+        const auto aligned=[](std::uint64_t p,unsigned alignment){return p && p%alignment==0;};
+        const auto invoke=[&]() -> std::uint32_t {
+            if(*query==Query::destroy || *query==Query::description){
+                if(!device_configuration_ || !device_configuration_->physical_monitors.contains(arg(0)))return bad_handle;
+                if(*query==Query::destroy)device_configuration_->physical_monitors.erase(arg(0));
+                else{
+                    if(!aligned(arg(2),2))return bad_pointer;
+                    if(static_cast<std::uint32_t>(arg(1))<128)return small;
+                    const auto description=physical_monitor_description();
+                    memory.write(GuestAddress{arg(2)},description);
+                }
+                return 0;
+            }
+            const bool count=*query==Query::count;
+            const auto number=arg(count?1:2);
+            if(!aligned(arg(0),unit) || !aligned(number,4))return bad_pointer;
+            const auto text=read_counted_header(memory,arg(0),x86_);
+            if(text.length%2 || text.length>text.capacity)return static_cast<std::uint32_t>(ddcci::Status::invalid_parameter);
+            if(text.length && !aligned(text.buffer,2))return bad_pointer;
+            const auto monitor=display_identity::device_index(folded(read_counted_wide(memory,text)));
+            if(!monitor || monitor>gui_monitors().size())return bad_name;
+            memory.check(GuestAddress{number},4,Access::Write);
+            if(!count){
+                if(!static_cast<std::uint32_t>(arg(1)))return small;
+                if(!aligned(arg(3),unit))return bad_pointer;
+                if(!device_configuration_)refresh_device_configuration(false);
+                if(acquire_physical_monitors(memory,unit,device_configuration_->physical_monitors,gui_.next_object,
+                                             {monitor},arg(3),native_gui_!=nullptr,PhysicalLayout::handles))
+                    return static_cast<std::uint32_t>(ddcci::Status::no_memory);
+            }
+            memory.store(GuestAddress{number},32,1);return 0;
+        };
+        std::uint32_t status;
+        try{status=invoke();}
+        catch(const MemoryFault&){status=bad_pointer;}
+        catch(const std::bad_alloc&){status=static_cast<std::uint32_t>(ddcci::Status::no_memory);}
+        arg.return_to(state,status);return std::nullopt;
+    }
+    const auto command=ddcci::operation(service);
+    const auto high_level=mccs::control(service);
+    if(command || high_level){
+        const bool native=service.family!="dxva2.dll";
+        const auto error_code=[native](ddcci::Status status){
+            return native?static_cast<std::uint32_t>(status):ddcci::windows_error(status);
+        };
+        auto error=error_code(ddcci::Status::invalid_handle);
+        try{
+            if(device_configuration_){
+                const auto it=device_configuration_->physical_monitors.find(arg(0));
+                if(it!=device_configuration_->physical_monitors.end()){
+                    auto* bus=it->second.get();
+                    error=high_level?mccs::monitor_call(*high_level,arg,memory,bus)
+                                    :error_code(ddcci::monitor_call(*command,native,arg,memory,bus));
+                }
+            }
+        }catch(const MemoryFault&){error=error_code(ddcci::Status::access_fault);}
+        catch(const std::bad_alloc&){error=error_code(ddcci::Status::no_memory);}
+        if(!native && error)last_error_=error;
+        arg.return_to(state,native?error:!error);
+        return std::nullopt;
+    }
     if(service.family=="dxva2.dll"){
         const unsigned unit=x86_?4:8;
         const auto name=service.symbol;
@@ -445,7 +514,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_device_configuration(GuestS
             if(count){m.store(GuestAddress{out},32,monitors.size());return 0;}
             if(capacity<monitors.size())return 122;
             if(!device_configuration_)refresh_device_configuration(false);
-            return acquire_physical_monitors(m,unit,device_configuration_->physical_monitors,gui_.next_object,monitors,out);
+            return acquire_physical_monitors(m,unit,device_configuration_->physical_monitors,gui_.next_object,monitors,out,native_gui_!=nullptr);
         };
         if(d3d){
             return nested_continuation(state,memory,name,[this,service,enumerate,count,unit](GuestState& s,GuestMemory& m)

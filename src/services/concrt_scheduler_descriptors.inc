@@ -1,4 +1,16 @@
 // ConcRT 排程入口（靜態 __cdecl，呼叫端清除堆疊）；msvcr100／110／120 的同名匯出經提供者家族對應到 concrt140。
+#define CONCRT_TIMER_METHOD(dll,kind,params32,params64) \
+    {dll,concrt_timer::methods[concrt_timer::kind].win32,params32}, \
+    {dll,concrt_timer::methods[concrt_timer::kind].win64,params64}
+#define CONCRT_TIMER_PROVIDER(dll,dtor) \
+    CONCRT_TIMER_METHOD(dll,Construct,2,3),CONCRT_TIMER_METHOD(dll,dtor,0,1), \
+    CONCRT_TIMER_METHOD(dll,Start,0,1),CONCRT_TIMER_METHOD(dll,Stop,0,1), \
+    {dll,concrt_timer::methods[concrt_timer::GetQueue].win32,0,0,0,0,true}, \
+    {dll,concrt_timer::methods[concrt_timer::GetQueue].win64,0,0,0,0,true}
+CONCRT_TIMER_PROVIDER("msvcr100.dll",Destruct10),CONCRT_TIMER_PROVIDER("msvcr110.dll",Destruct),
+CONCRT_TIMER_PROVIDER("msvcr120.dll",Destruct),CONCRT_TIMER_PROVIDER("concrt140.dll",Destruct),
+#undef CONCRT_TIMER_PROVIDER
+#undef CONCRT_TIMER_METHOD
 {"concrt140.dll","?ScheduleTask@CurrentScheduler@Concurrency@@SAXP6AXPEAX@Z0@Z",2,0,0,0,true},
 {"concrt140.dll","?ScheduleTask@CurrentScheduler@Concurrency@@SAXP6AXPAX@Z0@Z",2,0,0,0,true},
 {"concrt140.dll","?ScheduleTask@CurrentScheduler@Concurrency@@SAXP6AXPEAX@Z0AEAVlocation@2@@Z",3,0,0,0,true},
@@ -8,6 +20,14 @@
 {"concrt140.dll","?GetNumberOfVirtualProcessors@CurrentScheduler@Concurrency@@SAIXZ",0,0,0,0,true},
 {"concrt140.dll","?_GetNumberOfVirtualProcessors@_CurrentScheduler@details@Concurrency@@SAIXZ",0,0,0,0,true},
 {"concrt140.dll","?Id@CurrentScheduler@Concurrency@@SAIXZ",0,0,0,0,true},
+{"concrt140.dll","?GetExecutionContextId@Concurrency@@YAIXZ",0,0,0,0,true},
+{"concrt140.dll","?GetSchedulerId@Concurrency@@YAIXZ",0,0,0,0,true},
+{"concrt140.dll","?GetProcessorCount@Concurrency@@YAIXZ",0,0,0,0,true},
+{"concrt140.dll","?GetProcessorNodeCount@Concurrency@@YAIXZ",0,0,0,0,true},
+{"concrt140.dll","?GetOSVersion@Concurrency@@YA?AW4OSVersion@IResourceManager@1@XZ",0,0,0,0,true},
+{"msvcr100.dll","?GetOSVersion@Concurrency@@YA?AW4OSVersion@IResourceManager@1@XZ",0,0,0,0,true},
+{"concrt140.dll","?Log2@details@Concurrency@@YAKI@Z",1,0,0,0,true},
+{"concrt140.dll","?Log2@details@Concurrency@@YAK_K@Z",1,0,0,0,true},
 {"concrt140.dll","?_Id@_CurrentScheduler@details@Concurrency@@SAIXZ",0,0,0,0,true},
 {"concrt140.dll","?IsCurrentTaskCollectionCanceling@Context@Concurrency@@SA_NXZ",0,0,0,0,true},
 {"concrt140.dll","?is_current_task_group_canceling@Concurrency@@YA_NXZ",0,0,0,0,true},

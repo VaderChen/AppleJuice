@@ -1,4 +1,10 @@
 // Concurrency 例外類別的建構與 get_error_code：與 std::exception 共用訊息與虛擬表（invoke_rtti）。
+if(service.family=="concrt140.dll")if(const auto* member=concrt_helpers::resident_member(name)){
+    const auto base=callback_return_.value+concrt_queue::image_offset;
+    state.rip=GuestAddress{base+runtime_.builtin_images.at(base).export_names.at(std::string(member->routine))};
+    return std::nullopt;
+}
+if(concrt_exception::find(name))return invoke_rtti(state,memory,service);
 if (service.family == "concrt140.dll" && (name.starts_with("??0") || name.starts_with("?get_error_code@")) &&
     (name.find("improper_") != name.npos || name.find("invalid_") != name.npos || name.find("missing_wait@") != name.npos || name.find("scheduler_resource_allocation_error@") != name.npos))
     return invoke_rtti(state, memory, service);
@@ -67,7 +73,7 @@ if (service.family == "concrt140.dll" && (name.find("SchedulerPolicy@Concurrency
 // 經 NativeOperation 續接（resume_nt_native）記錄擁有者後才完成呼叫；不另建等待佇列。
 if (service.family == "concrt140.dll" && (name.find("reader_writer_lock@Concurrency@@") != name.npos || (name.find("@event@Concurrency@@") != name.npos || name.starts_with("??0event@Concurrency@@") || name.starts_with("??1event@Concurrency@@")) ||
     name.find("BlockingLock@details@Concurrency@@") != name.npos || name.find("PPLLock@details@Concurrency@@") != name.npos ||
-    name.find("_SpinWait@") != name.npos || name.find("_ReaderWriterLock@details@Concurrency@@") != name.npos || name.find("@_SpinCount@") != name.npos ||
+    name.find("_SpinWait@") != name.npos || name.find("@_SpinCount@") != name.npos ||
     name.starts_with("?Yield@Context@") || name.starts_with("?_SpinYield@Context@") || name.starts_with("?_Yield@_Context@") ||
     name.starts_with("?Alloc@Concurrency@@") || name.starts_with("?Free@Concurrency@@") || name == "?wait@Concurrency@@YAXI@Z" || name.starts_with("?_GetConcurrency@"))) {
     const bool member = name.find("@@SA") == name.npos && name.find("@@YA") == name.npos;
@@ -169,7 +175,6 @@ if (service.family == "concrt140.dll" && (name.find("reader_writer_lock@Concurre
         if (load(lock) == threads_.current) throw HostCallFault("Concrt 非重入 PPL 鎖不可由持有者再次取得");
         return start("kernel32.dll", "AcquireSRWLockExclusive", {lock + unit});
     }
-    if (name.find("_ReaderWriterLock@details@Concurrency@@") != name.npos) { clear(self, 8); return finish(self); }
     // ---- _SpinWait<1>／<0>：{目前自旋數, 目前讓出數, 狀態, 讓出函式}；狀態 0 初始、1 自旋、2 讓出、3 結束 ----
     // _SpinCount::_Value 在多處理器時為 4000、單處理器為 0（不自旋直接讓出）；自旋本身不需在宿主空轉。
     const auto spin_count = runtime_.processor_count > 1 ? 4000U : 0U;
@@ -177,6 +182,16 @@ if (service.family == "concrt140.dll" && (name.find("reader_writer_lock@Concurre
     if (name.find("_SpinWait@") != name.npos) {
         const unsigned function_at = x86_ ? 12U : 16U, size = x86_ ? 16U : 24U; const std::uint32_t yields = name.find("@$00@") != name.npos ? 1U : 0U;
         memory.check(GuestAddress{self}, size, Access::Write);
+        if (name.starts_with("??4")) {
+            const auto source = argument(0);
+            const auto counters = memory.load(GuestAddress{source}, 64);
+            const auto spin_state = memory.load(GuestAddress{source + 8}, 32);
+            const auto callback = load(source + function_at);
+            memory.store(GuestAddress{self}, 64, counters);
+            memory.store(GuestAddress{self + 8}, 32, spin_state);
+            store(self + function_at, callback);
+            return finish(self);
+        }
         const auto get = [&](unsigned at) { return static_cast<std::uint32_t>(memory.load(GuestAddress{self + at}, 32)); };
         const auto put = [&](unsigned at, std::uint32_t value) { memory.store(GuestAddress{self + at}, 32, value); };
         const auto set_count = [&](std::uint32_t count) {

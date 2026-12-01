@@ -111,7 +111,7 @@ std::array<std::uint64_t,2> WindowsServices::allocate_printer_globals(GuestState
 std::uint32_t WindowsServices::commit_print_dialog(GuestState& state,GuestMemory& memory,GuiPrintDialog& dialog){
     const Layout layout(x86_);const auto bits=static_cast<std::uint8_t>(x86_?32:64);const auto p=dialog.request;
     std::vector<std::uint64_t> new_handles;std::uint64_t dc{};
-    const auto discard=[&]{if(dc){delete_printer_dc(dc);gui_.contexts.erase(dc);}for(const auto h:new_handles){const auto at=gui_.global_memory.at(h).address;gui_.global_memory.erase(h);(void)free_heap(memory,at,state);}};
+    const auto discard=[&]{if(dc){delete_printer_dc(dc);erase_gui_dc(dc);}for(const auto h:new_handles){const auto at=gui_.global_memory.at(h).address;gui_.global_memory.erase(h);(void)free_heap(memory,at,state);}};
     try {
         for(const auto offset:{layout.mode,layout.names}){const auto h=memory.load(GuestAddress{p+offset},bits);if(h){const auto f=gui_.global_memory.find(h);if(f==gui_.global_memory.end() || f->second.locks || f->second.clipboard_owned)return handle_error;}}
         const auto globals=allocate_printer_globals(state,memory,dialog.wide,dialog.settings);const auto mode=globals[0],names=globals[1];for(const auto h:globals)if(h)new_handles.push_back(h);
@@ -124,7 +124,7 @@ std::uint32_t WindowsServices::commit_print_dialog(GuestState& state,GuestMemory
         memory.check(GuestAddress{p},layout.size,Access::Write);
         const auto range_address=memory.load(GuestAddress{p+layout.ranges},bits);if(!dialog.ranges.empty())memory.check(GuestAddress{range_address},dialog.ranges.size()*8,Access::Write);
         for(const auto offset:{layout.mode,layout.names}){const auto h=memory.load(GuestAddress{p+offset},bits);if(h){const auto at=gui_.global_memory.at(h).address;gui_.global_memory.erase(h);if(at)(void)free_heap(memory,at,state);}}
-        if(dialog.applied){const auto old=memory.load(GuestAddress{p+layout.dc},bits);if(is_printer_dc(old)){delete_printer_dc(old);gui_.contexts.erase(old);}}
+        if(dialog.applied){const auto old=memory.load(GuestAddress{p+layout.dc},bits);if(is_printer_dc(old)){delete_printer_dc(old);erase_gui_dc(old);}}
         memory.store(GuestAddress{p+layout.mode},bits,mode);memory.store(GuestAddress{p+layout.names},bits,names);memory.store(GuestAddress{p+layout.dc},bits,dc);
         const auto flags=dialog.flags&0x40000U?dialog.flags&~0x10U:dialog.flags;
         memory.store(GuestAddress{p+layout.flags},32,flags);memory.store(GuestAddress{p+layout.copies},32,dialog.flags&0x40000U?1:dialog.settings.copies);

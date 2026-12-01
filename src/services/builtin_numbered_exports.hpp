@@ -1,5 +1,6 @@
 #pragma once
 #include "wsock32_exports.hpp"
+#include "odbc_cursor_exports.hpp"
 #include <array>
 #include <charconv>
 #include <span>
@@ -664,6 +665,12 @@ inline std::span<const std::string_view> builtin_numbered_exports(std::string_vi
 #include "d3drm_math_exports.inc"
 #undef RM_MATH_EXPORT
     };
+    static constexpr auto win32s=[]{
+        std::array<std::string_view,31> names{};
+        names[30]="_RtlNtStatusToDosError";
+        return names;
+    }();
+    if(module=="w32skrnl.dll")return win32s;
     if(module=="d3drm.dll")return retained_math;
     if(module=="oledlg.dll")return ole_dialog;
     if(module=="wldap32.dll")return wldap32_ordinals;
@@ -693,6 +700,7 @@ inline std::span<const std::string_view> builtin_data_or_forwarder_ordinals(std:
     }();
     if(module=="riched20.dll" || module=="msftedit.dll")return rich_edit;
     if(module=="olepro32.dll")return olepro;
+    if(module=="odbccr32.dll" || module=="odbccu32.dll")return odbc_cursor::ordinals;
     return {};
 }
 }

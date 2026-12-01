@@ -257,13 +257,18 @@ inline constexpr ForwardedExportName shell_gdi_forwarders[]{
     {"#304",3,"CreateMetaFileW"},{"#543",3,"CreateColorSpaceW"}
 };
 inline constexpr ForwardedExportName shell_process_forwarders[]{{"#369",3,"CreateProcessW"}};
+inline constexpr ForwardedExportName shell_message_box_ordinals[]{
+    {"#182",3,"ShellMessageBoxW"},{"#183",3,"ShellMessageBoxA"}
+};
 inline constexpr ForwardedExports shell_ordinal_forwarders[]{
+    {"shell32.dll","shlwapi.dll",shell_message_box_ordinals},
     {"shlwapi.dll","user32.dll",shell_dialog_forwarders},
     {"shlwapi.dll","gdi32.dll",shell_gdi_forwarders},
     {"shlwapi.dll","kernel32.dll",shell_process_forwarders}
 };
 static_assert(std::ranges::is_sorted(shell_dialog_forwarders,{},&ForwardedExportName::name));
 static_assert(std::ranges::is_sorted(shell_gdi_forwarders,{},&ForwardedExportName::name));
+static_assert(std::ranges::is_sorted(shell_ordinal_forwarders,{},&ForwardedExports::source));
 
 // 計數字串沿用 RTL 的客體欄位配置及呼叫慣例。NdisInitializeString 複製
 // 並配置 Unicode 緩衝區，另外兩個 Init 入口只建立指向來源的描述元。
@@ -276,16 +281,25 @@ inline constexpr ForwardedExportName ndis_string_names[]{
     {"NdisInitializeString",3,"RtlCreateUnicodeStringFromAsciiz"}
 };
 static_assert(std::ranges::is_sorted(ndis_string_names,{},&ForwardedExportName::name));
-inline constexpr ForwardedExportName netp_string_names[]{
+inline constexpr ForwardedExportName netp_rtl_names[]{
+    {"NetpDeleteSecurityObject",3,"RtlDeleteSecurityObject"},
     {"NetpInitOemString",3,"RtlInitAnsiString"}
 };
+inline constexpr ForwardedExportName win32s_status_names[]{
+    {"#30",1,"RtlNtStatusToDosError"},{"_RtlNtStatusToDosError",1,"RtlNtStatusToDosError"}
+};
+inline constexpr ForwardedExportName pcap_error_names[]{{"pcap_strerror",3,"strerror"}};
 inline constexpr ForwardedExports driver_string_forwarders[]{
     {"ndis.sys","ntdll.dll",ndis_string_names},
-    {"netapi32.dll","ntdll.dll",netp_string_names}
+    {"netapi32.dll","ntdll.dll",netp_rtl_names},
+    {"w32skrnl.dll","ntdll.dll",win32s_status_names},
+    {"wpcap.dll","msvcrt.dll",pcap_error_names}
 };
+static_assert(std::ranges::is_sorted(netp_rtl_names,{},&ForwardedExportName::name));
+static_assert(std::ranges::is_sorted(driver_string_forwarders,{},&ForwardedExports::source));
 
 inline constexpr ForwardedExportName server_query_names[]{
-    {"NetRemoteTOD",3},{"NetServerDiskEnum",3},{"NetServerGetInfo",3},
+    {"NetFileEnum",3},{"NetRemoteTOD",3},{"NetServerDiskEnum",3},{"NetServerGetInfo",3},{"NetSessionEnum",3},
     {"NetShareEnum",3},{"NetShareGetInfo",3}
 };
 static_assert(std::ranges::is_sorted(server_query_names,{},&ForwardedExportName::name));
@@ -345,6 +359,7 @@ inline constexpr ForwardedExportName kernel_cng_shared_names[]{
     {"BCryptImportKey",3},
     {"BCryptImportKeyPair",3},
     {"BCryptKeyDerivation",3},
+    {"BCryptResolveProviders",3},
     {"BCryptSecretAgreement",3},
     {"BCryptSetProperty",3},
     {"BCryptSignHash",3},
@@ -353,7 +368,9 @@ inline constexpr ForwardedExportName kernel_cng_shared_names[]{
 static_assert(std::ranges::is_sorted(kernel_cng_shared_names,{},&ForwardedExportName::name));
 inline constexpr ForwardedExportName kernel_cng_modern_names[]{
     {"BCryptAddContextFunctionProvider",3},
+    {"BCryptCreateMultiHash",3},
     {"BCryptHash",3},
+    {"BCryptProcessMultiOperations",3},
     {"BCryptRegisterProvider",3},
     {"BCryptUnregisterProvider",3},
 };
@@ -367,10 +384,37 @@ inline constexpr ForwardedExports kernel_cng_forwarders[]{
     {"ksecdd.sys","bcrypt.dll",kernel_cng_shared_names},
     {"ksecdd.sys","cng.sys",kernel_cng_provider_names}
 };
-inline constexpr ForwardedExportName kernel_nls_shared[]{
+inline constexpr ForwardedExportName kernel_rtl_shared[]{
+    {"ExpInterlockedFlushSList",2,"RtlInterlockedFlushSList"},
+    {"ExpInterlockedPopEntrySList",2,"RtlInterlockedPopEntrySList"},
+    {"ExpInterlockedPushEntrySList",2,"RtlInterlockedPushEntrySList"},
     {"NlsAnsiCodePage",3},{"NlsMbCodePageTag",3},{"NlsMbOemCodePageTag",3}
 };
-inline constexpr ForwardedExports kernel_nls_forwarders[]{{"ntoskrnl.exe","ntdll.dll",kernel_nls_shared}};
+inline constexpr ForwardedExportName executive_list_names[]{
+#define EXECUTIVE_LIST_API(name,mask) {#name,mask},
+#include "executive_list_exports.inc"
+#undef EXECUTIVE_LIST_API
+};
+inline constexpr ForwardedExports executive_forwarders[]{
+    {"ntoskrnl.exe","ntdll.dll",kernel_rtl_shared},
+    {"ntoskrnl.exe","applejuice-executive.dll",executive_list_names}
+};
+inline constexpr auto mapi_packed_names=[]{
+    auto names=std::to_array<ForwardedExportName>({
+        {"MAPIInitialize",3},{"#20",3,"MAPIInitialize"},
+        {"MAPIUninitialize",3},{"#22",3,"MAPIUninitialize"},
+        {"OpenStreamOnFile",3},{"#148",3,"OpenStreamOnFile"},
+#define MAPI_PACKED(name,bytes,ordinal) {#name "@" #bytes,3,#name},{"#" #ordinal,3,#name},
+#include "mapi_packed_exports.inc"
+#undef MAPI_PACKED
+    });
+    std::ranges::sort(names,{},&ForwardedExportName::name);
+    return names;
+}();
+inline constexpr ForwardedExports mapi_packed_forwarders[]{
+    {"mapi32.dll","applejuice-mapi-props.dll",mapi_packed_names},
+    {"mapistub.dll","applejuice-mapi-props.dll",mapi_packed_names}
+};
 inline constexpr ForwardedExportName cm_range_names[]{
     {"CM_Add_Range",3},
     {"CM_Create_Range_List",3},
@@ -391,7 +435,15 @@ inline constexpr ForwardedExports cm_range_forwarders[]{
 };
 inline constexpr ForwardedExportName ddraw_clipper_names[]{{"DirectDrawCreateClipper",3}};
 inline constexpr ForwardedExports ddraw_clipper_forwarders[]{{"ddraw.dll","applejuice-ddraw.dll",ddraw_clipper_names}};
-inline constexpr std::span<const ForwardedExports> builtin_forwarder_tables[]{cm_range_forwarders,ddraw_clipper_forwarders,kernel_nls_forwarders,driver_string_forwarders,kernel_cng_forwarders,icmp_query_forwarders,net_management_forwarders,shell_ordinal_forwarders,d3dx10_forwarders,crt_forwarders,wmi_trace_forwarders,urlmon_property_forwarders,managed_facet_forwarders,codecvt_id_forwarders,unicows_forwarders,updspapi_forwarders,mscat32_forwarders,cryptdll_forwarders,comctl_string_forwarders,rich_edit_forwarders,olepro_forwarders,sspi_credential_forwarders,vcomp_legacy_forwarders,wsock32_exports::forwarders};
+inline constexpr ForwardedExportName winrt_signature_names[]{
+    {"RoFreeParameterizedTypeExtra",3},{"RoGetParameterizedTypeInstanceIID",3},{"RoParameterizedTypeExtraGetTypeSignature",3}
+};
+inline constexpr ForwardedExportName winrt_type_names[]{{"RoParseTypeName",3}};
+inline constexpr ForwardedExports winrt_metadata_forwarders[]{
+    {"combase.dll","applejuice-winrt-foundation.dll",winrt_signature_names},
+    {"wintypes.dll","applejuice-winrt-foundation.dll",winrt_type_names}
+};
+inline constexpr std::span<const ForwardedExports> builtin_forwarder_tables[]{winrt_metadata_forwarders,odbc_cursor::forwarders,cm_range_forwarders,ddraw_clipper_forwarders,executive_forwarders,mapi_packed_forwarders,driver_string_forwarders,kernel_cng_forwarders,icmp_query_forwarders,net_management_forwarders,shell_ordinal_forwarders,d3dx10_forwarders,crt_forwarders,wmi_trace_forwarders,urlmon_property_forwarders,managed_facet_forwarders,codecvt_id_forwarders,unicows_forwarders,updspapi_forwarders,mscat32_forwarders,cryptdll_forwarders,comctl_string_forwarders,rich_edit_forwarders,olepro_forwarders,sspi_credential_forwarders,vcomp_legacy_forwarders,wsock32_exports::forwarders};
 
 inline std::span<const ForwardedExports> builtin_forwarders(std::string_view source){
     for(const auto table:builtin_forwarder_tables){

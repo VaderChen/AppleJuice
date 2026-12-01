@@ -62,22 +62,27 @@ std::optional<std::uint32_t> WindowsServices::invoke_winrt_activation(GuestState
             RegistryTransaction transaction(runtime_.registry,registry_file_);if(transaction.error)return done(hresult(transaction.error));
             initialize_registry_views(runtime_.registry);
             const auto key=registry_view_path(std::u16string(1,2)+u"\\software\\microsoft\\windowsruntime\\activatableclassid\\"+fold(class_name),registry_view(0,x86_));
-            const auto found=runtime_.registry.keys.find(key);if(found==runtime_.registry.keys.end())return done(class_not_registered);
-            const auto dll=found->second.find(u"dllpath");if(dll==found->second.end())return done(class_not_registered);
-            path=registry_text(dll->second);if(path.empty())return done(class_not_registered);
-            if(const auto model=found->second.find(u"threadingmodel");model!=found->second.end()){
-                const auto threading=fold(registry_text(model->second));
-                if(threading!=u"both" && threading!=u"sta" && threading!=u"apartment" && threading!=u"mta" && threading!=u"free")return done(invalid);
-                // 跨 apartment 的 proxy／marshaling 尚未提供；不可直接在錯誤 apartment 執行。
-                if(((threading==u"sta" || threading==u"apartment") && !*apartment) || ((threading==u"mta" || threading==u"free") && *apartment))return done(0x80004001U);
-            }
-            if(dll->second.type==2){
-                std::u16string expanded;
-                for(std::size_t at=0;at<path.size();){if(path[at]!=u'%'){expanded.push_back(path[at++]);continue;}const auto end=path.find(u'%',at+1);if(end==path.npos){expanded.append(path.substr(at));break;}
-                    auto variable=path.substr(at+1,end-at-1);for(auto& c:variable)if(c>=u'a' && c<=u'z')c=static_cast<char16_t>(c-32);
-                    const auto value=runtime_.environment.find(variable);expanded.append(value==runtime_.environment.end()?path.substr(at,end-at+1):value->second.second);at=end+1;
-                    if(expanded.size()>32767)return done(invalid);}
-                path=std::move(expanded);
+            const auto found=runtime_.registry.keys.find(key);
+            if(found==runtime_.registry.keys.end()){
+                if(class_name!=u"Windows.Foundation.PropertyValue")return done(class_not_registered);
+                path=u"C:\\Windows\\System32\\applejuice-winrt-foundation.dll";
+            }else{
+                const auto dll=found->second.find(u"dllpath");if(dll==found->second.end())return done(class_not_registered);
+                path=registry_text(dll->second);if(path.empty())return done(class_not_registered);
+                if(const auto model=found->second.find(u"threadingmodel");model!=found->second.end()){
+                    const auto threading=fold(registry_text(model->second));
+                    if(threading!=u"both" && threading!=u"sta" && threading!=u"apartment" && threading!=u"mta" && threading!=u"free")return done(invalid);
+                    // 跨 apartment 的 proxy／marshaling 尚未提供；不可直接在錯誤 apartment 執行。
+                    if(((threading==u"sta" || threading==u"apartment") && !*apartment) || ((threading==u"mta" || threading==u"free") && *apartment))return done(0x80004001U);
+                }
+                if(dll->second.type==2){
+                    std::u16string expanded;
+                    for(std::size_t at=0;at<path.size();){if(path[at]!=u'%'){expanded.push_back(path[at++]);continue;}const auto end=path.find(u'%',at+1);if(end==path.npos){expanded.append(path.substr(at));break;}
+                        auto variable=path.substr(at+1,end-at-1);for(auto& c:variable)if(c>=u'a' && c<=u'z')c=static_cast<char16_t>(c-32);
+                        const auto value=runtime_.environment.find(variable);expanded.append(value==runtime_.environment.end()?path.substr(at,end-at+1):value->second.second);at=end+1;
+                        if(expanded.size()>32767)return done(invalid);}
+                    path=std::move(expanded);
+                }
             }
         }
         else path=u"";

@@ -49,9 +49,24 @@ EXPORT Pointer guest_concrt_host[CONCRT_QUEUE_HOST_COUNT]={1};
  * 每個版本的表在唯讀區，編號各自位於此程序的可寫客體頁。 */
 typedef struct {const void* table; Word id;} Identity;
 typedef struct {Word object,async;} IdentityCounters;
-EXPORT __attribute__((section(".ajids"))) IdentityCounters identity_counters[4];
+typedef struct {Word context,scheduler;IdentityCounters owners[4];Pointer timer_queues[4];} ResourceIds;
+EXPORT __attribute__((section(".ajids"))) ResourceIds identity_counters={.scheduler=2};
+_Static_assert(__builtin_offsetof(ResourceIds,scheduler)==4,"宿主與客體的排程器識別碼欄位");
+EXPORT const volatile Word resource_node_count=1;
+/* x64 的自旋狀態與讓出函式指標間有對齊填充。 */
+typedef struct {Word spins,yields,state;void (*callback)(void);} SpinWaitState;
+_Static_assert(__builtin_offsetof(SpinWaitState,callback)==(sizeof(Pointer)==8?16:12),"SpinWait 回呼位置");
+EXPORT SpinWaitState* MEMBER spin_wait_assign(SpinWaitState* destination,const SpinWaitState* source){
+    destination->spins=source->spins;
+    destination->yields=source->yields;
+    destination->state=source->state;
+    destination->callback=source->callback;
+    return destination;
+}
 EXPORT const volatile unsigned char identity_rtti[CONCRT_IDENTITY_RTTI_BYTES]={0};
 EXPORT const volatile Pointer identity_tables[4][2]={{0}};
+/* VC10 的解構子非虛擬，第一槽就是 _Fire；VC11 起第一槽為刪除解構子。兩個表各有 RTTI 前綴。 */
+EXPORT const volatile Pointer timer_tables[5]={0};
 
 EXPORT Word MEMBER identity_get(const Identity* self){return self->id;}
 #define OBJECT_IDENTITY(ver,slot) \
@@ -59,10 +74,10 @@ EXPORT Word MEMBER identity_get(const Identity* self){return self->id;}
         self->table=(const void*)&identity_tables[slot][1];self->id=id;return self; \
     } \
     EXPORT Identity* MEMBER object##ver(Identity* self){ \
-        return object_id##ver(self,__atomic_fetch_add(&identity_counters[slot].object,2U,__ATOMIC_RELAXED)); \
+        return object_id##ver(self,__atomic_fetch_add(&identity_counters.owners[slot].object,2U,__ATOMIC_RELAXED)); \
     }
 #define ASYNC_IDENTITY(ver,slot) \
-    EXPORT Word async##ver(void){return __atomic_add_fetch(&identity_counters[slot].async,1U,__ATOMIC_RELAXED);}
+    EXPORT Word async##ver(void){return __atomic_add_fetch(&identity_counters.owners[slot].async,1U,__ATOMIC_RELAXED);}
 OBJECT_IDENTITY(100,0)
 OBJECT_IDENTITY(110,1)
 OBJECT_IDENTITY(120,2)
@@ -72,6 +87,26 @@ ASYNC_IDENTITY(120,2)
 ASYNC_IDENTITY(140,3)
 #undef ASYNC_IDENTITY
 #undef OBJECT_IDENTITY
+
+EXPORT Word resource_context_id(void){
+    Word id;
+    do {id=__atomic_fetch_add(&identity_counters.context,1U,__ATOMIC_RELAXED);} while(id==~0U);
+    return id;
+}
+EXPORT Word resource_scheduler_id(void){
+    Word id;
+    do {id=__atomic_fetch_add(&identity_counters.scheduler,1U,__ATOMIC_RELAXED);} while(id<2U || id==~0U);
+    return id;
+}
+EXPORT Word resource_processor_count(void){return *(const volatile Word *)(Pointer)CONCRT_SHARED_PROCESSORS;}
+EXPORT Word resource_nodes(void){return resource_node_count;}
+INLINE Word os_version(int vc10){
+    const Word major=*(const volatile Word *)(Pointer)CONCRT_SHARED_NT_MAJOR;
+    const Word minor=*(const volatile Word *)(Pointer)CONCRT_SHARED_NT_MINOR;
+    return concrt_resource_os(major,minor,vc10);
+}
+EXPORT Word resource_os_version(void){return os_version(0);}
+EXPORT Word resource_os_version10(void){return os_version(1);}
 #endif
 typedef void* (*HostAllocate)(Size,Size);
 typedef void (*HostFree)(void*);
@@ -91,6 +126,9 @@ INLINE void wait_until_equal(const Size* location,Size value){unsigned spins=0;w
 INLINE void wait_while_equal(const Size* location,Size value){unsigned spins=0;while(LOAD(location)==value)backoff(&spins);}
 INLINE void lock_pages(Micro* queue){unsigned spins=0;while(__atomic_exchange_n(&queue->page_lock,1,__ATOMIC_ACQUIRE))backoff(&spins);}
 INLINE void unlock_pages(Micro* queue){STORE(&queue->page_lock,0);}
+#ifndef CONCRT_QUEUE_NATIVE_TEST
+#include "guest_concrt_private_locks.inc"
+#endif
 
 /* ConcRT 的 push／pop finalizer：不論元素建構或指派是否拋出例外，都要推進微佇列計數並釋放用完的分頁，
  * 否則後續同一微佇列的 ticket 會永遠等待。 */
@@ -334,6 +372,92 @@ _Static_assert(__builtin_offsetof(Vector,storage)==sizeof(Pointer) &&
 typedef void (*HostLengthError)(const char*);
 typedef void (*HostBadAlloc)(void);
 static __attribute__((noreturn)) void concrt_bad_alloc(void){((HostBadAlloc)guest_concrt_host[CONCRT_QUEUE_HOST_XBAD_ALLOC])();__builtin_trap();}
+#ifndef CONCRT_QUEUE_NATIVE_TEST
+EXPORT Size *current_inline_depth(void){
+    unsigned char *teb;
+#if defined(__i386__)
+    __asm__("movl %%fs:0x18,%0":"=r"(teb));
+    Size **cached=(Size **)(teb+CONCRT_TEB32_CONTEXT);
+#else
+    __asm__("movq %%gs:0x30,%0":"=r"(teb));
+    Size **cached=(Size **)(teb+CONCRT_TEB64_CONTEXT);
+#endif
+    Size *context=*cached;
+    if(!context){
+        typedef Size *(*CurrentContext)(void);
+        context=((CurrentContext)guest_concrt_host[CONCRT_HOST_CURRENT_CONTEXT])();
+        if(!context)concrt_bad_alloc();
+        *cached=context;
+    }
+    return context+CONCRT_CONTEXT_DEPTH_SLOT;
+}
+
+typedef struct Timer Timer;
+typedef void (MEMBER *TimerFire)(Timer*);
+struct Timer {const volatile Pointer* table;Pointer handle;Word duration;unsigned char repeating;};
+_Static_assert(__builtin_offsetof(Timer,handle)==sizeof(Pointer) && __builtin_offsetof(Timer,repeating)==2*sizeof(Pointer)+4,"_Timer 物件欄位");
+typedef void (CALL *TimerCallback)(Pointer,Timer*,Pointer);
+typedef Pointer (CALL *CreatePoolTimer)(TimerCallback,Timer*,void*);
+typedef void (CALL *SetPoolTimer)(Pointer,const long long*,Word,Word);
+typedef void (CALL *WaitPoolTimer)(Pointer,int);
+typedef void (CALL *ClosePoolTimer)(Pointer);
+static Pointer shared_timer_queue(unsigned index){
+    Pointer* slot=&identity_counters.timer_queues[index];
+    Pointer current=__atomic_load_n(slot,__ATOMIC_ACQUIRE);
+    if(current)return current;
+    typedef Pointer (CALL *CreateQueue)(void);
+    typedef int (CALL *DeleteQueue)(Pointer,Pointer);
+    const Pointer created=((CreateQueue)guest_concrt_host[CONCRT_HOST_CREATE_TIMER_QUEUE])();
+    if(!created)concrt_bad_alloc();
+    if(__atomic_compare_exchange_n(slot,&current,created,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return created;
+    ((DeleteQueue)guest_concrt_host[CONCRT_HOST_DELETE_TIMER_QUEUE])(created,~(Pointer)0);
+    return current;
+}
+EXPORT Pointer timer_queue100(void){return shared_timer_queue(0);}
+EXPORT Pointer timer_queue110(void){return shared_timer_queue(1);}
+EXPORT Pointer timer_queue120(void){return shared_timer_queue(2);}
+EXPORT Pointer timer_queue140(void){return shared_timer_queue(3);}
+static Timer* init_timer(Timer* self,Word duration,unsigned char repeating,const volatile Pointer* table){
+    self->table=table;self->handle=0;self->duration=duration;self->repeating=repeating!=0;return self;
+}
+EXPORT Timer* MEMBER timer_construct10(Timer* self,Word duration,unsigned char repeating){return init_timer(self,duration,repeating,timer_tables+1);}
+EXPORT Timer* MEMBER timer_construct(Timer* self,Word duration,unsigned char repeating){return init_timer(self,duration,repeating,timer_tables+3);}
+static void CALL fire_timer10(Pointer instance,Timer* self,Pointer timer){
+    (void)instance;(void)timer;((TimerFire)self->table[0])(self);
+}
+static void CALL fire_timer(Pointer instance,Timer* self,Pointer timer){
+    (void)instance;(void)timer;((TimerFire)self->table[1])(self);
+}
+static void arm_timer(Timer* self,TimerCallback fire){
+    if(self->handle)return;
+    const Pointer timer=((CreatePoolTimer)guest_concrt_host[CONCRT_HOST_CREATE_TP_TIMER])(fire,self,(void*)0);
+    if(!timer)concrt_bad_alloc();
+    const long long due=-(long long)self->duration*10000;
+    self->handle=timer;
+    ((SetPoolTimer)guest_concrt_host[CONCRT_HOST_SET_TP_TIMER])(timer,&due,self->repeating?self->duration:0,0);
+}
+EXPORT void MEMBER timer_start10(Timer* self){arm_timer(self,fire_timer10);}
+EXPORT void MEMBER timer_start(Timer* self){arm_timer(self,fire_timer);}
+EXPORT void MEMBER timer_stop(Timer* self){
+    const Pointer timer=self->handle;
+    if(!timer)return;
+    ((SetPoolTimer)guest_concrt_host[CONCRT_HOST_SET_TP_TIMER])(timer,(void*)0,0,0);
+    ((WaitPoolTimer)guest_concrt_host[CONCRT_HOST_WAIT_TP_TIMER])(timer,1);
+    ((ClosePoolTimer)guest_concrt_host[CONCRT_HOST_CLOSE_TP_TIMER])(timer);
+    self->handle=0;
+}
+EXPORT void MEMBER timer_destruct10(Timer* self){timer_stop(self);self->table=timer_tables+1;}
+EXPORT void MEMBER timer_destruct(Timer* self){timer_stop(self);self->table=timer_tables+3;}
+EXPORT Timer* MEMBER timer_delete(Timer* self,Word flags){
+    void* allocation=self;
+    if(flags&2U){
+        Size* prefix=(Size*)self-1;allocation=prefix;
+        for(Size i=*prefix;i;--i)timer_destruct(self+i-1);
+    }else timer_destruct(self);
+    if(flags&1U)((HostFree)guest_concrt_host[CONCRT_QUEUE_HOST_RAW_FREE])(allocation);
+    return self;
+}
+#endif
 /* ConcRT 的 false-sharing 配置邊界是 64 bytes。回傳指標前一格保存真正的 CRT 配置位址。 */
 enum { NFS_LINE_SIZE=64 };
 EXPORT Size capture_callstack(void** frames,Size skip,Size capacity){
@@ -371,89 +495,9 @@ EXPORT void nfs_free(void* ptr){
     if(ptr)((HostFree)guest_concrt_host[CONCRT_QUEUE_HOST_RAW_FREE])(((void**)ptr)[-1]);
 }
 INLINE Size segment_index_of(Size index){index|=1;return (Size)(sizeof(Size)*8-1)-(Size)(sizeof(Size)==8?__builtin_clzll((unsigned long long)index):__builtin_clz((unsigned)index));}
+#ifndef CONCRT_QUEUE_NATIVE_TEST
+EXPORT Word resource_log2(Size value){return (Word)segment_index_of(value);}
+#endif
 INLINE Size segment_base(Size k){return ((Size)1<<k)&~(Size)1;}
 INLINE Size segment_size(Size k){return (Size)1<<k;}
-INLINE void wait_while_null(void* const* location){unsigned spins=0;while(!LOAD(location))backoff(&spins);}
-static Size find_segment_end(Vector* v){
-    Segment* s=LOAD(&v->segment);const Size limit=s==v->storage?CONCRT_VECTOR_SHORT_TABLE:VECTOR_LONG_TABLE;
-    Size k=0;while(k<limit && (Pointer)LOAD(&s[k].array)>BAD_ALLOC_MARKER)++k;
-    return k;
-}
-INLINE void assign_first_segment(Vector* v,Size k){
-    if(!LOAD(&v->first_block)){Size expected=0;__atomic_compare_exchange_n(&v->first_block,&expected,k+1,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);}
-}
-INLINE void* allocate_segment(Vector* v,Size count){void* p=v->allocate(v,count);if(!p)concrt_bad_alloc();return p;}
-static Size enable_segment(Vector* v,Size k,Size element_size){
-    Segment* s=LOAD(&v->segment);
-    if(!k){
-        assign_first_segment(v,0);
-        STORE(&s[0].array,allocate_segment(v,segment_size(LOAD(&v->first_block))));
-        return 2;
-    }
-    if(!LOAD(&v->first_block)){unsigned spins=0;while(!LOAD(&v->first_block))backoff(&spins);}
-    if(k<LOAD(&v->first_block)){
-        /* 首區塊內的分段指向分段 0 那次配置的對應位置。 */
-        wait_while_null(&s[0].array);
-        void* first=LOAD(&s[0].array);
-        if((Pointer)first<=BAD_ALLOC_MARKER){STORE(&s[k].array,(void*)BAD_ALLOC_MARKER);return 0;}
-        STORE(&s[k].array,(void*)((unsigned char*)first+segment_base(k)*element_size));
-    }else STORE(&s[k].array,allocate_segment(v,segment_size(k)));
-    return segment_size(k);
-}
-static void extend_segment_table(Vector* v,Size start){
-    if(start>segment_size(CONCRT_VECTOR_SHORT_TABLE))start=segment_size(CONCRT_VECTOR_SHORT_TABLE);
-    /* 其他執行緒仍在寫內嵌表時，等它們發布後才複製到長表。 */
-    for(Size i=0;segment_base(i)<start && LOAD(&v->segment)==v->storage;++i)
-        if(!LOAD(&v->storage[i].array)){unsigned spins=0;while(LOAD(&v->segment)==v->storage && !LOAD(&v->storage[i].array))backoff(&spins);}
-    if(LOAD(&v->segment)!=v->storage)return;
-    Segment* table=(Segment*)((HostAllocate)guest_concrt_host[CONCRT_QUEUE_HOST_ALLOCATE])(VECTOR_LONG_TABLE*sizeof(Segment),64);
-    if(!table)concrt_bad_alloc();
-    for(Size i=0;i<VECTOR_LONG_TABLE;++i)table[i].array=i<CONCRT_VECTOR_SHORT_TABLE?LOAD(&v->storage[i].array):0;
-    Segment* expected=v->storage;
-    if(!__atomic_compare_exchange_n(&v->segment,&expected,table,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST))((HostFree)guest_concrt_host[CONCRT_QUEUE_HOST_FREE])(table);
-}
-INLINE void extend_table_if_necessary(Vector* v,Size k,Size start){if(k>=CONCRT_VECTOR_SHORT_TABLE && LOAD(&v->segment)==v->storage)extend_segment_table(v,start);}
-EXPORT Size guest_concrt_vector_segment_index_of(Size index){return segment_index_of(index);}
-EXPORT void MEMBER guest_concrt_vector_destroy(Vector* self){
-    Segment* table=self->segment;
-    if(table!=self->storage){
-        for(Size i=0;i<CONCRT_VECTOR_SHORT_TABLE;++i)self->storage[i].array=0;
-        self->segment=self->storage;((HostFree)guest_concrt_host[CONCRT_QUEUE_HOST_FREE])(table);
-    }
-}
-EXPORT void MEMBER guest_concrt_vector_reserve(Vector* self,Size count,Size element_size,Size max_size){
-    static const char message[]="Invalid reservation size";
-    if(count>max_size){((HostLengthError)guest_concrt_host[CONCRT_QUEUE_HOST_LENGTH_ERROR])(message);__builtin_trap();}
-    if(!count)return;
-    assign_first_segment(self,segment_index_of(count-1));
-    for(Size k=find_segment_end(self);segment_base(k)<count;++k){
-        extend_table_if_necessary(self,k,0);
-        if((Pointer)LOAD(&LOAD(&self->segment)[k].array)<=BAD_ALLOC_MARKER)enable_segment(self,k,element_size);
-    }
-}
-EXPORT Size MEMBER guest_concrt_vector_capacity(Vector* self){return segment_base(find_segment_end(self));}
-EXPORT void* MEMBER guest_concrt_vector_push_back(Vector* self,Size element_size,Size* index){
-    const Size item=__atomic_fetch_add(&self->early_size,1,__ATOMIC_SEQ_CST);
-    *index=item;
-    const Size k=segment_index_of(item),base=segment_base(k);
-    extend_table_if_necessary(self,k,item);
-    /* 分段首格的取得者負責配置；其他執行緒等分段發布。配置失敗的分段不可再使用。 */
-    if((Pointer)LOAD(&LOAD(&self->segment)[k].array)<=BAD_ALLOC_MARKER){
-        if(base==item)enable_segment(self,k,element_size);
-        else {unsigned spins=0;while(!LOAD(&LOAD(&self->segment)[k].array))backoff(&spins);}
-    }
-    void* array=LOAD(&LOAD(&self->segment)[k].array);
-    if((Pointer)array<=BAD_ALLOC_MARKER)concrt_bad_alloc();
-    return (unsigned char*)array+element_size*(item-base);
-}
-EXPORT Size MEMBER guest_concrt_vector_clear(Vector* self,VectorArrayOp destroy){
-    /* 先把大小歸零，同時存取的下標即失敗；之後由高到低解構各分段已使用的元素。回傳使用中的分段數，供衍生類別釋放分段。 */
-    const Size end=find_segment_end(self);
-    Size finish=self->early_size;self->early_size=0;
-    while(finish>0){
-        const Size k=segment_index_of(finish-1),base=segment_base(k),count=finish-base;
-        finish=base;
-        if(k<=end){void* array=self->segment[k].array;if((Pointer)array>BAD_ALLOC_MARKER)destroy(array,count);}
-    }
-    return end;
-}
+#include "guest_concrt_vector.inc"

@@ -411,7 +411,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_dwrite(GuestState& state,Gu
             std::vector<GuestCallback> callbacks;
             for(const auto& [token,listener]:o.listeners){(void)token;callbacks.push_back(font_callback(memory,unit,listener,2));}
             for(auto retained:o.retained)callbacks.push_back(font_callback(memory,unit,retained,2));
-            if(o.target_dc){gui_.contexts.erase(o.target_dc);gui_.dc_objects.erase(o.target_dc);gui_.saved_contexts.erase(o.target_dc);}
+            if(o.target_dc){erase_gui_dc(o.target_dc);gui_.dc_objects.erase(o.target_dc);gui_.saved_contexts.erase(o.target_dc);}
             if(o.target_bitmap){const auto bitmap=gui_.bitmaps.find(o.target_bitmap);if(bitmap!=gui_.bitmaps.end()){(void)free_heap(memory,bitmap->second.dib_address,state);gui_.bitmaps.erase(bitmap);}rasters_.erase(o.target_bitmap);raster_shared_.erase(o.target_bitmap);}
             for(const auto* list:{&o.file_loaders,&o.collection_loaders})for(auto loader:*list){const auto table=memory.load(GuestAddress{loader},bits);callbacks.push_back({memory.load(GuestAddress{table+2*unit},bits),{loader}});}
             for(const auto pointer:o.font_tables)(void)free_heap(memory,pointer,state);

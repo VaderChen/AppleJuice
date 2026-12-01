@@ -74,6 +74,17 @@ const auto combine_clip=[&](std::optional<GuiRegion>& clip,const std::optional<G
     clip=mode==3?gui_region_combine(current,added,3):mode==4?gui_region_combine(current,added,4):gui_region_combine(added,current,4);
 };
 const auto surface_region=[&](std::uint64_t graphics)->GuiRegion{
+    if(const auto handle=graphics_of(graphics).recording){
+        const auto& image=g.metafiles.at(handle);const auto& meta=gui_.emf_recorders.at(image.recording->dc);
+        GuiRect rect{};
+        if(meta.frame){
+            for(unsigned i=0;i<4;++i){
+                const auto value=(*meta.frame)[i]/emf_frame_units_per_pixel(meta,i%2);
+                rect[i]=static_cast<std::int32_t>(std::clamp(i<2?std::floor(value):std::ceil(value),-1073741824.0,1073741824.0));
+            }
+        }else{rect[2]=std::bit_cast<std::int32_t>(emf_get(meta.bytes,72));rect[3]=std::bit_cast<std::int32_t>(emf_get(meta.bytes,76));}
+        return {rect};
+    }
     const auto surface=raster_surface(memory,g.graphics.at(graphics));if(!surface)return infinite;
     return {{0,0,static_cast<std::int32_t>(surface->width()),static_cast<std::int32_t>(surface->height())}};};
 const auto visible_region=[&](std::uint64_t graphics){const auto& info=graphics_of(graphics);const auto bounds=surface_region(graphics);return info.clip?gui_region_combine(*info.clip,bounds,1):bounds;};
@@ -181,6 +192,11 @@ if(symbol=="GdipTransformPoints" || symbol=="GdipTransformPointsI"){
 }
 if(symbol=="GdipGraphicsClear"){
     // 以來源複製填滿整個表面（依裁切）：顏色含 alpha 直接取代原像素。
+    if(const auto& info=graphics_of(arg(0));info.recording){
+        auto& image=g.metafiles.at(info.recording);auto& meta=gui_.emf_recorders.at(image.recording->dc);
+        gdiplus_meta::solid_drawing(meta,image,visible_region(arg(0)),u32(1),{},true,!info.clip);
+        return finish(ok);
+    }
     graphics_of(arg(0));const auto surface=raster_surface(memory,g.graphics.at(arg(0)));if(!surface)return finish(generic_error);
     auto dc=gui_.contexts.at(g.graphics.at(arg(0)));dc.world=gui_identity;dc.viewport_extent=dc.window_extent={1,1};dc.viewport_origin=dc.window_origin={0,0};
     const auto argb=premultiply(u32(1));const auto pixel=(argb&0xff00ff00U)|((argb&255U)<<16)|((argb>>16)&255U);

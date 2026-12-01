@@ -1,6 +1,7 @@
 #include "msvcp_numeric_lifetime.hpp"
 #include "x64arm/windows_services.hpp"
 #include "msvc_exception_exports.hpp"
+#include "concrt_exception.hpp"
 #include "msvcp_string_host.hpp"
 #include <algorithm>
 #include <bit>
@@ -12,7 +13,11 @@ namespace {
 // MSVC x86 使用絕對指標；x64 的 RTTI／throw metadata 使用 32-bit image RVA。
 // 結構依 Clang MicrosoftCXXABI 的編譯器輸出，不依物件名稱或呼叫位址判斷。
 enum ExceptionKind : unsigned { BadCast,BadTypeid,NonRtti,Exception,BadAlloc,BadFunction,LogicError,LengthError,OutOfRange,RuntimeError,RegexError,InvalidArgument,OverflowError,SystemError,IosFailure,BadException,FutureError,ImproperLock,ImproperSchedulerAttach,ImproperSchedulerDetach,InvalidMultipleScheduling,InvalidSchedulerPolicyKey,InvalidSchedulerPolicyThreadSpecification,InvalidSchedulerPolicyValue,MissingWait,SchedulerResourceAllocationError,LegacyBadCast,LegacyBadTypeid,LegacyNonRtti,LegacyException,BadAlloc60,BadException60,BadCast60,BadTypeid60,NonRtti60,LogicError60,RuntimeError60,DomainError60,LengthError60,OutOfRange60,OverflowError60,RangeError60,UnderflowError60,
-    IoFailure60,IoRuntime70,IoFailure70,IoRuntime90,IoFailure90,IoSystemBase12,IoSystem12,IoFailure12,FutureError11,BadAlloc70,TypeCount };
+    IoFailure60,IoRuntime70,IoFailure70,IoRuntime90,IoFailure90,IoSystemBase12,IoSystem12,IoFailure12,FutureError11,BadAlloc70,RangeError,
+#define CONCRT_EXCEPTION(kind,scope,versions,parent,sig) kind,
+#include "concrt_exception_types.inc"
+#undef CONCRT_EXCEPTION
+    TypeCount };
 static_assert(IoFailure60==static_cast<unsigned>(MsvcExceptionKind::Count));
 struct ExceptionType {std::string_view name,message;unsigned parent;bool error_code;};
 constexpr unsigned no_parent=UINT32_MAX;
@@ -71,6 +76,10 @@ constexpr std::array<ExceptionType,TypeCount> exception_types{{
     {".?AVfailure@ios_base@std@@","ios_base failure",IoSystem12,true},
     {".?AVfuture_error@std@@","future error",LogicError,true},
     {".?AVbad_alloc@std@@","bad allocation",LegacyException,false},
+    {".?AVrange_error@std@@","range error",RuntimeError,false},
+#define CONCRT_EXCEPTION(kind,scope,versions,parent,sig) {".?AV" scope "@@","Unknown exception",parent,concrt_exception::sig==concrt_exception::Hresult},
+#include "concrt_exception_types.inc"
+#undef CONCRT_EXCEPTION
 }};
 // future_error 與 system_error 相同帶 error_code（值＋分類指標）；what 依 MSVC _Future_error_map。
 constexpr bool vc6_exception_object(unsigned kind){return kind>=BadAlloc60 && kind<=NonRtti60;}
@@ -93,8 +102,19 @@ constexpr std::array<std::string_view,6> ios_failure_messages{
     "ios_base::badbit set: iostream stream error","ios_base::failbit set: iostream stream error",
     "ios_base::eofbit set: iostream stream error"};
 constexpr unsigned ios_messages_start=0x100+TypeCount*0x80,ios_message_stride=64;
-constexpr unsigned metadata_start=(ios_messages_start+6*ios_message_stride+4095)&~4095U,metadata_stride=0x300;
+constexpr std::array<std::string_view,3> vector_messages{
+    "concurrent_vector index out of range","concurrent_vector segment out of range",
+    "concurrent_vector segment allocation failed"};
+constexpr unsigned vector_messages_start=ios_messages_start+ios_failure_messages.size()*ios_message_stride;
+constexpr unsigned metadata_start=(vector_messages_start+vector_messages.size()*ios_message_stride+4095)&~4095U,metadata_stride=0x300;
 constexpr unsigned type_block(unsigned kind){return metadata_start+kind*metadata_stride;}
+constexpr unsigned code_page=(type_block(TypeCount)+4095)&~4095U;
+constexpr unsigned what_offset=64,copy_start=96,copy_stride=32;
+constexpr unsigned bad_function_what_offset=copy_start+TypeCount*copy_stride;
+constexpr unsigned string_what_offset=bad_function_what_offset+32,raise_copy_offset=string_what_offset+32;
+constexpr unsigned vc6_what_offset=raise_copy_offset+32,concrt_ctor_start=vc6_what_offset+32,concrt_ctor_stride=48;
+constexpr unsigned code_size=(concrt_ctor_start+std::size(concrt_exception::classes)*concrt_ctor_stride+4095U)&~4095U;
+static_assert(TypeCount-BadTarget==std::size(concrt_exception::classes));
 constexpr std::uint64_t type_vtable(std::uint64_t base,unsigned kind,unsigned p){return base+type_block(kind)+0xd0+p;}
 std::optional<unsigned> exception_kind(std::uint64_t base,std::uint64_t table,unsigned p){
     const auto first=type_vtable(base,0,p);
@@ -197,6 +217,16 @@ std::uint64_t dynamic_cast_pointer(const RttiReader& reader,std::uint64_t hierar
 }
 }
 
+std::uint64_t concrt_exception::constructor(std::uint64_t image_base,const Class& type){
+    if(!image_base)return 0;
+    const auto index=static_cast<unsigned>(&type-classes);
+    return image_base+code_page+concrt_ctor_start+index*concrt_ctor_stride;
+}
+bool concrt_exception::constructor_address(std::uint64_t image_base,std::uint64_t address){
+    if(!image_base)return false;
+    const auto offset=address-constructor(image_base,classes[0]);
+    return offset<std::size(classes)*concrt_ctor_stride && !(offset%concrt_ctor_stride);
+}
 void WindowsServices::initialize_msvc_exception_types(GuestMemory& memory){
     const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
         auto& data=runtime_.cxx_exceptions;
@@ -205,7 +235,7 @@ void WindowsServices::initialize_msvc_exception_types(GuestMemory& memory){
             // 每個程序共用型別目錄、繼承圖、throw metadata 與唯讀 helper 程式頁。
             // RTTI 與 STL 拋出入口沿用同一個執行緒例外物件及 unwind 生命週期。
             // 每個型別 metadata 佔 0x300；型別增加時程式頁跟著後移，避免與 metadata 重疊。
-            constexpr unsigned code_page=(type_block(TypeCount)+4095)&~4095U,image_size=code_page+4096;
+            constexpr unsigned image_size=code_page+code_size;
             static_assert(0x100+exception_types.size()*0x80<=metadata_start);
             const auto base=runtime_allocate(memory,{},image_size,4096);
             memory.write(GuestAddress{base},std::array<std::uint8_t,image_size>{});
@@ -215,6 +245,7 @@ void WindowsServices::initialize_msvc_exception_types(GuestMemory& memory){
             const auto immediate=[&](std::vector<std::uint8_t>& code,std::uint64_t value){for(unsigned b=0;b<unit;++b)code.push_back(static_cast<std::uint8_t>(value>>(8*b)));};
             text(0x40,"invalid random_device value");
             for(unsigned i=0;i<ios_failure_messages.size();++i)text(ios_messages_start+i*ios_message_stride,ios_failure_messages[i]);
+            for(unsigned i=0;i<vector_messages.size();++i)text(vector_messages_start+i*ios_message_stride,vector_messages[i]);
             // CAtlException 唯一成員是 HRESULT；可按值複製，沒有基類或解構函式。
             constexpr unsigned atl_types=atl_throw_info+16,atl_type=atl_types+8,atl_descriptor=atl_type+32;
             constexpr char atl_name[]=".?AVCAtlException@ATL@@";
@@ -235,11 +266,8 @@ void WindowsServices::initialize_msvc_exception_types(GuestMemory& memory){
                 const auto* value=std::getenv("X64ARM_GUEST_CRT_EXCEPTION_WHAT");
                 return !value || std::string_view(value)!="0";
             }();
-            constexpr unsigned what_offset=64,bad_function_what_offset=0x800;
-            constexpr unsigned string_what_offset=0x820,raise_copy_offset=0x840;
             trampoline(string_what_offset,"ExceptionWhat");
             trampoline(raise_copy_offset,"ExceptionRaiseCopy");
-            static_assert(96+exception_types.size()*32<=bad_function_what_offset);
             if(what_lowering && trace_services_.empty()){
                 const auto emit_what=[&](unsigned offset,unsigned field,std::uint64_t fallback){
                     auto code=x86_?std::vector<std::uint8_t>{0x8b,0x41}:
@@ -254,7 +282,7 @@ void WindowsServices::initialize_msvc_exception_types(GuestMemory& memory){
                     return address;
                 };
                 data.image.entry=emit_what(what_offset,unit,base+type_block(Exception)+0x100);
-                data.vc6_string_what=emit_what(0x860,4*unit,base+0x3f);
+                data.vc6_string_what=emit_what(vc6_what_offset,4*unit,base+0x3f);
                 std::vector<std::uint8_t> code;
                 if(!x86_)code.push_back(0x48);code.push_back(0xb8);
                 immediate(code,base+metadata_start+BadFunction*metadata_stride+0x100);
@@ -273,7 +301,7 @@ void WindowsServices::initialize_msvc_exception_types(GuestMemory& memory){
                 for(unsigned j=0;j<count;++j){
                     const auto type=chain[j],item=block+0x240+j*28;
                     relative(table+4+j*4,item);relative(item+4,0x100+type*0x80);put(item+12,UINT32_MAX);
-                    put(item+20,exception_size(type,unit));relative(item+24,code_page+96+type*32);
+                    put(item+20,exception_size(type,unit));relative(item+24,code_page+copy_start+type*copy_stride);
                 }
                 const auto hierarchy=block+0x180,base_array=block+0x190;
                 put(hierarchy+8,count);relative(hierarchy+12,base_array);
@@ -307,9 +335,26 @@ void WindowsServices::initialize_msvc_exception_types(GuestMemory& memory){
                 if(x86_){code.insert(code.end(),{0xc7,0x01});immediate(code,own_table);}
                 else {code.insert(code.end(),{0x48,0xb8});immediate(code,own_table);code.insert(code.end(),{0x48,0x89,0x01});}
                 if(!x86_)code.push_back(0x48);code.push_back(0xb8);immediate(code,resolve("x64arm.msvc","ExceptionCopy").value);code.insert(code.end(),{0xff,0xe0});
-                memory.write(GuestAddress{base+code_page+96+i*32},code);
+                memory.write(GuestAddress{base+code_page+copy_start+i*copy_stride},code);
+                if(i>=BadTarget){
+                    // 無字串的建構子只設 vptr、清空訊息及擁有權，HRESULT 從正常 thiscall／Win64 參數取得。
+                    const auto& type=concrt_exception::classes[i-BadTarget];code.clear();
+                    if(x86_){
+                        code.insert(code.end(),{0xc7,0x01});immediate(code,own_table);
+                        code.insert(code.end(),{0x31,0xc0,0x89,0x41,0x04,0x89,0x41,0x08,0x89,0xc8});
+                        if(type.signature==concrt_exception::Hresult)code.insert(code.end(),{0x8b,0x54,0x24,0x04,0x89,0x51,0x0c,0xc2,0x04,0x00});
+                        else code.push_back(0xc3);
+                    }else{
+                        code.insert(code.end(),{0x48,0xb8});immediate(code,own_table);
+                        code.insert(code.end(),{0x48,0x89,0x01,0x31,0xc0,0x48,0x89,0x41,0x08,0x48,0x89,0x41,0x10});
+                        if(type.signature==concrt_exception::Hresult)code.insert(code.end(),{0x89,0x51,0x18});
+                        code.insert(code.end(),{0x48,0x89,0xc8,0xc3});
+                    }
+                    if(code.size()>concrt_ctor_stride)throw std::logic_error("Concurrency 建構入口超出保留區");
+                    memory.write(GuestAddress{concrt_exception::constructor(base,type)},code);
+                }
             }
-            memory.protect(GuestAddress{base+code_page},4096,read_execute);
+            memory.protect(GuestAddress{base+code_page},code_size,read_execute);
             data.image.base=base;data.image.size=image_size;
         }
 }
@@ -325,6 +370,29 @@ void WindowsServices::throw_atl_exception(GuestState& state,GuestMemory& memory,
     initialize_msvc_exception_types(memory);
     const auto object=begin_msvc_value_exception(state,memory,service,runtime_.cxx_exceptions.image.base+atl_throw_info);
     memory.store(GuestAddress{object},32,hresult);
+}
+void WindowsServices::throw_concrt_exception(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service,
+                                            concrt_exception::Kind type,std::uint32_t error){
+    const auto kind=BadTarget+static_cast<unsigned>(type);
+    if(kind>=TypeCount)throw HostCallFault("ConcRT 例外型別無效");
+    initialize_msvc_exception_types(memory);
+    const auto base=runtime_.cxx_exceptions.image.base;
+    const unsigned unit=x86_?4U:8U;
+    const auto object=begin_msvc_value_exception(state,memory,service,base+type_block(kind));
+    memory.fill(GuestAddress{object},0,exception_size(kind,unit));
+    memory.store(GuestAddress{object},static_cast<std::uint8_t>(unit*8),type_vtable(base,kind,unit));
+    if(exception_types[kind].error_code)memory.store(GuestAddress{object+3*unit},32,error);
+}
+void WindowsServices::throw_concrt_vector_exception(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service,unsigned reason){
+    initialize_msvc_exception_types(memory);
+    const unsigned unit=x86_?4U:8U;
+    const auto bits=static_cast<std::uint8_t>(unit*8);
+    const auto base=runtime_.cxx_exceptions.image.base;
+    const auto kind=reason==2?RangeError:OutOfRange;
+    const auto object=begin_msvc_value_exception(state,memory,service,base+type_block(kind));
+    memory.store(GuestAddress{object},bits,type_vtable(base,kind,unit));
+    memory.store(GuestAddress{object+unit},bits,base+vector_messages_start+reason*ios_message_stride);
+    memory.store(GuestAddress{object+2*unit},bits,0);
 }
 void WindowsServices::throw_msvc_exception(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service,MsvcExceptionKind type,std::uint64_t custom_message,std::uint32_t error_code,std::uint64_t category,bool random_error){
     const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);const auto public_kind=static_cast<unsigned>(type);
@@ -428,6 +496,20 @@ std::optional<std::uint64_t> rtti_dynamic_cast_x64(const GuestMemory& memory,std
         memory.check(GuestAddress{locator},24,Access::Read);
         if(reader.word(locator)!=1)return std::nullopt;
         reader.image=offset(locator,-static_cast<std::int64_t>(reader.word(locator+20)));
+        auto complete=offset(object,-static_cast<std::int64_t>(reader.word(locator+4)));
+        if(const auto displacement=reader.word(locator+8))
+            complete=offset(complete,-static_cast<std::int64_t>(signed_word(reader.word(offset(object,-static_cast<std::int64_t>(displacement))))));
+        return dynamic_cast_pointer(reader,reader.reference(locator+16),complete,offset(object,-static_cast<std::int64_t>(signed_word(vf_delta))),source_type,target_type);
+    }catch(...){return std::nullopt;}
+}
+// Win32 版（RTTI revision 0，定位表內是絕對位址）：判定與 invoke_rtti 相同，契約同 rtti_dynamic_cast_x64。
+std::optional<std::uint64_t> rtti_dynamic_cast_x86(const GuestMemory& memory,std::uint64_t object,std::uint64_t vf_delta,std::uint64_t source_type,std::uint64_t target_type) noexcept {
+    if(!object)return 0;
+    try{
+        RttiReader reader{memory,true};const auto vtable=reader.pointer(object),locator=reader.pointer(offset(vtable,-4));
+        if(!locator)return std::nullopt;
+        memory.check(GuestAddress{locator},20,Access::Read);
+        if(reader.word(locator)!=0)return std::nullopt;
         auto complete=offset(object,-static_cast<std::int64_t>(reader.word(locator+4)));
         if(const auto displacement=reader.word(locator+8))
             complete=offset(complete,-static_cast<std::int64_t>(signed_word(reader.word(offset(object,-static_cast<std::int64_t>(displacement))))));
@@ -604,6 +686,22 @@ std::optional<std::uint32_t> WindowsServices::invoke_rtti(GuestState& state,Gues
     const auto throw_exception=[&](unsigned kind,std::uint64_t custom_message=0,std::uint32_t error_code=0,bool random_error=false){throw_msvc_exception(state,memory,service,static_cast<MsvcExceptionKind>(kind),custom_message,error_code,0,random_error);};
     // VC10～VC12 exception 物件採 vptr、訊息指標、擁有權欄位；
     // x86 成員使用 ECX this 與 callee-pop，x64 使用統一暫存器 ABI。
+    if(const auto* type=concrt_exception::find(symbol)){
+        const bool message=type->name(x86_,true)==symbol,hresult=type->signature==concrt_exception::Hresult;
+        const WindowsCall method(state,memory,static_cast<unsigned>(message)+static_cast<unsigned>(hresult)+(x86_?0U:1U));
+        const auto object=x86_?state.reg(Gpr::Rcx)&UINT32_MAX:method(0);
+        const auto kind=BadTarget+static_cast<unsigned>(type-concrt_exception::classes);
+        initialize_msvc_exception_types(memory);
+        memory.check(GuestAddress{object},3*unit+(hresult?4U:0U),Access::Write);
+        const auto source=message?method(x86_?0U:1U):0;
+        const auto code=hresult?method(static_cast<unsigned>(message)+(x86_?0U:1U)):0;
+        const auto text=source?crt_duplicate_string(memory,source):0;
+        memory.store(GuestAddress{object},bits,type_vtable(runtime_.cxx_exceptions.image.base,kind,unit));
+        memory.store(GuestAddress{object+unit},bits,text);
+        memory.store(GuestAddress{object+2*unit},bits,text?1U:0U);
+        if(hresult)memory.store(GuestAddress{object+3*unit},32,code);
+        method.return_to(state,object);return {};
+    }
     if(symbol.starts_with("??0exception@") || symbol.starts_with("??1exception@") || symbol.starts_with("??4exception@") || symbol.starts_with("??0bad_") || symbol.starts_with("??1bad_") || symbol.starts_with("?what@exception@") ||
        symbol.starts_with("??4bad_") || symbol.starts_with("??_Fbad_") || symbol.find("__non_rtti_object@")!=std::string_view::npos){
         // ??_F 是預設建構閉包：以預設訊息（"bad cast"／"bad typeid"）建構，沒有參數也沒有回傳值。
@@ -654,7 +752,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_rtti(GuestState& state,Gues
         const WindowsCall method(state,memory,(message?1U:0U)+(hresult?1U:0U)+(x86_?0U:1U));
         const auto object=x86_?static_cast<std::uint32_t>(state.reg(Gpr::Rcx)):method(0);
         if(getter){method.return_to(state,memory.load(GuestAddress{object+3*unit},32));return std::nullopt;}
-        initialize_msvc_exception_types(memory);memory.check(GuestAddress{object},3*unit+(kind==SchedulerResourceAllocationError?8U:0U),Access::Write);
+        initialize_msvc_exception_types(memory);memory.check(GuestAddress{object},3*unit+(kind==SchedulerResourceAllocationError?4U:0U),Access::Write);
         const auto source=message?method(x86_?0U:1U):0;const auto text=source?crt_duplicate_string(memory,source):0;
         memory.store(GuestAddress{object},bits,runtime_.cxx_exceptions.vtable[kind]);memory.store(GuestAddress{object+unit},bits,text);memory.store(GuestAddress{object+2*unit},bits,text?1:0);
         if(hresult)memory.store(GuestAddress{object+3*unit},32,static_cast<std::uint32_t>(method((message?1U:0U)+(x86_?0U:1U))));

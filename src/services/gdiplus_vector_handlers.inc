@@ -94,7 +94,8 @@ const auto page_factor=[](const GdiplusState::Graphics& info){static constexpr d
 const auto world_to_device=[&](std::uint64_t handle,const GuiDc& dc){const auto& info=g.graphics_state[handle];const auto factor=page_factor(info);
     return gui_multiply(gui_multiply(info.world,GuiTransform{factor,0,0,factor,0,0}),gui_device_transform(dc));};
 // 裝置座標區域（scale 為超取樣倍數）先與裁切交集，再依筆刷著色器在像素中心取色、以覆蓋率合成；路徑繪製與 GdipFillRegion 共用。
-const auto paint_region=[&](std::uint64_t graphics_handle,const GdiplusShader& shader,GuiRegion region,unsigned scale)->std::uint32_t{
+const auto paint_region=[&](std::uint64_t graphics_handle,const GdiplusShader& shader,GuiRegion region,unsigned scale,
+                            std::optional<std::uint32_t> solid={},std::span<const GuiPathPoint> outline={})->std::uint32_t{
     const auto graphics=g.graphics.find(graphics_handle);if(graphics==g.graphics.end() || !gui_.contexts.contains(graphics->second))return invalid_parameter;
     auto dc=gui_.contexts.at(graphics->second);
     if(const auto& clip=g.graphics_state[graphics_handle].clip){
@@ -102,24 +103,39 @@ const auto paint_region=[&](std::uint64_t graphics_handle,const GdiplusShader& s
         GuiRegion scaled=*clip;for(auto& rect:scaled)for(auto& v:rect)v=static_cast<std::int32_t>(std::clamp<std::int64_t>(std::int64_t{v}*scale,-(1LL<<30),1LL<<30));
         region=gui_region_combine(region,scaled,1);
     }
+    const auto& info=g.graphics_state.at(graphics_handle);
+    const auto image=info.recording?&g.metafiles.at(info.recording):nullptr;
+    if(image && dc.clipped){
+        auto clip=gui_region_combine(GuiRegion{dc.clip},dc.excluded,4);
+        for(auto& rect:clip)for(auto& v:rect)v=static_cast<std::int32_t>(std::clamp<std::int64_t>(std::int64_t{v}*scale,-(1LL<<30),1LL<<30));
+        region=gui_region_combine(region,clip,1);
+    }
     if(region.empty())return ok;
-    const auto surface=raster_surface(memory,graphics->second);if(!surface)return generic_error;
+    if(image && solid && scale==1){
+        gdiplus_meta::solid_drawing(gui_.emf_recorders.at(graphics->second),*image,region,*solid,outline,info.compositing==1);
+        return ok;
+    }
+    const auto surface=image?std::shared_ptr<RasterSurface>{}:raster_surface(memory,graphics->second);if(!image && !surface)return generic_error;
     auto bounds=gui_region_bounds(region);
-    const auto left=std::max(0,static_cast<int>(std::floor(static_cast<double>(bounds[0])/scale)));
-    const auto top=std::max(0,static_cast<int>(std::floor(static_cast<double>(bounds[1])/scale)));
-    const auto right=std::min(static_cast<int>(surface->width()),static_cast<int>(std::ceil(static_cast<double>(bounds[2])/scale)));
-    const auto bottom=std::min(static_cast<int>(surface->height()),static_cast<int>(std::ceil(static_cast<double>(bounds[3])/scale)));
+    auto left=static_cast<int>(std::floor(static_cast<double>(bounds[0])/scale)),top=static_cast<int>(std::floor(static_cast<double>(bounds[1])/scale));
+    auto right=static_cast<int>(std::ceil(static_cast<double>(bounds[2])/scale)),bottom=static_cast<int>(std::ceil(static_cast<double>(bounds[3])/scale));
+    if(surface){left=std::max(0,left);top=std::max(0,top);right=std::min(static_cast<int>(surface->width()),right);bottom=std::min(static_cast<int>(surface->height()),bottom);}
     if(left>=right || top>=bottom)return ok;
-    const auto width=static_cast<unsigned>(right-left),height=static_cast<unsigned>(bottom-top);
+    const auto width=static_cast<unsigned>(std::int64_t{right}-left),height=static_cast<unsigned>(std::int64_t{bottom}-top);
     if(std::uint64_t{width}*height>stream_limit/4)return out_of_memory;
     std::vector<std::uint8_t> coverage(static_cast<std::size_t>(width)*height);
     const auto sample=static_cast<int>(scale);
     for(const auto& rect:region)for(auto y=std::max(rect[1],top*sample);y<std::min(rect[3],bottom*sample);++y)
         for(auto x=std::max(rect[0],left*sample);x<std::min(rect[2],right*sample);++x)
-            ++coverage[static_cast<std::size_t>(y/sample-top)*width+static_cast<unsigned>(x/sample-left)];
+            ++coverage[static_cast<std::size_t>((std::int64_t{y}-std::int64_t{top}*sample)/sample)*width+
+                       static_cast<unsigned>((std::int64_t{x}-std::int64_t{left}*sample)/sample)];
     std::vector<std::uint32_t> pixels(coverage.size());
     for(std::size_t i=0;i<pixels.size();++i){if(!coverage[i])continue;
-        const auto color=shader(left+static_cast<double>(i%width)+0.5,top+static_cast<double>(i/width)+0.5);const auto alpha=((color>>24)*coverage[i]+scale*scale/2)/(scale*scale);const auto argb=premultiply((color&0xffffffU)|(alpha<<24));pixels[i]=(argb&0xff00ff00U)|((argb&255U)<<16)|((argb>>16)&255U);}
+        const auto color=shader(left+static_cast<double>(i%width)+0.5,top+static_cast<double>(i/width)+0.5);const auto alpha=((color>>24)*coverage[i]+scale*scale/2)/(scale*scale);const auto argb=premultiply((color&0xffffffU)|(alpha<<24));pixels[i]=image?argb:(argb&0xff00ff00U)|((argb&255U)<<16)|((argb>>16)&255U);}
+    if(image){
+        gdiplus_meta::bitmap_drawing(gui_.emf_recorders.at(graphics->second),*image,{left,top,right,bottom},width,height,pixels,info.compositing==1);
+        return ok;
+    }
     const auto source=make_hardware_raster(width,height);source->upload(pixels,true);
     dc.world=gui_identity;dc.viewport_extent=dc.window_extent={1,1};dc.viewport_origin=dc.window_origin={0,0};
     surface->blit(*source,{left,top,right,bottom},{0,0,static_cast<int>(width),static_cast<int>(height)},dc,0x01ff0000U);
@@ -213,6 +229,17 @@ const auto render=[&](std::uint64_t graphics_handle,bool fill,std::uint64_t tool
     const auto& info=g.graphics_state[graphics_handle];const auto& pen_fill=fill?nullptr:g.pens.at(tool).fill;
     const auto shader=fill?gdiplus_shader(g.brushes.at(tool),transform,info.origin_x,info.origin_y):pen_fill?gdiplus_shader(*pen_fill,transform,info.origin_x,info.origin_y):
         GdiplusShader{[color=g.pens.at(tool).color](double,double){return color;}};
+    if(info.recording){
+        const auto* brush=fill?&g.brushes.at(tool):pen_fill.get();
+        std::optional<std::uint32_t> solid;
+        if(!brush)solid=g.pens.at(tool).color;else if(!brush->type)solid=brush->color;
+        std::vector<GuiPathPoint> outline;
+        if(fill && solid && !info.clip && !dc.clipped && !path.fill && region.size()>1){
+            outline=path.points;
+            for(auto& p:outline){const auto xy=gui_point(transform,p.x,p.y);p.x=xy[0];p.y=xy[1];}
+        }
+        return paint_region(graphics_handle,shader,std::move(region),scale,solid,outline);
+    }
     return paint_region(graphics_handle,shader,std::move(region),scale);
 };
 if(symbol=="GdipFillPath" || symbol=="GdipDrawPath" || symbol=="GdipFillRectangle" || symbol=="GdipDrawRectangle" ||

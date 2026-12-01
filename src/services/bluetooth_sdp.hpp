@@ -1,52 +1,22 @@
 #pragma once
 #include "x64arm/windows_abi.hpp"
+#include "bluetooth_sdp_wire.h"
 #include <algorithm>
 #include <array>
 #include <vector>
 
 namespace x64arm::bluetooth_sdp {
 struct Invalid {};
-struct Element {
-    unsigned type{},specific{};
-    std::size_t start{},body{},end{};
-};
-// SDP 自帶網路序的型別／長度；三個入口共用邊界與容器驗證。
+using Element=SdpElement;
 class Stream {
-    std::span<const std::uint8_t> bytes_;
-    std::size_t remaining_{65536};
+    SdpReader reader_;
 public:
-    explicit Stream(std::span<const std::uint8_t> bytes):bytes_(bytes){}
-    Element read(std::size_t at,std::size_t limit,unsigned depth=0){
-        if(depth>64 || !remaining_-- || at>=limit || limit>bytes_.size())throw Invalid{};
-        const unsigned descriptor=bytes_[at],type=descriptor>>3,size=descriptor&7;
-        Element result{type,0,at,at+1,0};std::size_t count=0;
-        if(type==0){if(size)throw Invalid{};}
-        else if(type==1 || type==2 || type==3){
-            if(size>4 || (type==3 && size!=1 && size!=2 && size!=4))throw Invalid{};
-            count=std::size_t{1}<<size;result.specific=(size<<8)|(type<<4);
-        }else if(type==5){if(size)throw Invalid{};count=1;}
-        else if(type==4 || type==6 || type==7 || type==8){
-            if(size<5)throw Invalid{};const unsigned length_bytes=1U<<(size-5);
-            if(length_bytes>limit-result.body)throw Invalid{};
-            for(unsigned i=0;i<length_bytes;++i)count=(count<<8)|bytes_[result.body++];
-        }else throw Invalid{};
-        if(count>limit-result.body)throw Invalid{};result.end=result.body+count;
-        if(type==6 || type==7)for(auto cursor=result.body;cursor<result.end;)cursor=read(cursor,result.end,depth+1).end;
-        return result;
+    explicit Stream(std::span<const std::uint8_t> bytes):reader_{bytes.data(),bytes.size(),65536}{}
+    Element read(std::size_t at,std::size_t limit){
+        Element item;if(!sdp_read(&reader_,at,limit,0,&item))throw Invalid{};return item;
     }
-    std::array<std::uint8_t,24> packet(const Element& item,std::uint64_t base,unsigned unit)const{
-        std::array<std::uint8_t,24> output{};
-        const auto put=[&](unsigned at,unsigned width,std::uint64_t value){for(unsigned i=0;i<width;++i)output[at+i]=static_cast<std::uint8_t>(value>>(8*i));};
-        put(0,4,item.type);put(4,4,item.specific);const auto count=item.end-item.body;
-        if(item.type==1 || item.type==2 || item.type==3){
-            if(item.type==3 && count==16){
-                for(unsigned i=0;i<4;++i)output[8+i]=bytes_[item.body+3-i];
-                for(unsigned i=0;i<2;++i){output[12+i]=bytes_[item.body+5-i];output[14+i]=bytes_[item.body+7-i];}
-                std::copy_n(bytes_.begin()+static_cast<std::ptrdiff_t>(item.body+8),8,output.begin()+16);
-            }else for(std::size_t i=0;i<count;++i)output[8+i]=bytes_[item.end-1-i];
-        }else if(item.type==5)output[8]=bytes_[item.body];
-        else if(item.type){const bool container=item.type==6 || item.type==7;const auto start=container?item.start:item.body;put(8,unit,base+start);put(8+unit,4,item.end-start);}
-        return output;
+    std::array<std::uint8_t,24> packet(Element item,std::uint64_t base,unsigned unit)const{
+        std::array<std::uint8_t,24> result{};sdp_packet(reader_.bytes,item,base,unit,result.data());return result;
     }
 };
 inline std::uint32_t invoke(GuestMemory& memory,const WindowsCall& arg,std::string_view symbol,bool x86){

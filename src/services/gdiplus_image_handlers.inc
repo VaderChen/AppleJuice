@@ -60,7 +60,7 @@ if(symbol=="GdipImageSelectActiveFrame"){
     if(!arg(1) || !same_dimension(b,arg(1)) || index>=b.frame_count)return finish(invalid_parameter);
     if(index==b.active_frame)return finish(ok);
     if(b.lock || attached(arg(0)))return finish(object_busy);
-    auto frame=texture_image::decode_frame(*b.frames,index,nullptr);
+    auto frame=texture_image::decode_frame(*b.encoded,index,nullptr);
     auto& pixels=frame.pixels.front();bool alpha=false;
     for(std::size_t i=0;i<pixels.size();i+=4){std::swap(pixels[i],pixels[i+2]);alpha|=pixels[i+3]!=255;}
     const auto scan=allocate_heap(memory,pixels.size());if(!scan)return finish(out_of_memory);
@@ -68,6 +68,68 @@ if(symbol=="GdipImageSelectActiveFrame"){
     if(b.owned)release_handle(b.scan0);
     b.scan0=scan;b.owned=true;b.width=frame.desc.width;b.height=frame.desc.height;b.stride=b.width*4;
     b.format=argb32;b.image_flags=0x2010U|(alpha?2U:0U);b.active_frame=index;
+    return finish(ok);
+}
+if(symbol=="GdipFindFirstImageItem" || symbol=="GdipFindNextImageItem" || symbol=="GdipGetImageItemData"){
+    auto& bitmap=image_of(arg(0));
+    const auto p=arg(1);
+    const auto structure_size=x86_?28U:40U;
+    if(!p || memory.load(GuestAddress{p},32)!=structure_size)return finish(invalid_parameter);
+    const auto required=gdiplus_items::description_size(bitmap.raw);
+    if(!required || !bitmap.encoded)return finish(property_not_found);
+    if(!bitmap.items){
+        try{bitmap.items=std::make_shared<const gdiplus_items::Items>(gdiplus_items::read(bitmap.raw,*bitmap.encoded));}
+        catch(const std::invalid_argument&){return finish(unknown_image_format);}
+    }
+    const auto& items=*bitmap.items;
+    if(items.empty())return finish(property_not_found);
+    const auto desc=memory.load(GuestAddress{p+8},pointer_bits);
+    const auto desc_size=p+(x86_?12U:16U),data_size=p+(x86_?20U:32U),cookie_at=data_size+4;
+    const auto cookie=static_cast<std::uint32_t>(memory.load(GuestAddress{cookie_at},32));
+    const bool get=symbol=="GdipGetImageItemData";
+    if(memory.load(GuestAddress{desc_size},32)<required){
+        memory.store(GuestAddress{desc_size},32,required);return finish(insufficient_buffer);
+    }
+    if(!desc)return finish(invalid_parameter);
+    std::size_t index=0;
+    if(symbol=="GdipFindNextImageItem"){
+        if(!cookie || cookie>items.size())return finish(invalid_parameter);
+        index=cookie;
+    }else if(get){
+        std::array<std::uint8_t,11> wanted{};
+        memory.read(GuestAddress{desc},std::span(wanted).first(required));
+        if(cookie){
+            if(cookie>items.size() || items[cookie-1].description!=wanted)return finish(property_not_found);
+            index=cookie-1;
+        }else{
+            const auto found=std::ranges::find(items,wanted,&gdiplus_items::Item::description);
+            index=static_cast<std::size_t>(found-items.begin());
+        }
+    }
+    if(index==items.size())return finish(property_not_found);
+    const auto& item=items[index];
+    memory.check(GuestAddress{data_size},4,Access::Write);
+    if(get){
+        const auto dest=memory.load(GuestAddress{p+(x86_?16U:24U)},pointer_bits);
+        const auto capacity=memory.load(GuestAddress{data_size},32);
+        if(dest && capacity<item.data.size()){
+            memory.store(GuestAddress{data_size},32,item.data.size());return finish(insufficient_buffer);
+        }
+        if(dest && !item.data.empty()){
+            memory.check(GuestAddress{dest},item.data.size(),Access::Write);
+            memory.write(GuestAddress{dest},item.data);
+        }
+    }else{
+        memory.check(GuestAddress{p+4},4,Access::Write);
+        memory.check(GuestAddress{desc_size},4,Access::Write);
+        memory.check(GuestAddress{cookie_at},4,Access::Write);
+        memory.check(GuestAddress{desc},required,Access::Write);
+        memory.write(GuestAddress{desc},std::span(item.description).first(required));
+        memory.store(GuestAddress{p+4},32,item.position);
+        memory.store(GuestAddress{desc_size},32,required);
+        memory.store(GuestAddress{cookie_at},32,index+1);
+    }
+    memory.store(GuestAddress{data_size},32,item.data.size());
     return finish(ok);
 }
 // ---- 調色盤 ----

@@ -36,7 +36,7 @@ inline Level parse(std::span<const std::uint8_t> bytes){
     return result.value_or(Level::Invoker);
 }
 
-// 應用程式清單 compatibility/application/supportedOS 宣告的最高 Windows 版本：100＝Windows 10／11、81＝Windows 8.1、0＝未宣告。
+// 應用程式清單 compatibility/application/supportedOS 宣告的最高 Windows 版本。DWM 從 Windows 8 開始區分，版本查詢從 8.1 開始區分。
 // 未宣告 8.1／10 的程式在 Windows 8.1 之後由 GetVersion(Ex)／VerifyVersionInfo 看到 6.2.9200（Windows 8）。清單格式不合法時視為未宣告。
 inline unsigned supported_os(std::span<const std::uint8_t> bytes){
     if(bytes.empty() || bytes.size()>1024U*1024U)return 0;
@@ -57,6 +57,7 @@ inline unsigned supported_os(std::span<const std::uint8_t> bytes){
             const auto is=[&](const char* text){return id.value && !xmlStrcasecmp(id.value,reinterpret_cast<const xmlChar*>(text));};
             if(is("{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"))result=std::max(result,100U);
             else if(is("{1f676c76-80e1-4239-95bb-83d0f6d0da78}"))result=std::max(result,81U);
+            else if(is("{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}"))result=std::max(result,80U);
         }
     return result;
 }

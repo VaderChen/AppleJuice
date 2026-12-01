@@ -20,6 +20,7 @@
 #include "crt_nonfinite_format.hpp"
 #include "guest_heap_layout.hpp"
 #include "guest_tls.hpp"
+#include "msvcp_tss.hpp"
 #include "gui_paint_region.hpp"
 #include "windows_loader_lock.hpp"
 #include "windows_memory_diagnostics.hpp"
@@ -2477,6 +2478,7 @@ std::optional<std::uint32_t> WindowsServices::finish_process(GuestState& state, 
     state.rip = process_exit_retry_; state.reg(Gpr::Rcx) = code;
     if (await_loader(state, memory)) return std::nullopt;
     std::vector<GuestCallback> callbacks;
+    msvcp_tss::append_destructors(x86_,runtime_,memory,callbacks);
     for (std::size_t i = 0; i < runtime_.fls_used.size(); ++i) {
         if (runtime_.fls_used[i] && runtime_.fls_values[i] && runtime_.fls_callbacks[i]) callbacks.push_back({runtime_.fls_callbacks[i], {runtime_.fls_values[i]}});
         runtime_.fls_values[i] = 0;
@@ -3424,6 +3426,7 @@ void WindowsServices::audit_runtime_services(std::ostream& out) {
 // X64ARM_OS_VERSION_SHIM=0 一律回報真實版本供對照。
 void WindowsServices::resolve_compat_version(const GuestMemory& memory){
     compat_version_={windows_version_major,windows_version_minor,windows_version_build};
+    dwm_composition_aware_=false;
     static const bool enabled=[]{const auto* value=std::getenv("X64ARM_OS_VERSION_SHIM");return !value || std::string_view(value)!="0";}();
     if(!runtime_.image.base || !runtime_.image.size)return;
     // 主程式資源（類型、ID）的第一個語言項目：回傳資料與該項目的語言 ID。
@@ -3453,8 +3456,9 @@ void WindowsServices::resolve_compat_version(const GuestMemory& memory){
     if(!page && !manifest.empty())page=process_manifest::active_codepage(manifest);
     if(!page){const auto version=resource(16,1,version_language);if(!version.empty())page=ansi_codepage_for_language(version_resource_language(version,version_language));}
     set_process_ansi_codepage(page?page:65001U);
-    if(!enabled)return;
     const unsigned supported=manifest.empty()?0U:process_manifest::supported_os(manifest);
+    dwm_composition_aware_=supported>=80;
+    if(!enabled)return;
     if(supported>=100)return;
     compat_version_=supported>=81?CompatibilityVersion{6,3,9600}:CompatibilityVersion{6,2,9200};
 }

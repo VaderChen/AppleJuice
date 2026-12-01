@@ -101,12 +101,42 @@ const auto region_bytes=[&](const RegionPtr& root){
     set(4,static_cast<std::uint32_t>(::crc32(0,out.data()+8,static_cast<uInt>(out.size()-8))));
     return out;
 };
-const auto region_parse=[&](std::span<const std::uint8_t> data)->RegionPtr{
+const auto emfplus_path=[&](std::span<const std::uint8_t> bytes){
+    if((emf_get(bytes,0)&0xfffff000U)!=0xdbc01000U)throw std::invalid_argument("EMF+ 路徑版本無效");
+    const auto count=emf_get(bytes,4),flags=emf_get(bytes,8);
+    gdiplus_meta::Coordinates reader{bytes,12,(flags&0x4000)!=0,(flags&0x0800)!=0};
+    if(!reader.fits(count,2) || count>1048576)throw std::invalid_argument("EMF+ 路徑點數無效");
+    GdiplusState::Path path;path.points.reserve(count);
+    double x=0,y=0;
+    for(unsigned i=0;i<count;++i){
+        const auto dx=reader.next(),dy=reader.next();
+        x=reader.relative?x+dx:dx;y=reader.relative?y+dy:dy;
+        path.points.push_back({x,y,0});
+    }
+    for(unsigned i=0;i<count;){
+        auto type=reader.next_byte();unsigned run=1;
+        if(reader.relative && (type&0x40)){
+            const bool bezier=(type&0x80)!=0;
+            run=type&63;type=reader.next_byte();
+            if(bezier)type=static_cast<std::uint8_t>((type&0xf0U)|3U);
+        }
+        if(!run || run>count-i || ((type&15)!=0 && (type&15)!=1 && (type&15)!=3))
+            throw std::invalid_argument("EMF+ 路徑點型別無效");
+        for(unsigned j=0;j<run;++j)path.points[i++].type=private_type(type);
+    }
+    if(bytes.size()-reader.offset>3 || (count && (path.points.front().type&6)!=6))
+        throw std::invalid_argument("EMF+ 路徑資料無效");
+    return path;
+};
+const auto region_parse=[&](std::span<const std::uint8_t> data,bool emfplus=false)->RegionPtr{
     std::size_t at=0;
     const auto take=[&](std::size_t bytes)->std::uint32_t{if(at+bytes>data.size())throw std::invalid_argument("GDI+ Region 資料不完整");std::uint32_t v=0;for(std::size_t i=0;i<bytes;++i)v|=std::uint32_t{data[at+i]}<<(8*i);at+=bytes;return v;};
     const auto take_real=[&]{const auto v=static_cast<double>(std::bit_cast<float>(take(4)));if(!std::isfinite(v))throw std::invalid_argument("GDI+ Region 座標無效");return v;};
-    const auto size=take(4);(void)take(4);if(size<8 || std::size_t{size}+8>data.size())throw std::invalid_argument("GDI+ Region 資料大小無效");
-    data=data.first(std::size_t{size}+8);if((take(4)&0xfffff000U)!=0xdbc01000U)throw std::invalid_argument("GDI+ Region 版本無效");(void)take(4);
+    if(!emfplus){
+        const auto size=take(4);(void)take(4);if(size<8 || std::size_t{size}+8>data.size())throw std::invalid_argument("GDI+ Region 資料大小無效");
+        data=data.first(std::size_t{size}+8);
+    }
+    if((take(4)&0xfffff000U)!=0xdbc01000U)throw std::invalid_argument("GDI+ Region 版本無效");(void)take(4);
     const auto read=[&](const auto& self,unsigned depth)->RegionPtr{
         if(depth>256)throw std::invalid_argument("GDI+ Region 巢狀過深");const auto type=take(4);
         if(type>=1 && type<=5){auto node=region_node(type);node->left=self(self,depth+1);node->right=self(self,depth+1);return node;}
@@ -114,13 +144,7 @@ const auto region_parse=[&](std::span<const std::uint8_t> data)->RegionPtr{
         if(type==region_empty || type==region_infinite)return region_leaf(type);
         if(type!=region_path)throw std::invalid_argument("GDI+ Region 節點型別無效");
         const auto bytes=take(4);const auto end=at+bytes;if(bytes<12 || end>data.size())throw std::invalid_argument("GDI+ Region 路徑大小無效");
-        if((take(4)&0xfffff000U)!=0xdbc01000U)throw std::invalid_argument("GDI+ Region 路徑版本無效");
-        const auto count=take(4),flags=take(4);if(flags&0x1800U)throw std::invalid_argument("GDI+ Region 相對或 RLE 路徑未支援");
-        const std::size_t point_bytes=(flags&0x4000U)?4:8;if(count>(end-at)/(point_bytes+1))throw std::invalid_argument("GDI+ Region 路徑點數無效");
-        GdiplusState::Path path;path.points.resize(count);
-        for(auto& p:path.points){if(point_bytes==4){p.x=static_cast<std::int16_t>(static_cast<std::uint16_t>(take(2)));p.y=static_cast<std::int16_t>(static_cast<std::uint16_t>(take(2)));}else {p.x=take_real();p.y=take_real();}}
-        for(auto& p:path.points)p.type=private_type(static_cast<std::uint8_t>(take(1)));
-        if(!path.points.empty() && (path.points.front().type&6)!=6)throw std::invalid_argument("GDI+ Region 路徑起點無效");
+        auto path=emfplus_path(data.subspan(at,bytes));
         at=end;return region_shape(std::move(path));
     };
     return read(read,0);

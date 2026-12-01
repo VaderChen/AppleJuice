@@ -476,6 +476,24 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
         };
         separate(io.stage_inputs);if(stage==3)separate(io.stage_outputs);
     }
+    // 頂點著色器的輸入共用同一個暫存器的不同分量（輸入簽章把兩個語意排進同一列，例如兩組 float2 UV 各佔 xy 與 zw）：
+    // SPIR-V 以 Location＋Component 表示，Metal 的頂點屬性沒有分量位移，SPIRV-Cross 會把後者放到一個 input layout 不知道的屬性位置，
+    // 管線建立失敗（Vertex attribute … is missing from the vertex descriptor）。非零分量的輸入各自改到未使用的 location，
+    // 下方建立輸入清單時依原暫存器與分量找回語意，input layout 便能逐語意提供資料。
+    std::map<std::uint32_t,std::array<std::uint32_t,2>> shared_inputs;
+    if(!link && stage==0){
+        const auto io=compiler.get_shader_resources();std::uint32_t used=0;
+        for(const auto& item:io.stage_inputs)if(compiler.has_decoration(item.id,spv::DecorationLocation)){
+            const auto location=compiler.get_decoration(item.id,spv::DecorationLocation);if(location<31)used|=1U<<location;}
+        for(const auto& item:io.stage_inputs){
+            if(!compiler.has_decoration(item.id,spv::DecorationLocation) || !compiler.has_decoration(item.id,spv::DecorationComponent))continue;
+            const auto component=compiler.get_decoration(item.id,spv::DecorationComponent);if(!component)continue;
+            std::uint32_t slot=0;while(slot<31 && ((used>>slot)&1U))++slot;
+            if(slot>=31)throw std::invalid_argument("現代頂點著色器的共用暫存器輸入沒有可用的屬性位置");
+            shared_inputs[slot]={compiler.get_decoration(item.id,spv::DecorationLocation),component};used|=1U<<slot;
+            compiler.set_decoration(item.id,spv::DecorationLocation,slot);compiler.unset_decoration(item.id,spv::DecorationComponent);
+        }
+    }
     if(link && (stage==0 || stage==3 || stage==4)){
         const auto resources_io=compiler.get_shader_resources();
         const std::uint32_t own_offset=stage==3?link->hull_patch_offset:link->domain_patch_offset;
@@ -675,8 +693,12 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
         // 頂點屬性位置即 D3D 輸入簽章暫存器；以語意供 input layout 對應。
         const auto location=compiler.get_decoration(input.id,spv::DecorationLocation);
         const auto& signature=scan.signatures.input;
-        const auto found=std::find_if(signature.elements,signature.elements+signature.element_count,[&](const auto& e){return e.register_index==location && !e.sysval_semantic;});
-        if(found==signature.elements+signature.element_count)throw std::invalid_argument("現代頂點著色器輸入缺少語意");
+        // 共用暫存器時依分量（遮罩最低位）找對應的簽章元素；找不到分量相符者沿用該暫存器的第一個元素。
+        const auto shared=shared_inputs.find(location);const auto reg=shared==shared_inputs.end()?location:shared->second[0],component=shared==shared_inputs.end()?0U:shared->second[1];
+        const auto end=signature.elements+signature.element_count;
+        auto found=std::find_if(signature.elements,end,[&](const auto& e){return e.register_index==reg && !e.sysval_semantic && e.mask && static_cast<std::uint32_t>(std::countr_zero(static_cast<std::uint32_t>(e.mask)))==component;});
+        if(found==end)found=std::find_if(signature.elements,end,[&](const auto& e){return e.register_index==reg && !e.sysval_semantic;});
+        if(found==end)throw std::invalid_argument("現代頂點著色器輸入缺少語意");
         result.inputs.push_back({found->semantic_name,found->semantic_index,location});
     }
     if(stage==5 || stage==7 || stage==8)for(unsigned i=0;i<3;++i)result.threads[i]=std::max(1U,compiler.get_execution_mode_argument(spv::ExecutionModeLocalSize,i));

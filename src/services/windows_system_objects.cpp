@@ -222,6 +222,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_system_objects(GuestState& 
         }
         if(symbol=="SetLastErrorEx"){last_error_=u32(0);return finish(0);}
         if(symbol.starts_with("D3DKMT")){
+            const std::lock_guard graphics_lock(graphics_mutex());
             const bool set=symbol.starts_with("D3DKMTSet");
             const auto pid=process_handle_pid(arg(0),0);if(!pid)return finish(0xC0000008U);
             if(!process_handle_pid(arg(0),set?0x200U:0x1000U))return finish(0xC0000022U);

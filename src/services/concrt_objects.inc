@@ -25,7 +25,15 @@ if(service.family=="internal-concrt-object" || (service.family=="concrt140.dll" 
                          build("Group",{"ScheduleTask","Id","Reference","Release","Delete"}),
                          build("Ctx",{"GetId","GetVirtualProcessorId","GetScheduleGroupId","Unblock","IsSynchronouslyBlocked","Delete"})};
     }
-    const auto make_object=[&](unsigned kind)->std::uint64_t{const auto object=allocate_heap(memory,unit*2);if(!object)return 0;memory.store(GuestAddress{object},bits,concrt_vtables_[kind]);memory.store(GuestAddress{object+unit},bits,0);return object;};
+    const auto make_object=[&](unsigned kind)->std::uint64_t{
+        const auto object=allocate_heap(memory,2*unit);
+        if(!object)return 0;
+        memory.store(GuestAddress{object},bits,concrt_vtables_[kind]);
+        // 排程器與群組保留第二格；Context 的 size_t 內嵌深度從零開始。
+        static_assert(CONCRT_CONTEXT_DEPTH_SLOT==1);
+        memory.store(GuestAddress{object+unit},bits,0);
+        return object;
+    };
     const auto create_scheduler=[&](const std::array<std::uint32_t,10>& policy,std::uint32_t id)->std::uint64_t{
         const auto object=make_object(0);if(!object)return 0;ConcrtScheduler scheduler;scheduler.id=id;scheduler.policy=policy;concrt_schedulers_[object]=std::move(scheduler);return object;
     };
@@ -97,7 +105,7 @@ if(service.family=="internal-concrt-object" || (service.family=="concrt140.dll" 
             if(method=="GroupDelete"){concrt_groups_.erase(found);if(static_cast<std::uint32_t>(a(0))&1U)(void)free_heap(memory,self,state);return finish(self);}
         }else if(method.starts_with("Ctx")){
             const auto owner=context_owner(self);if(owner==UINT64_MAX)throw HostCallFault("Context 物件不是 ConcRT 建立的 Context");auto& context=concrt_contexts_.at(owner);
-            if(method=="CtxGetId")return finish(concrt_context_ids_.try_emplace(owner,static_cast<std::uint32_t>(concrt_context_ids_.size())).first->second);
+            if(method=="CtxGetId")return finish(concrt_context_id(memory,owner));
             if(method=="CtxGetVirtualProcessorId")return finish(context.blocked?UINT32_MAX:nested_service(state,memory,"kernel32.dll","GetCurrentProcessorNumber",{})&UINT32_MAX);
             if(method=="CtxGetScheduleGroupId")return finish(0);
             if(method=="CtxIsSynchronouslyBlocked")return finish(context.blocked?1:0);
@@ -129,7 +137,7 @@ if(service.family=="internal-concrt-object" || (service.family=="concrt140.dll" 
     }
     // 靜態函式（__cdecl）：回傳類別值的函式以第一個參數接收隱藏的回傳指標，並回傳它。
     if(name.starts_with("?Create@Scheduler@") || name.starts_with("?Create@CurrentScheduler@")){
-        const auto values=policy_values(call(0));const auto object=create_scheduler(values,concrt_next_scheduler_++);
+        const auto values=policy_values(call(0));const auto object=create_scheduler(values,concrt_next_resource_id(memory,true));
         if(!object){throw_msvc_exception(state,memory,service,MsvcExceptionKind::SchedulerResourceAllocationError);return std::nullopt;}
         if(name.starts_with("?Create@Scheduler@"))return finish(object);
         concrt_attached_.insert(thread);concrt_scheduler_stack_[thread].push_back(object);return finish(0); // 附加持有建立時的參考

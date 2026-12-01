@@ -115,6 +115,7 @@ SMF_POLY(assoc_laguerre,SMF_NMX,(n,m,x))
 #undef SMF_POLY
 
 #include "guest_ucrt_float.inc"
+#include "guest_msvcp_xprec.inc"
 
 #if defined(__i386__)
 #include "crt_control_word.hpp"

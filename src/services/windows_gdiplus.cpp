@@ -2,6 +2,7 @@
 #include "texture_load.hpp"
 #include "service_callback_task.hpp"
 #include "gdiplus_codecs.hpp"
+#include "gdiplus_image_items.hpp"
 #include "gdiplus_metafile.hpp"
 #include "gdiplus_brush.hpp"
 #include "gdiplus_pixels.hpp"
@@ -51,7 +52,7 @@ struct GdiplusState {
     // Graphics 的世界變換、頁面單位、提示與裁切（裁切以裝置座標區域保存，nullopt 為無限大）。
     struct Graphics {GuiTransform world{1,0,0,1,0,0};unsigned page_unit{1};double page_scale{1};
         unsigned compositing{},quality{},interpolation{},pixel_offset{},text_hint{},text_contrast{4};std::int32_t origin_x{},origin_y{};
-        std::optional<GuiRegion> clip;std::uint64_t window{};bool owned_dc{};};
+        std::optional<GuiRegion> clip;std::uint64_t window{},recording{};bool owned_dc{};};
     std::map<std::uint64_t,Graphics> graphics_state;
     std::map<std::uint64_t,std::vector<std::pair<std::uint32_t,Graphics>>> saved_graphics;std::uint32_t next_save{1};
     std::map<std::uint64_t,Path> paths;
@@ -68,9 +69,33 @@ struct GdiplusState {
     struct Property {std::uint32_t id{};std::uint16_t type{};std::vector<std::uint8_t> value{};};
     struct Bitmap {std::uint32_t width{},height{},format{};std::int64_t stride{};std::uint64_t scan0{};bool owned{};std::optional<Lock> lock{};
         std::vector<std::uint32_t> palette{};std::uint32_t palette_flags{};double dpi_x{96},dpi_y{96};std::uint8_t raw{0xaa};std::uint32_t image_flags{};std::vector<Property> properties{};
-        std::shared_ptr<const std::vector<std::uint8_t>> frames{};unsigned frame_count{1},active_frame{};};
+        std::shared_ptr<const std::vector<std::uint8_t>> encoded{};unsigned frame_count{1},active_frame{};
+        std::shared_ptr<const gdiplus_items::Items> items{};};
     std::map<std::uint64_t,Bitmap> bitmaps;
+    struct DirectDrawSource {
+        std::uint64_t surface{},operation{};
+        bool locked{},local_palette{};
+    };
+    std::map<std::uint64_t,DirectDrawSource> directdraw_sources;
     std::map<std::uint64_t,gdiplus_meta::Image> metafiles;
+    struct MetafilePlayback {
+        std::uint64_t dc{},table{},graphics{};
+        unsigned handles{};
+        bool wmf{},plus{},gdi_section{};
+        GuiTransform destination{gui_identity},plus_world{gui_identity};
+        std::array<double,2> page{1,1};
+        GuiRegion base_clip;
+        std::optional<GdiplusImageAttributes> attributes;
+        struct Saved {
+            std::uint32_t id;bool container;
+            GuiTransform world,destination;std::array<double,2> page;GuiRegion base_clip;
+            Graphics graphics;unsigned smoothing;
+        };
+        std::vector<Saved> saves;
+        struct PlusObject {unsigned type{},expected{};std::vector<std::uint8_t> bytes;};
+        std::map<unsigned,PlusObject> objects;
+    };
+    std::map<std::uint64_t,MetafilePlayback> playing;
     // ImageAttributes 與 CachedBitmap（建立時複製成 32bppPARGB 的自有點陣圖）。
     std::map<std::uint64_t,GdiplusImageAttributes> attributes;std::map<std::uint64_t,Bitmap> cached;
     // GDI+ 1.1 影像效果：種類、已檢查的參數（RedEye 另存區域複本）與是否已設定。
@@ -132,10 +157,12 @@ std::uint32_t decode_bitmap(GdiplusState& g,GuestMemory& memory,std::span<const 
     auto& pixels=image.pixels.front();for(std::size_t i=0;i+3<pixels.size();i+=4)std::swap(pixels[i],pixels[i+2]);
     // 解碼影像：ImageFlagsColorSpaceRGB 0x10、HasRealPixelSize 0x2000；含透明像素時 HasAlpha 0x2。
     bool translucent=false;for(std::size_t i=3;i<pixels.size();i+=4)if(pixels[i]!=255){translucent=true;break;}
-    const auto frames=(count>1 && (image.file_format==10 || image.file_format==11))?std::make_shared<const std::vector<std::uint8_t>>(bytes.begin(),bytes.end()):nullptr;
+    // 保留動態畫格與自訂中繼資料共用的壓縮來源，僅在第一次查詢項目時解析。
+    const bool keep_source=gdiplus_items::description_size(raw) || (count>1 && (image.file_format==10 || image.file_format==11));
+    const auto encoded=keep_source?std::make_shared<const std::vector<std::uint8_t>>(bytes.begin(),bytes.end()):nullptr;
     const auto status=store_bitmap(g,memory,pixels,image.desc.width,image.desc.height,output,pointer_bits,allocate,release,raw,0x2010U|(translucent?2U:0U));
-    if(status==ok && frames){
-        auto& bitmap=g.bitmaps.at(memory.load(GuestAddress{output},pointer_bits));bitmap.frames=frames;bitmap.frame_count=count;
+    if(status==ok && encoded){
+        auto& bitmap=g.bitmaps.at(memory.load(GuestAddress{output},pointer_bits));bitmap.encoded=encoded;bitmap.frame_count=count;
     }
     return status;
 }
@@ -157,8 +184,21 @@ std::span<const WindowsServiceDescriptor> gdiplus_service_descriptors(){
         {"gdiplus.dll","GdipGetEncoderParameterListSize",3},{"gdiplus.dll","GdipGetEncoderParameterList",4},
         {"gdiplus.dll","GdipSaveAdd",2},{"gdiplus.dll","GdipSaveAddImage",3},{"gdiplus.dll","GdipSaveImageToFile",4},{"gdiplus.dll","GdipSaveImageToStream",4},
         {"gdiplus.dll","GdipGetMetafileHeaderFromEmf",2},{"gdiplus.dll","GdipGetMetafileHeaderFromWmf",3},
+        {"gdiplus.dll","GdipEmfToWmfBits",5,0,0,0x1a},
         {"gdiplus.dll","GdipGetMetafileHeaderFromFile",2},{"gdiplus.dll","GdipGetMetafileHeaderFromStream",2},
         {"gdiplus.dll","GdipGetMetafileHeaderFromMetafile",2},{"gdiplus.dll","GdipGetHemfFromMetafile",2},
+        {"gdiplus.dll","GdipGetMetafileDownLevelRasterizationLimit",2},{"gdiplus.dll","GdipSetMetafileDownLevelRasterizationLimit",2,0,0,2},
+        {"gdiplus.dll","GdipEnumerateMetafileDestPoint",6},{"gdiplus.dll","GdipEnumerateMetafileDestPointI",6},
+        {"gdiplus.dll","GdipEnumerateMetafileDestRect",6},{"gdiplus.dll","GdipEnumerateMetafileDestRectI",6},
+        {"gdiplus.dll","GdipEnumerateMetafileDestPoints",7,0,0,8},{"gdiplus.dll","GdipEnumerateMetafileDestPointsI",7,0,0,8},
+        {"gdiplus.dll","GdipEnumerateMetafileSrcRectDestPoint",8,0,0,0x10},{"gdiplus.dll","GdipEnumerateMetafileSrcRectDestPointI",8,0,0,0x10},
+        {"gdiplus.dll","GdipEnumerateMetafileSrcRectDestRect",8,0,0,0x10},{"gdiplus.dll","GdipEnumerateMetafileSrcRectDestRectI",8,0,0,0x10},
+        {"gdiplus.dll","GdipEnumerateMetafileSrcRectDestPoints",9,0,0,0x28},{"gdiplus.dll","GdipEnumerateMetafileSrcRectDestPointsI",9,0,0,0x28},
+        {"gdiplus.dll","GdipPlayMetafileRecord",5,0,0,0xe},
+        {"gdiplus.dll","GdipComment",3,0,0,2},
+        {"gdiplus.dll","GdipRecordMetafile",6,0,0,0xa},{"gdiplus.dll","GdipRecordMetafileI",6,0,0,0xa},
+        {"gdiplus.dll","GdipRecordMetafileFileName",7,0,0,0x14},{"gdiplus.dll","GdipRecordMetafileFileNameI",7,0,0,0x14},
+        {"gdiplus.dll","GdipRecordMetafileStream",7,0,0,0x14},{"gdiplus.dll","GdipRecordMetafileStreamI",7,0,0,0x14},
         {"gdiplus.dll","GdipCreateMetafileFromEmf",3},{"gdiplus.dll","GdipCreateMetafileFromWmf",4},
         {"gdiplus.dll","GdipCreateMetafileFromFile",2},{"gdiplus.dll","GdipCreateMetafileFromWmfFile",3},
         {"gdiplus.dll","GdipCreateMetafileFromStream",2},
@@ -167,7 +207,7 @@ std::span<const WindowsServiceDescriptor> gdiplus_service_descriptors(){
         {"gdiplus.dll","GdipCreateBitmapFromFile",2},{"gdiplus.dll","GdipCreateBitmapFromFileICM",2},
         {"gdiplus.dll","GdipBitmapLockBits",5},{"gdiplus.dll","GdipBitmapUnlockBits",2},
         {"gdiplus.dll","GdipGetImagePaletteSize",2},{"gdiplus.dll","GdipGetImagePalette",3},{"gdiplus.dll","GdipGetImageGraphicsContext",2},
-        {"gdiplus.dll","GdipCreateBitmapFromHBITMAP",3},
+        {"gdiplus.dll","GdipCreateBitmapFromHBITMAP",3},{"gdiplus.dll","GdipCreateBitmapFromDirectDrawSurface",2},
         {"gdiplus.dll","GdipCreatePath",2},{"gdiplus.dll","GdipDeletePath",1},
         {"gdiplus.dll","GdipAddPathLine",5},{"gdiplus.dll","GdipAddPathArc",7},{"gdiplus.dll","GdipClosePathFigure",1},
         {"gdiplus.dll","GdipCreateSolidFill",2},{"gdiplus.dll","GdipCloneBrush",2},{"gdiplus.dll","GdipDeleteBrush",1},
@@ -193,6 +233,8 @@ std::span<const WindowsServiceDescriptor> gdiplus_service_descriptors(){
         // 筆刷家族（gdiplus_brush_handlers.inc）。
         {"gdiplus.dll","GdipCreateLineBrush",6},{"gdiplus.dll","GdipCreateLineBrushI",6},{"gdiplus.dll","GdipCreateLineBrushFromRect",6},{"gdiplus.dll","GdipCreateLineBrushFromRectI",6},{"gdiplus.dll","GdipCreateLineBrushFromRectWithAngle",7},{"gdiplus.dll","GdipCreateLineBrushFromRectWithAngleI",7},{"gdiplus.dll","GdipSetLineColors",3},{"gdiplus.dll","GdipGetLineColors",2},{"gdiplus.dll","GdipGetLineRect",2},{"gdiplus.dll","GdipGetLineRectI",2},{"gdiplus.dll","GdipCreatePathGradient",4},{"gdiplus.dll","GdipCreatePathGradientI",4},{"gdiplus.dll","GdipCreatePathGradientFromPath",2},{"gdiplus.dll","GdipGetPathGradientCenterColor",2},{"gdiplus.dll","GdipSetPathGradientCenterColor",2},{"gdiplus.dll","GdipGetPathGradientCenterPoint",2},{"gdiplus.dll","GdipGetPathGradientCenterPointI",2},{"gdiplus.dll","GdipSetPathGradientCenterPoint",2},{"gdiplus.dll","GdipSetPathGradientCenterPointI",2},{"gdiplus.dll","GdipGetPathGradientFocusScales",3},{"gdiplus.dll","GdipSetPathGradientFocusScales",3},{"gdiplus.dll","GdipGetPathGradientPointCount",2},{"gdiplus.dll","GdipGetPathGradientSurroundColorCount",2},{"gdiplus.dll","GdipSetPathGradientSurroundColorsWithCount",3},{"gdiplus.dll","GdipGetPathGradientSurroundColorsWithCount",3},{"gdiplus.dll","GdipGetPathGradientRect",2},{"gdiplus.dll","GdipGetPathGradientRectI",2},{"gdiplus.dll","GdipGetPathGradientPath",2},{"gdiplus.dll","GdipSetPathGradientPath",2},{"gdiplus.dll","GdipCreateHatchBrush",4},{"gdiplus.dll","GdipGetHatchStyle",2},{"gdiplus.dll","GdipGetHatchForegroundColor",2},{"gdiplus.dll","GdipGetHatchBackgroundColor",2},{"gdiplus.dll","GdipCreateTexture",3},{"gdiplus.dll","GdipCreateTexture2",7},{"gdiplus.dll","GdipCreateTexture2I",7},{"gdiplus.dll","GdipCreateTextureIA",7},{"gdiplus.dll","GdipCreateTextureIAI",7},{"gdiplus.dll","GdipGetTextureImage",2},{"gdiplus.dll","GdipSetLineTransform",2},{"gdiplus.dll","GdipGetLineTransform",2},{"gdiplus.dll","GdipResetLineTransform",1},{"gdiplus.dll","GdipMultiplyLineTransform",3},{"gdiplus.dll","GdipTranslateLineTransform",4},{"gdiplus.dll","GdipScaleLineTransform",4},{"gdiplus.dll","GdipRotateLineTransform",3},{"gdiplus.dll","GdipSetLineWrapMode",2},{"gdiplus.dll","GdipGetLineWrapMode",2},{"gdiplus.dll","GdipSetPathGradientTransform",2},{"gdiplus.dll","GdipGetPathGradientTransform",2},{"gdiplus.dll","GdipResetPathGradientTransform",1},{"gdiplus.dll","GdipMultiplyPathGradientTransform",3},{"gdiplus.dll","GdipTranslatePathGradientTransform",4},{"gdiplus.dll","GdipScalePathGradientTransform",4},{"gdiplus.dll","GdipRotatePathGradientTransform",3},{"gdiplus.dll","GdipSetPathGradientWrapMode",2},{"gdiplus.dll","GdipGetPathGradientWrapMode",2},{"gdiplus.dll","GdipSetTextureTransform",2},{"gdiplus.dll","GdipGetTextureTransform",2},{"gdiplus.dll","GdipResetTextureTransform",1},{"gdiplus.dll","GdipMultiplyTextureTransform",3},{"gdiplus.dll","GdipTranslateTextureTransform",4},{"gdiplus.dll","GdipScaleTextureTransform",4},{"gdiplus.dll","GdipRotateTextureTransform",3},{"gdiplus.dll","GdipSetTextureWrapMode",2},{"gdiplus.dll","GdipGetTextureWrapMode",2},{"gdiplus.dll","GdipSetLineGammaCorrection",2},{"gdiplus.dll","GdipGetLineGammaCorrection",2},{"gdiplus.dll","GdipSetLineBlend",4},{"gdiplus.dll","GdipGetLineBlend",4},{"gdiplus.dll","GdipGetLineBlendCount",2},{"gdiplus.dll","GdipSetLinePresetBlend",4},{"gdiplus.dll","GdipGetLinePresetBlend",4},{"gdiplus.dll","GdipGetLinePresetBlendCount",2},{"gdiplus.dll","GdipSetLineLinearBlend",3},{"gdiplus.dll","GdipSetLineSigmaBlend",3},{"gdiplus.dll","GdipSetPathGradientGammaCorrection",2},{"gdiplus.dll","GdipGetPathGradientGammaCorrection",2},{"gdiplus.dll","GdipSetPathGradientBlend",4},{"gdiplus.dll","GdipGetPathGradientBlend",4},{"gdiplus.dll","GdipGetPathGradientBlendCount",2},{"gdiplus.dll","GdipSetPathGradientPresetBlend",4},{"gdiplus.dll","GdipGetPathGradientPresetBlend",4},{"gdiplus.dll","GdipGetPathGradientPresetBlendCount",2},{"gdiplus.dll","GdipSetPathGradientLinearBlend",3},{"gdiplus.dll","GdipSetPathGradientSigmaBlend",3},
         // 影像家族（gdiplus_image_handlers.inc）。
+        {"gdiplus.dll","GdipFindFirstImageItem",2},{"gdiplus.dll","GdipFindNextImageItem",2},
+        {"gdiplus.dll","GdipGetImageItemData",2},
         {"gdiplus.dll","GdipGetImageBounds",3},{"gdiplus.dll","GdipGetImageDimension",3},{"gdiplus.dll","GdipGetImageFlags",2},{"gdiplus.dll","GdipGetImageHorizontalResolution",2},{"gdiplus.dll","GdipGetImageVerticalResolution",2},{"gdiplus.dll","GdipBitmapSetResolution",3},{"gdiplus.dll","GdipGetImageRawFormat",2},{"gdiplus.dll","GdipGetImageType",2},{"gdiplus.dll","GdipImageForceValidation",1},{"gdiplus.dll","GdipImageSetAbort",2},{"gdiplus.dll","GdipGraphicsSetAbort",2},{"gdiplus.dll","GdipGetNearestColor",2},{"gdiplus.dll","GdipImageGetFrameDimensionsCount",2},{"gdiplus.dll","GdipImageGetFrameDimensionsList",3},{"gdiplus.dll","GdipImageGetFrameCount",3},{"gdiplus.dll","GdipImageSelectActiveFrame",3},{"gdiplus.dll","GdipSetImagePalette",2},{"gdiplus.dll","GdipInitializePalette",5},{"gdiplus.dll","GdipCreateHalftonePalette",0},{"gdiplus.dll","GdipImageRotateFlip",2},{"gdiplus.dll","GdipCloneBitmapArea",7},{"gdiplus.dll","GdipCloneBitmapAreaI",7},{"gdiplus.dll","GdipBitmapConvertFormat",6},{"gdiplus.dll","GdipBitmapGetHistogramSize",2},{"gdiplus.dll","GdipBitmapGetHistogram",7},{"gdiplus.dll","GdipGetImageThumbnail",6},{"gdiplus.dll","GdipCreateBitmapFromGraphics",4},{"gdiplus.dll","GdipCreateBitmapFromGdiDib",3},{"gdiplus.dll","GdipCreateBitmapFromHICON",2},{"gdiplus.dll","GdipCreateHICONFromBitmap",2},{"gdiplus.dll","GdipCreateBitmapFromResource",3},{"gdiplus.dll","GdipGetPropertyCount",2},{"gdiplus.dll","GdipGetPropertyIdList",3},{"gdiplus.dll","GdipGetPropertyItemSize",3},{"gdiplus.dll","GdipGetPropertyItem",4},{"gdiplus.dll","GdipGetPropertySize",3},{"gdiplus.dll","GdipGetAllPropertyItems",4},{"gdiplus.dll","GdipRemovePropertyItem",2},{"gdiplus.dll","GdipSetPropertyItem",2},
         // DrawImage／ImageAttributes／CachedBitmap（gdiplus_draw_image_handlers.inc）。
         {"gdiplus.dll","GdipCreateEffect",2,0,1},{"gdiplus.dll","GdipDeleteEffect",1},{"gdiplus.dll","GdipGetEffectParameterSize",2},{"gdiplus.dll","GdipSetEffectParameters",3},
@@ -206,6 +248,7 @@ std::span<const WindowsServiceDescriptor> gdiplus_service_descriptors(){
 }
 #include "gdiplus_tiff_io.inc"
 #include "gdiplus_metafile_read.inc"
+#include "gdiplus_directdraw_surface.inc"
 std::optional<std::uint32_t> WindowsServices::invoke_gdiplus(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto symbol=service.symbol;
     if(!gdiplus_)gdiplus_=std::make_shared<GdiplusState>();
@@ -239,11 +282,31 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdiplus(GuestState& state,G
         if(symbol=="GdiplusShutdown"){if(g.startups)--g.startups;return finish(0);}
         if(symbol=="GdiplusNotificationHook"){if(!arg(0))return finish(invalid_parameter);memory.store(GuestAddress{arg(0)},pointer_bits,g.next_token++);return finish(ok);}
         if(symbol=="GdiplusNotificationUnhook")return finish(0);
+        if(symbol=="GdipEmfToWmfBits"){
+            const auto emf=gui_.metafiles.find(arg(0));
+            if(!g.startups || emf==gui_.metafiles.end())return finish(0);
+            try{
+                const auto type=gdiplus_meta::emf_image(emf->second.bytes).header.type;
+                if(type==4)return finish(0);
+                const auto bytes=wmf_from_emf(emf->second,u32(3),u32(4),type==5);
+                if(arg(2)){
+                    if(bytes.size()>u32(1))return finish(0);
+                    memory.check(GuestAddress{arg(2)},bytes.size(),Access::Write);
+                    memory.write(GuestAddress{arg(2)},bytes);
+                }
+                return finish(bytes.size());
+            }catch(const MemoryFault&){return finish(0);}
+             catch(const std::logic_error&){return finish(0);}
+             catch(const std::range_error&){return finish(0);}
+             catch(const std::bad_alloc&){return finish(0);}
+        }
         if(!g.startups)return finish(not_initialized);
+#include "gdiplus_directdraw_dispatch.inc"
         if(const auto target=g.image_graphics.find(arg(0));target!=g.image_graphics.end()){
             if(symbol.starts_with("GdipDraw") || symbol.starts_with("GdipFill") || symbol=="GdipGraphicsClear")target->second.dirty=true;
             else if(symbol=="GdipGetDC")target->second.held=true;else if(symbol=="GdipReleaseDC"){target->second.held=false;target->second.dirty=true;}
         }
+#include "gdiplus_metafile_recording.inc"
 #include "gdiplus_metafile_handlers.inc"
 #include "gdiplus_vector_handlers.inc"
 #include "gdiplus_geometry_handlers.inc"
@@ -590,6 +653,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdiplus(GuestState& state,G
             g.graphics[handle]=arg(0);memory.store(GuestAddress{arg(1)},pointer_bits,handle);return finish(ok);
         }
         if(symbol=="GdipDeleteGraphics"){
+            if(std::ranges::any_of(g.playing,[&](const auto& entry){return entry.second.graphics==arg(0);}))return finish(object_busy);
             if(const auto target=g.image_graphics.find(arg(0));target!=g.image_graphics.end()){
                 // 先讓 GPU raster 寫回 DIB backing，再把預乘像素轉回點陣圖本身的格式。
                 auto image=target->second;g.image_graphics.erase(target);copy_back(image);

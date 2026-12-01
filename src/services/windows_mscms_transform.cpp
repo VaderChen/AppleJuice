@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace x64arm {
 namespace {
@@ -64,7 +65,80 @@ std::optional<ColorKind> color_kind(std::uint32_t type){
 // 超出 0..1 的最大距離換成 RESULT（0 在色域內，越大越遠）。
 std::uint8_t gamut_result(const float* values,unsigned channels){
     float excess=0;for(unsigned c=0;c<channels;++c)excess=std::max({excess,-values[c],values[c]-1.0F});
-    if(excess<=1.0F/512)return 0;return static_cast<std::uint8_t>(std::clamp(std::lround(excess*255.0F),1L,255L));
+    if(excess<=1.0F/512)return 0;if(excess>=1)return 255;
+    return static_cast<std::uint8_t>(std::max(std::lround(excess*255.0F),1L));
+}
+enum class WcsData : std::uint32_t { Byte=1, Word, Float, Fixed, Rgb10, Rgb10Xr, Half };
+constexpr std::uint32_t wcs_always=0x00200000, icc_rgb=0x52474220;
+
+bool wcs_supports_profile(const std::vector<std::uint8_t>& bytes){
+    const auto type=icc_u32(bytes,12), space=icc_u32(bytes,16);
+    const auto channels=icc_space_channels(space);
+    return channels && channels<=8 && type!=0x6e6d636c && type!=0x6c696e6b && type!=0x61627374 &&
+           (type!=0x73706163 || space==icc_rgb);
+}
+struct WcsFormat {
+    WcsData type;
+    unsigned channels, stride;
+    bool packed() const {return type==WcsData::Rgb10 || type==WcsData::Rgb10Xr;}
+};
+std::optional<WcsFormat> wcs_format(std::uint32_t type,unsigned channels,std::uint32_t space){
+    if(!channels || channels!=icc_space_channels(space))return std::nullopt;
+    const auto data=static_cast<WcsData>(type);
+    switch(data){
+    case WcsData::Byte:return WcsFormat{data,channels,channels};
+    case WcsData::Word:case WcsData::Fixed:case WcsData::Half:return WcsFormat{data,channels,2*channels};
+    case WcsData::Float:return WcsFormat{data,channels,4*channels};
+    case WcsData::Rgb10:case WcsData::Rgb10Xr:if(space==icc_rgb)return WcsFormat{data,3,4};break;
+    }
+    return std::nullopt;
+}
+template<class T> T wcs_load(const std::uint8_t* p){T v;std::memcpy(&v,p,sizeof v);return v;}
+template<class T> void wcs_store(std::uint8_t* p,T v){std::memcpy(p,&v,sizeof v);}
+void decode_wcs(const WcsFormat& format,const std::uint8_t* data,float* values,unsigned count){
+    const auto samples=count*format.channels;
+    switch(format.type){
+    case WcsData::Byte:for(unsigned i=0;i<samples;++i)values[i]=data[i]/255.0F;break;
+    case WcsData::Word:for(unsigned i=0;i<samples;++i)values[i]=wcs_load<std::uint16_t>(data+i*2)/65535.0F;break;
+    case WcsData::Fixed:for(unsigned i=0;i<samples;++i)values[i]=wcs_load<std::int16_t>(data+i*2)/8192.0F;break;
+    case WcsData::Half:for(unsigned i=0;i<samples;++i)values[i]=wcs_load<_Float16>(data+i*2);break;
+    case WcsData::Float:std::memcpy(values,data,samples*sizeof(float));break;
+    case WcsData::Rgb10:case WcsData::Rgb10Xr:{
+        const bool xr=format.type==WcsData::Rgb10Xr;
+        for(unsigned i=0;i<count;++i){
+            const auto word=wcs_load<std::uint32_t>(data+i*4);
+            for(unsigned c=0;c<3;++c){
+                const float code=static_cast<float>((word>>(10*c))&1023U);
+                values[3*i+c]=xr?(code-384.0F)/510.0F:code/1023.0F;
+            }
+        }
+        break;}
+    }
+}
+int quantize_wcs(float value,int low,int high){
+    if(std::isnan(value))return 0;
+    return static_cast<int>(std::round(std::clamp(value,static_cast<float>(low),static_cast<float>(high))));
+}
+void encode_wcs(const WcsFormat& format,const float* values,std::uint8_t* data,unsigned count,const std::uint8_t* packed_source){
+    const auto samples=count*format.channels;
+    switch(format.type){
+    case WcsData::Byte:for(unsigned i=0;i<samples;++i)data[i]=static_cast<std::uint8_t>(quantize_wcs(values[i]*255,0,255));break;
+    case WcsData::Word:for(unsigned i=0;i<samples;++i)wcs_store(data+i*2,static_cast<std::uint16_t>(quantize_wcs(values[i]*65535,0,65535)));break;
+    case WcsData::Fixed:for(unsigned i=0;i<samples;++i)wcs_store(data+i*2,static_cast<std::int16_t>(quantize_wcs(values[i]*8192,-32768,32767)));break;
+    case WcsData::Half:for(unsigned i=0;i<samples;++i)wcs_store(data+i*2,static_cast<_Float16>(values[i]));break;
+    case WcsData::Float:std::memcpy(data,values,samples*sizeof(float));break;
+    case WcsData::Rgb10:case WcsData::Rgb10Xr:{
+        const bool xr=format.type==WcsData::Rgb10Xr;
+        for(unsigned i=0;i<count;++i){
+            std::uint32_t word=packed_source?(wcs_load<std::uint32_t>(packed_source+i*4)&0xc0000000U):0xc0000000U;
+            for(unsigned c=0;c<3;++c){
+                const float v=values[i*3+c];
+                word|=static_cast<std::uint32_t>(quantize_wcs(xr?v*510+384:v*1023,0,1023))<<(10*c);
+            }
+            wcs_store(data+i*4,word);
+        }
+        break;}
+    }
 }
 std::string ps_number(double value){char text[32];std::snprintf(text,sizeof text,"%.6g",value);return text;}
 // 'curv' 轉成 PostScript 程序：count 0 為恆等、1 為 gamma、表格以 256 點取樣。inverse 時產生編碼方向（線性→裝置）。
@@ -89,6 +163,11 @@ std::span<const WindowsServiceDescriptor> mscms_transform_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"mscms.dll","CreateColorTransformA",4},{"mscms.dll","CreateColorTransformW",4},{"mscms.dll","CreateMultiProfileTransform",6},{"mscms.dll","DeleteColorTransform",1},
         {"mscms.dll","TranslateColors",6},{"mscms.dll","TranslateBitmapBits",11},{"mscms.dll","CheckColors",5},{"mscms.dll","CheckBitmapBits",9},{"mscms.dll","GetCMMInfo",2},
+        {"gdi32.dll","CheckColorsInGamut",4},{"gdi32.dll","ColorCorrectPalette",4},
+        {"gdi32.dll","ColorMatchToTarget",3},
+        {"win32u.dll","NtGdiCreateColorTransform",8},{"win32u.dll","NtGdiDeleteColorTransform",2},
+        {"win32u.dll","NtGdiCheckBitmapBits",8},{"win32u.dll","NtGdiColorCorrectPalette",6},
+        {"mscms.dll","WcsTranslateColors",10},{"mscms.dll","WcsCheckColors",7},
         {"mscms.dll","CreateDeviceLinkProfile",7},{"mscms.dll","ConvertColorNameToIndex",4},{"mscms.dll","ConvertIndexToColorName",4},{"mscms.dll","GetNamedProfileInfo",2},
         {"mscms.dll","GetPS2ColorRenderingIntent",4},{"mscms.dll","GetPS2ColorSpaceArray",6},{"mscms.dll","GetPS2ColorRenderingDictionary",5},
         {"mscms.dll","GenerateCopyFilePaths",9},{"mscms.dll","SpoolerCopyFileEvent",3},
@@ -102,9 +181,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_mscms_transform(GuestState&
     auto& opened=icm_profiles();IcmStore store(*this,state,memory);
     const auto profile=[&](std::uint64_t handle){const auto found=opened.profiles.find(handle);return found==opened.profiles.end()?nullptr:&found->second;};
     // 設定檔序列 → 轉換：輸入取第一個設定檔的資料色彩空間；輸出取最後一個（device link 為其 PCS 欄位）。
-    const auto build=[&](const std::vector<std::vector<std::uint8_t>>& sequence,const std::vector<std::uint32_t>& intents)->std::optional<IcmProfiles::Transform>{
+    const auto build=[&](const std::vector<std::vector<std::uint8_t>>& sequence,const std::vector<std::uint32_t>& intents,std::uint32_t flags=0)->std::optional<IcmProfiles::Transform>{
         if(sequence.empty() || sequence.size()>16){last_error_=87;return std::nullopt;}
         IcmProfiles::Transform transform;transform.input_space=icc_u32(sequence.front(),16);
+        transform.wcs=(flags&wcs_always)!=0;
+        if(transform.wcs && !std::all_of(sequence.begin(),sequence.end(),wcs_supports_profile)){
+            last_error_=icm_error_invalid_profile;return std::nullopt;
+        }
         const bool link=sequence.size()==1 && icc_u32(sequence.front(),12)==0x6c696e6b;transform.output_space=link?icc_u32(sequence.front(),20):icc_u32(sequence.back(),16);
         transform.input=icc_space_channels(transform.input_space);transform.output=icc_space_channels(transform.output_space);
         if(!transform.input || !transform.output){last_error_=icm_error_invalid_profile;return std::nullopt;}
@@ -126,30 +209,61 @@ std::optional<std::uint32_t> WindowsServices::invoke_mscms_transform(GuestState&
         if(!buffer)return finish(1);if(capacity<bytes.size())return fail(122);memory.write(GuestAddress{buffer},bytes);return finish(1);
     };
     try{
+#include "windows_gdi_icm_transform.inc"
         if(name.starts_with("CreateColorTransform")){
             // {LOGCOLORSPACE*, hDestProfile, hTargetProfile, dwFlags}：來源由 LOGCOLORSPACE 產生（有 lcsFilename 時讀該設定檔），目標設定檔用於模擬。
             const bool wide=name.ends_with('W');if(!arg(0) || !arg(1))return fail(87);
             std::array<std::uint32_t,17> fields{};for(unsigned i=0;i<17;++i)fields[i]=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(0)+i*4},32));if(fields[0]!=0x50534f43)return fail(87);
             const auto file=wide?read_utf16(memory,GuestAddress{arg(0)+68},259):ansi_to_utf16(read_ansi(memory,arg(0)+68,259));
-            std::vector<std::uint8_t> source;
-            if(!file.empty()){const auto bytes=store.read_profile(icm_profile_path(file));if(!bytes)return finish(0);source=*bytes;}
-            else {IccRgbParameters parameters;
-                if(fields[3]==lcs_srgb || fields[3]==lcs_windows_color_space)parameters=icc_srgb_parameters();
-                else if(fields[3]==lcs_calibrated_rgb){for(unsigned c=0;c<3;++c)for(unsigned i=0;i<3;++i)parameters.colorants[c][i]=static_cast<std::int32_t>(fields[5+c*3+i])/1073741824.0;
-                    for(unsigned i=0;i<3;++i){parameters.gamma[i]=fields[14+i]/65536.0;if(parameters.gamma[i]<=0)return fail(87);parameters.white[i]=parameters.colorants[0][i]+parameters.colorants[1][i]+parameters.colorants[2][i];}}
-                else return fail(87);source=icc_rgb_profile(parameters);}
-            const std::uint32_t intent=fields[4]==1?2U:fields[4]==2?1U:fields[4]==8?3U:0U;
-            std::vector<std::vector<std::uint8_t>> sequence{source};
+            auto source=file.empty()?icc_logical_rgb(fields):store.read_profile(icm_profile_path(file));
+            if(!source)return file.empty()?fail(87):finish(0);
+            const auto intent=icc_rendering_intent(fields[4]);
+            std::vector<std::vector<std::uint8_t>> sequence;sequence.push_back(std::move(*source));
             if(arg(2)){const auto* target=profile(arg(2));if(!target)return fail(6);sequence.push_back(icc_build(target->model));}
             const auto* dest=profile(arg(1));if(!dest)return fail(6);sequence.push_back(icc_build(dest->model));
-            auto transform=build(sequence,{intent});if(!transform)return finish(0);return finish(keep(std::move(*transform)));
+            auto transform=build(sequence,{intent},d(3));if(!transform)return finish(0);return finish(keep(std::move(*transform)));
         }
         if(name=="CreateMultiProfileTransform"){
             // {pahProfiles, nProfiles, padwIntent, nIntents, dwFlags, indexPreferredCMM}。
             std::vector<std::vector<std::uint8_t>> sequence;std::vector<std::uint32_t> intents;if(!handles(arg(0),d(1),arg(2),d(3),sequence,intents))return finish(0);
-            auto transform=build(sequence,intents);if(!transform)return finish(0);return finish(keep(std::move(*transform)));
+            if((d(4)&wcs_always) && (d(1)>10 || !d(3) || (d(3)!=1 && d(3)!=d(1) && d(3)!=d(1)-1)))return fail(87);
+            auto transform=build(sequence,intents,d(4));if(!transform)return finish(0);return finish(keep(std::move(*transform)));
         }
         if(name=="DeleteColorTransform")return opened.transforms.erase(arg(0))?finish(1):fail(6);
+        if(name=="WcsTranslateColors" || name=="WcsCheckColors"){
+            const auto* transform=transform_of(arg(0));
+            if(!transform)return fail(6);
+            if(!transform->wcs)return fail(2020);
+            const bool check=name=="WcsCheckColors";
+            const auto input=wcs_format(d(3),d(2),transform->input_space);
+            const auto output=check?std::optional<WcsFormat>{}:wcs_format(d(7),d(6),transform->output_space);
+            if(!input || (!check && !output))return fail(87);
+            const auto count=d(1);
+            const std::uint64_t input_bytes=std::uint64_t{count}*input->stride;
+            const unsigned stride=check?1:output->stride;
+            const std::uint64_t result_size=std::uint64_t{count}*stride;
+            if(input_bytes>d(4) || (!check && result_size>d(8)))return fail(122);
+            if(!count)return finish(1);
+            const auto src=arg(5),dst=arg(check?6:9);
+            if(!src || !dst)return fail(87);
+            memory.check(GuestAddress{src},input_bytes,Access::Read);
+            memory.check(GuestAddress{dst},result_size,Access::Write);
+            // ColorSync 每次處理一批；整個結果完成後寫回，以支援重疊及共用映射。
+            const auto batch=std::min(count,4096U);
+            std::vector<std::uint8_t> raw(batch*input->stride),result(result_size);
+            std::vector<float> values(batch*transform->input),translated(batch*transform->output);
+            for(std::uint64_t offset=0;offset<count;offset+=batch){
+                const auto n=static_cast<unsigned>(std::min<std::uint64_t>(batch,count-offset));
+                memory.read(GuestAddress{src+offset*input->stride},std::span(raw).first(n*input->stride));
+                decode_wcs(*input,raw.data(),values.data(),n);
+                if(!native_color_convert(*transform->native,n,transform->input,values.data(),transform->output,translated.data(),true))return fail(icm_error_invalid_cmm);
+                auto* dest=result.data()+offset*stride;
+                if(check){
+                    for(unsigned i=0;i<n;++i)dest[i]=gamut_result(translated.data()+i*transform->output,transform->output);
+                }else encode_wcs(*output,translated.data(),dest,n,input->packed()?raw.data():nullptr);
+            }
+            memory.write(GuestAddress{dst},result);return finish(1);
+        }
         if(name=="GetCMMInfo"){
             // 內建 Windows CMM（'Win '）；描述與圖示沒有資源，回 0。
             if(arg(0) && !transform_of(arg(0)))return fail(6);

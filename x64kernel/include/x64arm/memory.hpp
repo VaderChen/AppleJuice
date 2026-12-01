@@ -177,6 +177,8 @@ public:
     bool prepare_native_mmu(bool allow_shared,bool exact_layout);
     // 只在映射重建後更新；獨立 backing 共宿主頁或寫入 COW／程式碼需要一般存取模式。
     bool native_mmu_direct_complete() const noexcept {return native_mmu_complete_;}
+    // RWX 寫入過頻而改走受檢存取的程序：寫入速率降回低檔後恢復直接存取。只由協調者呼叫。
+    void rwx_policy_tick() const noexcept;
     // 只在重建／派送邊界核對；讀取別名不得額外涵蓋客體空洞或混合權限。
     // 未映射的宿主頁可由精確故障恢復處理，不要求所有合法讀取都有別名。
     bool native_mmu_precise_reads() const noexcept {
@@ -422,6 +424,10 @@ private:
     void mark_native_mmu_dirty(std::uint64_t first,std::uint64_t last) noexcept;
     void rebuild_native_mmu(std::uint64_t first,std::uint64_t last,bool allow_shared,bool fresh);
     bool native_mmu_attempted_{},native_mmu_shared_{},native_mmu_complete_{},native_mmu_direct_{};
+    // RWX 頁的寫入持續過於頻繁時改走受檢存取（見 record_executable_write）：視窗起點、視窗內次數、連續超標的視窗數。
+    // 切換後寫入速率降回低檔並持續數秒就恢復直接存取（rwx_policy_tick，由引擎在評估存取模式時呼叫；次數有上限）。
+    mutable bool rwx_checked_{};mutable std::uint64_t rwx_window_start_{},rwx_window_writes_{};mutable unsigned rwx_hot_windows_{};
+    mutable std::uint64_t rwx_cool_start_{},rwx_cool_writes_{};mutable unsigned rwx_cool_windows_{},rwx_restores_{};
     void update_native_mmu_completeness() noexcept;
     void initialize_direct_cache();
     void invalidate_direct_pages(GuestAddress,std::uint64_t) noexcept;

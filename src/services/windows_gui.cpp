@@ -6,6 +6,7 @@
 #include "service_callback_task.hpp"
 #include "windows_input_layout.hpp"
 #include "x64arm/windows_services.hpp"
+#include "windows_icm_store.hpp"
 #include "gui_lifecycle_trace.hpp"
 #include "gui_paint_region.hpp"
 #include "x64arm/windows_geometry.hpp"
@@ -284,7 +285,7 @@ void WindowsServices::erase_window(std::uint64_t handle,bool destroy_menus) {
     gui_.shell_browsers.erase(handle);
     gui_.shell_open_with.erase(handle);
     if(gui_.appbars.erase(handle))notify_appbars(1);
-    gui_.drag_lists.erase(handle);gui_.drag_insertions.erase(handle);
+    gui_.drag_lists.erase(handle);remove_drag_insertion(handle);
     if(gui_.clipboard_owner==handle){gui_.clipboard_owner=0;
         std::erase_if(gui_.clipboard,[](const auto& entry){return !entry.second;});
         std::erase_if(gui_.clipboard_order,[&](auto format){return !gui_.clipboard.contains(format);});
@@ -292,7 +293,7 @@ void WindowsServices::erase_window(std::uint64_t handle,bool destroy_menus) {
     }
     gui_.clipboard_listeners.erase(handle);gui_.clipboard_viewers.erase(handle);for(auto& [id,station]:gui_.station_namespaces){(void)id;station.clipboard_listeners.erase(handle);station.clipboard_viewers.erase(handle);}
     if(const auto dc=gui_.contexts.find(dc_base+handle);dc!=gui_.contexts.end() && dc->second.acquisition_region)gui_.regions.erase(dc->second.acquisition_region);
-    gui_.saved_contexts.erase(dc_base+handle);gui_.contexts.erase(dc_base+handle);gui_.dc_objects.erase(dc_base+handle);std::erase_if(gui_.scroll_info,[&](const auto& entry){return entry.first.first==handle;});gui_.system_menus.erase(handle);
+    gui_.saved_contexts.erase(dc_base+handle);erase_gui_dc(dc_base+handle);gui_.dc_objects.erase(dc_base+handle);std::erase_if(gui_.scroll_info,[&](const auto& entry){return entry.first.first==handle;});gui_.system_menus.erase(handle);
     if(gui_.focus==handle)gui_.focus=0;if(gui_.active==handle){gui_.active=0;present_gui_cursor();}if(gui_.capture==handle)gui_.capture=0;
     // Shell hook：被銷毀的登錄視窗不再收件；工作列視窗立即通知其他登錄視窗（之後的比對不會重複）。
     gui_.shell_hook_windows.erase(handle);
@@ -615,6 +616,12 @@ void WindowsServices::pump_gui(GuestMemory& memory, bool wait,std::uint64_t wait
     }
     trace.next("mouse_tracking_after");pump_mouse_tracking();
 }
+void WindowsServices::append_window_event(std::vector<GuestCallback>& callbacks,std::uint64_t window,WindowObjectEvent kind){
+    const auto event=static_cast<std::uint32_t>(kind);
+    if(std::any_of(gui_.event_hooks.begin(),gui_.event_hooks.end(),[&](const auto& item){
+        return item.second.minimum<=event && event<=item.second.maximum;
+    }))callbacks.push_back({resolve("user32.dll","NotifyWinEvent").value,{event,window,0,0}});
+}
 void WindowsServices::destroy_window(GuestState& state, GuestMemory& memory, std::uint64_t handle, bool default_proc) {
     auto& window = gui_.windows.at(handle);
     if (window.destroying) { complete_call(state,memory,0); return; }
@@ -624,6 +631,7 @@ void WindowsServices::destroy_window(GuestState& state, GuestMemory& memory, std
         callbacks=activate_mdi(window.parent,next_mdi_child(window.parent,handle,false),memory);
     if(gui_.clipboard_owner==handle && !gui_.clipboard_ole_object && std::any_of(gui_.clipboard.begin(),gui_.clipboard.end(),[](const auto& entry){return !entry.second;}))
         callbacks.push_back({resolve("user32.dll","SendMessageW").value,{handle,0x306,0,0}});
+    append_window_event(callbacks,handle,WindowObjectEvent::Destroy);
     callbacks.push_back({resolve("internal-window","NotifyDestruction").value,{handle}});
     start_callbacks(state, memory, std::move(callbacks), default_proc ? Continuation::GuiDestroyDefault : Continuation::GuiDestroy, handle);
 }
@@ -1169,8 +1177,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, Gues
                     if(window.visible && next!=2)invalidate_window(handle);
                     const bool size_changed=window.visible && (next!=previous || window.initial_size_pending);
                     window.initial_size_pending=false;
+                    std::vector<GuestCallback> callbacks;
                     if(size_changed && window.procedure){const auto packed=next==2?0:(window.width&65535U)|((window.height&65535U)<<16);
-                        start_callbacks(state,memory,{{window.procedure,{handle,5,next==2?1U:next==3?2U:0U,packed}},{window.procedure,{handle,3,0,gui_move_lparam(window)}}},Continuation::Return,result);return std::nullopt;}
+                        callbacks={{window.procedure,{handle,5,next==2?1U:next==3?2U:0U,packed}},{window.procedure,{handle,3,0,gui_move_lparam(window)}}};}
+                    if((result!=0)!=window.visible)append_window_event(callbacks,handle,window.visible?WindowObjectEvent::Show:WindowObjectEvent::Hide);
+                    if(next!=previous)append_window_event(callbacks,handle,WindowObjectEvent::Location);
+                    if(!callbacks.empty()){start_callbacks(state,memory,std::move(callbacks),Continuation::Return,result);return std::nullopt;}
                 }
             } else if (symbol == "DestroyWindow") { detail::trace_gui_lifecycle(symbol,gui_,process_id(),threads_.current,handle);if(window.thread!=threads_.current)fail(5);else {destroy_window(state,memory,handle,false);return std::nullopt;} }
             else if (symbol == "UpdateWindow") {
@@ -1272,7 +1284,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, Gues
                 if(region==client && !region.empty())window.drawing.clear();
                 window.invalid=false;window.update_region.reset();window.paint_erase=false;window.internal_paint=false;
                 auto& dc=gui_.contexts[dc_base+handle];
-                if(dc.window_frame){dc=GuiDc{};gui_.dc_objects[dc_base+handle]=0xb011;}
+                if(dc.window_frame){if(icm_profiles_)icm_profiles_->release_dc(dc_base+handle);dc=GuiDc{};gui_.dc_objects[dc_base+handle]=0xb011;}
                 dc.application_clip.reset();dc.meta_clip.reset();dc.paint_clip=region;gui_refresh_dc_clip(dc);
                 std::erase_if(gui_.queue,[&](const auto& msg){return msg.window==handle && msg.message==15;});result=dc_base+handle;
                 if(erase && window.procedure){start_callbacks(state,memory,{{window.procedure,{handle,0x14,result,0}}},Continuation::GuiBeginPaint,arg(1));return std::nullopt;}

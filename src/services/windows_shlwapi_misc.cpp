@@ -134,7 +134,8 @@ std::span<const WindowsServiceDescriptor> shlwapi_misc_service_descriptors(){
         {"shell32.dll","SHSetInstanceExplorer",1},{"shell32.dll","SHGetInstanceExplorer",1},{"shlwapi.dll","_SHGetInstanceExplorer",1},
         {"shlwapi.dll","SHIsChildOrSelf",2},{"shlwapi.dll","SHSendMessageBroadcastA",3,0,0,0x1},{"shlwapi.dll","SHSendMessageBroadcastW",3,0,0,0x1},
         {"internal-thread-ref","QueryInterface",3},{"internal-thread-ref","AddRef",1},{"internal-thread-ref","Release",1},
-        {"shlwapi.dll","SHCreateThread",4,0,0,0x4},{"internal-shell-thread","Start",1},
+        {"shlwapi.dll","SHCreateThread",4,0,0,0x4},{"shlwapi.dll","SHCreateThreadWithHandle",5,0,0,0x4},
+        {"internal-shell-thread","Start",1},
         {"shlwapi.dll","SHFormatDateTimeA",4,0,0,0x8},{"shlwapi.dll","SHFormatDateTimeW",4,0,0,0x8},
         {"shlwapi.dll","SHMessageBoxCheckA",6,0,0,0x18},{"shlwapi.dll","SHMessageBoxCheckW",6,0,0,0x18},
         {"shlwapi.dll","ShellMessageBoxA",5,0,0,0x10,true},{"shlwapi.dll","ShellMessageBoxW",5,0,0,0x10,true},
@@ -1192,7 +1193,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_shlwapi_misc(GuestState& st
             }
             co_return finish(0);
         }
-        const auto slot=temporary.allocate(16);if(!slot)co_return finish(0x8007000eU);
+        const bool shell_thread=symbol=="SHCreateThread" || symbol=="SHCreateThreadWithHandle";
+        const auto slot=temporary.allocate(16);if(!slot)co_return finish(shell_thread?0:0x8007000eU);
         const auto guid=[&](const Iid& iid){const auto at=temporary.allocate(16);if(at)m.write(GuestAddress{at},iid);return at;};
         const auto take=[&]{const auto value=m.load(GuestAddress{slot},bits);m.store(GuestAddress{slot},bits,0);return value;};
         if(symbol=="#355"){
@@ -1635,35 +1637,64 @@ std::optional<std::uint32_t> WindowsServices::invoke_shlwapi_misc(GuestState& st
             const auto result=co_await service_callback::call(entry("user32.dll","MessageBoxW"),{call(1),shown,caption,static_cast<std::uint32_t>(call(4))});
             if(message)(void)co_await service_callback::call(entry("kernel32.dll","LocalFree"),{message});co_return finish(result);
         }
-        if(symbol=="SHCreateThread"){
+        if(shell_thread){
             // (ThreadProc, pData, CTF_*, Callback)：新執行緒先執行 Callback，呼叫端等它結束後返回，再執行 ThreadProc。
             // INSIST 1：無法建立時同步執行；THREAD_REF 2：新執行緒持有呼叫端的執行緒參照（呼叫端沒有時失敗）；PROCESS_REF 4：持有 Explorer 參照；
             // COINIT_STA 8／COINIT_MTA 0x1000／OLEINITIALIZE 0x800；FREELIBANDEXIT 0x10：持有 ThreadProc 所在模組並以 FreeLibraryAndExitThread 結束；
             // REF_COUNTED 0x20：新執行緒以 SHCreateThreadRef 物件為執行緒參照，ThreadProc 結束後抽取訊息直到參照歸零。
-            const auto proc=call(0),data=call(1),callback=call(3);const auto flags=static_cast<std::uint32_t>(call(2));if(!proc)co_return finish(0);
+            const auto proc=call(0),data=call(1),callback=call(3);
+            const auto flags=static_cast<std::uint32_t>(call(2));
+            const auto output=symbol=="SHCreateThreadWithHandle"?call(4):0;
+            if(output)m.store(GuestAddress{output},bits,0);
+            if(!proc || ((flags&1U) && callback))co_return finish(0);
+            const auto wait_data=temporary.allocate(64);
+            if(!wait_data)co_return finish(0);
             std::uint64_t thread_ref=0,process_ref=0,module=0;
             if(flags&2U){const auto found=shell_thread_refs_.find(threads_.current);if(found==shell_thread_refs_.end())co_return finish(0);thread_ref=found->second;(void)co_await service_callback::call(method(thread_ref,1),{thread_ref});}
             if((flags&4U) && shell_instance_explorer_){process_ref=m.load(GuestAddress{shell_instance_explorer_},bits);if(process_ref)(void)co_await service_callback::call(method(process_ref,1),{process_ref});}
-            if(flags&0x10U){m.store(GuestAddress{slot},bits,0);if(co_await service_callback::call(entry("kernel32.dll","GetModuleHandleExW"),{4,proc,slot}))module=take();}
-            const auto context=allocate_heap(m,80);const auto event=context?handle_of(co_await service_callback::call_value(entry("kernel32.dll","CreateEventW"),{0,1,0,0})):0;
+            // Vista 起預設保留執行緒程序所屬模組，CTF_NOADDREFLIB 可明確關閉。
+            if(!(flags&0x2000U)){m.store(GuestAddress{slot},bits,0);if(co_await service_callback::call(entry("kernel32.dll","GetModuleHandleExW"),{4,proc,slot}))module=take();}
+            const auto layout=(flags&0x400U)?handle_of(co_await service_callback::call_value(entry("user32.dll","GetKeyboardLayout"),{0})):0;
+            const auto redirection=wow64_fs_redirection_.find(threads_.current);
+            const bool inherit_disabled=(flags&0x100U) && redirection!=wow64_fs_redirection_.end() && redirection->second;
+            const auto context=allocate_heap(m,88);const auto event=context?handle_of(co_await service_callback::call_value(entry("kernel32.dll","CreateEventW"),{0,1,0,0})):0;
             std::uint64_t thread=0;
             if(context && event){
-                for(unsigned i=0;i<10;++i)m.store(GuestAddress{context+i*8},64,0);
                 m.store(GuestAddress{context},64,proc);m.store(GuestAddress{context+8},64,data);m.store(GuestAddress{context+16},64,flags);m.store(GuestAddress{context+24},64,callback);
                 m.store(GuestAddress{context+32},64,event);m.store(GuestAddress{context+40},64,thread_ref);m.store(GuestAddress{context+48},64,process_ref);m.store(GuestAddress{context+56},64,module);
+                m.store(GuestAddress{context+64},64,0);m.store(GuestAddress{context+72},64,layout);m.store(GuestAddress{context+80},64,inherit_disabled);
                 thread=handle_of(co_await service_callback::call_value(entry("kernel32.dll","CreateThread"),{0,0,resolve("internal-shell-thread","Start").value,context,0,0}));
             }
-            if(thread){(void)co_await service_callback::call(entry("kernel32.dll","WaitForSingleObject"),{event,UINT32_MAX});
-                (void)co_await service_callback::call(entry("kernel32.dll","CloseHandle"),{thread});(void)co_await service_callback::call(entry("kernel32.dll","CloseHandle"),{event});co_return finish(1);}
+            if(thread){
+                m.store(GuestAddress{slot},bits,event);m.store(GuestAddress{slot+size},bits,thread);
+                const auto apartment=com_apartment(threads_.current);
+                if(flags&0x200U){
+                    (void)co_await service_callback::call(entry("kernel32.dll","WaitForMultipleObjects"),{2,slot,0,UINT32_MAX});
+                }else if((flags&0x40U) && apartment && *apartment){
+                    (void)co_await service_callback::call(entry("ole32.dll","CoWaitForMultipleHandles"),{8,UINT32_MAX,2,slot,wait_data});
+                }else{
+                    // 僅分派同步傳送的訊息，呼叫端佇列中的一般張貼訊息仍留給應用程式。
+                    while(static_cast<std::uint32_t>(co_await service_callback::call(entry("user32.dll","MsgWaitForMultipleObjectsEx"),{2,slot,UINT32_MAX,0x40,4}))==2)
+                        (void)co_await service_callback::call(entry("user32.dll","PeekMessageW"),{wait_data,0,0,0,0x00400000});
+                }
+                (void)co_await service_callback::call(entry("kernel32.dll","CloseHandle"),{event});
+                if(output){
+                    try{m.store(GuestAddress{output},bits,thread);}
+                    catch(const MemoryFault&){(void)nested_service(s,m,"kernel32.dll","CloseHandle",{thread});throw;}
+                }else (void)co_await service_callback::call(entry("kernel32.dll","CloseHandle"),{thread});
+                co_return finish(1);
+            }
             if(event)(void)co_await service_callback::call(entry("kernel32.dll","CloseHandle"),{event});if(context)(void)free_heap(m,context,s);
             if(thread_ref)(void)co_await service_callback::call(method(thread_ref,2),{thread_ref});if(process_ref)(void)co_await service_callback::call(method(process_ref,2),{process_ref});
             if(module)(void)co_await service_callback::call(entry("kernel32.dll","FreeLibrary"),{module});
             if(!(flags&1U))co_return finish(0);
-            if(callback)(void)co_await service_callback::call(callback,{data});(void)co_await service_callback::call(proc,{data});co_return finish(1);
+            (void)co_await service_callback::call(proc,{data});co_return finish(1);
         }
         if(service.family=="internal-shell-thread"){
             const auto context=call(0);const auto field=[&](unsigned index){return m.load(GuestAddress{context+index*8},64);};
             const auto proc=field(0),data=field(1),callback=field(3),event=field(4),thread_ref=field(5),process_ref=field(6),module=field(7);const auto flags=static_cast<std::uint32_t>(field(2));
+            if(field(10))wow64_fs_redirection_[threads_.current]=true;
+            if(const auto layout=field(9);layout)(void)co_await service_callback::call(entry("user32.dll","ActivateKeyboardLayout"),{layout,0});
             bool com=false,ole=false;
             if(flags&0x800U)ole=!failed(status(co_await service_callback::call(entry("ole32.dll","OleInitialize"),{0})));
             else if(flags&0x1008U)com=!failed(status(co_await service_callback::call(entry("ole32.dll","CoInitializeEx"),{0,(flags&8U)?2U:0U})));
@@ -1671,7 +1702,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_shlwapi_misc(GuestState& st
             std::uint64_t counted=0,counted_event=0;const auto count=context+64;
             if(flags&0x20U){counted_event=handle_of(co_await service_callback::call_value(entry("kernel32.dll","CreateEventW"),{0,1,0,0}));
                 m.store(GuestAddress{slot},bits,0);if(counted_event && !failed(status(co_await service_callback::call(resolve("shlwapi.dll","SHCreateThreadRef").value,{count,slot})))){
-                    counted=take();m.store(GuestAddress{counted+2*size},bits,counted_event);if(!thread_ref)shell_thread_refs_[threads_.current]=counted;}}
+                    counted=take();m.store(GuestAddress{counted+2*size},bits,counted_event);shell_thread_refs_[threads_.current]=counted;}}
             if(callback)(void)co_await service_callback::call(callback,{data});
             (void)co_await service_callback::call(entry("kernel32.dll","SetEvent"),{event});
             const auto result=static_cast<std::uint32_t>(co_await service_callback::call(proc,{data}));
@@ -1686,9 +1717,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_shlwapi_misc(GuestState& st
                         while(co_await service_callback::call(entry("user32.dll","PeekMessageW"),{message,0,0,0,1})){
                             (void)co_await service_callback::call(entry("user32.dll","TranslateMessage"),{message});(void)co_await service_callback::call(entry("user32.dll","DispatchMessageW"),{message});}
                     }}
-                (void)co_await service_callback::call(entry("kernel32.dll","CloseHandle"),{counted_event});
             }
-            if(thread_ref)if(const auto found=shell_thread_refs_.find(threads_.current);found!=shell_thread_refs_.end() && found->second==thread_ref){shell_thread_refs_.erase(found);(void)co_await service_callback::call(method(thread_ref,2),{thread_ref});}
+            if(counted_event)(void)co_await service_callback::call(entry("kernel32.dll","CloseHandle"),{counted_event});
+            if(thread_ref){
+                if(counted)(void)co_await service_callback::call(method(thread_ref,2),{thread_ref});
+                else if(const auto found=shell_thread_refs_.find(threads_.current);found!=shell_thread_refs_.end() && found->second==thread_ref){
+                    shell_thread_refs_.erase(found);(void)co_await service_callback::call(method(thread_ref,2),{thread_ref});
+                }
+            }
             if(process_ref)(void)co_await service_callback::call(method(process_ref,2),{process_ref});
             if(com)(void)co_await service_callback::call(entry("ole32.dll","CoUninitialize"),{});if(ole)(void)co_await service_callback::call(entry("ole32.dll","OleUninitialize"),{});
             (void)free_heap(m,context,s);

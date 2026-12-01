@@ -164,7 +164,15 @@ std::uint32_t WindowsServices::receive_remote_raster(GuestMemory& memory,std::ui
         std::vector<std::uint8_t> bytes(static_cast<std::size_t>(values[1]));if(!transfer_bytes(descriptor,bytes.data(),bytes.size(),false))return 13;
         RasterPacket packet;std::memcpy(&packet,bytes.data(),sizeof(packet));
         if(packet.magic!=RasterPacket{}.magic || packet.version!=1 || packet.excludes>65536 || packet.clipped>1 ||
-           packet.opaque>1 || packet.monochrome>1 || packet.operation>255 || packet.stretch<1 || packet.stretch>4 || !gui_valid_transform(packet.transform))return 13;
+           packet.opaque>1 || packet.monochrome>1 || (packet.operation & ~(255U | RasterBlit::repeat_source)) ||
+           packet.stretch<1 || packet.stretch>4 || !gui_valid_transform(packet.transform))return 13;
+        if(packet.operation & RasterBlit::repeat_source){
+            for(unsigned axis=0;axis<2;++axis){
+                const auto length=std::int64_t{packet.destination[axis+2]}-packet.destination[axis];
+                if(length<=0 || length>INT32_MAX || packet.source[axis]<0 || packet.source[axis+2]<=packet.source[axis] ||
+                   static_cast<std::uint32_t>(packet.source[axis+2])>(axis?packet.height:packet.width))return 13;
+            }
+        }
         const auto pixels=pixel_count(packet.width,packet.height),pattern_pixels=pixel_count(packet.pattern_width,packet.pattern_height);
         if(sizeof(packet)+std::uint64_t{packet.excludes}*sizeof(GuiRect)+(pixels+pattern_pixels)*4!=bytes.size())return 13;
         if(((packet.operation^(packet.operation>>2))&0x33U) && !pixels)return 13;

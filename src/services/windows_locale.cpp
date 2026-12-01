@@ -955,7 +955,7 @@ std::span<const WindowsServiceDescriptor> locale_service_descriptors(){
         {"kernel32.dll","GetCurrencyFormatA",6},{"kernel32.dll","GetCurrencyFormatW",6},{"kernel32.dll","GetCurrencyFormatEx",6},
         {"kernel32.dll","GetDateFormatA",6},{"kernel32.dll","GetDateFormatW",6},{"kernel32.dll","GetDateFormatEx",7},
         {"kernel32.dll","GetTimeFormatA",6},{"kernel32.dll","GetTimeFormatW",6},{"kernel32.dll","GetTimeFormatEx",6},
-        {"kernel32.dll","ConvertDefaultLocale",1},{"kernel32.dll","CompareStringA",6},{"kernel32.dll","LCMapStringA",6},{"kernel32.dll","GetStringTypeA",5},{"kernel32.dll","GetStringTypeExA",5},{"kernel32.dll","CompareStringW",6},{"kernel32.dll","CompareStringEx",9},{"kernel32.dll","CompareStringOrdinal",5},
+        {"kernel32.dll","ConvertDefaultLocale",1},{"kernel32.dll","CompareStringA",6},{"kernel32.dll","LCMapStringA",6},{"kernel32.dll","GetStringTypeA",5},{"kernel32.dll","GetStringTypeExA",5},{"kernel32.dll","CompareStringW",6},{"kernel32.dll","CompareStringEx",9},{"kernel32.dll","CompareStringOrdinal",5,0,0,0x1a},
         {"kernel32.dll","LCMapStringW",6},{"kernel32.dll","LCMapStringEx",9},
         {"kernel32.dll","FoldStringA",5},{"kernel32.dll","FoldStringW",5},
         {"kernel32.dll","VerLanguageNameA",3},{"kernel32.dll","VerLanguageNameW",3},

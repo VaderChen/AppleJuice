@@ -1,3 +1,14 @@
+if(const auto* entry=concrt_queue::vector_operation(name)){
+    if(entry->native.empty()){
+        const auto reason=call(x86_?0U:1U);
+        if(reason>2)return finish(0);
+        throw_concrt_vector_exception(state,memory,service,static_cast<unsigned>(reason));
+    }else{
+        const auto base=callback_return_.value+concrt_queue::image_offset;
+        state.rip=GuestAddress{base+runtime_.builtin_images.at(base).export_names.at(std::string(name))};
+    }
+    return std::nullopt;
+}
 // _Concurrent_queue_base_v4 的佇列操作由客體常式映像承接（guest_concrt_queue.c），匯入直接綁定到映像；
 // 宿主只提供 _Internal_throw_exception：MSVC 行為是拋出 std::bad_alloc（衍生類別配置分頁失敗時呼叫）。
 if (service.family == "concrt140.dll" && name.find("@_Concurrent_queue_base_v4@") != name.npos) {

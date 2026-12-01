@@ -20,6 +20,7 @@
 #include "registry_hive.hpp"
 #include "registry_native_status.hpp"
 #include "registry_text_view.hpp"
+#include "guest_registry_batch.h"
 #include "apphelp_cache_store.hpp"
 #include "apphelp_environment.hpp"
 #include "apphelp_sdb.hpp"
@@ -56,6 +57,7 @@ void WindowsServices::set_registry_file(std::filesystem::path path) {
 }
 std::span<const WindowsServiceDescriptor> registry_service_descriptors() {
     static constexpr WindowsServiceDescriptor table[]{
+        {"applejuice-registry.dll","ApplyRegistryChanges",3,0,0,0x6},
         {"advapi32.dll","GetCurrentHwProfileA",1},{"advapi32.dll","GetCurrentHwProfileW",1},
         {"advapi32.dll","RegDisablePredefinedCache",0},{"advapi32.dll","RegDisablePredefinedCacheEx",0},{"advapi32.dll","RegOpenCurrentUser",2,0,0,0x1},
         {"advapi32.dll","RegGetKeySecurity",4,0,0,0x2},{"advapi32.dll","RegSetKeySecurity",3,0,0,0x2},
@@ -79,6 +81,10 @@ std::span<const WindowsServiceDescriptor> registry_service_descriptors() {
         {"advapi32.dll","RegDeleteTreeA",2},{"advapi32.dll","RegDeleteTreeW",2},
         {"advapi32.dll","RegRenameKey",3},{"advapi32.dll","RegLoadAppKeyA",5,0,0,0x1c},{"advapi32.dll","RegLoadAppKeyW",5,0,0,0x1c},{"advapi32.dll","RegOpenUserClassesRoot",4,0,0,0x6},{"advapi32.dll","RegOverridePredefKey",2},
         {"internal-shell-registry","SHGetValueGoodBootA",6},{"internal-shell-registry","SHGetValueGoodBootW",6},
+        {"shlwapi.dll","SHRegGetValueA",7,0,0,0x8},{"shlwapi.dll","SHRegGetValueW",7,0,0,0x8},
+        {"shlwapi.dll","SHRegGetValueFromHKCUHKLM",6,0,0,0x4},
+        {"shlwapi.dll","SHRegGetBoolValueFromHKCUHKLM",3,0,0,0x4},
+        {"internal-shell-registry","SHRegSetValue",7,0,0,0x58},
         {"shell32.dll","#723",2,0,0,0x1},
         {"shlwapi.dll","SHGetValueA",6},{"shlwapi.dll","SHGetValueW",6},{"shlwapi.dll","SHRegGetUSValueA",8},{"shlwapi.dll","SHRegGetUSValueW",8},
         {"shlwapi.dll","SHDeleteKeyA",2},{"shlwapi.dll","SHDeleteKeyW",2},
@@ -241,7 +247,14 @@ std::uint32_t WindowsServices::rename_registry_key(const RegistryHandle& key,std
     const auto now=runtime_.system_filetime();registry.modified_times[new_path]=now;registry.modified_times[parent]=now;
     mutations.emplace_back(parent,1U);mutations.emplace_back(new_path,1U);return 0;
 }
+static std::uint32_t registry_type_status(std::uint32_t accepted,std::uint32_t type,std::size_t bytes){
+    const auto bit=type<=4?1U<<type:type==7?32U:type==11?64U:0U;
+    if(accepted && accepted!=0xffffU && !(accepted&bit))return 1630; // ERROR_UNSUPPORTED_TYPE
+    if((accepted==0x18U && bytes!=4) || (accepted==0x48U && bytes!=8))return 13;
+    return 0;
+}
 std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) {
+#include "windows_shell_typed_registry.inc"
     if(service.family=="shell32.dll" && service.symbol=="#723"){
         const WindowsCall arg(state,memory,service);
         const auto access=static_cast<std::uint32_t>(arg(0));
@@ -338,9 +351,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,
     if(service.symbol=="RegGetKeySecurity" || service.symbol=="RegSetKeySecurity")return invoke_registry_security(state,memory,service);
     if(service.family=="ntdll.dll")return invoke_nt_registry(state,memory,service);
     const WindowsCall arg(state,memory,service);const auto symbol=service.symbol;auto& registry=runtime_.registry;
-    const bool legacy_set=symbol=="RegSetValueA" || symbol=="RegSetValueW";
-    const bool set_key_value=legacy_set || symbol.starts_with("RegSetKeyValue"),delete_key_value=symbol.starts_with("RegDeleteKeyValue");
-    const bool key_value=set_key_value || delete_key_value;
+    const bool batch=service.family=="applejuice-registry.dll" && symbol=="ApplyRegistryChanges";
+    const bool atomic_write=batch || symbol=="RegSetValueA" || symbol=="RegSetValueW" ||
+                            symbol.starts_with("RegSetKeyValue") || symbol.starts_with("RegDeleteKeyValue");
     try {
     const bool get_value=symbol.starts_with("RegGetValue"),legacy_query=symbol=="RegQueryValueA" || symbol=="RegQueryValueW";
     const auto query_flags=get_value?static_cast<std::uint32_t>(arg(3)):0U;
@@ -363,11 +376,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,
     poll_registry_notifications(false,{},0,&memory);
     std::vector<std::pair<std::u16string,std::uint32_t>> mutations;
     bool changed=false;
-    auto before_transaction=(!key_value && registry_file_.empty()) || readonly?RegistryState{}:registry;
+    auto before_transaction=(!atomic_write && registry_file_.empty()) || readonly?RegistryState{}:registry;
     struct KeyValueRollback {
-        RegistryState& target;RegistryState& before;bool& changed;bool enabled;bool accepted{};
-        ~KeyValueRollback(){if(enabled && changed && !accepted)target=std::move(before);}
-    } rollback{registry,before_transaction,changed,key_value};
+        RegistryState& target;RegistryState& before;bool& changed;bool enabled;bool batch;bool accepted{};
+        ~KeyValueRollback(){if(enabled && (batch || changed) && !accepted)target=std::move(before);}
+    } rollback{registry,before_transaction,changed,atomic_write,batch};
     const auto done=[&](std::uint32_t result)->std::optional<std::uint32_t>{
         if(!result && changed){result=commit_registry_transaction(*transaction);if(result && !registry_file_.empty())registry=before_transaction;if(!result && !app_hives_.empty())result=persist_app_hives();}
         if(!result){for(const auto& [path,filter]:mutations)poll_registry_notifications(false,path,filter,&memory);poll_registry_notifications(false,{},0,&memory);}
@@ -418,6 +431,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,
         const auto granted=registry_security_access(path,access);const auto handle=registry.next_handle++;
         registry.handles.emplace(handle,RegistryHandle{path,granted,registry_view(access,x86_),path});memory.store(GuestAddress{arg(3)},x86_?32:64,handle);return done(0);
     }
+    const auto& caller=arg;
+    const auto& finish_transaction=done;
+    const auto operation=[&](std::string_view symbol,std::span<const std::uint64_t> supplied)->std::optional<std::uint32_t>{
+    const auto arg=[&](unsigned i){return supplied.empty()?caller(i):supplied[i];};
+    const auto done=[&](std::uint32_t status){return batch?std::optional{status}:finish_transaction(status);};
+    const bool legacy_set=symbol=="RegSetValueA" || symbol=="RegSetValueW";
+    const bool set_key_value=legacy_set || symbol.starts_with("RegSetKeyValue"),delete_key_value=symbol.starts_with("RegDeleteKeyValue");
+    const bool key_value=set_key_value || delete_key_value;
     const auto root=static_cast<std::uint32_t>(arg(0));
     const bool root_encoding=arg(0)==root || arg(0)==(UINT64_C(0xffffffff00000000)|root);
     const bool predefined=root_encoding && root>=0x80000000U && root<=0x80000006U && root!=0x80000004U;
@@ -461,7 +482,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,
     const bool relative_open=symbol.starts_with("RegOpenKey") || symbol.starts_with("RegCreateKey") || (symbol.starts_with("RegDeleteKey") && !delete_key_value) || (set_key_value && !name(arg(1)).empty());
     const bool relative_query=(symbol.starts_with("SHGetValue") || get_value || legacy_query || delete_key_value) && !name(arg(1)).empty();
     if(predefined && !relative_open && !relative_query)handle.access=registry_security_access(handle.path,0x02000000U);
-    if(symbol.starts_with("RegQueryMultipleValues"))return done(query_registry_multiple_values(memory,arg,handle,false,wide));
+    if(symbol.starts_with("RegQueryMultipleValues"))return done(query_registry_multiple_values(memory,caller,handle,false,wide));
     if(symbol=="RegFlushKey"){if(!(handle.access&1U))return done(5);if(const auto error=flush_registry_hives())return done(error);return done(transaction->flush());}
     if(key_value && !predefined && !(handle.access&2))return done(5);
     std::vector<std::uint8_t> legacy_data;
@@ -689,9 +710,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,
         data=utf16_bytes(text);data.resize(text.size()*2);
     }
     if(get_value){
-        const auto accepted=query_flags&0xffffU,bit=type<=4?1U<<type:type==7?32U:type==11?64U:0U;
-        if(accepted && accepted!=0xffffU && !(accepted&bit))return done(1630);
-        if((accepted==0x18U && data.size()!=4) || (accepted==0x48U && data.size()!=8))return done(13);
+        if(const auto error=registry_type_status(query_flags&0xffffU,type,data.size()))return done(error);
     }
     if(!wide && (type==1 || type==2 || type==7)) {
         if(data.size()%2)return done(13);std::u16string text;
@@ -704,6 +723,29 @@ std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,
     if(type_out)memory.store(GuestAddress{type_out},32,type);if(size_out)memory.store(GuestAddress{size_out},32,data.size());
     if(data_out){if(capacity<data.size())return done(234);memory.write(GuestAddress{data_out},data);}
     return done(0);
+    };
+    if(!batch)return operation(symbol,{});
+    // 一批變更共用同一筆已鎖定的交易及 ACL、WOW64、容量與通知規則。只在整批成功後提交。
+    const auto address=arg(0),count=arg(1),require_match=arg(2);
+    const auto unit=x86_?4U:8U;
+    const std::uint8_t bits=x86_?32:64;
+    const auto size=count*AjRegChangeFields*unit;
+    if(!count || require_match>1 || !address || size>memory.limit())return done(87);
+    memory.check(GuestAddress{address},static_cast<std::size_t>(size),Access::Read);
+    bool matched=false;
+    for(std::uint64_t i=0;i<count;++i){
+        const auto row=address+i*AjRegChangeFields*unit;
+        const auto field=[&](unsigned index){return memory.load(GuestAddress{row+index*unit},bits);};
+        const auto kind=field(0);
+        if(kind!=AjRegSetValue && kind!=AjRegDeleteValue && kind!=AjRegDeleteTree)return done(87);
+        const auto name=kind==AjRegSetValue?"RegSetKeyValueW":kind==AjRegDeleteValue?"RegDeleteKeyValueW":"RegDeleteTreeW";
+        std::array<std::uint64_t,AjRegChangeFields-1> inputs{};
+        for(unsigned j=0;j<inputs.size();++j)inputs[j]=field(1+j);
+        const auto result=*operation(name,inputs);
+        if(!result)matched=true;
+        else if(kind==AjRegSetValue || (result!=2 && result!=3))return done(result);
+    }
+    return done(require_match && !matched?2U:0U);
     }catch(const SecurityDescriptorError& error){arg.return_to(state,error.code);return std::nullopt;}
     catch(const MemoryFault&){arg.return_to(state,998);return std::nullopt;}
     catch(const std::bad_alloc&){arg.return_to(state,8);return std::nullopt;}

@@ -633,7 +633,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_file(GuestState& state,Gues
         try{
             if(!arg(0) || (full && u32(1)))return failed(87);
             if(full)memory.check(GuestAddress{arg(2)},36,Access::Write);
-            const auto path=symbol.back()=='W'?read_utf16(memory,GuestAddress{arg(0)},32768):ansi_to_utf16(read_ansi(memory,arg(0)));
+            auto path=symbol.back()=='W'?read_utf16(memory,GuestAddress{arg(0)},32768):ansi_to_utf16(read_ansi(memory,arg(0)));
+            // 只有磁碟機代號（"C:"）是該磁碟機的目前目錄：同一磁碟機取程序的目前目錄，其他磁碟機取根目錄。逐層檢查路徑的程式
+            // （Persona 5 Royal 建立存檔目錄前從 "C:" 開始查）在這裡得到失敗就放棄讀取存檔。
+            if(path.size()==2 && path[1]==u':' && ((path[0]>=u'A' && path[0]<=u'Z') || (path[0]>=u'a' && path[0]<=u'z'))){
+                const auto& current=runtime_.current_directory;
+                const auto upper=[](char16_t c){return c>=u'a' && c<=u'z'?static_cast<char16_t>(c-32):c;};
+                if(current.size()>=2 && current[1]==u':' && upper(current[0])==upper(path[0]))path=current;else path.push_back(u'\\');
+            }
             const auto file=query_native_file_attributes(state,memory,path,full);
             if(file.error)return failed(file.error);
             if(full)attributes(arg(2),file.metadata);

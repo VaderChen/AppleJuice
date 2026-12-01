@@ -2,12 +2,28 @@
 if(const auto entry=g.metafiles.find(arg(0));entry!=g.metafiles.end()){
     auto& image=entry->second;
     const auto& h=image.header;
+    if(symbol=="GdipGetMetafileDownLevelRasterizationLimit"){
+        if(!arg(1))return finish(invalid_parameter);
+        if(!image.recording)return finish(wrong_state);
+        memory.store(GuestAddress{arg(1)},32,image.downlevel_dpi);
+        return finish(ok);
+    }
+    if(symbol=="GdipSetMetafileDownLevelRasterizationLimit"){
+        const auto dpi=static_cast<std::uint32_t>(arg(1));
+        if(!image.recording)return finish(wrong_state);
+        if(dpi && dpi<10)return finish(invalid_parameter);
+        if(!dpi)image.downlevel_dpi=static_cast<std::uint32_t>(std::max(1,gdiplus_meta::rounded(h.dpi_x)));
+        else image.downlevel_dpi=dpi;
+        return finish(ok);
+    }
     if(symbol=="GdipDisposeImage"){
+        if(g.playing.contains(arg(0)))return finish(object_busy);
         if(image.own_wmf)gui_.windows_metafiles.erase(image.wmf);
         if(image.own_emf)gui_.metafiles.erase(image.emf);
         g.metafiles.erase(entry);release_handle(arg(0));return finish(ok);
     }
     if(symbol=="GdipGetHemfFromMetafile"){
+        if(g.playing.contains(arg(0)))return finish(object_busy);
         if(!arg(1) || !image.emf)return finish(invalid_parameter);
         memory.store(GuestAddress{arg(1)},pointer_bits,image.emf);
         image.emf=0;image.own_emf=false;return finish(ok);
@@ -60,4 +76,5 @@ if(const auto entry=g.metafiles.find(arg(0));entry!=g.metafiles.end()){
         memory.store(GuestAddress{arg(1)},32,result);return finish(ok);
     }
 }
-if(symbol=="GdipGetMetafileHeaderFromMetafile" || symbol=="GdipGetHemfFromMetafile")return finish(invalid_parameter);
+if(symbol=="GdipGetMetafileHeaderFromMetafile" || symbol=="GdipGetHemfFromMetafile" ||
+   symbol=="GdipGetMetafileDownLevelRasterizationLimit" || symbol=="GdipSetMetafileDownLevelRasterizationLimit")return finish(invalid_parameter);

@@ -285,6 +285,8 @@ static struct SqlMutex *sql_static_mutex(int kind) {
 }
 
 #include "guest_winsqlite3_memory.inc"
+#include "guest_winsqlite3_string.inc"
+#include "guest_winsqlite3_library.inc"
 
 /* 三種檔名在同一個配置內。各名稱前的四個位元組保存相對起點，
    即使檔名或 URI 值是空字串，也能直接找回同一份 URI 參數。 */
@@ -551,9 +553,11 @@ int64_t SQLCALL sqlite3_uri_int64(const char *name,const char *key,int64_t fallb
 }
 
 
+static void sql_detach_database(void);
 int SQLCALL SqliteModuleEntry(void *module,unsigned reason,void *reserved) {
     (void)module;
     if (reason==DLL_PROCESS_ATTACH) {
+        if (!sql_init_library()) return 0;
         for (int i=SqlMutexFirstStatic;i<=SqlMutexLastStatic;++i) {
             if (!InitializeCriticalSectionEx(&sql_static_mutex(i)->gate,0,0)) {
                 while (i>SqlMutexFirstStatic) DeleteCriticalSection(&sql_static_mutex(--i)->gate);
@@ -561,10 +565,13 @@ int SQLCALL SqliteModuleEntry(void *module,unsigned reason,void *reserved) {
             }
         }
     } else if (reason==DLL_PROCESS_DETACH && !reserved) {
+        sql_detach_database();
+        sql_free_constants();
         /* 卸載時先回收尚未釋放的臨界區，再由私有 heap 一次回收其儲存空間。 */
         for (struct SqlMutex *m=dynamic_mutexes;m;m=m->next) DeleteCriticalSection(&m->gate);
         for (int i=SqlMutexFirstStatic;i<=SqlMutexLastStatic;++i) DeleteCriticalSection(&sql_static_mutex(i)->gate);
-        if (sql_memory.heap) HeapDestroy(sql_memory.heap);
+        if (sql_memory.heap && HeapDestroy(sql_memory.heap))
+            sql_adjust_memory(-sql_memory.bytes,-sql_memory.blocks,0);
     }
     return 1;
 }
@@ -612,4 +619,14 @@ void SQLCALL sqlite3_mutex_leave(struct SqlMutex *m) {
 int SQLCALL sqlite3_mutex_try(struct SqlMutex *m) {
     return !m || TryEnterCriticalSection(&m->gate)?0:5;
 }
+
+#include "guest_winsqlite3_database.inc"
+#include "guest_winsqlite3_value.inc"
+#include "guest_winsqlite3_table.inc"
+#include "guest_winsqlite3_storage.inc"
+#include "guest_winsqlite3_function.inc"
+#include "guest_winsqlite3_collation.inc"
+#include "guest_winsqlite3_rtree.inc"
+#include "guest_winsqlite3_hooks.inc"
+#include "guest_winsqlite3_connection.inc"
 #endif

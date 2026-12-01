@@ -100,7 +100,10 @@ std::span<const WindowsServiceDescriptor> com_context_service_descriptors(){
         {"internal-com-context","GetProperty",4},{"internal-com-context","EnumContextProps",2},
         {"internal-com-context-enum","QueryInterface",3},{"internal-com-context-enum","AddRef",1},{"internal-com-context-enum","Release",1},
         {"internal-com-context-enum","Next",4},{"internal-com-context-enum","Skip",2},{"internal-com-context-enum","Reset",1},
-        {"internal-com-context-enum","Clone",2},{"internal-com-context-enum","Count",2}
+        {"internal-com-context-enum","Clone",2},{"internal-com-context-enum","Count",2},
+        {"internal-com-context-callback","QueryInterface",3},{"internal-com-context-callback","AddRef",1},
+        {"internal-com-context-callback","Release",1},{"internal-com-context-callback","ContextCallback",6},
+        {"internal-com-context-callback","Enter",1}
     };return table;
 }
 std::vector<GuestCallback> WindowsServices::release_context_properties(GuestMemory& memory,std::span<const com_context::Property> properties){
@@ -272,6 +275,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_context(GuestState& sta
     if(name=="CoQueryClientBlanket" || name=="CoImpersonateClient" || name=="CoRevertToSelf")
         return invoke_com_call_security(state,memory,service);
 #include "windows_com_cancel.inc"
+    if(service.family=="internal-com-context-callback" && (name=="ContextCallback" || name=="Enter")){
+#include "windows_com_context_callback.inc"
+    }
     try{
         if(name=="CoGetSystemSecurityPermissions"){
             const auto selector=static_cast<std::uint32_t>(arg(0));
@@ -341,6 +347,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_context(GuestState& sta
             else if(mta_alive()){
                 type=1;qualifier=1; // 尚未明確初始化的執行緒可加入現存 implicit MTA。
             }
+            if(auto entered=bridge.entered_apartment(threads_.current)){
+                if(*entered==neutral_context_owner){qualifier=type==3?5:type==0?3:qualifier==1?4:2;type=2;}
+                else if(!*entered){type=1;qualifier=0;}
+            }
             if(type==UINT32_MAX)return done(0x800401f0U);
             memory.store(GuestAddress{arg(0)},32,type);memory.store(GuestAddress{arg(1)},32,qualifier);return done(0);
         }
@@ -363,13 +373,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_context(GuestState& sta
             if(!token){
                 if(!bridge.table){
                     // SDK 公開 IContext 七個方法；IObjContext 的七個 reserved 槽不提供未公開行為。
-                    const auto table=runtime_allocate(memory,{},14*unit);unsigned i=0;
-                    memory.write(GuestAddress{table},std::vector<std::uint8_t>(14*unit));
+                    const auto table=runtime_allocate(memory,{},18*unit);unsigned i=0;
+                    memory.write(GuestAddress{table},std::vector<std::uint8_t>(18*unit));
                     for(const auto& row:com_context_service_descriptors())if(row.family=="internal-com-context")memory.store(GuestAddress{table+unit*i++},bits,resolve(row.family,row.symbol).value);
+                    i=14;
+                    for(const auto method:{"QueryInterface","AddRef","Release","ContextCallback"})
+                        memory.store(GuestAddress{table+unit*i++},bits,resolve("internal-com-context-callback",method).value);
                     bridge.table=table;
                 }
-                const auto object=allocate_heap(memory,unit);if(!object){failure=context_no_memory;return std::nullopt;}
-                try{memory.store(GuestAddress{object},bits,bridge.table);const auto status=bridge.contexts.create(*apartment,object);if(status!=com_context::Status::Ok){(void)free_heap(memory,object,state);failure=context_status(status);return std::nullopt;}}
+                const auto object=allocate_heap(memory,2*unit);if(!object){failure=context_no_memory;return std::nullopt;}
+                try{memory.store(GuestAddress{object},bits,bridge.table);memory.store(GuestAddress{object+unit},bits,bridge.table+14*unit);
+                    const auto status=bridge.contexts.create(*apartment,object);if(status!=com_context::Status::Ok){(void)free_heap(memory,object,state);failure=context_status(status);return std::nullopt;}}
                 catch(...){(void)free_heap(memory,object,state);throw;}token=object;
             }
             return token;
@@ -389,11 +403,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_context(GuestState& sta
             if(!iid_at)return done(context_invalid);
             const auto token=default_context(selected?static_cast<std::uint32_t>(arg(0)):UINT32_MAX);
             if(!token)return done(failure);
-            if(iid!=context_iid(0) && iid!=context_iid(0x1c0) && iid!=context_iid(0x1c6))return done(context_no_interface);
+            const bool callback=iid==context_iid(0x1da);
+            if(!callback && iid!=context_iid(0) && iid!=context_iid(0x1c0) && iid!=context_iid(0x1c6))return done(context_no_interface);
             if(bridge.contexts.add_ref(*token).status!=com_context::Status::Ok)return done(context_no_memory);
-            memory.store(GuestAddress{out},bits,*token);return done(0);
+            memory.store(GuestAddress{out},bits,*token+(callback?unit:0));return done(0);
         }
-        const auto object=arg(0);const bool enumerator=service.family=="internal-com-context-enum";
+        const auto object=arg(0)-(service.family=="internal-com-context-callback"?unit:0);
+        const bool enumerator=service.family=="internal-com-context-enum";
         if(enumerator?!bridge.enumerators.contains(object):!bridge.contexts.find(object))return done(context_invalid);
         if(name=="AddRef"){
             if(enumerator){auto& refs=bridge.enumerators.at(object).references;return done(refs==UINT32_MAX?refs:++refs);}
@@ -409,10 +425,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_context(GuestState& sta
             WindowsGuid iid{};
             try{memory.read(GuestAddress{arg(1)},iid);}catch(...){memory.store(GuestAddress{arg(2)},bits,0);throw;}
             memory.store(GuestAddress{arg(2)},bits,0); // 先擷取 IID，容許輸入與輸出緩衝重疊。
-            if(iid!=context_iid(0) && (enumerator?iid!=context_iid(0x1c1):iid!=context_iid(0x1c0) && iid!=context_iid(0x1c6)))return done(context_no_interface);
+            const bool callback=!enumerator && iid==context_iid(0x1da);
+            if(!callback && iid!=context_iid(0) && (enumerator?iid!=context_iid(0x1c1):iid!=context_iid(0x1c0) && iid!=context_iid(0x1c6)))return done(context_no_interface);
             if(enumerator){if(bridge.enumerators.at(object).references==UINT32_MAX)return done(context_no_memory);++bridge.enumerators.at(object).references;}
             else if(bridge.contexts.add_ref(object).status!=com_context::Status::Ok)return done(context_no_memory);
-            memory.store(GuestAddress{arg(2)},bits,object);return done(0);
+            memory.store(GuestAddress{arg(2)},bits,object+(callback?unit:0));return done(0);
         }
         if(enumerator){
             auto& entry=bridge.enumerators.at(object);auto& snapshot=entry.snapshot;

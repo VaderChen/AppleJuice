@@ -51,8 +51,78 @@ inline std::vector<std::pair<std::size_t,std::size_t>> emf_validate(const std::v
     for(std::size_t at=0;at<bytes.size();){const auto type=emf_get(bytes,at),size=emf_get(bytes,at+4);if(eof || size<8 || size%4 || size>bytes.size()-at || !type || records.size()>=65536)throw std::invalid_argument("EMF 記錄越界");records.emplace_back(at,size);eof=type==14;if(eof && size<20)throw std::invalid_argument("EMF EOF 不完整");at+=size;}
     if(!eof || records.size()!=emf_get(bytes,52))throw std::invalid_argument("EMF 記錄數不符");return records;
 }
+// EMR_ALPHABLEND 的 32bpp BI_RGB 是預乘 BGRA，來源 DIB 使用由上往下的列順序。
+inline std::vector<std::uint8_t> emf_alpha_bitmap(const GuiRect& dest,unsigned width,unsigned height,std::span<const std::uint32_t> premultiplied){
+    const auto pixels=std::uint64_t{width}*height;
+    const auto dw=std::int64_t{dest[2]}-dest[0],dh=std::int64_t{dest[3]}-dest[1];
+    if(dw<=0 || dh<=0 || dw>INT32_MAX || dh>INT32_MAX || !width || !height ||
+       pixels!=premultiplied.size() || pixels>(16*1024*1024-148)/4)
+        throw std::length_error("EMF 點陣範圍無效");
+    const auto bytes=static_cast<unsigned>(pixels)*4U;
+    auto record=emf_record(114,148+bytes);
+    for(unsigned i=0;i<4;++i)emf_put(record,8+4*i,static_cast<unsigned>(dest[i]-(i>=2?1:0)));
+    emf_put(record,24,static_cast<unsigned>(dest[0]));emf_put(record,28,static_cast<unsigned>(dest[1]));
+    emf_put(record,32,static_cast<unsigned>(dw));emf_put(record,36,static_cast<unsigned>(dh));
+    emf_put(record,40,0x01ff0000);emf_put(record,52,0x3f800000);emf_put(record,64,0x3f800000);
+    emf_put(record,84,108);emf_put(record,88,40);emf_put(record,92,148);emf_put(record,96,bytes);
+    emf_put(record,100,width);emf_put(record,104,height);emf_put(record,108,40);
+    emf_put(record,112,width);emf_put(record,116,0U-height);emf_put(record,120,0x00200001);emf_put(record,128,bytes);
+    for(std::size_t i=0;i<premultiplied.size();++i)emf_put(record,148+i*4,premultiplied[i]);
+    return record;
+}
+// 將內嵌 DIB 的來源矩形轉成含 alpha 遮罩的 BMP，沿用 Icon／影像的原生繪圖表面。
+inline void emf_bitmap_draw(GuiDraw& draw,std::span<const std::uint8_t> rec,bool alpha){
+    const auto get=[&](unsigned i){return emf_get(rec,i);};
+    const auto integer=[&](unsigned i){return std::bit_cast<std::int32_t>(get(i));};
+    const auto bmi=get(alpha?84:48),info=get(alpha?88:52),bits=get(alpha?92:56),length=get(alpha?96:60);
+    const auto fixed=alpha?108U:80U;
+    if(bmi<fixed || bmi>rec.size() || info<40 || info>rec.size()-bmi || bits<fixed || bits>rec.size() ||
+       length>rec.size()-bits || (bmi<bits?info>bits-bmi:length>bmi-bits))throw std::invalid_argument("EMF DIB 範圍錯誤");
+    const auto planes=get(bmi+12),bpp=planes>>16,compression=get(bmi+16);
+    if(get(bmi)<40 || get(bmi)>info || (planes&0xffff)!=1 || (bpp!=24 && bpp!=32) || compression || get(alpha?80:64))
+        throw std::domain_error("EMF DIB 色彩格式未支援");
+    const auto bitmap_width=integer(bmi+4),signed_height=integer(bmi+8);
+    if(bitmap_width<=0 || !signed_height || signed_height==INT32_MIN)throw std::invalid_argument("EMF DIB 尺寸無效");
+    const auto height=std::abs(signed_height);const auto stride=((static_cast<std::uint64_t>(bitmap_width)*bpp+31)/32)*4;
+    if(stride*static_cast<unsigned>(height)>length)throw std::invalid_argument("EMF DIB 缺少像素列");
+    auto sx=integer(alpha?44:32),sy=integer(alpha?48:36);
+    const auto sw=integer(alpha?100:40),sh=integer(alpha?104:44);
+    const auto dx=integer(24),dy=integer(28),dw=integer(alpha?32:72),dh=integer(alpha?36:76);
+    if(sw<=0 || sh<=0 || dw<=0 || dh<=0)throw std::domain_error("EMF DIB 反向或空白矩形");
+    if(std::int64_t{dx}+dw>INT32_MAX || std::int64_t{dy}+dh>INT32_MAX)throw std::invalid_argument("EMF 目的尺寸溢位");
+    const auto blend=alpha?get(40):0xff0000U;
+    if((alpha && ((blend&0xfe00ffffU) || ((blend>>24) && bpp!=32))) || (!alpha && get(68)!=0x00cc0020))
+        throw std::domain_error("EMF DIB 不支援這個光柵運算");
+    if(alpha){
+        if(get(52)!=0x3f800000 || get(56) || get(60) || get(64)!=0x3f800000 || get(68) || get(72))
+            throw std::domain_error("EMF DIB 來源變換未支援");
+    }else if(signed_height>0){
+        if(sy<0 || std::int64_t{sy}+sh>height)throw std::invalid_argument("EMF DIB 來源列越界");
+        sy=height-sy-sh;
+    }
+    if(sx<0 || sy<0 || std::int64_t{sx}+sw>bitmap_width || std::int64_t{sy}+sh>height)
+        throw std::invalid_argument("EMF DIB 來源越界");
+    const auto pixels=static_cast<std::uint64_t>(sw)*static_cast<unsigned>(sh);
+    if(pixels>(16*1024*1024-138)/4)throw std::length_error("EMF DIB 超出影像上限");
+    auto& bmp=draw.image;bmp.resize(138+static_cast<std::size_t>(pixels)*4);
+    bmp[0]='B';bmp[1]='M';emf_put(bmp,2,bmp.size());emf_put(bmp,10,138);emf_put(bmp,14,124);
+    emf_put(bmp,18,static_cast<unsigned>(sw));emf_put(bmp,22,0U-static_cast<unsigned>(sh));
+    emf_put(bmp,26,0x00200001);emf_put(bmp,30,3);emf_put(bmp,34,pixels*4);
+    emf_put(bmp,54,0x00ff0000);emf_put(bmp,58,0x0000ff00);emf_put(bmp,62,255);emf_put(bmp,66,0xff000000);emf_put(bmp,70,0x73524742);
+    for(int y=0;y<sh;++y){
+        const auto row=signed_height<0?sy+y:height-1-sy-y;
+        auto from=bits+static_cast<std::size_t>(row)*stride+static_cast<unsigned>(sx)*(bpp/8);
+        auto to=138+static_cast<std::size_t>(y)*static_cast<unsigned>(sw)*4;
+        for(int x=0;x<sw;++x,from+=bpp/8,to+=4){
+            const unsigned a=(blend>>24)?rec[from+3]:255;
+            for(unsigned c=0;c<3;++c)bmp[to+c]=static_cast<std::uint8_t>(a?std::min(255U,(rec[from+c]*255U+a/2)/a):0);
+            bmp[to+3]=static_cast<std::uint8_t>((a*((blend>>16)&255U)+127)/255);
+        }
+    }
+    draw.kind=GuiDraw::Kind::Icon;draw.x=dx;draw.y=dy;draw.right=dx+dw;draw.bottom=dy+dh;
+}
 inline void emf_draw(GuiMetafile& meta,const GuiDraw& draw){
-    if(draw.pattern_brush || draw.hatch>=0 || draw.kind==GuiDraw::Kind::Icon)throw std::invalid_argument("EMF 圖樣或圖示記錄尚未支援");
+    if(draw.pattern_brush || draw.hatch>=0)throw std::invalid_argument("EMF 圖樣記錄尚未支援");
     auto changed=meta; // 驗證、配置失敗不留下半筆記錄。
     emf_append(changed,emf_record(33,8));emf_scalar(changed,17,1);emf_scalar(changed,20,draw.rop2);
     auto transform=emf_record(35,32);for(unsigned i=0;i<6;++i)emf_put(transform,8+i*4,std::bit_cast<std::uint32_t>(static_cast<float>(draw.transform[i])));emf_append(changed,transform);
@@ -62,7 +132,21 @@ inline void emf_draw(GuiMetafile& meta,const GuiDraw& draw){
         if(draw.clipped)emf_rect(changed,30,draw.clip);for(const auto& rect:draw.excluded)emf_rect(changed,29,rect);emf_append(changed,transform);
     }
     GuiRect bounds{draw.x,draw.y,draw.right,draw.bottom};
-    if(draw.kind==GuiDraw::Kind::Text){
+    if(draw.kind==GuiDraw::Kind::Icon){
+        const auto& image=draw.image;
+        if(image.size()<138 || image[0]!='B' || image[1]!='M' || emf_get(image,10)!=138 || emf_get(image,14)!=124 ||
+           emf_get(image,26)!=0x00200001 || emf_get(image,30)!=3 || emf_get(image,66)!=0xff000000)
+            throw std::invalid_argument("EMF 嵌入圖示格式未支援");
+        const auto w=emf_get(image,18),h=0U-emf_get(image,22);
+        if(!w || !h || std::uint64_t{w}*h!=(image.size()-138)/4)throw std::invalid_argument("EMF 點陣圖尺寸錯誤");
+        std::vector<std::uint32_t> pixels(static_cast<std::size_t>(w)*h);
+        for(std::size_t i=0;i<pixels.size();++i){
+            const auto color=emf_get(image,138+4*i),a=color>>24;auto pixel=a<<24;
+            for(unsigned shift=0;shift<24;shift+=8)pixel|=((((color>>shift)&255)*a+127)/255)<<shift;
+            pixels[i]=pixel;
+        }
+        emf_append(changed,emf_alpha_bitmap(bounds,w,h,pixels));
+    }else if(draw.kind==GuiDraw::Kind::Text){
         auto font=emf_record(82,332);emf_put(font,8,1);emf_put(font,12,static_cast<std::uint32_t>(draw.font.height));emf_put(font,16,static_cast<std::uint32_t>(draw.font.width));emf_put(font,28,static_cast<std::uint32_t>(draw.font.weight));font[32]=draw.font.italic;font[33]=draw.font.underline;font[34]=draw.font.strikeout;font[35]=draw.font.charset;font[39]=draw.font.pitch_family;const auto face=utf16_bytes(draw.font.face.substr(0,31));std::copy(face.begin(),face.end(),font.begin()+40);emf_append(changed,font);emf_scalar(changed,37,1);emf_scalar(changed,24,draw.color);emf_scalar(changed,18,1);emf_scalar(changed,22,0);
         const auto characters=static_cast<unsigned>(draw.text.size()),string_bytes=characters*2,dx_offset=(76+string_bytes+3)&~3U,step=draw.advances_y.empty()?4U:8U;auto record=emf_record(84,dx_offset+(draw.advances.empty()?0:characters*step));emf_put(record,24,2);emf_put(record,28,0x3f800000);emf_put(record,32,0x3f800000);emf_put(record,36,static_cast<std::uint32_t>(draw.x));emf_put(record,40,static_cast<std::uint32_t>(draw.y));emf_put(record,44,characters);emf_put(record,48,76);emf_put(record,52,(draw.glyph_indices?16U:draw.rtl_reading?128U:0U)|(draw.advances_y.empty()?0U:8192U));
         if(!draw.advances_y.empty() && (draw.advances_y.size()!=characters || std::find(draw.advances_y.begin(),draw.advances_y.end(),INT32_MIN)!=draw.advances_y.end()))throw std::invalid_argument("EMF 垂直字距數目不符");
@@ -98,7 +182,7 @@ inline std::vector<GuiDraw> emf_decode_record(EmfDecoder& decoder,std::span<cons
     do{const auto get=[&](unsigned at){return emf_get(record,at);};const auto integer=[&](unsigned at){return static_cast<std::int32_t>(get(at));};const auto rectangle=[&](unsigned at){return GuiRect{integer(at),integer(at+4),integer(at+8),integer(at+12)};};const auto type=get(0);
         if(length<8 || length%4 || get(4)!=length)throw std::invalid_argument("EMF 記錄長度不符");
         if(type==1 || type==14)continue;
-        if(type==70){const auto count=get(8);if(count>length-12)throw std::invalid_argument("EMF 註解越界");if(count>=4 && get(12)==0x2b464d45)throw std::domain_error("EMF+ 繪圖尚未支援");if(count>=8 && get(12)==0x43494447 && get(16)!=2 && get(16)!=3)throw std::domain_error("EMF 公開嵌入格式尚未支援");continue;}
+        if(type==70){const auto count=get(8);if(count>length-12)throw std::invalid_argument("EMF 註解越界");if(count>=8 && get(12)==0x43494447 && get(16)!=2 && get(16)!=3)throw std::domain_error("EMF 公開嵌入格式尚未支援");continue;}
         if(type==33){if(saved.size()>=4096)throw std::invalid_argument("EMF 狀態堆疊過深");saved.push_back(current);continue;}
         if(type==34){const auto level=integer(8);const auto index=level>0?static_cast<std::int64_t>(level)-1:static_cast<std::int64_t>(saved.size())+level;if(!level || index<0 || static_cast<std::uint64_t>(index)>=saved.size())throw std::invalid_argument("EMF RestoreDC 不合法");current=saved[static_cast<std::size_t>(index)];saved.resize(static_cast<std::size_t>(index));continue;}
         if(type==17){if(get(8)!=1)throw std::domain_error("EMF 非 MM_TEXT 映射尚未支援");continue;}
@@ -120,7 +204,8 @@ inline std::vector<GuiDraw> emf_decode_record(EmfDecoder& decoder,std::span<cons
         if(type==27){current.point={integer(8),integer(12)};continue;}
         GuiDraw draw;draw.rop2=current.rop2;draw.transform=current.transform;draw.font=current.font;draw.color=current.pen;draw.pen_width=current.width;draw.filled=current.filled;draw.fill_color=current.brush;
         if(current.clip){draw.clipped=true;draw.clip=gui_region_bounds(*current.clip);draw.excluded=gui_region_combine(GuiRegion{draw.clip},*current.clip,4);}
-        if(type==42 || type==43){const auto rect=rectangle(8);draw.kind=type==42?GuiDraw::Kind::Ellipse:GuiDraw::Kind::Rectangle;draw.x=rect[0];draw.y=rect[1];draw.right=rect[2];draw.bottom=rect[3];}
+        if(type==81 || type==114)emf_bitmap_draw(draw,record,type==114);
+        else if(type==42 || type==43){const auto rect=rectangle(8);draw.kind=type==42?GuiDraw::Kind::Ellipse:GuiDraw::Kind::Rectangle;draw.x=rect[0];draw.y=rect[1];draw.right=rect[2];draw.bottom=rect[3];}
         else if(type==54){draw.kind=GuiDraw::Kind::Line;draw.x=current.point[0];draw.y=current.point[1];draw.right=integer(8);draw.bottom=integer(12);current.point={draw.right,draw.bottom};}
         else if(type==84){const auto flags=get(52);if(flags&~0x2090U)throw std::domain_error("EMF 延伸文字旗標尚未支援");const auto count=get(44),string=get(48),dx=get(72),step=(flags&8192U)?8U:4U;if(count>65536 || string<76 || string>length || count>(length-string)/2 || (dx && (dx<76 || dx>length || count>(length-dx)/step)))throw std::invalid_argument("EMF 文字範圍不合法");draw.kind=GuiDraw::Kind::Text;draw.glyph_indices=(flags&16U)!=0;draw.rtl_reading=!draw.glyph_indices && (flags&128U);draw.color=current.text;draw.x=integer(36);draw.y=integer(40);for(unsigned i=0;i<count;++i){draw.text.push_back(static_cast<char16_t>(record[string+i*2]|(static_cast<unsigned>(record[string+i*2+1])<<8)));if(dx){draw.advances.push_back(integer(dx+i*step));if(step==8){const auto dy=integer(dx+i*step+4);if(dy==INT32_MIN)throw std::invalid_argument("EMF 垂直字距溢位");draw.advances_y.push_back(-dy);}}}}
         else throw std::domain_error("EMF 記錄種類尚未支援");

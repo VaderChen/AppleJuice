@@ -10,6 +10,9 @@
 #include "crt_legacy_decimal.hpp"
 #include "crt_nls_exports.hpp"
 #include "msvcp_lockit_exports.hpp"
+#include "msvcp_tss.hpp"
+#include "msvcp_xprec.hpp"
+#include "msvcp_xprec_exact.hpp"
 #include "ansi_codepage.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
@@ -104,6 +107,17 @@ std::span<const WindowsServiceDescriptor> msvcp_runtime_service_descriptors(){
         }
         for(const auto dll:msvcp_legacy_mb::owners)for(const auto& entry:msvcp_legacy_mb::conversions)
             rows.push_back({dll,entry.name,entry.arguments,0,0,0,true});
+        for(auto dll:msvcp_tss::providers)for(const auto& entry:msvcp_tss::entries)
+            rows.push_back({dll,entry.name,entry.arguments,0,0,0,true});
+        for(auto dll:msvcp_xprec::providers)for(const auto& entry:msvcp_xprec::entries)
+            rows.push_back({dll,entry.name,entry.arguments,entry.wide,0,0,true});
+        for(const auto& power:msvcp_xprec::powers){
+            for(auto dll:msvcp_xprec::providers)rows.push_back({dll,power.words,3,0,0,0,true});
+            rows.push_back({"msvcp80.dll",power.scalar,3,power.single?0U:1U,0,0,true});
+            rows.push_back({"msvcm80.dll",power.managed32,3,power.single?0U:1U,0,0,true});
+            rows.push_back({"msvcm80.dll",power.managed64,3,power.single?0U:1U,0,0,true});
+        }
+        rows.push_back({"internal-msvcp-expansion","Compute",8,0,0,0,true});
         for(const auto family:runtime_families)for(const auto& entry:runtime_entries){
             if(!(entry.versions&runtime_version(family)))continue;
             rows.push_back({family,entry.name,entry.arguments,entry.wide,0,0,true});
@@ -170,7 +184,44 @@ std::span<const WindowsServiceDescriptor> msvcp_runtime_service_descriptors(){
     return table;
 }
 
+void msvcp_tss::append_destructors(bool x86,const RuntimeState& runtime,GuestMemory& memory,std::vector<GuestCallback>& callbacks){
+    const auto base=msvcp_lockit::image_address(x86);
+    const auto image=runtime.builtin_images.find(base);
+    if(image==runtime.builtin_images.end())return;
+    const auto& exports=image->second.export_names;
+    if(memory.load(GuestAddress{base+exports.at("guest_stl_tss_limit")},32))
+        callbacks.push_back({base+exports.at("guest_stl_tss_destroy"),{}});
+}
+
 std::optional<std::uint32_t> WindowsServices::invoke_msvcp_runtime(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if(service.family=="internal-msvcp-expansion"){
+        const WindowsCall args(state,memory,service);
+        const auto op=static_cast<StlExpansionOp>(args(0));
+        const auto rc=x86_?(state.x87_control>>10)&3U:(state.mxcsr>>13)&3U;
+        if((args(1)!=32 && args(1)!=64) || op>StlExpansionOp::DecimalScale)throw HostCallFault("多字浮點運算參數無效");
+        const auto calculate=[&](auto width){
+            return msvcp_xprec::Exact<decltype(width)::value>(memory,rc).calculate(op,args(2),static_cast<int>(args(3)),
+                args(4),static_cast<int>(args(5)),args(6),static_cast<int>(args(7)));
+        };
+        args.return_to(state,args(1)==32?calculate(std::integral_constant<unsigned,32>{}):calculate(std::integral_constant<unsigned,64>{}));
+        return {};
+    }
+    if(const auto* xp=msvcp_xprec::find(service.family,service.symbol)){
+        const auto base=msvcp_float::image_address(x86_);
+        state.rip=GuestAddress{base+runtime_.builtin_images.at(base).export_names.at(std::string(xp->routine))};
+        return {};
+    }
+    if(const auto* power=msvcp_xprec::decimal(service.symbol)){
+        const auto base=msvcp_float::image_address(x86_);
+        const auto target=service.symbol==power->words?power->word_routine:power->scalar_routine;
+        state.rip=GuestAddress{base+runtime_.builtin_images.at(base).export_names.at(std::string(target))};
+        return {};
+    }
+    if(msvcp_tss::provides(service.family,service.symbol)){
+        const auto base=msvcp_lockit::image_address(x86_);
+        state.rip=GuestAddress{base+runtime_.builtin_images.at(base).export_names.at(std::string(service.symbol))};
+        return {};
+    }
     if(const auto routine=msvcp_legacy_mb::routine(service.family,service.symbol,x86_);!routine.empty()){
         const auto base=msvcp_collate::image_address(x86_);
         state.rip=GuestAddress{base+runtime_.builtin_images.at(base).export_names.at(routine)};

@@ -1,7 +1,9 @@
 #include "x64arm/raster_surface.hpp"
 #include "x64arm/windows_gui.hpp"
+#include "x64arm/display_gamma.hpp"
 #include "gui_timing.hpp"
 #include "application.hpp"
+#include "monitor_control.hpp"
 #include "modifier_keys.hpp"
 #include "system_cursor.h"
 #import <AppKit/AppKit.h>
@@ -99,6 +101,15 @@ NSScreen* background_display(){return x64arm::native_background_display();}
 // 與 Windows 主顯示器一致，其他螢幕依實際排列落在負值或主螢幕之外的座標。
 NSScreen* coordinate_screen(){return x64arm::native_coordinate_screen();}
 CGDirectDisplayID coordinate_display(){NSNumber* number=coordinate_screen().deviceDescription[@"NSScreenNumber"];return number?number.unsignedIntValue:CGMainDisplayID();}
+NSArray<NSScreen*>* guest_monitor_screens(){
+    NSArray<NSScreen*>* screens=NSScreen.screens;
+    NSScreen* reference=coordinate_screen();
+    if(![screens containsObject:reference])reference=screens.firstObject;
+    if(!reference)return @[];
+    NSMutableArray<NSScreen*>* ordered=[NSMutableArray arrayWithObject:reference];
+    for(NSScreen* screen in screens)if(screen!=reference && !NSIsEmptyRect(screen.frame))[ordered addObject:screen];
+    return ordered;
+}
 // AppKit 的 first responder 是每個 NSWindow 各自保存的狀態；建立／顯示非啟用
 // popup 也會設定它。只有 key window 的原生變更才代表客體鍵盤焦點真的移動。
 bool native_keyboard_focus(NSView* view){return view.window.keyWindow;}
@@ -1533,20 +1544,25 @@ class CocoaGui final : public NativeGui {
     id __strong app_deactivate_observer_{};
     id __strong app_activate_observer_{};
     bool foreground_lost_{},levels_dirty_{};
-    std::map<CGDirectDisplayID,std::vector<float>> original_gamma_,written_gamma_;
+    std::map<CGDirectDisplayID,DisplayGammaState> gamma_states_;
     static std::vector<float> display_gamma(CGDirectDisplayID display){
         const auto capacity=CGDisplayGammaTableCapacity(display);if(!capacity || capacity>16384)return {};
         std::vector<float> tables(static_cast<std::size_t>(capacity)*3);uint32_t count=0;
         if(CGGetDisplayTransferByTable(display,capacity,tables.data(),tables.data()+capacity,tables.data()+2*capacity,&count)!=kCGErrorSuccess || !count || count>capacity)return {};
         if(count!=capacity){std::vector<float> compact(static_cast<std::size_t>(count)*3);for(unsigned c=0;c<3;++c)std::copy_n(tables.begin()+c*capacity,count,compact.begin()+c*count);return compact;}return tables;
     }
+    static bool change_gamma(CGDirectDisplayID display,DisplayGammaState& state,DisplayGammaState::Change change,
+                             std::span<const float> table={},const DisplayGammaAdjustment& adjustment={}){
+        return state.change(change,table,adjustment,[display]{return display_gamma(display);},
+            [display](const std::vector<float>& values){
+                const auto count=static_cast<uint32_t>(values.size()/3);
+                return CGSetDisplayTransferByTable(display,count,values.data(),values.data()+count,values.data()+2*count)==kCGErrorSuccess;
+            });
+    }
     void restore_gamma(){
-        for(const auto& [display,original]:original_gamma_){
-            try {
-                const auto last=written_gamma_.find(display);if(last==written_gamma_.end() || display_gamma(display)!=last->second)continue;
-                const auto count=static_cast<uint32_t>(original.size()/3);(void)CGSetDisplayTransferByTable(display,count,original.data(),original.data()+count,original.data()+2*count);
-            }catch(const std::bad_alloc&){} // 解構時無法確認目前曲線的歸屬，不覆蓋其他應用程式的設定。
-        }
+        for(auto& [display,state]:gamma_states_)try{
+            (void)change_gamma(display,state,DisplayGammaState::Change::reset);
+        }catch(const std::bad_alloc&){} // 無法核對目前的顯示表時保留宿主狀態。
     }
     bool cursor_hidden_{};NSCursor* cursor_{};
     std::map<std::uint64_t, Window> windows_;
@@ -2135,14 +2151,15 @@ public:
         return ramp;
     }
     bool set_gamma_ramp(std::span<const std::uint16_t,768> ramp) override {
-        const auto display=CGMainDisplayID();auto before=display_gamma(display);if(before.empty())return false;
+        const auto display=CGMainDisplayID();
         std::array<float,768> values{};for(std::size_t i=0;i<values.size();++i)values[i]=static_cast<float>(ramp[i])/65535.0F;
-        original_gamma_.try_emplace(display,before);
-        if(CGSetDisplayTransferByTable(display,256,values.data(),values.data()+256,values.data()+512)!=kCGErrorSuccess)return false;
-        try {
-            auto actual=display_gamma(display);if(!actual.empty()){written_gamma_[display]=std::move(actual);return true;}
-        }catch(const std::bad_alloc&){} // 修改後記錄失敗時立即還原，不能留下無法回收的宿主曲線。
-        const auto count=static_cast<uint32_t>(before.size()/3);(void)CGSetDisplayTransferByTable(display,count,before.data(),before.data()+count,before.data()+2*count);return false;
+        return change_gamma(display,gamma_states_[display],DisplayGammaState::Change::replace,values);
+    }
+    bool reset_gamma_ramp() override {
+        const auto display=CGMainDisplayID();return change_gamma(display,gamma_states_[display],DisplayGammaState::Change::reset);
+    }
+    bool adjust_fullscreen_gamma(const DisplayGammaAdjustment& adjustment) override {
+        const auto display=CGMainDisplayID();return change_gamma(display,gamma_states_[display],DisplayGammaState::Change::adjust,{},adjustment);
     }
     ~CocoaGui() override { webview_delegate_.events=nullptr; native_snapshot_batch_->active=false;if(automation_snapshot_)automation_snapshot_->active=false;(void)restore_display_mode();restore_gamma(); @autoreleasepool { if(activity_)[NSProcessInfo.processInfo endActivity:activity_];help_.reset();desktop_notifications_.reset();if(cursor_hidden_)[NSCursor unhide]; if(automation_input_monitor_)[NSEvent removeMonitor:automation_input_monitor_];if(app_deactivate_observer_)[NSNotificationCenter.defaultCenter removeObserver:app_deactivate_observer_];if(app_activate_observer_)[NSNotificationCenter.defaultCenter removeObserver:app_activate_observer_];for (auto& [handle, window] : windows_) { (void)handle; window.native.commandShortcut=nil;window.native.guestModel=nullptr;window.native.delegate = nil; [window.native close]; } } }
     void create(std::uint64_t handle, const GuiWindow& model) override {
@@ -2343,8 +2360,8 @@ public:
         if(virtual_display_size())return NativeGui::monitors();
         std::vector<x64arm::GuiMonitor> result;
         @autoreleasepool {
-            NSArray<NSScreen*>* screens=NSScreen.screens;if(!screens.count)return NativeGui::monitors();
-            NSScreen* reference=coordinate_screen();if(![screens containsObject:reference])reference=screens.firstObject;
+            NSArray<NSScreen*>* screens=guest_monitor_screens();if(!screens.count)return NativeGui::monitors();
+            NSScreen* reference=screens.firstObject;
             const auto left=NSMinX(reference.frame),top=NSMaxY(reference.frame);
             const auto convert=[&](NSRect r)->std::array<std::int32_t,4>{
                 return {static_cast<std::int32_t>(NSMinX(r)-left),static_cast<std::int32_t>(top-NSMaxY(r)),static_cast<std::int32_t>(NSMaxX(r)-left),static_cast<std::int32_t>(top-NSMinY(r))};};
@@ -2354,7 +2371,7 @@ public:
                 result.push_back(monitor);
             };
             // 主顯示器固定排第一（HMONITOR 1）。
-            add(reference);for(NSScreen* screen in screens)if(screen!=reference)add(screen);
+            for(NSScreen* screen in screens)add(screen);
         }
         return result;
     }
@@ -2653,6 +2670,18 @@ public:
         // 水平範圍取整列（水平捲動後左緣可為負），至少涵蓋可見寬度。
         return std::array<std::int32_t,4>{static_cast<std::int32_t>(std::lround(NSMinX(full))),static_cast<std::int32_t>(std::lround(NSMinY(full))),
             static_cast<std::int32_t>(std::lround(std::max(NSMaxX(full),NSMaxX(visible)))),static_cast<std::int32_t>(std::lround(NSMaxY(full)))};
+    }
+    void list_set_top_row(std::uint64_t handle,std::int32_t row) override {
+        const auto found=windows_.find(handle);
+        if(found==windows_.end() || ![found->second.control isKindOfClass:NSTableView.class])return;
+        auto* table=(NSTableView*)found->second.control;
+        if(row<0 || row>=table.numberOfRows)return;
+        NSScrollView* scroll=table.enclosingScrollView;
+        NSClipView* clip=scroll.contentView;
+        NSRect bounds=clip.bounds;
+        bounds.origin.y=NSMinY([table rectOfRow:row]);
+        [clip scrollToPoint:[clip constrainBoundsRect:bounds].origin];
+        [scroll reflectScrolledClipView:clip];
     }
     bool webview_loading(std::uint64_t id) override {return webview(id).loading;}
     void webview_destroy(std::uint64_t id) override {
@@ -3414,6 +3443,8 @@ public:
     void* graphics_view(std::uint64_t handle) override {return real("graphics_view").graphics_view(handle);}
     std::optional<std::array<std::uint16_t,768>> gamma_ramp() override {return real("gamma_ramp").gamma_ramp();}
     bool set_gamma_ramp(std::span<const std::uint16_t,768> ramp) override {return real("set_gamma_ramp").set_gamma_ramp(ramp);}
+    bool reset_gamma_ramp() override {return real("reset_gamma_ramp").reset_gamma_ramp();}
+    bool adjust_fullscreen_gamma(const DisplayGammaAdjustment& adjustment) override {return real("adjust_fullscreen_gamma").adjust_fullscreen_gamma(adjustment);}
     void beep() override {real("beep").beep();}
     void set_menu(std::uint64_t handle,const std::vector<GuiPopupItem>& items) override {real("set_menu").set_menu(handle,items);}
     std::optional<std::array<std::int32_t,4>> menu_rectangle(std::uint64_t handle,std::int32_t index) override {return real("menu_rectangle").menu_rectangle(handle,index);}
@@ -3422,6 +3453,7 @@ public:
     std::optional<std::array<std::int32_t,2>> list_hit_test(std::uint64_t handle,std::int32_t x,std::int32_t y) override {return real("list_hit_test").list_hit_test(handle,x,y);}
     std::optional<std::array<std::int32_t,2>> list_visible_rows(std::uint64_t handle) override {return real("list_visible_rows").list_visible_rows(handle);}
     std::optional<std::array<std::int32_t,4>> list_row_rect(std::uint64_t handle,std::int32_t row) override {return real("list_row_rect").list_row_rect(handle,row);}
+    void list_set_top_row(std::uint64_t handle,std::int32_t row) override {real("list_set_top_row").list_set_top_row(handle,row);}
     bool webview_loading(std::uint64_t id) override {return real("webview_loading").webview_loading(id);}
     void webview_destroy(std::uint64_t id) override {real("webview_destroy").webview_destroy(id);}
     void webview_visible(std::uint64_t id,bool visible) override {real("webview_visible").webview_visible(id,visible);}
@@ -3461,5 +3493,21 @@ bool native_gui_deferred(){
 std::shared_ptr<NativeGui> make_native_gui(const std::filesystem::path& snapshot){
     if(native_gui_deferred())return std::make_shared<DeferredCocoaGui>(snapshot);
     return std::make_shared<CocoaGui>(snapshot);
+}
+std::shared_ptr<ddcci::Channel> ddcci::native_monitor_channel(std::uint64_t monitor){
+    @autoreleasepool {
+        if(!monitor || virtual_display_size())return {};
+        NSArray<NSScreen*>* screens=guest_monitor_screens();
+        if(monitor>screens.count)return {};
+        const auto display=[screens[monitor-1].deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+        if(!display)return {};
+        static std::mutex mutex;
+        static std::map<CGDirectDisplayID,std::weak_ptr<Channel>> channels;
+        std::lock_guard lock(mutex);
+        std::erase_if(channels,[](const auto& entry){return entry.second.expired();});
+        auto& slot=channels[display];
+        if(auto live=slot.lock())return live;
+        auto created=std::make_shared<mac::DisplayChannel>(display);slot=created;return created;
+    }
 }
 }

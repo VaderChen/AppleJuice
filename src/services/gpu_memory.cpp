@@ -42,9 +42,12 @@ GpuMemoryReservation::GpuMemoryReservation(){
     std::map<std::uint64_t,std::size_t> spare{{0,0}};
     release_node_=spare.extract(spare.begin());
 }
-std::shared_ptr<GpuMemoryReservation> reserve_gpu_memory(std::size_t bytes){
+std::size_t gpu_memory_charge(std::size_t bytes){
     if(!bytes || bytes>std::numeric_limits<std::size_t>::max()-(page_size-1))throw std::bad_alloc();
-    const auto rounded=(bytes+page_size-1)&~(page_size-1);
+    return (bytes+page_size-1)&~(page_size-1);
+}
+std::shared_ptr<GpuMemoryReservation> reserve_gpu_memory(std::size_t bytes){
+    const auto rounded=gpu_memory_charge(bytes);
     // 控制區塊的配置可能失敗，必須在鎖外完成且尚未啟用 reservation。
     auto result=std::shared_ptr<GpuMemoryReservation>(new GpuMemoryReservation);
     auto& p=pool();std::lock_guard lock(p.mutex);

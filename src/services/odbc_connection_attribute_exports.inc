@@ -1,0 +1,13 @@
+/* ODBC 連線屬性與舊版連線選項的名稱、Win32 參數寬度及序號。 */
+ODBC_API(SQLGetConnectAttr, 20, 32)
+ODBC_API(SQLGetConnectAttrA, 20, 232)
+ODBC_API(SQLGetConnectAttrW, 20, 132)
+ODBC_API(SQLSetConnectAttr, 16, 39)
+ODBC_API(SQLSetConnectAttrA, 16, 239)
+ODBC_API(SQLSetConnectAttrW, 16, 139)
+ODBC_API(SQLGetConnectOption, 12, 42)
+ODBC_API(SQLGetConnectOptionA, 12, 242)
+ODBC_API(SQLGetConnectOptionW, 12, 142)
+ODBC_API(SQLSetConnectOption, 12, 50)
+ODBC_API(SQLSetConnectOptionA, 12, 250)
+ODBC_API(SQLSetConnectOptionW, 12, 150)

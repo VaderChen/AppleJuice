@@ -16,8 +16,22 @@
     };
     const auto enter_graphics_fullscreen=[&](auto& id,const std::optional<GuiDisplayMode>& mode){
         const auto found=gui_.windows.find(id.window);
-        if(found==gui_.windows.end() || found->second.parent || !found->second.visible || found->second.show_command==2)return false;
-        if(native_gui_ && !native_gui_->display_fullscreen(id.window,true,mode))return false;
+        if(found==gui_.windows.end() || found->second.parent || found->second.show_command==2)return false;
+        // 尚未顯示的頂層視窗：獨占全螢幕由圖形執行階段接管裝置視窗並把它顯示出來（Direct3D 9 的 CreateDevice／Reset 不要求
+        // 程式先呼叫 ShowWindow；不少程式建立視窗後直接建立全螢幕裝置）。原本一律拒絕，CreateDevice 回 D3DERR_NOTAVAILABLE、
+        // 程式隨即結束。DXGI 在呼叫端另有自己的可見性檢查，不受影響。
+        if(!found->second.visible){found->second.visible=true;found->second.style|=0x10000000U;if(native_gui_)show_native_window(id.window,true);}
+        // 獨占全螢幕的裝置視窗同時成為前景／作用中視窗（程式常以 GetForegroundWindow 判斷是否該繼續執行）。目前沒有作用中視窗時
+        // 補上狀態並投遞 WM_ACTIVATEAPP、WM_ACTIVATE、WM_SETFOCUS；已有作用中視窗（一般的 ShowWindow 流程）不重複處理。
+        if(!gui_.active){
+            gui_.active=id.window;gui_.focus=id.window;
+            enqueue_gui_message({id.window,1,0,0x1c});enqueue_gui_message({id.window,1,0,6});enqueue_gui_message({id.window,0,0,7});
+        }
+        if(native_gui_ && !native_gui_->display_fullscreen(id.window,true,mode)){
+            if(static const bool trace=std::getenv("X64ARM_TRACE_GRAPHICS_ERRORS")!=nullptr;trace)
+                std::fprintf(stderr,"[graphics] 進入全螢幕失敗 hwnd=%llx mode=%ux%u\n",static_cast<unsigned long long>(id.window),mode?mode->width:0U,mode?mode->height:0U);
+            return false;
+        }
         auto& window=found->second;
         if(!id.fullscreen){id.windowed_rect={window.x,window.y,static_cast<std::int32_t>(window.width),static_cast<std::int32_t>(window.height)};id.windowed_style=window.style;id.windowed_ex_style=window.ex_style;id.windowed_insets=window.frame_insets;}
         window.style=(window.style&~0x00cf0000U)|0x80000000U;window.frame_insets=std::array<std::uint32_t,4>{};

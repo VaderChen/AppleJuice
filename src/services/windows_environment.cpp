@@ -8,6 +8,7 @@
 #include "kernel_processor_layout.h"
 #include "ndis_processor_info.hpp"
 #include "windows_processor_features.hpp"
+#include "concrt_resource.hpp"
 #include "x64arm/unicode.hpp"
 #include "x64arm/windows_paths.hpp"
 #include "x64arm/windows_cpu_time.hpp"
@@ -62,10 +63,11 @@ std::u16string profile_directory(const RegistryState& registry,std::u16string si
 }
 // 與 CPUID、GetSystemInfo 及排程器一致：每個客體邏輯 CPU 為一核心、共用單一群組。
 // 不把宿主的核心或快取資訊當成客體可平行執行的資源。
+constexpr unsigned legacy_processor_record_size(bool x86){return x86?24U:32U;}
 std::vector<std::uint8_t> processor_relationships(std::uint32_t requested,unsigned processors,bool x86,bool legacy=false) {
     std::vector<std::uint8_t> bytes;
     const auto append=[&](std::uint32_t relation,std::uint64_t mask,const VirtualProcessorCache* cache=nullptr) {
-        const auto base=bytes.size();const auto size=legacy?(x86?24U:32U):relation==4?(x86?76U:80U):relation==2?(x86?52U:56U):(x86?44U:48U);bytes.resize(base+size);
+        const auto base=bytes.size();const auto size=legacy?legacy_processor_record_size(x86):relation==4?(x86?76U:80U):relation==2?(x86?52U:56U):(x86?44U:48U);bytes.resize(base+size);
         const auto put=[&](std::size_t offset,std::uint64_t value,unsigned count) {
             for(unsigned i=0;i<count;++i)bytes[base+offset+i]=static_cast<std::uint8_t>(value>>(i*8));
         };
@@ -94,6 +96,13 @@ std::vector<std::uint8_t> processor_relationships(std::uint32_t requested,unsign
     else relation(requested);
     return bytes;
 }
+}
+unsigned concrt_resource::node_count(unsigned processors){
+    // 兩種關係皆由 GetLogicalProcessorInformation 的客體拓撲產生。其舊版記錄長度固定。
+    const auto count=[&](unsigned relation){
+        return processor_relationships(relation,processors,false,true).size()/legacy_processor_record_size(false);
+    };
+    return static_cast<unsigned>(std::max(count(1),count(3)));
 }
 std::span<const WindowsServiceDescriptor> environment_service_descriptors() {
     static constexpr WindowsServiceDescriptor table[]{

@@ -132,8 +132,23 @@ class MetalRaster final:public RasterSurface,public std::enable_shared_from_this
         auto it=icons_.find(key);if(it==icons_.end()){
             NSImage* image=nil;if(!d.image.empty())image=[[NSImage alloc]initWithData:[NSData dataWithBytes:d.image.data() length:d.image.size()]];
             else if(d.system_icon==32513 || d.system_icon==32514 || d.system_icon==32516)image=[NSImage imageWithSystemSymbolName:d.system_icon==32513?@"xmark.octagon.fill":d.system_icon==32514?@"questionmark.circle":@"info.circle" accessibilityDescription:nil];else image=[NSImage imageNamed:d.system_icon==32515?NSImageNameCaution:NSImageNameApplicationIcon];
-            if(!image)return;auto rep=[[NSBitmapImageRep alloc]initWithBitmapDataPlanes:nullptr pixelsWide:w pixelsHigh:h bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bitmapFormat:NSBitmapFormatAlphaFirst|NSBitmapFormatThirtyTwoBitLittleEndian bytesPerRow:w*4 bitsPerPixel:32];std::memset(rep.bitmapData,0,static_cast<std::size_t>(w)*h*4);
-            [NSGraphicsContext saveGraphicsState];[NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithBitmapImageRep:rep]];[image drawInRect:NSMakeRect(0,0,w,h) fromRect:NSZeroRect operation:NSCompositingOperationCopy fraction:1];[NSGraphicsContext restoreGraphicsState];auto source=cached_texture(w,h);[source replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:rep.bitmapData bytesPerRow:w*4];if(icons_.size()>=32)icons_.clear();it=icons_.emplace(std::move(key),source).first;
+            if(!image)return;
+            auto source=cached_texture(w,h);
+            std::vector<std::uint32_t> pixels(static_cast<std::size_t>(w)*h);
+            auto colors=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            // 明確指定 BGRA 預乘排列，讓 AppKit 的繪製結果可直接上傳至 Metal。
+            const auto format=static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little)|static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedFirst);
+            auto bitmap=CGBitmapContextCreate(pixels.data(),w,h,8,static_cast<std::size_t>(w)*4,colors,format);
+            CGColorSpaceRelease(colors);
+            if(!bitmap)throw std::bad_alloc();
+            [NSGraphicsContext saveGraphicsState];
+            [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithCGContext:bitmap flipped:NO]];
+            [image drawInRect:NSMakeRect(0,0,w,h) fromRect:NSZeroRect operation:NSCompositingOperationCopy fraction:1];
+            [NSGraphicsContext restoreGraphicsState];
+            CGContextRelease(bitmap);
+            [source replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:pixels.data() bytesPerRow:static_cast<NSUInteger>(w)*4];
+            if(icons_.size()>=32)icons_.clear();
+            it=icons_.emplace(std::move(key),source).first;
         }
         auto p=params(d);p.kind=4;p.source={0,0,static_cast<std::int32_t>(w),static_cast<std::int32_t>(h)};p.blend=0x01ff0000;submit(p,d.excluded,it->second);
     }

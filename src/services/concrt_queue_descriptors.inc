@@ -41,3 +41,8 @@
 {"concrt140.dll","?_Internal_push_back@_Concurrent_vector_base_v4@details@Concurrency@@IAEPAXIAAI@Z",2},
 {"concrt140.dll","?_Internal_clear@_Concurrent_vector_base_v4@details@Concurrency@@IEAA_KP6AXPEAX_K@Z@Z",2},
 {"concrt140.dll","?_Internal_clear@_Concurrent_vector_base_v4@details@Concurrency@@IAEIP6AXPAXI@Z@Z",1},
+#define VECTOR_OWNER(dll,name,x86,x64,args) {dll,"?_Internal_" name "@_Concurrent_vector_base_v4@details@Concurrency@@" x86,args},{dll,"?_Internal_" name "@_Concurrent_vector_base_v4@details@Concurrency@@" x64,args+1},
+#define VECTOR_OP(name,x86,x64,routine,args) VECTOR_OWNER("msvcp100.dll",name,x86,x64,args) VECTOR_OWNER("msvcp110.dll",name,x86,x64,args) VECTOR_OWNER("msvcp120.dll",name,x86,x64,args) VECTOR_OWNER("msvcp120_app.dll",name,x86,x64,args) VECTOR_OWNER("concrt140.dll",name,x86,x64,args)
+#include "concrt_vector_exports.inc"
+#undef VECTOR_OP
+#undef VECTOR_OWNER

@@ -3,6 +3,7 @@
 #include "mapi_property_tag.h"
 #include "mapi_scalar_compare.h"
 #include "mapi_hex.h"
+#include "mapi_filetime.h"
 /* 純介面查詢、原子引用與 agile 物件直接 Resolve，不離開 resident AOT。 */
 #include "com_agile_layout.h"
 typedef __UINT32_TYPE__ Word;
@@ -510,6 +511,9 @@ EXPORT ScBinFromHexBounded(Pointer src,Pointer dst,Word count){
     return mapi_hex_convert(MapiHexBounded,src,dst,count,0,mapi_read_byte,mapi_write_byte);
 }
 __declspec(dllexport) uint64_t CALL FtAddFt(uint64_t left,uint64_t right){return left+right;}
+__declspec(dllexport) uint64_t CALL FtAdcFt(uint64_t left,uint64_t right,uint16_t *carry){
+    return mapi_add_filetime(left,right,carry);
+}
 __declspec(dllexport) uint64_t CALL FtSubFt(uint64_t minuend,uint64_t subtrahend){return minuend-subtrahend;}
 __declspec(dllexport) uint64_t CALL FtNegFt(uint64_t value){return 0-value;}
 __declspec(dllexport) uint64_t CALL FtMulDw(Word factor,uint64_t value){return factor*value;}

@@ -1,5 +1,6 @@
 #include "ansi_codepage.hpp"
 #include "x64arm/windows_services.hpp"
+#include "windows_icm_store.hpp"
 #include "service_callback_task.hpp"
 #include "x64arm/unicode.hpp"
 #include <bit>
@@ -124,7 +125,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi32_extra(GuestState& sta
             }
             if(name=="DeleteColorSpace"){
                 const auto found=gui_.color_spaces.find(arg(0));if(found==gui_.color_spaces.end())return fail(6);
-                if(arg(0)!=gui_.default_color_space){gui_.color_spaces.erase(found);for(auto& [handle,dc]:gui_.contexts){(void)handle;if(dc.color_space==arg(0))dc.color_space=0;}}
+                if(arg(0)!=gui_.default_color_space){
+                    gui_.color_spaces.erase(found);
+                    if(icm_profiles_)icm_profiles_->release_space(arg(0));
+                    for(auto& [handle,dc]:gui_.contexts)if(dc.color_space==arg(0)){
+                        dc.color_space=0;
+                        if(dc.icm_mode==2 && !IcmStore(*this,state,memory).refresh_dc_colors(handle) && icm_profiles_)
+                            icm_profiles_->dc_colors[handle].normal.reset();
+                    }
+                }
                 return done(1);
             }
             if(name.starts_with("GetLogColorSpace")){
@@ -140,7 +149,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi32_extra(GuestState& sta
             const auto previous=context->second.color_space?context->second.color_space:default_space();
             if(name=="GetColorSpace")return done(previous);
             if(!gui_.color_spaces.contains(arg(1)))return fail(6);
-            context->second.color_space=arg(1);return done(previous);
+            const auto old=context->second.color_space;context->second.color_space=arg(1);
+            if(!IcmStore(*this,state,memory).refresh_dc_colors(arg(0))){context->second.color_space=old;return done(0);}
+            return done(previous);
         }
         if(name=="MirrorRgn"){
             // 以視窗寬度為軸左右翻轉區域（x → 寬度 − x），結果重新正規化成水平帶。

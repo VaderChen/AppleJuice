@@ -2,6 +2,12 @@
 #include "guest_atl_thunk_code.hpp"
 #include "guest_comcat_code.hpp"
 #include "guest_ddraw_clipper_code.hpp"
+#include "guest_dciman_code.hpp"
+#include "guest_executive_list_code.hpp"
+#include "guest_mapi_packed_code.hpp"
+#include "guest_msasn1_code.hpp"
+#include "guest_odbc_installer_code.hpp"
+#include "guest_odbc_manager_code.hpp"
 #include "guest_cm_range_code.hpp"
 #include "guest_winsqlite3_code.hpp"
 #include "guest_olecli32_code.hpp"
@@ -9,6 +15,8 @@
 #include "guest_stl_atomic_wait_code.hpp"
 #include "guest_vcomp_legacy_code.hpp"
 #include "guest_vcomp_vector_code.hpp"
+#include "guest_vccorlib140_code.hpp"
+#include "guest_winrt_property_code.hpp"
 #include "x64arm/pe_loader.hpp"
 #include <algorithm>
 #include <array>
@@ -52,8 +60,16 @@ VCOMP_IMAGE(vc12,vcomp_vector,"vcomp120.dll")
 const std::array images{BuiltinImage{"atlthunk.dll",atl_thunk::image_x86,atl_thunk::image_x64},
     BuiltinImage{"applejuice-cm-range.dll",cm_range::image_x86,cm_range::image_x64},
     BuiltinImage{"applejuice-ddraw.dll",ddraw_clipper::image_x86,ddraw_clipper::image_x64},
+    BuiltinImage{"dciman32.dll",dciman::image_x86,dciman::image_x64},
+    BuiltinImage{"applejuice-executive.dll",executive_list::image_x86,executive_list::image_x64},
+    BuiltinImage{"applejuice-mapi-props.dll",mapi_packed::image_x86,mapi_packed::image_x64},
+    BuiltinImage{"applejuice-winrt-foundation.dll",winrt_property::image_x86,winrt_property::image_x64},
+    BuiltinImage{"msasn1.dll",msasn1::image_x86,msasn1::image_x64},
+    BuiltinImage{"odbccp32.dll",odbc_installer::image_x86,odbc_installer::image_x64},
+    BuiltinImage{"odbc32.dll",odbc_manager::image_x86,odbc_manager::image_x64},
     BuiltinImage{"comcat.dll",comcat::image_x86,comcat::image_x64},
     BuiltinImage{"msvcp140_atomic_wait.dll",stl_atomic_wait::image_x86,stl_atomic_wait::image_x64},
+    BuiltinImage{"vccorlib140.dll",vccorlib140::image_x86,vccorlib140::image_x64},
     BuiltinImage{"winsqlite3.dll",winsqlite3::image_x86,winsqlite3::image_x64},
     BuiltinImage{"msvcirt.dll",msvcirt::image_x86,msvcirt::image_x64},BuiltinImage{"olecli32.dll",olecli32::image_x86,{}},vc8,vc9,vc10,vc11,vc12};
 

@@ -39,6 +39,7 @@ class Family {
     std::function<Handle()> allocate_;
     std::map<Handle,std::shared_ptr<Endpoint>> handles_;
     std::map<Handle,Cursor> cursors_;
+    std::map<std::pair<DeviceId,std::uint64_t>,Device> known_classic_;
     std::map<DeviceId,std::shared_ptr<Server>> servers_;
     std::map<Handle,std::shared_ptr<Registration>> registrations_;
     std::map<Handle,std::shared_ptr<Registration>> deliveries_;
@@ -165,11 +166,37 @@ public:
         Job job;job.owner=handle;job.cancel=[group,result]{for(const auto& request:group->requests)request->cancel();result->complete({hresult(995),false});};
         job.poll=[group,result]{if(result->poll())return true;bool any=false;std::uint32_t error=hresult(31);for(const auto& request:group->requests){const auto value=request->poll();if(!value)return false;if(!value->error && value->value)any=true;else if(value->error)error=value->error;}result->complete({any?0U:error,any});return true;};jobs_.emplace(next_job_++,std::move(job));return result;
     }
+    Pending<Device> device_information(Handle radio,std::uint64_t address){
+        if(!address)return immediate<Device>(hresult(1168));
+        Search search;search.authenticated=search.remembered=search.unknown=search.connected=true;
+        if(radio){
+            const auto info=radio_info(radio);
+            if(info.error)return immediate<Device>(hresult(1168));
+            search.radio=info.value.id;
+        }
+        // 不發起新的 inquiry。優先回傳宿主更新後的連線狀態，保留先前探索到的離線裝置。
+        return collect<std::vector<Device>,Device>(radio,{},backend_->devices(search),[this,search,address](const auto& result)->Result<Device>{
+            if(result.error)return {result.error,{}};
+            for(const auto& device:result.value)if(device.address==address && search.matches(device)){
+                known_classic_[{device.radio,address}]=device;return {0,device};
+            }
+            for(const auto& [key,device]:known_classic_)if(key.second==address && search.matches(device)){
+                auto previous=device;previous.connected=false;return {0,previous};
+            }
+            return {hresult(1168),{}};
+        });
+    }
     Pending<Found<Device>> first_device(Search search,Handle radio=0){
         if(radio){const auto info=radio_info(radio);if(info.error)return immediate<Found<Device>>(info.error);search.radio=info.value.id;}
         if(search.inquiry && (!search.timeout_multiplier || search.timeout_multiplier>48))return immediate<Found<Device>>(hresult(87));
         return collect<std::vector<Device>,Found<Device>>(radio,{},backend_->devices(search),[this,search](const auto& result)->Result<Found<Device>>{
-            if(result.error)return {result.error,{}};std::vector<Device> values;for(const auto& device:result.value)if(search.matches(device))values.push_back(device);if(values.empty())return {hresult(259),{}};
+            if(result.error)return {result.error,{}};
+            std::vector<Device> values;
+            for(const auto& device:result.value)if(search.matches(device)){
+                if(device.address)known_classic_[{device.radio,device.address}]=device;
+                values.push_back(device);
+            }
+            if(values.empty())return {hresult(259),{}};
             const auto find=allocate();Cursor cursor;cursor.devices=std::move(values);const auto first=cursor.devices.front();cursors_.emplace(find,std::move(cursor));return {0,{find,0,first}};
         });
     }

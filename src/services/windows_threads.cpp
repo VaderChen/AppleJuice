@@ -31,6 +31,7 @@
 #include "srw_trace.hpp"
 #include "resident_service_policy.hpp"
 #include "guest_crt_state.h"
+#include "msvcp_tss.hpp"
 #include "guest_once_layout.h"
 #include "service_callback_task.hpp"
 #include "windows_loader_lock.hpp"
@@ -1223,9 +1224,21 @@ std::vector<GuestState *> WindowsServices::parallel_contexts(GuestState &state) 
     const auto allowed = available & current.affinity;
     if (!allowed)
         return {};
-    state.processor_id = static_cast<std::uint32_t>(((allowed & (UINT64_C(1) << current.ideal_processor))
-                                                         ? current.ideal_processor
-                                                         : static_cast<std::uint32_t>(std::countr_zero(allowed))));
+    // 只能在單一處理器上執行的可執行執行緒（SetThreadAffinityMask 釘住）：那顆處理器保留給它們，可用多顆處理器的執行緒
+    // 有其他選擇時避開。原本一律取理想處理器或最低位，不受限的運算執行緒占住處理器 0 後，釘在處理器 0 的主執行緒
+    // 每次重選都排不進去（Tales of Symphonia 影片播放：主執行緒 100% 就緒卻 0% 執行，四條解碼執行緒占滿 4 個 vCPU）。
+    // 全部執行緒都各自釘住（保留位元涵蓋所有選擇）時沿用原本的選法。X64ARM_PARALLEL_PINNED_RESERVE=0 關閉作對照。
+    static const bool pinned_reserve=[] {const auto* value=std::getenv("X64ARM_PARALLEL_PINNED_RESERVE");return !value || std::string_view(value)!="0";}();
+    std::uint64_t pinned=0;
+    if(pinned_reserve)for (const auto& [id,entry] : live_threads())
+        if (id != threads_.current && entry->status == ThreadStatus::Runnable && !entry->suspended)
+            if(const auto only=mask & entry->affinity;std::has_single_bit(only))pinned|=only;
+    const auto choose_processor=[&](std::uint64_t eligible,std::uint32_t ideal){
+        const auto own=std::has_single_bit(eligible)?eligible:UINT64_C(0);
+        const auto preferred=eligible & ~(pinned & ~own);const auto choices=preferred?preferred:eligible;
+        return static_cast<std::uint32_t>((choices & (UINT64_C(1) << ideal)) ? ideal : static_cast<std::uint32_t>(std::countr_zero(choices)));
+    };
+    state.processor_id = choose_processor(allowed,current.ideal_processor);
     available &= ~(UINT64_C(1) << state.processor_id);
     std::vector<GuestState *> result{&state};
     parallel_thread_ids_[parallel_thread_count_++] = threads_.current;
@@ -1277,10 +1290,7 @@ std::vector<GuestState *> WindowsServices::parallel_contexts(GuestState &state) 
         const auto eligible = available & thread.affinity;
         if (!eligible)
             continue;
-        thread.context.processor_id =
-            static_cast<std::uint32_t>(((eligible & (UINT64_C(1) << thread.ideal_processor))
-                                            ? thread.ideal_processor
-                                            : static_cast<std::uint32_t>(std::countr_zero(eligible))));
+        thread.context.processor_id = choose_processor(eligible,thread.ideal_processor);
         available &= ~(UINT64_C(1) << thread.context.processor_id);
         result.push_back(&thread.context);
         parallel_thread_ids_[parallel_thread_count_++] = id;
@@ -4888,6 +4898,7 @@ std::optional<std::uint32_t> WindowsServices::exit_thread(GuestState &state, Gue
     gui_.ole_initializations.erase(threads_.current);
     gui_.com_initializations.erase(threads_.current);
     if(gui_.com_main_sta==threads_.current)gui_.com_main_sta=0;
+    msvcp_tss::append_destructors(x86_,runtime_,memory,callbacks);
     for (std::size_t i = 0; i < runtime_.fls_used.size(); ++i) {
         if (trace_fls_values() && runtime_.fls_used[i] && runtime_.fls_callbacks[i] && runtime_.fls_values[i] == UINT64_MAX)
             std::fprintf(stderr, "[fls_sentinel] exit thread=%llu slot=%zu callback=0x%llx last_set=%s\n", static_cast<unsigned long long>(threads_.current), i,

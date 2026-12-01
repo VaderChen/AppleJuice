@@ -37,6 +37,8 @@ LLVM demangler 的聲明對應專案保存的 demangler 來源；另外使用的
 
 ## 其他來源與散布
 
+Windows SQLite 宿主後端使用 SQLite 3.54.1 的公有領域 C 原始碼，逐檔聲明保留於隨附的來源封存檔。[SQLite 公有領域聲明](https://www.sqlite.org/copyright.html)
+
 封存檔及 vendored 來源內的逐檔聲明仍須保留；以原授權全文及實際散布內容為準。SDK 樣本、外部 EXE／DLL、字型及測試素材依來源另行判斷。Apple SDK 與系統框架依其提供者條款使用，不因本索引而獲得重新散布權利。
 
 專案範圍說明見[授權文件](docs/licensing.md)。

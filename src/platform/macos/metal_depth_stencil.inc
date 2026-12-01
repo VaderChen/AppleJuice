@@ -87,10 +87,14 @@ bool metal_private_targets() noexcept {
 }
 void metal_private_color_transfer(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLTexture> texture,std::uint32_t level,std::uint32_t slice,
     std::span<std::uint8_t> data,std::uint32_t row,std::uint32_t image,MTLRegion region,bool upload){
-    const auto planes=static_cast<std::size_t>(region.size.depth),rows=static_cast<std::size_t>(region.size.height);
+    // 區塊壓縮（BC1～BC7）的資料以 4×4 區塊為一列：列數是區塊列數，不是像素高度（原本以像素高度計算，長度多 4 倍而拒絕傳輸）。
+    const bool block=texture.pixelFormat>=MTLPixelFormatBC1_RGBA && texture.pixelFormat<=MTLPixelFormatBC7_RGBAUnorm_sRGB;
+    const auto planes=static_cast<std::size_t>(region.size.depth),rows=block?(static_cast<std::size_t>(region.size.height)+3)/4:static_cast<std::size_t>(region.size.height);
     if(!image)image=static_cast<std::uint32_t>(std::size_t{row}*rows);
     const std::size_t length=std::size_t{image}*(planes-1)+std::size_t{row}*rows;
-    if(!length || data.size()<length)throw std::invalid_argument("Private 紋理傳輸資料不足");
+    if(!length || data.size()<length)throw std::invalid_argument("Private 紋理傳輸資料不足：紋理 "+std::to_string(texture.width)+"x"+std::to_string(texture.height)+"x"+std::to_string(texture.depth)+" 格式 "+std::to_string(static_cast<unsigned long>(texture.pixelFormat))+
+        " 層級 "+std::to_string(level)+" 切片 "+std::to_string(slice)+" 區域 "+std::to_string(region.size.width)+"x"+std::to_string(region.size.height)+"x"+std::to_string(region.size.depth)+" row="+std::to_string(row)+" image="+std::to_string(image)+
+        " 需要 "+std::to_string(length)+" 實得 "+std::to_string(data.size())+(upload?" 上傳":" 讀回"));
     auto lease=reserve_gpu_memory(length);
     auto buffer=[device newBufferWithLength:length options:MTLResourceStorageModeShared];if(!buffer)throw std::bad_alloc{};
     if(upload)std::memcpy(buffer.contents,data.data(),length);

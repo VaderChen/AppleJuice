@@ -1,0 +1,13 @@
+/* 名稱、儲存型別、命名空間、MSVC 型別編碼、雜湊方式、IPropertyValue 取值槽。 */
+VCCORLIB_SCALAR(Boolean, unsigned char, Platform, _N, boolean, 18)
+VCCORLIB_SCALAR(char16, uint16_t, default, _W, repeat16, 17)
+VCCORLIB_SCALAR(int8, int8_t, default, C, integer, 0)
+VCCORLIB_SCALAR(uint8, uint8_t, default, E, integer, 8)
+VCCORLIB_SCALAR(int16, int16_t, default, F, repeat16, 9)
+VCCORLIB_SCALAR(uint16, uint16_t, default, G, integer, 10)
+VCCORLIB_SCALAR(int32, int32_t, default, H, integer, 11)
+VCCORLIB_SCALAR(uint32, uint32_t, default, I, integer, 12)
+VCCORLIB_SCALAR(int64, int64_t, default, _J, fold64, 13)
+VCCORLIB_SCALAR(uint64, uint64_t, default, _K, fold64, 14)
+VCCORLIB_SCALAR(float32, float, default, M, single, 15)
+VCCORLIB_SCALAR(float64, double, default, N, real64, 16)

@@ -1084,13 +1084,21 @@ PeProgram load_pe(std::span<const std::uint8_t> bytes,PeOptions options){
     else if(!options.guest_image_path.empty())runtime.path=options.guest_image_path;
     program.state.rip=program.metadata.entry;
     if(!options.no_initial_thread){
-        program.state.reg(Gpr::Rsp)=stack_base.value+parsed.stack_size-(x86 ? 4 : 40);
+        // x86：進入點由執行緒啟動常式以 entry(PEB*) 呼叫（stdcall 形式的 cdecl 呼叫點），進入時 [esp] 是返回位址、[esp+4] 是 PEB 指標，
+        // 其上還有啟動常式自己的堆疊框；Windows 上 EXE 進入點的 ESP 距堆疊頂端 0x8C。原本只留返回位址（頂端 −4），
+        // 程式最外層堆疊框的 [ebp+8] 落在堆疊之外——C 執行階段的例外處理（_NLG_Notify 讀取建立者框的第一個參數）
+        // 在處理常式內再次存取違規並無限巢狀。PEB 指標在映像設定完成、TEB 建立後填入。
+        constexpr std::uint64_t x86_entry_frame=0x8c;
+        program.state.reg(Gpr::Rsp)=stack_base.value+parsed.stack_size-(x86 ? x86_entry_frame : 40);
         program.memory.store(GuestAddress{program.state.reg(Gpr::Rsp)},x86 ? 32 : 64,x86 ? UINT64_C(0x7ffffff0) : return_sentinel.value);
     }
     runtime.stack_base=options.no_initial_thread?0:stack_base.value;runtime.stack_size=parsed.stack_size;
     // parsed 僅由本次完整解析建立，映射後尚未執行客體；直接交接驗證結果。
     try{startup_profile::Scope phase("loader","configure_image",true);
-        program.services.configure_image_after_unwind_validation(program.state,program.memory,std::move(runtime),!options.no_initial_thread);}
+        program.services.configure_image_after_unwind_validation(program.state,program.memory,std::move(runtime),!options.no_initial_thread);
+        // x86 進入點的參數：PEB 指標（TEB+0x30）。
+        if(x86 && !options.no_initial_thread && program.state.fs_base)
+            program.memory.store(GuestAddress{program.state.reg(Gpr::Rsp)+4},32,program.memory.load(GuestAddress{program.state.fs_base+0x30},32));}
     catch(const HostCallFault& error){reject(error.what());}
     catch(const MemoryFault& error){
         std::ostringstream detail;detail<<error.what()<<"，address=0x"<<std::hex<<error.address.value<<" access="<<access_name(error.access)<<" size="<<std::dec<<error.size;

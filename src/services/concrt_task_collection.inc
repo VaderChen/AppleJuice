@@ -112,9 +112,22 @@ if(service.family=="concrt140.dll" && (name.starts_with("?Id@Context@") || name.
     // 目前 Context 的識別碼（第一次查詢時依序配發）、虛擬處理器（目前執行的處理器編號）與排程群組（預設群組 0）；執行緒沒有附加排程器、也不在執行 chore 時回 -1。
     // Oversubscribe 隱含附加；本執行緒池不以虛擬處理器數限制同時執行的工作，超額訂閱只記錄巢狀次數。
     const auto thread=threads_.current;
-    if(name.starts_with("?Oversubscribe@")){concrt_attached_.insert(thread);auto& depth=concrt_oversubscribed_[thread];if(static_cast<std::uint8_t>(call(0)))++depth;else if(depth)--depth;if(!depth)concrt_oversubscribed_.erase(thread);return finish(0);}
+    if(name.starts_with("?Oversubscribe@")){
+        concrt_attached_.insert(thread);
+        if(static_cast<std::uint8_t>(call(0))){
+            ++concrt_oversubscribed_[thread];
+        }else{
+            const auto depth=concrt_oversubscribed_.find(thread);
+            if(depth==concrt_oversubscribed_.end()){
+                throw_concrt_exception(state,memory,service,concrt_exception::Kind::InvalidOversubscribeOperation);
+                return std::nullopt;
+            }
+            if(!--depth->second)concrt_oversubscribed_.erase(depth);
+        }
+        return finish(0);
+    }
     if(!concrt_attached_.contains(thread) && !concrt_current_.contains(thread))return finish(UINT32_MAX);
-    if(name.starts_with("?Id@"))return finish(concrt_context_ids_.try_emplace(thread,static_cast<std::uint32_t>(concrt_context_ids_.size())).first->second);
+    if(name.starts_with("?Id@"))return finish(concrt_context_id(memory,thread));
     if(name.starts_with("?VirtualProcessorId@"))return finish(nested_service(state,memory,"kernel32.dll","GetCurrentProcessorNumber",{})&UINT32_MAX);
     return finish(0);
 }

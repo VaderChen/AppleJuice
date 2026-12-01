@@ -260,7 +260,9 @@ struct D3D12State {
     // readback_targets：錄製時記下的複製目的中屬於 CPU 讀回資源者（READBACK 等），提交排入時標上序號。
     struct Program {std::uint32_t type{};std::vector<Command> commands;std::vector<D3D12Replay> callbacks;std::vector<std::uint64_t> readback_targets;};
     struct List {std::uint32_t type{};std::uint64_t allocator{},root_buffer{};bool open{true},invalid_recording{};std::vector<Command> commands;std::vector<D3D12Replay> callbacks;
-        std::vector<std::uint64_t> readback_targets;std::shared_ptr<const Program> submitted;};
+        std::vector<std::uint64_t> readback_targets;std::shared_ptr<const Program> submitted;
+        // BeginRenderPass 的 RESOLVE 結束存取：EndRenderPass 時依序排入。
+        std::vector<Command> pass_end;bool in_pass{};};
     bool guest_root_recording{};
     // 重設清單時交出的提交快照：客體通常等 fence 完成才 Reset，提交執行緒早已放掉它的參照，快照（每幀數千個命令）
     // 會在客體執行緒上解構。有提交執行緒時改移到這裡，由提交執行緒每完成一件工作後釋放。
@@ -1440,6 +1442,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
     static const bool trace_frame_draws=std::getenv("X64ARM_TRACE_D3D12_FRAME_DRAWS")!=nullptr;
     static const bool trace_resource_lifetime=std::getenv("X64ARM_TRACE_D3D12_RESOURCE_LIFETIME")!=nullptr;
     static std::array<std::atomic<std::uint64_t>,6> frame_draws{};
+    // 同一診斷另記每幀寬度 960 以上視埠的最小寬高（動態解析度的實際渲染尺寸）。
+    static std::atomic<std::uint64_t> frame_viewport{UINT64_MAX};
     // 診斷（X64ARM_TRACE_D3D12_READBACK）：本幀已重播的提交中被 GPU 寫入（UAV／複製目的）的資源，只由重播端讀寫。
     static std::set<std::uint64_t> frame_written;
     const auto order_window=[]{return d3d12_order_trace();};
@@ -1574,7 +1578,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
             // 編碼執行緒的錯誤記成 D3D12 註記（與重播失敗相同），不延到協調者或其他執行緒的後端呼叫才拋出。
             auto* const shared=d3d12_.get();
             native=make_metal_command_thread(std::move(native),[shared,traced=std::make_shared<DiagnosticEvents>()](const std::string& error){
-                static const bool trace_errors=std::getenv("X64ARM_TRACE_D3D12")!=nullptr;
+                static const bool trace_errors=std::getenv("X64ARM_TRACE_D3D12")!=nullptr || std::getenv("X64ARM_TRACE_GRAPHICS_ERRORS")!=nullptr;
                 const std::lock_guard lock(shared->notes_mutex);
                 shared->worker_notes.push_back("d3d12_note=編碼執行緒失敗："+error);
                 if(trace_errors && traced->push_back(error))std::fprintf(stderr,"[d3d12] 編碼執行緒失敗：%s\n",error.c_str());
@@ -1835,9 +1839,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                 frame_written.clear();
                 std::array<std::uint64_t,6> n{};for(unsigned i=0;i<n.size();++i)n[i]=frame_draws[i].exchange(0,std::memory_order_relaxed);
                 if(n[0]>1000)d3d12_scene_frames().fetch_add(1,std::memory_order_relaxed);
-                std::fprintf(stderr,"[d3d12_frame] frame=%llu t=%.3f 直接=%llu 間接=%llu 運算=%llu 述詞略過=%llu 零元素=%llu 元素=%llu\n",static_cast<unsigned long long>(swap.frames),
+                std::fprintf(stderr,"[d3d12_frame] frame=%llu t=%.3f 直接=%llu 間接=%llu 運算=%llu 述詞略過=%llu 零元素=%llu 元素=%llu 最小視埠寬=%llu\n",static_cast<unsigned long long>(swap.frames),
                     std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(),static_cast<unsigned long long>(n[0]),static_cast<unsigned long long>(n[1]),
-                    static_cast<unsigned long long>(n[2]),static_cast<unsigned long long>(n[3]),static_cast<unsigned long long>(n[4]),static_cast<unsigned long long>(n[5]));
+                    static_cast<unsigned long long>(n[2]),static_cast<unsigned long long>(n[3]),static_cast<unsigned long long>(n[4]),static_cast<unsigned long long>(n[5]),
+                    [&]{const auto v=frame_viewport.exchange(UINT64_MAX,std::memory_order_relaxed);return static_cast<unsigned long long>(v==UINT64_MAX?0:v>>32);}());
             }
             // 診斷：X64ARM_TRACE_GRAPHICS_STATS=1 每 64 幀輸出 Metal 後端累計統計（GPU 忙碌、CPU 等待、命令執行緒同步、encoder 斷點），與 D3D11 相同。
             static const bool trace_stats=[] {const auto* value=std::getenv("X64ARM_TRACE_GRAPHICS_STATS");return value && std::string_view(value)=="1";}();
@@ -3035,7 +3040,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
             // 錄製內容在提交時整份移入快照，清單容量歸零：依上一份快照的命令數預留，避免錄製時反覆擴容搬移（每幀數千個命令）。
             const auto previous=list.submitted?list.submitted->commands.size():list.commands.size();
             if(list.submitted && d3d12_submitter_){const std::lock_guard lock(bridge.retired_mutex);bridge.retired_programs.push_back(std::move(list.submitted));}
-            list.submitted.reset();list.commands.clear();list.commands.reserve(std::min<std::size_t>(previous,65536));list.callbacks.clear();list.readback_targets.clear();list.open=true;list.invalid_recording=false;list.allocator=arg(1);if(arg(2))list.commands.push_back({"SetPipelineState",{arg(2)},{},{}});return finish(ok);}
+            list.submitted.reset();list.commands.clear();list.commands.reserve(std::min<std::size_t>(previous,65536));list.callbacks.clear();list.readback_targets.clear();list.open=true;list.invalid_recording=false;list.in_pass=false;list.pass_end.clear();list.allocator=arg(1);if(arg(2))list.commands.push_back({"SetPipelineState",{arg(2)},{},{}});return finish(ok);}
         if(!list.open)return finish(member=="Close"?fail:0);
         d3d12_drain_recording(memory,list);
         if(member=="Close"){
@@ -3052,6 +3057,45 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
             if(arg(5) || signature==bridge.signatures.end() || signature->second.arguments.size()!=1 || signature->second.operation==2){list.invalid_recording=true;return finish(0);}
         }
         // 錄製：保留原始參數與需要立即讀取的客體資料。
+        // ID3D12GraphicsCommandList4 render pass：BeginRenderPass(NumRenderTargets, pRenderTargets, pDepthStencil, Flags) 在錄製時展開成
+        // 既有的清除與 OMSetRenderTargets 命令（CLEAR 開始存取＝整個 view 清除；DISCARD／PRESERVE／NO_ACCESS 不動內容），
+        // RESOLVE 結束存取於 EndRenderPass 展開成逐子資源的 ResolveSubresource。x64 結構：RENDER_TARGET_DESC 88 位元組
+        //（描述元 0、開始存取 8、結束存取 32）、DEPTH_STENCIL_DESC 168 位元組（描述元 0、深度／模板開始 8／32、結束 56／112）。
+        // render pass 只能在直接命令清單內開啟，且不可巢狀；EndRenderPass 必須與 BeginRenderPass 成對。
+        if(member=="BeginRenderPass"){
+            const auto count=u32(1);
+            if(list.type!=0 || list.in_pass || count>8 || (count && !arg(2))){list.invalid_recording=true;return finish(0);}
+            list.in_pass=true;list.pass_end.clear();
+            const auto ending=[&](std::uint64_t access){
+                if(static_cast<std::uint32_t>(load(access,32))!=2)return;
+                const auto source=load(access+8,64),destination=load(access+16,64),parameters=load(access+32,64);const auto subresources=std::min(static_cast<std::uint32_t>(load(access+24,32)),4096U);
+                const auto format=load(access+40,32);
+                for(std::uint32_t i=0;i<subresources && parameters;++i){
+                    D3D12State::Command resolve;resolve.op=std::string_view{"ResolveSubresource"};
+                    resolve.values={destination,load(parameters+std::uint64_t{i}*28+4,32),source,load(parameters+std::uint64_t{i}*28,32),format};
+                    list.pass_end.push_back(std::move(resolve));
+                }
+            };
+            D3D12State::Command targets;targets.op=std::string_view{"OMSetRenderTargets"};
+            for(std::uint32_t i=0;i<count;++i){
+                const auto item=arg(2)+std::uint64_t{i}*88;const auto entry=read_descriptor(load(item,64));const auto view=entry?entry->view():GraphicsView{};
+                if(static_cast<std::uint32_t>(load(item+8,32))==2){D3D12State::Command clear;clear.op=std::string_view{"ClearRenderTargetView"};clear.values={load(item,64),0,0,0};clear.views.push_back(view);clear.data=bytes(item+16,16);list.commands.push_back(std::move(clear));}
+                targets.views.push_back(view);ending(item+32);
+            }
+            const auto depth_handle=arg(3)?load(arg(3),64):0;
+            if(depth_handle){
+                const auto entry=read_descriptor(depth_handle);const auto view=entry?entry->view():GraphicsView{};
+                const auto flags=(static_cast<std::uint32_t>(load(arg(3)+8,32))==2?1U:0U)|(static_cast<std::uint32_t>(load(arg(3)+32,32))==2?2U:0U);
+                if(flags){D3D12State::Command clear;clear.op=std::string_view{"ClearDepthStencilView"};clear.values={depth_handle,flags,0,load(arg(3)+44,32)&0xffU};clear.views.push_back(view);clear.data=bytes(arg(3)+16,4);list.commands.push_back(std::move(clear));}
+                targets.views.push_back(view);ending(arg(3)+56);ending(arg(3)+112);
+            }
+            targets.data={static_cast<std::uint8_t>(count),static_cast<std::uint8_t>(depth_handle?1:0)};
+            list.commands.push_back(std::move(targets));return finish(0);
+        }
+        if(member=="EndRenderPass"){
+            if(!list.in_pass){list.invalid_recording=true;return finish(0);}
+            list.in_pass=false;for(auto& resolve:list.pass_end)list.commands.push_back(std::move(resolve));list.pass_end.clear();return finish(0);
+        }
         D3D12State::Command command;command.op=member;command.values.reserve(service.arguments);
         for(unsigned i=1;i<service.arguments;++i)command.values.push_back(arg(i));
         if(member=="SetComputeRoot32BitConstants" || member=="SetGraphicsRoot32BitConstants")command.data=bytes(arg(3),std::size_t{u32(2)}*4);
@@ -4194,7 +4238,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                             std::uint64_t location;std::uint32_t size,format;std::memcpy(&location,view.data(),8);std::memcpy(&size,view.data()+8,4);std::memcpy(&format,view.data()+12,4);
                             const auto [object,offset]=resource_at(location);draw.indices=object?gpu_resource(object,offset,size,"index"):nullptr;draw.index_offset=static_cast<std::uint32_t>(offset);draw.index_format=format;
                         }
-                        else if(c.op=="RSSetViewports"sv){draw.viewports.clear();for(std::size_t i=0;i+24<=c.data.size();i+=24){std::array<float,6> viewport;std::memcpy(viewport.data(),c.data.data()+i,24);draw.viewports.push_back(viewport);}}
+                        else if(c.op=="RSSetViewports"sv){draw.viewports.clear();for(std::size_t i=0;i+24<=c.data.size();i+=24){std::array<float,6> viewport;std::memcpy(viewport.data(),c.data.data()+i,24);draw.viewports.push_back(viewport);}
+                            if(trace_frame_draws && !draw.viewports.empty() && draw.viewports[0][2]>=960.0F && draw.viewports[0][3]>=1.0F){
+                                const auto packed=(static_cast<std::uint64_t>(draw.viewports[0][2])<<32)|static_cast<std::uint32_t>(draw.viewports[0][3]);
+                                auto seen=frame_viewport.load(std::memory_order_relaxed);while(packed<seen && !frame_viewport.compare_exchange_weak(seen,packed,std::memory_order_relaxed)){}
+                            }}
                         else if(c.op=="RSSetScissorRects"sv){draw.scissors.clear();for(std::size_t i=0;i+16<=c.data.size();i+=16){std::array<std::int32_t,4> rect;std::memcpy(rect.data(),c.data.data()+i,16);draw.scissors.push_back(rect);}}
                         else if(c.op=="OMSetBlendFactor"sv)std::memcpy(draw.blend_factor.data(),c.data.data(),16);
                         else if(c.op=="OMSetStencilRef"sv)draw.stencil_reference=static_cast<std::uint32_t>(v[0]);
@@ -4233,6 +4281,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                                 }
                             }
                             written.insert(v[2]);
+                        }
+                        else if(c.op=="ResolveSubresource"sv){
+                            // (目的, 目的子資源, 來源, 來源子資源, 格式)：多重取樣來源解析到單一取樣目的；子資源＝層級＋切片×層級數。
+                            const auto view=[&](std::uint64_t object,std::uint64_t subresource){
+                                GraphicsView out;out.resource=gpu_resource(object);if(!out.resource)throw std::invalid_argument("ResolveSubresource 資源無效");
+                                const auto levels=std::max<std::uint32_t>(out.resource->desc.levels,1);const auto index=static_cast<std::uint32_t>(subresource);
+                                out.level=index%levels;out.slice=index/levels;out.format=static_cast<std::uint32_t>(v[4]);return out;};
+                            native.graphics_resolve(view(v[0],v[1]),view(v[2],v[3]),static_cast<std::uint32_t>(v[4]));written.insert(v[0]);
                         }
                         else if(c.op=="ClearRenderTargetView"sv){std::array<float,4> color;std::memcpy(color.data(),c.data.data(),16);if(c.views[0].resource)native.graphics_clear(c.views[0],color,0);}
                         else if(c.op=="ClearDepthStencilView"sv){

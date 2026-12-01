@@ -189,12 +189,16 @@ std::optional<std::uint32_t> WindowsServices::resume_gui_creation(GuestState& st
         if(!current.dialog && !(current.initial_size_pending && !current.show_after_create && !current.visible)){
             current.initial_size_pending=false;callbacks={{current.procedure,{handle,5,current.mdi_child?(current.show_command==2?1U:current.show_command==3?2U:0U):0U,(current.width&65535U)|((current.height&65535U)<<16)}},{current.procedure,{handle,3,0,gui_move_lparam(current)}}};
         }
+        append_window_event(callbacks,handle,WindowObjectEvent::Create);
+        if(current.visible)append_window_event(callbacks,handle,WindowObjectEvent::Show);
         auto mdi=finish_mdi_creation(handle,memory);callbacks.insert(callbacks.end(),mdi.begin(),mdi.end());
         start_callbacks(state,memory,std::move(callbacks),Continuation::GuiCreationFinish,id);return std::nullopt;
     }
     if(frame.continuation==Continuation::GuiCreationFinish && current.show_after_create){
         current.show_after_create=false;current.style|=0x10000000U;current.visible=true;
         if(native_gui_)show_native_window(handle,true);present_gui(handle);invalidate_window(handle);
+        std::vector<GuestCallback> callbacks;append_window_event(callbacks,handle,WindowObjectEvent::Show);
+        if(!callbacks.empty()){start_callbacks(state,memory,std::move(callbacks),Continuation::GuiCreationFinish,id);return std::nullopt;}
     }
     ++operation.index;return advance_gui_creation(state,memory,id);
 }catch(const std::bad_alloc&){const auto operation=gui_.creation_operations.find(frame.value);const auto failure=operation!=gui_.creation_operations.end() && operation->second.pending.front().window.modal?UINT64_MAX:0;cancel_gui_creation(frame.value,memory,state);last_error_=8;complete_call(state,memory,failure);return std::nullopt;}catch(...){cancel_gui_creation(frame.value,memory,state);throw;}

@@ -289,7 +289,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_dib_transfer(GuestState& st
                         for(unsigned c=0;c<f.table_entry;++c)memory.store(GuestAddress{at+c},8,c<3?(color>>((2-c)*8))&255:0);}
                     result=arg(4)?lines:1;
                 }else if(lines){
-                    const auto band=dib_band(memory,arg(4),f,lines);sync_raster_bitmap(memory,arg(1));const auto first=f.top?start:f.height-start-lines;
+                    auto band=dib_band(memory,arg(4),f,lines);
+                    if(!IcmStore(*this,state,memory).translate_dib(arg(0),band.pixels,arg(5),f.header,f.table_offset+f.table_count*f.table_entry,info_limit))
+                        throw DibError{last_error_};
+                    sync_raster_bitmap(memory,arg(1));const auto first=f.top?start:f.height-start-lines;
                     std::copy(band.pixels.begin(),band.pixels.end(),bitmap.pixels.begin()+static_cast<std::ptrdiff_t>(first*f.width));
                     // 寫入時解除共享資源快取；下一次 Metal 使用重新上傳，DIB section 同步客體 backing。
                     rasters_.erase(arg(1));raster_shared_.erase(arg(1));bitmap.resource_id=0;bitmap.raw_alpha=true;export_dib_bitmap(memory,arg(1));result=lines;
@@ -306,7 +309,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_dib_transfer(GuestState& st
             if(!stretch && (width<0 || height<0))throw DibError{87};
             if(width && height && sw && sh && lines){
                 if(std::uint64_t{f.stride}*lines>bits_limit)throw DibError{87};
-                const auto band=dib_band(memory,arg(9),f,lines);
+                auto band=dib_band(memory,arg(9),f,lines);
+                if(dc->second.icm_mode==2 && !IcmStore(*this,state,memory).translate_dib(arg(0),band.pixels,arg(10),f.header,f.table_offset+f.table_count*f.table_entry,info_limit))
+                    throw DibError{last_error_};
                 const auto sx=si(5),sy=si(6);std::int64_t y0=f.top?sy:static_cast<std::int64_t>(f.height)-sy-sh,y1=y0+sh;
                 const auto band_start=f.top?start:f.height-start-lines;
                 auto dx=static_cast<std::int64_t>(si(1)),dy=static_cast<std::int64_t>(si(2));auto dh=static_cast<std::int64_t>(height);

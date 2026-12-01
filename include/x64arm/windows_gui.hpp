@@ -1,5 +1,6 @@
 #pragma once
 #include "x64arm/windows_popup_position.hpp"
+#include "x64arm/kmt_command_context.hpp"
 #include "x64arm/windows_printing.hpp"
 #include "x64arm/windows_gui_drag.hpp"
 #include "x64arm/windows_ole_drag.hpp"
@@ -27,6 +28,10 @@
 #include "x64arm/windows_keyboard.hpp"
 
 namespace x64arm {
+class SharedEvent;
+class RasterSurface;
+struct RetainedFileMapping;
+struct KmtResidentPages;
 inline constexpr std::uint64_t gui_message_parent=UINT64_MAX-2;
 
 // 鍵集合每次改變都取得全域唯一版本；只改值不換版本。相同版本代表相同鍵集合，
@@ -133,7 +138,7 @@ struct GuiFontMetrics {
 using GuiTransform=std::array<double,6>;
 inline constexpr GuiTransform gui_identity{1,0,0,1,0,0};
 struct GuiDraw {
-    GuiTransform transform{gui_identity};bool device_coordinates{};
+    GuiTransform transform{gui_identity};bool device_coordinates{},drag_insert_overlay{};
     enum class Kind { Fill, Text, Line, Rectangle, Icon, Ellipse } kind{};
     std::int32_t x{}, y{}, right{}, bottom{};
     std::uint32_t color{};
@@ -552,9 +557,12 @@ struct GuiWindow {
     std::uint64_t list_header{},header_list{};
     std::uint32_t list_extended_style{},list_callback_mask{};
     std::uint32_t list_background{0xffffffU}; // LVM_SETBKCOLOR；0xffffffff（CLR_NONE）表示不清除、露出父視窗。
+    std::uint32_t list_top_index{};
     std::array<std::uint64_t,3> list_image_lists{};
     std::vector<GuiIcon> list_icons{};
     bool list_unicode{true};
+    bool list_drag_scrolled{};
+    std::uint32_t list_drag_scroll_time{};
     std::uint64_t menu{};
     std::vector<GuiToolbarButton> toolbar_buttons{};
     std::vector<std::u16string> toolbar_strings{};
@@ -1391,15 +1399,69 @@ struct GuiState : GuiStationNamespace {
     std::set<std::uint32_t> kmt_adapters{};std::uint32_t next_kmt_adapter{0x40000040U};
     // D3DKMT 裝置：所屬介面卡與佇列上限；VidPn 來源 0 的擁有者裝置與擁有類型（D3DKMT_VIDPNSOURCEOWNER_TYPE）。
     struct KmtOffer {std::uint32_t priority{},flags{};bool backed{};bool operator==(const KmtOffer&)const=default;};
-    struct KmtDevice {std::uint32_t adapter{},present_limit{},flip_limit{};std::map<std::uint64_t,KmtOffer> offers{};bool operator==(const KmtDevice&)const=default;};
+    struct KmtHardwareQueue {
+        std::shared_ptr<void> native;
+        std::uint64_t mapping{};
+        std::uint32_t progress{},flags{};
+        bool operator==(const KmtHardwareQueue&)const=default;
+    };
+    struct KmtContext {
+        std::shared_ptr<void> native;
+        std::uint64_t mapping{},mapping_size{};
+        bool hardware{},in_process_priority{};
+        std::int32_t scheduling_priority{};
+        std::map<std::uint32_t,KmtHardwareQueue> queues{};
+        bool operator==(const KmtContext&)const=default;
+    };
+    struct KmtDevice {
+        std::uint32_t adapter{},present_limit{},flip_limit{};
+        std::map<std::uint64_t,KmtOffer> offers{};
+        std::map<std::uint32_t,KmtContext> contexts{};
+        std::shared_ptr<std::atomic<bool>> gpu_failed{};
+        struct Residency {
+            std::shared_ptr<const KmtResidentPages> pages;
+            std::uint32_t references{};
+            bool operator==(const Residency&)const=default;
+        };
+        std::map<std::uint64_t,Residency> residency{};
+        bool operator==(const KmtDevice&)const=default;
+    };
     std::uint32_t system_palette_use{1}; // SYSPAL_STATIC
     std::map<std::uint32_t,KmtDevice> kmt_devices{};std::uint32_t next_kmt_device{0x40000c00U},kmt_vidpn_owner{},kmt_vidpn_owner_type{};
     // D3DKMT 同步物件與 keyed mutex（windows_d3dkmt_sync.cpp）：本機 handle 與共用 handle 都指向物件編號；CPU 等待者在條件成立時設定事件。
     struct KmtPagingQueue {std::uint32_t device{},sync{};std::int32_t priority{};bool operator==(const KmtPagingQueue&)const=default;};
     std::map<std::uint32_t,KmtPagingQueue> kmt_paging_queues;
-    struct KmtSync {std::uint32_t type{},device{};std::uint64_t value{},maximum{},cpu_address{},event{};bool paging{};bool operator==(const KmtSync&)const=default;};
+    struct KmtSync {
+        std::uint32_t type{},device{};
+        std::uint64_t value{},maximum{},cpu_address{};
+        std::shared_ptr<SharedEvent> notification;
+        std::shared_ptr<void> backing;
+        bool queue_owned{},closed{};
+        unsigned gpu_refs{};
+        std::map<std::uint32_t,std::uint32_t> alias_devices;
+        std::uint64_t gpu_address{};
+        std::uint64_t* mapped_value{};
+        void set_value(std::uint64_t next){
+            value=next;
+            if(mapped_value)std::atomic_ref(*mapped_value).store(next,std::memory_order_release);
+        }
+        std::uint32_t handle_device(std::uint32_t handle)const{
+            const auto it=alias_devices.find(handle);return it==alias_devices.end()?device:it->second;
+        }
+        bool operator==(const KmtSync&)const=default;
+    };
     struct KmtMutex {std::uint64_t key{},fence{};bool owned{};std::uint32_t owner{};std::vector<std::uint8_t> private_data;bool operator==(const KmtMutex&)const=default;};
-    struct KmtWaiter {std::vector<std::pair<std::uint64_t,std::uint64_t>> targets;bool any{};std::uint64_t mutex{},key{},event{};bool operator==(const KmtWaiter&)const=default;};
+    struct KmtWaiter {
+        std::vector<std::pair<std::uint64_t,std::uint64_t>> targets;
+        bool any{};
+        std::uint64_t mutex{},key{},event{};
+        std::shared_ptr<SharedEvent> notification;
+        KmtQueuePacket packet;
+        std::vector<std::uint32_t> queues;
+        std::shared_ptr<std::atomic<bool>> gpu_failed;
+        bool signal{},rewind{};
+        bool operator==(const KmtWaiter&)const=default;
+    };
     std::map<std::uint64_t,KmtSync> kmt_sync_objects{};std::map<std::uint32_t,std::uint64_t> kmt_sync_handles{},kmt_sync_shared{};
     std::map<std::uint64_t,KmtMutex> kmt_mutexes{};std::map<std::uint32_t,std::uint64_t> kmt_mutex_handles{},kmt_mutex_shared{};
     std::vector<KmtWaiter> kmt_waiters{};std::uint64_t next_kmt_object{1};std::uint32_t next_kmt_sync{0x40100000U};
@@ -1407,12 +1469,19 @@ struct GuiState : GuiStationNamespace {
     // 本機資源 handle → {裝置, 資源物件}；hGlobalShare → 資源物件。全部本機 handle 關閉時資源與其全域共用 handle 一併釋放。
     // 資源的各配置以 allocation_ids 識別；建立者銷毀配置時一併移出資源，開啟者的配置 handle 只是本機參考。
     struct KmtBacking {
-        std::uint64_t address{};
-        std::shared_ptr<const void> section;
+        std::uint64_t address{},size{};
+        std::shared_ptr<const RetainedFileMapping> section;
+        bool repurposed{},decommitted{};
         bool operator==(const KmtBacking&)const=default;
     };
-    struct KmtResource {std::vector<std::uint8_t> runtime_data,driver_data;std::vector<std::vector<std::uint8_t>> allocations;std::vector<std::uint64_t> allocation_ids;std::map<std::uint64_t,KmtBacking> backings;std::map<std::uint64_t,std::uint32_t> priorities;bool operator==(const KmtResource&)const=default;};
-    struct KmtAllocation {std::uint32_t device{};std::uint64_t resource{};std::vector<std::uint8_t> driver_data;std::uint64_t entry{};bool owner{};std::uint32_t priority{0x78000000U};KmtBacking backing{};bool operator==(const KmtAllocation&)const=default;};
+    struct KmtResource {std::vector<std::uint8_t> runtime_data,driver_data;std::vector<std::vector<std::uint8_t>> allocations;std::vector<std::uint64_t> allocation_ids;std::map<std::uint64_t,std::shared_ptr<KmtBacking>> backings;std::map<std::uint64_t,std::uint32_t> priorities;bool shared{};bool operator==(const KmtResource&)const=default;};
+    struct KmtAllocation {
+        std::uint32_t device{};std::uint64_t resource{};std::vector<std::uint8_t> driver_data;
+        std::uint64_t entry{};bool owner{};std::uint32_t priority{0x78000000U};std::shared_ptr<KmtBacking> backing{};
+        std::uint32_t locks{},lock_flags{};
+        std::array<std::uint64_t,2> section_views{}; // 唯讀與可寫映射，最後一次解鎖時釋放。
+        bool operator==(const KmtAllocation&)const=default;
+    };
     std::map<std::uint64_t,KmtResource> kmt_resources{};std::map<std::uint32_t,std::pair<std::uint32_t,std::uint64_t>> kmt_resource_handles{};
     std::map<std::uint32_t,std::uint64_t> kmt_resource_shared{};std::map<std::uint32_t,KmtAllocation> kmt_allocations{};
     std::uint64_t com_main_sta{}; // 依首次 STA 初始化順序識別，非依 thread ID 排序。
@@ -1444,7 +1513,15 @@ struct GuiState : GuiStationNamespace {
     std::map<std::uint64_t,std::uint64_t> shell_locks;
     std::uint32_t common_dialog_error{};
     std::map<std::uint64_t,GuiGlobalMemory> global_memory{};
-    std::set<std::uint64_t> drag_lists{};std::map<std::uint64_t,std::int32_t> drag_insertions{};
+    struct DragInsertion {
+        std::uint64_t parent{};
+        std::int32_t x{},y{};
+        GuiRect bounds{};
+        std::shared_ptr<RasterSurface> target,background;
+        bool operator==(const DragInsertion&)const=default;
+    };
+    std::set<std::uint64_t> drag_lists{};
+    std::map<std::uint64_t,DragInsertion> drag_insertions{};
     std::array<std::int32_t,2> pointer_position{};
     std::map<std::uint64_t,GuiControlNotification> control_notifications{};
     std::vector<std::uint64_t> control_notification_buffers{};
@@ -1593,6 +1670,9 @@ public:
     virtual void webview_post_message(std::uint64_t,const std::u16string&,bool) {}
     // UTF-16 的行首／行末索引，不含 CRLF；軟換行與實際原生文字排版共用。
     virtual std::optional<std::vector<std::array<std::uint32_t,2>>> text_line_ranges(std::uint64_t) {return std::nullopt;}
+    virtual bool reset_gamma_ramp() {return false;}
+    virtual bool adjust_fullscreen_gamma(const struct DisplayGammaAdjustment&) {return false;}
+    virtual void list_set_top_row(std::uint64_t,std::int32_t) {}
 };
 GuiFont gui_font(const GuiState&,std::uint64_t font_handle);
 // 字型字元集對應的 ANSI 碼頁（windows_fonts.cpp）；SYMBOL_CHARSET 回 0，代表位元組直接對應字碼。

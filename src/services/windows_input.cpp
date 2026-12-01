@@ -199,6 +199,23 @@ void WindowsServices::record_mouse_move_point(std::int64_t x,std::int64_t y,std:
     auto& points=gui_.mouse_move_points;points.push_back(sample);
     if(points.size()>64)points.erase(points.begin(),points.begin()+static_cast<std::ptrdiff_t>(points.size()-64));
 }
+// SetCursorPos 把游標移到新位置時，Windows 會讓游標下（或擷取中）的視窗收到 WM_MOUSEMOVE。以「WM_MOUSEMOVE 記下位置、每幀與中心相減、
+// 再 SetCursorPos 置中」控制視角的程式靠這則訊息把記下的位置重設回中心；少了它就每幀都算出同一段位移、鏡頭轉個不停
+//（Tales of Zestiria 關掉操作說明後）。位置沒變不送。X64ARM_SETCURSORPOS_MOVE=0 關閉。
+void WindowsServices::post_cursor_move(std::array<std::int32_t,2> point,std::uint32_t time){
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_SETCURSORPOS_MOVE");return !value || std::string_view(value)!="0";}();
+    if(!enabled)return;
+    auto [target,hit]=gui_mouse_hit(gui_,point[0],point[1],gui_.input_desktop);(void)hit;
+    if(gui_.capture)target=gui_.capture;
+    if(!target)return;
+    const auto origin=gui_client_origin(gui_,target);
+    const auto xy=(static_cast<std::uint64_t>(std::int64_t{point[0]}-origin[0])&65535U)|((static_cast<std::uint64_t>(std::int64_t{point[1]}-origin[1])&65535U)<<16);
+    GuiMessage message{target,mouse_keys(gui_.input_keyboard),xy,0x200};
+    message.has_point=true;message.screen_point=true;message.point=point;
+    message.modifiers=modifiers(gui_.input_keyboard);message.keyboard_snapshot=gui_.input_keyboard;message.queued_time=time;
+    message.source_device=2;message.source_origin=2;
+    queue_gui_mouse(std::move(message));
+}
 std::optional<std::uint32_t> WindowsServices::invoke_input_api(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;const auto d=[&](unsigned i){return static_cast<std::uint32_t>(arg(i));};
     std::uint64_t result{};const auto fail=[&](unsigned error){last_error_=error;result=0;};

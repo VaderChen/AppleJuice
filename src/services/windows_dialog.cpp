@@ -169,7 +169,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_dialog(GuestState& stat
     const bool modal=symbol.starts_with("DialogBox"),indirect=symbol.find("Indirect")!=std::string_view::npos;
     const auto fail=[&](std::uint32_t error){last_error_=error;arg.return_to(state,modal?UINT64_MAX:0);};
     if(!arg(1)){fail(87);return std::nullopt;}
-    if(arg(2) && !gui_.windows.contains(arg(2))){last_error_=1400;arg.return_to(state,0);return std::nullopt;}
+    auto owner=arg(2);
+    if(modal && owner==gui_.desktop)owner=0;
+    if(owner && !gui_.windows.contains(owner)){last_error_=1400;arg.return_to(state,0);return std::nullopt;}
+    if(modal && owner)owner=gui_root_window(owner);
     try {
         std::uint64_t begin=arg(1),size=output_limit;
         if(!indirect){
@@ -181,7 +184,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_dialog(GuestState& stat
         if(begin%4 || size<18)throw DialogFailure{13};
         DialogReader reader(memory,begin,size);const auto first=reader.number(2),second=reader.number(2);const bool extended=second==65535;
         GuiWindow window;window.dpi_context=effective_dpi_context();window.thread=threads_.current;window.dialog=true;window.modal=modal;window.instance=arg(0)?arg(0):runtime_.image.base;
-        window.owner=arg(2);window.dialog_proc=arg(3);window.font=0xb011;
+        window.owner=owner;window.dialog_proc=arg(3);window.font=0xb011;
         if(extended){if(first!=1)throw DialogFailure{13};window.context_help_id=static_cast<std::uint32_t>(reader.number(4));window.ex_style=static_cast<std::uint32_t>(reader.number(4));window.style=static_cast<std::uint32_t>(reader.number(4));}
         else {window.style=static_cast<std::uint32_t>(first|(second<<16));window.ex_style=static_cast<std::uint32_t>(reader.number(4));}
         const auto count=reader.number(2);if(count>=4096 || gui_.windows.size()>4095-count)throw DialogFailure{8};
