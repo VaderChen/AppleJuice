@@ -188,16 +188,17 @@ bool capture_metadata(NetworkConfiguration& config,bool* dns_captured){
         if(!ipv6_gateways(config))for(auto& item:config.interfaces)item.ipv6_gateways.clear();}
     Owned owner(SCDynamicStoreCreate(nullptr,CFSTR("MacWin IP Helper"),nullptr,nullptr));if(!owner.value)return false;
     const auto store=static_cast<SCDynamicStoreRef>(const_cast<void*>(owner.value));
-    Owned keys(SCDynamicStoreCopyKeyList(store,CFSTR("Setup:/Network/Service/[^/]+/IPv4")));
+    Owned keys(SCDynamicStoreCopyKeyList(store,CFSTR("Setup:/Network/Service/[^/]+/Interface")));
     Owned requested(CFArrayCreateMutable(nullptr,0,&kCFTypeArrayCallBacks));
     if(requested.value){
         const auto names=static_cast<CFMutableArrayRef>(const_cast<void*>(requested.value));
         CFArrayAppendValue(names,CFSTR("State:/Network/Global/DNS"));
+        CFArrayAppendValue(names,CFSTR("Setup:/Network/Global/IPv4"));
         if(keys.value){const auto list=static_cast<CFArrayRef>(keys.value);
             for(CFIndex i=0;i<CFArrayGetCount(list);++i){
-                const auto setup=string(CFArrayGetValueAtIndex(list,i));if(setup.size()<6)continue;
-                const auto prefix=setup.substr(0,setup.size()-5),state=std::string("State:")+prefix.substr(6);
-                for(const auto& key:{setup,prefix+"/Interface",state+"/IPv4",state+"/SMB",prefix+"/SMB"}){
+                const auto link=string(CFArrayGetValueAtIndex(list,i));if(!link.ends_with("/Interface"))continue;
+                const auto prefix=link.substr(0,link.rfind('/')),state=std::string("State:")+prefix.substr(6);
+                for(const auto& key:{link,prefix+"/IPv4",state+"/IPv4",state+"/SMB",prefix+"/SMB"}){
                     Owned name(CFStringCreateWithCString(nullptr,key.c_str(),kCFStringEncodingUTF8));
                     if(name.value)CFArrayAppendValue(names,name.value);
                 }
@@ -210,15 +211,27 @@ bool capture_metadata(NetworkConfiguration& config,bool* dns_captured){
     Owned global_dns(copy(store,snapshot,"State:/Network/Global/DNS"));
     if(global_dns.value){const auto captured=dns(config,global_dns.value);if(dns_captured)*dns_captured=captured;}
     {startup_profile::Scope services("network_startup","service_settings",true);
-    if(keys.value){const auto list=static_cast<CFArrayRef>(keys.value);
+    if(keys.value && CFArrayGetCount(static_cast<CFArrayRef>(keys.value))){const auto list=static_cast<CFArrayRef>(keys.value);
+        Owned global(copy(store,snapshot,"Setup:/Network/Global/IPv4"));
+        const auto order=field(global.value,kSCPropNetServiceOrder);
+        std::map<std::string,CFIndex> service_ranks,interface_ranks;
+        if(order && CFGetTypeID(order)==CFArrayGetTypeID()){
+            const auto ids=static_cast<CFArrayRef>(order);
+            for(CFIndex j=0;j<CFArrayGetCount(ids);++j)service_ranks.emplace(string(CFArrayGetValueAtIndex(ids,j)),j);
+        }
         for(CFIndex i=0;i<CFArrayGetCount(list);++i){
-            const auto setup=string(CFArrayGetValueAtIndex(list,i));if(setup.size()<6)continue;
-            const auto prefix=setup.substr(0,setup.size()-5),id=prefix.substr(prefix.rfind('/')+1);
+            const auto link_key=string(CFArrayGetValueAtIndex(list,i));if(!link_key.ends_with("/Interface"))continue;
+            const auto prefix=link_key.substr(0,link_key.rfind('/')),id=prefix.substr(prefix.rfind('/')+1);
             const auto state=std::string("State:")+prefix.substr(6);
-            Owned settings(copy(store,snapshot,setup)),link(copy(store,snapshot,prefix+"/Interface")),active(copy(store,snapshot,state+"/IPv4"));
+            Owned settings(copy(store,snapshot,prefix+"/IPv4")),link(copy(store,snapshot,link_key)),active(copy(store,snapshot,state+"/IPv4"));
             auto device=string(field(active.value,kSCPropInterfaceName));if(device.empty())device=string(field(link.value,kSCPropNetInterfaceDeviceName));
             const auto item=std::find_if(config.interfaces.begin(),config.interfaces.end(),[&](const auto& value){return value.name==device;});
             if(item==config.interfaces.end())continue;
+            if(const auto rank=service_ranks.find(id);rank!=service_ranks.end()){
+                const auto [pos,inserted]=interface_ranks.emplace(device,rank->second);
+                if(!inserted)pos->second=std::min(pos->second,rank->second);
+            }
+            if(!settings.value)continue;
             const auto mode=field(settings.value,kSCPropNetIPv4ConfigMethod);
             item->dhcp_enabled=item->dhcp_enabled || (mode && CFEqual(mode,kSCValNetIPv4ConfigMethodDHCP));
             address(item->gateways,string(field(active.value,kSCPropNetIPv4Router)));
@@ -236,6 +249,14 @@ bool capture_metadata(NetworkConfiguration& config,bool* dns_captured){
                 config.scope_id.assign(reinterpret_cast<const char*>(CFDataGetBytePtr(scope)),static_cast<std::size_t>(CFDataGetLength(scope)));
                 if(const auto end=config.scope_id.find('\0');end!=config.scope_id.npos)config.scope_id.resize(end);
             }
+        }
+        if(!interface_ranks.empty()){
+            // 多個服務可共用同一介面；未配置服務優先序的介面沿用快照順序。
+            const auto rank=[&](const NetworkInterface& item){
+                const auto found=interface_ranks.find(item.name);
+                return found==interface_ranks.end()?std::numeric_limits<CFIndex>::max():found->second;
+            };
+            std::stable_sort(config.interfaces.begin(),config.interfaces.end(),[&](const auto& a,const auto& b){return rank(a)<rank(b);});
         }
     }}
 #else

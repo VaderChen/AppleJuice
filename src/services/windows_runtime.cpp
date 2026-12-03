@@ -1,6 +1,9 @@
 #include "windows_callback_stack.hpp"
+#include "windows_thread_segments.hpp"
 #include "component_category_defaults.hpp"
 #include "x64arm/windows_services.hpp"
+#include "kernel_identity_layout.h"
+#include "windows_api_set_namespace.hpp"
 #include "crt_program_data.hpp"
 #include "crt_guest_buffer.hpp"
 #include "crt_stream_text.hpp"
@@ -1080,7 +1083,7 @@ void WindowsServices::initialize_runtime(GuestMemory& memory, std::u16string_vie
         auto data=utf16_bytes(u"C:\\Program Files");runtime_.registry.bytes+=data.size();++runtime_.registry.values;
         runtime_.registry.keys[key][name]={1,std::move(data)};
     }
-    if(!category_manager_provisioned(runtime_.registry))provision_category_manager(runtime_.registry);
+    if(!builtin_components_provisioned(runtime_.registry))provision_builtin_components(runtime_.registry);
     {startup_profile::Scope network("services","network_configuration",true);
         if(runtime_.network.external_io && !runtime_.network.configuration->captured)
             (void)snapshot_network_configuration(*runtime_.network.configuration);
@@ -1107,6 +1110,12 @@ void WindowsServices::configure_image_after_unwind_validation(GuestState& state,
     install_guard(memory,runtime_.image);
     if(initial_thread)memory.map(teb_base_, x86_?0x4000:GUEST_CRT_TEB_SIZE, read_write);
     memory.map(peb_base_, 0x1000, read_write);
+    memory.store(GuestAddress{peb_base_.value+(x86_?KI_PEB32_SESSION:KI_PEB64_SESSION)},32,KI_INTERACTIVE_SESSION);
+    const auto& api_sets=detail::api_set_namespace();
+    const auto schema_bytes=(api_sets.size()+4095)&~std::size_t{4095};
+    const auto schema=runtime_allocate(memory,api_sets,schema_bytes,4096);
+    memory.protect(GuestAddress{schema},schema_bytes,permission(Access::Read));
+    memory.store(GuestAddress{peb_base_.value+(x86_?0x38U:0x68U)},program_bits,schema);
     publish_loader_lock(memory,peb_base_.value,x86_,0,0);
     (void)process_debugger::self(memory,peb_base_,runtime_.network.external_io);
     if(initial_thread)memory.map(exception_base_, 16 * 8192, read_write);
@@ -1114,7 +1123,7 @@ void WindowsServices::configure_image_after_unwind_validation(GuestState& state,
     // 而非 FNINIT 的 0x37F；CRT 之後的 _controlfp／_fpreset 照常覆寫。
     if(initial_thread){state.x87_control=0x027f;state.mxcsr=0x1f80;}
     if (x86_) {
-        state.segments={0x23,0x1b,0x23,0x23,0x3b,0};
+        state.segments=thread_segments::x86;
         if(initial_thread){
         state.fs_base = teb_base_.value;
         memory.store(GuestAddress{teb_base_.value},32,UINT32_MAX);
@@ -1144,7 +1153,7 @@ void WindowsServices::configure_image_after_unwind_validation(GuestState& state,
         }
         }
     } else {
-    state.segments={0x2b,0x33,0x2b,0x2b,0x53,0x2b};
+    state.segments=thread_segments::x64;
     if(initial_thread){
     state.gs_base = teb_base_.value;
     memory.store(GuestAddress{teb_base_.value + 8}, 64, runtime_.image.stack_base + runtime_.image.stack_size);

@@ -1,3 +1,4 @@
+#include "file_name_expression.h"
 #include "ansi_codepage.hpp"
 #include "x64arm/windows_services.hpp"
 #if defined(__APPLE__)
@@ -105,19 +106,8 @@ bool find_matches(std::u16string pattern,std::u16string_view name,bool case_sens
         for(auto& c:folded_name)c=unicode_case_unit(c,true);
         name=folded_name;
     }
-    std::vector<bool> previous(name.size()+1),next(name.size()+1);previous[0]=true;
-    const auto last_dot=name.find_last_of(u'.');
-    for(const auto c:expression) {
-        std::fill(next.begin(),next.end(),false);
-        for(std::size_t j=0;j<=name.size();++j) {
-            if(c==u'*' || c==u'<')next[j]=previous[j] || (j && next[j-1] && (c==u'*' || j-1!=last_dot));
-            else if(c==u'>')next[j]=(previous[j] && (j==name.size() || name[j]==u'.')) || (j && previous[j-1] && name[j-1]!=u'.');
-            else if(c==u'"')next[j]=(j==name.size() && previous[j]) || (j && previous[j-1] && name[j-1]==u'.');
-            else next[j]=j && previous[j-1] && c==name[j-1];
-        }
-        previous.swap(next);
-    }
-    return previous.back();
+    std::vector<std::uint8_t> rows(2*(name.size()+1));
+    return file_name_expression(expression.data(),expression.size(),name.data(),name.size(),rows.data())!=0;
 }
 // Win32 與 CRT 使用同一份目錄快照及 DOS 萬用字元規則，僅輸出 ABI 不同。
 std::pair<std::uint32_t,DirectorySearch> find_directory(ReadOnlyFiles& files,std::string path,bool case_sensitive=false,bool directories_only=false) {

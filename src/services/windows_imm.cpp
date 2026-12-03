@@ -1,4 +1,8 @@
 #include "service_callback_task.hpp"
+#include "ansi_codepage.hpp"
+#include "crypto_digest.hpp"
+#include "registry_direct_write.hpp"
+#include "windows_locale_data.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include <algorithm>
@@ -6,21 +10,45 @@
 #include <stdexcept>
 namespace x64arm {
 namespace {
+#include "imm_dictionary.inc"
+// INPUTCONTEXT 的組件之後是 DWORD 訊息數及對齊至指標的 HIMCC。
+struct ImmMessageLayout {
+    unsigned unit, count, buffer;
+    explicit ImmMessageLayout(bool x86)
+        : unit(x86?4U:8U), count(x86?296U:320U), buffer(x86?300U:328U) {}
+};
+// 輸入法可以替換 hMsgBuf。卸下的 IMCC 交還呼叫端，內容銷毀時只回收仍屬於它的組件。
+void imm_sync_message_buffer(GuestMemory& memory,const ImmMessageLayout& layout,std::uint64_t handle,
+                             GuiImmContext& context,std::map<std::uint64_t,GuiImmBuffer>& buffers){
+    if(context.snapshot.empty())return;
+    const auto installed=memory.load(GuestAddress{context.storage+layout.buffer},static_cast<std::uint8_t>(layout.unit*8));
+    auto& owned=context.buffers[4];
+    if(installed==owned)return;
+    if(const auto previous=buffers.find(owned);previous!=buffers.end())previous->second.context=0;
+    owned=0;
+    if(const auto next=buffers.find(installed);next!=buffers.end() && !next->second.context){
+        next->second.context=handle;
+        next->second.kind=4;
+        owned=installed;
+    }
+}
 std::vector<std::uint32_t> imm_clauses(std::u16string_view text){return {0,static_cast<std::uint32_t>(text.size())};}
 std::vector<std::uint8_t> imm_bytes(std::u16string_view text,bool wide){
     if(wide){std::vector<std::uint8_t> bytes(text.size()*2);for(std::size_t i=0;i<text.size();++i){bytes[i*2]=static_cast<std::uint8_t>(text[i]);bytes[i*2+1]=static_cast<std::uint8_t>(text[i]>>8);}return bytes;}
     const auto value=utf16_to_utf8(text);return {value.begin(),value.end()};
 }
 std::uint32_t imm_offset(std::u16string_view text,std::uint32_t at,bool wide){if(!wide && at && at<text.size() && text[at]>=0xdc00 && text[at]<=0xdfff && text[at-1]>=0xd800 && text[at-1]<=0xdbff)--at;return wide?at:static_cast<std::uint32_t>(utf16_to_utf8(text.substr(0,at)).size());}
-std::vector<std::uint8_t> imm_candidate_bytes(const GuiImeCandidateList& list,bool wide) {
-    if(list.text.size()>1024)throw HostCallFault("IME 候選數量超過上限");
+std::vector<std::uint8_t> imm_candidate_bytes(const GuiImeCandidateList& list,bool wide,std::uint32_t layout_page=0) {
+    // 輸入內容的 IMCC 有固定容量限制；單次詞庫查詢使用 DWORD 大小的獨立輸出緩衝區。
+    const std::size_t limit=layout_page?UINT32_MAX:1048576U;
+    if((!layout_page && list.text.size()>1024) || list.text.size()>(limit-24)/4)throw std::length_error("IME 候選數量超過上限");
     const auto count=static_cast<std::uint32_t>(list.text.size());
     std::vector<std::uint8_t> bytes(24+4*std::max(count,1U));
     const auto put=[&](unsigned at,std::uint32_t value){for(unsigned i=0;i<4;++i)bytes[at+i]=static_cast<std::uint8_t>(value>>(i*8));};
     put(4,list.style);put(8,count);put(12,list.selection);put(16,list.page_start);put(20,list.page_size);
     for(unsigned i=0;i<count;++i){
-        auto text=imm_bytes(list.text[i],wide);text.resize(text.size()+(wide?2U:1U));
-        if(text.size()>1048576 || bytes.size()>1048576-text.size())throw HostCallFault("IME 候選資料超過上限");
+        auto text=imm_bytes_for_output(list.text[i],wide,layout_page);
+        if(text.size()>limit-bytes.size())throw std::length_error("IME 候選資料超過上限");
         put(24+i*4,static_cast<std::uint32_t>(bytes.size()));bytes.insert(bytes.end(),text.begin(),text.end());
     }
     put(0,static_cast<std::uint32_t>(bytes.size()));return bytes;
@@ -85,6 +113,7 @@ void imm_commit_buffer(GuestMemory& memory,GuiImmBuffer& buffer,GuiImeData& data
 }
 void WindowsServices::imm_release_context_storage(GuestMemory& memory,const GuestState& state,std::uint64_t handle){
     const auto found=gui_.input_contexts.find(handle);if(found==gui_.input_contexts.end())return;
+    imm_sync_message_buffer(memory,ImmMessageLayout(x86_),handle,found->second,gui_.input_buffers);
     for(const auto buffer:found->second.buffers)if(const auto item=gui_.input_buffers.find(buffer);item!=gui_.input_buffers.end()){
         (void)free_heap(memory,item->second.storage,state);gui_.input_buffers.erase(item);
     }
@@ -181,7 +210,14 @@ std::span<const WindowsServiceDescriptor> imm_service_descriptors(){
         {"imm32.dll","ImmGetCompositionStringW",4},{"imm32.dll","ImmIsIME",1},{"imm32.dll","ImmDisableTextFrameService",1},{"imm32.dll","ImmGetContext",1},
         {"imm32.dll","ImmReleaseContext",2},{"imm32.dll","ImmSetCompositionWindow",2},{"imm32.dll","ImmSetCompositionFontA",2},{"imm32.dll","ImmSetCompositionFontW",2},
         {"imm32.dll","ImmGetCandidateListA",4},{"imm32.dll","ImmGetCandidateListW",4},{"imm32.dll","ImmGetCandidateListCountA",2},{"imm32.dll","ImmGetCandidateListCountW",2},{"imm32.dll","ImmSetCompositionStringA",6},{"imm32.dll","ImmSetCompositionStringW",6},{"imm32.dll","ImmNotifyIME",4},{"imm32.dll","ImmGetIMEFileNameA",3},{"imm32.dll","ImmGetIMEFileNameW",3},
+        {"imm32.dll","GetKeyboardLayoutCP",1,0,0,1},
+        {"imm32.dll","ImmRegisterWordA",4,0,0,4},{"imm32.dll","ImmRegisterWordW",4,0,0,4},
+        {"imm32.dll","ImmUnregisterWordA",4,0,0,4},{"imm32.dll","ImmUnregisterWordW",4,0,0,4},
+        {"imm32.dll","ImmEnumRegisterWordA",6,0,0,8},{"imm32.dll","ImmEnumRegisterWordW",6,0,0,8},
+        {"imm32.dll","ImmGetRegisterWordStyleA",3,0,0,2},{"imm32.dll","ImmGetRegisterWordStyleW",3,0,0,2},
+        {"imm32.dll","ImmGetConversionListA",6,0,0,0x30},{"imm32.dll","ImmGetConversionListW",6,0,0,0x30},
         {"imm32.dll","ImmGetDefaultIMEWnd",1},{"imm32.dll","ImmGetProperty",2},{"imm32.dll","ImmGetDescriptionA",3},{"imm32.dll","ImmGetDescriptionW",3},
+        {"imm32.dll","ImmGenerateMessage",1},{"imm32.dll","CtfImmGenerateMessage",2,0,0,2},
         {"imm32.dll","ImmLockIMC",1},{"imm32.dll","ImmUnlockIMC",1},{"imm32.dll","ImmGetIMCLockCount",1},
         {"imm32.dll","ImmCreateIMCC",1},{"imm32.dll","ImmDestroyIMCC",1},{"imm32.dll","ImmLockIMCC",1},{"imm32.dll","ImmUnlockIMCC",1},
         {"imm32.dll","ImmReSizeIMCC",2},{"imm32.dll","ImmGetIMCCSize",1},{"imm32.dll","ImmGetIMCCLockCount",1},
@@ -190,6 +226,52 @@ std::span<const WindowsServiceDescriptor> imm_service_descriptors(){
         {"imm32.dll","ImmDisableIME",1,0,0,0x1},{"imm32.dll","ImmDisableIme",1,0,0,0x1},{"imm32.dll","ImmDisableLegacyIME",0},{"imm32.dll","CtfImmIsCiceroEnabled",0}};return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_imm(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+#include "imm_dictionary_handlers.inc"
+    if(service.symbol=="ImmGenerateMessage" || service.symbol=="CtfImmGenerateMessage"){
+        return nested_continuation(state,memory,service.symbol,[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+            const WindowsCall call(s,m,service);
+            const auto himc=call(0);
+            const bool send=service.symbol=="ImmGenerateMessage" || static_cast<std::uint32_t>(call(1))!=0;
+            const auto storage=nested_service(s,m,"imm32.dll","ImmLockIMC",{himc});
+            if(!storage){call.return_to(s,0);co_return std::nullopt;}
+            const ImmMessageLayout layout(x86_);
+            const auto bits=static_cast<std::uint8_t>(layout.unit*8);
+            const auto hwnd=m.load(GuestAddress{storage},bits);
+            const auto count=m.load(GuestAddress{storage+layout.count},32);
+            struct Message {std::uint64_t id,wparam,lparam;};
+            std::vector<Message> messages;
+            bool valid=true;
+            if(count){
+                const auto handle=m.load(GuestAddress{storage+layout.buffer},bits);
+                const auto buffer=gui_.input_buffers.find(handle);
+                const unsigned stride=3*layout.unit;
+                if(buffer==gui_.input_buffers.end()){
+                    // 舊式 IME 可以清除 hMsgBuf。無可遞送的訊息仍會清空計數。
+                    m.store(GuestAddress{storage+layout.count},32,0);
+                }else if(count<=buffer->second.size/stride){
+                    try{
+                        if(hwnd || !send){
+                            messages.reserve(count);
+                            for(std::size_t i=0;i<count;++i){
+                                const auto at=buffer->second.storage+i*stride;
+                                messages.push_back({m.load(GuestAddress{at},32),m.load(GuestAddress{at+layout.unit},bits),
+                                                    m.load(GuestAddress{at+2*layout.unit},bits)});
+                            }
+                        }
+                        // 視窗程序可重新鎖定內容、改寫緩衝區及送出下一批。
+                        m.store(GuestAddress{storage+layout.count},32,0);
+                    }catch(const std::bad_alloc&){valid=false;last_error_=8;}
+                }else {valid=false;last_error_=13;}
+            }
+            (void)nested_service(s,m,"imm32.dll","ImmUnlockIMC",{himc});
+            if(valid && !messages.empty()){
+                const auto target=resolve("user32.dll",send?"SendMessageW":"PostMessageW").value;
+                for(const auto& message:messages)
+                    (void)co_await service_callback::call(target,{hwnd,message.id,message.wparam,message.lparam});
+            }
+            call.return_to(s,valid);co_return std::nullopt;
+        });
+    }
     // ImmEnumInputContext：依建立順序列舉執行緒（0＝目前、0xffffffff＝整個程序）的輸入內容，回呼傳回 FALSE 即停止。
     if(service.symbol=="ImmEnumInputContext"){
         return nested_continuation(state,memory,"ImmEnumInputContext",[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
@@ -233,6 +315,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_imm(GuestState& state,Guest
         };
 #include "imm_memory_handlers.inc"
         if(imm_memory_handled){}
+        else if(symbol=="GetKeyboardLayoutCP"){
+            const auto language=static_cast<std::uint16_t>(arg(0));
+            if(language){
+                GuestScratch scratch(*this,memory,state);
+                const auto output=scratch.allocate(sizeof(std::uint32_t));
+                if(!output)fail(8);
+                // LOCALE_RETURN_NUMBER | LOCALE_IDEFAULTANSICODEPAGE；W 版容量以 WCHAR 計。
+                else if(nested_service(state,memory,"kernel32.dll","GetLocaleInfoW",{language,0x20001004U,output,2})==2)
+                    result=memory.load(GuestAddress{output},32);
+            }
+        }
         else if(symbol=="ImmIsIME" || symbol=="ImmGetProperty" || symbol.starts_with("ImmGetDescription") || symbol.starts_with("ImmGetIMEFileName")){
             const auto methods=native_input_methods(symbol.starts_with("ImmGetIMEFileName"));const auto method=std::find_if(methods.begin(),methods.end(),[&](const auto& item){return item.layout==d(0);});
             if(symbol=="ImmIsIME")result=method!=methods.end();
@@ -324,11 +417,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_imm(GuestState& state,Guest
                     if(busy)fail(170);else {imm_release_context_storage(memory,state,arg(0));gui_.input_contexts.erase(found);result=1;}
                 }else if(symbol.starts_with("ImmGetCandidateList")) {
                     const bool wide=symbol.ends_with('W');const auto& lists=context.data.candidate_lists;
+                    const auto page=ansi_codepage_for_language(static_cast<std::uint16_t>(selected_keyboard_layout(context.thread)));
                     if(symbol.starts_with("ImmGetCandidateListCount")) {
                         if(!arg(1))fail(87);
-                        else {memory.check(GuestAddress{arg(1)},4,Access::Write);for(const auto& list:lists)result+=imm_candidate_bytes(list,wide).size();memory.store(GuestAddress{arg(1)},32,lists.size());}
+                        else {memory.check(GuestAddress{arg(1)},4,Access::Write);for(const auto& list:lists)result+=imm_candidate_bytes(list,wide,page).size();memory.store(GuestAddress{arg(1)},32,lists.size());}
                     }else if(d(1)<lists.size()) {
-                        const auto bytes=imm_candidate_bytes(lists[d(1)],wide);
+                        const auto bytes=imm_candidate_bytes(lists[d(1)],wide,page);
                         if(!d(3))result=bytes.size();
                         else if(!arg(2))fail(87);
                         else if(d(3)<bytes.size())fail(122);
@@ -405,12 +499,42 @@ std::optional<std::uint32_t> WindowsServices::invoke_imm(GuestState& state,Guest
                 }
                 else if(symbol=="ImmNotifyIME"){
                     const auto action=d(1),index=d(2);if(action!=0x15)fail(50);
-                    else if(index==2 && context.data.composing){std::uint64_t hwnd=0;for(const auto& [h,w]:gui_.windows)if(w.thread==context.thread && imm_window_context(h)==arg(0)){hwnd=h;break;}if(!native_gui_ || !hwnd || !native_gui_->ime_convert(hwnd))fail(50);else result=1;}
+                    else if(index==2 && context.data.composing){
+                        const auto layout=selected_keyboard_layout(context.thread);
+                        const auto methods=native_input_methods();
+                        const auto method=std::find_if(methods.begin(),methods.end(),[&](const auto& item){
+                            return layout?item.layout==static_cast<std::uint32_t>(layout):item.current;
+                        });
+                        GuiImeCandidateList candidates;
+                        const auto reading=context.data.reading.empty()?context.data.text:context.data.reading;
+                        if(method!=methods.end() && !reading.empty())
+                            candidates=imm_word_candidates(word_snapshot(state,memory,*method),{},reading,false,true);
+                        if(candidates.text.empty()){
+                            const auto hwnd=imm_context_window(arg(0));
+                            if(!native_gui_ || !hwnd || !native_gui_->ime_convert(hwnd))fail(50);
+                            else result=1;
+                        }else{
+                            auto changed=context.data;
+                            changed.reading=reading;
+                            changed.text=candidates.text.front();
+                            changed.reading_attributes.assign(reading.size(),2);
+                            changed.attributes.assign(changed.text.size(),2);
+                            changed.reading_clauses=imm_clauses(reading);
+                            changed.clauses=imm_clauses(changed.text);
+                            changed.cursor=static_cast<std::uint32_t>(changed.text.size());
+                            changed.delta=0;
+                            changed.native_edit=false;
+                            changed.candidate_lists={std::move(candidates)};
+                            context.data=std::move(changed);
+                            imm_notify_composition(arg(0),0x1bf);
+                            result=1;
+                        }
+                    }
                     else if(index==2)fail(87);
                     else if(index==1 || index==3 || index==4){const bool end=context.data.composing;
-                        if(index==1){context.data.result=context.data.text;context.data.result_reading=context.data.reading;context.data.result_clauses=context.data.clauses;context.data.result_reading_clauses=context.data.reading_clauses;context.data.has_result=end;context.data.composing=context.data.native_edit=false;context.data.text.clear();context.data.reading.clear();imm_notify_composition(arg(0),0x1e00,false,end);}
+                        if(index==1){context.data.result=context.data.text;context.data.result_reading=context.data.reading;context.data.result_clauses=context.data.clauses;context.data.result_reading_clauses=context.data.reading_clauses;context.data.has_result=end;context.data.composing=context.data.native_edit=false;context.data.text.clear();context.data.reading.clear();context.data.candidate_lists.clear();imm_notify_composition(arg(0),0x1e00,false,end);}
                         else if(index==4){context.data={};imm_notify_composition(arg(0),0,false,end);}
-                        else {if(!end)fail(87);else {context.data.text=context.data.original;context.data.attributes.assign(context.data.text.size(),3);context.data.clauses=imm_clauses(context.data.text);context.data.cursor=static_cast<std::uint32_t>(context.data.text.size());context.data.delta=0;imm_notify_composition(arg(0),0x1b8);}}
+                        else {if(!end)fail(87);else {context.data.text=context.data.original;context.data.attributes.assign(context.data.text.size(),3);context.data.clauses=imm_clauses(context.data.text);context.data.cursor=static_cast<std::uint32_t>(context.data.text.size());context.data.delta=0;context.data.candidate_lists.clear();imm_notify_composition(arg(0),0x1b8);}}
                         if(index!=3 || end)result=1;
                     }else fail(87);
                 }
@@ -428,7 +552,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_imm(GuestState& state,Guest
                 }else fail(50);
             }
         }
-    }catch(const std::bad_alloc&){fail(8);}catch(const std::length_error&){fail(8);}catch(const std::domain_error&){fail(170);}catch(const std::invalid_argument&){fail(87);}
+    }catch(const ImmDictionaryError& error){fail(error.code);}catch(const std::bad_alloc&){fail(8);}catch(const std::length_error&){fail(8);}catch(const std::domain_error&){fail(170);}catch(const std::invalid_argument&){fail(87);}
     arg.return_to(state,result);return std::nullopt;
 }
 }

@@ -1,3 +1,4 @@
+#include <mutex>
 #include <cstdio>
 #include <cstdlib>
 #include "x64arm/windows_services.hpp"
@@ -75,7 +76,8 @@ std::span<const WindowsServiceDescriptor> http_service_descriptors(){
         {"wininet.dll","InternetSetOptionExA",5},{"wininet.dll","InternetSetOptionExW",5},
         {"wininet.dll","InternetSetStatusCallback",2},{"wininet.dll","InternetSetStatusCallbackA",2},{"wininet.dll","InternetSetStatusCallbackW",2},
         {"wininet.dll","InternetSetFilePointer",5},{"wininet.dll","InternetGetLastResponseInfoA",3},{"wininet.dll","InternetGetLastResponseInfoW",3},
-        {"wininet.dll","InternetReadFile",4},{"wininet.dll","InternetQueryDataAvailable",4},{"wininet.dll","HttpQueryInfoA",5},{"wininet.dll","HttpQueryInfoW",5},{"wininet.dll","InternetCloseHandle",1},
+        {"wininet.dll","InternetReadFile",4},{"wininet.dll","InternetReadFileExA",4,0,0,4},{"wininet.dll","InternetReadFileExW",4,0,0,4},
+        {"wininet.dll","InternetQueryDataAvailable",4},{"wininet.dll","HttpQueryInfoA",5},{"wininet.dll","HttpQueryInfoW",5},{"wininet.dll","InternetCloseHandle",1},
         {"winhttp.dll","WinHttpOpen",5},{"winhttp.dll","WinHttpConnect",4},{"winhttp.dll","WinHttpOpenRequest",7},
         {"winhttp.dll","WinHttpSetTimeouts",5},{"winhttp.dll","WinHttpAddRequestHeaders",4},{"winhttp.dll","WinHttpSendRequest",7},
         {"winhttp.dll","WinHttpSetOption",4},{"winhttp.dll","WinHttpQueryOption",4},
@@ -138,6 +140,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
     if(service.symbol=="WinHttpCheckPlatform"){const WindowsCall call(state,memory,service);call.return_to(state,1);return std::nullopt;}
     if(service.symbol.find("UrlCache")!=std::string_view::npos)return invoke_url_cache(state,memory,service);
     const WindowsCall arg(state,memory,service);const bool inet=service.family=="wininet.dll",ansi=inet && (service.symbol.ends_with('A') || service.symbol=="InternetGetConnectedStateEx");
+    const bool extended_read=inet && service.symbol.starts_with("InternetReadFileEx");
     std::string_view symbol=service.symbol;
     if(inet){
         if(symbol.starts_with("InternetOpenUrl"))symbol="InternetOpenUrl";
@@ -153,7 +156,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
         else if(symbol.starts_with("InternetCrackUrl"))symbol="WinHttpCrackUrl";
         else if(symbol.starts_with("HttpQueryInfo"))symbol="WinHttpQueryHeaders";
         else if(symbol=="InternetCloseHandle")symbol="WinHttpCloseHandle";
-        else if(symbol=="InternetReadFile")symbol="WinHttpReadData";
+        else if(symbol=="InternetReadFile" || extended_read)symbol="WinHttpReadData";
         else if(symbol=="InternetQueryDataAvailable")symbol="WinHttpQueryDataAvailable";
     }
     const auto d=[&](unsigned n){return static_cast<std::uint32_t>(arg(n));};const unsigned unit=x86_?4:8;const std::uint8_t pointer_bits=x86_?32:64;std::uint64_t result=0;bool completed=false;
@@ -282,6 +285,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
         return std::nullopt;
     }
     try {
+        if(extended_read && (!arg(1) || memory.load(GuestAddress{arg(1)},32)!=(x86_?40U:56U)))throw HttpError{87};
         if(service.symbol=="InternetQueryDataAvailable" && (d(2) || arg(3)))throw HttpError{87};
         if(service.symbol=="InternetReadFile" || service.symbol=="InternetWriteFile"){if(!arg(3))throw HttpError{87};memory.store(GuestAddress{arg(3)},32,0);}
         if(symbol.starts_with("InternetGetLastResponseInfo")){
@@ -301,9 +305,21 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
             // InternetAttemptConnect 直接回傳 DWORD 錯誤碼；不套用 BOOL／LastError 契約。
             if(attempt && d(0)){arg.return_to(state,87);return std::nullopt;}
             if(!attempt && (!arg(0) || d(extended?3:1)))throw HttpError{87};
-            NetworkConfiguration config;bool online=false;
-            if(runtime_.network.external_io && snapshot_network_configuration(config))
-                online=std::any_of(config.interfaces.begin(),config.interfaces.end(),[](const auto& item){return item.status==1 && item.type!=24 && !item.gateways.empty();});
+            // 宿主網路設定的列舉每次約 2 ms；連線狀態很少變動，結果保留 2 秒。Persona 5 Royal 每幀查詢一次（原本每幀多 2.4 ms 全停）。
+            // X64ARM_WININET_CONNECTED_CACHE_MS=<毫秒> 調整，0 每次重新列舉。
+            static const std::uint64_t cache_ns=[] {const auto* text=std::getenv("X64ARM_WININET_CONNECTED_CACHE_MS");return (text && *text?std::strtoull(text,nullptr,10):UINT64_C(2000))*UINT64_C(1000000);}();
+            static std::mutex cache_mutex;static std::uint64_t cached_at=0;static bool cached_online=false,cached_valid=false;
+            bool online=false;
+            if(runtime_.network.external_io){
+                const auto now=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+                const std::lock_guard lock(cache_mutex);
+                if(!cached_valid || !cache_ns || now-cached_at>=cache_ns){
+                    NetworkConfiguration config;cached_online=snapshot_network_configuration(config) &&
+                        std::any_of(config.interfaces.begin(),config.interfaces.end(),[](const auto& item){return item.status==1 && item.type!=24 && !item.gateways.empty();});
+                    cached_at=now;cached_valid=true;
+                }
+                online=cached_online;
+            }
             if(attempt){arg.return_to(state,online?0U:2250U);return std::nullopt;}
             memory.check(GuestAddress{arg(0)},4,Access::Write);memory.store(GuestAddress{arg(0)},32,online?0x12U:0x20U);
             if(extended && arg(1) && d(2)){
@@ -550,8 +566,26 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
                     if(object.input.websocket && !object.response.error && object.response.status==101){object.websocket=object.pending->upgrade();object.websocket_io_accounted=object.io_accounted;}
                     object.pending.reset();if(object.inet && object.response.error)runtime_.http.last_responses[threads_.current]={object.response.error,object.response.status_line};if(object.response.error)throw HttpError{object.response.error};object.received=true;remember_http_cookies(object);cache_http_response(object);remember_server(object);result=1;
                 }else if(symbol=="WinHttpReadData" || symbol=="WinHttpQueryDataAvailable"){
-                    if(!object.received)throw HttpError{12019};const bool read=symbol=="WinHttpReadData";const auto count=read?std::min<std::size_t>(d(2),object.response.body.size()-std::min(object.cursor,object.response.body.size())):object.response.body.size()-std::min(object.cursor,object.response.body.size());const auto output=arg(read?3:1);if(!output && (read || !inet))throw HttpError{87};if(output)memory.check(GuestAddress{output},4,Access::Write);
-                    if(read && count){memory.check(GuestAddress{arg(1)},count,Access::Write);memory.write(GuestAddress{arg(1)},std::span(object.response.body).subspan(object.cursor,count));object.cursor+=count;}if(output)memory.store(GuestAddress{output},32,count);result=1;
+                    if(extended_read && !object.inet)throw HttpError{12018};
+                    if(!object.received)throw HttpError{12019};
+                    const bool read=symbol=="WinHttpReadData";
+                    const auto output=extended_read?arg(1)+4*unit+8:arg(read?3:1);
+                    if(!output && (read || !inet))throw HttpError{87};
+                    if(output)memory.check(GuestAddress{output},4,Access::Write);
+                    auto count=object.response.body.size()-std::min(object.cursor,object.response.body.size());
+                    if(read){
+                        // 回應已完整接收；立即供應緩衝資料或 EOF，NO_WAIT 亦共用同一個游標。
+                        const auto capacity=extended_read?memory.load(GuestAddress{output},32):d(2);
+                        const auto buffer=extended_read?memory.load(GuestAddress{arg(1)+3*unit+8},pointer_bits):arg(1);
+                        count=std::min<std::size_t>(count,capacity);
+                        if(count){
+                            memory.check(GuestAddress{buffer},count,Access::Write);
+                            memory.write(GuestAddress{buffer},std::span(object.response.body).subspan(object.cursor,count));
+                            object.cursor+=count;
+                        }
+                    }
+                    if(output)memory.store(GuestAddress{output},32,count);
+                    result=1;
                 }else if(symbol=="WinHttpQueryHeaders"){
                     const auto buffer=arg(inet?2:3),length_pointer=arg(inet?3:4),index_pointer=arg(inet?4:5);
                     const auto flags=d(1),query=flags&0xffffU;const bool request=(flags&0x80000000U)!=0,number=(flags&0x20000000U)!=0;

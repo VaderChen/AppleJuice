@@ -6,6 +6,7 @@
 #include "crt_bounded_length.hpp"
 #include "crt_error_text.h"
 #include "message_table_entry.hpp"
+#include "resource_language.hpp"
 #include "x64arm/windows_error_support.hpp"
 #include <algorithm>
 #include "message_insert.hpp"
@@ -355,7 +356,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_error(GuestState& state,Gue
             }
         }
     } else if (service.symbol=="RtlNtStatusToDosError") {
-        switch (static_cast<std::uint32_t>(arg(0))) {
+        const auto status=static_cast<std::uint32_t>(arg(0));
+        // STATUS_INVALID_PARAMETER_1 到 _12 都對應 ERROR_INVALID_PARAMETER。
+        switch (status>=0xc00000efU && status<=0xc00000faU ? 0xc000000dU : status) {
+        case 0xc00000e7:result=1361;break;
+        case 0xc0000001:result=31;break;case 0xc0000005:result=998;break;case 0xc000004b:result=5;break;
+        case 0xc00000b5:result=121;break;case 0xc0000117:result=1444;break;
         case 0:result=0;break;case 0x103:result=997;break;case 0x10c:result=1022;break;case 0x105:result=234;break;case 0x80000005:result=234;break;
         case 0x80000006:result=18;break;case 0xc0000003:case 0xc000000d:case 0xc0000045:case 0xc000004e:result=87;break;case 0xc0000004:result=24;break;
         case 0x40000000:result=183;break;case 0xc0000018:case 0xc0000019:result=487;break;
@@ -391,7 +397,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_error(GuestState& state,Gue
             }else if(flags&0x800){
                 const auto language=static_cast<std::uint16_t>(arg(3));
                 const auto selected=language==0x400 || language==0x800?0x409:language;
-                const auto resource=gui_resource(memory,arg(1),1,11,true,false,selected?selected:-1);
+                const auto probe=[&](int id){return gui_resource(memory,arg(1),1,11,true,false,id);};
+                const auto resource=selected?probe(selected):
+                    preferred_resource_language(probe,current_thread_ui_languages(),runtime_.preferred_ui_languages);
                 if(resource){
                     const auto* image=resource_image(arg(1)?arg(1):runtime_.image.base);
                     const auto rva=memory.load(GuestAddress{resource},32),size=memory.load(GuestAddress{resource+4},32);

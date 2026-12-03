@@ -1,5 +1,7 @@
 #include "ansi_codepage.hpp"
 #include "parallel_mapping_lock.hpp"
+#include <span>
+#include <unordered_map>
 #include <source_location>
 #include "x64arm/windows_services.hpp"
 #include "x64arm/media_surface.hpp"
@@ -496,10 +498,61 @@ template<class Objects> bool d3d9_same_fvf(const Objects& objects,const Object& 
     const auto found=objects.find(device.vertex_declaration);
     return found!=objects.end() && found->second && found->second->kind==Kind::VertexDeclaration && found->second->fvf==fvf;
 }
+namespace {
+// D3D9 服務描述元的名稱分類（本地資格與重複設定判斷用）：描述元與其名稱字串是靜態的，每執行緒第一次遇到時解析一次並快取。
+// 原本每次呼叫都對約 60 個方法名稱線性比對、再逐次解析前綴（Tales of Zestiria 每秒十多萬次 D3D9 呼叫）。
+struct D3D9MethodInfo {bool parsed{};bool device{};bool listed{};bool set_fvf{};bool present{};int redundant_kind{};};
+const D3D9MethodInfo& d3d9_method_info(const WindowsServiceDescriptor& service,std::span<const std::string_view> methods){
+    thread_local std::unordered_map<const char*,D3D9MethodInfo> cache;
+    auto& info=cache[service.symbol.data()];
+    if(info.parsed)return info;
+    info.parsed=true;
+    const auto dot=service.symbol.find('.');
+    if(dot!=std::string_view::npos){
+        const auto prefix=service.symbol.substr(0,dot),method=service.symbol.substr(dot+1);
+        info.device=prefix=="Device" || prefix=="DeviceEx";
+        if(info.device){
+            info.listed=std::find(methods.begin(),methods.end(),method)!=methods.end();
+            info.set_fvf=method=="SetFVF";info.present=method=="Present";
+            if(method.starts_with("Set")){
+                const auto name=method.substr(3);
+                info.redundant_kind=name=="RenderState"?1:name=="SamplerState"?2:name=="StreamSourceFreq"?3:name=="StreamSource"?4:name=="Indices"?5:name=="Texture"?6:
+                    name=="VertexDeclaration"?7:name=="VertexShader"?8:name=="PixelShader"?9:0;
+            }
+        }
+    }
+    return info;
+}
+constexpr std::string_view d3d9_local_methods[]{
+        "SetRenderState","GetRenderState","SetSamplerState","GetSamplerState","SetTextureStageState","GetTextureStageState",
+        "SetViewport","GetViewport","SetScissorRect","GetScissorRect","SetTransform","GetTransform","MultiplyTransform",
+        "SetStreamSourceFreq","GetStreamSourceFreq","SetMaterial","GetMaterial","SetLight","GetLight","LightEnable","GetLightEnable",
+        "SetClipPlane","GetClipPlane",
+        "SetVertexShaderConstantF","SetVertexShaderConstantI","SetVertexShaderConstantB",
+        "SetPixelShaderConstantF","SetPixelShaderConstantI","SetPixelShaderConstantB",
+        "GetVertexShaderConstantF","GetVertexShaderConstantI","GetVertexShaderConstantB",
+        "GetPixelShaderConstantF","GetPixelShaderConstantI","GetPixelShaderConstantB",
+        "SetStreamSource","SetIndices","SetTexture","SetVertexDeclaration","SetVertexShader","SetPixelShader",
+        "DrawPrimitive","DrawIndexedPrimitive","DrawPrimitiveUP","DrawIndexedPrimitiveUP","BeginScene","EndScene","Clear",
+        // 換綁定時失去最後綁定的舊目標依同一契約延後銷毀。
+        "SetRenderTarget","SetDepthStencilSurface",
+        // 唯讀查詢：FVF。TestCooperativeLevel 保留完整路徑（應用程式常以它當同步點，延後銷毀在完整呼叫時處理）。
+        "GetFVF"};
+}
 bool WindowsServices::d3d9_local_eligible(const GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) const try {
     if(!d3d9_ || d3d9_->deferred_destroys.size()>=256)return false;
     // D3DPERF 事件標記只維護記錄器的事件層級（每執行緒），不碰裝置或物件：FINAL FANTASY XIII 每幀約 4～5 次，原本每次全停約 0.5～1.4 ms。
     if(service.family=="d3d9.dll")return service.symbol.starts_with("D3DPERF_");
+    const auto& info=d3d9_method_info(service,d3d9_local_methods);
+    if(info.device && !info.present){
+        // 裝置方法（最常見）：查快取的分類，不逐次比對名稱。
+        if(!info.listed && !info.set_fvf)return false;
+        const WindowsCall arg(state,memory,service);
+        const auto found=d3d9_->objects.find(arg(0));
+        if(info.set_fvf)return found!=d3d9_->objects.end() && found->second && found->second->kind==Kind::Device && !found->second->recording &&
+            (d3d9_same_fvf(d3d9_->objects,*found->second,static_cast<std::uint32_t>(arg(1))) || d3d9_cached_fvf(d3d9_->objects,*found->second,static_cast<std::uint32_t>(arg(1))));
+        return found!=d3d9_->objects.end() && found->second && found->second->kind==Kind::Device && !found->second->recording;
+    }
     const auto dot=service.symbol.find('.');if(dot==std::string_view::npos)return false;
     const auto prefix=service.symbol.substr(0,dot),method=service.symbol.substr(dot+1);
     // 資源方法：只改宿主端參考計數或常駐映射緩衝的內容，不配置也不立即銷毀（歸零的物件依同一契約延後銷毀）。
@@ -523,21 +576,7 @@ bool WindowsServices::d3d9_local_eligible(const GuestState& state,GuestMemory& m
         if(method=="GetDesc")return object.kind==Kind::VertexBuffer || object.kind==Kind::IndexBuffer;
         return (object.kind==Kind::VertexBuffer || object.kind==Kind::IndexBuffer) && object.shadow_buffer && (method=="Unlock" || object.lock_shadow);
     }
-    static constexpr std::string_view methods[]{
-        "SetRenderState","GetRenderState","SetSamplerState","GetSamplerState","SetTextureStageState","GetTextureStageState",
-        "SetViewport","GetViewport","SetScissorRect","GetScissorRect","SetTransform","GetTransform","MultiplyTransform",
-        "SetStreamSourceFreq","GetStreamSourceFreq","SetMaterial","GetMaterial","SetLight","GetLight","LightEnable","GetLightEnable",
-        "SetClipPlane","GetClipPlane",
-        "SetVertexShaderConstantF","SetVertexShaderConstantI","SetVertexShaderConstantB",
-        "SetPixelShaderConstantF","SetPixelShaderConstantI","SetPixelShaderConstantB",
-        "GetVertexShaderConstantF","GetVertexShaderConstantI","GetVertexShaderConstantB",
-        "GetPixelShaderConstantF","GetPixelShaderConstantI","GetPixelShaderConstantB",
-        "SetStreamSource","SetIndices","SetTexture","SetVertexDeclaration","SetVertexShader","SetPixelShader",
-        "DrawPrimitive","DrawIndexedPrimitive","DrawPrimitiveUP","DrawIndexedPrimitiveUP","BeginScene","EndScene","Clear",
-        // 換綁定時失去最後綁定的舊目標依同一契約延後銷毀。
-        "SetRenderTarget","SetDepthStencilSurface",
-        // 唯讀查詢：FVF。TestCooperativeLevel 保留完整路徑（應用程式常以它當同步點，延後銷毀在完整呼叫時處理）。
-        "GetFVF"};
+    const auto& methods=d3d9_local_methods;
     // Present：一般的整個後緩衝呈現（沒有來源／目的矩形、覆寫視窗與髒區）只做 Metal 複製與交換，不改視窗模型；可以不經全停執行。
     // 實測（Tales of Zestiria 野外，2026-12-01）：渲染執行緒等 Present 的 12 ms 消失，但改成等上游執行緒送工作，幀率不變（15.9 對 16.4），所以預設關閉。與 D3D11 命令串流的 Present 相同，
     // 測試用的關閉幀數與畫面擷取開啟時照舊走完整路徑。X64ARM_D3D9_LOCAL_PRESENT=1 開啟（對照用）。
@@ -572,12 +611,7 @@ bool WindowsServices::d3d9_local_eligible(const GuestState& state,GuestMemory& m
 bool WindowsServices::d3d9_redundant_state(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) try {
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_D3D9_SETTER_FRONT");return !value || std::string_view(value)!="0";}();
     if(!enabled || !d3d9_)return false;
-    auto method=service.symbol;
-    if(method.starts_with("Device."))method.remove_prefix(7);else if(method.starts_with("DeviceEx."))method.remove_prefix(9);else return false;
-    if(!method.starts_with("Set"))return false;
-    method.remove_prefix(3);
-    const int kind=method=="RenderState"?1:method=="SamplerState"?2:method=="StreamSourceFreq"?3:method=="StreamSource"?4:method=="Indices"?5:method=="Texture"?6:
-        method=="VertexDeclaration"?7:method=="VertexShader"?8:method=="PixelShader"?9:0;
+    const int kind=d3d9_method_info(service,d3d9_local_methods).redundant_kind;
     if(!kind)return false;
     const WindowsCall arg(state,memory,service);
     const auto found=d3d9_->objects.find(arg(0));

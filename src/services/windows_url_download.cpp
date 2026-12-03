@@ -36,6 +36,8 @@ std::span<const WindowsServiceDescriptor> url_download_service_descriptors(){
         {"urlmon.dll","URLOpenStreamA",4,0,0,0x4},{"urlmon.dll","URLOpenStreamW",4,0,0,0x4},
         {"urlmon.dll","URLOpenPullStreamA",4,0,0,0x4},{"urlmon.dll","URLOpenPullStreamW",4,0,0,0x4},
         {"urlmon.dll","CopyStgMedium",2},{"urlmon.dll","CopyBindInfo",2},{"urlmon.dll","ReleaseBindInfo",1},
+        {"urlmon.dll","RegisterMediaTypes",3,0,0,0x1},{"urlmon.dll","FindMediaType",2},
+        {"urlmon.dll","RegisterMediaTypeClass",5,0,0,0x12},{"urlmon.dll","FindMediaTypeClass",4,0,0,0x8},
         {"internal-urlmon-binding","QueryInterface",3},{"internal-urlmon-binding","AddRef",1},{"internal-urlmon-binding","Release",1},
         {"internal-urlmon-binding","Abort",1},{"internal-urlmon-binding","Suspend",1},{"internal-urlmon-binding","Resume",1},
         {"internal-urlmon-binding","SetPriority",2,0,0,0x2},{"internal-urlmon-binding","GetPriority",2},{"internal-urlmon-binding","GetBindResult",5}};
@@ -111,6 +113,81 @@ std::optional<std::uint32_t> WindowsServices::invoke_url_download(GuestState& st
         // BINDINFO 欄位位移：szExtraInfo、stgmedData、szCustomVerb、securityAttributes.lpSecurityDescriptor、pUnk。
         const unsigned extra_at=unit,medium_at=x86_?8U:16U,verb_at=x86_?28U:48U,descriptor_at=x86_?52U:80U,unk_at=x86_?76U:112U,bindinfo_size=x86_?84U:128U;
         try{
+            if(name=="RegisterMediaTypes" || name=="FindMediaType" ||
+               name=="RegisterMediaTypeClass" || name=="FindMediaTypeClass"){
+                const bool classes=name.ends_with("Class"),add=name.starts_with("Register");
+                const unsigned first=classes?1U:0U;
+                const auto context=classes?call(0):0;
+                const auto count=add?static_cast<std::uint32_t>(call(first)):1U;
+                const auto input=call(first+(add?1:0)),values=call(first+(add?2:1));
+                if(!input || !values || !count || (classes && (!context || call(add?4:3))))co_return finish(e_invalidarg);
+                const unsigned stride=classes?16U:2U;
+                m.check(GuestAddress{values},std::uint64_t{count}*stride,classes && add?Access::Read:Access::Write);
+                if(add)m.check(GuestAddress{input},std::uint64_t{count}*unit,Access::Read);
+                std::vector<std::u16string> types;
+                for(std::uint32_t i=0;i<count;++i){
+                    const auto pointer=add?m.load(GuestAddress{input+std::uint64_t{i}*unit},bits):input;
+                    if(!pointer)co_return finish(e_invalidarg);
+                    auto type=ansi_to_utf16_lossy(read_ansi(m,pointer));
+                    if(type.empty() || type.find(u'\\')!=type.npos || (!classes && type.size()>255))co_return finish(e_invalidarg);
+                    types.push_back(std::move(type));
+                }
+                // 格式編號屬視窗站；查詢只同步既有名稱，不分配新編號。
+                if(!classes){
+                    for(std::size_t i=0;i<types.size();++i){
+                        const auto id=gui_station_atom(types[i],0,add);
+                        if(!id)co_return finish(add?e_outofmemory:0x80004005U);
+                        m.store(GuestAddress{values+2*i},16,id);
+                    }
+                    co_return finish(0);
+                }
+                const auto output=scratch(unit),received=scratch(4);
+                const auto failed=[](std::uint64_t hr){return (hr&0x80000000U)!=0;};
+                for(std::size_t i=0;i<types.size();++i){
+                    auto type=types[i];
+                    for(auto& c:type)c=unicode_case_unit(c,false);
+                    const auto key=text(u"URLMon.MediaTypeClass."+type);
+                    if(add){
+                        // 記憶體串流保留獨立的 CLSID 值，其生命週期由 IBindCtx 管理。
+                        const auto stream=co_await api("shlwapi.dll","SHCreateMemStream",{values+16*i,16});
+                        if(!stream)co_return finish(e_outofmemory);
+                        const auto hr=co_await com(context,9,{key,stream});
+                        (void)co_await com(stream,2,{});
+                        if(failed(hr))co_return finish(hr);
+                        continue;
+                    }
+                    auto hr=co_await com(context,10,{key,output});
+                    if(!failed(hr)){
+                        const auto object=m.load(GuestAddress{output},bits);
+                        if(!object)co_return finish(e_nointerface);
+                        auto iid=iid_unknown;iid[0]=12; // IID_IStream
+                        const auto interface_id=scratch(iid.size());m.write(GuestAddress{interface_id},iid);
+                        hr=co_await com(object,0,{interface_id,output});
+                        (void)co_await com(object,2,{});
+                        if(failed(hr))co_return finish(hr);
+                        const auto stream=m.load(GuestAddress{output},bits);
+                        if(!stream)co_return finish(e_nointerface);
+                        hr=co_await com(stream,13,{output});
+                        (void)co_await com(stream,2,{});
+                        if(failed(hr))co_return finish(hr);
+                        const auto reader=m.load(GuestAddress{output},bits);
+                        if(!reader)co_return finish(e_nointerface);
+                        hr=co_await com(reader,3,{values,16,received});
+                        (void)co_await com(reader,2,{});
+                        if(failed(hr))co_return finish(hr);
+                        co_return finish(m.load(GuestAddress{received},32)==16?0U:0x8003001eU);
+                    }
+                    // 未設定覆寫時，使用一般機碼 API 套用 sandbox 的 HKCR 合併與讀取權限。
+                    if(static_cast<std::uint32_t>(hr)!=0x80004005U && static_cast<std::uint32_t>(hr)!=0x800401e3U)co_return finish(hr);
+                    const auto path=text(u"MIME\\Database\\Content Type\\"+type),value=text(u"CLSID"),guid=scratch(80);
+                    m.store(GuestAddress{received},32,80);
+                    const auto classes_root=x86_?0x80000000ULL:0xffffffff80000000ULL;
+                    const auto error=co_await api("advapi32.dll","RegGetValueW",{classes_root,path,value,2,0,guid,received});
+                    if(error)co_return finish(0x80070000U|(error&0xffffU));
+                    co_return finish(co_await api("ole32.dll","CLSIDFromString",{guid,values}));
+                }
+                co_return finish(0);
+            }
             if(name=="CopyStgMedium"){
                 if(!call(0) || !call(1))co_return finish(e_pointer);
                 co_return finish(co_await copy_medium(call(0),call(1)));
@@ -274,6 +351,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_url_download(GuestState& st
                 co_return finish(co_await complete(0));
             }
             // 串流版：HGLOBAL 串流裝入整份資料並回到開頭。
+            std::uint32_t media_format=0;
+            if(callback && !blocking && !mime.empty()){
+                // Content-Type 參數不屬於剪貼簿格式名稱。
+                auto type=std::u16string_view(mime).substr(0,mime.find(u';'));
+                const auto first=type.find_first_not_of(u" \t");
+                if(first!=type.npos){
+                    type=type.substr(first,type.find_last_not_of(u" \t")-first+1);
+                    media_format=gui_station_atom(type,0);
+                    if(!media_format)co_return finish(co_await complete(e_outofmemory));
+                }
+            }
             const auto stream_at=scratch(unit);
             if(static_cast<std::uint32_t>(co_await api("ole32.dll","CreateStreamOnHGlobal",{0,1,stream_at})))co_return finish(co_await complete(e_outofmemory));
             const auto stream=m.load(GuestAddress{stream_at},bits);
@@ -284,6 +372,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_url_download(GuestState& st
             if(callback){
                 // OnDataAvailable(BSCF_FIRSTDATANOTIFICATION | BSCF_LASTDATANOTIFICATION | BSCF_DATAFULLYAVAILABLE, 大小, FORMATETC, STGMEDIUM{TYMED_ISTREAM})
                 const auto format=scratch(x86_?20U:32U),medium=scratch(3*unit);
+                m.store(GuestAddress{format},16,media_format);
                 m.store(GuestAddress{format+2*unit},32,1);m.store(GuestAddress{format+2*unit+4},32,UINT32_MAX);m.store(GuestAddress{format+2*unit+8},32,4);
                 m.store(GuestAddress{medium},32,4);m.store(GuestAddress{medium+unit},bits,stream);
                 (void)co_await com(callback,9,{0x1|0x4|0x8,std::min<std::size_t>(data.size(),UINT32_MAX),format,medium});

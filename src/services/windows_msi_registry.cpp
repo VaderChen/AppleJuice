@@ -20,6 +20,23 @@ std::optional<std::u16string> unpacked_guid(std::u16string_view input){
     for(std::size_t i=16;i<32;i+=2){digits+=input[i+1];digits+=input[i];}
     for(std::size_t i=0;i<32;++i){if(i==8 || i==12 || i==16 || i==20)raw+=u'-';raw+=digits[i];}raw+=u'}';return packed_guid(raw)?std::optional{raw}:std::nullopt;
 }
+// MSI 的固定輸出槽含 38 個 ANSI 位元組或 UTF-16 單位及 NUL；僅父功能可以截短。
+std::optional<std::vector<std::uint8_t>> feature_output(std::u16string_view value,bool wide,bool truncate){
+    constexpr std::size_t limit=38;
+    if(wide){
+        if(value.size()>limit){
+            if(!truncate)return {};
+            value=value.substr(0,limit);
+            if(value.back()>=0xd800 && value.back()<=0xdbff)value.remove_suffix(1);
+        }
+        return utf16_bytes(value);
+    }
+    const auto text=utf16_to_ansi(value);
+    if(text.size()>limit && !truncate)return {};
+    const auto size=ansi_prefix_length(text,std::min(text.size(),limit));
+    std::vector<std::uint8_t> bytes(text.begin(),text.begin()+static_cast<std::ptrdiff_t>(size));bytes.push_back(0);
+    return bytes;
+}
 struct Property {std::u16string_view name,value;bool installed;};
 constexpr Property properties[]{
     {u"HelpLink",u"HelpLink",true},{u"HelpTelephone",u"HelpTelephone",true},{u"InstallDate",u"InstallDate",true},
@@ -176,6 +193,60 @@ std::optional<std::uint32_t> WindowsServices::invoke_msi_query(GuestState& state
         return true;
     };
     try{
+        if(name.starts_with("MsiEnumFeatures")){
+            if(!args(0) || !args(2))return done(87);
+            const auto product=packed_guid(msi_api::input(memory,args(0),wide));
+            if(!product)return done(87);
+            // 定位單一產品的優先序與列舉所有產品的順序不同。
+            unsigned context=3;
+            for(unsigned i:{0U,2U,1U})if(exists(advertised[i].first,advertised[i].second+u"\\"+*product)){context=i;break;}
+            if(context==3)return done(1605);
+            const auto& [registration_root,products]=advertised[context];
+            const auto owner=context==2?std::u16string{u"S-1-5-18"}:sid;
+            const auto published=products.substr(0,products.find_last_of(u'\\')+1)+u"Features\\"+*product;
+            const auto installed=installer+u"UserData\\"+owner+u"\\Products\\"+*product+u"\\Features";
+            const auto slot=scratch.allocate(8),field=scratch.allocate(78),length=scratch.allocate(4),
+                       type=scratch.allocate(4),size=scratch.allocate(4);
+            if(!slot || !field || !length || !type || !size)return done(8);
+            for(bool userdata:{true,false}){
+                const auto root=userdata?machine:registration_root;
+                const auto path=scratch.text(userdata?installed:published);if(!path)return done(8);
+                auto status=host("advapi32.dll","RegOpenKeyExW",{root,path,0,0x101,slot});
+                if(status==2 || status==3)continue;
+                if(status)return done(status);
+                const auto key=memory.load(GuestAddress{slot},x86_?32:64);
+                memory.store(GuestAddress{length},32,39);
+                status=host("advapi32.dll","RegEnumValueW",{key,static_cast<std::uint32_t>(args(1)),field,length,0,type,0,size});
+                (void)host("advapi32.dll","RegCloseKey",{key});
+                if(status)return done(status);
+                const auto id=read_utf16(memory,GuestAddress{field},39);
+                const auto bytes=memory.load(GuestAddress{size},32);
+                if(id.empty() || memory.load(GuestAddress{type},32)!=1 || bytes%2)return done(1610);
+                const auto feature=feature_output(id,wide,false);
+                if(!feature)return done(234);
+                std::optional<std::vector<std::uint8_t>> parent;
+                if(args(3)){
+                    const auto data=scratch.allocate(bytes+2);if(!data)return done(8);
+                    memory.store(GuestAddress{size},32,bytes+2);
+                    status=host("advapi32.dll","RegGetValueW",{root,path,field,0x10002,0,data,size});
+                    if(status)return done(status);
+                    const auto text=read_utf16(memory,GuestAddress{data},(bytes+2)/2);
+                    std::u16string_view parent_id=text;
+                    if(userdata){
+                        // 每個元件編成 20 個字元；U+0002 分隔其後的父功能。
+                        const auto mark=parent_id.find(u'\x0002');
+                        parent_id=mark==parent_id.npos?std::u16string_view{}:parent_id.substr(mark+1);
+                    }else if(parent_id.starts_with(u'\x0006'))parent_id.remove_prefix(1);
+                    parent=feature_output(parent_id,wide,true);
+                    memory.check(GuestAddress{args(3)},parent->size(),Access::Write);
+                }
+                memory.check(GuestAddress{args(2)},feature->size(),Access::Write);
+                memory.write(GuestAddress{args(2)},*feature);
+                if(parent)memory.write(GuestAddress{args(3)},*parent);
+                return done(0);
+            }
+            return done(259);
+        }
         if(name.starts_with("MsiEnumProducts")){
             // (Index, ProductBuf[39])：依序列出各位置的產品，重複者只列一次；結束回 ERROR_NO_MORE_ITEMS。
             if(!args(1))return done(87);const auto wanted=static_cast<std::uint32_t>(args(0));

@@ -2,6 +2,8 @@
 #include "vidpn_ownership.hpp"
 #include "mouse_move_history.hpp"
 #include "gui_window_menu.hpp"
+#include "gui_combo_info.hpp"
+#include "gui_listbox_scroll.hpp"
 #include "window_class_name.hpp"
 #include "shared_window_order.hpp"
 #include "x64arm/windows_services.hpp"
@@ -161,7 +163,7 @@ std::uint32_t vidpn_ownership(GuiState& gui,const std::string& directory,std::ui
 }
 std::uint32_t clipboard_format_id(GuiStationNamespace& station, const std::string& directory,
                                   std::u16string_view station_name, std::u16string_view name,
-                                  std::uint32_t id) {
+                                  std::uint32_t id, bool create) {
     const auto fold = [](std::u16string_view text) {
         std::u16string key(text);
         for (auto& ch : key) ch = unicode_case_unit(ch, true);
@@ -223,14 +225,14 @@ std::uint32_t clipboard_format_id(GuiStationNamespace& station, const std::strin
             remember({slot.data(),length});
         }
         if (const auto known = lookup()) return known;
-        if (name.empty() || station.clipboard_next_format > 0xffff) return 0;
+        if (!create || name.empty() || station.clipboard_next_format > 0xffff) return 0;
         Record slot{};
         std::copy(name.begin(), name.end(), slot.begin());
         if(name.find(u'\0')!=name.npos)slot.back()=static_cast<char16_t>(name.size());
         transfer(slot, 1 + station.clipboard_next_format - 0xc000, true);
     }
 #endif
-    if (name.empty() || station.clipboard_next_format > 0xffff) return 0;
+    if (!create || name.empty() || station.clipboard_next_format > 0xffff) return 0;
     return remember(name);
 }
 struct SharedWindowState {
@@ -244,7 +246,14 @@ struct SharedWindowState {
     // 獨立擴充表保留既有共用視窗槽位 ABI。每筆把 HWND 與編碼一起發布，槽位重用時仍可辨識擁有者。
     using ProcedureEncodings=std::array<std::uint32_t,window_slots>;
     ProcedureEncodings *encodings{};
-    std::map<std::uint64_t, SharedWindowInfo> published;
+    // HWND 由共用視窗表分配在 0x10000～0x0ffffffe。列數非零表示清單方塊。
+    struct ControlInfo {
+        std::uint32_t window{},process{},rows{},edit{},list{};
+        bool operator==(const ControlInfo&) const = default;
+    };
+    using Controls=std::array<ControlInfo,window_slots>;
+    Controls* controls{};
+    std::map<std::uint64_t,std::pair<SharedWindowInfo,ControlInfo>> published;
     std::map<std::uint64_t, std::u16string> long_captions;
     std::map<std::uint64_t,std::u16string> base_classes;
     std::string class_path(std::uint64_t handle) const {return directory+"/baseclass-"+std::to_string(handle);}
@@ -320,6 +329,7 @@ struct SharedWindowState {
             ::munmap(table, sizeof(SharedWindowTable));
         }
         if(encodings)::munmap(encodings,sizeof(ProcedureEncodings));
+        if(controls)::munmap(controls,sizeof(Controls));
         if(order)::munmap(order,sizeof(Order));
         if(mouse_history)::munmap(mouse_history,sizeof(MouseHistory));
         if (descriptor >= 0)
@@ -374,6 +384,16 @@ void WindowsServices::initialize_shared_windows() {
     auto* encodings=::mmap(nullptr,bytes,PROT_READ|PROT_WRITE,MAP_SHARED,encoding_file.fd,0);
     if(encodings==MAP_FAILED)throw HostCallFault("無法映射共用視窗編碼表");
     value->encodings=static_cast<SharedWindowState::ProcedureEncodings*>(encodings);
+    SharedFd control_file{open_window_file(value->directory+"/standard-control-info-v1")};
+    struct stat control_stat{};
+    constexpr auto control_bytes=sizeof(SharedWindowState::Controls);
+    if(::fstat(control_file.fd,&control_stat) ||
+       (control_stat.st_size ? control_stat.st_size!=static_cast<off_t>(control_bytes) :
+                               ::ftruncate(control_file.fd,static_cast<off_t>(control_bytes))))
+        throw HostCallFault("共用控制項資訊表尺寸錯誤");
+    auto* controls=::mmap(nullptr,control_bytes,PROT_READ|PROT_WRITE,MAP_SHARED,control_file.fd,0);
+    if(controls==MAP_FAILED)throw HostCallFault("無法映射共用控制項資訊表");
+    value->controls=static_cast<SharedWindowState::Controls*>(controls);
     SharedFd history_file{open_window_file(value->directory+"/mouse-history-v1")};
     constexpr auto history_size=sizeof(SharedWindowState::MouseHistory);
     struct stat history_stat{};
@@ -511,6 +531,17 @@ void WindowsServices::publish_gui_window(std::uint64_t handle) {
     const auto& title = gui_.windows.at(handle).title;
     const bool overflow = title.size() >= info.title.size();
     const auto& w=gui_.windows.at(handle);
+    SharedWindowState::ControlInfo control{};
+    const auto& cls=gui_control_class(w);
+    if(cls==u"listbox" || cls==u"combobox"){
+        control.window=static_cast<std::uint32_t>(handle);
+        control.process=info.process;
+        if(cls==u"listbox")control.rows=listbox_page_size(w);
+        else{
+            if(gui_.windows.contains(w.edit_control))control.edit=static_cast<std::uint32_t>(w.edit_control);
+            if(gui_.windows.contains(w.list_control))control.list=static_cast<std::uint32_t>(w.list_control);
+        }
+    }
     const auto base=window_class_name(w,!w.class_atom || gui_.system_classes.contains(w.class_name),true);
     const bool distinct=base!=std::u16string_view(info.class_name.data());
     auto& encoding=(*shared.encodings)[handle%window_slots];
@@ -521,7 +552,8 @@ void WindowsServices::publish_gui_window(std::uint64_t handle) {
     const auto previous = shared.long_captions.find(handle);
     const bool changed = overflow ? previous == shared.long_captions.end() || previous->second != title
                                   : previous != shared.long_captions.end();
-    if (const auto old = shared.published.find(handle); !changed && !base_changed && old != shared.published.end() && old->second == info)
+    if (const auto old = shared.published.find(handle); !changed && !base_changed && old != shared.published.end() &&
+        old->second.first==info && old->second.second==control)
         return;
     // 只在欄位有變化時發布；結構尾端 padding 不屬於視窗狀態。
     std::lock_guard lock(shared);
@@ -565,7 +597,8 @@ void WindowsServices::publish_gui_window(std::uint64_t handle) {
         }
     }
 #endif
-    shared.published[handle] = info;
+    shared.published[handle]={info,control};
+    (*shared.controls)[handle%window_slots]=control;
     auto &slot = shared.table->slots[handle % window_slots];
     std::array<std::uint32_t, sizeof(info) / 4> words{};
     std::memcpy(words.data(), &info, sizeof(info));
@@ -582,8 +615,10 @@ void WindowsServices::unpublish_gui_window(std::uint64_t handle) {
     std::lock_guard lock(shared);
     auto &slot = shared.table->slots[handle % window_slots];
     if (__atomic_load_n(&slot.handle, __ATOMIC_ACQUIRE) == handle &&
-        __atomic_load_n(&slot.owner, __ATOMIC_ACQUIRE) == process_id())
+        __atomic_load_n(&slot.owner, __ATOMIC_ACQUIRE) == process_id()){
+        (*shared.controls)[handle%window_slots]={};
         __atomic_store_n(&slot.handle, 0U, __ATOMIC_RELEASE);
+    }
 #if !defined(_WIN32)
     if(shared.base_classes.erase(handle))(void)::unlink(shared.class_path(handle).c_str());
     if (shared.long_captions.erase(handle)) (void)::unlink(shared.caption_path(handle).c_str());
@@ -859,6 +894,7 @@ bool WindowsServices::invoke_remote_gui(GuestState &state, GuestMemory &memory,
     if (!processes_ || (service.family != "user32.dll" && service.symbol!="NtUserGetClassName") || !service.arguments)
         return false;
     const auto symbol = service.symbol;
+    const bool control_query=symbol=="GetComboBoxInfo" || symbol=="GetListBoxInfo";
     const bool class_query=symbol.starts_with("GetClassName") || symbol.starts_with("RealGetWindowClass") || symbol=="NtUserGetClassName";
     const bool caption = symbol.starts_with("GetWindowText") || symbol == "InternalGetWindowText";
     const bool supported =
@@ -867,7 +903,7 @@ bool WindowsServices::invoke_remote_gui(GuestState &state, GuestMemory &memory,
         symbol == "GetWindowRect" || symbol == "GetDC" ||
         symbol == "GetWindowDC" || symbol == "ReleaseDC" || symbol == "WindowFromDC" || symbol == "ClientToScreen" ||
         symbol == "ScreenToClient" || symbol.starts_with("GetWindowLong") || symbol.starts_with("SetWindowLong") ||
-        class_query || caption ||
+        class_query || caption || control_query ||
         symbol=="GetWindowDisplayAffinity" || symbol=="SetWindowDisplayAffinity";
     if (!supported)
         return false;
@@ -878,7 +914,7 @@ bool WindowsServices::invoke_remote_gui(GuestState &state, GuestMemory &memory,
     auto found = shared_gui_window(handle, false);
     std::unique_lock<SharedWindowState> caption_lock;
     const bool real=class_query && (symbol.starts_with("Real") || (symbol=="NtUserGetClassName" && arg(1)));
-    if (found && (real || (caption && found->title[found->title.size() - 2]))) {
+    if (found && (control_query || real || (caption && found->title[found->title.size() - 2]))) {
         caption_lock = std::unique_lock(*shared_windows_);
         found = shared_gui_window(handle, false);
     }
@@ -891,7 +927,14 @@ bool WindowsServices::invoke_remote_gui(GuestState &state, GuestMemory &memory,
         arg.return_to(state, 0);
         return true;
     }
-    if(class_query){
+    if(control_query){
+        const auto control=(*shared_windows_->controls)[handle%window_slots];
+        if(control.window!=handle || control.process!=w.process || (symbol=="GetListBoxInfo")!=(control.rows!=0))
+            return false;
+        if(control.rows)result=control.rows;
+        else result=write_combo_info_output(memory,arg(1),x86_,last_error_,w.width,w.height,w.style,
+                                             {handle,control.edit,control.list});
+    }else if(class_query){
         std::u16string name=w.class_name.data();
 #if !defined(_WIN32)
         if(real){

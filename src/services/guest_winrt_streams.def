@@ -1,0 +1,7 @@
+LIBRARY applejuice-winrt-streams.dll
+EXPORTS
+    CreateRandomAccessStreamOnFile
+    CreateRandomAccessStreamOverStream
+    CreateStreamOverRandomAccessStream
+    DllGetActivationFactory
+    DllCanUnloadNow

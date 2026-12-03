@@ -418,7 +418,7 @@ std::span<const WindowsServiceDescriptor> nt_native_service_descriptors(){
         ,{"ntdll.dll","RtlCreateSecurityDescriptor",2,0,0,0x2},{"ntdll.dll","RtlSetDaclSecurityDescriptor",4},{"ntdll.dll","RtlSetSaclSecurityDescriptor",4}
         ,{"ntdll.dll","RtlSetOwnerSecurityDescriptor",3},{"ntdll.dll","RtlSetGroupSecurityDescriptor",3},{"ntdll.dll","RtlGetOwnerSecurityDescriptor",3},{"ntdll.dll","RtlGetGroupSecurityDescriptor",3}
         ,{"ntdll.dll","RtlGetDaclSecurityDescriptor",4},{"ntdll.dll","RtlGetSaclSecurityDescriptor",4},{"ntdll.dll","RtlGetControlSecurityDescriptor",3},{"ntdll.dll","RtlSetControlSecurityDescriptor",3}
-        ,{"ntdll.dll","RtlMakeSelfRelativeSD",3},{"ntdll.dll","RtlAbsoluteToSelfRelativeSD",3},{"ntdll.dll","RtlSelfRelativeToAbsoluteSD",11},{"ntdll.dll","RtlImpersonateSelf",1,0,0,0x1}
+        ,{"ntdll.dll","RtlMakeSelfRelativeSD",3},{"ntdll.dll","RtlAbsoluteToSelfRelativeSD",3},{"ntdll.dll","RtlSelfRelativeToAbsoluteSD",11},{"ntdll.dll","RtlSelfRelativeToAbsoluteSD2",2},{"ntdll.dll","RtlImpersonateSelf",1,0,0,0x1}
         ,{"ntdll.dll","RtlLocalTimeToSystemTime",2},{"ntdll.dll","RtlSystemTimeToLocalTime",2},{"ntdll.dll","RtlFlsFree",1,0,0,0x1},{"ntdll.dll","RtlFlsSetValue",2,0,0,0x1}
         ,{"ntdll.dll","RtlDeleteTimer",3},{"ntdll.dll","RtlDeleteTimerQueueEx",2},{"ntdll.dll","RtlUpdateTimer",4,0,0,0xc},{"ntdll.dll","RtlRegisterWait",6,0,0,0x30}
         ,{"ntdll.dll","RtlDeregisterWait",1},{"ntdll.dll","RtlDeregisterWaitEx",2},{"ntdll.dll","RtlQueueWorkItem",3,0,0,0x4},{"ntdll.dll","RtlSetThreadErrorMode",2,0,0,0x1}
@@ -435,6 +435,8 @@ std::span<const WindowsServiceDescriptor> nt_native_service_descriptors(){
         ,{"ntdll.dll","RtlExpandEnvironmentStrings",6},{"ntdll.dll","RtlCreateEnvironment",2},{"ntdll.dll","RtlDestroyEnvironment",1},{"ntdll.dll","RtlSetCurrentEnvironment",2},{"ntdll.dll","RtlDefaultNpAcl",1},{"ntdll.dll","RtlAddProcessTrustLabelAce",6,0,0,0x26},{"ntdll.dll","RtlCopySecurityDescriptor",2}
         ,{"ntdll.dll","RtlAddAccessAllowedObjectAce",7,0,0,0xe},{"ntdll.dll","RtlAddAccessDeniedObjectAce",7,0,0,0xe},{"ntdll.dll","RtlAddAuditAccessObjectAce",9,0,0,0xe}
         ,{"ntdll.dll","RtlNewSecurityObject",6},{"ntdll.dll","RtlNewSecurityObjectEx",8,0,0,0x20},{"ntdll.dll","RtlNewSecurityObjectWithMultipleInheritance",9,0,0,0x50}
+        ,{"ntdll.dll","RtlNewInstanceSecurityObject",10},{"ntdll.dll","RtlQuerySecurityObject",5,0,0,0x0a}
+        ,{"ntdll.dll","RtlSetSecurityObject",5,0,0,0x01},{"ntdll.dll","RtlSetSecurityObjectEx",6,0,0,0x09}
         ,{"ntdll.dll","RtlConvertToAutoInheritSecurityObject",6},{"ntdll.dll","RtlDeleteSecurityObject",1},{"ntdll.dll","RtlValidRelativeSecurityDescriptor",3,0,0,0x6}
         // Ldr／Tp／Dbg／地區設定／IDN／正規化／路徑（windows_ntdll_loader.inc）。
         ,{"ntdll.dll","TpAllocCleanupGroup",1},{"ntdll.dll","TpQueryPoolStackInformation",2},{"ntdll.dll","TpSetPoolStackInformation",2},{"ntdll.dll","TpAllocWork",4},{"ntdll.dll","TpAllocTimer",4},{"ntdll.dll","TpAllocWait",4},{"ntdll.dll","TpAllocPool",2},{"ntdll.dll","TpAllocIoCompletion",5},{"ntdll.dll","RtlSetIoCompletionCallback",3,0,0,0x4}
@@ -465,7 +467,8 @@ const WindowsServices::SystemCallTable& WindowsServices::system_call_table() con
     std::map<std::uint64_t,const WindowsServiceDescriptor*> entries;
     for(const auto& descriptor:runtime_service_descriptors())
         if(descriptor.family=="ntdll.dll" && detail::nt_system_service(descriptor.symbol))
-            entries.try_emplace(resolve("ntdll.dll",descriptor.symbol).value,&descriptor);
+            if(const auto target=resolve_service("ntdll.dll",descriptor.symbol,false);target.value)
+                entries.try_emplace(target.value,&descriptor);
     // 系統呼叫編號＝NT 入口依位址排序的名次（從 0 起）。Windows 的 ntdll 依編號排列 stub，所以讀 stub 內 mov eax 的程式
     // 與自行把 Zw 匯出依位址排序推算編號的程式（防護層常見做法）得到同一個編號；兩種算法在這裡也必須一致。
     auto table=std::make_unique<SystemCallTable>();std::uint32_t rank=0;

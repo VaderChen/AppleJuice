@@ -977,6 +977,15 @@ end KeQueryTimeIncrement
 #include "guest_driver_version.inc"
 
 #include "guest_rtl_sid_array.inc"
+#include "guest_desktop_dpi.inc"
+#include "guest_security_access_mask.inc"
+
+#include "guest_kernel_pool.inc"
+
+#include "guest_kernel_identity.inc"
+
+#include "guest_relative_sd.inc"
+#include "guest_acl_information.inc"
 
 .globl _guest_thread_end
 _guest_thread_end:

@@ -1,4 +1,5 @@
 #include "gui_listbox_scroll.hpp"
+#include "gui_combo_info.hpp"
 #include "ansi_codepage.hpp"
 #include "service_callback_task.hpp"
 #include "x64arm/windows_services.hpp"
@@ -396,19 +397,12 @@ void WindowsServices::layout_gui_combo(std::uint64_t handle){
 }
 std::uint64_t WindowsServices::write_gui_combo_info(GuestMemory& memory,std::uint64_t handle,std::uint64_t output){
     auto found=gui_.windows.find(handle);if(found==gui_.windows.end()){last_error_=1400;return 0;}
-    if(found==gui_.windows.end() || gui_control_class(found->second)!=u"combobox"){last_error_=1423;return 0;}
-    const GuiControlAbi abi(x86_);const auto size=x86_?52U:64U;
-    if(!output || memory.load(GuestAddress{output},32)!=size){last_error_=87;return 0;}
-    memory.check(GuestAddress{output},size,Access::Write);layout_gui_combo(handle);
-    const auto& combo=found->second;const bool simple=(combo.style&3U)==1U;const auto height=std::min(combo.height,24U),button=simple?0U:std::min(combo.width,16U);
-    const auto left=std::min(combo.width,2U),top=std::min(height,2U),right=std::max(left,combo.width-button>2?combo.width-button-2:0U),bottom=std::max(top,height>2?height-2:0U);
-    const std::array<std::uint32_t,8> rects{left,top,right,bottom,simple?0U:combo.width-button,0,simple?0U:combo.width,simple?0U:height};
-    for(unsigned i=0;i<rects.size();++i)memory.store(GuestAddress{output+4+i*4},32,rects[i]);
-    // 展開清單與按鈕被滑鼠按住是不同狀態；CB_SHOWDROPDOWN 不產生 STATE_SYSTEM_PRESSED。
-    memory.store(GuestAddress{output+36},32,simple?0x8000U:0U);
-    memory.store(GuestAddress{output+40},abi.bits,handle);
-    memory.store(GuestAddress{output+40+abi.unit},abi.bits,gui_.windows.contains(combo.edit_control)?combo.edit_control:0);
-    memory.store(GuestAddress{output+40+abi.unit*2},abi.bits,gui_.windows.contains(combo.list_control)?combo.list_control:0);return 1;
+    if(gui_control_class(found->second)!=u"combobox"){last_error_=1423;return 0;}
+    layout_gui_combo(handle);
+    const auto& combo=found->second;
+    return write_combo_info_output(memory,output,x86_,last_error_,combo.width,combo.height,combo.style,
+        {handle,gui_.windows.contains(combo.edit_control)?combo.edit_control:0,
+         gui_.windows.contains(combo.list_control)?combo.list_control:0});
 }
 std::uint64_t WindowsServices::gui_child(std::uint64_t parent,std::uint64_t id) const {
     for(const auto& [handle,window]:gui_.windows)if(window.parent==parent && window.id==id)return handle;
@@ -608,7 +602,21 @@ std::optional<std::uint32_t> WindowsServices::invoke_control_api(GuestState& sta
     std::uint64_t result=0;
 
     if(symbol=="GetComboBoxInfo"){
-        // API 直接查詢控制項狀態；明確傳送 CB_GETCOMBOBOXINFO 才進入可 subclass 的 WNDPROC。
+        if(invoke_remote_gui(state,memory,service))return std::nullopt;
+        const auto window=gui_.windows.find(arg(0));
+        if(window!=gui_.windows.end() && gui_control_class(window->second)!=u"combobox"){
+            if(!check_combo_info_output(memory,arg(1),x86_,last_error_)){
+                arg.return_to(state,0);
+                return std::nullopt;
+            }
+            return nested_continuation(state,memory,"ComboBoxInfo",[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+                const WindowsCall call(s,m,service);
+                const auto value=co_await service_callback::call(resolve("user32.dll","SendMessageW").value,{call(0),0x164,0,call(1)});
+                call.return_to(s,static_cast<std::uint32_t>(value));
+                co_return std::optional<std::uint32_t>{};
+            });
+        }
+        // 內建控制項直接讀取狀態，避免再次進入子類別的 WNDPROC。
         result=write_gui_combo_info(memory,arg(0),arg(1));
     }else if(symbol=="ImageList_Create"){
         if(d(0) && d(1) && d(0)<=4096 && d(1)<=4096 && d(3)<=65536 && gui_.image_lists.size()<4096){
@@ -813,7 +821,17 @@ std::optional<std::uint64_t> WindowsServices::gui_control_message(GuestMemory& m
         if(m==0x46f){w.spin_min=static_cast<std::int32_t>(wp);w.spin_max=static_cast<std::int32_t>(lp);set_position(w.spin_position);return update(0);}
         if(m==0x470){if(msg.wparam)memory.store(GuestAddress{msg.wparam},32,static_cast<std::uint32_t>(w.spin_min));if(lp)memory.store(GuestAddress{lp},32,static_cast<std::uint32_t>(w.spin_max));return 0;}
     }
-    if(m==0x30){w.font=msg.wparam;if(lp && ((gui_control_class(w)==u"button" && (w.style&15U)==11) || cls==u"msctls_statusbar32"))invalidate_window(msg.window);return update(0);} // WM_SETFONT
+    if(m==0x30){ // WM_SETFONT
+        w.font=msg.wparam;
+        if(cls==u"listbox" && !(w.style&0x30U)){
+            const auto font=gui_font(gui_,w.font);
+            const auto metrics=native_gui_?native_gui_->font_metrics(font).value_or(fallback_font_metrics(font)):fallback_font_metrics(font);
+            w.listbox_height=static_cast<std::uint16_t>(std::clamp(metrics.height,1,65535));
+            w.list_top_index=std::min(w.list_top_index,listbox_max_top(w));
+        }
+        if(lp && ((cls==u"button" && (w.style&15U)==11) || cls==u"msctls_statusbar32"))invalidate_window(msg.window);
+        return update(0);
+    }
     if(m==0x31)return w.font;
     if(m==0xb){w.redraw=msg.wparam!=0;return update(0);}
     if(m==0x80){
@@ -1434,7 +1452,18 @@ std::optional<std::uint64_t> WindowsServices::gui_control_message(GuestMemory& m
         }
         if(is(0x182,0x144)){if(index>=count)return UINT64_MAX;w.items.erase(w.items.begin()+static_cast<std::ptrdiff_t>(index));if(w.selection==static_cast<std::int32_t>(wp)){w.selection=multiple && count>1?static_cast<std::int32_t>(std::min(index,count-2)):-1;if(combo)w.title.clear();}else if(w.selection>static_cast<std::int32_t>(wp))--w.selection;return update(count-1);}
         if(is(0x18b,0x146))return count;
-        if(!combo && m==0x1b2)return std::max<std::uint64_t>(1,w.height/16); // LB_GETLISTBOXINFO：每欄可見的項目數（列高 16）
+        if(!combo && m==0x1b2)return listbox_page_size(w); // LB_GETLISTBOXINFO
+        if(!combo && (m==0x1a0 || m==0x1a1)){ // LB_SETITEMHEIGHT、LB_GETITEMHEIGHT
+            const bool variable=(w.style&0x20U)!=0;
+            if(variable && index>=count){last_error_=1413;return UINT64_MAX;}
+            if(m==0x1a1)return listbox_item_height(w,index);
+            if(lp>UINT8_MAX)return UINT64_MAX;
+            const auto height=static_cast<std::uint8_t>(std::max<std::uint64_t>(lp,1));
+            if(variable)w.items[index].listbox_height=height;
+            else w.listbox_height=height;
+            w.list_top_index=std::min(w.list_top_index,listbox_max_top(w));
+            return update(0);
+        }
         if(is(0x188,0x147))return static_cast<std::uint64_t>(static_cast<std::int64_t>(w.selection));
         if(is(0x186,0x14e)){if(multiple)return UINT64_MAX;w.selection=index<count?static_cast<std::int32_t>(wp):-1;if(combo)w.title=w.selection>=0?w.items[index].text:std::u16string{};return update(static_cast<std::uint64_t>(static_cast<std::int64_t>(w.selection)));}
         if(is(0x18a,0x149))return index<count?(strings?(wide?w.items[index].text.size():utf16_to_ansi(w.items[index].text).size()):abi.unit):UINT64_MAX;

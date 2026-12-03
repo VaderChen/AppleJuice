@@ -139,6 +139,8 @@ struct WindowsServices::IcmProfiles {
     void release_dc(std::uint64_t dc);
     void release_space(std::uint64_t space);
     std::map<std::uint64_t,Profile> profiles;std::map<std::uint64_t,Transform> transforms;std::uint64_t next{0x1000};
+    // 原生 DIB 的 ULONG_PTR 色彩空間標記屬於該點陣圖；取回時保持客體指標寬度。
+    std::map<std::uint64_t,std::uint64_t> bitmap_color_spaces;
 };
 // 色彩空間簽章的通道數（'GRAY' 1、'RGB '／'XYZ '／'Lab ' 等 3、'CMYK' 4、'2CLR'～'FCLR' 2～15）；不認得時回 0。
 unsigned icc_space_channels(std::uint32_t space);

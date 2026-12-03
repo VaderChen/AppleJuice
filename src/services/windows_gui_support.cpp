@@ -1,3 +1,4 @@
+#include "dwm_thumbnails.hpp"
 #include "ansi_codepage.hpp"
 #include "gui_window_menu.hpp"
 #include "gui_message_metadata.hpp"
@@ -12,6 +13,7 @@
 #include "x64arm/windows_icon.hpp"
 #include "windows_slist.hpp"
 #include "resource_directory.hpp"
+#include "resource_language.hpp"
 #include "windows_locale_data.hpp"
 #include "x64arm/windows_userdraw.hpp"
 #include "x64arm/windows_geometry.hpp"
@@ -85,6 +87,8 @@ std::span<const WindowsServiceDescriptor> gui_service_descriptors(){
         {"user32.dll","IsWindowUnicode",1},{"user32.dll","GetNextDlgTabItem",3},{"user32.dll","GetNextDlgGroupItem",3},
         {"dwmapi.dll","DwmIsCompositionEnabled",1},{"dwmapi.dll","DwmEnableComposition",1},
         {"dwmapi.dll","DwmExtendFrameIntoClientArea",2},{"dwmapi.dll","DwmEnableBlurBehindWindow",2},
+        {"dwmapi.dll","DwmRegisterThumbnail",3},{"dwmapi.dll","DwmUnregisterThumbnail",1},
+        {"dwmapi.dll","DwmUpdateThumbnailProperties",2},{"dwmapi.dll","DwmQueryThumbnailSourceSize",2},
         {"dwmapi.dll","DwmSetWindowAttribute",4},{"dwmapi.dll","DwmGetWindowAttribute",4},
         {"dwmapi.dll","DwmDefWindowProc",5},{"dwmapi.dll","DwmGetCompositionTimingInfo",2},{"dwmapi.dll","DwmFlush",0},
         {"dwmapi.dll","DwmGetColorizationColor",2},{"dwmapi.dll","#127",1},{"dwmapi.dll","#131",2,0,0,2},
@@ -446,7 +450,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
         }else {gui_.observe_resources();const auto index=(flags==1 || flags==4)?1U:0U;result=std::min<std::uint64_t>(UINT32_MAX,flags>=2?gui_.resource_peaks[index]:gui_.resource_counts()[index]);last_error_=0;}
     }else if(service.family=="dwmapi.dll"){
 #include "dwm_colorization.inc"
-        // 本後端提供一般視窗，尚無 DWM redirection 與其合成查詢，維持一致的停用狀態；
+#include "windows_dwm_thumbnail_api.inc"
+        // 舊式合成開關依應用程式相容性回報；縮圖與玻璃效果沿用原生視窗後端。
         // DwmExtendFrameIntoClientArea 的整片玻璃由原生非不透明視窗承接，客戶區依內容 alpha 合成。
         else if(symbol=="DwmExtendFrameIntoClientArea"){
             const auto found=gui_.windows.find(arg(0));
@@ -509,24 +514,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
             else if(directory.depth<2)fail(directory.depth==0?1813:1814);
             else {
                 const auto language=extended?static_cast<std::uint16_t>(arg(3)):0;
-                const auto probe=[&](int id){
-                    if(!result)result=gui_resource(memory,arg(0),*name,*type,wide,false,id);
-                };
-                const auto localized=[&](int id){probe(id);probe(id&0x3ff);};
-                if(language&0x3ff){localized(language);probe(0);}
-                else {
-                    probe(0);
-                    const auto preferred=[&](const auto& languages){
-                        for(const auto& tag:languages){
-                            if(result)break;
-                            if(const auto locale=windows_crt_locale(tag))localized(static_cast<std::uint16_t>(locale->lcid));
-                        }
-                    };
-                    if(const auto* thread=current_thread_ui_languages())preferred(*thread);
-                    preferred(runtime_.preferred_ui_languages);
-                    localized(0x409);
-                    probe(-1);
-                }
+                const auto probe=[&](int id){return gui_resource(memory,arg(0),*name,*type,wide,false,id);};
+                if(language&0x3ff){
+                    result=probe(language);
+                    if(!result)result=probe(language&0x3ff);
+                    if(!result)result=probe(0);
+                }else result=preferred_resource_language(probe,current_thread_ui_languages(),runtime_.preferred_ui_languages);
                 if(!result)fail(1815);
             }
         }
@@ -556,7 +549,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
             if(!callbacks.empty()){start_callbacks(state,memory,std::move(callbacks),Continuation::Return,0);return std::nullopt;}
         }}
     }
-    else if(symbol=="CoCreateInstance" || symbol=="CoGetClassObject"){if(begin_registered_com(state,memory,service))return std::nullopt;if(begin_avi_disk(state,memory,service))return std::nullopt;if(begin_msxml_com(state,memory,service))return std::nullopt;if(begin_webbrowser_com(state,memory,service))return std::nullopt;if(begin_ribbon_com(state,memory,service))return std::nullopt;if(begin_moniker_com(state,memory,service))return std::nullopt;if(begin_directshow_com(state,memory,service))return std::nullopt;if(begin_ole_picture_com(state,memory,service))return std::nullopt;if(begin_file_dialog_com(state,memory,service))return std::nullopt;if(dmusic::is_class(memory,arg(0)))return invoke_directmusic(state,memory,service);if(wic::is_class(memory,arg(0)))return invoke_wic(state,memory,service);if(dsound::is_class(memory,arg(0)))return invoke_dsound(state,memory,service);if(xaudio::is_class(memory,arg(0)))return invoke_xaudio(state,memory,service);if(wasapi::is_class(memory,arg(0)))return invoke_wasapi(state,memory,service);if(dinput::is_class(memory,arg(0)))return invoke_dinput(state,memory,service);if(dxdiag::is_class(memory,arg(0)))return invoke_dxdiag(state,memory,service);if(symbol=="CoGetClassObject"){memory.store(GuestAddress{arg(4)},x86_?32:64,0);arg.return_to(state,0x80040154U);return std::nullopt;}return invoke_wmi(state,memory,service);}
+    else if(symbol=="CoCreateInstance" || symbol=="CoGetClassObject"){if(begin_registered_com(state,memory,service))return std::nullopt;if(begin_avi_disk(state,memory,service))return std::nullopt;if(begin_msxml_com(state,memory,service))return std::nullopt;if(begin_webbrowser_com(state,memory,service))return std::nullopt;if(begin_ribbon_com(state,memory,service))return std::nullopt;if(begin_moniker_com(state,memory,service))return std::nullopt;if(begin_ole_picture_com(state,memory,service))return std::nullopt;if(begin_file_dialog_com(state,memory,service))return std::nullopt;if(dmusic::is_class(memory,arg(0)))return invoke_directmusic(state,memory,service);if(wic::is_class(memory,arg(0)))return invoke_wic(state,memory,service);if(dsound::is_class(memory,arg(0)))return invoke_dsound(state,memory,service);if(xaudio::is_class(memory,arg(0)))return invoke_xaudio(state,memory,service);if(wasapi::is_class(memory,arg(0)))return invoke_wasapi(state,memory,service);if(dinput::is_class(memory,arg(0)))return invoke_dinput(state,memory,service);if(dxdiag::is_class(memory,arg(0)))return invoke_dxdiag(state,memory,service);if(symbol=="CoGetClassObject"){memory.store(GuestAddress{arg(4)},x86_?32:64,0);arg.return_to(state,0x80040154U);return std::nullopt;}return invoke_wmi(state,memory,service);}
     else if(symbol.starts_with("InitCommonControls")){if(symbol.ends_with("Ex")){if(memory.load(GuestAddress{arg(0)},32)!=8)fail(87);else result=1;}}
     else if(symbol=="DisableProcessWindowsGhosting"){
         // 此 void API 停用的是 Windows 的替身視窗；AppKit 後端本來不建立替身。
@@ -1383,13 +1376,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
         if(bitmap!=gui_.bitmaps.end() || arg(0)==0xb015){
             GuiBitmap stock_bitmap;
             stock_bitmap.width=stock_bitmap.height=stock_bitmap.bits_per_pixel=1;stock_bitmap.stride=2;
-            const auto& item=bitmap==gui_.bitmaps.end()?stock_bitmap:bitmap->second;const auto bitmap_size=x86_?24U:32U,dib_size=x86_?84U:104U;const auto size=item.dib_address && s32(arg(1))>=static_cast<std::int32_t>(dib_size)?dib_size:bitmap_size;
+            const auto& item=bitmap==gui_.bitmaps.end()?stock_bitmap:bitmap->second;
+            const bool pattern=gui_.brush_owns_bitmap(arg(0));
+            const auto public_bits=pattern?0:item.dib_address;
+            const auto stride=(!pattern && item.stride)?item.stride:(item.width*item.bits_per_pixel+15)/16*2;
+            const auto bitmap_size=x86_?24U:32U,dib_size=x86_?84U:104U;const auto size=public_bits && s32(arg(1))>=static_cast<std::int32_t>(dib_size)?dib_size:bitmap_size;
             if(!arg(2))result=bitmap_size;
             else if(s32(arg(1))>=static_cast<std::int32_t>(size)){
                 // BITMAP / DIBSECTION 依客體指標寬度對齊；A/W 佈局相同。
                 std::array<std::uint8_t,104> bytes{};
                 const auto put=[&](unsigned at,unsigned count,std::uint64_t value){for(unsigned i=0;i<count;++i)bytes[at+i]=static_cast<std::uint8_t>(value>>(i*8));};
-                put(4,4,item.width);put(8,4,item.height);put(12,4,item.stride?item.stride:((item.width*item.bits_per_pixel+15)/16*2));put(16,2,1);put(18,2,item.bits_per_pixel);put(x86_?20:24,x86_?4:8,item.dib_address);
+                put(4,4,item.width);put(8,4,item.height);put(12,4,stride);put(16,2,1);put(18,2,item.bits_per_pixel);put(x86_?20:24,x86_?4:8,public_bits);
                 if(size==dib_size){put(bitmap_size,4,40);put(bitmap_size+4,4,item.width);put(bitmap_size+8,4,static_cast<std::uint32_t>(item.signed_height));put(bitmap_size+12,2,1);put(bitmap_size+14,2,item.bits_per_pixel);put(bitmap_size+16,4,item.dib_compression);put(bitmap_size+20,4,static_cast<std::uint64_t>(item.stride)*item.height);put(bitmap_size+32,4,item.dib_palette.size());if(item.dib_compression==3)for(unsigned i=0;i<3;++i)put(bitmap_size+40+i*4,4,item.dib_masks[i]);put(x86_?76:88,x86_?4:8,item.dib_section);put(x86_?80:96,4,item.dib_offset);}
                 memory.write(GuestAddress{arg(2)},std::span(bytes).first(size));result=size;
             }
@@ -1436,8 +1433,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
             if(const auto found=gui_.brushes.find(handle);found!=gui_.brushes.end()){
                 color=found->second;
                 if(const auto hatched=gui_.brush_hatches.find(handle);hatched!=gui_.brush_hatches.end()){style=2;hatch=static_cast<std::uint32_t>(hatched->second);}
-                else if(const auto dib=gui_.brush_dib_patterns.find(handle);dib!=gui_.brush_dib_patterns.end()){style=5;color=0;hatch=dib->second[1];}
-                else if(gui_.brush_patterns.contains(handle)){style=3;color=0;if(const auto source=gui_.brush_pattern_sources.find(handle);source!=gui_.brush_pattern_sources.end())hatch=source->second;}
+                else if(gui_.brush_pattern(handle)){
+                    style=gui_.brush_pattern_usage(handle)==GuiState::bitmap_pattern_usage?3:5;color=0;
+                    const auto description=gui_.brush_pattern_descriptions.find(handle);
+                    if(description!=gui_.brush_pattern_descriptions.end())hatch=description->second[1];
+                }
             }else if(handle==0xb005)style=1;
             else if(handle==0xb012)color=0xffffff;   // DC_BRUSH 的預設色
             else {constexpr std::array<std::uint32_t,5> stock{0xffffff,0xc0c0c0,0x808080,0x404040,0};color=stock[handle-0xb000];}

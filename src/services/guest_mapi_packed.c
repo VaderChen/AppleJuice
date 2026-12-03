@@ -191,6 +191,56 @@ static int property(struct Walk *w, SPropValue *prop)
 
 #include "guest_mapi_notifications.inc"
 #include "guest_mapi_advise.inc"
+#include "guest_mapi_rtf_stream.inc"
+#include "guest_mapi_tnef.inc"
+
+/* 外層 Store Object EntryID 對齊至 DWORD，內層為提供者的原始位元組。 */
+HRESULT WINAPI WrapStoreEntryID(ULONG flags, LPTSTR provider, ULONG original_size, LPENTRYID original,
+                                ULONG *size, LPENTRYID *result)
+{
+    static const BYTE store_provider[16] = {
+        0x38,0xa1,0xbb,0x10,0x05,0xe5,0x10,0x1a,0xa1,0xbb,0x08,0x00,0x2b,0x2a,0x56,0xc2
+    };
+    if (!size || !result) return MAPI_E_INVALID_PARAMETER;
+    *size = 0;
+    *result = NULL;
+    if (!provider || !original || original_size < 4 + sizeof(MAPIUID) || (flags & ~MAPI_UNICODE))
+        return MAPI_E_INVALID_PARAMETER;
+    BOOL wide = (flags & MAPI_UNICODE) != 0;
+    ULONG chars;
+    if (wide) {
+        int n = WideCharToMultiByte(CP_ACP, 0, (LPCWSTR)provider, -1, NULL, 0, NULL, NULL);
+        if (!n) return HRESULT_FROM_WIN32(GetLastError());
+        chars = (ULONG)n;
+    } else {
+        chars = (ULONG)lstrlenA((LPCSTR)provider) + 1;
+    }
+    if (chars <= 1) return MAPI_E_INVALID_PARAMETER;
+    const ULONG name_offset = 4 + sizeof(MAPIUID) + 2;
+    if (chars > UINT32_MAX - name_offset - 3) return MAPI_E_TOO_BIG;
+    ULONG offset = (name_offset + chars + 3) & ~3u;
+    if (original_size > UINT32_MAX - offset) return MAPI_E_TOO_BIG;
+    BYTE *wrapped = NULL;
+    HRESULT hr = MAPIAllocateBuffer(offset + original_size, (void **)&wrapped);
+    if (FAILED(hr)) return hr;
+    for (ULONG i = 0; i < name_offset; ++i) wrapped[i] = 0;
+    copy_bytes(wrapped + 4, store_provider, sizeof(store_provider));
+    if (wide) {
+        if (!WideCharToMultiByte(CP_ACP, 0, (LPCWSTR)provider, -1, (LPSTR)wrapped + name_offset,
+                                 (int)chars, NULL, NULL)) {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+            MAPIFreeBuffer(wrapped);
+            return hr;
+        }
+    } else {
+        copy_bytes(wrapped + name_offset, (const BYTE *)provider, chars);
+    }
+    for (ULONG i = name_offset + chars; i < offset; ++i) wrapped[i] = 0;
+    copy_bytes(wrapped + offset, (const BYTE *)original, original_size);
+    *size = offset + original_size;
+    *result = (LPENTRYID)wrapped;
+    return S_OK;
+}
 
 static int walk_array(struct Walk *w, int count, const SPropValue *props, int strict)
 {

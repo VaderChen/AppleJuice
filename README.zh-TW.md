@@ -49,12 +49,12 @@ Apple Silicon · macOS 13 以上。下載版已內含執行環境。
 
 <!-- compatibility:start -->
 
-**實測遊戲 · 53** (2026-12-01) · 另列工具 · 5
+**實測遊戲 · 54** (2026-12-03) · 另列工具 · 5
 
-- <img src="docs/images/support-levels/good.png" width="16" alt=""> 運作良好 · 34
+- <img src="docs/images/support-levels/good.png" width="16" alt=""> 運作良好 · 35
 - <img src="docs/images/support-levels/metalfx.png" width="16" alt=""> 運作良好 (MetalFX) · 7
-- <img src="docs/images/support-levels/slow.png" width="16" alt=""> 效率不高 · 7
-- <img src="docs/images/support-levels/menu.png" width="16" alt=""> 可開啟 · 4
+- <img src="docs/images/support-levels/slow.png" width="16" alt=""> 效率不高 · 8
+- <img src="docs/images/support-levels/menu.png" width="16" alt=""> 可開啟 · 3
 - <img src="docs/images/support-levels/none.png" width="16" alt=""> 無法運作、處理中 · 1
 
 <!-- compatibility:end -->

@@ -26,6 +26,8 @@ std::span<const WindowsServiceDescriptor> shell_utility_service_descriptors(){
         {"internal-shell-factory","AddRef",1},{"internal-shell-factory","Release",1},{"internal-shell-factory","ShellFactoryCreate",4},
         {"internal-shell-factory","ShellFactoryLock",2},{"internal-shell-factory","ShellFactoryDestroy",1},
         {"shell32.dll","SHCreateStdEnumFmtEtc",3,0,0,0x1},{"shell32.dll","SHCoCreateInstance",5},
+        {"urlmon.dll","CreateFormatEnumerator",3,0,0,0x1},{"urlmon.dll","RegisterFormatEnumerator",3,0,0,0x4},
+        {"urlmon.dll","RevokeFormatEnumerator",2},
         {"shell32.dll","SHGetLocalizedName",4,0,0,0x4},{"shell32.dll","SHSetLocalizedName",3,0,0,0x4},{"shell32.dll","SHRemoveLocalizedName",1},
         {"shell32.dll","SHSetUnreadMailCountW",3,0,0,0x2},{"shell32.dll","SHGetUnreadMailCountW",6,0,0,0x20},{"shell32.dll","SHEnumerateUnreadMailAccountsW",4,0,0,0xa},
         {"shell32.dll","ShellExec_RunDLL",4,0,0,0x8},{"shell32.dll","ShellExec_RunDLLA",4,0,0,0x8},{"shell32.dll","ShellExec_RunDLLW",4,0,0,0x8}};
@@ -33,17 +35,20 @@ std::span<const WindowsServiceDescriptor> shell_utility_service_descriptors(){
 }
 std::optional<std::uint32_t> WindowsServices::invoke_shell_utilities(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const auto name=service.symbol;
-    if(name=="SHCreateStdEnumFmtEtc"){
+    if(name=="SHCreateStdEnumFmtEtc" || name=="CreateFormatEnumerator"){
         const WindowsCall arg(state,memory,service);const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
         const auto finish=[&](std::uint32_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
         const auto count=static_cast<std::uint32_t>(arg(0));const auto items=arg(1),out=arg(2);
         if(!out)return finish(e_invalidarg);
+        const bool borrowed=name=="CreateFormatEnumerator";
+        if(borrowed && !count)return finish(e_fail);
         try{
             memory.check(GuestAddress{out},unit,Access::Write);memory.store(GuestAddress{out},bits,0);
-            if(count>65536 || (count && !items))return finish(e_invalidarg);
+            if((!borrowed && count>65536) || (count && !items))return finish(e_invalidarg);
             // FORMATETC：cfFormat（WORD）、ptd、dwAspect、lindex、tymed；x86 20、x64 32 位元組。
             const unsigned stride=x86_?20U:32U;GuiClipboardObject enumeration;enumeration.enumerator=true;
-            for(std::uint32_t i=0;i<count;++i){
+            if(borrowed)enumeration.borrowed_format_count=count;
+            else for(std::uint32_t i=0;i<count;++i){
                 const auto at=items+std::uint64_t{i}*stride;GuiClipboardEntry entry;
                 entry.format.format=static_cast<std::uint32_t>(memory.load(GuestAddress{at},16));
                 const auto device=memory.load(GuestAddress{at+unit},bits);
@@ -54,7 +59,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell_utilities(GuestState&
                     entry.format.device.resize(size);memory.read(GuestAddress{device},entry.format.device);}
                 enumeration.entries.push_back(std::move(entry));
             }
-            const auto object=create_clipboard_object(memory,std::move(enumeration));if(!object)return finish(e_outofmemory);
+            const auto object=create_clipboard_object(memory,std::move(enumeration),items);if(!object)return finish(e_outofmemory);
             memory.store(GuestAddress{out},bits,object);return finish(0);
         }catch(const MemoryFault&){return finish(e_invalidarg);}catch(const std::bad_alloc&){return finish(e_outofmemory);}
     }
@@ -70,6 +75,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell_utilities(GuestState&
         };
         const std::uint64_t current_user=x86_?0x80000001ULL:0xffffffff80000001ULL;
         try{
+            if(name=="RegisterFormatEnumerator" || name=="RevokeFormatEnumerator"){
+                const bool add=name=="RegisterFormatEnumerator";
+                const auto context=call(0);
+                if(!context || (add && !call(1)))co_return finish(e_invalidarg);
+                const auto table=m.load(GuestAddress{context},bits);
+                const auto method=m.load(GuestAddress{table+(add?9:12)*unit},bits);
+                std::vector<std::uint64_t> arguments{context,text(u"_EnumFORMATETC_")};
+                if(add)arguments.push_back(call(1));
+                co_return finish(co_await service_callback::call_value(method,std::move(arguments)));
+            }
             if(service.family=="internal-shell-factory"){
                 constexpr std::uint32_t no_interface=0x80004002U;
                 const auto same=[&](std::uint64_t at,const unsigned char *expected){

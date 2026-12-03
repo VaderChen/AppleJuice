@@ -133,6 +133,8 @@ std::span<const WindowsServiceDescriptor> dinput_service_descriptors(){
         for(const auto& item:std::array<WindowsServiceDescriptor,4>{{{"xinput9_1_0.dll","XInputGetState",2,0,0,1},{"xinput9_1_0.dll","XInputSetState",2,0,0,1},
             {"xinput9_1_0.dll","XInputGetCapabilities",3,0,0,3},{"xinput9_1_0.dll","XInputGetDSoundAudioDeviceGuids",3,0,0,1}}})result.push_back(item);
         result.push_back({"xinput1_4.dll","XInputGetAudioDeviceIds",5,0,0,1});
+        // xinput1_4.dll 也保留舊版的 DirectSound GUID 查詢入口（Detroit: Become Human 直接匯入）。
+        result.push_back({"xinput1_4.dll","XInputGetDSoundAudioDeviceGuids",3,0,0,1});
         result.push_back({"xinput1_4.dll","#108",4,0,0,7}); // XInputGetCapabilitiesEx。
         for(auto family:{"dinput.dll","dinput8.dll"}){result.push_back({family,"DllGetClassObject",3});result.push_back({family,"DllCanUnloadNow",0});result.push_back({family,"DllRegisterServer",0});result.push_back({family,"DllUnregisterServer",0});}
         std::set<std::string_view> names;for(auto methods:{std::span<const Method>(roots),std::span<const Method>(root8),std::span<const Method>(device_methods),std::span<const Method>(effects),std::span<const Method>(factories)})for(const auto& method:methods)if(names.insert(method.name).second)result.push_back({"internal-dinput",method.name,method.args,0,0,method.scalars});return result;

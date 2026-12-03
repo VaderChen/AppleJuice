@@ -28,7 +28,9 @@ constexpr RtlForward rtl_forwards[]{
     {"RtlNewSecurityObjectEx","advapi32.dll","CreatePrivateObjectSecurityEx",0x10},
     {"RtlNewSecurityObjectWithMultipleInheritance","advapi32.dll","CreatePrivateObjectSecurityWithMultipleInheritance",0x20},
     {"RtlConvertToAutoInheritSecurityObject","advapi32.dll","ConvertToAutoInheritPrivateObjectSecurity",0x10},
-    {"RtlDeleteSecurityObject","advapi32.dll","DestroyPrivateObjectSecurity"},
+    {"RtlQuerySecurityObject","advapi32.dll","GetPrivateObjectSecurity"},
+    {"RtlSetSecurityObject","advapi32.dll","SetPrivateObjectSecurity"},
+    {"RtlSetSecurityObjectEx","advapi32.dll","SetPrivateObjectSecurityEx"},
     {"RtlQueryInformationAcl","advapi32.dll","GetAclInformation"},
     {"RtlCreateSecurityDescriptor","advapi32.dll","InitializeSecurityDescriptor"},
     {"RtlSetDaclSecurityDescriptor","advapi32.dll","SetSecurityDescriptorDacl",0xa},
@@ -67,8 +69,9 @@ constexpr std::string_view rtl_custom_symbols[]{
     "RtlQueryTimeZoneInformation","RtlQueryDynamicTimeZoneInformation","RtlGetSystemTimePrecise",
     "RtlGetCurrentDirectory_U","RtlSetCurrentDirectory_U","RtlDoesFileExists_U","RtlDosSearchPath_U",
     "RtlQueryEnvironmentVariable_U","RtlQueryEnvironmentVariable","RtlSetEnvironmentVariable","RtlExpandEnvironmentStrings_U",
-    "RtlExpandEnvironmentStrings","RtlCreateEnvironment","RtlDestroyEnvironment","RtlCopySecurityDescriptor","RtlValidRelativeSecurityDescriptor",
-    "RtlSetCurrentEnvironment","RtlDefaultNpAcl","RtlAddProcessTrustLabelAce"};
+    "RtlExpandEnvironmentStrings","RtlCreateEnvironment","RtlDestroyEnvironment","RtlCopySecurityDescriptor","RtlValidRelativeSecurityDescriptor","RtlSelfRelativeToAbsoluteSD2",
+    "RtlSetCurrentEnvironment","RtlDefaultNpAcl","RtlAddProcessTrustLabelAce",
+    "RtlNewInstanceSecurityObject","RtlDeleteSecurityObject"};
 const RtlForward* rtl_forward(std::string_view symbol){
     const auto found=std::find_if(std::begin(rtl_forwards),std::end(rtl_forwards),[&](const auto& item){return item.symbol==symbol;});
     return found==std::end(rtl_forwards)?nullptr:found;
@@ -412,18 +415,32 @@ std::optional<std::uint32_t> WindowsServices::invoke_rtl_family(GuestState& entr
                 if(name=="RtlDestroyEnvironment"){
                     if(call(0) && !free_heap(memory,call(0),state))co_return finish(invalid_parameter);co_return finish(0);
                 }
-                if(name=="RtlValidRelativeSecurityDescriptor"){
-                    // (Input, Length, RequiredInformation)：整個自我相對描述元須落在 Length 內，且具備要求的擁有者／群組／DACL／SACL；回 BOOLEAN。
-                    const auto length=static_cast<std::uint32_t>(call(1)),required=static_cast<std::uint32_t>(call(2));
-                    if(!call(0) || length<20 || length>262144)co_return finish(0);
-                    std::vector<std::uint8_t> bytes(length);memory.read(GuestAddress{call(0)},bytes);
-                    try{
-                        const auto sd=security::parse_relative_descriptor(bytes);
-                        const bool valid=(!(required&1U) || !sd.data[0].empty()) && (!(required&2U) || !sd.data[1].empty()) &&
-                            (!(required&4U) || (sd.control&4U)) && (!(required&8U) || (sd.control&16U));
-                        co_return finish(valid?1U:0U);
-                    }catch(const SecurityDescriptorError&){co_return finish(0);}
+                if(name=="RtlNewInstanceSecurityObject"){
+                    initialize_tokens();
+                    const auto modified=token_handle_object(call(8),8).modified_id;
+                    memory.store(GuestAddress{call(3)},64,modified);
+                    if(memory.load(GuestAddress{call(2)},64)==modified && !(call(0)&0xffU) && !(call(1)&0xffU)){
+                        memory.store(GuestAddress{call(6)},bits,0);
+                        co_return finish(0);
+                    }
+                    const auto ok=host("advapi32.dll","CreatePrivateObjectSecurity",
+                        {call(4),call(5),call(6),call(7)&0xffU,call(8),call(9)});
+                    co_return finish(status_of(ok));
                 }
+                if(name=="RtlDeleteSecurityObject"){
+                    const auto pointer=memory.load(GuestAddress{call(0)},bits);
+                    if(pointer){
+                        if(!validate_heap(memory,process_heap,pointer) || !free_heap(memory,pointer,state))
+                            co_return finish(invalid_parameter);
+                        runtime_.local_allocations.erase(pointer);
+                    }
+                    // 原生入口只讀取指標槽，釋放後由呼叫端管理該槽。
+                    co_return finish(0);
+                }
+                if(name=="RtlSelfRelativeToAbsoluteSD2")
+                    co_return finish(security::absolute_descriptor_in_place(memory,call(0),call(1),x86_));
+                if(name=="RtlValidRelativeSecurityDescriptor")
+                    co_return finish(security::valid_relative_descriptor(memory,call(0),static_cast<std::uint32_t>(call(1)),static_cast<std::uint32_t>(call(2))));
                 if(name=="RtlCopySecurityDescriptor"){
                     // (Source, PSECURITY_DESCRIPTOR* Destination)：配置同長度的自我相對複本（以程序 heap 配置，由 RtlFreeHeap 釋放）。
                     if(!call(0) || !call(1))co_return finish(access_violation);
@@ -440,6 +457,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_rtl_family(GuestState& entr
                     memory.store(GuestAddress{call(1)},bits,created);co_return finish(0);
                 }
             }catch(const NativeError& error){co_return finish(error.status);}
+            catch(const SecurityDescriptorError& error){co_return finish(nt_status(error.code));}
             catch(const detail::NativeProcessError& error){co_return finish(error.status);}
             catch(const std::bad_alloc&){co_return finish(no_memory);}
             catch(const MemoryFault&){co_return finish(access_violation);}

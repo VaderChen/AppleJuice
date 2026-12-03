@@ -4,6 +4,8 @@
 #include "guest_heap_cache_layout.h"
 
 namespace x64arm::detail::guest_heap_layout {
+inline constexpr std::uint32_t segment_signature=0xffeeffeeU;
+inline constexpr unsigned segment_signature_offset(bool x86){return x86?0x08:0x10;}
 // 與客體配置常式及宿主補充器共用；worker 只消耗已存在的 chunk。
 inline constexpr std::uint64_t guest_heap_chunk=0x40000,guest_heap_header=64,
     guest_heap_magic=0x50414548343658abULL,guest_heap_small_limit=4096,

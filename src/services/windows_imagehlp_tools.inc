@@ -86,45 +86,76 @@ if(name=="TouchFileTimes"){
     if(!(nested_service(state,memory,"kernel32.dll","SystemTimeToFileTime",{when,file_time})&UINT32_MAX)){arg.return_to(state,0);return std::nullopt;}
     arg.return_to(state,nested_service(state,memory,"kernel32.dll","SetFileTime",{arg(0),0,0,file_time})&UINT32_MAX);return std::nullopt;
 }
-if(name.starts_with("FindExecutableImage") || name.starts_with("FindDebugInfoFile")){
-    // (FileName, SymbolPath, FoundPath[MAX_PATH], [Callback(Handle, FoundPath, CallerData), CallerData])：先試 FileName 本身（相對目前目錄），
-    // 再依 SymbolPath 各目錄以 SearchTreeForFile 的走訪尋找；找到即以唯讀共用開啟並寫入完整路徑。回呼回 FALSE 時關閉後繼續找下一個候選。
-    if(!arg(0) || !arg(2)){fail(87);arg.return_to(state,0);return std::nullopt;}
-    const auto file=text(arg(0));const auto search=arg(1)?text(arg(1)):std::u16string{};
-    std::vector<std::u16string> candidates;
-    if(!file.empty()){
-        const auto direct=normalized_windows_path(file,runtime_.current_directory);const auto info=filesystem_.information(utf16_to_utf8(direct));
-        if(!info.error && !(info.metadata.attributes&0x10))candidates.push_back(direct);
-        for(std::size_t at=0;at<=search.size();){
-            const auto end=search.find(u';',at);auto entry=search.substr(at,end==search.npos?search.npos:end-at);
-            while(!entry.empty() && entry.front()==u' ')entry.erase(entry.begin());while(!entry.empty() && entry.back()==u' ')entry.pop_back();
-            if(!entry.empty())if(auto found=search_tree_for_file(normalized_windows_path(entry,runtime_.current_directory),file);found && std::find(candidates.begin(),candidates.end(),*found)==candidates.end())candidates.push_back(std::move(*found));
-            if(end==search.npos)break;at=end+1;
-        }
-    }
-    // 「Executable」本身含 Ex，Ex 版只看名稱結尾。
-    const bool extended=name.ends_with("Ex") || name.ends_with("ExW");const auto output=arg(2),callback=extended?arg(3):0,context=extended?arg(4):0;
-    const auto invalid_handle=x86_?UINT64_C(0xffffffff):UINT64_MAX;
-    // 寫入找到的路徑後以同一個緩衝開啟（A 版用 CreateFileA，W 版用 CreateFileW）；路徑超過 MAX_PATH 的候選略過。
-    const auto open=[this,wide,output,invalid_handle](GuestState& s,GuestMemory& m,const std::u16string& path)->std::uint64_t{
-        auto bytes=wide?utf16_bytes(path):[&]{auto narrow=utf16_to_ansi(path);std::vector<std::uint8_t> value(narrow.begin(),narrow.end());value.push_back(0);return value;}();
-        if(bytes.size()>(wide?520U:260U))return 0;
-        m.write(GuestAddress{output},bytes);
-        const auto handle=nested_service(s,m,"kernel32.dll",wide?"CreateFileW":"CreateFileA",{output,0x80000000U,3,0,3,0x80,0});
-        return handle==invalid_handle?0:handle;
-    };
-    if(!callback){
-        for(const auto& path:candidates)if(const auto handle=open(state,memory,path)){arg.return_to(state,handle);return std::nullopt;}
-        fail(2);arg.return_to(state,0);return std::nullopt;
-    }
-    return nested_continuation(state,memory,"FindImageFile",
-        [this,service,candidates,open,callback,context,output](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
-            const WindowsCall inner(s,m,service);
-            for(const auto& path:candidates){
-                const auto handle=open(s,m,path);if(!handle)continue;
-                if(co_await service_callback::call(callback,{handle,output,context})){inner.return_to(s,handle);co_return std::optional<std::uint32_t>{};}
-                const auto error=last_error_;(void)nested_service(s,m,"kernel32.dll","CloseHandle",{handle});last_error_=error;
+if(name.starts_with("FindExecutableImage") || name.starts_with("FindDebugInfoFile") ||
+   name.starts_with("SymFindExecutableImage") || name.starts_with("SymFindDebugInfoFile")){
+    // 回呼可在搜尋期間切換或清除符號工作階段；每次搜尋只擷取一次路徑與候選名單。
+    return nested_continuation(state,memory,service.symbol,
+        [this,service,wide](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+            const WindowsCall call(s,m,service);
+            const auto finish=[&](std::uint64_t handle,std::uint32_t error=0){
+                if(error)last_error_=error;
+                call.return_to(s,handle);
+                return std::optional<std::uint32_t>{};
+            };
+            const auto read_text=[&](std::uint64_t p){
+                return wide?read_utf16(m,GuestAddress{p},32768):ansi_to_utf16(read_ansi(m,p,32768));
+            };
+            const auto symbol=service.symbol;
+            const bool session_path=symbol.starts_with("SymFind");
+            const auto filename=call(session_path?1:0),output=call(2);
+            if(!filename || !output)co_return finish(0,87);
+            const bool extended=session_path || symbol.ends_with("Ex") || symbol.ends_with("ExW");
+            const auto callback=extended?call(3):0,context=extended?call(4):0;
+            std::u16string search;
+            if(session_path){
+                const auto session=runtime_.symbol_sessions.find(call(0));
+                if(session==runtime_.symbol_sessions.end())co_return finish(0,6);
+                search=session->second.search_path;
+            }else if(call(1))search=read_text(call(1));
+            const auto file=read_text(filename);
+            if(file.empty())co_return finish(0,2);
+            std::vector<std::u16string> candidates;
+            const auto remember=[&](std::u16string path){
+                if(std::find(candidates.begin(),candidates.end(),path)==candidates.end())candidates.push_back(std::move(path));
+            };
+            const auto remember_file=[&](std::u16string path){
+                const auto info=filesystem_.information(utf16_to_utf8(path));
+                if(!info.error && !(info.metadata.attributes&0x10))remember(std::move(path));
+            };
+            const bool relative=windows_dos_path_type(file)==WindowsDosPathType::Relative;
+            const bool partial=relative && file.find_first_of(u"\\/")!=file.npos;
+            // 完整路徑可直接開啟；指定工作階段搜尋路徑時，純檔名由各搜尋目錄依序解析。
+            if(!session_path || !relative)remember_file(normalized_windows_path(file,runtime_.current_directory));
+            for(std::size_t at=0;at<search.size();){
+                const auto end=search.find(u';',at);
+                const auto element=std::u16string_view(search).substr(at,end==search.npos?search.npos:end-at);
+                const auto first=element.find_first_not_of(u' ');
+                if(first!=element.npos){
+                    const auto dir=element.substr(first,element.find_last_not_of(u' ')-first+1);
+                    const auto root=normalized_windows_path(std::u16string(dir),runtime_.current_directory);
+                    if(partial)remember_file(normalized_windows_path(file,root));
+                    else for(auto& path:find_tree_files(root,file,callback?SIZE_MAX:1U))remember(std::move(path));
+                }
+                if(end==search.npos)break;
+                at=end+1;
             }
-            last_error_=2;inner.return_to(s,0);co_return std::optional<std::uint32_t>{};
+            const auto invalid=x86_?UINT64_C(0xffffffff):UINT64_MAX;
+            for(const auto& path:candidates){
+                if(wide){
+                    if(path.size()>260)continue;
+                    m.write(GuestAddress{output},utf16_bytes(path));
+                }else{
+                    const auto ansi=utf16_to_ansi(path);
+                    if(ansi.size()>260)continue;
+                    m.write(GuestAddress{output},std::span(reinterpret_cast<const std::uint8_t*>(ansi.c_str()),ansi.size()+1));
+                }
+                const auto handle=nested_service(s,m,"kernel32.dll",wide?"CreateFileW":"CreateFileA",
+                                                 {output,0x80000000U,3,0,3,0x80,0});
+                if(handle==invalid)continue;
+                if(!callback || (co_await service_callback::call(callback,{handle,output,context})))
+                    co_return finish(handle);
+                (void)nested_service(s,m,"kernel32.dll","CloseHandle",{handle});
+            }
+            co_return finish(0,2);
         });
 }

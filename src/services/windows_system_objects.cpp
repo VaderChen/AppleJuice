@@ -1,4 +1,5 @@
 #include "named_object_file_name.hpp"
+#include "ansi_codepage.hpp"
 #include "x64arm/windows_services.hpp"
 #include "windows_object_identity.hpp"
 #include "x64arm/security_descriptor.hpp"
@@ -40,6 +41,7 @@ std::span<const WindowsServiceDescriptor> system_object_service_descriptors(){
         {"kernel32.dll","WerRegisterExcludedMemoryBlock",2},{"kernel32.dll","WerUnregisterExcludedMemoryBlock",1},
         {"wer.dll","WerReportCreate",4},{"wer.dll","WerReportSetParameter",4},{"wer.dll","WerReportAddFile",4},{"wer.dll","WerReportAddDump",7},
         {"wer.dll","WerReportSetUIOption",3},{"wer.dll","WerReportSubmit",4},{"wer.dll","WerReportCloseHandle",1},{"wer.dll","WerAddExcludedApplication",2},{"wer.dll","WerRemoveExcludedApplication",2},{"kernel32.dll","QuirkIsEnabled",1},
+        {"faultrep.dll","AddERExcludedApplicationA",1},{"faultrep.dll","AddERExcludedApplicationW",1},
         {"user32.dll","SetLastErrorEx",2},
         {"gdi32.dll","D3DKMTSetProcessSchedulingPriorityClass",2},{"gdi32.dll","D3DKMTGetProcessSchedulingPriorityClass",2},
         {"msdmo.dll","MoInitMediaType",2},{"msdmo.dll","MoFreeMediaType",1},{"msdmo.dll","MoCopyMediaType",2},

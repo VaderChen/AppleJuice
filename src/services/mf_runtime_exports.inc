@@ -1,5 +1,5 @@
 // mfplat 的雜項執行階段物件（由 windows_media_foundation.cpp 的匯出鏈引入）：
-// - CreatePropertyStore：沿用 propsys 的 PSCreateMemoryPropertyStore（IPropertyStore）。
+// - CreatePropertyStore 與 CreateNamedPropertyStore 共用 propsys 的儲存區與客體 COM 方法。
 // - MFCreateTransformActivate：空的 MFT 啟用物件；呼叫端設定 MFT_TRANSFORM_CLSID_Attribute 後，ActivateObject 以 CoCreateInstance 建立（與登錄 MFT 同一路徑）。
 // - MFCreateMFByteStreamWrapper：本引擎的位元組串流產生共用同一狀態（位置、能力、關閉）的新物件並持有原串流；客體實作的串流以原物件回傳（呼叫全部轉給它）。
 // - MFGetPluginControl：程序內唯一的 IMFPluginControl／IMFPluginControl2，偏好 CLSID（依類型與選擇字串，不分大小寫）與停用清單只在本程序有效；
@@ -8,10 +8,11 @@
 //   OnClockStart 帶 PRESENTATION_CURRENT_POSITION 時由目前時間續行，暫停時凍結，停止歸零，速率改變時重設基準。
 // - MFCreateTrackedSample：可查出 IMFTrackedSample 的樣本；SetAllocator 後參照歸零時改經工作佇列呼叫回呼（非同步結果的物件即該樣本）。
 // - MFCreateVideoSampleAllocatorEx：IMFVideoSampleAllocatorEx／IMFVideoSampleAllocatorCallback，樣本參照歸零時回到閒置清單。
-if(name=="CreatePropertyStore" || name=="MFCreateTransformActivate" || name=="MFCreateMFByteStreamWrapper" || name=="MFGetPluginControl" || name=="MFCreateSystemTimeSource" ||
+if(name=="CreatePropertyStore" || name=="CreateNamedPropertyStore" || name=="MFCreateTransformActivate" || name=="MFCreateMFByteStreamWrapper" || name=="MFGetPluginControl" || name=="MFCreateSystemTimeSource" ||
    name=="MFCreateTrackedSample" || name=="MFCreateVideoSampleAllocator" || name=="MFCreateVideoSampleAllocatorEx" || name=="MFCreateD3D12SynchronizationObject"){
-    if(name=="CreatePropertyStore"){
-        const auto target=resolve("internal-propsys-memstore","GuestMFCreatePropertyStore");
+    if(name=="CreatePropertyStore" || name=="CreateNamedPropertyStore"){
+        const auto target=resolve("internal-propsys-memstore",name=="CreateNamedPropertyStore" ?
+            "GuestMFCreateNamedPropertyStore" : "GuestMFCreatePropertyStore");
         start_callbacks(state,memory,{{target.value,{arg(0)}}},Continuation::ReturnCallback);
         return std::nullopt;
     }else if(name=="MFCreateTransformActivate"){

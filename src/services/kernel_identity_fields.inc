@@ -1,0 +1,13 @@
+// 以相同欄位描述產生雙架構常駐入口與宿主後備。
+KI_FIELD(PsGetProcessId, Word, KI_ID)
+KI_FIELD(PsGetProcessSessionId, Word, KI_SESSION)
+KI_FIELD(PsGetProcessInheritedFromUniqueProcessId, Word, KI_PARENT)
+KI_FIELD(PsGetProcessPeb, Pointer, KI_PEB)
+KI_FIELD(PsGetProcessSectionBaseAddress, Pointer, KI_IMAGE_BASE)
+KI_FIELD(PsGetProcessCreateTimeQuadPart, Quad, KI_CREATE_TIME)
+KI_FIELD(PsGetProcessImageFileName, Address, KI_IMAGE_NAME)
+KI_FIELD(PsGetThreadId, Word, KI_ID)
+KI_FIELD(PsGetThreadTeb, Pointer, KI_TEB)
+KI_FIELD(IoThreadToProcess, Pointer, KI_OWNER)
+KI_FIELD(PsGetThreadProcessId, OwnerWord, KI_ID)
+KI_FIELD(PsGetThreadSessionId, OwnerWord, KI_SESSION)

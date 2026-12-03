@@ -44,12 +44,30 @@ inline void emf_finish(GuiMetafile& meta){
     for(unsigned i=0;i<4;++i){emf_put(meta.bytes,8+i*4,static_cast<std::uint32_t>(bounds[i]));emf_put(meta.bytes,24+i*4,static_cast<std::uint32_t>(frame[i]));}
     emf_put(meta.bytes,40,0x464d4520);emf_put(meta.bytes,44,0x10000);emf_put(meta.bytes,48,meta.bytes.size());emf_put(meta.bytes,52,meta.records);emf_put(meta.bytes,56,4,2);
 }
+template<class Visit>
+inline void emf_walk_records(std::span<const std::uint8_t> bytes,std::size_t max_bytes,std::size_t max_records,Visit visit){
+    if(bytes.size()<88 || bytes.size()>max_bytes || emf_get(bytes,0)!=1 || emf_get(bytes,4)<88 ||
+       emf_get(bytes,40)!=0x464d4520 || emf_get(bytes,48)!=bytes.size())throw std::invalid_argument("EMF 標頭不合法");
+    const auto header=emf_get(bytes,4),description=emf_get(bytes,60),offset=emf_get(bytes,64);
+    if(description && (offset<88 || offset>header || description>(header-offset)/2))throw std::invalid_argument("EMF 描述越界");
+    std::size_t count=0;
+    bool eof=false;
+    for(std::size_t at=0;at<bytes.size();){
+        const auto type=emf_get(bytes,at),size=emf_get(bytes,at+4);
+        if(eof || size<8 || size%4 || size>bytes.size()-at || !type || count>=max_records)
+            throw std::invalid_argument("EMF 記錄越界");
+        eof=type==14;
+        if(eof && size<20)throw std::invalid_argument("EMF EOF 不完整");
+        visit(at,size,type);
+        ++count;
+        at+=size;
+    }
+    if(!eof || count!=emf_get(bytes,52))throw std::invalid_argument("EMF 記錄數不符");
+}
 inline std::vector<std::pair<std::size_t,std::size_t>> emf_validate(const std::vector<std::uint8_t>& bytes){
-    if(bytes.size()<88 || bytes.size()>16*1024*1024 || emf_get(bytes,0)!=1 || emf_get(bytes,4)<88 || emf_get(bytes,40)!=0x464d4520 || emf_get(bytes,48)!=bytes.size())throw std::invalid_argument("EMF 標頭不合法");
-    const auto header=emf_get(bytes,4),description=emf_get(bytes,60),offset=emf_get(bytes,64);if(description && (offset<88 || offset>header || description>(header-offset)/2))throw std::invalid_argument("EMF 描述越界");
-    std::vector<std::pair<std::size_t,std::size_t>> records;bool eof=false;
-    for(std::size_t at=0;at<bytes.size();){const auto type=emf_get(bytes,at),size=emf_get(bytes,at+4);if(eof || size<8 || size%4 || size>bytes.size()-at || !type || records.size()>=65536)throw std::invalid_argument("EMF 記錄越界");records.emplace_back(at,size);eof=type==14;if(eof && size<20)throw std::invalid_argument("EMF EOF 不完整");at+=size;}
-    if(!eof || records.size()!=emf_get(bytes,52))throw std::invalid_argument("EMF 記錄數不符");return records;
+    std::vector<std::pair<std::size_t,std::size_t>> records;
+    emf_walk_records(bytes,16*1024*1024,65536,[&](std::size_t at,unsigned size,unsigned){records.emplace_back(at,size);});
+    return records;
 }
 // EMR_ALPHABLEND 的 32bpp BI_RGB 是預乘 BGRA，來源 DIB 使用由上往下的列順序。
 inline std::vector<std::uint8_t> emf_alpha_bitmap(const GuiRect& dest,unsigned width,unsigned height,std::span<const std::uint32_t> premultiplied){

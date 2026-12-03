@@ -13,8 +13,19 @@ constexpr std::uint32_t rpc_unknown_authn_service=1747,rpc_unknown_authn_level=1
 // winerror 的 RPC_S_WRONG_KIND_OF_BINDING（1701）、RPC_S_INVALID_RPC_PROTSEQ（1704）、RPC_S_INVALID_TIMEOUT（1709）、
 // RPC_S_NOT_LISTENING（1715）、RPC_S_BINDING_HAS_NO_AUTH（1746）。
 constexpr std::uint32_t rpc_wrong_kind_of_binding=1701,rpc_invalid_protseq=1704,rpc_invalid_timeout=1709,rpc_not_listening=1715,rpc_no_auth=1746;
-constexpr std::u16string_view rpc_protocols[]{u"ncalrpc",u"ncacn_np",u"ncacn_ip_tcp",u"ncacn_http",u"ncadg_ip_udp",u"ncacn_hvsocket"};
+enum class RpcTransport : std::uint32_t {connection=1,datagram=2,local=4};
+struct RpcProtocol {std::u16string_view name; RpcTransport transport;};
+constexpr RpcProtocol rpc_protocols[]{
+    {u"ncalrpc",RpcTransport::local}, {u"ncacn_np",RpcTransport::connection},
+    {u"ncacn_ip_tcp",RpcTransport::connection}, {u"ncacn_http",RpcTransport::connection},
+    {u"ncadg_ip_udp",RpcTransport::datagram}, {u"ncacn_hvsocket",RpcTransport::connection}
+};
 std::u16string fold(std::u16string_view text){std::u16string lower(text);for(auto& c:lower)if(c>=u'A' && c<=u'Z')c=static_cast<char16_t>(c+32);return lower;}
+const RpcProtocol* find_protocol(std::u16string_view name){
+    const auto lower=fold(name);
+    for(const auto& protocol:rpc_protocols)if(protocol.name==lower)return &protocol;
+    return nullptr;
+}
 bool uuid_text(std::u16string_view text){
     if(text.size()!=36)return false;
     for(std::size_t i=0;i<36;++i){const auto c=text[i];if(i==8 || i==13 || i==18 || i==23){if(c!=u'-')return false;continue;}
@@ -36,8 +47,7 @@ bool parse_binding(std::u16string_view text,RpcBinding& out,std::uint32_t& error
         const auto inside=text.substr(open+1,close-open-1);const auto comma=inside.find(u',');
         out.endpoint=std::u16string(inside.substr(0,comma));if(comma!=inside.npos)out.options=std::u16string(inside.substr(comma+1));
     }
-    const auto protocol=fold(out.protocol);
-    if(std::find(std::begin(rpc_protocols),std::end(rpc_protocols),protocol)==std::end(rpc_protocols)){error=rpc_protseq_not_supported;return false;}
+    if(!find_protocol(out.protocol)){error=rpc_protseq_not_supported;return false;}
     error=rpc_ok;return true;
 }
 }
@@ -57,7 +67,9 @@ std::span<const WindowsServiceDescriptor> rpc_client_service_descriptors(){
         {"rpcrt4.dll","RpcBindingInqObject",2},{"rpcrt4.dll","RpcBindingSetObject",2},{"rpcrt4.dll","RpcBindingReset",1},{"rpcrt4.dll","RpcBindingVectorFree",1},
         {"rpcrt4.dll","RpcNetworkIsProtseqValidA",1},{"rpcrt4.dll","RpcNetworkIsProtseqValidW",1},{"rpcrt4.dll","RpcNetworkInqProtseqsA",1},{"rpcrt4.dll","RpcNetworkInqProtseqsW",1},
         {"rpcrt4.dll","RpcProtseqVectorFreeA",1},{"rpcrt4.dll","RpcProtseqVectorFreeW",1},{"rpcrt4.dll","RpcIfInqId",2},{"rpcrt4.dll","RpcRaiseException",1},
-        {"rpcrt4.dll","RpcMgmtSetComTimeout",2},{"rpcrt4.dll","RpcBindingSetOption",3},
+        {"rpcrt4.dll","RpcMgmtSetComTimeout",2},{"rpcrt4.dll","RpcMgmtInqComTimeout",2},{"rpcrt4.dll","I_RpcBindingInqTransportType",2},
+        {"rpcrt4.dll","RpcBindingSetOption",3},{"rpcrt4.dll","RpcBindingInqOption",3},
+        {"rpcrt4.dll","RpcIfIdVectorFree",1},{"rpcrt4.dll","RpcMgmtStatsVectorFree",1},
         {"rpcrt4.dll","RpcBindingInqAuthInfoA",6},{"rpcrt4.dll","RpcBindingInqAuthInfoW",6},{"rpcrt4.dll","RpcBindingInqAuthInfoExA",8},{"rpcrt4.dll","RpcBindingInqAuthInfoExW",8},
         {"rpcrt4.dll","RpcImpersonateClient",1},{"rpcrt4.dll","RpcRevertToSelf",0},{"rpcrt4.dll","RpcRevertToSelfEx",1},
         {"rpcrt4.dll","RpcBindingInqAuthClientA",6},{"rpcrt4.dll","RpcBindingInqAuthClientW",6},{"rpcrt4.dll","RpcBindingInqAuthClientExA",7},{"rpcrt4.dll","RpcBindingInqAuthClientExW",7},
@@ -159,24 +171,41 @@ std::optional<std::uint32_t> WindowsServices::invoke_rpc_client(GuestState& stat
         if(name=="I_RpcFree"){if(arg(0))(void)free_heap(memory,arg(0),state);return done(0);}
         if(name=="I_RpcMapWin32Status")return done(static_cast<std::uint32_t>(arg(0))); // RPC_STATUS 即 Win32 錯誤碼。
         if(name.starts_with("RpcNetworkIsProtseqValid")){
-            const auto text=fold(read(arg(0)));if(text.empty() || text.find_first_of(u":[]@")!=text.npos)return done(rpc_invalid_protseq);
-            return done(std::find(std::begin(rpc_protocols),std::end(rpc_protocols),text)!=std::end(rpc_protocols)?rpc_ok:rpc_protseq_not_supported);
+            const auto text=read(arg(0));if(text.empty() || text.find_first_of(u":[]@")!=text.npos)return done(rpc_invalid_protseq);
+            return done(find_protocol(text)?rpc_ok:rpc_protseq_not_supported);
         }
         if(name.starts_with("RpcNetworkInqProtseqs")){
             // RPC_PROTSEQ_VECTOR｛unsigned Count; 字串指標[Count]｝：向量與各字串都由 RpcProtseqVectorFree 釋放。
             if(!arg(0))return done(rpc_invalid_parameter);const auto count=std::size(rpc_protocols);
             const auto vector=allocate_heap(memory,unit+count*unit);if(!vector)return done(rpc_no_memory);memory.store(GuestAddress{vector},32,count);
-            for(std::size_t i=0;i<count;++i){const auto text=allocate_text(rpc_protocols[i]);if(!text){for(std::size_t j=0;j<i;++j)(void)free_heap(memory,memory.load(GuestAddress{vector+unit+j*unit},bits),state);(void)free_heap(memory,vector,state);return done(rpc_no_memory);}
+            for(std::size_t i=0;i<count;++i){const auto text=allocate_text(rpc_protocols[i].name);if(!text){for(std::size_t j=0;j<i;++j)(void)free_heap(memory,memory.load(GuestAddress{vector+unit+j*unit},bits),state);(void)free_heap(memory,vector,state);return done(rpc_no_memory);}
                 memory.store(GuestAddress{vector+unit+i*unit},bits,text);}
             memory.store(GuestAddress{arg(0)},bits,vector);return done(rpc_ok);
         }
-        if(name.starts_with("RpcProtseqVectorFree") || name=="RpcBindingVectorFree"){
-            // RPC_PROTSEQ_VECTOR 與 RPC_BINDING_VECTOR 版面相同（計數後接指標陣列）；binding 向量另釋放每個 binding。
-            if(!arg(0))return done(rpc_invalid_parameter);const auto vector=memory.load(GuestAddress{arg(0)},bits);if(!vector)return done(rpc_ok);
-            const auto count=static_cast<std::uint32_t>(memory.load(GuestAddress{vector},32));if(count>65536)return done(rpc_invalid_parameter);
-            for(std::uint32_t i=0;i<count;++i){const auto item=memory.load(GuestAddress{vector+unit+i*unit},bits);if(!item)continue;
-                if(name=="RpcBindingVectorFree")runtime_.rpc_bindings.erase(item);(void)free_heap(memory,item,state);}
-            (void)free_heap(memory,vector,state);memory.store(GuestAddress{arg(0)},bits,0);return done(rpc_ok);
+        if(name.starts_with("RpcProtseqVectorFree") || name=="RpcBindingVectorFree" ||
+           name=="RpcIfIdVectorFree" || name=="RpcMgmtStatsVectorFree"){
+            const auto output=arg(0);
+            if(!output)return done(rpc_invalid_parameter);
+            const auto vector=memory.load(GuestAddress{output},bits);
+            if(!vector)return done(rpc_ok);
+            memory.check(GuestAddress{output},unit,Access::Write);
+            // 統計值直接存於向量內。其他向量在 Count 後依客體指標寬度對齊，每個元素獨立配置。
+            if(name!="RpcMgmtStatsVectorFree"){
+                const auto count=static_cast<std::uint32_t>(memory.load(GuestAddress{vector},32));
+                const auto bytes=(std::uint64_t{count}+1)*unit;
+                const auto address_limit=x86_?std::uint64_t{UINT32_MAX}:UINT64_MAX;
+                if(bytes-1>address_limit-vector)return done(rpc_invalid_parameter);
+                memory.check(GuestAddress{vector},bytes,Access::Read);
+                for(std::uint64_t i=0;i<count;++i){
+                    const auto item=memory.load(GuestAddress{vector+(i+1)*unit},bits);
+                    if(!item)continue;
+                    if(name=="RpcBindingVectorFree")runtime_.rpc_bindings.erase(item);
+                    (void)free_heap(memory,item,state);
+                }
+            }
+            (void)free_heap(memory,vector,state);
+            memory.store(GuestAddress{output},bits,0);
+            return done(rpc_ok);
         }
         if(name=="RpcIfInqId"){
             // RPC_SERVER_INTERFACE／RPC_CLIENT_INTERFACE 的 InterfaceId（GUID 與主／次版本）緊接在 Length 之後，即 RPC_IF_ID。
@@ -198,7 +227,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_rpc_client(GuestState& stat
             if(arg(0) && !runtime_.rpc_bindings.contains(arg(0)))return done(rpc_invalid_binding);return done(rpc_not_listening);
         }
         if(name=="RpcBindingCopy" || name.starts_with("RpcBindingToStringBinding") || name=="RpcBindingInqObject" || name=="RpcBindingSetObject" ||
-           name=="RpcBindingReset" || name=="RpcMgmtSetComTimeout" || name=="RpcBindingSetOption" || name.starts_with("RpcBindingInqAuthInfo")){
+           name=="RpcBindingReset" || name=="RpcMgmtSetComTimeout" || name=="RpcMgmtInqComTimeout" ||
+           name=="I_RpcBindingInqTransportType" || name=="RpcBindingSetOption" ||
+           name=="RpcBindingInqOption" || name.starts_with("RpcBindingInqAuthInfo")){
             const auto found=runtime_.rpc_bindings.find(arg(0));if(found==runtime_.rpc_bindings.end())return done(rpc_invalid_binding);auto& binding=found->second;
             if(name=="RpcBindingCopy"){
                 if(!arg(1))return done(rpc_invalid_parameter);const auto handle=allocate_heap(memory,16);if(!handle)return done(rpc_no_memory);
@@ -218,7 +249,39 @@ std::optional<std::uint32_t> WindowsServices::invoke_rpc_client(GuestState& stat
             }
             if(name=="RpcBindingReset"){binding.endpoint.clear();return done(rpc_ok);} // 動態端點於下次呼叫重新解析。
             if(name=="RpcMgmtSetComTimeout"){const auto timeout=static_cast<std::uint32_t>(arg(1));if(timeout>10)return done(rpc_invalid_timeout);binding.com_timeout=timeout;return done(rpc_ok);}
-            if(name=="RpcBindingSetOption"){const auto option=static_cast<std::uint32_t>(arg(1));if(!option || option>=17)return done(rpc_invalid_parameter);binding.settings[option]=arg(2);return done(rpc_ok);}
+            if(name=="RpcMgmtInqComTimeout"){
+                if(!arg(1))return done(rpc_invalid_parameter);
+                memory.store(GuestAddress{arg(1)},32,binding.com_timeout);
+                return done(rpc_ok);
+            }
+            if(name=="I_RpcBindingInqTransportType"){
+                if(!arg(1))return done(rpc_invalid_parameter);
+                const auto* protocol=find_protocol(binding.protocol);
+                if(!protocol)return done(rpc_protseq_not_supported);
+                memory.store(GuestAddress{arg(1)},32,static_cast<std::uint32_t>(protocol->transport));
+                return done(rpc_ok);
+            }
+            if(name=="RpcBindingSetOption" || name=="RpcBindingInqOption"){
+                constexpr std::uint32_t dont_linger=13, max_options=17, cannot_support=1764;
+                const auto option=static_cast<std::uint32_t>(arg(1));
+                if(!option || option>=max_options)return done(rpc_invalid_parameter);
+                const auto* protocol=find_protocol(binding.protocol);
+                if(!protocol)return done(rpc_protseq_not_supported);
+                if(option==dont_linger && protocol->transport==RpcTransport::datagram)return done(cannot_support);
+                if(name=="RpcBindingSetOption"){
+                    binding.settings[option]=arg(2);
+                    return done(rpc_ok);
+                }
+                const auto output=arg(2);
+                if(!output)return done(rpc_invalid_parameter);
+                const auto setting=binding.settings.find(option);
+                // 未指定呼叫逾時、回呼、旗標或傳送緩衝區覆寫時為零。
+                // 舊的訊息佇列／HTTP 選項若未設定，依該 binding 的傳輸能力回報。
+                if(setting==binding.settings.end() && option<9 && option!=5 && protocol->name!=u"ncacn_http")
+                    return done(cannot_support);
+                memory.store(GuestAddress{output},bits,setting==binding.settings.end()?0:setting->second);
+                return done(rpc_ok);
+            }
             // RpcBindingInqAuthInfo(Ex)：回報 SetAuthInfo(Ex) 保存的認證資訊；未設定認證時回 RPC_S_BINDING_HAS_NO_AUTH。
             if(!binding.authenticated)return done(rpc_no_auth);
             if(arg(1)){const auto text=allocate_text(binding.principal);if(!text)return done(rpc_no_memory);memory.store(GuestAddress{arg(1)},bits,text);}

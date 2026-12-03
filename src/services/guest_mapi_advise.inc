@@ -25,6 +25,8 @@ static MapiPort *mapi_ports;
 static UINT mapi_message;
 static const WCHAR mapi_window_class[]=L"AppleJuice.MAPI.Notification";
 static LRESULT CALLBACK mapi_window_proc(HWND,UINT,WPARAM,LPARAM);
+enum { mapi_idle_message=WM_APP+1 };
+static void dispatch_mapi_idle(MapiPort *,UINT_PTR);
 
 static BOOL CALLBACK register_mapi_window(INIT_ONCE *once,void *parameter,void **context){
     (void)once;(void)parameter;(void)context;
@@ -104,6 +106,10 @@ static LRESULT CALLBACK mapi_window_proc(HWND window,UINT message,WPARAM word,LP
         return TRUE;
     }
     MapiPort *port=(MapiPort *)GetWindowLongPtrW(window,GWLP_USERDATA);
+    if(port && message==mapi_idle_message){
+        dispatch_mapi_idle(port,word);
+        return 0;
+    }
     if(port && message==mapi_message){
         InterlockedIncrement(&port->references);
         deliver_notices(port);
@@ -259,6 +265,7 @@ static MapiWorker *start_worker(void){
 /* MAPIInitialize 的通知執行緒由程序共用，COM 進入與離開仍須在原呼叫執行緒成對。 */
 typedef struct MapiInitCall {
     struct MapiInitCall *next;
+    IMalloc *allocator;
     DWORD thread;
     BOOL com;
 } MapiInitCall;
@@ -269,7 +276,46 @@ typedef struct {
 } MapiRuntime;
 static SRWLOCK mapi_init_lock=SRWLOCK_INIT;
 static MapiInitCall *mapi_calls;
+static MapiInitCall *mapi_utility_calls;
 static MapiRuntime mapi_runtime;
+
+/* 核心、工具與閒時排程器共用公開配置器，存活期間一併保有模組引用。 */
+static IMalloc *acquire_mapi_allocator(void){
+    typedef IMalloc *(WINAPI *GetMapiMalloc)(void);
+    HMODULE module=GetModuleHandleW(L"mapi32.dll");
+    if(!module)module=GetModuleHandleW(L"mapistub.dll");
+    GetMapiMalloc get=module?(GetMapiMalloc)(void *)GetProcAddress(module,MAKEINTRESOURCEA(59)):NULL;
+    return get?get():NULL;
+}
+static MapiInitCall *new_mapi_init_call(void){
+    IMalloc *allocator=acquire_mapi_allocator();
+    if(!allocator)return NULL;
+    MapiInitCall *call=allocator->lpVtbl->Alloc(allocator,sizeof(*call));
+    if(!call){allocator->lpVtbl->Release(allocator);return NULL;}
+    *call=(MapiInitCall){.allocator=allocator,.thread=GetCurrentThreadId()};
+    return call;
+}
+static void release_mapi_init_call(MapiInitCall *call){
+    IMalloc *allocator=call->allocator;
+    allocator->lpVtbl->Free(allocator,call);
+    allocator->lpVtbl->Release(allocator);
+}
+SCODE WINAPI ScInitMapiUtil(ULONG flags){
+    if(flags)return MAPI_E_UNKNOWN_FLAGS;
+    MapiInitCall *call=new_mapi_init_call();
+    if(!call)return E_OUTOFMEMORY;
+    AcquireSRWLockExclusive(&mapi_init_lock);
+    call->next=mapi_utility_calls;mapi_utility_calls=call;
+    ReleaseSRWLockExclusive(&mapi_init_lock);
+    return S_OK;
+}
+void WINAPI DeinitMapiUtil(void){
+    AcquireSRWLockExclusive(&mapi_init_lock);
+    MapiInitCall *call=mapi_utility_calls;
+    if(call)mapi_utility_calls=call->next;
+    ReleaseSRWLockExclusive(&mapi_init_lock);
+    if(call)release_mapi_init_call(call);
+}
 
 static void release_runtime(MapiRuntime *r){
     if(r->worker)stop_worker(r->worker);
@@ -289,12 +335,11 @@ HRESULT WINAPI MAPIInitialize(void *params){
     if(options && (IsBadReadPtr(options,sizeof(*options)) || options->ulVersion!=MAPI_INIT_VERSION))return E_INVALIDARG;
     const ULONG flags=options?options->ulFlags:0;
     if(flags&~(MAPI_MULTITHREAD_NOTIFICATIONS|MAPI_NT_SERVICE|MAPI_NO_COINIT))return MAPI_E_UNKNOWN_FLAGS;
-    MapiInitCall *call=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(*call));
+    MapiInitCall *call=new_mapi_init_call();
     if(!call)return E_OUTOFMEMORY;
-    call->thread=GetCurrentThreadId();
     if(!(flags&MAPI_NO_COINIT)){
         HRESULT hr=CoInitialize(NULL);
-        if(FAILED(hr) && hr!=RPC_E_CHANGED_MODE){HeapFree(GetProcessHeap(),0,call);return hr;}
+        if(FAILED(hr) && hr!=RPC_E_CHANGED_MODE){release_mapi_init_call(call);return hr;}
         call->com=SUCCEEDED(hr);
     }
     MapiRuntime candidate={0};
@@ -310,7 +355,7 @@ HRESULT WINAPI MAPIInitialize(void *params){
     if(SUCCEEDED(hr)){call->next=mapi_calls;mapi_calls=call;}
     ReleaseSRWLockExclusive(&mapi_init_lock);
     release_runtime(&candidate);
-    if(FAILED(hr)){if(call->com)CoUninitialize();HeapFree(GetProcessHeap(),0,call);}
+    if(FAILED(hr)){if(call->com)CoUninitialize();release_mapi_init_call(call);}
     return hr;
 }
 void WINAPI MAPIUninitialize(void){
@@ -326,7 +371,7 @@ void WINAPI MAPIUninitialize(void){
     }
     ReleaseSRWLockExclusive(&mapi_init_lock);
     release_runtime(&retired);
-    if(call){if(call->com)CoUninitialize();HeapFree(GetProcessHeap(),0,call);}
+    if(call){if(call->com)CoUninitialize();release_mapi_init_call(call);}
 }
 HRESULT WINAPI HrDispatchNotifications(ULONG flags){
     if(flags)return MAPI_E_UNKNOWN_FLAGS;
@@ -344,3 +389,5 @@ HRESULT WINAPI HrDispatchNotifications(ULONG flags){
     }
     return S_OK;
 }
+
+#include "guest_mapi_idle.inc"

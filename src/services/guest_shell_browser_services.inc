@@ -95,3 +95,101 @@ __declspec(dllexport) HRESULT WINAPI ShellShowBrowserBar(IUnknown *root, REFCLSI
     IWebBrowser2_Release(browser);
     return hr;
 }
+
+/* 每個繫結內容取得獨立的列舉位置。瀏覽器屬性保留擁有 FORMATETC 快照的原型。 */
+static HRESULT shell_read_accept_formats(HKEY key, IEnumFORMATETC **result)
+{
+    DWORD count = 0, longest_name = 0, largest_data = 0;
+    LONG status = RegQueryInfoKeyW(key, NULL, NULL, NULL, NULL, NULL, NULL,
+                                   &count, &longest_name, &largest_data, NULL, NULL);
+    if (status != ERROR_SUCCESS) return HRESULT_FROM_WIN32(status);
+    if (count == MAXDWORD || longest_name == MAXDWORD) return E_OUTOFMEMORY;
+#ifndef _WIN64
+    if (count >= SIZE_MAX / sizeof(FORMATETC) || longest_name >= SIZE_MAX / sizeof(WCHAR) ||
+        largest_data > SIZE_MAX - sizeof(WCHAR)) return E_OUTOFMEMORY;
+#endif
+
+    FORMATETC *formats = CoTaskMemAlloc(((SIZE_T)count + 1) * sizeof(*formats));
+    WCHAR *name = CoTaskMemAlloc(((SIZE_T)longest_name + 1) * sizeof(*name));
+    WCHAR *data = CoTaskMemAlloc((SIZE_T)largest_data + sizeof(*data));
+    HRESULT hr = E_OUTOFMEMORY;
+    if (formats && name && data) {
+        UINT used = 0;
+        hr = S_OK;
+        for (DWORD index = 0; index < count; ++index) {
+            DWORD chars = longest_name + 1, bytes = largest_data, type = 0;
+            status = RegEnumValueW(key, index, name, &chars, NULL, &type, (BYTE *)data, &bytes);
+            if (status == ERROR_NO_MORE_ITEMS) break;
+            if (status != ERROR_SUCCESS) { hr = HRESULT_FROM_WIN32(status); break; }
+            if (type != REG_SZ || bytes % sizeof(WCHAR)) continue;
+            data[bytes / sizeof(WCHAR)] = 0;
+            if (!data[0]) continue;
+            UINT id = RegisterClipboardFormatW(data);
+            if (!id) { hr = E_FAIL; break; }
+            formats[used++] = (FORMATETC){(CLIPFORMAT)id, NULL, DVASPECT_CONTENT, 4, (DWORD)-1};
+        }
+        if (SUCCEEDED(hr)) {
+            formats[used++] = (FORMATETC){0, NULL, DVASPECT_CONTENT, 4, (DWORD)-1};
+            hr = SHCreateStdEnumFmtEtc(used, formats, result);
+        }
+    }
+    CoTaskMemFree(data);
+    CoTaskMemFree(name);
+    CoTaskMemFree(formats);
+    return hr;
+}
+
+static HRESULT shell_build_accept_formats(IEnumFORMATETC **result)
+{
+    HKEY key;
+    LONG status = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Accepted Documents", 0, KEY_QUERY_VALUE, &key);
+    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) {
+        const FORMATETC end = {0, NULL, DVASPECT_CONTENT, 4, (DWORD)-1};
+        return SHCreateStdEnumFmtEtc(1, &end, result);
+    }
+    if (status != ERROR_SUCCESS) return HRESULT_FROM_WIN32(status);
+    HRESULT hr;
+    /* 登錄在查大小後可能成長，重新擷取目前長度與內容。 */
+    do { hr = shell_read_accept_formats(key, result); } while (hr == HRESULT_FROM_WIN32(ERROR_MORE_DATA));
+    RegCloseKey(key);
+    return hr;
+}
+
+__declspec(dllexport) HRESULT WINAPI ShellRegisterAcceptFormats(IBindCtx *context, IUnknown *source)
+{
+    static const IID formats_iid = {0x00000103,0,0,{0xc0,0,0,0,0,0,0,0x46}};
+    if (!context) return E_INVALIDARG;
+    IWebBrowserApp *browser = NULL;
+    HRESULT hr = IUnknown_QueryService(source, &shell_browser_app, &shell_browser_app, (void **)&browser);
+    if (FAILED(hr)) return hr;
+    BSTR key = SysAllocString(L"{D0FCA420-D3F5-11CF-B211-00AA004AE837}");
+    VARIANT value = {.vt = VT_EMPTY};
+    if (!key) hr = E_OUTOFMEMORY;
+    else hr = IWebBrowserApp_GetProperty(browser, key, &value);
+    if (SUCCEEDED(hr) && value.vt == VT_EMPTY) {
+        IEnumFORMATETC *fresh = NULL;
+        hr = shell_build_accept_formats(&fresh);
+        if (SUCCEEDED(hr)) {
+            value.vt = VT_UNKNOWN;
+            value.punkVal = (IUnknown *)fresh;
+            hr = IWebBrowserApp_PutProperty(browser, key, value);
+        }
+    }
+    if (SUCCEEDED(hr) && value.vt == VT_UNKNOWN) {
+        IEnumFORMATETC *original = NULL, *copy = NULL;
+        hr = value.punkVal ? IUnknown_QueryInterface(value.punkVal, &formats_iid, (void **)&original) : E_NOINTERFACE;
+        if (SUCCEEDED(hr)) {
+            hr = IEnumFORMATETC_Clone(original, &copy);
+            if (SUCCEEDED(hr)) {
+                hr = RegisterFormatEnumerator(context, copy, 0);
+                IEnumFORMATETC_Release(copy);
+            }
+            IEnumFORMATETC_Release(original);
+        }
+    }
+    VariantClear(&value);
+    SysFreeString(key);
+    IWebBrowserApp_Release(browser);
+    return hr;
+}

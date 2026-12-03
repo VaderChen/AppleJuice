@@ -1,4 +1,5 @@
 #pragma once
+#include "x64arm/kmt_allocation_placement.hpp"
 #include "x64arm/windows_popup_position.hpp"
 #include "x64arm/kmt_command_context.hpp"
 #include "x64arm/windows_printing.hpp"
@@ -32,6 +33,7 @@ class SharedEvent;
 class RasterSurface;
 struct RetainedFileMapping;
 struct KmtResidentPages;
+struct GpuVaAllocation;
 inline constexpr std::uint64_t gui_message_parent=UINT64_MAX-2;
 
 // 鍵集合每次改變都取得全域唯一版本；只改值不換版本。相同版本代表相同鍵集合，
@@ -176,6 +178,7 @@ struct GuiItem {
     std::vector<std::u16string> subitems{};
     std::set<std::uint32_t> callback_subitems{}, resolved_subitems{};
     std::int32_t image{-2};
+    std::uint8_t listbox_height{}; // 可變列高的清單項目，零表示使用控制項的列高。
     std::set<std::uint32_t> stored_subitems{};
     std::int32_t selected_image{-2},overlay{},indent{};
     // TreeView 的 callback 原值與本次顯示資料分開，未設 DI_SETITEM 時仍須再查詢。
@@ -241,7 +244,8 @@ struct GuiImageDrag {
     std::uint64_t list{},lock{},saved_dc{},saved_bitmap{},saved_previous{};
     std::int32_t hotspot_x{},hotspot_y{},x{},y{},saved_x{},saved_y{};std::uint32_t saved_width{},saved_height{};
     std::int32_t client_x{},client_y{}; // 鎖定視窗工作區原點相對於視窗左上角的位移（DragEnter 時取得）。
-    bool entered{},shown{},saved{};
+    bool entered{},shown{},saved{},shell_update_lock{};
+    std::uint32_t shell_thread{}; // 建立 Shell 拖曳影像的 Windows 執行緒 ID。
     bool operator==(const GuiImageDrag&) const = default;
 };
 struct GuiToolbarButton {
@@ -562,6 +566,7 @@ struct GuiWindow {
     std::vector<GuiIcon> list_icons{};
     bool list_unicode{true};
     bool list_drag_scrolled{};
+    std::uint16_t listbox_height{}; // 尚未設定字型或列高時，沿用預設 16 像素。
     std::uint32_t list_drag_scroll_time{};
     std::uint64_t menu{};
     std::vector<GuiToolbarButton> toolbar_buttons{};
@@ -610,6 +615,14 @@ inline const std::u16string& gui_control_class(const GuiWindow& window){
     // Rich Edit 的基本輸入、選取、捲動與原生呈現沿用共用 Edit 流程。
     static const std::u16string edit=u"edit";
     return name==u"richedit" || name==u"richedit20a" || name==u"richedit20w"?edit:name;
+}
+inline std::uint32_t listbox_base_height(const GuiWindow& window){
+    return window.listbox_height?window.listbox_height:16U;
+}
+inline std::uint32_t listbox_item_height(const GuiWindow& window,std::size_t index){
+    if((window.style&0x20U) && index<window.items.size() && window.items[index].listbox_height)
+        return window.items[index].listbox_height;
+    return listbox_base_height(window);
 }
 inline std::array<std::int32_t,4> gui_status_rectangle(const GuiWindow& window,std::size_t part){
     auto left=part && part!=255?window.status_parts[part-1].edge:0;
@@ -933,6 +946,8 @@ struct GuiClipboardEntry {
 };
 struct GuiClipboardObject {
     std::uint32_t references{1};
+    // URLMon 的非空 FORMATETC 快照直接存於客體物件尾端，ptd 由呼叫者持有。
+    std::uint32_t borrowed_format_count{};
     std::uint64_t provider{},thread{};
     std::vector<GuiClipboardEntry> entries;
     std::size_t cursor{};
@@ -1270,9 +1285,25 @@ struct GuiState : GuiStationNamespace {
     std::map<std::uint64_t, std::uint32_t> brushes;
     struct Palette {std::vector<std::uint32_t> entries;std::uint64_t generation{1};bool operator==(const Palette&)const=default;};
     std::map<std::uint64_t,Palette> palettes;
+    // 查詢 HBITMAP 前，圖樣由筆刷私有。發布後同一物件移入 bitmaps，兩個入口共用像素。
     std::map<std::uint64_t,GuiBitmap> brush_patterns;
-    std::map<std::uint64_t,std::uint64_t> brush_pattern_sources; // CreatePatternBrush 的來源 HBITMAP（GetObject 的 lbHatch）
-    std::map<std::uint64_t,std::array<std::uint64_t,2>> brush_dib_patterns; // CreateDIBPatternBrush(Pt) 的｛iUsage, 來源｝（GetObject 回 BS_DIBPATTERN）
+    std::map<std::uint64_t,std::uint64_t> brush_bitmap_handles;
+    static constexpr std::uint32_t bitmap_pattern_usage=UINT32_MAX;
+    // 第一欄為 DIB 的 iUsage 或 bitmap_pattern_usage，第二欄為 GetObject 所見的原始來源。
+    std::map<std::uint64_t,std::array<std::uint64_t,2>> brush_pattern_descriptions;
+    const GuiBitmap* brush_pattern(std::uint64_t brush) const {
+        if(const auto item=brush_patterns.find(brush);item!=brush_patterns.end())return &item->second;
+        const auto published=brush_bitmap_handles.find(brush);
+        return published==brush_bitmap_handles.end()?nullptr:&bitmaps.at(published->second);
+    }
+    bool brush_owns_bitmap(std::uint64_t bitmap) const {
+        return std::any_of(brush_bitmap_handles.begin(),brush_bitmap_handles.end(),
+                           [bitmap](const auto& entry){return entry.second==bitmap;});
+    }
+    std::uint32_t brush_pattern_usage(std::uint64_t brush) const {
+        const auto item=brush_pattern_descriptions.find(brush);
+        return item==brush_pattern_descriptions.end()?bitmap_pattern_usage:static_cast<std::uint32_t>(item->second[0]);
+    }
     std::map<std::uint64_t,std::vector<std::uint8_t>> color_spaces;           // CreateColorSpace 的 LOGCOLORSPACEW（檔名以 UTF-16 保存）
     std::uint64_t default_color_space{};
     std::map<std::uint64_t, std::uint32_t> pens;
@@ -1459,7 +1490,7 @@ struct GuiState : GuiStationNamespace {
         KmtQueuePacket packet;
         std::vector<std::uint32_t> queues;
         std::shared_ptr<std::atomic<bool>> gpu_failed;
-        bool signal{},rewind{};
+        bool signal{},rewind{},paging_update{};
         bool operator==(const KmtWaiter&)const=default;
     };
     std::map<std::uint64_t,KmtSync> kmt_sync_objects{};std::map<std::uint32_t,std::uint64_t> kmt_sync_handles{},kmt_sync_shared{};
@@ -1471,7 +1502,10 @@ struct GuiState : GuiStationNamespace {
     struct KmtBacking {
         std::uint64_t address{},size{};
         std::shared_ptr<const RetainedFileMapping> section;
+        std::shared_ptr<const KmtResidentPages> resource_pin;
         bool repurposed{},decommitted{};
+        KmtAllocationPlacement placement;
+        std::shared_ptr<GpuVaAllocation> gpu_va_allocation;
         bool operator==(const KmtBacking&)const=default;
     };
     struct KmtResource {std::vector<std::uint8_t> runtime_data,driver_data;std::vector<std::vector<std::uint8_t>> allocations;std::vector<std::uint64_t> allocation_ids;std::map<std::uint64_t,std::shared_ptr<KmtBacking>> backings;std::map<std::uint64_t,std::uint32_t> priorities;bool shared{};bool operator==(const KmtResource&)const=default;};
@@ -1482,7 +1516,13 @@ struct GuiState : GuiStationNamespace {
         std::array<std::uint64_t,2> section_views{}; // 唯讀與可寫映射，最後一次解鎖時釋放。
         bool operator==(const KmtAllocation&)const=default;
     };
-    std::map<std::uint64_t,KmtResource> kmt_resources{};std::map<std::uint32_t,std::pair<std::uint32_t,std::uint64_t>> kmt_resource_handles{};
+    struct KmtResourceHandle {
+        std::uint32_t device{},pins{};
+        std::uint64_t object{};
+        bool operator==(const KmtResourceHandle&)const=default;
+    };
+    std::map<std::uint64_t,KmtResource> kmt_resources{};
+    std::map<std::uint32_t,KmtResourceHandle> kmt_resource_handles{};
     std::map<std::uint32_t,std::uint64_t> kmt_resource_shared{};std::map<std::uint32_t,KmtAllocation> kmt_allocations{};
     std::uint64_t com_main_sta{}; // 依首次 STA 初始化順序識別，非依 thread ID 排序。
     std::map<std::uint64_t,std::uint64_t> com_message_filters{};
@@ -1673,6 +1713,11 @@ public:
     virtual bool reset_gamma_ramp() {return false;}
     virtual bool adjust_fullscreen_gamma(const struct DisplayGammaAdjustment&) {return false;}
     virtual void list_set_top_row(std::uint64_t,std::int32_t) {}
+    // HMONITOR 從 1 起算；未連接回傳空值。合成螢幕在其存在期間可繪製。
+    virtual std::optional<bool> monitor_awake(std::uint64_t monitor) {
+        if(!monitor || monitor>monitors().size())return std::nullopt;
+        return true;
+    }
 };
 GuiFont gui_font(const GuiState&,std::uint64_t font_handle);
 // 字型字元集對應的 ANSI 碼頁（windows_fonts.cpp）；SYMBOL_CHARSET 回 0，代表位元組直接對應字碼。

@@ -1,11 +1,40 @@
 #include "x64arm/native_vulkan.hpp"
+#include "gui_timing.hpp"
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
 #include <algorithm>
+#include <atomic>
+#include <memory>
 #include <stdexcept>
 #include <unordered_map>
+
+// 呈現時間紀錄（--presentation-timing）：drawable 由 MoltenVK 取得與呈現，這裡在取得時記一次提交並掛上屏回呼，
+// 量測工具才有實際上屏時刻；未啟用紀錄時與一般 CAMetalLayer 相同。
+@interface X64ARMVulkanTimedLayer : CAMetalLayer
+@end
+@implementation X64ARMVulkanTimedLayer {
+    std::shared_ptr<x64arm::macos_detail::GuiTiming> _timing;
+    std::uint64_t _surface;
+    std::atomic<std::uint64_t> _frame;
+}
+- (instancetype)init {
+    if((self=[super init])){_timing=x64arm::macos_detail::gui_timing();_surface=_timing?_timing->surface():0;}
+    return self;
+}
+- (id<CAMetalDrawable>)nextDrawable {
+    id<CAMetalDrawable> drawable=[super nextDrawable];
+    if(drawable && _timing){
+        const auto timing=_timing;const auto surface=_surface;const auto frame=_frame.fetch_add(1,std::memory_order_relaxed)+1;
+        const auto size=self.drawableSize;const auto width=static_cast<std::uint32_t>(size.width),height=static_cast<std::uint32_t>(size.height);
+        const auto now=CACurrentMediaTime();
+        timing->frame("submitted",surface,frame,width,height,now,now);
+        [drawable addPresentedHandler:^(id<MTLDrawable> shown){timing->frame("presented",surface,frame,width,height,now,now,shown.presentedTime);}];
+    }
+    return drawable;
+}
+@end
 
 namespace x64arm {
 namespace {
@@ -18,7 +47,7 @@ class MetalVulkanSurface final:public NativeVulkanSurface {
 public:
     explicit MetalVulkanSurface(const VulkanWindow& window){@autoreleasepool{
         if(window.view && !NSThread.isMainThread)throw std::runtime_error("Vulkan 視窗層必須在主執行緒建立");
-        layer_=[CAMetalLayer layer];layer_.device=MTLCreateSystemDefaultDevice();
+        layer_=[X64ARMVulkanTimedLayer layer];layer_.device=MTLCreateSystemDefaultDevice();
         if(!layer_.device)throw std::runtime_error("Vulkan 視窗層沒有可用 Metal 裝置");
         layer_.pixelFormat=MTLPixelFormatBGRA8Unorm;layer_.framebufferOnly=NO;
         view_=(__bridge NSView*)window.view;

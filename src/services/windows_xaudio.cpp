@@ -308,6 +308,10 @@ namespace {thread_local bool xaudio_worker_call=false;} // worker 上執行時�
 // X64ARM_WORKER_XAUDIO=0 關閉。
 bool xaudio_worker_symbol(const WindowsServiceDescriptor& descriptor) noexcept {
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_WORKER_XAUDIO");return !value || std::string_view(value)!="0";}();
+    // 效果物件（內建或客體 XAPO 的包裝）的 AddRef 只遞增宿主端的引用計數：仁王每秒約 108 次（每次建立語音掛效果鏈），
+    // 原本每次全停約 0.3 ms。物件不存在時 invoke_xaudio 以 HostCallFault 拒絕，交回協調者。
+    // 引擎／工廠物件的 AddRef 同理（仁王每建立一個語音就對 IXAudio2 AddRef 一次，計數一路累加）。
+    if(enabled && (descriptor.family=="internal-xapofx" || descriptor.family=="internal-xaudio") && descriptor.symbol=="AddRef")return true;
     if(!enabled || descriptor.family!="internal-xaudio")return false;
     constexpr std::string_view names[]{"SetOutputMatrix","SetVolume","SetFrequencyRatio","SetChannelVolumes","SetFilterParameters","SetOutputFilterParameters","CommitChanges"};
     return std::find(std::begin(names),std::end(names),descriptor.symbol)!=std::end(names);
@@ -316,6 +320,12 @@ bool WindowsServices::invoke_xaudio_worker(GuestState& state,GuestMemory& memory
     if(!xaudio_ || !runtime_.network.external_io || !xaudio_worker_symbol(service))return false;
     auto& bridge=*xaudio_;
     std::unique_lock lock(bridge.mix_mutex,std::try_to_lock);if(!lock || !bridge.guest_setup.empty())return false;
+    if(service.family=="internal-xapofx" || service.symbol=="AddRef"){
+        xaudio_worker_call=true;
+        try{const auto exit=invoke_xaudio(state,memory,service);xaudio_worker_call=false;if(exit)throw std::logic_error("worker 上的 XAudio2 服務意外終止客體");}
+        catch(...){xaudio_worker_call=false;throw;}
+        return true;
+    }
     const WindowsCall arg(state,memory,service);const auto found=bridge.objects.find(arg(0));
     if(found==bridge.objects.end())return false;
     const bool engine=service.symbol=="CommitChanges";

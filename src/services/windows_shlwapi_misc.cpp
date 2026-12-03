@@ -3,6 +3,8 @@
 #include "mapi_property_tag.h"
 #include "x64arm/security_descriptor.hpp"
 #include "shell_dispatch_layout.h"
+#include "shell_view_bags.hpp"
+#include "x64arm/registry_store.hpp"
 #include "shell_window_interfaces.h"
 #include "windows_path_character.h"
 #include "urlmon_uri_parse.hpp"
@@ -84,6 +86,7 @@ std::uint32_t hls_to_rgb(int hue,int luminance,int saturation){
 }
 std::span<const WindowsServiceDescriptor> shlwapi_misc_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
+        {"shlwapi.dll","SHGetViewStatePropertyBag",5,0,0,4},{"internal-shell-view","OpenViewKey",6,0,0,0x14},
         {"shlwapi.dll","#491",3,0,0,5},{"shlwapi.dll","#516",6,0,0,1},
         {"shlwapi.dll","#517",6,0,0,0x29},{"shlwapi.dll","#518",3,0,0,1},{"shlwapi.dll","#519",6,0,0,1},
         {"shlwapi.dll","#160",2,0,0,2},{"shlwapi.dll","#161",2,0,0,2},
@@ -120,6 +123,7 @@ std::span<const WindowsServiceDescriptor> shlwapi_misc_service_descriptors(){
         {"shlwapi.dll","SHAllocShared",3,0,0,0x6},{"shlwapi.dll","SHLockShared",2,0,0,0x2},{"shlwapi.dll","SHUnlockShared",1},{"shlwapi.dll","SHFreeShared",2,0,0,0x2},
         {"shlwapi.dll","WhichPlatform",0},{"shlwapi.dll","SHIsLowMemoryMachine",1,0,0,0x1},{"shlwapi.dll","IsInternetESCEnabled",0},
         {"shlwapi.dll","#166",1},{"shlwapi.dll","IStream_Read",3,0,0,0x4},{"shlwapi.dll","IStream_Write",3,0,0,0x4},{"shlwapi.dll","IStream_Reset",1},{"shlwapi.dll","IStream_Size",2},
+        {"shlwapi.dll","#627",4},{"shlwapi.dll","#628",4},
         {"shlwapi.dll","IStream_Copy",3,0,0,4},
         {"shlwapi.dll","IStream_ReadStr",2},{"shlwapi.dll","IStream_WriteStr",2},
         {"shlwapi.dll","#267",4},{"shlwapi.dll","#268",2},
@@ -173,6 +177,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_shlwapi_misc(GuestState& st
         state.rip=GuestAddress{memory.load(GuestAddress{table+slot*(pointer_bits/8)},pointer_bits)};
         return std::nullopt;
     }
+#include "shell_view_key.inc"
     if(name=="#491"){
         static constexpr std::u16string_view bases[]{
             u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer",u"Software\\Microsoft\\Windows\\Shell",
@@ -789,6 +794,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_shlwapi_misc(GuestState& st
         const auto entry=[&](std::string_view dll,std::string_view target){const auto stub=host_service_stub(dll,target);return stub.value?stub.value:resolve(dll,target).value;};
         const auto handle_of=[&](std::uint64_t value){return x86_?value&UINT32_MAX:value;};
         const bool wide=symbol.ends_with('W');
+        if(symbol=="SHGetViewStatePropertyBag"){
+            if(!call(4))co_return finish(0x80004003U);
+            m.store(GuestAddress{call(4)},bits,0);
+            const auto flags=static_cast<std::uint32_t>(call(2));
+            const auto user=flags&3,scope=flags&0x1c;
+            if(!call(3) || (user!=1 && user!=2) || (scope!=4 && scope!=8 && scope!=16 && scope!=20) ||
+               (scope==8 && (call(0) || (flags&0x20))) || (flags&~0x8000003fU))co_return finish(0x80070057U);
+            const auto hr=co_await service_callback::call(resolve("internal-propsys-bag","BagCreateView").value,
+                {call(0),call(1),flags,call(3),call(4),entry("internal-shell-view","OpenViewKey")});
+            co_return finish(hr);
+        }
         if(symbol=="HrAddColumns" || symbol=="HrAddColumnsEx"){
             const auto table=call(0),added=call(1),alloc=call(2),release=call(3);
             const auto filter=symbol=="HrAddColumnsEx"?call(4):0;
@@ -1300,6 +1316,40 @@ std::optional<std::uint32_t> WindowsServices::invoke_shlwapi_misc(GuestState& st
                 remaining-=static_cast<std::uint32_t>(got);
             }
             co_return finish(0);
+        }
+        if(symbol=="#627" || symbol=="#628"){
+            // 依 DLL 路徑或已載入模組選取同一份 PE 資源；串流接手複本後即可卸載資料檔。
+            const bool by_path=symbol=="#627";
+            const auto name=call(1),type=call(2),output=call(3);
+            if(!output)co_return finish(0x80004003U);
+            m.store(GuestAddress{output},bits,0);
+            if(by_path && !call(0))co_return finish(0x80070057U);
+            auto module=call(0);
+            if(by_path){
+                module=handle_of(co_await service_callback::call_value(entry("kernel32.dll","LoadLibraryExW"),{module,0,0x22}));
+                if(!module)co_return finish(last_error_?0x80070000U|(last_error_&0xffffU):0x80004005U);
+            }
+            std::uint32_t hr=0;
+            std::uint64_t stream=0;
+            const auto info=handle_of(co_await service_callback::call_value(entry("kernel32.dll","FindResourceW"),{module,name,type}));
+            // 模組存在但無法從資源建立串流時，此 Shell 介面統一回傳 E_OUTOFMEMORY。
+            if(!info)hr=0x8007000eU;
+            else{
+                const auto length=co_await service_callback::call(entry("kernel32.dll","SizeofResource"),{module,info});
+                std::uint64_t bytes=0;
+                if(length){
+                    const auto data=handle_of(co_await service_callback::call_value(entry("kernel32.dll","LoadResource"),{module,info}));
+                    if(data)bytes=handle_of(co_await service_callback::call_value(entry("kernel32.dll","LockResource"),{data}));
+                    if(!bytes)hr=0x8007000eU;
+                }
+                if(!hr){
+                    stream=handle_of(co_await service_callback::call_value(entry("shlwapi.dll","SHCreateMemStream"),{bytes,length}));
+                    if(!stream)hr=0x8007000eU;
+                }
+            }
+            if(by_path)(void)co_await service_callback::call(entry("kernel32.dll","FreeLibrary"),{module});
+            m.store(GuestAddress{output},bits,stream);
+            co_return finish(hr);
         }
         if(symbol=="IStream_ReadStr" || symbol=="IStream_WriteStr"){
             const auto stream=call(0), argument=call(1);

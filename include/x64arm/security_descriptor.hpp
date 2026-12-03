@@ -77,6 +77,8 @@ SecurityAcl read_acl(const GuestMemory&, std::uint64_t);
 // GENERIC_MAPPING（Read、Write、Execute、All）。
 std::array<std::uint32_t,4> read_mapping(const GuestMemory&, std::uint64_t);
 SecurityDescriptor read_descriptor(const GuestMemory&, std::uint64_t, bool x86, bool contents);
+std::uint32_t absolute_descriptor_in_place(GuestMemory&, std::uint64_t address, std::uint64_t size_pointer, bool x86);
+bool valid_relative_descriptor(const GuestMemory&, std::uint64_t address, std::uint32_t length, std::uint32_t required);
 Bytes relative_descriptor(const SecurityDescriptor&);
 SecurityDescriptor parse_relative_descriptor(std::span<const std::uint8_t>);
 // 依 SECURITY_INFORMATION（OWNER／GROUP／DACL／SACL／LABEL）取出描述元的部分與相關控制位元。

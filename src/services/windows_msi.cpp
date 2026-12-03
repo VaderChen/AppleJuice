@@ -1,8 +1,28 @@
 #include "windows_msi_state.hpp"
+#include "msi_advertised_shortcut.hpp"
+#include "x64arm/windows_guid.hpp"
 #include <algorithm>
 #include <bit>
 
 namespace x64arm {
+namespace {
+std::optional<WindowsGuid> descriptor_guid(std::u16string_view code){
+    constexpr std::u16string_view alphabet=u"!$%&'()*+,-.0123456789=?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{}~";
+    static_assert(alphabet.size()==85);
+    if(code.size()<20)return {};
+    WindowsGuid guid{};
+    for(unsigned word=0;word<4;++word){
+        std::uint32_t value=0;
+        for(unsigned place=5;place>0;--place){
+            const auto digit=alphabet.find(code[5*word+place-1]);
+            if(digit==alphabet.npos)return {};
+            value=value*85U+static_cast<std::uint32_t>(digit);
+        }
+        for(unsigned i=0;i<4;++i)guid[4*word+i]=static_cast<std::uint8_t>(value>>(8*i));
+    }
+    return guid;
+}
+}
 std::span<const WindowsServiceDescriptor> msi_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"msi.dll","MsiCreateTransformSummaryInfoA",5},{"msi.dll","MsiCreateTransformSummaryInfoW",5},
@@ -28,6 +48,9 @@ std::span<const WindowsServiceDescriptor> msi_service_descriptors(){
         {"msi.dll","MsiGetProductInfoA",4},{"msi.dll","MsiGetProductInfoW",4},{"msi.dll","MsiGetComponentPathA",4},{"msi.dll","MsiGetComponentPathW",4},
         {"msi.dll","MsiEnumProductsA",2},{"msi.dll","MsiEnumProductsW",2},{"msi.dll","MsiQueryProductStateA",1},{"msi.dll","MsiQueryProductStateW",1},
         {"msi.dll","MsiEnumRelatedProductsA",4},{"msi.dll","MsiEnumRelatedProductsW",4},{"msi.dll","MsiGetFileVersionA",5},{"msi.dll","MsiGetFileVersionW",5},
+        {"msi.dll","MsiEnumFeaturesA",4,0,0,2},{"msi.dll","MsiEnumFeaturesW",4,0,0,2},
+        {"msi.dll","MsiDecomposeDescriptorA",5},{"msi.dll","MsiDecomposeDescriptorW",5},
+        {"msi.dll","MsiGetShortcutTargetA",4},{"msi.dll","MsiGetShortcutTargetW",4},
         {"msi.dll","MsiGetFileHashA",3},{"msi.dll","MsiGetFileHashW",3},
         {"msi.dll","MsiEnumComponentsA",2},{"msi.dll","MsiEnumComponentsW",2},{"msi.dll","MsiEnumClientsA",3},{"msi.dll","MsiEnumClientsW",3},
         {"msi.dll","MsiGetProductCodeA",2},{"msi.dll","MsiGetProductCodeW",2},{"msi.dll","MsiLocateComponentA",3},{"msi.dll","MsiLocateComponentW",3},
@@ -64,10 +87,58 @@ std::optional<std::uint32_t> WindowsServices::invoke_msi(GuestState& state,Guest
         };
         const auto start=[&](MsiState::Operation op){op.saved_error=saved_error;op.owner=threads_.current;op.track_error=track_error;const auto id=bridge.next_operation++;bridge.operations.emplace(id,std::move(op));return resume_msi(state,memory,id,0);};
         if(name.starts_with("MsiGetProductInfo") || name.starts_with("MsiGetComponentPath"))return begin_msi_registry(state,memory,service);
-        if(name.starts_with("MsiEnumProducts") || name.starts_with("MsiQueryProductState") || name.starts_with("MsiEnumRelatedProducts") ||
+        if(name.starts_with("MsiEnumFeatures") || name.starts_with("MsiEnumProducts") || name.starts_with("MsiQueryProductState") || name.starts_with("MsiEnumRelatedProducts") ||
            name.starts_with("MsiGetFileVersion") || name.starts_with("MsiGetFileHash") || name.starts_with("MsiEnumComponents") || name.starts_with("MsiEnumClients") ||
            name.starts_with("MsiGetProductCode") || name.starts_with("MsiLocateComponent") || name.starts_with("MsiGetUserInfo"))return invoke_msi_query(state,memory,service);
 #include "msi_summary_calls.inc"
+        if(name.starts_with("MsiDecomposeDescriptor") || name.starts_with("MsiGetShortcutTarget")){
+            const bool shortcut=name.starts_with("MsiGetShortcutTarget");
+            auto descriptor=msi_api::input(memory,args(0),wide);
+            if(shortcut){
+                if(descriptor.empty())return done(1627);
+                const auto opened=filesystem_.open_reader(utf16_to_utf8(descriptor),runtime_.application_source,
+                    utf16_to_utf8(runtime_.application_directory),1);
+                if(opened.error)return done(1627);
+                auto advertised=msi::shortcut_descriptor(*opened.file,opened.metadata.size);
+                if(!advertised)return done(1627);
+                descriptor=std::move(*advertised);
+            }
+            const auto product=descriptor_guid(descriptor);
+            const auto split=descriptor.find_first_of(u"><",20);
+            if(!product || split==descriptor.npos || split-20>38)return done(87);
+            auto used=split+1;
+            std::u16string component;
+            if(descriptor[split]==u'>'){
+                const auto guid=descriptor_guid(std::u16string_view(descriptor).substr(used));
+                if(!guid)return done(87);
+                component=windows_guid_text(*guid);used+=20;
+            }
+            const auto product_text=windows_guid_text(*product);
+            auto feature=descriptor.substr(20,split-20);
+            if(args(2) && feature.empty()){
+                GuestScratch scratch(*this,memory,state);
+                const auto key=scratch.text(product_text),output=scratch.allocate(39*2);
+                if(!key || !output)return done(8);
+                if(nested_service(state,memory,"msi.dll","MsiEnumFeaturesW",{key,0,output,0}))return done(87);
+                feature=read_utf16(memory,GuestAddress{output},39);
+            }
+            const std::array<std::u16string_view,3> values{product_text,feature,component};
+            std::array<std::vector<std::uint8_t>,3> bytes;
+            for(unsigned i=0;i<values.size();++i){
+                if(!args(i+1))continue;
+                if(wide)bytes[i]=utf16_bytes(values[i]);
+                else{
+                    const auto narrow=utf16_to_ansi(values[i]);
+                    if(narrow.size()>38)return done(234);
+                    bytes[i].assign(narrow.begin(),narrow.end());bytes[i].push_back(0);
+                }
+                memory.check(GuestAddress{args(i+1)},bytes[i].size(),Access::Write);
+            }
+            if(!shortcut && args(4))memory.check(GuestAddress{args(4)},4,Access::Write);
+            for(unsigned i=0;i<bytes.size();++i)if(!bytes[i].empty())memory.write(GuestAddress{args(i+1)},bytes[i]);
+            if(!shortcut && args(4))memory.store(GuestAddress{args(4)},32,used);
+            return done(0);
+        }
         if(name.starts_with("MsiVerifyPackage")){
             if(!args(0))return done(87);
             MsiState::Operation op;

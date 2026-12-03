@@ -64,8 +64,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_winrt_activation(GuestState
             const auto key=registry_view_path(std::u16string(1,2)+u"\\software\\microsoft\\windowsruntime\\activatableclassid\\"+fold(class_name),registry_view(0,x86_));
             const auto found=runtime_.registry.keys.find(key);
             if(found==runtime_.registry.keys.end()){
-                if(class_name!=u"Windows.Foundation.PropertyValue")return done(class_not_registered);
-                path=u"C:\\Windows\\System32\\applejuice-winrt-foundation.dll";
+                if(class_name==u"Windows.Foundation.PropertyValue")path=u"C:\\Windows\\System32\\applejuice-winrt-foundation.dll";
+                else if(class_name==u"Windows.Storage.Streams.Buffer" || class_name==u"Windows.Storage.Streams.InMemoryRandomAccessStream")
+                    path=u"C:\\Windows\\System32\\applejuice-winrt-streams.dll";
+                else return done(class_not_registered);
             }else{
                 const auto dll=found->second.find(u"dllpath");if(dll==found->second.end())return done(class_not_registered);
                 path=registry_text(dll->second);if(path.empty())return done(class_not_registered);

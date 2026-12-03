@@ -1,15 +1,23 @@
 #pragma once
-#include "x64arm/registry.hpp"
-#include "x64arm/unicode.hpp"
+#include "font_embedding_policy.hpp"
+#include "quartz_classes.hpp"
+#include "registry_direct_write.hpp"
+#include "x64arm/windows_guid.hpp"
 
 namespace x64arm {
-// 每份沙箱登錄資料只安裝一次，舊沙箱可補裝，使用者解除註冊後也不會在重啟時復原。
-inline constexpr auto category_install_key=u"\x0002\\software\\applejuice\\system components";
-inline bool category_manager_provisioned(const RegistryState& state) {
-    const auto it=state.keys.find(category_install_key);
-    return it!=state.keys.end() && it->second.contains(u"comcat");
+// 元件各有自己的安裝紀錄，升級既有沙箱時只補新元件。解除註冊不清除安裝紀錄。
+inline constexpr auto system_components_key=u"\x0002\\software\\applejuice\\system components";
+inline bool component_provisioned(const RegistryState& state,const char16_t* name) {
+    const auto it=state.keys.find(system_components_key);
+    return it!=state.keys.end() && it->second.contains(name);
 }
-inline void provision_category_manager(RegistryState& state) {
+inline bool builtin_components_provisioned(const RegistryState& state) {
+    return component_provisioned(state,u"comcat") && component_provisioned(state,u"quartz") &&
+           component_provisioned(state,u"t2embed");
+}
+inline void provision_inproc_classes(RegistryState& state,const char16_t* component,
+                                     std::span<const com_registry::ClassEntry> classes,std::u16string_view module) {
+    if(component_provisioned(state,component))return;
     const auto ensure_key=[&](const std::u16string& path) {
         for (auto end=path.find(u'\\');end!=path.npos;end=path.find(u'\\',end+1))
             state.keys.try_emplace(path.substr(0,end));
@@ -19,16 +27,35 @@ inline void provision_category_manager(RegistryState& state) {
         const auto size=value.bytes.size();
         if(state.keys.at(key).try_emplace(name,std::move(value)).second){state.bytes+=size;++state.values;}
     };
-    const std::u16string suffix=u"\\clsid\\{0002e005-0000-0000-c000-000000000046}\\inprocserver32";
-    for (const auto view:{RegistryView::Native64,RegistryView::Wow32}) {
-        const auto key=registry_view_path(std::u16string(1,0)+suffix,view);
-        const auto machine=registry_view_path(u"\x0002\\software\\classes"+suffix,view);
-        if (state.keys.contains(key) || state.keys.contains(machine)) continue;
-        ensure_key(key);
-        put(key,u"",{1,utf16_bytes(u"comcat.dll"),{}});
-        put(key,u"threadingmodel",{1,utf16_bytes(u"Both"),u"ThreadingModel"});
+    for(const auto& entry:classes){
+        const auto suffix=u"\\clsid\\"+com_registry::format_guid(entry.id);
+        for(const auto view:{RegistryView::Native64,RegistryView::Wow32}){
+            const auto cls=registry_view_path(std::u16string(1,0)+suffix,view);
+            const auto server=cls+u"\\inprocserver32";
+            const auto machine=registry_view_path(u"\x0002\\software\\classes"+suffix,view)+u"\\inprocserver32";
+            if(state.keys.contains(server) || state.keys.contains(machine))continue;
+            ensure_key(server);
+            if(!entry.name.empty())put(cls,u"",{1,utf16_bytes(entry.name),{}});
+            put(server,u"",{1,utf16_bytes(module),{}});
+            put(server,u"threadingmodel",{1,utf16_bytes(u"Both"),u"ThreadingModel"});
+        }
     }
-    ensure_key(category_install_key);
-    put(category_install_key,u"comcat",{4,{1,0,0,0},{}});
+    ensure_key(system_components_key);
+    put(system_components_key,component,{4,{1,0,0,0},{}});
+}
+inline void provision_builtin_components(RegistryState& state) {
+    static constexpr com_registry::ClassEntry manager[]{{ole_standard_guid(0x0002e005),{}}};
+    provision_inproc_classes(state,u"comcat",manager,u"comcat.dll");
+    provision_inproc_classes(state,u"quartz",quartz::classes,quartz::server_path());
+    if(component_provisioned(state,u"t2embed"))return;
+    const auto path=std::u16string(u"\x0002\\")+font_embedding::registry_path;
+    for(const auto view:{RegistryView::Native64,RegistryView::Wow32}){
+        const auto key=registry_view_path(path,view);
+        if(state.keys.contains(registry_direct::folded(key)))continue;
+        for(const auto family:{u"Arial",u"Courier New",u"Times New Roman"})
+            for(const auto style:{u"",u" Bold",u" Bold Italic",u" Italic"})
+                registry_direct::put_value(state,key,std::u16string(family)+style,4,{0,0,0,0},0);
+    }
+    registry_direct::put_value(state,system_components_key,u"t2embed",4,{1,0,0,0},0);
 }
 }

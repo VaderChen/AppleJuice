@@ -4,7 +4,7 @@
 // 檔案記錄是 INI 格式："目標"="來源","檢查碼","磁片說明","磁片標記檔","其他資訊"，預設區段 Files.WinNt；系統記錄為 %windir%\repair\setup.log（需系統管理員）。
 {
     const auto u32=[&](unsigned index){return static_cast<std::uint32_t>(arg(index));};
-    const auto windows_directory=[&]{auto value=environment_value(u"windir");return value.empty()?std::u16string(u"C:\\Windows"):value;};
+    const auto log_windows_directory=[&]{auto value=environment_value(u"windir");return value.empty()?std::u16string(windows_directory):value;};
     const auto write_whole=[&](const std::u16string& path,const std::string& content){
         auto opened=filesystem_.open_host(utf16_to_utf8(path),0x40000000U,2,0x80,3);if(opened.error)throw Failure{opened.error};
         const std::span<const std::uint8_t> bytes(reinterpret_cast<const std::uint8_t*>(content.data()),content.size());
@@ -65,7 +65,7 @@
         }
     }
     if(name=="SetupOpenLog" || name=="SetupCloseLog" || name.starts_with("SetupLogError")){
-        const auto action=windows_directory()+u"\\setupact.log",errors=windows_directory()+u"\\setuperr.log";
+        const auto action=log_windows_directory()+u"\\setupact.log",errors=log_windows_directory()+u"\\setuperr.log";
         if(name=="SetupOpenLog"){
             // (Erase)：建立或清空兩個記錄檔。
             for(const auto& path:{action,errors}){if(arg(0)&0xff)write_whole(path,{});else append(path,{});}setup_inf_->log_open=true;return succeed();
@@ -111,7 +111,7 @@
                 if(system==(arg(0)!=0))throw Failure{87};
                 if(system){initialize_tokens();const auto& token=runtime_.token_objects.at(effective_token_id());const auto administrators=sddl_sid("BA");
                     if(!security::token_sid_matches(token,administrators,false) || (token.restriction_check && !security::token_sid_matches(token,administrators,false,true)))throw Failure{5};}
-                State::FileLog file;file.path=system?windows_directory()+u"\\repair\\setup.log":full_path(read_text(arg(0)));file.flags=flags;
+                State::FileLog file;file.path=system?log_windows_directory()+u"\\repair\\setup.log":full_path(read_text(arg(0)));file.flags=flags;
                 const auto content=(flags&2U)?std::optional<std::string>{}:read_whole(file.path);
                 if(!content && (flags&4U))throw Failure{2};
                 if(content)file.sections=parse(*content);

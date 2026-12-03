@@ -4,6 +4,7 @@
 #include "x64arm/process_identity.hpp"
 #include "x64arm/shared_wake.hpp"
 #include "thread_creation_rpc.hpp"
+#include "windows_thread_segments.hpp"
 #include "windows_forced_thread_stop.hpp"
 #include "monotonic_clock.hpp"
 #include <algorithm>
@@ -157,8 +158,7 @@ std::uint32_t WindowsServices::receive_remote_thread_creation(GuestMemory& memor
         bootstrap.security_descriptor.assign(bytes.begin()+rpc::header_size,bytes.begin()+rpc::header_size+static_cast<std::ptrdiff_t>(security_size));
         (void)security::parse_relative_descriptor(bootstrap.security_descriptor);
         GuestState initial;
-        initial.segments=x86_?std::array<std::uint16_t,6>{0x23,0x1b,0x23,0x23,0x3b,0}:
-                             std::array<std::uint16_t,6>{0x2b,0x33,0x2b,0x2b,0x53,0x2b};
+        initial.segments=x86_?thread_segments::x86:thread_segments::x64;
         if(flags&8U){
             GuestState context;context.segments=initial.segments;
             bootstrap.context=thread_context::restore(context,x86_?ExecutionMode::X86:ExecutionMode::X64,std::span(bytes).last(context_size));

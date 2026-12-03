@@ -16,7 +16,7 @@ typedef struct BagEntry {
     VARIANT value;
     WCHAR name[];
 } BagEntry;
-typedef enum {BagMemory,BagRegistry,BagProfile} BagKind;
+typedef enum {BagMemory,BagRegistry,BagProfile,BagView} BagKind;
 typedef struct {
     IPropertyBag iface;
     LONG refs;
@@ -26,6 +26,8 @@ typedef struct {
     BagEntry *entries;
     HKEY key;
     BSTR path,section;
+    PIDLIST_ABSOLUTE folder;
+    LSTATUS (WINAPI *view_key)(PCIDLIST_ABSOLUTE,LPCWSTR,DWORD,LPCWSTR,BOOL,HKEY*);
 } StorageBag;
 
 static ULONG WINAPI storage_add(IPropertyBag *self){return InterlockedIncrement(&((StorageBag*)self)->refs);}
@@ -45,6 +47,7 @@ static ULONG WINAPI storage_release(IPropertyBag *self){
     if(!left){
         while(b->entries){BagEntry *e=b->entries;b->entries=e->next;entry_drop(e);}
         if(b->key)RegCloseKey(b->key);
+        if(b->folder)ILFree(b->folder);
         SysFreeString(b->section);SysFreeString(b->path);CoTaskMemFree(b);
     }
     return left;
@@ -83,16 +86,16 @@ static HRESULT memory_write(StorageBag *b,LPCWSTR name,VARIANT *v){
     ReleaseSRWLockExclusive(&b->lock);
     entry_drop(old);return S_OK;
 }
-static HRESULT registry_read(StorageBag *b,LPCWSTR name,VARTYPE requested,VARIANT *v){
+static HRESULT registry_read(HKEY key,LPCWSTR name,VARTYPE requested,VARIANT *v){
     DWORD bytes=0,type=0;
-    LSTATUS error=RegQueryValueExW(b->key,name,NULL,&type,NULL,&bytes);
+    LSTATUS error=RegQueryValueExW(key,name,NULL,&type,NULL,&bytes);
     if(error)return bag_win32_status(error);
     for(;;){
         if((SIZE_T)bytes>((SIZE_T)-1)-sizeof(WCHAR))return E_OUTOFMEMORY;
         BYTE *data=CoTaskMemAlloc((SIZE_T)bytes+sizeof(WCHAR));
         if(!data)return E_OUTOFMEMORY;
         DWORD used=bytes;
-        error=RegQueryValueExW(b->key,name,NULL,&type,data,&used);
+        error=RegQueryValueExW(key,name,NULL,&type,data,&used);
         if(error==ERROR_MORE_DATA){CoTaskMemFree(data);bytes=used;continue;}
         HRESULT hr=bag_win32_status(error);
         if(!error){
@@ -140,22 +143,22 @@ static HRESULT registry_stream(HKEY key,LPCWSTR name,IUnknown *unknown){
     }
     IStream_Release(s);return hr;
 }
-static HRESULT registry_write(StorageBag *b,LPCWSTR name,VARIANT *v){
-    if(v->vt==VT_EMPTY)return bag_win32_status(RegDeleteValueW(b->key,name));
-    if(v->vt==VT_UNKNOWN)return registry_stream(b->key,name,v->punkVal);
+static HRESULT registry_write(HKEY key,LPCWSTR name,VARIANT *v){
+    if(v->vt==VT_EMPTY)return bag_win32_status(RegDeleteValueW(key,name));
+    if(v->vt==VT_UNKNOWN)return registry_stream(key,name,v->punkVal);
     VARIANT tmp={0};
     switch(v->vt){
     case VT_BOOL: case VT_I1: case VT_UI1: case VT_I2: case VT_UI2: case VT_I4: case VT_UI4: case VT_INT: case VT_UINT:{
         HRESULT hr=VariantChangeType(&tmp,v,0,VT_UI4);
         if(FAILED(hr))return hr;
-        return bag_win32_status(RegSetValueExW(b->key,name,0,REG_DWORD,(const BYTE*)&tmp.ulVal,4));
+        return bag_win32_status(RegSetValueExW(key,name,0,REG_DWORD,(const BYTE*)&tmp.ulVal,4));
     }
     default:{
         HRESULT hr=VariantChangeType(&tmp,v,0,VT_BSTR);
         if(FAILED(hr))return hr;
         UINT len=SysStringLen(tmp.bstrVal);
         if(len>=MAXDWORD/sizeof(WCHAR))hr=E_OUTOFMEMORY;
-        else hr=bag_win32_status(RegSetValueExW(b->key,name,0,REG_SZ,(const BYTE*)(tmp.bstrVal?tmp.bstrVal:L""),(len+1)*sizeof(WCHAR)));
+        else hr=bag_win32_status(RegSetValueExW(key,name,0,REG_SZ,(const BYTE*)(tmp.bstrVal?tmp.bstrVal:L""),(len+1)*sizeof(WCHAR)));
         VariantClear(&tmp);return hr;
     }}
 }
@@ -205,11 +208,17 @@ static HRESULT WINAPI storage_read(IPropertyBag *self,LPCOLESTR name,VARIANT *v,
     if(!v || !name)return E_INVALIDARG;
     StorageBag *b=(StorageBag*)self;VARTYPE want=v->vt;
     *v=(VARIANT){0};
-    if(b->kind!=BagMemory && (b->mode&3)==STGM_WRITE)return E_ACCESSDENIED;
+    if((b->kind==BagRegistry || b->kind==BagProfile) && (b->mode&3)==STGM_WRITE)return E_ACCESSDENIED;
     HRESULT hr;
     switch(b->kind){
     case BagMemory:hr=memory_read(b,name,v);break;
-    case BagRegistry:hr=registry_read(b,name,want,v);break;
+    case BagRegistry:hr=registry_read(b->key,name,want,v);break;
+    case BagView:{
+        HKEY key;
+        hr=bag_win32_status(b->view_key(b->folder,b->section,b->mode,name,FALSE,&key));
+        if(SUCCEEDED(hr)){hr=registry_read(key,name,want,v);RegCloseKey(key);}
+        break;
+    }
     default:hr=profile_value(b,name,v,FALSE);break;
     }
     if(SUCCEEDED(hr))hr=bag_convert(v,want);
@@ -219,10 +228,16 @@ static HRESULT WINAPI storage_read(IPropertyBag *self,LPCOLESTR name,VARIANT *v,
 static HRESULT WINAPI storage_write(IPropertyBag *self,LPCOLESTR name,VARIANT *v){
     if(!v || !name)return E_INVALIDARG;
     StorageBag *b=(StorageBag*)self;
-    if(b->kind!=BagMemory && (b->mode&3)==STGM_READ)return E_ACCESSDENIED;
+    if((b->kind==BagRegistry || b->kind==BagProfile) && (b->mode&3)==STGM_READ)return E_ACCESSDENIED;
     switch(b->kind){
     case BagMemory:return memory_write(b,name,v);
-    case BagRegistry:return registry_write(b,name,v);
+    case BagRegistry:return registry_write(b->key,name,v);
+    case BagView:{
+        HKEY key;
+        HRESULT hr=bag_win32_status(b->view_key(b->folder,b->section,b->mode,name,TRUE,&key));
+        if(SUCCEEDED(hr)){hr=registry_write(key,name,v);RegCloseKey(key);}
+        return hr;
+    }
     default:return profile_value(b,name,v,TRUE);
     }
 }
@@ -235,6 +250,17 @@ static StorageBag *new_bag(BagKind kind,DWORD mode){
 static HRESULT expose_bag(StorageBag *b,REFIID iid,void **out,HRESULT status){
     if(SUCCEEDED(status))status=storage_query(&b->iface,iid,out);
     storage_release(&b->iface);return status;
+}
+__declspec(dllexport) HRESULT WINAPI BagCreateView(PCIDLIST_ABSOLUTE folder,LPCWSTR name,DWORD flags,
+        REFIID iid,void **out,LSTATUS (WINAPI *open_key)(PCIDLIST_ABSOLUTE,LPCWSTR,DWORD,LPCWSTR,BOOL,HKEY*)){
+    if(!out)return E_POINTER;
+    *out=NULL;
+    StorageBag *b=new_bag(BagView,flags);
+    if(!b)return E_OUTOFMEMORY;
+    if(folder)b->folder=ILCombine(NULL,folder);
+    b->section=SysAllocString(name?name:L"Shell");
+    b->view_key=open_key;
+    return expose_bag(b,iid,out,(!folder || b->folder) && b->section?S_OK:E_OUTOFMEMORY);
 }
 __declspec(dllexport) HRESULT WINAPI BagCreateOnMemory(DWORD mode,REFIID iid,void **out){
     if(!out)return E_POINTER;

@@ -1196,7 +1196,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_memory(GuestState& state,Gu
             memory.write(GuestAddress{arg(1)},output);memory.store(GuestAddress{arg(1)},32,size);
             const auto put=[&](unsigned index,std::uint64_t value){memory.store(GuestAddress{arg(1)+8+index*unit},static_cast<std::uint8_t>(unit*8),value);};
             put(0,usage.peak_committed);put(1,usage.committed);put(6,usage.private_commit);put(7,usage.peak_private_commit);if(size==extended)put(8,usage.private_commit);
-            // 客體無 kernel pool／分頁檔 I/O；所有 commit 均有 backing，不編造宿主 fault 或 quota。
+            const auto quota=kernel_pool_quota();
+            for(unsigned i=0;i<quota.size();++i)put(2+i,quota[i]);
             result=1;
         }
     } else if(symbol=="QueryWorkingSetEx" || symbol=="K32QueryWorkingSetEx"){

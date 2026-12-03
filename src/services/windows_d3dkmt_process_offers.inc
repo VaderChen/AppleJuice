@@ -19,7 +19,7 @@ std::uint32_t WindowsServices::kmt_process_offers(bool trim,std::array<std::uint
         if(found==candidates.end())return;
         const auto& dev=gui_.kmt_devices.at(device);
         const auto offer=dev.offers.find(entry);
-        if(!storage || !storage->size || storage->decommitted || locked || offer==dev.offers.end() || !(offer->second.flags&2)){
+        if(!storage || !storage->size || storage->decommitted || storage->resource_pin || locked || offer==dev.offers.end() || !(offer->second.flags&2)){
             candidates.erase(found);return;
         }
         auto& item=found->second;
@@ -33,10 +33,10 @@ std::uint32_t WindowsServices::kmt_process_offers(bool trim,std::array<std::uint
         for(const auto& [handle,allocation]:gui_.kmt_allocations)
             consider(allocation.device,allocation.entry,allocation.backing,allocation.priority,allocation.locks!=0);
         for(const auto& [handle,local]:gui_.kmt_resource_handles){
-            const auto& resource=gui_.kmt_resources.at(local.second);
+            const auto& resource=gui_.kmt_resources.at(local.object);
             for(const auto& [entry,storage]:resource.backings){
                 const auto p=resource.priorities.find(entry);
-                consider(local.first,entry,storage,p==resource.priorities.end()?0x78000000U:p->second,false);
+                consider(local.device,entry,storage,p==resource.priorities.end()?0x78000000U:p->second,false);
             }
         }
     }
@@ -45,7 +45,7 @@ std::uint32_t WindowsServices::kmt_process_offers(bool trim,std::array<std::uint
     std::uint64_t total=0;
     for(const auto& [entry,item]:candidates){
         if(!item.storage)continue;
-        const auto resident=resident_pages(gui_,entry);
+        const auto resident=resident_pages(gui_,entry,item.storage.get());
         // 外部提供的 CPU 位址屬於呼叫端；只有本程序持有的 GPU 頁鎖或 NT 區段參考可供回收。
         const auto bytes=resident?resident->charge->size():item.storage->section?item.storage->size:0;
         if(!bytes)continue;
@@ -65,6 +65,7 @@ std::uint32_t WindowsServices::kmt_process_offers(bool trim,std::array<std::uint
         if(total>=requested)break;
         for(auto& [handle,dev]:gui_.kmt_devices)dev.residency.erase(release.entry);
         auto& storage=*candidates.at(release.entry).storage;
+        if(storage.gpu_va_allocation)storage.gpu_va_allocation->committed.store(false,std::memory_order_release);
         storage.section.reset();storage.address=0;storage.decommitted=true;
         total+=std::min(release.bytes,UINT64_MAX-total);
     }

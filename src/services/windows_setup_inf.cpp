@@ -1,10 +1,13 @@
 #include "ansi_codepage.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_paths.hpp"
+#include "x64arm/windows_system_paths.hpp"
 #include "x64arm/unicode.hpp"
 #include "setup_driver_store.hpp"
 #include "windows_sddl.hpp"
 #include "x64arm/security_access.hpp"
+#include "x64arm/registry_store.hpp"
+#include "registry_text_view.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <map>
@@ -22,7 +25,7 @@ namespace x64arm {
 struct SetupInfState {
     struct Part {std::u16string text;bool quoted{};};
     using Field=std::vector<Part>;
-    struct Line {Field key;bool keyed{};std::vector<Field> fields;};
+    struct Line {Field key;bool keyed{};std::vector<Field> fields,additional_keys;};
     struct Section {std::u16string name;std::vector<Line> lines;};
     struct File {std::u16string path;std::uint32_t style{};std::map<std::u16string,Section> sections;std::vector<std::u16string> order;};
     // dirids：SetupSetDirectoryId 設定的使用者 DIRID（0x8000 以上）；field_cache：pSetupGetField 回傳的欄位複本（附加檔案、區段、行、欄位 → 程序堆積位址），關閉 INF 時釋放。
@@ -105,7 +108,12 @@ State::File parse_file(std::u16string path,std::span<const std::uint8_t> bytes,s
         if(!current.empty()){
             State::Line entry;bool in_quote=false;std::size_t equal=std::u16string::npos;
             for(std::size_t i=0;i<line.size();++i){if(line[i]==u'"')in_quote=!in_quote;else if(line[i]==u'=' && !in_quote){equal=i;break;}}
-            if(equal!=std::u16string::npos){auto key=split_fields(std::u16string_view(line).substr(0,equal));entry.key=key.empty()?State::Field{}:key.front();entry.keyed=true;entry.fields=split_fields(std::u16string_view(line).substr(equal+1));}
+            if(equal!=std::u16string::npos){
+                auto keys=split_fields(std::u16string_view(line).substr(0,equal));
+                entry.key=std::move(keys.front());entry.keyed=true;
+                if(keys.size()>1)entry.additional_keys.assign(std::make_move_iterator(keys.begin()+1),std::make_move_iterator(keys.end()));
+                entry.fields=split_fields(std::u16string_view(line).substr(equal+1));
+            }
             else entry.fields=split_fields(line);
             file.sections[current].lines.push_back(std::move(entry));
         }
@@ -118,8 +126,16 @@ State::File parse_file(std::u16string path,std::span<const std::uint8_t> bytes,s
 }
 }
 
+#include "windows_advpack_delnode.inc"
+
 std::span<const WindowsServiceDescriptor> setup_inf_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
+        {"advpack.dll","OpenINFEngine",5,0,0,4},{"advpack.dll","OpenINFEngineA",5,0,0,4},{"advpack.dll","OpenINFEngineW",5,0,0,4},
+        {"advpack.dll","CloseINFEngine",1},
+        {"advpack.dll","DelNode",2},{"advpack.dll","DelNodeA",2},{"advpack.dll","DelNodeW",2},
+        {"advpack.dll","DelNodeRunDLL32",4},{"advpack.dll","DelNodeRunDLL32A",4},{"advpack.dll","DelNodeRunDLL32W",4},
+        {"advpack.dll","TranslateInfString",8,0,0,0x20},{"advpack.dll","TranslateInfStringA",8,0,0,0x20},{"advpack.dll","TranslateInfStringW",8,0,0,0x20},
+        {"advpack.dll","TranslateInfStringEx",8,0,0,0x20},{"advpack.dll","TranslateInfStringExA",8,0,0,0x20},{"advpack.dll","TranslateInfStringExW",8,0,0,0x20},
         {"setupapi.dll","SetupOpenInfFileA",4,0,0,4},{"setupapi.dll","SetupOpenInfFileW",4,0,0,4},{"setupapi.dll","SetupOpenAppendInfFileA",3},{"setupapi.dll","SetupOpenAppendInfFileW",3},
         {"setupapi.dll","SetupOpenMasterInf",0},{"setupapi.dll","SetupCloseInfFile",1},{"setupapi.dll","SetupEnumInfSectionsA",5,0,0,0xa},{"setupapi.dll","SetupEnumInfSectionsW",5,0,0,0xa},
         {"setupapi.dll","SetupFindFirstLineA",4},{"setupapi.dll","SetupFindFirstLineW",4},{"setupapi.dll","SetupFindNextLine",2},{"setupapi.dll","SetupFindNextMatchLineA",3},{"setupapi.dll","SetupFindNextMatchLineW",3},
@@ -238,6 +254,25 @@ std::optional<std::uint32_t> WindowsServices::invoke_setup_inf(GuestState& state
     const auto read_text=[&](std::uint64_t pointer)->std::u16string{if(!pointer)return {};return wide?read_utf16(memory,GuestAddress{pointer},32768):ansi_to_utf16(read_ansi(memory,pointer,32768));};
     const auto environment_value=[&](std::u16string_view key){for(const auto& [entry_key,entry]:runtime_.environment)if(fold(entry_key)==fold(std::u16string(key)))return entry.second;return std::u16string{};};
     const auto full_path=[&](const std::u16string& path){return full_windows_environment_path(path,runtime_.current_directory,runtime_.environment);};
+    if(name.starts_with("DelNode")){
+        try{
+            const bool command=name.starts_with("DelNodeRunDLL32");
+            auto path=read_text(arg(command?2:0));
+            auto flags=command?0U:static_cast<std::uint32_t>(arg(1));
+            if(command){
+                const auto fields=split_fields(path);
+                const auto value=[&](const State::Field& field){std::u16string text;for(const auto& part:field)text+=part.text;return text;};
+                path=value(fields.front());
+                if(fields.size()>1)flags=advpack_delnode::decimal_flags(value(fields[1]));
+            }
+            if(path.empty())return finish(0x80004005U);
+            if(path.starts_with(u"\\\\?\\UNC\\"))path=u"\\\\"+path.substr(8);
+            else if(path.starts_with(u"\\\\?\\") && windows_dos_path_type(path.substr(4))==WindowsDosPathType::DriveAbsolute)path.erase(0,4);
+            return finish(advpack_delnode::erase(filesystem_,full_path(path),flags)?0:0x80004005U);
+        }catch(const MemoryFault&){return finish(0x80004003U);}
+        catch(const std::invalid_argument&){return finish(0x80004005U);}
+        catch(const std::bad_alloc&){return finish(0x8007000eU);}
+    }
     const auto exists=[&](const std::u16string& path){const auto info=filesystem_.information(utf16_to_utf8(path));return !info.error && !(info.metadata.attributes&0x10U);};
     // 不含路徑分隔字元的名稱依序找 %windir%\inf 與 %windir%\system32；其餘依目前目錄解析。
     const auto locate=[&](const std::u16string& file)->std::u16string{
@@ -299,7 +334,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_setup_inf(GuestState& state
         }
         return result;
     };
-    const auto field_text=[&](const State::Handle& handle,const State::File& file,const State::Field& field){std::u16string text;for(const auto& part:field)text+=part.quoted?part.text:substitute(handle,file,part.text);return text;};
+    const auto field_text=[&](const State::Handle& handle,const State::File& file,const State::Field& field,bool translate_quoted=false){std::u16string text;for(const auto& part:field)text+=part.quoted && !translate_quoted?part.text:substitute(handle,file,part.text);return text;};
     // INFCONTEXT 版面：Inf、CurrentInf（附加檔案序號＋1）、Section、Line。
     struct Context {std::uint64_t inf{};std::size_t file{};std::uint32_t section{},line{};};
     const auto read_context=[&](std::uint64_t pointer){Context context;context.inf=memory.load(GuestAddress{pointer},width);context.file=static_cast<std::size_t>(memory.load(GuestAddress{pointer+unit},width));context.section=static_cast<std::uint32_t>(memory.load(GuestAddress{pointer+2*unit},32));context.line=static_cast<std::uint32_t>(memory.load(GuestAddress{pointer+2*unit+4},32));
@@ -327,7 +362,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_setup_inf(GuestState& state
         if(static_cast<std::uint32_t>(size)<required)return fail(122);memory.write(GuestAddress{buffer},bytes);return succeed();
     };
     const auto multi=[&](const std::vector<std::u16string>& items){std::u16string text;for(const auto& item:items){text+=item;text.push_back(0);}if(items.empty())text.push_back(0);std::vector<std::uint8_t> bytes;if(wide){bytes=utf16_bytes(text);}else {const auto ansi=utf16_to_ansi(text);bytes.assign(ansi.begin(),ansi.end());bytes.push_back(0);}return bytes;};
-    const auto open_handle=[&](State::File file){std::uint64_t value=0;while(!value || handles.contains(value)){value=allocate_heap(memory,16);if(!value)throw Failure{8};}State::Handle handle;handle.files.push_back(std::move(file));handles.emplace(value,std::move(handle));return value;};
+    const auto publish_handle=[&](State::Handle handle){
+        std::uint64_t value=0;
+        while(!value || handles.contains(value)){value=allocate_heap(memory,16);if(!value)throw Failure{8};}
+        try{handles.emplace(value,std::move(handle));}catch(...){(void)free_heap(memory,value,state);throw;}
+        return value;
+    };
+    const auto open_handle=[&](State::File file){State::Handle handle;handle.files.push_back(std::move(file));return publish_handle(std::move(handle));};
+    const auto close_handle=[&](std::uint64_t value){
+        const auto found=handles.find(value);if(found==handles.end())return;
+        for(const auto& [field,copy]:found->second.field_cache){(void)field;(void)free_heap(memory,copy,state);}
+        handles.erase(found);(void)free_heap(memory,value,state);
+    };
     const auto version_value=[&](const State::Handle& handle,const State::File& file,std::u16string_view key)->std::optional<std::u16string>{
         const auto found=file.sections.find(u"version");if(found==file.sections.end())return std::nullopt;
         for(const auto& line:found->second.lines)if(line.keyed && fold(key_text(line))==key){std::u16string text;for(std::size_t i=0;i<line.fields.size();++i){if(i)text+=u',';text+=field_text(handle,file,line.fields[i]);}return text;}
@@ -359,6 +405,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_setup_inf(GuestState& state
     };
     // 提示與錯誤對話框回傳 DPROMPT_*：一般失敗為 DPROMPT_CANCEL，記憶體不足為 DPROMPT_OUTOFMEMORY。
     const bool failure_dialog=name.starts_with("SetupPromptForDisk") || name.starts_with("SetupCopyError") || name.starts_with("SetupDeleteError") || name.starts_with("SetupRenameError");
+#include "windows_advpack_inf.inc"
     try{
         if(name=="SetupOpenInfFileA" || name=="SetupOpenInfFileW" || name=="SetupOpenMasterInf"){
             // (FileName, InfClass, InfStyle, ErrorLine)：INF_STYLE_OLDNT＝1、INF_STYLE_WIN4＝2，快取旗標不影響結果。
@@ -391,7 +438,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_setup_inf(GuestState& state
             for(auto& file:files)handle.files.push_back(std::move(file));
             return succeed();
         }
-        if(name=="SetupCloseInfFile"){if(const auto found=handles.find(arg(0));found!=handles.end()){for(const auto& [field,copy]:found->second.field_cache){(void)field;(void)free_heap(memory,copy,state);}handles.erase(found);(void)free_heap(memory,arg(0),state);}return finish(0);}
+        if(name=="SetupCloseInfFile"){close_handle(arg(0));return finish(0);}
         if(name.starts_with("SetupEnumInfSections")){
             // (InfHandle, Index, Buffer, Size, SizeNeeded)：依首次出現的順序列出全部附加 INF 的區段名稱。
             auto& handle=find_handle(arg(0));std::vector<std::u16string> seen,names;

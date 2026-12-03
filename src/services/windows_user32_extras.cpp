@@ -4,6 +4,7 @@
 #include "x64arm/unicode.hpp"
 #include <cmath>
 #include "shared_window_order.hpp"
+#include "gui_listbox_scroll.hpp"
 #include "gui_message_contract.hpp"
 
 // user32 補充家族：舊式掛鉤、MessageBoxEx、非同步顯示、輸入狀態、視窗模組路徑、DPI 程序查詢與主控執行緒行為。
@@ -17,6 +18,7 @@ std::span<const WindowsServiceDescriptor> user32_extra_service_descriptors(){
         {"user32.dll","ShowWindowAsync",2,0,0,0x2},{"user32.dll","CloseWindow",1},{"user32.dll","GetInputState",0},
         {"user32.dll","GetWindowModuleFileName",3,0,0,0x4},{"user32.dll","GetWindowModuleFileNameA",3,0,0,0x4},{"user32.dll","GetWindowModuleFileNameW",3,0,0,0x4},
         {"user32.dll","SetMessageQueue",1,0,0,0x1},{"user32.dll","IsImmersiveProcess",1},{"user32.dll","GetSystemDpiForProcess",1},
+        {"user32.dll","GetProcessUIContextInformation",2},{"win32u.dll","NtUserGetProcessUIContextInformation",2},
         {"user32.dll","GetThreadDpiHostingBehavior",0},{"user32.dll","GetWindowDpiHostingBehavior",1},{"user32.dll","SetThreadDpiHostingBehavior",1,0,0,0x1},
         // 視窗屬性列舉、執行緒 GUI 狀態、標題列、視窗字組、說明 ID、內部文字、切換與排列、圖示資訊、手勢設定、Shell 視窗與舊式 IME。
         {"user32.dll","EnumPropsA",2},{"user32.dll","EnumPropsW",2},{"user32.dll","EnumPropsExA",3},{"user32.dll","EnumPropsExW",3},
@@ -36,6 +38,20 @@ std::span<const WindowsServiceDescriptor> user32_extra_service_descriptors(){
 }
 std::optional<std::uint32_t> WindowsServices::invoke_user32_extra(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const auto name=service.symbol;
+    if(name=="GetListBoxInfo"){
+        if(invoke_remote_gui(state,memory,service))return std::nullopt;
+        const WindowsCall call(state,memory,service);
+        const auto window=gui_.windows.find(call(0));
+        if(window!=gui_.windows.end() && gui_control_class(window->second)==u"listbox"){
+            call.return_to(state,listbox_page_size(window->second));
+            return std::nullopt;
+        }
+        if(window==gui_.windows.end() && !shared_gui_window(call(0),false)){
+            last_error_=1400;
+            call.return_to(state,0);
+            return std::nullopt;
+        }
+    }
     // 會傳送視窗訊息或呼叫客體回呼的項目經協程續行。
     if(name=="NtUserSetWindowLong" || name=="NtUserSetWindowLongPtr" ||
        name=="NtUserSetClassLong" || name=="NtUserSetClassLongPtr"){
@@ -80,7 +96,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_user32_extra(GuestState& st
             const WindowsCall call(s,m,service);const auto symbol=service.symbol;
             const auto user=[&](std::string_view target){const auto stub=host_service_stub("user32.dll",target);return stub.value?stub.value:resolve("user32.dll",target).value;};
             const auto done=[&](std::uint64_t value){call.return_to(s,value);return std::optional<std::uint32_t>{};};
-            if(symbol=="GetListBoxInfo")co_return done(co_await service_callback::call(user("SendMessageW"),{call(0),0x1b2,0,0})); // LB_GETLISTBOXINFO
+            if(symbol=="GetListBoxInfo"){
+                // 自訂控制項可用 LB_GETLISTBOXINFO 回傳自己的版面資料。
+                const auto rows=co_await service_callback::call(user("SendMessageW"),{call(0),0x1b2,0,0});
+                co_return done(static_cast<std::uint32_t>(rows));
+            }
             if(symbol=="SwitchToThisWindow"){
                 // 最小化時先還原，再帶到前景。
                 const auto window=gui_.windows.find(call(0));if(window==gui_.windows.end()){last_error_=1400;co_return done(0);}
@@ -218,10 +238,21 @@ std::optional<std::uint32_t> WindowsServices::invoke_user32_extra(GuestState& st
                          {window->second.instance,arg(1),u32(2)}));
     }
     if(name=="SetMessageQueue")return done(u32(0)?1U:0U); // 32 位元 Windows 的訊息佇列自動擴充；此函式只為相容保留
-    if(name=="IsImmersiveProcess"){
-        // 引擎只執行傳統桌面程式；有效程序 handle 回 FALSE，無效 handle 設 ERROR_INVALID_HANDLE。
-        if(arg(0)!=(x86_?UINT32_MAX:UINT64_MAX) && !process_handle_pid(arg(0),0x1000U)){last_error_=6;return done(0);}
-        last_error_=0;return done(0);
+    if(name=="IsImmersiveProcess" || name=="GetProcessUIContextInformation" || name=="NtUserGetProcessUIContextInformation"){
+        const auto process=arg(0);
+        if(!process_handle_pid(process,0x1000U) && !process_handle_pid(process,0x400U)){
+            last_error_=process_handle_pid(process,0)?5U:6U;
+            return done(0);
+        }
+        // 目前的程序啟動器建立傳統桌面程序。AppContainer 是權杖隔離屬性，不改變 UI 類型。
+        if(name=="IsImmersiveProcess"){last_error_=0;return done(0);}
+        try{
+            const GuestAddress output{arg(1)};
+            memory.check(output,8,Access::Write);
+            // PROCESS_UICONTEXT_DESKTOP 與 PROCESS_UIF_NONE 各佔一個 DWORD，兩種 ABI 佈局相同。
+            memory.store(output,64,0);
+        }catch(const MemoryFault&){last_error_=998;return done(0);}
+        return done(1);
     }
     if(name=="GetSystemDpiForProcess"){
         if(arg(0) && arg(0)!=(x86_?UINT32_MAX:UINT64_MAX) && !process_handle_pid(arg(0),0x1000U))return done(0);

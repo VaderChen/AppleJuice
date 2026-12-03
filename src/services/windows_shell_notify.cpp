@@ -1,5 +1,6 @@
 #include "ansi_codepage.hpp"
 #include "x64arm/windows_services.hpp"
+#include "shell_pidl_walk.h"
 #include "x64arm/windows_paths.hpp"
 #include "x64arm/windows_security_attributes.hpp"
 #include "x64arm/unicode.hpp"
@@ -75,7 +76,9 @@ void WindowsServices::retain_shell_callback(CallbackFrame& frame,const GuestCall
 void WindowsServices::finish_shell_callbacks(GuestMemory& memory,const CallbackFrame& frame) {
     for(const auto token:frame.shell_deliveries){const auto found=gui_.shell_deliveries.find(token);if(found!=gui_.shell_deliveries.end() && found->second.active)--found->second.active;release_shell_delivery(memory,token);}
 }
-void WindowsServices::shell_notify(GuestMemory& memory,std::uint32_t event,const std::array<std::u16string,2>& paths,bool interrupt,std::vector<GuestCallback>* flush,std::uint32_t target,bool notify_children) {
+void WindowsServices::shell_notify(GuestMemory& memory,std::uint32_t event,const std::array<std::u16string,2>& paths,bool interrupt,
+                                  std::vector<GuestCallback>* flush,std::uint32_t target,bool notify_children,
+                                  const std::array<std::vector<std::uint8_t>,2>& idlists) {
     // 顯式通知也必須看見在它之前提交的註冊；節點轉移不重新配置。
     gui_.shell_registrations.merge(gui_.pending_shell_registrations);
     if(interrupt && !gui_.shell_watch_suspensions.empty()){
@@ -99,9 +102,17 @@ void WindowsServices::shell_notify(GuestMemory& memory,std::uint32_t event,const
         const unsigned unit=x86_?4:8;const std::uint8_t bits=x86_?32:64;
         try{
             delivery.array=allocate_heap(memory,unit*2);if(!delivery.array){last_error_=8;continue;}delivery.allocations.push_back(delivery.array);
-            for(unsigned n=0;n<2;++n){std::uint64_t pidl=0;if(!paths[n].empty()){
-                pidl=shell_make_pidl(memory,paths[n]);if(!pidl)throw std::bad_alloc();delivery.allocations.push_back(pidl);
-            }memory.store(GuestAddress{delivery.array+n*unit},bits,pidl);}
+            for(unsigned n=0;n<2;++n){
+                std::uint64_t pidl=0;
+                if(!idlists[n].empty()){
+                    pidl=allocate_heap(memory,idlists[n].size());if(!pidl)throw std::bad_alloc();
+                    delivery.allocations.push_back(pidl);memory.write(GuestAddress{pidl},idlists[n]);
+                    if(!paths[n].empty())gui_.shell_pidls.emplace(pidl,paths[n]);
+                }else if(!paths[n].empty()){
+                    pidl=shell_make_pidl(memory,paths[n]);if(!pidl)throw std::bad_alloc();delivery.allocations.push_back(pidl);
+                }
+                memory.store(GuestAddress{delivery.array+n*unit},bits,pidl);
+            }
             const auto token=delivery.shared?runtime_.allocate_wait_handle():delivery.array;
             const auto wp=token;const auto lp=delivery.shared?process_id():delivery.event;
             delivery.consumed=flush!=nullptr;gui_.shell_deliveries.emplace(token,std::move(delivery));
@@ -273,12 +284,26 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell_notification(GuestSta
             const auto event=u32(0),flags=u32(1),type=symbol=="SHChangeNotifyReceive"?0U:flags&0xffU;
             if(!event || (flags&~0x130ffU) || (flags&0x3000U)==0x2000)return fail(87);if(type!=0 && type!=1 && type!=5)return fail(50);
             std::array<std::u16string,2> paths;
+            std::array<std::vector<std::uint8_t>,2> idlists;
             for(unsigned n=0;n<2;++n)if(arg(n+2)){
-                if(type==0){const auto item=gui_.shell_pidls.find(arg(n+2));if(item==gui_.shell_pidls.end() || !allocations_.contains(item->first))return fail(87);paths[n]=item->second;}
-                else paths[n]=canonical(type==5?read_utf16(memory,GuestAddress{arg(n+2)}):ansi_to_utf16(read_ansi(memory,arg(n+2))));
+                if(type==0){
+                    // IDLIST 可攜帶圖示索引等命名空間資料，接收端須取得同一份內容的獨立副本。
+                    const auto item=arg(n+2);
+                    try{
+                        const auto size=shell_pidl_walk(&memory,item,ShellPidlSize,[](void* ctx,unsigned long long at)->unsigned{
+                            return static_cast<std::uint16_t>(static_cast<GuestMemory*>(ctx)->load(GuestAddress{at},16));
+                        });
+                        if(!size || size>UINT32_MAX)return fail(87);
+                        memory.check(GuestAddress{item},size,Access::Read);
+                        idlists[n].resize(size);memory.read(GuestAddress{item},idlists[n]);
+                    }catch(const MemoryFault&){return fail(87);}
+                    if(auto path=shell_pidl_path(memory,item))paths[n]=std::move(*path);
+                    continue;
+                }
+                paths[n]=canonical(type==5?read_utf16(memory,GuestAddress{arg(n+2)}):ansi_to_utf16(read_ansi(memory,arg(n+2))));
                 if(paths[n].empty() || paths[n].size()>=260)return fail(87);
             }
-            std::vector<GuestCallback> callbacks;shell_notify(memory,event,paths,(event&interrupt_event)!=0,(flags&0x3000U)==0x1000?&callbacks:nullptr,0,(flags&0x10000U)!=0);
+            std::vector<GuestCallback> callbacks;shell_notify(memory,event,paths,(event&interrupt_event)!=0,(flags&0x3000U)==0x1000?&callbacks:nullptr,0,(flags&0x10000U)!=0,idlists);
             if(!callbacks.empty()){start_callbacks(state,memory,std::move(callbacks),Continuation::Return,0);return std::nullopt;}return finish(0);
         }
         throw HostCallFault("未知 Shell 通知入口");

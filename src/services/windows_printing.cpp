@@ -2,11 +2,13 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/native_pdf.hpp"
 #include "x64arm/windows_printing.hpp"
+#include "x64arm/windows_metafile.hpp"
 #include "x64arm/windows_transform.hpp"
 #include "x64arm/unicode.hpp"
 #include "x64arm/registry_store.hpp"
 #include "x64arm/windows_security_attributes.hpp"
 #include "printer_forms.hpp"
+#include "spoolss_pack_guest_memory.hpp"
 #include "service_callback_task.hpp"
 #include <algorithm>
 #include <chrono>
@@ -14,12 +16,36 @@
 #include <ctime>
 namespace x64arm {
 struct PrintingState {
+    using SpoolBytes = std::vector<std::uint8_t>;
+    struct Reader {
+        struct Mode { unsigned first_page; std::size_t offset, length; std::uint64_t guest; };
+        std::shared_ptr<const SpoolBytes> spool;
+        std::uint64_t dc{};
+        std::size_t cursor{}, pending_offset{}, pending_length{};
+        unsigned pages{};
+        std::vector<Mode> modes;
+        std::vector<std::size_t> page_records;
+        unsigned index_pages(unsigned through);
+        Mode& mode_at(unsigned page) {
+            const auto next=std::upper_bound(modes.begin(),modes.end(),page,
+                [](unsigned value,const Mode& mode){return value<mode.first_page;});
+            return *std::prev(next);
+        }
+    };
+    std::map<std::uint64_t,Reader> readers;
+    std::uint64_t spool_heap{};
     struct Device : PrinterSettings {
         bool information{};
         std::uint64_t bitmap{},abort_proc{},spool_owner{};unsigned job{},pending{};bool active{},page{},cancelled{};
         bool legacy{},implicit_page{},banding{};
         std::uint32_t access{8};std::u16string datatype{u"RAW"},default_datatype{u"RAW"};
-        std::vector<std::uint8_t> spool;std::vector<std::size_t> page_ends;bool explicit_pages{};
+        // 工作佇列與已開啟的讀取器共用同一串流；重用印表機控制代碼時配置新的工作資料。
+        std::shared_ptr<SpoolBytes> spool=std::make_shared<SpoolBytes>();
+        void reset_spool() {
+            if(spool.use_count()==1)spool->clear();
+            else spool=std::make_shared<SpoolBytes>();
+        }
+        std::vector<std::size_t> page_ends;bool explicit_pages{};
         std::string output;std::u16string title;std::uint64_t submitted{};std::vector<GuiBitmap> pages;std::uint64_t bytes{};
         // 佇列控制：SetJob 的暫停（JOB_STATUS_PAUSED）與保留旗標、優先權；AddJob 的暫存檔路徑；GetSpoolFileHandle 的暫存檔與已提交位元組；
         // 「印表機名稱,Job n」開啟的工作控制代碼與其讀取位置。
@@ -51,6 +77,58 @@ struct PrintingState {
     std::u16string comment{u"CoreGraphics PDF"},location;std::optional<PrinterSettings> defaults;
     std::uint64_t form_poll_time{};
 };
+unsigned PrintingState::Reader::index_pages(unsigned through) {
+    const auto data=std::span(*spool);
+    const auto little=[&](std::size_t pos,unsigned width) {
+        std::uint32_t value=0;
+        for(unsigned i=0;i<width;++i)value|=std::uint32_t(data[pos+i])<<(8*i);
+        return value;
+    };
+    while(pages<through){
+        if(cursor>data.size() || data.size()-cursor<8)return 38; // ERROR_HANDLE_EOF，後續可接續寫入。
+        const auto type=little(cursor,4);
+        const std::size_t bytes=little(cursor+4,4);
+        if(!cursor){
+            if(type!=0x10000 || bytes<16 || bytes%4)return 13;
+            if(bytes>data.size())return 38;
+            cursor=bytes;
+            continue;
+        }
+        const auto payload=cursor+8;
+        const auto padded=(bytes+std::size_t{3})&~std::size_t{3};
+        if(padded>data.size()-payload)return 38;
+        if(type==3){ // EMRI_DEVMODE
+            if(bytes<72)return 13;
+            const auto standard=little(payload+68,2),extra=little(payload+70,2);
+            if(standard<72 || standard+extra>bytes)return 13;
+            pending_offset=payload;
+            pending_length=standard+extra;
+        }
+        const bool legacy_page=type==1 || (type>=9 && type<=11);
+        const bool page_offset=type==13 || type==14;
+        if(legacy_page || type==12){
+            const auto emf=data.subspan(payload,bytes);
+            try{
+                emf_walk_records(emf,emf.size(),emf.size()/8,[&](std::size_t at,unsigned size,unsigned record){
+                    if(record==14 && emf_get(emf,at+size-4)!=size)throw std::invalid_argument("EMF EOF 長度不符");
+                });
+            }catch(const std::invalid_argument&){return 13;}
+            // 按記錄起點建索引，避免另一個頁面的資料內容被誤判為頂層 EMFSPOOL 記錄。
+            if(page_records.empty() || page_records.back()!=cursor)page_records.push_back(cursor);
+        }else if(page_offset){
+            if(bytes!=8)return 13;
+            const auto distance=std::uint64_t(little(payload,4))|(std::uint64_t(little(payload+4,4))<<32);
+            if(!distance || distance>cursor || !std::binary_search(page_records.begin(),page_records.end(),cursor-distance))return 13;
+        }
+        if(legacy_page || page_offset){
+            if(modes.back().offset!=pending_offset)
+                modes.push_back({pages+1,pending_offset,pending_length,0});
+            ++pages;
+        }
+        cursor=payload+padded;
+    }
+    return 0;
+}
 std::vector<PrinterSettings> WindowsServices::available_printer_settings(unsigned& error){
     RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);
     error=transaction.error;if(error)return {};
@@ -137,11 +215,17 @@ std::span<const WindowsServiceDescriptor> printing_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"win32u.dll","NtGdiStartDoc",4},{"win32u.dll","NtGdiStartPage",1},{"win32u.dll","NtGdiEndPage",1},
         {"win32u.dll","NtGdiEndDoc",1},{"win32u.dll","NtGdiAbortDoc",1},{"win32u.dll","NtGdiCancelDC",1},{"win32u.dll","NtGdiResetDC",5},
+        {"gdi32.dll","GdiGetSpoolFileHandle",3},{"gdi32.dll","GdiGetDC",1},
+        {"gdi32.dll","GdiGetDevmodeForPage",4},{"gdi32.dll","GdiDeleteSpoolFileHandle",1},
         {"gdi32.dll","StartDocA",2},{"gdi32.dll","StartDocW",2},{"gdi32.dll","StartPage",1},{"gdi32.dll","EndPage",1},{"gdi32.dll","EndDoc",1},{"gdi32.dll","AbortDoc",1},{"gdi32.dll","CancelDC",1},{"gdi32.dll","SetAbortProc",2},
         {"winspool.drv","GetDefaultPrinterA",2},{"winspool.drv","GetDefaultPrinterW",2},
         {"winspool.drv","EnumFormsA",6},{"winspool.drv","EnumFormsW",6},{"winspool.drv","GetFormA",6},{"winspool.drv","GetFormW",6},
         {"winspool.drv","AddFormA",3},{"winspool.drv","AddFormW",3},{"winspool.drv","SetFormA",4},{"winspool.drv","SetFormW",4},{"winspool.drv","DeleteFormA",2},{"winspool.drv","DeleteFormW",2},
         {"spoolss.dll","EnumFormsA",6},{"spoolss.dll","EnumFormsW",6},{"spoolss.dll","GetFormA",6},{"spoolss.dll","GetFormW",6},
+        {"spoolss.dll","DllAllocSplMem",1,0,0,1},{"spoolss.dll","DllFreeSplMem",1},
+        {"spoolss.dll","ReallocSplMem",3,0,0,6},{"spoolss.dll","AllocSplStr",1},
+        {"spoolss.dll","DllFreeSplStr",1},{"spoolss.dll","ReallocSplStr",2},
+        {"spoolss.dll","PackStrings",4},
         {"spoolss.dll","AddFormA",3},{"spoolss.dll","AddFormW",3},{"spoolss.dll","SetFormA",4},{"spoolss.dll","SetFormW",4},{"spoolss.dll","DeleteFormA",2},{"spoolss.dll","DeleteFormW",2},
         {"winspool.drv","EnumPrintersA",7},{"winspool.drv","EnumPrintersW",7},{"winspool.drv","OpenPrinterA",3},{"winspool.drv","OpenPrinterW",3},{"winspool.drv","ClosePrinter",1},
         {"winspool.drv","GetPrinterA",5},{"winspool.drv","GetPrinterW",5},{"winspool.drv","GetPrinterDriverA",6},{"winspool.drv","GetPrinterDriverW",6},
@@ -264,7 +348,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi_escape(GuestState& stat
     catch(const std::bad_alloc&){return finish(UINT32_MAX,8);}
 }
 std::optional<std::uint32_t> WindowsServices::invoke_printing(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
-    if(service.family=="winspool.drv" || service.family=="spoolss.dll")return invoke_spooler(state,memory,service);
+    if(service.family=="winspool.drv" || service.family=="spoolss.dll" || service.symbol.starts_with("Gdi"))return invoke_spooler(state,memory,service);
     const WindowsCall arg(state,memory,service);auto name=service.symbol;
     const bool native=service.family=="win32u.dll";
     if(native){
@@ -350,7 +434,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_printing(GuestState& state,
                 for(const auto& queued:printing_->queue)if(queued.job==assigned)return failure(170);
                 for(const auto& [handle,target]:printing_->handles){
                     if(!target.active || target.job!=assigned)continue;
-                    if(target.cancelled || target.datatype!=u"RAW" || !target.spool.empty() ||
+                    if(target.cancelled || target.datatype!=u"RAW" || !target.spool->empty() ||
                        !target.spool_path.empty() || target.spool_handle || target.explicit_pages)return failure(170);
                     owner=handle;
                     break;
@@ -414,7 +498,7 @@ std::optional<std::uint32_t> WindowsServices::finish_print_operation(GuestState&
                 auto* target=printing_->spool_target(device);
                 if(!target || target->cancelled)return finish(UINT32_MAX,995);
                 target->page_ends.assign(device.pages.size(),bytes.size());
-                target->bytes=bytes.size();target->spool=std::move(bytes);
+                target->bytes=bytes.size();*target->spool=std::move(bytes);
                 device.spool_owner=0;
             }else{
                 auto file=filesystem_.open_host(device.output,0x40000000,2,0,1);
@@ -476,17 +560,86 @@ std::optional<std::uint32_t> WindowsServices::invoke_spooler(GuestState& state,G
     const auto d=[&](unsigned index){return static_cast<std::uint32_t>(arg(index));};
     const auto finish=[&](std::uint64_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
     const auto fail=[&](unsigned error){last_error_=error;return finish(name.starts_with("DocumentProperties") || name.starts_with("DeviceCapabilities")?UINT32_MAX:name=="FindFirstPrinterChangeNotification"?(x86_?UINT32_MAX:UINT64_MAX):0);};
+    if(name=="PackStrings")return finish(spool_pack_guest_strings(memory,x86_,arg(0),arg(1),arg(2),arg(3)));
     const auto string=[&](std::uint64_t at){return at?(wide?read_utf16(memory,GuestAddress{at}):ansi_to_utf16(read_ansi(memory,at))):std::u16string{};};
     const auto datatype=[&](std::u16string value){for(auto& c:value)if(c>=u'a' && c<=u'z')c-=32;return value;};
     const auto printer_name=[&](std::uint64_t at){auto value=string(at);for(auto& c:value)if(c>=u'A' && c<=u'Z')c+=32;return value==u"win64 pdf";};
     const bool available=native_gui_ && runtime_.network.external_io;
     if(!printing_)printing_=std::make_shared<PrintingState>();
+    if(service.family=="spoolss.dll" && (name.ends_with("SplMem") || name.ends_with("SplStr"))){
+        auto& heap=printing_->spool_heap;
+        const auto allocate=[&](std::uint64_t bytes){
+            if(!runtime_.private_heaps.contains(heap))heap=nested_service(state,memory,"kernel32.dll","HeapCreate",{0,0,0});
+            // 共用的客體配置器會將新配置及重用的區塊清零。
+            return heap?allocate_heap(memory,bytes,heap):UINT64_C(0);
+        };
+        const auto owns=[&](std::uint64_t pointer){
+            const auto found=runtime_.heap_owners.find(pointer);
+            return found!=runtime_.heap_owners.end() && found->second==heap;
+        };
+        if(name=="DllFreeSplMem" || name=="DllFreeSplStr"){
+            const auto pointer=arg(0);
+            if(!pointer)return finish(name=="DllFreeSplMem");
+            return finish(owns(pointer) && free_heap(memory,pointer,state));
+        }
+        if(name=="DllAllocSplMem")return finish(allocate(d(0)));
+        if(name=="ReallocSplMem"){
+            const auto old=arg(0);
+            const auto bytes=d(2),copy_bytes=std::min(d(1),bytes);
+            if(old && (!owns(old) || copy_bytes>allocations_.at(old)))return fail(87);
+            const auto replacement=allocate(bytes);
+            if(replacement && old){
+                try{
+                    if(copy_bytes)memory.move(GuestAddress{replacement},GuestAddress{old},copy_bytes);
+                }catch(...){free_heap(memory,replacement,state);throw;}
+                free_heap(memory,old,state);
+            }
+            return finish(replacement);
+        }
+        const bool replace_string=name=="ReallocSplStr";
+        const auto slot=replace_string?arg(0):0;
+        std::uint64_t old=0;
+        if(replace_string){
+            old=memory.load(GuestAddress{slot},width);
+            memory.check(GuestAddress{slot},unit,Access::Write);
+            if(old && !owns(old))return fail(87);
+        }
+        const auto source=arg(replace_string?1:0);
+        std::uint64_t replacement=0;
+        if(source){
+            const auto text=read_utf16(memory,GuestAddress{source},memory.limit()/2);
+            const auto bytes=(text.size()+1)*sizeof(char16_t);
+            replacement=allocate(bytes);
+            if(replacement){
+                try{memory.write(GuestAddress{replacement},{reinterpret_cast<const std::uint8_t*>(text.c_str()),bytes});}
+                catch(...){free_heap(memory,replacement,state);throw;}
+            }
+        }
+        if(name=="AllocSplStr")return finish(replacement);
+        memory.store(GuestAddress{slot},width,replacement);
+        if(old)free_heap(memory,old,state);
+        return finish(1);
+    }
     if(name.find("PrinterData")!=std::string_view::npos || name.starts_with("EnumPrinterKey") || name.starts_with("DeletePrinterKey"))return invoke_printer_data(state,memory,service);
     const auto copy=[&](const PrinterBuffer& buffer,std::uint64_t target,std::uint64_t capacity,std::uint64_t needed){if(!needed)return fail(87);memory.store(GuestAddress{needed},32,buffer.bytes.size());if(capacity<buffer.bytes.size())return fail(122);if(!target && !buffer.bytes.empty())return fail(87);if(!buffer.bytes.empty())memory.write(GuestAddress{target},buffer.bytes);return finish(1);};
     // 本程序的列印工作：進行中（GDI DC 與 winspool 控制代碼）與佇列中的工作，依工作編號排序。
     const auto all_jobs=[&]{std::vector<PrintingState::Device*> jobs;for(auto* list:{&printing_->devices,&printing_->handles})for(auto& [handle,device]:*list){(void)handle;if(device.active && !device.spool_owner)jobs.push_back(&device);}
         for(auto& device:printing_->queue)jobs.push_back(&device);std::sort(jobs.begin(),jobs.end(),[](const auto* a,const auto* b){return a->job<b->job;});return jobs;};
     const auto print_job=[&](unsigned id)->PrintingState::Device*{for(auto* device:all_jobs())if(device->job==id)return device;return nullptr;};
+    const auto document_job=[&](std::u16string text)->PrintingState::Device* {
+        constexpr std::u16string_view prefix=u"win64 pdf,job ";
+        text=printer_forms::fold(std::move(text));
+        if(!text.starts_with(prefix) || text.size()==prefix.size())return nullptr;
+        unsigned id=0;
+        for(const auto ch:std::u16string_view(text).substr(prefix.size())){
+            if(ch<u'0' || ch>u'9')return nullptr;
+            const unsigned digit=ch-u'0';
+            if(id>(UINT_MAX-digit)/10)return nullptr;
+            id=id*10+digit;
+        }
+        return id?print_job(id):nullptr;
+    };
+#include "windows_gdi_spool_reader.inc"
     // JOB_INFO_1／JOB_INFO_2：GetJob 與 EnumJobs 共用；at 為結構在緩衝中的位移。
     const auto write_job=[&](PrinterBuffer& buffer,unsigned at,const PrintingState::Device& device,unsigned level,unsigned position){
         const auto pages=device.bitmap?device.pages.size():device.page_ends.size();const bool queued=!device.active;
@@ -495,7 +648,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_spooler(GuestState& state,G
         const std::uint32_t status=(device.cancelled?4U:queued?0U:8U)|(device.status&(1U|0x10U|0x80U|0x800U|0x2000U));
         buffer.put(fields,status);buffer.put(fields+4,device.priority);buffer.put(fields+8,position);
         if(level==1){buffer.text(at+unit*5,device.datatype);buffer.put(fields+12,pages);}
-        else{buffer.text(at+unit*6,device.datatype);buffer.text(at+unit*7,u"Win64 PDF");buffer.text(at+unit*9,u"Win64 PDF");buffer.data(at+unit*10,printer_devmode(wide,device));buffer.put(fields+20,pages);buffer.put(fields+24,device.bytes?device.bytes:device.spool.size());}
+        else{buffer.text(at+unit*6,device.datatype);buffer.text(at+unit*7,u"Win64 PDF");buffer.text(at+unit*9,u"Win64 PDF");buffer.data(at+unit*10,printer_devmode(wide,device));buffer.put(fields+20,pages);buffer.put(fields+24,device.bytes?device.bytes:device.spool->size());}
         const auto seconds=static_cast<std::time_t>((device.submitted-UINT64_C(116444736000000000))/10000000);std::tm time{};
         if(::gmtime_r(&seconds,&time)){const unsigned offset=fields+(level==1?20:28);const unsigned values[]{static_cast<unsigned>(time.tm_year+1900),static_cast<unsigned>(time.tm_mon+1),static_cast<unsigned>(time.tm_wday),static_cast<unsigned>(time.tm_mday),
             static_cast<unsigned>(time.tm_hour),static_cast<unsigned>(time.tm_min),static_cast<unsigned>(time.tm_sec),static_cast<unsigned>((device.submitted/10000)%1000)};for(unsigned i=0;i<8;++i)buffer.put(offset+i*2,values[i],2);}
@@ -503,12 +656,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_spooler(GuestState& state,G
     // 把 RAW／TEXT 暫存資料轉成 PDF 寫到工作的輸出檔；EndDocPrinter、ScheduleJob 與恢復佇列共用。回 Win32 錯誤碼。
     const auto emit=[&](PrintingState::Device& device)->unsigned{
             NativeSpoolDocument document;
-            if(device.datatype==u"RAW" && device.spool.size()>=5 && std::equal(device.spool.begin(),device.spool.begin()+5,"%PDF-"))document=native_pdf_raw_document(device.spool);
+            if(device.datatype==u"RAW" && device.spool->size()>=5 && std::equal(device.spool->begin(),device.spool->begin()+5,"%PDF-"))document=native_pdf_raw_document(*device.spool);
             else {
                 std::vector<std::u16string> pages;std::size_t previous=0;
-                const auto append=[&](std::size_t end){const auto* data=reinterpret_cast<const char*>(device.spool.data());auto value=utf8_to_utf16(std::string_view(data?data+previous:"",end-previous));previous=end;std::u16string page;
+                const auto append=[&](std::size_t end){const auto* data=reinterpret_cast<const char*>(device.spool->data());auto value=utf8_to_utf16(std::string_view(data?data+previous:"",end-previous));previous=end;std::u16string page;
                     for(std::size_t index=0;index<value.size();++index){const auto c=value[index];if(c==u'\f'){pages.push_back(std::move(page));page.clear();}else if(c==u'\r'){page.push_back(u'\n');if(index+1<value.size() && value[index+1]==u'\n')++index;}else if(c==u'\b'){if(!page.empty()){page.pop_back();if(!page.empty() && page.back()>=0xd800 && page.back()<=0xdbff)page.pop_back();}}else if(c<32 && c!=u'\t' && c!=u'\n')throw std::invalid_argument("列印資料不是支援的 PDF 或 UTF-8 文字");else page.push_back(c);}pages.push_back(std::move(page));};
-                for(const auto end:device.page_ends)append(end);if(previous<device.spool.size() || device.page_ends.empty())append(device.spool.size());
+                for(const auto end:device.page_ends)append(end);if(previous<device.spool->size() || device.page_ends.empty())append(device.spool->size());
                 document=native_pdf_text_document(pages,device.title,device.width,device.height,device.copies,device.collate);
             }
             auto file=filesystem_.open_host(device.output,0x40000000,2,0,1);if(file.error)return file.error;
@@ -656,9 +809,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_spooler(GuestState& state,G
     if(name.starts_with("OpenPrinter")){
         // 「Win64 PDF,Job n」開啟本程序現有工作（進行中或佇列中）的工作控制代碼，供 ReadPrinter／SeekPrinter 讀取暫存資料。
         unsigned job_handle=0;
-        if(arg(0) && available){auto text=string(arg(0));for(auto& c:text)if(c>=u'A' && c<=u'Z')c+=32;constexpr std::u16string_view prefix=u"win64 pdf,job ";
-            if(text.starts_with(prefix) && text.size()>prefix.size() && text.size()<=prefix.size()+10){unsigned value=0;bool digits=true;for(auto c:text.substr(prefix.size())){if(c<u'0' || c>u'9'){digits=false;break;}value=value*10+static_cast<unsigned>(c-u'0');}
-                if(!digits || !value || !print_job(value))return fail(1801);job_handle=value;}}
+        if(arg(0) && available)if(const auto* job=document_job(string(arg(0))))job_handle=job->job;
         if(!arg(1))return fail(87);memory.check(GuestAddress{arg(1)},unit,Access::Write);if(!available || (!job_handle && !printer_name(arg(0))))return fail(1801);if(printing_->handles.size()>=256)return fail(8);PrintingState::Device device;
         if(printing_->defaults)static_cast<PrinterSettings&>(device)=*printing_->defaults;device.read_job=job_handle;
         if(arg(2)){memory.check(GuestAddress{arg(2)},unit*2+4,Access::Read);const auto type=datatype(string(memory.load(GuestAddress{arg(2)},width)));const auto access=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(2)+unit*2},32));if(access&~0x000f000cU)return fail(5);if(!type.empty() && type!=u"RAW" && type!=u"TEXT")return fail(1804);if(!type.empty())device.default_datatype=device.datatype=type;device.access=access?access:8;if(const auto error=read_printer_settings(memory,memory.load(GuestAddress{arg(2)+unit},width),wide,device))return fail(error);}
@@ -672,7 +823,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_spooler(GuestState& state,G
     if(name.starts_with("StartDocPrinter") || name=="StartPagePrinter" || name=="WritePrinter" || name=="EndPagePrinter" || name=="EndDocPrinter" || name=="AbortPrinter"){
         const auto found=printing_->handles.find(arg(0));if(found==printing_->handles.end())return fail(6);auto& device=found->second;
         if(!(device.access&8U) || device.read_job)return fail(5);
-        const auto discard=[&](){device.active=device.page=device.explicit_pages=false;device.spool.clear();device.page_ends.clear();device.bytes=0;printing_changed(0x400);};
+        const auto discard=[&](){device.active=device.page=device.explicit_pages=false;device.reset_spool();device.page_ends.clear();device.bytes=0;printing_changed(0x400);};
         try{
             if(name.starts_with("StartDocPrinter")){
                 if(device.active)return fail(1906);if(d(1)!=1)return fail(124);if(!arg(2))return fail(87);if(!filesystem_.writable())return fail(5);
@@ -682,23 +833,23 @@ std::optional<std::uint32_t> WindowsServices::invoke_spooler(GuestState& state,G
                 if(printing_->available_job()>INT32_MAX)return fail(8);const auto job=printing_->next_job++;
                 if(output.empty())output="C:\\x64arm-print-"+std::to_string(::getpid())+"-"+std::to_string(job)+".pdf";
                 device.title=std::move(title);device.output=std::move(output);device.datatype=type;device.job=job;device.submitted=runtime_.system_filetime();
-                device.active=true;device.page=device.cancelled=device.explicit_pages=false;device.spool.clear();device.page_ends.clear();device.bytes=0;printing_changed(0x100);return finish(job);
+                device.active=true;device.page=device.cancelled=device.explicit_pages=false;device.reset_spool();device.page_ends.clear();device.bytes=0;printing_changed(0x100);return finish(job);
             }
             if(!device.active)return fail(3003);
             if(name=="AbortPrinter"){discard();return finish(1);}
             if(printing_->rendering(device.job))return fail(170);
             if(name=="StartPagePrinter"){if(device.page)return fail(1906);device.page=true;device.explicit_pages=true;printing_changed(0x200);return finish(1);}
-            if(name=="EndPagePrinter"){if(!device.page)return fail(1906);device.page_ends.push_back(device.spool.size());device.page=false;printing_changed(0xa00);return finish(1);}
+            if(name=="EndPagePrinter"){if(!device.page)return fail(1906);device.page_ends.push_back(device.spool->size());device.page=false;printing_changed(0xa00);return finish(1);}
             if(name=="WritePrinter"){
                 if(!arg(3))return fail(87);memory.check(GuestAddress{arg(3)},4,Access::Write);
                 const auto write_failure=[&](unsigned error){memory.store(GuestAddress{arg(3)},32,0);return fail(error);};
                 if(device.cancelled)return write_failure(63);if(device.read_job)return write_failure(5);
                 if(device.explicit_pages && !device.page)return write_failure(1906);const auto count=d(2);if(count && !arg(1))return write_failure(87);
-                if(count>128*1024*1024-device.spool.size())return write_failure(8);
+                if(count>128*1024*1024-device.spool->size())return write_failure(8);
                 // pcWritten 可與輸入重疊；完成資料讀取後才提交輸出計數。
-                try{if(count){memory.check(GuestAddress{arg(1)},count,Access::Read);const auto previous=device.spool.size();device.spool.resize(previous+count);memory.read(GuestAddress{arg(1)},std::span(device.spool).subspan(previous));}}
+                try{if(count){memory.check(GuestAddress{arg(1)},count,Access::Read);const auto previous=device.spool->size();device.spool->resize(previous+count);memory.read(GuestAddress{arg(1)},std::span(*device.spool).subspan(previous));}}
                 catch(const std::bad_alloc&){return write_failure(8);}catch(const std::length_error&){return write_failure(8);}
-                device.bytes=device.spool.size();memory.store(GuestAddress{arg(3)},32,count);printing_changed(0x200);return finish(1);
+                device.bytes=device.spool->size();memory.store(GuestAddress{arg(3)},32,count);printing_changed(0x200);return finish(1);
             }
             if(device.page)return fail(1906);
             // SetJob 取消的工作不輸出；印表機或工作暫停時留在佇列，恢復後輸出。

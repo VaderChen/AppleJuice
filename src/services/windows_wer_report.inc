@@ -3,17 +3,44 @@
 // （與以原則停用 WER 相同，見下方 WER 註冊的說明），WerReportSubmit 回 S_OK 並以 WerDisabled（5）表示沒有排入佇列或上傳。
 // QuirkIsEnabled：本相容層沒有應用程式相容性修正（quirk）資料庫，任何 quirk 都未啟用。
 if(symbol=="QuirkIsEnabled")return finish(0);
-if(symbol=="WerAddExcludedApplication" || symbol=="WerRemoveExcludedApplication"){
-    // (pwzExeName, bAllUsers)：排除清單為 HKCU（bAllUsers 時 HKLM）\Software\Microsoft\Windows\Windows Error Reporting\ExcludedApplications 下
-    // 以執行檔名稱（路徑取最後一段）為名的 REG_DWORD 1；移除不存在的項目回 ERROR_FILE_NOT_FOUND。
-    if(!arg(0))return finish(0x80070057U);auto name=read_utf16(memory,GuestAddress{arg(0)},261);if(name.empty() || name.size()>260)return finish(0x80070057U);
-    if(const auto slash=name.find_last_of(u"\\/");slash!=name.npos)name=name.substr(slash+1);if(name.empty())return finish(0x80070057U);
-    GuestScratch scratch(*this,memory,state);const auto key=scratch.text(u"Software\\Microsoft\\Windows\\Windows Error Reporting\\ExcludedApplications"),value=scratch.text(name),data=scratch.allocate(4);
-    if(!key || !value || !data)return finish(0x8007000eU);memory.store(GuestAddress{data},32,1);
-    const std::uint64_t root=arg(1)?(x86_?0x80000002U:0xffffffff80000002ULL):(x86_?0x80000001U:0xffffffff80000001ULL);
-    const auto error=static_cast<std::uint32_t>(symbol=="WerAddExcludedApplication"?nested_service(state,memory,"advapi32.dll","RegSetKeyValueW",{root,key,value,4,data,4})
-        :nested_service(state,memory,"advapi32.dll","RegDeleteKeyValueW",{root,key,value}));
-    return finish(error?0x80070000U|(error&0xffffU):0);
+if(symbol=="WerAddExcludedApplication" || symbol=="WerRemoveExcludedApplication" ||
+   symbol=="AddERExcludedApplicationA" || symbol=="AddERExcludedApplicationW"){
+    const bool legacy=service.family=="faultrep.dll";
+    const auto status=[&](std::uint32_t error){
+        if(legacy){
+            if(error)last_error_=error;
+            return finish(!error);
+        }
+        return finish(error?0x80070000U|(error&0xffffU):0);
+    };
+    if(!arg(0))return status(87);
+    try{
+        std::u16string name;
+        try{
+            // 舊介面只接受執行檔名稱，登錄值名稱上限為 16,383 個 UTF-16 碼元。
+            if(symbol=="AddERExcludedApplicationA")name=ansi_to_utf16_lossy(read_ansi(memory,arg(0),4*16383));
+            else name=read_utf16(memory,GuestAddress{arg(0)},legacy?16383:260);
+        }catch(const std::invalid_argument&){return status(87);}
+         catch(const HostCallFault&){return status(87);}
+        if(legacy){
+            if(name.size()>16383 || name.find_first_of(u"\\/:")!=name.npos)return status(87);
+        }else if(const auto slash=name.find_last_of(u"\\/");slash!=name.npos)name.erase(0,slash+1);
+        if(name.empty())return status(87);
+        const auto path=legacy?u"Software\\Microsoft\\PCHealth\\ErrorReporting\\ExclusionList":
+                               u"Software\\Microsoft\\Windows\\Windows Error Reporting\\ExcludedApplications";
+        const bool machine=legacy || arg(1);
+        const auto root=machine?(x86_?0x80000002U:0xffffffff80000002ULL):(x86_?0x80000001U:0xffffffff80000001ULL);
+        GuestScratch scratch(*this,memory,state);
+        const auto key=scratch.text(path),value=scratch.text(name);
+        if(!key || !value)return status(14);
+        if(symbol=="WerRemoveExcludedApplication")
+            return status(static_cast<std::uint32_t>(nested_service(state,memory,"advapi32.dll","RegDeleteKeyValueW",{root,key,value})));
+        const auto data=scratch.allocate(4);
+        if(!data)return status(14);
+        memory.store(GuestAddress{data},32,1);
+        return status(static_cast<std::uint32_t>(nested_service(state,memory,"advapi32.dll","RegSetKeyValueW",{root,key,value,4,data,4})));
+    }catch(const MemoryFault&){if(legacy)return status(998);return finish(0x80004003U);}
+     catch(const std::bad_alloc&){return status(14);}
 }
 if(symbol.starts_with("WerReport")){
     constexpr std::uint32_t invalid=0x80070057U,bad_handle=0x80070006U,full=0x8007000eU;

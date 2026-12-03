@@ -8,10 +8,15 @@
 #define LABEL(name) "_" #name
 #else
 #define NTAPI
+#define FAST
 #define LABEL(name) #name
 #endif
 /* COFF 內部使用一個固定標籤，PE 的公開名稱不帶呼叫慣例的裝飾。 */
 #define API(type, abi, name, args) type abi name args __asm__(LABEL(name)); type abi name args
+
+#include "guest_fsrtl_names.inc"
+#include "guest_fsrtl_legal.inc"
+#include "guest_rtl_dos83.inc"
 
 typedef struct Link { struct Link *next; } Link;
 typedef struct List { struct List *next, *prev; } List;
@@ -26,6 +31,68 @@ static void acquire(SpinLock *lock) {
     }
 }
 static void release(SpinLock *lock) { __atomic_store_n(lock, 0, __ATOMIC_RELEASE); }
+
+/* 核心與驅動直接共用呼叫端的計數與 spin lock。無號算術保留二補數溢位。 */
+API(uint64_t,NTAPI,ExInterlockedAddLargeInteger,(uint64_t *value, uint64_t increment, SpinLock *lock)) {
+    acquire(lock);
+    uint64_t previous=*value;
+    *value=previous+increment;
+    release(lock);
+    return previous;
+}
+API(uint32_t,FAST,ExInterlockedAddUlong,(uint32_t *value, uint32_t increment, SpinLock *lock)) {
+    acquire(lock);
+    uint32_t previous=__atomic_fetch_add(value,increment,__ATOMIC_SEQ_CST);
+    release(lock);
+    return previous;
+}
+
+#ifdef __i386__
+/* x86 的 INTERLOCKED_RESULT 使用 EFLAGS 的 SF/ZF 位元移至最高位元組。 */
+static uint32_t update_counter(uint32_t *value, uint32_t delta) {
+    uint32_t updated=__atomic_add_fetch(value,delta,__ATOMIC_SEQ_CST);
+    if (!updated) return 0x4000;
+    return (updated >> 16) & 0x8000;
+}
+API(uint32_t,FAST,Exfi386InterlockedIncrementLong,(uint32_t *value)) { return update_counter(value,1); }
+API(uint32_t,FAST,Exfi386InterlockedDecrementLong,(uint32_t *value)) { return update_counter(value,UINT32_MAX); }
+API(uint32_t,FAST,Exfi386InterlockedExchangeUlong,(uint32_t *value, uint32_t replacement)) {
+    return __atomic_exchange_n(value,replacement,__ATOMIC_SEQ_CST);
+}
+API(uint32_t,NTAPI,ExInterlockedIncrementLong,(uint32_t *value, SpinLock *lock)) {
+    if (lock) acquire(lock);
+    uint32_t result=Exfi386InterlockedIncrementLong(value);
+    if (lock) release(lock);
+    return result;
+}
+API(uint32_t,NTAPI,ExInterlockedDecrementLong,(uint32_t *value, SpinLock *lock)) {
+    if (lock) acquire(lock);
+    uint32_t result=Exfi386InterlockedDecrementLong(value);
+    if (lock) release(lock);
+    return result;
+}
+API(uint32_t,NTAPI,ExInterlockedExchangeUlong,(uint32_t *value, uint32_t replacement, SpinLock *lock)) {
+    if (lock) acquire(lock);
+    uint32_t result=Exfi386InterlockedExchangeUlong(value,replacement);
+    if (lock) release(lock);
+    return result;
+}
+API(uint32_t,NTAPI,Exi386InterlockedIncrementLong,(uint32_t *value, SpinLock *lock)) {
+    return ExInterlockedIncrementLong(value,lock);
+}
+API(uint32_t,NTAPI,Exi386InterlockedDecrementLong,(uint32_t *value, SpinLock *lock)) {
+    return ExInterlockedDecrementLong(value,lock);
+}
+API(uint32_t,NTAPI,Exi386InterlockedExchangeUlong,(uint32_t *value, uint32_t replacement, SpinLock *lock)) {
+    return ExInterlockedExchangeUlong(value,replacement,lock);
+}
+API(uint32_t,FAST,ExfInterlockedAddUlong,(uint32_t *value, uint32_t increment, SpinLock *lock)) {
+    return ExInterlockedAddUlong(value,increment,lock);
+}
+API(void,FAST,ExInterlockedAddLargeStatistic,(uint64_t *value, uint32_t increment)) {
+    (void)__atomic_fetch_add(value,(uint64_t)increment,__ATOMIC_SEQ_CST);
+}
+#endif
 
 static Link *push(Link *head, Link *entry) {
     Link *old=head->next;

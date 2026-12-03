@@ -48,7 +48,8 @@ inline constexpr int kmt_submission_rank(std::int32_t priority,bool boosted,unsi
     }
     return rank+static_cast<int>(boosted);
 }
-// 所有佇列完成先前命令時發布 reached，open 後才可執行各佇列後續的命令。
+// 所有佇列抵達指定階段或任一佇列失敗時發布 reached；取得 reached 後即可讀取 failed。
+// open 後才可執行各佇列後續的命令。
 KmtQueuePacket enqueue_kmt_barrier(std::span<const std::shared_ptr<void>> queues,bool at_submission=false,
                                   std::span<const int> submission_ranks={});
 }

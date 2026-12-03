@@ -1,0 +1,4 @@
+LIBRARY applejuice-quartz-volume.dll
+EXPORTS
+    AmpFactorToDB
+    DBToAmpFactor

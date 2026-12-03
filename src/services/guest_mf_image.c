@@ -1,4 +1,4 @@
-/* 所有入口均為 Windows ABI；純運算、逐列複製由 resident AOT 降為 ARM64。 */
+/* Windows ABI 的影像運算、逐列複製與 COM 回呼皆可由 resident AOT 執行。 */
 #include "mf_image_layout.h"
 #include "mf_video_layout.h"
 #include "mf_fp16_layout.h"
@@ -9,6 +9,28 @@
 #define MF_CALL
 #endif
 #define MF_EXPORT __declspec(dllexport) MfImageWord MF_CALL
+
+typedef struct MfShutdownInterface MfShutdownInterface;
+typedef struct {
+    MfImageLong (MF_CALL *query_interface)(MfShutdownInterface *, const void *, MfShutdownInterface **);
+    MfImageWord (MF_CALL *add_ref)(MfShutdownInterface *);
+    MfImageWord (MF_CALL *release)(MfShutdownInterface *);
+    MfImageLong (MF_CALL *shutdown)(MfShutdownInterface *);
+} MfShutdownVtable;
+struct MfShutdownInterface { const MfShutdownVtable *methods; };
+
+MF_EXPORT MFShutdownObject(MfShutdownInterface *object){
+    static const _Alignas(4) MfImageByte iid_shutdown[16]={
+        0xa4,0x2e,0xec,0x97,0x42,0x0e,0x37,0x49,0x97,0xac,0x9d,0x6d,0x32,0x88,0x24,0xe1
+    };
+    MfShutdownInterface *target=0;
+    if(object && object->methods->query_interface(object,iid_shutdown,&target)>=0 && target){
+        target->methods->shutdown(target);
+        target->methods->release(target);
+    }
+    return 0;
+}
+
 MF_EXPORT MFConvertColorInfoFromDXVA(MfImageByte *format,MfImageWord dxva){
     if(!format)return MF_IMAGE_POINTER;
     mf_video_unpack_color(format,dxva);return 0;

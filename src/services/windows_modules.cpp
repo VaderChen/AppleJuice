@@ -29,7 +29,7 @@
 #include "crt_version_exports.hpp"
 #include "crt_exit_exports.hpp"
 #include "pe_signature.hpp"
-#include "builtin_version.hpp"
+#include "builtin_module_resources.hpp"
 #include "builtin_provider_families.hpp"
 #include "builtin_export_aliases.hpp"
 #include "builtin_export_forwarders.hpp"
@@ -325,7 +325,7 @@ const auto& builtin_layouts(){
             const bool writable=!pointers.empty() || !locale_fields.empty() || !version_fields.empty() ||
                 crt_exit_exports::provider(name) || atl::has_registration_state(name);
             const auto resource=code_end+(name=="ntdll.dll" || writable?4096:0)+detail::builtin_module_data_capacity(name);
-            const auto bytes=align(resource+builtin_version_resource(name,static_cast<std::uint32_t>(resource)).size());
+            const auto bytes=align(resource+builtin_module_resources(name,static_cast<std::uint32_t>(resource)).size());
             const auto span=std::max<std::size_t>(1,(bytes+windows_address_layout::module_stride-1)/windows_address_layout::module_stride);
             // 每個 PE 映像必須完整落在同一個連續配置區。
             if(next<windows_address_layout::primary_module_slots && span>windows_address_layout::primary_module_slots-next)
@@ -531,7 +531,7 @@ BuiltinImage builtin_headers(std::uint64_t base,std::string_view name,bool x86,s
     const auto dbcs=name=="ntoskrnl.exe"?windows_nls_dbcs_offsets(process_ansi_codepage()):std::span<const std::uint16_t>{};
     const auto provider_size=name=="ntoskrnl.exe"?(dbcs.size_bytes()+4095)&~std::size_t{4095}:detail::builtin_module_data_capacity(name);
     const auto resource_at=provider_at+provider_size;
-    const auto resource=builtin_version_resource(name,static_cast<std::uint32_t>(resource_at));
+    const auto resource=builtin_module_resources(name,static_cast<std::uint32_t>(resource_at));
     const auto size=(resource_at+resource.size()+4095)&~std::size_t{4095};
     BuiltinImage result;result.code=code;result.code_end=code_end;result.resource=resource_at;result.writable=writable_data?writable:0;
     result.provider_data=provider_size?provider_at:0;result.provider_data_size=provider_size;result.bytes.resize(size);auto& bytes=result.bytes;
@@ -777,6 +777,7 @@ bool WindowsServices::builtin_pe_export(std::string_view module, std::string_vie
         if(!detail::builtin_arch_supported(module,x86_))return false;
         if(!detail::builtin_pe_bytes(module,x86_).empty())
             return detail::builtin_pe_has_export(module,symbol,x86_);
+        if(const auto host=windows_api_set_host(module);host!=module){module=host;continue;}
         if(symbol.starts_with('#')){
             const auto named=detail::numbered_export(detail::builtin_data_or_forwarder_ordinals(module),symbol);
             if(!named.empty())symbol=named;
@@ -797,10 +798,14 @@ bool WindowsServices::builtin_module(std::string_view name) const {
     if(name=="riched20.dll" || name=="riched32.dll" || name==msvcp_locale_ids::satellite)return true;
     if(angle_module(name))return native_angle_!=nullptr;
     if(native_library_module(name))return native_libraries_.enabled(name);
+    if(windows_api_set_name(name)){
+        const auto host=windows_api_set_host(name);
+        return host!=name && builtin_module(host);
+    }
     if(const auto host=windows_api_set_host(name);host!=name)return builtin_module(host);
     if(const auto family=detail::builtin_provider_family(name);family!=name)return builtin_module(family);
     if(crt_library(name) || !detail::builtin_forwarders(name).empty())return true;
-    if(name=="kernel32.dll" || name=="wsock32.dll" || name.starts_with("api-ms-win-core-") || name.starts_with("api-ms-win-appmodel-runtime-"))return true;
+    if(name=="kernel32.dll" || name=="wsock32.dll")return true;
     static const auto families=[] {
         std::set<std::string_view> result;
         for(const auto& service:runtime_service_descriptors())result.emplace(service.family);
@@ -867,6 +872,14 @@ std::uint64_t WindowsServices::find_module(std::u16string_view name) const {
     if(key==main || (key.find('\\')==key.npos && key==basename(main)))return runtime_.image.base;
     if(basename(key).find('.')==std::string::npos)key+=".dll";
     if(const auto found=runtime_.modules.find(key);found!=runtime_.modules.end())return found->second;
+    const auto leaf=basename(key);
+    if(key==leaf || key=="c:\\windows\\system32\\"+leaf){
+        const auto provider=windows_api_set_host(leaf);
+        if(provider!=leaf){
+            const auto found=runtime_.modules.find(std::string(provider));
+            if(found!=runtime_.modules.end())return found->second;
+        }
+    }
     // 內建 DLL 以 provider 名稱登錄；完整 System32 路徑仍是同一映像。
     // 不把任意外部目錄的同名 DLL 視為系統模組。
     for(const auto& [base,image]:runtime_.builtin_images)if(!image.private_code && key==module_key(image.path))return base;
@@ -930,7 +943,7 @@ std::uint64_t WindowsServices::module_export(GuestMemory& memory,std::uint64_t h
             if(dot==value.npos)throw ModuleError(193,"DLL forwarder 格式不合法");
             auto name=value.substr(0,dot);
             if(basename(name).find('.')==std::string::npos)name+=".dll";
-            const auto target=load_module(memory,utf8_to_utf16(name),0,created,{},state);
+            const auto target=load_module(memory,utf8_to_utf16(name),0,created,{},state,image);
             auto exported=value.substr(dot+1);std::optional<std::uint16_t> index;
             if(exported.starts_with('#')) {
                 unsigned parsed=0;const auto first=exported.data()+1,last=exported.data()+exported.size();const auto conversion=std::from_chars(first,last,parsed);
@@ -1009,7 +1022,19 @@ std::vector<std::u16string> WindowsServices::dll_search_directories(std::uint32_
     return directories;
 }
 
-std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string requested,std::uint32_t flags,std::vector<std::uint64_t>& created,std::u16string_view search_directory,GuestState* state) {
+std::optional<std::string_view> WindowsServices::api_set_target(std::string_view key,const GuestMemory& memory,const GuestState* state,const RuntimeImage* importer) const {
+    const auto split=key.find_last_of('\\');
+    if(split!=key.npos && key.substr(0,split)!="c:\\windows\\system32")return std::nullopt;
+    const auto* contract=windows_api_set_contract(key.substr(split+1));
+    if(!contract)return std::nullopt;
+    if(contract->importer.empty())return windows_api_set_provider(*contract);
+    if(!importer && state)importer=module_image(memory.load(GuestAddress{state->reg(Gpr::Rsp)},x86_?32:64),true);
+    return windows_api_set_provider(*contract,importer?basename(module_key(importer->path)):std::string{});
+}
+std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string requested,std::uint32_t flags,std::vector<std::uint64_t>& created,std::u16string_view search_directory,GuestState* state){
+    return load_module(memory,std::move(requested),flags,created,search_directory,state,nullptr);
+}
+std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string requested,std::uint32_t flags,std::vector<std::uint64_t>& created,std::u16string_view search_directory,GuestState* state,const RuntimeImage* importer) {
     if(requested.empty())throw ModuleError(87,"DLL 名稱為空");
     // 明確的 LOAD_LIBRARY_SEARCH 旗標覆蓋程序預設值，相依 DLL 沿用同一搜尋政策。
     if(!(flags&0x1f08))flags|=runtime_.default_dll_directories;
@@ -1018,9 +1043,14 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
     auto key=module_key(requested);
     // LoadLibrary 對無副檔名補 .dll；SCM 的驅動 ImagePath 是確切檔名，不補副檔名。
     if(basename(key).find('.')==std::string::npos && !kernel_image_load_){requested+=u".dll";key+=".dll";}
+    const auto name=basename(key);const bool bare=key.find('\\')==key.npos;
+    if(const auto host=api_set_target(key,memory,state,importer)){
+        if(host->empty())throw ModuleError(126,"此 API Set 在客體沒有宿主："+name);
+        // 合約共用實體宿主的 HMODULE。匯入者專用對應不可登錄為程序的預設別名。
+        return load_module(memory,utf8_to_utf16(*host),flags,created,search_directory,state);
+    }
     if(auto handle=find_module(requested))return handle;
     startup_profile::Scope measurement("module",key,true);
-    const auto name=basename(key);const bool bare=key.find('\\')==key.npos;
     // VC 的可再散發 DLL 支援 app-local 部署；以整個客體模組維持 C++ ABI，
     // 不將同一個 DLL 的物件、資料匯出與函式拆給兩個不同 provider。
     // 遊戲目錄自帶的 HLSL 編譯器（d3dcompiler_43／46／47）也優先載入：內建編譯器（vkd3d）不支援部分 FXC 寫法
@@ -1058,7 +1088,6 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
             const auto base=load_module(memory,utf8_to_utf16(host),flags,created,{},state);
             runtime_.modules.emplace(name,base);return base;
         }
-        if(name.starts_with("api-ms-win-crt-")){const auto base=load_module(memory,u"ucrtbase.dll",flags,created,{},state);runtime_.modules.emplace(name,base);return base;}
         if(runtime_.builtin_images.size()>=windows_address_layout::module_slots)throw ModuleError(8,"內建模組數量超過固定容量");
         // 每個引擎版本共用固定模組配置，與各程序載入順序無關。匯出表放不進一格的模組占用連續多格：
         // 以匯出解析共用目錄計算 builtin_headers 上限，包含別名、稀疏序號、資料與資源。
@@ -1339,7 +1368,7 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
         const auto altered=(flags&0x108)?directory(guest):std::u16string(search_directory);
         bind_pe_imports(memory,parsed,[&](const PeImport& imported) {
             const auto count=created.size();std::uint64_t dependency=0;
-            try{dependency=load_module(memory,utf8_to_utf16(imported.dll),flags,created,altered,state);}
+            try{dependency=load_module(memory,utf8_to_utf16(imported.dll),flags,created,altered,state,&loaded.image);}
             catch(const ModuleError& error){
                 // 明確選用 trap 時，只將未提供的 SDK 系統 API 綁到會停止的入口。
                 // 真實 DLL 的遞迴依賴失敗不得被轉成 trap，也不建立虛構 provider。
@@ -1366,7 +1395,7 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
 GuestAddress WindowsServices::bind_image_import(GuestMemory& memory,const PeImport& imported,std::uint64_t owner) {
     std::vector<std::uint64_t> created;
     try {
-        const auto handle=load_module(memory,utf8_to_utf16(imported.dll),0,created);
+        const auto handle=load_module(memory,utf8_to_utf16(imported.dll),0,created,{},nullptr,module_image(owner));
         if(owner==runtime_.image.base)runtime_.main_dependencies.insert(handle);else runtime_.loaded_modules.at(owner).dependencies.insert(handle);
         try{return GuestAddress{module_export(memory,handle,imported.symbol,imported.by_ordinal?std::optional{imported.ordinal}:std::nullopt,created)};}
         catch(const ModuleError&) {
@@ -1676,12 +1705,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_module(GuestState& state,Gu
             if(flags&4U){const auto* image=module_image(pointer,true);result=image && !image->private_code?image->base:0;}
             else if(!pointer)result=runtime_.image.base;
             else {
-                const auto name=read_name(memory,pointer,wide);result=find_module(name);
-                const auto key=module_key(name);
+                auto name=read_name(memory,pointer,wide);
+                auto key=module_key(name);
+                if(basename(key).find('.')==std::string::npos)key+=".dll";
+                const auto target=api_set_target(key,memory,&state);
+                if(target && !target->empty())name=utf8_to_utf16(*target);
+                if(!target || !target->empty())result=find_module(name);
                 // GetModuleHandle 只查詢已載入的完整 PE；合成系統模組沿用延後具現化。
-                if(!result && key.find('\\')==key.npos && detail::builtin_pe_bytes(key,x86_).empty() &&
-                   !msvcp_atexit::module(key,x86_) && builtin_module(key))
-                    result=load_module(memory,name,0,created,{},&state);
+                if(!result && key.find('\\')==key.npos){
+                    const auto provider=target.value_or(windows_api_set_host(key));
+                    if(!provider.empty() && detail::builtin_pe_bytes(provider,x86_).empty() && !msvcp_atexit::module(provider,x86_) && builtin_module(provider))
+                        result=load_module(memory,name,0,created,{},&state);
+                }
             }
             if(extended) {
                 memory.store(GuestAddress{arg(2)},x86_?32:64,result);

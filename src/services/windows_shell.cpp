@@ -62,6 +62,10 @@ std::span<const WindowsServiceDescriptor> shell_service_descriptors() {
 namespace {
 #include "shell_restrictions.inc"
 constexpr std::uint32_t invalid_argument=0x80070057U,not_implemented=0x80004001U;
+std::uint32_t shell_system_image_index(std::u16string_view path,bool folder){
+    const bool drive=path.size()==3 && path[1]==u':' && path[2]==u'\\';
+    return drive?2U:folder?1U:0U;
+}
 constexpr std::uint32_t browse_selection_changed=0x10005;
 std::uint32_t hresult(std::uint32_t error){return error?0x80070000U|(error&0xffffU):0;}
 std::u16string normalized(std::u16string path){return windows_canonical_drive_path(std::move(path));}
@@ -930,8 +934,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell(GuestState& state,Gue
         if(!error && !(flags&16)){const auto info=filesystem_.information(utf16_to_utf8(path));error=info.error;attributes=info.metadata.attributes;}
         if(error){last_error_=error;arg.return_to(state,0);return std::nullopt;}
         std::replace(path.begin(),path.end(),u'/',u'\\');while(path.size()>3 && path.back()==u'\\')path.pop_back();
-        const bool drive=path.size()==3 && path[1]==u':' && path[2]==u'\\',folder=(attributes&16)!=0;
-        const std::uint32_t index=drive?2U:folder?1U:0U;const auto width=(flags&1)?16U:32U;
+        const bool folder=(attributes&16)!=0;
+        const std::uint32_t index=shell_system_image_index(path,folder);const bool drive=index==2;const auto width=(flags&1)?16U:32U;
         const auto text=[&](std::uint64_t destination,std::u16string value,std::size_t capacity){
             if(wide){if(value.size()>=capacity){value.resize(capacity-1);if(!value.empty() && value.back()>=0xd800 && value.back()<=0xdbff)value.pop_back();}memory.write(GuestAddress{destination},utf16_bytes(value));}
             else {auto bytes=utf16_to_utf8(value);if(bytes.size()>=capacity){auto at=capacity-1;while(at && (static_cast<unsigned char>(bytes[at])&0xc0)==0x80)--at;bytes.resize(at);}memory.write(GuestAddress{destination},{reinterpret_cast<const std::uint8_t*>(bytes.c_str()),bytes.size()+1});}
@@ -1039,21 +1043,25 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell(GuestState& state,Gue
         if(error)last_error_=error;result=special?(error?0:1):(error==50?not_implemented:hresult(error));
     }else if(symbol.starts_with("SHBrowseForFolder")){
         const auto p=arg(0);if(!p){last_error_=87;arg.return_to(state,0);return std::nullopt;}
-        memory.check(GuestAddress{p},64,Access::Read);const auto load=[&](unsigned offset,unsigned width=64){return memory.load(GuestAddress{p+offset},static_cast<std::uint8_t>(width));};
-        GuiShellBrowse data;data.request=p;data.wide=wide;data.callback=load(40);data.callback_data=load(48);data.flags=static_cast<std::uint32_t>(load(32,32));data.root=u"C:\\";data.directory=data.root;
-        if(load(8)){const auto root=gui_.shell_pidls.find(load(8));if(root==gui_.shell_pidls.end() || !allocations_.contains(root->first)){last_error_=87;arg.return_to(state,0);return std::nullopt;}data.root=data.directory=root->second;}
+        // BROWSEINFO 的八個欄位各從一個指標槽開始；ulFlags 與 iImage 在兩種 ABI 都是 DWORD。
+        const unsigned unit=x86_?4:8;
+        memory.check(GuestAddress{p},8*unit,Access::Read);
+        const auto field=[&](unsigned index){return memory.load(GuestAddress{p+index*unit},static_cast<std::uint8_t>(unit*8));};
+        GuiShellBrowse data;data.request=p;data.wide=wide;data.callback=field(5);data.callback_data=field(6);
+        data.flags=static_cast<std::uint32_t>(memory.load(GuestAddress{p+4*unit},32));data.root=u"C:\\";data.directory=data.root;
+        if(const auto pidl=field(1)){const auto root=gui_.shell_pidls.find(pidl);if(root==gui_.shell_pidls.end() || !allocations_.contains(root->first)){last_error_=87;arg.return_to(state,0);return std::nullopt;}data.root=data.directory=root->second;}
         const auto root_info=filesystem_.information(utf16_to_utf8(data.root));
         if(root_info.error || !(root_info.metadata.attributes&16)){last_error_=root_info.error?root_info.error:267;arg.return_to(state,0);return std::nullopt;}
         // 虛擬 Shell 目前提供檔案系統資料夾；印表機、電腦、URL與檔案選擇不可偽裝成資料夾。
         if(data.flags&~0x75dU){last_error_=50;arg.return_to(state,0);return std::nullopt;}
-        if(load(0) && !gui_.windows.contains(load(0))){last_error_=1400;arg.return_to(state,0);return std::nullopt;}
-        if(load(16))memory.check(GuestAddress{load(16)},wide?520:260,Access::Write);memory.check(GuestAddress{p+56},4,Access::Write);
+        if(field(0) && !gui_.windows.contains(field(0))){last_error_=1400;arg.return_to(state,0);return std::nullopt;}
+        if(field(2))memory.check(GuestAddress{field(2)},wide?520:260,Access::Write);memory.check(GuestAddress{p+7*unit},4,Access::Write);
         if(data.callback && !handles(GuestAddress{data.callback}))memory.check(GuestAddress{data.callback},1,Access::Execute);
-        if(!native_gui_){arg.return_to(state,0);return std::nullopt;}
-        GuiWindow window;window.dpi_context=effective_dpi_context();window.thread=threads_.current;window.title=read(load(24));if(window.title.empty())window.title=u"選擇資料夾";
-        window.class_name=u"#32770";window.builtin=true;window.dialog=true;window.modal=true;window.owner=load(0);window.width=620;window.height=420;
-        const auto handle=allocate_gui_window();gui_.windows[handle]=window;gui_.shell_browsers[handle]=data;native_gui_->create(handle,window);
-        const auto add=[&](std::uint64_t id,std::u16string name,std::u16string text,int x,int y,unsigned width,unsigned height,std::uint32_t style=0){GuiWindow w;w.dpi_context=effective_dpi_context();w.thread=threads_.current;w.parent=handle;w.id=id;w.class_name=std::move(name);w.title=std::move(text);w.x=x;w.y=y;w.width=width;w.height=height;w.style=style;w.visible=true;w.builtin=true;const auto h=allocate_gui_window();gui_.windows[h]=w;native_gui_->create(h,w);};
+        if(!native_gui_ && !data.callback){arg.return_to(state,0);return std::nullopt;}
+        GuiWindow window;window.dpi_context=effective_dpi_context();window.thread=threads_.current;window.title=read(field(3));if(window.title.empty())window.title=u"選擇資料夾";
+        window.class_name=u"#32770";window.builtin=true;window.dialog=true;window.modal=true;window.owner=field(0);window.width=620;window.height=420;
+        const auto handle=allocate_gui_window();gui_.windows[handle]=window;gui_.shell_browsers[handle]=data;if(native_gui_)native_gui_->create(handle,window);
+        const auto add=[&](std::uint64_t id,std::u16string name,std::u16string text,int x,int y,unsigned width,unsigned height,std::uint32_t style=0){GuiWindow w;w.dpi_context=effective_dpi_context();w.thread=threads_.current;w.parent=handle;w.id=id;w.class_name=std::move(name);w.title=std::move(text);w.x=x;w.y=y;w.width=width;w.height=height;w.style=style;w.visible=true;w.builtin=true;const auto h=allocate_gui_window();gui_.windows[h]=w;if(native_gui_)native_gui_->create(h,w);};
         add(410,u"edit",data.directory,20,20,470,26);add(414,u"button",u"前往",510,20,90,28);
         add(417,u"button",u"上一層",20,56,100,28);add(416,u"button",u"根目錄",130,56,100,28);
         add(412,u"listbox",{},20,95,580,230,1);add(499,u"static",{},20,333,580,30);
@@ -1081,7 +1089,14 @@ bool WindowsServices::shell_dialog_message(GuestState& state,GuestMemory& memory
         if(path.empty() || !within(path,data.root) || path.size()>=260 || (!data.wide && utf16_to_utf8(path).size()>=260) || info.error || !(info.metadata.attributes&16))status(u"請選擇根目錄內存在的資料夾。 ");
         else if(id==1 && gui_.windows.at(gui_child(message.window,1)).enabled){
             const auto pidl=shell_make_pidl(memory,path);if(!pidl)status(u"無法配置選取結果。 ");
-            else {const auto display=memory.load(GuestAddress{data.request+16},64);if(display)write_text(memory,display,leaf_name(path),data.wide);memory.store(GuestAddress{data.request+56},32,0);window.ended=true;window.dialog_result=pidl;}
+            else {
+                const unsigned unit=x86_?4:8;
+                const auto display=memory.load(GuestAddress{data.request+2*unit},static_cast<std::uint8_t>(unit*8));
+                if(display)write_text(memory,display,leaf_name(path),data.wide);
+                memory.store(GuestAddress{data.request+7*unit},32,shell_system_image_index(path,true));
+                window.ended=true;
+                window.dialog_result=pidl;
+            }
         }else {
             data.directory=path;data.status.clear();shell_browse_refresh(message.window);changed=true;
         }

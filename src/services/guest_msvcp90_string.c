@@ -123,6 +123,10 @@ EXPORT unsigned char MEMBER guest_type_equal(const TypeInfo* a,const TypeInfo* b
 EXPORT unsigned char MEMBER guest_type_not_equal(const TypeInfo* a,const TypeInfo* b){return type_compare(a,b)!=0;}
 EXPORT unsigned char MEMBER guest_type_before(const TypeInfo* a,const TypeInfo* b){return type_compare(a,b)<0;}
 EXPORT const unsigned char* MEMBER guest_type_raw_name(const TypeInfo* a){return a->decorated;}
+/* VC6～VC10 的 type_info 比較回傳 int，呼叫端讀完整 EAX；bool 版只保證 AL，另出 int 版本。 */
+EXPORT int MEMBER guest_type_equal_int(const TypeInfo* a,const TypeInfo* b){return type_compare(a,b)==0;}
+EXPORT int MEMBER guest_type_not_equal_int(const TypeInfo* a,const TypeInfo* b){return type_compare(a,b)!=0;}
+EXPORT int MEMBER guest_type_before_int(const TypeInfo* a,const TypeInfo* b){return type_compare(a,b)<0;}
 
 /* VC9 的無副作用串流查詢共用此常駐映像；開檔與回呼仍由宿主 provider 承接。 */
 INLINE unsigned stream_state(const void* object){return *(const unsigned*)((const char*)object+2*sizeof(void*));}

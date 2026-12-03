@@ -51,15 +51,26 @@
                                 resize_imm_buffer(buffer,static_cast<std::uint32_t>(bytes.size()));memory.write(GuestAddress{buffer.storage},bytes);buffer.snapshot=bytes;
                             };
                             publish(0,imm_composition_bytes(context.data));publish(1,imm_candidate_info(context.data));std::vector<std::uint8_t> guide(28);guide[0]=28;publish(2,guide);
-                            std::uint64_t hwnd=0;if(gui_.windows.contains(gui_.focus) && imm_window_context(gui_.focus)==arg(0))hwnd=gui_.focus;
-                            if(!hwnd)for(const auto& [handle,window]:gui_.windows)if(window.thread==context.thread && gui_control_class(window)!=u"ime" && imm_window_context(handle)==arg(0)){hwnd=handle;break;}
-                            memory.store(GuestAddress{context.storage},static_cast<std::uint8_t>(unit*8),hwnd);
+                            const ImmMessageLayout layout(x86_);
+                            if(context.snapshot.empty()){
+                                if(!context.buffers[4])context.buffers[4]=make_imm_buffer(4,arg(0),4);
+                                memory.store(GuestAddress{context.storage+layout.buffer},static_cast<std::uint8_t>(unit*8),context.buffers[4]);
+                            }
+                            const auto old_window=memory.load(GuestAddress{context.storage},static_cast<std::uint8_t>(unit*8));
+                            std::uint64_t last_target=0;
+                            for(unsigned i=0;!context.snapshot.empty() && i<unit;++i)
+                                last_target|=std::uint64_t{context.snapshot[i]}<<(8*i);
+                            const auto hwnd=imm_context_window(arg(0));
+                            if(context.snapshot.empty() || old_window==last_target)
+                                memory.store(GuestAddress{context.storage},static_cast<std::uint8_t>(unit*8),hwnd);
                             memory.store(GuestAddress{context.storage+base},32,context.open);memory.store(GuestAddress{context.storage+base+20},32,context.conversion);memory.store(GuestAddress{context.storage+base+24},32,context.sentence);
                             memory.write(GuestAddress{context.storage+base+28},context.font);memory.write(GuestAddress{context.storage+base+120},context.composition);
                             for(unsigned i=0;i<4;++i){std::array<std::uint8_t,32> bytes{};if(const auto candidate=context.candidates.find(i);candidate!=context.candidates.end())bytes=candidate->second;else bytes[0]=static_cast<std::uint8_t>(i);memory.write(GuestAddress{context.storage+base+148+i*32},bytes);}
                             for(unsigned i=0;i<4;++i)memory.store(GuestAddress{context.storage+components+i*unit},static_cast<std::uint8_t>(unit*8),context.buffers[i]);
-                            memory.store(GuestAddress{context.storage+components+4*unit},32,0);memory.store(GuestAddress{context.storage+(x86_?300U:328U)},static_cast<std::uint8_t>(unit*8),context.buffers[4]);
+
                             context.snapshot.resize(x86_?320:352);memory.read(GuestAddress{context.storage},context.snapshot);
+                            // 保存關聯視窗，讓明確寫入 hWnd 的 IME 在下次鎖定時仍取得自己的目標。
+                            for(unsigned i=0;i<unit;++i)context.snapshot[i]=static_cast<std::uint8_t>(hwnd>>(8*i));
                         }
                         ++context.locks;result=context.storage;
                     }
@@ -67,6 +78,7 @@
                     if(context.locks==1){
                         // INPUTCONTEXT 的公開欄位與既有 IMM／WM_IME_CONTROL 共用同一份狀態。
                         std::vector<std::uint8_t> changed(context.snapshot.size());memory.read(GuestAddress{context.storage},changed);
+                        imm_sync_message_buffer(memory,ImmMessageLayout(x86_),arg(0),context,gui_.input_buffers);
                         const auto written=[&](unsigned offset,unsigned size){return !std::equal(changed.begin()+offset,changed.begin()+offset+size,context.snapshot.begin()+offset);};
                         if(written(base,4))context.open=memory.load(GuestAddress{context.storage+base},32)!=0;
                         if(written(base+20,4))context.conversion=static_cast<std::uint32_t>(memory.load(GuestAddress{context.storage+base+20},32));

@@ -8,7 +8,8 @@ std::optional<std::vector<std::uint8_t>> WindowsServices::IcmStore::logical_dc_p
     if(found!=self.gui_.color_spaces.end()){
         const auto& bytes=found->second;if(bytes.size()<68){self.last_error_=87;return std::nullopt;}
         std::memcpy(fields.data(),bytes.data(),68);
-        for(std::size_t i=68;i+1<bytes.size();i+=2){
+        // LOGCOLORSPACEW 的檔名固定為 260 個 WCHAR；擴充結構的建立旗標接在其後。
+        for(std::size_t i=68;i+1<std::min<std::size_t>(bytes.size(),588);i+=2){
             const auto c=static_cast<char16_t>(bytes[i]|(bytes[i+1]<<8));if(!c)break;filename+=c;
         }
     }

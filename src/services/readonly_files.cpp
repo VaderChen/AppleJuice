@@ -1720,7 +1720,8 @@ std::uint32_t ReadOnlyFiles::remove(std::string path,bool directory) try {
         if(readonly_files_.empty() && readonly_mounts_.empty())return false;
         auto file=resolve(path);FileDescriptor source{file.descriptor};return file.readonly_file;
     };
-    if(parent.error)return protected_source()?5U:parent.error;if(leaf==".")return 5;
+    if(parent.error)return protected_source()?5U:parent.error;
+    if(parent.readonly_file || leaf==".")return 5;
     if(::fstatat(fd.value,leaf.c_str(),&identity,AT_SYMLINK_NOFOLLOW)<0){const auto error=native_error();return protected_source()?5U:error;}
     if(S_ISLNK(identity.st_mode)){
         if(const auto error=authorize(fd.value,0x40U))return error;
@@ -1885,7 +1886,8 @@ std::uint32_t ReadOnlyFiles::copy(std::string from,std::string to,bool fail_if_e
     if(!created && (metadata(destination,output.value).attributes&3U))return 5;
     if(::ftruncate(output.value,0)<0)return native_error();
     // 固定大小緩衝區；複製開始時的檔案長度，避免同步來源持續成長而無限複製。
-    std::array<std::uint8_t,65536> buffer{};off_t position=0;
+    // 4 MiB 緩衝：64 KiB 時數百 MB 的複製要上萬次 pread／pwrite 往返。
+    std::vector<std::uint8_t> buffer(std::size_t{4}<<20);off_t position=0;
     while(position<original.st_size) {
         const auto amount=static_cast<std::size_t>(std::min<off_t>(original.st_size-position,static_cast<off_t>(buffer.size())));
         ssize_t count;do {count=::pread(input.value,buffer.data(),amount,position);}while(count<0 && errno==EINTR);

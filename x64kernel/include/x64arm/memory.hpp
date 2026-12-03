@@ -241,7 +241,17 @@ public:
     void protect_ranges(std::span<const Mapping> ranges);
     bool mapped(GuestAddress address) const noexcept;
     std::uint64_t identity() const noexcept { return identity_; }
-    std::uint64_t code_generation() const noexcept { return generation_; }
+    // worker 的本地程式碼頁寫入（LocalCodeWriteScope）會在其他執行緒讀取時遞增，讀寫一律用原子操作。
+    std::uint64_t code_generation() const noexcept { return __atomic_load_n(&generation_,__ATOMIC_RELAXED); }
+    // 常駐 worker 就地完成「寫入可寫可執行頁、但不碰任何已發布轉譯來源位元組」的指令時使用（資格與閘門由 AOT 引擎負責）：
+    // scope 存活期間，本執行緒的可執行頁寫入只以原子方式遞增 code_generation（讓解碼快取失效），不寫環狀紀錄、
+    // 統計與 RWX 降級計數——那些只屬協調者。local_code_write_target 檢查整個範圍落在單一、私有、非寫入時複製的 RWX region。
+    class LocalCodeWriteScope {
+    public:
+        LocalCodeWriteScope() noexcept;~LocalCodeWriteScope();
+        LocalCodeWriteScope(const LocalCodeWriteScope&)=delete;LocalCodeWriteScope& operator=(const LocalCodeWriteScope&)=delete;
+    };
+    bool local_code_write_target(GuestAddress address,std::size_t size) const noexcept;
     // 不含已記錄範圍的可執行寫入／映射／權限／範圍刷新；JIT 依此判斷是否需全域清除。
     // 直譯器與 AOT 解碼快取仍使用 code_generation()；環狀紀錄遺失由各觀察者處理，不遞增此值。
     std::uint64_t code_structure_generation() const noexcept { return structure_generation_; }

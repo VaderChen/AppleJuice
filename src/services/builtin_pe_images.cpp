@@ -5,6 +5,10 @@
 #include "guest_dciman_code.hpp"
 #include "guest_executive_list_code.hpp"
 #include "guest_mapi_packed_code.hpp"
+#include "guest_quartz_volume_code.hpp"
+#include "guest_ndr_full_pointer_code.hpp"
+#include "guest_pcap_catalog_code.hpp"
+#include "guest_sdb_codec_code.hpp"
 #include "guest_msasn1_code.hpp"
 #include "guest_odbc_installer_code.hpp"
 #include "guest_odbc_manager_code.hpp"
@@ -17,6 +21,8 @@
 #include "guest_vcomp_vector_code.hpp"
 #include "guest_vccorlib140_code.hpp"
 #include "guest_winrt_property_code.hpp"
+#include "guest_winrt_streams_code.hpp"
+#include "guest_wing_code.hpp"
 #include "x64arm/pe_loader.hpp"
 #include <algorithm>
 #include <array>
@@ -62,8 +68,14 @@ const std::array images{BuiltinImage{"atlthunk.dll",atl_thunk::image_x86,atl_thu
     BuiltinImage{"applejuice-ddraw.dll",ddraw_clipper::image_x86,ddraw_clipper::image_x64},
     BuiltinImage{"dciman32.dll",dciman::image_x86,dciman::image_x64},
     BuiltinImage{"applejuice-executive.dll",executive_list::image_x86,executive_list::image_x64},
+    BuiltinImage{"applejuice-pcap.dll",pcap_catalog::image_x86,pcap_catalog::image_x64},
+    BuiltinImage{"applejuice-sdb-codec.dll",sdb_codec::image_x86,sdb_codec::image_x64},
+    BuiltinImage{"applejuice-quartz-volume.dll",quartz_volume::image_x86,quartz_volume::image_x64},
+    BuiltinImage{"applejuice-ndr.dll",ndr_full_pointer::image_x86,ndr_full_pointer::image_x64},
     BuiltinImage{"applejuice-mapi-props.dll",mapi_packed::image_x86,mapi_packed::image_x64},
     BuiltinImage{"applejuice-winrt-foundation.dll",winrt_property::image_x86,winrt_property::image_x64},
+    BuiltinImage{"applejuice-winrt-streams.dll",winrt_streams::image_x86,winrt_streams::image_x64},
+    BuiltinImage{"wing32.dll",wing::image_x86,wing::image_x64},
     BuiltinImage{"msasn1.dll",msasn1::image_x86,msasn1::image_x64},
     BuiltinImage{"odbccp32.dll",odbc_installer::image_x86,odbc_installer::image_x64},
     BuiltinImage{"odbc32.dll",odbc_manager::image_x86,odbc_manager::image_x64},

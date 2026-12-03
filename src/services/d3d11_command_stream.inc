@@ -1478,6 +1478,15 @@ void WindowsServices::d3d11_stream_coordinated(const GuestState& state,GuestMemo
     const auto service_index=descriptor?static_cast<std::size_t>(descriptor-runtime_service_descriptors().data()):SIZE_MAX;
     const auto kind=descriptor?d3d11_stream_classes()[service_index]:D3D11StreamClass::Sync;
     if(kind==D3D11StreamClass::NoDrain)return;
+    // 延遲內容上的呼叫只錄進它自己的命令清單，與立即內容排在串流裡的命令無關：和 worker 路徑（d3d11_stream_entry）相同，不必等串流清空。
+    // 協調者自己的客體執行緒（主迴圈放在宿主啟動的回呼裡的程式）原本每次呼叫都等渲染執行緒的整個佇列：Persona 5 Royal 主執行緒
+    // 在延遲內容上的 Map 每次等 9～12 ms。X64ARM_D3D11_STREAM_COORDINATED_DEFERRED=0 關閉。
+    {
+        static const bool deferred_enabled=[] {const auto* value=std::getenv("X64ARM_D3D11_STREAM_COORDINATED_DEFERRED");return !value || std::string_view(value)!="0";}();
+        if(deferred_enabled && !x86_ && kind!=D3D11StreamClass::Sync && d3d11_deferred_no_drain(state.reg(Gpr::Rcx))){
+            stream.update_epoch.fetch_add(1,std::memory_order_release);return;
+        }
+    }
     // 擁有者正停在這次服務等回覆，這裡可以讀它的私有表。
     if(!x86_ && (kind==D3D11StreamClass::Map || kind==D3D11StreamClass::Unmap) && state.reg(Gpr::Rcx)==stream.context.load(std::memory_order_relaxed) && state.gs_base==stream.owner.load(std::memory_order_relaxed)){
         if(const auto found=stream.pending.find(state.reg(Gpr::Rdx));found!=stream.pending.end() &&
@@ -1487,6 +1496,19 @@ void WindowsServices::d3d11_stream_coordinated(const GuestState& state,GuestMemo
     }
     stream.constant_epoch.fetch_add(1,std::memory_order_release);
     if(descriptor && stream.head.load(std::memory_order_relaxed)!=stream.tail.load(std::memory_order_acquire))stream.drains_by_service[service_index].fetch_add(1,std::memory_order_relaxed);
+    // 診斷：協調者路徑整條排空的呼叫（X64ARM_TRACE_D3D11_COORD_DRAIN=1，前 200 筆）。
+    {
+        static const bool trace=std::getenv("X64ARM_TRACE_D3D11_COORD_DRAIN")!=nullptr;
+        static std::atomic<unsigned> traced{};
+        if(trace && descriptor && stream.head.load(std::memory_order_relaxed)-stream.tail.load(std::memory_order_acquire)>64 && traced.fetch_add(1,std::memory_order_relaxed)<400){
+            const auto rcx=state.reg(Gpr::Rcx);
+            std::fprintf(stderr,"[d3d11_coord_drain] %.*s rcx=%llx immediate=%d deferred=%d owner=%d gs=%llx rdx=%llx r8=%llx r9=%llx backlog=%llu\n",
+                static_cast<int>(descriptor->symbol.size()),descriptor->symbol.data(),static_cast<unsigned long long>(rcx),
+                stream.context.load(std::memory_order_relaxed)?rcx==stream.context.load(std::memory_order_relaxed):-1,d3d11_deferred_contexts().contains(rcx),stream.owner.load(std::memory_order_relaxed)?state.gs_base==stream.owner.load(std::memory_order_relaxed):-1,
+                static_cast<unsigned long long>(state.gs_base),static_cast<unsigned long long>(state.reg(Gpr::Rdx)),static_cast<unsigned long long>(state.reg(Gpr::R8)),
+                static_cast<unsigned long long>(state.reg(Gpr::R9)),static_cast<unsigned long long>(stream.head.load(std::memory_order_relaxed)-stream.tail.load(std::memory_order_acquire)));
+        }
+    }
     d3d11_stream_drain();
     // 非持久 Map 可能建立持久映射：可排入更新的緩衝要重新核對。
     d3d11_stream_->update_epoch.fetch_add(1,std::memory_order_release);

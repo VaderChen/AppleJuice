@@ -1,4 +1,5 @@
 #include "ansi_codepage.hpp"
+#include "font_embedding_policy.hpp"
 #include "scalable_font_resource.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_fonts.hpp"
@@ -81,6 +82,9 @@ std::u16string font_resource_path(const GuestMemory& memory,std::uint64_t addres
 struct Charset {std::uint8_t value;unsigned bit;std::u16string_view name;};
 constexpr Charset charsets[]{{0,0,u"Western"},{238,1,u"Central European"},{204,2,u"Cyrillic"},{161,3,u"Greek"},{162,4,u"Turkish"},{177,5,u"Hebrew"},{178,6,u"Arabic"},{186,7,u"Baltic"},{163,8,u"Vietnamese"},{222,16,u"Thai"},{128,17,u"Japanese"},{134,18,u"Chinese GB2312"},{129,19,u"Korean"},{136,20,u"Chinese Big5"},{130,21,u"Korean Johab"},{77,29,u"Macintosh"},{255,30,u"OEM"},{2,31,u"Symbol"}};
 bool valid_charset(std::uint8_t value){return value==1 || std::any_of(std::begin(charsets),std::end(charsets),[&](const auto& entry){return entry.value==value;});}
+const std::u16string& outline_face_name(const GuiFont& model,const NativeFontFace& face){
+    return model.face.empty()?face.family:model.face;
+}
 template<class Integer> void number(std::vector<std::uint8_t>& bytes,std::size_t offset,Integer value,unsigned size=4){const auto raw=static_cast<std::uint64_t>(value);for(unsigned i=0;i<size;++i)bytes.at(offset+i)=static_cast<std::uint8_t>(raw>>(i*8));}
 void string(std::vector<std::uint8_t>& bytes,std::size_t offset,std::size_t capacity,std::u16string_view text,bool wide){
     if(wide){auto count=std::min(text.size(),capacity-1);if(count && text[count-1]>=0xd800 && text[count-1]<=0xdbff)--count;for(std::size_t i=0;i<count;++i)number(bytes,offset+i*2,text[i],2);}
@@ -117,6 +121,11 @@ std::vector<FontEnumerationRecord> font_enumeration_records(std::vector<NativeFo
 }
 std::span<const WindowsServiceDescriptor> font_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
+        {"t2embed.dll","TTGetEmbeddingType",2},{"t2embed.dll","_TTGetEmbeddingType@8",2},
+        {"t2embed.dll","TTIsEmbeddingEnabled",2},{"t2embed.dll","_TTIsEmbeddingEnabled@8",2},
+        {"t2embed.dll","TTIsEmbeddingEnabledForFacename",2},{"t2embed.dll","_TTIsEmbeddingEnabledForFacename@8",2},
+        {"t2embed.dll","TTEnableEmbeddingForFacename",2,0,0,2},{"t2embed.dll","_TTEnableEmbeddingForFacename@8",2,0,0,2},
+        {"gdi32.dll","GetETM",2},{"win32u.dll","NtGdiGetETM",2},
         {"win32u.dll","NtGdiGetTextMetricsW",3,0,0,4},{"win32u.dll","NtGdiGetTextFaceW",4,0,0,0xa},
         {"win32u.dll","NtGdiGetOutlineTextMetricsInternalW",4,0,0,2},{"win32u.dll","NtGdiGetCharacterPlacementW",6,0,0,0x2c},
         {"win32u.dll","NtGdiAddFontResourceW",6,0,0,0x1e},{"win32u.dll","NtGdiRemoveFontResourceW",6,0,0,0x1e},
@@ -145,6 +154,14 @@ std::span<const WindowsServiceDescriptor> font_service_descriptors(){
 }
 std::optional<std::uint32_t> WindowsServices::invoke_fonts(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto finish=[&](std::uint32_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
+    const auto valid_dc=[&](std::uint64_t handle){
+        return gui_.dc_objects.contains(handle) || gui_.contexts.contains(handle) ||
+               (handle>=0x10000000 && gui_.windows.contains(handle-0x10000000));
+    };
+    const auto selected_font=[&](const auto& dc){
+        return gui_font(gui_,dc==gui_.contexts.end()?0xb011:dc->second.font);
+    };
+#include "font_embedding_handlers.inc"
     const bool native_entry=service.symbol.starts_with("NtGdi");
     auto resource=native_entry?service.symbol.substr(5):service.symbol;
     if(resource=="GetRealizationInfo")resource="GetFontRealizationInfo";
@@ -255,12 +272,52 @@ std::optional<std::uint32_t> WindowsServices::invoke_fonts(GuestState& state,Gue
     const bool charset_info=name=="GetTextCharsetInfo" || name=="GetTextCharset";
     const auto failure=name=="GetFontLanguageInfo"?0x8000U:charset_info?1U:
         name=="GetFontData" || name=="GetGlyphIndicesW" || name.starts_with("GetGlyphOutline")?UINT32_MAX:0U;
-    if(!gui_.dc_objects.contains(arg(0)) && !gui_.contexts.contains(arg(0)) &&
-        !(arg(0)>=0x10000000 && gui_.windows.contains(arg(0)-0x10000000))){last_error_=6;return finish(failure);}
+    if(!valid_dc(arg(0))){last_error_=6;return finish(failure);}
     if(query){
         const auto fail=[&](unsigned error){last_error_=error;return finish(failure);};
-        const auto dc=gui_.contexts.find(arg(0));const auto model=gui_font(gui_,dc==gui_.contexts.end()?0xb011:dc->second.font);
+        const auto dc=gui_.contexts.find(arg(0));const auto model=selected_font(dc);
         const auto face=native_resolve_font(model);if(!face)return fail(50);
+        if(name=="GetETM" || name=="NtGdiGetETM")try{
+            if(!arg(1))return fail(87);
+            constexpr unsigned bytes=52;
+            memory.check(GuestAddress{arg(1)},bytes,Access::Write);
+            if(face->em<=0)return fail(50);
+            std::uint32_t dpi{};
+            read_gdi_device_caps(arg(0),90,{&dpi,1}); // LOGPIXELSY
+            if(!dpi)return fail(50);
+            const auto transform=dc==gui_.contexts.end()?gui_identity:gui_device_transform(dc->second);
+            const auto logical_em=model.height<0?-static_cast<double>(model.height):
+                model.height?static_cast<double>(model.height)*face->em/std::max(1,face->ascent+face->descent):13.0;
+            const auto pixels=logical_em*std::hypot(transform[2],transform[3]);
+            const auto metric=[](double n){return static_cast<std::int16_t>(std::round(std::clamp(n,-32768.0,32767.0)));};
+            const auto os2=native_font_table(*face,0x4f532f32),post=native_font_table(*face,0x706f7374);
+            const auto word=[](std::span<const std::uint8_t> table,std::size_t at)->std::uint16_t{
+                return at+2<=table.size()?static_cast<std::uint16_t>((unsigned{table[at]}<<8)|table[at+1]):0;
+            };
+            const auto signed_os2=[&](unsigned at){return static_cast<std::int16_t>(word(os2,at));};
+            const auto glyphs=native_font_glyph_indices(*face,std::array<std::uint32_t,2>{'d','p'});
+            const auto bounds=native_font_glyph_metrics(*face,glyphs);
+            const auto ascent=glyphs[0]?bounds[0][6]-bounds[0][3]:face->ascent;
+            const auto descent=glyphs[1]?bounds[1][4]-bounds[1][6]-bounds[1][5]:face->descent;
+            const auto slope=static_cast<std::int32_t>((std::uint32_t{word(post,4)}<<16)|word(post,6));
+            const auto underline=-face->design_metrics[6],thickness=face->design_metrics[7];
+            // EXTTEXTMETRIC 的上下標位移以向下為正；字形高度、線與上下標尺寸皆用設計單位。
+            std::array<std::int16_t,26> fields{
+                bytes,metric(pixels*1440.0/dpi),0,metric(pixels),1,INT16_MAX,metric(face->em),
+                metric(face->design_metrics[4]),metric(face->design_metrics[5]),metric(ascent),metric(descent),
+                metric(-10.0*slope/65536.0),metric(-signed_os2(24)),signed_os2(16),signed_os2(20),signed_os2(12),
+                metric(underline),metric(thickness),metric(underline),metric(underline+2*thickness),
+                metric(thickness),metric(thickness),metric(face->design_metrics[8]),metric(face->design_metrics[9]),0,0
+            };
+            const auto pairs=nested_service(state,memory,"gdi32.dll","GetKerningPairsW",{arg(0),0,0});
+            fields[24]=std::bit_cast<std::int16_t>(static_cast<std::uint16_t>(std::min<std::uint64_t>(pairs,UINT16_MAX)));
+            const auto track=native_font_table(*face,0x7472616b);
+            const auto horizontal=word(track,6);
+            if(word(track,0)==1 && horizontal>=12)
+                fields[25]=std::bit_cast<std::int16_t>(word(track,horizontal));
+            memory.write(GuestAddress{arg(1)},std::span(reinterpret_cast<const std::uint8_t*>(fields.data()),bytes));
+            return finish(1);
+        }catch(const MemoryFault&){return fail(998);}
         if(charset_info || name=="NtGdiGetCharSet"){
             if(name=="GetTextCharsetInfo" && static_cast<unsigned>(arg(2)))return fail(87);
             unsigned charset=model.charset;
@@ -334,7 +391,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_fonts(GuestState& state,Gue
             number(bytes,selection+60,scaled(word(hhea,4,true)));number(bytes,selection+64,scaled(word(hhea,6,true)));number(bytes,selection+68,scaled(word(hhea,8,true)));number(bytes,selection+72,word(head,46));
             for(unsigned i=0;i<8;++i)number(bytes,selection+76+i*4,scaled(word(os2,10+i*2,true)));
             number(bytes,selection+108,scaled(face->design_metrics[9]));number(bytes,selection+112,scaled(face->design_metrics[8]));number(bytes,selection+116,scaled(face->design_metrics[7]));number(bytes,selection+120,scaled(face->design_metrics[6]));
-            const std::array<std::u16string,4> names{face->family,model.face.empty()?face->family:model.face,face->style,face->full_name};
+            const std::array<std::u16string,4> names{face->family,outline_face_name(model,*face),face->style,face->full_name};
             for(unsigned i=0;i<names.size();++i){number(bytes,pointers+i*pointer_size,static_cast<std::uint32_t>(bytes.size()),pointer_size);const auto value=wide?utf16_bytes(names[i]):[&](){auto text=utf16_to_ansi(names[i]);std::vector<std::uint8_t> data(text.begin(),text.end());data.push_back(0);return data;}();bytes.insert(bytes.end(),value.begin(),value.end());}
             number(bytes,0,static_cast<std::uint32_t>(bytes.size()));
             const auto count=std::min<std::size_t>(static_cast<std::uint32_t>(arg(1)),bytes.size());

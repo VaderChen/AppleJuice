@@ -99,8 +99,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_extras(GuestState& st
             std::string contract;for(std::uint32_t i=0;i<length;i+=2){auto c=static_cast<char16_t>(m.load(GuestAddress{buffer+i},16));if(c>=u'A' && c<=u'Z')c=static_cast<char16_t>(c+32);
                 if(c>0x7f)co_return done(status_invalid_parameter);contract.push_back(static_cast<char>(c));}
             if(!contract.ends_with(".dll"))contract+=".dll";
-            const auto host=windows_api_set_host(contract);const bool in_schema=(contract.starts_with("api-ms-") || contract.starts_with("ext-ms-")) && host!=contract;
-            m.store(GuestAddress{present_at},8,in_schema && builtin_module(host)?1U:0U);if(extended)m.store(GuestAddress{schema_at},8,in_schema?1U:0U);
+            const bool in_schema=windows_api_set_contract(contract)!=nullptr;
+            const bool present=in_schema && builtin_module(contract);
+            m.check(GuestAddress{present_at},1,Access::Write);
+            if(extended)m.check(GuestAddress{schema_at},1,Access::Write);
+            if(extended)m.store(GuestAddress{schema_at},8,in_schema);
+            m.store(GuestAddress{present_at},8,present);
             co_return done(0);
         }
         // 需要特權的系統控制：參數 → 特權（須已啟用）→ 動作。

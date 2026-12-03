@@ -279,6 +279,16 @@ void sync_monitor_nodes(DeviceConfigurationState& config,const std::vector<GuiMo
     config.monitors=monitors;
 }
 }
+void WindowsServices::poll_display_children(){
+    gui_area_cached_={};
+    const auto& monitors=gui_monitors();
+    if(!device_configuration_)return; // 首次 SetupAPI 列舉會採用剛取得的螢幕清單。
+    auto& config=*device_configuration_;
+    if(config.monitors!=monitors){
+        sync_monitor_nodes(config,monitors);
+        config.poll_deadline=0; // 讓原有 PnP 通知流程處理抵達及移除。
+    }
+}
 void WindowsServices::refresh_device_configuration(bool enumerate_hid){
         if(!device_configuration_){
             auto configuration=std::make_shared<DeviceConfigurationState>();DeviceNode root;root.id=u"HTREE\\ROOT\\0";root.enumerator=u"HTREE";root.status=0x0009;
@@ -903,6 +913,24 @@ std::optional<std::uint32_t> WindowsServices::invoke_device_configuration(GuestS
             if(size){if(!arg(0))return finish(3);memory.store(GuestAddress{arg(0)},32,length);return finish(0);}
             if(!arg(2))return finish(3);if(static_cast<std::uint32_t>(arg(3))<length)return finish(26);
             if(wide)memory.write(GuestAddress{arg(2)},std::span(reinterpret_cast<const std::uint8_t*>(list.data()),list.size()*2));else memory.write(GuestAddress{arg(2)},std::span(reinterpret_cast<const std::uint8_t*>(encoded.data()),encoded.size()));return finish(0);
+        }
+        if(name=="CM_Get_Depth"){
+            if(!arg(0))return finish(3);
+            const auto handle=static_cast<std::uint32_t>(arg(1));
+            if(!handle)return finish(5);
+            if(arg(2))return finish(4);
+            auto ancestor=nodes.find(handle);
+            if(ancestor==nodes.end())return finish(5);
+            std::uint32_t depth=0;
+            for(;;){
+                if(ancestor==nodes.end() || ancestor->second.pending_set || !ancestor->second.present)return finish(13);
+                if(!ancestor->second.parent)break;
+                // 同一棵樹中，祖先數必定小於節點數。失效連結與循環均無有效深度。
+                if(++depth>=nodes.size())return finish(13);
+                ancestor=nodes.find(ancestor->second.parent);
+            }
+            memory.store(GuestAddress{arg(0)},32,depth);
+            return finish(0);
         }
         const auto node_at=name=="CM_Get_DevNode_Status"?arg(2):name=="CM_Get_Device_ID_Size" || name=="CM_Get_Child" || name=="CM_Get_Parent" || name=="CM_Get_Sibling"?arg(1):arg(0);
         const auto found=nodes.find(static_cast<std::uint32_t>(node_at));if(found==nodes.end())return finish(13);const auto& node=found->second;

@@ -14,8 +14,9 @@
 #include "x64arm/pe_loader.hpp"
 #include "mf_h264.hpp"
 #include "mf_work_deadlines.hpp"
-#include "mf_mp4_demux.hpp"
-#include "mf_asf_demux.hpp"
+#include "mf_source_formats.hpp"
+#include "x64arm/windows_guid.hpp"
+#include "x64arm/security_descriptor.hpp"
 #include "x64arm/media_decode.hpp"
 #include "mf_audio_transcoder.hpp"
 #include "mf_video_output.hpp"
@@ -66,10 +67,31 @@ constexpr std::uint32_t invalid=0x80070057U,pointer_error=0x80004003U,no_interfa
     missing=0xc00d36e6U,type_error=0xc00d36bdU,small=0xc00d36b1U,not_initialized=0xc00d36b6U,
     shutdown=0xc00d3e85U,no_events=0xc00d3e80U,invalid_index=0xc00d36bfU;
 struct Failure {std::uint32_t code;};
+std::uint64_t mf_com_slot(const GuestMemory& memory,std::uint8_t bits,std::uint64_t object,unsigned slot){
+    const auto table=memory.load(GuestAddress{object},bits);
+    return memory.load(GuestAddress{table+slot*(bits/8U)},bits);
+}
+// 兩個 GUID 大小的客體堆疊區。巢狀 COM 呼叫會從這個區塊下方建立自己的框架。
+class MfGuidFrame {
+    GuestState& state_;
+    const std::uint64_t original_;
+public:
+    MfGuidFrame(GuestState& state,GuestMemory& memory):state_(state),original_(state.reg(Gpr::Rsp)){
+        memory.write(GuestAddress{address()},std::array<std::uint8_t,32>{});
+        state_.reg(Gpr::Rsp)=address();
+    }
+    ~MfGuidFrame(){state_.reg(Gpr::Rsp)=original_;}
+    std::uint64_t address() const{return original_-32;}
+};
 struct Value {
     std::uint32_t type{};std::uint64_t scalar{};Guid id{};std::u16string text;std::vector<std::uint8_t> blob;
     bool operator==(const Value&)const=default;
 };
+std::optional<Guid> media_attribute_guid(const std::map<Guid,Value>& attributes,const Guid& key){
+    const auto it=attributes.find(key);
+    if(it==attributes.end() || it->second.type!=72)return std::nullopt;
+    return it->second.id;
+}
 // 屬性存放區的序列化（MFGetAttributesAsBlob／MFInitAttributesFromBlob、MFSerializeAttributesToStream 與 MF_MT_WRAPPED_TYPE 共用）：
 // UINT32 筆數，之後每筆 {GUID 鍵, UINT32 型別, 內容}；UINT32 為 4 位元組、UINT64／double 為 8 位元組、GUID 為 16 位元組、
 // 字串為 UINT32 字元數＋UTF-16、BLOB 為 UINT32 長度＋位元組；IUnknown 只在 by_reference 時寫入 8 位元組指標，否則略過。
@@ -445,6 +467,7 @@ std::span<const WindowsServiceDescriptor> media_foundation_service_descriptors()
             {"mf.dll","MFGetService",4},{"mfplat.dll","MFTEnum",7,0,1,2},{"mfplat.dll","MFTEnumEx",6,0,1,2},{"mfplat.dll","MFTEnum2",7,0,1,2},
             {"mfplat.dll","MFTRegister",9,0,3,0x58},{"mfplat.dll","MFTUnregister",1,0,1},{"mfplat.dll","MFTGetInfo",7,0,1},{"mfplat.dll","MFTRegisterLocal",8,0,0,0x58},
             {"mfplat.dll","MFTRegisterLocalByCLSID",8,0,0,0x58},{"mfplat.dll","MFTUnregisterLocal",1},{"mfplat.dll","MFTUnregisterLocalByCLSID",1,0,1},{"mf.dll","MFEnumDeviceSources",3},{"mf.dll","MFCreateDeviceSource",2},
+            {"mf.dll","MFGetSupportedMimeTypes",1},{"mf.dll","MFGetSupportedSchemes",1},
             {"mfplat.dll","MFCreateSourceResolver",1},{"mfreadwrite.dll","MFCreateSourceReaderFromURL",3},{"mfreadwrite.dll","MFCreateSourceReaderFromByteStream",3},{"mfreadwrite.dll","MFCreateSourceReaderFromMediaSource",3},{"mfreadwrite.dll","MFCreateSinkWriterFromURL",4},{"mfplat.dll","MFCreateFile",5,0,0,7},{"mfplat.dll","MFCreateMFByteStreamOnStream",2},{"mfplat.dll","MFCreateMFByteStreamOnStreamEx",2},{"mfplat.dll","MFCreateStreamOnMFByteStream",2},{"mfplat.dll","MFCreateStreamOnMFByteStreamEx",3},{"internal-mf","PipelinePoll",1},
             {"mf.dll","MFCreateMediaSession",2},{"mf.dll","MFCreateTopology",1},{"mf.dll","MFCreateTopologyNode",2,0,0,1},{"mf.dll","MFCreateSampleGrabberSinkActivate",3},{"mf.dll","MFCreateAudioRendererActivate",1},
             {"mfplat.dll","MFCreateCollection",1},{"mfplat.dll","MFPutWorkItem",3,0,0,1},{"mfplat.dll","MFPutWorkItem2",4,0,0,3},{"mfplat.dll","MFPutWorkItemEx",2,0,0,1},{"mfplat.dll","MFPutWorkItemEx2",3,0,0,3},
@@ -469,9 +492,11 @@ std::span<const WindowsServiceDescriptor> media_foundation_service_descriptors()
             {"mfplat.dll","MFCreateAMMediaTypeFromMFMediaType",3,0,2},{"mfplat.dll","MFCreateMFVideoFormatFromMFMediaType",3},{"mfplat.dll","MFCreateMediaTypeFromRepresentation",3,0,1},
             {"mfplat.dll","MFInitVideoFormat_RGB",4,0,0,0xe},{"mfplat.dll","MFConvertColorInfoToDXVA",2},{"mfplat.dll","MFMapDX9FormatToDXGIFormat",1,0,0,1},
             {"mfplat.dll","MFMapDXGIFormatToDX9Format",1,0,0,1},
+            {"mf.dll","MFCreateTranscodeProfile",1},{"mf.dll","MFCreateSimpleTypeHandler",1},{"mf.dll","MFShutdownObject",1},
             {"mfplat.dll","MFBeginCreateFile",7,0,0,7},{"mfplat.dll","MFEndCreateFile",2},{"mfplat.dll","MFCancelCreateFile",1},{"mfplat.dll","MFCreateTempFile",4,0,0,7},
             {"mfplat.dll","MFCreate2DMediaBuffer",5,0,0,0xf},{"mfplat.dll","MFCreateMediaBufferFromMediaType",5,0x2,0,0xc},{"mfplat.dll","MFCreateLegacyMediaBufferOnMFMediaBuffer",4,0,0,4},
-            {"mfplat.dll","CreatePropertyStore",1},{"mfplat.dll","MFCreateTransformActivate",1},{"mfplat.dll","MFCreateMFByteStreamWrapper",2},
+            {"mfplat.dll","CreatePropertyStore",1},{"mf.dll","CreateNamedPropertyStore",1},
+            {"mfplat.dll","MFCreateTransformActivate",1},{"mfplat.dll","MFCreateMFByteStreamWrapper",2},
             {"mfplat.dll","MFGetPluginControl",1},{"mfplat.dll","MFCreateSystemTimeSource",1},{"mfplat.dll","MFCreateTrackedSample",1},{"evr.dll","MFCreateVideoSampleFromSurface",2},{"evr.dll","MFCreateVideoSampleAllocator",2},{"mfplat.dll","MFCreateD3D12SynchronizationObject",3},{"mfplat.dll","MFCreateDXSurfaceBuffer",4,0,0,4},{"mfplat.dll","MFJoinWorkQueue",3,0,0,1},{"mfplat.dll","MFUnjoinWorkQueue",2,0,0,1},{"mfplat.dll","MFRegisterLocalSchemeHandler",2},{"mfplat.dll","MFRegisterLocalByteStreamHandler",3},
             {"internal-mf","ResolverDeliver",4,0,0,0xc},{"mfplat.dll","MFCreateVideoSampleAllocatorEx",2},
             {"internal-mf","TimedFire",2,0,0,2},{"internal-mf","PeriodicFire",2,0,0,2},{"internal-mf","QueueDone",1,0,0,1},{"internal-mf","MmcssEnter",1,0,0,1},{"internal-mf","MmcssLeave",1,0,0,1},
@@ -481,7 +506,7 @@ std::span<const WindowsServiceDescriptor> media_foundation_service_descriptors()
             {"mfplat.dll","MFRegisterPlatformWithMMCSS",3,0,0,4},{"mfplat.dll","MFUnregisterPlatformFromMMCSS",0},
             {"internal-mf","BufferDestroy",1},{"internal-mf","B_LockHost",4},{"internal-mf","B_UnlockHost",1}};
         std::set<std::string_view> names;const auto append=[&](const auto& methods){for(const auto& m:methods)if(names.insert(m.name).second)result.push_back({"internal-mf",m.name,m.args,m.wide,m.aggregate,m.narrow});};
-        append(mf::common);for(unsigned k=0;k<=mf::DesiredSample;++k)append(mf::methods(static_cast<mf::Kind>(k)));
+        append(mf::common);for(unsigned k=0;k<=mf::TranscodeProfile;++k)append(mf::methods(static_cast<mf::Kind>(k)));
         return result;
     }();return table;
 }
@@ -582,6 +607,34 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
     }
     if(!media_foundation_)media_foundation_=std::make_shared<MediaFoundationState>();auto& bridge=*media_foundation_;
 #include "mf_evr_allocator.inc"
+    if((service.symbol=="H_GetMajorType" || service.symbol=="H_IsMediaTypeSupported") &&
+        service_callback::completed(this,threads_.current,service.symbol,state)){
+        return nested_continuation(state,memory,service.symbol,[](GuestState&,GuestMemory&)->service_callback::Task<std::optional<std::uint32_t>>{
+            throw HostCallFault("媒體型別回呼重播不應重新建立");
+        });
+    }
+    if(service.symbol=="MFShutdownObject"){
+        return nested_continuation(state,memory,service.symbol,[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+            const WindowsCall call(s,m,service);
+            const auto object=call(0);
+            if(object){
+                const std::uint8_t bits=x86_?32:64;
+                MfGuidFrame frame(s,m);
+                const auto iid=frame.address();
+                m.write(GuestAddress{iid},mf::iid_Shutdown);
+                const auto hr=static_cast<std::uint32_t>(co_await service_callback::call_value(mf_com_slot(m,bits,object,0),{object,iid,iid+16}));
+                if(!(hr&0x80000000U)){
+                    const auto target=m.load(GuestAddress{iid+16},bits);
+                    if(target){
+                        (void)co_await service_callback::call_value(mf_com_slot(m,bits,target,3),{target});
+                        (void)co_await service_callback::call_value(mf_com_slot(m,bits,target,2),{target});
+                    }
+                }
+            }
+            call.return_to(s,0);
+            co_return std::nullopt;
+        });
+    }
     if(service.symbol=="MFInvokeCallback" || service.symbol=="MFPutWorkItemEx" || service.symbol=="MFPutWorkItemEx2"){
         const WindowsCall probe(state,memory,service);
         const bool invoke=service.symbol=="MFInvokeCallback";
@@ -929,7 +982,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
         else
         #include "mf_runtime_exports.inc"
         else
-        if(name=="MFCreateVideoSampleFromSurface"){
+        if(name=="MFCreateTranscodeProfile"){
+            out(arg(0));
+            auto profile=std::make_shared<Object>();
+            profile->kind=mf::TranscodeProfile;
+            profile->children.resize(std::size(mf::methods_TranscodeProfile)/2);
+            put(arg(0),create(profile,mf::TranscodeProfile),bits);
+        }else if(name=="MFCreateSimpleTypeHandler"){
+            out(arg(0));put(arg(0),make(mf::TypeHandler),bits);
+        }else if(name=="MFCreateVideoSampleFromSurface"){
             out(arg(1));const auto p=make(mf::Sample);
             try{
                 auto sample=object(p,mf::Sample);sample->evr_sample=sample->tracked=true;
@@ -996,6 +1057,25 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
             #include "mf_sink_methods.inc"
             #include "mf_pipeline_methods.inc"
             #include "mf_session_methods.inc"
+            else if(name.starts_with("Profile_")){
+                require(item->kind==mf::TranscodeProfile,no_interface);
+                // vtable 每兩個方法共用一個屬性集合，物件銷毀時由 children 統一釋放。
+                const auto methods=mf::methods(mf::TranscodeProfile);
+                const auto method=std::find_if(methods.begin(),methods.end(),[&](const auto& m){return m.name==name;});
+                require(method!=methods.end(),no_interface);
+                const auto slot=static_cast<std::size_t>(method-methods.begin());
+                auto& attributes=item->children[slot/2];
+                if(slot%2){
+                    out(arg(1));
+                    hold(attributes);
+                    put(arg(1),attributes,bits);
+                }else{
+                    hold(arg(1));
+                    const auto previous=attributes;
+                    attributes=arg(1);
+                    release(previous);
+                }
+            }
             else if(name.starts_with("A_")){
                 require(mf::attributes(item->kind),no_interface);
                 auto& lock=runtime_.critical_sections[item->pointers.at(item->kind)];
@@ -1321,6 +1401,70 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
                 else if(name=="Y_ContiguousCopyTo"){require(d(2)>=item->maximum,small);check(arg(1),item->maximum);map_buffer(*item,true,false);memory.write(GuestAddress{arg(1)},data(item->data,item->maximum));}
                 else if(name=="Y_ContiguousCopyFrom"){require(d(2)>=item->maximum,small);const auto bytes=data(arg(1),item->maximum);map_buffer(*item,true,true);memory.write(GuestAddress{item->data},bytes);flush_buffer(*item,true);}
                 else if(name=="Y_Copy2DTo"){auto target=object(arg(1),mf::Buffer);require(target->surface.has_value() && target->maximum==item->maximum && target->surface->row_pitch==item->surface->row_pitch && target->surface->height==item->surface->height);map_buffer(*item,false,false);const auto bytes=data(item->data,item->maximum);map_buffer(*target,false,true);memory.write(GuestAddress{target->data},bytes);flush_buffer(*target,false);}
+            }else if(item->kind==mf::TypeHandler && name.starts_with("H_")){
+                const auto current=item->current_type;
+                if(name=="H_GetMediaTypeCount")put(arg(1),1);
+                else if(name=="H_GetCurrentMediaType" || name=="H_GetMediaTypeByIndex"){
+                    const bool indexed=name=="H_GetMediaTypeByIndex";
+                    if(indexed)require(!d(1),0xc00d36b9U);
+                    const auto output=arg(indexed?2:1);out(output);hold(current);put(output,current,bits);
+                }else if(name=="H_SetCurrentMediaType"){
+                    hold(arg(1));item->current_type=arg(1);release(current);
+                }else{
+                    const bool compare=name=="H_IsMediaTypeSupported";
+                    const auto target=arg(1);
+                    if(compare && arg(2))out(arg(2));
+                    require(current!=0,compare?0xc00d36bbU:not_initialized);
+                    const auto stored=bridge.objects.find(current);
+                    const bool local=stored!=bridge.objects.end() && stored->second.object->kind==mf::MediaType;
+                    if(!compare && local){
+                        check(target,16);
+                        memory.write(GuestAddress{target},get(*stored->second.object,mf::MF_MT_MAJOR_TYPE,72).id);
+                    }else{
+                        const auto candidate=bridge.objects.find(target);
+                        const auto major=local?media_attribute_guid(stored->second.object->attributes,mf::MF_MT_MAJOR_TYPE):std::nullopt;
+                        const auto subtype=local?media_attribute_guid(stored->second.object->attributes,mf::MF_MT_SUBTYPE):std::nullopt;
+                        if(compare && local)require(major && target,invalid);
+                        if(compare && local && candidate!=bridge.objects.end()){
+                            const auto& attributes=candidate->second.object->attributes;
+                            const auto other_major=media_attribute_guid(attributes,mf::MF_MT_MAJOR_TYPE);
+                            require(other_major.has_value(),invalid);
+                            require(other_major==major && media_attribute_guid(attributes,mf::MF_MT_SUBTYPE)==subtype,0x80004005U);
+                        }else{
+                            return nested_continuation(state,memory,service.symbol,[service,bits,current,target,compare,local,major,subtype](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+                                const WindowsCall call(s,m,service);
+                                std::uint32_t hr;
+                                {
+                                    MfGuidFrame frame(s,m);
+                                    const auto buffer_address=frame.address();
+                                    if(!compare){
+                                        m.write(GuestAddress{buffer_address},mf::MF_MT_MAJOR_TYPE);
+                                        hr=static_cast<std::uint32_t>(co_await service_callback::call_value(mf_com_slot(m,bits,current,10),{current,buffer_address,target}));
+                                    }else if(!local){
+                                        hr=static_cast<std::uint32_t>(co_await service_callback::call_value(mf_com_slot(m,bits,current,35),{current,target,buffer_address}));
+                                        if(!(hr&0x80000000U))hr=(m.load(GuestAddress{buffer_address},32)&3U)==3U?0U:0x80004005U;
+                                    }else{
+                                        // 內建型別與客體型別都依 IMFAttributes 的主型別與子型別判定。
+                                        m.write(GuestAddress{buffer_address},mf::MF_MT_MAJOR_TYPE);
+                                        const auto get_guid=mf_com_slot(m,bits,target,10);
+                                        hr=static_cast<std::uint32_t>(co_await service_callback::call_value(get_guid,{target,buffer_address,buffer_address+16}));
+                                        if(hr&0x80000000U)hr=invalid;
+                                        else{
+                                            Guid other{};m.read(GuestAddress{buffer_address+16},other);
+                                            const bool major_matches=major==other;
+                                            m.write(GuestAddress{buffer_address},mf::MF_MT_SUBTYPE);
+                                            hr=static_cast<std::uint32_t>(co_await service_callback::call_value(get_guid,{target,buffer_address,buffer_address+16}));
+                                            std::optional<Guid> other_subtype;
+                                            if(!(hr&0x80000000U)){m.read(GuestAddress{buffer_address+16},other);other_subtype=other;}
+                                            hr=major_matches && subtype==other_subtype?0U:0x80004005U;
+                                        }
+                                    }
+                                }
+                                call.return_to(s,hr);co_return std::nullopt;
+                            });
+                        }
+                    }
+                }
             }else if(name.starts_with("D_") || name.starts_with("H_")){
                 require(item->kind==mf::Stream,no_interface);
                 if(name=="D_GetStreamIdentifier")put(arg(1),item->identifier);else if(name=="D_GetMediaTypeHandler"){out(arg(1));const auto p=create(item,mf::TypeHandler);hold(p);put(arg(1),p,bits);}

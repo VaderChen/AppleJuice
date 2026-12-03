@@ -1,0 +1,6 @@
+NDR_FULL_POINTER(NdrFullPointerFree, 8)
+NDR_FULL_POINTER(NdrFullPointerInsertRefId, 12)
+NDR_FULL_POINTER(NdrFullPointerQueryPointer, 16)
+NDR_FULL_POINTER(NdrFullPointerQueryRefId, 16)
+NDR_FULL_POINTER(NdrFullPointerXlatFree, 4)
+NDR_FULL_POINTER(NdrFullPointerXlatInit, 8)

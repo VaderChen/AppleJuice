@@ -1,8 +1,100 @@
+// 程序內登錄由 IMFActivate 持有；永久登錄則依目前程序的 WOW64 檢視，從使用者與機器的 CLSID 取得處理器。
+const auto registered_source_handlers = [this](bool schemes, std::u16string_view filter, const auto& visit) {
+    if (!registry_file_.empty() && !runtime_.network.external_io) throw HostCallFault("比較模式不允許持久登錄檔 I/O");
+    const auto user = registry_current_user_path();
+    auto& registry = runtime_.registry;
+    RegistryTransaction transaction(registry, registry_file_, &registry_store_cache_, true);
+    if (transaction.error) throw Failure{0x80070000U | transaction.error};
+    for (const auto& root : {user, std::u16string(1, 2)}) {
+        auto base = root + u"\\software\\microsoft\\windows media foundation\\" + (schemes ? u"schemehandlers" : u"bytestreamhandlers");
+        const auto prefix = registry_view_path(std::move(base), registry_view(0, x86_)) + u"\\";
+        const auto visit_key = [&](const auto& entry, std::u16string_view key) {
+            try { (void)registry_security_access(entry.first, 1); }
+            catch (const SecurityDescriptorError&) { return; }
+            for (const auto& [value_name, value] : entry.second) {
+                if (value.type == 1)
+                    if (const auto id = parse_windows_guid(value_name, true)) visit(key, *id);
+            }
+        };
+        if (!filter.empty()) {
+            if (const auto it = registry.keys.find(prefix + std::u16string(filter)); it != registry.keys.end()) visit_key(*it, filter);
+            continue;
+        }
+        for (auto it = registry.keys.lower_bound(prefix); it != registry.keys.end() && it->first.starts_with(prefix); ++it) {
+            const auto key = std::u16string_view(it->first).substr(prefix.size());
+            if (!key.empty() && key.find(u'\\') == key.npos) visit_key(*it, key);
+        }
+    }
+};
+// 依來源本身的 IMFAttributes 及 URL 選擇處理器；客體 COM 呼叫可暫停並在同一個續行內接續。
+const auto select_source_handler = [&](std::u16string key, bool bytes, std::uint64_t stream) {
+    return service_callback::invoke<std::uint64_t>(this, threads_.current, state, memory, "mf-select-source-handler", byte_stream_begin,
+        [this, bytes, stream, key=std::move(key), registered_source_handlers](GuestState& s, GuestMemory& m) -> service_callback::Task<std::uint64_t> {
+            const std::uint8_t width = x86_ ? 32 : 64;
+            const auto method = [&](std::uint64_t target, unsigned slot) {
+                const auto table = m.load(GuestAddress{target}, width);
+                return m.load(GuestAddress{table + slot * (width / 8U)}, width);
+            };
+            GuestScratch scratch(*this, m, s);
+            const auto block = scratch.allocate(48);
+            if (!block) throw Failure{0x8007000eU};
+            const auto output = block + 32;
+            std::u16string mime;
+            if (bytes && stream && !media_foundation_->objects.contains(stream)) {
+                constexpr auto content_type = mf::guid(0xfc358289,0x3cb6,0x460c,{0xa4,0x24,0xb6,0x68,0x12,0x60,0x37,0x5a});
+                // 本機 MIME 註冊名稱最長 1024 字元，登錄子機碼名稱的上限更短。
+                const auto text = scratch.allocate(1025 * 2);
+                if (!text) throw Failure{0x8007000eU};
+                m.write(GuestAddress{block}, mf::iid_Attributes);
+                const auto query = static_cast<std::uint32_t>(co_await service_callback::call_value(method(stream, 0), {stream, block, output}));
+                const auto attributes = query ? 0 : m.load(GuestAddress{output}, width);
+                if (attributes) {
+                    m.write(GuestAddress{block}, content_type);
+                    const auto read = static_cast<std::uint32_t>(co_await service_callback::call_value(method(attributes, 12),
+                        {attributes, block, text, 1025, block + 44}));
+                    (void)co_await service_callback::call_value(method(attributes, 2), {attributes});
+                    if (!read && m.load(GuestAddress{block + 44}, 32) <= 1024) {
+                        mime = read_utf16(m, GuestAddress{text}, 1025);
+                        for (auto& c : mime) c = unicode_case_unit(c, false);
+                    }
+                }
+            }
+            std::vector<std::uint64_t> activations;
+            for (const auto& h : media_foundation_->local_handlers) {
+                const bool match = bytes ? ((!mime.empty() && mime == h.mime) ||
+                                             (!key.empty() && !h.extension.empty() && std::u16string_view(key).substr(1) == h.extension))
+                                         : (!key.empty() && key == h.scheme);
+                if (match && std::find(activations.begin(), activations.end(), h.activate) == activations.end()) activations.push_back(h.activate);
+            }
+            const auto iid = bytes ? mf::iid_ByteStreamHandler : mf::iid_SchemeHandler;
+            m.write(GuestAddress{block}, iid);
+            for (auto activate : activations) {
+                m.store(GuestAddress{output}, width, 0);
+                const auto hr = static_cast<std::uint32_t>(co_await service_callback::call_value(method(activate, 33), {activate, block, output}));
+                if (!hr) if (const auto handler = m.load(GuestAddress{output}, width)) co_return handler;
+            }
+            std::vector<WindowsGuid> classes;
+            const auto collect = [&](std::u16string_view, const WindowsGuid& clsid) {
+                if (std::find(classes.begin(), classes.end(), clsid) == classes.end()) classes.push_back(clsid);
+            };
+            if (!mime.empty()) registered_source_handlers(false, mime, collect);
+            if (!key.empty()) registered_source_handlers(!bytes, key, collect);
+            for (const auto& clsid : classes) {
+                m.write(GuestAddress{block+16}, clsid);
+                m.store(GuestAddress{output}, width, 0);
+                const auto hr = static_cast<std::uint32_t>(co_await service_callback::call_value(resolve("ole32.dll", "CoCreateInstance").value,
+                    {block+16, 0, 1, block, output}));
+                if (!hr) if (const auto handler = m.load(GuestAddress{output}, width)) co_return handler;
+            }
+            co_return 0;
+        });
+};
 // Resolver 與 Reader 共用已授權檔案、PCM 格式、媒體物件及回呼排程。
 const auto open_media_stream=[&](std::uint64_t url,std::uint32_t flags){
     require(url!=0,pointer_error);auto path=read_utf16(memory,GuestAddress{url});require(!path.empty());
-    if(path.starts_with(u"file://")){
-        path.erase(0,7);if(path.starts_with(u"localhost/"))path.erase(0,9);
+    if(path.size() >= mf::file_url_prefix.size() && std::equal(mf::file_url_prefix.begin(), mf::file_url_prefix.end(),
+            path.begin(), [](char16_t expected, char16_t actual){ return expected == unicode_case_unit(actual, false); })){
+        path.erase(0,mf::file_url_prefix.size());if(path.starts_with(u"localhost/"))path.erase(0,9);
         if(path.size()>=3 && path[0]==u'/' && path[2]==u':')path.erase(0,1);
         const auto encoded=utf16_to_utf8(path);std::string decoded;
         for(std::size_t i=0;i<encoded.size();++i){
@@ -29,8 +121,9 @@ const auto file_source_create=[&](const std::shared_ptr<ByteStreamState>& stream
         };
         // 開頭 16 bytes 足以辨認 ASF Header Object GUID；MP4 與 RIFF 只看前 8 bytes。
         std::array<std::uint8_t,16> head{};if(const auto available=size-file->base;available>=8)read(0,std::span<std::uint8_t>(head).first(available>=16?16:8));
-        if(mf::asf_signature(head)){try{file->asf=mf::read_asf_movie(size-file->base,read);}catch(const std::invalid_argument&){throw Failure{mf::asf_invalid_data};}}
-        else if(mf::mp4_signature(std::span<const std::uint8_t,16>(head).first<8>())){try{file->movie=mf::read_mp4_movie(size-file->base,read);}catch(const std::invalid_argument&){throw Failure{0xc00d36c4U};}}
+        const auto container = mf::source_container(head);
+        if(container == mf::SourceContainer::Asf){try{file->asf=mf::read_asf_movie(size-file->base,read);}catch(const std::invalid_argument&){throw Failure{mf::asf_invalid_data};}}
+        else if(container == mf::SourceContainer::Mp4){try{file->movie=mf::read_mp4_movie(size-file->base,read);}catch(const std::invalid_argument&){throw Failure{0xc00d36c4U};}}
         else {const auto parsed=parse_pcm_wave_stream(size-file->base,read);require(parsed.has_value(),0xc00d36c4U);file->wave=*parsed;}
     }
     if(file->movie){try{return movie_source_create(std::move(file),external);}catch(const std::invalid_argument&){throw Failure{0xc00d36c4U};}}

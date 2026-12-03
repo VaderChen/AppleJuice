@@ -22,6 +22,47 @@
 #include <cstdio>
 namespace x64arm {
 namespace {
+bool known_gdi_brush(const GuiState& gui,std::uint64_t handle){
+    return (handle>=0xb000 && handle<=0xb005) || handle==0xb012 || gui.brushes.contains(handle);
+}
+// 驅動程式以墨量為索引。一般模式保留 3:3:2 的位元位置，反向模式則緊密排列於中央。
+std::uint32_t cmy_palette_entry(unsigned mask, bool inverted, unsigned index) {
+    if (!mask) return (inverted ? index : 255 - index) * 0x010101U;
+    const unsigned cyan = mask <= 2 ? 3 + mask : mask >> 5;
+    const unsigned magenta = mask <= 2 ? 3 + mask : (mask >> 2) & 7;
+    const unsigned yellow = mask <= 2 ? 3 + mask : mask & 3;
+    const unsigned count = (cyan + 1) * (magenta + 1) * (yellow + 1);
+    unsigned c, m, y;
+    if (!inverted && mask > 2) {
+        c = std::min(index >> 5, cyan);
+        m = std::min((index >> 2) & 7, magenta);
+        y = std::min(index & 3, yellow);
+    } else {
+        if (inverted) {
+            // 以白色端為起點計算墨量。奇數色立方在中央多佔一格以支援 XOR。
+            const int from_white = 255 - static_cast<int>(index);
+            const int padding = (256 - count) / 2;
+            const int rank = from_white - padding - ((count & 1) && index < 128);
+            index = static_cast<unsigned>(std::clamp(rank, 0, static_cast<int>(count - 1)));
+        } else {
+            index = std::min(index, count - 1);
+        }
+        y = index % (yellow + 1);
+        index /= yellow + 1;
+        m = index % (magenta + 1);
+        c = index / (magenta + 1);
+    }
+    const auto intensity = [](unsigned ink, unsigned maximum) {
+        return ((maximum - ink) * 255 + maximum / 2) / maximum;
+    };
+    return intensity(c, cyan) | (intensity(m, magenta) << 8) | (intensity(y, yellow) << 16);
+}
+
+std::uint32_t gamma_channel(unsigned value, std::uint16_t gamma) {
+    if (!value || value == 255 || gamma == 10000) return value;
+    if (!gamma) return 0;
+    return static_cast<std::uint32_t>(std::lround(255 * std::pow(value / 255.0, 10000.0 / gamma)));
+}
 bool trace_gdi_calls(){static const bool enabled=std::getenv("X64ARM_TRACE_GDI_CALLS")!=nullptr;return enabled;}
 double trace_gdi_time(){return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();}
 // DDB 的單色位元在 ROP 前轉換。以透明色鍵保留符合的像素，其餘像素由 PATCOPY 上色。
@@ -80,7 +121,7 @@ bool WindowsServices::flush_gdi_batch(GuestMemory& memory){
 bool WindowsServices::begin_gdi_batch_call(GuestMemory& memory,const WindowsServiceDescriptor& service){
     // 只有 BOOL 繪圖可延後；其他 GDI 操作在進入 provider 前完成既有批次。
     // 此邊界共用於文字、路徑、圖像及繪圖狀態，物件切換後可直接讀 DIB。
-    static constexpr std::string_view names[]{"BitBlt","StretchBlt","PatBlt","AlphaBlend","GdiAlphaBlend",
+    static constexpr std::string_view names[]{"BitBlt","StretchBlt","PatBlt","PolyPatBlt","AlphaBlend","GdiAlphaBlend",
         "TransparentBlt","GradientFill","GdiGradientFill","TextOutA","TextOutW","ExtTextOutA","ExtTextOutW",
         "LineTo","Polyline","PolylineTo","Polygon","PolyPolygon","PolyPolyline","PolyBezier","PolyBezierTo",
         "Rectangle","Ellipse","RoundRect","Arc","ArcTo","Chord","Pie","AngleArc","FillPath","StrokePath","StrokeAndFillPath","SetPixelV"};
@@ -279,11 +320,10 @@ std::uint64_t WindowsServices::create_pattern_brush(GuestState& state,GuestMemor
         if(backing)memory.write(GuestAddress{backing},bits);
         pattern.dib_address=backing;
         gui_.brush_patterns.emplace(handle,std::move(pattern));
-        if(dib_usage)gui_.brush_dib_patterns.emplace(handle,std::array<std::uint64_t,2>{*dib_usage,source});
-        else gui_.brush_pattern_sources.emplace(handle,source);
+        gui_.brush_pattern_descriptions.emplace(handle,std::array<std::uint64_t,2>{dib_usage.value_or(GuiState::bitmap_pattern_usage),source});
         gui_.brushes.emplace(handle,0);
     }catch(...){
-        gui_.brush_patterns.erase(handle);gui_.brush_dib_patterns.erase(handle);gui_.brush_pattern_sources.erase(handle);
+        gui_.brush_patterns.erase(handle);gui_.brush_pattern_descriptions.erase(handle);
         if(backing)(void)free_heap(memory,backing,state);
         throw;
     }
@@ -300,9 +340,9 @@ std::shared_ptr<RasterSurface> WindowsServices::gdi_translated_brush(std::uint64
        context->second.icm_profile!=entry->second.profile)return {};
     return entry->second.surface;
 }
-std::shared_ptr<RasterSurface> WindowsServices::gdi_brush_raster(std::uint64_t handle,std::uint64_t hdc,GuiDraw& draw){
-    const auto found=gui_.brush_patterns.find(handle);
-    if(found==gui_.brush_patterns.end())return {};
+std::shared_ptr<RasterSurface> WindowsServices::gdi_brush_raster(GuestMemory& memory,std::uint64_t handle,std::uint64_t hdc,GuiDraw& draw){
+    const auto* bitmap=gui_.brush_pattern(handle);
+    if(!bitmap)return {};
     const auto& dc=gui_.contexts.at(hdc);
     const auto mapping=dc.icm_mode==2 && icm_profiles_?icm_profiles_->drawing_mapping(hdc):nullptr;
     if(dc.icm_mode==2 && icm_profiles_){
@@ -312,18 +352,21 @@ std::shared_ptr<RasterSurface> WindowsServices::gdi_brush_raster(std::uint64_t h
             draw.pattern_brush=handle;draw.pattern_monochrome=false;return translated;
         }
     }
-    const auto& pattern=found->second;
-    const auto dib=gui_.brush_dib_patterns.find(handle);
+    const auto& pattern=*bitmap;
+    const auto usage=gui_.brush_pattern_usage(handle);
+    const auto published=gui_.brush_bitmap_handles.find(handle);
     draw.pattern_brush=handle;
-    draw.pattern_monochrome=pattern.bits_per_pixel==1 && dib==gui_.brush_dib_patterns.end();
-    const bool indexed=dib!=gui_.brush_dib_patterns.end() && dib->second[0] && pattern.bits_per_pixel<=8;
+    draw.pattern_monochrome=pattern.bits_per_pixel==1 && usage==GuiState::bitmap_pattern_usage;
+    const bool indexed=usage!=GuiState::bitmap_pattern_usage && usage && pattern.bits_per_pixel<=8;
     if(indexed || (mapping && !draw.pattern_monochrome)){
         // 先解析目的 DC 的邏輯色盤，再轉換原始筆刷。NT 已轉成裝置色的圖樣直接沿用。
+        if(published!=gui_.brush_bitmap_handles.end())import_dib_bitmap(memory,published->second);
         auto colors=pattern.pixels;
         if(indexed)for(auto& color:colors)color=gui_resolve_color(gui_,dc,0x01000000U|(color&0xffffU));
         if(mapping && !draw.pattern_monochrome && !mapping->convert(colors))throw HostCallFault("圖樣色彩轉換失敗");
         return make_hardware_raster(pattern.width,pattern.height,colors);
     }
+    if(published!=gui_.brush_bitmap_handles.end())return raster_for_target(memory,0,published->second,false);
     const auto cached=rasters_.find(handle);
     if(cached!=rasters_.end())return cached->second;
     auto surface=make_hardware_raster(pattern.width,pattern.height,pattern.pixels);
@@ -346,7 +389,7 @@ bool WindowsServices::raster_draw(GuestMemory& memory,std::uint64_t dc,GuiDraw& 
             if(const auto mapping=icm_profiles_->drawing_mapping(dc))mapping->convert(draw);
         return false;
     }
-    const auto pattern=gdi_brush_raster(draw.pattern_brush,dc,draw);
+    const auto pattern=gdi_brush_raster(memory,draw.pattern_brush,dc,draw);
     surface->draw(draw,pattern.get());if(native_gui_ && draw.kind==GuiDraw::Kind::Text && dc>=0x10000000)native_gui_->graphics_text(dc-0x10000000,draw);return true;
 }
 std::span<const WindowsServiceDescriptor> gdi_service_descriptors(){
@@ -355,7 +398,7 @@ std::span<const WindowsServiceDescriptor> gdi_service_descriptors(){
         {"user32.dll","DrawStateA",10},{"user32.dll","DrawStateW",10},
         {"comctl32.dll","DrawShadowText",9,0,0,0x1f4},{"user32.dll","DrawTextW",5},{"user32.dll","DrawTextA",5},{"user32.dll","DrawTextExW",6},{"user32.dll","DrawTextExA",6},
         {"user32.dll","TabbedTextOutW",8},{"user32.dll","TabbedTextOutA",8},{"user32.dll","GetTabbedTextExtentW",5},{"user32.dll","GetTabbedTextExtentA",5},
-        {"user32.dll","FillRect",3},{"user32.dll","FrameRect",3},{"user32.dll","InvertRect",2},{"user32.dll","DrawFocusRect",2},{"user32.dll","DrawEdge",4},{"user32.dll","DrawFrameControl",4},{"gdi32.dll","GdiFlush",0},{"gdi32.dll","BitBlt",9},{"gdi32.dll","StretchBlt",11},{"msimg32.dll","AlphaBlend",11},{"gdi32.dll","GdiAlphaBlend",11},{"msimg32.dll","TransparentBlt",11},{"gdi32.dll","PatBlt",6},{"gdi32.dll","CreateHatchBrush",2},{"gdi32.dll","Ellipse",5},
+        {"user32.dll","FillRect",3},{"user32.dll","FrameRect",3},{"user32.dll","InvertRect",2},{"user32.dll","DrawFocusRect",2},{"user32.dll","DrawEdge",4},{"user32.dll","DrawFrameControl",4},{"gdi32.dll","GdiFlush",0},{"gdi32.dll","BitBlt",9},{"gdi32.dll","StretchBlt",11},{"msimg32.dll","AlphaBlend",11},{"gdi32.dll","GdiAlphaBlend",11},{"msimg32.dll","TransparentBlt",11},{"gdi32.dll","PatBlt",6},{"gdi32.dll","PolyPatBlt",5,0,0,0x1a},{"win32u.dll","NtGdiPolyPatBlt",5,0,0,0x1a},{"gdi32.dll","CreateHatchBrush",2},{"gdi32.dll","Ellipse",5},
         {"user32.dll","DrawIcon",4},{"user32.dll","DrawIconEx",9},
         {"gdi32.dll","SetStretchBltMode",2},{"gdi32.dll","GetStretchBltMode",1},
         {"win32u.dll","NtGdiSetTextJustification",3,0,0,6},
@@ -365,12 +408,14 @@ std::span<const WindowsServiceDescriptor> gdi_service_descriptors(){
         {"gdi32.dll","SetBitmapDimensionEx",4,0,0,6},{"gdi32.dll","GetBitmapDimensionEx",2},{"gdi32.dll","GetRasterizerCaps",2,0,0,2},{"win32u.dll","NtGdiGetRasterizerCaps",2,0,0,2},{"gdi32.dll","SetBrushOrgEx",4},{"gdi32.dll","GetBrushOrgEx",2},{"gdi32.dll","CreatePatternBrush",1},
         {"win32u.dll","NtGdiCreateBitmap",5,0,0,0xf},{"win32u.dll","NtGdiCreateCompatibleBitmap",3,0,0,6},
         {"win32u.dll","NtGdiCreateDIBSection",9,0,0,0x74},
+        {"win32u.dll","NtGdiGetColorSpaceforBitmap",1},{"win32u.dll","NtGdiMonoBitmap",1},
         {"win32u.dll","NtGdiCreatePaletteInternal",2,0,0,0x2},{"win32u.dll","NtGdiDoPalette",6,0,0,0x36},
+        {"win32u.dll","NtGdiHT_Get8BPPFormatPalette",4,0,0,0xe},{"win32u.dll","NtGdiHT_Get8BPPMaskPalette",6,0,0,0x3e},
         {"win32u.dll","NtGdiSelectBitmap",2},{"win32u.dll","NtGdiSelectBrush",2},
         {"win32u.dll","NtGdiSelectPen",2},{"win32u.dll","NtGdiSelectFont",2},
         {"win32u.dll","NtGdiGetDCforBitmap",1},{"win32u.dll","NtGdiDeleteObjectApp",1},
         {"win32u.dll","NtGdiCreateSolidBrush",2,0,0,1},{"win32u.dll","NtGdiCreateHatchBrushInternal",3,0,0,7},
-        {"win32u.dll","NtGdiCreatePatternBrushInternal",3,0,0,6},
+        {"win32u.dll","NtGdiCreatePatternBrushInternal",3,0,0,6},{"win32u.dll","NtGdiGetObjectBitmapHandle",2},
         {"gdi32.dll","GetBitmapBits",3},{"gdi32.dll","SetBitmapBits",3},{"gdi32.dll","CreateBrushIndirect",1},
         {"win32u.dll","NtGdiGetDeviceGammaRamp",2},{"win32u.dll","NtGdiSetDeviceGammaRamp",2},
         {"gdi32.dll","GetDeviceGammaRamp",2},{"gdi32.dll","SetDeviceGammaRamp",2},
@@ -402,7 +447,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
     if(nt_bit || nt_stretch || symbol=="NtGdiAlphaBlend" || symbol=="NtGdiCreateBitmap" || symbol=="NtGdiCreateCompatibleBitmap")symbol.remove_prefix(5);
     if(symbol=="NtGdiCreateHatchBrushInternal")symbol="CreateHatchBrush";
     if(symbol=="NtGdiCreatePatternBrushInternal")symbol="CreatePatternBrush";
-    if(symbol=="NtGdiGetDeviceGammaRamp" || symbol=="NtGdiSetDeviceGammaRamp")symbol.remove_prefix(5);
+    if(symbol=="NtGdiGetDeviceGammaRamp" || symbol=="NtGdiSetDeviceGammaRamp" || symbol=="NtGdiPolyPatBlt")symbol.remove_prefix(5);
     if(symbol=="NtGdiGetRasterizerCaps")symbol="GetRasterizerCaps";
     if(trace_gdi_calls()){
         std::fprintf(stderr,"[gdi-call] unix=%.6f pid=%llu thread=%llu action=%.*s",trace_gdi_time(),static_cast<unsigned long long>(process_id()),static_cast<unsigned long long>(threads_.current),static_cast<int>(symbol.size()),symbol.data());
@@ -415,6 +460,39 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
     if(symbol=="NtGdiCreateSolidBrush"){
         result=nested_service(state,memory,"gdi32.dll","CreateSolidBrush",{d(0)});
         arg.return_to(state,result);return std::nullopt;
+    }
+    if(symbol=="NtGdiGetObjectBitmapHandle"){
+        const auto brush=arg(0);
+        if(known_gdi_brush(gui_,brush)){
+            const auto usage=gui_.brush_pattern_usage(brush);
+            memory.check(GuestAddress{arg(1)},4,Access::Write);
+            if(const auto old=gui_.brush_bitmap_handles.find(brush);old!=gui_.brush_bitmap_handles.end())result=old->second;
+            else if(const auto source=gui_.brush_patterns.find(brush);source!=gui_.brush_patterns.end()){
+                // 先配置索引，再搬移既有節點；不複製圖樣或客體位址。
+                const auto handle=gui_.next_object;
+                gui_.brush_bitmap_handles.emplace(brush,handle);
+                auto node=gui_.brush_patterns.extract(source);node.key()=handle;
+                gui_.bitmaps.insert(std::move(node));
+                rasters_.erase(brush);
+                result=gui_.next_object++;
+            }
+            memory.store(GuestAddress{arg(1)},32,usage==GuiState::bitmap_pattern_usage?0:usage);
+        }
+        arg.return_to(state,result);return std::nullopt;
+    }
+    if(symbol=="NtGdiMonoBitmap"){
+        const auto bitmap=gui_.bitmaps.find(arg(0));
+        // 新記憶體 DC 選用的系統點陣圖是一張 1×1 的單色圖。
+        arg.return_to(state,arg(0)==0xb015 || (bitmap!=gui_.bitmaps.end() && bitmap->second.bits_per_pixel==1));
+        return std::nullopt;
+    }
+    if(symbol=="NtGdiGetColorSpaceforBitmap"){
+        if(icm_profiles_ && gui_.bitmaps.contains(arg(0))){
+            const auto it=icm_profiles_->bitmap_color_spaces.find(arg(0));
+            if(it!=icm_profiles_->bitmap_color_spaces.end())result=it->second;
+        }
+        arg.return_to(state,result);
+        return std::nullopt;
     }
     if(symbol=="NtGdiGetDCforBitmap"){
         if(gui_.bitmaps.contains(arg(0))){
@@ -670,82 +748,115 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
     }
 #include "windows_gdi_gradient.inc"
 #include "windows_gdi_draw_stream.inc"
-    else if(symbol=="BitBlt" || symbol=="StretchBlt" || (symbol=="AlphaBlend" || symbol=="GdiAlphaBlend") || symbol=="TransparentBlt" || symbol=="PatBlt"){
-        const bool pat=symbol=="PatBlt",stretch=symbol!="BitBlt" && !pat,alpha=(symbol=="AlphaBlend" || symbol=="GdiAlphaBlend"),transparent=symbol=="TransparentBlt";
-        const auto mode=d(pat?5:stretch?10:8),rop=alpha || transparent?0xccU:(mode>>16)&255U;
+    else if(symbol=="BitBlt" || symbol=="StretchBlt" || (symbol=="AlphaBlend" || symbol=="GdiAlphaBlend") || symbol=="TransparentBlt" || symbol=="PatBlt" || symbol=="PolyPatBlt"){
+        const bool poly=symbol=="PolyPatBlt";
+        const bool pat=poly || symbol=="PatBlt",stretch=symbol!="BitBlt" && !pat,alpha=(symbol=="AlphaBlend" || symbol=="GdiAlphaBlend"),transparent=symbol=="TransparentBlt";
+        const auto mode=d(poly?1:pat?5:stretch?10:8),rop=alpha || transparent?0xccU:(mode>>16)&255U;
         const bool reads_source=((rop^(rop>>2))&0x33U)!=0,reads_pattern=((rop^(rop>>4))&15U)!=0;
-        const auto sx=pat?0:si(6),sy=pat?0:si(7),sw=stretch?si(8):si(3),sh=stretch?si(9):si(4);
-        const auto destination=blit_rect(si(1),si(2),si(3),si(4));
-        const auto source=reads_source?blit_rect(sx,sy,sw,sh):std::optional{GuiRect{}};
-        if(!known_dc || (reads_source && !gui_.contexts.contains(arg(5)))){if(!nt_bit)last_error_=6;}
-        else if((pat && reads_source) || (alpha && (mode&0xff00ffffU & ~0x01000000U)) || ((alpha || transparent) && (si(3)<=0 || si(4)<=0 || sw<=0 || sh<=0)))last_error_=87;
-        else if(!alpha && !transparent && (mode&0x40000000U))last_error_=50; // CAPTUREBLT 需要視窗合成後端。
-        else if(!si(3) || !si(4) || (reads_source && (!sw || !sh)))result=1;
-        else if(!destination || !source)last_error_=87;
-        else if(reads_pattern && dc.brush==0xb005)result=1;
-        else if(pat && gui_.emf_recorders.contains(arg(0))){
-            // 中繼檔錄製 DC 沒有點陣表面：PatBlt 只讀 pattern 與目的地，以等價 ROP2（真值表 P*2+D）錄成填色。
-            GuiDraw fill;fill.kind=GuiDraw::Kind::Fill;const auto handle=dc.brush;
-            fill.color=handle==0xb012?dc.dc_brush_color:gui_.brushes.contains(handle)?gui_.brushes.at(handle):handle==0xb000?0xffffff:handle==0xb001?0xc0c0c0:handle==0xb002?0x808080:handle==0xb003?0x404040:0;
-            fill.hatch=gui_.brush_hatches.contains(handle)?gui_.brush_hatches.at(handle):-1;fill.pattern_opaque=dc.mode==2;fill.pattern_background=dc.background;fill.pattern_color=dc.color;fill.brush_origin=dc.brush_origin;
-            if(gui_.brush_patterns.contains(handle)){fill.pattern_brush=handle;fill.pattern_monochrome=gui_.brush_patterns.at(handle).bits_per_pixel==1;}
-            std::uint32_t truth=0;for(unsigned pattern_bit=0;pattern_bit<2;++pattern_bit)for(unsigned target_bit=0;target_bit<2;++target_bit)if((rop>>(pattern_bit*4+target_bit))&1U)truth|=1U<<(pattern_bit*2+target_bit);fill.rop2=truth+1;
-            const auto [x0,y0,x1,y1]=*destination;fill.x=std::min(x0,x1);fill.y=std::min(y0,y1);fill.right=std::max(x0,x1);fill.bottom=std::max(y0,y1);
-            fill.clipped=dc.clipped;fill.clip=dc.clip;fill.excluded=dc.excluded;
-            if(raster_draw(memory,arg(0),fill))result=1;else last_error_=50;
-        }
-        else {
-            auto src=reads_source?raster_surface(memory,arg(5),false):std::shared_ptr<RasterSurface>{};
-            if(reads_source && !src)last_error_=50;
+        const auto transfer=[&](std::int32_t x,std::int32_t y,std::int32_t width,std::int32_t height,std::uint64_t brush_handle){
+            bool transferred=false;
+            const auto sx=pat?0:si(6),sy=pat?0:si(7),sw=stretch?si(8):width,sh=stretch?si(9):height;
+            const auto destination=blit_rect(x,y,width,height);
+            const auto source=reads_source?blit_rect(sx,sy,sw,sh):std::optional{GuiRect{}};
+            if(!known_dc || (!pat && reads_source && !gui_.contexts.contains(arg(5)))){if(!nt_bit)last_error_=6;}
+            else if((pat && reads_source) || (alpha && (mode&0xff00ffffU & ~0x01000000U)) || ((alpha || transparent) && (width<=0 || height<=0 || sw<=0 || sh<=0)))last_error_=87;
+            else if(!alpha && !transparent && (mode&0x40000000U))last_error_=50; // CAPTUREBLT 需要視窗合成後端。
+            else if(!width || !height || (reads_source && (!sw || !sh)))transferred=true;
+            else if(!destination || !source)last_error_=87;
+            else if(reads_pattern && brush_handle==0xb005)transferred=true;
+            else if(pat && gui_.emf_recorders.contains(arg(0))){
+                // 中繼檔錄製 DC 沒有點陣表面：PatBlt 只讀 pattern 與目的地，以等價 ROP2（真值表 P*2+D）錄成填色。
+                GuiDraw fill;fill.kind=GuiDraw::Kind::Fill;const auto handle=brush_handle;
+                fill.color=handle==0xb012?dc.dc_brush_color:gui_.brushes.contains(handle)?gui_.brushes.at(handle):handle==0xb000?0xffffff:handle==0xb001?0xc0c0c0:handle==0xb002?0x808080:handle==0xb003?0x404040:0;
+                fill.hatch=gui_.brush_hatches.contains(handle)?gui_.brush_hatches.at(handle):-1;fill.pattern_opaque=dc.mode==2;fill.pattern_background=dc.background;fill.pattern_color=dc.color;fill.brush_origin=dc.brush_origin;
+                if(const auto* pattern=gui_.brush_pattern(handle)){fill.pattern_brush=handle;fill.pattern_monochrome=pattern->bits_per_pixel==1;}
+                std::uint32_t truth=0;for(unsigned pattern_bit=0;pattern_bit<2;++pattern_bit)for(unsigned target_bit=0;target_bit<2;++target_bit)if((rop>>(pattern_bit*4+target_bit))&1U)truth|=1U<<(pattern_bit*2+target_bit);fill.rop2=truth+1;
+                const auto [x0,y0,x1,y1]=*destination;fill.x=std::min(x0,x1);fill.y=std::min(y0,y1);fill.right=std::max(x0,x1);fill.bottom=std::max(y0,y1);
+                fill.clipped=dc.clipped;fill.clip=dc.clip;fill.excluded=dc.excluded;
+                if(raster_draw(memory,arg(0),fill))transferred=true;else last_error_=50;
+            }
             else {
-                RasterBlit options;options.operation=rop;options.transparent=transparent?mode&0xffffffU:UINT32_MAX;auto& brush=options.brush;
-                const auto handle=dc.brush;brush.color=handle==0xb012?dc.dc_brush_color:gui_.brushes.contains(handle)?gui_.brushes.at(handle):handle==0xb000?0xffffff:handle==0xb001?0xc0c0c0:handle==0xb002?0x808080:handle==0xb003?0x404040:0;
-                brush.hatch=gui_.brush_hatches.contains(handle)?gui_.brush_hatches.at(handle):-1;brush.pattern_opaque=dc.mode==2;brush.pattern_background=dc.background;brush.pattern_color=dc.color;brush.brush_origin=dc.brush_origin;
-                gui_resolve_draw_colors(gui_,dc,brush);
-                const auto pattern=reads_pattern?gdi_brush_raster(handle,arg(0),brush):nullptr;
-                auto target_dc=dc;if(!stretch || alpha || (transparent && dc.stretch_mode<3))target_dc.stretch_mode=3;
-                GuiRect source_rect=*source;bool valid=true;
-                if(reads_source){const auto transform=gui_device_transform(gui_.contexts.at(arg(5)));if(transform[1]!=0 || transform[2]!=0){last_error_=87;valid=false;}
-                    else {const auto a=gui_integer_point(transform,source_rect[0],source_rect[1]),b=gui_integer_point(transform,source_rect[2],source_rect[3]);if(!a || !b){last_error_=87;valid=false;}else source_rect={(*a)[0],(*a)[1],(*b)[0],(*b)[1]};}}
-                if(valid && alpha){
-                    const auto& r=source_rect;
-                    if(r[0]<0 || r[1]<0 || r[2]<r[0] || r[3]<r[1] || static_cast<unsigned>(r[2])>src->width() || static_cast<unsigned>(r[3])>src->height()){
-                        last_error_=87;valid=false;
-                    }else if(arg(0)==arg(5)){
-                        const auto transform=gui_device_transform(dc);
-                        const auto a=gui_integer_point(transform,(*destination)[0],(*destination)[1]),b=gui_integer_point(transform,(*destination)[2],(*destination)[3]);
-                        if(!a || !b || (std::min((*a)[0],(*b)[0])<r[2] && std::max((*a)[0],(*b)[0])>r[0] &&
-                                        std::min((*a)[1],(*b)[1])<r[3] && std::max((*a)[1],(*b)[1])>r[1])){
+                auto src=reads_source?raster_surface(memory,arg(5),false):std::shared_ptr<RasterSurface>{};
+                if(reads_source && !src)last_error_=50;
+                else {
+                    RasterBlit options;options.operation=rop;options.transparent=transparent?mode&0xffffffU:UINT32_MAX;auto& brush=options.brush;
+                    const auto handle=brush_handle;brush.color=handle==0xb012?dc.dc_brush_color:gui_.brushes.contains(handle)?gui_.brushes.at(handle):handle==0xb000?0xffffff:handle==0xb001?0xc0c0c0:handle==0xb002?0x808080:handle==0xb003?0x404040:0;
+                    brush.hatch=gui_.brush_hatches.contains(handle)?gui_.brush_hatches.at(handle):-1;brush.pattern_opaque=dc.mode==2;brush.pattern_background=dc.background;brush.pattern_color=dc.color;brush.brush_origin=dc.brush_origin;
+                    gui_resolve_draw_colors(gui_,dc,brush);
+                    const auto pattern=reads_pattern?gdi_brush_raster(memory,handle,arg(0),brush):nullptr;
+                    auto target_dc=dc;if(!stretch || alpha || (transparent && dc.stretch_mode<3))target_dc.stretch_mode=3;
+                    GuiRect source_rect=*source;bool valid=true;
+                    if(reads_source){const auto transform=gui_device_transform(gui_.contexts.at(arg(5)));if(transform[1]!=0 || transform[2]!=0){last_error_=87;valid=false;}
+                        else {const auto a=gui_integer_point(transform,source_rect[0],source_rect[1]),b=gui_integer_point(transform,source_rect[2],source_rect[3]);if(!a || !b){last_error_=87;valid=false;}else source_rect={(*a)[0],(*a)[1],(*b)[0],(*b)[1]};}}
+                    if(valid && alpha){
+                        const auto& r=source_rect;
+                        if(r[0]<0 || r[1]<0 || r[2]<r[0] || r[3]<r[1] || static_cast<unsigned>(r[2])>src->width() || static_cast<unsigned>(r[3])>src->height()){
                             last_error_=87;valid=false;
+                        }else if(arg(0)==arg(5)){
+                            const auto transform=gui_device_transform(dc);
+                            const auto a=gui_integer_point(transform,(*destination)[0],(*destination)[1]),b=gui_integer_point(transform,(*destination)[2],(*destination)[3]);
+                            if(!a || !b || (std::min((*a)[0],(*b)[0])<r[2] && std::max((*a)[0],(*b)[0])>r[0] &&
+                                            std::min((*a)[1],(*b)[1])<r[3] && std::max((*a)[1],(*b)[1])>r[1])){
+                                last_error_=87;valid=false;
+                            }
                         }
                     }
+                    if(valid && reads_source && !alpha && !transparent){
+                        const auto& source_dc=gui_.contexts.at(arg(5));
+                        const auto input=gui_.bitmaps.find(source_dc.bitmap),output=gui_.bitmaps.find(dc.bitmap);
+                        const auto mono_ddb=[&](auto bitmap){
+                            return bitmap!=gui_.bitmaps.end() && bitmap->second.bits_per_pixel==1 && !bitmap->second.dib_address;
+                        };
+                        const bool input_mono=mono_ddb(input),output_mono=mono_ddb(output);
+                        if(input_mono && !output_mono){
+                            const auto foreground=gui_resolve_color(gui_,dc,dc.color),background=gui_resolve_color(gui_,dc,dc.background);
+                            if(foreground!=0 || background!=0xffffff)src=map_blit_colors(*src,0xffffff,background,foreground);
+                        }else if(output_mono && !input_mono){
+                            const auto specified=nt_bit?d(9):nt_stretch?d(11):UINT32_MAX;
+                            auto key=gui_resolve_color(gui_,source_dc,specified==UINT32_MAX?source_dc.background:specified);
+                            if(input!=gui_.bitmaps.end() && input->second.bits_per_pixel<=16){
+                                const auto& bitmap=input->second;
+                                const DibRowCodec codec(bitmap.bits_per_pixel,bitmap.dib_masks,bitmap.dib_palette);
+                                std::array<std::uint8_t,2> encoded{};
+                                if(codec.encode(std::span(&key,1),encoded,false))codec.decode(encoded,std::span(&key,1));
+                            }
+                            src=map_blit_colors(*src,key&0xffffffU,0xffffff,0);
+                        }
+                    }
+                    if(valid){
+                        if(trace_gdi_calls())std::fprintf(stderr,"[gdi-blit] unix=%.6f pid=%llu dst=%llx src=%llx size=%ux%u source=%d,%d,%d,%d clipped=%u clip=%d,%d,%d,%d excludes=%zu\n",trace_gdi_time(),static_cast<unsigned long long>(process_id()),static_cast<unsigned long long>(arg(0)),static_cast<unsigned long long>(pat?0:arg(5)),src?src->width():0,src?src->height():0,source_rect[0],source_rect[1],source_rect[2],source_rect[3],target_dc.clipped,target_dc.clip[0],target_dc.clip[1],target_dc.clip[2],target_dc.clip[3],target_dc.excluded.size());
+                        transferred=blit_raster(memory,arg(0),src.get(),*destination,source_rect,target_dc,alpha?mode:UINT32_MAX,options,pattern.get());
+                    }
                 }
-                if(valid && reads_source && !alpha && !transparent){
-                    const auto& source_dc=gui_.contexts.at(arg(5));
-                    const auto input=gui_.bitmaps.find(source_dc.bitmap),output=gui_.bitmaps.find(dc.bitmap);
-                    const auto mono_ddb=[&](auto bitmap){
-                        return bitmap!=gui_.bitmaps.end() && bitmap->second.bits_per_pixel==1 && !bitmap->second.dib_address;
+            }
+            return transferred;
+        };
+        if(!poly)result=transfer(si(1),si(2),si(3),si(4),dc.brush);
+        else if(!known_dc)last_error_=6;
+        else if(reads_source)last_error_=87;
+        else {
+            // 四個 LONG 後接 HBRUSH。先讀完整輸入，以支援陣列本身位於目的 DIB 的情況。
+            struct PatternRect {std::int32_t x,y,width,height;std::uint64_t brush;};
+            const std::uint32_t count=d(3);
+            const unsigned stride=x86_?20:24;
+            const auto base=arg(2);
+            std::vector<PatternRect> rectangles;
+            if(count){
+                memory.check(GuestAddress{base},std::size_t(count)*stride,Access::Read);
+                rectangles.reserve(count);
+                for(std::uint32_t i=0;i<count;++i){
+                    const auto at=base+std::uint64_t(i)*stride;
+                    const auto coordinate=[&](unsigned offset){
+                        return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(memory.load(GuestAddress{at+offset},32)));
                     };
-                    const bool input_mono=mono_ddb(input),output_mono=mono_ddb(output);
-                    if(input_mono && !output_mono){
-                        const auto foreground=gui_resolve_color(gui_,dc,dc.color),background=gui_resolve_color(gui_,dc,dc.background);
-                        if(foreground!=0 || background!=0xffffff)src=map_blit_colors(*src,0xffffff,background,foreground);
-                    }else if(output_mono && !input_mono){
-                        const auto specified=nt_bit?d(9):nt_stretch?d(11):UINT32_MAX;
-                        auto key=gui_resolve_color(gui_,source_dc,specified==UINT32_MAX?source_dc.background:specified);
-                        if(input!=gui_.bitmaps.end() && input->second.bits_per_pixel<=16){
-                            const auto& bitmap=input->second;
-                            const DibRowCodec codec(bitmap.bits_per_pixel,bitmap.dib_masks,bitmap.dib_palette);
-                            std::array<std::uint8_t,2> encoded{};
-                            if(codec.encode(std::span(&key,1),encoded,false))codec.decode(encoded,std::span(&key,1));
-                        }
-                        src=map_blit_colors(*src,key&0xffffffU,0xffffff,0);
-                    }
+                    rectangles.push_back({coordinate(0),coordinate(4),coordinate(8),coordinate(12),
+                                          memory.load(GuestAddress{at+16},x86_?32:64)});
                 }
-                if(valid){
-                    if(trace_gdi_calls())std::fprintf(stderr,"[gdi-blit] unix=%.6f pid=%llu dst=%llx src=%llx size=%ux%u source=%d,%d,%d,%d clipped=%u clip=%d,%d,%d,%d excludes=%zu\n",trace_gdi_time(),static_cast<unsigned long long>(process_id()),static_cast<unsigned long long>(arg(0)),static_cast<unsigned long long>(arg(5)),src?src->width():0,src?src->height():0,source_rect[0],source_rect[1],source_rect[2],source_rect[3],target_dc.clipped,target_dc.clip[0],target_dc.clip[1],target_dc.clip[2],target_dc.clip[3],target_dc.excluded.size());
-                    result=blit_raster(memory,arg(0),src.get(),*destination,source_rect,target_dc,alpha?mode:UINT32_MAX,options,pattern.get());
-                }
+            }
+            result=1;
+            for(const auto& rect:rectangles){
+                if(!known_gdi_brush(gui_,rect.brush))continue;
+                if(!transfer(rect.x,rect.y,rect.width,rect.height,rect.brush))result=0;
             }
         }
     }
@@ -771,7 +882,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
                             brush=gui_system_paint_object(gui_,static_cast<unsigned>(brush-1),false);
                         if(brush==0xb005){result=1;arg.return_to(state,result);return std::nullopt;}
                         if(!gui_.brushes.contains(brush) && !(brush>=0xb000 && brush<=0xb004) && brush!=0xb012)error=6;
-                        else {constexpr std::array<unsigned,5> stocks{0xffffff,0xc0c0c0,0x808080,0x404040,0};style.color=brush==0xb012?dc.dc_brush_color:gui_.brushes.contains(brush)?gui_.brushes.at(brush):stocks[brush-0xb000];style.hatch=gui_.brush_hatches.contains(brush)?gui_.brush_hatches.at(brush):-1;style.pattern_background=dc.background;style.pattern_opaque=dc.mode==2;style.brush_origin=dc.brush_origin;style.pattern_color=dc.color;if(gui_.brush_patterns.contains(brush)){style.pattern_brush=brush;style.pattern_monochrome=gui_.brush_patterns.at(brush).bits_per_pixel==1;}}
+                        else {constexpr std::array<unsigned,5> stocks{0xffffff,0xc0c0c0,0x808080,0x404040,0};style.color=brush==0xb012?dc.dc_brush_color:gui_.brushes.contains(brush)?gui_.brushes.at(brush):stocks[brush-0xb000];style.hatch=gui_.brush_hatches.contains(brush)?gui_.brush_hatches.at(brush):-1;style.pattern_background=dc.background;style.pattern_opaque=dc.mode==2;style.brush_origin=dc.brush_origin;style.pattern_color=dc.color;if(const auto* pattern=gui_.brush_pattern(brush)){style.pattern_brush=brush;style.pattern_monochrome=pattern->bits_per_pixel==1;}}
                     }else {style.rop2=symbol=="InvertRect"?6:7;style.color=0xffffff;}
                     if(!error){
                         if(symbol=="FrameRect"){box(rect[0],rect[1],rect[2],rect[1]+1,style);if(height>1)box(rect[0],rect[3]-1,rect[2],rect[3],style);box(rect[0],rect[1]+1,rect[0]+1,rect[3]-1,style);if(width>1)box(rect[2]-1,rect[1]+1,rect[2],rect[3]-1,style);}
@@ -844,8 +955,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
                             bitmap.dib_palette=std::move(palette);
                             try{
                                 import_dib_bitmap(memory,result);
+                                if(native && arg(7))icm_profiles().bitmap_color_spaces.emplace(result,arg(7));
                                 if(bits_out)memory.store(GuestAddress{bits_out},x86_?32:64,bitmap.dib_address);
                             }catch(...){
+                                if(icm_profiles_)icm_profiles_->bitmap_color_spaces.erase(result);
                                 if(bitmap.dib_view)(void)unmap_file_view(memory,bitmap.dib_view,true);
                                 else (void)free_heap(memory,bitmap.dib_address,state);
                                 gui_.bitmaps.erase(result);
@@ -967,25 +1080,34 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
     }else if(symbol=="DeleteObject"){
         if(delete_server_metafile(arg(0))){arg.return_to(state,1);return std::nullopt;}
         const auto bitmap=gui_.bitmaps.find(arg(0));
-        const auto selected=[&](const GuiDc& context){return context.bitmap==arg(0) || context.font==arg(0) || context.pen==arg(0) || context.brush==arg(0) || context.palette==arg(0);};
+        const auto owned=gui_.brush_bitmap_handles.find(arg(0));
+        const bool brush_owned=bitmap!=gui_.bitmaps.end() && gui_.brush_owns_bitmap(arg(0));
+        const auto selected=[&](const GuiDc& context){return (owned!=gui_.brush_bitmap_handles.end() && context.bitmap==owned->second) || context.bitmap==arg(0) || context.font==arg(0) || context.pen==arg(0) || context.brush==arg(0) || context.palette==arg(0);};
         const bool in_use=std::any_of(gui_.contexts.begin(),gui_.contexts.end(),[&](const auto& entry){return selected(entry.second);}) || std::any_of(gui_.saved_contexts.begin(),gui_.saved_contexts.end(),[&](const auto& entry){return std::any_of(entry.second.begin(),entry.second.end(),selected);});
-        if(in_use){last_error_=170;}
-        else {rasters_.erase(arg(0));raster_shared_.erase(arg(0));gui_.pen_widths.erase(arg(0));const auto pen=gui_.pen_definitions.find(arg(0));
+        if(in_use || brush_owned){last_error_=170;}
+        else {const auto pen=gui_.pen_definitions.find(arg(0));
             if(pen!=gui_.pen_definitions.end()){
-                if(pen->second.pattern_brush)(void)nested_service(state,memory,"gdi32.dll","DeleteObject",{pen->second.pattern_brush});
+                if(pen->second.pattern_brush && !nested_service(state,memory,"gdi32.dll","DeleteObject",{pen->second.pattern_brush})){arg.return_to(state,0);return std::nullopt;}
                 gui_.pen_definitions.erase(pen);
             }
-            gui_.brush_hatches.erase(arg(0));gui_.brush_dib_patterns.erase(arg(0));
+            rasters_.erase(arg(0));raster_shared_.erase(arg(0));gui_.pen_widths.erase(arg(0));
+            gui_.brush_hatches.erase(arg(0));gui_.brush_pattern_descriptions.erase(arg(0));
             const auto pattern=gui_.brush_patterns.find(arg(0));
-            if(pattern!=gui_.brush_patterns.end()){
+            if(pattern!=gui_.brush_patterns.end() || owned!=gui_.brush_bitmap_handles.end()){
                 if(icm_profiles_){
                     auto& translated=icm_profiles_->brush_translations;
                     translated.erase(translated.lower_bound({arg(0),0}),translated.upper_bound({arg(0),UINT64_MAX}));
                 }
-                if(pattern->second.dib_address)(void)free_heap(memory,pattern->second.dib_address,state);
-                gui_.brush_patterns.erase(pattern);
+                if(owned!=gui_.brush_bitmap_handles.end()){
+                    const auto handle=owned->second;
+                    gui_.brush_bitmap_handles.erase(owned);
+                    (void)nested_service(state,memory,"gdi32.dll","DeleteObject",{handle});
+                }else{
+                    if(pattern->second.dib_address)(void)free_heap(memory,pattern->second.dib_address,state);
+                    gui_.brush_patterns.erase(pattern);
+                }
             }
-            gui_.brush_pattern_sources.erase(arg(0));
+            if(bitmap!=gui_.bitmaps.end() && icm_profiles_)icm_profiles_->bitmap_color_spaces.erase(arg(0));
             if(bitmap!=gui_.bitmaps.end() && bitmap->second.dib_address && !bitmap->second.dib_external){if(bitmap->second.dib_view)(void)unmap_file_view(memory,bitmap->second.dib_view,true);else (void)free_heap(memory,bitmap->second.dib_address,state);}
             result=((gui_.font_natives.erase(arg(0)),gui_.fonts.erase(arg(0))) || gui_.bitmaps.erase(arg(0)) || gui_.brushes.erase(arg(0)) || gui_.pens.erase(arg(0)) || gui_.regions.erase(arg(0)) || gui_.palettes.erase(arg(0)))?1:0;
         }
@@ -1190,7 +1312,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
         draw.x=symbol=="LineTo"?dc.x:si(1);draw.y=symbol=="LineTo"?dc.y:si(2);draw.right=symbol=="LineTo"?si(1):si(3);draw.bottom=symbol=="LineTo"?si(2):si(4);
         draw.filled=symbol!="LineTo" && dc.brush!=0xb005;draw.fill_color=dc.brush==0xb012?dc.dc_brush_color:gui_.brushes.contains(dc.brush)?gui_.brushes.at(dc.brush):dc.brush==0xb000?0xffffff:dc.brush==0xb001?0xc0c0c0:dc.brush==0xb002?0x808080:dc.brush==0xb003?0x404040:0;
         draw.hatch=gui_.brush_hatches.contains(dc.brush)?gui_.brush_hatches.at(dc.brush):-1;draw.pattern_background=dc.background;draw.pattern_opaque=dc.mode==2;
-        draw.brush_origin=dc.brush_origin;draw.pattern_color=dc.color;if(draw.filled && gui_.brush_patterns.contains(dc.brush)){draw.pattern_brush=dc.brush;draw.pattern_monochrome=gui_.brush_patterns.at(dc.brush).bits_per_pixel==1;}
+        draw.brush_origin=dc.brush_origin;draw.pattern_color=dc.color;
+        if(const auto* pattern=draw.filled?gui_.brush_pattern(dc.brush):nullptr){draw.pattern_brush=dc.brush;draw.pattern_monochrome=pattern->bits_per_pixel==1;}
         if(raster_draw(memory,arg(0),draw))result=1;
         else if(draw.pattern_brush)last_error_=50;
         else if(window!=gui_.windows.end()){
@@ -1208,10 +1331,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
             arg.return_to(state,0);return std::nullopt;
         }
         if(!symbol.starts_with("ExtTextOut") && !symbol.starts_with("TextOut") &&
-           service.symbol!="NtGdiDoPalette" && symbol!="NtGdiCreatePaletteInternal" && symbol!="CreatePalette" &&
+           symbol!="NtGdiHT_Get8BPPFormatPalette" && symbol!="NtGdiHT_Get8BPPMaskPalette" &&
+           symbol!="NtGdiGetObjectBitmapHandle" && service.symbol!="NtGdiDoPalette" && symbol!="NtGdiCreatePaletteInternal" && symbol!="CreatePalette" &&
            symbol!="GetColorAdjustment" && symbol!="SetColorAdjustment" && symbol!="GetRasterizerCaps" &&
            symbol!="GetDeviceGammaRamp" && symbol!="SetDeviceGammaRamp" &&
-           symbol!="GradientFill" && symbol!="GdiGradientFill" && symbol!="NtGdiDrawStream" &&
+           symbol!="PolyPatBlt" && symbol!="GradientFill" && symbol!="GdiGradientFill" && symbol!="NtGdiDrawStream" &&
            symbol!="NtGdiCreateDIBSection" && symbol!="CreateDIBSection" && symbol!="GetBitmapBits" && symbol!="SetBitmapBits" &&
            symbol!="SetBitmapDimensionEx" && symbol!="GetBitmapDimensionEx" && symbol!="SetBrushOrgEx")throw;
         last_error_=998;result=0;

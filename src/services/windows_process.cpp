@@ -1,3 +1,4 @@
+#include "dwm_thumbnails.hpp"
 #include "ansi_codepage.hpp"
 #include "system_object_identity.hpp"
 #include "x64arm/windows_services.hpp"
@@ -472,6 +473,7 @@ std::uint32_t host_process_id() noexcept {
 #endif
 }
 struct ProcessState {
+    std::unique_ptr<DwmThumbnails> dwm_thumbnails;
     ProcessOptions options;
     std::uint32_t identity{1}, parent{};
     struct CrtWait {std::uint64_t handle{},status{};bool cwait{};};
@@ -526,6 +528,14 @@ struct ProcessState {
     }
 #endif
 };
+DwmThumbnails* dwm_thumbnails(std::shared_ptr<ProcessState>& process, bool create) {
+    if (create) {
+        if (!process) process = std::make_shared<ProcessState>();
+        if (!process->dwm_thumbnails) process->dwm_thumbnails = std::make_unique<DwmThumbnails>();
+    }
+    return process ? process->dwm_thumbnails.get() : nullptr;
+}
+
 #if !defined(_WIN32)
 namespace {
 // 同步包裝與可排程的 Win32 建立流程共用同一發布點，維持 handle 權限、
@@ -1406,7 +1416,8 @@ std::uint32_t WindowsServices::collect_pss_process_data(GuestMemory& memory,std:
     values[0]=basic[0];values[1]=basic[1];values[2]=basic[2];values[3]=basic[3];values[4]=process_id();values[5]=basic[4];values[6]=x86_?2U:0U;
     for(unsigned i=0;i<4;++i)values[7+i]=times[i];values[11]=runtime_.process_priority_class;
     values[12]=usage.peak_virtual_size;values[13]=usage.virtual_size;values[15]=usage.peak_committed;values[16]=usage.committed;
-    // 客體沒有 Windows kernel pool 或分頁檔 fault；沿用 GetProcessMemoryInfo 的同一份 backing 記帳。
+    const auto quota=kernel_pool_quota();
+    std::copy(quota.begin(),quota.end(),values.begin()+17);
     values[21]=usage.private_commit;values[22]=usage.peak_private_commit;values[23]=usage.private_commit;values[25]=bits;
     bytes.resize(values.size()*8);
     for(unsigned i=0;i<values.size();++i)for(unsigned b=0;b<8;++b)bytes[i*8+b]=static_cast<std::uint8_t>(values[i]>>(b*8));

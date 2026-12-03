@@ -361,11 +361,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell_icons(GuestState& sta
         }
         if(name.starts_with("SHUpdateImage")){
             // SHChangeUpdateImageIDList（1 位元組對齊）：cb、iIconIndex、iCurIndex、uFlags、dwProcessID、szName[MAX_PATH]、結尾 0；以 SHCNE_UPDATEIMAGE／SHCNF_IDLIST 通知。
-            GuestScratch temporary(*this,memory,state);const auto list=temporary.allocate(540);if(!list)return done(0);std::vector<std::uint8_t> bytes(540);
+            GuestScratch temporary(*this,memory,state);const auto list=temporary.allocate(540),index_list=temporary.allocate(12);
+            if(!list || !index_list)return done(0);
+            // 第一個 PIDL 是舊接收端讀取的 SHChangeDWORDAsIDList，第二個供 SHHandleUpdateImage 使用。
+            std::array<std::uint8_t,12> index{};index[0]=10;
+            for(unsigned i=0;i<4;++i)index[2+i]=static_cast<std::uint8_t>(d(3)>>(8*i));
+            memory.write(GuestAddress{index_list},index);
+            std::vector<std::uint8_t> bytes(540);
             const auto put=[&](std::size_t at,std::uint32_t value,unsigned size){for(unsigned i=0;i<size;++i)bytes[at+i]=static_cast<std::uint8_t>(value>>(i*8));};
             put(0,538,2);put(2,d(1),4);put(6,d(3),4);put(10,d(2),4);put(14,static_cast<std::uint32_t>(nested_service(state,memory,"kernel32.dll","GetCurrentProcessId",{})),4);
             auto file=read(arg(0));if(file.size()>259)file.resize(259);for(std::size_t i=0;i<file.size();++i)put(18+i*2,file[i],2);
-            memory.write(GuestAddress{list},bytes);(void)nested_service(state,memory,"shell32.dll","SHChangeNotify",{0x8000,0,list,0});return done(0);
+            memory.write(GuestAddress{list},bytes);(void)nested_service(state,memory,"shell32.dll","SHChangeNotify",{0x8000,0,index_list,list});return done(0);
         }
         if(name=="SHHandleUpdateImage"){
             // 同程序的通知直接回 iCurIndex；其他程序依名稱與圖示索引加入快取後回傳索引。

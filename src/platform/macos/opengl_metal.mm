@@ -4,6 +4,7 @@
 #include "metal_gpu_counter.hpp"
 #include "metal_clock_calibration.hpp"
 #include "metal_frame_timing.hpp"
+#include "metal_kmt_arrivals.hpp"
 #include "metal_stencil.hpp"
 #include "metal_gl_shared_names.hpp"
 #include "packed_float.hpp"
@@ -356,7 +357,7 @@ class MetalGl final:public NativeOpenGlContext {
     std::unordered_map<std::uint64_t,MetalPipelineInputs> pipeline_inputs_;
     const MetalPipelineInputs* pipeline_inputs(const GraphicsDraw&);
     std::shared_ptr<MetalBufferPool> discard_pool_{std::make_shared<MetalBufferPool>()};
-    std::shared_ptr<MetalBufferPool> geometry_private_pool_{std::make_shared<MetalBufferPool>(std::size_t{256}<<20)},geometry_shared_pool_{std::make_shared<MetalBufferPool>(std::size_t{256}<<20)};std::uint64_t discard_in_place_{};
+    std::shared_ptr<MetalBufferPool> geometry_private_pool_{std::make_shared<MetalBufferPool>(std::size_t{256}<<20)},geometry_shared_pool_{std::make_shared<MetalBufferPool>(std::size_t{256}<<20)};std::uint64_t discard_in_place_{},discard_staged_{};
     MetalTimestampPool timestamp_pool_;
     // UAV 清除的來源緩衝（見 metal_unordered_clear.inc）。
     struct ClearSource {std::array<std::uint8_t,16> pattern{};unsigned size{};id<MTLBuffer> buffer;std::uint64_t used{};};
@@ -1142,7 +1143,7 @@ public:
     // D3D11／D3D12 每次 Present 都會設定同步間隔：只有間隔改變時才收掉呈現執行緒。原本間隔為 1 時每幀都銷毀並重建排隊呈現器
     //（等前一幀上屏、重配快照貼圖、重開執行緒），垂直同步佇列形同無效。
     bool swap_interval(std::int32_t n)override{if(n<0 || n>1)return false;if(n!=interval_)finish_immediate_present();interval_=n;if(layer_)layer_.displaySyncEnabled=n!=0 || interpolation_active_.load(std::memory_order_relaxed);return true;}
-    bool swap()override{@autoreleasepool{const auto request=timing_ && layer_?CACurrentMediaTime():0;bind();if(layer_)raster_overlays(true);begin_commands();
+    bool swap()override{@autoreleasepool{const auto request=timing_ && layer_?CACurrentMediaTime():0;metal_pass_trace_present();bind();if(layer_)raster_overlays(true);begin_commands();
         // 畫面內插：D3D9 與 OpenGL 直接呼叫 swap，沒有經過交換鏈呈現；在這裡把完成的畫面交給內插器（條件與交換鏈路徑相同）。
         if(!interpolation_fed_){
             interpolated_=nil;
@@ -1331,6 +1332,10 @@ public:
     id residency_set_;bool residency_dirty_{};id<MTLTexture> null_texture_;
     std::shared_ptr<GraphicsSampler> null_sampler_; // 取樣器堆積鏡像的空項目
     std::vector<std::uint8_t> graphics_read_completed(const GraphicsView&)override;
+    std::vector<std::uint8_t> read_texture(const GraphicsView&,const MetalResource&);
+    // DISCARD 整份寫入的預先暫存（見 metal_discard_stage）：discard_stage 可由任何執行緒呼叫，graphics_adopt_discard 只在編碼執行緒。
+    id<MTLBuffer> discard_stage(std::size_t length);
+    void graphics_adopt_discard(const GraphicsView&,id<MTLBuffer>);
     void graphics_copy(const GraphicsView&,const GraphicsView&,std::array<std::uint32_t,3>,std::array<std::uint32_t,6>)override;
     bool graphics_copy_buffer_texture(const GraphicsView&,const GraphicsView&,std::uint64_t,std::uint32_t,std::uint32_t,std::array<std::uint32_t,6>,bool)override;
     void graphics_resolve(const GraphicsView&,const GraphicsView&,std::uint32_t)override;

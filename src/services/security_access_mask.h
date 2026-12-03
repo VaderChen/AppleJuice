@@ -1,0 +1,29 @@
+#pragma once
+
+// SECURITY_INFORMATION 低九位依序為 OWNER、GROUP、DACL、SACL、LABEL、
+// ATTRIBUTE、SCOPE、PROCESS_TRUST_LABEL、ACCESS_FILTER。BACKUP 涵蓋所有權限。
+#define AJ_SECURITY_BACKUP 0x10000
+#define AJ_QUERY_READ_CONTROL (AJ_SECURITY_BACKUP | 0x1f7)
+#define AJ_QUERY_SYSTEM_SECURITY (AJ_SECURITY_BACKUP | 0x008)
+#define AJ_SET_WRITE_OWNER (AJ_SECURITY_BACKUP | 0x013)
+#define AJ_SET_WRITE_DAC (AJ_SECURITY_BACKUP | 0x1a4)
+#define AJ_SET_SYSTEM_SECURITY (AJ_SECURITY_BACKUP | 0x048)
+
+#define AJ_ACCESS_READ_CONTROL 0x20000
+#define AJ_ACCESS_WRITE_DAC 0x40000
+#define AJ_ACCESS_WRITE_OWNER 0x80000
+#define AJ_ACCESS_SYSTEM_SECURITY 0x1000000
+
+#ifndef __ASSEMBLER__
+#include <cstdint>
+namespace x64arm::security {
+constexpr std::uint32_t information_access_mask(std::uint32_t info, bool setting) {
+    if (setting)
+        return ((info & AJ_SET_WRITE_OWNER) ? AJ_ACCESS_WRITE_OWNER : 0) |
+               ((info & AJ_SET_WRITE_DAC) ? AJ_ACCESS_WRITE_DAC : 0) |
+               ((info & AJ_SET_SYSTEM_SECURITY) ? AJ_ACCESS_SYSTEM_SECURITY : 0);
+    return ((info & AJ_QUERY_READ_CONTROL) ? AJ_ACCESS_READ_CONTROL : 0) |
+           ((info & AJ_QUERY_SYSTEM_SECURITY) ? AJ_ACCESS_SYSTEM_SECURITY : 0);
+}
+}
+#endif

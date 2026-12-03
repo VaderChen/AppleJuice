@@ -387,10 +387,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi_path(GuestState& state,
                 const auto brush=pen.pattern_brush;
                 draw.color=gui_.brushes.at(brush);
                 if(const auto hatch=gui_.brush_hatches.find(brush);hatch!=gui_.brush_hatches.end())draw.hatch=hatch->second;
-                if(gui_.brush_patterns.contains(brush))draw.pattern_brush=brush;
+                if(gui_.brush_pattern(brush))draw.pattern_brush=brush;
                 draw.pattern_background=dc.background;draw.pattern_opaque=dc.mode==2;draw.pattern_color=dc.color;draw.brush_origin=dc.brush_origin;
             }else if(outline_pen)draw.color=dc.pen==0xb013?dc.dc_pen_color:gui_.pens.contains(dc.pen)?gui_.pens.at(dc.pen):dc.pen==0xb006?0xffffff:0;
-            else {draw.color=dc.brush==0xb012?dc.dc_brush_color:gui_.brushes.contains(dc.brush)?gui_.brushes.at(dc.brush):dc.brush==0xb000?0xffffff:dc.brush==0xb001?0xc0c0c0:dc.brush==0xb002?0x808080:dc.brush==0xb003?0x404040:0;draw.hatch=gui_.brush_hatches.contains(dc.brush)?gui_.brush_hatches.at(dc.brush):-1;draw.pattern_opaque=dc.mode==2;draw.pattern_background=dc.background;draw.pattern_color=dc.color;draw.brush_origin=dc.brush_origin;if(gui_.brush_patterns.contains(dc.brush)){draw.pattern_brush=dc.brush;draw.pattern_monochrome=gui_.brush_patterns.at(dc.brush).bits_per_pixel==1;}}
+            else {draw.color=dc.brush==0xb012?dc.dc_brush_color:gui_.brushes.contains(dc.brush)?gui_.brushes.at(dc.brush):dc.brush==0xb000?0xffffff:dc.brush==0xb001?0xc0c0c0:dc.brush==0xb002?0x808080:dc.brush==0xb003?0x404040:0;draw.hatch=gui_.brush_hatches.contains(dc.brush)?gui_.brush_hatches.at(dc.brush):-1;draw.pattern_opaque=dc.mode==2;draw.pattern_background=dc.background;draw.pattern_color=dc.color;draw.brush_origin=dc.brush_origin;if(const auto* pattern=gui_.brush_pattern(dc.brush)){draw.pattern_brush=dc.brush;draw.pattern_monochrome=pattern->bits_per_pixel==1;}}
             for(const auto& rect:region){draw.x=rect[0];draw.y=rect[1];draw.right=rect[2];draw.bottom=rect[3];if(!raster_draw(memory,arg(0),draw))throw std::domain_error("此 DC 尚無 path 繪圖後端");}
         };
         if(!gaps.empty()){

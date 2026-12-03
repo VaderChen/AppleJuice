@@ -1,4 +1,5 @@
 #include "ansi_codepage.hpp"
+#include "desktop_dpi.h"
 #include "service_callback_task.hpp"
 #include "gui_window_menu.hpp"
 #include "windows_input_layout.hpp"
@@ -18,6 +19,7 @@
 namespace x64arm {
 std::span<const WindowsServiceDescriptor> resource_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
+        {"ntdll.dll","LdrEnumResources",5,0,0,0x4},
         {"kernel32.dll","BeginUpdateResourceA",2},{"kernel32.dll","BeginUpdateResourceW",2},
         {"kernel32.dll","UpdateResourceA",6},{"kernel32.dll","UpdateResourceW",6},
         {"kernel32.dll","EndUpdateResourceA",2},{"kernel32.dll","EndUpdateResourceW",2},
@@ -36,6 +38,7 @@ std::span<const WindowsServiceDescriptor> resource_service_descriptors(){
         {"user32.dll","GetWindowDpiAwarenessContext",1},{"user32.dll","GetDpiFromDpiAwarenessContext",1},
         {"user32.dll","EnableNonClientDpiScaling",1},{"user32.dll","GetSystemMetricsForDpi",2},
         {"user32.dll","GetDpiForWindow",1},{"user32.dll","GetDpiForSystem",0},
+        {"shcore.dll","GetDpiForShellUIComponent",1,0,0,1},
         {"shcore.dll","SetProcessDpiAwareness",1},{"shcore.dll","GetProcessDpiAwareness",2},{"shcore.dll","GetDpiForMonitor",4,0,0,0x2},{"user32.dll","GetDpiForMonitorInternal",4,0,0,0x2},
         {"shcore.dll","GetScaleFactorForMonitor",2},{"shcore.dll","GetScaleFactorForDevice",1,0,0,0x1},{"shcore.dll","RegisterScaleChangeEvent",2},{"shcore.dll","UnregisterScaleChangeEvent",1},
         {"shcore.dll","RegisterScaleChangeNotifications",4,0,0,0x5},{"shcore.dll","RevokeScaleChangeNotifications",2,0,0,0x3},
@@ -223,7 +226,7 @@ bool resource_key_equal(const ResourceKey& left,const ResourceKey& right){
 }
 // 列舉直接讀取映射後的 PE 資源樹；名稱與 ID 共用表示法，回呼使用獨立可寫副本。
 struct ResourceDirectory {
-    struct Entry {ResourceKey key;std::uint32_t offset;bool directory;};
+    struct Entry {ResourceKey key;std::uint32_t offset;bool directory;std::uint64_t name_or_id;};
     const GuestMemory& memory;const RuntimeImage& image;std::uint64_t root{};std::uint32_t extent{};
     ResourceDirectory(const GuestMemory& source,const RuntimeImage& module):memory(source),image(module){
         const auto header=[&](std::uint64_t offset,unsigned bytes){
@@ -267,7 +270,8 @@ struct ResourceDirectory {
                 const auto data=number(child,4),length=number(child+4,4);
                 if(data>image.size || length>image.size-data)throw ResourceDirectoryError{13};
             }
-            items.push_back({std::move(value),child,children});
+            const auto name_or_id=(key&0x80000000U)?root+(key&0x7fffffffU):key;
+            items.push_back({std::move(value),child,children,name_or_id});
         }
         return items;
     }
@@ -356,6 +360,59 @@ std::optional<std::uint32_t> WindowsServices::invoke_resource(GuestState& state,
     if(service.symbol.starts_with("BeginUpdateResource") || service.symbol.starts_with("UpdateResource") || service.symbol.starts_with("EndUpdateResource"))return invoke_resource_update(state,memory,service);
     const WindowsCall arg(state,memory,service);
     auto symbol=service.symbol;
+    if(symbol=="LdrEnumResources"){
+        const auto finish=[&](std::uint32_t status){
+            arg.return_to(state,status);
+            return std::optional<std::uint32_t>{};
+        };
+        const unsigned unit=x86_?4U:8U,stride=4*unit+8;
+        const auto bits=static_cast<std::uint8_t>(unit*8);
+        const auto level=static_cast<std::uint32_t>(arg(2));
+        const auto count_address=GuestAddress{arg(3)};
+        const auto records=arg(4);
+        try{
+            const auto capacity=records?memory.load(count_address,32):0;
+            memory.store(count_address,32,0);
+            const auto* image=resource_image(arg(0));
+            if(!image)return finish(0xc0000089U);
+            ResourceDirectory directory(memory,*image);
+            std::array<ResourceKey,3> filter;
+            for(unsigned i=0;i<std::min<unsigned>(level,filter.size());++i){
+                const auto key=memory.load(GuestAddress{arg(1)+i*unit},bits);
+                if(key<=UINT16_MAX)filter[i]=static_cast<std::uint16_t>(key);
+                else filter[i]=read_utf16(memory,GuestAddress{key});
+            }
+            std::array<std::uint64_t,3> path{};
+            std::uint32_t count=0;
+            const auto visit=[&](auto& self,unsigned depth,std::uint32_t offset)->void{
+                for(const auto& entry:directory.entries(offset,depth<2)){
+                    if(depth<level && entry.key!=filter[depth])continue;
+                    path[depth]=entry.name_or_id;
+                    if(entry.directory){
+                        self(self,depth+1,entry.offset);
+                        continue;
+                    }
+                    if(count<capacity){
+                        const auto at=records+std::uint64_t{count}*stride;
+                        memory.check(GuestAddress{at},stride,Access::Write);
+                        for(unsigned i=0;i<path.size();++i)memory.store(GuestAddress{at+i*unit},bits,path[i]);
+                        memory.store(GuestAddress{at+3*unit},bits,image->base+directory.number(entry.offset,4));
+                        memory.store(GuestAddress{at+4*unit},32,directory.number(std::uint64_t{entry.offset}+4,4));
+                        memory.store(GuestAddress{at+4*unit+4},32,0);
+                    }
+                    if(count==UINT32_MAX)throw ResourceDirectoryError{13};
+                    ++count;
+                }
+            };
+            visit(visit,0,0);
+            memory.store(count_address,32,count);
+            return finish(count>capacity?0xc0000004U:0U);
+        }catch(const ResourceDirectoryError& error){
+            return finish(error.code==1812?0xc0000089U:0xc000007bU);
+        }catch(const MemoryFault&){
+            return finish(0xc0000005U);
+        }
+    }
     const bool native_devices=symbol=="NtUserEnumDisplayDevices";
     const bool native_modes=symbol=="NtUserEnumDisplaySettings";
     const bool native_change=symbol=="NtUserChangeDisplaySettings";
@@ -462,11 +519,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_resource(GuestState& state,
         }
     }else if(symbol.starts_with("MapVirtualKey")){
         if(symbol.starts_with("MapVirtualKeyEx") && !windows_input_layout_supported(arg(2)))fail(87);else result=windows_map_virtual_key(d(0),d(1));
+    }else if(symbol=="GetDpiForShellUIComponent"){
+        // 工作列、通知區、桌面工具列均採虛擬桌面的比例，各種 DPI 感知模式在此座標系下相同。
+        result=d(0)<=2?X64ARM_DESKTOP_DPI:0;
     }else if(symbol=="GetScaleFactorForMonitor" || symbol=="GetScaleFactorForDevice"){
-        // 虛擬桌面固定 96 DPI，每台螢幕都是 SCALE_100_PERCENT；未知裝置類型為 DEVICE_SCALE_FACTOR_INVALID。
-        if(symbol=="GetScaleFactorForDevice")result=d(0)<=1?100U:0U;
+        if(symbol=="GetScaleFactorForDevice")result=d(0)<=1?X64ARM_DESKTOP_SCALE_PERCENT:0U;
         else if(!arg(0) || arg(0)>gui_monitors().size() || !arg(1))result=0x80070057U;
-        else {memory.store(GuestAddress{arg(1)},32,100);result=0;}
+        else {memory.store(GuestAddress{arg(1)},32,X64ARM_DESKTOP_SCALE_PERCENT);result=0;}
     }else if(symbol=="RegisterScaleChangeEvent" || symbol=="UnregisterScaleChangeEvent" || symbol=="RegisterScaleChangeNotifications" || symbol=="RevokeScaleChangeNotifications"){
         // 登錄縮放變更的事件或視窗訊息；虛擬桌面的縮放固定為 100%，登錄有效但不會觸發。
         result=0x80070057U;
@@ -488,8 +547,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_resource(GuestState& state,
         else try{
             memory.check(GuestAddress{arg(2)},4,Access::Write);
             memory.check(GuestAddress{arg(3)},4,Access::Write);
-            memory.store(GuestAddress{arg(2)},32,96);
-            memory.store(GuestAddress{arg(3)},32,96);
+            memory.store(GuestAddress{arg(2)},32,X64ARM_DESKTOP_DPI);
+            memory.store(GuestAddress{arg(3)},32,X64ARM_DESKTOP_DPI);
         }catch(const MemoryFault&){error=998;}
         if(symbol=="GetDpiForMonitor")result=error?0x80070057U:0;
         else if(error)fail(error);
@@ -502,11 +561,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_resource(GuestState& state,
         if(symbol=="IsValidDpiAwarenessContext")result=valid(context);
         else if(symbol=="AreDpiAwarenessContextsEqual")result=valid(context) && valid(canonical(arg(1))) && context==canonical(arg(1));
         else if(symbol=="GetAwarenessFromDpiAwarenessContext")result=valid(context)?awareness(context):UINT32_MAX;
-        else if(symbol=="GetDpiFromDpiAwarenessContext")result=valid(context) && awareness(context)!=2?96:0;
+        else if(symbol=="GetDpiFromDpiAwarenessContext")result=valid(context) && awareness(context)!=2?X64ARM_DESKTOP_DPI:0;
         else if(symbol=="GetThreadDpiAwarenessContext")result=effective_dpi_context();
         else if(symbol=="SetThreadDpiAwarenessContext"){if(!valid(context))fail(87);else{result=effective_dpi_context();threads_.items.at(threads_.current).dpi_context=context;}}
-        else if(symbol=="GetWindowDpiAwarenessContext" || symbol=="GetDpiForWindow"){const auto window=gui_.windows.find(arg(0));if(window==gui_.windows.end())fail(1400);else result=symbol=="GetDpiForWindow"?96:window->second.dpi_context;}
-        else if(symbol=="GetDpiForSystem")result=96;
+        else if(symbol=="GetWindowDpiAwarenessContext" || symbol=="GetDpiForWindow"){const auto window=gui_.windows.find(arg(0));if(window==gui_.windows.end())fail(1400);else result=symbol=="GetDpiForWindow"?X64ARM_DESKTOP_DPI:window->second.dpi_context;}
+        else if(symbol=="GetDpiForSystem")result=X64ARM_DESKTOP_DPI;
         else if(symbol=="GetSystemMetricsForDpi"){if(!d(1))fail(87);else result=system_metric(memory,d(0),d(1));}
         else if(symbol=="EnableNonClientDpiScaling"){
             const auto w=gui_.windows.find(arg(0));

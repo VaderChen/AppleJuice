@@ -207,10 +207,15 @@ void WindowsServices::initialize_guest_msvcp90(GuestMemory& memory){
         image.export_names.emplace(entry.name,parsed.runtime.export_ordinals.at(parsed.runtime.export_names.at(native)));
     }
     image.export_names.emplace("__numeric_values",parsed.runtime.export_ordinals.at(parsed.runtime.export_names.at("guest_numeric_values")));
-    if(lowering)for(const auto& pair:std::array<std::pair<std::string_view,std::string_view>,4>{{
+    // VC6～VC10 回傳 int 的比較（QBEH／QEBAH）也導到客體常式：原本只有 bool 版，int 版每次經協調者（Tales of Zestiria 野外
+    // type_info::before 每秒約 450 次，每次讓協調者兼跑的 slot 0 客體停下）。
+    if(lowering)for(const auto& pair:std::array<std::pair<std::string_view,std::string_view>,7>{{
         {x86_?"??8type_info@@QBE_NABV0@@Z":"??8type_info@@QEBA_NAEBV0@@Z","guest_type_equal"},
         {x86_?"??9type_info@@QBE_NABV0@@Z":"??9type_info@@QEBA_NAEBV0@@Z","guest_type_not_equal"},
         {x86_?"?before@type_info@@QBE_NABV1@@Z":"?before@type_info@@QEBA_NAEBV1@@Z","guest_type_before"},
+        {x86_?"??8type_info@@QBEHABV0@@Z":"??8type_info@@QEBAHAEBV0@@Z","guest_type_equal_int"},
+        {x86_?"??9type_info@@QBEHABV0@@Z":"??9type_info@@QEBAHAEBV0@@Z","guest_type_not_equal_int"},
+        {x86_?"?before@type_info@@QBEHABV1@@Z":"?before@type_info@@QEBAHAEBV1@@Z","guest_type_before_int"},
         {x86_?"?raw_name@type_info@@QBEPBDXZ":"?raw_name@type_info@@QEBAPEBDXZ","guest_type_raw_name"}}})
         image.export_names.emplace(pair.first,parsed.runtime.export_ordinals.at(parsed.runtime.export_names.at(std::string(pair.second))));
     // 程式與 unwind／匯出資料建立後唯讀，不會保存宿主指標或執行期可變狀態。

@@ -84,6 +84,8 @@ std::span<const WindowsServiceDescriptor> shell_item_service_descriptors(){
         {"shell32.dll","SHBindToFolderIDListParentEx",6},
         {"shell32.dll","SHCreateDataObject",6,0,0,0x2},{"shell32.dll","CIDLData_CreateFromIDArray",4,0,0,0x2},
         {"shell32.dll","SHCreateShellItemArrayFromDataObject",3},
+        {"shell32.dll","SHPropStgCreate",8,0,0,0x38},{"shell32.dll","SHPropStgReadMultiple",5,0,0,0x6},
+        {"shell32.dll","SHPropStgWriteMultiple",6,0,0,0x24},
         {"shell32.dll","SHGetDataFromIDListA",5,0,0,0x14},{"shell32.dll","SHGetDataFromIDListW",5,0,0,0x14},{"shell32.dll","SHMapPIDLToSystemImageListIndex",3},
         {"internal-shell-folder","QueryInterface",3},{"internal-shell-folder","AddRef",1},{"internal-shell-folder","Release",1},
         {"internal-shell-folder","ParseDisplayName",7},{"internal-shell-folder","EnumObjects",4,0,0,0x4},{"internal-shell-folder","BindToObject",5},{"internal-shell-folder","BindToStorage",5},
@@ -309,7 +311,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell_item(GuestState& stat
         const auto folder_of=[&](std::uint64_t object)->std::optional<std::u16string>{if(!object)return std::u16string{};const auto found=gui_.shell_folders.find(object);if(found==gui_.shell_folders.end())return std::nullopt;return found->second.path;};
         const auto parent_of=[](const std::u16string& path){if(path.size()<=3)return std::u16string{};const auto slash=path.find_last_of(u'\\');return path.substr(0,slash<3?3:slash);};
         if(symbol=="SHGetDesktopFolder"){if(!arg(0))return finish(pointer_error);output(arg(0));memory.store(GuestAddress{arg(0)},bits,create_shell_folder(memory,u""));return finish(0);}
-        if(symbol.starts_with("SHBindTo") || symbol=="SHCreateDataObject" || symbol=="CIDLData_CreateFromIDArray" ||
+        if(symbol.starts_with("SHPropStg") || symbol.starts_with("SHBindTo") || symbol=="SHCreateDataObject" || symbol=="CIDLData_CreateFromIDArray" ||
            symbol=="SHCreateShellItemArrayFromDataObject"){
             state.rip=resolve("internal-propsys-bag","Guest"+std::string(symbol));
             return std::nullopt;

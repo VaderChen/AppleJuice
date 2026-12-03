@@ -1,4 +1,5 @@
 #include "x64arm/raster_surface.hpp"
+#include "../../services/dwm_thumbnails.hpp"
 #include "x64arm/windows_gui.hpp"
 #include "x64arm/display_gamma.hpp"
 #include "gui_timing.hpp"
@@ -402,6 +403,8 @@ void native_guest_key(std::uint64_t handle,std::vector<x64arm::GuiMessage>* even
         }else events->push_back({handle,c,1,0x102,{},modifiers});
     }
 }
+
+#include "dwm_thumbnail_view.inc"
 
 @interface X64ArmGuestView : NSView<NSTextInputClient,NSViewToolTipOwner> {
 @public
@@ -1174,6 +1177,14 @@ NSDictionary* menu_bitmap_details(NSImage* image){
     self.events->push_back({self.guestHandle,action,[item unsignedLongLongValue],0x10010});
 }
 @end
+@interface X64ArmVariableListBoxTarget : X64ArmControlTarget
+@end
+@implementation X64ArmVariableListBoxTarget
+- (CGFloat)tableView:(NSTableView*)view heightOfRow:(NSInteger)row{
+    if(!self.model || row<0)return view.rowHeight;
+    return x64arm::listbox_item_height(*self.model,static_cast<std::size_t>(row));
+}
+@end
 // Windows ListView 的右鍵通知由共用服務處理，不交給 Cocoa 的預設選單。
 @interface X64ArmListTableView : NSTableView
 @end
@@ -1499,6 +1510,11 @@ void create_table_view(Window& window,const NSRect& rect,X64ArmControlTarget* ta
     auto* scroll=[[NSScrollView alloc] initWithFrame:rect];scroll.hasVerticalScroller=YES;scroll.borderType=NSBezelBorder;scroll.autohidesScrollers=YES;
     NSTableView* table=cls==u"systreeview32"?[[NSOutlineView alloc] initWithFrame:NSMakeRect(0,0,model.width,model.height)]:cls==u"syslistview32"?[[X64ArmListTableView alloc] initWithFrame:NSMakeRect(0,0,model.width,model.height)]:[[NSTableView alloc] initWithFrame:NSMakeRect(0,0,model.width,model.height)];
     auto* column=[[NSTableColumn alloc] initWithIdentifier:@"text"];column.width=std::max<CGFloat>(20,model.width-4);column.dataCell=[[X64ArmCenteredTextCell alloc] initTextCell:@""];[(NSTextFieldCell*)column.dataCell setFont:[NSFont systemFontOfSize:12]];[table addTableColumn:column];table.headerView=nil;table.columnAutoresizingStyle=NSTableViewNoColumnAutoresizing;table.rowHeight=17;table.intercellSpacing=NSMakeSize(0,0);table.dataSource=target;table.delegate=target;
+    if(cls==u"listbox"){
+        // Windows 清單的第一列從客戶區頂端開始。AppKit 自動樣式可能加入額外的上下內距。
+        if(@available(macOS 11.0,*))table.style=NSTableViewStylePlain;
+        table.rowHeight=listbox_base_height(model);
+    }
     table.allowsMultipleSelection=cls==u"syslistview32"?!(model.style&4U):cls==u"listbox" && (model.style&0x808U)!=0;
     if(cls==u"syslistview32"){table.target=target;table.action=@selector(listClicked:);table.doubleAction=@selector(doubleClicked:);scroll.hasHorizontalScroller=YES;
         scroll.contentView.postsBoundsChangedNotifications=YES;
@@ -1508,7 +1524,7 @@ void create_table_view(Window& window,const NSRect& rect,X64ArmControlTarget* ta
         tree.focusRingType=NSFocusRingTypeNone;scroll.focusRingType=NSFocusRingTypeNone;}
     scroll.documentView=table;window.control=table;window.view=scroll;
 }
-class CocoaGui final : public NativeGui {
+class CocoaGui final : public NativeGui, public DwmThumbnailPresenter {
     std::uint64_t fullscreen_window_{};
     CGDirectDisplayID fullscreen_display_{};
     CGDisplayModeRef original_display_mode_{};
@@ -2161,7 +2177,8 @@ public:
     bool adjust_fullscreen_gamma(const DisplayGammaAdjustment& adjustment) override {
         const auto display=CGMainDisplayID();return change_gamma(display,gamma_states_[display],DisplayGammaState::Change::adjust,{},adjustment);
     }
-    ~CocoaGui() override { webview_delegate_.events=nullptr; native_snapshot_batch_->active=false;if(automation_snapshot_)automation_snapshot_->active=false;(void)restore_display_mode();restore_gamma(); @autoreleasepool { if(activity_)[NSProcessInfo.processInfo endActivity:activity_];help_.reset();desktop_notifications_.reset();if(cursor_hidden_)[NSCursor unhide]; if(automation_input_monitor_)[NSEvent removeMonitor:automation_input_monitor_];if(app_deactivate_observer_)[NSNotificationCenter.defaultCenter removeObserver:app_deactivate_observer_];if(app_activate_observer_)[NSNotificationCenter.defaultCenter removeObserver:app_activate_observer_];for (auto& [handle, window] : windows_) { (void)handle; window.native.commandShortcut=nil;window.native.guestModel=nullptr;window.native.delegate = nil; [window.native close]; } } }
+    ~CocoaGui() override { while (!thumbnail_views_.empty()) hide_thumbnail(thumbnail_views_.begin()->first);
+        webview_delegate_.events=nullptr; native_snapshot_batch_->active=false;if(automation_snapshot_)automation_snapshot_->active=false;(void)restore_display_mode();restore_gamma(); @autoreleasepool { if(activity_)[NSProcessInfo.processInfo endActivity:activity_];help_.reset();desktop_notifications_.reset();if(cursor_hidden_)[NSCursor unhide]; if(automation_input_monitor_)[NSEvent removeMonitor:automation_input_monitor_];if(app_deactivate_observer_)[NSNotificationCenter.defaultCenter removeObserver:app_deactivate_observer_];if(app_activate_observer_)[NSNotificationCenter.defaultCenter removeObserver:app_activate_observer_];for (auto& [handle, window] : windows_) { (void)handle; window.native.commandShortcut=nil;window.native.guestModel=nullptr;window.native.delegate = nil; [window.native close]; } } }
     void create(std::uint64_t handle, const GuiWindow& model) override {
         @autoreleasepool {
             auto& window=windows_[handle];window.model=model;std::erase(z_order_,handle);z_order_.insert(z_order_.begin(),handle);
@@ -2176,8 +2193,10 @@ public:
             }
             // 頂層與子視窗共用控制項映射，標準類別不再退化為空白客體畫布。
             const NSRect rect=top_level?NSMakeRect(0,0,model.width,model.height):native_child_rect(model,false);
-            auto* target=[[X64ArmControlTarget alloc] init];target.model=&window.model;target.guestHandle=handle;target.events=&events_;window.target=target;
             const auto& cls=gui_control_class(model);
+            X64ArmControlTarget* target=cls==u"listbox" && (model.style&0x20U)?
+                [[X64ArmVariableListBoxTarget alloc] init]:[[X64ArmControlTarget alloc] init];
+            target.model=&window.model;target.guestHandle=handle;target.events=&events_;window.target=target;
             if(model.console && model.console->window){
                 window.view=(__bridge NSView*)model.console->window->native_view();
                 if(!window.native || !window.view || !model.console->window->bind_native_window((__bridge void*)window.native))throw std::runtime_error("無法連接 Console 原生視窗");
@@ -2275,6 +2294,7 @@ public:
         if(history.size()>=256)history.erase(history.begin(),history.begin()+128);
         history.push_back(draw);dirty_=true;
     }
+#include "dwm_thumbnail_present.inc"
     std::optional<GuiBitmap> capture_client(std::uint64_t handle) override {
         @autoreleasepool {const auto found=windows_.find(handle);if(found==windows_.end())return {};
             if(found->second.model.display_affinity)return {};
@@ -2374,6 +2394,16 @@ public:
             for(NSScreen* screen in screens)add(screen);
         }
         return result;
+    }
+    std::optional<bool> monitor_awake(std::uint64_t monitor) override {
+        if(virtual_display_size())return NativeGui::monitor_awake(monitor);
+        @autoreleasepool {
+            NSArray<NSScreen*>* screens=guest_monitor_screens();
+            if(!monitor || monitor>screens.count)return std::nullopt;
+            const auto display=[screens[monitor-1].deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+            if(!display || !CGDisplayIsOnline(display))return std::nullopt;
+            return !CGDisplayIsAsleep(display);
+        }
     }
     std::optional<shell::Dock> shell_dock() override {return shell::dock();}
     std::uint32_t shell_reveal(std::span<const std::shared_ptr<HostFile>> files,std::uint32_t flags) override {return shell::reveal(files,flags);}
@@ -2545,7 +2575,7 @@ public:
                 else if([w.control isKindOfClass:[NSTableView class]]){auto* table=(NSTableView*)w.control;
                     NSFont* font=guest_font(model.control_font);CGFloat content_height=std::ceil(font.ascender-font.descender);
                     if(gui_control_class(model)==u"syslistview32")for(const auto& icon:model.list_icons)content_height=std::max(content_height,static_cast<CGFloat>(std::clamp(icon.height,1U,128U)));
-                    table.rowHeight=content_height+4;for(NSTableColumn* column in table.tableColumns){NSTextFieldCell* cell=column.dataCell;cell.font=font;cell.usesSingleLineMode=YES;cell.wraps=NO;}
+                    table.rowHeight=gui_control_class(model)==u"listbox"?listbox_base_height(model):content_height+4;for(NSTableColumn* column in table.tableColumns){NSTextFieldCell* cell=column.dataCell;cell.font=font;cell.usesSingleLineMode=YES;cell.wraps=NO;}
 
                     if(gui_control_class(model)==u"syslistview32" && (old.columns!=model.columns || old.style!=model.style || [table.tableColumns.firstObject.identifier isEqualToString:@"text"])){
                         for(NSTableColumn* column in [table.tableColumns copy])[table removeTableColumn:column];
@@ -2564,7 +2594,7 @@ public:
                         table.allowsMultipleSelection=!(model.style&4U);table.usesAlternatingRowBackgroundColors=NO;
                         table.selectionHighlightStyle=(model.style&0x400U)?NSTableViewSelectionHighlightStyleNone:NSTableViewSelectionHighlightStyleRegular;
                     }
-                    if(old.items!=model.items || old.columns!=model.columns || old.list_icons!=model.list_icons || table.numberOfRows==0)[table reloadData];
+                    if(old.items!=model.items || old.columns!=model.columns || old.list_icons!=model.list_icons || old.listbox_height!=model.listbox_height || table.numberOfRows==0)[table reloadData];
                     if([table isKindOfClass:[NSOutlineView class]]){auto* tree=(NSOutlineView*)table;
                         std::set<std::uint64_t> previously_expanded;for(const auto& item:old.items)if(item.state&0x20U)previously_expanded.insert(item.handle);
                         for(const auto& item:model.items){if(item.state&0x20U)[tree expandItem:@(item.handle)];else if(previously_expanded.contains(item.handle))[tree collapseItem:@(item.handle)];}
@@ -3328,7 +3358,7 @@ namespace {
 // App Nap 防護不需要 AppKit，仍在程序啟動時開始，避免無視窗程序被節流而延誤跨程序回應。
 // 原始輸入政策先記錄，建立後端時補送。X64ARM_GUI_DEFERRED=0 恢復立即建立；
 // X64ARM_TRACE_GUI_DEFERRED=1 於建立時印出觸發的方法與時間。
-class DeferredCocoaGui final : public NativeGui {
+class DeferredCocoaGui final : public NativeGui, public DwmThumbnailPresenter {
 public:
     explicit DeferredCocoaGui(std::filesystem::path snapshot):snapshot_(std::move(snapshot)){
         @autoreleasepool {
@@ -3358,6 +3388,7 @@ public:
     std::array<std::int32_t,4> work_area() override {return real("work_area").work_area();}
     std::array<std::int32_t,4> screen_area() override {return real("screen_area").screen_area();}
     std::vector<GuiMonitor> monitors() override {return real("monitors").monitors();}
+    std::optional<bool> monitor_awake(std::uint64_t monitor) override {return real("monitor_awake").monitor_awake(monitor);}
     std::vector<GuiDisplayMode> display_modes() override {return real("display_modes").display_modes();}
     std::optional<GuiDisplayMode> current_display_mode() override {return real("current_display_mode").current_display_mode();}
     bool display_fullscreen(std::uint64_t handle,bool enable,const std::optional<GuiDisplayMode>& mode) override {return real("display_fullscreen").display_fullscreen(handle,enable,mode);}
@@ -3437,6 +3468,15 @@ public:
     }
     std::optional<GuiBitmap> theme_background(std::u16string_view name,std::int32_t part,std::int32_t state,std::uint32_t property,std::array<std::int32_t,2> size) override {
         return real("theme_background").theme_background(name,part,state,property,size);
+    }
+    std::optional<GuiBitmap> capture_thumbnail_window(std::uint64_t handle) override {
+        return dynamic_cast<DwmThumbnailPresenter&>(real("capture_thumbnail_window")).capture_thumbnail_window(handle);
+    }
+    void hide_thumbnail(std::uint64_t id) override {
+        if (real_) dynamic_cast<DwmThumbnailPresenter&>(*real_).hide_thumbnail(id);
+    }
+    void present_thumbnail(std::uint64_t id, const DwmThumbnail& item, const SharedWindowInfo& info, DwmThumbnailSource kind, bool desktop, const GuiBitmap* pixels) override {
+        dynamic_cast<DwmThumbnailPresenter&>(real("present_thumbnail")).present_thumbnail(id, item, info, kind, desktop, pixels);
     }
     std::optional<GuiBitmap> capture_client(std::uint64_t handle) override {return real("capture_client").capture_client(handle);}
     void graphics_surface(std::uint64_t handle,std::shared_ptr<RasterSurface> surface) override {real("graphics_surface").graphics_surface(handle,std::move(surface));}

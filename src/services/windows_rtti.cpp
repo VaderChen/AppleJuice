@@ -516,6 +516,22 @@ std::optional<std::uint64_t> rtti_dynamic_cast_x86(const GuestMemory& memory,std
         return dynamic_cast_pointer(reader,reader.reference(locator+16),complete,offset(object,-static_cast<std::int64_t>(signed_word(vf_delta))),source_type,target_type);
     }catch(...){return std::nullopt;}
 }
+// __RTCastToVoid 的純計算版：依定位表的偏移與建構位移回傳完整物件位址，空物件回傳 0。判定與 invoke_rtti 相同；
+// 無效 RTTI 或記憶體故障回傳 nullopt，由完整路徑重做並拋 __non_rtti_object。供常駐 worker 使用。
+std::optional<std::uint64_t> rtti_cast_to_void(const GuestMemory& memory,std::uint64_t object,bool x86) noexcept {
+    if(!object)return 0;
+    try{
+        const unsigned unit=x86?4U:8U;
+        RttiReader reader{memory,x86};const auto vtable=reader.pointer(object),locator=reader.pointer(offset(vtable,-static_cast<std::int64_t>(unit)));
+        if(!locator)return std::nullopt;
+        memory.check(GuestAddress{locator},x86?20U:24U,Access::Read);
+        if(reader.word(locator)>(x86?0U:1U))return std::nullopt;
+        auto complete=offset(object,-static_cast<std::int64_t>(reader.word(locator+4)));
+        if(const auto displacement=reader.word(locator+8))
+            complete=offset(complete,-static_cast<std::int64_t>(signed_word(reader.word(offset(object,-static_cast<std::int64_t>(displacement))))));
+        return complete;
+    }catch(...){return std::nullopt;}
+}
 std::optional<std::uint32_t> WindowsServices::invoke_rtti(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);const auto symbol=service.symbol;
     const auto base=runtime_.cxx_exceptions.image.base;

@@ -78,7 +78,7 @@ if(name.starts_with("AddJob")){
     memory.store(GuestAddress{arg(4)},32,buffer.bytes.size());if(d(3)<buffer.bytes.size())return fail(122);if(!arg(2))return fail(87);
     ++printing_->next_job;
     device.job=job;device.spool_path=path;device.title=u"";device.output="C:\\x64arm-print-"+std::to_string(::getpid())+"-"+std::to_string(job)+".pdf";device.datatype=device.default_datatype;
-    device.submitted=runtime_.system_filetime();device.active=true;device.page=device.cancelled=device.explicit_pages=false;device.spool.clear();device.page_ends.clear();device.bytes=0;device.status=0;
+    device.submitted=runtime_.system_filetime();device.active=true;device.page=device.cancelled=device.explicit_pages=false;device.reset_spool();device.page_ends.clear();device.bytes=0;device.status=0;
     printing_changed(0x100);return copy(buffer,arg(2),d(3),arg(4));
 }
 if(name=="ScheduleJob"){
@@ -88,11 +88,11 @@ if(name=="ScheduleJob"){
     const auto path=device.spool_path;device.spool_path.clear();
     const auto finish_job=[&]()->std::optional<std::uint32_t>{
         GuestScratch block(*this,memory,state);const auto text=block.text(path);const auto saved=last_error_;if(text)(void)nested_service(state,memory,"kernel32.dll","DeleteFileW",{text});last_error_=saved;
-        device.active=device.page=device.explicit_pages=false;device.spool.clear();device.page_ends.clear();device.bytes=0;printing_changed(0x400);return finish(1);};
+        device.active=device.page=device.explicit_pages=false;device.reset_spool();device.page_ends.clear();device.bytes=0;printing_changed(0x400);return finish(1);};
     if(device.cancelled)return finish_job();
     try{
         std::vector<std::uint8_t> data;if(const auto error=read_host(path,0,128*1024*1024,data))return fail(error==2?1:error);
-        device.spool=std::move(data);device.bytes=device.spool.size();
+        *device.spool=std::move(data);device.bytes=device.spool->size();
         if(printing_->paused || (device.status&1U)){auto held=device;held.active=false;printing_->queue.push_back(std::move(held));return finish_job();}
         if(const auto error=emit(device))return fail(error);
     }catch(const std::bad_alloc&){return fail(8);}catch(const std::invalid_argument&){return fail(13);}catch(const std::domain_error&){return fail(50);}
@@ -117,8 +117,8 @@ if(name=="GetSpoolFileHandle" || name=="CommitSpoolData" || name=="CloseSpoolFil
     if(device.cancelled)return invalid(63);
     try{
         std::vector<std::uint8_t> data;if(const auto error=read_host(path,device.committed,d(2),data))return invalid(error);
-        if(data.size()<d(2))return invalid(87);if(data.size()>128*1024*1024-device.spool.size())return invalid(8);
-        device.spool.insert(device.spool.end(),data.begin(),data.end());device.committed+=data.size();device.bytes=device.spool.size();printing_changed(0x800);
+        if(data.size()<d(2))return invalid(87);if(data.size()>128*1024*1024-device.spool->size())return invalid(8);
+        device.spool->insert(device.spool->end(),data.begin(),data.end());device.committed+=data.size();device.bytes=device.spool->size();printing_changed(0x800);
     }catch(const std::bad_alloc&){return invalid(8);}
     return finish(device.spool_handle);
 }
@@ -174,8 +174,8 @@ if(name=="ReadPrinter"){
     if(!arg(3))return fail(87);memory.store(GuestAddress{arg(3)},32,0);
     if(!handle.read_job)return fail(50);
     const auto* job=print_job(handle.read_job);if(!job)return fail(87);
-    const auto available_bytes=job->spool.size()>handle.read_offset?job->spool.size()-handle.read_offset:0;const auto count=std::min<std::uint64_t>(available_bytes,d(2));
-    if(count){if(!arg(1))return fail(87);memory.write(GuestAddress{arg(1)},std::span(job->spool).subspan(static_cast<std::size_t>(handle.read_offset),static_cast<std::size_t>(count)));}
+    const auto available_bytes=job->spool->size()>handle.read_offset?job->spool->size()-handle.read_offset:0;const auto count=std::min<std::uint64_t>(available_bytes,d(2));
+    if(count){if(!arg(1))return fail(87);memory.write(GuestAddress{arg(1)},std::span(*job->spool).subspan(static_cast<std::size_t>(handle.read_offset),static_cast<std::size_t>(count)));}
     handle.read_offset+=count;memory.store(GuestAddress{arg(3)},32,count);return finish(1);
 }
 if(name=="SeekPrinter"){
@@ -183,7 +183,7 @@ if(name=="SeekPrinter"){
     const auto found=printing_->handles.find(arg(0));if(found==printing_->handles.end())return fail(6);auto& handle=found->second;
     if(!handle.read_job || d(4))return fail(50);const auto* job=print_job(handle.read_job);if(!job)return fail(87);
     const auto distance=static_cast<std::int64_t>(arg(1));const auto method=d(3);
-    const std::int64_t base=method==0?0:method==1?static_cast<std::int64_t>(handle.read_offset):method==2?static_cast<std::int64_t>(job->spool.size()):-1;
+    const std::int64_t base=method==0?0:method==1?static_cast<std::int64_t>(handle.read_offset):method==2?static_cast<std::int64_t>(job->spool->size()):-1;
     if(base<0 && method>2)return fail(87);
     const auto target=base+distance;if(target<0)return fail(131);
     handle.read_offset=static_cast<std::uint64_t>(target);if(arg(2))memory.store(GuestAddress{arg(2)},64,handle.read_offset);return finish(1);

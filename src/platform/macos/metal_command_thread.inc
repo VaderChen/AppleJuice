@@ -37,6 +37,8 @@ public:
         post([this,view,bytes=std::vector<std::uint8_t>(data.begin(),data.end()),row,image]{inner_->graphics_write(view,bytes,row,image);});
     }
     void graphics_write_discard(const GraphicsView& view,std::span<const std::uint8_t> data,std::uint32_t row,std::uint32_t image) override {
+        // 大緩衝的整份 DISCARD：在呼叫端直接寫進新 backing，命令執行緒只換手（見 metal_discard_stage）。
+        if(const id<MTLBuffer> staged=metal_discard_stage(*inner_,view,data)){post([this,view,staged]{metal_adopt_discard(*inner_,view,staged);});return;}
         post([this,view,bytes=std::vector<std::uint8_t>(data.begin(),data.end()),row,image]{inner_->graphics_write_discard(view,bytes,row,image);});
     }
     void graphics_write_unused(const GraphicsView& view,std::span<const std::uint8_t> data) override {

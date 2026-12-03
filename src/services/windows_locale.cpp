@@ -6,6 +6,11 @@
 #include "ansi_codepage.hpp"
 #include <set>
 #include "x64arm/windows_services.hpp"
+#include "x64arm/pe_loader.hpp"
+#include "x64arm/windows_paths.hpp"
+#include "x64arm/windows_system_paths.hpp"
+#include "builtin_pe_images.hpp"
+#include "file_mui_info.hpp"
 #include "x64arm/unicode.hpp"
 #include "x64arm/windows_security_attributes.hpp"
 #include "automation_value.hpp"
@@ -980,7 +985,7 @@ std::span<const WindowsServiceDescriptor> locale_service_descriptors(){
         {"kernel32.dll","GetThreadLocale",0},{"kernel32.dll","SetThreadLocale",1},{"kernel32.dll","GetThreadUILanguage",0},{"kernel32.dll","SetThreadUILanguage",1},
         {"kernel32.dll","GetThreadPreferredUILanguages",4},{"kernel32.dll","SetThreadPreferredUILanguages",3},{"kernel32.dll","GetUserPreferredUILanguages",4},
         {"kernel32.dll","GetSystemPreferredUILanguages",4},{"kernel32.dll","GetProcessPreferredUILanguages",4},{"kernel32.dll","SetProcessPreferredUILanguages",3},
-        {"kernel32.dll","GetFileMUIPath",7}
+        {"kernel32.dll","GetFileMUIPath",7},{"kernel32.dll","GetFileMUIInfo",4}
     };
     static const auto versioned=[] {
         std::vector<WindowsServiceDescriptor> result(std::begin(table),std::end(table));
@@ -2721,11 +2726,105 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
         *target=std::move(languages);return finish(1);
     }
 #include "windows_file_mui_path.inc"
+    const auto current_ui_language=[&]()->std::uint16_t{
+        const auto* languages=current_thread_ui_languages();
+        if(languages && !languages->empty()){
+            if(const auto locale=named(languages->front()))return static_cast<std::uint16_t>(locale->id);
+        }
+        return 0x409;
+    };
+    if(name=="GetFileMUIInfo"){
+        try{
+            if(!arg(3))return fail(87);
+            const GuestAddress size_pointer{arg(3)}, destination{arg(2)};
+            const auto capacity=memory.load(size_pointer,32);
+            if(!arg(1) || (!arg(2) && capacity) || (arg(2) &&
+                (capacity<file_mui::minimum_size || memory.load(destination,32)!=capacity ||
+                 memory.load(GuestAddress{arg(2)+4},32)!=1))){
+                memory.store(size_pointer,32,0);
+                return fail(87);
+            }
+            const auto input=read_utf16(memory,GuestAddress{arg(1)},32767);
+            if(input.empty())return fail(2);
+            refresh_file_security_context();
+            const bool bare=input.find_first_of(u"\\/:")==input.npos;
+            const auto search=bare?dll_search_directories(0,{}):std::vector<std::u16string>{u""};
+            const auto language_id=current_ui_language();
+            std::optional<PeResource> resource;
+            std::uint32_t open_error=2;
+            for(const auto& directory:search){
+                const auto candidate=full_windows_environment_path(directory+input,runtime_.current_directory,runtime_.environment);
+                const auto slash=candidate.find_last_of(u'\\');
+                const auto parent=std::u16string_view(candidate).substr(0,slash);
+                const auto matches_directory=[&](std::u16string_view system){
+                    return std::ranges::equal(parent,system,{},windows_path_upper,windows_path_upper);
+                };
+                if(slash!=candidate.npos && (matches_directory(windows_system_directory) || (x86_ && matches_directory(windows_wow64_directory)))){
+                    auto module=utf16_to_utf8(candidate.substr(slash+1));
+                    for(auto& c:module)if(c>='A' && c<='Z')c=static_cast<char>(c+32);
+                    if(builtin_module(module)){
+                        const auto embedded=detail::builtin_pe_bytes(module,x86_);
+                        if(!embedded.empty())resource=read_pe_resource(embedded,u"MUI",1,language_id);
+                        open_error=0;
+                        break;
+                    }
+                }
+                const auto file=read_module_file(&state,memory,candidate);
+                open_error=file.error;
+                if(!open_error){
+                    resource=read_pe_resource(*file.bytes,u"MUI",1,language_id);
+                    break;
+                }
+                if(open_error!=2 && open_error!=3)return fail(open_error);
+            }
+            if(open_error)return fail(bare?2:open_error);
+            file_mui::Information info;
+            if(resource){
+                const auto error=file_mui::decode(resource->bytes,info);
+                if(error)return fail(error);
+            }
+            const auto query_flags=static_cast<std::uint32_t>(arg(0));
+            const auto flags=query_flags?query_flags:3U;
+            const auto parts=file_mui::parts(info,flags);
+            std::uint64_t used=file_mui::payload_offset;
+            for(const auto& part:parts)used+=part.bytes.size();
+            if(used>UINT32_MAX)return fail(8);
+            const auto required=std::max<std::uint32_t>(file_mui::minimum_size,static_cast<std::uint32_t>(used));
+            if(!arg(2) || capacity<required){
+                memory.store(size_pointer,32,required);
+                if(!arg(2) && info.type==1)return finish(1);
+                return fail(122);
+            }
+            memory.check(destination,required,Access::Write);
+            memory.write(destination,std::array<std::uint8_t,file_mui::minimum_size>{});
+            const auto field=[&](unsigned offset,std::uint64_t value){memory.store(GuestAddress{arg(2)+offset},32,value);};
+            field(0,capacity);
+            field(4,1);
+            if(flags&1)field(8,info.type);
+            if((flags&2) && !info.checksum.empty()){
+                memory.write(GuestAddress{arg(2)+12},info.checksum);
+                memory.write(GuestAddress{arg(2)+28},info.service_checksum);
+            }
+            if(flags&8){
+                field(48,info.main_ids.size()/4);
+                field(60,info.mui_ids.size()/4);
+            }
+            std::size_t cursor=file_mui::payload_offset;
+            for(const auto& part:parts){
+                if(part.bytes.empty())continue;
+                field(part.offset_field,cursor);
+                memory.write(GuestAddress{arg(2)+cursor},part.bytes);
+                cursor+=part.bytes.size();
+            }
+            return finish(1);
+        }catch(const MemoryFault&){return fail(998);}
+        catch(const std::invalid_argument&){return fail(193);}
+        catch(const std::bad_alloc&){return fail(8);}
+    }
     if(name=="GetThreadUILanguage" || name=="SetThreadUILanguage"){
         // SetThreadUILanguage 等同只設定一個執行緒偏好 UI 語言；0 表示沿用目前語言。
         auto* thread=current_thread_ui_languages();
-        const auto current=[&]()->std::uint32_t{if(thread && !thread->empty())if(const auto locale=named(thread->front()))return locale->id&0xffffU;return 0x409U;};
-        if(name=="GetThreadUILanguage" || !static_cast<std::uint16_t>(arg(0)))return finish(current());
+        if(name=="GetThreadUILanguage" || !static_cast<std::uint16_t>(arg(0)))return finish(current_ui_language());
         const auto locale=numbered(static_cast<std::uint16_t>(arg(0)));if(!locale || locale->name.empty() || !thread)return fail(87);
         *thread={locale->name};return finish(locale->id&0xffffU);
     }

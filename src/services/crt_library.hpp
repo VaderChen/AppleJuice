@@ -1,4 +1,5 @@
 #pragma once
+#include "x64arm/windows_api_sets.hpp"
 #include <array>
 #include <string_view>
 #include <utility>
@@ -22,7 +23,7 @@ inline constexpr std::array<std::string_view,4> modern_crt_libraries{
     "msvcrt.dll","ucrtbase.dll","vcruntime140.dll","vcruntime140_1.dll"};
 inline bool crt_library(std::string_view name) {
     for(const auto library:modern_crt_libraries)if(name==library)return true;
-    return name.starts_with("api-ms-win-crt-") || legacy_crt_library(name);
+    return (name.starts_with("api-ms-win-crt-") && windows_api_set_host(name)=="ucrtbase.dll") || legacy_crt_library(name);
 }
 // 舊 CRT 的無後綴 time_t 在 Win32 是 32 位元。明確的 32／64 位元入口自行保留其 ABI。
 inline std::string_view crt_time_symbol(std::string_view module,std::string_view symbol,bool x86){

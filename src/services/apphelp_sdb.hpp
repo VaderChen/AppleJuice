@@ -1,5 +1,6 @@
 #pragma once
 #include "apphelp_cache_store.hpp"
+#include "sdb_reader.h"
 #include <map>
 #include <string_view>
 
@@ -9,9 +10,27 @@ class Sdb {
 public:
     static constexpr std::size_t maximum_size=64U*1024U*1024U;
     explicit Sdb(std::span<const std::uint8_t> bytes):bytes_(bytes) {
-        if(bytes.size()<42 || bytes.size()>maximum_size || get(bytes,8,4)!=0x66626473U ||
+        if(bytes.size()<12 || bytes.size()>maximum_size || get(bytes,8,4)!=0x66626473U ||
            get(bytes,0,4)<1 || get(bytes,0,4)>3)throw Error{invalid};
-        scan(12,static_cast<std::uint32_t>(bytes.size()),0,0);
+        word_aligned_=get(bytes,0,4)>=2;
+        const auto end=static_cast<std::uint32_t>(bytes.size());
+        try{scan(12,end,0,0);}
+        catch(const Error& e){
+            // 相容已存在的緊密排列資料庫。整檔各自驗證，不在同一個檔案混用兩種排列。
+            if(!encountered_padding_ || e.status!=corrupt)throw;
+            tags_.clear();word_aligned_=false;scan(12,end,0,0);
+        }
+    }
+    std::vector<std::uint8_t> reader_image() const {
+        std::vector<std::uint8_t> out;
+        out.reserve(SDB_HEADER+tags_.size()*8+bytes_.size());
+        const auto* strings=child(0,0x7801);
+        const auto word=[&](std::uint32_t v){for(unsigned i=0;i<4;++i)out.push_back(static_cast<std::uint8_t>(v>>(8*i)));};
+        word(SDB_MAGIC);word(static_cast<std::uint32_t>(tags_.size()));word(static_cast<std::uint32_t>(bytes_.size()));
+        word((strings?strings->id:0)|(word_aligned_?SDB_WORD_ALIGNED:0U));
+        for(const auto& [id,node]:tags_){word(id);word(node.parent);}
+        out.insert(out.end(),bytes_.begin(),bytes_.end());
+        return out;
     }
     template<class Normalize>
     std::map<std::u16string,std::uint32_t> executable_types(Normalize normalize) const {
@@ -129,6 +148,7 @@ private:
     struct Tag {std::uint32_t id,kind,data,size,end,parent;};
     std::span<const std::uint8_t> bytes_;
     std::map<std::uint32_t,Tag> tags_;
+    bool word_aligned_{},encountered_padding_{};
     void scan(std::uint32_t at,std::uint32_t end,std::uint32_t parent,unsigned depth) {
         if(depth>64)throw Error{corrupt};
         while(at<end){
@@ -143,9 +163,13 @@ private:
                 default:throw Error{corrupt};
             }
             if(size>end-data)throw Error{corrupt};
-            tags_.emplace(at,Tag{at,kind,data,size,data+size,parent});
+            const auto padding=word_aligned_?sdb_padding(type,size):0U;
+            if(padding)encountered_padding_=true;
+            if(padding>end-data-size)throw Error{corrupt};
+            const auto next=data+size+padding;
+            tags_.emplace(at,Tag{at,kind,data,size,next,parent});
             if(type==7)scan(data,data+size,at,depth+1);
-            at=data+size;
+            at=next;
         }
     }
     const Tag& tag(std::uint32_t id) const {

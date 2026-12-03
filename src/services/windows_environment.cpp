@@ -167,7 +167,9 @@ std::span<const WindowsServiceDescriptor> environment_service_descriptors() {
         {"wtsapi32.dll","WTSRegisterSessionNotification",2},{"wtsapi32.dll","WTSUnRegisterSessionNotification",1},
         {"wtsapi32.dll","WTSQuerySessionInformationA",5},{"wtsapi32.dll","WTSQuerySessionInformationW",5},{"wtsapi32.dll","WTSFreeMemory",1},
         {"kernel32.dll","WTSGetActiveConsoleSessionId",0},
-        {"ntdll.dll","NtQuerySystemInformation",4},{"kernel32.dll","GetSystemPowerStatus",1},
+        {"ntdll.dll","NtQuerySystemInformation",4},{"ntdll.dll","NtWow64GetNativeSystemInformation",4},
+        {"ntdll.dll","RtlGetNativeSystemInformation",4},{"ntdll.dll","NtWow64IsProcessorFeaturePresent",1},
+        {"kernel32.dll","GetSystemPowerStatus",1},
         {"powrprof.dll","PowerDeterminePlatformRole",0},{"powrprof.dll","PowerDeterminePlatformRoleEx",1},{"powrprof.dll","GetPwrCapabilities",1},
         {"powrprof.dll","PowerReadFriendlyName",6},{"powrprof.dll","PowerReadACValue",7},{"powrprof.dll","PowerReadDCValue",7},
         {"powrprof.dll","PowerReadACValueIndex",5},{"powrprof.dll","PowerReadDCValueIndex",5},
@@ -576,8 +578,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
             memory.check(GuestAddress{arg(0)},12,Access::Write);
             if(const auto power=native_power_status()){memory.write(GuestAddress{arg(0)},*power);result=1;}else last_error_=50;
         }
-    }else if(symbol=="NtQuerySystemInformation") {
-        result=query_system_information(memory,static_cast<std::uint32_t>(arg(0)),arg(1),static_cast<std::uint32_t>(arg(2)),arg(3));
+    }else if(symbol=="NtQuerySystemInformation" || symbol=="NtWow64GetNativeSystemInformation" || symbol=="RtlGetNativeSystemInformation") {
+        result=query_system_information(memory,static_cast<std::uint32_t>(arg(0)),arg(1),static_cast<std::uint32_t>(arg(2)),arg(3),
+                                        x86_ && symbol!="NtQuerySystemInformation");
     } else if(symbol=="RegisterTraceGuidsA" || symbol=="RegisterTraceGuidsW") {
         const auto count=static_cast<std::uint32_t>(arg(3));const unsigned unit=x86_?4:8;const std::uint8_t bits=x86_?32:64;
         if(!arg(0) || !arg(2) || !arg(7) || (count && !arg(4)) || arg(5) || arg(6) || count>1024)result=87;
@@ -753,7 +756,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
         const auto id=memory.load(GuestAddress{arg(0)},32);
         const auto index=(id>>16)&0xffU;
         result=!(id&0xffffU) && index<runtime_.processor_count ? index : UINT32_MAX;
-    } else if(symbol=="ExIsProcessorFeaturePresent")result=windows_processor_feature(static_cast<std::uint32_t>(arg(0)),x86_);
+    } else if(symbol=="ExIsProcessorFeaturePresent" || symbol=="NtWow64IsProcessorFeaturePresent")
+        result=windows_processor_feature(static_cast<std::uint32_t>(arg(0)),x86_);
     else if(symbol=="KeGetRecommendedSharedDataAlignment")result=X64ARM_PROCESSOR_CACHE_ALIGNMENT;
     else if(symbol=="GetActiveProcessorGroupCount" || symbol=="GetMaximumProcessorGroupCount" || symbol=="KeQueryActiveGroupCount")result=1;
     else if(symbol=="GetActiveProcessorCount" || symbol=="GetMaximumProcessorCount" || symbol=="KeQueryActiveProcessorCountEx"){

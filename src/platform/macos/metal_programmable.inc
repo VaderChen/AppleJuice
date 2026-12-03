@@ -756,7 +756,8 @@ bool MetalGl::graphics_replace_buffer(const std::shared_ptr<GraphicsResource>& d
             }
             previous=std::make_shared<MetalResource>();if(metal_discard_pool_enabled())previous->recycle=discard_pool_;
         }
-        if(!replacement)replacement=graphics_resource(resource.desc);
+        // 新 backing 隨即被整份覆寫：標成已初始化，不必先清零（Persona 5 Royal 標題的命令執行緒約一半時間在這次清零）。
+        if(!replacement){auto desc=resource.desc;desc.initialized=desc.width;replacement=graphics_resource(desc);}
     }catch(const std::bad_alloc&){return false;}
     auto& next=metal_resource(replacement);std::memcpy(next.buffer.contents,data.data(),resource.desc.width);
     next.remember_constant_bytes(data.first(resource.desc.width),0);
@@ -774,6 +775,44 @@ bool MetalGl::graphics_replace_buffer(const std::shared_ptr<GraphicsResource>& d
     next.buffer=nil;next.recycle=nullptr;next.lease=nullptr;next.backing=nullptr;
     return true;
 }
+id<MTLBuffer> MetalGl::discard_stage(std::size_t length){
+    if(auto pooled=discard_pool_->take(length))return pooled;
+    return [device_ newBufferWithLength:length options:MTLResourceStorageModeShared];
+}
+id<MTLBuffer> metal_discard_stage(NativeOpenGlContext& context,const GraphicsView& view,std::span<const std::uint8_t> data){
+    static const bool enabled=[] {const auto* text=std::getenv("X64ARM_METAL_DISCARD_STAGE");return (!text || std::string_view(text)!="0") && metal_discard_pool_enabled() && !metal_backing_generation_enabled();}();
+    if(!enabled)return nil;
+    auto* gl=dynamic_cast<MetalGl*>(&context);const auto* resource=dynamic_cast<const MetalResource*>(view.resource.get());
+    // 只讀不可變的資源描述：backing 會被編碼執行緒替換，這裡不碰。緩衝的 backing 長度固定為頁對齊後的寬度（graphics_resource）。
+    if(!gl || !resource || resource->desc.dimension!=1 || view.first || (view.count && view.count!=resource->desc.width) ||
+       resource->desc.width<65536U || data.size()<resource->desc.width)return nil;
+    @autoreleasepool{
+        const auto length=(std::size_t{resource->desc.width}+4095U)&~std::size_t{4095};
+        auto staged=gl->discard_stage(length);
+        if(!staged || !staged.contents)return nil;
+        std::memcpy(staged.contents,data.data(),resource->desc.width);
+        return staged;
+    }
+}
+void metal_adopt_discard(NativeOpenGlContext& context,const GraphicsView& view,id<MTLBuffer> staged){dynamic_cast<MetalGl&>(context).graphics_adopt_discard(view,staged);}
+void MetalGl::graphics_adopt_discard(const GraphicsView& v,id<MTLBuffer> staged){@autoreleasepool{
+    auto& resource=metal_resource(v.resource);
+    const std::span<const std::uint8_t> data{static_cast<const std::uint8_t*>(staged.contents),resource.desc.width};
+    // 資格在編碼執行緒重新確認（backing 長度、額度）；不符時以暫存內容走原本的整份寫入，暫存 buffer 交回池。
+    std::shared_ptr<GpuMemoryReservation> lease;
+    bool adopt=resource.buffer && staged.length==resource.buffer.length;
+    if(adopt){try{lease=reserve_gpu_memory(static_cast<std::size_t>(staged.length));}catch(const std::bad_alloc&){lease=nullptr;}adopt=bool(lease);}
+    if(!adopt){graphics_write_discard(v,data,65536,65536);discard_pool_->put(staged);return;}
+    graphics_trace_upload("discard",v,data);
+    MetalResource next;next.desc=resource.desc;next.remember_constant_bytes(data,0);
+    auto previous=std::make_shared<MetalResource>();previous->recycle=discard_pool_;
+    previous->desc=resource.desc;previous->buffer=resource.buffer;previous->lease=resource.lease;
+    if(graphics_pending_.contains(&resource))graphics_pending_.push_back(previous);
+    for(auto& flight:flights_)if(flight.objects.contains(&resource))flight.objects.push_back(previous);
+    resource.buffer=staged;resource.lease=std::move(lease);resource.backing=nullptr;
+    resource.constant_bytes=std::move(next.constant_bytes);resource.constant_bytes_valid=next.constant_bytes_valid;
+    ++discard_staged_;
+}}
 // DXGI B4G4R4A4 的低位是 B；Metal ABGR4 的低位是 A。
 // 保留每列及每個 volume plane 的獨立列距，只轉換有效像素。
 std::vector<std::uint8_t> metal_bgra4_transfer(std::span<const std::uint8_t> data,std::uint32_t row,std::uint32_t image,std::uint32_t w,std::uint32_t h,std::uint32_t z,bool upload){
@@ -1020,6 +1059,10 @@ bool MetalGl::graphics_sampler_descriptor(const std::shared_ptr<GraphicsSampler>
 #pragma clang diagnostic pop
 std::vector<std::uint8_t> MetalGl::graphics_read(const GraphicsView& v){@autoreleasepool{
     wait_resource(v.resource);auto& r=metal_resource(v.resource);if(r.buffer){const auto count=v.count?v.count:r.desc.width-v.first;if(std::uint64_t{v.first}+count>r.desc.width)throw std::invalid_argument("緩衝區讀回越界");auto* p=static_cast<std::uint8_t*>(r.buffer.contents)+v.first;return {p,p+count};}
+    return read_texture(v,r);
+}}
+// 紋理讀回本體：只讀資源描述與 Metal 物件；非 Private、非深度的紋理不觸及批次狀態（graphics_read_completed 由前端執行緒直接呼叫）。
+std::vector<std::uint8_t> MetalGl::read_texture(const GraphicsView& v,const MetalResource& r){@autoreleasepool{
     const auto w=std::max(1U,r.desc.width>>v.level),h=std::max(1U,r.desc.height>>v.level),z=std::max(1U,r.desc.depth>>v.level);const auto pitch=graphics_format_pitch(graphics_view_plane_format(v.flags,r.desc.format),w,h);const auto row=pitch[0];std::vector<std::uint8_t> data(static_cast<std::size_t>(row)*pitch[1]*z);
     if(metal_depth_format(r.texture.pixelFormat)){metal_depth_transfer(device_,queue_,v,data,row,{0,0,w,h},false);return data;}
     if(r.texture.storageMode==MTLStorageModePrivate && r.desc.samples>1)throw std::invalid_argument("MSAA 讀回需要對應 resolve 格式");
@@ -1037,7 +1080,10 @@ std::vector<std::uint8_t> MetalGl::graphics_read(const GraphicsView& v){@autorel
 // 其他資源沿用 graphics_read。資格判斷見 metal_completed_readable。
 std::vector<std::uint8_t> MetalGl::graphics_read_completed(const GraphicsView& v){
     if(!metal_completed_readable(v.resource))return graphics_read(v);
-    const auto& r=metal_resource(v.resource);const auto count=v.count?v.count:r.desc.width-v.first;
+    const auto& r=metal_resource(v.resource);
+    // CPU 可直接存取的紋理（staging 讀回）：最後一次 GPU 存取完成後內容已定，直接取位元組。
+    if(!r.buffer)return read_texture(v,r);
+    const auto count=v.count?v.count:r.desc.width-v.first;
     if(std::uint64_t{v.first}+count>r.desc.width)throw std::invalid_argument("緩衝區讀回越界");
     const auto* p=static_cast<const std::uint8_t*>(r.buffer.contents)+v.first;
     return std::vector<std::uint8_t>(p,p+count);
@@ -2423,12 +2469,7 @@ void MetalGl::graphics_handoff(NativeGraphics& consumer,const GraphicsView& view
     [next->commands_ encodeWaitForEvent:handoff_event_ value:value];
 }}
 void MetalGl::graphics_present(const GraphicsView& v){@autoreleasepool{
-    if(auto* trace=metal_pass_trace()){std::fprintf(trace,"P\n");std::fflush(trace);}
-    if(!metal_pass_trace_armed() && !(metal_pass_trace_frames()&63U)){
-        static const char* const trigger=std::getenv("X64ARM_METAL_PASS_TRACE_TRIGGER");
-        if(trigger && ::access(trigger,F_OK)==0)metal_pass_trace_armed()=true;
-    }
-    ++metal_pass_trace_frames();
+    metal_pass_trace_present();
     auto texture=metal_texture(v);if(texture.width!=width_ || texture.height!=height_)throw std::invalid_argument("交換鏈尺寸與共用呈現表面不符");begin_commands(true,"present");
     // 呈現保留交換鏈已編碼的 sRGB 值；格式轉換取樣不可再次解碼成線性值。
     if(texture.pixelFormat==MTLPixelFormatRGBA8Unorm_sRGB)texture=[texture newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];

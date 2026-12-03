@@ -1,5 +1,46 @@
+        constexpr std::uint32_t no_video_memory=0xc01e0100U,invalid_allocation=0xc01e0106U,removed=0xc00002b6U;
+        const auto pin_pages=[&](std::uint64_t entry,const std::shared_ptr<GuiState::KmtBacking>& storage,
+                                     std::shared_ptr<const KmtResidentPages>& pages)->std::uint32_t{
+            if(!storage || storage->decommitted || !storage->size || (!storage->section && !storage->address))
+                return invalid_allocation;
+            pages=resident_pages(gui_,entry,storage.get());
+            if(pages)return kmt_ok;
+            try{
+                auto pinned=std::make_shared<KmtResidentPages>();
+                pinned->source=storage;
+                pinned->charge=reserve_gpu_memory(storage->size,storage->placement.top_down);
+                auto base=storage->address;
+                if(storage->section){
+                    const auto saved=last_error_;
+                    base=map_file_view(memory,*storage->section,4U,0,storage->size,0,true);
+                    const auto error=last_error_;last_error_=saved;
+                    if(!base)return error==8?no_video_memory:invalid_allocation;
+                }
+                try{pin_kmt_pages(*pinned,memory,base,storage->size);}
+                catch(...){if(storage->section)(void)unmap_file_view(memory,base,true);throw;}
+                if(storage->section)(void)unmap_file_view(memory,base,true);
+                pages=std::move(pinned);
+                return kmt_ok;
+            }catch(const std::bad_alloc&){return no_video_memory;}
+             catch(const MemoryFault&){return invalid_allocation;}
+        };
+        const auto acquire_pages=[&](std::uint64_t entry,const std::shared_ptr<GuiState::KmtBacking>& storage,
+                                     std::shared_ptr<const KmtResidentPages>& pages)->std::uint32_t{
+            const auto status=pin_pages(entry,storage,pages);
+            if(status!=no_video_memory)return status;
+            std::size_t reclaimed=0;
+            for(auto& [id,device]:gui_.kmt_devices){
+                reclaimed+=std::erase_if(device.residency,[](const auto& item){
+                    if(item.second.references)return false;
+                    if(item.second.pages.use_count()==1)
+                        if(auto backing=item.second.pages->source.lock())backing->repurposed=true;
+                    return true;
+                });
+            }
+            return reclaimed?pin_pages(entry,storage,pages):status;
+        };
+#include "windows_d3dkmt_resource_pins.inc"
         if(name=="D3DKMTMakeResident" || name=="D3DKMTEvict")try{
-            constexpr std::uint32_t no_video_memory=0xc01e0100U,invalid_allocation=0xc01e0106U,removed=0xc00002b6U;
             const bool make=name=="D3DKMTMakeResident";
             auto device=static_cast<std::uint32_t>(memory.load(GuestAddress{p},32));
             if(make){
@@ -52,56 +93,21 @@
             const auto acquire=[&](const GuiState::KmtAllocation& allocation)->std::uint32_t{
                 const auto old=dev.residency.find(allocation.entry);
                 if(old!=dev.residency.end()){++old->second.references;return kmt_ok;}
-                auto pages=resident_pages(gui_,allocation.entry);
-                if(!pages){
-                    if(!allocation.backing || allocation.backing->decommitted)return invalid_allocation;
-                    const auto& source=*allocation.backing;
-                    if(!source.size || (!source.section && !source.address))return invalid_allocation;
-                    auto pinned=std::make_shared<KmtResidentPages>();
-                    pinned->source=allocation.backing;
-                    pinned->charge=reserve_gpu_memory(source.size);
-                    auto base=source.address;
-                    if(source.section){
-                        const auto saved=last_error_;
-                        base=map_file_view(memory,*source.section,4U,0,source.size,0,true);
-                        const auto error=last_error_;last_error_=saved;
-                        if(!base)return error==8?no_video_memory:invalid_allocation;
-                    }
-                    try{
-                        pin_kmt_pages(*pinned,memory,base,source.size);
-                    }catch(...){
-                        if(source.section)(void)unmap_file_view(memory,base,true);
-                        throw;
-                    }
-                    if(source.section)(void)unmap_file_view(memory,base,true);
-                    pinned->source->repurposed=false;
-                    pages=std::move(pinned);
-                }
-                dev.residency.emplace(allocation.entry,GuiState::KmtDevice::Residency{std::move(pages),1});
+                std::shared_ptr<const KmtResidentPages> pages;
+                if(const auto status=acquire_pages(allocation.entry,allocation.backing,pages))return status;
+                try{dev.residency.emplace(allocation.entry,GuiState::KmtDevice::Residency{std::move(pages),1});}
+                catch(const std::bad_alloc&){return no_video_memory;}
+                allocation.backing->repurposed=false;
                 return kmt_ok;
             };
             for(std::size_t i=0;i<allocations.size();++i){
-                std::uint32_t status=kmt_ok;
-                for(unsigned attempt=0;attempt<2;++attempt){
-                    try{status=acquire(*allocations[i]);}
-                    catch(const std::bad_alloc&){status=no_video_memory;}
-                    catch(const MemoryFault&){status=invalid_allocation;}
-                    if(status!=no_video_memory || attempt)break;
-                    std::size_t reclaimed=0;
-                    for(auto& [id,other]:gui_.kmt_devices)
-                        reclaimed+=std::erase_if(other.residency,[](const auto& pair){
-                            if(pair.second.references)return false;
-                            if(pair.second.pages.use_count()==1)pair.second.pages->source->repurposed=true;
-                            return true;
-                        });
-                    if(!reclaimed)break;
-                }
+                auto status=acquire(*allocations[i]);
                 if(status==no_video_memory){
                     std::uint64_t needed=0;
                     // 扣掉已完成的前綴，別名與重複的 handle 只計一次實際配置。
                     for(std::size_t j=i;j<allocations.size();++j){
                         const auto& item=*allocations[j];
-                        if(!references.erase(item.entry) || !item.backing || !item.backing->size || resident_pages(gui_,item.entry))continue;
+                        if(!references.erase(item.entry) || !item.backing || !item.backing->size || resident_pages(gui_,item.entry,item.backing.get()))continue;
                         const auto charge=gpu_memory_charge(item.backing->size);
                         needed+=std::min<std::uint64_t>(charge,UINT64_MAX-needed);
                     }

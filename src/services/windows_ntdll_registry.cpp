@@ -15,11 +15,27 @@ constexpr std::uint32_t status_buffer_overflow=0x80000005U,status_type_mismatch=
 constexpr std::uint32_t registry_handle=0x40000000U,registry_optional=0x80000000U;
 constexpr std::uint32_t query_subkey=1,query_topkey=2,query_required=4,query_novalue=8,query_noexpand=0x10,query_direct=0x20,query_delete=0x40,query_typecheck=0x100;
 bool failed(std::uint32_t status){return status>=0x80000000U && status!=status_buffer_overflow;}
+// 依實際 handle 找出所屬 hive。自行掛載的 hive 即使位於系統鍵之下，仍有獨立的信任邊界。
+bool system_hive(const RegistryState& registry,const RegistryHandle& key){
+    const auto within=[](std::u16string_view path,std::u16string_view root){
+        return path.starts_with(root) && (path.size()==root.size() || path[root.size()]==u'\\');
+    };
+    const auto& logical=registry_logical_path(key);
+    for(const auto& [mount,info]:registry.hives)
+        if(within(key.path,mount) || within(logical,mount))return false;
+    for(const auto* root:{u"\x0002\\hardware",u"\x0002\\software",u"\x0002\\system",u"\x0002\\security",u"\x0002\\sam"})
+        if(within(logical,root))return true;
+    return false;
+}
+std::uint32_t callback_status(std::uint32_t status){
+    return status==status_buffer_too_small || status<0x80000000U?0:status;
+}
 }
 std::span<const WindowsServiceDescriptor> ntdll_registry_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"ntdll.dll","RtlCheckRegistryKey",2,0,0,0x1},{"ntdll.dll","RtlCreateRegistryKey",2,0,0,0x1},{"ntdll.dll","RtlDeleteRegistryValue",3,0,0,0x1},
         {"ntdll.dll","RtlWriteRegistryValue",6,0,0,0x29},{"ntdll.dll","RtlQueryRegistryValues",5,0,0,0x1},{"ntdll.dll","RtlQueryRegistryValuesEx",5,0,0,0x1},
+        {"ntoskrnl.exe","RtlQueryRegistryValues",5,0,0,0x1},{"ntoskrnl.exe","RtlQueryRegistryValuesEx",5,0,0,0x1},
         {"ntdll.dll","RtlOpenCurrentUser",2,0,0,0x1},{"ntdll.dll","RtlpNtOpenKey",4,0,0,0xa},{"ntdll.dll","RtlpNtCreateKey",6,0,0,0xa},
         {"ntdll.dll","RtlpNtQueryValueKey",5,0,0,0x10},{"ntdll.dll","RtlpNtSetValueKey",4,0,0,0xa},{"ntdll.dll","RtlpNtEnumerateSubKey",4,0,0,0xc},
         {"ntdll.dll","RtlpNtMakeTemporaryKey",1}};
@@ -64,7 +80,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_registry(GuestState& 
         };
         struct Opened {std::uint32_t status{};std::uint64_t handle{};bool owned{};};
         const auto open_relative=[&](std::uint32_t relative,std::uint64_t path,bool create,std::uint32_t access)->Opened{
-            if(relative&registry_handle)return {0,path,false};
+            if(relative&registry_handle){
+                if(!runtime_.registry.handles.contains(path))return {0xc0000008U,0,false};
+                return {0,path,false};
+            }
             const auto base=relative&~registry_optional;const auto tail=path?read_utf16(m,GuestAddress{path}):std::u16string{};
             std::u16string full;
             switch(base){
@@ -125,15 +144,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_registry(GuestState& 
             if(key.owned)close(key.handle);co_return finish(status);
         }
         // ---- RtlQueryRegistryValues(Ex)(RelativeTo, Path, QueryTable, Context, Environment) ----
+        if(!call(2))co_return finish(status_invalid_parameter);
+        const bool kernel=service.family=="ntoskrnl.exe";
         // 查詢表含 DELETE 旗標時另需 KEY_SET_VALUE。
         const unsigned stride=7*unit;bool deletes=false;
         for(auto entry=call(2);entry;entry+=stride){
             if(!m.load(GuestAddress{entry},bits) && !m.load(GuestAddress{entry+2*unit},bits))break;
             if(m.load(GuestAddress{entry+unit},32)&query_delete)deletes=true;
         }
-        const std::uint32_t access=deletes?0x2001fU:0x20019U;
+        const std::uint32_t access=deletes?0x2001bU:0x20019U;
         const auto base=open_relative(relative,call(1),false,access);
-        if(failed(base.status))co_return finish((relative&registry_optional) && base.status==status_not_found?0U:base.status);
+        if(failed(base.status)){
+            const bool missing=base.status==status_not_found || base.status==status_path_not_found;
+            co_return finish((relative&registry_optional) && missing?0U:base.status);
+        }
         std::uint64_t current=base.handle,sub=0;
         const auto context=call(3),environment=call(4);
         // 讀出值：{狀態, 型別, 資料}。
@@ -143,7 +167,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_registry(GuestState& 
             auto status=nt("NtQueryValueKey",{handle,value,2,0,0,returned});
             if(status!=status_buffer_too_small && status!=status_buffer_overflow)return {status,0,{}};
             const auto size=static_cast<std::uint32_t>(m.load(GuestAddress{returned},32));const auto buffer=scratch(size);
-            status=nt("NtQueryValueKey",{handle,value,2,buffer,size,returned});if(failed(status))return {status,0,{}};
+            status=nt("NtQueryValueKey",{handle,value,2,buffer,size,returned});if(status)return {status,0,{}};
             Value out;out.type=static_cast<std::uint32_t>(m.load(GuestAddress{buffer+4},32));out.data.resize(static_cast<std::size_t>(m.load(GuestAddress{buffer+8},32)));m.read(GuestAddress{buffer+12},out.data);return out;
         };
         const auto guest_bytes=[&](const std::vector<std::uint8_t>& data){const auto at=scratch(data.size()+4);if(!data.empty())m.write(GuestAddress{at},data);return at;};
@@ -157,25 +181,39 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_registry(GuestState& 
             std::vector<std::uint8_t> out(static_cast<std::size_t>(m.load(GuestAddress{destination},16))+2);m.read(GuestAddress{buffer},std::span(out).first(out.size()-2));return out;
         };
         // 一筆值交給查詢表項目：直接寫入 EntryContext，或呼叫 QueryRoutine（必要時展開與分割）。
-        const auto deliver=[&](std::uint64_t entry,std::u16string_view value_name,std::uint32_t type,std::vector<std::uint8_t> data)->service_callback::Task<std::uint32_t>{
+        const auto deliver=[&](std::uint64_t entry,std::u16string_view value_name,std::uint32_t type,std::vector<std::uint8_t> data,bool stored)->service_callback::Task<std::uint32_t>{
             const auto routine=m.load(GuestAddress{entry},bits);const auto flags=static_cast<std::uint32_t>(m.load(GuestAddress{entry+unit},32));
             const auto entry_context=m.load(GuestAddress{entry+3*unit},bits);
             const bool text=type==1 || type==2 || type==7;
-            if(type==2 && !(flags&query_noexpand)){data=expand(data);type=1;}
+            if(stored && (flags&query_typecheck) && (flags&query_direct)){
+                const auto expected=static_cast<std::uint32_t>(m.load(GuestAddress{entry+4*unit},32))>>24;
+                if(expected!=type)co_return status_type_mismatch;
+            }
+            if(type==2 && !(flags&query_noexpand)){
+                if(kernel)co_return status_invalid_parameter;
+                data=expand(data);type=1;
+            }
             if(flags&query_direct){
-                if(flags&query_typecheck){const auto expected=static_cast<std::uint32_t>(m.load(GuestAddress{entry+4*unit},32))>>24;if(expected!=type)co_return status_type_mismatch;}
-                if(!entry_context)co_return status_invalid_parameter;
+                if(type==7 && !(flags&query_noexpand))co_return status_invalid_parameter;
                 if(text){
-                    // UNICODE_STRING：Buffer 為 NULL 時配置程序 heap；Length 不含結尾 NUL。
-                    auto length=data.size();while(length>=2 && type!=7 && !data[length-1] && !data[length-2])length-=2;
+                    // UNICODE_STRING 的 Length 不包含最後一個終止字元；多字串內部的分隔符須保留。
+                    auto length=data.size();
+                    if(length%2)co_return status_invalid_parameter;
+                    if(length>=2 && !data[length-1] && !data[length-2])length-=2;
+                    if(length>0xfffc)co_return status_buffer_too_small;
                     auto buffer=m.load(GuestAddress{entry_context+unit},bits);const auto maximum=static_cast<std::uint32_t>(m.load(GuestAddress{entry_context+2},16));
-                    if(!buffer){buffer=allocate_heap(m,length+2);if(!buffer)co_return status_no_memory;m.store(GuestAddress{entry_context+unit},bits,buffer);m.store(GuestAddress{entry_context+2},16,length+2);}
+                    if(!buffer){
+                        buffer=kernel?nested_service(s,m,"ntoskrnl.exe","ExAllocatePoolWithTag",{1,length+2,0x526c7452U}):allocate_heap(m,length+2);
+                        if(!buffer)co_return status_no_memory;
+                        m.store(GuestAddress{entry_context+unit},bits,buffer);m.store(GuestAddress{entry_context+2},16,length+2);
+                    }
                     else if(maximum<length+2)co_return status_buffer_too_small;
                     if(length)m.write(GuestAddress{buffer},std::span(data).first(length));m.store(GuestAddress{buffer+length},16,0);m.store(GuestAddress{entry_context},16,length);co_return 0;
                 }
-                if(data.size()<=4){std::vector<std::uint8_t> word(4);std::copy(data.begin(),data.end(),word.begin());m.write(GuestAddress{entry_context},std::span(word).first(std::max<std::size_t>(data.size(),1)));co_return 0;}
+                if(data.size()<=4){if(!data.empty())m.write(GuestAddress{entry_context},data);co_return 0;}
                 // 大於 ULONG：開頭 LONG 為緩衝區大小；負值只存資料，正值另存長度與型別。
-                const auto declared=static_cast<std::int32_t>(m.load(GuestAddress{entry_context},32));const auto size=static_cast<std::uint32_t>(declared<0?-declared:declared);
+                const auto declared=static_cast<std::int32_t>(m.load(GuestAddress{entry_context},32));
+                const auto size=declared<0?0U-static_cast<std::uint32_t>(declared):static_cast<std::uint32_t>(declared);
                 if(declared<0){if(size<data.size())co_return status_buffer_too_small;m.write(GuestAddress{entry_context},data);co_return 0;}
                 if(size<data.size()+8)co_return status_buffer_too_small;
                 m.store(GuestAddress{entry_context},32,data.size());m.store(GuestAddress{entry_context+4},32,type);m.write(GuestAddress{entry_context+8},data);co_return 0;
@@ -183,7 +221,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_registry(GuestState& 
             if(!routine)co_return 0;
             const auto name_at=counted(value_name)+2*unit;
             const auto invoke=[&](std::uint32_t kind,const std::vector<std::uint8_t>& bytes)->service_callback::Task<std::uint32_t>{
-                const auto at=guest_bytes(bytes);co_return static_cast<std::uint32_t>(co_await service_callback::call(routine,{name_at,kind,at,bytes.size(),context,entry_context}));
+                const auto at=guest_bytes(bytes);co_return callback_status(co_await service_callback::call(routine,{name_at,kind,at,bytes.size(),context,entry_context}));
             };
             if(type==7 && !(flags&query_noexpand)){
                 // REG_MULTI_SZ：每個字串各回呼一次（型別 REG_SZ，長度含 NUL）。
@@ -192,7 +230,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_registry(GuestState& 
                     std::size_t end=start;while(end+1<data.size() && (data[end] || data[end+1]))end+=2;
                     if(end==start)break;
                     std::vector<std::uint8_t> piece(data.begin()+static_cast<std::ptrdiff_t>(start),data.begin()+static_cast<std::ptrdiff_t>(end));piece.push_back(0);piece.push_back(0);
-                    if(const auto status=co_await invoke(1,piece);failed(status))co_return status;any=true;start=end+2;
+                    if(const auto status=co_await invoke(1,piece);status)co_return status;any=true;start=end+2;
                 }
                 if(!any)co_return co_await invoke(1,std::vector<std::uint8_t>{0,0});
                 co_return 0;
@@ -204,54 +242,87 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_registry(GuestState& 
             const auto routine=m.load(GuestAddress{entry},bits),value_name=m.load(GuestAddress{entry+2*unit},bits);
             const auto flags=static_cast<std::uint32_t>(m.load(GuestAddress{entry+unit},32));
             if(!routine && !value_name)break;
+            if((flags&query_direct) && (routine || !value_name || !m.load(GuestAddress{entry+3*unit},bits) ||
+                                       (flags&(query_subkey|query_novalue)))){
+                result=status_invalid_parameter;break;
+            }
+            if(!routine && !(flags&(query_direct|query_subkey|query_topkey))){result=status_invalid_parameter;break;}
             if(flags&(query_subkey|query_topkey)){
                 if(sub){close(sub);sub=0;}current=base.handle;
                 if(flags&query_subkey){
                     const auto key=value_name?read_utf16(m,GuestAddress{value_name}):std::u16string{};const auto out=scratch(unit);
                     const auto status=nt("NtOpenKey",{out,access,attributes(key,base.handle)});
-                    if(failed(status)){if(flags&query_required){result=status;break;}current=0;continue;}
+                    if(failed(status)){
+                        const bool missing=status==status_not_found || status==status_path_not_found;
+                        if(!missing || (flags&query_required)){result=status;break;}
+                        current=0;continue;
+                    }
                     sub=current=m.load(GuestAddress{out},bits);
                 }
-                if(!routine)continue;
+                if(!routine && !(flags&query_direct))continue;
             }
             if(!current)continue;
             if(flags&query_novalue){
-                if(routine){const auto name_at=value_name?value_name:counted(u"")+2*unit;
-                    const auto status=static_cast<std::uint32_t>(co_await service_callback::call(routine,{name_at,0,0,0,context,m.load(GuestAddress{entry+3*unit},bits)}));if(failed(status)){result=status;break;}}
+                if(routine){
+                    const auto status=callback_status(co_await service_callback::call(routine,{value_name,0,0,0,context,m.load(GuestAddress{entry+3*unit},bits)}));
+                    if(status){result=status;break;}
+                }
                 continue;
             }
             if(!value_name || (flags&query_subkey)){
                 // 沒有值名稱：列舉目前鍵的所有值。
                 bool any=false;
-                for(std::uint32_t index=0;;++index){
+                for(std::uint32_t index=0;;){
                     const auto returned=scratch(4);auto status=nt("NtEnumerateValueKey",{current,index,1,0,0,returned});
-                    if(status!=status_buffer_too_small && status!=status_buffer_overflow)break;
+                    if(status==0x8000001aU)break;
+                    if(status!=status_buffer_too_small && status!=status_buffer_overflow){result=status;break;}
                     const auto size=static_cast<std::uint32_t>(m.load(GuestAddress{returned},32));const auto buffer=scratch(size);
-                    status=nt("NtEnumerateValueKey",{current,index,1,buffer,size,returned});if(failed(status))break;
+                    status=nt("NtEnumerateValueKey",{current,index,1,buffer,size,returned});if(status){result=status;break;}
                     const auto type=static_cast<std::uint32_t>(m.load(GuestAddress{buffer+4},32)),offset=static_cast<std::uint32_t>(m.load(GuestAddress{buffer+8},32));
                     const auto length=static_cast<std::uint32_t>(m.load(GuestAddress{buffer+12},32)),name_length=static_cast<std::uint32_t>(m.load(GuestAddress{buffer+16},32));
                     std::u16string text(name_length/2,u'\0');for(std::size_t i=0;i<text.size();++i)text[i]=static_cast<char16_t>(m.load(GuestAddress{buffer+20+2*i},16));
                     std::vector<std::uint8_t> data(length);if(length)m.read(GuestAddress{buffer+offset},data);
-                    any=true;if(const auto delivered=co_await deliver(entry,text,type,std::move(data));failed(delivered)){result=delivered;break;}
+                    any=true;if(const auto delivered=co_await deliver(entry,text,type,std::move(data),true);delivered){result=delivered;break;}
+                    if(flags&query_delete){
+                        status=nt("NtDeleteValueKey",{current,counted(text)});
+                        if(status && status!=status_not_found){result=status;break;}
+                    }else ++index;
                 }
-                if(failed(result))break;
+                if(result)break;
                 if(!any && (flags&query_required)){result=status_not_found;break;}
                 continue;
             }
             const auto name_text=read_utf16(m,GuestAddress{value_name});auto value=query(current,name_text);
-            if(failed(value.status)){
-                if(flags&query_required){result=value.status==status_not_found?status_not_found:value.status;break;}
-                // 預設值：DefaultType（TYPECHECK 時取低 24 位元）非 REG_NONE 才使用；字串型且長度為 0 時依 NUL 計算長度。
-                const auto default_type=static_cast<std::uint32_t>(m.load(GuestAddress{entry+4*unit},32))&((flags&query_typecheck)?0xffffffU:0xffffffffU);
+            // NtQueryValueKey 已取得當次登錄交易的 hive 與資料，據此決定 DIRECT 的信任範圍。
+            if((flags&query_direct) && !(flags&query_typecheck)){
+                const auto key=runtime_.registry.handles.find(current);
+                if(key==runtime_.registry.handles.end()){result=0xc0000008U;break;}
+                if(!system_hive(runtime_.registry,key->second)){
+                    if(sub)close(sub);
+                    if(base.owned)close(base.handle);
+                    if(kernel)(void)nested_service(s,m,"ntoskrnl.exe","KeBugCheckEx",{0x139,9,0,0,0});
+                    else (void)co_await service_callback::call(resolve("ntdll.dll","RtlRaiseStatus").value,{0xc0000409U});
+                    co_return finish(0xc0000409U);
+                }
+            }
+            const bool stored=value.status==0;
+            if(!stored){
+                if(value.status!=status_not_found || (flags&query_required)){result=value.status;break;}
+                // 預設值由 DefaultType 低 8 位元指定；型別檢查只適用於登錄鍵內的實際值。
+                const auto default_type=static_cast<std::uint32_t>(m.load(GuestAddress{entry+4*unit},32))&0xffU;
                 const auto default_data=m.load(GuestAddress{entry+5*unit},bits);auto default_length=static_cast<std::uint32_t>(m.load(GuestAddress{entry+6*unit},32));
                 if(!default_type)continue;
+                if(!default_data && default_length){result=status_invalid_parameter;break;}
                 if(!default_length && default_data && (default_type==1 || default_type==2))default_length=static_cast<std::uint32_t>(read_utf16(m,GuestAddress{default_data}).size()*2+2);
                 if(!default_length && default_data && default_type==7){std::uint64_t at=default_data;while(m.load(GuestAddress{at},16) || m.load(GuestAddress{at+2},16))at+=2;default_length=static_cast<std::uint32_t>(at-default_data+4);}
                 std::vector<std::uint8_t> data(default_length);if(default_length)m.read(GuestAddress{default_data},data);
                 value={0,default_type,std::move(data)};
             }
-            if(const auto delivered=co_await deliver(entry,name_text,value.type,std::move(value.data));failed(delivered)){result=delivered;break;}
-            if(flags&query_delete)(void)nt("NtDeleteValueKey",{current,counted(name_text)});
+            if(const auto delivered=co_await deliver(entry,name_text,value.type,std::move(value.data),stored);delivered){result=delivered;break;}
+            if(stored && (flags&query_delete)){
+                const auto status=nt("NtDeleteValueKey",{current,counted(name_text)});
+                if(status && status!=status_not_found){result=status;break;}
+            }
         }
         if(sub)close(sub);if(base.owned)close(base.handle);
         co_return finish(result);

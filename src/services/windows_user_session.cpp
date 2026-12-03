@@ -211,6 +211,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_user_session(GuestState& st
             for(const auto c:text){const int digit=c>=u'0' && c<=u'9'?c-u'0':c>=u'a' && c<=u'f'?c-u'a'+10:c>=u'A' && c<=u'F'?c-u'A'+10:-1;if(digit<0)valid=false;identifier=identifier*16+static_cast<unsigned>(digit<0?0:digit);}
             if(!valid || !(identifier&0xffffU)){fail(87);arg.return_to(state,0);return std::nullopt;}
             const std::uint32_t layout=native && u32(6)?u32(6):
+                ((identifier>>28)==0xe && native_input_layout_supported(identifier))?identifier:
                 ((identifier>>16)?(0xf000U|(identifier>>16))<<16|(identifier&0xffffU):(identifier&0xffffU)*0x10001U);
             auto& loaded=gui_.loaded_keyboard_layouts;
             const auto known=keyboard_layouts();

@@ -30,6 +30,8 @@ bool registry_dependent_service(const WindowsServiceDescriptor& service) {
     // 包含 Win32／NT 登錄、SHGetValue／SHDeleteKey 及依 guest service handle
     // 決定是否交易的服務控制 API，不以匯出名稱前綴取代實際 descriptor 家族。
     if(contains(registry_service_descriptors()) || contains(service_control_descriptors()))return true;
+    // 列印記憶體與字串操作只存取客體堆或呼叫端的緩衝區。
+    if(family=="spoolss.dll" && (name.ends_with("SplMem") || name.ends_with("SplStr") || name=="PackStrings"))return false;
     // 列印表單與 DEVMODE 共用登錄；不能在另一筆非同步交易尚未發布時讀寫快照。
     if(contains(printing_service_descriptors()) || contains(print_dialog_service_descriptors()) ||
        contains(property_page_service_descriptors()))return true;
@@ -97,6 +99,11 @@ bool registry_dependent_service(const WindowsServiceDescriptor& service) {
        (name.starts_with("CM_") || name.starts_with("SetupDi") || name.starts_with("SetupGetInf") ||
         name.starts_with("SetupCopyOEMInf") || name.starts_with("SetupUninstallOEMInf")))return true;
     if(family=="newdev.dll")return true;
+    if(family=="advpack.dll" && (name.starts_with("OpenINFEngine") ||
+       one_of(name,{"TranslateInfString","TranslateInfStringA","TranslateInfStringW"})))return true;
+    if(family=="mf.dll" && one_of(name,{"MFGetSupportedSchemes","MFGetSupportedMimeTypes"}))return true;
+    if(family=="internal-mf" && one_of(name,{"O_CreateObjectFromURL","O_BeginCreateObjectFromURL",
+        "O_CreateObjectFromByteStream","O_BeginCreateObjectFromByteStream"}))return true;
     if(family=="user32.dll" && name.starts_with("RegisterDeviceNotification"))return true;
 
     if((family=="ole32.dll" || family=="combase.dll") && one_of(name,{"CoCreateInstance","CoCreateInstanceEx","CoGetClassObject",

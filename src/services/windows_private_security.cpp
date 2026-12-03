@@ -36,10 +36,25 @@ std::optional<std::uint32_t> WindowsServices::invoke_private_security(GuestState
         const auto guid_at=[&](std::uint64_t address){Guid value{};memory.read(GuestAddress{address},std::span(value));return value;};
         const auto output_at=[&](std::uint64_t address){if(!address)throw SddlError{87};memory.check(GuestAddress{address},unit,Access::Write);};
         // 新描述元與 LocalAlloc 同樣記錄在本機配置表，DestroyPrivateObjectSecurity 才能驗證並釋放。
-        const auto publish=[&](const SecurityDescriptor& sd,std::uint64_t output) {
-            const auto bytes=relative_descriptor(sd);const auto pointer=allocate_heap(memory,bytes.size());if(!pointer)throw SddlError{8};
-            memory.write(GuestAddress{pointer},bytes);runtime_.local_allocations.insert(pointer);memory.store(GuestAddress{output},bits,pointer);
-            return pointer;
+        const auto publish=[&](const SecurityDescriptor& sd,std::uint64_t output,std::uint64_t previous=0) {
+            if(previous && !validate_heap(memory,process_heap,previous))throw SddlError{87};
+            const auto bytes=relative_descriptor(sd);
+            const auto pointer=allocate_heap(memory,bytes.size());
+            if(!pointer)throw SddlError{8};
+            bool published=false;
+            try {
+                memory.write(GuestAddress{pointer},bytes);
+                runtime_.local_allocations.insert(pointer);
+                memory.store(GuestAddress{output},bits,pointer);
+                published=true;
+                if(previous && !free_heap(memory,previous,state))throw SddlError{87};
+            }catch(...){
+                if(published)memory.store(GuestAddress{output},bits,previous);
+                runtime_.local_allocations.erase(pointer);
+                free_heap(memory,pointer,state);
+                throw;
+            }
+            if(previous)runtime_.local_allocations.erase(previous);
         };
         const auto release=[&](std::uint64_t pointer) {
             if(!pointer)return;
@@ -74,7 +89,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_private_security(GuestState
             const auto current=descriptor_at(arg(0));if(!current)throw SddlError{87};
             const auto bytes=relative_descriptor(select_descriptor(*current,u32(1)));
             memory.store(GuestAddress{arg(4)},32,bytes.size());
-            if(u32(3)<bytes.size())throw SddlError{122};if(!arg(2))throw SddlError{87};
+            if(!arg(2) || u32(3)<bytes.size())throw SddlError{122};
             memory.write(GuestAddress{arg(2)},bytes);result=1;
         }else if(symbol.starts_with("SetPrivateObjectSecurity")) {
             const bool extended=symbol.ends_with("Ex");const auto flags=extended?u32(3):0U;if(flags&~valid_flags)throw SddlError{87};
@@ -82,12 +97,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_private_security(GuestState
             if(!arg(2))throw SddlError{87};memory.check(GuestAddress{arg(2)},unit,Access::Write);
             const auto previous=memory.load(GuestAddress{arg(2)},bits);
             const auto current=descriptor_at(previous),modification=descriptor_at(arg(1));if(!current || !modification)throw SddlError{87};
+            if(!(current->control&0x8000U))throw SddlError{1338};
             const auto mapping=read_mapping(memory,arg(extended?4:3));
             const auto updated=modify_object_descriptor(*current,*modification,information,flags,mapping,token_at(arg(extended?5:4)));
             // 先配置新描述元再釋放舊的，失敗時保留原物件安全。
-            publish(updated,arg(2));release(previous);result=1;
+            publish(updated,arg(2),previous);result=1;
         }else if(symbol=="DestroyPrivateObjectSecurity") {
-            if(!arg(0))throw SddlError{87};
+            output_at(arg(0));
             const auto pointer=memory.load(GuestAddress{arg(0)},bits);release(pointer);memory.store(GuestAddress{arg(0)},bits,0);result=1;
         }else throw HostCallFault("未知的私有物件安全服務");
     }catch(const SddlError& error){last_error_=error.code;result=0;}

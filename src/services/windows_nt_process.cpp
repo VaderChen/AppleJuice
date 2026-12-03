@@ -3,6 +3,7 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_paths.hpp"
 #include "x64arm/unicode.hpp"
+#include "windows_thread_segments.hpp"
 #include <algorithm>
 #include <cerrno>
 #if !defined(_WIN32)
@@ -19,6 +20,12 @@ template<class Files,class Accepts,class Sockets> bool pending_io(std::uint64_t 
 std::uint32_t native_status(std::uint32_t error){
     switch(error){case 0:return 0;case 5:return 0xc0000022U;case 6:return 0xc0000008U;case 8:return 0xc0000017U;case 50:return 0xc00000bbU;case 998:return 0xc0000005U;case 121:return 0x102U;default:return 0xc000000dU;}
 }
+
+std::uint64_t segment_descriptor(std::uint32_t base,std::uint32_t limit,std::uint8_t access,bool pages){
+    const std::uint64_t flags=pages?0xc0:0x40; // D/B、G 與限值高四位元共用一個 byte。
+    return (limit & 0xffffU) | ((std::uint64_t{base} & 0xffffffU)<<16) |
+           (std::uint64_t{access}<<40) | ((flags | (limit>>16))<<48) | (std::uint64_t{base>>24}<<56);
+}
 }
 std::span<const WindowsServiceDescriptor> nt_process_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
@@ -27,7 +34,9 @@ std::span<const WindowsServiceDescriptor> nt_process_service_descriptors(){
         {"ntdll.dll","NtSuspendProcess",1}, {"ntdll.dll","ZwSuspendProcess",1},
         {"ntdll.dll","NtResumeProcess",1}, {"ntdll.dll","ZwResumeProcess",1},
         {"ntdll.dll","NtQueryInformationThread",5,0,0,0xa}, {"ntdll.dll","ZwQueryInformationThread",5,0,0,0xa},
-        {"ntdll.dll","NtSetInformationThread",4,0,0,0xa}, {"ntdll.dll","ZwSetInformationThread",4,0,0,0xa}
+        {"ntdll.dll","NtSetInformationThread",4,0,0,0xa}, {"ntdll.dll","ZwSetInformationThread",4,0,0,0xa},
+        {"ntdll.dll","RtlWow64GetThreadSelectorEntry",4,0,0,0x4},
+        {"kernel32.dll","GetThreadSelectorEntry",3,0,0,0x2}, {"kernel32.dll","Wow64GetThreadSelectorEntry",3,0,0,0x2}
     };return table;
 }
 std::uint32_t WindowsServices::local_process_information(std::uint32_t operation,std::array<std::uint64_t,5>& values,std::uint32_t& bits,int descriptor){
@@ -157,8 +166,81 @@ std::uint32_t WindowsServices::local_process_information(std::uint32_t operation
 }
 std::optional<std::uint32_t> WindowsServices::invoke_nt_process(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall call(state,memory,service);const auto saved_error=last_error_;
-    const auto finish=[&](std::uint32_t status){last_error_=saved_error;call.return_to(state,status);return std::optional<std::uint32_t>{};};
+    const auto service_name=service.symbol;
+    const bool selector_win32=service_name=="GetThreadSelectorEntry" || service_name=="Wow64GetThreadSelectorEntry";
+    const auto finish=[&](std::uint32_t status){
+        last_error_=saved_error;
+        if(selector_win32 && status){
+            last_error_=static_cast<std::uint32_t>(nested_service(state,memory,"ntdll.dll","RtlNtStatusToDosError",{status}));
+            threads_.items.at(threads_.current).last_native_status=status;
+        }
+        call.return_to(state,selector_win32?(status==0):status);
+        return std::optional<std::uint32_t>{};
+    };
     try{
+        const bool selector_rtl=service_name=="RtlWow64GetThreadSelectorEntry";
+        constexpr std::uint32_t descriptor_class=6; // ThreadDescriptorTableEntry
+        const bool selector_nt=(service_name=="NtQueryInformationThread" || service_name=="ZwQueryInformationThread") &&
+                               static_cast<std::uint32_t>(call(1))==descriptor_class;
+        if(selector_win32 || selector_rtl || selector_nt){
+            constexpr std::uint32_t failed=0xc0000001U, no_ldt=0xc0000117U, terminating=0xc000004bU;
+            const bool compat=selector_rtl || service_name=="Wow64GetThreadSelectorEntry";
+            if(compat && x86_)return finish(0xc00000bbU);
+            constexpr unsigned entry_size=8, info_size=4+entry_size;
+            const GuestAddress buffer{call(selector_rtl?1:2)};
+            std::uint64_t return_length=0;
+            if(!selector_win32){
+                if(static_cast<std::uint32_t>(call(selector_rtl?2:3))!=info_size)return finish(0xc0000004U);
+                return_length=call(selector_rtl?3:4);
+            }
+            const auto selector=static_cast<std::uint32_t>(selector_win32?call(1):memory.load(buffer,32));
+
+            // 與 ThreadBasicInformation 共用身分與 TEB。讀取描述元只需查詢權，執行緒可以繼續執行。
+            const auto handle=call(0);
+            const auto local_id=thread_id(handle);
+            std::uint32_t pid=process_id(), rights=thread_access(handle), tid=0, bits=0;
+            std::uint64_t birth=0;
+            if(!local_id){
+                const auto error=process_thread_target(handle,pid,rights,&birth,&tid);
+                if(error==6)return finish(object_type(handle).empty()?0xc0000008U:0xc0000024U);
+                if(error)return finish(error==87?terminating:native_status(error));
+            }
+            if(!(rights&0x40U))return finish(0xc0000022U);
+            if(local_id){
+                const auto& thread=threads_.items.at(local_id);
+                if(thread.status==ThreadStatus::Exited || thread.terminating)return finish(terminating);
+            }
+            if(selector>UINT16_MAX)return finish(failed);
+            if(selector&4U)return finish(no_ldt);
+            if(!compat && !x86_)return finish(failed);
+
+            std::array<std::uint64_t,5> values{0,0,0,0,local_id?local_id:tid};
+            const auto error=local_id?local_process_information(1,values,bits,-1):
+                                        remote_process_request(memory,pid,birth,14,1,values,bits);
+            if(error)return finish(error==121?0xc00000b5U:native_status(error));
+            if(values[0]!=259)return finish(terminating);
+
+            // 每個客體程序使用固定的 GDT 版面，FS 描述元的基底才隨執行緒變化。
+            // 64 位元客體的查詢包裝可要求相容模式的 GDT 檢視。
+            if(!compat && bits!=32)return finish(failed);
+            const auto& selectors=bits==32?thread_segments::x86:thread_segments::x64;
+            const auto code=bits==32?selectors[thread_segments::code]:thread_segments::compatibility_code;
+            const auto slot=selector|3U; // RPL 不影響描述元索引。
+            std::uint64_t entry=0;
+            if(slot==code)entry=segment_descriptor(0,0xfffff,0xfb,true);
+            else if(slot==selectors[thread_segments::stack])entry=segment_descriptor(0,0xfffff,0xf3,true);
+            else if(slot==selectors[thread_segments::teb]){
+                const auto base=bits==32?static_cast<std::uint32_t>(values[1]):0;
+                entry=segment_descriptor(base,GuestMemory::guest_page_size-1,0xf3,false);
+            }else if(slot!=3)return finish(failed);
+
+            const auto destination=GuestAddress{buffer.value+(selector_win32?0:4)};
+            memory.check(destination,entry_size,Access::Write);
+            if(return_length)memory.check(GuestAddress{return_length},4,Access::Write);
+            memory.store(destination,64,entry);
+            if(return_length)memory.store(GuestAddress{return_length},32,entry_size);
+            return finish(0);
+        }
         const bool suspending=service.symbol=="NtSuspendProcess" || service.symbol=="ZwSuspendProcess";
         if(suspending || service.symbol=="NtResumeProcess" || service.symbol=="ZwResumeProcess"){
             std::uint32_t pid{},bits{};std::uint64_t birth{};std::array<std::uint64_t,5> values{};

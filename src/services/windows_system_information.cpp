@@ -3,7 +3,7 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_cpu_time.hpp"
 #include "x64arm/system_performance.hpp"
-#include "windows_processor_features.hpp"
+#include "x64arm/cpu_features.hpp"
 #include "x64arm/unicode.hpp"
 #include "x64arm/data_protection.hpp"
 #include "x64arm/windows_guid.hpp"
@@ -16,25 +16,55 @@
 #include <vector>
 
 namespace x64arm {
+namespace {
+// SYSTEM_PROCESSOR_INFORMATION 使用虛擬 AMD64 核心的 KF 位元編號，與共享頁的 PF 索引不同。
+std::uint32_t processor_feature_bits(unsigned processors){
+    const auto cpu=virtual_cpuid(1,0,processors);
+    const auto ext=virtual_cpuid(0x80000001U,0,processors);
+    const auto bit=[](std::uint32_t reg,unsigned source,unsigned destination){
+        return ((reg>>source)&1U)<<destination;
+    };
+    const auto edx=cpu[3],ecx=cpu[2];
+    // 整數與分頁、浮點保存與 SIMD，以及實際啟用的延伸狀態。FXSR 與 OSXSAVE 皆需客體 CR4。
+    auto flags=bit(edx,4,1) | bit(edx,24,2) | bit(ecx,27,2) | bit(edx,15,3) | bit(edx,13,4) | bit(edx,3,5) |
+               bit(edx,12,6) | bit(edx,8,7) | bit(edx,23,8) | bit(edx,16,10) | bit(edx,24,11) |
+               bit(edx,11,12) | bit(edx,25,13) | bit(ext[3],31,14) | bit(edx,26,16) |
+               bit(ecx,0,19) | bit(ecx,13,20) | bit(ecx,27,23) | bit(ext[3],20,29);
+    flags|=bit(virtual_cpuid(0xd,0,processors,1)[0],0,15); // XSAVEOPT
+    flags|=bit(virtual_cpuid(7,0,processors)[1],0,28);     // FSGSBASE
+    const auto vendor=virtual_cpuid(0,0,processors);
+    const std::array<std::uint32_t,3> brand{vendor[1],vendor[3],vendor[2]};
+    if(!std::memcmp(brand.data(),"GenuineIntel",12))flags|=1U<<24;
+    if(!std::memcmp(brand.data(),"AuthenticAMD",12))flags|=1U<<21;
+    return flags;
+}
+}
 // NtQuerySystemInformation：依資訊類別產生 Windows 的結構（x64 與 x86 各自的配置），數值沿用對應 API 的同一來源。
 // 緩衝不足時與 Windows 相同回 STATUS_INFO_LENGTH_MISMATCH 並寫回所需長度（防護層與反作弊常以長度 0 先查大小）。
 // 0 基本資訊、1 處理器資訊：與 GetSystemInfo／GetNativeSystemInfo 相同。3 時刻：與 KUSER_SHARED_DATA 的時間同源。
 // 5 程序與執行緒清單：沿用 Toolhelp 的程序／執行緒快照。8 處理器效能：每個 vCPU 的宿主 CPU 時間。
 // 35／149 核心偵錯器：未啟用、不存在（與 KUSER_SHARED_DATA 的 KdDebuggerEnabled 一致）。103 程式碼完整性：已啟用、非測試簽章。
 std::uint32_t WindowsServices::query_system_information(GuestMemory& memory,std::uint32_t information_class,std::uint64_t buffer,
-                                                        std::uint32_t length,std::uint64_t return_length){
+                                                        std::uint32_t length,std::uint64_t return_length,bool wow64_native){
     constexpr std::uint32_t ok=0,invalid_class=0xc0000003U,length_mismatch=0xc0000004U,access_violation=0xc0000005U,unsuccessful=0xc0000001U;
     try{
+    if(wow64_native && information_class!=0 && information_class!=1 && information_class!=62 &&
+       information_class!=63 && information_class!=114)return invalid_class;
     const bool narrow=x86_;const unsigned unit=narrow?4U:8U;
     std::vector<std::uint8_t> data;
     const auto put=[&](std::size_t offset,unsigned bytes,std::uint64_t value){
         if(data.size()<offset+bytes)data.resize(offset+bytes);
         for(unsigned i=0;i<bytes;++i)data[offset+i]=static_cast<std::uint8_t>(value>>(i*8));};
-    const auto finish=[&]()->std::uint32_t{
-        if(return_length)memory.store(GuestAddress{return_length},32,data.size());
-        if(length<data.size())return length_mismatch;
+    const auto finish=[&](bool exact=false)->std::uint32_t{
+        if(length<data.size() || (exact && length!=data.size())){
+            if(return_length)memory.store(GuestAddress{return_length},32,data.size());
+            return length_mismatch;
+        }
+        if(return_length)memory.check(GuestAddress{return_length},4,Access::Write);
         if(!buffer)return access_violation;
-        memory.write(GuestAddress{buffer},data);return ok;};
+        memory.write(GuestAddress{buffer},data);
+        if(return_length)memory.store(GuestAddress{return_length},32,data.size());
+        return ok;};
     const auto processors=std::max(1U,runtime_.processor_count);
     const auto affinity=processors>=64?UINT64_MAX:(UINT64_C(1)<<processors)-1;
     switch(information_class){
@@ -70,20 +100,25 @@ std::uint32_t WindowsServices::query_system_information(GuestMemory& memory,std:
         }
         return finish();
     }
-    case 0:{ // SYSTEM_BASIC_INFORMATION
+    case 0:case 62:case 114:{ // 程序、模擬與原生的 SYSTEM_BASIC_INFORMATION。
+        if(information_class==114 && narrow && !wow64_native)return invalid_class;
+        const unsigned pointer_size=information_class==114?8U:unit;
+        const bool native_address=information_class==114 || (information_class==0 && wow64_native);
+        const auto limit=native_address?windows_address_layout::user_limit(ExecutionMode::X64,true):user_address_limit();
         std::uint64_t physical=memory.limit();
         if(const auto snapshot=native_system_performance();!snapshot.error && snapshot.pages[3] && snapshot.pages[9])physical=snapshot.pages[3]*snapshot.pages[9];
         put(0,4,0);put(4,4,156250);put(8,4,4096);put(12,4,std::min<std::uint64_t>(physical/4096,UINT32_MAX));put(16,4,1);
         put(20,4,std::min<std::uint64_t>(physical/4096,UINT32_MAX));put(24,4,65536);
-        const std::size_t pointers=narrow?28:32;
-        put(pointers,unit,65536);put(pointers+unit,unit,user_address_limit()-1);put(pointers+2*unit,unit,narrow?affinity&UINT32_MAX:affinity);
-        put(pointers+3*unit,1,processors);data.resize(narrow?44:64);
-        return finish();
+        const std::size_t pointers=pointer_size==4?28:32;
+        put(pointers,pointer_size,65536);put(pointers+pointer_size,pointer_size,limit-1);
+        put(pointers+2*pointer_size,pointer_size,affinity);put(pointers+3*pointer_size,1,processors);
+        data.resize(pointer_size==4?44:64);
+        return finish(true);
     }
-    case 1:{ // SYSTEM_PROCESSOR_INFORMATION：架構、等級、修訂、最大處理器數、功能位元。
-        put(0,2,9);put(2,2,6);put(4,2,0);put(6,2,processors);
-        std::uint32_t features=0;for(unsigned index=0;index<32;++index)if(windows_processor_feature(index,narrow))features|=1U<<index;
-        put(8,4,features);return finish();
+    case 1:case 63:{ // 模擬處理器為 Intel x86，原生處理器為虛擬 AMD64。
+        const bool emulated=information_class==63 || (narrow && !wow64_native);
+        put(0,2,emulated?0:9);put(2,2,6);put(4,2,0);put(6,2,processors);
+        put(8,4,processor_feature_bits(processors));return finish();
     }
     case 3:{ // SYSTEM_TIMEOFDAY_INFORMATION：開機時刻＝目前時刻－中斷時間；客體時區為 UTC。
         const auto time=runtime_.host_clock?runtime_.system_time_state_fresh():runtime_.system_time_state();
@@ -126,11 +161,13 @@ std::uint32_t WindowsServices::query_system_information(GuestMemory& memory,std:
                 put(offset+0x18,8,accounting[4]);put(offset+0x20,8,accounting[0]);put(offset+0x28,8,accounting[3]);put(offset+0x30,8,accounting[2]);
                 put(offset+(narrow?0x4c:0x60),4,handle_count);
                 if(local){
-                    // VM 計數與 GetProcessMemoryInfo 相同的 backing 記帳（客體沒有 kernel pool 與分頁檔 fault）。
+                    // VM 與核心池配額沿用 GetProcessMemoryInfo 的客體記帳。
                     const auto usage=memory.usage();const std::size_t vm=narrow?0x58:0x70;const unsigned step=unit;
                     put(offset+vm,unit,usage.peak_virtual_size);put(offset+vm+step,unit,usage.virtual_size);
                     const std::size_t sizes=vm+(narrow?0x0c:0x18);
                     put(offset+sizes,unit,usage.peak_committed);put(offset+sizes+step,unit,usage.committed);
+                    const auto quota=kernel_pool_quota();
+                    for(unsigned i=0;i<quota.size();++i)put(offset+sizes+(2+i)*step,unit,quota[i]);
                     const std::size_t pagefile=sizes+6*step;
                     put(offset+pagefile,unit,usage.private_commit);put(offset+pagefile+step,unit,usage.peak_private_commit);put(offset+pagefile+2*step,unit,usage.private_commit);
                 }

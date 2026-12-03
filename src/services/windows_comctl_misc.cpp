@@ -16,6 +16,7 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_icon.hpp"
 #include "x64arm/windows_gui_abi.hpp"
+#include "x64arm/windows_geometry.hpp"
 #include "x64arm/windows_userdraw.hpp"
 #include "x64arm/unicode.hpp"
 #include "service_callback_task.hpp"
@@ -89,6 +90,9 @@ std::span<const WindowsServiceDescriptor> comctl_misc_service_descriptors(){
         {"internal-comctl-mru","AddMRUStringA",2},{"internal-comctl-mru","FindMRUStringA",3},{"internal-comctl-mru","FindMRUStringW",3},
         {"internal-comctl-mru","AddMRUData",3,0,0,4},{"internal-comctl-mru","FindMRUData",4,0,0,4},
         {"internal-comctl-mru","DelMRUString",2,0,0,2},{"internal-comctl-mru","EnumMRUListA",4,0,0,0xa},
+        {"shell32.dll","DAD_AutoScroll",3},{"shell32.dll","DAD_SetDragImage",2},{"shell32.dll","#130",1},
+        {"shell32.dll","DAD_DragEnterEx",2,2},{"shell32.dll","DAD_DragMove",1,1},
+        {"shell32.dll","DAD_ShowDragImage",1},{"shell32.dll","DAD_DragLeave",0},
         {"comctl32.dll","ImageList_BeginDrag",4,0,0,0xe},{"comctl32.dll","ImageList_DragEnter",3,0,0,0x6},{"comctl32.dll","ImageList_DragMove",2,0,0,0x3},
         {"comctl32.dll","ImageList_DragShowNolock",1,0,0,0x1},{"comctl32.dll","ImageList_DragLeave",1},{"comctl32.dll","ImageList_EndDrag",0},
         {"comctl32.dll","ImageList_GetDragImage",2},{"comctl32.dll","ImageList_SetDragCursorImage",4,0,0,0xe},
@@ -162,9 +166,66 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
             co_return finish(1);
         }
 #include "comctl_mru_handlers.inc"
-        if(name.starts_with("ImageList_Drag") || name=="ImageList_BeginDrag" || name=="ImageList_EndDrag" || name=="ImageList_GetDragImage" || name=="ImageList_SetDragCursorImage"){
+        if(name=="DAD_AutoScroll"){
+            const auto hwnd=call(0),samples=call(1),point=call(2);
+            const auto window=gui_.windows.find(hwnd);
+            if(window==gui_.windows.end() || !samples || !point)co_return finish(0);
+
+            // AUTO_SCROLL_DATA 的 POINT 與時間各有三格，兩種客體 ABI 的結構均為 48 bytes。
+            const auto sample=m.load(GuestAddress{samples},32);
+            if(sample>=3)co_return finish(0);
+            const auto position=m.load(GuestAddress{point},64);
+            m.check(GuestAddress{samples},48,Access::Write);
+            const auto now=static_cast<std::uint32_t>(api("kernel32.dll","GetTickCount",{}));
+            const auto last=static_cast<std::uint32_t>(m.load(GuestAddress{samples+4},32));
+            const auto next=(sample+1)%3;
+            m.store(GuestAddress{samples+12+8*sample},64,position);
+            m.store(GuestAddress{samples+36+4*sample},32,now);
+            m.store(GuestAddress{samples},32,next);
+            if(!next)m.store(GuestAddress{samples+8},32,1);
+            // OLE 預設自動捲動間隔 DD_DEFSCROLLINTERVAL，以 DWORD 減法涵蓋時鐘回繞。
+            if(!m.load(GuestAddress{samples+8},32) || (last && now-last<50))co_return finish(0);
+
+            const auto origin=gui_client_origin(gui_,hwnd);
+            const std::array<std::int64_t,2> extent{window->second.width,window->second.height};
+            const std::array<std::int64_t,2> cursor{as_int(position)-origin[0],as_int(position>>32)-origin[1]};
+            if(cursor[0]<0 || cursor[0]>=extent[0] || cursor[1]<0 || cursor[1]>=extent[1])co_return finish(0);
+            constexpr std::int64_t scroll_inset=11; // DD_DEFSCROLLINSET
+            std::array<int,2> direction{-1,-1};
+            const auto info=scratch(60); // SCROLLBARINFO 的整體狀態與首尾箭頭已反映範圍、頁長與停用狀態。
+            for(unsigned axis=0;axis<2;++axis){
+                const auto inset=std::min(scroll_inset,(extent[axis]+1)/2);
+                if(cursor[axis]>=inset && cursor[axis]<extent[axis]-inset)continue;
+                const bool forward=cursor[axis]>=inset;
+                m.store(GuestAddress{info},32,60);
+                const auto object=axis?0xfffffffbU:0xfffffffaU;
+                if(!api("user32.dll","GetScrollBarInfo",{hwnd,object,info}))continue;
+                if(m.load(GuestAddress{info+36},32)&0x18001U)continue;
+                if(!(m.load(GuestAddress{info+(forward?56U:40U)},32)&1U))direction[axis]=forward?1:0;
+            }
+            if(direction[0]<0 && direction[1]<0)co_return finish(0);
+            m.store(GuestAddress{samples+4},32,now);
+            const auto send=entry("user32.dll","SendMessageW");
+            const auto& drag=gui_.image_drag;
+            const auto image=drag.lock==hwnd && drag.saved?drag.list:0;
+            const auto toggle=entry("comctl32.dll","ImageList_DragShowNolock");
+            if(image)(void)co_await service_callback::call(toggle,{0});
+            for(unsigned axis=0;axis<2;++axis){
+                if(direction[axis]>=0 && gui_.windows.contains(hwnd))
+                    (void)co_await service_callback::call(send,{hwnd,0x114U+axis,static_cast<unsigned>(direction[axis]),0});
+            }
+            if(image && drag.list==image && drag.entered && drag.lock==hwnd)
+                (void)co_await service_callback::call(toggle,{1});
+            co_return finish(1);
+        }
+        const bool shell_drag=service.family=="shell32.dll" && (name.starts_with("DAD_") || name=="#130");
+        if(shell_drag || name.starts_with("ImageList_Drag") || name=="ImageList_BeginDrag" || name=="ImageList_EndDrag" || name=="ImageList_GetDragImage" || name=="ImageList_SetDragCursorImage"){
             auto& drag=gui_.image_drag;
-            const auto window_dc=[&]{return api("user32.dll","GetDC",{drag.lock});};
+            const auto window_dc=[&]{
+                // Shell 在 LockWindowUpdate 期間仍須寫入拖曳影像的 GDI 畫布。
+                if(drag.shell_update_lock)return api("user32.dll","GetDCEx",{drag.lock,0,0x402U});
+                return api("user32.dll","GetDC",{drag.lock});
+            };
             const auto release_dc=[&](std::uint64_t dc){(void)api("user32.dll","ReleaseDC",{drag.lock,dc});};
             const auto hide=[&]{
                 if(!drag.saved)return;drag.saved=false;
@@ -181,33 +242,52 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
                     drag.saved_dc=api("gdi32.dll","CreateCompatibleDC",{dc});drag.saved_bitmap=api("gdi32.dll","CreateCompatibleBitmap",{dc,width,height});
                     drag.saved_previous=api("gdi32.dll","SelectObject",{drag.saved_dc,drag.saved_bitmap});drag.saved_width=width;drag.saved_height=height;
                 }
-                drag.saved_x=drag.x-drag.hotspot_x-drag.client_x;drag.saved_y=drag.y-drag.hotspot_y-drag.client_y;
+                const auto offset=[](std::int32_t pos,std::int32_t hotspot,std::int32_t client){
+                    return static_cast<std::int32_t>(std::clamp<std::int64_t>(std::int64_t{pos}-hotspot-client,INT32_MIN,INT32_MAX));
+                };
+                drag.saved_x=offset(drag.x,drag.hotspot_x,drag.client_x);
+                drag.saved_y=offset(drag.y,drag.hotspot_y,drag.client_y);
                 (void)api("gdi32.dll","BitBlt",{drag.saved_dc,0,0,width,height,dc,static_cast<std::uint32_t>(drag.saved_x),static_cast<std::uint32_t>(drag.saved_y),0xcc0020U});
                 (void)draw_image_list(m,list->second,0,dc,drag.saved_x,drag.saved_y,0,0,0,0,clr_none,clr_default,1U);
                 drag.saved=true;release_dc(dc);
             };
+            const auto unlock=[&]{
+                if(drag.shell_update_lock && gui_.update_lock==drag.lock)
+                    (void)api("user32.dll","LockWindowUpdate",{0});
+                drag.shell_update_lock=false;
+            };
             const auto end=[&]{
                 hide();
                 if(drag.saved_dc){(void)api("gdi32.dll","SelectObject",{drag.saved_dc,drag.saved_previous});(void)api("gdi32.dll","DeleteDC",{drag.saved_dc});(void)api("gdi32.dll","DeleteObject",{drag.saved_bitmap});}
+                unlock();
                 gui_.image_lists.erase(drag.list);drag=GuiImageDrag{};
             };
-            if(name=="ImageList_BeginDrag"){
+            const auto tid=static_cast<std::uint32_t>(threads_.current);
+            if(name=="DAD_SetDragImage" && call(0)==(x86_?UINT32_MAX:UINT64_MAX)){
+                if(call(1) || !drag.list || drag.shell_thread!=tid)co_return finish(0);
+                end();co_return finish(1);
+            }
+            if(name=="ImageList_BeginDrag" || name=="DAD_SetDragImage"){
                 // 拖曳影像清單只含被拖曳的那一張；先結束進行中的拖曳。
-                const auto source=gui_.image_lists.find(call(0));const auto index=static_cast<std::uint32_t>(call(1));
+                const auto source=gui_.image_lists.find(call(0));
+                const auto index=shell_drag?0U:static_cast<std::uint32_t>(call(1));
                 if(source==gui_.image_lists.end() || index>=source->second.images.size())co_return finish(0);
-                end();
+                if(shell_drag && drag.shell_thread && drag.shell_thread!=tid)co_return finish(0);
+                const auto x=shell_drag?(call(1)?as_int(m.load(GuestAddress{call(1)},32)):0):as_int(call(2));
+                const auto y=shell_drag?(call(1)?as_int(m.load(GuestAddress{call(1)+4},32)):0):as_int(call(3));
                 GuiImageList list;list.width=source->second.width;list.height=source->second.height;list.flags=source->second.flags;list.images.push_back(source->second.images[index]);
-                drag.list=gui_.next_object++;gui_.image_lists.emplace(drag.list,std::move(list));
-                drag.hotspot_x=as_int(call(2));drag.hotspot_y=as_int(call(3));co_return finish(1);
+                const auto handle=gui_.next_object++;gui_.image_lists.emplace(handle,std::move(list));
+                end();drag.list=handle;drag.shell_thread=shell_drag?tid:0;
+                drag.hotspot_x=x;drag.hotspot_y=y;co_return finish(1);
             }
             if(name=="ImageList_EndDrag"){end();co_return finish(0);}
             if(name=="ImageList_GetDragImage"){
-                if(!drag.list)co_return finish(0);
+                if(!drag.list || (drag.shell_thread && !drag.entered))co_return finish(0);
                 if(call(0)){m.store(GuestAddress{call(0)},32,static_cast<std::uint32_t>(drag.x));m.store(GuestAddress{call(0)+4},32,static_cast<std::uint32_t>(drag.y));}
                 if(call(1)){m.store(GuestAddress{call(1)},32,static_cast<std::uint32_t>(drag.hotspot_x));m.store(GuestAddress{call(1)+4},32,static_cast<std::uint32_t>(drag.hotspot_y));}
                 co_return finish(drag.list);
             }
-            if(!drag.list)co_return finish(0);
+            if(!drag.list || (shell_drag && !drag.shell_thread))co_return finish(0);
             if(name=="ImageList_SetDragCursorImage"){
                 // 新影像的熱點 (dx,dy) 對齊拖曳影像的熱點：以 ImageList_Merge 合成，熱點依合成後的原點平移。
                 const auto cursor=gui_.image_lists.find(call(0));const auto index=static_cast<std::uint32_t>(call(1));
@@ -220,8 +300,27 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
                 if(visible)show();
                 co_return finish(1);
             }
-            if(name=="ImageList_DragEnter"){
-                hide();drag.lock=call(0);drag.x=as_int(call(1));drag.y=as_int(call(2));drag.client_x=0;drag.client_y=0;
+            if(name=="ImageList_DragEnter" || name=="DAD_DragEnterEx" || name=="#130"){
+                const auto window=call(0);
+                std::uint32_t x{},y{};
+                if(shell_drag){
+                    if(drag.entered || (window && !gui_.windows.contains(window)))co_return finish(0);
+                    if(name=="#130"){
+                        const auto point=scratch(8),rect=scratch(16);
+                        if(!api("user32.dll","GetCursorPos",{point}) ||
+                           (window && !api("user32.dll","GetWindowRect",{window,rect})))co_return finish(0);
+                        x=static_cast<std::uint32_t>(m.load(GuestAddress{point},32)-m.load(GuestAddress{rect},32));
+                        y=static_cast<std::uint32_t>(m.load(GuestAddress{point+4},32)-m.load(GuestAddress{rect+4},32));
+                    }else{
+                        const auto point=call(1);x=static_cast<std::uint32_t>(point);y=static_cast<std::uint32_t>(point>>32);
+                    }
+                    if(window && (gui_.update_lock || !api("user32.dll","LockWindowUpdate",{window})))co_return finish(0);
+                }else{
+                    x=static_cast<std::uint32_t>(call(1));y=static_cast<std::uint32_t>(call(2));
+                }
+                hide();if(!shell_drag)unlock();
+                drag.lock=window;drag.shell_update_lock=shell_drag && window;
+                drag.x=as_int(x);drag.y=as_int(y);drag.client_x=0;drag.client_y=0;
                 if(drag.lock){
                     const auto rect=scratch(16),origin=scratch(8);
                     if(api("user32.dll","GetWindowRect",{drag.lock,rect}) && api("user32.dll","ClientToScreen",{drag.lock,origin})){
@@ -231,12 +330,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
                 }
                 drag.entered=true;drag.shown=true;show();co_return finish(1);
             }
-            if(name=="ImageList_DragLeave"){hide();drag.entered=false;co_return finish(1);}
-            if(name=="ImageList_DragMove"){
+            if(shell_drag && !drag.entered)co_return finish(0);
+            if(name=="ImageList_DragLeave" || name=="DAD_DragLeave"){
+                hide();unlock();drag.entered=false;co_return finish(1);
+            }
+            if(name=="ImageList_DragMove" || name=="DAD_DragMove"){
                 const bool visible=drag.saved;if(visible)hide();
-                drag.x=as_int(call(0));drag.y=as_int(call(1));
+                const auto point=call(0);
+                drag.x=as_int(point);drag.y=as_int(shell_drag?point>>32:call(1));
                 if(visible)show();
                 co_return finish(1);
+            }
+            if(shell_drag && drag.lock){
+                const auto window=gui_.windows.find(drag.lock);
+                if(window==gui_.windows.end() || (window->second.ex_style&0x80000U))co_return finish(0);
             }
             // ImageList_DragShowNolock：只切換顯示，不鎖定視窗更新。
             if(static_cast<std::uint32_t>(call(0))){drag.shown=true;if(drag.entered)show();}

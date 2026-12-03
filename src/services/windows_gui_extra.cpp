@@ -50,11 +50,11 @@ void WindowsServices::release_gui_clipboard(GuestState& state,GuestMemory& memor
     gui_.clipboard_stale=false;++gui_.clipboard_ole_generation;
 }
 
-std::uint32_t WindowsServices::gui_station_atom(std::u16string_view name,std::uint32_t id){
+std::uint32_t WindowsServices::gui_station_atom(std::u16string_view name,std::uint32_t id,bool create){
     initialize_user_objects();
     const auto station=gui_.user_handles.at(gui_.station_handle).object;
     return clipboard_format_id(gui_,processes_ && runtime_.network.external_io?mapping_session():std::string{},
-                               gui_.user_objects.at(station).name,name,id);
+                               gui_.user_objects.at(station).name,name,id,create);
 }
 
 std::uint32_t WindowsServices::gui_registered_message(std::u16string_view name){
@@ -727,7 +727,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_extra(
             if(x>=0 && x<window.width){
                 const auto top=listbox_top(native_gui_.get(),arg(0),window);
                 if(y>=0 && y<window.height){
-                    std::int64_t row=top+y/16;
+                    auto row=static_cast<std::int64_t>(listbox_row_at_y(window,top,static_cast<std::uint32_t>(y)));
                     if(native_gui_)if(const auto hit=native_gui_->list_hit_test(arg(0),static_cast<std::int32_t>(x),static_cast<std::int32_t>(y)))row=(*hit)[0];
                     if(row>=0 && static_cast<std::uint64_t>(row)<window.items.size())result=static_cast<std::uint64_t>(row);
                 }else if(arg(2) && !window.items.empty()){

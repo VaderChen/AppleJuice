@@ -395,6 +395,15 @@ inline std::FILE* metal_pass_trace() noexcept {
     static unsigned lines=0;
     return metal_pass_trace_armed() && metal_pass_trace_frames()>=from && ++lines<400000?file:nullptr;
 }
+// 每次呈現記一行 P 並推進幀號（交換鏈 graphics_present 與 D3D9／OpenGL 的 swap 共用；原本只有前者計數，D3D9 永遠不會開始記錄）。
+inline void metal_pass_trace_present() noexcept {
+    if(auto* trace=metal_pass_trace()){std::fprintf(trace,"P\n");std::fflush(trace);}
+    if(!metal_pass_trace_armed() && !(metal_pass_trace_frames()&63U)){
+        static const char* const trigger=std::getenv("X64ARM_METAL_PASS_TRACE_TRIGGER");
+        if(trigger && ::access(trigger,F_OK)==0)metal_pass_trace_armed()=true;
+    }
+    ++metal_pass_trace_frames();
+}
 inline const char* metal_gpu_profile_path() noexcept {static const char* path=std::getenv("X64ARM_METAL_GPU_PROFILE");return path;}
 inline bool metal_gpu_profile() noexcept {return metal_gpu_profile_path()!=nullptr && metal_labels();}
 // 非同步剖析（X64ARM_METAL_GPU_PROFILE_ASYNC=1，搭配 X64ARM_METAL_GPU_PROFILE）：不逐 encoder 提交與等待，命令緩衝內每個繪製／運算
@@ -765,8 +774,20 @@ float metal_float(std::span<const std::uint8_t> data,std::size_t offset){return 
 MetalResource& metal_resource(const std::shared_ptr<GraphicsResource>& r){auto* p=dynamic_cast<MetalResource*>(r.get());if(!p)throw std::invalid_argument("圖形資源不屬於 Metal 後端");return *p;}
 // graphics_read_completed 的直接讀取資格：Shared 儲存的緩衝。命令執行緒代理也用此判斷決定可否不排空佇列，
 // 只讀資源物件本身，不觸及 MetalGl 的批次狀態。
+// DISCARD 整份寫入緩衝：呼叫端（客體 worker）直接把資料寫進新的 Shared MTLBuffer，命令執行緒只把它換成資源的 backing。
+// 原本資料先複製到排入命令的 vector、命令執行緒再複製進新 backing，共兩次；Persona 5 Royal 遊戲內每幀約 128 次整份 DISCARD，
+// 命令執行緒 66% 時間都在第二次複製，渲染執行緒在後面等它。64 KiB 以下維持原路徑（常數緩衝的相同內容略過在那裡判斷）。
+// 不合資格回 nil。X64ARM_METAL_DISCARD_STAGE=0 關閉。
+id<MTLBuffer> metal_discard_stage(NativeOpenGlContext& context,const GraphicsView& view,std::span<const std::uint8_t> data);
+void metal_adopt_discard(NativeOpenGlContext& context,const GraphicsView& view,id<MTLBuffer> staged);
+bool metal_depth_format(MTLPixelFormat format);
 bool metal_completed_readable(const std::shared_ptr<GraphicsResource>& resource){
-    const auto* r=dynamic_cast<const MetalResource*>(resource.get());return r && r->buffer && r->buffer.storageMode==MTLStorageModeShared;
+    const auto* r=dynamic_cast<const MetalResource*>(resource.get());
+    if(!r)return false;
+    if(r->buffer)return r->buffer.storageMode==MTLStorageModeShared;
+    // CPU 可直接存取的單取樣彩色紋理（staging 讀回目標）：getBytes 不需要命令執行緒。X64ARM_METAL_COMPLETED_TEXTURE_READ=0 關閉。
+    static const bool textures=[] {const auto* value=std::getenv("X64ARM_METAL_COMPLETED_TEXTURE_READ");return !value || std::string_view(value)!="0";}();
+    return textures && r->texture && r->texture.storageMode!=MTLStorageModePrivate && r->desc.samples<=1 && !metal_depth_format(r->texture.pixelFormat);
 }
 id<MTLTexture> metal_texture(const GraphicsView& v){auto& r=metal_resource(v.resource);if(!r.texture)throw std::invalid_argument("此資源不是紋理");return r.texture;}
 MTLBlendFactor metal_d3d_blend(std::uint32_t f){switch(f){case 1:return MTLBlendFactorZero;case 2:return MTLBlendFactorOne;case 3:return MTLBlendFactorSourceColor;case 4:return MTLBlendFactorOneMinusSourceColor;case 5:return MTLBlendFactorSourceAlpha;case 6:return MTLBlendFactorOneMinusSourceAlpha;case 7:return MTLBlendFactorDestinationAlpha;case 8:return MTLBlendFactorOneMinusDestinationAlpha;case 9:return MTLBlendFactorDestinationColor;case 10:return MTLBlendFactorOneMinusDestinationColor;case 11:return MTLBlendFactorSourceAlphaSaturated;case 14:return MTLBlendFactorBlendColor;case 15:return MTLBlendFactorOneMinusBlendColor;case 16:return MTLBlendFactorSource1Color;case 17:return MTLBlendFactorOneMinusSource1Color;case 18:return MTLBlendFactorSource1Alpha;case 19:return MTLBlendFactorOneMinusSource1Alpha;default:throw std::invalid_argument("混色因子不合法");}}

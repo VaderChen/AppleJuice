@@ -6,6 +6,7 @@
 #include "x64arm/windows_security_attributes.hpp"
 #include "x64arm/registry_store.hpp"
 #include "x64arm/security_access.hpp"
+#include "security_access_mask.h"
 #include "x64arm/file_security.hpp"
 #include <algorithm>
 #include <array>
@@ -42,12 +43,13 @@ std::span<const WindowsServiceDescriptor> security_service_descriptors() {
         {"advapi32.dll","AddAccessAllowedObjectAce",7},{"advapi32.dll","AddAccessDeniedObjectAce",7},{"advapi32.dll","AddAuditAccessObjectAce",9},
         {"advapi32.dll","IsValidSecurityDescriptor",1},{"advapi32.dll","GetSecurityDescriptorLength",1},{"advapi32.dll","GetSecurityDescriptorControl",3},
         {"advapi32.dll","GetSecurityDescriptorRMControl",2},{"advapi32.dll","SetSecurityDescriptorRMControl",2},
+        {"advapi32.dll","QuerySecurityAccessMask",2},{"advapi32.dll","SetSecurityAccessMask",2},
         {"ntdll.dll","RtlGetSecurityDescriptorRMControl",2},{"ntdll.dll","RtlSetSecurityDescriptorRMControl",2},
         {"advapi32.dll","GetSecurityDescriptorOwner",3},{"advapi32.dll","GetSecurityDescriptorGroup",3},
         {"advapi32.dll","GetSecurityDescriptorDacl",4},{"advapi32.dll","GetSecurityDescriptorSacl",4},
         {"advapi32.dll","SetSecurityDescriptorOwner",3},{"advapi32.dll","SetSecurityDescriptorGroup",3},
         {"advapi32.dll","SetSecurityDescriptorSacl",4},{"advapi32.dll","SetSecurityDescriptorControl",3},
-        {"advapi32.dll","MakeSelfRelativeSD",3},{"advapi32.dll","MakeAbsoluteSD",11},
+        {"advapi32.dll","MakeSelfRelativeSD",3},{"advapi32.dll","MakeAbsoluteSD",11},{"advapi32.dll","MakeAbsoluteSD2",2},
         {"advapi32.dll","IsValidSid",1},
         {"advapi32.dll","GetSidLengthRequired",1},
         {"advapi32.dll","GetLengthSid",1},
@@ -130,12 +132,19 @@ std::span<const WindowsServiceDescriptor> security_service_descriptors() {
         {"advapi32.dll", "LookupAccountSidA", 7}, {"advapi32.dll", "LookupAccountSidW", 7},
         {"advapi32.dll", "LookupAccountSidLocalA", 6}, {"advapi32.dll", "LookupAccountSidLocalW", 6},
         {"advapi32.dll", "GetFileSecurityA", 5}, {"advapi32.dll", "GetFileSecurityW", 5},
-        {"advapi32.dll", "SetFileSecurityA", 3}, {"advapi32.dll", "SetFileSecurityW", 3}
+        {"advapi32.dll", "SetFileSecurityA", 3}, {"advapi32.dll", "SetFileSecurityW", 3},
+        {"ntdll.dll","RtlSetInformationAcl",4,0,0,0xc}
     };
     return table;
 }
 namespace {
 using namespace security;
+// 呼叫端先依公開介面核對資訊類別與長度。比較使用完整 DWORD，ACL 欄位只占一個位元組。
+std::uint32_t update_acl_revision(GuestMemory& memory,std::uint64_t acl,std::uint32_t current,std::uint32_t requested){
+    if(requested<current)return 0xc000000dU;
+    memory.store(GuestAddress{acl},8,requested);
+    return 0;
+}
 std::uint32_t sid_rid(const std::vector<std::uint8_t>& sid,std::size_t index){std::uint32_t value=0;for(unsigned i=0;i<4;++i)value|=static_cast<std::uint32_t>(sid.at(8+index*4+i))<<(i*8);return value;}
 bool account_domain(const std::vector<std::uint8_t>& sid){return sid.size()>=24 && std::equal(sid.begin()+2,sid.begin()+8,std::array<std::uint8_t,6>{0,0,0,0,0,5}.begin()) && sid_rid(sid,0)==21;}
 bool builtin_domain(const std::vector<std::uint8_t>& sid){return sid.size()>=12 && std::equal(sid.begin()+2,sid.begin()+8,std::array<std::uint8_t,6>{0,0,0,0,0,5}.begin()) && sid_rid(sid,0)==32;}
@@ -395,7 +404,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_security(GuestState& state,
     const auto symbol = service.symbol;
     std::uint64_t result = 0;
     const auto fail = [&](std::uint32_t error) { last_error_ = error; result = 0; };
-    if(symbol=="AllocateLocallyUniqueId"){
+    if(symbol=="RtlSetInformationAcl"){
+        // NT 版本操作修訂欄位即可，先核對類別與長度，再取資訊緩衝區。
+        const auto current=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(0)},8));
+        if(current<2 || current>4)result=0xc000000dU;
+        else if(u32(3)!=1)result=0xc0000003U;
+        else if(u32(2)<4)result=0xc0000023U;
+        else result=update_acl_revision(memory,arg(0),current,static_cast<std::uint32_t>(memory.load(GuestAddress{arg(1)},32)));
+    }else if(symbol=="MakeAbsoluteSD2"){
+        const auto status=security::absolute_descriptor_in_place(memory,arg(0),arg(1),x86_);
+        if(status)fail(static_cast<std::uint32_t>(nested_service(state,memory,"ntdll.dll","RtlNtStatusToDosError",{status})));
+        else result=1;
+    }else if(symbol=="AllocateLocallyUniqueId"){
         if(!arg(0))fail(87);
         else{
             try{memory.check(GuestAddress{arg(0)},8,Access::Write);
@@ -551,7 +571,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_security(GuestState& state,
                 if(u32(3)!=1 && u32(3)!=2)throw SddlError{87};const unsigned size=u32(3)==1?4U:12U;if(!arg(1))throw SddlError{87};if(u32(2)<size)throw SddlError{122};
                 std::vector<std::uint8_t> bytes(size);if(u32(3)==1)sddl_put(bytes,0,acl.bytes[0]);else{sddl_put(bytes,0,static_cast<std::uint32_t>(acl.offsets.size()));sddl_put(bytes,4,static_cast<std::uint32_t>(acl.used));sddl_put(bytes,8,static_cast<std::uint32_t>(acl.bytes.size()-acl.used));}memory.write(GuestAddress{arg(1)},bytes);result=1;
             }else if(symbol=="SetAclInformation"){
-                if(u32(3)!=1 || !arg(1))throw SddlError{87};if(u32(2)<4)throw SddlError{122};const auto revision=memory.load(GuestAddress{arg(1)},32);if((revision!=2 && revision!=4) || revision<acl.bytes[0])throw SddlError{87};memory.store(GuestAddress{arg(0)},8,revision);result=1;
+                if(u32(3)!=1 || !arg(1))throw SddlError{87};
+                if(u32(2)<4)throw SddlError{122};
+                const auto revision=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(1)},32));
+                if(revision>4 || update_acl_revision(memory,arg(0),acl.bytes[0],revision))throw SddlError{87};
+                result=1;
             }else if(symbol=="DeleteAce"){
                 const auto index=u32(1);if(index>=acl.offsets.size())throw SddlError{87};const auto start=acl.offsets[index],end=index+1<acl.offsets.size()?acl.offsets[index+1]:acl.used;
                 std::move(acl.bytes.begin()+static_cast<std::ptrdiff_t>(end),acl.bytes.begin()+static_cast<std::ptrdiff_t>(acl.used),acl.bytes.begin()+static_cast<std::ptrdiff_t>(start));
@@ -581,6 +605,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_security(GuestState& state,
                 acl.bytes[0]=static_cast<std::uint8_t>(std::max<unsigned>(acl.bytes[0],revision));sddl_put(acl.bytes,4,static_cast<std::uint32_t>(acl.offsets.size()+count),2);memory.write(GuestAddress{arg(0)},acl.bytes);result=1;
             }
         }catch(const SddlError& error){fail(error.code);}catch(const MemoryFault&){fail(1336);}
+    }else if(symbol=="QuerySecurityAccessMask" || symbol=="SetSecurityAccessMask"){
+        if(const GuestAddress output{arg(1)}; output.value)
+            memory.store(output,32,security::information_access_mask(u32(0),symbol=="SetSecurityAccessMask"));
     }else if(symbol.ends_with("SecurityDescriptorRMControl")){
         // 絕對與自我相對格式共用四個表頭位元組，這裡不讀取 SID 與 ACL。
         constexpr std::uint64_t valid=0x4000;

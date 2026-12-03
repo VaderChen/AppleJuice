@@ -17,7 +17,7 @@ bool WindowsServices::draw_gui_icon(GuestMemory& memory,std::uint64_t hdc,std::u
     if(!width || !height || width>4096 || height>4096 || std::int64_t{x}+width>INT32_MAX || std::int64_t{y}+height>INT32_MAX)return fail(87);
     const auto count=static_cast<std::size_t>(icon.width)*icon.height;
     if(icon.mask_pixels.size()!=count*(icon.monochrome?2U:1U) || (!icon.monochrome && icon.color_pixels.size()!=count))return fail(50);
-    if(brush && !gui_.brushes.contains(brush) && !gui_.brush_patterns.contains(brush) && (brush<0xb000 || brush>0xb005) && brush!=0xb012)brush=0;
+    if(brush && !gui_.brushes.contains(brush) && !gui_.brush_pattern(brush) && (brush<0xb000 || brush>0xb005) && brush!=0xb012)brush=0;
     const std::array<std::int32_t,4> destination{x,y,x+static_cast<std::int32_t>(width),y+static_cast<std::int32_t>(height)},source{0,0,static_cast<std::int32_t>(icon.width),static_cast<std::int32_t>(icon.height)};
     if(!(flags&3) && !brush)return true;
     auto target=raster_surface(memory,hdc);auto dc=context->second;
@@ -36,7 +36,7 @@ bool WindowsServices::draw_gui_icon(GuestMemory& memory,std::uint64_t hdc,std::u
             if(brush!=0xb005){GuiDraw fill;fill.kind=GuiDraw::Kind::Fill;fill.right=rectangle[2];fill.bottom=rectangle[3];
                 fill.color=brush==0xb012?dc.dc_brush_color:gui_.brushes.contains(brush)?gui_.brushes.at(brush):brush==0xb000?0xffffffU:brush==0xb001?0xc0c0c0U:brush==0xb002?0x808080U:brush==0xb003?0x404040U:0U;
                 fill.hatch=gui_.brush_hatches.contains(brush)?gui_.brush_hatches.at(brush):-1;fill.pattern_opaque=dc.mode==2;fill.pattern_background=dc.background;fill.pattern_color=dc.color;fill.brush_origin={dc.brush_origin[0]-x,dc.brush_origin[1]-y};
-                auto pattern=gdi_brush_raster(brush,hdc,fill);
+                auto pattern=gdi_brush_raster(memory,brush,hdc,fill);
                 output->draw(fill,pattern.get());
             }
         }

@@ -22,13 +22,14 @@ const auto external_stream_metadata=[&](std::uint64_t pointer){
                 for(std::size_t at=0;at<bytes.size();at+=32768)co_await access.read(base+at,std::span<std::uint8_t>(bytes).subspan(at,std::min<std::size_t>(32768,bytes.size()-at)));
                 if(auto* file=std::fopen(dump,"wb")){std::fwrite(bytes.data(),1,bytes.size(),file);std::fclose(file);}
             }
-            if(mf::asf_signature(head)){
+            const auto container = mf::source_container(head);
+            if(container == mf::SourceContainer::Asf){
                 auto movie=std::make_shared<FileSourceState>();movie->base=base;movie->external_stream=pointer;
                 try{movie->asf=co_await mf::read_asf_movie_async(size-base,[&](std::uint64_t at,std::span<std::uint8_t> bytes){return access.read(base+at,bytes);});}
                 catch(const std::invalid_argument&){throw Failure{mf::asf_invalid_data};}
                 co_return movie;
             }
-            if(mf::mp4_signature(std::span<const std::uint8_t,16>(head).first<8>())){
+            if(container == mf::SourceContainer::Mp4){
                 auto movie=std::make_shared<FileSourceState>();movie->base=base;movie->external_stream=pointer;
                 try{movie->movie=co_await mf::read_mp4_movie_async(size-base,[&](std::uint64_t at,std::span<std::uint8_t> bytes){return access.read(base+at,bytes);});}
                 catch(const std::invalid_argument&){throw Failure{0xc00d36c4U};}

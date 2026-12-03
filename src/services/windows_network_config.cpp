@@ -441,7 +441,7 @@ void WindowsServices::poll_address_notifications(GuestMemory& memory){
 // invoke_network_config 的描述項：登錄與處理函式放在同一個檔案（群組＝路由單位）。
 std::span<const WindowsServiceDescriptor> network_config_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
-        {"iphlpapi.dll","GetAdaptersAddresses",5},{"iphlpapi.dll","GetExtendedTcpTable",6,0,0,60},{"iphlpapi.dll","GetTcpTable",3,0,0,4},{"iphlpapi.dll","GetExtendedUdpTable",6,0,0,60},{"iphlpapi.dll","GetUdpTable",3,0,0,4},{"iphlpapi.dll","GetUdp6Table",3,0,0,4},{"iphlpapi.dll","GetAdaptersInfo",2},
+        {"iphlpapi.dll","GetAdaptersAddresses",5},{"iphlpapi.dll","GetExtendedTcpTable",6,0,0,60},{"iphlpapi.dll","GetTcpTable",3,0,0,4},{"iphlpapi.dll","GetExtendedUdpTable",6,0,0,60},{"iphlpapi.dll","GetUdpTable",3,0,0,4},{"iphlpapi.dll","GetUdp6Table",3,0,0,4},{"iphlpapi.dll","GetAdaptersInfo",2},{"iphlpapi.dll","GetAdapterOrderMap",0},
         {"iphlpapi.dll","GetNetworkParams",2},{"iphlpapi.dll","GetIpAddrTable",3},{"iphlpapi.dll","GetIpForwardTable",3},{"iphlpapi.dll","IpReleaseAddress",1},
         {"iphlpapi.dll","IpRenewAddress",1},{"iphlpapi.dll","GetIfEntry",1},{"iphlpapi.dll","GetIfTable",3},
         {"iphlpapi.dll","GetInterfaceInfo",2},
@@ -791,6 +791,22 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
                 else {memory.check(GuestAddress{arg(0)},size,Access::Write);memory.store(GuestAddress{arg(0)},32,rows.size());for(std::size_t i=0;i<rows.size();++i)memory.write(GuestAddress{arg(0)+4+i*24},rows[i]);}
             }
         }catch(const MemoryFault&){result=87;}catch(const std::bad_alloc&){result=8;}
+        arg.return_to(state,result);return {};
+    }
+    if(symbol=="GetAdapterOrderMap"){
+        try{
+            auto& config=*runtime_.network.configuration;
+            if(refresh_configuration(config,runtime_.network.external_io,false)){
+                // IP_ADAPTER_ORDER_MAP 在空清單時仍保留一個 ULONG 欄位。與 GetAdaptersInfo 共用介面順序。
+                std::vector<std::uint32_t> words(1);
+                for(const auto& item:config.interfaces)if(item.type!=24)words.push_back(item.index);
+                words[0]=static_cast<std::uint32_t>(words.size()-1);
+                if(!words[0])words.push_back(0);
+                const auto bytes=std::as_bytes(std::span{words});
+                result=nested_service(state,memory,"kernel32.dll","LocalAlloc",{0,bytes.size()});
+                if(result)memory.write(GuestAddress{result},{reinterpret_cast<const std::uint8_t*>(bytes.data()),bytes.size()});
+            }
+        }catch(const std::bad_alloc&){last_error_=8;}
         arg.return_to(state,result);return {};
     }
     if(symbol=="GetAdaptersInfo" || symbol=="GetNetworkParams" || symbol=="GetIfEntry" || symbol=="GetIfTable"){

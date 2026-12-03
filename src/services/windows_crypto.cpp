@@ -1,4 +1,5 @@
 #include "x64arm/windows_services.hpp"
+#include "ansi_codepage.hpp"
 #include "cng_algorithms.hpp"
 #include "cng_asymmetric.hpp"
 #include "x64arm/unicode.hpp"
@@ -33,6 +34,9 @@ constexpr unsigned object_length=256;
 #include "windows_clr_hash.inc"
 std::span<const WindowsServiceDescriptor> crypto_service_descriptors() {
     static constexpr WindowsServiceDescriptor table[]{
+#define RSA_CSP(name,count,target,context,key,other_key,hash) {"rsaenh.dll",#name,count},{"rsabase.dll",#name,count},
+#include "rsa_csp_exports.inc"
+#undef RSA_CSP
         {"crypt32.dll","CryptHashCertificate",7},{"crypt32.dll","CryptHashCertificate2",7},
         {"crypt32.dll","CryptBinaryToStringA",5},{"crypt32.dll","CryptBinaryToStringW",5},
         {"crypt32.dll","CryptStringToBinaryA",7},{"crypt32.dll","CryptStringToBinaryW",7},
@@ -151,6 +155,53 @@ bool WindowsServices::random_bytes(std::span<std::uint8_t> bytes) {
 }
 std::optional<std::uint32_t> WindowsServices::invoke_crypto(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) {
     const WindowsCall arg(state,memory,service);const auto symbol=service.symbol;
+    if(service.family=="rsaenh.dll" || service.family=="rsabase.dll"){
+        const auto finish=[&](std::uint64_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
+        const auto fail=[&](std::uint32_t error){last_error_=error;return finish(0);};
+        if(symbol=="CPAcquireContext"){
+            const unsigned unit=x86_?4U:8U;
+            const std::uint8_t bits=x86_?32:64;
+            const auto table=arg(3);
+            if(!arg(0) || !table)return fail(87);
+            memory.check(GuestAddress{arg(0)},unit,Access::Write);
+            const auto version=memory.load(GuestAddress{table},32);
+            if(version<1 || version>3)return fail(0x80090007U);
+            const auto type=version>=2?static_cast<std::uint32_t>(memory.load(GuestAddress{table+3*unit},32)):1U;
+            const auto* provider=legacy_crypto::provider(type);
+            if(!provider)return fail(0x80090014U);
+            const auto name=version>=3?memory.load(GuestAddress{table+6*unit},bits):0;
+            std::string provider_name=type==1 && service.family=="rsabase.dll"?
+                "Microsoft Base Cryptographic Provider v1.0":provider->name;
+            if(name)provider_name=ansi_to_utf8(read_ansi(memory,name,4096));
+            const auto container=arg(1)?ansi_to_utf8(read_ansi(memory,arg(1),4096)):std::string{};
+            const auto handle=acquire_crypto_provider(container,std::move(provider_name),type,static_cast<std::uint32_t>(arg(2)));
+            if(!handle)return finish(0);
+            memory.store(GuestAddress{arg(0)},bits,handle==UINT64_MAX?0:handle);
+            return finish(1);
+        }
+        struct Operation {std::string_view name,target;bool context;unsigned key,other_key,hash;};
+        static constexpr Operation operations[]{
+#define RSA_CSP(name,count,target,context,key,other_key,hash) {#name,#target,context,key,other_key,hash},
+#include "rsa_csp_exports.inc"
+#undef RSA_CSP
+        };
+        const auto op=std::ranges::find(operations,symbol,&Operation::name);
+        if(op==std::end(operations))throw HostCallFault("未知的 RSA CSP 呼叫");
+        const auto provider=arg(0);
+        if(!runtime_.crypt_providers.contains(provider))return fail(0x80090001U);
+        const auto owned=[&](const auto& objects,unsigned index){
+            if(!index || !arg(index))return true;
+            const auto it=objects.find(arg(index));
+            return it!=objects.end() && it->second.provider==provider;
+        };
+        if(!owned(runtime_.legacy_crypto_keys,op->key) || !owned(runtime_.legacy_crypto_keys,op->other_key))
+            return fail(0x80090003U);
+        if(!owned(runtime_.legacy_crypto_hashes,op->hash))return fail(0x80090002U);
+        std::array<std::uint64_t,8> args{};
+        for(unsigned i=0;i<service.arguments;++i)args[i]=arg(i);
+        return finish(nested_service(state,memory,"advapi32.dll",op->target,
+            std::span(args).first(service.arguments).subspan(op->context?0:1)));
+    }
     const auto u32=[&](unsigned i){return static_cast<std::uint32_t>(arg(i));};
     const auto wide=[&](unsigned i){return utf16_to_utf8(read_utf16(memory,GuestAddress{arg(i)},1024));};
     std::uint32_t status=0;

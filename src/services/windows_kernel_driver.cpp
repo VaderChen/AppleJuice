@@ -3,6 +3,9 @@
 #include "fsrtl_mcb_guest.hpp"
 #include "ndis_buffers_guest.hpp"
 #include "kernel_mdl_pages.hpp"
+#include "kernel_pool.hpp"
+#include "kernel_identity.hpp"
+#include "ansi_codepage.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include "guest_service_store.hpp"
@@ -47,6 +50,12 @@ struct WindowsServices::KernelDriverState {
     std::map<std::uint64_t,ReservedMapping> reserved_mappings;
     KernelPhysicalPages physical_pages;
     KernelMdlPages mdl_pages;
+    KernelPool pool;
+    std::uint64_t process_object{};
+    std::u16string process_native_name;
+    struct ThreadObject {std::uint64_t address{}; unsigned irps{}; bool exited{};};
+    std::map<std::uint64_t,ThreadObject> thread_objects;
+    std::map<std::uint64_t,std::uint64_t> irp_threads;
     std::map<std::uint64_t,Request> requests;std::uint64_t next_request{1};
     std::uint32_t pci_address{}; // 0xCF8 CONFIG_ADDRESS 鎖存值。
     std::uint32_t read_port(std::uint16_t port,unsigned width) const;
@@ -55,6 +64,14 @@ struct WindowsServices::KernelDriverState {
 };
 std::span<const WindowsServiceDescriptor> kernel_driver_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
+        {"ntoskrnl.exe","KeGetCurrentThread",0},{"ntoskrnl.exe","IoGetCurrentProcess",0},
+        {"ntoskrnl.exe","PsGetCurrentProcessId",0},{"ntoskrnl.exe","PsGetCurrentThreadId",0},
+        {"ntoskrnl.exe","PsGetCurrentProcessSessionId",0},
+        {"ntoskrnl.exe","IoGetRequestorProcess",1},{"ntoskrnl.exe","IoGetRequestorProcessId",1},
+        {"ntoskrnl.exe","IoGetRequestorSessionId",2},{"ntoskrnl.exe","SeLocateProcessImageName",2},
+#define KI_FIELD(name, kind, offset) {"ntoskrnl.exe",#name,1},
+#include "kernel_identity_fields.inc"
+#undef KI_FIELD
         {"ndis.sys","NdisAllocateBuffer",5,0,0,0x10},
         {"ndis.sys","NdisAllocateMdl",3,0,0,4},{"ndis.sys","NdisFreeMdl",1},
         {"ntoskrnl.exe","MmProbeAndLockPages",3,0,0,6},
@@ -151,7 +168,12 @@ std::span<const WindowsServiceDescriptor> kernel_driver_service_descriptors(){
         {"ntoskrnl.exe","IoIsWdmVersionAvailable",2,0,0,3},{"ntoskrnl.exe","RtlIsNtDdiVersionAvailable",1,0,0,1},
         {"ntoskrnl.exe","RtlIsServicePackVersionInstalled",1,0,0,1},
         {"ntoskrnl.exe","SeSinglePrivilegeCheck",2},{"ntoskrnl.exe","KeBugCheckEx",5},{"ntoskrnl.exe","MmMapIoSpace",3,1,0,4},{"ntoskrnl.exe","MmUnmapIoSpace",2},
-        {"ntoskrnl.exe","ExAllocatePool",2},{"ntoskrnl.exe","ExAllocatePoolWithTag",3},{"ndis.sys","NdisFreeMemory",3},{"ntoskrnl.exe","ExFreePool",1},{"ntoskrnl.exe","ExFreePoolWithTag",2},
+        {"ntoskrnl.exe","ExAllocatePool",2,0,0,1},{"ntoskrnl.exe","ExAllocatePoolWithTag",3,0,0,5},
+        {"ntoskrnl.exe","ExAllocatePool2",3,1,0,4},{"ntoskrnl.exe","ExAllocatePoolWithTagPriority",4,0,0,0xd},
+        {"ntoskrnl.exe","ExAllocatePoolWithQuota",2,0,0,1},{"ntoskrnl.exe","ExAllocatePoolWithQuotaTag",3,0,0,5},
+        {"ntoskrnl.exe","FsRtlAllocatePool",2,0,0,1},{"ntoskrnl.exe","FsRtlAllocatePoolWithTag",3,0,0,5},
+        {"ntoskrnl.exe","FsRtlAllocatePoolWithQuota",2,0,0,1},{"ntoskrnl.exe","FsRtlAllocatePoolWithQuotaTag",3,0,0,5},
+        {"ntoskrnl.exe","ExQueryPoolBlockSize",2},{"ndis.sys","NdisFreeMemory",3},{"ntoskrnl.exe","ExFreePool",1},{"ntoskrnl.exe","ExFreePoolWithTag",2},
         {"ntoskrnl.exe","KeGetCurrentIrql",0},{"ntoskrnl.exe","MmMapLockedPagesSpecifyCache",6,0,0,0x36},{"ntoskrnl.exe","DbgPrint",1,0,0,0,true},
         {"ntoskrnl.exe","READ_REGISTER_UCHAR",1,0,0,0},
         {"ntoskrnl.exe","READ_REGISTER_BUFFER_UCHAR",3,0,0,4},
@@ -233,12 +255,113 @@ WindowsServices::KernelDriverState& WindowsServices::kernel_state(){
     if(!kernel_)kernel_=std::make_shared<KernelDriverState>();else if(kernel_.use_count()>1)kernel_=std::make_shared<KernelDriverState>(*kernel_);
     return *kernel_;
 }
+static constexpr std::uint32_t kernel_identity_tag=0x6469744b;
+std::uint64_t WindowsServices::allocate_kernel_pool(GuestMemory& memory,const KernelPoolRequest& request,
+                                                   std::uint64_t bytes,std::uint32_t tag) {
+    const auto find_range=[&](std::uint64_t span) {
+        return find_free_virtual_range(memory,span,4096,65536,user_address_limit(),runtime_.next_virtual);
+    };
+    return kernel_state().pool.allocate(memory,request,bytes,tag,x86_,find_range,runtime_.next_virtual);
+}
+std::uint64_t WindowsServices::current_kernel_thread(GuestMemory& memory) {
+    auto& k=kernel_state();
+    const auto id=threads_.current;
+    if(const auto it=k.thread_objects.find(id);it!=k.thread_objects.end())return it->second.address;
+    const auto width=static_cast<std::uint8_t>(x86_?32:64);
+    const auto teb=threads_.items.at(id).teb;
+    const auto slot=teb+(x86_?KI_TEB32_THREAD:KI_TEB64_THREAD);
+    memory.check(GuestAddress{slot},width/8,Access::Write);
+    // 核心程序與執行緒都是可等待的 dispatcher 物件。私有資料以客體指標寬度發布。
+    const auto allocate=[&](unsigned size,unsigned type) {
+        const auto request=KernelPoolRequest::decode("ExAllocatePool2",64,kernel_identity_tag,16,x86_);
+        const auto object=allocate_kernel_pool(memory,request,size,kernel_identity_tag);
+        if(!object)throw std::bad_alloc();
+        try {
+            memory.store(GuestAddress{object},8,type);
+            memory.store(GuestAddress{object+2},8,size/4);
+            memory.store(GuestAddress{object+8},width,object+8);
+            memory.store(GuestAddress{object+8+width/8},width,object+8);
+        } catch (...) {
+            k.pool.release(memory,object,kernel_identity_tag);
+            throw;
+        }
+        return object;
+    };
+    if(!k.process_object) {
+        const auto path=std::u16string_view(runtime_.image.path);
+        const auto basename=path.substr(path.find_last_of(u"\\/")+1);
+        // ANSI 短名最多 15 bytes，保留完整字元及末尾 NUL。
+        std::string short_name;
+        for(std::size_t i=0;i<basename.size() && short_name.size()<15;) {
+            const auto length=(basename[i]>=0xd800 && basename[i]<=0xdbff && i+1<basename.size()
+                               && basename[i+1]>=0xdc00 && basename[i+1]<=0xdfff)?2U:1U;
+            auto ch=utf16_to_ansi(basename.substr(i,length));
+            if(short_name.size()+ch.size()>15)break;
+            short_name+=ch;i+=length;
+        }
+        auto native_name=mapped_file_name(runtime_.image.base);
+        const auto obj=allocate(KI_PROCESS_BYTES,3);
+        try {
+            memory.store(GuestAddress{obj+KI_ID},32,process_id());
+            memory.store(GuestAddress{obj+KI_SESSION},32,KI_INTERACTIVE_SESSION);
+            memory.store(GuestAddress{obj+KI_PARENT},32,process_parent_id());
+            memory.store(GuestAddress{obj+KI_PEB},width,peb_base_.value);
+            memory.store(GuestAddress{obj+KI_IMAGE_BASE},width,runtime_.image.base);
+            memory.store(GuestAddress{obj+KI_CREATE_TIME},64,runtime_.process_creation_time);
+            memory.write(GuestAddress{obj+KI_IMAGE_NAME},{reinterpret_cast<const std::uint8_t*>(short_name.data()),short_name.size()});
+        } catch (...) {
+            k.pool.release(memory,obj,kernel_identity_tag);
+            throw;
+        }
+        k.process_native_name=std::move(native_name);
+        k.process_object=obj;
+    }
+    auto [it,inserted]=k.thread_objects.try_emplace(id);
+    (void)inserted;
+    try {
+        const auto obj=allocate(KI_THREAD_BYTES,6);
+        it->second.address=obj;
+        memory.store(GuestAddress{obj+KI_ID},32,thread_identifier(id));
+        memory.store(GuestAddress{obj+KI_OWNER},width,k.process_object);
+        memory.store(GuestAddress{obj+KI_TEB},width,teb);
+        memory.store(GuestAddress{slot},width,obj);
+        return obj;
+    } catch (...) {
+        if(it->second.address)k.pool.release(memory,it->second.address,kernel_identity_tag);
+        k.thread_objects.erase(it);throw;
+    }
+}
+void WindowsServices::retire_kernel_thread(GuestMemory& memory,std::uint64_t id) {
+    if(!kernel_ || !kernel_->thread_objects.contains(id))return;
+    auto& k=kernel_state();auto it=k.thread_objects.find(id);
+    auto& object=it->second;
+    object.exited=true;
+    memory.store(GuestAddress{object.address+4},32,1);
+    memory.store(GuestAddress{object.address+KI_TEB},x86_?32:64,0);
+    if(!object.irps) {
+        k.pool.release(memory,object.address,kernel_identity_tag);k.thread_objects.erase(it);
+    }
+}
+void WindowsServices::release_kernel_irp(GuestMemory& memory,std::uint64_t irp,const GuestState& state) {
+    auto& k=kernel_state();
+    if(const auto owner=k.irp_threads.find(irp);owner!=k.irp_threads.end()) {
+        auto thread=k.thread_objects.find(owner->second);
+        if(!--thread->second.irps && thread->second.exited) {
+            k.pool.release(memory,thread->second.address,kernel_identity_tag);k.thread_objects.erase(thread);
+        }
+        k.irp_threads.erase(owner);
+    }
+    (void)free_heap(memory,irp,state);
+}
 std::pair<std::uint64_t,std::uint64_t> WindowsServices::mdl_mapping_conflict(std::uint64_t address,std::uint64_t size) const {
     return kernel_?kernel_->mdl_pages.conflict(address,size):std::pair<std::uint64_t,std::uint64_t>{};
 }
+std::array<std::uint64_t,4> WindowsServices::kernel_pool_quota() const noexcept {
+    return kernel_ ? kernel_->pool.quota() : std::array<std::uint64_t,4>{};
+}
 bool WindowsServices::overlaps_kernel_mapping(std::uint64_t address,std::uint64_t size) const {
     if(!kernel_)return false;
-    if(mdl_mapping_conflict(address,size).second)return true;
+    if(kernel_->pool.overlaps(address,size) || mdl_mapping_conflict(address,size).second)return true;
     const auto& ranges=kernel_->reserved_mappings;
     const auto next=ranges.upper_bound(address);
     if(next!=ranges.end() && next->first-address<size)return true;
@@ -277,6 +400,79 @@ std::optional<std::uint32_t> WindowsServices::invoke_kernel_api(GuestState& stat
     if(service.symbol=="RtlInitUnicodeString")return invoke_runtime(state,memory,{"ntdll.dll","RtlInitUnicodeString",2});
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;
     const auto finish=[&](std::uint64_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
+    if(name=="SeLocateProcessImageName") {
+        const auto process=arg(0), output=arg(1);
+        if(!output)return finish(0xc000000dU);
+        const auto width=static_cast<std::uint8_t>(x86_?32:64);
+        constexpr std::uint32_t tag=0x6d497053;
+        const auto& k=kernel_state();
+        std::uint64_t buffer=0;
+        std::uint32_t error;
+        try {
+            memory.store(GuestAddress{output},width,0);
+            if(!process || process!=k.process_object || k.process_native_name.empty())return finish(0xc0000225U);
+            if(k.process_native_name.size()>32766)return finish(0xc0000106U);
+            const auto bytes=utf16_bytes(k.process_native_name);
+            const auto header=x86_?8U:16U;
+            const auto request=KernelPoolRequest::decode("ExAllocatePool2",256,tag,16,x86_);
+            buffer=allocate_kernel_pool(memory,request,header+bytes.size(),tag);
+            if(!buffer)return finish(0xc000009aU);
+            memory.store(GuestAddress{buffer},16,bytes.size()-2);
+            memory.store(GuestAddress{buffer+2},16,bytes.size());
+            memory.store(GuestAddress{buffer+header/2},width,buffer+header);
+            memory.write(GuestAddress{buffer+header},bytes);
+            memory.store(GuestAddress{output},width,buffer);
+            return finish(0);
+        } catch(const MemoryFault&) {
+            error=0xc0000005U;
+        } catch(const std::bad_alloc&) {
+            error=0xc000009aU;
+        } catch(const std::system_error&) {
+            error=0xc000009aU;
+        }
+        if(buffer)kernel_state().pool.release(memory,buffer,tag);
+        return finish(error);
+    }
+    const auto* identity_field=kernel_identity::field(name);
+    if(identity_field || kernel_identity::current(name) || kernel_identity::requestor(name)) {
+        const auto pointer=[&](std::uint64_t address){return memory.load(GuestAddress{address},x86_?32:64);};
+        const auto word=[&](std::uint64_t address){return memory.load(GuestAddress{address},32);};
+        try {
+            if(identity_field) {
+                const auto base=arg(0);
+                const auto at=base+identity_field->offset;
+                using Kind=kernel_identity::Kind;
+                switch(identity_field->kind) {
+                case Kind::Word: return finish(word(at));
+                case Kind::Pointer: return finish(pointer(at));
+                case Kind::Address: return finish(at);
+                case Kind::OwnerWord: return finish(word(pointer(base+KI_OWNER)+identity_field->offset));
+                case Kind::Quad: arg.return_to(state,memory.load(GuestAddress{at},64),true);return {};
+                }
+            }
+            if(kernel_identity::requestor(name)) {
+                const auto thread=pointer(arg(0)+(x86_?KI_IRP32_THREAD:KI_IRP64_THREAD));
+                const auto owner=thread?pointer(thread+KI_OWNER):0;
+                if(name=="IoGetRequestorSessionId") {
+                    memory.store(GuestAddress{arg(1)},32,owner?word(owner+KI_SESSION):UINT32_MAX);
+                    return finish(owner?0:0xc0000001U);
+                }
+                return finish(owner && name=="IoGetRequestorProcessId"?word(owner+KI_ID):owner);
+            }
+            const auto thread=current_kernel_thread(memory);
+            if(name=="KeGetCurrentThread")return finish(thread);
+            if(name=="PsGetCurrentThreadId")return finish(word(thread+KI_ID));
+            const auto owner=pointer(thread+KI_OWNER);
+            if(name=="IoGetCurrentProcess")return finish(owner);
+            return finish(word(owner+(name=="PsGetCurrentProcessId"?KI_ID:KI_SESSION)));
+        } catch(const MemoryFault& fault) {
+            const std::array<std::uint64_t,2> info{fault.access==Access::Write?1U:0U,fault.address.value};
+            begin_exception(state,memory,0xc0000005U,0,info);
+        } catch(const std::bad_alloc&) {
+            begin_exception(state,memory,0xc000009aU,1,{});
+        }
+        enter_user_exception(state,memory);return {};
+    }
     if(name.starts_with("READ_REGISTER_") || name.starts_with("WRITE_REGISTER_")){
         const bool read=name.starts_with("READ_");
         const bool buffer=name.find("_BUFFER_")!=name.npos;
@@ -632,8 +828,44 @@ std::optional<std::uint32_t> WindowsServices::invoke_kernel_api(GuestState& stat
             }
             return finish(0);
         }
-        if(name.starts_with("ExAllocatePool")){const auto size=std::max<std::uint64_t>(arg(1),1);const auto p=allocate_heap(memory,size);if(p)memory.fill(GuestAddress{p},0,static_cast<std::size_t>(size));return finish(p);}
-        if(name.starts_with("ExFreePool") || name=="NdisFreeMemory"){if(arg(0))(void)free_heap(memory,arg(0),state);return finish(0);}
+        if(name.starts_with("ExAllocatePool") || name.starts_with("FsRtlAllocatePool")) {
+            const auto tag = service.arguments >= 3 ? static_cast<std::uint32_t>(arg(2)) : 0x656e6f4eU;
+            const auto priority = service.arguments == 4 ? static_cast<std::uint32_t>(arg(3)) : 16U;
+            const auto request = KernelPoolRequest::decode(name,arg(0),tag,priority,x86_);
+            const auto bytes = arg(1);
+            const bool valid = request.valid && (!request.modern || bytes);
+            std::uint64_t pointer = 0;
+            if (valid) {
+                try {
+                    pointer = allocate_kernel_pool(memory,request,std::max<std::uint64_t>(bytes,1),tag);
+                } catch (const std::bad_alloc&) {
+                } catch (const std::system_error&) {
+                }
+            }
+            if (pointer || !request.raise) return finish(pointer);
+            begin_exception(state,memory,valid ? 0xc000009aU : 0xc000000dU,1,{});
+            enter_user_exception(state,memory);
+            return {};
+        }
+        if(name=="ExQueryPoolBlockSize") {
+            const auto pointer = arg(0);
+            try {
+                const auto stamp = (pointer & 4095) ? memory.load(GuestAddress{pointer-4},32) : 4096U;
+                memory.store(GuestAddress{arg(1)},8,stamp>>31);
+                return finish(stamp & 0x7fffffffU);
+            } catch (const MemoryFault& fault) {
+                const std::array<std::uint64_t,2> info{fault.access==Access::Write ? 1U : 0U,fault.address.value};
+                begin_exception(state,memory,0xc0000005U,0,info);
+                enter_user_exception(state,memory);
+                return {};
+            }
+        }
+        if(name.starts_with("ExFreePool") || name=="NdisFreeMemory") {
+            const auto pointer = arg(0);
+            const auto tag = name=="ExFreePoolWithTag" ? static_cast<std::uint32_t>(arg(1)) : 0U;
+            if(pointer && !k.pool.release(memory,pointer,tag)) (void)free_heap(memory,pointer,state);
+            return finish(0);
+        }
         if(name=="KeGetCurrentIrql")return finish(0); // PASSIVE_LEVEL：IRP 分派與 DriverEntry 皆在呼叫端執行緒。
         if(name=="DbgPrint"){std::fprintf(stderr,"[kernel] DbgPrint %s\n",read_ansi(memory,arg(0),1024).c_str());return finish(0);}
         if(name.starts_with("HalGetBusData") || name.starts_with("HalSetBusData")){
@@ -735,6 +967,7 @@ std::optional<WindowsServices::ObjectMetadata> WindowsServices::kernel_device_me
     ObjectMetadata out;out.access=file.access;out.handles=1;out.pointers=1;out.identity=file.file_object;return out;
 }
 std::uint64_t WindowsServices::kernel_irp(GuestMemory& memory,std::uint8_t major,std::uint64_t device,std::uint64_t file_object,std::uint64_t pfn_bytes){
+    const auto thread=current_kernel_thread(memory);
     const auto block=allocate_heap(memory,irp_size+stack_size+mdl_size+security_context_size+pfn_bytes);if(!block)throw std::bad_alloc();
     memory.fill(GuestAddress{block},0,static_cast<std::size_t>(irp_size+stack_size+mdl_size+security_context_size+pfn_bytes));
     const auto stack=block+irp_size;
@@ -743,6 +976,11 @@ std::uint64_t WindowsServices::kernel_irp(GuestMemory& memory,std::uint8_t major
     memory.store(GuestAddress{block+0x42},8,1);memory.store(GuestAddress{block+0x43},8,1); // StackCount／CurrentLocation
     memory.store(GuestAddress{block+0xb8},64,stack);memory.store(GuestAddress{block+0xc0},64,file_object);
     memory.store(GuestAddress{stack},8,major);memory.store(GuestAddress{stack+0x28},64,device);memory.store(GuestAddress{stack+0x30},64,file_object);
+    memory.store(GuestAddress{block+KI_IRP64_THREAD},64,thread);
+    auto& k=kernel_state();
+    try {k.irp_threads.emplace(block,threads_.current);}
+    catch (...) {(void)free_heap(memory,block,GuestState{});throw;}
+    ++k.thread_objects.at(threads_.current).irps;
     return block;
 }
 std::uint64_t WindowsServices::kernel_dispatch(GuestMemory& memory,std::uint64_t device,std::uint8_t major){
@@ -838,7 +1076,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_kernel_device_io(GuestState
     if(method!=3){
         // METHOD_BUFFERED 以 max(輸入, 輸出) 系統緩衝；DIRECT 只複製輸入，輸出由 MDL 描述使用者緩衝。
         const auto size=method==0?std::max(input_size,output_size):input_size;
-        if(size){system_buffer=allocate_heap(memory,size);if(!system_buffer){k.requests.erase(id);(void)free_heap(memory,irp,state);return fail(8);}
+        if(size){system_buffer=allocate_heap(memory,size);if(!system_buffer){k.requests.erase(id);release_kernel_irp(memory,irp,state);return fail(8);}
             memory.fill(GuestAddress{system_buffer},0,size);if(input_size){std::vector<std::uint8_t> bytes(input_size);memory.read(GuestAddress{input},bytes);memory.write(GuestAddress{system_buffer},bytes);}}
         if(method!=0 && output_size){
             const auto mdl=irp+irp_size+stack_size;memory.store(GuestAddress{mdl+8},16,mdl_size+pfn_bytes);
@@ -859,7 +1097,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_kernel_device_io(GuestState
                 if(k.mdl_pages.owns(mdl))k.mdl_pages.unlock(memory,l);
                 if(system_buffer)(void)free_heap(memory,system_buffer,state);
                 k.requests.erase(id);
-                (void)free_heap(memory,irp,state);
+                release_kernel_irp(memory,irp,state);
                 return fail(dynamic_cast<const MemoryFault*>(&error)?998:8);
             }
             memory.store(GuestAddress{irp+8},64,mdl);
@@ -891,7 +1129,7 @@ std::optional<std::uint32_t> WindowsServices::resume_kernel_request(GuestState& 
     const auto release=[&]{
         if(request.direct_mdl && k.mdl_pages.owns(request.direct_mdl))
             k.mdl_pages.unlock(memory,KernelMdlPages::layout(memory,request.direct_mdl,false));
-        for(const auto irp:request.irps)(void)free_heap(memory,irp,state);
+        for(const auto irp:request.irps)release_kernel_irp(memory,irp,state);
         if(request.system_buffer)(void)free_heap(memory,request.system_buffer,state);
     };
     using Kind=KernelDriverState::Request::Kind;

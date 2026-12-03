@@ -248,7 +248,9 @@ std::optional<std::uint64_t> WindowsServices::file_io_poll_deadline(const Shared
     static const bool lazy_directory=[] {const auto* value=std::getenv("X64ARM_LAZY_EXTERNAL_WAIT");return !value || std::string_view(value)!="0";}();
     for(const auto& io:pending_file_io_){
         if(io.done)continue;
-        if(lazy_directory && wake && runtime_.host_clock && io.kind==PendingFileIo::Kind::Directory && io.attempted && io.result.pending && !io.result.error){
+        if(lazy_directory && wake && runtime_.host_clock &&
+           (io.kind==PendingFileIo::Kind::Directory || io.kind==PendingFileIo::Kind::ProviderChange) &&
+           io.attempted && io.result.pending && !io.result.error){
             deadline=std::min(deadline,runtime_.clock_ticks+UINT64_C(500000));continue;
         }
         const auto file=files_.find(io.handle);
@@ -282,16 +284,18 @@ void WindowsServices::complete_file_io(GuestMemory& memory,PendingFileIo& io,std
     const auto completion_port=io.copy?io.copy->completion_port:file==files_.end()?0:file->second.completion_port;
     const auto completion_key=io.copy?io.copy->completion_key:file==files_.end()?0:file->second.completion_key;
     const auto completion_modes=io.copy?io.copy->completion_modes:file==files_.end()?0:file->second.completion_modes;
+    const bool silent=io.kind==PendingFileIo::Kind::ProviderChange && !runtime_.network.startups;
     io.done = true;
-    set_file_io_signaled(io.handle, true);
-    if (io.routine && (io.notify || !io.result.error || io.result.error == 234)) {
+    if(!silent)set_file_io_signaled(io.handle, true);
+    if (!silent && io.routine && (io.notify || !io.result.error || io.result.error == 234)) {
         const auto thread = threads_.items.find(io.thread);
         if (thread != threads_.items.end() && thread->second.status != ThreadStatus::Exited &&
             !thread->second.terminating) {
-            thread->second.apcs.push_back(
-                {io.routine, io.native_iosb
-                                 ? std::vector<std::uint64_t>{io.native_context, io.native_iosb, 0}
-                                 : std::vector<std::uint64_t>{io.result.error, io.result.bytes, io.overlapped}});
+            auto arguments=io.native_iosb
+                ? std::vector<std::uint64_t>{io.native_context,io.native_iosb,0}
+                : std::vector<std::uint64_t>{io.result.error,io.result.bytes,io.overlapped};
+            if(io.kind==PendingFileIo::Kind::ProviderChange)arguments.push_back(0); // Winsock 完成常式的 dwFlags。
+            thread->second.apcs.push_back({io.routine,std::move(arguments)});
             threads_.yield = true;
         }
     }
@@ -308,13 +312,13 @@ void WindowsServices::complete_file_io(GuestMemory& memory,PendingFileIo& io,std
             memory.store(GuestAddress{io.native_iosb}, bits, status);
             memory.store(GuestAddress{io.native_iosb + unit}, bits, io.result.bytes);
         }
-        if (io.event) {
+        if (!silent && io.event) {
             const auto event = runtime_.wait_objects.find(io.event & ~UINT64_C(1));
             if (event != runtime_.wait_objects.end())
-                event->second.set_signal(true);
+                runtime_.wait_state(event->second).set_signal(true);
         }
         // 同步失敗的要求不會再排入 IOCP；已回 ERROR_IO_PENDING 的要求則須交付錯誤／取消封包。
-        if (!io.routine && completion_port && !(io.event & 1) &&
+        if (!silent && !io.routine && completion_port && !(io.event & 1) &&
             (io.notify || !io.result.error || io.result.error == 234) &&
             (io.notify || io.result.error || !(completion_modes & 1))) {
             const auto port = runtime_.completion_ports.find(completion_port);
@@ -332,6 +336,8 @@ void WindowsServices::poll_file_io(GuestMemory &memory, bool scheduler_poll) {
     const auto wake = scheduler_poll && runtime_.host_clock ? mapping_wake() : nullptr;
     // 在檢查完成條件之前擷取 epoch；檢查途中發生的通知留待下一輪處理。
     const auto epoch = wake ? wake->snapshot() : 0;
+    std::optional<std::uint64_t> config_generation;
+    std::uint32_t config_error=0;
     for (auto &io : pending_file_io_) {
         if (io.done)
             continue;
@@ -378,7 +384,7 @@ void WindowsServices::poll_file_io(GuestMemory &memory, bool scheduler_poll) {
                 if(file!=files_.end() && file->second.native)file->second.metadata=file->second.native->information().metadata;
             }
         }
-        if (!io.copy && !io.result.error && (file == files_.end() || (io.kind == PendingFileIo::Kind::Directory ? false
+        if (!io.copy && !io.result.error && (file == files_.end() || (io.kind == PendingFileIo::Kind::Directory || io.kind == PendingFileIo::Kind::ProviderChange ? false
                                                           : io.flush                              ? !file->second.native
                                                           : io.kind == PendingFileIo::Kind::Lock ? !file->second.native
                                                           : io.hid                               ? !file->second.hid
@@ -386,6 +392,16 @@ void WindowsServices::poll_file_io(GuestMemory &memory, bool scheduler_poll) {
                                                                                                  : !file->second.pipe)))
             io.result = {0, 995};
         if(io.copy) { /* 結果已由上方完成的宿主複製要求取得。 */ }
+        else if(!io.result.error && io.kind==PendingFileIo::Kind::ProviderChange){
+            // 同一輪只讀一次沙箱登錄檔。客體持續執行時也限制背景讀取頻率。
+            if(registry_io_busy_ || (scheduler_poll && runtime_.clock_ticks<io.pipe_poll_deadline))continue;
+            if(!config_generation){
+                config_generation.emplace();
+                config_error=load_provider_generation(*config_generation);
+            }
+            io.result={0,config_error,!config_error && *config_generation==io.provider_generation};
+            io.pipe_poll_deadline=runtime_.clock_ticks+500000;
+        }
         else if (!io.result.error && io.flush) {
             // 宿主工作執行緒完成 fsync 後以 release 發布結果；未完成前維持 pending，不阻塞排程器。
             io.attempted = true;

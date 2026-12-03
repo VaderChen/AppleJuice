@@ -20,7 +20,7 @@ SecurityAcl parse_acl(std::span<const std::uint8_t> bytes) {
     if (bytes.size()<8) throw SddlError{1336};
     const auto size=unsigned{bytes[2]}|(unsigned{bytes[3]}<<8);
     const auto count=unsigned{bytes[4]}|(unsigned{bytes[5]}<<8);
-    if ((bytes[0]!=2 && bytes[0]!=4) || size<8 || (size&3) || size>bytes.size())
+    if (bytes[0]<2 || bytes[0]>4 || size<8 || (size&3) || size>bytes.size())
         throw SddlError{1336};
     SecurityAcl acl; acl.bytes.assign(bytes.begin(),bytes.begin()+size);
     for (unsigned i=0;i<count;++i) {
@@ -64,6 +64,66 @@ SecurityDescriptor read_descriptor(const GuestMemory& memory, std::uint64_t addr
         if (contents) sd.data[i]=i<2?read_sid(memory,sd.parts[i]):read_acl(memory,sd.parts[i]).bytes;
     }
     return sd;
+}
+bool valid_relative_descriptor(const GuestMemory& memory, std::uint64_t address, std::uint32_t length, std::uint32_t required) {
+    if (!address || length<20 || address>UINT64_MAX-length) return false;
+    try {
+        if (!(memory.load(GuestAddress{address+2},16)&0x8000)) return false;
+        const auto sd=read_descriptor(memory,address,false,false);
+        if (((required&1) && !sd.parts[0]) || ((required&2) && !sd.parts[1]) ||
+            ((required&4) && !(sd.control&4)) || ((required&8) && !(sd.control&16))) return false;
+        for (unsigned i=0;i<sd.parts.size();++i) {
+            const auto part=sd.parts[i];
+            if (!part) continue;
+            const auto offset=part-address;
+            if (offset>length-8) return false;
+            const auto size=i<2 ? 8+4*memory.load(GuestAddress{part+1},8) : memory.load(GuestAddress{part+2},16);
+            if (size>length-offset) return false;
+            if (i<2) (void)read_sid(memory,part);
+            else (void)read_acl(memory,part);
+        }
+        return true;
+    } catch (const MemoryFault&) { return false; }
+      catch (const SecurityDescriptorError&) { return false; }
+}
+
+std::uint32_t absolute_descriptor_in_place(GuestMemory& memory, std::uint64_t address, std::uint64_t size_pointer, bool x86) {
+    if (!address) return 0xc00000efU;
+    if (!size_pointer) return 0xc00000f0U;
+    try {
+        if (!(memory.load(GuestAddress{address+2},16)&0x8000)) return 0xc00000e7U;
+        const auto sd=read_descriptor(memory,address,x86,true);
+        const auto unit=x86?4U:8U;
+        const auto header=5*unit;
+        auto pointers=sd.parts;
+        if (!x86) {
+            // 保留元件的別名、相對順序及其間的空隙，只移動第一個到最後一個元件的完整區間。
+            std::uint64_t first=UINT64_MAX,end=0;
+            for (unsigned i=0;i<pointers.size();++i) {
+                if (!pointers[i]) continue;
+                first=std::min(first,pointers[i]);
+                end=std::max(end,pointers[i]+sd.data[i].size());
+            }
+            const auto span=end?end-first:0;
+            if (span>UINT32_MAX-header) return 0xc0000079U;
+            if (memory.load(GuestAddress{size_pointer},32)<header+span) {
+                memory.store(GuestAddress{size_pointer},32,header+span);
+                return 0xc0000023U;
+            }
+            memory.check(GuestAddress{address},header+span,Access::Write);
+            if (span) {
+                memory.move(GuestAddress{address+header},GuestAddress{first},span);
+                for (auto& part:pointers) if (part) part=address+header+(part-first);
+            }
+        } else {
+            memory.check(GuestAddress{address},header,Access::Write);
+        }
+        for (unsigned i=0;i<pointers.size();++i)
+            memory.store(GuestAddress{address+unit*(1+i)},static_cast<std::uint8_t>(unit*8),pointers[i]);
+        memory.store(GuestAddress{address+2},16,sd.control&0x7fff);
+        return 0;
+    } catch (const SecurityDescriptorError&) { return 0xc0000079U; }
+      catch (const MemoryFault&) { return 0xc0000005U; }
 }
 Bytes relative_descriptor(const SecurityDescriptor& sd) {
     Bytes bytes(20); bytes[0]=1; bytes[1]=sd.rm_control; sddl_put(bytes,2,sd.control|0x8000U,2);

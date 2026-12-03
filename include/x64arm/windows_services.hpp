@@ -41,6 +41,7 @@ struct UFieldPositionIterator;
 struct UFormattedValue;
 
 namespace x64arm {
+struct KernelPoolRequest;
 namespace concrt_exception {enum class Kind : unsigned;}
 namespace mlang {struct ConversionState;}
 namespace icu_text { struct Projection; }
@@ -834,7 +835,7 @@ private:
     mutable MemoryStatusCache memory_status_cache_;
     // KUSER_SHARED_DATA（0x7ffe0000）的靜態欄位與 TickCount；TickCount 只在 15.625 ms 刻度改變時改寫。
     void map_shared_user_data(GuestMemory&);
-    std::uint32_t query_system_information(GuestMemory&,std::uint32_t,std::uint64_t,std::uint32_t,std::uint64_t);
+    std::uint32_t query_system_information(GuestMemory&,std::uint32_t,std::uint64_t,std::uint32_t,std::uint64_t,bool wow64_native);
     std::uint64_t shared_user_tick_{UINT64_MAX};
     std::uint32_t process_parent_id() const;
     std::uint32_t capture_process_snapshot(GuestMemory&,std::vector<ProcessSnapshot::Process>&);
@@ -1017,7 +1018,9 @@ private:
     void poll_directory_notifications();
     std::optional<std::uint32_t> invoke_shell_notification(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     void poll_shell_notifications(GuestMemory&);
-    void shell_notify(GuestMemory&,std::uint32_t,const std::array<std::u16string,2>&,bool,std::vector<GuestCallback>* = nullptr,std::uint32_t = 0,bool = false);
+    void shell_notify(GuestMemory&,std::uint32_t,const std::array<std::u16string,2>&,bool,
+                      std::vector<GuestCallback>* = nullptr,std::uint32_t = 0,bool = false,
+                      const std::array<std::vector<std::uint8_t>,2>& = {});
     void release_shell_delivery(GuestMemory&,std::uint64_t);
     void consume_shell_message(const GuiMessage&);
     void retire_shell_messages(GuestMemory&);
@@ -1054,7 +1057,7 @@ private:
     struct AsyncFileFlush { std::atomic<bool> done{}; std::uint32_t error{}; };
     struct AsyncFileCopy;
     struct PendingFileIo {
-        enum class Kind { Connect, Read, Write, Transact, Flush, Lock, Directory, CommEvent, Copy } kind{};
+        enum class Kind { Connect, Read, Write, Transact, Flush, Lock, Directory, CommEvent, Copy, ProviderChange } kind{};
         std::shared_ptr<AsyncFileCopy> copy;
         std::uint64_t source_handle{},source_offset{};
         std::shared_ptr<SerialTransfer> serial;
@@ -1064,7 +1067,8 @@ private:
         std::uint64_t handle{},thread{},overlapped{},event{},input{},output{},count_pointer{},routine{};
         std::uint64_t native_iosb{},native_context{},native_scratch{};
         std::uint32_t input_size{},output_size{},lock_key{};
-        std::uint64_t offset{},length{},input_transferred{},transferred{};
+        union { std::uint64_t offset{}; std::uint64_t provider_generation; };
+        std::uint64_t length{},input_transferred{},transferred{};
         bool attempted{},io_recorded{};
         std::uint64_t io_accounted{};
         PipeResult result;
@@ -1199,7 +1203,9 @@ private:
     // SHOpenRegStream：讓既有記憶體 IStream 在最後一次 Release 時把內容寫回登錄值（接手 key 的所有權）。
     bool bind_registry_stream(std::uint64_t stream,std::uint64_t key,std::u16string value);
     std::map<std::uint64_t,std::uint32_t> dpi_hosting_behavior_;
+    std::optional<std::string_view> api_set_target(std::string_view key, const GuestMemory&, const GuestState*, const RuntimeImage* importer = nullptr) const;
     std::uint64_t load_module(GuestMemory&, std::u16string name, std::uint32_t flags, std::vector<std::uint64_t>& created, std::u16string_view search_directory = {}, GuestState* = nullptr);
+    std::uint64_t load_module(GuestMemory&, std::u16string name, std::uint32_t flags, std::vector<std::uint64_t>& created, std::u16string_view search_directory, GuestState*, const RuntimeImage* importer);
     // 裸名稱 DLL 依旗標搜尋的目錄（各項以 \ 結尾；空字串代表目前目錄），載入器與 LdrGetDllPath／RtlGetSearchPath 共用。
     std::vector<std::u16string> dll_search_directories(std::uint32_t flags, std::u16string_view search_directory) const;
     // SearchPath 未指定路徑時的預設目錄：固定五項，有 PATH 時第六項為尚未拆開的 PATH；current_index 取得目前目錄的位置；回傳登錄讀取錯誤碼。
@@ -1321,6 +1327,8 @@ private:
     std::optional<std::uint32_t> invoke_vulkan(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     // Vulkan 命令錄製等熱點呼叫可在 worker 上執行（見 windows_vulkan.cpp 的 vulkan_worker_symbol）：橋接已載入宿主 loader 時為真。
     bool vulkan_worker_ready() const noexcept;
+    // vkUpdateDescriptorSets 直通：參數全部可由頁內視窗直接取得時呼叫宿主並回 true（否則未做任何事）。
+    bool vulkan_fast_descriptor_update(GuestMemory&,std::uint64_t device,std::uint32_t count,std::uint64_t writes);
     std::optional<std::uint32_t> invoke_directml(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_xess(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_fidelityfx(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -1492,6 +1500,7 @@ private:
     std::shared_ptr<CrtLocaleContexts> crt_locale_contexts_;
     std::uint64_t crt_sbh_threshold_{};std::uint32_t crt_sse2_enabled_{1};
     void refresh_device_configuration(bool hid);
+    void poll_display_children();
     void poll_device_notifications(GuestMemory&);
     void finish_device_notification(GuestState&,GuestMemory&,std::uint64_t);
     std::optional<std::uint32_t> invoke_device_notification(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -1642,6 +1651,8 @@ private:
     std::map<std::uint64_t,std::shared_ptr<NativeGraphics>> present_waits_;
     // 等背景著色器編譯的建立重試（ThreadWaitKind::ShaderRetry）：執行緒 → 圖形後端與票號；只在協調者讀寫。
     std::map<std::uint64_t,std::pair<std::shared_ptr<NativeGraphics>,std::uint64_t>> shader_waits_;
+    // 同樣以 ShaderRetry 等待、但等的是宿主背景工作（例如 Vulkan 管線建立）：執行緒 → 完成旗標；只在協調者讀寫表格。
+    std::map<std::uint64_t,std::shared_ptr<const std::atomic<bool>>> host_task_waits_;
     // select／WSAPoll 等待（ThreadWaitKind::SocketSelect）的下一次就緒檢查時刻（clock_ticks）：執行緒 → 期限；只在協調者讀寫。
     std::map<std::uint64_t,std::uint64_t> socket_poll_due_;
     bool socket_poll_due(std::uint64_t thread) const noexcept;
@@ -2244,7 +2255,7 @@ private:
     bool record_metafile_escape(std::uint64_t,std::uint16_t,std::span<const std::uint8_t>);
     std::optional<std::uint32_t> invoke_metafile(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::shared_ptr<RasterSurface> gdi_translated_brush(std::uint64_t brush,std::uint64_t hdc) const;
-    std::shared_ptr<RasterSurface> gdi_brush_raster(std::uint64_t brush,std::uint64_t hdc,GuiDraw& draw);
+    std::shared_ptr<RasterSurface> gdi_brush_raster(GuestMemory& memory,std::uint64_t brush,std::uint64_t hdc,GuiDraw& draw);
     std::uint64_t create_pattern_brush(GuestState&,GuestMemory&,GuiBitmap pattern,std::span<const std::uint8_t> bits,
                                        std::uint64_t source,std::optional<std::uint32_t> dib_usage);
     bool raster_draw(GuestMemory&,std::uint64_t dc,GuiDraw&);
@@ -2361,6 +2372,11 @@ private:
     struct KernelDriverState;
     std::shared_ptr<KernelDriverState> kernel_;bool kernel_image_load_{};
     KernelDriverState& kernel_state();
+    std::uint64_t allocate_kernel_pool(GuestMemory&,const KernelPoolRequest&,std::uint64_t bytes,std::uint32_t tag);
+    std::uint64_t current_kernel_thread(GuestMemory&);
+    void retire_kernel_thread(GuestMemory&,std::uint64_t);
+    void release_kernel_irp(GuestMemory&,std::uint64_t,const GuestState&);
+    std::array<std::uint64_t,4> kernel_pool_quota() const noexcept;
     std::pair<std::uint64_t,std::uint64_t> mdl_mapping_conflict(std::uint64_t address,std::uint64_t size) const;
     bool overlaps_kernel_mapping(std::uint64_t address,std::uint64_t size) const;
     std::optional<std::uint32_t> invoke_kernel_api(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -2665,7 +2681,7 @@ private:
     std::uint32_t msvc_uncaught_count() const noexcept;
     void sync_msvc_uncaught(GuestMemory&) const;
     std::uint32_t gui_registered_message(std::u16string_view name);
-    std::uint32_t gui_station_atom(std::u16string_view name,std::uint32_t id);
+    std::uint32_t gui_station_atom(std::u16string_view name,std::uint32_t id,bool create=true);
     std::optional<std::uint32_t> invoke_gui_extra(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service);
     std::optional<std::uint32_t> invoke_common_dialog(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service);
     std::optional<std::uint32_t> invoke_gui_busy(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -2720,7 +2736,7 @@ private:
     void discard_ole_clipboard(GuestState&,GuestMemory&,std::uint64_t);
     void release_gui_clipboard(GuestState&,GuestMemory&);
     std::uint64_t allocate_gui_global(GuestMemory&,std::uint64_t,std::uint32_t);
-    std::uint64_t create_clipboard_object(GuestMemory&,GuiClipboardObject);
+    std::uint64_t create_clipboard_object(GuestMemory&,GuiClipboardObject,std::uint64_t format_source=0);
     void check_bstr(const GuestMemory&,std::uint64_t) const;
     void free_bstr(GuestState&,GuestMemory&,std::uint64_t);
     std::uint64_t allocate_bstr(GuestMemory&,std::uint64_t,std::span<const std::uint8_t>);
@@ -2952,6 +2968,7 @@ private:
     bool x86_heap_compute_boundary(GuestAddress address) const noexcept;
     std::shared_ptr<struct LdapState> ldap_;
     std::optional<std::uint32_t> invoke_ldap(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> invoke_pcap_file(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_legacy_file(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service);
     std::optional<std::uint32_t> invoke_call_named_pipe(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service);
     std::optional<std::uint32_t> invoke_resolve_delay_loaded(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service);
@@ -3015,7 +3032,7 @@ private:
     std::uint64_t create_com_moniker(GuestMemory&,ComMoniker value);
     bool begin_moniker_com(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     // DirectShow 濾鏡圖與音訊轉譯濾鏡（windows_directshow.cpp）。
-    bool begin_directshow_com(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::uint32_t get_directshow_class_factory(GuestState&,GuestMemory&,const WindowsCall&);
     std::optional<std::uint32_t> invoke_directshow(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::uint64_t directshow_vtable(GuestMemory&,std::string_view family);
     std::uint64_t create_directshow_object(GuestMemory&,const std::array<std::uint8_t,16>& clsid);
@@ -3150,6 +3167,8 @@ private:
     std::optional<std::uint32_t> invoke_tls(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service);
     std::optional<std::uint32_t> invoke_digest(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_network(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service);
+    std::optional<std::uint32_t> invoke_provider_change(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::uint32_t load_provider_generation(std::uint64_t&);
     std::optional<std::uint32_t> invoke_socket_accept(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> resume_socket_accept(GuestState&,GuestMemory&,std::uint64_t,std::uint64_t);
     void discard_socket_accept(GuestState&,GuestMemory&,std::uint64_t);
@@ -3340,6 +3359,8 @@ private:
     std::uint64_t guard_table_generation_{};
     void remember_guard_target(GuestMemory&,std::uint64_t) noexcept;
     void refresh_guard_table(GuestMemory&) noexcept;
+    // worker 上判斷 CFG 快速表是否需要整表清空（與 refresh_guard_table 相同的世代鍵）。
+    std::uint64_t guard_table_generation_key(const GuestMemory&) const noexcept;
     std::optional<std::uint32_t> invoke_boundary(GuestState&,GuestMemory&,const ResidentHostEnvironment* = nullptr);
     ReadOnlyFiles filesystem_;
     std::shared_ptr<rot::SharedRot> com_running_table_;
@@ -3403,5 +3424,6 @@ private:
     // 同樣最後宣告：解構時先停止 D3D11 命令串流執行緒，它仍會使用 d3d11_ 與客體記憶體。
     std::shared_ptr<struct D3D11CommandStream> d3d11_stream_;
     std::shared_ptr<struct SqliteServices> sqlite_database_;
+    std::shared_ptr<struct PcapFileServices> pcap_files_;
 };
 }

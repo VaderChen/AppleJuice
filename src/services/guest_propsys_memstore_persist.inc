@@ -278,3 +278,7 @@ __declspec(dllexport) HRESULT WINAPI GuestMFCreatePropertyStore(IPropertyStore *
 {
     return GuestPSCreateMemoryPropertyStore(&id_store,(void **)out);
 }
+__declspec(dllexport) HRESULT WINAPI GuestMFCreateNamedPropertyStore(INamedPropertyStore **out)
+{
+    return GuestPSCreateMemoryPropertyStore(&id_named,(void **)out);
+}

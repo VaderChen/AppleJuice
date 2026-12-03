@@ -46,6 +46,9 @@ namespace x64arm {
 std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
 #define CM_SERVICE(symbol,count,narrow) {"setupapi.dll",symbol,count,0,0,narrow},{"cfgmgr32.dll",symbol,count,0,0,narrow}
     static constexpr WindowsServiceDescriptor table[]{
+        {"applejuice-pcap-host.dll","OpenCaptureFile",5,0,0,4,true},
+        {"applejuice-pcap-host.dll","ReadCapturePacket",5,0,0,8,true},
+        {"applejuice-pcap-host.dll","CloseCaptureFile",1,0,0,0,true},
         {"applejuice-sqlite.dll","FormatSqlField",4,0,0,0xc},
         {"applejuice-sqlite.dll","QuerySqlLibrary",5,0,0,0x13},
         {"applejuice-sqlite.dll","RandomSqlBytes",2,0,0,1},
@@ -179,8 +182,10 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"cfgmgr32.dll","CM_Register_Notification",4},{"cfgmgr32.dll","CM_Unregister_Notification",1},{"cfgmgr32.dll","CM_MapCrToWin32Err",2},
         CM_SERVICE("CM_Locate_DevNodeA",3,4),CM_SERVICE("CM_Locate_DevNodeW",3,4),
         CM_SERVICE("CM_Get_Child",3,6),CM_SERVICE("CM_Get_Sibling",3,6),CM_SERVICE("CM_Get_Parent",3,6),
+        CM_SERVICE("CM_Get_Depth",3,6),CM_SERVICE("CM_Get_Depth_Ex",4,6),
         CM_SERVICE("CM_Get_DevNode_Status",4,12),
         CM_SERVICE("CM_Enable_DevNode",2,3),CM_SERVICE("CM_Disable_DevNode",2,3),
+        CM_SERVICE("CM_Enable_DevNode_Ex",3,3),CM_SERVICE("CM_Disable_DevNode_Ex",3,3),
         CM_SERVICE("CM_Get_Device_IDA",4,13),CM_SERVICE("CM_Get_Device_IDW",4,13),CM_SERVICE("CM_Get_Device_ID_Size",3,6),
         CM_SERVICE("CM_Get_Device_ID_ListA",4,12),CM_SERVICE("CM_Get_Device_ID_ListW",4,12),
         CM_SERVICE("CM_Get_Device_ID_List_SizeA",3,4),CM_SERVICE("CM_Get_Device_ID_List_SizeW",3,4),
@@ -203,6 +208,7 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         CM_SERVICE("CM_Connect_MachineA",2,0),CM_SERVICE("CM_Connect_MachineW",2,0),CM_SERVICE("CM_Disconnect_Machine",1,0),CM_SERVICE("CM_Get_Version",0,0),CM_SERVICE("CMP_WaitNoPendingInstallEvents",1,1),
         CM_SERVICE("CM_Enumerate_EnumeratorsA",4,9),CM_SERVICE("CM_Enumerate_EnumeratorsW",4,9),CM_SERVICE("CM_Enumerate_Enumerators_ExA",5,9),CM_SERVICE("CM_Enumerate_Enumerators_ExW",5,9),
         CM_SERVICE("CM_Get_Device_Interface_AliasA",5,16),CM_SERVICE("CM_Get_Device_Interface_AliasW",5,16),
+        CM_SERVICE("CM_Get_Device_Interface_Alias_ExA",6,16),CM_SERVICE("CM_Get_Device_Interface_Alias_ExW",6,16),
         CM_SERVICE("CM_Enumerate_Classes",3,5),CM_SERVICE("CM_Enumerate_Classes_Ex",4,5),
         CM_SERVICE("CM_Get_Class_Key_NameA",4,8),CM_SERVICE("CM_Get_Class_Key_NameW",4,8),CM_SERVICE("CM_Get_Class_Key_Name_ExA",5,8),CM_SERVICE("CM_Get_Class_Key_Name_ExW",5,8),
         CM_SERVICE("CM_Open_Class_KeyA",6,0x2c),CM_SERVICE("CM_Open_Class_KeyW",6,0x2c),CM_SERVICE("CM_Open_Class_Key_ExA",7,0x2c),CM_SERVICE("CM_Open_Class_Key_ExW",7,0x2c),
@@ -385,6 +391,7 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"kernel32.dll","VerifyVersionInfoA",3,4},{"kernel32.dll","VerifyVersionInfoW",3,4},{"ntdll.dll","RtlVerifyVersionInfo",3,4},
         {"ntdll.dll","RtlGetNtVersionNumbers",3},
         {"kernel32.dll","RegisterAppStateChangeNotification",3},{"kernel32.dll","UnregisterAppStateChangeNotification",1},
+        {"twinapi.appcore.dll","RegisterAppConstrainedChangeNotification",3},{"twinapi.appcore.dll","UnregisterAppConstrainedChangeNotification",1},
         {"ntdll.dll","RtlGetDeviceFamilyInfoEnum",3},{"ntdll.dll","RtlConvertDeviceFamilyInfoToString",4},{"kernel32.dll","GetIntegratedDisplaySize",1},
         {"kernel32.dll", "GetSystemInfo", 1}, {"kernel32.dll", "GetNativeSystemInfo", 1},
         {"kernel32.dll", "GetSystemDirectoryA", 2}, {"kernel32.dll", "GetSystemDirectoryW", 2},
@@ -463,6 +470,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
     if(service.symbol.starts_with("CM_") || service.symbol.starts_with("CMP_") || (service.family=="cfgmgr32.dll" && service.symbol.starts_with("Dev")) || service.family=="internal-devquery" || service.symbol.starts_with("SetupDi") || service.symbol.starts_with("SetupGetInf") || service.symbol.starts_with("SetupCopyOEMInf") ||
        service.symbol.starts_with("SetupUninstallOEMInf") || service.family=="newdev.dll")return invoke_device_configuration(state,memory,service);
     if(service.family=="wldap32.dll")return invoke_ldap(state,memory,service);
+    if(service.family=="applejuice-pcap-host.dll")return invoke_pcap_file(state,memory,service);
     // 沒有 Windows 錯誤回報（Dr. Watson）服務：回報 frrvErrNoDW，呼叫端照常走自己的崩潰處理。
     if(service.symbol=="ReportFault"){WindowsCall(state,memory,service).return_to(state,4);return std::nullopt;}
     const auto module_api=service.symbol;
@@ -1015,17 +1023,37 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
                 }
             }
         }
-    } else if (symbol == "RegisterAppStateChangeNotification") {
-        // api-ms-win-core-psm-appnotify：桌面程序沒有 PLM 的暫停／恢復，回呼不會被呼叫；註冊區塊保存回呼與 context，供取消註冊。
+    } else if (symbol == "RegisterAppStateChangeNotification" || symbol == "RegisterAppConstrainedChangeNotification") {
+        // 桌面程序維持執行狀態。兩種 PLM 通知各有自己的註冊型別，保存客體回呼與 context。
         if(!arg(0) || !arg(2)) result=87;
         else {
-            const unsigned unit=x86_?4U:8U;const auto block=allocate_heap(memory,unit*2U);
+            const unsigned unit=x86_?4U:8U;
+            memory.check(GuestAddress{arg(2)},unit,Access::Write);
+            const auto block=allocate_heap(memory,unit*2U+1);
             if(!block) result=8;
-            else {memory.store(GuestAddress{block},static_cast<std::uint8_t>(unit*8),arg(0));memory.store(GuestAddress{block+unit},static_cast<std::uint8_t>(unit*8),arg(1));
-                app_state_registrations_.insert(block);memory.store(GuestAddress{arg(2)},static_cast<std::uint8_t>(unit*8),block);result=0;}
+            else {
+                const auto bits=static_cast<std::uint8_t>(unit*8);
+                memory.store(GuestAddress{block},bits,arg(0));
+                memory.store(GuestAddress{block+unit},bits,arg(1));
+                memory.store(GuestAddress{block+unit*2U},8,symbol=="RegisterAppConstrainedChangeNotification");
+                try{
+                    app_state_registrations_.insert(block);
+                    memory.store(GuestAddress{arg(2)},bits,block);
+                    result=0;
+                }catch(const std::bad_alloc&){
+                    app_state_registrations_.erase(block);
+                    (void)free_heap(memory,block,state);
+                    result=8;
+                }
+            }
         }
-    } else if (symbol == "UnregisterAppStateChangeNotification") {
-        if(app_state_registrations_.erase(arg(0)))(void)free_heap(memory,arg(0),state);
+    } else if (symbol == "UnregisterAppStateChangeNotification" || symbol == "UnregisterAppConstrainedChangeNotification") {
+        const auto handle=arg(0);
+        const bool constrained=symbol=="UnregisterAppConstrainedChangeNotification";
+        if(app_state_registrations_.contains(handle) && memory.load(GuestAddress{handle+(x86_?8U:16U)},8)==constrained){
+            app_state_registrations_.erase(handle);
+            (void)free_heap(memory,handle,state);
+        }
     } else if (symbol == "GetIntegratedDisplaySize") {
         // 內建顯示器的對角線英吋數；桌上型主機（只有外接螢幕）依 Windows 回報找不到。
         if(!arg(0)) result=0x80070057U;
@@ -1362,6 +1390,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
             if(symbol=="_unlock_locales"){
                 if(owner!=self || !recursion)throw HostCallFault("執行緒未持有 CRT lock");
                 memory.store(recursion_cell,32,recursion-1);if(recursion==1)memory.store(owner_cell,32,0);
+                // 有等待者時立刻交棒（比照 LeaveCriticalSection）：worker 本地完成無競爭的取得／釋放後，協調者不一定再經過完整排程，
+                // 只靠下一次 wake_threads 解析會讓等待者無限期停住（Zestiria 啟動偶發 0 幀、CPU 閒置）。
+                if(recursion==1 && memory.load(waiter_cell,32))resolve_thread_waits(memory);
             }else if(!owner || owner==self){
                 if(recursion==UINT32_MAX)throw HostCallFault("CRT lock 遞迴過深");
                 memory.store(owner_cell,32,self);memory.store(recursion_cell,32,owner?recursion+1:1);

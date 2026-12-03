@@ -41,7 +41,7 @@ std::uint64_t vulkan_map_whole(VulkanCall& c,VkDevice device_handle,std::uint64_
     const auto size=static_cast<std::size_t>((allocation->second+host_page-1)&~static_cast<VkDeviceSize>(host_page-1));
     const auto guest=reinterpret_cast<std::uintptr_t>(host)%host_page==0?c.host().map(host,size):0;
     if(!guest){vulkan.fn.vkUnmapMemory(device_handle,reinterpret_cast<VkDeviceMemory>(static_cast<std::uintptr_t>(memory)));result=VK_ERROR_MEMORY_MAP_FAILED;return 0;}
-    vulkan.mapped[memory]={device,guest,size};return guest;
+    vulkan.mapped[memory]={device,guest,size};{std::unique_lock lock(vulkan.mapped_lookup_mutex);vulkan.mapped_lookup[memory]=guest;}return guest;
 }
 std::optional<std::uint32_t> custom_vkMapMemory2(VulkanCall& c) {
     // (device, VkMemoryMapInfo*, ppData)
@@ -63,7 +63,8 @@ std::optional<std::uint32_t> custom_vkCreateImage(VulkanCall& c) {
     c.finish();return failure(c,result);
 }
 std::optional<std::uint32_t> custom_vkDestroyImage(VulkanCall& c) {
-    auto& vulkan=c.vulkan();vulkan.images.erase(c.arg(1));vulkan.fn.vkDestroyImage(c.handle<VkDevice>(0),c.handle<VkImage>(1),nullptr);return c.done(0);
+    auto& vulkan=c.vulkan();vulkan.images.erase(c.arg(1));vulkan.fn.vkDestroyImage(c.handle<VkDevice>(0),c.handle<VkImage>(1),nullptr);
+    image_memory_guard::image_destroyed(c.handle<VkImage>(1),vulkan.fn.vkFreeMemory);return c.done(0);
 }
 namespace {
 // 主機影像複製一個區域的客體資料大小。

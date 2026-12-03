@@ -1,6 +1,7 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include "service_callback_task.hpp"
+#include "wow64_work_list.hpp"
 #include <algorithm>
 
 // ntdll 表格與 WOW64 家族：Rtl*AtomTable（與 kernel32／user32 atom 共用 gui_atom_table_add）、RTL_HANDLE_TABLE（RtlInitializeHandleTable／
@@ -10,6 +11,57 @@ namespace x64arm {
 namespace {
 constexpr std::uint32_t status_invalid_parameter=0xc000000dU,status_invalid_handle=0xc0000008U,status_no_memory=0xc0000017U,status_not_found=0xc0000034U;
 constexpr std::uint32_t status_buffer_too_small=0xc0000023U,status_was_locked=0x40000019U,status_unsuccessful=0xc0000001U,status_access_denied=0xc0000022U;
+
+std::uint64_t update_wow64_work_list(GuestMemory& memory,const WindowsCall& arg,wow64_work_list::Operation op){
+    using Operation=wow64_work_list::Operation;
+    constexpr std::uint32_t flush=0x80000000U;
+    const GuestAddress list{arg(0)};
+    const auto entry_at=[&](std::uint32_t offset){return GuestAddress{list.value+(offset & ~flush)};};
+    if(op==Operation::PushWork)memory.store(GuestAddress{arg(2)},64,0);
+    auto observed=memory.load(list,64);
+    for(;;){
+        const auto first=static_cast<std::uint32_t>(observed);
+        if(!first && (op==Operation::PopFree || op==Operation::TakeWork)){
+            if(op==Operation::TakeWork)memory.store(GuestAddress{arg(1)},8,0);
+            return 0;
+        }
+        std::uint32_t replacement=0;
+        switch(op){
+        case Operation::PushFree:
+        case Operation::PushWork:
+            memory.store(GuestAddress{arg(1)},32,first);
+            replacement=static_cast<std::uint32_t>(arg(1)-list.value);
+            if(op==Operation::PushWork)replacement|=first & flush;
+            break;
+        case Operation::PopFree:
+            replacement=static_cast<std::uint32_t>(memory.load(entry_at(first),32));
+            break;
+        case Operation::Flush: replacement=first|flush;break;
+        case Operation::TakeWork: break;
+        case Operation::None: throw std::logic_error("無效的 WoW64 清單操作");
+        }
+        // 計數器與相對偏移一起比較，辨識已被取出再放回的節點。
+        const auto next=((observed+UINT64_C(0x100000000)) & UINT64_C(0xffffffff00000000)) | replacement;
+        const auto actual=memory.atomic_rmw(list,64,GuestMemory::AtomicRmw::CompareExchange,next,observed);
+        if(actual!=observed){observed=actual;continue;}
+        if(op==Operation::PopFree){
+            const auto entry=entry_at(first);
+            memory.store(entry,32,0);
+            return entry.value;
+        }
+        if(op!=Operation::TakeWork)return 1;
+        memory.store(GuestAddress{arg(1)},8,first>>31);
+        std::uint32_t previous=0;
+        for(auto offset=first & ~flush;offset & ~flush;){
+            const auto entry=entry_at(offset);
+            const auto link=static_cast<std::uint32_t>(memory.load(entry,32));
+            memory.store(entry,32,previous);
+            previous=offset;
+            offset=link;
+        }
+        return previous?entry_at(previous).value:0;
+    }
+}
 }
 std::span<const WindowsServiceDescriptor> ntdll_table_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
@@ -23,13 +75,22 @@ std::span<const WindowsServiceDescriptor> ntdll_table_service_descriptors(){
         {"ntdll.dll","RtlWow64GetThreadContext",2},{"ntdll.dll","RtlWow64SetThreadContext",2},{"ntdll.dll","RtlWow64SuspendThread",2},
         {"ntdll.dll","WinSqmIsOptedIn",0},{"ntdll.dll","WinSqmStartSession",3,0,0,0x6},{"ntdll.dll","WinSqmEndSession",1},
         {"ntdll.dll","WinSqmIncrementDWORD",3,0,0,0x6},{"ntdll.dll","WinSqmSetDWORD",3,0,0,0x6},{"ntdll.dll","WinSqmSetIfMaxDWORD",3,0,0,0x6},
-    };return table;
+    };
+    static constexpr auto descriptors=[]{
+        std::array<WindowsServiceDescriptor,std::size(table)+std::size(wow64_work_list::entries)> all{};
+        auto dest=std::copy(std::begin(table),std::end(table),all.begin());
+        for(const auto& entry:wow64_work_list::entries)*dest++={"ntdll.dll",entry.symbol,entry.arguments};
+        return all;
+    }();
+    return descriptors;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_ntdll_tables(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
     const auto done=[&](std::uint64_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
     const auto u32=[&](unsigned index){return static_cast<std::uint32_t>(arg(index));};
     const auto host=[&](std::string_view symbol,std::initializer_list<std::uint64_t> args){return nested_service(state,memory,"kernel32.dll",symbol,args);};
+    const auto work=wow64_work_list::operation(name);
+    if(work!=wow64_work_list::Operation::None)return done(update_wow64_work_list(memory,arg,work));
     try{
         if(name.starts_with("WinSqm")){
             // 遙測（SQM）沒有加入：WinSqmIsOptedIn 為 FALSE，StartSession 不建立工作階段（NULL），其餘記錄呼叫不保存資料。

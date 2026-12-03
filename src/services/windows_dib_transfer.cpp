@@ -194,13 +194,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_dib_transfer(GuestState& st
             return std::nullopt;
         }
         if(symbol=="NtGdiIcmBrushInfo"){
-            const auto pattern=gui_.brush_patterns.find(arg(1));
-            if(pattern!=gui_.brush_patterns.end() && d(7)<=1){
-                const auto dib=gui_.brush_dib_patterns.find(arg(1));
-                const auto usage=dib==gui_.brush_dib_patterns.end()?0U:static_cast<unsigned>(dib->second[0]);
+            const auto* pattern=gui_.brush_pattern(arg(1));
+            if(pattern && d(7)<=1){
+                const auto kind=gui_.brush_pattern_usage(arg(1));
+                const auto usage=kind==GuiState::bitmap_pattern_usage?0U:kind;
                 if(arg(6))memory.check(GuestAddress{arg(6)},4,Access::Write);
                 if(!d(7)){
-                    query_brush_dib(memory,pattern->second,usage,arg(2),arg(3),arg(4),arg(5));
+                    query_brush_dib(memory,*pattern,usage,arg(2),arg(3),arg(4),arg(5));
                     if(arg(6))memory.store(GuestAddress{arg(6)},32,gdi_translated_brush(arg(1),arg(0))?1:0);
                 }else{
                     const auto dc=gui_.contexts.find(arg(0));
@@ -208,7 +208,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_dib_transfer(GuestState& st
                     if(!arg(3) || !arg(4))throw DibError{87};
                     if(arg(5))memory.check(GuestAddress{arg(5)},4,Access::Write);
                     const auto format=dib_format(memory,arg(2),0,true);
-                    if(format.width!=pattern->second.width || format.height!=pattern->second.height)throw DibError{87};
+                    if(format.width!=pattern->width || format.height!=pattern->height)throw DibError{87};
                     const auto length=format.stride*format.height;
                     if(memory.load(GuestAddress{arg(4)},32)<length)throw DibError{122};
                     auto converted=dib_band(memory,arg(3),format,format.height);
@@ -331,7 +331,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_dib_transfer(GuestState& st
                         const GuiRect dest{coordinate(dx),coordinate(dy),coordinate(dx+width),coordinate(dy+dh)};
                         const GuiRect source{sx,coordinate(y0-band_start),coordinate(static_cast<std::int64_t>(sx)+sw),coordinate(y1-band_start)};
                         const auto src=make_hardware_raster(band.width,band.height,band.pixels);
-                        const auto pattern=pattern_used?gdi_brush_raster(handle,arg(0),brush):nullptr;
+                        const auto pattern=pattern_used?gdi_brush_raster(memory,handle,arg(0),brush):nullptr;
                         auto target=dc->second;
                         if(!stretch){
                             target.stretch_mode=3;

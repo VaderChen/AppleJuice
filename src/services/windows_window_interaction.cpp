@@ -33,7 +33,7 @@ void trace_move_size(const char* stage,std::uint64_t id,std::uint64_t thread,std
 }
 }
 std::span<const WindowsServiceDescriptor> gui_move_size_service_descriptors(){
-    static constexpr WindowsServiceDescriptor table[]{{"internal-window-interaction","ReadMessage",4}};return table;
+    static constexpr WindowsServiceDescriptor table[]{{"internal-window-interaction","ReadMessage",4},{"internal-window-interaction","ActivateFocus",1}};return table;
 }
 std::uint64_t WindowsServices::gui_root_window(std::uint64_t handle)const {
     for(unsigned depth=0;depth<64;++depth){const auto window=gui_.windows.find(handle);if(window==gui_.windows.end())return 0;
@@ -81,6 +81,10 @@ std::vector<GuestCallback> WindowsServices::activate_gui_window(std::uint64_t ha
         notify(handle,0x86,1,previous);
         notify(handle,6,(mouse?2U:1U)|(current!=gui_.windows.end() && current->second.show_command==2?0x10000U:0U),previous);
     }
+    // 啟用通知送完後，焦點若不在新的作用中視窗內就設到該視窗（Windows 的啟用流程本身會做，不依賴視窗程序把 WM_ACTIVATE 交給
+    // DefWindowProc）。自行處理 WM_ACTIVATE 且每幀以 GetFocus 判斷是否接受輸入的程式，少了這一步永遠讀不到輸入。
+    // 視窗程序已在通知中把焦點設給自己或子視窗時不再變更（由 ActivateFocus 在回呼當下判斷）。
+    if(previous!=handle && handle && gui_.windows.contains(handle))callbacks.push_back({resolve("internal-window-interaction","ActivateFocus").value,{handle}});
     if(handle){raise_gui_window(handle);if(native && native_gui_){native_gui_->activate(handle);if(gui_root_window(gui_.focus)==handle)native_gui_->focus(gui_.focus);}}
     return callbacks;
 }
@@ -195,6 +199,12 @@ void WindowsServices::discard_gui_move_size(GuestMemory& memory,const GuestState
 }
 std::optional<std::uint32_t> WindowsServices::invoke_gui_move_size(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall call(state,memory,service);
+    if(service.symbol=="ActivateFocus"){
+        const auto handle=call(0);const auto window=gui_.windows.find(handle);
+        if(window==gui_.windows.end() || gui_.active!=handle || window->second.show_command==2 || gui_root_window(gui_.focus)==handle){
+            call.return_to(state,0);return std::nullopt;}
+        return invoke_gui_support(state,memory,{"user32.dll","SetFocus",1});
+    }
     if(runtime_.callbacks.empty() || runtime_.callbacks.back().continuation!=Continuation::GuiMoveSize || gui_move_size_interrupted(runtime_.callbacks.back().value)){call.return_to(state,UINT32_MAX);return std::nullopt;}
     return invoke_gui(state,memory,{"user32.dll","GetMessageW",4});
 }

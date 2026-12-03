@@ -151,8 +151,11 @@ struct D3D11DrawCache {
 // 延遲內容的繪製快照池：錄製時從池中取一份快取物件，就地增量更新後直接當作唯讀快照交給命令清單（不再每次配置並複製約 70 KB）；
 // 命令清單釋放最後一個引用時物件回到池尾。先進先出，下一幀第 i 次繪製多半拿到上一幀第 i 次用過的物件，增量最少。
 // 池中物件仍持有上次綁定的資源引用，所以設上限；超過時直接釋放。X64ARM_D3D11_DEFERRED_DRAW_POOL=0 回到每次複製。
+// 上限 2026-12-01 由 512 提高到 4096：Persona 5 Royal 把整個場景錄在延遲內容上（每幀約 3,200 次繪製），超過上限的每次繪製都要
+// 新建並銷毀一份約 70 KB 的快照（每次約 5 µs、每幀 17 ms）。X64ARM_D3D11_DEFERRED_DRAW_POOL_LIMIT=<個數> 調整。
 struct D3D11DeferredDrawPool {
-    static constexpr std::size_t limit=512;
+    static inline const std::size_t limit=[] {const auto* text=std::getenv("X64ARM_D3D11_DEFERRED_DRAW_POOL_LIMIT");
+        const auto value=text && *text?std::strtoull(text,nullptr,10):4096ULL;return static_cast<std::size_t>(std::clamp<unsigned long long>(value,1,65536));}();
     std::mutex mutex;std::deque<std::unique_ptr<D3D11DrawCache>> free;
     std::unique_ptr<D3D11DrawCache> acquire(){
         {std::lock_guard lock(mutex);if(!free.empty()){auto cache=std::move(free.front());free.pop_front();return cache;}}
@@ -747,7 +750,49 @@ bool WindowsServices::d3d11_local_eligible(const GuestState& state,GuestMemory& 
     const auto symbol=service.symbol;
     // 延遲命令清單的完成與重播（以及命令清單物件的引用計數）：協調者本地可配置／釋放 heap、立即銷毀物件，與本地 Create* 相同；
     // worker 上依下方條件完成（Fire Strike 每秒數千次，原本每次全停約 60 µs）。
-    if(symbol=="QueryInterface")return false;
+    // GetImmediateContext：立即內容物件已存在時只加參考計數並回傳指標（Persona 5 Royal 每幀一次，原本每次全體靜止約 6～8 ms）；
+    // 尚未建立時要配置物件，交回完整路徑。輸出頁不可為寫入時複製頁。
+    if(symbol=="GetImmediateContext"){
+        static const bool local_qi=[] {const auto* value=std::getenv("X64ARM_D3D11_LOCAL_QI");return !value || std::string_view(value)!="0";}();
+        if(!local_qi)return false;
+        const WindowsCall call(state,memory,service);
+        const auto self=d3d11_->objects.find_fast(call(0));
+        if(self==d3d11_->objects.end() || self->second.kind!=Kind::Device || !self->second.identity)return false;
+        const auto out=call(1);
+        if(!out || memory.is_copy_on_write(GuestAddress{out}) || memory.is_copy_on_write(GuestAddress{out+7}))return false;
+        for(const auto& [pointer,item]:d3d11_->objects){(void)pointer;
+            if(item.kind==Kind::Context && item.identity && !item.identity->context_type && item.identity->device==self->second.identity->root)return true;}
+        return false;
+    }
+    // QueryInterface：查詢貼圖／緩衝「自己的」介面（ID3D11Texture2D、ID3D11Buffer、ID3D11Resource）且該介面早已建立時，只加參考計數並
+    // 回傳同一個指標，不配置也不建立包裝物件。Persona 5 Royal 標題每幀約 450 次，原本每次全體靜止。其餘（別種介面、D3D10、DXGI 層、
+    // 尚未建立的介面）照舊交回完整路徑。X64ARM_D3D11_LOCAL_QI=0 關閉。
+    if(symbol=="QueryInterface"){
+        static const bool local_qi=[] {const auto* value=std::getenv("X64ARM_D3D11_LOCAL_QI");return !value || std::string_view(value)!="0";}();
+        if(!local_qi)return false;
+        const WindowsCall call(state,memory,service);
+        // 診斷 X64ARM_TRACE_D3D11_QI=1：本地資格的拒絕原因（0 找不到物件 1 D3D10／效果池 2 DXGI 層 3 介面指標與身分種類不同 4 介面未建立
+        // 5 輸出頁為寫入時複製 6 其他種類或 IID 7 通過），每 4000 次列一次累計。
+        static const bool trace_qi=std::getenv("X64ARM_TRACE_D3D11_QI")!=nullptr;
+        const auto verdict=[&](unsigned reason,bool accepted){
+            if(trace_qi){static std::atomic<std::uint64_t> counts[8]{},total{};counts[reason].fetch_add(1,std::memory_order_relaxed);
+                if(!(total.fetch_add(1,std::memory_order_relaxed)%4000)){std::fprintf(stderr,"[d3d11_qi_local]");for(unsigned n=0;n<8;++n)std::fprintf(stderr," r%u=%llu",n,static_cast<unsigned long long>(counts[n].load(std::memory_order_relaxed)));std::fprintf(stderr,"\n");}}
+            return accepted;};
+        const auto self=d3d11_->objects.find_fast(call(0));
+        if(self==d3d11_->objects.end() || !self->second.identity)return verdict(0,false);
+        const auto& id=*self->second.identity;
+        if(id.api10 || id.effect_is_pool)return verdict(1,false);
+        if(id.dxgi_layer)return verdict(2,false);
+        if(id.kind!=self->second.kind)return verdict(3,false);
+        if(!id.interfaces.contains(id.kind))return verdict(4,false);
+        // 輸出指標所在頁不可是寫入時複製頁（共用映射鎖下不能私有化）。
+        const auto out=call(2);
+        if(!out || memory.is_copy_on_write(GuestAddress{out}) || memory.is_copy_on_write(GuestAddress{out+7}))return verdict(5,false);
+        const auto guid=read_guid(memory,call(1));
+        if(id.kind==Kind::Texture && (guid==IID_ID3D11Texture2D || guid==IID_ID3D11Resource))return verdict(7,true);
+        if(id.kind==Kind::BufferObject && (guid==IID_ID3D11Buffer || guid==IID_ID3D11Resource))return verdict(7,true);
+        return verdict(6,false);
+    }
     // worker 上：FinishCommandList 只取預備槽建立命令清單物件（vtable 已快取、至少 6 個槽且頁面不是寫入時複製頁），
     // ExecuteCommandList 只在立即內容重播；釋放進延後清單。X64ARM_D3D11_COMMAND_LIST_WORKER=0 交回協調者本地路徑。
     if((symbol=="FinishCommandList" || symbol=="ExecuteCommandList") && !coordinator){
@@ -932,6 +977,18 @@ bool WindowsServices::d3d11_local_eligible(const GuestState& state,GuestMemory& 
     if(device->second.identity->protected_threads && device->second.identity->lock_address){d3d11_local_refusal="multithread-protected";return false;}
     d3d11_local_refusal=nullptr;return true;
 }catch(const MemoryFault&){d3d11_local_refusal="fault";return false;}catch(const HostCallFault&){d3d11_local_refusal="fault";return false;}
+// 診斷 X64ARM_TRACE_D3D11_LOCAL_REFUSAL=1：協調者本地 D3D11 路徑拒絕（之後走全體靜止）的方法與原因統計，每 500 次列出前幾名。
+namespace detail {
+void d3d11_note_local_refusal(std::string_view symbol){
+    static const bool trace=std::getenv("X64ARM_TRACE_D3D11_LOCAL_REFUSAL")!=nullptr;
+    if(!trace)return;
+    static std::mutex mutex;static std::map<std::string,std::uint64_t> counts;static std::uint64_t total=0;const std::lock_guard lock(mutex);
+    ++counts[std::string(symbol)+":"+(d3d11_local_refusal?d3d11_local_refusal:"eligible")];
+    if(!(++total%500)){std::vector<std::pair<std::uint64_t,std::string>> rows;for(const auto& [k,v]:counts)rows.emplace_back(v,k);std::sort(rows.rbegin(),rows.rend());
+        std::string line;for(std::size_t n=0;n<std::min<std::size_t>(rows.size(),10);++n)line+=" "+rows[n].second+"="+std::to_string(rows[n].first);
+        std::fprintf(stderr,"[d3d11_local_refusal]%s\n",line.c_str());}
+}
+}
 GraphicsMutex& WindowsServices::graphics_mutex() noexcept {static GraphicsMutex value;return value;}
 bool WindowsServices::dxgi_guest_layers() const noexcept {
     return d3d11_ && d3d11_->guest_device_layer.load(std::memory_order_relaxed);
@@ -1601,6 +1658,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
             else if(id->kind==Kind::Adapter)supported=dxgi_adapter_guid(guid) || guid==IID_IDXGIObject;
 #include "d3d11_graphics_query.inc"
             if(resource_kind(id->kind) && (guid==IID_IDXGIResource || guid==IID_IDXGIDeviceSubObject || guid==IID_IDXGIObject)){target=Kind::DxgiResource;supported=true;}
+            // 診斷 X64ARM_TRACE_D3D11_QI=1：依（物件種類、IID 前 8 位元組、是否支援、介面是否已建立）統計 QueryInterface，每 2000 次列出前幾名。
+            if(static const bool trace_qi=std::getenv("X64ARM_TRACE_D3D11_QI")!=nullptr;trace_qi){
+                static std::mutex trace_mutex;static std::map<std::string,std::uint64_t> counts;static std::uint64_t total=0;const std::lock_guard lock(trace_mutex);
+                char key[96];std::snprintf(key,sizeof key,"kind=%d target=%d iid=%016llx supported=%d cached=%d",static_cast<int>(id->kind),static_cast<int>(target),
+                    static_cast<unsigned long long>(memory.load(GuestAddress{arg(1)},64)),supported?1:0,supported && source->interfaces.contains(target)?1:0);
+                ++counts[key];
+                if(!(++total%2000)){std::vector<std::pair<std::uint64_t,std::string>> rows;for(const auto& [k,v]:counts)rows.emplace_back(v,k);std::sort(rows.rbegin(),rows.rend());
+                    for(std::size_t n=0;n<std::min<std::size_t>(rows.size(),6);++n)std::fprintf(stderr,"[d3d11_qi] %llu %s\n",static_cast<unsigned long long>(rows[n].first),rows[n].second.c_str());}
+            }
             if(!supported){
                 result=no_interface;
                 if(id->dxgi_layer){

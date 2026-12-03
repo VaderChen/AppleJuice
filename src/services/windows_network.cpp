@@ -6,6 +6,9 @@
 #include "icmp_echo.hpp"
 #include "socket_address_text.hpp"
 #include "socket_database.hpp"
+#include "socket_transport_catalog.hpp"
+#include "x64arm/registry_store.hpp"
+#include "token_elevation.hpp"
 #include "ntds_target_spn.hpp"
 #include "dns_query.hpp"
 #include "socket_message.hpp"
@@ -73,8 +76,7 @@ bool socket_urgent_ready(int fd){
 int host_family(unsigned family) {return family==2?AF_INET:family==23?AF_INET6:family==0?AF_UNSPEC:-1;}
 unsigned guest_family(int family) {return family==AF_INET?2U:family==AF_INET6?23U:0U;}
 constexpr std::array<std::uint32_t,4> socket_provider_id{0x53eaf460,0x4f693da2,0x29c67d91,0x05b47ade};
-struct SocketProtocol {unsigned family,type,protocol,catalog;};
-constexpr std::array<SocketProtocol,4> socket_protocols{{{2,1,6,1},{2,2,17,2},{23,1,6,3},{23,2,17,4}}};
+using socket_namespace::SocketProtocol;
 bool socket_text_provider(const GuestMemory& memory,std::uint64_t pointer,unsigned family,bool wide){
     if(!pointer)return true;
     memory.check(GuestAddress{pointer},wide?628:372,Access::Read);
@@ -214,6 +216,11 @@ void WindowsServices::poll_network_io(GuestMemory& memory){
 bool WindowsServices::cancel_network_io(GuestMemory& memory,std::uint64_t handle,std::uint64_t thread,std::uint64_t overlapped){
     bool any=false;for(auto& io:runtime_.network.pending_accepts)if(!io.done && (!handle || io.listener==handle || io.accepted==handle) && (!thread || io.thread==thread) && (!overlapped || io.overlapped==overlapped)){io.error=995;any=true;}
     for(auto& io:runtime_.network.pending_socket_io)if(!io.done && (!handle || io.socket==handle) && (!thread || io.thread==thread) && (!overlapped || io.overlapped==overlapped)){io.error=995;any=true;}
+    if(!handle && !thread && !runtime_.network.startups){
+        bool cancelled=false;
+        for(auto& io:pending_file_io_)if(io.kind==PendingFileIo::Kind::ProviderChange && !io.done){io.result={0,995};cancelled=true;}
+        if(cancelled){any=true;poll_file_io(memory);}
+    }
     poll_network_io(memory);return any;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_network_extension(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
@@ -398,7 +405,9 @@ std::span<const WindowsServiceDescriptor> network_service_descriptors() {
         {"mswsock.dll","AcceptEx",8},{"mswsock.dll","GetAcceptExSockaddrs",8},{"mswsock.dll","ConnectEx",7},{"mswsock.dll","DisconnectEx",4},{"mswsock.dll","TransmitFile",7},
         {"ws2_32.dll","AcceptEx",8},{"ws2_32.dll","GetAcceptExSockaddrs",8},{"ws2_32.dll","WSAGetOverlappedResult",5},
         {"ws2_32.dll","WSAEnumProtocolsA",3},{"ws2_32.dll","WSAEnumProtocolsW",3},
-        {"ws2_32.dll","WSCEnumProtocols",4},{"ws2_32.dll","WSCGetProviderPath",4},
+        {"ws2_32.dll","WSCEnumProtocols",4},{"ws2_32.dll","WSCEnumProtocols32",4},{"ws2_32.dll","WSCGetProviderPath",4},
+        {"ws2_32.dll","WSCWriteProviderOrder",2,0,0,2},{"ws2_32.dll","WSCWriteProviderOrder32",2,0,0,2},
+        {"ws2_32.dll","WSAProviderConfigChange",3},
         {"ws2_32.dll","WSADuplicateSocketA",3},{"ws2_32.dll","WSADuplicateSocketW",3},{"ws2_32.dll","WSASocketA",6},{"ws2_32.dll","WSASocketW",6},{"ws2_32.dll","WSAIoctl",9},
         {"ws2_32.dll","socket",3},{"ws2_32.dll","closesocket",1},{"ws2_32.dll","bind",3},{"ws2_32.dll","connect",3},
         {"ws2_32.dll","WSAConnect",7,0,0,4},
@@ -430,12 +439,14 @@ std::span<const WindowsServiceDescriptor> network_service_descriptors() {
     };return table;
 }
 #include "windows_socket_accept.inc"
+#include "windows_socket_provider_change.inc"
 std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) {
 #include "windows_dns.inc"
 #include "windows_socket_connect_name.inc"
 #include "windows_socket_legacy.inc"
 #include "windows_socket_blocking.inc"
     if(service.symbol!="WSAEnumNetworkEvents" && service.symbol!="WSAGetLastError")++gui_.network_activity;
+    if(service.symbol=="WSAProviderConfigChange")return invoke_provider_change(state,memory,service);
     if(service.symbol=="accept" || service.symbol=="WSAAccept")return invoke_socket_accept(state,memory,service);
     if(service.symbol.starts_with("WSALookupService") || service.symbol.starts_with("WSASetService") || service.symbol.starts_with("WSAEnumNameSpaceProviders") ||
        service.symbol.starts_with("WSAInstallServiceClass") || service.symbol=="WSARemoveServiceClass" || service.symbol.starts_with("WSAGetServiceClass") ||
@@ -567,7 +578,44 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
     const auto sint=[&](unsigned i){return std::bit_cast<std::int32_t>(u32(i));};
     const bool socket_result=symbol=="socket" || symbol.starts_with("WSASocket") || symbol=="accept";
     const bool pointer_result=host_lookup || ntop || symbol=="inet_ntoa" || symbol=="getservbyname" || symbol=="getservbyport";
-    const bool catalog_spi=symbol=="WSCEnumProtocols" || symbol=="WSCGetProviderPath";std::uint32_t catalog_error=0;
+    const bool enum_spi=symbol=="WSCEnumProtocols" || symbol=="WSCEnumProtocols32";
+    const bool catalog_spi=enum_spi || symbol=="WSCGetProviderPath";std::uint32_t catalog_error=0;
+    const auto protocol_catalog=[&](bool catalog32){
+        if(!registry_file_.empty() && !network.external_io)throw HostCallFault("比較模式不讀取持久 Winsock 傳輸目錄");
+        RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);
+        if(transaction.error)throw MessageError{11003};
+        try{return socket_namespace::load_transport_catalog(runtime_.registry,catalog32);}
+        catch(const std::invalid_argument&){throw MessageError{11003};}
+    };
+    if(symbol=="WSCWriteProviderOrder" || symbol=="WSCWriteProviderOrder32"){
+        std::uint32_t error=0;
+        try{
+            socket_namespace::ProviderOrder order{};
+            if(!arg(0) || u32(1)!=order.size())throw MessageError{10022};
+            memory.check(GuestAddress{arg(0)},order.size()*4,Access::Read);
+            for(std::size_t i=0;i<order.size();++i)
+                order[i]=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(0)+4*i},32));
+            if(!socket_namespace::valid_provider_order(order))throw MessageError{10022};
+            initialize_tokens();
+            if(!elevated_administrator(runtime_.token_objects.at(effective_token_id())))throw MessageError{11003};
+            if(!registry_file_.empty() && !network.external_io)throw HostCallFault("比較模式不寫入持久 Winsock 傳輸目錄");
+            RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_);
+            if(transaction.error)throw MessageError{11003};
+            auto previous=runtime_.registry;
+            try{
+                socket_namespace::save_provider_order(runtime_.registry,x86_ || symbol.ends_with("32"),order);
+                if(transaction.commit())throw MessageError{11003};
+            }catch(...){runtime_.registry=std::move(previous);throw;}
+        }catch(const MessageError& failure){error=failure.code;}
+        catch(const MemoryFault&){error=10022;}
+        catch(const std::bad_alloc&){error=8;}
+        catch(const std::length_error&){error=8;}
+        catch(const std::invalid_argument&){error=11003;}
+        if(!error && std::ranges::any_of(pending_file_io_,[](const auto& io){
+            return io.kind==PendingFileIo::Kind::ProviderChange && !io.done;
+        }))poll_file_io(memory);
+        arg.return_to(state,error);return std::nullopt;
+    }
     const auto fail=[&](std::uint32_t error){if(catalog_spi)catalog_error=error;else last_error_=error;result=socket_result?UINT64_MAX:pointer_result?0:(resolve_address || resolve_name)?error:UINT32_MAX;};
     const auto retry_socket_operation=[&]{threads_.yield=true;schedule(state,memory);};
     const auto receive_error=[&](const NativeSocket& socket,int error)->std::optional<std::uint32_t>{
@@ -633,14 +681,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
         result=network.next_socket++;network.sockets.emplace(result,std::move(value));runtime_.handle_flags[result]=1;
     };
     try {
-        if(symbol=="WSAEnumProtocolsA" || symbol=="WSAEnumProtocolsW" || symbol=="WSCEnumProtocols"){
+        if(symbol=="WSAEnumProtocolsA" || symbol=="WSAEnumProtocolsW" || enum_spi){
             if(catalog_spi){if(!arg(3)){arg.return_to(state,UINT32_MAX);return std::nullopt;}memory.check(GuestAddress{arg(3)},4,Access::Write);}
             if(!catalog_spi && !network.startups)fail(10093);
             else if(!arg(2))fail(10014);
             else {const auto capacity=memory.load(GuestAddress{arg(2)},32);memory.check(GuestAddress{arg(2)},4,Access::Write);std::vector<unsigned> filter;
                 if(arg(0)){bool terminated=false;for(unsigned i=0;i<128;++i){const auto protocol=static_cast<unsigned>(memory.load(GuestAddress{arg(0)+i*4},32));if(!protocol){terminated=true;break;}filter.push_back(protocol);}if(!terminated)throw std::invalid_argument("協定過濾陣列未終止");}
                 const bool unicode=catalog_spi || wide;std::vector<std::uint8_t> bytes;unsigned count=0;
-                for(const auto& protocol:socket_protocols)if(!arg(0) || std::find(filter.begin(),filter.end(),protocol.protocol)!=filter.end()){const auto info=socket_protocol_info(protocol,unicode);bytes.insert(bytes.end(),info.begin(),info.end());++count;}
+                for(const auto& protocol:protocol_catalog(x86_ || symbol=="WSCEnumProtocols32"))if(!arg(0) || std::find(filter.begin(),filter.end(),protocol.protocol)!=filter.end()){const auto info=socket_protocol_info(protocol,unicode);bytes.insert(bytes.end(),info.begin(),info.end());++count;}
                 memory.store(GuestAddress{arg(2)},32,bytes.size());if(capacity<bytes.size())fail(10055);else if(!bytes.empty() && !arg(1))fail(10014);else {if(!bytes.empty())memory.write(GuestAddress{arg(1)},bytes);result=count;}
             }
         }else if(symbol=="WSCGetProviderPath"){
@@ -722,6 +770,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                 if(af==-1)af=static_cast<std::int32_t>(memory.load(GuestAddress{arg(3)+76},32));
                 if(type==-1)type=static_cast<std::int32_t>(memory.load(GuestAddress{arg(3)+88},32));
                 if(protocol==-1)protocol=static_cast<std::int32_t>(memory.load(GuestAddress{arg(3)+92},32));
+            }
+            // 明確的提供者由 lpProtocolInfo 指定；地址族或類型未指定時依目錄優先序選擇。
+            if((!extended || !arg(3)) && (!af || !type) && (type || protocol)){
+                for(const auto& item:protocol_catalog(x86_)){
+                    if((af && static_cast<unsigned>(af)!=item.family) ||
+                       (type && static_cast<unsigned>(type)!=item.type) ||
+                       (protocol && static_cast<unsigned>(protocol)!=item.protocol))continue;
+                    af=static_cast<int>(item.family);type=static_cast<int>(item.type);protocol=static_cast<int>(item.protocol);
+                    break;
+                }
             }
             const auto family=host_family(static_cast<unsigned>(af));
             if(extended && u32(4))fail(10022);

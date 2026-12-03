@@ -1,10 +1,13 @@
 #include "ansi_codepage.hpp"
+#include "apphelp_sdb.hpp"
+#include "sdb_write_layout.h"
+#include "windows_globalroot_path.hpp"
 #include "x64arm/windows_services.hpp"
 #include "service_callback_task.hpp"
 #include "x64arm/unicode.hpp"
 #include "x64arm/windows_api_sets.hpp"
 #include "builtin_version.hpp"
-#include "crt_library.hpp"
+#include "builtin_pe_images.hpp"
 #include <algorithm>
 #include <array>
 #include <set>
@@ -12,6 +15,12 @@
 namespace x64arm {
 std::span<const WindowsServiceDescriptor> version_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
+#define SDB_SERVICE(name,args,wide,narrow,op,form) {"apphelp.dll",#name,args,wide,0,narrow},
+#include "apphelp_sdb_exports.inc"
+#undef SDB_SERVICE
+        {"advpack.dll","GetVersionFromFile",4,0,0,0x8},{"advpack.dll","GetVersionFromFileA",4,0,0,0x8},
+        {"advpack.dll","GetVersionFromFileW",4,0,0,0x8},{"advpack.dll","GetVersionFromFileEx",4,0,0,0x8},
+        {"advpack.dll","GetVersionFromFileExA",4,0,0,0x8},{"advpack.dll","GetVersionFromFileExW",4,0,0,0x8},
         {"internal-shell-version","SHGetFileDescriptionA",5},{"internal-shell-version","SHGetFileDescriptionW",5},
         {"version.dll","GetFileVersionInfoSizeA",2},{"version.dll","GetFileVersionInfoSizeW",2},
         {"version.dll","GetFileVersionInfoA",4},{"version.dll","GetFileVersionInfoW",4},
@@ -34,12 +43,18 @@ std::size_t align4(std::size_t value){return (value+3)&~std::size_t{3};}
 std::uint64_t address(std::uint64_t base,std::size_t offset){if(offset>UINT64_MAX-base)throw VersionFailure{13};return base+offset;}
 bool equal(std::u16string_view a,std::u16string_view b){return a.size()==b.size() && std::equal(a.begin(),a.end(),b.begin(),[](char16_t x,char16_t y){return unicode_case_unit(x,false)==unicode_case_unit(y,false);});}
 struct PeReader {
-    const HostFile& file;std::uint64_t size;std::uint32_t headers{},resource_rva{},resource_size{};
+    const HostFile* file;
+    std::span<const std::uint8_t> embedded;
+    std::uint64_t size;std::uint32_t headers{},resource_rva{},resource_size{};
     struct Section {std::uint32_t rva,virtual_size,offset,size;};std::vector<Section> sections;
     std::vector<std::uint8_t> read(std::uint64_t offset,std::size_t length)const {
         if(offset>size || length>size-offset || length>1048576)throw VersionFailure{13};
+        if(!file){
+            const auto bytes=embedded.subspan(static_cast<std::size_t>(offset),length);
+            return std::vector<std::uint8_t>(bytes.begin(),bytes.end());
+        }
         std::vector<std::uint8_t> bytes(length);std::size_t at=0;
-        while(at<length){const auto result=file.read(std::span(bytes).subspan(at),offset+at);if(result.error)throw VersionFailure{result.error};if(!result.bytes)throw VersionFailure{13};at+=static_cast<std::size_t>(result.bytes);}return bytes;
+        while(at<length){const auto result=file->read(std::span(bytes).subspan(at),offset+at);if(result.error)throw VersionFailure{result.error};if(!result.bytes)throw VersionFailure{13};at+=static_cast<std::size_t>(result.bytes);}return bytes;
     }
     std::uint64_t offset(std::uint32_t rva,std::uint32_t length)const {
         if(static_cast<std::uint64_t>(rva)+length>UINT64_C(0x100000000))throw VersionFailure{13};
@@ -51,7 +66,9 @@ struct PeReader {
         }
         if(!result || *result>size || length>size-*result)throw VersionFailure{13};return *result;
     }
-    explicit PeReader(const HostFile& input,std::uint64_t length):file(input),size(length){
+    PeReader(const HostFile& input,std::uint64_t length):PeReader(&input,{},length){}
+    explicit PeReader(std::span<const std::uint8_t> image):PeReader(nullptr,image,image.size()){}
+    PeReader(const HostFile* input,std::span<const std::uint8_t> image,std::uint64_t length):file(input),embedded(image),size(length){
         if(size<64)throw VersionFailure{193};const auto dos=read(0,64);if(number(dos,0,2)!=0x5a4d)throw VersionFailure{193};
         const auto pe=number(dos,60,4);if(pe<64 || pe>size || size-pe<24)throw VersionFailure{193};
         const auto coff=read(pe,24);if(number(coff,0,4)!=0x4550)throw VersionFailure{193};
@@ -237,6 +254,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_version_install(GuestState&
 std::optional<std::uint32_t> WindowsServices::invoke_version(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     if(service.symbol.starts_with("VerFindFile") || service.symbol.starts_with("VerInstallFile"))return invoke_version_install(state,memory,service);
     const WindowsCall call(state,memory,service);const bool wide=service.symbol.ends_with('W');std::uint64_t result=0;
+    if(service.family=="apphelp.dll"){
+#include "windows_apphelp_sdb_reader.inc"
+    }
     // *Ex 版本多一個前置 dwFlags（LOCALISED 1、NEUTRAL 2、PREFETCHED 4）；版本資源只有一份語系無關的原始資料，其餘參數與舊版相同。
     const bool extended=service.symbol.starts_with("GetFileVersionInfo") && service.symbol.find("Ex")!=std::string_view::npos;
     const auto arg=[&](unsigned index){return call(index+(extended?1U:0U));};
@@ -252,11 +272,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_version(GuestState& state,G
         std::vector<std::uint8_t> bytes;
         // 與 LoadLibrary 共用 provider 命名空間；私有路徑的同名檔案仍讀其實際 PE。
         if((key.find('\\')==key.npos || key=="c:\\windows\\system32\\"+name) && builtin_module(name)){
-            const auto host=windows_api_set_host(name);if(host!=name)name=host;
-            if(name.starts_with("api-ms-win-crt-"))name="ucrtbase.dll";
-            if(name!="kernel32.dll" && name!="wsock32.dll" && !crt_library(name) &&
-               !std::any_of(runtime_service_descriptors().begin(),runtime_service_descriptors().end(),[&](const auto& item){return item.family==name;}))throw VersionFailure{126};
-            bytes=builtin_version_info(name);
+            const auto host=api_set_target(key,memory,&state).value_or(windows_api_set_host(name));
+            if(host.empty())throw VersionFailure{126};
+            if(host!=name)name=host;
+            const auto embedded=detail::builtin_pe_bytes(name,x86_);
+            bytes=embedded.empty()?builtin_version_info(name):PeReader(embedded).version();
         }else {
             OpenHostFile opened;opened.error=2;
             for(const auto& candidate:candidates){opened=filesystem_.open_reader(utf16_to_utf8(candidate),runtime_.application_source,utf16_to_utf8(runtime_.application_directory));if(!opened.error)break;if(opened.error!=2 && opened.error!=3)break;}
@@ -265,7 +285,29 @@ std::optional<std::uint32_t> WindowsServices::invoke_version(GuestState& state,G
         return bytes;
     };
     try {
-        if(service.family=="internal-shell-version"){
+        if(service.family=="advpack.dll"){
+            // 兩個輸出都是必填 DWORD。檔案或所求欄位不存在時，回傳 S_OK 並留下零值。
+            memory.store(GuestAddress{arg(2)},32,0);
+            memory.store(GuestAddress{arg(1)},32,0);
+            if(!arg(0))throw VersionFailure{87};
+            auto path=text(arg(0));
+            if(path.empty())throw VersionFailure{161};
+            if(path.size()>259)path.resize(259);
+            const auto bytes=read_version(path);
+            const auto root=parse_version(bytes);
+            if(arg(3)){
+                if(root.length){
+                    memory.store(GuestAddress{arg(1)},32,number(bytes,root.value+8,4));
+                    memory.store(GuestAddress{arg(2)},32,number(bytes,root.value+12,4));
+                }
+            }else{
+                const auto* translations=query(root,u"\\VarFileInfo\\Translation");
+                if(translations && translations->length>=4){
+                    memory.store(GuestAddress{arg(1)},32,number(bytes,translations->value,2));
+                    memory.store(GuestAddress{arg(2)},32,number(bytes,translations->value+2,2));
+                }
+            }
+        }else if(service.family=="internal-shell-version"){
             if(!arg(0) || !arg(4))throw VersionFailure{87};
             const auto path=text(arg(0));
             if(path.empty())throw VersionFailure{161};

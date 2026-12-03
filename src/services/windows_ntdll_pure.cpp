@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <zlib.h>
 
 // ntdll 的純運算 Rtl 家族：記憶體、計數字串（STRING／UNICODE_STRING）、整數轉換、GUID、位元圖、LUID、TIME_FIELDS、
 // 亂數、CRC32、MD4／MD5／SHA-1 訊息摘要、自訂字碼頁表（CPTABLEINFO）與 PE 映像輔助。全部在宿主端直接讀寫客體記憶體，不經客體回呼；ANSI／OEM 與引擎其他轉碼相同使用 UTF-8。
@@ -45,8 +46,6 @@ std::optional<std::uint64_t> days_from_civil(std::uint64_t year,unsigned month,u
     std::uint64_t days=146097*((year-1601)/400);for(auto y=year-(year-1601)%400;y<year;++y)days+=leap(y)?366:365;
     for(unsigned m=1;m<month;++m)days+=month_days(year,m);return days+day-1;
 }
-std::uint32_t crc32_table_value(std::uint32_t index){std::uint32_t c=index;for(int k=0;k<8;++k)c=c&1U?0xedb88320U^(c>>1):c>>1;return c;}
-const std::array<std::uint32_t,256>& crc32_table(){static const auto table=[]{std::array<std::uint32_t,256> t{};for(std::uint32_t i=0;i<256;++i)t[i]=crc32_table_value(i);return t;}();return table;}
 // RtlUniform：Microsoft 文件記載的線性同餘產生器，結果在 [0, MAXLONG-1]。
 std::uint32_t uniform_next(std::uint32_t& seed){
     const auto value=static_cast<std::uint32_t>((static_cast<std::uint64_t>(seed)*0x7fffffedULL+0x7fffffc3ULL)%0x7fffffffULL);seed=value;return value;
@@ -770,10 +769,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_pure(GuestState& stat
         }
         if(name=="RtlComputeCrc32"){
             // (ULONG InitialCrc, PUCHAR Buffer, INT Length)：IEEE 802.3 CRC-32（反射多項式 0xEDB88320），可串接計算。
-            const auto length=static_cast<std::int32_t>(u32(2));std::uint32_t crc=~u32(0);
-            if(length>0){std::vector<std::uint8_t> data(static_cast<std::size_t>(length));memory.read(GuestAddress{arg(1)},data);
-                const auto& table=crc32_table();for(const auto b:data)crc=table[(crc^b)&0xffU]^(crc>>8);}
-            return done(~crc);
+            const auto length=static_cast<std::int32_t>(u32(2));
+            auto crc=u32(0);
+            if(length>0){
+                const auto address=arg(1);
+                memory.check(GuestAddress{address},static_cast<std::size_t>(length),Access::Read);
+                for(std::size_t offset=0;offset<static_cast<std::size_t>(length);){
+                    const auto bytes=memory.readable_prefix(GuestAddress{address+offset},static_cast<std::size_t>(length)-offset);
+                    crc=static_cast<std::uint32_t>(::crc32(crc,bytes.data(),static_cast<uInt>(bytes.size())));
+                    offset+=bytes.size();
+                }
+            }
+            return done(crc);
         }
         // PE 映像：只讀客體記憶體，驗證 MZ／PE 簽章。
         const auto nt_header=[&](std::uint64_t base)->std::uint64_t{

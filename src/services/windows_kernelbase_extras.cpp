@@ -14,10 +14,40 @@
 #include <atomic>
 
 namespace x64arm {
+namespace {
+bool valid_api_query_name(std::string_view name){
+    if(!name.ends_with(".dll"))return false;
+    name.remove_suffix(4);
+    if(!windows_api_set_name(name))return false;
+    name.remove_prefix(4);
+    const auto group=name.find('~');
+    const auto label=[](std::string_view part,bool grouped){
+        if(part.empty() || part.front()=='-' || part.back()=='-' || part.find("--")!=part.npos)return false;
+        return std::all_of(part.begin(),part.end(),[grouped](char c){
+            return (c>='a' && c<='z') || (c>='0' && c<='9') || c=='-' || (grouped && c=='_');
+        });
+    };
+    if(group!=name.npos && !label(name.substr(group+1),true))return false;
+    const auto base=name.substr(0,group);
+    if(!label(base,false))return false;
+    const auto level=base.rfind("-l");
+    if(level==base.npos || level+2==base.size() || base[level+2]<'0' || base[level+2]>'9')return true;
+    auto version=base.substr(level+2);
+    for(unsigned field=0;field<3;++field){
+        const auto end=version.find('-');
+        const auto digits=version.substr(0,end);
+        if(digits.empty() || !std::all_of(digits.begin(),digits.end(),[](char c){return c>='0' && c<='9';}))return false;
+        if(end==version.npos)return field==2;
+        version.remove_prefix(end+1);
+    }
+    return false;
+}
+}
 std::span<const WindowsServiceDescriptor> kernelbase_extra_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"kernel32.dll","VirtualAllocFromApp",4,0,0,0xc},{"kernel32.dll","VirtualProtectFromApp",4,0,0,0x4},
-        {"kernel32.dll","IsApiSetImplemented",1},{"kernel32.dll","StrCpyNXA",3,0,0,0x4},{"kernel32.dll","StrCpyNXW",3,0,0,0x4},
+        {"kernel32.dll","IsApiSetImplemented",1},{"kernel32.dll","GetApiSetModuleBaseName",4},
+        {"kernel32.dll","StrCpyNXA",3,0,0,0x4},{"kernel32.dll","StrCpyNXW",3,0,0,0x4},
         {"kernel32.dll","QueryIoRingCapabilities",1},{"kernel32.dll","IsIoRingOpSupported",2},{"kernel32.dll","CreateIoRing",5,0x2},{"kernel32.dll","GetIoRingInfo",2},
         {"kernel32.dll","SubmitIoRing",4},{"kernel32.dll","CloseIoRing",1},{"kernel32.dll","PopIoRingCompletion",2},{"kernel32.dll","SetIoRingCompletionEvent",2},
         // x86 以值傳遞的 IORING_HANDLE_REF 佔 2 格、IORING_BUFFER_REF 佔 3 格、UINT64 佔 2 格：wide 位元補足清除格數，引數於實作中自堆疊解析。
@@ -74,17 +104,42 @@ std::optional<std::uint32_t> WindowsServices::invoke_kernelbase_extras(GuestStat
         }else if(name=="VirtualProtectFromApp"){
             if(static_cast<std::uint32_t>(arg(2))&0xc0U){last_error_=87;result=0;}
             else result=api("kernel32.dll","VirtualProtect",{arg(0),arg(1),arg(2),arg(3)});
-        }else if(name=="IsApiSetImplemented"){
+        }else if(name=="IsApiSetImplemented" || name=="GetApiSetModuleBaseName"){
+            const bool query=name=="GetApiSetModuleBaseName";
+            std::string contract;
             if(arg(0)){
-                auto contract=read_ansi(memory,arg(0),256);
+                try {contract=read_ansi(memory,arg(0),query?32767:256);}
+                catch(const HostCallFault&){contract.clear();}
                 for(auto& c:contract)if(c>='A' && c<='Z')c=static_cast<char>(c+32);
                 if(!contract.ends_with(".dll"))contract+=".dll";
-                const auto host=windows_api_set_host(contract);
-                result=(contract.starts_with("api-ms-") || contract.starts_with("ext-ms-")) && host!=contract && builtin_module(host)?1U:0U;
             }
-
+            const auto* entry=windows_api_set_contract(contract);
+            if(!query)result=entry && builtin_module(contract);
+            else{
+                const auto capacity=static_cast<std::uint32_t>(arg(1));
+                const auto output=arg(2),length=arg(3);
+                if(output && capacity)memory.store(GuestAddress{output},16,0);
+                const auto host=entry?windows_api_set_provider(*entry):std::string_view{};
+                if(!entry && !valid_api_query_name(contract))result=0xd000000dU;
+                else if(host.empty())result=0x800710d8U;
+                else{
+                    const auto required=static_cast<std::uint32_t>(host.size()+1);
+                    if(capacity<required || capacity>32767){
+                        if(length)memory.store(GuestAddress{length},32,required);
+                        result=0x8007007aU;
+                    }else if(!output)result=0x80004003U;
+                    else{
+                        memory.check(GuestAddress{output},2U*required,Access::Write);
+                        if(length)memory.store(GuestAddress{length},32,required);
+                        memory.write(GuestAddress{output},utf16_bytes(std::u16string(host.begin(),host.end())));
+                    }
+                }
+            }
         }
-    }catch(const MemoryFault&){last_error_=998;result=0;}
+    }catch(const MemoryFault&){
+        if(name=="GetApiSetModuleBaseName")result=0x80004003U;
+        else{last_error_=998;result=0;}
+    }
     arg.return_to(state,result);return std::nullopt;
 }
 }

@@ -73,29 +73,22 @@ KmtQueuePacket enqueue_kmt_barrier(std::span<const std::shared_ptr<void>> queues
     id<MTLSharedEvent> event=[first->queue.device newSharedEvent];
     if(!event)return {};
     auto gate=std::make_shared<MetalKmtGate>(event);
-    auto reached=std::make_shared<std::atomic<bool>>(false);
-    auto failed=std::make_shared<std::atomic<bool>>(false);
-    auto remaining=std::make_shared<std::atomic<std::size_t>>(queues.size());
+    auto arrivals=std::make_shared<MetalKmtArrivals>(queues.size());
     for(std::size_t i=0;i<queues.size();++i){
         auto storage=std::static_pointer_cast<MetalKmtStorage>(queues[i]);
         id<MTLCommandQueue> queue=storage->queue;
         dispatch_async(storage->submission,kmt_submission_block(ranks.empty()?0:ranks[i],^{@autoreleasepool{
             id<MTLCommandBuffer> arrival=[queue commandBuffer];
             id<MTLCommandBuffer> barrier=[queue commandBuffer];
-            const auto arrive=^(bool success){
-                if(!success)failed->store(true,std::memory_order_release);
-                if(remaining->fetch_sub(1,std::memory_order_acq_rel)==1)
-                    reached->store(true,std::memory_order_release);
-            };
-            if(!arrival || !barrier){arrive(false);return;}
+            if(!arrival || !barrier){arrivals->arrive(false);return;}
             [barrier encodeWaitForEvent:event value:1];
-            if(at_submission)[arrival addScheduledHandler:^(id<MTLCommandBuffer> scheduled){arrive(scheduled.status!=MTLCommandBufferStatusError);}];
-            else [arrival addCompletedHandler:^(id<MTLCommandBuffer> completed){arrive(completed.status==MTLCommandBufferStatusCompleted);}];
+            if(at_submission)[arrival addScheduledHandler:^(id<MTLCommandBuffer> scheduled){arrivals->arrive(scheduled.status!=MTLCommandBufferStatusError);}];
+            else [arrival addCompletedHandler:^(id<MTLCommandBuffer> completed){arrivals->arrive(completed.status==MTLCommandBufferStatusCompleted);}];
             [arrival commit];
             [barrier commit];
         }}));
     }
-    return {std::move(reached),std::move(failed),std::move(gate)};
+    return {{arrivals,&arrivals->reached},{arrivals,&arrivals->failed},std::move(gate)};
 }}
 
 static KmtCommandContext kmt_storage(const std::shared_ptr<MetalKmtStorage>& storage,id<MTLDevice> device,std::size_t bytes){

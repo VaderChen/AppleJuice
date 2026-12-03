@@ -15,6 +15,16 @@ const auto append_text=[&](property_set::Bytes& record,unsigned type,std::uint64
     const auto start=record.size();
     record.resize(start+4);
     if(!pointer)return;
+    // IPropertyStorage 的 ANSI 集直接接收該集字碼頁的 VT_LPSTR 位元組。
+    // Unicode 集及獨立的 StgConvert* 仍從程序 ANSI 字串轉換成指定的序列化格式。
+    if(type==30 && page!=1200 && service.family=="internal-prop-storage"){
+        const auto bytes=read_ansi(m,pointer);
+        store_dword(record,start,bytes.size()+1);
+        record.insert(record.end(),bytes.begin(),bytes.end());
+        record.push_back(0);
+        record.resize((record.size()+3)&~size_t{3});
+        return;
+    }
     std::u16string text;
     if(type==30)text=ansi_to_utf16_lossy(read_ansi(m,pointer));
     else if(type==31)text=read_utf16(m,GuestAddress{pointer});
@@ -41,6 +51,13 @@ const auto unpack_text=[&](std::span<const std::uint8_t> record,size_t& pos,unsi
     const size_t bytes=count*(type==31?2U:1U),padded=(bytes+3)&~size_t{3};
     if(padded>record.size()-pos)throw property_set::Invalid{};
     auto data=record.subspan(pos,bytes);pos+=padded;
+    if(type==30 && page!=1200 && service.family=="internal-prop-storage"){
+        if(data.back())throw property_set::Invalid{};
+        const auto address=co_await allocate_value(bytes);
+        if(!address)throw std::bad_alloc{};
+        m.write(GuestAddress{address},data);
+        co_return address;
+    }
     std::u16string text;
     if(type==31 || page==1200){
         if(bytes%2 || property_set::read(data,bytes-2,2))throw property_set::Invalid{};

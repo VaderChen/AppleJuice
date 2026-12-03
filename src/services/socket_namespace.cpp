@@ -2,6 +2,7 @@
 #include "x64arm/unicode.hpp"
 #include "x64arm/network.hpp"
 #include "socket_database.hpp"
+#include "socket_transport_catalog.hpp"
 #include <arpa/inet.h>
 #include <algorithm>
 #include <chrono>
@@ -137,6 +138,36 @@ void save_categories(RegistryState& state,const std::vector<ApplicationCategory>
     if(items.size()>4096)throw std::length_error("LSP 類別目錄容量不足");std::vector<std::uint8_t> bytes;number(bytes,UINT64_C(0x31504c5341523458),8);number(bytes,items.size(),4);
     for(const auto& item:items){text(bytes,item.path);text(bytes,item.extra);number(bytes,item.categories,4);}
     store(state,machine_index,u"categories",std::move(bytes));
+}
+bool valid_provider_order(const ProviderOrder& order){
+    return std::ranges::is_permutation(order,default_protocols,{},std::identity{},&SocketProtocol::catalog);
+}
+TransportCatalog load_transport_catalog(const RegistryState& state,bool catalog32){
+    const auto* value=stored(state,machine_index,catalog32?u"protocol-order32":u"protocol-order64");
+    if(!value)return default_protocols;
+    ProviderOrder order{};
+    if(value->bytes.size()!=4*order.size())throw std::invalid_argument("Winsock 傳輸目錄長度無效");
+    Reader reader{value->bytes};
+    for(auto& id:order)id=static_cast<std::uint32_t>(reader.number(4));
+    if(!valid_provider_order(order))throw std::invalid_argument("Winsock 傳輸目錄識別碼無效");
+    TransportCatalog catalog{};
+    for(std::size_t i=0;i<order.size();++i)
+        catalog[i]=*std::ranges::find(default_protocols,order[i],&SocketProtocol::catalog);
+    return catalog;
+}
+std::uint64_t provider_generation(const RegistryState& state){
+    const auto* value=stored(state,machine_index,u"provider-generation");
+    if(!value)return 0;
+    if(value->bytes.size()!=8)throw std::invalid_argument("Winsock 提供者世代長度無效");
+    return Reader{value->bytes}.number(8);
+}
+void save_provider_order(RegistryState& state,bool catalog32,const ProviderOrder& order){
+    std::vector<std::uint8_t> generation;
+    number(generation,provider_generation(state)+1,8);
+    std::vector<std::uint8_t> bytes;
+    for(auto id:order)number(bytes,id,4);
+    store(state,machine_index,catalog32?u"protocol-order32":u"protocol-order64",std::move(bytes));
+    store(state,machine_index,u"provider-generation",std::move(generation));
 }
 std::u16string fold(std::u16string_view text){std::u16string result(text);for(auto& c:result)c=unicode_case_unit(c,false);return result;}
 bool valid(const Address& a){

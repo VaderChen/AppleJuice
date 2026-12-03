@@ -1,3 +1,37 @@
+if (symbol=="NtGdiHT_Get8BPPFormatPalette" || symbol=="NtGdiHT_Get8BPPMaskPalette") {
+    const bool extended = symbol=="NtGdiHT_Get8BPPMaskPalette";
+    const bool use_mask = extended && d(1);
+    const unsigned mask = use_mask ? static_cast<std::uint8_t>(d(2)) : 0;
+    if (mask > 2 && (!(mask & 0xe0) || !(mask & 0x1c) || !(mask & 3))) {
+        arg.return_to(state,0);
+        return std::nullopt;
+    }
+    if (arg(0)) {
+        const GuestAddress address{arg(0)};
+        std::array<std::uint32_t,256> entries;
+        memory.check(address,sizeof(entries),Access::Write);
+        if (use_mask) {
+            // HT_SET_BITMASKPAL2RGB 依序寫入 R、G、B、0 四個 ASCII 字元。
+            const bool inverted = memory.load(address,32)==0x30424752U;
+            for (unsigned i=0;i<entries.size();++i) entries[i]=cmy_palette_entry(mask,inverted,i);
+        } else {
+            const auto rgb = gui_dib_palette(8);
+            const unsigned first = extended ? 3 : 1;
+            const auto red = static_cast<std::uint16_t>(d(first));
+            const auto green = static_cast<std::uint16_t>(d(first+1));
+            const auto blue = static_cast<std::uint16_t>(d(first+2));
+            for (unsigned i=0;i<entries.size();++i) {
+                const auto color = rgb[i];
+                entries[i] = gamma_channel(color & 255,red) |
+                             (gamma_channel((color >> 8) & 255,green) << 8) |
+                             (gamma_channel((color >> 16) & 255,blue) << 16);
+            }
+        }
+        memory.write(address,std::span(reinterpret_cast<const std::uint8_t*>(entries.data()),sizeof(entries)));
+    }
+    arg.return_to(state,256);
+    return std::nullopt;
+}
 // 邏輯調色盤與 DC 狀態共用；輸出裝置為 true color，不宣告 RC_PALETTE。
 // RealizePalette 的零表示沒有實體系統色需要重映射，並非忽略所選邏輯調色盤。
 if(symbol=="CreatePalette" || symbol=="NtGdiCreatePaletteInternal" || symbol=="CreateHalftonePalette" || symbol=="GetSystemPaletteEntries" || symbol=="GetPaletteEntries" || symbol=="SetPaletteEntries" || symbol=="ResizePalette" ||

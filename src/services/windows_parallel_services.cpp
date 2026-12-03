@@ -43,6 +43,7 @@ namespace x64arm {
 // 定義於 windows_rtti.cpp：__RTDynamicCast 的純計算版，供 worker 路徑使用。
 std::optional<std::uint64_t> rtti_dynamic_cast_x64(const GuestMemory& memory,std::uint64_t object,std::uint64_t vf_delta,std::uint64_t source_type,std::uint64_t target_type) noexcept;
 std::optional<std::uint64_t> rtti_dynamic_cast_x86(const GuestMemory& memory,std::uint64_t object,std::uint64_t vf_delta,std::uint64_t source_type,std::uint64_t target_type) noexcept;
+std::optional<std::uint64_t> rtti_cast_to_void(const GuestMemory& memory,std::uint64_t object,bool x86) noexcept;
 bool d3d12_worker_residency_service(std::string_view symbol) noexcept;
 
 #ifdef X64ARM_HOST_SERVICES_RESIDENT_HEAP
@@ -381,7 +382,7 @@ bool type_info_name_worker_service(std::string_view symbol) noexcept {
 // 無效 RTTI 與記憶體故障交回完整路徑。GetKeyState 只讀鍵盤狀態表（協調者持獨占映射鎖時才更新）。X64ARM_PARALLEL_RTTI_CAST=0 關閉。
 bool rtti_cast_worker_service(std::string_view symbol) noexcept {
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_PARALLEL_RTTI_CAST");return !value || std::string_view(value)!="0";}();
-    return enabled && symbol=="__RTDynamicCast";
+    return enabled && (symbol=="__RTDynamicCast" || symbol=="__RTCastToVoid");
 }
 // GetProcessMemoryInfo／K32GetProcessMemoryInfo（Win64、目前程序的虛擬 handle）：只讀核心的 commit 記帳（映射變動時才更新，
 // worker 持共用映射鎖讀取）並寫回 PROCESS_MEMORY_COUNTERS(_EX)，與 provider 相同的欄位。Control 遊玩中每秒約兩千次，原本每次
@@ -522,6 +523,8 @@ std::optional<unsigned> context_service_arguments(std::string_view symbol) noexc
     if(symbol=="memcpy" || symbol=="memmove" || symbol=="memset")return 3;
     // __RTDynamicCast（cdecl，五個引數）：前三個走共用引數槽，目標型別與 isReference 由服務本身讀取。
     if(symbol=="__RTDynamicCast")return 3;
+    // __RTCastToVoid（cdecl，一個引數：物件）。
+    if(symbol=="__RTCastToVoid")return 1;
     // _setjmp3（cdecl、可變引數）：緩衝區與額外引數個數走共用引數槽，其餘由服務本身讀取。
     if(symbol=="_setjmp3")return 2;
     // std::locale::id::operator size_t（Win32 thiscall，this 在 ECX）：id 已指派時只讀回；尚未指派交回協調者加鎖指派。
@@ -691,14 +694,33 @@ bool graphics_worker_outputs_private(const GuestState& state,GuestMemory& memory
 // 呼叫宿主 MoltenVK，不寫客體記憶體、不改橋接層表格（裝置、記憶體映射、surface 等都在協調者建立）、不阻塞、不啟動回呼；
 // Vulkan 規範要求應用程式自行同步同一物件，MoltenVK 依此可並行。原本每次都經協調者全停（Steel Nomad 每秒約 12 萬次，
 // 2 vCPU 時兩顆都滿、4 vCPU 反而更慢）。x86 的可分派 handle 要查改表格，留在協調者。X64ARM_WORKER_VULKAN=0 關閉。
+namespace detail {
+bool worker_cfg_enabled() noexcept {static const bool value=[] {const auto* setting=std::getenv("X64ARM_WORKER_CFG_DISPATCH");return !setting || std::string_view(setting)!="0";}();return value;}
+}
+namespace detail {bool& vulkan_worker_call() noexcept;}
+// 物件生命週期呼叫（render pass、framebuffer、image view、buffer、sampler、描述元集配置等）：只讀客體參數、呼叫宿主並把 handle 寫回
+// 輸出指標，不動橋接表格與客體映射（x64 的 handle 直接沿用宿主值）。每幀重建 render pass／framebuffer 的程式（Detroit: Become Human
+// 提交執行緒每幀約 15 組）原本每次都經協調者往返。輸出指標所在頁須為私有頁（呼叫前核對）。X64ARM_WORKER_VULKAN_LIFECYCLE=0 關閉。
+static bool vulkan_worker_lifecycle_symbol(std::string_view symbol) noexcept {
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_WORKER_VULKAN_LIFECYCLE");return !value || std::string_view(value)!="0";}();
+    if(!enabled)return false;
+    constexpr std::string_view names[]{"vkCreateRenderPass","vkCreateRenderPass2","vkCreateRenderPass2KHR","vkDestroyRenderPass",
+        "vkCreateFramebuffer","vkDestroyFramebuffer","vkAllocateDescriptorSets","vkFreeDescriptorSets","vkGetImageSubresourceLayout",
+        "vkCreateImageView","vkDestroyImageView","vkCreateBuffer","vkDestroyBuffer","vkBindBufferMemory","vkGetBufferMemoryRequirements",
+        "vkCreateBufferView","vkDestroyBufferView","vkCreateSampler","vkDestroySampler"};
+    return std::find(std::begin(names),std::end(names),symbol)!=std::end(names);
+}
 static bool vulkan_worker_symbol(std::string_view symbol) noexcept {
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_WORKER_VULKAN");return !value || std::string_view(value)!="0";}();
     if(!enabled || !symbol.starts_with("vk"))return false;
     if(symbol.starts_with("vkCmd"))return true;
+    if(vulkan_worker_lifecycle_symbol(symbol))return true;
     constexpr std::string_view names[]{"vkUpdateDescriptorSets","vkUpdateDescriptorSetWithTemplate","vkUpdateDescriptorSetWithTemplateKHR",
         "vkBeginCommandBuffer","vkEndCommandBuffer","vkResetCommandBuffer","vkResetCommandPool","vkTrimCommandPool","vkTrimCommandPoolKHR",
         "vkQueueSubmit","vkQueueSubmit2","vkQueueSubmit2KHR","vkGetFenceStatus","vkResetFences","vkGetEventStatus","vkSetEvent","vkResetEvent",
-        "vkResetDescriptorPool","vkResetQueryPool","vkResetQueryPoolEXT","vkFlushMappedMemoryRanges","vkInvalidateMappedMemoryRanges"};
+        "vkResetDescriptorPool","vkResetQueryPool","vkResetQueryPoolEXT","vkFlushMappedMemoryRanges","vkInvalidateMappedMemoryRanges",
+        // 對映整塊保留：Unmap 不做事、已對映的 Map 只查表（未對映時由 invoke_vulkan 交回協調者）。
+        "vkMapMemory","vkUnmapMemory"};
     return std::find(std::begin(names),std::end(names),symbol)!=std::end(names);
 }
 // D3DX 的向量、矩陣、四元數、平面與色彩運算：只讀輸入、寫入參數指向的固定大小輸出，不寫 errno 也不配置。
@@ -771,6 +793,8 @@ static bool dsound_worker_symbol(const WindowsServiceDescriptor& descriptor) noe
 bool WindowsServices::parallel_service(GuestAddress address) const noexcept {
     static const bool enabled=[] {const auto* setting=std::getenv("X64ARM_PARALLEL_SERVICES");return !setting || std::string_view(setting)!="0";}();
     if(!enabled || !runtime_.host_clock || !trace_services_.empty() || startup_profile::enabled() || runtime_.forced_exit_code())return false;
+    // CFG 檢查／分派的快速表未命中（callbacks+0x60／+0x70）：worker 本地驗證並填表，見 invoke_parallel_service_impl。
+    if(!x86_ && detail::worker_cfg_enabled() && (address.value==callback_return_.value+0x60 || address.value==callback_return_.value+0x70))return true;
     if(graphics_worker_service(address) || d3d12_worker_service(address))return true; // 指標非空即可在 worker 執行。
     if(d3d11_stream_ && d3d11_stream_worker_stub(address))return true; // Present 排入命令串流，或先等佇列清空再交回協調者。
     if(!x86_ && detail::xaudio_worker_mix_stub(address.value))return true; // XAudio Render：worker 先混音再交回協調者。
@@ -810,7 +834,7 @@ bool WindowsServices::parallel_service_static(GuestAddress address) const noexce
         if(msvcp_clock_service(symbol))return false; // Win32 以 EDX:EAX 返回 64 位元值，留在協調者。
         if(symbol=="WaitForSingleObject" || symbol=="WaitForSingleObjectEx")return win32 && parallel_wait_service(symbol);
         if(symbol=="memcpy" || symbol=="memmove" || symbol=="memset")return win32 && crt_memory_x86_worker_enabled() && crt_memory_worker_service(symbol);
-        if(symbol=="__RTDynamicCast")return win32 && rtti_cast_worker_service(symbol);
+        if(symbol=="__RTDynamicCast" || symbol=="__RTCastToVoid")return win32 && rtti_cast_worker_service(symbol);
         // 同步 ReadFile（一般磁碟檔）：與 x64 共用 file_read_worker。素材串流在協調者上每次讀檔數毫秒到數十毫秒，期間全部 worker 停住
         //（Tales of Zestiria 第一次轉動視角時平均 12.8 ms／次，畫面掉到 15 FPS）。X64ARM_X86_FILE_READ_WORKER=0 關閉。
         if(symbol=="ReadFile")return win32 && x86_file_read_worker_enabled();
@@ -886,6 +910,44 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
         state.reg(Gpr::Rcx)=object;state.reg(Gpr::Rdx)=data;state.reg(Gpr::R8)=size;state.rip=GuestAddress{routine};state.rep_compare={};
         return true;
     }
+    // vkUpdateDescriptorSets（x64）：以 stub 位址直接辨識，在通用的資格判斷、描述元查找與統計之前處理（每秒上百萬次的程式，
+    // 這段固定成本比宿主呼叫本身還大）。條件不符（帶複製、跨頁、其他描述元類型、追蹤或統計中）時照原路徑走。
+    if(!x86_ && vulkan_ && !service_counts_enabled_){
+        static const bool fast=[]{const char* value=std::getenv("X64ARM_VULKAN_FAST_DESCRIPTOR_UPDATE");return (!value || std::string_view(value)!="0") && !std::getenv("X64ARM_TRACE_VULKAN");}();
+        static std::atomic<std::uint64_t> stub{0};
+        auto address=stub.load(std::memory_order_relaxed);
+        if(fast && !address){address=resolve("vulkan-1.dll","vkUpdateDescriptorSets").value;stub.store(address?address:UINT64_MAX,std::memory_order_relaxed);}
+        if(fast && state.rip.value==address && !static_cast<std::uint32_t>(state.reg(Gpr::R9)) && state.reg(Gpr::R8)){
+            const std::shared_lock fast_mapping_guard(detail::parallel_mapping_mutex());
+            const auto stack=memory.native_window(GuestAddress{state.reg(Gpr::Rsp)},1);
+            if(stack.data && stack.after>=8 && vulkan_worker_ready() &&
+               vulkan_fast_descriptor_update(memory,state.reg(Gpr::Rcx),static_cast<std::uint32_t>(state.reg(Gpr::Rdx)),state.reg(Gpr::R8))){
+                std::uint64_t return_address=0;std::memcpy(&return_address,stack.data,8);
+                state.rip=GuestAddress{return_address};state.reg(Gpr::Rsp)+=8;state.rep_compare={};return true;
+            }
+        }
+    }
+    // CFG 快速表未命中：已驗證目標表只有 4096 格，間接呼叫目標多的程式（Detroit: Become Human 三條主線各每秒 8 千～1.4 萬次）
+    // 原本每次未命中都往返協調者，協調者端還要取獨占映射鎖、擋住所有 worker 服務。驗證只讀映像的 guard 表與映射權限
+    //（模組表與映射的變更都在獨占鎖或全停下進行），在共用鎖下即可完成；填表以互斥鎖串行。表的世代不符（需整表清空）、
+    // 驗證不過（要回報 fast-fail）時交回協調者。X64ARM_WORKER_CFG_DISPATCH=0 關閉。
+    if(!x86_ && detail::worker_cfg_enabled() && (state.rip.value==callback_return_.value+0x60 || state.rip.value==callback_return_.value+0x70)){
+        const std::shared_lock cfg_mapping_guard(detail::parallel_mapping_mutex());
+        if(!guard_fast_table_.value || guard_table_generation_!=guard_table_generation_key(memory))return false;
+        const bool dispatch=state.rip.value==callback_return_.value+0x70;
+        const auto target=state.reg(dispatch?Gpr::Rax:Gpr::Rcx);
+        if(!guard_target(memory,target))return false;
+        std::uint64_t return_address=0;
+        if(!dispatch){
+            const auto stack=memory.native_window(GuestAddress{state.reg(Gpr::Rsp)},1);
+            if(!stack.data || stack.after<8)return false;
+            std::memcpy(&return_address,stack.data,8);
+        }
+        {static std::mutex table_mutex;const std::lock_guard table_lock(table_mutex);remember_guard_target(memory,target);}
+        if(dispatch)state.rip=GuestAddress{target};
+        else{state.rip=GuestAddress{return_address};state.reg(Gpr::Rsp)+=8;}
+        state.rep_compare={};return true;
+    }
     // D3D11 命令串流：分類與 drain 都在取映射鎖之前，見 d3d11_command_stream.inc。
     if(d3d11_stream_){
         // 統計模式（X64ARM_SERVICE_COUNTS）下以 1/16 取樣量測串流入口整段牆鐘，依方法與結果分列；一般執行不計時。
@@ -940,6 +1002,8 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
     if(!x86_)if(const auto* runtime=detail::runtime_stub_descriptor(stub_base_,state.rip);runtime && runtime->family=="vulkan-1.dll" && vulkan_worker_symbol(runtime->symbol)){
         // 共用映射鎖下讀客體參數（轉換層的唯讀表格在協調者建立後不再變動）。讀取失敗在呼叫宿主前丟出，交回協調者重做。
         if(!vulkan_worker_ready()){count_scope.accepted=false;return false;}
+        if(vulkan_worker_lifecycle_symbol(runtime->symbol) && !worker_pointer_arguments_private(state,memory,*runtime)){count_scope.accepted=false;return false;}
+        struct WorkerCall {WorkerCall(){detail::vulkan_worker_call()=true;}~WorkerCall(){detail::vulkan_worker_call()=false;}} worker_call;
         try{
             if(invoke_vulkan(state,memory,*runtime))throw std::logic_error("worker 上的 Vulkan 服務意外終止客體");
         }catch(const MemoryFault&){count_scope.accepted=false;return false;}catch(const HostCallFault&){count_scope.accepted=false;return false;}
@@ -1757,14 +1821,22 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
         }
         if(!ready){if(timeout)return false;result=0x102;}
     }else if(parallel_event_service(symbol)){
+        // 診斷 X64ARM_TRACE_EVENT_REFUSE=1：worker 的 SetEvent／ResetEvent 交回協調者的原因分類，每 2000 次列一次累計
+        //（0 物件不符 1 跨程序事件 2 執行緒池登記等待 3 等待完成封包 4 解析關閉 5 等待者離開 slot 且 slot 全滿 6 解析被拒）。
+        static const bool refuse_trace=std::getenv("X64ARM_TRACE_EVENT_REFUSE")!=nullptr;
+        static std::atomic<std::uint64_t> refuse_counts[7]{},refuse_total{};
+        const auto refuse=[&](unsigned reason){
+            if(refuse_trace){refuse_counts[reason].fetch_add(1,std::memory_order_relaxed);
+                if(!(refuse_total.fetch_add(1,std::memory_order_relaxed)%2000)){std::fprintf(stderr,"[event_refuse] %s",std::string(symbol).c_str());for(unsigned i=0;i<7;++i)std::fprintf(stderr," r%u=%llu",i,static_cast<unsigned long long>(refuse_counts[i].load(std::memory_order_relaxed)));std::fprintf(stderr," slots=%zu/%u\n",active.size(),runtime_.processor_count);}}
+            return false;};
         const auto event=runtime_.wait_objects.find(first);
         if(event==runtime_.wait_objects.end() || !(event->second.access&2U) ||
-           (event->second.kind!=WaitObject::Kind::Event && event->second.kind!=WaitObject::Kind::MemoryResource))return false;
+           (event->second.kind!=WaitObject::Kind::Event && event->second.kind!=WaitObject::Kind::MemoryResource))return refuse(0);
         if(event->second.shared_event){
             // 跨程序（具名）事件的 ResetEvent：共享狀態本身跨程序同步，重設不喚醒任何等待者，可在 worker 完成；SetEvent 仍交回協調者。
             // 仁王與 Steam 用戶端的重疊 I/O 每秒約 220 次，原本每次全停。X64ARM_WORKER_SHARED_RESET=0 關閉。
             static const bool shared_reset=[] {const auto* value=std::getenv("X64ARM_WORKER_SHARED_RESET");return !value || std::string_view(value)!="0";}();
-            if(!shared_reset || symbol!="ResetEvent" || event->second.kind!=WaitObject::Kind::Event)return false;
+            if(!shared_reset || symbol!="ResetEvent" || event->second.kind!=WaitObject::Kind::Event)return refuse(1);
             event->second.shared_event->set(false);
             trace_event_operation('r',first,tid,0);
             result=1;
@@ -1778,8 +1850,8 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
                     (other->second.shared_event || (event->second.identity && other->second.identity==event->second.identity));
             };
             // 執行緒池登記的等待與等待完成封包只在完整排程輪詢，交回協調者。
-            for(const auto& [id,wait]:registered_waits_){(void)id;if(same_object(wait.target))return false;}
-            for(const auto& [id,wait]:wait_completion_packets_){(void)id;if(wait.phase==WaitCompletionPacketState::Phase::Armed && same_object(wait.target))return false;}
+            for(const auto& [id,wait]:registered_waits_){(void)id;if(same_object(wait.target))return refuse(2);}
+            for(const auto& [id,wait]:wait_completion_packets_){(void)id;if(wait.phase==WaitCompletionPacketState::Phase::Armed && same_object(wait.target))return refuse(3);}
             // 有執行緒在等：與號誌釋放相同，等待者都停駐在自己的 slot（或有空 slot）時在 worker 設為已觸發並回報 CompletedResolve，
             // 由協調者稍後解析等待（自動重設事件在解析時由等待者取用）；等待者已離開 slot 且 slot 全滿時交回協調者同步喚醒。
             // Tales of Zestiria 4 vCPU 每秒約 220 次，原本每次等待協調者約 0.8 ms。X64ARM_PARALLEL_EVENT_RESOLVE=0 一律交回協調者。
@@ -1792,7 +1864,11 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
             }
             if(waiters){
                 const bool empty_slot=active.size()<runtime_.processor_count;
-                if(!event_resolve || (off_slot && !empty_slot) || !complete_with_resolve(progress))return false;
+                if(!event_resolve)return refuse(4);
+                // 等待者不在 slot 且 slot 全滿：交回協調者。這裡的全停同時負責把被喚醒者排上 vCPU；2026-12-01 試過改成只標記、稍後解析，
+                // 仁王 4 vCPU 26.7／26.2 → 25.9／21.7 並出現 190 ms 長幀，已還原。要省這個全停得先有「只換下一個 slot」的及時派送。
+                if(off_slot && !empty_slot)return refuse(5);
+                if(!complete_with_resolve(progress))return refuse(6);
             }
         }
         std::atomic_ref(event->second.count).store(symbol=="SetEvent"?1U:0U,std::memory_order_release);
@@ -1898,6 +1974,18 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
                         std::fprintf(stderr,"[sleep0] stub=%llu pending=%llu trap=%llu lower=%llu other=%llu\n",
                             static_cast<unsigned long long>(counts[0].load()),static_cast<unsigned long long>(counts[1].load()),static_cast<unsigned long long>(counts[2].load()),
                             static_cast<unsigned long long>(counts[3].load()),static_cast<unsigned long long>(counts[4].load()));
+                }
+                // 讓出節流（X64ARM_PARALLEL_SLEEP_ZERO_YIELD_US=<微秒>，預設 0＝不節流）：同一客體執行緒在這段時間內已經由協調者讓出過，
+                // 這次就當成沒有切換直接返回。核心數充足的真機上 Sleep(0)／SwitchToThread 幾乎都立即返回；vCPU 少於想跑的執行緒時
+                // 每次讓出都要協調者換手，空轉等待的工作執行緒每秒上萬次，協調者成為全體的瓶頸（Detroit: Become Human、仁王）。
+                // 等待中的就緒執行緒仍由下一次讓出、時間片輪替與搶占計畫取得 vCPU。
+                static const std::uint64_t yield_throttle=[] {const auto* value=std::getenv("X64ARM_PARALLEL_SLEEP_ZERO_YIELD_US");
+                    return (value && *value?std::strtoull(value,nullptr,10):UINT64_C(0))*10U;}();
+                if(yield_throttle){
+                    thread_local std::array<std::pair<std::uint64_t,std::uint64_t>,64> recent{};
+                    auto& slot=recent[tid&63U];const auto now=detail::monotonic_ticks();
+                    if(slot.first==tid && now-slot.second<yield_throttle){result=0;break;}
+                    slot={tid,now};
                 }
                 return false;
             }
@@ -2172,6 +2260,11 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
         for(unsigned i=0;i<16;++i)put(buffer+i*4,words[i],4);
         result=0;
     }
+    else if(symbol=="__RTCastToVoid" && rtti_cast_worker_service(symbol)){
+        // 只有一個引數（物件）；完整物件位址由定位表算出。Tales of Zestiria 野外每秒約 50 次，原本每次經協調者。
+        const auto value=rtti_cast_to_void(memory,first,x86_);if(!value)return false;
+        result=*value;
+    }
     else if(rtti_cast_worker_service(symbol)){
         // 引數：物件、vfDelta、來源型別、目標型別（R9）、isReference（[rsp+0x28]）。
         // Win32（cdecl）：目標型別在 [esp+16]、isReference 在 [esp+20]。Tales of Zestiria 每幀約 50～60 次，原本每次交回協調者（等待約 0.2 ms）。
@@ -2189,6 +2282,8 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
         const auto usage=memory.usage();
         std::memset(output,0,size);put(output,size,4);
         put(output+8,usage.peak_committed,8);put(output+16,usage.committed,8);
+        const auto quota=kernel_pool_quota();
+        for(unsigned i=0;i<quota.size();++i)put(output+8+(2+i)*8,quota[i],8);
         put(output+8+6*8,usage.private_commit,8);put(output+8+7*8,usage.peak_private_commit,8);
         if(size==extended)put(output+8+8*8,usage.private_commit,8);
         result=1;
@@ -2314,7 +2409,7 @@ else if(symbol=="QueryPerformanceCounter" || symbol=="QueryPerformanceFrequency"
     std::atomic_thread_fence(std::memory_order_seq_cst);
     state.rip=GuestAddress{target};
     // x86：Win32 服務是 stdcall（被呼叫端彈出引數）；CRT 的 memcpy／memmove／memset 是 cdecl，只彈出返回位址。
-    const bool caller_cleans=x86_ && (symbol=="memcpy" || symbol=="memmove" || symbol=="memset" || symbol=="__RTDynamicCast" || symbol=="_setjmp3");
+    const bool caller_cleans=x86_ && (symbol=="memcpy" || symbol=="memmove" || symbol=="memset" || symbol=="__RTDynamicCast" || symbol=="__RTCastToVoid" || symbol=="_setjmp3");
     state.reg(Gpr::Rsp)=x86_?static_cast<std::uint32_t>(sp+4+(caller_cleans?0U:argument_count*4)):sp+8;
     state.reg(Gpr::Rax)=x86_?static_cast<std::uint32_t>(result):result;
     if(x86_ && symbol=="GetTickCount64")state.reg(Gpr::Rdx)=static_cast<std::uint32_t>(result>>32);

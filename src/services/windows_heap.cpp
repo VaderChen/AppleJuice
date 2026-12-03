@@ -2,18 +2,60 @@
 #include "ldap_api.hpp"
 #include "adsi_memory.hpp"
 #include "guest_heap_inspection.hpp"
+#include "guest_heap_layout.hpp"
+#include "service_callback_task.hpp"
 #include <algorithm>
 
 namespace x64arm {
+namespace {
+// 零不是有效的 heap handle。用獨立鍵讓 heap 清單與各 heap 的鎖共用排程器的重試／喚醒。
+constexpr std::uint64_t heap_list_lock=0;
+bool process_heap_inspection(std::string_view name){
+    return name=="RtlEnumProcessHeaps" || name=="RtlValidateProcessHeaps";
+}
+struct HeapListGuard {
+    std::map<std::uint64_t,CriticalSection>& locks;
+    HeapListGuard(decltype(locks) table,std::uint64_t owner):locks(table){
+        auto& lock=locks[heap_list_lock];
+        lock.owner=owner;
+        ++lock.recursion;
+    }
+    ~HeapListGuard(){if(!--locks.at(heap_list_lock).recursion)locks.erase(heap_list_lock);}
+};
+}
 std::span<const WindowsServiceDescriptor> heap_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{{"kernel32.dll","HeapCompact",2,0,0,2},{"crt","_get_heap_handle",0},{"crt","_heapchk",0},{"crt","_heapmin",0},{"crt","_heapwalk",1},{"crt","_heapset",1},
         {"activeds.dll","AllocADsMem",1,0,0,1},{"activeds.dll","FreeADsMem",1},
         {"activeds.dll","ReallocADsMem",3,0,0,6},{"activeds.dll","AllocADsStr",1},
         {"activeds.dll","FreeADsStr",1},{"activeds.dll","ReallocADsStr",2},
-        {"activeds.dll","ADsEncodeBinaryData",3,0,0,2},{"activeds.dll","ADsDecodeBinaryData",3}};return table;
+        {"activeds.dll","ADsEncodeBinaryData",3,0,0,2},{"activeds.dll","ADsDecodeBinaryData",3},
+        {"ntdll.dll","RtlEnumProcessHeaps",2},{"ntdll.dll","RtlValidateProcessHeaps",0}};return table;
 }
 bool WindowsServices::validate_heap(GuestMemory& memory,std::uint64_t heap,std::uint64_t pointer) const{
     if(heap!=process_heap && !runtime_.private_heaps.contains(heap))return false;
+    try{
+        if(memory.load(GuestAddress{heap+detail::guest_heap_layout::segment_signature_offset(x86_)},32)!=detail::guest_heap_layout::segment_signature)return false;
+    }catch(const MemoryFault&){return false;}
+    if(const auto exec=executable_heaps_.find(heap);exec!=executable_heaps_.end()){
+        const auto committed=[&](std::uint64_t at,std::uint64_t size){
+            if(!size || size>UINT64_MAX-at)return false;
+            const auto end=at+size;
+            while(at<end){
+                const auto mapping=memory.query(GuestAddress{at});
+                if(!mapping || mapping->size>UINT64_MAX-mapping->base.value)return false;
+                const auto next=mapping->base.value+mapping->size;
+                if(next<=at)return false;
+                at=next;
+            }
+            return true;
+        };
+        if(pointer){
+            const auto block=exec->second.used.find(pointer);
+            return block!=exec->second.used.end() && committed(pointer,block->second.second);
+        }
+        for(const auto& [base,size]:exec->second.regions)if(!committed(base,size))return false;
+        return true;
+    }
     if(pointer && guest_heap_contains(pointer))return validate_guest_heap(memory,heap,pointer);
     const auto owner=[&](std::uint64_t address){const auto found=runtime_.heap_owners.find(address);return found==runtime_.heap_owners.end()?process_heap:found->second;};
     if(pointer && (!allocations_.contains(pointer) || owner(pointer)!=heap))return false;
@@ -55,6 +97,31 @@ bool WindowsServices::for_each_free_heap_page(GuestMemory& memory,const std::fun
     return true;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_heap(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if(process_heap_inspection(service.symbol)){
+        return nested_continuation(state,memory,service.symbol,[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+            const WindowsCall call(s,m,service);
+            const bool validate=service.symbol=="RtlValidateProcessHeaps";
+            const auto callback=validate?0:call(0),parameter=validate?0:call(1);
+            HeapListGuard guard(runtime_.heap_locks,threads_.current);
+            std::vector<std::uint64_t> heaps{process_heap};
+            for(const auto& item:runtime_.private_heaps)heaps.push_back(item.first);
+            const auto target=validate?resolve("kernel32.dll","HeapValidate").value:callback;
+            std::uint32_t result=validate?1U:0U;
+            for(const auto heap:heaps){
+                // 回呼可在同一執行緒銷毀其他 heap；不再交出已移除的 handle。
+                if(heap!=process_heap && !runtime_.private_heaps.contains(heap))continue;
+                if(validate){
+                    if(!co_await service_callback::call_value(target,{heap,0,0})){result=0;break;}
+                }else{
+                    if(!target){result=0xc0000005U;break;}
+                    result=static_cast<std::uint32_t>(co_await service_callback::call_value(target,{heap,parameter}));
+                    if(result&0x80000000U)break;
+                }
+            }
+            call.return_to(s,result);
+            co_return std::optional<std::uint32_t>{};
+        });
+    }
     if (service.family == "activeds.dll") {
         const WindowsCall arg(state, memory, service);
         const auto result = adsi::memory_call(memory, arg, service.symbol, x86_,
@@ -176,6 +243,18 @@ bool WindowsServices::await_heap_service(GuestState& state,GuestMemory& memory,c
     }
     // 沒有 HeapLock 紀錄時不可能等待；API 本體仍負責完整的框架與 heap 檢查。
     if(runtime_.heap_locks.empty())return false;
+    if(process_heap_inspection(name) || name=="HeapCreate" || name=="HeapDestroy" || name=="GetProcessHeaps"){
+        const auto lock=runtime_.heap_locks.find(heap_list_lock);
+        if(lock!=runtime_.heap_locks.end() && lock->second.owner!=threads_.current){
+            auto& thread=threads_.items.at(threads_.current);
+            thread.status=ThreadStatus::Waiting;
+            thread.wait={};
+            thread.wait.kind=ThreadWaitKind::HeapRetry;
+            thread.wait.handles={heap_list_lock};
+            schedule(state,memory);
+            return true;
+        }
+    }
     const bool explicit_heap=name=="HeapCompact" || name=="HeapLock" || name=="HeapDestroy" || name=="HeapAlloc" || name=="HeapReAlloc" || name=="HeapFree" || name=="HeapSize" || name=="HeapValidate" || name=="HeapWalk" || name=="HeapSetInformation" || name=="HeapQueryInformation";
     // 這些入口共用本引擎的 process heap，不能在另一執行緒持有 HeapLock 時穿越。
     static constexpr std::string_view process_allocators[]{
@@ -221,6 +300,7 @@ bool WindowsServices::await_heap_service(GuestState& state,GuestMemory& memory,c
     const bool bind_allocator=service.family.starts_with("internal-com-bind") || service.family.starts_with("internal-com-rot");
     if(!explicit_heap && !stl_allocator && !exception_allocator && !bind_allocator && !(service.family=="wldap32.dll" && ldap_api::uses_heap(name)) && std::find(std::begin(process_allocators),std::end(process_allocators),name)==std::end(process_allocators))return false;
     const WindowsCall call(state,memory,service);const auto heap=explicit_heap?call(0):process_heap;
+    if(!heap)return false;
     if(name=="RaiseIosFailure" && call(2))return false;
     if(name=="__std_type_info_name" && memory.load(GuestAddress{call(0)},x86_?32:64))return false;
     if(runtime_.unserialized_heaps.contains(heap))return false;

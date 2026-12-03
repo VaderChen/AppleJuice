@@ -1,3 +1,4 @@
+#include "dwm_thumbnails.hpp"
 #include "ansi_codepage.hpp"
 #include "gui_message_contract.hpp"
 #include "gui_window_menu.hpp"
@@ -242,6 +243,13 @@ void WindowsServices::erase_window(std::uint64_t handle,bool destroy_menus) {
     for(const auto token:canceled_sends)cancel_gui_send(token,1400);
     std::vector<std::uint64_t> children;for(const auto& [h,w]:gui_.windows)if(h!=handle && (w.parent==handle || w.owner==handle))children.push_back(h);
     for(const auto child:children)erase_window(child);
+    if (auto* thumbnails = dwm_thumbnails(processes_)) {
+        std::erase_if(thumbnails->entries, [&](const auto& entry) {
+            if (entry.second.source != handle && entry.second.destination != handle) return false;
+            if (auto* presenter = dynamic_cast<DwmThumbnailPresenter*>(native_gui_.get())) presenter->hide_thumbnail(entry.first);
+            return true;
+        });
+    }
     if(const auto w=gui_.windows.find(handle);w!=gui_.windows.end() && w->second.resource_icon)gui_.icons.erase(w->second.resource_icon);
     unpublish_gui_window(handle);
     rasters_.erase(dc_base+handle);
@@ -396,6 +404,10 @@ void WindowsServices::pump_gui(GuestMemory& memory, bool wait,std::uint64_t wait
         gui_.clipboard_poll_deadline=runtime_.clock_ticks+160000;refresh_clipboard();
     }
     trace.next("remote_frames");poll_remote_frames();
+    if (auto* thumbnails = dwm_thumbnails(processes_); thumbnails && !thumbnails->entries.empty()) {
+#include "windows_dwm_thumbnail_render.inc"
+        dwm_refresh(*thumbnails, false);
+    }
     trace.next("carets");pump_gui_carets(memory);
     trace.next("raster_flush");for(auto& [key,surface]:rasters_){(void)key;surface->flush();}
     trace.next("socket_lookup");poll_socket_lookups(memory);
@@ -469,6 +481,11 @@ void WindowsServices::pump_gui(GuestMemory& memory, bool wait,std::uint64_t wait
                     if(scan)inject_dinput(true,(scan&0xff00U)==0xe100U?0xc5U:(scan&255U)|((scan&0xff00U)?0x80U:0),
                         msg.message==0x100 || msg.message==0x104?1:0,static_cast<std::uint32_t>(runtime_.clock_ticks/10000));
                 }
+            }
+            // 原生視窗注入的滑鼠按鍵同樣送進 DirectInput 後台（與 SendInput 相同）：只以 DirectInput 讀滑鼠按鈕的程式才收得到自動化點擊。
+            if(msg.injected && physical_mouse){
+                const auto button=msg.message==0x201 || msg.message==0x202?3U:msg.message==0x204 || msg.message==0x205?4U:msg.message==0x207 || msg.message==0x208?5U:0U;
+                if(button)inject_dinput(false,button,msg.message==0x201 || msg.message==0x204 || msg.message==0x207?1:0,static_cast<std::uint32_t>(runtime_.clock_ticks/10000));
             }
             if(physical_mouse || msg.message==0x10004){key(1,msg.wparam&1);key(2,msg.wparam&2);key(4,msg.wparam&16);key(5,msg.wparam&32);key(6,msg.wparam&64);}
         }

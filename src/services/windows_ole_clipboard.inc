@@ -71,7 +71,7 @@ std::uint64_t clip_payload(const std::vector<GuiClipboardEntry>& entries){
 }
 }
 
-std::uint64_t WindowsServices::create_clipboard_object(GuestMemory& memory,GuiClipboardObject object){
+std::uint64_t WindowsServices::create_clipboard_object(GuestMemory& memory,GuiClipboardObject object,std::uint64_t format_source){
     if(gui_.clipboard_objects.size()>=65536)return 0;
     const unsigned unit=x86_?4:8;const auto bits=static_cast<std::uint8_t>(unit*8);
     auto& table=object.enumerator?gui_.clipboard_enum_vtable:gui_.clipboard_data_vtable;
@@ -80,8 +80,12 @@ std::uint64_t WindowsServices::create_clipboard_object(GuestMemory& memory,GuiCl
         for(const auto& descriptor:ole_service_descriptors())if(descriptor.family==family)memory.store(GuestAddress{address+unit*i++},bits,resolve(family,descriptor.symbol).value);
         table=address;
     }
-    const auto header=allocate_heap(memory,unit);if(!header)return 0;
-    try{memory.store(GuestAddress{header},bits,table);gui_.clipboard_objects.emplace(header,std::move(object));}
+    const auto format_bytes=std::uint64_t{object.borrowed_format_count}*(x86_?20:32);
+    if(format_bytes)memory.check(GuestAddress{format_source},format_bytes,Access::Read);
+    const auto header=allocate_heap(memory,unit+format_bytes);if(!header)return 0;
+    try{memory.store(GuestAddress{header},bits,table);
+        if(format_bytes)memory.move(GuestAddress{header+unit},GuestAddress{format_source},format_bytes);
+        gui_.clipboard_objects.emplace(header,std::move(object));}
     catch(...){(void)free_heap(memory,header,GuestState{});throw;}return header;
 }
 
@@ -148,15 +152,34 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole_clipboard(GuestState& s
             if(object.references==UINT32_MAX)return done(clip_memory);++object.references;memory.store(GuestAddress{arg(2)},bits,arg(0));return done(0);
         }
         if(object.enumerator){
+            const bool borrowed=object.borrowed_format_count!=0;
+            const auto size=borrowed?object.borrowed_format_count:object.entries.size();
+            const auto left=object.cursor<size?size-object.cursor:0;
             if(name=="Reset"){object.cursor=0;return done(0);}
-            if(name=="Skip"){const auto count=static_cast<std::uint32_t>(arg(1));const auto left=object.entries.size()-object.cursor;object.cursor+=std::min<std::size_t>(count,left);return done(count<=left?0:1);}
-            if(name=="Clone"){if(!arg(1))return done(clip_pointer);memory.store(GuestAddress{arg(1)},bits,0);auto copy=object;copy.references=1;const auto clone=create_clipboard_object(memory,std::move(copy));if(!clone)return done(clip_memory);memory.store(GuestAddress{arg(1)},bits,clone);return done(0);}
+            if(name=="Skip"){
+                const auto count=static_cast<std::uint32_t>(arg(1));
+                if(borrowed){object.cursor=static_cast<std::uint32_t>(object.cursor+count);return done(object.cursor>size?1:0);}
+                object.cursor+=std::min<std::size_t>(count,left);return done(count<=left?0:1);
+            }
+            if(name=="Clone"){
+                if(!arg(1))return done(borrowed?clip_invalid:clip_pointer);
+                memory.store(GuestAddress{arg(1)},bits,0);auto copy=object;copy.references=1;
+                const auto clone=create_clipboard_object(memory,std::move(copy),arg(0)+unit);
+                if(!clone)return done(clip_memory);memory.store(GuestAddress{arg(1)},bits,clone);return done(0);
+            }
             if(name!="Next")throw HostCallFault("未知的 IEnumFORMATETC 方法");
-            const auto count=static_cast<std::uint32_t>(arg(1));if(!arg(3) && count!=1)return done(clip_invalid);
+            const auto count=static_cast<std::uint32_t>(arg(1));
+            if(borrowed && !arg(2))return done(clip_invalid);
+            if(!borrowed && !arg(3) && count!=1)return done(clip_invalid);
             if(arg(3))memory.store(GuestAddress{arg(3)},32,0);if(count && !arg(2))return done(clip_pointer);
-            const auto amount=std::min<std::size_t>(count,object.entries.size()-object.cursor);const auto stride=x86_?20U:32U;
+            const auto amount=std::min<std::size_t>(count,left);const auto stride=x86_?20U:32U;
             if(!amount)return done(count?1:0);
             memory.check(GuestAddress{arg(2)},amount*stride,Access::Write);
+            if(borrowed){
+                memory.move(GuestAddress{arg(2)},GuestAddress{arg(0)+unit+object.cursor*stride},amount*stride);
+                object.cursor+=amount;if(arg(3))memory.store(GuestAddress{arg(3)},32,amount);
+                return done(amount==count?0:1);
+            }
             std::vector<std::uint64_t> targets;
             targets.reserve(amount);
             try{for(std::size_t i=0;i<amount;++i){const auto& format=object.entries[object.cursor+i].format;std::uint64_t target=0;

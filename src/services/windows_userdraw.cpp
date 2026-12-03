@@ -18,7 +18,7 @@ std::uint32_t gui_system_color(unsigned index){
 std::uint64_t gui_system_paint_object(GuiState& gui,unsigned index,bool pen){
     if(!pen && index==0x100){
         constexpr std::uint64_t checker=gui_system_brush_base+gui_system_color_count;
-        if(!gui.brush_patterns.contains(checker)){
+        if(!gui.brush_pattern(checker)){
             GuiBitmap pattern;
             pattern.width=pattern.height=8;pattern.bits_per_pixel=1;
             for(unsigned y=0;y<8;++y)for(unsigned x=0;x<8;++x)

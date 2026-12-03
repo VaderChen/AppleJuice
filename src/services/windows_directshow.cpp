@@ -7,6 +7,7 @@
 // - 客體自己實作的濾鏡可以 AddFilter／RemoveFilter（呼叫其 JoinFilterGraph、AddRef／Release），但沒有 pin 連接模型：Connect／Render(pin) 回 VFW_E_CANNOT_CONNECT／VFW_E_CANNOT_RENDER。
 // - 時間格式只支援 TIME_FORMAT_MEDIA_TIME（100 ns）；IMediaPosition 以秒為單位的 REFTIME。
 #include "ansi_codepage.hpp"
+#include "quartz_classes.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include "x64arm/windows_paths.hpp"
@@ -26,12 +27,13 @@
 
 namespace x64arm {
 namespace {
-using Guid=std::array<std::uint8_t,16>;
-constexpr Guid make_guid(std::uint32_t a,std::uint16_t b,std::uint16_t c,std::array<std::uint8_t,8> d){
-    Guid g{};for(unsigned i=0;i<4;++i)g[i]=static_cast<std::uint8_t>(a>>(8*i));
-    for(unsigned i=0;i<2;++i){g[4+i]=static_cast<std::uint8_t>(b>>(8*i));g[6+i]=static_cast<std::uint8_t>(c>>(8*i));}
-    for(unsigned i=0;i<8;++i)g[8+i]=d[i];return g;
-}
+using quartz::Guid;
+using quartz::make_guid;
+using quartz::clsid_filter_graph;
+using quartz::clsid_filter_graph_no_thread;
+using quartz::clsid_async_reader;
+using quartz::clsid_dsound_render;
+using quartz::clsid_audio_render;
 constexpr std::array<std::uint8_t,8> quartz_tail{0xb0,0x3a,0x00,0x20,0xaf,0x0b,0xa7,0x70};
 constexpr Guid quartz_iid(std::uint32_t a){return make_guid(a,0x0ad4,0x11ce,quartz_tail);}
 constexpr Guid iid_unknown=make_guid(0,0,0,{0xc0,0,0,0,0,0,0,0x46}),iid_dispatch=make_guid(0x00020400,0,0,{0xc0,0,0,0,0,0,0,0x46}),
@@ -44,11 +46,6 @@ constexpr Guid iid_basic_video2=make_guid(0x329bb360,0xf6ea,0x11d1,{0x90,0x38,0x
 constexpr Guid iid_am_direct_sound=make_guid(0x546f4260,0xd53e,0x11cf,{0xb3,0xf0,0x00,0xaa,0x00,0x37,0x61,0xc5});
 constexpr Guid iid_filter_graph2=make_guid(0x36b73882,0xc2c8,0x11cf,{0x8b,0x46,0x00,0x80,0x5f,0x6c,0xef,0x60}),
     iid_media_seeking=make_guid(0x36b73880,0xc2c8,0x11cf,{0x8b,0x46,0x00,0x80,0x5f,0x6c,0xef,0x60});
-constexpr Guid clsid_filter_graph=make_guid(0xe436ebb3,0x524f,0x11ce,{0x9f,0x53,0x00,0x20,0xaf,0x0b,0xa7,0x70}),
-    clsid_filter_graph_no_thread=make_guid(0xe436ebb8,0x524f,0x11ce,{0x9f,0x53,0x00,0x20,0xaf,0x0b,0xa7,0x70}),
-    clsid_async_reader=make_guid(0xe436ebb5,0x524f,0x11ce,{0x9f,0x53,0x00,0x20,0xaf,0x0b,0xa7,0x70}),
-    clsid_dsound_render=make_guid(0x79376820,0x07d0,0x11cf,{0xa2,0x4d,0x00,0x20,0xaf,0xd7,0x97,0x67}),
-    clsid_audio_render=make_guid(0xe30629d1,0x27e5,0x11ce,{0x87,0x5d,0x00,0x60,0x8c,0xb7,0x80,0x66});
 constexpr Guid time_format_media_time=make_guid(0x7b785574,0x8c82,0x11cf,{0xbc,0x0c,0x00,0xaa,0x00,0xac,0x74,0xf6});
 constexpr Guid time_format_none{};
 constexpr std::uint32_t s_ok=0,s_false=1,e_notimpl=0x80004001U,e_nointerface=0x80004002U,e_pointer=0x80004003U,e_abort=0x80004004U,e_fail=0x80004005U,
@@ -102,11 +99,14 @@ struct DirectShowState {
     std::map<std::uint64_t,DirectShowEnum> enums;
     std::map<std::uint64_t,std::pair<Guid,std::uint32_t>> factories;
     std::map<std::string,std::uint64_t> vtables;
+    std::uint32_t server_locks{};
     std::uint64_t video_class{};  // 已登錄「VideoRenderer」視窗類別的 atom
 };
 
 std::span<const WindowsServiceDescriptor> directshow_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
+        {"quartz.dll","AMGetErrorTextA",3,0,0,5},{"quartz.dll","AMGetErrorTextW",3,0,0,5},
+        {"quartz.dll","DllGetClassObject",3},{"quartz.dll","DllCanUnloadNow",0},
         {"internal-dshow-graph","QueryInterface",3},{"internal-dshow-graph","AddRef",1},{"internal-dshow-graph","Release",1},
         {"internal-dshow-graph","AddFilter",3},{"internal-dshow-graph","RemoveFilter",2},{"internal-dshow-graph","EnumFilters",2},
         {"internal-dshow-graph","FindFilterByName",3},{"internal-dshow-graph","ConnectDirect",4},{"internal-dshow-graph","Reconnect",2},
@@ -194,7 +194,7 @@ std::span<const WindowsServiceDescriptor> directshow_service_descriptors(){
 
 namespace {
 bool directshow_class(const Guid& clsid){
-    return clsid==clsid_filter_graph || clsid==clsid_filter_graph_no_thread || clsid==clsid_dsound_render || clsid==clsid_audio_render;
+    return std::ranges::any_of(quartz::classes,[&](const auto& entry){return entry.id==clsid;});
 }
 // IBasicAudio 的音量（1/100 dB，-10000～0）與平衡（-10000～10000）轉為左右增益。
 std::pair<float,float> directshow_gain(long volume,long balance){
@@ -233,41 +233,32 @@ std::uint64_t WindowsServices::create_directshow_object(GuestMemory& memory,cons
     state.filters.emplace(object,std::move(filter));return object;
 }
 
-bool WindowsServices::begin_directshow_com(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
-    const WindowsCall arg(state,memory,service);if(!arg(0))return false;
-    Guid clsid{};memory.read(GuestAddress{arg(0)},clsid);if(!directshow_class(clsid))return false;
-    const bool create=service.symbol=="CoCreateInstance";const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
-    const auto output=arg(4);const auto done=[&](std::uint32_t hr){arg.return_to(state,hr);return true;};
-    if(!output)return done(e_pointer);memory.store(GuestAddress{output},bits,0);if(!arg(3))return done(e_invalidarg);
-    if(!(static_cast<std::uint32_t>(arg(create?2:1))&1U))return done(0x80040154U); // quartz 只有 in-process 伺服器
-    Guid iid{};memory.read(GuestAddress{arg(3)},iid);
+std::uint32_t WindowsServices::get_directshow_class_factory(GuestState& state,GuestMemory& memory,const WindowsCall& call){
+    const auto out=call(2);
+    if(!out)return e_pointer;
+    const unsigned unit=x86_?4U:8U;
+    const auto bits=static_cast<std::uint8_t>(unit*8);
+    memory.store(GuestAddress{out},bits,0);
+    if(!call(0) || !call(1))return e_pointer;
+    Guid clsid{},iid{};
+    memory.read(GuestAddress{call(0)},clsid);
+    if(!directshow_class(clsid))return 0x80040111U;
+    memory.read(GuestAddress{call(1)},iid);
+    if(iid!=iid_unknown && iid!=iid_class_factory)return e_nointerface;
     if(!directshow_)directshow_=std::make_shared<DirectShowState>();
-    if(!create){
-        if(iid!=iid_unknown && iid!=iid_class_factory)return done(e_nointerface);
-        const auto factory=allocate_heap(memory,unit);if(!factory)return done(e_outofmemory);
-        memory.store(GuestAddress{factory},bits,directshow_vtable(memory,"internal-dshow-factory"));
-        directshow_->factories.emplace(factory,std::pair<Guid,std::uint32_t>{clsid,1});memory.store(GuestAddress{output},bits,factory);return done(s_ok);
+    const auto table=directshow_vtable(memory,"internal-dshow-factory");
+    const auto factory=allocate_heap(memory,unit);
+    if(!factory)return e_outofmemory;
+    try{
+        memory.store(GuestAddress{factory},bits,table);
+        directshow_->factories.emplace(factory,std::pair<Guid,std::uint32_t>{clsid,1});
+        memory.store(GuestAddress{out},bits,factory);
+    }catch(...){
+        directshow_->factories.erase(factory);
+        (void)free_heap(memory,factory,state);
+        throw;
     }
-    if(arg(1))return done(class_e_noaggregation);
-    std::uint64_t object=0;
-    try{object=create_directshow_object(memory,clsid);}catch(const std::bad_alloc&){return done(e_outofmemory);}
-    // 以 QueryInterface 規則取得要求的介面；失敗時釋放剛建立的物件。
-    std::uint64_t pointer=0;
-    if(const auto graph=directshow_->graphs.find(object);graph!=directshow_->graphs.end()){
-        const std::array<std::pair<Guid,unsigned>,10> map{{{iid_unknown,0},{iid_filter_graph,0},{iid_graph_builder,0},{iid_filter_graph2,0},{iid_media_control,1},
-            {iid_dispatch,1},{iid_media_event,2},{iid_media_event_ex,2},{iid_media_seeking,3},{iid_basic_audio,4}}};
-        for(const auto& [id,index]:map)if(id==iid){pointer=object+index*unit;break;}
-        if(!pointer && iid==iid_media_position)pointer=object+position_interface*unit;
-        if(!pointer && iid==iid_video_window)pointer=object+video_window_interface*unit;
-        if(!pointer && (iid==iid_basic_video || iid==iid_basic_video2))pointer=object+basic_video_interface*unit;
-        if(!pointer){directshow_->graphs.erase(graph);(void)free_heap(memory,object,state);return done(e_nointerface);}
-    }else{
-        if(iid==iid_unknown || iid==iid_persist || iid==iid_media_filter || iid==iid_base_filter)pointer=object;
-        else if(iid==iid_basic_audio && clsid!=clsid_async_reader)pointer=object+unit;
-        else if(iid==iid_am_direct_sound && clsid==clsid_dsound_render)pointer=object+2*unit;
-        if(!pointer){directshow_->filters.erase(object);(void)free_heap(memory,object,state);return done(e_nointerface);}
-    }
-    memory.store(GuestAddress{output},bits,pointer);return done(s_ok);
+    return s_ok;
 }
 
 // X64ARM_TRACE_DSHOW：1 列出 RenderFile，2 另列每個方法呼叫與完成通知（診斷用）。
@@ -314,6 +305,31 @@ void WindowsServices::poll_directshow(GuestMemory&){
 }
 
 std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if(service.family=="quartz.dll"){
+        const WindowsCall call(state,memory,service);
+        if(service.symbol=="AMGetErrorTextA" || service.symbol=="AMGetErrorTextW"){
+            std::uint64_t count=0;
+            if(call(1) && call(2)){
+                const auto format=service.symbol.ends_with('W')?"FormatMessageW":"FormatMessageA";
+                try{
+                    count=nested_service(state,memory,"kernel32.dll",format,
+                        {0x1a00,find_module(u"quartz.dll"),call(0),0,call(1),call(2),0});
+                }catch(const MemoryFault&){count=0;}
+                catch(const std::bad_alloc&){count=0;}
+            }
+            call.return_to(state,count);
+        }else if(service.symbol=="DllCanUnloadNow"){
+            const auto* ds=directshow_.get();
+            const bool idle=!ds || (ds->factories.empty() && ds->graphs.empty() && ds->filters.empty() &&
+                                    ds->enums.empty() && !ds->server_locks);
+            call.return_to(state,idle?s_ok:s_false);
+        }else{
+            try{call.return_to(state,get_directshow_class_factory(state,memory,call));}
+            catch(const MemoryFault&){call.return_to(state,e_pointer);}
+            catch(const std::bad_alloc&){call.return_to(state,e_outofmemory);}
+        }
+        return std::nullopt;
+    }
     return nested_continuation(state,memory,"DirectShow",[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
         using service_callback::Task;
         const WindowsCall call(s,m,service);const auto finish=[&](std::uint64_t value){
@@ -467,7 +483,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& stat
                 if(iid!=iid_unknown && iid!=iid_class_factory)co_return finish(e_nointerface);++found->second.second;store_pointer(call(2),self);co_return finish(s_ok);}
             if(name=="AddRef")co_return finish(++found->second.second);
             if(name=="Release"){const auto left=--found->second.second;if(!left){ds.factories.erase(found);(void)free_heap(m,self,s);}co_return finish(left);}
-            if(name=="LockServer")co_return finish(s_ok);
+            if(name=="LockServer"){
+                if(static_cast<std::int32_t>(call(1))){
+                    if(ds.server_locks==UINT32_MAX)co_return finish(e_unexpected);
+                    ++ds.server_locks;
+                }else{
+                    if(!ds.server_locks)co_return finish(e_unexpected);
+                    --ds.server_locks;
+                }
+                co_return finish(s_ok);
+            }
             if(name=="CreateInstance"){
                 if(!call(3))co_return finish(e_pointer);store_pointer(call(3),0);if(call(1))co_return finish(class_e_noaggregation);if(!call(2))co_return finish(e_invalidarg);
                 const auto clsid=found->second.first;const auto iid=guid_at(call(2));std::uint64_t object=0;

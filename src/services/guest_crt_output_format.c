@@ -110,6 +110,19 @@ static int retry_after_failure(unsigned index, unsigned* delay) {
 #undef CRT_ALLOCATION_PROVIDER
 #undef RETRY_ALLOC
 
+#ifdef __i386__
+/* VC8 的修飾入口以 ECX／EDX 傳遞參數，配置策略與同版 cdecl 入口共用。 */
+ENTRY void* __fastcall vc8FastMalloc(Size size) {
+    return vc8__malloc_crt(size);
+}
+ENTRY void* __fastcall vc8FastCalloc(Size count,Size size) {
+    return vc8__calloc_crt(count,size);
+}
+ENTRY void* __fastcall vc8FastRealloc(void* block,Size size) {
+    return vc8__realloc_crt(block,size);
+}
+#endif
+
 #ifdef _WIN64
 /* 初始化時填入現有小物件配置常式及各版 CRT 的回退位址。 */
 #define HEAP_ENTRY(tag, name) ENTRY __attribute__((section(".text$heap"), aligned(16))) const unsigned char tag##_##name[384] = {0xcc};

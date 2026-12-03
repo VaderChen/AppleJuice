@@ -21,6 +21,7 @@
 #include "registry_native_status.hpp"
 #include "registry_text_view.hpp"
 #include "guest_registry_batch.h"
+#include "legacy_crypto_catalog.hpp"
 #include "apphelp_cache_store.hpp"
 #include "apphelp_environment.hpp"
 #include "apphelp_sdb.hpp"
@@ -44,20 +45,24 @@ void WindowsServices::set_registry_file(std::filesystem::path path) {
     // 初始化與其他程序的讀寫共用 RegistryTransaction 的鎖及原子提交。
     RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_);
     if(transaction.error) return; // API 呼叫仍以同一後端回報實際 I/O 錯誤。
-    const bool install_categories=!category_manager_provisioned(runtime_.registry);
+    const bool install_components=!builtin_components_provisioned(runtime_.registry);
     const bool install_network=!network_registry_present(runtime_.registry);
-    if(!install_categories && !install_network) return;
+    if(!install_components && !install_network) return;
     const auto before=runtime_.registry;
     try {
-        if(install_categories)provision_category_manager(runtime_.registry);
+        if(install_components)provision_builtin_components(runtime_.registry);
         const bool network_changed=install_network && initialize_network_registry(runtime_.registry,*runtime_.network.configuration);
-        if(install_categories || network_changed)
+        if(install_components || network_changed)
             if(transaction.commit()) runtime_.registry=before;
     } catch(...) {runtime_.registry=before;throw;}
 }
 std::span<const WindowsServiceDescriptor> registry_service_descriptors() {
     static constexpr WindowsServiceDescriptor table[]{
         {"applejuice-registry.dll","ApplyRegistryChanges",3,0,0,0x6},
+        {"rpcrt4.dll","NdrDllRegisterProxy",3},{"rpcrt4.dll","NdrDllUnregisterProxy",3},
+        {"quartz.dll","DllRegisterServer",0},{"quartz.dll","DllUnregisterServer",0},
+        {"rsaenh.dll","DllRegisterServer",0},{"rsaenh.dll","DllUnregisterServer",0},
+        {"rsabase.dll","DllRegisterServer",0},{"rsabase.dll","DllUnregisterServer",0},
         {"advapi32.dll","GetCurrentHwProfileA",1},{"advapi32.dll","GetCurrentHwProfileW",1},
         {"advapi32.dll","RegDisablePredefinedCache",0},{"advapi32.dll","RegDisablePredefinedCacheEx",0},{"advapi32.dll","RegOpenCurrentUser",2,0,0,0x1},
         {"advapi32.dll","RegGetKeySecurity",4,0,0,0x2},{"advapi32.dll","RegSetKeySecurity",3,0,0,0x2},
@@ -351,7 +356,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,
     if(service.symbol=="RegGetKeySecurity" || service.symbol=="RegSetKeySecurity")return invoke_registry_security(state,memory,service);
     if(service.family=="ntdll.dll")return invoke_nt_registry(state,memory,service);
     const WindowsCall arg(state,memory,service);const auto symbol=service.symbol;auto& registry=runtime_.registry;
-    const bool batch=service.family=="applejuice-registry.dll" && symbol=="ApplyRegistryChanges";
+    const bool rsa_registration=service.family=="rsaenh.dll" || service.family=="rsabase.dll";
+    const bool quartz_registration=service.family=="quartz.dll";
+    const bool proxy_registration=service.family=="rpcrt4.dll";
+    const bool self_registration=rsa_registration || quartz_registration || proxy_registration;
+    bool retained_registration=false;
+    const bool batch=self_registration || (service.family=="applejuice-registry.dll" && symbol=="ApplyRegistryChanges");
+    const auto return_status=[&](std::uint32_t code){
+        if(self_registration && code && !(code&0x80000000U))code=0x80070000U|(code&0xffffU);
+        else if(!code && retained_registration)code=1; // DllUnregisterServer 的 S_FALSE 仍提交已移除的值。
+        arg.return_to(state,code);
+    };
     const bool atomic_write=batch || symbol=="RegSetValueA" || symbol=="RegSetValueW" ||
                             symbol.starts_with("RegSetKeyValue") || symbol.starts_with("RegDeleteKeyValue");
     try {
@@ -368,7 +383,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,
     const bool readonly=symbol.starts_with("RegOpen") || symbol.starts_with("RegQuery") || symbol.starts_with("RegGet") ||
         symbol.starts_with("RegEnum") || symbol=="RegCloseKey" || symbol=="RegNotifyChangeKeyValue";
     auto transaction=std::make_unique<RegistryTransaction>(registry,registry_file_,&registry_store_cache_,readonly);
-    if(transaction->error){zero_failure(transaction->error);arg.return_to(state,transaction->error);return std::nullopt;}
+    if(transaction->error){zero_failure(transaction->error);return_status(transaction->error);return std::nullopt;}
     restore_app_hives(registry);
     refresh_processor_registry(registry,memory.processor_count(),guest_processor_information(memory));
     refresh_vc_runtime_registry(registry);
@@ -384,7 +399,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,
     const auto done=[&](std::uint32_t result)->std::optional<std::uint32_t>{
         if(!result && changed){result=commit_registry_transaction(*transaction);if(result && !registry_file_.empty())registry=before_transaction;if(!result && !app_hives_.empty())result=persist_app_hives();}
         if(!result){for(const auto& [path,filter]:mutations)poll_registry_notifications(false,path,filter,&memory);poll_registry_notifications(false,{},0,&memory);}
-        rollback.accepted=!result;zero_failure(result);arg.return_to(state,result);return std::nullopt;
+        rollback.accepted=!result;zero_failure(result);return_status(result);return std::nullopt;
     };
     if(get_value){
         if((query_flags&~0x3003ffffU) || (query_flags&0x30000U)==0x30000U || ((query_flags&0xffffU)!=0xffffU && (query_flags&0xff80U)))return done(87);
@@ -462,7 +477,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,
     else {
         const auto found=registry.handles.find(arg(0));if(found==registry.handles.end())return done(6);handle=found->second;
     }
-    if(symbol=="RegCloseKey") {if(!predefined){registry.handles.erase(arg(0));runtime_.handle_flags.erase(arg(0));if(!app_hives_.empty())release_app_hives();poll_registry_notifications(false,{},0,&memory);}return done(0);}
+    if(symbol=="RegCloseKey"){
+        if(!predefined){
+            registry.handles.erase(arg(0));runtime_.handle_flags.erase(arg(0));
+            if(!app_hives_.empty())release_app_hives();
+            // 批次內用來查詢既有值的 handle 不對外公開。提交前不能把部分變更通知觀察者。
+            if(!batch)poll_registry_notifications(false,{},0,&memory);
+        }
+        return done(0);
+    }
     if(!registry.keys.contains(handle.path))return done(1018);
     // Windows 7 起使用共享鍵及 WOW64 重導向，不再對任何鍵進行 reflection。
     // 仍驗證 handle／存活鍵及輸出記憶體；啟用或停用不改變共享鍵語義。
@@ -724,6 +747,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,
     if(data_out){if(capacity<data.size())return done(234);memory.write(GuestAddress{data_out},data);}
     return done(0);
     };
+#include "windows_registry_self_registration.inc"
     if(!batch)return operation(symbol,{});
     // 一批變更共用同一筆已鎖定的交易及 ACL、WOW64、容量與通知規則。只在整批成功後提交。
     const auto address=arg(0),count=arg(1),require_match=arg(2);
@@ -746,8 +770,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,
         else if(kind==AjRegSetValue || (result!=2 && result!=3))return done(result);
     }
     return done(require_match && !matched?2U:0U);
-    }catch(const SecurityDescriptorError& error){arg.return_to(state,error.code);return std::nullopt;}
-    catch(const MemoryFault&){arg.return_to(state,998);return std::nullopt;}
-    catch(const std::bad_alloc&){arg.return_to(state,8);return std::nullopt;}
+    }catch(const SecurityDescriptorError& error){return_status(error.code);return std::nullopt;}
+    catch(const MemoryFault&){return_status(998);return std::nullopt;}
+    catch(const std::bad_alloc&){return_status(8);return std::nullopt;}
 }
 }

@@ -119,6 +119,15 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"cryptui.dll","#17","cryptui.dll","CryptUIDlgViewCertificateW"},
     {"cryptui.dll","#2","cryptui.dll","CryptUIDlgCertMgr"},
     {"dwmapi.dll","#102","dwmapi.dll","DwmEnableComposition"},
+    {"shell32.dll","#685","shell32.dll","SHPropStgCreate"},
+    {"shell32.dll","#688","shell32.dll","SHPropStgReadMultiple"},
+    {"shell32.dll","#689","shell32.dll","SHPropStgWriteMultiple"},
+    {"shell32.dll","#129","shell32.dll","DAD_AutoScroll"},
+    {"shell32.dll","#131","shell32.dll","DAD_DragEnterEx"},
+    {"shell32.dll","#132","shell32.dll","DAD_DragLeave"},
+    {"shell32.dll","#134","shell32.dll","DAD_DragMove"},
+    {"shell32.dll","#136","shell32.dll","DAD_SetDragImage"},
+    {"shell32.dll","#137","shell32.dll","DAD_ShowDragImage"},
     {"shell32.dll","#191","shell32.dll","SHUpdateImageA"},
     {"shell32.dll","#192","shell32.dll","SHUpdateImageW"},
     {"shell32.dll","#193","shell32.dll","SHHandleUpdateImage"},
@@ -240,7 +249,22 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     PROPSYS_GUEST(ClearPropVariantArray) PROPSYS_GUEST(ClearVariantArray)
     PROPSYS_GUEST(InitPropVariantFromStringAsVector) PROPSYS_GUEST(InitPropVariantVectorFromPropVariant)
 // Shell 的舊序號與屬性系統的具名入口共用客體 IPropertyBag 實作。
+    {"shlwapi.dll","#13","internal-propsys-bag","ShellRegisterAcceptFormats"},
+    {"shlwapi.dll","#461","internal-propsys-bag","ShellAppCompatFlags"},
+    {"shlwapi.dll","#476","internal-propsys-bag","ShellObjectCompatFlags"},
+    {"shcore.dll","#193","internal-propsys-bag","ShellObjectCompatFlags"},
+    {"shlwapi.dll","#186","internal-propsys-bag","ShellSimulateDrop"},
+    {"shlwapi.dll","#195","internal-propsys-bag","ShellIsExpandableFolder"},
+    {"shlwapi.dll","#404","internal-propsys-bag","ShellFolderEnumObjects"},
+    {"shlwapi.dll","#207","internal-propsys-bag","ShellContextInvoke"},
+    {"shlwapi.dll","#279","internal-propsys-bag","ShellInvokeFolderDefault"},
+    {"shlwapi.dll","#363","internal-propsys-bag","ShellInvokeFolderCommand"},
+    {"shlwapi.dll","#540","internal-propsys-bag","ShellInvokeOnMenu"},
+    {"shlwapi.dll","#541","internal-propsys-bag","ShellInvokeVerbList"},
+    {"shlwapi.dll","#545","internal-propsys-bag","ShellForwardMenuMessage"},
+    {"shlwapi.dll","#546","internal-propsys-bag","ShellPopupAtSite"},
     {"shlwapi.dll","#190","internal-propsys-bag","ShellHandleRestriction"},
+    {"shlwapi.dll","#515","shlwapi.dll","SHGetViewStatePropertyBag"},
     {"shlwapi.dll","#514","internal-propsys-bag","ShellProfferService"},
     {"shcore.dll","#140","internal-propsys-bag","ShellProfferService"},
     {"shlwapi.dll","#536","internal-propsys-bag","ShellQueryServicePropertyBag"},
@@ -255,6 +279,7 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"propsys.dll","PSCreatePropertyStoreFromObject","internal-propsys-memstore","GuestPSCreatePropertyStoreFromObject"},
     {"propsys.dll","PSCreatePropertyStoreFromPropertySetStorage","internal-propsys-memstore","GuestPSCreatePropertyStoreFromPropertySetStorage"},
     {"mfplat.dll","CreatePropertyStore","internal-propsys-memstore","GuestMFCreatePropertyStore"},
+    {"mf.dll","CreateNamedPropertyStore","internal-propsys-memstore","GuestMFCreateNamedPropertyStore"},
     {"propsys.dll","PSGetPropertyFromPropertyStorage","internal-propsys-memstore","GuestPSGetPropertyFromPropertyStorage"},
     {"propsys.dll","PSGetNamedPropertyFromPropertyStorage","internal-propsys-memstore","GuestPSGetNamedPropertyFromPropertyStorage"},
 #define BAG_PUBLIC(label) {"propsys.dll","PSPropertyBag_" #label,"internal-propsys-bag","GuestBag_" #label},
@@ -910,6 +935,21 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"lz32.dll","LZRead","kernel32.dll","LZRead"},
     {"lz32.dll","LZSeek","kernel32.dll","LZSeek"},
     {"lz32.dll","LZStart","kernel32.dll","LZStart"},
+    {"twinapi.appcore.dll","RegisterAppStateChangeNotification","kernel32.dll","RegisterAppStateChangeNotification"},
+    {"twinapi.appcore.dll","UnregisterAppStateChangeNotification","kernel32.dll","UnregisterAppStateChangeNotification"},
+    {"wintypes.dll","RoGetBufferMarshaler","combase.dll","RoGetBufferMarshaler"},
+    // 桌面客體使用相同的檔案權杖、分享模式與 sandbox 路徑解析。
+    {"windows.storage.onecore.dll","CopyFileFromAppW","kernel32.dll","CopyFileW"},
+    {"windows.storage.onecore.dll","CreateDirectoryFromAppW","kernel32.dll","CreateDirectoryW"},
+    {"windows.storage.onecore.dll","CreateFile2FromAppW","kernel32.dll","CreateFile2"},
+    {"windows.storage.onecore.dll","CreateFileFromAppW","kernel32.dll","CreateFileW"},
+    {"windows.storage.onecore.dll","DeleteFileFromAppW","kernel32.dll","DeleteFileW"},
+    {"windows.storage.onecore.dll","FindFirstFileExFromAppW","kernel32.dll","FindFirstFileExW"},
+    {"windows.storage.onecore.dll","GetFileAttributesExFromAppW","kernel32.dll","GetFileAttributesExW"},
+    {"windows.storage.onecore.dll","MoveFileFromAppW","kernel32.dll","MoveFileW"},
+    {"windows.storage.onecore.dll","RemoveDirectoryFromAppW","kernel32.dll","RemoveDirectoryW"},
+    {"windows.storage.onecore.dll","ReplaceFileFromAppW","kernel32.dll","ReplaceFileW"},
+    {"windows.storage.onecore.dll","SetFileAttributesFromAppW","kernel32.dll","SetFileAttributesW"},
     {"coml2.dll","CreateILockBytesOnHGlobal","ole32.dll","CreateILockBytesOnHGlobal"},
     {"coml2.dll","GetHGlobalFromILockBytes","ole32.dll","GetHGlobalFromILockBytes"},
     {"coml2.dll","StgCreateDocfile","ole32.dll","StgCreateDocfile"},
@@ -1377,6 +1417,10 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"unicows.dll","FormatMessageW","kernel32.dll","FormatMessageW"},
     {"ntoskrnl.exe","RtlZeroMemory","ntdll.dll","RtlZeroMemory"},{"ntoskrnl.exe","VerSetConditionMask","kernel32.dll","VerSetConditionMask"},{"ntoskrnl.exe","__C_specific_handler","kernel32.dll","__C_specific_handler"},
     {"ntoskrnl.exe","_local_unwind","msvcrt.dll","_local_unwind"},
+    {"ntoskrnl.exe","ExRaiseException","ntoskrnl.exe","RtlRaiseException"},
+    {"ntoskrnl.exe","ExRaiseStatus","ntoskrnl.exe","RtlRaiseStatus"},
+    {"ntoskrnl.exe","MmMapVideoDisplay","ntoskrnl.exe","MmMapIoSpace"},
+    {"ntoskrnl.exe","MmUnmapVideoDisplay","ntoskrnl.exe","MmUnmapIoSpace"},
     // ntoskrnl 的系統服務（Zw*／Nt*）與登錄、程序等 Rtl 函式：驅動宿主在呼叫端程序內執行驅動，沿用 ntdll 的同一實作；Zw* 對應同名的 Nt*。
     // 核心模式的 PreviousMode＝KernelMode（略過存取檢查、核心 handle）不另模擬，驅動以呼叫端程序的權杖與 handle 表執行。
     // 核心語義不同者不轉送：堆積（核心堆積與 pool）、RtlQueryRegistryValues（DIRECT 字串由 pool 配置、以 ExFreePool 釋放）與 Dbg*（驅動宿主自有的除錯輸出）。
@@ -1438,6 +1482,8 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"ntoskrnl.exe","ZwWaitForSingleObject","ntdll.dll","NtWaitForSingleObject"},{"ntoskrnl.exe","ZwWriteFile","ntdll.dll","NtWriteFile"},{"ntoskrnl.exe","ZwYieldExecution","ntdll.dll","NtYieldExecution"},
     // ntoskrnl 與 ntdll 共用的純函式（Rtl 字串、數值、位元圖、安全描述元、表格、時間、版本、IP 位址與 CRT 字串函式）；
     // 堆積、登錄、目前使用者、使用者執行緒、Zw／Nt 系統服務與偵錯輸出在核心模式語義不同，不在此列。
+    {"ntoskrnl.exe","LdrEnumResources","ntdll.dll","LdrEnumResources"},
+    {"ntoskrnl.exe","LdrFindResourceDirectory_U","ntdll.dll","LdrFindResourceDirectory_U"},
     {"ntoskrnl.exe","LdrAccessResource","ntdll.dll","LdrAccessResource"},{"ntoskrnl.exe","LdrFindResource_U","ntdll.dll","LdrFindResource_U"},{"ntoskrnl.exe","RtlAbsoluteToSelfRelativeSD","ntdll.dll","RtlAbsoluteToSelfRelativeSD"},{"ntoskrnl.exe","RtlAddAccessAllowedAce","ntdll.dll","RtlAddAccessAllowedAce"},
     {"ntoskrnl.exe","RtlAddAccessAllowedAceEx","ntdll.dll","RtlAddAccessAllowedAceEx"},{"ntoskrnl.exe","RtlAddAccessAllowedObjectAce","ntdll.dll","RtlAddAccessAllowedObjectAce"},{"ntoskrnl.exe","RtlAddAccessDeniedAceEx","ntdll.dll","RtlAddAccessDeniedAceEx"},{"ntoskrnl.exe","RtlAddAccessDeniedObjectAce","ntdll.dll","RtlAddAccessDeniedObjectAce"},
     {"ntoskrnl.exe","RtlAddAce","ntdll.dll","RtlAddAce"},{"ntoskrnl.exe","RtlAddAtomToAtomTable","ntdll.dll","RtlAddAtomToAtomTable"},{"ntoskrnl.exe","RtlAddAuditAccessAceEx","ntdll.dll","RtlAddAuditAccessAceEx"},{"ntoskrnl.exe","RtlAddAuditAccessObjectAce","ntdll.dll","RtlAddAuditAccessObjectAce"},
@@ -1474,6 +1520,9 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"ntoskrnl.exe","RtlIpv6StringToAddressW","ntdll.dll","RtlIpv6StringToAddressW"},{"ntoskrnl.exe","RtlIsGenericTableEmpty","ntdll.dll","RtlIsGenericTableEmpty"},{"ntoskrnl.exe","RtlIsNameLegalDOS8Dot3","ntdll.dll","RtlIsNameLegalDOS8Dot3"},{"ntoskrnl.exe","RtlIsNormalizedString","ntdll.dll","RtlIsNormalizedString"},
     {"ntoskrnl.exe","RtlLargeIntegerToChar","ntdll.dll","RtlLargeIntegerToChar"},{"ntoskrnl.exe","RtlLengthRequiredSid","advapi32.dll","GetSidLengthRequired"},{"ntoskrnl.exe","RtlLengthSecurityDescriptor","advapi32.dll","GetSecurityDescriptorLength"},{"ntoskrnl.exe","RtlLengthSid","advapi32.dll","GetLengthSid"},
     {"ntoskrnl.exe","KeQueryMaximumGroupCount","ntoskrnl.exe","KeQueryActiveGroupCount"},
+    {"ntoskrnl.exe","PsGetCurrentProcess","ntoskrnl.exe","IoGetCurrentProcess"},
+    {"ntoskrnl.exe","PsGetCurrentThread","ntoskrnl.exe","KeGetCurrentThread"},
+    {"ntoskrnl.exe","PsGetThreadProcess","ntoskrnl.exe","IoThreadToProcess"},
     {"ntoskrnl.exe","KeQueryMaximumProcessorCountEx","ntoskrnl.exe","KeQueryActiveProcessorCountEx"},
     {"ndis.sys","NdisActiveGroupCount","ntoskrnl.exe","KeQueryActiveGroupCount"},
     {"ndis.sys","NdisMaxGroupCount","ntoskrnl.exe","KeQueryActiveGroupCount"},
@@ -1507,6 +1556,7 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"ntoskrnl.exe","RtlQueryDynamicTimeZoneInformation","ntdll.dll","RtlQueryDynamicTimeZoneInformation"},{"ntoskrnl.exe","RtlQueryInformationAcl","ntdll.dll","RtlQueryInformationAcl"},{"ntoskrnl.exe","RtlQueryTimeZoneInformation","ntdll.dll","RtlQueryTimeZoneInformation"},{"ntoskrnl.exe","RtlRaiseStatus","ntdll.dll","RtlRaiseStatus"},
     {"ntoskrnl.exe","RtlRandom","ntdll.dll","RtlRandom"},{"ntoskrnl.exe","RtlRandomEx","ntdll.dll","RtlRandomEx"},{"ntoskrnl.exe","RtlRealPredecessor","ntdll.dll","RtlRealPredecessor"},{"ntoskrnl.exe","RtlRealSuccessor","ntdll.dll","RtlRealSuccessor"},
     {"ntoskrnl.exe","RtlRunOnceBeginInitialize","ntdll.dll","RtlRunOnceBeginInitialize"},{"ntoskrnl.exe","RtlRunOnceComplete","ntdll.dll","RtlRunOnceComplete"},{"ntoskrnl.exe","RtlRunOnceExecuteOnce","ntdll.dll","RtlRunOnceExecuteOnce"},{"ntoskrnl.exe","RtlRunOnceInitialize","kernel32.dll","InitOnceInitialize"},
+    {"ntoskrnl.exe","RtlSelfRelativeToAbsoluteSD2","ntdll.dll","RtlSelfRelativeToAbsoluteSD2"},
     {"ntoskrnl.exe","RtlSecondsSince1970ToTime","ntdll.dll","RtlSecondsSince1970ToTime"},{"ntoskrnl.exe","RtlSecondsSince1980ToTime","ntdll.dll","RtlSecondsSince1980ToTime"},{"ntoskrnl.exe","RtlSelfRelativeToAbsoluteSD","ntdll.dll","RtlSelfRelativeToAbsoluteSD"},{"ntoskrnl.exe","RtlSetAllBits","ntdll.dll","RtlSetAllBits"},
     {"ntoskrnl.exe","RtlSetBits","ntdll.dll","RtlSetBits"},{"ntoskrnl.exe","RtlSetControlSecurityDescriptor","ntdll.dll","RtlSetControlSecurityDescriptor"},{"ntoskrnl.exe","RtlSetDaclSecurityDescriptor","ntdll.dll","RtlSetDaclSecurityDescriptor"},{"ntoskrnl.exe","RtlSetExtendedFeaturesMask","ntdll.dll","RtlSetExtendedFeaturesMask"},
     {"ntoskrnl.exe","RtlSetGroupSecurityDescriptor","ntdll.dll","RtlSetGroupSecurityDescriptor"},{"ntoskrnl.exe","RtlSetOwnerSecurityDescriptor","ntdll.dll","RtlSetOwnerSecurityDescriptor"},{"ntoskrnl.exe","RtlSetSaclSecurityDescriptor","ntdll.dll","RtlSetSaclSecurityDescriptor"},{"ntoskrnl.exe","RtlSplay","ntdll.dll","RtlSplay"},
@@ -1569,6 +1619,8 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"shcore.dll","IStream_Copy","shlwapi.dll","IStream_Copy"},
     {"shcore.dll","IStream_ReadStr","shlwapi.dll","IStream_ReadStr"},
     {"shcore.dll","IStream_WriteStr","shlwapi.dll","IStream_WriteStr"},
+    {"shcore.dll","#102","shlwapi.dll","#166"},
+    {"shcore.dll","#109","shlwapi.dll","#628"},{"shcore.dll","#110","shlwapi.dll","#627"},
     {"shlwapi.dll","#568","shlwapi.dll","IStream_Copy"},
     {"shlwapi.dll","#596","shlwapi.dll","IStream_ReadStr"},
     {"shlwapi.dll","#597","shlwapi.dll","IStream_WriteStr"},
@@ -1606,8 +1658,6 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"kernel32.dll","K32EnumDeviceDrivers","psapi.dll","EnumDeviceDrivers"},{"kernel32.dll","K32GetDeviceDriverBaseNameA","psapi.dll","GetDeviceDriverBaseNameA"},
     {"kernel32.dll","K32GetDeviceDriverBaseNameW","psapi.dll","GetDeviceDriverBaseNameW"},{"kernel32.dll","K32GetDeviceDriverFileNameA","psapi.dll","GetDeviceDriverFileNameA"},
     {"kernel32.dll","K32GetDeviceDriverFileNameW","psapi.dll","GetDeviceDriverFileNameW"},
-    // WSCEnumProtocols32：64 位元程序列舉 32 位元目錄；兩種目錄的內建提供者相同。
-    {"ws2_32.dll","WSCEnumProtocols32","ws2_32.dll","WSCEnumProtocols"},
     {"winmm.dll","#2","winmm.dll","PlaySoundA"},
     {"shlwapi.dll","#320","internal-shell-mime","RegisterMIMETypeForExtensionA"},
     {"shlwapi.dll","#321","internal-shell-mime","RegisterMIMETypeForExtensionW"},
@@ -1712,6 +1762,8 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     // 視窗字元分類、程序模組與版本資源等函式（advapi32／shlwapi／user32／psapi／version 轉送到它）；這些名稱指向原家族的同一實作，
     // 讓以 kernelbase 匯入或 GetProcAddress(kernelbase, …) 的程式解析到既有服務。
     {"kernel32.dll","GetSecurityDescriptorRMControl","advapi32.dll","GetSecurityDescriptorRMControl"},
+    {"kernel32.dll","QuerySecurityAccessMask","advapi32.dll","QuerySecurityAccessMask"},
+    {"kernel32.dll","SetSecurityAccessMask","advapi32.dll","SetSecurityAccessMask"},
     {"kernel32.dll","SetSecurityDescriptorRMControl","advapi32.dll","SetSecurityDescriptorRMControl"},
     {"kernel32.dll","AccessCheckByType","advapi32.dll","AccessCheckByType"},{"kernel32.dll","AddAccessAllowedObjectAce","advapi32.dll","AddAccessAllowedObjectAce"},{"kernel32.dll","AddAccessDeniedObjectAce","advapi32.dll","AddAccessDeniedObjectAce"},{"kernel32.dll","AddAuditAccessObjectAce","advapi32.dll","AddAuditAccessObjectAce"},{"kernel32.dll","ConvertToAutoInheritPrivateObjectSecurity","advapi32.dll","ConvertToAutoInheritPrivateObjectSecurity"},{"kernel32.dll","CreatePrivateObjectSecurity","advapi32.dll","CreatePrivateObjectSecurity"},{"kernel32.dll","CreatePrivateObjectSecurityEx","advapi32.dll","CreatePrivateObjectSecurityEx"},{"kernel32.dll","CreatePrivateObjectSecurityWithMultipleInheritance","advapi32.dll","CreatePrivateObjectSecurityWithMultipleInheritance"},{"kernel32.dll","DestroyPrivateObjectSecurity","advapi32.dll","DestroyPrivateObjectSecurity"},{"kernel32.dll","GetPrivateObjectSecurity","advapi32.dll","GetPrivateObjectSecurity"},{"kernel32.dll","SetPrivateObjectSecurity","advapi32.dll","SetPrivateObjectSecurity"},{"kernel32.dll","SetPrivateObjectSecurityEx","advapi32.dll","SetPrivateObjectSecurityEx"},
     // ntdll 的 NtdllDefWindowProc_A／W、NtdllDialogWndProc_A／W 是 user32 預設視窗與對話方塊程序的轉接入口，參數相同。
@@ -1751,6 +1803,9 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"kernel32.dll","ImpersonateSelf","advapi32.dll","ImpersonateSelf"},{"kernel32.dll","InitializeAcl","advapi32.dll","InitializeAcl"},{"kernel32.dll","InitializeSecurityDescriptor","advapi32.dll","InitializeSecurityDescriptor"},
     {"kernel32.dll","InitializeSid","advapi32.dll","InitializeSid"},{"kernel32.dll","IsTokenRestricted","advapi32.dll","IsTokenRestricted"},{"kernel32.dll","IsValidAcl","advapi32.dll","IsValidAcl"},
     {"kernel32.dll","IsValidSecurityDescriptor","advapi32.dll","IsValidSecurityDescriptor"},{"kernel32.dll","IsValidSid","advapi32.dll","IsValidSid"},{"kernel32.dll","IsWellKnownSid","advapi32.dll","IsWellKnownSid"},
+    {"kernel32.dll","MakeAbsoluteSD2","advapi32.dll","MakeAbsoluteSD2"},
+    {"kernel32.dll","IsValidRelativeSecurityDescriptor","ntdll.dll","RtlValidRelativeSecurityDescriptor"},
+    {"advapi32.dll","IsValidRelativeSecurityDescriptor","ntdll.dll","RtlValidRelativeSecurityDescriptor"},
     {"kernel32.dll","MakeAbsoluteSD","advapi32.dll","MakeAbsoluteSD"},{"kernel32.dll","MakeSelfRelativeSD","advapi32.dll","MakeSelfRelativeSD"},{"kernel32.dll","MapGenericMask","advapi32.dll","MapGenericMask"},
     {"kernel32.dll","PerfCreateInstance","advapi32.dll","PerfCreateInstance"},{"kernel32.dll","PerfDeleteInstance","advapi32.dll","PerfDeleteInstance"},{"kernel32.dll","PerfSetCounterRefValue","advapi32.dll","PerfSetCounterRefValue"},
     {"kernel32.dll","PerfSetCounterSetInfo","advapi32.dll","PerfSetCounterSetInfo"},{"kernel32.dll","PerfSetULongCounterValue","advapi32.dll","PerfSetULongCounterValue"},{"kernel32.dll","PerfSetULongLongCounterValue","advapi32.dll","PerfSetULongLongCounterValue"},
@@ -1858,6 +1913,8 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"msi.dll","#32","msi.dll","MsiDatabaseOpenViewW"},
     {"msi.dll","#36","msi.dll","MsiEnumClientsA"},
     {"msi.dll","#37","msi.dll","MsiEnumClientsW"},
+    {"msi.dll","#42","msi.dll","MsiEnumFeaturesA"},
+    {"msi.dll","#43","msi.dll","MsiEnumFeaturesW"},
     {"msi.dll","#40","msi.dll","MsiEnumComponentsA"},
     {"msi.dll","#41","msi.dll","MsiEnumComponentsW"},
     {"msi.dll","#44","msi.dll","MsiEnumProductsA"},
@@ -1900,8 +1957,12 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"msi.dll","#173","msi.dll","MsiGetComponentPathW"},
     {"msi.dll","#194","msi.dll","MsiGetFileVersionA"},
     {"msi.dll","#195","msi.dll","MsiGetFileVersionW"},
+    {"msi.dll","#200","msi.dll","MsiDecomposeDescriptorA"},
+    {"msi.dll","#201","msi.dll","MsiDecomposeDescriptorW"},
     {"msi.dll","#204","msi.dll","MsiEnumRelatedProductsA"},
     {"msi.dll","#205","msi.dll","MsiEnumRelatedProductsW"},
+    {"msi.dll","#216","msi.dll","MsiGetShortcutTargetA"},
+    {"msi.dll","#217","msi.dll","MsiGetShortcutTargetW"},
     {"msi.dll","#218","msi.dll","MsiGetFileHashA"},
     {"msi.dll","#219","msi.dll","MsiGetFileHashW"},
     {"comctl32.dll","#376","internal-comctl-string","IntlStrEqWorkerA"},
@@ -2131,6 +2192,7 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"win32u.dll","NtGdiMoveTo","gdi32.dll","MoveToEx"},
     {"win32u.dll","NtUserGetAsyncKeyState","user32.dll","GetAsyncKeyState"},
     {"win32u.dll","NtUserGetKeyState","user32.dll","GetKeyState"},
+    {"user32.dll","#2521","user32.dll","GetProcessUIContextInformation"},
     {"user32.dll","#2671","user32.dll","ShellRegisterHotKey"},
     {"win32u.dll","NtUserShellRegisterHotKey","user32.dll","ShellRegisterHotKey"},
     {"win32u.dll","NtUserKillSystemTimer","user32.dll","KillSystemTimer"},
@@ -2222,6 +2284,8 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"comctl32_v6.dll","#382","comctl32.dll","#382"},
     {"win32u.dll","NtUserEnableScrollBar","user32.dll","EnableScrollBar"},
     {"win32u.dll","NtUserGetScrollBarInfo","user32.dll","GetScrollBarInfo"},
+    {"win32u.dll","NtUserGetComboBoxInfo","user32.dll","GetComboBoxInfo"},
+    {"win32u.dll","NtUserGetListBoxInfo","user32.dll","GetListBoxInfo"},
     {"win32u.dll","NtUserSetScrollInfo","user32.dll","SetScrollInfo"},
     {"win32u.dll","NtUserShowScrollBar","user32.dll","ShowScrollBar"},
     {"win32u.dll","NtUserGetDC","user32.dll","GetDC"},
@@ -2978,6 +3042,8 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"windows.storage.dll","SHGetFileInfoW","shell32.dll","SHGetFileInfoW"},
     {"unicows.dll","SHGetFileInfoW","shell32.dll","SHGetFileInfoW"},
     {"shell32.dll","SHGetPathFromIDList","shell32.dll","SHGetPathFromIDListA"},
+    {"shlwapi.dll","#333","shell32.dll","SHBrowseForFolderW"},
+    {"shlwapi.dll","#335","shell32.dll","ShellExecuteExW"},
     {"shlwapi.dll","#334","shell32.dll","SHGetPathFromIDListW"},
     {"unicows.dll","SHGetPathFromIDListW","shell32.dll","SHGetPathFromIDListW"},
     {"windows.storage.dll","SHGetPathFromIDListW","shell32.dll","SHGetPathFromIDListW"},
@@ -3321,7 +3387,7 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"ntdll.dll","RtlGetProductInfo","kernel32.dll","GetProductInfo"},{"ntdll.dll","RtlGetProcessHeaps","kernel32.dll","GetProcessHeaps"},
     {"ntdll.dll","RtlExitUserProcess","kernel32.dll","ExitProcess"},{"ntdll.dll","RtlFindExportedRoutineByName","kernel32.dll","GetProcAddress"},
     {"ntdll.dll","RtlSetUnhandledExceptionFilter","kernel32.dll","SetUnhandledExceptionFilter"},
-    {"ntdll.dll","RtlGetNativeSystemInformation","ntdll.dll","NtQuerySystemInformation"},{"ntdll.dll","RtlNtStatusToDosErrorNoTeb","ntdll.dll","RtlNtStatusToDosError"},
+    {"ntdll.dll","RtlGetNativeSystemInformation","ntdll.dll","NtQuerySystemInformation",AliasArchitecture::X64},{"ntdll.dll","RtlNtStatusToDosErrorNoTeb","ntdll.dll","RtlNtStatusToDosError"},
     {"ntdll.dll","LdrResolveDelayLoadedAPI","kernel32.dll","ResolveDelayLoadedAPI"},
     // kernel32 的無尾碼字串函式即 ANSI 版本；多媒體計時與記憶體輔助函式轉送到 winmm／ntdll 的同一實作。
     {"kernel32.dll","lstrcat","kernel32.dll","lstrcatA"},{"kernel32.dll","lstrcmp","kernel32.dll","lstrcmpA"},{"kernel32.dll","lstrcmpi","kernel32.dll","lstrcmpiA"},
@@ -3445,6 +3511,9 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
 #define CRT_INTEGER_TEXT(name,unit,input,bits,sign,wide) DEBUG_CRT_EXPORT(name)
 #include "crt_integer_text_entries.inc"
 #undef CRT_INTEGER_TEXT
+    DEBUG_CRT_EXPORT(signal)
+    DEBUG_CRT_EXPORT(raise)
+    DEBUG_CRT_EXPORT(_purecall)
     DEBUG_CRT_EXPORT(bsearch)
     DEBUG_CRT_EXPORT(qsort)
     DEBUG_CRT_EXPORT(_chdir)
@@ -3980,6 +4049,8 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"win32u.dll","NtGdiDdDDIGetMultisampleMethodList","gdi32.dll","D3DKMTGetMultisampleMethodList"},
     {"d3d11.dll","D3DKMTGetMultisampleMethodList","gdi32.dll","D3DKMTGetMultisampleMethodList"},
     {"win32u.dll","NtGdiDdDDIGetScanLine","gdi32.dll","D3DKMTGetScanLine"},
+    {"win32u.dll","NtGdiDdDDICheckMonitorPowerState","gdi32.dll","D3DKMTCheckMonitorPowerState"},
+    {"win32u.dll","NtGdiDdDDIPollDisplayChildren","gdi32.dll","D3DKMTPollDisplayChildren"},
     {"win32u.dll","NtGdiDdDDICheckOcclusion","gdi32.dll","D3DKMTCheckOcclusion"},
     {"win32u.dll","NtGdiDdDDISetVidPnSourceOwner","gdi32.dll","D3DKMTSetVidPnSourceOwner"},
     {"win32u.dll","NtGdiDdDDICreateAllocation","gdi32.dll","D3DKMTCreateAllocation"},
@@ -4005,6 +4076,22 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"win32u.dll","NtGdiDdDDIDestroyHwContext","gdi32.dll","D3DKMTDestroyHwContext"},
     {"win32u.dll","NtGdiDdDDICreateHwQueue","gdi32.dll","D3DKMTCreateHwQueue"},
     {"win32u.dll","NtGdiDdDDIDestroyHwQueue","gdi32.dll","D3DKMTDestroyHwQueue"},
+    {"gdi32.dll","D3DKMTCreatePagingQueue","win32u.dll","NtGdiDdDDICreatePagingQueue"},
+    {"gdi32.dll","D3DKMTDestroyPagingQueue","win32u.dll","NtGdiDdDDIDestroyPagingQueue"},
+    // 圖形 API Set 的各版本共用 DXCore 序號。GDI 名稱與序號都進入同一個 WDDM 服務。
+#define DXCORE_GDI(ordinal, suffix) {"dxcore.dll", "#" #ordinal, "gdi32.dll", "D3DKMT" #suffix},
+#define DXCORE_NT(ordinal, suffix) DXCORE_GDI(ordinal, suffix) \
+    {"gdi32.dll", "D3DKMT" #suffix, "win32u.dll", "NtGdiDdDDI" #suffix},
+#include "dxcore_kmt_ordinals.inc"
+#undef DXCORE_NT
+#undef DXCORE_GDI
+    {"dxcore.dll","#211","dxcore.dll","DXCoreCreateAdapterFactory"},
+    {"win32u.dll","NtGdiDdDDIInvalidateCache","gdi32.dll","D3DKMTInvalidateCache"},
+    {"win32u.dll","NtGdiDdDDIUpdateAllocationProperty","gdi32.dll","D3DKMTUpdateAllocationProperty"},
+    {"win32u.dll","NtGdiDdDDIMapGpuVirtualAddress","gdi32.dll","D3DKMTMapGpuVirtualAddress"},
+    {"win32u.dll","NtGdiDdDDIUpdateGpuVirtualAddress","gdi32.dll","D3DKMTUpdateGpuVirtualAddress"},
+    {"win32u.dll","NtGdiDdDDIReserveGpuVirtualAddress","gdi32.dll","D3DKMTReserveGpuVirtualAddress"},
+    {"win32u.dll","NtGdiDdDDIFreeGpuVirtualAddress","gdi32.dll","D3DKMTFreeGpuVirtualAddress"},
     {"win32u.dll","NtGdiDdDDIMakeResident","gdi32.dll","D3DKMTMakeResident"},
     {"win32u.dll","NtGdiDdDDIEvict","gdi32.dll","D3DKMTEvict"},
     {"win32u.dll","NtGdiDdDDIQueryProcessOfferInfo","gdi32.dll","D3DKMTQueryProcessOfferInfo"},
@@ -4022,6 +4109,9 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"win32u.dll","NtGdiDdDDIOpenResourceFromNtHandle","gdi32.dll","D3DKMTOpenResourceFromNtHandle"},
     {"win32u.dll","NtGdiDdDDIShareObjects","gdi32.dll","D3DKMTShareObjects"},
     {"win32u.dll","NtGdiDdDDIOpenNtHandleFromName","gdi32.dll","D3DKMTOpenNtHandleFromName"},
+    {"win32u.dll","NtGdiDdDDIOpenSyncObjectFromNtHandle","gdi32.dll","D3DKMTOpenSyncObjectFromNtHandle"},
+    {"win32u.dll","NtGdiDdDDIOpenSyncObjectFromNtHandle2","gdi32.dll","D3DKMTOpenSyncObjectFromNtHandle2"},
+    {"win32u.dll","NtGdiDdDDIOpenSyncObjectNtHandleFromName","gdi32.dll","D3DKMTOpenSyncObjectNtHandleFromName"},
     {"d3d11.dll","D3DKMTCreateAllocation","gdi32.dll","D3DKMTCreateAllocation"},
     {"d3d11.dll","D3DKMTDestroyAllocation","gdi32.dll","D3DKMTDestroyAllocation"},
     {"d3d11.dll","D3DKMTLock","gdi32.dll","D3DKMTLock"},
@@ -4073,6 +4163,35 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"evr.dll","MFConvertColorInfoToDXVA","mfplat.dll","MFConvertColorInfoToDXVA"},{"evr.dll","MFCreateDXSurfaceBuffer","mfplat.dll","MFCreateDXSurfaceBuffer"},{"evr.dll","MFCreateVideoMediaType","mfplat.dll","MFCreateVideoMediaType"},
     {"evr.dll","MFCreateVideoMediaTypeFromSubtype","mfplat.dll","MFCreateVideoMediaTypeFromSubtype"},{"evr.dll","MFCreateVideoMediaTypeFromVideoInfoHeader","mfplat.dll","MFCreateVideoMediaTypeFromVideoInfoHeader"},{"evr.dll","MFInitVideoFormat_RGB","mfplat.dll","MFInitVideoFormat_RGB"},
     {"spoolss.dll","EnumMonitorsW","winspool.drv","EnumMonitorsW"},{"spoolss.dll","EnumPortsW","winspool.drv","EnumPortsW"},{"spoolss.dll","GetPrinterDriverDirectoryW","winspool.drv","GetPrinterDriverDirectoryW"},
+    // 印表機控制代碼、佇列與工作與用戶端 DLL 共用同一個列印服務。
+    {"spoolss.dll","OpenPrinterW","winspool.drv","OpenPrinterW"},
+    {"spoolss.dll","ClosePrinter","winspool.drv","ClosePrinter"},
+    {"spoolss.dll","ResetPrinterW","winspool.drv","ResetPrinterW"},
+    {"spoolss.dll","EnumPrintersW","winspool.drv","EnumPrintersW"},
+    {"spoolss.dll","GetPrinterW","winspool.drv","GetPrinterW"},
+    {"spoolss.dll","SetPrinterW","winspool.drv","SetPrinterW"},
+    {"spoolss.dll","AddJobW","winspool.drv","AddJobW"},
+    {"spoolss.dll","ScheduleJob","winspool.drv","ScheduleJob"},
+    {"spoolss.dll","EnumJobsW","winspool.drv","EnumJobsW"},
+    {"spoolss.dll","GetJobW","winspool.drv","GetJobW"},
+    {"spoolss.dll","SetJobW","winspool.drv","SetJobW"},
+    {"spoolss.dll","ReadPrinter","winspool.drv","ReadPrinter"},
+    {"spoolss.dll","SeekPrinter","winspool.drv","SeekPrinter"},
+    // 印表機登錄資料與用戶端 DLL 共用同一個列印服務。
+    {"spoolss.dll","GetPrinterDataW","winspool.drv","GetPrinterDataW"},
+    {"spoolss.dll","SetPrinterDataW","winspool.drv","SetPrinterDataW"},
+    {"spoolss.dll","EnumPrinterDataW","winspool.drv","EnumPrinterDataW"},
+    {"spoolss.dll","DeletePrinterDataW","winspool.drv","DeletePrinterDataW"},
+    {"spoolss.dll","GetPrinterDataExW","winspool.drv","GetPrinterDataExW"},
+    {"spoolss.dll","SetPrinterDataExW","winspool.drv","SetPrinterDataExW"},
+    {"spoolss.dll","EnumPrinterDataExW","winspool.drv","EnumPrinterDataExW"},
+    {"spoolss.dll","DeletePrinterDataExW","winspool.drv","DeletePrinterDataExW"},
+    {"spoolss.dll","EnumPrinterKeyW","winspool.drv","EnumPrinterKeyW"},
+    {"spoolss.dll","DeletePrinterKeyW","winspool.drv","DeletePrinterKeyW"},
+    // 列印處理器與用戶端 DLL 共用同一個列印服務。
+    {"spoolss.dll","EnumPrintProcessorDatatypesW","winspool.drv","EnumPrintProcessorDatatypesW"},
+    {"spoolss.dll","EnumPrintProcessorsW","winspool.drv","EnumPrintProcessorsW"},
+    {"spoolss.dll","GetPrintProcessorDirectoryW","winspool.drv","GetPrintProcessorDirectoryW"},
     // 舊版 D3DX10 的數學入口轉發到共用數學服務。
 #define D3DX_MATH_EXPORTS(module) \
     {module,"D3DXFloat16To32Array","d3dx9_43.dll","D3DXFloat16To32Array"}, \

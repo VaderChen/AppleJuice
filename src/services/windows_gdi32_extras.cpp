@@ -33,6 +33,8 @@ void write_enum_object(GuestMemory& memory,std::uint64_t address,std::uint32_t t
 std::span<const WindowsServiceDescriptor> gdi32_extra_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"win32u.dll","NtGdiEnumObjects",4,0,0,0x6},{"win32u.dll","NtGdiFlush",0},{"win32u.dll","NtGdiPolyTextOutW",4,0,0,0xc},
+        {"win32u.dll","NtGdiCreateColorSpace",1},{"win32u.dll","NtGdiDeleteColorSpace",1},
+        {"win32u.dll","NtGdiSetColorSpace",2},
         {"gdi32.dll","PolyTextOutA",3,0,0,0x4},{"gdi32.dll","PolyTextOutW",3,0,0,0x4},{"gdi32.dll","PolyDraw",4,0,0,0x8},
         {"gdi32.dll","LineDDA",6,0,0,0xf},{"gdi32.dll","GetTransform",3,0,0,0x2},
         {"gdi32.dll","GetCharWidthFloatA",4,0,0,0x6},{"gdi32.dll","GetCharWidthFloatW",4,0,0,0x6},
@@ -114,6 +116,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi32_extra(GuestState& sta
                     gui_.default_color_space=gui_.next_object++;gui_.color_spaces.emplace(gui_.default_color_space,std::move(bytes));}
                 return gui_.default_color_space;
             };
+            if(name=="NtGdiCreateColorSpace"){
+                // 核心 ABI 傳入完整 LOGCOLORSPACEEXW，尾端的 DWORD 是建立旗標。
+                std::vector<std::uint8_t> bytes(wide_size+4);
+                memory.read(GuestAddress{arg(0)},bytes);
+                const auto handle=gui_.next_object++;
+                gui_.color_spaces.emplace(handle,std::move(bytes));
+                return done(handle);
+            }
             if(name.starts_with("CreateColorSpace")){
                 const bool wide=name.ends_with('W');const auto source=arg(0);if(!source)return fail(87);
                 if(memory.load(GuestAddress{source},32)!=0x50534f43U || memory.load(GuestAddress{source+4},32)!=0x400U || memory.load(GuestAddress{source+8},32)!=(wide?wide_size:narrow_size))return fail(87);
@@ -123,8 +133,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi32_extra(GuestState& sta
                 for(unsigned b=0;b<4;++b)bytes[8+b]=static_cast<std::uint8_t>(wide_size>>(8*b));
                 const auto handle=gui_.next_object++;gui_.color_spaces.emplace(handle,std::move(bytes));return done(handle);
             }
-            if(name=="DeleteColorSpace"){
+            if(name=="DeleteColorSpace" || name=="NtGdiDeleteColorSpace"){
                 const auto found=gui_.color_spaces.find(arg(0));if(found==gui_.color_spaces.end())return fail(6);
+                if(name=="NtGdiDeleteColorSpace" && arg(0)==gui_.default_color_space)return done(0);
                 if(arg(0)!=gui_.default_color_space){
                     gui_.color_spaces.erase(found);
                     if(icm_profiles_)icm_profiles_->release_space(arg(0));
@@ -139,9 +150,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi32_extra(GuestState& sta
             if(name.starts_with("GetLogColorSpace")){
                 const bool wide=name.ends_with('W');const auto found=gui_.color_spaces.find(arg(0));if(found==gui_.color_spaces.end())return fail(6);
                 const auto size=wide?wide_size:narrow_size;if(!arg(1))return fail(87);if(u32(2)<size)return fail(122);
-                auto bytes=found->second;
+                // 公開查詢只輸出 LOGCOLORSPACE；不可寫到呼叫者結構後方。
+                std::vector<std::uint8_t> bytes(found->second.begin(),found->second.begin()+wide_size);
                 if(!wide){std::u16string file;for(unsigned i=0;i<259;++i){const auto c=static_cast<char16_t>(bytes[header+i*2]|(bytes[header+i*2+1]<<8));if(!c)break;file+=c;}
-                    const auto text=utf16_to_utf8(file);bytes.resize(narrow_size);std::fill(bytes.begin()+header,bytes.end(),0);std::copy_n(text.begin(),std::min<std::size_t>(text.size(),259),bytes.begin()+header);}
+                    const auto text=utf16_to_ansi(file);bytes.resize(narrow_size);std::fill(bytes.begin()+header,bytes.end(),0);std::copy_n(text.begin(),ansi_prefix_length(text,259),bytes.begin()+header);}
                 for(unsigned b=0;b<4;++b)bytes[8+b]=static_cast<std::uint8_t>(size>>(8*b));
                 memory.write(GuestAddress{arg(1)},bytes);return done(1);
             }
@@ -149,9 +161,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi32_extra(GuestState& sta
             const auto previous=context->second.color_space?context->second.color_space:default_space();
             if(name=="GetColorSpace")return done(previous);
             if(!gui_.color_spaces.contains(arg(1)))return fail(6);
+            const auto selected=name=="NtGdiSetColorSpace"?1:previous;
+            if(name=="NtGdiSetColorSpace" && previous==arg(1))return done(1);
             const auto old=context->second.color_space;context->second.color_space=arg(1);
             if(!IcmStore(*this,state,memory).refresh_dc_colors(arg(0))){context->second.color_space=old;return done(0);}
-            return done(previous);
+            return done(selected);
         }
         if(name=="MirrorRgn"){
             // 以視窗寬度為軸左右翻轉區域（x → 寬度 − x），結果重新正規化成水平帶。
