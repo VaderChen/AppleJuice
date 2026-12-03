@@ -34,9 +34,8 @@ std::uint32_t gdi_charset_code_page(std::uint8_t charset){
     default:return process_ansi_codepage();
     }
 }
-std::u16string gdi_decode_ansi_text(std::string_view bytes,std::uint8_t charset,std::vector<std::uint8_t>* sizes){
+static std::u16string decode_gdi_text(std::string_view bytes,std::uint32_t page,std::vector<std::uint8_t>* sizes){
     std::u16string text;if(sizes)sizes->clear();
-    const auto page=process_ansi_is_utf8()?65001U:gdi_charset_code_page(charset);
     if(page==65001){
         for(int at=0;at<static_cast<int>(bytes.size());){
             const auto begin=at;UChar32 cp;U8_NEXT_OR_FFFD(bytes.data(),at,static_cast<int>(bytes.size()),cp);
@@ -57,12 +56,19 @@ std::u16string gdi_decode_ansi_text(std::string_view bytes,std::uint8_t charset,
     }
     return text;
 }
+std::u16string gdi_decode_ansi_text(std::string_view bytes,std::uint8_t charset,std::vector<std::uint8_t>* sizes){
+    return decode_gdi_text(bytes,process_ansi_is_utf8()?65001U:gdi_charset_code_page(charset),sizes);
+}
 // A 版單一字元碼（DBCS 雙位元組碼的高位元組為前導位元組）依字型字元集轉成 Unicode 碼位。
-std::uint32_t gdi_narrow_character(std::uint32_t code,std::uint8_t charset){
+static std::uint32_t decode_gdi_character(std::uint32_t code,std::uint8_t charset,bool use_font_page){
     std::string bytes;if(code>255)bytes.push_back(static_cast<char>(code>>8));bytes.push_back(static_cast<char>(code&255));
-    const auto text=gdi_decode_ansi_text(bytes,charset);if(text.empty())return 0xfffd;
+    const auto text=use_font_page?decode_gdi_text(bytes,gdi_charset_code_page(charset),nullptr):gdi_decode_ansi_text(bytes,charset);
+    if(text.empty())return 0xfffd;
     if(text.size()>1 && U16_IS_LEAD(text[0]) && U16_IS_TRAIL(text[1]))return static_cast<std::uint32_t>(U16_GET_SUPPLEMENTARY(text[0],text[1]));
     return text[0];
+}
+std::uint32_t gdi_narrow_character(std::uint32_t code,std::uint8_t charset){
+    return decode_gdi_character(code,charset,false);
 }
 bool windows_ui_font_alias(std::u16string_view family){
     constexpr std::u16string_view aliases[]{u"",u"System",u"Segoe UI",u"MS Shell Dlg",u"MS Shell Dlg 2",u"MS Sans Serif",u"Microsoft Sans Serif",u"Tahoma"};
@@ -130,6 +136,7 @@ std::span<const WindowsServiceDescriptor> font_service_descriptors(){
         {"win32u.dll","NtGdiGetOutlineTextMetricsInternalW",4,0,0,2},{"win32u.dll","NtGdiGetCharacterPlacementW",6,0,0,0x2c},
         {"win32u.dll","NtGdiAddFontResourceW",6,0,0,0x1e},{"win32u.dll","NtGdiRemoveFontResourceW",6,0,0,0x1e},
         {"win32u.dll","NtGdiAddFontMemResourceEx",5,0,0,0xa},{"win32u.dll","NtGdiRemoveFontMemResourceEx",1},
+        {"win32u.dll","NtGdiHfontCreate",5,0,0,0xe},
         {"win32u.dll","NtGdiGetFontData",5,0,0,0x16},{"win32u.dll","NtGdiGetRealizationInfo",2},
         {"win32u.dll","NtGdiGetFontFileData",5},{"win32u.dll","NtGdiGetFontFileInfo",5,0,0,3},
         {"win32u.dll","NtGdiGetFontResourceInfoInternalW",7,0,0,0x4e},
@@ -150,7 +157,7 @@ std::span<const WindowsServiceDescriptor> font_service_descriptors(){
         {"gdi32.dll","GetKerningPairsA",3},{"gdi32.dll","GetKerningPairsW",3},{"gdi32.dll","GetCharWidthInfo",2},{"gdi32.dll","FontIsLinked",1},
         {"gdi32.dll","CreateFontIndirectExA",1},{"gdi32.dll","CreateFontIndirectExW",1},
         {"gdi32.dll","GetFontRealizationInfo",2},{"gdi32.dll","GdiRealizationInfo",2},{"gdi32.dll","GetFontFileInfo",5},{"gdi32.dll","GetFontFileData",5,0x4},
-        {"gdi32.dll","GetFontResourceInfoW",4}};return table;
+        {"gdi32.dll","GetFontResourceInfoW",4},{"gdi32.dll","GetGlyphOutlineWow",7,0,0,0x16}};return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_fonts(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto finish=[&](std::uint32_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
@@ -166,6 +173,21 @@ std::optional<std::uint32_t> WindowsServices::invoke_fonts(GuestState& state,Gue
     auto resource=native_entry?service.symbol.substr(5):service.symbol;
     if(resource=="GetRealizationInfo")resource="GetFontRealizationInfo";
     try{
+    if(resource=="HfontCreate" || resource.starts_with("CreateFontIndirectEx")){
+        const bool native=resource=="HfontCreate";
+        if(!arg(0)){if(!native)last_error_=87;return finish(0);}
+        const bool wide=native || resource.ends_with('W');
+        if(native){
+            // NT 接受 LOGFONTW、ENUMLOGFONTEXW、ENUMLOGFONTEXDVW；三者開頭的 LOGFONTW 使用相同欄位。
+            const auto bytes=static_cast<std::uint32_t>(arg(1));
+            if(bytes!=92 && bytes!=348 && bytes!=420){last_error_=87;return finish(0);}
+            // 非預設種類、旗標與客戶端資料屬私有 GDI 物件狀態；外部客戶端可透過共用控制代碼表讀取。
+            if(arg(2) || arg(3) || arg(4)){last_error_=50;return finish(0);}
+            memory.check(GuestAddress{arg(0)},bytes,Access::Read);
+        }else memory.check(GuestAddress{arg(0)},wide?92U:60U,Access::Read);
+        // 現代 GDI 建立邏輯字型時忽略設計向量。以既有字型表及宿主實現承接後續選取、度量與繪製。
+        return finish(static_cast<std::uint32_t>(nested_service(state,memory,"gdi32.dll",wide?"CreateFontIndirectW":"CreateFontIndirectA",{arg(0)})));
+    }
 #include "gdi_font_realization.inc"
     if(resource.starts_with("CreateScalableFontResource") || resource=="MakeFontDir"){
         const auto failure=[&](std::uint32_t code){last_error_=code;return finish(0);};
@@ -249,17 +271,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_fonts(GuestState& state,Gue
     }catch(const MemoryFault&){last_error_=998;return finish(0);}
     catch(const std::invalid_argument&){last_error_=87;return finish(0);}
     catch(const std::bad_alloc&){last_error_=8;return finish(0);}
-    if(service.symbol.starts_with("CreateFontIndirectEx")){
-        // ENUMLOGFONTEXDV 以 LOGFONT 開頭（W 348／A 188 位元組後接 DESIGNVECTOR）：設計向量須帶 STAMP_DESIGNVECTOR 且軸數不超過 16；
-        // 沒有 multiple master 字型時軸值不影響實現，與 OpenType 字型的 Windows 行為相同。
-        if(!arg(0)){last_error_=87;return finish(0);}
-        const auto vector=arg(0)+(service.symbol.ends_with('W')?348U:188U);const auto stamp=static_cast<std::uint32_t>(memory.load(GuestAddress{vector},32)),axes=static_cast<std::uint32_t>(memory.load(GuestAddress{vector+4},32));
-        if(stamp!=0x08007664U || axes>16){last_error_=87;return finish(0);}
-        return finish(static_cast<std::uint32_t>(nested_service(state,memory,"gdi32.dll",service.symbol.ends_with('W')?"CreateFontIndirectW":"CreateFontIndirectA",{arg(0)})));
-    }
     auto name=service.symbol;
     const bool native_outline=name=="NtGdiGetGlyphOutline";
+    const bool wow_outline=name=="GetGlyphOutlineWow";
     if(native_outline)name="GetGlyphOutlineW";
+    else if(wow_outline)name="GetGlyphOutlineA";
     else if(name=="NtGdiGetTextExtent")name="GetTextExtentPointI";
     else if(name=="NtGdiGetTextExtentExW")name="GetTextExtentExPointI";
     else if(name=="NtGdiGetOutlineTextMetricsInternalW")name="GetOutlineTextMetricsW";
@@ -422,16 +438,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_fonts(GuestState& state,Gue
                     const auto format=static_cast<unsigned>(arg(2)),mode=format&0x7fU;const bool index=(format&0x80)!=0;
                     if(format&~0x1ffU || mode>6 || ((format&0x100) && mode!=2 && mode!=3) || (!native_outline && arg(1)>65535) || !arg(3) || !arg(6))return fail(87);
                     // A 版字元碼：DBCS 的 ACP 下依字型字元集轉成 Unicode（雙位元組碼的高位元組為前導位元組）；UTF-8 只接受 ASCII。
-                    const bool narrow_dbcs=!wide && !index && !process_ansi_is_utf8();
+                    const bool narrow_dbcs=!wide && !index && (wow_outline || !process_ansi_is_utf8());
                     if(!wide && !index && !narrow_dbcs && arg(1)>127)return fail(50);
-                    const auto character=native_outline?static_cast<std::uint16_t>(arg(1)):narrow_dbcs?gdi_narrow_character(static_cast<std::uint32_t>(arg(1)),model.charset):static_cast<std::uint32_t>(arg(1));
+                    const auto character=native_outline?static_cast<std::uint16_t>(arg(1)):
+                        narrow_dbcs?decode_gdi_character(static_cast<std::uint32_t>(arg(1)),model.charset,wow_outline):static_cast<std::uint32_t>(arg(1));
                     const auto glyph=index?static_cast<std::uint16_t>(arg(1)):native_font_glyph_indices(*face,std::array<std::uint32_t,1>{character})[0];
                     if(dc==gui_.contexts.end())return fail(6);
                     GuiTransform mat{};
                     for(unsigned i=0;i<4;++i)mat[i]=static_cast<std::int32_t>(memory.load(GuestAddress{arg(6)+i*4},32))/65536.0;
                     std::int32_t angle=0;
                     const auto logical=gui_.fonts.find(dc->second.font);
-                    if(!(native_outline && arg(7)) && logical!=gui_.fonts.end() && logical->second.size()>=16){
+                    // WOW 保留 ANSI 字元轉換與 MAT2，但略過 LOGFONT 的旋轉。
+                    if(!wow_outline && !(native_outline && arg(7)) && logical!=gui_.fonts.end() && logical->second.size()>=16){
                         // 相容模式用 escapement，高階模式讓字形 orientation 獨立於基線。
                         const unsigned field=dc->second.graphics_mode==2?12U:8U;
                         std::int32_t tenths;

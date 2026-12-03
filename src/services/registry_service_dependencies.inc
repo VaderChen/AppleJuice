@@ -37,6 +37,7 @@ bool registry_dependent_service(const WindowsServiceDescriptor& service) {
        contains(property_page_service_descriptors()))return true;
     if(family=="gdi32.dll" && one_of(name,{"CreateDCA","CreateDCW","CreateICA","CreateICW"}))return true;
 
+    if(name=="SetTimeZoneInformation" || name=="RtlSetTimeZoneInformation")return true;
     const bool kernel=family=="kernel32.dll" || family=="kernelbase.dll";
     if(kernel) {
         // NLS 的使用者覆寫共用 HKCU\Control Panel\International；讀取與寫入
@@ -124,7 +125,13 @@ bool registry_dependent_service(const WindowsServiceDescriptor& service) {
 
     if(family=="shlwapi.dll" && name.starts_with("AssocQueryString"))return true;
     if(family=="shell32.dll" && (name.starts_with("ShellExecute") || name.starts_with("FindExecutable")))return true;
+    if(family=="shell32.dll" && one_of(name,{"Int64ToString","LargeIntegerToString","AddCommasW"}))return true;
     if(family=="internal-shell-env" || family=="internal-shell-version")return true;
+    if(family=="internal-automation-nls")return true;
+    if(family=="oleaut32.dll" && (name.ends_with("FromStr") || name.starts_with("VarBstrFrom") ||
+       name.starts_with("VarFormat") || one_of(name,{"GetVarConversionLocaleSetting","SetVarConversionLocaleSetting",
+       "VarParseNumFromStr","VariantChangeType","VariantChangeTypeEx","VarCmp",
+       "VarAdd","VarSub","VarMul","VarDiv","VarIdiv","VarMod","VarNeg","VarNot","VarAnd","VarOr","VarXor"})))return true;
     if(family=="userenv.dll" && (name.starts_with("GetProfilesDirectory") || name.starts_with("GetDefaultUserProfileDirectory") ||
         name.starts_with("GetAllUsersProfileDirectory") || name.starts_with("GetUserProfileDirectory") ||
         name.starts_with("ExpandEnvironmentStringsForUser") || one_of(name,{"CreateEnvironmentBlock",

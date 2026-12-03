@@ -4,6 +4,7 @@
 #include "ansi_codepage.hpp"
 #include "guest_counted_string.hpp"
 #include "shell_string_scan.h"
+#include "shell_integer_decimal.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -76,6 +77,8 @@ std::span<const WindowsServiceDescriptor> shlwapi_string_service_descriptors(){
         {"shlwapi.dll","StrCSpnA",2},{"shlwapi.dll","StrCSpnW",2},{"shlwapi.dll","StrCSpnIA",2},{"shlwapi.dll","StrCSpnIW",2},
         {"shlwapi.dll","StrSpnA",2},{"shlwapi.dll","StrSpnW",2},{"shlwapi.dll","StrPBrkA",2},{"shlwapi.dll","StrPBrkW",2},
         {"shell32.dll","StrRStrA",3},{"shell32.dll","StrRStrW",3},
+        {"shell32.dll","AddCommasW",2,0,0,1},{"shell32.dll","ShortSizeFormatW",2,0,0,1},
+        {"shell32.dll","Int64ToString",6,1,0,0x2c},{"shell32.dll","LargeIntegerToString",6,0,0,0x2c},
         {"shlwapi.dll","StrRStrIA",3},{"shlwapi.dll","StrRStrIW",3},
         {"shlwapi.dll","StrCmpCA",2},{"shlwapi.dll","StrCmpCW",2},{"shlwapi.dll","StrCmpICA",2},{"shlwapi.dll","StrCmpICW",2},
         {"shlwapi.dll","StrCmpNCA",3,0,0,0x4},{"shlwapi.dll","StrCmpNCW",3,0,0,0x4},{"shlwapi.dll","StrCmpNICA",3,0,0,0x4},{"shlwapi.dll","StrCmpNICW",3,0,0,0x4},
@@ -129,8 +132,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_shlwapi_string(GuestState& 
     const auto task_copy=[&](const std::u16string& value,bool as_wide)->std::uint64_t{
         std::vector<std::uint8_t> data;if(as_wide){data=utf16_payload(value);data.push_back(0);data.push_back(0);}else {const auto bytes=utf16_to_ansi(value);data.assign(bytes.begin(),bytes.end());data.push_back(0);}
         auto block=nested_service(state,memory,"ole32.dll","CoTaskMemAlloc",{data.size()});if(x86_)block&=UINT32_MAX;if(block)memory.write(GuestAddress{block},data);return block;};
-    const unsigned pointer_bits=x86_?32U:64U;
+    const std::uint8_t pointer_bits=x86_?32U:64U;
     try{
+        if(name=="ShortSizeFormatW"){
+            if(arg(1))write(arg(1),byte_size_text(u32(0),true),SIZE_MAX);
+            return done(arg(1));
+        }
+        if(name=="Int64ToString" || name=="LargeIntegerToString" || name=="AddCommasW"){
+#include "shell_number_format.inc"
+        }
         if(service.family=="internal-shell-char"){
             // NoDBCS 以系統語系就地轉換，接受的字串須能連同 NUL 放入 MAX_PATH。
             const auto address=arg(0);

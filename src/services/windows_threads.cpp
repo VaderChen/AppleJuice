@@ -26,6 +26,7 @@
 #include <unistd.h>
 #endif
 #include "x64arm/windows_services.hpp"
+#include "cng_config_notify.hpp"
 #include "windows_forced_thread_stop.hpp"
 #include "mpr_state.hpp"
 #include "srw_trace.hpp"
@@ -2244,7 +2245,10 @@ bool WindowsServices::resident_resolve_waits_pending(GuestMemory&) {
     if(gpu_signal_wakeup_ns()){
         // 與 poll_gpu_signals(try_only) 相同只嘗試取圖形鎖；取不到時鎖下也會略過。
         std::unique_lock<GraphicsMutex> graphics_lock(graphics_mutex(),std::defer_lock);
-        if(graphics_lock.try_lock())for(const auto& signal:gpu_signals_)if(!signal.done || signal.done->load(std::memory_order_acquire))return true;
+        if(graphics_lock.try_lock()){
+            if(kmt_shared_waits(true))return true;
+            for(const auto& signal:gpu_signals_)if(!signal.done || signal.done->load(std::memory_order_acquire))return true;
+        }
     }
     // 到期的計時器只有鎖下才會轉為訊號（advance_waitable_timers）；wait_ready 看的是訊號，所以在這裡先看期限，否則前置判斷會永遠略過。
     for(const auto handle:runtime_.wait_objects.timers()){
@@ -4605,6 +4609,22 @@ void WindowsServices::schedule(GuestState &state, GuestMemory &memory, bool cont
         // （目錄變更、網路位址變更、登錄與印表機表單通知）不需要每 1 ms 短輪詢：等待到期限（上限 50 ms），共用喚醒或
         // GUI 事件會提前叫醒；低急迫性來源因此至少每 50 ms 輪詢一次。其餘沒有通知的來源（socket、音訊、裝置、偵錯等）
         // 仍沿用短輪詢。X64ARM_LAZY_EXTERNAL_WAIT=0 恢復全部短輪詢。
+        const bool registry_external=!registry_file_.empty() && std::any_of(registry_notifications_.begin(),registry_notifications_.end(),[&](const auto& item){
+            const auto& watch=item.second;
+            if(watch.filter!=cng_notify::persistent)return true;
+            const auto event=runtime_.wait_objects.find(watch.event);
+            if(event==runtime_.wait_objects.end() || runtime_.wait_state(event->second).signaled())return false;
+            const auto waiting_on_event=[&](std::uint64_t handle){
+                const auto other=runtime_.wait_objects.find(handle);
+                return other!=runtime_.wait_objects.end() && cng_notify::same_event(runtime_,event->second,other->second);
+            };
+            if(std::any_of(registered_waits_.begin(),registered_waits_.end(),[&](const auto& wait){return waiting_on_event(wait.second.target);}))return true;
+            return std::any_of(threads_.items.begin(),threads_.items.end(),[&](const auto& thread){
+                const auto& t=thread.second;
+                return t.status==ThreadStatus::Waiting && (t.wait.kind==ThreadWaitKind::Objects || t.wait.kind==ThreadWaitKind::GuiInput) &&
+                    std::any_of(t.wait.handles.begin(),t.wait.handles.end(),waiting_on_event);
+            });
+        });
         const bool lazy_external =
             shared_wait || suspended_wait ||
             std::any_of(threads_.items.begin(), threads_.items.end(), [](const auto &item) {
@@ -4612,7 +4632,7 @@ void WindowsServices::schedule(GuestState &state, GuestMemory &memory, bool cont
                     (item.second.wait.kind == ThreadWaitKind::HandleTransfer || item.second.wait.kind == ThreadWaitKind::ThreadOrdering);
             }) ||
             !change_notifications_.empty() || address_notification_waiting() ||
-            (!registry_file_.empty() && (!registry_notifications_.empty() || printer_form_notifications_waiting()));
+            registry_external || (!registry_file_.empty() && printer_form_notifications_waiting());
         const bool urgent_external =
             debugger_attached() || policy_wait || media_foundation_waiting() || midi_input_waiting() || midi_output_waiting() || wave_output_waiting() || dsound_waiting() || xaudio_waiting() ||
             wasapi_waiting() || directmusic_waiting() || dinput_waiting() || processes_waiting() || http_waiting() || bluetooth_waiting() || winusb_waiting() || wlan_waiting() ||
@@ -4657,7 +4677,7 @@ void WindowsServices::schedule(GuestState &state, GuestMemory &memory, bool cont
                 add(!runtime_.network.resolvers.empty(),"resolvers");add(!runtime_.network.pending_lookups.empty(),"lookups");add(!runtime_.network.pending_accepts.empty(),"accepts");
                 add(!runtime_.network.pending_icmp.empty(),"icmp");add(!runtime_.network.pending_socket_io.empty(),"socket_io");add(!gui_.socket_watches.empty(),"socket_watches");add(!file_deadline,"file_io");
                 add(!change_notifications_.empty(),"change_notifications");add(address_notification_waiting(),"address_notifications");
-                add(!registry_file_.empty() && !registry_notifications_.empty(),"registry_notifications");add(!registry_file_.empty() && printer_form_notifications_waiting(),"printer_forms");
+                add(registry_external,"registry_notifications");add(!registry_file_.empty() && printer_form_notifications_waiting(),"printer_forms");
                 add(!guest_service_waits_.empty(),"guest_service");
                 // file_io 不能延後時列出各筆待處理 I/O：種類、是否管道、已嘗試、仍待命、錯誤、管道期限、是否接入同一共用喚醒。
                 if(!file_deadline)for(const auto& io:pending_file_io_){

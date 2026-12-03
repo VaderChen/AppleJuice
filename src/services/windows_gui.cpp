@@ -244,6 +244,7 @@ void WindowsServices::erase_window(std::uint64_t handle,bool destroy_menus) {
     std::vector<std::uint64_t> children;for(const auto& [h,w]:gui_.windows)if(h!=handle && (w.parent==handle || w.owner==handle))children.push_back(h);
     for(const auto child:children)erase_window(child);
     if (auto* thumbnails = dwm_thumbnails(processes_)) {
+        thumbnails->iconic.erase(handle);
         std::erase_if(thumbnails->entries, [&](const auto& entry) {
             if (entry.second.source != handle && entry.second.destination != handle) return false;
             if (auto* presenter = dynamic_cast<DwmThumbnailPresenter*>(native_gui_.get())) presenter->hide_thumbnail(entry.first);
@@ -404,7 +405,7 @@ void WindowsServices::pump_gui(GuestMemory& memory, bool wait,std::uint64_t wait
         gui_.clipboard_poll_deadline=runtime_.clock_ticks+160000;refresh_clipboard();
     }
     trace.next("remote_frames");poll_remote_frames();
-    if (auto* thumbnails = dwm_thumbnails(processes_); thumbnails && !thumbnails->entries.empty()) {
+    if (auto* thumbnails = dwm_thumbnails(processes_); thumbnails && (!thumbnails->entries.empty() || !thumbnails->iconic.empty())) {
 #include "windows_dwm_thumbnail_render.inc"
         dwm_refresh(*thumbnails, false);
     }

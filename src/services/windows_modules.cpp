@@ -62,6 +62,16 @@
 
 namespace x64arm {
 namespace {
+// 載入器會逐筆建立 PE 匯出，未載入模組的查詢則使用二分搜尋。兩條路徑應看到相同的入口。
+static_assert([] {
+    for (const auto table : detail::builtin_forwarder_tables) {
+        if (!std::ranges::is_sorted(table, {}, &detail::ForwardedExports::source)) return false;
+        for (const auto& forwarder : table)
+            if (!std::ranges::is_sorted(forwarder.symbols, {}, &detail::ForwardedExportName::name)) return false;
+    }
+    return true;
+}(), "內建轉送表必須依模組及匯出名稱排序");
+
 struct ModuleError : std::runtime_error {
     std::uint32_t code;
     ModuleError(std::uint32_t value,std::string message):std::runtime_error(std::move(message)),code(value){}
@@ -193,7 +203,19 @@ std::span<const WritableExport> builtin_writable_exports(std::string_view module
             append(family,vc6_facets);
             if(family!="msvcp60.dll")append(family,wide_facets);
         }
-        for(auto family:{"msvcp120.dll","msvcp140.dll"})append(family,modern_ushort);
+        for(auto family:{"msvcp120.dll","msvcp140.dll"}){
+            auto& data=result[family];
+            const bool vc12=std::string_view(family)=="msvcp120.dll";
+            data.push_back({msvcp_classic::classic_cell[0],msvcp_classic::classic_cell[1]});
+            data.push_back({counter,counter,std::size(classic_symbols)});
+            for(const auto& entries:{std::span<const std::string_view>(classic_symbols),std::span<const std::string_view>(deferred_symbols)}){
+                for(const auto symbol:entries){
+                    const auto name=modern_symbol(symbol,vc12);
+                    data.push_back({name,name,compact_classic_id(symbol)});
+                }
+            }
+            append(family,modern_ushort);
+        }
         for(auto dll:{"msvcp120.dll","msvcp140.dll"}){
             for(auto counter:{msvcp_standard_outputs::wide_count,msvcp_standard_outputs::ushort_count})
                 result[dll].push_back({counter,counter,UINT32_MAX});
@@ -419,7 +441,7 @@ BuiltinImage builtin_headers(std::uint64_t base,std::string_view name,bool x86,s
         throw ModuleError(8,"facet 虛擬表與其他唯讀資料重疊");
     for(auto symbol:facet_tables){
         const auto ordinal=fixed_or_next_ordinal(symbol);
-        if(!names.emplace(symbol,ordinal).second)throw ModuleError(8,"facet 虛擬表匯出重複");
+        if(!names.emplace(symbol,ordinal).second)throw ModuleError(8,"facet 虛擬表匯出重複："+std::string(name)+"!"+std::string(symbol));
         data_ordinals.emplace(ordinal,detail::builtin_constant_rva+msvcp_facet_tables::table_offset(symbol,x86?4:8,name));
     }
     if(!stream_tables.empty() && text_base+text_size>msvcp_streambuf::table_area)

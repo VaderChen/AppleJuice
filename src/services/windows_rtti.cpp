@@ -13,7 +13,7 @@ namespace {
 // MSVC x86 使用絕對指標；x64 的 RTTI／throw metadata 使用 32-bit image RVA。
 // 結構依 Clang MicrosoftCXXABI 的編譯器輸出，不依物件名稱或呼叫位址判斷。
 enum ExceptionKind : unsigned { BadCast,BadTypeid,NonRtti,Exception,BadAlloc,BadFunction,LogicError,LengthError,OutOfRange,RuntimeError,RegexError,InvalidArgument,OverflowError,SystemError,IosFailure,BadException,FutureError,ImproperLock,ImproperSchedulerAttach,ImproperSchedulerDetach,InvalidMultipleScheduling,InvalidSchedulerPolicyKey,InvalidSchedulerPolicyThreadSpecification,InvalidSchedulerPolicyValue,MissingWait,SchedulerResourceAllocationError,LegacyBadCast,LegacyBadTypeid,LegacyNonRtti,LegacyException,BadAlloc60,BadException60,BadCast60,BadTypeid60,NonRtti60,LogicError60,RuntimeError60,DomainError60,LengthError60,OutOfRange60,OverflowError60,RangeError60,UnderflowError60,
-    IoFailure60,IoRuntime70,IoFailure70,IoRuntime90,IoFailure90,IoSystemBase12,IoSystem12,IoFailure12,FutureError11,BadAlloc70,RangeError,
+    IoFailure60,IoRuntime70,IoFailure70,IoRuntime90,IoFailure90,LogicError89,InvalidArgument89,IoSystemBase12,IoSystem12,IoFailure12,FutureError11,BadAlloc70,RangeError,
 #define CONCRT_EXCEPTION(kind,scope,versions,parent,sig) kind,
 #include "concrt_exception_types.inc"
 #undef CONCRT_EXCEPTION
@@ -71,6 +71,8 @@ constexpr std::array<ExceptionType,TypeCount> exception_types{{
     {".?AVfailure@ios_base@std@@","ios_base failure",IoRuntime70,false},
     {".?AVruntime_error@std@@","runtime error",Exception,false},
     {".?AVfailure@ios_base@std@@","ios_base failure",IoRuntime90,false},
+    {".?AVlogic_error@std@@","logic error",Exception,false},
+    {".?AVinvalid_argument@std@@","invalid string argument",LogicError89,false},
     {".?AV_System_error@std@@","system error",RuntimeError,true},
     {".?AVsystem_error@std@@","system error",IoSystemBase12,true},
     {".?AVfailure@ios_base@std@@","ios_base failure",IoSystem12,true},
@@ -85,7 +87,7 @@ constexpr std::array<ExceptionType,TypeCount> exception_types{{
 constexpr bool vc6_exception_object(unsigned kind){return kind>=BadAlloc60 && kind<=NonRtti60;}
 constexpr bool category_error(unsigned kind){return kind==SystemError || kind==IosFailure || kind==FutureError || kind==FutureError11 || (kind>=IoSystemBase12 && kind<=IoFailure12);}
 constexpr bool shared_error_string(unsigned kind){return kind>=LogicError60 && kind<=IoFailure60;}
-constexpr bool has_error_string(unsigned kind){return kind>=LogicError60 && kind<=IoFailure90;}
+constexpr bool has_error_string(unsigned kind){return kind>=LogicError60 && kind<=InvalidArgument89;}
 constexpr unsigned exception_size(unsigned kind,unsigned p){
     if(has_error_string(kind))return shared_error_string(kind)?7*p:6*p+16;
     return (category_error(kind)?5U:exception_types[kind].error_code || kind==SchedulerResourceAllocationError?4U:3U)*p;
@@ -313,9 +315,11 @@ void WindowsServices::initialize_msvc_exception_types(GuestMemory& memory){
                 put(locator,x86_?0:1);relative(locator+12,0x100+i*0x80);relative(locator+16,hierarchy);if(!x86_)relative(locator+20,locator);
                 const auto what=has_error_string(i)?string_what_offset:data.image.entry && i==BadFunction?bad_function_what_offset:what_offset;
                 put(vtable,base+locator,bits);put(vtable+unit,base+code_page+32,bits);auto what_entry=base+code_page+what;
-                if(i==FutureError || i==FutureError11){
+                const bool small_string_what=has_error_string(i) && !shared_error_string(i) && data.image.entry;
+                if(i==FutureError || i==FutureError11 || small_string_what){
                     const auto image=msvcp_numeric_lifetime::money_image_address(x86_);
-                    what_entry=image+runtime_.builtin_images.at(image).export_names.at(i==FutureError?"future_what":"future_what11");
+                    const auto name=small_string_what?"legacy_string_what":i==FutureError?"future_what":"future_what11";
+                    what_entry=image+runtime_.builtin_images.at(image).export_names.at(name);
                 }
                 put(vtable+2*unit,what_entry,bits);
                 if(shared_error_string(i) && data.vc6_string_what)put(vtable+2*unit,data.vc6_string_what,bits);
@@ -470,7 +474,13 @@ void WindowsServices::throw_msvc_ios_value(GuestState& state,GuestMemory& memory
 
 std::optional<std::uint32_t> WindowsServices::change_msvc_ios_exception(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service,
                                                                      unsigned version,unsigned selected,bool rethrow,std::uint64_t category){
-    if(rethrow)return rethrow_msvc_exception(state,memory,service);
+    if(rethrow){
+        // 無目前例外時由串流所屬的 CRT 執行 terminate。常駐入口亦傳入原始串流版本。
+        const std::string owner=version==60?"msvcrt.dll":version>=140?"ucrtbase.dll":"msvcr"+std::to_string(version)+".dll";
+        auto caller=service;
+        caller.family=owner;
+        return rethrow_msvc_exception(state,memory,caller);
+    }
     const auto lock=runtime_.heap_locks.find(process_heap);
     if(lock!=runtime_.heap_locks.end() && lock->second.owner && lock->second.owner!=threads_.current){
         // 串流狀態已提交。只在配置例外時等候 HeapUnlock，醒來後不重做公開成員。
@@ -781,7 +791,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_rtti(GuestState& state,Gues
         return std::nullopt;
     }
     if(symbol.starts_with("?_X")){
-        if(symbol.starts_with("?_Xbad_alloc@"))throw_exception(BadAlloc);
+        if(symbol==msvcp_string_abi::invalid_argument){
+            ensure_exception_types();
+            const auto message=runtime_.cxx_exceptions.image.base+type_block(InvalidArgument89)+0x100;
+            throw_msvc_ios_value(state,memory,service,InvalidArgument89,message,0,0);
+        }else if(symbol.starts_with("?_Xbad_alloc@"))throw_exception(BadAlloc);
         else if(symbol.starts_with("?_Xbad_function_call@"))throw_exception(BadFunction);
         else if(symbol.starts_with("?_Xregex_error@"))throw_exception(RegexError,0,static_cast<std::uint32_t>(call(0)));
         else {

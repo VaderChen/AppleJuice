@@ -178,6 +178,7 @@ const std::vector<Binding>& bindings(){
                 add(e("?to_int_type"+traits+"SA%I%R%T@Z"),Op::ToInt,1,false,u);
                 // allocator<E>：無狀態；配置與 operator new／delete 共用 CRT heap。
                 const std::string allocator="?$allocator@%T@std@@";
+                add(e("??4?$_Allocator_base@%T@std@@%m%AU01@%RU01@@Z"),Op::ReturnThis,1,true,u);
                 add(e("??0"+allocator+"%m@%RV01@@Z"),Op::ReturnThis,1,true,u);
                 add(e("??0"+allocator+"%m@XZ"),Op::ReturnThis,0,true,u);
                 add(e("??4"+allocator+"%m%AV01@%RV01@@Z"),Op::ReturnThis,1,true,u);

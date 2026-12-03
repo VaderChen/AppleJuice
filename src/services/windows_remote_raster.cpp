@@ -141,22 +141,25 @@ std::shared_ptr<RasterSurface> WindowsServices::remote_raster_snapshot(GuestMemo
 }
 
 std::optional<GuiBitmap> read_dwm_window_image(const SharedWindowInfo& window, std::uint64_t caller_birth,
-                                               const DwmPixelRequest& request) {
+                                               const DwmPixelRequest& request,std::uint32_t width,
+                                               std::uint32_t height,DwmThumbnailSource& kind) {
 #if !defined(_WIN32)
     const auto identity = process_identity::query(window.process);
     if (identity.error || identity.exited || !identity.identity) return {};
     RasterFile file;
     if (file.fd < 0) return {};
-    std::array<std::uint64_t, 5> fields{window.handle, 0, 0, 0, caller_birth};
+    std::array<std::uint64_t, 5> fields{window.handle, 0, width, height, caller_birth};
     if (request(identity.identity.birth, fields, file.fd)) return {};
     if (!fields[2] || !fields[3] || fields[2] > 16384 || fields[3] > 16384 ||
         fields[1] > raster_limit || fields[1] != fields[2] * fields[3] * 4) return {};
     GuiBitmap result{static_cast<std::uint32_t>(fields[2]), static_cast<std::uint32_t>(fields[3]),
                      std::vector<std::uint32_t>(static_cast<std::size_t>(fields[1] / 4))};
     if (!transfer_bytes(file.fd, result.pixels.data(), static_cast<std::size_t>(fields[1]), false)) return {};
+    if(fields[0]==1 || fields[0]==2)kind=fields[0]==2?DwmThumbnailSource::IconicFramed:DwmThumbnailSource::Iconic;
+    else kind=result.width==window.outer_width && result.height==window.outer_height?DwmThumbnailSource::RemoteWindow:DwmThumbnailSource::RemoteClient;
     return result;
 #else
-    (void)window; (void)caller_birth; (void)request;
+    (void)window; (void)caller_birth; (void)request; (void)width; (void)height; (void)kind;
     return {};
 #endif
 }
@@ -170,15 +173,30 @@ std::uint32_t WindowsServices::receive_remote_raster(GuestMemory& memory,std::ui
     if(descriptor<0 || values[1]>raster_limit || ::fstat(descriptor,&status) || !S_ISREG(status.st_mode) ||
        status.st_uid!=::geteuid() || (status.st_mode&077) || status.st_nlink || status.st_size<0 ||
        static_cast<std::uint64_t>(status.st_size)!=values[1])return 13;
-    if(operation<1 || operation>3)return 87;
+    if(operation<1 || operation>4)return 87;
     if(operation>=2 && window->second.display_affinity==0x11)return 5;
     try{
         // 合成與讀回都在 HWND owner 執行；局部更新不會覆蓋其他程序剛畫出的像素。
         poll_remote_frames();const auto hdc=0x10000000+values[0];gui_.contexts.try_emplace(hdc);
         std::optional<GuiBitmap> composed;
-        if (operation == 3 && !window->second.display_affinity)
+        const auto handle=values[0];
+        if(operation==4){
+            values[0]=0;
+            if(!window->second.display_affinity)if(auto* thumbnails=dwm_thumbnails(processes_)){
+                const auto entry=thumbnails->iconic.find(handle);
+                if(entry!=thumbnails->iconic.end()){
+                    auto& iconic=entry->second;
+                    if(iconic.use_for_window(window->second.show_command==2,window->second.visible)){
+                        if(const auto limits=iconic.request(static_cast<std::uint32_t>(values[2]),static_cast<std::uint32_t>(values[3])))
+                            enqueue_gui_message({handle,0,limits,0x0323});
+                        if(iconic.image){composed=iconic.image;values[0]=iconic.frame?2U:1U;}
+                    }
+                }
+            }
+        }
+        if (operation >= 3 && !composed && !window->second.display_affinity)
             if (auto* presenter = dynamic_cast<DwmThumbnailPresenter*>(native_gui_.get()))
-                composed = presenter->capture_thumbnail_window(values[0]);
+                composed = presenter->capture_thumbnail_window(handle);
         const auto target = composed ? nullptr : raster_surface(memory, hdc, operation == 1);
         if (!target && !composed) return 50;
         if(operation>=2){

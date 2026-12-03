@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 
 namespace x64arm {
@@ -14,6 +15,8 @@ struct KmtCommandContext {
 };
 KmtCommandContext make_kmt_command_context(std::size_t bytes);
 KmtCommandContext make_kmt_fence_storage(std::size_t bytes);
+// nullopt 表示後端沒有此功能，false 表示目前裝置無法建立事件或佇列。
+std::optional<bool> kmt_queue_event_support();
 // 原生圖形介面只包裝釘住的宿主頁；儲存空間及其生命週期由配置持有。
 struct KmtPageRange {
     std::span<std::uint8_t> storage;

@@ -213,7 +213,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_oleaut32_format(GuestState&
             }
             FormatLocale locale;std::u16string expanded;NamedFormat named=NamedFormat::None;
             try{
-                const auto nested=[&](std::string_view symbol,std::initializer_list<std::uint64_t> arguments){return static_cast<std::uint32_t>(nested_service(s,m,"kernel32.dll",symbol,arguments));};
+                const auto nested=[&](std::string_view symbol,std::initializer_list<std::uint64_t> arguments){return static_cast<std::uint32_t>(nested_service(s,m,"internal-automation-nls",symbol,arguments));};
                 const auto info=[&](std::uint32_t type){const auto length=nested("GetLocaleInfoW",{lcid,type|(flags&0x80000000U),buffer,capacity});return length?read_utf16(m,GuestAddress{buffer},capacity):std::u16string{};};
                 const auto number=[&](std::uint32_t type){unsigned v=0;for(const auto c:info(type)){if(c<u'0' || c>u'9')break;v=v*10+static_cast<unsigned>(c-u'0');}return v;};
                 if(!format.empty())named=named_format(format,expanded);
@@ -289,7 +289,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_oleaut32_format(GuestState&
             const auto override_flag=static_cast<std::uint32_t>(call(date?2:5))&0x80000000U;
             std::u16string text;
             try{
-                const auto nested=[&](std::string_view symbol,std::initializer_list<std::uint64_t> arguments){return static_cast<std::uint32_t>(nested_service(s,m,"kernel32.dll",symbol,arguments));};
+                const auto nested=[&](std::string_view symbol,std::initializer_list<std::uint64_t> arguments){return static_cast<std::uint32_t>(nested_service(s,m,"internal-automation-nls",symbol,arguments));};
                 const auto pointer=[&](std::u16string_view value){const auto address=scratch.text(value);if(!address)throw std::bad_alloc();return address;};
                 const auto result=[&](std::uint32_t length){if(!length)throw std::invalid_argument("地區格式化失敗");return read_utf16(m,GuestAddress{buffer},capacity);};
                 if(date){
@@ -358,7 +358,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_oleaut32_format(GuestState&
             const auto saved=last_error_;std::optional<NumberSymbols> symbols;
             {
                 const auto info=[&](std::uint32_t type)->std::optional<std::u16string>{
-                    if(!nested_service(state,memory,"kernel32.dll","GetLocaleInfoW",{lcid,type|override_flag,buffer,64}))return std::nullopt;
+                    if(!nested_service(state,memory,"internal-automation-nls","GetLocaleInfoW",{lcid,type|override_flag,buffer,64}))return std::nullopt;
                     return read_utf16(memory,GuestAddress{buffer},64);};
                 const auto decimal=info(0x0e),thousands=info(0x0f),currency=info(0x14),money_decimal=info(0x16),money_thousands=info(0x17);
                 if(decimal && thousands && currency && money_decimal && money_thousands)symbols=NumberSymbols{*decimal,*thousands,*currency,*money_decimal,*money_thousands};

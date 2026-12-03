@@ -4,12 +4,15 @@
 #include "x64arm/gpu_memory.hpp"
 #include "x64arm/windows_dib_rows.hpp"
 #include "x64arm/windows_transform.hpp"
+#include "x64arm/windows_gdi_path.hpp"
 #include "x64arm/windows_geometry.hpp"
 #include "x64arm/windows_userdraw.hpp"
 #include "x64arm/windows_palette.hpp"
 #include "x64arm/windows_fonts.hpp"
 #include "gdi_batch_layout.h"
 #include "gdi_ddb.hpp"
+#include "gdi_driver_surfaces.hpp"
+#include "kmt_primary_surface.hpp"
 #include "windows_icm_store.hpp"
 #include <unicode/utf8.h>
 #include <unicode/uchar.h>
@@ -187,17 +190,23 @@ GuiFontMetrics fallback_font_metrics(const GuiFont& font) {
     return metrics;
 }
 std::uint64_t WindowsServices::create_dib_bitmap(GuestMemory& memory,const GuestState& state,std::uint32_t width,std::int32_t height,std::uint16_t bpp,std::uint64_t section,std::uint32_t offset){
-    const auto rows=static_cast<std::uint32_t>(height<0?-height:height),stride=((width*bpp+31)/32)*4;
+    const auto stride=((width*bpp+31)/32)*4;
+    return create_dib_bitmap_with_storage(memory,state,width,height,bpp,stride,section,offset,0);
+}
+std::uint64_t WindowsServices::create_dib_bitmap_with_storage(GuestMemory& memory,const GuestState& state,
+        std::uint32_t width,std::int32_t height,std::uint16_t bpp,std::uint32_t stride,std::uint64_t section,std::uint32_t offset,std::uint64_t external_bits){
+    const auto rows=static_cast<std::uint32_t>(height<0?-height:height);
     std::uint64_t view=0;const auto size=static_cast<std::uint64_t>(stride)*rows;
-    const auto address=section?map_dib_section(memory,section,offset,size,view):allocate_heap(memory,size);if(!address){if(!section)last_error_=8;return 0;}
+    const auto address=external_bits?external_bits:section?map_dib_section(memory,section,offset,size,view):allocate_heap(memory,size);
+    if(!address){if(!section)last_error_=8;return 0;}
     try {
         GuiBitmap bitmap{width,rows,std::vector<std::uint32_t>(static_cast<std::size_t>(width)*rows,bpp==24?0xff000000U:0U)};
         if(bpp==16)bitmap.dib_masks={0x7c00,0x3e0,0x1f,0};else if(bpp==24)bitmap.dib_masks[3]=0;
         bitmap.dib_view=view;bitmap.dib_section=section;bitmap.dib_offset=section?offset:0;
-        bitmap.stride=stride;bitmap.bits_per_pixel=bpp;bitmap.signed_height=height;bitmap.dib_address=address;
+        bitmap.stride=stride;bitmap.bits_per_pixel=bpp;bitmap.signed_height=height;bitmap.dib_address=address;bitmap.dib_external=external_bits!=0;
         bitmap.dib_palette=gui_dib_palette(bpp);
         const auto handle=gui_.next_object;gui_.bitmaps.emplace(handle,std::move(bitmap));++gui_.next_object;return handle;
-    }catch(...){if(view)(void)unmap_file_view(memory,view,true);else (void)free_heap(memory,address,state);throw;}
+    }catch(...){if(view)(void)unmap_file_view(memory,view,true);else if(!external_bits)(void)free_heap(memory,address,state);throw;}
 }
 bool WindowsServices::import_dib_bitmap(GuestMemory& memory,std::uint64_t handle){
     const auto found=gui_.bitmaps.find(handle);if(found==gui_.bitmaps.end() || !found->second.dib_address)return false;
@@ -231,6 +240,29 @@ std::shared_ptr<RasterSurface> WindowsServices::raster_surface(GuestMemory& memo
         return icm_drawing_surface(std::move(surface),icm_profiles_->drawing_mapping(hdc));
     return surface;
 }
+std::shared_ptr<KmtPrimarySurface> WindowsServices::kmt_desktop_primary(const std::array<std::uint32_t,4>* set_mode,bool inspect){
+    if(!has_kmt_primary_raster || !runtime_.network.external_io)return {};
+    if(!set_mode && !inspect)refresh_gui_areas();
+    auto& binding=kmt_primary_binding(processes_);
+    KmtPrimaryMode initial{};
+    if(set_mode)initial={(*set_mode)[0],(*set_mode)[1],(*set_mode)[2],(*set_mode)[3]};
+    else if(!inspect && !binding.current){
+        const auto area=native_gui_?native_gui_->screen_area():GuiRect{0,0,1440,900};
+        const auto native=native_gui_?native_gui_->current_display_mode():std::optional<GuiDisplayMode>{};
+        initial={static_cast<std::uint32_t>(area[2]-area[0]),static_cast<std::uint32_t>(area[3]-area[1]),32,
+            native && native->refresh_denominator?(native->refresh_numerator+native->refresh_denominator/2)/native->refresh_denominator:60U};
+    }else if(binding.current)initial=binding.current->mode;
+    const auto action=set_mode?(inspect?KmtPrimaryAction::follow_host:KmtPrimaryAction::set_mode):
+        (inspect?KmtPrimaryAction::inspect:KmtPrimaryAction::ensure);
+    auto surface=open_kmt_primary_surface(mapping_session(),action,initial,0,binding.current);
+    if(surface && surface!=binding.current && action!=KmtPrimaryAction::set_mode && surface->explicit_mode){
+        const auto& m=surface->mode;
+        gui_.display_mode=std::array{m.width,m.height,m.bits_per_pixel,m.refresh};
+        gui_area_cached_={};
+    }
+    binding.current=surface;
+    return surface;
+}
 std::shared_ptr<RasterSurface> WindowsServices::raster_for_target(GuestMemory& memory,std::uint64_t hdc,std::uint64_t bitmap_handle,bool writing){
     const auto context=gui_.contexts.find(hdc);
     constexpr std::uint64_t screen_dc=0x10000000U;
@@ -240,7 +272,21 @@ std::shared_ptr<RasterSurface> WindowsServices::raster_for_target(GuestMemory& m
         const auto width=static_cast<std::uint32_t>(area[2]-area[0]),height=static_cast<std::uint32_t>(area[3]-area[1]);
         if(!width || !height)return {};
         auto& display=rasters_[screen_dc];
-        if(!display || display->width()!=width || display->height()!=height)display=make_hardware_raster(width,height);
+        auto& binding=kmt_primary_binding(processes_);
+        const auto primary=binding.current?binding.current:kmt_desktop_primary();
+        if(primary && primary->pixels){
+            if(display!=binding.raster.lock() || binding.raster_share!=primary->share || !display){
+                if(display)display->flush(true);
+                display=make_kmt_primary_raster(primary);
+                binding.raster=display;
+                binding.raster_share=primary->share;
+            }
+        }else if(binding.raster_share || !display || display->width()!=width || display->height()!=height){
+            if(display)display->flush(true);
+            display=make_hardware_raster(width,height);
+            binding.raster.reset();
+            binding.raster_share=0;
+        }
         if(writing)mark_gdi_surface(memory,screen_dc);
         return display;
     }
@@ -408,6 +454,26 @@ std::span<const WindowsServiceDescriptor> gdi_service_descriptors(){
         {"gdi32.dll","SetBitmapDimensionEx",4,0,0,6},{"gdi32.dll","GetBitmapDimensionEx",2},{"gdi32.dll","GetRasterizerCaps",2,0,0,2},{"win32u.dll","NtGdiGetRasterizerCaps",2,0,0,2},{"gdi32.dll","SetBrushOrgEx",4},{"gdi32.dll","GetBrushOrgEx",2},{"gdi32.dll","CreatePatternBrush",1},
         {"win32u.dll","NtGdiCreateBitmap",5,0,0,0xf},{"win32u.dll","NtGdiCreateCompatibleBitmap",3,0,0,6},
         {"win32u.dll","NtGdiCreateDIBSection",9,0,0,0x74},
+        {"win32u.dll","NtGdiEngCreateBitmap",5,1,0,0x0e},
+        {"win32u.dll","NtGdiEngLockSurface",1},{"win32u.dll","NtGdiEngUnlockSurface",1},
+        {"win32u.dll","NtGdiEngDeleteSurface",1},{"win32u.dll","NtGdiEngEraseSurface",3,0,0,4},
+        {"win32u.dll","NtGdiEngCopyBits",6},
+        {"win32u.dll","NtGdiEngBitBlt",11,0,0,1U<<10},
+        {"win32u.dll","NtGdiEngTransparentBlt",8,0,0,0xc0},{"win32u.dll","NtGdiEngAlphaBlend",7},
+        {"win32u.dll","NtGdiEngStretchBlt",11,0,0,1U<<10},{"win32u.dll","NtGdiEngStretchBltROP",13,0,0,(1U<<10)|(1U<<12)},
+        {"win32u.dll","NtGdiEngPaint",5,0,0,1U<<4},{"win32u.dll","NtGdiEngFillPath",7,0,0,0x60},
+        {"win32u.dll","NtGdiEngStrokePath",8,0,0,1U<<7},{"win32u.dll","NtGdiEngStrokeAndFillPath",10,0,0,0x300},
+        {"win32u.dll","NtGdiEngLineTo",9,0,0,0x178},
+        {"win32u.dll","NtGdiEngGradientFill",10,0,0,0x250},
+        {"win32u.dll","NtGdiEngPlgBlt",11,0,0,1U<<10},
+        {"win32u.dll","NtGdiEngCreateClip",0},{"win32u.dll","NtGdiEngDeleteClip",1},
+        {"win32u.dll","NtGdiCLIPOBJ_cEnumStart",5,0,0,0x1e},{"win32u.dll","NtGdiCLIPOBJ_bEnum",3,0,0,2},
+        {"win32u.dll","NtGdiCLIPOBJ_ppoGetPath",1},{"win32u.dll","NtGdiEngDeletePath",1},
+        {"win32u.dll","NtGdiPATHOBJ_vEnumStart",1},{"win32u.dll","NtGdiPATHOBJ_bEnum",2},
+        {"win32u.dll","NtGdiPATHOBJ_vGetBounds",2},
+        {"win32u.dll","NtGdiPATHOBJ_vEnumStartClipLines",4},{"win32u.dll","NtGdiPATHOBJ_bEnumClipLines",3,0,0,1U<<1},
+        {"win32u.dll","NtGdiEngCreatePalette",6,0,0,0x3b},{"win32u.dll","NtGdiEngDeletePalette",1},
+        {"win32u.dll","NtGdiXLATEOBJ_iXlate",2,0,0,2},{"win32u.dll","NtGdiXLATEOBJ_cGetPalette",4,0,0,6},
         {"win32u.dll","NtGdiGetColorSpaceforBitmap",1},{"win32u.dll","NtGdiMonoBitmap",1},
         {"win32u.dll","NtGdiCreatePaletteInternal",2,0,0,0x2},{"win32u.dll","NtGdiDoPalette",6,0,0,0x36},
         {"win32u.dll","NtGdiHT_Get8BPPFormatPalette",4,0,0,0xe},{"win32u.dll","NtGdiHT_Get8BPPMaskPalette",6,0,0,0x3e},
@@ -439,7 +505,12 @@ std::span<const WindowsServiceDescriptor> gdi_service_descriptors(){
         {"gdi32.dll","GdiGetBatchLimit",0},{"gdi32.dll","GdiSetBatchLimit",1}
     };return table;
 }
+#include "windows_gdi_gradient_raster.inc"
+#include "windows_gdi_driver_surface.inc"
 std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if(service.symbol.starts_with("NtGdiEng") || service.symbol.starts_with("NtGdiCLIPOBJ_") ||
+       service.symbol.starts_with("NtGdiPATHOBJ_") || service.symbol.starts_with("NtGdiXLATEOBJ_"))
+        return invoke_gdi_driver_surface(state,memory,service);
     const WindowsCall arg(state,memory,service);auto symbol=service.symbol;const auto d=[&](unsigned i){return static_cast<std::uint32_t>(arg(i));};const auto si=[&](unsigned i){return std::bit_cast<std::int32_t>(d(i));};std::uint64_t result=0;
     const bool nt_bit=symbol=="NtGdiBitBlt",nt_stretch=symbol=="NtGdiStretchBlt";
     const bool native_text=symbol=="NtGdiExtTextOutW";
@@ -1084,7 +1155,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
         const bool brush_owned=bitmap!=gui_.bitmaps.end() && gui_.brush_owns_bitmap(arg(0));
         const auto selected=[&](const GuiDc& context){return (owned!=gui_.brush_bitmap_handles.end() && context.bitmap==owned->second) || context.bitmap==arg(0) || context.font==arg(0) || context.pen==arg(0) || context.brush==arg(0) || context.palette==arg(0);};
         const bool in_use=std::any_of(gui_.contexts.begin(),gui_.contexts.end(),[&](const auto& entry){return selected(entry.second);}) || std::any_of(gui_.saved_contexts.begin(),gui_.saved_contexts.end(),[&](const auto& entry){return std::any_of(entry.second.begin(),entry.second.end(),selected);});
-        if(in_use || brush_owned){last_error_=170;}
+        const auto driver_surfaces=gdi_driver_surfaces(processes_);
+        const bool driver_locked=driver_surfaces && driver_surfaces->bitmaps.contains(arg(0)) && driver_surfaces->bitmaps.at(arg(0)).locks;
+        if(in_use || brush_owned || driver_locked){last_error_=170;}
         else {const auto pen=gui_.pen_definitions.find(arg(0));
             if(pen!=gui_.pen_definitions.end()){
                 if(pen->second.pattern_brush && !nested_service(state,memory,"gdi32.dll","DeleteObject",{pen->second.pattern_brush})){arg.return_to(state,0);return std::nullopt;}
@@ -1109,6 +1182,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
             }
             if(bitmap!=gui_.bitmaps.end() && icm_profiles_)icm_profiles_->bitmap_color_spaces.erase(arg(0));
             if(bitmap!=gui_.bitmaps.end() && bitmap->second.dib_address && !bitmap->second.dib_external){if(bitmap->second.dib_view)(void)unmap_file_view(memory,bitmap->second.dib_view,true);else (void)free_heap(memory,bitmap->second.dib_address,state);}
+            if(driver_surfaces){
+                driver_surfaces->bitmaps.erase(arg(0));
+                driver_surfaces->palettes.erase(arg(0));
+            }
             result=((gui_.font_natives.erase(arg(0)),gui_.fonts.erase(arg(0))) || gui_.bitmaps.erase(arg(0)) || gui_.brushes.erase(arg(0)) || gui_.pens.erase(arg(0)) || gui_.regions.erase(arg(0)) || gui_.palettes.erase(arg(0)))?1:0;
         }
     }

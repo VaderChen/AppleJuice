@@ -436,7 +436,12 @@ void WindowsServices::initialize_msvcp100(GuestMemory& memory){
         for(const auto name:names)put(address+i++*l.p,resolve(msvcp_detail::modern_internal(variant),std::string(1,element)+name+(x86_?"32":"64")).value);
         if(!shape.bases.empty()){
             if(variant)for(auto& base:shape.bases)base.name=msvcp120_symbol(base.name);
-            rtti_tables.emplace_back(storage,rtti.add(shape));s.runtimes[variant].data14.emplace("??_7"+shape.bases.front().name.substr(4)+"6B@",address);
+            const auto symbol="??_7"+shape.bases.front().name.substr(4)+"6B@";
+            rtti_tables.emplace_back(storage,rtti.add(shape));
+            s.runtimes[variant].data14.emplace(symbol,address);
+            const auto version=variant?120U:140U;
+            if(std::ranges::any_of(msvcp_facet_tables::modern_locale_tables,[&](const auto& entry){return entry.symbol(version)==symbol;}))
+                return builtin_constant_address(msvcp_detail::modern_dll(variant),symbol).value;
         }
         return address;
     };
@@ -525,34 +530,21 @@ void WindowsServices::initialize_msvcp100(GuestMemory& memory){
         put(s.stream_global11+2*l.p,cells);fill_classic_facets(cells,"msvcp110.dll");
         s.classic_locale11=runtime_allocate(memory,{},l.p);put(s.classic_locale11,s.stream_global11);
     }
-    unsigned classic_id=0;
-    for(const auto symbol:msvcp_locale_ids::classic_symbols){
-        const auto address=runtime_allocate(memory,{},l.p);put(address,++classic_id);m.data14.emplace(symbol,address);
-    }
-    // 不在 classic locale 預建清單的 facet：id 為 0，第一次 use_facet 時由 locale::id 配發，再經 _Getcat 建立。
-    for(const auto* symbol:{"?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A","?id@?$collate@_W@std@@2V0locale@2@A",
-        "?id@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A",
-        "?id@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A",
-        "?id@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A",
-        "?id@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@2V0locale@2@A",
-        "?id@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@2V0locale@2@A",
-        "?id@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A",
-        "?id@?$time_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@2V0locale@2@A",
-        "?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A","?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A","?id@?$codecvt@GDU_Mbstatet@@@std@@2V0locale@2@A",
-        "?id@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A",
-        "?id@?$time_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A","?id@?$ctype@G@std@@2V0locale@2@A"}){
-        if(!variant && (symbol==msvcp_locale_ids::unicode_facets[0] || symbol==msvcp_locale_ids::unicode_facets[2]))continue;
-        const auto address=runtime_allocate(memory,{},l.p);put(address,0);m.data14.emplace(symbol,address);
-    }
+    // 客體內聯程式與宿主 _Getcat 共用 DLL 的 id 儲存格；延後註冊的 facet 初值為零。
+    const auto family=msvcp_detail::modern_dll(variant);
+    using namespace msvcp_locale_ids;
+    for(const auto& symbols:{std::span<const std::string_view>(classic_symbols),std::span<const std::string_view>(deferred_symbols)})
+        for(const auto symbol:symbols){
+            const auto import_name=modern_symbol(symbol,variant!=0);
+            m.data14.emplace(import_name,builtin_constant_address(family,import_name).value);
+        }
+    if(variant)for(unsigned i:{0U,2U})m.data14.emplace(unicode_facets[i],runtime_allocate(memory,{},l.p));
     for(unsigned element=0;element<2;++element){const auto character=element?"_W":"D";const auto& tables=m.tables14[element];
         m.data14.emplace(std::string("??_7?$numpunct@")+character+"@std@@6B@",tables.numpunct);
         m.data14.emplace(std::string("??_7?$num_put@")+character+"V?$ostreambuf_iterator@"+character+"U?$char_traits@"+character+"@std@@@std@@@std@@6B@",tables.num_put);
     }
     // locale::id::_Id_cnt 是匯出的 static int；inline locale::id 轉換與 ??Bid 共用同一個客體計數，已預建 8 個標準 facet id。
-    m.id_count14=runtime_allocate(memory,{},4);memory.store(GuestAddress{m.id_count14},32,8);m.data14.emplace("?_Id_cnt@id@locale@std@@0HA",m.id_count14);
-    // _Locimp 的虛擬表與 static _Clocptr（classic locale 的 _Locimp）。
-    m.data14.emplace("??_7_Locimp@locale@std@@6B@",m.locimp_table14);
-    {const auto cell=runtime_allocate(memory,{},l.p);put(cell,m.classic14);m.data14.emplace(x86_?"?_Clocptr@_Locimp@locale@std@@0PAV123@A":"?_Clocptr@_Locimp@locale@std@@0PEAV123@EA",cell);}
+    m.id_count14=builtin_constant_address(family,counter).value;
     if(variant){std::map<std::string,std::uint64_t,std::less<>> renamed;for(auto& [symbol,address]:m.data14)renamed.emplace(msvcp120_symbol(symbol),address);m.data14=std::move(renamed);}
     };
     initialize_modern(0);initialize_modern(1);
@@ -650,9 +642,11 @@ void WindowsServices::initialize_msvcp100(GuestMemory& memory){
             const auto slots=ver==110?3U:1U;
             profile.table=runtime_allocate(memory,{},(1+slots)*l.p)+l.p;
             const auto seed=memory.load(GuestAddress{profile.object},static_cast<std::uint8_t>(8*l.p));
-            const auto previous=memory.load(GuestAddress{seed},static_cast<std::uint8_t>(8*l.p));
+            const auto previous=ver==110?s.runtimes[1].data14.at(std::string(msvcp_classic::vtable)):
+                memory.load(GuestAddress{seed},static_cast<std::uint8_t>(8*l.p));
             memory.move(GuestAddress{profile.table},GuestAddress{previous},slots*l.p);
             put(profile.table,resolve(msvcp_classic::deletion[!x86_],dll).value);
+            put(seed,builtin_constant_address(dll,msvcp_classic::vtable).value);
             msvc_rtti::Shape shape;
             shape.bases={{".?AV_Locimp@locale@std@@",1},{".?AVfacet@locale@std@@",0}};
             rtti_tables.emplace_back(profile.table-l.p,rtti.add(shape));
@@ -911,10 +905,6 @@ void WindowsServices::write_msvcp_facet_tables(GuestMemory& memory,std::string_v
             memory.read(GuestAddress{msvcp100_->stringbuf_tables.at(ver)[unit]-p},
                         page.subspan(msvcp_stringbuf::table_offset(unit,p)-p,word_count*p));
         }
-        if(ver>=80){
-            const auto offset=msvcp_facet_tables::table_offset(msvcp_classic::vtable,p);
-            memory.read(GuestAddress{msvcp100_->classic[msvcp_classic::row(ver)].table-p},page.subspan(offset-p,2*p));
-        }
         for(unsigned i=0;i<msvcp_legacy_cvt::kind_count(ver);++i){
             const auto offset=msvcp_facet_tables::table_offset(msvcp_legacy_cvt::tables[i],p);
             const auto slots=msvcp_legacy_cvt::slots(ver,static_cast<msvcp_legacy_cvt::Kind>(i));
@@ -925,6 +915,11 @@ void WindowsServices::write_msvcp_facet_tables(GuestMemory& memory,std::string_v
             memory.read(GuestAddress{msvcp100_->punct_tables.at(ver)[kind]-p},page.subspan(offset-p,(msvcp_numpunct::slots+1)*p));
         }
     }
+    if(ver>=80 && ver<=110){
+        const auto offset=msvcp_facet_tables::table_offset(msvcp_classic::vtable,p);
+        const auto& classic=msvcp100_->classic[msvcp_classic::row(ver)];
+        memory.read(GuestAddress{classic.table-p},page.subspan(offset-p,(ver==110?4U:2U)*p));
+    }
     if(ver==100 || ver==110){
         namespace cv=msvcp_conversion_facets;
         const auto base=msvcp_collate::image_address(x86_);
@@ -933,6 +928,15 @@ void WindowsServices::write_msvcp_facet_tables(GuestMemory& memory,std::string_v
             const auto kind=static_cast<cv::Kind>(k);
             const unsigned row=(unsigned(ver==110)*4+k)*11;
             memory.read(GuestAddress{storage+row*p},page.subspan(cv::table_offset(kind,p)-p,(cv::slot_count(ver,kind)+1)*p));
+        }
+    }
+    if(dll=="msvcp120.dll" || dll=="msvcp140.dll"){
+        const auto& source=msvcp100_->runtimes[ver==120].data14;
+        for(const auto& entry:msvcp_facet_tables::modern_locale_tables){
+            const auto name=entry.symbol(ver);
+            if(name.empty())continue;
+            const auto offset=msvcp_facet_tables::table_offset(name,p,dll);
+            memory.read(GuestAddress{source.at(std::string(name))-p},page.subspan(offset-p,(entry.slots+1)*p));
         }
     }
     if(dll=="msvcp_win.dll"){
@@ -1044,7 +1048,9 @@ void WindowsServices::register_msvcp_classic_cleanup(GuestState& cpu,GuestMemory
 }
 std::uint64_t WindowsServices::initial_msvcp_classic(const GuestMemory& memory,std::string_view dll)const{
     const auto ver=msvcp_detail::stream_version(dll);
-    if(!msvcp100_ || !msvcp_standard_init::provider(ver))return 0;
+    if(!msvcp100_)return 0;
+    if(ver==120 || ver==140)return msvcp100_->runtimes[ver==120].classic14;
+    if(!msvcp_standard_init::provider(ver))return 0;
     const auto cell=msvcp100_->classic[msvcp_classic::row(ver)].object;
     return cell?memory.load(GuestAddress{cell},x86_?32:64):0;
 }

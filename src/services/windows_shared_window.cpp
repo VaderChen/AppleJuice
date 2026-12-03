@@ -116,50 +116,84 @@ int open_window_file(const std::string &name) {
     return fd;
 }
 #endif
-} // namespace
-std::uint32_t vidpn_ownership(GuiState& gui,const std::string& directory,std::uint32_t self,std::uint32_t pid,
-                              std::uint32_t device,std::optional<std::uint32_t> type,std::uint32_t& current,std::uint32_t* owner_pid){
-    struct Owner { std::uint32_t pid{},device{},type{},reserved{};std::uint64_t birth{}; };
-    const auto update=[&](Owner& owner){
-        if(owner_pid)*owner_pid=owner.pid;
-        current=!pid || owner.pid==pid?owner.type:0U;
-        if(!type)return 0U;
-        const bool same=owner.pid==pid && (!device || owner.device==device);
-        if(!*type){if(same)owner={};return 0U;}
-        if(*type==3 || *type>4 || (same && owner.type==2 && (*type==1 || *type==4)) ||
-           (same && owner.type==4 && *type==2))return 0xc000000dU;
-        if(*type==1 || (owner.type && !same))return 0xc01e0342U;
-        owner.pid=pid;owner.device=device;owner.type=*type;return 0U;
-    };
-    Owner owner{};
+struct VidPnSource {
+    // 沿用原檔案中初始化為零的保留欄位。封鎖屬於來源，與擁有者的生命週期無關。
+    std::uint32_t pid{},device{},type{},fse_block{};
+    std::uint64_t birth{};
+    bool operator==(const VidPnSource&)const=default;
+    void release_owner(){pid=0;device=0;type=0;birth=0;}
+};
+static_assert(sizeof(VidPnSource)==24 && offsetof(VidPnSource,birth)==16);
+
+std::uint32_t update_vidpn_source(const std::string& directory,VidPnSource& source,
+                                  const auto& update){
 #if !defined(_WIN32)
     if(!directory.empty()){
         SharedFd file{open_window_file(directory+"/vidpn-source-0-v1")};
         FileLock lock(file.fd);
-        ssize_t n;
-        do{n=::pread(file.fd,&owner,sizeof(owner),0);}while(n<0 && errno==EINTR);
-        if(n!=0 && n!=sizeof(owner))throw HostCallFault("讀取 VidPn 擁有權失敗");
-        const auto prior=owner;
-        if(owner.pid && process_identity::query(owner.pid).gone({owner.pid,owner.birth}))owner={};
-        const auto status=update(owner);
-        if(owner.pid && !owner.birth){
-            const auto process=process_identity::query(owner.pid);
+        ssize_t count;
+        do{count=::pread(file.fd,&source,sizeof(source),0);}while(count<0 && errno==EINTR);
+        if(count!=0 && count!=sizeof(source))throw HostCallFault("讀取 VidPn 來源狀態失敗");
+        // 空檔使用共用來源的預設值，與呼叫端的本機狀態無關。
+        if(!count)source={};
+        const auto prior=source;
+        if(source.pid && process_identity::query(source.pid).gone({source.pid,source.birth}))source.release_owner();
+        const auto status=update(source);
+        if(source.pid && !source.birth){
+            const auto process=process_identity::query(source.pid);
             if(!process.identity || process.exited)return 0xc000000dU;
-            owner.birth=process.identity.birth;
+            source.birth=process.identity.birth;
         }
-        if(prior.pid!=owner.pid || prior.device!=owner.device || prior.type!=owner.type || prior.birth!=owner.birth){
-            do{n=::pwrite(file.fd,&owner,sizeof(owner),0);}while(n<0 && errno==EINTR);
-            if(n!=sizeof(owner))throw HostCallFault("寫入 VidPn 擁有權失敗");
+        if(prior!=source){
+            do{count=::pwrite(file.fd,&source,sizeof(source),0);}while(count<0 && errno==EINTR);
+            if(count!=sizeof(source))throw HostCallFault("寫入 VidPn 來源狀態失敗");
         }
-        gui.kmt_vidpn_owner=owner.pid==self?owner.device:0;
-        gui.kmt_vidpn_owner_type=owner.pid==self?owner.type:0;
         return status;
     }
+#else
+    (void)directory;
 #endif
-    if(gui.kmt_vidpn_owner)owner={self,gui.kmt_vidpn_owner,gui.kmt_vidpn_owner_type,0,0};
-    const auto status=update(owner);
-    gui.kmt_vidpn_owner=owner.device;gui.kmt_vidpn_owner_type=owner.type;
+    return update(source);
+}
+
+std::uint32_t change_vidpn_ownership(GuiState& gui,const std::string& directory,std::uint32_t self,std::uint32_t pid,
+                                     std::uint32_t device,std::optional<std::uint32_t> type,std::uint32_t& current,
+                                     std::uint32_t* owner_pid,bool local_fse_block){
+    VidPnSource owner{0,0,0,local_fse_block,0};
+    if(gui.kmt_vidpn_owner)owner={self,gui.kmt_vidpn_owner,gui.kmt_vidpn_owner_type,local_fse_block,0};
+    const auto status=update_vidpn_source(directory,owner,[&](VidPnSource& owner){
+        if(owner_pid)*owner_pid=owner.pid;
+        current=!pid || owner.pid==pid?owner.type:0U;
+        if(!type)return 0U;
+        const bool same=owner.pid==pid && (!device || owner.device==device);
+        if(!*type){if(same)owner.release_owner();return 0U;}
+        if(*type==3 || *type>4 || (same && owner.type==2 && (*type==1 || *type==4)) ||
+           (same && owner.type==4 && *type==2))return 0xc000000dU;
+        if(*type==1 || (owner.type && !same) || (*type==2 && owner.fse_block && !(same && owner.type==2)))
+            return 0xc01e0342U;
+        owner.pid=pid;owner.device=device;owner.type=*type;return 0U;
+    });
+    gui.kmt_vidpn_owner=owner.pid==self?owner.device:0;
+    gui.kmt_vidpn_owner_type=owner.pid==self?owner.type:0;
     return status;
+}
+} // namespace
+std::uint32_t vidpn_ownership(GuiState& gui,const std::string& directory,std::uint32_t self,std::uint32_t pid,
+                              std::uint32_t device,std::optional<std::uint32_t> type,std::uint32_t& current,std::uint32_t* owner_pid){
+    return change_vidpn_ownership(gui,directory,self,pid,device,type,current,owner_pid,false);
+}
+std::uint32_t vidpn_set_owner(GuiState& gui,const std::string& directory,std::uint32_t self,std::uint32_t device,
+                              std::uint32_t type,bool local_fse_block){
+    std::uint32_t current{};
+    return change_vidpn_ownership(gui,directory,self,self,device,type,current,nullptr,local_fse_block);
+}
+bool vidpn_fse_block(const std::string& directory,std::optional<bool> set,bool local_block){
+    VidPnSource source{0,0,0,local_block,0};
+    update_vidpn_source(directory,source,[&](VidPnSource& entry){
+        if(set)entry.fse_block=*set;
+        return 0U;
+    });
+    return source.fse_block!=0;
 }
 std::uint32_t clipboard_format_id(GuiStationNamespace& station, const std::string& directory,
                                   std::u16string_view station_name, std::u16string_view name,

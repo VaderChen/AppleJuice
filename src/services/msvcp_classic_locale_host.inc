@@ -19,6 +19,7 @@
         const bool member=deleting || (entry && entry->member);
         const auto self=default_compact?call(0):member?(x86_?state.reg(Gpr::Rcx)&UINT32_MAX:call(0)):0;
         const auto value=deleting || compact_set || (entry && entry->arguments)?call(!x86_ && member?1:0):0;
+        const Layout locale_abi(x86_,ver>=110,1,ver<100,ver<140,ver);
         const auto copy_source=op==Op::CopyBody?call(1):value;
         const bool fallback=op!=Op::Find60 || static_cast<std::uint8_t>(call(x86_?1:2))!=0;
         auto& profile=msvcp100_->classic[msvcp_classic::row(ver)];
@@ -33,7 +34,8 @@
                                   resolve("crt","_lock_locales").value;
         const auto unlock=ver==60?resolve(dll,x86_?"??1_Lockit@std@@QAE@XZ":"??1_Lockit@std@@QEAA@XZ").value:
                                     resolve("crt","_unlock_locales").value;
-        const auto imp_table=ver>=120?msvcp100_->runtimes[ver==120].locimp_table14:(ver==80 || ver==90)?builtin_constant_address(dll,msvcp_classic::vtable).value:profile.table;
+        const auto imp_table=ver>=120?msvcp100_->runtimes[ver==120].locimp_table14:
+            ver>=80?builtin_constant_address(dll,msvcp_classic::vtable).value:profile.table;
         // VC10／VC11 的 locale::_Init()／classic()：全域 locale 已建立時只回傳現有指標（官方實作在 _Lockit 內做同一個讀取）。服務本身已由
         // 協調者序列化，不必為了取鎖啟動客體回呼與巢狀續行（每次約 45 µs；Tales of Symphonia 每幀約 210 次，占每幀近 10 ms）。
         // 尚未建立、要調整引用計數或其他操作照舊走完整路徑。X64ARM_MSVCP_LOCALE_INIT_FAST=0 關閉。
@@ -71,13 +73,21 @@
                 };
                 const auto make=[&](bool classic){
                     const auto imp=allocate_heap(m,object_size);if(!imp)throw std::bad_alloc{};
-                    try{construct(imp,!classic,classic);}catch(...){(void)free_heap(m,imp,cpu);throw;}
+                    try{
+                        if(ver>=120)msvcp100_->owned_locale_imps.insert(imp);
+                        construct(imp,!classic,classic);
+                    }catch(...){
+                        if(ver>=120)msvcp100_->owned_locale_imps.erase(imp);
+                        (void)free_heap(m,imp,cpu);
+                        throw;
+                    }
                     return imp;
                 };
                 const auto ensure_cleanup=[&]{
                     register_msvcp_classic_cleanup(cpu,m,dll,ver);
                 };
-                auto& compact_global=ver==100?msvcp100_->global:msvcp100_->stream_global11;
+                auto& modern=msvcp100_->runtimes[locale_abi.variant()];
+                auto& compact_global=ver==100?msvcp100_->global:ver==110?msvcp100_->stream_global11:modern.global14;
                 const auto current=[&]{return compact?compact_global:mem.pointer(profile.current);};
                 const auto publish=[&](std::uint64_t pointer){
                     if(compact)compact_global=pointer;
@@ -89,6 +99,8 @@
                 (void)co_await lock_call(lock);
                 try{
                     if(op==Op::Init || op==Op::InitRef || op==Op::Classic || op==Op::Default || op==Op::Empty){
+                        if(op==Op::Empty)m.check(GuestAddress{value},locale_abi.locale_size(),Access::Write);
+                        if(ver>=120 && !compact_global)compact_global=modern.classic14;
                         auto imp=current();
                         if(!imp){
                             ensure_cleanup();imp=make(true);
@@ -102,7 +114,12 @@
                             }else msvcp_streambuf::adjust_legacy_reference(mem,imp,true);
                         }
                         if(op==Op::Default){mem.put_pointer(self,imp);result=self;}
-                        else if(op==Op::Empty){mem.put_pointer(value,make(false));result=value;}
+                        else if(op==Op::Empty){
+                            const auto empty=make(false);
+                            m.fill(GuestAddress{value},0,locale_abi.locale_size());
+                            mem.put_pointer(value+locale_abi.locale_pointer(),empty);
+                            result=value;
+                        }
                         else result=op==Op::Classic?profile.object:imp;
                     }else if(op==Op::Set){
                         ensure_cleanup();publish(value);

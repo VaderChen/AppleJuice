@@ -247,6 +247,8 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"kernel32.dll","RtlCaptureStackBackTrace",4},{"ntdll.dll","RtlCaptureStackBackTrace",4},{"ntdll.dll","RtlWalkFrameChain",3},
         {"kernel32.dll","CaptureStackBackTrace",4},
         {"ntdll.dll","RtlGetCallersAddress",2},
+        {"kernel32.dll","CreateMailslotA",4,0,0,6},{"kernel32.dll","CreateMailslotW",4,0,0,6},
+        {"unicows.dll","CreateMailslotW",4,0,0,6},{"kernel32.dll","GetMailslotInfo",5},{"kernel32.dll","SetMailslotInfo",2,0,0,2},
         {"kernel32.dll","CreateNamedPipeA",8},{"kernel32.dll","CreateNamedPipeW",8},
         {"kernel32.dll","ConnectNamedPipe",2},{"kernel32.dll","DisconnectNamedPipe",1},
         {"kernel32.dll","PeekNamedPipe",6},{"kernel32.dll","TransactNamedPipe",7},
@@ -731,7 +733,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
     if(symbol=="ExitWindowsEx" || symbol.starts_with("InitiateSystemShutdown") || symbol.starts_with("AbortSystemShutdown") ||
        symbol=="InitiateShutdownA" || symbol=="InitiateShutdownW")return invoke_shutdown(state,memory,service);
     const auto crt_fail = [&](unsigned error) { memory.store(GuestAddress{runtime_.errno_cell}, 32, error); result = UINT32_MAX; };
-    if(symbol=="CreateNamedPipeA" || symbol=="CreateNamedPipeW") {
+    if(symbol=="CreateNamedPipeA" || symbol=="CreateNamedPipeW" || symbol.find("Mailslot")!=symbol.npos) {
         return invoke_file_io(state,memory,service);
     }else if(symbol.find("NamedPipe")!=symbol.npos || symbol=="OpenFile" || symbol=="_lopen" || symbol=="_lcreat" || symbol=="_lclose" || symbol=="_lread" || symbol=="_hread" || symbol=="_lwrite" || symbol=="_hwrite" || symbol=="_llseek" || symbol=="CancelIo" || symbol=="CancelIoEx" || symbol=="LockFileEx" || symbol=="UnlockFileEx" || symbol=="LockFile" || symbol=="UnlockFile") {
         return invoke_file_io(state,memory,service);

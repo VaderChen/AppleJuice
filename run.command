@@ -93,4 +93,5 @@ for identifier in identifiers:
 PY_POLICY
 
 print '正在啟動已驗證的 Win64 Launcher…'
-exec /usr/bin/open -g -F "$app_path"
+# 開發啟動固定主螢幕桌面 1；正式版不帶此旗標，不指定螢幕。
+exec /usr/bin/open -g -F "$app_path" --args --primary-display

@@ -6,7 +6,8 @@
             if(!sync.gpu_refs)gui_.kmt_sync_objects.erase(fence->second);
             gui_.kmt_sync_handles.erase(fence);
         };
-        const auto close_context=[&](const GuiState::KmtContext& context){
+        const auto close_context=[&](std::uint32_t handle,const GuiState::KmtContext& context){
+            release_kmt_context_workloads(dxcore_,handle);
             for(const auto& [id,queue]:context.queues){kmt_cancel_queue(id);close_hw_queue(queue);}
             if(!context.queues.empty())kmt_wake_waiters();
             if(context.mapping)memory.unmap(GuestAddress{context.mapping},context.mapping_size);
@@ -156,7 +157,7 @@
                     }
                     memory.store(GuestAddress{p+handle_offset},32,handle);
                 }catch(...){
-                    close_context(context);
+                    close_context(handle,context);
                     contexts.erase(it);
                     throw;
                 }
@@ -172,7 +173,7 @@
                     if(found==device.contexts.end())continue;
                     if(found->second.hardware!=(name=="D3DKMTDestroyHwContext"))return finish(kmt_invalid);
                     kmt_cancel_queue(handle);
-                    close_context(found->second);
+                    close_context(handle,found->second);
                     device.contexts.erase(found);
                     return finish(kmt_ok);
                 }

@@ -59,19 +59,22 @@ std::optional<std::uint32_t> custom_vkCreateImage(VulkanCall& c) {
     auto& vulkan=c.vulkan();const auto* info=static_cast<const VkImageCreateInfo*>(c.in_struct(1,c.struct_id("VkImageCreateInfo"),1));
     if(!info || !c.arg(3))return failure(c,VK_ERROR_INITIALIZATION_FAILED);
     VkImage image{};const auto result=vulkan.fn.vkCreateImage(c.handle<VkDevice>(0),info,nullptr,&image);
-    if(result==VK_SUCCESS){vulkan.images[reinterpret_cast<std::uintptr_t>(image)]={info->format,info->imageType,info->arrayLayers};c.store64(c.arg(3),reinterpret_cast<std::uintptr_t>(image));}
+    if(result==VK_SUCCESS){{const std::lock_guard lock(vulkan.images_mutex);vulkan.images[reinterpret_cast<std::uintptr_t>(image)]={info->format,info->imageType,info->arrayLayers};}c.store64(c.arg(3),reinterpret_cast<std::uintptr_t>(image));}
     c.finish();return failure(c,result);
 }
 std::optional<std::uint32_t> custom_vkDestroyImage(VulkanCall& c) {
-    auto& vulkan=c.vulkan();vulkan.images.erase(c.arg(1));vulkan.fn.vkDestroyImage(c.handle<VkDevice>(0),c.handle<VkImage>(1),nullptr);
+    auto& vulkan=c.vulkan();{const std::lock_guard lock(vulkan.images_mutex);vulkan.images.erase(c.arg(1));}vulkan.fn.vkDestroyImage(c.handle<VkDevice>(0),c.handle<VkImage>(1),nullptr);
     image_memory_guard::image_destroyed(c.handle<VkImage>(1),vulkan.fn.vkFreeMemory);return c.done(0);
 }
 namespace {
 // 主機影像複製一個區域的客體資料大小。
 std::optional<std::size_t> host_copy_size(VulkanCall& c,VkDevice device,VkImage image,VkHostImageCopyFlags flags,const VkImageSubresourceLayers& subresource,
                                           std::uint32_t row_length,std::uint32_t image_height,const VkExtent3D& extent){
-    auto& vulkan=c.vulkan();const auto found=vulkan.images.find(reinterpret_cast<std::uintptr_t>(image));if(found==vulkan.images.end())return std::nullopt;
-    const auto layers=subresource.layerCount==VK_REMAINING_ARRAY_LAYERS?found->second.layers-std::min(found->second.layers,subresource.baseArrayLayer):subresource.layerCount;
+    auto& vulkan=c.vulkan();
+    const auto info=[&]()->std::optional<decltype(vulkan.images)::mapped_type>{const std::lock_guard lock(vulkan.images_mutex);
+        const auto found=vulkan.images.find(reinterpret_cast<std::uintptr_t>(image));if(found==vulkan.images.end())return std::nullopt;return found->second;}();
+    if(!info)return std::nullopt;
+    const auto layers=subresource.layerCount==VK_REMAINING_ARRAY_LAYERS?info->layers-std::min(info->layers,subresource.baseArrayLayer):subresource.layerCount;
     if(flags&VK_HOST_IMAGE_COPY_MEMCPY_BIT){
         if(!vulkan.fn.vkGetImageSubresourceLayout2)return std::nullopt;
         VkSubresourceHostMemcpySize memcpy_size{};memcpy_size.sType=VK_STRUCTURE_TYPE_SUBRESOURCE_HOST_MEMCPY_SIZE;
@@ -79,7 +82,7 @@ std::optional<std::size_t> host_copy_size(VulkanCall& c,VkDevice device,VkImage 
         VkImageSubresource2 request{};request.sType=VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2;request.imageSubresource={subresource.aspectMask,subresource.mipLevel,subresource.baseArrayLayer};
         vulkan.fn.vkGetImageSubresourceLayout2(device,image,&request,&layout);return static_cast<std::size_t>(memcpy_size.size)*std::max(1U,layers);
     }
-    const auto block=vulkan_format_block(found->second.format,subresource.aspectMask);if(!block)return std::nullopt;
+    const auto block=vulkan_format_block(info->format,subresource.aspectMask);if(!block)return std::nullopt;
     const auto blocks=[](std::uint64_t value,std::uint32_t unit){return (value+unit-1)/unit;};
     const auto row=blocks(row_length?row_length:extent.width,block->width),rows=blocks(image_height?image_height:extent.height,block->height);
     const auto width=blocks(extent.width,block->width),height=blocks(extent.height,block->height);

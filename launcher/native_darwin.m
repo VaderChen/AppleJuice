@@ -102,9 +102,11 @@ void launcher_close_background_window(void) {
 uint32_t launcher_background_display_id(void) {
     return [backgroundScreen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
 }
-// 正常啟動固定主螢幕；Smoke 僅使用主螢幕的第二個一般桌面，且不取得焦點。
+// 正式版不指定螢幕與桌面，交由 macOS 放在目前螢幕；開發啟動（--primary-display）固定主螢幕桌面 1；
+// Smoke 僅使用主螢幕的第二個一般桌面，且不取得焦點。
 static NSWindow *primaryWindow;
 static BOOL testingWindow;
+static BOOL pinnedWindow;
 static BOOL normalStartupWindow;
 static NSString *testingSpaceUUID;
 static uint64_t primarySpaceID;
@@ -123,14 +125,15 @@ static BOOL verifyPrimarySpace(NSWindow *window) {
 void *launcher_primary_window(int testing) {
     [NSApplication sharedApplication];
     testingWindow=(testing&1)!=0;normalStartupWindow=!testingWindow || (testing&2)!=0;testingSpaceUUID=nil;primarySpaceID=0;
-    NSScreen *screen=NSScreen.screens.firstObject;
+    pinnedWindow=testingWindow || (testing&4)!=0;
+    NSScreen *screen=pinnedWindow?NSScreen.screens.firstObject:(NSScreen.mainScreen?:NSScreen.screens.firstObject);
     if(!screen)return NULL;
     void *library=dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",RTLD_LAZY);
     int (*mainConnection)(void)=library?dlsym(library,"SLSMainConnectionID"):NULL;
     CFArrayRef (*displaySpaces)(int)=library?dlsym(library,"SLSCopyManagedDisplaySpaces"):NULL;
     moveToSpace=library?dlsym(library,"SLSMoveWindowsToManagedSpace"):NULL;
     copyWindowSpaces=library?dlsym(library,"SLSCopySpacesForWindows"):NULL;
-    if(mainConnection && displaySpaces && moveToSpace && copyWindowSpaces) {
+    if(pinnedWindow && mainConnection && displaySpaces && moveToSpace && copyWindowSpaces) {
         spaceConnection=mainConnection();
         NSArray *topology=CFBridgingRelease(displaySpaces(spaceConnection));
         CFUUIDRef uuid=CGDisplayCreateUUIDFromDisplayID([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue]);
@@ -156,14 +159,14 @@ void *launcher_primary_window(int testing) {
     // 正常啟動探針沿用目前桌面的真實路徑，只將本程序視窗透明化以免佔用使用者畫面。
     if(testing&2){primaryWindow.alphaValue=0;primaryWindow.ignoresMouseEvents=YES;}
     if(!verifyPrimarySpace(primaryWindow)){[primaryWindow close];primaryWindow=nil;return NULL;}
-    fprintf(stderr,"launcher_window_placement testing=%d display=%u space=%llu window=%ld verified=1 no_activate=1\n",testingWindow,[screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue],(unsigned long long)primarySpaceID,(long)primaryWindow.windowNumber);
+    fprintf(stderr,"launcher_window_placement testing=%d pinned=%d display=%u space=%llu window=%ld verified=1 no_activate=1\n",testingWindow,pinnedWindow,[screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue],(unsigned long long)primarySpaceID,(long)primaryWindow.windowNumber);
     return (__bridge void *)primaryWindow;
 }
 void launcher_close_primary_window(void) {primaryWindow.delegate=nil;[primaryWindow close];primaryWindow=nil;}
 char *launcher_window_space_uuid(void) {
     if(testingWindow)return strdup(testingSpaceUUID.UTF8String?:"");
-    // 桌面 1 可能沒有 UUID，交由共用平台層依目前拓樸解析主桌面。
-    return strdup(primaryWindow?"@primary":"");
+    // 桌面 1 可能沒有 UUID，交由共用平台層依目前拓樸解析主桌面；正式版不指定桌面。
+    return strdup(primaryWindow && pinnedWindow?"@primary":"");
 }
 static WKWebView *findWebView(NSView *view) {
     if([view isKindOfClass:WKWebView.class])return (WKWebView *)view;

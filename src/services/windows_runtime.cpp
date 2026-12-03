@@ -2928,7 +2928,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_runtime(GuestState& state, 
     } else if (symbol == "_c_exit")result=0; // 快速清理保留待執行的退出回呼與尚未送出的資料。
     else if (symbol == "_crt_atexit" || symbol == "atexit" || symbol == "_onexit" || symbol=="_crt_at_quick_exit" || symbol=="at_quick_exit") {
         auto& pending=symbol.ends_with("quick_exit")?runtime_.quick_exit_callbacks:runtime_.exit_callbacks;
-        if (!arg(0) || pending.size() >= 4096 || runtime_.exiting) result = symbol == "_onexit" ? 0 : UINT32_MAX;
+        // UCRT 的 atexit 表依需要擴充，只有配置失敗才拒絕；大型程式（UE4 等）的全域解構會登錄上萬筆。
+        // 上限只防止失控程式耗盡宿主記憶體（每筆 8 位元組，約 32 MiB）。
+        constexpr std::size_t exit_callback_limit=std::size_t{1}<<22;
+        if (!arg(0) || pending.size() >= exit_callback_limit || runtime_.exiting) result = symbol == "_onexit" ? 0 : UINT32_MAX;
         else { memory.check(GuestAddress{arg(0)}, 1, Access::Execute); pending.push_back(arg(0)); if (symbol == "_onexit") result = arg(0); }
     } else if(symbol=="_register_thread_local_exe_atexit_callback") {
         if(runtime_.tls_exit_callback)return 3;

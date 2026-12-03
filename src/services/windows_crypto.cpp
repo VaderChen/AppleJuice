@@ -87,9 +87,11 @@ std::span<const WindowsServiceDescriptor> crypto_service_descriptors() {
 #include "cng_context_options.inc"
 #undef CNG_OPTION
         {"bcrypt.dll","BCryptEnumContextFunctions",5},{"bcrypt.dll","BCryptAddContextFunction",5},{"bcrypt.dll","BCryptRemoveContextFunction",4},
+        {"bcrypt.dll","BCryptRegisterConfigChangeNotify",1},{"bcrypt.dll","BCryptUnregisterConfigChangeNotify",1},
         {"bcrypt.dll","BCryptAddContextFunctionProvider",6},{"bcrypt.dll","BCryptRemoveContextFunctionProvider",5},{"bcrypt.dll","BCryptRegisterProvider",3},{"bcrypt.dll","BCryptUnregisterProvider",1},
         {"bcrypt.dll","BCryptGetFipsAlgorithmMode",1},{"bcrypt.dll","BCryptDeriveKeyCapi",5},{"bcrypt.dll","BCryptKeyDerivation",6},
         {"ncrypt.dll","NCryptOpenStorageProvider",3},{"ncrypt.dll","NCryptFreeObject",1},
+        {"ncrypt.dll","NCryptEnumStorageProviders",3,0,0,0x4},
         {"ncrypt.dll","NCryptCreatePersistedKey",6},{"ncrypt.dll","NCryptFinalizeKey",2},
         {"ncrypt.dll","NCryptOpenKey",5},{"ncrypt.dll","NCryptDeleteKey",2},
         {"ncrypt.dll","NCryptImportKey",8},{"ncrypt.dll","NCryptExportKey",8},
@@ -273,6 +275,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_crypto(GuestState& state,Gu
     if(service.family=="imagehlp.dll")status=image_certificate_call(memory,arg,symbol);
     else if((symbol.starts_with("BCrypt") && symbol.find("Context")!=symbol.npos) ||
             symbol=="BCryptRegisterProvider" || symbol=="BCryptUnregisterProvider" ||
+            symbol=="BCryptRegisterConfigChangeNotify" || symbol=="BCryptUnregisterConfigChangeNotify" ||
             symbol=="BCryptEnumProviders" || symbol=="BCryptEnumRegisteredProviders" ||
             symbol=="BCryptQueryProviderRegistration" || symbol=="BCryptResolveProviders")
         status=cng_configuration_call(state,memory,arg,service);

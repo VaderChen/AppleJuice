@@ -210,6 +210,7 @@ std::span<const WindowsServiceDescriptor> dbghelp_symbol_service_descriptors(){
         // 名稱查詢、前後符號、32 位元舊版介面、比對字串、延伸選項、範圍設定與行內框架查詢。
         {"dbghelp.dll","SymFromName",3},{"dbghelp.dll","SymFromNameW",3},{"dbghelp.dll","SymGetSymFromName",3},{"dbghelp.dll","SymGetSymFromName64",3},
         {"dbghelp.dll","SymGetSymNext",2},{"dbghelp.dll","SymGetSymNext64",2},{"dbghelp.dll","SymGetSymPrev",2},{"dbghelp.dll","SymGetSymPrev64",2},
+        {"dbghelp.dll","SymNext",2},{"dbghelp.dll","SymNextW",2},{"dbghelp.dll","SymPrev",2},{"dbghelp.dll","SymPrevW",2},
         {"dbghelp.dll","SymGetModuleBase",2,0,0,0x2},{"dbghelp.dll","SymGetModuleInfo",3,0,0,0x2},{"dbghelp.dll","SymGetModuleInfoW",3,0,0,0x2},
         {"dbghelp.dll","SymFunctionTableAccess",2,0,0,0x2},{"dbghelp.dll","SymUnloadModule",2,0,0,0x2},
         {"dbghelp.dll","SymUnDName",3,0,0,0x4},{"dbghelp.dll","SymUnDName64",3,0,0,0x4},
@@ -227,6 +228,7 @@ std::span<const WindowsServiceDescriptor> dbghelp_symbol_service_descriptors(){
         {"dbghelp.dll","SymSrvGetFileIndexInfo",3,0,0,0x4},{"dbghelp.dll","SymSrvGetFileIndexInfoW",3,0,0,0x4},
         {"dbghelp.dll","SymSrvGetFileIndexes",5,0,0,0x10},{"dbghelp.dll","SymSrvGetFileIndexesW",5,0,0,0x10},
         {"dbghelp.dll","SymSrvGetFileIndexString",6,0,0,0x20},{"dbghelp.dll","SymSrvGetFileIndexStringW",6,0,0,0x20},
+        {"dbghelp.dll","SymSrvIsStore",2},{"dbghelp.dll","SymSrvIsStoreW",2},
         {"dbghelp.dll","SymFindFileInPath",10,0,0,0x70},{"dbghelp.dll","SymFindFileInPathW",10,0,0,0x70},
         // 符號索引與型別查詢（匯出表／COFF 符號模型）
         {"dbghelp.dll","SymFromIndex",4,2,0,0x4},{"dbghelp.dll","SymFromIndexW",4,2,0,0x4},{"dbghelp.dll","SymGetTypeInfo",5,2,0,0xc},
@@ -238,7 +240,9 @@ std::span<const WindowsServiceDescriptor> dbghelp_symbol_service_descriptors(){
         {"dbghelp.dll","SymEnumProcesses",2},{"dbghelp.dll","SymEnumSourceFileTokens",3,2},
         {"dbghelp.dll","SymEnumSym",4,2},
         {"dbghelp.dll","SymEnumSymbolsForAddr",4,2},{"dbghelp.dll","SymEnumSymbolsForAddrW",4,2},
-        {"dbghelp.dll","SymEnumerateSymbolsW",4},{"dbghelp.dll","SymEnumerateSymbolsW64",4,2}
+        {"dbghelp.dll","SymEnumerateSymbolsW",4},{"dbghelp.dll","SymEnumerateSymbolsW64",4,2},
+        {"dbghelp.dll","SymGetLineFromAddrW",4,0,0,0x2},{"dbghelp.dll","SymGetFileLineOffsets64",5,0,0,0x10},
+        {"dbghelp.dll","FindFileInPath",8,0,0,0x70},{"dbghelp.dll","FindFileInSearchPath",7,0,0,0x38}
     };return table;
 }
 void WindowsServices::refresh_symbol_modules(SymbolSession& session,const GuestMemory& memory){
@@ -547,14 +551,32 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_symbol_core(GuestSt
         }else if(name=="SymGetSymFromName" || name=="SymGetSymFromName64"){
             const bool wide_address=name.ends_with("64");if(!arg(1) || !arg(2) || memory.load(GuestAddress{arg(2)},32)<(wide_address?32U:24U))throw SymbolFailure{87};
             const auto [module,symbol]=by_name(ansi_to_utf16(read_ansi(memory,arg(1),32768)));(void)module;if(!symbol)throw SymbolFailure{1168};imagehlp_symbol(*symbol,arg(2),wide_address);result=1;
-        }else if(name.starts_with("SymGetSymNext") || name.starts_with("SymGetSymPrev")){
-            // 依結構中的 Address 在同一模組找位址較大（Next）或較小（Prev）的最近符號。
-            const bool wide_address=name.ends_with("64"),next=name.starts_with("SymGetSymNext");if(!arg(1) || memory.load(GuestAddress{arg(1)},32)<(wide_address?32U:24U))throw SymbolFailure{87};
-            const auto address=wide_address?memory.load(GuestAddress{arg(1)+8},64):memory.load(GuestAddress{arg(1)+4},32);
-            auto* module=containing(session,address);if(!module)throw SymbolFailure{487};materialize(*module);const SymbolEntry* best=nullptr;
-            for(const auto& candidate:module->symbols){if(!visible(candidate))continue;
-                if(next?candidate.address>address && (!best || candidate.address<best->address):candidate.address<address && (!best || candidate.address>best->address))best=&candidate;}
-            if(!best)throw SymbolFailure{487};imagehlp_symbol(*best,arg(1),wide_address);result=1;
+        }else if(name.starts_with("SymNext") || name.starts_with("SymPrev") ||
+                 name.starts_with("SymGetSymNext") || name.starts_with("SymGetSymPrev")){
+            const bool modern=!name.starts_with("SymGetSym");
+            const bool address64=modern || name.ends_with("64");
+            const bool forward=name.find("Next")!=name.npos;
+            const auto out=arg(1);
+            if(!out)throw SymbolFailure{87};
+            const auto size=memory.load(GuestAddress{out},32);
+            if(modern ? size!=88 : size<(address64?32U:24U))throw SymbolFailure{87};
+            const auto address=memory.load(GuestAddress{out+(modern?56U:address64?8U:4U)},address64?64:32);
+            auto* module=containing(session,address);
+            if(!module || (modern && memory.load(GuestAddress{out+32},64)!=module->image.base))throw SymbolFailure{487};
+            materialize(*module);
+            // 同址別名共用位址；只在目前模組選取嚴格大於／小於目前位址的最近可見符號。
+            const SymbolEntry* best=nullptr;
+            bool current_found=false;
+            for(const auto& candidate:module->symbols){
+                if(!visible(candidate))continue;
+                if(candidate.address==address){current_found=true;continue;}
+                if(forward ? candidate.address<address : candidate.address>address)continue;
+                if(!best || (forward ? candidate.address<best->address : candidate.address>best->address))best=&candidate;
+            }
+            if(!best || (modern && !current_found))throw SymbolFailure{487};
+            if(modern)symbol_info(*module,*best,out);
+            else imagehlp_symbol(*best,out,address64);
+            result=1;
         }else if(name=="SymSetContext"){
             // (hProcess, PIMAGEHLP_STACK_FRAME, Context)：與目前框架相同時只更新 InstructionOffset，回傳 FALSE 且錯誤為 0。
             if(!arg(1))throw SymbolFailure{87};std::array<std::uint64_t,4> frame{};for(unsigned i=0;i<4;++i)frame[i]=memory.load(GuestAddress{arg(1)+i*8},64);
@@ -683,6 +705,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_symbol_core(GuestSt
                             for(const auto& path:candidates){
                                 auto source=filesystem_.open(utf16_to_utf8(path));if(source.error || !source.bytes || source.bytes->size()>maximum_file)continue;
                                 auto database=pdb::parse(*source.bytes);if(!database || database->guid!=view->guid || database->age!=view->age)continue;
+                                if(!(runtime_.symbol_options&0x10U))database->lines.clear();
                                 module.pdb=std::make_shared<const pdb::Database>(std::move(*database));module.pdb_name=utf8_to_utf16(source.key);break;
                             }
                         }

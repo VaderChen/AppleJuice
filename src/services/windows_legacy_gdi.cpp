@@ -3,12 +3,19 @@
 #include "adapter_multisampling.hpp"
 #include "d3d9_format_contract.h"
 #include "gpu_budget_request.hpp"
+#include "kmt_pinned_read.hpp"
+#include "kmt_present_data.hpp"
+#include "kmt_native_fence.hpp"
 #include "vidpn_ownership.hpp"
 #include "monotonic_clock.hpp"
 #include "windows_wmf.hpp"
 #include "service_callback_task.hpp"
 #include "x64arm/windows_services.hpp"
+#include "x64arm/kmt_command_context.hpp"
+#include "x64arm/registry_store.hpp"
+#include "x64arm/shared_event.hpp"
 #include "x64arm/windows_geometry.hpp"
+#include "x64arm/windows_dib_rows.hpp"
 #include "x64arm/windows_palette.hpp"
 #include "x64arm/windows_region.hpp"
 #include "x64arm/windows_transform.hpp"
@@ -36,6 +43,7 @@ std::span<const WindowsServiceDescriptor> legacy_gdi_service_descriptors(){
         {"gdi32.dll","D3DKMTOpenAdapterFromHdc",1},{"gdi32.dll","D3DKMTOpenAdapterFromGdiDisplayName",1},{"gdi32.dll","D3DKMTOpenAdapterFromDeviceName",1},
         {"gdi32.dll","D3DKMTOpenAdapterFromLuid",1},{"gdi32.dll","D3DKMTEnumAdapters2",1},{"gdi32.dll","D3DKMTCloseAdapter",1},
         {"gdi32.dll","D3DKMTEnumAdapters3",1},{"win32u.dll","NtDxgkEnumAdapters3",1},
+        {"gdi32.dll","D3DKMTIsFeatureEnabled",1},{"win32u.dll","NtDxgkIsFeatureEnabled",1},
         {"gdi32.dll","D3DKMTGetDisplayModeList",1},{"gdi32.dll","D3DKMTGetMultisampleMethodList",1},
         {"gdi32.dll","D3DKMTCheckMonitorPowerState",1},{"gdi32.dll","D3DKMTPollDisplayChildren",1},
         {"gdi32.dll","D3DKMTQueryAdapterInfo",1},{"gdi32.dll","D3DKMTQueryStatistics",1},
@@ -45,22 +53,98 @@ std::span<const WindowsServiceDescriptor> legacy_gdi_service_descriptors(){
         {"d3d8thk.dll","OsThunkDdGetAvailDriverMemory",2},{"d3d8thk.dll","OsThunkDdSetGammaRamp",3},
         {"d3d8thk.dll","OsThunkDdWaitForVerticalBlank",2},{"gdi32.dll","D3DKMTWaitForVerticalBlankEvent",1},
         {"gdi32.dll","D3DKMTWaitForVerticalBlankEvent2",1},{"gdi32.dll","D3DKMTGetDWMVerticalBlankEvent",1},
+        {"gdi32.dll","D3DKMTSetSyncRefreshCountWaitTarget",1},{"win32u.dll","NtGdiDdDDISetSyncRefreshCountWaitTarget",1},
         {"d3d8thk.dll","OsThunkDdGetScanLine",2},{"gdi32.dll","D3DKMTGetScanLine",1},
         {"gdi32.dll","D3DKMTQueryClockCalibration",1},{"win32u.dll","NtGdiDdDDIQueryClockCalibration",1},
         {"gdi32.dll","D3DKMTGetDeviceState",1},{"d3d11.dll","D3DKMTGetDeviceState",1},
         {"win32u.dll","NtGdiDdDDIGetDeviceState",1},
         {"gdi32.dll","D3DKMTPresent",1},{"d3d11.dll","D3DKMTPresent",1},{"win32u.dll","NtGdiDdDDIPresent",1},
+        {"gdi32.dll","D3DKMTPresentRedirected",1},{"win32u.dll","NtGdiDdDDIPresentRedirected",1},
+        {"gdi32.dll","D3DKMTGetPresentHistory",1},{"win32u.dll","NtGdiDdDDIGetPresentHistory",1},
+        {"gdi32.dll","D3DKMTGetPresentQueueEvent",2},{"win32u.dll","NtGdiDdDDIGetPresentQueueEvent",2},
+        {"gdi32.dll","D3DKMTSubmitPresentToHwQueue",1},{"win32u.dll","NtDxgkSubmitPresentToHwQueue",1},
+        {"gdi32.dll","D3DKMTSubmitPresentBltToHwQueue",1},{"win32u.dll","NtDxgkSubmitPresentBltToHwQueue",1},
         {"gdi32.dll","D3DKMTCreateDevice",1},{"gdi32.dll","D3DKMTSetQueuedLimit",1},
         {"win32u.dll","NtGdiDdDDIChangeVideoMemoryReservation",1},
         {"win32u.dll","NtGdiDdDDICheckExclusiveOwnership",0},{"win32u.dll","NtGdiDdDDIQueryVidPnExclusiveOwnership",1},
         {"win32u.dll","NtGdiDdDDIReleaseProcessVidPnSourceOwners",1},
+        {"gdi32.dll","D3DKMTSetFSEBlock",1},{"win32u.dll","NtGdiDdDDISetFSEBlock",1},
+        {"gdi32.dll","D3DKMTQueryFSEBlock",1},{"win32u.dll","NtGdiDdDDIQueryFSEBlock",1},
         {"gdi32.dll","D3DKMTCheckVidPnExclusiveOwnership",1},{"gdi32.dll","D3DKMTSetVidPnSourceOwner",1},
         {"gdi32.dll","D3DKMTCreateDCFromMemory",1},{"gdi32.dll","D3DKMTDestroyDCFromMemory",1}
     };return table;
 }
 namespace {
+// WDK d3dukmdt.h：只包含已具名的驅動與 OS 功能，不把保留編號或私有修正認作已知。
+constexpr bool known_kmt_feature(std::uint32_t id){
+    if(id<0x10000000U)
+        return id<=5 || (id>=31 && id<=43) || id==45 || id==46 ||
+               id==48 || id==49 || (id>=51 && id<=53);
+    return (id>=0x10000000U && id<=0x10000008U) || id==0x1000000bU;
+}
+bool kmt_feature_policy_allows_v1(const RegistryState& registry,std::uint32_t id){
+    // 與 SetupAPI 的配接器驅動軟體鍵共用；Windows 的 Features 子鍵以十進位識別碼命名。
+    const auto path=std::u16string(1,2)+u"\\system\\currentcontrolset\\control\\class\\"+
+        std::u16string(display_identity::class_name)+u"\\0000\\features\\"+display_identity::monitor_digits(id,10,1);
+    const auto key=registry.keys.find(path);
+    if(key==registry.keys.end())return true;
+    const auto dword=[&](const char16_t* name)->std::optional<std::uint32_t>{
+        const auto it=key->second.find(name);
+        if(it==key->second.end() || it->second.type!=4 || it->second.bytes.size()!=4)return {};
+        const auto& value=it->second.bytes;
+        return std::uint32_t{value[0]} | (std::uint32_t{value[1]}<<8) |
+               (std::uint32_t{value[2]}<<16) | (std::uint32_t{value[3]}<<24);
+    };
+    if(dword(u"enabled")==0U)return false;
+    const auto low=dword(u"minversion"),high=dword(u"maxversion");
+    return !low || !high || (*low<=1 && *high>=1);
+}
 // WMF 標頭驗證與大小改用 windows_wmf.hpp 的共用實作。
 constexpr std::size_t metafile_limit=windows_metafile_limit;
+std::uint32_t present_history_token_size(std::uint32_t model){
+    // 固定的 16 位元組標頭，加上 WDDM 2.x／3.x 的模型資料與八位元組對齊。
+    constexpr std::array sizes{0U,320U,1072U,304U,24U,24U,40U,24U,24U,40U};
+    return model<sizes.size()?sizes[model]:0;
+}
+kmt_present_data::HistoryToken read_present_history_token(const GuestMemory& memory,std::uint64_t address){
+    const auto model=static_cast<std::uint32_t>(memory.load(GuestAddress{address},32));
+    if(!model)return {};
+    const auto length=present_history_token_size(model);
+    if(!length || memory.load(GuestAddress{address+4},32))throw std::invalid_argument("呈現歷程結構無效");
+    kmt_present_data::HistoryToken token;
+    token.bytes.resize(length);
+    memory.read(GuestAddress{address},token.bytes);
+    // TokenSize 由核心交付時填入。WDK 的模型資料大小都可用兩個位元組表示。
+    token.bytes[4]=static_cast<std::uint8_t>(length);
+    token.bytes[5]=static_cast<std::uint8_t>(length>>8);
+    return token;
+}
+// 呈現請求返回後仍持有原頁。佇列抵達這一筆時，才使用 DIB 的掃描列格式讀取內容。
+struct KmtQueuedDib {
+    std::vector<GuestMemory::PinnedSlice> pages;
+    std::uint32_t width,height,stride;
+    bool top_down;
+    unsigned depth;
+    std::array<std::uint32_t,4> masks;
+    std::vector<std::uint32_t> palette;
+    std::shared_ptr<RasterSurface> upload()const{
+        std::vector<std::uint8_t> bytes(std::size_t(stride)*height);
+        if(!read_kmt_pinned_bytes(pages,bytes))throw std::runtime_error("KMT 無法讀取已釘選的映射");
+        std::vector<std::uint32_t> pixels(std::size_t(width)*height);
+        const DibRowCodec codec(depth,masks,palette);
+        for(unsigned y=0;y<height;++y){
+            const auto row=top_down?y:height-1-y;
+            if(!codec.decode(std::span(bytes).subspan(std::size_t(row)*stride,stride),
+                             std::span(pixels).subspan(std::size_t(y)*width,width)))
+                throw std::runtime_error("KMT 掃描列格式不符");
+        }
+        auto result=make_hardware_raster(width,height);
+        if(!result)throw std::runtime_error("KMT 無法建立來源表面");
+        result->set_dib_alpha(depth==32);
+        result->upload(pixels,true);
+        return result;
+    }
+};
 }
 std::optional<std::uint32_t> WindowsServices::nested_continuation(GuestState& state,GuestMemory& memory,std::string_view kind,
         std::function<service_callback::Task<std::optional<std::uint32_t>>(GuestState&,GuestMemory&)> factory){
@@ -140,6 +224,34 @@ std::optional<std::uint32_t> WindowsServices::invoke_legacy_gdi(GuestState& stat
     const auto temporary=[&](std::size_t size){const auto p=allocate_heap(memory,std::max<std::size_t>(size,8));if(!p)throw std::bad_alloc();scratch.push_back(p);return p;};
     try {
 #include "windows_d3dkmt_present.inc"
+        if(name=="D3DKMTIsFeatureEnabled" || name=="NtDxgkIsFeatureEnabled")try{
+            constexpr std::uint32_t invalid=0xc000000dU,global_gpuva_iommu=36;
+            const auto p=arg(0);if(!p)return finish(invalid);
+            const auto adapter=static_cast<std::uint32_t>(memory.load(GuestAddress{p},32));
+            const auto id=static_cast<std::uint32_t>(memory.load(GuestAddress{p+4},32));
+            const bool known=known_kmt_feature(id);
+            if((adapter && !gui_.kmt_adapters.contains(adapter)) ||
+               (known && ((id==global_gpuva_iommu)!=(adapter==0))))return finish(invalid);
+            memory.check(GuestAddress{p+8},4,Access::Write);
+            // WDDM 3.2：低 16 位為協商版本，高 16 位依序為 Enabled、Known、Driver、Config。
+            constexpr unsigned enabled=1,recognized=2,driver=4,config=8;
+            unsigned flags=known?recognized:0,version=0;
+            // KMD_SIGNAL_CPU_EVENT 與 FENCE_SIGNAL_FROM_SWS_NODE 都走同一個原生佇列完成通知。
+            // 後者為 OS 功能，WDK 的 SupportedByDriver 位只適用於需要驅動交涉的功能。
+            if(id==3 || id==0x10000003U){
+                const auto queue=kmt_queue_event_support();
+                if(id==3 && queue.has_value())flags|=driver;
+                if(queue.value_or(false)){
+                    flags|=config;
+                    RegistryTransaction view(runtime_.registry,registry_file_,&registry_store_cache_,true);
+                    if(view.error)return finish(0xc0000001U);
+                    if(kmt_feature_policy_allows_v1(runtime_.registry,id)){flags|=enabled;version=1;}
+                }
+            }
+            memory.store(GuestAddress{p+8},32,(flags<<16)|version);
+            return finish(0);
+        }catch(const MemoryFault&){return finish(0xc0000005U);}
+         catch(const std::bad_alloc&){return finish(0xc0000017U);}
         if(name=="D3DKMTCheckMonitorPowerState" || name=="D3DKMTPollDisplayChildren")try{
             constexpr std::uint32_t invalid=0xc000000dU,removed=0xc00002b6U,powered_off=0x8000000fU;
             const auto p=arg(0);
@@ -283,7 +395,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_legacy_gdi(GuestState& stat
             memory.read(GuestAddress{arg(2)},std::span(reinterpret_cast<std::uint8_t*>(ramp.data()),sizeof(ramp)));
             return finish(native_gui_->set_gamma_ramp(ramp));
         }catch(const MemoryFault&){return finish(0);}
-        struct Raster {std::uint32_t line;bool blank;std::uint64_t begin,end,period,refresh,sync_qpc;};
+        struct Raster {
+            std::uint32_t line;
+            bool blank;
+            std::uint64_t begin,end,period,refresh,sync_qpc,ticks,scaled_period;
+            std::uint32_t rate_numerator;
+            std::uint64_t refresh_deadline(std::uint32_t target) const {
+                // ABI 的 RefreshCount 是循環的 UINT，以目前掃描週期判定目標在前或在後。
+                const auto ahead=std::bit_cast<std::int32_t>(target-static_cast<std::uint32_t>(refresh));
+                if(ahead<=0)return ticks;
+                const auto scaled=(static_cast<unsigned __int128>(refresh)+static_cast<std::uint32_t>(ahead))*scaled_period;
+                const auto deadline=(scaled+rate_numerator-1)/rate_numerator;
+                return deadline<=UINT64_MAX?static_cast<std::uint64_t>(deadline):UINT64_MAX;
+            }
+        };
         const auto raster=[this](bool capture_timing=false)->std::optional<Raster>{
             const auto& monitors=gui_monitors();
             const auto primary=std::find_if(monitors.begin(),monitors.end(),[](const auto& m){return m.primary;});
@@ -306,10 +431,31 @@ std::optional<std::uint32_t> WindowsServices::invoke_legacy_gdi(GuestState& stat
             const auto edge=(static_cast<unsigned __int128>(period)*height+lines-1)/lines;
             const auto until_begin=(phase<edge?edge-phase:period+edge-phase);
             return Raster{line,blank,ticks+static_cast<std::uint64_t>((until_begin+num-1)/num),
-                          ticks+static_cast<std::uint64_t>((period-phase+num-1)/num),(period+num/2)/num,refresh,sync};
+                          ticks+static_cast<std::uint64_t>((period-phase+num-1)/num),(period+num/2)/num,refresh,sync,ticks,period,num};
         };
+        const auto refresh_endpoint=[this](const GuestMemory& source,std::uint64_t address,std::uint32_t& adapter,std::uint32_t& device){
+            constexpr std::uint32_t invalid=0xc000000dU,removed=0xc00002b6U;
+            if(!address)return invalid;
+            adapter=static_cast<std::uint32_t>(source.load(GuestAddress{address},32));
+            device=static_cast<std::uint32_t>(source.load(GuestAddress{address+4},32));
+            const auto it=gui_.kmt_devices.find(device);
+            if(!gui_.kmt_adapters.contains(adapter) || (device && (it==gui_.kmt_devices.end() || it->second.adapter!=adapter)) ||
+               source.load(GuestAddress{address+8},32))return invalid;
+            if(device && it->second.gpu_failed && it->second.gpu_failed->load(std::memory_order_acquire))return removed;
+            return 0U;
+        };
+        if(name=="D3DKMTSetSyncRefreshCountWaitTarget" || name=="NtGdiDdDDISetSyncRefreshCountWaitTarget")try{
+            const std::lock_guard lock(graphics_mutex());
+            std::uint32_t adapter{},device{};
+            const auto request=arg(0);
+            if(const auto status=refresh_endpoint(memory,request,adapter,device))return finish(status);
+            const auto target=static_cast<std::uint32_t>(memory.load(GuestAddress{request+12},32));
+            kmt_present_data::set_refresh_target(dxcore_,adapter,device,target);
+            return finish(0);
+        }catch(const MemoryFault&){return finish(0xc0000005U);}
+         catch(const std::bad_alloc&){return finish(0xc0000017U);}
         if(name=="OsThunkDdWaitForVerticalBlank" || name=="D3DKMTGetDWMVerticalBlankEvent" || name.starts_with("D3DKMTWaitForVerticalBlankEvent"))
-            return nested_continuation(state,memory,"垂直遮沒等待",[this,service,raster](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+            return nested_continuation(state,memory,"垂直遮沒等待",[this,service,raster,refresh_endpoint](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
                 const WindowsCall call(s,m,service);
                 const auto finish=[&](std::uint32_t status){call.return_to(s,status);return std::optional<std::uint32_t>{};};
                 const auto name=service.symbol;
@@ -317,9 +463,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_legacy_gdi(GuestState& stat
                 const auto p=call(legacy?1:0);
                 const unsigned unit=x86_?4U:8U;
                 const auto bits=static_cast<std::uint8_t>(unit*8);
-                const auto timing=raster();
-                if(!timing)co_return finish(legacy?0U:0xc00002b6U);
                 bool end=false;
+                bool query=false;
+                std::optional<std::uint32_t> refresh_target;
                 std::uint64_t output=0;
                 std::uint32_t count=0;
                 std::array<std::uint64_t,9> handles{};
@@ -328,20 +474,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_legacy_gdi(GuestState& stat
                     const auto flag=m.load(GuestAddress{p+unit},32);
                     output=p+2*unit+8;
                     m.check(GuestAddress{output},4,Access::Write);
-                    if(flag==0x80000006U){
-                        m.store(GuestAddress{p+unit+4},32,timing->blank);m.store(GuestAddress{output},32,0);co_return finish(1);
-                    }
-                    if(flag!=1 && flag!=4){
+                    query=flag==0x80000006U;
+                    if(!query && flag!=1 && flag!=4){
                         m.store(GuestAddress{output},32,flag==2?0x80004001U:0x80070057U);co_return finish(1);
                     }
                     end=flag==4;
                 }else{
-                    if(!p)co_return finish(0xc000000dU);
-                    const auto adapter=static_cast<std::uint32_t>(m.load(GuestAddress{p},32));
-                    const auto device=static_cast<std::uint32_t>(m.load(GuestAddress{p+4},32));
-                    const auto it=gui_.kmt_devices.find(device);
-                    if(!gui_.kmt_adapters.contains(adapter) || (device && (it==gui_.kmt_devices.end() || it->second.adapter!=adapter)) ||
-                       m.load(GuestAddress{p+8},32))co_return finish(0xc000000dU);
+                    {
+                        const std::lock_guard lock(graphics_mutex());
+                        std::uint32_t adapter{},device{};
+                        if(const auto status=refresh_endpoint(m,p,adapter,device))co_return finish(status);
+                        if(!get)refresh_target=kmt_present_data::refresh_target(dxcore_,adapter,device);
+                    }
                     if(get){
                         output=m.load(GuestAddress{p+(x86_?12U:16U)},bits);
                         if(!output)co_return finish(0xc000000dU);
@@ -352,10 +496,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_legacy_gdi(GuestState& stat
                         for(unsigned i=0;i<count;++i)handles[1+i]=m.load(GuestAddress{p+16+i*unit},bits);
                     }
                 }
+                const auto timing=raster(refresh_target.has_value());
+                if(!timing)co_return finish(legacy?0U:0xc00002b6U);
+                if(query){
+                    m.store(GuestAddress{p+unit+4},32,timing->blank);m.store(GuestAddress{output},32,0);co_return finish(1);
+                }
                 if(runtime_.wait_objects.size()>=process_handle_limit)co_return finish(legacy?0U:0xc0000017U);
                 const auto handle=runtime_.allocate_wait_handle();
                 WaitObject event;event.kind=WaitObject::Kind::Event;event.display_event=true;event.maximum=1;
-                event.due=event.timer_nominal_due=end?timing->end:timing->begin;
+                const auto deadline=refresh_target?timing->refresh_deadline(*refresh_target):end?timing->end:timing->begin;
+                event.due=event.timer_nominal_due=deadline;
                 event.period=get?timing->period:0;event.active=true;
                 runtime_.wait_states.emplace(handle,event);
                 event.identity=handle;event.access=0x100000;
@@ -545,9 +695,33 @@ std::optional<std::uint32_t> WindowsServices::invoke_legacy_gdi(GuestState& stat
             memory.check(GuestAddress{arg(1)},8,Access::Write);memory.store(GuestAddress{arg(1)},32,static_cast<std::uint32_t>(x));memory.store(GuestAddress{arg(1)+4},32,static_cast<std::uint32_t>(y));
             return finish(1);
         }
+        if(name.ends_with("FSEBlock"))try{
+            const std::lock_guard lock(graphics_mutex());
+            constexpr auto invalid=0xc000000dU;
+            const auto p=arg(0);
+            if(!p)return finish(invalid);
+            const auto luid=memory.load(GuestAddress{p},64);
+            const auto adapter=static_cast<std::uint32_t>(memory.load(GuestAddress{p+8},32));
+            if((!adapter && !luid) || (adapter && !gui_.kmt_adapters.contains(adapter)) ||
+               (luid && luid!=display_identity::adapter_luid) || memory.load(GuestAddress{p+12},32))return finish(invalid);
+            const auto dir=processes_ && runtime_.network.external_io?mapping_session():std::string{};
+            const auto flags=GuestAddress{p+16};
+            if(name.ends_with("SetFSEBlock")){
+                const auto value=memory.load(flags,32);
+                if(value>1)return finish(invalid);
+                if(dir.empty())set_local_vidpn_fse_block(dxcore_,value!=0);
+                else (void)vidpn_fse_block(dir,value!=0,false);
+            }else{
+                memory.check(flags,4,Access::Write);
+                memory.store(flags,32,vidpn_fse_block(dir,{},local_vidpn_fse_block(dxcore_)));
+            }
+            return finish(0);
+        }catch(const MemoryFault&){return finish(0xc0000005U);}
+         catch(const std::bad_alloc&){return finish(0xc0000017U);}
         if(name=="D3DKMTSetVidPnSourceOwner" || name=="D3DKMTCheckVidPnExclusiveOwnership" ||
            name=="NtGdiDdDDICheckExclusiveOwnership" || name=="NtGdiDdDDIQueryVidPnExclusiveOwnership" ||
            name=="NtGdiDdDDIReleaseProcessVidPnSourceOwners"){
+            const std::lock_guard lock(graphics_mutex());
             constexpr auto invalid=0xc000000dU;
             const auto dir=processes_ && runtime_.network.external_io?mapping_session():std::string{};
             std::uint32_t current{};
@@ -583,7 +757,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_legacy_gdi(GuestState& stat
             const auto types=memory.load(GuestAddress{p+unit},bits),sources=memory.load(GuestAddress{p+2*unit},bits);
             if(!count)return finish(!types && !sources?owner(process_id(),handle,0):0);
             if(count!=1 || !types || !sources || memory.load(GuestAddress{sources},32))return finish(invalid);
-            return finish(owner(process_id(),handle,static_cast<std::uint32_t>(memory.load(GuestAddress{types},32))));
+            return finish(vidpn_set_owner(gui_,dir,process_id(),handle,
+                static_cast<std::uint32_t>(memory.load(GuestAddress{types},32)),local_vidpn_fse_block(dxcore_)));
         }
         const auto gpu_process_request=[&](std::uint64_t process,std::uint32_t access,std::uint32_t operation,std::array<std::uint64_t,5>& values){
             std::uint32_t pid=process_id(),bits=0;
@@ -670,7 +845,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_legacy_gdi(GuestState& stat
                 return finish(open(p+unit,p+unit+4));
             }
             if(name=="D3DKMTOpenAdapterFromLuid"){if((static_cast<std::uint64_t>(memory.load(GuestAddress{p+4},32))<<32|memory.load(GuestAddress{p},32))!=luid)return finish(invalid);return finish(open(p+8,p));}
-            if(name=="D3DKMTCloseAdapter")return finish(gui_.kmt_adapters.erase(static_cast<std::uint32_t>(memory.load(GuestAddress{p},32)))?ok:invalid);
+            if(name=="D3DKMTCloseAdapter"){
+                const std::lock_guard lock(graphics_mutex());
+                const auto adapter=static_cast<std::uint32_t>(memory.load(GuestAddress{p},32));
+                if(!gui_.kmt_adapters.erase(adapter))return finish(invalid);
+                kmt_present_data::erase_refresh_targets(dxcore_,adapter);
+                return finish(ok);
+            }
             if(name=="D3DKMTEnumAdapters" || name=="D3DKMTEnumAdapters2" || name=="D3DKMTEnumAdapters3"){
                 const bool indirect=name!="D3DKMTEnumAdapters",filtered=name=="D3DKMTEnumAdapters3";
                 if(filtered){
@@ -846,7 +1027,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_legacy_gdi(GuestState& stat
                 case 25:{ // KMTQAITYPE_NODEMETADATA：單一 3D 引擎節點；UMA 經 IOMMU 存取系統記憶體。
                     // D3DKMT_NODEMETADATA：索引(4)＋EngineType(4)＋FriendlyName[32]＋Flags(4)＋GpuMmu／IoMmu 兩個 BOOLEAN，SDK 大小 78。
                     if(!need(78))return finish(invalid);if(memory.load(GuestAddress{data},32)!=0)return finish(invalid);
-                    memory.fill(GuestAddress{data+4},0,74);memory.store(GuestAddress{data+4},32,1);text(data+8,u"3D",32);memory.store(GuestAddress{data+77},8,1);return finish(ok);}
+                    memory.fill(GuestAddress{data+4},0,74);memory.store(GuestAddress{data+4},32,1);text(data+8,u"3D",32);
+                    if(adapter_clock_calibration())memory.store(GuestAddress{data+72},32,4);
+                    memory.store(GuestAddress{data+77},8,1);return finish(ok);}
+                case 72:{ // KMTQAITYPE_TRACKEDWORKLOAD_SUPPORT：只公布可取得硬體校時的 3D 節點。
+                    if(!need(12) || memory.load(GuestAddress{data},32)!=0)return finish(invalid);
+                    const auto engine=memory.load(GuestAddress{data+4},32);
+                    memory.store(GuestAddress{data+8},32,engine==1 && adapter_clock_calibration().has_value());
+                    return finish(ok);}
                 case 30: // KMTQAITYPE_PHYSICALADAPTERCOUNT
                     if(!need(4))return finish(invalid);memory.store(GuestAddress{data},32,1);return finish(ok);
                 case 31: // KMTQAITYPE_PHYSICALADAPTERDEVICEIDS：VendorID 0x106B，非 PCI 匯流排的 root 裝置沒有 DeviceID／子系統。

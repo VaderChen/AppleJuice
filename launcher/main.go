@@ -125,6 +125,7 @@ func run() error {
 	cDrive := flag.String("c-drive", "", "新加入程式的預設 C 槽映射")
 	smokePath := flag.String("smoke", "", "原生 UI Smoke 設定檔（開發用）")
 	backgroundDisplay := flag.Bool("background-display", false, "在非焦點螢幕顯示 Launcher 與客體，不主動取得焦點")
+	primaryDisplay := flag.Bool("primary-display", false, "開發用：Launcher 與客體固定主螢幕桌面 1；正式版不指定螢幕")
 	updateTestVersion := flag.String("update-test-version", "", "開發測試：以指定版本檢查更新，並允許替換未公證的 App")
 	flag.Var(&add, "add", "加入 EXE，可重複指定")
 	flag.Parse()
@@ -222,7 +223,7 @@ func run() error {
 		w = webview.NewWindow(false, window)
 	} else {
 		normalStartupProbe := smoke != nil && smoke.StartupPolicy == "normal"
-		window, err := nativePrimaryWindow(smoke != nil && !normalStartupProbe, normalStartupProbe)
+		window, err := nativePrimaryWindow(smoke != nil && !normalStartupProbe, normalStartupProbe, *primaryDisplay)
 		if err != nil {
 			return err
 		}

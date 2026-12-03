@@ -1,5 +1,6 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
+#include "windows_file_url.hpp"
 #include <algorithm>
 #include <unicode/uchar.h>
 
@@ -126,14 +127,18 @@ std::u16string assemble(const UrlParts& p){
 bool dos_path(std::u16string_view text){const bool letter=!text.empty() && ((text[0]>=u'a' && text[0]<=u'z') || (text[0]>=u'A' && text[0]<=u'Z'));return (text.size()>=2 && letter && text[1]==u':') || (text.size()>=2 && text[0]==u'\\' && text[1]==u'\\');}
 // UrlCreateFromPath：C:\a b → file:///C:/a%20b，\\server\share → file://server/share；'%'、'#'、空白等以百分比編碼。
 std::u16string url_from_path(std::u16string_view path){
-    std::u16string body;const bool unc=path.size()>=2 && path[0]==u'\\' && path[1]==u'\\';
-    for(const auto c:unc?path.substr(2):path)body+=c==u'\\'?u'/':c;
-    std::u16string escaped;constexpr std::u16string_view hex=u"0123456789ABCDEF";
-    for(const auto c:body){if(c==u' ' || c==u'%' || c==u'#' || c<=31 || c==u'"' || c==u'<' || c==u'>' || c==u'^' || c==u'`' || c==u'{' || c==u'}' || c==u'|' || (c>=127 && c<=255)){escaped+=u'%';escaped+=hex[(c>>4)&15];escaped+=hex[c&15];}else escaped+=c;}
-    return unc?u"file://"+escaped:u"file:///"+escaped;
+    std::u16string url=u"file:";
+    if(path.size()>=2 && path[1]==u':' && dos_path(path))url+=u"///";
+    url.append(path);
+    return url_escape(url,escape_percent);
+}
+}
+std::pair<std::u16string,bool> file_url_from_path(std::u16string_view path){
+    if(url_scheme(path,true))return {std::u16string(path),true};
+    return {url_from_path(path),false};
 }
 // PathCreateFromUrl：file URL 轉回 DOS 路徑並解除百分比編碼；不是 file URL 時回 nullopt。
-std::optional<std::u16string> path_from_url(std::u16string_view url){
+std::optional<std::u16string> file_path_from_url(std::u16string_view url){
     if(lower(std::u16string(url.substr(0,std::min<std::size_t>(5,url.size()))))!=u"file:")return std::nullopt;
     auto rest=std::u16string(url.substr(5));std::size_t slashes=0;while(slashes<rest.size() && (rest[slashes]==u'/' || rest[slashes]==u'\\'))++slashes;
     std::u16string body=rest.substr(slashes);
@@ -145,6 +150,7 @@ std::optional<std::u16string> path_from_url(std::u16string_view url){
         if(path[i]==u'%' && i+2<path.size() && v(path[i+1])>=0 && v(path[i+2])>=0){out+=static_cast<char16_t>(v(path[i+1])*16+v(path[i+2]));i+=2;}else out+=path[i];}
     return out;
 }
+namespace {
 // UrlCanonicalize：可選先解除編碼；scheme 轉小寫，階層式 URL 的 '\' 改成 '/' 並移除 "."／".."（URL_DONT_SIMPLIFY 除外），最後依旗標編碼。
 // URL_WININET_COMPATIBILITY：WinINet 的 InternetCanonicalizeUrl／InternetCombineUrl 只在 URL_ESCAPE_UNSAFE（即未指定 ICU_NO_ENCODE）時才編碼，預設不再單獨編碼空白。
 constexpr std::uint32_t canon_unescape=0x10000000U,canon_escape_unsafe=0x20000000U,canon_dont_simplify=0x08000000U,canon_dos_path=0x00200000U,canon_wininet=0x80000000U;
@@ -298,16 +304,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_url(GuestState& state,Guest
         }
         if(name.starts_with("UrlCreateFromPath")){
             // 已是 URL 時原樣複製並回 S_FALSE。
-            if(!arg(0))return done(url_invalid);const auto path=read(arg(0));if(url_parts(path) && !dos_path(path))return output(arg(1),arg(2),path,1);
-            if(!dos_path(path))return done(url_invalid);return output(arg(1),arg(2),url_from_path(path));
+            if(!arg(0) || flags)return done(url_invalid);
+            const auto [url,already_url]=file_url_from_path(read(arg(0)));
+            return output(arg(1),arg(2),url,already_url?1U:0U);
         }
         if(name=="PathCreateFromUrlAlloc"){
             // (url, path**, flags)：以 LocalAlloc 配置結果。
-            if(!arg(0) || !arg(1))return done(url_invalid);memory.store(GuestAddress{arg(1)},x86_?32:64,0);const auto path=path_from_url(read_utf16(memory,GuestAddress{arg(0)},32768));if(!path)return done(url_invalid);
+            if(!arg(0) || !arg(1))return done(url_invalid);memory.store(GuestAddress{arg(1)},x86_?32:64,0);const auto path=file_path_from_url(read_utf16(memory,GuestAddress{arg(0)},32768));if(!path)return done(url_invalid);
             const auto buffer=nested_service(state,memory,"kernel32.dll","LocalAlloc",{0x40,(path->size()+1)*2});if(!buffer)return done(0x8007000eU);
             for(std::size_t i=0;i<path->size();++i)memory.store(GuestAddress{buffer+i*2},16,(*path)[i]);memory.store(GuestAddress{arg(1)},x86_?32:64,buffer);return done(0);
         }
-        if(name.starts_with("PathCreateFromUrl")){if(!arg(0))return done(url_invalid);const auto path=path_from_url(read(arg(0)));if(!path)return done(url_invalid);return output(arg(1),arg(2),*path);}
+        if(name.starts_with("PathCreateFromUrl")){if(!arg(0))return done(url_invalid);const auto path=file_path_from_url(read(arg(0)));if(!path)return done(url_invalid);return output(arg(1),arg(2),*path);}
         if(name.starts_with("UrlGetLocation")){
             // 回傳輸入字串中 '#' 的位置；opaque URL 與沒有片段時回 NULL。
             if(!arg(0))return done(0);const auto url=read(arg(0));const auto parts=url_parts(url);if(!parts || parts->opaque || !parts->has_fragment)return done(0);

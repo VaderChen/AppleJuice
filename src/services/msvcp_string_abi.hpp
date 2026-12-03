@@ -5,6 +5,7 @@
 #define X64ARM_VC6_EMPTY_STORAGE(unit, ptr) "?_C@?1??_Nullstr@" X64ARM_MSVC_STRING_CLASS(unit) "CA" ptr unit "XZ@4" unit "B"
 
 namespace x64arm::msvcp_string_abi {
+inline constexpr const char invalid_argument[]="?_Xinvarg@_String_base@std@@SAXXZ";
 struct Specialization {const char* code;unsigned width;const char* class_name;};
 inline constexpr Specialization types[]{
     {"D",1,X64ARM_MSVC_STRING_CLASS("D")},

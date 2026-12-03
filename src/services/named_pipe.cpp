@@ -4,6 +4,8 @@
 #include "x64arm/shared_wake.hpp"
 #include "x64arm/security_access.hpp"
 #include "io_wait_policy.hpp"
+#include "mailslot_path.hpp"
+#include <unicode/uchar.h>
 #include <algorithm>
 #include <atomic>
 #include <array>
@@ -53,6 +55,10 @@ struct Header {
     std::uint32_t access{},mode{},maximum{},output{},input{},timeout{},capacity{},characters{},integrity{},policy{},access_mask{UINT32_MAX};
     std::array<char16_t,256> name{};
     std::array<Slot,255> slots{};
+    // 郵槽使用獨立的具名檔與同一份受鎖保護的佇列；管道保留原本的映像偏移。
+    std::uint32_t mail_maximum{},mail_quota{};
+    std::int64_t mail_timeout{};
+    std::array<char16_t,32767> mail_name{};
 };
 static_assert(sizeof(Header)<=header_size);
 struct Queue { std::uint32_t head{},used{},bytes{},messages{},remaining{},capacity{};std::uint64_t produced{},consumed{}; };
@@ -65,11 +71,18 @@ struct Lock {
     ~Lock(){(void)::flock(fd,LOCK_UN);}
 };
 std::string key(std::u16string& name) {
-    for(auto& c:name)if(c>=u'A' && c<=u'Z')c+=u'a'-u'A';
-    if(name.size()>256 || !name.starts_with(u"\\\\.\\pipe\\") || name.size()==9 || name.find(u'\\',9)!=name.npos || name.find(u'/')!=name.npos)return {};
+    const bool mail=mailslot::server(name)==u".";
+    if(mail){
+        if(name.size()<14 || name[13]==u'\\' || name.size()>32767 || name.back()==u'\\' || name.find(u'/',13)!=name.npos ||
+           name.find(u"\\\\",13)!=name.npos || name.find(u'\0')!=name.npos)return {};
+        for(auto& c:name)c=static_cast<char16_t>(u_tolower(c));
+    }else{
+        for(auto& c:name)if(c>=u'A' && c<=u'Z')c+=u'a'-u'A';
+        if(name.size()>256 || !name.starts_with(u"\\\\.\\pipe\\") || name.size()==9 || name.find(u'\\',9)!=name.npos || name.find(u'/')!=name.npos)return {};
+    }
     std::uint64_t hash=14695981039346656037ULL;
     for(auto c:name)hash=(hash^c)*1099511628211ULL;
-    std::ostringstream out;out<<"pipe-"<<std::hex<<hash;return out.str();
+    std::ostringstream out;out<<(mail?"mail-":"pipe-")<<std::hex<<hash;return out.str();
 }
 // 只有確定不存在、已成為 zombie 或出生識別不符時才判定結束；權限或暫時性查詢錯誤保守視為存活，
 // 與原本 kill 回傳 EPERM 時的處理一致。
@@ -143,7 +156,7 @@ struct NamedPipe::Transaction {
 };
 struct NamedPipe::Impl {
     std::shared_ptr<SharedWake> wake;
-    int directory{-1},fd{-1};Header* header{};Data* data{};std::size_t extent{},slot{};std::uint32_t generation{};bool is_server{},counted{},created_file{};std::string name,session_path;
+    int directory{-1},fd{-1};Header* header{};Data* data{};std::size_t extent{},slot{};std::uint32_t generation{};bool is_server{},counted{},created_file{},mail{};std::string name,session_path;
     ~Impl(){
         if(counted || created_file)try {
             Lock lock(directory);
@@ -151,13 +164,21 @@ struct NamedPipe::Impl {
                 if(counted && (is_server || s.generation==generation)){release(is_server?s.servers:s.clients);}
                 reap(*header);
             }
-            if(!header || std::none_of(header->slots.begin(),header->slots.end(),[](auto s){return s.server || s.client;}))(void)::unlinkat(directory,name.c_str(),0);
+            if(mail){
+                // 舊客戶端可存活到同名新郵槽建立後，只能解除自己綁定的 inode。
+                if(!header || !header->slots[0].server)unlink_owned();
+            }else if(!header || std::none_of(header->slots.begin(),header->slots.end(),[](auto s){return s.server || s.client;}))(void)::unlinkat(directory,name.c_str(),0);
         }catch(...){}
         if(wake)wake->notify();
         if(data)::munmap(data,extent);if(header)::munmap(header,header_size);if(fd>=0)::close(fd);if(directory>=0)::close(directory);
     }
+    bool unlink_owned() const {
+        struct stat owned{},named{};
+        return fd>=0 && !::fstat(fd,&owned) && !::fstatat(directory,name.c_str(),&named,AT_SYMLINK_NOFOLLOW) &&
+            owned.st_dev==named.st_dev && owned.st_ino==named.st_ino && !::unlinkat(directory,name.c_str(),0);
+    }
     std::uint32_t setup(const std::string& session,std::u16string& pipe_name,bool create,bool& created){
-        wake=SharedWake::open(session);session_path=session;name=key(pipe_name);if(name.empty())return 123;
+        wake=SharedWake::open(session);session_path=session;mail=mailslot::server(pipe_name)==u".";name=key(pipe_name);if(name.empty())return 123;
         directory=::open(session.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
         struct stat st{};
         if(directory<0 || ::fstat(directory,&st) || st.st_uid!=::geteuid() || (st.st_mode&077))return 5;
@@ -173,8 +194,8 @@ struct NamedPipe::Impl {
         else if(st.st_size<static_cast<off_t>(header_size))return 6;
         auto* mapped=::mmap(nullptr,header_size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);if(mapped==MAP_FAILED)return error();header=static_cast<Header*>(mapped);
         // 標頭約 268 KB，原地建構，不在堆疊上產生暫存物件。
-        if(created){::new(static_cast<void*>(header)) Header{};header->characters=static_cast<std::uint32_t>(pipe_name.size());std::copy(pipe_name.begin(),pipe_name.end(),header->name.begin());}
-        else if(header->magic!=signature || header->characters!=pipe_name.size() || !std::equal(pipe_name.begin(),pipe_name.end(),header->name.begin()) || !header->maximum || header->maximum>255 || header->capacity<65536 || header->capacity>limit)return 6;
+        if(created){::new(static_cast<void*>(header)) Header{};header->characters=static_cast<std::uint32_t>(pipe_name.size());std::copy(pipe_name.begin(),pipe_name.end(),mail?header->mail_name.data():header->name.data());}
+        else if(header->magic!=signature || header->characters!=pipe_name.size() || !std::equal(pipe_name.begin(),pipe_name.end(),mail?header->mail_name.data():header->name.data()) || !header->maximum || header->maximum>255 || header->capacity<65536 || header->capacity>limit)return 6;
         reap(*header);return 0;
     }
     std::uint32_t map_data(){
@@ -204,7 +225,7 @@ struct NamedPipe::Impl {
         }catch(const std::bad_alloc&){return {0,8};}
         return {};
     }
-    std::uint32_t status(){auto& s=header->slots[slot];if(!is_server && s.generation!=generation)return 233;if(!s.connected)return 233;return (is_server?s.client:s.server)?0:109;}
+    std::uint32_t status(){auto& s=header->slots[slot];if(mail)return s.server?0:38;if(!is_server && s.generation!=generation)return 233;if(!s.connected)return 233;return (is_server?s.client:s.server)?0:109;}
     // 待命讀取的無鎖快路徑。上次在鎖內判定為 pending 時記下佇列與 slot 狀態；之後只要狀態未變、
     // 且距上次存活檢查未超過 idle_interval，結果必然仍是 pending，不必取 session 鎖、檢查存活或配置緩衝區。
     bool idle{};std::array<std::uint32_t,5> idle_state{};std::chrono::steady_clock::time_point idle_checked{};
@@ -227,6 +248,7 @@ struct NamedPipe::Impl {
 NamedPipe::NamedPipe(std::shared_ptr<Impl> value):impl_(std::move(value)){}
 NamedPipe::~NamedPipe()=default;
 NamedPipe::Opened NamedPipe::create(const std::string& session,std::u16string name,std::uint32_t access,std::uint32_t mode,std::uint32_t maximum,std::uint32_t output,std::uint32_t input,std::uint32_t timeout,bool first,std::uint32_t integrity,std::uint32_t policy,std::uint32_t access_mask,std::span<const std::uint8_t> descriptor,const PipeAccessCheck& authorize)try{
+    if(mailslot::server(name)==u".")return {{},123};
     if(access<1 || access>3 || (mode&~15U) || ((mode&2) && !(mode&4)) || !maximum || maximum>255)return {{},87};
     if(input>limit-4 || output>limit-4)return {{},8};
     auto p=std::make_shared<Impl>();bool created=false;if(auto e=p->setup(session,name,true,created))return {{},e};
@@ -252,6 +274,43 @@ NamedPipe::Opened NamedPipe::create(const std::string& session,std::u16string na
     free->server_process=static_cast<std::uint32_t>(::getpid());free->client_process=0;
     p->generation=free->generation;p->is_server=p->counted=true;if(p->wake)p->wake->notify();return {std::shared_ptr<NamedPipe>(new NamedPipe(p)),0};
 }catch(const SecurityDescriptorError& e){return {{},e.code};}catch(const std::bad_alloc&){return {{},8};}
+NamedPipe::Opened NamedPipe::create_mailslot(const std::string& session,std::u16string name,std::uint32_t quota,
+    std::uint32_t maximum,std::int64_t timeout,const std::vector<std::uint8_t>& security)try{
+    if(mailslot::server(name)!=u".")return {{},123};
+    auto p=std::make_shared<Impl>();bool created=false;
+    if(auto e=p->setup(session,name,true,created))return {{},e};
+    Lock lock(p->directory);
+    if(auto e=p->map_header(name,true,created))return {{},e};
+    if(!created){
+        if(p->header->slots[0].server)return {{},183};
+        if(!p->unlink_owned())return {{},error()};
+        ::munmap(p->header,header_size);p->header=nullptr;::close(p->fd);p->fd=-1;
+        if(auto e=p->map_header(name,true,created))return {{},e};
+    }
+    auto& h=*p->header;
+    h.access=1;h.mode=4;h.maximum=1;h.capacity=65536;
+    h.mail_maximum=maximum;h.mail_quota=quota?quota:65536;h.mail_timeout=timeout;
+    set_shared_object_security(p->fd,security);
+    if(auto e=p->map_data())return {{},e};
+    auto& slot=h.slots[0];
+    if(!retain(slot.servers))return {{},8};
+    p->generation=slot.generation=1;slot.server=slot.server_process=static_cast<std::uint32_t>(::getpid());
+    p->is_server=p->counted=true;
+    if(p->wake)p->wake->notify();
+    return {std::shared_ptr<NamedPipe>(new NamedPipe(p)),0};
+}catch(const SecurityDescriptorError& e){return {{},e.code};}catch(const std::bad_alloc&){return {{},8};}
+bool NamedPipe::mailslot() const noexcept {return impl_->mail;}
+std::uint32_t NamedPipe::mailslot_info(MailslotInfo& info) const {
+    auto& p=*impl_;if(!p.mail || !p.is_server)return 1;
+    Lock lock(p.directory);
+    const auto& q=p.data->queues[0];info={p.header->mail_maximum,p.header->mail_quota,UINT32_MAX,q.messages,p.header->mail_timeout};
+    if(q.messages)p.transfer(0,q.head,{reinterpret_cast<std::uint8_t*>(&info.next_size),4},false);
+    return 0;
+}
+std::uint32_t NamedPipe::set_mailslot_timeout(std::int64_t timeout){
+    auto& p=*impl_;if(!p.mail || !p.is_server)return 1;
+    Lock lock(p.directory);p.header->mail_timeout=timeout;return 0;
+}
 NamedPipe::Opened NamedPipe::open(const std::string& session,std::u16string name,std::uint32_t access,std::span<const std::uint8_t> context,std::uint32_t integrity,const PipeAccessCheck& authorize)try{
     if(context.size()>262144)return {{},8};
     auto p=std::make_shared<Impl>();bool created=false;if(auto e=p->setup(session,name,false,created))return {{},e};
@@ -263,10 +322,10 @@ NamedPipe::Opened NamedPipe::open(const std::string& session,std::u16string name
         if(h.integrity>integrity && (((access&1) && (h.policy&2)) || ((access&2) && (h.policy&1))))return {{},5};
     }
     if(((access&1) && !(h.access&2)) || ((access&2) && !(h.access&1)))return {{},5};
-    auto s=std::find_if(h.slots.begin(),h.slots.end(),[](auto s){return s.server && !s.connected;});
+    auto s=std::find_if(h.slots.begin(),h.slots.end(),[&](const auto& entry){return entry.server && (p->mail || !entry.connected);});
     if(s==h.slots.end())return {{},std::any_of(h.slots.begin(),h.slots.end(),[](auto s){return s.server;})?231U:2U};
     p->slot=static_cast<std::size_t>(s-h.slots.begin());if(auto e=p->map_data())return {{},e};
-    p->data->context_size=static_cast<std::uint32_t>(context.size());p->data->context_read=0;std::copy(context.begin(),context.end(),p->data->context.begin());
+    if(!p->mail){p->data->context_size=static_cast<std::uint32_t>(context.size());p->data->context_read=0;std::copy(context.begin(),context.end(),p->data->context.begin());}
     if(!retain(s->clients))return {{},8};s->client_process=s->client=static_cast<std::uint32_t>(::getpid());s->connected=1;p->generation=s->generation;p->counted=true;if(p->wake)p->wake->notify();
     return {std::shared_ptr<NamedPipe>(new NamedPipe(p)),0,granted};
 }catch(const SecurityDescriptorError& e){return {{},e.code};}catch(const std::bad_alloc&){return {{},8};}
@@ -287,6 +346,7 @@ NamedPipe::Pair NamedPipe::anonymous(const std::string& session,std::uint32_t si
     return {std::move(reader.pipe),std::move(writer.pipe),0};
 }
 std::uint32_t NamedPipe::available(const std::string& session,std::u16string name,std::uint32_t& timeout){
+    if(!mailslot::server(name).empty())return 123;
     auto p=std::make_shared<Impl>();bool created=false;if(auto e=p->setup(session,name,false,created))return e;Lock lock(p->directory);
     if(auto e=p->map_header(name,false,created))return e;timeout=p->header->timeout;
     bool exists=false;for(auto s:p->header->slots)if(s.server){exists=true;if(!s.connected)return 0;}return exists?231:2;
@@ -299,6 +359,7 @@ std::uint32_t NamedPipe::security(const std::string& session,std::u16string name
 }catch(const SecurityDescriptorError& e){return e.code;}catch(const std::bad_alloc&){return 8;}
 PipeResult NamedPipe::connect(){
     auto& p=*impl_;
+    if(p.mail)return {0,1};
     if(!p.is_server)return {0,6};
     const bool fast = detail::io_wait_fastpath_enabled();
     auto& profile = connect_wait_profile();
@@ -311,9 +372,9 @@ PipeResult NamedPipe::connect(){
     if(fast && p.connect_idle){p.connect_state=p.observed_connection();p.connect_checked=std::chrono::steady_clock::now();}
     return s.connected?PipeResult{0,s.client?0U:232U}:PipeResult{0,0,true};
 }
-std::uint32_t NamedPipe::disconnect(){auto& p=*impl_;Lock lock(p.directory);auto& s=p.header->slots[p.slot];if(!p.is_server)return 6;if(!s.connected)return 233;s.clients={};s.client=s.connected=0;++s.generation;if(!s.generation)++s.generation;p.generation=s.generation;*p.data=Data{};if(p.wake)p.wake->notify();return 0;}
+std::uint32_t NamedPipe::disconnect(){auto& p=*impl_;if(p.mail)return 1;Lock lock(p.directory);auto& s=p.header->slots[p.slot];if(!p.is_server)return 6;if(!s.connected)return 233;s.clients={};s.client=s.connected=0;++s.generation;if(!s.generation)++s.generation;p.generation=s.generation;*p.data=Data{};if(p.wake)p.wake->notify();return 0;}
 PipeResult NamedPipe::write_if_room(std::span<const std::uint8_t> input,bool& accepted){
-    accepted=false;if(input.empty())return {};
+    accepted=false;if(input.empty() || impl_->mail)return {};
     auto& p=*impl_;Lock lock(p.directory);reap_slot(p.header->slots[p.slot]);
     const unsigned n=p.is_server?1:0;auto& q=p.data->queues[n];
     if(p.status())return {};
@@ -328,6 +389,25 @@ PipeResult NamedPipe::write_if_room(std::span<const std::uint8_t> input,bool& ac
 PipeResult NamedPipe::write(std::span<const std::uint8_t> input,bool nonblocking,WriteCompletion* completion){
     auto& p=*impl_;Lock lock(p.directory);reap_slot(p.header->slots[p.slot]);
     const unsigned n=p.is_server?1:0;auto& q=p.data->queues[n];
+    if(p.mail){
+        if(p.is_server)return {0,5};
+        if(const auto status=p.status())return {0,status};
+        if(p.header->mail_maximum && input.size()>p.header->mail_maximum)return {0,87};
+        const auto required=q.used+input.size()+4;
+        if(required>queue_extent)return {0,8};
+        if(required>p.capacity(0)){
+            try{
+                std::vector<std::uint8_t> data(q.used);p.transfer(0,q.head,data,false);
+                q.capacity=static_cast<std::uint32_t>((required+65535)&~std::size_t{65535});q.head=0;
+                if(!data.empty())std::memcpy(p.buffer(0),data.data(),data.size());
+            }catch(const std::bad_alloc&){return {0,8};}
+        }
+        auto at=(q.head+q.used)%p.capacity(0);auto size=static_cast<std::uint32_t>(input.size());
+        p.transfer(0,at,{reinterpret_cast<std::uint8_t*>(&size),4},true);
+        p.transfer(0,(at+4)%p.capacity(0),{const_cast<std::uint8_t*>(input.data()),input.size()},true);
+        q.used+=size+4;q.bytes+=size;++q.messages;if(p.wake)p.wake->notify();
+        return {size,0};
+    }
     if(completion && completion->end){
         if(completion->generation!=p.header->slots[p.slot].generation)return {0,233};
         if(q.consumed>=completion->end)return {completion->bytes,0};
@@ -378,6 +458,11 @@ PipeResult NamedPipe::read_impl(std::span<std::uint8_t> output,bool message,bool
         if(message && q.messages){information->message_length=q.remaining;if(!q.remaining)p.transfer(n,q.head,{reinterpret_cast<std::uint8_t*>(&information->message_length),4},false);}
     }
     if(status && status!=109)return {0,status};
+    if(p.mail && (!p.is_server || peek))return {0,1};
+    if(p.mail && q.messages){
+        message=true;std::uint32_t size{};p.transfer(0,q.head,{reinterpret_cast<std::uint8_t*>(&size),4},false);
+        if(output.size()<size)return {0,122};
+    }
     if(!q.messages){
         if(status)return {0,status};if(peek)return {};
         p.remember_idle(n);return {0,0,true};
@@ -394,6 +479,7 @@ PipeResult NamedPipe::read_impl(std::span<std::uint8_t> output,bool message,bool
 }
 PipeResult NamedPipe::transact(std::span<const std::uint8_t> input,std::span<std::uint8_t> output,std::shared_ptr<Transaction>& operation){
     auto& p=*impl_;
+    if(p.mail)return {0,1};
     if(operation){auto result=operation->result(output);if(!result.pending)return result;}
     Lock lock(p.directory);reap_slot(p.header->slots[p.slot]);
     if(operation){auto result=operation->result(output);if(!result.pending)return result;if(auto e=p.status())return {0,e};return {0,0,true};}
@@ -419,20 +505,23 @@ PipeResult NamedPipe::transact(std::span<const std::uint8_t> input,std::span<std
     }
     return {0,0,true};
 }
-PipeResult NamedPipe::flush(){auto& p=*impl_;Lock lock(p.directory);reap_slot(p.header->slots[p.slot]);if(auto e=p.status())return {0,e};return {0,0,p.data->queues[p.is_server?1:0].used!=0};}
+PipeResult NamedPipe::flush(){auto& p=*impl_;if(p.mail)return {0,1};Lock lock(p.directory);reap_slot(p.header->slots[p.slot]);if(auto e=p.status())return {0,e};return {0,0,p.data->queues[p.is_server?1:0].used!=0};}
 PipeInfo NamedPipe::information()const{auto& p=*impl_;Lock lock(p.directory);reap(*p.header);const auto& h=*p.header;return {h.mode,h.maximum,h.output,h.input,h.timeout,static_cast<std::uint32_t>(std::count_if(h.slots.begin(),h.slots.end(),[](auto s){return s.server;})),h.integrity,h.policy};}
 std::u16string NamedPipe::file_name()const{
     // 名稱於建立時固定，繼承／複製的 descriptor 映射同一份 header。
-    const auto& h=*impl_->header;return {h.name.data()+8,h.characters-8};
+    const auto& h=*impl_->header;
+    if(impl_->mail)return {h.mail_name.data()+12,h.characters-12};
+    return {h.name.data()+8,h.characters-8};
 }
 std::uint32_t NamedPipe::client_context(std::vector<std::uint8_t>& output)const{
-    auto& p=*impl_;Lock lock(p.directory);if(!p.is_server)return 6;
+    auto& p=*impl_;if(p.mail)return 1;Lock lock(p.directory);if(!p.is_server)return 6;
     if(!p.data->context_read || !p.data->context_size || p.data->context_size>p.data->context.size())return 1368;
     output.assign(p.data->context.data(),p.data->context.data()+p.data->context_size);return 0;
 }
 bool NamedPipe::server()const{return impl_->is_server;}
 std::uint32_t NamedPipe::process_id(bool client,std::uint32_t& output)const{
     auto& p=*impl_;Lock lock(p.directory);auto& s=p.header->slots[p.slot];reap_slot(s);
+    if(p.mail)return 1;
     if(client && !p.is_server)return 6;
     if(!p.is_server && s.generation!=p.generation)return 233;
     if(client && !s.connected)return 233;
@@ -450,8 +539,10 @@ NamedPipe::Opened NamedPipe::inherit(const std::string& session,int fd,std::uint
     if(p->directory<0 || ::fstat(p->directory,&st) || st.st_uid!=::geteuid() || (st.st_mode&077))return {{},5};
     // 標頭約 268 KB，放在 heap；次要執行緒的預設堆疊只有 512 KB。
     Lock lock(p->directory);const auto header=std::make_unique<Header>();
-    if(::fstat(fd,&st) || !S_ISREG(st.st_mode) || st.st_uid!=::geteuid() || (st.st_mode&077) || ::pread(fd,header.get(),sizeof(Header),0)!=sizeof(Header) || header->magic!=signature || header->characters>256)return {{},6};
-    std::u16string name(header->name.data(),header->characters);bool created=false;
+    if(::fstat(fd,&st) || !S_ISREG(st.st_mode) || st.st_uid!=::geteuid() || (st.st_mode&077) || ::pread(fd,header.get(),sizeof(Header),0)!=sizeof(Header) || header->magic!=signature || header->characters>32767)return {{},6};
+    p->mail=header->maximum==1 && header->mail_name[0]!=0;
+    if(!p->mail && header->characters>header->name.size())return {{},6};
+    std::u16string name(p->mail?header->mail_name.data():header->name.data(),header->characters);bool created=false;
     p->name=key(name);if(p->name.empty())return {{},6};if(auto e=p->map_header(name,false,created))return {{},e};
     p->slot=static_cast<std::uint32_t>(identity);p->generation=static_cast<std::uint32_t>(identity>>32);p->is_server=server;
     if(p->slot>=p->header->maximum || p->header->slots[p->slot].generation!=p->generation)return {{},6};
@@ -466,6 +557,10 @@ bool owner_alive(std::uint32_t pid,std::uint64_t birth){return alive(Owner{pid,1
 }
 #else
 struct NamedPipe::Impl{};struct NamedPipe::Transaction{};
+bool NamedPipe::mailslot() const noexcept {return false;}
+std::uint32_t NamedPipe::mailslot_info(MailslotInfo&) const{return 50;}
+std::uint32_t NamedPipe::set_mailslot_timeout(std::int64_t){return 50;}
+NamedPipe::Opened NamedPipe::create_mailslot(const std::string&,std::u16string,std::uint32_t,std::uint32_t,std::int64_t,const std::vector<std::uint8_t>&){return {{},50};}
 namespace named_pipe_detail {
 bool owner_alive(std::uint32_t,std::uint64_t){return false;}
 }

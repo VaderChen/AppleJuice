@@ -1,6 +1,8 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/private_key_store.hpp"
 #include "ncrypt_key_store.hpp"
+#include "cng_provider_buffer.hpp"
+#include "x64arm/registry_store.hpp"
 #include "cng_asymmetric.hpp"
 #include "x64arm/unicode.hpp"
 #include <openssl/bn.h>
@@ -87,6 +89,29 @@ std::uint32_t WindowsServices::storage_crypto_call(GuestMemory& memory,const Win
             if(pointer<16)return 0;try{if(memory.load(GuestAddress{pointer-16},64)!=buffer_magic)return 0;return static_cast<std::uint32_t>(memory.load(GuestAddress{pointer-8},32));}catch(const MemoryFault&){return 0;}};
         if(symbol=="NCryptFreeBuffer"){
             require(buffer_kind(arg(0))!=0,invalid);memory.store(GuestAddress{arg(0)-16},64,0);(void)free_heap(memory,arg(0)-16,GuestState{});return 0;
+        }
+        if(symbol=="NCryptEnumStorageProviders"){
+            require(!(u32(2)&~0x40U),bad_flags);
+            require(arg(0) && arg(1));
+            memory.check(GuestAddress{arg(0)},4,Access::Write);
+            memory.check(GuestAddress{arg(1)},unit,Access::Write);
+            std::vector<std::u16string> names;
+            {
+                if(!registry_file_.empty())external();
+                RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);
+                require(!transaction.error,key_permission);
+                names=cng_config::storage_provider_names(runtime_.registry);
+            }
+            cng_config::ProviderBuffer result(unit,output_limit);
+            try{result.storage_names(names);}catch(const std::length_error&){return no_memory;}
+            std::uint64_t list=0;
+            if(result.size()){
+                list=allocate_buffer(result.size(),4);
+                memory.write(GuestAddress{list},result.at(list));
+            }
+            memory.store(GuestAddress{arg(0)},32,names.size());
+            memory.store(GuestAddress{arg(1)},bits,list);
+            return 0;
         }
         if(symbol=="NCryptEnumAlgorithms"){
             // (hProvider, dwAlgOperations, *pdwAlgCount, **ppAlgList, dwFlags)：本 KSP 可建立與儲存的演算法；dwAlgOperations 為 0 時全部列出。

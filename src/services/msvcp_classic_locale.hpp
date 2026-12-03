@@ -32,7 +32,7 @@ inline constexpr Entry entries[]{
     {Op::Find60,"?_Getfacet@locale@std@@QBEPBVfacet@12@I_N@Z","?_Getfacet@locale@std@@QEBAPEBVfacet@12@_K_N@Z",60,60,2,true,false,"locale_find"},
     {Op::IsClassic,"?_Iscloc@locale@std@@QBE_NXZ","?_Iscloc@locale@std@@QEBA_NXZ",60,60,0,true,false,{}},
     {Op::Default,"??0locale@std@@QAE@XZ","??0locale@std@@QEAA@XZ",60,90,0,true,false,{}},
-    {Op::Empty,"?empty@locale@std@@SA?AV12@XZ","?empty@locale@std@@SA?AV12@XZ",60,90,1,false,true,{}},
+    {Op::Empty,"?empty@locale@std@@SA?AV12@XZ","?empty@locale@std@@SA?AV12@XZ",60,140,1,false,true,{}},
     {Op::Tidy,"?_Tidy@locale@std@@CAXXZ","?_Tidy@locale@std@@CAXXZ",60,60,0,false,false,{}},
     {Op::Construct,"??0_Locimp@locale@std@@AAE@_N@Z","??0_Locimp@locale@std@@AEAA@_N@Z",80,90,1,true,false,{}},
     {Op::Closure,"??_F_Locimp@locale@std@@QAEXXZ","??_F_Locimp@locale@std@@QEAAXXZ",80,90,0,true,false,{}},

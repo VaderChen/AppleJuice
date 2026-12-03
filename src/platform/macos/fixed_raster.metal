@@ -38,6 +38,8 @@ kernel void raster(texture2d<float,access::read_write> dst [[texture(0)]],textur
   if(repeat_source){
    int2 size=a.source.zw-a.source.xy;if(any(size<=0))return;
    q=a.source.xy+(p-a.rect.xy)%size;
+  }else if(all(a.rect.zw-a.rect.xy==a.source.zw-a.source.xy)){
+   q=p-a.rect.xy+a.source.xy;
   }else{
    float2 t=(sample-float2(a.rect.xy))/float2(a.rect.zw-a.rect.xy);q=int2(floor(float2(a.source.xy)+t*float2(a.source.zw-a.source.xy)));
   }
@@ -83,7 +85,13 @@ kernel void raster(texture2d<float,access::read_write> dst [[texture(0)]],textur
    c=float4(float3(R&255u)/255.0,0);
   }
   if(a.kind==5)c.rgb=color(a.color).rgb*c.a;covered=true;
-  if(a.blend!=0xffffffffu){float alpha=float((a.blend>>16)&255)/255.0;float sa=(a.blend&0x01000000u)?c.a:1.0;float4 old=dst.read(uint2(device_point));c.rgb=c.rgb*alpha+old.rgb*(1.0-alpha*sa);c.a=alpha*sa+old.a*(1.0-alpha*sa);}
+  if(a.blend!=0xffffffffu){
+   float alpha=float((a.blend>>16)&255)/255.0;
+   float sa=(a.blend&0x01000000u)?c.a:1.0;
+   float4 old=dst.read(uint2(device_point));
+   c.rgb=c.rgb*alpha+old.rgb*(1.0-alpha*sa);
+   c.a=(a.operation&0x800u)?old.a:alpha*sa+old.a*(1.0-alpha*sa);
+  }
  }
  if(covered){if(a.bitmap_pattern && a.kind!=4){int2 size=int2(src.get_width(),src.get_height()),q=((device_point-a.brush_origin)%size+size)%size;c=src.read(uint2(q));if(a.bitmap_pattern==2)c=color(c.r>0.5?a.background:a.pattern_color);}if(a.kind<=3)c=mix_rop2(c,dst.read(uint2(device_point)),a.rop2);c.a=a.dst_dib?(a.kind==4?c.a:0.0):1.0;dst.write(c,uint2(device_point));}
 }

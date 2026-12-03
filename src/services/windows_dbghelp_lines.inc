@@ -10,7 +10,7 @@ namespace {
 bool dbghelp_line_service(std::string_view name){
     for(const auto prefix:{"SymGetLineFrom","SymGetLineNext","SymGetLinePrev","SymEnumLines","SymEnumSourceLines","SymEnumSourceFiles","SymQueryInlineTrace","SymGetSourceFileToken"})
         if(name.starts_with(prefix))return true;
-    return name=="ExtensionApiVersion" || name=="WinDbgExtensionDllInit";
+    return name=="SymGetFileLineOffsets64" || name=="ExtensionApiVersion" || name=="WinDbgExtensionDllInit";
 }
 bool line_file_match(std::string_view path,std::u16string_view wanted,bool full){
     const auto text=utf8_to_utf16(std::string(path));
@@ -26,7 +26,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_lines(GuestState& s
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;const bool wide=name.ends_with('W') || name.ends_with("W64");
     const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
     const auto finish=[&](std::uint64_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
-    const auto fail=[&](std::uint32_t error){last_error_=error;return finish(0);};
+    const bool offsets=name=="SymGetFileLineOffsets64";
+    const auto fail=[&](std::uint32_t error){last_error_=error;return finish(offsets?UINT32_MAX:0);};
     const auto text=[&](std::uint64_t pointer){return wide?read_utf16(memory,GuestAddress{pointer},32768):ansi_to_utf16(read_ansi(memory,pointer,32768));};
     if(name=="ExtensionApiVersion"){
         // EXT_API_VERSION {MajorVersion, MinorVersion, Revision（EXT_API_VERSION_NUMBER64）, Reserved}，DbgHelp 持有的靜態區塊。
@@ -45,7 +46,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_lines(GuestState& s
     auto& session=found->second;
     try{
         // IMAGEHLP_LINE（32 位元位址）、IMAGEHLP_LINE64／LINEW64：SizeOfStruct、Key、LineNumber、FileName、Address。
-        const bool legacy=name=="SymGetLineFromAddr" || name=="SymGetLineFromName" || name=="SymGetLineNext" || name=="SymGetLinePrev";
+        const bool legacy=name=="SymGetLineFromAddr" || name=="SymGetLineFromAddrW" || name=="SymGetLineFromName" || name=="SymGetLineNext" || name=="SymGetLinePrev";
         const unsigned line_size=x86_?(legacy?20U:24U):40U;
         const auto file_text=[&](SymbolModule& module,std::uint32_t index)->std::uint64_t{
             auto& cache=wide?module.line_text_wide:module.line_text;if(const auto hit=cache.find(index);hit!=cache.end())return hit->second;
@@ -72,6 +73,39 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_lines(GuestState& s
             auto* module=containing(session,address);if(!module || (inline_context && arg(3) && arg(3)!=module->image.base))throw SymbolFailure{487};materialize(*module);
             const auto index=line_at(*module,address);if(!index)throw SymbolFailure{487};
             write_line(line,*module,*index);memory.store(GuestAddress{displacement},32,address-(module->image.base+module->pdb->lines[*index].rva));return finish(1);
+        }
+        if(offsets){
+            const auto capacity=static_cast<std::uint32_t>(arg(4));
+            if(!arg(2) || (capacity && !arg(3)))return fail(87);
+            const auto file=text(arg(2));
+            if(file.empty())return fail(87);
+            const auto module_name=arg(1)?text(arg(1)):std::u16string{};
+            std::map<std::uint32_t,std::uint64_t> addresses;
+            std::uint32_t highest=0;
+            for(auto& [base,module]:session.images){
+                if(!module_name.empty() && !symbol_match(module.name,module_name,false))continue;
+                materialize(module);
+                if(!module.pdb)continue;
+                std::vector<bool> matches;
+                matches.reserve(module.pdb->files.size());
+                for(const auto& path:module.pdb->files)matches.push_back(line_file_match(path,file,false));
+                // 行表按 RVA 排序；同一行有數段程式碼時，保留第一個指令位址。
+                for(const auto& line:module.pdb->lines){
+                    if(!line.line || !matches.at(line.file) || line.rva>=module.image.size)continue;
+                    highest=std::max(highest,line.line);
+                    if(line.line<=capacity)addresses.try_emplace(line.line,base+line.rva);
+                }
+            }
+            // 只更新有行號資訊的槽位；先核對全部寫入位置，避免錯誤時留下部分結果。
+            const auto limit=x86_?std::uint64_t{UINT32_MAX}:UINT64_MAX;
+            for(const auto& row:addresses){
+                const auto offset=std::uint64_t{row.first-1}*8;
+                if(offset>limit-7 || arg(3)>limit-7-offset)return fail(998);
+                memory.check(GuestAddress{arg(3)+offset},8,Access::Write);
+            }
+            for(const auto& [line,address]:addresses)
+                memory.store(GuestAddress{arg(3)+std::uint64_t{line-1}*8},64,address);
+            return finish(highest);
         }
         if(name.starts_with("SymGetLineFromName")){
             // (hProcess, ModuleName, FileName, dwLineNumber, plDisplacement, Line)
@@ -185,5 +219,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_lines(GuestState& s
             }
             call.return_to(s,1);co_return std::nullopt;
         });
-    }catch(const SymbolFailure& error){return fail(error.error);}catch(const std::bad_alloc&){return fail(8);}catch(const std::out_of_range&){return fail(13);}
+    }catch(const MemoryFault&){if(offsets)return fail(998);throw;}
+    catch(const SymbolFailure& error){return fail(error.error);}catch(const std::bad_alloc&){return fail(8);}catch(const std::out_of_range&){return fail(13);}
 }

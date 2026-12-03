@@ -46,6 +46,73 @@ std::u16string replace_separator(std::u16string_view format,std::u16string_view 
     return out;
 }
 }
+unsigned WindowsServices::automation_locale_mode(){
+    if(windows_locale_ && windows_locale_->automation_mode)return *windows_locale_->automation_mode;
+    if(!registry_file_.empty() && !runtime_.network.external_io)return 0;
+    RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);
+    if(transaction.error)return 0;
+    const auto path=registry_view_path(std::u16string(1,2)+u"\\software\\microsoft\\oleaut",registry_view(0,x86_));
+    const auto key=runtime_.registry.keys.find(path);
+    if(key==runtime_.registry.keys.end())return 0;
+    try{(void)registry_security_access(path,1);}catch(const SecurityDescriptorError&){return 0;}
+    const auto entry=key->second.find(u"varconversionlocalesetting");
+    if(entry==key->second.end() || entry->second.type!=4 || entry->second.bytes.size()!=4)return 0;
+    const auto& bytes=entry->second.bytes;
+    return !bytes[1] && !bytes[2] && !bytes[3] && bytes[0]<=2?bytes[0]:0;
+}
+automation::LocaleProfile WindowsServices::automation_locale_profile(std::uint32_t requested,bool no_user_override){
+    automation::LocaleProfile profile{requested,{}};
+    const auto mode=automation_locale_mode();
+    if(requested==0x800 || mode==2 || (!registry_file_.empty() && !runtime_.network.external_io))return profile;
+    RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);
+    if(transaction.error)return profile;
+    auto root=registry_current_user_path(false);
+    const auto key_for=[&](const std::u16string& base){return base+u"\\control panel\\international";};
+    const auto& keys=runtime_.registry.keys;
+    const auto text=[](const auto& values,std::u16string_view name)->std::optional<std::u16string>{
+        const auto entry=values.find(std::u16string(name));
+        if(entry==values.end() || (entry->second.type!=1 && entry->second.type!=2))return {};
+        const auto& bytes=entry->second.bytes;
+        if(bytes.size()%2 || bytes.size()>65536)return {};
+        std::u16string result;
+        for(std::size_t i=0;i+1<bytes.size();i+=2){
+            const auto c=static_cast<char16_t>(bytes[i]|(unsigned(bytes[i+1])<<8));
+            if(!c)break;
+            result.push_back(c);
+        }
+        return result;
+    };
+    unsigned user_lcid=0x409;
+    auto path=key_for(root);
+    bool readable=true;
+    try{(void)registry_security_access(path,1);}catch(const SecurityDescriptorError&){readable=false;}
+    if(const auto current=keys.find(path);readable && current!=keys.end()){
+        if(const auto stored=text(current->second,u"locale")){
+            unsigned id=0;
+            for(const auto c:*stored){
+                const int digit=u_digit(c,16);
+                if(digit<0 || id>0xffffU){id=0;break;}
+                id=id*16+static_cast<unsigned>(digit);
+            }
+            if(numbered(id))user_lcid=id;
+        }
+    }
+    if(requested==0x400)profile.lcid=user_lcid;
+    if(profile.lcid!=user_lcid || no_user_override)return profile;
+    // 模式 0 對相同 LCID 沿用建立快取的使用者。模式 1 每次依有效權杖重新選取 profile。
+    if(mode==0){
+        if(!windows_locale_)windows_locale_=std::make_shared<WindowsLocaleState>();
+        const auto cached=windows_locale_->cached_profiles.find(user_lcid);
+        if(cached!=windows_locale_->cached_profiles.end() && cached->second.first!=root)return cached->second.second;
+    }
+    if(!readable)return profile;
+    if(const auto key=keys.find(path);key!=keys.end())
+        for(const auto& field:locale_overrides)
+            if(auto value=text(key->second,override_fold(field.name));value && value->size()<=field.limit)
+                profile.overrides.emplace(field.type,std::move(*value));
+    if(mode==0)windows_locale_->cached_profiles.insert_or_assign(user_lcid,std::pair{std::move(root),profile});
+    return profile;
+}
 std::optional<std::u16string> WindowsServices::user_locale_override(std::uint32_t type){
     const auto* entry=locale_override(type);if(!entry)return std::nullopt;
     if(!registry_file_.empty() && !runtime_.network.external_io)return std::nullopt;

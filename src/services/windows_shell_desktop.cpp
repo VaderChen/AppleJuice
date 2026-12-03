@@ -41,6 +41,14 @@ void WindowsServices::refresh_gui_areas(){
     // HMONITOR 1 固定為主螢幕；後端若未把主螢幕排第一，保持其餘順序後移到最前。
     std::stable_partition(gui_monitor_cache_.begin(),gui_monitor_cache_.end(),[](const GuiMonitor& m){return m.primary;});
     gui_monitor_cache_.front().primary=true;
+    // 沿用螢幕／工作區共同的 100 ms 快取；一般 GDI 畫圖只讀程序內現行 view。
+    if(native_gui_){
+        const auto& rect=gui_screen_cache_;
+        const auto refresh=gui_monitor_cache_.front().refresh;
+        const std::array<std::uint32_t,4> mode{static_cast<std::uint32_t>(rect[2]-rect[0]),
+            static_cast<std::uint32_t>(rect[3]-rect[1]),32U,refresh?refresh:60U};
+        (void)kmt_desktop_primary(&mode,true);
+    }else (void)kmt_desktop_primary(nullptr,true);
     if(gui_.display_mode){
         const auto& mode=*gui_.display_mode;gui_screen_cache_={0,0,static_cast<std::int32_t>(mode[0]),static_cast<std::int32_t>(mode[1])};
         gui_work_cache_=gui_screen_cache_;gui_monitor_cache_.front().rect=gui_screen_cache_;

@@ -20,6 +20,7 @@
 #include "registry_hive.hpp"
 #include "registry_native_status.hpp"
 #include "registry_text_view.hpp"
+#include "cng_config_notify.hpp"
 #include "guest_registry_batch.h"
 #include "legacy_crypto_catalog.hpp"
 #include "apphelp_cache_store.hpp"
@@ -45,6 +46,7 @@ void WindowsServices::set_registry_file(std::filesystem::path path) {
     // 初始化與其他程序的讀寫共用 RegistryTransaction 的鎖及原子提交。
     RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_);
     if(transaction.error) return; // API 呼叫仍以同一後端回報實際 I/O 錯誤。
+    initialize_machine_time_zone();
     const bool install_components=!builtin_components_provisioned(runtime_.registry);
     const bool install_network=!network_registry_present(runtime_.registry);
     if(!install_components && !install_network) return;
@@ -135,8 +137,21 @@ void WindowsServices::poll_registry_notifications(bool reload,std::u16string_vie
     const auto generation=registry_activity_generation();
     const bool content_checked=content_cache && reload && mutation.empty() && !filter && !compare_snapshots &&
         generation!=UINT64_MAX && checked_registry==&registry && checked_generation==generation;
+    std::optional<decltype(RegistryNotification::snapshot)> cng_snapshot;
     for(auto it=registry_notifications_.begin();it!=registry_notifications_.end();) {
         auto& watch=it->second;
+        if(watch.filter==cng_notify::persistent){
+            const auto event=runtime_.wait_objects.find(watch.event);
+            if(event==runtime_.wait_objects.end()){it=registry_notifications_.erase(it);continue;}
+            if(!registry_io_busy_ && ((filter && cng_notify::relevant(mutation)) || (reload && compare_snapshots && !registry_file_.empty()))){
+                if(!cng_snapshot)cng_snapshot=cng_notify::snapshot<decltype(watch.snapshot)>(registry);
+                const auto stamp=cng_notify::revision(registry);
+                if(watch.context!=stamp || watch.snapshot!=*cng_snapshot){
+                    watch.snapshot=*cng_snapshot;watch.context=stamp;runtime_.wait_state(event->second).set_signal(true);
+                }
+            }
+            ++it;continue;
+        }
         const auto thread=threads_.items.find(watch.thread);
         const bool root=watch.key>=0x80000000U && watch.key<=0x80000006U;
         const auto watched_handle=root?registry.handles.end():registry.handles.find(watch.key);

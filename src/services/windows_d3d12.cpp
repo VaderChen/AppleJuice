@@ -1015,18 +1015,20 @@ void WindowsServices::d3d12_signal_fence(std::uint64_t object,std::uint64_t valu
 // （D3D11 fence 方法也會輪詢）。持圖形鎖的 worker 必已持共用映射鎖，協調者在此等待不會與映射鎖形成循環。
 void WindowsServices::queue_gpu_signal(GuestMemory& memory,std::shared_ptr<const std::atomic<bool>> done,std::uint64_t order,std::function<void(GuestMemory&)> apply,bool poll){
     const std::lock_guard graphics_lock(graphics_mutex());
-    gpu_signals_.push_back({std::move(done),order,std::move(apply)});std::atomic_ref(gpu_signal_count_).store(gpu_signals_.size(),std::memory_order_relaxed);
+    gpu_signals_.push_back({std::move(done),order,std::move(apply)});publish_gpu_signal_count();
     if(poll)poll_gpu_signals(memory);
 }
 void WindowsServices::poll_gpu_signals(GuestMemory& memory,bool try_only){
     std::unique_lock<GraphicsMutex> graphics_lock(graphics_mutex(),std::defer_lock);
     if(!try_only)lock_graphics(graphics_lock);else if(!graphics_lock.try_lock())return;
-    if(gpu_signals_.empty())return;std::set<std::uint64_t> blocked;
+    if(kmt_shared_waits(true))kmt_wake_waiters();
+    if(gpu_signals_.empty())return;
+    std::set<std::uint64_t> blocked;
     for(auto it=gpu_signals_.begin();it!=gpu_signals_.end();){
         if(blocked.contains(it->order) || (it->done && !it->done->load(std::memory_order_acquire))){blocked.insert(it->order);++it;continue;}
         auto apply=std::move(it->apply);it=gpu_signals_.erase(it);if(apply)apply(memory);
     }
-    std::atomic_ref(gpu_signal_count_).store(gpu_signals_.size(),std::memory_order_relaxed);
+    publish_gpu_signal_count();
 }
 // 有待完成的 GPU 通知時沿用 X64ARM_GPU_SIGNAL_POLL_US（預設 250 µs）。非同步 Signal 尚在佇列時也要設定期限，
 // 否則其他 worker 持續運算期間，停駐的等待者可能只靠自己的逾時才被喚醒。

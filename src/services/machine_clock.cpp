@@ -23,6 +23,9 @@ using Record=std::array<std::uint64_t,5>; // UTC、單調參考、固定增量�
 struct alignas(8) Header {
     std::uint64_t magic{signature},version{1},host{},published{},virtual_ticks{};
     std::array<Record,2> records{};
+    // 舊版同尺寸頁面的尾端為零，revision 為零表示預設時區。
+    std::uint64_t zone_revision{};
+    std::array<MachineTimeZone,2> zones{};
 };
 static_assert(sizeof(Header)<=page_size);
 static_assert(std::atomic_ref<std::uint64_t>::is_always_lock_free);
@@ -37,6 +40,8 @@ std::uint64_t time_at(const Record& value,std::uint64_t now){
 }
 struct MachineClock::Storage {
     Header* data{};int file{-1};mutable std::mutex mutex;mutable Record cached{};mutable std::uint64_t cached_revision{};
+    mutable std::uint64_t cached_zone_revision{};
+    mutable MachineTimeZone cached_zone{};
     std::shared_ptr<SharedWake> wake;
     Record read_locked()const noexcept{
         // mutex 保護本實體的快照；相同發布版本沿用已驗證資料。
@@ -93,6 +98,27 @@ MachineTime MachineClock::snapshot(std::uint64_t monotonic)const noexcept{
 MachineTime MachineClock::snapshot_at(std::uint64_t fresh)const noexcept{
     std::lock_guard guard(storage_->mutex);const auto value=storage_->read_locked();const auto now=storage_->data->host?fresh:synchronize(fresh);
     return {time_at(value,now),now,storage_->cached_revision,static_cast<std::uint32_t>(value[2]),static_cast<std::uint32_t>(value[3]),value[4]!=0};
+}
+std::uint64_t MachineClock::time_zone_revision() const noexcept { return load(storage_->data->zone_revision); }
+std::optional<MachineTimeZone> MachineClock::time_zone() const {
+    if(!time_zone_revision())return {};
+    std::lock_guard guard(storage_->mutex);
+    if(storage_->cached_zone_revision!=time_zone_revision()){
+        SharedEventLock lock(storage_->file);
+        storage_->cached_zone_revision=time_zone_revision();
+        storage_->cached_zone=storage_->data->zones[storage_->cached_zone_revision&1U];
+    }
+    return storage_->cached_zone;
+}
+std::uint32_t MachineClock::set_time_zone(const MachineTimeZone& value,bool only_if_empty,const std::function<std::uint32_t()>& commit) {
+    std::lock_guard guard(storage_->mutex);
+    SharedEventLock lock(storage_->file);
+    const auto revision=time_zone_revision();
+    if(only_if_empty && revision)return 0;
+    if(commit)if(const auto error=commit())return error;
+    storage_->data->zones[(revision+1)&1U]=value;
+    store(storage_->data->zone_revision,revision+1);
+    return 0;
 }
 void MachineClock::set_time(std::uint64_t monotonic,std::uint64_t filetime){
     if(filetime>limit)throw SecurityDescriptorError{87};std::lock_guard guard(storage_->mutex);SharedEventLock lock(storage_->file);const auto now=synchronize(monotonic);

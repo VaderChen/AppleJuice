@@ -46,6 +46,9 @@ template<class Unit> static View<Unit> string_view(const void* object,unsigned v
     const auto& s=*static_cast<const SmallString*>(object);
     return {s.capacity<16/sizeof(Unit)?reinterpret_cast<const Unit*>(s.storage):*reinterpret_cast<const Unit*const*>(s.storage),s.size};
 }
+EXPORT const char* MEMBER legacy_string_what(const Word* error){
+    return string_view<char>(error+3,90).data;
+}
 struct Punct {void** table;};
 template<class Unit> static View<Unit> text(Field& f,Punct* facet,unsigned index,unsigned slot){
     using Getter=void* (MEMBER *)(Punct*,void*);

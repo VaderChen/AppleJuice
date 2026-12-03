@@ -6,6 +6,7 @@
 namespace x64arm {
 KmtCommandContext make_kmt_command_context(std::size_t){return {};}
 KmtCommandContext make_kmt_fence_storage(std::size_t){return {};}
+std::optional<bool> kmt_queue_event_support(){return std::nullopt;}
 std::shared_ptr<void> make_kmt_resident_buffers(std::span<const KmtPageRange>,std::shared_ptr<const void>){return {};}
 KmtQueuePacket enqueue_kmt_barrier(std::span<const std::shared_ptr<void>>,bool,std::span<const int>){return {};}
 std::optional<AdapterClockCalibration> adapter_clock_calibration(){return std::nullopt;}

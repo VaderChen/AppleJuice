@@ -4,6 +4,7 @@
 #include "msvcp_string_abi.hpp"
 #include "msvcp_string_operations.hpp"
 #include "msvcp_string_search.hpp"
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -15,6 +16,10 @@ bool wrong_traits_abi(std::string_view symbol,bool x86);
 }
 
 namespace x64arm::msvcp90_string {
+inline bool lowering_enabled(){
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_GUEST_CPP_STRINGS");return !value || std::string_view(value)!="0";}();
+    return enabled;
+}
 inline constexpr std::size_t image_slot=51,image_slots=5;
 static_assert(image_slot<windows_address_layout::private_code_slots);
 inline constexpr std::uint64_t image_address(bool x86){
@@ -58,6 +63,8 @@ inline const std::vector<Binding>& bindings(){
                 const unsigned count=shape.second==Input::None?0:shape.second==Input::Span || shape.second==Input::Fill?2:1;
                 add("??0"+stem+m+"@"+shape.first+(shape.second==Input::None?"Z":"@Z"),Op::Construct,shape.second,count).versions=shape.second==Input::String?all_versions:vc7|vc71|vc8_9;
             }
+            // VC6 的預設 allocator 由無參數 closure 建構，兩種字元都有自己的修飾名。
+            if(c!="_W")add("??_F"+stem+m+"XXZ",Op::Construct,Input::None,0).versions=vc6;
             const std::string allocator=(x86?"ABV?$allocator@":"AEBV?$allocator@")+c+"@1@";
             const std::string ctor_copy=x86?"ABV01@II":"AEBV01@_K1";
             add("??0"+stem+m+"@"+ctor_copy+"@Z",Op::Construct,Input::Substring,3).versions=vc7|vc71|vc8_9;
@@ -386,7 +393,7 @@ inline std::vector<WindowsServiceDescriptor> descriptors(){
     for(auto name:{"?_Xlen@std@@YAXXZ","?_Xran@std@@YAXXZ"})out.push_back({"msvcp60.dll",name,0,0,0,0,true});
     for(auto dll:{"msvcp70.dll","msvcp71.dll"})for(auto name:{"?_Xlen@_String_base@std@@QBEXXZ","?_Xran@_String_base@std@@QBEXXZ"})
         out.push_back({dll,name,0});
-    for(auto dll:{"msvcp90.dll","msvcm80.dll","msvcm90.dll"})for(auto name:{"?_Xlen@_String_base@std@@SAXXZ","?_Xran@_String_base@std@@SAXXZ"})
+    for(auto dll:{"msvcp90.dll","msvcm80.dll","msvcm90.dll"})for(auto name:{"?_Xlen@_String_base@std@@SAXXZ","?_Xran@_String_base@std@@SAXXZ",msvcp_string_abi::invalid_argument})
         out.push_back({dll,name,0,0,0,0,true});
     out.push_back({"msvcp90.dll","?_Xran@ctype_base@std@@KAXXZ",0,0,0,0,true});
     return out;

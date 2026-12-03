@@ -11,6 +11,7 @@ class SharedWake;
 using PipeAccessCheck=std::function<std::uint32_t(const std::vector<std::uint8_t>&)>;
 struct PipeResult { std::uint32_t bytes{}, error{}; bool pending{}; };
 struct PipePeekInfo {std::uint32_t state{},available{},messages{},message_length{};};
+struct MailslotInfo { std::uint32_t maximum{},quota{},next_size{UINT32_MAX},messages{};std::int64_t timeout{}; };
 struct PipeInfo { std::uint32_t mode{}, maximum{}, output_size{}, input_size{}, timeout{}, instances{}, integrity{}, policy{}; };
 // session 內的本機 IPC；訊息與位元組管道共用有界佇列，不接觸宿主具名管道。
 class NamedPipe {
@@ -25,6 +26,11 @@ public:
                          std::uint32_t input, std::uint32_t timeout, bool first,
                          std::uint32_t integrity = 0x2000, std::uint32_t policy = 1, std::uint32_t access_mask = UINT32_MAX,
                          std::span<const std::uint8_t> security = {},const PipeAccessCheck& authorize = {});
+    static Opened create_mailslot(const std::string&,std::u16string,std::uint32_t quota,std::uint32_t maximum,
+                                  std::int64_t timeout,const std::vector<std::uint8_t>& security);
+    bool mailslot() const noexcept;
+    std::uint32_t mailslot_info(MailslotInfo&) const;
+    std::uint32_t set_mailslot_timeout(std::int64_t);
     static Opened open(const std::string& session, std::u16string name, std::uint32_t access, std::span<const std::uint8_t> context = {}, std::uint32_t integrity = 0x2000,
                        const PipeAccessCheck& authorize = {});
     static Pair anonymous(const std::string& session,std::uint32_t size,std::span<const std::uint8_t> security);

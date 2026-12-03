@@ -1,12 +1,21 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 
 namespace x64arm::automation {
+struct LocaleProfile {
+    std::uint32_t lcid;
+    std::map<std::uint32_t,std::u16string> overrides;
+    const std::u16string* find(std::uint32_t type) const {
+        const auto value=overrides.find(type);
+        return value==overrides.end()?nullptr:&value->second;
+    }
+};
 constexpr std::uint32_t invalid=0x80070057U, mismatch=0x80020005U,
     overflow=0x8002000aU, badtype=0x80020008U, nomemory=0x8007000eU, divzero=0x80020012U;
 // 固定 Windows VARIANT 配置；不能使用宿主的 long、wchar_t 或 COM 指標。
@@ -26,9 +35,13 @@ std::uint32_t number_compare(const Value&,const Value&,std::string_view left={},
 std::string number_string(const Value&);
 std::optional<std::string> parse_number(std::u16string,std::uint32_t lcid,std::uint32_t& status);
 std::optional<std::u16string> format_number(std::string_view,std::uint32_t lcid);
+std::optional<std::string> parse_number(std::u16string,const LocaleProfile&,std::uint32_t& status);
+std::optional<std::u16string> format_number(std::string_view,const LocaleProfile&);
 std::uint32_t compare_strings(std::u16string,std::u16string,std::uint32_t lcid,std::uint32_t flags);
 std::optional<double> parse_date(std::u16string_view,std::uint32_t lcid,std::uint16_t flags,unsigned parts=0);
 std::optional<std::u16string> format_date(double,std::uint32_t lcid,std::uint16_t flags,unsigned parts=0,bool four_digits=true);
+std::optional<double> parse_date(std::u16string_view,const LocaleProfile&,std::uint16_t flags,unsigned parts=0);
+std::optional<std::u16string> format_date(double,const LocaleProfile&,std::uint16_t flags,unsigned parts=0,bool four_digits=true);
 std::optional<bool> parse_bool(std::u16string_view,std::uint32_t lcid,bool local);
 std::optional<std::array<unsigned,8>> time_fields(double);
 std::optional<double> date_value(std::array<unsigned,8>);

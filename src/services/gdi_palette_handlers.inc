@@ -104,6 +104,10 @@ if(symbol=="CreatePalette" || symbol=="NtGdiCreatePaletteInternal" || symbol=="C
     if(symbol=="ResizePalette"){
         if(palette==gui_.palettes.end())return finish(0,6);
         if(!d(1) || d(1)>65535)return finish(0,87);
+        if(const auto* driver=gdi_driver_surfaces(processes_);driver){
+            const auto format=driver->palettes.find(arg(0));
+            if(format!=driver->palettes.end() && format->second.mode!=GdiDriverPaletteMode::indexed)return finish(0,87);
+        }
         palette->second.entries.resize(d(1));++palette->second.generation;return finish(1);
     }
     const auto entries=gui_palette_entries(gui_,arg(0));

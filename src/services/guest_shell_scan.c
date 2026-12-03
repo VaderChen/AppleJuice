@@ -1,5 +1,6 @@
 #include "shell_string_scan.h"
 #include "guest_spoolss_pack_strings.inc"
+#include "guest_shell_number.inc"
 
 /* ANSI 解碼與非 ASCII 的語系比較走同名宿主服務。這些匯入僅繫結慢路徑。 */
 #define ENTRY __declspec(dllexport)
@@ -53,3 +54,5 @@ ENTRY int CALL ScanStrCSpnW(const void *start, const void *reject) {
 }
 ENTRY int CALL ScanStrToIntA(const void *text) {return (int)shell_decimal(0,read_unit,(Address)text,1);}
 ENTRY int CALL ScanStrToIntW(const void *text) {return (int)shell_decimal(0,read_unit,(Address)text,2);}
+
+#include "guest_pdh_path_parse.inc"

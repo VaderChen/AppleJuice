@@ -1,4 +1,5 @@
 #include "ansi_codepage.hpp"
+#include "pdh_path_parse.h"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include "x64arm/processor_information.hpp"
@@ -268,6 +269,8 @@ std::span<const WindowsServiceDescriptor> pdh_service_descriptors(){
         {"pdh.dll","PdhConnectMachineA",1},{"pdh.dll","PdhConnectMachineW",1},{"pdh.dll","PdhEnumMachinesA",3},{"pdh.dll","PdhEnumMachinesW",3},
         {"pdh.dll","PdhLookupPerfNameByIndexA",4},{"pdh.dll","PdhLookupPerfNameByIndexW",4},{"pdh.dll","PdhLookupPerfIndexByNameA",3},{"pdh.dll","PdhLookupPerfIndexByNameW",3},
         {"pdh.dll","PdhGetRawCounterValue",3},
+        {"pdh.dll","PdhParseCounterPathA",4,0,0,0x8},{"pdh.dll","PdhParseCounterPathW",4,0,0,0x8},
+        {"pdh.dll","PdhParseInstanceNameA",6},{"pdh.dll","PdhParseInstanceNameW",6},
         {"pdh.dll","PdhMakeCounterPathA",4},{"pdh.dll","PdhMakeCounterPathW",4},{"pdh.dll","PdhExpandWildCardPathA",5},{"pdh.dll","PdhExpandWildCardPathW",5},
         {"pdh.dll","PdhExpandCounterPathA",3},{"pdh.dll","PdhExpandCounterPathW",3},{"pdh.dll","PdhValidatePathExA",2},{"pdh.dll","PdhValidatePathExW",2},
         {"pdh.dll","PdhGetCounterInfoA",4,0,0,0x2},{"pdh.dll","PdhGetCounterInfoW",4,0,0,0x2},{"pdh.dll","PdhSetCounterScaleFactor",2},{"pdh.dll","PdhGetCounterTimeBase",2},
@@ -284,6 +287,24 @@ std::optional<std::uint32_t> WindowsServices::invoke_pdh(GuestState& state,Guest
     const auto text=[&](unsigned i){return wide?read_utf16(memory,GuestAddress{arg(i)},1024):ansi_to_utf16_lossy(read_ansi(memory,arg(i),2048));};
     const auto text_at=[&](std::uint64_t pointer){return wide?read_utf16(memory,GuestAddress{pointer},1024):ansi_to_utf16_lossy(read_ansi(memory,pointer,2048));};
     try{
+        if (symbol.starts_with("PdhParse")) {
+            const PdhPathMemory io{
+                &memory, unit, wide ? 2u : 1u,
+                [](void *m, uintptr_t at, unsigned bytes) -> uintptr_t {
+                    return static_cast<GuestMemory *>(m)->load(GuestAddress{at}, static_cast<uint8_t>(bytes * 8));
+                },
+                [](void *m, uintptr_t at, unsigned bytes, uintptr_t value) {
+                    static_cast<GuestMemory *>(m)->store(GuestAddress{at}, static_cast<uint8_t>(bytes * 8), value);
+                },
+                [](void *m, uintptr_t to, uintptr_t from, size_t bytes) {
+                    static_cast<GuestMemory *>(m)->move(GuestAddress{to}, GuestAddress{from}, bytes);
+                },
+                [](unsigned ch) -> int { return ansi_lead_byte(static_cast<uint8_t>(ch)); }
+            };
+            if (symbol.starts_with("PdhParseCounterPath"))
+                return finish(pdh_parse_counter_path(io, arg(0), arg(1), arg(2), static_cast<uint32_t>(arg(3))));
+            return finish(pdh_parse_instance_name(io, arg(0), arg(1), arg(2), arg(3), arg(4), arg(5)));
+        }
         if(symbol.starts_with("PdhOpenQuery")){
             if(!arg(2))return finish(pdh::invalid_argument);memory.check(GuestAddress{arg(2)},unit,Access::Write);
             if(arg(0))return finish(pdh::not_implemented); // 記錄檔資料來源尚未提供，只支援即時資料。
@@ -399,7 +420,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_pdh(GuestState& state,Guest
             std::u16string path;if(!machine.empty())path=(machine.starts_with(u"\\\\")?u"":u"\\\\")+machine;path+=u"\\"+object;
             if(!instance.empty()){path+=u"(";if(!parent.empty())path+=parent+u"/";path+=instance;if(index && index!=UINT32_MAX)path+=u"#"+utf8_to_utf16(std::to_string(index));path+=u")";}
             path+=u"\\"+counter_name;
-            const auto encoded=utf16_to_utf8(path);const auto length=(wide?path.size():encoded.size())+1;const auto capacity=memory.load(GuestAddress{arg(2)},32);
+            const auto encoded=utf16_to_ansi(path);const auto length=(wide?path.size():encoded.size())+1;const auto capacity=memory.load(GuestAddress{arg(2)},32);
             memory.store(GuestAddress{arg(2)},32,length);if(!arg(1) || capacity<length)return finish(pdh::more_data);
             if(wide)memory.write(GuestAddress{arg(1)},utf16_bytes(path));else{memory.write(GuestAddress{arg(1)},std::span(reinterpret_cast<const std::uint8_t*>(encoded.data()),encoded.size()));memory.store(GuestAddress{arg(1)+encoded.size()},8,0);}
             return finish(0);

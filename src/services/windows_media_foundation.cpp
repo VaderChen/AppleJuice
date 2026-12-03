@@ -1,5 +1,6 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
+#include "windows_file_url.hpp"
 #include "service_callback_task.hpp"
 #include <numeric>
 #include "mf_interfaces.hpp"
@@ -481,7 +482,7 @@ std::span<const WindowsServiceDescriptor> media_foundation_service_descriptors()
             {"mfplat.dll","MFSerializeAttributesToStream",3,0,0,2},{"mfplat.dll","MFDeserializeAttributesFromStream",3,0,0,2},
             {"mfplat.dll","MFWrapMediaType",4},{"mfplat.dll","MFUnwrapMediaType",2},{"mfplat.dll","MFCompareFullToPartialMediaType",2},
             {"mfplat.dll","MFAverageTimePerFrameToFrameRate",3,0x1},{"mfplat.dll","MFllMulDiv",4,0xf},{"mfplat.dll","MFHeapAlloc",5,0,0,0x1a},{"mfplat.dll","MFHeapFree",1},
-            {"mfplat.dll","MFCreatePathFromURL",2},
+            {"mfplat.dll","MFCreatePathFromURL",2},{"mfplat.dll","MFCreateURLFromPath",2},
             {"mfplat.dll","MFCreateVideoMediaTypeFromSubtype",2},{"mfplat.dll","MFCreateVideoMediaType",2},{"mfplat.dll","MFCreateAudioMediaType",2},
             {"mfplat.dll","MFCreateVideoMediaTypeFromVideoInfoHeader",8,0x20,0,0x1e},{"mfplat.dll","MFInitMediaTypeFromVideoInfoHeader",4,0,0,4},
             {"mfplat.dll","MFCreateVideoMediaTypeFromVideoInfoHeader2",5,0x4,0,0x2},

@@ -11,6 +11,7 @@
 #include "x64arm/windows_system_paths.hpp"
 #include "builtin_pe_images.hpp"
 #include "file_mui_info.hpp"
+#include "mui_language_packages.hpp"
 #include "x64arm/unicode.hpp"
 #include "x64arm/windows_security_attributes.hpp"
 #include "automation_value.hpp"
@@ -61,6 +62,11 @@
 #endif
 
 namespace x64arm {
+struct WindowsLocaleState {
+    mlang::ConversionState converters;
+    std::optional<unsigned> automation_mode;
+    std::map<std::uint32_t,std::pair<std::u16string,automation::LocaleProfile>> cached_profiles;
+};
 namespace {
 struct Locale {std::u16string name;std::uint32_t id{};bool neutral{};};
 std::u16string key(std::u16string value){for(auto& c:value){if(c==u'_')c=u'-';if(c>=u'A' && c<=u'Z')c=static_cast<char16_t>(c+32);}return value;}
@@ -836,8 +842,22 @@ std::optional<std::array<std::uint32_t,3>> windows_locale_digit_substitution(std
     return std::array<std::uint32_t,3>{national,primary,primary==1 || primary==0x29?0U:1U};
 }
 namespace automation {
+namespace {
+void apply_number_symbols(UNumberFormat* format,const LocaleProfile& profile,UErrorCode& error){
+    static constexpr std::pair<unsigned,UNumberFormatSymbol> symbols[]{
+        {0x0e,UNUM_DECIMAL_SEPARATOR_SYMBOL},{0x0f,UNUM_GROUPING_SEPARATOR_SYMBOL},
+        {0x16,UNUM_MONETARY_SEPARATOR_SYMBOL},{0x17,UNUM_MONETARY_GROUPING_SEPARATOR_SYMBOL},
+        {0x14,UNUM_CURRENCY_SYMBOL},{0x51,UNUM_MINUS_SIGN_SYMBOL},{0x50,UNUM_PLUS_SIGN_SYMBOL}
+    };
+    for(const auto& [type,symbol]:symbols)if(const auto* text=profile.find(type))
+        unum_setSymbol(format,symbol,text->data(),static_cast<std::int32_t>(text->size()),&error);
+}
+}
 std::optional<std::string> parse_number(std::u16string input,std::uint32_t lcid,std::uint32_t& status){
-    status=0;const auto locale=numbered(lcid);if(!locale){status=invalid;return {};}
+    return parse_number(std::move(input),LocaleProfile{lcid,{}},status);
+}
+std::optional<std::string> parse_number(std::u16string input,const LocaleProfile& profile,std::uint32_t& status){
+    status=0;const auto locale=numbered(profile.lcid);if(!locale){status=invalid;return {};}
     while(!input.empty() && u_isUWhiteSpace(input.back()))input.pop_back();std::size_t first=0;while(first<input.size() && u_isUWhiteSpace(input[first]))++first;input.erase(0,first);
     const bool parentheses=!input.empty() && input.front()==u'(' && input.back()==u')';
     if(parentheses){input=input.substr(1,input.size()-2);if(input.find_first_of(u"+-()")!=input.npos){status=mismatch;return {};}}
@@ -846,12 +866,17 @@ std::optional<std::string> parse_number(std::u16string input,std::uint32_t lcid,
     const auto id=icu_locale(*locale);
     for(const auto style:{UNUM_DECIMAL,UNUM_CURRENCY,UNUM_CURRENCY_ACCOUNTING}){
         UErrorCode error=U_ZERO_ERROR;NumberFormat format(unum_open(style,nullptr,0,id.c_str(),nullptr,&error),unum_close);if(U_FAILURE(error) || !format){status=nomemory;return {};}
+        apply_number_symbols(format.get(),profile,error);
         std::int32_t position=0;std::vector<char> buffer(input.size()+64);auto length=unum_parseDecimal(format.get(),input.data(),static_cast<std::int32_t>(input.size()),&position,buffer.data(),static_cast<std::int32_t>(buffer.size()),&error);
         if(U_SUCCESS(error) && position==static_cast<std::int32_t>(input.size()) && length>0){std::string decimal(buffer.data(),static_cast<std::size_t>(length));if(decimal.find_first_not_of("0123456789eE.+-")!=decimal.npos){status=mismatch;return {};}if(parentheses)decimal.insert(decimal.begin(),'-');return decimal;}
     }status=mismatch;return {};
 }
 std::optional<std::u16string> format_number(std::string_view decimal,std::uint32_t lcid){
-    const auto locale=numbered(lcid);if(!locale)return {};UErrorCode error=U_ZERO_ERROR;NumberFormat format(unum_open(UNUM_DECIMAL,nullptr,0,icu_locale(*locale).c_str(),nullptr,&error),unum_close);if(U_FAILURE(error) || !format)return {};
+    return format_number(decimal,LocaleProfile{lcid,{}});
+}
+std::optional<std::u16string> format_number(std::string_view decimal,const LocaleProfile& profile){
+    const auto locale=numbered(profile.lcid);if(!locale)return {};UErrorCode error=U_ZERO_ERROR;NumberFormat format(unum_open(UNUM_DECIMAL,nullptr,0,icu_locale(*locale).c_str(),nullptr,&error),unum_close);if(U_FAILURE(error) || !format)return {};
+    apply_number_symbols(format.get(),profile,error);
     unum_setAttribute(format.get(),UNUM_GROUPING_USED,0);unum_setAttribute(format.get(),UNUM_MAX_FRACTION_DIGITS,340);unum_setAttribute(format.get(),UNUM_MIN_FRACTION_DIGITS,0);
     std::u16string result(512,0);const auto length=unum_formatDecimal(format.get(),decimal.data(),static_cast<std::int32_t>(decimal.size()),result.data(),static_cast<std::int32_t>(result.size()),nullptr,&error);if(U_FAILURE(error) || length<0)return {};result.resize(static_cast<std::size_t>(length));return result;
 }
@@ -874,23 +899,58 @@ void full_year(UDateFormat* format){
     UErrorCode error=U_ZERO_ERROR;std::u16string pattern(256,0);const auto length=udat_toPattern(format,false,pattern.data(),static_cast<std::int32_t>(pattern.size()),&error);if(U_FAILURE(error) || length<0)return;pattern.resize(static_cast<std::size_t>(length));
     bool quote=false;for(std::size_t i=0;i<pattern.size();++i){if(pattern[i]==u'\'')quote=!quote;else if(!quote && pattern[i]==u'y'){std::size_t end=i+1;while(end<pattern.size() && pattern[end]==u'y')++end;if(end-i<4){pattern.replace(i,end-i,u"yyyy");end=i+4;}i=end-1;}}udat_applyPattern(format,false,pattern.data(),static_cast<std::int32_t>(pattern.size()));
 }
+Date profile_date_format(const LocaleProfile& profile,std::uint16_t flags,UDateFormatStyle time,UDateFormatStyle date){
+    auto format=date_format(profile.lcid,flags,time,date);
+    if(!format || profile.overrides.empty())return format;
+    const auto* day=date==UDAT_NONE?nullptr:profile.find(0x1f);
+    const auto* clock=time==UDAT_NONE?nullptr:profile.find(time==UDAT_SHORT?0x79U:0x1003U);
+    if(day || clock){
+        std::u16string pattern;
+        if(date!=UDAT_NONE){
+            if(day)pattern=windows_date_pattern(*day);
+            else if(auto only_date=date_format(profile.lcid,flags,UDAT_NONE,date))pattern=date_pattern(only_date.get());
+        }
+        if(time!=UDAT_NONE){
+            if(!pattern.empty())pattern+=u' ';
+            if(clock){
+                auto tokens=date_tokens(*clock);
+                for(auto& token:tokens)if(token.field==u't'){token.field=u'a';token.text=u"a";}
+                pattern+=render_pattern(tokens);
+            }else if(auto only_time=date_format(profile.lcid,flags,time,UDAT_NONE))pattern+=date_pattern(only_time.get());
+        }
+        udat_applyPattern(format.get(),false,pattern.data(),static_cast<std::int32_t>(pattern.size()));
+    }
+    UErrorCode error=U_ZERO_ERROR;
+    for(unsigned i=0;i<2;++i)if(const auto* marker=profile.find(0x28+i)){
+        auto text=*marker;
+        udat_setSymbols(format.get(),UDAT_AM_PMS,static_cast<std::int32_t>(i),text.data(),static_cast<std::int32_t>(text.size()),&error);
+    }
+    if(U_FAILURE(error))format.reset();
+    return format;
+}
 }
 std::optional<double> parse_date(std::u16string_view input,std::uint32_t lcid,std::uint16_t flags,unsigned parts){
+    return parse_date(input,LocaleProfile{lcid,{}},flags,parts);
+}
+std::optional<double> parse_date(std::u16string_view input,const LocaleProfile& profile,std::uint16_t flags,unsigned parts){
     using namespace std::chrono;
     std::u16string text(input);while(!text.empty() && u_isUWhiteSpace(text.back()))text.pop_back();std::size_t first=0;while(first<text.size() && u_isUWhiteSpace(text[first]))++first;text.erase(0,first);if(text.empty() || text.size()>32767)return {};
     for(const auto styles:{std::pair{UDAT_MEDIUM,UDAT_SHORT},std::pair{UDAT_SHORT,UDAT_SHORT},std::pair{UDAT_NONE,UDAT_SHORT},std::pair{UDAT_NONE,UDAT_MEDIUM},std::pair{UDAT_MEDIUM,UDAT_NONE},std::pair{UDAT_SHORT,UDAT_NONE}}){
-        const auto format=date_format(lcid,flags,styles.first,styles.second);if(!format)continue;UErrorCode error=U_ZERO_ERROR;std::int32_t position=0;auto milliseconds=udat_parse(format.get(),text.data(),static_cast<std::int32_t>(text.size()),&position,&error);
+        const auto format=profile_date_format(profile,flags,styles.first,styles.second);if(!format)continue;UErrorCode error=U_ZERO_ERROR;std::int32_t position=0;auto milliseconds=udat_parse(format.get(),text.data(),static_cast<std::int32_t>(text.size()),&position,&error);
         if(U_FAILURE(error) || position!=static_cast<std::int32_t>(text.size()))continue;
         const double days=milliseconds/86400000.0+25569.0;const auto whole=std::floor(days);const auto fraction=days-whole;
         const double value=styles.second==UDAT_NONE?fraction:whole+(whole<0?-fraction:fraction);if(time_fields(value))return parts==1?std::abs(value-std::trunc(value)):parts==2?std::trunc(value):value;
     }return {};
 }
 std::optional<std::u16string> format_date(double value,std::uint32_t lcid,std::uint16_t flags,unsigned parts,bool four_digits){
+    return format_date(value,LocaleProfile{lcid,{}},flags,parts,four_digits);
+}
+std::optional<std::u16string> format_date(double value,const LocaleProfile& profile,std::uint16_t flags,unsigned parts,bool four_digits){
     using namespace std::chrono;const auto fields=time_fields(value);if(!fields)return {};const auto date=sys_days{year{static_cast<int>((*fields)[0])}/month{(*fields)[1]}/day{(*fields)[3]}};
     const double milliseconds=static_cast<double>(date.time_since_epoch().count())*86400000.0+((*fields)[4]*3600+(*fields)[5]*60+(*fields)[6])*1000.0;
     const auto time_style=parts==2?UDAT_NONE:parts==1?UDAT_MEDIUM:value==std::trunc(value)?UDAT_NONE:UDAT_MEDIUM;
     const auto date_style=parts==1?UDAT_NONE:parts==2?UDAT_SHORT:std::trunc(value)==0 && value!=0?UDAT_NONE:UDAT_SHORT;
-    const auto format=date_format(lcid,flags,time_style,date_style);if(!format)return {};
+    const auto format=profile_date_format(profile,flags,time_style,date_style);if(!format)return {};
     if(four_digits)full_year(format.get());
     UErrorCode error=U_ZERO_ERROR;std::u16string text(256,0);const auto length=udat_format(format.get(),milliseconds,text.data(),static_cast<std::int32_t>(text.size()),nullptr,&error);if(U_FAILURE(error) || length<0)return {};text.resize(static_cast<std::size_t>(length));return text;
 }
@@ -911,6 +971,10 @@ std::optional<bool> parse_bool(std::u16string_view input,std::uint32_t lcid,bool
 std::span<const WindowsServiceDescriptor> locale_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"mlang.dll","IsConvertINetStringAvailable",2,0,0,3},
+        {"oleaut32.dll","SetVarConversionLocaleSetting",1,0,0,1},{"oleaut32.dll","GetVarConversionLocaleSetting",1},
+        {"internal-automation-nls","GetLocaleInfoW",4},{"internal-automation-nls","GetNumberFormatW",6},
+        {"internal-automation-nls","GetCurrencyFormatW",6},{"internal-automation-nls","GetDateFormatW",6},
+        {"internal-automation-nls","GetTimeFormatW",6},
         {"mlang.dll","ConvertINetString",7,0,0,6},
         {"mlang.dll","ConvertINetUnicodeToMultiByte",6,0,0,2},
         {"mlang.dll","ConvertINetMultiByteToUnicode",6,0,0,2},
@@ -985,7 +1049,7 @@ std::span<const WindowsServiceDescriptor> locale_service_descriptors(){
         {"kernel32.dll","GetThreadLocale",0},{"kernel32.dll","SetThreadLocale",1},{"kernel32.dll","GetThreadUILanguage",0},{"kernel32.dll","SetThreadUILanguage",1},
         {"kernel32.dll","GetThreadPreferredUILanguages",4},{"kernel32.dll","SetThreadPreferredUILanguages",3},{"kernel32.dll","GetUserPreferredUILanguages",4},
         {"kernel32.dll","GetSystemPreferredUILanguages",4},{"kernel32.dll","GetProcessPreferredUILanguages",4},{"kernel32.dll","SetProcessPreferredUILanguages",3},
-        {"kernel32.dll","GetFileMUIPath",7},{"kernel32.dll","GetFileMUIInfo",4}
+        {"kernel32.dll","GetFileMUIPath",7},{"kernel32.dll","GetFileMUIInfo",4},{"kernel32.dll","GetUILanguageInfo",5}
     };
     static const auto versioned=[] {
         std::vector<WindowsServiceDescriptor> result(std::begin(table),std::end(table));
@@ -1346,6 +1410,29 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
     }
     const auto finish=[&](std::uint32_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
     const auto fail=[&](std::uint32_t error){last_error_=error;return finish(0);};
+    if(name=="SetVarConversionLocaleSetting"){
+        const auto mode=static_cast<unsigned>(arg(0));
+        if(mode>2)return finish(automation::invalid);
+        if(!windows_locale_)windows_locale_=std::make_shared<WindowsLocaleState>();
+        windows_locale_->automation_mode=mode;
+        windows_locale_->cached_profiles.clear();
+        return finish(0);
+    }
+    if(name=="GetVarConversionLocaleSetting"){
+        if(!arg(0))return finish(automation::invalid);
+        memory.store(GuestAddress{arg(0)},32,automation_locale_mode());
+        return finish(0);
+    }
+    std::optional<automation::LocaleProfile> automation_nls;
+    if(service.family=="internal-automation-nls")
+        automation_nls=automation_locale_profile(static_cast<unsigned>(arg(0)),(arg(1)&0x80000000U)!=0);
+    const auto nls_id=[&]{return automation_nls?automation_nls->lcid:static_cast<unsigned>(arg(0));};
+    const auto nls_override=[&](std::uint32_t type)->std::optional<std::u16string>{
+        if(!automation_nls)return user_locale_override(type);
+        if(const auto* value=automation_nls->find(type))return *value;
+        return {};
+    };
+
     if (service.family == "ucrtbase.dll") {
         if (const auto function = crt_uchar_function(name)) {
             invoke_crt_uchar(arg, state, memory, *function, runtime_base_.value + CRT_UCHAR_PROCESS_STATES, runtime_.errno_cell);
@@ -2139,7 +2226,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
         try{
             std::optional<Locale> locale;
             if(extended)locale=named(requested_locale_name(memory,arg(0)));
-            else locale=numbered(static_cast<std::uint32_t>(arg(0)));
+            else locale=numbered(nls_id());
             // 診斷（X64ARM_TRACE_LOCALE_INFO=1）：每種 LCTYPE 第一次查詢、找不到地區或不支援的查詢，以及 en-US／ja-JP 的結果。
             static const bool trace_info=std::getenv("X64ARM_TRACE_LOCALE_INFO")!=nullptr;
             const auto trace_name=[&]{return extended?utf16_to_utf8(requested_locale_name(memory,arg(0))):"lcid:"+std::to_string(static_cast<std::uint32_t>(arg(0)));};
@@ -2153,8 +2240,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
             }
             if(!info)return fail(1004);
             // 使用者預設地區（LOCALE_USER_DEFAULT、其 LCID、NULL 或其名稱）未指定 LOCALE_NOUSEROVERRIDE 時套用 SetLocaleInfo 的覆寫。
-            const bool user_locale=!(flags&0x80000000U) && !genitive && locale_user_request(extended,extended && arg(0)?requested_locale_name(memory,arg(0)):std::u16string{},static_cast<std::uint32_t>(arg(0)));
-            if(user_locale)if(const auto text=user_locale_override(type)){
+            const bool user_locale=!(flags&0x80000000U) && !genitive && (automation_nls || locale_user_request(extended,extended && arg(0)?requested_locale_name(memory,arg(0)):std::u16string{},static_cast<std::uint32_t>(arg(0))));
+            if(user_locale)if(const auto text=nls_override(type)){
                 info->text=*text;
                 if(info->number){std::uint32_t number=0;bool valid=!text->empty();for(const auto c:*text){if(c<u'0' || c>u'9'){valid=false;break;}number=number*10+static_cast<std::uint32_t>(c-u'0');}if(valid)info->number=number;}
             }
@@ -2195,16 +2282,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
         const auto calendars=flags&0x188U;
         const bool conflicting_date_flags=type==7 && ((flags&3U)==3U || (calendars && (calendars&(calendars-1))));
         if(!type || !arg(3) || (flags&~allowed) || conflicting_date_flags)return finish(invalid);
-        if(!numbered(lcid))return finish(invalid);
+        const auto profile=automation_locale_profile(lcid,(flags&0x80000000U)!=0);
+        if(!numbered(profile.lcid))return finish(invalid);
         const auto calendar_flags=static_cast<std::uint16_t>((flags&8U)|((flags&0x80U)?0x20U:0)|((flags&0x100U)?0x40U:0));
         try{
             Value value{};put(value,0,2,type);
             if(!to_string){
                 if(!arg(0))return finish(mismatch);const auto text=read_utf16(memory,GuestAddress{arg(0)},32767);
                 std::uint32_t status=0;
-                if(type==7){const auto date=parse_date(text,lcid,calendar_flags,flags&3U);if(!date)return finish(mismatch);put(value,8,8,std::bit_cast<std::uint64_t>(*date));}
-                else if(const auto boolean=type==11?parse_bool(text,lcid,flags&0x10U):std::optional<bool>{};boolean)put(value,8,2,*boolean?0xffff:0);
-                else {const auto decimal=parse_number(text,lcid,status);if(!decimal)return finish(status);Value source{};put(source,0,2,8);status=number_convert(source,*decimal,type,value);if(status)return finish(status);}
+                if(type==7){const auto date=parse_date(text,profile,calendar_flags,flags&3U);if(!date)return finish(mismatch);put(value,8,8,std::bit_cast<std::uint64_t>(*date));}
+                else if(const auto boolean=type==11?parse_bool(text,profile.lcid,flags&0x10U):std::optional<bool>{};boolean)put(value,8,2,*boolean?0xffff:0);
+                else {const auto decimal=parse_number(text,profile,status);if(!decimal)return finish(status);Value source{};put(source,0,2,8);status=number_convert(source,*decimal,type,value);if(status)return finish(status);}
                 // DECIMAL 的 wReserved 不帶 VARIANT 的 vt；其他型別只寫自身大小。
                 if(type==14){put(value,0,2,0);memory.write(GuestAddress{arg(3)},std::span{value}.first(16));}
                 else memory.write(GuestAddress{arg(3)},std::span{value}.subspan(8,bytes));
@@ -2213,9 +2301,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
                 if(type==14){if(!arg(0))return finish(invalid);memory.read(GuestAddress{arg(0)},std::span{value}.first(16));put(value,0,2,14);}
                 else {auto raw=arg(0);if(!x86_ && (type==4 || type==5 || type==7)){raw=0;for(unsigned i=0;i<bytes;++i)raw|=std::uint64_t(state.xmm[0][i])<<(i*8);}put(value,8,bytes,raw);}
                 std::optional<std::u16string> text;
-                if(type==11)text=bool_string(get(value,8,2)!=0,lcid,flags&0x10U);
-                else if(type==7){const auto date=std::bit_cast<double>(get(value,8,8));if(!time_fields(date))return finish(overflow);text=format_date(date,lcid,calendar_flags,flags&3U,flags&0x40U);}
-                else text=format_number(number_string(value),lcid);
+                if(type==11)text=bool_string(get(value,8,2)!=0,profile.lcid,flags&0x10U);
+                else if(type==7){const auto date=std::bit_cast<double>(get(value,8,8));if(!time_fields(date))return finish(overflow);text=format_date(date,profile,calendar_flags,flags&3U,flags&0x40U);}
+                else text=format_number(number_string(value),profile);
                 if(!text)return finish(invalid);auto data=utf16_bytes(*text);data.resize(data.size()-2);
                 const auto output=allocate_bstr(memory,data.size(),data);if(!output)return finish(nomemory);memory.store(GuestAddress{arg(3)},x86_?32:64,output);
             }return finish(0);
@@ -2301,7 +2389,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
     }
     if(name.starts_with("GetNumberFormat") || name.starts_with("GetCurrencyFormat")){
         const bool currency=name.starts_with("GetCurrency"),extended=name.ends_with("Ex"),wide=!name.ends_with('A');
-        const auto locale=extended?named(requested()):numbered(static_cast<std::uint32_t>(arg(0)));if(!locale)return fail(87);
+        const auto locale=extended?named(requested()):numbered(nls_id());if(!locale)return fail(87);
         const auto capacity=static_cast<std::int32_t>(arg(5));const auto flags=static_cast<std::uint32_t>(arg(1));
         if(!arg(2) || capacity<0 || (capacity && (!arg(4) || arg(4)==arg(2))))return fail(87);
         if(flags&~0xc0000000U || (arg(3) && flags))return fail(1004);
@@ -2315,10 +2403,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
         std::u16string result;
         // 使用者預設地區有 SetLocaleInfo 覆寫（且未指定 LOCALE_NOUSEROVERRIDE）時，以地區值加覆寫組成 NUMBERFMT／CURRENCYFMT，走明確格式流程。
         struct NumberParameters {unsigned digits{},zero{},grouping{},negative{},positive{};std::u16string separator,thousands,symbol,sign;};std::optional<NumberParameters> overridden;
-        if(!arg(3) && !(flags&0x80000000U) && locale_user_request(extended,extended?requested():std::u16string{},static_cast<std::uint32_t>(arg(0)))){
+        if(!arg(3) && !(flags&0x80000000U) && (automation_nls || locale_user_request(extended,extended?requested():std::u16string{},static_cast<std::uint32_t>(arg(0))))){
             const std::array<std::uint32_t,9> types=currency?std::array<std::uint32_t,9>{0x19,0x12,0x18,0x16,0x17,0x1c,0x1b,0x14,0x51}:std::array<std::uint32_t,9>{0x11,0x12,0x10,0x0e,0x0f,0x1010,0x51,0x51,0x51};
-            if(std::any_of(types.begin(),types.end(),[&](std::uint32_t type){return user_locale_override(type).has_value();})){
-                const auto text=[&](std::uint32_t type){if(auto value=user_locale_override(type))return *value;const auto info=locale_information(*locale,type,false);return info?info->text:std::u16string{};};
+            if(std::any_of(types.begin(),types.end(),[&](std::uint32_t type){return nls_override(type).has_value();})){
+                const auto text=[&](std::uint32_t type){if(auto value=nls_override(type))return *value;const auto info=locale_information(*locale,type,false);return info?info->text:std::u16string{};};
                 const auto number=[&](std::uint32_t type){unsigned value=0;for(const auto c:text(type)){if(c<u'0' || c>u'9')break;value=value*10+static_cast<unsigned>(c-u'0');}return value;};
                 // LOCALE_SGROUPING「3;2;0」→ 32、「3;0」→ 3、「3」→ 30（最後不是 0 時不再重複）。
                 const auto grouping=[&](std::uint32_t type){std::string digits;const auto value=text(type);for(const auto c:value)if(c>=u'0' && c<=u'9')digits.push_back(static_cast<char>(c));
@@ -2375,7 +2463,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
     }
     if(name=="GetDateFormatA" || name=="GetDateFormatW" || name=="GetDateFormatEx" || name=="GetTimeFormatA" || name=="GetTimeFormatW" || name=="GetTimeFormatEx"){
         const bool date=name.starts_with("GetDate"),extended=name.ends_with("Ex"),wide=!name.ends_with('A');
-        auto locale=extended?named(requested()):numbered(static_cast<std::uint32_t>(arg(0)));if(!locale)return fail(87);
+        auto locale=extended?named(requested()):numbered(nls_id());if(!locale)return fail(87);
         if(date && extended && arg(6))return fail(87);
         const auto flags=static_cast<std::uint32_t>(arg(1)),options=flags&0xffU;const auto capacity=static_cast<std::int32_t>(arg(5));
         const auto encoding=ansi_encoding(*locale,(flags&0x40000000U)!=0);
@@ -2411,9 +2499,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
         }
         // 使用者預設地區的格式覆寫（sShortDate／sLongDate／sYearMonth／sTimeFormat），未指定 LOCALE_NOUSEROVERRIDE 時視同呼叫端提供的格式。
         bool user_pattern=false;
-        if(!arg(3) && !(flags&0x80000000U) && locale_user_request(extended,extended?requested():std::u16string{},static_cast<std::uint32_t>(arg(0)))){
+        if(!arg(3) && !(flags&0x80000000U) && (automation_nls || locale_user_request(extended,extended?requested():std::u16string{},static_cast<std::uint32_t>(arg(0))))){
             const std::uint32_t type=date?(options&2U?0x20U:options&8U?0x1006U:options&0x80U?0U:0x1fU):0x1003U;
-            if(type)if(const auto text=user_locale_override(type)){
+            if(type)if(const auto text=nls_override(type)){
                 if(date)pattern=windows_date_pattern(*text);
                 else{UErrorCode marker_error=U_ZERO_ERROR;DateFormat ampm(udat_open(UDAT_PATTERN,UDAT_PATTERN,id.c_str(),u"UTC",3,u"a",1,&marker_error),udat_close);if(U_FAILURE(marker_error) || !ampm)return fail(87);
                     pattern=time_pattern(*text,options,true,date_text(ampm.get(),stamp));}
@@ -2548,8 +2636,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
         return finish(mlang::is_convertible(static_cast<unsigned>(arg(0)),static_cast<unsigned>(arg(1)))?0U:1U);
     if(name=="ConvertINetString" || name=="ConvertINetUnicodeToMultiByte" || name=="ConvertINetMultiByteToUnicode"){
         try{
-            if(!mlang_conversion_)mlang_conversion_=std::make_shared<mlang::ConversionState>();
-            return finish(mlang::convert(*mlang_conversion_,memory,arg,name));
+            if(!windows_locale_)windows_locale_=std::make_shared<WindowsLocaleState>();
+            return finish(mlang::convert(windows_locale_->converters,memory,arg,name));
         }catch(const std::bad_alloc&){return finish(0x8007000eU);}
     }
     if(name.starts_with("LcidToRfc1766") || name.starts_with("Rfc1766ToLcid")){
@@ -2695,8 +2783,65 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
         memory.store(GuestAddress{count},32,languages.size());memory.store(GuestAddress{size},32,required);
         if(!buffer && !capacity)return finish(1);if(!buffer || capacity<required)return fail(122);
         memory.write(GuestAddress{buffer},bytes);return finish(1);};
-    // 使用者與系統 UI 語言目前固定為 en-US。
-    const std::vector<std::u16string> user_languages{u"en-US"};
+    // 目前使用者與系統的預設偏好是客體基礎語言套件。
+    const std::array user_languages{std::u16string(mui_packages::packages.front().name)};
+    if(name=="GetUILanguageInfo"){
+        const auto flags=static_cast<std::uint32_t>(arg(0));
+        const bool by_id=flags==4;
+        if((flags!=0 && !by_id && flags!=8) || !arg(1) || !arg(4) || (arg(2) && !arg(3)))return fail(87);
+        try {
+            const auto capacity=arg(3)?memory.load(GuestAddress{arg(3)},32):0;
+            if(!arg(2) && capacity)return fail(87);
+            std::span<const mui_packages::Language> candidates=mui_packages::packages;
+            const mui_packages::Language* language=nullptr;
+            auto cursor=arg(1);
+            for(;;){
+                const auto token=read_utf16(memory,GuestAddress{cursor},84);
+                if(token.empty()){
+                    if(cursor==arg(1))return fail(87);
+                    break;
+                }
+                if(by_id){
+                    if(token.size()!=4 || !std::ranges::all_of(token,[](char16_t c){
+                        const auto lower=mui_packages::lowercase(c);
+                        return (c>=u'0' && c<=u'9') || (lower>=u'a' && lower<=u'f');
+                    }) || token==u"1000")return fail(87);
+                }else{
+                    const auto tag=utf16_to_utf8(token);
+                    char locale[ULOC_FULLNAME_CAPACITY]{};
+                    std::int32_t parsed=0;
+                    UErrorCode error=U_ZERO_ERROR;
+                    uloc_forLanguageTag(tag.c_str(),locale,sizeof locale,&parsed,&error);
+                    if(U_FAILURE(error) || static_cast<std::size_t>(parsed)!=tag.size())return fail(87);
+                }
+                language=mui_packages::find(candidates,token,by_id);
+                if(cursor==arg(1) && language && !(language->attributes&mui_packages::installed))language=nullptr;
+                if(language && (language->attributes&mui_packages::full) && !language->fallbacks.empty())language=nullptr;
+                candidates=language?language->fallbacks:std::span<const mui_packages::Language>{};
+                const auto bytes=(token.size()+1)*2;
+                if(cursor>UINT64_MAX-bytes)return fail(87);
+                cursor+=bytes;
+            }
+            // STATUS_OBJECT_NAME_NOT_FOUND 經共用 NT 到 Win32 對照為 ERROR_FILE_NOT_FOUND。
+            if(!language)return fail(2);
+            std::u16string list;
+            for(const auto& fallback:language->fallbacks){
+                list+=by_id?fallback.id:fallback.name;
+                list.push_back(0);
+            }
+            if(list.empty())list.push_back(0);
+            const auto required=static_cast<std::uint32_t>(list.size()+1);
+            memory.check(GuestAddress{arg(4)},4,Access::Write);
+            if(arg(3))memory.check(GuestAddress{arg(3)},4,Access::Write);
+            if(arg(2) && capacity>=required)memory.check(GuestAddress{arg(2)},required*2,Access::Write);
+            if(arg(3))memory.store(GuestAddress{arg(3)},32,required);
+            memory.store(GuestAddress{arg(4)},32,language->attributes);
+            if(arg(2) && capacity<required)return fail(122);
+            if(arg(2))memory.write(GuestAddress{arg(2)},utf16_bytes(list));
+            return finish(1);
+        }catch(const std::invalid_argument&){return fail(87);}
+         catch(const MemoryFault&){return fail(998);}
+    }
     if(name=="GetThreadPreferredUILanguages" || name=="GetUserPreferredUILanguages" || name=="GetSystemPreferredUILanguages" || name=="GetProcessPreferredUILanguages"){
         const bool thread=name=="GetThreadPreferredUILanguages",system=name=="GetSystemPreferredUILanguages",process=name=="GetProcessPreferredUILanguages";
         const auto flags=static_cast<std::uint32_t>(arg(0)),allowed=thread?0x7cU:system?0x40cU:0xcU;
@@ -2836,11 +2981,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
         const auto locale=numbered(id);if(!locale || locale->name.empty() || locale->neutral || thread==threads_.items.end())return fail(87);thread->second.locale=id;return finish(1);
     }
     if(name=="EnumUILanguagesA" || name=="EnumUILanguagesW"){
-        // 已安裝的 UI 語言與 GetSystemPreferredUILanguages 相同。
         const auto flags=static_cast<std::uint32_t>(arg(1));if(!arg(0))return fail(87);if((flags&~0xacU) || (flags&0xc)==0xc)return fail(1004);
         memory.check(GuestAddress{arg(0)},1,Access::Execute);
         std::vector<std::pair<std::vector<std::uint8_t>,std::vector<std::uint64_t>>> items;
-        for(const auto& language:user_languages){const auto text=mui_text(language,!(flags&8));
+        for(const auto& language:mui_packages::packages){if(!(language.attributes&mui_packages::installed))continue;
+            const std::u16string text((flags&8)?language.name:language.id);
             items.emplace_back(name.ends_with('W')?utf16_bytes(text):ansi_output(text+u'\0',"UTF-8"),std::vector<std::uint64_t>{arg(2)});}
         return enumerate(arg(0),std::move(items),8);
     }

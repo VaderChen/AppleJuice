@@ -12,6 +12,7 @@
 #include "x64arm/graphics_index_range.hpp"
 #include "d3d9_interfaces.hpp"
 #include "windows_display_identity.hpp"
+#include "vidpn_ownership.hpp"
 #include "d3d9_perf.hpp"
 #include "d3dx9_teapot.hpp"
 #include "d3dx9_progressive_mesh.hpp"
@@ -1354,7 +1355,7 @@ const auto d3dx_path=[&](std::string_view path){return utf16_to_utf8(normalized_
                     auto modes=display_modes();if(word(filter,8))std::erase_if(modes,[&](const auto& mode){return mode.scanline!=word(filter,8);});
                     if(symbol=="GetAdapterModeCountEx")result=valid?modes.size():0;else{require(valid && u(3)<modes.size());display_ex(arg(4),0,modes[u(3)]);}
                 }else if(symbol=="GetAdapterDisplayModeEx"){require(!u(1));display_ex(arg(2),arg(3));}
-                else if(symbol=="GetAdapterLUID"){require(!u(1) && arg(2));memory.store(GuestAddress{arg(2)},64,0x583634414d544c01ULL);}
+                else if(symbol=="GetAdapterLUID"){require(!u(1) && arg(2));memory.store(GuestAddress{arg(2)},64,display_identity::adapter_luid);}
                 else if(symbol=="GetAdapterCount")result=1;
                 else if(symbol=="GetAdapterModeCount")result=u(1)==0 && d9_display(u(2))?display_modes().size():0; // 16 位元模式與 32 位元同一組解析度（系統模擬）
                 else if(symbol=="GetAdapterMonitor")result=u(1)==0?1:0;

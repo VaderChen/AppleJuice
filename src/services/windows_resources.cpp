@@ -452,12 +452,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_resource(GuestState& state,
         const auto ansi=utf16_to_ansi(text);const auto count=std::min<std::size_t>(capacity-1,ansi.size());std::vector<std::uint8_t> bytes(ansi.begin(),ansi.begin()+static_cast<std::ptrdiff_t>(count));bytes.push_back(0);memory.write(GuestAddress{pointer},bytes);return static_cast<std::uint64_t>(count);
     };
     const auto publish_display_mode=[&](const DisplayMode& previous,const DisplayMode& selected){
+#if defined(__APPLE__)
+        if(runtime_.network.external_io && !kmt_desktop_primary(&selected))return false;
+#endif
         gui_.display_mode=selected;
         gui_area_cached_={};
-        if(previous==selected)return;
+        if(previous==selected)return true;
         ++gui_.display_uniqueness;
         for(const auto& [window,item]:gui_.windows)if(!item.parent && !item.destroying)
             enqueue_gui_message({window,selected[2],selected[0]|(std::uint64_t{selected[1]}<<16),0x7e});
+        return true;
     };
     if(symbol.starts_with("EnumResource")){
         const bool types=symbol.starts_with("EnumResourceTypes"),names=symbol.starts_with("EnumResourceNames");
@@ -886,8 +890,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_resource(GuestState& state,
                 auto selected=active;
                 result=(job_ui_restrictions()&0x10U)?5:select_display_config(memory,arg,saved,selected);
                 if(!result && (d(4)&0x80U)){
-                    if(d(4)&0x200U)gui_.display_registry_mode=selected;
-                    publish_display_mode(active,selected);
+                    if(!publish_display_mode(active,selected))result=31;
+                    else if(d(4)&0x200U)gui_.display_registry_mode=selected;
                 }
             }else{
                 const auto& selected=operation=="QueryDisplayConfig" && (d(0)&7)==4?saved:active;
@@ -948,10 +952,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_resource(GuestState& state,
                 }
             }
             if(!result && !(flags&2U)){
-                if(flags&1U)gui_.display_registry_mode=selected;
-                if(!(flags&0x10000000U)){
-                    publish_display_mode(gui_.display_mode.value_or(original),selected);
-                }
+                if(!(flags&0x10000000U) && !publish_display_mode(gui_.display_mode.value_or(original),selected))result=UINT32_MAX;
+                else if(flags&1U)gui_.display_registry_mode=selected;
             }
         }
     }else if(symbol.starts_with("EnumDisplaySettings")){

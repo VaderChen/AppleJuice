@@ -1,4 +1,5 @@
 #include "kernel_clock_layout.h"
+#include "cng_config_notify.hpp"
 #include "crt_ctype_tables.hpp"
 #include "crt_file_modes.hpp"
 #include "crt_lowio_exports.hpp"
@@ -363,6 +364,15 @@ bool WindowsServices::close_wait_object(std::uint64_t handle){
             pending=retained;
         }
     }
+    for(auto it=registry_notifications_.begin();it!=registry_notifications_.end();){
+        auto& watch=it->second;
+        if(watch.filter!=cng_notify::persistent || watch.event!=handle){++it;continue;}
+        const auto alias=std::find_if(runtime_.wait_objects.begin(),runtime_.wait_objects.end(),[&](const auto& item){
+            return item.first!=handle && cng_notify::same_event(runtime_,found->second,item.second);
+        });
+        if(alias==runtime_.wait_objects.end()){it=registry_notifications_.erase(it);continue;}
+        watch.event=alias->first;++it;
+    }
     change_notifications_.erase(handle);runtime_.wait_objects.erase(found);runtime_.handle_flags.erase(handle);
     if(identity && std::none_of(runtime_.wait_objects.begin(),runtime_.wait_objects.end(),[&](const auto& entry){return entry.second.identity==identity;})){cancel_waitable_timer_apcs(identity);runtime_.wait_states.erase(identity);}
     if(mutex && std::none_of(runtime_.wait_objects.begin(),runtime_.wait_objects.end(),[&](const auto& entry){return entry.second.kind==WaitObject::Kind::Mutex && entry.second.mutex==mutex;})){
@@ -408,7 +418,7 @@ void WindowsServices::prepare_machine_clock(){
     if(runtime_.machine_clock || !runtime_.network.external_io)return;
     const auto lifetime=runtime_.clock_ticks>=runtime_.process_creation_clock_ticks?runtime_.clock_ticks-runtime_.process_creation_clock_ticks:0;
     runtime_.machine_clock=MachineClock::open(mapping_session(),runtime_.host_clock,runtime_.clock_ticks,runtime_.local_system_filetime());
-    if(runtime_.machine_clock){const auto time=runtime_.system_time_state();runtime_.clock_ticks=time.monotonic;
+    if(runtime_.machine_clock){initialize_machine_time_zone();const auto time=runtime_.system_time_state();runtime_.clock_ticks=time.monotonic;
         runtime_.process_creation_time=lifetime>time.filetime?0:time.filetime-lifetime;runtime_.process_creation_clock_ticks=lifetime>time.monotonic?0:time.monotonic-lifetime;
         report_child_creation_time(runtime_.process_creation_time);}
 }
@@ -457,6 +467,7 @@ void WindowsServices::retired(GuestMemory& memory, std::uint64_t instructions) {
     // TickCount（KSYSTEM_TIME，0x320）與 TickCountLowDeprecated（0x000）以 15.625 ms 為一刻（TickCountMultiplier 0x0fa00000），
     // GetTickCount 的內嵌版本以 (TickCount×Multiplier)>>24 換算毫秒；刻度改變時才改寫。
     if(const auto tick=time.monotonic/X64ARM_KERNEL_TICK_INCREMENT;tick!=shared_user_tick_) {
+        update_time_zone_page(memory,time.filetime);
         shared_user_tick_=tick;
         const auto low=static_cast<std::uint32_t>(tick),high=static_cast<std::uint32_t>(tick>>32);
         std::array<std::uint8_t,12> count{};
@@ -475,7 +486,7 @@ void WindowsServices::retired(GuestMemory& memory, std::uint64_t instructions) {
 }
 // KUSER_SHARED_DATA（0x7ffe0000，唯讀）：Windows 每個程序都映射同一頁系統資料，內嵌的 GetTickCount、RtlGetNtVersionNumbers、
 // IsProcessorFeaturePresent，以及 Steam、反作弊與防護層會直接讀取。版本、產品類型、處理器功能、XState、DEP、QPC 頻率、
-// 處理器數量與時區（UTC）沿用對應 API 的同一來源；時間欄位（InterruptTime、SystemTime、TickCount）由 retired 更新。
+// 處理器數量與時區沿用對應 API 的同一來源；時間欄位（InterruptTime、SystemTime、TickCount）由 retired 更新。
 // QpcBypassEnabled 維持 0：客體沒有可直接讀取的 TSC 換算參數，QueryPerformanceCounter 一律經系統呼叫。
 void WindowsServices::map_shared_user_data(GuestMemory& memory) {
     std::vector<std::uint8_t> page(GuestMemory::guest_page_size);
@@ -1339,6 +1350,7 @@ void WindowsServices::initialize(GuestMemory& memory, std::u16string_view comman
         }
         if((!shell_scan_setting || std::string_view(shell_scan_setting)!="0") && trace_services_.empty() && !startup_profile::enabled()){
             static constexpr PrivateImageImport scan_imports[]{
+                {"KERNEL32.dll","IsDBCSLeadByte"},{"SHELL32.dll","Int64ToString",true},
                 {"SHLWAPI.dll","StrChrA",true},{"SHLWAPI.dll","StrChrIA",true},{"SHLWAPI.dll","StrChrIW",true},
                 {"SHLWAPI.dll","StrRChrA",true},{"SHLWAPI.dll","StrRChrIA",true},{"SHLWAPI.dll","StrRChrIW",true},
                 {"SHLWAPI.dll","StrCSpnA",true},{"SHLWAPI.dll","StrCSpnIA",true},{"SHLWAPI.dll","StrCSpnIW",true}
@@ -1551,10 +1563,11 @@ void WindowsServices::initialize(GuestMemory& memory, std::u16string_view comman
             bind_value("wide_codecvt_services",i,target.value);
         }
         bind_value("wide_codecvt_services",5,resolve("msvcrt.dll","_errno").value);
-        for(unsigned ver=0;ver<2;++ver)for(unsigned i=0;i<2;++i){
-            const auto cell=builtin_constant_address(ver?"msvcp90.dll":"msvcp80.dll",msvcp_cvt_links::cells[i]);
-            if(!cell.value)throw std::logic_error("找不到 CRT 自有的 codecvt 識別碼");
-            bind_value("legacy_cvt_ids",ver*2+i,cell.value);
+        constexpr unsigned facet_ids=std::size(msvcp_cvt_links::ids);
+        for(unsigned row=0;row<2;++row)for(unsigned i=0;i<facet_ids;++i){
+            const auto cell=builtin_constant_address(row?"msvcp90.dll":"msvcp80.dll",msvcp_cvt_links::ids[i].cell);
+            if(!cell.value)throw std::logic_error("找不到 CRT 自有的 locale::id");
+            bind_value("legacy_facet_ids",row*facet_ids+i,cell.value);
         }
         const auto stream_base=msvcp90_string::image_address(x86_);
         const auto file_io_table=classic_base+runtime_.builtin_images.at(classic_base).export_names.at("file_buffering");
@@ -2729,7 +2742,8 @@ GuestAddress WindowsServices::resolve_service(std::string_view dll,std::string_v
         (symbol.find("@?$char_traits@")!=symbol.npos || symbol.find("?$_Ctraits@")!=symbol.npos ||
          symbol.find("?$complex@")!=symbol.npos || symbol.find("?$_Complex_base@")!=symbol.npos ||
          symbol.find("?$_String_val@")!=symbol.npos || symbol.find("?$allocator@")!=symbol.npos ||
-         symbol.starts_with("??4?$char_traits@") || symbol.starts_with("??4_String_base@") || symbol.starts_with("??4?$_Locbase@")) &&
+         symbol.starts_with("??4?$char_traits@") || symbol.starts_with("??4?$_Allocator_base@") ||
+         symbol.starts_with("??4_String_base@") || symbol.starts_with("??4?$_Locbase@")) &&
         msvcp_traits::wrong_traits_abi(symbol,x86_))){
         if(!required)return GuestAddress{};
         throw std::invalid_argument("內建 DLL 不支援目前客體架構："+lower);
@@ -2829,7 +2843,7 @@ GuestAddress WindowsServices::resolve_service(std::string_view dll,std::string_v
     if(wide_conversion || cvt_file || file_locale || cvt_id>=0){
         const std::string imbue=file_locale?"file_cvt"+std::to_string(stream_version)+"_"+std::to_string(file_kind):std::string{};
         const auto routine=file_locale?std::string_view(imbue):cvt_file?std::string_view("init_file_codecvt"):cvt_id>=0?
-            msvcp_cvt_links::routines[(stream_version==80?0U:2U)+static_cast<unsigned>(cvt_id)]:
+            msvcp_cvt_links::ids[cvt_id].routines[stream_version==90]:
             msvcp_legacy_cvt::routine(wide_conversion->op,stream_version);
         static const bool enabled=[] {const auto v=std::getenv("X64ARM_GUEST_CPP_STREAMS");return !v || std::string_view(v)!="0";}();
         if(!routine.empty() && allow_resident && enabled && trace_services_.empty() && !startup_profile::enabled()){
@@ -2842,7 +2856,8 @@ GuestAddress WindowsServices::resolve_service(std::string_view dll,std::string_v
     if(locale_value || legacy_conversion){
         static const bool enabled=[] {const auto* value=std::getenv("X64ARM_GUEST_CPP_STREAMS");return !value || std::string_view(value)!="0";}();
         if(allow_resident && enabled && trace_services_.empty() && !startup_profile::enabled()){
-            const auto base=msvcp_numeric_dispatch::base_image_address(x86_);
+            const bool name=locale_value && locale_value->operation==msvcp_legacy_locale::Operation::Name;
+            const auto base=name?msvcp90_string::image_address(x86_):msvcp_numeric_dispatch::base_image_address(x86_);
             if(const auto image=runtime_.builtin_images.find(base);image!=runtime_.builtin_images.end())
                 return GuestAddress{base+image->second.export_names.at(std::string(locale_value?
                     msvcp_legacy_locale::routine(stream_version,*locale_value):msvcp_legacy_codecvt::routine(stream_version,*legacy_conversion)))};
@@ -3305,7 +3320,9 @@ GuestAddress WindowsServices::resolve_service(std::string_view dll,std::string_v
                 return GuestAddress{base+entry->second};
     }
     const bool spool_pack=lower=="spoolss.dll" && symbol=="PackStrings";
-    if(allow_resident && (spool_pack || (lower=="shlwapi.dll" && symbol.starts_with("Str")))){
+    const bool pdh_parse=lower=="pdh.dll" && symbol.starts_with("PdhParse");
+    const bool shell_integer=lower=="shell32.dll" && (symbol=="Int64ToString" || symbol=="LargeIntegerToString");
+    if(allow_resident && (spool_pack || pdh_parse || shell_integer || (lower=="shlwapi.dll" && symbol.starts_with("Str")))){
         const auto base=shell_scan::image_address(x86_);
         if(const auto image=runtime_.builtin_images.find(base);image!=runtime_.builtin_images.end()){
             const auto routine=spool_pack?"SpoolPackStrings":"Scan"+std::string(symbol);
@@ -3840,7 +3857,9 @@ GuestAddress WindowsServices::resolve_service(std::string_view dll,std::string_v
         else if(!yarn.empty())resident_name=yarn;
         const bool numeric=msvcp_numeric::provider(descriptor.family) &&
             (msvcp_numeric::function(descriptor.symbol) || msvcp_numeric::modern_function(descriptor.symbol));
-        if((descriptor.family=="msvcp90.dll" || descriptor.family=="msvcp60.dll" || descriptor.family=="crt" || stringbuf || string_entry || cursor_entry || stream_member || numeric || !yarn.empty() || !locinfo_name.empty() || !vector.empty() || time_order || time_get_base ||
+        // locale 內部的字串操作一直保留在映像；公開入口仍依字串 lowering 設定選取。
+        if((!string_entry || msvcp90_string::lowering_enabled()) &&
+           (descriptor.family=="msvcp90.dll" || descriptor.family=="msvcp60.dll" || descriptor.family=="crt" || stringbuf || string_entry || cursor_entry || stream_member || numeric || !yarn.empty() || !locinfo_name.empty() || !vector.empty() || time_order || time_get_base ||
             (descriptor.family.starts_with("msvcp") && (msvcp_locale_ids::binding(descriptor.symbol,x86_) ||
              msvcp_timevec::binding(descriptor.symbol,x86_) || msvcp_container::member(descriptor.symbol,x86_) || msvcp_locinfo_words::binding(descriptor.symbol,x86_))) ||
             ((descriptor.family.starts_with("msvcp") || descriptor.family=="msvcm80.dll") && msvcp_locinfo_calendar::date_order(descriptor.symbol,x86_))) && trace_services_.empty()){
@@ -4489,7 +4508,7 @@ unsigned WindowsServices::runtime_compute_boundary(GuestAddress address) const n
         for(std::size_t index=0;index<runtime_table.size();++index){
             const auto& descriptor=runtime_table[index];
             // 寫入 stderr 與傳遞 SIGABRT 都可能切換客體回呼，須經完整服務邊界。
-            if(descriptor.symbol.starts_with("?_Rng_abort@"))continue;
+            if(descriptor.symbol.starts_with("?_Rng_abort@") || descriptor.symbol==msvcp_string_abi::invalid_argument)continue;
             const auto* string_entry=descriptor.family=="msvcp90.dll"?msvcp90_string::query_binding(descriptor.symbol):nullptr;
             if((descriptor.family=="crt" && (descriptor.symbol=="memcpy" || descriptor.symbol=="memmove" ||
                                              descriptor.symbol=="memset" || descriptor.symbol=="memcmp")) ||
@@ -4819,7 +4838,35 @@ std::optional<std::uint32_t> WindowsServices::invoke_managed_service(GuestState&
 }
 #endif
 #ifdef X64ARM_HOST_SERVICES_SCALAR_NATIVE
+// Vulkan 高頻命令走核心的常駐純量入口（X64ARM_VULKAN_RESIDENT_SCALAR=0 關閉）：worker 上一般服務要完整離開常駐迴圈、物化客體狀態後
+// 才進 resident_parallel_service，每次約百奈秒；純量入口只保存暫存器後直接呼叫 helper。每秒數百萬次描述元更新與繪製命令的程式
+//（Detroit: Become Human）這段固定成本比宿主呼叫本身還大。helper 在客體浮點環境執行，這些命令只做整數與指標運算。
+namespace {
+bool vulkan_resident_scalar_enabled() noexcept {
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_VULKAN_RESIDENT_SCALAR");return !value || std::string_view(value)!="0";}();
+    return enabled;
+}
+}
+bool WindowsServices::vulkan_fast_scalar(ResidentScalarCall& call,GuestMemory& memory) noexcept {
+    try{
+        if(service_counts_enabled_ || !trace_services_.empty() || !vulkan_worker_ready())return false;
+        const auto kind=vulkan_fast_stub_kind(call.entry);
+        if(!kind)return false;
+        // 核心純量服務框架（resident_abi_arm64.S 的 _x64arm_resident_service_scalar，512 位元組）：值請求在框架 +416，客體 GPR 依
+        // RAX、RCX、RDX、RBX、RSP、RBP、RSI、RDI、R8～R15 的順序存在框架 +0。以 RSP 欄位核對版面，不符就交回原路徑。
+        const auto* frame=reinterpret_cast<const std::uint64_t*>(reinterpret_cast<const std::uint8_t*>(&call)-416);
+        if(frame[4]!=call.stack)return false;
+        const std::shared_lock mapping_guard(detail::parallel_mapping_mutex());
+        const auto stack=memory.native_window(GuestAddress{call.stack},1);
+        if(!stack.data || stack.after<8)return false;
+        if(!vulkan_fast_command(memory,frame[1],frame[2],frame[8],frame[9],kind,static_cast<const std::uint8_t*>(stack.data),stack.after))return false;
+        std::uint64_t target=0;std::memcpy(&target,stack.data,8);
+        call.integer=0;call.result=0;call.width=0;call.next=target; // 核心以 call.stack+8 作為新 RSP。
+        return true;
+    }catch(...){return false;}
+}
 bool WindowsServices::resident_scalar_service(GuestAddress address) const noexcept {
+    if(!x86_ && vulkan_resident_scalar_enabled() && vulkan_fast_stub_kind(address.value))return true;
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_AOT_SCALAR_NATIVE");return !value || std::string_view(value)!="0";}();
     if(!enabled || !scalar_math_requested() || runtime_compute_boundary(address)!=3)return false;
     if(!x86_)return true;
@@ -4833,6 +4880,7 @@ bool WindowsServices::resident_scalar_service(GuestAddress address) const noexce
 }
 bool WindowsServices::invoke_resident_scalar(ResidentScalarCall& call,GuestMemory& memory) noexcept {
     const GuestAddress address{call.entry};
+    if(!x86_ && vulkan_fast_stub_kind(address.value))return vulkan_resident_scalar_enabled() && vulkan_fast_scalar(call,memory);
     entry_runtime_profile::Scope duration(entry_runtime_profile::Kind::Service,address.value,
         entry_runtime_profile::enabled()?name(address):std::string_view{});
     if(!resident_scalar_service(address) || !resident_service(address))return false;
@@ -4847,6 +4895,7 @@ bool WindowsServices::invoke_resident_scalar(ResidentScalarCall& call,GuestMemor
 #ifdef X64ARM_HOST_SERVICES_SCALAR_RECIPE
 unsigned WindowsServices::resident_scalar_recipe(GuestAddress address) const noexcept {
     // 與純量值服務相同的靜態資格；配方只負責一般值，特殊值仍由核心交回 invoke_resident_scalar。
+    if(!x86_ && vulkan_fast_stub_kind(address.value))return 0;
     if(!resident_scalar_service(address) || !resident_service(address))return 0;
     const auto index=(address.value-stub_base_.value-services.size()*16)/16;
     return scalar_math_recipe(runtime_service_descriptors()[index]);
@@ -4855,6 +4904,7 @@ unsigned WindowsServices::resident_scalar_recipe(GuestAddress address) const noe
 #ifdef X64ARM_HOST_SERVICES_RESIDENT_CONTEXT_SCALAR
 bool WindowsServices::resident_context_scalar_service(GuestAddress address) const noexcept {
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_AOT_WORKER_SCALAR");return !value || std::string_view(value)!="0";}();
+    if(!x86_ && vulkan_fast_stub_kind(address.value))return vulkan_resident_scalar_enabled();
     return enabled && resident_scalar_service(address) && resident_service(address);
 }
 bool WindowsServices::invoke_resident_context_scalar(ResidentScalarCall& call,GuestMemory& memory,
@@ -4862,6 +4912,7 @@ bool WindowsServices::invoke_resident_context_scalar(ResidentScalarCall& call,Gu
     const GuestAddress address{call.entry};
     entry_runtime_profile::Scope duration(entry_runtime_profile::Kind::Service,address.value,
         entry_runtime_profile::enabled()?name(address):std::string_view{});
+    if(!x86_ && vulkan_fast_stub_kind(address.value))return vulkan_resident_scalar_enabled() && vulkan_fast_scalar(call,memory);
     if(!resident_context_scalar_service(address))return false;
     const auto index=(address.value-stub_base_.value-services.size()*16)/16;
     const auto* operation=scalar_math_operation(runtime_service_descriptors()[index]);
@@ -4910,11 +4961,14 @@ struct CoordinatedTrace {
     std::mutex mutex;std::unordered_map<std::uint64_t,Entry> counts;std::uint64_t refused{},requests{};
     std::array<std::uint64_t,WaitReasons> wait_reasons{};
     std::map<std::tuple<int,std::uint64_t,std::string_view>,std::uint64_t> callback_returns;
+    // 依客體執行緒分列（執行緒 id、服務入口）：分辨關鍵路徑上的執行緒是哪些服務在等協調者。
+    std::map<std::pair<std::uint64_t,std::uint64_t>,std::uint64_t> by_thread;
     ~CoordinatedTrace(){dump();}
     void refuse_wait(WaitReason reason){const std::lock_guard lock(mutex);++wait_reasons[reason];}
     void callback_return(int continuation,std::uint64_t target,std::string_view last){const std::lock_guard lock(mutex);++callback_returns[{continuation,target,last}];}
-    void record(const WindowsServices& provider,std::uint64_t rip,bool completed){
+    void record(const WindowsServices& provider,std::uint64_t rip,bool completed,std::uint64_t thread=0){
         const std::lock_guard lock(mutex);auto& entry=counts[rip];if(entry.name.empty())entry.name=provider.name(GuestAddress{rip});
+        ++by_thread[{thread,rip}];
         (completed?entry.done:entry.refused)++;
         // 完成的請求也每 2^20 次輸出一次：協調服務多半是完成的（FF XIII 每秒約 18 萬次），只看拒絕次數會等到程序結束才有資料。
         if(!(++requests&((UINT64_C(1)<<20)-1))){dump();return;}
@@ -4938,6 +4992,12 @@ struct CoordinatedTrace {
             static_cast<unsigned long long>(wait_reasons[NoAccess]),static_cast<unsigned long long>(wait_reasons[SharedObject]),
             static_cast<unsigned long long>(wait_reasons[DuplicateHandle]),static_cast<unsigned long long>(wait_reasons[OtherHandle]),
             static_cast<unsigned long long>(wait_reasons[PendingApc]),static_cast<unsigned long long>(wait_reasons[BadCount]));
+        {std::vector<std::pair<std::pair<std::uint64_t,std::uint64_t>,std::uint64_t>> rows(by_thread.begin(),by_thread.end());
+            std::sort(rows.begin(),rows.end(),[](const auto& x,const auto& y){return x.second>y.second;});
+            std::fprintf(stderr,"[coordinated_time] unix_us=%llu\n",static_cast<unsigned long long>(startup_profile::unix_us()));
+            for(std::size_t i=0;i<rows.size() && i<600;++i){const auto found=counts.find(rows[i].first.second);const auto name=found==counts.end()?std::string_view{}:found->second.name;
+                std::fprintf(stderr,"[coordinated_thread] thread=%llu count=%llu %.*s\n",static_cast<unsigned long long>(rows[i].first.first),
+                    static_cast<unsigned long long>(rows[i].second),static_cast<int>(name.size()),name.data());}}
         std::vector<std::pair<std::tuple<int,std::uint64_t,std::string_view>,std::uint64_t>> sources(callback_returns.begin(),callback_returns.end());
         std::sort(sources.begin(),sources.end(),[](const auto& a,const auto& b){return a.second>b.second;});
         for(std::size_t i=0;i<sources.size() && i<16;++i){
@@ -5262,9 +5322,9 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
                     std::fprintf(stderr,"slow_service pid=%llu thread=%llu rip=0x%llx duration_us=%lld end_unix_us=%llu name=coordinated:%.*s\n",
                         static_cast<unsigned long long>(self.process_id()),static_cast<unsigned long long>(thread),static_cast<unsigned long long>(rip),
                         static_cast<long long>(elapsed/1000),static_cast<unsigned long long>(startup_profile::unix_us()),static_cast<int>(symbol.size()),symbol.data());}}
-            if(trace)coordinated_trace().record(self,rip,state.rip.value!=rip);
+            if(trace)coordinated_trace().record(self,rip,state.rip.value!=rip,thread);
         }
-    } trace_scope{*this,state,state.rip.value,stall_threshold?resident_context_key(state):0,
+    } trace_scope{*this,state,state.rip.value,(stall_threshold || trace)?resident_context_key(state):0,
         stall_threshold?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{}};
     if(trace && state.rip==callback_return_){
         const auto key=resident_context_key(state);const auto thread=threads_.items.find(key);

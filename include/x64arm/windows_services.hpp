@@ -41,9 +41,11 @@ struct UFieldPositionIterator;
 struct UFormattedValue;
 
 namespace x64arm {
+struct CreationSecurity;
 struct KernelPoolRequest;
 namespace concrt_exception {enum class Kind : unsigned;}
-namespace mlang {struct ConversionState;}
+struct WindowsLocaleState;
+namespace automation {struct LocaleProfile;}
 namespace icu_text { struct Projection; }
 namespace icu_abi {struct IcuStatus;}
 namespace dns_detail {struct Record;}
@@ -87,6 +89,8 @@ struct ThreadpoolState;
 namespace service_callback {template<class T> class Task;}
 struct HandleTransferState;
 struct ProcessState;
+struct KmtPrimarySurface;
+struct KmtNativeFence;
 struct RemoteThreadState;
 struct PerflibState;
 struct PdhState;
@@ -977,6 +981,7 @@ private:
     std::size_t mapping_handle_count() const;
     void append_mapping_handles(std::vector<std::uint64_t>&) const;
     std::u16string mapping_object_name(std::uint64_t) const;
+    std::u16string_view mapping_object_type(std::uint64_t) const;
     std::u16string job_object_name(std::uint64_t) const;
     std::uint32_t query_process_handle_count(GuestMemory&,std::uint32_t,std::uint32_t&);
     std::uint32_t query_process_counters(GuestMemory&,std::uint32_t,std::uint32_t&,std::uint32_t&);
@@ -994,6 +999,8 @@ private:
     void register_thread_stack_memory(GuestMemory&,std::uint64_t,std::uint64_t);
     void release_thread_stack_memory(GuestMemory&,std::uint64_t,std::uint64_t);
     using FileOpenArguments = std::array<std::uint64_t,7>;
+    std::uint32_t open_mailslot(std::u16string path,std::uint32_t rights,std::uint32_t mode,
+                               CreationSecurity attributes,const MailslotInfo* create,std::uint64_t& result);
     std::optional<std::uint32_t> invoke_file_open(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_file_close(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint64_t> open_native_file(GuestState&,GuestMemory&,const std::u16string&,const FileOpenArguments&);
@@ -1067,7 +1074,7 @@ private:
         std::uint64_t handle{},thread{},overlapped{},event{},input{},output{},count_pointer{},routine{};
         std::uint64_t native_iosb{},native_context{},native_scratch{};
         std::uint32_t input_size{},output_size{},lock_key{};
-        union { std::uint64_t offset{}; std::uint64_t provider_generation; };
+        union { std::uint64_t offset{}; std::uint64_t provider_generation; std::uint64_t mailslot_deadline; };
         std::uint64_t length{},input_transferred{},transferred{};
         bool attempted{},io_recorded{};
         std::uint64_t io_accounted{};
@@ -1329,6 +1336,9 @@ private:
     bool vulkan_worker_ready() const noexcept;
     // vkUpdateDescriptorSets 直通：參數全部可由頁內視窗直接取得時呼叫宿主並回 true（否則未做任何事）。
     bool vulkan_fast_descriptor_update(GuestMemory&,std::uint64_t device,std::uint32_t count,std::uint64_t writes);
+    bool vulkan_fast_command(GuestMemory&,std::uint64_t rcx,std::uint64_t rdx,std::uint64_t r8,std::uint64_t r9,unsigned kind,const std::uint8_t* stack,std::size_t stack_size);
+    unsigned vulkan_fast_stub_kind(std::uint64_t rip) const noexcept;
+    bool vulkan_fast_scalar(ResidentScalarCall&,GuestMemory&) noexcept;
     std::optional<std::uint32_t> invoke_directml(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_xess(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_fidelityfx(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -1465,6 +1475,9 @@ private:
     std::shared_ptr<DnsServiceState> dns_services_;
     std::shared_ptr<SetupInfState> setup_inf_;
     void prepare_machine_clock();
+    MachineTimeZone current_time_zone() const;
+    void initialize_machine_time_zone();
+    void update_time_zone_page(GuestMemory&,std::uint64_t filetime,bool force=false);
     std::shared_ptr<MachineShutdown> machine_shutdown_;
     void prepare_machine_shutdown();
     void poll_machine_shutdown();
@@ -2161,8 +2174,13 @@ private:
     std::optional<std::uint32_t> seh_finally_result(GuestState& state, GuestMemory& memory);
     std::shared_ptr<FileMappingState> mappings_;
     std::optional<std::uint32_t> invoke_mapping(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::uint32_t create_composition_surface(GuestMemory&,std::uint32_t,std::uint64_t,std::uint64_t);
     bool flush_file_view(std::uint64_t,std::uint64_t);
     bool close_mapping(std::uint64_t);
+    std::uint32_t create_kmt_fence_section(GuestMemory&,const std::shared_ptr<KmtNativeFence>&,std::uint64_t value);
+    std::uint32_t share_kmt_fence_section(GuestMemory&,const KmtNativeFence&,std::uint64_t attributes,
+                                         std::uint32_t access,std::uint64_t& handle);
+    std::uint32_t open_kmt_fence_section(std::uint64_t,std::shared_ptr<KmtNativeFence>&,std::uint32_t& access);
     std::uint64_t map_shared_table(GuestMemory&,std::u16string_view family,std::u16string_view generation,std::span<const std::uint8_t> bytes,bool writable,const std::function<void()>& publish={},std::u16string_view previous_generation={});
     std::uint64_t map_file_view(GuestMemory&,std::uint64_t handle,std::uint32_t access,std::uint64_t offset,std::uint64_t size,std::uint64_t address=0,bool dib=false,bool copy_override=false,bool replace_placeholder=false,const VirtualAddressRequirements* requirements=nullptr);
     std::uint64_t map_dib_section(GuestMemory&,std::uint64_t handle,std::uint32_t offset,std::uint64_t size,std::uint64_t& view);
@@ -2241,9 +2259,13 @@ private:
     std::uint64_t next_bitmap_template_{1};
     std::vector<std::uint8_t> dib_scratch_;
     std::uint64_t create_dib_bitmap(GuestMemory&,const GuestState&,std::uint32_t width,std::int32_t height,std::uint16_t bits_per_pixel,std::uint64_t section=0,std::uint32_t offset=0);
+    std::uint64_t create_dib_bitmap_with_storage(GuestMemory&,const GuestState&,std::uint32_t width,std::int32_t height,
+        std::uint16_t bits_per_pixel,std::uint32_t stride,std::uint64_t section,std::uint32_t offset,std::uint64_t external_bits);
+    std::optional<std::uint32_t> invoke_gdi_driver_surface(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     bool import_dib_bitmap(GuestMemory&,std::uint64_t handle);
     void export_dib_bitmap(GuestMemory&,std::uint64_t handle);
     std::shared_ptr<RasterSurface> raster_surface(GuestMemory&,std::uint64_t dc,bool writing=true);
+    std::shared_ptr<KmtPrimarySurface> kmt_desktop_primary(const std::array<std::uint32_t,4>* set_mode=nullptr,bool inspect=false);
     std::shared_ptr<RasterSurface> raster_for_target(GuestMemory&,std::uint64_t dc,std::uint64_t bitmap,bool writing);
     std::optional<std::uint32_t> invoke_script(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     void read_gdi_device_caps(std::uint64_t,unsigned,std::span<std::uint32_t>);
@@ -2511,7 +2533,7 @@ private:
     std::optional<std::uint32_t> invoke_avifil32(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_vtable_proxy(GuestState&, GuestMemory&, const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_version(GuestState&, GuestMemory&, const WindowsServiceDescriptor&);
-    std::shared_ptr<mlang::ConversionState> mlang_conversion_;
+    std::shared_ptr<WindowsLocaleState> windows_locale_;
     std::optional<std::uint32_t> invoke_locale(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_fonts(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> advance_font_enumeration(GuestState&,GuestMemory&,std::uint64_t);
@@ -2592,6 +2614,8 @@ private:
     std::uint32_t open_system_certificate_store(CertificateStore&,std::uint32_t location,const std::u16string& name,std::uint32_t flags);
     std::uint32_t persist_system_certificate_stores();
     std::optional<std::u16string> user_locale_override(std::uint32_t type);
+    unsigned automation_locale_mode();
+    automation::LocaleProfile automation_locale_profile(std::uint32_t lcid,bool no_user_override=false);
     std::uint32_t set_user_locale_overrides(const std::vector<std::pair<std::u16string,std::u16string>>& values,GuestMemory& memory);
     std::optional<bool> certificate_crl_revoked(std::uint64_t store,const std::vector<std::uint8_t>& issuer_der,const std::vector<std::uint8_t>& subject_der);
     std::u16string system_certificate_store_root(std::uint32_t location);
@@ -2607,9 +2631,14 @@ private:
     std::optional<std::uint32_t> invoke_mscms(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_mscms_transform(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     void kmt_wake_waiters();
+    bool kmt_shared_waits(bool ready_only) const;
+    void publish_gpu_signal_count();
     std::uint32_t kmt_process_offers(bool trim,std::array<std::uint64_t,5>& values);
     void kmt_cancel_queue(std::uint32_t);
     void kmt_release_packet(const GuiState::KmtWaiter&);
+    void kmt_release_sync_ref(std::uint64_t object);
+    void kmt_advance_present_history();
+    void kmt_cancel_redirected_presents(std::uint32_t device);
     std::uint32_t kmt_open_sync_handle(std::uint64_t,std::uint32_t);
     void kmt_close_sync_handle(GuestMemory&,std::uint32_t);
     void msvcp_ctype_vector(GuestState&,GuestMemory&,std::uint64_t output,bool legacy=false);
@@ -2877,6 +2906,8 @@ private:
     // 把宿主持有的記憶體（圖形 API 的映射緩衝等）映入客體位址空間：依配置粒度搜尋不衝突的位址，以 StableShared
     // 讓原生 MMU 直接別名。owner 隨映射保留，撤除映射（unmap）後才可能釋放；呼叫時所有 worker 須已停止。失敗回傳 0。
     std::uint64_t map_host_memory(GuestMemory& memory,std::shared_ptr<void> owner,std::span<std::uint8_t> bytes,bool checked=false);
+    std::uint64_t map_host_memory(GuestMemory& memory,std::shared_ptr<void> owner,std::span<std::uint8_t> bytes,
+                                  Permissions permissions,bool checked);
     // 客體小物件配置區：客體 malloc／free 常式的快速路徑與此處共用狀態頁、鎖及 chunk 格式。
     bool guest_heap_setup(GuestMemory& memory);
     bool guest_locale_lock_setup(GuestMemory& memory);

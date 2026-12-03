@@ -6,6 +6,14 @@
         const msvcp_streambuf::HostMemory mem{memory,bits};
         std::uint64_t result=self;
         switch(member->operation){
+        case Operation::Name:{
+            const auto copy=x86_?"??0" X64ARM_MSVC_STRING_CLASS("D") "QAE@ABV01@@Z":
+                                 "??0" X64ARM_MSVC_STRING_CLASS("D") "QEAA@AEBV01@@Z";
+            const auto label=mem.pointer(self)+msvcp_legacy_locale::name_offset(bits/8);
+            GuestCallback cb{resolve_service(service.family,copy,true,false).value,{input,label}};
+            cb.x86_register_arguments=x86_?1:0;
+            start_callbacks(state,memory,{std::move(cb)},Continuation::ReturnCallback);return {};
+        }
         case Operation::Adopt:
             mem.put_pointer(self,input);
             break;

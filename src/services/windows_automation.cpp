@@ -29,18 +29,18 @@ std::u16string string_value(const GuestMemory& memory,const Value& v){
     std::u16string text(static_cast<std::size_t>(bytes/2),0);for(std::size_t i=0;i<text.size();++i)text[i]=static_cast<char16_t>(memory.load(GuestAddress{pointer+2*i},16));return text;
 }
 std::uint64_t method(const GuestMemory& memory,std::uint64_t object,unsigned slot){const auto bits=memory.execution_mode()==ExecutionMode::X86?32U:64U;return memory.load(GuestAddress{memory.load(GuestAddress{object},static_cast<std::uint8_t>(bits))+slot*(bits/8)},static_cast<std::uint8_t>(bits));}
-std::uint32_t comparison(const GuestMemory& memory,Value left,Value right,std::uint32_t lcid,std::uint32_t flags){
+std::uint32_t comparison(const GuestMemory& memory,Value left,Value right,const auto& requested_locale,std::uint32_t flags){
     const bool lh=get(left,0,2)&0x8000U,rh=get(right,0,2)&0x8000U;put(left,0,2,get(left,0,2)&~0x8000U);put(right,0,2,get(right,0,2)&~0x8000U);
     const auto l=get(left,0,2),r=get(right,0,2);if(!valid_type(static_cast<std::uint16_t>(l),false) || !valid_type(static_cast<std::uint16_t>(r),false))return badtype;
     if(flags&~0x4004fU)return invalid;if(l==1 || r==1)return 3;if(l==10 || r==10)return l==10 && r==10?1:mismatch;
-    if(l==8 && r==8)return compare_strings(string_value(memory,left),string_value(memory,right),lcid,flags);
+    if(l==8 && r==8)return compare_strings(string_value(memory,left),string_value(memory,right),requested_locale().lcid,flags);
     if(l==8 || r==8){
         const bool swap=r==8;auto text=string_value(memory,swap?right:left);auto numeric=swap?left:right;const auto hard_string=swap?rh:lh,hard_numeric=swap?lh:rh;
         std::uint32_t result=2;
         if(get(numeric,0,2)==0)result=text.empty()?1:2;
         else if(!hard_string && !hard_numeric)result=2;
-        else if(hard_string && !hard_numeric){const auto formatted=format_number(number_string(numeric),lcid);if(!formatted)return invalid;result=compare_strings(text,*formatted,lcid,flags);}
-        else {std::uint32_t status=0;const auto parsed=parse_number(text,lcid,status);if(parsed){Value string_number{};put(string_number,0,2,8);if(hard_string)numeric={};result=number_compare(string_number,numeric,*parsed);}else if(status!=mismatch)return status;}
+        else if(hard_string && !hard_numeric){const auto profile=requested_locale();const auto formatted=format_number(number_string(numeric),profile);if(!formatted)return invalid;result=compare_strings(text,*formatted,profile.lcid,flags);}
+        else {std::uint32_t status=0;const auto parsed=parse_number(text,requested_locale(),status);if(parsed){Value string_number{};put(string_number,0,2,8);if(hard_string)numeric={};result=number_compare(string_number,numeric,*parsed);}else if(status!=mismatch)return status;}
         return swap && result<=2?2-result:result;
     }
     return number_compare(left,right);
@@ -65,7 +65,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_automation(GuestState& stat
     }
     if(!arg(0) || !arg(1))return done(invalid);const auto size=x86_?16U:24U;
     if(service.symbol=="VarCmp"){
-        try{return done(comparison(memory,read_value(memory,arg(0)),read_value(memory,arg(1)),static_cast<std::uint32_t>(arg(2)),static_cast<std::uint32_t>(arg(3))));}catch(const std::invalid_argument&){return done(mismatch);}catch(const std::range_error&){return done(overflow);}catch(const std::bad_alloc&){return done(nomemory);}
+        try{return done(comparison(memory,read_value(memory,arg(0)),read_value(memory,arg(1)),[&]{return automation_locale_profile(static_cast<std::uint32_t>(arg(2)));},static_cast<std::uint32_t>(arg(3))));}catch(const std::invalid_argument&){return done(mismatch);}catch(const std::range_error&){return done(overflow);}catch(const std::bad_alloc&){return done(nomemory);}
     }
     memory.check(GuestAddress{arg(0)},size,Access::Read);memory.check(GuestAddress{arg(0)},size,Access::Write);
     const bool copy=service.symbol=="VariantCopyInd",extended=service.symbol=="VariantChangeTypeEx";
@@ -138,7 +138,7 @@ std::optional<std::uint32_t> WindowsServices::resume_automation(GuestState& stat
                                 value={};put(value,0,2,11);put(value,8,2,*boolean?0xffff:0);return;
                             }
                         }
-                        const auto parsed=parse_number(std::move(text),static_cast<std::uint32_t>(load(16)),status);
+                        const auto parsed=parse_number(std::move(text),automation_locale_profile(static_cast<std::uint32_t>(load(16))),status);
                         if(parsed)decimal=*parsed;
                     };
                     prepare(left,left_text);if(!status && !unary)prepare(right,right_text);
@@ -168,16 +168,16 @@ std::optional<std::uint32_t> WindowsServices::resume_automation(GuestState& stat
                 std::optional<std::u16string> text;
                 if(from==0)text=std::u16string{};
                 else if(from==11 && (flags&0x12U))text=bool_string(get(source,8,2)!=0,lcid,flags&0x10U);
-                else if(from==7)text=format_date(std::bit_cast<double>(get(source,8,8)),lcid,flags);
-                else text=format_number(number_string(source),lcid);
+                else if(from==7)text=format_date(std::bit_cast<double>(get(source,8,8)),automation_locale_profile(lcid,(flags&4U)!=0),flags);
+                else text=format_number(number_string(source),automation_locale_profile(lcid,(flags&4U)!=0));
                 if(!text)status=invalid;
                 else {auto bytes=utf16_bytes(*text);bytes.resize(bytes.size()-2);const auto base=allocate_heap(memory,bytes.size()+10);if(!base)status=nomemory;else {memory.store(GuestAddress{base},32,0x52545342U);memory.store(GuestAddress{base+4},32,bytes.size());memory.write(GuestAddress{base+8},bytes);memory.store(GuestAddress{base+8+bytes.size()},16,0);put(out,8,width,base+8);}}
             }
             else if(from==8){
                 auto text=string_value(memory,source);
-                if(target==7){const auto date=parse_date(text,lcid,flags);if(!date)status=mismatch;else put(out,8,8,std::bit_cast<std::uint64_t>(*date));}
+                if(target==7){const auto date=parse_date(text,automation_locale_profile(lcid,(flags&4U)!=0),flags);if(!date)status=mismatch;else put(out,8,8,std::bit_cast<std::uint64_t>(*date));}
                 else if(const auto boolean=target==11?parse_bool(text,lcid,flags&0x10U):std::optional<bool>{};boolean)put(out,8,2,*boolean?0xffff:0);
-                else {const auto parsed=parse_number(std::move(text),lcid,status);if(parsed)status=number_convert(source,*parsed,target,out);}
+                else {const auto parsed=parse_number(std::move(text),automation_locale_profile(lcid,(flags&4U)!=0),status);if(parsed)status=number_convert(source,*parsed,target,out);}
             }
             else status=number_convert(source,{},target,out);
         }catch(const std::invalid_argument&){status=mismatch;}catch(const std::range_error&){status=overflow;}catch(const std::bad_alloc&){status=nomemory;}

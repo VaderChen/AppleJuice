@@ -1,3 +1,4 @@
+#include "mailslot_path.hpp"
 #include "file_name_expression.h"
 #include "ansi_codepage.hpp"
 #include "x64arm/windows_services.hpp"
@@ -203,7 +204,19 @@ std::optional<std::uint32_t> WindowsServices::invoke_file_open(GuestState& state
                 values[6]=memory.load(GuestAddress{extended+(x86_?20:24)},x86_?32:64);
             }
         } else for(unsigned i=0;i<values.size();++i)values[i]=frame(i);
+        // Win64 呼叫端只寫 DWORD 的低半部；A、W、CreateFile2 共用同一份已解碼的開檔契約。
+        for(const auto index:{1U,2U,4U,5U})values[index]=static_cast<std::uint32_t>(values[index]);
     }catch(const MemoryFault&){return invalid(87);}catch(const std::invalid_argument&){return invalid(123);}catch(const std::bad_alloc&){return invalid(8);}
+    if(!mailslot::server(guest_path).empty())try {
+        const auto share=static_cast<std::uint32_t>(values[2]);
+        if(values[4]!=3 || values[6] || (share&~7U))return invalid(87);
+        if(!(share&1U))return invalid(32);
+        std::uint64_t handle{};
+        const auto error=open_mailslot(guest_path,static_cast<std::uint32_t>(values[1]),
+            values[5]&0x40000000U?0U:0x20U,read_security_attributes(memory,values[3],x86_,false),nullptr,handle);
+        if(error)return invalid(error);
+        last_error_=0;frame.return_to(state,handle);return std::nullopt;
+    }catch(const MemoryFault&){return invalid(998);}catch(const SecurityDescriptorError& e){return invalid(e.code);}
     const bool null_device=windows_null_device(guest_path);
     if(null_device)guest_path=u"\\\\.\\NUL";
     if(service.family!="internal-nt-file") {
@@ -743,9 +756,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_file(GuestState& state,Gues
         else if((control || directory) && arg(1) && (runtime_.wait_objects.find(arg(1))==runtime_.wait_objects.end() || runtime_.wait_objects.at(arg(1)).kind!=WaitObject::Kind::Event))status=0xc0000008;
         else if(control)status=0xc0000010; // 現有一般檔案後端沒有裝置驅動程式的 IOCTL。
         else if(symbol=="NtSetInformationFile") {
-            const auto position_guard=runtime_.win_file_positions.at(found->second.object).lock();
+            const auto position_guard=u32(4)==27?std::shared_ptr<void>{}:runtime_.win_file_positions.at(found->second.object).lock();
             auto& file=found->second;const auto kind=u32(4),size=u32(3);const auto input=arg(2);
-            if(kind==39){
+            if(kind==27){
+                if(size<(x86_?4U:8U))status=0xc0000004U;
+                else if(!file.pipe || !file.pipe->mailslot() || !file.pipe->server())status=0xc0000010U;
+                else if(!(file.access&0x100U))status=0xc0000022U;
+                else {const auto timeout=memory.load(GuestAddress{input},x86_?32:64);
+                    status=file_io_status(file.pipe->set_mailslot_timeout(static_cast<std::int64_t>(memory.load(GuestAddress{timeout},64))));}
+            }else if(kind==39){
                 if(size<8)status=0xc0000004;
                 else {const auto error=set_file_valid_data(arg(0),memory.load(GuestAddress{input},64));status=error==1314?0xc0000061:nt_error(error);}
             }else if(kind==14){
@@ -776,7 +795,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_file(GuestState& state,Gues
                     std::vector<std::uint8_t> bytes(kind==1?18U:kind==5?12U:size);
                     const auto put=[&](unsigned offset,unsigned length,std::uint64_t value){for(unsigned n=0;n<length;++n)bytes.at(offset+n)=static_cast<std::uint8_t>(value>>(n*8));};
                     if(kind==3 || kind==7){put(0,8,space.total/space.allocation_unit);put(8,8,space.available/space.allocation_unit);if(kind==7)put(16,8,space.free/space.allocation_unit);put(kind==7?24:16,4,space.allocation_unit/space.sector_size);put(kind==7?28:20,4,space.sector_size);}
-                    else if(kind==4){const bool null_device=file.native && file.native->null_device();put(0,4,file.pipe?0x11U:null_device?0x15U:7U);put(4,4,file.pipe?0U:null_device?0x100U:0x20U);}
+                    else if(kind==4){const bool null_device=file.native && file.native->null_device();put(0,4,file.pipe?(file.pipe->mailslot()?0xcU:0x11U):null_device?0x15U:7U);put(4,4,file.pipe?0U:null_device?0x100U:0x20U);}
                     else if(kind==8)bytes.assign(properties.object_id.begin(),properties.object_id.end());
                     else {
                         // 與 Win32 volume 查詢共用虛擬卷名、裝置序號及檔案系統能力。
@@ -1107,7 +1126,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_file(GuestState& state,Gues
         else {
             switch (kind) {
             case 4:size=40;break;case 5:size=24;break;case 6:size=8;break;case 7:case 8:case 16:case 17:size=4;break;case 14:size=8;break;
-            case 9:size=8;break;case 18:size=104;break;case 22:size=32;break;case 34:size=56;break;case 35:size=8;break;case 59:size=24;break;
+            case 26:size=24;break;case 9:size=8;break;case 18:size=104;break;case 22:size=32;break;case 34:size=56;break;case 35:size=8;break;case 59:size=24;break;
             case 68:case 70:case 71:case 77:size=file_stat::size(kind);break;
             default:status=0xc0000003;break;
             }
@@ -1117,6 +1136,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_file(GuestState& state,Gues
             if (!status && capacity<size) status=0xc0000004;
             if (!status && (kind==4 || kind==18 || kind==34 || kind==35 || file_stat::size(kind)) && !(access&0x80U))status=0xc0000022;
             if (!status && standard && (kind==9 || kind==18))status=0xc0000010;
+            if(!status && kind==26){
+                if(standard || !found->second.pipe || !found->second.pipe->mailslot() || !found->second.pipe->server())status=0xc0000010U;
+                else if(!(access&0x80U))status=0xc0000022U;
+            }
             if (!status && kind==22 && (standard || !found->second.native))status=0xc0000010;
             if (!status && file_stat::size(kind) && (standard || found->second.pipe || (!found->second.native && !found->second.identity)))status=0xc0000010;
             if (!status && found!=files_.end() && found->second.native && !found->second.native->volume_device()) {
@@ -1147,7 +1170,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_file(GuestState& state,Gues
                 default:break; // 未提供 NT EA；一般映射檔案支援 byte alignment。
                 }
             };
-            if(kind==22){
+            if(kind==26){
+                MailslotInfo mail;
+                status=file_io_status(found->second.pipe->mailslot_info(mail));
+                if(status)bytes.clear();
+                else {store(0,32,mail.maximum);store(4,32,mail.quota);store(8,32,mail.next_size);store(12,32,mail.messages);store(16,64,static_cast<std::uint64_t>(mail.timeout));}
+            }else if(kind==22){
                 const auto listing=filesystem_.streams(*found->second.native);
                 if(listing.error){status=listing.error==8?0xc0000017U:listing.error==5?0xc0000022U:0xc0000001U;bytes.clear();}
                 else {bytes=stream_information_bytes(listing);if(bytes.size()>capacity){bytes.clear();status=0xc0000023U;}}

@@ -15,6 +15,10 @@
         id.fullscreen=false;return true;
     };
     const auto enter_graphics_fullscreen=[&](auto& id,const std::optional<GuiDisplayMode>& mode){
+        if(!id.fullscreen){
+            const auto directory=processes_ && runtime_.network.external_io?mapping_session():std::string{};
+            if(vidpn_fse_block(directory,{},directory.empty() && local_vidpn_fse_block(dxcore_)))return false;
+        }
         const auto found=gui_.windows.find(id.window);
         if(found==gui_.windows.end() || found->second.parent || found->second.show_command==2)return false;
         // 尚未顯示的頂層視窗：獨占全螢幕由圖形執行階段接管裝置視窗並把它顯示出來（Direct3D 9 的 CreateDevice／Reset 不要求

@@ -546,8 +546,13 @@ std::optional<unsigned> context_service_arguments(std::string_view symbol) noexc
     return std::nullopt;
 }
 // 持有者在其他 worker 上執行時，短暫等待通常比進協調者排隊便宜（Windows SRW 亦先自旋）；
-// 約 1～2 µs 後仍未釋放就交回協調者，不讓等待者佔住 worker。
-constexpr unsigned srw_spin_limit=512;
+// 自旋上限內仍未釋放就交回協調者，不讓等待者佔住 worker。
+// 上限 8192 圈（約 20～30 µs，使用者 2026-12-03 指定保留）：兩條忙碌執行緒互搶同一把短持有的鎖時，排隊一次要兩趟協調者往返
+//（取得排隊＋釋放喚醒），比多等幾微秒貴得多。X64ARM_PARALLEL_SRW_LONG_SPIN=0 回到 512 圈（約 1～2 µs）作對照。
+inline unsigned srw_spin_rounds() noexcept {
+    static const unsigned value=[] {const auto* setting=std::getenv("X64ARM_PARALLEL_SRW_LONG_SPIN");return setting && std::string_view(setting)=="0"?512U:8192U;}();
+    return value;
+}
 // worker 上本程序互斥鎖的無競爭取得／釋放（X64ARM_WORKER_LOCAL_MUTEX=0 關閉，回到每次交回協調者）。
 inline bool worker_local_mutex_enabled() noexcept {
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_WORKER_LOCAL_MUTEX");return !value || std::string_view(value)!="0";}();
@@ -707,7 +712,11 @@ static bool vulkan_worker_lifecycle_symbol(std::string_view symbol) noexcept {
     constexpr std::string_view names[]{"vkCreateRenderPass","vkCreateRenderPass2","vkCreateRenderPass2KHR","vkDestroyRenderPass",
         "vkCreateFramebuffer","vkDestroyFramebuffer","vkAllocateDescriptorSets","vkFreeDescriptorSets","vkGetImageSubresourceLayout",
         "vkCreateImageView","vkDestroyImageView","vkCreateBuffer","vkDestroyBuffer","vkBindBufferMemory","vkGetBufferMemoryRequirements",
-        "vkCreateBufferView","vkDestroyBufferView","vkCreateSampler","vkDestroySampler"};
+        "vkCreateBufferView","vkDestroyBufferView","vkCreateSampler","vkDestroySampler",
+        // 影像與查詢：同樣只讀參數、呼叫宿主、把結果寫回輸出指標。Detroit 提交執行緒每幀各約 2 次 CreateImage／DestroyImage／
+        // BindImageMemory／GetImageMemoryRequirements／GetQueryPoolResults／GetPhysicalDeviceFormatProperties（合計每秒約 450 次往返）。
+        "vkCreateImage","vkDestroyImage","vkBindImageMemory","vkGetImageMemoryRequirements","vkGetQueryPoolResults",
+        "vkGetPhysicalDeviceFormatProperties","vkGetPhysicalDeviceMemoryProperties"};
     return std::find(std::begin(names),std::end(names),symbol)!=std::end(names);
 }
 static bool vulkan_worker_symbol(std::string_view symbol) noexcept {
@@ -789,6 +798,39 @@ static bool dsound_worker_symbol(const WindowsServiceDescriptor& descriptor) noe
     if(!enabled || descriptor.family!="internal-dsound")return false;
     constexpr std::string_view names[]{"GetCurrentPosition","GetVolume","GetPan","GetFrequency","GetStatus","SetVolume","SetPan","SetFrequency"};
     return std::find(std::begin(names),std::end(names),descriptor.symbol)!=std::end(names);
+}
+// Vulkan 直通命令的 stub 分類（x64）：0 不是，1～10 見 vulkan_fast_command，11 是 vkUpdateDescriptorSets。stub 位址由固定的服務表決定，
+// 第一次查詢時解析一次；之後落在表的位址範圍外只多兩次比較。X64ARM_VULKAN_FAST_COMMANDS=0／X64ARM_VULKAN_FAST_DESCRIPTOR_UPDATE=0 或
+// X64ARM_TRACE_VULKAN 時個別停用。
+unsigned WindowsServices::vulkan_fast_stub_kind(std::uint64_t rip) const noexcept {
+    if(x86_)return 0;
+    struct Entry {std::uint64_t address;unsigned kind;};
+    static constexpr std::pair<std::string_view,unsigned> names[]={{"vkCmdBindPipeline",1},{"vkCmdBindVertexBuffers",2},{"vkCmdBindIndexBuffer",3},
+        {"vkCmdDrawIndexed",4},{"vkCmdDraw",5},{"vkCmdDrawIndexedIndirect",6},{"vkCmdBindDescriptorSets",7},
+        {"vkCmdSetStencilCompareMask",8},{"vkCmdSetStencilWriteMask",9},{"vkCmdSetStencilReference",10},{"vkUpdateDescriptorSets",11}};
+    static std::array<Entry,std::size(names)> table{};static std::uint64_t lowest=UINT64_MAX,highest=0;
+    static std::atomic<int> ready{0};static std::mutex table_mutex;
+    if(ready.load(std::memory_order_acquire)==0){
+        const std::lock_guard lock(table_mutex);
+        if(ready.load(std::memory_order_relaxed)==0){
+            const auto on=[](const char* name){const char* value=std::getenv(name);return !value || std::string_view(value)!="0";};
+            const bool tracing=std::getenv("X64ARM_TRACE_VULKAN")!=nullptr;
+            const bool commands=!tracing && on("X64ARM_VULKAN_FAST_COMMANDS"),descriptors=!tracing && on("X64ARM_VULKAN_FAST_DESCRIPTOR_UPDATE");
+            std::size_t n=0;
+            try{
+                for(const auto& [name,kind]:names){
+                    if(!(kind==11?descriptors:commands))continue;
+                    const auto address=resolve("vulkan-1.dll",name).value;
+                    if(!address)continue;
+                    table[n++]={address,kind};lowest=std::min(lowest,address);highest=std::max(highest,address);
+                }
+            }catch(...){n=0;}
+            ready.store(n?1:2,std::memory_order_release);
+        }
+    }
+    if(ready.load(std::memory_order_acquire)!=1 || rip<lowest || rip>highest)return 0;
+    for(const auto& entry:table)if(entry.address==rip)return entry.kind;
+    return 0;
 }
 bool WindowsServices::parallel_service(GuestAddress address) const noexcept {
     static const bool enabled=[] {const auto* setting=std::getenv("X64ARM_PARALLEL_SERVICES");return !setting || std::string_view(setting)!="0";}();
@@ -922,6 +964,20 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
             const auto stack=memory.native_window(GuestAddress{state.reg(Gpr::Rsp)},1);
             if(stack.data && stack.after>=8 && vulkan_worker_ready() &&
                vulkan_fast_descriptor_update(memory,state.reg(Gpr::Rcx),static_cast<std::uint32_t>(state.reg(Gpr::Rdx)),state.reg(Gpr::R8))){
+                std::uint64_t return_address=0;std::memcpy(&return_address,stack.data,8);
+                state.rip=GuestAddress{return_address};state.reg(Gpr::Rsp)+=8;state.rep_compare={};return true;
+            }
+        }
+    }
+    // Vulkan 繪製命令（x64）：同樣以 stub 位址辨識後直通（見 vulkan_fast_command）。X64ARM_VULKAN_FAST_COMMANDS=0 關閉。
+    // 這裡是常駐純量入口（vulkan_fast_scalar）交回後的後備路徑；vkUpdateDescriptorSets（kind 11）由上方區塊處理。
+    if(!x86_ && vulkan_ && !service_counts_enabled_){
+        if(const auto kind=vulkan_fast_stub_kind(state.rip.value);kind && kind!=11){
+            const std::shared_lock fast_mapping_guard(detail::parallel_mapping_mutex());
+            const auto stack=memory.native_window(GuestAddress{state.reg(Gpr::Rsp)},1);
+            if(stack.data && stack.after>=8 && vulkan_worker_ready() &&
+               vulkan_fast_command(memory,state.reg(Gpr::Rcx),state.reg(Gpr::Rdx),state.reg(Gpr::R8),state.reg(Gpr::R9),kind,
+                                   static_cast<const std::uint8_t*>(stack.data),stack.after)){
                 std::uint64_t return_address=0;std::memcpy(&return_address,stack.data,8);
                 state.rip=GuestAddress{return_address};state.reg(Gpr::Rsp)+=8;state.rep_compare={};return true;
             }
@@ -2034,7 +2090,7 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
                     continue;
                 }
                 if(attempt){detail::record_srw(detail::SrwEvent::WorkerTryFail);break;}
-                if(!spin || ++round>srw_spin_limit){detail::record_srw(detail::SrwEvent::WorkerDefer);return false;}
+                if(!spin || ++round>srw_spin_rounds()){detail::record_srw(detail::SrwEvent::WorkerDefer);return false;}
                 spin_pause();value=lock.load(std::memory_order_acquire);
             }
         }
@@ -2182,7 +2238,7 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
                     continue;
                 }
                 if(attempt){result=3;detail::record_srw(detail::SrwEvent::WorkerTryFail);break;}
-                if(!spin || ++round>srw_spin_limit){detail::record_srw(detail::SrwEvent::WorkerDefer);return false;}
+                if(!spin || ++round>srw_spin_rounds()){detail::record_srw(detail::SrwEvent::WorkerDefer);return false;}
                 spin_pause();value=lock.load(std::memory_order_acquire);
             }
         }

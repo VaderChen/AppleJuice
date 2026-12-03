@@ -1,0 +1,4 @@
+LIBRARY applejuice-cabinet-version.dll
+EXPORTS
+    GetDllVersion @1
+    DllGetVersion @2

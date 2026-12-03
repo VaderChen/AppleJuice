@@ -1,4 +1,6 @@
 #include "dwm_thumbnails.hpp"
+#include "gdi_driver_surfaces.hpp"
+#include "kmt_primary_surface.hpp"
 #include "ansi_codepage.hpp"
 #include "system_object_identity.hpp"
 #include "x64arm/windows_services.hpp"
@@ -474,6 +476,8 @@ std::uint32_t host_process_id() noexcept {
 }
 struct ProcessState {
     std::unique_ptr<DwmThumbnails> dwm_thumbnails;
+    std::unique_ptr<GdiDriverSurfaces> gdi_surfaces;
+    KmtPrimaryBinding primary;
     ProcessOptions options;
     std::uint32_t identity{1}, parent{};
     struct CrtWait {std::uint64_t handle{},status{};bool cwait{};};
@@ -534,6 +538,17 @@ DwmThumbnails* dwm_thumbnails(std::shared_ptr<ProcessState>& process, bool creat
         if (!process->dwm_thumbnails) process->dwm_thumbnails = std::make_unique<DwmThumbnails>();
     }
     return process ? process->dwm_thumbnails.get() : nullptr;
+}
+GdiDriverSurfaces* gdi_driver_surfaces(std::shared_ptr<ProcessState>& process, bool create) {
+    if (create) {
+        if (!process) process = std::make_shared<ProcessState>();
+        if (!process->gdi_surfaces) process->gdi_surfaces = std::make_unique<GdiDriverSurfaces>();
+    }
+    return process ? process->gdi_surfaces.get() : nullptr;
+}
+KmtPrimaryBinding& kmt_primary_binding(std::shared_ptr<ProcessState>& process){
+    if(!process)process=std::make_shared<ProcessState>();
+    return process->primary;
 }
 
 #if !defined(_WIN32)

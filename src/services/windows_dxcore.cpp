@@ -2,6 +2,11 @@
 #include "x64arm/windows_opengl.hpp"
 #include "x64arm/gpu_memory.hpp"
 #include "windows_display_identity.hpp"
+#include "adapter_clock.hpp"
+#include "kmt_tracked_workload.hpp"
+#include "kmt_present_data.hpp"
+#include "x64arm/shared_event.hpp"
+#include "vidpn_ownership.hpp"
 #include <algorithm>
 #include <array>
 #include <functional>
@@ -32,12 +37,80 @@ struct DXCoreState {
     struct Object {Kind kind{};std::uint32_t references{1};std::uint64_t factory{};std::vector<std::uint64_t> adapters;};
     std::map<std::uint64_t,Object> objects;
     std::map<Kind,std::uint64_t> tables;
+    std::map<std::uint32_t,kmt_tracked::Workload> tracked_workloads;
+    std::map<std::uint64_t,kmt_present_data::Bytes> kmt_present_data;
+    std::map<std::pair<std::uint32_t,std::uint32_t>,std::uint32_t> refresh_targets;
     std::uint64_t factory{},adapter{}; // 弱快取；最後一個 COM 參照釋放時一併清除。
     bool probed{};
     bool available{};
+    bool local_fse_block{};
+    std::unique_ptr<kmt_present_data::PresentHistory> present_history;
 };
+bool local_vidpn_fse_block(const std::shared_ptr<DXCoreState>& state){
+    return state && state->local_fse_block;
+}
+void set_local_vidpn_fse_block(std::shared_ptr<DXCoreState>& state,bool blocked){
+    if(!state && blocked)state=std::make_shared<DXCoreState>();
+    if(state)state->local_fse_block=blocked;
+}
+namespace kmt_present_data {
+Bytes* get(const std::shared_ptr<DXCoreState>& state, std::uint64_t resource) {
+    if (!state) return {};
+    const auto found = state->kmt_present_data.find(resource);
+    return found == state->kmt_present_data.end() ? nullptr : &found->second;
+}
+void ensure(std::shared_ptr<DXCoreState>& state, std::uint64_t resource) {
+    if (!state) state = std::make_shared<DXCoreState>();
+    state->kmt_present_data.try_emplace(resource);
+}
+void erase(const std::shared_ptr<DXCoreState>& state, std::uint64_t resource) {
+    if (state) state->kmt_present_data.erase(resource);
+}
+void set_refresh_target(std::shared_ptr<DXCoreState>& state,std::uint32_t adapter,std::uint32_t device,std::uint32_t refresh){
+    if(!state)state=std::make_shared<DXCoreState>();
+    state->refresh_targets.insert_or_assign(std::pair{adapter,device},refresh);
+}
+std::optional<std::uint32_t> refresh_target(const std::shared_ptr<DXCoreState>& state,std::uint32_t adapter,std::uint32_t device){
+    if(state){
+        const auto found=state->refresh_targets.find({adapter,device});
+        if(found!=state->refresh_targets.end())return found->second;
+    }
+    return {};
+}
+void erase_refresh_targets(const std::shared_ptr<DXCoreState>& state,std::uint32_t adapter,std::optional<std::uint32_t> device){
+    if(!state)return;
+    if(device){state->refresh_targets.erase({adapter,*device});return;}
+    auto it=state->refresh_targets.lower_bound({adapter,0});
+    while(it!=state->refresh_targets.end() && it->first.first==adapter)it=state->refresh_targets.erase(it);
+}
+PresentHistory* history(const std::shared_ptr<DXCoreState>& state){
+    return state?state->present_history.get():nullptr;
+}
+PresentHistory& ensure_history(std::shared_ptr<DXCoreState>& state){
+    if(!state)state=std::make_shared<DXCoreState>();
+    if(!state->present_history)state->present_history=std::make_unique<PresentHistory>();
+    return *state->present_history;
+}
+void PresentHistory::publish(HistoryTokens& completed){
+    if(completed.empty())return;
+    const bool notify=ready.empty();
+    ready.splice(ready.end(),completed);
+    while(ready.size()>history_limit)ready.pop_front();
+    if(notify && event)event->set(true);
+}
+}
+void release_kmt_context_workloads(const std::shared_ptr<DXCoreState>& state,std::uint32_t context){
+    if(state)std::erase_if(state->tracked_workloads,[&](const auto& item){return item.second.contexts.contains(context);});
+}
 std::span<const WindowsServiceDescriptor> dxcore_export_service_descriptors(){
-    static constexpr WindowsServiceDescriptor table[]{{"dxcore.dll","DXCoreCreateAdapterFactory",2}};return table;
+    static constexpr WindowsServiceDescriptor table[]{{"dxcore.dll","DXCoreCreateAdapterFactory",2},
+        {"gdi32.dll","D3DKMTCreateTrackedWorkload",1},{"win32u.dll","NtDxgkCreateTrackedWorkload",1},
+        {"gdi32.dll","D3DKMTDestroyTrackedWorkload",1},{"win32u.dll","NtDxgkDestroyTrackedWorkload",1},
+        {"gdi32.dll","D3DKMTUpdateTrackedWorkload",1},{"win32u.dll","NtDxgkUpdateTrackedWorkload",1},
+        {"gdi32.dll","D3DKMTGetAvailableTrackedWorkloadIndex",1},{"win32u.dll","NtDxgkGetAvailableTrackedWorkloadIndex",1},
+        {"gdi32.dll","D3DKMTGetTrackedWorkloadStatistics",1},{"win32u.dll","NtDxgkGetTrackedWorkloadStatistics",1},
+        {"gdi32.dll","D3DKMTResetTrackedWorkloadStatistics",1},{"win32u.dll","NtDxgkResetTrackedWorkloadStatistics",1}};
+    return table;
 }
 std::span<const WindowsServiceDescriptor> dxcore_object_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
@@ -58,6 +131,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_dxcore(GuestState& state,Gu
     const auto u32=[&](unsigned i){return static_cast<std::uint32_t>(arg(i));};
     const auto guid=[&](std::uint64_t at){Guid value{};memory.read(GuestAddress{at},value);return value;};
     const auto store_pointer=[&](std::uint64_t at,std::uint64_t value){memory.store(GuestAddress{at},bits,value);};
+    const std::lock_guard guard(graphics_mutex());
+#include "windows_kmt_tracked.inc"
     if(!dxcore_)dxcore_=std::make_shared<DXCoreState>();auto& bridge=*dxcore_;
     const auto create=[&](Kind kind,std::uint64_t factory){
         auto& table=bridge.tables[kind];

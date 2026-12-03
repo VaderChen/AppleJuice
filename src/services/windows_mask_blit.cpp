@@ -78,9 +78,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_mask_blit(GuestState& state
         if(const auto found=gui_.contexts.find(source);found!=gui_.contexts.end()){const auto m=gui_device_transform(found->second);if(m[1]!=0 || m[2]!=0)return fail(87);}
         std::array<double,6> points{};for(unsigned i=0;i<6;++i)points[i]=static_cast<std::int32_t>(memory.load(GuestAddress{arg(1)+i*4},32));
         GuestScratch scratch(*this,memory,state);const auto xform=scratch.allocate(24),saved=scratch.allocate(24);if(!xform || !saved)return fail(8);
-        const std::array<float,6> matrix{static_cast<float>((points[2]-points[0])/width),static_cast<float>((points[3]-points[1])/width),static_cast<float>((points[4]-points[0])/height),
-            static_cast<float>((points[5]-points[1])/height),static_cast<float>(points[0]),static_cast<float>(points[1])};
-        for(unsigned i=0;i<6;++i)memory.store(GuestAddress{xform+i*4},32,std::bit_cast<std::uint32_t>(matrix[i]));
+        const auto matrix=gui_parallelogram_transform(points,width,height);
+        for(unsigned i=0;i<6;++i)memory.store(GuestAddress{xform+i*4},32,std::bit_cast<std::uint32_t>(static_cast<float>(matrix[i])));
         const auto w=static_cast<std::uint64_t>(width),h=static_cast<std::uint64_t>(height);
         // 帶遮罩時先在來源空間準備 S AND 遮罩，目的地先清掉遮罩區再 OR 入，兩步都走同一個轉換。
         std::uint64_t mask_dc=0,masked=0;

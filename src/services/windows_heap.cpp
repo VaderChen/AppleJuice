@@ -1,5 +1,6 @@
 #include "x64arm/windows_services.hpp"
 #include "ldap_api.hpp"
+#include "msvcp_string_abi.hpp"
 #include "adsi_memory.hpp"
 #include "guest_heap_inspection.hpp"
 #include "guest_heap_layout.hpp"
@@ -266,7 +267,7 @@ bool WindowsServices::await_heap_service(GuestState& state,GuestMemory& memory,c
         "_tempnam","_wtempnam","tmpnam","_wtmpnam","tmpnam_s","_wtmpnam_s",
         "_create_locale","_wcreate_locale","_get_current_locale","_free_locale","__free_locale","_configthreadlocale",
         "__x64arm_create_locale_legacy","__x64arm_wcreate_locale_legacy","__x64arm_current_locale_legacy",
-        "__std_exception_copy","__std_exception_destroy","_dupenv_s","_wdupenv_s",
+        "__std_exception_copy","__std_exception_destroy",msvcp_string_abi::invalid_argument,"_dupenv_s","_wdupenv_s",
         "_putenv","_wputenv","_putenv_s","_wputenv_s",
         "RtlCreateProcessParameters","RtlCreateProcessParametersEx","RtlCreateProcessParametersWithTemplate","RtlDestroyProcessParameters",
         "NtCreateUserProcess","ZwCreateUserProcess",

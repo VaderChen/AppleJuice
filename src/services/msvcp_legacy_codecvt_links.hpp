@@ -27,15 +27,20 @@ inline int locale_kind(unsigned ver,std::string_view name){
     }
     return -1;
 }
-#define CVT_ID(T) {"?_Id_func@?$codecvt@" T "DH@std@@SAAAVid@locale@2@XZ","?_Id_func@?$codecvt@" T "DH@std@@SAAEAVid@locale@2@XZ"}
-inline constexpr Entry ids[]{CVT_ID("G"),CVT_ID("_W")};
-#undef CVT_ID
-inline constexpr std::array<std::string_view,2> cells{
-    "?id@?$codecvt@GDH@std@@2V0locale@2@A","?id@?$codecvt@_WDH@std@@2V0locale@2@A"};
-inline constexpr std::array<std::string_view,4> routines{"cvt_id80g","cvt_id80w","cvt_id90g","cvt_id90w"};
+struct FacetId {
+    std::string_view x86,x64,cell;
+    std::string_view routines[2];
+};
+inline constexpr FacetId ids[]{
+#define FACET_ID(tag,scope) {"?_Id_func@?$" scope "@std@@SAAAVid@locale@2@XZ", \
+                             "?_Id_func@?$" scope "@std@@SAAEAVid@locale@2@XZ", \
+                             "?id@?$" scope "@std@@2V0locale@2@A",{"facet_id80_" #tag,"facet_id90_" #tag}},
+#include "msvcp_legacy_facet_ids.inc"
+#undef FACET_ID
+};
 inline int id(unsigned ver,std::string_view symbol){
-    if((ver!=80 && ver!=90) || !symbol.starts_with("?_Id_func@?$codecvt@"))return -1;
-    for(unsigned i=0;i<2;++i)if(ids[i].x86==symbol || ids[i].x64==symbol)return static_cast<int>(i);
+    if((ver!=80 && ver!=90) || !symbol.starts_with("?_Id_func@?$"))return -1;
+    for(unsigned i=0;i<std::size(ids);++i)if(ids[i].x86==symbol || ids[i].x64==symbol)return static_cast<int>(i);
     return -1;
 }
 inline const Entry* file(unsigned ver,std::string_view symbol){

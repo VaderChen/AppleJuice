@@ -94,7 +94,7 @@ func (a *App) engineEnvironmentLocked() ([]string, error) {
 	}
 	environment = append(environment, "X64ARM_AUDIO_ENVIRONMENT="+spatial,
 		"X64ARM_PRESENTATION_OPTIONS="+a.presentationOptionsPath())
-	// 正常執行固定使用主螢幕桌面 1；只有測試才使用背景桌面。
+	// 正式版不指定螢幕（空值）；開發啟動固定主螢幕桌面 1；只有測試才使用背景桌面。
 	space := a.windowSpaceUUID
 	if !a.windowSpaceTesting && space != "" {
 		if current := nativeWindowSpaceUUID(); current != "" {

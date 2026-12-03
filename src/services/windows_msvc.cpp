@@ -82,8 +82,7 @@
 
 namespace x64arm {
 void WindowsServices::initialize_guest_msvcp90(GuestMemory& memory){
-    static const bool enabled=[] {const auto* v=std::getenv("X64ARM_GUEST_CPP_STRINGS");return !v || std::string_view(v)!="0";}();
-    const bool lowering=enabled && trace_services_.empty() && !startup_profile::enabled();
+    const bool lowering=msvcp90_string::lowering_enabled() && trace_services_.empty() && !startup_profile::enabled();
     const auto bytes=x86_?std::span<const std::uint8_t>{msvcp90_string::image_x86}:std::span<const std::uint8_t>{msvcp90_string::image_x64};
     const auto base=msvcp90_string::image_address(x86_);
     auto parsed=parse_pe_image(bytes,GuestAddress{base},true,memory.limit());
@@ -220,7 +219,8 @@ void WindowsServices::initialize_guest_msvcp90(GuestMemory& memory){
         image.export_names.emplace(pair.first,parsed.runtime.export_ordinals.at(parsed.runtime.export_names.at(std::string(pair.second))));
     // 程式與 unwind／匯出資料建立後唯讀，不會保存宿主指標或執行期可變狀態。
     for(auto& mapping:parsed.mappings)mapping.permissions=(mapping.permissions&permission(Access::Execute))?read_execute:permission(Access::Read);
-    for(auto name:{"guest_string_position_message","guest_string_length_message","guest_ctype_range_message"})
+    for(auto name:{"guest_string_position_message","guest_string_length_message","guest_ctype_range_message",
+                   "locale_name_shared","locale_name_small"})
         image.export_names.emplace(name,parsed.runtime.export_ordinals.at(parsed.runtime.export_names.at(name)));
     map_pe_image(memory,parsed);
     bind_pe_imports(memory,parsed,[&](const PeImport& item){return resolve_service(item.dll,item.symbol,true,false);});
@@ -552,7 +552,7 @@ std::span<const WindowsServiceDescriptor> msvc_service_descriptors(){
             for(unsigned k=0;k<4;++k)for(bool win32:{true,false})
                 all.push_back({msvcp_ctype_lifetime::deleters[k][!win32],dll,win32?1U:2U});
         }
-        for(std::string_view dll:{"msvcp60.dll","msvcp70.dll","msvcp71.dll","msvcp80.dll","msvcp90.dll","msvcp100.dll","msvcp110.dll","msvcp120.dll"}){
+        for(std::string_view dll:{"msvcp60.dll","msvcp70.dll","msvcp71.dll","msvcp80.dll","msvcp90.dll","msvcp100.dll","msvcp110.dll","msvcp120.dll","msvcp140.dll"}){
             const auto ver=msvcp_detail::stream_version(dll);
             for(const auto& entry:msvcp_classic::entries){
                 if(ver<entry.first || ver>entry.last)continue;
@@ -1317,7 +1317,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvc(GuestState& state,Gues
         throw_msvc_exception(state,memory,service,service.family=="msvcp60.dll"?MsvcExceptionKind::BadAlloc60:MsvcExceptionKind::BadAlloc);
         return {};
     }
-    if(detail::find_msvc_exception_export(service.family,service.symbol,x86_))return invoke_rtti(state,memory,service);
+    if(service.symbol==msvcp_string_abi::invalid_argument || detail::find_msvc_exception_export(service.family,service.symbol,x86_))
+        return invoke_rtti(state,memory,service);
     if((service.family=="msvcp100.dll" || service.family=="msvcp120.dll") && service.symbol.find("_Lockit@std@@")!=service.symbol.npos)return invoke_nt_native(state,memory,service);
     if(service.symbol.starts_with("?_Throw_C_error@") || service.symbol.starts_with("?_XGetLastError@") || service.symbol.starts_with("?generic_category@") || service.symbol.starts_with("?system_category@") || service.symbol.starts_with("?iostream_category@") || service.symbol.starts_with("?_Winerror_map@") || service.symbol.starts_with("?_Winerror_message@") || service.symbol.starts_with("?_Syserror_map@") || service.symbol.starts_with("?_Throw_future_error@") || service.symbol.starts_with("?_Rethrow_future_exception@"))return invoke_msvcp100(state,memory,service);
     // 只有 std 命名空間的自由函式使用這組拋出服務。類別的 _Xsgetn_s 等成員沿其 thiscall 版面派送。
@@ -1334,7 +1335,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvc(GuestState& state,Gues
        service.family==msvcp_classic::compact_default || service.family==msvcp_classic::deletion[!x86_])return invoke_msvcp100(state,memory,service);
 #include "msvcp_locimp_add_facet.inc"
     if(const auto id=msvcp_cvt_links::id(abi_version,symbol);id>=0){
-        const auto address=builtin_constant_address(service.family,msvcp_cvt_links::cells[static_cast<unsigned>(id)]);
+        const auto address=builtin_constant_address(service.family,msvcp_cvt_links::ids[id].cell);
         arg.return_to(state,address.value);return {};
     }
     const auto locale_kind=msvcp_cvt_links::locale_kind(abi_version,symbol);
@@ -1464,13 +1465,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvc(GuestState& state,Gues
                 memory.check(object,bits/8,Access::Write);
             }
             if(entry->method==Method::convert || entry->method==Method::counter_address){
-                if(modern_ids)count=msvcp100_data(msvcp_locale_ids::counter,true,service.family=="msvcp120.dll");
-                else{
-                    if(!runtime_.modules.contains(std::string(service.family))){
-                        std::vector<std::uint64_t> created;
-                        load_module(memory,utf8_to_utf16(service.family),0,created);
-                    }
-                    count=builtin_constant_address(service.family,msvcp_locale_ids::counter);
+                count=builtin_constant_address(service.family,msvcp_locale_ids::counter);
+                if(!memory.mapped(count)){
+                    std::vector<std::uint64_t> created;
+                    load_module(memory,utf8_to_utf16(service.family),0,created);
                 }
             }
             if(entry->method==Method::convert){

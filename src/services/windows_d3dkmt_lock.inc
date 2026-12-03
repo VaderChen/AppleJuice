@@ -38,8 +38,9 @@
                    ((flags&ignore_sync) && (flags&aperture)) || ((flags&alternate) && !(flags&aperture)))return finish(kmt_invalid);
                 if(!second && memory.load(GuestAddress{p+(x86_?32:40)},64))return finish(kmt_invalid);
                 if(allocation.backing && allocation.backing->decommitted)return finish(0xc01e0106U);
-                if(!allocation.owner || !allocation.backing || !allocation.backing->size)return finish(cant_lock);
+                if(!allocation.backing || !allocation.backing->size)return finish(cant_lock);
                 const auto& backing=*allocation.backing;
+                if(!allocation.owner && !is_kmt_primary_mapping(backing.section))return finish(cant_lock);
                 if(dev->second.offers.contains(allocation.entry))return finish(busy);
                 if(allocation.locks==UINT32_MAX)return finish(too_many);
                 if(allocation.locks && ((allocation.lock_flags&aperture) || (flags&aperture)))return finish(busy);

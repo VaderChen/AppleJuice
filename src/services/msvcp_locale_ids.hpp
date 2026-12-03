@@ -20,6 +20,27 @@ inline constexpr unsigned compact_classic_id(std::string_view name){
         if(name==classic_symbols[i])return i+1;
     return 0;
 }
+inline constexpr std::string_view deferred_symbols[]{
+    "?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A","?id@?$collate@_W@std@@2V0locale@2@A",
+    "?id@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A",
+    "?id@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A",
+    "?id@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A",
+    "?id@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@2V0locale@2@A",
+    "?id@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@2V0locale@2@A",
+    "?id@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A",
+    "?id@?$time_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@2V0locale@2@A",
+    "?id@?$codecvt@GDU_Mbstatet@@@std@@2V0locale@2@A",
+    "?id@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A",
+    "?id@?$time_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A","?id@?$ctype@G@std@@2V0locale@2@A"
+};
+inline constexpr std::string_view modern_symbol(std::string_view symbol,bool vc12){
+    if(vc12){
+        if(symbol=="?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A")return "?id@?$codecvt@DDH@std@@2V0locale@2@A";
+        if(symbol=="?id@?$codecvt@GDU_Mbstatet@@@std@@2V0locale@2@A")return "?id@?$codecvt@GDH@std@@2V0locale@2@A";
+        if(symbol=="?id@?$codecvt@_WDU_Mbstatet@@@std@@2V0locale@2@A")return "?id@?$codecvt@_WDH@std@@2V0locale@2@A";
+    }
+    return symbol;
+}
 inline constexpr bool locale_query(std::string_view name){
     return name.starts_with("?_Getcat@?$ctype@") || name.starts_with("?getloc@ios_base@") || name.starts_with("?_Getgloballocale@") ||
            name.starts_with("?_Setgloballocale@") || name.starts_with("?global@locale@") || name.starts_with("?classic@locale@");

@@ -5,6 +5,7 @@ struct RasterBlit {
     // 低八位是 ROP3；此旗標讓來源矩形在目的邏輯座標內重複取樣。
     static constexpr std::uint32_t repeat_source = 0x100;
     static constexpr std::uint32_t bilinear = 0x200, bicubic = 0x400;
+    static constexpr std::uint32_t preserve_destination_alpha = 0x800;
     std::uint32_t operation{0xcc},transparent{UINT32_MAX};
     GuiDraw brush;
 };

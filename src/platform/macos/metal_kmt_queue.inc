@@ -66,6 +66,10 @@ static dispatch_block_t kmt_submission_block(int rank,dispatch_block_t work){
     return dispatch_block_create_with_qos_class(DISPATCH_BLOCK_ENFORCE_QOS_CLASS,qos,
                                                std::clamp(rank-top,-15,0),work);
 }
+std::optional<bool> kmt_queue_event_support(){@autoreleasepool{
+    id<MTLDevice> device=MTLCreateSystemDefaultDevice();
+    return device && [device newSharedEvent] && [device newCommandQueue];
+}}
 KmtQueuePacket enqueue_kmt_barrier(std::span<const std::shared_ptr<void>> queues,bool at_submission,
                                   std::span<const int> ranks){@autoreleasepool{
     if(queues.empty() || (!ranks.empty() && queues.size()!=ranks.size()))return {};

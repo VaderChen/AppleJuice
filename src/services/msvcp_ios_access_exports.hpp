@@ -17,9 +17,11 @@ inline const auto& ios_access_bindings(){
             const auto base="@ios_base@std@@"+constant;
             const auto mut="@ios_base@std@@"+member;
             using msvcp_ios::Change;
-            const auto state_prefix="guest_iostate"+std::to_string(msvcp_ios::state_profile(version))+"_";
-            const auto change=[&](std::string name,std::string suffix,Change op,unsigned args){
-                out.emplace(MemberKey{version,std::move(name)},MemberBinding{state_prefix+suffix,args+unsigned(!x86),0,x86,{},op});
+            const auto change=[&](std::string name,std::string suffix,Change op,unsigned args,bool rethrow=false){
+                // 帶 rethrow 參數的入口可能在 catch 之外呼叫該版 CRT 的 terminate。
+                const auto profile_version=rethrow?version:msvcp_ios::state_profile(version);
+                const auto routine="guest_iostate"+std::to_string(profile_version)+"_"+suffix;
+                out.emplace(MemberKey{version,std::move(name)},MemberBinding{routine,args+unsigned(!x86),0,x86,{},op});
             };
             const auto state_members=[&](const std::string& owner,bool stream){
                 const auto declared=owner+member+"X";
@@ -27,7 +29,7 @@ inline const auto& ios_access_bindings(){
                     const auto op=stream?(merge?Change::SetStream:Change::ClearStream):(merge?Change::SetBase:Change::ClearBase);
                     const std::string method=merge?"?setstate":"?clear";
                     const std::string name=(stream?"stream_":"base_")+std::string(merge?"set":"clear");
-                    change(method+declared+"H_N@Z",name+"_rethrow",op,2);
+                    change(method+declared+"H_N@Z",name+"_rethrow",op,2,true);
                     change(method+declared+(version==60?"F@Z":"I@Z"),name,op,1);
                     if(!stream && version>=70)change(method+declared+"H@Z",name,op,1);
                 }

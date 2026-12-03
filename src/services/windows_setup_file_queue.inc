@@ -59,7 +59,7 @@
             }
         };
         // 安裝區段的 CopyFiles／DelFiles／RenFiles（逗號分隔的區段名稱；CopyFiles 的 @檔名 為單一檔案，目的為 DefaultDestDir）排入佇列。
-        const auto queue_install_section=[&](std::uint64_t queue,State::Handle& handle,std::uint64_t inf,State::Handle& layout,std::uint64_t layout_inf,const std::u16string& section,const std::u16string& root,std::uint32_t style){
+        const auto queue_install_section=[&](std::uint64_t queue,State::Handle& handle,std::uint64_t inf,State::Handle& layout,std::uint64_t layout_inf,const std::u16string& section,const std::u16string& root,std::uint32_t style,bool include_renames=true){
             for(const auto& row:section_rows(handle,section)){
                 if(row.empty())continue;const auto key=fold(row[0]);
                 for(std::size_t i=1;i<row.size();++i){
@@ -70,7 +70,7 @@
                             source_disk(layout,layout_inf,copy.file,copy);add_copy(queue,std::move(copy));
                         }else queue_copy_section(queue,root,handle,inf,layout,layout_inf,value,style);
                     }else if(key==u"delfiles")queue_path_section(queue,handle,inf,value,false);
-                    else if(key==u"renfiles")queue_path_section(queue,handle,inf,value,true);
+                    else if(include_renames && key==u"renfiles")queue_path_section(queue,handle,inf,value,true);
                 }
             }
         };

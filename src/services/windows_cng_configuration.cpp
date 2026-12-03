@@ -9,10 +9,12 @@
 // - BCryptOpenAlgorithmProvider 依同一份 Default 設定：登錄中已設定的介面若不含該演算法，回 STATUS_NOT_FOUND。
 #include "x64arm/windows_services.hpp"
 #include "x64arm/registry_store.hpp"
+#include "x64arm/windows_security_attributes.hpp"
 #include "x64arm/unicode.hpp"
 #include "registry_direct_write.hpp"
 #include "cng_algorithms.hpp"
 #include "cng_provider_buffer.hpp"
+#include "cng_config_notify.hpp"
 #include <algorithm>
 #include <functional>
 #include <optional>
@@ -99,6 +101,13 @@ void place(std::vector<std::u16string>& items,std::u16string_view name,std::uint
     items.insert(items.begin()+static_cast<std::ptrdiff_t>(at),std::u16string(name));
 }
 }
+std::vector<std::u16string> cng_config::storage_provider_names(const RegistryState& registry){
+    std::vector<std::u16string> names;
+    for(const auto& provider:registered_providers(registry)){
+        if(image_interface(provider.images[0],0x10001))names.push_back(provider.name);
+    }
+    return names;
+}
 bool WindowsServices::cng_function_enabled(std::u16string_view algorithm){
     // BCryptOpenAlgorithmProvider：Default 內容已在登錄設定該演算法所屬介面時，必須列在 Functions 中。
     const auto* entry=std::find_if(std::begin(cng_catalog::algorithms),std::end(cng_catalog::algorithms),[&](const auto& a){return same(a.name,algorithm);});
@@ -112,6 +121,46 @@ std::uint32_t WindowsServices::cng_configuration_call(GuestState& state,GuestMem
     const auto symbol=service.symbol;
     const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
     const auto u32=[&](unsigned i){return static_cast<std::uint32_t>(arg(i));};
+    if(symbol=="BCryptRegisterConfigChangeNotify"){
+        if(!arg(0))return invalid_parameter;
+        std::uint64_t event=0,token=0;
+        try{
+            memory.check(GuestAddress{arg(0)},unit,Access::Write);
+            if(registry_notifications_.size()>=128)return no_memory;
+            RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);
+            if(transaction.error)return access_denied;
+            RegistryNotification watch;watch.filter=cng_notify::persistent;watch.context=cng_notify::revision(runtime_.registry);
+            watch.snapshot=cng_notify::snapshot<decltype(watch.snapshot)>(runtime_.registry);
+            WaitObject object;object.kind=WaitObject::Kind::Event;object.manual_reset=true;object.maximum=1;object.access=0x1f0003U;
+            object.security_descriptor=synchronization_descriptor(memory,0).bytes;
+            event=runtime_.allocate_wait_handle();watch.event=event;
+            runtime_.wait_objects.emplace(event,std::move(object));
+            token=next_registry_notification_++;registry_notifications_.emplace(token,std::move(watch));
+            memory.store(GuestAddress{arg(0)},bits,event);return success;
+        }catch(const MemoryFault&){
+            if(token)registry_notifications_.erase(token);if(event)runtime_.wait_objects.erase(event);return invalid_parameter;
+        }catch(const std::bad_alloc&){
+            if(token)registry_notifications_.erase(token);if(event)runtime_.wait_objects.erase(event);return no_memory;
+        }
+    }
+    if(symbol=="BCryptUnregisterConfigChangeNotify"){
+        const auto handle=arg(0);
+        const auto supplied=runtime_.wait_objects.find(handle);
+        if(supplied==runtime_.wait_objects.end())return invalid_parameter;
+        const auto watch=std::find_if(registry_notifications_.begin(),registry_notifications_.end(),[&](const auto& item){
+            if(item.second.filter!=cng_notify::persistent)return false;
+            const auto event=runtime_.wait_objects.find(item.second.event);
+            return event!=runtime_.wait_objects.end() && cng_notify::same_event(runtime_,supplied->second,event->second);
+        });
+        if(watch==registry_notifications_.end())return invalid_parameter;
+        auto registration=registry_notifications_.extract(watch);
+        try{
+            if(close_wait_object(handle))return success;
+        }catch(const std::bad_alloc&){
+            registry_notifications_.insert(std::move(registration));return no_memory;
+        }
+        registry_notifications_.insert(std::move(registration));return invalid_parameter;
+    }
     const auto text=[&](std::uint64_t pointer)->std::optional<std::u16string>{if(!pointer)return std::nullopt;auto value=read_utf16(memory,GuestAddress{pointer},256);if(value.empty() || value.size()>=256)return std::nullopt;return value;};
     const auto pointer_at=[&](std::uint64_t at){return memory.load(GuestAddress{at},bits);};
     const auto accessible=[&](std::u16string probe,std::uint32_t desired){
@@ -126,12 +175,22 @@ std::uint32_t WindowsServices::cng_configuration_call(GuestState& state,GuestMem
         if(!accessible(root,access)){transaction.unchanged();return access_denied;}
         auto before=runtime_.registry;
         std::uint32_t status;
-        try{status=change(runtime_.registry,runtime_.system_filetime());}
+        try{
+            const auto now=runtime_.system_filetime();
+            status=change(runtime_.registry,now);
+            if(!status && runtime_.registry.keys!=before.keys){
+                // 發布到真實 Configuration 機碼的修改時間，同一時刻的建立／移除亦能喚醒其他程序。
+                ensure_key(runtime_.registry,u"\x02\\SYSTEM\\CurrentControlSet\\Control\\Cryptography\\Configuration",now);
+                const auto previous=cng_notify::revision(before);
+                runtime_.registry.modified_times[cng_notify::configuration]=std::max(now,previous==UINT64_MAX?previous:previous+1);
+            }
+        }
         catch(...){runtime_.registry=std::move(before);transaction.unchanged();throw;}
         if(!status && (runtime_.registry.keys.size()>65536 || runtime_.registry.bytes>64U*1024U*1024U))status=no_memory;
         if(status){runtime_.registry=std::move(before);transaction.unchanged();return status;}
         if(transaction.commit()){runtime_.registry=std::move(before);return access_denied;}
-        poll_registry_notifications(true,folded(root),5);return success;
+        // 寫入交易仍持有檔案鎖；從已提交的本地快照通知，不另開唯讀交易。
+        poll_registry_notifications(false,folded(root),5);return success;
     };
     const auto table_status=[&](std::uint32_t table)->std::uint32_t{return table==crypt_local?success:table==crypt_domain?not_supported:invalid_parameter;};
     // 共用大小查詢、呼叫者提供的緩衝區及 BCryptFreeBuffer 的單塊配置。

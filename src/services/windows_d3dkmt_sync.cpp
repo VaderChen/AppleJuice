@@ -5,6 +5,8 @@
 #include "x64arm/windows_services.hpp"
 #include "service_callback_task.hpp"
 #include "kmt_gpu_va_update.hpp"
+#include "kmt_native_fence.hpp"
+#include "kmt_present_data.hpp"
 #include <algorithm>
 
 namespace x64arm {
@@ -28,6 +30,8 @@ std::span<const WindowsServiceDescriptor> d3dkmt_sync_service_descriptors(){
         {"gdi32.dll","D3DKMTSubmitSignalSyncObjectsToHwQueue",1},{"gdi32.dll","D3DKMTSubmitWaitForSyncObjectsToHwQueue",1},
         {"gdi32.dll","D3DKMTSignalSynchronizationObject",1},{"gdi32.dll","D3DKMTSignalSynchronizationObject2",1},
         {"gdi32.dll","D3DKMTWaitForSynchronizationObject",1},{"gdi32.dll","D3DKMTWaitForSynchronizationObject2",1},
+        {"gdi32.dll","D3DKMTCreateNativeFence",1},{"win32u.dll","NtDxgkCreateNativeFence",1},
+        {"gdi32.dll","D3DKMTOpenNativeFenceFromNtHandle",1},{"win32u.dll","NtDxgkOpenNativeFenceFromNtHandle",1},
         {"gdi32.dll","D3DKMTCreateKeyedMutex",1},{"gdi32.dll","D3DKMTCreateKeyedMutex2",1},{"gdi32.dll","D3DKMTOpenKeyedMutex",1},{"gdi32.dll","D3DKMTOpenKeyedMutex2",1},
         {"gdi32.dll","D3DKMTDestroyKeyedMutex",1},{"gdi32.dll","D3DKMTAcquireKeyedMutex",1},{"gdi32.dll","D3DKMTAcquireKeyedMutex2",1},
         {"gdi32.dll","D3DKMTReleaseKeyedMutex",1},{"gdi32.dll","D3DKMTReleaseKeyedMutex2",1},
@@ -44,21 +48,26 @@ std::uint32_t WindowsServices::kmt_open_sync_handle(std::uint64_t object,std::ui
 void WindowsServices::kmt_close_sync_handle(GuestMemory& memory,std::uint32_t handle){
     const auto object=gui_.kmt_sync_handles.at(handle);
     auto& sync=gui_.kmt_sync_objects.at(object);
+    auto* fence=native_fence(sync);
+    if(fence)fence->access.erase(handle);
     sync.alias_devices.erase(handle);gui_.kmt_sync_handles.erase(handle);
     if(std::any_of(gui_.kmt_sync_handles.begin(),gui_.kmt_sync_handles.end(),[&](const auto& item){return item.second==object;}))return;
     if(sync.cpu_address)memory.unmap(GuestAddress{sync.cpu_address},GuestMemory::guest_page_size);
+    sync.cpu_address=0;
+    if(fence)std::atomic_ref(*fence->monitored_value()).store(UINT64_MAX,std::memory_order_release);
     sync.closed=true;
     if(!sync.gpu_refs)gui_.kmt_sync_objects.erase(object);
     std::erase_if(gui_.kmt_sync_shared,[&](const auto& item){return item.second==object;});
     kmt_wake_waiters();
 }
+void WindowsServices::kmt_release_sync_ref(std::uint64_t object){
+    const auto it=gui_.kmt_sync_objects.find(object);
+    if(it!=gui_.kmt_sync_objects.end() && --it->second.gpu_refs==0 && it->second.closed)
+        gui_.kmt_sync_objects.erase(it);
+}
 void WindowsServices::kmt_release_packet(const GuiState::KmtWaiter& w){
     if(!w.packet.gate)return;
-    for(const auto& [object,value]:w.targets){
-        const auto it=gui_.kmt_sync_objects.find(object);
-        if(it!=gui_.kmt_sync_objects.end() && --it->second.gpu_refs==0 && it->second.closed)
-            gui_.kmt_sync_objects.erase(it);
-    }
+    for(const auto& [object,value]:w.targets)kmt_release_sync_ref(object);
     w.packet.gate->open();
 }
 void WindowsServices::kmt_cancel_queue(std::uint32_t id){
@@ -66,6 +75,69 @@ void WindowsServices::kmt_cancel_queue(std::uint32_t id){
         if(std::find(w.queues.begin(),w.queues.end(),id)==w.queues.end())return false;
         kmt_release_packet(w);return true;
     });
+    publish_gpu_signal_count();
+}
+bool WindowsServices::kmt_shared_waits(bool ready_only) const {
+    if(const auto* history=kmt_present_data::history(dxcore_))for(const auto& [key,stream]:history->pending){
+        if(stream.empty())continue;
+        const auto& submission=stream.front();
+        const auto it=gui_.kmt_sync_objects.find(submission.fence);
+        if(it==gui_.kmt_sync_objects.end())continue;
+        const auto* fence=native_fence(it->second);
+        if(fence && fence->wake && (!ready_only || fence->value()>=submission.target))return true;
+    }
+    for(const auto& waiter:gui_.kmt_waiters){
+        if(waiter.signal || waiter.mutex || waiter.paging_update)continue;
+        if(ready_only && waiter.packet.gate && !waiter.packet.reached->load(std::memory_order_acquire))continue;
+        for(const auto& [object,value]:waiter.targets){
+            const auto it=gui_.kmt_sync_objects.find(object);
+            if(it==gui_.kmt_sync_objects.end())continue;
+            if(const auto* fence=native_fence(it->second);fence && fence->wake && (!ready_only || fence->value()>=value))
+                return true;
+        }
+    }
+    return false;
+}
+void WindowsServices::kmt_advance_present_history(){
+    auto* history=kmt_present_data::history(dxcore_);
+    if(!history)return;
+    kmt_present_data::HistoryTokens ready;
+    for(auto it=history->pending.begin();it!=history->pending.end();){
+        auto& stream=it->second;
+        const auto device=gui_.kmt_devices.find(it->first.first);
+        const bool removed=device==gui_.kmt_devices.end() ||
+            (device->second.gpu_failed && device->second.gpu_failed->load(std::memory_order_acquire));
+        while(!stream.empty()){
+            auto& submission=stream.front();
+            const auto fence=gui_.kmt_sync_objects.find(submission.fence);
+            if(!removed && fence!=gui_.kmt_sync_objects.end() && kmt_sync_value(fence->second)<submission.target)break;
+            if(!removed && (!submission.fence || fence!=gui_.kmt_sync_objects.end())){
+                if(auto* data=kmt_present_data::get(dxcore_,submission.resource))data->swap(submission.private_data);
+                ready.splice(ready.end(),submission.tokens);
+            }
+            if(submission.fence)kmt_release_sync_ref(submission.fence);
+            stream.pop_front();
+            --history->pending_count;
+        }
+        if(stream.empty())it=history->pending.erase(it);
+        else ++it;
+    }
+    history->publish(ready);
+}
+void WindowsServices::kmt_cancel_redirected_presents(std::uint32_t device){
+    auto* history=kmt_present_data::history(dxcore_);
+    if(!history)return;
+    auto it=history->pending.lower_bound({device,0});
+    while(it!=history->pending.end() && it->first.first==device){
+        for(const auto& submission:it->second)if(submission.fence)kmt_release_sync_ref(submission.fence);
+        history->pending_count-=it->second.size();
+        it=history->pending.erase(it);
+    }
+    publish_gpu_signal_count();
+}
+void WindowsServices::publish_gpu_signal_count(){
+    // 共用 fence 掛在既有 GPU 通知期限，活躍的 resident worker 也能收到跨程序訊號。
+    std::atomic_ref(gpu_signal_count_).store(gpu_signals_.size()+kmt_shared_waits(false),std::memory_order_relaxed);
 }
 void WindowsServices::kmt_wake_waiters(){
     bool signaled;
@@ -99,7 +171,7 @@ void WindowsServices::kmt_wake_waiters(){
                     if(target.type==1)target.set_value(1);
                     else if(target.type==2)target.set_value(std::min(target.maximum,target.value+1));
                     else if(target.type==4)target.notification->set(true);
-                    else target.set_value(w.rewind?value:std::max(value,target.value));
+                    else kmt_signal_value(target,value,w.rewind);
                 }
                 signaled=true;
             }else if(w.mutex){
@@ -110,7 +182,7 @@ void WindowsServices::kmt_wake_waiters(){
                 for(const auto& [object,value]:w.targets){
                     const auto it=gui_.kmt_sync_objects.find(object);
                     if(it==gui_.kmt_sync_objects.end() || (it->second.closed && (!w.packet.gate || it->second.queue_owned)) ||
-                       it->second.value>=value)++reached;
+                       kmt_sync_value(it->second)>=value)++reached;
                 }
                 if(w.any?!reached:reached!=w.targets.size())return false;
                 if(w.packet.gate)for(const auto& [object,value]:w.targets){
@@ -123,6 +195,20 @@ void WindowsServices::kmt_wake_waiters(){
             return true;
         });
     }while(signaled && !gui_.kmt_waiters.empty());
+    for(const auto& [object,sync]:gui_.kmt_sync_objects){
+        const auto* fence=native_fence(sync);
+        if(!fence)continue;
+        const auto current=fence->value();
+        std::uint64_t monitored=UINT64_MAX;
+        for(const auto& waiter:gui_.kmt_waiters){
+            if(waiter.packet.gate || !waiter.notification || waiter.mutex)continue;
+            for(const auto& [target,value]:waiter.targets)
+                if(target==object && value>current)monitored=std::min(monitored,value-1);
+        }
+        std::atomic_ref(*fence->monitored_value()).store(monitored,std::memory_order_release);
+    }
+    kmt_advance_present_history();
+    publish_gpu_signal_count();
 }
 std::optional<std::uint32_t> WindowsServices::invoke_d3dkmt_sync(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const auto name=service.symbol;
@@ -198,8 +284,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3dkmt_sync(GuestState& sta
                     const auto handle=static_cast<std::uint32_t>(m.load(GuestAddress{handles+i*4},32));const auto object=gui_.kmt_sync_handles.find(handle);
                     if(object==gui_.kmt_sync_handles.end())co_return finish(kmt_invalid);const auto& sync=gui_.kmt_sync_objects.at(object->second);
                     const auto owner=sync.handle_device(handle);
-                    if((owner && owner!=device) || (sync.type!=3 && sync.type!=5))co_return finish(kmt_invalid);
-                    const auto target=m.load(GuestAddress{values+i*8},64);if(sync.value>=target)++reached;waiter.targets.emplace_back(object->second,target);
+                    if((owner && owner!=device) || (sync.type!=3 && !kmt_monitored_fence(sync)))co_return finish(kmt_invalid);
+                    if(!kmt_fence_access(sync,handle,KmtNativeFence::wait))co_return finish(0xc0000022U);
+                    const auto target=m.load(GuestAddress{values+i*8},64);if(kmt_sync_value(sync)>=target)++reached;waiter.targets.emplace_back(object->second,target);
                 }
                 if(any?reached>0:reached==count){if(event)(void)nested_service(s,m,"kernel32.dll","SetEvent",{event});co_return finish(kmt_ok);}
                 // fence 等待持有自己的事件參照，呼叫者關閉原 handle 後仍可喚醒同一物件。
@@ -212,6 +299,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3dkmt_sync(GuestState& sta
                     co_return finish(kmt_no_memory);
                 }
                 gui_.kmt_waiters.push_back(std::move(waiter));
+                kmt_wake_waiters();
                 if(!event){
                     graphics_lock.unlock();
                     (void)co_await service_callback::call(resolve("kernel32.dll","WaitForSingleObject").value,{message,UINT32_MAX});
@@ -268,6 +356,99 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3dkmt_sync(GuestState& sta
     const auto handle_count=gui_.kmt_sync_handles.size()+gui_.kmt_mutex_handles.size();
     const auto new_handle=[&]{return gui_.next_kmt_sync+=4;};
     if(!p)return finish(kmt_invalid);
+    if(name.ends_with("CreateNativeFence") || name.ends_with("OpenNativeFenceFromNtHandle"))try{
+        using Fence=KmtNativeFence;
+        const bool create=name.ends_with("CreateNativeFence");
+        const auto word=[&](unsigned at){return static_cast<std::uint32_t>(memory.load(GuestAddress{p+at},32));};
+        // CREATE 的 Info 與 OPEN 的 NativeFenceMapping 皆為八位元組對齊。
+        constexpr unsigned info=8+Fence::private_size,create_mapping=info+24,open_mapping=24;
+        constexpr unsigned mapping_size=56;
+        const unsigned mapping_at=create?create_mapping:open_mapping;
+        const auto device=word(create?0U:unit),affinity=word(create?info+8:unit+4);
+        const auto selected=gui_.kmt_devices.find(device);
+        if(selected==gui_.kmt_devices.end() || affinity>1)return finish(kmt_invalid);
+        if(selected->second.gpu_failed && selected->second.gpu_failed->load(std::memory_order_acquire))return finish(0xc00002b6U);
+        if(handle_count>=4096)return finish(kmt_no_memory);
+        const auto flags=word(create?info+16:unit+8);
+        constexpr unsigned share_mask=Fence::shared|Fence::nt_security;
+        constexpr unsigned accepted=share_mask|Fence::no_signal|Fence::no_wait|Fence::no_gpu_access;
+        if((flags&(Fence::no_signal|Fence::no_wait))==(Fence::no_signal|Fence::no_wait))return finish(kmt_invalid);
+        if(flags&~accepted)return finish(kmt_not_supported);
+        const unsigned output=create?4U:unit+12;
+        memory.check(GuestAddress{p+output},4,Access::Write);
+        memory.check(GuestAddress{p+mapping_at},mapping_size,Access::Write);
+
+        std::shared_ptr<Fence> fence;
+        auto access=kmt_native_access(flags);
+        if(create){
+            if(word(info+80) || word(info+112) || ((flags&share_mask) && (flags&share_mask)!=share_mask))return finish(kmt_invalid);
+            if(word(info+12))return finish(word(info+12)==1?kmt_not_supported:kmt_invalid);
+            fence=std::make_shared<Fence>();
+            fence->flags=flags;
+            memory.read(GuestAddress{p+8},fence->private_data);
+            fence->object=gui_.next_kmt_object++;
+            const auto value=memory.load(GuestAddress{p+info},64);
+            if(flags&Fence::shared){
+                if(const auto status=create_kmt_fence_section(memory,fence,value))return finish(status);
+            }else if(flags&Fence::no_gpu_access){
+                auto host=std::make_shared<std::array<std::uint64_t,2*Fence::page_size/8>>();
+                fence->storage={host,{reinterpret_cast<std::uint8_t*>(host->data()),sizeof(*host)},0};
+            }else{
+                fence->storage=make_kmt_fence_storage(2*Fence::page_size);
+                if(!fence->storage.owner)return finish(kmt_not_supported);
+            }
+            if(!(flags&Fence::shared)){
+                std::construct_at(fence->current_value(),value);
+                std::construct_at(fence->monitored_value(),UINT64_MAX);
+                if(fence->storage.gpu_address)fence->monitor_address=fence->storage.gpu_address+Fence::page_size;
+            }
+        }else{
+            std::uint32_t granted{};
+            if(const auto status=open_kmt_fence_section(memory.load(GuestAddress{p},bits),fence,granted))return finish(status);
+            if((flags&Fence::no_gpu_access) && !(fence->flags&Fence::no_gpu_access))return finish(kmt_not_supported);
+            access&=granted;
+            memory.check(GuestAddress{p+open_mapping+mapping_size},Fence::private_size,Access::Write);
+        }
+
+        // NT handle 持有儲存；最後一個 KMT handle 關閉時只解除該程序的 CPU view。
+        const auto [slot,added]=gui_.kmt_sync_objects.try_emplace(fence->object);
+        auto& sync=slot->second;
+        const bool needs_view=added || sync.closed;
+        std::uint64_t view=sync.cpu_address;
+        std::uint32_t handle{};
+        try{
+            if(needs_view){
+                // 直接建立唯讀共享頁，讓最大權限也不包含寫入。
+                view=map_host_memory(memory,fence,fence->storage.memory.first(Fence::page_size),permission(Access::Read),false);
+                if(!view)throw std::bad_alloc{};
+            }
+            handle=kmt_open_sync_handle(fence->object,device);
+            fence->access.emplace(handle,access);
+            const auto gpu=fence->storage.gpu_address;
+            memory.fill(GuestAddress{p+mapping_at},0,mapping_size);
+            memory.store(GuestAddress{p+mapping_at},bits,view);
+            memory.store(GuestAddress{p+mapping_at+8},64,gpu);
+            memory.store(GuestAddress{p+mapping_at+16},64,fence->monitor_address);
+            if(!create)memory.write(GuestAddress{p+open_mapping+mapping_size},fence->private_data);
+            memory.store(GuestAddress{p+output},32,handle);
+            if(needs_view){
+                sync.type=Fence::type;
+                sync.backing=fence;
+                sync.cpu_address=view;
+                sync.gpu_address=fence->storage.gpu_address;
+                sync.mapped_value=fence->current_value();
+                sync.value=std::atomic_ref(*sync.mapped_value).load(std::memory_order_acquire);
+                sync.closed=false;
+            }
+        }catch(...){
+            if(handle){fence->access.erase(handle);sync.alias_devices.erase(handle);gui_.kmt_sync_handles.erase(handle);}
+            if(added)gui_.kmt_sync_objects.erase(slot);
+            if(needs_view && view)memory.unmap(GuestAddress{view},Fence::page_size);
+            throw;
+        }
+        return finish(kmt_ok);
+    }catch(const MemoryFault&){return finish(0xc0000005U);}
+     catch(const std::bad_alloc&){return finish(kmt_no_memory);}
     try{
         if(name=="NtGdiDdDDIMarkDeviceAsError"){
             const auto device=gui_.kmt_devices.find(static_cast<std::uint32_t>(memory.load(GuestAddress{p},32)));
@@ -364,10 +545,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3dkmt_sync(GuestState& sta
                 const auto found=gui_.kmt_sync_handles.find(static_cast<std::uint32_t>(memory.load(GuestAddress{handles+i*4},32)));if(found==gui_.kmt_sync_handles.end())return finish(kmt_invalid);
                 const auto& sync=gui_.kmt_sync_objects.at(found->second);
                 const auto owner=sync.handle_device(found->first);
-                if((owner && owner!=device) || sync.queue_owned || (sync.type!=3 && sync.type!=5))return finish(kmt_invalid);
+                if((owner && owner!=device) || sync.queue_owned || (sync.type!=3 && !kmt_monitored_fence(sync)))return finish(kmt_invalid);
+                if(!kmt_fence_access(sync,found->first,KmtNativeFence::signal))return finish(0xc0000022U);
                 updates.emplace_back(found->second,memory.load(GuestAddress{values+i*8},64));
             }
-            for(const auto& [object,value]:updates){auto& sync=gui_.kmt_sync_objects.at(object);sync.set_value(rewind?value:std::max(sync.value,value));}
+            for(const auto& [object,value]:updates)kmt_signal_value(gui_.kmt_sync_objects.at(object),value,rewind);
             kmt_wake_waiters();return finish(kmt_ok);
         }
         if(name.starts_with("D3DKMTCreateKeyedMutex")){

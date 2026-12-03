@@ -2,6 +2,8 @@
 #include "x64arm/windows_services.hpp"
 #include "windows_file_copy.hpp"
 #include "default_pipe_acl.hpp"
+#include "mailslot_path.hpp"
+#include "x64arm/windows_default_environment.hpp"
 #include "service_callback_task.hpp"
 #include "x64arm/windows_security_attributes.hpp"
 #include "x64arm/security_access.hpp"
@@ -476,6 +478,10 @@ void WindowsServices::poll_file_io(GuestMemory &memory, bool scheduler_poll) {
                 }
             }
         }
+        if(io.result.pending && io.kind==PendingFileIo::Kind::Read && file!=files_.end() && file->second.pipe && file->second.pipe->mailslot()){
+            if(runtime_.clock_ticks>=io.mailslot_deadline)io.result={0,121};
+            else io.pipe_poll_deadline=std::min(io.pipe_poll_deadline,io.mailslot_deadline);
+        }
         if (io.result.pending && io.immediate && io.kind != PendingFileIo::Kind::Lock)
             io.result = {0, io.kind == PendingFileIo::Kind::Connect ? 536U : 232U};
         if (io.result.pending)
@@ -501,7 +507,7 @@ void WindowsServices::poll_file_io(GuestMemory &memory, bool scheduler_poll) {
 // I/O 次數記帳只在協調者路徑累計。回傳 false 表示交回協調者。
 bool WindowsServices::pipe_peek_worker(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);
-    const auto file=files_.find(arg(0));if(file==files_.end() || !file->second.pipe)return false;
+    const auto file=files_.find(arg(0));if(file==files_.end() || !file->second.pipe || file->second.pipe->mailslot())return false;
     const auto capacity=static_cast<std::uint32_t>(arg(2));if(capacity>output_limit)return false;
     for(unsigned i=3;i<6;++i)if(arg(i))memory.check(GuestAddress{arg(i)},4,Access::Write);
     const auto count=arg(1)?capacity:0U;memory.check(GuestAddress{arg(1)},count,Access::Write);
@@ -773,6 +779,40 @@ std::optional<std::uint32_t> WindowsServices::invoke_legacy_file(GuestState& ent
             co_return done(static_cast<std::uint32_t>(handle));
         });
 }
+std::uint32_t WindowsServices::open_mailslot(std::u16string path,std::uint32_t rights,std::uint32_t mode,
+                                             CreationSecurity attributes,const MailslotInfo* create,std::uint64_t& result) try {
+    auto node=mailslot::server(path);
+    if(node.empty())return 123;
+    if(node!=u"."){
+        if(create)return 123;
+        if(!mailslot::equal_ascii(node,guest_computer_name) && !mailslot::equal_ascii(node,u"localhost"))return 53;
+        path.replace(2,node.size(),u".");
+    }
+    if(!runtime_.network.external_io)return 50;
+    if(!file_table_has_room(files_.size()))return 8;
+    if(rights&0x1000000U)return 1314;
+    NamedPipe::Opened opened;
+    if(create){
+        auto bytes=object_security_descriptor(std::move(attributes.descriptor),true,true);
+        opened=NamedPipe::create_mailslot(mapping_session(),path,create->quota,create->maximum,create->timeout,bytes);
+        rights=security::mapped_access(rights,pipe_access_mapping);
+    }else{
+        opened=NamedPipe::open(mapping_session(),path,0,{},0,
+            [&](const auto& stored){return object_security_access(stored,rights,pipe_access_mapping);});
+        rights=opened.access;
+    }
+    if(opened.error)return opened.error;
+    FileHandle file;file.pipe=std::move(opened.pipe);file.pipe_mode=2;file.mode=mode;
+    file.access=rights;file.path=utf16_to_utf8(path);file.bytes=std::make_shared<const std::vector<std::uint8_t>>();
+    const auto handle=runtime_.allocate_wait_handle();file.object=handle;
+    try{
+        runtime_.win_file_positions.emplace(handle,0);
+        files_.emplace(handle,std::move(file));
+        if(attributes.inherit)runtime_.handle_flags[handle]=1;
+    }catch(...){files_.erase(handle);runtime_.win_file_positions.erase(handle);runtime_.handle_flags.erase(handle);throw;}
+    result=handle;return 0;
+}catch(const SecurityDescriptorError& e){return e.code;}catch(const std::bad_alloc&){return 8;}
+
 std::optional<std::uint32_t> WindowsServices::invoke_file_io(GuestState &state, GuestMemory &memory,
                                                              const WindowsServiceDescriptor &service,const FileOpenArguments* arguments) {
     if(service.symbol=="CallNamedPipeA" || service.symbol=="CallNamedPipeW")return invoke_call_named_pipe(state,memory,service);
@@ -798,7 +838,33 @@ std::optional<std::uint32_t> WindowsServices::invoke_file_io(GuestState &state, 
     };
     if ((symbol == "CancelIo" || symbol == "CancelIoEx") && runtime_.network.sockets.contains(arg(0)))
         return invoke_network_extension(state, memory, service);
-    if (symbol == "CreatePipe") {
+    if(symbol.starts_with("CreateMailslot")){
+        std::uint32_t error{};
+        try{
+            const auto path=symbol.ends_with('W')?read_utf16(memory,GuestAddress{arg(0)},32768):ansi_to_utf16(read_ansi(memory,arg(0),32768));
+            MailslotInfo create;create.maximum=u32(1);create.timeout=u32(2)==UINT32_MAX?INT64_MAX:-std::int64_t{u32(2)}*10000;
+            error=open_mailslot(path,0x1f0189U,0,read_security_attributes(memory,arg(3),x86_),&create,result);
+        }catch(const MemoryFault&){error=998;}catch(const SecurityDescriptorError& e){error=e.code;}
+        if(error){last_error_=error;result=x86_?UINT32_MAX:UINT64_MAX;}
+    }else if(symbol=="GetMailslotInfo" || symbol=="SetMailslotInfo"){
+        const auto file=files_.find(arg(0));MailslotInfo info;
+        if(file==files_.end())fail(6);
+        else if(!file->second.pipe || !file->second.pipe->mailslot() || !file->second.pipe->server())fail(1);
+        else if(symbol=="SetMailslotInfo"){
+            if(!(file->second.access&0x100U))fail(5);
+            else if(const auto error=file->second.pipe->set_mailslot_timeout(u32(1)==UINT32_MAX?INT64_MAX:-std::int64_t{u32(1)}*10000))fail(error);
+            else result=1;
+        }else if(!(file->second.access&0x80U))fail(5);
+        else if(const auto error=file->second.pipe->mailslot_info(info))fail(error);
+        else try{
+            const auto milliseconds=(info.timeout==-1 || info.timeout==INT64_MAX)?UINT32_MAX:static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                (info.timeout<0?0U-static_cast<std::uint64_t>(info.timeout):static_cast<std::uint64_t>(info.timeout))/10000,UINT32_MAX-1));
+            std::array<std::uint32_t,4> values{info.maximum,info.next_size,info.messages,milliseconds};
+            for(unsigned i=0;i<values.size();++i)if(arg(i+1))memory.check(GuestAddress{arg(i+1)},4,Access::Write);
+            for(unsigned i=0;i<values.size();++i)if(arg(i+1))memory.store(GuestAddress{arg(i+1)},32,values[i]);
+            result=1;
+        }catch(const MemoryFault&){fail(998);}
+    }else if (symbol == "CreatePipe") {
         if (!arg(0) || !arg(1))
             fail(87);
         else if (!runtime_.network.external_io)
@@ -955,6 +1021,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_file_io(GuestState &state, 
         if (file == files_.end() || (symbol == "WaitCommEvent" && !file->second.serial) ||
             (!file->second.pipe && !((file->second.serial || file->second.hid) && serial_operation) && !generic))
             fail(6);
+        else if(file->second.pipe && file->second.pipe->mailslot() && symbol.find("NamedPipe")!=symbol.npos)fail(1);
         else if (symbol == "GetNamedPipeClientProcessId" || symbol == "GetNamedPipeServerProcessId") {
             if (!arg(1))
                 fail(87);
@@ -1122,6 +1189,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_file_io(GuestState &state, 
                 const bool reading = io.kind == PendingFileIo::Kind::Read || io.kind == PendingFileIo::Kind::Transact,
                            writing = io.kind == PendingFileIo::Kind::Write || io.kind == PendingFileIo::Kind::Transact;
                 std::uint32_t error = 0;
+                if(file->second.pipe && file->second.pipe->mailslot() && io.kind==PendingFileIo::Kind::Read){
+                    MailslotInfo info;
+                    if(!file->second.pipe->mailslot_info(info)){
+                        const auto now=runtime_.clock_ticks;
+                        const auto absolute=info.timeout>0 && info.timeout!=INT64_MAX?runtime_.system_filetime():0;
+                        const auto interval=info.timeout<0?0U-static_cast<std::uint64_t>(info.timeout):
+                            static_cast<std::uint64_t>(info.timeout)>absolute?static_cast<std::uint64_t>(info.timeout)-absolute:0;
+                        io.mailslot_deadline=info.timeout==-1 || info.timeout==INT64_MAX || interval>UINT64_MAX-now?UINT64_MAX:now+interval;
+                    }
+                }
                 if (pending_file_io_.size()>=1024)
                     error = 8;
                 else if (file->second.serial && (io.kind == PendingFileIo::Kind::CommEvent && !io.output))

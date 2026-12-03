@@ -1,5 +1,6 @@
 #include "builtin_pe_images.hpp"
 #include "guest_atl_thunk_code.hpp"
+#include "guest_cabinet_version_code.hpp"
 #include "guest_comcat_code.hpp"
 #include "guest_ddraw_clipper_code.hpp"
 #include "guest_dciman_code.hpp"
@@ -20,6 +21,7 @@
 #include "guest_vcomp_legacy_code.hpp"
 #include "guest_vcomp_vector_code.hpp"
 #include "guest_vccorlib140_code.hpp"
+#include "guest_vc_strstream_code.hpp"
 #include "guest_winrt_property_code.hpp"
 #include "guest_winrt_streams_code.hpp"
 #include "guest_wing_code.hpp"
@@ -64,7 +66,13 @@ VCOMP_IMAGE(vc11,vcomp_vector,"vcomp110.dll")
 VCOMP_IMAGE(vc12,vcomp_vector,"vcomp120.dll")
 #undef VCOMP_IMAGE
 const std::array images{BuiltinImage{"atlthunk.dll",atl_thunk::image_x86,atl_thunk::image_x64},
+    BuiltinImage{"applejuice-strstream60.dll",vc_strstream::vc60_x86,vc_strstream::vc60_x64},
+    BuiltinImage{"applejuice-strstream70.dll",vc_strstream::vc70_x86,{}},
+    BuiltinImage{"applejuice-strstream71.dll",vc_strstream::vc71_x86,{}},
+    BuiltinImage{"applejuice-strstream80.dll",vc_strstream::vc80_x86,vc_strstream::vc80_x64},
+    BuiltinImage{"applejuice-strstream90.dll",vc_strstream::vc90_x86,vc_strstream::vc90_x64},
     BuiltinImage{"applejuice-cm-range.dll",cm_range::image_x86,cm_range::image_x64},
+    BuiltinImage{"applejuice-cabinet-version.dll",cabinet_version::image_x86,cabinet_version::image_x64},
     BuiltinImage{"applejuice-ddraw.dll",ddraw_clipper::image_x86,ddraw_clipper::image_x64},
     BuiltinImage{"dciman32.dll",dciman::image_x86,dciman::image_x64},
     BuiltinImage{"applejuice-executive.dll",executive_list::image_x86,executive_list::image_x64},

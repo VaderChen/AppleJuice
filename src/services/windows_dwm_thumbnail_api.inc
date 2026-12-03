@@ -1,9 +1,48 @@
         else if (symbol == "DwmRegisterThumbnail" || symbol == "DwmUpdateThumbnailProperties" ||
-                 symbol == "DwmUnregisterThumbnail" || symbol == "DwmQueryThumbnailSourceSize") {
+                 symbol == "DwmUnregisterThumbnail" || symbol == "DwmQueryThumbnailSourceSize" ||
+                 symbol == "DwmSetIconicThumbnail" || symbol == "DwmInvalidateIconicBitmaps" ||
+                 (symbol == "DwmSetWindowAttribute" && (d(1)==7 || d(1)==10))) {
 #include "windows_dwm_thumbnail_render.inc"
             constexpr std::uint32_t invalid = 0x80070057U;
             result = [&]() -> std::uint32_t {
               try {
+                if(symbol=="DwmSetWindowAttribute" || symbol=="DwmSetIconicThumbnail" || symbol=="DwmInvalidateIconicBitmaps"){
+                    const auto window=gui_.windows.find(arg(0));
+                    if(window==gui_.windows.end() || window->second.destroying)return 0x80070578U;
+                    if(symbol=="DwmSetWindowAttribute"){
+                        if(!arg(2) || d(3)!=4)return invalid;
+                        const bool enabled=memory.load(GuestAddress{arg(2)},32)!=0;
+                        auto& thumbnails=*dwm_thumbnails(processes_,true);
+                        auto& iconic=thumbnails.iconic[arg(0)];
+                        auto& value=d(1)==7?iconic.forced:iconic.supplied;
+                        if(value!=enabled){
+                            value=enabled;
+                            iconic.invalidate();
+                            if(auto* presenter=dynamic_cast<DwmThumbnailPresenter*>(native_gui_.get()))
+                                presenter->set_dock_thumbnail(arg(0),nullptr,false);
+                            if(!iconic.forced && !iconic.supplied)thumbnails.iconic.erase(arg(0));
+                            dwm_refresh(thumbnails,true);
+                        }else if(!iconic.forced && !iconic.supplied)thumbnails.iconic.erase(arg(0));
+                        return 0;
+                    }
+                    auto* thumbnails=dwm_thumbnails(processes_);
+                    if(!thumbnails || !thumbnails->iconic.contains(arg(0)))return symbol=="DwmInvalidateIconicBitmaps"?0U:invalid;
+                    auto& iconic=thumbnails->iconic.at(arg(0));
+                    if(symbol=="DwmInvalidateIconicBitmaps"){
+                        iconic.invalidate();
+                        if(auto* presenter=dynamic_cast<DwmThumbnailPresenter*>(native_gui_.get()))
+                            presenter->set_dock_thumbnail(arg(0),nullptr,false);
+                    }else{
+                        const auto bitmap=gui_.bitmaps.find(arg(1));
+                        if(bitmap==gui_.bitmaps.end())return invalid;
+                        sync_raster_bitmap(memory,arg(1));
+                        if(!iconic.set_bitmap(bitmap->second,d(2)))return invalid;
+                        if(iconic.dock_visible)if(auto* presenter=dynamic_cast<DwmThumbnailPresenter*>(native_gui_.get()))
+                            presenter->set_dock_thumbnail(arg(0),&*iconic.image,iconic.frame);
+                    }
+                    dwm_refresh(*thumbnails,true);
+                    return 0;
+                }
                 if (symbol == "DwmRegisterThumbnail") {
                     if (!arg(2) || !arg(0) || !arg(1)) return invalid;
                     const auto destination = dwm_window(arg(0)), source = dwm_window(arg(1));

@@ -2,7 +2,7 @@
         // 重新開機提示、安裝來源清單與磁碟空間清單。複製、解壓與版本比較沿用檔案佇列的 install_copy／expand_source／version_compare。
         if(name.starts_with("SetupSetDirectoryId") || name.starts_with("SetupGetFileCompressionInfo") || name.starts_with("SetupDecompressOrCopyFile") ||
            name.starts_with("SetupIterateCabinet") || name.starts_with("SetupInstallFile") || name=="SetupPromptReboot" ||
-           name.starts_with("SetupAddToSourceList") || name.starts_with("SetupSetSourceList") || name.starts_with("SetupAddInstallSectionToDiskSpaceList")){
+           name.find("SectionToDiskSpaceList")!=std::string_view::npos || name.find("SectionFromDiskSpaceList")!=std::string_view::npos){
             const bool unicode=!name.ends_with('A');const unsigned chars=unicode?2U:1U;
             const auto encode=[unicode](const std::u16string& value){
                 std::vector<std::uint8_t> bytes;if(unicode)bytes=utf16_bytes(value);else{const auto narrow=utf16_to_ansi(value);bytes.assign(narrow.begin(),narrow.end());bytes.push_back(0);}return bytes;};
@@ -10,13 +10,20 @@
             const auto leaf_of=[](const std::u16string& path){const auto slash=path.find_last_of(u"\\/");return slash==std::u16string::npos?path:path.substr(slash+1);};
             const auto store32=[&](std::uint64_t at,std::uint64_t value){memory.check(GuestAddress{at},4,Access::Write);memory.store(GuestAddress{at},32,value);};
             if(name.starts_with("SetupSetDirectoryId")){
-                // (InfHandle, Id, Directory)：Id 0 且 Directory 為 NULL 清除全部使用者 DIRID；Directory 為 NULL 時移除該 Id；使用者 DIRID 介於 0x8000～0xfffe。
+                // 相對目錄允許保留原字串；後續查詢與附加 INF 會以同一份映射展開。
                 auto& handle=find_handle(arg(0));const auto id=u32(1);
-                if(!id){if(arg(2))return fail(87);handle.dirids.clear();return succeed();}
-                if(id<0x8000 || id>0xfffe)return fail(87);
+                const bool extended=name.starts_with("SetupSetDirectoryIdEx");
+                const auto flags=extended?u32(3):0U;
+                if(extended && ((flags&~1U) || u32(4) || arg(5)))return fail(87);
+                if(!id){handle.dirids.clear();return succeed();}
+                if(!user_dirid(id))return fail(87);
                 if(!arg(2)){handle.dirids.erase(id);return succeed();}
-                auto directory=full_path(text_arg(2));while(directory.size()>3 && (directory.back()==u'\\' || directory.back()==u'/'))directory.pop_back();
-                handle.dirids[id]=directory;return succeed();
+                auto directory=text_arg(2);
+                if(!(flags&1U)){
+                    directory=full_path(directory);
+                    while(directory.size()>3 && (directory.back()==u'\\' || directory.back()==u'/'))directory.pop_back();
+                }
+                handle.dirids[id]=std::move(directory);return succeed();
             }
             if(name.starts_with("SetupGetFileCompressionInfo")){
                 // 非 Ex：(SourceFileName, ActualSourceFileName*, SourceFileSize, TargetFileSize, CompressionType) 回傳 Win32 錯誤碼，實際檔名以 LocalAlloc 配置。
@@ -149,67 +156,35 @@
                 if(arg(0) && arg(0)!=invalid_handle && !queues.contains(arg(0)))return fail(6,UINT32_MAX);
                 last_error_=0;return finish(0);
             }
-            if(name.starts_with("SetupAddToSourceList") || name.starts_with("SetupSetSourceList")){
-                // Add：(Flags, Source)；Set：(Flags, SourceList, SourceCount)。SRCLIST_TEMPORARY 只存在本程序；SRCLIST_SYSTEM（SYSIFADMIN 以系統管理員視同 SYSTEM）與 SRCLIST_USER
-                // 存於 HKLM／HKCU 的 Software\Microsoft\Windows\CurrentVersion\Setup "Installation Sources"（REG_MULTI_SZ）。預設去掉結尾的平台子目錄，SRCLIST_NOSTRIPPLATFORM 保留；
-                // Add 預設放到最前面、SRCLIST_APPEND 放到最後，相同路徑（不分大小寫）只保留一份；Set 整份取代。
-                const bool add=name.starts_with("SetupAddToSourceList");const auto flags=u32(0);
-                const bool temporary=flags&1U,machine_list=flags&0x50U,user_list=flags&0x20U;if(!temporary && !machine_list && !user_list)return fail(87);
-                const auto strip=[&](std::u16string path){
-                    while(path.size()>3 && (path.back()==u'\\' || path.back()==u'/'))path.pop_back();
-                    if(!(flags&0x400U))for(const auto* suffix:{u"\\i386",u"\\amd64",u"\\arm64",u"\\ia64",u"\\x86",u"\\alpha",u"\\mips",u"\\ppc"}){
-                        const std::u16string_view tail(suffix);if(path.size()>tail.size() && fold(path.substr(path.size()-tail.size()))==tail){path.resize(path.size()-tail.size());break;}}
-                    return path;};
-                std::vector<std::u16string> items;
-                if(add){if(!arg(1))return fail(87);items.push_back(strip(text_arg(1)));}
-                else{const auto count=u32(2);if(count && !arg(1))return fail(87);if(count>4096)return fail(87);
-                    for(std::uint32_t i=0;i<count;++i){const auto at=memory.load(GuestAddress{arg(1)+i*unit},width);if(!at)return fail(87);items.push_back(strip(read_text(at)));}}
-                const auto merge=[&](std::vector<std::u16string> list){
-                    if(!add)return items;const auto key=fold(items.front());std::erase_if(list,[&](const std::u16string& item){return fold(item)==key;});
-                    if(flags&0x200U)list.push_back(items.front());else list.insert(list.begin(),items.front());return list;};
-                if(temporary){setup_inf_->temporary_sources=merge(setup_inf_->temporary_sources.value_or(std::vector<std::u16string>{}));return succeed();}
-                GuestScratch scratch(*this,memory,state);
-                const auto subkey=scratch.text(u"Software\\Microsoft\\Windows\\CurrentVersion\\Setup"),value_name=scratch.text(u"Installation Sources"),key_at=scratch.allocate(unit),size_at=scratch.allocate(4);
-                if(!subkey || !value_name || !key_at || !size_at)throw std::bad_alloc{};
-                const auto host_call=[&](std::string_view symbol,std::initializer_list<std::uint64_t> values){return static_cast<std::uint32_t>(nested_service(state,memory,"advapi32.dll",symbol,values));};
-                for(const bool machine:{true,false}){
-                    if(machine?!machine_list:!user_list)continue;
-                    const std::uint64_t root=machine?(x86_?0x80000002ULL:0xffffffff80000002ULL):(x86_?0x80000001ULL:0xffffffff80000001ULL);
-                    memory.store(GuestAddress{key_at},width,0);
-                    if(const auto error=host_call("RegCreateKeyExW",{root,subkey,0,0,0,0xf003f,0,key_at,0}))return fail(error);
-                    const auto key=memory.load(GuestAddress{key_at},width);std::vector<std::u16string> list;
-                    memory.store(GuestAddress{size_at},32,0);
-                    if(!host_call("RegQueryValueExW",{key,value_name,0,0,0,size_at})){
-                        const auto bytes=static_cast<std::uint32_t>(memory.load(GuestAddress{size_at},32));
-                        if(bytes && bytes<=65536){const auto data=scratch.allocate(bytes+2);if(!data)throw std::bad_alloc{};
-                            if(!host_call("RegQueryValueExW",{key,value_name,0,0,data,size_at})){
-                                std::u16string text;for(std::uint32_t i=0;i+1<bytes;i+=2)text.push_back(static_cast<char16_t>(memory.load(GuestAddress{data+i},16)));
-                                for(std::size_t begin=0;begin<text.size();){const auto end=text.find(u'\0',begin);const auto item=text.substr(begin,end==std::u16string::npos?std::u16string::npos:end-begin);if(!item.empty())list.push_back(item);if(end==std::u16string::npos)break;begin=end+1;}
-                            }}
-                    }
-                    list=merge(std::move(list));std::u16string joined;for(const auto& item:list){joined+=item;joined.push_back(0);}joined.push_back(0);
-                    auto bytes=utf16_bytes(joined);bytes.resize(joined.size()*2);const auto data=scratch.allocate(bytes.size());if(!data)throw std::bad_alloc{};memory.write(GuestAddress{data},bytes);
-                    const auto error=host_call("RegSetValueExW",{key,value_name,0,7,data,bytes.size()});(void)host_call("RegCloseKey",{key});if(error)return fail(error);
-                }
-                return succeed();
-            }
-            if(name.starts_with("SetupAddInstallSectionToDiskSpaceList")){
-                // (DiskSpace, InfHandle, LayoutInfHandle, SectionName, Reserved1, Reserved2)：安裝區段的複製目的檔以 [SourceDisksFiles] 的大小欄計入，刪除以目前檔案大小計入。
-                if(arg(4) || u32(5) || !arg(3))return fail(87);const auto list=setup_inf_->disk_spaces.find(arg(0));if(list==setup_inf_->disk_spaces.end())return fail(6);
-                auto& handle=find_handle(arg(1));auto& layout=arg(2)?find_handle(arg(2)):handle;const auto layout_inf=arg(2)?arg(2):arg(1);
-                // 借用暫時佇列收集目的檔（不配置 handle，結束即移除）。
-                constexpr std::uint64_t scratch_queue=UINT64_MAX;queues[scratch_queue]={};
-                try{queue_install_section(scratch_queue,handle,arg(1),layout,layout_inf,text_arg(3),{},0);}catch(...){queues.erase(scratch_queue);throw;}
-                const auto collected=std::move(queues[scratch_queue]);queues.erase(scratch_queue);
+            if(name.find("DiskSpaceList")!=std::string_view::npos){
+                const bool install=name.find("InstallSection")!=std::string_view::npos;
+                const bool add=name.starts_with("SetupAdd");
+                const auto operation=install?0U:u32(4);
+                const auto reserved=install?4U:5U;
+                if(arg(reserved) || u32(reserved+1) || !arg(3) || (operation!=0 && operation!=2))return fail(87);
+                const auto list=setup_inf_->disk_spaces.find(arg(0));if(list==setup_inf_->disk_spaces.end())return fail(6);
+                // Section 版本的第一個 HINF 提供來源大小；InstallSection 版本的第一個 HINF 提供安裝指令。
+                const auto optional_inf=arg(2)?arg(2):arg(1);
+                const auto section_inf=install?arg(1):optional_inf;
+                const auto layout_inf=install?optional_inf:arg(1);
+                auto& owner=find_handle(section_inf);auto& layout=find_handle(layout_inf);
+                const auto section=text_arg(3);
+                constexpr std::uint64_t scratch_queue=UINT64_MAX;
+                auto position=queues.try_emplace(scratch_queue).first;
+                try{
+                    if(install)queue_install_section(scratch_queue,owner,section_inf,layout,layout_inf,section,{},0,false);
+                    else if(operation==0)queue_copy_section(scratch_queue,{},owner,section_inf,layout,layout_inf,section,0);
+                    else queue_path_section(scratch_queue,owner,section_inf,section,false);
+                }catch(...){queues.erase(position);throw;}
+                const auto collected=std::move(position->second);queues.erase(position);
+                auto staged=list->second;
+                for(const auto& item:collected.deletes)disk_file(staged,item.target,0,2,add);
                 for(const auto& copy:collected.copies){
-                    const auto target=join(copy.target_directory,copy.target_file.empty()?leaf_of(copy.file):copy.target_file);std::int64_t size=0;
-                    if(const auto entry=first_line(layout,layout_inf,u"SourceDisksFiles",copy.file,true))if(const auto value=driver_store::number(line_field(*entry,2)))size=static_cast<std::int64_t>(*value);
-                    list->second.files[fold(target)]={target,size,0};
+                    const auto target=join(copy.target_directory,copy.target_file.empty()?leaf_of(copy.file):copy.target_file);
+                    const auto size=add?source_file_size(layout,layout_inf,copy.file):0;
+                    disk_file(staged,target,size,0,add);
                 }
-                for(const auto& item:collected.deletes){
-                    const auto info=filesystem_.information(host_path(item.target));
-                    list->second.files[fold(item.target)]={item.target,info.error?0:static_cast<std::int64_t>(info.metadata.size),2};
-                }
+                list->second.files.swap(staged.files);
                 return succeed();
             }
         }

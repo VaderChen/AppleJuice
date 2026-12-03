@@ -243,7 +243,8 @@ std::u16string_view WindowsServices::object_type(std::uint64_t handle) const {
     if(job_handle(handle))return u"Job";
     if(runtime_.completion_ports.contains(handle))return u"IoCompletion";
     if(wait_completion_handles_.contains(handle))return u"WaitCompletionPacket";
-    if(mapping_handle(handle) || runtime_.process_snapshots.contains(handle))return u"Section";
+    if(const auto type=mapping_object_type(handle);!type.empty())return type;
+    if(runtime_.process_snapshots.contains(handle))return u"Section";
     if(runtime_.registry.handles.contains(handle))return u"Key";
     if(const auto found=runtime_.wait_objects.find(handle);found!=runtime_.wait_objects.end()){
         switch(found->second.kind){
@@ -758,7 +759,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_security(GuestState& state,
                 text.clear();
                 if(const auto found=files_.find(arg(0));found!=files_.end()){
                     const auto& file=found->second;
-                    if(file.pipe)text=u"\\Device\\NamedPipe"+file.pipe->file_name();
+                    if(file.pipe)text=(file.pipe->mailslot()?u"\\Device\\Mailslot":u"\\Device\\NamedPipe")+file.pipe->file_name();
                     else if(file.native && file.native->volume_device())text=windows_device_name(static_cast<char16_t>(file.native->volume_id()));
                     else {
                         auto path=file.path;if(file.native){const auto final=filesystem_.final_path(*file.native,file.path);if(!final.error)path=final.key;}
@@ -1207,7 +1208,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_object_security(GuestState&
         if(named){
             if(call(1)!=1)throw SddlError{50};if(!call(0))throw SddlError{87};
             if(!runtime_.network.external_io)throw SddlError{50};
-            const auto name=api.ends_with('W')?read_utf16(memory,GuestAddress{call(0)},256):ansi_to_utf16(read_ansi(memory,call(0),256));
+            const auto name=api.ends_with('W')?read_utf16(memory,GuestAddress{call(0)},32768):ansi_to_utf16(read_ansi(memory,call(0),32768));
             const auto error=NamedPipe::security(mapping_session(),name,[&](int fd){operation(fd,nullptr,true);});if(error)throw SddlError{error};
         }else{
         std::vector<std::uint8_t>* local{};int native=-1,lock=-1;

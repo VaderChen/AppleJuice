@@ -16,6 +16,18 @@
         if (rep) std::memcpy(rep.bitmapData, image.pixels.data(), image.pixels.size() * 4);
         return rep;
     }
+    void set_dock_thumbnail(std::uint64_t handle,const GuiBitmap* pixels,bool frame) override {
+        const auto found=windows_.find(handle);
+        if(found==windows_.end() || !found->second.native)return;
+        NSWindow* window=found->second.native;
+        NSBitmapImageRep* rep=pixels && !found->second.model.display_affinity?thumbnail_pixels(*pixels):nil;
+        if(!rep){window.miniwindowImage=nil;return;}
+        window.miniwindowImage=[NSImage imageWithSize:rep.size flipped:NO drawingHandler:^BOOL(NSRect rect){
+            [rep drawInRect:rect];
+            if(frame){[NSColor.separatorColor set];NSFrameRectWithWidth(rect,1);}
+            return YES;
+        }];
+    }
     NSBitmapImageRep* thumbnail_desktop_image(const SharedWindowInfo& info, const GuiBitmap* background) {
         if (!info.width || !info.height || std::uint64_t{info.width} * info.height > 16777216) return nil;
         auto* rep = background ? thumbnail_pixels(*background) : nil;
@@ -81,6 +93,7 @@
             if (!destination) { hide_thumbnail(id); return; }
             const auto local = windows_.find(thumbnail.source);
             const bool desktop_source = kind == DwmThumbnailSource::Desktop;
+            const bool iconic=kind==DwmThumbnailSource::Iconic || kind==DwmThumbnailSource::IconicFramed;
             const double outer_width = source.outer_width, outer_height = source.outer_height;
             if (outer_width <= 0 || outer_height <= 0) { hide_thumbnail(id); return; }
             // 跨程序的 raster 是客戶區；同程序與桌面的影像包含整個來源範圍。
@@ -96,8 +109,10 @@
             const auto bounds = destination.bounds;
             auto frame = thumbnail.destination_rect ? rect(*thumbnail.destination_rect) : NSMakeRect(0, 0, crop.size.width, crop.size.height);
             if (NSIsEmptyRect(crop) || NSIsEmptyRect(frame)) { hide_thumbnail(id); return; }
-            const double scale = std::min(frame.size.width / crop.size.width, frame.size.height / crop.size.height);
-            frame.size = NSMakeSize(crop.size.width * scale, crop.size.height * scale);
+            NSSize visual=crop.size;
+            if(iconic && pixels)visual=NSMakeSize(visual.width*pixels->width/outer_width,visual.height*pixels->height/outer_height);
+            const double scale = std::min(frame.size.width / visual.width, frame.size.height / visual.height);
+            frame.size = NSMakeSize(visual.width * scale, visual.height * scale);
             if (!destination.isFlipped) frame.origin.y = NSMaxY(bounds) - NSMaxY(frame);
             auto& overlay = thumbnail_views_[id];
             if (!overlay) {
@@ -107,6 +122,15 @@
             }
             overlay.frame = frame;
             overlay.alphaValue = thumbnail.opacity / 255.0;
+            overlay.layer.borderWidth=kind==DwmThumbnailSource::IconicFramed?1:0;
+            overlay.layer.borderColor=NSColor.separatorColor.CGColor;
+            if(kind!=DwmThumbnailSource::Local && overlay.sourceWindow){
+                [overlay.timer invalidate];
+                overlay.timer=nil;
+                overlay.sourceWindow=nil;
+                overlay.captureWindow=0;
+                overlay.captureFilter=nil;
+            }
             const auto base = client_image ? client : whole;
             overlay.normalizedCrop = NSMakeRect((crop.origin.x - base.origin.x) / base.size.width,
                 (crop.origin.y - base.origin.y) / base.size.height, crop.size.width / base.size.width, crop.size.height / base.size.height);

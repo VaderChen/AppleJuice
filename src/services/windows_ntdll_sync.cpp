@@ -14,6 +14,7 @@ std::span<const WindowsServiceDescriptor> ntdll_sync_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"ntdll.dll","RtlInitializeResource",1},{"ntdll.dll","RtlDeleteResource",1},{"ntdll.dll","RtlAcquireResourceShared",2,0,0,0x2},
         {"ntdll.dll","RtlAcquireResourceExclusive",2,0,0,0x2},{"ntdll.dll","RtlReleaseResource",1},{"ntdll.dll","RtlDumpResource",1},
+        {"ntdll.dll","RtlConvertExclusiveToShared",1},{"ntdll.dll","RtlConvertSharedToExclusive",1},
         {"ntdll.dll","RtlAcquirePebLock",0},{"ntdll.dll","RtlReleasePebLock",0},
         {"ntdll.dll","RtlInitBarrier",3,0,0,0x6},{"ntdll.dll","RtlBarrier",2,0,0,0x2},{"ntdll.dll","RtlDeleteBarrier",1},
         {"ntdll.dll","RtlWaitOnAddress",4}};
@@ -45,7 +46,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_sync(GuestState& stat
             memory.fill(GuestAddress{resource},0,debug+unit);(void)nested("ntdll.dll","RtlInitializeCriticalSection",{resource});
             // 共享與獨占等待者各用一個號誌（初值 0），handle 寫入 SharedSemaphore／ExclusiveSemaphore 欄位。
             for(const auto at:{shared_semaphore,exclusive_semaphore}){
-                const auto handle=nested("kernel32.dll","CreateSemaphoreW",{0,0,65535,0});if(!handle)throw CpuFault(0xc0000017U,"RtlInitializeResource 無法建立號誌");
+                const auto handle=nested("kernel32.dll","CreateSemaphoreW",{0,0,INT32_MAX,0});
+                if(!handle){
+                    if(at==exclusive_semaphore){
+                        const auto first=memory.load(GuestAddress{resource+shared_semaphore},bits);
+                        (void)nested("kernel32.dll","CloseHandle",{first});
+                    }
+                    (void)nested("ntdll.dll","RtlDeleteCriticalSection",{resource});
+                    memory.fill(GuestAddress{resource},0,debug+unit);
+                    throw CpuFault(0xc0000017U,"RtlInitializeResource 無法建立號誌");
+                }
                 memory.store(GuestAddress{resource+at},bits,handle);
             }
             return finish(0);
@@ -97,37 +107,66 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_sync(GuestState& stat
         const auto thread=nested("kernel32.dll","GetCurrentThreadId",{});
         const auto enter=[&]()->service_callback::Task<std::uint32_t>{co_return static_cast<std::uint32_t>(co_await service_callback::call(entry("ntdll.dll","RtlEnterCriticalSection"),{resource}));};
         const auto leave=[&]()->service_callback::Task<std::uint32_t>{co_return static_cast<std::uint32_t>(co_await service_callback::call(entry("ntdll.dll","RtlLeaveCriticalSection"),{resource}));};
+        const auto set_owner=[&](std::uint64_t id){m.store(GuestAddress{resource+owner},bits,id);};
+        // 喚醒前即為整批讀者保留所有權，排程中的寫者無法搶走名額。
+        const auto grant_readers=[&](std::uint32_t current){
+            const auto readers=u32(waiting_shared);
+            set32(active,current+readers);
+            if(readers){
+                set32(waiting_shared,0);
+                (void)nested("kernel32.dll","ReleaseSemaphore",{ptr(shared_semaphore),readers,0});
+            }
+        };
+        const bool upgrade=name=="RtlConvertSharedToExclusive";
+        const bool exclusive=upgrade || name=="RtlAcquireResourceExclusive";
+        const bool wait=upgrade || (service.arguments==2 && static_cast<std::uint8_t>(call(1))!=0);
+        (void)co_await enter();
+        const auto count=static_cast<std::int32_t>(u32(active));
         if(name=="RtlReleaseResource"){
-            (void)co_await enter();
-            auto count=static_cast<std::int32_t>(u32(active));
-            if(count>0){
-                set32(active,static_cast<std::uint32_t>(--count));
-                if(!count && u32(waiting_exclusive)){set32(waiting_exclusive,u32(waiting_exclusive)-1);(void)nested("kernel32.dll","ReleaseSemaphore",{ptr(exclusive_semaphore),1,0});}
-            }else if(count<0){
-                set32(active,static_cast<std::uint32_t>(++count));
-                if(!count){
-                    m.store(GuestAddress{resource+owner},bits,0);
-                    if(u32(waiting_exclusive)){set32(waiting_exclusive,u32(waiting_exclusive)-1);(void)nested("kernel32.dll","ReleaseSemaphore",{ptr(exclusive_semaphore),1,0});}
-                    else if(const auto waiting=u32(waiting_shared)){set32(waiting_shared,0);(void)nested("kernel32.dll","ReleaseSemaphore",{ptr(shared_semaphore),waiting,0});}
-                }
+            if(count==1 || count==-1){
+                set_owner(0);
+                if(const auto writers=u32(waiting_exclusive)){
+                    set32(active,UINT32_MAX);
+                    set32(waiting_exclusive,writers-1);
+                    (void)nested("kernel32.dll","ReleaseSemaphore",{ptr(exclusive_semaphore),1,0});
+                }else grant_readers(0);
+            }else if(count) set32(active,static_cast<std::uint32_t>(count>0?count-1:count+1));
+            (void)co_await leave();co_return finish(0);
+        }
+        if(name=="RtlConvertExclusiveToShared"){
+            if(count==-1 && ptr(owner)==thread){
+                set_owner(0);
+                grant_readers(1);
             }
             (void)co_await leave();co_return finish(0);
         }
-        const bool exclusive=name=="RtlAcquireResourceExclusive",wait=static_cast<std::uint8_t>(call(1))!=0;
-        while(true){
-            (void)co_await enter();
-            const auto count=static_cast<std::int32_t>(u32(active));
-            // 目前執行緒已獨占持有時，共享與獨占取得都視為重入。
-            if(count<0 && ptr(owner)==thread){set32(active,static_cast<std::uint32_t>(count-1));(void)co_await leave();co_return finish(1);}
-            if(exclusive ? count==0 : (count>=0 && !u32(waiting_exclusive))){
-                if(exclusive){set32(active,static_cast<std::uint32_t>(-1));m.store(GuestAddress{resource+owner},bits,thread);}else set32(active,static_cast<std::uint32_t>(count+1));
-                (void)co_await leave();co_return finish(1);
-            }
-            if(!wait){(void)co_await leave();co_return finish(0);}
-            const auto at=exclusive?waiting_exclusive:waiting_shared;set32(at,u32(at)+1);
-            (void)co_await leave();
-            (void)co_await service_callback::call(entry("ntdll.dll","NtWaitForSingleObject"),{ptr(exclusive?exclusive_semaphore:shared_semaphore),0,0});
+        if(upgrade && count<=0){
+            (void)co_await leave();co_return finish(0);
         }
+        if(count<0 && ptr(owner)==thread){
+            set32(active,u32(active)-1);
+            (void)co_await leave();co_return finish(1);
+        }
+        const auto remaining=upgrade?count-1:count;
+        if(upgrade) set32(active,static_cast<std::uint32_t>(remaining));
+        // 共享計數沒有每執行緒的持有表；只要仍在讀取，原有讀者就能再次取得。
+        if(exclusive ? remaining==0 : remaining>=0){
+            if(exclusive){set32(active,UINT32_MAX);set_owner(thread);}
+            else set32(active,u32(active)+1);
+            (void)co_await leave();co_return finish(1);
+        }
+        if(!wait){
+            (void)co_await leave();co_return finish(0);
+        }
+        const auto queue=exclusive?waiting_exclusive:waiting_shared;
+        const auto semaphore=ptr(exclusive?exclusive_semaphore:shared_semaphore);
+        set32(queue,u32(queue)+1);
+        (void)co_await leave();
+        (void)co_await service_callback::call(entry("ntdll.dll","NtWaitForSingleObject"),{semaphore,0,0});
+        if(exclusive){
+            (void)co_await enter();set_owner(thread);(void)co_await leave();
+        }
+        co_return finish(1);
     });
 }
 }

@@ -21,6 +21,10 @@ constexpr std::string_view builtin_provider_family(std::string_view name){
 }
 // ImageHlp 的符號／堆疊家族轉送 DbgHelp；憑證等本身的服務仍留在 ImageHlp。
 constexpr std::string_view builtin_provider_export_family(std::string_view family,std::string_view symbol){
+    // 帶 rethrow 參數的串流成員必須派送至該 DLL 的 terminate 處理函式。
+    if(family=="msvcp80.dll" && symbol.ends_with("XH_N@Z") &&
+       (symbol.starts_with("?clear@") || symbol.starts_with("?setstate@")) &&
+       (symbol.find("@ios_base@std@@")!=symbol.npos || symbol.find("@?$basic_ios@")!=symbol.npos))return family;
     // UV 圖集從 D3DX9_25 加入；_24 沒有這組匯出。
     if(family=="d3dx9_24.dll" && symbol.starts_with("D3DXUVAtlas"))return family;
     // IMT 四種訊號來源從 D3DX9_26 開始提供。
@@ -31,7 +35,7 @@ constexpr std::string_view builtin_provider_export_family(std::string_view famil
     // Concurrency::details::platform（執行緒識別碼等）在 VC14 移到 msvcp140，不屬 concrt140；由各自的別名對應。
     if(family=="imagehlp.dll"){
         constexpr std::array shared{"EnumerateLoadedModules","EnumerateLoadedModules64",
-            "FindDebugInfoFile","FindDebugInfoFileEx","FindExecutableImage","FindExecutableImageEx",
+            "FindDebugInfoFile","FindDebugInfoFileEx","FindExecutableImage","FindExecutableImageEx","FindFileInPath","FindFileInSearchPath",
             "GetTimestampForLoadedLibrary","ImageDirectoryEntryToData","ImageDirectoryEntryToDataEx",
             "ImageNtHeader","ImageRvaToSection","ImageRvaToVa","ImagehlpApiVersion","ImagehlpApiVersionEx",
             "MakeSureDirectoryPathExists","SearchTreeForFile","StackWalk","StackWalk64","UnDecorateSymbolName"};

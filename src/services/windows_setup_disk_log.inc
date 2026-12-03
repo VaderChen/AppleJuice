@@ -25,42 +25,60 @@
     if(name.find("DiskSpaceList")!=std::string_view::npos || name.starts_with("SetupQuerySpaceRequiredOnDrive")){
         auto& lists=setup_inf_->disk_spaces;
         const auto list=[&](std::uint64_t handle)->State::DiskSpace&{const auto found=lists.find(handle);if(found==lists.end())throw Failure{6};return found->second;};
-        const auto drive_of=[](std::u16string_view path)->char16_t{if(path.size()<2 || path[1]!=u':')return 0;auto letter=path[0];if(letter>=u'a' && letter<=u'z')letter=static_cast<char16_t>(letter-32);return letter>=u'A' && letter<=u'Z'?letter:0;};
         if(name.starts_with("SetupCreateDiskSpaceList")){
             // (Reserved1, Reserved2, Flags)：SPDSL_IGNORE_DISK（1）、SPDSL_DISALLOW_NEGATIVE_ADJUST（2）。
             if(arg(0) || u32(1) || (u32(2)&~3U))throw Failure{87};if(lists.size()>=65536)throw std::bad_alloc{};
-            const auto handle=handle_block();lists[handle].flags=u32(2);return succeed(handle);
+            const auto flags=u32(2);const auto handle=handle_block();
+            try{lists[handle].flags=flags;}catch(...){(void)free_heap(memory,handle,state);throw;}
+            return succeed(handle);
         }
         if(name.starts_with("SetupDuplicateDiskSpaceList")){
-            auto copy=list(arg(0));if(arg(1) || u32(2) || (u32(3)&~3U))throw Failure{87};copy.flags=u32(3);const auto handle=handle_block();lists[handle]=std::move(copy);return succeed(handle);
+            const auto& original=list(arg(0));if(arg(1) || u32(2) || u32(3))throw Failure{87};
+            auto copy=original;const auto handle=handle_block();
+            try{lists.emplace(handle,std::move(copy));}catch(...){(void)free_heap(memory,handle,state);throw;}
+            return succeed(handle);
         }
         if(name=="SetupDestroyDiskSpaceList"){(void)list(arg(0));lists.erase(arg(0));(void)free_heap(memory,arg(0),state);return succeed();}
+        if(name.starts_with("SetupAdjustDiskSpaceList")){
+            auto& target=list(arg(0));
+            const auto root=read_text(arg(1));const auto drive=drive_of(root);
+            if(!drive || (root.size()!=2 && !(root.size()==3 && (root[2]==u'\\' || root[2]==u'/'))))throw Failure{15};
+            const auto amount=static_cast<std::int64_t>(arg(2));
+            if(arg(3) || u32(4) || ((target.flags&2U) && amount<0))throw Failure{87};
+            const auto found=target.adjustments.find(drive);
+            const auto prior=found==target.adjustments.end()?0:found->second;
+            const auto next=signed_space(static_cast<__int128>(prior)+amount);
+            target.adjustments[drive]=next;return succeed();
+        }
         if(name.starts_with("SetupAddToDiskSpaceList") || name.starts_with("SetupRemoveFromDiskSpaceList")){
             // Add(List, TargetFilespec, LONGLONG FileSize, Operation, Reserved1, Reserved2)；Remove(List, TargetFilespec, Operation, Reserved1, Reserved2)。
             const bool add=name.starts_with("SetupAddToDiskSpaceList");auto& target=list(arg(0));const auto spec=read_text(arg(1));if(spec.empty())throw Failure{87};
             const auto operation=u32(add?3:2);if((operation!=0 && operation!=2) || arg(add?4:3) || u32(add?5:4))throw Failure{87};
-            const auto path=full_path(spec);if(!drive_of(path))throw Failure{15};const auto key=fold(path);
-            if(add){const auto size=static_cast<std::int64_t>(arg(2));if(size<0)throw Failure{87};target.files[key]={path,size,operation};return succeed();}
-            const auto found=target.files.find(key);if(found==target.files.end() || found->second.operation!=operation)throw Failure{2};target.files.erase(found);return succeed();
+            const auto status=disk_file(target,spec,add?static_cast<std::int64_t>(arg(2)):0,operation,add);
+            last_error_=status;return finish(1);
         }
         if(name.starts_with("SetupQuerySpaceRequiredOnDrive")){
             // (List, DriveSpec, LONGLONG* SpaceRequired, Reserved1, Reserved2)：清單中沒有此磁碟時回報 ERROR_INVALID_DRIVE。
-            const auto& target=list(arg(0));const auto drive=drive_of(read_text(arg(1)));if(!drive)throw Failure{15};if(!arg(2) || arg(3) || u32(4))throw Failure{87};
-            const auto root=std::u16string(1,drive)+u":\\";const auto space=filesystem_.volume_space(utf16_to_utf8(root));
-            const std::int64_t cluster=space.error || !space.allocation_unit?4096:space.allocation_unit;const auto rounded=[&](std::int64_t value){return (value+cluster-1)/cluster*cluster;};
-            bool any=false;std::int64_t total=0;
-            for(const auto& [key,file]:target.files){(void)key;if(drive_of(file.path)!=drive)continue;any=true;std::int64_t existing=0;
-                if(!(target.flags&1U)){const auto info=filesystem_.information(utf16_to_utf8(file.path));if(!info.error && !(info.metadata.attributes&0x10U))existing=rounded(static_cast<std::int64_t>(info.metadata.size));}
-                total+=(file.operation==0?rounded(file.size):0)-existing;}
-            if(!any)throw Failure{15};memory.store(GuestAddress{arg(2)},64,static_cast<std::uint64_t>(total));return succeed();
+            const auto& target=list(arg(0));const auto root=read_text(arg(1));const auto drive=drive_of(root);
+            if(!drive || root.size()!=2)throw Failure{15};if(!arg(2) || arg(3) || u32(4))throw Failure{87};
+            const auto adjustment=target.adjustments.find(drive);bool any=adjustment!=target.adjustments.end();
+            __int128 total=any?adjustment->second:0;
+            for(const auto& [path,file]:target.files)if(drive_of(path)==drive){any=true;total+=file.change;}
+            if(!any)throw Failure{15};memory.store(GuestAddress{arg(2)},64,static_cast<std::uint64_t>(signed_space(total)));return succeed();
         }
         if(name.starts_with("SetupQueryDrivesInDiskSpaceList")){
             // (List, ReturnBuffer, ReturnBufferSize, RequiredSize)：以 "C:\0D:\0\0" 回傳；ReturnBuffer 為 NULL 時只回報需要的長度。
-            const auto& target=list(arg(0));std::set<char16_t> drives;for(const auto& [key,file]:target.files){(void)key;drives.insert(drive_of(file.path));}
-            std::u16string listing;for(const auto letter:drives){listing+=letter;listing+=u':';listing+=u'\0';}listing+=u'\0';
-            if(arg(3))memory.store(GuestAddress{arg(3)},32,listing.size());if(!arg(1))return succeed();if(u32(2)<listing.size())throw Failure{122};
-            if(wide)memory.write(GuestAddress{arg(1)},std::span(reinterpret_cast<const std::uint8_t*>(listing.data()),listing.size()*2));
-            else{std::vector<std::uint8_t> bytes(listing.begin(),listing.end());memory.write(GuestAddress{arg(1)},bytes);}
+            const auto drives=disk_drives(list(arg(0)));
+            std::size_t used=0;const auto char_bytes=wide?2U:1U;
+            for(const auto letter:drives){
+                if(arg(1)){
+                    if(u32(2)<used+4){if(arg(3))memory.store(GuestAddress{arg(3)},32,used+4);throw Failure{122};}
+                    store_text(arg(1)+used*char_bytes,std::u16string(1,letter)+u":");
+                }
+                used+=3;
+            }
+            if(arg(3))memory.store(GuestAddress{arg(3)},32,used+1);
+            if(arg(1)){if(u32(2)<=used)throw Failure{122};memory.store(GuestAddress{arg(1)+used*char_bytes},wide?16:8,0);}
             return succeed();
         }
     }

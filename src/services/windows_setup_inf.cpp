@@ -8,6 +8,7 @@
 #include "x64arm/security_access.hpp"
 #include "x64arm/registry_store.hpp"
 #include "registry_text_view.hpp"
+#include "registry_direct_write.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <map>
@@ -28,16 +29,21 @@ struct SetupInfState {
     struct Line {Field key;bool keyed{};std::vector<Field> fields,additional_keys;};
     struct Section {std::u16string name;std::vector<Line> lines;};
     struct File {std::u16string path;std::uint32_t style{};std::map<std::u16string,Section> sections;std::vector<std::u16string> order;};
-    // dirids：SetupSetDirectoryId 設定的使用者 DIRID（0x8000 以上）；field_cache：pSetupGetField 回傳的欄位複本（附加檔案、區段、行、欄位 → 程序堆積位址），關閉 INF 時釋放。
+    // pSetupGetField 的複本保留到關閉 INF；DIRID 變更後同一欄位可能有新的展開文字。
     struct Handle {std::vector<File> files;std::map<std::u16string,std::uint32_t> section_ids;std::vector<std::u16string> section_names;std::map<std::uint32_t,std::u16string> dirids;
-        std::map<std::tuple<std::size_t,std::uint32_t,std::uint32_t,std::uint32_t>,std::uint64_t> field_cache;};
+        std::map<std::tuple<std::size_t,std::uint32_t,std::uint32_t,std::uint32_t,std::u16string>,std::uint64_t> field_cache;};
     std::map<std::uint64_t,Handle> handles;
     // 字串表（windows_setup_string_table.inc）：handle 為程序堆積位址；Entry 保存字串、客體堆積複本與附加資料。
     struct StringTable {struct Entry {std::u16string text;std::uint64_t guest{};std::vector<std::uint8_t> extra;};std::uint32_t max_extra{};std::vector<Entry> entries;};
     std::map<std::uint64_t,StringTable> string_tables;
     std::uint32_t global_flags{};
     // 磁碟空間清單、安裝記錄檔與檔案記錄（windows_setup_disk_log.inc）；handle 為程序堆積位址。
-    struct DiskSpace {struct File {std::u16string path;std::int64_t size{};std::uint32_t operation{};};std::uint32_t flags{};std::map<std::u16string,File> files;};
+    struct DiskSpace {
+        struct File {std::int64_t change{};std::uint32_t operation{};};
+        std::uint32_t flags{};
+        std::map<std::u16string,File> files;
+        std::map<char16_t,std::int64_t> adjustments;
+    };
     std::map<std::uint64_t,DiskSpace> disk_spaces;
     struct FileLog {struct Entry {std::u16string target;std::vector<std::u16string> fields;};struct Section {std::u16string name;std::vector<Entry> entries;};
         std::u16string path;std::uint32_t flags{};std::vector<Section> sections;};
@@ -54,6 +60,7 @@ struct SetupInfState {
     std::map<std::uint64_t,QueueCallback> queue_callbacks;
     // SRCLIST_TEMPORARY 設定的本程序安裝來源清單（windows_setup_install.inc）。
     std::optional<std::vector<std::u16string>> temporary_sources;
+    std::map<std::uint64_t,std::pair<std::uint64_t,std::uint32_t>> source_snapshots;
 };
 namespace {
 using driver_store::fold;
@@ -150,6 +157,7 @@ std::span<const WindowsServiceDescriptor> setup_inf_service_descriptors(){
         {"setupapi.dll","SetupGetInfFileListA",5,0,0,0xa},{"setupapi.dll","SetupGetInfFileListW",5,0,0,0xa},
         {"setupapi.dll","SetupGetSourceInfoA",6,0,0,0x16},{"setupapi.dll","SetupGetSourceInfoW",6,0,0,0x16},
         {"setupapi.dll","SetupGetSourceFileLocationA",7,0,0,0x20},{"setupapi.dll","SetupGetSourceFileLocationW",7,0,0,0x20},
+        {"setupapi.dll","SetupGetSourceFileSizeA",6,0,0,0x20},{"setupapi.dll","SetupGetSourceFileSizeW",6,0,0,0x20},
         {"setupapi.dll","SetupGetTargetPathA",6,0,0,0x10},{"setupapi.dll","SetupGetTargetPathW",6,0,0,0x10},
         {"setupapi.dll","SetupDiGetINFClassA",5,0,0,8},{"setupapi.dll","SetupDiGetINFClassW",5,0,0,8},
         {"setupapi.dll","SetupDiGetActualSectionToInstallA",6,0,0,8},{"setupapi.dll","SetupDiGetActualSectionToInstallW",6,0,0,8},
@@ -177,6 +185,10 @@ std::span<const WindowsServiceDescriptor> setup_inf_service_descriptors(){
         {"setupapi.dll","SetupCreateDiskSpaceListA",3,0,0,0x6},{"setupapi.dll","SetupCreateDiskSpaceListW",3,0,0,0x6},{"setupapi.dll","SetupDuplicateDiskSpaceListA",4,0,0,0xc},
         {"setupapi.dll","SetupDuplicateDiskSpaceListW",4,0,0,0xc},{"setupapi.dll","SetupDestroyDiskSpaceList",1},
         {"setupapi.dll","SetupAddToDiskSpaceListA",6,0x4,0,0x28},{"setupapi.dll","SetupAddToDiskSpaceListW",6,0x4,0,0x28},
+        {"setupapi.dll","SetupAdjustDiskSpaceListA",5,0x4,0,0x10},{"setupapi.dll","SetupAdjustDiskSpaceListW",5,0x4,0,0x10},
+        {"setupapi.dll","SetupAddSectionToDiskSpaceListA",7,0,0,0x50},{"setupapi.dll","SetupAddSectionToDiskSpaceListW",7,0,0,0x50},
+        {"setupapi.dll","SetupRemoveSectionFromDiskSpaceListA",7,0,0,0x50},{"setupapi.dll","SetupRemoveSectionFromDiskSpaceListW",7,0,0,0x50},
+        {"setupapi.dll","SetupRemoveInstallSectionFromDiskSpaceListA",6,0,0,0x20},{"setupapi.dll","SetupRemoveInstallSectionFromDiskSpaceListW",6,0,0,0x20},
         {"setupapi.dll","SetupRemoveFromDiskSpaceListA",5,0,0,0x14},{"setupapi.dll","SetupRemoveFromDiskSpaceListW",5,0,0,0x14},
         {"setupapi.dll","SetupQuerySpaceRequiredOnDriveA",5,0,0,0x10},{"setupapi.dll","SetupQuerySpaceRequiredOnDriveW",5,0,0,0x10},
         {"setupapi.dll","SetupQueryDrivesInDiskSpaceListA",4,0,0,0x4},{"setupapi.dll","SetupQueryDrivesInDiskSpaceListW",4,0,0,0x4},
@@ -203,6 +215,7 @@ std::span<const WindowsServiceDescriptor> setup_inf_service_descriptors(){
         {"setupapi.dll","SetupRenameErrorA",6,0,0,0x30},{"setupapi.dll","SetupRenameErrorW",6,0,0,0x30},
         // INF 安裝與解壓（windows_setup_install.inc）
         {"setupapi.dll","SetupSetDirectoryIdA",3,0,0,0x2},{"setupapi.dll","SetupSetDirectoryIdW",3,0,0,0x2},
+        {"setupapi.dll","SetupSetDirectoryIdExA",6,0,0,0x1a},{"setupapi.dll","SetupSetDirectoryIdExW",6,0,0,0x1a},
         {"setupapi.dll","SetupGetFileCompressionInfoA",5},{"setupapi.dll","SetupGetFileCompressionInfoW",5},
         {"setupapi.dll","SetupGetFileCompressionInfoExA",7,0,0,0x4},{"setupapi.dll","SetupGetFileCompressionInfoExW",7,0,0,0x4},
         {"setupapi.dll","SetupDecompressOrCopyFileA",3},{"setupapi.dll","SetupDecompressOrCopyFileW",3},
@@ -212,6 +225,10 @@ std::span<const WindowsServiceDescriptor> setup_inf_service_descriptors(){
         {"setupapi.dll","SetupInstallFilesFromInfSectionA",6,0,0,0x20},{"setupapi.dll","SetupInstallFilesFromInfSectionW",6,0,0,0x20},
         {"setupapi.dll","SetupPromptReboot",3,0,0,0x4},
         {"setupapi.dll","SetupAddToSourceListA",2,0,0,0x1},{"setupapi.dll","SetupAddToSourceListW",2,0,0,0x1},
+        {"setupapi.dll","SetupQuerySourceListA",3,0,0,1},{"setupapi.dll","SetupQuerySourceListW",3,0,0,1},
+        {"setupapi.dll","SetupRemoveFromSourceListA",2,0,0,1},{"setupapi.dll","SetupRemoveFromSourceListW",2,0,0,1},
+        {"setupapi.dll","SetupFreeSourceListA",2,0,0,2},{"setupapi.dll","SetupFreeSourceListW",2,0,0,2},
+        {"setupapi.dll","SetupCancelTemporarySourceList",0},
         {"setupapi.dll","SetupSetSourceListA",3,0,0,0x5},{"setupapi.dll","SetupSetSourceListW",3,0,0,0x5},
         {"setupapi.dll","SetupAddInstallSectionToDiskSpaceListA",6,0,0,0x20},{"setupapi.dll","SetupAddInstallSectionToDiskSpaceListW",6,0,0,0x20},
         // INF 安裝區段、服務安裝與 rundll32 入口（windows_setup_sections.inc）
@@ -311,8 +328,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_setup_inf(GuestState& state
         }
     };
     // 使用者 DIRID（SetupSetDirectoryId）優先於標準 DIRID。
+    const auto user_dirid=[](std::uint32_t id){return id>=0x8000 && id!=0xffff && id!=UINT32_MAX;};
     const auto handle_dirid=[&](const State::Handle& handle,std::int64_t id,const State::File& file)->std::optional<std::u16string>{
-        if(id>=0x8000 && id<=0xffff)if(const auto found=handle.dirids.find(static_cast<std::uint32_t>(id));found!=handle.dirids.end())return found->second;
+        const auto value=static_cast<std::uint32_t>(id);
+        if(user_dirid(value))if(const auto found=handle.dirids.find(value);found!=handle.dirids.end())return found->second;
         return dirid(id,file);
     };
     const auto substitute=[&](const State::Handle& handle,const State::File& file,const std::u16string& text){
@@ -387,10 +406,23 @@ std::optional<std::uint32_t> WindowsServices::invoke_setup_inf(GuestState& state
     };
     // [SourceDisksNames]／[SourceDisksFiles] 以 .amd64 等平台字尾裝飾；[DestinationDirs] 不裝飾。
     const auto first_line=[&](State::Handle& handle,std::uint64_t inf,const std::u16string& section,const std::u16string& key,bool platform)->std::optional<Context>{
-        auto chosen=section;if(platform && section_exists(handle,section_id(handle,section+u".amd64")))chosen=section+u".amd64";
-        return search(handle,inf,section_id(handle,chosen),0,0,fold(key));
+        const auto folded_key=fold(key);
+        if(platform)if(auto found=search(handle,inf,section_id(handle,section+u".amd64"),0,0,folded_key))return found;
+        return search(handle,inf,section_id(handle,section),0,0,folded_key);
     };
     const auto line_field=[&](const Context& context,std::size_t at)->std::u16string{auto [h,file,line]=context_line(context);if(at>=line.fields.size())return {};return field_text(h,file,line.fields[at]);};
+    const auto copy_source_name=[&](const Context& context){
+        auto source=line_field(context,1);
+        return source.empty()?line_field(context,0):source;
+    };
+    const auto source_file_size=[&](State::Handle& layout,std::uint64_t inf,const std::u16string& file){
+        const auto entry=first_line(layout,inf,u"SourceDisksFiles",file,true);
+        if(!entry)throw Failure{line_not_found};
+        const auto text=line_field(*entry,2);
+        const auto size=text.empty()?std::nullopt:driver_store::number(text);
+        if(!size)throw Failure{13};
+        return *size;
+    };
     // SetupGetTargetPath 與檔案佇列共用：[DestinationDirs] 的 dirid[,子目錄]，沒有項目時用 DefaultDestDir，再退回 DIRID 11；dirid 無效為 ERROR_INVALID_DATA。
     const auto destination_of=[&](State::Handle& handle,std::uint64_t inf,const std::u16string& section)->std::u16string{
         std::optional<Context> found;if(!section.empty())found=first_line(handle,inf,u"DestinationDirs",section,false);if(!found)found=first_line(handle,inf,u"DestinationDirs",u"DefaultDestDir",false);
@@ -402,6 +434,45 @@ std::optional<std::uint32_t> WindowsServices::invoke_setup_inf(GuestState& state
             if(auto sub=line_field(*found,1);!sub.empty()){while(!sub.empty() && (sub.front()==u'\\' || sub.front()==u'/'))sub.erase(0,1);path=path.empty()?sub:path.back()==u'\\'?path+sub:path+u"\\"+sub;}
         }
         return path;
+    };
+    const auto drive_of=[](std::u16string_view path)->char16_t{
+        if(path.size()<2 || path[1]!=u':')return 0;
+        auto letter=path[0];
+        if(letter>=u'A' && letter<=u'Z')letter+=u'a'-u'A';
+        return letter>=u'a' && letter<=u'z'?letter:0;
+    };
+    const auto disk_drives=[&](const State::DiskSpace& list){
+        std::set<char16_t> drives;
+        for(const auto& [letter,amount]:list.adjustments)drives.insert(letter);
+        for(const auto& [path,file]:list.files)drives.insert(drive_of(path));
+        return drives;
+    };
+    const auto signed_space=[](__int128 value){
+        if(value<INT64_MIN || value>INT64_MAX)throw Failure{534};
+        return static_cast<std::int64_t>(value);
+    };
+    const auto disk_file=[&](State::DiskSpace& list,const std::u16string& target,std::int64_t size,std::uint32_t operation,bool add)->std::uint32_t{
+        const auto path=full_path(target);
+        const auto drive=drive_of(path);
+        if(!drive)throw Failure{15};
+        const auto key=fold(path);
+        const auto found=list.files.find(key);
+        if(!add){
+            if(found==list.files.end() || found->second.operation!=operation)return disk_drives(list).contains(drive)?123U:15U;
+            list.files.erase(found);return 0;
+        }
+        if(operation==2 && found!=list.files.end() && found->second.operation==0)return 0;
+        if(operation==0 && size<0)throw Failure{87};
+        const auto volume=filesystem_.volume_space(utf16_to_utf8(std::u16string(1,drive)+u":\\"));
+        const auto cluster=volume.error || !volume.allocation_unit?4096U:volume.allocation_unit;
+        const auto rounded=[&](__int128 bytes){return (bytes+cluster-1)/cluster*cluster;};
+        __int128 difference=operation==0?rounded(size):0;
+        if(!(list.flags&1U)){
+            const auto info=filesystem_.information(utf16_to_utf8(path));
+            if(!info.error && !(info.metadata.attributes&0x10U))difference-=rounded(info.metadata.size);
+        }
+        list.files[key]={signed_space(difference),operation};
+        return 0;
     };
     // 提示與錯誤對話框回傳 DPROMPT_*：一般失敗為 DPROMPT_CANCEL，記憶體不足為 DPROMPT_OUTOFMEMORY。
     const bool failure_dialog=name.starts_with("SetupPromptForDisk") || name.starts_with("SetupCopyError") || name.starts_with("SetupDeleteError") || name.starts_with("SetupRenameError");
@@ -555,6 +626,33 @@ std::optional<std::uint32_t> WindowsServices::invoke_setup_inf(GuestState& state
             for(const auto& path:paths){try{if(load(path,nullptr).style&style)names.push_back(driver_store::leaf_of(path));}catch(const Failure&){}}
             return output(arg(2),arg(3),arg(4),multi(names));
         }
+        if(name.starts_with("SetupGetSourceFileSize")){
+            if(!arg(4) || (arg(1)!=0)+(arg(2)!=0)+(arg(3)!=0)!=1)return fail(87);
+            const auto inf=arg(0);
+            auto& handle=find_handle(inf);
+            const auto rounding=static_cast<std::uint32_t>(arg(5));
+            std::uint64_t total=0;
+            const auto add_file=[&](const std::u16string& file){
+                std::uint64_t bytes=source_file_size(handle,inf,file);
+                if(rounding && bytes%rounding)bytes+=rounding-bytes%rounding;
+                total+=bytes;
+                if(total>UINT32_MAX)throw Failure{534};
+            };
+            if(arg(1))add_file(copy_source_name(read_context(arg(1))));
+            else if(arg(2))add_file(read_text(arg(2)));
+            else{
+                const auto section=section_id(handle,read_text(arg(3)));
+                if(!section_exists(handle,section))return fail(section_not_found);
+                for(std::size_t file=0;file<handle.files.size();++file){
+                    if(const auto* lines=lines_of(handle,file,section)){
+                        for(std::size_t i=0;i<lines->size();++i)
+                            add_file(copy_source_name({inf,file,section,static_cast<std::uint32_t>(i)}));
+                    }
+                }
+            }
+            memory.store(GuestAddress{arg(4)},32,total);
+            return succeed();
+        }
         if(name.starts_with("SetupGetSourceInfo") || name.starts_with("SetupGetSourceFileLocation") || name.starts_with("SetupGetTargetPath")){
             auto& handle=find_handle(arg(0));
             if(name.starts_with("SetupGetSourceInfo")){
@@ -567,7 +665,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_setup_inf(GuestState& state
             if(name.starts_with("SetupGetSourceFileLocation")){
                 // (InfHandle, InfContext, FileName, SourceId, ReturnBuffer, ReturnBufferSize, RequiredSize)：[SourceDisksFiles] 的磁碟編號與子目錄。
                 std::u16string file;
-                if(arg(1)){auto [h,owner,line]=context_line(read_context(arg(1)));file=line.fields.size()>1 && !line.fields[1].empty()?field_text(h,owner,line.fields[1]):line.fields.empty()?std::u16string{}:field_text(h,owner,line.fields.front());}
+                if(arg(1))file=copy_source_name(read_context(arg(1)));
                 else if(arg(2))file=read_text(arg(2));else return fail(87);
                 if(!arg(3))return fail(87);const auto found=first_line(handle,arg(0),u"SourceDisksFiles",file,true);if(!found)return fail(line_not_found);
                 const auto id=driver_store::number(line_field(*found,0));if(!id)return fail(13);memory.check(GuestAddress{arg(3)},4,Access::Write);memory.store(GuestAddress{arg(3)},32,*id);
@@ -610,6 +708,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_setup_inf(GuestState& state
 #include "windows_setup_string_table.inc"
 #include "windows_setup_disk_log.inc"
 #include "windows_setup_file_queue.inc"
+#include "windows_setup_source_list.inc"
 #include "windows_setup_install.inc"
 #include "windows_setup_sections.inc"
 #include "windows_setup_helpers.inc"

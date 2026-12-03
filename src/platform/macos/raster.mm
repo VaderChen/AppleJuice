@@ -13,6 +13,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
 #include "x64arm/raster_surface.hpp"
+#include "../../services/kmt_primary_surface.hpp"
 #include "x64arm/windows_fonts.hpp"
 #include "x64arm/native_font_data.hpp"
 #include "x64arm/windows_transform.hpp"
@@ -73,11 +74,18 @@ class MetalRaster final:public RasterSurface,public std::enable_shared_from_this
     std::vector<std::uint32_t> upload_staging_;
     struct Reader {std::weak_ptr<MetalRaster> owner;id<MTLCommandBuffer> buffer;};
     std::vector<Reader> readers_;
-    id<MTLTexture> texture(std::uint32_t w,std::uint32_t h){
+    id<MTLTexture> texture(std::uint32_t w,std::uint32_t h,const std::shared_ptr<KmtPrimarySurface>& primary={}){
         const auto alignment=[device_->device minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm];
-        const auto stride=(static_cast<NSUInteger>(w)*4+alignment-1)/alignment*alignment;
+        if(!alignment)throw std::runtime_error("Metal 不支援線性 BGRA8 紋理");
+        const auto stride=primary?static_cast<NSUInteger>(primary->stride):(static_cast<NSUInteger>(w)*4+alignment-1)/alignment*alignment;
+        if(stride%alignment)throw std::runtime_error("Metal 主要顯示表面列距未對齊");
         auto allocation=[X64ArmGpuAllocation new];allocation.reservation=reserve_gpu_memory(stride*h);
-        allocation.buffer=[device_->device newBufferWithLength:allocation.reservation->size() options:MTLResourceStorageModeShared];
+        if(primary){
+            // Metal 命令可能晚於模式切換才完成，由 MTLBuffer 的解構 block 保住舊世代。
+            const auto lifetime=primary;
+            allocation.buffer=[device_->device newBufferWithBytesNoCopy:primary->pixels length:primary->length
+                options:MTLResourceStorageModeShared deallocator:^(void*,NSUInteger){(void)lifetime;}];
+        }else allocation.buffer=[device_->device newBufferWithLength:allocation.reservation->size() options:MTLResourceStorageModeShared];
         if(!allocation.buffer)throw std::bad_alloc();
         auto d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];d.storageMode=MTLStorageModeShared;d.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite;
         auto result=[allocation.buffer newTextureWithDescriptor:d offset:0 bytesPerRow:stride];if(!result)throw std::runtime_error("Metal shared-buffer texture 建立失敗");
@@ -214,9 +222,14 @@ class MetalRaster final:public RasterSurface,public std::enable_shared_from_this
         auto p=params(d);p.kind=5;p.rect={coordinate(x),coordinate(y),coordinate(x+it->second.size[0]),coordinate(y+it->second.size[1])};p.source={0,0,it->second.size[0],it->second.size[1]};p.blend=0x01ff0000;submit(p,d.excluded,it->second.texture);
     }
 public:
-    MetalRaster(std::uint32_t w,std::uint32_t h,std::span<const std::uint32_t> pixels,void* view):device_(device()),width_(w),height_(h){
-        texture_=texture(w,h);if(!texture_)throw std::runtime_error("Metal surface 配置失敗");std::vector<std::uint32_t> initial(static_cast<std::size_t>(w)*h,0xffffffffU);if(!pixels.empty()){if(pixels.size()!=initial.size())throw std::invalid_argument("Metal surface 像素數量不符");std::transform(pixels.begin(),pixels.end(),initial.begin(),[](auto c){return bgra(c)|0xff000000U;});}
-        [texture_ replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:initial.data() bytesPerRow:static_cast<NSUInteger>(w)*4];
+    MetalRaster(std::uint32_t w,std::uint32_t h,std::span<const std::uint32_t> pixels,void* view,
+                const std::shared_ptr<KmtPrimarySurface>& primary={}):device_(device()),width_(w),height_(h){
+        texture_=texture(w,h,primary);if(!texture_)throw std::runtime_error("Metal surface 配置失敗");
+        if(!primary){
+            std::vector<std::uint32_t> initial(static_cast<std::size_t>(w)*h,0xffffffffU);
+            if(!pixels.empty()){if(pixels.size()!=initial.size())throw std::invalid_argument("Metal surface 像素數量不符");std::transform(pixels.begin(),pixels.end(),initial.begin(),[](auto c){return bgra(c)|0xff000000U;});}
+            [texture_ replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:initial.data() bytesPerRow:static_cast<NSUInteger>(w)*4];
+        }
         if(view){NSView* host=(__bridge NSView*)view;host.wantsLayer=YES;layer_=[CAMetalLayer layer];layer_.device=device_->device;layer_.pixelFormat=MTLPixelFormatBGRA8Unorm;layer_.framebufferOnly=NO;
             auto color_space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);layer_.colorspace=color_space;CGColorSpaceRelease(color_space);
             layer_.drawableSize=CGSizeMake(w,h);presentation_view_=[[X64ArmRasterView alloc] initWithFrame:host.bounds];
@@ -307,4 +320,9 @@ public:
 };
 }
 std::shared_ptr<RasterSurface> make_hardware_raster(std::uint32_t w,std::uint32_t h,std::span<const std::uint32_t> pixels,void* view){if(!w || !h || w>16384 || h>16384 || std::uint64_t{w}*h>64*1024*1024)throw std::invalid_argument("Metal surface 大小超限");@autoreleasepool{return std::make_shared<MetalRaster>(w,h,pixels,view);}}
+std::shared_ptr<RasterSurface> make_kmt_primary_raster(std::shared_ptr<KmtPrimarySurface> primary){
+    if(!primary || primary->mode.bits_per_pixel!=32 || !primary->pixels)return {};
+    @autoreleasepool{return std::make_shared<MetalRaster>(primary->mode.width,primary->mode.height,
+        std::span<const std::uint32_t>{},nullptr,primary);}
+}
 }

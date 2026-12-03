@@ -3,9 +3,9 @@
 // - MFWrapMediaType／MFUnwrapMediaType：新型別帶指定主要型別與子型別，原型別的屬性以同一格式存成 MF_MT_WRAPPED_TYPE。
 // - MFCompareFullToPartialMediaType：主要型別相同，且部分型別的每個屬性在完整型別中都存在且值相同。
 // - MFAverageTimePerFrameToFrameRate：常見幀率（NTSC 1000/1001 系列與整數幀率）誤差在 1 個 100 ns 內時回傳標準分數，否則為 10000000/平均時間（約分）。
-// - MFllMulDiv：以 128 位元計算 (a*b+d)/c，超出範圍時飽和。MFHeapAlloc／MFHeapFree：程序堆積。MFCreatePathFromURL：沿用 PathCreateFromUrlW，結果以 CoTaskMemAlloc 配置。
+// - MFllMulDiv：以 128 位元計算 (a*b+d)/c，超出範圍時飽和。MFHeapAlloc／MFHeapFree：程序堆積。媒體路徑與 URL 共用 Shell 的轉換規則，以 COM 工作配置器回傳。
 if(name=="MFGetAttributesAsBlobSize" || name=="MFGetAttributesAsBlob" || name=="MFInitAttributesFromBlob" || name=="MFWrapMediaType" || name=="MFUnwrapMediaType" ||
-   name=="MFCompareFullToPartialMediaType" || name=="MFAverageTimePerFrameToFrameRate" || name=="MFllMulDiv" || name=="MFHeapAlloc" || name=="MFHeapFree" || name=="MFCreatePathFromURL"){
+   name=="MFCompareFullToPartialMediaType" || name=="MFAverageTimePerFrameToFrameRate" || name=="MFllMulDiv" || name=="MFHeapAlloc" || name=="MFHeapFree" || name=="MFCreatePathFromURL" || name=="MFCreateURLFromPath"){
     const Guid wrapped=mf::guid(0x4d3f7b23,0xd02f,0x4e6c,{0x9b,0xee,0xe4,0xbf,0x2c,0x6c,0x69,0x5d});
     const auto attributes_of=[&](std::uint64_t pointer){require(pointer!=0,pointer_error);auto item=entry(pointer).object;require(mf::attributes(item->kind),no_interface);return item;};
     const auto load_items=[&](Object& target,std::span<const std::uint8_t> bytes){
@@ -49,12 +49,31 @@ if(name=="MFGetAttributesAsBlobSize" || name=="MFGetAttributesAsBlob" || name=="
         const auto size=arg(0);if(size>256U*1024U*1024U){result=0;}
         else {result=allocate_heap(memory,std::max<std::uint64_t>(size,1));if(result && (d(1)&8U))memory.write(GuestAddress{result},std::vector<std::uint8_t>(static_cast<std::size_t>(std::max<std::uint64_t>(size,1))));}
     }else if(name=="MFHeapFree"){if(arg(0))(void)free_heap(memory,arg(0),state);}
-    else if(name=="MFCreatePathFromURL"){
-        require(arg(0)!=0 && arg(1)!=0,pointer_error);out(arg(1));
-        GuestScratch scratch(*this,memory,state);const auto buffer=scratch.allocate(2*32768),length=scratch.allocate(4);memory.store(GuestAddress{length},32,32768);
-        const auto status=static_cast<std::uint32_t>(nested_service(state,memory,"shlwapi.dll","PathCreateFromUrlW",{arg(0),buffer,length,0}));
-        require(!status,status==0x80070057U?invalid:status);
-        const auto bytes=utf16_bytes(read_utf16(memory,GuestAddress{buffer},32767));const auto path=allocate_heap(memory,bytes.size());if(!path)throw std::bad_alloc{};
-        memory.write(GuestAddress{path},bytes);gui_.task_allocations.insert(path);put(arg(1),path,bits);
+    else if(name=="MFCreatePathFromURL" || name=="MFCreateURLFromPath"){
+        require(arg(0)!=0 && arg(1)!=0,pointer_error);
+        out(arg(1));
+        constexpr std::size_t internet_max_url_length=2084;
+        const auto input=read_utf16(memory,GuestAddress{arg(0)},internet_max_url_length);
+        std::u16string converted;
+        if(name=="MFCreateURLFromPath"){
+            auto [url,already_url]=file_url_from_path(input);
+            converted=std::move(url);
+            result=already_url?1U:0U;
+        }else{
+            auto path=file_path_from_url(input);
+            require(path.has_value(),invalid);
+            converted=std::move(*path);
+        }
+        const auto bytes=utf16_bytes(converted);
+        const auto output=allocate(bytes.size());
+        try{
+            gui_.task_allocations.insert(output);
+            memory.write(GuestAddress{output},bytes);
+            put(arg(1),output,bits);
+        }catch(...){
+            gui_.task_allocations.erase(output);
+            (void)free_heap(memory,output,state);
+            throw;
+        }
     }
 }

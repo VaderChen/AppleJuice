@@ -1,3 +1,4 @@
+#include "mailslot_path.hpp"
 #include "nt_time_bias.h"
 #include "msvcp_sync_objects.hpp"
 #include "windows_callback_stack.hpp"
@@ -78,7 +79,7 @@ constexpr std::string_view nt_pipe_root_key="\\Device\\NamedPipe\\";
 std::uint32_t nt_status(std::uint32_t error){
     switch(error){case 0:return 0;case 1:return 0xc0000010U;case 2:return 0xc0000034U;case 3:return 0xc000003aU;case 5:return 0xc0000022U;case 6:return 0xc0000008U;
     case 8:return 0xc0000017U;case 19:return 0xc00000a2U;case 24:return 0xc0000004U;case 32:return 0xc0000043U;case 33:return 0xc0000054U;case 38:return 0xc0000011U;
-    case 50:return 0xc00000bbU;case 80:case 183:return 0xc0000035U;case 87:return 0xc000000dU;case 109:return 0xc000014bU;
+    case 50:return 0xc00000bbU;case 53:return 0xc00000beU;case 80:case 183:return 0xc0000035U;case 87:return 0xc000000dU;case 109:return 0xc000014bU;
     case 112:return 0xc000007fU;case 122:return 0xc0000023U;case 123:return 0xc0000033U;case 193:return 0xc000007bU;case 234:return 0x80000005U;case 267:return 0xc0000103U;
     case 230:return 0xc00000adU;case 231:return 0xc00000abU;case 232:return 0xc00000b1U;case 233:return 0xc00000b0U;case 535:return 0xc00000b2U;case 536:return 0xc00000b3U;
     case 288:return 0xc0000046U;case 298:return 0xc0000047U;case 995:return 0xc0000120U;case 997:return 0x103U;case 998:return 0xc0000005U;
@@ -288,6 +289,7 @@ std::span<const WindowsServiceDescriptor> nt_native_service_descriptors(){
         {"ntdll.dll","NtWaitForMultipleObjects",5,0,0,0xd},{"ntdll.dll","NtWaitForMultipleObjects32",5,0,0,0xd},
         {"ntdll.dll","NtSuspendThread",2},{"ntdll.dll","NtResumeThread",2},
         // NtCreateNamedPipeFile：DesiredAccess、ShareAccess、CreateDisposition、CreateOptions、管道型態／讀取／完成模式、實例數與配額皆為 ULONG。
+        {"ntdll.dll","NtCreateMailslotFile",8,0,0,0x72},{"ntdll.dll","ZwCreateMailslotFile",8,0,0,0x72},
         {"ntdll.dll","NtCreateNamedPipeFile",14,0,0,0x1ff2},{"ntdll.dll","ZwCreateNamedPipeFile",14,0,0,0x1ff2},
         {"ntdll.dll","NtGetContextThread",2},{"ntdll.dll","ZwGetContextThread",2},{"ntdll.dll","NtSetContextThread",2},{"ntdll.dll","ZwSetContextThread",2},
         {"ntdll.dll","NtCreateSection",7,0,0,0x32},{"ntdll.dll","NtOpenSection",3,0,0,0x2},{"ntdll.dll","NtMapViewOfSection",10,0,0,0x380},
@@ -1053,6 +1055,21 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_native(GuestState& state
             for(const auto& [offset,value]:std::array<std::pair<unsigned,std::uint64_t>,4>{{{0,m.created},{8,m.accessed},{16,m.modified},{24,m.changed}}})memory.store(GuestAddress{call(1)+offset},64,value);
             if(full){memory.store(GuestAddress{call(1)+32},64,m.allocation_size);memory.store(GuestAddress{call(1)+40},64,m.size);}memory.store(GuestAddress{call(1)+(full?48:32)},32,m.attributes);return finish(0);
         }
+        if(name=="NtCreateMailslotFile" || name=="ZwCreateMailslotFile"){
+            memory.check(GuestAddress{call(0)},unit,Access::Write);memory.check(GuestAddress{call(3)},unit*2,Access::Write);
+            const auto attr=object_attributes(memory,call(2),x86_,false,true);
+            const auto options=static_cast<std::uint32_t>(call(4)),access=static_cast<std::uint32_t>(call(1));
+            if((options&~0x32U) || (options&0x30U)==0x30U || ((options&0x30U) && !(access&0x100000U)))return finish(0xc000000dU);
+            CreationSecurity attributes;attributes.inherit=attr.flags&2U;
+            if(attr.security)attributes.descriptor=security::read_descriptor(memory,attr.security,x86_,true);
+            MailslotInfo mail;mail.quota=static_cast<std::uint32_t>(call(5));mail.maximum=static_cast<std::uint32_t>(call(6));
+            mail.timeout=call(7)?static_cast<std::int64_t>(memory.load(GuestAddress{call(7)},64)):INT64_MAX;
+            std::uint64_t handle{};const auto error=open_mailslot(path(attr),access,options&0x30U,std::move(attributes),&mail,handle);
+            const auto status=nt_status(error);
+            if(!status)memory.store(GuestAddress{call(0)},bits,handle);
+            memory.store(GuestAddress{call(3)},bits,status);memory.store(GuestAddress{call(3)+unit},bits,status?0:2);
+            return finish(status);
+        }
         if(name=="NtCreateNamedPipeFile" || name=="ZwCreateNamedPipeFile"){
             // 管道伺服端：NT 名稱（\Device\NamedPipe\、\??\pipe\、\DosDevices\pipe\、\GLOBAL??\pipe\）轉成 \\.\pipe\ 後沿用
             // CreateNamedPipeW 的跨程序命名空間、安全描述元、實例數與首實例契約。FILE_CREATE 對應 FILE_FLAG_FIRST_PIPE_INSTANCE，
@@ -1099,9 +1116,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_native(GuestState& state
             const bool create=name=="NtCreateFile";const auto attr=object_attributes(memory,call(2),x86_,false,true);
             // 管道檔案系統根目錄 \Device\NamedPipe\：回傳目錄 handle，供 NtCreateNamedPipeFile 以相對名稱建立（含匿名管道）。
             const auto upper_name=[&]{std::u16string out(attr.name);for(auto& c:out)c=windows_path_upper(c);return out;}();
-            if(!attr.root && (upper_name==u"\\DEVICE\\NAMEDPIPE\\" || upper_name==u"\\DEVICE\\NAMEDPIPE")){
+            const bool mail_root=upper_name==u"\\DEVICE\\MAILSLOT\\" || upper_name==u"\\DEVICE\\MAILSLOT";
+            if(!attr.root && (mail_root || upper_name==u"\\DEVICE\\NAMEDPIPE\\" || upper_name==u"\\DEVICE\\NAMEDPIPE")){
                 memory.check(GuestAddress{call(0)},unit,Access::Write);memory.check(GuestAddress{call(3)},unit*2,Access::Write);
-                FileHandle root;root.key=std::string(nt_pipe_root_key);root.path=root.key;root.metadata.attributes=0x10;root.access=static_cast<std::uint32_t>(call(1));
+                FileHandle root;root.key=mail_root?"\\Device\\Mailslot\\":std::string(nt_pipe_root_key);root.path=mail_root?"\\\\.\\mailslot":root.key;root.metadata.attributes=0x10;root.access=static_cast<std::uint32_t>(call(1));
                 root.bytes=std::make_shared<const std::vector<std::uint8_t>>();
                 const auto handle=runtime_.allocate_wait_handle();root.object=handle;files_.emplace(handle,std::move(root));runtime_.handle_flags[handle]=(attr.flags&2U)?1U:0U;
                 memory.store(GuestAddress{call(0)},bits,handle);memory.store(GuestAddress{call(3)},bits,0);memory.store(GuestAddress{call(3)+unit},bits,1);
@@ -1109,12 +1127,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_native(GuestState& state
             }
             // 以管道 handle 為根、名稱空白：開啟同一管道的另一端（kernelbase CreatePipe 取得寫入端的方式）。
             const auto pipe_root=attr.root && attr.name.empty()?files_.find(attr.root):files_.end();
-            const auto file=pipe_root!=files_.end() && pipe_root->second.pipe?u"\\\\.\\pipe"+pipe_root->second.pipe->file_name():path(attr);const auto options=static_cast<std::uint32_t>(call(create?8:5)),disposition=create?static_cast<std::uint32_t>(call(7)):1U;
+            const auto file=pipe_root!=files_.end() && pipe_root->second.pipe?(pipe_root->second.pipe->mailslot()?u"\\\\.\\mailslot":u"\\\\.\\pipe")+pipe_root->second.pipe->file_name():path(attr);const auto options=static_cast<std::uint32_t>(call(create?8:5)),disposition=create?static_cast<std::uint32_t>(call(7)):1U;
             if(trace_native_call(name))std::fprintf(stderr,"[native_file_open] pid=%u api=%.*s path=%s access=%x share=%x disposition=%u options=%x attributes=%x\n",process_id(),int(name.size()),name.data(),utf16_to_utf8(file).c_str(),static_cast<unsigned>(call(1)),static_cast<unsigned>(call(create?6:4)),disposition,options,create?static_cast<unsigned>(call(5)):0U);
             memory.check(GuestAddress{call(0)},unit,Access::Write);memory.check(GuestAddress{call(3)},unit*2,Access::Write);
             if(disposition>5 || (options&~0x0060587fU) || (options&0x30U)==0x30U || ((options&0x30U) && !(call(1)&0x100000U)) || ((options&1U) && (options&0x40U)))return finish(0xc000000dU);
             if(create && (call(9) || call(10)))return finish(0xc00000bbU);
-            const bool device=file.starts_with(u"\\\\.\\") || detail::volume_device_path(file).volume;
+            const bool device=file.starts_with(u"\\\\.\\") || !mailslot::server(file).empty() || detail::volume_device_path(file).volume;
             // DOS 裝置不以宿主路徑預查；分享、存在與建立契約由裝置 provider 驗證。
             const auto info=device?FileInformation{}:filesystem_.information(utf16_to_utf8(file));const bool existed=device || !info.error;if(info.error && info.error!=2 && info.error!=3)return finish(nt_status(info.error));
             if(existed && (options&0x40U) && (info.metadata.attributes&0x10U))return finish(0xc00000baU);
@@ -1221,6 +1239,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_native(GuestState& state
         }
         throw HostCallFault("未知 NT 原生服務");
     }catch(const NativeError& error){if(op.scratch)(void)free_heap(memory,op.scratch,state);return failure(error.status);}
+    catch(const SecurityDescriptorError& error){if(op.scratch)(void)free_heap(memory,op.scratch,state);return failure(nt_status(error.code));}
     catch(const MemoryFault&){if(op.scratch)(void)free_heap(memory,op.scratch,state);return failure(0xc0000005U);}
     catch(const std::bad_alloc&){if(op.scratch)(void)free_heap(memory,op.scratch,state);return failure(0xc0000017U);}
 }

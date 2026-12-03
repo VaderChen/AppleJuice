@@ -49,11 +49,18 @@ EXPORT int MEMBER cvt_wide_unshift(const void* obj,Address state,Address first,A
 }
 
 #include "msvcp_streambuf_cursor.hpp"
-EXPORT __attribute__((section(".rdata"))) const volatile Address legacy_cvt_ids[4]{};
-EXPORT Address __cdecl cvt_id80g(){return legacy_cvt_ids[0];}
-EXPORT Address __cdecl cvt_id80w(){return legacy_cvt_ids[1];}
-EXPORT Address __cdecl cvt_id90g(){return legacy_cvt_ids[2];}
-EXPORT Address __cdecl cvt_id90w(){return legacy_cvt_ids[3];}
+enum class LegacyFacetId : unsigned {
+#define FACET_ID(tag,scope) tag,
+#include "msvcp_legacy_facet_ids.inc"
+#undef FACET_ID
+    count
+};
+EXPORT __attribute__((section(".rdata"))) const volatile Address legacy_facet_ids[2][unsigned(LegacyFacetId::count)]{};
+#define FACET_ID(tag,scope) \
+    EXPORT Address __cdecl facet_id80_##tag(){return legacy_facet_ids[0][unsigned(LegacyFacetId::tag)];} \
+    EXPORT Address __cdecl facet_id90_##tag(){return legacy_facet_ids[1][unsigned(LegacyFacetId::tag)];}
+#include "msvcp_legacy_facet_ids.inc"
+#undef FACET_ID
 namespace {
 struct CvtBufferMemory {
     using Word=Address;

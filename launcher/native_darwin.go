@@ -72,13 +72,16 @@ func nativePick(folder, probe bool, title string, single ...bool) ([]string, err
 	return paths, err
 }
 func nativeConfigure(window unsafe.Pointer) { C.launcher_configure(window) }
-func nativePrimaryWindow(testing, normalStartup bool) (unsafe.Pointer, error) {
+func nativePrimaryWindow(testing, normalStartup, pinPrimary bool) (unsafe.Pointer, error) {
 	mode := C.int(0)
 	if testing {
 		mode = 1
 	}
 	if normalStartup {
 		mode |= 2
+	}
+	if pinPrimary {
+		mode |= 4
 	}
 	window := C.launcher_primary_window(mode)
 	if window == nil {

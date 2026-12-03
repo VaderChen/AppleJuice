@@ -135,6 +135,7 @@ inline constexpr ForwardedExportName unicows_msvfw32_exports[]{
 };
 
 inline constexpr ForwardedExportName unicows_oleacc_exports[]{
+    {"CreateStdAccessibleProxyW",1},
     {"GetRoleTextW",1},
     {"GetStateTextW",1},
 };

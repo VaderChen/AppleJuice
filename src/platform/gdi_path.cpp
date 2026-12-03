@@ -89,9 +89,14 @@ std::array<GuiRegion,2> gui_cosmetic_dashes(const std::vector<GuiPathPoint>& pat
 }
 
 GuiRegion native_path_region(const std::vector<GuiPathPoint>& input,unsigned fill_mode){
+    return native_path_region(input,fill_mode,{INT32_MIN,INT32_MIN,INT32_MAX,INT32_MAX});
+}
+GuiRegion native_path_region(const std::vector<GuiPathPoint>& input,unsigned fill_mode,const GuiRect& clip){
 #if defined(__APPLE__)
     if(input.empty())return {};PathOwner source{path(input)};const auto box=CGPathGetPathBoundingBox(source.value);if(CGRectIsNull(box) || CGRectIsEmpty(box))return {};
-    const double l=std::floor(CGRectGetMinX(box)),t=std::floor(CGRectGetMinY(box)),r=std::ceil(CGRectGetMaxX(box)),b=std::ceil(CGRectGetMaxY(box));
+    const double l=std::max<double>(clip[0],std::floor(CGRectGetMinX(box))),t=std::max<double>(clip[1],std::floor(CGRectGetMinY(box)));
+    const double r=std::min<double>(clip[2],std::ceil(CGRectGetMaxX(box))),b=std::min<double>(clip[3],std::ceil(CGRectGetMaxY(box)));
+    if(l>=r || t>=b)return {};
     if(l<=-(1<<26) || t<=-(1<<26) || r>=(1<<26) || b>=(1<<26))throw std::invalid_argument("GDI region 座標超出範圍");
     const auto width=static_cast<std::size_t>(r-l),height=static_cast<std::size_t>(b-t);
     if(!width || !height)return {};if(width>32768 || height>32768 || width*height>64*1024*1024)throw std::length_error("GDI path 遮罩超過上限");
@@ -105,13 +110,16 @@ GuiRegion native_path_region(const std::vector<GuiPathPoint>& input,unsigned fil
         previous=std::move(spans);if(output.size()>4096)throw std::length_error("GDI region 超過矩形上限");
     }return output;
 #else
-    (void)input;(void)fill_mode;throw std::domain_error("本平台無原生 path 後端");
+    (void)input;(void)fill_mode;(void)clip;throw std::domain_error("本平台無原生 path 後端");
 #endif
 }
 std::vector<GuiPathPoint> native_stroke_path(const std::vector<GuiPathPoint>& input,const GuiTransform& transform,double width,unsigned style,double miter){
     return native_stroke_path(input,transform,width,style,miter,{});
 }
 std::vector<GuiPathPoint> native_stroke_path(const std::vector<GuiPathPoint>& input,const GuiTransform& transform,double width,unsigned style,double miter,std::span<const double> dash){
+    return native_stroke_path(input,transform,width,style,miter,dash,0);
+}
+std::vector<GuiPathPoint> native_stroke_path(const std::vector<GuiPathPoint>& input,const GuiTransform& transform,double width,unsigned style,double miter,std::span<const double> dash,double phase){
 #if defined(__APPLE__)
     if(input.empty() || width<=0)return {};const auto inverse=gui_inverse(transform);if(!inverse)throw std::invalid_argument("GDI stroke 矩陣不可逆");
     PathOwner device{path(input)};auto inv=affine(*inverse),matrix=affine(transform);PathOwner logical{CGPathCreateCopyByTransformingPath(device.value,&inv)};if(!logical.value)throw std::bad_alloc();
@@ -132,7 +140,7 @@ std::vector<GuiPathPoint> native_stroke_path(const std::vector<GuiPathPoint>& in
             previous=point;
         }
         if(length/period*static_cast<double>(dash.size())>65536)throw std::length_error("GDI 虛線段數超出上限");
-        dashed.value=CGPathCreateCopyByDashingPath(logical.value,nullptr,0,dash.data(),dash.size());
+        dashed.value=CGPathCreateCopyByDashingPath(logical.value,nullptr,phase,dash.data(),dash.size());
         if(!dashed.value)throw std::bad_alloc();
     }
     PathOwner stroke{CGPathCreateCopyByStrokingPath(dashed.value?dashed.value:logical.value,nullptr,width,cap,join,miter)};if(!stroke.value)throw std::bad_alloc();
@@ -148,7 +156,7 @@ std::vector<GuiPathPoint> native_stroke_path(const std::vector<GuiPathPoint>& in
     }catch(...){c.error=std::current_exception();}});
     if(collector.error)std::rethrow_exception(collector.error);return gui_flatten_path(collector.points);
 #else
-    (void)input;(void)transform;(void)width;(void)style;(void)miter;(void)dash;throw std::domain_error("本平台無原生 stroke 後端");
+    (void)input;(void)transform;(void)width;(void)style;(void)miter;(void)dash;(void)phase;throw std::domain_error("本平台無原生 stroke 後端");
 #endif
 }
 }

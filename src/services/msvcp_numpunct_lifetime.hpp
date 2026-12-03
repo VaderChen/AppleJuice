@@ -57,6 +57,24 @@ inline constexpr unsigned classic_area=conversion_area-2*8;
 inline constexpr unsigned table_area=classic_area-4*16*8;
 inline constexpr unsigned legacy_ios_area=table_area-2*8;
 inline constexpr unsigned basic_ios_area=legacy_ios_area-3*4*8;
+struct LocaleTable {
+    std::string_view vc12,vc14;
+    unsigned slots;
+    constexpr std::string_view symbol(unsigned version)const{return version==120?vc12:vc14;}
+};
+inline constexpr LocaleTable modern_locale_tables[]{
+    {"??_7?$codecvt@DDH@std@@6B@","??_7?$codecvt@DDU_Mbstatet@@@std@@6B@",10},
+    {"??_7?$codecvt@GDH@std@@6B@","??_7?$codecvt@GDU_Mbstatet@@@std@@6B@",10},
+    {"??_7?$codecvt@_WDH@std@@6B@","??_7?$codecvt@_WDU_Mbstatet@@@std@@6B@",10},
+    {{},"??_7?$codecvt@_SDU_Mbstatet@@@std@@6B@",10},
+    {{},"??_7?$codecvt@_UDU_Mbstatet@@@std@@6B@",10},
+    {"??_7codecvt_base@std@@6B@","??_7codecvt_base@std@@6B@",6},
+    {msvcp_classic::vtable,msvcp_classic::vtable,3},
+};
+// 此頁的舊版 codecvt 配置只由 VC10／VC11 使用，VC12／VC14 的排列依自身 ABI。
+inline constexpr unsigned modern_locale_area=8192;
+inline constexpr unsigned modern_locale_stride=11*8;
+static_assert(modern_locale_area+std::size(modern_locale_tables)*modern_locale_stride<=12288);
 template<unsigned Version,std::size_t N> inline constexpr auto with_basic_ios(std::array<std::string_view,N> old){
     constexpr auto count=msvcp_basic_ios::count(Version);
     std::array<std::string_view,N+count> result{};
@@ -112,8 +130,9 @@ inline constexpr auto numeric8=with_collate<80>(with_numeric<80>(vc8));
 inline constexpr auto numeric10=with_numeric<100>(vc10);
 template<unsigned First> constexpr auto with_codecvt(){
     constexpr auto& tables=msvcp_legacy_cvt::tables;
-    std::array<std::string_view,numeric10.size()+tables.size()-First> out{};
+    std::array<std::string_view,numeric10.size()+tables.size()-First+1> out{};
     std::copy(tables.begin()+First,tables.end(),std::copy(numeric10.begin(),numeric10.end(),out.begin()));
+    out.back()=msvcp_classic::vtable;
     return out;
 }
 inline constexpr auto conversion10=with_codecvt<2>();
@@ -123,7 +142,16 @@ template<unsigned Count,std::size_t N> constexpr auto with_facet_base(const std:
     return out;
 }
 inline constexpr auto conversion11=with_facet_base<2>(with_codecvt<0>());
-inline constexpr auto modern_facet=with_facet_base<2>(vc10);
+template<unsigned Version> constexpr auto modern_facet(){
+    constexpr auto common=with_facet_base<2>(vc10);
+    constexpr auto count=std::ranges::count_if(modern_locale_tables,[](const auto& entry){return !entry.symbol(Version).empty();});
+    std::array<std::string_view,common.size()+count> result{};
+    auto next=std::copy(common.begin(),common.end(),result.begin());
+    for(const auto& entry:modern_locale_tables)if(const auto symbol=entry.symbol(Version);!symbol.empty())*next++=symbol;
+    return result;
+}
+inline constexpr auto facet12=modern_facet<120>();
+inline constexpr auto facet14=modern_facet<140>();
 inline constexpr auto facet6=with_facet_base<1>(numeric6);
 inline constexpr auto facet7=with_facet_base<1>(numeric7);
 inline constexpr auto facet8=with_facet_base<1>(numeric8);
@@ -131,7 +159,8 @@ inline std::span<const std::string_view> own_tables(std::string_view dll){
     const auto ver=msvcp_detail::stream_version(dll);
     if(ver==100)return conversion10;
     if(ver==110)return conversion11;
-    if(ver>=120 && dll!="msvcp_win.dll" && dll!="msvcp120_app.dll")return modern_facet;
+    if(dll=="msvcp120.dll")return facet12;
+    if(dll=="msvcp140.dll")return facet14;
     if(ver==60)return facet6;
     if(ver==70 || ver==71)return facet7;
     if(ver==80)return facet8;
@@ -143,6 +172,11 @@ inline std::span<const std::string_view> own_tables(std::string_view dll){
     return msvcp_time_lifetime::own_tables(dll);
 }
 inline unsigned table_offset(std::string_view symbol,unsigned p,std::string_view dll={}){
+    if(dll=="msvcp120.dll" || dll=="msvcp140.dll"){
+        const auto version=msvcp_detail::stream_version(dll);
+        for(unsigned i=0;i<std::size(modern_locale_tables);++i)
+            if(symbol==modern_locale_tables[i].symbol(version))return modern_locale_area+i*modern_locale_stride+p;
+    }
     for(unsigned i=0;i<2;++i)if(symbol==msvcp_facet_base::tables[i])return msvcp_facet_base::table_offset(i,p);
     if(symbol==msvcp_time_lifetime::base_table)return collate_area-4*8+p;
     const auto& collate=msvcp_collate::tables;

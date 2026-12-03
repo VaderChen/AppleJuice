@@ -57,7 +57,7 @@ if(service.family==msvcp_cvt_links::lookup || service.family==msvcp_string_strea
                 }else{
                     const auto loc=codecvt?source:ver==60?source+layout.locale:ptr(source+layout.locale);
                     const auto imp=loc?ptr(loc):0,global=ptr(profile.current),classic=ptr(profile.cell);
-                    const auto cell=codecvt?builtin_constant_address(dll,kind?msvcp_cvt_links::cells[kind-1]:"?id@?$codecvt@DDH@std@@2V0locale@2@A"):msvcp_ctype_id(ver,kind);
+                    const auto cell=codecvt?builtin_constant_address(dll,kind?msvcp_cvt_links::ids[kind-1].cell:"?id@?$codecvt@DDH@std@@2V0locale@2@A"):msvcp_ctype_id(ver,kind);
                     const auto id=msvcp_locale_ids::facet_id(m,cell,
                         builtin_constant_address(dll,msvcp_locale_ids::counter),bits);
                     if(imp)facet=msvcp_classic::find_facet(mem,loc,id,profile.current,p,global!=0);

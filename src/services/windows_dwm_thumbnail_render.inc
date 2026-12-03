@@ -14,11 +14,26 @@ const auto dwm_window = [&](std::uint64_t handle) -> std::optional<SharedWindowI
 };
 const auto dwm_refresh = [&](DwmThumbnails& thumbnails, bool force) {
     auto* presenter = dynamic_cast<DwmThumbnailPresenter*>(native_gui_.get());
-    if (!presenter || thumbnails.entries.empty()) return;
+    if (!presenter) return;
     const auto now = std::chrono::steady_clock::now();
     if (!force && now - thumbnails.last_refresh < std::chrono::milliseconds(16)) return;
     thumbnails.last_refresh = now;
     const auto saved_error = last_error_;
+    for(auto& [handle,iconic]:thumbnails.iconic){
+        const auto found=gui_.windows.find(handle);
+        if(found==gui_.windows.end())continue;
+        const auto& window=found->second;
+        const bool dock_visible=!window.parent && window.visible && window.show_command==2 && !window.display_affinity;
+        if(dock_visible!=iconic.dock_visible){
+            iconic.dock_visible=dock_visible;
+            presenter->set_dock_thumbnail(handle,dock_visible && iconic.image?&*iconic.image:nullptr,iconic.frame);
+        }
+        if(iconic.dock_visible){
+            const auto size=dwm_window(handle);
+            if(size)if(const auto limits=iconic.request(size->outer_width,size->outer_height))
+                enqueue_gui_message({handle,0,limits,0x0323});
+        }
+    }
     for (auto it = thumbnails.entries.begin(); it != thumbnails.entries.end();) {
         const auto& [id, thumbnail] = *it;
         const auto source = dwm_window(thumbnail.source);
@@ -28,26 +43,42 @@ const auto dwm_refresh = [&](DwmThumbnails& thumbnails, bool force) {
             continue;
         }
         ++it;
-        if (!thumbnail.visible || !thumbnail.opacity || source->display_affinity) {
+        if (!thumbnail.visible || !thumbnail.opacity || source->display_affinity ||
+            (thumbnail.destination!=gui_.desktop && !gui_.windows.at(thumbnail.destination).visible)) {
             presenter->hide_thumbnail(id);
             continue;
         }
         std::optional<GuiBitmap> image;
+        const GuiBitmap* custom=nullptr;
         auto kind = DwmThumbnailSource::Local;
+        auto width=source->outer_width,height=source->outer_height;
+        if(thumbnail.destination_rect){
+            const auto& rect=*thumbnail.destination_rect;
+            width=static_cast<std::uint32_t>(std::clamp<std::int64_t>(std::int64_t{rect[2]}-rect[0],0,65535));
+            height=static_cast<std::uint32_t>(std::clamp<std::int64_t>(std::int64_t{rect[3]}-rect[1],0,65535));
+        }
         if (thumbnail.source == gui_.desktop) {
             kind = DwmThumbnailSource::Desktop;
             if (const auto base = rasters_.find(0x10000000U); base != rasters_.end()) image = base->second->snapshot();
         } else if (source->process != process_id()) {
             const auto request = [&](std::uint64_t birth, std::array<std::uint64_t, 5>& fields, int fd) {
                 std::uint32_t status{};
-                return remote_process_request(memory, source->process, birth, 23, 3, fields, status, fd);
+                return remote_process_request(memory, source->process, birth, 23, 4, fields, status, fd);
             };
-            image = read_dwm_window_image(*source, process_identity_birth(), request);
-            kind = image && image->width == source->outer_width && image->height == source->outer_height
-                ? DwmThumbnailSource::RemoteWindow : DwmThumbnailSource::RemoteClient;
+            image = read_dwm_window_image(*source, process_identity_birth(), request,width,height,kind);
             if (!image) { presenter->hide_thumbnail(id); continue; }
+        } else if(const auto entry=thumbnails.iconic.find(thumbnail.source);entry!=thumbnails.iconic.end()){
+            auto& iconic=entry->second;
+            if(iconic.use_for_window(source->show==2,source->visible!=0)){
+                if(const auto limits=iconic.request(width,height))
+                    enqueue_gui_message({thumbnail.source,0,limits,0x0323});
+                if(iconic.image){
+                    custom=&*iconic.image;
+                    kind=iconic.frame?DwmThumbnailSource::IconicFramed:DwmThumbnailSource::Iconic;
+                }
+            }
         }
-        presenter->present_thumbnail(id, thumbnail, *source, kind, thumbnail.destination == gui_.desktop, image ? &*image : nullptr);
+        presenter->present_thumbnail(id, thumbnail, *source, kind, thumbnail.destination == gui_.desktop, custom?custom:image?&*image:nullptr);
     }
     last_error_ = saved_error;
 };

@@ -13,6 +13,7 @@
 #include "x64arm/resource_usage.hpp"
 #include <cstdlib>
 #include "windows_display_identity.hpp"
+#include "vidpn_ownership.hpp"
 #include "window_presentation_fault.hpp"
 #include "graphics_frame_test_control.hpp"
 #include "x64arm/windows_services.hpp"

@@ -90,6 +90,7 @@ std::span<const WindowsServiceDescriptor> gui_service_descriptors(){
         {"dwmapi.dll","DwmRegisterThumbnail",3},{"dwmapi.dll","DwmUnregisterThumbnail",1},
         {"dwmapi.dll","DwmUpdateThumbnailProperties",2},{"dwmapi.dll","DwmQueryThumbnailSourceSize",2},
         {"dwmapi.dll","DwmSetWindowAttribute",4},{"dwmapi.dll","DwmGetWindowAttribute",4},
+        {"dwmapi.dll","DwmSetIconicThumbnail",3,0,0,4},{"dwmapi.dll","DwmInvalidateIconicBitmaps",1},
         {"dwmapi.dll","DwmDefWindowProc",5},{"dwmapi.dll","DwmGetCompositionTimingInfo",2},{"dwmapi.dll","DwmFlush",0},
         {"dwmapi.dll","DwmGetColorizationColor",2},{"dwmapi.dll","#127",1},{"dwmapi.dll","#131",2,0,0,2},
         {"user32.dll","RegisterTouchWindow",2},{"user32.dll","UnregisterTouchWindow",1},{"user32.dll","IsTouchWindow",2},

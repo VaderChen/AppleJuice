@@ -11313,13 +11313,19 @@ inline constexpr ForwardedExportName vcruntime140_1_shared_exception_exports[]{
     {"__std_exception_copy", 3},
     {"__std_exception_destroy", 3},
 };
+#include "vc_strstream_forwarded_names.inc"
 inline constexpr ForwardedExports crt_forwarders[]{
     {"crtdll.dll","kernel32.dll",crtdll_kernel32_exports},
     {"crtdll.dll","msvcrt.dll",crtdll_msvcrt_exports},
     {"msvcp120_app.dll","msvcp120.dll",msvcp120_app_exports},
+    {"msvcp60.dll","applejuice-strstream60.dll",strstream60_exports},
     {"msvcp60.dll","msvcp90.dll",msvcp60_exports},
+    {"msvcp70.dll","applejuice-strstream70.dll",strstream70_exports},
     {"msvcp70.dll","msvcp90.dll",msvcp70_exports},
+    {"msvcp71.dll","applejuice-strstream71.dll",strstream71_exports},
     {"msvcp71.dll","msvcp90.dll",msvcp71_exports},
+    {"msvcp80.dll","applejuice-strstream80.dll",strstream80_exports},
+    {"msvcp90.dll","applejuice-strstream90.dll",strstream90_exports},
     {"msvcp_win.dll","msvcp140.dll",msvcp_win_exports},
     {"msvcr120_app.dll","msvcr120.dll",msvcr120_app_exports},
     {"msvcrt20.dll","msvcirt.dll",msvcrt20_msvcirt_exports},

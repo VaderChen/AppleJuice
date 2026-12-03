@@ -11,8 +11,10 @@
 #include <utility>
 #include <vector>
 
+namespace x64arm { struct RegistryState; }
 namespace x64arm::cng_config {
 inline constexpr std::u16string_view storage_provider=u"Microsoft Software Key Storage Provider";
+std::vector<std::u16string> storage_provider_names(const RegistryState&);
 struct Interface {
     std::uint32_t id{},flags{};
     std::vector<std::u16string> functions;
@@ -72,6 +74,15 @@ public:
     std::span<const std::uint8_t> at(std::uint64_t base){
         for(const auto& [pointer,offset]:links_)number(pointer,base+offset,unit_);
         return bytes_;
+    }
+    void storage_names(const std::vector<std::u16string>& names){
+        // 每列是名稱與選用註解兩個客體指標。登錄的 KSP 沒有提供註解欄。
+        const auto row_size=2U*unit_;
+        auto row=reserve(names.size()*row_size,unit_);
+        for(const auto& name:names){
+            string(row,name);
+            row+=row_size;
+        }
     }
     void registration(const Provider& provider){
         const auto root=reserve(4*unit_,unit_);

@@ -68,6 +68,7 @@ template<class Unit,bool shared> static auto writable_string(Size self){
     EXPORT void MEMBER guest_##tag##_swap(Size s,Size other){writable_string<Unit,shared>(s).swap(other);}
 #define COW_STORAGE(tag,Unit) \
     STORAGE_METHODS(cow_##tag,Unit,true) \
+    EXPORT void MEMBER guest_cow_##tag##_construct_empty(Size s){writable_string<Unit,true>(s).initialize();} \
     EXPORT Size MEMBER guest_cow_##tag##_construct_range_allocator(Size s,Size begin,Size end,Size){auto v=writable_string<Unit,true>(s);v.initialize();v.assign_range(begin,end);return s;} \
     EXPORT void MEMBER guest_cow_##tag##_copy_capacity(Size s,Size n){writable_string<Unit,true>(s).copy_capacity(n);}
 #define SMALL_STORAGE(tag,Unit) \
@@ -89,3 +90,11 @@ COW_STORAGE(D,unsigned char)
 COW_STORAGE(W,unsigned short)
 SMALL_STORAGE(D,unsigned char)
 SMALL_STORAGE(W,unsigned short)
+
+#include "msvcp_legacy_locale_compare.hpp"
+EXPORT Size MEMBER locale_name_shared(const Size* locale,Size out){
+    return guest_cow_D_construct_string(out,*locale+x64arm::msvcp_legacy_locale::name_offset(sizeof(Size)));
+}
+EXPORT Size MEMBER locale_name_small(const Size* locale,Size out){
+    return guest_D_construct_string(out,*locale+x64arm::msvcp_legacy_locale::name_offset(sizeof(Size)));
+}

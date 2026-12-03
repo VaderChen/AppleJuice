@@ -99,10 +99,12 @@
                 if(index==0)text=line.keyed?field_text(handle,file,line.key):line.fields.empty()?std::u16string{}:field_text(handle,file,line.fields.front());
                 else if(index<=line.fields.size())text=field_text(handle,file,line.fields[index-1]);
                 if(!text)return fail(87);
-                const auto key=std::tuple{context.file,context.section,context.line,index};
+                auto key=std::tuple{context.file,context.section,context.line,index,*text};
                 if(const auto found=handle.field_cache.find(key);found!=handle.field_cache.end())return succeed(found->second);
-                const auto bytes=utf16_bytes(*text);const auto at=allocate_heap(memory,bytes.size());if(!at)return fail(8);memory.write(GuestAddress{at},bytes);
-                handle.field_cache.emplace(key,at);return succeed(at);
+                const auto bytes=utf16_bytes(*text);const auto at=allocate_heap(memory,bytes.size());if(!at)return fail(8);
+                try{memory.write(GuestAddress{at},bytes);handle.field_cache.emplace(std::move(key),at);}
+                catch(...){(void)free_heap(memory,at,state);throw;}
+                return succeed(at);
             }
             if(name=="InstallCatalog" || name=="pSetupInstallCatalog"){
                 // (CatalogFile, DestFileName, FullPath)：以驅動程式驗證子系統把簽署目錄加入目錄資料庫，FullPath（MAX_PATH）取得安裝後的路徑；回傳 Win32 錯誤碼。InstallCatalog 為 ANSI。

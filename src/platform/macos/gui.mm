@@ -2113,6 +2113,7 @@ public:
     explicit CocoaGui(std::filesystem::path snapshot,bool begin_activity=true) : snapshot_(std::move(snapshot)) {
         if (![NSThread isMainThread]) throw std::runtime_error("AppKit GUI 必須在主執行緒執行");
         @autoreleasepool {
+            [NSUserDefaults.standardUserDefaults registerDefaults:@{@"AppleDockIconEnabled":@YES}];
             prepare_native_application();
             if(background_display_enabled()){
                 // sharedApplication 已初始化 AppKit；此後由 poll 手動派送事件。
@@ -2435,6 +2436,7 @@ public:
     void present(std::uint64_t handle,const GuiWindow& model) override {
         @autoreleasepool {const auto f=windows_.find(handle);if(f==windows_.end())return;auto& w=f->second;const auto old=w.model;w.model=model;if(w.alias)return;w.target.updating=YES;
             if(w.native)w.native.sharingType=model.display_affinity?NSWindowSharingNone:NSWindowSharingReadOnly;
+            if(w.native && model.display_affinity && !old.display_affinity)w.native.miniwindowImage=nil;
             if(!model.parent && !model.owner && model.application_icon!=dock_icon_ && (!model.application_icon.image.empty() || !model.application_icon.rgba.empty() || model.application_icon.system)){
                 NSImage* icon=list_icon(model.application_icon);if(icon){NSApp.applicationIconImage=icon;dock_icon_=model.application_icon;}
             }
@@ -3471,6 +3473,9 @@ public:
     }
     std::optional<GuiBitmap> capture_thumbnail_window(std::uint64_t handle) override {
         return dynamic_cast<DwmThumbnailPresenter&>(real("capture_thumbnail_window")).capture_thumbnail_window(handle);
+    }
+    void set_dock_thumbnail(std::uint64_t handle,const GuiBitmap* pixels,bool frame) override {
+        if(real_)dynamic_cast<DwmThumbnailPresenter&>(*real_).set_dock_thumbnail(handle,pixels,frame);
     }
     void hide_thumbnail(std::uint64_t id) override {
         if (real_) dynamic_cast<DwmThumbnailPresenter&>(*real_).hide_thumbnail(id);

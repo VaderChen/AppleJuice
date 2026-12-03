@@ -27,6 +27,11 @@ std::uint64_t field(const std::vector<std::uint8_t>& bytes,std::uint64_t at,unsi
     std::uint64_t value=0;for(unsigned i=0;i<size;++i)value|=std::uint64_t{bytes[static_cast<std::size_t>(at)+i]}<<(8*i);return value;
 }
 std::u16string leaf_name(std::u16string_view path){return std::u16string(path.substr(path.find_last_of(u"\\/")+1));}
+std::u16string join_path(std::u16string directory,std::u16string_view leaf){
+    if(!directory.empty() && directory.back()!=u'\\' && directory.back()!=u'/')directory+=u'\\';
+    directory.append(leaf);
+    return directory;
+}
 // 以 NUL 結尾（或到 limit 為止）的 8 位元字串。
 std::u16string narrow_text(const std::vector<std::uint8_t>& bytes,std::size_t at,std::size_t limit){
     std::string text;for(std::size_t i=at;i<bytes.size() && i<at+limit && bytes[i];++i)text.push_back(static_cast<char>(bytes[i]));return utf8_to_utf16_lossy(text);
@@ -188,9 +193,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_files(GuestState& s
         if(opened.error || !opened.bytes){error=opened.error?opened.error:2U;return std::nullopt;}
         try{return file_index(*opened.bytes);}catch(const BadFormat&){error=11;return std::nullopt;}
     };
-    const auto exists=[this](const std::u16string& path){
-        const auto info=filesystem_.information(utf16_to_utf8(normalized_windows_path(path,runtime_.current_directory)));return !info.error && !(info.metadata.attributes&16U);};
-    if(name=="EnumDirTree" || name=="EnumDirTreeW" || name=="SymFindFileInPath" || name=="SymFindFileInPathW")
+    const auto path_exists=[this](const std::u16string& path,bool directory){
+        try{
+            const auto info=filesystem_.information(utf16_to_utf8(normalized_windows_path(path,runtime_.current_directory)));
+            return !info.error && bool(info.metadata.attributes&16U)==directory;
+        }catch(const std::invalid_argument&){return false;}
+    };
+    const auto exists=[path_exists](const std::u16string& path){return path_exists(path,false);};
+    if(name.starts_with("EnumDirTree") || name.starts_with("SymFindFileInPath") || name=="FindFileInPath" || name=="FindFileInSearchPath")
         return nested_continuation(state,memory,"dbghelp 檔案搜尋",[this,service,unit,read_text,encode,index_of,exists](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
             const WindowsCall call(s,m,service);const auto symbol=service.symbol;
             const auto finish=[&](bool ok,std::uint32_t error){if(!ok)last_error_=error;call.return_to(s,ok?1U:0U);return std::optional<std::uint32_t>{};};
@@ -215,8 +225,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_files(GuestState& s
                 // SymFindFileInPath(hProcess, SearchPath, FileName, id, two, three, flags, FoundFile[MAX_PATH], callback, context)：
                 // 逐一搜尋路徑元素；指定 id 時以檔案索引核對（SSRVOPT_GUIDPTR 8：id 指向 GUID；SSRVOPT_DWORDPTR 4：指向 DWORD；
                 // 其餘為 DWORD 值），two 為映像大小或 PDB Age。回呼傳回 FALSE 表示接受該檔案，TRUE 繼續找下一個。
-                if(!call(2) || !call(7))co_return finish(false,87);
-                const auto flags=static_cast<std::uint32_t>(call(6)),two=static_cast<std::uint32_t>(call(4));
+                const bool dword_search=symbol=="FindFileInSearchPath";
+                const auto output=call(dword_search?6:7);
+                const auto callback=symbol.starts_with("SymFindFileInPath")?call(8):0;
+                if(!call(2) || !output)co_return finish(false,87);
+                const auto flags=dword_search?2U:static_cast<std::uint32_t>(call(6)),two=static_cast<std::uint32_t>(call(4));
                 std::array<std::uint8_t,16> guid{};std::uint32_t id=0;bool check=false;
                 if(flags&8U){if(!call(3))co_return finish(false,87);m.read(GuestAddress{call(3)},guid);check=true;}
                 else if(flags&4U){if(!call(3))co_return finish(false,87);id=static_cast<std::uint32_t>(m.load(GuestAddress{call(3)},32));check=true;}
@@ -236,8 +249,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_files(GuestState& s
                     if(candidate.kind==FileIndex::Kind::Pdb)return !candidate.guid_present?candidate.sig==id && candidate.age==two:false;
                     return candidate.timestamp==id && candidate.size==two;
                 };
-                std::vector<std::u16string> candidates;
-                const auto join=[](std::u16string directory,const std::u16string& rest){if(!directory.empty() && directory.back()!=u'\\' && directory.back()!=u'/')directory+=u'\\';return directory+rest;};
+                struct Candidate {std::u16string path;bool verify;};
+                std::vector<Candidate> candidates;
+                const auto add_store=[&](std::u16string root){
+                    if(!check)return;
+                    if(exists(join_path(root,u"index2.txt")))root=join_path(root,file.substr(0,2));
+                    const auto directory=join_path(join_path(std::move(root),file),index_string(wanted));
+                    candidates.push_back({join_path(directory,file),true});
+                };
                 for(std::size_t at=0;at<=path.size();){
                     const auto end=path.find(u';',at);auto element=path.substr(at,end==path.npos?path.npos:end-at);at=end==path.npos?path.size()+1:end+1;
                     while(!element.empty() && element.front()==u' ')element.erase(0,1);while(!element.empty() && element.back()==u' ')element.pop_back();
@@ -248,20 +267,29 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_files(GuestState& s
                         for(std::size_t p=element.find(u'*')+1;p<=element.size();){const auto q=element.find(u'*',p);parts.push_back(element.substr(p,q==element.npos?element.npos:q-p));p=q==element.npos?element.size()+1:q+1;}
                         if(starts_fold(element,u"symsrv*") && !parts.empty())parts.erase(parts.begin());
                         for(const auto& store:parts)if(!store.empty() && !starts_fold(store,u"http://") && !starts_fold(store,u"https://"))
-                            candidates.push_back(join(join(join(store,file),index_string(wanted)),file));
-                    }else candidates.push_back(join(element,file));
+                            add_store(store);
+                    }else if(exists(join_path(element,u"pingme.txt"))){
+                        add_store(element);
+                    }else candidates.push_back({join_path(element,file),check && (runtime_.symbol_options&0x400U)});
                 }
-                for(const auto& candidate:candidates){
-                    if(candidate.size()>=260 || !exists(candidate))continue;
-                    std::uint32_t error=0;const auto index=check?index_of(candidate,error):std::optional<FileIndex>{FileIndex{}};
-                    if(!index || !matches(*index))continue;
+                for(const auto& item:candidates){
+                    std::u16string candidate;
+                    try{candidate=normalized_windows_path(item.path,runtime_.current_directory);}
+                    catch(const std::invalid_argument&){continue;}
+                    if(!exists(candidate))continue;
+                    if(item.verify){
+                        std::uint32_t error=0;
+                        const auto index=index_of(candidate,error);
+                        if(!index || !matches(*index))continue;
+                    }
                     const auto bytes=encode(candidate);
-                    if(call(8)){
+                    if(bytes.size()>261*unit)continue;
+                    if(callback){
                         if(!buffer){buffer=allocate_heap(m,261*unit);if(!buffer)co_return finish(false,8);}
                         m.write(GuestAddress{buffer},bytes);
-                        if(co_await service_callback::call_value(call(8),{buffer,call(9)})&UINT32_MAX)continue;
+                        if(co_await service_callback::call_value(callback,{buffer,call(9)})&UINT32_MAX)continue;
                     }
-                    m.write(GuestAddress{call(7)},bytes);co_return finish(true,0);
+                    m.write(GuestAddress{output},bytes);co_return finish(true,0);
                 }
                 co_return finish(false,2);
             }catch(const MemoryFault&){co_return finish(false,998);}
@@ -313,6 +341,24 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_files(GuestState& s
             const auto bytes=encode(home);if(arg(2)<bytes.size()/unit)return fail(122);
             memory.write(GuestAddress{arg(1)},bytes);return done(arg(1));
         }
+        if(name=="SymSrvIsStore" || name=="SymSrvIsStoreW"){
+            if(arg(0) && !runtime_.symbol_sessions.contains(arg(0)))return fail(6);
+            if(!arg(1))return fail(87);
+            const auto path=read_text(memory,arg(1));
+            if(path.empty())return fail(87);
+            const bool explicit_store=starts_fold(path,u"srv*") || starts_fold(path,u"cache*") ||
+                                      starts_fold(path,u"symsrv*symsrv.dll*");
+            const auto first=explicit_store?path.find_last_of(u'*')+1:0;
+            const auto root=path.substr(first);
+            if(explicit_store && root.empty())return done(1);
+            if(starts_fold(root,u"http://") || starts_fold(root,u"https://")){
+                const auto host=root.find(u'/')+2;
+                if(host<root.size() && root.find_first_of(u"/?#",host)!=host)return done(1);
+                return fail(87);
+            }
+            if(explicit_store?path_exists(root,true):exists(join_path(root,u"pingme.txt")))return done(1);
+            return fail(2);
+        }
         if(name.starts_with("SymSrvGetFileIndexInfo")){
             // (File, SYMSRV_INDEX_INFO(W)*, Flags)：sizeofstruct 須為 828（A）／1608（W）。
             const std::uint32_t size=wide?1608U:828U;
@@ -351,7 +397,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_files(GuestState& s
     throw HostCallFault("未知的 dbghelp 檔案工具："+std::string(name));
 }
 bool dbghelp_file_tool(std::string_view name){
-    for(const auto* candidate:{"SymMatchFileName","SymSetHomeDirectory","SymGetHomeDirectory","EnumDirTree","SymSrvGetFileIndexInfo","SymSrvGetFileIndexes","SymSrvGetFileIndexString","SymFindFileInPath"}){
+    if(name=="FindFileInPath" || name=="FindFileInSearchPath")return true;
+    for(const auto* candidate:{"SymMatchFileName","SymSetHomeDirectory","SymGetHomeDirectory","EnumDirTree","SymSrvGetFileIndexInfo","SymSrvGetFileIndexes","SymSrvGetFileIndexString","SymSrvIsStore","SymFindFileInPath"}){
         const std::string_view base(candidate);if(name==base || (name.size()==base.size()+1 && name.starts_with(base) && name.back()=='W'))return true;}
     return false;
 }

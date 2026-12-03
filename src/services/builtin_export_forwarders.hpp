@@ -88,8 +88,10 @@ inline constexpr ForwardedExportName managed_attachment_names[]{
     {"?_Ios_base_dtor@ios_base@std@@CAXPAV12@@Z",1},{"?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z",2},
     {"?_Addstd@ios_base@std@@SAXPAV12@@Z",1},{"?_Addstd@ios_base@std@@SAXPEAV12@@Z",2},
     {"?_Index_func@ios_base@std@@CAAAHXZ",1},{"?_Index_func@ios_base@std@@CAAEAHXZ",2},
-    {"?_Id_func@?$codecvt@GDH@std@@SAAAVid@locale@2@XZ",1},{"?_Id_func@?$codecvt@GDH@std@@SAAEAVid@locale@2@XZ",2},
-    {"?_Id_func@?$codecvt@_WDH@std@@SAAAVid@locale@2@XZ",1},{"?_Id_func@?$codecvt@_WDH@std@@SAAEAVid@locale@2@XZ",2},
+#define FACET_ID(tag,scope) {"?_Id_func@?$" scope "@std@@SAAAVid@locale@2@XZ",1}, \
+                             {"?_Id_func@?$" scope "@std@@SAAEAVid@locale@2@XZ",2},
+#include "msvcp_legacy_facet_ids.inc"
+#undef FACET_ID
     {msvcp_locimp::attachments[1].win32,1},{msvcp_locimp::attachments[1].win64,2}};
 inline constexpr auto managed_facet_names=[]{
     constexpr auto count=[]{
@@ -478,7 +480,11 @@ inline constexpr ForwardedExports winrt_metadata_forwarders[]{
     {"wintypes.dll","applejuice-winrt-foundation.dll",winrt_type_names}
 };
 inline constexpr ForwardedExportName quartz_volume_names[]{{"AmpFactorToDB",3},{"DBToAmpFactor",3}};
+inline constexpr ForwardedExportName cabinet_version_names[]{
+    {"#1",3,"GetDllVersion"},{"#2",3,"DllGetVersion"},{"DllGetVersion",3},{"GetDllVersion",3}
+};
 inline constexpr ForwardedExports quartz_forwarders[]{{"quartz.dll","applejuice-quartz-volume.dll",quartz_volume_names}};
+inline constexpr ForwardedExports cabinet_version_forwarders[]{{"cabinet.dll","applejuice-cabinet-version.dll",cabinet_version_names}};
 
 inline constexpr ForwardedExportName ndr_full_pointer_names[]{
 #define NDR_FULL_POINTER(name,bytes) {#name,3},
@@ -501,7 +507,7 @@ inline constexpr ForwardedExports ndr_forwarders[]{
     {"rpcrt4.dll","ole32.dll",ndr_ole_names}
 };
 
-inline constexpr std::span<const ForwardedExports> builtin_forwarder_tables[]{ndr_forwarders,quartz_forwarders,winrt_metadata_forwarders,odbc_cursor::forwarders,cm_range_forwarders,ddraw_clipper_forwarders,executive_forwarders,mapi_packed_forwarders,driver_string_forwarders,kernel_cng_forwarders,icmp_query_forwarders,net_management_forwarders,shell_forwarders,d3dx10_forwarders,crt_forwarders,wmi_trace_forwarders,urlmon_property_forwarders,managed_facet_forwarders,codecvt_id_forwarders,unicows_forwarders,updspapi_forwarders,mscat32_forwarders,cryptdll_forwarders,comctl_string_forwarders,rich_edit_forwarders,olepro_forwarders,sspi_credential_forwarders,vcomp_legacy_forwarders,wsock32_exports::forwarders};
+inline constexpr std::span<const ForwardedExports> builtin_forwarder_tables[]{ndr_forwarders,quartz_forwarders,cabinet_version_forwarders,winrt_metadata_forwarders,odbc_cursor::forwarders,cm_range_forwarders,ddraw_clipper_forwarders,executive_forwarders,mapi_packed_forwarders,driver_string_forwarders,kernel_cng_forwarders,icmp_query_forwarders,net_management_forwarders,shell_forwarders,d3dx10_forwarders,crt_forwarders,wmi_trace_forwarders,urlmon_property_forwarders,managed_facet_forwarders,codecvt_id_forwarders,unicows_forwarders,updspapi_forwarders,mscat32_forwarders,cryptdll_forwarders,comctl_string_forwarders,rich_edit_forwarders,olepro_forwarders,sspi_credential_forwarders,vcomp_legacy_forwarders,wsock32_exports::forwarders};
 
 inline std::span<const ForwardedExports> builtin_forwarders(std::string_view source){
     for(const auto table:builtin_forwarder_tables){

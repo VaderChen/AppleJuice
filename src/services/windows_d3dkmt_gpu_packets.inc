@@ -86,12 +86,13 @@
                 const auto& sync=gui_.kmt_sync_objects.at(handle->second);
                 const auto owner=sync.handle_device(handle->first);
                 if(owner && owner!=device_id)return finish(kmt_invalid);
-                if(legacy && (sync.type==5 || (!extended && sync.type==3)))return finish(kmt_invalid);
-                if((hardware || (signal && !broadcast && !legacy)) && sync.type!=5)return finish(kmt_invalid);
+                if(legacy && (kmt_monitored_fence(sync) || (!extended && sync.type==3)))return finish(kmt_invalid);
+                if((hardware || (signal && !broadcast && !legacy)) && !kmt_monitored_fence(sync))return finish(kmt_invalid);
+                if(!kmt_fence_access(sync,handle->first,signal?KmtNativeFence::signal:KmtNativeFence::wait))return finish(0xc0000022U);
                 if(sync.type==4 && !signal)return finish(kmt_invalid);
                 if(signal && sync.queue_owned && !sync.mapped_value)return finish(kmt_invalid);
                 if(sync.type==3)ordinary_fence=true;
-                if(sync.type==5)monitored=true;
+                if(kmt_monitored_fence(sync))monitored=true;
                 // 舊 fence 與 monitored fence 的值共用 union，不能同時以兩種格式解讀。
                 if(ordinary_fence && monitored)return finish(kmt_invalid);
                 if(sync.type<=2 && std::any_of(command.targets.begin(),command.targets.end(),
@@ -106,9 +107,9 @@
             const auto single=ordinary_fence?memory.load(GuestAddress{payload},64):0;
             for(std::uint32_t i=0;i<count;++i){
                 auto& [object,value]=command.targets[i];
-                const auto type=gui_.kmt_sync_objects.at(object).type;
-                if(type==3)value=single;
-                if(type==5)value=memory.load(GuestAddress{values+i*8},64);
+                const auto& sync=gui_.kmt_sync_objects.at(object);
+                if(sync.type==3)value=single;
+                if(kmt_monitored_fence(sync))value=memory.load(GuestAddress{values+i*8},64);
             }
             gui_.kmt_waiters.reserve(gui_.kmt_waiters.size()+1);
             command.packet=enqueue_kmt_barrier(queues,(flags&1U)!=0,ranks);

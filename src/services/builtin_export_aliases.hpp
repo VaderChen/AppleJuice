@@ -131,6 +131,10 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"shell32.dll","#191","shell32.dll","SHUpdateImageA"},
     {"shell32.dll","#192","shell32.dll","SHUpdateImageW"},
     {"shell32.dll","#193","shell32.dll","SHHandleUpdateImage"},
+    {"shell32.dll","#203","shell32.dll","AddCommasW"},
+    {"shell32.dll","#204","shell32.dll","ShortSizeFormatW"},
+    {"shell32.dll","#209","shell32.dll","Int64ToString"},
+    {"shell32.dll","#210","shell32.dll","LargeIntegerToString"},
     {"shell32.dll","#654","shell32.dll","ReadCabinetState"},
     {"shell32.dll","#709","shell32.dll","SHGetSetFolderCustomSettings"},
     {"shell32.dll","#727","shell32.dll","SHGetImageList"},
@@ -1063,6 +1067,19 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     // 舊版 iostream 以 cdecl 傳入臨界區段位址，與原地的 STL mutex 入口共用 ABI。
     {"msvcirt.dll","_mtlock","msvcp80.dll","_Mtxlock"},
     {"msvcirt.dll","_mtunlock","msvcp80.dll","_Mtxunlock"},
+    // VC8、VC9 混合模式程式以原生 cdecl 傳入呼叫端的 RTL_CRITICAL_SECTION。
+#define VC_MANAGED_RMTX(version,name) \
+    {"msvcm" #version ".dll","?" #name "@@YAXPAU_RTL_CRITICAL_SECTION@@@Z","msvcp" #version ".dll",#name,AliasArchitecture::X86}, \
+    {"msvcm" #version ".dll","?" #name "@@YAXPEAU_RTL_CRITICAL_SECTION@@@Z","msvcp" #version ".dll",#name,AliasArchitecture::X64},
+    VC_MANAGED_RMTX(80,_Mtxinit)
+    VC_MANAGED_RMTX(80,_Mtxdst)
+    VC_MANAGED_RMTX(80,_Mtxlock)
+    VC_MANAGED_RMTX(80,_Mtxunlock)
+    VC_MANAGED_RMTX(90,_Mtxinit)
+    VC_MANAGED_RMTX(90,_Mtxdst)
+    VC_MANAGED_RMTX(90,_Mtxlock)
+    VC_MANAGED_RMTX(90,_Mtxunlock)
+#undef VC_MANAGED_RMTX
     {"kernel32.dll","InterlockedCompareExchange64","internal-interlocked64","RtlInterlockedCompareExchange64",AliasArchitecture::X86},
     {"kernelbase.dll","InterlockedCompareExchange64","internal-interlocked64","RtlInterlockedCompareExchange64",AliasArchitecture::X86},
     {"ntdll.dll","RtlInterlockedCompareExchange64","internal-interlocked64","RtlInterlockedCompareExchange64",AliasArchitecture::X86},
@@ -4732,6 +4749,8 @@ inline constexpr std::pair<std::uint16_t,std::string_view> ole_ordinal_exports[]
     {317,"VarR8Round"},
     {318,"VarCat"},
     {319,"VarDateFromUdateEx"},
+    {325,"SetVarConversionLocaleSetting"},
+    {326,"GetVarConversionLocaleSetting"},
     {327,"SetOaNoCache"},
     {329,"VarCyMulI8"},
     {330,"VarDateFromUdate"},

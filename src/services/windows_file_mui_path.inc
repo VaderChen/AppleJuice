@@ -42,7 +42,12 @@ if(name=="GetFileMUIPath"){
         std::sort(found.begin(),found.end(),[&](const auto& a,const auto& b){return lower(a.first)<lower(b.first);});
         for(const auto& [folder,language]:found)add(folder,language);
     }
-    else if(flags&0x20){for(const auto& language:user_languages)add(language,language);}
+    else if(flags&0x20){
+        for(const auto& package:mui_packages::packages)if(package.attributes&mui_packages::installed){
+            const std::u16string language(package.name);
+            add(language,language);
+        }
+    }
     else{
         if(const auto* current=current_thread_ui_languages())for(const auto& language:*current)add(language,language);
         for(const auto& language:runtime_.preferred_ui_languages)add(language,language);

@@ -21,6 +21,10 @@ inline GuiTransform gui_device_transform(const GuiDc& dc){
     return gui_multiply(dc.world,gui_page_transform(dc));
 }
 inline std::array<double,2> gui_point(const GuiTransform& m,double x,double y){return {x*m[0]+y*m[2]+m[4],x*m[1]+y*m[3]+m[5]};}
+inline GuiTransform gui_parallelogram_transform(const std::array<double,6>& points,double width,double height){
+    return {(points[2]-points[0])/width,(points[3]-points[1])/width,
+            (points[4]-points[0])/height,(points[5]-points[1])/height,points[0],points[1]};
+}
 inline std::optional<std::array<std::int32_t,2>> gui_integer_point(const GuiTransform& m,double x,double y){
     const auto p=gui_point(m,x,y);std::array<std::int32_t,2> result{};for(unsigned i=0;i<2;++i){const auto v=std::round(p[i]);if(!std::isfinite(v) || v<INT32_MIN || v>INT32_MAX)return {};result[i]=static_cast<std::int32_t>(v);}return result;
 }

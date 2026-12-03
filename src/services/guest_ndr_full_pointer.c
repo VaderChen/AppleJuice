@@ -20,6 +20,7 @@ static void fault(DWORD status)
 
 #include "guest_ndr_values.inc"
 #include "guest_ndr_fixed_strings.inc"
+#include "guest_ndr_conformant_strings.inc"
 #include "guest_rpc_mes.inc"
 #include "guest_rpc_object_types.inc"
 #include "guest_rpc_stub_memory.inc"
