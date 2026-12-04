@@ -186,11 +186,8 @@ std::string_view hash_algorithm(int type){
     switch(type){case NID_md5:return "MD5";case NID_sha1:return "SHA1";case NID_sha256:return "SHA256";case NID_sha384:return "SHA384";case NID_sha512:return "SHA512";default:return {};}
 }
 void check_strong_signature(const StrongSignaturePolicy& policy,EVP_PKEY* key,int digest){
-    const auto algorithm=key?key_algorithm(EVP_PKEY_get_base_id(key)):std::string_view{};
-    const auto hash=hash_algorithm(digest);
-    const bool pair=std::any_of(policy.signature_hashes.begin(),policy.signature_hashes.end(),[&](const auto& allowed){return allowed.first==algorithm && allowed.second==hash;});
-    const bool length=key && std::any_of(policy.key_lengths.begin(),policy.key_lengths.end(),[&](const auto& allowed){return allowed.first==algorithm && EVP_PKEY_get_bits(key)>=0 && static_cast<unsigned>(EVP_PKEY_get_bits(key))>=allowed.second;});
-    if(!pair || !length)throw Failure("簽章演算法或金鑰長度不符合要求",0x80090008U);
+    if(!key || !strong_signature_matches(policy,EVP_PKEY_get_base_id(key),EVP_PKEY_get_bits(key),digest))
+        throw Failure("簽章演算法或金鑰長度不符合要求",0x80090008U);
 }
 void general_verify(PKCS7* message,PKCS7_SIGNER_INFO* signer,X509* certificate,Bytes contents,bool indirect,std::string_view roots,TrustVerification& result,const StrongSignaturePolicy* policy=nullptr,bool lifetime_signing=false,std::string_view code_roots={}){
     const auto encode=[](auto* value,auto function){const auto size=function(value,nullptr);if(size<=0)throw Failure("簽署者編碼失敗");std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));auto* cursor=bytes.data();(void)function(value,&cursor);return bytes;};
@@ -205,6 +202,7 @@ void general_verify(PKCS7* message,PKCS7_SIGNER_INFO* signer,X509* certificate,B
     const int error=X509_STORE_CTX_get_error(context.get());auto* chain=X509_STORE_CTX_get0_chain(context.get());
     for(int i=0;chain && i<sk_X509_num(chain);++i){auto* cert=sk_X509_value(chain,i);const auto size=i2d_X509(cert,nullptr);if(size<=0)throw Failure("憑證編碼失敗");TrustCertificate item;item.der.resize(static_cast<std::size_t>(size));auto* cursor=item.der.data();(void)i2d_X509(cert,&cursor);Ref<EVP_PKEY,EVP_PKEY_free> key(X509_get_pubkey(cert),EVP_PKEY_free);item.self_signed=X509_check_issued(cert,cert)==X509_V_OK && key && X509_verify(cert,key.get())==1;item.trusted_root=trusted && i==sk_X509_num(chain)-1;result.certificates.push_back(std::move(item));}
     if(!verify(message,trust.get(),contents,indirect,PKCS7_NOVERIFY))throw Failure("數位簽章不符",0x80096010U);
+    result.signature_valid=true;
     if(!permits_code_signing(certificate))throw Failure("憑證不允許程式碼簽章用途",0x800b0110U);
     for(int i=1;chain && i<sk_X509_num(chain);++i)
         if(!permits_code_signing(sk_X509_value(chain,i)))throw Failure("憑證鏈限制程式碼簽章用途",0x800b0110U);
@@ -238,6 +236,15 @@ PePublisher authenticate(const Pe& pe,Bytes signature,std::string_view roots,Tru
     if(eku(certificate,"1.3.6.1.4.1.311.10.3.5") || eku(certificate,"1.3.6.1.4.1.311.10.3.5.1") || subject(certificate,NID_commonName,"Microsoft Windows Hardware Compatibility Publisher"))return PePublisher::Whql;
     if(subject(certificate,NID_organizationName,"Microsoft Corporation"))return PePublisher::Microsoft;if(result)return PePublisher::Untrusted;throw Failure("非 Microsoft 發行者");
 }
+}
+bool strong_signature_matches(const StrongSignaturePolicy& policy,int key_type,int key_bits,int digest_type){
+    const auto algorithm=key_algorithm(key_type),hash=hash_algorithm(digest_type);
+    if(algorithm.empty() || hash.empty() || key_bits<=0)return false;
+    return std::ranges::any_of(policy.signature_hashes,[&](const auto& allowed){
+        return allowed.first==algorithm && allowed.second==hash;
+    }) && std::ranges::any_of(policy.key_lengths,[&](const auto& allowed){
+        return allowed.first==algorithm && static_cast<unsigned>(key_bits)>=allowed.second;
+    });
 }
 PeSignature authenticate_pe(Bytes bytes,std::string_view roots){
     try{const Pe pe(bytes);std::string reason="沒有可驗證的 Authenticode 簽章";

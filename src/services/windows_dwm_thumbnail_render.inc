@@ -80,5 +80,24 @@ const auto dwm_refresh = [&](DwmThumbnails& thumbnails, bool force) {
         }
         presenter->present_thumbnail(id, thumbnail, *source, kind, thumbnail.destination == gui_.desktop, custom?custom:image?&*image:nullptr);
     }
+    auto hover=presenter->hovered_thumbnail();
+    auto source=gui_.windows.end();
+    if(const auto entry=thumbnails.entries.find(hover);entry!=thumbnails.entries.end())
+        source=gui_.windows.find(entry->second.source);
+    if(source==gui_.windows.end() || source->second.destroying || source->second.display_affinity)hover=0;
+    if(hover){
+        const auto iconic=thumbnails.iconic.find(source->first);
+        if(iconic==thumbnails.iconic.end() || iconic->second.disallow_peek ||
+           !iconic->second.use_for_window(source->second.show_command==2,source->second.visible))hover=0;
+    }
+    if(hover!=thumbnails.preview_thumbnail){
+        presenter->hide_live_preview();
+        thumbnails.preview_thumbnail=hover;
+        thumbnails.preview_requested=false;
+    }
+    if(hover && !thumbnails.preview_requested){
+        thumbnails.preview_requested=true;
+        enqueue_gui_message({source->first,0,0,0x0326}); // WM_DWMSENDICONICLIVEPREVIEWBITMAP
+    }
     last_error_ = saved_error;
 };

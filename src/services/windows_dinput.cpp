@@ -115,6 +115,8 @@ void WindowsServices::set_input_backend(std::shared_ptr<input::Backend> backend)
 std::span<const WindowsServiceDescriptor> dinput_service_descriptors(){
     static const auto table=[](){
         std::vector<WindowsServiceDescriptor> result{{"dinput.dll","DirectInputCreateA",4,0,0,2},{"dinput.dll","DirectInputCreateW",4,0,0,2},{"dinput.dll","DirectInputCreateEx",5,0,0,2},{"dinput.dll","GetdfDIJoystick",0},{"dinput8.dll","DirectInput8Create",5,0,0,2}};
+        result.push_back({"windows.gaming.input.dll","DllGetActivationFactory",2});
+        result.push_back({"windows.gaming.input.dll","DllCanUnloadNow",0});
         for(const auto& method:winrt_gamepad::methods)result.push_back({"internal-dinput",method.name,method.arguments,method.wide,0,method.narrow});
         for(const auto& item:std::array<WindowsServiceDescriptor,10>{{{"winmm.dll","joyGetNumDevs",0},{"winmm.dll","joyGetDevCapsA",3},{"winmm.dll","joyGetDevCapsW",3},{"winmm.dll","joyGetPos",2},{"winmm.dll","joyGetPosEx",2},
             {"winmm.dll","joySetCapture",4,0,0,0xe},{"winmm.dll","joyReleaseCapture",1,0,0,1},{"winmm.dll","joySetThreshold",2,0,0,3},{"winmm.dll","joyGetThreshold",2,0,0,1},{"winmm.dll","joyConfigChanged",1,0,0,1}}})result.push_back(item);
@@ -346,6 +348,33 @@ void WindowsServices::poll_joystick_captures(){
 }
 std::optional<std::uint32_t> WindowsServices::invoke_dinput(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     if(service.family=="internal-dinput" && service.symbol.starts_with("Winrt."))return invoke_winrt_gamepad(state,memory,service);
+    if(service.family=="windows.gaming.input.dll"){
+        const WindowsCall call(state,memory,service);
+        const auto finish=[&](std::uint32_t result){call.return_to(state,result);return std::optional<std::uint32_t>{};};
+        if(service.symbol=="DllCanUnloadNow"){
+            if(!dinput_)return finish(0);
+            const auto& gamepads=dinput_->winrt_gamepads;
+            if(!gamepads.subscriptions.empty() || !gamepads.pending.empty())return finish(1);
+            for(const auto& [address,view]:gamepads.views){
+                const auto& object=view.object;
+                if(address!=object->canonical)continue;
+                const auto pad=gamepads.pads.find(object->device);
+                const auto cached=object==gamepads.factory || (pad!=gamepads.pads.end() && object==pad->second);
+                // 工廠與已連線手把各持有一個程序快取引用，僅客體引用與事件阻止卸載。
+                if(object->references>static_cast<std::uint32_t>(cached))return finish(1);
+            }
+            return finish(0);
+        }
+        try{
+            if(!call(1))return finish(invalid);
+            memory.store(GuestAddress{call(1)},x86_?32:64,0);
+            if(!call(0))return finish(invalid);
+            const auto name=winrt_string_content(memory,call(0));
+            return finish(activate_winrt_gamepad(state,memory,name,false,0,call(1)).value_or(0x80040111U));
+        }catch(const MemoryFault&){return finish(0x80004003U);}
+        catch(const std::invalid_argument&){return finish(invalid);}
+        catch(const std::bad_alloc&){return finish(0x8007000eU);}
+    }
     if(!runtime_.network.external_io)throw HostCallFault("DirectInput 不能在 compare 模式使用");
     if(!dinput_)dinput_=std::make_shared<DirectInputState>();auto& bridge=*dinput_;if(!bridge.backend)bridge.backend=detail::make_input_backend();
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;const unsigned unit=x86_?4U:8U;const std::uint8_t bits=x86_?32:64;
@@ -687,5 +716,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_dinput(GuestState& state,Gu
         }
     }catch(const std::domain_error&){result=no_interface;}catch(const std::invalid_argument&){result=invalid;}catch(const MemoryFault&){result=invalid;}catch(const std::bad_alloc&){result=0x8007000eU;}
     arg.return_to(state,result);return std::nullopt;
+}
+// 宿主鍵盤與輸入法設定（DirectInput RunControlPanel 與 ImmConfigureIME 共用同一個原生面板入口）。
+std::uint32_t WindowsServices::open_keyboard_settings(){
+    if(!dinput_)dinput_=std::make_shared<DirectInputState>();auto& bridge=*dinput_;if(!bridge.backend)bridge.backend=detail::make_input_backend();
+    return bridge.backend->control_panel(GUID_SysKeyboard);
 }
 }

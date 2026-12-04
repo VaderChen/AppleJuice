@@ -1,0 +1,4 @@
+LIBRARY applejuice-mf-topology.dll
+EXPORTS
+    MFCreateTopoLoader
+    MFGetTopoNodeCurrentType

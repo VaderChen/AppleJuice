@@ -11,6 +11,8 @@ inline constexpr std::size_t builtin_module_data_capacity(std::string_view modul
     // WORD 偏移最多可索引 65536 個 WORD；固定模組配置保留上限，PE 實際只映射使用的頁數。
     if(module=="ntoskrnl.exe")return 65536U*sizeof(std::uint16_t);
     if(module=="icu.dll")return 65536U; // ICU 的唯讀字元屬性及書寫系統名稱。
+    if(module=="uxtheme.dll")return 92U*1024U;
+    if(module=="dxva2.dll")return 4096U; // DXVA-HD 的客體 COM 介面表。
     return module=="d3d12.dll" || module=="dxgi.dll"?16384U:0U;
 }
 // 只在協調者、客體 worker 已停止時初始化未發布的資料；發布後維持唯讀。

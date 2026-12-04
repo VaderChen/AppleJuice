@@ -81,15 +81,17 @@ else if(name.starts_with("TN_")){
         if(!item->poll_queued)session_teardown(item);
         session_sync_job(item);
     }else if(name=="MS_GetClock"){out(arg(1));const auto p=create(item,mf::Clock);hold(p);put(arg(1),p,bits);}
-    else if(name=="MS_GetSessionCapabilities")put(arg(1),s.topology?0x57U:0U);
+    else if(name=="MS_GetSessionCapabilities")put(arg(1),s.topology && !s.preparing_video?0x57U:0U);
     else if(name=="MS_GetFullTopology"){
         out(arg(3));std::uint64_t found=0;
         if(d(1)&1U)found=s.topology;
         else {if(s.topology && object(s.topology,mf::Topology)->topo_id==arg(2))found=s.topology;for(const auto p:s.queued)if(object(p,mf::Topology)->topo_id==arg(2))found=p;}
-        require(found!=0,0xc00d36b2U);hold(found);put(arg(3),found,bits);
+        require(found!=0 && !(found==s.topology && s.preparing_video),0xc00d36b2U);hold(found);put(arg(3),found,bits);
     }else throw Failure{no_interface};
 }else if(name.starts_with("CK_")){
-    require(item->kind==mf::Session && bool(item->session),no_interface);require(!item->closed,shutdown);auto& s=*item->session;const auto now=runtime_.clock_ticks;
+    require(item->kind==mf::Session && bool(item->session),no_interface);
+    require(!item->closed || name=="CK_RemoveClockStateSink",shutdown);
+    auto& s=*item->session;const auto now=runtime_.clock_ticks;
     if(name=="CK_GetClockCharacteristics")put(arg(1),2);
     else if(name=="CK_GetCorrelatedTime"){put(arg(2),std::bit_cast<std::uint64_t>(s.clock_time(now)),64);put(arg(3),now,64);}
     else if(name=="CK_GetContinuityKey")put(arg(1),s.continuity);
@@ -115,15 +117,18 @@ else if(name.starts_with("TN_")){
 }else if(name.starts_with("RC_")){
     require(item->kind==mf::Session && bool(item->session),no_interface);require(!item->closed,shutdown);auto& s=*item->session;
     if(name=="RC_SetRate"){
-        const auto rate=float_argument(2);require(!d(1),0xc00d36d1U);require(rate==rate && rate>=0,0xc00d36d2U);require(rate<=8,0xc00d36d0U);
+        const auto rate=float_argument(2);require(!d(1),0xc00d36d1U);require(rate==rate && rate>=0,0xc00d36d2U);
+        require(rate<=8 && (!s.has_video_renderer() || rate==1.0F),0xc00d36d0U);
         SessionCommand command;command.kind=SessionCommand::SetRate;command.rate=rate;require(s.commands.size()<4096,0x8007000eU);s.commands.push_back(std::move(command));session_sync_job(item);
     }else {if(arg(1))put(arg(1),0);if(arg(2))put(arg(2),std::bit_cast<std::uint32_t>(s.rate));else require(arg(1)!=0,pointer_error);}
 }else if(name.starts_with("RS_")){
     require(item->kind==mf::Session,no_interface);require(!item->closed,shutdown);
+    const auto video=item->session->has_video_renderer();
+    const float slowest=video?1.F:0.F,fastest=video?1.F:8.F;
     if(name=="RS_IsRateSupported"){
-        const auto rate=float_argument(2);if(arg(3))put(arg(3),std::bit_cast<std::uint32_t>(std::clamp(rate,0.F,8.F)));
-        require(!d(1),0xc00d36d1U);require(rate==rate && rate>=0,0xc00d36d2U);require(rate<=8,0xc00d36d0U);
-    }else {put(arg(3),0);require(d(1)==0,0xc00d36d2U);require(!d(2),0xc00d36d1U);put(arg(3),std::bit_cast<std::uint32_t>(name=="RS_GetSlowestRate"?0.F:8.F));}
+        const auto rate=float_argument(2);if(arg(3))put(arg(3),std::bit_cast<std::uint32_t>(std::clamp(rate,slowest,fastest)));
+        require(!d(1),0xc00d36d1U);require(rate==rate && rate>=0,0xc00d36d2U);require(rate>=slowest && rate<=fastest,0xc00d36d0U);
+    }else {put(arg(3),0);require(d(1)==0,0xc00d36d2U);require(!d(2),0xc00d36d1U);put(arg(3),std::bit_cast<std::uint32_t>(name=="RS_GetSlowestRate"?slowest:fastest));}
 }else if(name=="GS_GetService" && item->kind==mf::Buffer){
     // D3D9 表面緩衝：MR_BUFFER_SERVICE 取回 IDirect3DSurface9（同一表面，增加參照）。
     out(arg(3));require(guid(arg(1))==mf::MR_BUFFER_SERVICE,0xc00d36baU);
@@ -136,6 +141,14 @@ else if(name.starts_with("TN_")){
     else if(service_id==mf::MF_RATE_CONTROL_SERVICE && iid==mf::iid_RateSupport)kind=mf::RateSupport;
     else if(service_id==mf::MR_STREAM_VOLUME_SERVICE && iid==mf::iid_StreamVolume)kind=mf::StreamVolume;
     else if(service_id==mf::MR_POLICY_VOLUME_SERVICE && iid==mf::iid_SimpleVolume)kind=mf::SimpleVolume;
+    else if(service_id==mf::MR_VIDEO_RENDER_SERVICE || service_id==mf::MR_VIDEO_MIXER_SERVICE){
+        const auto& s=*item->session;
+        require(!s.preparing_video,0xc00d36baU);
+        const auto stream=std::find_if(s.media.begin(),s.media.end(),[](const auto& m){return m->video_sink!=0;});
+        require(stream!=s.media.end(),0xc00d36baU);
+        start_callbacks(state,memory,{{resolve("mf.dll","MFGetService").value,{(*stream)->video_sink,arg(1),arg(2),arg(3)}}},Continuation::ReturnCallback);
+        return std::nullopt;
+    }
     else if(iid==mf::iid_PresentationClock || iid==mf::iid_Clock)kind=mf::Clock;
     else throw Failure{0xc00d36baU};
     const auto p=create(item,kind);hold(p);put(arg(3),p,bits);

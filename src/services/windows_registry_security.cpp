@@ -1,4 +1,5 @@
 #include "ansi_codepage.hpp"
+#include "registry_ktm.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/registry_store.hpp"
 #include "x64arm/unicode.hpp"
@@ -65,8 +66,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_registry_security(GuestStat
     std::uint32_t result=0;
     try{
         if(!registry_file_.empty() && !runtime_.network.external_io)throw SecurityDescriptorError{50};
-        RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,!setting);if(transaction.error)throw SecurityDescriptorError{transaction.error};
-        restore_app_hives(runtime_.registry);
+        const auto ktm=named?RegistryKtmAccess{}:open_registry_ktm(call(0),{});
+        if(ktm.error)throw SecurityDescriptorError{ktm.error};
+        RegistryKtmView ktm_view(runtime_.registry,ktm.working);
+        RegistryTransaction transaction(runtime_.registry,ktm.working?std::filesystem::path{}:registry_file_,
+                                        ktm.working?nullptr:&registry_store_cache_,!setting);
+        if(transaction.error)throw SecurityDescriptorError{transaction.error};
+        if(!ktm.working)restore_app_hives(runtime_.registry);
         const auto original=setting?runtime_.registry:RegistryState{};const auto flags=static_cast<std::uint32_t>(call(reg?1:2));
         const auto needed=key_flags(flags,setting);std::u16string path;
         if(named){
@@ -104,6 +110,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_registry_security(GuestStat
                 }
             }
             for(auto& [key,descriptor]:changes)runtime_.registry.security_descriptors[key]=std::move(descriptor);
+            if(ktm.working){
+                const auto time=runtime_.system_filetime();
+                for(const auto& [key,descriptor]:changes){(void)descriptor;runtime_.registry.modified_times[key]=time;}
+                call.return_to(state,kernel?1U:0U);
+                return std::nullopt;
+            }
             if(const auto error=commit_registry_transaction(transaction)){runtime_.registry=original;throw SecurityDescriptorError{error};}
             if(!app_hives_.empty())if(const auto error=persist_app_hives())throw SecurityDescriptorError{error};
             for(const auto& [key,descriptor]:changes){(void)descriptor;poll_registry_notifications(false,key,8);}

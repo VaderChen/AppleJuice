@@ -27,6 +27,7 @@
 #endif
 #include "x64arm/windows_services.hpp"
 #include "cng_config_notify.hpp"
+#include "cryptnet_cancel.hpp"
 #include "windows_forced_thread_stop.hpp"
 #include "mpr_state.hpp"
 #include "srw_trace.hpp"
@@ -2807,6 +2808,7 @@ std::uint64_t WindowsServices::resident_parallel_wakeup_ns(std::span<GuestState*
     // 由 resident_resolve_waits 推進。X64ARM_AUDIO_XAUDIO_RESIDENT_WAKE=0 關閉。
     if(xaudio_resident_wake())if(const auto mix=xaudio_wakeup_ns())wake=wake?std::min(wake,mix):mix;
     if(const auto gpu=gpu_signal_wakeup_ns())wake=wake?std::min(wake,gpu):gpu;
+    if(const auto card=smart_card_wakeup_ns())wake=wake?std::min(wake,card):card;
     // 等顯示緩衝的 Present（PresentRetry）：緩衝在垂直同步時釋出，沒有事件喚醒協調者；以 X64ARM_PRESENT_WAIT_POLL_US
     // （預設 250，與 GPU 完成通知相同）輪詢，等待者的期限只是保底，不在輪詢時改動。雙人成行交錯對照：500 µs 時 35.47 對關閉 35.81 fps，
     // 250 µs 時 35.80（喚醒延遲落在渲染執行緒的關鍵路徑上）。
@@ -3260,6 +3262,7 @@ void WindowsServices::wake_threads(GuestMemory &memory) {
         WakePollScope poll_measurement("poll_directory_notifications");
         poll_directory_notifications();
     }
+    poll_smart_card_events();
     {
         WakePollScope poll_measurement("poll_shell_notifications");
         poll_shell_notifications(memory);
@@ -3595,7 +3598,15 @@ bool WindowsServices::resolve_thread_waits(GuestMemory& memory,ThreadWakeScope s
             }
         }
         if (wait.kind == ThreadWaitKind::DebugEvent) {
-            if (finish_debug_wait(thread.context, memory, id, wait.deadline))
+            // NtWaitForDebugEvent／DbgUiWaitStateChange（handles＝{debug object, DbgUi 版}）：可警示時有 APC 就重新進入服務，
+            // 由服務派送 APC 並回 STATUS_USER_APC。
+            const bool native = !wait.handles.empty();
+            if (native && wait.alertable && !thread.apcs.empty()) {
+                thread.status = ThreadStatus::Runnable;
+                continue;
+            }
+            if (finish_debug_wait(thread.context, memory, id, wait.deadline, native ? wait.handles[0] : 0,
+                                  native && wait.handles.size() > 1 && wait.handles[1]))
                 thread.status = ThreadStatus::Runnable;
             continue;
         }
@@ -4625,13 +4636,15 @@ void WindowsServices::schedule(GuestState &state, GuestMemory &memory, bool cont
                     std::any_of(t.wait.handles.begin(),t.wait.handles.end(),waiting_on_event);
             });
         });
+        const auto smart_card_wake=smart_card_wakeup_ns();
+        if(smart_card_wake)next=std::min(next,runtime_.clock_ticks+(smart_card_wake+99)/100);
         const bool lazy_external =
             shared_wait || suspended_wait ||
             std::any_of(threads_.items.begin(), threads_.items.end(), [](const auto &item) {
                 return item.second.status == ThreadStatus::Waiting &&
                     (item.second.wait.kind == ThreadWaitKind::HandleTransfer || item.second.wait.kind == ThreadWaitKind::ThreadOrdering);
             }) ||
-            !change_notifications_.empty() || address_notification_waiting() ||
+            !change_notifications_.empty() || address_notification_waiting() || smart_card_wake ||
             registry_external || (!registry_file_.empty() && printer_form_notifications_waiting());
         const bool urgent_external =
             debugger_attached() || policy_wait || media_foundation_waiting() || midi_input_waiting() || midi_output_waiting() || wave_output_waiting() || dsound_waiting() || xaudio_waiting() ||
@@ -4830,6 +4843,7 @@ std::optional<std::uint32_t> WindowsServices::finish_thread(GuestState &state, G
     cleanup_etw_thread(state, memory, threads_.current);
     cleanup_perflib_thread(state,memory,threads_.current);
     cancel_http_connection_probe(threads_.current);
+    cryptnet_cancel::clear(this,threads_.current);
     cancel_bluetooth_thread(state,memory,threads_.current);
     discard_policy_thread(threads_.current);
     thread_power_requests_.erase(threads_.current);

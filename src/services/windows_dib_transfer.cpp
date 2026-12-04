@@ -141,7 +141,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_dib_transfer(GuestState& st
             const auto init=d(native?3:2),usage=d(native?6:5);
             const auto info=arg(native?5:4),bits=arg(native?4:3);
             const auto dc=gui_.contexts.find(arg(0));
-            const bool device=arg(0)>=0x10000000 && gui_.windows.contains(arg(0)-0x10000000);
+            const bool device=arg(0)==0x10000000 || (arg(0)>0x10000000 && gui_.windows.contains(arg(0)-0x10000000));
             if(arg(0) && !device && dc==gui_.contexts.end())throw DibError{6};
             if((init&~6U) || usage>1)throw DibError{87};
             std::int32_t width{},signed_height{};

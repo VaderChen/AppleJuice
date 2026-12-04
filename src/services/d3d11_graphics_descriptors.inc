@@ -209,6 +209,9 @@
 {"internal-d3d11","EnqueueSetEvent",2},
 {"internal-d3d11","DxgiSharedHandle",2},
 {"internal-d3d11","DxgiResourceUsage",2},
+{"internal-d3d11","DxgiSurfaceGetDesc",2},
+{"internal-d3d11","DxgiSurfaceMap",3},
+{"internal-d3d11","DxgiSurfaceUnmap",1},
 {"internal-d3d11","DxgiSetEvictionPriority",2},
 {"internal-d3d11","DxgiGetEvictionPriority",2},
 

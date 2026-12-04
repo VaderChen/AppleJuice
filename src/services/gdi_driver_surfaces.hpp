@@ -1,6 +1,7 @@
 #pragma once
 
 #include "x64arm/windows_region.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -42,6 +43,12 @@ struct GdiDriverSurfaces {
     std::map<std::uint64_t, Clip> clips;
     std::map<std::uint64_t, Path> paths;
     std::map<std::uint64_t, Palette> palettes;
+    std::map<std::uint64_t, std::uint64_t> glyph_set_generations;
+    // 資訊模式仍保有選入的點陣圖，但目前 DC 不再公開該表面。
+    std::map<std::uint64_t,std::uint64_t> temporary_information_dcs;
+    bool holds_bitmap(std::uint64_t bitmap)const{
+        return bitmap && std::ranges::any_of(temporary_information_dcs,[bitmap](const auto& entry){return entry.second==bitmap;});
+    }
 };
 
 GdiDriverSurfaces* gdi_driver_surfaces(std::shared_ptr<ProcessState>&, bool create = false);

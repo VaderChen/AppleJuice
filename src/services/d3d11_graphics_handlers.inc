@@ -9,6 +9,8 @@
         const auto drop_persistent=[&](auto& target){
             for(auto it=target->persistent_maps.begin();it!=target->persistent_maps.end();){
                 if(target->subresource_maps.contains(it->first)){++it;continue;}
+                // 免複製更名的配對不是 heap 區塊：放掉租約即可（後端仍以別名緩衝持有目前內容）。
+                if(target->rename_current && !it->first && it->second.pointer==target->rename_current->pair.address){target->rename_current=nullptr;target->rename_adopted=false;it=target->persistent_maps.erase(it);continue;}
                 if(!keep_block(it->second.pointer,it->second.size) && !free_heap(memory,it->second.pointer,state))throw HostCallFault("D3D11 持久映射記憶體已被客體破壞");
                 std::erase(target->allocations,it->second.pointer);it=target->persistent_maps.erase(it);
                 if(d3d11_stream_){const std::lock_guard lock(d3d11_stream_->front_dropped_mutex);d3d11_stream_->front_dropped.push_back(target->root);d3d11_stream_->front_epoch.fetch_add(1,std::memory_order_release);}
@@ -336,6 +338,38 @@
                     std::erase(resource->allocations,old->second.pointer);resource->persistent_maps.erase(old);
                 }
                 const bool persistent=(persistent_maps_enabled && usage==2 && (type==4 || type==5) && !context->context_type) || staging_write;
+                // DISCARD 免複製更名（見 D3D11DiscardAliasPool）：取一個配對當作這次的區塊，persistent_maps[0] 改指向它。
+                // 串流擁有者執行緒上合於前端路徑的緩衝維持前端路徑（複製進快照環，不離開客體）；資源一旦進入更名模式就一律更名。
+                const bool front_caller=d3d11_stream_front_map_enabled() && d3d11_stream_ && persistent && type==4 && discard_enabled && !u32(2) && !u32(4) && d.dimension==1 &&
+                    d.width<=D3D11CommandStream::snapshot_item_limit && arg(0)==d3d11_stream_->context.load(std::memory_order_relaxed) &&
+                    (x86_?state.fs_base:state.gs_base)==d3d11_stream_->owner.load(std::memory_order_relaxed);
+                if(persistent && type==4 && discard_enabled && !u32(2) && (resource->rename_current || (d3d11_discard_alias_enabled() && d3d11_discard_alias_resource(*resource)))){
+                    auto& pool=*bridge.discard_aliases;
+                    const bool wanted=d3d11_discard_alias_enabled() && d3d11_discard_alias_resource(*resource) && (resource->rename_current || !front_caller);
+                    D3D11DiscardAliasPool::Pair pair;bool taken=wanted && take_alias_pair(context->native,d.width,pair);
+                    const auto old=resource->persistent_maps.find(0U);
+                    if(taken && old!=resource->persistent_maps.end() && !resource->rename_current){
+                        // 從複製模式切換：原本的 heap 區塊交回保留清單；worker 不能釋放 heap，放不進清單時這次維持複製。
+                        if(!keep_block(old->second.pointer,old->second.size)){
+                            if(graphics_local()){pool.put(std::move(pair));taken=false;}
+                            else if(!free_heap(memory,old->second.pointer,state))throw HostCallFault("D3D11 持久映射記憶體已被客體破壞");
+                        }
+                        if(taken){
+                            std::erase(resource->allocations,old->second.pointer);resource->persistent_maps.erase(old);
+                            if(d3d11_stream_){const std::lock_guard lock(d3d11_stream_->front_dropped_mutex);d3d11_stream_->front_dropped.push_back(resource->root);d3d11_stream_->front_epoch.fetch_add(1,std::memory_order_release);}
+                        }
+                    }
+                    if(taken){
+                        const bool first=!resource->persistent_maps.contains(0U);
+                        resource->persistent_maps.insert_or_assign(0U,Identity::PersistentMap{pair.address,d.width});
+                        resource->rename_current=std::make_shared<D3D11DiscardAliasLease>(std::move(pair),bridge.discard_aliases);resource->rename_adopted=false;
+                        pool.renames.fetch_add(1,std::memory_order_relaxed);
+                        if(first && d3d11_stream_)d3d11_stream_->update_epoch.fetch_add(1,std::memory_order_release);
+                    }else if(resource->rename_current){
+                        // 取不到配對（總量用完）或資格已失效：退回複製模式，下面照常取 heap 區塊。
+                        resource->persistent_maps.erase(0U);resource->rename_current=nullptr;resource->rename_adopted=false;pool.fallbacks.fetch_add(1,std::memory_order_relaxed);
+                    }
+                }
                 const auto kept=persistent?resource->persistent_maps.find(u32(2)):resource->persistent_maps.end();
                 std::uint64_t pointer=0;std::size_t mapped_size=0;
                 if(kept!=resource->persistent_maps.end()){pointer=kept->second.pointer;mapped_size=kept->second.size;}
@@ -379,7 +413,7 @@
                 }
                 resource->subresource_maps.emplace(u32(2),Identity::SubresourceMap{pointer,mapped_size,type});write_pointer(arg(5),pointer);const auto pitch=d.dimension==1?std::array{d.width,1U}:graphics_format_pitch(d.format,std::max(1U,d.width>>view.level),std::max(1U,d.height>>view.level));memory.store(GuestAddress{arg(5)+pointer_size},32,pitch[0]);memory.store(GuestAddress{arg(5)+pointer_size+4},32,pitch[0]*pitch[1]);
                 // 下一次起走串流的前端路徑：資格與完整路徑相同的持久 WRITE_DISCARD。這次的 Unmap 仍走一般路徑。
-                {static const bool front_map=[] {const auto* value=std::getenv("X64ARM_D3D11_STREAM_FRONT_MAP");return !value || std::string_view(value)!="0";}();
+                {const bool front_map=d3d11_stream_front_map_enabled() && !resource->rename_current;
                     if(front_map && d3d11_stream_ && persistent && type==4 && discard_enabled && !u32(2) && !u32(4) && mapped_size<=D3D11CommandStream::snapshot_item_limit &&
                        arg(0)==d3d11_stream_->context.load(std::memory_order_relaxed) && (x86_?state.fs_base:state.gs_base)==d3d11_stream_->owner.load(std::memory_order_relaxed))
                         if(auto* const front=d3d11_stream_->front_maps.insert(arg(1))){
@@ -407,13 +441,22 @@
                 const auto mapping=found->second;if(mapping.type!=1){const auto view=subresource(resource,u32(2));
                     const auto kept_map=resource->persistent_maps.find(u32(2));const bool persistent=kept_map!=resource->persistent_maps.end() && kept_map->second.pointer==mapping.pointer;
                     // 持久區塊直接以短期唯讀視圖上傳，不另複製一份；視圖只在本次呼叫內使用。
+                    // 免複製更名：應用程式已直接寫進配對的記憶體，請後端把別名緩衝換成目前內容；之後的 NO_OVERWRITE 寫的就是後端內容，不必上傳。
+                    bool uploaded=false;
+                    if(persistent && !u32(2) && resource->rename_current && mapping.pointer==resource->rename_current->pair.address && !context->context_type){
+                        if(mapping.type==4){
+                            resource->rename_adopted=!resource->rename_blocked && context->native->graphics_adopt_alias(view,resource->rename_current->pair.alias,resource->rename_current);
+                            uploaded=resource->rename_adopted;
+                        }else if(mapping.type==5)uploaded=resource->rename_adopted;
+                    }
+                    if(!uploaded){
                     std::vector<std::uint8_t> copied;std::span<const std::uint8_t> data;
                     if(persistent){data=memory.readable_prefix(GuestAddress{mapping.pointer},mapping.size);if(data.size()<mapping.size)data={};}
                     if(data.empty()){copied=read_bytes(memory,mapping.pointer,mapping.size);data=copied;}
                     if(mapping.type<bridge.unmap_calls.size()){++bridge.unmap_calls[mapping.type];bridge.unmap_bytes[mapping.type]+=data.size();}
                     if(mapping.type==4 && discard_enabled && !context->context_type)context->native->graphics_write_discard(view,data,0,0);
                     else if(mapping.type==5 && persistent)context->native->graphics_write_no_overwrite(view,data,0,0);
-                    else context->native->graphics_write(view,data,0,0);}const auto kept=resource->persistent_maps.find(u32(2));if(kept==resource->persistent_maps.end() || kept->second.pointer!=mapping.pointer){require(free_heap(memory,mapping.pointer,state));std::erase(resource->allocations,mapping.pointer);}resource->subresource_maps.erase(found);}
+                    else context->native->graphics_write(view,data,0,0);}}const auto kept=resource->persistent_maps.find(u32(2));if(kept==resource->persistent_maps.end() || kept->second.pointer!=mapping.pointer){require(free_heap(memory,mapping.pointer,state));std::erase(resource->allocations,mapping.pointer);}resource->subresource_maps.erase(found);}
         }
         else if(symbol=="IASetInputLayout" || symbol=="IAGetInputLayout" || symbol=="RSSetState" || symbol=="RSGetState"){
             graphics_handled=true;auto context=typed(arg(0),Kind::Context);const std::string name=symbol.starts_with("IA")?"Layout":"Raster";if(symbol.find("Set")!=symbol.npos){static const bool trace_layout=std::getenv("X64ARM_TRACE_D3D11_LAYOUT")!=nullptr;if(trace_layout && symbol=="IASetInputLayout")std::fprintf(stderr,"[d3d11_layout] set full context=%p value=%llx\n",static_cast<void*>(context.get()),static_cast<unsigned long long>(arg(1)));bind_one(context,name,arg(1));}else{auto ptr=binding(context,name);if(ptr)hold(ptr);write_pointer(arg(1),ptr);}
@@ -919,7 +962,17 @@
         }else if(symbol=="MakeWindowAssociation" || symbol=="GetWindowAssociation"){
             graphics_handled=true;auto factory=typed(arg(0),Kind::Factory);if(symbol=="MakeWindowAssociation"){require(!arg(1) || gui_.windows.contains(arg(1)) || shared_gui_window(arg(1)).has_value());require(!(u32(2)&~7U));factory->window=arg(1);}else write_pointer(arg(1),factory->window);
         }else if(symbol=="GetBuffer"){
-            graphics_handled=true;auto swap=typed(arg(0),Kind::SwapChain);output(3);write_pointer(arg(3),0);const auto guid=read_guid(memory,arg(2));if(u32(1)>=swap->bindings.at("Backbuffers").size())result=invalid;else if(guid!=IID_IUnknown && (object(swap->device).identity->api10?(guid!=d3d10_guid::IID_ID3D10Texture2D && guid!=d3d10_guid::IID_ID3D10Resource):(guid!=IID_ID3D11Texture2D && guid!=IID_ID3D11Resource)))result=no_interface;else {const auto ptr=swap->bindings.at("Backbuffers")[u32(1)];hold(ptr);write_pointer(arg(3),ptr);}
+            graphics_handled=true;auto swap=typed(arg(0),Kind::SwapChain);output(3);write_pointer(arg(3),0);
+            const auto guid=read_guid(memory,arg(2));const auto& buffers=swap->bindings.at("Backbuffers");
+            if(u32(1)>=buffers.size())result=invalid;
+            else{
+                auto pointer=buffers[u32(1)];
+                const bool api10=object(swap->device).identity->api10;
+                if(guid==IID_IDXGISurface)pointer=interface(object(pointer).identity,Kind::DxgiSurface);
+                else if(guid!=IID_IUnknown && (api10?(guid!=d3d10_guid::IID_ID3D10Texture2D && guid!=d3d10_guid::IID_ID3D10Resource):
+                                                   (guid!=IID_ID3D11Texture2D && guid!=IID_ID3D11Resource)))result=no_interface;
+                if(!result){hold(pointer);write_pointer(arg(3),pointer);}
+            }
         }else if(symbol=="Present" || symbol=="Present1"){
 #include "d3d11_graphics_present.inc"
         }else if(symbol=="SwapGetDesc"){graphics_handled=true;memory.write(GuestAddress{arg(1)},typed(arg(0),Kind::SwapChain)->desc);}

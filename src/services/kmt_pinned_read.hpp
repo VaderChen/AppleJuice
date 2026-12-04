@@ -28,4 +28,22 @@ inline bool read_kmt_pinned_bytes(std::span<const GuestMemory::PinnedSlice> page
     }
     return out.empty();
 }
+
+inline bool write_kmt_pinned_bytes(std::span<const GuestMemory::PinnedSlice> pages,std::span<const std::uint8_t> in){
+    for(const auto& page:pages){
+        const auto& slice=page.storage;
+        if(slice.size>in.size() || !(slice.permissions&permission(Access::Write)))return false;
+        auto* dst=slice.backing->data()+slice.offset;
+        if(slice.backing->external() && !slice.backing->stable_shared()){
+#ifdef __APPLE__
+            if(mach_vm_write(mach_task_self(),reinterpret_cast<mach_vm_address_t>(dst),
+                    reinterpret_cast<vm_offset_t>(in.data()),static_cast<mach_msg_type_number_t>(slice.size))!=KERN_SUCCESS)return false;
+#else
+            return false;
+#endif
+        }else std::copy_n(in.data(),slice.size,dst);
+        in=in.subspan(slice.size);
+    }
+    return in.empty();
+}
 }

@@ -41,6 +41,8 @@ struct PointerInputState {
     std::map<std::uint64_t,MessagePacket> packets;
     std::map<std::uint64_t,std::uint64_t> delivered;
     std::uint32_t next_id{2},frame{};
+    // EnableMouseInPointer 的程序狀態：一般桌面程式預設關閉；第一次呼叫決定狀態，之後只接受相同的值。
+    bool mouse_in_pointer{},mouse_in_pointer_set{};
     std::uint64_t next_packet{1};
     std::optional<std::uint32_t> allocate_ids(std::uint32_t count,std::uint64_t replacing=0);
 };

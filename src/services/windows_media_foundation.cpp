@@ -21,8 +21,10 @@
 #include "x64arm/media_decode.hpp"
 #include "mf_audio_transcoder.hpp"
 #include "mf_video_output.hpp"
+#include "mf_video_present.hpp"
 #include "pcm_wave_file.hpp"
-#include "mp4_video.hpp"
+#include "mf_container_mux.hpp"
+#include "mf_container_mux_abi.h"
 #include "x64arm/audio.hpp"
 #include <future>
 #include <chrono>
@@ -133,6 +135,7 @@ std::optional<std::vector<std::pair<Guid,Value>>> decode_attributes(std::span<co
     return items;
 }
 struct ByteStreamState {
+    static constexpr std::uint32_t remote = 8U;
     std::shared_ptr<HostFile> file;
     std::uint64_t position{};std::uint32_t capabilities{};bool closed{};
     // 非零時後端為客體 IStream（MFCreateMFByteStreamOnStream），file 為空；引用由所屬物件的 parent 持有。
@@ -140,6 +143,7 @@ struct ByteStreamState {
 };
 struct FileSourceState {
     std::shared_ptr<HostFile> file;PcmWaveStream wave;std::uint64_t base{},external_stream{};
+    mf::SourceContainer container{mf::SourceContainer::Wave};
     std::shared_ptr<const mf::Mp4Movie> movie; // 非空時為 MP4 來源，wave 不使用。
     // 非空時為 ASF 來源，wave 不使用；demux 是整個來源共用的封包解多工狀態（Reader 與 MediaStream 都由此取樣）。
     std::shared_ptr<const mf::AsfMovie> asf;std::shared_ptr<mf::AsfDemux> demux;
@@ -198,6 +202,7 @@ struct Object {
     unsigned input_credit{},output_credit{};std::int64_t lower_bound{INT64_MIN},upper_bound{INT64_MAX};
     std::shared_ptr<audio::Buffer> capture;std::unique_ptr<audio::Input> input;std::uint64_t read_frames{},pending_token{};
     std::shared_ptr<SinkWriterState> writer;
+    std::shared_ptr<mf::ContainerMux> muxer;
     std::shared_ptr<FileSourceState> file_source;
     // ASF Source Reader 要求過解碼輸出後建立；之後此 Reader 的讀取都經由各串流的宿主輸出佇列。
     std::shared_ptr<AsfReaderDecode> asf_decode;
@@ -209,6 +214,8 @@ struct Object {
     struct NodeLink {std::uint64_t node{};std::uint32_t index{};};
     std::uint64_t topo_id{};std::uint32_t node_type{};std::vector<NodeLink> outputs,inputs;std::map<std::uint32_t,std::uint64_t> output_prefs,input_prefs;
     std::shared_ptr<SessionState> session;bool event_dispatching{};
+    std::unique_ptr<mf::VideoOutput> video_output;
+    std::uint64_t render_window{};
     // MFCreateSystemTimeSource：state 為 MFCLOCK_STATE（0 無效、1 執行、2 停止、3 暫停），clock／system 是最近一次轉換時的時鐘與系統時間。
     struct Timing {std::uint32_t state{};std::int64_t clock{},system{};float rate{1};} timing;
     // IMFTrackedSample（tracked 為 MFCreateTrackedSample 建立）與樣本池歸屬。
@@ -244,6 +251,7 @@ struct MediaFoundationState {
     std::map<std::uint32_t,PlatformListener> platform_listeners;
     std::uint32_t next_listener{1};
     std::uint64_t shared_manager{},next_device_handle{0x10000},next_query{1};std::uint32_t manager_locks{},next_reset_token{1};
+    std::uint64_t audio_renderer_factory{},video_renderer_factory{};
     struct Query {std::shared_ptr<Object> manager;std::uint64_t handle{},generation{},output{},owner{};bool locking{};std::uint64_t scratch{},service_pointer{};unsigned service_stage{};std::uint32_t service_status{};};
     std::map<std::uint64_t,Query> queries;
     std::uint64_t next_topology_id{1};
@@ -467,12 +475,26 @@ std::span<const WindowsServiceDescriptor> media_foundation_service_descriptors()
             {"mfplat.dll","MFCreateDXGISurfaceBuffer",5,0,0,12},
             {"mf.dll","MFGetService",4},{"mfplat.dll","MFTEnum",7,0,1,2},{"mfplat.dll","MFTEnumEx",6,0,1,2},{"mfplat.dll","MFTEnum2",7,0,1,2},
             {"mfplat.dll","MFTRegister",9,0,3,0x58},{"mfplat.dll","MFTUnregister",1,0,1},{"mfplat.dll","MFTGetInfo",7,0,1},{"mfplat.dll","MFTRegisterLocal",8,0,0,0x58},
-            {"mfplat.dll","MFTRegisterLocalByCLSID",8,0,0,0x58},{"mfplat.dll","MFTUnregisterLocal",1},{"mfplat.dll","MFTUnregisterLocalByCLSID",1,0,1},{"mf.dll","MFEnumDeviceSources",3},{"mf.dll","MFCreateDeviceSource",2},
+            {"mfplat.dll","MFTRegisterLocalByCLSID",8,0,0,0x58},{"mfplat.dll","MFTUnregisterLocal",1},{"mfplat.dll","MFTUnregisterLocalByCLSID",1,0,1},{"mf.dll","MFEnumDeviceSources",3},{"mf.dll","MFCreateDeviceSource",2},{"mf.dll","MFCreateDeviceSourceActivate",2},
             {"mf.dll","MFGetSupportedMimeTypes",1},{"mf.dll","MFGetSupportedSchemes",1},
             {"mfplat.dll","MFCreateSourceResolver",1},{"mfreadwrite.dll","MFCreateSourceReaderFromURL",3},{"mfreadwrite.dll","MFCreateSourceReaderFromByteStream",3},{"mfreadwrite.dll","MFCreateSourceReaderFromMediaSource",3},{"mfreadwrite.dll","MFCreateSinkWriterFromURL",4},{"mfplat.dll","MFCreateFile",5,0,0,7},{"mfplat.dll","MFCreateMFByteStreamOnStream",2},{"mfplat.dll","MFCreateMFByteStreamOnStreamEx",2},{"mfplat.dll","MFCreateStreamOnMFByteStream",2},{"mfplat.dll","MFCreateStreamOnMFByteStreamEx",3},{"internal-mf","PipelinePoll",1},
-            {"mf.dll","MFCreateMediaSession",2},{"mf.dll","MFCreateTopology",1},{"mf.dll","MFCreateTopologyNode",2,0,0,1},{"mf.dll","MFCreateSampleGrabberSinkActivate",3},{"mf.dll","MFCreateAudioRendererActivate",1},
+            {"applejuice-mf-readwrite-host.dll","QueryReadWriteState",0},
+            {"applejuice-mf-source-host.dll","ResolvePluginUrl",5,0,0,5},
+            {"applejuice-mf-source-host.dll","ResolvePluginByteStream",3,0,0,2},
+            {"applejuice-mf-video-host.dll","MakeVideoOutput",1},
+            {"applejuice-mf-video-host.dll","UploadVideoOutput",5,0,0,0x12},
+            {"applejuice-mf-video-host.dll","DrawVideoOutput",3},
+            {"applejuice-mf-video-host.dll","ResetVideoOutput",3,0,0,6},
+            {"applejuice-mf-video-host.dll","CaptureVideoOutput",4},
+            {"applejuice-mf-mux-host.dll","CreateMux",5,0,0,7},
+            {"applejuice-mf-mux-host.dll","ConfigureMuxTrack",4,0,0,10},
+            {"applejuice-mf-mux-host.dll","WriteMuxSample",6,0,0,18},
+            {"applejuice-mf-mux-host.dll","FinalizeMux",3},
+            {"applejuice-mf-mux-host.dll","FlushMuxTrack",2,0,0,2},
+            {"mf.dll","MFCreateMediaSession",2},{"mf.dll","MFCreateTopology",1},{"mf.dll","MFCreateTopologyNode",2,0,0,1},{"mf.dll","MFCreateSampleGrabberSinkActivate",3},{"mf.dll","MFCreateAudioRendererActivate",1},{"mf.dll","MFCreateVideoRendererActivate",2},
             {"mfplat.dll","MFCreateCollection",1},{"mfplat.dll","MFPutWorkItem",3,0,0,1},{"mfplat.dll","MFPutWorkItem2",4,0,0,3},{"mfplat.dll","MFPutWorkItemEx",2,0,0,1},{"mfplat.dll","MFPutWorkItemEx2",3,0,0,3},
             {"internal-mf","SessionPump",1},{"internal-mf","SessionPumpDone",1},{"internal-mf","SessionDeliver",1},
+            {"internal-mf","SessionConfigureVideo",3},{"internal-mf","SessionSubmitVideo",3},
             {"mfplat.dll","MFAllocateWorkQueue",1},{"mfplat.dll","MFAllocateWorkQueueEx",2,0,0,1},{"mfplat.dll","MFAllocateSerialWorkQueue",2,0,0,1},
             {"mfplat.dll","MFLockWorkQueue",1,0,0,1},{"mfplat.dll","MFUnlockWorkQueue",1,0,0,1},{"mfplat.dll","MFLockSharedWorkQueue",4,0,0,2},
             {"mfplat.dll","MFLockPlatform",0},{"mfplat.dll","MFUnlockPlatform",0},{"mfplat.dll","MFGetTimerPeriodicity",1},
@@ -512,6 +534,18 @@ std::span<const WindowsServiceDescriptor> media_foundation_service_descriptors()
     }();return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if(service.symbol=="QueryReadWriteState"){
+        std::uint32_t flags=0;
+        if(media_foundation_){
+            if(!media_foundation_->startups.empty())flags|=1;
+            if(std::ranges::any_of(media_foundation_->objects,[](const auto& item){
+                const auto kind=item.second.object->kind;
+                return kind==mf::Reader || kind==mf::Writer;
+            }))flags|=2;
+        }
+        WindowsCall(state,memory,service).return_to(state,flags);
+        return std::nullopt;
+    }
     if (service.symbol == "MFConvertFromFP16Array" || service.symbol == "MFConvertToFP16Array") {
         const WindowsCall call(state, memory, service);
         const auto destination = call(0);
@@ -697,7 +731,151 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
             });
         }
     }
+    if(service.symbol=="MFCreateDeviceSourceActivate"){
+        const WindowsCall request(state,memory,service);
+        if(request(0) && !bridge.objects.contains(request(0))){
+            return nested_continuation(state,memory,service.symbol,[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+                const WindowsCall call(s,m,service);
+                const std::uint8_t width=x86_?32:64;
+                const auto finish=[&](std::uint32_t status){call.return_to(s,status);return std::optional<std::uint32_t>{};};
+                if(!call(1))co_return finish(pointer_error);
+                m.store(GuestAddress{call(1)},width,0);
+                GuestScratch scratch(*this,m,s);
+                const auto output=scratch.allocate(width/8U);
+                if(!output)co_return finish(0x8007000eU);
+                auto status=co_await service_callback::call(resolve("mfplat.dll","MFCreateAttributes").value,{output,0});
+                if(status)co_return finish(status);
+                const auto attributes=m.load(GuestAddress{output},width);
+                const auto table=m.load(GuestAddress{call(0)},width);
+                const auto copy=m.load(GuestAddress{table+32*(width/8U)},width);
+                status=co_await service_callback::call(copy,{call(0),attributes});
+                if(!(status&0x80000000U))
+                    status=co_await service_callback::call(resolve("mf.dll",service.symbol).value,{attributes,call(1)});
+                (void)co_await service_callback::call(resolve("internal-mf","Release").value,{attributes});
+                co_return finish(status);
+            });
+        }
+    }
+    if(service.symbol=="SessionConfigureVideo" || service.symbol=="SessionSubmitVideo"){
+        const WindowsCall request(state,memory,service);
+        const auto session=bridge.objects.at(request(0)).object;
+        const auto configure=service.symbol=="SessionConfigureVideo";
+        const auto media=configure?session->session->media.at(request(1)):nullptr;
+        return nested_continuation(state,memory,service.symbol,[this,service,session,media](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+            const WindowsCall call(s,m,service);
+            const std::uint8_t width=x86_?32:64;
+            const auto com=[&](std::uint64_t object,unsigned slot,std::vector<std::uint64_t> args){
+                const auto table=m.load(GuestAddress{object},width);
+                return service_callback::call(m.load(GuestAddress{table+slot*(width/8U)},width),std::move(args));
+            };
+            GuestScratch scratch(*this,m,s);
+            const auto block=scratch.allocate(24);
+            const auto done=[&](std::uint32_t status){
+                if(media)media->video_setup_status=status;
+                else if(status && !session->session->video_status)session->session->video_status=status;
+                call.return_to(s,status);
+                return std::optional<std::uint32_t>{};
+            };
+            if(!block)co_return done(0x8007000eU);
+            const auto output=block+16;
+            const auto reset_output=[&]{m.store(GuestAddress{output},width,0);};
+            const auto get_output=[&]{return m.load(GuestAddress{output},width);};
+            if(media){
+                // IMFActivate、IMFMediaSink、IMFStreamSink 與 IMFMediaTypeHandler 依公開 ABI 協商。
+                m.write(GuestAddress{block},mf::iid_MediaSink);
+                reset_output();
+                auto status=co_await com(media->activate,33,{media->activate,block,output}); // ActivateObject
+                if(status)co_return done(status);
+                const auto sink=media->video_sink=get_output();
+                if(!sink)co_return done(0x80004005U);
+                reset_output();
+                status=co_await com(sink,8,{sink,media->video_stream_id,output}); // GetStreamSinkById
+                if(status)co_return done(status);
+                const auto stream=media->video_stream=get_output();
+                if(!stream)co_return done(0x80004005U);
+                reset_output();
+                status=co_await com(stream,9,{stream,output}); // GetMediaTypeHandler
+                if(status)co_return done(status);
+                const auto handler=get_output();
+                if(!handler)co_return done(0x80004005U);
+                status=co_await com(handler,6,{handler,media->video_type}); // SetCurrentMediaType
+                (void)co_await com(handler,2,{handler});
+                if(status)co_return done(status);
+                status=co_await com(sink,9,{sink,call(2)}); // SetPresentationClock
+                media->video_clock_bound=!status;
+                co_return done(status);
+            }
+            const auto stream=call(1);
+            auto status=co_await com(stream,10,{stream,call(2)}); // ProcessSample
+            if(status)co_return done(status);
+            // 消化 EVR 串流的請求與狀態通知，將呈現失敗傳回 Session 的事件佇列。
+            while(true){
+                reset_output();
+                status=co_await com(stream,3,{stream,1,output}); // GetEvent(MF_EVENT_FLAG_NO_WAIT)
+                if(status==0xc00d3e80U)co_return done(0);
+                if(status)co_return done(status);
+                const auto event=get_output();
+                if(!event)co_return done(0x80004005U);
+                m.store(GuestAddress{block},32,0);
+                const auto checked=co_await com(event,35,{event,block}); // IMFMediaEvent::GetStatus
+                const auto event_status=static_cast<std::uint32_t>(m.load(GuestAddress{block},32));
+                (void)co_await com(event,2,{event});
+                if(checked || (event_status&0x80000000U))co_return done(checked?checked:event_status);
+            }
+        });
+    }
     if(service.symbol=="V_ActivateObject"){
+        const WindowsCall request(state,memory,service);
+        const auto candidate=bridge.objects.find(request(0));
+        if(candidate!=bridge.objects.end() && candidate->second.object->kind==mf::Activate &&
+           (candidate->second.object->identifier==mf::audio_renderer_activation || candidate->second.object->identifier==mf::video_renderer_activation)){
+            const auto activation=candidate->second.object;
+            return nested_continuation(state,memory,service.symbol,[this,service,activation](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+                const WindowsCall call(s,m,service);
+                const auto finish=[&](std::uint32_t hr){call.return_to(s,hr);return std::optional<std::uint32_t>{};};
+                if(!call(1) || !call(2))co_return finish(pointer_error);
+                const std::uint8_t width=x86_?32:64;
+                m.store(GuestAddress{call(2)},width,0);
+                auto& platform=*media_foundation_;
+                const bool video=activation->identifier==mf::video_renderer_activation;
+                auto& renderer_factory=video?platform.video_renderer_factory:platform.audio_renderer_factory;
+                const auto com=[&](std::uint64_t object,unsigned slot,std::vector<std::uint64_t> args){
+                    const auto table=m.load(GuestAddress{object},width);
+                    return service_callback::call(m.load(GuestAddress{table+slot*(width/8U)},width),std::move(args));
+                };
+                GuestScratch scratch(*this,m,s);
+                if(!activation->result_object){
+                    const auto generation=activation->generation;
+                    if(!renderer_factory){
+                        const auto filename=scratch.text(video?u"applejuice-mf-video-renderer.dll":u"applejuice-mf-audio-renderer.dll");
+                        const std::string_view symbol=video?"CreateVideoRendererForWindow":"MFCreateAudioRenderer";
+                        const auto procedure=scratch.allocate(symbol.size()+1);
+                        if(!filename || !procedure)co_return finish(0x8007000eU);
+                        m.write(GuestAddress{procedure},std::span(reinterpret_cast<const std::uint8_t*>(symbol.data()),symbol.size()));
+                        const auto module=co_await service_callback::call_value(resolve("kernel32.dll","LoadLibraryW").value,{filename});
+                        if(!module)co_return finish(0x8007007eU);
+                        const auto factory=co_await service_callback::call_value(resolve("kernel32.dll","GetProcAddress").value,{module,procedure});
+                        if(!factory || renderer_factory)
+                            (void)co_await service_callback::call_value(resolve("kernel32.dll","FreeLibrary").value,{module});
+                        if(!renderer_factory)renderer_factory=factory;
+                        if(!renderer_factory)co_return finish(0x8007007fU);
+                    }
+                    const auto output=scratch.allocate(width/8U);
+                    if(!output)co_return finish(0x8007000eU);
+                    const auto hr=static_cast<std::uint32_t>(co_await service_callback::call_value(renderer_factory,{video?activation->render_window:call(0),output}));
+                    if(hr)co_return finish(hr);
+                    const auto created=m.load(GuestAddress{output},width);
+                    if(!created)co_return finish(0x80004005U);
+                    // 呼叫期間若 Shutdown／Detach 已改變啟用世代，不能將舊物件存回。
+                    if(activation->result_object || activation->generation!=generation){
+                        (void)co_await com(created,2,{created});
+                        if(activation->generation!=generation)co_return finish(0xc00d36b2U);
+                    }else activation->result_object=created;
+                }
+                const auto target=activation->result_object;
+                co_return finish(static_cast<std::uint32_t>(co_await com(target,0,{target,call(1),call(2)})));
+            });
+        }
         // 登錄或本機登錄的 MFT（identifier 6：CoCreateInstance；7：本機類別工廠）：建立後保留，之後以該物件的 QueryInterface 取得要求的介面。
         const WindowsCall probe(state,memory,service);
         if(const auto found=bridge.objects.find(probe(0));found!=bridge.objects.end() && found->second.object->kind==mf::Activate && (found->second.object->identifier==6 || found->second.object->identifier==7)){
@@ -944,10 +1122,24 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
     const auto event=[&](std::uint32_t type,const Guid& extended,std::uint32_t status,Value value){const auto p=make(mf::Event);auto item=object(p,mf::Event);item->identifier=type;item->extended=extended;item->status=status;item->value=std::move(value);if(item->value.type==13)hold(item->value.scalar);return p;};
     const auto deliver=[&](std::uint64_t queue_pointer,const std::shared_ptr<Object>& queue){
         if(!queue->callback || queue->events.empty())return;
-        const auto p=make(mf::Async);auto result=object(p,mf::Async);result->queue_owner=queue_pointer;result->result_object=queue->events.front();queue->events.pop_front();result->state=queue->state;result->callback=queue->callback;queue->state=queue->callback=0;
-        callbacks.push_back({foreign_method(result->callback,4),{result->callback,p}});
-        // callback 期間保留 result；callback 結束後才釋放佇列持有的引用。
-        callbacks.push_back({resolve("internal-mf","Release").value,{p}});
+        const auto callback=queue->callback,invoke=foreign_method(callback,4);
+        const auto p=make(mf::Async);const auto result=object(p,mf::Async);
+        try {
+            put(p+(x86_?24U:40U),callback,bits);
+            if(queue->kind==mf::Queue && bridge.work_queues_available()){
+                // IMFMediaEventQueue 的用戶端可立即回送樣本。交給標準工作佇列，避免在接收端的狀態轉換內重入。
+                bridge.enqueue({p,invoke,callback,1},runtime_.clock_ticks);
+            }else{
+                const auto release_result=resolve("internal-mf","Release").value;
+                callbacks.reserve(callbacks.size()+2);
+                GuestCallback work{invoke,{callback,p}},retire{release_result,{p}};
+                callbacks.push_back(std::move(work));
+                callbacks.push_back(std::move(retire));
+            }
+        }catch(...) {release(p);throw;}
+        // 排程成功後才將事件、回呼與狀態的參照轉交 IMFAsyncResult。
+        result->queue_owner=queue_pointer;result->result_object=queue->events.front();queue->events.pop_front();
+        result->state=std::exchange(queue->state,0);result->callback=std::exchange(queue->callback,0);
     };
     #include "mf_guest_bytestream_helpers.inc"
     #include "mf_pipeline_helpers.inc"
@@ -961,6 +1153,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
     try {
         #include "mf_file_source_exports.inc"
         else
+        #include "mf_video_present_exports.inc"
+        else
         #include "mf_session_exports.inc"
         else
         #include "mf_file_exports.inc"
@@ -968,6 +1162,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
         #include "mf_bytestream_exports.inc"
         else
         #include "mf_sink_exports.inc"
+        else
+        #include "mf_container_mux_exports.inc"
         else
         #include "mf_pipeline_exports.inc"
         else

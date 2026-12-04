@@ -28,7 +28,9 @@ std::optional<std::uint32_t> WindowsServices::activate_winrt_gamepad(GuestState&
     if(!runtime_.network.external_io)return 0x80070032U;
     if(activate)return 0x8000000eU; // E_ILLEGAL_METHOD_CALL：Gamepad 由裝置列舉取得，沒有公開建構子。
     prepare_input_backend();if(!input_backend())return 0x80070032U;
-    input::Guid iid{};memory.read(GuestAddress{iid_pointer},iid);
+    // DLL 匯出固定取得 IActivationFactory；RoGetActivationFactory 則依呼叫端指定 IID。
+    input::Guid iid=iid_activation;
+    if(iid_pointer)memory.read(GuestAddress{iid_pointer},iid);
     unsigned kind=Statics;
     if(iid==iid_statics2)kind=Statics2;else if(iid==iid_activation)kind=Activation;
     else if(iid!=iid_statics && iid!=iid_inspectable && iid!=iid_agile && iid!=dinput::unknown)return 0x80004002U;

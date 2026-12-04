@@ -521,6 +521,10 @@ void relocation(Image& image, Directory dir, std::uint64_t delta, PeMetadata& me
     for (const auto& [target, value] : changes) image.store(target, value, width);
     metadata.relocations = static_cast<std::uint32_t>(changes.size());
 }
+// 匯入數量上限：單一 DLL 的 thunk 以 ordinal 空間（65536）為界；整個映像另設寬裕總量，只用來拒絕
+// 惡意或損壞的無止境表格。大型 Qt／MFC 程式的主 EXE 可匯入上萬個符號，不可沿用 4096 的小上限。
+constexpr std::uint64_t import_thunk_limit = 65536;
+constexpr std::size_t import_total_limit = 262144;
 std::vector<PeImport> imports(const Image& image, Directory directory, PeMetadata& metadata, bool inventory_only=false) {
     const auto width = metadata.pointer_bytes();
     const auto ordinal_bit = UINT64_C(1) << (width * 8 - 1);
@@ -541,7 +545,7 @@ std::vector<PeImport> imports(const Image& image, Directory directory, PeMetadat
         const auto dll = image.string(dll_rva);
         const auto lookup = original ? original : first;
         bool thunk_end = false;
-        for (std::uint64_t n = 0; n < 4096; ++n) {
+        for (std::uint64_t n = 0; n < import_thunk_limit; ++n) {
             const auto value = image.integer(lookup + n * width, width);
             const auto slot = first + n * width;
             image.check(slot, width);
@@ -564,7 +568,7 @@ std::vector<PeImport> imports(const Image& image, Directory directory, PeMetadat
             });
             if (!inventory_only && (section == image.sections.end())) reject("IAT 不得位於標頭");
             const auto next = slots.lower_bound(slot);
-            if ((next != slots.end() && *next < slot + width) || (next != slots.begin() && *std::prev(next) + width > slot) || result.size() >= 4096)
+            if ((next != slots.end() && *next < slot + width) || (next != slots.begin() && *std::prev(next) + width > slot) || result.size() >= import_total_limit)
                 reject("IAT slot 重疊或匯入項目超過上限");
             slots.insert(slot);
             metadata.imports.push_back(dll + "!" + (imported.by_ordinal ? "#" + std::to_string(imported.ordinal) : imported.symbol));
@@ -609,7 +613,7 @@ std::vector<PeDelayImport> delay_imports(const Image& image,Directory directory,
         if(!name || !handle || !iat || !lookup)reject("delay import 描述子缺少名稱、模組 handle 或 thunk table");
         const auto dll=image.string(name);data_slot(handle);
         bool thunk_end=false;
-        for(std::uint64_t n=0;n<4096;++n){
+        for(std::uint64_t n=0;n<import_thunk_limit;++n){
             const auto value=image.integer(lookup+n*width,width),slot=iat+n*width;
             data_slot(slot);
             if(bound)image.check(bound+n*width,width);
@@ -621,7 +625,7 @@ std::vector<PeDelayImport> delay_imports(const Image& image,Directory directory,
                 thunk_end=true;break;
             }
             const auto next=slots.lower_bound(slot);
-            if((next!=slots.end() && *next<slot+width) || (next!=slots.begin() && *std::prev(next)+width>slot) || slots.size()>=4096)
+            if((next!=slots.end() && *next<slot+width) || (next!=slots.begin() && *std::prev(next)+width>slot) || slots.size()>=import_total_limit)
                 reject("delay IAT slot 重疊或匯入項目超過上限");
             slots.insert(slot);
             original_thunk(slot);if(unload)original_thunk(unload+n*width);

@@ -1,17 +1,45 @@
         const bool legacy_wait=name=="D3DKMTWaitForSynchronizationObject" || name=="D3DKMTWaitForSynchronizationObject2";
         const bool legacy_signal=name=="D3DKMTSignalSynchronizationObject" || name=="D3DKMTSignalSynchronizationObject2";
         const bool legacy=legacy_wait || legacy_signal;
-        if(legacy || name=="D3DKMTWaitForSynchronizationObjectFromGpu" || name=="D3DKMTSignalSynchronizationObjectFromGpu" ||
+        const bool submit_hw=name.ends_with("SubmitCommandToHwQueue");
+        const bool submit=submit_hw || name.ends_with("SubmitCommand");
+        if(submit || legacy || name=="D3DKMTWaitForSynchronizationObjectFromGpu" || name=="D3DKMTSignalSynchronizationObjectFromGpu" ||
            name=="D3DKMTSignalSynchronizationObjectFromGpu2" || name=="D3DKMTSubmitWaitForSyncObjectsToHwQueue" ||
            name=="D3DKMTSubmitSignalSyncObjectsToHwQueue"){
             const bool hardware=name.ends_with("HwQueue"),broadcast=name.ends_with("Gpu2");
             const bool extended=legacy && name.ends_with('2');
-            const bool signal=legacy_signal || name=="D3DKMTSignalSynchronizationObjectFromGpu" || broadcast || name=="D3DKMTSubmitSignalSyncObjectsToHwQueue";
+            const bool signal=submit_hw || legacy_signal || name=="D3DKMTSignalSynchronizationObjectFromGpu" || broadcast ||
+                              name=="D3DKMTSubmitSignalSyncObjectsToHwQueue";
             const auto word=[&](std::uint64_t address){return static_cast<std::uint32_t>(memory.load(GuestAddress{address},32));};
             const auto pointer=[&](std::uint64_t address){return memory.load(GuestAddress{address},bits);};
-            std::uint64_t objects{},values{},context_list{},payload{};
+            std::uint64_t objects{},values{},context_list{},payload{},progress_value{};
             std::uint32_t count{},flags{},queue_count=1;
-            if(legacy){
+            if(submit){
+                const auto command=memory.load(GuestAddress{p+(submit_hw?16U:0U)},64);
+                const auto length=word(p+(submit_hw?24U:8U));
+                if(length && (!command || command>UINT64_MAX-(length-1U)))return finish(kmt_invalid);
+                if(submit_hw){
+                    context_list=p;
+                    progress_value=memory.load(GuestAddress{p+8},64);
+                    const auto driver_bytes=word(p+28),primaries=word(p+32+unit);
+                    if((driver_bytes && !pointer(p+32)) || primaries>16 ||
+                       (primaries && !pointer(p+(x86_?40U:48U))))return finish(kmt_invalid);
+                    if(length || driver_bytes || primaries)return finish(kmt_not_supported);
+                }else{
+                    constexpr unsigned null_rendering=1,redirected=2,no_kmd_access=4;
+                    const auto submission_flags=word(p+12);
+                    if(submission_flags&~(null_rendering|redirected|no_kmd_access))return finish(kmt_invalid);
+                    queue_count=word(p+24);
+                    context_list=p+28; // 固定 64 個 D3DKMT_HANDLE，接著才是按客體指標大小對齊的欄位。
+                    const unsigned private_at=x86_?284:288;
+                    const auto driver_bytes=word(p+private_at+unit),primaries=word(p+private_at+unit+4);
+                    if(!queue_count || queue_count>64 || primaries>16 || (driver_bytes && !pointer(p+private_at)))return finish(kmt_invalid);
+                    if((length && !(submission_flags&null_rendering)) || (submission_flags&redirected) ||
+                       memory.load(GuestAddress{p+16},64) || driver_bytes || primaries || word(p+private_at+unit+72))
+                        return finish(kmt_not_supported);
+                }
+                // 空提交與 NullRendering 不讀取 DMA 內容，仍在各 Metal 佇列上排入完成界線。
+            }else if(legacy){
                 count=word(p+4);if(count>32)return finish(kmt_invalid);
                 objects=p+8;context_list=p;
                 if(legacy_signal)flags=word(p+136);
@@ -36,7 +64,7 @@
             const bool cpu_event=(broadcast || (legacy_signal && extended)) && (flags&2U);
             const unsigned allowed_flags=(broadcast || (extended && signal))?7U:legacy?1U:5U;
             if((flags&~allowed_flags) || !context_list || !queue_count || (!legacy && queue_count>64) ||
-               (cpu_event?(count || (flags&4U)):(!count || count>4096 || !objects)))return finish(kmt_invalid);
+               (!submit && (cpu_event?(count || (flags&4U)):(!count || count>4096 || !objects))))return finish(kmt_invalid);
             if(count)memory.check(GuestAddress{objects},std::uint64_t{count}*4,Access::Read);
             memory.check(GuestAddress{context_list},legacy?4:std::uint64_t{queue_count}*4,Access::Read);
             GuiState::KmtWaiter command;command.signal=signal;command.rewind=(flags&4U)!=0;
@@ -44,7 +72,7 @@
             std::vector<int> ranks;ranks.reserve(queue_count);
             const auto process_priority=gpu_scheduling_classes_.find(process_id());
             const auto process_class=process_priority==gpu_scheduling_classes_.end()?2U:process_priority->second;
-            std::uint32_t device_id=0;
+            std::uint32_t device_id=0,progress_handle=0;
             for(std::uint32_t i=0;i<queue_count;++i){
                 const auto endpoint=word(legacy && i?p+144+(i-1)*4:context_list+i*4);
                 if(std::find(command.queues.begin(),command.queues.end(),endpoint)!=command.queues.end())return finish(kmt_invalid);
@@ -56,8 +84,10 @@
                             const auto found=context.queues.find(endpoint);
                             if(found==context.queues.end())continue;
                             queue=found->second.native;
+                            if(submit_hw)progress_handle=found->second.progress;
                         }else{
                             if(context_handle!=endpoint || context.hardware)continue;
+                            if(submit && context.mapping)continue; // 有傳統修補清單的 context 使用 Render。
                             queue=context.native;
                         }
                         ranks.push_back(kmt_submission_rank(context.scheduling_priority,context.in_process_priority,process_class));
@@ -67,6 +97,11 @@
                 }
                 if(!queue)return finish(kmt_invalid);
                 command.queues.push_back(endpoint);queues.push_back(std::move(queue));
+            }
+            if(submit_hw){
+                const auto fence=gui_.kmt_sync_handles.find(progress_handle);
+                if(fence==gui_.kmt_sync_handles.end())return finish(kmt_invalid);
+                command.targets.emplace_back(fence->second,progress_value);
             }
             auto& failed=gui_.kmt_devices.at(device_id).gpu_failed;
             if(!failed)failed=std::make_shared<std::atomic<bool>>(false);
@@ -78,7 +113,9 @@
                 command.notification=retain_event(event);
                 if(!command.notification)return finish(kmt_no_memory);
             }
-            command.targets.reserve(count);
+            command.targets.reserve(command.targets.size()+count);
+            std::vector<KmtFenceLogPoint> log_points;
+            if(hardware && std::any_of(queues.begin(),queues.end(),kmt_fence_log_enabled))log_points.resize(count);
             bool monitored=false,ordinary_fence=false;
             for(std::uint32_t i=0;i<count;++i){
                 const auto handle=gui_.kmt_sync_handles.find(word(objects+i*4));
@@ -89,6 +126,7 @@
                 if(legacy && (kmt_monitored_fence(sync) || (!extended && sync.type==3)))return finish(kmt_invalid);
                 if((hardware || (signal && !broadcast && !legacy)) && !kmt_monitored_fence(sync))return finish(kmt_invalid);
                 if(!kmt_fence_access(sync,handle->first,signal?KmtNativeFence::signal:KmtNativeFence::wait))return finish(0xc0000022U);
+                if(!log_points.empty() && native_fence(sync))log_points[i].handle=handle->first;
                 if(sync.type==4 && !signal)return finish(kmt_invalid);
                 if(signal && sync.queue_owned && !sync.mapped_value)return finish(kmt_invalid);
                 if(sync.type==3)ordinary_fence=true;
@@ -110,9 +148,11 @@
                 const auto& sync=gui_.kmt_sync_objects.at(object);
                 if(sync.type==3)value=single;
                 if(kmt_monitored_fence(sync))value=memory.load(GuestAddress{values+i*8},64);
+                if(!log_points.empty())log_points[i].value=value;
             }
+            std::erase_if(log_points,[](const auto& point){return !point.handle;});
             gui_.kmt_waiters.reserve(gui_.kmt_waiters.size()+1);
-            command.packet=enqueue_kmt_barrier(queues,(flags&1U)!=0,ranks);
+            command.packet=enqueue_kmt_fence_barrier(queues,(flags&1U)!=0,ranks,signal,log_points);
             if(!command.packet.gate)return finish(kmt_not_supported);
             // Metal 已保證同一佇列的順序。獨立佇列的完成通知不可被前面未達到的等待擋住。
             const auto order=UINT64_C(0x8000000000000000)|gui_.next_kmt_object++;

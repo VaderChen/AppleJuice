@@ -1,5 +1,6 @@
 #include "ansi_codepage.hpp"
 #include "vidpn_ownership.hpp"
+#include "kmt_shared_access.hpp"
 #include "mouse_move_history.hpp"
 #include "gui_window_menu.hpp"
 #include "gui_combo_info.hpp"
@@ -103,8 +104,9 @@ struct FileLock {
     }
     ~FileLock() { (void)lock_file(fd, LOCK_UN); }
 };
-int open_window_file(const std::string &name) {
-    const auto fd = ::open(name.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+int open_window_file(const std::string &name,bool create=true) {
+    const auto fd = ::open(name.c_str(), (create?O_RDWR|O_CREAT:O_RDONLY) | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if(fd<0 && !create && errno==ENOENT)return -1;
     if (fd < 0)
         throw HostCallFault("無法開啟共用視窗檔案");
     struct stat st{};
@@ -120,10 +122,13 @@ struct VidPnSource {
     // 沿用原檔案中初始化為零的保留欄位。封鎖屬於來源，與擁有者的生命週期無關。
     std::uint32_t pid{},device{},type{},fse_block{};
     std::uint64_t birth{};
+    std::uint32_t private_format{},format_pid{},format_device{};
+    std::uint64_t format_birth{};
     bool operator==(const VidPnSource&)const=default;
-    void release_owner(){pid=0;device=0;type=0;birth=0;}
+    void release_owner(){pid=0;device=0;type=0;birth=0;private_format=0;format_pid=0;format_device=0;format_birth=0;}
 };
-static_assert(sizeof(VidPnSource)==24 && offsetof(VidPnSource,birth)==16);
+// 前 24 位元組是原有紀錄。附加欄位綁定程序出生識別與裝置，舊版持有者更新前綴時也不會繼承別人的格式。
+static_assert(offsetof(VidPnSource,birth)==16 && offsetof(VidPnSource,private_format)==24);
 
 std::uint32_t update_vidpn_source(const std::string& directory,VidPnSource& source,
                                   const auto& update){
@@ -131,11 +136,11 @@ std::uint32_t update_vidpn_source(const std::string& directory,VidPnSource& sour
     if(!directory.empty()){
         SharedFd file{open_window_file(directory+"/vidpn-source-0-v1")};
         FileLock lock(file.fd);
+        source={};
         ssize_t count;
         do{count=::pread(file.fd,&source,sizeof(source),0);}while(count<0 && errno==EINTR);
-        if(count!=0 && count!=sizeof(source))throw HostCallFault("讀取 VidPn 來源狀態失敗");
-        // 空檔使用共用來源的預設值，與呼叫端的本機狀態無關。
-        if(!count)source={};
+        if(count!=0 && count!=offsetof(VidPnSource,private_format) && count!=sizeof(source))
+            throw HostCallFault("讀取 VidPn 來源狀態失敗");
         const auto prior=source;
         if(source.pid && process_identity::query(source.pid).gone({source.pid,source.birth}))source.release_owner();
         const auto status=update(source);
@@ -194,6 +199,49 @@ bool vidpn_fse_block(const std::string& directory,std::optional<bool> set,bool l
         return 0U;
     });
     return source.fse_block!=0;
+}
+std::uint32_t vidpn_private_format(const std::string& directory,std::uint32_t pid,std::uint32_t device,
+                                   std::optional<std::uint32_t> requested,std::uint32_t& format){
+    if(directory.empty())return 0xc00000bbU;
+    VidPnSource source{};
+    return update_vidpn_source(directory,source,[&](VidPnSource& entry){
+        if(entry.pid!=pid || entry.device!=device || (entry.type!=2 && entry.type!=4))return 0xc01e0000U;
+        if(requested){
+            entry.private_format=*requested;
+            entry.format_pid=entry.pid;
+            entry.format_device=entry.device;
+            entry.format_birth=entry.birth;
+        }
+        format=entry.format_pid==entry.pid && entry.format_device==entry.device && entry.format_birth==entry.birth?entry.private_format:0;
+        return 0U;
+    });
+}
+std::uint32_t kmt_shared_access(const std::string& directory,KmtResourceIdentity resource,
+                                ProcessIdentity client,std::optional<bool> configured){
+    if(!resource || !client)return 0xc000000dU;
+#if !defined(_WIN32)
+    if(!directory.empty()){
+        const auto path=directory+"/kmt-access-"+std::to_string(resource.creator.pid)+"-"+
+            std::to_string(resource.creator.birth)+"-"+std::to_string(resource.object)+"-"+
+            std::to_string(client.pid)+"-"+std::to_string(client.birth);
+        SharedFd file{open_window_file(path,configured.has_value())};
+        if(file.fd<0)return 0;
+        FileLock lock(file.fd);
+        std::uint8_t denied=0;
+        ssize_t count;
+        if(configured){
+            denied=!*configured;
+            do{count=::pwrite(file.fd,&denied,1,0);}while(count<0 && errno==EINTR);
+            return count==1?0:0xc0000001U;
+        }
+        do{count=::pread(file.fd,&denied,1,0);}while(count<0 && errno==EINTR);
+        if(count<0)return 0xc0000001U;
+        return denied?0xc0000022U:0;
+    }
+#else
+    (void)directory;
+#endif
+    return configured?0xc00000bbU:0;
 }
 std::uint32_t clipboard_format_id(GuiStationNamespace& station, const std::string& directory,
                                   std::u16string_view station_name, std::u16string_view name,

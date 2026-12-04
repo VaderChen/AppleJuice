@@ -89,7 +89,11 @@ inline std::optional<Catalog> decode(std::span<const std::uint8_t> file){
     const auto version=read(parts);const auto algorithms=version?read(parts):std::nullopt;const auto content=algorithms?read(parts):std::nullopt;if(!content || content->tag!=0x30)return std::nullopt;
     auto inner=content->value;const auto inner_type=read(inner);const auto wrapped=inner_type?read(inner):std::nullopt;
     if(!wrapped || inner_type->tag!=6 || !same(inner_type->value,oid_ctl()) || wrapped->tag!=0xa0)return std::nullopt;
-    auto ctl_data=wrapped->value;const auto ctl=read(ctl_data);if(!ctl || ctl->tag!=0x30)return std::nullopt;auto items=ctl->value;
+    auto ctl_data=wrapped->value;
+    auto ctl=read(ctl_data);if(!ctl || !ctl_data.empty())return std::nullopt;
+    if(ctl->tag==4){ctl_data=ctl->value;ctl=read(ctl_data);if(!ctl || !ctl_data.empty())return std::nullopt;}
+    if(ctl->tag!=0x30)return std::nullopt;
+    auto items=ctl->value;
     Catalog catalog;auto next=read(items);
     if(next && next->tag==2)next=read(items);                         // version
     if(!next || next->tag!=0x30)return std::nullopt;next=read(items);   // subjectUsage

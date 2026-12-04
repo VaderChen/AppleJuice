@@ -20,6 +20,9 @@ struct SessionMedia {
     static constexpr std::size_t max_frames=8,reorder_limit=6,max_chunks=4;
     static constexpr std::int64_t renderer_lead=2000000; // 宿主音訊裝置先取得 200 ms，避免首次 underrun。
     std::uint64_t source{},descriptor{},activate{},callback{},attributes{};
+    std::uint64_t video_sink{},video_stream{},video_type{};
+    std::uint32_t video_stream_id{},video_setup_status{};
+    bool video_clock_bound{};
     std::shared_ptr<FileSourceState> file;
     const mf::Mp4Track* track{};
     bool video{},renderer{},ignore_clock{},has_ex{},qi_pending{},shutdown_on_remove{},discontinuity{true};
@@ -61,13 +64,17 @@ struct SessionState {
     // MFCLOCK_STATE：0 尚未啟動、1 執行、2 停止、3 暫停。
     std::uint32_t clock_state{},continuity{};std::uint64_t anchor_system{};std::int64_t anchor_time{};float rate{1};
     std::vector<std::uint64_t> clock_sinks;std::uint64_t time_source{};
-    bool scrub{},eop_sent{},closed_session{},torn_down{},failed{};
+    bool scrub{},eop_sent{},closed_session{},torn_down{},failed{},preparing_video{},close_notification_pending{};
+    std::uint32_t video_status{};
     float master_volume{1};bool muted{};std::array<float,2> channel_volume{1,1};
     std::int64_t clock_time(std::uint64_t now)const{
         if(clock_state!=1)return anchor_time;const auto elapsed=now>anchor_system?now-anchor_system:0;
         return anchor_time+(rate==1?static_cast<std::int64_t>(elapsed):static_cast<std::int64_t>(static_cast<double>(elapsed)*rate));
     }
     bool quiescent()const{return std::none_of(media.begin(),media.end(),[](const auto& m){return m->decoding.valid() && m->decoding.wait_for(std::chrono::seconds(0))!=std::future_status::ready;});}
+    bool has_video_renderer()const{
+        return std::any_of(media.begin(),media.end(),[](const auto& m){return m->video_type!=0;});
+    }
     bool command_resets_pipeline(const SessionCommand& command)const{
         const bool active=clock_state==1 || clock_state==3;
         switch(command.kind){
@@ -78,6 +85,7 @@ struct SessionState {
         }
     }
     bool pump_ready(std::uint64_t now)const{
+        if(preparing_video || video_status)return true;
         for(const auto& m:media)if(m->read_pending || m->qi_pending)return true;
         if(!commands.empty())return !command_resets_pipeline(commands.front()) || quiescent();
         if(clock_state!=1 || media.empty())return false;

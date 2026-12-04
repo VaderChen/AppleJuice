@@ -489,6 +489,73 @@ GuiRegion gdi_driver_geometric_stroke(const GuiRect& box,const GuiRect& clip,Gdi
 
 #include "windows_gdi_driver_plg.inc"
 
+namespace {
+struct GdiDriverGlyphSet {
+    struct Glyph {
+        std::uint16_t unicode, handle;
+    };
+    struct Run {
+        std::size_t first, count;
+    };
+    std::vector<Glyph> glyphs;
+    std::vector<Run> runs;
+
+    static GdiDriverGlyphSet build(std::uint32_t page, std::uint32_t first, std::uint32_t count) {
+        GdiDriverGlyphSet set;
+        set.glyphs.reserve(count);
+        for (auto code = first; code < first + count; ++code) {
+            const std::size_t width = code <= 0xff ? 1U : 2U;
+            const std::array bytes{static_cast<char>(code >> 8), static_cast<char>(code & 0xff)};
+            const std::string_view encoded(bytes.data() + bytes.size() - width, width);
+            auto decoded = page == 1252 ? std::optional{cp1252_to_utf16(encoded)} : windows_nls_decode(encoded, page, true);
+            if (!decoded || decoded->size() != 1) continue;
+            const auto unicode = decoded->front();
+            if (unicode >= 0xd800 && unicode <= 0xdfff) continue;
+            set.glyphs.push_back({unicode, static_cast<std::uint16_t>(code)});
+        }
+        // 同一個 Unicode 字元可能有多個碼頁代碼，保留最小的代碼作為字形代號。
+        std::ranges::sort(set.glyphs, [](const Glyph& a, const Glyph& b) {
+            return std::pair{a.unicode, a.handle} < std::pair{b.unicode, b.handle};
+        });
+        const auto duplicates = std::ranges::unique(set.glyphs, {}, &Glyph::unicode);
+        set.glyphs.erase(duplicates.begin(), duplicates.end());
+        for (std::size_t i = 0; i < set.glyphs.size(); ++i) {
+            if (i && set.glyphs[i].unicode == set.glyphs[i - 1].unicode + 1 && set.runs.back().count < UINT16_MAX)
+                ++set.runs.back().count;
+            else
+                set.runs.push_back({i, 1});
+        }
+        return set;
+    }
+
+    std::size_t wire_size(std::size_t pointer_size) const {
+        return 16 + runs.size() * 2 * pointer_size + glyphs.size() * sizeof(std::uint32_t);
+    }
+
+    void pack(std::span<std::uint8_t> wire, std::uint64_t address, std::size_t pointer_size) const {
+        const auto run_size = 2 * pointer_size;
+        const auto glyph_offset = 16 + runs.size() * run_size;
+        const auto put = [&](std::size_t at, auto value) {
+            std::memcpy(wire.data() + at, &value, sizeof(value));
+        };
+        const auto uses_16bit_handles = std::ranges::any_of(glyphs, [](const Glyph& glyph) { return glyph.handle > 0xff; });
+        put(0, static_cast<std::uint32_t>(wire.size()));
+        put(4, uses_16bit_handles ? UINT32_C(4) : UINT32_C(2));
+        put(8, static_cast<std::uint32_t>(glyphs.size()));
+        put(12, static_cast<std::uint32_t>(runs.size()));
+        for (std::size_t i = 0; i < runs.size(); ++i) {
+            const auto offset = 16 + i * run_size;
+            put(offset, glyphs[runs[i].first].unicode);
+            put(offset + 2, static_cast<std::uint16_t>(runs[i].count));
+            const auto pointer = address + glyph_offset + runs[i].first * sizeof(std::uint32_t);
+            std::memcpy(wire.data() + offset + pointer_size, &pointer, pointer_size);
+        }
+        for (std::size_t i = 0; i < glyphs.size(); ++i)
+            put(glyph_offset + i * sizeof(std::uint32_t), static_cast<std::uint32_t>(glyphs[i].handle));
+    }
+};
+}
+
 std::optional<std::uint32_t> WindowsServices::invoke_gdi_driver_surface(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);
     const auto name=service.symbol;
@@ -509,6 +576,48 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi_driver_surface(GuestSta
     };
 
     try{
+        if (name == "NtGdiEngComputeGlyphSet" || name == "EngComputeGlyphSet") {
+            const auto page = resolve_ansi_alias(d(0));
+            const auto first = d(1), count = d(2);
+            const auto info = windows_nls_codepage(page);
+            if (!info || first > UINT16_MAX || !count || count > UINT16_MAX + 1U - first ||
+                (info->maximum_character_bytes == 1 && (first > UINT8_MAX || count > UINT8_MAX + 1U - first)))
+                return fail(87);
+            const auto set = GdiDriverGlyphSet::build(page, first, count);
+            if (set.glyphs.empty()) return fail(1113);
+
+            const std::size_t pointer_size = bits / 8;
+            std::vector<std::uint8_t> wire(set.wire_size(pointer_size));
+            auto& generations = gdi_driver_surfaces(processes_, true)->glyph_set_generations;
+            const auto address = allocate_heap(memory, wire.size());
+            if (!address) return fail(8);
+            try {
+                set.pack(wire, address, pointer_size);
+                memory.write(GuestAddress{address}, wire);
+                generations.insert_or_assign(address, runtime_.heap_generations.at(address));
+            } catch (...) {
+                (void)free_heap(memory, address, state);
+                throw;
+            }
+            return finish(address);
+        }
+        if (name == "NtGdiUMPDEngFreeUserMem" || name == "EngFreeMem") {
+            const bool native = name == "NtGdiUMPDEngFreeUserMem";
+            const auto address = native ? memory.load(GuestAddress{arg(0)}, bits) : arg(0);
+            auto* objects = gdi_driver_surfaces(processes_);
+            if (!objects) return fail(6);
+            auto& generations = objects->glyph_set_generations;
+            const auto owner = generations.find(address);
+            if (owner == generations.end()) return fail(6);
+            const auto generation = runtime_.heap_generations.find(address);
+            if (generation == runtime_.heap_generations.end() || generation->second != owner->second) {
+                generations.erase(owner);
+                return fail(6);
+            }
+            if (!free_heap(memory, address, state)) return fail(6);
+            generations.erase(owner);
+            return finish(native);
+        }
         if(name=="NtGdiEngCreatePalette"){
             const auto mode=static_cast<GdiDriverPaletteMode>(d(0));
             const bool indexed=mode==GdiDriverPaletteMode::indexed;

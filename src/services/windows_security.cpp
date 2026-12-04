@@ -6,6 +6,7 @@
 #include "x64arm/windows_security_attributes.hpp"
 #include "x64arm/registry_store.hpp"
 #include "x64arm/security_access.hpp"
+#include "windows_session_identity.hpp"
 #include "security_access_mask.h"
 #include "x64arm/file_security.hpp"
 #include <algorithm>
@@ -113,6 +114,7 @@ std::span<const WindowsServiceDescriptor> security_service_descriptors() {
         {"ntdll.dll","NtPrivilegedServiceAuditAlarm",5,0,0,0x10},{"ntdll.dll","ZwPrivilegedServiceAuditAlarm",5,0,0,0x10},
         {"advapi32.dll","MapGenericMask",2},{"advapi32.dll","AreAllAccessesGranted",2},{"advapi32.dll","AreAnyAccessesGranted",2},
         {"advapi32.dll", "OpenProcessToken", 3},{"advapi32.dll","LogonUserA",6,0,0,0x18},{"advapi32.dll","LogonUserW",6,0,0,0x18},
+        {"wtsapi32.dll","WTSQueryUserToken",2,0,0,1},
         {"advapi32.dll", "GetKernelObjectSecurity", 5},{"advapi32.dll","SetKernelObjectSecurity",3},
         {"advapi32.dll","GetSecurityInfo",8},{"advapi32.dll","SetSecurityInfo",7},
         {"advapi32.dll", "LookupPrivilegeValueA", 3}, {"advapi32.dll", "LookupPrivilegeValueW", 3},
@@ -243,6 +245,7 @@ std::u16string_view WindowsServices::object_type(std::uint64_t handle) const {
     if(job_handle(handle))return u"Job";
     if(runtime_.completion_ports.contains(handle))return u"IoCompletion";
     if(wait_completion_handles_.contains(handle))return u"WaitCompletionPacket";
+    if(debug_object_handles_.contains(handle))return u"DebugObject";
     if(const auto type=mapping_object_type(handle);!type.empty())return type;
     if(runtime_.process_snapshots.contains(handle))return u"Section";
     if(runtime_.registry.handles.contains(handle))return u"Key";
@@ -312,6 +315,10 @@ std::optional<WindowsServices::ObjectMetadata> WindowsServices::object_metadata(
         out.access=packet->second.second;out.identity=packet->second.first;out.handles=0;
         for(const auto& [h,p]:wait_completion_handles_){(void)h;if(p.first==out.identity)++out.handles;}
         out.pointers=out.handles+(wait_completion_packets_.at(out.identity).phase!=WaitCompletionPacketState::Phase::Idle);
+    }
+    else if(const auto debug=debug_object_handles_.find(handle);debug!=debug_object_handles_.end()){
+        out.access=debug->second.second;out.identity=debug->second.first;out.handles=0;
+        for(const auto& [h,item]:debug_object_handles_){(void)h;if(item.first==out.identity)++out.handles;}out.pointers=out.handles;
     }
     else if(runtime_.process_snapshots.contains(handle))out.access=0xf001f;
     else if(runtime_.network.sockets.contains(handle)){out.access=0x1f01ff;out.identity=reinterpret_cast<std::uintptr_t>(runtime_.network.sockets.at(handle).get());out.handles=0;for(const auto& [h,socket]:runtime_.network.sockets){(void)h;if(reinterpret_cast<std::uintptr_t>(socket.get())==out.identity)++out.handles;}out.pointers=out.handles;}
@@ -400,6 +407,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_security(GuestState& state,
         return invoke_security_descriptor(state,memory,service);
     for(const auto name:{"GetSecurityInfo","SetSecurityInfo","SaferCreateLevel","SaferCloseLevel","SaferIdentifyLevel","SaferGetPolicyInformation","SaferGetLevelInformation","SaferSetLevelInformation","SaferiIsExecutableFileType","SaferComputeTokenFromLevel","SetKernelObjectSecurity","GetKernelObjectSecurity","OpenProcessToken","OpenThreadToken","DuplicateToken","DuplicateTokenEx","SetThreadToken","RevertToSelf","ImpersonateSelf","ImpersonateAnonymousToken","ImpersonateLoggedOnUser","ImpersonateNamedPipeClient","CreateRestrictedToken","SetTokenInformation","GetTokenInformation","AdjustTokenPrivileges","AdjustTokenGroups","PrivilegeCheck","IsTokenRestricted","CheckTokenMembership","AccessCheck","AccessCheckByType","MapGenericMask","AreAllAccessesGranted","AreAnyAccessesGranted"})
         if(service.symbol==name)return invoke_token(state,memory,service);
+    if(service.symbol=="WTSQueryUserToken")return invoke_token(state,memory,service);
     const WindowsCall arg(state, memory, service);
     const auto u32 = [&](unsigned index) { return static_cast<std::uint32_t>(arg(index)); };
     const auto symbol = service.symbol;
@@ -989,12 +997,40 @@ std::pair<std::vector<std::uint8_t>,std::uint32_t> WindowsServices::pipe_client_
     if(token.type==2 && level>token.level)return {{},1346};token.type=2;token.level=level;
     return {encode_virtual_token(token),0};
 }
+namespace {
+VirtualToken make_console_user_token(){
+    using namespace security;
+    VirtualToken token;
+    token.application_model=ApplicationModel::ClassicDesktop;
+    token.user.sid.assign(windows_session::console_sid.begin(),windows_session::console_sid.end());
+    token.session=windows_session::console;
+    for(const auto sid:{"S-1-1-0","S-1-5-11","S-1-5-4","S-1-5-32-545"})token.groups.push_back({sddl_sid(sid),7});
+    // 初始互動式權杖與 TokenStatistics 共用虛擬 AuthenticationId=1。
+    token.groups.push_back({sddl_sid("S-1-5-5-0-1"),0xc0000007U});
+    token.owner=token.user.sid;
+    token.primary_group=sddl_sid("S-1-5-32-545");
+    token.default_dacl=encode_acl({encode_ace({0,0,0x10000000U,token.user.sid}),
+        encode_ace({0,0,0x10000000U,sddl_sid("SY")})});
+    SecurityDescriptor sd;sd.control=4;sd.data[0]=token.owner;sd.data[1]=token.primary_group;sd.data[3]=token.default_dacl;
+    token.object_descriptor=relative_descriptor(sd);
+    return token;
+}
+}
 std::pair<std::vector<std::uint8_t>,std::uint32_t> WindowsServices::process_creation_token(std::uint64_t handle,unsigned privilege){
     initialize_tokens();std::uint64_t id=1;
     if(handle){const auto found=runtime_.token_handles.find(handle);if(found==runtime_.token_handles.end())return {{},6};if((found->second&0xbU)!=0xbU)return {{},5};id=runtime_.token_handle_objects.at(handle);}
     const auto& token=runtime_.token_objects.at(id);if(token.type!=1)return {{},1349};
-    if(token.user.sid!=runtime_.token_objects.at(1).user.sid)return {{},1314};
-    if(token.integrity>runtime_.token_objects.at(1).integrity)return {{},1314};
+    const auto& primary=runtime_.token_objects.at(1);
+    if(token.user.sid!=primary.user.sid){
+        const auto& caller=runtime_.token_objects.at(effective_token_id());
+        // 僅允許既有客體 SCM 身分使用沙盒互動使用者權杖。CreateProcessAsUser 可暫時啟用已指派的特權。
+        if(privilege || !windows_session::unrestricted_system_service(primary) ||
+           !windows_session::unrestricted_system_service(caller) ||
+           !caller.has_privilege(windows_session::assign_primary_token) || !caller.has_privilege(windows_session::increase_quota) ||
+           !windows_session::console_user(token) || token.session!=windows_session::console || token.integrity>0x2000)
+            return {{},1314};
+    }
+    if(token.integrity>primary.integrity)return {{},1314};
     if(!privilege)return {encode_virtual_token(token),0};
     // 僅 Shell runas／客體 SCM 可要求此分支；不變更宿主 UID 或執行 macOS 提權。
     if(privilege>2 || handle || effective_token_id()!=1 || !filesystem_.writable() ||
@@ -1007,12 +1043,15 @@ std::pair<std::vector<std::uint8_t>,std::uint32_t> WindowsServices::process_crea
     const auto group=std::find_if(elevated.groups.begin(),elevated.groups.end(),[&](const auto& item){return item.sid==admins;});
     if(group!=elevated.groups.end())group->attributes|=administrator_group_attributes;
     else elevated.groups.push_back({admins,administrator_group_attributes});
-    if(privilege==2){elevated.user.sid=sddl_sid("SY");elevated.owner=elevated.user.sid;elevated.primary_group=admins;elevated.session=0;}
+    if(privilege==2){elevated.user.sid=sddl_sid("SY");elevated.owner=elevated.user.sid;elevated.primary_group=admins;elevated.session=windows_session::services;}
     // 權限只由既有 Sandbox broker 產生；一般使用者與 restricted token 不取得新 privilege。
     static constexpr unsigned administrator_privileges[]{4,5,8,9,10,11,12,13,14,15,17,18,19,20,22,23,24,28,29,30,33,34,35,36};
     for(unsigned luid=2;luid<2+privilege_names.size();++luid){
         if(privilege!=2 && std::find(std::begin(administrator_privileges),std::end(administrator_privileges),luid)==std::end(administrator_privileges))continue;
-        if(std::none_of(elevated.privileges.begin(),elevated.privileges.end(),[&](const auto& item){return item.luid==luid;}))elevated.privileges.push_back({luid,0});
+        const auto existing=std::find_if(elevated.privileges.begin(),elevated.privileges.end(),[&](const auto& item){return item.luid==luid;});
+        const auto attributes=privilege==2 && luid==windows_session::tcb?3U:0U;
+        if(existing==elevated.privileges.end())elevated.privileges.push_back({luid,attributes});
+        else existing->attributes|=attributes;
     }
     elevated.default_dacl=encode_acl({encode_ace({0,0,0x10000000U,elevated.user.sid}),encode_ace({0,0,0x10000000U,admins})});
     SecurityDescriptor sd;sd.control=4;sd.data[0]=elevated.owner;sd.data[1]=elevated.primary_group;sd.data[3]=elevated.default_dacl;elevated.object_descriptor=relative_descriptor(sd);
@@ -1073,19 +1112,8 @@ void WindowsServices::import_primary_token(int descriptor){
 }
 void WindowsServices::initialize_tokens(){
     if(runtime_.token_objects.contains(1))return;
-    VirtualToken token;
     // 穩定的虛擬本機使用者，不借用 macOS root／管理員身分。
-    // run-pe／CreateProcess 執行一般 Win32 PE；尚未提供 MSIX／UWP 啟動。
-    token.application_model=ApplicationModel::ClassicDesktop;
-    token.user.sid=sddl_sid("S-1-5-21-1000-1000-1000-1000");
-    for(const auto sid:{"S-1-1-0","S-1-5-11","S-1-5-4","S-1-5-32-545"})token.groups.push_back({sddl_sid(sid),7});
-    // 與 TokenStatistics 的虛擬 AuthenticationId=1 共用登入工作階段；子程序及複製權杖保留此 SID。
-    token.groups.push_back({sddl_sid("S-1-5-5-0-1"),0xc0000007U});
-    token.owner=token.user.sid;token.primary_group=sddl_sid("S-1-5-32-545");
-    // 初始互動式權杖的新物件預設授權使用者與 LocalSystem；自訂 DACL 仍由原存取檢查裁決。
-    token.default_dacl=security::encode_acl({encode_ace({0,0,0x10000000U,token.user.sid}),
-        encode_ace({0,0,0x10000000U,sddl_sid("S-1-5-18")})});
-    SecurityDescriptor sd;sd.control=4;sd.data[0]=token.owner;sd.data[1]=token.primary_group;sd.data[3]=token.default_dacl;
+    auto token=make_console_user_token();
     // 初始互動式工作階段與 TokenStatistics 使用相同的 AuthenticationId 及帳戶 SID。
     const auto account=security::resolve_account(token.user.sid,token.user.sid);
     if(account){
@@ -1093,7 +1121,7 @@ void WindowsServices::initialize_tokens(){
         runtime_.lsa.sessions.emplace(token.authentication_id,LsaSession{token.authentication_id,runtime_.system_filetime(),
             2,token.session,user,domain,user,token.user.sid});
     }
-    token.object_descriptor=relative_descriptor(sd);runtime_.process_security_descriptor=token.object_descriptor;runtime_.initial_thread_security_descriptor=token.object_descriptor;runtime_.token_objects.emplace(1,std::move(token));
+    runtime_.process_security_descriptor=token.object_descriptor;runtime_.initial_thread_security_descriptor=token.object_descriptor;runtime_.token_objects.emplace(1,std::move(token));
 }
 void WindowsServices::refresh_file_security_context(){
     initialize_tokens();
@@ -1320,8 +1348,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_token(GuestState& state,Gue
     const auto new_handle=[&](std::uint64_t id,std::uint32_t rights,std::uint64_t output,bool inherit=false){
         if(!output)throw SddlError{87};memory.check(GuestAddress{output},unit,Access::Write);
         if(runtime_.token_handles.size()>=1024)throw SddlError{8};const auto handle=runtime_.allocate_wait_handle();
-        runtime_.token_handles.emplace(handle,rights);runtime_.token_handle_objects.emplace(handle,id);runtime_.handle_flags[handle]=inherit?1:0;
-        memory.store(GuestAddress{output},bits,handle);result=1;
+        try{
+            runtime_.token_handles.emplace(handle,rights);runtime_.token_handle_objects.emplace(handle,id);runtime_.handle_flags[handle]=inherit?1:0;
+            memory.store(GuestAddress{output},bits,handle);
+        }catch(...){
+            runtime_.token_handles.erase(handle);runtime_.token_handle_objects.erase(handle);runtime_.handle_flags.erase(handle);throw;
+        }
+        result=1;
     };
     const auto mapping_at=[&](std::uint64_t address){return read_mapping(memory,address);};
     const auto granted_token_access=[&](std::uint64_t id,std::uint32_t desired,std::uint64_t caller){
@@ -1349,7 +1382,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_token(GuestState& state,Gue
                 runtime_.token_objects.at(id)=original;mutating_shared_token_=id;
             }
         }
-        if(symbol=="GetSecurityInfo" || symbol=="SetSecurityInfo" || symbol=="GetKernelObjectSecurity" || symbol=="SetKernelObjectSecurity"){
+        if(symbol=="WTSQueryUserToken"){
+            if(!arg(1))throw SddlError{87};
+            memory.store(GuestAddress{arg(1)},bits,0);
+            const auto& primary=runtime_.token_objects.at(1);
+            const auto& caller=runtime_.token_objects.at(effective_token_id());
+            if(!windows_session::unrestricted_system_service(primary) || !windows_session::unrestricted_system_service(caller) ||
+               !caller.has_privilege(windows_session::tcb,true))throw SddlError{1314};
+            const auto session=u32(0)==UINT32_MAX?primary.session:u32(0);
+            if(session==windows_session::services)throw SddlError{1008}; // ERROR_NO_TOKEN
+            if(session!=windows_session::console)throw SddlError{2};
+            const auto id=runtime_.next_token_object++;
+            runtime_.token_objects.emplace(id,make_console_user_token());
+            new_handle(id,token_all_access,arg(1));
+        }else if(symbol=="GetSecurityInfo" || symbol=="SetSecurityInfo" || symbol=="GetKernelObjectSecurity" || symbol=="SetKernelObjectSecurity"){
             const bool info=symbol=="GetSecurityInfo" || symbol=="SetSecurityInfo",setting=symbol.starts_with("Set");
             const auto flags=u32(info?2:1);
             if(!setting && !info && arg(4))memory.store(GuestAddress{arg(4)},32,0);

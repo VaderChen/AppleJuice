@@ -33,10 +33,15 @@ std::span<const WindowsServiceDescriptor> resource_service_descriptors(){
         {"user32.dll","LoadBitmapA",2},{"user32.dll","LoadBitmapW",2},
         {"user32.dll","SetThreadDpiAwarenessContext",1},{"user32.dll","GetThreadDpiAwarenessContext",0},
         {"user32.dll","SetProcessDpiAwarenessContext",1},{"user32.dll","IsValidDpiAwarenessContext",1},
+        {"user32.dll","GetDpiAwarenessContextForProcess",1},
+        {"win32u.dll","NtUserGetProcessDpiAwarenessContext",1},{"win32u.dll","NtUserSetProcessDpiAwarenessContext",2},
         {"user32.dll","SetProcessDpiAwarenessInternal",1},{"user32.dll","GetProcessDpiAwarenessInternal",2},
         {"user32.dll","AreDpiAwarenessContextsEqual",2},{"user32.dll","GetAwarenessFromDpiAwarenessContext",1},
         {"user32.dll","GetWindowDpiAwarenessContext",1},{"user32.dll","GetDpiFromDpiAwarenessContext",1},
         {"user32.dll","EnableNonClientDpiScaling",1},{"user32.dll","GetSystemMetricsForDpi",2},
+        {"win32u.dll","NtUserEnableNonClientDpiScaling",1},
+        {"win32u.dll","NtUserIsNonClientDpiScalingEnabled",1},{"user32.dll","#2703",1},
+        {"win32u.dll","NtUserIsChildWindowDpiMessageEnabled",1},{"user32.dll","#2705",1},
         {"user32.dll","GetDpiForWindow",1},{"user32.dll","GetDpiForSystem",0},
         {"shcore.dll","GetDpiForShellUIComponent",1,0,0,1},
         {"shcore.dll","SetProcessDpiAwareness",1},{"shcore.dll","GetProcessDpiAwareness",2},{"shcore.dll","GetDpiForMonitor",4,0,0,0x2},{"user32.dll","GetDpiForMonitorInternal",4,0,0,0x2},
@@ -74,6 +79,17 @@ namespace {
 // 與現有 GDI 單一虛擬桌面一致，並非宿主螢幕 EDID／硬體時序。
 constexpr std::uint64_t display_adapter_luid=UINT64_C(0x58464d0000000001);
 constexpr unsigned display_width=1440,display_height=900,display_refresh=60;
+// NTUSER 的 ULONG 帶有感知等級、版本與 DPI，USER32 則使用指標寬度的具名常數。
+constexpr std::array<std::uint32_t,5> native_dpi_contexts{
+    (X64ARM_DESKTOP_DPI<<8)|0x10U, (X64ARM_DESKTOP_DPI<<8)|0x11U,
+    0x12U, 0x22U, 0x40000000U|(X64ARM_DESKTOP_DPI<<8)|0x10U
+};
+
+std::uint64_t decode_native_dpi_context(std::uint32_t value){
+    constexpr auto process_flag=0x80000000U;
+    const auto found=std::ranges::find(native_dpi_contexts,value&~process_flag);
+    return found==native_dpi_contexts.end()?0:UINT64_MAX-static_cast<std::uint64_t>(found-native_dpi_contexts.begin());
+}
 void display_put(std::vector<std::uint8_t>& bytes,std::size_t at,std::uint64_t value,unsigned count=4){for(unsigned i=0;i<count;++i)bytes[at+i]=static_cast<std::uint8_t>(value>>(8*i));}
 using DisplayMode=std::array<std::uint32_t,4>;
 void display_signal(std::vector<std::uint8_t>& bytes,std::size_t at,const DisplayMode& mode){
@@ -557,7 +573,22 @@ std::optional<std::uint32_t> WindowsServices::invoke_resource(GuestState& state,
         if(symbol=="GetDpiForMonitor")result=error?0x80070057U:0;
         else if(error)fail(error);
         else result=1;
-    }else if(symbol=="SetThreadDpiAwarenessContext" || symbol=="GetThreadDpiAwarenessContext" || symbol=="SetProcessDpiAwarenessContext" || symbol=="SetProcessDPIAware" || symbol=="SetProcessDpiAwareness" || symbol=="GetProcessDpiAwareness" || symbol=="SetProcessDpiAwarenessInternal" || symbol=="GetProcessDpiAwarenessInternal" || symbol=="IsProcessDPIAware" || symbol=="IsValidDpiAwarenessContext" || symbol=="AreDpiAwarenessContextsEqual" || symbol=="GetAwarenessFromDpiAwarenessContext" || symbol=="GetWindowDpiAwarenessContext" || symbol=="GetDpiFromDpiAwarenessContext" || symbol=="GetDpiForWindow" || symbol=="GetDpiForSystem" || symbol=="GetSystemMetricsForDpi" || symbol=="EnableNonClientDpiScaling"){
+    }else if(symbol=="GetDpiAwarenessContextForProcess" || symbol=="NtUserGetProcessDpiAwarenessContext"){
+        const auto handle=arg(0);
+        const bool current=!handle || current_process_handle(handle);
+        constexpr auto query=0x1000U; // PROCESS_QUERY_LIMITED_INFORMATION
+        if(!current && !process_handle_pid(handle,query))fail(6);
+        else{
+            const auto context=current?gui_.dpi_context:UINT64_MAX;
+            result=symbol.starts_with("NtUser")?native_dpi_contexts[UINT64_MAX-context]:context;
+        }
+    }else if(symbol=="NtUserIsChildWindowDpiMessageEnabled" || symbol=="NtUserIsNonClientDpiScalingEnabled" ||
+             (service.family=="user32.dll" && (symbol=="#2703" || symbol=="#2705"))){
+        const auto window=gui_.windows.find(arg(0));
+        const bool child=symbol=="NtUserIsChildWindowDpiMessageEnabled" || symbol=="#2705";
+        if(window==gui_.windows.end())fail(1400);
+        else result=child?window->second.dpi_context==UINT64_MAX-3:window->second.nonclient_dpi_scaling;
+    }else if(symbol=="SetThreadDpiAwarenessContext" || symbol=="GetThreadDpiAwarenessContext" || symbol=="SetProcessDpiAwarenessContext" || symbol=="SetProcessDPIAware" || symbol=="SetProcessDpiAwareness" || symbol=="GetProcessDpiAwareness" || symbol=="SetProcessDpiAwarenessInternal" || symbol=="GetProcessDpiAwarenessInternal" || symbol=="IsProcessDPIAware" || symbol=="IsValidDpiAwarenessContext" || symbol=="AreDpiAwarenessContextsEqual" || symbol=="GetAwarenessFromDpiAwarenessContext" || symbol=="GetWindowDpiAwarenessContext" || symbol=="GetDpiFromDpiAwarenessContext" || symbol=="GetDpiForWindow" || symbol=="GetDpiForSystem" || symbol=="GetSystemMetricsForDpi" || symbol=="EnableNonClientDpiScaling" || symbol=="NtUserEnableNonClientDpiScaling" || symbol=="NtUserSetProcessDpiAwarenessContext"){
         const auto canonical=[&](std::uint64_t value){return x86_?static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(value))):value;};
         const auto valid=[](std::uint64_t context){return context>=UINT64_MAX-4;};
         const auto awareness=[](std::uint64_t context){return context==UINT64_MAX || context==UINT64_MAX-4?0U:context==UINT64_MAX-1?1U:2U;};
@@ -571,7 +602,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_resource(GuestState& state,
         else if(symbol=="GetWindowDpiAwarenessContext" || symbol=="GetDpiForWindow"){const auto window=gui_.windows.find(arg(0));if(window==gui_.windows.end())fail(1400);else result=symbol=="GetDpiForWindow"?X64ARM_DESKTOP_DPI:window->second.dpi_context;}
         else if(symbol=="GetDpiForSystem")result=X64ARM_DESKTOP_DPI;
         else if(symbol=="GetSystemMetricsForDpi"){if(!d(1))fail(87);else result=system_metric(memory,d(0),d(1));}
-        else if(symbol=="EnableNonClientDpiScaling"){
+        else if(symbol.ends_with("EnableNonClientDpiScaling")){
             const auto w=gui_.windows.find(arg(0));
             bool nccreate=false;
             if(!runtime_.callbacks.empty()){
@@ -598,7 +629,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_resource(GuestState& state,
             else result=internal?1:0;
         }else {
             const bool hresult=symbol=="SetProcessDpiAwareness",enumerated=hresult || symbol=="SetProcessDpiAwarenessInternal";
-            const auto value=symbol=="SetProcessDPIAware"?UINT64_MAX-1:enumerated?UINT64_MAX-d(0):context;
+            auto value=context;
+            if(symbol=="SetProcessDPIAware")value=UINT64_MAX-1;
+            else if(enumerated)value=UINT64_MAX-d(0);
+            else if(symbol=="NtUserSetProcessDpiAwarenessContext")value=decode_native_dpi_context(d(0));
             const auto error=!valid(value) || (enumerated && d(0)>2)?87U:(gui_.dpi_context_set && !(symbol=="SetProcessDPIAware" && value==gui_.dpi_context)) || (!gui_.windows.empty() && symbol!="SetProcessDPIAware")?5U:0U;
             if(error){if(hresult)result=0x80070000U|error;else fail(error);}
             else{gui_.dpi_context=value;gui_.dpi_context_set=true;gui_.dpi_aware=awareness(value)!=0;result=hresult?0:1;}

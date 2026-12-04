@@ -19,6 +19,7 @@
 #include "registry_text_view.hpp"
 #include "x64arm/system_performance.hpp"
 #include "windows_native_process_parameters.hpp"
+#include "windows_session_identity.hpp"
 #include "crt_os_error.hpp"
 #include <algorithm>
 #include <bit>
@@ -400,7 +401,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
         try{
             const auto capacity=memory.load(GuestAddress{size},32);RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);if(transaction.error)return finish(false,transaction.error);
             const auto kind=user?3U:symbol.starts_with("GetDefault")?1U:symbol.starts_with("GetAll")?2U:0U;
-            const auto directory=profile_directory(runtime_.registry,utf8_to_utf16(token_user_sid_string(token_id)),kind,token_user_sid_string(token_id)==token_user_sid_string(1));if(directory.empty())return finish(false,2);
+            const auto& token=runtime_.token_objects.at(token_id);
+            const auto directory=profile_directory(runtime_.registry,utf8_to_utf16(token_user_sid_string(token_id)),kind,
+                token.user.sid==runtime_.token_objects.at(1).user.sid || windows_session::console_user(token));if(directory.empty())return finish(false,2);
             const auto bytes=encode(directory);const auto count=bytes.size()/(wide?2U:1U);memory.store(GuestAddress{size},32,count);
             if(!buffer || capacity<count)return finish(false,122);memory.write(GuestAddress{buffer},bytes);return finish(true);
         }catch(const MemoryFault&){return finish(false,998);}catch(const std::invalid_argument&){return finish(false,13);}catch(const std::length_error&){return finish(false,206);}catch(const std::bad_alloc&){return finish(false,8);}
@@ -486,14 +489,26 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
             try{arg.return_to(state,pack_path(runtime_.environment));return std::nullopt;}
             catch(const std::invalid_argument&){return finish(false,13);}
         }
-        if(user){const auto access=runtime_.token_handles.find(handle);if(access==runtime_.token_handles.end())return finish(false,6);const auto& token=runtime_.token_objects.at(runtime_.token_handle_objects.at(handle));const auto required=token.type==1?10U:8U;if((access->second&required)!=required)return finish(false,5);if(token.user.sid!=runtime_.token_objects.at(1).user.sid)return finish(false,50);}
+        std::uint64_t user_token=0;
+        if(user){
+            const auto access=runtime_.token_handles.find(handle);
+            if(access==runtime_.token_handles.end())return finish(false,6);
+            user_token=runtime_.token_handle_objects.at(handle);
+            const auto& token=runtime_.token_objects.at(user_token);
+            const auto& primary=runtime_.token_objects.at(1);
+            const auto required=token.type==1?10U:8U;
+            if((access->second&required)!=required)return finish(false,5);
+            if(token.user.sid!=primary.user.sid &&
+               !(windows_session::unrestricted_system_service(primary) && windows_session::console_user(token)))
+                return finish(false,50);
+        }
         try{
             GuestEnvironment values=creating && static_cast<std::uint32_t>(arg(2))?runtime_.environment:GuestEnvironment{};
             for(const auto& [key,value]:guest_default_environment(user))values[key]=value;
             const auto expand=[&](std::u16string_view source,const GuestEnvironment& environment){std::u16string output;for(std::size_t at=0;at<source.size();){if(source[at]!=u'%'){output.push_back(source[at++]);continue;}const auto end=source.find(u'%',at+1);if(end==source.npos){output.append(source.substr(at));break;}const auto found=environment.find(environment_key(std::u16string(source.substr(at+1,end-at-1))));output.append(found==environment.end()?source.substr(at,end-at+1):std::u16string_view(found->second.second));at=end+1;if(output.size()>32767)throw std::length_error("環境變數過長");}return output;};
             RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);if(transaction.error)return finish(false,transaction.error);
             if(user){
-                const auto profile=profile_directory(runtime_.registry,utf8_to_utf16(token_user_sid_string(1)),3,true);if(profile.empty())return finish(false,2);
+                const auto profile=profile_directory(runtime_.registry,utf8_to_utf16(token_user_sid_string(user_token)),3,true);if(profile.empty())return finish(false,2);
                 for(const auto& [key,suffix]:std::array{std::pair{u"USERPROFILE",u""},std::pair{u"APPDATA",u"\\AppData\\Roaming"},std::pair{u"LOCALAPPDATA",u"\\AppData\\Local"},std::pair{u"TEMP",u"\\AppData\\Local\\Temp"},std::pair{u"TMP",u"\\AppData\\Local\\Temp"}})values[key]={key,profile+suffix};
             }
             const auto merge=[&](std::u16string path,bool append_path){
@@ -523,7 +538,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
             try{memory.write(GuestAddress{pointer},bytes);runtime_.environment_blocks.emplace(pointer,true);memory.store(GuestAddress{arg(0)},x86_?32:64,pointer);}catch(...){runtime_.environment_blocks.erase(pointer);(void)free_heap(memory,pointer,state);throw;}return finish(true);
         }catch(const std::bad_alloc&){return finish(false,8);}catch(const std::invalid_argument&){return finish(false,13);}catch(const std::length_error&){return finish(false,203);}
     }
-    else if(symbol=="WTSGetActiveConsoleSessionId")result=1;
+    else if(symbol=="WTSGetActiveConsoleSessionId")result=windows_session::console;
     else if(symbol=="WTSRegisterSessionNotification" || symbol=="WTSUnRegisterSessionNotification"){
         const auto window=gui_.windows.find(arg(0));
         if(window==gui_.windows.end())last_error_=1400;
@@ -548,14 +563,19 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
         else{
             memory.check(GuestAddress{arg(3)},x86_?4:8,Access::Write);memory.check(GuestAddress{arg(4)},4,Access::Write);
             memory.store(GuestAddress{arg(3)},x86_?32:64,0);memory.store(GuestAddress{arg(4)},32,0);
-            const auto session=static_cast<std::uint32_t>(arg(1)),info=static_cast<std::uint32_t>(arg(2));
-            if(arg(0))last_error_=6;
-            else if(session!=1 && session!=UINT32_MAX)last_error_=7022;
+            initialize_tokens();
+            const auto requested=static_cast<std::uint32_t>(arg(1)),info=static_cast<std::uint32_t>(arg(2));
+            const auto session=requested==UINT32_MAX?runtime_.token_objects.at(1).session:requested;
+            const bool console=session==windows_session::console;
+            if(arg(0) && !runtime_.wts_servers.contains(arg(0)))last_error_=6;
+            else if(!console && session!=windows_session::services)last_error_=7022;
             else{
                 std::vector<std::uint8_t> bytes;
-                if(info==4)bytes={1,0,0,0};
-                else if(info==5 || info==7)bytes=encode(info==5?u"user":u"X64ARM");
-                else if(info==8 || info==29)bytes={0,0,0,0}; // 本機 active console，沒有 RDP 連線。
+                if(info==4)bytes={static_cast<std::uint8_t>(session),0,0,0};
+                else if(info==5 || info==7)bytes=encode(console?(info==5?u"user":u"X64ARM"):u"");
+                else if(info==6)bytes=encode(console?u"Console":u"Services");
+                else if(info==8)bytes={static_cast<std::uint8_t>(console?0:4),0,0,0};
+                else if(info==29)bytes={0,0,0,0}; // 本機 console／服務，沒有 RDP 連線。
                 else if(info==16)bytes={0,0};
                 else last_error_=info>31?87:50;
                 if(!bytes.empty()){

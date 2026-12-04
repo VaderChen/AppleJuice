@@ -89,6 +89,20 @@ def ninja_recovery_options(cache):
     raise RuntimeError('建置快取的 Ninja 已失效，且 PATH 中找不到可執行的 Ninja')
 
 
+def lost_dependency_objects(directory, cache):
+    """Ninja 相依紀錄為 0 的目的檔不會隨標頭重編；共用建置目錄曾因此把錯位的結構偏移封進 Launcher。"""
+    if not cache.get('CMAKE_GENERATOR', '').startswith('Ninja'):
+        return []
+    tool = shutil.which(cache.get('CMAKE_MAKE_PROGRAM', '') or 'ninja') or shutil.which('ninja')
+    if not tool or not (directory / '.ninja_deps').is_file():
+        return []
+    listing = subprocess.run((tool, '-C', str(directory), '-t', 'deps'), capture_output=True,
+                             text=True, check=False).stdout
+    return sorted(directory / line.split(':', 1)[0] for line in listing.splitlines()
+                  if line and not line[0].isspace() and line.split(':', 1)[0].endswith('.o')
+                  and ': #deps 0,' in line)
+
+
 def build_jobs(requested=None):
     if requested is not None:
         return requested
@@ -334,10 +348,19 @@ def build_launcher(*, reuse_only=False):
                 run('cmake', '-S', str(ROOT), '-B', str(engine_build),
                     *(f'-D{key}={value}' for key, value in requested.items()))
             preset_state.write_text(preset_hash)
+        for stale in lost_dependency_objects(engine_build, read_cache(engine_build)):
+            print(f'相依紀錄遺失，刪除後重編：{stale.relative_to(engine_build)}', flush=True)
+            stale.unlink(missing_ok=True)
         print(f'引擎增量建置：{jobs} 個宿主工作', flush=True)
         # Ninja／Make 自動追蹤 CMake 與來源；不在每次啟動時強制重新 configure。
         build_engine(engine_build, ['x64arm', *(['x64arm_v8_host'] if args.with_native_v8 else [])], jobs)
     cache = read_cache(engine_build)
+    if args.skip_engine:
+        lost = lost_dependency_objects(engine_build, cache)
+        if lost:
+            raise RuntimeError('引擎建置目錄有相依紀錄遺失的目的檔，標頭變更未重編，請先重建引擎：'
+                               + '、'.join(str(path.relative_to(engine_build)) for path in lost[:8])
+                               + ('…' if len(lost) > 8 else ''))
     identity = args.sign_identity if args.sign_identity is not None else cache.get('X64ARM_CODESIGN_IDENTITY', '-')
     signing_prefix = cache.get('X64ARM_CODESIGN_IDENTIFIER_PREFIX', 'org.macwin')
     profile = args.cross_arch_profile or cache.get('X64ARM_CROSS_ARCH_PROFILE')

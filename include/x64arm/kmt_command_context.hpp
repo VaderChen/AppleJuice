@@ -55,4 +55,17 @@ inline constexpr int kmt_submission_rank(std::int32_t priority,bool boosted,unsi
 // open 後才可執行各佇列後續的命令。
 KmtQueuePacket enqueue_kmt_barrier(std::span<const std::shared_ptr<void>> queues,bool at_submission=false,
                                   std::span<const int> submission_ranks={});
+struct KmtFenceLogPoint {
+    std::uint32_t handle{};
+    std::uint64_t value{};
+};
+struct KmtFenceLogDetails {
+    std::uint32_t wait_count{},signal_count{};
+    std::uint64_t wait_address{},signal_address{};
+};
+std::optional<KmtFenceLogDetails> kmt_fence_log_details(const std::shared_ptr<void>& queue);
+bool kmt_fence_log_enabled(const std::shared_ptr<void>& queue);
+KmtQueuePacket enqueue_kmt_fence_barrier(std::span<const std::shared_ptr<void>> queues,bool at_submission,
+    std::span<const int> ranks,bool signal,std::span<const KmtFenceLogPoint> points);
+void mark_kmt_fence_log(const KmtQueuePacket& packet,bool completed) noexcept;
 }

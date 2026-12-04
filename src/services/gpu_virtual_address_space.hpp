@@ -13,7 +13,12 @@ class GpuVirtualAddressSpace {
         bool reserved{};
         PageTable pages;
     };
-    struct Range {std::uint64_t end;std::shared_ptr<Domain> domain;};
+    struct Range {
+        std::uint64_t end;
+        std::shared_ptr<Domain> domain;
+        std::weak_ptr<const void> native_storage{};
+        std::uint64_t native_bytes{};
+    };
     using Ranges=std::map<std::uint64_t,Range>;
 public:
     static constexpr std::uint64_t limit=UINT64_C(1)<<40;
@@ -26,6 +31,14 @@ public:
     }
 
     void release_native(std::uint64_t base){ranges_.erase(base);}
+
+    bool bind_native_storage(std::uint64_t base,std::uint64_t bytes,std::weak_ptr<const void> storage){
+        const auto it=ranges_.find(base);
+        if(it==ranges_.end() || it->second.domain || !bytes || bytes>it->second.end-base || storage.expired())return false;
+        it->second.native_storage=std::move(storage);
+        it->second.native_bytes=bytes;
+        return true;
+    }
 
     bool release_guest(std::uint64_t base,std::uint64_t bytes){
         if(!valid_span(base,bytes))return false;
@@ -77,7 +90,13 @@ public:
 
     GpuVaPage resolve(std::uint64_t address)const{
         const auto it=containing(address);
-        if(it==ranges_.end() || !it->second.domain)return {};
+        if(it==ranges_.end())return {};
+        if(!it->second.domain){
+            const auto offset=address-it->first;
+            if(offset<it->second.native_bytes)if(auto storage=it->second.native_storage.lock())
+                return {std::move(storage),0,offset,it->second.native_bytes-offset,1,0};
+            return {};
+        }
         const auto& pages=it->second.domain->pages;
         const auto next=pages.upper_bound(address);
         const auto end=next==pages.end()?it->second.end:std::min(next->first,it->second.end);

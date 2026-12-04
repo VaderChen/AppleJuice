@@ -13,6 +13,7 @@
 #include "xaudio_layout.h"
 #include "x64arm/pe_loader.hpp"
 #include "x64arm/shared_wake.hpp"
+#include "diagnostic_output.hpp"
 #include <atomic>
 #include <mutex>
 #include <algorithm>
@@ -187,16 +188,23 @@ struct XAudioState {
     // 物件表與語音圖的互斥：協調者的 XAudio 服務與 worker 的預先混音（xaudio_worker_mix）。同執行緒會重入（服務結尾的 poll_xaudio）。
     std::recursive_mutex mix_mutex;
 };
-namespace {std::atomic<std::uint64_t> xaudio_render_stub{0};std::atomic<std::uint64_t> xaudio_parameters_stub{0},xaudio_parameters_routine{0};}
+namespace {std::atomic<std::uint64_t> xaudio_render_stub{0};std::atomic<std::uint64_t> xaudio_parameters_stub{0},xaudio_parameters_routine{0};
+std::atomic<std::uint64_t> xaudio_set_parameters_stub{0},xaudio_set_parameters_routine{0};}
 namespace detail {
 // IXAudio2Voice::GetEffectParameters 對客體 XAPO 只是轉呼叫它的 IXAPOParameters::GetParameters。worker 查出參數介面指標後
 // 改寫引數、跳到客體常式 CallParameters 完成，不經協調者（仁王每個音訊週期呼叫一次，原本每次全停約 1.2 ms——全停要等
 // 正在混音的 worker 離開）。內建效果、索引或參數不合、取不到鎖時回 0，由協調者照舊處理。X64ARM_AUDIO_XAUDIO_PARAMETERS_TAIL=0 關閉。
+// SetEffectParameters 同理轉給 IXAPOParameters::SetParameters（客體常式 CallSetParameters）：仁王每秒約 600 次，原本每次
+// 啟動客體回呼與回呼返回各全停一次。OperationSet 無效（XAUDIO2_INVALID_OPSET）時由協調者照舊回錯誤；協調者路徑本來就
+// 不延後到 CommitChanges（立即生效），轉呼叫語義相同。
 bool xaudio_parameters_stub_address(std::uint64_t rip) noexcept {const auto stub=xaudio_parameters_stub.load(std::memory_order_relaxed);return stub && stub==rip;}
-std::uint64_t xaudio_parameters_target(XAudioState* bridge,std::uint64_t voice,std::uint32_t index,std::uint64_t& object) noexcept {
+bool xaudio_set_parameters_stub_address(std::uint64_t rip) noexcept {const auto stub=xaudio_set_parameters_stub.load(std::memory_order_relaxed);return stub && stub==rip;}
+std::uint64_t xaudio_parameters_target(XAudioState* bridge,std::uint64_t voice,std::uint32_t index,std::uint64_t& object,bool set) noexcept {
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_AUDIO_XAUDIO_PARAMETERS_TAIL");return !value || std::string_view(value)!="0";}();
-    const auto routine=xaudio_parameters_routine.load(std::memory_order_relaxed);
-    if(!enabled || !bridge || !routine)return 0;
+    // Set 另有獨立開關供對照：X64ARM_AUDIO_XAUDIO_SET_PARAMETERS_TAIL=0 只關閉 SetEffectParameters 的轉呼叫。
+    static const bool set_enabled=[] {const auto* value=std::getenv("X64ARM_AUDIO_XAUDIO_SET_PARAMETERS_TAIL");return !value || std::string_view(value)!="0";}();
+    const auto routine=(set?xaudio_set_parameters_routine:xaudio_parameters_routine).load(std::memory_order_relaxed);
+    if(!enabled || (set && !set_enabled) || !bridge || !routine)return 0;
     std::unique_lock lock(bridge->mix_mutex,std::try_to_lock);if(!lock)return 0;
     const auto found=bridge->objects.find(voice);if(found==bridge->objects.end() || found->second.kind!=Object::Voice || index>=found->second.chain.size())return 0;
     const auto effect=bridge->objects.find(found->second.chain[index]);
@@ -856,7 +864,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_xaudio(GuestState& state,Gu
                      if(trace_audio()){++e->stats_quanta;const auto t=now();if(!e->stats_wall){e->stats_wall=t;e->stats_starved=e->pcm->starved_frames;e->stats_runs=e->pcm->starved_runs;}
                         else if(t-e->stats_wall>=2000000000ULL){report=true;starved=e->pcm->starved_frames-e->stats_starved;runs=e->pcm->starved_runs-e->stats_runs;queued=e->pcm->pcm.size()/e->pcm->frame_bytes();
                             e->stats_wall=t;e->stats_starved=e->pcm->starved_frames;e->stats_runs=e->pcm->starved_runs;}}}
-                    if(report){std::fprintf(stderr,"xaudio_stats pid=%d starved_frames=%llu starved_runs=%llu queued_frames=%llu quanta=%llu unix_ms=%lld\n",static_cast<int>(::getpid()),
+                    if(report){diagnostic_output::print("xaudio_stats pid=%d starved_frames=%llu starved_runs=%llu queued_frames=%llu quanta=%llu unix_ms=%lld\n",static_cast<int>(::getpid()),
                         static_cast<unsigned long long>(starved),static_cast<unsigned long long>(runs),static_cast<unsigned long long>(queued),static_cast<unsigned long long>(e->stats_quanta),
                         static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()));e->stats_quanta=0;}
                 }
@@ -869,7 +877,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_xaudio(GuestState& state,Gu
                     static const bool batch_calls=[] {const auto* value=std::getenv("X64ARM_AUDIO_XAUDIO_CALL_BATCH");return !value || std::string_view(value)!="0";}();
                     if(trace_audio() && batch_calls){static std::atomic<unsigned> printed{0};if(printed.fetch_add(1,std::memory_order_relaxed)%500==0){
                         const auto probe=runtime_.builtin_images.find(callback_return_.value+xaudio_lowering::image_offset);
-                        std::fprintf(stderr,"xaudio_batch_probe callbacks=%zu image=%d export=%d\n",callbacks.size(),probe!=runtime_.builtin_images.end()?1:0,
+                        diagnostic_output::print("xaudio_batch_probe callbacks=%zu image=%d export=%d\n",callbacks.size(),probe!=runtime_.builtin_images.end()?1:0,
                             probe!=runtime_.builtin_images.end() && probe->second.export_names.contains("RunCalls")?1:0);}}
                     if(batch_calls && callbacks.size()>2){
                         const auto image=runtime_.builtin_images.find(callback_return_.value+xaudio_lowering::image_offset);
@@ -888,7 +896,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_xaudio(GuestState& state,Gu
                             if(trace_audio()){static std::atomic<unsigned> printed[2]{};const bool complete=name!="Work" && !merged.empty() && merged.back().target==resolve("internal-xaudio","Complete").value;
                                 if(printed[complete?1:0].fetch_add(1,std::memory_order_relaxed)%300==0){
                                     std::string shape;for(const auto& m:merged)shape+=m.target?(handles(GuestAddress{m.target})?'S':'G'):'B';
-                                    std::fprintf(stderr,"xaudio_batch %s callbacks=%zu entries=%zu runs=%zu merged=%zu shape=%.60s\n",complete?"complete":"other",callbacks.size(),table.size()/64,runs.size(),merged.size(),shape.c_str());}}
+                                    diagnostic_output::print("xaudio_batch %s callbacks=%zu entries=%zu runs=%zu merged=%zu shape=%.60s\n",complete?"complete":"other",callbacks.size(),table.size()/64,runs.size(),merged.size(),shape.c_str());}}
                             if(!table.empty()){
                                 if(e->call_table_entries<table.size()/64){
                                     // 舊表可能仍被尚未執行完的批次引用，不釋放（只在語音數成長時發生）。
@@ -991,12 +999,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_xaudio(GuestState& state,Gu
                         // 客體 XAPO：在呼叫端返回前轉給它的 IXAPOParameters::SetParameters／GetParameters（OperationSet 同樣立即生效）。
                         const auto& g=*entry.guest;require(g.parameters && arg(2) && d(3));
                         if(name=="SetEffectParameters")require(d(4)!=UINT32_MAX);
-                        else if(!x86_ && !xaudio_parameters_stub.load(std::memory_order_relaxed)){
-                            // 之後的呼叫由 worker 直接轉給客體常式（見 xaudio_parameters_target）。
+                        // 之後的呼叫由 worker 直接轉給客體常式（見 xaudio_parameters_target）；Get／Set 各自記錄 stub 與常式。
+                        const bool set=name=="SetEffectParameters";
+                        if(!x86_ && !(set?xaudio_set_parameters_stub:xaudio_parameters_stub).load(std::memory_order_relaxed)){
                             const auto image=runtime_.builtin_images.find(callback_return_.value+xaudio_lowering::image_offset);
-                            if(image!=runtime_.builtin_images.end())if(const auto routine=image->second.export_names.find("CallParameters");routine!=image->second.export_names.end()){
-                                xaudio_parameters_routine.store(image->first+routine->second,std::memory_order_relaxed);
-                                xaudio_parameters_stub.store(entry_rip,std::memory_order_relaxed);
+                            if(image!=runtime_.builtin_images.end())if(const auto routine=image->second.export_names.find(set?"CallSetParameters":"CallParameters");routine!=image->second.export_names.end()){
+                                (set?xaudio_set_parameters_routine:xaudio_parameters_routine).store(image->first+routine->second,std::memory_order_relaxed);
+                                (set?xaudio_set_parameters_stub:xaudio_parameters_stub).store(entry_rip,std::memory_order_relaxed);
                             }
                         }
                         guest_calls.push_back({method(g.parameters,name=="SetEffectParameters"?3:4),{g.parameters,arg(2),d(3)}});
@@ -1060,7 +1069,22 @@ std::optional<std::uint32_t> WindowsServices::invoke_xaudio(GuestState& state,Gu
                 else throw HostCallFault("尚未實作 XAudio2 音源方法："+std::string(name));
             }
         }
-    }catch(const MemoryFault&){if(void_method(name))throw;result=pointer_error;}catch(const std::invalid_argument&){result=invalid;}catch(const std::bad_alloc&){result=0x8007000eU;}
+    }catch(const MemoryFault&){if(void_method(name))throw;result=pointer_error;}catch(const std::invalid_argument&){result=invalid;
+        // X64ARM_TRACE_AUDIO：SubmitSourceBuffer 被拒時每 2000 次列一次語音狀態與緩衝參數（分辨佇列已滿或參數不合）。
+        if(trace_audio() && name=="SubmitSourceBuffer"){static std::atomic<unsigned> rejects{0};const auto count=rejects.fetch_add(1,std::memory_order_relaxed);
+            if(!(count%2000))try{
+                const auto found=bridge.objects.find(arg(0));
+                if(found!=bridge.objects.end() && found->second.kind==Object::Voice && found->second.engine){
+                    const auto& g=*found->second.engine->graph;const auto info=g.state(found->second.voice);const auto p=arg(1);const unsigned fields=8+unit;
+                    diagnostic_output::print("xaudio_submit_reject count=%u voice=0x%llx queued=%u playing=%d ratio=%g samples=%llu rate=%u channels=%u chain=%zu running=%d buffer_flags=0x%x bytes=%u play=%u+%u loop=%u+%u*%u wma=%llu\n",
+                        count,static_cast<unsigned long long>(arg(0)),info.queued,info.playing?1:0,static_cast<double>(info.ratio),static_cast<unsigned long long>(info.samples),
+                        info.format.rate,info.format.channels,found->second.chain.size(),g.running()?1:0,static_cast<unsigned>(get(p)),static_cast<unsigned>(get(p,4)),
+                        static_cast<unsigned>(get(p,fields)),static_cast<unsigned>(get(p,fields+4)),static_cast<unsigned>(get(p,fields+8)),static_cast<unsigned>(get(p,fields+12)),
+                        static_cast<unsigned>(get(p,fields+16)),static_cast<unsigned long long>(arg(2)));
+                }
+            }catch(...){}
+        }
+    }catch(const std::bad_alloc&){result=0x8007000eU;}
     if(trace_audio() && ((result&0x80000000U) || name=="CoCreateInstance" || name=="CreateInstance" || name=="XAudio2Create" || name=="Initialize" || name.starts_with("CreateMasteringVoice")))
         std::fprintf(stderr,"xaudio_call pid=%d method=%.*s result=0x%08x\n",static_cast<int>(::getpid()),static_cast<int>(name.size()),name.data(),static_cast<unsigned>(result));
     // 發布給常駐讀取常式的語音狀態：呼叫對象是單一語音時只有它的狀態可能改變（帶 OperationSet 的變更到 CommitChanges 才生效），

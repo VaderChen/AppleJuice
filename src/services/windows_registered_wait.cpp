@@ -9,6 +9,18 @@ std::span<const WindowsServiceDescriptor> registered_wait_service_descriptors(){
         {"kernel32.dll","ChangeTimerQueueTimer",4,0,0,0xc},{"kernel32.dll","DeleteTimerQueueTimer",3},
         {"kernel32.dll","DeleteTimerQueueEx",2},{"kernel32.dll","DeleteTimerQueue",1},
         {"internal-threadpool","WaitDispatch",1},{"internal-threadpool","ThreadpoolCleanupGroupWait",1},
+        {"internal-wnf","Deliver",1},
+        {"ntdll.dll","NtCreateWnfStateName",7},{"ntdll.dll","ZwCreateWnfStateName",7},
+        {"ntdll.dll","NtDeleteWnfStateName",1},{"ntdll.dll","ZwDeleteWnfStateName",1},
+        {"ntdll.dll","NtQueryWnfStateNameInformation",5},{"ntdll.dll","ZwQueryWnfStateNameInformation",5},
+        {"ntdll.dll","NtQueryWnfStateData",6},{"ntdll.dll","ZwQueryWnfStateData",6},
+        {"ntdll.dll","NtUpdateWnfStateData",7},{"ntdll.dll","ZwUpdateWnfStateData",7},
+        {"ntdll.dll","NtDeleteWnfStateData",2},{"ntdll.dll","ZwDeleteWnfStateData",2},
+        {"ntdll.dll","RtlQueryWnfStateData",5,0x2},{"ntdll.dll","RtlQueryWnfStateDataWithExplicitScope",6,0x2},
+        {"ntdll.dll","RtlPublishWnfStateData",5,0x1},{"ntdll.dll","RtlTestAndPublishWnfStateData",6,0x1},
+        {"ntdll.dll","RtlSubscribeWnfStateChangeNotification",8,0x2},
+        {"ntdll.dll","RtlUnsubscribeWnfStateChangeNotification",1},{"ntdll.dll","RtlUnsubscribeWnfNotificationWaitForCompletion",1},
+        {"ntdll.dll","RtlAllocateWnfSerializationGroup",0},
         {"kernel32.dll","CreateThreadpoolCleanupGroup",0},{"kernel32.dll","CloseThreadpoolCleanupGroup",1},{"kernel32.dll","CloseThreadpoolCleanupGroupMembers",3},
         {"kernel32.dll","SetThreadpoolTimerEx",4,0,0,0xc},{"kernel32.dll","SetThreadpoolStackInformation",2},{"kernel32.dll","QueryThreadpoolStackInformation",2}
         ,{"kernel32.dll","CreateThreadpool",1},{"kernel32.dll","CloseThreadpool",1},
@@ -124,7 +136,9 @@ std::uint32_t WindowsServices::queue_pool_callback(const GuestState& state,Guest
     auto& thread=threads_.items.at(worker);thread.status=ThreadStatus::Runnable;thread.wait={};return 0;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_registered_wait(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
-    const WindowsCall arg(state,memory,service);const auto name=service.symbol;
+    const auto name=service.symbol;
+    if(service.family=="internal-wnf" || name.find("Wnf")!=std::string_view::npos)return invoke_wnf(state,memory,service);
+    const WindowsCall arg(state,memory,service);
     if(name.find("Threadpool")!=std::string_view::npos || name=="BindIoCompletionCallback" || name.ends_with("WhenCallbackReturns") || name=="CallbackMayRunLong" || name=="DisassociateCurrentThreadFromCallback")return invoke_threadpool(state,memory,service);
     if(name.find("TimerQueue")!=std::string_view::npos)return invoke_timer_queue(state,memory,service);
     const auto finish=[&](std::uint64_t value,std::uint32_t error=0){if(error)last_error_=error;arg.return_to(state,value);return std::optional<std::uint32_t>{};};

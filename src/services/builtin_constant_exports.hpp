@@ -9,6 +9,13 @@ namespace x64arm::detail {
 // 不可變資料與可呼叫服務分別發布；資料保持真正的 PE RVA 及唯讀頁面。
 inline std::span<const msvcp_numeric::Constant> builtin_constant_exports(std::string_view family){
     static const msvcp_numeric::Constant crt[]{{"_HUGE",0x7ff0000000000000ULL,8}};
+    // Windows SCARD_IO_REQUEST：DWORD protocol、DWORD length，x86／x64 都是 8 bytes。
+    static constexpr msvcp_numeric::Constant smart_card[]{
+        {"g_rgSCardRawPci",0x0000000800010000ULL,8},
+        {"g_rgSCardT0Pci",0x0000000800000001ULL,8},
+        {"g_rgSCardT1Pci",0x0000000800000002ULL,8},
+    };
+    if(family=="winscard.dll")return smart_card;
     // ntdll 的 NLS 資料匯出：與 GetACP／GetOEMCP 相同的程序碼頁（UTF-8 與 DBCS 碼頁皆屬多位元組碼頁）。
     static thread_local msvcp_numeric::Constant nls[]{{"NlsAnsiCodePage",65001,2},{"NlsMbCodePageTag",1,1},{"NlsMbOemCodePageTag",1,1}};
     if(family=="ntdll.dll"){

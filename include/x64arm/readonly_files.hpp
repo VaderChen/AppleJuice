@@ -152,6 +152,8 @@ public:
     void set_dos_path_normalization(bool enabled) noexcept { dos_path_normalization_=enabled; }
     void mount_readonly(std::string guest_directory,const std::filesystem::path& host_directory);
     void mount_readonly_file(std::string guest_path,const std::filesystem::path& host_file);
+    // 唯讀備援層：客體目錄本身照常對應 C 槽（可寫入），只有找不到的名稱才改讀宿主目錄，列舉時補入缺少的項目。
+    void mount_fallback(std::string guest_directory,const std::filesystem::path& host_directory);
     std::pair<std::filesystem::path,std::uint32_t> executable_path(std::string path, const std::filesystem::path& application, std::string_view application_guest_directory);
     FileInformation information(std::string path);
     // Stat 查詢沿用 metadata 與虛擬權杖；權限結果只存活於本次呼叫，不加入 metadata 快取。

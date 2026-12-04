@@ -42,6 +42,7 @@
 #include "msvcp_standard_init.hpp"
 #include "msvcp_num_get_tables.hpp"
 #include "builtin_module_data.hpp"
+#include "immersive_theme_data.hpp"
 #include "atl_runtime_settings.hpp"
 #include "builtin_pe_images.hpp"
 #include "windows_nt_entry.hpp"
@@ -601,6 +602,18 @@ BuiltinImage builtin_headers(std::uint64_t base,std::string_view name,bool x86,s
         else put(detail::builtin_constant_rva+i*8,item.bytes,x86?item.value:item.win64_value.value_or(item.value));
     }
     for(std::size_t i=0;i<dbcs.size();++i)put(provider_at+i*2,2,dbcs[i]);
+    if(name=="uxtheme.dll"){
+        static_assert(detail::immersive_theme::data_capacity<=detail::builtin_module_data_capacity("uxtheme.dll"));
+        // #100 傳回內建映像中 const WCHAR * 的位址，指標與文字都隨映像生命週期維持唯讀。
+        const auto unit=x86?4U:8U;
+        auto text_at=provider_at+std::size(detail::immersive_theme::colors)*unit;
+        for(const auto& entry:detail::immersive_theme::colors){
+            const auto index=static_cast<std::size_t>(&entry-detail::immersive_theme::colors);
+            put(provider_at+index*unit,unit,base+text_at);
+            for(const auto ch:entry.suffix){put(text_at,2,ch);text_at+=2;}
+            text_at+=2; // 含 NUL 的 UTF-16 名稱。
+        }
+    }
     auto block_at=detail::builtin_constant_rva+block_base;
     for(const auto& block:blocks){
         std::ranges::copy(block.contents(),bytes.begin()+static_cast<std::ptrdiff_t>(block_at));
@@ -1040,7 +1053,8 @@ std::vector<std::u16string> WindowsServices::dll_search_directories(std::uint32_
     }
     if(flags&0x400)for(const auto& [cookie,path]:runtime_.added_dll_directories){(void)cookie;directories.push_back(path);}
     if(standard || (flags&0x800))directories.emplace_back(u"C:\\Windows\\System32\\");
-    if(standard && !runtime_.exclude_current_dll_directory)directories.emplace_back();
+    // LOAD_LIBRARY_SAFE_CURRENT_DIRS：目前目錄只有在安全清單內才可載入；本環境沒有安全清單，因此不搜尋目前目錄。
+    if(standard && !runtime_.exclude_current_dll_directory && !(flags&0x2000))directories.emplace_back();
     return directories;
 }
 
@@ -1308,7 +1322,12 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
         if(state)notify_dll(*state,memory,*module_image(base),1);
         return base;
     }
-    const bool resource_only=(flags&0x20)!=0;
+    // AS_IMAGE_RESOURCE（0x20）與 AS_DATAFILE（0x2）／DATAFILE_EXCLUSIVE（0x40）都只映射資源、不執行程式碼；
+    // handle 低位元依 Windows 的 LDR_IS_IMAGEMAPPING（|2）與 LDR_IS_DATAFILE（|1）區分。資源 API 都以 RVA 存取，
+    // 兩者共用映像版面；資料檔內容在載入時讀入，之後宿主檔案的變更不影響映射（與獨占開啟的效果相同）。
+    const bool resource_only=(flags&0x62)!=0;
+    // DONT_RESOLVE_DLL_REFERENCES：只映射映像，不載入相依 DLL、不初始化 TLS、不呼叫 DllMain（含執行緒通知）。
+    const bool unresolved=!resource_only && (flags&1)!=0;
     if(runtime_.loaded_modules.size()+runtime_.resource_modules.size()>=256 || created.size()>=256)throw ModuleError(8,"DLL 數量超過 256");
     FileSnapshot source;
     std::u16string guest;
@@ -1328,14 +1347,16 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
             access_denied|=source.access_denied;
             if(source.error!=2 && source.error!=3 && source.error!=5)throw ModuleError(source.error,"無法讀取 DLL");
         }
-        if(source.error)throw ModuleError(access_denied?5U:126U,(access_denied?"DLL 存取遭拒：":"找不到 DLL：")+key);
+        // 資源／資料檔映射走一般檔案開啟，找不到時回報 ERROR_FILE_NOT_FOUND，而不是 ERROR_MOD_NOT_FOUND。
+        if(source.error)throw ModuleError(access_denied?5U:resource_only?2U:126U,(access_denied?"DLL 存取遭拒：":"找不到 DLL：")+key);
         guest=utf8_to_utf16(source.key);
         std::replace(guest.begin(),guest.end(),u'/',u'\\');
     }
     if(auto handle=find_module(guest))return handle;
     const auto bytes=embedded.empty()?std::span<const std::uint8_t>(*source.bytes):embedded;
-    if(embedded.empty() && !resource_only && runtime_.signature_policy){
-        const auto signature=authenticate_microsoft_pe(bytes);const auto publisher=signature.publisher;const auto policy=runtime_.signature_policy;
+    // LOAD_LIBRARY_REQUIRE_SIGNED_TARGET（0x80）：本次載入要求 Microsoft 簽章層級，與程序簽章政策並列檢查。
+    if(embedded.empty() && !resource_only && (runtime_.signature_policy || (flags&0x80))){
+        const auto signature=authenticate_microsoft_pe(bytes);const auto publisher=signature.publisher;const auto policy=runtime_.signature_policy|((flags&0x80)?1U:0U);
         const bool allowed=publisher!=PePublisher::Untrusted && (!(policy&1U) || publisher==PePublisher::Microsoft) && (!(policy&2U) || publisher==PePublisher::Store);
         if(!allowed)throw ModuleError(577,"DLL 不符合程序簽章政策："+signature.reason);
     }
@@ -1367,7 +1388,7 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
     if(resource_only) {
         map_pe_image(memory,parsed);
         for(const auto& region:parsed.mappings)module.mappings.emplace_back(base+region.rva,region.bytes.size());
-        const auto handle=base|UINT64_C(2);module.loading=false;
+        const auto handle=base|((flags&0x20)?UINT64_C(2):UINT64_C(1));module.loading=false;
         try {runtime_.resource_modules.emplace(handle,std::move(module));created.push_back(handle);}
         catch(...) {for(const auto& region:parsed.mappings)memory.unmap(GuestAddress{base+region.rva});runtime_.resource_modules.erase(handle);throw;}
         runtime_.next_module_base=std::max(runtime_.next_module_base,(base+parsed.metadata.image_size+65535)&~UINT64_C(65535));
@@ -1384,6 +1405,13 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
         if(trace_modules)std::fprintf(stderr,"module_loaded pid=%d name=%s base=0x%llx size=0x%llx\n",static_cast<int>(process_id()),name.c_str(),
             static_cast<unsigned long long>(base),static_cast<unsigned long long>(parsed.metadata.image_size));
         auto& loaded=runtime_.loaded_modules.at(base);
+        if(unresolved){
+            // notification_ready 保持 false：附加步驟、執行緒通知與 FreeLibrary 的卸離都不會呼叫此模組。
+            loaded.loading=false;runtime_.module_order.push_back(base);
+            runtime_.next_module_base=std::max(runtime_.next_module_base,(base+parsed.metadata.image_size+65535)&~UINT64_C(65535));
+            module_event(runtime_.module_events,"module_map_unresolved="+utf16_to_utf8(guest));
+            return base;
+        }
         initialize_module_tls(memory,loaded);
         loaded.notification_ready=true;
         if(state)notify_dll(*state,memory,loaded.image,1);
@@ -1487,7 +1515,7 @@ std::optional<std::uint32_t> WindowsServices::start_module_operation(GuestState&
     if(!operation.unloading && operation.steps.empty()) {
         for(const auto handle:runtime_.module_order) {
             const auto& module=runtime_.loaded_modules.at(handle);
-            if(module.attached || (!operation.startup && std::find(operation.created.begin(),operation.created.end(),handle)==operation.created.end()))continue;
+            if(module.attached || !module.notification_ready || (!operation.startup && std::find(operation.created.begin(),operation.created.end(),handle)==operation.created.end()))continue;
             for(const auto target:module.image.tls_callbacks)operation.steps.push_back({{target,{handle,1,operation.startup?1U:0U},true},handle});
             if(module.image.entry)operation.steps.push_back({{module.image.entry,{handle,1,operation.startup?1U:0U},false,true},handle,true});
             operation.steps.push_back({{},handle,false,true});
@@ -1711,7 +1739,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_module(GuestState& state,Gu
         }else if(symbol.starts_with("LoadLibrary")) {
             auto flags=symbol.starts_with("LoadLibraryEx")?static_cast<std::uint32_t>(arg(2)):0U;
             if(!arg(0) || (symbol.starts_with("LoadLibraryEx") && arg(1)) || (flags&~0x3ffbU) || ((flags&8) && (flags&0x1f00)) || (flags&0x42)==0x42)throw ModuleError(87,"LoadLibraryEx 參數或旗標不合法");
-            if((flags&0x2091) || ((flags&0x42) && !(flags&0x20)))throw ModuleError(50,"尚未支援此 DLL 映射模式");
+            // LOAD_IGNORE_CODE_AUTHZ_LEVEL（0x10）：本環境沒有 AppLocker／軟體限制原則可略過，照一般載入。
+            // AS_DATAFILE（0x2）／DATAFILE_EXCLUSIVE（0x40）、DONT_RESOLVE_DLL_REFERENCES（0x1）、
+            // REQUIRE_SIGNED_TARGET（0x80）與 SAFE_CURRENT_DIRS（0x2000）由 load_module 依旗標處理。
             auto name=read_name(memory,arg(0),wide);
             if((flags&0x100) && !(name.size()>=3 && name[1]==u':' && (name[2]==u'\\' || name[2]==u'/')))throw ModuleError(87,"DLL_LOAD_DIR 必須指定完整路徑");
             if(flags&0x1000)flags=(flags&~0x1000U)|0xe00;
@@ -1770,7 +1800,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_module(GuestState& state,Gu
             }else {
                 if(found->second.references)--found->second.references;
                 std::set<std::uint64_t> live=runtime_.main_dependencies;
-                for(const auto& [base,module]:runtime_.loaded_modules)if(module.references || module.pinned || !module.attached)live.insert(base);
+                // 尚未附加但即將附加的模組保留；只映射（DONT_RESOLVE_DLL_REFERENCES）的模組永遠不附加，引用歸零即可卸載。
+                for(const auto& [base,module]:runtime_.loaded_modules)if(module.references || module.pinned || (!module.attached && module.notification_ready))live.insert(base);
                 // 外層卸載已取得這批 DLL 的 detach／unmap 責任。通知中的巢狀 FreeLibrary
                 // 可以釋放其他 DLL，但不得重入同一批通知或提前移除其執行中的映像。
                 for(const auto& [id,active]:runtime_.module_operations){

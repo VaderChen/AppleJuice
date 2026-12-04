@@ -1,10 +1,10 @@
 const auto byte_stream_begin=[this](GuestState& s,GuestMemory& m,std::uint64_t target,std::vector<std::uint64_t> args,std::uint64_t id){
     start_callbacks(s,m,{{target,std::move(args)}},Continuation::NestedResult,id);
 };
-const auto external_stream_metadata=[&](std::uint64_t pointer){
+const auto external_stream_metadata=[&](std::uint64_t pointer,mf::SourceContainer expected){
     require(pointer!=0,pointer_error);
     return service_callback::invoke<std::shared_ptr<FileSourceState>>(this,threads_.current,state,memory,"mf-source-metadata",byte_stream_begin,
-        [this,pointer](GuestState& s,GuestMemory& m)->service_callback::Task<std::shared_ptr<FileSourceState>>{
+        [this,pointer,expected](GuestState& s,GuestMemory& m)->service_callback::Task<std::shared_ptr<FileSourceState>>{
             const auto scratch=allocate_heap(m,65568);if(!scratch)throw std::bad_alloc{};
             struct Scratch {WindowsServices& owner;GuestState& state;GuestMemory& memory;std::uint64_t pointer;~Scratch(){(void)owner.free_heap(memory,pointer,state);}} cleanup{*this,s,m,scratch};
             GuestByteStreamAccess access{m,pointer,scratch,static_cast<std::uint8_t>(x86_?32:64)};
@@ -23,15 +23,22 @@ const auto external_stream_metadata=[&](std::uint64_t pointer){
                 if(auto* file=std::fopen(dump,"wb")){std::fwrite(bytes.data(),1,bytes.size(),file);std::fclose(file);}
             }
             const auto container = mf::source_container(head);
+            if(expected != mf::SourceContainer::Any && expected != container)throw Failure{0xc00d36f0U};
             if(container == mf::SourceContainer::Asf){
-                auto movie=std::make_shared<FileSourceState>();movie->base=base;movie->external_stream=pointer;
+                auto movie=std::make_shared<FileSourceState>();movie->base=base;movie->external_stream=pointer;movie->container=container;
                 try{movie->asf=co_await mf::read_asf_movie_async(size-base,[&](std::uint64_t at,std::span<std::uint8_t> bytes){return access.read(base+at,bytes);});}
                 catch(const std::invalid_argument&){throw Failure{mf::asf_invalid_data};}
                 co_return movie;
             }
             if(container == mf::SourceContainer::Mp4){
-                auto movie=std::make_shared<FileSourceState>();movie->base=base;movie->external_stream=pointer;
+                auto movie=std::make_shared<FileSourceState>();movie->base=base;movie->external_stream=pointer;movie->container=container;
                 try{movie->movie=co_await mf::read_mp4_movie_async(size-base,[&](std::uint64_t at,std::span<std::uint8_t> bytes){return access.read(base+at,bytes);});}
+                catch(const std::invalid_argument&){throw Failure{0xc00d36c4U};}
+                co_return movie;
+            }
+            if(container == mf::SourceContainer::Mp3){
+                auto movie=std::make_shared<FileSourceState>();movie->base=base;movie->external_stream=pointer;movie->container=container;
+                try{movie->movie=co_await mf::read_mp3_movie_async(size-base,[&](std::uint64_t at,std::span<std::uint8_t> bytes){return access.read(base+at,bytes);});}
                 catch(const std::invalid_argument&){throw Failure{0xc00d36c4U};}
                 co_return movie;
             }

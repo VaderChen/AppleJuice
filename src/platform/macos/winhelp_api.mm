@@ -1,5 +1,6 @@
 #include "x64arm/native_winhelp.hpp"
 #include "winhelp_viewer.hpp"
+#include "html_help_viewer.inc"
 #include <map>
 #include <set>
 
@@ -19,6 +20,7 @@ public:
     std::uint32_t execute(const NativeHelpRequest& request,void* anchor_view)override{
         if(![NSThread isMainThread])return 50;
         @autoreleasepool{try{
+            if(request.html)return show_html_help(request,(__bridge NSView*)anchor_view);
             if(request.command==2){
                 for(auto it=entries_.begin();it!=entries_.end();){it->second.clients.erase(request.owner);if(it->second.clients.empty()){[it->second.viewer close];it=entries_.erase(it);}else ++it;}return 0;
             }

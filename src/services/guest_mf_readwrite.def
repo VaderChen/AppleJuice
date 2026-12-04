@@ -1,0 +1,6 @@
+EXPORTS
+    DllCanUnloadNow
+    DllGetClassObject
+    DllRegisterServer
+    DllUnregisterServer
+    MFCreateSinkWriterFromMediaSink

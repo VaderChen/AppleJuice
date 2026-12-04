@@ -7,6 +7,8 @@
 #include "kmt_gpu_va_update.hpp"
 #include "kmt_native_fence.hpp"
 #include "kmt_present_data.hpp"
+#include "kmt_render_buffers.hpp"
+#include "kmt_render_km.hpp"
 #include <algorithm>
 
 namespace x64arm {
@@ -22,6 +24,9 @@ std::uint32_t event_status(const RuntimeState& runtime,std::uint64_t handle){
 std::span<const WindowsServiceDescriptor> d3dkmt_sync_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"win32u.dll","NtGdiDdDDIWaitForIdle",1},{"win32u.dll","NtGdiDdDDIMarkDeviceAsError",1},
+        {"gdi32.dll","D3DKMTRender",1},{"win32u.dll","NtGdiDdDDIRender",1},
+        {"gdi32.dll","D3DKMTSubmitCommand",1},{"win32u.dll","NtGdiDdDDISubmitCommand",1},
+        {"gdi32.dll","D3DKMTSubmitCommandToHwQueue",1},{"win32u.dll","NtGdiDdDDISubmitCommandToHwQueue",1},
         {"gdi32.dll","D3DKMTCreateSynchronizationObject",1},{"gdi32.dll","D3DKMTCreateSynchronizationObject2",1},
         {"gdi32.dll","D3DKMTOpenSynchronizationObject",1},{"gdi32.dll","D3DKMTDestroySynchronizationObject",1},
         {"gdi32.dll","D3DKMTSignalSynchronizationObjectFromCpu",1},{"gdi32.dll","D3DKMTWaitForSynchronizationObjectFromCpu",1},
@@ -32,6 +37,7 @@ std::span<const WindowsServiceDescriptor> d3dkmt_sync_service_descriptors(){
         {"gdi32.dll","D3DKMTWaitForSynchronizationObject",1},{"gdi32.dll","D3DKMTWaitForSynchronizationObject2",1},
         {"gdi32.dll","D3DKMTCreateNativeFence",1},{"win32u.dll","NtDxgkCreateNativeFence",1},
         {"gdi32.dll","D3DKMTOpenNativeFenceFromNtHandle",1},{"win32u.dll","NtDxgkOpenNativeFenceFromNtHandle",1},
+        {"gdi32.dll","D3DKMTGetNativeFenceLogDetail",1},{"win32u.dll","NtDxgkGetNativeFenceLogDetail",1},
         {"gdi32.dll","D3DKMTCreateKeyedMutex",1},{"gdi32.dll","D3DKMTCreateKeyedMutex2",1},{"gdi32.dll","D3DKMTOpenKeyedMutex",1},{"gdi32.dll","D3DKMTOpenKeyedMutex2",1},
         {"gdi32.dll","D3DKMTDestroyKeyedMutex",1},{"gdi32.dll","D3DKMTAcquireKeyedMutex",1},{"gdi32.dll","D3DKMTAcquireKeyedMutex2",1},
         {"gdi32.dll","D3DKMTReleaseKeyedMutex",1},{"gdi32.dll","D3DKMTReleaseKeyedMutex2",1},
@@ -65,9 +71,10 @@ void WindowsServices::kmt_release_sync_ref(std::uint64_t object){
     if(it!=gui_.kmt_sync_objects.end() && --it->second.gpu_refs==0 && it->second.closed)
         gui_.kmt_sync_objects.erase(it);
 }
-void WindowsServices::kmt_release_packet(const GuiState::KmtWaiter& w){
+void WindowsServices::kmt_release_packet(const GuiState::KmtWaiter& w,bool completed){
     if(!w.packet.gate)return;
     for(const auto& [object,value]:w.targets)kmt_release_sync_ref(object);
+    if(completed && !w.paging_update)mark_kmt_fence_log(w.packet,true);
     w.packet.gate->open();
 }
 void WindowsServices::kmt_cancel_queue(std::uint32_t id){
@@ -184,14 +191,17 @@ void WindowsServices::kmt_wake_waiters(){
                     if(it==gui_.kmt_sync_objects.end() || (it->second.closed && (!w.packet.gate || it->second.queue_owned)) ||
                        kmt_sync_value(it->second)>=value)++reached;
                 }
-                if(w.any?!reached:reached!=w.targets.size())return false;
+                if(w.any?!reached:reached!=w.targets.size()){
+                    if(w.packet.gate)mark_kmt_fence_log(w.packet,false);
+                    return false;
+                }
                 if(w.packet.gate)for(const auto& [object,value]:w.targets){
                     const auto it=gui_.kmt_sync_objects.find(object);
                     if(it!=gui_.kmt_sync_objects.end() && it->second.type<=2)--it->second.value;
                 }
             }
             if(w.notification)w.notification->set(true);
-            kmt_release_packet(w);
+            kmt_release_packet(w,true);
             return true;
         });
     }while(signaled && !gui_.kmt_waiters.empty());
@@ -356,6 +366,25 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3dkmt_sync(GuestState& sta
     const auto handle_count=gui_.kmt_sync_handles.size()+gui_.kmt_mutex_handles.size();
     const auto new_handle=[&]{return gui_.next_kmt_sync+=4;};
     if(!p)return finish(kmt_invalid);
+    if(name.ends_with("GetNativeFenceLogDetail"))try{
+        const auto handle=static_cast<std::uint32_t>(memory.load(GuestAddress{p},32));
+        if(!handle || memory.load(GuestAddress{p+4},32))return finish(kmt_invalid);
+        for(const auto& [device_id,device]:gui_.kmt_devices)for(const auto& [context_id,context]:device.contexts){
+            const auto queue=context.queues.find(handle);
+            if(queue==context.queues.end())continue;
+            if(device.gpu_failed && device.gpu_failed->load(std::memory_order_acquire))return finish(0xc00002b6U);
+            const GuestAddress output{p+8};
+            memory.check(output,88,Access::Write);
+            const auto log=kmt_fence_log_details(queue->second.native);
+            if(!log)return finish(kmt_not_supported);
+            const std::array<std::uint64_t,11> data{std::uint64_t{log->wait_count}|(std::uint64_t{log->signal_count}<<32),
+                log->wait_address,log->signal_address};
+            memory.write(output,std::span(reinterpret_cast<const std::uint8_t*>(data.data()),sizeof(data)));
+            return finish(kmt_ok);
+        }
+        return finish(kmt_invalid);
+    }catch(const MemoryFault&){return finish(0xc0000005U);}
+     catch(const std::bad_alloc&){return finish(kmt_no_memory);}
     if(name.ends_with("CreateNativeFence") || name.ends_with("OpenNativeFenceFromNtHandle"))try{
         using Fence=KmtNativeFence;
         const bool create=name.ends_with("CreateNativeFence");
@@ -461,6 +490,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3dkmt_sync(GuestState& sta
             return finish(kmt_ok);
         }
 #include "windows_d3dkmt_gpu_packets.inc"
+#include "windows_d3dkmt_render.inc"
         if(name.starts_with("D3DKMTCreateSynchronizationObject")){
             // 一般版 {hDevice, Info{Type, union[64]}, hSyncObject}：只有 mutex（1）與 semaphore（2）；
             // 2 版 {hDevice, Info2{Type, Flags, union[64]（8 位元組對齊）, SharedHandle}, hSyncObject}：另含 fence（3）、CPU 通知（4）與 monitored fence（5）。

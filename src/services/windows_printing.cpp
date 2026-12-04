@@ -36,7 +36,7 @@ struct PrintingState {
     std::uint64_t spool_heap{};
     struct Device : PrinterSettings {
         bool information{};
-        std::uint64_t bitmap{},abort_proc{},spool_owner{};unsigned job{},pending{};bool active{},page{},cancelled{};
+        std::uint64_t bitmap{},abort_proc{},spool_owner{},open_spool{};unsigned job{},pending{};bool active{},page{},cancelled{};
         bool legacy{},implicit_page{},banding{};
         std::uint32_t access{8};std::u16string datatype{u"RAW"},default_datatype{u"RAW"};
         // 工作佇列與已開啟的讀取器共用同一串流；重用印表機控制代碼時配置新的工作資料。
@@ -46,7 +46,7 @@ struct PrintingState {
             else spool=std::make_shared<SpoolBytes>();
         }
         std::vector<std::size_t> page_ends;bool explicit_pages{};
-        std::string output;std::u16string title;std::uint64_t submitted{};std::vector<GuiBitmap> pages;std::uint64_t bytes{};
+        std::string output,output_port;std::u16string title;std::uint64_t submitted{};std::vector<GuiBitmap> pages;std::uint64_t bytes{};
         // 佇列控制：SetJob 的暫停（JOB_STATUS_PAUSED）與保留旗標、優先權；AddJob 的暫存檔路徑；GetSpoolFileHandle 的暫存檔與已提交位元組；
         // 「印表機名稱,Job n」開啟的工作控制代碼與其讀取位置。
         std::uint32_t status{},priority{1};std::u16string spool_path;std::uint64_t spool_handle{},committed{};
@@ -190,8 +190,22 @@ bool WindowsServices::prepare_legacy_printer_page(GuestMemory& memory,std::uint6
     }catch(const std::bad_alloc&){last_error_=8;return false;}
 }
 std::uint64_t WindowsServices::create_printer_dc(GuestMemory& memory,std::uint64_t mode,bool wide,bool information){
+    return create_printer_dc(memory,mode,wide,information,0,{});
+}
+std::uint64_t WindowsServices::create_printer_dc(GuestMemory& memory,std::uint64_t mode,bool wide,bool information,
+        std::uint64_t spool,std::u16string_view output){
     if(!runtime_.network.external_io || !native_gui_){last_error_=50;return 0;}if(!printing_)printing_=std::make_shared<PrintingState>();if(printing_->devices.size()>=64){last_error_=8;return 0;}
-    PrintingState::Device device;device.information=information;if(const auto error=read_printer_settings(memory,mode,wide,device)){last_error_=error;return 0;}
+    PrintingState::Device device;
+    device.information=information;
+    if(spool){
+        const auto found=printing_->handles.find(spool);
+        if(found==printing_->handles.end() || found->second.read_job){last_error_=6;return 0;}
+        if(!information && !(found->second.access&8U)){last_error_=5;return 0;}
+        static_cast<PrinterSettings&>(device)=found->second;
+        device.open_spool=spool;
+    }
+    if(const auto error=read_printer_settings(memory,mode,wide,device)){last_error_=error;return 0;}
+    device.output_port=utf16_to_utf8(std::u16string(output));
     const auto dc=gui_.next_object++,bitmap=gui_.next_object++;device.bitmap=bitmap;
     gui_.bitmaps.emplace(bitmap,GuiBitmap{device.width,device.height,std::vector<std::uint32_t>(static_cast<std::size_t>(device.width)*device.height,0xffffffffU)});
     try{GuiDc context;context.information=information;context.bitmap=bitmap;gui_.contexts.emplace(dc,std::move(context));printing_->devices.emplace(dc,std::move(device));}catch(...){gui_.bitmaps.erase(bitmap);gui_.contexts.erase(dc);throw;}return dc;
@@ -424,21 +438,26 @@ std::optional<std::uint32_t> WindowsServices::invoke_printing(GuestState& state,
                     title=utf8_to_utf16(std::string(bytes.begin(),end));
                 }else if(count)return failure(87);
             }
-            auto output=utf16_to_utf8(read(pointer(2)));if(output=="FILE:")return failure(50);
+            auto output=utf16_to_utf8(read(pointer(2)));
+            if(output.empty())output=device.output_port;
+            if(output=="FILE:")return failure(50);
             const auto banding=native?arg(2):0;
             if(banding)memory.check(GuestAddress{banding},4,Access::Write);
             const auto assigned=native?static_cast<std::uint32_t>(arg(3)):0U;
             std::uint64_t owner=0;
+            if(device.open_spool && !printing_->handles.contains(device.open_spool))return failure(6);
             if(assigned){
                 if(assigned>INT32_MAX || printing_->rendering(assigned))return failure(87);
                 for(const auto& queued:printing_->queue)if(queued.job==assigned)return failure(170);
                 for(const auto& [handle,target]:printing_->handles){
                     if(!target.active || target.job!=assigned)continue;
+                    if(device.open_spool && handle!=device.open_spool)return failure(87);
                     if(target.cancelled || target.datatype!=u"RAW" || !target.spool->empty() ||
                        !target.spool_path.empty() || target.spool_handle || target.explicit_pages)return failure(170);
                     owner=handle;
                     break;
                 }
+                if(device.open_spool && !owner)return failure(87);
             }
             const auto job=assigned?assigned:printing_->available_job();
             if(job>INT32_MAX)return failure(8);

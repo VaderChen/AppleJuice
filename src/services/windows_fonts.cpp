@@ -112,18 +112,26 @@ FontEnumerationRecord record(const NativeFontFace& face,bool wide,std::uint8_t c
     for(unsigned i=0;i<6;++i)number(out.metrics,extended+16+i*4,face.signature[i]);
     return out;
 }
-}
-std::vector<FontEnumerationRecord> font_enumeration_records(std::vector<NativeFontFace> faces,bool wide,std::uint8_t charset,bool all_styles){
+std::vector<FontEnumerationRecord> enumerate_font_records(std::vector<NativeFontFace> faces,bool wide,std::uint8_t charset,bool all_styles,bool all_charsets){
     std::sort(faces.begin(),faces.end(),[](const auto& a,const auto& b){return std::tuple{a.family,std::abs(a.weight-400)+(a.italic?1000:0),a.style,a.full_name}<std::tuple{b.family,std::abs(b.weight-400)+(b.italic?1000:0),b.style,b.full_name};});
     std::vector<FontEnumerationRecord> result;std::set<std::u16string> families;
     for(const auto& face:faces){
         if(face.em<=0 || face.family.empty() || face.family.size()>=32 || (!all_styles && families.contains(face.family)))continue;
         bool added=false;
-        for(const auto& entry:charsets){if((charset==1 || charset==entry.value) && (face.signature[4]&(UINT32_C(1)<<entry.bit))){result.push_back(record(face,wide,entry.value,entry.name));added=true;if(!all_styles)break;}}
+        for(const auto& entry:charsets){
+            if((charset!=1 && charset!=entry.value) || !(face.signature[4]&(UINT32_C(1)<<entry.bit)))continue;
+            result.push_back(record(face,wide,entry.value,entry.name));
+            added=true;
+            if(!all_charsets)break;
+        }
         if(!added && charset==1 && !face.signature[4]){result.push_back(record(face,wide,1,u""));added=true;}
         if(added)families.insert(face.family);
     }
     return result;
+}
+}
+std::vector<FontEnumerationRecord> font_enumeration_records(std::vector<NativeFontFace> faces,bool wide,std::uint8_t charset,bool all_styles){
+    return enumerate_font_records(std::move(faces),wide,charset,all_styles,all_styles);
 }
 std::span<const WindowsServiceDescriptor> font_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
@@ -140,7 +148,8 @@ std::span<const WindowsServiceDescriptor> font_service_descriptors(){
         {"win32u.dll","NtGdiGetFontData",5,0,0,0x16},{"win32u.dll","NtGdiGetRealizationInfo",2},
         {"win32u.dll","NtGdiGetFontFileData",5},{"win32u.dll","NtGdiGetFontFileInfo",5,0,0,3},
         {"win32u.dll","NtGdiGetFontResourceInfoInternalW",7,0,0,0x4e},
-        {"win32u.dll","NtGdiGetGlyphIndicesW",5,0,0,0x14},{"win32u.dll","NtGdiGetGlyphOutline",8,0,0,0x96},
+        {"win32u.dll","NtGdiGetGlyphIndicesW",5,0,0,0x14},{"win32u.dll","NtGdiGetGlyphIndicesWInternal",6,0,0,0x34},
+        {"win32u.dll","NtGdiGetGlyphOutline",8,0,0,0x96},{"win32u.dll","NtGdiEnumFonts",8,0,0,0x2e},
         {"win32u.dll","NtGdiGetFontUnicodeRanges",2},{"win32u.dll","NtGdiFontIsLinked",1},
         {"win32u.dll","NtGdiGetTextCharsetInfo",3,0,0,4},{"win32u.dll","NtGdiGetCharSet",1},
         {"win32u.dll","NtGdiGetCharWidthW",6,0,0,0x16},{"win32u.dll","NtGdiGetCharABCWidthsW",6,0,0,0x16},
@@ -226,7 +235,19 @@ std::optional<std::uint32_t> WindowsServices::invoke_fonts(GuestState& state,Gue
            (native_entry && (arg(2)!=1 || arg(4) || arg(5)))){last_error_=87;return finish(0);}
         const auto path=native_entry?utf16_to_utf8(font_resource_path(memory,arg(0),static_cast<std::uint32_t>(arg(1)))):
             resource.ends_with('W')?utf16_to_utf8(read_utf16(memory,GuestAddress{arg(0)})):ansi_to_utf8(read_ansi(memory,arg(0)));
-        const auto file=filesystem_.open(path);if(file.error){last_error_=file.error;return finish(0);}
+        // 字型檔可能大於一般檔案快照上限（CJK TTC 常超過 16 MiB），改以串流讀取，上限與記憶體字型相同。
+        const auto read_font=[&](const std::string& candidate){
+            auto snapshot=filesystem_.open(candidate);if(snapshot.error!=8)return snapshot;
+            auto opened=filesystem_.open_reader(candidate);if(opened.error)return FileSnapshot{opened.key,{},opened.error};
+            const auto size=opened.file->current_size();if(size>native_font_file_limit)return FileSnapshot{opened.key,{},8};
+            auto bytes=std::make_shared<std::vector<std::uint8_t>>(static_cast<std::size_t>(size));
+            const auto read=opened.file->read(*bytes,0);if(read.error || read.bytes!=size)return FileSnapshot{opened.key,{},read.error?read.error:1117};
+            return FileSnapshot{opened.key,std::move(bytes),0};
+        };
+        auto file=read_font(path);
+        // 只有檔名時與 Windows 相同，找不到就改查 %WINDIR%\Fonts（安裝程式註冊字型時只傳檔名）。
+        if((file.error==2 || file.error==3) && path.find_first_of("\\/:")==std::string::npos)file=read_font("C:\\Windows\\Fonts\\"+path);
+        if(file.error){last_error_=file.error;return finish(0);}
         const auto reference=scalable_font::reference(*file.bytes);
         const auto key=std::make_pair(file.key,flags|(reference && reference->hidden?0x20U:0U));
         if(resource.starts_with("Remove")){
@@ -274,17 +295,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_fonts(GuestState& state,Gue
     auto name=service.symbol;
     const bool native_outline=name=="NtGdiGetGlyphOutline";
     const bool wow_outline=name=="GetGlyphOutlineWow";
+    const bool native_glyph_indices=name=="NtGdiGetGlyphIndicesW" || name=="NtGdiGetGlyphIndicesWInternal";
+    const bool native_enumeration=name=="NtGdiEnumFonts";
     if(native_outline)name="GetGlyphOutlineW";
     else if(wow_outline)name="GetGlyphOutlineA";
+    else if(native_glyph_indices)name="GetGlyphIndicesW";
     else if(name=="NtGdiGetTextExtent")name="GetTextExtentPointI";
     else if(name=="NtGdiGetTextExtentExW")name="GetTextExtentExPointI";
     else if(name=="NtGdiGetOutlineTextMetricsInternalW")name="GetOutlineTextMetricsW";
     else if(name=="NtGdiGetTextFaceW" || name=="NtGdiGetTextMetricsW" || name=="NtGdiGetCharacterPlacementW")name.remove_prefix(5);
     else if(name=="NtGdiGetKerningPairs")name="GetKerningPairsW";
-    else if(name=="NtGdiGetFontData" || name=="NtGdiGetGlyphIndicesW" || name=="NtGdiGetFontUnicodeRanges" || name=="NtGdiGetTextCharsetInfo" ||
+    else if(name=="NtGdiGetFontData" || name=="NtGdiGetFontUnicodeRanges" || name=="NtGdiGetTextCharsetInfo" ||
             name=="NtGdiFontIsLinked" || name=="NtGdiGetCharWidthInfo")name.remove_prefix(5);
     const bool extended=name.starts_with("EnumFontFamiliesEx"),wide=name.ends_with('W');
-    const bool query=!name.starts_with("EnumFont");
+    const bool query=!native_enumeration && !name.starts_with("EnumFont");
     const bool charset_info=name=="GetTextCharsetInfo" || name=="GetTextCharset";
     const auto failure=name=="GetFontLanguageInfo"?0x8000U:charset_info?1U:
         name=="GetFontData" || name=="GetGlyphIndicesW" || name.starts_with("GetGlyphOutline")?UINT32_MAX:0U;
@@ -641,7 +665,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_fonts(GuestState& state,Gue
                     if(maxp.size()<6)return fail(13);
                     return finish((static_cast<unsigned>(maxp[4])<<8)|maxp[5]);
                 }
-                return service.symbol=="NtGdiGetGlyphIndicesW"?fail(87):finish(0);
+                return native_glyph_indices?fail(87):finish(0);
             }
             memory.check(GuestAddress{arg(1)},static_cast<std::size_t>(count)*2,Access::Read);
             memory.check(GuestAddress{arg(3)},static_cast<std::size_t>(count)*2,Access::Write);
@@ -662,17 +686,71 @@ std::optional<std::uint32_t> WindowsServices::invoke_fonts(GuestState& state,Gue
         catch(const MemoryFault&){return fail(998);}
         return fail(50);
     }
+    const auto enumerate=[&](std::u16string_view family,bool wide_records,std::uint8_t charset,bool extended_charset){
+        if(!runtime_.network.external_io)throw HostCallFault("原生字型列舉不支援 deterministic compare");
+        auto faces=native_font_faces(family);
+        for(const auto& [key,handles]:gui_.file_fonts){
+            if((key.second&0x20U) || handles.empty())continue;
+            for(const auto& face:gui_.memory_fonts.at(handles.back()))
+                if(family.empty() || family==face.family)faces.push_back(face);
+        }
+        const bool all_styles=!family.empty() || charset!=1;
+        return enumerate_font_records(std::move(faces),wide_records,charset,all_styles,all_styles && extended_charset);
+    };
+    if(native_enumeration)try{
+        const auto type=static_cast<std::uint32_t>(arg(1)),length=static_cast<std::uint32_t>(arg(3));
+        const auto charset=static_cast<std::uint32_t>(arg(5));
+        const auto count=arg(6),output=arg(7);
+        if(type<1 || type>3 || length>32 || (length && !arg(4)) || charset>255 ||
+           !valid_charset(static_cast<std::uint8_t>(charset)) || !count){last_error_=87;return finish(0);}
+        auto family=length?read_utf16_counted(memory,GuestAddress{arg(4)},length):std::u16string{};
+        const auto terminator=family.find(u'\0');
+        if(terminator!=family.npos)family.resize(terminator);
+        memory.check(GuestAddress{count},4,Access::Write);
+        const auto capacity=output?memory.load(GuestAddress{count},32):0;
+        const auto records=enumerate(family,true,static_cast<std::uint8_t>(charset),type==3);
+        // ENUMFONTDATAW 以前置大小及相對位移定位 NTMW_INTERNAL。
+        // 已列舉的具體字面沒有可變軸值，DESIGNVECTOR 只需兩個 DWORD 標頭欄位。
+        constexpr std::size_t header=12,logical_size=348,design_header=8,metric_diff=8,metric_size=100;
+        constexpr auto metrics_offset=header+logical_size+design_header,record_size=metrics_offset+metric_diff+metric_size;
+        if(records.size()>UINT32_MAX/record_size){last_error_=534;return finish(0);}
+        const auto required=static_cast<std::uint32_t>(records.size()*record_size);
+        if(output && capacity<required){
+            memory.store(GuestAddress{count},32,required);
+            last_error_=122;
+            return finish(0);
+        }
+        if(output && required){
+            std::vector<std::uint8_t> bytes(required);
+            std::size_t at=0;
+            for(const auto& entry:records){
+                number(bytes,at,record_size);
+                number(bytes,at+4,metrics_offset);
+                number(bytes,at+8,entry.type);
+                std::memcpy(bytes.data()+at+header,entry.logical.data(),logical_size);
+                for(std::size_t i=0;i<4;++i){
+                    const auto ch=44+i*2;
+                    bytes[at+metrics_offset+4+i]=entry.metrics[ch+1]?255:entry.metrics[ch];
+                }
+                std::memcpy(bytes.data()+at+metrics_offset+metric_diff,entry.metrics.data(),metric_size);
+                at+=record_size;
+            }
+            memory.write(GuestAddress{output},bytes);
+        }
+        memory.store(GuestAddress{count},32,required);
+        return finish(1);
+    }catch(const MemoryFault&){last_error_=998;return finish(0);}
+     catch(const std::bad_alloc&){last_error_=8;return finish(0);}
     if(!arg(2) || (extended && (!arg(1) || static_cast<std::uint32_t>(arg(4))))){last_error_=87;return finish(0);}
     std::uint8_t charset=1;std::u16string family;
     if(extended){memory.check(GuestAddress{arg(1)},wide?92:60,Access::Read);charset=static_cast<std::uint8_t>(memory.load(GuestAddress{arg(1)+23},8));if(memory.load(GuestAddress{arg(1)+27},8) || !valid_charset(charset)){last_error_=87;return finish(0);}}
     if(arg(1)){const auto pointer=arg(1)+(extended?28U:0U);std::string narrow;bool terminated=false;
         for(unsigned i=0;i<32;++i){const auto value=memory.load(GuestAddress{pointer+i*(wide?2U:1U)},wide?16:8);if(!value){terminated=true;break;}if(wide)family.push_back(static_cast<char16_t>(value));else narrow.push_back(static_cast<char>(value));}
         if(!terminated){last_error_=87;return finish(0);}if(!wide)family=ansi_to_utf16_lossy(narrow);}
-    if(!runtime_.network.external_io)throw HostCallFault("原生字型列舉不支援 deterministic compare");
     if(!handles(GuestAddress{arg(2)}))memory.check(GuestAddress{arg(2)},1,Access::Execute);
     FontEnumeration operation;operation.callback=arg(2);operation.parameter=arg(3);operation.thread=threads_.current;
-    try{auto faces=native_font_faces(family);for(const auto& [key,handles]:gui_.file_fonts)if(!(key.second&0x20U) && !handles.empty())for(const auto& face:gui_.memory_fonts.at(handles.back()))if(family.empty() || family==face.family)faces.push_back(face);
-        operation.records=font_enumeration_records(std::move(faces),wide,charset,!family.empty() || charset!=1);
+    try{
+        operation.records=enumerate(family,wide,charset,true);
         if(operation.records.empty())return finish(0);
         operation.logical=allocate_gui_scratch(memory,operation.scratch,{},348);operation.metrics=allocate_gui_scratch(memory,operation.scratch,{},100);
     }catch(const std::bad_alloc&){release_gui_scratch(memory,state,operation.scratch);last_error_=8;return finish(0);}catch(...){release_gui_scratch(memory,state,operation.scratch);throw;}

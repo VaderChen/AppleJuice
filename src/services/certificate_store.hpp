@@ -15,13 +15,28 @@ inline std::uint64_t collection_alias(CertificateStore& store,std::uint64_t sibl
     if(store.aliases.size()>=65536 || store.next_identity==UINT64_MAX)throw CertificateError{8};
     const auto value=store.next_identity;store.aliases.emplace(key,value);++store.next_identity;return value;
 }
-inline std::vector<StoreEntry> store_entries(CertificateState& state,std::uint64_t handle,unsigned depth=0,bool crls=false){
+enum class StoreItem : std::uint32_t { Certificate=32, RevocationList=33, TrustList=34 };
+inline constexpr StoreItem store_item_types[]{StoreItem::Certificate,StoreItem::RevocationList,StoreItem::TrustList};
+inline auto& store_items(CertificateStore& store,StoreItem kind){
+    if(kind==StoreItem::TrustList)return store.ctls;
+    if(kind==StoreItem::RevocationList)return store.crls;
+    return store.items;
+}
+inline auto& store_item_properties(CertificateStore& store,StoreItem kind){
+    if(kind==StoreItem::TrustList)return store.ctl_property_identities;
+    if(kind==StoreItem::RevocationList)return store.crl_property_identities;
+    return store.property_identities;
+}
+inline std::vector<StoreEntry> store_entries(CertificateState& state,std::uint64_t handle,StoreItem kind,unsigned depth=0){
     if(depth>=128)throw CertificateError{87};auto& store=state.stores.at(handle);std::vector<StoreEntry> entries;
-    if(!store.collection){const auto& items=crls?store.crls:store.items;const auto& properties=crls?store.crl_property_identities:store.property_identities;
+    if(!store.collection){const auto& items=store_items(store,kind);const auto& properties=store_item_properties(store,kind);
         entries.reserve(items.size());for(const auto& [identity,der]:items)entries.push_back({identity,handle,identity,properties.at(identity),&der});}
-    else for(const auto& sibling:store.siblings){auto children=store_entries(state,sibling.store,depth+1,crls);if(children.size()>65536-entries.size())throw CertificateError{8};
+    else for(const auto& sibling:store.siblings){auto children=store_entries(state,sibling.store,kind,depth+1);if(children.size()>65536-entries.size())throw CertificateError{8};
         for(auto& child:children){child.identity=collection_alias(store,sibling.identity,child.identity);entries.push_back(child);}}
     return entries;
+}
+inline std::vector<StoreEntry> store_entries(CertificateState& state,std::uint64_t handle,unsigned depth=0,bool crls=false){
+    return store_entries(state,handle,crls?StoreItem::RevocationList:StoreItem::Certificate,depth);
 }
 inline bool store_contains(const CertificateState& state,std::uint64_t handle,std::uint64_t wanted){
     if(handle==wanted)return true;for(const auto& sibling:state.stores.at(handle).siblings)if(store_contains(state,sibling.store,wanted))return true;return false;
@@ -41,7 +56,11 @@ inline std::uint64_t target_identity(CertificateState& state,const StoreTarget& 
 inline void prune_stores(CertificateState& state){
     bool changed;do {changed=false;for(auto it=state.stores.begin();it!=state.stores.end();){const auto handle=it->first;const auto& store=it->second;
         const auto retained=[&](const auto& contexts){return std::any_of(contexts.begin(),contexts.end(),[&](const auto& item){return item.second.store==handle || item.second.source_store==handle;});};
-        const bool active=retained(state.contexts) || retained(state.crl_contexts);
+        const bool active=retained(state.contexts) || retained(state.crl_contexts) ||
+            std::any_of(state.messages.begin(),state.messages.end(),[&](const auto& row){
+                const auto& ctl=row.second.trust_list;
+                return ctl && (ctl->store==handle || ctl->source_store==handle);
+            });
         if(store.references || store.engine_references || store.collection_references || active){++it;continue;}
         for(const auto& sibling:store.siblings)--state.stores.at(sibling.store).collection_references;
         it=state.stores.erase(it);changed=true;

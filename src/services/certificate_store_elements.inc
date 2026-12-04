@@ -1,6 +1,6 @@
 // 存放區元素序列化與系統存放區管理（由 windows_certificates.cpp 的 invoke_certificate 引入）：
 // - CertSerializeCertificateStoreElement／CertSerializeCRLStoreElement：context 的持久屬性＋DER，與系統存放區 Blob 相同格式。
-// - CertAddSerializedElementToStore：解析序列化元素，經 CertAddEncodedCertificateToStore／CertAddEncodedCRLToStore 加入後套用其中的屬性。
+// - CertAddSerializedElementToStore：解析序列化元素，再交由憑證、CRL 或 CTL 存放區入口處理。
 // - CertAddEncodedCertificateToSystemStoreA／W：CurrentUser 系統存放區（CERT_STORE_ADD_USE_EXISTING）。
 // - CertEnumSystemStore：預先定義的系統存放區與登錄中的存放區；CertEnumPhysicalStore：每個系統存放區的 .Default 實體存放區。
 // - CertRegisterSystemStore／CertUnregisterSystemStore：建立或刪除系統存放區的登錄機碼（刪除時連同內容）。
@@ -20,15 +20,29 @@ if(symbol=="CertSerializeCertificateStoreElement" || symbol=="CertSerializeCRLSt
     }else if(symbol=="CertAddSerializedElementToStore"){
         // (hCertStore, pbElement, cbElement, dwAddDisposition, dwFlags, dwContextTypeFlags, pdwContextType, ppvContext)
         if(u32(4))throw CertificateError{0x80070057};const auto element=parse_store_element(blob_pointer(arg(1),u32(2)));
-        const unsigned kind=element.type==32?1U:element.type==33?2U:3U;if(!(u32(5)&(1U<<kind)))throw CertificateError{0x80092004};if(kind==3)throw CertificateError{50};
+        const unsigned kind=element.type-31;
+        if(!(u32(5)&(1U<<kind)))throw CertificateError{0x80092004};
         if(arg(6))memory.store(GuestAddress{arg(6)},32,0);if(arg(7))memory.store(GuestAddress{arg(7)},bits,0);
+        if(kind==3){
+            const auto context=add_ctl_to_store(arg(0),u32(3),element.der,element.properties,arg(7)!=0);
+            if(arg(6))memory.store(GuestAddress{arg(6)},32,kind);
+            if(arg(7))memory.store(GuestAddress{arg(7)},bits,context);
+            arg.return_to(state,1);
+            return std::nullopt;
+        }
         GuestScratch scratch(*this,memory,state);const auto data=scratch.allocate(element.der.size()),slot=scratch.allocate(8);if(!data || !slot)throw CertificateError{8};
         memory.write(GuestAddress{data},element.der);memory.store(GuestAddress{slot},bits,0);
-        const auto added=nested_service(state,memory,"crypt32.dll",kind==1?"CertAddEncodedCertificateToStore":"CertAddEncodedCRLToStore",{arg(0),1,data,element.der.size(),arg(3),slot})&UINT32_MAX;
+        const auto* add=kind==1?"CertAddEncodedCertificateToStore":"CertAddEncodedCRLToStore";
+        const auto added=nested_service(state,memory,"crypt32.dll",add,{arg(0),1,data,element.der.size(),arg(3),slot})&UINT32_MAX;
         if(!added)throw CertificateError{last_error_};const auto context=memory.load(GuestAddress{slot},bits);
-        auto& table=kind==1?certs.contexts:certs.crl_contexts;if(const auto found=table.find(context);found!=table.end()){auto& properties=certs.properties.at(found->second.property_identity);for(const auto& [id,value]:element.properties)properties[id]=value;}
+        auto& table=kind==1?certs.contexts:certs.crl_contexts;
+        if(const auto found=table.find(context);found!=table.end()){
+            auto& properties=certs.properties.at(found->second.property_identity);
+            for(const auto& [id,value]:element.properties)properties[id]=value;
+        }
         if(arg(6))memory.store(GuestAddress{arg(6)},32,kind);
-        if(arg(7))memory.store(GuestAddress{arg(7)},bits,context);else(void)nested_service(state,memory,"crypt32.dll",kind==1?"CertFreeCertificateContext":"CertFreeCRLContext",{context});
+        if(arg(7))memory.store(GuestAddress{arg(7)},bits,context);
+        else (void)nested_service(state,memory,"crypt32.dll",kind==1?"CertFreeCertificateContext":"CertFreeCRLContext",{context});
         result=1;
     }else if(symbol.starts_with("CertAddEncodedCertificateToSystemStore")){
         // (szCertStoreName, pbCertEncoded, cbCertEncoded)

@@ -57,7 +57,12 @@ void WindowsServices::poll_debug_memory(GuestMemory& memory,unsigned millisecond
     for(auto& event:events){
         if(event.kind==debugger::TransportEvent::Kind::Connected)continue;
         if(event.kind==debugger::TransportEvent::Kind::Disconnected){
-            if(channel.target && channel.target->peer==event.peer)channel.target->disconnected=true;
+            if(channel.target && channel.target->peer==event.peer){
+                // 控制程序結束：KillOnExit（預設）時停止本程序；DebugSetProcessKillOnExit(FALSE) 則與 DebugActiveProcessStop 相同解除偵錯，
+                // 停在事件中的執行緒以未處理繼續。
+                if(channel.target->kill_on_close)channel.target->disconnected=true;
+                else {channel.target.reset();(void)process_debugger::self(memory,peb_base_,runtime_.network.external_io);notify_concurrency_changed();}
+            }
             if(channel.active.contains(event.peer.connection))channel.disconnected.insert(event.peer.connection);
             std::erase_if(channel.replies,[&](const auto& item){return item.first.first==event.peer.connection;});
             continue;

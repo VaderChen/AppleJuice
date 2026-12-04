@@ -2,6 +2,7 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include "ldap_api.hpp"
+#include "cryptnet_ldap.hpp"
 #include <algorithm>
 #include <cstring>
 #include <functional>
@@ -13,6 +14,7 @@
 #ifdef X64ARM_HAS_LDAP
 #include <ldap.h>
 #include <lber.h>
+#include <netdb.h>
 #include <sasl/sasl.h>
 #endif
 
@@ -87,6 +89,7 @@ struct LdapCursor {
 }
 struct LdapState {
     std::map<std::uint64_t,std::shared_ptr<LdapConnection>> connections;
+    std::map<std::uint64_t,std::pair<std::uint64_t,std::shared_ptr<LdapConnection>>> certificate_stores;
     std::map<std::uint64_t,std::shared_ptr<LdapMessage>> messages;
     struct Entry {LDAPMessage* native{};std::shared_ptr<LdapMessage> message;};
     std::map<std::uint64_t,Entry> entries;
@@ -107,6 +110,141 @@ struct LdapPagedSearch {
     std::uint32_t page_time_limit{},total_size_limit{};std::string cookie;bool finished{};std::uint32_t total{};int pending{-1};
 };
 #endif
+LdapCertificateResult WindowsServices::lookup_ldap_certificates(const LdapCertificateRequest& request){
+    LdapCertificateResult result;
+#ifndef X64ARM_HAS_LDAP
+    (void)request;
+    result.error=50;
+#else
+    if(!runtime_.network.external_io){result.error=50;return result;}
+    LDAPURLDesc* raw_url=nullptr;
+    if(request.url.find('\0')!=request.url.npos || request.url.find("%00")!=request.url.npos){result.error=87;return result;}
+    const auto parsed=ldap_url_parse(request.url.c_str(),&raw_url);
+    std::unique_ptr<LDAPURLDesc,decltype(&ldap_free_urldesc)> url(raw_url,ldap_free_urldesc);
+    if(parsed || !url || !url->lud_scheme || std::string_view(url->lud_scheme)!="ldap" || url->lud_next ||
+       url->lud_port<1 || url->lud_port>65535 || url->lud_crit_exts){
+        result.error=parsed==LDAP_URL_ERR_MEM?8U:87U;return result;
+    }
+    const auto scope=url->lud_scope<0?LDAP_SCOPE_BASE:url->lud_scope;
+    if(scope>LDAP_SCOPE_SUBTREE || (request.base_only && scope!=LDAP_SCOPE_BASE)){result.error=87;return result;}
+    if(request.sign){result.error=1312;return result;}
+    const std::string host=url->lud_host?url->lud_host:"";
+    if((host.empty() && !request.session) || host.find_first_of("/ ?#@\\\r\n\t%")!=host.npos){result.error=87;return result;}
+    if(request.parse_only)return result;
+    auto connection=std::make_shared<LdapConnection>();
+    const auto milliseconds=request.timeout?request.timeout:15000U;
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(milliseconds);
+    const auto remaining=[&]{
+        const auto microseconds=std::max<std::int64_t>(1,std::chrono::duration_cast<std::chrono::microseconds>(deadline-std::chrono::steady_clock::now()).count());
+        return timeval{static_cast<decltype(timeval::tv_sec)>(microseconds/1000000),static_cast<decltype(timeval::tv_usec)>(microseconds%1000000)};
+    };
+    if(request.session){
+        if(!ldap_ || !ldap_->connections.contains(request.session)){result.error=6;return result;}
+        connection=ldap_->connections.at(request.session);
+    }else{
+        const auto port=std::to_string(url->lud_port);
+        std::string locator="ldap://"+(host.find(':')==host.npos?host:"["+host+"]")+":"+port;
+        if(request.ipv4_only){
+            addrinfo hints{};hints.ai_family=AF_INET;hints.ai_socktype=SOCK_STREAM;hints.ai_flags=AI_NUMERICHOST;
+            addrinfo* raw_addresses=nullptr;
+            if(getaddrinfo(host.c_str(),port.c_str(),&hints,&raw_addresses)){
+                hints.ai_flags=0;
+                const auto absolute=host.ends_with('.')?host:host+".";
+                if(getaddrinfo(absolute.c_str(),port.c_str(),&hints,&raw_addresses)){result.error=8250;return result;}
+            }
+            std::unique_ptr<addrinfo,decltype(&freeaddrinfo)> addresses(raw_addresses,freeaddrinfo);
+            locator.clear();
+            for(auto* address=addresses.get();address && locator.size()<4096;address=address->ai_next){
+                std::array<char,NI_MAXHOST> numeric{};
+                if(!getnameinfo(address->ai_addr,static_cast<socklen_t>(address->ai_addrlen),numeric.data(),
+                                static_cast<socklen_t>(numeric.size()),nullptr,0,NI_NUMERICHOST)){
+                    if(!locator.empty())locator+=' ';
+                    locator+="ldap://"+std::string(numeric.data())+":"+port;
+                }
+            }
+            if(locator.empty()){result.error=8250;return result;}
+        }
+        const auto opened=ldap_initialize(&connection->native,locator.c_str());
+        if(opened){result.ldap_error=ldap_status(opened);return result;}
+        const int version=LDAP_VERSION3;
+        auto budget=remaining();
+        if(ldap_set_option(connection->native,LDAP_OPT_PROTOCOL_VERSION,&version) ||
+           ldap_set_option(connection->native,LDAP_OPT_REFERRALS,LDAP_OPT_OFF) ||
+           ldap_set_option(connection->native,LDAP_OPT_NETWORK_TIMEOUT,&budget) ||
+           ldap_set_option(connection->native,LDAP_OPT_TIMEOUT,&budget)){
+            result.error=87;return result;
+        }
+        if(request.credentials){
+            berval secret{request.password.size(),const_cast<char*>(request.password.data())};
+            const auto status=ldap_sasl_bind_s(connection->native,request.username.c_str(),LDAP_SASL_SIMPLE,&secret,nullptr,nullptr,nullptr);
+            if(status){result.ldap_error=ldap_status(status);return result;}
+        }
+    }
+    if(std::chrono::steady_clock::now()>=deadline){result.error=1460;return result;}
+    auto* native=connection->native;
+    const auto base=url->lud_dn?url->lud_dn:"";
+    const auto filter=url->lud_filter?url->lud_filter:"(objectClass=*)";
+    std::array<std::string,7> defaults{"userCertificate;binary","cACertificate;binary","certificateRevocationList;binary",
+        "authorityRevocationList;binary","deltaRevocationList;binary","certificateTrustList","crossCertificatePair;binary"};
+    std::array<char*,8> default_attributes{};
+    if(request.store)for(std::size_t i=0;i<defaults.size();++i)default_attributes[i]=defaults[i].data();
+    auto** attributes=url->lud_attrs?url->lud_attrs:request.store?default_attributes.data():nullptr;
+    auto budget=remaining();
+    LDAPMessage* raw_message=nullptr;
+    const auto status=ldap_search_ext_s(native,base,scope,filter,attributes,0,nullptr,nullptr,&budget,4096,&raw_message);
+    std::unique_ptr<LDAPMessage,decltype(&ldap_msgfree)> message(raw_message,ldap_msgfree);
+    if(status){result.ldap_error=ldap_status(status);return result;}
+    if(!message)return result;
+    std::uint32_t index=0;
+    std::size_t bytes=0;
+    for(auto* entry=ldap_first_entry(native,message.get());entry;entry=ldap_next_entry(native,entry),++index){
+        BerElement* cursor=nullptr;
+        auto* attribute=ldap_first_attribute(native,entry,&cursor);
+        const auto free_cursor=[](BerElement* value){ber_free(value,0);};
+        std::unique_ptr<BerElement,decltype(free_cursor)> attributes_cursor(cursor,free_cursor);
+        for(;attribute;attribute=ldap_next_attribute(native,entry,cursor)){
+            std::unique_ptr<char,decltype(&ldap_memfree)> name(attribute,ldap_memfree);
+            std::unique_ptr<berval*,decltype(&ldap_value_free_len)> values(ldap_get_values_len(native,entry,name.get()),ldap_value_free_len);
+            for(auto** value=values.get();value && *value;++value){
+                const auto size=(*value)->bv_len;
+                const auto name_length=std::char_traits<char>::length(name.get());
+                if(result.values.size()>=16384 || name_length>1024 || size>request.byte_limit-bytes){
+                    result.error=223;result.values.clear();return result;
+                }
+                bytes+=size;
+                std::vector<std::uint8_t> data;
+                if(size){const auto* first=reinterpret_cast<const std::uint8_t*>((*value)->bv_val);data.assign(first,first+size);}
+                result.values.push_back({index,name.get(),std::move(data)});
+            }
+        }
+    }
+#endif
+    return result;
+}
+
+void WindowsServices::retain_ldap_store_session(std::uint64_t store,std::uint64_t session){
+#ifdef X64ARM_HAS_LDAP
+    ldap_->certificate_stores.insert_or_assign(store,std::pair{session,ldap_->connections.at(session)});
+#else
+    (void)store;(void)session;
+#endif
+}
+
+void WindowsServices::release_ldap_store_session(GuestState& state,GuestMemory& memory,std::uint64_t store){
+#ifdef X64ARM_HAS_LDAP
+    if(!ldap_)return;
+    auto owner=ldap_->certificate_stores.extract(store);
+    if(owner.empty())return;
+    const auto& [session,connection]=owner.mapped();
+    const auto found=ldap_->connections.find(session);
+    if(found!=ldap_->connections.end() && found->second==connection){
+        (void)nested_service(state,memory,"wldap32.dll","ldap_unbind_s",{session});
+    }
+#else
+    (void)state;(void)memory;(void)store;
+#endif
+}
+
 std::optional<std::uint32_t> WindowsServices::invoke_ldap(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& descriptor){
     const WindowsCall arg(state,memory,descriptor);const auto name=ldap_api::canonical(descriptor.symbol);
     const bool pointer_result=name.starts_with("ldap_init") || name.starts_with("ldap_err2string") || name=="ldap_first_entry" || name=="ldap_next_entry" || name.starts_with("ldap_get_dn") || name.starts_with("ldap_get_values_len") || name.starts_with("ldap_first_attribute") || name.starts_with("ldap_next_attribute");

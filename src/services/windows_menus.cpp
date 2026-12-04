@@ -480,7 +480,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_menu(GuestState& state,Gues
         else if(!where)fail(1456);
         else if((arg(3) && !gui_.bitmaps.contains(arg(3))) || (arg(4) && !gui_.bitmaps.contains(arg(4))))fail(6);
         else {auto& item=gui_.menus.at(where->first)[where->second];item.unchecked_bitmap=arg(3);item.checked_bitmap=arg(4);result=1;}
-    }else if(symbol=="DestroyMenu"){destroy_menu(gui_,arg(0));result=1;}
+    }else if(symbol=="DestroyMenu"){
+        destroy_menu(gui_,arg(0));result=1;
+        if(accessible_){
+            start_callbacks(state,memory,{{resolve("internal-accessible","AccProps.Reap").value,{}}},Continuation::Return,result);
+            return std::nullopt;
+        }
+    }
     else if(symbol=="GetMenuContextHelpId")result=gui_.menu_info[arg(0)].help_id;
     else if(symbol=="SetMenuContextHelpId"){gui_.menu_info[arg(0)].help_id=d(1);result=1;}
     else if(symbol=="GetMenuInfo" || symbol=="SetMenuInfo" || symbol=="NtUserThunkedMenuInfo"){

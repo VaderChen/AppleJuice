@@ -14,6 +14,7 @@
 #include "gdi_driver_surfaces.hpp"
 #include "kmt_primary_surface.hpp"
 #include "windows_icm_store.hpp"
+#include "windows_locale_data.hpp"
 #include <unicode/utf8.h>
 #include <unicode/uchar.h>
 #include <algorithm>
@@ -265,8 +266,9 @@ std::shared_ptr<KmtPrimarySurface> WindowsServices::kmt_desktop_primary(const st
 }
 std::shared_ptr<RasterSurface> WindowsServices::raster_for_target(GuestMemory& memory,std::uint64_t hdc,std::uint64_t bitmap_handle,bool writing){
     const auto context=gui_.contexts.find(hdc);
+    if(context!=gui_.contexts.end() && context->second.information)return {};
     constexpr std::uint64_t screen_dc=0x10000000U;
-    if(!bitmap_handle && context!=gui_.contexts.end() && !context->second.information && (hdc==screen_dc || context->second.display)){
+    if(!bitmap_handle && context!=gui_.contexts.end() && (hdc==screen_dc || context->second.display)){
         // CreateDC(DISPLAY) 與 GetDC(NULL) 指向同一個沙箱主顯示表面。
         const auto area=gui_screen_area();
         const auto width=static_cast<std::uint32_t>(area[2]-area[0]),height=static_cast<std::uint32_t>(area[3]-area[1]);
@@ -455,6 +457,8 @@ std::span<const WindowsServiceDescriptor> gdi_service_descriptors(){
         {"win32u.dll","NtGdiCreateBitmap",5,0,0,0xf},{"win32u.dll","NtGdiCreateCompatibleBitmap",3,0,0,6},
         {"win32u.dll","NtGdiCreateDIBSection",9,0,0,0x74},
         {"win32u.dll","NtGdiEngCreateBitmap",5,1,0,0x0e},
+        {"win32u.dll","NtGdiEngComputeGlyphSet",3,0,0,7},{"win32u.dll","NtGdiUMPDEngFreeUserMem",1},
+        {"gdi32.dll","EngComputeGlyphSet",3,0,0,7},{"gdi32.dll","EngFreeMem",1},
         {"win32u.dll","NtGdiEngLockSurface",1},{"win32u.dll","NtGdiEngUnlockSurface",1},
         {"win32u.dll","NtGdiEngDeleteSurface",1},{"win32u.dll","NtGdiEngEraseSurface",3,0,0,4},
         {"win32u.dll","NtGdiEngCopyBits",6},
@@ -480,6 +484,7 @@ std::span<const WindowsServiceDescriptor> gdi_service_descriptors(){
         {"win32u.dll","NtGdiSelectBitmap",2},{"win32u.dll","NtGdiSelectBrush",2},
         {"win32u.dll","NtGdiSelectPen",2},{"win32u.dll","NtGdiSelectFont",2},
         {"win32u.dll","NtGdiGetDCforBitmap",1},{"win32u.dll","NtGdiDeleteObjectApp",1},
+        {"win32u.dll","NtGdiOpenDCW",9,0,0,0x38},{"win32u.dll","NtGdiMakeInfoDC",2,0,0,2},
         {"win32u.dll","NtGdiCreateSolidBrush",2,0,0,1},{"win32u.dll","NtGdiCreateHatchBrushInternal",3,0,0,7},
         {"win32u.dll","NtGdiCreatePatternBrushInternal",3,0,0,6},{"win32u.dll","NtGdiGetObjectBitmapHandle",2},
         {"gdi32.dll","GetBitmapBits",3},{"gdi32.dll","SetBitmapBits",3},{"gdi32.dll","CreateBrushIndirect",1},
@@ -508,7 +513,8 @@ std::span<const WindowsServiceDescriptor> gdi_service_descriptors(){
 #include "windows_gdi_gradient_raster.inc"
 #include "windows_gdi_driver_surface.inc"
 std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
-    if(service.symbol.starts_with("NtGdiEng") || service.symbol.starts_with("NtGdiCLIPOBJ_") ||
+    if(service.symbol=="EngComputeGlyphSet" || service.symbol=="EngFreeMem" || service.symbol=="NtGdiUMPDEngFreeUserMem" ||
+       service.symbol.starts_with("NtGdiEng") || service.symbol.starts_with("NtGdiCLIPOBJ_") ||
        service.symbol.starts_with("NtGdiPATHOBJ_") || service.symbol.starts_with("NtGdiXLATEOBJ_"))
         return invoke_gdi_driver_surface(state,memory,service);
     const WindowsCall arg(state,memory,service);auto symbol=service.symbol;const auto d=[&](unsigned i){return static_cast<std::uint32_t>(arg(i));};const auto si=[&](unsigned i){return std::bit_cast<std::int32_t>(d(i));};std::uint64_t result=0;
@@ -568,8 +574,37 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
     if(symbol=="NtGdiGetDCforBitmap"){
         if(gui_.bitmaps.contains(arg(0))){
             for(const auto& [handle,context]:gui_.contexts){
-                if(context.bitmap==arg(0)){result=handle;break;}
+                if(!context.information && context.bitmap==arg(0)){result=handle;break;}
             }
+        }
+        arg.return_to(state,result);
+        return std::nullopt;
+    }
+    if(symbol=="NtGdiMakeInfoDC"){
+        const auto handle=arg(0);
+        const auto context=gui_.contexts.find(handle);
+        const bool set=d(1)!=0;
+        if(context==gui_.contexts.end())last_error_=6;
+        else if(handle==0x10000000U || context->second.display || window!=gui_.windows.end() ||
+                is_printer_dc(handle) || gui_.emf_recorders.contains(handle))last_error_=50;
+        else if(set){
+            if(context->second.information)last_error_=87;
+            else if(flush_gdi_batch(memory)){
+                gdi_driver_surfaces(processes_,true)->temporary_information_dcs.emplace(handle,context->second.bitmap);
+                context->second.bitmap=0;
+                context->second.information=true;
+                result=1;
+            }
+        }else{
+            if(auto* objects=gdi_driver_surfaces(processes_)){
+                auto saved=objects->temporary_information_dcs.extract(handle);
+                if(saved){
+                    context->second.bitmap=saved.mapped();
+                    context->second.information=false;
+                    result=1;
+                }
+            }
+            if(!result)last_error_=87;
         }
         arg.return_to(state,result);
         return std::nullopt;
@@ -586,11 +621,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
         symbol=operations[d(4)];
     }
 #include "gdi_palette_handlers.inc"
-    const bool uses_dc=symbol!="GdiFlush" && symbol!="GdiGetBatchLimit" && symbol!="GdiSetBatchLimit" && symbol!="CreateBrushIndirect" && symbol!="CreateHatchBrush" && symbol!="CreatePatternBrush" && symbol!="CreateBitmap" && symbol!="CreateDIBSection" && symbol!="CreatePen" && symbol!="DeleteObject" && symbol!="TranslateCharsetInfo" && symbol!="CreateDCA" && symbol!="CreateDCW" && symbol!="CreateICA" && symbol!="CreateICW" && symbol!="CreateCompatibleDC" && symbol!="DeleteDC" && symbol!="GetBitmapBits" && symbol!="SetBitmapBits";
+    const bool native_open=symbol=="NtGdiOpenDCW";
+    const bool uses_dc=!native_open && symbol!="GdiFlush" && symbol!="GdiGetBatchLimit" && symbol!="GdiSetBatchLimit" && symbol!="CreateBrushIndirect" && symbol!="CreateHatchBrush" && symbol!="CreatePatternBrush" && symbol!="CreateBitmap" && symbol!="CreateDIBSection" && symbol!="CreatePen" && symbol!="DeleteObject" && symbol!="TranslateCharsetInfo" && symbol!="CreateDCA" && symbol!="CreateDCW" && symbol!="CreateICA" && symbol!="CreateICW" && symbol!="CreateCompatibleDC" && symbol!="DeleteDC" && symbol!="GetBitmapBits" && symbol!="SetBitmapBits";
     // 非 HDC 參數、未知 handle 與 DeleteDC 使用局部狀態，不能讓查詢製造有效 DC。
     GuiDc unused_dc;auto existing_dc=gui_.contexts.find(arg(0));
     if(uses_dc && known_dc && existing_dc==gui_.contexts.end())existing_dc=gui_.contexts.try_emplace(arg(0)).first;
     auto& dc=uses_dc && known_dc?existing_dc->second:unused_dc;
+    if(dc.information && (symbol=="SetPixel" || symbol=="GetPixel")){
+        last_error_=6;arg.return_to(state,UINT32_MAX);return std::nullopt;
+    }
     if(window!=gui_.windows.end() && !gui_.dc_objects.contains(arg(0))) {dc.color=window->second.text_color;dc.mode=window->second.background_mode;}
     const bool formatted_text=symbol.starts_with("DrawText") || symbol=="DrawShadowText";
     const bool text_calculation=formatted_text && (d(4)&0x400U) && (symbol.starts_with("DrawTextEx") || !(d(4)&0x80U));
@@ -1097,15 +1136,75 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
             for(unsigned i=0;i<4;++i){info[4+i]=static_cast<std::uint8_t>(page>>(8*i));info[24+i]=static_cast<std::uint8_t>(found->csb>>(8*i));}
             memory.write(GuestAddress{arg(1)},info);result=1;
         }
-    }else if(symbol=="CreateDCA" || symbol=="CreateDCW" || symbol=="CreateICA" || symbol=="CreateICW"){
-        const auto text=[&](std::uint64_t pointer){auto value=pointer?(symbol.ends_with('W')?read_utf16(memory,GuestAddress{pointer}):ansi_to_utf16(read_ansi(memory,pointer))):std::u16string{};for(auto& c:value)if(c>=u'A' && c<=u'Z')c=static_cast<char16_t>(c+32);return value;};
-        const auto driver=text(arg(0)),device=text(arg(1));
-        if((driver.empty() || driver==u"winspool") && device==u"win64 pdf")result=create_printer_dc(memory,arg(3),symbol.ends_with('W'),symbol.starts_with("CreateIC"));
+    }else if(native_open || symbol=="CreateDCA" || symbol=="CreateDCW" || symbol=="CreateICA" || symbol=="CreateICW"){
+        const auto fail=[&](std::uint32_t error){last_error_=error;arg.return_to(state,0);return std::optional<std::uint32_t>{};};
+        const auto fold=[](std::u16string value){for(auto& c:value)if(c>=u'A' && c<=u'Z')c=static_cast<char16_t>(c+32);return value;};
+        const auto text=[&](std::uint64_t pointer){return pointer?fold(symbol.ends_with('W')?read_utf16(memory,GuestAddress{pointer}):ansi_to_utf16(read_ansi(memory,pointer))):std::u16string{};};
+        constexpr std::uint32_t direct=0,compatible=1,information=2;
+        const unsigned unit=x86_?4U:8U;
+        const auto bits=static_cast<std::uint8_t>(unit*8);
+        const auto counted=[&](std::uint64_t address){
+            if(!address)return std::u16string{};
+            const auto size=memory.load(GuestAddress{address},16),maximum=memory.load(GuestAddress{address+2},16);
+            const auto buffer=memory.load(GuestAddress{address+unit},bits);
+            if((size&1U) || size>maximum || (size && !buffer))throw std::invalid_argument("GDI 裝置名稱長度不合法");
+            auto value=size?read_utf16_counted(memory,GuestAddress{buffer},size/2):std::u16string{};
+            if(value.find(u'\0')!=value.npos)throw std::invalid_argument("GDI 裝置名稱含有內嵌終止字元");
+            return value;
+        };
+        const auto mode=arg(native_open?1:3);
+        const auto kind=native_open?d(3):symbol.starts_with("CreateIC")?information:direct;
+        const auto driver=native_open?(d(4)?std::u16string{u"display"}:std::u16string{u"winspool"}):text(arg(0));
+        std::u16string device,port;
+        const auto pdev=native_open?arg(8):0;
+        try{
+            if(kind>information)return fail(87);
+            device=native_open?fold(counted(arg(0))):text(arg(1));
+            if(native_open)port=counted(arg(2));
+            if(pdev)memory.check(GuestAddress{pdev},unit,Access::Write);
+        }catch(const std::invalid_argument&){return fail(87);}
+        if((driver.empty() || driver==u"winspool") && device==u"win64 pdf"){
+            if(kind==compatible)return fail(87);
+            if(native_open && arg(7)){
+                const auto address=arg(7);
+                memory.check(GuestAddress{address},unit*6,Access::Read);
+                const auto name=memory.load(GuestAddress{address+unit},bits);
+                if(name && fold(read_utf16(memory,GuestAddress{name}))!=u"win64 pdf")return fail(1797);
+            }
+            if(native_open)result=create_printer_dc(memory,mode,true,kind==information,arg(6),port);
+            else result=create_printer_dc(memory,mode,symbol.ends_with('W'),kind==information);
+        }
         else if(driver.empty() && device.empty())last_error_=87;
-        else if((driver.empty() || driver==u"display" || driver==u"\\\\.\\display1") && (device.empty() || device==u"\\\\.\\display1")){
-            result=gui_.next_object++;gui_.contexts[result]={};gui_.contexts[result].display=true;
-            gui_.contexts[result].information=symbol.starts_with("CreateIC");
+        else if((driver.empty() || driver==u"display" || driver==u"\\\\.\\display1") &&
+                (device.empty() || device==u"\\\\.\\display1" || (native_open && device==u"display"))){
+            if(native_open && (arg(6) || arg(7)))return fail(87);
+            if(native_open && mode){
+                const auto size=memory.load(GuestAddress{mode+68},16);
+                if(size<188 || memory.load(GuestAddress{mode+70},16))return fail(87);
+                memory.check(GuestAddress{mode},size,Access::Read);
+                GuestScratch scratch(*this,memory,state);
+                const auto current=scratch.allocate(220);
+                if(!current)return fail(8);
+                memory.store(GuestAddress{current+68},16,220);
+                if(!nested_service(state,memory,"user32.dll","EnumDisplaySettingsExW",{0,UINT32_MAX,current,0}))return fail(50);
+                const auto fields=memory.load(GuestAddress{mode+72},32);
+                if(fields&~UINT64_C(0x207c00a0))return fail(50);
+                for(const auto [flag,offset,width]:std::array<std::array<unsigned,3>,8>{{
+                    {0x20,76,64},{0x80,84,32},{0x20000000,88,32},{0x40000,168,32},
+                    {0x80000,172,32},{0x100000,176,32},{0x200000,180,32},{0x400000,184,32}}}){
+                    if(!(fields&flag))continue;
+                    const auto value=memory.load(GuestAddress{mode+offset},static_cast<std::uint8_t>(width));
+                    if(flag==0x400000 && value<=1)continue;
+                    if(value!=memory.load(GuestAddress{current+offset},static_cast<std::uint8_t>(width)))return fail(50);
+                }
+            }
+            const auto handle=gui_.next_object;
+            auto& context=gui_.contexts.try_emplace(handle).first->second;
+            context.display=kind!=compatible;
+            context.information=kind==information;
+            result=gui_.next_object++;
         }else last_error_=50;
+        if(result && pdev)memory.store(GuestAddress{pdev},bits,0);
     }else if(symbol=="CreateCompatibleDC"){if(arg(0) && !known_dc)last_error_=6;else{result=gui_.next_object++;gui_.contexts[result]={};}}
     else if(symbol=="CreateCompatibleBitmap"){
         const bool native=service.symbol=="NtGdiCreateCompatibleBitmap";
@@ -1132,7 +1231,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
                     }
                 }
             }else{
-                const bool device=!arg(0) || dc.display || is_printer_dc(arg(0)) || window!=gui_.windows.end();
+                // GetDC(NULL) 的螢幕 DC（0x10000000）也是顯示裝置；當成記憶體 DC 會建出單色點陣圖，
+                // VCL 等以螢幕 DC 建暫存畫布再 StretchBlt 的圖片會被轉成黑白。
+                const bool device=!arg(0) || arg(0)==0x10000000U || dc.display || is_printer_dc(arg(0)) || window!=gui_.windows.end();
                 const auto depth=selected!=gui_.bitmaps.end()?selected->second.bits_per_pixel:device?32U:1U;
                 auto bitmap=gdi_ddb(d(1),d(2),static_cast<std::uint16_t>(depth));
                 if(selected!=gui_.bitmaps.end()){
@@ -1143,7 +1244,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
             }
         }
     }else if(symbol=="DeleteDC"){
-        delete_printer_dc(arg(0));discard_metafile_recorder(arg(0));result=erase_gui_dc(arg(0));gui_.dc_objects.erase(arg(0));gui_.saved_contexts.erase(arg(0));}
+        delete_printer_dc(arg(0));discard_metafile_recorder(arg(0));result=erase_gui_dc(arg(0));gui_.dc_objects.erase(arg(0));gui_.saved_contexts.erase(arg(0));
+        if(auto* objects=gdi_driver_surfaces(processes_))objects->temporary_information_dcs.erase(arg(0));}
     else if(symbol=="DeleteObject" && ((arg(0)>=0xb006 && arg(0)<=0xb008) || arg(0)==0xb013))result=1;
     else if(symbol=="DeleteObject" &&
             (arg(0)-gui_system_brush_base<=gui_system_color_count || arg(0)-gui_system_pen_base<gui_system_color_count)){
@@ -1157,7 +1259,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
         const bool in_use=std::any_of(gui_.contexts.begin(),gui_.contexts.end(),[&](const auto& entry){return selected(entry.second);}) || std::any_of(gui_.saved_contexts.begin(),gui_.saved_contexts.end(),[&](const auto& entry){return std::any_of(entry.second.begin(),entry.second.end(),selected);});
         const auto driver_surfaces=gdi_driver_surfaces(processes_);
         const bool driver_locked=driver_surfaces && driver_surfaces->bitmaps.contains(arg(0)) && driver_surfaces->bitmaps.at(arg(0)).locks;
-        if(in_use || brush_owned || driver_locked){last_error_=170;}
+        if(in_use || brush_owned || driver_locked || (driver_surfaces && driver_surfaces->holds_bitmap(arg(0)))){last_error_=170;}
         else {const auto pen=gui_.pen_definitions.find(arg(0));
             if(pen!=gui_.pen_definitions.end()){
                 if(pen->second.pattern_brush && !nested_service(state,memory,"gdi32.dll","DeleteObject",{pen->second.pattern_brush})){arg.return_to(state,0);return std::nullopt;}
@@ -1192,9 +1294,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
     else if(symbol=="SelectObject" || symbol.starts_with("NtGdiSelect")){
         const bool generic=symbol=="SelectObject";
         if(!known_dc)last_error_=6;
-        else if((is_printer_dc(arg(0)) || dc.display || window!=gui_.windows.end()) && (gui_.bitmaps.contains(arg(1)) || arg(1)==0xb015))last_error_=50;
+        else if((is_printer_dc(arg(0)) || dc.display || dc.information || window!=gui_.windows.end()) && (gui_.bitmaps.contains(arg(1)) || arg(1)==0xb015))last_error_=50;
         else if((generic || symbol=="NtGdiSelectBitmap") && (gui_.bitmaps.contains(arg(1)) || arg(1)==0xb015)){
-            if(arg(1)!=0xb015 && std::any_of(gui_.contexts.begin(),gui_.contexts.end(),[&](const auto& entry){return entry.first!=arg(0) && entry.second.bitmap==arg(1);})){last_error_=170;}
+            const auto* driver=gdi_driver_surfaces(processes_);
+            if(arg(1)!=0xb015 && ((driver && driver->holds_bitmap(arg(1))) ||
+                std::any_of(gui_.contexts.begin(),gui_.contexts.end(),[&](const auto& entry){return entry.first!=arg(0) && entry.second.bitmap==arg(1);})))last_error_=170;
             else {result=dc.bitmap?dc.bitmap:0xb015;dc.bitmap=arg(1);}
         }
         else if((generic || symbol=="NtGdiSelectFont") && (gui_.fonts.contains(arg(1)) || (arg(1)>=0xb00a && arg(1)<=0xb011 && arg(1)!=0xb00f))){result=dc.font;dc.font=arg(1);gui_.dc_objects[arg(0)]=arg(1);}
@@ -1414,7 +1518,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
            symbol!="GetDeviceGammaRamp" && symbol!="SetDeviceGammaRamp" &&
            symbol!="PolyPatBlt" && symbol!="GradientFill" && symbol!="GdiGradientFill" && symbol!="NtGdiDrawStream" &&
            symbol!="NtGdiCreateDIBSection" && symbol!="CreateDIBSection" && symbol!="GetBitmapBits" && symbol!="SetBitmapBits" &&
-           symbol!="SetBitmapDimensionEx" && symbol!="GetBitmapDimensionEx" && symbol!="SetBrushOrgEx")throw;
+           symbol!="SetBitmapDimensionEx" && symbol!="GetBitmapDimensionEx" && symbol!="SetBrushOrgEx" && symbol!="NtGdiOpenDCW")throw;
         last_error_=998;result=0;
     }catch(const std::bad_alloc&){last_error_=8;result=(symbol=="GetPixel" || symbol=="SetPixel")?UINT32_MAX:0;}
     if(trace_gdi_calls())std::fprintf(stderr,"[gdi-result] unix=%.6f pid=%llu thread=%llu action=%.*s result=%llx error=%u\n",trace_gdi_time(),static_cast<unsigned long long>(process_id()),static_cast<unsigned long long>(threads_.current),static_cast<int>(symbol.size()),symbol.data(),static_cast<unsigned long long>(result),last_error_);

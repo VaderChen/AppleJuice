@@ -5,6 +5,7 @@
 #include "x64arm/windows_transform.hpp"
 #include "rounded_region.hpp"
 #include "gui_paint_region.hpp"
+#include "service_callback_task.hpp"
 #include <algorithm>
 
 namespace x64arm {
@@ -33,6 +34,30 @@ std::span<const WindowsServiceDescriptor> graphics_compat_service_descriptors() 
     };
     return table;
 }
+
+bool WindowsServices::copy_window_client_to_dc(GuestMemory& memory,std::uint64_t handle,std::uint64_t dc){
+    const auto found=gui_.windows.find(handle);
+    if(found==gui_.windows.end() || found->second.display_affinity)return false;
+    if(!gui_.contexts.contains(dc) && !gui_.dc_objects.contains(dc) &&
+       !(dc>=0x10000000U && gui_.windows.contains(dc-0x10000000U)))return false;
+    const auto& window=found->second;
+    std::shared_ptr<RasterSurface> source;
+    if(window.width && window.height && window.layered_stride==window.width &&
+       window.layered_pixels.size()==std::uint64_t{window.width}*window.height)
+        source=raster_surface(memory,0x10000000U+handle,false);
+    if(!source && native_gui_)
+        if(const auto image=native_gui_->capture_client(handle))
+            source=make_hardware_raster(image->width,image->height,image->pixels);
+    if(!source)return false;
+    gui_.contexts.try_emplace(dc);
+    const auto destination=raster_surface(memory,dc);
+    if(!destination)return false;
+    const GuiRect rectangle{0,0,static_cast<std::int32_t>(source->width()),static_cast<std::int32_t>(source->height())};
+    destination->blit(*source,rectangle,rectangle,gui_.contexts.at(dc),UINT32_MAX);
+    return true;
+}
+
+#include "windows_print_message.inc"
 
 void WindowsServices::clear_layered_content(std::uint64_t handle){
     const auto found=gui_.windows.find(handle);if(found==gui_.windows.end() || found->second.layered_pixels.empty())return;
@@ -81,20 +106,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_graphics_compat(GuestState&
         }
         const auto frame=gui_frame_insets(window);
         if(!(flags&1U) && (frame.left || frame.top || frame.right || frame.bottom))return done(50);
-        try{
-            std::shared_ptr<RasterSurface> source;
-            // 分層視窗的內容已由 UpdateLayeredWindow 保存，可直接複製到輸出 DC。
-            if(has_layer)
-                source=raster_surface(memory,0x10000000U+arg(0),false);
-            if(!source && native_gui_){
-                if(const auto image=native_gui_->capture_client(arg(0)))source=make_hardware_raster(image->width,image->height,image->pixels);
-            }
-            if(!source)return done(50);
-            gui_.contexts.try_emplace(arg(1));
-            const auto destination=raster_surface(memory,arg(1));if(!destination)return done(50);
-            const auto rectangle=std::array<std::int32_t,4>{0,0,static_cast<std::int32_t>(source->width()),static_cast<std::int32_t>(source->height())};
-            destination->blit(*source,rectangle,rectangle,gui_.contexts.at(arg(1)),UINT32_MAX);return done(0);
-        }catch(const std::bad_alloc&){return done(8);}catch(const std::runtime_error&){return done(50);}
+        try{return done(copy_window_client_to_dc(memory,arg(0),arg(1))?0U:50U);}
+        catch(const std::bad_alloc&){return done(8);}catch(const std::runtime_error&){return done(50);}
     }else if(symbol=="UpdateLayeredWindow" || symbol=="UpdateLayeredWindowIndirect" || symbol=="NtUserUpdateLayeredWindow"){
         const auto done=[&](std::uint32_t error){if(error)last_error_=error;arg.return_to(state,error?0:1);return std::optional<std::uint32_t>{};};
         const auto window=gui_.windows.find(arg(0));if(window==gui_.windows.end())return done(1400);
@@ -399,7 +412,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_graphics_compat(GuestState&
             } else if(symbol.starts_with("GetWindowLong") || symbol.starts_with("SetWindowLong")) {
                 const auto index=static_cast<std::int32_t>(arg(1));
                 const bool set=symbol.starts_with("Set"),wide=symbol.ends_with("W");
-                if((x86_ && index==-4) || index==-16 || index==-20)return invoke_gui(state,memory,{"user32.dll",set?(wide?"SetWindowLongPtrW":"SetWindowLongPtrA"):(wide?"GetWindowLongPtrW":"GetWindowLongPtrA"),set?3U:2U});
+                if((x86_ && (index==-4 || index==-8)) || index==-16 || index==-20)return invoke_gui(state,memory,{"user32.dll",set?(wide?"SetWindowLongPtrW":"SetWindowLongPtrA"):(wide?"GetWindowLongPtrW":"GetWindowLongPtrA"),set?3U:2U});
                 const auto value=set?static_cast<std::uint32_t>(arg(2)):0;
                 if(x86_ && window.dialog && index==4) {
                     auto& procedure=index==4?window.dialog_proc:window.procedure;result=procedure;

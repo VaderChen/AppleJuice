@@ -11,6 +11,7 @@
 #include "wave_device_message.hpp"
 #include "pcm_wave_format.hpp"
 #include "x64arm/audio_channels.hpp"
+#include "diagnostic_output.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -47,7 +48,7 @@ constexpr std::uint32_t pointer_error=0x80004003U,invalid=0x80070057U,no_interfa
 constexpr Guid unknown{0,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
 constexpr Guid factory_iid{1,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
 constexpr Guid float_format{3,0,0,0,0,0,0x10,0,0x80,0,0,0xaa,0,0x38,0x9b,0x71};
-enum Kind:unsigned {Enumerator,Collection,Device,Endpoint,Properties,Client,Render,Clock,Volume,SessionControl,Client2,Activation,Factory};
+enum Kind:unsigned {Enumerator,Collection,Device,Endpoint,Properties,Client,Render,Clock,Volume,SessionControl,Client2,Activation,Factory,SimpleVolume};
 constexpr Guid interfaces[]{
     {0xd2,0x64,0x56,0xa9,0x14,0x96,0x35,0x4f,0xa7,0x46,0xde,0x8d,0xb6,0x36,0x17,0xe6},
     {0xbe,0xa1,0xd7,0x0b,0x1a,0x7a,0xdb,0x44,0x83,0x97,0xcc,0x53,0x92,0x38,0x7b,0x5e},
@@ -60,7 +61,8 @@ constexpr Guid interfaces[]{
     {0x87,0x48,0x01,0x93,0x2d,0x24,0x68,0x40,0x8a,0x15,0xcf,0x5e,0x93,0xb9,0x0f,0xe3},
     {0x99,0xa5,0xb1,0xf4,0x66,0x72,0x19,0x43,0xa8,0xca,0xe7,0x0a,0xcb,0x11,0xe8,0xcd},
     {0xcd,0x78,0x67,0x72,0x0a,0xf6,0xda,0x4e,0x82,0xde,0xe4,0x76,0x10,0xcd,0x78,0xaa},
-    {0x78,0x2d,0xa2,0x72,0xe4,0xcd,0x1d,0x43,0xb8,0xcc,0x84,0x3a,0x71,0x19,0x9b,0x6d},factory_iid};
+    {0x78,0x2d,0xa2,0x72,0xe4,0xcd,0x1d,0x43,0xb8,0xcc,0x84,0x3a,0x71,0x19,0x9b,0x6d},factory_iid,
+    {0x98,0x54,0xce,0x87,0xd6,0x68,0xe5,0x44,0x92,0x15,0x6d,0xa4,0x7e,0xf8,0x83,0xd8}};
 struct Method {std::string_view name;unsigned args;std::uint32_t wide{},narrow{};};
 constexpr Method common[]={{"QueryInterface",3},{"AddRef",1},{"Release",1}};
 constexpr Method enumerator[]={{"E_EnumAudioEndpoints",4,0,6},{"E_GetDefaultAudioEndpoint",4,0,6},{"E_GetDevice",3},{"E_Register",2},{"E_Unregister",2}};
@@ -76,7 +78,8 @@ constexpr Method clock_methods[]={{"C_GetFrequency",2},{"C_GetPosition",3},{"C_G
 constexpr Method volume[]={{"V_GetChannelCount",2},{"V_SetChannelVolume",3,0,2},{"V_GetChannelVolume",3,0,2},{"V_SetAllVolumes",3,0,2},{"V_GetAllVolumes",3,0,2}};
 constexpr Method session_control[]={{"S_GetState",2},{"S_GetDisplayName",2},{"S_SetDisplayName",3},{"S_GetIconPath",2},{"S_SetIconPath",3},{"S_GetGroupingParam",2},{"S_SetGroupingParam",3},{"S_Register",2},{"S_Unregister",2}};
 constexpr Method factory[]={{"F_CreateInstance",4},{"F_LockServer",2,0,2}};
-std::span<const Method> methods(Kind k){switch(k){case Enumerator:return enumerator;case Collection:return collection;case Device:return device;case Endpoint:return endpoint;case Properties:return properties;case Client:return client;case Client2:return client2;case Activation:return activation;case Render:return render;case Clock:return clock_methods;case Volume:return volume;case SessionControl:return session_control;case Factory:return factory;}return {};}
+constexpr Method simple_volume[]={{"SV_SetMasterVolume",3},{"SV_GetMasterVolume",2},{"SV_SetMute",3,0,2},{"SV_GetMute",2}};
+std::span<const Method> methods(Kind k){switch(k){case Enumerator:return enumerator;case Collection:return collection;case Device:return device;case Endpoint:return endpoint;case Properties:return properties;case Client:return client;case Client2:return client2;case Activation:return activation;case Render:return render;case Clock:return clock_methods;case Volume:return volume;case SessionControl:return session_control;case Factory:return factory;case SimpleVolume:return simple_volume;}return {};}
 // 舊版固定 ID；WinMM 的 DRV_QUERYFUNCTIONINSTANCEID 仍回傳它，視為系統預設播放端點的別名。
 constexpr std::u16string_view legacy_device_id=wave::output_id;
 struct Property {Guid guid;std::uint32_t pid;};
@@ -99,6 +102,7 @@ struct Session {
     std::u16string display,icon;Guid grouping{};
     std::vector<std::weak_ptr<Stream>> streams;
     std::set<std::uint64_t> notifications;
+    float volume{1};bool muted{};
     std::uint32_t state{2};unsigned controls{};
 };
 struct Stream {
@@ -116,6 +120,12 @@ struct Stream {
         // 診斷視窗內客體送出 PCM 的峰值（0～1）與非零取樣框數，確認遊戲內確實有聲（不是只看沒欠載）。
         double peak{};std::uint64_t nonzero{};} stats;
 };
+void apply_stream_volume(Stream& stream){
+    auto& pcm=*stream.pcm;
+    const auto* session=stream.session.get();
+    pcm.left=pcm.right=session?(session->muted?0:session->volume):1;
+    pcm.channel_gains=stream.volumes;
+}
 // 共用模式緩衝的最小引擎週期數（預設 5，約 50 ms）：單核執行時音訊執行緒補資料常晚 20～40 ms，3 週期（30 ms）
 // 會規律斷音（DQ3 遊戲內第一條串流欠載窗 24→2）。X64ARM_WASAPI_MIN_PERIODS 供同引擎對照。
 std::uint64_t wasapi_min_periods(){static const std::uint64_t value=[] {const auto* v=std::getenv("X64ARM_WASAPI_MIN_PERIODS");
@@ -177,7 +187,7 @@ std::span<const WindowsServiceDescriptor> wasapi_service_descriptors(){
         std::vector<WindowsServiceDescriptor> result{{"mmdevapi.dll","DllRegisterServer",0},{"mmdevapi.dll","DllUnregisterServer",0},
             {"mmdevapi.dll","DllGetClassObject",3},{"mmdevapi.dll","DllCanUnloadNow",0},{"mmdevapi.dll","ActivateAudioInterfaceAsync",5},{"audioses.dll","DllGetClassObject",3},{"audioses.dll","DllCanUnloadNow",0},{"internal-wasapi","ActivateWorker",1},{"internal-wasapi","ActivateReady",1}};
         for(const auto& m:common)result.push_back({"internal-wasapi",m.name,m.args,m.wide,0,m.narrow});
-        for(unsigned k=0;k<=Factory;++k)for(const auto& m:methods(static_cast<Kind>(k)))result.push_back({"internal-wasapi",m.name,m.args,m.wide,0,m.narrow});
+        for(unsigned k=0;k<=SimpleVolume;++k)for(const auto& m:methods(static_cast<Kind>(k)))result.push_back({"internal-wasapi",m.name,m.args,m.wide,0,m.narrow});
         return result;
     }();return table;
 }
@@ -215,7 +225,7 @@ void WindowsServices::poll_wasapi(){
             if(!s.stats.last_report.time_since_epoch().count())s.stats.last_report=now;
             else if(now-s.stats.last_report>=std::chrono::seconds(2)){
                 auto& p=*s.pcm;
-                std::fprintf(stderr,"wasapi_stats pid=%d stream=%p clock=%llu releases=%llu frames=%llu events=%llu max_release_gap_ms=%.1f max_event_gap_ms=%.1f starved_frames=%llu starved_runs=%llu padding=%zu capacity=%u catchup_events=%llu thread=%llu priority=%d base_priority=%d multimedia=%d peak=%.4f nonzero_frames=%llu unix_ms=%lld\n",
+                diagnostic_output::print("wasapi_stats pid=%d stream=%p clock=%llu releases=%llu frames=%llu events=%llu max_release_gap_ms=%.1f max_event_gap_ms=%.1f starved_frames=%llu starved_runs=%llu padding=%zu capacity=%u catchup_events=%llu thread=%llu priority=%d base_priority=%d multimedia=%d peak=%.4f nonzero_frames=%llu unix_ms=%lld\n",
                     static_cast<int>(::getpid()),static_cast<const void*>(&s),static_cast<unsigned long long>(s.clock_frames),static_cast<unsigned long long>(s.stats.releases),
                     static_cast<unsigned long long>(s.stats.frames),static_cast<unsigned long long>(s.stats.events),s.stats.max_release_gap,s.stats.max_event_gap,
                     static_cast<unsigned long long>(p.starved_frames-s.stats.starved),static_cast<unsigned long long>(p.starved_runs-s.stats.runs),
@@ -303,11 +313,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
     const auto callback=[&](std::uint64_t object,unsigned slot,std::vector<std::uint64_t> values){
         callbacks.push_back({foreign_method(object,slot),std::move(values)});
     };
-    const auto notify=[&](const std::shared_ptr<Session>& session,unsigned slot,const std::vector<std::uint64_t>& values){
+    const auto notify=[&](const std::shared_ptr<Session>& session,unsigned slot,const std::vector<std::uint64_t>& values,std::uint32_t floating=0){
         if(!session->controls)return;
         // 先固定整批 listener 引用，再開始通知，避免重入改變後續 callback 的生命週期。
         for(const auto p:session->notifications)callback(p,1,{p});
-        for(const auto p:session->notifications){std::vector<std::uint64_t> args{p};args.insert(args.end(),values.begin(),values.end());callback(p,slot,std::move(args));}
+        for(const auto p:session->notifications){std::vector<std::uint64_t> args{p};args.insert(args.end(),values.begin(),values.end());callback(p,slot,std::move(args));callbacks.back().floating_arguments=floating;}
         for(const auto p:session->notifications)callback(p,2,{p});
     };
     const auto update_session=[&](const std::shared_ptr<Session>& session){
@@ -393,6 +403,36 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
                 check(arg(1),4);out(2);
                 if(!object->ready)result=0x8000000eU;
                 else {put(arg(1),object->activation_result);if(object->activated){auto activated=bridge.objects.at(object->activated).object;if(activated->refs==UINT32_MAX)throw std::bad_alloc{};++activated->refs;put(arg(2),object->activated,bits);}}
+            }else if(kind==SimpleVolume){
+                auto& session=*object->session;
+                if(name=="SV_GetMasterVolume")put(arg(1),std::bit_cast<std::uint32_t>(session.volume));
+                else if(name=="SV_GetMute")put(arg(1),session.muted);
+                else if(name=="SV_SetMasterVolume" || name=="SV_SetMute"){
+                    float gain=session.volume;
+                    bool muted=session.muted;
+                    if(name=="SV_SetMute")muted=d(1)!=0;
+                    else{
+                        auto word=d(1);
+                        if(!x86_){word=0;for(unsigned b=0;b<4;++b)word|=static_cast<std::uint32_t>(state.xmm[1][b])<<(8*b);}
+                        gain=std::bit_cast<float>(word);
+                        if(!std::isfinite(gain) || gain<0 || gain>1)result=invalid;
+                    }
+                    if(!result && (gain!=session.volume || muted!=session.muted)){
+                        if(session.controls && !session.notifications.empty()){
+                            if(arg(2)){
+                                const auto context=guid(arg(2));
+                                event_data=allocate_heap(memory,16);if(!event_data)throw std::bad_alloc{};
+                                memory.write(GuestAddress{event_data},context);
+                            }
+                            notify(object->session,5,{std::bit_cast<std::uint32_t>(gain),muted,event_data},2U);
+                        }
+                        session.volume=gain;session.muted=muted;
+                        for(const auto& weak:session.streams)if(const auto stream=weak.lock();stream && !stream->closed){
+                            std::lock_guard lock(stream->pcm->mutex);
+                            apply_stream_volume(*stream);
+                        }
+                    }
+                }else result=invalid;
             }else if(kind==SessionControl){
                 auto& session=*object->session;
                 if(name=="S_GetState")put(arg(1),session.state);
@@ -517,7 +557,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
                         const auto data=allocate_heap(memory,frames*f->align);if(!data)throw std::bad_alloc{};
                         try{pcm.channels=f->channels;pcm.channel_mask=f->channel_mask;pcm.bits=f->bits;pcm.floating=f->floating;pcm.rate=pcm.frequency=f->rate;pcm.streaming=true;s.output=audio::open_output(s.pcm,s.device);}catch(const std::runtime_error&){(void)free_heap(memory,data,state);result=0x8889000fU;}
                         if(!result){s.data=data;s.capacity=static_cast<std::uint32_t>(frames);s.format=*f;s.flags=d(2);s.initialized=true;s.observed_frames=pcm.rendered_frames;s.session=std::move(session);s.session->streams.push_back(object->stream);
-                            trace_audio_event("initialize",&s,f->rate);update_session(s.session);
+                            apply_stream_volume(s);trace_audio_event("initialize",&s,f->rate);update_session(s.session);
                             if(audio_stats_enabled())std::fprintf(stderr,"wasapi_init pid=%d stream=%p rate=%u channels=%u bits=%u flags=0x%x requested_hns=%llu period_hns=%llu capacity=%u\n",
                                 static_cast<int>(::getpid()),static_cast<const void*>(&s),f->rate,f->channels,f->bits,d(2),static_cast<unsigned long long>(arg(3)),
                                 static_cast<unsigned long long>(arg(4)),s.capacity);}
@@ -540,11 +580,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
                 else if(name=="A_Reset"){if(s.started)result=not_stopped;else if(s.locked)result=operation_pending;else {pcm.pcm.clear();pcm.cursor=0;s.clock_frames=s.event_origin_frames=s.event_periods=0;}}
                 else if(name=="A_GetService"){
                     out(2);const auto iid=guid(arg(1));Kind service_kind=Factory;
-                    for(Kind k:{Render,Clock,Volume,SessionControl})if(iid==interfaces[k])service_kind=k;
+                    for(Kind k:{Render,Clock,Volume,SessionControl,SimpleVolume})if(iid==interfaces[k])service_kind=k;
                     if(service_kind==Factory)result=no_interface;
-                    else if(service_kind==SessionControl){
-                        auto control=std::make_shared<Object>();control->canonical=SessionControl;control->session=s.session;
-                        const auto p=create(control,SessionControl);++s.session->controls;put(arg(2),p,bits);
+                    else if(service_kind==SessionControl || service_kind==SimpleVolume){
+                        auto control=std::make_shared<Object>();control->canonical=service_kind;control->session=s.session;
+                        const auto p=create(control,service_kind);if(service_kind==SessionControl)++s.session->controls;put(arg(2),p,bits);
                     }else put(arg(2),make(service_kind,object->stream),bits);
                 }else if(name=="R_GetBuffer"){
                     out(2);if(s.locked)result=out_of_order;else if(d(1)>s.capacity-wasapi_padding(s))result=too_large;
@@ -607,7 +647,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
                     else if(name=="V_GetAllVolumes"){check(arg(2),d(1)*4);for(unsigned i=0;i<d(1);++i)put(arg(2)+i*4,std::bit_cast<std::uint32_t>(s.volumes[i]));}
                     else {auto levels=s.volumes;for(unsigned i=0;i<d(1);++i){levels[i]=std::bit_cast<float>(static_cast<std::uint32_t>(memory.load(GuestAddress{arg(2)+i*4},32)));if(!std::isfinite(levels[i]) || levels[i]<0 || levels[i]>1)result=invalid;}if(!result)s.volumes=levels;}
                 }else result=invalid;
-                pcm.left=pcm.right=1;pcm.channel_gains=s.volumes;
+                apply_stream_volume(s);
             }else result=invalid;
         }
     }catch(const PointerError&){result=pointer_error;}catch(const MemoryFault&){result=pointer_error;}catch(const std::bad_alloc&){result=0x8007000eU;}

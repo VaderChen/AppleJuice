@@ -13,7 +13,14 @@ if(name=="MFCreateMediaSession"){
     const auto type=copy_media_type(arg(0));const auto p=make(mf::Activate);auto activate=object(p,mf::Activate);
     activate->identifier=4;activate->output_type=type;activate->callback=arg(1);hold(arg(1));put(arg(2),p,bits);
 }else if(name=="MFCreateAudioRendererActivate"){
-    out(arg(0));const auto p=make(mf::Activate);object(p,mf::Activate)->identifier=5;put(arg(0),p,bits);
+    out(arg(0));const auto p=make(mf::Activate);object(p,mf::Activate)->identifier=mf::audio_renderer_activation;put(arg(0),p,bits);
+}else if(name=="MFCreateVideoRendererActivate"){
+    out(arg(1));
+    const auto p=make(mf::Activate);
+    const auto activation=object(p,mf::Activate);
+    activation->identifier=mf::video_renderer_activation;
+    activation->render_window=arg(0);
+    put(arg(1),p,bits);
 }else if(name=="MFPutWorkItem" || name=="MFPutWorkItem2" || name=="MFPutWorkItemEx" || name=="MFPutWorkItemEx2"){
     // 工作佇列共用 MF 工作執行緒，由 poll_media_foundation 派送；Invoke 不在呼叫端執行緒重入。
     // 標準佇列（MFASYNC_CALLBACK_QUEUE_*）或仍有參照的使用者佇列；其他識別碼回報 MF_E_INVALID_WORKQUEUE。
@@ -32,7 +39,10 @@ if(name=="MFCreateMediaSession"){
 }else if(name=="SessionPump"){
     session_pump(object(arg(0),mf::Session),arg(0));
 }else if(name=="SessionPumpDone"){
-    auto target=object(arg(0),mf::Session);target->poll_queued=false;if(target->closed)session_teardown(target);session_sync_job(target);
+    auto target=object(arg(0),mf::Session);target->poll_queued=false;
+    if(target->closed)session_teardown(target);
+    else if(std::exchange(target->session->close_notification_pending,false))session_post(target,106);
+    session_sync_job(target);
 }else if(name=="SessionDeliver"){
     auto target=object(arg(0),mf::Session);target->event_dispatching=false;if(!target->closed)deliver(arg(0),target);session_sync_job(target);
 }

@@ -1,10 +1,13 @@
 #include "ansi_codepage.hpp"
+#include "chm_archive.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_paths.hpp"
 #include "x64arm/unicode.hpp"
 
 namespace x64arm {
+#include "windows_htmlhelp.inc"
 std::optional<std::uint32_t> WindowsServices::invoke_winhelp(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if(service.family=="hhctrl.ocx")return invoke_htmlhelp(state,memory,service);
     const WindowsCall arg(state,memory,service);
     const auto done=[&](std::uint32_t error){if(error)last_error_=error;arg.return_to(state,error?0U:1U);return std::optional<std::uint32_t>{};};
     if(!runtime_.network.external_io)throw HostCallFault("比較模式不允許 WinHelp 原生視窗 I/O");

@@ -123,7 +123,7 @@ std::span<const WindowsServiceDescriptor> ntdll_pure_service_descriptors(){
         // 程序與執行緒狀態
         {"ntdll.dll","RtlGetSuiteMask",0},{"ntoskrnl.exe","RtlGetSuiteMask",0},
         {"ntdll.dll","RtlGetNtProductType",1},{"ntdll.dll","RtlGetNtGlobalFlags",0},{"ntdll.dll","RtlIsCurrentProcess",1},{"ntdll.dll","RtlIsCurrentThread",1},
-        {"ntdll.dll","RtlSetLastWin32ErrorAndNtStatusFromNtStatus",1,0,0,0x1},
+        {"ntdll.dll","RtlSetLastWin32ErrorAndNtStatusFromNtStatus",1,0,0,0x1},{"kernel32.dll","BaseSetLastNTError",1,0,0,0x1},
     };return table;
 }
 namespace {
@@ -838,9 +838,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_pure(GuestState& stat
             const auto handle=arg(0);if(handle==(x86_?UINT32_MAX-1U:UINT64_MAX-1U))return done(1);
             return done(thread_id(handle)==threads_.current?1U:0U);
         }
-        if(name=="RtlSetLastWin32ErrorAndNtStatusFromNtStatus"){
+        if(name=="RtlSetLastWin32ErrorAndNtStatusFromNtStatus" || name=="BaseSetLastNTError"){
+            // BaseSetLastNTError 與 ntdll 版相同：轉換後的 Win32 錯誤寫入 last error、NTSTATUS 寫入 LastStatusValue，另回傳轉換結果。
             const auto error=nested_service(state,memory,"ntdll.dll","RtlNtStatusToDosError",{u32(0)});
-            threads_.items.at(threads_.current).last_native_status=u32(0);last_error_=static_cast<std::uint32_t>(error);return done(0);
+            threads_.items.at(threads_.current).last_native_status=u32(0);last_error_=static_cast<std::uint32_t>(error);
+            return done(name=="BaseSetLastNTError"?static_cast<std::uint32_t>(error):0U);
         }
     }catch(const std::bad_alloc&){return done(status_no_memory);}
     throw HostCallFault("未知的 ntdll 純運算服務");

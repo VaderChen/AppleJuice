@@ -12,7 +12,7 @@ struct DwmThumbnail {
     bool visible{}, client_only{};
 };
 struct DwmIconicThumbnail {
-    bool forced{}, supplied{}, frame{}, dock_visible{};
+    bool forced{}, supplied{}, frame{}, dock_visible{}, disallow_peek{};
     std::uint32_t requested_width{}, requested_height{};
     std::optional<GuiBitmap> image;
 
@@ -43,7 +43,15 @@ struct DwmThumbnails {
     std::map<std::uint64_t, DwmThumbnail> entries;
     std::map<std::uint64_t,DwmIconicThumbnail> iconic;
     std::chrono::steady_clock::time_point last_refresh{};
+    std::uint64_t preview_thumbnail{};
+    bool preview_requested{};
 };
+
+inline bool dwm_valid_preview_bitmap(const GuiBitmap& bitmap, std::uint32_t width, std::uint32_t height) {
+    return bitmap.bits_per_pixel==32 && bitmap.width && bitmap.height &&
+        bitmap.width<=width && bitmap.height<=height &&
+        bitmap.pixels.size()==std::uint64_t{bitmap.width}*bitmap.height;
+}
 // 程序結束時一併釋放註冊；客體控制代碼不跨程序共用。
 DwmThumbnails* dwm_thumbnails(std::shared_ptr<ProcessState>&, bool create = false);
 
@@ -60,5 +68,9 @@ public:
     virtual void hide_thumbnail(std::uint64_t id) = 0;
     virtual void present_thumbnail(std::uint64_t id, const DwmThumbnail&, const SharedWindowInfo&,
                                    DwmThumbnailSource, bool desktop_destination, const GuiBitmap* pixels) = 0;
+    virtual std::uint64_t hovered_thumbnail() const = 0;
+    virtual void hide_live_preview() = 0;
+    virtual void present_live_preview(std::uint64_t id, std::uint64_t source, const GuiBitmap&,
+                                      std::optional<std::array<std::int32_t,2>> client_offset, bool frame) = 0;
 };
 }

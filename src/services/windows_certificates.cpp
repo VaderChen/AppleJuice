@@ -10,9 +10,16 @@
 #include "sandbox_certificate_roots.hpp"
 #include "certificate_pfx.hpp"
 #include "certificate_keys.hpp"
+#include "certificate_strong_policy.hpp"
 #include "cng_asymmetric.hpp"
 #include "ncrypt_key_store.hpp"
 #include "x64arm/private_key_store.hpp"
+#include "windows_file_url.hpp"
+#include "crypto_text.hpp"
+#include "http_proxy_configuration.hpp"
+#include "cryptnet_cancel.hpp"
+#include "cryptnet_ldap.hpp"
+#include "x64arm/url_cache.hpp"
 #include <algorithm>
 #include <chrono>
 #include <openssl/x509.h>
@@ -20,6 +27,9 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pkcs7.h>
+#include <openssl/pem.h>
+#include <openssl/ocsp.h>
+#include <curl/curl.h>
 #include <set>
 #include <cstdlib>
 #include <filesystem>
@@ -161,7 +171,7 @@ std::u16string certificate_name(X509* cert,std::uint32_t type,std::uint32_t flag
 
 bool certificate_blob_property(std::uint32_t id){
     if(id>=0x8000 && id<=0xffff)return true;
-    switch(id){case 3:case 4:case 9:case 11:case 12:case 13:case 15:case 19:case 20:case 21:case 23:case 24:case 25:case 26:case 28:case 29:case 30:case 64:case 65:case 70:case 76:case 80:case 81:case 82:case 107:return true;default:return false;}
+    switch(id){case 3:case 4:case 9:case 11:case 12:case 13:case 15:case 19:case 20:case 21:case 23:case 24:case 25:case 26:case 28:case 29:case 30:case 64:case 65:case 68:case 70:case 76:case 80:case 81:case 82:case 85:case 107:return true;default:return false;}
 }
 std::vector<std::uint8_t> certificate_digest(std::span<const std::uint8_t> input,const EVP_MD* algorithm){
     if(!algorithm)throw CertificateError{50};std::vector<std::uint8_t> output(EVP_MAX_MD_SIZE);unsigned count=0;
@@ -203,7 +213,16 @@ std::vector<std::uint8_t> message_content(PKCS7* message){
     // PKCS7 的 d 是 tagged union；已知的巢狀訊息不能當作 ASN1_TYPE 讀取。
     switch(OBJ_obj2nid(inner->type)){
     case NID_pkcs7_signed:case NID_pkcs7_enveloped:case NID_pkcs7_signedAndEnveloped:case NID_pkcs7_digest:case NID_pkcs7_encrypted:throw CertificateError{50};
-    default:if(inner->d.other)return encoded(inner->d.other,i2d_ASN1_TYPE);
+    default:
+        if(inner->d.other){
+            if(inner->d.other->type!=V_ASN1_OCTET_STRING)return encoded(inner->d.other,i2d_ASN1_TYPE);
+            const auto* octets=inner->d.other->value.octet_string;
+            const auto size=ASN1_STRING_length(octets);
+            if(size<0)throw CertificateError{0x8009310b};
+            if(!size)return {};
+            const auto* data=ASN1_STRING_get0_data(octets);
+            return {data,data+size};
+        }
     }
     throw CertificateError{50};
 }
@@ -232,8 +251,9 @@ CertificatePacket message_parameter(bool x86,PKCS7* message,std::uint32_t kind,s
     const auto certificate_count=certificates?sk_X509_num(certificates):0,crl_count=crls?sk_X509_CRL_num(crls):0;
     if(kind==11 || kind==13){value(static_cast<unsigned>(kind==11?certificate_count:crl_count));return packet;}
     if(kind==12 || kind==14){if(index>=static_cast<unsigned>(kind==12?certificate_count:crl_count))throw CertificateError{0x80091008};packet.data(kind==12?encoded(sk_X509_value(certificates,static_cast<int>(index)),i2d_X509):encoded(sk_X509_CRL_value(crls,static_cast<int>(index)),i2d_X509_CRL));return packet;}
-    if(kind<6 || kind>10)throw CertificateError{50};
+    if(kind!=28 && (kind<6 || kind>10))throw CertificateError{50};
     if(index>=static_cast<unsigned>(signer_count))throw CertificateError{0x80091008};auto* signer=sk_PKCS7_SIGNER_INFO_value(signers,static_cast<int>(index));
+    if(kind==28){packet.data(encoded(signer,i2d_PKCS7_SIGNER_INFO));return packet;}
     if(kind==8){packet.reserve(3*unit);packet.algorithm(0,signer->digest_alg);return packet;}
     if(kind==9 || kind==10){packet.reserve(2*unit);message_attributes(packet,0,kind==9?signer->auth_attr:signer->unauth_attr);return packet;}
     auto serial=asn1_content(encoded(signer->issuer_and_serial->serial,i2d_ASN1_INTEGER));std::reverse(serial.begin(),serial.end());
@@ -312,6 +332,54 @@ std::vector<std::vector<std::uint8_t>> message_crls(PKCS7* message){
     for(int i=0;i<count;++i)result.push_back(encoded(sk_X509_CRL_value(message->d.sign->crl,i),i2d_X509_CRL));return result;
 }
 #include "crypt_message_sign.inc"
+#include "certificate_ctl_native_verify.inc"
+#include "cryptnet_url_data.inc"
+#include "cryptnet_transfer.inc"
+#include "cryptnet_ldap_objects.inc"
+#include "crypt_oid_registry_values.inc"
+bool is_ctl_message(const PKCS7* message){
+    return PKCS7_type_is_signed(message) && message->d.sign && message->d.sign->contents &&
+        oid_name(message->d.sign->contents->type)==ctl_content_oid;
+}
+SignedMessage decode_ctl_message(std::span<const std::uint8_t> bytes){
+    auto message=decode_message(bytes);
+    if(!is_ctl_message(message.get()))throw CertificateError{13};
+    return message;
+}
+auto ctl_signer_ids(PKCS7* message){
+    std::vector<std::pair<std::vector<std::uint8_t>,std::vector<std::uint8_t>>> identities;
+    const auto* signers=PKCS7_get_signer_info(message);
+    const auto count=signers?sk_PKCS7_SIGNER_INFO_num(signers):0;
+    if(count>4096)throw CertificateError{8};
+    for(int i=0;i<count;++i){
+        const auto* signer=sk_PKCS7_SIGNER_INFO_value(signers,i)->issuer_and_serial;
+        auto serial=asn1_content(encoded(signer->serial,i2d_ASN1_INTEGER));
+        std::reverse(serial.begin(),serial.end());
+        while(serial.size()>1 && !serial.back())serial.pop_back();
+        identities.emplace_back(encoded(signer->issuer,i2d_X509_NAME),std::move(serial));
+    }
+    std::sort(identities.begin(),identities.end());
+    return identities;
+}
+void validate_store_element(const SerializedStoreElement& element){
+    if(element.type==32)(void)decode_certificate(element.der);
+    else if(element.type==33)(void)decode_crl(element.der);
+    else{
+        const auto parsed=decode_ctl_message(element.der);
+        (void)certificate_ctl_packet(false,0,{},message_content(parsed.get()));
+    }
+}
+std::uint64_t append_store_element(CertificateState& state,CertificateStore& store,SerializedStoreElement element){
+    const auto kind=static_cast<StoreItem>(element.type);
+    auto& items=store_items(store,kind);
+    if(items.size()>=4096)throw CertificateError{8};
+    const auto identity=store.next_identity++,property=state.next_property_identity++;
+    items.emplace(identity,std::move(element.der));
+    store_item_properties(store,kind).emplace(identity,property);
+    state.properties.emplace(property,std::move(element.properties));
+    return property;
+}
+#include "crypt_message_countersign.inc"
 std::uint32_t trust_error(int error){
     switch(error){
     case X509_V_OK:return 0;
@@ -375,11 +443,14 @@ void set_store_localized_name(CertificateStore& store,std::u16string_view name){
     if(const auto index=certificate_localized_name_index(name))store.properties[0x1000U]=utf16_bytes(certificate_localized_names[*index].second);
 }
 #include "certificate_crl_match.inc"
+#include "cryptnet_time_validation.inc"
+#include "certificate_revocation_check.inc"
 }
 void certificate_detail::refresh_store(CertificateState& state,std::uint64_t handle,bool automatic,ReadOnlyFiles& files){if(automatic)auto_resync_store(state,handle,files);else resync_store(state,handle,files);}
 std::span<const WindowsServiceDescriptor> certificate_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"crypt32.dll","CryptFindOIDInfo",3},{"crypt32.dll","CryptEnumOIDInfo",4},{"crypt32.dll","CertOIDToAlgId",1},{"crypt32.dll","CertAlgIdToOID",1},
+        {"wintrust.dll","WTHelperGetKnownUsages",2,0,0,1},
         {"crypt32.dll","CryptFindLocalizedName",1},{"crypt32.dll","CertCompareIntegerBlob",2},{"crypt32.dll","CertCompareCertificate",3},{"crypt32.dll","CertComparePublicKeyInfo",3},
         {"crypt32.dll","CertGetPublicKeyLength",2},{"crypt32.dll","CertVerifyValidityNesting",2},{"crypt32.dll","CertFindRDNAttr",2},{"crypt32.dll","CertFindAttribute",3},
         {"crypt32.dll","CertRDNValueToStrA",4},{"crypt32.dll","CertRDNValueToStrW",4},{"crypt32.dll","CertIsRDNAttrsInCertificateName",4},{"crypt32.dll","CertGetSubjectCertificateFromStore",3},
@@ -389,6 +460,25 @@ std::span<const WindowsServiceDescriptor> certificate_service_descriptors(){
         {"crypt32.dll","CertAddEncodedCertificateToSystemStoreA",3},{"crypt32.dll","CertAddEncodedCertificateToSystemStoreW",3},{"crypt32.dll","CertEnumSystemStore",4},
         {"crypt32.dll","CertEnumPhysicalStore",4},{"crypt32.dll","CertRegisterSystemStore",4},{"crypt32.dll","CertUnregisterSystemStore",2},
         {"crypt32.dll","CryptMsgOpenToEncode",6},{"crypt32.dll","CryptMsgControl",4},{"crypt32.dll","CryptSignMessage",7},{"crypt32.dll","CryptVerifyMessageSignature",7},
+        {"crypt32.dll","CryptMsgSignCTL",7,0,0,0x15},{"crypt32.dll","CryptMsgEncodeAndSignCTL",6,0,0,0x9},
+        {"crypt32.dll","CertCreateCTLContext",3,0,0,5},{"crypt32.dll","CertDuplicateCTLContext",1},
+        {"crypt32.dll","CertAddCTLContextToStore",4,0,0,4},{"crypt32.dll","CertAddEncodedCTLToStore",6,0,0,0x1a},
+        {"crypt32.dll","CertDeleteCTLFromStore",1},{"crypt32.dll","CertEnumCTLsInStore",2},
+        {"crypt32.dll","CertFindCTLInStore",6,0,0,0xe},
+        {"crypt32.dll","CertVerifyCTLUsage",7,0,0,0x13},{"cryptnet.dll","CertDllVerifyCTLUsage",7,0,0,0x13},
+        {"cryptnet.dll","CryptGetObjectUrl",8,0,0,4},{"cryptnet.dll","CryptRetrieveObjectByUrlA",9,0,0,0xc},
+        {"cryptnet.dll","CryptRetrieveObjectByUrlW",9,0,0,0xc},
+        {"cryptnet.dll","CryptGetTimeValidObject",9,0,0,0x30},{"cryptnet.dll","CryptFlushTimeValidObject",5,0,0,8},
+        {"cryptnet.dll","CryptInstallCancelRetrieval",4,0,0,4},{"cryptnet.dll","CryptUninstallCancelRetrieval",2,0,0,1},
+        {"cryptnet.dll","LdapProvOpenStore",7,0,0,0xa},
+        {"cryptnet.dll","DllRegisterServer",0},{"cryptnet.dll","DllUnregisterServer",0},
+        {"crypt32.dll","CertVerifyRevocation",7,0,0,0x17},{"cryptnet.dll","CertDllVerifyRevocation",7,0,0,0x17},
+        {"crypt32.dll","CertFreeCTLContext",1},{"crypt32.dll","CertEnumCTLContextProperties",2,0,0,2},
+        {"crypt32.dll","CertGetCTLContextProperty",4,0,0,2},{"crypt32.dll","CertSetCTLContextProperty",4,0,0,6},
+        {"crypt32.dll","CertSerializeCTLStoreElement",4,0,0,2},{"crypt32.dll","CertFindSubjectInCTL",5,0,0,0x13},
+        {"crypt32.dll","CryptMsgCountersign",4,0,0,0x6},{"crypt32.dll","CryptMsgCountersignEncoded",7,0,0,0xd},
+        {"crypt32.dll","CryptMsgVerifyCountersignatureEncoded",7,0,0,0x2a},
+        {"crypt32.dll","CryptMsgVerifyCountersignatureEncodedEx",10,0,0,0x16a},
         {"crypt32.dll","CryptVerifyDetachedMessageSignature",8},{"crypt32.dll","CryptGetMessageSignerCount",3},{"crypt32.dll","CryptGetMessageCertificates",5},
         {"crypt32.dll","CryptMsgGetAndVerifySigner",6},
         {"crypt32.dll","CryptRegisterOIDFunction",5},{"crypt32.dll","CryptUnregisterOIDFunction",3},{"crypt32.dll","CryptGetOIDFunctionValue",7},{"crypt32.dll","CryptSetOIDFunctionValue",7},
@@ -430,6 +520,36 @@ std::span<const WindowsServiceDescriptor> certificate_service_descriptors(){
         {"crypt32.dll","CertVerifyCRLTimeValidity",2},{"crypt32.dll","CertVerifyCRLRevocation",4}
     };return table;
 }
+bool WindowsServices::verify_message_countersigners(std::uint64_t message,std::uint32_t signer_index,
+                                                   std::span<const std::uint64_t> certificates) const{
+    const auto& certs=runtime_.certificates;
+    const auto found=certs.messages.find(message);
+    if(found==certs.messages.end() || !found->second.finalized)return false;
+    try{
+        auto parsed=decode_message(found->second.encoded);
+        if(!PKCS7_type_is_signed(parsed.get()))return false;
+        auto* original=message_signer_at(parsed.get(),signer_index);
+        const auto counters=message_countersignatures(original);
+        if(counters.size()!=certificates.size())return false;
+        std::vector<Certificate> inputs;
+        inputs.reserve(certificates.size());
+        for(const auto pointer:certificates){
+            const auto context=certs.contexts.find(pointer);
+            if(context==certs.contexts.end())return false;
+            inputs.push_back(decode_certificate(context->second.der));
+        }
+        for(const auto& counter:counters){
+            const auto cert=std::ranges::find_if(inputs,[&](const auto& candidate){
+                if(!candidate || !matches_signer_certificate(counter.get(),candidate.get()))return false;
+                return verify_countersigner(original,counter.get(),X509_get0_pubkey(candidate.get()))==0;
+            });
+            if(cert==inputs.end())return false;
+            cert->reset();
+        }
+        return true;
+    }catch(const CertificateError&){return false;}
+}
+
 std::uint64_t WindowsServices::create_certificate(GuestMemory& memory,const std::vector<std::uint8_t>& der,std::uint64_t store,std::uint64_t identity,std::uint64_t source_store,std::uint64_t source_identity,bool crl){
     auto& certs=runtime_.certificates;auto& contexts=crl?certs.crl_contexts:certs.contexts;
     if(contexts.size()>=4096)throw CertificateError{8};auto packet=[&](){if(crl){auto value=decode_crl(der);return crl_packet(x86_,value.get(),der,store);}auto value=decode_certificate(der);return certificate_packet(x86_,value.get(),der,store);}();
@@ -503,6 +623,27 @@ std::optional<std::uint32_t> WindowsServices::invoke_certificate(GuestState& sta
     const auto read_der=[&](std::uint32_t encoding,std::uint64_t pointer,std::uint32_t size){if((encoding&0xffff)!=1)throw CertificateError{0x80070057};if(!pointer || !size)throw CertificateError{0x8009310b};if(size>output_limit)throw CertificateError{8};std::vector<std::uint8_t> der(size);memory.read(GuestAddress{pointer},der);return der;};
     const unsigned unit=x86_?4:8;const auto bits=static_cast<std::uint8_t>(unit*8);
     const auto blob=[&](std::uint64_t address){if(!address)throw CertificateError{87};const auto size=memory.load(GuestAddress{address},32),pointer=memory.load(GuestAddress{address+unit},bits);if(size>output_limit)throw CertificateError{8};std::vector<std::uint8_t> value(static_cast<std::size_t>(size));if(size){if(!pointer)throw CertificateError{87};memory.read(GuestAddress{pointer},value);}return value;};
+    const auto query_ldap=[&](const LdapCertificateRequest& query){
+        auto response=lookup_ldap_certificates(query);
+        if(response.error)throw CertificateError{response.error};
+        if(response.ldap_error){
+            const auto code=nested_service(state,memory,"wldap32.dll","LdapMapErrorToWin32",{response.ldap_error});
+            throw CertificateError{static_cast<std::uint32_t>(code)};
+        }
+        return std::move(response.values);
+    };
+    const auto ldap_credentials=[&](LdapCertificateRequest& query,std::uint64_t address){
+        if(!address)return;
+        if(memory.load(GuestAddress{address},32)<3*unit)throw CertificateError{87};
+        const auto oid=memory.load(GuestAddress{address+unit},bits),data=memory.load(GuestAddress{address+2*unit},bits);
+        if((oid!=1 && oid!=2) || !data || memory.load(GuestAddress{data},32)<3*unit)throw CertificateError{87};
+        const auto text=[&](unsigned offset){
+            const auto pointer=memory.load(GuestAddress{data+offset},bits);
+            if(!pointer)return std::string{};
+            return oid==2?utf16_to_utf8(read_utf16(memory,GuestAddress{pointer},4096)):ansi_to_utf8(read_ansi(memory,pointer,4096));
+        };
+        query.username=text(unit);query.password=text(2*unit);query.credentials=true;
+    };
     const auto extension=[&](std::string_view oid,std::uint64_t count,std::uint64_t pointer){if(count>4096 || (count && !pointer))throw CertificateError{87};for(std::uint64_t i=0;i<count;++i){const auto entry=pointer+i*unit*4;const auto name=memory.load(GuestAddress{entry},bits);if(name && read_ansi(memory,name,1024)==oid)return entry;}return UINT64_C(0);};
     const auto public_key=[&](std::uint64_t address){
         if(!address)throw CertificateError{87};const auto oid_pointer=memory.load(GuestAddress{address},bits);if(!oid_pointer)throw CertificateError{87};const auto oid=read_ansi(memory,oid_pointer,1024);
@@ -513,11 +654,41 @@ std::optional<std::uint32_t> WindowsServices::invoke_certificate(GuestState& sta
     };
     #include "certificate_create_context.inc"
     try {
+        if(service.family=="cryptnet.dll" && (symbol=="DllRegisterServer" || symbol=="DllUnregisterServer")){
+            std::uint32_t error=0;
+            try{error=register_cryptnet_providers(symbol=="DllRegisterServer");}
+            catch(const std::bad_alloc&){error=8;}
+            const auto status=error==8?0x8007000eU:error && error<=0xffffU?0x80070000U|error:error;
+            arg.return_to(state,status);
+            return std::nullopt;
+        }
+        #include "certificate_ctl_verify_dispatch.inc"
+        #include "certificate_ctl_lifetime.inc"
+        #include "certificate_ctl_store_add.inc"
+        #include "cryptnet_oid_dispatch.inc"
+        #include "cryptnet_blob_output.inc"
+        #include "cryptnet_get_url.inc"
+        #include "cryptnet_ldap_store.inc"
+        if(symbol=="CryptInstallCancelRetrieval" || symbol=="CryptUninstallCancelRetrieval"){
+            const bool install=symbol=="CryptInstallCancelRetrieval";
+            if(u32(install?2:0) || arg(install?3:1) || (install && !arg(0)))throw CertificateError{87};
+            if(install)cryptnet_cancel::install(this,threads_.current,arg(0),arg(1));
+            else cryptnet_cancel::clear(this,threads_.current);
+            arg.return_to(state,1);
+            return std::nullopt;
+        }
+        #include "cryptnet_retrieve.inc"
+        #include "cryptnet_time_object.inc"
+        #include "certificate_revocation_dispatch.inc"
+        #include "certificate_revocation_service.inc"
+        #include "certificate_ctl_verify.inc"
         #include "crypt_oid_info.inc"
         #include "certificate_compare.inc"
         #include "certificate_public_key_info.inc"
         #include "certificate_store_elements.inc"
         #include "crypt_message_encode.inc"
+        #include "certificate_ctl_contexts.inc"
+        #include "certificate_ctl_store.inc"
         #include "crypt_oid_registry.inc"
         #include "certificate_crl_find.inc"
         #include "certificate_sign.inc"
@@ -585,7 +756,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_certificate(GuestState& sta
             CryptMessage message;message.type=u32(2);result=runtime_.allocate_wait_handle();certs.messages.emplace(result,std::move(message));
         }else if(symbol=="CryptMsgDuplicate" || symbol=="CryptMsgClose" || symbol=="CryptMsgUpdate" || symbol=="CryptMsgGetParam"){
             const auto found=certs.messages.find(arg(0));if(found==certs.messages.end())throw CertificateError{6};auto& message=found->second;
-            if(symbol=="CryptMsgClose"){if(!--message.references)certs.messages.erase(found);result=1;}
+            if(symbol=="CryptMsgClose"){
+                // CTL_CONTEXT 的借用訊息需隨內容物件釋放，重複取得的參照可以獨立關閉。
+                if(message.trust_list && message.references==1)throw CertificateError{6};
+                if(!--message.references)certs.messages.erase(found);result=1;
+            }
             else if(symbol=="CryptMsgDuplicate"){if(message.references==UINT32_MAX)throw CertificateError{8};++message.references;result=arg(0);}
             else if(symbol=="CryptMsgUpdate"){
                 if(message.finalized)throw CertificateError{0x80091001};if(u32(2)>output_limit-message.encoded.size())throw CertificateError{8};
@@ -624,8 +799,38 @@ std::optional<std::uint32_t> WindowsServices::invoke_certificate(GuestState& sta
             if(!embedded && input_size>output_limit)throw CertificateError{8};
             std::vector<std::uint8_t> input=embedded?embedded_message(input_size,read):read(0,static_cast<std::size_t>(input_size));
             std::uint32_t content=0,encoding=1;SignedMessage parsed(nullptr,PKCS7_free);std::vector<std::vector<std::uint8_t>> certificates,crls;
+            std::vector<std::uint8_t> ctl_content;
+            CertificateProperties ctl_properties;
+            std::vector<SerializedStoreElement> serialized_store;
             if(u32(2)&2){try{auto cert=decode_certificate(input);(void)cert;content=1;certificates.push_back(input);}catch(const CertificateError&){ERR_clear_error();}}
             if(!content && (u32(2)&8)){try{auto crl=decode_crl(input);(void)crl;content=3;crls.push_back(input);}catch(const CertificateError&){ERR_clear_error();}}
+            if(!content && !embedded && (u32(2)&(1U<<2))){
+                try{
+                    const auto ctl=decode_ctl_message(input);
+                    ctl_content=message_content(ctl.get());
+                    (void)certificate_ctl_packet(x86_,0,{},ctl_content);
+                    content=2;encoding=0x10001;
+                }catch(const CertificateError& error){if(error.code==8)throw;ERR_clear_error();}
+            }
+            if(!content && !embedded && (u32(2)&(1U<<6))){
+                try{
+                    auto element=parse_store_element(input);
+                    if(element.type==34){
+                        const auto ctl=decode_ctl_message(element.der);
+                        ctl_content=message_content(ctl.get());
+                        (void)certificate_ctl_packet(x86_,0,{},ctl_content);
+                        input=std::move(element.der);
+                        ctl_properties=std::move(element.properties);
+                        content=6;encoding=0x10001;
+                    }
+                }catch(const CertificateError& error){if(error.code==8)throw;ERR_clear_error();}
+            }
+            if(!content && !embedded && (u32(2)&(1U<<4)) && input.size()>=serialized_store_header.size() &&
+               std::ranges::equal(std::span(input).first(serialized_store_header.size()),serialized_store_header)){
+                serialized_store=parse_serialized_store(input);
+                for(const auto& element:serialized_store)validate_store_element(element);
+                content=4;
+            }
             if(!content && (u32(2)&0x700)){
                 auto bytes=std::move(input);
                 try{parsed=decode_message(bytes);
@@ -638,20 +843,34 @@ std::optional<std::uint32_t> WindowsServices::invoke_certificate(GuestState& sta
                 }catch(const CertificateError& error){if(error.code==8 || error.code==50)throw;throw CertificateError{0x80092009};}
             }
             if(!content)throw CertificateError{0x80092009};
+            const bool ctl=content==2 || content==6;
             if((arg(8) && certs.stores.size()>=128) || (arg(9) && parsed && certs.messages.size()>=128))throw CertificateError{8};
             std::uint64_t store_handle=0,message_handle=0,context=0;
             try {
+                std::uint64_t ctl_property=0;
                 if(arg(8)){
                     CertificateStore store;store.readonly=true;for(const auto& der:certificates){const auto identity=store.next_identity++,property=certs.next_property_identity++;store.items.emplace(identity,der);store.property_identities.emplace(identity,property);certs.properties.emplace(property,CertificateProperties{});}
                     copy_store_crls(certs,store,crls);
+                    if(ctl)ctl_property=append_store_element(certs,store,{34,input,std::move(ctl_properties)});
+                    for(auto& element:serialized_store)(void)append_store_element(certs,store,std::move(element));
                     store_handle=runtime_.allocate_wait_handle();certs.stores.emplace(store_handle,std::move(store));
                 }
                 if(arg(10) && content==1)context=create_certificate(memory,input,store_handle,store_handle?1:0);
                 if(arg(10) && content==3)context=create_certificate(memory,input,store_handle,store_handle?1:0,0,0,true);
+                if(arg(10) && ctl){
+                    const auto identity=store_handle?1U:0U;
+                    context=create_ctl(input,ctl_content,store_handle,{identity,store_handle,identity,ctl_property,&input});
+                    if(!store_handle)certs.properties.at(ctl_message(context)->second.trust_list->property_identity).swap(ctl_properties);
+                }
                 if(arg(9) && parsed){CryptMessage message;message.encoded=input;message.type=PKCS7_type_is_signed(parsed.get())?2U:1U;message.finalized=true;message_handle=runtime_.allocate_wait_handle();certs.messages.emplace(message_handle,std::move(message));}
                 if(arg(5))memory.store(GuestAddress{arg(5)},32,encoding);if(arg(6))memory.store(GuestAddress{arg(6)},32,content);if(arg(7))memory.store(GuestAddress{arg(7)},32,1);
                 if(arg(8))memory.store(GuestAddress{arg(8)},bits,store_handle);if(arg(9))memory.store(GuestAddress{arg(9)},bits,message_handle);if(arg(10))memory.store(GuestAddress{arg(10)},bits,context);result=1;
-            }catch(...){if(context)(void)free_certificate(state,memory,context,content==3);if(store_handle)certs.stores.erase(store_handle);if(message_handle)certs.messages.erase(message_handle);prune_certificate_properties();throw;}
+            }catch(...){
+                if(context){if(ctl)free_ctl(ctl_message(context));else(void)free_certificate(state,memory,context,content==3);}
+                if(store_handle)certs.stores.erase(store_handle);
+                if(message_handle)certs.messages.erase(message_handle);
+                prune_certificate_properties();throw;
+            }
         }else if(symbol=="CertCreateCertificateChainEngine"){
             if(!arg(1))throw CertificateError{87};memory.store(GuestAddress{arg(1)},bits,0);if(!arg(0))throw CertificateError{87};
             const auto size=memory.load(GuestAddress{arg(0)},32);const unsigned legacy=x86_?40:64,extended=x86_?48:80,full=x86_?52:88;
@@ -824,7 +1043,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_certificate(GuestState& sta
             const auto context=contexts.find(arg(0));if(context==contexts.end())throw CertificateError{87};auto& properties=certs.properties.at(context->second.property_identity);const auto id=u32(1);
             if(symbol.starts_with("CertEnum")){const auto next=properties.upper_bound(id);result=next==properties.end()?0:next->first;}
             else if(!id || id>65535)throw CertificateError{0x80070057};
-            else if(id==1 || id==2 || id==5 || id==6){if(crl_api)throw CertificateError{0x80070057};result=certificate_key_property(memory,arg,symbol);}
+            else if(id==1 || id==2 || id==5 || id==6){if(crl_api)throw CertificateError{0x80070057};result=certificate_key_property(memory,arg,symbol,properties);}
             else if(symbol.starts_with("CertSet")){
                 if(u32(2)&~0xc0000000U)throw CertificateError{50};if(!certificate_blob_property(id) && id!=27)throw CertificateError{50};
                 if(!arg(3))properties.erase(id);else {auto data=id==27?std::vector<std::uint8_t>(8):blob(arg(3));if(id==27)memory.read(GuestAddress{arg(3)},data);
@@ -917,13 +1136,26 @@ std::optional<std::uint32_t> WindowsServices::invoke_certificate(GuestState& sta
             memory.store(GuestAddress{arg(7)},bits,chain);result=1;
 #include "certificate_store_save_handler.inc"
         }else if(symbol=="CertOpenStore" || symbol=="CertOpenSystemStoreA" || symbol=="CertOpenSystemStoreW"){
-            const bool simple=symbol!="CertOpenStore";const auto provider=!simple && arg(0)>65535?read_ansi(memory,arg(0),128):std::string{};
+            const bool simple=symbol!="CertOpenStore";const auto& provider=store_provider;
             const bool system=simple || arg(0)==9 || arg(0)==10 || provider=="System";
             const bool memory_provider=!simple && (arg(0)==2 || provider=="Memory");
             const bool message_provider=!simple && arg(0)==1,pkcs7_provider=!simple && (arg(0)==5 || provider=="PKCS7");
+            const bool serialized_provider=!simple && (arg(0)==6 || provider=="Serialized");
             const bool collection_provider=!simple && (arg(0)==11 || provider=="Collection");
-            if(!system && !memory_provider && !message_provider && !pkcs7_provider && !collection_provider)fail(50);
+            if(!system && !memory_provider && !message_provider && !pkcs7_provider && !serialized_provider && !collection_provider)fail(50);
             else if(certs.stores.size()>=128)fail(8);
+            else if(serialized_provider){
+                if(arg(2) || (u32(3)&~0x8205U))throw CertificateError{50};
+                auto elements=parse_serialized_store(blob(arg(4)));
+                for(const auto& element:elements)validate_store_element(element);
+                CertificateStore store;store.readonly=(u32(3)&0x8000U)!=0;store.enum_archived=(u32(3)&0x200U)!=0;
+                try{
+                    for(auto& element:elements)(void)append_store_element(certs,store,std::move(element));
+                    const auto handle=runtime_.allocate_wait_handle();
+                    certs.stores.emplace(handle,std::move(store));
+                    result=handle;
+                }catch(...){prune_certificate_properties();throw;}
+            }
             else if(message_provider || pkcs7_provider){
                 if(u32(1)!=0x10001 || arg(2) || (u32(3)&~0x8205U))throw CertificateError{50};
                 std::vector<std::uint8_t> input;
@@ -933,6 +1165,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_certificate(GuestState& sta
                 CertificateStore store;store.readonly=(u32(3)&0x8000U)!=0;store.enum_archived=(u32(3)&0x200U)!=0;
                 if(message->d.sign->cert){const auto count=sk_X509_num(message->d.sign->cert);if(count>4096)throw CertificateError{8};for(int i=0;i<count;++i){const auto identity=store.next_identity++,property=certs.next_property_identity++;store.items.emplace(identity,encoded(sk_X509_value(message->d.sign->cert,i),i2d_X509));store.property_identities.emplace(identity,property);certs.properties.emplace(property,CertificateProperties{});}}
                 copy_store_crls(certs,store,message_crls(message.get()));
+                if(is_ctl_message(message.get())){
+                    (void)certificate_ctl_packet(x86_,0,{},message_content(message.get()));
+                    (void)append_store_element(certs,store,{34,std::move(input),{}});
+                }
                 result=runtime_.allocate_wait_handle();certs.stores.emplace(result,std::move(store));
             }
             else if(system){
@@ -976,10 +1212,19 @@ std::optional<std::uint32_t> WindowsServices::invoke_certificate(GuestState& sta
         }else if(symbol=="CertCloseStore"){
             const auto store=certs.stores.find(arg(0));if(store==certs.stores.end() || !store->second.references)fail(6);else if(u32(1)&~3U)fail(87);
             else {const auto handle=arg(0);--store->second.references;std::vector<std::pair<std::uint64_t,bool>> active;
+                const bool last_reference=!store->second.references;
                 for(const bool crl:{false,true})for(const auto& [pointer,context]:crl?certs.crl_contexts:certs.contexts)if(context.store==handle)active.emplace_back(pointer,crl);
-                if(u32(1)&1U){for(const auto& [pointer,crl]:active){(crl?certs.crl_contexts:certs.contexts).at(pointer).references=1;(void)free_certificate(state,memory,pointer,crl);}active.clear();}
+                std::vector<std::uint64_t> active_ctls;
+                for(const auto& [message_id,message]:certs.messages)
+                    if(message.trust_list && message.trust_list->store==handle)active_ctls.push_back(message_id);
+                if(u32(1)&1U){
+                    for(const auto& [pointer,crl]:active){(crl?certs.crl_contexts:certs.contexts).at(pointer).references=1;(void)free_certificate(state,memory,pointer,crl);}
+                    for(const auto id:active_ctls){const auto found=certs.messages.find(id);found->second.trust_list->references=1;free_ctl(found);}
+                    active.clear();active_ctls.clear();
+                }
                 prune_stores(certs);
-                prune_certificate_properties();if((u32(1)&2U) && !active.empty())fail(0x8009200f);else result=1;}
+                if(last_reference)release_ldap_store_session(state,memory,handle);
+                prune_certificate_properties();if((u32(1)&2U) && (!active.empty() || !active_ctls.empty()))fail(0x8009200f);else result=1;}
         }else if(symbol=="CertCreateCertificateContext" || symbol=="CertCreateCRLContext")result=create_certificate(memory,read_der(u32(0),arg(1),u32(2)),0,0,0,0,crl_api);
         else if(symbol=="CertDuplicateCertificateContext" || symbol=="CertDuplicateCRLContext"){
             const auto context=contexts.find(arg(0));if(context==contexts.end())fail(87);else if(context->second.references==UINT32_MAX)fail(8);else {++context->second.references;result=arg(0);}

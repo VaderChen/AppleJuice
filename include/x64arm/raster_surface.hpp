@@ -6,6 +6,7 @@ struct RasterBlit {
     static constexpr std::uint32_t repeat_source = 0x100;
     static constexpr std::uint32_t bilinear = 0x200, bicubic = 0x400;
     static constexpr std::uint32_t preserve_destination_alpha = 0x800;
+    static constexpr std::uint32_t match_key_alpha = 0x1000, apply_rop_to_alpha = 0x2000;
     std::uint32_t operation{0xcc},transparent{UINT32_MAX};
     GuiDraw brush;
 };
@@ -30,6 +31,12 @@ public:
     virtual void flush(bool wait = false) = 0;
     virtual std::string renderer() const = 0;
 };
+struct RasterCoverageBlend {
+    std::uint32_t foreground{},uncorrected{};
+    RasterSurface* gamma{}; // 一列連續的 256 項 gamma 與 256 項反 gamma，取紅色通道。
+};
+void blend_raster_coverage(RasterSurface& target,RasterSurface& coverage,const GuiRect& destination,
+                           const GuiRect& source,const GuiDc&,const RasterCoverageBlend&);
 std::shared_ptr<RasterSurface> make_hardware_raster(std::uint32_t width,std::uint32_t height,
     std::span<const std::uint32_t> pixels = {},void* view = nullptr);
 }

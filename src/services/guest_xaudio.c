@@ -71,6 +71,12 @@ EXPORT CallParameters(void* object,void* data,Word size){
     ((void(CALL*)(void*,void*,Word))table[4])(object,data,size);
     return 0;
 }
+/* IXAudio2Voice::SetEffectParameters 對客體 XAPO：轉給 IXAPOParameters::SetParameters（vtable 第 3 格），回 S_OK。 */
+EXPORT CallSetParameters(void* object,void* data,Word size){
+    void** table=*(void***)object;
+    ((void(CALL*)(void*,void*,Word))table[3])(object,data,size);
+    return 0;
+}
 EXPORT RunCalls(const struct CallEntry* calls,Word count){
     for(Word i=0;i<count;++i){
         const struct CallEntry* e=calls+i;void* target=(void*)(__UINTPTR_TYPE__)e->target;

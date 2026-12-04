@@ -1,0 +1,3 @@
+LIBRARY applejuice-mf-audio-renderer.dll
+EXPORTS
+    MFCreateAudioRenderer

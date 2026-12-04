@@ -218,7 +218,8 @@ void peek_idle_record(const GuestState& state,std::uint64_t generation,const std
 bool xaudio_worker_mix_stub(std::uint64_t rip) noexcept;
 void xaudio_worker_mix(XAudioState* bridge,std::uint64_t pointer,std::uint32_t ticket) noexcept;
 bool xaudio_parameters_stub_address(std::uint64_t rip) noexcept;
-std::uint64_t xaudio_parameters_target(XAudioState* bridge,std::uint64_t voice,std::uint32_t index,std::uint64_t& object) noexcept;
+bool xaudio_set_parameters_stub_address(std::uint64_t rip) noexcept;
+std::uint64_t xaudio_parameters_target(XAudioState* bridge,std::uint64_t voice,std::uint32_t index,std::uint64_t& object,bool set) noexcept;
 bool peek_idle_fast(GuestState& state,std::uint64_t generation) noexcept {
     auto& cache=peek_idle_cache();
     if(cache.rip_hint.load(std::memory_order_relaxed)!=state.rip.value)return false;
@@ -841,6 +842,7 @@ bool WindowsServices::parallel_service(GuestAddress address) const noexcept {
     if(d3d11_stream_ && d3d11_stream_worker_stub(address))return true; // Present 排入命令串流，或先等佇列清空再交回協調者。
     if(!x86_ && detail::xaudio_worker_mix_stub(address.value))return true; // XAudio Render：worker 先混音再交回協調者。
     if(!x86_ && detail::xaudio_parameters_stub_address(address.value))return true; // GetEffectParameters：客體 XAPO 由 worker 轉給客體常式。
+    if(!x86_ && detail::xaudio_set_parameters_stub_address(address.value))return true; // SetEffectParameters：同上。
     // x64 其餘資格只由 stub 的描述表與固定的環境開關決定：每個 stub 第一次判定後快取，之後只查表
     // （worker 服務每次呼叫入口與核心出口各查一次，原本每次經 name() 與十多次字串比對）。圖形與 D3D12 依裝置狀態，不快取。
     static const std::unique_ptr<std::atomic<std::uint8_t>[]> cache=[] {
@@ -947,7 +949,25 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
     // GetEffectParameters（客體 XAPO）：引數改成 CallParameters(參數介面, 緩衝區, 大小) 並跳到該客體常式，返回位址留在堆疊上。
     if(!x86_ && detail::xaudio_parameters_stub_address(state.rip.value)){
         std::uint64_t object=0;const auto data=state.reg(Gpr::R8);const auto size=static_cast<std::uint32_t>(state.reg(Gpr::R9));
-        const auto routine=data && size?detail::xaudio_parameters_target(xaudio_.get(),state.reg(Gpr::Rcx),static_cast<std::uint32_t>(state.reg(Gpr::Rdx)),object):0;
+        const auto routine=data && size?detail::xaudio_parameters_target(xaudio_.get(),state.reg(Gpr::Rcx),static_cast<std::uint32_t>(state.reg(Gpr::Rdx)),object,false):0;
+        if(!routine)return false;
+        state.reg(Gpr::Rcx)=object;state.reg(Gpr::Rdx)=data;state.reg(Gpr::R8)=size;state.rip=GuestAddress{routine};state.rep_compare={};
+        return true;
+    }
+    // SetEffectParameters（客體 XAPO）：第 5 個引數 OperationSet 在 [rsp+0x28]；無效值或讀不到時交回協調者（照舊回錯誤）。
+    // 引數改成 CallSetParameters(參數介面, 緩衝區, 大小)，返回位址留在堆疊上。
+    if(!x86_ && detail::xaudio_set_parameters_stub_address(state.rip.value)){
+        const auto data=state.reg(Gpr::R8);const auto size=static_cast<std::uint32_t>(state.reg(Gpr::R9));
+        if(!data || !size)return false;
+        std::uint32_t operation_set=UINT32_MAX;
+        {
+            const std::shared_lock mapping_guard(detail::parallel_mapping_mutex());
+            const auto stack=memory.native_window(GuestAddress{state.reg(Gpr::Rsp)+0x28},1);
+            if(!stack.data || stack.after<4)return false;
+            std::memcpy(&operation_set,stack.data,4);
+        }
+        std::uint64_t object=0;
+        const auto routine=operation_set!=UINT32_MAX?detail::xaudio_parameters_target(xaudio_.get(),state.reg(Gpr::Rcx),static_cast<std::uint32_t>(state.reg(Gpr::Rdx)),object,true):0;
         if(!routine)return false;
         state.reg(Gpr::Rcx)=object;state.reg(Gpr::Rdx)=data;state.reg(Gpr::R8)=size;state.rip=GuestAddress{routine};state.rep_compare={};
         return true;

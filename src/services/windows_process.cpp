@@ -1,4 +1,5 @@
 #include "dwm_thumbnails.hpp"
+#include "smart_card_state.hpp"
 #include "gdi_driver_surfaces.hpp"
 #include "kmt_primary_surface.hpp"
 #include "ansi_codepage.hpp"
@@ -19,6 +20,8 @@
 #include "crt_os_error.hpp"
 #include "monotonic_clock.hpp"
 #include "windows_native_process_parameters.hpp"
+#include "windows_display_identity.hpp"
+#include "windows_session_identity.hpp"
 #include "child_presentation_options.hpp"
 #include "service_callback_task.hpp"
 #include <algorithm>
@@ -78,6 +81,9 @@ struct ProcessRecord {
             std::uint32_t version{}, flags{}, ping{}, reserved{};
             std::uint64_t callback{}, parameter{};
         } recovery;
+        // 固定 4096 位元組紀錄的零初始化尾端。由裝置生命週期發布，列舉不喚醒其他客體。
+        std::uint32_t kmt_adapter_active{};
+        std::uint32_t session_number{}; // session ID + 1，舊紀錄保留 0。
     };
     static_assert(sizeof(Header) <= 4096);
     int descriptor{-1};
@@ -476,6 +482,7 @@ std::uint32_t host_process_id() noexcept {
 }
 struct ProcessState {
     std::unique_ptr<DwmThumbnails> dwm_thumbnails;
+    std::shared_ptr<SmartCardState> smart_cards;
     std::unique_ptr<GdiDriverSurfaces> gdi_surfaces;
     KmtPrimaryBinding primary;
     ProcessOptions options;
@@ -532,6 +539,13 @@ struct ProcessState {
     }
 #endif
 };
+std::shared_ptr<SmartCardState>& process_smart_cards(std::shared_ptr<ProcessState>& process){
+    if(!process)process=std::make_shared<ProcessState>();
+    return process->smart_cards;
+}
+const SmartCardState* process_smart_cards(const std::shared_ptr<ProcessState>& process) noexcept {
+    return process?process->smart_cards.get():nullptr;
+}
 DwmThumbnails* dwm_thumbnails(std::shared_ptr<ProcessState>& process, bool create) {
     if (create) {
         if (!process) process = std::make_shared<ProcessState>();
@@ -648,9 +662,21 @@ void WindowsServices::configure_process_identity() {
     }
     processes_->record->owner = true;
     local_process_record = processes_->record;
+    {
+        const std::lock_guard lock(graphics_mutex());
+        publish_kmt_adapter_presence(!gui_.kmt_devices.empty());
+    }
     publish_process_information();
     publish_console_identity(console_identity_!=0);
     configure_thread_record(1);
+#endif
+}
+void WindowsServices::publish_kmt_adapter_presence(bool active){
+#if !defined(_WIN32)
+    if(processes_ && processes_->record)
+        std::atomic_ref(processes_->record->data->kmt_adapter_active).store(active,std::memory_order_release);
+#else
+    (void)active;
 #endif
 }
 void WindowsServices::configure_thread_record(std::uint64_t id){
@@ -1420,6 +1446,7 @@ void WindowsServices::publish_process_information() {
     SharedEventLock lock(record.descriptor);
     record.data->information = values;
     record.data->bits = bits;
+    record.data->session_number=runtime_.token_objects.at(1).session+1;
     std::atomic_ref(record.data->information_valid).store(1, std::memory_order_release);
 #endif
 }
@@ -1746,7 +1773,7 @@ std::uint32_t WindowsServices::local_process_handle_count() const {
     std::vector<std::uint64_t> additional;append_kernel_device_handles(additional);append_transaction_handles(additional);
     std::size_t count = power_requests_.size() + files_.size() + job_handle_count() + mapping_handle_count() +
                         runtime_.object_directories.size() + additional.size() +
-                        runtime_.wait_objects.size() + runtime_.completion_ports.size() + wait_completion_handles_.size() +
+                        runtime_.wait_objects.size() + runtime_.completion_ports.size() + wait_completion_handles_.size() + debug_object_handles_.size() +
                         runtime_.process_thread_handles.size() + runtime_.token_handles.size() +
                         runtime_.process_snapshots.size() + runtime_.network.sockets.size() +
                         runtime_.registry.handles.size() + runtime_.directory_searches.size();
@@ -1782,6 +1809,7 @@ std::vector<std::uint64_t> WindowsServices::local_process_handles() const {
     append(runtime_.object_directories);
     append(runtime_.completion_ports);
     append(wait_completion_handles_);
+    append(debug_object_handles_);
     append(runtime_.process_thread_handles);
     append(runtime_.token_handles);
     append(runtime_.process_snapshots);
@@ -2321,6 +2349,7 @@ bool WindowsServices::processes_waiting() {
 }
 std::span<const WindowsServiceDescriptor> process_service_descriptors() {
     static constexpr WindowsServiceDescriptor table[]{
+        {"gdi32.dll","D3DKMTEnumProcesses",1},{"gdi32.dll","D3DKMTGetProcessList",1},
         {"psapi.dll","EnumDeviceDrivers",3,0,0,0x2},{"psapi.dll","GetDeviceDriverBaseNameA",3,0,0,0x4},{"psapi.dll","GetDeviceDriverBaseNameW",3,0,0,0x4},
         {"psapi.dll","GetDeviceDriverFileNameA",3,0,0,0x4},{"psapi.dll","GetDeviceDriverFileNameW",3,0,0,0x4},
         {"kernel32.dll","PssCaptureSnapshot",4,0,0,0x6},{"kernel32.dll","PssQuerySnapshot",4,0,0,0xa},
@@ -2337,6 +2366,18 @@ std::span<const WindowsServiceDescriptor> process_service_descriptors() {
         {"kernel32.dll", "WaitForDebugEvent", 2},
         {"kernel32.dll", "WaitForDebugEventEx", 2},
         {"kernel32.dll", "ContinueDebugEvent", 3},
+        {"kernel32.dll", "DebugSetProcessKillOnExit", 1},
+        {"kernel32.dll", "DebugBreakProcess", 1},
+        {"ntdll.dll", "DbgUiIssueRemoteBreakin", 1},
+        // NT debug object 家族；NtCreateDebugObject／NtSetInformationDebugObject 在 nt_native（需 OBJECT_ATTRIBUTES）。
+        {"ntdll.dll", "NtDebugActiveProcess", 2}, {"ntdll.dll", "ZwDebugActiveProcess", 2},
+        {"ntdll.dll", "NtRemoveProcessDebug", 2}, {"ntdll.dll", "ZwRemoveProcessDebug", 2},
+        {"ntdll.dll", "NtWaitForDebugEvent", 4, 0, 0, 0x2}, {"ntdll.dll", "ZwWaitForDebugEvent", 4, 0, 0, 0x2},
+        {"ntdll.dll", "NtDebugContinue", 3, 0, 0, 0x4}, {"ntdll.dll", "ZwDebugContinue", 3, 0, 0, 0x4},
+        {"ntdll.dll", "DbgUiConnectToDbg", 0}, {"ntdll.dll", "DbgUiGetThreadDebugObject", 0}, {"ntdll.dll", "DbgUiSetThreadDebugObject", 1},
+        {"ntdll.dll", "DbgUiWaitStateChange", 2}, {"ntdll.dll", "DbgUiContinue", 2, 0, 0, 0x2},
+        {"ntdll.dll", "DbgUiStopDebugging", 1}, {"ntdll.dll", "DbgUiDebugActiveProcess", 1},
+        {"ntdll.dll", "DbgUiConvertStateChangeStructure", 2}, {"ntdll.dll", "DbgUiConvertStateChangeStructureEx", 2},
         {"kernel32.dll", "InitializeProcThreadAttributeList", 4, 0, 0, 0x6},
         {"kernel32.dll", "UpdateProcThreadAttribute", 7, 0, 0, 0x2},
         {"kernel32.dll", "DeleteProcThreadAttributeList", 1},
@@ -2603,6 +2644,9 @@ bool WindowsServices::create_guest_process(GuestMemory &memory, const std::array
                     return synchronization_descriptor(memory, address);
                 auto attributes = read_security_attributes(memory, address, x86_);
                 auto &sd = attributes.descriptor;
+                // 切換至沙盒使用者時，預設擁有者由已通過檢查的目標權杖決定。顯式指定的擁有者仍須驗證。
+                const bool target_default=sd.data[0].empty() &&
+                    creation_token->user.sid!=runtime_.token_objects.at(1).user.sid;
                 if (sd.data[0].empty())
                     sd.data[0] = creation_token->owner;
                 if (sd.data[1].empty())
@@ -2612,7 +2656,7 @@ bool WindowsServices::create_guest_process(GuestMemory &memory, const std::array
                     sd.data[3] = creation_token->default_dacl;
                 }
                 return SynchronizationDescriptor{attributes.inherit,
-                                                 object_security_descriptor(std::move(sd), true, false)};
+                                                 object_security_descriptor(std::move(sd), !target_default, false)};
             };
             process_security = creation_security(arg(2));
             thread_security = creation_security(arg(3));
@@ -3194,6 +3238,7 @@ bool WindowsServices::create_guest_process(GuestMemory &memory, const std::array
                                         set_shared_object_security(record->descriptor, process_security.bytes);
                                     if (shared_object_security(record->descriptor, true).empty())
                                         set_shared_object_security(record->descriptor, thread_security.bytes, true);
+                                    record->data->session_number=creation_token->session+1;
                                 }
                                 launch.event("startup_wait_begin");
                                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
@@ -3319,7 +3364,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_process(GuestState &state, 
     }
     if (service.symbol == "DebugActiveProcess" || service.symbol == "DebugActiveProcessStop" ||
         service.symbol == "WaitForDebugEvent" || service.symbol == "WaitForDebugEventEx" ||
-        service.symbol == "ContinueDebugEvent")
+        service.symbol == "ContinueDebugEvent" || service.symbol == "DebugSetProcessKillOnExit" ||
+        service.symbol == "DebugBreakProcess" || service.symbol == "DbgUiIssueRemoteBreakin" ||
+        (service.symbol.starts_with("DbgUi") && service.symbol != "DbgUiRemoteBreakin") || service.symbol == "NtDebugActiveProcess" || service.symbol == "ZwDebugActiveProcess" ||
+        service.symbol == "NtRemoveProcessDebug" || service.symbol == "ZwRemoveProcessDebug" || service.symbol == "NtWaitForDebugEvent" ||
+        service.symbol == "ZwWaitForDebugEvent" || service.symbol == "NtDebugContinue" || service.symbol == "ZwDebugContinue")
         return invoke_debugger(state, memory, service);
     if (service.symbol == "GetProcessMitigationPolicy" || service.symbol == "SetProcessMitigationPolicy" ||
         service.symbol == "SetProcessInformation" || service.symbol == "GetProcessInformation" ||
@@ -3333,6 +3382,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_process(GuestState &state, 
             return invoke_job(state, memory, service);
     const WindowsCall call(state, memory, service);
     const auto symbol = service.symbol;
+    if(symbol=="D3DKMTEnumProcesses" || symbol=="D3DKMTGetProcessList"){
+#include "windows_kmt_process_list.inc"
+    }
     const bool as_user = symbol.starts_with("CreateProcessAsUser");
     const auto arg = [&](unsigned index) { return call(index + (as_user ? 1U : 0U)); };
     std::uint64_t result = 0;
@@ -3552,21 +3604,44 @@ std::optional<std::uint32_t> WindowsServices::invoke_process(GuestState &state, 
         if (!arg(1) || !pid)
             fail(87);
         else {
-            bool known = pid == process_id();
+            const bool local=pid==process_id();
+            bool known=local;
+            std::uint32_t session=windows_session::console;
+            if(local){
+                initialize_tokens();
+                session=runtime_.token_objects.at(1).session;
+            }
+#if !defined(_WIN32)
+            const auto read_session=[&](const std::shared_ptr<ProcessRecord>& record) {
+                if(!record)return;
+                const SharedEventLock lock(record->descriptor);
+                if(record->data->session_number)session=record->data->session_number-1;
+            };
+#endif
             if (!known && processes_)
                 for (const auto &child : processes_->children) {
                     child->poll();
                     if (static_cast<std::uint32_t>(child->pid) == pid && !child->exited) {
                         known = true;
+#if !defined(_WIN32)
+                        read_session(child->record);
+#endif
                         break;
                     }
                 }
-            if (!known)
-                known = remote_process_available(pid);
+            if (!known) {
+#if !defined(_WIN32)
+                const auto record=processes_?ProcessRecord::open(mapping_session(),pid,false):nullptr;
+                known=record && record->alive();
+                if(known)read_session(record);
+#else
+                known=remote_process_available(pid);
+#endif
+            }
             if (!known)
                 fail(87);
             else {
-                memory.store(GuestAddress{arg(1)}, 32, 1);
+                memory.store(GuestAddress{arg(1)}, 32, session);
                 result = 1;
             }
         }

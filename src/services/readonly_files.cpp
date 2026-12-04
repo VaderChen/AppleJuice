@@ -269,6 +269,18 @@ void ReadOnlyFiles::mount_readonly(std::string guest_directory,const std::filesy
     if(const auto found=readonly_mounts_.find(prefix);found!=readonly_mounts_.end() && found->second==host)return;
     readonly_mounts_[prefix]=host;cache_=std::make_shared<Cache>();
 }
+void ReadOnlyFiles::mount_fallback(std::string guest_directory,const std::filesystem::path& host_directory) {
+    const auto normalized=resolve_mapped(std::move(guest_directory),true,nullptr);
+#if !defined(_WIN32)
+    if(normalized.descriptor>=0)::close(normalized.descriptor);
+#endif
+    if(normalized.key.size()<4 || normalized.key[1]!=':' || normalized.key.ends_with('/'))throw std::invalid_argument("備援掛載需要磁碟的絕對子目錄");
+    const auto host=std::filesystem::canonical(host_directory);
+    if(!std::filesystem::is_directory(host))throw std::invalid_argument("備援掛載來源必須是目錄");
+    // 與主程式伴隨資源共用同一備援契約：主路徑回報找不到（2／3）才解析備援，建立與寫入一律留在主路徑。
+    if(const auto [found,inserted]=application_sources_.try_emplace(normalized.key+'/',host);!inserted){if(found->second==host)return;found->second=host;}
+    cache_=std::make_shared<Cache>();
+}
 void ReadOnlyFiles::mount_readonly_file(std::string guest_path,const std::filesystem::path& host_file) {
     const auto normalized=resolve_mapped(std::move(guest_path),false,nullptr);
 #if !defined(_WIN32)
@@ -1175,7 +1187,9 @@ DirectorySnapshot ReadOnlyFiles::list(std::string path,const std::function<bool(
             const auto child=mount.substr(prefix.size(),end-prefix.size());add(child,[&]{return information(prefix+child).metadata;});
         }
     };
-    if((resolved.error==2 || resolved.error==3 || resolved.error==5) && readonly_descendants(resolved.key)) {DirectorySnapshot result;overlays(result);return result;}
+    // 備援掛載的目錄在主路徑尚未建立（唯讀模式）時，仍列出備援來源的內容。
+    const bool fallback_directory=(resolved.error==2 || resolved.error==3) && application_sources_.contains(resolved.key+(resolved.key.ends_with('/')?"":"/"));
+    if(fallback_directory || ((resolved.error==2 || resolved.error==3 || resolved.error==5) && readonly_descendants(resolved.key))) {DirectorySnapshot result;overlays(result);return result;}
     if(resolved.error && resolved.key=="c:/" && c_drive_.empty() && (virtual_program_files || !readonly_files_.empty())) {DirectorySnapshot result;overlays(result);return result;}
     if (resolved.error) return {{}, resolved.error};
 #if defined(_WIN32)

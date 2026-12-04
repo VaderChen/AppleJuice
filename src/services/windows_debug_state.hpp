@@ -18,11 +18,16 @@ struct DebugTargetState {
     std::uint64_t ansi_sequence{};
     debugger::DebugString ansi_string;
     bool disconnected{};
+    // 控制程序的 debug object 是否帶 DEBUG_KILL_ON_CLOSE（DebugSetProcessKillOnExit，預設 TRUE）：
+    // 控制程序結束時 TRUE 結束本程序、FALSE 解除偵錯繼續執行。
+    bool kill_on_close{true};
 };
 struct DebugControllerState {
     debugger::Peer peer;
     std::uint64_t owner{},process_handle{};
     std::map<std::uint32_t,std::uint64_t> thread_handles;
+    // 控制程序端執行緒 handle → 被偵錯執行緒的 TEB（DbgUiConvertStateChangeStructure 填 lpThreadLocalBase）。
+    std::map<std::uint64_t,std::uint64_t> thread_tebs;
     std::optional<debugger::Envelope> offered,delivered;
     bool disconnected{},unicode{};
 };
@@ -41,6 +46,7 @@ struct DebugMemoryState {
     std::vector<debugger::TransportEvent> pending;
     std::chrono::steady_clock::time_point next_idle_poll{};
     std::optional<DebugTargetState> target;
+    // 鍵為被偵錯 PID；DebugControllerState::owner 是 debug object 身分（WindowsServices::debug_object_records_）。
     std::map<std::uint32_t,DebugControllerState> controllers;
     DebugMemoryState(WindowsServices* service,const std::filesystem::path& directory):owner(service),transport(directory){}
 };

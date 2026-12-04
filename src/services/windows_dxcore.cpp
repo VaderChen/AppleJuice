@@ -5,12 +5,17 @@
 #include "adapter_clock.hpp"
 #include "kmt_tracked_workload.hpp"
 #include "kmt_present_data.hpp"
+#include "kmt_device_removal.hpp"
+#include "kmt_trim_notification.hpp"
+#include "kmt_shared_access.hpp"
+#include "kmt_render_buffers.hpp"
 #include "x64arm/shared_event.hpp"
 #include "vidpn_ownership.hpp"
 #include <algorithm>
 #include <array>
 #include <functional>
 #include <map>
+#include <set>
 #include <vector>
 
 namespace x64arm {
@@ -38,7 +43,11 @@ struct DXCoreState {
     std::map<std::uint64_t,Object> objects;
     std::map<Kind,std::uint64_t> tables;
     std::map<std::uint32_t,kmt_tracked::Workload> tracked_workloads;
+    std::map<std::uint32_t,KmtRenderBuffers> render_buffers;
     std::map<std::uint64_t,kmt_present_data::Bytes> kmt_present_data;
+    std::map<std::uint64_t,KmtResourceIdentity> imported_resources;
+    std::set<std::uint32_t> removal_support;
+    kmt_trim::Registrations trim_notifications;
     std::map<std::pair<std::uint32_t,std::uint32_t>,std::uint32_t> refresh_targets;
     std::uint64_t factory{},adapter{}; // 弱快取；最後一個 COM 參照釋放時一併清除。
     bool probed{};
@@ -46,6 +55,50 @@ struct DXCoreState {
     bool local_fse_block{};
     std::unique_ptr<kmt_present_data::PresentHistory> present_history;
 };
+KmtRenderBuffers* find_kmt_render_buffers(const std::shared_ptr<DXCoreState>& state,std::uint32_t context){
+    if(!state)return nullptr;
+    const auto found=state->render_buffers.find(context);
+    return found==state->render_buffers.end()?nullptr:&found->second;
+}
+void remember_kmt_render_buffers(std::shared_ptr<DXCoreState>& state,std::uint32_t context,std::uint64_t gpu_address){
+    if(!state)state=std::make_shared<DXCoreState>();
+    state->render_buffers.try_emplace(context,KmtRenderBuffers{.gpu_address=gpu_address});
+}
+void forget_kmt_render_buffers(const std::shared_ptr<DXCoreState>& state,std::uint32_t context){
+    if(state)state->render_buffers.erase(context);
+}
+std::optional<KmtResourceIdentity> kmt_imported_resource(const std::shared_ptr<DXCoreState>& state,std::uint64_t object){
+    if(!state)return {};
+    const auto found=state->imported_resources.find(object);
+    return found==state->imported_resources.end()?std::nullopt:std::optional{found->second};
+}
+void remember_kmt_imported_resource(std::shared_ptr<DXCoreState>& state,std::uint64_t object,KmtResourceIdentity identity){
+    if(!state)state=std::make_shared<DXCoreState>();
+    state->imported_resources.emplace(object,identity);
+}
+void forget_kmt_imported_resource(const std::shared_ptr<DXCoreState>& state,std::uint64_t object){
+    if(state)state->imported_resources.erase(object);
+}
+namespace kmt_trim {
+Registrations* get(const std::shared_ptr<DXCoreState>& state){
+    return state?&state->trim_notifications:nullptr;
+}
+Registrations& ensure(std::shared_ptr<DXCoreState>& state){
+    if(!state)state=std::make_shared<DXCoreState>();
+    return state->trim_notifications;
+}
+}
+namespace kmt_device_removal {
+bool declared(const std::shared_ptr<DXCoreState>& state,std::uint32_t device){
+    return state && state->removal_support.contains(device);
+}
+void declare(std::shared_ptr<DXCoreState>& state,std::uint32_t device,bool supported){
+    if(supported){
+        if(!state)state=std::make_shared<DXCoreState>();
+        state->removal_support.insert(device);
+    }else if(state)state->removal_support.erase(device);
+}
+}
 bool local_vidpn_fse_block(const std::shared_ptr<DXCoreState>& state){
     return state && state->local_fse_block;
 }

@@ -31,6 +31,7 @@
 #include "guest_concrt_queue_code.hpp"
 #include "resource_directory.hpp"
 #include "default_pipe_acl.hpp"
+#include "kmt_bundle.hpp"
 #include <cstdlib>
 #include <cstring>
 #if !defined(_WIN32)
@@ -128,6 +129,20 @@ ObjectAttributes object_attributes(const GuestMemory& memory,std::uint64_t addre
     }
     if(pointer(2))result.name=native_string(memory,pointer(2),x86);return result;
 }
+}
+std::uint32_t WindowsServices::kmt_bundle_attributes(const GuestMemory& memory,std::uint64_t address,bool create,kmt_bundle::Attributes& out){
+    try{
+        const auto attr=object_attributes(memory,address,x86_,create);
+        out.name=rooted_object_name(runtime_,attr,create);
+        if(!out.name.empty()){
+            if(const auto status=namespace_object_name(out.name,create))return status;
+        }else if(!create)return 0xc0000033U;
+        out.inherit=(attr.flags&2U)!=0;
+        if(create)out.security=attr.security?object_security_descriptor(security::read_descriptor(memory,attr.security,x86_,true),true):
+            synchronization_descriptor(memory,0,false).bytes;
+        return 0;
+    }catch(const NativeError& error){return error.status;}
+     catch(const SecurityDescriptorError& error){return nt_status(error.code);}
 }
 // 映射 ConcRT concurrent_queue 基底的客體常式映像；映像沒有匯入表，宿主入口在映射前寫進 guest_concrt_host[]，只有獨立的識別碼區段可寫。
 std::uint32_t concrt_queue::initialize(GuestMemory& memory,std::map<std::uint64_t,RuntimeImage>& images,bool x86,std::uint64_t gateway,
@@ -282,6 +297,7 @@ std::span<const WindowsServiceDescriptor> nt_native_service_descriptors(){
         {"ntdll.dll","NtOpenProcess",4,0,0,0x2},{"ntdll.dll","NtOpenThread",4,0,0,0x2},
         {"ntdll.dll","NtOpenProcessToken",3,0,0,0x2},{"ntdll.dll","NtOpenProcessTokenEx",4,0,0,0x6},
         {"ntdll.dll","NtOpenThreadToken",4,0,0,0x6},{"ntdll.dll","NtOpenThreadTokenEx",5,0,0,0xe},
+        {"ntdll.dll","NtCreateDebugObject",4,0,0,0xa},{"ntdll.dll","ZwCreateDebugObject",4,0,0,0xa},{"ntdll.dll","NtSetInformationDebugObject",5,0,0,0xa},{"ntdll.dll","ZwSetInformationDebugObject",5,0,0,0xa},
         {"ntdll.dll","NtCreateWaitCompletionPacket",3,0,0,0x2},{"ntdll.dll","NtAssociateWaitCompletionPacket",8,0,0,0x20},{"ntdll.dll","NtCancelWaitCompletionPacket",2,0,0,0x2},
         {"ntdll.dll","NtCreateIoCompletion",4,0,0,0xa},{"ntdll.dll","NtSetIoCompletion",5,0,0,0x8},{"ntdll.dll","NtQueryIoCompletion",5,0,0,0xa},
         {"ntdll.dll","NtRemoveIoCompletion",5},{"ntdll.dll","NtRemoveIoCompletionEx",6,0,0,0x24},
@@ -771,6 +787,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_native(GuestState& state
     try{
 #include "windows_nt_directory_api.inc"
 #include "windows_wait_completion_native.inc"
+#include "windows_debug_native.inc"
 #include "concrt_sync_handlers.inc"
 #include "concrt_lock_handlers.inc"
 #include "concrt_objects.inc"

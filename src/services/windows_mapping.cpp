@@ -1,6 +1,7 @@
 #include "named_object_file_name.hpp"
 #include "kmt_primary_surface.hpp"
 #include "kmt_native_fence.hpp"
+#include "kmt_bundle.hpp"
 #include "ansi_codepage.hpp"
 #include "system_object_identity.hpp"
 #include "x64arm/process_identity.hpp"
@@ -232,10 +233,41 @@ struct CompositionRecord {
 };
 constexpr std::uint32_t composition_access=3;
 constexpr std::uint64_t composition_reserved_size=4096;
-static_assert(composition_record_offset+sizeof(CompositionRecord)<=detail::named_object_mapping_hint_offset);
+constexpr off_t fence_anchor_offset=composition_record_offset+sizeof(CompositionRecord);
+struct FenceAnchorRecord {
+    static constexpr std::uint64_t magic=UINT64_C(0x31414b4d52413458);
+    std::uint64_t signature{magic};
+    std::uint64_t id{};
+};
+constexpr off_t bundle_fence_offset=fence_anchor_offset+sizeof(FenceAnchorRecord);
+using BundleFences=std::array<std::uint64_t,kmt_bundle::maximum_members>;
+static_assert(bundle_fence_offset+sizeof(BundleFences)<=detail::named_object_mapping_hint_offset);
+
+std::string fence_anchor_name(std::uint64_t id){return "kmt-fence-"+std::to_string(id);}
+
+// 呼叫者持有共同命名空間鎖。原生 fence 存在於 sandbox 專用的宿主檔名，客體名稱無法解析到它。
+bool change_fence_pin(const Session& space,std::uint64_t id,bool retain){
+    const auto name=fence_anchor_name(id);
+    mapping_detail::Fd file{::openat(space.directory,name.c_str(),O_RDWR|O_CLOEXEC|O_NOFOLLOW)};
+    struct stat info{};
+    Header header{};
+    FenceAnchorRecord anchor{};
+    if(file.value<0 || ::fstat(file.value,&info) || !S_ISREG(info.st_mode) || info.st_uid!=::geteuid() || (info.st_mode&077) ||
+       ::pread(file.value,&header,sizeof(header),0)!=sizeof(header) || header.signature!=magic || header.characters || !header.references ||
+       ::pread(file.value,&anchor,sizeof(anchor),fence_anchor_offset)!=sizeof(anchor) || anchor.signature!=FenceAnchorRecord::magic || anchor.id!=id)
+        return false;
+    if(!retain && header.references==1)return ::unlinkat(space.directory,name.c_str(),0)==0;
+    if(retain && header.references==UINT64_MAX)return false;
+    if(retain)++header.references;
+    else --header.references;
+    return ::pwrite(file.value,&header,sizeof(header),0)==sizeof(header);
+}
+
 struct Mapping {
     std::shared_ptr<KmtPrimarySurface> primary;
     std::optional<NativeFenceRecord> fence;
+    std::uint64_t fence_anchor{};
+    BundleFences bundle_fences{};
     std::uint64_t composition_luid{};
     std::shared_ptr<Session> name_space;
     std::shared_ptr<void> file_lifetime;
@@ -249,7 +281,8 @@ struct Mapping {
     bool named{}, counted{}, persistent{};
     std::weak_ptr<MemoryBacking> backing;
     std::optional<PeSectionImage> image;
-    std::u16string_view object_type() const {return composition_luid?u"Composition":u"Section";}
+    bool kmt_bundle() const {return (protection&x64arm::kmt_bundle::storage_type)!=0;}
+    std::u16string_view object_type() const {return composition_luid?u"Composition":kmt_bundle()?u"DxgkSharedBundleObject":u"Section";}
     ~Mapping() {
         const auto endpoint=broker?broker->name:std::string{};broker.reset();
         if ((counted || !endpoint.empty()) && descriptor >= 0) {
@@ -265,7 +298,13 @@ struct Mapping {
                 if (counted && ::pread(descriptor, &header, sizeof(header), 0) == sizeof(header) && header.signature == magic && header.references) {
                     --header.references;
                     if (header.references || persistent) (void)::pwrite(descriptor, &header, sizeof(header), 0);
-                    else (void)::unlinkat(name_space->directory, name.c_str(), 0);
+                    else {
+                        if(kmt_bundle()){
+                            (void)::pwrite(descriptor,&header,sizeof(header),0);
+                            for(const auto id:bundle_fences)if(id)(void)change_fence_pin(*name_space,id,false);
+                        }
+                        if(named || fence_anchor)(void)::unlinkat(name_space->directory,name.c_str(),0);
+                    }
                 }
             } catch (...) { /* 解構不拋例外；程序異常結束的檔案留待 session 清理。 */ }
         }
@@ -308,7 +347,11 @@ std::uint32_t attach_mapping_file(Mapping& object,mapping_detail::FileRecord& re
 }
 struct MappingFileInput {int descriptor;std::u16string path;std::shared_ptr<void> lifetime;};
 struct Opened { std::shared_ptr<Mapping> mapping; std::uint32_t error{}; bool existed{}; };
-Opened open_mapping(const std::shared_ptr<Session>& ns, std::u16string_view name, std::uint64_t size, std::uint32_t protection, bool create,const std::vector<std::uint8_t>& security,const MappingFileInput* file=nullptr,std::size_t image_limit=GuestMemory::capacity_limit,std::span<const std::uint8_t> initial={},bool internal=false) {
+struct KmtMappingOptions {
+    std::uint64_t fence{};
+    BundleFences bundle{};
+};
+Opened open_mapping(const std::shared_ptr<Session>& ns, std::u16string_view name, std::uint64_t size, std::uint32_t protection, bool create,const std::vector<std::uint8_t>& security,const MappingFileInput* file=nullptr,std::size_t image_limit=GuestMemory::capacity_limit,std::span<const std::uint8_t> initial={},bool internal=false,const KmtMappingOptions& kmt={}) {
     if (name.size() >= 260 || name.find(u'\\', name.starts_with(u"Local\\") ? 6 : name.starts_with(u"Global\\") ? 7 : 0) != std::u16string_view::npos)
         return {{}, 123};
     auto result = std::make_shared<Mapping>(); result->name_space = ns; result->named = !name.empty();
@@ -320,6 +363,7 @@ Opened open_mapping(const std::shared_ptr<Session>& ns, std::u16string_view name
     if(const auto pid=static_cast<std::uint32_t>(::getpid());birth_pid!=pid){birth=process_identity::query(pid).identity.birth;birth_pid=pid;}
     result->name = result->named ? object_name(name) : "anonymous-" + std::to_string(::getpid()) + "-" + std::to_string(birth) + "-" + std::to_string(reinterpret_cast<std::uintptr_t>(result.get()));
     if(internal){result->name="table-"+result->name;result->persistent=true;} // 與客體可開啟的命名 section 分離。
+    if(kmt.fence){if(internal || result->named || file)return {{},87};result->name=fence_anchor_name(kmt.fence);}
     bool created = false;
     if (create) {
         result->descriptor = ::openat(ns->directory, result->name.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -398,11 +442,42 @@ Opened open_mapping(const std::shared_ptr<Session>& ns, std::u16string_view name
         if(initial.size()>header.size)return {{},87};
         std::memcpy(result->window->data,initial.data(),initial.size());
     }
-    if (result->named) {
+    if(kmt.fence){
+        FenceAnchorRecord anchor;
+        if(created){
+            anchor.id=kmt.fence;
+            if(::pwrite(result->descriptor,&anchor,sizeof(anchor),fence_anchor_offset)!=sizeof(anchor))return {{},os_error()};
+        }else if(create || !header.references ||
+                 ::pread(result->descriptor,&anchor,sizeof(anchor),fence_anchor_offset)!=sizeof(anchor) ||
+                 anchor.signature!=FenceAnchorRecord::magic || anchor.id!=kmt.fence)return {{},6};
+        result->fence_anchor=anchor.id;
+    }
+    struct Pins {
+        const Session& space;
+        BundleFences held{};
+        bool published{};
+        ~Pins(){if(!published)for(const auto id:held)if(id)(void)change_fence_pin(space,id,false);}
+    } pins{*ns};
+    if(result->kmt_bundle()){
+        if(created){
+            for(std::size_t i=0;i<kmt.bundle.size();++i){
+                const auto id=kmt.bundle[i];
+                if(id && !change_fence_pin(*ns,id,true))return {{},6};
+                pins.held[i]=id;
+            }
+            result->bundle_fences=pins.held;
+            if(::pwrite(result->descriptor,&result->bundle_fences,sizeof(BundleFences),bundle_fence_offset)!=sizeof(BundleFences))return {{},os_error()};
+        }else if(!header.references ||
+                 ::pread(result->descriptor,&result->bundle_fences,sizeof(BundleFences),bundle_fence_offset)!=sizeof(BundleFences))return {{},6};
+    }
+    if (result->named || kmt.fence || result->kmt_bundle()) {
+        if(header.references==UINT64_MAX)return {{},8};
         ++header.references;
         if (::pwrite(result->descriptor,&header,sizeof(header),0) != sizeof(header)) return {{},os_error()};
         result->counted = true;
-    } else (void)::unlinkat(ns->directory,result->name.c_str(),0);
+    }
+    if(!result->named && !kmt.fence)(void)::unlinkat(ns->directory,result->name.c_str(),0);
+    pins.published=true;
     pending.enabled=false;return {std::move(result),0,!created};
 }
 std::shared_ptr<MemoryBacking> backing(const std::shared_ptr<Mapping>& mapping) {
@@ -447,6 +522,13 @@ std::shared_ptr<const RetainedFileMapping> retain_kmt_primary_mapping(const std:
     return std::make_shared<RetainedFileMapping>(RetainedFileMapping{std::move(mapping),6U});
 #else
     (void)primary;return {};
+#endif
+}
+std::shared_ptr<KmtPrimarySurface> kmt_primary_from_mapping(const std::shared_ptr<const RetainedFileMapping>& mapping){
+#if !defined(_WIN32)
+    return mapping?mapping->object->primary:nullptr;
+#else
+    (void)mapping;return {};
 #endif
 }
 bool is_kmt_primary_mapping(const std::shared_ptr<const RetainedFileMapping>& mapping){
@@ -520,7 +602,10 @@ std::uint32_t WindowsServices::create_kmt_fence_section(GuestMemory& memory,cons
 #if !defined(_WIN32)
     (void)mapping_session();
     const auto security=synchronization_descriptor(memory,0);
-    auto opened=open_mapping(mappings_->name_space,u"",fence_page_size(),4,true,security.bytes);
+    const auto [anchor,error]=allocate_luid();
+    if(error)return error==8?0xc0000017U:0xc0000185U;
+    auto opened=open_mapping(mappings_->name_space,u"",fence_page_size(),4,true,security.bytes,nullptr,
+                             GuestMemory::capacity_limit,{},false,{.fence=anchor});
     if(!opened.mapping)return opened.error==8?0xc0000017U:0xc0000185U;
     const auto& section=opened.mapping;
     NativeFenceRecord record;
@@ -551,15 +636,24 @@ std::uint32_t WindowsServices::share_kmt_fence_section(GuestMemory& memory,const
         if(field(unit) || field(2*unit) || field(4*unit) || field(5*unit) || (flags&~0x42U))return 0xc00000bbU;
         inherit=(flags&2U)!=0;
     }
-    if(mappings_->handles.size()>=4096)return 0xc0000017U;
-    handle=runtime_.allocate_wait_handle();
-    const auto access=(desired&0xf0003U)|4U;
-    mappings_->handles.emplace(handle,FileMappingState::Handle{std::static_pointer_cast<Mapping>(fence.section),access});
-    try{runtime_.handle_flags.emplace(handle,inherit?1U:0U);}
-    catch(...){mappings_->handles.erase(handle);throw;}
-    return 0;
+    return kmt_fence_handle(fence.section,inherit,desired,handle);
 #else
     (void)memory;(void)fence;(void)attributes;(void)desired;(void)handle;return 0xc00000bbU;
+#endif
+}
+std::uint32_t WindowsServices::kmt_fence_handle(const std::shared_ptr<void>& section,bool inherit,
+                                               std::uint32_t desired,std::uint64_t& handle){
+#if !defined(_WIN32)
+    if(mappings_->handles.size()>=4096)return 0xc0000017U;
+    const auto id=runtime_.allocate_wait_handle();
+    const auto access=(desired&0xf0003U)|4U;
+    mappings_->handles.emplace(id,FileMappingState::Handle{std::static_pointer_cast<Mapping>(section),access});
+    try{runtime_.handle_flags.emplace(id,inherit?1U:0U);}
+    catch(...){mappings_->handles.erase(id);throw;}
+    handle=id;
+    return 0;
+#else
+    (void)section;(void)inherit;(void)desired;(void)handle;return 0xc00000bbU;
 #endif
 }
 std::uint32_t WindowsServices::open_kmt_fence_section(std::uint64_t handle,std::shared_ptr<KmtNativeFence>& fence,std::uint32_t& access){
@@ -798,7 +892,8 @@ std::shared_ptr<const RetainedFileMapping> WindowsServices::retain_mapping_objec
 #if !defined(_WIN32)
     if(mappings_){
         const auto found=mappings_->handles.find(handle);
-        if(found!=mappings_->handles.end() && !found->second.object->image && !found->second.object->fence && !found->second.object->composition_luid){
+        if(found!=mappings_->handles.end() && !found->second.object->image && !found->second.object->fence &&
+           !found->second.object->composition_luid && !found->second.object->kmt_bundle()){
             size=found->second.object->size;
             return std::make_shared<RetainedFileMapping>(found->second);
         }
@@ -866,6 +961,17 @@ void WindowsServices::import_mapping_handle(const InheritedHandle& input) {
            (input.access&~0xf0007U) || ((input.access&3U)&~kmt_native_access(fence_record.flags)))
             throw HostCallFault("繼承的原生 fence 區段無效");
         object->fence=fence_record;
+        FenceAnchorRecord anchor{};
+        if(::pread(input.descriptor,&anchor,sizeof(anchor),fence_anchor_offset)!=sizeof(anchor))
+            throw HostCallFault("無法讀取繼承的原生 fence 身分");
+        if(anchor.signature==FenceAnchorRecord::magic){
+            object->name=fence_anchor_name(anchor.id);
+            struct stat linked{};
+            if(!anchor.id || !header.references || ::fstatat(object->name_space->directory,object->name.c_str(),&linked,AT_SYMLINK_NOFOLLOW) ||
+               linked.st_dev!=info.st_dev || linked.st_ino!=info.st_ino)
+                throw HostCallFault("繼承的原生 fence 身分不符");
+            object->fence_anchor=anchor.id;
+        }
     }
     CompositionRecord composition{};
     if(::pread(input.descriptor,&composition,sizeof(composition),composition_record_offset)!=sizeof(composition))
@@ -881,7 +987,16 @@ void WindowsServices::import_mapping_handle(const InheritedHandle& input) {
         object->window=std::make_shared<MappingWindow>(header.size,flags,file_backed?object->file_descriptor:input.descriptor,file_backed?0:data_offset);
         if(object->window->data==MAP_FAILED)throw HostCallFault("無法匯入繼承的共用映射");
     }
-    if(object->named){++header.references;if(::pwrite(input.descriptor,&header,sizeof(header),0)!=sizeof(header))throw HostCallFault("無法更新繼承映射引用");object->counted=true;}
+    if(object->kmt_bundle() && (header.protection!=(kmt_bundle::storage_type|4U) || !header.references || record.signature ||
+       object->image || object->fence || object->composition_luid || header.size>kmt_bundle::maximum_bytes ||
+       ::pread(input.descriptor,&object->bundle_fences,sizeof(BundleFences),bundle_fence_offset)!=sizeof(BundleFences)))
+        throw HostCallFault("繼承的 KMT 封裝物件無效");
+    if(object->named || object->fence_anchor || object->kmt_bundle()){
+        if(header.references==UINT64_MAX)throw HostCallFault("繼承映射引用超出上限");
+        ++header.references;
+        if(::pwrite(input.descriptor,&header,sizeof(header),0)!=sizeof(header))throw HostCallFault("無法更新繼承映射引用");
+        object->counted=true;
+    }
     mappings_->handles.emplace(input.handle,FileMappingState::Handle{std::move(object),input.access});
 #else
     (void)input;throw HostCallFault("此平台不支援繼承映射");
@@ -949,7 +1064,7 @@ std::uint64_t WindowsServices::map_file_view(GuestMemory& memory,const RetainedF
     (void)memory;(void)handle;(void)access;(void)offset;(void)size;(void)address;(void)dib;(void)copy_override;(void)replace_placeholder;(void)requirements;return fail(50);
 #else
     if(!runtime_.network.external_io)throw HostCallFault("共用映射不支援 deterministic compare");
-    if(handle.object->fence || handle.object->composition_luid)return fail(6);
+    if(handle.object->fence || handle.object->composition_luid || handle.object->kmt_bundle())return fail(6);
     const auto alignment=replace_placeholder?UINT64_C(4096):granularity;if(offset%alignment)return fail(1132);
     if(!allows(handle.object->protection,access) || ((access&0x1fU)&~handle.access))return fail(5);
     if((access&0x20U) && !(handle.access&0x28U))return fail(5);
@@ -1107,7 +1222,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_section(GuestState& stat
         if(service.symbol=="NtQuerySection" || service.symbol=="NtExtendSection"){
             if(!mappings_ || !mappings_->handles.contains(arg(0)))return finish(object_type(arg(0)).empty()?0xc0000008U:0xc0000024U);
             const auto& handle=mappings_->handles.at(arg(0));const bool extend=service.symbol=="NtExtendSection";
-            if(handle.object->fence || handle.object->composition_luid)return finish(0xc0000024U);
+            if(handle.object->fence || handle.object->composition_luid || handle.object->kmt_bundle())return finish(0xc0000024U);
             if(!(handle.access&(extend?16U:1U)))return finish(0xc0000022U);
             auto& object=*handle.object;
             if(!extend){
@@ -1161,7 +1276,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_section(GuestState& stat
         }
         if(!current_process_handle(arg(1),8U))return finish(current_process_handle(arg(1))?0xc0000022U:process_object_type(arg(1))==u"Process"?0xc00000bbU:0xc0000008U);
         if(!mappings_)return finish(0xc0000008U);const auto found=mappings_->handles.find(arg(0));if(found==mappings_->handles.end())return finish(0xc0000008U);
-        if(found->second.object->composition_luid)return finish(0xc0000024U);
+        if(found->second.object->composition_luid || found->second.object->kmt_bundle())return finish(0xc0000024U);
         const bool extended=service.symbol=="NtMapViewOfSectionEx";const auto allocation=static_cast<std::uint32_t>(arg(extended?5:8));
         if(!extended && (arg(3) || (arg(7)!=1 && arg(7)!=2)))return finish(0xc00000bbU);
         if(allocation && allocation!=0x4000U)return finish((allocation&~0x20006000U)?0xc000000dU:0xc00000bbU);
@@ -1201,6 +1316,106 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_section(GuestState& stat
     }catch(const MemoryFault&){return finish(0xc0000005U);}catch(const std::bad_alloc&){return finish(0xc0000017U);}
 #endif
 }
+std::uint32_t WindowsServices::kmt_bundle_section(const kmt_bundle::Attributes& attr,std::uint32_t desired,bool bundle,
+                                                std::span<const std::uint8_t> bytes,std::uint64_t& handle,
+                                                std::span<const std::shared_ptr<const KmtNativeFence>> fences){
+#if !defined(_WIN32)
+    if(!runtime_.network.external_io)return 0xc00000bbU;
+    const bool create=!bytes.empty();
+    if((!create && (!bundle || attr.name.empty())) || bytes.size()>kmt_bundle::maximum_bytes ||
+       fences.size()>kmt_bundle::maximum_members || (!fences.empty() && (!bundle || !create)))return 0xc000000dU;
+    try{
+        (void)mapping_session();
+        if(mappings_->handles.size()>=4096)return 0xc0000017U;
+        // 一般 KMT 成員是初始化後唯讀的描述，不能經客體 view 改寫資源識別。
+        const auto protection=bundle?kmt_bundle::storage_type|4U:2U;
+        KmtMappingOptions kmt;
+        for(std::size_t i=0;i<fences.size();++i){
+            if(!fences[i])continue;
+            const auto section=std::static_pointer_cast<Mapping>(fences[i]->section);
+            if(!section || !section->fence_anchor || section->name_space!=mappings_->name_space)return 0xc0000008U;
+            kmt.bundle[i]=section->fence_anchor;
+        }
+        // 區段內容與型別在具名物件鎖內一併發布，開啟者只會讀到完整的封裝。
+        auto opened=open_mapping(mappings_->name_space,attr.name,bytes.size(),protection,create,attr.security,nullptr,
+                                 GuestMemory::capacity_limit,bytes,false,kmt);
+        if(!opened.mapping){
+            switch(opened.error){
+            case 2:return 0xc0000034U;
+            case 5:return 0xc0000022U;
+            case 8:return 0xc0000017U;
+            case 123:return 0xc0000033U;
+            default:return 0xc000000dU;
+            }
+        }
+        auto& object=*opened.mapping;
+        if(object.kmt_bundle()!=bundle || object.image || object.fence || object.composition_luid)return 0xc0000024U;
+        if(create && opened.existed && (bundle || object.size<bytes.size() ||
+           std::memcmp(object.window->data,bytes.data(),bytes.size())))return 0xc0000035U;
+        // 一般 DXGK 共享 NT handle 沿用區段權限映射。成員循封裝時保存的 DACL 逐一授權。
+        const auto descriptor=opened.existed?shared_object_security(object.descriptor):attr.security;
+        const auto granted=object_security_access(descriptor,desired,kmt_bundle::access);
+        const auto id=runtime_.allocate_wait_handle();
+        mappings_->handles.emplace(id,FileMappingState::Handle{std::move(opened.mapping),granted});
+        try{if(attr.inherit)runtime_.handle_flags.emplace(id,1U);}
+        catch(...){mappings_->handles.erase(id);throw;}
+        handle=id;
+        return 0;
+    }catch(const SecurityDescriptorError& error){return error.code==5?0xc0000022U:0xc0000079U;}
+#else
+    (void)attr;(void)desired;(void)bundle;(void)bytes;(void)handle;(void)fences;return 0xc00000bbU;
+#endif
+}
+
+std::uint32_t WindowsServices::extract_kmt_bundle_fence(std::uint64_t bundle,unsigned index,const kmt_bundle::Attributes& attr,
+                                                       std::uint32_t desired,std::uint32_t limit,std::uint64_t& handle){
+#if !defined(_WIN32)
+    using Fence=KmtNativeFence;
+    if(!mapping_handle(bundle))return 0xc0000008U;
+    const auto& entry=mappings_->handles.at(bundle);
+    if(!entry.object->kmt_bundle() || index>=entry.object->bundle_fences.size())return 0xc0000024U;
+    if(!(entry.access&4U))return 0xc0000022U;
+    const auto anchor=entry.object->bundle_fences[index];
+    if(!anchor || !attr.name.empty() || (limit&~3U))return 0xc000000dU;
+    std::uint32_t granted;
+    try{
+        granted=object_security_access(attr.security,desired,{Fence::read_right|Fence::wait,Fence::read_right|Fence::signal,
+                                                              Fence::read_right,Fence::all_rights});
+    }catch(const SecurityDescriptorError& error){return error.code==5?0xc0000022U:0xc000000dU;}
+    if(!(granted&Fence::read_right))return 0xc000000dU;
+    if((granted&3U)&~limit)return 0xc0000022U;
+    auto opened=open_mapping(entry.object->name_space,u"",0,0,false,{},nullptr,GuestMemory::capacity_limit,{},false,{.fence=anchor});
+    if(!opened.mapping)return opened.error==8?0xc0000017U:0xc0000008U;
+    NativeFenceRecord record{};
+    constexpr auto shared=Fence::shared|Fence::nt_security;
+    constexpr auto flags=shared|Fence::no_signal|Fence::no_wait|Fence::no_gpu_access;
+    if(opened.mapping->size!=fence_page_size() || opened.mapping->protection!=4 ||
+       ::pread(opened.mapping->descriptor,&record,sizeof(record),native_fence_record_offset)!=sizeof(record) ||
+       record.signature!=NativeFenceRecord::magic || record.reserved || (record.flags&~flags) || (record.flags&shared)!=shared)
+        return 0xc0000008U;
+    if((granted&3U)&~kmt_native_access(record.flags))return 0xc0000022U;
+    opened.mapping->fence=record;
+    return kmt_fence_handle(opened.mapping,attr.inherit,granted,handle);
+#else
+    (void)bundle;(void)index;(void)attr;(void)desired;(void)limit;(void)handle;return 0xc00000bbU;
+#endif
+}
+
+std::uint32_t WindowsServices::read_kmt_bundle(std::uint64_t handle,std::vector<std::uint8_t>& bytes)const{
+#if !defined(_WIN32)
+    if(!mapping_handle(handle))return 0xc0000008U;
+    const auto& entry=mappings_->handles.at(handle);
+    if(!entry.object->kmt_bundle())return 0xc0000024U;
+    if(!(entry.access&4U))return 0xc0000022U;
+    if(entry.object->size>kmt_bundle::maximum_bytes)return 0xc000000dU;
+    const auto data=static_cast<const std::uint8_t*>(entry.object->window->data);
+    bytes.assign(data,data+entry.object->size);
+    return 0;
+#else
+    (void)handle;(void)bytes;return 0xc00000bbU;
+#endif
+}
+
 std::uint32_t WindowsServices::create_composition_surface(GuestMemory& memory,std::uint32_t desired,std::uint64_t attributes,std::uint64_t output){
 #if !defined(_WIN32)
     constexpr auto invalid_argument=0x80070057U;
@@ -1311,11 +1526,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_mapping(GuestState& state,G
             (mode!=2 && mode!=4 && mode!=8 && mode!=0x20U && mode!=0x40U && mode!=0x80U) ||
             (attributes==0x11000000U && mode!=2))) fail(87);
         else if (auto existing=create && !name.empty()?open_mapping(mappings_->name_space,name,0,0,false,{}):Opened{};existing.mapping){
-            // 已存在時沿用原物件；不能先擴張呼叫者此次傳入的檔案。
-            DirectoryLock lock(mappings_->name_space->directory);
-            const auto descriptor=shared_object_security(existing.mapping->descriptor);
-            const auto granted=object_security_access(descriptor,create_access,{0x20005U,0x20012U,0x20008U,0xf001fU});
-            result=runtime_.allocate_wait_handle();mappings_->handles.emplace(result,FileMappingState::Handle{std::move(existing.mapping),granted});runtime_.handle_flags[result]=security.inherit?1U:0U;last_error_=183;
+            if(existing.mapping->kmt_bundle())fail(6);
+            else {
+                // 已存在時沿用原物件；不能先擴張呼叫者此次傳入的檔案。
+                DirectoryLock lock(mappings_->name_space->directory);
+                const auto descriptor=shared_object_security(existing.mapping->descriptor);
+                const auto granted=object_security_access(descriptor,create_access,{0x20005U,0x20012U,0x20008U,0xf001fU});
+                result=runtime_.allocate_wait_handle();mappings_->handles.emplace(result,FileMappingState::Handle{std::move(existing.mapping),granted});runtime_.handle_flags[result]=security.inherit?1U:0U;last_error_=183;
+            }
         }
         else if (create && arg(0) != (x86_?UINT32_MAX:UINT64_MAX)) {
             const auto file = files_.find(arg(0));
@@ -1353,7 +1571,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_mapping(GuestState& state,G
             if (opened.error) fail(opened.error);
             else {
                 const auto access = create ? create_access : dword(0);
-                if (!create && !allows(opened.mapping->protection,access)) fail(5);
+                if(opened.mapping->kmt_bundle())fail(6);
+                else if (!create && !allows(opened.mapping->protection,access)) fail(5);
                 else {
                     DirectoryLock lock(mappings_->name_space->directory);const auto descriptor=shared_object_security(opened.mapping->descriptor);if(descriptor.empty())throw SecurityDescriptorError{1338};// 新建物件的初始 handle 具完整權限；DACL 保護之後的開啟。
                     const auto granted=create && !opened.existed?access:object_security_access(descriptor,access,{0x20005U,0x20012U,0x20008U,0xf001fU});
@@ -1403,5 +1622,14 @@ std::uint64_t WindowsServices::map_host_memory(GuestMemory& memory,std::shared_p
     }catch(const std::exception&){return 0;}
     runtime_.next_virtual=(address+size+granularity-1)&~(granularity-1);
     return address;
+}
+namespace detail {
+// 匿名宿主分頁（初始為零、宿主分頁對齊）：供 map_host_memory 映入客體，同時作為後端緩衝內容的零複製後備
+// （D3D12 CPU 可見堆積、D3D11 DISCARD 免複製更名共用）。
+std::shared_ptr<void> host_anonymous_pages(std::size_t size){
+    void* data=mmap(nullptr,size,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
+    if(data==MAP_FAILED)return nullptr;
+    return std::shared_ptr<void>(data,[size](void* pages){munmap(pages,size);});
+}
 }
 }

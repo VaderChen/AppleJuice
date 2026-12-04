@@ -18,7 +18,8 @@ namespace {
 using Guid=std::array<std::uint8_t,16>;
 constexpr Guid ole_guid(std::uint32_t a){Guid g{};for(unsigned i=0;i<4;++i)g[i]=static_cast<std::uint8_t>(a>>(8*i));g[8]=0xc0;g[15]=0x46;return g;}
 constexpr auto iid_unknown=ole_guid(0),iid_ole_advise_holder=ole_guid(0x111),iid_data_advise_holder=ole_guid(0x110),iid_enum_statdata=ole_guid(0x105),
-    iid_enum_oleverb=ole_guid(0x104),iid_view_object=ole_guid(0x10d),iid_persist_storage=ole_guid(0x10a),iid_ole_object=ole_guid(0x112);
+    iid_enum_oleverb=ole_guid(0x104),iid_view_object=ole_guid(0x10d),iid_persist_storage=ole_guid(0x10a),iid_ole_object=ole_guid(0x112),
+    iid_persist_file=ole_guid(0x10b),iid_ole_cache=ole_guid(0x11e),iid_data_object=ole_guid(0x10e);
 constexpr std::uint32_t s_ok=0,s_false=1,e_nointerface=0x80004002U,e_pointer=0x80004003U,e_unexpected=0x8000ffffU,e_invalidarg=0x80070057U,e_outofmemory=0x8007000eU,
     ole_e_noconnection=0x80040004U,oleobj_e_noverbs=0x80040180U,regdb_e_classnotreg=0x80040154U,regdb_e_keymissing=0x80040152U;
 constexpr std::uint32_t advf_nodata=1,advf_primefirst=2,advf_onlyonce=4;
@@ -33,6 +34,7 @@ std::span<const WindowsServiceDescriptor> ole_advise_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"ole32.dll","CreateOleAdviseHolder",1},{"ole32.dll","CreateDataAdviseHolder",1},{"ole32.dll","OleRegEnumVerbs",2},
         {"ole32.dll","OleRegEnumFormatEtc",3,0,0,0x2},{"ole32.dll","OleDraw",4,0,0,0x2},{"ole32.dll","OleLoad",4},{"ole32.dll","OleSave",3,0,0,0x4},
+        {"ole32.dll","OleCreateFromFile",8,0,0,0x8},{"ole32.dll","OleCreateFromFileEx",13,0,0,0x38},
         {"internal-ole32-oleadvise","QueryInterface",3},{"internal-ole32-oleadvise","AddRef",1},{"internal-ole32-oleadvise","Release",1},
         {"internal-ole32-oleadvise","Advise",3},{"internal-ole32-oleadvise","Unadvise",2,0,0,0x2},{"internal-ole32-oleadvise","EnumAdvise",2},
         {"internal-ole32-oleadvise","SendOnRename",2},{"internal-ole32-oleadvise","SendOnSave",1},{"internal-ole32-oleadvise","SendOnClose",1},
@@ -154,6 +156,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole_advise(GuestState& stat
                     const auto result=co_await com(view,3,{static_cast<std::uint32_t>(call(1)),static_cast<std::uint64_t>(static_cast<std::int64_t>(-1)),0,0,0,call(2),call(3),0,0,0});
                     (void)co_await release(view);co_return finish(result);
                 }
+                #include "ole_create_from_file.inc"
                 if(name=="OleSave"){
                     // (pPS, pStg, fSameAsLoad)
                     if(!call(0) || !call(1))co_return finish(e_invalidarg);const auto clsid=scratch(16);

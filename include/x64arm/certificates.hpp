@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 namespace x64arm {
@@ -45,6 +46,8 @@ struct CertificateStore {
     // CertSetStoreProperty 的存放區屬性（系統存放區開啟時帶 CERT_STORE_LOCALIZED_NAME_PROP_ID）；系統存放區的位置（CERT_SYSTEM_STORE_*_LOCATION）。
     std::map<std::uint32_t,std::vector<std::uint8_t>> properties;
     std::uint32_t system_location{};
+    std::map<std::uint64_t,std::vector<std::uint8_t>> ctls;
+    std::map<std::uint64_t,std::uint64_t> ctl_property_identities;
     bool operator==(const CertificateStore&) const = default;
 };
 struct CertificateChain {
@@ -65,13 +68,32 @@ struct CryptMessageSigner {
     std::vector<std::pair<std::string,std::vector<std::vector<std::uint8_t>>>> authenticated,unauthenticated;
     bool operator==(const CryptMessageSigner&) const = default;
 };
+enum class SignedMessageContent : std::uint8_t { Data, Pkcs7Ctl, CmsCtl };
+struct CertificateTrustListContext {
+    std::uint64_t pointer{},property_identity{};
+    std::uint32_t references{1};
+    // hCryptMsg 能修改訊息。CTL_CONTEXT 的編碼副本及其雜湊仍以建立時的資料為準。
+    std::vector<std::uint8_t> encoded;
+    std::uint64_t store{},identity{},source_store{},source_identity{};
+    std::shared_ptr<const std::vector<std::uint64_t>> enumeration;
+    std::size_t cursor{};
+    bool operator==(const CertificateTrustListContext& other) const {
+        return pointer==other.pointer && property_identity==other.property_identity && references==other.references &&
+            encoded==other.encoded && store==other.store && identity==other.identity && source_store==other.source_store &&
+            source_identity==other.source_identity && cursor==other.cursor &&
+            ((!enumeration && !other.enumeration) || (enumeration && other.enumeration && *enumeration==*other.enumeration));
+    }
+};
 struct CryptMessage {
     std::vector<std::uint8_t> encoded;
     std::uint32_t type{},references{1};
     bool finalized{};
     // 編碼用的訊息：累積的內容、分離簽章、簽署者、雜湊演算法、附帶的憑證與 CRL；完成時產生 encoded。
-    bool encoder{},detached{};std::vector<std::uint8_t> content;std::vector<CryptMessageSigner> signers;std::string hash_oid;
+    bool encoder{},detached{};
+    SignedMessageContent signed_content{SignedMessageContent::Data};
+    std::vector<std::uint8_t> content;std::vector<CryptMessageSigner> signers;std::string hash_oid;
     std::vector<std::vector<std::uint8_t>> certificates,crls;
+    std::optional<CertificateTrustListContext> trust_list;
     bool operator==(const CryptMessage&) const = default;
 };
 struct CryptOidFunction {

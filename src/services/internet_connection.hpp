@@ -45,6 +45,27 @@ inline std::optional<std::string> url_host(std::string_view url){
         if(U_FAILURE(status) || info.errors || size<=0 || size>255)return {};host.assign(ascii.data(),static_cast<std::size_t>(size));
     }return host;
 }
+inline std::optional<std::string> destination_host(std::string_view destination){
+    if(destination.empty())return {};
+    if(destination.starts_with("\\\\")){
+        destination.remove_prefix(2);
+        if(destination.starts_with("?\\")){
+            destination.remove_prefix(2);
+            if(destination.size()<4 || (destination[0]!='U' && destination[0]!='u') ||
+               (destination[1]!='N' && destination[1]!='n') || (destination[2]!='C' && destination[2]!='c') ||
+               destination[3]!='\\')return {};
+            destination.remove_prefix(4);
+        }
+        destination=destination.substr(0,destination.find('\\'));
+        if(destination.empty() || destination.find_first_of("[]:/?#@")!=destination.npos)return {};
+        return url_host("file://"+std::string(destination));
+    }
+    if(destination.find("://")!=destination.npos)return url_host(destination);
+    if(destination.find_first_of("/\\?#@")!=destination.npos)return {};
+    if(destination.front()!='[' && std::count(destination.begin(),destination.end(),':')>1)
+        return url_host("icmp://["+std::string(destination)+"]");
+    return url_host("icmp://"+std::string(destination));
+}
 inline std::uint16_t checksum(std::span<const std::uint8_t> bytes){
     std::uint32_t sum=0;for(std::size_t i=0;i<bytes.size();i+=2)sum+=(std::uint32_t{bytes[i]}<<8)|(i+1<bytes.size()?bytes[i+1]:0);
     while(sum>>16)sum=(sum&65535U)+(sum>>16);return static_cast<std::uint16_t>(~sum);
@@ -57,17 +78,20 @@ inline bool echo_reply(std::span<const std::uint8_t> reply,std::span<const std::
 }
 class Probe final:public NativeHttp {
 public:
-    explicit Probe(std::string host):worker_([this,host=std::move(host)]{run(host);}){}
+    explicit Probe(std::string host,bool record_local=false):
+        worker_([this,host=std::move(host),record_local]{run(host,record_local);}){}
     ~Probe() override{cancel();if(worker_.joinable())worker_.join();}
     bool done() const override{return done_.load(std::memory_order_acquire);}
     HttpResult take() override{if(!done()){HttpResult result;result.error=995;return result;}return result_;}
+    sockaddr_storage local_address() const{return done()?local_:sockaddr_storage{};}
     void cancel() noexcept override{canceled_.store(true,std::memory_order_relaxed);}
     process_io::Counters io_counters() const override{process_io::Counters result;for(unsigned i=0;i<6;++i)result.values[i]=io_[i].load(std::memory_order_relaxed);return result;}
 private:
     // 共用 NativeHttp 的完成／取消／I/O 計數介面；不產生 HTTP 要求或偽造 HTTP 狀態。
     std::atomic<bool> done_{},canceled_{};std::array<std::atomic<std::uint64_t>,6> io_{};
+    sockaddr_storage local_{};
     HttpResult result_=[]{HttpResult result;result.error=2250;return result;}();std::thread worker_;
-    void run(const std::string& host) noexcept{
+    void run(const std::string& host,bool record_local) noexcept{
         try{
             addrinfo hints{};hints.ai_family=AF_UNSPEC;hints.ai_socktype=SOCK_DGRAM;addrinfo* addresses=nullptr;
             const auto error=::getaddrinfo(host.c_str(),nullptr,&hints,&addresses);
@@ -76,14 +100,14 @@ private:
                 const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);unsigned count=0;
                 for(auto item=addresses;item && count++<32 && !canceled_.load() && std::chrono::steady_clock::now()<deadline;item=item->ai_next){
                     if(item->ai_family!=AF_INET && item->ai_family!=AF_INET6)continue;
-                    if(ping(*item,std::min(deadline,std::chrono::steady_clock::now()+std::chrono::milliseconds(500)))){result_.error=0;break;}
+                    if(ping(*item,std::min(deadline,std::chrono::steady_clock::now()+std::chrono::milliseconds(500)),record_local)){result_.error=0;break;}
                 }
             }
             if(canceled_.load())result_.error=995;
         }catch(...){result_.error=2250;}
         done_.store(true,std::memory_order_release);
     }
-    bool ping(const addrinfo& target,std::chrono::steady_clock::time_point deadline){
+    bool ping(const addrinfo& target,std::chrono::steady_clock::time_point deadline,bool record_local){
         const bool ipv6=target.ai_family==AF_INET6;
         struct Socket{int fd;~Socket(){if(fd>=0)::close(fd);}} socket{::socket(target.ai_family,SOCK_DGRAM,ipv6?IPPROTO_ICMPV6:IPPROTO_ICMP)};
         if(socket.fd<0)return false;(void)::fcntl(socket.fd,F_SETFD,FD_CLOEXEC);const auto flags=::fcntl(socket.fd,F_GETFL,0);
@@ -100,7 +124,13 @@ private:
             std::array<std::uint8_t,2048> response{};const auto size=::recv(socket.fd,response.data(),response.size(),0);
             if(size<0){if(errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK)continue;return false;}
             if(!size)return false;io_[0].fetch_add(1);io_[3].fetch_add(static_cast<std::uint64_t>(size));
-            if(echo_reply(std::span(response).first(static_cast<std::size_t>(size)),packet,ipv6))return true;
+            if(echo_reply(std::span(response).first(static_cast<std::size_t>(size)),packet,ipv6)){
+                if(record_local){
+                    sockaddr_storage address{};socklen_t length=sizeof(address);
+                    if(::getsockname(socket.fd,reinterpret_cast<sockaddr*>(&address),&length)==0)local_=address;
+                }
+                return true;
+            }
         }return false;
     }
 };

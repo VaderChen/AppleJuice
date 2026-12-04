@@ -117,6 +117,17 @@ class MetalRaster final:public RasterSurface,public std::enable_shared_from_this
         readers_.push_back({owner.weak_from_this(),owner.commands_});
     }
     void begin(){finish_readers(false);if(!commands_)commands_=[device_->queue commandBuffer];}
+    id<MTLTexture> blit_input(MetalRaster& source){
+        source.flush();begin();source.add_reader(*this);
+        if(&source!=this)return source.texture_;
+        auto input=texture(width_,height_);
+        auto copy=[commands_ blitCommandEncoder];MetalEncoderScope copy_scope{copy};
+        [copy copyFromTexture:texture_ sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+              sourceSize:MTLSizeMake(width_,height_,1) toTexture:input destinationSlice:0 destinationLevel:0
+              destinationOrigin:MTLOriginMake(0,0,0)];
+        copy_scope.end();
+        return input;
+    }
     static void transform(Params& p,const GuiTransform& matrix){
         if(matrix==gui_identity)return;const auto inverse=gui_inverse(matrix);if(!inverse)throw std::invalid_argument("GDI 轉換不可逆");
         for(unsigned i=0;i<4;++i)p.inverse_linear[i]=static_cast<float>((*inverse)[i]);for(unsigned i=0;i<2;++i)p.inverse_offset[i]=static_cast<float>((*inverse)[i+4]);p.transformed=1;
@@ -262,14 +273,26 @@ public:
     }}
     void draw(const GuiDraw& d,RasterSurface* pattern=nullptr)override{@autoreleasepool{if(d.kind==GuiDraw::Kind::Text){text(d);return;}if(d.kind==GuiDraw::Kind::Icon){icon(d);return;}auto p=params(d);if(d.kind==GuiDraw::Kind::Fill)p.kind=0;else if(d.kind==GuiDraw::Kind::Rectangle)p.kind=1;else if(d.kind==GuiDraw::Kind::Ellipse)p.kind=2;else if(d.kind==GuiDraw::Kind::Line)p.kind=3;else throw std::invalid_argument("Metal raster 不支援此圖元");id<MTLTexture> input=nil;if(pattern){auto* source=dynamic_cast<MetalRaster*>(pattern);if(!source || source==this)throw std::invalid_argument("不合法的 raster pattern");source->flush();begin();source->add_reader(*this);input=source->texture_;p.bitmap_pattern=d.pattern_monochrome?2:1;}submit(p,d.excluded,input);}}
     void blit(RasterSurface& other,const std::array<std::int32_t,4>& destination,const std::array<std::int32_t,4>& source,const GuiDc& dc,std::uint32_t blend,const RasterBlit& options={},RasterSurface* pattern=nullptr)override{@autoreleasepool{
-        auto* src=dynamic_cast<MetalRaster*>(&other);if(!src)throw std::invalid_argument("不同 raster backend 的 blit");src->flush();id<MTLTexture> input=src->texture_;begin();
-        src->add_reader(*this);
-        if(src==this){input=texture(width_,height_);auto copy=[commands_ blitCommandEncoder];MetalEncoderScope copy_scope{copy};[copy copyFromTexture:texture_ sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(width_,height_,1) toTexture:input destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];copy_scope.end();}
+        auto* src=dynamic_cast<MetalRaster*>(&other);if(!src)throw std::invalid_argument("不同 raster backend 的 blit");
+        const auto input=blit_input(*src);
         Params p;p.kind=4;p.rect=destination;p.source=source;p.clip=dc.clipped?dc.clip:std::array<std::int32_t,4>{0,0,static_cast<std::int32_t>(width_),static_cast<std::int32_t>(height_)};p.blend=blend;p.stretch=blend==UINT32_MAX?dc.stretch_mode:3;p.dst_dib=dib_alpha_;p.excludes=static_cast<std::uint32_t>(dc.excluded.size());
         transform(p,gui_device_transform(dc));
         p.operation=options.operation;p.transparent=options.transparent;p.color=options.brush.color;p.hatch=options.brush.hatch;p.opaque=options.brush.pattern_opaque;p.background=options.brush.pattern_background;p.brush_origin=options.brush.brush_origin;p.pattern_color=options.brush.pattern_color;
         id<MTLTexture> brush=nil;if(pattern){auto* paint=dynamic_cast<MetalRaster*>(pattern);if(!paint || paint==this)throw std::invalid_argument("不合法的 raster brush");paint->flush();paint->add_reader(*this);brush=paint->texture_;p.bitmap_pattern=options.brush.pattern_monochrome?2:1;}
         submit(p,dc.excluded,input,brush);
+    }}
+    void blend_coverage(MetalRaster& coverage,const GuiRect& destination,const GuiRect& source,const GuiDc& dc,
+                        const RasterCoverageBlend& blend){@autoreleasepool{
+        auto* gamma=dynamic_cast<MetalRaster*>(blend.gamma);
+        if(blend.gamma && (!gamma || gamma==this || gamma==&coverage || gamma->width()<512 || !gamma->height()))
+            throw std::invalid_argument("次像素混合的 gamma 表面無效");
+        const auto input=blit_input(coverage);
+        if(gamma){gamma->flush();gamma->add_reader(*this);}
+        Params p;p.kind=6;p.rect=destination;p.source=source;p.color=blend.foreground;p.fill=blend.uncorrected;
+        p.clip=dc.clipped?dc.clip:GuiRect{0,0,static_cast<std::int32_t>(width_),static_cast<std::int32_t>(height_)};
+        p.excludes=static_cast<std::uint32_t>(dc.excluded.size());p.bitmap_pattern=gamma!=nullptr;
+        transform(p,gui_device_transform(dc));
+        submit(p,dc.excluded,input,gamma?gamma->texture_:nil);
     }}
     GuiBitmap snapshot()override{flush(true);GuiBitmap result{width_,height_,std::vector<std::uint32_t>(static_cast<std::size_t>(width_)*height_)};[texture_ getBytes:result.pixels.data() bytesPerRow:static_cast<NSUInteger>(width_)*4 fromRegion:MTLRegionMake2D(0,0,width_,height_) mipmapLevel:0];for(auto& p:result.pixels)p=bgra(p);return result;}
     std::uint32_t pixel(std::uint32_t x,std::uint32_t y)override{if(x>=width_ || y>=height_)return UINT32_MAX;flush(true);std::uint32_t p=0;[texture_ getBytes:&p bytesPerRow:4 fromRegion:MTLRegionMake2D(x,y,1,1) mipmapLevel:0];return bgra(p)&0xffffffU;}
@@ -318,6 +341,13 @@ public:
         if(wait && last_){[last_ waitUntilCompleted];if(last_.status==MTLCommandBufferStatusError)throw std::runtime_error(std::string("Metal 執行失敗：")+last_.error.localizedDescription.UTF8String);}
     }}
 };
+}
+void blend_raster_coverage(RasterSurface& target,RasterSurface& coverage,const GuiRect& destination,
+                           const GuiRect& source,const GuiDc& dc,const RasterCoverageBlend& blend){
+    auto* dst=dynamic_cast<MetalRaster*>(&target);
+    auto* mask=dynamic_cast<MetalRaster*>(&coverage);
+    if(!dst || !mask)throw std::invalid_argument("不同 raster backend 的次像素混合");
+    dst->blend_coverage(*mask,destination,source,dc,blend);
 }
 std::shared_ptr<RasterSurface> make_hardware_raster(std::uint32_t w,std::uint32_t h,std::span<const std::uint32_t> pixels,void* view){if(!w || !h || w>16384 || h>16384 || std::uint64_t{w}*h>64*1024*1024)throw std::invalid_argument("Metal surface 大小超限");@autoreleasepool{return std::make_shared<MetalRaster>(w,h,pixels,view);}}
 std::shared_ptr<RasterSurface> make_kmt_primary_raster(std::shared_ptr<KmtPrimarySurface> primary){

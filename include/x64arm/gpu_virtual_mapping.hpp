@@ -46,6 +46,8 @@ std::uint32_t map_gpu_virtual_address(std::uint64_t base,std::uint64_t minimum,s
                                       std::uint64_t bytes,const GpuVaBinding& binding,std::uint64_t& result);
 void release_gpu_virtual_mappings(std::uint64_t allocation);
 GpuVaPage resolve_gpu_virtual_address(std::uint64_t address);
+// 保留中的原生 GPU 位址可附掛宿主儲存；客體仍無權釋放或重新映射該位址。
+bool bind_native_gpu_virtual_storage(std::uint64_t address,std::uint64_t bytes,std::weak_ptr<const void> storage);
 std::uint32_t prepare_gpu_virtual_update(GpuVaUpdate& update);
 std::uint32_t apply_gpu_virtual_update(const GpuVaUpdate& update);
 }

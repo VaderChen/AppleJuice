@@ -189,7 +189,8 @@ std::optional<std::uint64_t> WindowsServices::default_gui_control(GuestMemory& m
     if(gui_control_class(window)==u"tooltips_class32" || gui_control_class(window)==u"sysheader32" || (gui_control_class(window)==u"syslistview32" && message.message==0x4e))return std::nullopt;
     if(message.message==0x55 && message.lparam==4)return std::nullopt;
     if(gui_control_class(window)==u"msctls_statusbar32" && message.message==0x409)return std::nullopt;
-    if(message.message==0x83 || message.message==0x81 || message.message==0x84 || message.message==0x86 || message.message==0x21 || message.message==6 || message.message==0xa1 || message.message==0xa3 || message.message==0x112 || message.message==0x10 || message.message==15 || message.message==0x47 || message.message==0x1f)return std::nullopt;
+    if(message.message==0x83 || message.message==0x81 || message.message==0x84 || message.message==0x86 || message.message==0x21 || message.message==6 || message.message==0xa1 || message.message==0xa3 || message.message==0x112 || message.message==0x10 || message.message==15 || message.message==0x47 || message.message==0x1f ||
+       message.message==0x317 || message.message==0x318)return std::nullopt;
     return gui_control_message(memory,message,window.unicode);
 }
 std::optional<std::uint32_t> WindowsServices::invoke_stock_gui(GuestState& state,GuestMemory& memory){
@@ -656,7 +657,14 @@ void WindowsServices::destroy_window(GuestState& state, GuestMemory& memory, std
 std::optional<std::uint32_t> WindowsServices::resume_gui(GuestState& state, GuestMemory& memory, const CallbackFrame& frame, std::uint64_t value) {
     const auto handle = frame.value;
     if (!gui_.windows.contains(handle)) { complete_call(state,memory,0); return std::nullopt; }
-    if(frame.continuation==Continuation::GuiModalEnd){const auto result=gui_.windows.at(handle).dialog_result;auto callbacks=revoke_gui_drop_targets(memory,handle);erase_window(handle);start_callbacks(state,memory,std::move(callbacks),Continuation::Return,result);return std::nullopt;}
+    const auto erase_with_releases=[&](std::uint64_t result){
+        auto callbacks=revoke_gui_drop_targets(memory,handle);
+        erase_window(handle);
+        if(accessible_)callbacks.push_back({resolve("internal-accessible","AccProps.Reap").value,{}});
+        start_callbacks(state,memory,std::move(callbacks),Continuation::Return,result);
+        return std::optional<std::uint32_t>{};
+    };
+    if(frame.continuation==Continuation::GuiModalEnd)return erase_with_releases(gui_.windows.at(handle).dialog_result);
     if(frame.continuation==Continuation::GuiModalInit || frame.continuation==Continuation::GuiModalDispatch){
         if(frame.continuation==Continuation::GuiModalInit){auto& w=gui_.windows.at(handle);w.visible=true;if(native_gui_)show_native_window(handle,true);if(gui_.windows.contains(w.owner)){
             w.modal_owner_was_enabled=gui_.shell_open_with.contains(handle)?gui_.shell_open_with.at(handle).owner_enabled:gui_.print_dialogs.contains(handle)?gui_.print_dialogs.at(handle).owner_enabled:gui_.common_dialogs.contains(handle)?gui_.common_dialogs.at(handle).owner_enabled:gui_.windows.at(w.owner).enabled;
@@ -681,9 +689,9 @@ std::optional<std::uint32_t> WindowsServices::resume_gui(GuestState& state, Gues
     }
     std::uint64_t result = handle;
     if (frame.continuation == Continuation::GuiDestroy || frame.continuation == Continuation::GuiDestroyDefault) {
-        result = frame.continuation == Continuation::GuiDestroy ? 1 : 0;auto callbacks=revoke_gui_drop_targets(memory,handle);erase_window(handle);start_callbacks(state,memory,std::move(callbacks),Continuation::Return,result);return std::nullopt;
+        return erase_with_releases(frame.continuation==Continuation::GuiDestroy?1:0);
     } else if ((frame.continuation == Continuation::GuiNcCreate && !value) || (frame.continuation == Continuation::GuiCreate && signed32(value) == -1)) {
-        auto callbacks=revoke_gui_drop_targets(memory,handle);erase_window(handle);start_callbacks(state,memory,std::move(callbacks),Continuation::Return,0);return std::nullopt;
+        return erase_with_releases(0);
     } else if (gui_.windows.at(handle).style & 0x10000000U) {
         // 非模態對話框（WM_INITDIALOG 之後）等已帶 WS_VISIBLE 的視窗；CreateWindowEx 建立中的視窗此時樣式不含 WS_VISIBLE。
         gui_.windows.at(handle).visible = true;
@@ -821,6 +829,11 @@ std::span<const WindowsServiceDescriptor> gui_core_service_descriptors(){
     };return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service) {
+    if(service.symbol.starts_with("DefWindowProc")){
+        const WindowsCall call(state,memory,service);
+        const auto message=static_cast<std::uint32_t>(call(1));
+        if(message==0x317 || message==0x318)return invoke_window_print_message(state,memory,service);
+    }
     if(service.symbol=="NotifyDestruction"){
         return nested_continuation(state,memory,"NotifyDestruction",[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
             const WindowsCall call(s,m,service);
@@ -1348,6 +1361,24 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, Gues
                     if(!handles(GuestAddress{procedure}))memory.check(GuestAddress{procedure},1,Access::Execute);window.procedure=procedure;window.unicode=encoding;publish_gui_window(handle);
                 } }
                 else if (index == -6) {result=window.instance;if(set)window.instance=arg(2);}
+                else if (index == -8) {
+                    // GWLP_HWNDPARENT：子視窗回傳父視窗，頂層視窗回傳擁有者。VCL 的 UpdateBounds 以此取得父視窗，
+                    // 再把 GetWindowRect 的螢幕座標換回父視窗座標；回傳 0 會讓子控制項位置被存成螢幕座標而整塊偏移。
+                    const bool child=(window.style&0x40000000U)!=0;
+                    result=child?window.parent:window.owner;
+                    if(set){
+                        // 子視窗依 Windows 行為改變父視窗（與 SetParent 同一流程）；頂層視窗改變擁有者。
+                        if(child)result=nested_service(state,memory,"user32.dll","SetParent",{handle,arg(2)});
+                        else {
+                            auto owner=arg(2);if(owner==gui_.desktop)owner=0;
+                            bool cycle=owner==handle;
+                            for(auto cursor=owner;cursor && !cycle;){const auto next=gui_.windows.find(cursor);if(next==gui_.windows.end())break;cursor=next->second.owner;cycle=cursor==handle;}
+                            if(owner && !gui_.windows.contains(owner)){fail(1400);result=0;}
+                            else if(cycle){fail(87);result=0;}
+                            else {window.owner=owner;present_gui(handle);}
+                        }
+                    }
+                }
                 else if (index == -12) {result=gui_menu_or_control_id(window);if(set){gui_menu_or_control_id(window)=arg(2);publish_gui_window(handle);}}
                 else if (index == -16 || index == -20) {
                     result=index==-16?window.style:window.ex_style;

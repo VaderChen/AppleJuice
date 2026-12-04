@@ -6,7 +6,9 @@
 //   CryptGetMessageCertificates、CryptMsgGetAndVerifySigner、CryptHashMessage／CryptVerifyMessageHash／CryptVerifyDetachedMessageHash。
 {
 const auto encoder_message=[&]()->CryptMessage*{if(symbol!="CryptMsgUpdate" && symbol!="CryptMsgGetParam")return nullptr;const auto found=certs.messages.find(arg(0));return found!=certs.messages.end() && found->second.encoder?&found->second:nullptr;};
-if(symbol=="CryptMsgOpenToEncode" || symbol=="CryptMsgControl" || encoder_message() || symbol=="CryptSignMessage" || symbol=="CryptVerifyMessageSignature" ||
+if(symbol=="CryptMsgOpenToEncode" || symbol=="CryptMsgControl" || symbol=="CryptMsgSignCTL" ||
+   symbol=="CryptMsgEncodeAndSignCTL" || symbol.starts_with("CryptMsgCountersign") ||
+   symbol.starts_with("CryptMsgVerifyCountersignatureEncoded") || encoder_message() || symbol=="CryptSignMessage" || symbol=="CryptVerifyMessageSignature" ||
    symbol=="CryptVerifyDetachedMessageSignature" || symbol=="CryptGetMessageSignerCount" || symbol=="CryptGetMessageCertificates" || symbol=="CryptMsgGetAndVerifySigner" ||
    symbol=="CryptHashMessage" || symbol=="CryptVerifyMessageHash" || symbol=="CryptVerifyDetachedMessageHash"){
     const auto load=[&](std::uint64_t at){return memory.load(GuestAddress{at},bits);};
@@ -33,26 +35,94 @@ if(symbol=="CryptMsgOpenToEncode" || symbol=="CryptMsgControl" || encoder_messag
         MessageSignerInput signer;try{signer.key=cng::decode(der,private_key);}catch(const cng::Error& error){throw CertificateError{error.code};}if(!private_key)throw CertificateError{0x8009000dU};
         signer.issuer=std::move(issuer);signer.serial=std::move(serial);signer.md=md;for(const auto& [oid,values]:authenticated)signer.authenticated.push_back({oid,values});for(const auto& [oid,values]:unauthenticated)signer.unauthenticated.push_back({oid,values});return signer;};
     const auto context_der=[&](std::uint64_t context,bool crl)->const std::vector<std::uint8_t>&{const auto& table=crl?certs.crl_contexts:certs.contexts;const auto found=table.find(context);if(found==table.end())throw CertificateError{0x80070057};return found->second.der;};
+    const auto signer_entries=[&](std::uint64_t count,std::uint64_t table){
+        if(count>4096 || (count && !table))throw CertificateError{0x80070057U};
+        const auto stride=count?load32(table):0;
+        if(count && stride<12*unit)throw CertificateError{0x80070057U};
+        std::vector<CryptMessageSigner> signers;
+        signers.reserve(static_cast<std::size_t>(count));
+        for(std::uint64_t i=0;i<count;++i){
+            const auto entry=table+i*stride;
+            const auto cert_info=load(entry+unit);
+            if(!cert_info)throw CertificateError{0x80070057U};
+            const auto [der,private_key]=key_der(load(entry+2*unit),load32(entry+3*unit));
+            const auto [oid,md]=digest_of(entry+4*unit);(void)md;
+            if(!private_key)throw CertificateError{0x8009000dU};
+            CryptMessageSigner signer;
+            signer.key=der;signer.private_key=private_key;
+            signer.issuer=blob_at(cert_info+6*unit);signer.serial=blob_at(cert_info+unit);signer.hash_oid=oid;
+            signer.authenticated=attributes_at(load32(entry+8*unit),load(entry+9*unit));
+            signer.unauthenticated=attributes_at(load32(entry+10*unit),load(entry+11*unit));
+            signers.push_back(std::move(signer));
+        }
+        return signers;
+    };
+    const auto signing_keys=[&](const std::vector<CryptMessageSigner>& signers){
+        std::vector<MessageSignerInput> inputs;
+        inputs.reserve(signers.size());
+        for(const auto& signer:signers){
+            std::unique_ptr<ASN1_OBJECT,decltype(&ASN1_OBJECT_free)> object(OBJ_txt2obj(signer.hash_oid.c_str(),1),ASN1_OBJECT_free);
+            const auto* md=object?EVP_get_digestbyobj(object.get()):nullptr;
+            if(!md)throw CertificateError{0x80091002U};
+            inputs.push_back(make_signer(signer.key,signer.private_key,signer.issuer,signer.serial,md,
+                                         signer.authenticated,signer.unauthenticated));
+        }
+        return inputs;
+    };
+    const auto signer_certificate=[&](std::uint64_t type,std::uint64_t signer){
+        if(type==3){
+            const auto chain=load(load(signer+16));
+            const auto element=load(load(chain+16));
+            signer=load(element+unit);
+        }else if(type!=2)throw CertificateError{0x80070057U};
+        return decode_certificate(context_der(signer,false));
+    };
+    const auto signature_key=[](X509* cert){
+        cng::Key key(X509_get_pubkey(cert),EVP_PKEY_free);
+        if(!key)throw CertificateError{0x8009310bU};
+        return key;
+    };
+    const auto message_encoding=[](std::uint32_t encoding){
+        if(!(encoding&0x10001U) || (encoding&~0x10001U))throw CertificateError{0x80070057U};
+    };
+    const auto read_signed_info=[&](std::uint64_t info,CryptMessage& message){
+        if(!info)throw CertificateError{87};
+        const auto size=load32(info);
+        if(size<8+5*unit)throw CertificateError{0x80070057U};
+        const auto signers=load32(info+4);
+        if(signers>16)throw CertificateError{87};
+        if(message.signed_content!=SignedMessageContent::Data && size>=8+7*unit && load32(info+8+5*unit))
+            throw CertificateError{50};
+        message.signers=signer_entries(signers,load(info+8));
+        const auto certificates=load32(info+8+unit),certificate_table=load(info+8+2*unit);
+        const auto crls=load32(info+8+3*unit),crl_table=load(info+8+4*unit);
+        if(certificates>4096 || crls>4096 || (certificates && !certificate_table) || (crls && !crl_table))
+            throw CertificateError{87};
+        for(std::uint64_t i=0;i<certificates;++i){
+            auto der=blob_at(certificate_table+i*2*unit);
+            (void)decode_certificate(der);
+            message.certificates.push_back(std::move(der));
+        }
+        for(std::uint64_t i=0;i<crls;++i){
+            auto der=blob_at(crl_table+i*2*unit);
+            (void)decode_crl(der);
+            message.crls.push_back(std::move(der));
+        }
+    };
+    const auto ctl_content_form=[](bool cms){
+        return cms?SignedMessageContent::CmsCtl:SignedMessageContent::Pkcs7Ctl;
+    };
     if(symbol=="CryptMsgOpenToEncode"){
         // (dwMsgEncodingType, dwFlags, dwMsgType, pvMsgEncodeInfo, pszInnerContentObjID, pStreamInfo)
-        if((u32(0)&0xffff0000U)!=0x10000U || (u32(1)&~4U) || arg(5))throw CertificateError{50};
-        if(arg(4) && read_ansi(memory,arg(4),128)!="1.2.840.113549.1.7.1")throw CertificateError{50};
+        if((u32(0)&0xffff0000U)!=0x10000U || (u32(1)&~0x8004U) || arg(5))throw CertificateError{50};
+        const auto oid=arg(4)?read_ansi(memory,arg(4),128):"1.2.840.113549.1.7.1";
+        const bool ctl=oid==ctl_content_oid;
+        if((!ctl && oid!="1.2.840.113549.1.7.1") || (ctl && u32(2)!=2) || (!ctl && (u32(1)&0x8000U)))
+            throw CertificateError{50};
         if(certs.messages.size()>=128)throw CertificateError{8};CryptMessage message;message.encoder=true;message.detached=(u32(1)&4U)!=0;message.type=u32(2);
+        if(ctl)message.signed_content=ctl_content_form((u32(1)&0x8000U)!=0);
         if(message.type==2){
-            const auto info=arg(3);if(!info)throw CertificateError{87};if(load32(info)<8+5*unit)throw CertificateError{0x80070057};
-            const auto signers=load32(info+4),table=load(info+8);if(signers>16 || (signers && !table))throw CertificateError{87};
-            const auto stride=signers?load32(table):0U;if(signers && stride<12*unit)throw CertificateError{0x80070057};
-            for(std::uint32_t i=0;i<signers;++i){
-                const auto entry=table+std::uint64_t{i}*stride;const auto cert_info=load(entry+unit);if(!cert_info)throw CertificateError{87};
-                const auto spec=load32(entry+3*unit);const auto [der,private_key]=key_der(load(entry+2*unit),spec);const auto [oid,md]=digest_of(entry+4*unit);(void)md;
-                CryptMessageSigner signer;signer.key=der;signer.private_key=private_key;signer.issuer=blob_at(cert_info+6*unit);signer.serial=blob_at(cert_info+unit);signer.hash_oid=oid;
-                signer.authenticated=attributes_at(load32(entry+8*unit),load(entry+9*unit));signer.unauthenticated=attributes_at(load32(entry+10*unit),load(entry+11*unit));
-                if(!private_key)throw CertificateError{0x8009000dU};message.signers.push_back(std::move(signer));
-            }
-            const auto certificates=load32(info+8+unit),certificate_table=load(info+8+2*unit),crls=load32(info+8+3*unit),crl_table=load(info+8+4*unit);
-            if(certificates>4096 || crls>4096 || (certificates && !certificate_table) || (crls && !crl_table))throw CertificateError{87};
-            for(std::uint32_t i=0;i<certificates;++i){auto der=blob_at(certificate_table+std::uint64_t{i}*2*unit);(void)decode_certificate(der);message.certificates.push_back(std::move(der));}
-            for(std::uint32_t i=0;i<crls;++i){auto der=blob_at(crl_table+std::uint64_t{i}*2*unit);(void)decode_crl(der);message.crls.push_back(std::move(der));}
+            read_signed_info(arg(3),message);
         }else if(message.type==5){
             const auto info=arg(3);if(!info)throw CertificateError{87};if(load32(info)<5*unit)throw CertificateError{0x80070057};message.hash_oid=digest_of(info+2*unit).first;
         }else if(message.type!=1)throw CertificateError{50};
@@ -67,9 +137,10 @@ if(symbol=="CryptMsgOpenToEncode" || symbol=="CryptMsgControl" || encoder_messag
                     if(!data_message || !PKCS7_set_type(data_message.get(),NID_pkcs7_data) || !ASN1_OCTET_STRING_set(data_message->d.data,encoding_message->content.data(),static_cast<int>(encoding_message->content.size())))throw CertificateError{8};
                     encoding_message->encoded=encoded(data_message.get(),i2d_PKCS7);}
                 else if(encoding_message->type==5){std::unique_ptr<ASN1_OBJECT,decltype(&ASN1_OBJECT_free)> object(OBJ_txt2obj(encoding_message->hash_oid.c_str(),1),ASN1_OBJECT_free);encoding_message->encoded=hash_pkcs7(encoding_message->content,encoding_message->detached,EVP_get_digestbyobj(object.get()));}
-                else{std::vector<MessageSignerInput> inputs;for(const auto& signer:encoding_message->signers){std::unique_ptr<ASN1_OBJECT,decltype(&ASN1_OBJECT_free)> object(OBJ_txt2obj(signer.hash_oid.c_str(),1),ASN1_OBJECT_free);
-                        inputs.push_back(make_signer(signer.key,signer.private_key,signer.issuer,signer.serial,EVP_get_digestbyobj(object.get()),signer.authenticated,signer.unauthenticated));}
-                    encoding_message->encoded=sign_pkcs7(encoding_message->content,encoding_message->detached,inputs,encoding_message->certificates,encoding_message->crls);}
+                else{auto inputs=signing_keys(encoding_message->signers);
+                    encoding_message->encoded=sign_pkcs7(encoding_message->content,encoding_message->detached,inputs,
+                                                          encoding_message->certificates,encoding_message->crls,
+                                                          encoding_message->signed_content);}
                 encoding_message->finalized=true;
             }
             result=1;
@@ -89,6 +160,82 @@ if(symbol=="CryptMsgOpenToEncode" || symbol=="CryptMsgControl" || encoder_messag
             }
             result=1;
         }
+    }else if(symbol=="CryptMsgSignCTL" || symbol=="CryptMsgEncodeAndSignCTL"){
+        message_encoding(u32(0));
+        const bool encode=symbol=="CryptMsgEncodeAndSignCTL";
+        const auto flags=u32(encode?3:4);
+        const auto out=arg(encode?4:5),length=arg(encode?5:6);
+        if(!length || (flags&~(encode?0x8003U:0x8000U)))throw CertificateError{0x80070057U};
+        if((flags&2U) && !(flags&1U))throw CertificateError{0x80070057U};
+        if(flags&1U)throw CertificateError{50}; // 排序 CTL 需要 Windows 專用索引擴充。
+        const auto content=encode?encode_certificate_ctl(memory,arg(1)):bytes_at(arg(1),u32(2));
+        if(content.empty())throw CertificateError{0x8009310bU};
+        CryptMessage message;
+        message.signed_content=ctl_content_form((flags&0x8000U)!=0);
+        read_signed_info(arg(encode?2:3),message);
+        const auto keys=signing_keys(message.signers);
+        const auto signed_ctl=sign_pkcs7(content,false,keys,message.certificates,message.crls,message.signed_content,!out);
+        if(signed_ctl.size()>output_limit)throw CertificateError{8};
+        output(signed_ctl,out,length,signed_ctl.size());
+        result=1;
+    }else if(symbol=="CryptMsgCountersign" || symbol=="CryptMsgCountersignEncoded"){
+        const bool encode=symbol=="CryptMsgCountersignEncoded";
+        const auto count=u32(encode?3:2);
+        if(!count)throw CertificateError{0x80070057U};
+        if(encode){
+            message_encoding(u32(0));
+            if(!arg(6))throw CertificateError{0x80070057U};
+            auto original=decode_signer_info(bytes_at(arg(1),u32(2)));
+            const auto keys=signing_keys(signer_entries(count,arg(4)));
+            const auto encoded_attribute=encode_message_attribute(create_countersignature(original.get(),keys,!arg(5)));
+            output(encoded_attribute,arg(5),arg(6),encoded_attribute.size());
+        }else{
+            const auto found=certs.messages.find(arg(0));
+            if(found==certs.messages.end())throw CertificateError{6};
+            auto& message=found->second;
+            if(!message.finalized)throw CertificateError{0x80091001U};
+            auto parsed=decode_message(message.encoded);
+            if(!PKCS7_type_is_signed(parsed.get()))throw CertificateError{0x80091004U};
+            auto* original=message_signer_at(parsed.get(),u32(1));
+            const auto keys=signing_keys(signer_entries(count,arg(3)));
+            const auto attribute=create_countersignature(original,keys,false);
+            append_unsigned_attribute(original,decode_message_attribute(encode_message_attribute(attribute)));
+            message.encoded=encoded(parsed.get(),i2d_PKCS7);
+        }
+        result=1;
+    }else if(symbol.starts_with("CryptMsgVerifyCountersignatureEncoded")){
+        message_encoding(u32(1));
+        const bool extended=symbol.ends_with("Ex");
+        const auto flags=extended?u32(8):0;
+        if(flags&~1U)throw CertificateError{0x80070057U};
+        auto original=decode_signer_info(bytes_at(arg(2),u32(3)));
+        auto counter=decode_signer_info(bytes_at(arg(4),u32(5)));
+        cng::Key key(nullptr,EVP_PKEY_free);
+        if(!extended){
+            if(!arg(6))throw CertificateError{0x80070057U};
+            const auto identity=signer_identity(blob_at(arg(6)+6*unit),blob_at(arg(6)+unit));
+            if(!matches_signer_certificate(counter.get(),identity.get()))throw CertificateError{0x8009100eU};
+            key=public_key(arg(6)+10*unit+16);
+        }else if(u32(6)==1)key=public_key(arg(7));
+        else{
+            const auto certificate=signer_certificate(u32(6),arg(7));
+            if(!matches_signer_certificate(counter.get(),certificate.get()))throw CertificateError{0x8009100eU};
+            key=signature_key(certificate.get());
+        }
+        if(const auto error=verify_countersigner(original.get(),counter.get(),key.get()))throw CertificateError{error};
+        if(flags){
+            const auto policy=read_strong_signature_policy(arg(9),unit,
+                [&](std::uint64_t base,unsigned offset,unsigned width){
+                    return memory.load(GuestAddress{base+offset},static_cast<std::uint8_t>(width));
+                },
+                [&](auto address){return read_ansi(memory,address,256);},
+                [&](auto address){return utf16_to_utf8(read_utf16(memory,GuestAddress{address},8193));},
+                [](bool valid){if(!valid)throw CertificateError{0x80070057U};});
+            if(!strong_signature_matches(policy,EVP_PKEY_get_base_id(key.get()),EVP_PKEY_get_bits(key.get()),
+                                         OBJ_obj2nid(counter->digest_alg->algorithm)))
+                throw CertificateError{0x80090008U};
+        }
+        result=1;
     }else if(symbol=="CryptMsgControl"){
         // (hCryptMsg, dwFlags, dwCtrlType, pvCtrlPara)
         const auto found=certs.messages.find(arg(0));if(found==certs.messages.end())throw CertificateError{6};auto& message=found->second;if(!message.finalized)throw CertificateError{0x80091001};
@@ -99,10 +246,24 @@ if(symbol=="CryptMsgOpenToEncode" || symbol=="CryptMsgControl" || encoder_messag
                 for(int i=0;signers && i<sk_PKCS7_SIGNER_INFO_num(signers) && index<0;++i){const auto id=pkcs7_signer_id(parsed.get(),i);if(id.first==issuer && id.second==serial)index=i;}
                 if(index<0)throw CertificateError{0x8009100eU};key=public_key(arg(3)+10*unit+16);}
             else{index=static_cast<int>(load32(arg(3)+2*unit));const auto type=load32(arg(3)+2*unit+4),signer=load(arg(3)+2*unit+8);if(!signer)throw CertificateError{87};
-                std::uint64_t context=0;if(type==1)key=public_key(signer);else if(type==2)context=signer;
-                else if(type==3){const auto chain=load(load(signer+16));const auto element=load(load(chain+16));context=load(element+unit);}else throw CertificateError{0x80070057};
-                if(context){auto cert=decode_certificate(context_der(context,false));key=cng::Key(X509_get_pubkey(cert.get()),EVP_PKEY_free);if(!key)throw CertificateError{0x8009310b};}}
+                if(type==1)key=public_key(signer);else key=signature_key(signer_certificate(type,signer).get());}
             if(const auto error=verify_pkcs7_signer(parsed.get(),index,key.get(),message_content(parsed.get())))throw CertificateError{error};result=1;
+        }else if(control==8 || control==9){
+            const auto parameters=arg(3);
+            if(!parameters || load32(parameters)<(control==8?8+2*unit:12))throw CertificateError{0x80070057U};
+            auto* signer=message_signer_at(parsed.get(),static_cast<std::uint32_t>(load32(parameters+4)));
+            if(control==8)append_unsigned_attribute(signer,decode_message_attribute(blob_at(parameters+8)));
+            else{
+                const auto index=load32(parameters+8);
+                if(!signer->unauth_attr || index>=static_cast<unsigned>(sk_X509_ATTRIBUTE_num(signer->unauth_attr)))
+                    throw CertificateError{0x80091008U};
+                X509_ATTRIBUTE_free(sk_X509_ATTRIBUTE_delete(signer->unauth_attr,static_cast<int>(index)));
+                if(!sk_X509_ATTRIBUTE_num(signer->unauth_attr)){
+                    sk_X509_ATTRIBUTE_free(signer->unauth_attr);
+                    signer->unauth_attr=nullptr;
+                }
+            }
+            message.encoded=encoded(parsed.get(),i2d_PKCS7);result=1;
         }else if(control>=10 && control<=13){
             if(!arg(3))throw CertificateError{87};
             if(control==10){auto cert=decode_certificate(blob_at(arg(3)));if(!PKCS7_add_certificate(parsed.get(),cert.get()))throw CertificateError{8};}

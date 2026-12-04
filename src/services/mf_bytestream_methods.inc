@@ -6,6 +6,7 @@ else if(name.starts_with("J_")){
         completion->closed=true;put(arg(2),completion->length);result=completion->status;
     }else{
         require(!stream.closed,shutdown);
+        const bool remote=stream.capabilities&ByteStreamState::remote;
         const auto status=[&](std::uint32_t code){require(!code,sink_io_error(code));};
         // 後端為客體 IStream 時每個方法只啟動一次客體續行；IStream 失敗的 HRESULT 原樣交回。
         const auto guest=[&](StreamOp op,std::uint64_t position=0){const auto r=guest_stream_io(stream.guest_stream,op,position);require(!(r.status&0x80000000U),r.status);return r;};
@@ -15,12 +16,12 @@ else if(name.starts_with("J_")){
         else if(name=="J_GetCapabilities"){
             check(arg(1),4);
             // 可讀、可搜尋固定成立；可寫依 Stat 的 grfMode（STGM_WRITE／STGM_READWRITE）。
-            if(stream.guest_stream)stream.capabilities=5U|(guest(StreamOp::Stat).mode&3U?2U:0U);
+            if(stream.guest_stream && !remote)stream.capabilities=5U|(guest(StreamOp::Stat).mode&3U?2U:0U);
             put(arg(1),stream.capabilities);
         }
         else if(name=="J_GetLength"){check(arg(1),8);put(arg(1),length(),64);}
         else if(name=="J_GetCurrentPosition")put(arg(1),stream.position,64);
-        else if(name=="J_SetLength"){require(arg(1)<=INT64_MAX);if(stream.guest_stream)guest(StreamOp::SetSize,arg(1));else {require(stream.capabilities&2,0x80070005U);status(stream.file->truncate(arg(1)));}}
+        else if(name=="J_SetLength"){require(arg(1)<=INT64_MAX);require(!remote,0x80070005U);if(stream.guest_stream)guest(StreamOp::SetSize,arg(1));else {require(stream.capabilities&2,0x80070005U);status(stream.file->truncate(arg(1)));}}
         else if(name=="J_SetCurrentPosition"){require(arg(1)<=INT64_MAX);stream.position=arg(1);}
         else if(name=="J_IsEndOfStream"){check(arg(1),4);put(arg(1),stream.position>=length());}
         else if(name=="J_Seek"){
@@ -32,6 +33,7 @@ else if(name.starts_with("J_")){
         else if(name=="J_Read" || name=="J_Write" || name=="J_BeginRead" || name=="J_BeginWrite"){
             const bool writing=name=="J_Write" || name=="J_BeginWrite",async=name=="J_BeginRead" || name=="J_BeginWrite";
             // 客體 IStream 是否可讀寫由它自己的 Read／Write 決定。
+            require(!writing || !remote,0x80070005U);
             if(!stream.guest_stream)require(stream.capabilities&(writing?2U:1U),0x80070005U);
             require(d(2)<=64U*1024U*1024U && d(2)<=INT64_MAX-stream.position);
             if(async){require(arg(3)!=0,pointer_error);require(item->events.size()<65536,0x8007000eU);}else put(arg(3),0);

@@ -22,7 +22,8 @@ std::span<const WindowsServiceDescriptor> profile_service_descriptors(){
         {"kernel32.dll","WritePrivateProfileStringA",4},{"kernel32.dll","WritePrivateProfileStringW",4},
         {"kernel32.dll","WritePrivateProfileSectionA",3},{"kernel32.dll","WritePrivateProfileSectionW",3},
         {"kernel32.dll","GetPrivateProfileStructA",5},{"kernel32.dll","GetPrivateProfileStructW",5},
-        {"kernel32.dll","WritePrivateProfileStructA",5},{"kernel32.dll","WritePrivateProfileStructW",5}
+        {"kernel32.dll","WritePrivateProfileStructA",5},{"kernel32.dll","WritePrivateProfileStructW",5},
+        {"kernel32.dll","OpenProfileUserMapping",0},{"kernel32.dll","CloseProfileUserMapping",0}
     };return table;
 }
 namespace {
@@ -116,6 +117,11 @@ std::uint32_t integer(std::u16string_view value){
 std::optional<std::uint32_t> WindowsServices::invoke_profile(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall call(state,memory,service);
     const auto symbol=service.symbol;
+    if(symbol=="OpenProfileUserMapping" || symbol=="CloseProfileUserMapping"){
+        // 舊式 IniFileMapping 用的目前使用者登錄開／關。本實作的設定檔 API 一律直接讀寫 INI 檔，系統設定檔（WIN.INI）
+        // 也走同一份檔案，沒有需要切換的使用者對應；與 Windows 相同成功回 TRUE、不改 last error。
+        call.return_to(state,1);return std::nullopt;
+    }
     const bool shell=service.family=="shlwapi.dll",select_key=symbol=="#473" || symbol=="#474";
     const bool wide=shell || symbol.ends_with('W'),writing=symbol.starts_with("Write") || symbol=="#295" || symbol=="#474";
     // Shell 讀取介面省略預設字串，將其參數對齊到既有 PrivateProfile 介面。

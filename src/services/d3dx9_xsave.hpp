@@ -31,12 +31,15 @@ inline std::optional<Scalar> scalar_type(std::string_view s) {
         return Scalar{ScalarKind::String, 0};
     return {};
 }
+using MemberBoundary = std::function<void(const Member &, bool)>;
 template <class Field, class Separator>
 void visit_members(const Templates &templates, const Template &def, Field &field, Separator &separator,
-                   unsigned depth = 0) {
+                   unsigned depth = 0, const MemberBoundary *boundary = nullptr) {
     xcheck(depth < 128);
     std::map<std::string, std::uint64_t> integers;
     for (const auto &member : def.members) {
+        if (boundary)
+            (*boundary)(member, true);
         std::uint64_t count = 1;
         for (const auto &dim : member.dimensions) {
             std::uint64_t n{};
@@ -69,6 +72,8 @@ void visit_members(const Templates &templates, const Template &def, Field &field
                 separator(',');
         }
         separator(';');
+        if (boundary)
+            (*boundary)(member, false);
     }
 }
 struct PayloadReader {
@@ -123,7 +128,9 @@ struct LockedPayload {
     std::vector<std::pair<std::size_t, std::size_t>> strings;
     std::size_t packed_size{};
 };
-inline LockedPayload export_payload(const Templates &templates, const DataNode &node, unsigned ps) {
+using PayloadMembers = std::map<std::string,std::pair<std::size_t,std::size_t>,std::less<>>;
+inline LockedPayload export_payload(const Templates &templates, const DataNode &node, unsigned ps,
+                                    PayloadMembers *members = nullptr) {
     PayloadReader in{node.bytes};
     LockedPayload result;
     std::vector<std::uint8_t> text;
@@ -143,7 +150,12 @@ inline LockedPayload export_payload(const Templates &templates, const DataNode &
         return 0;
     };
     auto skip = [](char) {};
-    visit_members(templates, templates.at(node.type), field, skip);
+    std::size_t start=0;
+    const MemberBoundary boundary=[&](const Member &member,bool begin){
+        if(begin)start=result.bytes.size();
+        else members->try_emplace(member.name,start,result.bytes.size()-start);
+    };
+    visit_members(templates, templates.at(node.type), field, skip,0,members?&boundary:nullptr);
     xcheck(in.bytes.empty());
     result.packed_size = result.bytes.size();
     result.bytes.insert(result.bytes.end(), text.begin(), text.end());
@@ -179,7 +191,8 @@ inline void write_payload(Writer &writer, const Templates &templates, const Data
     visit_members(templates, templates.at(node.type), field, sep);
     xcheck(in.bytes.empty());
 }
-inline std::vector<std::uint8_t> save_document(const Document &doc, unsigned format) {
+inline std::vector<std::uint8_t> save_document(const Document &doc, unsigned format,
+                                               const std::set<std::string> *selected_templates = nullptr) {
     const bool wide = std::any_of(doc.templates.begin(), doc.templates.end(), [](const auto &entry) {
         return std::any_of(entry.second.members.begin(), entry.second.members.end(),
                            [](const auto &m) { return m.type == "DOUBLE" || m.type == "double"; });
@@ -223,7 +236,8 @@ inline std::vector<std::uint8_t> save_document(const Document &doc, unsigned for
         written.insert(name);
     };
     for (const auto &entry : doc.templates)
-        definition(definition, entry.first, 0);
+        if (!selected_templates || selected_templates->contains(entry.first))
+            definition(definition, entry.first, 0);
     const auto node = [&](auto &&self, unsigned index, unsigned depth) -> void {
         xcheck(depth < 128 && index < doc.nodes.size());
         const auto &n = doc.nodes[index];

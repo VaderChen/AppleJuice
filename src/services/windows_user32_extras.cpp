@@ -29,11 +29,12 @@ std::span<const WindowsServiceDescriptor> user32_extra_service_descriptors(){
         {"user32.dll","SwitchToThisWindow",2},{"user32.dll","IsWindowArranged",1},{"user32.dll","AnyPopup",0},{"user32.dll","GetAltTabInfoA",5},{"user32.dll","GetAltTabInfoW",5},
         {"user32.dll","GetAltTabInfo",5},{"user32.dll","GetListBoxInfo",1},{"user32.dll","CascadeWindows",5},{"user32.dll","TileWindows",5},
         {"user32.dll","CascadeChildWindows",2},{"user32.dll","TileChildWindows",2},{"user32.dll","ArrangeIconicWindows",1},
-        {"win32u.dll","NtUserGetIconSize",4},{"win32u.dll","NtUserGetIconInfo",6},{"user32.dll","GetIconInfoExA",2},{"user32.dll","GetIconInfoExW",2},{"user32.dll","OemKeyScan",1},{"user32.dll","GetDpiAwarenessContextForProcess",1},
+        {"win32u.dll","NtUserGetIconSize",4},{"win32u.dll","NtUserGetIconInfo",6},{"user32.dll","GetIconInfoExA",2},{"user32.dll","GetIconInfoExW",2},{"user32.dll","OemKeyScan",1},
         {"user32.dll","SystemParametersInfoForDpi",5},{"user32.dll","GetGestureConfig",6},{"user32.dll","SetGestureConfig",5},{"user32.dll","GetGestureInfo",2},
         {"user32.dll","GetGestureExtraArgs",3},{"user32.dll","CloseGestureInfoHandle",1},{"user32.dll","GetProgmanWindow",0},{"user32.dll","SetProgmanWindow",1},
         {"user32.dll","GetTaskmanWindow",0},{"user32.dll","SetTaskmanWindow",1},{"user32.dll","WINNLSEnableIME",2},{"user32.dll","WINNLSGetEnableStatus",1},
         {"user32.dll","PaintDesktop",1},
+        {"user32.dll","SetWindowFeedbackSetting",5},{"user32.dll","GetWindowFeedbackSetting",5},
     };return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_user32_extra(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
@@ -476,11 +477,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_user32_extra(GuestState& st
         const auto vk=static_cast<std::uint32_t>(host("user32.dll","VkKeyScanW",{memory.load(GuestAddress{out},16)}));if((vk&0xffffU)==0xffffU)return done(UINT32_MAX);
         const auto scan=static_cast<std::uint32_t>(host("user32.dll","MapVirtualKeyW",{vk&0xffU,0}));if(!scan)return done(UINT32_MAX);return done(((vk>>8)&0xffU)<<16|scan);
     }
-    if(name=="GetDpiAwarenessContextForProcess"){
-        // 本程序（NULL 或本程序 handle）回程序 DPI 感知內容；其他程序未登記時視為未感知。
-        if(!arg(0) || current_process_handle(arg(0)))return done(gui_.dpi_context);
-        if(!process_handle_pid(arg(0),0x1000U)){last_error_=6;return done(0);}return done(x86_?0xffffffffU:UINT64_MAX);
-    }
     if(name=="SystemParametersInfoForDpi"){
         // 只支援 SPI_GETICONTITLELOGFONT（0x1F）、SPI_GETNONCLIENTMETRICS（0x29）、SPI_GETICONMETRICS（0x2D）：取 96 DPI 值後依指定 DPI 縮放尺寸與字型高度。
         const auto action=u32(0),dpi=u32(4);if((action!=0x1f && action!=0x29 && action!=0x2d) || !dpi || !arg(2)){last_error_=87;return done(0);}
@@ -551,6 +547,35 @@ std::optional<std::uint32_t> WindowsServices::invoke_user32_extra(GuestState& st
             memory.store(GuestAddress{slot},32,ids[i]);memory.store(GuestAddress{slot+4},32,value.first);memory.store(GuestAddress{slot+8},32,value.second);
         }
         memory.store(GuestAddress{arg(3)},32,ids.size());return done(1);
+    }
+    if(name=="SetWindowFeedbackSetting" || name=="GetWindowFeedbackSetting"){
+        // 觸控／手寫筆視覺回饋的每視窗 BOOL 設定，FEEDBACK_TOUCH_CONTACTVISUALIZATION（1）～FEEDBACK_GESTURE_PRESSANDTAP（11）。
+        // Set 的大小 0 且設定指標為 NULL 時清除；Get 帶 GWFS_INCLUDE_ANCESTORS（1）時沿父視窗往上找，
+        // 都沒有設定時輸出大小 0 並成功（使用系統預設）。本輸入路徑不畫回饋，設定只保存供查詢。
+        const auto type=u32(1),flags=u32(2);
+        if(!type || type>11 || (name=="SetWindowFeedbackSetting"?flags!=0:(flags&~1U)!=0)){last_error_=87;return done(0);}
+        auto* window=window_of(arg(0));if(!window)return done(0);
+        try{
+            if(name=="SetWindowFeedbackSetting"){
+                const auto size=u32(3);
+                if(!size && !arg(4)){window->feedback.erase(type);return done(1);}
+                if(size!=4 || !arg(4)){last_error_=87;return done(0);}
+                window->feedback[type]=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(4)},32));return done(1);
+            }
+            if(!arg(3)){last_error_=87;return done(0);}
+            const auto capacity=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(3)},32));
+            auto* current=window;
+            for(std::size_t visited=0;current && visited<gui_.windows.size();++visited){
+                if(const auto it=current->feedback.find(type);it!=current->feedback.end()){
+                    if(capacity<4 || !arg(4)){last_error_=122;return done(0);}
+                    memory.store(GuestAddress{arg(4)},32,it->second);memory.store(GuestAddress{arg(3)},32,4);return done(1);
+                }
+                if(!(flags&1U))break;
+                const auto parent=gui_.windows.find(current->parent);
+                current=parent==gui_.windows.end()?nullptr:&parent->second;
+            }
+            memory.store(GuestAddress{arg(3)},32,0);return done(1);
+        }catch(const MemoryFault&){last_error_=998;return done(0);}
     }
     if(name=="GetGestureInfo" || name=="GetGestureExtraArgs" || name=="CloseGestureInfoHandle"){
         // HGESTUREINFO 只隨 WM_GESTURE 產生；本輸入路徑不合成手勢訊息，因此不存在有效 handle。

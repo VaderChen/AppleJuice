@@ -373,6 +373,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_file_close(GuestState& entr
         else if (close_job(handle)) returned = 1;
         else if (close_process(handle)) returned = 1;
         else if (close_wait_packet(memory,handle) || close_completion_port(memory,handle)) returned = 1;
+        else if (close_debug_object(memory,handle)) returned = 1;
         else if (runtime_.process_snapshots.erase(handle)) returned = 1;
         else if (runtime_.object_directories.erase(handle)) returned = 1;
         else if (close_wait_object(handle)) returned=1;

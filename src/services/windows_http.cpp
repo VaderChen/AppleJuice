@@ -5,9 +5,11 @@
 #include "x64arm/unicode.hpp"
 #include "x64arm/registry_store.hpp"
 #include "x64arm/security_descriptor.hpp"
+#include "ansi_codepage.hpp"
 #include "http_proxy_configuration.hpp"
 #include "internet_connection.hpp"
 #include "sandbox_certificate_roots.hpp"
+#include "socket_address.hpp"
 #include <algorithm>
 #include <bit>
 #include <charconv>
@@ -32,6 +34,49 @@ HttpState::HttpState(const HttpState& other):session_cookies(other.session_cooki
 HttpState& HttpState::operator=(const HttpState& other){if(this!=&other)*this=HttpState(other);return *this;}
 namespace {
 struct HttpError {std::uint32_t code;};
+std::uint32_t sens_link_flags(const NetworkInterface& interface){
+    if(interface.status!=1 || interface.type==24 || interface.addresses.empty())return 0;
+    if(interface.type==23)return 2;
+    if(interface.type!=131)return 1;
+    // 宿主可能預先建立僅有 IPv6 連結本機位址的 tunnel。
+    const auto assigned=std::ranges::any_of(interface.addresses,[](const InterfaceAddress& address){
+        const auto& bytes=address.bytes;
+        return bytes.size()==16 || (bytes.size()==28 && (bytes[8]!=0xfe || (bytes[9]&0xc0)!=0x80));
+    });
+    return assigned?2U:0U;
+}
+std::array<std::uint32_t,4> sens_connection_quality(const sockaddr_storage& local){
+    std::array<std::uint32_t,4> quality{16,0,0,0};
+    auto address=socket_detail::address_bytes(reinterpret_cast<const sockaddr*>(&local));
+    if(address.empty())return quality;
+    const bool ipv6=address[0]==23;
+    std::uint32_t scope=0;
+    if(ipv6){
+        std::memcpy(&scope,address.data()+24,sizeof(scope));
+        // Darwin 的連結本機位址也可能把 scope 放在 IPv6 位址內。
+        if(address[8]==0xfe && (address[9]&0xc0)==0x80){
+            if(!scope)scope=(std::uint32_t{address[10]}<<8)|address[11];
+            address[10]=address[11]=0;
+        }
+    }
+    const auto ip=std::span(address).subspan(ipv6?8U:4U,ipv6?16U:4U);
+    NetworkConfiguration config;
+    if(!snapshot_network_configuration(config))return quality;
+    for(const auto& interface:config.interfaces){
+        if(scope && interface.index!=scope)continue;
+        const auto matches=[&](const InterfaceAddress& candidate){
+            const auto bytes=std::span(candidate.bytes);
+            return bytes.size()==address.size() && bytes[0]==address[0] &&
+                std::ranges::equal(bytes.subspan(ipv6?8U:4U,ip.size()),ip);
+        };
+        if(!std::ranges::any_of(interface.addresses,matches))continue;
+        const auto flags=sens_link_flags(interface);
+        if(!flags)continue;
+        const auto speed=static_cast<std::uint32_t>(std::min<std::uint64_t>(interface.speed/8,UINT32_MAX));
+        return {16,flags,speed,speed};
+    }
+    return quality;
+}
 std::string lower(std::string value){for(auto& c:value)if(c>='A' && c<='Z')c=static_cast<char>(c+32);return value;}
 std::string latin(std::u16string_view text){std::string result;for(auto c:text){if(c>255 || !c)throw HttpError{12153};result.push_back(static_cast<char>(c));}return result;}
 std::u16string wide_latin(std::string_view text){std::u16string result;for(char c:text)result.push_back(static_cast<unsigned char>(c));return result;}
@@ -57,6 +102,7 @@ std::span<const WindowsServiceDescriptor> http_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"wininet.dll","InternetAttemptConnect",1},
         {"wininet.dll","InternetCheckConnectionA",3},{"wininet.dll","InternetCheckConnectionW",3},
+        {"sensapi.dll","IsDestinationReachableA",2},{"sensapi.dll","IsDestinationReachableW",2},{"sensapi.dll","IsNetworkAlive",1},
         {"wininet.dll","InternetGetConnectedState",2},{"wininet.dll","InternetGetConnectedStateEx",4},{"wininet.dll","InternetGetConnectedStateExA",4},{"wininet.dll","InternetGetConnectedStateExW",4},
         {"wininet.dll","CreateUrlCacheGroup",2},{"wininet.dll","DeleteUrlCacheGroup",3,1},{"wininet.dll","SetUrlCacheEntryGroup",6,4},{"wininet.dll","SetUrlCacheEntryGroupA",6,4},{"wininet.dll","SetUrlCacheEntryGroupW",6,4},
         {"wininet.dll","GetUrlCacheGroupAttributeA",6,1},{"wininet.dll","GetUrlCacheGroupAttributeW",6,1},{"wininet.dll","SetUrlCacheGroupAttributeA",5,1},{"wininet.dll","SetUrlCacheGroupAttributeW",5,1},
@@ -87,6 +133,9 @@ std::span<const WindowsServiceDescriptor> http_service_descriptors(){
         {"winhttp.dll","WinHttpCrackUrl",4},{"winhttp.dll","WinHttpGetProxyForUrl",4},{"winhttp.dll","WinHttpDetectAutoProxyConfigUrl",2},
         {"winhttp.dll","WinHttpCreateProxyResolver",2},{"winhttp.dll","WinHttpGetProxyForUrlEx",4},
         {"winhttp.dll","WinHttpGetProxyResult",2},{"winhttp.dll","WinHttpFreeProxyResult",1},
+        {"winhttp.dll","WinHttpGetProxyForUrlEx2",6,0,0,0x8},
+        {"winhttp.dll","WinHttpGetProxyResultEx",2},{"winhttp.dll","WinHttpFreeProxyResultEx",1},
+        {"winhttp.dll","WinHttpResetAutoProxy",2,0,0,2},
         {"winhttp.dll","WinHttpSetStatusCallback",4},{"winhttp.dll","WinHttpCheckPlatform",0},
         {"winhttp.dll","WinHttpWebSocketCompleteUpgrade",2},{"winhttp.dll","WinHttpWebSocketSend",4},{"winhttp.dll","WinHttpWebSocketReceive",5},
         {"winhttp.dll","WinHttpWebSocketShutdown",4},{"winhttp.dll","WinHttpWebSocketClose",4},{"winhttp.dll","WinHttpWebSocketQueryCloseStatus",5}
@@ -135,7 +184,11 @@ bool WindowsServices::http_waiting() const {
     return std::any_of(threads_.items.begin(),threads_.items.end(),[](const auto& item){return item.second.status==ThreadStatus::Waiting && item.second.wait.kind==ThreadWaitKind::Http;});
 }
 std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
-    if(service.symbol=="WinHttpGetProxyForUrl" || service.symbol=="WinHttpDetectAutoProxyConfigUrl" || service.symbol=="WinHttpCreateProxyResolver" || service.symbol=="WinHttpGetProxyForUrlEx" || service.symbol=="WinHttpGetProxyResult" || service.symbol=="WinHttpFreeProxyResult" || service.symbol=="WinHttpSetStatusCallback")return invoke_autoproxy(state,memory,service);
+    if(service.symbol.starts_with("WinHttpGetProxyForUrl") || service.symbol.starts_with("WinHttpGetProxyResult") ||
+       service.symbol.starts_with("WinHttpFreeProxyResult") || service.symbol=="WinHttpDetectAutoProxyConfigUrl" ||
+       service.symbol=="WinHttpCreateProxyResolver" || service.symbol=="WinHttpSetStatusCallback" ||
+       service.symbol=="WinHttpResetAutoProxy")
+        return invoke_autoproxy(state,memory,service);
     // WinHttpCheckPlatform：回報目前平台是否支援 WinHTTP。本引擎提供完整的 WinHTTP 家族，固定為支援（TRUE），不改 last error。
     if(service.symbol=="WinHttpCheckPlatform"){const WindowsCall call(state,memory,service);call.return_to(state,1);return std::nullopt;}
     if(service.symbol.find("UrlCache")!=std::string_view::npos)return invoke_url_cache(state,memory,service);
@@ -328,21 +381,66 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
                 else memory.write(GuestAddress{arg(1)},utf16_bytes(name.substr(0,count)));
             }
             result=online?1:0;
-        }else if(symbol.starts_with("InternetCheckConnection")){
-            if(d(2) || (d(1)&~1U))throw HttpError{87};if(!runtime_.network.external_io)throw HttpError{2250};
+        }else if(symbol=="IsNetworkAlive"){
+            if(!arg(0))throw HttpError{87};
+            memory.check(GuestAddress{arg(0)},4,Access::Write);
+            std::uint32_t flags=0;
+            if(runtime_.network.external_io){
+                NetworkConfiguration config;
+                if(!snapshot_network_configuration(config))throw HttpError{31};
+                for(const auto& interface:config.interfaces)flags|=sens_link_flags(interface);
+            }
+            memory.store(GuestAddress{arg(0)},32,flags);
+            last_error_=0;
+            result=flags!=0;
+        }else if(symbol.starts_with("InternetCheckConnection") || symbol.starts_with("IsDestinationReachable")){
+            const bool sens=service.family=="sensapi.dll";
+            const auto quality=sens?arg(1):0;
+            const auto check_quality=[&]{
+                if(!quality)return;
+                if(memory.load(GuestAddress{quality},32)<16)throw HttpError{87};
+                memory.check(GuestAddress{quality},16,Access::Write);
+            };
+            if(!sens && (d(2) || (d(1)&~1U)))throw HttpError{87};
+            if(!runtime_.network.external_io)throw HttpError{2250};
             auto pending=runtime_.http.connection_probes.find(threads_.current);std::uint64_t id=0;
             if(pending==runtime_.http.connection_probes.end()){
                 std::string host=runtime_.http.nearest_server;
-                if(arg(0)){const auto url=ansi?read_ansi(memory,arg(0),65536):utf16_to_utf8(text(arg(0)));const auto extracted=internet_connection::url_host(url);if(!extracted)throw HttpError{12005};host=*extracted;}
-                if(host.empty())throw HttpError{2250};if(handles.size()>=4096)throw HttpError{8};
-                HttpHandle request;request.kind=HttpHandle::Kind::Probe;request.inet=true;request.host=host;
-                try{request.pending=std::make_shared<internet_connection::Probe>(std::move(host));}catch(const std::system_error&){throw HttpError{8};}
+                if(sens){
+                    if(!arg(0))throw HttpError{87};
+                    check_quality();
+                    std::string destination;
+                    try{
+                        destination=symbol.ends_with('A')?ansi_to_utf8(read_ansi(memory,arg(0),32768)):
+                            utf16_to_utf8(read_utf16(memory,GuestAddress{arg(0)},32768));
+                    }catch(const std::invalid_argument&){throw HttpError{87};}
+                    const auto extracted=internet_connection::destination_host(destination);
+                    if(!extracted)throw HttpError{87};
+                    host=*extracted;
+                }else if(arg(0)){const auto url=ansi?read_ansi(memory,arg(0),65536):utf16_to_utf8(text(arg(0)));const auto extracted=internet_connection::url_host(url);if(!extracted)throw HttpError{12005};host=*extracted;}
+                if(host.empty())throw HttpError{2250};
+                if(handles.size()>=4096)throw HttpError{8};
+                HttpHandle request;request.kind=HttpHandle::Kind::Probe;request.inet=!sens;request.host=host;
+                try{request.pending=std::make_shared<internet_connection::Probe>(std::move(host),quality!=0);}catch(const std::system_error&){throw HttpError{8};}
                 id=insert(std::move(request));try{runtime_.http.connection_probes.emplace(threads_.current,id);}catch(...){handles.erase(id);throw;}
             }else id=pending->second;
             const auto entry=handles.find(id);if(entry==handles.end()){runtime_.http.connection_probes.erase(threads_.current);throw HttpError{6};}auto& request=entry->second;
             if(!request.pending->done()){auto& thread=threads_.items.at(threads_.current);thread.status=ThreadStatus::Waiting;thread.wait={};thread.wait.kind=ThreadWaitKind::Http;thread.wait.handles={id};threads_.yield=true;notify_concurrency_changed();return std::nullopt;}
-            const auto response=request.pending->take();account_http_io(request);if(!response.error)runtime_.http.nearest_server=request.host;
-            runtime_.http.connection_probes.erase(threads_.current);handles.erase(id);if(response.error)throw HttpError{response.error};result=1;
+            const auto response=request.pending->take();
+            const auto local=quality && !response.error?static_cast<const internet_connection::Probe&>(*request.pending).local_address():sockaddr_storage{};
+            account_http_io(request);
+            if(!sens && !response.error)runtime_.http.nearest_server=std::move(request.host);
+            runtime_.http.connection_probes.erase(threads_.current);handles.erase(id);
+            if(response.error)throw HttpError{sens && response.error==2250?1232U:response.error};
+            if(sens){
+                check_quality();
+                if(quality){
+                    const auto info=sens_connection_quality(local);
+                    memory.write(GuestAddress{quality},{reinterpret_cast<const std::uint8_t*>(info.data()),sizeof(info)});
+                }
+                last_error_=0;
+            }
+            result=1;
         }else if(symbol=="WinHttpCrackUrl"){
             if(!arg(0) || !arg(3) || (d(2)&~0x4000U))throw HttpError{(d(2)&~0x4000U)?50U:87U};
             const auto size=x86_?60U:104U;memory.check(GuestAddress{arg(3)},size,Access::Read);memory.check(GuestAddress{arg(3)},size,Access::Write);

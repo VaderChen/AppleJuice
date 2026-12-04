@@ -5,11 +5,22 @@
 #include <string>
 
 namespace x64arm {
+namespace autoproxy {
+inline constexpr std::uint32_t reset_state=0x1, reset_current_wpad=0x2, reset_all_wpad=0x4,
+    reset_scripts=0x8, reset_all=0xffff, reset_notification=0x10000, reset_service=0x20000,
+    reset_resolvers=0x40000;
+}
+struct AutoProxyCacheScope {
+    std::string directory;
+    // 兩欄皆為零時使用沙箱內所有客體程序共用的非同步服務快取。
+    std::uint64_t process{},session{};
+};
 struct AutoProxyInput {
     HttpInput http;
     std::string target_url,script_url;
+    AutoProxyCacheScope cache;
     std::uint32_t detect_flags{},flags{};
-    bool discovery_only{};
+    bool discovery_only{},auto_logon{};
 };
 struct AutoProxyEntry {
     std::string host;
@@ -31,6 +42,8 @@ public:
     virtual void cancel() noexcept {}
 };
 std::shared_ptr<NativeAutoProxy> start_native_autoproxy(AutoProxyInput);
+std::uint32_t reset_native_autoproxy(const std::string& directory,std::uint32_t flags);
+void close_native_autoproxy_session(const AutoProxyCacheScope&) noexcept;
 struct PendingAutoProxy {
     std::uint64_t session{};
     std::shared_ptr<NativeAutoProxy> task;

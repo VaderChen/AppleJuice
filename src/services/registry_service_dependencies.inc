@@ -23,6 +23,8 @@ bool registry_dependent_service(const WindowsServiceDescriptor& service) {
     // 一般 COM 啟用另於下方分類；它在選擇內建音訊工廠前仍會查詢登錄。
     if(family=="mmdevapi.dll" || family=="dsound.dll")
         return one_of(name,{"DllRegisterServer","DllUnregisterServer"});
+    if(family=="cryptnet.dll" && one_of(name,{"DllRegisterServer","DllUnregisterServer"}))return true;
+    if(family=="crypt32.dll" && one_of(name,{"CryptRegisterDefaultOIDFunction","CryptUnregisterDefaultOIDFunction"}))return true;
     if(family=="internal-wasapi" || family=="audioses.dll" || family=="internal-dsound")return false;
     if(family=="avrt.dll")return one_of(name,{"AvSetMmThreadCharacteristicsA","AvSetMmThreadCharacteristicsW"});
     if(family=="winmm.dll")return name.starts_with("PlaySound") || name.starts_with("sndPlaySound");
@@ -30,6 +32,8 @@ bool registry_dependent_service(const WindowsServiceDescriptor& service) {
     // 包含 Win32／NT 登錄、SHGetValue／SHDeleteKey 及依 guest service handle
     // 決定是否交易的服務控制 API，不以匯出名稱前綴取代實際 descriptor 家族。
     if(contains(registry_service_descriptors()) || contains(service_control_descriptors()))return true;
+    if((family=="ktmw32.dll" && (name=="CommitTransaction" || name=="CommitTransactionAsync")) ||
+       (family=="ntdll.dll" && (name=="NtCommitTransaction" || name=="ZwCommitTransaction")))return true;
     // 列印記憶體與字串操作只存取客體堆或呼叫端的緩衝區。
     if(family=="spoolss.dll" && (name.ends_with("SplMem") || name.ends_with("SplStr") || name=="PackStrings"))return false;
     // 列印表單與 DEVMODE 共用登錄；不能在另一筆非同步交易尚未發布時讀寫快照。
@@ -54,7 +58,8 @@ bool registry_dependent_service(const WindowsServiceDescriptor& service) {
             "FreeLibraryAndExitThread","SuspendThread","Wow64SuspendThread","ResumeThread",
             "GetThreadContext","SetThreadContext","Wow64GetThreadContext","Wow64SetThreadContext",
             "CreateThread","CreateRemoteThread","CreateRemoteThreadEx","TerminateJobObject",
-            "SetInformationJobObject","AssignProcessToJobObject","ContinueDebugEvent",
+            "SetInformationJobObject","AssignProcessToJobObject","ContinueDebugEvent","DebugBreakProcess","DbgUiIssueRemoteBreakin",
+            "DebugActiveProcess","DebugActiveProcessStop","WaitForDebugEvent","WaitForDebugEventEx","DebugSetProcessKillOnExit",
             "CloseHandle","DuplicateHandle","SetHandleInformation","GetHandleInformation",
             "CompareObjectHandles","GetProcessHandleCount","FatalAppExitA","FatalAppExitW",
             "CreateFileA","CreateFileW","CreateFile2","SearchPathA","SearchPathW",
@@ -75,7 +80,10 @@ bool registry_dependent_service(const WindowsServiceDescriptor& service) {
             "SuspendProcess","ResumeProcess","SuspendThread","ResumeThread","GetContextThread","SetContextThread",
             "CreateThread","CreateThreadEx","CreateUserProcess","TerminateJobObject","SetInformationJobObject",
             "AssignProcessToJobObject","CreateFile","OpenFile","QuerySecurityObject","SetSecurityObject",
-            "Continue","RaiseException"}))return true;
+            "Continue","RaiseException","CreateDebugObject","DebugActiveProcess","RemoveProcessDebug","WaitForDebugEvent",
+            "DebugContinue","SetInformationDebugObject"}))return true;
+        // debug object 的型別判定同樣經過 object_type。
+        if(name.starts_with("DbgUi") && name!="DbgUiRemoteBreakin")return true;
         if(one_of(name,{"RtlExitUserProcess","RtlExitUserThread","RtlExitUserProcessWithStatus",
             "RtlRestoreContext","RtlUnwind","RtlUnwindEx","RtlRaiseException","RtlFailFast"}))return true;
     }
@@ -141,7 +149,8 @@ bool registry_dependent_service(const WindowsServiceDescriptor& service) {
     // WinHTTP 本身不使用此持久快取，只保留會載入 proxy 設定的入口。
     if(family=="wininet.dll" && contains(http_service_descriptors()))return true;
     if(family=="winhttp.dll" && one_of(name,{"WinHttpOpen","WinHttpSetOption","WinHttpGetDefaultProxyConfiguration",
-        "WinHttpSetDefaultProxyConfiguration","WinHttpGetIEProxyConfigForCurrentUser"}))return true;
+        "WinHttpSetDefaultProxyConfiguration","WinHttpGetIEProxyConfigForCurrentUser","WinHttpReadProxySettings",
+        "WinHttpWriteProxySettings","WinHttpGetProxySettingsVersion"}))return true;
     if(family=="ws2_32.dll" && (name.starts_with("WSASetService") || name.starts_with("WSALookupServiceBegin")))return true;
     if(family=="shell32.dll" && name=="SHValidateUNC")return true;
     if(family=="mpr.dll" && (name.starts_with("WNetRestoreConnection") || name.starts_with("WNetOpenEnum") || name.starts_with("WNetAddConnection") || name.starts_with("WNetUseConnection") ||

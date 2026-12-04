@@ -367,6 +367,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_error(GuestState& state,Gue
         case 0x40000000:result=183;break;case 0xc0000018:case 0xc0000019:result=487;break;
         case 0xc0000225:result=1168;break;
         case 0xc0190002:result=6700;break;case 0xc0190003:result=6701;break;case 0xc0190015:result=6704;break;case 0xc0190016:result=6705;break;
+        case 0xc0190001:result=6800;break;
         case 0xc0000020:result=193;break;case 0xc0000040:result=8;break;case 0xc000011e:result=1006;break;
         case 0xc000000f:result=2;break;case 0xc0000010:result=1;break;case 0xc000007f:result=112;break;case 0xc000009a:result=1450;break;case 0xc0000103:result=267;break;
         case 0xc0000008:case 0xc0000024:case 0xc0000235:result=6;break;case 0xc0000011:result=38;break;case 0xc0000017:result=8;break;

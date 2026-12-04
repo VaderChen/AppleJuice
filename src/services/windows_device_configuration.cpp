@@ -28,6 +28,8 @@
 
 namespace x64arm {
 namespace {
+constexpr WindowsGuid smart_card_reader_class{0x30,0x52,0xdd,0x50,0x8a,0xba,0xd1,0x11,0xbf,0x5d,0,0,0xf8,0x05,0xf5,0x30};
+constexpr std::uint32_t install_device_dif=2,do_default_class_action=0xe000020eU;
 struct DeviceNode {
     std::u16string id,enumerator,service,class_guid,interface_path,port_name;
     std::uint32_t parent{},status{},problem{};
@@ -242,6 +244,15 @@ struct DeviceConfigurationState {
     std::uint64_t next_notification{0x6c000000},poll_deadline{};
 };
 namespace {
+std::optional<std::uint32_t> setup_device_member(const DeviceConfigurationState& configuration,
+        const DeviceConfigurationState::InfoSet& set,const GuestMemory& memory,std::uint64_t handle,
+        std::uint64_t pointer,bool x86){
+    if(!pointer || memory.load(GuestAddress{pointer},32)!=(x86?28U:32U))return {};
+    const auto node=static_cast<std::uint32_t>(memory.load(GuestAddress{pointer+20},32));
+    if(!configuration.nodes.contains(node) || memory.load(GuestAddress{pointer+24},x86?32:64)!=handle ||
+        std::ranges::find(set.nodes,node)==set.nodes.end())return {};
+    return node;
+}
 // 監視器掛在顯示配接器下；沒有配接器時掛在 root。
 std::uint32_t monitor_parent_node(const DeviceConfigurationState& config){return config.nodes.contains(2)?2U:1U;}
 // 通知條件涵蓋監視器：全部介面類別、監視器介面、全部執行個體或指定的監視器執行個體。
@@ -278,6 +289,33 @@ void sync_monitor_nodes(DeviceConfigurationState& config,const std::vector<GuiMo
     if(initial)for(auto& [owner,n]:config.notifications){(void)owner;for(const auto handle:config.monitor_nodes)n.present.emplace(handle,true);}
     config.monitors=monitors;
 }
+}
+std::optional<std::uint32_t> WindowsServices::invoke_smart_card_class_installer(GuestState& state,GuestMemory& memory,
+        const WindowsServiceDescriptor& service){
+    const WindowsCall arg(state,memory,service);
+    const auto finish=[&](std::uint32_t error){arg.return_to(state,error);return std::optional<std::uint32_t>{};};
+    if(!device_configuration_)return finish(6);
+    const auto& configuration=*device_configuration_;
+    const auto set=configuration.sets.find(arg(1));
+    if(set==configuration.sets.end())return finish(6);
+    try{
+        std::optional<std::uint32_t> device;
+        if(arg(2)){
+            if(memory.load(GuestAddress{arg(2)},32)!=(x86_?28U:32U))return finish(1784);
+            device=setup_device_member(configuration,set->second,memory,arg(1),arg(2),x86_);
+            if(!device)return finish(87);
+        }
+        if(arg(0)!=install_device_dif)return finish(do_default_class_action);
+        if(!device)return finish(87);
+        // 使用集合內真正的類別，SP_DEVINFO_DATA 中的 GUID 不能替裝置變更類別。
+        if(configuration.nodes.at(*device).guid!=smart_card_reader_class)return finish(do_default_class_action);
+        initialize_tokens();
+        if(!elevated_administrator(runtime_.token_objects.at(effective_token_id())))return finish(5);
+        const auto error=start_smart_card_resource_manager();
+        return finish(error?error:do_default_class_action);
+    }catch(const MemoryFault&){return finish(1784);}
+    catch(const SecurityDescriptorError& error){return finish(error.code);}
+    catch(const std::bad_alloc&){return finish(8);}
 }
 void WindowsServices::poll_display_children(){
     gui_area_cached_={};

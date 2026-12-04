@@ -1,5 +1,7 @@
 #include "x64arm/windows_services.hpp"
+#include "builtin_module_data.hpp"
 #include "ddcci_windows.hpp"
+#include "dxvahd_state.hpp"
 #include "mccs_windows.hpp"
 #include "mf_interfaces.hpp"
 #include <algorithm>
@@ -42,6 +44,9 @@ std::span<const WindowsServiceDescriptor> dxva2_service_descriptors(){
         for(const auto& item:ddcci::entries)result.push_back(item.descriptor);
         for(const auto& item:ddcci::physical_entries)result.push_back(item.descriptor);
         for(const auto& item:mccs::controls)result.push_back(item.descriptor);
+        result.push_back({"dxva2.dll","DXVAHD_CreateDevice",5,0,0,4});
+        for(const auto& item:dxvahd::device_methods)result.push_back(item);
+        for(const auto& item:dxvahd::processor_methods)result.push_back(item);
         return result;
     }();
     return all;
@@ -70,6 +75,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_dxva2(GuestState& state,Gue
         start_callbacks(state,memory,{{method(device,1),{device}}},Continuation::Return,0);return std::nullopt;
     };
     try{
+#include "windows_dxvahd.inc"
         if(name=="DXVA2CreateDirect3DDeviceManager9"){
             if(!arg(0) || !arg(1))return finish(pointer_error);memory.check(GuestAddress{arg(0)},4,Access::Write);memory.check(GuestAddress{arg(1)},unit,Access::Write);
             if(dxva2_managers_.size()>=4096)return finish(no_memory);
@@ -124,6 +130,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_dxva2(GuestState& state,Gue
             return create_service(manager.device,read_guid(arg(2)),arg(3));
         }
         const auto found=dxva2_services_.find(arg(0));if(found==dxva2_services_.end())return finish(invalid);auto& video=found->second;
+        const auto expected=service.family=="internal-dxva2-processor"?dxva2_processor_table_:dxva2_decoder_table_;
+        if(!expected || memory.load(GuestAddress{arg(0)},bits)!=expected)return finish(invalid);
         if(name=="QueryInterface"){
             if(!arg(2))return finish(pointer_error);memory.store(GuestAddress{arg(2)},bits,0);if(!arg(1))return finish(pointer_error);
             const auto iid=read_guid(arg(1));

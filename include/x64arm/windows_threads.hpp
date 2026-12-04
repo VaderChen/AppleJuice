@@ -45,6 +45,8 @@ struct RemoteThreadOutputs {
     std::vector<Attribute> attributes;
     unsigned arguments{};
     bool native{},suspended{},default_stack{};
+    // boolean：Win32 BOOL 結果（成功時關閉執行緒控制代碼，DebugBreakProcess）；break_in：入口改用目標程序的 ntdll!DbgUiRemoteBreakin。
+    bool boolean{},break_in{};
 };
 struct GuestThread {
     struct SystemCallFrame {

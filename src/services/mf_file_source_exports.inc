@@ -1,9 +1,25 @@
 if(name=="MFCreateSourceResolver"){out(arg(0));put(arg(0),make(mf::Resolver),bits);}
+else if(name=="ResolvePluginByteStream"){
+    out(arg(2));require(arg(0),pointer_error);require(d(1)<=MF_PLUGIN_CONTAINER_MP3);
+    const auto expected=static_cast<mf::SourceContainer>(d(1));
+    put(arg(2),source_from_byte_stream(arg(0),expected),bits);
+}else if(name=="ResolvePluginUrl"){
+    out(arg(4));require(arg(1),pointer_error);
+    const auto url=read_utf16(memory,GuestAddress{arg(1)},32768);
+    const auto transport=mf::source_transport(url);
+    require(!url.empty() && mf::plugin_transport(d(0),transport),0xc00d36c3U);
+    const auto created=mf::network_transport(transport)?resolve_network_media(arg(1),d(2),arg(3)):resolve_file_media(arg(1),d(2));
+    put(arg(4),created,bits);
+}
 else if(name=="MFGetSupportedMimeTypes" || name=="MFGetSupportedSchemes"){
     const bool schemes = name == "MFGetSupportedSchemes";
     check(arg(0), x86_ ? 16 : 24);
     std::set<std::u16string> names;
-    if (schemes) names.emplace(mf::file_scheme);
+    if (schemes) {
+        names.emplace(mf::file_scheme);
+        names.emplace(u"http:");
+        names.emplace(u"https:");
+    }
     else for (const auto& format : mf::source_formats)
         for (auto type : format.mime_types) if (!type.empty()) names.emplace(type);
 
@@ -45,7 +61,13 @@ else if(name=="MFRegisterLocalSchemeHandler" || name=="MFRegisterLocalByteStream
     auto resolver=object(completion->queue_owner,mf::Resolver);resolver->events.push_back(arg(0));hold_job(resolver);
 }
 else if(name=="MFCreateSourceReaderFromURL" || name=="MFCreateSourceReaderFromByteStream"){
-    out(arg(2));const auto source=name=="MFCreateSourceReaderFromURL"?file_source_create(open_media_stream(arg(0),0x10000)):source_from_byte_stream(arg(0));try{put(arg(2),reader_create(source,arg(1)),bits);}catch(...){release(source);throw;}release(source);
+    out(arg(2));std::uint64_t source=0;
+    if(name=="MFCreateSourceReaderFromURL"){
+        require(arg(0),pointer_error);
+        const auto transport=mf::source_transport(read_utf16(memory,GuestAddress{arg(0)},32768));
+        source=mf::network_transport(transport)?resolve_network_media(arg(0),0x10001U,0):resolve_file_media(arg(0),0x10001U);
+    }else source=source_from_byte_stream(arg(0));
+    try{put(arg(2),reader_create(source,arg(1)),bits);}catch(...){release(source);throw;}release(source);
 }else if(name=="PipelinePoll" && entry(arg(0)).object->kind==mf::Resolver){
     const auto resolver=object(arg(0),mf::Resolver);resolver->poll_queued=false;
     while(!resolver->events.empty()){
@@ -84,7 +106,8 @@ else if(name=="MFCreateSourceReaderFromURL" || name=="MFCreateSourceReaderFromBy
             if (!drive) key = lower.substr(0, colon + 1);
         }
         // 內建容器剖析從客體 ByteStream 返回時，直接取回其結果，不再重做先前的處理器選擇。
-        const bool returning_metadata = service_callback::completed(this, threads_.current, "mf-source-metadata", state);
+        const bool returning_metadata = service_callback::completed(this, threads_.current, "mf-source-metadata", state) ||
+            service_callback::completed(this, threads_.current, "mf-remote-media-url", state);
         const auto selected = returning_metadata ? 0 : select_source_handler(std::move(key), bytes, bytes ? arg(1) : 0);
         if(selected){
             std::uint64_t host;
@@ -134,7 +157,8 @@ else if(name=="MFCreateSourceReaderFromURL" || name=="MFCreateSourceReaderFromBy
         std::uint64_t created=0;std::uint32_t status=0;
         try{
             if(bytes)created=source_from_byte_stream(arg(1));
-            else {const auto stream=open_media_stream(arg(1),flags);if(flags&1U)created=file_source_create(stream);else {created=make(mf::ByteStream);object(created,mf::ByteStream)->byte_stream=stream;}}
+            else if(mf::network_transport(mf::source_transport(url)))created=resolve_network_media(arg(1),flags,0);
+            else created=resolve_file_media(arg(1),flags);
         }catch(const Failure& failure){if(!async)throw;status=failure.code;}
         if(async){
             const auto p=make(mf::Async);auto completion=object(p,mf::Async);completion->queue_owner=arg(0);completion->parent=arg(0);hold(arg(0));

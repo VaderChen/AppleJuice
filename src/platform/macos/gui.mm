@@ -1654,8 +1654,27 @@ class CocoaGui final : public NativeGui, public DwmThumbnailPresenter {
     }
     // Win32 的 owned window 永遠在 owner 之上；owner 被啟用或重排到前面時，可見的 owned window
     // 依客體 z-order 由上而下放回其正上方（保持彼此相對順序），再逐層處理下一層 owned window。
+    // 依宿主目前的前後順序判斷 upper 是否已在 lower 之上（本程序全部桌面的視窗，由前到後）。
+    // 任一方不在清單中（尚未排入、其他桌面不可得）視為未滿足，由呼叫端照常重排。
+    static bool native_ordered_above(NSWindow* upper,NSWindow* lower) {
+        if(!upper || !lower || upper==lower)return false;
+        const NSInteger up=upper.windowNumber,low=lower.windowNumber;
+        for(NSNumber* number in [NSWindow windowNumbersWithOptions:NSWindowNumberListAllSpaces]){
+            const auto value=number.integerValue;if(value==up)return true;if(value==low)return false;}
+        return false;
+    }
     void raise_owned(std::uint64_t owner,unsigned depth=0) {
         const auto found=windows_.find(owner);if(found==windows_.end() || !found->second.native || !found->second.native.visible || depth>8)return;
+        // owned window 都已在 owner 之上就不重排：owner 可能不在最前面（例如 VCL 的 0×0 TApplication 視窗），
+        // 把剛被使用者點到前面的 owned window 拉回 owner 正上方，會讓它掉到其他 App 的視窗後面。
+        bool violated=false;
+        for(const auto h:z_order_){const auto f=windows_.find(h);if(f==windows_.end() || f->second.alias || f->second.model.owner!=owner)continue;
+            const auto& w=f->second;if(!w.native || !w.native.visible || w.model.parent==gui_message_parent)continue;
+            if(!native_ordered_above(w.native,found->second.native)){violated=true;break;}}
+        if(!violated){
+            for(const auto h:z_order_){const auto f=windows_.find(h);if(f!=windows_.end() && !f->second.alias && f->second.model.owner==owner)raise_owned(h,depth+1);}
+            return;
+        }
         std::vector<std::uint64_t> raised;
         for(const auto h:z_order_){const auto f=windows_.find(h);if(f==windows_.end() || f->second.alias || f->second.model.owner!=owner)continue;
             auto& w=f->second;if(!w.native || !w.native.visible || w.model.parent==gui_message_parent)continue;
@@ -1707,7 +1726,11 @@ class CocoaGui final : public NativeGui, public DwmThumbnailPresenter {
         for(const auto h:z_order_){if(h==handle){seen=true;continue;}const auto other=windows_.find(h);
             if(other==windows_.end() || other->second.alias || other->second.model.parent!=target.model.parent)continue;
             auto& candidate=other->second;
-            if(target.native){if(!candidate.native || !candidate.native.visible)continue;}
+            if(target.native){if(!candidate.native || !candidate.native.visible)continue;
+                // owner 永遠在 owned window 之下，不可當成「上方」錨點。
+                if(!seen){bool owner_of_target=false;std::uint64_t cursor=target.model.owner;
+                    for(unsigned depth=0;cursor && depth<16 && !owner_of_target;++depth){owner_of_target=cursor==h;const auto next=windows_.find(cursor);cursor=next==windows_.end()?0:next->second.model.owner;}
+                    if(owner_of_target)continue;}}
             else if((candidate.mdi_frame?:candidate.view).superview!=(target.mdi_frame?:target.view).superview)continue;
             if(!seen)above=&candidate;else {below=&candidate;break;}}
         if(target.native){
@@ -1715,8 +1738,9 @@ class CocoaGui final : public NativeGui, public DwmThumbnailPresenter {
             if(!target.native.visible)return;
             update_window_levels();
             // AppKit 可能保持剛成為 key 的視窗在前；同步錨點的相對順序。
-            if(above){[target.native orderWindow:NSWindowBelow relativeTo:above->native.windowNumber];[above->native orderWindow:NSWindowAbove relativeTo:target.native.windowNumber];}
-            else if(below)[target.native orderWindow:NSWindowAbove relativeTo:below->native.windowNumber];
+            // 相對順序已正確時不動：錨點可能落在其他 App 視窗後面，貼著錨點重排會把使用者剛點到前面的視窗壓回去。
+            if(above){if(!native_ordered_above(above->native,target.native)){[target.native orderWindow:NSWindowBelow relativeTo:above->native.windowNumber];[above->native orderWindow:NSWindowAbove relativeTo:target.native.windowNumber];}}
+            else if(below && !native_ordered_above(target.native,below->native))[target.native orderWindow:NSWindowAbove relativeTo:below->native.windowNumber];
             raise_owned(handle);if(target.model.owner)raise_owned(target.model.owner);
         } else {NSView* outer=target.mdi_frame?:target.view;if(outer.superview){NSView* anchor=above?(above->mdi_frame?:above->view):below?(below->mdi_frame?:below->view):nil;[outer.superview addSubview:outer positioned:above?NSWindowBelow:NSWindowAbove relativeTo:anchor];}}
         dirty_=true;
@@ -3482,6 +3506,16 @@ public:
     }
     void present_thumbnail(std::uint64_t id, const DwmThumbnail& item, const SharedWindowInfo& info, DwmThumbnailSource kind, bool desktop, const GuiBitmap* pixels) override {
         dynamic_cast<DwmThumbnailPresenter&>(real("present_thumbnail")).present_thumbnail(id, item, info, kind, desktop, pixels);
+    }
+    std::uint64_t hovered_thumbnail() const override {
+        return real_?dynamic_cast<const DwmThumbnailPresenter&>(*real_).hovered_thumbnail():0;
+    }
+    void hide_live_preview() override {
+        if(real_)dynamic_cast<DwmThumbnailPresenter&>(*real_).hide_live_preview();
+    }
+    void present_live_preview(std::uint64_t id,std::uint64_t source,const GuiBitmap& pixels,
+                              std::optional<std::array<std::int32_t,2>> offset,bool frame) override {
+        if(real_)dynamic_cast<DwmThumbnailPresenter&>(*real_).present_live_preview(id,source,pixels,offset,frame);
     }
     std::optional<GuiBitmap> capture_client(std::uint64_t handle) override {return real("capture_client").capture_client(handle);}
     void graphics_surface(std::uint64_t handle,std::shared_ptr<RasterSurface> surface) override {real("graphics_surface").graphics_surface(handle,std::move(surface));}

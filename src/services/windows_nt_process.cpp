@@ -1,4 +1,6 @@
 #include "gpu_budget_request.hpp"
+#include "kmt_device_removal.hpp"
+#include "windows_display_identity.hpp"
 #include "x64arm/gpu_memory.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_paths.hpp"
@@ -41,6 +43,15 @@ std::span<const WindowsServiceDescriptor> nt_process_service_descriptors(){
 }
 std::uint32_t WindowsServices::local_process_information(std::uint32_t operation,std::array<std::uint64_t,5>& values,std::uint32_t& bits,int descriptor){
     bits=x86_?32U:64U;
+    if(operation==kmt_device_removal::query_operation){
+        if(values[0]!=display_identity::adapter_luid)return 87;
+        const std::lock_guard lock(graphics_mutex());
+        // 目前各 KMT 配接器 handle 均指向同一塊虛擬顯示配接器。
+        values[0]=std::all_of(gui_.kmt_devices.begin(),gui_.kmt_devices.end(),[&](const auto& item){
+            return kmt_device_removal::declared(dxcore_,item.first);
+        });
+        return 0;
+    }
     if(operation==gpu_budget_request::offer_info || operation==gpu_budget_request::trim)
         return kmt_process_offers(operation==gpu_budget_request::trim,values);
     if(operation==gpu_budget_request::query || operation==gpu_budget_request::change){
@@ -277,9 +288,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_process(GuestState& stat
             if(call(4))memory.store(GuestAddress{call(4)},32,unit);
             if(length!=unit)return finish(0xc0000004U);
             memory.check(GuestAddress{output},unit,Access::Write);
-            // 原生 DebugObject handle 尚未整合至偵錯通道；已附加時明確保留此缺口，
-            // 不捏造 handle，也不把真實的 attached 狀態回報為沒有偵錯物件。
-            if(cls==30 && present)return finish(0xc00000bbU);
+            // 由本程序的 debug object 偵錯時回傳該物件的新 handle；由其他程序或宿主偵錯器附加時
+            // 無法取得對方的物件，明確回報未支援，不捏造 handle，也不把 attached 狀態回報為沒有偵錯物件。
+            if(cls==30 && present){
+                const auto handle=open_process_debug_object(process_handle_pid(call(0),0));
+                if(!handle)return finish(0xc00000bbU);
+                memory.store(GuestAddress{output},static_cast<std::uint8_t>(unit*8),handle);return finish(0);
+            }
             memory.store(GuestAddress{output},static_cast<std::uint8_t>(unit*8),cls==7 && present?UINT64_MAX:0);
             return finish(cls==30?0xc0000353U:0U);
         }

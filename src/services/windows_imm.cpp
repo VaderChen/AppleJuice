@@ -118,6 +118,7 @@ void WindowsServices::imm_release_context_storage(GuestMemory& memory,const Gues
         (void)free_heap(memory,item->second.storage,state);gui_.input_buffers.erase(item);
     }
     if(found->second.storage)(void)free_heap(memory,found->second.storage,state);
+    if(found->second.client)(void)free_heap(memory,found->second.client,state);
 }
 std::optional<std::uint64_t> WindowsServices::imm_control_message(GuestMemory& memory,const GuiMessage& message,bool wide){
     auto window=gui_.windows.find(message.window);
@@ -182,7 +183,10 @@ bool WindowsServices::imm_native_message(GuiMessage& message){
         return true;
     }
     const auto handle=imm_window_context(message.window);if(!handle)return true;
-    auto& context=gui_.input_contexts.at(handle);auto data=*message.ime;
+    auto& context=gui_.input_contexts.at(handle);
+    // ImmWINNLSEnableIME 停用的內容不組字：確定的文字以 WM_CHAR 送達。
+    if(context.winnls_disabled){for(const auto c:message.ime->result)enqueue_gui_message({message.window,c,1,0x102});return true;}
+    auto data=*message.ime;
     if(data.text.size()>32767 || data.result.size()>32767 || data.candidate_lists.size()>32)return true;
     if(!context.data.composing && data.composing)data.original=data.text;
     else if(data.composing)data.original=context.data.original;
@@ -382,8 +386,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_imm(GuestState& state,Guest
                 start_callbacks(state,memory,{{resolve("user32.dll",window.unicode?"SendMessageW":"SendMessageA").value,{arg(0),0x281,arg(2)?1U:0U,0xc000000fU}}},Continuation::Return,1);return std::nullopt;}
         }
         else if(symbol=="ImmDisableTextFrameService"){
-            // 引擎的輸入法不經 Cicero 文字服務框架（TSF），沒有框架可停用；與未載入 TSF 的 Windows 相同直接回 TRUE（0＝目前執行緒、0xffffffff＝整個程序）。
-            result=1;
+            // 引擎的輸入法不經 Cicero 文字服務框架（TSF），沒有框架可停用；與未載入 TSF 的 Windows 相同回 TRUE（0＝目前執行緒、0xffffffff＝整個程序），
+            // 並記錄設定供 CtfImmIsTextFrameServiceDisabled 查詢。
+            if(d(0)==UINT32_MAX){gui_.tsf_disabled_process=true;result=1;}
+            else {const auto thread=d(0)?thread_from_identifier(d(0)):threads_.current;if(!thread)fail(87);else {gui_.tsf_disabled_threads.insert(thread);result=1;}}
         }
         else if(symbol=="ImmCreateContext"){
             if(gui_.input_contexts.size()>=4096)fail(8);else {result=gui_.next_object++;GuiImmContext context;context.thread=threads_.current;gui_.input_contexts.emplace(result,std::move(context));}

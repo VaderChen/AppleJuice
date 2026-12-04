@@ -11,6 +11,30 @@ if(name=="MFEnumDeviceSources"){
     }
     // 客體裝置目錄目前沒有相機映射；不把未提供的宿主相機宣告為可用。
 }else if(name=="MFCreateDeviceSource"){out(arg(1));put(arg(1),source_create(*entry(arg(0)).object),bits);}
+else if(name=="MFCreateDeviceSourceActivate"){
+    out(arg(1));require(arg(0)!=0,pointer_error);
+    const auto attributes=entry(arg(0)).object;
+    require(mf::attributes(attributes->kind),no_interface);
+    const auto type=get(*attributes,mf::MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,72).id;
+    const bool audio=type==mf::MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_GUID;
+    require(audio || type==mf::MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+    const auto endpoint=attributes->attributes.find(mf::MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ENDPOINT_ID);
+    const auto role=attributes->attributes.find(mf::MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ROLE);
+    if(audio){
+        require(endpoint==attributes->attributes.end() || role==attributes->attributes.end());
+        if(endpoint!=attributes->attributes.end())require(endpoint->second.type==31 && !endpoint->second.text.empty());
+        if(role!=attributes->attributes.end())require(role->second.type==19 && role->second.scalar<=2);
+    }else require(!get(*attributes,mf::MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,31).text.empty());
+    const auto pointer=make(mf::Activate);
+    try{
+        auto activate=object(pointer,mf::Activate);
+        activate->identifier=2;
+        for(const auto& [key,value]:attributes->attributes)set(*activate,key,value);
+        if(audio && endpoint==attributes->attributes.end() && role==attributes->attributes.end())
+            set(*activate,mf::MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ROLE,value32(2));
+        put(arg(1),pointer,bits);
+    }catch(...){release(pointer);throw;}
+}
 else if(name=="MFCreateSourceReaderFromMediaSource"){
     out(arg(2));put(arg(2),reader_create(arg(0),arg(1)),bits);
 }else if(name=="PipelinePoll"){

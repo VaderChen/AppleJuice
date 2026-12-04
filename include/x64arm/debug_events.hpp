@@ -21,6 +21,9 @@ using Payload=std::variant<Exception,CreateThread,CreateProcess,ExitThread,ExitP
 struct Event {std::uint32_t pid{},tid{};Payload payload;bool operator==(const Event&)const=default;};
 std::vector<std::uint8_t> encode(const Event&,ExecutionMode);
 Event decode(std::span<const std::uint8_t>,ExecutionMode);
+// ntdll 的 DBGUI_WAIT_STATE_CHANGE（NtWaitForDebugEvent 輸出；x64 184、x86 96 位元組）。
+// 除錯字串與 RIP 依核心原樣以 DBG_PRINTEXCEPTION_C／_WIDE_C、DBG_RIPEXCEPTION 例外呈現。
+std::vector<std::uint8_t> encode_state_change(const Event&,ExecutionMode);
 struct Envelope {std::uint64_t sequence{},birth{};Event event;bool operator==(const Envelope&)const=default;};
 // 事件先 offer，驗證 caller buffer 並準備輸出後才 deliver；同一程序一次只交付一件。
 class EventQueue {

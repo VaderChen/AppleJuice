@@ -8,7 +8,7 @@ const auto session_topology_status=[&](const std::shared_ptr<Object>& target,std
 };
 const auto session_sync_job=[&](const std::shared_ptr<Object>& item){
     const auto& s=*item->session;const auto setup=std::any_of(s.media.begin(),s.media.end(),[](const auto& m){return m->qi_pending || m->read_pending;});
-    if(item->poll_queued || item->event_dispatching || (!item->closed && (!s.commands.empty() || s.clock_state==1 || setup || (item->callback && !item->events.empty()))))hold_job(item);else release_job(item);
+    if(item->poll_queued || item->event_dispatching || (!item->closed && (!s.commands.empty() || s.clock_state==1 || s.preparing_video || s.video_status || setup || (item->callback && !item->events.empty()))))hold_job(item);else release_job(item);
 };
 const auto session_sink_live=[&](const SessionMedia& m){return m.callback && !object(m.activate,mf::Activate)->closed;};
 const auto session_notify=[&](SessionState& s,unsigned slot,const std::vector<std::uint64_t>& extra,std::uint32_t wide,std::uint32_t floating=0){
@@ -60,14 +60,21 @@ const auto session_discard_media=[&](SessionMedia& m,bool shutdown_sink){
     if(m.activate){
         auto activate=object(m.activate,mf::Activate);
         if(shutdown_sink && m.shutdown_on_remove && !activate->closed){activate->closed=true;if(m.callback)callbacks.push_back({foreign_method(m.callback,mf::sink_shutdown),{m.callback}});}
+        if(m.video_sink){
+            if(shutdown_sink && m.shutdown_on_remove){
+                callbacks.push_back({foreign_method(m.video_sink,11),{m.video_sink}});
+                if(activate->result_object==m.video_sink){++activate->generation;release(std::exchange(activate->result_object,0));}
+            }else if(m.video_clock_bound)callbacks.push_back({foreign_method(m.video_sink,9),{m.video_sink,0}});
+        }
     }
+    release(std::exchange(m.video_stream,0));release(std::exchange(m.video_sink,0));release(std::exchange(m.video_type,0));
     if(m.guest_block)(void)free_heap(memory,m.guest_block,state);if(m.guest_buffer)(void)free_heap(memory,m.guest_buffer,state);m.guest_block=m.guest_buffer=0;m.guest_capacity=0;
     release(m.attributes);release(m.activate);release(m.descriptor);release(m.source);m.attributes=m.activate=m.descriptor=m.source=m.callback=0;
     m.frames.clear();m.chunks.clear();m.transcoder.reset();m.decoder.reset();
 };
-const auto session_clear_media=[&](SessionState& s,bool shutdown_sink){const auto media=std::move(s.media);s.media.clear();for(const auto& m:media)session_discard_media(*m,shutdown_sink);};
-// Sink 由 activate 提供：sample grabber 與音訊 renderer。來源必須是內建 Source，解碼路徑由 session 自行接上。
-const auto session_resolve=[&](std::uint64_t topology_pointer){
+const auto session_clear_media=[&](SessionState& s,bool shutdown_sink){const auto media=std::move(s.media);s.media.clear();s.preparing_video=false;s.video_status=0;for(const auto& m:media)session_discard_media(*m,shutdown_sink);};
+// 拓撲共用宿主解封裝與解碼，依輸出節點連接 sample grabber、音訊裝置或 EVR。
+const auto session_resolve=[&](std::uint64_t topology_pointer,float rate){
     std::vector<std::shared_ptr<SessionMedia>> built;
     try{
         auto topology=object(topology_pointer,mf::Topology);
@@ -78,8 +85,12 @@ const auto session_resolve=[&](std::uint64_t topology_pointer){
             const auto unknown=[&](const Guid& key,std::uint32_t code){const auto found=upstream->attributes.find(key);require(found!=upstream->attributes.end() && found->second.type==13 && found->second.scalar,code);return found->second.scalar;};
             const auto source_pointer=unknown(mf::MF_TOPONODE_SOURCE,0xc00d521aU);(void)unknown(mf::MF_TOPONODE_PRESENTATION_DESCRIPTOR,0xc00d5217U);const auto descriptor=unknown(mf::MF_TOPONODE_STREAM_DESCRIPTOR,0xc00d5218U);
             require(bridge.objects.contains(source_pointer) && bridge.objects.contains(descriptor),0xc00d5214U);auto source=object(source_pointer,mf::Source);require(!source->closed,shutdown);require(source->file_source!=nullptr,0xc00d5214U);
-            require(node->result_object && bridge.objects.contains(node->result_object),0xc00d521bU);auto activate=object(node->result_object,mf::Activate);require(activate->identifier==4 || activate->identifier==5,0xc00d521bU);
-            auto m=std::make_shared<SessionMedia>();m->file=source->file_source;m->renderer=activate->identifier==5;m->callback=activate->callback;
+            require(node->result_object && bridge.objects.contains(node->result_object),0xc00d521bU);auto activate=object(node->result_object,mf::Activate);
+            const bool evr=activate->identifier==mf::video_renderer_activation;
+            require(activate->identifier==4 || activate->identifier==mf::audio_renderer_activation || evr,0xc00d521bU);
+            require(!evr || rate==1.0F,0xc00d36d0U);
+            auto m=std::make_shared<SessionMedia>();built.push_back(m);
+            m->file=source->file_source;m->renderer=activate->identifier==mf::audio_renderer_activation;m->callback=activate->callback;
             const auto presentation=object(source->children.at(0),mf::Presentation);const auto listed=std::find(presentation->children.begin(),presentation->children.end(),descriptor);require(listed!=presentation->children.end(),0xc00d5218U);
             if(m->file->movie)m->track=&m->file->movie->tracks.at(static_cast<std::size_t>(listed-presentation->children.begin()));
             const auto native=object(object(descriptor,mf::Stream)->current_type,mf::MediaType);const auto major=get(*native,mf::MF_MT_MAJOR_TYPE,72).id;
@@ -101,10 +112,23 @@ const auto session_resolve=[&](std::uint64_t topology_pointer){
                     require(same || padded,0xc00d5212U);tight=same && !padded;
                 }
                 const auto* stride=find(mf::MF_MT_DEFAULT_STRIDE,19);
-                m->layout=mf::video_layout(format,m->track->width,m->track->height,tight,stride?static_cast<std::int32_t>(stride->scalar):0);
+                m->layout=mf::video_layout(format,m->track->width,m->track->height,evr || tight,stride?static_cast<std::int32_t>(stride->scalar):0);
                 auto config=mf::h264_config(m->track->avcc);require(config.parameter_sets.size()>=2,0xc00d36b4U);m->nal_length=config.nal_length_size;config.nal_length_size=4;
                 m->decoder=std::make_shared<SessionVideoDecoder>();m->decoder->config=std::move(config);
+                if(evr){
+                    const auto stream=node->attributes.find(mf::MF_TOPONODE_STREAMID);
+                    if(stream!=node->attributes.end()){require(stream->second.type==19,0xc00d36bdU);m->video_stream_id=static_cast<std::uint32_t>(stream->second.scalar);}
+                    m->video_type=make(mf::MediaType);
+                    auto type=object(m->video_type,mf::MediaType);
+                    set(*type,mf::MF_MT_MAJOR_TYPE,valueguid(major));
+                    set(*type,mf::MF_MT_SUBTYPE,valueguid(mf::nv12));
+                    set(*type,mf::MF_MT_FRAME_SIZE,value64((std::uint64_t{m->layout.width}<<32)|m->layout.height));
+                    set(*type,mf::MF_MT_DEFAULT_STRIDE,value32(m->layout.stride));
+                    set(*type,mf::MF_MT_INTERLACE_MODE,value32(2));
+                    set(*type,mf::MF_MT_PIXEL_ASPECT_RATIO,value64((std::uint64_t{m->track->par_num}<<32)|m->track->par_den));
+                }
             }else if(major==mf::MFMediaType_Audio){
+                require(!evr,0xc00d5212U);
                 mf::AudioInput input;
                 if(m->track){require(m->track->audio && get(*native,mf::MF_MT_SUBTYPE,72).id==mf::aac,0xc00d5212U);input.aac=true;input.config=m->track->audio_config;input.rate=m->track->sample_rate;input.channels=m->track->channels;}
                 else{const auto& wave=m->file->wave.format;input.rate=wave.rate;input.channels=wave.channels;input.bits=wave.bits;input.align=wave.align;input.floating=wave.floating;}
@@ -122,35 +146,44 @@ const auto session_resolve=[&](std::uint64_t topology_pointer){
             }else throw Failure{0xc00d5212U};
             const auto ignore=activate->attributes.find(mf::MF_SAMPLEGRABBERSINK_IGNORE_CLOCK);m->ignore_clock=ignore!=activate->attributes.end() && ignore->second.type==19 && ignore->second.scalar;
             const auto offset=activate->attributes.find(mf::MF_SAMPLEGRABBERSINK_SAMPLE_TIME_OFFSET);if(offset!=activate->attributes.end() && offset->second.type==21)m->time_offset=std::bit_cast<std::int64_t>(offset->second.scalar);
-            const auto keep=node->attributes.find(mf::MF_TOPONODE_NOSHUTDOWN_ON_REMOVE);m->shutdown_on_remove=keep!=node->attributes.end() && keep->second.type==19 && !keep->second.scalar;
+            const auto keep=node->attributes.find(mf::MF_TOPONODE_NOSHUTDOWN_ON_REMOVE);
+            m->shutdown_on_remove=keep!=node->attributes.end() && keep->second.type==19?!keep->second.scalar:evr;
             activate->closed=false;
             if(m->callback){
                 m->guest_block=allocate(40);memory.write(GuestAddress{m->guest_block},major);memory.write(GuestAddress{m->guest_block+16},mf::iid_SampleGrabberCallback2);memory.store(GuestAddress{m->guest_block+32},bits,0);
                 m->attributes=make(mf::Attributes);
             }
             hold(source_pointer);m->source=source_pointer;hold(descriptor);m->descriptor=descriptor;hold(node->result_object);m->activate=node->result_object;
-            session_seek(*m,0);built.push_back(std::move(m));
+            session_seek(*m,0);
         }
         require(!built.empty(),0xc00d5214U);
     }catch(...){for(const auto& m:built)session_discard_media(*m,false);throw;}
     return built;
 };
+const auto session_topology_ready=[&](const std::shared_ptr<Object>& item){
+    session_post(item,101,0,session_unknown(item->session->topology));
+    auto caps=session_post(item,110);set(*caps,mf::MF_EVENT_SESSIONCAPS,value32(0x57));set(*caps,mf::MF_EVENT_SESSIONCAPS_DELTA,value32(0x57));
+    session_topology_status(item,item->session->topology,100);
+};
 const auto session_apply_topology=[&](const std::shared_ptr<Object>& item,std::uint64_t topology){
     auto& s=*item->session;std::vector<std::shared_ptr<SessionMedia>> built;std::uint32_t status=0;
-    try{built=session_resolve(topology);}catch(const Failure& error){status=error.code;}catch(const std::bad_alloc&){status=0x8007000eU;}catch(const std::exception&){status=0x80004005U;}
-    session_post(item,101,status,session_unknown(topology));
-    if(status){release(topology);return;}
+    try{built=session_resolve(topology,s.rate);}catch(const Failure& error){status=error.code;}catch(const std::bad_alloc&){status=0x8007000eU;}catch(const std::exception&){status=0x80004005U;}
+    if(status){session_post(item,101,status,session_unknown(topology));release(topology);return;}
     if(s.clock_state==1 || s.clock_state==3)session_clock_stop(s);
     session_clear_media(s,true);release(s.topology);s.topology=topology;s.media=std::move(built);s.eop_sent=s.failed=false;session_apply_volume(s);
     const auto clock=create(item,mf::Clock);
-    for(const auto& m:s.media){
+    for(std::size_t index=0;index<s.media.size();++index){
+        const auto& m=s.media[index];
+        if(m->video_type){
+            s.preparing_video=true;
+            callbacks.push_back({resolve("internal-mf","SessionConfigureVideo").value,{item->pointers.at(mf::Session),index,clock}});
+        }
         if(!m->callback)continue;
         m->qi_pending=true;
         callbacks.push_back({foreign_method(m->callback,0),{m->callback,m->guest_block+16,m->guest_block+32}});
         callbacks.push_back({foreign_method(m->callback,mf::sink_set_clock),{m->callback,clock}});
     }
-    auto caps=session_post(item,110);set(*caps,mf::MF_EVENT_SESSIONCAPS,value32(0x57));set(*caps,mf::MF_EVENT_SESSIONCAPS_DELTA,value32(0x57));
-    session_topology_status(item,topology,100);
+    if(!s.preparing_video)session_topology_ready(item);
 };
 const auto session_start=[&](const std::shared_ptr<Object>& item,const Value& position){
     auto& s=*item->session;
@@ -158,7 +191,10 @@ const auto session_start=[&](const std::shared_ptr<Object>& item,const Value& po
     if(position.type==0 && s.clock_state==3)session_clock_restart(s);
     else if(position.type!=0 || s.clock_state!=1){
         const auto at=position.type==20?std::bit_cast<std::int64_t>(position.scalar):0;
-        for(const auto& m:s.media)session_seek(*m,at);
+        for(const auto& m:s.media){
+            session_seek(*m,at);
+            if(m->video_stream && s.clock_state==3)callbacks.push_back({foreign_method(m->video_stream,12),{m->video_stream}});
+        }
         s.eop_sent=s.failed=false;session_clock_start(s,at);session_topology_status(item,s.topology,200);
     }
     auto started=session_post(item,103);set(*started,mf::MF_EVENT_PRESENTATION_TIME_OFFSET,value64(0));
@@ -185,9 +221,13 @@ const auto session_execute=[&](const std::shared_ptr<Object>& item,const Session
         if(s.clock_state==1 || s.clock_state==3){session_clock_stop(s);for(const auto& m:s.media)session_seek(*m,0);}
         session_post(item,105);break;
     case SessionCommand::Close:
+        s.close_notification_pending=std::any_of(s.media.begin(),s.media.end(),[](const auto& m){return m->video_sink!=0;});
         if(s.clock_state==1 || s.clock_state==3)session_clock_stop(s);
-        session_clear_media(s,true);release(s.topology);s.topology=0;for(const auto p:s.queued)release(p);s.queued.clear();s.closed_session=true;session_post(item,106);break;
+        session_clear_media(s,true);release(s.topology);s.topology=0;for(const auto p:s.queued)release(p);s.queued.clear();s.closed_session=true;
+        if(!s.close_notification_pending)session_post(item,106);
+        break;
     case SessionCommand::SetRate:{
+        if(s.has_video_renderer() && command.rate!=1.0F){session_post(item,108,0xc00d36d0U);break;}
         const auto now=runtime_.clock_ticks;s.anchor_time=s.clock_time(now);s.anchor_system=now;s.rate=command.rate;s.scrub=command.rate==0;
         for(const auto& m:s.media)if(m->device){std::lock_guard lock(m->device->mutex);m->device->frequency=static_cast<unsigned>(std::max(1.0,m->device->rate*static_cast<double>(command.rate)));}
         session_notify(s,mf::sink_clock_rate,{now,std::bit_cast<std::uint32_t>(command.rate)},2,4);
@@ -251,7 +291,13 @@ const auto session_pump_video=[&](const std::shared_ptr<Object>& item,SessionMed
         }
     }
     if(const auto* frame=m.next_frame();frame && m.frame_due(*frame,clock,s.scrub)){
-        const auto time=frame->time;session_deliver(m,frame->bytes,time,frame->duration,true);
+        const auto time=frame->time;
+        if(m.video_stream && !frame->bytes.empty()){
+            const auto sample=bytes_sample(frame->bytes,std::bit_cast<std::uint64_t>(time),frame->duration);
+            callbacks.push_back({resolve("internal-mf","SessionSubmitVideo").value,{item->pointers.at(mf::Session),m.video_stream,sample}});
+            callbacks.push_back({foreign_method(sample,2),{sample}});
+        }
+        session_deliver(m,frame->bytes,time,frame->duration,true);
         const auto& order=m.track->presentation;m.presented=static_cast<std::size_t>(std::upper_bound(order.begin(),order.end(),time)-order.begin());m.frames.erase(time);
         if(s.scrub){s.scrub=false;session_post(item,109);}
     }
@@ -305,6 +351,16 @@ const auto session_pump=[&](const std::shared_ptr<Object>& item,std::uint64_t po
     try{
         for(const auto& m:s.media)if(m->read_pending){auto bytes=source_bytes(*m->file,m->packet_at,m->packet_size);m->packet=std::move(bytes);m->read_pending=false;m->packet_ready=true;}
         if(!item->closed){
+            if(s.preparing_video){
+                s.preparing_video=false;
+                const auto failed=std::find_if(s.media.begin(),s.media.end(),[](const auto& m){return m->video_setup_status!=0;});
+                if(failed==s.media.end())session_topology_ready(item);
+                else{
+                    session_post(item,101,(*failed)->video_setup_status,session_unknown(s.topology));
+                    session_clear_media(s,true);release(std::exchange(s.topology,0));
+                }
+            }
+            if(const auto status=std::exchange(s.video_status,0))session_fail(item,status);
             for(const auto& m:s.media)if(m->qi_pending){const auto extra=memory.load(GuestAddress{m->guest_block+32},bits);m->qi_pending=false;m->has_ex=extra!=0;if(extra)callbacks.push_back({foreign_method(extra,2),{extra}});}
             while(!s.commands.empty() && callbacks.empty()){
                 // 會重設管線的命令才等候並丟棄解碼中的畫面；其餘命令保留解碼結果。
@@ -314,7 +370,7 @@ const auto session_pump=[&](const std::shared_ptr<Object>& item,std::uint64_t po
                 }
                 const auto command=std::move(s.commands.front());s.commands.pop_front();session_execute(item,command);
             }
-            if(s.commands.empty() && callbacks.empty() && s.clock_state==1 && !s.media.empty()){
+            if(s.commands.empty() && callbacks.empty() && !s.preparing_video && s.clock_state==1 && !s.media.empty()){
                 const auto clock=s.clock_time(runtime_.clock_ticks);
                 for(const auto& m:s.media)if(m->video)session_pump_video(item,*m,clock);else session_pump_audio(*m,clock);
                 const auto done=[&](const auto& test){return std::all_of(s.media.begin(),s.media.end(),test);};

@@ -31,7 +31,8 @@ inline GuestEnvironment guest_default_environment(bool user){
     for(const auto& [name,value]:std::array{std::pair{u"Path",u"C:\\Windows\\system32;C:\\Windows;C:\\Windows\\System32\\Wbem;C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\"},
         std::pair{u"PATHEXT",u".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC"},std::pair{u"ComSpec",u"C:\\Windows\\system32\\cmd.exe"},
         std::pair{u"SystemDrive",u"C:"},std::pair{u"OS",u"Windows_NT"},std::pair{u"ProgramData",u"C:\\ProgramData"},std::pair{u"ALLUSERSPROFILE",u"C:\\ProgramData"},
-        std::pair{u"CommonProgramFiles",u"C:\\Program Files\\Common Files"},std::pair{u"PUBLIC",u"C:\\Users\\Public"}})add(name,value);
+        std::pair{u"CommonProgramFiles",u"C:\\Program Files\\Common Files"},std::pair{u"CommonProgramW6432",u"C:\\Program Files\\Common Files"},
+        std::pair{u"ProgramFiles(x86)",u"C:\\Program Files (x86)"},std::pair{u"CommonProgramFiles(x86)",u"C:\\Program Files (x86)\\Common Files"},std::pair{u"PUBLIC",u"C:\\Users\\Public"}})add(name,value);
     if(user)for(const auto& [name,value]:std::array{std::pair{u"USERPROFILE",u"C:\\Users\\User"},std::pair{u"APPDATA",u"C:\\Users\\User\\AppData\\Roaming"},std::pair{u"LOCALAPPDATA",u"C:\\Users\\User\\AppData\\Local"},std::pair{u"TEMP",u"C:\\Users\\User\\AppData\\Local\\Temp"},std::pair{u"TMP",u"C:\\Users\\User\\AppData\\Local\\Temp"}})add(name,value);
     return values;
 }

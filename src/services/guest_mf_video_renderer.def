@@ -1,0 +1,4 @@
+LIBRARY applejuice-mf-video-renderer.dll
+EXPORTS
+    MFCreateVideoRenderer
+    CreateVideoRendererForWindow

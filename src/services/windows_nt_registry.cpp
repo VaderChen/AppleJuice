@@ -5,6 +5,7 @@
 #include "x64arm/windows_security_attributes.hpp"
 #include "x64arm/unicode.hpp"
 #include "registry_native_status.hpp"
+#include "registry_ktm.hpp"
 #include <algorithm>
 
 namespace x64arm {
@@ -20,23 +21,49 @@ std::vector<std::uint8_t> text_bytes(std::u16string_view text){auto bytes=utf16_
 }
 std::optional<std::uint32_t> WindowsServices::invoke_nt_registry(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     RegistryIoScope io([&](const auto& work){await_registry_io(state,memory,work);});
-    const WindowsCall arg(state,memory,service);const auto symbol=service.symbol;auto& registry=runtime_.registry;
+    const WindowsCall arg(state,memory,service);auto symbol=service.symbol;auto& registry=runtime_.registry;
     const auto finish=[&](std::uint32_t status){arg.return_to(state,status);return std::optional<std::uint32_t>{};};
     if(symbol=="NtClose"){
         if(const auto flags=runtime_.handle_flags.find(arg(0));flags!=runtime_.handle_flags.end() && (flags->second&2U))return finish(0xc0000235U);
-        if(registry.handles.erase(arg(0))){runtime_.handle_flags.erase(arg(0));if(!app_hives_.empty())release_app_hives();poll_registry_notifications(false,{},0,&memory);return finish(0);}
+        if(registry.handles.erase(arg(0))){close_registry_ktm(arg(0));runtime_.handle_flags.erase(arg(0));if(!app_hives_.empty())release_app_hives();poll_registry_notifications(false,{},0,&memory);return finish(0);}
         start_callbacks(state,memory,{{resolve("internal-nt-file","CloseHandle").value,{arg(0)}}},Continuation::NtCloseResult);return std::nullopt;
     }
+    std::optional<std::uint64_t> transaction_handle;
+    const bool create_transacted=symbol=="NtCreateKeyTransacted";
+    if(create_transacted){transaction_handle=arg(6);symbol="NtCreateKey";}
+    else if(symbol=="NtOpenKeyTransacted"){transaction_handle=arg(3);symbol="NtOpenKey";}
+    else if(symbol=="NtOpenKeyTransactedEx"){transaction_handle=arg(4);symbol="NtOpenKeyEx";}
+    const bool open=symbol.starts_with("NtOpenKey") || symbol=="NtCreateKey";
+    RegistryKtmAccess ktm;
+    try{
+        if(transaction_handle){
+            const unsigned unit=x86_?4U:8U;
+            const auto root=arg(2)?memory.load(GuestAddress{arg(2)+unit},static_cast<std::uint8_t>(unit*8)):0;
+            ktm=open_registry_ktm(root,transaction_handle);
+        }else if(!open)ktm=open_registry_ktm(arg(0),{});
+    }catch(const MemoryFault&){return finish(0xc0000005U);}
+     catch(const std::bad_alloc&){return finish(no_memory);}
+    if(ktm.error)return finish(native_io_error(ktm.error));
+    if(ktm.working && symbol=="NtRenameKey")return finish(unsupported);
+    RegistryKtmView ktm_view(registry,ktm.working);
     if(!registry_file_.empty() && !runtime_.network.external_io)throw HostCallFault("比較模式不允許持久登錄檔 I/O");
     const bool readonly=symbol.starts_with("NtOpen") || symbol.starts_with("NtQuery") || symbol.starts_with("NtEnumerate") || symbol=="NtFlushKey";
-    RegistryTransaction transaction(registry,registry_file_,&registry_store_cache_,readonly);if(transaction.error)return finish(native_io_error(transaction.error));
-    restore_app_hives(registry);
-    refresh_processor_registry(registry,memory.processor_count(),guest_processor_information(memory));
-    refresh_vc_runtime_registry(registry);
+    RegistryTransaction transaction(registry,ktm.working?std::filesystem::path{}:registry_file_,ktm.working?nullptr:&registry_store_cache_,readonly);
+    if(transaction.error)return finish(native_io_error(transaction.error));
+    if(!ktm.working){
+        restore_app_hives(registry);
+        refresh_processor_registry(registry,memory.processor_count(),guest_processor_information(memory));
+        refresh_vc_runtime_registry(registry);
+        poll_registry_notifications(false,{},0,&memory);
+    }
     initialize_registry_views(registry);
-    poll_registry_notifications(false,{},0,&memory);bool changed=false;std::vector<std::pair<std::u16string,std::uint32_t>> mutations;
-    const auto original=registry_file_.empty() || readonly?RegistryState{}:registry;
+    bool changed=false;std::vector<std::pair<std::u16string,std::uint32_t>> mutations;
+    auto original=readonly || (!ktm.working && registry_file_.empty())?RegistryState{}:registry;
     const auto done=[&](std::uint32_t status){
+        if(ktm.working){
+            if(status&0x80000000U && !readonly)registry=std::move(original);
+            return finish(status);
+        }
         if(!status && changed){status=native_io_error(commit_registry_transaction(transaction));if(status && !registry_file_.empty())registry=original;if(!status && !app_hives_.empty())status=native_io_error(persist_app_hives());}
         if(!status){for(const auto& [path,filter]:mutations)poll_registry_notifications(false,path,filter,&memory);poll_registry_notifications(false,{},0,&memory);}
         return finish(status);
@@ -111,13 +138,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_registry(GuestState& sta
                 (void)registry_security_access(parent,4U);
             }
             if(registry.handles.size()>=4096 || (create && registry.keys.size()+parents.size()>4096))return done(no_memory);
-            memory.check(GuestAddress{arg(0)},unit,Access::Write);if(create && arg(6))memory.check(GuestAddress{arg(6)},4,Access::Write);
+            const auto disposition=create?arg(create_transacted?7:6):0;
+            memory.check(GuestAddress{arg(0)},unit,Access::Write);if(disposition)memory.check(GuestAddress{disposition},4,Access::Write);
             std::vector<std::uint8_t> descriptor;
             if(create && !exists)descriptor=registry_creation_descriptor(registry_security_descriptor(path.substr(0,path.find_last_of(u'\\'))),std::move(explicit_descriptor));
             const auto granted=descriptor.empty()?registry_security_access(path,access):object_security_access(descriptor,access&~0x300U,{0x20019U,0x20006U,0x20019U,0xf003fU});
             if(create && !exists){registry.keys.try_emplace(path);registry.security_descriptors[path]=std::move(descriptor);registry.display_names[path]=parents.back().second;if(options)registry.volatile_keys.insert(path);if(!class_name.empty())registry.classes[path]=class_name;modified(path,1);modified(path.substr(0,path.find_last_of(u'\\')),1);}
-            const auto handle=registry.next_handle++;registry.handles.emplace(handle,RegistryHandle{path,granted,view,logical});if(flags&2U)runtime_.handle_flags[handle]=1;
-            memory.store(GuestAddress{arg(0)},bits,handle);if(create && arg(6))memory.store(GuestAddress{arg(6)},32,exists?2U:1U);return done(0);
+            const auto handle=registry.next_handle++;
+            registry.handles.emplace(handle,RegistryHandle{path,granted,view,logical});
+            if(ktm.owner)bind_registry_ktm(handle,ktm.owner);
+            else if(flags&2U)runtime_.handle_flags[handle]=1;
+            memory.store(GuestAddress{arg(0)},bits,handle);if(disposition)memory.store(GuestAddress{disposition},32,exists?2U:1U);return done(0);
         }
         const auto found=registry.handles.find(arg(0));if(found==registry.handles.end())return done(invalid_handle);
         const auto handle=found->second;if(!registry.keys.contains(handle.path))return done(deleted);
@@ -135,7 +166,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_registry(GuestState& sta
             return done(0);
         }
         if(symbol=="NtRenameKey"){const auto status=rename_registry_key(handle,string(arg(1)),mutations);if(!status)changed=true;return done(status);}
-        if(symbol=="NtFlushKey"){if(!(handle.access&1U))return done(denied);if(const auto error=flush_registry_hives())return done(native_io_error(error));return done(native_io_error(transaction.flush()));}
+        if(symbol=="NtFlushKey"){if(!(handle.access&1U))return done(denied);if(ktm.working)return done(0);if(const auto error=flush_registry_hives())return done(native_io_error(error));return done(native_io_error(transaction.flush()));}
         if(symbol=="NtDeleteKey"){
             if(registry.hives.contains(handle.path))return done(denied);
             if(!(handle.access&0x10000U) || handle.path.size()==1)return done(denied);const auto prefix=handle.path+u"\\";

@@ -62,10 +62,10 @@
         };
         if(proxy_registration){
 #include "windows_ndr_proxy_registration.inc"
-        }else if(quartz_registration){
+        }else if(inproc_registration.second){
             constexpr std::uint64_t classes_root=0x80000000U;
-            const auto image=quartz::server_path();
-            for(const auto& cls:quartz::classes){
+            const auto image=inproc_registration.second();
+            for(const auto& cls:inproc_registration.first){
                 const auto key=u"CLSID\\"+windows_guid_text(cls.id);
                 const auto server=apply_key(classes_root,key+u"\\InprocServer32",
                     {text_value(u"",image),text_value(u"ThreadingModel",u"Both")},Ownership::TextOwner,image);

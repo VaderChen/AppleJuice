@@ -10,10 +10,7 @@ if(name.starts_with("SetupDiCreateDeviceInfo") || name.starts_with("SetupDiSetDe
     auto& set=held->second;auto& all=configuration.nodes;const auto element_size=x86_?28U:32U;
     const auto dword=[](const std::vector<std::uint8_t>& bytes,std::size_t at){std::uint32_t value=0;for(unsigned i=0;i<4;++i)value|=static_cast<std::uint32_t>(bytes[at+i])<<(8*i);return value;};
     const auto element=[&](std::uint64_t pointer)->std::optional<std::uint32_t>{
-        if(!pointer || memory.load(GuestAddress{pointer},32)!=element_size)return {};
-        const auto handle=static_cast<std::uint32_t>(memory.load(GuestAddress{pointer+20},32));
-        if(!all.contains(handle) || memory.load(GuestAddress{pointer+24},x86_?32:64)!=set_handle || std::find(set.nodes.begin(),set.nodes.end(),handle)==set.nodes.end())return {};
-        return handle;
+        return setup_device_member(configuration,set,memory,set_handle,pointer,x86_);
     };
     const auto publish=[&](std::uint64_t pointer,std::uint32_t handle){
         memory.write(GuestAddress{pointer+4},all.at(handle).guid);memory.store(GuestAddress{pointer+20},32,handle);memory.store(GuestAddress{pointer+24},x86_?32:64,set_handle);
@@ -134,6 +131,8 @@ if(name.starts_with("SetupDiCreateDeviceInfo") || name.starts_with("SetupDiSetDe
     if(needs_element && !handle)return failed(87);
     if(needs_element && x86_)return failed(0xe0000235U); // ERROR_IN_WOW64：32 位元程序不可在 64 位元系統安裝裝置。
     if(needs_element && !administrator())return failed(5);
+    if(function==install_device_dif && all.at(*handle).guid==smart_card_reader_class)
+        if(const auto error=start_smart_card_resource_manager())return failed(error);
     const auto params=[&]()->std::optional<std::vector<std::uint8_t>>{
         for(const auto key:{handle.value_or(0),0U})if(const auto found=set.install_params.find(key);found!=set.install_params.end() && found->second.size()>=8 &&
             dword(found->second,4)==function)return found->second;
@@ -156,8 +155,8 @@ if(name.starts_with("SetupDiCreateDeviceInfo") || name.starts_with("SetupDiSetDe
         node.properties.erase(11);number_property(node,11,u"ConfigFlags",flags);node.problem=setup_problem(node);node.status=0x0401U;
         if(const auto error=store_node(node)){node=std::move(saved);return failed(error);}return finish(1);
     }
-    case 2:return failed(0xe0000203U); // DIF_INSTALLDEVICE：尚未選取驅動程式。
+    case install_device_dif:return failed(0xe0000203U); // DIF_INSTALLDEVICE：尚未選取驅動程式。
     case 0x16:return failed(50);
-    default:return failed(0xe000020eU); // ERROR_DI_DO_DEFAULT：沒有類別安裝程式處理此 DIF。
+    default:return failed(do_default_class_action);
     }
 }

@@ -1,5 +1,6 @@
 #include "kernel_clock_layout.h"
 #include "cng_config_notify.hpp"
+#include "cryptnet_cancel.hpp"
 #include "crt_ctype_tables.hpp"
 #include "crt_file_modes.hpp"
 #include "crt_lowio_exports.hpp"
@@ -344,6 +345,7 @@ void WindowsServices::dump_service_counts() {
 }
 namespace detail {std::atomic<bool>& thread_busy_stop() noexcept;}
 WindowsServices::~WindowsServices(){
+    cryptnet_cancel::clear(this);
     // 診斷取樣執行緒會讀下面要解構的表；開啟診斷時先讓它結束（它每毫秒檢查一次）。
     if(std::getenv("X64ARM_TRACE_THREAD_BUSY")){detail::thread_busy_stop().store(true,std::memory_order_release);std::this_thread::sleep_for(std::chrono::milliseconds(20));}
     service_callback::clear(this);if(service_counts_enabled_)dump_service_counts();report_guard_statistics();while(!policy_sections_.empty())discard_policy_thread(policy_sections_.begin()->second.thread);release_url_cache();
@@ -2007,18 +2009,19 @@ void WindowsServices::initialize(GuestMemory& memory, std::u16string_view comman
     if(writable_files && !c_drive.empty()){
         startup_profile::Scope directories("services","system_directories",true);
         security::NativeFileIdentityScope identities;
-        for(const auto directory:{"Program Files","Program Files/Common Files","Program Files (x86)","Program Files (x86)/Common Files"})ensure_directory(files,directory);
+        for(const auto directory:{"Program Files","Program Files/Common Files","Program Files (x86)","Program Files (x86)/Common Files","Windows","Windows/Fonts"})ensure_directory(files,directory);
     }
     const auto bytes = utf16_bytes(command_line);
     memory.map(command_line_address_, (bytes.size()+4095)&~std::size_t{4095}, read_write, bytes);
     filesystem_ = std::move(files);
-    // C:\\Windows\\Fonts：以唯讀方式提供宿主 macOS 的補充字型（Arial、Tahoma、Verdana、Times New Roman 等 TrueType 檔），
+    // C:\\Windows\\Fonts：以唯讀備援提供宿主 macOS 的補充字型（Arial、Tahoma、Verdana、Times New Roman 等 TrueType 檔），
     // 給自行讀取字型檔的程式（Java AWT、FreeType、遊戲 UI 字型載入）使用；GDI 仍走原生字型。沒有宿主 C 槽或目錄時略過。
+    // 目錄本身仍是 C 槽的 Windows\\Fonts：安裝程式複製字型會寫入 C 槽，同名時 C 槽優先；找不到才讀宿主字型。
     // X64ARM 子目錄的共用字型掛載較長，依最長前綴仍優先。X64ARM_HOST_FONTS=0 可關閉以便對照。
     if(!c_drive.empty()){
         static const bool host_fonts=[] {const auto* value=std::getenv("X64ARM_HOST_FONTS");return !value || std::string_view(value)!="0";}();
         std::error_code error;const std::filesystem::path supplemental{"/System/Library/Fonts/Supplemental"};
-        if(host_fonts && std::filesystem::is_directory(supplemental,error))try{filesystem_.mount_readonly("C:/Windows/Fonts",supplemental);}catch(const std::exception&){}
+        if(host_fonts && std::filesystem::is_directory(supplemental,error))try{filesystem_.mount_fallback("C:/Windows/Fonts",supplemental);}catch(const std::exception&){}
     }
     initialize_runtime(memory, command_line);
     // CRT 的資料匯出已初始化，才將實際 id 儲存格位址填入唯讀的 facet 映像。
@@ -4421,6 +4424,7 @@ bool WindowsServices::same_state(const WindowsServices& other) const {
     if (threads_ != other.threads_) return false;
     if(registry_notifications_!=other.registry_notifications_ || next_registry_notification_!=other.next_registry_notification_)return false;
     if(timer_workers_exhausted_!=other.timer_workers_exhausted_ || timer_queues_!=other.timer_queues_ || queue_timers_!=other.queue_timers_ || next_timer_queue_handle_!=other.next_timer_queue_handle_)return false;
+    if(debug_object_handles_!=other.debug_object_handles_ || debug_object_records_!=other.debug_object_records_)return false;
     if(wait_completion_handles_!=other.wait_completion_handles_ || wait_completion_packets_!=other.wait_completion_packets_ || wait_completion_targets_!=other.wait_completion_targets_)return false;
     if(registered_waits_!=other.registered_waits_ || wait_workers_!=other.wait_workers_ || next_registered_wait_!=other.next_registered_wait_ || pending_work_items_!=other.pending_work_items_)return false;
     if (gui_ != other.gui_) return false;
@@ -5145,6 +5149,10 @@ bool plain_local_service(const WindowsServiceDescriptor& descriptor) noexcept {
         if(family=="psapi.dll" && symbol=="GetProcessMemoryInfo")return true;
         // GetFocus／GetActiveWindow 與 GetForegroundWindow 同為只讀 GUI 狀態的查詢（Persona 5 Royal 每幀 2 次 GetFocus，全停每次約 4 ms）。
         if(family=="user32.dll" && (symbol=="GetForegroundWindow" || symbol=="GetFocus" || symbol=="GetActiveWindow" || symbol=="GetWindowThreadProcessId" || symbol=="GetSystemMetrics"))return true;
+        // 游標查詢：向原生介面讀位置（協調者即宿主主執行緒）並更新 gui_ 的快取，寫回參數緩衝區。worker 路徑（cursor_info_worker_service）
+        // 只在 8 ms 內更新過位置時生效，過期時原本每次全停；仁王遊玩中每幀約 4 次、每次約 240 µs。X64ARM_LOCAL_CURSOR=0 交回全停路徑。
+        static const bool cursor=[] {const auto* value=std::getenv("X64ARM_LOCAL_CURSOR");return !value || std::string_view(value)!="0";}();
+        if(cursor && family=="user32.dll" && (symbol=="GetCursorInfo" || symbol=="GetCursorPos" || symbol=="GetPhysicalCursorPos"))return true;
         if(family=="crt" && (symbol=="_difftime64" || symbol=="_difftime32" || symbol=="difftime"))return true;
     }
     // 帶輸出指標或 errno 的浮點分解，以及會寫入的 CRT 字串複製／串接：輸出只由輸入決定，errno 由本地流程換成呼叫者的格位。
@@ -5371,7 +5379,14 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
         const auto chain_teb=x86_?state.fs_base:state.gs_base;
         const bool chain_return=state.rip==callback_return_;
         const auto* chain_stub=chain_return?nullptr:detail::runtime_stub_descriptor(stub_base_,state.rip);
-        if(chain_return || (chain_stub && chain_stub->family=="internal-xaudio" && (chain_stub->symbol=="Work" || chain_stub->symbol=="Render" || chain_stub->symbol=="Complete"))){
+        // 語音建立／銷毀／效果鏈與客體 XAPO 的初始化步驟（XapoStep）同樣只碰 XAudio 狀態與這條執行緒的回呼框架：效果鏈含客體 XAPO 時
+        // 服務在返回前啟動 QueryInterface／GetRegistrationProperties／LockForProcess 回呼（框架最後一項是 XapoStep），回呼返回也由上面的
+        // 框架判定本地完成。仁王遊玩中每幀約 4 次 SetEffectChain（客體 XAPO）與 5 次 CreateSourceVoice／DestroyVoice，原本各自全停
+        // 約 200～270 µs，連同初始化回呼與 XapoStep。X64ARM_LOCAL_XAUDIO_VOICES=0 只讓這幾個入口恢復全停。
+        static const bool local_xaudio_voices=[] {const auto* value=std::getenv("X64ARM_LOCAL_XAUDIO_VOICES");return !value || std::string_view(value)!="0";}();
+        const auto chain_symbol=chain_stub && chain_stub->family=="internal-xaudio"?chain_stub->symbol:std::string_view{};
+        if(chain_return || chain_symbol=="Work" || chain_symbol=="Render" || chain_symbol=="Complete" ||
+           (local_xaudio_voices && (chain_symbol=="CreateSourceVoice" || chain_symbol=="DestroyVoice" || chain_symbol=="SetEffectChain" || chain_symbol=="XapoStep"))){
             const std::unique_lock mapping_guard(detail::parallel_mapping_mutex());
             const auto key=resident_context_key(state);const auto found=threads_.items.find(key);
             if(found==threads_.items.end() || found->second.teb!=chain_teb)return false;
@@ -5520,6 +5535,13 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
         ++state.tsc;state.rep_compare={};
         return true;
     }
+    // COM 工作記憶體（CoTaskMemAlloc／CoTaskMemRealloc／CoTaskMemFree）：配置／釋放本引擎的 process heap，並更新只由協調者修改的
+    // gui_.task_allocations／shell_pidls，不啟動回呼、不阻塞，在協調者持獨占映射鎖本地完成。有執行緒持 HeapLock 時（await_heap_service
+    // 可能要排程等待）留在完整路徑。仁王遊玩中每幀約 9 次（客體 XAPO 的註冊屬性），原本每次全停約 80 µs。X64ARM_LOCAL_TASK_MEMORY=0 關閉。
+    static const bool local_task_memory=[] {const auto* value=std::getenv("X64ARM_LOCAL_TASK_MEMORY");return !value || std::string_view(value)!="0";}();
+    if(local_task_memory && descriptor.family=="ole32.dll" && runtime_.heap_locks.empty() &&
+       (descriptor.symbol=="CoTaskMemAlloc" || descriptor.symbol=="CoTaskMemRealloc" || descriptor.symbol=="CoTaskMemFree"))
+        return run_plain_local(descriptor.symbol,descriptor.family,[&]{return invoke_runtime(state,memory,descriptor);});
     // D3D12：所有 D3D12 呼叫本來就只在協調者執行（沒有 worker 版），在其他 worker 繼續執行時本地完成不新增並行。
     // 只收命令清單錄製、描述元建立／複製與取值型方法：不建立／銷毀物件、不提交命令、不映射記憶體、不等 GPU。
     // 鎖順序與 D3D11 本地路徑相同（映射 → 圖形）。電馭判客強制平行 60 秒約 45 萬次原本每次全停。X64ARM_LOCAL_D3D12=0 關閉。

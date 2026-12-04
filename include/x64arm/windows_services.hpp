@@ -85,6 +85,7 @@ struct DirectInputState;
 struct DirectMusicState;
 class NativePowerMonitor;
 struct FileMappingState;
+namespace kmt_bundle { struct Attributes; }
 struct ThreadpoolState;
 namespace service_callback {template<class T> class Task;}
 struct HandleTransferState;
@@ -96,6 +97,7 @@ struct PerflibState;
 struct PdhState;
 struct TransactionState;
 struct KtmTransaction;
+struct RegistryKtmAccess;
 struct DdeState;
 struct MciState;
 struct LegacyJoystick;
@@ -616,7 +618,11 @@ private:
     std::optional<std::pair<std::uint64_t,std::uint32_t>> transaction_identity(std::uint64_t) const;
     bool close_transaction(std::uint64_t);
     std::uint64_t duplicate_transaction(std::uint64_t);
-    std::uint32_t commit_transaction(KtmTransaction&);
+    std::uint32_t commit_transaction(KtmTransaction&,GuestState&,GuestMemory&);
+    std::uint32_t commit_registry_ktm(KtmTransaction&,GuestState&,GuestMemory&);
+    RegistryKtmAccess open_registry_ktm(std::uint64_t key,std::optional<std::uint64_t> transaction);
+    void bind_registry_ktm(std::uint64_t key,const std::shared_ptr<KtmTransaction>&);
+    void close_registry_ktm(std::uint64_t key);
     std::optional<std::uint32_t> invoke_transactions(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::shared_ptr<PdhState> pdh_;
     std::uint32_t collect_pdh_query(std::uint64_t,std::uint64_t* = nullptr);
@@ -944,7 +950,19 @@ private:
     void prepare_debug_execution(GuestState&,GuestMemory&);
     std::optional<std::uint32_t> invoke_debugger(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::uint32_t debugger_request(GuestMemory&,std::uint32_t,std::uint32_t,std::uint64_t,std::uint64_t,std::vector<std::uint8_t>&);
-    bool finish_debug_wait(GuestState&,GuestMemory&,std::uint64_t,std::uint64_t);
+    // 最後一個參數非零表示 NtWaitForDebugEvent（值為 debug object 身分），零表示 WaitForDebugEvent(Ex)。
+    bool finish_debug_wait(GuestState&,GuestMemory&,std::uint64_t,std::uint64_t,std::uint64_t native_object=0,bool dbgui=false);
+    std::uint32_t attach_debug_controller(GuestMemory&,std::uint32_t pid,std::uint64_t owner,bool kill,bool break_in);
+    std::uint32_t continue_debug_controller(GuestMemory&,std::uint32_t pid,std::uint32_t tid,std::uint32_t status);
+    std::uint32_t set_debug_kill_on_close(GuestMemory&,std::uint64_t object,bool kill);
+    // NT debug object（NtCreateDebugObject／DbgUiConnectToDbg；TEB DbgSsReserved[1] 保存執行緒的 debug object）。
+    std::uint64_t create_debug_object(bool kill_on_close,std::uint32_t access,std::vector<std::uint8_t> descriptor);
+    std::uint64_t thread_debug_handle(GuestMemory&,std::uint64_t thread);
+    std::uint64_t debug_object_identity(std::uint64_t handle,std::uint32_t required,std::uint32_t& status)const;
+    void release_debug_controllers(GuestMemory&,std::uint64_t object,std::optional<std::uint32_t> pid=std::nullopt);
+    bool close_debug_object(GuestMemory&,std::uint64_t handle);
+    // ProcessDebugObjectHandle：本程序的 debug object 控制 pid 時開啟新 handle（DEBUG_ALL_ACCESS），否則 0。
+    std::uint64_t open_process_debug_object(std::uint32_t pid);
     std::optional<std::uint32_t> debug_thread_control(GuestMemory&,std::uint32_t,std::uint64_t,std::uint32_t,std::uint32_t,ExecutionMode,std::uint32_t,std::uint32_t&,std::vector<std::uint8_t>&);
     std::uint64_t make_debug_handle(std::uint32_t,std::uint64_t,std::uint32_t);
     void finish_debug_handles(std::uint32_t,std::uint64_t,std::uint32_t,std::uint32_t);
@@ -989,6 +1007,7 @@ private:
     std::uint32_t local_process_priority_operation(std::uint32_t,std::uint32_t&);
     std::uint32_t session_process_counters(GuestMemory&,std::uint32_t&,std::uint32_t&,std::uint32_t&);
     std::uint32_t session_process_ids(std::vector<std::uint32_t>&) const;
+    void publish_kmt_adapter_presence(bool active);
     std::uint32_t active_thread_count() const;
     std::optional<std::uint32_t> invoke_process(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_process_policy(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -1458,6 +1477,7 @@ private:
     std::optional<std::uint32_t> finish_print_operation(GuestState&,GuestMemory&,std::uint64_t,std::uint64_t,bool);
     std::optional<std::uint32_t> resume_printing(GuestState&,GuestMemory&,std::uint64_t,std::uint64_t);
     std::uint64_t create_printer_dc(GuestMemory&,std::uint64_t,bool,bool);
+    std::uint64_t create_printer_dc(GuestMemory&,std::uint64_t,bool,bool,std::uint64_t,std::u16string_view);
     bool is_printer_dc(std::uint64_t) const;
     bool printer_drawing_enabled(std::uint64_t) const;
     std::uint32_t begin_printer_page(GuestMemory&,std::uint64_t);
@@ -2095,11 +2115,13 @@ private:
     bool prepare_long_callback_worker(const GuestState&,GuestMemory&,std::uint64_t owner);
     void collect_threadpools();
     void poll_threadpool(GuestMemory&);
+    void poll_wnf(GuestMemory&);
     std::uint64_t threadpool_next_deadline() const;
     bool threadpool_callbacks_pending(std::uint64_t) const;
     void release_threadpool_instance(std::uint64_t);
     bool cleanup_threadpool_callback(GuestState&,GuestMemory&,std::uint64_t);
     std::optional<std::uint32_t> invoke_threadpool(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> invoke_wnf(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::uint64_t acquire_wait_worker(const GuestState&,GuestMemory&,std::uint64_t);
     // 在執行緒池 worker 上執行一次性完成常式（例如 GetAddrInfoExW 的 lpCompletionRoutine）；失敗回 Win32 錯誤碼。
     std::uint32_t queue_pool_callback(const GuestState&,GuestMemory&,GuestCallback);
@@ -2119,6 +2141,10 @@ private:
         bool operator==(const WaitCompletionPacketState&)const=default;
     };
     std::map<std::uint64_t,std::pair<std::uint64_t,std::uint32_t>> wait_completion_handles_;
+    struct DebugObjectRecord {bool kill_on_close{};std::vector<std::uint8_t> security_descriptor;bool operator==(const DebugObjectRecord&)const=default;};
+    // 身分（第一個 handle 值）→ 物件；handle → {身分, 存取權}。身分同時作為偵錯控制者鍵值（不超過 DWORD）。
+    std::map<std::uint64_t,DebugObjectRecord> debug_object_records_;
+    std::map<std::uint64_t,std::pair<std::uint64_t,std::uint32_t>> debug_object_handles_;
     std::map<std::uint64_t,WaitCompletionPacketState> wait_completion_packets_;
     std::set<std::uint64_t> wait_completion_targets_;
     std::uint64_t retain_wait_completion_target(std::uint64_t);
@@ -2180,6 +2206,7 @@ private:
     std::uint32_t create_kmt_fence_section(GuestMemory&,const std::shared_ptr<KmtNativeFence>&,std::uint64_t value);
     std::uint32_t share_kmt_fence_section(GuestMemory&,const KmtNativeFence&,std::uint64_t attributes,
                                          std::uint32_t access,std::uint64_t& handle);
+    std::uint32_t kmt_fence_handle(const std::shared_ptr<void>&,bool,std::uint32_t,std::uint64_t&);
     std::uint32_t open_kmt_fence_section(std::uint64_t,std::shared_ptr<KmtNativeFence>&,std::uint32_t& access);
     std::uint64_t map_shared_table(GuestMemory&,std::u16string_view family,std::u16string_view generation,std::span<const std::uint8_t> bytes,bool writable,const std::function<void()>& publish={},std::u16string_view previous_generation={});
     std::uint64_t map_file_view(GuestMemory&,std::uint64_t handle,std::uint32_t access,std::uint64_t offset,std::uint64_t size,std::uint64_t address=0,bool dib=false,bool copy_override=false,bool replace_placeholder=false,const VirtualAddressRequirements* requirements=nullptr);
@@ -2222,6 +2249,12 @@ private:
     bool finish_duplicate_remote_handle(GuestState&,GuestMemory&,std::uint64_t);
     void cancel_duplicate_remote_handle(GuestMemory&,std::uint64_t);
     bool mapping_handle(std::uint64_t) const;
+    std::uint32_t kmt_bundle_attributes(const GuestMemory&,std::uint64_t,bool,kmt_bundle::Attributes&);
+    std::uint32_t kmt_bundle_section(const kmt_bundle::Attributes&,std::uint32_t,bool,std::span<const std::uint8_t>,std::uint64_t&,
+                                    std::span<const std::shared_ptr<const KmtNativeFence>> fences={});
+    std::uint32_t read_kmt_bundle(std::uint64_t,std::vector<std::uint8_t>&) const;
+    std::uint32_t extract_kmt_bundle_fence(std::uint64_t,unsigned,const kmt_bundle::Attributes&,std::uint32_t,
+                                           std::uint32_t,std::uint64_t&);
     std::shared_ptr<const RetainedFileMapping> retain_mapping_object(std::uint64_t,std::uint64_t& size) const;
     std::uint64_t map_file_view(GuestMemory&,const RetainedFileMapping&,std::uint32_t access,std::uint64_t offset,std::uint64_t size,std::uint64_t address,bool dib,bool copy_override=false,bool replace_placeholder=false,const VirtualAddressRequirements* requirements=nullptr);
     bool shared_mapping_page(std::uint64_t) const;
@@ -2301,6 +2334,10 @@ private:
     // {deviceType, originId}；in_send_message 為 GetCIMSSM 語義，目前來源可用時回傳 nullopt。
     std::optional<std::array<std::uint32_t,2>> input_message_source(bool in_send_message);
     std::optional<std::uint32_t> invoke_imm(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> invoke_imm_system(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    void imm_load_hotkeys(GuestState&,GuestMemory&);
+    bool imm_process_hotkey(GuestState&,GuestMemory&,std::uint64_t hwnd,std::uint32_t id);
+    std::uint32_t open_keyboard_settings();
     std::uint64_t imm_window_context(std::uint64_t);
     // 輸入內容目前的目標視窗：使用此內容的焦點視窗、該執行緒最近的 IME 目標，或執行緒內第一個使用此內容的視窗。
     std::uint64_t imm_context_window(std::uint64_t handle);
@@ -2388,6 +2425,8 @@ private:
     bool dispatch_gui_modal_message(GuestState&,GuestMemory&,std::uint64_t,const GuiMessage&);
     void clear_layered_content(std::uint64_t);
     std::optional<std::uint32_t> invoke_graphics_compat(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> invoke_window_print_message(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    bool copy_window_client_to_dc(GuestMemory&,std::uint64_t,std::uint64_t);
     std::optional<std::uint32_t> invoke_legacy_gdi(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_legacy_user(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     // 核心模式驅動宿主（windows_kernel_driver.cpp）：每個程序各自載入 SCM 啟動的 x64 驅動映像。
@@ -2577,6 +2616,7 @@ private:
     std::optional<std::uint32_t> resume_gui_control(GuestState&,GuestMemory&,const CallbackFrame&,std::uint64_t result);
     void discard_gui_control(std::uint64_t token);
     std::optional<std::uint32_t> invoke_winhelp(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> invoke_htmlhelp(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_gui_support(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service);
     std::optional<std::uint32_t> invoke_resource(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_security(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -2598,6 +2638,11 @@ private:
     std::optional<std::uint32_t> invoke_object_security(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     bool close_wait_object(std::uint64_t);
     std::optional<std::uint32_t> invoke_token(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> invoke_smart_card(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> invoke_smart_card_class_installer(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::uint32_t start_smart_card_resource_manager();
+    void poll_smart_card_events();
+    std::uint64_t smart_card_wakeup_ns()const;
     // 依 token handle 與所需存取權取得虛擬 token；不存在回 ERROR_INVALID_HANDLE，權限不足回 ERROR_ACCESS_DENIED。
     VirtualToken& token_handle_object(std::uint64_t handle,std::uint32_t rights);
     // Safer 層級 handle（SaferCreateLevel／SaferIdentifyLevel），只在本程序有效；名稱與說明可由 SaferSetLevelInformation 改寫。
@@ -2609,6 +2654,16 @@ private:
     std::u16string crypt_oid_registry_path(std::uint32_t encoding,std::string_view function,std::string_view oid,std::vector<std::pair<std::u16string,std::u16string>>* levels=nullptr);
     std::optional<RegistryValue> crypt_oid_registry_value(std::uint32_t encoding,std::string_view function,std::string_view oid,std::u16string_view name);
     std::uint32_t crypt_oid_registry_update(std::uint32_t encoding,std::string_view function,std::string_view oid,const std::vector<std::pair<std::u16string,std::optional<RegistryValue>>>& values,bool remove_key=false);
+    std::uint32_t update_registry_values(const std::u16string& path,
+        const std::vector<std::pair<std::u16string,std::u16string>>& levels,
+        const std::vector<std::pair<std::u16string,std::optional<RegistryValue>>>& values,bool remove_key=false);
+    std::uint32_t transaction_registry_edit(const std::function<std::uint32_t(bool&)>& edit);
+    std::uint32_t edit_registry_values(const std::u16string& path,
+        const std::vector<std::pair<std::u16string,std::u16string>>& levels,
+        const std::vector<std::pair<std::u16string,std::optional<RegistryValue>>>& values,bool remove_key,std::uint64_t now);
+    std::uint32_t edit_default_oid_module(std::uint32_t encoding,std::string_view function,std::u16string_view module,
+        std::optional<std::uint32_t> position,bool strict,bool& changed,std::uint64_t now);
+    std::uint32_t register_cryptnet_providers(bool install);
     std::vector<std::pair<std::u16string,std::map<std::u16string,RegistryValue>>> crypt_oid_registry_children(std::uint32_t encoding,std::string_view function);
     // 憑證系統存放區（HKCU／HKLM\Software\Microsoft\SystemCertificates\<名稱>），內容為序列化元素的 Blob 值。
     std::uint32_t open_system_certificate_store(CertificateStore&,std::uint32_t location,const std::u16string& name,std::uint32_t flags);
@@ -2635,7 +2690,7 @@ private:
     void publish_gpu_signal_count();
     std::uint32_t kmt_process_offers(bool trim,std::array<std::uint64_t,5>& values);
     void kmt_cancel_queue(std::uint32_t);
-    void kmt_release_packet(const GuiState::KmtWaiter&);
+    void kmt_release_packet(const GuiState::KmtWaiter&,bool completed=false);
     void kmt_release_sync_ref(std::uint64_t object);
     void kmt_advance_present_history();
     void kmt_cancel_redirected_presents(std::uint32_t device);
@@ -2848,6 +2903,8 @@ private:
     static std::u16string compact_path_text(std::u16string_view path,std::int32_t available,const std::function<std::int32_t(std::u16string_view)>& measure);
     // 以 DC 目前字型量測的路徑省略（與 GetTextExtentPoint 相同，不在 DC 表中的 DC 使用預設字型）；回傳結果與是否放得下。
     std::pair<std::u16string,bool> compact_path_for_dc(std::uint64_t hdc,std::u16string_view path,std::int32_t width);
+    // 以 DrawText(DT_WORDBREAK|DT_EXPANDTABS|DT_NOPREFIX) 相同的換行規則量測文字，回傳 {最寬一行, 總高度}。
+    std::array<std::int32_t,2> measure_wrapped_text(const GuiFont& font,std::u16string_view text,std::int32_t width);
     std::optional<std::uint32_t> invoke_shell_idlist(GuestState&, GuestMemory&, const WindowsServiceDescriptor&);
     void invalidate_window(std::uint64_t handle);
     void update_window_region(std::uint64_t handle,GuiRegion region);
@@ -2998,6 +3055,9 @@ private:
     unsigned runtime_compute_boundary(GuestAddress address) const noexcept;
     bool x86_heap_compute_boundary(GuestAddress address) const noexcept;
     std::shared_ptr<struct LdapState> ldap_;
+    struct LdapCertificateResult lookup_ldap_certificates(const struct LdapCertificateRequest&);
+    void retain_ldap_store_session(std::uint64_t store,std::uint64_t session);
+    void release_ldap_store_session(GuestState&,GuestMemory&,std::uint64_t store);
     std::optional<std::uint32_t> invoke_ldap(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_pcap_file(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_legacy_file(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service);
@@ -3140,6 +3200,9 @@ private:
     std::uint32_t crypto_key_call(GuestMemory& memory, const WindowsCall& arg, std::string_view symbol);
     std::uint32_t storage_crypto_call(GuestMemory&,const WindowsCall&,std::string_view);
     std::uint64_t trust_call(GuestState&,GuestMemory&,const WindowsCall&,std::string_view);
+    std::optional<std::uint32_t> invoke_trust_provider(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> invoke_trust_usage(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> invoke_catalog_definition(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     // WinVerifyTrust 與 SIP 共用的主體檔案內容（handle 或檔名）；SIP（CryptSIP*）的實作在 windows_sip.inc。
     std::vector<std::uint8_t> trust_file_contents(GuestMemory&,std::uint64_t handle,std::uint64_t path);
     std::optional<std::uint32_t> invoke_sip(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -3206,7 +3269,9 @@ private:
     std::uint64_t publish_accepted_socket(GuestMemory&,const ConditionalAccept&);
     std::optional<std::uint32_t> invoke_memory(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service);
     std::optional<std::uint32_t> invoke_certificate(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    bool verify_message_countersigners(std::uint64_t,std::uint32_t,std::span<const std::uint64_t>) const;
     std::optional<std::uint32_t> invoke_certificate_decode(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::vector<std::uint8_t> encode_certificate_ctl(GuestMemory&,std::uint64_t);
     std::optional<std::uint32_t> resume_certificate_decode(GuestState&,GuestMemory&,std::uint64_t,std::uint64_t);
     std::uint64_t create_certificate(GuestMemory&,const std::vector<std::uint8_t>&,std::uint64_t store=0,std::uint64_t identity=0,std::uint64_t source_store=0,std::uint64_t source_identity=0,bool crl=false);
     bool free_certificate(GuestState&,GuestMemory&,std::uint64_t,bool crl=false);
@@ -3216,7 +3281,7 @@ private:
     std::optional<std::uint32_t> resume_certificate_find(GuestState&,GuestMemory&,std::uint64_t,std::uint64_t);
     void discard_certificate_find(GuestState&,GuestMemory&,std::uint64_t);
     void prune_certificate_properties();
-    std::uint32_t certificate_key_property(GuestMemory&,const WindowsCall&,std::string_view);
+    std::uint32_t certificate_key_property(GuestMemory&,const WindowsCall&,std::string_view,CertificateProperties&);
     bool acquire_certificate_key(std::uint64_t,std::uint32_t,std::uint64_t&,std::uint32_t&,bool&);
     std::optional<std::uint32_t> invoke_certificate_key(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_crypto(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service);

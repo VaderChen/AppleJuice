@@ -18,22 +18,43 @@ std::vector<std::uint8_t> deserialized_key_info(std::span<const std::uint8_t> va
 }
 // 不寫入序列化元素的屬性：暫存 handle／key context 與可重算的雜湊。
 bool persistent_certificate_property(std::uint32_t id){return !(id==1 || id==3 || id==4 || id==5 || id==6 || id==15 || id==107);}
-// 單一元素：屬性紀錄後接元素紀錄（32 憑證、33 CRL），每筆為 {id, 1, 長度, 資料}。
+// 單一元素：屬性紀錄後接元素紀錄（32 憑證、33 CRL、34 CTL），每筆為 {id, 1, 長度, 資料}。
 std::vector<std::uint8_t> serialize_store_element(const CertificateProperties& properties,const std::vector<std::uint8_t>& der,std::uint32_t type){
     std::vector<std::uint8_t> out;const auto record=[&](std::uint32_t id,const std::vector<std::uint8_t>& bytes){key_word(out,id);key_word(out,1);key_word(out,static_cast<std::uint32_t>(bytes.size()));out.insert(out.end(),bytes.begin(),bytes.end());};
     for(const auto& [id,value]:properties)if(persistent_certificate_property(id))record(id,id==2?serialized_key_info(value):value);
     record(type,der);return out;
 }
 struct SerializedStoreElement {std::uint32_t type{};std::vector<std::uint8_t> der;CertificateProperties properties;};
-SerializedStoreElement parse_store_element(std::span<const std::uint8_t> bytes){
+SerializedStoreElement parse_store_element(std::span<const std::uint8_t> bytes,std::size_t* consumed=nullptr){
     SerializedStoreElement element;std::size_t at=0;
     while(at<bytes.size()){
         if(bytes.size()-at<12)throw CertificateError{0x80092004};std::size_t cursor=at;const auto id=key_word(bytes,cursor),encoding=key_word(bytes,cursor),size=key_word(bytes,cursor);(void)encoding;
         if(size>bytes.size()-cursor)throw CertificateError{0x80092004};std::vector<std::uint8_t> value(bytes.begin()+static_cast<std::ptrdiff_t>(cursor),bytes.begin()+static_cast<std::ptrdiff_t>(cursor+size));at=cursor+size;
-        if(id>=32 && id<=34){element.type=id;element.der=std::move(value);if(at!=bytes.size())throw CertificateError{0x80092004};return element;}
+        if(id>=32 && id<=34){
+            element.type=id;element.der=std::move(value);
+            if(consumed)*consumed=at;else if(at!=bytes.size())throw CertificateError{0x80092004};
+            return element;
+        }
         if(!id)throw CertificateError{0x80092004};if(persistent_certificate_property(id))element.properties[id]=id==2?deserialized_key_info(value):std::move(value);
     }
     throw CertificateError{0x80092004};
+}
+constexpr std::array<std::uint8_t,8> serialized_store_header{0,0,0,0,'C','E','R','T'};
+std::vector<SerializedStoreElement> parse_serialized_store(std::span<const std::uint8_t> bytes){
+    constexpr std::array<std::uint8_t,12> terminator{};
+    constexpr auto invalid=0x80092004U;
+    if(bytes.size()<serialized_store_header.size()+terminator.size() ||
+       !std::ranges::equal(bytes.first(serialized_store_header.size()),serialized_store_header) ||
+       !std::ranges::equal(bytes.last(terminator.size()),terminator))throw CertificateError{invalid};
+    bytes=bytes.subspan(serialized_store_header.size(),bytes.size()-serialized_store_header.size()-terminator.size());
+    std::vector<SerializedStoreElement> result;
+    while(!bytes.empty()){
+        if(result.size()>=3*4096)throw CertificateError{8};
+        std::size_t length=0;
+        result.push_back(parse_store_element(bytes,&length));
+        bytes=bytes.subspan(length);
+    }
+    return result;
 }
 std::vector<std::uint8_t> save_certificate_store(CertificateState& state,std::uint64_t handle,bool pkcs7,std::size_t output_limit){
     const auto certificates=store_entries(state,handle),crls=store_entries(state,handle,0,true);
@@ -46,7 +67,7 @@ std::vector<std::uint8_t> save_certificate_store(CertificateState& state,std::ui
         for(const auto& entry:crls)if(visible(entry)){const auto crl=decode_crl(*entry.der);if(!PKCS7_add_crl(message.get(),crl.get()))throw CertificateError{8};}
         auto bytes=encoded(message.get(),i2d_PKCS7);if(bytes.size()>output_limit)throw CertificateError{8};return bytes;
     }
-    std::vector<std::uint8_t> out{0,0,0,0,'C','E','R','T'};
+    std::vector<std::uint8_t> out(serialized_store_header.begin(),serialized_store_header.end());
     const auto record=[&](std::uint32_t id,const std::vector<std::uint8_t>& bytes){
         if(bytes.size()>output_limit-12 || out.size()>output_limit-12-bytes.size())throw CertificateError{8};
         key_word(out,id);key_word(out,1);key_word(out,static_cast<std::uint32_t>(bytes.size()));out.insert(out.end(),bytes.begin(),bytes.end());
@@ -54,10 +75,11 @@ std::vector<std::uint8_t> save_certificate_store(CertificateState& state,std::ui
     const auto append=[&](const auto& entries,std::uint32_t type){for(const auto& entry:entries)if(visible(entry)){
         for(const auto& [id,value]:state.properties.at(entry.properties)){
             // 暫存 handle／key context 及可重算雜湊不持久化。
-            if(id==1 || id==3 || id==4 || id==5 || id==6 || id==15 || id==107)continue;
+            if(!persistent_certificate_property(id))continue;
             record(id,id==2?serialized_key_info(value):value);
         }
         record(type,*entry.der);
     }};
-    append(certificates,32);append(crls,33);if(out.size()>output_limit-12)throw CertificateError{8};out.resize(out.size()+12);return out;
+    append(certificates,32);append(crls,33);append(store_entries(state,handle,StoreItem::TrustList),34);
+    if(out.size()>output_limit-12)throw CertificateError{8};out.resize(out.size()+12);return out;
 }

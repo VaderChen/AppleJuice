@@ -632,7 +632,7 @@ struct RuntimeState {
     std::map<std::pair<std::uint64_t,std::uint32_t>,LegacyCryptKey> legacy_crypto_user_keys;
     std::map<std::uint64_t, CryptoKey> crypto_keys;
     std::uint32_t dhcp_startups{};
-    std::map<std::uint64_t,WinTrustState> trust_states;
+    std::map<WinTrustContextKey,WinTrustState> trust_states;
     std::map<std::uint64_t,CatalogAdmin> catalog_admins;
     std::map<std::uint64_t,CatalogContext> catalog_contexts;
     std::map<std::uint64_t,CatalogDocument> catalog_documents;

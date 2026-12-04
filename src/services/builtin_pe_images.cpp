@@ -2,6 +2,16 @@
 #include "guest_atl_thunk_code.hpp"
 #include "guest_cabinet_version_code.hpp"
 #include "guest_comcat_code.hpp"
+#include "guest_d2d_device_code.hpp"
+#include "guest_dcomp_device_code.hpp"
+#include "guest_mf_readwrite_code.hpp"
+#include "guest_mf_presentation_clock_code.hpp"
+#include "guest_mf_sample_copier_code.hpp"
+#include "guest_mf_audio_sink_code.hpp"
+#include "guest_mf_audio_renderer_code.hpp"
+#include "guest_mf_video_renderer_code.hpp"
+#include "guest_mf_topology_code.hpp"
+#include "guest_mf_source_plugins_code.hpp"
 #include "guest_ddraw_clipper_code.hpp"
 #include "guest_dciman_code.hpp"
 #include "guest_executive_list_code.hpp"
@@ -24,6 +34,7 @@
 #include "guest_vc_strstream_code.hpp"
 #include "guest_winrt_property_code.hpp"
 #include "guest_winrt_streams_code.hpp"
+#include "guest_winhttp_request_code.hpp"
 #include "guest_wing_code.hpp"
 #include "x64arm/pe_loader.hpp"
 #include <algorithm>
@@ -75,6 +86,16 @@ const std::array images{BuiltinImage{"atlthunk.dll",atl_thunk::image_x86,atl_thu
     BuiltinImage{"applejuice-cabinet-version.dll",cabinet_version::image_x86,cabinet_version::image_x64},
     BuiltinImage{"applejuice-ddraw.dll",ddraw_clipper::image_x86,ddraw_clipper::image_x64},
     BuiltinImage{"dciman32.dll",dciman::image_x86,dciman::image_x64},
+    BuiltinImage{"applejuice-d2d-device.dll",d2d_device::image_x86,d2d_device::image_x64},
+    BuiltinImage{"applejuice-dcomp-device.dll",dcomp_device::image_x86,dcomp_device::image_x64},
+    BuiltinImage{"applejuice-mf-readwrite.dll",mf_readwrite::image_x86,mf_readwrite::image_x64},
+    BuiltinImage{"applejuice-mf-presentation-clock.dll",mf_presentation_clock::image_x86,mf_presentation_clock::image_x64},
+    BuiltinImage{"applejuice-mf-sample-copier.dll",mf_sample_copier::image_x86,mf_sample_copier::image_x64},
+    BuiltinImage{"applejuice-mf-audio-sink.dll",mf_audio_sink::image_x86,mf_audio_sink::image_x64},
+    BuiltinImage{"applejuice-mf-audio-renderer.dll",mf_audio_renderer::image_x86,mf_audio_renderer::image_x64},
+    BuiltinImage{"applejuice-mf-video-renderer.dll",mf_video_renderer::image_x86,mf_video_renderer::image_x64},
+    BuiltinImage{"applejuice-mf-topology.dll",mf_topology::image_x86,mf_topology::image_x64},
+    BuiltinImage{"applejuice-mf-source-plugins.dll",mf_source_plugins::image_x86,mf_source_plugins::image_x64},
     BuiltinImage{"applejuice-executive.dll",executive_list::image_x86,executive_list::image_x64},
     BuiltinImage{"applejuice-pcap.dll",pcap_catalog::image_x86,pcap_catalog::image_x64},
     BuiltinImage{"applejuice-sdb-codec.dll",sdb_codec::image_x86,sdb_codec::image_x64},
@@ -83,6 +104,7 @@ const std::array images{BuiltinImage{"atlthunk.dll",atl_thunk::image_x86,atl_thu
     BuiltinImage{"applejuice-mapi-props.dll",mapi_packed::image_x86,mapi_packed::image_x64},
     BuiltinImage{"applejuice-winrt-foundation.dll",winrt_property::image_x86,winrt_property::image_x64},
     BuiltinImage{"applejuice-winrt-streams.dll",winrt_streams::image_x86,winrt_streams::image_x64},
+    BuiltinImage{"applejuice-winhttp-request.dll",winhttp_request::image_x86,winhttp_request::image_x64},
     BuiltinImage{"wing32.dll",wing::image_x86,wing::image_x64},
     BuiltinImage{"msasn1.dll",msasn1::image_x86,msasn1::image_x64},
     BuiltinImage{"odbccp32.dll",odbc_installer::image_x86,odbc_installer::image_x64},

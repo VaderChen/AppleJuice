@@ -8,12 +8,18 @@
 #include "kmt_primary_surface.hpp"
 #include "kmt_present_data.hpp"
 #include "kmt_native_fence.hpp"
+#include "kmt_device_removal.hpp"
+#include "kmt_trim_notification.hpp"
+#include "kmt_bundle.hpp"
+#include "kmt_display_format.hpp"
+#include "kmt_shared_access.hpp"
+#include "kmt_render_buffers.hpp"
 #include "x64arm/display_gamma.hpp"
 // D3DKMT 配置與資源共享家族（gdi32）：CreateAllocation(2)／DestroyAllocation(2)、QueryResourceInfo(FromNtHandle)、
 // OpenResource(2)／OpenResourceFromNtHandle、ShareObjects、OpenNtHandleFromName、OpenSyncObjectFromNtHandle(2)、
 // OpenSyncObjectNtHandleFromName、OpenKeyedMutexFromNtHandle 與 Escape。
 // 配置可保存系統記憶體或區段。駐留時釘住原頁並計入共用 GPU 配額，開啟共用資源的裝置可持有同一份頁。
-// NT handle 是 NtCreateSection 建立的區段（名稱語義與一般區段相同），內容為共用物件的序列化描述：同一程序直接指回原物件，
+// 共用 NT handle 以唯讀區段保存序列化描述，具名開啟沿用一般區段的名稱語義。同一程序直接指回原物件，
 // 其他程序由描述重建資源（keyed mutex 與同步物件的狀態不跨程序，只能在建立它的程序內開啟）。
 #include "x64arm/windows_services.hpp"
 #include "service_callback_task.hpp"
@@ -21,6 +27,10 @@
 #include <numeric>
 
 namespace x64arm {
+void KmtDisplayBacking::operator()(GuiState::KmtBacking* item)const{
+    if(item->gpu_va_allocation)release_gpu_virtual_mappings(item->gpu_va_allocation->id);
+    delete item;
+}
 struct KmtResidentPages {
     std::weak_ptr<GuiState::KmtBacking> source;
     std::shared_ptr<GpuMemoryReservation> charge;
@@ -29,23 +39,30 @@ struct KmtResidentPages {
 };
 namespace {
 constexpr std::uint32_t kmt_ok=0,kmt_invalid=0xc000000dU,kmt_no_memory=0xc0000017U,kmt_not_supported=0xc00000bbU,kmt_too_small=0xc0000023U;
+constexpr std::uint32_t kmt_denied=0xc0000022U,kmt_removed=0xc00002b6U;
 constexpr std::uint32_t share_magic=0x53544d4bU; // 'KMTS'
-constexpr std::uint32_t share_sync=4U,share_monitored_fence=8U;
+constexpr std::uint32_t share_sync=4U,share_monitored_fence=8U,share_resource_identity=16U;
+constexpr unsigned resource_identity_bytes=20;
 constexpr std::size_t private_limit=1U<<20;
 struct ShareBlob {
     std::uint32_t pid{},flags{};std::uint64_t resource{},mutex{},sync{};
     std::vector<std::uint8_t> runtime,driver,mutex_data;std::vector<std::vector<std::uint8_t>> allocations;
+    KmtResourceIdentity origin{};
 };
 void put32(std::vector<std::uint8_t>& out,std::uint32_t value){for(unsigned i=0;i<4;++i)out.push_back(static_cast<std::uint8_t>(value>>(8*i)));}
 void put64(std::vector<std::uint8_t>& out,std::uint64_t value){for(unsigned i=0;i<8;++i)out.push_back(static_cast<std::uint8_t>(value>>(8*i)));}
 std::vector<std::uint8_t> serialize(const ShareBlob& blob){
-    std::vector<std::uint8_t> out;put32(out,share_magic);put32(out,1);put32(out,blob.pid);put32(out,blob.flags);
+    std::vector<std::uint8_t> out;put32(out,share_magic);put32(out,1);put32(out,blob.pid);
+    put32(out,blob.flags|(blob.origin?share_resource_identity:0));
     put64(out,blob.resource);put64(out,blob.mutex);put64(out,blob.sync);
     put32(out,static_cast<std::uint32_t>(blob.runtime.size()));put32(out,static_cast<std::uint32_t>(blob.driver.size()));
     put32(out,static_cast<std::uint32_t>(blob.allocations.size()));put32(out,static_cast<std::uint32_t>(blob.mutex_data.size()));
     out.insert(out.end(),blob.runtime.begin(),blob.runtime.end());out.insert(out.end(),blob.driver.begin(),blob.driver.end());
     for(const auto& item:blob.allocations){put32(out,static_cast<std::uint32_t>(item.size()));out.insert(out.end(),item.begin(),item.end());}
-    out.insert(out.end(),blob.mutex_data.begin(),blob.mutex_data.end());return out;
+    out.insert(out.end(),blob.mutex_data.begin(),blob.mutex_data.end());
+    // v1 標頭及既有資料的偏移維持固定，最後附上資源原始建立者的身分。
+    if(blob.origin){put32(out,blob.origin.creator.pid);put64(out,blob.origin.creator.birth);put64(out,blob.origin.object);}
+    return out;
 }
 std::optional<ShareBlob> deserialize(std::span<const std::uint8_t> in){
     std::size_t at=0;bool ok=true;
@@ -56,7 +73,82 @@ std::optional<ShareBlob> deserialize(std::span<const std::uint8_t> in){
     ShareBlob blob;blob.pid=get32();blob.flags=get32();blob.resource=get64();blob.mutex=get64();blob.sync=get64();
     const auto runtime=get32(),driver=get32(),count=get32(),mutex=get32();if(!ok || count>4096)return std::nullopt;
     blob.runtime=bytes(runtime);blob.driver=bytes(driver);for(std::uint32_t i=0;i<count && ok;++i)blob.allocations.push_back(bytes(get32()));
-    blob.mutex_data=bytes(mutex);if(!ok)return std::nullopt;return blob;
+    blob.mutex_data=bytes(mutex);
+    if(blob.flags&share_resource_identity){
+        blob.origin={{get32(),get64()},get64()};
+        if(!(blob.flags&1U) || !blob.origin)ok=false;
+    }
+    if(!ok)return std::nullopt;return blob;
+}
+struct BundleMember {
+    kmt_bundle::Attributes attributes;
+    std::vector<std::uint8_t> data;
+    std::optional<std::uint32_t> fence_access;
+};
+std::vector<std::uint8_t> serialize_bundle(std::span<const BundleMember> objects){
+    std::vector<std::uint8_t> out;
+    put32(out,static_cast<std::uint32_t>(objects.size()));
+    for(const auto& item:objects){
+        const auto& attr=item.attributes;
+        const auto size=16+2*attr.name.size()+attr.security.size()+item.data.size();
+        if(size>kmt_bundle::maximum_bytes-out.size())throw std::bad_alloc();
+        put32(out,static_cast<std::uint32_t>(attr.name.size()));
+        put32(out,static_cast<std::uint32_t>(attr.security.size()));
+        put32(out,static_cast<std::uint32_t>(item.data.size()));
+        put32(out,(attr.inherit?1U:0U)|(item.fence_access?2U|(*item.fence_access<<2):0U));
+        for(const auto c:attr.name){out.push_back(static_cast<std::uint8_t>(c));out.push_back(static_cast<std::uint8_t>(c>>8));}
+        out.insert(out.end(),attr.security.begin(),attr.security.end());
+        out.insert(out.end(),item.data.begin(),item.data.end());
+    }
+    return out;
+}
+std::optional<std::vector<BundleMember>> deserialize_bundle(std::span<const std::uint8_t> in){
+    if(in.size()<4)return {};
+    const auto word=[&](std::size_t at){
+        std::uint32_t value=0;
+        for(unsigned i=0;i<4;++i)value|=std::uint32_t(in[at+i])<<(i*8);
+        return value;
+    };
+    const auto count=word(0);
+    if(!count || count>kmt_bundle::maximum_members)return {};
+    std::vector<BundleMember> objects;
+    in=in.subspan(4);
+    for(unsigned i=0;i<count;++i){
+        if(in.size()<16)return {};
+        const auto chars=word(0),acl=word(4),data=word(8),flags=word(12);
+        const bool fence=(flags&2U)!=0;
+        if(chars>=260 || !acl || (flags&~(fence?15U:1U)) || (fence?data!=0:!data) ||
+           16+2*std::uint64_t(chars)+acl+data>in.size())return {};
+        in=in.subspan(16);
+        auto& item=objects.emplace_back();
+        for(unsigned j=0;j<chars;++j)item.attributes.name.push_back(static_cast<char16_t>(in[2*j]|(in[2*j+1]<<8)));
+        in=in.subspan(2*chars);
+        item.attributes.security.assign(in.begin(),in.begin()+acl);
+        in=in.subspan(acl);
+        item.data.assign(in.begin(),in.begin()+data);
+        in=in.subspan(data);
+        item.attributes.inherit=(flags&1U)!=0;
+        if(fence)item.fence_access=flags>>2;
+    }
+    return objects;
+}
+std::uint32_t capture_share_member(const GuiState& gui,std::uint32_t handle,ShareBlob& blob){
+    if(const auto resource=gui.kmt_resource_handles.find(handle);resource!=gui.kmt_resource_handles.end() && !(blob.flags&1U)){
+        const auto& item=gui.kmt_resources.at(resource->second.object);
+        if(std::any_of(item.backings.begin(),item.backings.end(),[](const auto& b){return is_kmt_primary_mapping(b.second->section);}))return kmt_invalid;
+        blob.flags|=1U;blob.resource=resource->second.object;
+        blob.runtime=item.runtime_data;blob.driver=item.driver_data;blob.allocations=item.allocations;
+    }else if(const auto mutex=gui.kmt_mutex_handles.find(handle);mutex!=gui.kmt_mutex_handles.end() && !(blob.flags&2U)){
+        blob.flags|=2U;blob.mutex=mutex->second;blob.mutex_data=gui.kmt_mutexes.at(mutex->second).private_data;
+    }else if(const auto sync=gui.kmt_sync_handles.find(handle);sync!=gui.kmt_sync_handles.end() && !(blob.flags&share_sync)){
+        const auto& object=gui.kmt_sync_objects.at(sync->second);
+        if(object.queue_owned)return kmt_invalid;
+        if(native_fence(object))return kmt_not_supported;
+        blob.flags|=share_sync;
+        if(object.type==5)blob.flags|=share_monitored_fence;
+        blob.sync=sync->second;
+    }else return kmt_invalid;
+    return kmt_ok;
 }
 std::vector<std::uint8_t> read_private(const GuestMemory& memory,std::uint64_t pointer,std::uint64_t size){
     if(!size)return {};if(!pointer || size>private_limit)throw std::invalid_argument("private data");
@@ -94,6 +186,7 @@ std::span<const WindowsServiceDescriptor> d3dkmt_resource_service_descriptors(){
         {"win32u.dll","NtGdiDdDDIReclaimAllocations2",1},{"win32u.dll","NtGdiDdDDIQueryAllocationResidency",1},
         {"win32u.dll","NtGdiDdDDIGetAllocationPriority",1},{"win32u.dll","NtGdiDdDDISetAllocationPriority",1},
         {"gdi32.dll","D3DKMTGetSharedResourceAdapterLuid",1},
+        {"gdi32.dll","D3DKMTConfigureSharedResource",1},{"gdi32.dll","D3DKMTCheckSharedResourceAccess",1},
         {"gdi32.dll","D3DKMTGetResourcePresentPrivateDriverData",1},{"win32u.dll","NtGdiDdDDIGetResourcePresentPrivateDriverData",1},
         {"gdi32.dll","D3DKMTGetSharedPrimaryHandle",1},{"d3d11.dll","D3DKMTGetSharedPrimaryHandle",1},
         {"win32u.dll","NtGdiDdDDIGetSharedPrimaryHandle",1},
@@ -117,14 +210,23 @@ std::span<const WindowsServiceDescriptor> d3dkmt_resource_service_descriptors(){
         {"gdi32.dll","D3DKMTGetRuntimeData",1},{"gdi32.dll","D3DKMTQueryResourceInfo",1},{"gdi32.dll","D3DKMTQueryResourceInfoFromNtHandle",1},
         {"gdi32.dll","D3DKMTOpenResource",1},{"gdi32.dll","D3DKMTOpenResource2",1},{"gdi32.dll","D3DKMTOpenResourceFromNtHandle",1},
         {"gdi32.dll","D3DKMTShareObjects",5,0,0,0x9},{"gdi32.dll","D3DKMTOpenNtHandleFromName",1},{"gdi32.dll","D3DKMTOpenSyncObjectNtHandleFromName",1},
+        {"gdi32.dll","D3DKMTCreateBundleObject",1},{"gdi32.dll","D3DKMTExtractBundleObject",1},{"gdi32.dll","D3DKMTOpenBundleObjectNtHandleFromName",1},
         {"gdi32.dll","D3DKMTOpenSyncObjectFromNtHandle",1},{"gdi32.dll","D3DKMTOpenSyncObjectFromNtHandle2",1},{"gdi32.dll","D3DKMTOpenKeyedMutexFromNtHandle",1},
         {"gdi32.dll","D3DKMTSetGammaRamp",1},{"gdi32.dll","D3DKMTAdjustFullscreenGamma",1},
+        {"gdi32.dll","D3DKMTRegisterTrimNotification",1},{"gdi32.dll","D3DKMTUnregisterTrimNotification",1},
+        {"gdi32.dll","D3DKMTFlushHeapTransitions",1},{"internal-kmt-trim","Deliver",1},
         {"gdi32.dll","D3DKMTEscape",1},{"d3d11.dll","D3DKMTEscape",1},
         {"win32u.dll","NtGdiDdDDIEscape",1}};
     return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_d3dkmt_resource(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const auto name=service.symbol;const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
+    const auto self_identity=[this]{return ProcessIdentity{process_id(),process_identity_birth()};};
+    const auto resource_identity=[this,self_identity](std::uint64_t resource){
+        return kmt_imported_resource(dxcore_,resource).value_or(KmtResourceIdentity{self_identity(),resource});
+    };
+#include "windows_d3dkmt_trim_notifications.inc"
+#include "windows_d3dkmt_bundle.inc"
 #include "windows_d3dkmt_gpu_va.inc"
     const auto new_handle=[this]{return gui_.next_kmt_sync+=4;};
     // 本機資源 handle 全部關閉、也沒有全域共用 handle 時釋放資源。
@@ -143,7 +245,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3dkmt_resource(GuestState&
     const auto release_resource=[&](std::uint64_t object){
         const bool used=std::any_of(gui_.kmt_resource_handles.begin(),gui_.kmt_resource_handles.end(),[&](const auto& item){return item.second.object==object;});
         drop_unused_pins(object);
-        if(!used){gui_.kmt_resources.erase(object);kmt_present_data::erase(dxcore_,object);std::erase_if(gui_.kmt_resource_shared,[&](const auto& item){return item.second==object;});
+        if(!used){gui_.kmt_resources.erase(object);kmt_present_data::erase(dxcore_,object);forget_kmt_imported_resource(dxcore_,object);
+            std::erase_if(gui_.kmt_resource_shared,[&](const auto& item){return item.second==object;});
             std::erase_if(gui_.kmt_allocations,[&](const auto& item){
                 if(item.second.resource!=object)return false;
                 unmap_locked_sections(item.second);return true;
@@ -183,6 +286,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3dkmt_resource(GuestState&
         }
         memory.store(GuestAddress{p+f.resource},32,local);return kmt_ok;
     };
+    const auto policy_directory=[this]{return processes_ && runtime_.network.external_io?mapping_session():std::string{};};
+    const auto access_blob=[this,self_identity,resource_identity,policy_directory](const ShareBlob& blob){
+        if(blob.origin)return kmt_shared_access(policy_directory(),blob.origin,self_identity());
+        if(blob.pid==process_id() && gui_.kmt_resources.contains(blob.resource))
+            return kmt_shared_access(policy_directory(),resource_identity(blob.resource),self_identity());
+        return kmt_ok;
+    };
     // NT handle（區段）的讀寫：區段內容為 ShareBlob。
     const auto read_share=[this](GuestState& s,GuestMemory& m,std::uint64_t handle)->std::optional<ShareBlob>{
         if(!handle)return std::nullopt;const auto view=nested_service(s,m,"kernel32.dll","MapViewOfFile",{handle,4,0,0,0});if(!view)return std::nullopt;
@@ -194,6 +304,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3dkmt_resource(GuestState&
                 std::uint64_t size=56+std::uint64_t{u32(40)}+u32(44);
                 for(std::uint32_t i=0,count=std::min(u32(48),4096U);i<count && size<=64*private_limit;++i)size+=4+std::uint64_t{u32(size)};
                 size+=u32(52);
+                if(u32(12)&share_resource_identity)size+=resource_identity_bytes;
                 if(size<=64*private_limit){std::vector<std::uint8_t> whole(static_cast<std::size_t>(size));m.read(GuestAddress{view},whole);blob=deserialize(whole);}
             }
         }catch(const MemoryFault&){blob.reset();}
@@ -205,11 +316,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3dkmt_resource(GuestState&
         // 其他程序（或原資源已釋放）：依描述重建一份資源。
         GuiState::KmtResource resource;resource.shared=true;resource.runtime_data=blob.runtime;resource.driver_data=blob.driver;resource.allocations=blob.allocations;
         for(std::size_t i=0;i<blob.allocations.size();++i)resource.allocation_ids.push_back(gui_.next_kmt_object++);
-        const auto object=gui_.next_kmt_object++;gui_.kmt_resources.emplace(object,std::move(resource));return object;
+        const auto object=gui_.next_kmt_object++;
+        if(blob.origin)remember_kmt_imported_resource(dxcore_,object,blob.origin);
+        gui_.kmt_resources.emplace(object,std::move(resource));return object;
     };
-    // 區段的建立與具名開啟經 ntdll 服務（非同步原生操作），其餘讀取共用描述的入口直接完成。
+    // 具名開啟經 NtOpenSection 續行。ShareObjects 透過共用區段後端一次發布完整描述。
     if(name=="D3DKMTShareObjects" || name.find("NtHandleFromName")!=name.npos)
-        return nested_continuation(state,memory,"D3DKMT 共用",[this,service,unit,bits,read_share](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+        return nested_continuation(state,memory,"D3DKMT 共用",[this,service,unit,bits,read_share,resource_identity](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
             const WindowsCall call(s,m,service);const auto finish=[&](std::uint32_t status){call.return_to(s,status);return std::optional<std::uint32_t>{};};
             const auto symbol=service.symbol;
             if(symbol=="D3DKMTOpenNtHandleFromName" || symbol=="D3DKMTOpenSyncObjectNtHandleFromName"){
@@ -260,32 +373,21 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3dkmt_resource(GuestState&
                     m.store(GuestAddress{out},bits,handle);co_return finish(kmt_ok);
                 }
                 ShareBlob blob;blob.pid=process_id();
-                for(std::uint32_t i=0;i<count;++i){
-                    const auto handle=static_cast<std::uint32_t>(m.load(GuestAddress{list+i*4},32));
-                    if(const auto resource=gui_.kmt_resource_handles.find(handle);resource!=gui_.kmt_resource_handles.end() && !(blob.flags&1U)){
-                        const auto& item=gui_.kmt_resources.at(resource->second.object);
-                        // 主要顯示面以 legacy global share 建立，沒有 NtSecuritySharing 權限。
-                        if(std::any_of(item.backings.begin(),item.backings.end(),[](const auto& b){return is_kmt_primary_mapping(b.second->section);}))co_return finish(kmt_invalid);
-                        blob.flags|=1U;blob.resource=resource->second.object;
-                        blob.runtime=item.runtime_data;blob.driver=item.driver_data;blob.allocations=item.allocations;
-                    }else if(const auto mutex=gui_.kmt_mutex_handles.find(handle);mutex!=gui_.kmt_mutex_handles.end() && !(blob.flags&2U)){
-                        blob.flags|=2U;blob.mutex=mutex->second;blob.mutex_data=gui_.kmt_mutexes.at(mutex->second).private_data;
-                    }else if(const auto sync=gui_.kmt_sync_handles.find(handle);sync!=gui_.kmt_sync_handles.end() && !(blob.flags&share_sync) && !gui_.kmt_sync_objects.at(sync->second).queue_owned){
-                        if(native_fence(gui_.kmt_sync_objects.at(sync->second)))co_return finish(kmt_invalid);
-                        blob.flags|=share_sync;
-                        if(gui_.kmt_sync_objects.at(sync->second).type==5)blob.flags|=share_monitored_fence;
-                        blob.sync=sync->second;
+                {
+                    const std::lock_guard lock(graphics_mutex());
+                    for(std::uint32_t i=0;i<count;++i){
+                        const auto handle=static_cast<std::uint32_t>(m.load(GuestAddress{list+i*4},32));
+                        if(capture_share_member(gui_,handle,blob))co_return finish(kmt_invalid);
                     }
-                    else co_return finish(kmt_invalid);
+                    if(blob.resource)blob.origin=resource_identity(blob.resource);
                 }
                 if((blob.flags&2U) && !(blob.flags&1U))co_return finish(kmt_invalid); // keyed mutex 只能與資源一起共用。
-                const auto bytes=serialize(blob);const auto scratch=allocate_heap(m,16);if(!scratch)co_return finish(kmt_no_memory);
-                m.store(GuestAddress{scratch+8},64,bytes.size());
-                const auto status=static_cast<std::uint32_t>(co_await service_callback::call(resolve("ntdll.dll","NtCreateSection").value,{scratch,0xf001f,attributes,scratch+8,4,0x8000000,0}));
-                const auto handle=m.load(GuestAddress{scratch},bits);(void)free_heap(m,scratch,s);if(status)co_return finish(status);
-                const auto view=nested_service(s,m,"kernel32.dll","MapViewOfFile",{handle,2,0,0,0});
-                if(!view){(void)nested_service(s,m,"kernel32.dll","CloseHandle",{handle});co_return finish(kmt_no_memory);}
-                m.write(GuestAddress{view},bytes);(void)nested_service(s,m,"kernel32.dll","UnmapViewOfFile",{view});
+                m.check(GuestAddress{out},unit,Access::Write);
+                kmt_bundle::Attributes attr;
+                if(const auto status=kmt_bundle_attributes(m,attributes,true,attr))co_return finish(status);
+                const auto bytes=serialize(blob);
+                std::uint64_t handle{};
+                if(const auto status=kmt_bundle_section(attr,desired,false,bytes,handle))co_return finish(status);
                 m.store(GuestAddress{out},bits,handle);co_return finish(kmt_ok);
             }
             co_return finish(kmt_invalid);
@@ -298,6 +400,40 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3dkmt_resource(GuestState&
         return open_kmt_primary_surface(mapping_session(),KmtPrimaryAction::open_share,{},share,kmt_primary_binding(processes_).current);
     };
     try{
+        if(name=="D3DKMTConfigureSharedResource" || name=="D3DKMTCheckSharedResourceAccess"){
+            const bool configure=name=="D3DKMTConfigureSharedResource";
+            const auto handle=static_cast<std::uint32_t>(memory.load(GuestAddress{p+(configure?4:0)},32));
+            const auto local=gui_.kmt_resource_handles.find(handle);
+            if(local==gui_.kmt_resource_handles.end() || !gui_.kmt_resources.at(local->second.object).shared)return finish(kmt_invalid);
+            const auto object=local->second.object;
+            const auto origin=resource_identity(object);
+            const auto device=gui_.kmt_devices.find(local->second.device);
+            if(device==gui_.kmt_devices.end())return finish(kmt_invalid);
+            const auto& failed=device->second.gpu_failed;
+            if(failed && failed->load(std::memory_order_acquire))return finish(kmt_removed);
+            auto client=configure?0U:static_cast<std::uint32_t>(memory.load(GuestAddress{p+4},32));
+            std::optional<bool> allowed;
+            if(configure){
+                const auto owner=memory.load(GuestAddress{p},32),dwm=memory.load(GuestAddress{p+8},8);
+                const auto process_at=x86_?12U:16U;
+                const auto process=memory.load(GuestAddress{p+process_at},bits);
+                const auto allow=memory.load(GuestAddress{p+process_at+unit},8);
+                if(owner!=device->first || dwm>1 || allow>1 || bool(process)==bool(dwm))return finish(kmt_invalid);
+                const auto created=std::any_of(gui_.kmt_allocations.begin(),gui_.kmt_allocations.end(),[&](const auto& entry){
+                    const auto& allocation=entry.second;
+                    return allocation.resource==object && allocation.device==owner && allocation.owner;
+                });
+                if(!created || origin.creator!=self_identity() || origin.object!=object)return finish(kmt_denied);
+                if(dwm)return finish(kmt_not_supported);
+                client=process_handle_pid(process,0x1000U);
+                if(!client)return finish(process_handle_pid(process,0)?kmt_denied:kmt_invalid);
+                allowed=allow!=0;
+            }
+            if(!client)return finish(kmt_invalid);
+            const auto target=process_identity::query(client);
+            if(!target.live(target.identity))return finish(kmt_invalid);
+            return finish(kmt_shared_access(policy_directory(),origin,target.identity,allowed));
+        }
         if(name=="D3DKMTGetResourcePresentPrivateDriverData" || name=="NtGdiDdDDIGetResourcePresentPrivateDriverData"){
             const auto resource=static_cast<std::uint32_t>(memory.load(GuestAddress{p},32));
             const auto found=gui_.kmt_resource_handles.find(resource);
@@ -565,7 +701,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3dkmt_resource(GuestState&
                 if(!sync.queue_owned && sync.handle_device(handle)==device)kmt_close_sync_handle(memory,handle);
             }
             kmt_present_data::erase_refresh_targets(dxcore_,gui_.kmt_devices.at(device).adapter,device);
+            kmt_device_removal::declare(dxcore_,device,false);
+            if(auto* registrations=kmt_trim::get(dxcore_))
+                std::erase_if(*registrations,[&](const auto& item){return item.second->device==device;});
             gui_.kmt_devices.erase(device);
+            if(gui_.kmt_devices.empty())publish_kmt_adapter_presence(false);
             return finish(kmt_ok);
         }
         if(name=="D3DKMTOpenSyncObjectFromNtHandle" || name=="D3DKMTOpenSyncObjectFromNtHandle2"){
@@ -605,9 +745,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3dkmt_resource(GuestState&
             if(bool(global)==bool(nt))return finish(kmt_invalid);
             if(global){
                 if(!gui_.kmt_resource_shared.contains(global) && !find_primary(global))return finish(kmt_invalid);
+                if(const auto shared=gui_.kmt_resource_shared.find(global);shared!=gui_.kmt_resource_shared.end())
+                    if(const auto status=kmt_shared_access(policy_directory(),resource_identity(shared->second),self_identity()))return finish(status);
             }else{
                 const auto blob=read_share(state,memory,nt);
                 if(!blob || !(blob->flags&1U) || !blob->resource)return finish(kmt_invalid);
+                if(const auto status=access_blob(*blob))return finish(status);
             }
             memory.store(GuestAddress{p+2*unit},64,display_identity::adapter_luid);
             return finish(kmt_ok);
@@ -616,6 +759,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3dkmt_resource(GuestState&
             // {hDevice, hNtHandle, pPrivateRuntimeData, PrivateRuntimeDataSize, TotalPrivateDriverDataSize, ResourcePrivateDriverDataSize, NumAllocations}。
             if(!gui_.kmt_devices.contains(static_cast<std::uint32_t>(memory.load(GuestAddress{p},32))))return finish(kmt_invalid);
             const auto blob=read_share(state,memory,memory.load(GuestAddress{p+unit},bits));if(!blob || !(blob->flags&1U))return finish(kmt_invalid);
+            if(const auto status=access_blob(*blob))return finish(status);
             const auto base=p+2*unit;const auto buffer=memory.load(GuestAddress{base},bits);
             if(buffer && !blob->runtime.empty()){if(memory.load(GuestAddress{base+unit},32)<blob->runtime.size())return finish(kmt_too_small);memory.write(GuestAddress{buffer},blob->runtime);}
             const auto total=std::accumulate(blob->allocations.begin(),blob->allocations.end(),std::uint64_t{},[](auto sum,const auto& item){return sum+item.size();});
@@ -626,6 +770,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3dkmt_resource(GuestState&
         // 開啟資源，並一併開啟同時共用的 keyed mutex 與同步物件（只在建立它們的程序內）。
         const auto device=static_cast<std::uint32_t>(memory.load(GuestAddress{p},32));if(!gui_.kmt_devices.contains(device))return finish(kmt_invalid);
         const auto blob=read_share(state,memory,memory.load(GuestAddress{p+unit},bits));if(!blob)return finish(kmt_invalid);
+        if(const auto status=access_blob(*blob))return finish(status);
         const auto object=blob_resource(*blob);if(!object)return finish(kmt_invalid);
         const OpenFields fields=x86_?OpenFields{8,12,20,16,28,24,36,32,40,true}:OpenFields{16,24,40,32,56,48,72,64,80,true};
         if(const auto status=open_resource(device,*object,fields,p)){release_resource(*object);return finish(status);}
@@ -659,6 +804,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3dkmt_resource(GuestState&
             std::vector<std::vector<std::uint8_t>> data;data.reserve(count);
             std::vector<std::uint32_t> priorities(count,0x78000000U);
             std::vector<std::shared_ptr<GuiState::KmtBacking>> backings(count);
+            std::uint32_t private_format{};
+            if(gui_.kmt_vidpn_owner==device && runtime_.network.external_io)
+                (void)vidpn_private_format(mapping_session(),process_id(),device,{},private_format);
             std::uint64_t standard_size=0;
             if(standard){
                 const auto description=memory.load(GuestAddress{at(20,32)},bits);
@@ -692,10 +840,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3dkmt_resource(GuestState&
                     storage.size=standard_size;
                 }
                 if(storage.address || storage.section){
-                    backings[i]={new GuiState::KmtBacking(std::move(storage)),[](GuiState::KmtBacking* item){
-                        if(item->gpu_va_allocation)release_gpu_virtual_mappings(item->gpu_va_allocation->id);
-                        delete item;
-                    }};
+                    backings[i]={new GuiState::KmtBacking(std::move(storage)),KmtDisplayBacking{private_format}};
                 }
                 if(second && (memory.load(GuestAddress{entry+(x86_?20U:32U)},32)&4U))
                     priorities[i]=static_cast<std::uint32_t>(memory.load(GuestAddress{entry+(x86_?32U:48U)},32));
@@ -786,7 +931,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3dkmt_resource(GuestState&
                 if(shared==gui_.kmt_resource_shared.end()){
                     if(!find_primary(global))return finish(kmt_invalid);
                     primary.allocations.resize(1);
-                }
+                }else if(const auto status=kmt_shared_access(policy_directory(),resource_identity(shared->second),self_identity()))return finish(status);
                 const auto& resource=shared==gui_.kmt_resource_shared.end()?primary:gui_.kmt_resources.at(shared->second);
                 const auto buffer=memory.load(GuestAddress{p+8},bits),sizes=p+8+unit;
                 const auto capacity=memory.load(GuestAddress{sizes},32);
@@ -815,7 +960,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3dkmt_resource(GuestState&
             const auto shared=gui_.kmt_resource_shared.find(share);
             const bool second=name.ends_with('2');
             const OpenFields fields=x86_?OpenFields{8,12,16,20,24,28,32,36,40,second}:OpenFields{8,16,24,32,40,48,56,64,68,second};
-            if(shared!=gui_.kmt_resource_shared.end())return finish(open_resource(device,shared->second,fields,p));
+            if(shared!=gui_.kmt_resource_shared.end()){
+                if(const auto status=kmt_shared_access(policy_directory(),resource_identity(shared->second),self_identity()))return finish(status);
+                return finish(open_resource(device,shared->second,fields,p));
+            }
             const auto surface=find_primary(share);
             if(!surface)return finish(kmt_invalid);
             auto backing=std::make_shared<GuiState::KmtBacking>();

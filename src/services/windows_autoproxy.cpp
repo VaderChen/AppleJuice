@@ -76,21 +76,50 @@ void WindowsServices::close_http_callbacks(GuestState& state,GuestMemory& memory
     const unsigned unit=x86_?4:8;std::vector<std::uint8_t> bytes(unit);
     for(unsigned i=0;i<unit;++i)bytes[i]=static_cast<std::uint8_t>(handle>>(i*8));
     const auto found=runtime_.http.handles.find(handle);if(found==runtime_.http.handles.end())return;
+    if(!found->second.inet && found->second.kind==HttpHandle::Kind::Session && runtime_.network.external_io){
+        for(auto& [token,pending]:autoproxy_){(void)token;if(pending.session==handle)pending.task->cancel();}
+        const auto birth=process_identity_birth();
+        close_native_autoproxy_session({mapping_session(),birth?birth:UINT64_MAX-process_id(),handle});
+    }
     if(const auto closing=queue_http_callback(state,memory,handle,found->second.inet?70U:0x800U,bytes,found->second.context))http_callbacks_.at(closing).dependencies=std::move(dependencies);
 }
 std::optional<std::uint32_t> WindowsServices::invoke_autoproxy(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const auto symbol=service.symbol;
+    if(symbol=="WinHttpResetAutoProxy"){
+        using namespace autoproxy;
+        const WindowsCall arg(state,memory,service);
+        const auto finish=[&](std::uint32_t result){arg.return_to(state,result);return std::optional<std::uint32_t>{};};
+        const auto session=runtime_.http.handles.find(arg(0));
+        if(session==runtime_.http.handles.end())return finish(6);
+        if(session->second.inet || session->second.kind!=HttpHandle::Kind::Session)return finish(12018);
+        const auto flags=static_cast<std::uint32_t>(arg(1));const auto operations=flags&reset_all;
+        constexpr auto supported=reset_all|reset_notification|reset_service|reset_resolvers;
+        constexpr auto specific=reset_state|reset_current_wpad|reset_all_wpad|reset_scripts;
+        if(!(flags&reset_service) || (flags&~supported) || (operations!=reset_all && (operations&~specific)) ||
+           (!operations && !(flags&(reset_notification|reset_resolvers))))return finish(87);
+        if(!runtime_.network.external_io)return finish(50);
+        try{return finish(reset_native_autoproxy(mapping_session(),flags));}
+        catch(const std::bad_alloc&){return finish(8);}
+    }
     if(symbol!="WinHttpGetProxyForUrl" && symbol!="WinHttpDetectAutoProxyConfigUrl"){
         const WindowsCall arg(state,memory,service);const unsigned unit=x86_?4:8;const std::uint8_t bits=x86_?32:64;
         struct Error{std::uint32_t code;};std::uint64_t result=0;
-        const bool setter=symbol=="WinHttpSetStatusCallback",free_result=symbol=="WinHttpFreeProxyResult";
+        const bool setter=symbol=="WinHttpSetStatusCallback",free_result=symbol.starts_with("WinHttpFreeProxyResult");
+        const bool extended_result=symbol=="WinHttpGetProxyResultEx" || symbol=="WinHttpFreeProxyResultEx";
+        const bool extended_request=symbol=="WinHttpGetProxyForUrlEx2";
+        const unsigned result_size=extended_result?4*unit:2*unit;
+        const auto fail=[&](std::uint32_t code){
+            // 新增的 DWORD 入口直接回傳錯誤碼。既有入口保留原本 last-error 行為。
+            if(!extended_request && !extended_result)last_error_=code;
+            result=setter?(x86_?UINT32_MAX:UINT64_MAX):code;
+        };
         try{
             if(free_result){
                 if(arg(0)){
-                    memory.check(GuestAddress{arg(0)},2*unit,Access::Write);
+                    memory.check(GuestAddress{arg(0)},result_size,Access::Write);
                     const auto pointer=memory.load(GuestAddress{arg(0)+unit},bits);
-                    if(pointer){const auto owned=proxy_result_allocations_.find(pointer);if(owned==proxy_result_allocations_.end())throw Error{87};free_heap(memory,pointer,state);proxy_result_allocations_.erase(owned);}
-                    memory.write(GuestAddress{arg(0)},std::vector<std::uint8_t>(2*unit));
+                    if(pointer){const auto owned=proxy_result_allocations_.find(pointer);if(owned==proxy_result_allocations_.end() || !owned->second)throw Error{87};free_heap(memory,pointer,state);proxy_result_allocations_.erase(owned);}
+                    memory.fill(GuestAddress{arg(0)},0,result_size);
                 }
             }else{
                 const auto found=runtime_.http.handles.find(arg(0));if(found==runtime_.http.handles.end())throw Error{6};auto& handle=found->second;
@@ -107,9 +136,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_autoproxy(GuestState& state
                     memory.store(GuestAddress{arg(1)},bits,id);
                 }else{
                     if(handle.kind!=HttpHandle::Kind::Resolver)throw Error{12018};auto& resolver=proxy_resolvers_.at(arg(0));
-                    if(symbol=="WinHttpGetProxyResult"){
+                    if(symbol.starts_with("WinHttpGetProxyResult")){
                         if(!resolver.completed || resolver.task)throw Error{12019};if(resolver.result.error)throw Error{resolver.result.error};
-                        if(!arg(1))throw Error{87};memory.check(GuestAddress{arg(1)},2*unit,Access::Write);
+                        if(!arg(1))throw Error{87};memory.check(GuestAddress{arg(1)},result_size,Access::Write);
                         const auto& entries=resolver.result.entries;const unsigned stride=x86_?20:32,host_offset=x86_?12:16,port_offset=x86_?16:24;
                         std::vector<std::uint8_t> bytes(entries.size()*stride);
                         const auto put=[&](std::size_t at,std::uint64_t value,unsigned width){for(unsigned i=0;i<width;++i)bytes.at(at+i)=static_cast<std::uint8_t>(value>>(8*i));};
@@ -122,29 +151,39 @@ std::optional<std::uint32_t> WindowsServices::invoke_autoproxy(GuestState& state
                         try{
                             for(std::size_t i=0;i<hosts.size();++i)if(hosts[i])put(i*stride+host_offset,base+hosts[i],unit);
                             if(base){memory.write(GuestAddress{base},bytes);proxy_result_allocations_.emplace(base,bytes.size());}
-                            memory.write(GuestAddress{arg(1)},std::vector<std::uint8_t>(2*unit));memory.store(GuestAddress{arg(1)},32,entries.size());memory.store(GuestAddress{arg(1)+unit},bits,base);
+                            // 預設路由上由原生 PAC 解析，沒有 Windows 的偵測控制代碼或介面綁定。
+                            memory.fill(GuestAddress{arg(1)},0,result_size);
+                            memory.store(GuestAddress{arg(1)},32,entries.size());memory.store(GuestAddress{arg(1)+unit},bits,base);
                         }catch(...){if(base){proxy_result_allocations_.erase(base);free_heap(memory,base,state);}throw;}
-                    }else if(symbol=="WinHttpGetProxyForUrlEx"){
+                    }else if(symbol=="WinHttpGetProxyForUrlEx" || extended_request){
                         if(resolver.task)throw Error{12019};if(!arg(1) || !arg(2))throw Error{87};memory.check(GuestAddress{arg(2)},x86_?24:32,Access::Read);
+                        if(extended_request && static_cast<std::uint32_t>(arg(3))){
+                            if(!arg(4))throw Error{87};
+                            // Windows 的不透明介面選擇資料尚未有可映射的宿主契約。
+                            throw Error{50};
+                        }
                         AutoProxyInput input;input.http.timeouts=handle.input.timeouts;
                         input.target_url=utf16_to_utf8(read_utf16(memory,GuestAddress{arg(1)}));
                         input.flags=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(2)},32));input.detect_flags=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(2)+4},32));const auto script=memory.load(GuestAddress{arg(2)+8},bits);
                         if(input.flags&~0x1d000fU)throw Error{50};
                         if(!(input.flags&3) || ((input.flags&12)==12) || (input.flags&1?(!input.detect_flags || (input.detect_flags&~3U)):input.detect_flags!=0) || (input.flags&2?!script:script!=0) || memory.load(GuestAddress{arg(2)+8+unit},bits) || memory.load(GuestAddress{arg(2)+8+2*unit},32))throw Error{87};
                         input.script_url=script?utf16_to_utf8(read_utf16(memory,GuestAddress{script})):std::string{};
+                        input.auto_logon=memory.load(GuestAddress{arg(2)+12+2*unit},32)!=0;
                         // PAC 下載與其他 WinHTTP 請求共用沙箱信任根（自動偵測得到的 URL 也一樣帶入）。
                         if(assign_sandbox_certificate_roots(filesystem_,input.http.certificate_roots,input.script_url.starts_with("https:")))throw Error{12175};
                         if(!handle.callback || !(handle.callback_flags&0x1200000U))throw Error{87};
                         if(!runtime_.network.external_io)throw HostCallFault("比較模式不執行自動代理外部查詢");
+                        input.cache.directory=mapping_session();
                         auto task=start_native_autoproxy(std::move(input));if(!task)throw Error{50};
-                        const auto callback=queue_http_callback(state,memory,arg(0),0x1200000U,std::vector<std::uint8_t>(2*unit),arg(3),false);
-                        resolver.task=std::move(task);resolver.completed=false;resolver.result={};resolver.callback_wait=callback;resolver.context=arg(3);handle.context=arg(3);result=997;
+                        const auto context=arg(extended_request?5:3);
+                        const auto callback=queue_http_callback(state,memory,arg(0),0x1200000U,std::vector<std::uint8_t>(2*unit),context,false);
+                        resolver.task=std::move(task);resolver.completed=false;resolver.result={};resolver.callback_wait=callback;resolver.context=context;handle.context=context;result=997;
                     }else throw HostCallFault("尚未實作非同步代理服務："+std::string(symbol));
                 }
             }
-        }catch(const Error& error){result=setter?(x86_?UINT32_MAX:UINT64_MAX):error.code;last_error_=error.code;}
-        catch(const MemoryFault&){result=setter?(x86_?UINT32_MAX:UINT64_MAX):87;last_error_=87;}
-        catch(const std::bad_alloc&){result=setter?(x86_?UINT32_MAX:UINT64_MAX):8;last_error_=8;}
+        }catch(const Error& error){fail(error.code);}
+        catch(const MemoryFault&){fail(87);}
+        catch(const std::bad_alloc&){fail(8);}
         arg.return_to(state,result);return std::nullopt;
     }
     const WindowsCall arg(state,memory,service);const bool discover=service.symbol=="WinHttpDetectAutoProxyConfigUrl";
@@ -162,12 +201,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_autoproxy(GuestState& state
                 const auto session=runtime_.http.handles.find(arg(0));if(session==runtime_.http.handles.end())throw Error{6};if(session->second.kind!=HttpHandle::Kind::Session)throw Error{12018};
                 if(!arg(1) || !arg(2))throw Error{87};memory.check(GuestAddress{arg(2)},x86_?24:32,Access::Read);
                 input.flags=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(2)},32));input.detect_flags=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(2)+4},32));const auto script=memory.load(GuestAddress{arg(2)+8},bits);
-                constexpr std::uint32_t supported=0x1d000f;
+                constexpr std::uint32_t supported=0x1f000f;
                 if(input.flags&~supported)throw Error{50};
-                if(!(input.flags&3) || ((input.flags&12)==12) || (input.flags&1?(!input.detect_flags || (input.detect_flags&~3U)):input.detect_flags!=0) || (input.flags&2?!script:script!=0) || memory.load(GuestAddress{arg(2)+8+unit},bits) || memory.load(GuestAddress{arg(2)+8+2*unit},32))throw Error{87};
+                if(!(input.flags&3) || ((input.flags&12)==12) || ((input.flags&0x30000U)==0x30000U) || (input.flags&1?(!input.detect_flags || (input.detect_flags&~3U)):input.detect_flags!=0) || (input.flags&2?!script:script!=0) || memory.load(GuestAddress{arg(2)+8+unit},bits) || memory.load(GuestAddress{arg(2)+8+2*unit},32))throw Error{87};
                 input.target_url=text(arg(1));input.script_url=script?text(script):std::string{};input.http.timeouts=session->second.input.timeouts;
+                input.auto_logon=memory.load(GuestAddress{arg(2)+12+2*unit},32)!=0;
+                if(assign_sandbox_certificate_roots(filesystem_,input.http.certificate_roots,input.script_url.starts_with("https:")))throw Error{12175};
+                if(!(input.flags&0x20000U)){
+                    const auto birth=process_identity_birth();input.cache.process=birth?birth:UINT64_MAX-process_id();input.cache.session=arg(0);
+                }
             }
             if(!runtime_.network.external_io)throw HostCallFault("比較模式不執行自動代理外部查詢");
+            input.cache.directory=mapping_session();
             auto task=start_native_autoproxy(std::move(input));if(!task)throw Error{50};pending=autoproxy_.emplace(token,PendingAutoProxy{discover?0:arg(0),std::move(task)}).first;
         }
         if(pending->second.session && !runtime_.http.handles.contains(pending->second.session))throw Error{12017};

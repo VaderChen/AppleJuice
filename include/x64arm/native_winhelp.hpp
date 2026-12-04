@@ -5,6 +5,7 @@
 #include <vector>
 
 namespace x64arm {
+namespace chm { class Archive; }
 // 客體指標與檔案路徑由 Windows 層驗證；原生層只接收擁有生命週期的資料。
 struct NativeHelpRequest {
     std::uint64_t owner{};
@@ -12,6 +13,8 @@ struct NativeHelpRequest {
     std::string file;
     std::u16string keyword;
     std::vector<std::uint8_t> bytes;
+    std::shared_ptr<const chm::Archive> html;
+    std::string topic;
 };
 class NativeWinHelp {
 public:

@@ -41,6 +41,7 @@ std::shared_ptr<KmtPrimarySurface> open_kmt_primary_surface(const std::string& s
     const std::shared_ptr<KmtPrimarySurface>& cached={});
 std::shared_ptr<RasterSurface> make_kmt_primary_raster(std::shared_ptr<KmtPrimarySurface>);
 std::shared_ptr<const RetainedFileMapping> retain_kmt_primary_mapping(const std::shared_ptr<KmtPrimarySurface>&);
+std::shared_ptr<KmtPrimarySurface> kmt_primary_from_mapping(const std::shared_ptr<const RetainedFileMapping>&);
 bool is_kmt_primary_mapping(const std::shared_ptr<const RetainedFileMapping>&);
 struct KmtPrimaryBinding {
     std::shared_ptr<KmtPrimarySurface> current;

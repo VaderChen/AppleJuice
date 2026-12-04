@@ -15,18 +15,16 @@
 namespace x64arm {
 namespace {
 std::uint32_t display_device_cap(unsigned index,const std::array<std::int32_t,4>& screen,
-                                 const std::optional<std::array<std::uint32_t,4>>& mode,
-                                 const std::array<std::int32_t,4>& virtual_values){
+                                 const std::optional<std::array<std::uint32_t,4>>& mode){
     const auto millimeters=[](std::int64_t pixels){return static_cast<std::uint32_t>((pixels*254+480)/960);};
-    const bool virtual_set=virtual_values[0]>0;
     switch(index){
     case 0:return 0x4000;                       // DRIVERVERSION
     case 2:return 1;                            // TECHNOLOGY：DT_RASDISPLAY
-    case 4:return virtual_set?static_cast<std::uint32_t>(virtual_values[2]):millimeters(screen[2]); // HORZSIZE
-    case 6:return virtual_set?static_cast<std::uint32_t>(virtual_values[3]):millimeters(screen[3]); // VERTSIZE
-    case 8:return virtual_set?static_cast<std::uint32_t>(virtual_values[0]):static_cast<std::uint32_t>(screen[2]); // HORZRES
+    case 4:return millimeters(screen[2]); // HORZSIZE
+    case 6:return millimeters(screen[3]); // VERTSIZE
+    case 8:return static_cast<std::uint32_t>(screen[2]); // HORZRES
     case 118:return static_cast<std::uint32_t>(screen[2]); // DESKTOPHORZRES
-    case 10:return virtual_set?static_cast<std::uint32_t>(virtual_values[1]):static_cast<std::uint32_t>(screen[3]); // VERTRES
+    case 10:return static_cast<std::uint32_t>(screen[3]); // VERTRES
     case 117:return static_cast<std::uint32_t>(screen[3]); // DESKTOPVERTRES
     case 12:return mode?(*mode)[2]:32; // BITSPIXEL
     case 14:return 1;                           // PLANES
@@ -60,15 +58,18 @@ void WindowsServices::read_gdi_device_caps(std::uint64_t dc,unsigned first,std::
     const auto screen=printer || recorded?std::array<std::int32_t,4>{}:gui_screen_area();
     const auto context=gui_.contexts.find(dc);
     const auto values=context==gui_.contexts.end()?std::array<std::int32_t,4>{}:context->second.virtual_resolution;
+    // DC 的虛擬尺寸優先於裝置值。只改像素時，毫米數繼續沿用既有設定或實體裝置。
+    constexpr std::array<unsigned,4> slots{2,3,0,1}; // HORZSIZE、VERTSIZE、HORZRES、VERTRES
     for(auto& value:output){
         const auto index=first++;
-        if(recorded && values[0]>0 && (index==4 || index==6 || index==8 || index==10)){
-            const auto slot=index<8?index/2:index/2-4;
-            value=static_cast<std::uint32_t>(values[slot]);
-        }else if(index==2 && classic_metafile)value=5; // DT_METAFILE；EMF 沿用參考裝置的能力。
+        if(index>=4 && index<=10 && index%2==0){
+            const auto dimension=values[slots[(index-4)/2]];
+            if(dimension>0){value=static_cast<std::uint32_t>(dimension);continue;}
+        }
+        if(index==2 && classic_metafile)value=5; // DT_METAFILE；EMF 沿用參考裝置的能力。
         else if(recorded)value=index<recorded->size()?(*recorded)[index]:0;
         else if(printer)value=*printer_device_cap(dc,index);
-        else value=display_device_cap(index,screen,gui_.display_mode,values);
+        else value=display_device_cap(index,screen,gui_.display_mode);
     }
 }
 std::span<const WindowsServiceDescriptor> gdi_misc_service_descriptors(){
@@ -80,7 +81,7 @@ std::span<const WindowsServiceDescriptor> gdi_misc_service_descriptors(){
         {"win32u.dll","NtGdiGetDCPoint",3,0,0,2},{"win32u.dll","NtGdiGetDCDword",3,0,0,2},
         {"win32u.dll","NtGdiGetAndSetDCDword",4,0,0,6},
         {"gdi32.dll","SetObjectOwner",2},{"gdi32.dll","SetMagicColors",3},{"gdi32.dll","EnableEUDC",1},
-        {"gdi32.dll","SetVirtualResolution",5},{"gdi32.dll","GdiConvertToDevmodeW",1},
+        {"gdi32.dll","SetVirtualResolution",5},{"win32u.dll","NtGdiSetSizeDevice",3,0,0,6},{"gdi32.dll","GdiConvertToDevmodeW",1},
         {"gdi32.dll","GdiDllInitialize",3},{"gdi32.dll","GdiInitializeLanguagePack",1},{"gdi32.dll","GdiEntry13",0}};
     return table;
 }
@@ -206,7 +207,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi_misc(GuestState& state,
                 return finish(frame?gui_outer_size(window->second)[0]:window->second.width);
             }
         }
-        if(dc==0x10000000 || (context!=gui_.contexts.end() && context->second.display))return finish(static_cast<std::uint32_t>(gui_screen_area()[2]));
+        if(dc==0x10000000 || (context!=gui_.contexts.end() && (context->second.display || context->second.information)))return finish(static_cast<std::uint32_t>(gui_screen_area()[2]));
         if(context!=gui_.contexts.end()){
             const auto bitmap=gui_.bitmaps.find(context->second.bitmap);
             if(bitmap!=gui_.bitmaps.end())return finish(bitmap->second.width);
@@ -297,12 +298,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi_misc(GuestState& state,
         const auto index=d(2);if(index!=8 && index!=9 && index!=246 && index!=247)return fail(87);
         return finish(0);
     }
-    if(name=="SetVirtualResolution"){
-        // 全部為 0 時回到實體裝置值；其餘情況四個值都必須為正。之後 GetDeviceCaps 的 HORZRES／VERTRES／HORZSIZE／VERTSIZE 依此回報。
+    if(name=="SetVirtualResolution" || name=="NtGdiSetSizeDevice"){
         const auto context=gui_.contexts.find(arg(0));if(context==gui_.contexts.end())return fail(6);
-        std::array<std::int32_t,4> values{};for(unsigned i=0;i<4;++i)values[i]=static_cast<std::int32_t>(d(i+1));
-        const bool reset=std::all_of(values.begin(),values.end(),[](auto v){return v==0;});
-        if(!reset && std::any_of(values.begin(),values.end(),[](auto v){return v<=0;}))return fail(87);
+        const bool pixels_only=name=="NtGdiSetSizeDevice";
+        auto values=context->second.virtual_resolution;
+        auto changed=std::span(values).first(pixels_only?2U:4U);
+        for(std::size_t i=0;i<changed.size();++i)changed[i]=static_cast<std::int32_t>(arg(static_cast<unsigned>(i)+1));
+        const bool reset=!pixels_only && std::ranges::all_of(changed,[](auto v){return v==0;});
+        if(!reset && std::ranges::any_of(changed,[](auto v){return v<=0;}))return fail(87);
         context->second.virtual_resolution=values;return finish(1);
     }
     if(name=="GdiConvertToDevmodeW"){

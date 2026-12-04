@@ -11,6 +11,7 @@ namespace {
 using namespace certificate_detail;
 #include "certificate_names.inc"
 constexpr std::uint32_t eof=0x80093102,corrupt=0x80093103,large=0x80093104,badtag=0x8009310b;
+constexpr unsigned pkcs_ctl=37,spc_statement_type=2006,spc_sig_info=2130;
 struct Der {
     std::uint8_t tag;std::span<const std::uint8_t> encoded,content;std::size_t offset,header;
 };
@@ -55,10 +56,38 @@ std::string object_id(const Der& value){
     std::unique_ptr<ASN1_OBJECT,decltype(&ASN1_OBJECT_free)> oid(d2i_ASN1_OBJECT(nullptr,&cursor,static_cast<long>(value.encoded.size())),ASN1_OBJECT_free);
     if(!oid || cursor!=value.encoded.data()+value.encoded.size())throw CertificateError{corrupt};return oid_name(oid.get());
 }
-std::uint64_t time(const Der& value){
+std::uint64_t time(const Der& value,bool fractional=false){
     if(value.tag!=23 && value.tag!=24)throw CertificateError{badtag};const auto* cursor=value.encoded.data();
     std::unique_ptr<ASN1_TIME,decltype(&ASN1_TIME_free)> parsed(d2i_ASN1_TIME(nullptr,&cursor,static_cast<long>(value.encoded.size())),ASN1_TIME_free);
-    if(!parsed || cursor!=value.encoded.data()+value.encoded.size())throw CertificateError{corrupt};return certificate_time(parsed.get());
+    if(!parsed || cursor!=value.encoded.data()+value.encoded.size())throw CertificateError{corrupt};
+    auto ticks=certificate_time(parsed.get());
+    if(fractional && value.tag==24 && value.content.size()>15 && value.content[14]=='.'){
+        std::uint64_t scale=1000000;
+        for(std::size_t i=15;i<value.content.size() && scale;++i){
+            const auto digit=value.content[i];
+            if(digit<'0' || digit>'9')break;
+            ticks+=static_cast<unsigned>(digit-'0')*scale;
+            scale/=10;
+        }
+    }
+    return ticks;
+}
+struct CtlPrefix {
+    std::optional<Der> version,identifier,sequence;
+    Der usage,this_update;
+};
+CtlPrefix ctl_prefix(const std::vector<Der>& fields,std::size_t& index){
+    count(fields,3,9);
+    const auto optional=[&](unsigned type)->std::optional<Der>{
+        if(index<fields.size() && fields[index].tag==type)return fields[index++];
+        return std::nullopt;
+    };
+    const auto version=optional(2);
+    const auto usage=fields[index++];
+    const auto identifier=optional(4);
+    const auto sequence=optional(2);
+    if(fields.size()-index<2)throw CertificateError{corrupt};
+    return {version,identifier,sequence,usage,fields[index++]};
 }
 unsigned string_type(unsigned t){
     switch(t){case 4:return 2;case 18:return 3;case 19:return 4;case 20:return 5;case 21:return 6;case 22:return 7;case 25:return 8;case 26:return 9;case 27:return 10;case 28:return 11;case 30:return 12;case 12:return 13;default:return 1;}
@@ -74,11 +103,14 @@ std::u16string unicode_string(const Der& value,bool legacy){
 struct Decode {
     CertificatePacket packet;std::uint64_t base;std::uint32_t flags;
     std::function<std::uint64_t(const std::string&)> share;
+    std::optional<std::size_t> input_in_packet;
     Decode(bool small,std::uint64_t address,std::uint32_t f):packet(small),base(address),flags(f){}
     void raw(std::size_t field,const Der& value,bool whole=false){
         const auto bytes=whole?value.encoded:value.content;packet.put(field,bytes.size());
         if(!bytes.empty()){
-            if(flags&1)packet.put(field+packet.unit,base+value.offset+(whole?0:value.header),packet.unit);
+            const auto offset=value.offset+(whole?0:value.header);
+            if(input_in_packet)packet.point(field+packet.unit,*input_in_packet+offset);
+            else if(flags&1)packet.put(field+packet.unit,base+offset,packet.unit);
             else packet.point(field+packet.unit,packet.data(bytes));
         }
     }
@@ -115,6 +147,76 @@ struct Decode {
             if(fields.size()==3){tag(fields[1],1);if(fields[1].content.size()!=1 || (fields[1].content[0]!=0 && fields[1].content[0]!=255))throw CertificateError{corrupt};packet.put(at+unit,fields[1].content[0]?1:0);}
             tag(fields.back(),4);raw(at+2*unit,fields.back());
         }
+    }
+    void usage(std::size_t field,const Der& value){
+        const auto values=children(value);const auto unit=packet.unit;
+        packet.put(field,values.size());
+        if(values.empty())return;
+        const auto list=packet.reserve(values.size()*unit,unit);
+        packet.point(field+unit,list);
+        for(std::size_t i=0;i<values.size();++i)oid(list+i*unit,values[i]);
+    }
+    void attributes(std::size_t field,const Der& value){
+        const auto items=children(value,49);const auto unit=packet.unit;
+        packet.put(field,items.size());
+        if(items.empty())return;
+        const auto list=packet.reserve(items.size()*3*unit,unit);
+        packet.point(field+unit,list);
+        for(std::size_t i=0;i<items.size();++i){
+            const auto pair=children(items[i]);count(pair,2,2);
+            const auto entry=list+i*3*unit;
+            oid(entry,pair[0]);
+            const auto values=children(pair[1],49);
+            packet.put(entry+unit,values.size());
+            if(values.empty())continue;
+            const auto blobs=packet.reserve(values.size()*2*unit,unit);
+            packet.point(entry+2*unit,blobs);
+            for(std::size_t j=0;j<values.size();++j)raw(blobs+j*2*unit,values[j],true);
+        }
+    }
+    std::size_t ctl(const Der& root){
+        const auto fields=children(root);
+        const auto unit=packet.unit;
+        const CtlLayout abi(unit);
+        const auto field=packet.reserve(abi.size,unit);
+        std::size_t index=0;
+        const auto prefix=ctl_prefix(fields,index);
+        const auto at=[&](unsigned tag){return index<fields.size() && fields[index].tag==tag;};
+        const auto next=[&]()->const Der&{
+            if(index>=fields.size())throw CertificateError{corrupt};
+            return fields[index++];
+        };
+        if(prefix.version){
+            const auto version=reversed_integer(*prefix.version,true);
+            if(version.size()>4)throw CertificateError{large};
+            std::copy(version.begin(),version.end(),packet.bytes.begin()+static_cast<std::ptrdiff_t>(field));
+        }
+        usage(field+abi.usage,prefix.usage);
+        if(prefix.identifier)raw(field+abi.identifier,*prefix.identifier);
+        if(prefix.sequence)number_blob(field+abi.sequence,*prefix.sequence,false);
+        packet.put(field+abi.this_update,time(prefix.this_update,true),8);
+        if(at(23) || at(24))packet.put(field+abi.next_update,time(next(),true),8);
+        algorithm(field+abi.algorithm,next());
+        if(at(48)){
+            const auto items=children(next());
+            packet.put(field+abi.entries,items.size());
+            if(!items.empty()){
+                const auto list=packet.reserve(items.size()*4*unit,unit);
+                packet.point(field+abi.entries+unit,list);
+                for(std::size_t i=0;i<items.size();++i){
+                    const auto pair=children(items[i]);count(pair,1,2);
+                    const auto entry=list+i*4*unit;
+                    tag(pair[0],4);raw(entry,pair[0]);
+                    if(pair.size()==2)attributes(entry+2*unit,pair[1]);
+                }
+            }
+        }
+        if(at(160)){
+            const auto ext=children(next(),160);count(ext,1,1);
+            extensions(field+abi.extensions,ext[0]);
+        }
+        if(index!=fields.size())throw CertificateError{corrupt};
+        return field;
     }
     void signed_content(const Der& value){
         const auto items=children(value);count(items,3,3);tag(items[0],48);packet.reserve(8*packet.unit);raw(0,items[0],true);algorithm(2*packet.unit,items[1]);
@@ -189,24 +291,88 @@ struct Decode {
             for(std::size_t i=0;i<values.size();++i){const auto pair=children(values[i]);count(pair,2,2);oid(list+i*4*unit,pair[0]);alternate_entry(list+i*4*unit+unit,pair[1]);}break;}
         case 33:{const auto values=children(root);count(values,1,2);packet.reserve(3*unit);oid(0,values[0]);if(values.size()==2){const auto content=children(values[1],160);count(content,1,1);raw(unit,content[0],true);}break;}
         case 34:{const auto values=children(root);packet.reserve(2*unit);packet.put(0,values.size());if(!values.empty()){const auto list=packet.reserve(values.size()*2*unit,unit);packet.point(unit,list);for(std::size_t i=0;i<values.size();++i)raw(list+i*2*unit,values[i],true);}break;}
-        case 36:{const auto values=children(root);packet.reserve(2*unit);packet.put(0,values.size());if(!values.empty()){const auto list=packet.reserve(values.size()*unit,unit);packet.point(unit,list);for(std::size_t i=0;i<values.size();++i)oid(list+i*unit,values[i]);}break;}
+        case 36:case spc_statement_type:packet.reserve(2*unit);usage(0,root);break;
+        case pkcs_ctl:ctl(root);break;
         case 73:packet.reserve(unit);oid(0,root);break;
         case 74:packet.reserve(3*unit);algorithm(0,root);break;
+        case spc_sig_info:{
+            // SPC_SIGINFO 以 16 個 GUID 位元組包成 OCTET STRING，其餘欄位為無號 DWORD。
+            const auto values=children(root);count(values,7,7);tag(values[1],4);
+            if(values[1].content.size()!=16)throw CertificateError{corrupt};
+            packet.reserve(40);
+            const auto dword=[&](unsigned offset,const Der& value){
+                const auto bytes=reversed_integer(value,true);
+                if(bytes.size()>4)throw CertificateError{large};
+                std::copy(bytes.begin(),bytes.end(),packet.bytes.begin()+offset);
+            };
+            dword(0,values[0]);
+            std::copy(values[1].content.begin(),values[1].content.end(),packet.bytes.begin()+4);
+            for(unsigned i=0;i<5;++i)dword(20+4*i,values[2+i]);
+            break;
+        }
         default:throw CertificateError{2};
         }
     }
 };
 unsigned oid_kind(std::string_view oid){
-    constexpr std::pair<std::string_view,unsigned> table[]{{"2.5.29.15",14},{"2.5.29.19",15},{"2.5.29.17",12},{"2.5.29.18",12},{"2.5.29.7",12},{"2.5.29.8",12},{"2.5.29.14",25},{"2.5.29.35",31},{"2.5.29.37",36},{"1.3.6.1.5.5.7.1.1",32},{"1.3.6.1.5.5.7.1.11",32},{"1.3.6.1.4.1.311.2.1.14",5},{"1.2.840.10045.2.1",73},{"1.2.840.10045.4.3",74}};
+    constexpr std::pair<std::string_view,unsigned> table[]{{"2.5.29.15",14},{"2.5.29.19",15},{"2.5.29.17",12},{"2.5.29.18",12},{"2.5.29.7",12},{"2.5.29.8",12},{"2.5.29.14",25},{"2.5.29.35",31},{"2.5.29.37",36},{"1.3.6.1.5.5.7.1.1",32},{"1.3.6.1.5.5.7.1.11",32},{"1.3.6.1.4.1.311.2.1.14",5},{"1.2.840.10045.2.1",73},{"1.2.840.10045.4.3",74},
+        {"1.3.6.1.4.1.311.2.1.11",spc_statement_type},{"1.3.6.1.4.1.311.2.1.30",spc_sig_info},
+        {"1.3.6.1.4.1.311.10.1",pkcs_ctl}};
     for(auto [name,kind]:table)if(name==oid)return kind;return 0;
 }
 #include "certificate_encode.inc"
 }
+CertificatePacket certificate_detail::certificate_ctl_packet(bool x86,std::uint64_t message,
+                                                              std::span<const std::uint8_t> encoded,
+                                                              std::span<const std::uint8_t> content,std::uint64_t store){
+    const auto root=take(content);
+    if(root.encoded.size()!=content.size())throw CertificateError{corrupt};
+    Decode decode(x86,0,0);
+    auto& packet=decode.packet;
+    const auto unit=packet.unit;
+    packet.reserve(8*unit);
+    packet.put(0,0x10001U);
+    packet.point(unit,packet.data(encoded));
+    packet.put(2*unit,encoded.size());
+    packet.put(4*unit,store,unit);
+    packet.put(5*unit,message,unit);
+    const auto content_at=packet.data(content);
+    packet.point(6*unit,content_at);
+    packet.put(7*unit,content.size());
+    decode.input_in_packet=content_at;
+    const auto info_at=decode.ctl(root);
+    packet.point(3*unit,info_at);
+    return std::move(packet);
+}
+CtlDescription certificate_detail::describe_ctl(std::span<const std::uint8_t> content){
+    const auto root=take(content);
+    if(root.encoded.size()!=content.size())throw CertificateError{corrupt};
+    std::size_t index=0;
+    const auto fields=children(root);
+    const auto prefix=ctl_prefix(fields,index);
+    CtlDescription description;
+    for(const auto& oid:children(prefix.usage))description.usages.push_back(object_id(oid));
+    std::sort(description.usages.begin(),description.usages.end());
+    if(prefix.identifier)description.identifier.assign(prefix.identifier->content.begin(),prefix.identifier->content.end());
+    description.this_update=time(prefix.this_update,true);
+    if(index<fields.size() && (fields[index].tag==23 || fields[index].tag==24))
+        description.next_update=time(fields[index],true);
+    return description;
+}
+std::vector<std::uint8_t> WindowsServices::encode_certificate_ctl(GuestMemory& memory,std::uint64_t pointer){
+    Encode encoder{memory,x86_?4U:8U,0,[&](std::uint64_t at){return read_ansi(memory,at,65536);}};
+    return encoder.encode(pkcs_ctl,pointer);
+}
 std::span<const WindowsServiceDescriptor> certificate_decode_service_descriptors(){
-    static constexpr WindowsServiceDescriptor table[]{{"crypt32.dll","CryptHashPublicKeyInfo",7},{"crypt32.dll","CryptDecodeObject",7},{"crypt32.dll","CryptDecodeObjectEx",8},{"crypt32.dll","CryptEncodeObject",5},{"crypt32.dll","CryptEncodeObjectEx",7}};return table;
+    static constexpr WindowsServiceDescriptor table[]{{"crypt32.dll","CryptHashPublicKeyInfo",7},{"crypt32.dll","CryptDecodeObject",7},{"crypt32.dll","CryptDecodeObjectEx",8},{"crypt32.dll","CryptEncodeObject",5},{"crypt32.dll","CryptEncodeObjectEx",7},
+        {"wintrust.dll","WVTAsn1SpcStatementTypeEncode",5},{"wintrust.dll","WVTAsn1SpcStatementTypeDecode",7},
+        {"wintrust.dll","WVTAsn1SpcSigInfoEncode",5},{"wintrust.dll","WVTAsn1SpcSigInfoDecode",7}};return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_certificate_decode(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
-    using namespace certificate_detail;const WindowsCall call(state,memory,service);const bool ex=service.symbol.ends_with("Ex"),encode=service.symbol.starts_with("CryptEncode");const unsigned unit=x86_?4:8;const auto bits=static_cast<std::uint8_t>(unit*8);
+    using namespace certificate_detail;const WindowsCall call(state,memory,service);
+    const bool named_spc=service.family=="wintrust.dll";
+    const bool ex=service.symbol.ends_with("Ex"),encode=named_spc?service.symbol.ends_with("Encode"):service.symbol.starts_with("CryptEncode");
+    const unsigned unit=x86_?4:8;const auto bits=static_cast<std::uint8_t>(unit*8);
     const auto flags=static_cast<std::uint32_t>(encode?(ex?call(3):0):call(4)),encoding=static_cast<std::uint32_t>(call(0));
     const auto out=call(encode?(ex?5:3):(ex?6:5)),length=call(encode?(ex?6:4):(ex?7:6)),parameters=ex?call(encode?4:5):0;
     const auto finish=[&](std::uint64_t result){call.return_to(state,result);return std::optional<std::uint32_t>{};};
@@ -224,14 +390,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_certificate_decode(GuestSta
             if(call(5)){if(capacity<digest.size())throw CertificateError{234};memory.write(GuestAddress{call(5)},digest);}
             return finish(1);
         }
-        if(!call(1) || !(encoding&0x10001U) || (encoding&~0x10001U))throw CertificateError{87};
+        if(!named_spc && (!call(1) || !(encoding&0x10001U) || (encoding&~0x10001U)))throw CertificateError{87};
         if(flags&~(encode?0xf0028008U:ex?0x2000800fU:0x2000000fU))throw CertificateError{50};
         if(!length && !(flags&0x8000))throw CertificateError{87};if((flags&0x8000) && !out)throw CertificateError{87};
         if(length)memory.check(GuestAddress{length},4,Access::Write);
         if(flags&0x8000){memory.check(GuestAddress{out},unit,Access::Write);memory.store(GuestAddress{out},bits,0);}
-        const auto name=call(1)<=65535?"#"+std::to_string(call(1)):"s:"+read_ansi(memory,call(1),1024);
+        // WinTrust 的具名入口已有固定型別。只有 CryptoAPI 泛用入口依型別查登錄的 OID 函式。
+        const auto name=named_spc?std::string{}:call(1)<=65535?"#"+std::to_string(call(1)):"s:"+read_ansi(memory,call(1),1024);
         const auto setname=encode?(ex?"cryptdllencodeobjectex":"cryptdllencodeobject"):(ex?"cryptdlldecodeobjectex":"cryptdlldecodeobject");
-        for(const auto& [handle,set]:runtime_.certificates.oid_sets){(void)handle;if(set.name!=setname)continue;
+        if(!named_spc)for(const auto& [handle,set]:runtime_.certificates.oid_sets){(void)handle;if(set.name!=setname)continue;
             for(const auto& function:set.functions)if(function.oid==name && function.encoding==(encoding&65535U)){
                 std::vector<std::uint64_t> args;for(unsigned i=0;i<(encode?(ex?7U:5U):(ex?8U:7U));++i)args.push_back(call(i));
                 start_callbacks(state,memory,{{function.address,std::move(args)}},Continuation::ReturnCallback);return std::nullopt;
@@ -252,7 +419,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_certificate_decode(GuestSta
                 }catch(...){(void)free_heap(memory,scratch,state);throw;}return std::nullopt;
             }
         }
-        const auto kind=call(1)<=65535?static_cast<unsigned>(call(1)):oid_kind(name.substr(2));if(!kind)throw CertificateError{2};
+        const auto kind=named_spc?(service.symbol.starts_with("WVTAsn1SpcSigInfo")?spc_sig_info:spc_statement_type):
+            call(1)<=65535?static_cast<unsigned>(call(1)):oid_kind(name.substr(2));
+        if(!kind)throw CertificateError{2};
         CertificatePacket packet(x86_);
         if(encode){Encode encoder{memory,unit,flags,[&](std::uint64_t at){return read_ansi(memory,at,65536);}};packet.bytes=encoder.encode(kind,call(2));}
         else {

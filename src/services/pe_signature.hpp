@@ -18,6 +18,7 @@ struct StrongSignaturePolicy {
     std::vector<std::pair<std::string,std::uint32_t>> key_lengths;
     std::uint32_t revocation_flags{};
 };
+bool strong_signature_matches(const StrongSignaturePolicy&,int key_type,int key_bits,int digest_type);
 struct AuthenticodeOptions {
     std::optional<std::uint32_t> signature_index;
     std::optional<StrongSignaturePolicy> strong_policy;
@@ -25,7 +26,7 @@ struct AuthenticodeOptions {
     // 額外的程式碼簽章專用根，不傳入時間戳鏈。
     std::string_view code_signing_roots;
 };
-struct TrustVerification {std::vector<std::uint8_t> issuer,serial,signature;std::string hash_oid,encryption_oid;std::vector<TrustAttribute> authenticated_attributes,unauthenticated_attributes;std::uint32_t status{0x800b0100U};std::string reason;std::vector<TrustCertificate> certificates;std::uint64_t verify_time{};std::uint32_t signature_count{},verified_signature_index{};};
+struct TrustVerification {std::vector<std::uint8_t> issuer,serial,signature;std::string hash_oid,encryption_oid;std::vector<TrustAttribute> authenticated_attributes,unauthenticated_attributes;std::uint32_t status{0x800b0100U};std::string reason;std::vector<TrustCertificate> certificates;std::uint64_t verify_time{};std::uint32_t signature_count{},verified_signature_index{};bool signature_valid{};};
 // roots 為空時僅使用內建 Microsoft 公開根；Windows 呼叫端另傳入 Sandbox 根，不使用宿主信任來源。
 TrustVerification verify_authenticode(std::span<const std::uint8_t>,std::string_view roots={},const AuthenticodeOptions& options={});
 TrustVerification verify_catalog(std::span<const std::uint8_t>,std::span<const std::uint8_t> member_hash,std::string_view roots={},const AuthenticodeOptions& options={});

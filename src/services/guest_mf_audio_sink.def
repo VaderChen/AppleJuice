@@ -1,0 +1,8 @@
+LIBRARY applejuice-mf-audio-sink.dll
+EXPORTS
+    MFCreateAC3MediaSink
+    MFCreateADTSMediaSink
+    MFCreateMP3MediaSink
+    MFCreate3GPMediaSink
+    MFCreateFMPEG4MediaSink
+    MFCreateMPEG4MediaSink

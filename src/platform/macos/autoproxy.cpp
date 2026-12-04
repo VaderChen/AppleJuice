@@ -1,17 +1,23 @@
 #include "x64arm/autoproxy.hpp"
+#include "x64arm/crypto.hpp"
+#include "autoproxy_cache.hpp"
 #include <CFNetwork/CFNetwork.h>
 #include <SystemConfiguration/SystemConfiguration.h>
 #include <SystemConfiguration/SCDynamicStoreCopyDHCPInfo.h>
 #include <netdb.h>
+#include <ifaddrs.h>
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <vector>
 
 namespace x64arm {
 namespace {
+using namespace autoproxy;
 template<class T> struct Owned {
     T value{};
     ~Owned(){if(value)CFRelease(value);}
@@ -20,6 +26,97 @@ std::string string(CFStringRef value){
     if(!value)return {};
     std::vector<char> bytes(static_cast<std::size_t>(CFStringGetMaximumSizeForEncoding(CFStringGetLength(value),kCFStringEncodingUTF8)+1));
     return CFStringGetCString(value,bytes.data(),static_cast<CFIndex>(bytes.size()),kCFStringEncodingUTF8)?std::string(bytes.data()):std::string{};
+}
+void hash_field(CryptoHash& hash,std::string_view value){
+    const auto size=static_cast<std::uint64_t>(value.size());
+    hash.update({reinterpret_cast<const std::uint8_t*>(&size),sizeof(size)});
+    hash.update({reinterpret_cast<const std::uint8_t*>(value.data()),value.size()});
+}
+CacheKey digest(CryptoHash& hash){
+    CacheKey key{};const auto result=hash.digest();
+    std::copy_n(result.begin(),key.size(),key.begin());return key;
+}
+CacheKey network_key(){
+    CryptoHash hash("SHA256",false,{});
+    ifaddrs* interfaces=nullptr;
+    if(::getifaddrs(&interfaces)==0){
+        const std::unique_ptr<ifaddrs,decltype(&::freeifaddrs)> owner(interfaces, ::freeifaddrs);
+        std::set<std::string> addresses;
+        for(const auto* item=interfaces;item;item=item->ifa_next){
+            if(!item->ifa_addr || (item->ifa_addr->sa_family!=AF_INET && item->ifa_addr->sa_family!=AF_INET6))continue;
+            char name[NI_MAXHOST]{};
+            if(!::getnameinfo(item->ifa_addr,item->ifa_addr->sa_len,name,sizeof(name),nullptr,0,NI_NUMERICHOST))
+                addresses.emplace(std::string(item->ifa_name)+":"+name);
+        }
+        for(const auto& address:addresses)hash_field(hash,address);
+    }
+    for(const auto entity:{kSCEntNetIPv4,kSCEntNetIPv6,kSCEntNetDNS}){
+        const Owned<CFStringRef> path{SCDynamicStoreKeyCreateNetworkGlobalEntity(nullptr,kSCDynamicStoreDomainState,entity)};
+        const Owned<CFPropertyListRef> value{path.value?SCDynamicStoreCopyValue(nullptr,path.value):nullptr};
+        if(!value.value || CFGetTypeID(value.value)!=CFDictionaryGetTypeID())continue;
+        const auto dictionary=static_cast<CFDictionaryRef>(value.value);
+        for(const auto field:{kSCDynamicStorePropNetPrimaryInterface,kSCPropNetIPv4Router,kSCPropNetIPv6Router,kSCPropNetDNSSearchDomains,kSCPropNetDNSServerAddresses}){
+            const auto element=CFDictionaryGetValue(dictionary,field);
+            if(!element)continue;
+            hash_field(hash,string(field));
+            if(CFGetTypeID(element)==CFStringGetTypeID())hash_field(hash,string(static_cast<CFStringRef>(element)));
+            else if(CFGetTypeID(element)==CFArrayGetTypeID()){
+                const auto array=static_cast<CFArrayRef>(element);
+                for(CFIndex i=0;i<CFArrayGetCount(array);++i){
+                    const auto text=CFArrayGetValueAtIndex(array,i);
+                    if(text && CFGetTypeID(text)==CFStringGetTypeID())hash_field(hash,string(static_cast<CFStringRef>(text)));
+                }
+            }
+        }
+    }
+    return digest(hash);
+}
+CacheKey request_key(const AutoProxyInput& input,std::string_view url){
+    CryptoHash hash("SHA256",false,{});
+    hash_field(hash,url);
+    hash_field(hash,input.http.certificate_roots);
+    hash_field(hash,input.http.certificate_authorities);
+    hash_field(hash,std::to_string(input.http.certificate_exceptions));
+    hash_field(hash,std::to_string(input.http.secure_protocols));
+    return digest(hash);
+}
+std::optional<Clock::time_point> expiry(const HttpResult& response,bool discovered,bool shared){
+    std::optional<std::uint64_t> maximum;
+    std::uint64_t age=0;
+    const auto lower=[](std::string value){for(auto& c:value)if(c>='A' && c<='Z')c=static_cast<char>(c-'A'+'a');return value;};
+    const auto trim=[](std::string_view value){
+        const auto first=value.find_first_not_of(" \t"),last=value.find_last_not_of(" \t");
+        return first==value.npos?std::string_view{}:value.substr(first,last-first+1);
+    };
+    const auto integer=[](std::string_view text)->std::optional<std::uint64_t>{
+        if(text.size()>=2 && text.front()=='"' && text.back()=='"')text=text.substr(1,text.size()-2);
+        std::uint64_t value=0;const auto parsed=std::from_chars(text.data(),text.data()+text.size(),value);
+        if(parsed.ec!=std::errc{} || parsed.ptr!=text.data()+text.size())return {};
+        return value;
+    };
+    for(const auto& [raw_name,raw_value]:response.headers){
+        const auto name=lower(raw_name);
+        if(name=="set-cookie" || name=="vary")return {};
+        if(name=="age")age=std::max(age,integer(trim(raw_value)).value_or(0));
+        if(name=="pragma" && lower(raw_value).find("no-cache")!=std::string::npos)return {};
+        if(name!="cache-control")continue;
+        const auto value=lower(raw_value);
+        std::string_view directives=value;
+        for(;;){
+            const auto comma=directives.find(',');const auto directive=trim(directives.substr(0,comma));
+            const auto split=directive.find('=');const auto key=trim(directive.substr(0,split));
+            if(key=="no-store" || key=="no-cache" || (key=="private" && shared))return {};
+            if(key=="max-age" && split!=directive.npos){
+                const auto limit=integer(trim(directive.substr(split+1)));if(!limit)return {};
+                maximum=maximum?std::min(*maximum,*limit):*limit;
+            }
+            if(comma==directives.npos)break;
+            directives.remove_prefix(comma+1);
+        }
+    }
+    const auto duration=std::min<std::uint64_t>(maximum.value_or(discovered?900:0),86400);
+    if(age>=duration)return {};
+    return Clock::now()+std::chrono::seconds(duration-age);
 }
 std::string javascript_string(const std::string& value){
     constexpr char digits[]="0123456789abcdef";std::string quoted="\"";
@@ -67,23 +164,50 @@ public:
     void cancel()noexcept override{state_->cancel.store(true);}
 };
 void evaluate(State& state,AutoProxyInput input){
-    if(input.detect_flags)state.result.script_url=discover(input.detect_flags);
+    const bool service=!input.cache.process && !input.cache.session;
+    const bool reusable=!input.cache.directory.empty() && !(input.flags&(service?0x100000U:0x80000U)) && !(service && input.auto_logon);
+    Cache cache(input.cache);
+    const auto network=input.cache.directory.empty()?CacheKey{}:network_key();
+    const auto generation=cache.revision();
+    const auto aborted=[&]{
+        if(!state.cancel.load() && (!service || cache.revision().discard==generation.discard))return false;
+        state.result.error=12017;return true;
+    };
+    if(input.detect_flags){
+        CacheKey key{};key[0]=static_cast<std::uint8_t>(input.detect_flags);
+        const auto saved=reusable?cache.read(CacheKind::Discovery,network,key,generation,Clock::now()):std::optional<std::string>{};
+        state.result.script_url=saved?*saved:discover(input.detect_flags);
+        if(aborted())return;
+        if(reusable && !saved && !state.result.script_url.empty())
+            cache.store(CacheKind::Discovery,network,key,state.result.script_url,generation,Clock::now()+std::chrono::minutes(15));
+    }
+    const bool discovered=!state.result.script_url.empty();
     if(state.result.script_url.empty())state.result.script_url=input.script_url;
     if(state.result.script_url.empty()){state.result.error=12180;return;}
     if(input.discovery_only)return;
     if(!valid_url(state.result.script_url)){state.result.error=12006;return;}
     if(!valid_url(input.target_url)){state.result.error=12005;return;}
-    input.http.url=state.result.script_url;input.http.method="GET";
-    const auto request=start_native_http(std::move(input.http));if(!request){state.result.error=50;return;}
-    while(!request->done()){if(state.cancel.load()){request->cancel();state.result.error=12017;return;}std::this_thread::sleep_for(std::chrono::milliseconds(5));}
-    auto response=request->take();
-    if(response.error || response.status!=200){state.result.error=response.status==401 || response.status==407?12015:12167;return;}
-    if(state.cancel.load()){state.result.error=12017;return;}
+    const auto kind=discovered?CacheKind::DiscoveredScript:CacheKind::HttpScript;
+    const auto key=reusable?request_key(input,state.result.script_url):CacheKey{};
+    auto saved=reusable?cache.read(kind,network,key,generation,Clock::now()):std::optional<std::string>{};
+    std::optional<Clock::time_point> expires;
+    std::string source;
+    if(saved)source=std::move(*saved);
+    else {
+        input.http.url=state.result.script_url;input.http.method="GET";
+        const auto request=start_native_http(std::move(input.http));if(!request){state.result.error=50;return;}
+        while(!request->done()){if(state.cancel.load()){request->cancel();state.result.error=12017;return;}std::this_thread::sleep_for(std::chrono::milliseconds(5));}
+        auto response=request->take();
+        if(aborted())return;
+        if(response.error || response.status!=200){state.result.error=response.status==401 || response.status==407?12015:12167;return;}
+        if(reusable)expires=expiry(response,discovered,service);
+        source.assign(response.body.begin(),response.body.end());
+    }
+    const auto script_bytes=source.size();
     if(input.flags&8){const auto begin=input.target_url.find("://");if(begin!=input.target_url.npos){const auto end=input.target_url.find_first_of("/?#",begin+3);for(auto i=begin+3;i<(end==input.target_url.npos?input.target_url.size():end);++i)if(input.target_url[i]>='A' && input.target_url[i]<='Z')input.target_url[i]+=32;}}
     Owned<CFURLRef> target{CFURLCreateWithBytes(nullptr,reinterpret_cast<const UInt8*>(input.target_url.data()),static_cast<CFIndex>(input.target_url.size()),kCFStringEncodingUTF8,nullptr)};
     if(!target.value){state.result.error=12005;return;}
     Owned<CFStringRef> target_host{CFURLCopyHostName(target.value)};
-    std::string source(response.body.begin(),response.body.end());
     // CFNetwork 會省略 HTTPS URL 路徑；WinHTTP 的 PAC 則須收到客體交付的完整 URL。
     source+="\n;(function(){var original=FindProxyForURL;FindProxyForURL=function(){return original("+javascript_string(input.target_url)+","+javascript_string(string(target_host.value))+");};})();\n";
     Owned<CFStringRef> script{CFStringCreateWithBytes(nullptr,reinterpret_cast<const UInt8*>(source.data()),static_cast<CFIndex>(source.size()),kCFStringEncodingUTF8,false)};
@@ -96,6 +220,7 @@ void evaluate(State& state,AutoProxyInput input){
     Owned<CFURLRef> parser_target{CFURLCreateWithBytes(nullptr,reinterpret_cast<const UInt8*>(parser_url.data()),static_cast<CFIndex>(parser_url.size()),kCFStringEncodingUTF8,nullptr)};
     if(!parser_target.value){state.result.error=12005;return;}
     Owned<CFArrayRef> proxies{CFNetworkCopyProxiesForAutoConfigurationScript(script.value,parser_target.value,&error)};Owned<CFErrorRef> owned_error{error};
+    if(aborted())return;
     if(!proxies.value){state.result.error=12166;return;}
     bool legacy_finished=false;
     if(CFArrayGetCount(proxies.value)>8192){state.result.error=8;return;}
@@ -112,6 +237,7 @@ void evaluate(State& state,AutoProxyInput input){
         if(!legacy_finished && scheme!=4){if(!state.result.proxy.empty())state.result.proxy+=';';state.result.proxy+=(host.find(':')!=host.npos?"["+host+"]":host)+":"+std::to_string(number);}
     }
     if(state.result.entries.empty())state.result.error=12178;
+    else if(expires)cache.store(kind,network,key,std::string_view(source).substr(0,script_bytes),generation,*expires);
 }
 }
 std::shared_ptr<NativeAutoProxy> start_native_autoproxy(AutoProxyInput input){
@@ -120,5 +246,12 @@ std::shared_ptr<NativeAutoProxy> start_native_autoproxy(AutoProxyInput input){
         try{evaluate(*state,std::move(input));}catch(...){state->result.error=8;}
         state->done.store(true,std::memory_order_release);
     }).detach();return task;
+}
+std::uint32_t reset_native_autoproxy(const std::string& directory,std::uint32_t flags){
+    Cache cache(AutoProxyCacheScope{directory});
+    return cache.reset(flags,network_key(),Clock::now())?0U:12178U;
+}
+void close_native_autoproxy_session(const AutoProxyCacheScope& scope)noexcept{
+    Cache cache(scope,false);cache.close_session();
 }
 }

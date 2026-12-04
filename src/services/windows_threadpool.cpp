@@ -1,4 +1,7 @@
 #include "x64arm/windows_services.hpp"
+#include "x64arm/security_descriptor.hpp"
+#include "registry_native_status.hpp"
+#include "service_callback_task.hpp"
 #include <algorithm>
 #include <array>
 #include <deque>
@@ -30,6 +33,31 @@ constexpr std::uint32_t status_slots=1024;
 // stack_reserve／stack_commit 為 0 時沿用程序映像的堆疊大小（SetThreadpoolStackInformation 之前的預設值）。
 struct PoolDefinition {std::uint32_t minimum{},maximum{64};bool closed{};std::uint64_t stack_reserve{},stack_commit{};};
 std::uint64_t add_ticks(std::uint64_t a,std::uint64_t b){return b>UINT64_MAX-a?UINT64_MAX:a+b;}
+
+using WnfType=std::optional<std::array<std::uint8_t,16>>;
+struct WnfSnapshot {
+    WnfType type;
+    std::vector<std::uint8_t> data;
+    std::uint32_t stamp{};
+};
+struct WnfName {
+    WnfSnapshot value;
+    std::vector<std::uint8_t> security;
+    std::uint32_t maximum{};
+    bool system_owned{};
+};
+struct WnfSubscription {
+    std::uint64_t name{},callback{},context{},running{},retry_at{};
+    std::uint32_t group{};
+    bool pending{},queued{},closed{};
+};
+struct WnfManager {
+    std::map<std::uint64_t,WnfName> names;
+    std::map<std::uint64_t,WnfSubscription> subscriptions;
+    std::set<std::uint32_t> active_groups;
+    std::uint32_t next_name{},next_group{1};
+    bool has_pending{};
+};
 }
 struct ThreadpoolState {
     std::map<std::uint64_t,PoolDefinition> pools;
@@ -42,7 +70,9 @@ struct ThreadpoolState {
     std::uint64_t port{};
     // 原生 I/O 回呼的 IO_STATUS_BLOCK 區（程序 heap，第一個原生 TP_IO 建立時配置，程序結束前保留）與使用中位元。
     std::uint64_t status_blocks{};std::array<std::uint64_t,status_slots/64> status_used{};
+    std::optional<WnfManager> wnf;
 };
+#include "windows_wnf.inc"
 bool WindowsServices::threadpool_worker_reserved(std::uint64_t worker) const {
     return threadpool_ && threadpool_->worker_owners.contains(worker);
 }
@@ -91,12 +121,22 @@ bool WindowsServices::prepare_long_callback_worker(const GuestState& state,Guest
     return true;
 }
 bool WindowsServices::threadpool_callbacks_pending(std::uint64_t handle) const {
-    if(!threadpool_)return false;const auto found=threadpool_->objects.find(handle);
+    if(!threadpool_)return false;
+    if(threadpool_->wnf){
+        const auto sub=threadpool_->wnf->subscriptions.find(handle);
+        if(sub!=threadpool_->wnf->subscriptions.end())return sub->second.running!=0;
+    }
+    const auto found=threadpool_->objects.find(handle);
     // I/O 物件另計已開始但尚未完成的操作：完成後一定會排入回呼（含取消後的 ERROR_OPERATION_ABORTED）。
     return found!=threadpool_->objects.end() && (!found->second.pending.empty() || found->second.associated || found->second.started);
 }
 std::uint64_t WindowsServices::threadpool_next_deadline() const {
     std::uint64_t next=UINT64_MAX;if(!threadpool_)return next;
+    if(threadpool_->wnf && threadpool_->wnf->has_pending)
+        for(const auto& [handle,sub]:threadpool_->wnf->subscriptions){
+            (void)handle;
+            if(sub.pending && !sub.closed && sub.retry_at>runtime_.clock_ticks)next=std::min(next,sub.retry_at);
+        }
     // 單一池額滿不能遮住其他池的 timer／wait deadline；佇列額滿者待回呼釋出後再重試。
     for(const auto& [handle,object]:threadpool_->objects){(void)handle;if(object.armed && !object.closed && object.pending.size()<65536)next=std::min(next,object.absolute_due?runtime_.system_deadline(object.absolute_due):object.deadline);}
     return next;
@@ -124,6 +164,7 @@ bool WindowsServices::cleanup_threadpool_callback(GuestState& state,GuestMemory&
 }
 void WindowsServices::poll_threadpool(GuestMemory& memory){
     if(!threadpool_)return;collect_threadpools();auto& pool=*threadpool_;const auto saved_error=last_error_;
+    if(pool.wnf && pool.wnf->has_pending)poll_wnf(memory);
     for(auto& [handle,object]:pool.objects){
         (void)handle;if(!object.armed || object.closed)continue;
         if(object.absolute_due)object.deadline=runtime_.system_deadline(object.absolute_due);

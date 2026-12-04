@@ -5,7 +5,13 @@
 // - CryptFindLocalizedName：系統憑證存放區與存放區位置的顯示名稱。
 // - CryptMemAlloc／CryptMemRealloc／CryptMemFree：與 crypt32 輸出（CRYPT_*_ALLOC_FLAG）相同使用 LocalAlloc 系列。
 if(symbol=="CryptFindOIDInfo" || symbol=="CryptEnumOIDInfo" || symbol=="CertOIDToAlgId" || symbol=="CertAlgIdToOID" || symbol=="CryptFindLocalizedName" ||
-   symbol=="CryptMemAlloc" || symbol=="CryptMemRealloc" || symbol=="CryptMemFree"){
+   symbol=="CryptMemAlloc" || symbol=="CryptMemRealloc" || symbol=="CryptMemFree" || symbol=="WTHelperGetKnownUsages"){
+    if(symbol=="WTHelperGetKnownUsages" && u32(0)!=1){
+        if(u32(0)!=2 || !arg(1))throw CertificateError{87};
+        const GuestAddress output{arg(1)};memory.check(output,unit,Access::Write);
+        if(const auto old=memory.load(output,bits);old && nested_service(state,memory,"kernel32.dll","LocalFree",{old}))throw CertificateError{87};
+        memory.store(output,bits,0);arg.return_to(state,1);return std::nullopt;
+    }
     struct OidEntry {const char* oid;const char16_t* name;std::uint32_t group,value;std::array<std::uint32_t,3> extra;const char16_t* cng;const char16_t* cng_extra;};
     static constexpr std::uint32_t md2=0x8001,md4=0x8002,md5=0x8003,sha1=0x8004,sha256=0x800c,sha384=0x800d,sha512=0x800e,rsa_sign=0x2400,rsa_keyx=0xa400,dss=0x2200,ecdsa=0x2203;
     static constexpr OidEntry table[]{
@@ -115,6 +121,17 @@ if(symbol=="CryptFindOIDInfo" || symbol=="CryptEnumOIDInfo" || symbol=="CertOIDT
         result=0;if(arg(0))if(const auto i=certificate_localized_name_index(read_utf16(memory,GuestAddress{arg(0)},256))){
             if(!crypt_localized_names_[*i]){crypt_localized_names_[*i]=runtime_allocate(memory,utf16_bytes(std::u16string(certificate_localized_names[*i].second)),0,2);if(!crypt_localized_names_[*i])throw CertificateError{8};}
             result=crypt_localized_names_[*i];}
+    }else if(symbol=="WTHelperGetKnownUsages"){
+        if(!arg(1))throw CertificateError{87};
+        const GuestAddress output{arg(1)};memory.check(output,unit,Access::Write);
+        const auto base=table_base();CertificatePacket packet(x86_);
+        for(std::size_t i=0;i<count;++i)if(list[i].group==7)packet.put(packet.reserve(unit),base+i*entry_size,unit);
+        packet.reserve(unit); // NULL 結尾，OID 項目本身繼續由程序共用表持有。
+        const auto usages=nested_service(state,memory,"kernel32.dll","LocalAlloc",{0,packet.bytes.size()});
+        if(!usages)throw CertificateError{8};
+        try{memory.write(GuestAddress{usages},packet.bytes);memory.store(output,bits,usages);}
+        catch(...){(void)nested_service(state,memory,"kernel32.dll","LocalFree",{usages});throw;}
+        result=1;
     }else if(symbol=="CryptMemAlloc")result=nested_service(state,memory,"kernel32.dll","LocalAlloc",{0,arg(0)});
     else if(symbol=="CryptMemRealloc")result=arg(0)?nested_service(state,memory,"kernel32.dll","LocalReAlloc",{arg(0),arg(1),2}):nested_service(state,memory,"kernel32.dll","LocalAlloc",{0,arg(1)});
     else if(symbol=="CryptMemFree"){if(arg(0))(void)nested_service(state,memory,"kernel32.dll","LocalFree",{arg(0)});arg.return_to(state,0);return std::nullopt;}

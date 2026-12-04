@@ -4,11 +4,26 @@ else if(name.starts_with("V_")){
         out(arg(2));if(!item->result_object){
             if(item->identifier==1 || item->identifier==3){require(item->identifier==3?video::hardware_encode_supported(video::Codec::H264):video::hardware_decode_supported(video::Codec::H264),0xc00d3704U);const auto p=make(mf::Transform);auto transform=object(p,mf::Transform);transform->identifier=item->identifier;transform->attribute_store=make(mf::Attributes);transform->input_attributes=make(mf::Attributes);transform->output_attributes=make(mf::Attributes);set(*object(transform->attribute_store,mf::Attributes),mf::MF_TRANSFORM_ASYNC,value32(1));item->result_object=p;}
             else if(item->identifier==2)item->result_object=source_create(*item);
-            else if(item->identifier==4 || item->identifier==5)throw Failure{0x80004001U}; // sink 只在 Media Session 拓撲內啟用，尚未提供獨立 IMFMediaSink。
+            else if(item->identifier==4)throw Failure{0x80004001U}; // Sample Grabber 由既有 Media Session 拓撲啟用。
             else throw Failure{invalid};
         }query(item->result_object,guid(arg(1)),arg(2));
-    }else if(name=="V_DetachObject"){release(item->result_object);item->result_object=0;}
-    else if(name=="V_ShutdownObject"){if(item->identifier==4 && !item->closed){item->closed=true;if(item->callback)callbacks.push_back({foreign_method(item->callback,mf::sink_shutdown),{item->callback}});}if(item->result_object){if(bridge.objects.contains(item->result_object)){auto target=entry(item->result_object).object;if(!target->closed)object_shutdown(target);}release(item->result_object);item->result_object=0;}}
+    }else if(name=="V_DetachObject"){
+        ++item->generation;
+        release(std::exchange(item->result_object,0));
+    }else if(name=="V_ShutdownObject"){
+        ++item->generation;
+        if(item->identifier==4 && !item->closed){item->closed=true;if(item->callback)callbacks.push_back({foreign_method(item->callback,mf::sink_shutdown),{item->callback}});}
+        if(const auto pointer=std::exchange(item->result_object,0)){
+            if(bridge.objects.contains(pointer)){
+                auto target=entry(pointer).object;
+                if(!target->closed)object_shutdown(target);
+            }else if(item->identifier==mf::audio_renderer_activation || item->identifier==mf::video_renderer_activation){
+                // 獨立接收端的 IMFMediaSink::Shutdown，與引用回收同一個續行執行。
+                callbacks.push_back({foreign_method(pointer,11),{pointer}});
+            }
+            release(pointer);
+        }
+    }
 }else if(name.starts_with("Z_")){
     require(item->kind==mf::Transform,no_interface);
     if(name=="Z_Shutdown")object_shutdown(item);
@@ -141,14 +156,26 @@ else if(name.starts_with("V_")){
     else if(name=="L_SetCurrentPosition"){
         require(source->file_source!=nullptr,0xc00d36b2U);require(!item->request_pending && !item->file_read_active,0xc00d36b2U);require(guid(arg(1))==Guid{},0xc00d36c5U);
         const auto position=read_value(arg(2));require(position.type==20 && std::bit_cast<std::int64_t>(position.scalar)>=0);
-        const auto& wave=source->file_source->wave;const auto frame=static_cast<__uint128_t>(position.scalar)*wave.format.rate/10000000U;
-        item->read_frames=static_cast<std::uint64_t>(std::min<__uint128_t>(frame,wave.bytes/wave.format.align));
+        if(source->file_source->movie){
+            const auto& samples=source->file_source->movie->tracks.front().samples;
+            const auto time=std::bit_cast<std::int64_t>(position.scalar);
+            auto next=std::upper_bound(samples.begin(),samples.end(),time,[](std::int64_t value,const auto& sample){return value<sample.time;});
+            if(next!=samples.end() || time<source->file_source->movie->duration){
+                if(next!=samples.begin())--next;
+                while(next!=samples.begin() && !next->key)--next;
+            }
+            item->read_frames=static_cast<std::uint64_t>(next-samples.begin());
+        }else{
+            const auto& wave=source->file_source->wave;const auto frame=static_cast<__uint128_t>(position.scalar)*wave.format.rate/10000000U;
+            item->read_frames=static_cast<std::uint64_t>(std::min<__uint128_t>(frame,wave.bytes/wave.format.align));
+        }
     }
     else if(name=="L_ReadSample"){
         stream(1,true);require(!(d(2)&~1U));require(!item->flush_pending,0xc00d36b5U);require(item->selected.at(0),0xc00d36b2U);require(!item->request_pending,0xc00d36b2U);
         if(item->callback){require(!arg(3) && !arg(4) && !arg(5) && !arg(6));source_start(source);item->request_pending=true;hold_job(item);}
         else {
-            out(arg(6));check(arg(4),4);if(arg(5))check(arg(5),8);if(arg(3))put(arg(3),0);put(arg(4),0);if(arg(5))put(arg(5),0,64);source_start(source);const auto p=captured_sample(source,item->read_frames);
+            out(arg(6));check(arg(4),4);if(arg(5))check(arg(5),8);if(arg(3))put(arg(3),0);put(arg(4),0);if(arg(5))put(arg(5),0,64);source_start(source);
+            const auto p=source->file_source && source->file_source->movie?movie_sample(source,*item):captured_sample(source,item->read_frames);
             if(p){put(arg(6),p,bits);if(arg(5))put(arg(5),*object(p,mf::Sample)->time,64);}
             else if(source->file_source || (d(2)&1))put(arg(4),2);
             else {auto& thread=threads_.items.at(threads_.current);thread.status=ThreadStatus::Waiting;thread.wait={};thread.wait.kind=ThreadWaitKind::MediaFoundation;thread.wait.handles={arg(0)};schedule(state,memory);return std::nullopt;}

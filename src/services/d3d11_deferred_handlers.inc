@@ -26,7 +26,20 @@
                 if(type==5)require(d.dimension==1 && (d.bind&3) && found!=context->deferred_maps.end());
                 const auto pitch=d.dimension==1?std::array{d.width,1U}:graphics_format_pitch(d.format,std::max(1U,d.width>>view.level),std::max(1U,d.height>>view.level));
                 const auto size=std::uint64_t{pitch[0]}*pitch[1]*std::max(1U,d.depth>>view.level);require(size && size<=512U*1024U*1024U);
-                auto& map=context->deferred_maps[key];map.view=view;map.row=pitch[0];map.image=pitch[0]*pitch[1];if(type==4)map.bytes.assign(size,0);
+                auto& map=context->deferred_maps[key];map.view=view;map.row=pitch[0];map.image=pitch[0]*pitch[1];
+                // 免複製更名（見 D3D11DiscardAliasPool）：WRITE_DISCARD 直接把配對交給應用程式（內容未定義，不清零）；NO_OVERWRITE 沿用同一配對。
+                // 取不到配對時照原本的錄製路徑。
+                if(type==4){
+                    D3D11DiscardAliasPool::Pair pair;map.alias=nullptr;map.alias_recorded=false;
+                    if(!u32(2) && d3d11_discard_alias_enabled() && d3d11_discard_alias_resource(*resource,false) && take_alias_pair(context->native,d.width,pair)){
+                        map.alias=std::make_shared<D3D11DiscardAliasLease>(std::move(pair),bridge.discard_aliases);bridge.discard_aliases->renames.fetch_add(1,std::memory_order_relaxed);
+                    }
+                }
+                if(map.alias){
+                    map.bytes.clear();map.pointer=map.alias->pair.address;
+                    write_pointer(arg(5),map.pointer);memory.store(GuestAddress{arg(5)+pointer_size},32,map.row);memory.store(GuestAddress{arg(5)+pointer_size+4},32,map.image);
+                }else{
+                if(type==4)map.bytes.assign(size,0);
                 // 先取同大小的保留區塊（map_blocks，Unmap 時放回）：worker 只能從這裡取，d3d11_local_eligible 已核對區塊存在且不是寫入時複製頁。
                 std::uint64_t pointer=0;
                 if(const auto reuse=bridge.map_blocks.find(static_cast<std::size_t>(size));d3d11_map_block_reuse_enabled() && reuse!=bridge.map_blocks.end() && !reuse->second.empty()){
@@ -35,8 +48,21 @@
                 else pointer=allocate_heap(memory,size);
                 if(!pointer)throw std::bad_alloc{};context->allocations.push_back(pointer);map.pointer=pointer;memory.write(GuestAddress{pointer},map.bytes);
                 write_pointer(arg(5),pointer);memory.store(GuestAddress{arg(5)+pointer_size},32,map.row);memory.store(GuestAddress{arg(5)+pointer_size+4},32,map.image);
+                }
             }else{
                 const auto found=context->deferred_maps.find(key);require(found!=context->deferred_maps.end() && found->second.pointer);auto& map=found->second;
+                // 重播時後端會換掉這個資源的內容：立即內容上的免複製更名就此停用（之後的 Map 退回複製路徑，NO_OVERWRITE 照常上傳）。
+                resource->rename_blocked=true;resource->rename_adopted=false;
+                if(map.alias && map.pointer==map.alias->pair.address){
+                    // 免複製更名：內容已在配對的記憶體裡，命令只持有租約；重播時請後端換手（後端不接受時才以配對內容走捨棄寫入）。
+                    if(!map.alias_recorded){
+                        const auto row=map.row,image=map.image,width=d.width;
+                        submit(context,{[view,lease=map.alias,row,image,width](auto& native){
+                            if(!native.graphics_adopt_alias(view,lease->pair.alias,lease))native.graphics_write_discard(view,std::span<const std::uint8_t>(lease->pair.host,width),row,image);}});
+                        map.alias_recorded=true;
+                    }
+                    map.pointer=0;
+                }else{
                 map.bytes=read_bytes(memory,map.pointer,map.bytes.size());const auto row=map.row,image=map.image;
                 // 錄製的資料是整個子資源的完整內容（WRITE_DISCARD 從零開始、NO_OVERWRITE 接續同一份）：重播時以捨棄語義寫入，
                 // 緩衝仍被排隊中的繪製使用時換一份新的儲存，不必以 blit 複製而中斷 render pass（Fire Strike 每幀約 130 次）。
@@ -47,5 +73,6 @@
                 // 區塊放回 map_blocks 給下一次同大小的 Map；放不下時照常釋放（worker 上由 d3d11_local_eligible 保證放得下）。
                 if(!keep_block(map.pointer,map.bytes.size())){if(graphics_local())throw HostCallFault("worker 上的延遲 Unmap 無法保留區塊");require(free_heap(memory,map.pointer,state));}
                 std::erase(context->allocations,map.pointer);map.pointer=0;
+                }
             }
         }

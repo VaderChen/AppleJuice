@@ -1,4 +1,5 @@
-        const bool file_handled=symbol=="D3DXFileCreate" || symbol.starts_with("XFile.") || symbol.starts_with("XSave.") || symbol.starts_with("XSaveData.") || symbol.starts_with("XEnum.") || symbol.starts_with("XData.");
+        const bool legacy_x_call=service.family=="d3dxof.dll" || symbol.starts_with("LegacyX");
+        const bool file_handled=legacy_x_call || symbol=="D3DXFileCreate" || symbol.starts_with("XFile.") || symbol.starts_with("XSave.") || symbol.starts_with("XSaveData.") || symbol.starts_with("XEnum.") || symbol.starts_with("XData.");
         if(file_handled){
             mesh_handled=true;constexpr unsigned bad_value=0x88760385U,not_found=0x88760387U,parse_error=0x88760390U;
             const auto xfile_name=[&](const std::string& name){
@@ -8,7 +9,37 @@
                 if(arg(1) && required){require(capacity>=required,bad_value);memory.write(GuestAddress{arg(1)},std::span(reinterpret_cast<const std::uint8_t*>(name.c_str()),required));}
             };
             const auto parse_document=[&](const std::vector<std::uint8_t>& bytes,const d3d9_xfile::Templates& templates){try{return std::make_shared<d3d9_xfile::Document>(d3d9_xfile::DocumentParser(bytes,templates).parse());}catch(const std::invalid_argument&){throw Failure{parse_error};}};
-            if(symbol=="D3DXFileCreate"){output(0);auto file=create(Kind::XFile);file->x_templates=std::make_shared<d3d9_xfile::Templates>();store_pointer(arg(0),file->root);}
+            const auto xfile_source=[&](std::uint64_t source,unsigned mode,bool legacy){
+                constexpr auto maximum=512U*1024U*1024U;
+                const auto invalid_value=legacy?0x88760353U:bad_value;
+                require(source && mode<=3,invalid_value);
+                if(mode<=1){
+                    const auto path=mode?utf16_to_utf8(read_utf16(memory,GuestAddress{source})):ansi_to_utf8(read_ansi(memory,source));
+                    const auto opened=filesystem_.open_reader(d3dx_path(path));
+                    require(!opened.error,legacy?0x88760359U:0x88760389U);
+                    const auto info=opened.file->information();
+                    require(!info.error && info.metadata.size<=maximum,invalid_value);
+                    std::vector<std::uint8_t> bytes(info.metadata.size);
+                    const auto read_result=opened.file->read(bytes,0);
+                    require(!read_result.error && read_result.bytes==bytes.size(),legacy?0x88760361U:parse_error);
+                    return bytes;
+                }
+                if(mode==3){
+                    const auto pointer=memory.load(GuestAddress{source},pb),size=memory.load(GuestAddress{source+ps},legacy?32:pb);
+                    require(pointer && size<=maximum,invalid_value);
+                    return read(pointer,size);
+                }
+                const auto module=memory.load(GuestAddress{source},pb),resource_name=memory.load(GuestAddress{source+ps},pb),
+                           type=memory.load(GuestAddress{source+2*ps},pb);
+                const auto found=gui_resource(memory,module,resource_name,type,false);
+                require(found,legacy?0x8876035aU:0x8876038aU);
+                const auto size=memory.load(GuestAddress{found+4},32);
+                require(size<=maximum,invalid_value);
+                return read(resource_image(found,true)->base+memory.load(GuestAddress{found},32),size);
+            };
+            if(legacy_x_call){
+#include "dxfile_legacy_handlers.inc"
+            }else if(symbol=="D3DXFileCreate"){output(0);auto file=create(Kind::XFile);file->x_templates=std::make_shared<d3d9_xfile::Templates>();store_pointer(arg(0),file->root);}
             else{
                 const auto kind=symbol.starts_with("XFile.")?Kind::XFile:symbol.starts_with("XSave.")?Kind::XSave:symbol.starts_with("XSaveData.")?Kind::XSaveData:symbol.starts_with("XEnum.")?Kind::XEnum:Kind::XData;
                 auto object=get(arg(0),kind);const auto name=symbol.substr(symbol.find('.')+1);
@@ -27,10 +58,7 @@
                         catch(...){release(save->root);throw;}
                     }else if(name=="RegisterEnumTemplates"){auto enumeration=get(arg(1),Kind::XEnum);for(const auto& [label,value]:enumeration->x_document->templates)(*object->x_templates)[label]=value;}
                     else if(name=="CreateEnumObject"){
-                        output(3);require(arg(1) && u(2)<=3,bad_value);std::vector<std::uint8_t> bytes;
-                        if(u(2)<=1){const auto path=u(2)?utf16_to_utf8(read_utf16(memory,GuestAddress{arg(1)})):ansi_to_utf8(read_ansi(memory,arg(1)));const auto opened=filesystem_.open_reader(d3dx_path(path));require(!opened.error,0x88760389U);const auto info=opened.file->information();require(!info.error && info.metadata.size<=512U*1024U*1024U,bad_value);bytes.resize(info.metadata.size);const auto read_result=opened.file->read(bytes,0);require(!read_result.error && read_result.bytes==bytes.size(),parse_error);}
-                        else if(u(2)==3){const auto pointer=memory.load(GuestAddress{arg(1)},pb),size=memory.load(GuestAddress{arg(1)+ps},pb);require(pointer && size<=512U*1024U*1024U,bad_value);bytes=read(pointer,size);}
-                        else{const auto module=memory.load(GuestAddress{arg(1)},pb),resource_name=memory.load(GuestAddress{arg(1)+ps},pb),type=memory.load(GuestAddress{arg(1)+2*ps},pb);const auto found=gui_resource(memory,module,resource_name,type,false);require(found,0x8876038aU);const auto size=memory.load(GuestAddress{found+4},32);require(size<=512U*1024U*1024U,bad_value);bytes=read(resource_image(found,true)->base+memory.load(GuestAddress{found},32),size);}
+                        output(3);const auto bytes=xfile_source(arg(1),u(2),false);
                         auto document=parse_document(bytes,*object->x_templates);auto enumeration=create(Kind::XEnum,object->root);enumeration->x_document=std::move(document);store_pointer(arg(3),enumeration->root);
                     }else require(false,0x80004001U);
                 }else if(kind==Kind::XSave || kind==Kind::XSaveData){

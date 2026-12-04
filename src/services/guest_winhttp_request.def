@@ -1,0 +1,6 @@
+LIBRARY applejuice-winhttp-request.dll
+EXPORTS
+    DllCanUnloadNow
+    DllGetClassObject
+    DllRegisterServer
+    DllUnregisterServer

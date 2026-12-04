@@ -1,43 +1,75 @@
         else if (symbol == "DwmRegisterThumbnail" || symbol == "DwmUpdateThumbnailProperties" ||
                  symbol == "DwmUnregisterThumbnail" || symbol == "DwmQueryThumbnailSourceSize" ||
-                 symbol == "DwmSetIconicThumbnail" || symbol == "DwmInvalidateIconicBitmaps" ||
-                 (symbol == "DwmSetWindowAttribute" && (d(1)==7 || d(1)==10))) {
+                 symbol == "DwmSetIconicThumbnail" || symbol == "DwmSetIconicLivePreviewBitmap" ||
+                 symbol == "DwmInvalidateIconicBitmaps" ||
+                 (symbol == "DwmSetWindowAttribute" && (d(1)==7 || d(1)==10 || d(1)==11))) {
 #include "windows_dwm_thumbnail_render.inc"
             constexpr std::uint32_t invalid = 0x80070057U;
             result = [&]() -> std::uint32_t {
               try {
-                if(symbol=="DwmSetWindowAttribute" || symbol=="DwmSetIconicThumbnail" || symbol=="DwmInvalidateIconicBitmaps"){
+                if(symbol=="DwmSetWindowAttribute" || symbol=="DwmSetIconicThumbnail" ||
+                   symbol=="DwmSetIconicLivePreviewBitmap" || symbol=="DwmInvalidateIconicBitmaps"){
                     const auto window=gui_.windows.find(arg(0));
                     if(window==gui_.windows.end() || window->second.destroying)return 0x80070578U;
+                    auto* presenter=dynamic_cast<DwmThumbnailPresenter*>(native_gui_.get());
+                    const auto invalidate_preview=[&](DwmThumbnails& thumbnails){
+                        const auto hover=thumbnails.entries.find(thumbnails.preview_thumbnail);
+                        if(hover!=thumbnails.entries.end() && hover->second.source==arg(0)){
+                            if(presenter)presenter->hide_live_preview();
+                            thumbnails.preview_requested=false;
+                        }
+                    };
                     if(symbol=="DwmSetWindowAttribute"){
                         if(!arg(2) || d(3)!=4)return invalid;
                         const bool enabled=memory.load(GuestAddress{arg(2)},32)!=0;
                         auto& thumbnails=*dwm_thumbnails(processes_,true);
                         auto& iconic=thumbnails.iconic[arg(0)];
-                        auto& value=d(1)==7?iconic.forced:iconic.supplied;
+                        auto& value=d(1)==7?iconic.forced:d(1)==10?iconic.supplied:iconic.disallow_peek;
                         if(value!=enabled){
                             value=enabled;
-                            iconic.invalidate();
-                            if(auto* presenter=dynamic_cast<DwmThumbnailPresenter*>(native_gui_.get()))
-                                presenter->set_dock_thumbnail(arg(0),nullptr,false);
-                            if(!iconic.forced && !iconic.supplied)thumbnails.iconic.erase(arg(0));
+                            invalidate_preview(thumbnails);
+                            if(d(1)!=11){
+                                iconic.invalidate();
+                                if(presenter)presenter->set_dock_thumbnail(arg(0),nullptr,false);
+                            }
+                            if(!iconic.forced && !iconic.supplied && !iconic.disallow_peek)thumbnails.iconic.erase(arg(0));
                             dwm_refresh(thumbnails,true);
-                        }else if(!iconic.forced && !iconic.supplied)thumbnails.iconic.erase(arg(0));
+                        }else if(!iconic.forced && !iconic.supplied && !iconic.disallow_peek)thumbnails.iconic.erase(arg(0));
                         return 0;
                     }
                     auto* thumbnails=dwm_thumbnails(processes_);
+                    if(symbol=="DwmSetIconicLivePreviewBitmap"){
+                        const auto bitmap=gui_.bitmaps.find(arg(1));
+                        if(bitmap==gui_.bitmaps.end() || d(3)>1)return invalid;
+                        const bool frame=d(3)==1;
+                        const auto size=frame?gui_outer_size(window->second):
+                            std::array{window->second.width,window->second.height};
+                        if(!dwm_valid_preview_bitmap(bitmap->second,size[0],size[1]))return invalid;
+                        std::optional<std::array<std::int32_t,2>> offset;
+                        if(arg(2)){
+                            memory.check(GuestAddress{arg(2)},8,Access::Read);
+                            offset=std::array{s32(memory.load(GuestAddress{arg(2)},32)),s32(memory.load(GuestAddress{arg(2)+4},32))};
+                        }
+                        // 預覽結束後不保存應用程式交付的圖像。
+                        if(!presenter || !thumbnails || !thumbnails->preview_requested || window->second.display_affinity)return 0;
+                        const auto hover=thumbnails->entries.find(presenter->hovered_thumbnail());
+                        if(hover==thumbnails->entries.end() || hover->first!=thumbnails->preview_thumbnail || hover->second.source!=arg(0))return 0;
+                        sync_raster_bitmap(memory,arg(1));
+                        presenter->present_live_preview(hover->first,arg(0),bitmap->second,offset,frame);
+                        return 0;
+                    }
                     if(!thumbnails || !thumbnails->iconic.contains(arg(0)))return symbol=="DwmInvalidateIconicBitmaps"?0U:invalid;
                     auto& iconic=thumbnails->iconic.at(arg(0));
                     if(symbol=="DwmInvalidateIconicBitmaps"){
                         iconic.invalidate();
-                        if(auto* presenter=dynamic_cast<DwmThumbnailPresenter*>(native_gui_.get()))
-                            presenter->set_dock_thumbnail(arg(0),nullptr,false);
+                        invalidate_preview(*thumbnails);
+                        if(presenter)presenter->set_dock_thumbnail(arg(0),nullptr,false);
                     }else{
                         const auto bitmap=gui_.bitmaps.find(arg(1));
                         if(bitmap==gui_.bitmaps.end())return invalid;
                         sync_raster_bitmap(memory,arg(1));
                         if(!iconic.set_bitmap(bitmap->second,d(2)))return invalid;
-                        if(iconic.dock_visible)if(auto* presenter=dynamic_cast<DwmThumbnailPresenter*>(native_gui_.get()))
+                        if(iconic.dock_visible && presenter)
                             presenter->set_dock_thumbnail(arg(0),&*iconic.image,iconic.frame);
                     }
                     dwm_refresh(*thumbnails,true);

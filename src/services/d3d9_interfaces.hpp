@@ -1,7 +1,7 @@
 // D3D9 COM ABI；參照 Microsoft d3d9.h 與 MinGW-w64 宣告。
 #pragma once
 namespace x64arm::d3d9_abi {
-enum class Kind { Factory, Device, Surface, Texture, CubeTexture, VertexBuffer, IndexBuffer, SwapChain, Mesh, Blob, PRT, VertexShader, PixelShader, VertexDeclaration, ConstantTable, TextureShader, Sprite, Font, StateBlock, Effect, EffectPool, RenderToSurface, XFile, XEnum, XData, Gutter, Skin, AnimSet, CompressedSet, AnimController, PRTComp, RenderToEnvMap, PRTEngine, VolumeTexture, Volume, Query, MatrixStack, Line, EffectCompiler, ShaderValidator, PatchMesh, XSave, XSaveData, PMesh, SPMesh };
+enum class Kind { Factory, Device, Surface, Texture, CubeTexture, VertexBuffer, IndexBuffer, SwapChain, Mesh, Blob, PRT, VertexShader, PixelShader, VertexDeclaration, ConstantTable, TextureShader, Sprite, Font, StateBlock, Effect, EffectPool, RenderToSurface, XFile, XEnum, XData, Gutter, Skin, AnimSet, CompressedSet, AnimController, PRTComp, RenderToEnvMap, PRTEngine, VolumeTexture, Volume, Query, MatrixStack, Line, EffectCompiler, ShaderValidator, PatchMesh, XSave, XSaveData, PMesh, SPMesh, LegacyXFactory, LegacyXFile, LegacyXEnum, LegacyXSave, LegacyXData, LegacyXReference };
 constexpr WindowsServiceDescriptor patchMeshMethods[]{
     {"internal-d3d9","PatchMesh.QueryInterface",3},
     {"internal-d3d9","PatchMesh.AddRef",1},

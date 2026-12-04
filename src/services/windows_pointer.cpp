@@ -167,7 +167,9 @@ std::span<const WindowsServiceDescriptor> pointer_service_descriptors(){
         {"user32.dll","GetPointerFrameInfoHistory",4,0,0,1},{"user32.dll","GetPointerFramePenInfoHistory",4,0,0,1},{"user32.dll","GetPointerFrameTouchInfoHistory",4,0,0,1},
         {"user32.dll","GetPointerDeviceProperties",3},{"user32.dll","GetRawPointerDeviceData",5,0,0,7},
         // INPUT_MESSAGE_SOURCE：最近取出訊息的裝置與來源；SendMessage 期間改由 GetCIMSSM 取寄送端的來源。
-        {"user32.dll","GetCurrentInputMessageSource",1},{"user32.dll","GetCIMSSM",1}};return table;
+        {"user32.dll","GetCurrentInputMessageSource",1},{"user32.dll","GetCIMSSM",1},
+        // 滑鼠是否以 WM_POINTER 傳遞（Windows 8 起）。
+        {"user32.dll","EnableMouseInPointer",1},{"user32.dll","IsMouseInPointerEnabled",0}};return table;
 }
 void WindowsServices::notify_pointer_devices(std::uint32_t message,std::uint64_t device,std::uint32_t change){
     for(const auto& [window,ranges]:pointer_input_->registrations){
@@ -325,7 +327,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_pointer_input(GuestState& s
     const auto fail=[&](std::uint32_t error){last_error_=error;result=0;};
     try {
         if(!pointer_input_)pointer_input_=std::make_shared<PointerInputState>();auto& bridge=*pointer_input_;
-        if(name=="RegisterPointerDeviceNotifications"){
+        if(name=="IsMouseInPointerEnabled")result=bridge.mouse_in_pointer?1:0;
+        else if(name=="EnableMouseInPointer"){
+            // 一個程序只能設定一次：第一次呼叫改成指定的狀態；之後狀態不再改變，與目前狀態不同就失敗（ERROR_ACCESS_DENIED）。
+            // 滑鼠改以 WM_POINTER 傳遞（PT_MOUSE 封包與 DefWindowProc 轉回舊滑鼠訊息）尚未接上輸入路徑：啟用回 ERROR_NOT_SUPPORTED、
+            // 狀態維持關閉，應用程式照常收到 WM_MOUSE* 訊息，IsMouseInPointerEnabled 也如實回報關閉。
+            const bool enable=arg(0)!=0;
+            if(bridge.mouse_in_pointer_set){if(enable!=bridge.mouse_in_pointer)fail(5);else result=1;}
+            else if(enable)fail(50);
+            else{bridge.mouse_in_pointer_set=true;bridge.mouse_in_pointer=false;result=1;}
+        }else if(name=="RegisterPointerDeviceNotifications"){
             if(!gui_.windows.contains(arg(0)))fail(1400);
             else {
                 prepare_input_backend();poll_dinput();

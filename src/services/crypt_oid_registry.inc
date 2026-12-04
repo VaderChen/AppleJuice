@@ -13,13 +13,10 @@ if(symbol=="CryptRegisterOIDFunction" || symbol=="CryptUnregisterOIDFunction" ||
     const auto oid_text=[&](std::uint64_t pointer,std::uint32_t error=87)->std::string{if(!pointer)throw CertificateError{error};if(pointer<=65535)return "#"+std::to_string(pointer);return read_ansi(memory,pointer,1024);};
     const auto required=[&](std::uint64_t pointer,std::uint32_t error=87){if(!pointer)throw CertificateError{error};return read_ansi(memory,pointer,1024);};
     const auto wide_value=[](const std::u16string& text,std::uint32_t type=1){return RegistryValue{type,utf16_bytes(text),{}};};
-    const auto multi=[](const std::vector<std::u16string>& items){std::vector<std::uint8_t> bytes;for(const auto& item:items){const auto b=utf16_bytes(item);bytes.insert(bytes.end(),b.begin(),b.end());}bytes.push_back(0);bytes.push_back(0);return RegistryValue{7,std::move(bytes),{}};};
-    const auto default_list=[&](std::uint32_t encoding,const std::string& function){std::vector<std::u16string> items;
-        if(const auto value=crypt_oid_registry_value(encoding,function,"DEFAULT",u"Dll");value && (value->type==7 || value->type==1)){std::u16string current;
-            for(std::size_t i=0;i+1<value->bytes.size();i+=2){const auto c=static_cast<char16_t>(value->bytes[i]|(value->bytes[i+1]<<8));if(c){current+=c;continue;}if(current.empty())break;items.push_back(std::move(current));current.clear();}
-            if(!current.empty())items.push_back(std::move(current));}
-        return items;};
-    const auto fold=[](std::u16string text){for(auto& c:text)c=unicode_case_unit(c,false);return text;};
+    const auto default_list=[&](std::uint32_t encoding,const std::string& function){
+        const auto value=crypt_oid_registry_value(encoding,function,"DEFAULT",u"Dll");
+        return oid_dll_names(value && (value->type==7 || value->type==1)?&*value:nullptr);
+    };
     const auto check=[](std::uint32_t error){if(error)throw CertificateError{error};};
     const auto set_function=[&](std::uint64_t handle)->const CryptOidFunctionSet&{const auto found=certs.oid_sets.find(handle);if(found==certs.oid_sets.end())throw CertificateError{6};return found->second;};
     // 載入 DLL（展開環境變數）並取得函式位址；失敗時卸載並回傳 0。
@@ -59,15 +56,19 @@ if(symbol=="CryptRegisterOIDFunction" || symbol=="CryptUnregisterOIDFunction" ||
     }else if(symbol=="CryptRegisterDefaultOIDFunction" || symbol=="CryptUnregisterDefaultOIDFunction"){
         // Register(dwEncodingType, pszFuncName, dwIndex, pwszDll)／Unregister(dwEncodingType, pszFuncName, pwszDll)
         const bool registering=symbol=="CryptRegisterDefaultOIDFunction";const auto dll_pointer=arg(registering?3:2);if(!dll_pointer)throw CertificateError{invalid_argument};
-        const auto function=required(arg(1),invalid_argument);const auto dll=read_utf16(memory,GuestAddress{dll_pointer},32767);if(dll.empty())throw CertificateError{invalid_argument};const auto encoding=u32(0)&65535U;auto items=default_list(encoding,function);
-        const auto found=std::find_if(items.begin(),items.end(),[&](const auto& item){return fold(item)==fold(dll);});
-        if(registering){if(found!=items.end())throw CertificateError{80};const auto index=u32(2);items.insert(index>=items.size()?items.end():items.begin()+index,dll);}
-        else{if(found==items.end())throw CertificateError{2};items.erase(found);}
-        check(crypt_oid_registry_update(encoding,function,"DEFAULT",{{u"Dll",items.empty()?std::optional<RegistryValue>{}:std::optional<RegistryValue>{multi(items)}}}));result=1;
+        const auto function=required(arg(1),invalid_argument);
+        const auto dll=read_utf16(memory,GuestAddress{dll_pointer},32767);
+        if(dll.empty())throw CertificateError{invalid_argument};
+        const auto encoding=u32(0)&65535U;
+        const std::optional<std::uint32_t> position=registering?std::optional<std::uint32_t>{u32(2)}:std::nullopt;
+        check(transaction_registry_edit([&](bool& changed){
+            return edit_default_oid_module(encoding,function,dll,position,true,changed,runtime_.system_filetime());
+        }));
+        result=1;
     }else if(symbol=="CryptGetDefaultOIDDllList"){
         // (hFuncSet, dwEncodingType, pwszDllList, pcchDllList)：字元數含兩個結尾 NUL。
         const auto& set=set_function(arg(0));if(!arg(3))throw CertificateError{87};const auto items=default_list(u32(1)&65535U,set.original.empty()?set.name:set.original);
-        const auto list=multi(items);const auto chars=static_cast<std::uint32_t>(list.bytes.size()/2);const auto capacity=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(3)},32));
+        const auto list=oid_dll_list(items);const auto chars=static_cast<std::uint32_t>(list.bytes.size()/2);const auto capacity=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(3)},32));
         memory.store(GuestAddress{arg(3)},32,chars);if(arg(2)){if(capacity<chars)throw CertificateError{234};memory.write(GuestAddress{arg(2)},list.bytes);}result=1;
     }else if(symbol=="CryptGetDefaultOIDFunctionAddress"){
         // (hFuncSet, dwEncodingType, pwszDll, dwFlags, ppvFuncAddr, phFuncAddr)

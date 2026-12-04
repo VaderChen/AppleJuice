@@ -465,8 +465,15 @@ inline constexpr ForwardedExports cm_range_forwarders[]{
     {"cfgmgr32.dll","applejuice-cm-range.dll",cm_range_names},
     {"setupapi.dll","cfgmgr32.dll",cm_range_names}
 };
-inline constexpr ForwardedExportName ddraw_clipper_names[]{{"DirectDrawCreateClipper",3}};
-inline constexpr ForwardedExports ddraw_clipper_forwarders[]{{"ddraw.dll","applejuice-ddraw.dll",ddraw_clipper_names}};
+// 數值 3 同時選取 x86 與 x64，呼叫參數由客體 PE 的 ABI 定義。
+inline constexpr ForwardedExportName ddraw_clipper_names[]{{"DirectDrawCreate",3},{"DirectDrawCreateClipper",3},
+    {"DirectDrawCreateEx",3},{"DllCanUnloadNow",3},{"DllGetClassObject",3},{"GetSurfaceFromDC",3}};
+inline constexpr ForwardedExportName ddrawex_factory_names[]{
+    {"DllCanUnloadNow",3,"DDrawExDllCanUnloadNow"},{"DllGetClassObject",3,"DDrawExDllGetClassObject"}
+};
+inline constexpr ForwardedExports ddraw_clipper_forwarders[]{
+    {"ddraw.dll","applejuice-ddraw.dll",ddraw_clipper_names},{"ddrawex.dll","applejuice-ddraw.dll",ddrawex_factory_names}
+};
 inline constexpr ForwardedExportName winrt_signature_names[]{
     {"RoFreeParameterizedTypeExtra",3},{"RoGetParameterizedTypeInstanceIID",3},{"RoParameterizedTypeExtraGetTypeSignature",3}
 };
@@ -485,6 +492,46 @@ inline constexpr ForwardedExportName cabinet_version_names[]{
 };
 inline constexpr ForwardedExports quartz_forwarders[]{{"quartz.dll","applejuice-quartz-volume.dll",quartz_volume_names}};
 inline constexpr ForwardedExports cabinet_version_forwarders[]{{"cabinet.dll","applejuice-cabinet-version.dll",cabinet_version_names}};
+inline constexpr ForwardedExportName winhttp_com_names[]{
+    {"DllCanUnloadNow",3},{"DllGetClassObject",3},{"DllRegisterServer",3},{"DllUnregisterServer",3}
+};
+inline constexpr ForwardedExports winhttp_com_forwarders[]{{"winhttp.dll","applejuice-winhttp-request.dll",winhttp_com_names}};
+inline constexpr ForwardedExportName d2d_device_names[]{
+    {"D2D1CreateDevice",3},{"D2D1CreateDeviceContext",3},{"D2D1CreateFactory",3}
+};
+inline constexpr ForwardedExports d2d_device_forwarders[]{{"d2d1.dll","applejuice-d2d-device.dll",d2d_device_names}};
+inline constexpr ForwardedExportName dcomp_device_names[]{
+    {"DCompositionCreateDevice",3},{"DCompositionCreateDevice2",3},{"DCompositionCreateDevice3",3},{"DllCanUnloadNow",3}
+};
+inline constexpr ForwardedExports dcomp_device_forwarders[]{{"dcomp.dll","applejuice-dcomp-device.dll",dcomp_device_names}};
+inline constexpr ForwardedExportName mf_readwrite_names[]{
+    {"DllCanUnloadNow",3},{"DllGetClassObject",3},{"DllRegisterServer",3},{"DllUnregisterServer",3},
+    {"MFCreateSinkWriterFromMediaSink",3}
+};
+inline constexpr ForwardedExports mf_readwrite_forwarders[]{{"mfreadwrite.dll","applejuice-mf-readwrite.dll",mf_readwrite_names}};
+inline constexpr ForwardedExportName mf_presentation_clock_names[]{{"MFCreatePresentationClock",3}};
+inline constexpr ForwardedExportName mf_sample_copier_names[]{{"MFCreateSampleCopierMFT",3}};
+inline constexpr ForwardedExportName mf_media_sink_names[]{
+    {"MFCreate3GPMediaSink",3},{"MFCreateAC3MediaSink",3},{"MFCreateADTSMediaSink",3},
+    {"MFCreateFMPEG4MediaSink",3},{"MFCreateMP3MediaSink",3},{"MFCreateMPEG4MediaSink",3}
+};
+inline constexpr ForwardedExportName mf_topology_names[]{{"MFCreateTopoLoader",3},{"MFGetTopoNodeCurrentType",3}};
+inline constexpr ForwardedExportName mf_audio_renderer_names[]{{"MFCreateAudioRenderer",3}};
+inline constexpr ForwardedExportName mf_video_renderer_names[]{{"MFCreateVideoRenderer",3}};
+inline constexpr ForwardedExportName mf_source_plugin_names[]{
+    {"MFCreateASFByteStreamPlugin",3},{"MFCreateFileSchemePlugin",3},{"MFCreateHttpSchemePlugin",3},
+    {"MFCreateLPCMByteStreamPlugin",3},{"MFCreateMP3ByteStreamPlugin",3},{"MFCreateNetSchemePlugin",3},
+    {"MFCreateSecureHttpSchemePlugin",3},{"MFCreateUrlmonSchemePlugin",3}
+};
+inline constexpr ForwardedExports mf_forwarders[]{
+    {"mf.dll","applejuice-mf-presentation-clock.dll",mf_presentation_clock_names},
+    {"mf.dll","applejuice-mf-sample-copier.dll",mf_sample_copier_names},
+    {"mf.dll","applejuice-mf-audio-sink.dll",mf_media_sink_names},
+    {"mf.dll","applejuice-mf-audio-renderer.dll",mf_audio_renderer_names},
+    {"mf.dll","applejuice-mf-video-renderer.dll",mf_video_renderer_names},
+    {"mf.dll","applejuice-mf-topology.dll",mf_topology_names},
+    {"mf.dll","applejuice-mf-source-plugins.dll",mf_source_plugin_names}
+};
 
 inline constexpr ForwardedExportName ndr_full_pointer_names[]{
 #define NDR_FULL_POINTER(name,bytes) {#name,3},
@@ -507,7 +554,7 @@ inline constexpr ForwardedExports ndr_forwarders[]{
     {"rpcrt4.dll","ole32.dll",ndr_ole_names}
 };
 
-inline constexpr std::span<const ForwardedExports> builtin_forwarder_tables[]{ndr_forwarders,quartz_forwarders,cabinet_version_forwarders,winrt_metadata_forwarders,odbc_cursor::forwarders,cm_range_forwarders,ddraw_clipper_forwarders,executive_forwarders,mapi_packed_forwarders,driver_string_forwarders,kernel_cng_forwarders,icmp_query_forwarders,net_management_forwarders,shell_forwarders,d3dx10_forwarders,crt_forwarders,wmi_trace_forwarders,urlmon_property_forwarders,managed_facet_forwarders,codecvt_id_forwarders,unicows_forwarders,updspapi_forwarders,mscat32_forwarders,cryptdll_forwarders,comctl_string_forwarders,rich_edit_forwarders,olepro_forwarders,sspi_credential_forwarders,vcomp_legacy_forwarders,wsock32_exports::forwarders};
+inline constexpr std::span<const ForwardedExports> builtin_forwarder_tables[]{ndr_forwarders,quartz_forwarders,cabinet_version_forwarders,winhttp_com_forwarders,d2d_device_forwarders,dcomp_device_forwarders,mf_readwrite_forwarders,mf_forwarders,winrt_metadata_forwarders,odbc_cursor::forwarders,cm_range_forwarders,ddraw_clipper_forwarders,executive_forwarders,mapi_packed_forwarders,driver_string_forwarders,kernel_cng_forwarders,icmp_query_forwarders,net_management_forwarders,shell_forwarders,d3dx10_forwarders,crt_forwarders,wmi_trace_forwarders,urlmon_property_forwarders,managed_facet_forwarders,codecvt_id_forwarders,unicows_forwarders,updspapi_forwarders,mscat32_forwarders,cryptdll_forwarders,comctl_string_forwarders,rich_edit_forwarders,olepro_forwarders,sspi_credential_forwarders,vcomp_legacy_forwarders,wsock32_exports::forwarders};
 
 inline std::span<const ForwardedExports> builtin_forwarders(std::string_view source){
     for(const auto table:builtin_forwarder_tables){

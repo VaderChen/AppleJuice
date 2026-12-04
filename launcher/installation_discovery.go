@@ -35,6 +35,7 @@ func (s *installationSnapshot) hostPath(value, relative string) string {
 	}
 	vars := map[string]string{
 		"programfiles": `C:\Program Files`, "programw6432": `C:\Program Files`, "programfiles(x86)": `C:\Program Files (x86)`,
+		"commonprogramfiles": `C:\Program Files\Common Files`, "commonprogramw6432": `C:\Program Files\Common Files`, "commonprogramfiles(x86)": `C:\Program Files (x86)\Common Files`,
 		"systemdrive": `C:`, "username": "User", "homedrive": `C:`, "homepath": `\Users\User`, "systemroot": `C:\Windows`, "windir": `C:\Windows`,
 		"userprofile": `C:\Users\User`, "appdata": `C:\Users\User\AppData\Roaming`,
 		"localappdata": `C:\Users\User\AppData\Local`, "public": `C:\Users\Public`,

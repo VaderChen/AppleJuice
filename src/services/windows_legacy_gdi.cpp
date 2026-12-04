@@ -3,8 +3,12 @@
 #include "adapter_multisampling.hpp"
 #include "d3d9_format_contract.h"
 #include "gpu_budget_request.hpp"
-#include "kmt_pinned_read.hpp"
+#include "kmt_queued_dib.hpp"
 #include "kmt_present_data.hpp"
+#include "kmt_primary_surface.hpp"
+#include "kmt_display_format.hpp"
+#include "kmt_overlay_abi.hpp"
+#include "kmt_device_removal.hpp"
 #include "kmt_native_fence.hpp"
 #include "vidpn_ownership.hpp"
 #include "monotonic_clock.hpp"
@@ -44,11 +48,18 @@ std::span<const WindowsServiceDescriptor> legacy_gdi_service_descriptors(){
         {"gdi32.dll","D3DKMTOpenAdapterFromLuid",1},{"gdi32.dll","D3DKMTEnumAdapters2",1},{"gdi32.dll","D3DKMTCloseAdapter",1},
         {"gdi32.dll","D3DKMTEnumAdapters3",1},{"win32u.dll","NtDxgkEnumAdapters3",1},
         {"gdi32.dll","D3DKMTIsFeatureEnabled",1},{"win32u.dll","NtDxgkIsFeatureEnabled",1},
-        {"gdi32.dll","D3DKMTGetDisplayModeList",1},{"gdi32.dll","D3DKMTGetMultisampleMethodList",1},
+        {"gdi32.dll","D3DKMTGetDisplayModeList",1},{"gdi32.dll","D3DKMTSetDisplayMode",1},
+        {"gdi32.dll","D3DKMTSetDisplayPrivateDriverFormat",1},
+        {"gdi32.dll","D3DKMTGetMultiPlaneOverlayCaps",1},{"gdi32.dll","D3DKMTGetPostCompositionCaps",1},
+        {"gdi32.dll","D3DKMTCheckMultiPlaneOverlaySupport",1},{"gdi32.dll","D3DKMTCheckMultiPlaneOverlaySupport2",1},
+        {"gdi32.dll","D3DKMTCheckMultiPlaneOverlaySupport3",1},{"gdi32.dll","D3DKMTPresentMultiPlaneOverlay",1},
+        {"gdi32.dll","D3DKMTPresentMultiPlaneOverlay2",1},{"gdi32.dll","D3DKMTPresentMultiPlaneOverlay3",1},
+        {"gdi32.dll","D3DKMTGetMultisampleMethodList",1},
         {"gdi32.dll","D3DKMTCheckMonitorPowerState",1},{"gdi32.dll","D3DKMTPollDisplayChildren",1},
         {"gdi32.dll","D3DKMTQueryAdapterInfo",1},{"gdi32.dll","D3DKMTQueryStatistics",1},
         {"gdi32.dll","D3DKMTEnumAdapters",1},{"gdi32.dll","D3DKMTQueryVideoMemoryInfo",1},{"gdi32.dll","D3DKMTCheckOcclusion",1},
         {"gdi32.dll","D3DKMTQueryProcessOfferInfo",1},{"gdi32.dll","D3DKMTTrimProcessCommitment",1},
+        {"gdi32.dll","D3DKMTSetProcessDeviceRemovalSupport",1},{"gdi32.dll","D3DKMTGetProcessDeviceRemovalSupport",1},
         {"d3d8thk.dll","OsThunkDdCreateDirectDrawObject",1},{"d3d8thk.dll","OsThunkDdDeleteDirectDrawObject",1},
         {"d3d8thk.dll","OsThunkDdGetAvailDriverMemory",2},{"d3d8thk.dll","OsThunkDdSetGammaRamp",3},
         {"d3d8thk.dll","OsThunkDdWaitForVerticalBlank",2},{"gdi32.dll","D3DKMTWaitForVerticalBlankEvent",1},
@@ -119,32 +130,14 @@ kmt_present_data::HistoryToken read_present_history_token(const GuestMemory& mem
     token.bytes[5]=static_cast<std::uint8_t>(length>>8);
     return token;
 }
-// 呈現請求返回後仍持有原頁。佇列抵達這一筆時，才使用 DIB 的掃描列格式讀取內容。
-struct KmtQueuedDib {
-    std::vector<GuestMemory::PinnedSlice> pages;
-    std::uint32_t width,height,stride;
-    bool top_down;
-    unsigned depth;
-    std::array<std::uint32_t,4> masks;
-    std::vector<std::uint32_t> palette;
-    std::shared_ptr<RasterSurface> upload()const{
-        std::vector<std::uint8_t> bytes(std::size_t(stride)*height);
-        if(!read_kmt_pinned_bytes(pages,bytes))throw std::runtime_error("KMT 無法讀取已釘選的映射");
-        std::vector<std::uint32_t> pixels(std::size_t(width)*height);
-        const DibRowCodec codec(depth,masks,palette);
-        for(unsigned y=0;y<height;++y){
-            const auto row=top_down?y:height-1-y;
-            if(!codec.decode(std::span(bytes).subspan(std::size_t(row)*stride,stride),
-                             std::span(pixels).subspan(std::size_t(y)*width,width)))
-                throw std::runtime_error("KMT 掃描列格式不符");
-        }
-        auto result=make_hardware_raster(width,height);
-        if(!result)throw std::runtime_error("KMT 無法建立來源表面");
-        result->set_dib_alpha(depth==32);
-        result->upload(pixels,true);
-        return result;
-    }
-};
+bool kmt_overlay_primary_backing(const GuiState& gui,const GuiState::KmtBacking& storage,const KmtPrimarySurface& primary){
+    if(storage.decommitted || storage.repurposed)return false;
+    if(const auto mapped=kmt_primary_from_mapping(storage.section))return mapped->share==primary.share;
+    const auto handle=kmt_allocation_bitmap(gui,storage);
+    if(!handle)return false;
+    const auto& bitmap=gui.bitmaps.at(handle);
+    return bitmap.bits_per_pixel==32 && bitmap.width==primary.mode.width && bitmap.height==primary.mode.height;
+}
 }
 std::optional<std::uint32_t> WindowsServices::nested_continuation(GuestState& state,GuestMemory& memory,std::string_view kind,
         std::function<service_callback::Task<std::optional<std::uint32_t>>(GuestState&,GuestMemory&)> factory){
@@ -223,6 +216,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_legacy_gdi(GuestState& stat
     struct Release {WindowsServices& self;GuestMemory& memory;const GuestState& state;std::vector<std::uint64_t>& pointers;~Release(){for(const auto p:pointers)(void)self.free_heap(memory,p,state);}} release{*this,memory,state,scratch};
     const auto temporary=[&](std::size_t size){const auto p=allocate_heap(memory,std::max<std::size_t>(size,8));if(!p)throw std::bad_alloc();scratch.push_back(p);return p;};
     try {
+#include "windows_d3dkmt_overlay.inc"
 #include "windows_d3dkmt_present.inc"
         if(name=="D3DKMTIsFeatureEnabled" || name=="NtDxgkIsFeatureEnabled")try{
             constexpr std::uint32_t invalid=0xc000000dU,global_gpuva_iommu=36;
@@ -292,6 +286,46 @@ std::optional<std::uint32_t> WindowsServices::invoke_legacy_gdi(GuestState& stat
             }catch(const MemoryFault&){return finish(0xc0000005U);}
              catch(const std::bad_alloc&){return finish(0xc0000017U);}
         }
+        if(name=="D3DKMTSetDisplayPrivateDriverFormat")try{
+            constexpr std::uint32_t invalid=0xc000000dU,removed=0xc00002b6U;
+            const auto p=arg(0);
+            if(!p)return finish(invalid);
+            const auto handle=static_cast<std::uint32_t>(memory.load(GuestAddress{p},32));
+            const auto source=memory.load(GuestAddress{p+4},32);
+            const auto requested=static_cast<std::uint32_t>(memory.load(GuestAddress{p+8},32));
+            const std::lock_guard lock(graphics_mutex());
+            const auto device=gui_.kmt_devices.find(handle);
+            if(source || device==gui_.kmt_devices.end())return finish(invalid);
+            const auto& failed=device->second.gpu_failed;
+            if(failed && failed->load(std::memory_order_acquire))return finish(removed);
+            const auto dir=processes_ && runtime_.network.external_io?mapping_session():std::string{};
+            std::uint32_t format{};
+            return finish(vidpn_private_format(dir,process_id(),handle,requested,format));
+        }catch(const MemoryFault&){return finish(0xc0000005U);}
+         catch(const std::bad_alloc&){return finish(0xc0000017U);}
+        if(name=="D3DKMTGetMultiPlaneOverlayCaps" || name=="D3DKMTGetPostCompositionCaps")try{
+            constexpr std::uint32_t invalid=0xc000000dU,unsupported=0xc00000bbU;
+            const auto p=arg(0);
+            if(!p)return finish(invalid);
+            const auto adapter=static_cast<std::uint32_t>(memory.load(GuestAddress{p},32));
+            const auto source=memory.load(GuestAddress{p+4},32);
+            const std::lock_guard lock(graphics_mutex());
+            if(source || !gui_.kmt_adapters.contains(adapter))return finish(invalid);
+            const bool overlay=name=="D3DKMTGetMultiPlaneOverlayCaps";
+            const GuestAddress output{p+8};
+            memory.check(output,overlay?24:8,Access::Write);
+            const auto primary=kmt_desktop_primary();
+            if(!primary || !primary->pixels)return finish(unsupported);
+            // Metal 來源只有一個 BGRA 主平面，合成輸出維持原尺寸。
+            constexpr auto identity=std::bit_cast<std::uint32_t>(1.0f);
+            const auto write=[&]<std::size_t N>(const std::array<std::uint32_t,N>& caps){
+                memory.write(output,std::bit_cast<std::array<std::uint8_t,sizeof(caps)>>(caps));
+            };
+            if(overlay)write(std::array{1U,1U,0U,0U,identity,identity});
+            else write(std::array{identity,identity});
+            return finish(0);
+        }catch(const MemoryFault&){return finish(0xc0000005U);}
+         catch(const std::bad_alloc&){return finish(0xc0000017U);}
         if(name=="D3DKMTGetDisplayModeList"){
             const auto p=arg(0);
             if(!p || !gui_.kmt_adapters.contains(static_cast<unsigned>(memory.load(GuestAddress{p},32))) ||
@@ -776,6 +810,33 @@ std::optional<std::uint32_t> WindowsServices::invoke_legacy_gdi(GuestState& stat
             default:return 0xc000000dU;
             }
         };
+        if(name=="D3DKMTSetProcessDeviceRemovalSupport" || name=="D3DKMTGetProcessDeviceRemovalSupport")try{
+            constexpr auto invalid=0xc000000dU;
+            const auto p=arg(0);if(!p)return finish(invalid);
+            if(name=="D3DKMTSetProcessDeviceRemovalSupport"){
+                // 裝置宣告沿用 {D3DKMT_HANDLE, BOOLEAN}，兩種客體讀取相同欄位。
+                const auto handle=static_cast<std::uint32_t>(memory.load(GuestAddress{p},32));
+                const auto supported=memory.load(GuestAddress{p+4},8)!=0;
+                const std::lock_guard lock(graphics_mutex());
+                const auto device=gui_.kmt_devices.find(handle);
+                if(device==gui_.kmt_devices.end())return finish(invalid);
+                const auto& failed=device->second.gpu_failed;
+                if(failed && failed->load(std::memory_order_acquire))return finish(0xc00002b6U);
+                kmt_device_removal::declare(dxcore_,handle,supported);
+                return finish(0);
+            }
+            const unsigned unit=x86_?4:8;
+            const auto process=memory.load(GuestAddress{p},static_cast<std::uint8_t>(unit*8));
+            if(!process)return finish(0xc0000008U);
+            std::array<std::uint64_t,5> values{memory.load(GuestAddress{p+unit},64)};
+            if(values[0]!=display_identity::adapter_luid)return finish(invalid);
+            const GuestAddress output{p+unit+8};
+            memory.check(output,1,Access::Write);
+            if(const auto status=gpu_process_request(process,0x400U,kmt_device_removal::query_operation,values))return finish(status);
+            memory.store(output,8,values[0]);
+            return finish(0);
+        }catch(const MemoryFault&){return finish(0xc0000005U);}
+         catch(const std::bad_alloc&){return finish(0xc0000017U);}
         if(name=="D3DKMTQueryProcessOfferInfo" || name=="D3DKMTTrimProcessCommitment")try{
             const auto p=arg(0);
             const bool trim=name=="D3DKMTTrimProcessCommitment";
@@ -924,6 +985,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_legacy_gdi(GuestState& stat
                 memory.store(GuestAddress{p+unit+4},32,handle);
                 for(const auto offset:{x86_?12U:16U,x86_?20U:32U,x86_?28U:48U})memory.store(GuestAddress{p+offset},pointer_bits,0);
                 for(const auto offset:{x86_?16U:24U,x86_?24U:40U,x86_?32U:56U})memory.store(GuestAddress{p+offset},32,0);
+                if(gui_.kmt_devices.size()==1)publish_kmt_adapter_presence(true);
                 return finish(ok);
             }
             if(name=="D3DKMTSetQueuedLimit"){

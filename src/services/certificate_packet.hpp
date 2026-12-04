@@ -8,6 +8,12 @@
 #include <vector>
 namespace x64arm::certificate_detail {
 struct CertificateError {std::uint32_t code;};
+struct CtlLayout {
+    unsigned usage,identifier,sequence,this_update,next_update,algorithm,entries,extensions,size;
+    explicit CtlLayout(unsigned unit):
+        usage(unit),identifier(3*unit),sequence(5*unit),this_update(7*unit),next_update(7*unit+8),
+        algorithm(7*unit+16),entries(10*unit+16),extensions(12*unit+16),size(14*unit+16){}
+};
 template<class T,class Encoder> std::vector<std::uint8_t> encoded(T* value,Encoder encoder){
     const auto size=encoder(value,nullptr);if(size<=0)throw CertificateError{0x8009310b};std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));auto* out=bytes.data();if(encoder(value,&out)!=size)throw CertificateError{0x8009310b};return bytes;
 }
@@ -64,4 +70,12 @@ struct CertificatePacket {
     }
     void relocate(std::uint64_t base){for(const auto& [field,target]:pointers)put(field,base+target,unit);}
 };
+CertificatePacket certificate_ctl_packet(bool x86,std::uint64_t message,std::span<const std::uint8_t> encoded,
+                                         std::span<const std::uint8_t> content,std::uint64_t store=0);
+struct CtlDescription {
+    std::vector<std::string> usages;
+    std::vector<std::uint8_t> identifier;
+    std::uint64_t this_update{},next_update{};
+};
+CtlDescription describe_ctl(std::span<const std::uint8_t> content);
 }

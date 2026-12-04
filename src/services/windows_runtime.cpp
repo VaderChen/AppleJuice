@@ -293,6 +293,7 @@ const WindowsServices::RuntimeCatalog& WindowsServices::runtime_catalog() {
             {msxml_service_descriptors(), false, "msxml_service_descriptors", &WindowsServices::invoke_msxml},
             {ribbon_service_descriptors(), false, "ribbon_service_descriptors", &WindowsServices::invoke_ribbon},
             {wmi_service_descriptors(), false, "wmi_service_descriptors", &WindowsServices::invoke_wmi},
+            {smart_card_service_descriptors(), true, "smart_card_service_descriptors", &WindowsServices::invoke_smart_card},
             {native_library_service_descriptors(), false, "native_library_service_descriptors", &WindowsServices::invoke_native_library},
             {dbghelp_service_descriptors(), false, "dbghelp_service_descriptors", &WindowsServices::invoke_dbghelp},
             {script_service_descriptors(), false, "script_service_descriptors", &WindowsServices::invoke_script},
@@ -431,6 +432,7 @@ const WindowsServices::RuntimeCatalog& WindowsServices::runtime_catalog() {
             {property_key_service_descriptors(), false, "property_key_service_descriptors", &WindowsServices::invoke_property_keys},
             {printing_escape_service_descriptors(), false, "printing_escape_service_descriptors", &WindowsServices::invoke_printing},
             {imm_service_descriptors(), false, "imm_service_descriptors", &WindowsServices::invoke_imm},
+            {imm_system_service_descriptors(), false, "imm_system_service_descriptors", &WindowsServices::invoke_imm_system},
             {shell_notification_service_descriptors(), false, "shell_notification_service_descriptors", &WindowsServices::invoke_shell_notification},
             {certificate_decode_service_descriptors(), false, "certificate_decode_service_descriptors", &WindowsServices::invoke_certificate_decode},
             {certificate_key_service_descriptors(), false, "certificate_key_service_descriptors", &WindowsServices::invoke_certificate_key},
@@ -1077,12 +1079,35 @@ void WindowsServices::initialize_runtime(GuestMemory& memory, std::u16string_vie
     // 程序看到的是一致的 Windows 安裝位置；宿主路徑只由 filesystem 映射決定。
     runtime_.environment=guest_default_environment(true);runtime_.crt_environment=runtime_.environment;
     rebuild_crt_environment(memory,GuestState{});
-    std::u16string key(1,2);runtime_.registry.keys.try_emplace(key);
-    for(const auto* part:{u"software",u"microsoft",u"windows",u"currentversion"}) {key+=u'\\';key+=part;runtime_.registry.keys.try_emplace(key);}
-    for(const auto* name:{u"programfilesdir",u"programw6432dir"}) {
-        auto data=utf16_bytes(u"C:\\Program Files");runtime_.registry.bytes+=data.size();++runtime_.registry.values;
-        runtime_.registry.keys[key][name]={1,std::move(data)};
+    // 標準安裝位置：64 位元與 WOW64（Wow6432Node）兩個檢視都提供完整的 ProgramFiles／CommonFiles 值。
+    // Inno Setup 等安裝程式以 KEY_WOW64_64KEY 讀 CommonFilesDir，缺少時直接以內部錯誤中止。
+    // 兩個檢視沿用本沙箱 x86 程序看到的同一組路徑（%ProgramFiles%、CSIDL_PROGRAM_FILES 與之一致）。
+    // 既有值保留使用者或安裝程式的修改；ProgramFilesDir／ProgramW6432Dir 維持原本每次重設的行為。
+    for(const auto* view:{u"",u"\\wow6432node"}) {
+        std::u16string key(1,2);runtime_.registry.keys.try_emplace(key);
+        key+=u"\\software";runtime_.registry.keys.try_emplace(key);
+        key+=view;runtime_.registry.keys.try_emplace(key);
+        for(const auto* part:{u"microsoft",u"windows",u"currentversion"}) {key+=u'\\';key+=part;runtime_.registry.keys.try_emplace(key);}
+        auto& values=runtime_.registry.keys[key];
+        const auto store=[&](std::u16string_view display,std::uint32_t type,std::u16string_view text,bool reset) {
+            std::u16string name(display);for(auto& c:name)if(c>=u'A' && c<=u'Z')c=static_cast<char16_t>(c+32);
+            auto data=utf16_bytes(text);
+            const auto found=values.find(name);
+            if(found!=values.end()){if(!reset)return;runtime_.registry.bytes-=std::min<std::uint64_t>(runtime_.registry.bytes,found->second.bytes.size());}
+            else ++runtime_.registry.values;
+            runtime_.registry.bytes+=data.size();values[name]={type,std::move(data),std::u16string(display)};
+        };
+        for(const auto* name:{u"ProgramFilesDir",u"ProgramW6432Dir"})store(name,1,u"C:\\Program Files",true);
+        store(u"ProgramFilesDir (x86)",1,u"C:\\Program Files (x86)",false);
+        store(u"CommonFilesDir",1,u"C:\\Program Files\\Common Files",false);
+        store(u"CommonW6432Dir",1,u"C:\\Program Files\\Common Files",false);
+        store(u"CommonFilesDir (x86)",1,u"C:\\Program Files (x86)\\Common Files",false);
+        store(u"ProgramFilesPath",2,u"%ProgramFiles%",false);
     }
+    // HKLM\Software\Microsoft\Windows NT\CurrentVersion\Fonts 是 32／64 位元共用的標準機碼（見 registry_view），
+    // 安裝程式註冊字型時以 KEY_SET_VALUE 開啟；機碼不存在會讓字型安裝整批中止並回復。
+    {std::u16string key(1,2);runtime_.registry.keys.try_emplace(key);
+        for(const auto* part:{u"software",u"microsoft",u"windows nt",u"currentversion",u"fonts"}){key+=u'\\';key+=part;runtime_.registry.keys.try_emplace(key);}}
     if(!builtin_components_provisioned(runtime_.registry))provision_builtin_components(runtime_.registry);
     {startup_profile::Scope network("services","network_configuration",true);
         if(runtime_.network.external_io && !runtime_.network.configuration->captured)

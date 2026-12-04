@@ -6,6 +6,8 @@
 #include "spirv_geometry_stream.hpp"
 #include "d3d12_geometry_stream.hpp"
 #include <algorithm>
+#include <bit>
+#include <optional>
 #include <atomic>
 #include <cstdlib>
 #include <filesystem>
@@ -258,9 +260,46 @@ void rewrite_reduction_samples(GraphicsModernShader& result,std::uint32_t stage)
     source.insert(source.find('\n',header)+1,reduction_helpers);
 }
 }
+namespace {
+// D3D12 靜態取樣器（graphics_sampler 的 52 位元組結構）→ MSL 常數取樣器，欄位對應與 MetalGl::graphics_sampler 相同。
+// MSL 常數取樣器沒有的設定（MIN／MAX 縮減、LOD bias、MIRROR_ONCE 定址）回傳空值，該取樣器照常走執行期綁定。
+std::optional<spirv_cross::MSLConstexprSampler> constant_sampler(const GraphicsStaticSampler& sampler){
+    const auto value=[&](unsigned at){std::uint32_t v;std::memcpy(&v,sampler.desc.data()+at,4);return v;};
+    const auto real=[&](unsigned at){return std::bit_cast<float>(value(at));};
+    const auto filter=value(0),reduction=(filter>>7)&3U;
+    if(reduction>=2 || real(16)!=0.0F)return std::nullopt;
+    spirv_cross::MSLConstexprSampler c;
+    c.min_filter=(filter&0x10)?spirv_cross::MSL_SAMPLER_FILTER_LINEAR:spirv_cross::MSL_SAMPLER_FILTER_NEAREST;
+    c.mag_filter=(filter&4)?spirv_cross::MSL_SAMPLER_FILTER_LINEAR:spirv_cross::MSL_SAMPLER_FILTER_NEAREST;
+    c.mip_filter=(filter&1)?spirv_cross::MSL_SAMPLER_MIP_FILTER_LINEAR:spirv_cross::MSL_SAMPLER_MIP_FILTER_NEAREST;
+    const auto address=[](std::uint32_t mode)->std::optional<spirv_cross::MSLSamplerAddress>{
+        switch(mode){case 1:return spirv_cross::MSL_SAMPLER_ADDRESS_REPEAT;case 2:return spirv_cross::MSL_SAMPLER_ADDRESS_MIRRORED_REPEAT;
+            case 3:return spirv_cross::MSL_SAMPLER_ADDRESS_CLAMP_TO_EDGE;case 4:return spirv_cross::MSL_SAMPLER_ADDRESS_CLAMP_TO_BORDER;default:return std::nullopt;}
+    };
+    const auto s=address(value(4)),t=address(value(8)),r=address(value(12));
+    if(!s || !t || !r)return std::nullopt;
+    c.s_address=*s;c.t_address=*t;c.r_address=*r;
+    if(filter&0x40){c.anisotropy_enable=true;c.max_anisotropy=static_cast<int>(std::clamp(value(20),1U,16U));}
+    if(reduction==1){
+        // D3D12：1 NEVER、2 LESS、3 EQUAL、4 LESS_EQUAL、5 GREATER、6 NOT_EQUAL、7 GREATER_EQUAL、8 ALWAYS。
+        static constexpr std::array<spirv_cross::MSLSamplerCompareFunc,8> compare{spirv_cross::MSL_SAMPLER_COMPARE_FUNC_NEVER,spirv_cross::MSL_SAMPLER_COMPARE_FUNC_LESS,
+            spirv_cross::MSL_SAMPLER_COMPARE_FUNC_EQUAL,spirv_cross::MSL_SAMPLER_COMPARE_FUNC_LESS_EQUAL,spirv_cross::MSL_SAMPLER_COMPARE_FUNC_GREATER,
+            spirv_cross::MSL_SAMPLER_COMPARE_FUNC_NOT_EQUAL,spirv_cross::MSL_SAMPLER_COMPARE_FUNC_GREATER_EQUAL,spirv_cross::MSL_SAMPLER_COMPARE_FUNC_ALWAYS};
+        const auto func=value(24);if(func<1 || func>8)return std::nullopt;
+        c.compare_enable=true;c.compare_func=compare[func-1];
+    }
+    if(real(28)==1 && real(32)==1 && real(36)==1 && real(40)==1)c.border_color=spirv_cross::MSL_SAMPLER_BORDER_COLOR_OPAQUE_WHITE;
+    else c.border_color=real(40)==0?spirv_cross::MSL_SAMPLER_BORDER_COLOR_TRANSPARENT_BLACK:spirv_cross::MSL_SAMPLER_BORDER_COLOR_OPAQUE_BLACK;
+    const auto low=std::max(0.0F,real(44)),high=real(48);
+    if(!(low<=high))return std::nullopt;
+    if(low>0.0F || high<1000.0F){c.lod_clamp_enable=true;c.lod_clamp_min=low;c.lod_clamp_max=std::min(high,1000.0F);}
+    return c;
+}
+}
 // io_layout：轉譯前的介面變數形狀 {輸出, location, 分量, 向量長度, patch}，供細分連結對齊（只有連結建立時需要）。
+// statics：根簽章的靜態取樣器；符合的離散取樣器改為常數取樣器（見 graphics_modern_shader 的 statics 版本）。
 static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::span<const std::uint8_t> bytes,bool point_capture=false,GraphicsGeometryStream* geometry=nullptr,const GraphicsModernTessellationLink* link=nullptr,
-                                                    std::vector<std::array<std::uint32_t,5>>* io_layout=nullptr){
+                                                    std::vector<std::array<std::uint32_t,5>>* io_layout=nullptr,std::span<const GraphicsStaticSampler> statics={}){
     static std::mutex lock;const std::lock_guard guard(lock);
     if(!graphics_modern_shader_required(bytes))throw std::invalid_argument("著色器不是 DXIL 或 SM5.1 DXBC");
     if(const char* directory=std::getenv("X64ARM_DUMP_DXBC");directory && *directory){
@@ -298,7 +337,15 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
     // 共用後端的離散 UAV 槽只有 u0–u7，Metal 函式參數最多 8 張 read_write 紋理；超出的 UAV 紋理同樣改走描述元表
     // （D3D12 的 UAV 紋理必定來自描述元表；UAV 緩衝可能是根描述元，不走此路）。單一描述元以長度 2 宣告，讓 vkd3d 產生執行期陣列並以索引 0 存取；
     // 這類綁定依暫存器由大到小排在最後，vkd3d 依序比對時其他暫存器會先命中自己的綁定。
-    struct Descriptor {vkd3d_shader_descriptor_type type;unsigned register_index,count,space;bool buffer,table;};
+    struct Descriptor {vkd3d_shader_descriptor_type type;unsigned register_index,count,space;bool buffer,table;unsigned dimension;};
+    // 宣告維度（D3D SRV 維度編號，同 HLSLcc 的 eDimension）：綁定時讓 Metal 視圖類型跟隨著色器宣告（見 metal_programmable.inc graphics_bind）。
+    const auto declared_dimension=[](vkd3d_shader_resource_type type)->unsigned{
+        switch(type){
+        case VKD3D_SHADER_RESOURCE_BUFFER:return 1;case VKD3D_SHADER_RESOURCE_TEXTURE_1D:return 2;case VKD3D_SHADER_RESOURCE_TEXTURE_1DARRAY:return 3;
+        case VKD3D_SHADER_RESOURCE_TEXTURE_2D:return 4;case VKD3D_SHADER_RESOURCE_TEXTURE_2DARRAY:return 5;case VKD3D_SHADER_RESOURCE_TEXTURE_2DMS:return 6;
+        case VKD3D_SHADER_RESOURCE_TEXTURE_2DMSARRAY:return 7;case VKD3D_SHADER_RESOURCE_TEXTURE_3D:return 8;case VKD3D_SHADER_RESOURCE_TEXTURE_CUBE:return 9;
+        case VKD3D_SHADER_RESOURCE_TEXTURE_CUBEARRAY:return 10;default:return 0;}
+    };
     std::vector<vkd3d_shader_resource_binding> bindings,overflow;std::vector<Descriptor> overflow_descriptors;std::map<unsigned,Descriptor> by_binding;
     unsigned read_write=0;
     // 離散 UAV 緩衝：共用後端只有 u0–u7 八個 UAV 槽。D3D12（resource binding tier 2）的著色器可宣告更多離散 UAV，
@@ -351,7 +398,7 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
         vkd3d_shader_resource_binding binding{};binding.type=d.type;binding.register_space=d.register_space;binding.register_index=d.register_index;
         binding.shader_visibility=VKD3D_SHADER_VISIBILITY_ALL;binding.binding.set=0;binding.binding.count=spilled?std::max(d.count,2U):d.count;
         binding.flags=d.type==VKD3D_SHADER_DESCRIPTOR_TYPE_SAMPLER?0U:buffer?VKD3D_SHADER_BINDING_FLAG_BUFFER:VKD3D_SHADER_BINDING_FLAG_IMAGE;
-        const Descriptor descriptor{d.type,d.register_index,d.count,d.register_space,buffer,table};
+        const Descriptor descriptor{d.type,d.register_index,d.count,d.register_space,buffer,table,d.type==VKD3D_SHADER_DESCRIPTOR_TYPE_CBV || d.type==VKD3D_SHADER_DESCRIPTOR_TYPE_SAMPLER?0U:declared_dimension(d.resource_type)};
         if(spilled){overflow.push_back(binding);overflow_descriptors.push_back(descriptor);continue;}
         binding.binding.binding=static_cast<unsigned>(bindings.size());by_binding.emplace(binding.binding.binding,descriptor);bindings.push_back(binding);
     }
@@ -372,9 +419,10 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
         counter_registers.emplace(counter.binding.binding,std::pair<unsigned,unsigned>{d.register_space,d.register_index});counters.push_back(counter);
     }
     // 描述元表（bindless）需要動態索引描述元陣列：開啟 EXT_descriptor_indexing，SPIRV-Cross 再以執行期陣列輸出。
-    static constexpr vkd3d_shader_spirv_extension extensions[]{VKD3D_SHADER_SPIRV_EXTENSION_EXT_DESCRIPTOR_INDEXING};
+    // 頂點／domain 著色器輸出 SV_RenderTargetArrayIndex／SV_ViewportArrayIndex 需要 EXT_shader_viewport_index_layer（Metal 原生支援）。
+    static constexpr vkd3d_shader_spirv_extension extensions[]{VKD3D_SHADER_SPIRV_EXTENSION_EXT_DESCRIPTOR_INDEXING,VKD3D_SHADER_SPIRV_EXTENSION_EXT_VIEWPORT_INDEX_LAYER};
     vkd3d_shader_spirv_target_info target{};target.type=VKD3D_SHADER_STRUCTURE_TYPE_SPIRV_TARGET_INFO;target.environment=VKD3D_SHADER_SPIRV_ENVIRONMENT_VULKAN_1_1;
-    target.extensions=extensions;target.extension_count=1;
+    target.extensions=extensions;target.extension_count=2;
     vkd3d_shader_interface_info interface{};interface.type=VKD3D_SHADER_STRUCTURE_TYPE_INTERFACE_INFO;interface.next=&target;
     interface.bindings=bindings.data();interface.binding_count=static_cast<unsigned>(bindings.size());
     interface.uav_counters=counters.data();interface.uav_counter_count=static_cast<unsigned>(counters.size());info.next=&interface;
@@ -588,8 +636,15 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
     };
     // 非零 register space 的離散描述元：共用後端的 b／t／s／u 槽位沒有 space，改用本著色器 space 0 未占用的槽位；
     // 綁定保存原始 (space, register)，執行期依根簽章找到對應的根參數或表範圍後放入該槽位。
+    // 符合根簽章靜態取樣器的單一離散取樣器：在著色器內建成常數取樣器，不占用槽位也不產生執行期綁定。
+    std::map<unsigned,spirv_cross::MSLConstexprSampler> constant_samplers;
+    if(!statics.empty())for(const auto& [binding,d]:by_binding)if(d.type==VKD3D_SHADER_DESCRIPTOR_TYPE_SAMPLER && !d.table && d.count==1)
+        for(const auto& sampler:statics)if(sampler.space==d.space && sampler.reg==d.register_index){
+            if(auto converted=constant_sampler(sampler))constant_samplers.emplace(binding,*converted);
+            break;
+        }
     std::array<bool,15> constant_used{};std::array<bool,128> resource_used{};std::array<bool,16> sampler_used{};
-    for(const auto& [binding,d]:by_binding)if(!d.table && !d.space)for(unsigned j=0;j<d.count;++j){
+    for(const auto& [binding,d]:by_binding)if(!d.table && !d.space && !constant_samplers.contains(binding))for(unsigned j=0;j<d.count;++j){
         const auto reg=d.register_index+j;
         if(d.type==VKD3D_SHADER_DESCRIPTOR_TYPE_CBV && reg<constant_used.size())constant_used[reg]=true;
         else if(d.type==VKD3D_SHADER_DESCRIPTOR_TYPE_SRV && reg<resource_used.size())resource_used[reg]=true;
@@ -636,6 +691,7 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
                 continue;
             }
             const auto& d=found->second;unsigned kind=0,native=0;
+            if(group==3)if(const auto constant=constant_samplers.find(binding);constant!=constant_samplers.end()){compiler.remap_constexpr_sampler(resource.id,constant->second);continue;}
             spirv_cross::MSLResourceBinding mapping{};mapping.stage=model;mapping.desc_set=0;mapping.binding=binding;mapping.count=d.count;
             if(d.table){
                 // 執行期陣列：SPIRV-Cross 以 [[buffer(n)]] 的 device const void* 傳入，n 取自該資源種類的索引。
@@ -658,9 +714,9 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
                 const bool high=(d.type==VKD3D_SHADER_DESCRIPTOR_TYPE_CBV && reg>=constant_used.size()) ||
                     (d.type==VKD3D_SHADER_DESCRIPTOR_TYPE_SRV && reg>=resource_used.size()) ||
                     (d.type==VKD3D_SHADER_DESCRIPTOR_TYPE_SAMPLER && reg>=sampler_used.size());
-                if(d.space || high){result.bindings.push_back({kind,spaced_slot(d.type),native+j,UINT32_MAX,d.space,0,reg});continue;}
+                if(d.space || high){result.bindings.push_back({kind,spaced_slot(d.type),native+j,UINT32_MAX,d.space,0,reg,d.dimension});continue;}
                 const auto [slot,source]=kind==4?uav_slot(reg):std::pair<unsigned,unsigned>{reg,UINT32_MAX};
-                result.bindings.push_back({kind,slot,native+j,UINT32_MAX,0,0,source});
+                result.bindings.push_back({kind,slot,native+j,UINT32_MAX,0,0,source,d.dimension});
             }
         }
     };
@@ -755,14 +811,14 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
 }
 namespace {
 // 跨程序快取的記錄格式（格式版本、MSL、入口、綁定、頂點輸入、執行緒群組大小）；欄位全部以小端 32 位元長度前綴。
-constexpr std::uint32_t modern_record_version=11; // 11：型別化緩衝描述元陣列（綁定的 typed_array、spvTypedBufferArray）。 10：MIN／MAX 取樣器模擬（綁定種類 13／14、明確 LOD、不內嵌、SPV_REDUCTION_ENABLED 巨集閘門）。
+constexpr std::uint32_t modern_record_version=12; // 12：綁定的宣告維度（dimension）。 11：型別化緩衝描述元陣列（綁定的 typed_array、spvTypedBufferArray）。 10：MIN／MAX 取樣器模擬（綁定種類 13／14、明確 LOD、不內嵌、SPV_REDUCTION_ENABLED 巨集閘門）。
 std::vector<std::uint8_t> encode_modern_shader(const GraphicsModernShader& shader){
-    std::vector<std::uint8_t> out;out.reserve(shader.source.size()+shader.bindings.size()*28+256);
+    std::vector<std::uint8_t> out;out.reserve(shader.source.size()+shader.bindings.size()*32+256);
     const auto put=[&](std::uint32_t value){const auto* bytes=reinterpret_cast<const std::uint8_t*>(&value);out.insert(out.end(),bytes,bytes+4);};
     const auto text=[&](const std::string& value){put(static_cast<std::uint32_t>(value.size()));out.insert(out.end(),value.begin(),value.end());};
     put(modern_record_version);text(shader.source);text(shader.entry);
     put(static_cast<std::uint32_t>(shader.bindings.size()));
-    for(const auto& b:shader.bindings){put(b.type);put(b.slot);put(b.native_slot);put(b.counter_slot);put(b.space);put(b.count);put(b.source);put(b.typed_array);}
+    for(const auto& b:shader.bindings){put(b.type);put(b.slot);put(b.native_slot);put(b.counter_slot);put(b.space);put(b.count);put(b.source);put(b.typed_array);put(b.dimension);}
     put(static_cast<std::uint32_t>(shader.inputs.size()));
     for(const auto& input:shader.inputs){text(input.semantic);put(input.index);put(input.attribute);}
     for(const auto value:shader.threads)put(value);
@@ -780,9 +836,9 @@ std::optional<GraphicsModernShader> decode_modern_shader(std::span<const std::ui
         value.assign(reinterpret_cast<const char*>(bytes.data()+at),size);at+=size;return value;};
     if(get()!=modern_record_version || !ok)return std::nullopt;
     GraphicsModernShader shader;shader.source=text();shader.entry=text();
-    const auto bindings=get();if(!ok || bindings>(bytes.size()-at)/28)return std::nullopt;
+    const auto bindings=get();if(!ok || bindings>(bytes.size()-at)/32)return std::nullopt;
     shader.bindings.resize(bindings);
-    for(auto& b:shader.bindings){b.type=get();b.slot=get();b.native_slot=get();b.counter_slot=get();b.space=get();b.count=get();b.source=get();b.typed_array=get();}
+    for(auto& b:shader.bindings){b.type=get();b.slot=get();b.native_slot=get();b.counter_slot=get();b.space=get();b.count=get();b.source=get();b.typed_array=get();b.dimension=get();}
     const auto inputs=get();if(!ok || inputs>(bytes.size()-at)/12)return std::nullopt;
     shader.inputs.resize(inputs);
     for(auto& input:shader.inputs){input.semantic=text();input.index=get();input.attribute=get();}
@@ -899,5 +955,10 @@ GraphicsModernShader graphics_modern_shader(std::uint32_t stage,std::span<const 
     auto result=translate_modern_shader(stage,bytes);
     detail::shader_memory_cache_store(key,encode_modern_shader(result));
     return result;
+}
+GraphicsModernShader graphics_modern_shader(std::uint32_t stage,std::span<const std::uint8_t> bytes,std::span<const GraphicsStaticSampler> statics){
+    if(statics.empty())return graphics_modern_shader(stage,bytes);
+    if(stage!=0 && stage!=1 && stage!=5 && stage!=7 && stage!=8)throw std::invalid_argument("靜態取樣器變體不支援此著色器階段："+std::to_string(stage));
+    return translate_modern_shader(stage,bytes,false,nullptr,nullptr,nullptr,statics);
 }
 }

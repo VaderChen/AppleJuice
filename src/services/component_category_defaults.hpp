@@ -1,7 +1,12 @@
 #pragma once
+#include "ddraw_classes.hpp"
+#include "dxfile_classes.hpp"
 #include "font_embedding_policy.hpp"
+#include "mf_readwrite_registration.h"
+#include "oleacc_classes.hpp"
 #include "quartz_classes.hpp"
 #include "registry_direct_write.hpp"
+#include "winhttp_com_registration.h"
 #include "x64arm/windows_guid.hpp"
 
 namespace x64arm {
@@ -13,7 +18,10 @@ inline bool component_provisioned(const RegistryState& state,const char16_t* nam
 }
 inline bool builtin_components_provisioned(const RegistryState& state) {
     return component_provisioned(state,u"comcat") && component_provisioned(state,u"quartz") &&
-           component_provisioned(state,u"t2embed");
+           component_provisioned(state,u"ddraw") && component_provisioned(state,u"ddrawex") &&
+           component_provisioned(state,u"d3dxof") && component_provisioned(state,u"oleacc") &&
+           component_provisioned(state,u"t2embed") && component_provisioned(state,u"winhttp") &&
+           component_provisioned(state,u"mfreadwrite");
 }
 inline void provision_inproc_classes(RegistryState& state,const char16_t* component,
                                      std::span<const com_registry::ClassEntry> classes,std::u16string_view module) {
@@ -45,8 +53,31 @@ inline void provision_inproc_classes(RegistryState& state,const char16_t* compon
 }
 inline void provision_builtin_components(RegistryState& state) {
     static constexpr com_registry::ClassEntry manager[]{{ole_standard_guid(0x0002e005),{}}};
+    static constexpr com_registry::ClassEntry readwrite[]{{
+        {0x0f,0xed,0xe2,0x48,0xc2,0x98,0x37,0x4a,0xbe,0xd5,0x16,0x63,0x12,0xdd,0xd8,0x3f},u"" MF_READWRITE_CLASS_NAME
+    }};
     provision_inproc_classes(state,u"comcat",manager,u"comcat.dll");
     provision_inproc_classes(state,u"quartz",quartz::classes,quartz::server_path());
+    provision_inproc_classes(state,u"ddraw",ddraw::classes,ddraw::server_path());
+    provision_inproc_classes(state,u"ddrawex",ddraw::extended_classes,ddraw::extended_server_path());
+    provision_inproc_classes(state,u"d3dxof",dxfile::classes,dxfile::server_path());
+    provision_inproc_classes(state,u"oleacc",oleacc::classes,oleacc::server_path());
+    provision_inproc_classes(state,u"mfreadwrite",readwrite,u"" MF_READWRITE_SERVER);
+    if(!component_provisioned(state,u"winhttp")){
+        for(const auto view:{RegistryView::Native64,RegistryView::Wow32}){
+            const auto put=[&](std::u16string_view suffix,std::u16string_view name,std::u16string_view value){
+                const auto path=registry_view_path(std::u16string(1,0)+u"\\"+std::u16string(suffix),view);
+                const auto machine=registry_view_path(u"\x0002\\software\\classes\\"+std::u16string(suffix),view);
+                if(!registry_direct::find_value(state,registry_direct::folded(path),name) &&
+                   !registry_direct::find_value(state,registry_direct::folded(machine),name))
+                    registry_direct::put_value(state,path,name,1,utf16_bytes(value),0);
+            };
+#define WINHTTP_DEFAULT(path,name,value) put(u"" path,u"" name,u"" value);
+            WINHTTP_COM_REGISTRATION(WINHTTP_DEFAULT)
+#undef WINHTTP_DEFAULT
+        }
+        registry_direct::put_value(state,system_components_key,u"winhttp",4,{1,0,0,0},0);
+    }
     if(component_provisioned(state,u"t2embed"))return;
     const auto path=std::u16string(u"\x0002\\")+font_embedding::registry_path;
     for(const auto view:{RegistryView::Native64,RegistryView::Wow32}){

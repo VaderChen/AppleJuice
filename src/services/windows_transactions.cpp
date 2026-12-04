@@ -3,6 +3,8 @@
 #include "x64arm/unicode.hpp"
 #include "x64arm/security_descriptor.hpp"
 #include "x64arm/windows_security_attributes.hpp"
+#include "x64arm/registry_store.hpp"
+#include "registry_ktm.hpp"
 #include <algorithm>
 #include <chrono>
 
@@ -21,8 +23,12 @@ struct KtmTransaction {
     std::uint32_t options{},isolation_level{},isolation_flags{},timeout{},outcome{1};
     std::chrono::steady_clock::time_point created{std::chrono::steady_clock::now()};
     std::vector<KtmOperation> operations;std::map<std::string,KtmNameView> names;std::uint64_t sequence{};
+    std::unique_ptr<RegistryKtmState> registry;
 };
-struct TransactionState {std::map<std::uint64_t,std::shared_ptr<KtmTransaction>> handles;};
+struct TransactionState {
+    std::map<std::uint64_t,std::shared_ptr<KtmTransaction>> handles;
+    std::map<std::uint64_t,std::shared_ptr<KtmTransaction>> registry_handles;
+};
 namespace {
 constexpr std::uint32_t not_active=6701,already_aborted=6704,already_committed=6705;
 constexpr std::uint32_t undetermined=1,committed=2,aborted=3;
@@ -44,7 +50,15 @@ bool staging_leaf(std::string_view leaf){return leaf.find(".~ktm-")!=std::string
 // 交易放棄（回滾、逾時、最後一個 handle 關閉、提交失敗）：刪除尚未套用的暫存檔並丟棄作業。
 void discard_operations(ReadOnlyFiles& files,KtmTransaction& transaction){
     for(const auto& operation:transaction.operations)if(operation.staged)(void)files.remove(operation.from,false);
-    transaction.operations.clear();transaction.names.clear();
+    transaction.operations.clear();transaction.names.clear();transaction.registry.reset();
+}
+std::uint32_t transaction_status(ReadOnlyFiles& files,KtmTransaction& transaction){
+    if(transaction.outcome==undetermined && transaction.timeout &&
+       std::chrono::steady_clock::now()-transaction.created>std::chrono::milliseconds(transaction.timeout)){
+        transaction.outcome=aborted;
+        discard_operations(files,transaction);
+    }
+    return transaction.outcome==undetermined?0U:transaction.outcome==committed?already_committed:already_aborted;
 }
 }
 std::span<const WindowsServiceDescriptor> transaction_service_descriptors(){
@@ -86,6 +100,174 @@ std::uint64_t WindowsServices::duplicate_transaction(std::uint64_t handle){
     if(!transaction_handle(handle))return 0;const auto copy=runtime_.allocate_wait_handle();
     transactions_->handles.emplace(copy,transactions_->handles.at(handle));return copy;
 }
+RegistryKtmAccess WindowsServices::open_registry_ktm(std::uint64_t key,std::optional<std::uint64_t> transaction){
+    if(!transactions_)return {{},nullptr,transaction?6U:0U};
+    auto bound=transactions_->registry_handles.find(key);
+    if(bound!=transactions_->registry_handles.end() && !runtime_.registry.handles.contains(key)){
+        transactions_->registry_handles.erase(bound);
+        bound=transactions_->registry_handles.end();
+    }
+    std::shared_ptr<KtmTransaction> owner;
+    if(transaction){
+        const auto found=transactions_->handles.find(*transaction);
+        if(found==transactions_->handles.end())return {{},nullptr,6};
+        owner=found->second;
+        if(bound!=transactions_->registry_handles.end() && bound->second!=owner)
+            return {{},nullptr,6700};
+    }else if(bound!=transactions_->registry_handles.end())owner=bound->second;
+    else return {};
+    if(const auto status=transaction_status(filesystem_,*owner))return {{},nullptr,status==already_committed?not_active:status};
+    if(!owner->registry){
+        // 以最新的持久登錄資料建立讀取快照。後續每次呼叫都在同一份私有視圖上操作。
+        if(!registry_file_.empty() && !runtime_.network.external_io)
+            throw HostCallFault("比較模式不允許持久登錄檔 I/O");
+        std::set<const KtmTransaction*> active_views;
+        for(const auto& [handle,candidate]:transactions_->handles){
+            (void)handle;
+            if(candidate->registry)active_views.insert(candidate.get());
+        }
+        if(active_views.size()>=32)return {{},nullptr,8};
+        RegistryTransaction read(runtime_.registry,registry_file_,&registry_store_cache_,true);
+        if(read.error)return {{},nullptr,read.error};
+        restore_app_hives(runtime_.registry);
+        initialize_registry_views(runtime_.registry);
+        auto view=std::make_unique<RegistryKtmState>();
+        view->baseline=runtime_.registry;
+        view->baseline.handles.clear();
+        view->working=view->baseline;
+        owner->registry=std::move(view);
+    }
+    return {owner,&owner->registry->working,0};
+}
+void WindowsServices::bind_registry_ktm(std::uint64_t key,const std::shared_ptr<KtmTransaction>& transaction){
+    transactions_->registry_handles.insert_or_assign(key,transaction);
+}
+void WindowsServices::close_registry_ktm(std::uint64_t key){
+    if(transactions_)transactions_->registry_handles.erase(key);
+}
+std::uint32_t WindowsServices::commit_registry_ktm(KtmTransaction& transaction,GuestState& state,GuestMemory& memory){
+    constexpr std::uint32_t conflict=6800; // ERROR_TRANSACTIONAL_CONFLICT
+    auto& baseline=transaction.registry->baseline;
+    const auto& working=transaction.registry->working;
+    auto& live=runtime_.registry;
+    using Paths=std::set<std::u16string>;
+    const auto same=[](const auto& left,const auto& right,const auto& path){
+        const auto a=left.find(path),b=right.find(path);
+        if(a==left.end() || b==right.end())return a==left.end() && b==right.end();
+        return a->second==b->second;
+    };
+    Paths changed;
+    const auto gather=[&](const auto& before,const auto& after){
+        for(const auto& [path,value]:after){
+            (void)value;
+            if(!same(before,after,path))changed.insert(path);
+        }
+        for(const auto& [path,value]:before){
+            (void)value;
+            if(!after.contains(path))changed.insert(path);
+        }
+    };
+    gather(baseline.keys,working.keys);
+    gather(baseline.display_names,working.display_names);
+    gather(baseline.classes,working.classes);
+    gather(baseline.modified_times,working.modified_times);
+    for(const auto& path:baseline.volatile_keys)if(!working.volatile_keys.contains(path))changed.insert(path);
+    for(const auto& path:working.volatile_keys)if(!baseline.volatile_keys.contains(path))changed.insert(path);
+    if(changed.empty())return 0;
+
+    if(!registry_file_.empty() && !runtime_.network.external_io)return 50;
+    RegistryIoScope io([&](const auto& work){await_registry_io(state,memory,work);});
+    RegistryTransaction publish(live,registry_file_,&registry_store_cache_);
+    if(publish.error)return publish.error;
+    restore_app_hives(live);
+    initialize_registry_views(live);
+    // 補上本次涉及的繼承 ACL，避免先前的唯讀查詢是否已快取預設 ACL 影響衝突判定。
+    Paths checked=changed;
+    for(const auto& path:changed)
+        for(auto end=path.rfind(u'\\');end!=path.npos;){
+            const auto parent=path.substr(0,end);
+            checked.insert(parent);
+            end=parent.rfind(u'\\');
+        }
+    const auto load_acl=[&]{
+        for(const auto& path:checked)if(live.keys.contains(path))(void)registry_security_descriptor(path);
+    };
+    load_acl();
+    {RegistryKtmView reference(live,&baseline);load_acl();}
+    const auto committed_key=[](const std::u16string& key,const std::u16string& parent){
+        return key==parent || (key.starts_with(parent) && key[parent.size()]==u'\\');
+    };
+    for(const auto& path:changed){
+        for(const auto& [mount,description]:live.hives){
+            (void)description;
+            if(committed_key(path,mount))return 50; // 自訂掛載的 hive 由另一個持久資源管理。
+        }
+        if(live.generated_keys.contains(path) || baseline.generated_keys.contains(path))return 5;
+        if(!same(live.keys,baseline.keys,path) ||
+           !same(live.display_names,baseline.display_names,path) ||
+           !same(live.security_descriptors,baseline.security_descriptors,path) ||
+           !same(live.classes,baseline.classes,path) ||
+           live.volatile_keys.contains(path)!=baseline.volatile_keys.contains(path))return conflict;
+        for(auto end=path.rfind(u'\\');end!=path.npos;){
+            const auto parent=path.substr(0,end);
+            if(!changed.contains(parent) &&
+               (live.keys.contains(parent)!=baseline.keys.contains(parent) ||
+                !same(live.security_descriptors,baseline.security_descriptors,parent)))return conflict;
+            end=parent.rfind(u'\\');
+        }
+        if(!working.keys.contains(path)){
+            const auto prefix=path+u"\\";
+            for(auto child=live.keys.lower_bound(prefix);child!=live.keys.end() && child->first.starts_with(prefix);++child)
+                if(!baseline.keys.contains(child->first) || !changed.contains(child->first))return conflict;
+        }
+    }
+    auto merged=live;
+    const auto copy=[](auto& output,const auto& input,const auto& path){
+        if(const auto value=input.find(path);value!=input.end())output.insert_or_assign(path,value->second);
+        else output.erase(path);
+    };
+    std::vector<std::pair<std::u16string,std::uint32_t>> notifications;
+    for(const auto& path:changed){
+        const bool before=live.keys.contains(path),after=working.keys.contains(path);
+        if(before!=after)notifications.emplace_back(path.substr(0,path.find_last_of(u'\\')),1);
+        if(!same(live.keys,working.keys,path))notifications.emplace_back(path,4);
+        const bool acl_edit=working.security_descriptors.contains(path) &&
+            !same(baseline.security_descriptors,working.security_descriptors,path);
+        if(acl_edit)notifications.emplace_back(path,8);
+        if(before==after && !same(baseline.modified_times,working.modified_times,path) &&
+           !same(live.modified_times,baseline.modified_times,path) &&
+           !same(live.modified_times,working.modified_times,path) &&
+           !same(baseline.keys,working.keys,path))return conflict;
+        copy(merged.keys,working.keys,path);
+        copy(merged.display_names,working.display_names,path);
+        if(!after || acl_edit)copy(merged.security_descriptors,working.security_descriptors,path);
+        copy(merged.classes,working.classes,path);
+        if(!same(baseline.modified_times,working.modified_times,path))copy(merged.modified_times,working.modified_times,path);
+        if(working.volatile_keys.contains(path))merged.volatile_keys.insert(path);
+        else merged.volatile_keys.erase(path);
+    }
+    merged.bytes=merged.values=0;
+    for(const auto& [path,values]:merged.keys){
+        (void)path;
+        merged.values+=values.size();
+        for(const auto& [name,value]:values){(void)name;merged.bytes+=value.bytes.size();}
+    }
+    if(merged.keys.size()>4096 || merged.values>4096 || merged.bytes>output_limit)return 8;
+    std::swap(live,merged);
+    try{
+        if(const auto error=publish.commit()){
+            std::swap(live,merged);
+            return error;
+        }
+    }catch(...){
+        std::swap(live,merged);
+        throw;
+    }
+    // 開啟中的讀取者只能在登錄與 TxF 都越過提交點後收到通知。
+    try{for(const auto& [path,filter]:notifications)poll_registry_notifications(false,path,filter,&memory);}
+    catch(const std::bad_alloc&){} // 通知配置失敗不能撤回已寫入的登錄資料。
+    return 0;
+}
 std::optional<std::uint32_t> WindowsServices::invoke_transactions(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto symbol=service.symbol;
     const auto u32=[&](unsigned i){return static_cast<std::uint32_t>(arg(i));};
@@ -96,18 +278,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_transactions(GuestState& st
     auto& ktm=transaction_state();
     const auto active=[&](std::uint64_t handle,std::shared_ptr<KtmTransaction>& out)->std::uint32_t{
         const auto found=ktm.handles.find(handle);if(found==ktm.handles.end())return 6;out=found->second;
-        if(out->outcome==undetermined && out->timeout &&
-           std::chrono::steady_clock::now()-out->created>std::chrono::milliseconds(out->timeout)){
-            out->outcome=aborted;discard_operations(filesystem_,*out); // 逾時即由 KTM 回滾。
-        }
-        return out->outcome==undetermined?0U:out->outcome==committed?already_committed:already_aborted;
+        return transaction_status(filesystem_,*out);
     };
     try{
         if(symbol=="NtCreateTransaction" || symbol=="NtCommitTransaction" || symbol=="NtRollbackTransaction"){
             // 原生 API 與 ktmw32 共用同一份交易：轉呼叫 CreateTransaction／CommitTransaction／RollbackTransaction，Win32 錯誤轉回 NTSTATUS，不改動 LastError。
             const auto status_of=[](std::uint32_t code)->std::uint32_t{switch(code){case 0:return 0;case 2:return 0xc0000034U;case 3:return 0xc000003aU;case 5:return 0xc0000022U;case 6:return 0xc0000008U;
                 case 8:return 0xc0000017U;case 32:return 0xc0000043U;case 87:return 0xc000000dU;case 145:return 0xc0000101U;case 183:return 0xc0000035U;case 267:return 0xc0000103U;case 998:return 0xc0000005U;
-                case 6701:return 0xc0190003U;case 6704:return 0xc0190015U;case 6705:return 0xc0190016U;default:return 0xc0000001U;}};
+                case 6700:return 0xc0190002U;case 6701:return 0xc0190003U;case 6704:return 0xc0190015U;case 6705:return 0xc0190016U;
+                case 6800:return 0xc0190001U;default:return 0xc0000001U;}};
             const auto saved=last_error_;const auto done=[&](std::uint32_t status){last_error_=saved;arg.return_to(state,status);return std::optional<std::uint32_t>{};};
             if(symbol!="NtCreateTransaction"){
                 // (TransactionHandle, Wait)：本後端的提交為同步，Wait 為 FALSE 時同樣在返回前完成。
@@ -199,9 +378,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_transactions(GuestState& st
             const auto error=active(arg(0),transaction);
             if(error){fail(error);return finish();}
             if(filesystem_.writable() && !runtime_.network.external_io)throw HostCallFault("比較模式不允許宿主檔案交易提交");
-            const auto commit_error=commit_transaction(*transaction);
+            const auto commit_error=commit_transaction(*transaction,state,memory);
             // 失敗時各步已復原，暫存檔回到暫存名，一併刪除。
-            if(commit_error)discard_operations(filesystem_,*transaction);else {transaction->operations.clear();transaction->names.clear();}
+            if(commit_error)discard_operations(filesystem_,*transaction);
+            else {transaction->operations.clear();transaction->names.clear();transaction->registry.reset();}
             if(commit_error){transaction->outcome=aborted;fail(commit_error);}else {transaction->outcome=committed;result=1;}
             return finish();
         }
@@ -360,7 +540,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_transactions(GuestState& st
     catch(const std::bad_alloc&){fail(8);result=symbol=="CreateTransaction" || symbol.starts_with("FindFirstFileTransacted") || symbol.starts_with("CreateFileTransacted")?invalid_handle:0;}
     return finish();
 }
-std::uint32_t WindowsServices::commit_transaction(KtmTransaction& transaction){
+std::uint32_t WindowsServices::commit_transaction(KtmTransaction& transaction,GuestState& state,GuestMemory& memory){
     // 每一步都可逆：刪除與被取代的目標先改名到同目錄的暫存名，全部成功後才實際刪除。
     struct Undo {enum class Kind {Rename,RemoveDirectory,RemoveFile} kind;std::string from,to;};
     std::vector<Undo> undo;std::vector<std::pair<std::string,bool>> staged;
@@ -404,6 +584,9 @@ std::uint32_t WindowsServices::commit_transaction(KtmTransaction& transaction){
             undo.push_back({Undo::Kind::RemoveDirectory,operation.to,{}});
         }
     }
+    if(!error && transaction.registry)try{error=commit_registry_ktm(transaction,state,memory);}
+        catch(const std::bad_alloc&){error=8;}
+        catch(const std::exception&){error=1016;}
     if(error){
         for(auto it=undo.rbegin();it!=undo.rend();++it){
             if(it->kind==Undo::Kind::Rename)(void)filesystem_.rename(it->from,it->to,false);

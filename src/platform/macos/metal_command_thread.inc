@@ -71,6 +71,7 @@ public:
     }
     void graphics_mips(const GraphicsView& view) override {post([this,view]{inner_->graphics_mips(view);});}
     void graphics_uav_barrier() override {post([this]{inner_->graphics_uav_barrier();});}
+    void graphics_transition_barrier() override {post([this]{inner_->graphics_transition_barrier();});}
     void graphics_draw(const GraphicsDraw& draw) override {
         auto copy=std::make_shared<const GraphicsDraw>(draw);post([this,copy]{inner_->graphics_draw(*copy);});
     }
@@ -129,10 +130,15 @@ public:
     // 零複製緩衝別名與 graphics_resource 相同只建立新的 Metal 物件，不碰編碼狀態，不必等佇列清空（電馭判客 CreateCommittedResource1
     // 原本每次在協調者上等編碼執行緒排空，約 0.3 ms）。
     std::shared_ptr<GraphicsResource> graphics_buffer_alias(std::shared_ptr<void> owner,std::span<std::uint8_t> bytes) override {return inner_->graphics_buffer_alias(std::move(owner),bytes);}
+    bool graphics_adopt_alias(const GraphicsView& view,const std::shared_ptr<GraphicsResource>& alias,std::shared_ptr<void> lease) override {
+        if(!lease || !metal_alias_adoptable(view,alias))return false;
+        post([this,view,alias,lease=std::move(lease)]{inner_->graphics_adopt_alias(view,alias,lease);});return true;
+    }
     // heap 與 placed 資源同樣只建立 Metal 物件（heap 內部自行加鎖），不碰編碼狀態。
     std::shared_ptr<GraphicsHeap> graphics_heap(std::uint64_t size,bool zeroed) override {return inner_->graphics_heap(size,zeroed);}
     std::shared_ptr<GraphicsResource> graphics_resource_placed(const GraphicsResourceDesc& desc,const std::shared_ptr<GraphicsHeap>& heap,std::uint64_t offset) override {return inner_->graphics_resource_placed(desc,heap,offset);}
     bool graphics_tiled_supported() override {return inner_->graphics_tiled_supported();}
+    bool graphics_atomic64_supported() override {return inner_->graphics_atomic64_supported();}
     std::shared_ptr<GraphicsResource> graphics_resource_reserved(const GraphicsResourceDesc& desc,std::uint64_t length) override {return inner_->graphics_resource_reserved(desc,length);}
     GraphicsTiling graphics_resource_tiling(const std::shared_ptr<GraphicsResource>& resource) override {return inner_->graphics_resource_tiling(resource);}
     // 對映更新與命令錄製同序：排在之前張貼的繪製／複製之後，於命令執行緒提交。
@@ -162,6 +168,9 @@ public:
     }
     std::shared_ptr<GraphicsShader> graphics_legacy_shader_variant(std::uint32_t stage,std::span<const std::uint8_t> bytes,std::uint32_t shadow_samplers) override {
         graphics_sync();return inner_->graphics_legacy_shader_variant(stage,bytes,shadow_samplers);
+    }
+    std::shared_ptr<GraphicsShader> graphics_shader_static_samplers(std::uint32_t stage,std::span<const std::uint8_t> bytes,std::span<const GraphicsStaticSampler> statics) override {
+        graphics_sync();return inner_->graphics_shader_static_samplers(stage,bytes,statics);
     }
     std::shared_ptr<GraphicsShader> graphics_shader(std::uint32_t stage,std::span<const std::uint8_t> bytes) override {
         // 建立 DXBC／DXIL 只讀 bytecode 與裝置，和背景 prefetch 共用具備同步保護的入口。

@@ -8,6 +8,7 @@
         };
         const auto close_context=[&](std::uint32_t handle,const GuiState::KmtContext& context){
             release_kmt_context_workloads(dxcore_,handle);
+            forget_kmt_render_buffers(dxcore_,handle);
             for(const auto& [id,queue]:context.queues){kmt_cancel_queue(id);close_hw_queue(queue);}
             if(!context.queues.empty())kmt_wake_waiters();
             if(context.mapping)memory.unmap(GuestAddress{context.mapping},context.mapping_size);
@@ -126,11 +127,9 @@
                 auto& contexts=device->second.contexts;
                 if(contexts.size()>=4096)return finish(kmt_no_memory);
                 // 一次映射命令、配置表與修補表。後兩者的欄位回傳元素數，前者回傳位元組數。
-                constexpr unsigned command_bytes=65536,allocation_count=256,patch_count=256;
-                constexpr unsigned allocation_offset=command_bytes,patch_offset=allocation_offset+allocation_count*8;
-                constexpr unsigned arena_bytes=(patch_offset+patch_count*24+65535)&~65535u;
+                const KmtRenderLayout layout;
                 const bool needs_buffers=legacy && !(flags&8u);
-                auto native=make_kmt_command_context(needs_buffers?arena_bytes:0);
+                auto native=make_kmt_command_context(0);
                 if(!native.owner)return finish(kmt_not_supported);
                 const auto handle=new_handle();
                 auto [it,inserted]=contexts.try_emplace(handle);
@@ -139,21 +138,27 @@
                 context.hardware=hardware;
                 context.native=std::move(native.owner);
                 try{
+                    std::uint64_t gpu_address=0;
                     if(needs_buffers){
-                        context.mapping=map_host_memory(memory,context.native,native.memory);
+                        // 緩衝區可更換，Metal 佇列及其既有同步工作保留。
+                        auto buffers=make_kmt_fence_storage(layout.bytes());
+                        if(!buffers.owner){contexts.erase(it);return finish(kmt_not_supported);}
+                        context.mapping=map_host_memory(memory,std::move(buffers.owner),buffers.memory);
                         if(!context.mapping){contexts.erase(it);return finish(kmt_no_memory);}
-                        context.mapping_size=native.memory.size();
+                        context.mapping_size=buffers.memory.size();
+                        gpu_address=buffers.gpu_address;
+                        remember_kmt_render_buffers(dxcore_,handle,gpu_address);
                     }
                     if(legacy){
                         const auto base=context.mapping;
                         const unsigned command_offset=x86_?32:40,allocation_slot=x86_?40:56,patch_slot=x86_?48:72;
                         memory.store(GuestAddress{p+command_offset},bits,base);
-                        memory.store(GuestAddress{p+command_offset+unit},32,base?command_bytes:0);
-                        memory.store(GuestAddress{p+allocation_slot},bits,base?base+allocation_offset:0);
-                        memory.store(GuestAddress{p+allocation_slot+unit},32,base?allocation_count:0);
-                        memory.store(GuestAddress{p+patch_slot},bits,base?base+patch_offset:0);
-                        memory.store(GuestAddress{p+patch_slot+unit},32,base?patch_count:0);
-                        memory.store(GuestAddress{p+gpu_offset},64,native.gpu_address);
+                        memory.store(GuestAddress{p+command_offset+unit},32,base?layout.command_bytes:0);
+                        memory.store(GuestAddress{p+allocation_slot},bits,base?base+layout.allocation_offset():0);
+                        memory.store(GuestAddress{p+allocation_slot+unit},32,base?layout.allocations:0);
+                        memory.store(GuestAddress{p+patch_slot},bits,base?base+layout.patch_offset():0);
+                        memory.store(GuestAddress{p+patch_slot+unit},32,base?layout.patches:0);
+                        memory.store(GuestAddress{p+gpu_offset},64,gpu_address);
                     }
                     memory.store(GuestAddress{p+handle_offset},32,handle);
                 }catch(...){

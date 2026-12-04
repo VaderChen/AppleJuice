@@ -103,7 +103,18 @@ std::span<const WindowsServiceDescriptor> crypto_service_descriptors() {
         {"imagehlp.dll","ImageRemoveCertificate",2},{"imagehlp.dll","ImageGetCertificateData",4},
         {"imagehlp.dll","ImageGetCertificateHeader",3},
         {"wintrust.dll","WinVerifyTrust",3},{"wintrust.dll","WinVerifyTrustEx",3},
+        {"wintrust.dll","WintrustAddActionID",3},{"wintrust.dll","WintrustRemoveActionID",1},
+        {"wintrust.dll","WintrustLoadFunctionPointers",2},
+        {"wintrust.dll","WintrustAddDefaultForUsage",2},{"wintrust.dll","WintrustGetDefaultForUsage",3,0,0,1},
+        {"internal-wintrust","Allocate",1,0,0,1,true},{"internal-wintrust","Free",1,0,0,0,true},
+        {"internal-wintrust","AddStore",2,0,0,0,true},{"internal-wintrust","AddSigner",4,0,0,6,true},
+        {"internal-wintrust","AddCertificate",5,0,0,14,true},{"internal-wintrust","AddPrivateData",2,0,0,0,true},
         {"wintrust.dll","WTHelperProvDataFromStateData",1},{"wintrust.dll","WTHelperGetProvSignerFromChain",4,0,0,14},{"wintrust.dll","WTHelperGetProvCertFromChain",2,0,0,2},
+        {"wintrust.dll","WTHelperGetProvPrivateDataFromChain",2},
+        {"wintrust.dll","WTHelperCertIsSelfSigned",2,0,0,1},
+        {"wintrust.dll","WTHelperCertFindIssuerCertificate",7,0,0,0x12},
+        {"wintrust.dll","WTHelperCertCheckValidSignature",1},
+        {"wintrust.dll","SoftpubInitialize",1},{"wintrust.dll","SoftpubDefCertInit",1},
         {"wintrust.dll","CryptCATAdminAcquireContext",3,0,0,4},{"wintrust.dll","CryptCATAdminAcquireContext2",5,0,0,16},
         {"wintrust.dll","CryptCATAdminCalcHashFromFileHandle",4,0,0,8},{"wintrust.dll","CryptCATAdminCalcHashFromFileHandle2",5,0,0,16},
         {"wintrust.dll","CryptCATAdminEnumCatalogFromHash",5,0,0,12},{"wintrust.dll","CryptCATCatalogInfoFromContext",3,0,0,4},
@@ -111,6 +122,11 @@ std::span<const WindowsServiceDescriptor> crypto_service_descriptors() {
         {"wintrust.dll","WVTAsn1SpcLinkEncode",5,0,0,0x1},{"wintrust.dll","WVTAsn1SpcLinkDecode",7,0,0,0x19},{"wintrust.dll","WVTAsn1SpcPeImageDataEncode",5,0,0,0x1},{"wintrust.dll","WVTAsn1SpcPeImageDataDecode",7,0,0,0x19},{"wintrust.dll","WVTAsn1SpcIndirectDataContentEncode",5,0,0,0x1},{"wintrust.dll","WVTAsn1SpcIndirectDataContentDecode",7,0,0,0x19},{"wintrust.dll","WVTAsn1SpcSpOpusInfoEncode",5,0,0,0x1},{"wintrust.dll","WVTAsn1SpcSpOpusInfoDecode",7,0,0,0x19},{"wintrust.dll","WVTAsn1SpcFinancialCriteriaInfoEncode",5,0,0,0x1},{"wintrust.dll","WVTAsn1SpcFinancialCriteriaInfoDecode",7,0,0,0x19},
         {"wintrust.dll","WTHelperGetFileHandle",1},{"wintrust.dll","WTHelperGetFileName",1},{"wintrust.dll","WintrustGetRegPolicyFlags",1},{"wintrust.dll","WintrustSetRegPolicyFlags",1,0,0,0x1},{"wintrust.dll","TrustIsCertificateSelfSigned",3,0,0,0x6},
         {"wintrust.dll","CryptCATOpen",5,0,0,0x1a},{"wintrust.dll","CryptCATClose",1},{"wintrust.dll","CryptCATEnumerateMember",2},{"wintrust.dll","CryptCATGetMemberInfo",2},
+        {"wintrust.dll","CryptCATStoreFromHandle",1},{"wintrust.dll","CryptCATHandleFromStore",1},
+        {"wintrust.dll","CryptCATCDFOpen",2},{"wintrust.dll","CryptCATCDFClose",1},
+        {"wintrust.dll","CryptCATCDFEnumCatAttributes",3},{"wintrust.dll","CryptCATCDFEnumMembers",3},
+        {"wintrust.dll","CryptCATCDFEnumMembersByCDFTag",4},{"wintrust.dll","CryptCATCDFEnumMembersByCDFTagEx",6},
+        {"wintrust.dll","CryptCATCDFEnumAttributes",4},{"wintrust.dll","CryptCATCDFEnumAttributesWithCDFTag",5},
         {"wintrust.dll","CryptCATEnumerateAttr",3},{"wintrust.dll","CryptCATGetAttrInfo",3},{"wintrust.dll","CryptCATEnumerateCatAttr",2},{"wintrust.dll","CryptCATGetCatAttrInfo",2},
         {"wintrust.dll","CryptCATPutMemberInfo",7,0,0,0x30},{"wintrust.dll","CryptCATPutAttrInfo",6,0,0,0x18},{"wintrust.dll","CryptCATPutCatAttrInfo",5,0,0,0xc},{"wintrust.dll","CryptCATPersistStore",1},
         {"wintrust.dll","WVTAsn1CatNameValueEncode",5,0,0,0x1},{"wintrust.dll","WVTAsn1CatNameValueDecode",7,0,0,0x19},{"wintrust.dll","WVTAsn1CatMemberInfoEncode",5,0,0,0x1},{"wintrust.dll","WVTAsn1CatMemberInfoDecode",7,0,0,0x19},
@@ -246,7 +262,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_crypto(GuestState& state,Gu
         }
         arg.return_to(state,system_function_call(memory,arg,symbol,x86_));return std::nullopt;
     }
+    if(service.family=="internal-wintrust" || symbol=="WintrustAddActionID" || symbol=="WintrustRemoveActionID" ||
+       symbol=="WintrustLoadFunctionPointers")return invoke_trust_provider(state,memory,service);
     if(service.family=="wintrust.dll"){
+        if(symbol=="WintrustAddDefaultForUsage" || symbol=="WintrustGetDefaultForUsage")return invoke_trust_usage(state,memory,service);
+        if(symbol.starts_with("CryptCATCDF"))return invoke_catalog_definition(state,memory,service);
         const auto result=trust_call(state,memory,arg,symbol);
         // 獨立的唯讀診斷不關閉常駐服務，也不改變驗證結果或信任來源。
         static const bool trace=[] {const auto* value=std::getenv("X64ARM_TRACE_WINTRUST");return value && std::string_view(value)=="1";}();

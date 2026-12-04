@@ -4,6 +4,14 @@
             namespace codec=catalog_codec;
             const auto invalid=x86_?0xffffffffULL:~0ULL;
             const auto document_of=[&](std::uint64_t handle)->CatalogDocument&{const auto found=runtime_.catalog_documents.find(handle);require(found!=runtime_.catalog_documents.end(),87);return found->second;};
+            // 第一塊配置是 CRYPTCATSTORE 與其檔名，兩者的位址由目錄維持到關閉。
+            const unsigned store_size=x86_?40:64,encoding_offset=8+2*unit;
+            constexpr unsigned path_offset=8;
+            constexpr std::uint32_t no_content_message=0x20000000U;
+            const auto catalog_path=[&](std::uint64_t name){
+                require(name,87);
+                return utf16_to_utf8(full_windows_environment_path(read_utf16(memory,GuestAddress{name},32768),runtime_.current_directory,runtime_.environment));
+            };
             const auto keep=[&](CatalogDocument& document,std::span<const std::uint8_t> bytes)->std::uint64_t{
                 const auto at=allocate_heap(memory,std::max<std::size_t>(bytes.size(),1));require(at!=0,8);document.allocations.push_back(at);if(!bytes.empty())memory.write(GuestAddress{at},bytes);return at;};
             const auto keep_text=[&](CatalogDocument& document,const std::u16string& text){return keep(document,utf16_bytes(text));};
@@ -54,14 +62,17 @@
                 // (FileName, OpenFlags, hProv, PublicVersion, EncodingType)：CREATENEW 1、ALWAYS 2、EXISTING 4（未指定時視為 EXISTING）；版本 0x100／0x200。失敗回 INVALID_HANDLE_VALUE。
                 const auto flags=static_cast<std::uint32_t>(arg(1));const auto version=static_cast<std::uint32_t>(arg(3));
                 try{
-                    require(arg(0) && !(flags&~0xf0000037U) && (version==0 || version==0x100 || version==0x200),87);
-                    const auto path=utf16_to_utf8(full_windows_environment_path(read_utf16(memory,GuestAddress{arg(0)},32768),runtime_.current_directory,runtime_.environment));
+                    require(!(flags&~0xf0030037U) && (version==0 || version==0x100 || version==0x200),87);
+                    const auto path=catalog_path(arg(0));
+                    require(runtime_.catalog_documents.size()<1024,8);
+                    const auto handle=runtime_.allocate_wait_handle();
                     CatalogDocument document;document.path=path;document.version=version==0x200?2:1;
+                    std::optional<CryptMessage> message;
                     const auto mode=flags&7U;const bool create=mode&1U,always=mode&2U;
                     const auto info=filesystem_.information(path);const bool present=!info.error && !(info.metadata.attributes&0x10U);
                     if(create || (always && !present)){
                         // 新目錄的 ListIdentifier：16 個位元組，以時間與控制代碼序號混合產生。
-                        document.identifier.resize(16);auto seed=static_cast<std::uint64_t>(std::time(nullptr))^(runtime_.next_crypto_handle<<17);for(auto& byte:document.identifier){seed=seed*6364136223846793005ULL+1442695040888963407ULL;byte=static_cast<std::uint8_t>(seed>>56);}
+                        document.identifier.resize(16);auto seed=static_cast<std::uint64_t>(std::time(nullptr))^(handle<<17);for(auto& byte:document.identifier){seed=seed*6364136223846793005ULL+1442695040888963407ULL;byte=static_cast<std::uint8_t>(seed>>56);}
                     }else{
                         require(present,info.error?info.error:2);
                         const auto opened=filesystem_.open_reader(path);require(!opened.error,opened.error);require(opened.metadata.size<=64ULL*1024*1024,8);
@@ -73,13 +84,54 @@
                             for(const auto& value:member.attributes)entry.attributes.push_back({value.tag,value.flags,value.value,0});document.members.push_back(std::move(entry));
                         }
                         for(const auto& value:parsed->attributes)document.attributes.push_back({value.tag,value.flags,value.value,0});
+                        if(flags&no_content_message){
+                            require(runtime_.certificates.messages.size()<128,8);
+                            message.emplace();message->type=2;message->finalized=true;message->encoded=std::move(bytes);
+                        }
                     }
-                    require(runtime_.catalog_documents.size()<1024,8);const auto handle=runtime_.next_crypto_handle++;runtime_.catalog_documents.emplace(handle,std::move(document));last_error_=0;return handle;
+                    const auto filename=utf16_bytes(utf8_to_utf16(path));
+                    const auto store=allocate_heap(memory,store_size+filename.size());require(store,8);
+                    try{
+                        memory.fill(GuestAddress{store},0,store_size);
+                        put(store,0,store_size);put(store,4,document.version==2?0x200:0x100);
+                        put(store,path_offset,store+store_size,bits);put(store,path_offset+unit,arg(2),bits);
+                        const auto encoding=static_cast<std::uint32_t>(arg(4));
+                        put(store,encoding_offset,encoding?encoding:0x10001);
+                        put(store,encoding_offset+4,flags&0xffff0000U);
+                        // CMS 與目錄使用同一識別值；CryptMsg API 仍由既有的訊息表處理。
+                        if(message){
+                            put(store,encoding_offset+8+2*unit,handle,bits);
+                            runtime_.certificates.messages.emplace(handle,std::move(*message));
+                        }
+                        memory.write(GuestAddress{store+store_size},filename);
+                        document.allocations.push_back(store);
+                        runtime_.catalog_documents.emplace(handle,std::move(document));
+                    }catch(...){
+                        if(message)runtime_.certificates.messages.erase(handle);
+                        (void)free_heap(memory,store,state);
+                        throw;
+                    }
+                    last_error_=0;return handle;
                 }catch(const Error& error){last_error_=error.code;return invalid;}
+                catch(const MemoryFault&){last_error_=87;return invalid;}
+                catch(const std::bad_alloc&){last_error_=8;return invalid;}
             }
             if(symbol=="CryptCATClose"){
                 const auto found=runtime_.catalog_documents.find(arg(0));require(found!=runtime_.catalog_documents.end(),87);
+                if(found->second.definition && files_.contains(found->second.definition->file))
+                    (void)nested_service(state,memory,"kernel32.dll","CloseHandle",{found->second.definition->file});
+                auto& messages=runtime_.certificates.messages;
+                if(const auto message=messages.find(arg(0));message!=messages.end() && !--message->second.references)messages.erase(message);
                 for(const auto block:found->second.allocations)(void)free_heap(memory,block,state);runtime_.catalog_documents.erase(found);last_error_=0;return 1;
+            }
+            if(symbol=="CryptCATStoreFromHandle"){
+                const auto& document=document_of(arg(0));last_error_=0;return document.allocations.front();
+            }
+            if(symbol=="CryptCATHandleFromStore"){
+                const auto store=arg(0);
+                const auto found=std::ranges::find_if(runtime_.catalog_documents,[&](const auto& entry){return entry.second.allocations.front()==store;});
+                require(found!=runtime_.catalog_documents.end() && load(store,0)==store_size,87);
+                last_error_=0;return found->first;
             }
             if(symbol=="CryptCATEnumerateMember" || symbol=="CryptCATGetMemberInfo"){
                 // Enumerate(hCatalog, PrevMember)：NULL 取第一個；GetMemberInfo(hCatalog, ReferenceTag)：參考標記不分大小寫。
@@ -140,7 +192,8 @@
                 }
                 for(const auto& value:document.attributes)catalog.attributes.push_back({value.tag,value.flags,value.value});
                 const auto bytes=codec::encode(catalog,std::time(nullptr));
-                auto opened=filesystem_.open_host(document.path,0x40000000U,2,0x80,3);require(!opened.error,opened.error);
+                const auto path=catalog_path(load(document.allocations.front(),path_offset,bits));
+                auto opened=filesystem_.open_host(path,0x40000000U,2,0x80,3);require(!opened.error,opened.error);
                 const auto written=opened.file->write(bytes,0);require(!written.error,written.error);if(const auto error=opened.file->truncate(bytes.size()))require(false,error);
                 last_error_=0;return 1;
             }

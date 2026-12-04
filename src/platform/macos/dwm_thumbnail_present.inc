@@ -1,7 +1,31 @@
     std::map<std::uint64_t, X64ArmDwmThumbnailView* __strong> thumbnail_views_;
     NSWindow* __strong thumbnail_desktop_{};
+    NSPanel* __strong thumbnail_preview_{};
+    std::uint64_t thumbnail_preview_id_{};
+
+    std::uint64_t hovered_thumbnail() const override {
+        if(!NSApp.active || !NSApp.keyWindow)return 0;
+        auto* window=NSApp.keyWindow;
+        const auto point=window.mouseLocationOutsideOfEventStream;
+        for(auto item=thumbnail_views_.rbegin();item!=thumbnail_views_.rend();++item){
+            auto* view=item->second;
+            if(view.window==window && !view.hiddenOrHasHiddenAncestor &&
+               NSPointInRect([view convertPoint:point fromView:nil],view.visibleRect))return item->first;
+        }
+        return 0;
+    }
+
+    void hide_live_preview() override {
+        if(thumbnail_preview_){
+            [thumbnail_preview_.parentWindow removeChildWindow:thumbnail_preview_];
+            [thumbnail_preview_ close];
+            thumbnail_preview_=nil;
+        }
+        thumbnail_preview_id_=0;
+    }
 
     void hide_thumbnail(std::uint64_t id) override {
+        if(thumbnail_preview_id_==id)hide_live_preview();
         const auto found = thumbnail_views_.find(id);
         if (found == thumbnail_views_.end()) return;
         [found->second removeFromSuperview];
@@ -15,6 +39,50 @@
             bytesPerRow:image.width * 4 bitsPerPixel:32];
         if (rep) std::memcpy(rep.bitmapData, image.pixels.data(), image.pixels.size() * 4);
         return rep;
+    }
+    void present_live_preview(std::uint64_t thumbnail_id,std::uint64_t source,const GuiBitmap& bitmap,
+                              std::optional<std::array<std::int32_t,2>> client_offset,bool frame) override {
+        const auto view=thumbnail_views_.find(thumbnail_id);
+        const auto window=windows_.find(source);
+        if(view==thumbnail_views_.end() || window==windows_.end() || window->second.model.display_affinity)return;
+        NSWindow* owner=view->second.window;
+        NSWindow* native=window->second.native;
+        auto* pixels=thumbnail_pixels(bitmap);
+        if(!owner || !native || !pixels.CGImage)return;
+        auto bounds=native.frame;
+        if(!frame && !client_offset){
+            const auto client=native.contentView;
+            bounds=[native convertRectToScreen:[client convertRect:client.bounds toView:nil]];
+        }
+        if(NSIsEmptyRect(bounds))return;
+        if(!thumbnail_preview_ || thumbnail_preview_.parentWindow!=owner){
+            hide_live_preview();
+            thumbnail_preview_=[[NSPanel alloc] initWithContentRect:bounds
+                styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
+                backing:NSBackingStoreBuffered defer:NO];
+            thumbnail_preview_.releasedWhenClosed=NO;
+            thumbnail_preview_.opaque=NO;
+            thumbnail_preview_.backgroundColor=NSColor.clearColor;
+            thumbnail_preview_.ignoresMouseEvents=YES;
+            thumbnail_preview_.collectionBehavior=NSWindowCollectionBehaviorTransient|NSWindowCollectionBehaviorIgnoresCycle;
+            [owner addChildWindow:thumbnail_preview_ ordered:NSWindowAbove];
+        }
+        thumbnail_preview_id_=thumbnail_id;
+        auto* canvas=thumbnail_preview_.contentView;
+        canvas.wantsLayer=YES;
+        const auto offset=frame || !client_offset?std::array<std::int32_t,2>{}:*client_offset;
+        auto* image=[CALayer layer];
+        image.frame=CGRectMake(offset[0],NSHeight(bounds)-offset[1]-bitmap.height,bitmap.width,bitmap.height);
+        image.contents=(__bridge id)pixels.CGImage;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        canvas.layer.masksToBounds=YES;
+        canvas.layer.sublayers=@[image];
+        image.borderWidth=frame?1:0;
+        image.borderColor=NSColor.separatorColor.CGColor;
+        [thumbnail_preview_ setFrame:bounds display:YES];
+        [CATransaction commit];
+        [thumbnail_preview_ orderFront:nil];
     }
     void set_dock_thumbnail(std::uint64_t handle,const GuiBitmap* pixels,bool frame) override {
         const auto found=windows_.find(handle);

@@ -15,4 +15,6 @@ std::uint32_t vidpn_set_owner(GuiState&,const std::string& directory,std::uint32
 bool local_vidpn_fse_block(const std::shared_ptr<DXCoreState>&);
 void set_local_vidpn_fse_block(std::shared_ptr<DXCoreState>&,bool blocked);
 bool vidpn_fse_block(const std::string& directory,std::optional<bool> set,bool local_block);
+std::uint32_t vidpn_private_format(const std::string& directory,std::uint32_t pid,std::uint32_t device,
+                                   std::optional<std::uint32_t> requested,std::uint32_t& format);
 }

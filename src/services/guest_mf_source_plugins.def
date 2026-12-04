@@ -1,0 +1,10 @@
+LIBRARY applejuice-mf-source-plugins.dll
+EXPORTS
+    MFCreateASFByteStreamPlugin
+    MFCreateFileSchemePlugin
+    MFCreateHttpSchemePlugin
+    MFCreateLPCMByteStreamPlugin
+    MFCreateMP3ByteStreamPlugin
+    MFCreateNetSchemePlugin
+    MFCreateSecureHttpSchemePlugin
+    MFCreateUrlmonSchemePlugin

@@ -146,6 +146,18 @@ Ellipsis ellipsize(std::u16string_view text,int available,unsigned flags,const M
 std::u16string WindowsServices::compact_path_text(std::u16string_view path,std::int32_t available,const std::function<std::int32_t(std::u16string_view)>& measure){
     return ellipsize(path,available,path_ellipsis,measure).text;
 }
+std::array<std::int32_t,2> WindowsServices::measure_wrapped_text(const GuiFont& font,std::u16string_view text,std::int32_t width){
+    const auto metrics=native_gui_?native_gui_->font_metrics(font).value_or(fallback_font_metrics(font)):fallback_font_metrics(font);
+    const Measure measure=[&](std::u16string_view part){if(native_gui_)if(const auto value=native_gui_->text_width(font,std::u16string(part)))return *value;return coordinate(static_cast<std::int64_t>(part.size())*metrics.average_width);};
+    InputText input;input.text=std::u16string(text);input.units=input.text.size();for(std::size_t i=0;i<input.text.size();++i)input.source_end.push_back(i+1);
+    constexpr unsigned flags=0x10U|expand|noprefix;
+    const auto display=display_text(input,flags);
+    const auto interval=coordinate(static_cast<std::int64_t>(std::max(1,metrics.average_width))*8);
+    const auto layout_for=[&](std::u16string_view part){return tab_layout(part,0,0,{},interval,measure,true);};
+    const auto lines=wrap_lines(display,flags,std::max(1,width),[&](auto part){return layout_for(part).width;});
+    std::int32_t widest=0;for(const auto& line:lines)widest=std::max(widest,layout_for(std::u16string_view(display.text).substr(line.begin,line.end-line.begin)).width);
+    return {widest,coordinate(static_cast<std::int64_t>(metrics.height)*static_cast<std::int64_t>(std::max<std::size_t>(lines.size(),1)))};
+}
 std::pair<std::u16string,bool> WindowsServices::compact_path_for_dc(std::uint64_t hdc,std::u16string_view path,std::int32_t width){
     const auto context=gui_.contexts.find(hdc);const auto font=gui_font(gui_,context==gui_.contexts.end()?0xb011:context->second.font);
     const auto metrics=native_gui_?native_gui_->font_metrics(font).value_or(fallback_font_metrics(font)):fallback_font_metrics(font);

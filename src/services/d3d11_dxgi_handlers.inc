@@ -40,6 +40,11 @@
             memory.check(GuestAddress{arg(2)},std::size_t{u32(3)}*4,Access::Write);
             for(unsigned i=0;i<u32(3);++i){const auto id=object(memory.load(GuestAddress{arg(1)+i*pointer_size},pointer_bits)).identity;require(resource_kind(id->kind) && id->device==device->root && id->resource);}
             for(unsigned i=0;i<u32(3);++i)memory.store(GuestAddress{arg(2)+4*i},32,1); // 實際由 Metal 持有的 UMA 資源。
+        }else if(symbol=="DxgiSurfaceGetDesc"){
+            graphics_handled=true;const auto surface=typed(arg(0),Kind::DxgiSurface);
+            require(arg(1)!=0);const auto& desc=surface->resource->desc;
+            const std::array<std::uint32_t,5> words{desc.width,desc.height,desc.format,desc.samples,word(surface->desc,24)};
+            memory.write(GuestAddress{arg(1)},{reinterpret_cast<const std::uint8_t*>(words.data()),sizeof(words)});
         }else if(symbol=="DxgiResourceUsage" || symbol=="DxgiSetEvictionPriority" || symbol=="DxgiGetEvictionPriority" || symbol=="DxgiSharedHandle"){
             graphics_handled=true;auto id=typed(arg(0),Kind::DxgiResource);
             if(symbol=="DxgiSetEvictionPriority")id->priority=u32(1);

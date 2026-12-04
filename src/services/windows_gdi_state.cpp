@@ -6,6 +6,7 @@
 #include "x64arm/windows_transform.hpp"
 #include "gui_paint_region.hpp"
 #include "gui_cursor_bounds.hpp"
+#include "gdi_driver_surfaces.hpp"
 namespace x64arm {
 std::span<const WindowsServiceDescriptor> gdi_state_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
@@ -17,7 +18,8 @@ std::span<const WindowsServiceDescriptor> gdi_state_service_descriptors(){
         {"gdi32.dll","SetWindowOrgEx",4},{"gdi32.dll","GetWindowOrgEx",2},{"gdi32.dll","OffsetWindowOrgEx",4},
         {"gdi32.dll","SetViewportExtEx",4},{"gdi32.dll","GetViewportExtEx",2},{"gdi32.dll","ScaleViewportExtEx",6},
         {"gdi32.dll","SetWindowExtEx",4},{"gdi32.dll","GetWindowExtEx",2},{"gdi32.dll","ScaleWindowExtEx",6},
-        {"win32u.dll","NtGdiComputeXformCoefficients",1},{"win32u.dll","NtGdiModifyWorldTransform",3,0,0,0x4},
+        {"win32u.dll","NtGdiComputeXformCoefficients",1},{"win32u.dll","NtGdiUpdateTransform",1},
+        {"win32u.dll","NtGdiModifyWorldTransform",3,0,0,0x4},
         {"win32u.dll","NtGdiTransformPoints",5,0,0,0x18},
         {"gdi32.dll","LPtoDP",3},{"gdi32.dll","DPtoLP",3},
         {"gdi32.dll","SaveDC",1},{"gdi32.dll","RestoreDC",2},{"gdi32.dll","GetCurrentObject",2},{"win32u.dll","NtGdiGetDCObject",2,0,0,2},{"gdi32.dll","GetObjectType",1},
@@ -77,7 +79,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi_state(GuestState& state
             width=caps[0];height=caps[2];
         }
         else if(const auto bitmap=gui_.bitmaps.find(dc.bitmap);bitmap!=gui_.bitmaps.end()){width=bitmap->second.width;height=bitmap->second.height;}
-        else if(dc.display || arg(0)==0x10000000U)return GuiRegion{gui_virtual_screen_bounds(gui_monitors())};
+        else if(dc.display || dc.information || arg(0)==0x10000000U)return GuiRegion{gui_virtual_screen_bounds(gui_monitors())};
         return width && height?GuiRegion{{0,0,static_cast<std::int32_t>(width),static_cast<std::int32_t>(height)}}:GuiRegion{};
     };
     const auto effective=[&](const GuiDc& value,bool bounded){
@@ -89,12 +91,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi_state(GuestState& state
     };
     const auto write_rect=[&](std::uint64_t at,const GuiRect& rect){memory.check(GuestAddress{at},16,Access::Write);for(unsigned i=0;i<4;++i)memory.store(GuestAddress{at+i*4},32,static_cast<std::uint32_t>(rect[i]));};
     const auto device_dimensions=[&]{
-        if(dc.virtual_resolution[0]>0)return dc.virtual_resolution;
-        // 使用 GetDeviceCaps 的同一份顯示器或印表機尺寸。前兩欄是像素，後兩欄是毫米。
-        const auto cap=[&](unsigned index){
-            return static_cast<std::int32_t>(nested_service(state,memory,"gdi32.dll","GetDeviceCaps",{arg(0),index}));
-        };
-        return std::array{cap(8),cap(10),cap(4),cap(6)};
+        // GetDeviceCaps 與座標映射共用以像素、毫米分別覆寫後的裝置尺寸。
+        std::array<std::uint32_t,7> caps{};
+        read_gdi_device_caps(arg(0),4,caps);
+        return std::array{static_cast<std::int32_t>(caps[4]),static_cast<std::int32_t>(caps[6]),
+                          static_cast<std::int32_t>(caps[0]),static_cast<std::int32_t>(caps[2])};
     };
     // 等向映射的兩軸必須代表相同實體長度。虛擬裝置可有非正方形像素。
     const auto adjust_isotropic=[&]{
@@ -138,7 +139,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi_state(GuestState& state
             write_transform(arg(2),*matrix);
             return finish(1);
         }
-        if(name=="NtGdiComputeXformCoefficients"){
+        if(name=="NtGdiComputeXformCoefficients" || name=="NtGdiUpdateTransform"){
+            if(name=="NtGdiUpdateTransform" && !flush_gdi_batch(memory))return finish(0);
             adjust_isotropic();
             // 其餘係數直接由 DC 的世界矩陣及目前範圍推導，不另存一份快取。
             return finish(gui_valid_transform(gui_device_transform(dc)));
@@ -238,6 +240,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi_state(GuestState& state
         }
         if(name=="SaveDC"){
             auto& saved=gui_.saved_contexts[arg(0)];if(saved.size()>=4096)return failure(8);saved.push_back(dc);
+            if(dc.information)if(const auto* objects=gdi_driver_surfaces(processes_)){
+                const auto surface=objects->temporary_information_dcs.find(arg(0));
+                if(surface!=objects->temporary_information_dcs.end())saved.back().bitmap=surface->second;
+            }
             if(icm_profiles_){
                 const auto current=icm_profiles_->dc_colors.find(arg(0));
                 if(current!=icm_profiles_->dc_colors.end()){
@@ -252,7 +258,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi_state(GuestState& state
             if(!level || found==gui_.saved_contexts.end())return failure(87);auto& saved=found->second;
             const auto index=level>0?static_cast<std::int64_t>(level)-1:static_cast<std::int64_t>(saved.size())+level;
             if(index<0 || static_cast<std::uint64_t>(index)>=saved.size())return failure(87);
-            auto restored=saved[static_cast<std::size_t>(index)];restored.copy_count=dc.copy_count;restored.paint_clip=dc.paint_clip;restored.acquisition_clip=dc.acquisition_clip;restored.acquisition_region=dc.acquisition_region;update(restored);
+            auto restored=saved[static_cast<std::size_t>(index)];restored.copy_count=dc.copy_count;
+            // 暫時轉成資訊 DC 屬於控制代碼本身；還原繪圖屬性不能提早接回表面。
+            restored.information=dc.information;
+            if(dc.information)restored.bitmap=dc.bitmap;
+            restored.paint_clip=dc.paint_clip;restored.acquisition_clip=dc.acquisition_clip;restored.acquisition_region=dc.acquisition_region;update(restored);
             if(icm_profiles_){
                 const auto level_index=static_cast<std::size_t>(index)+1;
                 const auto snapshot=icm_profiles_->saved_colors.find({arg(0),level_index});

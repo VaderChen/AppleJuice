@@ -80,6 +80,7 @@ std::span<const WindowsServiceDescriptor> gui_service_descriptors(){
         {"shlwapi.dll","#395",4},{"shlwapi.dll","#397",4},
         {"shlwapi.dll","#416",5},{"shlwapi.dll","#417",5},
         {"user32.dll","WinHelpA",4},{"user32.dll","WinHelpW",4},
+        {"hhctrl.ocx","HtmlHelpA",4},{"hhctrl.ocx","HtmlHelpW",4},
         {"user32.dll","DefFrameProcA",5},{"user32.dll","DefFrameProcW",5},
         {"user32.dll","DefMDIChildProcA",4},{"user32.dll","DefMDIChildProcW",4},
         {"user32.dll","CreateMDIWindowA",10},{"user32.dll","CreateMDIWindowW",10},
@@ -91,6 +92,7 @@ std::span<const WindowsServiceDescriptor> gui_service_descriptors(){
         {"dwmapi.dll","DwmUpdateThumbnailProperties",2},{"dwmapi.dll","DwmQueryThumbnailSourceSize",2},
         {"dwmapi.dll","DwmSetWindowAttribute",4},{"dwmapi.dll","DwmGetWindowAttribute",4},
         {"dwmapi.dll","DwmSetIconicThumbnail",3,0,0,4},{"dwmapi.dll","DwmInvalidateIconicBitmaps",1},
+        {"dwmapi.dll","DwmSetIconicLivePreviewBitmap",4,0,0,8},
         {"dwmapi.dll","DwmDefWindowProc",5},{"dwmapi.dll","DwmGetCompositionTimingInfo",2},{"dwmapi.dll","DwmFlush",0},
         {"dwmapi.dll","DwmGetColorizationColor",2},{"dwmapi.dll","#127",1},{"dwmapi.dll","#131",2,0,0,2},
         {"user32.dll","RegisterTouchWindow",2},{"user32.dll","UnregisterTouchWindow",1},{"user32.dll","IsTouchWindow",2},
@@ -370,7 +372,7 @@ std::optional<std::array<std::uint32_t,2>> WindowsServices::input_message_source
     return own;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
-    if(service.symbol=="WinHelpA" || service.symbol=="WinHelpW" || (service.family=="shlwapi.dll" &&
+    if(service.family=="hhctrl.ocx" || service.symbol=="WinHelpA" || service.symbol=="WinHelpW" || (service.family=="shlwapi.dll" &&
        (service.symbol=="#395" || service.symbol=="#397" || service.symbol=="#416" || service.symbol=="#417")))return invoke_winhelp(state,memory,service);
     if(service.symbol.starts_with("DefFrameProc") || service.symbol.starts_with("DefMDIChildProc") ||
        service.symbol.starts_with("CreateMDIWindow") || service.symbol=="TranslateMDISysAccel" ||
@@ -883,9 +885,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
         w.procedure=resolve("user32.dll",wide?"DefDlgProcW":"DefDlgProcA").value;const auto h=allocate_gui_window();
         std::vector<GuiWindowCreation> plans{{h,std::move(w),wide}};
         const auto add=[&](GuiWindow child){child.thread=threads_.current;child.parent=h;child.style|=0x50000000;child.visible=true;child.builtin=true;child.control_class=child.class_name;child.procedure=stock_gui_proc(child.class_name,wide);plans.push_back({allocate_gui_window(),std::move(child),wide});};
-        GuiWindow label;label.dpi_context=effective_dpi_context();label.class_name=u"static";label.title=read(body);label.x=20;label.y=20;label.width=460;label.height=110;add(label);
+        GuiWindow label;label.dpi_context=effective_dpi_context();label.class_name=u"static";label.title=read(body);label.x=20;label.y=20;label.width=460;label.height=110;
         std::vector<std::pair<unsigned,std::u16string>> buttons;switch(style&15){case 0:buttons={{1,u"OK"}};break;case 1:buttons={{1,u"OK"},{2,u"Cancel"}};break;case 2:buttons={{3,u"Abort"},{4,u"Retry"},{5,u"Ignore"}};break;case 3:buttons={{6,u"Yes"},{7,u"No"},{2,u"Cancel"}};break;case 4:buttons={{6,u"Yes"},{7,u"No"}};break;case 5:buttons={{4,u"Retry"},{2,u"Cancel"}};break;case 6:buttons={{2,u"Cancel"},{10,u"Try Again"},{11,u"Continue"}};break;default:throw HostCallFault("MessageBox 按鈕種類尚未支援");}
-        for(std::size_t i=0;i<buttons.size();++i){GuiWindow b;b.dpi_context=effective_dpi_context();b.class_name=u"button";b.id=buttons[i].first;b.title=buttons[i].second;b.x=static_cast<std::int32_t>(480-buttons.size()*100+i*100);b.y=145;b.width=90;b.height=28;b.style=i==((style>>8)&3)?1:0;add(b);}
+        // 與 Windows 相同依文字決定對話框大小：以 DrawText 換行規則量測，寬度最多 560，高度隨行數增加；
+        // 短訊息維持原本 500×190 的最小版面。固定大小會截掉長訊息的最後幾行（例如安裝程式的 Abort／Retry／Ignore 說明）。
+        const auto [label_text_width,label_text_height]=measure_wrapped_text(label.control_font,label.title,560);
+        const auto buttons_width=static_cast<std::int32_t>(buttons.size()*100)-10;
+        label.width=static_cast<std::uint32_t>(std::max({460,label_text_width+4,buttons_width}));label.height=static_cast<std::uint32_t>(std::clamp(label_text_height+4,110,800));
+        const auto dialog_width=static_cast<std::int32_t>(label.width)+40,dialog_height=static_cast<std::int32_t>(label.height)+80;
+        // add() 會擴充 plans；先寫入對話框大小，再加入子控制項。
+        plans.front().window.width=static_cast<std::uint32_t>(dialog_width);plans.front().window.height=static_cast<std::uint32_t>(dialog_height);
+        add(label);
+        for(std::size_t i=0;i<buttons.size();++i){GuiWindow b;b.dpi_context=effective_dpi_context();b.class_name=u"button";b.id=buttons[i].first;b.title=buttons[i].second;b.x=dialog_width-20-static_cast<std::int32_t>((buttons.size()-i)*100);b.y=dialog_height-45;b.width=90;b.height=28;b.style=i==((style>>8)&3)?1:0;add(b);}
         return start_gui_creation(state,memory,std::move(plans));
     }
     else if(symbol.starts_with("CreateDialog") || symbol.starts_with("DialogBox") || symbol.starts_with("DefDlgProc"))return invoke_gui_dialog(state,memory,service);

@@ -342,6 +342,9 @@ func NewApp(engine, dataDir, cDrive string) (*App, error) {
 	if err = os.MkdirAll(a.library.CDrive, 0700); err != nil {
 		return nil, err
 	}
+	if err = ensureStandardDirectories(a.library.CDrive); err != nil {
+		return nil, err
+	}
 	seen := map[string]bool{}
 	for _, p := range a.library.Programs {
 		if p.ID == "" || seen[p.ID] || !filepath.IsAbs(p.Path) {
@@ -355,6 +358,45 @@ func NewApp(engine, dataDir, cDrive string) (*App, error) {
 	a.persistentSelected = a.library.Selected
 	loaded = true
 	return a, nil
+}
+
+// 標準安裝目錄（與登錄 CurrentVersion 的 ProgramFilesDir／CommonFilesDir 及其 x86 變體對應）與字型目錄 Windows\Fonts。
+// 引擎只在可寫模式啟動時建立；Launcher 先建立，讓唯讀模式與安裝程式第一次查詢就看得到。
+// 這些是系統初始化目錄，不套用使用者 profile 權限；Users 底下的 profile 目錄仍由引擎初始化權限後建立。
+var standardDirectories = []string{
+	"Program Files",
+	filepath.Join("Program Files", "Common Files"),
+	"Program Files (x86)",
+	filepath.Join("Program Files (x86)", "Common Files"),
+	"Windows",
+	filepath.Join("Windows", "Fonts"),
+}
+
+func ensureStandardDirectories(cDrive string) error {
+	if cDrive == "" {
+		return nil
+	}
+	for _, name := range standardDirectories {
+		path := filepath.Join(cDrive, name)
+		info, err := os.Stat(path)
+		if err == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("Windows 系統路徑不是目錄：%s", path)
+			}
+			continue
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("無法查詢 Windows 系統目錄 %s：%w", path, err)
+		}
+		// 不追蹤或覆寫失效的符號連結；保留使用者自訂的映射。
+		if _, linkErr := os.Lstat(path); linkErr == nil {
+			return fmt.Errorf("Windows 系統路徑是失效的連結：%s", path)
+		}
+		if err = os.Mkdir(path, 0755); err != nil && !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("無法建立 Windows 系統目錄 %s：%w", path, err)
+		}
+	}
+	return nil
 }
 
 // 以同目錄的暫存檔原子替換；寫入失敗時保留既有程式庫。
@@ -962,6 +1004,10 @@ func (a *App) Start(id string, settings Settings, cols, rows uint16) (Snapshot, 
 	// GPU 配額由引擎共用於 OpenGL、D3D9／D3D11；一般與臨時程式沿用同一啟動流程。
 	args := []string{"run-pe", p.Path, "--backend", "jit", "--unresolved-imports", "trap", "--gui", gui, "--gpu-memory-mib", fmt.Sprint(p.GpuMemoryMiB), "--clock", "host", "--stdio", "live", "--command-line", command, "--max-instructions", fmt.Sprint(budget), "--fs-root", p.WorkDir, "--fs-mode", mode, "--c-drive", p.CDrive, "--registry-file", filepath.Join(a.dataDir, "registry.dat"), "--diagnostics-file", diagnostics}
 	// 同一 Launcher／C 槽使用同一個 Windows IPC 工作階段；不同 C 槽維持隔離。
+	// 個別程式可指定其他 C 槽，設定也可能在 Launcher 執行期間變更；每次啟動前補齊標準目錄。
+	if err = ensureStandardDirectories(p.CDrive); err != nil {
+		return Snapshot{}, err
+	}
 	sessionKey, err := filepath.EvalSymlinks(p.CDrive)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("無法識別 Sandbox C 槽：%w", err)

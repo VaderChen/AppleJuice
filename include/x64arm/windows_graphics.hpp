@@ -93,6 +93,11 @@ struct GraphicsModernTessellationLink {
 bool graphics_modern_shader_required(std::span<const std::uint8_t> bytes);
 GraphicsModernShader graphics_modern_point_capture(std::span<const std::uint8_t> bytes);
 GraphicsModernShader graphics_modern_shader(std::uint32_t stage,std::span<const std::uint8_t> bytes);
+// D3D12 根簽章的靜態取樣器：desc 為 graphics_sampler 的 52 位元組取樣器結構，(space, reg) 為宣告的暫存器。
+struct GraphicsStaticSampler {std::uint32_t space{},reg{};std::array<std::uint8_t,52> desc{};};
+// 同 graphics_modern_shader，但符合 statics 的離散取樣器在著色器內建成常數取樣器、不占用槽位（靜態取樣器不可變，語義相同）。
+// 結果依 statics 而異，不讀寫跨程序快取；只支援 VS、PS、CS、mesh、amplification。
+GraphicsModernShader graphics_modern_shader(std::uint32_t stage,std::span<const std::uint8_t> bytes,std::span<const GraphicsStaticSampler> statics);
 // 由三個階段的位元組碼建立連結資訊（介面 location、patch 常數偏移、HS 的細分設定）；再以 graphics_modern_tessellation_stage 依連結轉譯 VS（階段 0）、HS（3）、DS（4）。
 GraphicsModernTessellationLink graphics_modern_tessellation_link(std::span<const std::uint8_t> vertex,std::span<const std::uint8_t> hull,std::span<const std::uint8_t> domain);
 GraphicsModernShader graphics_modern_tessellation_stage(std::uint32_t stage,std::span<const std::uint8_t> bytes,const GraphicsModernTessellationLink& link);
@@ -106,6 +111,8 @@ struct GraphicsShader:GraphicsObject {
     std::array<std::uint32_t,3> threads{1,1,1};
     // mesh／amplification：同 GraphicsModernShader::mesh_info（最大頂點、最大 primitive、拓撲、payload 位元組）。
     std::array<std::uint32_t,4> mesh_info{};
+    // 診斷用內容鍵（後端設定；同 X64ARM_METAL_DUMP_KEYS 的雜湊），0 表示未知。
+    std::uint64_t debug_key{};
 };
 struct GraphicsSampler:GraphicsObject {};
 struct GraphicsTimestamp {std::uint64_t ticks{},frequency{1000000000};bool disjoint{};};
@@ -153,6 +160,9 @@ struct GraphicsStage {
     std::vector<GraphicsDescriptorTable> tables;
     // 運算階段的管線統計累計目標（D3D11 CSInvocations）；其他階段不用。
     std::shared_ptr<GraphicsPipelineStatistics> statistics;
+    // D3D12 運算：dispatch 之間的存取順序只由應用程式的 barrier 指定（後端以 graphics_uav_barrier／graphics_transition_barrier 收到），
+    // 其間的 dispatch 可重疊；D3D11 與其他呼叫端為 false，每個 dispatch 依序看見前一個的寫入。
+    bool explicit_uav_order{};
 };
 struct GraphicsElement {std::string semantic;std::uint32_t index{},format{},slot{},offset{},classification{},step{};};
 struct GraphicsVertexBuffer {std::shared_ptr<GraphicsResource> resource;std::uint32_t stride{},offset{};};
@@ -218,6 +228,10 @@ public:
     // 零複製緩衝：以呼叫端的宿主記憶體（宿主分頁對齊、長度為分頁倍數）作為緩衝內容，GPU 直接讀寫同一段記憶體；
     // owner 持有記憶體直到資源釋放。後端不支援或位址不符時回傳空值，呼叫端改用一般資源加上傳。
     virtual std::shared_ptr<GraphicsResource> graphics_buffer_alias(std::shared_ptr<void>,std::span<std::uint8_t>){return nullptr;}
+    // DISCARD 免複製更名：把 graphics_buffer_alias 建立的別名緩衝直接換成目的緩衝（整個緩衝的 view）的內容，不複製。
+    // lease 由後端持有到這份內容不再被目的緩衝或任何已編碼／在飛命令使用為止，呼叫端據此決定別名記憶體何時可再交給應用程式。
+    // 後端不支援或條件不符回 false（不保留 lease），呼叫端改走 graphics_write_discard。
+    virtual bool graphics_adopt_alias(const GraphicsView&,const std::shared_ptr<GraphicsResource>&,std::shared_ptr<void>){return false;}
     // D3D12 heap：graphics_heap 建立（實體記憶體可延後到第一個 placed 資源才配置），graphics_resource_placed 在指定偏移建立資源，
     // 與同一 heap 內其他資源共用記憶體；偏移未對齊或超出 heap 時回傳空值，呼叫端改用獨立配置。
     // graphics_resource_allocation 回報 placed 建立所需的大小與對齊，供 GetResourceAllocationInfo 讓應用程式的配置不重疊。
@@ -229,6 +243,8 @@ public:
     // 緩衝長度另以 64 位元傳入（desc.width 只有 32 位元）。後端不支援時 graphics_tiled_supported 為假、建立回傳空值。
     // graphics_update_tile_mappings 與其他命令依提交順序生效；heap 為空值時只能解除對映。
     virtual bool graphics_tiled_supported(){return false;}
+    // SM 6.6 類型化資源（R32G32_UINT／uint64_t）與原始緩衝區上的 64 位元無號 min／max 原子；後端 GPU 支援時為真。
+    virtual bool graphics_atomic64_supported(){return false;}
     virtual std::shared_ptr<GraphicsResource> graphics_resource_reserved(const GraphicsResourceDesc&,std::uint64_t){return nullptr;}
     virtual GraphicsTiling graphics_resource_tiling(const std::shared_ptr<GraphicsResource>&){return {};}
     virtual void graphics_update_tile_mappings(const std::shared_ptr<GraphicsResource>&,const std::shared_ptr<GraphicsHeap>&,std::vector<GraphicsTileMapping>){throw std::runtime_error("後端缺少分塊資源");}
@@ -246,6 +262,9 @@ public:
     // D3D9 SM1–3：shadow_samplers 的位元指定以比較取樣處理的取樣器（由繪製端依綁定的陰影深度紋理決定）。
     virtual std::shared_ptr<GraphicsShader> graphics_legacy_shader_variant(std::uint32_t stage,std::span<const std::uint8_t> bytes,std::uint32_t shadow_samplers){
         if(shadow_samplers)throw std::runtime_error("後端缺少 D3D9 陰影取樣器變體");return graphics_shader(stage,bytes);}
+    // D3D12：離散取樣器超出後端每階段槽位時，以根簽章對該階段可見的靜態取樣器重新轉譯（見 graphics_modern_shader 的 statics 版本）。
+    virtual std::shared_ptr<GraphicsShader> graphics_shader_static_samplers(std::uint32_t,std::span<const std::uint8_t>,std::span<const GraphicsStaticSampler>){
+        throw std::runtime_error("後端缺少靜態取樣器著色器變體");}
     // 背景準備著色器：已在快取、曾經失敗或後端不支援背景編譯時回 0（呼叫端照常同步建立）；否則啟動或沿用進行中的背景
     // 轉譯與編譯並回傳非零票號，呼叫端可讓客體執行緒等票號完成後重試，不在持鎖的服務內編譯。
     virtual std::uint64_t graphics_shader_prefetch(std::uint32_t,std::span<const std::uint8_t>,
@@ -318,6 +337,8 @@ public:
     virtual void graphics_flush(bool){throw std::runtime_error("後端缺少提交操作");}
     // D3D12 UAV barrier：之後的 draw／dispatch 須看見之前的 UAV 寫入。預設不需動作（後端不合併 UAV draw 時已依序）。
     virtual void graphics_uav_barrier(){}
+    // D3D12 轉換／別名 barrier：之後的 dispatch 須看見之前的寫入（render pass 之間的順序由後端資源追蹤處理）。預設不需動作。
+    virtual void graphics_transition_barrier(){}
     // 呼叫端保證 draw／stage 的內容在下一次 graphics_sync() 前不變時使用；非同步後端可只保留參照。預設同步執行。
     virtual void graphics_draw_retained(const GraphicsDraw& draw){graphics_draw(draw);}
     virtual void graphics_dispatch_retained(const GraphicsStage& stage,std::array<std::uint32_t,3> groups){graphics_dispatch(stage,groups);}

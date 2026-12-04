@@ -52,6 +52,8 @@
                     }
                     if(!best)continue;const auto& model=*best->second;
                     const auto current=installed_inf(node);if(current==folded(oem) || (!current.empty() && !(flags&2U)))continue;
+                    if(model.class_guid==smart_card_reader_class)
+                        if(const auto error=start_smart_card_resource_manager())return failed(error);
                     // 驅動軟體鍵：原生裝置沿用既有 Driver 鍵；root 虛擬裝置配置 Control\Class\{guid}\NNNN。
                     std::u16string driver=property_text(node,10);
                     if(node.setup_created){

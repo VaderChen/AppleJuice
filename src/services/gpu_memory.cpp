@@ -145,6 +145,10 @@ GpuVaPage resolve_gpu_virtual_address(std::uint64_t address){
     auto& p=pool();std::lock_guard lock(p.mutex);
     return p.addresses.resolve(address);
 }
+bool bind_native_gpu_virtual_storage(std::uint64_t address,std::uint64_t bytes,std::weak_ptr<const void> storage){
+    auto& p=pool();std::lock_guard lock(p.mutex);
+    return p.addresses.bind_native_storage(address,bytes,std::move(storage));
+}
 std::uint32_t prepare_gpu_virtual_update(GpuVaUpdate& update){
     auto& p=pool();std::lock_guard lock(p.mutex);
     return p.addresses.prepare(update)?0:GpuVirtualAddressSpace::invalid;

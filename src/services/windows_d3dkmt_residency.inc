@@ -1,4 +1,23 @@
         constexpr std::uint32_t no_video_memory=0xc01e0100U,invalid_allocation=0xc01e0106U,removed=0xc00002b6U;
+        const auto release_deferred=[&](bool repurpose){
+            std::size_t released=0;
+            for(auto& [id,device]:gui_.kmt_devices){
+                released+=std::erase_if(device.residency,[&](const auto& item){
+                    if(item.second.references)return false;
+                    if(repurpose && item.second.pages.use_count()==1)
+                        if(auto backing=item.second.pages->source.lock())backing->repurposed=true;
+                    return true;
+                });
+            }
+            return released;
+        };
+        if(name=="D3DKMTFlushHeapTransitions")try{
+            const auto adapter=static_cast<std::uint32_t>(memory.load(GuestAddress{p},32));
+            if(!gui_.kmt_adapters.contains(adapter))return finish(kmt_invalid);
+            // 所有配接器 handle 指向同一個虛擬配接器。同步釋放已逐出而延後解除釘選的頁面。
+            (void)release_deferred(false);
+            return finish(kmt_ok);
+        }catch(const MemoryFault&){return finish(0xc0000005U);}
         const auto pin_pages=[&](std::uint64_t entry,const std::shared_ptr<GuiState::KmtBacking>& storage,
                                      std::shared_ptr<const KmtResidentPages>& pages)->std::uint32_t{
             if(!storage || storage->decommitted || !storage->size || (!storage->section && !storage->address))
@@ -28,16 +47,7 @@
                                      std::shared_ptr<const KmtResidentPages>& pages)->std::uint32_t{
             const auto status=pin_pages(entry,storage,pages);
             if(status!=no_video_memory)return status;
-            std::size_t reclaimed=0;
-            for(auto& [id,device]:gui_.kmt_devices){
-                reclaimed+=std::erase_if(device.residency,[](const auto& item){
-                    if(item.second.references)return false;
-                    if(item.second.pages.use_count()==1)
-                        if(auto backing=item.second.pages->source.lock())backing->repurposed=true;
-                    return true;
-                });
-            }
-            return reclaimed?pin_pages(entry,storage,pages):status;
+            return release_deferred(true)?pin_pages(entry,storage,pages):status;
         };
 #include "windows_d3dkmt_resource_pins.inc"
         if(name=="D3DKMTMakeResident" || name=="D3DKMTEvict")try{
@@ -113,7 +123,9 @@
                     }
                     const auto budget=gpu_memory_budget(true);
                     const auto free=budget.budget-std::min(budget.budget,budget.usage);
-                    memory.store(GuestAddress{trim},64,needed>free?needed-free:0);
+                    const auto deficit=needed>free?needed-free:0;
+                    memory.store(GuestAddress{trim},64,deficit);
+                    if(!(flags&1U) && deficit)queue_trim_notifications(deficit);
                     if(flags&2){
                         dev.gpu_failed->store(true,std::memory_order_release);kmt_wake_waiters();status=removed;
                     }

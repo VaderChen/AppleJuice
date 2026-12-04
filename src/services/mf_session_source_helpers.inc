@@ -31,7 +31,7 @@ const auto movie_media_type=[&](const mf::Mp4Track& track){
         set(*type,mf::MF_MT_MAJOR_TYPE,valueguid(mf::MFMediaType_Audio));set(*type,mf::MF_MT_SUBTYPE,valueguid(aac?mf::aac:mp3?mf::guid(0x55,0,0x10,{0x80,0,0,0xaa,0,0x38,0x9b,0x71}):generic()));
         set(*type,mf::MF_MT_AUDIO_NUM_CHANNELS,value32(track.channels));set(*type,mf::MF_MT_AUDIO_SAMPLES_PER_SECOND,value32(track.sample_rate));set(*type,mf::MF_MT_AUDIO_BITS_PER_SAMPLE,value32(track.bits?track.bits:16));
         set(*type,mf::MF_MT_AUDIO_BLOCK_ALIGNMENT,value32(1));set(*type,mf::MF_MT_AUDIO_AVG_BYTES_PER_SECOND,value32(static_cast<std::uint32_t>(std::min<std::uint64_t>(bitrate/8,UINT32_MAX))));
-        set(*type,mf::MF_MT_COMPRESSED,value32(1));set(*type,mf::MF_MT_FIXED_SIZE_SAMPLES,value32(0));set(*type,mf::MF_MT_ALL_SAMPLES_INDEPENDENT,value32(1));
+        set(*type,mf::MF_MT_COMPRESSED,value32(1));set(*type,mf::MF_MT_FIXED_SIZE_SAMPLES,value32(0));set(*type,mf::MF_MT_ALL_SAMPLES_INDEPENDENT,value32(mp3?0:1));
         if(aac){
             set(*type,mf::MF_MT_AAC_PAYLOAD_TYPE,value32(0));set(*type,mf::MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,value32(0x29));
             // HEAACWAVEINFO 尾段接 AudioSpecificConfig。

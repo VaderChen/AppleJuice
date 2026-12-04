@@ -166,6 +166,24 @@ std::optional<std::uint32_t> WindowsServices::resume_gui_creation(GuestState& st
     }
     if(frame.continuation==Continuation::GuiCreationNcCreate){
         if(!result)return abort_gui_creation(state,memory,id);
+        // 超類別化控制項（VCL 等以 GetClassInfo 取得 BUTTON／COMBOBOX／STATIC 程序後註冊自有類別）到 WM_NCCREATE
+        // 交給系統控制項程序時才確定實際控制項類別；原生視圖與內部子視窗在此之前依客體類別建立，這裡依實際類別重建與補齊。
+        // 否則原生端留下沒人繪製的客體畫布（Inno Setup 語言對話框的按鈕、下拉選單與文字都是空白方塊）。
+        if(const bool resolved=current.builtin && !operation.pending.at(operation.index).window.builtin;
+           resolved && current.parent && !current.dialog && !current.mdi && !current.console){
+            if(native_gui_){
+                std::uint64_t above=0;
+                for(const auto other:gui_.z_order){
+                    if(other==handle)break;
+                    if(const auto sibling=gui_.windows.find(other);sibling!=gui_.windows.end() && sibling->second.parent==current.parent)above=other;
+                }
+                native_gui_->destroy(handle);native_gui_->create(handle,current);native_gui_->reorder(handle,above);
+            }
+            const auto& cls=gui_control_class(current);
+            if((cls==u"combobox" || cls==u"comboboxex32") && !current.combo_drop_height)current.combo_drop_height=current.height>24?current.height-24:100;
+            auto children=plan_gui_control_children(handle,operation.pending.at(operation.index).wide);
+            operation.pending.insert(operation.pending.begin()+static_cast<std::ptrdiff_t>(operation.index+1),std::make_move_iterator(children.begin()),std::make_move_iterator(children.end()));
+        }
         operation.completed.push_back(handle);
         operation.nc_data=allocate_gui_scratch(memory,operation.scratch,{},32);
         const auto origin=gui_client_origin(gui_,handle);const auto f=gui_frame_insets(current);const auto outer=gui_outer_size(current);

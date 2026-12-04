@@ -1,3 +1,10 @@
 LIBRARY applejuice-ddraw.dll
 EXPORTS
+    DDrawExDllCanUnloadNow
+    DDrawExDllGetClassObject
+    DirectDrawCreate
     DirectDrawCreateClipper
+    DirectDrawCreateEx
+    DllCanUnloadNow
+    DllGetClassObject
+    GetSurfaceFromDC

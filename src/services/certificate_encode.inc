@@ -24,6 +24,19 @@ struct Encode {
         std::unique_ptr<ASN1_TIME,decltype(&ASN1_TIME_free)> value(ASN1_TIME_set(nullptr,static_cast<std::time_t>(seconds)),ASN1_TIME_free);
         if(!value || (utc && ASN1_STRING_type(value.get())!=V_ASN1_UTCTIME))throw CertificateError{corrupt};return encoded(value.get(),i2d_ASN1_TIME);
     }
+    Bytes ctl_date(std::uint64_t at)const{
+        auto value=date(at);
+        const auto ticks=get(at,8);
+        const auto milliseconds=static_cast<unsigned>((ticks/10000)%1000);
+        if(value.front()!=V_ASN1_GENERALIZEDTIME || !milliseconds)return value;
+        const auto parsed=take(value);
+        Bytes text(parsed.content.begin(),parsed.content.end()-1);
+        text.push_back('.');
+        for(unsigned divisor:{100U,10U,1U})text.push_back(static_cast<std::uint8_t>('0'+(milliseconds/divisor)%10));
+        while(text.back()=='0')text.pop_back();
+        text.push_back('Z');
+        return der_object(V_ASN1_GENERALIZEDTIME,text);
+    }
     Bytes name_value(std::uint64_t at,bool unicode,std::string_view name="2.5.4.3")const{
         const auto kind=get(at);auto bytes=blob(at+unit);if(kind==1)return raw(std::move(bytes));if(kind==2)return der_object(4,bytes);
         constexpr int tags[]{0,0,4,18,19,20,21,22,25,26,27,28,30,12};if(kind>=std::size(tags))throw CertificateError{87};
@@ -49,6 +62,51 @@ struct Encode {
         return der_object(tags[kind],bytes);
     }
     std::pair<std::uint64_t,std::uint64_t> list(std::uint64_t at)const{const auto count=get(at),data=pointer(at+unit);if(count>4096 || (count && !data))throw CertificateError{87};return {count,data};}
+    Bytes usage(std::uint64_t at)const{
+        const auto [count,data]=list(at);
+        std::vector<Bytes> fields;
+        for(std::uint64_t i=0;i<count;++i)fields.push_back(oid(pointer(data+i*unit)));
+        return sequence(fields);
+    }
+    Bytes attributes(std::uint64_t at)const{
+        const auto [count,data]=list(at);
+        std::vector<Bytes> fields;
+        for(std::uint64_t i=0;i<count;++i){
+            const auto entry=data+i*3*unit;
+            const auto [values,table]=list(entry+unit);
+            std::vector<Bytes> encoded_values;
+            for(std::uint64_t j=0;j<values;++j)encoded_values.push_back(raw(blob(table+j*2*unit)));
+            std::sort(encoded_values.begin(),encoded_values.end());
+            fields.push_back(sequence({oid(pointer(entry)),sequence(encoded_values,V_ASN1_SET)}));
+        }
+        std::sort(fields.begin(),fields.end());
+        return sequence(fields,V_ASN1_SET);
+    }
+    Bytes ctl(std::uint64_t at)const{
+        const CtlLayout abi(unit);
+        std::vector<Bytes> fields;
+        if(const auto version=get(at))fields.push_back(integer32(static_cast<std::uint32_t>(version),true));
+        fields.push_back(usage(at+abi.usage));
+        if(get(at+abi.identifier))fields.push_back(der_object(4,blob(at+abi.identifier)));
+        if(get(at+abi.sequence))fields.push_back(number(blob(at+abi.sequence)));
+        fields.push_back(ctl_date(at+abi.this_update));
+        if(get(at+abi.next_update,8))fields.push_back(ctl_date(at+abi.next_update));
+        const auto algorithm=at+abi.algorithm;
+        auto parameters=blob(algorithm+unit);
+        if(parameters.empty())parameters=der_object(V_ASN1_NULL,{});
+        fields.push_back(sequence({oid(pointer(algorithm)),raw(std::move(parameters))}));
+        const auto [count,table]=list(at+abi.entries);
+        if(count){
+            Bytes entries;
+            for(std::uint64_t i=0;i<count;++i){
+                const auto entry=table+i*4*unit;
+                append(entries,sequence({der_object(4,blob(entry)),attributes(entry+2*unit)}));
+            }
+            fields.push_back(der_container(V_ASN1_SEQUENCE,entries));
+        }
+        if(get(at+abi.extensions))fields.push_back(der_object(0,extensions(at+abi.extensions),true,V_ASN1_CONTEXT_SPECIFIC));
+        return sequence(fields);
+    }
     Bytes name(std::uint64_t at,bool unicode)const{
         const auto [count,data]=list(at);std::vector<Bytes> groups;
         for(std::uint64_t i=0;i<count;++i){const auto [n,attrs]=list(data+i*2*unit);if(!n)throw CertificateError{corrupt};std::vector<Bytes> entries;
@@ -119,7 +177,14 @@ struct Encode {
         case 31:{std::vector<Bytes> fields;if(get(at))fields.push_back(der_object(0,blob(at),false,V_ASN1_CONTEXT_SPECIFIC));if(get(at+2*unit)){auto value=alternate(at+2*unit);value[0]=161;fields.push_back(std::move(value));}if(get(at+4*unit)){auto value=number(blob(at+4*unit));value[0]=130;fields.push_back(std::move(value));}return sequence(fields);}
         case 32:{const auto [count,data]=list(at);std::vector<Bytes> fields;for(std::uint64_t i=0;i<count;++i){const auto item=data+i*4*unit;fields.push_back(sequence({oid(pointer(item)),alternate_entry(item+unit)}));}return sequence(fields);}
         case 33:{std::vector<Bytes> fields{oid(pointer(at))};if(get(at+unit))fields.push_back(der_object(0,raw(blob(at+unit)),true,V_ASN1_CONTEXT_SPECIFIC));return sequence(fields);}
-        case 34:case 36:{const auto [count,data]=list(at);std::vector<Bytes> fields;for(std::uint64_t i=0;i<count;++i)fields.push_back(kind==34?raw(blob(data+i*2*unit)):oid(pointer(data+i*unit)));return sequence(fields);}
+        case 34:{const auto [count,data]=list(at);std::vector<Bytes> fields;for(std::uint64_t i=0;i<count;++i)fields.push_back(raw(blob(data+i*2*unit)));return sequence(fields);}
+        case 36:case spc_statement_type:return usage(at);
+        case pkcs_ctl:return ctl(at);
+        case spc_sig_info:{
+            std::vector<Bytes> fields{integer32(static_cast<std::uint32_t>(get(at)),true),der_object(4,read(at+4,16))};
+            for(unsigned i=0;i<5;++i)fields.push_back(integer32(static_cast<std::uint32_t>(get(at+20+4*i)),true));
+            return sequence(fields);
+        }
         case 73:return oid(pointer(at));case 74:return algorithm(at);default:throw CertificateError{2};
         }
     }

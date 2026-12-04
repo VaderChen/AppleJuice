@@ -1,10 +1,99 @@
 #include "x64arm/windows_services.hpp"
+#include "x64arm/registry_store.hpp"
 #include "x64arm/unicode.hpp"
 #include "x64arm/windows_userdraw.hpp"
+#include "immersive_theme_data.hpp"
 #include <algorithm>
 #include <bit>
 
 namespace x64arm {
+namespace {
+constexpr std::u16string_view accent_key=u"\\software\\microsoft\\windows\\currentversion\\explorer\\accent";
+constexpr std::u16string_view contrast_key=u"\\control panel\\accessibility\\highcontrast";
+constexpr std::u16string_view dwm_key=u"\\software\\microsoft\\windows\\dwm";
+
+const RegistryValue* theme_value(const RegistryState& registry,const std::u16string& user,
+        std::u16string_view subkey,const std::u16string& name) {
+    auto path=user;
+    path+=subkey;
+    const auto key=registry.keys.find(path);
+    if(key==registry.keys.end()) return nullptr;
+    const auto value=key->second.find(name);
+    return value==key->second.end()?nullptr:&value->second;
+}
+
+std::optional<std::uint32_t> theme_dword(const RegistryValue* value) {
+    if(!value || value->type!=4 || value->bytes.size()!=4) return std::nullopt;
+    const auto& b=value->bytes;
+    return b[0] | (std::uint32_t{b[1]}<<8) | (std::uint32_t{b[2]}<<16) | (std::uint32_t{b[3]}<<24);
+}
+
+bool theme_high_contrast(const RegistryState& registry,const std::u16string& user) {
+    const auto value=theme_value(registry,user,contrast_key,u"flags");
+    if(const auto number=theme_dword(value)) return (*number&1U)!=0;
+    if(!value || value->type!=1) return false;
+    const auto& bytes=value->bytes;
+    if(bytes.size()%2) return false;
+    unsigned enabled=0;
+    for(std::size_t i=0;i<bytes.size();i+=2) {
+        if(!bytes[i] && !bytes[i+1]) return enabled;
+        if(bytes[i+1] || bytes[i]<'0' || bytes[i]>'9') return false;
+        // 十進位字串的最低位元由最後一個數字決定。
+        enabled=(bytes[i]-'0')&1U;
+    }
+    return enabled;
+}
+
+std::uint32_t theme_color_set(const RegistryState& registry,const std::u16string& user) {
+    const auto configured=theme_dword(theme_value(registry,user,accent_key,u"colorset_version3"));
+    return configured && *configured<=INT32_MAX ? *configured : 0;
+}
+
+std::uint32_t theme_accent(const RegistryState& registry,const std::u16string& user,unsigned shade) {
+    if(const auto palette=theme_value(registry,user,accent_key,u"accentpalette");
+            palette && palette->type==3 && palette->bytes.size()>=7*4) {
+        const auto offset=shade*4;
+        return 0xff000000U | palette->bytes[offset] |
+            (std::uint32_t{palette->bytes[offset+1]}<<8) | (std::uint32_t{palette->bytes[offset+2]}<<16);
+    }
+    const auto dwm=theme_dword(theme_value(registry,user,dwm_key,u"colorizationcolor"));
+    const auto base=dwm ? detail::immersive_theme::rgb_to_abgr(*dwm) : gui_system_color(13);
+    constexpr std::array<unsigned,7> weights{66,46,26,0,26,46,66};
+    const unsigned weight=weights[shade],target=shade<3?255:0;
+    std::uint32_t color=0xff000000U;
+    for(unsigned shift=0;shift<24;shift+=8) {
+        const auto component=(base>>shift)&0xffU;
+        color|=((component*(100-weight)+target*weight+50)/100)<<shift;
+    }
+    return color;
+}
+
+std::uint32_t theme_immersive_color(const detail::immersive_theme::Color& color,
+        const RegistryState& registry,const std::u16string& user,bool high_contrast) {
+    const auto system=[](unsigned index) { return 0xff000000U | gui_system_color(index); };
+    if(high_contrast) {
+        const auto name=color.suffix;
+        const bool foreground=name.find(u"Text")!=name.npos || name.find(u"Foreground")!=name.npos ||
+            name.find(u"Glyph")!=name.npos || name.find(u"Icon")!=name.npos;
+        const bool selected=name.find(u"Selection")!=name.npos || name.find(u"Selected")!=name.npos;
+        if(name.find(u"Disabled")!=name.npos && foreground) return system(17); // COLOR_GRAYTEXT
+        if(selected) return system(foreground?14:13); // COLOR_HIGHLIGHTTEXT / COLOR_HIGHLIGHT
+        if(color.type>=1 && color.type<=7) return system(13);
+        if(name.find(u"Link")!=name.npos) return system(26); // COLOR_HOTLIGHT
+        return system(foreground || name.find(u"Border")!=name.npos ? 8 : 5);
+    }
+    if(color.type>=1 && color.type<=7) return theme_accent(registry,user,color.type-1);
+    switch(color.type) {
+    case 0x0000: case 0x00d5: return system(8); // ApplicationText / ApplicationTextLightTheme
+    case 0x00d2: case 0x00d3: return system(5); // ApplicationBackground / ApplicationBackgroundLightTheme
+    case 0x0010: return theme_accent(registry,user,3); // StartSelectionBackground
+    case 0x0014: return theme_accent(registry,user,2); // StartSelectionHoverBackground
+    case 0x0011: return theme_accent(registry,user,1); // StartSelectionSecondaryText
+    default: return detail::immersive_theme::rgb_to_abgr(color.rgb);
+    }
+}
+}
+
 std::span<const WindowsServiceDescriptor> theme_service_descriptors() {
     static constexpr WindowsServiceDescriptor table[]{
         {"uxtheme.dll","IsThemeActive",0},{"uxtheme.dll","IsAppThemed",0},{"uxtheme.dll","IsCompositionActive",0},
@@ -24,9 +113,13 @@ std::span<const WindowsServiceDescriptor> theme_service_descriptors() {
         {"uxtheme.dll","GetThemeStream",7},{"uxtheme.dll","GetThemeBitmap",6},{"uxtheme.dll","GetThemePropertyOrigin",5},{"uxtheme.dll","GetThemeTransitionDuration",6},
         {"uxtheme.dll","GetThemeSysString",4},{"uxtheme.dll","GetThemeDocumentationProperty",4},{"uxtheme.dll","GetThemeTextExtent",9},
         {"uxtheme.dll","HitTestThemeBackground",9,0x80},{"uxtheme.dll","DrawThemeEdge",8},{"uxtheme.dll","DrawThemeIcon",7},
+        {"uxtheme.dll","GetImmersiveColorFromColorSetEx",4,0,0,0xf},
+        {"uxtheme.dll","#96",1},
+        {"uxtheme.dll","GetImmersiveUserColorSetPreference",2,0,0,3},
+        {"uxtheme.dll","#100",1,0,0,1},
         // 僅註冊目前虛擬 Windows 10 19045 ABI 的已知 ordinal；135 是 PreferredAppMode。
         {"uxtheme.dll","OpenNcThemeData",2},{"uxtheme.dll","RefreshImmersiveColorPolicyState",0},
-        {"uxtheme.dll","GetIsImmersiveColorUsingHighContrast",1},{"uxtheme.dll","ShouldAppsUseDarkMode",0},
+        {"uxtheme.dll","GetIsImmersiveColorUsingHighContrast",1,0,0,1},{"uxtheme.dll","ShouldAppsUseDarkMode",0},
         {"uxtheme.dll","AllowDarkModeForWindow",2},{"uxtheme.dll","SetPreferredAppMode",1},
         {"uxtheme.dll","FlushMenuThemes",0},{"uxtheme.dll","IsDarkModeAllowedForWindow",1},
         {"uxtheme.dll","ShouldSystemUseDarkMode",0},{"uxtheme.dll","IsDarkModeAllowedForApp",0},
@@ -35,6 +128,58 @@ std::span<const WindowsServiceDescriptor> theme_service_descriptors() {
 }
 std::optional<std::uint32_t> WindowsServices::invoke_theme(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) {
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;
+    const auto finish=[&](std::uint64_t value) -> std::optional<std::uint32_t> {
+        arg.return_to(state,value);
+        return std::nullopt;
+    };
+    if(name=="#96") {
+        if(!arg(0)) return finish(UINT32_MAX);
+        try {
+            const auto text=read_utf16(memory,GuestAddress{arg(0)},9+detail::immersive_theme::name_limit);
+            return finish(detail::immersive_theme::type_from_name(text));
+        } catch(const std::invalid_argument&) {
+            return finish(UINT32_MAX);
+        }
+    }
+    if(name=="#100") {
+        const auto index=arg(0);
+        if(index>=std::size(detail::immersive_theme::colors)) return finish(0);
+        const auto module=runtime_.modules.find("uxtheme.dll");
+        if(module==runtime_.modules.end() || !runtime_.builtin_images.contains(module->second)) return finish(0);
+        const auto& image=runtime_.builtin_images.at(module->second);
+        return finish(image.base+image.provider_data_rva+index*(x86_?4U:8U));
+    }
+    if(name=="GetImmersiveColorFromColorSetEx" || name=="GetImmersiveUserColorSetPreference" ||
+            name=="GetIsImmersiveColorUsingHighContrast" || name=="RefreshImmersiveColorPolicyState") {
+        const auto refresh=[&] {
+            if(!runtime_.network.external_io && !registry_file_.empty()) return 0U;
+            RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);
+            return transaction.error;
+        };
+        if(name=="RefreshImmersiveColorPolicyState") {
+            refresh();
+            return finish(0);
+        }
+        const auto user=registry_current_user_path();
+        if(name=="GetImmersiveUserColorSetPreference") {
+            if(arg(0) && refresh() && (arg(1) || refresh())) return finish(UINT32_MAX);
+            return finish(theme_color_set(runtime_.registry,user));
+        }
+        if(name=="GetIsImmersiveColorUsingHighContrast") {
+            if(arg(0)>1) {last_error_=87;return finish(0);}
+            if(arg(0) || !theme_high_contrast(runtime_.registry,user)) refresh();
+            return finish(theme_high_contrast(runtime_.registry,user));
+        }
+        const auto type=arg(1);
+        if(type>=detail::immersive_theme::type_indices.size()) return finish(0);
+        const bool use_contrast=!arg(2);
+        if(use_contrast && (arg(3)==1 || !theme_high_contrast(runtime_.registry,user))) refresh();
+        const auto set=theme_color_set(runtime_.registry,user);
+        if(arg(0)!=set) return finish(0);
+        const auto& color=detail::immersive_theme::colors[detail::immersive_theme::type_indices[type]];
+        return finish(theme_immersive_color(color,runtime_.registry,user,
+            use_contrast && theme_high_contrast(runtime_.registry,user)));
+    }
     constexpr std::uint32_t e_handle=0x80070006U,e_pointer=0x80004003U,e_notimpl=0x80004001U,e_prop=0x80070490U;
     std::uint64_t result=0;const auto window=gui_.windows.find(arg(0));
     const bool native=native_gui_ && native_gui_->theme_metrics(u"BUTTON",0,0,96,{}).has_value();
@@ -52,8 +197,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_theme(GuestState& state,Gue
     if(name=="IsThemeActive" || name=="IsAppThemed"){result=active && (name=="IsThemeActive" || (gui_.theme_app_properties&2));last_error_=0;}
     else if(name=="IsCompositionActive"){last_error_=120;}
     else if(name=="ShouldAppsUseDarkMode" || name=="ShouldSystemUseDarkMode" || name=="IsDarkModeAllowedForApp"){}
-    else if(name=="GetIsImmersiveColorUsingHighContrast"){if(arg(0)>1)last_error_=87;}
-    else if(name=="RefreshImmersiveColorPolicyState" || name=="FlushMenuThemes"){}
+    else if(name=="FlushMenuThemes"){}
     else if(name=="GetThemeAppProperties")result=gui_.theme_app_properties;
     else if(name=="SetThemeAppProperties")gui_.theme_app_properties=static_cast<std::uint32_t>(arg(0));
     else if(name=="SetPreferredAppMode"){

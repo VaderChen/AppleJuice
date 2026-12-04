@@ -534,6 +534,7 @@ struct GuiWindow {
     std::uint32_t context_help_id{}; // SetWindowContextHelpId
     // SetGestureConfig：手勢 ID →（想要, 封鎖）；未設定的 ID 沿用預設。
     std::map<std::uint32_t,std::pair<std::uint32_t,std::uint32_t>> gesture_config{};
+    std::map<std::uint32_t,std::uint32_t> feedback{}; // SetWindowFeedbackSetting：FEEDBACK_TYPE → BOOL
     std::uint16_t password_character{u'*'};
     std::uint32_t dialog_base_x{8},dialog_base_y{16};bool owned_font{};GuiFont control_font{};
     std::uint64_t spin_buddy{};
@@ -913,6 +914,13 @@ struct GuiImmContext {
     std::uint64_t storage{};std::uint32_t locks{};
     std::array<std::uint64_t,5> buffers{};
     std::vector<std::uint8_t> snapshot;
+    // ImmWINNLSEnableIME 停用的預設內容（CLIENTIMC_DISABLEIME）；ImmLockClientImc 的 CLIENTIMC 區塊與鎖定數。
+    bool winnls_disabled{};std::uint64_t client{};std::uint32_t client_locks{};
+};
+// IME 熱鍵（ImmGetHotKey／ImmSimulateHotKey）：修飾鍵、虛擬鍵與 IME_HOTKEY_DSWITCH 的目標配置。
+struct GuiImeHotKey {
+    bool operator==(const GuiImeHotKey&) const = default;
+    std::uint32_t modifiers{},key{};std::uint64_t layout{};
 };
 struct GuiImmBuffer {
     bool operator==(const GuiImmBuffer&) const = default;
@@ -1221,6 +1229,11 @@ struct GuiState : GuiStationNamespace {
     std::set<std::uint64_t> input_disabled_threads;bool input_disabled_process{};
     std::map<std::uint64_t,std::uint64_t> input_windows,input_window_targets;
     std::map<std::pair<std::uint64_t,std::uint64_t>,std::uint32_t> input_borrows;
+    // IME 熱鍵表（首次使用時依已安裝語言預設，再套用 HKCU\Control Panel\Input Method\Hot Keys）。
+    std::map<std::uint32_t,GuiImeHotKey> ime_hotkeys;bool ime_hotkeys_loaded{};
+    // Cicero（TSF）相容狀態：引擎不經 TSF，只保存呼叫端設定讓查詢入口回報一致結果。
+    std::set<std::uint64_t> ctf_started_threads,tsf_disabled_threads;bool tsf_disabled_process{};
+    std::map<std::uint64_t,std::uint32_t> ctf_coinit_skip;std::uint32_t ctf_compat_flags{};
     std::map<std::uint64_t,GuiWinEventHook> event_hooks;
     std::vector<GuiWinEvent> event_queue;
     std::map<std::uint64_t,GuiPropertyStore> shell_property_stores;

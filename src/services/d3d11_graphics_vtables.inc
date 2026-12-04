@@ -30,5 +30,7 @@ case Kind::Adapter:count=19;methods={{0,"QueryInterface"},{1,"AddRef"},{2,"Relea
 
 case Kind::DxgiResource:count=12;methods={{0,"QueryInterface"},{1,"AddRef"},{2,"Release"},{3,"SetPrivateData"},{4,"SetPrivateDataInterface"},{5,"GetPrivateData"},{6,"DxgiGetParent"},{7,"DxgiSubGetDevice"},{8,"DxgiSharedHandle"},{9,"DxgiResourceUsage"},{10,"DxgiSetEvictionPriority"},{11,"DxgiGetEvictionPriority"}};break;
 
+case Kind::DxgiSurface:count=11;methods={{0,"QueryInterface"},{1,"AddRef"},{2,"Release"},{3,"SetPrivateData"},{4,"SetPrivateDataInterface"},{5,"GetPrivateData"},{6,"DxgiGetParent"},{7,"DxgiSubGetDevice"},{8,"DxgiSurfaceGetDesc"},{9,"DxgiSurfaceMap"},{10,"DxgiSurfaceUnmap"}};break;
+
 case Kind::ClassLinkage:count=9;methods.insert({{7,"GetClassInstance"},{8,"CreateClassInstance"}});break;
 case Kind::ClassInstance:count=11;methods.insert({{7,"ClassInstanceLinkage"},{8,"ClassInstanceDesc"},{9,"ClassInstanceName"},{10,"ClassInstanceTypeName"}});break;

@@ -780,6 +780,8 @@ MetalResource& metal_resource(const std::shared_ptr<GraphicsResource>& r){auto* 
 // 不合資格回 nil。X64ARM_METAL_DISCARD_STAGE=0 關閉。
 id<MTLBuffer> metal_discard_stage(NativeOpenGlContext& context,const GraphicsView& view,std::span<const std::uint8_t> data);
 void metal_adopt_discard(NativeOpenGlContext& context,const GraphicsView& view,id<MTLBuffer> staged);
+// DISCARD 免複製更名的資格（任何執行緒皆可呼叫，只讀不可變的描述）：整個一維緩衝、別名長度足夠、未啟用 backing 世代。
+bool metal_alias_adoptable(const GraphicsView& view,const std::shared_ptr<GraphicsResource>& alias);
 bool metal_depth_format(MTLPixelFormat format);
 bool metal_completed_readable(const std::shared_ptr<GraphicsResource>& resource){
     const auto* r=dynamic_cast<const MetalResource*>(resource.get());

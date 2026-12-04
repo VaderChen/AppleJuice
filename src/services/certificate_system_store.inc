@@ -1,6 +1,6 @@
 // 憑證系統存放區（ROOT 以外）的登錄持久化（由 windows_certificates.cpp 在 invoke_certificate 之後引入）：
 // CurrentUser 為 HKCU\Software\Microsoft\SystemCertificates\<名稱>（依虛擬使用者隔離），LocalMachine 為 HKLM 下同一路徑；
-// 每張憑證是 Certificates\<SHA-1 指紋> 的 Blob 值、每份 CRL 是 CRLs\<SHA-1> 的 Blob 值，內容為序列化元素（屬性＋DER）。
+// Certificates、CRLs 與 CTLs 下以 SHA-1 指紋建立機碼，Blob 保存序列化元素（屬性與 DER）。
 // 開啟時讀入；之後每次成功的新增、刪除或屬性設定，把各存放區與上次寫入的內容比對，只寫回差異。
 std::u16string WindowsServices::system_certificate_store_root(std::uint32_t location){
     return (location==0x20000U?std::u16string(1,2):registry_current_user_path())+u"\\software\\microsoft\\systemcertificates";
@@ -26,16 +26,17 @@ std::uint32_t WindowsServices::open_system_certificate_store(CertificateStore& s
         }catch(const SecurityDescriptorError& error){registry=before;return error.code;}
     }
     store.system_path=path;store.system_saved.clear();
-    for(const auto* group:{u"certificates",u"crls"}){
-        const auto prefix=path+u"\\"+group+u"\\";const bool crl=group[0]==u'c' && group[1]==u'r';
+    for(const auto kind:store_item_types){
+        const auto* group=kind==StoreItem::Certificate?u"certificates":kind==StoreItem::RevocationList?u"crls":u"ctls";
+        const auto prefix=path+u"\\"+group+u"\\";
         for(auto item=registry.keys.lower_bound(prefix);item!=registry.keys.end() && item->first.starts_with(prefix);++item){
             if(item->first.find(u'\\',prefix.size())!=std::u16string::npos)continue;const auto value=item->second.find(u"blob");if(value==item->second.end() || value->second.type!=3)continue;
             SerializedStoreElement element;try{element=parse_store_element(value->second.bytes);}catch(const CertificateError&){continue;}
-            if(element.type!=(crl?33U:32U))continue;
-            try{if(crl)(void)decode_crl(element.der);else(void)decode_certificate(element.der);}catch(const CertificateError&){ERR_clear_error();continue;}
-            const auto identity=store.next_identity++,property=certs.next_property_identity++;
-            (crl?store.crls:store.items).emplace(identity,element.der);(crl?store.crl_property_identities:store.property_identities).emplace(identity,property);
-            certs.properties.emplace(property,std::move(element.properties));store.system_saved.emplace(item->first.substr(path.size()+1),value->second.bytes);
+            if(element.type!=static_cast<unsigned>(kind))continue;
+            if(store_items(store,kind).size()>=4096)break;
+            try{validate_store_element(element);}catch(const CertificateError&){ERR_clear_error();continue;}
+            (void)append_store_element(certs,store,std::move(element));
+            store.system_saved.emplace(item->first.substr(path.size()+1),value->second.bytes);
         }
     }
     return 0;
@@ -45,10 +46,11 @@ std::uint32_t WindowsServices::persist_system_certificate_stores(){
     std::vector<std::pair<std::uint64_t,std::map<std::u16string,std::vector<std::uint8_t>>>> pending;
     for(const auto& [handle,store]:certs.stores){
         if(store.system_path.empty() || store.readonly || !store.references)continue;std::map<std::u16string,std::vector<std::uint8_t>> current;
-        for(const bool crl:{false,true})for(const auto& entry:store_entries(certs,handle,0,crl)){
-            CryptoHash hash("SHA1",false,{});hash.update(*entry.der);std::u16string key=crl?u"crls\\":u"certificates\\";
+        for(const auto kind:store_item_types)for(const auto& entry:store_entries(certs,handle,kind)){
+            CryptoHash hash("SHA1",false,{});hash.update(*entry.der);
+            std::u16string key=kind==StoreItem::Certificate?u"certificates\\":kind==StoreItem::RevocationList?u"crls\\":u"ctls\\";
             for(const auto byte:hash.digest()){key+=u"0123456789abcdef"[byte>>4];key+=u"0123456789abcdef"[byte&15];}
-            current[key]=serialize_store_element(certs.properties.at(entry.properties),*entry.der,crl?33U:32U);
+            current[key]=serialize_store_element(certs.properties.at(entry.properties),*entry.der,static_cast<unsigned>(kind));
         }
         if(current!=store.system_saved)pending.emplace_back(handle,std::move(current));
     }
@@ -64,7 +66,8 @@ std::uint32_t WindowsServices::persist_system_certificate_stores(){
             for(const auto& [key,blob]:current){
                 if(const auto saved=store.system_saved.find(key);saved!=store.system_saved.end() && saved->second==blob)continue;
                 const auto group=path+u"\\"+key.substr(0,key.find(u'\\')),full=path+u"\\"+key;
-                for(const auto& [level,shown]:std::initializer_list<std::pair<std::u16string,std::u16string>>{{group,key.starts_with(u"crls")?std::u16string(u"CRLs"):std::u16string(u"Certificates")},{full,key.substr(key.find(u'\\')+1)}}){
+                const auto* display=key.starts_with(u"crls")?u"CRLs":key.starts_with(u"ctls")?u"CTLs":u"Certificates";
+                for(const auto& [level,shown]:std::initializer_list<std::pair<std::u16string,std::u16string>>{{group,display},{full,key.substr(key.find(u'\\')+1)}}){
                     if(registry.keys.contains(level))continue;const auto parent=level.substr(0,level.find_last_of(u'\\'));(void)registry_security_access(parent,4U);
                     auto descriptor=registry_creation_descriptor(registry_security_descriptor(parent),{});registry.keys.try_emplace(level);
                     auto upper=shown;for(auto& c:upper)if(c>=u'a' && c<=u'f' && level==full)c=static_cast<char16_t>(c-32);registry.display_names[level]=upper;registry.security_descriptors[level]=std::move(descriptor);

@@ -13,18 +13,23 @@ std::span<const WindowsServiceDescriptor> certificate_key_service_descriptors(){
 void WindowsServices::prune_certificate_properties(){
     auto& certs=runtime_.certificates;std::set<std::uint64_t> used;for(const auto& [pointer,context]:certs.contexts){(void)pointer;used.insert(context.property_identity);}
     for(const auto& [pointer,context]:certs.crl_contexts){(void)pointer;used.insert(context.property_identity);}
+    for(const auto& [handle,message]:certs.messages){(void)handle;if(message.trust_list)used.insert(message.trust_list->property_identity);}
     for(const auto& [handle,store]:certs.stores){(void)handle;for(const auto& [identity,properties]:store.property_identities){(void)identity;used.insert(properties);}}
-    for(const auto& [handle,store]:certs.stores){(void)handle;for(const auto& [identity,properties]:store.crl_property_identities){(void)identity;used.insert(properties);}}
+    for(const auto& [handle,store]:certs.stores){
+        (void)handle;
+        for(const auto& [identity,properties]:store.crl_property_identities){(void)identity;used.insert(properties);}
+        for(const auto& [identity,properties]:store.ctl_property_identities){(void)identity;used.insert(properties);}
+    }
     for(auto it=certs.properties.begin();it!=certs.properties.end();)if(!used.contains(it->first)){if(const auto key=it->second.find(5);key!=it->second.end()){const auto [provider,spec,owned]=key_context(key->second);if(owned && provider){if(spec==UINT32_MAX)(void)release_storage_crypto_key(runtime_,provider);else (void)release_crypto_provider(provider);}}it=certs.properties.erase(it);}else ++it;
 }
-std::uint32_t WindowsServices::certificate_key_property(GuestMemory& memory,const WindowsCall& arg,std::string_view symbol){
-    const unsigned unit=x86_?4:8;const auto bits=static_cast<std::uint8_t>(unit*8);auto& certs=runtime_.certificates;const auto ctx=certs.contexts.find(arg(0));if(ctx==certs.contexts.end())throw CertificateError{87};
-    auto& props=certs.properties.at(ctx->second.property_identity);const auto id=static_cast<std::uint32_t>(arg(1));
+std::uint32_t WindowsServices::certificate_key_property(GuestMemory& memory,const WindowsCall& arg,std::string_view symbol,
+                                                        CertificateProperties& props){
+    const unsigned unit=x86_?4:8;const auto bits=static_cast<std::uint8_t>(unit*8);const auto id=static_cast<std::uint32_t>(arg(1));
     const auto set_context=[&](std::uint64_t handle,std::uint32_t spec,bool owned){
         if(spec!=0 && spec!=1 && spec!=2 && spec!=UINT32_MAX)throw CertificateError{87};if(handle && (spec==UINT32_MAX?!runtime_.storage_crypto_keys.contains(handle):!runtime_.crypt_providers.contains(handle)))throw CertificateError{6};
         auto value=key_context(handle,spec,owned);if(const auto old=props.find(5);old!=props.end()){const auto [prior,prior_spec,prior_owned]=key_context(old->second);if(prior!=handle && prior_owned && prior){if(prior_spec==UINT32_MAX)(void)release_storage_crypto_key(runtime_,prior);else (void)release_crypto_provider(prior);}}props.insert_or_assign(5,std::move(value));
     };
-    if(symbol=="CertSetCertificateContextProperty"){
+    if(symbol.starts_with("CertSet")){
         const auto flags=static_cast<std::uint32_t>(arg(2));if(flags&~0xc0000001U)throw CertificateError{50};
         if(!arg(3)){if(id==2)props.erase(2);else {if(const auto old=props.find(5);old!=props.end()){const auto [provider,spec,owned]=key_context(old->second);if(owned && provider){if(spec==UINT32_MAX)(void)release_storage_crypto_key(runtime_,provider);else (void)release_crypto_provider(provider);}props.erase(old);}}return 1;}
         if(id==2){const auto info=read_key_info(memory,arg(3),x86_);

@@ -3,6 +3,7 @@
 #include "x64arm/thread_context.hpp"
 #include "x64arm/unicode.hpp"
 #include "windows_debug_state.hpp"
+#include "windows_forced_thread_stop.hpp"
 #include <chrono>
 #include <thread>
 
@@ -10,7 +11,7 @@ namespace x64arm {
 namespace {
 // 內部協議：target birth、controller guest TID、兩個操作參數，各為 LE64。
 // 事件先 offer 再確認 deliver，caller 輸出失敗不會吃掉事件。
-constexpr std::uint32_t attach=0x301,offer=0x302,deliver=0x303,resume=0x304,detach=0x305,get_context=0x306,set_context=0x307,architecture=0x308,suspend_thread=0x309,resume_thread=0x30a,unicode_events=0x30b;
+constexpr std::uint32_t attach=0x301,offer=0x302,deliver=0x303,resume=0x304,detach=0x305,get_context=0x306,set_context=0x307,architecture=0x308,suspend_thread=0x309,resume_thread=0x30a,unicode_events=0x30b,kill_on_close=0x30c;
 std::uint64_t word(std::span<const std::uint8_t> bytes,std::size_t at){
     std::uint64_t value=0;for(unsigned i=0;i<8;++i)value|=std::uint64_t{bytes[at+i]}<<(i*8);return value;
 }
@@ -23,7 +24,7 @@ bool WindowsServices::debugger_stopped()const noexcept {
     return debugger_attached() && (debug_memory_->target->disconnected || !debug_memory_->target->events.empty());
 }
 bool WindowsServices::dispatch_debug_request(GuestMemory& memory,const debugger::TransportEvent& event,debugger::Frame& reply){
-    const auto& request=event.frame;if(request.kind<attach || request.kind>unicode_events)return false;
+    const auto& request=event.frame;if(request.kind<attach || request.kind>kill_on_close)return false;
     auto& channel=*debug_memory_;
     const auto context_mode=x86_?ExecutionMode::X86:ExecutionMode::X64;
     const auto expected=32+(request.kind==set_context?thread_context::size(context_mode):0);
@@ -33,12 +34,14 @@ bool WindowsServices::dispatch_debug_request(GuestMemory& memory,const debugger:
     try{
         if(request.kind==architecture){if(a || b)reply.error=87;else append(reply.payload,x86_?32U:64U);return true;}
         if(request.kind==attach){
-            if(a || b){reply.error=87;return true;}
+            // a 位元 0：控制程序的 debug object 已關閉 KillOnExit，結束時解除偵錯而不結束本程序。
+            // 位元 1：NtDebugActiveProcess 只附加、不注入初始中斷（DbgUiDebugActiveProcess／DebugActiveProcess 才中斷）。
+            if(a>3 || b){reply.error=87;return true;}
             if(channel.target){reply.error=5;return true;}
             if(channel.breakpoint_thread){reply.error=170;return true;}
             // API 內部臨時輪詢不一定已保存目前 context；要求對端重試下一安全點。
             if(!threads_.context_saved || threads_.items.empty()){reply.error=170;return true;}
-            DebugTargetState target;target.peer=event.peer;target.controller_thread=controller;
+            DebugTargetState target;target.peer=event.peer;target.controller_thread=controller;target.kill_on_close=(a&1U)==0;
             target.events.attach(channel.transport.pid(),birth,controller);
             bool first=true;
             for(const auto& [id,thread]:threads_.items){
@@ -64,7 +67,7 @@ bool WindowsServices::dispatch_debug_request(GuestMemory& memory,const debugger:
                 for(unsigned i=0;i<4;++i)code[3+i]=static_cast<std::uint8_t>(operand>>(i*8));
                 memory.map(GuestAddress{base},4096,read_execute,code);channel.breakpoint_page=base;
             }
-            target.initial_thread=initial;
+            target.initial_thread=(a&2U)?0:initial;
             for(const auto base:runtime_.module_order){
                 const auto found=runtime_.loaded_modules.find(base);if(found==runtime_.loaded_modules.end())continue;
                 debugger::LoadDll info;info.base=found->second.image.base;
@@ -102,14 +105,27 @@ bool WindowsServices::dispatch_debug_request(GuestMemory& memory,const debugger:
             auto bytes=debugger::encode(output,ExecutionMode::X64);reply.payload.insert(reply.payload.end(),bytes.begin(),bytes.end());
         }else if(request.kind==unicode_events){
             if(a || b){reply.error=87;return true;}target.unicode=true;
+        }else if(request.kind==kill_on_close){
+            if(a>1 || b){reply.error=87;return true;}target.kill_on_close=a!=0;
         }else if(request.kind==deliver){
             if(b || !a){reply.error=87;return true;}
             if(target.delivered!=a){(void)target.events.deliver(controller,a);target.delivered=a;}
         }else if(request.kind==resume){
             // 高 32 位為 TID，低 32 位為 DBG_* disposition；序號拒絕重送舊 Continue。
             if(!a || a!=target.delivered){reply.error=87;return true;}
-            const auto completed=target.events.continue_event(controller,channel.transport.pid(),static_cast<std::uint32_t>(b>>32),static_cast<std::uint32_t>(b));
-            target.continued=completed.sequence;target.disposition=static_cast<std::uint32_t>(b);target.delivered=0;
+            const auto requested=static_cast<std::uint32_t>(b),tid=static_cast<std::uint32_t>(b>>32);
+            // DBG_TERMINATE_THREAD／DBG_TERMINATE_PROCESS：事件視為已處理，再以該狀態碼強制結束事件執行緒／全部執行緒。
+            const bool terminate=requested==0x40010003U || requested==0x40010004U;
+            const auto disposition=terminate?debugger::handled:requested;
+            const auto completed=target.events.continue_event(controller,channel.transport.pid(),tid,disposition);
+            target.continued=completed.sequence;target.disposition=disposition;target.delivered=0;
+            if(terminate){
+                bool changed=false;
+                for(auto& [id,thread]:threads_.items)
+                    if(thread.status!=ThreadStatus::Exited && (requested==0x40010004U || id==tid))
+                        changed|=detail::prepare_forced_thread_stop(thread,requested,GuestAddress{callback_return_.value+0xa0});
+                if(changed){threads_.remaining=0;threads_.yield=true;}
+            }
             notify_concurrency_changed();
         }else if(request.kind==get_context || request.kind==set_context){
             if(!threads_.context_saved){reply.error=170;return true;}

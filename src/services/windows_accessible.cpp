@@ -4,6 +4,8 @@
 #include "x64arm/unicode.hpp"
 #include "builtin_version.hpp"
 #include "ansi_codepage.hpp"
+#include "oleacc_annotations.hpp"
+#include "oleacc_classes.hpp"
 #include <algorithm>
 namespace x64arm {
 namespace {
@@ -19,6 +21,7 @@ constexpr std::u16string_view state_names[]{u"unavailable",u"selected",u"focused
 using Guid=std::array<std::uint8_t,16>;
 constexpr Guid accessible_iid{0xe0,0x36,0x87,0x61,0x3d,0x3c,0xcf,0x11,0x81,0x0c,0,0xaa,0,0x38,0x9b,0x71};
 constexpr Guid dispatch_iid{0,4,2,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46},unknown_iid{0,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
+constexpr std::uint32_t menu_object=0xfffffffdU,client_object=0xfffffffcU;
 constexpr std::uint32_t invalid=0x80070057U,pointer_error=0x80004003U,no_interface=0x80004002U,not_implemented=0x80004001U;
 constexpr WindowsServiceDescriptor methods[]{
     {"internal-accessible","IAccessible.QueryInterface",3},{"internal-accessible","IAccessible.AddRef",1},{"internal-accessible","IAccessible.Release",1},
@@ -32,11 +35,38 @@ constexpr WindowsServiceDescriptor methods[]{
     {"internal-accessible","IAccessible.accHitTest",4},{"internal-accessible","IAccessible.accDoDefaultAction",2,0,2},{"internal-accessible","IAccessible.put_accName",3,0,2},{"internal-accessible","IAccessible.put_accValue",3,0,2}
 };
 constexpr Guid enum_variant_iid{4,4,2,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
+constexpr bool accessible_interface(const Guid& iid){
+    return iid==accessible_iid || iid==dispatch_iid || iid==unknown_iid || iid==enum_variant_iid || iid==oleacc::identity_iid;
+}
+constexpr unsigned accessible_offset(const Guid& iid,unsigned unit){
+    return iid==oleacc::identity_iid?2U*unit:iid==enum_variant_iid?unit:0U;
+}
 constexpr WindowsServiceDescriptor enum_methods[]{
     {"internal-accessible","AccEnum.QueryInterface",3},{"internal-accessible","AccEnum.AddRef",1},
     {"internal-accessible","AccEnum.Release",1},{"internal-accessible","AccEnum.Next",4},
     {"internal-accessible","AccEnum.Skip",2},{"internal-accessible","AccEnum.Reset",1},
     {"internal-accessible","AccEnum.Clone",2}
+};
+constexpr WindowsServiceDescriptor identity_methods[]{
+    {"internal-accessible","AccIdentity.QueryInterface",3},{"internal-accessible","AccIdentity.AddRef",1},
+    {"internal-accessible","AccIdentity.Release",1},{"internal-accessible","AccIdentity.GetIdentityString",4}
+};
+constexpr WindowsServiceDescriptor acc_factory_methods[]{
+    {"internal-accessible","AccFactory.QueryInterface",3},{"internal-accessible","AccFactory.AddRef",1},
+    {"internal-accessible","AccFactory.Release",1},{"internal-accessible","AccFactory.CreateInstance",4},
+    {"internal-accessible","AccFactory.LockServer",2}
+};
+constexpr WindowsServiceDescriptor acc_property_methods[]{
+    {"internal-accessible","AccProps.QueryInterface",3},{"internal-accessible","AccProps.AddRef",1},
+    {"internal-accessible","AccProps.Release",1},
+    {"internal-accessible","AccProps.SetPropValue",5,0,0x18},{"internal-accessible","AccProps.SetPropServer",7},
+    {"internal-accessible","AccProps.ClearProps",5},{"internal-accessible","AccProps.SetHwndProp",6,0,0x30},
+    {"internal-accessible","AccProps.SetHwndPropStr",6,0,0x10},{"internal-accessible","AccProps.SetHwndPropServer",8},
+    {"internal-accessible","AccProps.ClearHwndProps",6},{"internal-accessible","AccProps.ComposeHwndIdentityString",6},
+    {"internal-accessible","AccProps.DecomposeHwndIdentityString",6},
+    {"internal-accessible","AccProps.SetHmenuProp",5,0,0x18},{"internal-accessible","AccProps.SetHmenuPropStr",5,0,0x8},
+    {"internal-accessible","AccProps.SetHmenuPropServer",7},{"internal-accessible","AccProps.ClearHmenuProps",5},
+    {"internal-accessible","AccProps.ComposeHmenuIdentityString",5},{"internal-accessible","AccProps.DecomposeHmenuIdentityString",5},
 };
 struct Object {
     std::uint64_t window{};
@@ -80,25 +110,36 @@ struct AccessibleState {
     std::uint64_t uia_table{};
     struct UiaProvider {std::uint64_t window{},token{};};
     std::map<std::uint64_t,UiaProvider> uia_providers;
+    std::map<std::uint64_t,std::uint32_t> property_factories;
+    std::uint64_t property_object{},property_table{},property_factory_table{};
+    std::uint32_t property_refs{},property_locks{};
+    std::map<oleacc::Key,oleacc::Annotation> annotations;
 };
 std::span<const WindowsServiceDescriptor> accessible_service_descriptors(){
     static const auto descriptors=[] {std::vector<WindowsServiceDescriptor> list{{"oleacc.dll","CreateStdAccessibleObject",4},{"oleacc.dll","AccessibleObjectFromWindow",4},{"oleacc.dll","AccessibleChildren",5},{"oleacc.dll","WindowFromAccessibleObject",2},{"oleacc.dll","LresultFromObject",3},{"oleacc.dll","ObjectFromLresult",4},
         {"oleacc.dll","CreateStdAccessibleProxyA",5},{"oleacc.dll","CreateStdAccessibleProxyW",5},
+        {"oleacc.dll","DllGetClassObject",3},
+        {"internal-accessible","AccProps.Reap",0},
         {"oleacc.dll","GetRoleTextA",3},{"oleacc.dll","GetRoleTextW",3},{"oleacc.dll","GetStateTextA",3},{"oleacc.dll","GetStateTextW",3},
         {"oleacc.dll","GetOleaccVersionInfo",2},{"oleacc.dll","GetProcessHandleFromHwnd",1},{"oleacc.dll","AccessibleObjectFromEvent",5,0,0,0x6},{"oleacc.dll","AccessibleObjectFromPoint",3,0x1},
         {"uiautomationcore.dll","UiaGetReservedMixedAttributeValue",1},{"uiautomationcore.dll","UiaGetReservedNotSupportedValue",1},
         {"uiautomationcore.dll","UiaHostProviderFromHwnd",2},{"uiautomationcore.dll","UiaReturnRawElementProvider",4},
         {"uiautomationcore.dll","UiaRaiseAutomationEvent",2},{"uiautomationcore.dll","UiaRaiseAutomationPropertyChangedEvent",4,0,12},
         {"uiautomationcore.dll","UiaRaiseStructureChangedEvent",4},{"uiautomationcore.dll","UiaRaiseNotificationEvent",5},{"uiautomationcore.dll","UiaClientsAreListening",0},{"uiautomationcore.dll","UiaDisconnectProvider",1},{"uiautomationcore.dll","UiaDisconnectAllProviders",0}};
-        list.insert(list.end(),std::begin(methods),std::end(methods));list.insert(list.end(),std::begin(enum_methods),std::end(enum_methods));list.insert(list.end(),std::begin(uia_methods),std::end(uia_methods));return list;}();return descriptors;
+        for(const auto group:{std::span(methods, std::size(methods)),std::span(enum_methods, std::size(enum_methods)),
+                              std::span(identity_methods, std::size(identity_methods)),std::span(uia_methods, std::size(uia_methods)),
+                              std::span(acc_factory_methods, std::size(acc_factory_methods)),std::span(acc_property_methods, std::size(acc_property_methods))})
+            list.insert(list.end(),group.begin(),group.end());
+        return list;}();return descriptors;
 }
 std::uint64_t WindowsServices::create_accessible(GuestMemory& memory,std::uint64_t window,std::uint32_t id){
     if(!accessible_)accessible_=std::make_shared<AccessibleState>();auto& bridge=*accessible_;const unsigned unit=x86_?4:8;const auto bits=static_cast<std::uint8_t>(unit*8);
     if(bridge.objects.size()>=65536)throw std::bad_alloc{};
     if(!bridge.table){
-        const auto table=runtime_allocate(memory,{},(std::size(methods)+std::size(enum_methods))*unit);
+        const auto table=runtime_allocate(memory,{},(std::size(methods)+std::size(enum_methods)+std::size(identity_methods))*unit);
         auto slot=table;
-        for(const auto entries:{std::span<const WindowsServiceDescriptor>(methods),std::span<const WindowsServiceDescriptor>(enum_methods)}){
+        for(const auto entries:{std::span<const WindowsServiceDescriptor>(methods),std::span<const WindowsServiceDescriptor>(enum_methods),
+                                std::span<const WindowsServiceDescriptor>(identity_methods)}){
             for(const auto& entry:entries){
                 memory.store(GuestAddress{slot},bits,resolve(entry.family,entry.symbol).value);
                 slot+=unit;
@@ -106,10 +147,11 @@ std::uint64_t WindowsServices::create_accessible(GuestMemory& memory,std::uint64
         }
         bridge.table=table;
     }
-    const auto at=allocate_heap(memory,2*unit);
+    const auto at=allocate_heap(memory,3*unit);
     if(!at)throw std::bad_alloc{};
     memory.store(GuestAddress{at},bits,bridge.table);
     memory.store(GuestAddress{at+unit},bits,bridge.table+std::size(methods)*unit);
+    memory.store(GuestAddress{at+2*unit},bits,bridge.table+(std::size(methods)+std::size(enum_methods))*unit);
     bridge.objects.emplace(at,Object{window,id,1});
     return at;
 }
@@ -176,15 +218,21 @@ std::optional<std::uint32_t> WindowsServices::resume_accessible(GuestState& stat
             }
             if(result)return done((result&0x80000000U)?static_cast<std::uint32_t>(result):invalid);
             const auto window=read(40);const auto id=static_cast<std::uint32_t>(read(48));if(!gui_.windows.contains(window))return done(0x80070578U);
-            if(id!=0 && id!=0xfffffffcU)return done(not_implemented);Guid iid{};memory.read(GuestAddress{scratch+24},iid);
-            if(iid!=unknown_iid && iid!=dispatch_iid && iid!=accessible_iid && iid!=enum_variant_iid)return done(no_interface);
-            memory.store(GuestAddress{out},bits,create_accessible(memory,window,id)+(iid==enum_variant_iid?unit:0));return done(0);
+            if(id!=0 && id!=client_object && id!=menu_object)return done(not_implemented);
+            if(id==menu_object && !gui_.menus.contains(gui_.windows.at(window).menu))return done(0x80004005U);
+            Guid iid{};memory.read(GuestAddress{scratch+24},iid);
+            if(!accessible_interface(iid))return done(no_interface);
+            memory.store(GuestAddress{out},bits,create_accessible(memory,window,id)+accessible_offset(iid,unit));return done(0);
         }
         return done(0x8000ffffU);
     }catch(const std::bad_alloc&){return done(0x8007000eU);}
 }
 std::optional<std::uint32_t> WindowsServices::invoke_accessible(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;
+    if(service_callback::completed(this,threads_.current,name,state))
+        return nested_continuation(state,memory,name,[](GuestState&,GuestMemory&)->service_callback::Task<std::optional<std::uint32_t>>{
+            throw HostCallFault("MSAA 續行不應重新建立");
+        });
     const auto bits=static_cast<std::uint8_t>(x86_?32:64);const unsigned unit=x86_?4:8,variant_size=x86_?16:24;
     const auto finish=[&](std::uint64_t value){if(name=="LresultFromObject" && (value&0x80000000U))value=static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(value)));arg.return_to(state,value);return std::optional<std::uint32_t>{};};
     if(!accessible_)accessible_=std::make_shared<AccessibleState>();auto& bridge=*accessible_;
@@ -240,7 +288,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_accessible(GuestState& stat
         });
     }
     const auto guid=[&](std::uint64_t at){Guid v{};memory.read(GuestAddress{at},v);return v;};
-    const auto known=[](const Guid& iid){return iid==accessible_iid || iid==dispatch_iid || iid==unknown_iid || iid==enum_variant_iid;};
     const auto put=[&](std::uint64_t at,std::uint64_t value){memory.store(GuestAddress{at},bits,value);};
     const auto create=[&](std::uint64_t window,std::uint32_t id){return create_accessible(memory,window,id);};
     const auto create_view=[&](const Object& source){
@@ -253,6 +300,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_accessible(GuestState& stat
     try{
         const auto method=[&](std::uint64_t object,unsigned index){const auto table=memory.load(GuestAddress{object},bits),target=memory.load(GuestAddress{table+index*unit},bits);if(!handles(GuestAddress{target}))memory.check(GuestAddress{target},1,Access::Execute);return target;};
         const auto scratch_for=[&](unsigned operation){const auto at=allocate_heap(memory,112);if(!at)throw std::bad_alloc{};memory.write(GuestAddress{at},std::vector<std::uint8_t>(112));memory.store(GuestAddress{at},64,operation);return at;};
+#include "windows_msaa_properties.inc"
 #include "windows_uia_provider.inc"
         if(name.starts_with("GetRoleText") || name.starts_with("GetStateText")){
             // (id, buffer, capacity)：回傳字元數（不含 NUL）；buffer 為 NULL 時回傳所需長度，容量不足時截斷並保留 NUL；未知角色或非單一狀態位元回 0。
@@ -317,6 +365,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_accessible(GuestState& stat
                 start_callbacks(state,memory,{{target,{arg(0),scratch+24,scratch+8}}},Continuation::AccessibleOperation,scratch);return {};
             }
             if(!gui_.windows.contains(found->second.window))return finish(0x80070578U);
+            if(found->second.id==menu_object){
+                const auto menu=gui_.menus.find(gui_.windows.at(found->second.window).menu);
+                if(menu==gui_.menus.end())return finish(0x80070578U);
+                const auto first=std::min<std::size_t>(static_cast<std::size_t>(start),menu->second.size());
+                const auto count_written=std::min<std::size_t>(static_cast<std::size_t>(count),menu->second.size()-first);
+                for(std::size_t i=0;i<count_written;++i)variant(arg(3)+i*variant_size,3,first+i+1);
+                memory.store(GuestAddress{arg(4)},32,count_written);
+                return finish(count_written==static_cast<std::size_t>(count)?0U:1U);
+            }
             const auto list=children(found->second);const auto first=std::min<std::size_t>(static_cast<std::size_t>(start),list.size()),size=std::min<std::size_t>(static_cast<std::size_t>(count),list.size()-first);
             std::vector<std::uint64_t> allocated;allocated.reserve(size);
             try{for(std::size_t i=0;i<size;++i)allocated.push_back(create_view(list[first+i]));}
@@ -331,9 +388,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_accessible(GuestState& stat
             if(!arg(index+1) || (proxy && !arg(1)))return finish(pointer_error);
             if(!gui_.windows.contains(arg(0)))return finish(0x80070578U);
             const auto id=static_cast<std::uint32_t>(arg(index));
-            if(id!=0 && id!=0xfffffffcU)return finish(not_implemented);
+            if(id!=0 && id!=client_object && id!=menu_object)return finish(not_implemented);
+            if(id==menu_object && !gui_.menus.contains(gui_.windows.at(arg(0)).menu))return finish(0x80004005U);
             const auto iid=guid(arg(index+1));
-            if(!known(iid))return finish(no_interface);
+            if(!accessible_interface(iid))return finish(no_interface);
             Object source{arg(0),id};
             if(proxy){
                 auto cls=name.ends_with('W')?read_utf16(memory,GuestAddress{arg(1)}):ansi_to_utf16_lossy(read_ansi(memory,arg(1)));
@@ -341,25 +399,38 @@ std::optional<std::uint32_t> WindowsServices::invoke_accessible(GuestState& stat
                 for(auto& c:cls)if(c>=u'A' && c<=u'Z')c+=u'a'-u'A';
                 source.proxy_class=std::make_shared<const std::u16string>(std::move(cls));
             }
-            put(arg(index+2),create_view(source)+(iid==enum_variant_iid?unit:0));
+            put(arg(index+2),create_view(source)+accessible_offset(iid,unit));
             return finish(0);
         }
         const bool enumerator=name.starts_with("AccEnum.");
-        const auto base=arg(0)-(enumerator?unit:0);
+        const bool identity_view=name.starts_with("AccIdentity.");
+        const auto base=arg(0)-(identity_view?2U*unit:enumerator?unit:0U);
         const auto found=bridge.objects.find(base);
         if(found==bridge.objects.end())throw HostCallFault("無效的 IAccessible 介面");
         const auto object=found->second;
-        if(name=="IAccessible.QueryInterface" || name=="AccEnum.QueryInterface"){
+        if(name.ends_with(".QueryInterface")){
             if(!arg(2))return finish(pointer_error);put(arg(2),0);if(!arg(1))return finish(pointer_error);
             const auto iid=guid(arg(1));
-            if(!known(iid))return finish(no_interface);
-            ++found->second.references;put(arg(2),base+(iid==enum_variant_iid?unit:0));return finish(0);
+            if(!accessible_interface(iid))return finish(no_interface);
+            ++found->second.references;put(arg(2),base+accessible_offset(iid,unit));return finish(0);
         }
-        if(name=="IAccessible.AddRef" || name=="AccEnum.AddRef")return finish(++found->second.references);
-        if(name=="IAccessible.Release" || name=="AccEnum.Release"){
+        if(name.ends_with(".AddRef"))return finish(++found->second.references);
+        if(name.ends_with(".Release")){
             const auto refs=--found->second.references;
             if(!refs){bridge.objects.erase(found);(void)free_heap(memory,base,state);}
             return finish(refs);
+        }
+        if(identity_view){
+            if(!clear_identity_output(arg(2),arg(3)))return finish(invalid);
+            const auto window=gui_.windows.find(object.window);
+            if(window==gui_.windows.end())return finish(invalid);
+            const bool menu=object.id==menu_object;
+            const auto child=static_cast<std::uint32_t>(arg(1));
+            if(!menu && child>children(object).size())return finish(invalid);
+            const oleacc::Element element{menu?window->second.menu:object.window,menu?0U:object.id,
+                                           child,menu};
+            if(!element_exists(element))return finish(invalid);
+            return finish(write_identity(element,arg(2),arg(3)));
         }
         if(enumerator){
             if(!gui_.windows.contains(object.window))return finish(0x80070578U);
@@ -374,17 +445,23 @@ std::optional<std::uint32_t> WindowsServices::invoke_accessible(GuestState& stat
                 return finish(0);
             }
             const auto list=children(object);
+            const bool menu=object.id==menu_object;
+            const auto items=gui_.menus.find(menu?gui_.windows.at(object.window).menu:0);
+            if(menu && items==gui_.menus.end())return finish(0x80070578U);
+            const auto size=menu?items->second.size():list.size();
             const auto requested=static_cast<std::uint32_t>(arg(1));
-            const auto start=std::min(position,list.size());
-            const auto count=std::min<std::size_t>(requested,list.size()-start);
+            const auto start=std::min(position,size);
+            const auto count=std::min<std::size_t>(requested,size-start);
             if(name=="AccEnum.Next"){
                 if(arg(3))memory.store(GuestAddress{arg(3)},32,0);
                 if(!arg(2) || (!arg(3) && requested!=1))return finish(pointer_error);
                 memory.check(GuestAddress{arg(2)},count*variant_size,Access::Write);
                 std::size_t written=0;
                 try{
-                    for(;written<count;++written)
-                        variant(arg(2)+written*variant_size,9,create_view(list[start+written]));
+                    for(;written<count;++written){
+                        if(menu)variant(arg(2)+written*variant_size,3,start+written+1);
+                        else variant(arg(2)+written*variant_size,9,create_view(list[start+written]));
+                    }
                 }catch(const std::bad_alloc&){
                     for(std::size_t i=0;i<written;++i){
                         const auto at=arg(2)+i*variant_size;
@@ -403,7 +480,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_accessible(GuestState& stat
         if(name=="IAccessible.GetIDsOfNames" || name=="IAccessible.Invoke")return finish(not_implemented);
         if(!gui_.windows.contains(object.window))return finish(0x80070578U);
         const auto list=children(object);
-        if(name=="IAccessible.get_accChildCount"){if(!arg(1))return finish(pointer_error);memory.store(GuestAddress{arg(1)},32,list.size());return finish(0);}
+        const bool menu=object.id==menu_object;
+        const auto menu_handle=menu?gui_.windows.at(object.window).menu:0;
+        const auto menu_items=gui_.menus.find(menu_handle);
+        if(menu && menu_items==gui_.menus.end())return finish(0x80070578U);
+        const auto child_count=menu?menu_items->second.size():list.size();
+        if(name=="IAccessible.get_accChildCount"){if(!arg(1))return finish(pointer_error);memory.store(GuestAddress{arg(1)},32,child_count);return finish(0);}
         if(name=="IAccessible.get_accParent"){
             if(!arg(1))return finish(pointer_error);put(arg(1),0);
             if(object.id){put(arg(1),create_view(Object{object.window,0,1,object.proxy_class}));return finish(0);}
@@ -414,30 +496,37 @@ std::optional<std::uint32_t> WindowsServices::invoke_accessible(GuestState& stat
             if(gui_.focus==object.window){variant(arg(1),3,0);return finish(0);}
             for(const auto& child:list)if(child.window==gui_.focus){variant(arg(1),9,create_view(child));return finish(0);}return finish(1);
         }
-        if(name=="IAccessible.get_accSelection")return finish(not_implemented);
         Object target=object;
+        std::uint32_t child_id=0;
         if(service.aggregate_arguments){
             const auto index=static_cast<unsigned>(std::countr_zero(service.aggregate_arguments));const auto at=arg(index);
             if(!at || memory.load(GuestAddress{at},16)!=3)return finish(invalid);const auto child=static_cast<std::int32_t>(memory.load(GuestAddress{at+8},32));
-            if(child<0 || static_cast<std::size_t>(child)>list.size())return finish(invalid);if(child)target=list[static_cast<std::size_t>(child)-1];
+            if(child<0 || static_cast<std::size_t>(child)>child_count)return finish(invalid);
+            child_id=static_cast<std::uint32_t>(child);
+            if(child && !menu)target=list[static_cast<std::size_t>(child)-1];
         }
         const auto& w=gui_.windows.at(target.window);const auto& cls=target.proxy_class?*target.proxy_class:gui_control_class(w);
+        const auto default_button=[&]() -> std::uint64_t {
+            if(menu)return 0;
+            if(cls==u"button" && (w.style&15U)!=7U)return target.window;
+            if(w.dialog && w.default_id){
+                const auto found=std::ranges::find_if(gui_.windows,[&](const auto& entry){
+                    return entry.second.parent==target.window && entry.second.id==w.default_id &&
+                           gui_control_class(entry.second)==u"button" && !entry.second.destroying;
+                });
+                if(found!=gui_.windows.end())return found->first;
+            }
+            return 0;
+        };
         if(name=="IAccessible.get_accChild"){
-            if(!arg(2))return finish(pointer_error);put(arg(2),0);if(!memory.load(GuestAddress{arg(1)+8},32))return finish(invalid);put(arg(2),create_view(target));return finish(0);
+            if(!arg(2))return finish(pointer_error);put(arg(2),0);if(!child_id)return finish(invalid);
+            if(menu)return finish(1);
+            put(arg(2),create_view(target));return finish(0);
         }
-        if(name=="IAccessible.get_accName" || name=="IAccessible.get_accValue" || name=="IAccessible.get_accDescription" || name=="IAccessible.get_accHelp" || name=="IAccessible.get_accKeyboardShortcut" || name=="IAccessible.get_accDefaultAction"){
-            if(!arg(2))return finish(pointer_error);put(arg(2),0);
-            if(name=="IAccessible.get_accName"){if(cls==u"edit" || w.title.empty())return finish(1);put(arg(2),bstr(w.title));return finish(0);}
-            if(name=="IAccessible.get_accValue" && cls==u"edit"){if(w.style&0x20U)return finish(0x80070005U);put(arg(2),bstr(w.title));return finish(0);}
-            return finish(1);
-        }
-        if(name=="IAccessible.get_accRole" || name=="IAccessible.get_accState"){
-            if(!arg(2))return finish(pointer_error);std::uint32_t value{};
-            if(name=="IAccessible.get_accRole")value=target.id?client_role(cls,w.style):9U;
-            else {value=(!w.enabled?1U:0U)|(gui_.focus==target.window?4U:0U)|(!w.visible?0x8000U:0U)|((w.style&0x10000U)?0x100000U:0U);if(cls==u"edit" && (w.style&0x20U))value|=0x20000000U;}
-            variant(arg(2),3,value);return finish(0);
-        }
+#include "windows_msaa_property_read.inc"
         const auto rectangle=[&](const Object& value){const auto& window=gui_.windows.at(value.window);auto origin=gui_client_origin(gui_,value.id?value.window:window.parent);const auto outer=gui_outer_size(window);if(!value.id){origin[0]+=window.x;origin[1]+=window.y;}return std::array<std::int64_t,4>{origin[0],origin[1],value.id?window.width:outer[0],value.id?window.height:outer[1]};};
+#include "windows_msaa_window_actions.inc"
+        if(menu)return finish(not_implemented);
         if(name=="IAccessible.accLocation"){
             const auto rect=rectangle(target);for(unsigned i=1;i<=4;++i){if(!arg(i))return finish(pointer_error);memory.check(GuestAddress{arg(i)},4,Access::Write);}for(unsigned i=0;i<4;++i)memory.store(GuestAddress{arg(i+1)},32,static_cast<std::uint32_t>(rect[i]));return finish(0);
         }
@@ -448,5 +537,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_accessible(GuestState& stat
         }
         return finish(not_implemented);
     }catch(const std::bad_alloc&){return finish(0x8007000eU);}
+    catch(const std::invalid_argument&){return finish(invalid);}
+    catch(const MemoryFault&){return finish(invalid);}
 }
 }

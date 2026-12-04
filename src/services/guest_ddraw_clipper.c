@@ -3,12 +3,16 @@
 #define _WIN32_WINNT 0x0601
 #include <windows.h>
 #include <ddraw.h>
+#include <stddef.h>
 #include <stdint.h>
+
+static LONG ddraw_objects;
 
 typedef struct {
     IDirectDrawClipper iface;
     LONG refs;
     SRWLOCK lock;
+    BOOL initialized;
     HWND window;
     HRGN manual,observed;
 } Clipper;
@@ -23,6 +27,7 @@ static ULONG WINAPI release(IDirectDrawClipper *self) {
         if(clip->manual)DeleteObject(clip->manual);
         if(clip->observed)DeleteObject(clip->observed);
         HeapFree(GetProcessHeap(),0,clip);
+        InterlockedDecrement(&ddraw_objects);
     }
     return count;
 }
@@ -86,8 +91,14 @@ static HRESULT WINAPI get_window(IDirectDrawClipper *self,HWND *output) {
     return DD_OK;
 }
 static HRESULT WINAPI initialize(IDirectDrawClipper *self,IDirectDraw *owner,DWORD flags) {
-    (void)self;(void)owner;
-    return flags?DDERR_INVALIDPARAMS:DDERR_ALREADYINITIALIZED;
+    (void)owner;
+    if(flags)return DDERR_INVALIDPARAMS;
+    Clipper *clip=(Clipper *)self;
+    AcquireSRWLockExclusive(&clip->lock);
+    HRESULT hr=clip->initialized?DDERR_ALREADYINITIALIZED:DD_OK;
+    clip->initialized=TRUE;
+    ReleaseSRWLockExclusive(&clip->lock);
+    return hr;
 }
 static HRESULT WINAPI list_changed(IDirectDrawClipper *self,BOOL *changed) {
     if(!changed)return DDERR_INVALIDPARAMS;
@@ -152,7 +163,7 @@ static HRESULT WINAPI set_window(IDirectDrawClipper *self,DWORD flags,HWND windo
 }
 static IDirectDrawClipperVtbl methods={query,add_ref,release,get_list,get_window,initialize,list_changed,set_list,set_window};
 
-HRESULT WINAPI DirectDrawCreateClipper(DWORD flags,IDirectDrawClipper **output,IUnknown *outer) {
+static HRESULT create_clipper(DWORD flags,IDirectDrawClipper **output,IUnknown *outer,BOOL initialized) {
     if(!output)return DDERR_INVALIDPARAMS;
     *output=NULL;
     if(outer)return CLASS_E_NOAGGREGATION;
@@ -161,6 +172,14 @@ HRESULT WINAPI DirectDrawCreateClipper(DWORD flags,IDirectDrawClipper **output,I
     if(!clip)return DDERR_OUTOFMEMORY;
     clip->iface.lpVtbl=&methods;
     clip->refs=1;
+    clip->initialized=initialized;
     *output=&clip->iface;
+    InterlockedIncrement(&ddraw_objects);
     return DD_OK;
 }
+
+HRESULT WINAPI DirectDrawCreateClipper(DWORD flags,IDirectDrawClipper **output,IUnknown *outer) {
+    return create_clipper(flags,output,outer,TRUE);
+}
+
+#include "guest_ddraw_surface.inc"

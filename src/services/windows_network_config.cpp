@@ -11,7 +11,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include "ipv4_prefix.h"
-#include "http_proxy_configuration.hpp"
+#include "winhttp_proxy_settings.hpp"
 #include "x64arm/dhcp_lease.hpp"
 #include "../platform/network_statistics.hpp"
 #include <arpa/inet.h>
@@ -503,6 +503,8 @@ std::span<const WindowsServiceDescriptor> network_config_service_descriptors(){
         {"iphlpapi.dll","ConvertLengthToIpv4Mask",2,0,0,1},{"iphlpapi.dll","ConvertIpv4MaskToLength",2,0,0,1},
         {"winhttp.dll","WinHttpGetIEProxyConfigForCurrentUser",1},{"winhttp.dll","WinHttpGetDefaultProxyConfiguration",1},
         {"winhttp.dll","WinHttpSetDefaultProxyConfiguration",1},{"iphlpapi.dll","GetBestRoute2",7,0,0,0x12},{"dhcpcsvc.dll","DhcpCApiInitialize",1},{"dhcpcsvc.dll","DhcpCApiCleanup",0},
+        {"winhttp.dll","WinHttpReadProxySettings",7,0,0,0xc},{"winhttp.dll","WinHttpWriteProxySettings",3,0,0,2},
+        {"winhttp.dll","WinHttpGetProxySettingsVersion",2},{"winhttp.dll","WinHttpFreeProxySettings",1},
         {"dhcpcsvc.dll","DhcpRequestParams",9,(1U<<4)|(1U<<5)},{"iphlpapi.dll","GetBestInterface",2,0,0,1},{"iphlpapi.dll","GetBestInterfaceEx",2},{"iphlpapi.dll","NotifyAddrChange",2},
         {"iphlpapi.dll","NotifyRouteChange",2},{"iphlpapi.dll","CancelIPChangeNotify",1},
         {"iphlpapi.dll","SendARP",4,0,0,3},{"iphlpapi.dll","GetIpNetTable",3,0,0,4},
@@ -580,57 +582,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
         }catch(const Error& error){result=error.code;}catch(const MemoryFault&){result=87;}catch(const std::bad_alloc&){result=8;}
         arg.return_to(state,result);return std::nullopt;
     }
-    if(service.symbol=="WinHttpGetDefaultProxyConfiguration" || service.symbol=="WinHttpSetDefaultProxyConfiguration"){
-        const bool setting=service.symbol=="WinHttpSetDefaultProxyConfiguration";
-        const unsigned unit=x86_?4:8;const auto bits=static_cast<std::uint8_t>(unit*8);
-        using http_proxy::Error;
-        try {
-            if(!arg(0))throw Error{87};memory.check(GuestAddress{arg(0)},unit*3,setting?Access::Read:Access::Write);
-            http_proxy::Configuration config;bool named=false;
-            if(setting){
-                const auto access=memory.load(GuestAddress{arg(0)},32);if(access!=1 && access!=3)throw Error{87};named=access==3;
-                if(named)for(unsigned i=0;i<2;++i){const auto p=memory.load(GuestAddress{arg(0)+unit*(i+1)},bits);if(!p && !i)throw Error{87};
-                    const auto value=p?read_utf16(memory,GuestAddress{p},65536):std::u16string{};auto& text=i?config.bypass:config.proxy;
-                    for(auto c:value){if(c>127)throw Error{87};text.push_back(static_cast<char>(c));}}
-            }
-            if(!registry_file_.empty() && !runtime_.network.external_io)throw HostCallFault("比較模式不允許持久登錄檔 I/O");
-            auto& registry=runtime_.registry;RegistryTransaction transaction(registry,registry_file_,&registry_store_cache_,!setting);
-            if(transaction.error)throw Error{transaction.error};
-            if(setting){
-                auto before=registry;bool accepted=false;
-                struct Rollback {RegistryState& target;RegistryState& before;bool& accepted;~Rollback(){if(!accepted)target=std::move(before);}} rollback{registry,before,accepted};
-                std::vector<std::u16string> created;const auto path=http_proxy::key(x86_);
-                for(std::size_t cursor=0;;){
-                    const auto slash=path.find(u'\\',cursor+1),end=slash==path.npos?path.size():slash;const auto part=path.substr(0,end);
-                    if(!registry.keys.contains(part)){
-                        if(registry.keys.size()>=4096)throw Error{8};const auto parent=part.substr(0,part.find_last_of(u'\\'));
-                        if(part.size()>1){(void)registry_security_access(parent,4);registry.security_descriptors[part]=registry_creation_descriptor(registry_security_descriptor(parent),{});}
-                        registry.keys.try_emplace(part);registry.display_names.try_emplace(part,part.substr(part.find_last_of(u'\\')+1));
-                        registry.modified_times[part]=runtime_.system_filetime();registry.modified_times[parent]=runtime_.system_filetime();created.push_back(parent);
-                    }
-                    if(end==path.size())break;cursor=end;
-                }
-                (void)registry_security_access(path,2);auto data=http_proxy::encode(config,named);auto& values=registry.keys.at(path);
-                const auto old=values.find(std::u16string(http_proxy::value_name));const auto previous=old==values.end()?0:old->second.bytes.size();
-                if(registry.bytes-previous+data.size()>output_limit || (old==values.end() && registry.values>=4096))throw Error{8};
-                registry.bytes=registry.bytes-previous+data.size();if(old==values.end())++registry.values;
-                values[std::u16string(http_proxy::value_name)]={3,std::move(data),u"WinHttpSettings"};registry.modified_times[path]=runtime_.system_filetime();
-                if(const auto error=transaction.commit())throw Error{error};accepted=true;
-                for(const auto& parent:created)poll_registry_notifications(false,parent,1);poll_registry_notifications(false,path,4);
-            }else{
-                const auto path=http_proxy::key(x86_);if(registry.keys.contains(path))(void)registry_security_access(path,1);
-                config=http_proxy::read(registry,x86_);std::array<std::uint64_t,2> pointers{};
-                try {
-                    for(unsigned i=0;i<2;++i){const auto& text=i?config.bypass:config.proxy;if(text.empty())continue;std::u16string wide(text.begin(),text.end());const auto bytes=utf16_bytes(wide);
-                        const auto p=allocate_heap(memory,bytes.size());if(!p)throw Error{8};pointers[i]=p;memory.write(GuestAddress{p},bytes);gui_.global_memory.emplace(p,GuiGlobalMemory{p,bytes.size(),0,0,false});}
-                    memory.write(GuestAddress{arg(0)},std::vector<std::uint8_t>(unit*3));memory.store(GuestAddress{arg(0)},32,config.proxy.empty()?1:3);
-                    for(unsigned i=0;i<2;++i)memory.store(GuestAddress{arg(0)+unit*(i+1)},bits,pointers[i]);
-                }catch(...){for(auto p:pointers)if(p){gui_.global_memory.erase(p);(void)free_heap(memory,p,state);}throw;}
-            }
-            result=1;
-        }catch(const Error& error){last_error_=error.code;}catch(const SecurityDescriptorError& error){last_error_=error.code;}catch(const MemoryFault&){last_error_=998;}catch(const std::bad_alloc&){last_error_=8;}
-        arg.return_to(state,result);return std::nullopt;
-    }
+#include "winhttp_proxy_settings.inc"
     if(service.symbol=="WinHttpGetIEProxyConfigForCurrentUser"){
         if(!arg(0))last_error_=87;
         else {
