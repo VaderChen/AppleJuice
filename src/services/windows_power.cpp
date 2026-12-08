@@ -1,4 +1,5 @@
 #include "x64arm/windows_services.hpp"
+#include "visible_processors.hpp"
 #include "x64arm/windows_power.hpp"
 #include "x64arm/windows_power_values.hpp"
 #include "x64arm/unicode.hpp"
@@ -91,7 +92,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_power(GuestState& state,Gue
             return std::optional<std::uint32_t>{};
         };
         const auto level=capability?4U:d(0);const auto output=arg(capability?0:3);
-        const auto required=level==4?76U:level==5?32U:level==11?runtime_.processor_count*24U:level==12?16U:0U;
+        const auto required=level==4?76U:level==5?32U:level==11?visible_processors(runtime_.processor_count,x86_).count()*24U:level==12?16U:0U;
         if(!required)return finish(0xc00000bbU);
         if(!capability && (arg(1) || d(2)))return finish(0xc000000dU);
         if(!capability && d(4)<required)return finish(0xc0000023U);
@@ -103,8 +104,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_power(GuestState& state,Gue
             else if(level==5){const auto value=native_power_battery_state();if(!value)return finish(0xc00000bbU);memory.write(GuestAddress{output},*value);}
             else if(level==12){const auto value=native_system_power_information();if(!value)return finish(0xc00000bbU);memory.write(GuestAddress{output},*value);}
             else {
-                const auto value=native_processor_power_information(runtime_.processor_count);
-                if(!value || value->size()!=runtime_.processor_count)return finish(0xc00000bbU);
+                const auto value=native_processor_power_information(visible_processors(runtime_.processor_count,x86_).count());
+                if(!value || value->size()!=visible_processors(runtime_.processor_count,x86_).count())return finish(0xc00000bbU);
                 for(std::size_t i=0;i<value->size();++i)for(unsigned field=0;field<6;++field)
                     memory.store(GuestAddress{output+i*24+field*4},32,(*value)[i][field]);
             }

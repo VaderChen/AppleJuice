@@ -4,6 +4,7 @@
 #include "x64arm/unicode.hpp"
 #include "type_library_guest.hpp"
 #include "service_callback_task.hpp"
+#include "windows_locale_data.hpp"
 #include "x64arm/pe_loader.hpp"
 #include <algorithm>
 #include <charconv>
@@ -275,7 +276,9 @@ std::u16string WindowsServices::registered_type_library(const WindowsGuid& guid,
             if(*mi==minor){chosen=minor;break;}if(!chosen || *mi>*chosen)chosen=*mi;
         }
         if(!chosen)continue;const auto version=prefix+hex(major)+u"."+hex(*chosen);
-        for(const auto locale:{lcid,lcid&0x3ffU,0U})for(const auto platform:{x86_?u"win32":u"win64",x86_?u"win64":u"win32"}){
+        // LOCALE_USER_DEFAULT／LOCALE_SYSTEM_DEFAULT 先換成實際的預設 LCID，再依完整 LCID、主要語言、中性語言的順序尋找。
+        const auto resolved=windows_resolved_locale_id(lcid).value_or(lcid);
+        for(const auto locale:{resolved,resolved&0x3ffU,0U})for(const auto platform:{x86_?u"win32":u"win64",x86_?u"win64":u"win32"}){
             const auto key=runtime_.registry.keys.find(version+u"\\"+hex(locale)+u"\\"+platform);if(key==runtime_.registry.keys.end())continue;
             const auto value=key->second.find(u"");if(value==key->second.end() || value->second.type!=1 || value->second.bytes.size()%2)continue;
             std::u16string result;for(std::size_t at=0;at<value->second.bytes.size();at+=2){const auto c=static_cast<char16_t>(value->second.bytes[at]|unsigned(value->second.bytes[at+1])<<8);if(!c)break;result+=c;}

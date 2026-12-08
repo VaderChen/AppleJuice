@@ -161,7 +161,7 @@ struct Engine {
     std::uint32_t ticket{};
     std::uint64_t handle{},master{},rendered{},cpu_ns{},last_cpu{},last_wall{},last_perf_starved_runs{};
     // X64ARM_TRACE_AUDIO：每 2 秒輸出一次區間缺糧，附 unix 毫秒，供量測區間對照載入與遊玩。
-    std::uint64_t stats_wall{},stats_starved{},stats_runs{},stats_quanta{};
+    std::uint64_t stats_wall{},stats_starved{},stats_runs{},stats_quanta{},stats_cpu{},stats_renders{};
     std::array<std::uint32_t,6> debug{};
 };
 struct Object {enum Kind {Factory,EngineObject,Voice,Effect} kind{};std::shared_ptr<Engine> engine;Graph::Voice voice{};std::uint64_t callback{};std::uint32_t references{1};std::optional<audio::AdpcmFormat> adpcm{};
@@ -820,7 +820,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_xaudio(GuestState& state,Gu
                     }}
                     {const auto render=resolve("internal-xaudio","Render").value;xaudio_render_stub.store(render,std::memory_order_relaxed);callbacks.push_back({render,{arg(0),e->ticket}});}
                 }else if(name=="Render"){
-                    e->cpu_ns+=e->worker_cpu_ns.exchange(0,std::memory_order_relaxed);
+                    e->cpu_ns+=e->worker_cpu_ns.exchange(0,std::memory_order_relaxed);++e->stats_renders;
                     if(!std::exchange(e->premixed,false)){const auto began=thread_cpu();e->produced+=e->graph->render_until_event(std::span(e->quantum).subspan(e->produced*e->channels),e->rate,e->channels);e->cpu_ns+=thread_cpu()-began;}
                     for(const auto& event:e->graph->take_events()){
                         if(event.kind==Graph::EventKind::CriticalError){e->active=false;e->busy=false;{std::lock_guard lock(e->pcm->mutex);e->pcm->playing=false;}for(const auto cb:e->callbacks)call(cb,2,{cb,0x88960001U});continue;}
@@ -859,14 +859,19 @@ std::optional<std::uint32_t> WindowsServices::invoke_xaudio(GuestState& state,Gu
                         for(const auto cb:e->callbacks)call(cb,1,{cb});callbacks.push_back({resolve("internal-xaudio","Complete").value,{arg(0),e->ticket}});
                     }
                 }else {
-                    std::uint64_t starved=0,runs=0,queued=0;bool report=false;
+                    std::uint64_t starved=0,runs=0,queued=0,mix_ns=0,wall_ns=0;bool report=false;
                     {std::lock_guard lock(e->pcm->mutex);const auto* bytes=reinterpret_cast<const std::uint8_t*>(e->quantum.data());e->pcm->pcm.insert(e->pcm->pcm.end(),bytes,bytes+e->quantum.size()*4);e->rendered+=e->produced;e->busy=false;
-                     if(trace_audio()){++e->stats_quanta;const auto t=now();if(!e->stats_wall){e->stats_wall=t;e->stats_starved=e->pcm->starved_frames;e->stats_runs=e->pcm->starved_runs;}
+                     if(trace_audio()){++e->stats_quanta;const auto t=now();if(!e->stats_wall){e->stats_wall=t;e->stats_starved=e->pcm->starved_frames;e->stats_runs=e->pcm->starved_runs;e->stats_cpu=e->cpu_ns;}
                         else if(t-e->stats_wall>=2000000000ULL){report=true;starved=e->pcm->starved_frames-e->stats_starved;runs=e->pcm->starved_runs-e->stats_runs;queued=e->pcm->pcm.size()/e->pcm->frame_bytes();
-                            e->stats_wall=t;e->stats_starved=e->pcm->starved_frames;e->stats_runs=e->pcm->starved_runs;}}}
-                    if(report){diagnostic_output::print("xaudio_stats pid=%d starved_frames=%llu starved_runs=%llu queued_frames=%llu quanta=%llu unix_ms=%lld\n",static_cast<int>(::getpid()),
+                            mix_ns=e->cpu_ns-e->stats_cpu;wall_ns=t-e->stats_wall;e->stats_wall=t;e->stats_starved=e->pcm->starved_frames;e->stats_runs=e->pcm->starved_runs;e->stats_cpu=e->cpu_ns;}}}
+                    // mix_us_per_quantum：語音圖混音（worker 預混＋協調者）每個量子的 CPU；renders：每個量子的 Render 往返次數（事件邊界切段）；
+                    // block／single：區塊混音與逐幀混音的取樣框數（X64ARM_AUDIO_GRAPH_BLOCK 對照用）。
+                    if(report){const auto mix=e->graph->take_mix_stats();const auto quanta=std::max<std::uint64_t>(e->stats_quanta,1);
+                        diagnostic_output::print("xaudio_stats pid=%d starved_frames=%llu starved_runs=%llu queued_frames=%llu quanta=%llu mix_us_per_quantum=%.1f mix_cpu_pct=%.2f renders_per_quantum=%.2f block_frames=%llu single_frames=%llu blocks=%llu unix_ms=%lld\n",static_cast<int>(::getpid()),
                         static_cast<unsigned long long>(starved),static_cast<unsigned long long>(runs),static_cast<unsigned long long>(queued),static_cast<unsigned long long>(e->stats_quanta),
-                        static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()));e->stats_quanta=0;}
+                        static_cast<double>(mix_ns)/1000.0/static_cast<double>(quanta),wall_ns?100.0*static_cast<double>(mix_ns)/static_cast<double>(wall_ns):0.0,
+                        static_cast<double>(e->stats_renders)/static_cast<double>(quanta),static_cast<unsigned long long>(mix.block_frames),static_cast<unsigned long long>(mix.single_frames),static_cast<unsigned long long>(mix.blocks),
+                        static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()));e->stats_quanta=0;e->stats_renders=0;}
                 }
                 if(!callbacks.empty()){
                     // 回呼內的 resident getter 必須看見同一個 BufferStart／End 邊界。

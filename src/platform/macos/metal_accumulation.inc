@@ -36,7 +36,7 @@ void MetalGl::ensure_accum(){
     accum_dispatch(0,0,{},MTLScissorRect{0,0,width_,height_});
 }
 void MetalGl::accum_compute(unsigned op,float value,Vec clear){
-    const auto region=scissor(state_.enabled.contains(0xc11),width_,height_);if(!region.width || !region.height)return;
+    const auto region=scissor(state_.viewports[0].scissor_enabled,width_,height_);if(!region.width || !region.height)return;
     ensure_accum();accum_dispatch(op,value,clear,region);
 }
 void MetalGl::accum_dispatch(unsigned op,float value,Vec clear,MTLScissorRect region){
@@ -44,7 +44,7 @@ void MetalGl::accum_dispatch(unsigned op,float value,Vec clear,MTLScissorRect re
         NSError* e=nil;auto function=[library_ newFunctionWithName:@"accum_operation"];accum_pipeline_=function?[device_ newComputePipelineStateWithFunction:function error:&e]:nil;
         if(!accum_pipeline_)throw std::runtime_error(std::string("Metal 累積緩衝運算管線建立失敗：")+(e?e.localizedDescription.UTF8String:"找不到函式"));
     }
-    auto enc=compute_encoder();compute_order(enc,nullptr);[enc setComputePipelineState:accum_pipeline_];[enc setTexture:accum_ atIndex:0];[enc setTexture:(state_.read_buffer==0x404?front_:color_) atIndex:1];
+    auto enc=compute_encoder();compute_order(enc,nullptr);[enc setComputePipelineState:accum_pipeline_];[enc setTexture:accum_ atIndex:0];[enc setTexture:(gl_front_color_buffer(state_.read_buffer)?front_:color_) atIndex:1];
     // params[0]：value、運算（0 為清除）；params[1]：清除值。region 為 Metal 座標（左上原點）的剪裁矩形。
     const std::array<float,8> params{value,static_cast<float>(op),0,0,clear[0],clear[1],clear[2],clear[3]};[enc setBytes:params.data() length:sizeof(params) atIndex:0];
     const std::array<std::uint32_t,4> area{static_cast<std::uint32_t>(region.x),static_cast<std::uint32_t>(region.y),static_cast<std::uint32_t>(region.width),static_cast<std::uint32_t>(region.height)};

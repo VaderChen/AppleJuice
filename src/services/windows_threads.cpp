@@ -1,8 +1,12 @@
+#include "callback_return_sites.hpp"
+#include "visible_processors.hpp"
 #include "crt_os_error.hpp"
 #include "ansi_codepage.hpp"
 #include "debug_semaphore.hpp"
 #include "x64arm/startup_profile.hpp"
 #include "parallel_mapping_lock.hpp"
+#include "page_protection_merge.hpp"
+#include "process_snapshot_page.hpp"
 #include <fstream>
 #include <sstream>
 #include <csignal>
@@ -57,6 +61,19 @@
 namespace x64arm::detail {bool api_ring_enabled() noexcept;std::vector<std::array<std::uint64_t,4>> api_ring_snapshot(std::uint64_t rsp);}
 namespace x64arm {
 namespace {
+
+// 診斷（X64ARM_TRACE_THREAD_LIFE=1 或 X64ARM_TRACE_API_RING）：記錄強制結束執行緒的要求者、目標、結束碼與返回位址，
+// 用來找出不經一般 API 追蹤的終止來源；只讀客體堆疊，不改變任何狀態。
+void trace_forced_thread_request(const GuestState& state,GuestMemory& memory,std::uint64_t caller,std::uint64_t target,std::uint32_t code,const char* via){
+    static const bool enabled=std::getenv("X64ARM_TRACE_THREAD_LIFE")!=nullptr || std::getenv("X64ARM_TRACE_API_RING")!=nullptr;
+    if(!enabled)return;
+    std::uint64_t return_address=0;
+    try{return_address=memory.load(GuestAddress{state.reg(Gpr::Rsp)},64);}catch(const MemoryFault&){}
+    std::fprintf(stderr,"[thread_life] t=%.3f 強制結束要求 via=%s caller=%llu target=%llu code=%#x rsp=%#llx ret=%#llx\n",
+        std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(),via,
+        static_cast<unsigned long long>(caller),static_cast<unsigned long long>(target),code,
+        static_cast<unsigned long long>(state.reg(Gpr::Rsp)),static_cast<unsigned long long>(return_address));
+}
 
 // 完整排程與 resident worker 選取共用防飢餓規則；只在既有排程邊界判定。
 // 一般優先序的持鎖工作超過 50 ms 未取得執行機會時，須能與持續就緒的
@@ -772,10 +789,9 @@ std::uint32_t WindowsServices::thread_identifier(std::uint64_t id)const{
 void WindowsServices::initialize_stack_guard(GuestMemory& memory,std::uint64_t base,std::uint64_t size,ThreadStackGuard& guard){
     // 既有後端預先提交整個 stack；底部保護頁仍攔截耗盡，保證區保留實際可寫 backing。
     if(size<8192 || (base&4095U) || !memory.query(GuestAddress{base}))return;
-    auto protections=runtime_.virtual_page_protections;
-    protections.insert_or_assign(base,RuntimeState::PageProtection{0x104U,4U});
+    detail::PageProtectionMap changed;changed.emplace(base,RuntimeState::PageProtection{0x104U,4U});
     memory.protect(GuestAddress{base},4096,0);
-    runtime_.virtual_page_protections=std::move(protections);guard.armed=true;
+    detail::merge_page_protections(runtime_.virtual_page_protections,changed);guard.armed=true;
 }
 std::uint32_t WindowsServices::configure_stack_guarantee(GuestState& state,GuestMemory& memory,std::uint32_t requested,bool reset,std::uint32_t& previous){
     auto& thread=threads_.items.at(threads_.current);
@@ -791,13 +807,15 @@ std::uint32_t WindowsServices::configure_stack_guarantee(GuestState& state,Guest
     const auto page=base+guarantee;
     // 恢復前必須已展開到保護頁上方；不能把目前 API 框架改成不可讀寫。
     if((reset || !guard->overflow) && state.reg(Gpr::Rsp)<page+8192)return 8;
-    auto protections=runtime_.virtual_page_protections;
-    if(guard->armed)protections.erase(base+guard->guarantee);
-    if(reset || !guard->overflow)protections.insert_or_assign(page,RuntimeState::PageProtection{0x104U,4U});
+    // 新保護頁先放暫存表，權限變更成功後才更新共用表（不整份複製全程序的頁保護表）。
+    detail::PageProtectionMap changed;
+    if(reset || !guard->overflow)changed.emplace(page,RuntimeState::PageProtection{0x104U,4U});
     std::vector<GuestMemory::Mapping> ranges;
     if(guard->armed && base+guard->guarantee!=page)ranges.push_back({GuestAddress{base+guard->guarantee},4096,read_write});
     if(reset || !guard->overflow)ranges.push_back({GuestAddress{page},4096,0});
-    memory.protect_ranges(ranges);runtime_.virtual_page_protections=std::move(protections);
+    memory.protect_ranges(ranges);
+    if(guard->armed)runtime_.virtual_page_protections.erase(base+guard->guarantee);
+    detail::merge_page_protections(runtime_.virtual_page_protections,changed);
     guard->guarantee=static_cast<std::uint32_t>(guarantee);
     if(reset){guard->overflow=false;guard->armed=true;}else guard->armed=!guard->overflow;
     memory.store(GuestAddress{thread.teb+(x86_?8U:16U)},x86_?32:64,guard->limit(base));
@@ -888,18 +906,20 @@ void WindowsServices::set_processor_count(GuestMemory &memory, unsigned count) {
         (void)id;
         thread.affinity = runtime_.process_affinity;
     }
-    memory.set_processor_count(count);
+    // 客體看到的處理器數（CPUID、PEB、KUSER、登錄、WMI 等）用可見邏輯處理器數；排程槽位仍是 count（見 visible_processors.hpp）。
+    const auto visible = visible_processors(count, x86_).count();
+    memory.set_processor_count(visible);
     if(const auto kernel=runtime_.modules.find("ntoskrnl.exe");
        kernel!=runtime_.modules.end() && runtime_.builtin_images.contains(kernel->second)){
-        const std::array value{static_cast<std::uint8_t>(count)};
+        const std::array value{static_cast<std::uint8_t>(visible)};
         memory.update_readonly(builtin_constant_address("ntoskrnl.exe","KeNumberProcessors"),value);
     }
     // PEB NumberOfProcessors：Windows 程式與客體臨界區段常式（多處理器才自旋）讀取。
     if (peb_base_.value && memory.mapped(GuestAddress{peb_base_.value}))
-        memory.store(GuestAddress{peb_base_.value + (x86_ ? 0x64 : 0xb8)}, 32, count);
+        memory.store(GuestAddress{peb_base_.value + (x86_ ? 0x64 : 0xb8)}, 32, visible);
     // KUSER_SHARED_DATA ActiveProcessorCount 與 PEB 一致。
     if (memory.mapped(GuestAddress{0x7ffe0000})) {
-        const std::array<std::uint8_t, 4> value{static_cast<std::uint8_t>(count), static_cast<std::uint8_t>(count >> 8), 0, 0};
+        const std::array<std::uint8_t, 4> value{static_cast<std::uint8_t>(visible), static_cast<std::uint8_t>(visible >> 8), 0, 0};
         memory.update_readonly(GuestAddress{0x7ffe03c0}, value);
     }
     notify_concurrency_changed();
@@ -1828,12 +1848,14 @@ bool WindowsServices::resident_block_service_impl(GuestState& state,GuestMemory&
         if((flags&~1U) || !timeout)return false;
         try{memory.check(GuestAddress{condition},pointer_bytes,Access::Write);memory.check(GuestAddress{address},pointer_bytes,Access::Write);}catch(...){return false;}
         const bool shared=flags&1U;const auto word=memory.load(GuestAddress{address},pointer_bits);
-        if(shared?!(word>>2):!(word&1U))return false;
+        if(!(word&1U) && !(word>>2))return false;
+        // 模式與實際持有不符時依實際持有釋放（與完整路徑及 Windows 相同），醒來仍依旗標的模式重新取得。
+        const bool release_reader=shared?(word>>2)!=0:!(word&1U);
         // 字組有宿主等待者（bit1）：未開啟 X64ARM_RESIDENT_BLOCK_SLIM 時沿用舊行為交回完整路徑。
         if((word&2U) && !block_slim)return false;
         wait.kind=ThreadWaitKind::Condition;wait.handles={condition,address};wait.shared=shared;wait.critical=false;
         wait.deadline=timeout==UINT32_MAX?UINT64_MAX:runtime_.clock_ticks+std::uint64_t{timeout}*10000;
-        srw_release={address,word,shared?word-4:word&~UINT64_C(1),true,(word&2U)!=0};
+        srw_release={address,word,release_reader?word-4:word&~UINT64_C(1),true,(word&2U)!=0};
     }else if(condition_cs_service){
         // 與完整路徑相同的前提：臨界區段已登記、由本執行緒持有且只取得一次；逾時 0、未持有（完整路徑另有略過釋放的相容行為）或
         // 記憶體不可寫都交回完整路徑。確定可換手或停駐後才釋放（見下方 critical_release_pending），釋放與登記等待之間沒有客體排程切點。
@@ -2280,6 +2302,10 @@ bool WindowsServices::resident_resolve_waits_pending(GuestMemory&) {
         case ThreadWaitKind::Condition:case ThreadWaitKind::Address:
             if(wait.signaled)return true;
             break;
+        case ThreadWaitKind::OpenGlSync:{
+            const auto task=host_task_waits_.find(id);
+            if(task==host_task_waits_.end() || task->second->load(std::memory_order_acquire))return true;
+            break;}
         case ThreadWaitKind::PresentRetry:{
             const auto target=present_waits_.find(id);
             if(target==present_waits_.end() || target->second->graphics_present_ready())return true;
@@ -2524,8 +2550,8 @@ void WindowsServices::trace_guest_thread_waits(std::FILE* out,const GuestMemory*
             thread.context.pending_cpu_trap?1:0,&thread.context==resident_preempt_pending_?1:0,id==threads_.current?1:0);
         if(detail::api_ring_enabled()){
             const auto now_ms=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-            for(const auto& item:detail::api_ring_snapshot(thread.context.reg(Gpr::Rsp))){const GuestAddress entry{item[0]&~(1ULL<<63)};
-                std::fprintf(out,"    api_ring age_ms=%llu %s%s a0=%llx a1=%llx\n",static_cast<unsigned long long>(now_ms-item[3]),(item[0]>>63)?"w:":"",handles(entry)?std::string(name(entry)).c_str():"?",
+            for(const auto& item:detail::api_ring_snapshot(thread.context.reg(Gpr::Rsp))){const GuestAddress entry{item[0]&~(3ULL<<62)};
+                std::fprintf(out,"    api_ring age_ms=%llu %s%s a0=%llx a1=%llx\n",static_cast<unsigned long long>(now_ms-item[3]),(item[0]>>63)?"w:":((item[0]>>62)&1U)?"c:":"",handles(entry)?std::string(name(entry)).c_str():"?",
                     static_cast<unsigned long long>(item[1]),static_cast<unsigned long long>(item[2]));}
         }
         if(memory){
@@ -2549,6 +2575,12 @@ void WindowsServices::trace_guest_thread_waits(std::FILE* out,const GuestMemory*
                 const auto reg_value=[&](std::string_view name,std::uint64_t& value){
                     for(unsigned index=0;index<16;++index)if(name==register_names[index]){value=thread.context.gpr[index];return true;}
                     if(name=="rip"){value=thread.context.rip.value;return true;}
+                    // 「0x」開頭為絕對客體位址（例如讀取執行期才解密的程式碼）；只在第一條執行緒列出，避免重複。
+                    if(name.starts_with("0x")){
+                        if(&thread!=&threads_.items.begin()->second)return false;
+                        const auto parsed=std::from_chars(name.data()+2,name.data()+name.size(),value,16);
+                        return parsed.ec==std::errc{} && parsed.ptr==name.data()+name.size();
+                    }
                     return false;
                 };
                 const auto hex=[](std::string_view text,std::uint64_t& value){
@@ -2623,6 +2655,11 @@ void WindowsServices::trace_guest_thread_waits(std::FILE* out,const GuestMemory*
                             unsigned(word&1),unsigned((word>>1)&1),static_cast<unsigned long long>(word>>2));
                         continue;
                     }catch(...){}
+                }
+                if(const auto target=thread_id(handle)){
+                    // 執行緒 handle：印出目標執行緒與狀態，找出等誰結束。
+                    std::fprintf(out,"    handle=0x%llx thread=%llu status=%d\n",static_cast<unsigned long long>(handle),
+                        static_cast<unsigned long long>(target),static_cast<int>(threads_.items.at(target).status));continue;
                 }
                 std::fprintf(out,"    handle=0x%llx (非等待物件)\n",static_cast<unsigned long long>(handle));continue;
             }
@@ -3215,6 +3252,9 @@ void WindowsServices::dump_threads_on_signal(GuestMemory& memory) {
     }
 }
 void WindowsServices::wake_threads(GuestMemory &memory) {
+    // 快照發布頁有未發布的變更或定期間隔已到時重寫（process_snapshot_page.hpp）；平常只多一次時鐘比較。
+    if (processes_ && detail::process_snapshot_due(*processes_))
+        publish_process_information();
     startup_profile::Scope measurement("scheduler", "wake_threads");
     resident_full_poll_ticks_=detail::monotonic_ticks();
 #if !defined(_WIN32)
@@ -3551,6 +3591,28 @@ bool WindowsServices::resolve_thread_waits(GuestMemory& memory,ThreadWakeScope s
         bool ready = false;
         bool guest_return = false;
         std::uint64_t result = 258;
+        if(wait.kind==ThreadWaitKind::OpenGlSync){
+            const auto task=host_task_waits_.find(id);
+            auto status=OpenGlSyncResult::TimeoutExpired;
+            if(task==host_task_waits_.end())status=OpenGlSyncResult::WaitFailed;
+            else if(task->second->load(std::memory_order_acquire)){
+                const auto& completion=static_cast<const OpenGlSyncCompletion&>(*task->second);
+                if(completion.completed_ns<=wait.handles.front())status=completion.result;
+            }else if(gl_sync_now_ns()<wait.handles.front())continue;
+            if(task!=host_task_waits_.end())host_task_waits_.erase(task);
+            if(status==OpenGlSyncResult::WaitFailed){
+                const auto current=opengl_.current.find(id);
+                if(current!=opengl_.current.end()){
+                    auto& context=opengl_.contexts.at(current->second);
+                    if(!context.error)context.error=0x502;
+                }
+            }
+            // 入口已完成 stdcall 返回框架，排程器只需發布等待結果。
+            thread.context.reg(Gpr::Rax)=static_cast<std::uint32_t>(status);
+            thread.status=ThreadStatus::Runnable;
+            thread.wait={};
+            continue;
+        }
         // 診斷（X64ARM_DEBUG_WAIT_TIMEOUT=1，預設關閉）：有限期的物件／條件變數／位址等待到期時列出執行緒、種類與遲到時間，
         // 用來對照客體「等工作逾時就略過」的行為與畫面缺漏。
         if(static const bool debug_timeout=std::getenv("X64ARM_DEBUG_WAIT_TIMEOUT")!=nullptr;debug_timeout && wait.deadline!=UINT64_MAX &&
@@ -4509,7 +4571,10 @@ void WindowsServices::schedule(GuestState &state, GuestMemory &memory, bool cont
                         }
                         for(const auto handle:thread.wait.handles){
                             const auto object=runtime_.wait_objects.find(handle);
-                            if(object==runtime_.wait_objects.end()){std::fprintf(out,"    handle=0x%llx (非等待物件)\n",static_cast<unsigned long long>(handle));continue;}
+                            if(object==runtime_.wait_objects.end()){
+                                if(const auto target=thread_id(handle)){std::fprintf(out,"    handle=0x%llx thread=%llu status=%d\n",static_cast<unsigned long long>(handle),
+                                    static_cast<unsigned long long>(target),static_cast<int>(threads_.items.at(target).status));continue;}
+                                std::fprintf(out,"    handle=0x%llx (非等待物件)\n",static_cast<unsigned long long>(handle));continue;}
                             const auto& state_object=runtime_.wait_state(object->second);
                             std::fprintf(out,"    handle=0x%llx kind=%d signaled=%d manual=%d count=%u shared_fd=%d name=%s\n",
                                 static_cast<unsigned long long>(handle),static_cast<int>(object->second.kind),state_object.signaled()?1:0,
@@ -4638,8 +4703,9 @@ void WindowsServices::schedule(GuestState &state, GuestMemory &memory, bool cont
         });
         const auto smart_card_wake=smart_card_wakeup_ns();
         if(smart_card_wake)next=std::min(next,runtime_.clock_ticks+(smart_card_wake+99)/100);
+        const bool host_work=!host_task_waits_.empty();
         const bool lazy_external =
-            shared_wait || suspended_wait ||
+            shared_wait || suspended_wait || (host_work && wake) ||
             std::any_of(threads_.items.begin(), threads_.items.end(), [](const auto &item) {
                 return item.second.status == ThreadStatus::Waiting &&
                     (item.second.wait.kind == ThreadWaitKind::HandleTransfer || item.second.wait.kind == ThreadWaitKind::ThreadOrdering);
@@ -4647,7 +4713,7 @@ void WindowsServices::schedule(GuestState &state, GuestMemory &memory, bool cont
             !change_notifications_.empty() || address_notification_waiting() || smart_card_wake ||
             registry_external || (!registry_file_.empty() && printer_form_notifications_waiting());
         const bool urgent_external =
-            debugger_attached() || policy_wait || media_foundation_waiting() || midi_input_waiting() || midi_output_waiting() || wave_output_waiting() || dsound_waiting() || xaudio_waiting() ||
+            debugger_attached() || policy_wait || (host_work && !wake) || media_foundation_waiting() || midi_input_waiting() || midi_output_waiting() || wave_output_waiting() || dsound_waiting() || xaudio_waiting() ||
             wasapi_waiting() || directmusic_waiting() || dinput_waiting() || processes_waiting() || http_waiting() || bluetooth_waiting() || winusb_waiting() || wlan_waiting() ||
             remote_family_waiting() || remote_gui_messages_waiting() || perflib_remote_waiting() || remote_thread_creations_waiting() ||
             std::any_of(threads_.items.begin(), threads_.items.end(),
@@ -4687,6 +4753,7 @@ void WindowsServices::schedule(GuestState &state, GuestMemory &memory, bool cont
                 add(waiting_kind(ThreadWaitKind::ProcessCreation),"process_creation");add(waiting_kind(ThreadWaitKind::RegistryIo),"registry_io");
                 add(waiting_kind(ThreadWaitKind::EtwTrace),"etw");add(waiting_kind(ThreadWaitKind::DebugEvent),"debug_event");add(waiting_kind(ThreadWaitKind::CrtProcess),"crt_process");
                 add(waiting_kind(ThreadWaitKind::PresentRetry),"present_retry");add(waiting_kind(ThreadWaitKind::ShaderRetry),"shader_retry");
+                add(waiting_kind(ThreadWaitKind::OpenGlSync),"opengl_sync");
                 add(!runtime_.network.resolvers.empty(),"resolvers");add(!runtime_.network.pending_lookups.empty(),"lookups");add(!runtime_.network.pending_accepts.empty(),"accepts");
                 add(!runtime_.network.pending_icmp.empty(),"icmp");add(!runtime_.network.pending_socket_io.empty(),"socket_io");add(!gui_.socket_watches.empty(),"socket_watches");add(!file_deadline,"file_io");
                 add(!change_notifications_.empty(),"change_notifications");add(address_notification_waiting(),"address_notifications");
@@ -4812,6 +4879,7 @@ std::optional<std::uint32_t> WindowsServices::force_finish_thread(GuestState &st
 }
 std::optional<std::uint32_t> WindowsServices::finish_thread(GuestState &state, GuestMemory &memory,
                                                             std::uint32_t code) {
+    host_task_waits_.erase(threads_.current);
     // 正常 ThreadExit continuation 已執行並移除 FLS/TLS callback；此時才清除
     // 被 ExitThread 跨越的外層 callback，歸還混合 A/W hook 等暫存與 loader ownership。
     cancel_network_io(memory, 0, threads_.current);
@@ -4853,7 +4921,10 @@ std::optional<std::uint32_t> WindowsServices::finish_thread(GuestState &state, G
     (void)retire_com_proxy_thread(state, memory, threads_.current, false);
     (void)retire_com_marshal(memory, threads_.current, false);
     auto &thread = threads_.items.at(threads_.current);
+    release_activation_stack(memory,state);
     thread.status = ThreadStatus::Exited;
+    if (processes_)
+        detail::bump_process_snapshot(*processes_);
     if(const auto handle=std::exchange(thread.crt_detached_handle,0);handle && runtime_.process_thread_handles.erase(handle)){
         runtime_.thread_handle_access.erase(handle);runtime_.handle_flags.erase(handle);
     }
@@ -4884,7 +4955,6 @@ std::optional<std::uint32_t> WindowsServices::finish_thread(GuestState &state, G
             release_registered_wait(worker->second);
         wait_workers_.erase(threads_.current);
     }
-    runtime_.activation_stacks.erase(threads_.current);
     cancel_gui_thread(threads_.current, memory, state);
     if (const auto tm = runtime_.tm_buffers.find(threads_.current); tm != runtime_.tm_buffers.end()) {
         (void)free_heap(memory, tm->second, state);
@@ -4906,8 +4976,8 @@ std::optional<std::uint32_t> WindowsServices::finish_thread(GuestState &state, G
     }
     (void)emit_debug_event(state, memory, debugger::ExitThread{code});
     if(static const bool life=std::getenv("X64ARM_TRACE_THREAD_LIFE")!=nullptr;life)
-        std::fprintf(stderr,"[thread_life] t=%.3f 結束 id=%llu %s\n",std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(),
-            static_cast<unsigned long long>(threads_.current),utf16_to_utf8(thread.description).c_str());
+        std::fprintf(stderr,"[thread_life] t=%.3f 結束 id=%llu tid=%u code=%#x entry=%#llx rip=%#llx %s\n",std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(),
+            static_cast<unsigned long long>(threads_.current),thread.public_id,code,static_cast<unsigned long long>(thread.entry),static_cast<unsigned long long>(state.rip.value),utf16_to_utf8(thread.description).c_str());
     const auto retired_id=threads_.current,retired_stack=thread.stack_base,retired_size=thread.stack_size;
     const auto retired_teb=thread.teb,retired_exceptions=thread.exception_area;
     const bool owned_stack=thread.owns_stack;
@@ -5003,9 +5073,10 @@ std::optional<std::uint32_t> WindowsServices::exit_thread(GuestState &state, Gue
 void WindowsServices::discard_unstarted_thread(GuestMemory& memory,std::uint64_t id,std::uint32_t code){
     auto& thread=threads_.items.at(id);
     // 只用於尚未提交、從未執行的遠端建立；不派送使用者 callback 或終止整個程序。
-    if(thread.cycles || !thread.suspended || thread.context.rip!=thread_start_)
+    if(thread.cycles || !thread.suspended || callback_return_sites::internal(x86_,thread.context.rip.value)!=thread_start_.value)
         throw HostCallFault("不能以建立回滾回收已執行的執行緒");
     thread.status=ThreadStatus::Exited;thread.exit_code=code;
+    if(processes_)detail::bump_process_snapshot(*processes_);
     publish_thread_lifetime(id,code);
     if(thread.owns_stack){
         release_thread_stack_memory(memory,thread.stack_base,thread.stack_size);
@@ -5150,6 +5221,7 @@ std::uint64_t WindowsServices::create_guest_thread(const GuestState &state, Gues
         bool stack_reserved=false;
         try {
         map(base,x86_?0x4000:GUEST_CRT_TEB_SIZE);
+        initialize_activation_stack(memory,base);
         map(thread.exception_area,0x20000);
         map(thread.static_tls_base,tls_size);
         if (!external_stack) {
@@ -5158,17 +5230,19 @@ std::uint64_t WindowsServices::create_guest_thread(const GuestState &state, Gues
             initialize_stack_guard(memory,thread.stack_base,stack_size,thread.stack_guard);
         }
         const auto stack_top = thread.stack_base + stack_size;
-        thread.context.rip = thread_start_;
+        // 初始 RIP 位於 ntdll 跳板（Windows 的 RtlUserThreadStart 角色），跳板再進入引擎執行緒啟動入口。
+        const GuestAddress initial_rip{callback_return_sites::site(x86_,callback_return_sites::Kind::ThreadStart,thread_start_.value)};
+        thread.context.rip = initial_rip;
         const std::uint8_t width = x86_ ? 32 : 64;
         const unsigned unit = x86_ ? 4 : 8;
         if (external_stack)
             thread.context = *bootstrap->context;
-        thread.context.rip=thread_start_;
+        thread.context.rip=initial_rip;
         if (x86_) {
             thread.context.fs_base = base;
             if (!external_stack) {
                 thread.context.reg(Gpr::Rsp) = stack_top - 8;
-                memory.store(GuestAddress{stack_top - 8}, 32, thread_return_.value);
+                memory.store(GuestAddress{stack_top - 8}, 32, callback_return_sites::site(true,callback_return_sites::Kind::Thread,thread_return_.value));
                 memory.store(GuestAddress{stack_top - 4}, 32, parameter);
             }
             memory.store(GuestAddress{base}, 32, UINT32_MAX);
@@ -5177,7 +5251,7 @@ std::uint64_t WindowsServices::create_guest_thread(const GuestState &state, Gues
             if (!external_stack) {
                 thread.context.reg(Gpr::Rsp) = stack_top - 40;
                 thread.context.reg(Gpr::Rcx) = parameter;
-                memory.store(GuestAddress{stack_top - 40}, 64, thread_return_.value);
+                memory.store(GuestAddress{stack_top - 40}, 64, callback_return_sites::site(false,callback_return_sites::Kind::Thread,thread_return_.value));
             }
         }
         memory.store(GuestAddress{base + unit}, width, stack_top);
@@ -5197,6 +5271,14 @@ std::uint64_t WindowsServices::create_guest_thread(const GuestState &state, Gues
         }
         thread.keyboard_queue.cursor=0;
         threads_.items.emplace(id, std::move(thread));
+        if (processes_)
+            detail::bump_process_snapshot(*processes_);
+        // 診斷（X64ARM_TRACE_THREAD_LIFE=1）：建立者、新執行緒、進入點與建立呼叫的返回位址。
+        if(static const bool life=std::getenv("X64ARM_TRACE_THREAD_LIFE")!=nullptr;life){
+            std::uint64_t return_address=0;try{return_address=memory.load(GuestAddress{state.reg(Gpr::Rsp)},x86_?32:64);}catch(const MemoryFault&){}
+            std::fprintf(stderr,"[thread_life] t=%.3f 建立 id=%llu creator=%llu entry=%#llx ret=%#llx\n",std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(),
+                static_cast<unsigned long long>(id),static_cast<unsigned long long>(threads_.current),static_cast<unsigned long long>(entry),static_cast<unsigned long long>(return_address));
+        }
         sync_crt_thread_state(memory,id);
         sync_fls_mirror(memory, base, threads_.items.at(id).fls_values); // 新 TEB：全零值與目前的使用中位元圖。
         configure_thread_record(id);
@@ -5653,26 +5735,41 @@ std::optional<std::uint32_t> WindowsServices::invoke_thread(GuestState &state, G
         } else {
             const bool shared = symbol.ends_with("Shared");
             const bool timed = symbol == "TryAcquireSRWLockExclusiveFor";
-            // 僅在錯誤路徑保留字組、客體執行緒及呼叫者，區分未取得、重複釋放與排程狀態問題。
-            const auto release_fault = [&](const char* message) {
-                std::uint64_t caller = 0;
-                try { caller = memory.load(GuestAddress{state.reg(Gpr::Rsp)}, once_width); } catch (const MemoryFault&) {}
-                char detail[192];
-                std::snprintf(detail,sizeof(detail)," address=0x%llx value=0x%llx thread=%llu caller=0x%llx",
-                    static_cast<unsigned long long>(address),static_cast<unsigned long long>(value),
-                    static_cast<unsigned long long>(threads_.current),static_cast<unsigned long long>(caller));
-                return HostCallFault(std::string(message)+detail);
+            // 釋放未持有的 SRW lock：與 Windows 的 RtlReleaseSRWLock* 相同，以 RtlRaiseStatus 語義派送
+            // STATUS_RESOURCE_NOT_OWNED（不可續行），由客體的 SEH／VEH 決定是否處理；字組維持原值。
+            const auto raise_not_owned = [&] {
+                if (std::getenv("X64ARM_TRACE_UNHANDLED")) {
+                    std::uint64_t return_address = 0;
+                    try { return_address = memory.load(GuestAddress{state.reg(Gpr::Rsp)}, once_width); } catch (const MemoryFault&) {}
+                    std::fprintf(stderr, "[srw_not_owned] pid=%u thread=%llu api=%.*s address=0x%llx value=0x%llx caller=0x%llx\n",
+                        process_id(), static_cast<unsigned long long>(threads_.current), static_cast<int>(symbol.size()), symbol.data(),
+                        static_cast<unsigned long long>(address), static_cast<unsigned long long>(value), static_cast<unsigned long long>(return_address));
+                }
+                auto caller = state;
+                arg.return_to(caller, state.reg(Gpr::Rax));
+                begin_exception(caller, memory, 0xc0000264U, 1, {});
+                state = caller;
+                return std::optional<std::uint32_t>{};
             };
             if (symbol.starts_with("Release")) {
+                // 模式不符的釋放與 Windows 相同不擲例外：Windows 的鎖字組在共用持有時也設 Locked 位元，
+                // RtlReleaseSRWLockShared 遇到獨占持有（共用數 0）時把鎖整個釋放；RtlReleaseSRWLockExclusive 只檢查 Locked，
+                // 共用持有時清掉 Locked 後鎖即可再取得，這裡以減一個共用持有者表示。只有完全未持有才派送 STATUS_RESOURCE_NOT_OWNED。
                 for (;;) {
                     if (shared) {
-                        if (!(value >> 2))
-                            throw release_fault("執行緒未持有共用 SRW lock");
-                        if (exchange(value - 4)) break;
+                        if (value >> 2) {
+                            if (exchange(value - 4)) break;
+                        } else if (value & 1) {
+                            if (exchange(value & ~UINT64_C(1))) break;
+                        } else
+                            return raise_not_owned();
                     } else {
-                        if (!(value & 1))
-                            throw release_fault("執行緒未持有獨占 SRW lock");
-                        if (exchange(value & ~UINT64_C(1))) break;
+                        if (value & 1) {
+                            if (exchange(value & ~UINT64_C(1))) break;
+                        } else if (value >> 2) {
+                            if (exchange(value - 4)) break;
+                        } else
+                            return raise_not_owned();
                     }
                 }
                 // 等待者由排程器的等待解析依字組取得鎖；bit1 保留到最後一位等待者離開。
@@ -5801,11 +5898,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_thread(GuestState &state, G
                 } else {
                     const std::uint8_t width = x86_ ? 32 : 64;
                     auto word = memory.load(GuestAddress{address}, width);
-                    if (shared ? !(word >> 2) : !(word & 1))
-                        throw HostCallFault("條件變數的 SRW lock 尚未持有");
-                    const auto next = shared ? word - 4 : word & ~UINT64_C(1);
-                    if (memory.atomic_rmw(GuestAddress{address}, width, GuestMemory::AtomicRmw::CompareExchange, next, word) != word)
-                        throw HostCallFault("SRW lock 狀態在服務期間被並行改寫");
+                    // 與 ReleaseSRWLock* 相同：模式與實際持有不符時依實際持有釋放（Windows 不擲例外，醒來仍依旗標的模式重新取得）；
+                    // 平行 worker 的客體快速路徑可能同時改寫字組，CAS 失敗就以新值重試。
+                    for (;;) {
+                        if (!(word & 1) && !(word >> 2))
+                            throw HostCallFault("條件變數的 SRW lock 尚未持有");
+                        const auto next = (shared ? (word >> 2) != 0 : !(word & 1)) ? word - 4 : word & ~UINT64_C(1);
+                        const auto seen = memory.atomic_rmw(GuestAddress{address}, width, GuestMemory::AtomicRmw::CompareExchange, next, word);
+                        if (seen == word) break;
+                        word = seen;
+                    }
                 }
                 // 釋放與登記等待之間沒有客體排程切點，避免遺失 wake。
                 auto &thread = threads_.items.at(threads_.current);
@@ -6493,6 +6595,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_thread(GuestState &state, G
         else {
             auto &target = threads_.items.at(id);
             result = 1;
+            trace_forced_thread_request(state, memory, threads_.current, id, u32(1), "TerminateThread");
             if (detail::prepare_forced_thread_stop(target, u32(1), GuestAddress{callback_return_.value + 0xa0})) {
                 notify_concurrency_changed();
                 threads_.yield = true;
@@ -6508,28 +6611,32 @@ std::optional<std::uint32_t> WindowsServices::invoke_thread(GuestState &state, G
         return exit_thread(state,memory,u32(0),symbol=="_endthreadex");
     else if (symbol == "SetThreadIdealProcessor") {
         const auto id = thread_id(arg(0));
+        // 參數與回傳值是客體可見處理器編號；理想處理器以 vCPU 槽位保存（見 visible_processors.hpp）。
         const auto processor = u32(1), query = x86_ ? 32U : 64U;
+        const auto visible = visible_processors(runtime_.processor_count, x86_);
         if (!id) {
             fail(6);
             result = UINT32_MAX;
-        } else if (processor != query && processor >= runtime_.processor_count) {
+        } else if (processor != query && processor >= visible.count()) {
             fail(87);
             result = UINT32_MAX;
         } else {
             auto &thread = threads_.items.at(id);
-            result = thread.ideal_processor;
+            result = visible.number(thread.ideal_processor);
             if (processor != query) {
-                thread.ideal_processor = processor;
-                if (id == threads_.current && (thread.affinity & (UINT64_C(1) << processor)))
-                    state.processor_id = processor;
+                const auto slot = visible.slot(processor);
+                thread.ideal_processor = slot;
+                if (id == threads_.current && (thread.affinity & (UINT64_C(1) << slot)))
+                    state.processor_id = slot;
             }
         }
     } else if (symbol == "GetThreadIdealProcessorEx" || symbol == "SetThreadIdealProcessorEx") {
         // PROCESSOR_NUMBER{WORD Group;BYTE Number;BYTE Reserved}；引擎只有單一處理器群組。
         const bool setting = symbol == "SetThreadIdealProcessorEx";
         const auto id = thread_id(arg(0));
-        const auto write_number = [&](std::uint64_t address, std::uint32_t processor) {
-            memory.store(GuestAddress{address}, 32, (processor & 255U) << 16);
+        const auto visible = visible_processors(runtime_.processor_count, x86_);
+        const auto write_number = [&](std::uint64_t address, std::uint32_t slot) {
+            memory.store(GuestAddress{address}, 32, (visible.number(slot) & 255U) << 16);
         };
         if (!id)
             fail(6);
@@ -6541,14 +6648,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_thread(GuestState &state, G
             if (setting && arg(1)) {
                 const auto group = memory.load(GuestAddress{arg(1)}, 16);
                 const auto number = static_cast<std::uint32_t>(memory.load(GuestAddress{arg(1) + 2}, 8));
-                if (group || number >= runtime_.processor_count)
+                if (group || number >= visible.count())
                     valid = false;
                 else if (arg(2))
                     write_number(arg(2), thread.ideal_processor);
                 if (valid) {
-                    thread.ideal_processor = number;
-                    if (id == threads_.current && (thread.affinity & (UINT64_C(1) << number)))
-                        state.processor_id = number;
+                    const auto slot = visible.slot(number);
+                    thread.ideal_processor = slot;
+                    if (id == threads_.current && (thread.affinity & (UINT64_C(1) << slot)))
+                        state.processor_id = slot;
                 }
             } else
                 write_number(setting ? arg(2) : arg(1), thread.ideal_processor);
@@ -6558,18 +6666,21 @@ std::optional<std::uint32_t> WindowsServices::invoke_thread(GuestState &state, G
                 result = 1;
         }
     } else if (symbol == "SetThreadAffinityMask") {
+        // 遮罩是客體可見處理器；執行緒親和性以 vCPU 槽位保存（可見處理器 b 摺疊到槽位 b／T）。
         const auto id = thread_id(arg(0));
-        const auto mask = runtime_.process_affinity;
+        const auto visible = visible_processors(runtime_.processor_count, x86_);
+        const auto mask = visible.expand(runtime_.process_affinity);
         if (!id)
             fail(6);
         else if (!arg(1) || (arg(1) & ~mask))
             fail(87);
         else {
             auto &thread = threads_.items.at(id);
-            result = thread.affinity & mask;
-            thread.affinity = arg(1);
-            if (id == threads_.current && !(arg(1) & (UINT64_C(1) << state.processor_id)))
-                state.processor_id = static_cast<std::uint32_t>(std::countr_zero(arg(1)));
+            const auto slots = visible.fold(arg(1));
+            result = visible.expand(thread.affinity & runtime_.process_affinity);
+            thread.affinity = slots;
+            if (id == threads_.current && !(slots & (UINT64_C(1) << state.processor_id)))
+                state.processor_id = static_cast<std::uint32_t>(std::countr_zero(slots));
         }
     } else if (symbol == "SetThreadStackGuarantee" || symbol == "_resetstkoflw") {
         const bool reset=symbol=="_resetstkoflw";

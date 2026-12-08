@@ -142,10 +142,19 @@ std::optional<std::uint32_t> WindowsServices::finish_gui_window_pos(GuestState& 
             }
         }
         op.phase=4;
-        if(op.activate && gui_.windows.contains(op.activate)) {
-            auto callbacks=activate_gui_window(op.activate);
-            if(!callbacks.empty()){start_callbacks(state,memory,std::move(callbacks),Continuation::GuiWindowPos,id);return {};}
+        // 未指定 SWP_NOACTIVATE／SWP_HIDEWINDOW 時：子視窗（WS_CHILD 且非 WS_POPUP）收到 WM_CHILDACTIVATE（MDI 子視窗藉此
+        // 成為作用中），頂層視窗則被啟用。
+        std::vector<GuestCallback> callbacks;
+        for(const auto& item:op.items) {
+            const auto found=gui_.windows.find(item.window);
+            if(found!=gui_.windows.end() && found->second.procedure && !(item.flags&0x90U) && (found->second.style&0xc0000000U)==0x40000000U)
+                callbacks.push_back({found->second.procedure,{item.window,0x22,0,0}});
         }
+        if(op.activate && gui_.windows.contains(op.activate)) {
+            auto activation=activate_gui_window(op.activate);
+            callbacks.insert(callbacks.end(),activation.begin(),activation.end());
+        }
+        if(!callbacks.empty()){start_callbacks(state,memory,std::move(callbacks),Continuation::GuiWindowPos,id);return {};}
     }
     discard_gui_window_pos(memory,state,id);complete_call(state,memory,1);return {};
 }

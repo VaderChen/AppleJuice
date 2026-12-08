@@ -15,6 +15,8 @@
 #include "x64arm/registry_store.hpp"
 #include "processor_registry.hpp"
 #include "vc_runtime_registry.hpp"
+#include "directx_registry.hpp"
+#include "x64arm/gpu_memory.hpp"
 #include "x64arm/network_registry.hpp"
 #include "x64arm/windows_security_attributes.hpp"
 #include "registry_hive.hpp"
@@ -447,6 +449,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,
         restore_app_hives(registry);
         refresh_processor_registry(registry,memory.processor_count(),guest_processor_information(memory));
         refresh_vc_runtime_registry(registry);
+        refresh_directx_registry(registry,gpu_memory_budget(true).budget);
         poll_registry_notifications(false,{},0,&memory);
     }
     initialize_registry_views(registry);
@@ -669,18 +672,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,
     const auto key_name=legacy_query?std::u16string{}:name(arg(shell_query || get_value || delete_key_value?2:1));
     if(symbol.starts_with("RegDeleteTree") || symbol.starts_with("SHDeleteKey")){
         constexpr std::uint32_t required=0x10009U; // DELETE、KEY_ENUMERATE_SUB_KEYS、KEY_QUERY_VALUE。
-        if((handle.access&required)!=required)return done(5);
         const bool child=!key_name.empty();
+        // 指定子機碼時以相對路徑重新開啟子機碼，只看各機碼本身的安全性，不需要父控制代碼的權限；
+        // 未指定時就地清空 hKey，需要它的 DELETE、列舉與查詢權限。
+        if(!child && (handle.access&required)!=required)return done(5);
         const auto path=child?registry_view_path(canonical(registry_logical_path(handle)+u"\\"+key_name),handle.view):handle.path;
         const auto target=registry.keys.find(path);if(target==registry.keys.end())return done(2);
         const auto prefix=path+u"\\";
         for(const auto& [mount,info]:registry.hives){(void)info;if((child && mount==path) || mount.starts_with(prefix))return done(5);}
-        // 清除值也需要 KEY_SET_VALUE；先檢查整棵樹，不能刪到一半才發現權限不足。
-        if(!target->second.empty() && !(handle.access&2))return done(5);
-        for(auto item=registry.keys.lower_bound(prefix);item!=registry.keys.end() && item->first.starts_with(prefix);++item)
-            if(!item->second.empty() && !(handle.access&2))return done(5);
-        if(child)(void)registry_security_access(path,required|(!target->second.empty()?2U:0U));
-        for(auto item=registry.keys.lower_bound(prefix);item!=registry.keys.end() && item->first.starts_with(prefix);++item)(void)registry_security_access(item->first,required|(!item->second.empty()?2U:0U));
+        // 刪除的機碼連同其值一起移除；只有就地清空 hKey 本身的值需要 KEY_SET_VALUE。先檢查整棵樹，不能刪到一半才發現權限不足。
+        if(!child && !target->second.empty() && !(handle.access&2))return done(5);
+        if(child)(void)registry_security_access(path,required);
+        for(auto item=registry.keys.lower_bound(prefix);item!=registry.keys.end() && item->first.starts_with(prefix);++item)(void)registry_security_access(item->first,required);
         mutations.emplace_back(handle.path,child?1U:5U);modified(handle.path);
         const auto remove_values=[&](auto& values){for(const auto& [value_name,value]:values){(void)value_name;registry.bytes-=value.bytes.size();--registry.values;}};
         auto item=registry.keys.lower_bound(prefix);

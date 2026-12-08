@@ -3,13 +3,13 @@
 //   （同一個媒體型別物件；GetVideoFormat 與 GetAudioFormat 佔同一個方法位置，依主要型別回傳 MFVIDEOFORMAT 或 WAVEFORMATEX）。
 // - MFInitMediaTypeFromVideoInfoHeader／2、MFInitMediaTypeFromMPEG1VideoInfo／MPEG2VideoInfo、MFInitMediaTypeFromMFVideoFormat、MFInitMediaTypeFromAMMediaType：設定屬性。
 // - MFInitAMMediaTypeFromMFMediaType／MFCreateAMMediaTypeFromMFMediaType、MFCreateMFVideoFormatFromMFMediaType：格式區塊以 CoTaskMemAlloc 配置。
-// - MFCreateMediaTypeFromRepresentation：只接受 AM_MEDIA_TYPE_REPRESENTATION。MFInitVideoFormat_RGB：RGB 的預設 MFVIDEOFORMAT。
+// - MFCreateMediaTypeFromRepresentation：只接受 AM_MEDIA_TYPE_REPRESENTATION。
 // - MFMapDX9FormatToDXGIFormat／MFMapDXGIFormatToDX9Format：D3DFORMAT 與 DXGI_FORMAT 對照，未知格式為 0。
 if(name=="MFCreateVideoMediaTypeFromSubtype" || name=="MFCreateVideoMediaType" || name=="MFCreateAudioMediaType" || name=="MFCreateVideoMediaTypeFromVideoInfoHeader" ||
    name=="MFCreateVideoMediaTypeFromVideoInfoHeader2" || name=="MFCreateVideoMediaTypeFromBitMapInfoHeader" || name=="MFCreateVideoMediaTypeFromBitMapInfoHeaderEx" ||
    name=="MFInitMediaTypeFromVideoInfoHeader" || name=="MFInitMediaTypeFromVideoInfoHeader2" || name=="MFInitMediaTypeFromMPEG1VideoInfo" || name=="MFInitMediaTypeFromMPEG2VideoInfo" ||
    name=="MFInitMediaTypeFromMFVideoFormat" || name=="MFInitMediaTypeFromAMMediaType" || name=="MFInitAMMediaTypeFromMFMediaType" || name=="MFCreateAMMediaTypeFromMFMediaType" ||
-   name=="MFCreateMFVideoFormatFromMFMediaType" || name=="MFCreateMediaTypeFromRepresentation" || name=="MFInitVideoFormat_RGB" ||
+   name=="MFCreateMFVideoFormatFromMFMediaType" || name=="MFCreateMediaTypeFromRepresentation" ||
    name=="MFMapDX9FormatToDXGIFormat" || name=="MFMapDXGIFormatToDX9Format"){
     // 新建立的媒體型別：設定失敗時釋放。
     const auto create_type=[&](std::uint64_t output,const auto& fill){
@@ -80,13 +80,6 @@ if(name=="MFCreateVideoMediaTypeFromSubtype" || name=="MFCreateVideoMediaType" |
     }else if(name=="MFCreateMediaTypeFromRepresentation"){
         require(guid(arg(0))==fmt_am_representation,unsupported_representation);require(arg(1)!=0,pointer_error);
         create_type(arg(2),[&](Object& item){read_am(item,arg(1));});
-    }else if(name=="MFInitVideoFormat_RGB"){
-        // (pVideoFormat, dwWidth, dwHeight, D3Dfmt)：0 為 X8R8G8B8；像素長寬比 1:1、逐行、0～255、BT.709 原色、sRGB 轉換函數。
-        require(arg(0)!=0,pointer_error);const auto format=d(3)?d(3):22U;const auto layout=mf_image_layout(format,d(1));require(layout.rgb,invalid_media_type);
-        std::vector<std::uint8_t> bytes(176);fmt_put(bytes,0,176,4);fmt_put(bytes,8,d(1),4);fmt_put(bytes,12,d(2),4);fmt_put(bytes,16,1,4);fmt_put(bytes,20,1,4);
-        fmt_put(bytes,28,2,4);fmt_put(bytes,32,7,4);fmt_put(bytes,36,2,4);fmt_put(bytes,56,1,4);
-        const auto subtype=media_guid(format);std::copy(subtype.begin(),subtype.end(),bytes.begin()+120);fmt_put(bytes,160,format,4);
-        check(arg(0),bytes.size());memory.write(GuestAddress{arg(0)},bytes);
     }else if(name=="MFMapDX9FormatToDXGIFormat"){result=0;for(const auto& [dx9,format]:dxgi)if(dx9==d(0)){result=format;break;}}
     else if(name=="MFMapDXGIFormatToDX9Format"){result=0;for(const auto& [dx9,format]:dxgi)if(format==d(0)){result=dx9;break;}}
 }

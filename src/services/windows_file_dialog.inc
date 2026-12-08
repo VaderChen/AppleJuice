@@ -1,13 +1,14 @@
 // IFileOpenDialog／IFileSaveDialog（CLSID_FileOpenDialog／CLSID_FileSaveDialog，comdlg32 的類別工廠）：物件狀態在主機，Show 依 FOS 選項轉成
 // OPENFILENAMEW 交給既有的 GetOpenFileNameW／GetSaveFileNameW（FOS_PICKFOLDERS 改用既有的 SHBrowseForFolderW），結果以既有的 IShellItem／
 // IShellItemArray 物件回傳；不另寫一套檔案瀏覽介面。由 invoke_common_dialog 引入。
-if(service.family=="internal-file-dialog" || service.family=="internal-file-dialog-factory" || (service.family=="comdlg32.dll" && service.symbol=="DllGetClassObject")){
+if(service.family=="internal-file-dialog" || service.family=="internal-file-dialog-customize" || service.family=="internal-file-dialog-factory" ||
+   (service.family=="comdlg32.dll" && service.symbol=="DllGetClassObject")){
     using DialogGuid=std::array<std::uint8_t,16>;
     static constexpr auto make=[](std::uint32_t a,std::uint16_t b,std::uint16_t c,std::array<std::uint8_t,8> tail){DialogGuid g{};for(unsigned i=0;i<4;++i)g[i]=static_cast<std::uint8_t>(a>>(8*i));
         g[4]=static_cast<std::uint8_t>(b);g[5]=static_cast<std::uint8_t>(b>>8);g[6]=static_cast<std::uint8_t>(c);g[7]=static_cast<std::uint8_t>(c>>8);for(unsigned i=0;i<8;++i)g[8+i]=tail[i];return g;};
     static constexpr DialogGuid unknown_iid=make(0,0,0,{0xc0,0,0,0,0,0,0,0x46}),factory_iid=make(1,0,0,{0xc0,0,0,0,0,0,0,0x46}),modal_iid=make(0xb4db1657U,0x70d7,0x485e,{0x8e,0x3e,0x6f,0xcb,0x5a,0x5c,0x18,0x02}),
         dialog_iid=make(0x42f85136U,0xdb7e,0x439c,{0x85,0xf1,0xe4,0x07,0x5d,0x13,0x5f,0xc8}),open_iid=make(0xd57c7288U,0xd4ad,0x4768,{0xbe,0x02,0x9d,0x96,0x95,0x32,0xd9,0x60}),
-        save_iid=make(0x84bccd23U,0x5fde,0x4cdb,{0xae,0xa4,0xaf,0x64,0xb8,0x3d,0x78,0xab});
+        save_iid=make(0x84bccd23U,0x5fde,0x4cdb,{0xae,0xa4,0xaf,0x64,0xb8,0x3d,0x78,0xab}),customize_iid=make(0xe6fdd21aU,0x163f,0x4975,{0x9c,0x8c,0xa6,0x9f,0x1b,0xa3,0x70,0x34});
     static constexpr std::uint32_t s_ok=0,s_false=1,e_notimpl=0x80004001U,e_nointerface=0x80004002U,e_pointer=0x80004003U,e_fail=0x80004005U,e_unexpected=0x8000ffffU,
         e_outofmemory=0x8007000eU,e_invalidarg=0x80070057U,cancelled=0x800704c7U,class_unavailable=0x80040111U,no_aggregation=0x80040110U;
     // IFileDialog 的 27 個方法（含 IUnknown、IModalWindow::Show），之後是 IFileOpenDialog 或 IFileSaveDialog 的方法。
@@ -16,9 +17,14 @@ if(service.family=="internal-file-dialog" || service.family=="internal-file-dial
         "GetResult","AddPlace","SetDefaultExtension","Close","SetClientGuid","ClearClientData","SetFilter"};
     static constexpr std::array<std::string_view,2> open_methods{"GetResults","GetSelectedItems"};
     static constexpr std::array<std::string_view,5> save_methods{"SetSaveAsItem","SetProperties","SetCollectedProperties","GetProperties","ApplyProperties"};
+    // IFileDialogCustomize 的 30 個方法（含 IUnknown），依介面宣告順序。
+    static constexpr std::array<std::string_view,30> customize_methods{"QueryInterface","AddRef","Release","EnableOpenDropDown","AddMenu","AddPushButton","AddComboBox",
+        "AddRadioButtonList","AddCheckButton","AddEditBox","AddSeparator","AddText","SetControlLabel","GetControlState","SetControlState","GetEditBoxText","SetEditBoxText",
+        "GetCheckButtonState","SetCheckButtonState","AddControlItem","RemoveControlItem","RemoveAllControlItems","GetControlItemState","SetControlItemState",
+        "GetSelectedControlItem","SetSelectedControlItem","StartVisualGroup","EndVisualGroup","MakeProminent","SetControlItemText"};
     const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
     const auto supports=[](bool save,const DialogGuid& iid){return iid==unknown_iid || iid==modal_iid || iid==dialog_iid || iid==(save?save_iid:open_iid);};
-    if(service.family!="internal-file-dialog"){
+    if(service.family!="internal-file-dialog" && service.family!="internal-file-dialog-customize"){
         // 類別工廠與 DllGetClassObject 不呼叫客體程式碼，同步完成；CoCreateInstance 也經由這裡建立物件。
         const WindowsCall arg(state,memory,service);const auto done=[&](std::uint64_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
         const auto read_guid=[&](std::uint64_t at){DialogGuid g{};memory.read(GuestAddress{at},g);return g;};
@@ -43,19 +49,25 @@ if(service.family=="internal-file-dialog" || service.family=="internal-file-dial
             const auto iid=read_guid(arg(1));if(iid!=unknown_iid && iid!=factory_iid)return done(e_nointerface);++factory.references;memory.store(GuestAddress{arg(2)},bits,arg(0));return done(s_ok);}
         // CreateInstance(pUnkOuter, riid, ppv)
         if(!arg(3))return done(e_pointer);memory.store(GuestAddress{arg(3)},bits,0);if(arg(1))return done(no_aggregation);if(!arg(2))return done(e_invalidarg);
-        const bool save=factory.save;const auto iid=read_guid(arg(2));if(!supports(save,iid))return done(e_nointerface);
+        const bool save=factory.save;const auto iid=read_guid(arg(2));if(!supports(save,iid) && iid!=customize_iid)return done(e_nointerface);
         if(gui_.file_dialogs.size()>=1024)return done(e_outofmemory);
         auto& cache=save?gui_.file_save_dialog_vtable:gui_.file_open_dialog_vtable;
         if(!cache){const auto count=static_cast<unsigned>(shared.size()+(save?save_methods.size():open_methods.size()));const auto table=runtime_allocate(memory,{},count*unit);unsigned i=0;
             const auto put=[&](std::string_view name){memory.store(GuestAddress{table+unit*i++},bits,resolve("internal-file-dialog",name).value);};
             for(const auto name:shared)put(name);if(save)for(const auto name:save_methods)put(name);else for(const auto name:open_methods)put(name);cache=table;}
-        const auto object=allocate_heap(memory,unit);if(!object)return done(e_outofmemory);memory.store(GuestAddress{object},bits,cache);
+        if(!gui_.file_dialog_customize_vtable){const auto table=runtime_allocate(memory,{},static_cast<unsigned>(customize_methods.size())*unit);unsigned i=0;
+            for(const auto name:customize_methods)memory.store(GuestAddress{table+unit*i++},bits,resolve("internal-file-dialog-customize",name).value);
+            gui_.file_dialog_customize_vtable=table;}
+        const auto object=allocate_heap(memory,2*unit);if(!object)return done(e_outofmemory);memory.store(GuestAddress{object},bits,cache);
+        memory.store(GuestAddress{object+unit},bits,gui_.file_dialog_customize_vtable);
         // 預設選項：開啟 FOS_PATHMUSTEXIST｜FOS_FILEMUSTEXIST｜FOS_NOCHANGEDIR；另存 FOS_OVERWRITEPROMPT｜FOS_NOREADONLYRETURN｜FOS_PATHMUSTEXIST｜FOS_NOCHANGEDIR。
         GuiFileDialog dialog;dialog.save=save;dialog.options=save?0x880aU:0x1808U;gui_.file_dialogs.emplace(object,std::move(dialog));
-        memory.store(GuestAddress{arg(3)},bits,object);return done(s_ok);
+        memory.store(GuestAddress{arg(3)},bits,iid==customize_iid?object+unit:object);return done(s_ok);
     }
     return nested_continuation(state,memory,"檔案對話方塊",[this,service,supports](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
-        const WindowsCall call(s,m,service);const auto object=call(0);const auto name=service.symbol;const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
+        const WindowsCall call(s,m,service);const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
+        // IFileDialogCustomize 指標位於物件第二個指標處，換回物件本身後共用狀態與參考計數。
+        const bool customize=service.family=="internal-file-dialog-customize";const auto object=customize?call(0)-unit:call(0);const auto name=service.symbol;
         const auto finish=[&](std::uint64_t value){call.return_to(s,value);return std::optional<std::uint32_t>{};};
         if(!gui_.file_dialogs.contains(object))co_return finish(name=="AddRef" || name=="Release"?0:e_pointer);
         const auto d=[&]()->GuiFileDialog&{return gui_.file_dialogs.at(object);};
@@ -85,7 +97,62 @@ if(service.family=="internal-file-dialog" || service.family=="internal-file-dial
         }
         if(name=="QueryInterface"){
             if(!out(2))co_return finish(e_pointer);if(!call(1))co_return finish(e_invalidarg);DialogGuid iid{};m.read(GuestAddress{call(1)},iid);
+            if(iid==customize_iid){++d().references;m.store(GuestAddress{call(2)},bits,object+unit);co_return finish(s_ok);}
             if(!supports(d().save,iid))co_return finish(e_nointerface);++d().references;m.store(GuestAddress{call(2)},bits,object);co_return finish(s_ok);
+        }
+        if(customize){
+            // 控制項狀態保存在主機，依介面契約檢查 ID、種類與項目；Show 仍交給 GetOpenFileNameW／GetSaveFileNameW，那個介面沒有自訂控制項區，
+            // 因此不會送出 IFileDialogControlEvents，呼叫端在對話方塊關閉後讀到的是最後設定的狀態。
+            auto& dialog=d();using Control=GuiFileDialogControl;const auto id=static_cast<std::uint32_t>(call(1));
+            const auto find=[&](std::uint32_t wanted)->Control*{for(auto& control:dialog.controls)if(control.id==wanted)return &control;return nullptr;};
+            const auto add=[&](std::uint8_t kind,std::u16string label,bool checked)->std::uint32_t{
+                if(dialog.showing)return e_unexpected;if(find(id))return e_invalidarg;if(dialog.controls.size()>=4096)return e_outofmemory;
+                Control control;control.id=id;control.kind=kind;control.checked=checked;control.grouped=dialog.has_group && kind!=Control::VisualGroup;control.group=dialog.active_group;
+                if(kind==Control::EditBox)control.text=std::move(label);else control.label=std::move(label);dialog.controls.push_back(std::move(control));return s_ok;};
+            const auto has_items=[](const Control& control){return control.kind==Control::Menu || control.kind==Control::ComboBox || control.kind==Control::RadioButtonList ||
+                control.kind==Control::OpenDropDown;};
+            const auto find_item=[](Control& control,std::uint32_t wanted)->GuiFileDialogControlItem*{for(auto& entry:control.items)if(entry.id==wanted)return &entry;return nullptr;};
+            const auto copy_out=[&](unsigned index,const std::u16string& value)->std::uint32_t{const auto bytes=utf16_bytes(value);
+                const auto block=nested_service(s,m,"ole32.dll","CoTaskMemAlloc",{bytes.size()+2});if(!block)return e_outofmemory;
+                m.write(GuestAddress{block},bytes);m.store(GuestAddress{block+bytes.size()},16,0);m.store(GuestAddress{call(index)},bits,block);return s_ok;};
+            if(name=="EnableOpenDropDown"){for(const auto& control:dialog.controls)if(control.kind==Control::OpenDropDown)co_return finish(e_unexpected);co_return finish(add(Control::OpenDropDown,{},false));}
+            if(name=="AddMenu")co_return finish(add(Control::Menu,text(call(2)),false));
+            if(name=="AddPushButton")co_return finish(add(Control::PushButton,text(call(2)),false));
+            if(name=="AddComboBox")co_return finish(add(Control::ComboBox,{},false));
+            if(name=="AddRadioButtonList")co_return finish(add(Control::RadioButtonList,{},false));
+            if(name=="AddCheckButton")co_return finish(add(Control::CheckButton,text(call(2)),call(3)!=0));
+            if(name=="AddEditBox")co_return finish(add(Control::EditBox,text(call(2)),false));
+            if(name=="AddSeparator")co_return finish(add(Control::Separator,{},false));
+            if(name=="AddText")co_return finish(add(Control::Text,text(call(2)),false));
+            if(name=="StartVisualGroup"){if(dialog.has_group)co_return finish(e_unexpected);const auto hr=add(Control::VisualGroup,text(call(2)),false);
+                if(hr==s_ok){dialog.has_group=true;dialog.active_group=id;}co_return finish(hr);}
+            if(name=="EndVisualGroup"){dialog.has_group=false;co_return finish(s_ok);}
+            if(name=="RemoveAllControlItems")co_return finish(e_notimpl); // 系統的 IFileDialogCustomize 也未提供此方法。
+            auto* control=find(id);if(!control)co_return finish(e_invalidarg);
+            if(name=="SetControlLabel"){if(control->kind==Control::EditBox || control->kind==Control::Separator)co_return finish(e_invalidarg);control->label=text(call(2));co_return finish(s_ok);}
+            if(name=="GetControlState"){if(!call(2))co_return finish(e_pointer);m.store(GuestAddress{call(2)},32,control->state);co_return finish(s_ok);}
+            if(name=="SetControlState"){if(call(2)&~std::uint64_t{3})co_return finish(e_invalidarg);control->state=static_cast<std::uint32_t>(call(2));co_return finish(s_ok);}
+            if(name=="GetEditBoxText"){if(!out(2))co_return finish(e_pointer);if(control->kind!=Control::EditBox)co_return finish(e_invalidarg);co_return finish(copy_out(2,control->text));}
+            if(name=="SetEditBoxText"){if(control->kind!=Control::EditBox)co_return finish(e_invalidarg);control->text=text(call(2));co_return finish(s_ok);}
+            if(name=="GetCheckButtonState"){if(!call(2))co_return finish(e_pointer);if(control->kind!=Control::CheckButton)co_return finish(e_invalidarg);
+                m.store(GuestAddress{call(2)},32,control->checked?1U:0U);co_return finish(s_ok);}
+            if(name=="SetCheckButtonState"){if(control->kind!=Control::CheckButton)co_return finish(e_invalidarg);control->checked=call(2)!=0;co_return finish(s_ok);}
+            if(name=="MakeProminent"){
+                const bool allowed=control->kind==Control::PushButton || control->kind==Control::CheckButton || control->kind==Control::ComboBox || control->kind==Control::VisualGroup;
+                if(!allowed)co_return finish(e_invalidarg);dialog.prominent=id;dialog.has_prominent=true;co_return finish(s_ok);}
+            if(!has_items(*control))co_return finish(e_invalidarg);const auto item_id=static_cast<std::uint32_t>(call(2));
+            if(name=="AddControlItem"){if(find_item(*control,item_id))co_return finish(e_invalidarg);if(control->items.size()>=4096)co_return finish(e_outofmemory);
+                control->items.push_back(GuiFileDialogControlItem{item_id,3,text(call(3))});co_return finish(s_ok);}
+            if(name=="GetSelectedControlItem"){if(!call(2))co_return finish(e_pointer);if(control->kind==Control::Menu)co_return finish(e_invalidarg);if(!control->has_selection)co_return finish(e_fail);
+                m.store(GuestAddress{call(2)},32,control->selected);co_return finish(s_ok);}
+            auto* entry=find_item(*control,item_id);if(!entry)co_return finish(e_invalidarg);
+            if(name=="RemoveControlItem"){if(control->has_selection && control->selected==item_id)control->has_selection=false;
+                control->items.erase(control->items.begin()+(entry-control->items.data()));co_return finish(s_ok);}
+            if(name=="GetControlItemState"){if(!call(3))co_return finish(e_pointer);m.store(GuestAddress{call(3)},32,entry->state);co_return finish(s_ok);}
+            if(name=="SetControlItemState"){if(call(3)&~std::uint64_t{3})co_return finish(e_invalidarg);entry->state=static_cast<std::uint32_t>(call(3));co_return finish(s_ok);}
+            if(name=="SetSelectedControlItem"){if(control->kind==Control::Menu)co_return finish(e_invalidarg);control->selected=item_id;control->has_selection=true;co_return finish(s_ok);}
+            if(name=="SetControlItemText"){entry->label=text(call(3));co_return finish(s_ok);}
+            co_return finish(e_notimpl);
         }
         if(name=="SetFileTypes"){
             if(!d().types.empty())co_return finish(e_unexpected);const auto count=static_cast<std::uint32_t>(call(1));if(!count || !call(2) || count>4096)co_return finish(e_invalidarg);

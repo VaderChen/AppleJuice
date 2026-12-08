@@ -34,7 +34,8 @@ std::vector<std::uint8_t> devnames(bool wide){
     std::vector<std::uint8_t> bytes(8);const unsigned unit=wide?2:1;
     const auto append=[&](unsigned at,std::u16string_view text){const auto offset=bytes.size()/unit;bytes[at]=static_cast<std::uint8_t>(offset);bytes[at+1]=static_cast<std::uint8_t>(offset>>8);
         if(wide){const auto data=utf16_bytes(text);bytes.insert(bytes.end(),data.begin(),data.end());}else{const auto data=utf16_to_utf8(text);bytes.insert(bytes.end(),data.begin(),data.end());bytes.push_back(0);}};
-    append(0,u"CoreGraphics PDF");append(2,u"Win64 PDF");append(4,u"FILE:");bytes[6]=1;return bytes;
+    // NT 系統的 DEVNAMES：驅動程式欄固定為 winspool，裝置為印表機名稱，輸出為連接埠；wDefault 標記預設印表機。
+    append(0,u"winspool");append(2,u"Win64 PDF");append(4,u"FILE:");bytes[6]=1;return bytes;
 }
 }
 std::span<const WindowsServiceDescriptor> print_dialog_service_descriptors(){
@@ -52,7 +53,8 @@ std::optional<GuiPropertyPage> WindowsServices::read_property_page(GuestMemory& 
     error=87;if(!at)return {};const unsigned unit=x86_?4:8;const auto bits=static_cast<std::uint8_t>(unit*8);
     const auto size=memory.load(GuestAddress{at},32);if(size<(x86_?40U:72U) || size>1024)return {};memory.check(GuestAddress{at},size,Access::Read);
     GuiPropertyPage page;page.wide=wide;page.flags=static_cast<std::uint32_t>(memory.load(GuestAddress{at+4},32));
-    if(page.flags&~0xe9U){error=50;return {};}
+    // PSP_DLGINDIRECT…PSP_USEFUSIONCONTEXT；PSP_HIDEHEADER／標題欄位只在結構含 V2 欄位時讀取。
+    if(page.flags&~0x7cffU){error=50;return {};}
     page.instance=memory.load(GuestAddress{at+8},bits);page.resource=memory.load(GuestAddress{at+8+unit},bits);
     page.procedure=memory.load(GuestAddress{at+8+4*unit},bits);if(!page.procedure)return {};
     if(page.flags&0x80U){page.callback=memory.load(GuestAddress{at+8+6*unit},bits);if(!page.callback)return {};}
@@ -61,7 +63,10 @@ std::optional<GuiPropertyPage> WindowsServices::read_property_page(GuestMemory& 
     if(!(page.flags&1U)){const auto entry=gui_resource(memory,page.instance,page.resource,5,wide);if(!entry){error=1814;return {};}templ=resource_image(entry,true)->base+memory.load(GuestAddress{entry},32);extent=memory.load(GuestAddress{entry+4},32);}
     const auto layout=gui_dialog_layout(memory,templ,extent);page.width=layout.width;page.height=layout.height;
     if(page.width>4096 || page.height>4096)return {};
-    const auto title=memory.load(GuestAddress{at+8+3*unit},bits);page.title=(page.flags&8U) && title?(wide?read_utf16(memory,GuestAddress{title}):ansi_to_utf16_lossy(read_ansi(memory,title))):layout.title;
+    // 標題可為字串指標或頁面模組的字串資源 ID。
+    const auto title=memory.load(GuestAddress{at+8+3*unit},bits);page.title=(page.flags&8U) && title?property_sheet_text(memory,page.instance,title,wide):layout.title;
+    if((page.flags&0x1000U) && size>=8+9*unit)page.header_title=property_sheet_text(memory,page.instance,memory.load(GuestAddress{at+8+8*unit},bits),wide);
+    if((page.flags&0x2000U) && size>=8+10*unit)page.header_subtitle=property_sheet_text(memory,page.instance,memory.load(GuestAddress{at+8+9*unit},bits),wide);
     error=0;return page;
 }
 // invoke_property_page 的描述項：登錄與處理函式放在同一個檔案（群組＝路由單位）。

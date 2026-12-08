@@ -1,5 +1,27 @@
 /* SQLGetDiagRec 的索引不會消耗診斷。舊 SQLError 另有逐筆讀取的位置。 */
-typedef struct {const WCHAR *state,*message;SQLINTEGER native;} DiagnosticView;
+typedef struct {const WCHAR *state,*message;SQLINTEGER native;WCHAR legacy[6];} DiagnosticView;
+/* ODBC 2 應用程式看到 ODBC 3 驅動的 SQLSTATE 時依規格附錄的對照表換回 2.x 代碼（HY→S1、42Sxx→S00xx 等）。
+   07009 在 2.x 依函式分成 S1002／S1093，紀錄不保存來源函式，維持原值。 */
+static const WCHAR *legacy_driver_state(const WCHAR *state,WCHAR *buffer){
+    static const WCHAR table[][2][6]={
+        {L"07005",L"24000"},{L"07S01",L"S1009"},{L"22007",L"22008"},{L"22018",L"22005"},{L"42S01",L"S0001"},
+        {L"42S02",L"S0002"},{L"42S11",L"S0011"},{L"42S12",L"S0012"},{L"42S21",L"S0021"},{L"42S22",L"S0022"},
+        {L"HY007",L"S1010"},{L"HY024",L"S1009"},{L"HYT01",L"S1T00"}};
+    static const WCHAR general[][4]={L"000",L"001",L"003",L"004",L"008",L"009",L"010",L"011",L"012",L"090",
+        L"091",L"092",L"096",L"097",L"098",L"099",L"100",L"101",L"103",L"104",L"105",L"106",L"107",L"109",L"110",
+        L"111",L"C00",L"T00"};
+    for(unsigned i=0;i<sizeof(table)/sizeof(*table);++i){
+        unsigned k=0;while(k<5 && state[k]==table[i][0][k])++k;
+        if(k==5)return table[i][1];
+    }
+    if(state[0]!='H' || state[1]!='Y')return state;
+    for(unsigned i=0;i<sizeof(general)/sizeof(*general);++i){
+        if(state[2]!=general[i][0] || state[3]!=general[i][1] || state[4]!=general[i][2])continue;
+        buffer[0]='S';buffer[1]='1';buffer[2]=state[2];buffer[3]=state[3];buffer[4]=state[4];buffer[5]=0;
+        return buffer;
+    }
+    return state;
+}
 static BOOL diagnostic_view(const DmHandle *h,SQLSMALLINT index,DiagnosticView *v){
     if(index<=0)return FALSE;
     if(h->diagnostic){
@@ -11,7 +33,9 @@ static BOOL diagnostic_view(const DmHandle *h,SQLSMALLINT index,DiagnosticView *
     }
     if(index>h->driver_diagnostics.count)return FALSE;
     const DriverRecord *r=&h->driver_diagnostics.rows[index-1];
-    v->state=r->state;v->message=r->message;v->native=r->native;return TRUE;
+    v->state=r->state;v->message=r->message;v->native=r->native;
+    if(h->version==SQL_OV_ODBC2 && h->binding && h->binding->modern)v->state=legacy_driver_state(r->state,v->legacy);
+    return TRUE;
 }
 static SQLRETURN diag_record(BOOL wide,DmHandle *h,SQLSMALLINT index,void *state,SQLINTEGER *native,
                              void *message,SQLSMALLINT cap,SQLSMALLINT *len){

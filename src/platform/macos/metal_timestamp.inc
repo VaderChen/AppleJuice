@@ -26,7 +26,7 @@ void MetalGl::timestamp_into(const std::shared_ptr<GraphicsTimestampFuture>& fut
         try{if(completed.status==MTLCommandBufferStatusCompleted)value=metal_timestamp_resolve(sample.samples,sample.index);else value.disjoint=true;}
         catch(const std::exception&){value.disjoint=true;}
         (void)sample.reservation;
-        target->value=value;target->done.store(true,std::memory_order_release);
+        target->value=value;target->done.store(true,std::memory_order_release);target->done.notify_all();
     }];
     // 不在此提交：時間戳隨下一次 Present／GetData（無 DONOTFLUSH）或 flight 額度一起提交，避免每個 End 一個 command buffer。
 }}

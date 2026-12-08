@@ -22,6 +22,10 @@
         return ansi?ansi_to_utf16(read_ansi(memory,address,0x10000)):read_utf16(memory,GuestAddress{address},0x8000);};
     const auto required_text=[&](std::uint64_t address){if(!address)throw LsaStatus{status_invalid_parameter};return text(address);};
     const auto audit_privilege=[&]{return runtime_.token_objects.at(1).has_privilege(21,true);};
+    const auto file_aliases=[&](const security::AccessMapping& mapping){
+        const auto& primary=runtime_.token_objects.at(1);
+        return security::file_sid_aliases(mapping,primary.user.sid,primary.primary_group);
+    };
     const auto token_handle=[&](std::uint64_t handle)->const VirtualToken&{
         try{return token_handle_object(handle,8);}catch(const SecurityDescriptorError& error){throw LsaStatus{error.code==5?status_access_denied:error.code==6?status_invalid_handle:status_invalid_parameter};}};
     const auto client=[&](const VirtualToken& token)->const VirtualToken&{
@@ -51,12 +55,13 @@
         return false;};
     const auto sacl_matches=[&](const security::SecurityDescriptor& sd,const VirtualToken& token,std::uint32_t mask,bool success,const std::array<std::uint32_t,4>& mapping){
         if(!(sd.control&0x10U) || sd.data[2].size()<8)return false;
+        const auto aliases=file_aliases(mapping);
         const auto acl=security::parse_acl(sd.data[2]);
         for(std::size_t i=0;i<acl.offsets.size();++i){
             const auto at=acl.offsets[i],end=i+1<acl.offsets.size()?acl.offsets[i+1]:acl.used;const auto bytes=std::span<const std::uint8_t>(acl.bytes).subspan(at,end-at);
             if(bytes.size()<8 || (bytes[0]!=2 && bytes[0]!=7) || (bytes[1]&8U) || !(bytes[1]&(success?0x40U:0x80U)))continue;
             const auto ace=bytes[0]==2?security::basic_ace(bytes):security::read_ace(bytes);
-            if(security::token_sid_matches(token,ace.sid,false) && (security::mapped_access(ace.mask,mapping)&mask))return true;
+            if(security::token_sid_matches(token,ace.sid,false,false,aliases) && (security::mapped_access(ace.mask,mapping)&mask))return true;
         }
         return false;};
     const auto privilege_list=[&](std::uint64_t address){
@@ -85,7 +90,7 @@
         const auto mapping=security::read_mapping(memory,arg(6));const auto types=object_types(arg(4),u32(5));const auto self=self_sid(arg(1));
         const auto sd=descriptor(arg(0));
         if(!arg(8))throw LsaStatus{status_invalid_parameter};
-        const auto results=security::access_check_list(token,sd,desired,mapping,types,self);
+        const auto results=security::access_check_list(token,sd,desired,mapping,types,self,file_aliases(mapping));
         const auto& privileges=results.front().privileges;const auto needed=static_cast<std::uint32_t>(8+privileges.size()*12);const auto size=memory.load(GuestAddress{arg(8)},32);
         memory.store(GuestAddress{arg(8)},32,needed);
         if(size<needed || !arg(7))throw LsaStatus{nt?status_buffer_small:0xc0000023U};
@@ -110,7 +115,8 @@
         const auto types=by_type?object_types(arg(list_at),u32(length_at)):std::vector<security::ObjectTypeNode>{};
         const auto self=by_type?self_sid(arg(self_at)):std::vector<std::uint8_t>{};
         const auto sd=descriptor(arg(sd_at));
-        const auto results=list?security::access_check_list(token,sd,desired,mapping,types,self):std::vector<security::AccessCheckResult>{security::access_check(token,sd,desired,mapping,types,self)};
+        const auto aliases=file_aliases(mapping);
+        const auto results=list?security::access_check_list(token,sd,desired,mapping,types,self,aliases):std::vector<security::AccessCheckResult>{security::access_check(token,sd,desired,mapping,types,self,aliases)};
         const bool granted=std::all_of(results.begin(),results.end(),[](const auto& item){return !item.error;});
         bool generated=false;
         if(privileged){

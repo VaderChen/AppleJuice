@@ -233,6 +233,12 @@ void WindowsServices::set_file_io_signaled(std::uint64_t handle, bool signaled) 
     if (const auto file = files_.find(handle); file != files_.end()) {
         if (signaled && (file->second.completion_modes & 2))
             return;
+        // 每個檔案物件建立時各自配置 directory，複製控制代碼才共用（FileHandle::directory）：計數為 1 表示沒有其他 handle
+        // 指向同一檔案物件，不必掃描全部檔案。每次同步 ReadFile 呼叫兩次，上萬個 handle 時全表掃描是主要成本。
+        if (file->second.directory && file->second.directory.use_count() == 1) {
+            file->second.io_signaled = signaled;
+            return;
+        }
         for (auto &[id, item] : files_) {
             (void)id;
             if (item.object == file->second.object)
@@ -273,11 +279,14 @@ std::optional<std::uint64_t> WindowsServices::file_io_poll_deadline(const Shared
 }
 void WindowsServices::cancel_file_io(GuestMemory &memory, std::uint64_t handle, std::uint64_t thread,
                                      std::uint64_t overlapped) {
+    // 只有真的取消到要求時才立即輪詢讓它們以 995 完成；沒有符合的要求時，其他 I/O 照常由排程器輪詢完成。
+    // CloseHandle 每次都經過這裡，FH6 這類同時有管線／目錄監看等待處理項的程式原本每次關檔都要全部輪詢一遍。
+    bool cancelled=false;
     for (auto &io : pending_file_io_)
         if ((io.handle == handle || (io.copy && io.source_handle==handle)) && !io.done && (!thread || io.thread == thread) &&
             (!overlapped || io.overlapped == overlapped || io.native_iosb == overlapped))
-            {if(io.copy)io.copy->cancel.store(true,std::memory_order_relaxed);else io.result = {0, 995};}
-    poll_file_io(memory);
+            {if(io.copy)io.copy->cancel.store(true,std::memory_order_relaxed);else io.result = {0, 995};cancelled=true;}
+    if(cancelled)poll_file_io(memory);
 }
 void WindowsServices::complete_file_io(GuestMemory& memory,PendingFileIo& io,std::uint32_t status) {
     const auto unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);

@@ -6,6 +6,10 @@
 
 namespace x64arm {
 struct PcmWaveFile {PcmWaveFormat format;std::span<const std::uint8_t> samples;};
+struct WaveFileChunks {
+    std::span<const std::uint8_t> format,samples;
+    std::optional<std::span<const std::uint8_t>> fact;
+};
 struct PcmWaveStream {PcmWaveFormat format;std::uint64_t offset{},bytes{};};
 // 檔案來源沿用相同格式與 RIFF 規則，只讀 metadata；音訊依需求從既有 HostFile 取樣。
 template<class Read> service_callback::Task<std::optional<PcmWaveStream>> parse_pcm_wave_stream_async(std::uint64_t size,Read read){
@@ -34,20 +38,28 @@ template<class Read> std::optional<PcmWaveStream> parse_pcm_wave_stream(std::uin
     auto task=parse_pcm_wave_stream_async(size,[&](std::uint64_t at,std::span<std::uint8_t> bytes){read(at,bytes);return PcmWaveReadReady{};});
     task.address().resume();return task.take();
 }
-// 所有音效來源共用 RIFF 界線、偶數對齊、格式與完整 frame 驗證。
-inline std::optional<PcmWaveFile> parse_pcm_wave_file(std::span<const std::uint8_t> bytes,bool allow_empty=false){
+// 資源、檔案及記憶體的 WAVE 共用 RIFF 界線與偶數對齊檢查。
+inline std::optional<WaveFileChunks> parse_wave_file_chunks(std::span<const std::uint8_t> bytes){
     if(bytes.size()<12 || riff::word(bytes)!=riff::riff_id || riff::word(bytes.subspan(8))!=0x45564157)return {};
     const auto end=std::uint64_t{riff::word(bytes.subspan(4))}+8;if(end<12 || end>bytes.size())return {};
-    std::optional<PcmWaveFormat> format;std::optional<std::span<const std::uint8_t>> samples;
+    std::optional<std::span<const std::uint8_t>> format,samples,fact;
     try{for(std::uint64_t at=12;at<end;){
         const auto chunk=riff::chunk(bytes.subspan(static_cast<std::size_t>(at)),at,end);
         const auto data=bytes.subspan(static_cast<std::size_t>(chunk.data),chunk.size);
-        if(chunk.id==0x20746d66){if(format)return {};format=parse_pcm_wave_format(data,true,true);if(!format)return {};}
+        if(chunk.id==0x20746d66){if(format)return {};format=data;}
         else if(chunk.id==0x61746164){if(samples)return {};samples=data;}
+        else if(chunk.id==0x74636166 && !fact)fact=data;
         at=chunk.next;
     }}catch(const std::invalid_argument&){return {};}
-    if(!format || !samples || (!allow_empty && samples->empty()) || samples->size()%format->align)return {};
-    return PcmWaveFile{*format,*samples};
+    if(!format || !samples)return {};
+    return WaveFileChunks{*format,*samples,fact};
+}
+inline std::optional<PcmWaveFile> parse_pcm_wave_file(std::span<const std::uint8_t> bytes,bool allow_empty=false){
+    const auto wave=parse_wave_file_chunks(bytes);
+    if(!wave || (!allow_empty && wave->samples.empty()))return {};
+    const auto format=parse_pcm_wave_format(wave->format,true,true);
+    if(!format || wave->samples.size()%format->align)return {};
+    return PcmWaveFile{*format,wave->samples};
 }
 inline std::optional<std::vector<std::uint8_t>> encode_pcm_wave_file(const PcmWaveFormat& format,std::span<const std::uint8_t> samples){
     const unsigned format_size=format.floating?18:16,header_size=format.floating?58:44;

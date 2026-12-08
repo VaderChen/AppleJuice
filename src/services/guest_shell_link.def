@@ -1,0 +1,4 @@
+LIBRARY applejuice-shell-link.dll
+EXPORTS
+    DllGetClassObject
+    DllCanUnloadNow

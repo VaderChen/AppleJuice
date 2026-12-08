@@ -10,15 +10,17 @@ MetalGl::FeedbackVertex feedback_mix(const MetalGl::FeedbackVertex& a,const Meta
 }
 // 第 plane 個剪裁面的有號距離（≥0 在內）：前 6 個為 x+w、w−x、y+w、w−y、z+w、w−z，之後是已啟用的使用者剪裁面（眼座標）。
 using UserClipPlanes=std::vector<std::array<double,4>>;
-double clip_distance(const MetalGl::FeedbackVertex& v,unsigned plane,const UserClipPlanes& user){
+double clip_distance(const MetalGl::FeedbackVertex& v,unsigned plane,const UserClipPlanes& user,bool zero_depth){
     if(plane>=6){const auto& p=user[plane-6];return p[0]*v.eye[0]+p[1]*v.eye[1]+p[2]*v.eye[2]+p[3]*v.eye[3];}
-    const double value=v.clip[plane/2];return plane%2?v.clip[3]-value:v.clip[3]+value;
+    const double value=v.clip[plane/2];
+    if(plane==4 && zero_depth)return value;
+    return plane%2?v.clip[3]-value:v.clip[3]+value;
 }
-std::vector<MetalGl::FeedbackVertex> clip_feedback_polygon(std::vector<MetalGl::FeedbackVertex> polygon,const UserClipPlanes& user){
+std::vector<MetalGl::FeedbackVertex> clip_feedback_polygon(std::vector<MetalGl::FeedbackVertex> polygon,const UserClipPlanes& user,bool zero_depth){
     for(unsigned plane=0;plane<6+user.size() && !polygon.empty();++plane){
         std::vector<MetalGl::FeedbackVertex> kept;
         for(std::size_t i=0;i<polygon.size();++i){
-            const auto& a=polygon[i];const auto& b=polygon[(i+1)%polygon.size()];const double da=clip_distance(a,plane,user),db=clip_distance(b,plane,user);
+            const auto& a=polygon[i];const auto& b=polygon[(i+1)%polygon.size()];const double da=clip_distance(a,plane,user,zero_depth),db=clip_distance(b,plane,user,zero_depth);
             if(da>=0)kept.push_back(a);
             if((da>=0)!=(db>=0))kept.push_back(feedback_mix(a,b,da/(da-db)));
         }
@@ -26,10 +28,10 @@ std::vector<MetalGl::FeedbackVertex> clip_feedback_polygon(std::vector<MetalGl::
     }
     return polygon;
 }
-bool clip_feedback_line(MetalGl::FeedbackVertex& a,MetalGl::FeedbackVertex& b,const UserClipPlanes& user){
+bool clip_feedback_line(MetalGl::FeedbackVertex& a,MetalGl::FeedbackVertex& b,const UserClipPlanes& user,bool zero_depth){
     double t0=0,t1=1;
     for(unsigned plane=0;plane<6+user.size();++plane){
-        const double da=clip_distance(a,plane,user),db=clip_distance(b,plane,user);
+        const double da=clip_distance(a,plane,user,zero_depth),db=clip_distance(b,plane,user,zero_depth);
         if(da<0 && db<0)return false;
         if(da<0)t0=std::max(t0,da/(da-db));else if(db<0)t1=std::min(t1,da/(da-db));
     }
@@ -38,8 +40,10 @@ bool clip_feedback_line(MetalGl::FeedbackVertex& a,MetalGl::FeedbackVertex& b,co
 }
 }
 std::array<double,4> MetalGl::window_coordinates(const std::array<double,4>& c)const{
-    const auto& v=state_.viewport;const auto& range=state_.depth_range;const double w=c[3]!=0?c[3]:1;
-    return {(c[0]/w+1)*v[2]/2+v[0],(c[1]/w+1)*v[3]/2+v[1],(range[1]-range[0])/2*(c[2]/w)+(range[0]+range[1])/2,c[3]};
+    const auto& v=state_.viewports[0].box;const auto& range=state_.viewports[0].depth;const double w=c[3]!=0?c[3]:1;
+    const double y=state_.clip_control&gl_clip_upper_origin?-c[1]:c[1];
+    const double depth=state_.clip_control&gl_clip_zero_depth?c[2]/w:(c[2]/w+1)*0.5;
+    return {(c[0]/w+1)*v[2]/2+v[0],(y/w+1)*v[3]/2+v[1],std::lerp(range[0],range[1],depth),c[3]};
 }
 void MetalGl::select_hit(double z){
     z=std::clamp(z,0.0,1.0);
@@ -79,7 +83,7 @@ void MetalGl::raster_feedback(unsigned token){
     if(type>=0x0603)feedback_values({state_.raster_texcoord[0],state_.raster_texcoord[1],state_.raster_texcoord[2],state_.raster_texcoord[3]});
 }
 void MetalGl::feedback_primitive(){
-    const bool select=state_.render_mode==0x1c02;
+    const bool select=state_.render_mode==0x1c02,zero_depth=state_.clip_control&gl_clip_zero_depth;
     const auto& mv=matrices_[0].back();const auto& projection=matrices_[1].back();
     // 回饋的色彩型別需要光照後顏色：與 fixed_gl.metal 相同的光源陣列、法線矩陣與旗標。
     const bool lit=!select && feedback_.type>=0x0602 && state_.enabled.contains(0xb50);
@@ -87,30 +91,33 @@ void MetalGl::feedback_primitive(){
     if(lit){
         std::copy(state_.lights.begin(),state_.lights.end(),lights.begin());lights[8].ambient=state_.light_model_ambient;
         lights[8].spot={state_.light_model_local?1.F:0.F,state_.light_model_two_side?1.F:0.F,state_.light_model_color_control==0x81fa?1.F:0.F,0};
-        normal=normal_matrix(mv);for(unsigned i=0;i<8;++i)if(state_.enabled.contains(0x4000+i))mask|=1U<<i;
+        normal=fixed_normal_matrix(mv,state_.enabled.contains(gl_rescale_normal));
+        for(unsigned i=0;i<8;++i)if(state_.enabled.contains(0x4000+i))mask|=1U<<i;
     }
     UserClipPlanes user;for(unsigned i=0;i<max_clip_planes;++i)if(state_.enabled.contains(0x3000+i))user.push_back(state_.clip_planes[i]);
     std::vector<FeedbackVertex> v;v.reserve(vertices_.size());
+    const bool clamp=gl_vertex_clamp_enabled();
     for(const auto& source:vertices_){
         FeedbackVertex f;const auto eye=transform(mv,source.position);const auto clip=transform(projection,eye);for(unsigned c=0;c<4;++c){f.clip[c]=clip[c];f.eye[c]=eye[c];}
-        if(lit)f.color=light_vertex(source.normal,source.ambient,source.diffuse,source.specular,source.emission,source.shininess[0],eye,normal,lights,state_.enabled.contains(0xba1),mask);
-        else for(unsigned c=0;c<4;++c)f.color[c]=std::clamp(source.color[c],0.F,1.F);
+        if(lit)f.color=light_vertex(source.normal,source.ambient,source.diffuse,source.specular,source.emission,source.shininess[0],eye,normal,lights,state_.enabled.contains(0xba1),mask,clamp);
+        else f.color=clamp?clamp_rgba(source.color):source.color;
         f.texcoord=source.texcoord;v.push_back(f);
     }
     const auto point=[&](const FeedbackVertex& p){
-        for(unsigned plane=0;plane<6+user.size();++plane)if(clip_distance(p,plane,user)<0)return;
+        for(unsigned plane=0;plane<6+user.size();++plane)if(clip_distance(p,plane,user,zero_depth)<0)return;
         if(select)select_hit(window_coordinates(p.clip)[2]);else{feedback_values({0x0701});feedback_vertex(p);}
     };
     // GL_LINE_TOKEN 0x0702；線段樣式重新開始的第一段為 GL_LINE_RESET_TOKEN 0x0707。
     const auto line=[&](FeedbackVertex a,FeedbackVertex b,bool reset){
-        if(!clip_feedback_line(a,b,user))return;
+        if(!clip_feedback_line(a,b,user,zero_depth))return;
         if(select){select_hit(window_coordinates(a.clip)[2]);select_hit(window_coordinates(b.clip)[2]);}
         else{feedback_values({reset?double{0x0707}:double{0x0702}});feedback_vertex(a);feedback_vertex(b);}
     };
     const auto polygon=[&](std::vector<FeedbackVertex> p){
-        const auto clipped=clip_feedback_polygon(std::move(p),user);if(clipped.size()<3)return;
+        const auto clipped=clip_feedback_polygon(std::move(p),user,zero_depth);if(clipped.size()<3)return;
         if(state_.enabled.contains(0xb44)){
             double area=0;for(std::size_t i=0;i<clipped.size();++i){const auto a=window_coordinates(clipped[i].clip),b=window_coordinates(clipped[(i+1)%clipped.size()].clip);area+=a[0]*b[1]-b[0]*a[1];}
+            if(state_.clip_control&gl_clip_upper_origin)area=-area;
             const bool front=(area>0)==(state_.front_face==0x901);
             if(state_.cull_face==0x408 || (state_.cull_face==0x405 && !front) || (state_.cull_face==0x404 && front))return;
         }
@@ -118,19 +125,24 @@ void MetalGl::feedback_primitive(){
         if(select){for(const auto& p2:clipped)select_hit(window_coordinates(p2.clip)[2]);return;}
         feedback_values({0x0703,static_cast<double>(clipped.size())});for(const auto& p2:clipped)feedback_vertex(p2);
     };
-    const auto n=v.size();
-    switch(primitive_){
-    case 0:for(const auto& p:v)point(p);break;
-    case 1:for(std::size_t i=0;i+1<n;i+=2)line(v[i],v[i+1],true);break;
-    case 2:case 3:for(std::size_t i=1;i<n;++i)line(v[i-1],v[i],i==1);if(primitive_==2 && n>2)line(v[n-1],v[0],false);break;
-    case 4:for(std::size_t i=0;i+2<n;i+=3)polygon({v[i],v[i+1],v[i+2]});break;
-    case 5:for(std::size_t i=2;i<n;++i)polygon(i%2?std::vector<FeedbackVertex>{v[i-1],v[i-2],v[i]}:std::vector<FeedbackVertex>{v[i-2],v[i-1],v[i]});break;
-    case 6:for(std::size_t i=2;i<n;++i)polygon({v[0],v[i-1],v[i]});break;
-    case 7:for(std::size_t i=0;i+3<n;i+=4)polygon({v[i],v[i+1],v[i+2],v[i+3]});break;
-    case 8:for(std::size_t i=2;i+1<n;i+=2)polygon({v[i-2],v[i-1],v[i+1],v[i]});break;
-    case 9:if(n>=3)polygon(v);break;
-    default:break;
-    }
+    const bool flat=state_.shade_model==0x1d00,last=state_.provoking_vertex==gl_last_vertex_convention;
+    unsigned lines=0;
+    gl_visit_primitives(primitive_,0,static_cast<unsigned>(v.size()),last,
+        [&](std::span<const unsigned> corners,unsigned provoking){
+            const auto vertex=[&](unsigned i){
+                auto copy=v[i];
+                if(flat)copy.color=v[provoking].color;
+                return copy;
+            };
+            if(corners.size()==1)point(vertex(corners[0]));
+            else if(corners.size()==2)line(vertex(corners[0]),vertex(corners[1]),primitive_==1 || lines++==0);
+            else{
+                std::vector<FeedbackVertex> vertices;
+                vertices.reserve(corners.size());
+                for(unsigned i:corners)vertices.push_back(vertex(i));
+                polygon(std::move(vertices));
+            }
+        });
 }
 std::uint64_t MetalGl::select_feedback(GlOperation op,std::span<const std::uint64_t> a,std::span<std::uint8_t> output){
     const auto u=[&](unsigned i){return static_cast<unsigned>(a[i]);};const bool select=state_.render_mode==0x1c02;

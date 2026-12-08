@@ -144,6 +144,7 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"shlwapi.dll","#191","shlwapi.dll","SHMessageBoxCheckW"},
     {"shlwapi.dll","#388","shlwapi.dll","ShellMessageBoxW"},
     {"uxtheme.dll","#61","uxtheme.dll","OpenThemeDataEx"},
+    {"mfplat.dll","MFCreateGuid","ole32.dll","CoCreateGuid"},
     // 即時工作佇列與 Media Foundation 共用同一組佇列、完成埠、計時器與 COM 結果。
     // 右側是實際處理呼叫的服務，含 x86 的 64 位元工作鍵與逾時參數描述。
     {"rtworkq.dll","RtwqAddPeriodicCallback","mfplat.dll","MFAddPeriodicCallback"},
@@ -283,6 +284,8 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"propsys.dll","PSCreatePropertyStoreFromObject","internal-propsys-memstore","GuestPSCreatePropertyStoreFromObject"},
     {"propsys.dll","PSCreatePropertyStoreFromPropertySetStorage","internal-propsys-memstore","GuestPSCreatePropertyStoreFromPropertySetStorage"},
     {"mfplat.dll","CreatePropertyStore","internal-propsys-memstore","GuestMFCreatePropertyStore"},
+    {"mfplat.dll","PropVariantFromStream","internal-propsys-memstore","GuestMFPropVariantFromStream"},
+    {"mfplat.dll","PropVariantToStream","internal-propsys-memstore","GuestMFPropVariantToStream"},
     {"mf.dll","CreateNamedPropertyStore","internal-propsys-memstore","GuestMFCreateNamedPropertyStore"},
     {"propsys.dll","PSGetPropertyFromPropertyStorage","internal-propsys-memstore","GuestPSGetPropertyFromPropertyStorage"},
     {"propsys.dll","PSGetNamedPropertyFromPropertyStorage","internal-propsys-memstore","GuestPSGetNamedPropertyFromPropertyStorage"},
@@ -340,6 +343,90 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     COMCTL_NAMED_ENTRY(6, CreateStatusWindowA)
     COMCTL_NAMED_ENTRY(7, CreateToolbar)
     COMCTL_NAMED_ENTRY(16, CreateUpDownControl)
+#define COMCTL_V6_EXPORT(name) {"comctl32_v6.dll",#name,"comctl32.dll",#name},
+#define COMCTL_V6_ORDINAL(ordinal,name) {"comctl32_v6.dll","#" #ordinal,"comctl32.dll",#name}, COMCTL_V6_EXPORT(name)
+    COMCTL_V6_ORDINAL(8, CreateMappedBitmap)
+    COMCTL_V6_ORDINAL(13, MakeDragList)
+    COMCTL_V6_ORDINAL(14, LBItemFromPt)
+    COMCTL_V6_ORDINAL(15, DrawInsert)
+    COMCTL_V6_ORDINAL(17, InitCommonControls)
+    COMCTL_V6_ORDINAL(344, TaskDialog)
+    COMCTL_V6_ORDINAL(345, TaskDialogIndirect)
+    COMCTL_V6_ORDINAL(380, LoadIconMetric)
+    COMCTL_V6_ORDINAL(381, LoadIconWithScaleDown)
+    COMCTL_V6_ORDINAL(410, SetWindowSubclass)
+    COMCTL_V6_ORDINAL(411, GetWindowSubclass)
+    COMCTL_V6_ORDINAL(412, RemoveWindowSubclass)
+    COMCTL_V6_ORDINAL(413, DefSubclassProc)
+#undef COMCTL_V6_ORDINAL
+    COMCTL_V6_EXPORT(InitCommonControlsEx)
+    COMCTL_V6_EXPORT(DllGetVersion)
+    COMCTL_V6_EXPORT(DrawShadowText)
+    COMCTL_V6_EXPORT(CreatePropertySheetPage)
+    COMCTL_V6_EXPORT(CreatePropertySheetPageA)
+    COMCTL_V6_EXPORT(CreatePropertySheetPageW)
+    COMCTL_V6_EXPORT(DestroyPropertySheetPage)
+    COMCTL_V6_EXPORT(PropertySheet)
+    COMCTL_V6_EXPORT(PropertySheetA)
+    COMCTL_V6_EXPORT(PropertySheetW)
+    COMCTL_V6_EXPORT(RegisterClassNameW)
+    COMCTL_V6_EXPORT(GetMUILanguage)
+    COMCTL_V6_EXPORT(InitMUILanguage)
+    COMCTL_V6_EXPORT(InitializeFlatSB)
+    COMCTL_V6_EXPORT(UninitializeFlatSB)
+    COMCTL_V6_EXPORT(FlatSB_EnableScrollBar)
+    COMCTL_V6_EXPORT(FlatSB_GetScrollInfo)
+    COMCTL_V6_EXPORT(FlatSB_GetScrollPos)
+    COMCTL_V6_EXPORT(FlatSB_GetScrollProp)
+    COMCTL_V6_EXPORT(FlatSB_GetScrollRange)
+    COMCTL_V6_EXPORT(FlatSB_SetScrollInfo)
+    COMCTL_V6_EXPORT(FlatSB_SetScrollPos)
+    COMCTL_V6_EXPORT(FlatSB_SetScrollProp)
+    COMCTL_V6_EXPORT(FlatSB_SetScrollRange)
+    COMCTL_V6_EXPORT(FlatSB_ShowScrollBar)
+    COMCTL_V6_EXPORT(HIMAGELIST_QueryInterface)
+#define COMCTL_V6_IMAGE(name) COMCTL_V6_EXPORT(ImageList_##name)
+    COMCTL_V6_IMAGE(Add)
+    COMCTL_V6_IMAGE(AddIcon)
+    COMCTL_V6_IMAGE(AddMasked)
+    COMCTL_V6_IMAGE(BeginDrag)
+    COMCTL_V6_IMAGE(Copy)
+    COMCTL_V6_IMAGE(Create)
+    COMCTL_V6_IMAGE(Destroy)
+    COMCTL_V6_IMAGE(DragEnter)
+    COMCTL_V6_IMAGE(DragLeave)
+    COMCTL_V6_IMAGE(DragMove)
+    COMCTL_V6_IMAGE(DragShowNolock)
+    COMCTL_V6_IMAGE(Draw)
+    COMCTL_V6_IMAGE(DrawEx)
+    COMCTL_V6_IMAGE(DrawIndirect)
+    COMCTL_V6_IMAGE(Duplicate)
+    COMCTL_V6_IMAGE(EndDrag)
+    COMCTL_V6_IMAGE(GetBkColor)
+    COMCTL_V6_IMAGE(GetDragImage)
+    COMCTL_V6_IMAGE(GetFlags)
+    COMCTL_V6_IMAGE(GetIcon)
+    COMCTL_V6_IMAGE(GetIconSize)
+    COMCTL_V6_IMAGE(GetImageCount)
+    COMCTL_V6_IMAGE(GetImageInfo)
+    COMCTL_V6_IMAGE(GetImageRect)
+    COMCTL_V6_IMAGE(LoadImage)
+    COMCTL_V6_IMAGE(LoadImageA)
+    COMCTL_V6_IMAGE(LoadImageW)
+    COMCTL_V6_IMAGE(Merge)
+    COMCTL_V6_IMAGE(Read)
+    COMCTL_V6_IMAGE(Remove)
+    COMCTL_V6_IMAGE(Replace)
+    COMCTL_V6_IMAGE(ReplaceIcon)
+    COMCTL_V6_IMAGE(SetBkColor)
+    COMCTL_V6_IMAGE(SetDragCursorImage)
+    COMCTL_V6_IMAGE(SetFilter)
+    COMCTL_V6_IMAGE(SetFlags)
+    COMCTL_V6_IMAGE(SetIconSize)
+    COMCTL_V6_IMAGE(SetImageCount)
+    COMCTL_V6_IMAGE(SetOverlayImage)
+#undef COMCTL_V6_IMAGE
+#undef COMCTL_V6_EXPORT
     {"comctl32_v6.dll","CreateToolbarEx","comctl32.dll","CreateToolbarEx"},
     COMCTL_NAMED_ENTRY(320, DSA_Create)
     COMCTL_NAMED_ENTRY(321, DSA_Destroy)
@@ -1898,6 +1985,7 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"evr.dll","MFGetStrideForBitmapInfoHeader","mfplat.dll","MFGetStrideForBitmapInfoHeader"},
     {"evr.dll","MFGetPlaneSize","mfplat.dll","MFGetPlaneSize"},
     {"evr.dll","MFGetUncompressedVideoFormat","mfplat.dll","MFGetUncompressedVideoFormat"},
+    {"evr.dll","MFInitVideoFormat","mfplat.dll","MFInitVideoFormat"},
     {"evr.dll","MFCreateVideoMediaTypeFromBitMapInfoHeader","mfplat.dll","MFCreateVideoMediaTypeFromBitMapInfoHeader"},
     {"evr.dll","MFCreateVideoMediaTypeFromVideoInfoHeader2","mfplat.dll","MFCreateVideoMediaTypeFromVideoInfoHeader2"},
     {"evr.dll","MFConvertColorInfoFromDXVA","mfplat.dll","MFConvertColorInfoFromDXVA"},

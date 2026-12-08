@@ -83,6 +83,7 @@ public:
             (void)key;const auto profile=[record->native capture].extendedGamepad;
             if(!profile)continue;
             auto value=gamepad_profile(profile);value.device=record->id;value.rumble=motors(record->native);
+            if(NSString* vendor=record->native.vendorName)value.name=vendor.UTF8String;
             for(unsigned i=0;i<2;++i)if(record->motors[i].interrupted->exchange(false)){
                 const auto speed=record->motors[i].speed;record->motors[i].player=nil;
                 if(speed)(void)record->motors[i].set(record->native,i,speed);

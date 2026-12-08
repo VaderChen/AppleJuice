@@ -1,4 +1,5 @@
 #include "x64arm/windows_services.hpp"
+#include "visible_processors.hpp"
 #include "x64arm/unicode.hpp"
 #include "x64arm/gpu_memory.hpp"
 #include "virtual_firmware.hpp"
@@ -90,7 +91,7 @@ WmiRow video_controller_row(const std::array<std::uint32_t,5>& mode,std::uint64_
     char timestamp[32];std::snprintf(timestamp,sizeof timestamp,"%04d%02u%02u%02lld%02lld%02lld.000000+000",static_cast<int>(date.year()),static_cast<unsigned>(date.month()),static_cast<unsigned>(date.day()),static_cast<long long>(time_of_day.hours().count()),static_cast<long long>(time_of_day.minutes().count()),static_cast<long long>(time_of_day.seconds().count()));
     row[u"DRIVERDATE"]=string_value(utf8_to_utf16(timestamp),101);return row;
 }
-std::optional<std::vector<WmiRow>> rows(std::u16string name,const GuestMemory& memory,const std::u16string& name_space,std::span<const std::uint8_t> firmware,const ProcessorInformation& cpu,const std::array<std::uint32_t,5>& display,std::uint64_t gpu_memory){
+std::optional<std::vector<WmiRow>> rows(std::u16string name,const GuestMemory& memory,const std::u16string& name_space,std::span<const std::uint8_t> firmware,const ProcessorInformation& cpu,unsigned cores,const std::array<std::uint32_t,5>& display,std::uint64_t gpu_memory){
     name=key(std::move(name));WmiRow row;
     if(name_space==u"ROOT\\WMI"){
         if(name==u"MSSMBIOS_RAWSMBIOSTABLES"){
@@ -109,7 +110,7 @@ std::optional<std::vector<WmiRow>> rows(std::u16string name,const GuestMemory& m
         {u"DEVICEID",string_value(u"CPU0")},{u"NAME",string_value(utf8_to_utf16(cpu.name))},
         {u"MANUFACTURER",string_value(utf8_to_utf16(cpu.manufacturer))},{u"ARCHITECTURE",number_value(9,18)},
         {u"ADDRESSWIDTH",number_value(64,18)},{u"DATAWIDTH",number_value(64,18)},
-        {u"NUMBEROFCORES",number_value(memory.processor_count())},{u"NUMBEROFENABLEDCORE",number_value(memory.processor_count())},
+        {u"NUMBEROFCORES",number_value(cores)},{u"NUMBEROFENABLEDCORE",number_value(cores)},
         {u"NUMBEROFLOGICALPROCESSORS",number_value(memory.processor_count())},{u"SOCKETDESIGNATION",string_value(utf8_to_utf16(cpu.socket))},
         {u"MAXCLOCKSPEED",cpu.maximum_mhz?number_value(cpu.maximum_mhz):WmiValue{1,19,0,{}}},
         {u"CURRENTCLOCKSPEED",cpu.nominal_mhz?number_value(cpu.nominal_mhz):WmiValue{1,19,0,{}}},
@@ -301,7 +302,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_wmi(GuestState& state,Guest
             if(!result){
                 const auto root_info=filesystem_.information("C:\\");
                 const auto cpu=guest_processor_information(memory);
-                const auto firmware=virtual_firmware::smbios(memory.processor_count(),installed_physical_memory(memory),root_info.metadata.id^(root_info.metadata.device<<32),cpu);
+                const auto firmware=virtual_firmware::smbios(memory.processor_count(),installed_physical_memory(memory),root_info.metadata.id^(root_info.metadata.device<<32),cpu,visible_processors(runtime_.processor_count,x86_).slots);
                 std::array<std::uint32_t,5> display{};
                 if(class_name==u"WIN32_VIDEOCONTROLLER"){
                     const auto native=native_gui_?native_gui_->current_display_mode():std::optional<GuiDisplayMode>{};const auto& monitors=gui_monitors();
@@ -309,7 +310,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_wmi(GuestState& state,Guest
                         display={monitor.primary && native?native->width:static_cast<std::uint32_t>(monitor.rect[2]-monitor.rect[0]),monitor.primary && native?native->height:static_cast<std::uint32_t>(monitor.rect[3]-monitor.rect[1]),32,monitor.primary && native?(native->refresh_numerator+native->refresh_denominator/2)/std::max(1U,native->refresh_denominator):monitor.refresh,native?native->scanline:0U};}
                     if(gui_.display_mode)std::copy(gui_.display_mode->begin(),gui_.display_mode->end(),display.begin());
                 }
-                const auto data=rows(class_name,memory,current.name_space,firmware,cpu,display,gpu_memory_stats().limit);
+                const auto data=rows(class_name,memory,current.name_space,firmware,cpu,visible_processors(runtime_.processor_count,x86_).slots,display,gpu_memory_stats().limit);
                 if(std::getenv("X64ARM_TRACE_WMI"))std::fprintf(stderr,"[wmi] query namespace=%s class=%s rows=%lld\n",utf16_to_utf8(current.name_space).c_str(),utf16_to_utf8(class_name).c_str(),data?static_cast<long long>(data->size()):-1LL);
                 if(!data)result=0x80041010U;
                 else {WmiObject value;value.kind=enumerator;value.rows=*data;

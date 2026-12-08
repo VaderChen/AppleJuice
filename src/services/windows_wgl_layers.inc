@@ -5,7 +5,7 @@
 // wglCreateLayerContext 與 wglCreateContext 共用建立流程（主平面 0）；wglCopyContext 依 glPushAttrib 位元複製狀態群組。
 if(symbol=="wglDescribeLayerPlane"){
     // (hdc, iPixelFormat, iLayerPlane, nBytes, plpd)
-    if(!dc_window(arg(0))){last_error_=6;return finish(0);}if(n(1)!=1){last_error_=2000;return finish(0);}
+    if(!dc_window(arg(0))){last_error_=6;return finish(0);}if(!window_formats().contains(d(1))){last_error_=2000;return finish(0);}
     last_error_=87;return finish(0);
 }
 if(symbol=="wglSetLayerPaletteEntries" || symbol=="wglGetLayerPaletteEntries" || symbol=="wglRealizeLayerPalette"){
@@ -17,6 +17,9 @@ if(symbol=="wglCopyContext"){
     // (hglrcSrc, hglrcDst, mask)：兩者都必須是本程序的 context；GL_ALL_ATTRIB_BITS 只取低 20 位元。
     const auto source=opengl_.contexts.find(arg(0)),target=opengl_.contexts.find(arg(1));
     if(source==opengl_.contexts.end() || target==opengl_.contexts.end()){last_error_=6;return finish(0);}
+    const auto* source_reset=source->second.native->reset_state();
+    const auto* target_reset=target->second.native->reset_state();
+    if((source_reset && source_reset->lost()) || (target_reset && target_reset->lost())){last_error_=31;return finish(0);}
     if(source==target)return finish(1);
     const auto mask=d(2)&0xfffffU;
     try{if(!target->second.native->copy_state(*source->second.native,mask)){last_error_=50;return finish(0);}}catch(const std::bad_alloc&){last_error_=8;return finish(0);}

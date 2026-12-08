@@ -2,6 +2,8 @@
 #include "x64arm/registry_store.hpp"
 #include "processor_registry.hpp"
 #include "vc_runtime_registry.hpp"
+#include "directx_registry.hpp"
+#include "x64arm/gpu_memory.hpp"
 #include "x64arm/windows_security_attributes.hpp"
 #include "x64arm/unicode.hpp"
 #include "registry_native_status.hpp"
@@ -25,6 +27,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_registry(GuestState& sta
     const auto finish=[&](std::uint32_t status){arg.return_to(state,status);return std::optional<std::uint32_t>{};};
     if(symbol=="NtClose"){
         if(const auto flags=runtime_.handle_flags.find(arg(0));flags!=runtime_.handle_flags.end() && (flags->second&2U))return finish(0xc0000235U);
+        // 本程序執行緒 handle（NtOpenThread／OpenThread 建立）：與 CloseHandle 的同一分支相同，只移除 handle 表與授與權限，不經客體回呼。
+        // 保護層以直接 syscall 開啟、查詢、關閉執行緒（FH6 每秒數百次），回呼往返使協調者無法本地完成。其他 handle 種類照舊。
+        if(!registry.handles.contains(arg(0)) && !files_.contains(arg(0)) && !runtime_.wait_objects.contains(arg(0)) &&
+           runtime_.process_thread_handles.erase(arg(0))){
+            runtime_.thread_handle_access.erase(arg(0));runtime_.handle_flags.erase(arg(0));return finish(0);
+        }
+        // 登錄 handle 的關閉會處理變更通知（設定事件）：協調者本地完成時交回完整路徑。
+        if(local_plain_service_ && registry.handles.contains(arg(0)))throw LocalServiceRefused{};
         if(registry.handles.erase(arg(0))){close_registry_ktm(arg(0));runtime_.handle_flags.erase(arg(0));if(!app_hives_.empty())release_app_hives();poll_registry_notifications(false,{},0,&memory);return finish(0);}
         start_callbacks(state,memory,{{resolve("internal-nt-file","CloseHandle").value,{arg(0)}}},Continuation::NtCloseResult);return std::nullopt;
     }
@@ -54,6 +64,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_registry(GuestState& sta
         restore_app_hives(registry);
         refresh_processor_registry(registry,memory.processor_count(),guest_processor_information(memory));
         refresh_vc_runtime_registry(registry);
+        refresh_directx_registry(registry,gpu_memory_budget(true).budget);
         poll_registry_notifications(false,{},0,&memory);
     }
     initialize_registry_views(registry);

@@ -33,6 +33,8 @@ inline constexpr std::uint64_t date_filetime=UINT64_C(0x01dd5525a1578000);
 inline constexpr std::uint64_t version_number=UINT64_C(1)<<32;
 // DXGI、DXCore 與 D3D12 使用相同的虛擬配接器 LUID。
 inline constexpr std::uint64_t adapter_luid=0x78363461;
+// HKLM\SOFTWARE\Microsoft\DirectX 下的配接器子鍵名稱（Windows 為每個配接器配一個 GUID）；固定值讓各程序看到同一鍵。
+inline constexpr std::u16string_view directx_adapter_key=u"{78363461-6a1e-4b3a-9f1d-1c6d3e4b0001}";
 // 沿用 D3D9 已公開的第一個輸出識別碼。各 DirectDraw 輸出的 Data1 使用同一基底和穩定的 DISPLAY 序號。
 inline constexpr std::array<std::uint8_t,16> directdraw_identifier(std::uint32_t display_number) {
     std::array<std::uint8_t,16> guid{0,0,0,0,0xd4,0x64,0x6d,0x42,0xae,0x8d,0xad,0x01,0x47,0xf4,0x27,0x5c};

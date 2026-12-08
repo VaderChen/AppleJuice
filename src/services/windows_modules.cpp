@@ -1,3 +1,5 @@
+#include "callback_return_sites.hpp"
+#include "visible_processors.hpp"
 #include "crt_file_modes.hpp"
 #include "crt_lowio_exports.hpp"
 #include "crt_ctype_tables.hpp"
@@ -132,6 +134,8 @@ struct BuiltinImage {
     std::map<std::string,std::uint32_t> names;
     std::map<std::uint32_t,std::uint32_t> ordinals;
     std::map<std::uint32_t,std::string> forwarders;
+    struct ReturnSite {callback_return_sites::Kind kind;std::uint64_t site,target;};
+    std::vector<ReturnSite> return_sites;
 };
 struct BuiltinSystemCall {
     std::uint32_t id{};
@@ -545,7 +549,19 @@ BuiltinImage builtin_headers(std::uint64_t base,std::string_view name,bool x86,s
     // 無副作用入口與間接尾跳躍；x86 仍使用 16-byte 槽。
     const std::size_t stride=x86 && version_fields.empty()?16:32;
     const auto after_exports=code+assigned.size()*stride;
-    const auto code_end=(after_exports+(module_entry?5U:0U)+4095)&~std::size_t{4095};
+    // 回呼與執行緒常式的返回跳板（callback_return_sites.hpp）：放在匯出槽與模組進入點之後，
+    // 間接跳到引擎回呼頁的同一入口；x86_transition 是回呼頁 +0xf8。
+    const auto callback_page=x86_transition-0xf8;
+    std::vector<std::pair<callback_return_sites::Kind,std::uint64_t>> return_targets;
+    if(!assigned.empty() && name=="ntdll.dll"){
+        // 回呼返回、執行緒初始 RIP（RtlUserThreadStart 的角色）與內部工作執行緒的起始位址（執行緒池工作者常式的角色）。
+        return_targets.emplace_back(callback_return_sites::Kind::Callback,callback_page);
+        return_targets.emplace_back(callback_return_sites::Kind::ThreadStart,callback_page+0x40);
+        return_targets.emplace_back(callback_return_sites::Kind::WorkerStart,callback_page+0x40);
+    }
+    if(!assigned.empty() && name=="kernel32.dll")return_targets.emplace_back(callback_return_sites::Kind::Thread,callback_page+0x30);
+    const auto return_sites_at=(after_exports+(module_entry?5U:0U)+15)&~std::size_t{15};
+    const auto code_end=((return_targets.empty()?after_exports+(module_entry?5U:0U):return_sites_at+return_targets.size()*16)+4095)&~std::size_t{4095};
     // 採 PE 的程式碼、可寫資料、資源順序，資料位於程式碼之後，資源保留獨立唯讀頁。
     const auto writable=pointer_rva?pointer_rva:code_end;
     if(writable<code_end)throw ModuleError(8,"內建 DLL 程式區段超過可寫資料配置");
@@ -568,6 +584,14 @@ BuiltinImage builtin_headers(std::uint64_t base,std::string_view name,bool x86,s
         const auto delta=static_cast<std::int64_t>(module_entry)-static_cast<std::int64_t>(base+after_exports+5);
         if(delta<INT32_MIN || delta>INT32_MAX)throw ModuleError(8,"內建 DLL 進入點超出相對跳躍範圍");
         put(optional+16,4,after_exports);bytes[after_exports]=0xe9;put(after_exports+1,4,static_cast<std::uint32_t>(delta));
+    }
+    for(std::size_t i=0;i<return_targets.size();++i){
+        // jmp [rip+0]／jmp [abs32]，目標存在指令之後；與一般匯出槽相同的唯讀間接尾跳躍。
+        const auto at=return_sites_at+i*16;
+        bytes[at]=0xff;bytes[at+1]=0x25;
+        if(x86){put(at+2,4,base+at+6);put(at+6,4,return_targets[i].second);}
+        else {put(at+2,4,0);put(at+6,8,return_targets[i].second);}
+        result.return_sites.push_back({return_targets[i].first,base+at,return_targets[i].second});
     }
     put(optional+(x86?28:24),x86?4:8,base);put(optional+32,4,4096);put(optional+36,4,512);
     put(optional+40,2,6);put(optional+42,2,1);put(optional+48,2,6);put(optional+50,2,1);
@@ -1085,6 +1109,9 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
         // 合約共用實體宿主的 HMODULE。匯入者專用對應不可登錄為程序的預設別名。
         return load_module(memory,utf8_to_utf16(*host),flags,created,search_directory,state);
     }
+    if(bare)
+        if(auto redirected=activation_module_path(memory,utf8_to_utf16(name)))
+            return load_module(memory,std::move(*redirected),flags,created,search_directory,state,importer);
     if(auto handle=find_module(requested))return handle;
     startup_profile::Scope measurement("module",key,true);
     // VC 的可再散發 DLL 支援 app-local 部署；以整個客體模組維持 C++ ABI，
@@ -1196,7 +1223,7 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
         const auto module_entry=lifetime?host_service_stub("internal-msvcp-lifetime",lifetime->module_entry).value:0;
         auto headers=builtin_headers(base,name,x86_,slot->second.pointer_rva,targets,system_calls,callback_return_.value+0xf8,forwarded_exports,
                                      trace_services_.empty() && !startup_profile::enabled(),
-                                     crt_version_exports::initial_values(compat_version_.major,compat_version_.minor,compat_version_.build),runtime_.processor_count,module_entry);
+                                     crt_version_exports::initial_values(compat_version_.major,compat_version_.minor,compat_version_.build),visible_processors(runtime_.processor_count,x86_).count(),module_entry);
         if(name=="ntoskrnl.exe" && memory.mapped(GuestAddress{0x7ffe0000})){
             const auto offset=builtin_constant_address(name,"KeTickCount").value-base;
             memory.read(GuestAddress{0x7ffe0320},std::span(headers.bytes).subspan(offset,12));
@@ -1254,6 +1281,7 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
         if(const auto error=publish_module_file(image.path,headers.bytes))throw ModuleError(error,"無法建立內建模組的唯讀檔案來源");
         image.export_names=std::move(headers.names);image.export_ordinals=std::move(headers.ordinals);
         image.export_forwarders=std::move(headers.forwarders);
+        for(const auto& site:headers.return_sites)callback_return_sites::publish(x86_,site.kind,site.site,site.target);
         const auto prefix_size=headers.code;
         memory.map(GuestAddress{base},prefix_size,permission(Access::Read),std::span(headers.bytes).first(prefix_size));
         bool code_mapped=false,data_mapped=false,provider_mapped=false,readonly_mapped=false;
@@ -1743,6 +1771,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_module(GuestState& state,Gu
             // AS_DATAFILE（0x2）／DATAFILE_EXCLUSIVE（0x40）、DONT_RESOLVE_DLL_REFERENCES（0x1）、
             // REQUIRE_SIGNED_TARGET（0x80）與 SAFE_CURRENT_DIRS（0x2000）由 load_module 依旗標處理。
             auto name=read_name(memory,arg(0),wide);
+            // 診斷（預設關閉）：X64ARM_DIAG_REFUSE_DLL=<檔名> 讓同名 DLL 的 LoadLibrary 回 ERROR_MOD_NOT_FOUND，
+            // 用來確認注入模組（例如 Steam 覆蓋層）是否影響程式行為；不是相容性設定。
+            static const std::string refused_dll=[] {const auto* value=std::getenv("X64ARM_DIAG_REFUSE_DLL");return value?module_key(utf8_to_utf16(value)):std::string{};}();
+            if(!refused_dll.empty() && basename(module_key(name))==refused_dll)throw ModuleError(126,"診斷：X64ARM_DIAG_REFUSE_DLL 拒絕載入");
             if((flags&0x100) && !(name.size()>=3 && name[1]==u':' && (name[2]==u'\\' || name[2]==u'/')))throw ModuleError(87,"DLL_LOAD_DIR 必須指定完整路徑");
             if(flags&0x1000)flags=(flags&~0x1000U)|0xe00;
             const auto handle=load_module(memory,std::move(name),flags,created,{},&state);
@@ -1762,9 +1794,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_module(GuestState& state,Gu
                 if(basename(key).find('.')==std::string::npos)key+=".dll";
                 const auto target=api_set_target(key,memory,&state);
                 if(target && !target->empty())name=utf8_to_utf16(*target);
-                if(!target || !target->empty())result=find_module(name);
+                const auto redirected=target?std::nullopt:activation_module_path(memory,utf8_to_utf16(key));
+                if(!target || !target->empty())result=find_module(redirected?*redirected:name);
                 // GetModuleHandle 只查詢已載入的完整 PE；合成系統模組沿用延後具現化。
-                if(!result && key.find('\\')==key.npos){
+                if(!result && !redirected && key.find('\\')==key.npos){
                     const auto provider=target.value_or(windows_api_set_host(key));
                     if(!provider.empty() && detail::builtin_pe_bytes(provider,x86_).empty() && !msvcp_atexit::module(provider,x86_) && builtin_module(provider))
                         result=load_module(memory,name,0,created,{},&state);

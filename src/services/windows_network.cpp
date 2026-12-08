@@ -76,6 +76,7 @@ bool socket_urgent_ready(int fd){
 int host_family(unsigned family) {return family==2?AF_INET:family==23?AF_INET6:family==0?AF_UNSPEC:-1;}
 unsigned guest_family(int family) {return family==AF_INET?2U:family==AF_INET6?23U:0U;}
 constexpr std::array<std::uint32_t,4> socket_provider_id{0x53eaf460,0x4f693da2,0x29c67d91,0x05b47ade};
+constexpr std::uint32_t udp_max_message_size(bool ipv6) {return ipv6?65527U:65507U;}
 using socket_namespace::SocketProtocol;
 bool socket_text_provider(const GuestMemory& memory,std::uint64_t pointer,unsigned family,bool wide){
     if(!pointer)return true;
@@ -88,7 +89,7 @@ std::vector<std::uint8_t> socket_protocol_info(const SocketProtocol& protocol,bo
     const bool tcp=protocol.type==1,ipv6=protocol.family==23;
     // 只宣告實際 POSIX backend；不支援檔案式 socket I/O，故不設 XP1_IFS_HANDLES。
     put(0,tcp?0x66U:ipv6?9U:0x209U);put(16,8);for(unsigned i=0;i<4;++i)put(20+i*4,socket_provider_id[i]);
-    put(36,protocol.catalog);put(40,1);put(72,2);put(76,protocol.family);put(80,ipv6?28:16);put(84,ipv6?28:16);put(88,protocol.type);put(92,protocol.protocol);put(108,tcp?0U:ipv6?65527U:65507U);
+    put(36,protocol.catalog);put(40,1);put(72,2);put(76,protocol.family);put(80,ipv6?28:16);put(84,ipv6?28:16);put(88,protocol.type);put(92,protocol.protocol);put(108,tcp?0U:udp_max_message_size(ipv6));
     const auto name=std::string("X64ARM ")+(tcp?"TCP/":"UDP/")+(ipv6?"IPv6":"IPv4");
     for(std::size_t i=0;i<name.size();++i)bytes[116+i*(wide?2U:1U)]=static_cast<std::uint8_t>(name[i]);return bytes;
 }
@@ -1212,6 +1213,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                 } else if(symbol=="getsockopt" && u32(1)==0xffff && (u32(2)==0x700c || u32(2)==2)){
                     if(!arg(3) || !arg(4) || memory.load(GuestAddress{arg(4)},32)<4)fail(10014);
                     else{memory.store(GuestAddress{arg(3)},32,u32(2)==2?static_cast<std::uint64_t>(socket->listening):socket->accepted_at==UINT64_MAX?UINT32_MAX:std::min<std::uint64_t>(UINT32_MAX-1,(socket_clock_ticks()-socket->accepted_at)/10000000));memory.store(GuestAddress{arg(4)},32,4);}
+                } else if (symbol=="getsockopt" && u32(1)==0xffff && u32(2)==0x2003) {
+                    if(socket->type!=SOCK_DGRAM)fail(10042);
+                    else if(!arg(3) || !arg(4) || memory.load(GuestAddress{arg(4)},32)<4)fail(10014);
+                    else{
+                        memory.check(GuestAddress{arg(3)},4,Access::Write);memory.check(GuestAddress{arg(4)},4,Access::Write);
+                        memory.store(GuestAddress{arg(3)},32,udp_max_message_size(socket->family==AF_INET6));
+                        memory.store(GuestAddress{arg(4)},32,4);
+                    }
                 } else if (symbol=="getsockopt" && u32(1)==0xffff && (u32(2)==0x2004 || u32(2)==0x2005)) {
                     const bool unicode=u32(2)==0x2005;const unsigned size=unicode?628U:372U;
                     if(!arg(3) || !arg(4))fail(10014);
@@ -1281,6 +1290,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                         }
                     } else if (u32(1)==6 && u32(2)==1) {level=IPPROTO_TCP;option=TCP_NODELAY;}
                     else if (u32(1)==41 && u32(2)==27) {level=IPPROTO_IPV6;option=IPV6_V6ONLY;}
+                    else if (u32(1)==0 && u32(2)==3 && socket->family==AF_INET) {level=IPPROTO_IP;option=IP_TOS;}
                     else if (u32(1)==0 && u32(2)==4 && socket->family==AF_INET) {level=IPPROTO_IP;option=IP_TTL;}
                     else if (u32(1)==41 && u32(2)==4 && socket->family==AF_INET6) {level=IPPROTO_IPV6;option=IPV6_UNICAST_HOPS;}
                     else if (fragmentation.option) {level=fragmentation.level;option=fragmentation.option;}

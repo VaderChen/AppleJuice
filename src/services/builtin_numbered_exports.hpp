@@ -670,12 +670,20 @@ inline std::span<const std::string_view> builtin_numbered_exports(std::string_vi
         names[30]="_RtlNtStatusToDosError";
         return names;
     }();
+    static constexpr auto wintab=[]{
+        std::array<std::string_view,1063> names{};
+#define WINTAB_EXPORT(name,ordinal,args,dwords) names[ordinal]=#name;
+#include "wintab_exports.inc"
+#undef WINTAB_EXPORT
+        return names;
+    }();
     if(module=="w32skrnl.dll")return win32s;
     if(module=="d3drm.dll")return retained_math;
     if(module=="oledlg.dll")return ole_dialog;
     if(module=="wldap32.dll")return wldap32_ordinals;
     if(module=="wsock32.dll")return wsock32_exports::ordinals;
     if(module=="gdiplus.dll")return gdiplus_ordinals;
+    if(module=="wintab32.dll")return wintab;
     return {};
 }
 

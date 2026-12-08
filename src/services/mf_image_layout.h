@@ -76,15 +76,20 @@ static inline MfImageWord mf_image_size(MfImageWord format,MfImageWord width,MfI
     if(rows>limit)return MF_IMAGE_OVERFLOW;
     *result=(MfImageWord)((rows*d.scale)>>(d.divisor==2));return 0;
 }
+static const MfImageByte mf_media_guid_tail[12]={0,0,0x10,0,0x80,0,0,0xaa,0,0x38,0x9b,0x71};
+static const MfImageByte mf_rgb_guid_tail[12]={0x4f,0x52,0xce,0x11,0x9f,0x53,0,0x20,0xaf,0x0b,0xa7,0x70};
+static const MfImageWord mf_rgb_guid_start=0xe436eb78U;
+static const MfImageWord mf_rgb_formats[]={118,MF_IMAGE_FOURCC('4','P','x','x'),41,23,24,20,22};
+
+static inline int mf_format_bytes_equal(const MfImageByte *left,const MfImageByte *right,unsigned count){
+    for(unsigned i=0;i<count;++i)if(left[i]!=right[i])return 0;
+    return 1;
+}
+
 static inline MfImageWord mf_image_guid_format(const MfImageByte* id){
     const MfImageWord first=(MfImageWord)id[0]|((MfImageWord)id[1]<<8)|((MfImageWord)id[2]<<16)|((MfImageWord)id[3]<<24);
-    static const MfImageByte media_tail[12]={0,0,0x10,0,0x80,0,0,0xaa,0,0x38,0x9b,0x71};
-    static const MfImageByte rgb_tail[12]={0x4f,0x52,0xce,0x11,0x9f,0x53,0,0x20,0xaf,0x0b,0xa7,0x70};
-    unsigned media=1,rgb=1;for(unsigned i=0;i<12;++i){media&=id[i+4]==media_tail[i];rgb&=id[i+4]==rgb_tail[i];}
-    if(media)return first;
-    if(rgb && first>=0xe436eb78U && first<=0xe436eb7eU){
-        static const MfImageWord formats[7]={118,MF_IMAGE_FOURCC('4','P','x','x'),41,23,24,20,22};
-        return formats[first-0xe436eb78U];
-    }
+    if(mf_format_bytes_equal(id+4,mf_media_guid_tail,12))return first;
+    if(first>=mf_rgb_guid_start && first-mf_rgb_guid_start<sizeof mf_rgb_formats/sizeof mf_rgb_formats[0] &&
+       mf_format_bytes_equal(id+4,mf_rgb_guid_tail,12))return mf_rgb_formats[first-mf_rgb_guid_start];
     return 0;
 }

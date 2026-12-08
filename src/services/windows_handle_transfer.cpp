@@ -12,6 +12,8 @@
 #include "socket_state_access.hpp"
 #include "windows_debug_state.hpp"
 #include "monotonic_clock.hpp"
+#include "remote_process_batch.hpp"
+#include "process_snapshot_page.hpp"
 #if defined(__APPLE__)
 #include <libproc.h>
 #endif
@@ -20,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <map>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -38,13 +41,76 @@
 #include <sys/event.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <dirent.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
 namespace x64arm {
 namespace {
+#if !defined(_WIN32)
+// 映射工作階段目錄同時存放執行緒狀態、檔案範圍等大量紀錄（Steam 工作階段約 2400 筆，其中程序端點只有數十筆）。列舉程序原本每次都
+// 走訪整個目錄，NtQuerySystemInformation(5)／Toolhelp 快照的大半時間花在這裡（Steam 工作階段每次約 1.2～1.5 ms，遊戲開檔多時更久）。
+// 目錄本身隨開檔、執行緒建立不斷變動，修改時間無法當作程序清單的版本，因此另設「程序端點世代」：session 目錄的 endpoint-generation
+// （8 bytes 共用映射），程序綁定自己的端點後與移除端點後各遞增一次；列舉方在世代未變時沿用上次掃到的程序編號清單。
+// 先讀世代再走訪：走訪期間有新端點時世代已不同，下次必定重掃；新程序在端點綁定並遞增世代後才完成啟動，因此建立者返回後的列舉一定看得到它。
+// 被強制結束的程序不會遞增世代（端點殘留），清單多出的編號仍由呼叫者逐一核對存活。不認得世代檔的舊版引擎程序不會遞增，
+// 所以清單最多沿用 2 秒就重新走訪。X64ARM_SESSION_PROCESS_CACHE=0 每次重新走訪。
+volatile std::uint64_t* endpoint_generation(const std::string& directory){
+    // 映射在程序結束前不解除（列舉方可能仍在讀）；鎖與表刻意不解構：端點在程序收尾解構傳輸狀態時仍會遞增世代。
+    static auto& lock=*new std::mutex;static auto& mapped=*new std::map<std::string,volatile std::uint64_t*>;
+    const std::lock_guard guard(lock);
+    if(const auto found=mapped.find(directory);found!=mapped.end())return found->second;
+    volatile std::uint64_t* result=nullptr;
+    const auto path=directory+"/endpoint-generation";
+    const int fd=::open(path.c_str(),O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
+    if(fd>=0){
+        struct stat info{};
+        if(!::fstat(fd,&info) && S_ISREG(info.st_mode) && info.st_uid==::geteuid() && !(info.st_mode&077) &&
+           (info.st_size>=static_cast<off_t>(sizeof(std::uint64_t)) || !::ftruncate(fd,sizeof(std::uint64_t)))){
+            void* address=::mmap(nullptr,sizeof(std::uint64_t),PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+            if(address!=MAP_FAILED)result=static_cast<volatile std::uint64_t*>(address);
+        }
+        ::close(fd);
+    }
+    mapped.emplace(directory,result); // 失敗也記下，不每次重試；沒有世代時不沿用清單
+    return result;
+}
+void bump_endpoint_generation(const std::string& directory){
+    if(auto* generation=endpoint_generation(directory))__atomic_fetch_add(generation,1U,__ATOMIC_RELEASE);
+}
+bool session_process_entries(const std::string& directory,std::vector<std::uint32_t>& out){
+    static const bool cache_enabled=[] {const auto* value=std::getenv("X64ARM_SESSION_PROCESS_CACHE");return !value || std::string_view(value)!="0";}();
+    struct Cache {std::mutex lock;std::string directory;std::uint64_t generation{};std::chrono::steady_clock::time_point scanned{};std::vector<std::uint32_t> ids;bool valid{};};
+    static auto& cache=*new Cache;
+    volatile std::uint64_t* const generation=cache_enabled?endpoint_generation(directory):nullptr;
+    const std::uint64_t stamp=generation?__atomic_load_n(generation,__ATOMIC_ACQUIRE):0;
+    const auto started=std::chrono::steady_clock::now();
+    if(generation){
+        const std::lock_guard guard(cache.lock);
+        if(cache.valid && cache.generation==stamp && started-cache.scanned<std::chrono::seconds(2) && cache.directory==directory){out=cache.ids;return true;}
+    }
+    DIR* stream=::opendir(directory.c_str());if(!stream)return false;
+    std::vector<std::uint32_t> found;
+    while(const auto* entry=::readdir(stream)){
+        const std::string_view name{entry->d_name};
+        if(!name.starts_with("process-"))continue;
+        std::uint32_t pid=0;const auto parsed=std::from_chars(name.data()+8,name.data()+name.size(),pid);
+        if(parsed.ec!=std::errc{} || parsed.ptr!=name.data()+name.size() || !pid)continue;
+        found.push_back(pid);
+    }
+    ::closedir(stream);
+    std::sort(found.begin(),found.end());found.erase(std::unique(found.begin(),found.end()),found.end());
+    if(generation){
+        const std::lock_guard guard(cache.lock);
+        cache.directory=directory;cache.generation=stamp;cache.scanned=started;cache.ids=found;cache.valid=true;
+    }
+    out=std::move(found);return true;
+}
+#endif
 std::uint32_t transfer_access(std::uint32_t type,std::uint32_t access){
     return type==1 || type==6?security::mapped_access(access,{0x120089U,0x120116U,0x1200a0U,0x1f01ffU}):access;
 }
@@ -204,7 +270,7 @@ struct HandleTransferState {
 #if !defined(_WIN32)
         watch.reset(); // 先停止監看執行緒，再關閉它等待的描述元。
         for(const auto& [key,reply]:replies){(void)key;if(reply.descriptor>=0)::close(reply.descriptor);}
-        if(descriptor>=0)::close(descriptor);if(!path.empty())(void)::unlink(path.c_str());
+        if(descriptor>=0)::close(descriptor);if(!path.empty()){(void)::unlink(path.c_str());bump_endpoint_generation(directory);}
 #endif
     }
 };
@@ -218,6 +284,7 @@ void WindowsServices::configure_handle_transfer(){
     std::memcpy(address.sun_path,transfer->path.c_str(),transfer->path.size()+1);
     if(detail::bind_unix_endpoint(transfer->descriptor,address,SOCK_DGRAM))throw HostCallFault("無法綁定程序 handle 傳輸通道");
     if(::chmod(transfer->path.c_str(),0600))throw HostCallFault("無法綁定程序 handle 傳輸通道");
+    bump_endpoint_generation(transfer->directory); // 程序端點世代（session_process_entries）
     configure_process_io();
     handle_transfers_=std::move(transfer);
     configure_process_identity();
@@ -378,13 +445,16 @@ void WindowsServices::import_transfer_handle(const InheritedHandle& item){
 }
 void WindowsServices::close_transfer_handle(GuestMemory& memory,std::uint64_t handle){
     if(const auto file=files_.find(handle);file!=files_.end()){
-        cancel_file_io(memory,handle);const auto object=file->second.object;files_.erase(file);
+        // directory 只在複製控制代碼之間共用（FileHandle::directory）：計數為 1 就是該檔案物件的最後一個 handle，
+        // 不必在關閉後掃描全部檔案確認（上萬個 handle 時每次 CloseHandle 的主要成本）。
+        cancel_file_io(memory,handle);const auto object=file->second.object;
+        const bool last=file->second.directory && file->second.directory.use_count()==1;files_.erase(file);
         // CRT 擁有的客體 HANDLE 被直接關閉時，也要釋放其宿主參照。
         // 保留 descriptor 的 opened bit；後續 I/O 由共用 HANDLE 驗證回報 EBADF。
         const auto release=[&](CrtFile& stream){if(stream.os_handle==handle){stream.native.reset();stream.bytes.clear();}};
         release(runtime_.standard_input);for(auto& stream:runtime_.standard_output)release(stream);
         for(auto& [pointer,stream]:runtime_.streams){(void)pointer;release(stream);}
-        if(std::none_of(files_.begin(),files_.end(),[&](const auto& entry){return entry.second.object==object;}))runtime_.win_file_positions.erase(object);
+        if(last || std::none_of(files_.begin(),files_.end(),[&](const auto& entry){return entry.second.object==object;}))runtime_.win_file_positions.erase(object);
     }else if(runtime_.object_directories.erase(handle)){}
     else if(close_bluetooth(handle)){}
     else if(runtime_.token_handles.erase(handle)){runtime_.token_handle_objects.erase(handle);collect_tokens();}
@@ -677,6 +747,46 @@ std::uint32_t WindowsServices::remote_process_accounting(GuestMemory& memory,std
     }
 #else
     (void)memory;(void)pid;(void)values;return 50;
+#endif
+}
+void detail::remote_process_batch(HandleTransferState& transfer,std::uint32_t self,std::vector<detail::RemoteProcessBatchItem>& items,
+                                  const std::function<void()>& poll,const std::function<bool(std::uint32_t)>& available){
+#if !defined(_WIN32)
+    // 期限與逐一請求相同（5 秒），但整批共用：各程序同時處理，總等待約等於最慢的一個。
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);std::size_t pending=0;
+    for(auto& item:items)if(!item.done){item.sequence=transfer.next_sequence++;item.sent=false;++pending;}
+    while(pending){
+        for(auto& item:items){
+            if(item.done || item.sent)continue;
+            TransferMessage request;request.kind=item.kind;request.sender=self;request.sequence=item.sequence;request.options=item.operation;
+            request.auxiliary=item.birth;request.accounting=item.values;request.mode=item.mode;
+            const auto error=send_transfer(transfer.descriptor,endpoint(transfer.directory,item.pid),request,item.descriptor);
+            if(!error){item.sent=true;if(item.kind==14)trace_process_request("begin",self,item.pid,request);}
+            else if(error!=EAGAIN && error!=ENOBUFS && error!=ENOENT && error!=ECONNREFUSED){item.error=50;item.done=true;--pending;}
+        }
+        poll();
+        for(auto& item:items){
+            if(item.done)continue;
+            if(const auto found=transfer.replies.find({item.pid,item.sequence});found!=transfer.replies.end()){
+                auto reply=found->second;transfer.replies.erase(found);if(reply.descriptor>=0)::close(reply.descriptor);
+                item.error=reply.message.error;item.values=reply.message.accounting;item.mode=reply.message.mode;
+                item.handle=reply.message.handle;item.type=reply.message.type;item.done=true;--pending;
+                if(item.kind==14){TransferMessage request;request.kind=item.kind;request.options=item.operation;request.sequence=item.sequence;trace_process_request("complete",self,item.pid,request,item.error);}
+                continue;
+            }
+            // 對方已結束：與逐一請求相同的錯誤碼（CPU 時間 6，其他 87）。
+            if(!available(item.pid)){item.error=item.kind==10?6U:87U;item.done=true;--pending;}
+        }
+        if(!pending)break;
+        if(std::chrono::steady_clock::now()>=deadline){
+            for(auto& item:items)if(!item.done){item.error=item.kind==6?1460U:121U;item.done=true;}
+            break;
+        }
+        pollfd waiting{transfer.descriptor,POLLIN,0};(void)::poll(&waiting,1,1);
+    }
+#else
+    (void)transfer;(void)self;(void)poll;(void)available;
+    for(auto& item:items)if(!item.done){item.error=50;item.done=true;}
 #endif
 }
 std::uint32_t WindowsServices::remote_process_thread_control(GuestMemory& memory,std::uint32_t pid,std::uint32_t operation,std::uint32_t& value){
@@ -981,27 +1091,26 @@ std::uint32_t WindowsServices::query_process_counters(GuestMemory& memory,std::u
 #endif
 }
 std::uint32_t WindowsServices::session_process_ids(std::vector<std::uint32_t>& ids) const {
+    if(detail::scoped_session_process_ids(ids))return 0; // 同一次列舉已掃描過（process_snapshot_page.hpp）
     ids={process_id()};
 #if !defined(_WIN32)
     if(handle_transfers_){
-        std::error_code error;std::filesystem::directory_iterator iterator(handle_transfers_->directory,error);if(error)return 5;
-        for(const auto& entry:iterator){
-            const auto name=entry.path().filename().string();if(!name.starts_with("process-"))continue;
-            std::uint32_t pid=0;const auto parsed=std::from_chars(name.data()+8,name.data()+name.size(),pid);
-            if(parsed.ec!=std::errc{} || parsed.ptr!=name.data()+name.size() || !pid || pid==process_id() || !remote_process_available(pid))continue;
+        std::vector<std::uint32_t> entries;if(!session_process_entries(handle_transfers_->directory,entries))return 5;
+        for(const auto pid:entries){
+            if(pid==process_id() || !remote_process_available(pid))continue;
             if(ids.size()>=4096)return 8;ids.push_back(pid);
         }
     }
 #endif
-    std::sort(ids.begin(),ids.end());ids.erase(std::unique(ids.begin(),ids.end()),ids.end());return 0;
+    std::sort(ids.begin(),ids.end());ids.erase(std::unique(ids.begin(),ids.end()),ids.end());
+    detail::store_scoped_session_process_ids(ids);return 0;
 }
 std::uint32_t WindowsServices::session_process_counters(GuestMemory& memory,std::uint32_t& handles,std::uint32_t& processes,std::uint32_t& threads){
     handles=local_process_handle_count();processes=1;threads=active_thread_count();
 #if !defined(_WIN32)
     if(!handle_transfers_)return 0;
-    std::error_code error;std::filesystem::directory_iterator iterator(handle_transfers_->directory,error);if(error)return 5;
-    for(const auto& entry:iterator){const auto name=entry.path().filename().string();if(!name.starts_with("process-"))continue;
-        std::uint32_t pid=0;const auto parsed=std::from_chars(name.data()+8,name.data()+name.size(),pid);if(parsed.ec!=std::errc{} || parsed.ptr!=name.data()+name.size() || !pid || pid==process_id() || !remote_process_available(pid))continue;
+    std::vector<std::uint32_t> entries;if(!session_process_entries(handle_transfers_->directory,entries))return 5;
+    for(const auto pid:entries){if(pid==process_id() || !remote_process_available(pid))continue;
         if(processes>=4096)return 8;std::uint32_t remote_handles=0,remote_threads=0;const auto failure=query_process_counters(memory,pid,remote_handles,remote_threads);
         if(failure){if(!remote_process_available(pid))continue;return failure;}
         if(remote_handles>UINT32_MAX-handles || remote_threads>UINT32_MAX-threads)return 534;

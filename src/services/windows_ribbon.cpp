@@ -89,7 +89,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_ribbon(GuestState& state,Gu
         const bool instance=name=="CoCreateInstance";const auto out=arg(4);
         if(!out)return finish(pointer_error);
         memory.store(GuestAddress{out},bits,0);
-        const auto apartment=com_apartment(threads_.current);if(!apartment)return finish(not_initialized);
+        auto apartment=com_apartment(threads_.current);if(!apartment && mta_alive())apartment=0;if(!apartment)return finish(not_initialized);
         const auto context=static_cast<std::uint32_t>(arg(instance?2:1));
         if(!(context&1U))return finish(class_not_registered);
         if(!instance && arg(2))return finish(not_implemented);

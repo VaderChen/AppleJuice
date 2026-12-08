@@ -78,8 +78,12 @@ static SQLRETURN begin_statement(SQLHSTMT id,StatementOp op,DmHandle **out){
             for(DmHandle *h=handles;h;h=h->next)if(h->descriptor_owner==s && h->busy){desc_busy=TRUE;break;}
         const BOOL data_call=op==stmt_param_data || op==stmt_put_data || op==stmt_param_progress ||
                              (op==stmt_data && s->need_data==SQL_PARAM_DATA_AVAILABLE);
+        /* 結果集與參數的描述在已配置（S1）狀態由管理員回報函式順序錯誤，不交給驅動。 */
+        const BOOL needs_statement=op==stmt_columns || op==stmt_params || op==stmt_describe_col || op==stmt_describe ||
+                                   op==stmt_col_attr || op==stmt_old_col_attr;
         if(s->busy || desc_busy || s->canceling || s->parent->busy || s->parent->connecting || (s->async_op && s->async_op!=op) ||
-           (s->need_data && !data_call))rc=recorded(s,SQL_ERROR,&sequence,0);
+           (s->need_data && !data_call) || (needs_statement && !s->async_op && !s->executed && !s->prepared))
+            rc=recorded(s,SQL_ERROR,&sequence,0);
         else{
             s->busy=TRUE;s->active_op=op;++s->parent->active_calls;*out=s;rc=SQL_SUCCESS;
         }
@@ -96,7 +100,11 @@ static void update_fetch_mode(DmHandle *s,SQLRETURN rc){
         return;
     }
     if(op==stmt_param_data && rc!=SQL_STILL_EXECUTING){op=s->data_op;s->data_op=stmt_idle;}
+    /* SQLPrepare／SQLExecDirect 失敗回到已配置狀態；成功的 SQLPrepare 才留下可重複執行的準備狀態。 */
+    if(rc==SQL_ERROR && (op==stmt_prepare || op==stmt_query))s->prepared=FALSE;
     if(!SQL_SUCCEEDED(rc) && rc!=SQL_NO_DATA)return;
+    if(op==stmt_prepare)s->prepared=TRUE;
+    else if(op==stmt_query || (op>=stmt_tables && op<=stmt_type_info))s->prepared=FALSE;
     if(op==stmt_fetch || op==stmt_scroll || op==stmt_extended_fetch){
         s->fetch_mode=op==stmt_extended_fetch?fetch_extended:fetch_regular;
         s->has_fetched_rows=SQL_SUCCEEDED(rc);s->row_status_changed=FALSE;

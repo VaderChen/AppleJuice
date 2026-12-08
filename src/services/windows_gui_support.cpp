@@ -1138,7 +1138,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
         else {auto items=std::move(batch->second.items);gui_.deferred_positions.erase(batch);return start_gui_window_pos(state,memory,std::move(items));}
     } else if(symbol=="MoveWindow" || symbol=="SetWindowPos"){
         const bool move=symbol=="MoveWindow";GuiWindowPosition item;item.window=arg(0);
-        item.flags=move?(4U|(d(5)?0U:8U)):d(6);item.after=move?0:arg(1);
+        // MoveWindow 等同 SetWindowPos(SWP_NOZORDER | SWP_NOACTIVATE [| SWP_NOREDRAW])：不啟用視窗。
+        item.flags=move?(0x14U|(d(5)?0U:8U)):d(6);item.after=move?0:arg(1);
         if(x86_ && item.after>=UINT32_MAX-1)item.after=static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(item.after)));
         item.x=s32(arg(move?1:2));item.y=s32(arg(move?2:3));
         item.width=static_cast<std::uint32_t>(std::max(0,s32(arg(move?3:4))));item.height=static_cast<std::uint32_t>(std::max(0,s32(arg(move?4:5))));

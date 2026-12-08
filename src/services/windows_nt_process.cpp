@@ -1,3 +1,5 @@
+#include "callback_return_sites.hpp"
+#include "visible_processors.hpp"
 #include "gpu_budget_request.hpp"
 #include "kmt_device_removal.hpp"
 #include "windows_display_identity.hpp"
@@ -86,7 +88,7 @@ std::uint32_t WindowsServices::local_process_information(std::uint32_t operation
     const auto base=runtime_.process_background || runtime_.process_priority_class==0x40?4:
         runtime_.process_priority_class==0x4000?6:runtime_.process_priority_class==0x8000?10:runtime_.process_priority_class==0x80?13:8;
     if(operation==0){
-        values={259,peb_base_.value,runtime_.process_affinity,static_cast<std::uint64_t>(base),process_parent_id()};return 0;
+        values={259,peb_base_.value,visible_processors(runtime_.processor_count,x86_).expand(runtime_.process_affinity),static_cast<std::uint64_t>(base),process_parent_id()};return 0;
     }
     if(operation==6 || operation==8){
 #if !defined(_WIN32)
@@ -168,8 +170,8 @@ std::uint32_t WindowsServices::local_process_information(std::uint32_t operation
     if(id>UINT32_MAX)return 87;
     const auto found=threads_.items.find(id);if(found==threads_.items.end())return 6;auto& thread=found->second;
     const auto priority=thread.priority==-15?1:thread.priority==15?15:std::clamp(base+thread.priority,1,15);
-    if(operation==1){values={thread.status==ThreadStatus::Exited?thread.exit_code:259U,thread.teb,thread.affinity,static_cast<std::uint64_t>(std::min(priority+static_cast<int>(thread.dynamic_priority_boost),15)),static_cast<std::uint64_t>(priority)};return 0;}
-    if(operation==2){values[0]=thread.entry;return 0;}
+    if(operation==1){values={thread.status==ThreadStatus::Exited?thread.exit_code:259U,thread.teb,visible_processors(runtime_.processor_count,x86_).expand(thread.affinity),static_cast<std::uint64_t>(std::min(priority+static_cast<int>(thread.dynamic_priority_boost),15)),static_cast<std::uint64_t>(priority)};return 0;}
+    if(operation==2){values[0]=callback_return_sites::reported_entry(x86_,handles(GuestAddress{thread.entry}),thread.entry);return 0;}
     if(operation==3){values[0]=pending_io(id,pending_file_io_,runtime_.network.pending_accepts,runtime_.network.pending_socket_io);return 0;}
     if(operation==4){values[0]=thread.hidden_from_debugger?1U:0U;return 0;}
     if(operation==5){if(thread.status==ThreadStatus::Exited)return 87;thread.hidden_from_debugger=true;return 0;}
@@ -212,6 +214,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_process(GuestState& stat
             std::uint32_t pid=process_id(), rights=thread_access(handle), tid=0, bits=0;
             std::uint64_t birth=0;
             if(!local_id){
+                // 跨程序執行緒要向宿主查詢對方程序並經 IPC 取值：協調者本地完成時交回完整路徑。
+                if(local_plain_service_)throw LocalServiceRefused{};
                 const auto error=process_thread_target(handle,pid,rights,&birth,&tid);
                 if(error==6)return finish(object_type(handle).empty()?0xc0000008U:0xc0000024U);
                 if(error)return finish(error==87?terminating:native_status(error));
@@ -298,6 +302,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_process(GuestState& stat
             memory.store(GuestAddress{output},static_cast<std::uint8_t>(unit*8),cls==7 && present?UINT64_MAX:0);
             return finish(cls==30?0xc0000353U:0U);
         }
+        if(process && cls==31){
+            // ProcessDebugFlags：回報 NoDebugInherit 的反值（ULONG），未被偵錯時為 1。與 ProcessDebugPort 共用偵錯狀態查詢。
+            bool present=false;const auto error=query_process_debug_state(memory,call(0),present);
+            if(error)return finish(error==6 && !object_type(call(0)).empty()?0xc0000024U:native_status(error));
+            if(call(4))memory.store(GuestAddress{call(4)},32,4);
+            if(length!=4)return finish(0xc0000004U);
+            memory.check(GuestAddress{output},4,Access::Write);
+            memory.store(GuestAddress{output},32,present?0U:1U);return finish(0);
+        }
         std::array<std::uint64_t,5> values{};std::uint32_t pid{},bits{};std::uint64_t tid{},birth{};std::uint32_t error=0;
         if(process){error=process_basic_information(memory,call(0),values,pid,bits);if(error)return finish(error==6 && !object_type(call(0)).empty()?0xc0000024U:native_status(error));}
         else {
@@ -307,8 +320,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_process(GuestState& stat
                 auto& thread=threads_.items.at(tid);
                 const auto base=runtime_.process_background || runtime_.process_priority_class==0x40?4:runtime_.process_priority_class==0x4000?6:runtime_.process_priority_class==0x8000?10:runtime_.process_priority_class==0x80?13:8;
                 const auto priority=thread.priority==-15?1:thread.priority==15?15:std::clamp(base+thread.priority,1,15);
-                values={thread.status==ThreadStatus::Exited?thread.exit_code:259U,thread.teb,thread.affinity,static_cast<std::uint64_t>(std::min(priority+static_cast<int>(thread.dynamic_priority_boost),15)),static_cast<std::uint64_t>(priority)};pid=process_id();bits=x86_?32U:64U;
+                values={thread.status==ThreadStatus::Exited?thread.exit_code:259U,thread.teb,visible_processors(runtime_.processor_count,x86_).expand(thread.affinity),static_cast<std::uint64_t>(std::min(priority+static_cast<int>(thread.dynamic_priority_boost),15)),static_cast<std::uint64_t>(priority)};pid=process_id();bits=x86_?32U:64U;
             }else {
+                // 跨程序執行緒（向宿主查詢對方程序、經 IPC 取值）不在協調者本地完成，交回完整路徑。
+                if(local_plain_service_)throw LocalServiceRefused{};
                 std::uint32_t rights{},internal{};
                 error=process_thread_target(call(0),pid,rights,&birth,&internal);
                 if(error)return finish(error==6 && !object_type(call(0)).empty()?0xc0000024U:native_status(error));
@@ -324,7 +339,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_process(GuestState& stat
             }
             if(cls!=0 && cls!=9 && cls!=16 && cls!=17)return finish(0xc0000003U);
             if(pid!=process_id()){values[4]=tid;error=remote_process_request(memory,pid,birth,14,cls==0?1U:cls==9?2U:cls==16?3U:4U,values,bits);if(error)return finish(native_status(error));}
-            else if(cls==9)values[0]=threads_.items.at(tid).entry;
+            else if(cls==9)values[0]=callback_return_sites::reported_entry(x86_,handles(GuestAddress{threads_.items.at(tid).entry}),threads_.items.at(tid).entry);
             else if(cls==16)values[0]=pending_io(tid,pending_file_io_,runtime_.network.pending_accepts,runtime_.network.pending_socket_io);
             else if(cls==17)values[0]=threads_.items.at(tid).hidden_from_debugger?1U:0U;
         }
@@ -378,7 +393,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_process(GuestState& stat
         }else if(!process){bytes.resize(cls==9?unit:cls==17?1U:4U);put(0,static_cast<unsigned>(bytes.size()),values[0]);}
         else return finish(0xc0000003U);
         if(call(4))memory.store(GuestAddress{call(4)},32,bytes.size());
-        if(length<bytes.size())return finish(0xc0000004U);
+        // Win32StartAddress／IsIoPending／HideFromDebugger 要求長度完全相同，較大也回 STATUS_INFO_LENGTH_MISMATCH。
+        if(length<bytes.size() || (!process && cls!=0 && length!=bytes.size()))return finish(0xc0000004U);
         memory.write(GuestAddress{output},bytes);return finish(0);
     }catch(const MemoryFault&){return finish(0xc0000005U);}catch(const std::bad_alloc&){return finish(0xc0000017U);}
 }

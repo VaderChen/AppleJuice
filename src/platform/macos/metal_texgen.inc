@@ -14,12 +14,11 @@ std::optional<std::array<double,16>> texgen_inverse(const Matrix& m){
     std::array<double,16> result{};for(unsigned r=0;r<4;++r)for(unsigned c=0;c<4;++c)result[c*4+r]=t[r][c+4];return result;
 }
 }
-unsigned MetalGl::texgen_mask()const{unsigned mask=0;for(unsigned i=0;i<4;++i)if(state_.enabled.contains(0xc60+i))mask|=1U<<i;return mask;}
 std::uint64_t MetalGl::texgen(GlOperation op,std::span<const std::uint64_t> a,std::span<const std::uint8_t> data,std::span<std::uint8_t> output){
     // coord：GL_S 0x2000～GL_Q 0x2003；pname：GL_TEXTURE_GEN_MODE 0x2500、GL_OBJECT_PLANE 0x2501、GL_EYE_PLANE 0x2502。
     const auto coord=static_cast<unsigned>(a[0]),pname=static_cast<unsigned>(a[1]);
     if(coord<0x2000 || coord>0x2003 || pname<0x2500 || pname>0x2502){error(0x500);return 0;}
-    auto& g=state_.texgen[coord-0x2000];
+    auto& g=state_.texture_units[gl_.active_texture].texgen[coord-0x2000];
     if(op==GlOperation::GetTexGendv){
         std::array<double,4> values{};std::size_t count=4;
         if(pname==0x2500){values[0]=g.mode;count=1;}else values=pname==0x2501?g.object:g.eye;
@@ -40,11 +39,11 @@ std::uint64_t MetalGl::texgen(GlOperation op,std::span<const std::uint64_t> a,st
     std::array<double,4> eye{};for(unsigned i=0;i<4;++i)for(unsigned j=0;j<4;++j)eye[i]+=values[j]*(*inverse)[i*4+j];
     g.eye=eye;return 0;
 }
-void MetalGl::apply_texgen(const Vec& position,Vec& texcoord){
+void MetalGl::apply_texgen(const Vec& position,Vec& texcoord,const State::TextureUnit& state){
     const auto& mv=matrices_[0].back();
     std::array<double,4> eye{};for(unsigned r=0;r<4;++r)for(unsigned k=0;k<4;++k)eye[r]+=static_cast<double>(mv[k*4+r])*position[k];
     bool needs_normal=false;
-    for(unsigned i=0;i<4;++i)if((state_.texgen_mask>>i)&1U){const auto mode=state_.texgen[i].mode;needs_normal=needs_normal || mode==0x2402 || mode==0x8511 || mode==0x8512;}
+    for(unsigned i=0;i<4;++i)if((state.texgen_mask>>i)&1U){const auto mode=state.texgen[i].mode;needs_normal=needs_normal || mode==0x2402 || mode==0x8511 || mode==0x8512;}
     std::array<double,3> normal{},reflection{};std::array<double,2> sphere{0.5,0.5};
     if(needs_normal){
         if(const auto inverse=texgen_inverse(mv))for(unsigned i=0;i<3;++i)for(unsigned j=0;j<3;++j)normal[i]+=state_.normal[j]*(*inverse)[i*4+j];
@@ -56,8 +55,8 @@ void MetalGl::apply_texgen(const Vec& position,Vec& texcoord){
         if(m>0)sphere={reflection[0]/m+0.5,reflection[1]/m+0.5};
     }
     for(unsigned i=0;i<4;++i){
-        if(!((state_.texgen_mask>>i)&1U))continue;
-        const auto& g=state_.texgen[i];double value=0;
+        if(!((state.texgen_mask>>i)&1U))continue;
+        const auto& g=state.texgen[i];double value=0;
         switch(g.mode){
         case 0x2401:for(unsigned k=0;k<4;++k)value+=g.object[k]*position[k];break;
         case 0x2400:for(unsigned k=0;k<4;++k)value+=g.eye[k]*eye[k];break;

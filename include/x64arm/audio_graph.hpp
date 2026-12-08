@@ -71,6 +71,11 @@ public:
     // 在客體回呼邊界停止。可回傳 0（BufferStart 先於讀樣本）；呼叫端派送事件後續跑。
     std::size_t render_until_event(std::span<float>,unsigned,unsigned output_channels=2);
     void render(std::span<float>,unsigned) noexcept override;
+    // 診斷：區塊混音（安靜區段）與逐幀混音的取樣框數，取出後歸零。
+    struct MixStats {std::uint64_t block_frames{},single_frames{},blocks{};};
+    MixStats take_mix_stats();
+    // 預設依 X64ARM_AUDIO_GRAPH_BLOCK（未設或非 0 為開）；單元測試以此對照逐幀路徑。
+    void set_block_mix(bool);
 private:
     struct Impl;std::unique_ptr<Impl> impl_;
     std::size_t render_frames(std::span<float>,unsigned,bool,unsigned output_channels=2);

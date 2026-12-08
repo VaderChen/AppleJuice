@@ -222,13 +222,15 @@ bool WindowsServices::dispatch_mdi_client(GuestState& state,GuestMemory& memory,
         memory.check(GuestAddress{p},x86_?36:56,Access::Read);
         const auto pointer=[&](unsigned offset){return memory.load(GuestAddress{p+offset},x86_?32:64);};
         const auto dword=[&](unsigned offset){return memory.load(GuestAddress{p+offset},32);};
+        // 以 lParam 欄的應用程式資料建立；CreateWindowEx 對 WS_EX_MDICHILD 視窗另組 MDICREATESTRUCT 作為 lpCreateParams。
         call(wide?"CreateMDIWindowW":"CreateMDIWindowA",{pointer(0),pointer(unit),dword(integers+16),dword(integers),dword(integers+4),dword(integers+8),dword(integers+12),client,pointer(unit*2),pointer(x86_?32:48)});
         start_callbacks(state,memory,std::move(callbacks),Continuation::ReturnCallback);return true;
     }
     case 0x221:
+        // 作用中子視窗的交棒（切換到下一個或通知停用）由 destroy_window 在 WM_DESTROY 之前完成。
         if(mdi_member(gui_,client,message.wparam,false))call("DestroyWindow",{message.wparam});
         break;
-    case 0x222:activate(message.wparam);break;
+    case 0x222:if(message.wparam)activate(message.wparam);break; // 空控制代碼不改變目前的作用中子視窗。
     case 0x223:
         if(mdi_member(gui_,client,message.wparam)){activate(message.wparam);call("ShowWindow",{message.wparam,9});}
         break;
@@ -236,7 +238,8 @@ bool WindowsServices::dispatch_mdi_client(GuestState& state,GuestMemory& memory,
         const auto current=message.wparam?message.wparam:mdi.active;
         const auto next=next_mdi_child(client,current,message.lparam!=0);
         if(!message.lparam && mdi_member(gui_,client,current))call("SetWindowPos",{current,1,0,0,0,0,0x13});
-        activate(next);break;
+        if(next)activate(next); // 沒有其他可用子視窗時維持目前的作用中子視窗。
+        break;
     }
     case 0x225:
         if(mdi_member(gui_,client,message.wparam)){activate(message.wparam);call("ShowWindow",{message.wparam,3});}

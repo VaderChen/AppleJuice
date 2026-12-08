@@ -5,8 +5,11 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <map>
 #include <stdexcept>
+#include <string_view>
+#include <utility>
 
 namespace x64arm::audio {
 namespace {
@@ -83,6 +86,8 @@ struct VoiceGraph::Impl {
     std::map<std::uint32_t,std::vector<Change>> changes;
     std::array<Event,16384> events{};unsigned event_count{};
     Voice next{1},master{};bool started{true},faulted{};
+    MixStats mix_stats;
+    bool block_mix=[]{const auto* value=std::getenv("X64ARM_AUDIO_GRAPH_BLOCK");return !value || std::string_view(value)!="0";}();
     Node& node(Voice id){const auto i=nodes.find(id);require(i!=nodes.end());return *i->second;}
     const Node& node(Voice id)const {const auto i=nodes.find(id);require(i!=nodes.end());return *i->second;}
     Edge& edge(Node& n,Voice destination){if(!destination)destination=master;for(auto& e:n.sends)if(e.destination==destination)return e;throw std::invalid_argument("音訊輸出連線不存在");}
@@ -286,12 +291,119 @@ std::size_t VoiceGraph::render_frames(std::span<float> output,unsigned rate,bool
     std::sort(targets.begin(),targets.end());
     for(std::size_t index=0;index<impl_->order.size();++index){const auto* n=impl_->order[index].second;
         plan[index].lazy=n->state.kind==Kind::Source && !std::binary_search(targets.begin(),targets.end(),n);}
+    // 區塊混音：任何音源都不會產生事件、不換 buffer 的連續取樣框（安靜區段）改以「逐節點 × 整段取樣框」處理，
+    // 每個節點的取樣框、濾波、音量、效果鏈與送出依序跑完整段再換下一個節點；客體 XAPO 整段只交換一次（一次加鎖）。
+    // 每個節點、每個有狀態處理器看到的輸入序列與逐幀相同，送入目的節點的加總順序也相同，結果逐位元一致；
+    // 會產生事件的那一幀（buffer 開始／結束、迴圈、暫停邊界）仍走下方逐幀路徑。X64ARM_AUDIO_GRAPH_BLOCK=0 全程逐幀（對照）。
+    const bool block_mix=impl_->block_mix;
+    static thread_local std::vector<unsigned> strides;static thread_local std::vector<std::size_t> offsets,edge_targets;
+    static thread_local std::vector<std::pair<const Impl::Node*,std::size_t>> positions;static thread_local std::vector<float> storage;
+    constexpr std::size_t block_limit=256; // 每段最多 256 個取樣框：60 個立體聲節點約 120 KB，留在 L2
+    std::size_t master_index=0;
+    if(block_mix){
+        strides.clear();positions.clear();edge_targets.clear();
+        for(std::size_t index=0;index<impl_->order.size();++index){const auto* n=impl_->order[index].second;unsigned stride=plan[index].width;
+            for(const auto& slot:n->effects)if(slot.guest)stride=std::max({stride,slot.guest->input_channels,slot.guest->output_channels});
+            strides.push_back(std::min(stride,maximum_channels));positions.emplace_back(n,index);if(n==&master)master_index=index;}
+        std::sort(positions.begin(),positions.end());
+        for(const auto* destination:destinations)edge_targets.push_back(std::lower_bound(positions.begin(),positions.end(),std::pair<const Impl::Node*,std::size_t>{destination,0})->second);
+    }
+    // 從目前取樣框起（已做完本幀開頭的事件檢查）保證安靜的取樣框數；不足 2 回 0。游標逐幀累加的捨入誤差以寬裕邊界吸收，
+    // 判斷只會偏保守（安靜區段少算幾幀，交給逐幀路徑），不會漏掉事件。
+    const auto quiet_frames=[&](std::size_t limit)->std::size_t{
+        std::size_t quiet=limit;
+        for(const auto& [id,n]:impl_->order){(void)id;
+            if(n->state.kind!=Kind::Source || !n->state.playing || !n->count)continue;
+            if(n->advance_pending>0)return 0;
+            const auto& b=*n->packets[n->queue[n->head]];if(!b.started)return 0;
+            const auto& p=b.packet;const auto end=p.play_begin+p.play_length,loop_end=p.loop_begin+p.loop_length;
+            const double boundary=b.loops && !b.exit_loop && b.cursor<loop_end?loop_end:end;
+            const double amount=static_cast<double>(n->state.format.rate)*n->state.ratio/rate;
+            if(!(amount>0) || !std::isfinite(amount))return 0;
+            const double magnitude=std::abs(boundary)+std::abs(b.cursor)+amount*static_cast<double>(limit+2);
+            const double room=(boundary-b.cursor-std::ldexp(magnitude,-40)*static_cast<double>(limit+8))/amount;
+            if(!(room>3))return 0;
+            if(room<static_cast<double>(limit)+2)quiet=std::min(quiet,static_cast<std::size_t>(room)-1);
+            if(quiet<2)return 0;
+        }
+        return quiet;
+    };
+    const auto mix_block=[&](std::size_t first,std::size_t frames){
+        std::size_t total=0;offsets.resize(impl_->order.size());
+        for(std::size_t index=0;index<impl_->order.size();++index){offsets[index]=total;total+=std::size_t{strides[index]}*frames;}
+        if(storage.size()<total)storage.resize(total);
+        for(std::size_t index=0;index<impl_->order.size();++index)if(!plan[index].lazy)std::fill_n(storage.data()+offsets[index],std::size_t{strides[index]}*frames,0.F);
+        for(std::size_t index=0;index<impl_->order.size();++index){auto& [id,n]=impl_->order[index];(void)id;const auto channels=n->state.format.channels;
+            const std::size_t stride=strides[index];float* const block=storage.data()+offsets[index];
+            if(n->state.kind==Kind::Source){
+                if(!n->state.playing && !n->tails)continue;
+                if(plan[index].lazy)std::fill_n(block,stride*frames,0.F);
+                if(n->state.playing && n->count){
+                    // 與逐幀路徑相同的取樣、插值與游標推進；安靜區段內 advance 只會把游標推進 amount（不跨邊界、無剩餘）。
+                    auto& b=*n->packets[n->queue[n->head]];const auto& p=b.packet;
+                    const auto end=p.play_begin+p.play_length,loop_end=p.loop_begin+p.loop_length;
+                    const double boundary=b.loops && !b.exit_loop && b.cursor<loop_end?loop_end:end;
+                    const double amount=static_cast<double>(n->state.format.rate)*n->state.ratio/rate;
+                    for(std::size_t f=0;f<frames;++f){float* const frame=block+f*stride;
+                        const auto at=static_cast<std::size_t>(b.cursor);
+                        auto next=std::min(at+1,static_cast<std::size_t>(end-1));
+                        if(b.loops && !b.exit_loop && next>=loop_end)next=p.loop_begin;
+                        const auto fraction=static_cast<float>(b.cursor-static_cast<double>(at));
+                        if(!p.ready.empty()){
+                            const std::size_t sample_stride=std::size_t{channels}*n->state.format.bits/8;
+                            for(const auto position:{at,next}){
+                                const auto chunk=position*sample_stride/p.block_output;if(chunk>=p.ready.size() || p.ready[chunk])continue;
+                                auto& packet=b.packet;const auto offset=chunk*packet.block_input;
+                                try{
+                                    const auto decoded=packet.decode(std::span<const std::uint8_t>(packet.raw).subspan(offset,std::min(packet.block_input,packet.raw.size()-offset)));
+                                    if(decoded.size()==packet.block_output)std::copy(decoded.begin(),decoded.end(),packet.pcm.begin()+static_cast<std::ptrdiff_t>(chunk*packet.block_output));
+                                }catch(...){}
+                                packet.ready[chunk]=true;
+                            }
+                        }
+                        for(unsigned c=0;c<channels;++c){const auto low=sample(p.pcm,at,c,n->state.format),high=sample(p.pcm,next,c,n->state.format);frame[c]=low+(high-low)*fraction;}
+                        const double step=std::min(amount,boundary-b.cursor);b.cursor+=step;n->played+=step;
+                    }
+                    n->advance_pending=0;
+                }
+            }
+            if(n->state.flags&8U)for(std::size_t f=0;f<frames;++f){float* const frame=block+f*stride;for(unsigned c=0;c<channels;++c)frame[c]=n->filter.process(frame[c],c);}
+            {const float volume=n->state.volume;for(std::size_t f=0;f<frames;++f){float* const frame=block+f*stride;for(unsigned c=0;c<channels;++c)frame[c]*=volume;}}
+            unsigned outputs=channels;
+            for(auto& slot:n->effects){
+                if(slot.guest){slot.guest->exchange_block(block,frames,stride);outputs=slot.guest->output_channels;continue;}
+                if(slot.frame){for(std::size_t f=0;f<frames;++f)slot.frame->process(block+f*stride,slot.enabled);outputs=slot.frame->output_channels();continue;}
+                if(slot.enabled)for(std::size_t f=0;f<frames;++f){float* const frame=block+f*stride;
+                    for(unsigned pair=0;pair<slot.pairs.size();++pair){
+                        const auto left=pair*2,other=left+1<outputs?left+1:left;float right=frame[other];slot.pairs[pair]->process(frame[left],right);if(other!=left)frame[other]=right;}}
+            }
+            for(std::size_t f=0;f<frames;++f){float* const frame=block+f*stride;for(unsigned c=0;c<outputs;++c)frame[c]*=n->state.channel_volumes[c];}
+            std::size_t edge=plan[index].first;
+            for(auto& e:n->sends){const auto target=edge_targets[edge++];const auto destination_channels=impl_->order[target].second->state.format.channels;
+                float* const to=storage.data()+offsets[target];const std::size_t to_stride=strides[target];
+                for(std::size_t f=0;f<frames;++f){const float* const frame=block+f*stride;float* const into=to+f*to_stride;
+                    for(unsigned d=0;d<destination_channels;++d){float sum=0;for(unsigned c=0;c<outputs;++c)sum+=frame[c]*e.matrix[d*outputs+c];if(e.use_filter)sum=e.filter.process(sum,d);into[d]+=sum;}}
+            }
+        }
+        const float* const mixed=storage.data()+offsets[master_index];const std::size_t master_stride=strides[master_index];const auto master_channels=master.state.format.channels;
+        for(std::size_t f=0;f<frames;++f){const float* const frame=mixed+f*master_stride;const std::size_t at=first+f*output_channels;
+            if(output_channels==master_channels){for(unsigned c=0;c<output_channels;++c)output[at+c]=frame[c];}
+            else if(master_channels<=2){output[at]=frame[0];output[at+1]=frame[master_channels==1?0:1];}
+            else {const auto mask=master.state.format.channel_mask?master.state.format.channel_mask:channel_mask(master_channels);
+                for(unsigned c=0;c<master_channels;++c){const auto position=speaker_position(speaker_at(mask,c));const auto gain=position.lfe?.5F:.70710678F;
+                    output[at]+=frame[c]*gain*std::sqrt(1-std::max(position.x,0.F));output[at+1]+=frame[c]*gain*std::sqrt(1+std::min(position.x,0.F));}}
+        }
+        impl_->mix_stats.block_frames+=frames;++impl_->mix_stats.blocks;
+    };
     for(std::size_t frame=0;frame+output_channels<=output.size() && !impl_->faulted;frame+=output_channels){
         for(auto& [id,n]:impl_->order)if(n->state.kind==Kind::Source && n->state.playing){
             if(n->advance_pending>0)n->advance_pending=impl_->advance(id,*n,n->advance_pending,pause);
             if(pause && impl_->event_count)return frame/output_channels;
             if(n->count){auto& b=*n->packets[n->queue[n->head]];if(!b.started){b.started=true;impl_->event(EventKind::BufferStart,id,b.packet.context);if(pause)return frame/output_channels;}}
         }
+        if(block_mix){const auto remaining=(output.size()-frame)/output_channels;
+            if(remaining>=2)if(const auto quiet=quiet_frames(std::min(remaining,block_limit))){mix_block(frame,quiet);frame+=(quiet-1)*output_channels;continue;}}
+        ++impl_->mix_stats.single_frames;
         for(std::size_t index=0;index<impl_->order.size();++index)if(!plan[index].lazy)std::fill_n(impl_->order[index].second->frame.begin(),plan[index].width,0.F);
         for(std::size_t index=0;index<impl_->order.size();++index){auto& [id,n]=impl_->order[index];const auto channels=n->state.format.channels;
             if(n->state.kind==Kind::Source){
@@ -347,5 +459,7 @@ std::size_t VoiceGraph::render_frames(std::span<float> output,unsigned rate,bool
     return output.size()/output_channels;
 }
 void VoiceGraph::render(std::span<float> output,unsigned rate) noexcept {(void)render_frames(output,rate,false);}
+void VoiceGraph::set_block_mix(bool enabled){std::lock_guard lock(impl_->mutex);impl_->block_mix=enabled;}
+VoiceGraph::MixStats VoiceGraph::take_mix_stats(){std::lock_guard lock(impl_->mutex);return std::exchange(impl_->mix_stats,{});}
 std::size_t VoiceGraph::render_until_event(std::span<float> output,unsigned rate,unsigned channels){return render_frames(output,rate,true,channels);}
 }

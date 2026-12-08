@@ -1,11 +1,17 @@
 // 透過標準 MF 介面協商拓撲；解碼器的配置及樣本處理沿用既有 MFT。
 #define _WIN32_WINNT 0x0a00
 #define INITGUID
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include <iphlpapi.h>
+#include <mstcpip.h>
+#include <mswsock.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mferror.h>
 #include <mftransform.h>
+#include <propsys.h>
 #include <algorithm>
 #include "guest_mf_com.hpp"
 
@@ -645,3 +651,11 @@ extern "C" HRESULT WINAPI MFGetTopoNodeCurrentType(IMFTopologyNode *node, DWORD 
     const HRESULT initialized = port.initialize(node, kind, stream, output != FALSE);
     return FAILED(initialized) ? initialized : port.current(out);
 }
+
+#include "guest_mf_presentation_wire.inc"
+#include "guest_mf_memory_stream.inc"
+#include "guest_mf_variant_helpers.inc"
+#include "guest_mf_network_address.inc"
+#include "guest_mf_host_lookup.inc"
+#include "guest_mf_configuration.inc"
+#include "guest_mf_socket_transport.inc"

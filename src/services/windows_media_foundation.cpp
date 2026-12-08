@@ -4,6 +4,7 @@
 #include "service_callback_task.hpp"
 #include <numeric>
 #include "mf_interfaces.hpp"
+#include "mf_event_variant_layout.h"
 #include "mf_image_layout.h"
 #include "mf_video_layout.h"
 #include "mf_fp16_layout.h"
@@ -15,6 +16,8 @@
 #include "x64arm/pe_loader.hpp"
 #include "mf_h264.hpp"
 #include "mf_work_deadlines.hpp"
+#include "mf_opm_trust_anchors.hpp"
+#include "registry_text_view.hpp"
 #include "mf_source_formats.hpp"
 #include "x64arm/windows_guid.hpp"
 #include "x64arm/security_descriptor.hpp"
@@ -70,6 +73,13 @@ constexpr std::uint32_t invalid=0x80070057U,pointer_error=0x80004003U,no_interfa
     missing=0xc00d36e6U,type_error=0xc00d36bdU,small=0xc00d36b1U,not_initialized=0xc00d36b6U,
     shutdown=0xc00d3e85U,no_events=0xc00d3e80U,invalid_index=0xc00d36bfU;
 struct Failure {std::uint32_t code;};
+bool mf_trace_errors_enabled(){
+    static const bool enabled=[] {
+        const auto* value=std::getenv("X64ARM_TRACE_MEDIA_ERRORS");
+        return value && std::string_view(value)=="1";
+    }();
+    return enabled;
+}
 std::uint64_t mf_com_slot(const GuestMemory& memory,std::uint8_t bits,std::uint64_t object,unsigned slot){
     const auto table=memory.load(GuestAddress{object},bits);
     return memory.load(GuestAddress{table+slot*(bits/8U)},bits);
@@ -88,6 +98,7 @@ public:
 };
 struct Value {
     std::uint32_t type{};std::uint64_t scalar{};Guid id{};std::u16string text;std::vector<std::uint8_t> blob;
+    std::vector<Value> elements;
     bool operator==(const Value&)const=default;
 };
 std::optional<Guid> media_attribute_guid(const std::map<Guid,Value>& attributes,const Guid& key){
@@ -95,10 +106,10 @@ std::optional<Guid> media_attribute_guid(const std::map<Guid,Value>& attributes,
     if(it==attributes.end() || it->second.type!=72)return std::nullopt;
     return it->second.id;
 }
-// 屬性存放區的序列化（MFGetAttributesAsBlob／MFInitAttributesFromBlob、MFSerializeAttributesToStream 與 MF_MT_WRAPPED_TYPE 共用）：
+// 保留舊版依參照的屬性串流表示及既有資料的讀取能力。
 // UINT32 筆數，之後每筆 {GUID 鍵, UINT32 型別, 內容}；UINT32 為 4 位元組、UINT64／double 為 8 位元組、GUID 為 16 位元組、
 // 字串為 UINT32 字元數＋UTF-16、BLOB 為 UINT32 長度＋位元組；IUnknown 只在 by_reference 時寫入 8 位元組指標，否則略過。
-std::vector<std::uint8_t> encode_attributes(const std::map<Guid,Value>& attributes,bool by_reference){
+std::vector<std::uint8_t> encode_legacy_attributes(const std::map<Guid,Value>& attributes,bool by_reference){
     std::vector<std::uint8_t> out(4);std::uint32_t count=0;
     const auto put=[&](std::uint64_t value,unsigned size){for(unsigned i=0;i<size;++i)out.push_back(static_cast<std::uint8_t>(value>>(8*i)));};
     for(const auto& [key,value]:attributes){
@@ -114,7 +125,86 @@ std::vector<std::uint8_t> encode_attributes(const std::map<Guid,Value>& attribut
     }
     for(unsigned i=0;i<4;++i)out[i]=static_cast<std::uint8_t>(count>>(8*i));return out;
 }
+constexpr std::uint32_t mf_attributes_magic=0x494d4641;
+constexpr std::size_t mf_attribute_row_bytes=32,mf_attribute_header_bytes=8;
+
+// Windows 的屬性區塊以固定大小的索引記錄指向變長資料，偏移以區塊起始位址為基準。
+std::vector<std::uint8_t> encode_attributes(const std::map<Guid,Value>& attributes,bool by_reference){
+    if(by_reference)return encode_legacy_attributes(attributes,true);
+    const auto count=std::ranges::count_if(attributes,[](const auto& entry){return entry.second.type!=13;});
+    if(count>65536)throw Failure{invalid};
+    std::vector<std::uint8_t> result(mf_attribute_header_bytes+static_cast<std::size_t>(count)*mf_attribute_row_bytes);
+    mf_video_write32(result.data(),mf_attributes_magic);
+    mf_video_write32(result.data()+4,static_cast<std::uint32_t>(count));
+    std::size_t offset=mf_attribute_header_bytes;
+    for(const auto& [key,value]:attributes){
+        if(value.type==13)continue;
+        auto* row=result.data()+offset;
+        std::copy(key.begin(),key.end(),row);
+        mf_video_write32(row+16,value.type);
+        const auto put_offset=[&](std::size_t length){
+            if(result.size()>UINT32_MAX || length>UINT32_MAX-result.size())throw Failure{invalid};
+            mf_video_write32(row+24,static_cast<std::uint32_t>(length));
+            mf_video_write32(row+28,static_cast<std::uint32_t>(result.size()));
+        };
+        switch(value.type){
+        case 19:case 21:case 5:
+            mf_video_write32(row+24,static_cast<std::uint32_t>(value.scalar));
+            if(value.type!=19)mf_video_write32(row+28,static_cast<std::uint32_t>(value.scalar>>32));
+            break;
+        case 72:
+            put_offset(value.id.size());result.insert(result.end(),value.id.begin(),value.id.end());break;
+        case 31:
+            if(value.text.size()>=UINT32_MAX/2)throw Failure{invalid};
+            put_offset((value.text.size()+1)*2);
+            for(const auto ch:value.text){result.push_back(static_cast<std::uint8_t>(ch));result.push_back(static_cast<std::uint8_t>(ch>>8));}
+            result.push_back(0);result.push_back(0);break;
+        case 0x1011:
+            put_offset(value.blob.size());result.insert(result.end(),value.blob.begin(),value.blob.end());break;
+        default:throw Failure{type_error};
+        }
+        offset+=mf_attribute_row_bytes;
+    }
+    return result;
+}
+
+std::optional<std::vector<std::pair<Guid,Value>>> decode_native_attributes(std::span<const std::uint8_t> bytes){
+    if(bytes.size()<mf_attribute_header_bytes)return std::nullopt;
+    const auto count=mf_video_read32(bytes.data()+4);
+    if(count>65536 || count>(bytes.size()-mf_attribute_header_bytes)/mf_attribute_row_bytes)return std::nullopt;
+    const auto table_end=mf_attribute_header_bytes+count*mf_attribute_row_bytes;
+    std::vector<std::pair<Guid,Value>> items;
+    items.reserve(count);
+    for(std::size_t at=mf_attribute_header_bytes;at<table_end;at+=mf_attribute_row_bytes){
+        const auto* row=bytes.data()+at;
+        Guid key;std::copy_n(row,key.size(),key.begin());
+        Value value;value.type=mf_video_read32(row+16);
+        if(mf_video_read32(row+20))return std::nullopt;
+        const auto first=mf_video_read32(row+24),second=mf_video_read32(row+28);
+        if(value.type==19)value.scalar=first;
+        else if(value.type==21 || value.type==5)value.scalar=first|(std::uint64_t{second}<<32);
+        else{
+            if(second<table_end || second>bytes.size() || first>bytes.size()-second)return std::nullopt;
+            const auto payload=bytes.subspan(second,first);
+            if(value.type==72){
+                if(payload.size()!=value.id.size())return std::nullopt;
+                std::copy(payload.begin(),payload.end(),value.id.begin());
+            }else if(value.type==31){
+                if(first<2 || (first&1U) || mf_wave_read16(payload.data()+first-2))return std::nullopt;
+                for(std::size_t i=0;i<first-2;i+=2){
+                    const auto ch=mf_wave_read16(payload.data()+i);if(!ch)break;
+                    value.text.push_back(static_cast<char16_t>(ch));
+                }
+            }else if(value.type==0x1011)value.blob.assign(payload.begin(),payload.end());
+            else return std::nullopt;
+        }
+        items.emplace_back(key,std::move(value));
+    }
+    return items;
+}
+
 std::optional<std::vector<std::pair<Guid,Value>>> decode_attributes(std::span<const std::uint8_t> bytes){
+    if(bytes.size()>=4 && mf_video_read32(bytes.data())==mf_attributes_magic)return decode_native_attributes(bytes);
     std::size_t at=0;
     const auto take=[&](unsigned size)->std::optional<std::uint64_t>{if(bytes.size()-at<size)return std::nullopt;std::uint64_t value=0;for(unsigned i=0;i<size;++i)value|=std::uint64_t{bytes[at+i]}<<(8*i);at+=size;return value;};
     const auto count=take(4);if(!count || *count>65536)return std::nullopt;
@@ -217,7 +307,9 @@ struct Object {
     std::unique_ptr<mf::VideoOutput> video_output;
     std::uint64_t render_window{};
     // MFCreateSystemTimeSource：state 為 MFCLOCK_STATE（0 無效、1 執行、2 停止、3 暫停），clock／system 是最近一次轉換時的時鐘與系統時間。
-    struct Timing {std::uint32_t state{};std::int64_t clock{},system{};float rate{1};} timing;
+    struct Timing {std::uint32_t state{};std::int64_t clock{},system{};double rate{1};} timing;
+    struct UnderlyingRate {std::int64_t previous{};double requested{1};bool pending{};};
+    std::unique_ptr<UnderlyingRate> underlying_rate;
     // IMFTrackedSample（tracked 為 MFCreateTrackedSample 建立）與樣本池歸屬。
     bool tracked{},evr_sample{},surface_reference{},evr_memory_buffer{};
     std::optional<std::pair<std::uint64_t,std::uint64_t>> desired_time;
@@ -237,8 +329,10 @@ struct MediaFoundationState {
         pool.initialized=false;return std::pair{std::move(idle),std::exchange(pool.type,0)};
     }
     std::vector<std::uint32_t> startups;
+    std::uint32_t startup_version{};
     std::uint32_t rt_startups{};
     bool platform_stopping{};
+    bool legacy_private_work_queues{};
     std::uint64_t async_results{},platform_unlock_event{};
     bool work_platform_locked() const { return platform_locks || async_results; }
     bool work_queues_available() const { return work_platform_active() && !platform_stopping; }
@@ -285,6 +379,8 @@ struct MediaFoundationState {
     std::map<std::uint32_t,WorkQueue> queues;std::map<std::u16string,std::uint32_t> shared_queues;
     std::uint32_t next_queue{0x10001},platform_locks{};
     std::set<std::uint32_t> long_running_queues;
+    // 以工作識別碼記錄巢狀阻塞，避免重用 worker 時繼承舊狀態。
+    std::map<std::uint64_t,std::uint32_t> blocked_work_items;
     // MFRegisterPlatformWithMMCSS：標準佇列（識別碼 0～8）共用的 MMCSS 設定；mmcss_threads 記錄目前套用中的工作執行緒與工作 handle。
     WorkQueue platform;std::map<std::uint64_t,std::uint64_t> mmcss_threads;
     // MFTRegisterLocal／MFTRegisterLocalByCLSID 的本機登錄（factory 非零時持有類別工廠的參照）；登錄表中的 MFT 也以同一結構讀出。
@@ -296,6 +392,7 @@ struct MediaFoundationState {
     // MFJoinWorkQueue：檔案以完成鍵＝cookie 繫結到 MF 的內部完成埠；封包的 OVERLAPPED 位於 MFASYNCRESULT 的介面指標之後，完成時放入加入的工作佇列。
     struct Join {std::uint32_t queue{};std::uint64_t file{};};
     std::uint64_t io_port{},next_join{1};std::map<std::uint64_t,Join> joins;std::set<std::uint64_t> bound_files;
+    std::uint64_t legacy_io_port{};
     // MFGetPluginControl：程序內唯一物件；偏好以 {類型, 小寫選擇字串} 為鍵（值為原字串與 CLSID），停用清單為 {類型, CLSID}。
     std::uint64_t plugin_control{};
     struct Plugins {std::map<std::pair<std::uint32_t,std::u16string>,std::pair<std::u16string,mf::Guid>> preferred;std::vector<std::pair<std::uint32_t,mf::Guid>> disabled;std::uint32_t policy{};} plugins;
@@ -313,7 +410,9 @@ bool WindowsServices::media_foundation_ready(std::uint64_t pointer,std::uint64_t
 }
 bool WindowsServices::media_foundation_waiting() const {
     if(!media_foundation_)return false;if(!media_foundation_->work_items.empty())return true;
-    if(media_foundation_->io_port)if(const auto port=runtime_.completion_ports.find(media_foundation_->io_port);port!=runtime_.completion_ports.end() && !port->second.packets.empty())return true;for(const auto& [id,thread]:threads_.items){(void)id;if(thread.status==ThreadStatus::Waiting && thread.wait.kind==ThreadWaitKind::MediaFoundation && !thread.wait.handles.empty()){const auto found=media_foundation_->objects.find(thread.wait.handles.front());if(found!=media_foundation_->objects.end() && (found->second.object->kind==mf::Reader || found->second.object->kind==mf::Session))return true;}}for(const auto& [pointer,entry]:media_foundation_->objects){(void)pointer;if(entry.kind==entry.object->kind && entry.object->job_held)return true;}return false;
+    for(const auto handle:{media_foundation_->io_port,media_foundation_->legacy_io_port})
+        if(const auto port=runtime_.completion_ports.find(handle);port!=runtime_.completion_ports.end() && !port->second.packets.empty())return true;
+    for(const auto& [id,thread]:threads_.items){(void)id;if(thread.status==ThreadStatus::Waiting && thread.wait.kind==ThreadWaitKind::MediaFoundation && !thread.wait.handles.empty()){const auto found=media_foundation_->objects.find(thread.wait.handles.front());if(found!=media_foundation_->objects.end() && (found->second.object->kind==mf::Reader || found->second.object->kind==mf::Session))return true;}}for(const auto& [pointer,entry]:media_foundation_->objects){(void)pointer;if(entry.kind==entry.object->kind && entry.object->job_held)return true;}return false;
 }
 void WindowsServices::refresh_work_deadlines(){
     const auto& deadlines=media_foundation_->deadlines;
@@ -353,6 +452,45 @@ void WindowsServices::poll_media_foundation(GuestMemory& memory){
             memory.store(GuestAddress{result+(x86_?28U:48U)},32,item.status);memory.store(GuestAddress{result+(x86_?32U:52U)},32,static_cast<std::uint32_t>(packet.bytes));
             ++item.refs;const auto table=memory.load(GuestAddress{item.callback},width);
             media_foundation_->enqueue({result,memory.load(GuestAddress{table+4*unit},width),item.callback,join->second.queue},runtime_.clock_ticks);
+        }
+    }
+    if(const auto port=runtime_.completion_ports.find(media_foundation_->legacy_io_port);port!=runtime_.completion_ports.end()){
+        // 舊版完成埠以零完成鍵接收 MFASYNCRESULT 內嵌的 OVERLAPPED。
+        // 呼叫端持有結果到完成，派送期間再保留自己的參照。
+        const std::uint8_t width=x86_?32:64;
+        const unsigned unit=width/8U,callback_offset=x86_?24U:40U,status_offset=x86_?28U:48U;
+        const auto method=[&](std::uint64_t pointer,unsigned slot){
+            return memory.load(GuestAddress{memory.load(GuestAddress{pointer},width)+slot*unit},width);
+        };
+        while(!port->second.packets.empty()){
+            const auto packet=port->second.packets.front();
+            if(packet.key || packet.overlapped<unit){port->second.packets.pop_front();continue;}
+            try{
+                const auto pointer=packet.overlapped-unit;
+                const auto found=media_foundation_->objects.find(pointer);
+                const auto error=completion_packet_error(packet.status);
+                const auto status=error?0x80070000U|(error&0xffffU):0U;
+                const auto write_completion=[&]{
+                    if(error)memory.store(GuestAddress{pointer+status_offset},32,status);
+                    memory.store(GuestAddress{pointer+status_offset+4},32,static_cast<std::uint32_t>(packet.bytes));
+                };
+                if(found!=media_foundation_->objects.end()){
+                    auto& result=*found->second.object;
+                    if(result.kind==mf::Async && result.callback){
+                        write_completion();
+                        if(error)result.status=status;
+                        media_foundation_->enqueue({pointer,method(result.callback,4),result.callback,3},runtime_.clock_ticks);
+                        ++result.refs;
+                    }
+                }else if(const auto callback=memory.load(GuestAddress{pointer+callback_offset},width)){
+                    const MediaFoundationState::WorkItem item{pointer,method(callback,4),callback,3,0,method(pointer,2),runtime_.clock_ticks};
+                    const auto retain=method(pointer,1);
+                    write_completion();
+                    if(!dispatch({{retain,{pointer}},{item.invoke,{callback,pointer}},{item.result_release,{pointer}}},&item))
+                        break;
+                }
+            }catch(const MemoryFault&){}
+            port->second.packets.pop_front();
         }
     }
     // 非多執行緒的使用者佇列依提交順序一次派送一個，工作結束時由 internal-mf!QueueDone 解除；其他佇列可並行。
@@ -451,6 +589,11 @@ std::span<const WindowsServiceDescriptor> media_foundation_service_descriptors()
     static const auto table=[] {
         std::vector<WindowsServiceDescriptor> result{
             {"mfplat.dll","MFStartup",2,0,0,3},{"mfplat.dll","MFShutdown",0},
+            {"mfplat.dll","MFGetPlatformVersion",0},{"mfplat.dll","MFIsFeatureEnabled",1,0,0,1},
+            {"mfplat.dll","MFGetPrivateWorkqueues",1},
+            {"mfplat.dll","MFGetMFTMerit",4,0,0,2},
+            {"mfplat.dll","MFRecordError",1,0,0,1},
+            {"mfplat.dll","MFTraceError",6},{"mfplat.dll","MFTraceFuncEnter",4},
             {"rtworkq.dll","RtwqSetLongRunning",2,0,0,3},
             {"rtworkq.dll","RtwqSetDeadline",3,0x2,0,1},{"rtworkq.dll","RtwqSetDeadline2",4,0x6,0,1},
             {"rtworkq.dll","RtwqCancelDeadline",1},
@@ -479,6 +622,7 @@ std::span<const WindowsServiceDescriptor> media_foundation_service_descriptors()
             {"mf.dll","MFGetSupportedMimeTypes",1},{"mf.dll","MFGetSupportedSchemes",1},
             {"mfplat.dll","MFCreateSourceResolver",1},{"mfreadwrite.dll","MFCreateSourceReaderFromURL",3},{"mfreadwrite.dll","MFCreateSourceReaderFromByteStream",3},{"mfreadwrite.dll","MFCreateSourceReaderFromMediaSource",3},{"mfreadwrite.dll","MFCreateSinkWriterFromURL",4},{"mfplat.dll","MFCreateFile",5,0,0,7},{"mfplat.dll","MFCreateMFByteStreamOnStream",2},{"mfplat.dll","MFCreateMFByteStreamOnStreamEx",2},{"mfplat.dll","MFCreateStreamOnMFByteStream",2},{"mfplat.dll","MFCreateStreamOnMFByteStreamEx",3},{"internal-mf","PipelinePoll",1},
             {"applejuice-mf-readwrite-host.dll","QueryReadWriteState",0},
+            {"applejuice-mf-topology-host.dll","QueryNetworkPlatform",0},
             {"applejuice-mf-source-host.dll","ResolvePluginUrl",5,0,0,5},
             {"applejuice-mf-source-host.dll","ResolvePluginByteStream",3,0,0,2},
             {"applejuice-mf-video-host.dll","MakeVideoOutput",1},
@@ -497,12 +641,16 @@ std::span<const WindowsServiceDescriptor> media_foundation_service_descriptors()
             {"internal-mf","SessionConfigureVideo",3},{"internal-mf","SessionSubmitVideo",3},
             {"mfplat.dll","MFAllocateWorkQueue",1},{"mfplat.dll","MFAllocateWorkQueueEx",2,0,0,1},{"mfplat.dll","MFAllocateSerialWorkQueue",2,0,0,1},
             {"mfplat.dll","MFLockWorkQueue",1,0,0,1},{"mfplat.dll","MFUnlockWorkQueue",1,0,0,1},{"mfplat.dll","MFLockSharedWorkQueue",4,0,0,2},
+            {"mfplat.dll","MFIsQueueThread",1,0,0,1},{"mfplat.dll","MFBlockThread",0},{"mfplat.dll","MFUnblockThread",0},
+            {"mfplat.dll","MFGetIoPortHandle",0},{"mfplat.dll","MFJoinIoPort",1},
+            {"mfplat.dll","MFCreateSystemUnderlyingClock",1},
             {"mfplat.dll","MFLockPlatform",0},{"mfplat.dll","MFUnlockPlatform",0},{"mfplat.dll","MFGetTimerPeriodicity",1},
             {"mfplat.dll","MFScheduleWorkItem",4,0x4},{"mfplat.dll","MFScheduleWorkItemEx",3,0x2},{"mfplat.dll","MFCancelWorkItem",1,0x1},
             {"mfplat.dll","MFPutWaitingWorkItem",4,0,0,2},{"mfplat.dll","MFAddPeriodicCallback",3},{"mfplat.dll","MFRemovePeriodicCallback",1,0,0,1},
             {"mfplat.dll","MFGetAttributesAsBlobSize",2},{"mfplat.dll","MFGetAttributesAsBlob",3,0,0,4},{"mfplat.dll","MFInitAttributesFromBlob",3,0,0,4},
             {"mfplat.dll","MFSerializeAttributesToStream",3,0,0,2},{"mfplat.dll","MFDeserializeAttributesFromStream",3,0,0,2},
-            {"mfplat.dll","MFWrapMediaType",4},{"mfplat.dll","MFUnwrapMediaType",2},{"mfplat.dll","MFCompareFullToPartialMediaType",2},
+            {"mfplat.dll","MFSerializeMediaTypeToStream",2},{"mfplat.dll","MFDeserializeMediaTypeFromStream",2},
+            {"mfplat.dll","MFWrapMediaType",4},{"mfplat.dll","MFUnwrapMediaType",2},{"mfplat.dll","MFStreamDescriptorProtectMediaType",2},{"mfplat.dll","MFCompareFullToPartialMediaType",2},
             {"mfplat.dll","MFAverageTimePerFrameToFrameRate",3,0x1},{"mfplat.dll","MFllMulDiv",4,0xf},{"mfplat.dll","MFHeapAlloc",5,0,0,0x1a},{"mfplat.dll","MFHeapFree",1},
             {"mfplat.dll","MFCreatePathFromURL",2},{"mfplat.dll","MFCreateURLFromPath",2},
             {"mfplat.dll","MFCreateVideoMediaTypeFromSubtype",2},{"mfplat.dll","MFCreateVideoMediaType",2},{"mfplat.dll","MFCreateAudioMediaType",2},
@@ -513,7 +661,13 @@ std::span<const WindowsServiceDescriptor> media_foundation_service_descriptors()
             {"mfplat.dll","MFInitMediaTypeFromVideoInfoHeader2",4,0,0,4},{"mfplat.dll","MFInitMediaTypeFromMPEG1VideoInfo",4,0,0,4},{"mfplat.dll","MFInitMediaTypeFromMPEG2VideoInfo",4,0,0,4},
             {"mfplat.dll","MFInitMediaTypeFromMFVideoFormat",3,0,0,4},{"mfplat.dll","MFInitMediaTypeFromAMMediaType",2},{"mfplat.dll","MFInitAMMediaTypeFromMFMediaType",3,0,2},
             {"mfplat.dll","MFCreateAMMediaTypeFromMFMediaType",3,0,2},{"mfplat.dll","MFCreateMFVideoFormatFromMFMediaType",3},{"mfplat.dll","MFCreateMediaTypeFromRepresentation",3,0,1},
-            {"mfplat.dll","MFInitVideoFormat_RGB",4,0,0,0xe},{"mfplat.dll","MFConvertColorInfoToDXVA",2},{"mfplat.dll","MFMapDX9FormatToDXGIFormat",1,0,0,1},
+            {"mfplat.dll","MFInitVideoFormat",2,0,0,2},{"mfplat.dll","MFInitVideoFormat_RGB",4,0,0,0xe},
+            {"mfplat.dll","MFValidateMediaTypeSize",3,0,1,4},
+            {"mfplat.dll","FormatTagFromWfx",1},{"mfplat.dll","ValidateWaveFormat",1},
+            {"mfplat.dll","GetAMSubtypeFromD3DFormat",2,0,0,2},{"mfplat.dll","GetD3DFormatFromMFSubtype",1},
+            {"mfplat.dll","MFPlatformLittleEndian",0},{"mfplat.dll","MFPlatformBigEndian",0},
+            {"mfplat.dll","MFGetRandomNumber",2,0,0,2},{"mfplat.dll","MFAppendCollection",2},
+            {"mfplat.dll","MFConvertColorInfoToDXVA",2},{"mfplat.dll","MFMapDX9FormatToDXGIFormat",1,0,0,1},
             {"mfplat.dll","MFMapDXGIFormatToDX9Format",1,0,0,1},
             {"mf.dll","MFCreateTranscodeProfile",1},{"mf.dll","MFCreateSimpleTypeHandler",1},{"mf.dll","MFShutdownObject",1},
             {"mfplat.dll","MFBeginCreateFile",7,0,0,7},{"mfplat.dll","MFEndCreateFile",2},{"mfplat.dll","MFCancelCreateFile",1},{"mfplat.dll","MFCreateTempFile",4,0,0,7},
@@ -529,11 +683,39 @@ std::span<const WindowsServiceDescriptor> media_foundation_service_descriptors()
             {"mfplat.dll","MFRegisterPlatformWithMMCSS",3,0,0,4},{"mfplat.dll","MFUnregisterPlatformFromMMCSS",0},
             {"internal-mf","BufferDestroy",1},{"internal-mf","B_LockHost",4},{"internal-mf","B_UnlockHost",1}};
         std::set<std::string_view> names;const auto append=[&](const auto& methods){for(const auto& m:methods)if(names.insert(m.name).second)result.push_back({"internal-mf",m.name,m.args,m.wide,m.aggregate,m.narrow});};
-        append(mf::common);for(unsigned k=0;k<=mf::TranscodeProfile;++k)append(mf::methods(static_cast<mf::Kind>(k)));
+        append(mf::common);for(unsigned k=0;k<=mf::ClockRateMatch;++k)append(mf::methods(static_cast<mf::Kind>(k)));
         return result;
     }();return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    #include "mf_opm_codec_service.inc"
+    if(service.symbol=="MFRecordError" || service.symbol=="MFTraceError" || service.symbol=="MFTraceFuncEnter"){
+        const WindowsCall call(state,memory,service);
+        if(mf_trace_errors_enabled()){
+            if(service.symbol=="MFRecordError"){
+                std::fprintf(stderr,"[media-foundation] MFRecordError value=0x%08x\n",
+                    static_cast<unsigned>(static_cast<std::uint32_t>(call(0))));
+            }else{
+                // 零售版忽略這些內部記錄參數，診斷模式也不讀取呼叫端的字串或私有結構。
+                std::fprintf(stderr,"[media-foundation] %.*s\n",
+                    static_cast<int>(service.symbol.size()),service.symbol.data());
+            }
+        }
+        call.return_to(state,0);
+        return std::nullopt;
+    }
+    if(service.symbol=="MFGetPlatformVersion" || service.symbol=="MFIsFeatureEnabled"){
+        const WindowsCall call(state,memory,service);
+        const auto version=media_foundation_?media_foundation_->startup_version:0U;
+        if(service.symbol=="MFGetPlatformVersion")call.return_to(state,version);
+        else call.return_to(state,static_cast<std::uint32_t>(call(0))!=0 || (version>>16)>=2);
+        return std::nullopt;
+    }
+    if(service.symbol=="QueryNetworkPlatform"){
+        const bool ready=media_foundation_ && !media_foundation_->startups.empty() && !media_foundation_->platform_stopping;
+        WindowsCall(state,memory,service).return_to(state,ready?0:0xc00d36b0U);
+        return std::nullopt;
+    }
     if(service.symbol=="QueryReadWriteState"){
         std::uint32_t flags=0;
         if(media_foundation_){
@@ -576,6 +758,98 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
         return std::nullopt;
     }
     // 純影像工具保留完整宿主回退，不配置 COM／解碼器狀態。
+    if(service.symbol=="MFInitVideoFormat" || service.symbol=="MFInitVideoFormat_RGB"){
+        const WindowsCall call(state,memory,service);
+        std::array<MfImageByte,MF_VIDEO_FORMAT_SIZE> format;
+        auto* destination=call(0)?format.data():nullptr;
+        const auto status=service.symbol=="MFInitVideoFormat"?mf_video_init_standard(destination,static_cast<MfImageWord>(call(1))):
+            mf_video_init_rgb(destination,static_cast<MfImageWord>(call(1)),static_cast<MfImageWord>(call(2)),static_cast<MfImageWord>(call(3)));
+        if(!status)memory.write(GuestAddress{call(0)},format);
+        call.return_to(state,status);return std::nullopt;
+    }
+    if(service.symbol=="MFValidateMediaTypeSize"){
+        const WindowsCall call(state,memory,service);
+        struct Block { GuestMemory& memory; std::uint64_t address; };
+        const Block block{memory,call(1)};
+        const auto read=[](const void* context,MfImageWord offset,MfImageByte* bytes,unsigned size)->int{
+            const auto& source=*static_cast<const Block*>(context);
+            if(source.address>UINT64_MAX-offset)return 0;
+            try{source.memory.read(GuestAddress{source.address+offset},std::span{bytes,size});return 1;}
+            catch(const MemoryFault&){return 0;}
+        };
+        std::array<MfImageByte,16> type;
+        memory.read(GuestAddress{call(0)},type);
+        const auto status=mf_media_validate(mf_media_block_kind(type.data()),read,block.address?&block:nullptr,
+                                            static_cast<MfImageWord>(call(2)),x86_);
+        call.return_to(state,status);return std::nullopt;
+    }
+    if(service.symbol=="FormatTagFromWfx" || service.symbol=="ValidateWaveFormat"){
+        const WindowsCall call(state,memory,service);
+        const auto address=call(0);
+        const bool validate=service.symbol=="ValidateWaveFormat";
+        std::array<MfImageByte,40> wave{};
+        const std::span bytes{wave};
+        memory.read(GuestAddress{address},bytes.first(2));
+        const auto tag=mf_wave_read16(wave.data());
+        if(tag==MF_WAVE_EXTENSIBLE){
+            memory.read(GuestAddress{address+2},bytes.subspan(2,16));
+            if(mf_wave_read16(wave.data()+16)>=MF_WAVE_EXTENSION_SIZE)
+                memory.read(GuestAddress{address+18},bytes.subspan(18));
+        }else if(validate && (tag==MF_WAVE_PCM || tag==MF_WAVE_FLOAT)){
+            memory.read(GuestAddress{address+2},bytes.subspan(2,14));
+        }
+        call.return_to(state,validate?static_cast<unsigned>(mf_wave_validate(wave.data())):mf_wave_tag(wave.data()));
+        return std::nullopt;
+    }
+    if(service.symbol=="GetAMSubtypeFromD3DFormat" || service.symbol=="GetD3DFormatFromMFSubtype"){
+        // 傳回 16 位元組 GUID 時，Win32／Win64 都有呼叫者提供的隱含結果指標。
+        const WindowsCall call(state,memory,service);
+        Guid subtype;
+        if(service.symbol=="GetAMSubtypeFromD3DFormat"){
+            mf_am_subtype_from_d3d(static_cast<MfImageWord>(call(1)),subtype.data());
+            memory.write(GuestAddress{call(0)},subtype);
+            call.return_to(state,call(0));
+        }else{
+            memory.read(GuestAddress{call(0)},subtype);
+            call.return_to(state,mf_d3d_from_subtype(subtype.data()));
+        }
+        return std::nullopt;
+    }
+    if(service.symbol=="MFPlatformLittleEndian" || service.symbol=="MFPlatformBigEndian"){
+        WindowsCall(state,memory,service).return_to(state,mf_platform_little_endian()==(service.symbol=="MFPlatformLittleEndian"));
+        return std::nullopt;
+    }
+    if(service.symbol=="MFGetRandomNumber"){
+        const WindowsCall call(state,memory,service);
+        const auto size=static_cast<std::uint32_t>(call(1));
+        const auto status=!call(0) || !size?invalid:fill_random(memory,call(0),size)?0U:0x8007000eU;
+        call.return_to(state,status);
+        return std::nullopt;
+    }
+    if(service.symbol=="MFAppendCollection"){
+        return nested_continuation(state,memory,service.symbol,[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+            const WindowsCall call(s,m,service);
+            const auto destination=call(0),source=call(1);
+            std::uint32_t status=pointer_error;
+            if(destination && source){
+                const std::uint8_t bits=x86_?32:64;
+                MfGuidFrame frame(s,m);
+                const auto count_address=frame.address(),element_address=count_address+8;
+                status=static_cast<std::uint32_t>(co_await service_callback::call_value(mf_com_slot(m,bits,source,3),{source,count_address}));
+                const auto count=m.load(GuestAddress{count_address},32);
+                for(std::uint32_t i=0;!(status&0x80000000U) && i<count;++i){
+                    m.store(GuestAddress{element_address},bits,0);
+                    status=static_cast<std::uint32_t>(co_await service_callback::call_value(mf_com_slot(m,bits,source,4),{source,i,element_address}));
+                    const auto element=m.load(GuestAddress{element_address},bits);
+                    if(!(status&0x80000000U))
+                        status=static_cast<std::uint32_t>(co_await service_callback::call_value(mf_com_slot(m,bits,destination,5),{destination,element}));
+                    if(element)(void)co_await service_callback::call_value(mf_com_slot(m,bits,element,2),{element});
+                }
+            }
+            call.return_to(s,status);
+            co_return std::nullopt;
+        });
+    }
     if(service.symbol=="MFCalculateBitmapImageSize" || service.symbol=="MFGetUncompressedVideoFormat" ||
        service.symbol=="MFIsFormatYUV" || service.symbol=="MFConvertColorInfoFromDXVA" || service.symbol=="MFConvertColorInfoToDXVA"){
         const WindowsCall call(state,memory,service);
@@ -902,8 +1176,44 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
             });
         }
     }
+    if(service.symbol=="MFSerializeMediaTypeToStream" || service.symbol=="MFDeserializeMediaTypeFromStream"){
+        return nested_continuation(state,memory,service.symbol,[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+            const WindowsCall call(s,m,service);
+            const bool serialize=service.symbol=="MFSerializeMediaTypeToStream";
+            const auto argument=call(0),stream=call(1);
+            const std::uint8_t bits=x86_?32:64;
+            std::uint32_t status=pointer_error;
+            if(stream && (serialize || argument)){
+                if(!serialize)m.store(GuestAddress{argument},bits,0);
+                MfGuidFrame frame(s,m);
+                const auto marker=frame.address(),transferred=marker+4,output=marker+8;
+                if(serialize)m.store(GuestAddress{marker},32,argument!=0);
+                status=static_cast<std::uint32_t>(co_await service_callback::call_value(mf_com_slot(m,bits,stream,serialize?4:3),{stream,marker,4,transferred}));
+                if(!(status&0x80000000U) && m.load(GuestAddress{transferred},32)!=4)
+                    status=serialize?0x8003001dU:0x8003001eU;
+                if(!(status&0x80000000U) && m.load(GuestAddress{marker},32)){
+                    const auto helper=resolve("mfplat.dll",serialize?"MFSerializeAttributesToStream":"MFDeserializeAttributesFromStream").value;
+                    std::uint64_t type=argument;
+                    const bool temporary=!serialize || !media_foundation_->objects.contains(type);
+                    if(temporary){
+                        status=static_cast<std::uint32_t>(co_await service_callback::call_value(resolve("mfplat.dll","MFCreateMediaType").value,{output}));
+                        type=m.load(GuestAddress{output},bits);
+                        if(serialize && !(status&0x80000000U))
+                            status=static_cast<std::uint32_t>(co_await service_callback::call_value(mf_com_slot(m,bits,argument,32),{argument,type}));
+                    }
+                    if(!(status&0x80000000U))status=static_cast<std::uint32_t>(co_await service_callback::call_value(helper,{type,0,stream}));
+                    if(type && temporary){
+                        if(!serialize && status==0)m.store(GuestAddress{argument},bits,type);
+                        else (void)co_await service_callback::call_value(mf_com_slot(m,bits,type,2),{type});
+                    }
+                }
+            }
+            call.return_to(s,status);
+            co_return std::nullopt;
+        });
+    }
     if(service.symbol=="MFSerializeAttributesToStream" || service.symbol=="MFDeserializeAttributesFromStream"){
-        // (pAttr, dwOptions, pStm)：串流內容為 UINT32 長度＋encode_attributes 的格式，經 ISequentialStream::Write／Read 讀寫。
+        // (pAttr, dwOptions, pStm)：串流內容為 UINT32 長度接屬性區塊，經 ISequentialStream::Write／Read 讀寫。
         // MF_ATTRIBUTE_SERIALIZE_UNKNOWN_BYREF（1）時 IUnknown 以指標寫入並由串流持有一個參照，讀回時接收該參照；否則略過 IUnknown。
         return nested_continuation(state,memory,service.symbol,[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
             const WindowsCall call(s,m,service);const bool serialize=service.symbol=="MFSerializeAttributesToStream";const std::uint8_t width=x86_?32:64;const unsigned size_of_pointer=width/8U;
@@ -1066,6 +1376,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
         else if(item->kind==mf::TimeSource && iid==mf::iid_Clock)pointer=item->pointers.at(mf::TimeSource);
         else if(item->kind==mf::D3D12Sync && iid==mf::iid_D3D12SyncObject)pointer=create(item,mf::D3D12SyncObject);
         else if(item->kind==mf::TimeSource && iid==mf::iid_StateSink)pointer=create(item,mf::StateSink);
+        else if(item->kind==mf::SystemUnderlyingClock && iid==mf::iid_ClockRateMatch)pointer=create(item,mf::ClockRateMatch);
         else if(iid==mf::iid_VideoMediaType && item->kind==mf::MediaType && item->attributes.contains(mf::MF_MT_MAJOR_TYPE) && item->attributes.at(mf::MF_MT_MAJOR_TYPE).id==mf::MFMediaType_Video)pointer=item->pointers.at(mf::MediaType);
         else if(iid==mf::iid_Generator && (item->kind==mf::Transform || item->kind==mf::Source || item->kind==mf::MediaStream))pointer=create(item,mf::Generator);
         else if(iid==mf::iid_Shutdown && item->kind==mf::Transform)pointer=create(item,mf::Shutdown);
@@ -1081,21 +1392,107 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
         else if(item->surface && ((iid==mf::iid_Surface && item->extended!=mf::iid_D3D9Surface) || iid==mf::iid_TwoD || iid==mf::iid_TwoD2))pointer=create(item,iid==mf::iid_Surface?mf::Surface:iid==mf::iid_TwoD?mf::TwoD:mf::TwoD2);
         else throw Failure{no_interface};hold(pointer);put(output,pointer,bits);
     };
-    const auto read_value=[&](std::uint64_t p){
-        require(p!=0,pointer_error);memory.check(GuestAddress{p},x86_?16:24,Access::Read);Value v;v.type=static_cast<std::uint32_t>(memory.load(GuestAddress{p},16));
-        switch(v.type){case 0:break;case 4:case 19:v.scalar=memory.load(GuestAddress{p+8},32);break;case 20:case 21:case 5:v.scalar=memory.load(GuestAddress{p+8},64);break;
-        case 13:v.scalar=memory.load(GuestAddress{p+8},bits);break;case 72:v.id=guid(memory.load(GuestAddress{p+8},bits));break;
-        case 31:v.text=read_utf16(memory,GuestAddress{memory.load(GuestAddress{p+8},bits)});break;
-        case 0x1011:{const auto size=memory.load(GuestAddress{p+8},32);v.blob=data(memory.load(GuestAddress{p+(x86_?12:16)},bits),size);break;}
-        default:throw Failure{type_error};}return v;
+    const unsigned variant_size=x86_?16:24;
+    const auto read_value_tree=[&](auto&& self,std::uint64_t p,unsigned depth)->Value{
+        require(p!=0,pointer_error);require(depth<32,type_error);
+        memory.check(GuestAddress{p},variant_size,Access::Read);
+        Value v;v.type=static_cast<std::uint32_t>(memory.load(GuestAddress{p},16));
+        if(const auto width=mf_event_scalar_size(v.type)){
+            v.scalar=memory.load(GuestAddress{p+8},static_cast<std::uint8_t>(width*8));return v;
+        }
+        if(const auto width=mf_event_vector_size(v.type);width || v.type==65){
+            const auto count=memory.load(GuestAddress{p+8},32);
+            v.blob=data(memory.load(GuestAddress{p+8+unit},bits),count*(width?width:1));return v;
+        }
+        const auto pointer=memory.load(GuestAddress{p+8},bits);
+        switch(v.type){
+        case 0:case 1:break;
+        case 13:require(!depth,type_error);v.scalar=pointer;break;
+        case 72:v.id=guid(pointer);break;
+        case 8:if(pointer)v.blob=data(pointer,memory.load(GuestAddress{pointer-4},32));break;
+        case 30:{const auto text=pointer?read_ansi(memory,pointer):std::string{};v.blob.assign(text.begin(),text.end());v.blob.push_back(0);break;}
+        case 31:if(pointer)v.text=read_utf16(memory,GuestAddress{pointer});break;
+        case 0x100c:case 0x101f:case 0x1041:{
+            const bool strings=v.type==0x101f,blobs=v.type==0x1041;
+            const auto stride=strings?unit:blobs?2*unit:variant_size;
+            const auto count=memory.load(GuestAddress{p+8},32),items=memory.load(GuestAddress{p+8+unit},bits);
+            require(count<=1048576 && (!count || items));
+            if(count)memory.check(GuestAddress{items},count*stride,Access::Read);
+            v.elements.reserve(count);
+            for(std::uint64_t i=0;i<count;++i){
+                const auto item=items+i*stride;
+                if(blobs){
+                    Value blob;blob.type=65;
+                    blob.blob=data(memory.load(GuestAddress{item+unit},bits),memory.load(GuestAddress{item},32));
+                    v.elements.push_back(std::move(blob));continue;
+                }
+                if(!strings){v.elements.push_back(self(self,item,depth+1));continue;}
+                Value text;text.type=31;
+                const auto chars=memory.load(GuestAddress{item},bits);
+                if(chars)text.text=read_utf16(memory,GuestAddress{chars});
+                v.elements.push_back(std::move(text));
+            }
+            break;
+        }
+        default:throw Failure{type_error};
+        }
+        return v;
     };
+    const auto read_value=[&](std::uint64_t p){return read_value_tree(read_value_tree,p,0);};
     const auto write_value=[&](std::uint64_t p,const Value& v){
-        check(p,x86_?16:24);memory.write(GuestAddress{p},std::vector<std::uint8_t>(x86_?16:24));put(p,v.type,16);
-        switch(v.type){case 0:break;case 4:case 19:put(p+8,v.scalar);break;case 20:case 21:case 5:put(p+8,v.scalar,64);break;case 13:hold(v.scalar);put(p+8,v.scalar,bits);break;
-        case 72:{const auto id=allocate(16);memory.write(GuestAddress{id},v.id);put(p+8,id,bits);break;}
-        case 31:{const auto bytes=utf16_bytes(v.text);const auto text=allocate(bytes.size());memory.write(GuestAddress{text},bytes);put(p+8,text,bits);break;}
-        case 0x1011:{const auto blob=allocate(v.blob.size());memory.write(GuestAddress{blob},v.blob);put(p+8,v.blob.size());put(p+(x86_?12:16),blob,bits);break;}
-        default:throw Failure{type_error};}
+        check(p,variant_size);
+        std::vector<std::uint64_t> allocations;
+        const auto owned=[&](std::size_t size){
+            allocations.push_back(0);allocations.back()=allocate(size);return allocations.back();
+        };
+        const auto copy=[&](std::span<const std::uint8_t> bytes){
+            if(bytes.empty())return std::uint64_t{};
+            const auto address=owned(bytes.size());memory.write(GuestAddress{address},bytes);return address;
+        };
+        const auto write=[&](auto&& self,std::uint64_t at,const Value& value)->void{
+            memory.fill(GuestAddress{at},0,variant_size);put(at,value.type,16);
+            if(const auto width=mf_event_scalar_size(value.type)){
+                put(at+8,value.scalar,static_cast<std::uint8_t>(width*8));return;
+            }
+            if(const auto width=mf_event_vector_size(value.type);width || value.type==65){
+                put(at+8,value.blob.size()/(width?width:1));put(at+8+unit,copy(value.blob),bits);return;
+            }
+            switch(value.type){
+            case 0:case 1:break;
+            case 13:hold(value.scalar);put(at+8,value.scalar,bits);break;
+            case 72:put(at+8,copy(value.id),bits);break;
+            case 8:{
+                allocations.push_back(0);
+                const auto bstr=allocate_bstr(memory,value.blob.size(),value.blob);
+                if(!bstr)throw std::bad_alloc{};
+                allocations.back()=bstr-8;put(at+8,bstr,bits);break;
+            }
+            case 30:put(at+8,copy(value.blob),bits);break;
+            case 31:put(at+8,copy(utf16_bytes(value.text)),bits);break;
+            case 0x100c:case 0x101f:case 0x1041:{
+                if(value.elements.empty())break;
+                const bool strings=value.type==0x101f,blobs=value.type==0x1041;
+                const auto stride=strings?unit:blobs?2*unit:variant_size;
+                const auto items=owned(value.elements.size()*stride);
+                memory.fill(GuestAddress{items},0,value.elements.size()*stride);
+                put(at+8,value.elements.size());put(at+8+unit,items,bits);
+                for(std::size_t i=0;i<value.elements.size();++i){
+                    const auto item=items+i*stride;
+                    const auto& element=value.elements[i];
+                    if(strings)put(item,copy(utf16_bytes(element.text)),bits);
+                    else if(blobs){put(item,element.blob.size());put(item+unit,copy(element.blob),bits);}
+                    else self(self,item,element);
+                }
+                break;
+            }
+            default:throw Failure{type_error};
+            }
+        };
+        try{write(write,p,v);}
+        catch(...){
+            for(const auto address:allocations)if(address)(void)free_heap(memory,address,state);
+            memory.fill(GuestAddress{p},0,variant_size);throw;
+        }
     };
     const auto set=[&](Object& item,const Guid& key,Value value){
         require(value.type==19 || value.type==21 || value.type==5 || value.type==72 || value.type==31 || value.type==0x1011 || value.type==13,type_error);
@@ -1225,7 +1622,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
         else if(name=="MFCreateStreamDescriptor" || name=="MFCreatePresentationDescriptor"){
             const bool stream=name=="MFCreateStreamDescriptor";const auto count=d(stream?1:0);const auto list=arg(stream?2:1),output=arg(stream?3:2);out(output);require(count && count<=65536);memory.check(GuestAddress{list},count*unit,Access::Read);
             std::vector<std::uint64_t> children;for(unsigned n=0;n<count;++n){const auto child=memory.load(GuestAddress{list+n*unit},bits);(void)object(child,stream?mf::MediaType:mf::Stream);children.push_back(child);}
-            const auto p=make(stream?mf::Stream:mf::Presentation);auto item=entry(p).object;item->identifier=stream?d(0):0;item->children=children;item->selected.resize(count,false);for(const auto child:children)hold(child);if(stream){item->current_type=children.front();hold(item->current_type);}put(output,p,bits);
+            const auto p=make(stream?mf::Stream:mf::Presentation);auto item=entry(p).object;item->identifier=stream?d(0):0;item->children=children;item->selected.resize(count,false);for(const auto child:children)hold(child);put(output,p,bits);
         }else if(name=="MFInitMediaTypeFromWaveFormatEx"){
             auto item=object(arg(0),mf::MediaType);require(d(2)>=16);init_wave(*item,data(arg(1),d(2)));
         }else if(name=="MFCreateWaveFormatExFromMFMediaType"){
@@ -1283,7 +1680,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
                 else if(method=="GetCount")put(arg(1),item->attributes.size());
                 else if(method=="DeleteAllItems"){for(const auto& [key,value]:item->attributes){(void)key;if(value.type==13)release(value.scalar);}item->attributes.clear();}
                 else if(method=="DeleteItem"){const auto found=item->attributes.find(guid(arg(1)));if(found!=item->attributes.end()){if(found->second.type==13)release(found->second.scalar);item->attributes.erase(found);}}
-                else if(method=="GetItemByIndex"){require(d(1)<item->attributes.size(),invalid_index);check(arg(2),16);const auto at=std::next(item->attributes.begin(),d(1));memory.write(GuestAddress{arg(2)},at->first);write_value(arg(3),at->second);}
+                else if(method=="GetItemByIndex"){require(d(1)<item->attributes.size(),invalid_index);check(arg(2),16);const auto at=std::next(item->attributes.begin(),d(1));memory.write(GuestAddress{arg(2)},at->first);if(arg(3))write_value(arg(3),at->second);}
                 else if(method=="CopyAllItems"){auto destination=entry(arg(1)).object;require(mf::attributes(destination->kind),no_interface);const auto copy=item->attributes;for(const auto& [key,value]:copy)set(*destination,key,value);}
                 else if(method=="Compare"){
                     auto theirs=entry(arg(1)).object;require(mf::attributes(theirs->kind),no_interface);require(d(2)<=4);const auto subset=[](const auto& a,const auto& b){return std::all_of(a.begin(),a.end(),[&](const auto& value){const auto found=b.find(value.first);return found!=b.end() && found->second==value.second;});};bool equal=false;
@@ -1562,18 +1959,42 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
                 }else if(name=="PC_SetPolicy"){require(d(1)<=3);plugins.policy=d(1);}
             }else if(name.starts_with("TS_") || name.starts_with("SS_")){
                 // 系統時間來源：時鐘時間＝基準時鐘＋（系統時間−基準系統時間）×速率；暫停時凍結，停止與無效為 0。
-                require(item->kind==mf::TimeSource,no_interface);auto& timing=item->timing;const auto now=static_cast<std::int64_t>(runtime_.clock_ticks);
+                require(item->kind==mf::TimeSource || item->kind==mf::SystemUnderlyingClock,no_interface);
+                auto& timing=item->timing;auto* underlying=item->underlying_rate.get();
+                const auto now=static_cast<std::int64_t>(runtime_.clock_ticks);
                 const auto clock_at=[&](std::int64_t system)->std::int64_t{
                     if(timing.state!=1)return timing.state==3?timing.clock:0;return timing.clock+static_cast<std::int64_t>(static_cast<double>(system-timing.system)*timing.rate);};
                 const auto system=static_cast<std::int64_t>(arg(1));
-                if(name=="TS_GetClockCharacteristics"){require(arg(1)!=0,pointer_error);put(arg(1),0xaU);}
-                else if(name=="TS_GetCorrelatedTime"){require(!d(1));require(arg(2)!=0 && arg(3)!=0,pointer_error);put(arg(2),static_cast<std::uint64_t>(clock_at(now)),64);put(arg(3),static_cast<std::uint64_t>(now),64);}
+                if(name=="TS_GetClockCharacteristics"){require(arg(1)!=0,pointer_error);put(arg(1),underlying?0xeU:0xaU);}
+                else if(name=="TS_GetCorrelatedTime"){
+                    require(!d(1),underlying?0xc00d9c40U:invalid);
+                    check(arg(2),8);check(arg(3),8);
+                    auto correlated=clock_at(now);
+                    if(underlying){
+                        correlated=std::max(correlated,underlying->previous);
+                        underlying->previous=correlated;
+                        if(std::exchange(underlying->pending,false) && underlying->requested>0.0){
+                            timing.clock=correlated;timing.system=now;timing.rate=1.0/underlying->requested;
+                        }
+                    }
+                    put(arg(2),static_cast<std::uint64_t>(correlated),64);put(arg(3),static_cast<std::uint64_t>(now),64);
+                }
                 else if(name=="TS_GetContinuityKey"){require(arg(1)!=0,pointer_error);put(arg(1),0);}
-                else if(name=="TS_GetState"){require(arg(2)!=0,pointer_error);put(arg(2),timing.state);}
+                else if(name=="TS_GetState"){require(!underlying || !d(1),0xc00d9c40U);require(arg(2)!=0,pointer_error);put(arg(2),timing.state);}
                 else if(name=="TS_GetProperties"){
                     // MFCLOCK_PROPERTIES：相關速率 0、時鐘 GUID_NULL、MFCLOCK_RELATIVE_FLAG_JITTER_NEVER_AHEAD、10 MHz、容差未知（50000）、抖動 1。
-                    check(arg(1),48);std::vector<std::uint8_t> bytes(48);fmt_put(bytes,24,1,4);fmt_put(bytes,32,10000000,8);fmt_put(bytes,40,50000,4);fmt_put(bytes,44,1,4);memory.write(GuestAddress{arg(1)},bytes);
+                    check(arg(1),48);std::vector<std::uint8_t> bytes(48);fmt_put(bytes,24,underlying?0:1,4);fmt_put(bytes,32,10000000,8);fmt_put(bytes,40,50000,4);fmt_put(bytes,44,1,4);memory.write(GuestAddress{arg(1)},bytes);
                 }else if(name=="TS_GetUnderlyingClock"){out(arg(1));const auto p=item->pointers.at(mf::TimeSource);hold(p);put(arg(1),p,bits);}
+                else if(name=="TS_AdjustSpeed" || name=="TS_ResetSpeed"){
+                    require(underlying!=nullptr,no_interface);
+                    double rate=1;
+                    if(name=="TS_AdjustSpeed"){
+                        if(x86_)rate=std::bit_cast<double>(arg(1));
+                        else std::memcpy(&rate,state.xmm[1].data(),sizeof(rate));
+                    }
+                    underlying->requested=std::clamp(rate,0.75,1.25);
+                    underlying->pending=true;
+                }
                 else if(name=="SS_OnClockStart"){
                     const auto offset=static_cast<std::int64_t>(arg(2));timing.clock=offset==INT64_MAX?clock_at(system):offset;timing.system=system;timing.state=1;
                 }else if(name=="SS_OnClockStop"){timing.clock=0;timing.system=system;timing.state=2;}
@@ -1666,10 +2087,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
                 require(item->kind==mf::Stream,no_interface);
                 if(name=="D_GetStreamIdentifier")put(arg(1),item->identifier);else if(name=="D_GetMediaTypeHandler"){out(arg(1));const auto p=create(item,mf::TypeHandler);hold(p);put(arg(1),p,bits);}
                 else if(name=="H_GetMediaTypeCount")put(arg(1),item->children.size());else if(name=="H_GetMediaTypeByIndex"){out(arg(2));require(d(1)<item->children.size(),0xc00d36b9U);hold(item->children[d(1)]);put(arg(2),item->children[d(1)],bits);}
-                else if(name=="H_GetCurrentMediaType"){out(arg(1));require(item->current_type!=0,0xc00d6d60U);hold(item->current_type);put(arg(1),item->current_type,bits);}
-                else if(name=="H_GetMajorType"){check(arg(1),16);memory.write(GuestAddress{arg(1)},get(*object(item->current_type,mf::MediaType),mf::MF_MT_MAJOR_TYPE,72).id);}
-                else if(name=="H_SetCurrentMediaType" || name=="H_IsMediaTypeSupported"){
-                    auto type=object(arg(1),mf::MediaType);const auto supported=std::any_of(item->children.begin(),item->children.end(),[&](const auto p){return object(p,mf::MediaType)->attributes==type->attributes;});if(name=="H_IsMediaTypeSupported" && arg(2))out(arg(2));require(supported,0xc00d36b4U);if(name=="H_SetCurrentMediaType"){hold(arg(1));release(item->current_type);item->current_type=arg(1);}
+                else if(name=="H_GetCurrentMediaType"){out(arg(1));require(item->current_type!=0,not_initialized);hold(item->current_type);put(arg(1),item->current_type,bits);}
+                else if(name=="H_GetMajorType"){
+                    check(arg(1),16);
+                    require(item->current_type || !item->children.empty(),missing);
+                    const auto type=item->current_type?item->current_type:item->children.front();
+                    memory.write(GuestAddress{arg(1)},get(*object(type,mf::MediaType),mf::MF_MT_MAJOR_TYPE,72).id);
+                }else if(name=="H_SetCurrentMediaType"){
+                    require(arg(1)!=0,pointer_error);(void)object(arg(1),mf::MediaType);
+                    hold(arg(1));release(item->current_type);item->current_type=arg(1);
+                }else if(name=="H_IsMediaTypeSupported"){
+                    require(arg(1)!=0,pointer_error);if(arg(2))out(arg(2));
+                    const auto type=object(arg(1),mf::MediaType);
+                    const auto matches=[&](const auto p){return object(p,mf::MediaType)->attributes==type->attributes;};
+                    require((item->current_type && matches(item->current_type)) || std::any_of(item->children.begin(),item->children.end(),matches),0xc00d36b4U);
                 }
             }else if(name.starts_with("P_")){
                 require(item->kind==mf::Presentation,no_interface);
@@ -1680,8 +2111,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
         }
     }catch(const Failure& error){result=error.code;}catch(const MemoryFault&){result=pointer_error;}catch(const std::bad_alloc&){result=0x8007000eU;}catch(const std::invalid_argument&){result=invalid;}catch(const std::logic_error&){result=0xc00d36b2U;}catch(const std::runtime_error&){result=0x80004005U;}
     // 診斷：X64ARM_TRACE_MEDIA_ERRORS=1 時列出回傳失敗 HRESULT 的 Media Foundation 匯出與方法（不改變行為）。
-    static const bool trace_failures=[] {const auto* value=std::getenv("X64ARM_TRACE_MEDIA_ERRORS");return value && std::string_view(value)=="1";}();
-    if(trace_failures && (result&0x80000000U) && name!="MFGetSystemTime" && name!="T_GetAudioFormat")
+    if((result&0x80000000U) && name!="MFGetSystemTime" && name!="T_GetAudioFormat" && mf_trace_errors_enabled())
         std::fprintf(stderr,"[media-foundation] %.*s 失敗 hr=0x%08x\n",static_cast<int>(name.size()),name.data(),static_cast<unsigned>(result));
     if(!callbacks.empty()){start_callbacks(state,memory,std::move(callbacks),Continuation::Return,result);return std::nullopt;}
     arg.return_to(state,result,name=="MFGetSystemTime" || name=="T_GetAudioFormat" || name=="MFllMulDiv");return std::nullopt;

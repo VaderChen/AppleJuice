@@ -103,7 +103,7 @@ bool WindowsServices::begin_ole_picture_com(GuestState& state,GuestMemory& memor
     const bool create=service.symbol=="CoCreateInstance";const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
     const auto output=arg(4);const auto done=[&](std::uint64_t hr){arg.return_to(state,hr&UINT32_MAX);return true;};
     if(!output)return done(e_pointer);memory.store(GuestAddress{output},bits,0);if(!arg(3))return done(e_invalidarg);
-    if(!com_apartment(threads_.current))return done(co_e_notinitialized);
+    if(!com_apartment(threads_.current) && !mta_alive())return done(co_e_notinitialized);
     if(!(static_cast<std::uint32_t>(arg(create?2:1))&1U))return done(regdb_e_classnotreg); // 只有 in-process 伺服器
     Guid iid{};memory.read(GuestAddress{arg(3)},iid);
     if(!create){

@@ -14,7 +14,11 @@
 #include <random>
 #include "crypto_kdf.hpp"
 #include "message_digest.hpp"
+#include "cng_hash_worker.hpp"
+#include "registry_file_stamp.hpp"
 #include <array>
+#include <atomic>
+#include <mutex>
 #include <span>
 namespace x64arm {
 namespace {
@@ -172,6 +176,8 @@ bool WindowsServices::random_bytes(std::span<std::uint8_t> bytes) {
     runtime_.entropy_index+=words;return true;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_crypto(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) {
+    // CNG 雜湊狀態與 worker 本地路徑（cng_hash_worker_call）共用；巢狀服務會重入，故用遞迴鎖。
+    const std::lock_guard crypto_lock(detail::crypto_state_mutex());
     const WindowsCall arg(state,memory,service);const auto symbol=service.symbol;
     if(service.family=="rsaenh.dll" || service.family=="rsabase.dll"){
         const auto finish=[&](std::uint64_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
@@ -533,5 +539,212 @@ std::optional<std::uint32_t> WindowsServices::invoke_crypto(GuestState& state,Gu
         } else throw HostCallFault("未知的密碼服務");
     }
     arg.return_to(state,status);return std::nullopt;
+}
+namespace detail {
+std::recursive_mutex& crypto_state_mutex() noexcept {static std::recursive_mutex mutex;return mutex;}
+namespace {
+struct CngFunctionCache {
+    struct Entry {std::u16string name;bool enabled{},stamped{};};
+    std::filesystem::path registry;std::array<std::uint64_t,7> stamp{};bool stamp_valid{};
+    std::vector<Entry> entries;
+};
+CngFunctionCache& cng_function_cache() noexcept {static CngFunctionCache cache;return cache;}
+}
+void cng_function_cache_store(std::u16string_view algorithm,bool enabled,const std::filesystem::path& registry,
+                              const std::array<std::uint64_t,7>* stamp){
+    try{
+        auto& cache=cng_function_cache();
+        if(stamp && (!cache.stamp_valid || cache.stamp!=*stamp || cache.registry!=registry)){
+            // 登錄檔已換：依舊戳記記下的結果全部作廢。
+            std::erase_if(cache.entries,[](const auto& item){return item.stamped;});
+            cache.registry=registry;cache.stamp=*stamp;cache.stamp_valid=true;
+        }
+        for(auto& item:cache.entries)if(item.name==algorithm){item.enabled=enabled;item.stamped=stamp!=nullptr;return;}
+        if(cache.entries.size()<64)cache.entries.push_back({std::u16string(algorithm),enabled,stamp!=nullptr});
+    }catch(...){cng_function_cache().entries.clear();}
+}
+std::optional<bool> cng_function_cache_lookup(std::u16string_view algorithm){
+    const auto& cache=cng_function_cache();
+    const auto found=std::find_if(cache.entries.begin(),cache.entries.end(),[&](const auto& item){return item.name==algorithm;});
+    if(found==cache.entries.end())return std::nullopt;
+    if(!found->stamped)return found->enabled;
+    if(!cache.stamp_valid)return std::nullopt;
+    const auto current=registry_file_stamp(cache.registry);
+    if(!current || *current!=cache.stamp)return std::nullopt;
+    return found->enabled;
+}
+bool cng_hash_worker_symbol(std::string_view symbol) noexcept {
+    return symbol=="BCryptOpenAlgorithmProvider" || symbol=="BCryptGetProperty" || symbol=="BCryptCreateHash" || symbol=="BCryptDuplicateHash" || symbol=="BCryptHashData" ||
+           symbol=="BCryptFinishHash" || symbol=="BCryptDestroyHash" || symbol=="BCryptHash" || symbol=="BCryptCloseAlgorithmProvider";
+}
+// 與 invoke_crypto 的同名分支逐項對應：先回傳不需存取記憶體的狀態碼，協調者會檢查記憶體的位置改成核對原生視窗，
+// 不通過就交回協調者（協調者在該處以相同順序檢查，因此結果相同）。所有核對在改變狀態前完成。
+// 金鑰、非雜湊演算法、多重雜湊與找不到 handle 而協調者還要另查金鑰表的情況一律交回協調者。
+std::optional<std::uint32_t> cng_hash_worker_call(RuntimeState& runtime,std::string_view symbol,std::span<const std::uint64_t,7> args,
+                                                  const CngGuestAccess& guest){
+    static std::atomic<std::uint64_t> worker_handles{cng_worker_handle_base};
+    constexpr std::uint64_t limit=WindowsServices::output_limit;
+    const auto u32=[&](unsigned i){return static_cast<std::uint32_t>(args[i]);};
+    const auto little=[](std::uint64_t value,unsigned size){std::array<std::uint8_t,8> bytes{};for(unsigned i=0;i<size;++i)bytes[i]=static_cast<std::uint8_t>(value>>(i*8));return bytes;};
+    const auto read=[&](std::uint64_t address,std::uint64_t size,std::vector<std::uint8_t>& out){
+        if(size>limit)return false; // 協調者的 buffer() 以 HostCallFault 處理超量。
+        out.resize(static_cast<std::size_t>(size));
+        return !size || guest.read(address,out);
+    };
+    // 以 2 位元組為單位讀取以 NUL 結尾的 UTF-16（最多 64 字元）；讀不到或過長回 false（交回協調者）。
+    const auto read_wide=[&](std::uint64_t address,std::u16string& out){
+        out.clear();
+        for(std::uint64_t at=address;;at+=2){
+            std::array<std::uint8_t,2> unit{};
+            if(out.size()>=64 || at>UINT64_MAX-2 || !guest.read(at,unit))return false;
+            const auto value=static_cast<char16_t>(unit[0]|(unit[1]<<8));
+            if(!value)return true;
+            out.push_back(value);
+        }
+    };
+    try{
+        if(symbol=="BCryptOpenAlgorithmProvider"){
+            // invoke_crypto 同名分支（bcrypt.dll）的雜湊演算法部分：檢查順序與狀態碼相同；其他演算法、Default 內容結果未快取或
+            // 登錄檔已變更、輸出位置不可直接寫入時交回協調者（此時尚未改變任何狀態）。
+            const auto flags=u32(3);
+            std::u16string wide_name;
+            if(args[1] && !read_wide(args[1],wide_name))return std::nullopt;
+            if(!args[0] || !args[1] || (flags&~0x68U))return invalid_parameter;
+            const auto name=utf16_to_utf8(wide_name);const auto* info=hash_info(name);
+            if(flags && !info)return invalid_parameter;
+            if(args[2]){
+                std::u16string provider;
+                if(!read_wide(args[2],provider))return std::nullopt;
+                if(utf16_to_utf8(provider)!="Microsoft Primitive Provider")return 0xc0000225U;
+            }
+            if(!info)return std::nullopt;
+            const auto enabled=cng_function_cache_lookup(utf8_to_utf16(name));
+            if(!enabled)return std::nullopt;
+            if(!*enabled)return 0xc0000225U;
+            if(runtime.crypto_algorithms.size()>=1024)return 0xc0000017U;
+            if(!guest.writable(args[0],8))return std::nullopt;
+            const auto handle=worker_handles.fetch_add(1,std::memory_order_relaxed);
+            runtime.crypto_algorithms.emplace(handle,CryptoAlgorithm{name,bool(flags&8U),bool(flags&32U),bool(flags&0x40U)});
+            guest.write(args[0],little(handle,8));
+            return 0U;
+        }
+        if(symbol=="BCryptCloseAlgorithmProvider"){
+            if(u32(1))return invalid_parameter;
+            return runtime.crypto_algorithms.erase(args[0])?0U:invalid_handle;
+        }
+        if(symbol=="BCryptDestroyHash")return runtime.crypto_hashes.erase(args[0])?0U:invalid_handle;
+        if(symbol=="BCryptHashData" || symbol=="BCryptFinishHash"){
+            const auto found=runtime.crypto_hashes.find(args[0]);
+            if(found==runtime.crypto_hashes.end() || !found->second.lanes.empty())return invalid_handle;
+            if(found->second.finished || u32(3))return invalid_parameter;
+            auto& object=found->second;
+            if(symbol=="BCryptHashData"){
+                thread_local std::vector<std::uint8_t> input;
+                if(!read(args[1],u32(2),input))return std::nullopt;
+                object.hash.update(input);
+                return 0U;
+            }
+            const auto bytes=object.hash.digest();
+            if(!args[1] || u32(2)!=bytes.size())return invalid_parameter;
+            if(!guest.writable(args[1],bytes.size()))return std::nullopt;
+            guest.write(args[1],bytes);
+            if(object.algorithm.reusable)object.hash=CryptoHash(object.algorithm.name,object.algorithm.hmac,object.key);
+            else object.finished=true;
+            return 0U;
+        }
+        if(symbol=="BCryptGetProperty"){
+            const auto* algorithm=find_crypto_provider(runtime,args[0]);
+            const auto hash=runtime.crypto_hashes.find(args[0]);
+            // 協調者先查金鑰表；handle 在演算法或雜湊表中時不會是金鑰（同一計數配發），兩者都找不到才需要金鑰表。
+            if(!algorithm && hash==runtime.crypto_hashes.end())return std::nullopt;
+            if(algorithm && !hash_info(algorithm->name) && algorithm->name!="RNG")return std::nullopt;
+            if(u32(5) || !args[4])return invalid_parameter;
+            std::u16string wide;
+            for(std::uint64_t at=args[1];;at+=2){
+                std::array<std::uint8_t,2> unit{};
+                if(wide.size()>=64 || at>UINT64_MAX-2 || !guest.read(at,unit))return std::nullopt;
+                const auto value=static_cast<char16_t>(unit[0]|(unit[1]<<8));
+                if(!value)break;
+                wide.push_back(value);
+            }
+            const auto property=utf16_to_utf8(wide);
+            const auto& name=algorithm?algorithm->name:hash->second.algorithm.name;
+            const auto* info=hash_info(name);std::vector<std::uint8_t> bytes;
+            if(property=="AlgorithmName")bytes=utf16_bytes(utf8_to_utf16(name));
+            else if(property=="MultiObjectLength" && algorithm && algorithm->multi && info){
+                for(const auto value:{multi_header_length,object_length})
+                    for(unsigned i=0;i<4;++i)bytes.push_back(static_cast<std::uint8_t>(value>>(i*8)));
+            }else{
+                const auto value=property=="ObjectLength"?hash_buffer_length(algorithm?0:hash->second.lanes.size()):property=="HashDigestLength" && info?info->digest:property=="HashBlockLength" && info?info->block:0;
+                if(!value)return not_supported;
+                for(unsigned i=0;i<4;++i)bytes.push_back(static_cast<std::uint8_t>(value>>(i*8)));
+            }
+            if(!guest.writable(args[4],4))return std::nullopt;
+            if(args[2] && u32(3)>=bytes.size() && !guest.writable(args[2],bytes.size()))return std::nullopt;
+            const auto size_bytes=little(bytes.size(),4);
+            guest.write(args[4],std::span<const std::uint8_t>(size_bytes).first(4));
+            if(args[2]){
+                if(u32(3)<bytes.size())return 0xc0000023U;
+                guest.write(args[2],bytes);
+            }
+            return 0U;
+        }
+        if(symbol=="BCryptCreateHash" || symbol=="BCryptDuplicateHash"){
+            // create_hash_object 的非多重雜湊部分。
+            const bool duplicate=symbol=="BCryptDuplicateHash";
+            const CryptoHashObject* source=nullptr;
+            if(duplicate){
+                const auto found=runtime.crypto_hashes.find(args[0]);
+                if(found==runtime.crypto_hashes.end())return invalid_handle;
+                source=&found->second;
+            }
+            const auto* algorithm=source?&source->algorithm:find_crypto_provider(runtime,args[0]);
+            if(!algorithm)return invalid_handle;
+            if(!hash_info(algorithm->name))return not_supported;
+            const auto flags=u32(duplicate?4U:6U);
+            if(!args[1] || (flags&~(duplicate?0U:32U)))return invalid_parameter;
+            if(source && !source->lanes.empty())return std::nullopt;
+            const auto required=hash_buffer_length(0);
+            const auto address=args[2];const auto capacity=u32(3);
+            if(!address && capacity)return invalid_parameter;
+            if(address && capacity<required)return 0xc0000023U;
+            if(required>limit || runtime.crypto_hashes.size()>=4096)return 0xc0000017U;
+            if(!guest.writable(args[1],8) || (address && !guest.writable(address,static_cast<std::size_t>(required))))return std::nullopt;
+            CryptoHashObject object;
+            if(source)object=*source;
+            else{
+                const auto secret=args[4];const std::uint64_t length=u32(5);
+                if(length && (!secret || !algorithm->hmac))return invalid_parameter;
+                if(length>limit)return 0xc0000017U;
+                if(!read(secret,length,object.key))return std::nullopt;
+                object.algorithm=*algorithm;
+                object.algorithm.reusable|=(flags&32U)!=0;
+                object.hash=CryptoHash(algorithm->name,algorithm->hmac,object.key);
+            }
+            object.buffer=address;
+            std::vector<std::uint8_t> header(address?static_cast<std::size_t>(required):0U,0);
+            const auto handle=worker_handles.fetch_add(1,std::memory_order_relaxed);
+            for(unsigned i=0;i<8 && i<header.size();++i)header[i]=static_cast<std::uint8_t>(handle>>(i*8));
+            runtime.crypto_hashes.emplace(handle,std::move(object)); // 之後只剩已核對範圍的寫入，不再拋出。
+            if(address)guest.write(address,header);
+            guest.write(args[1],little(handle,8));
+            return 0U;
+        }
+        if(symbol=="BCryptHash"){
+            const auto* algorithm=find_crypto_provider(runtime,args[0]);
+            if(!algorithm)return invalid_handle;
+            const auto* info=hash_info(algorithm->name);
+            if(!info)return not_supported;
+            if(!args[5] || u32(6)!=info->digest || (!algorithm->hmac && u32(2)) || (u32(2) && !args[1]) || (u32(4) && !args[3]))return invalid_parameter;
+            if(!guest.writable(args[5],u32(6)))return std::nullopt;
+            thread_local std::vector<std::uint8_t> key,input;
+            if(!read(args[1],u32(2),key) || !read(args[3],u32(4),input))return std::nullopt;
+            CryptoHash hash(algorithm->name,algorithm->hmac,key);hash.update(input);
+            guest.write(args[5],hash.digest());
+            return 0U;
+        }
+    }catch(const std::exception&){return std::nullopt;} // 配置失敗等：狀態未變（emplace 之後不再拋出）。
+    return std::nullopt;
+}
 }
 }

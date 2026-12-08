@@ -16,6 +16,7 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <tuple>
 #include <regex>
 #include <mutex>
 
@@ -361,6 +362,10 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
     std::set<unsigned> spilled_buffers;
     {
         unsigned slots=0,writes=0;std::vector<std::pair<unsigned,unsigned>> candidates; // (暫存器, 描述元索引)
+        // 型別化 UAV（貼圖與 RWBuffer<T>）只能來自描述元表（根 UAV 描述元只接受 raw／structured 緩衝），必要時也可改走描述元表：
+        // 單一 UAV 緩衝溢出後仍超過 8 個槽位（例如帶計數器的結構化緩衝不能溢出），從暫存器最高的開始改走描述元表。
+        //（Forza Horizon 6 的運算著色器：u0–u6 七張 UAV 貼圖加 u7、u8 兩個帶計數器的結構化緩衝。）
+        std::vector<std::tuple<unsigned,unsigned,unsigned>> typed; // (暫存器, 描述元索引, 數量)
         for(unsigned i=0;i<scan.descriptors.descriptor_count;++i){
             const auto& d=scan.descriptors.descriptors[i];
             if(d.type!=VKD3D_SHADER_DESCRIPTOR_TYPE_UAV || !d.count || d.count==~0U || d.count>8 || (d.register_space>=0xffff0000U && d.register_space<=0xffffffefU))continue;
@@ -370,12 +375,14 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
                 continue;
             }
             const bool reads=d.flags&(VKD3D_SHADER_DESCRIPTOR_INFO_FLAG_UAV_READ|VKD3D_SHADER_DESCRIPTOR_INFO_FLAG_UAV_ATOMICS);
-            if(d.register_index+d.count>8 || (reads && writes+d.count>8))continue; // 這類貼圖本來就改走描述元表
+            if(d.register_index+d.count>8 || (reads && writes+d.count>8)){spilled_buffers.insert(i);continue;} // 這類貼圖本來就改走描述元表（在此先決定，第二輪不再依讀寫名額重算）
             if(reads)writes+=d.count;
-            slots+=d.count;
+            slots+=d.count;typed.emplace_back(d.register_index,i,d.count);
         }
         std::sort(candidates.begin(),candidates.end(),std::greater<>());
         for(const auto& [reg,index]:candidates){if(slots<=8)break;(void)reg;spilled_buffers.insert(index);--slots;}
+        std::sort(typed.begin(),typed.end(),std::greater<>());
+        for(const auto& [reg,index,count]:typed){if(slots<=8)break;(void)reg;spilled_buffers.insert(index);slots-=count;}
     }
     for(unsigned i=0;i<scan.descriptors.descriptor_count;++i){
         const auto& d=scan.descriptors.descriptors[i];

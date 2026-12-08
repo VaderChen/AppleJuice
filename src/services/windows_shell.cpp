@@ -10,6 +10,7 @@
 #include "automation_value.hpp"
 #include "x64arm/crypto.hpp"
 #include "image_file_metadata.hpp"
+#include "shell_link_activation.hpp"
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -27,6 +28,7 @@ std::span<const WindowsServiceDescriptor> shell_service_descriptors() {
         {"shell32.dll","SHAppBarMessage",2},{"shell32.dll","SHOpenFolderAndSelectItems",4},{"shell32.dll","SHOpenWithDialog",2},
         {"shell32.dll","SHChangeNotify",4},{"shell32.dll","SHGetPropertyStoreForWindow",3},
         {"shell32.dll","SHAddToRecentDocs",2},
+        {"shell32.dll","DllGetClassObject",3},{"shell32.dll","#128",3},{"shell32.dll","DllCanUnloadNow",0},
         {"ole32.dll","PropVariantClear",1},{"ole32.dll","PropVariantCopy",2},{"propsys.dll","InitPropVariantFromCLSID",2},{"propsys.dll","PSCreateMemoryPropertyStore",2},{"propsys.dll","VariantCompare",2},{"propsys.dll","PropVariantToStringAlloc",2},{"propsys.dll","PropVariantToString",3},
         {"propsys.dll","PropVariantChangeType",4,0,0,0xc},{"propsys.dll","PropVariantCompareEx",4,0,0,0xc},{"propsys.dll","PropVariantGetStringElem",3,0,0,0x2},
         {"propsys.dll","PropVariantToInt16",2},{"propsys.dll","PropVariantToUInt16",2},{"propsys.dll","PropVariantToInt32",2},{"propsys.dll","PropVariantToUInt32",2},
@@ -280,6 +282,43 @@ std::uint32_t WindowsServices::finish_shell_delete(GuestMemory& memory,const Gui
 #include "windows_shell_recent.inc"
 std::optional<std::uint32_t> WindowsServices::invoke_shell(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     if(service.symbol=="SHAddToRecentDocs")return invoke_recent_document(state,memory,service);
+    if(service.symbol=="DllGetClassObject" || service.symbol=="#128" || service.symbol=="DllCanUnloadNow"){
+        return nested_continuation(state,memory,"Shell Link 類別工廠",
+            [this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+            const WindowsCall call(s,m,service);
+            const auto finish=[&](std::uint32_t hr){call.return_to(s,hr);return std::optional<std::uint32_t>{};};
+            const bool unload=service.symbol=="DllCanUnloadNow";
+            try {
+                if(!unload){
+                    if(!call(2))co_return finish(0x80004003U);
+                    m.store(GuestAddress{call(2)},x86_?32:64,0);
+                    if(!call(0) || !call(1))co_return finish(0x80070057U);
+                    std::array<std::uint8_t,16> clsid{};
+                    m.read(GuestAddress{call(0)},clsid);
+                    if(clsid!=shell_link_activation::class_id)co_return finish(0x80040111U);
+                }
+                GuestScratch scratch(*this,m,s);
+                const auto module_name=scratch.text(shell_link_activation::module_path);
+                const std::string_view export_name=unload?"DllCanUnloadNow":"DllGetClassObject";
+                const auto entry_name=scratch.allocate(export_name.size()+1);
+                if(!module_name || !entry_name)co_return finish(0x8007000eU);
+                m.write(GuestAddress{entry_name},{reinterpret_cast<const std::uint8_t*>(export_name.data()),export_name.size()+1});
+                const auto hmodule=co_await service_callback::call_value(
+                    resolve("kernel32.dll","GetModuleHandleW").value,{module_name});
+                if(!hmodule && unload)co_return finish(0);
+                const auto module=hmodule?hmodule:co_await service_callback::call_value(
+                    resolve("kernel32.dll","LoadLibraryW").value,{module_name});
+                if(!module)co_return finish(0x800401f8U);
+                const auto entry=co_await service_callback::call_value(
+                    resolve("kernel32.dll","GetProcAddress").value,{module,entry_name});
+                if(!entry)co_return finish(0x800401f9U);
+                if(unload)co_return finish(static_cast<std::uint32_t>(co_await service_callback::call_value(entry,{})));
+                co_return finish(static_cast<std::uint32_t>(co_await service_callback::call_value(entry,{call(0),call(1),call(2)})));
+            }catch(const MemoryFault&){
+                co_return finish(0x80004003U);
+            }
+        });
+    }
 #include "windows_shell_about.inc"
 #include "windows_shell_misc.inc"
     if(service.symbol=="SHAppBarMessage" || service.symbol=="SHOpenFolderAndSelectItems" || service.symbol=="SHOpenWithDialog")return invoke_shell_desktop(state,memory,service);
@@ -556,7 +595,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell(GuestState& state,Gue
                 const auto interface_variant=[&](std::uint64_t address){const auto type=memory.load(GuestAddress{address},16);return type==13 || type==9 || (type>=66 && type<=69) || type==73;};
                 if(symbol=="PropVariantCopy" && arg(0)==arg(1))return finish(0);
                 const auto owned_type=memory.load(GuestAddress{arg(symbol=="PropVariantCopy"?1:0)},16);
-                if(owned_type==71 || owned_type==0x1047 || owned_type==0x100c ||
+                if(owned_type==71 || owned_type==0x1047 || owned_type==0x1041 || owned_type==0x100c ||
                    (!owned_type && symbol=="PropVariantClear" && service_callback::completed(this,threads_.current,"ole32 包裝函式",state)))
                     return invoke_ole_wrappers(state,memory,service);
                 if(symbol=="PropVariantClear" && interface_variant(arg(0))){
@@ -964,7 +1003,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell(GuestState& state,Gue
             text(output+unit+8,read_utf16(memory,GuestAddress{location},260),260);
             memory.store(GuestAddress{output+unit},32,memory.load(GuestAddress{fields},32));
         }
-        if(flags&0x800){const auto shell_attributes=0x40000000U|(folder?0x20000000U:0U)|((attributes&1)?0x40000U:0U)|((attributes&2)?0x80000U:0U);memory.store(GuestAddress{output+unit+4},32,shell_attributes&mask);}
+        if(flags&0x800){
+            const auto suffix=path.size()>=4?std::u16string_view(path).substr(path.size()-4):std::u16string_view{};
+            const bool shortcut=!folder && suffix.size()==4 && suffix[0]==u'.' &&
+                unicode_case_unit(suffix[1],false)==u'l' && unicode_case_unit(suffix[2],false)==u'n' && unicode_case_unit(suffix[3],false)==u'k';
+            const auto shell_attributes=0x40000000U|(folder?0x20000000U:0U)|(shortcut?0x10000U:0U)|
+                ((attributes&1)?0x40000U:0U)|((attributes&2)?0x80000U:0U);
+            memory.store(GuestAddress{output+unit+4},32,shell_attributes&mask);
+        }
         if(flags&(0x100|0x4000))memory.store(GuestAddress{output+unit},32,index);
         if(flags&0x100){auto icon=native_stock_icon(drive?8U:folder?3U:0U,width);if(!icon)icon=GuiIcon{{},width,width,0x10001U+index};icon->system=0x10001U+index;const auto handle=store_gui_icon(std::move(*icon));memory.store(GuestAddress{output},x86_?32:64,handle);}
         result=1;

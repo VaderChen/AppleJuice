@@ -1,4 +1,5 @@
 #include "x64arm/registry_store.hpp"
+#include "registry_file_stamp.hpp"
 #include "x64arm/security_descriptor.hpp"
 #include <algorithm>
 #include <array>
@@ -324,5 +325,10 @@ std::uint32_t RegistryTransaction::flush(){
     if(error || path_.empty())return error;
     const auto path=path_;std::uint32_t result{};
     run_registry_io([&]{result=flush_file(path);});return result;
+}
+std::optional<std::array<std::uint64_t,7>> registry_file_stamp(const std::filesystem::path& path) noexcept {
+    struct stat status{};
+    if(path.empty() || ::lstat(path.c_str(),&status) || !S_ISREG(status.st_mode))return std::nullopt;
+    return file_stamp(status);
 }
 }

@@ -59,7 +59,7 @@ typedef struct DmHandle {
     SQLULEN *rows_fetched,*params_processed;
     SQLUSMALLINT *row_status;
     FetchMode fetch_mode;
-    BOOL executed,has_fetched_rows,legacy_single_fetch,row_status_changed;
+    BOOL executed,prepared,has_fetched_rows,legacy_single_fetch,row_status_changed;
     BOOL client_cursors;
     SQLUSMALLINT cursor_commit,cursor_rollback;
     struct ClientCursor *cursor;

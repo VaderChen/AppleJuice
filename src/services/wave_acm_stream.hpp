@@ -10,6 +10,7 @@ namespace x64arm::wave {
 class AcmStream {
 public:
     static std::unique_ptr<AcmStream> open(GuestMemory& memory,std::uint64_t format,bool capture,const AcmState* catalog);
+    static std::unique_ptr<AcmStream> open(std::span<const std::uint8_t> format,const AcmState* catalog);
     ~AcmStream();
     PcmWaveFormat pcm_format()const;
     unsigned wire_alignment()const;

@@ -34,6 +34,16 @@ std::span<const WindowsServiceDescriptor> common_dialog_service_descriptors() {
         {"internal-file-dialog","SetOkButtonLabel",2},{"internal-file-dialog","SetFileNameLabel",2},{"internal-file-dialog","GetResult",2},{"internal-file-dialog","AddPlace",3},{"internal-file-dialog","SetDefaultExtension",2},{"internal-file-dialog","Close",2},
         {"internal-file-dialog","SetClientGuid",2},{"internal-file-dialog","ClearClientData",1},{"internal-file-dialog","SetFilter",2},{"internal-file-dialog","GetResults",2},{"internal-file-dialog","GetSelectedItems",2},{"internal-file-dialog","SetSaveAsItem",2},
         {"internal-file-dialog","SetProperties",2},{"internal-file-dialog","SetCollectedProperties",3},{"internal-file-dialog","GetProperties",2},{"internal-file-dialog","ApplyProperties",5},
+        {"internal-file-dialog-customize","QueryInterface",3},{"internal-file-dialog-customize","AddRef",1},{"internal-file-dialog-customize","Release",1},
+        {"internal-file-dialog-customize","EnableOpenDropDown",2},{"internal-file-dialog-customize","AddMenu",3},{"internal-file-dialog-customize","AddPushButton",3},
+        {"internal-file-dialog-customize","AddComboBox",2},{"internal-file-dialog-customize","AddRadioButtonList",2},{"internal-file-dialog-customize","AddCheckButton",4},
+        {"internal-file-dialog-customize","AddEditBox",3},{"internal-file-dialog-customize","AddSeparator",2},{"internal-file-dialog-customize","AddText",3},
+        {"internal-file-dialog-customize","SetControlLabel",3},{"internal-file-dialog-customize","GetControlState",3},{"internal-file-dialog-customize","SetControlState",3},
+        {"internal-file-dialog-customize","GetEditBoxText",3},{"internal-file-dialog-customize","SetEditBoxText",3},{"internal-file-dialog-customize","GetCheckButtonState",3},
+        {"internal-file-dialog-customize","SetCheckButtonState",3},{"internal-file-dialog-customize","AddControlItem",4},{"internal-file-dialog-customize","RemoveControlItem",3},
+        {"internal-file-dialog-customize","RemoveAllControlItems",2},{"internal-file-dialog-customize","GetControlItemState",4},{"internal-file-dialog-customize","SetControlItemState",4},
+        {"internal-file-dialog-customize","GetSelectedControlItem",3},{"internal-file-dialog-customize","SetSelectedControlItem",3},{"internal-file-dialog-customize","StartVisualGroup",3},
+        {"internal-file-dialog-customize","EndVisualGroup",1},{"internal-file-dialog-customize","MakeProminent",2},{"internal-file-dialog-customize","SetControlItemText",4},
         {"comdlg32.dll","__CommonDialogProcA",4},{"comdlg32.dll","__CommonDialogProcW",4},
         {"oledlg.dll","OleUIBusyA",1},{"oledlg.dll","OleUIBusyW",1},
         {"oledlg.dll","__OleBusyDialogProcA",4},{"oledlg.dll","__OleBusyDialogProcW",4}
@@ -178,7 +188,8 @@ std::optional<std::uint32_t> WindowsServices::resume_gui_busy(GuestState& state,
     else if(message==0x111 && (id==600 || id==604) && (arg(2)>>16)==0){
         value=1;
         if(!(data.flags&(id==600?4U:2U))){
-            end(id==604 && !data.blocking_task && (data.flags&8U)?117:118);
+            // 「沒有回應」對話方塊的「切換至」結束為 OLEUI_BZ_SWITCHTOSELECTED；一般忙碌對話方塊切換後視同重試。
+            end(id==604 && (data.flags&8U)?117:118);
             if(id==604 && data.blocking_task){
                 const auto task=data.blocking_task==process_id()?1:data.blocking_task;
                 const auto target=std::find_if(gui_.windows.begin(),gui_.windows.end(),[&](const auto& item){return item.first!=handle && !item.second.parent && item.second.visible && item.second.thread==task;});
@@ -419,7 +430,7 @@ bool WindowsServices::begin_file_dialog_com(GuestState& state,GuestMemory& memor
     const bool create=service.symbol=="CoCreateInstance";const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);const auto output=arg(4);
     const auto done=[&](std::uint64_t hr){arg.return_to(state,hr&UINT32_MAX);return true;};
     if(!output)return done(0x80004003U);memory.store(GuestAddress{output},bits,0);if(!arg(3))return done(0x80070057U);
-    if(!com_apartment(threads_.current))return done(0x800401f0U);
+    if(!com_apartment(threads_.current) && !mta_alive())return done(0x800401f0U);
     if(!(static_cast<std::uint32_t>(arg(create?2:1))&1U))return done(0x80040154U); // 只有 in-process 伺服器
     if(!create)return done(nested_service(state,memory,"comdlg32.dll","DllGetClassObject",{arg(0),arg(3),output}));
     if(arg(1))return done(0x80040110U);

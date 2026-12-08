@@ -1,5 +1,9 @@
+#include "callback_return_sites.hpp"
+#include "process_snapshot_page.hpp"
+#include "visible_processors.hpp"
 #include "crt_random.hpp"
 #include "sqlite_format.hpp"
+#include "speech_host.hpp"
 #include "sqlite_heap_call.h"
 #include "monotonic_clock.hpp"
 #include "crt_bounded_length.hpp"
@@ -49,6 +53,11 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"applejuice-pcap-host.dll","OpenCaptureFile",5,0,0,4,true},
         {"applejuice-pcap-host.dll","ReadCapturePacket",5,0,0,8,true},
         {"applejuice-pcap-host.dll","CloseCaptureFile",1,0,0,0,true},
+        {"applejuice-speech-host.dll","SpeechVoiceList",2,0,0,2,true},
+        {"applejuice-speech-host.dll","SpeechBegin",7,0,0,0x7a,true},
+        {"applejuice-speech-host.dll","SpeechStatus",2,0,0,1,true},
+        {"applejuice-speech-host.dll","SpeechRead",4,0,0,0xb,true},
+        {"applejuice-speech-host.dll","SpeechEnd",1,0,0,1,true},
         {"applejuice-sqlite.dll","FormatSqlField",4,0,0,0xc},
         {"applejuice-sqlite.dll","QuerySqlLibrary",5,0,0,0x13},
         {"applejuice-sqlite.dll","RandomSqlBytes",2,0,0,1},
@@ -473,6 +482,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
        service.symbol.starts_with("SetupUninstallOEMInf") || service.family=="newdev.dll")return invoke_device_configuration(state,memory,service);
     if(service.family=="wldap32.dll")return invoke_ldap(state,memory,service);
     if(service.family=="applejuice-pcap-host.dll")return invoke_pcap_file(state,memory,service);
+    if(service.family=="applejuice-speech-host.dll"){
+        std::uint32_t error=0;auto result=invoke_speech_host(state,memory,service,error);
+        if(error)last_error_=error;
+        return result;
+    }
     // 沒有 Windows 錯誤回報（Dr. Watson）服務：回報 frrvErrNoDW，呼叫端照常走自己的崩潰處理。
     if(service.symbol=="ReportFault"){WindowsCall(state,memory,service).return_to(state,4);return std::nullopt;}
     const auto module_api=service.symbol;
@@ -552,7 +566,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
             if(enumerate)bytes.resize(4);
             else {
                 if(id)return fail(1168);const auto info=filesystem_.information("C:\\");
-                bytes=virtual_firmware::smbios(memory.processor_count(),installed_physical_memory(memory),info.metadata.id^(info.metadata.device<<32),guest_processor_information(memory));
+                bytes=virtual_firmware::smbios(memory.processor_count(),installed_physical_memory(memory),info.metadata.id^(info.metadata.device<<32),guest_processor_information(memory),visible_processors(runtime_.processor_count,x86_).slots);
             }
         }else if(provider==0x41435049U || provider==0x4649524dU){
             const bool acpi=provider==0x41435049U;
@@ -757,6 +771,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
             if(walk.reg(Gpr::Rsp)<low || walk.reg(Gpr::Rsp)>=high || handles(walk.rip) || !module_image(walk.rip.value,true))break;
             try {memory.check(walk.rip,1,Access::Execute);}catch(const MemoryFault&) {break;}
             if(index>=skip) {memory.store(GuestAddress{output(result)},width,walk.rip.value);hash+=static_cast<std::uint32_t>(walk.rip.value);++result;}
+            // 系統映像內的回呼／執行緒返回跳板是客體框架鏈的終點；其後是引擎框架，不再展開。
+            if(callback_return_sites::is_site(x86_,walk.rip.value))break;
             try {
                 const auto old_sp=walk.reg(Gpr::Rsp);
                 if(x86_) {
@@ -1109,7 +1125,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
         else if(error)fail(error);else result=1;
     } else if (symbol == "GetSystemInfo" || symbol == "GetNativeSystemInfo") {
         // 內容與 worker 平行服務共用（windows_system_info_layout.hpp）。
-        const auto info=system_info_bytes(x86_,symbol=="GetNativeSystemInfo",runtime_.processor_count,user_address_limit()-1);
+        const auto info=system_info_bytes(x86_,symbol=="GetNativeSystemInfo",visible_processors(runtime_.processor_count,x86_).count(),user_address_limit()-1);
         memory.write(GuestAddress{arg(0)},std::span<const std::uint8_t>(info.bytes.data(),info.size));
     } else if (symbol.starts_with("GetSystemWow64Directory2") && static_cast<std::uint16_t>(arg(2))!=0x14cU) {
         // 64 位元客體 OS 只有 i386（IMAGE_FILE_MACHINE_I386）的 WOW64 目錄；其他機器類型沒有對應的 WOW64 子系統。
@@ -1380,7 +1396,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
         else if(!(thread_access(arg(0))&(symbol=="GetThreadPriority"?0x840U:0x420U))){fail(5);if(symbol=="GetThreadPriority")result=INT32_MAX;}
         else if (symbol == "GetThreadPriority") result = static_cast<std::uint32_t>(threads_.items.at(id).priority);
         else if ((sint(1) < -2 || sint(1) > 2) && sint(1) != -15 && sint(1) != 15) fail(87);
-        else { threads_.items.at(id).priority = sint(1); result = 1; }
+        else {
+            auto &priority = threads_.items.at(id).priority;
+            const auto previous = std::exchange(priority, sint(1));
+            if (previous != priority && processes_)
+                detail::bump_process_snapshot(*processes_); // 其他程序的執行緒快照含優先順序
+            result = 1;
+        }
     } else if (symbol == "_lock_file" || symbol == "_unlock_file" || symbol=="_lock" || symbol=="_unlock" || symbol=="_lock_locales" || symbol=="_unlock_locales") {
         const bool locale=symbol=="_lock_locales" || symbol=="_unlock_locales";
         if(locale && guest_locale_lock_state_.value){

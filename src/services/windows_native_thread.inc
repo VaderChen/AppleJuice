@@ -18,6 +18,7 @@ if(service.family=="ntdll.dll") {
             return finish(0xc00000dbU); // NULL 不得終止程序最後一個執行緒。
         auto& thread=threads_.items.at(id);
         if(thread.status==ThreadStatus::Exited || thread.forced_stop)return finish(0xc000004bU);
+        trace_forced_thread_request(state,memory,threads_.current,id,static_cast<std::uint32_t>(arg(1)),"NtTerminateThread");
         (void)detail::prepare_forced_thread_stop(thread,static_cast<std::uint32_t>(arg(1)),GuestAddress{callback_return_.value+0xa0});
         notify_concurrency_changed();threads_.yield=true;
         if(id==threads_.current){state.rip=thread.context.rip;return force_finish_thread(state,memory);}

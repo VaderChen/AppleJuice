@@ -4,6 +4,11 @@
 #include "x64arm/decoder.hpp"
 #include "x64arm/startup_profile.hpp"
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <string_view>
+#include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <set>
 
@@ -321,16 +326,28 @@ UnwindResult virtual_unwind(const GuestMemory& memory, const RuntimeImage& image
 void write_context(GuestMemory& memory, std::uint64_t address, const GuestState& state) {
     write_context(memory,address,state,memory.execution_mode());
 }
+namespace {
+// 客體可見的 EFLAGS：使用者模式 IF 恆為 1（POPF 不能清除），與 PUSHF 推入值一致；內部狀態不保存 IF。
+std::uint64_t visible_flags(const GuestState& state) noexcept {return state.rflags|UINT64_C(0x200);}
+// Windows 由 trap frame 轉 CONTEXT 時，DR7 沒有任何本地啟用位元（0x55）就把 DR0～DR7 全部回報為 0；
+// 有啟用時回報保存的值，DR6 只保留使用者模式合法位元（0xe00f），不回報 CPU 重設值的保留位元。
+std::array<std::uint64_t,6> visible_debug_registers(const GuestState& state) noexcept {
+    const auto& d=state.debug_registers;
+    if(!(d[5]&0x55U))return {};
+    return {d[0],d[1],d[2],d[3],d[4]&0xe00fU,d[5]};
+}
+}
 void write_context(GuestMemory& memory, std::uint64_t address, const GuestState& state, ExecutionMode mode) {
+    const auto debug=visible_debug_registers(state);
     if(mode==ExecutionMode::X86) {
         memory.write(GuestAddress{address},std::array<std::uint8_t,716>{});
         memory.store(GuestAddress{address},32,0x1002f); // i386 CONTROL／INTEGER／SEGMENTS／FLOAT／EXTENDED
-        for(std::size_t i=0;i<6;++i)memory.store(GuestAddress{address+4+i*4},32,state.debug_registers[i]);
+        for(std::size_t i=0;i<6;++i)memory.store(GuestAddress{address+4+i*4},32,debug[i]);
         constexpr std::array registers{Gpr::Rdi,Gpr::Rsi,Gpr::Rbx,Gpr::Rdx,Gpr::Rcx,Gpr::Rax,Gpr::Rbp};
         for(std::size_t i=0;i<registers.size();++i)memory.store(GuestAddress{address+156+i*4},32,state.reg(registers[i]));
         constexpr std::array<unsigned,6> segments{148,188,200,152,144,140};
         for(std::size_t i=0;i<segments.size();++i)memory.store(GuestAddress{address+segments[i]},32,state.segments[i]);
-        memory.store(GuestAddress{address+184},32,state.rip.value);memory.store(GuestAddress{address+192},32,state.rflags);memory.store(GuestAddress{address+196},32,state.reg(Gpr::Rsp));
+        memory.store(GuestAddress{address+184},32,state.rip.value);memory.store(GuestAddress{address+192},32,visible_flags(state));memory.store(GuestAddress{address+196},32,state.reg(Gpr::Rsp));
         memory.store(GuestAddress{address+28},32,state.x87_control);memory.store(GuestAddress{address+32},32,state.x87_status);memory.store(GuestAddress{address+36},32,state.x87_tag);
         memory.store(GuestAddress{address+40},32,state.x87_instruction_pointer);memory.store(GuestAddress{address+44},32,state.x87_code_selector|(std::uint32_t{state.x87_opcode}<<16));
         memory.store(GuestAddress{address+48},32,state.x87_data_pointer);memory.store(GuestAddress{address+52},32,state.x87_data_selector);
@@ -353,8 +370,8 @@ void write_context(GuestMemory& memory, std::uint64_t address, const GuestState&
     memory.store(GuestAddress{address + 52}, 32, state.mxcsr);
     constexpr std::array<unsigned,6> segment_offsets{60,56,66,58,62,64};
     for(std::size_t i=0;i<6;++i)memory.store(GuestAddress{address+segment_offsets[i]},16,state.segments[i]);
-    memory.store(GuestAddress{address + 68}, 32, state.rflags);
-    for(std::size_t i=0;i<6;++i)memory.store(GuestAddress{address+72+i*8},64,state.debug_registers[i]);
+    memory.store(GuestAddress{address + 68}, 32, visible_flags(state));
+    for(std::size_t i=0;i<6;++i)memory.store(GuestAddress{address+72+i*8},64,debug[i]);
     for (std::size_t i = 0; i < 16; ++i) memory.store(GuestAddress{address + 120 + i * 8}, 64, state.gpr[i]);
     memory.store(GuestAddress{address + 248}, 64, state.rip.value);
     memory.store(GuestAddress{address + 256}, 16, state.x87_control); memory.store(GuestAddress{address + 258}, 16, state.x87_status);
@@ -412,12 +429,27 @@ GuestState read_context_registers(const GuestMemory& memory, std::uint64_t addre
 }
 void write_context_registers(GuestMemory& memory, std::uint64_t address, const GuestState& state) {
     memory.check(GuestAddress{address},1232,Access::Write);
-    memory.store(GuestAddress{address + 68}, 32, state.rflags);
+    memory.store(GuestAddress{address + 68}, 32, visible_flags(state));
     for (std::size_t i = 0; i < 16; ++i) memory.store(GuestAddress{address + 120 + i * 8}, 64, state.gpr[i]);
     memory.store(GuestAddress{address + 248}, 64, state.rip.value);
     for (std::size_t i = 0; i < 16; ++i) memory.write(GuestAddress{address + 416 + i * 16}, state.xmm[i]);
 }
 namespace {
+namespace {
+// 診斷（X64ARM_TRACE_TRAP_FLAG=1，預設關閉）：客體以 CONTEXT 要求設定 TF（單步）時記錄位址與次數；目前 TF 不保存。
+// TF 單步（X64ARM_CPU_TRAP_FLAG=1）：CONTEXT 的 TF 隨 NtContinue／SetThreadContext 生效，由核心在下一條指令後產生單步陷阱。
+std::uint64_t context_flag_mask() noexcept {
+    static const bool trap=[] {const auto* value=std::getenv("X64ARM_CPU_TRAP_FLAG");return value && std::string_view(value)=="1";}();
+    return trap?UINT64_C(0x10dd5):UINT64_C(0x10cd5);
+}
+void trace_trap_flag(std::uint64_t eflags,std::uint64_t rip) noexcept {
+    static const bool enabled=std::getenv("X64ARM_TRACE_TRAP_FLAG")!=nullptr;
+    if(!enabled || !(eflags&0x100U))return;
+    static std::atomic<std::uint64_t> total{0};
+    const auto count=total.fetch_add(1,std::memory_order_relaxed)+1;
+    if(count<=64 || !(count&(count-1)))std::fprintf(stderr,"[trap_flag] count=%llu rip=%#llx eflags=%#llx\n",static_cast<unsigned long long>(count),static_cast<unsigned long long>(rip),static_cast<unsigned long long>(eflags));
+}
+}
 GuestState read_context_flags(const GuestMemory& memory, std::uint64_t address, const GuestState& previous, std::optional<std::uint32_t> forced) {
     if(memory.execution_mode()==ExecutionMode::X86){
         memory.check(GuestAddress{address},716,Access::Read);auto state=previous;state.rep_compare={};
@@ -428,7 +460,7 @@ GuestState read_context_flags(const GuestMemory& memory, std::uint64_t address, 
             debug[4]=(debug[4]&0xe00fU)|0xffff0ff0U;debug[5]=(debug[5]&0xffff0f55U)|0x400U;state.debug_registers=debug;
         }
         if(flags&2){constexpr std::array registers{Gpr::Rdi,Gpr::Rsi,Gpr::Rbx,Gpr::Rdx,Gpr::Rcx,Gpr::Rax};for(std::size_t i=0;i<registers.size();++i)state.reg(registers[i])=memory.load(GuestAddress{address+156+i*4},32);}
-        if(flags&1){state.reg(Gpr::Rbp)=memory.load(GuestAddress{address+180},32);state.reg(Gpr::Rsp)=memory.load(GuestAddress{address+196},32);state.rip=GuestAddress{memory.load(GuestAddress{address+184},32)};state.rflags=(memory.load(GuestAddress{address+192},32)&0x10cd5U)|2U;}
+        if(flags&1){state.reg(Gpr::Rbp)=memory.load(GuestAddress{address+180},32);state.reg(Gpr::Rsp)=memory.load(GuestAddress{address+196},32);state.rip=GuestAddress{memory.load(GuestAddress{address+184},32)};state.rflags=(memory.load(GuestAddress{address+192},32)&context_flag_mask())|2U;trace_trap_flag(memory.load(GuestAddress{address+192},32),state.rip.value);}
         // Selector 只能回復目前的平面區段；任意 LDT／TEB 基底重設不屬 CONTEXT 子集。
         constexpr std::array<unsigned,6> segments{148,188,200,152,144,140};
         for(std::size_t i=0;i<segments.size();++i)if((flags&((i==1 || i==2)?1U:4U)) && memory.load(GuestAddress{address+segments[i]},16)!=state.segments[i])throw HostCallFault("CONTEXT 要求未支援的區段 selector 切換");
@@ -459,7 +491,8 @@ GuestState read_context_flags(const GuestMemory& memory, std::uint64_t address, 
     if (flags_value & 1) {
         state.reg(Gpr::Rsp) = memory.load(GuestAddress{address + 152}, 64);
         state.rip = GuestAddress{memory.load(GuestAddress{address + 248}, 64)};
-        state.rflags = (memory.load(GuestAddress{address + 68}, 32) & UINT64_C(0x00010cd5)) | 2;
+        state.rflags = (memory.load(GuestAddress{address + 68}, 32) & context_flag_mask()) | 2;
+        trace_trap_flag(memory.load(GuestAddress{address + 68}, 32),state.rip.value);
     }
     if (flags_value & 8) {
         state.x87_control = static_cast<std::uint16_t>(memory.load(GuestAddress{address + 256}, 16));

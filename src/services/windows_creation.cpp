@@ -31,7 +31,7 @@ std::uint64_t WindowsServices::prepare_gui_create_data(GuestMemory& memory,GuiWi
 std::optional<std::uint32_t> WindowsServices::start_gui_creation(GuestState& state,GuestMemory& memory,std::vector<GuiWindowCreation> pending,std::uint64_t parameter){
     if(pending.empty())throw HostCallFault("建立視窗缺少計畫");
     const auto failure=pending.front().window.modal?UINT64_MAX:0;
-    const auto release_menus=[&]{for(const auto& plan:pending){if(plan.owned_menu)destroy_gui_menu(plan.window.menu);if(plan.window.owned_font)(gui_.font_natives.erase(plan.window.font),gui_.fonts.erase(plan.window.font));if(const auto sheet=gui_.property_sheets.find(plan.handle);sheet!=gui_.property_sheets.end()){release_gui_scratch(memory,state,sheet->second.scratch);gui_.property_sheets.erase(sheet);}}};
+    const auto release_menus=[&]{for(const auto& plan:pending){if(plan.owned_menu)destroy_gui_menu(plan.window.menu);if(plan.window.owned_font)(gui_.font_natives.erase(plan.window.font),gui_.fonts.erase(plan.window.font));discard_property_sheet(memory,state,plan.handle);}};
     if(gui_.windows.size()>4096 || pending.size()>4096-gui_.windows.size()){release_menus();last_error_=8;complete_call(state,memory,failure);return std::nullopt;}
     initialize_user_objects();const auto desktop=thread_desktop_object(threads_.current);
     const auto thread=threads_.items.find(threads_.current);
@@ -58,7 +58,7 @@ void WindowsServices::cancel_gui_creation(std::uint64_t id,GuestMemory& memory,c
         // 失敗的 CreateWindowEx 不取得呼叫端 HMENU；模板內部載入的選單則須回收。
         if(it->owned_menu)destroy_gui_menu(it->window.menu);
         if(it->window.owned_font)(gui_.font_natives.erase(it->window.font),gui_.fonts.erase(it->window.font));
-        if(const auto sheet=gui_.property_sheets.find(it->handle);sheet!=gui_.property_sheets.end()){release_gui_scratch(memory,state,sheet->second.scratch);gui_.property_sheets.erase(sheet);}
+        discard_property_sheet(memory,state,it->handle);
     }
     release_gui_scratch(memory,state,operation.scratch);
 }

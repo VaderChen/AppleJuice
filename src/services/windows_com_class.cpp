@@ -157,7 +157,8 @@ bool WindowsServices::begin_registered_com(GuestState& state,GuestMemory& memory
     memory.check(GuestAddress{arg(3)},16,Access::Read);
     const bool registered=std::any_of(runtime_.com_classes.begin(),runtime_.com_classes.end(),[&](const auto& pair){return pair.second.clsid==clsid;});
     if(!registered)return begin_inproc_com(state,memory,service); // 登錄 DLL 與內建工廠仍共用一般 COM 啟用流程。
-    const auto apartment=com_apartment(threads_.current);if(!apartment)return done(not_initialized);
+    // 未初始化 COM 的執行緒在 MTA 存在時屬於隱含 MTA（CoIncrementMTAUsage 或其他 MTA 執行緒），可直接啟用元件。
+    auto apartment=com_apartment(threads_.current);if(!apartment && mta_alive())apartment=0;if(!apartment)return done(not_initialized);
     const auto context=static_cast<std::uint32_t>(arg(create?2:1));
     if(!context)return done(invalid);
     if(context&~0x17U)return done(not_implemented);

@@ -1,4 +1,27 @@
 LIBRARY applejuice-mf-topology.dll
 EXPORTS
+    CopyPropVariant
+    CreatePropVariant
+    DestroyPropVariant
+    MFBeginGetHostByName
+    MFCompareSockaddrAddresses
+    MFCreateMemoryStream
+    MFCreateSocket
+    MFCreateSocketListener
     MFCreateTopoLoader
+    MFCreateUdpSockets
+    MFDeserializeEvent
+    MFEndGetHostByName
+    MFFreeAdaptersAddresses
+    MFGetAdaptersAddresses
+    MFGetConfigurationDWORD
+    MFGetConfigurationPolicy
+    MFGetConfigurationStore
+    MFGetConfigurationString
+    MFGetNumericNameFromSockaddr
+    MFGetSockaddrFromNumericName
     MFGetTopoNodeCurrentType
+    MFSerializeEvent
+    MFSerializePresentationDescriptor
+    MFDeserializePresentationDescriptor
+    MFSetSockaddrAny

@@ -9,6 +9,7 @@
 // - MFCreateTrackedSample：可查出 IMFTrackedSample 的樣本；SetAllocator 後參照歸零時改經工作佇列呼叫回呼（非同步結果的物件即該樣本）。
 // - MFCreateVideoSampleAllocatorEx：IMFVideoSampleAllocatorEx／IMFVideoSampleAllocatorCallback，樣本參照歸零時回到閒置清單。
 if(name=="CreatePropertyStore" || name=="CreateNamedPropertyStore" || name=="MFCreateTransformActivate" || name=="MFCreateMFByteStreamWrapper" || name=="MFGetPluginControl" || name=="MFCreateSystemTimeSource" ||
+   name=="MFCreateSystemUnderlyingClock" ||
    name=="MFCreateTrackedSample" || name=="MFCreateVideoSampleAllocator" || name=="MFCreateVideoSampleAllocatorEx" || name=="MFCreateD3D12SynchronizationObject"){
     if(name=="CreatePropertyStore" || name=="CreateNamedPropertyStore"){
         const auto target=resolve("internal-propsys-memstore",name=="CreateNamedPropertyStore" ?
@@ -28,6 +29,16 @@ if(name=="CreatePropertyStore" || name=="CreateNamedPropertyStore" || name=="MFC
         hold(bridge.plugin_control);put(arg(0),bridge.plugin_control,bits);
     }else if(name=="MFCreateSystemTimeSource"){
         out(arg(0));const auto p=make(mf::TimeSource);put(arg(0),p,bits);
+    }else if(name=="MFCreateSystemUnderlyingClock"){
+        require(arg(0)!=0);out(arg(0));
+        auto rate=std::make_unique<Object::UnderlyingRate>();
+        const auto now=static_cast<std::int64_t>(runtime_.clock_ticks);
+        rate->previous=now;
+        const auto pointer=make(mf::SystemUnderlyingClock);
+        auto clock=object(pointer,mf::SystemUnderlyingClock);
+        clock->timing={1,now,now,1.0};
+        clock->underlying_rate=std::move(rate);
+        put(arg(0),pointer,bits);
     }else if(name=="MFCreateTrackedSample"){
         out(arg(0));const auto p=make(mf::Sample);auto sample=object(p,mf::Sample);sample->tracked=true;put(arg(0),create(sample,mf::TrackedSample),bits);
     }else if(name=="MFCreateD3D12SynchronizationObject"){

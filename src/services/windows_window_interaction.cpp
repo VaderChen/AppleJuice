@@ -183,7 +183,8 @@ std::optional<std::uint32_t> WindowsServices::resume_gui_mouse(GuestState& state
         const bool wheel=message.message==0x20a || message.message==0x20e;
         if(input.hit!=1 && !wheel){message.message-=0x160U;message.wparam=static_cast<std::uint32_t>(input.hit)|(message.wparam&0xffff0000U);message.lparam=xy(message.point[0],message.point[1]);}
         else {const auto origin=wheel?std::array<std::int64_t,2>{}:gui_client_origin(gui_,message.window);message.lparam=xy(message.point[0]-origin[0],message.point[1]-origin[1]);}
-        enqueue_gui_message(message);
+        // 游標位置已在原始輸入抵達時更新；延後派送只使用該筆訊息保存的座標。
+        enqueue_gui_message(message,false);
     }
     return finish();
 }

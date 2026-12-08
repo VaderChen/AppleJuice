@@ -731,9 +731,11 @@ std::vector<std::uint8_t> metal_rgb32_expand(std::span<const std::uint8_t> data,
 }
 bool MetalGl::graphics_upload_buffer(const std::shared_ptr<GraphicsResource>& destination,std::span<const std::uint8_t> data,std::uint32_t offset){
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_METAL_ASYNC_BUFFER_UPLOAD");return !value || std::string_view(value)=="1";}();
-    if(!enabled || data.empty() || offset%4 || data.size()%4)return false;
+    // Private 儲存的緩衝（多塊磚的保留緩衝）沒有 CPU 位址：不論是否被命令使用，一律以 staging blit 依命令順序寫入。
+    const bool private_storage=!metal_resource(destination).buffer.contents;
+    if(data.empty() || offset%4 || data.size()%4 || (!enabled && !private_storage))return false;
     reap();
-    if(!metal_batch_uses(graphics_pending_,destination) && std::none_of(flights_.begin(),flights_.end(),[&](const auto& flight){return metal_batch_uses(flight.objects,destination);}))return false;
+    if(!private_storage && !metal_batch_uses(graphics_pending_,destination) && std::none_of(flights_.begin(),flights_.end(),[&](const auto& flight){return metal_batch_uses(flight.objects,destination);}))return false;
     constexpr std::uint32_t chunk_size=1U<<20,chunk_limit=256U<<10;
     std::shared_ptr<GraphicsResource> staging;std::uint32_t source_offset=0;
     try{
@@ -773,6 +775,7 @@ void MetalGl::graphics_write_buffer(const std::shared_ptr<GraphicsResource>& res
     // 診斷：走到上傳路徑的寫入依（bind、整塊／局部）計數，隨 X64ARM_TRACE_GRAPHICS_STATS 輸出。
     ++upload_kinds_[(static_cast<std::uint32_t>(target.desc.bind)<<1)|((!offset && data.size()==target.desc.width)?1U:0U)];
     if(!graphics_upload_buffer(resource,data,offset)){
+        if(!target.buffer.contents)throw std::invalid_argument("Private 緩衝寫入的位移與長度須為 4 的倍數");
         wait_resource(resource);std::memcpy(static_cast<std::uint8_t*>(target.buffer.contents)+offset,data.data(),data.size());
     }
     target.remember_constant_bytes(data,offset);
@@ -2571,8 +2574,9 @@ void MetalGl::graphics_present(const GraphicsView& v){@autoreleasepool{
     else {
         // 以 D3D9／OpenGL 既有的紋理管線做格式轉換，避免另建呈現 renderer。
         const auto saved=state_;const auto transforms=matrices_;const unsigned temporary=UINT32_MAX-1;
-        Texture t;t.native=texture;t.min=t.mag=0x2600;t.s=t.t=0x812f;textures_[temporary]=t;
-        state_=State{};state_.viewport={0,0,static_cast<int>(width_),static_cast<int>(height_)};state_.binding=temporary;state_.enabled.insert(0xde1);state_.texture_color_op=state_.texture_alpha_op=2;for(auto& stack:matrices_)stack={identity()};
+        // 取樣端（sample_gl_texture_2d）以 formats 的基底層判斷紋理完整；缺少時視為不完整而取到黑色後備紋理。
+        Texture t;t.created=true;t.target=0xde1;t.native=texture;t.formats[0]=0x8058;t.min=t.mag=0x2600;t.s=t.t=0x812f;textures_[temporary]=t;
+        state_=State{};state_.viewports[0].box={0,0,static_cast<double>(width_),static_cast<double>(height_)};state_.binding=temporary;state_.enabled.insert(0xde1);state_.texture_color_op=state_.texture_alpha_op=2;for(auto& stack:matrices_)stack={identity()};
         std::array<Vertex,6> quad{};const std::array<Vec,6> positions{{{-1,-1,0,1},{1,-1,0,1},{-1,1,0,1},{-1,1,0,1},{1,-1,0,1},{1,1,0,1}}};for(unsigned i=0;i<6;++i){quad[i].position=positions[i];quad[i].color={1,1,1,1};quad[i].texcoord={(positions[i][0]+1)*.5F,(1-positions[i][1])*.5F,0,1};}
         try{draw(quad,MTLPrimitiveTypeTriangle);}catch(...){state_=saved;matrices_=transforms;textures_.erase(temporary);throw;}state_=saved;matrices_=transforms;textures_.erase(temporary);
     }

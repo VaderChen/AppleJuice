@@ -716,6 +716,7 @@ std::optional<WindowsServices::ObjectMetadata> WindowsServices::mapping_object_m
     ObjectMetadata out;out.access=at->second.access;out.identity=std::hash<std::string>{}(object->name);
     out.system_key=detail::descriptor_object_key(detail::system_object_type_index(object->object_type()),object->descriptor);
     if(object->composition_luid)out.identity=object->composition_luid;
+    if(detail::object_metadata_counts_skipped)return out;
     for(const auto& [h,item]:mappings_->handles){
         (void)h;
         if(object->composition_luid?item.object->composition_luid==object->composition_luid:item.object->name==object->name)++out.handles;

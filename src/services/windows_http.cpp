@@ -8,6 +8,8 @@
 #include "ansi_codepage.hpp"
 #include "http_proxy_configuration.hpp"
 #include "internet_connection.hpp"
+#include "windows_file_url.hpp"
+#include "http_time.hpp"
 #include "sandbox_certificate_roots.hpp"
 #include "socket_address.hpp"
 #include <algorithm>
@@ -16,6 +18,7 @@
 #include <chrono>
 #include <stdexcept>
 #include <system_error>
+#include <tuple>
 
 namespace x64arm {
 namespace {
@@ -78,6 +81,13 @@ std::array<std::uint32_t,4> sens_connection_quality(const sockaddr_storage& loca
     return quality;
 }
 std::string lower(std::string value){for(auto& c:value)if(c>='A' && c<='Z')c=static_cast<char>(c+32);return value;}
+// WinINet 的 INTERNET_SCHEME 值與拆解時的預設埠（只有 ftp、gopher、http、https 有預設埠）；不認得的 scheme 為 INTERNET_SCHEME_UNKNOWN。
+std::pair<std::int32_t,std::uint32_t> inet_scheme(std::string_view scheme){
+    constexpr std::array<std::tuple<std::string_view,std::int32_t,std::uint32_t>,11> table{{{"ftp",1,21},{"gopher",2,70},{"http",3,80},{"https",4,443},
+        {"file",5,0},{"news",6,0},{"mailto",7,0},{"socks",8,0},{"javascript",9,0},{"vbscript",10,0},{"res",11,0}}};
+    for(const auto& [name,value,port]:table)if(name==scheme)return {value,port};
+    return {-1,0};
+}
 std::string latin(std::u16string_view text){std::string result;for(auto c:text){if(c>255 || !c)throw HttpError{12153};result.push_back(static_cast<char>(c));}return result;}
 std::u16string wide_latin(std::string_view text){std::u16string result;for(char c:text)result.push_back(static_cast<unsigned char>(c));return result;}
 std::string url_path(std::string_view path){constexpr char digits[]="0123456789ABCDEF";std::string result;for(char c:path){auto byte=static_cast<unsigned char>(c);if(byte<=32 || byte>=127 || c=='"' || c=='<' || c=='>'){result.push_back('%');result.push_back(digits[byte>>4]);result.push_back(digits[byte&15]);}else result.push_back(c);}return result;}
@@ -442,28 +452,62 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
             }
             result=1;
         }else if(symbol=="WinHttpCrackUrl"){
-            if(!arg(0) || !arg(3) || (d(2)&~0x4000U))throw HttpError{(d(2)&~0x4000U)?50U:87U};
+            // WinHTTP 只接受 http／https 的階層式網址。WinINet 依 INTERNET_SCHEME 拆解所有 scheme（不認得的為 -1），沒有 "//"
+            // 時 scheme 之後即為路徑；file 網址的空主機或單一字母主機是磁碟代號，提供路徑緩衝時改寫成 DOS 路徑。
+            // ICU_DECODE／ICU_ESCAPE（WinINet）在拆解後還原各元件的 %xx，只能搭配呼叫端緩衝。
+            const auto allowed=inet?0x90004000U:0x4000U;const bool decode=inet && (d(2)&0x90000000U);
+            if(!arg(0) || !arg(3) || (d(2)&~allowed))throw HttpError{(d(2)&~allowed)?50U:87U};
             const auto size=x86_?60U:104U;memory.check(GuestAddress{arg(3)},size,Access::Read);memory.check(GuestAddress{arg(3)},size,Access::Write);
             if(memory.load(GuestAddress{arg(3)},32)!=size)throw HttpError{87};const auto url=text(arg(0),d(1)?d(1):UINT32_MAX);
-            const auto colon=url.find(u"://");if(colon==std::u16string::npos)throw HttpError{12005};auto scheme=lower(utf16_to_utf8(url.substr(0,colon)));if(scheme!="http" && scheme!="https")throw HttpError{12006};
-            auto end=url.find_first_of(u"/?#",colon+3);if(end==std::u16string::npos)end=url.size();auto host=colon+3;const auto at=url.rfind(u'@',end?end-1:0);
-            std::array<std::pair<std::size_t,std::size_t>,6> parts{};parts[0]={0,colon};
-            if(at!=std::u16string::npos && at>=host){if(d(2)&0x4000)throw HttpError{12005};const auto pass=url.find(u':',host);parts[2]={host,(pass<at?pass:at)-host};if(pass<at)parts[3]={pass+1,at-pass-1};host=at+1;}
-            if(host>=end)throw HttpError{12005};auto host_end=end;std::size_t port_at=std::u16string::npos;
-            if(url[host]==u'['){const auto close=url.find(u']',host);if(close==std::u16string::npos || close>=end)throw HttpError{12005};host_end=close+1;if(host_end<end){if(url[host_end]!=u':')throw HttpError{12005};port_at=host_end+1;}}
-            else {const auto port=url.find(u':',host);if(port<end){host_end=port;port_at=port+1;}}
-            std::uint32_t port=scheme=="https"?443U:80U;if(port_at!=std::u16string::npos){port=0;if(port_at>=end)throw HttpError{12005};for(auto i=port_at;i<end;++i){if(url[i]<u'0' || url[i]>u'9' || port>6553)throw HttpError{12005};port=port*10+static_cast<unsigned>(url[i]-u'0');}if(port>65535)throw HttpError{12005};}
-            parts[1]={host,host_end-host};const auto extra=url.find_first_of(u"?#",end);const auto path_end=extra==std::u16string::npos?url.size():extra;
+            std::size_t colon=0;
+            while(colon<url.size() && ((url[colon]>=u'a' && url[colon]<=u'z') || (url[colon]>=u'A' && url[colon]<=u'Z') || (url[colon]>=u'0' && url[colon]<=u'9') || url[colon]==u'+' || url[colon]==u'.' || url[colon]==u'-'))++colon;
+            if(!colon || colon==url.size() || url[colon]!=u':')throw HttpError{inet?12006U:12005U};
+            const auto scheme=lower(utf16_to_utf8(url.substr(0,colon)));const bool hierarchical=url.compare(colon+1,2,u"//")==0;
+            if(!inet && !hierarchical)throw HttpError{12005};if(!inet && scheme!="http" && scheme!="https")throw HttpError{12006};
+            const auto [scheme_value,default_port]=inet?inet_scheme(scheme):std::pair<std::int32_t,std::uint32_t>{scheme=="https"?2:1,scheme=="https"?443U:80U};
+            const bool file=inet && scheme_value==5;
+            const auto extra=url.find_first_of(u"?#",colon+1);const auto limit=extra==std::u16string::npos?url.size():extra;
+            std::array<std::pair<std::size_t,std::size_t>,6> parts{};parts[0]={0,colon};std::uint32_t port=default_port;auto path_start=colon+1;
+            if(hierarchical){
+                auto host=colon+3;auto end=url.find(u'/',host);if(end==std::u16string::npos || end>limit)end=limit;
+                const auto at=url.rfind(u'@',end?end-1:0);
+                if(at!=std::u16string::npos && at>=host){if(d(2)&0x4000)throw HttpError{12005};const auto pass=url.find(u':',host);parts[2]={host,(pass<at?pass:at)-host};if(pass<at)parts[3]={pass+1,at-pass-1};host=at+1;}
+                const auto separator=url.find(u':',host);
+                if(file && (separator<end?separator:end)-host<=1)path_start=host;
+                else{
+                    if(host>=end && !inet)throw HttpError{12005};auto host_end=end;std::size_t port_at=std::u16string::npos;
+                    if(host<end && url[host]==u'['){const auto close=url.find(u']',host);if(close==std::u16string::npos || close>=end)throw HttpError{12005};host_end=close+1;if(host_end<end){if(url[host_end]!=u':')throw HttpError{12005};port_at=host_end+1;}}
+                    else if(separator<end){host_end=separator;port_at=separator+1;}
+                    if(port_at!=std::u16string::npos){port=0;if(port_at>=end)throw HttpError{12005};for(auto i=port_at;i<end;++i){if(url[i]<u'0' || url[i]>u'9' || port>6553)throw HttpError{12005};port=port*10+static_cast<unsigned>(url[i]-u'0');}if(port>65535)throw HttpError{12005};}
+                    parts[1]={host,host_end-host};path_start=end;
+                }
+            }
             const std::array<unsigned,6> offsets=x86_?std::array<unsigned,6>{4,16,28,36,44,52}:std::array<unsigned,6>{8,24,40,56,72,88};
-            const auto extra_length=memory.load(GuestAddress{arg(3)+offsets[5]+unit},32);parts[4]={end,(extra_length?path_end:url.size())-end};if(extra!=std::u16string::npos)parts[5]={extra,url.size()-extra};
-            bool short_buffer=false;
+            const auto extra_length=memory.load(GuestAddress{arg(3)+offsets[5]+unit},32);parts[4]={path_start,(extra_length?limit:url.size())-path_start};if(extra!=std::u16string::npos)parts[5]={extra,url.size()-extra};
+            // 複製到緩衝的元件才會轉換；指標模式只回報原網址中的位置。
+            const auto unescape=[](std::u16string_view value){
+                const auto digit=[](char16_t c)->int{if(c>=u'0' && c<=u'9')return c-u'0';if(c>=u'a' && c<=u'f')return c-u'a'+10;if(c>=u'A' && c<=u'F')return c-u'A'+10;return -1;};
+                std::u16string out;for(std::size_t i=0;i<value.size();++i){if(value[i]==u'%' && i+2<value.size() && digit(value[i+1])>=0 && digit(value[i+2])>=0){out+=static_cast<char16_t>(digit(value[i+1])*16+digit(value[i+2]));i+=2;}else out+=value[i];}
+                return out;
+            };
+            std::array<std::u16string,6> values;
             for(unsigned i=0;i<parts.size();++i){const auto cell=arg(3)+offsets[i],capacity=memory.load(GuestAddress{cell+unit},32),pointer=memory.load(GuestAddress{cell},pointer_bits);if(!capacity)continue;
-                const auto [begin,length]=parts[i];(void)begin;if(pointer && capacity<=length){memory.store(GuestAddress{cell+unit},32,length+1);short_buffer=true;}else if(pointer)memory.check(GuestAddress{pointer},(length+1)*(ansi?1:2),Access::Write);}
+                if(!pointer){if(decode)throw HttpError{87};continue;}
+                values[i]=url.substr(parts[i].first,parts[i].second);
+                if(i==4 && file && !values[i].empty()){
+                    if(values[i].front()==u'/'){if(auto converted=file_path_from_url(url.substr(0,parts[i].first+parts[i].second)))values[i]=std::move(*converted);}
+                    else std::replace(values[i].begin(),values[i].end(),u'/',u'\\');
+                }
+                if(decode)values[i]=unescape(values[i]);}
+            bool short_buffer=false;
+            for(unsigned i=0;i<parts.size();++i){const auto cell=arg(3)+offsets[i],capacity=memory.load(GuestAddress{cell+unit},32),pointer=memory.load(GuestAddress{cell},pointer_bits);if(!capacity || !pointer)continue;
+                const auto length=values[i].size();if(capacity<=length){memory.store(GuestAddress{cell+unit},32,length+1);short_buffer=true;}else memory.check(GuestAddress{pointer},(length+1)*(ansi?1:2),Access::Write);}
             if(short_buffer)throw HttpError{122};
             for(unsigned i=0;i<parts.size();++i){const auto cell=arg(3)+offsets[i],capacity=memory.load(GuestAddress{cell+unit},32),pointer=memory.load(GuestAddress{cell},pointer_bits);if(!capacity)continue;const auto [begin,length]=parts[i];
-                if(pointer){if(ansi){const auto part=latin(url.substr(begin,length));std::vector<std::uint8_t> bytes(part.begin(),part.end());bytes.push_back(0);memory.write(GuestAddress{pointer},bytes);}else memory.write(GuestAddress{pointer},utf16_bytes(url.substr(begin,length)));}else memory.store(GuestAddress{cell},pointer_bits,length?arg(0)+begin*(ansi?1:2):0);memory.store(GuestAddress{cell+unit},32,length);}
-            // nScheme 依呼叫的 API：WinINet 的 INTERNET_SCHEME_HTTP／HTTPS 為 3／4，WinHTTP 為 1／2。
-            memory.store(GuestAddress{arg(3)+(x86_?12:20)},32,inet?(scheme=="https"?4U:3U):(scheme=="https"?2U:1U));memory.store(GuestAddress{arg(3)+(x86_?24:36)},16,port);result=1;
+                if(pointer){if(ansi){const auto part=latin(values[i]);std::vector<std::uint8_t> bytes(part.begin(),part.end());bytes.push_back(0);memory.write(GuestAddress{pointer},bytes);}else memory.write(GuestAddress{pointer},utf16_bytes(values[i]));memory.store(GuestAddress{cell+unit},32,values[i].size());}
+                else{memory.store(GuestAddress{cell},pointer_bits,length?arg(0)+begin*(ansi?1:2):0);memory.store(GuestAddress{cell+unit},32,length);}}
+            // nScheme 依呼叫的 API：WinINet 為 INTERNET_SCHEME（HTTP／HTTPS 為 3／4，不認得為 -1），WinHTTP 為 1／2。
+            memory.store(GuestAddress{arg(3)+(x86_?12:20)},32,static_cast<std::uint32_t>(scheme_value));memory.store(GuestAddress{arg(3)+(x86_?24:36)},16,port);result=1;
         }else if(symbol=="WinHttpOpen"){
             if(d(4)&~(inet?0U:0x10000000U))throw HttpError{50};if(d(1)==4)throw HttpError{50};if(d(1)!=0 && d(1)!=1 && d(1)!=3)throw HttpError{87};
             HttpHandle session;session.inet=inet;session.asynchronous=(d(4)&0x10000000U)!=0;session.agent=latin(text(arg(0)));if(session.agent.find_first_of("\r\n")!=std::string::npos)throw HttpError{87};
@@ -513,7 +557,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
                 }result=1;
             }else if(symbol=="InternetOpenUrl"){
                 require(HttpHandle::Kind::Session);if(!arg(1))throw HttpError{87};
-                if(d(4)&~0x85e83300U)throw HttpError{50};
+                // INTERNET_FLAG_EXISTING_CONNECT 只是重用連線的提示；TRANSFER_ASCII／BINARY 只影響 FTP 傳輸，HTTP 照常處理。
+                if(d(4)&~0xa5e83303U)throw HttpError{50};
                 auto pending=object.opening.find(threads_.current);std::uint64_t id=0;
                 if(pending==object.opening.end()){
                     HttpHandle request;request.kind=HttpHandle::Kind::Request;request.inet=inet;request.cache_flags=d(symbol=="InternetOpenUrl"?4:6);request.parent=arg(0);request.input=object.input;request.input.url=ansi?read_ansi(memory,arg(1)):utf16_to_utf8(text(arg(1)));request.input.method="GET";request.context=arg(5);request.input.follow_redirects=!(d(4)&0x200000U);
@@ -576,9 +621,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
                 if((inet?(d(5)!=3 || d(6)!=0):d(3)!=0) || !arg(1) || d(2)>65535)throw HttpError{87};HttpHandle connection;connection.kind=HttpHandle::Kind::Connection;connection.parent=arg(0);connection.inet=inet;connection.context=object.context;connection.input=object.input;connection.agent=object.agent;connection.host=utf16_to_utf8(text(arg(1)));connection.port=static_cast<std::uint16_t>(d(2));if(inet){connection.context=arg(7);connection.input.username=utf16_to_utf8(text(arg(3)));connection.input.password=utf16_to_utf8(text(arg(4)));}
                 if(connection.host.empty() || connection.host.find_first_of("/@?# \r\n")!=std::string::npos)throw HttpError{12005};result=insert(std::move(connection));
             }else if(symbol=="WinHttpOpenRequest"){
-                require(HttpHandle::Kind::Connection);if(d(6)&~(inet?0x85e83300U:0x00800100U))throw HttpError{50};HttpHandle request;request.kind=HttpHandle::Kind::Request;request.inet=inet;request.cache_flags=d(symbol=="InternetOpenUrl"?4:6);request.parent=arg(0);request.context=object.context;request.agent=object.agent;request.input=object.input;request.secure=(d(6)&0x00800000U)!=0;if(inet){request.context=arg(7);request.input.follow_redirects=!(d(6)&0x200000U);request.input.certificate_exceptions|=d(6)&0x3000U;}
+                require(HttpHandle::Kind::Connection);if(d(6)&~(inet?0xa5e83303U:0x00800100U))throw HttpError{50};HttpHandle request;request.kind=HttpHandle::Kind::Request;request.inet=inet;request.cache_flags=d(symbol=="InternetOpenUrl"?4:6);request.parent=arg(0);request.context=object.context;request.agent=object.agent;request.input=object.input;request.secure=(d(6)&0x00800000U)!=0;if(inet){request.context=arg(7);request.input.follow_redirects=!(d(6)&0x200000U);request.input.certificate_exceptions|=d(6)&0x3000U;}
                 request.input.method=arg(1)?latin(text(arg(1))):"GET";if(!token(request.input.method))throw HttpError{87};
-                if(arg(3) && text(arg(3))!=u"HTTP/1.1")throw HttpError{50};request.path=arg(2)?utf16_to_utf8(text(arg(2))):"/";if(request.path.empty())request.path="/";if(request.path[0]!='/')request.path="/"+request.path;
+                // HTTP/1.0（MFC 的預設版本）與 HTTP/1.1 都接受；實際傳輸由原生 HTTP 層協商，可處理兩種回應。
+                if(arg(3)){const auto version=lower(utf16_to_utf8(text(arg(3))));if(version!="http/1.1" && version!="http/1.0")throw HttpError{50};}request.path=arg(2)?utf16_to_utf8(text(arg(2))):"/";if(request.path.empty())request.path="/";if(request.path[0]!='/')request.path="/"+request.path;
                 const auto port=object.port?object.port:request.secure?443:80;auto host=object.host;if(host.find(':')!=std::string::npos && host.front()!='[')host="["+host+"]";
                 request.input.url=std::string(request.secure?"https://":"http://")+host+":"+std::to_string(port)+url_path(request.path);
                 if(d(6)&(inet?0x80000100U:0x100U)){request.input.headers.emplace_back("Cache-Control","no-cache");request.input.headers.emplace_back("Pragma","no-cache");}
@@ -686,8 +732,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
                     result=1;
                 }else if(symbol=="WinHttpQueryHeaders"){
                     const auto buffer=arg(inet?2:3),length_pointer=arg(inet?3:4),index_pointer=arg(inet?4:5);
-                    const auto flags=d(1),query=flags&0xffffU;const bool request=(flags&0x80000000U)!=0,number=(flags&0x20000000U)!=0;
-                    if(flags&~0xa000ffffU)throw HttpError{50};if(!request && !object.received)throw HttpError{12019};if(!length_pointer)throw HttpError{87};
+                    const auto flags=d(1),query=flags&0xffffU;const bool request=(flags&0x80000000U)!=0,number=(flags&0x20000000U)!=0,system_time=(flags&0x40000000U)!=0,number64=(flags&0x08000000U)!=0;
+                    // 修飾旗標：NUMBER（DWORD）、NUMBER64（ULONGLONG）、SYSTEMTIME（HTTP 日期轉 SYSTEMTIME），一次只能指定一種。
+                    if(flags&~0xe800ffffU)throw HttpError{50};if(number+system_time+number64>1)throw HttpError{87};if(!request && !object.received)throw HttpError{12019};if(!length_pointer)throw HttpError{87};
                     const auto capacity=memory.load(GuestAddress{length_pointer},32);memory.check(GuestAddress{length_pointer},4,Access::Write);auto index=index_pointer?memory.load(GuestAddress{index_pointer},32):0;if(index_pointer)memory.check(GuestAddress{index_pointer},4,Access::Write);
                     const auto& headers=request?object.input.headers:object.response.headers;std::string value;
                     if(query==19 && !request)value=std::to_string(object.response.status);
@@ -697,7 +744,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
                     else if(query==21 || query==22){value=request?object.input.method+" "+object.path+" HTTP/1.1":object.response.status_line;const std::string separator=query==22?"\r\n":std::string(1,'\0');value+=separator;for(const auto& [name,item]:headers)value+=name+": "+item+separator;value+=separator;}
                     else {static const std::map<std::uint32_t,std::string> names{{0,"mime-version"},{1,"content-type"},{2,"content-transfer-encoding"},{3,"content-id"},{4,"content-description"},{5,"content-length"},{6,"content-language"},{7,"allow"},{8,"public"},{9,"date"},{10,"expires"},{11,"last-modified"},{12,"message-id"},{13,"uri"},{14,"derived-from"},{15,"cost"},{16,"link"},{17,"pragma"},{23,"connection"},{24,"accept"},{25,"accept-charset"},{26,"accept-encoding"},{27,"accept-language"},{28,"authorization"},{29,"content-encoding"},{30,"forwarded"},{31,"from"},{32,"if-modified-since"},{33,"location"},{34,"orig-uri"},{35,"referer"},{36,"retry-after"},{37,"server"},{38,"title"},{39,"user-agent"},{40,"www-authenticate"},{41,"proxy-authenticate"},{42,"accept-ranges"},{43,"set-cookie"},{44,"cookie"},{46,"refresh"},{47,"content-disposition"},{48,"age"},{49,"cache-control"},{50,"content-base"},{51,"content-location"},{53,"content-range"},{54,"etag"},{55,"host"},{56,"if-match"},{57,"if-none-match"},{58,"if-range"},{59,"if-unmodified-since"},{60,"max-forwards"},{61,"proxy-authorization"},{62,"range"},{63,"transfer-encoding"},{64,"upgrade"},{65,"vary"},{66,"via"},{67,"warning"},{68,"expect"},{69,"proxy-connection"},{70,"unless-modified-since"},{75,"proxy-support"},{76,"authentication-info"},{77,"passport-urls"},{78,"passport-config"},{78,"max"}};
                         const auto field=query==65535?lower(latin(text(inet?buffer:arg(2)))):names.contains(query)?names.at(query):"";if(field.empty())throw HttpError{50};std::uint64_t n=0;bool matched=false;for(const auto& [name,item]:headers)if(lower(name)==field && n++==index){value=item;matched=true;break;}if(!matched)throw HttpError{12150};}
-                    if(number){std::uint32_t numeric=0;const auto parsed=std::from_chars(value.data(),value.data()+value.size(),numeric);if(parsed.ec!=std::errc{} || parsed.ptr!=value.data()+value.size())throw HttpError{12153};if(!buffer || capacity<4){memory.store(GuestAddress{length_pointer},32,4);throw HttpError{122};}memory.store(GuestAddress{buffer},32,numeric);memory.store(GuestAddress{length_pointer},32,4);}
+                    if(system_time){const auto fields=http_time_system_fields(value);if(!fields)throw HttpError{12153};if(!buffer || capacity<16){memory.store(GuestAddress{length_pointer},32,16);throw HttpError{122};}
+                        for(unsigned i=0;i<8;++i)memory.store(GuestAddress{buffer+i*2},16,(*fields)[i]);memory.store(GuestAddress{length_pointer},32,16);}
+                    else if(number64){std::uint64_t numeric=0;const auto parsed=std::from_chars(value.data(),value.data()+value.size(),numeric);if(parsed.ec!=std::errc{} || parsed.ptr!=value.data()+value.size())throw HttpError{12153};if(!buffer || capacity<8){memory.store(GuestAddress{length_pointer},32,8);throw HttpError{122};}memory.store(GuestAddress{buffer},64,numeric);memory.store(GuestAddress{length_pointer},32,8);}
+                    else if(number){std::uint32_t numeric=0;const auto parsed=std::from_chars(value.data(),value.data()+value.size(),numeric);if(parsed.ec!=std::errc{} || parsed.ptr!=value.data()+value.size())throw HttpError{12153};if(!buffer || capacity<4){memory.store(GuestAddress{length_pointer},32,4);throw HttpError{122};}memory.store(GuestAddress{buffer},32,numeric);memory.store(GuestAddress{length_pointer},32,4);}
                     else {std::vector<std::uint8_t> bytes;if(ansi){bytes.assign(value.begin(),value.end());bytes.push_back(0);}else bytes=utf16_bytes(wide_latin(value));const unsigned unit_size=ansi?1:2;if(query==21 && bytes.size()>=unit_size)bytes.resize(bytes.size()-unit_size);if(!buffer || capacity<bytes.size()){memory.store(GuestAddress{length_pointer},32,bytes.size());throw HttpError{122};}memory.write(GuestAddress{buffer},bytes);memory.store(GuestAddress{length_pointer},32,bytes.size()-(query==21?0:unit_size));}
                     if(index_pointer)memory.store(GuestAddress{index_pointer},32,index+1);result=1;
                 }else throw HttpError{50};

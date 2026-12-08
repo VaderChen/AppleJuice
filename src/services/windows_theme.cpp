@@ -3,6 +3,7 @@
 #include "x64arm/unicode.hpp"
 #include "x64arm/windows_userdraw.hpp"
 #include "immersive_theme_data.hpp"
+#include "service_callback_task.hpp"
 #include <algorithm>
 #include <bit>
 
@@ -11,6 +12,16 @@ namespace {
 constexpr std::u16string_view accent_key=u"\\software\\microsoft\\windows\\currentversion\\explorer\\accent";
 constexpr std::u16string_view contrast_key=u"\\control panel\\accessibility\\highcontrast";
 constexpr std::u16string_view dwm_key=u"\\software\\microsoft\\windows\\dwm";
+
+// 視窗回饋的內部鍵。Get/SetWindowFeedbackSetting 只接受公開的 FEEDBACK_TYPE (1..11)。
+constexpr std::uint32_t pan_origin_x=0x100,pan_origin_y=0x101,pan_phase=0x102;
+constexpr std::uint32_t pan_tracking=0,pan_moving=1;
+
+std::int32_t panning_target(std::int32_t origin,std::int32_t offset) {
+    // API 接收從起點算起的裝置像素，兩軸各最多偏移 30 像素。
+    return static_cast<std::int32_t>(std::clamp<std::int64_t>(
+        std::int64_t{origin}+std::clamp(offset,-30,30),INT32_MIN,INT32_MAX));
+}
 
 const RegistryValue* theme_value(const RegistryState& registry,const std::u16string& user,
         std::u16string_view subkey,const std::u16string& name) {
@@ -97,6 +108,7 @@ std::uint32_t theme_immersive_color(const detail::immersive_theme::Color& color,
 std::span<const WindowsServiceDescriptor> theme_service_descriptors() {
     static constexpr WindowsServiceDescriptor table[]{
         {"uxtheme.dll","IsThemeActive",0},{"uxtheme.dll","IsAppThemed",0},{"uxtheme.dll","IsCompositionActive",0},
+        {"uxtheme.dll","BeginPanningFeedback",1},{"uxtheme.dll","UpdatePanningFeedback",4},{"uxtheme.dll","EndPanningFeedback",2},
         {"uxtheme.dll","OpenThemeData",2},{"uxtheme.dll","OpenThemeDataEx",3},{"uxtheme.dll","OpenThemeDataForDpi",3},
         {"uxtheme.dll","GetWindowTheme",1},{"uxtheme.dll","CloseThemeData",1},{"uxtheme.dll","SetWindowTheme",3},
         {"uxtheme.dll","SetWindowThemeAttribute",4},{"uxtheme.dll","GetThemeAppProperties",0},{"uxtheme.dll","SetThemeAppProperties",1},
@@ -132,6 +144,70 @@ std::optional<std::uint32_t> WindowsServices::invoke_theme(GuestState& state,Gue
         arg.return_to(state,value);
         return std::nullopt;
     };
+    if(name=="BeginPanningFeedback" || name=="UpdatePanningFeedback" || name=="EndPanningFeedback"){
+        return nested_continuation(state,memory,name,[this,service](GuestState& s,GuestMemory& m)
+            ->service_callback::Task<std::optional<std::uint32_t>>{
+            const WindowsCall call(s,m,service);
+            const auto done=[&](bool success){call.return_to(s,success);return std::optional<std::uint32_t>{};};
+            const auto fail=[&](std::uint32_t error){last_error_=error;return done(false);};
+            const auto handle=call(0);
+            auto window=gui_.windows.find(handle);
+            if(window==gui_.windows.end() || window->second.destroying || window->second.parent==gui_message_parent)
+                co_return fail(1400);
+            if(window->second.thread!=threads_.current)co_return fail(5);
+            auto& feedback=window->second.feedback;
+            const auto phase=feedback.find(pan_phase);
+            if(phase!=feedback.end() && phase->second==pan_moving)co_return fail(170);
+            if(service.symbol=="BeginPanningFeedback"){
+                if(phase==feedback.end()){
+                    // 先準備全部欄位再合入，配置失敗時不留下半個手勢。
+                    std::map<std::uint32_t,std::uint32_t> started{
+                        {pan_origin_x,static_cast<std::uint32_t>(window->second.x)},
+                        {pan_origin_y,static_cast<std::uint32_t>(window->second.y)},
+                        {pan_phase,pan_tracking}};
+                    feedback.merge(started);
+                }
+                co_return done(true);
+            }
+            if(phase==feedback.end())co_return fail(87);
+
+            const bool end=service.symbol=="EndPanningFeedback";
+            const std::array start{window->second.x,window->second.y};
+            const std::array original{std::bit_cast<std::int32_t>(feedback.at(pan_origin_x)),
+                                      std::bit_cast<std::int32_t>(feedback.at(pan_origin_y))};
+            const std::array target=end?original:std::array{
+                panning_target(original[0],static_cast<std::int32_t>(call(1))),
+                panning_target(original[1],static_cast<std::int32_t>(call(2)))};
+            const bool animated=window->second.visible && start!=target && static_cast<std::uint32_t>(call(end?1:3));
+            const int frames=animated?(end?6:3):1;
+            phase->second=pan_moving;
+            const auto position=resolve("user32.dll","SetWindowPos").value;
+            const auto sleep=animated?resolve("kernel32.dll","Sleep").value:0;
+            bool moved=true;
+            for(int frame=1;frame<=frames;++frame){
+                if(animated)(void)co_await service_callback::call(sleep,{16});
+                window=gui_.windows.find(handle);
+                if(window==gui_.windows.end() || window->second.destroying)co_return fail(1400);
+                const int extent=frames*frames,remaining=(frames-frame)*(frames-frame);
+                const auto coordinate=[&](unsigned axis){
+                    const auto delta=std::int64_t{target[axis]}-start[axis];
+                    return static_cast<std::int32_t>(start[axis]+delta*(extent-remaining)/extent);
+                };
+                const auto x=coordinate(0),y=coordinate(1);
+                if(x==window->second.x && y==window->second.y)continue;
+                // 交給共用定位流程，讓客體座標、位置通知與宿主合成畫面使用同一份位置。
+                moved=co_await service_callback::call(position,{handle,0,static_cast<std::uint32_t>(x),
+                         static_cast<std::uint32_t>(y),0,0,0x615U})!=0; // NOSIZE | NOZORDER | NOACTIVATE | NOOWNERZORDER | NOSENDCHANGING
+                if(!moved)break;
+            }
+            window=gui_.windows.find(handle);
+            if(window==gui_.windows.end() || window->second.destroying)co_return fail(1400);
+            auto& current=window->second.feedback;
+            if(end && moved){current.erase(pan_phase);current.erase(pan_origin_x);current.erase(pan_origin_y);}
+            else current.at(pan_phase)=pan_tracking;
+            co_return done(moved);
+        });
+    }
     if(name=="#96") {
         if(!arg(0)) return finish(UINT32_MAX);
         try {

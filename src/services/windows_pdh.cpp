@@ -1,4 +1,5 @@
 #include "ansi_codepage.hpp"
+#include "visible_processors.hpp"
 #include "pdh_path_parse.h"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
@@ -214,7 +215,7 @@ struct PdhState {std::map<std::uint64_t,pdh::Query> queries;std::map<std::uint64
 std::uint32_t WindowsServices::collect_pdh_query(std::uint64_t handle,std::uint64_t* timestamp){
     const auto query=pdh_->queries.find(handle);if(query==pdh_->queries.end())return pdh::invalid_handle;
     if(query->second.counters.empty())return pdh::no_data;
-    const unsigned count=std::max(1U,runtime_.processor_count);
+    const unsigned count=visible_processors(runtime_.processor_count,x86_).count();
     auto snapshot=std::make_shared<pdh::Snapshot>();snapshot->timestamp=runtime_.system_time_state().filetime;
     if(runtime_.host_clock){
         const auto host=native_processor_cpu_times();snapshot->cpus.assign(count,{});
@@ -282,7 +283,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_pdh(GuestState& state,Guest
     const WindowsCall arg(state,memory,service);const auto symbol=service.symbol;
     const auto finish=[&](std::uint32_t status){arg.return_to(state,status);return std::optional<std::uint32_t>{};};
     if(!pdh_)pdh_=std::make_shared<PdhState>();auto& pdh_state=*pdh_;const unsigned unit=x86_?4:8;const auto bits=static_cast<std::uint8_t>(unit*8);
-    const unsigned count=std::max(1U,runtime_.processor_count);
+    const unsigned count=visible_processors(runtime_.processor_count,x86_).count();
     const bool wide=symbol.ends_with('W');
     const auto text=[&](unsigned i){return wide?read_utf16(memory,GuestAddress{arg(i)},1024):ansi_to_utf16_lossy(read_ansi(memory,arg(i),2048));};
     const auto text_at=[&](std::uint64_t pointer){return wide?read_utf16(memory,GuestAddress{pointer},1024):ansi_to_utf16_lossy(read_ansi(memory,pointer,2048));};

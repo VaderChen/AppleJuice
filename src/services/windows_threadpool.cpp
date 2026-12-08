@@ -171,6 +171,11 @@ void WindowsServices::poll_threadpool(GuestMemory& memory){
         bool signaled=false;
         if(object.kind==PoolKind::Wait){
             const auto target=runtime_.wait_objects.find(object.target);
+            // 共用事件／號誌的訊號是共享記憶體裡的原子值：未就緒又未到期時不取跨程序命名空間鎖（每次排程都會輪詢到這裡，
+            // FH6 啟動期協調者約 19% 時間在這裡的 flock）。就緒或到期才在鎖下重查並消耗；鎖外看到未就緒等同訊號稍後才到，
+            // 與原本「放鎖後才被設定」相同，由跨程序 SharedWake 喚醒協調者重新輪詢。共用 mutex 的狀態不在原子值裡，維持取鎖。
+            if(target!=runtime_.wait_objects.end() && object.deadline>runtime_.clock_ticks)
+                if(const auto& state=runtime_.wait_state(target->second);state.shared_event && !state.shared_event->signaled())continue;
             SharedEventLock lock(target!=runtime_.wait_objects.end()?runtime_.wait_lock_descriptor(target->second):-1);
             if(target!=runtime_.wait_objects.end())signaled=runtime_.wait_state(target->second).signaled();
             else if(const auto id=thread_id(object.target))signaled=threads_.items.at(id).status==ThreadStatus::Exited;

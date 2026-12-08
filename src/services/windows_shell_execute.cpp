@@ -2,6 +2,8 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_paths.hpp"
 #include "x64arm/unicode.hpp"
+#include "x64arm/windows_system_paths.hpp"
+#include "builtin_pe_images.hpp"
 #include <algorithm>
 
 namespace x64arm {
@@ -12,6 +14,14 @@ std::uint32_t shell_error(std::uint32_t code){
     switch(code){case 2:case 3:case 5:case 8:return code;case 193:return 11;case 32:return 26;case 267:return 3;case 126:return 32;default:return 31;}
 }
 std::u16string quote_argument(std::u16string_view value){return quote_windows_argument(value);}
+std::u16string quote_batch_argument(std::u16string_view value){
+    std::u16string result;
+    for(const auto ch:quote_argument(value)){
+        if(ch==u'%')result+=u'%';
+        result+=ch;
+    }
+    return result;
+}
 // 登錄 command 的位置參數保持引號語義；不經宿主 shell 解譯。
 std::u16string substitute(std::u16string_view pattern,const std::u16string& target,const std::u16string& parameters){
     const auto arguments=parse_windows_arguments(parameters);std::u16string out;bool in_quotes=false;
@@ -65,9 +75,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell_execute(GuestState& s
         const auto resolve_file=[&](std::u16string name,bool executable)->std::u16string{
             std::vector<std::u16string> names{name};if(executable && windows_extension_offset(name)==name.size())names.push_back(name+u".exe");
             std::vector<std::u16string> directories{directory};
-            if(name.find_first_of(u"\\/:")==name.npos){directories.push_back(runtime_.application_directory);directories.push_back(u"C:\\Windows\\System32");directories.push_back(u"C:\\Windows");
+            if(name.find_first_of(u"\\/:")==name.npos){directories.push_back(runtime_.application_directory);directories.push_back(windows_system_directory);directories.push_back(windows_directory);
                 if(const auto path=runtime_.environment.find(u"PATH");path!=runtime_.environment.end()){const auto& list=path->second.second;for(std::size_t at=0;at<=list.size();){const auto end=list.find(u';',at);directories.push_back(list.substr(at,end==list.npos?list.size()-at:end-at));if(end==list.npos)break;at=end+1;}}}
-            for(const auto& root:directories)for(const auto& candidate:names){const auto full=normalized_windows_path(candidate,root);const auto metadata=filesystem_.information(utf16_to_utf8(full));if(!metadata.error)return full;}
+            for(const auto& root:directories)for(const auto& candidate:names){
+                const auto full=normalized_windows_path(candidate,root);
+                const auto metadata=filesystem_.information(utf16_to_utf8(full));
+                if(!metadata.error || (executable && (metadata.error==2 || metadata.error==3) &&
+                                       !detail::builtin_program_at(full,x86_).name.empty()))return full;
+            }
             throw ShellError{2};
         };
         const auto colon=file.find(u':');const bool protocol=colon!=file.npos && colon>1;
@@ -92,6 +107,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell_execute(GuestState& s
                 if(!application)throw ShellError{1155};
                 if(const auto error=native_gui_->shell_open(nullptr,uri,*application))throw ShellError{error};
                 native_opened=true;
+            }else if(status==0x80070483U && !protocol && class_name.empty() && !(metadata.metadata.attributes&0x10) &&
+                     (extension==u".bat" || extension==u".cmd") && (verb.empty() || verb==u"open")){
+                const auto comspec=runtime_.environment.find(u"COMSPEC");
+                image=resolve_file(comspec==runtime_.environment.end() || comspec->second.second.empty()?
+                                   std::u16string(windows_system_directory)+u"\\cmd.exe":comspec->second.second,true);
+                command=quote_argument(image)+u" /d /s /c \""+quote_batch_argument(target);
+                for(const auto& parameter:parse_windows_arguments(parameters))command+=u" "+quote_batch_argument(parameter);
+                command+=u'"';
+                if(command.size()>32767)throw ShellError{206};
             }else{
                 if(status)throw ShellError{status==0x80070483U?1155U:status&0xffffU};
                 command=substitute(command,target,parameters);

@@ -42,7 +42,9 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <mutex>
 #include <span>
+#include <unordered_map>
 
 namespace x64arm {
 namespace {
@@ -62,6 +64,19 @@ bool trace_native_call(std::string_view symbol){
         if(comma==rest.npos)break;rest.remove_prefix(comma+1);
     }
     return false;
+}
+// 診斷：X64ARM_TRACE_SYSCALL_COUNTS=1 依名稱統計直接 syscall（syscall／sysenter 指令進入）次數，每 65536 次列出前 16 名。
+// 只計數不輸出參數，用來找出保護層直接 syscall 樁的主要呼叫，不像 X64ARM_TRACE_SYSCALL 每次輸出數行。
+void count_native_call(std::string_view symbol){
+    static std::mutex mutex;static std::unordered_map<std::string_view,std::uint64_t> counts;static std::uint64_t total=0;
+    const std::lock_guard lock(mutex);++counts[symbol];
+    if(++total&0xffffU)return;
+    std::vector<std::pair<std::uint64_t,std::string_view>> rows;rows.reserve(counts.size());
+    for(const auto& [name,count]:counts)rows.emplace_back(count,name);
+    std::sort(rows.rbegin(),rows.rend());
+    std::string line="[syscall_counts] total="+std::to_string(total);
+    for(std::size_t n=0;n<rows.size() && n<16;++n)line+=" "+std::string(rows[n].second)+"="+std::to_string(rows[n].first);
+    std::fprintf(stderr,"%s\n",line.c_str());
 }
 bool trace_native_thread(std::uint64_t thread){
     // 可選的客體執行緒篩選只影響診斷，避免等待熱路徑產生大量無關快照。
@@ -534,6 +549,8 @@ bool WindowsServices::dispatch_system_call(GuestState& state,GuestMemory& memory
     frame.call_id=id;
     const std::uint64_t target=id<calls.targets.size()?calls.targets[id]:0;
     const auto symbol=id<calls.descriptors.size()?calls.descriptors[id]->symbol:std::string_view{"unknown"};
+    static const bool count_calls=std::getenv("X64ARM_TRACE_SYSCALL_COUNTS")!=nullptr;
+    if(count_calls)count_native_call(symbol);
     const bool tracing=trace_native_call(symbol) && trace_native_thread(threads_.current);if(tracing && target)frame.traced_call=id;
     if(tracing)std::fprintf(stderr,"[syscall_name] pid=%u thread=%llu name=%.*s\n",process_id(),static_cast<unsigned long long>(threads_.current),int(symbol.size()),symbol.data());
     if(tracing)std::fprintf(stderr,"[syscall] pid=%u pc=%llx id=%x target=%llx known=%u r10=%llx rdx=%llx r8=%llx r9=%llx\n",process_id(),static_cast<unsigned long long>(frame.resume),id,static_cast<unsigned long long>(target),unsigned(calls.numbers.contains(target)),static_cast<unsigned long long>(state.reg(Gpr::R10)),static_cast<unsigned long long>(state.reg(Gpr::Rdx)),static_cast<unsigned long long>(state.reg(Gpr::R8)),static_cast<unsigned long long>(state.reg(Gpr::R9)));
@@ -542,6 +559,22 @@ bool WindowsServices::dispatch_system_call(GuestState& state,GuestMemory& memory
         const auto deref=[&](const char* name,std::uint64_t pointer){try{if(pointer>=0x10000)std::fprintf(stderr," *%s=%llx",name,static_cast<unsigned long long>(memory.load(GuestAddress{pointer},64)));}catch(const MemoryFault&){}};
         std::fprintf(stderr,"[syscall_deref]");deref("rdx",state.reg(Gpr::Rdx));deref("r8",state.reg(Gpr::R8));deref("r9",state.reg(Gpr::R9));
         deref("a6",memory.load(GuestAddress{sp+0x30},64));deref("a7",memory.load(GuestAddress{sp+0x38},64));std::fprintf(stderr,"\n");}catch(const MemoryFault&){}
+    // 呼叫端堆疊前 32 個字（含返回位址），用於找出直接 syscall 的上層呼叫者。
+    if(tracing && !x86_){std::fprintf(stderr,"[syscall_words] sp=%llx",static_cast<unsigned long long>(frame.resume_stack));
+        for(unsigned i=0;i<32;++i)try{std::fprintf(stderr," %llx",static_cast<unsigned long long>(memory.load(GuestAddress{frame.resume_stack+i*8},64)));}catch(const MemoryFault&){break;}
+        std::fprintf(stderr,"\n");
+        // X64ARM_TRACE_SYSCALL_CODE=1：落在主映像（基址起 256 MiB）內的字視為返回位址，印出其前 192／後 32 bytes 的執行期程式碼，供離線反組譯。
+        static const bool trace_code=std::getenv("X64ARM_TRACE_SYSCALL_CODE")!=nullptr;
+        if(trace_code)for(unsigned i=0;i<32;++i)try{
+            const auto word=memory.load(GuestAddress{frame.resume_stack+i*8},64);
+            if(word<runtime_.image.base+192 || word>=runtime_.image.base+0x10000000)continue;
+            std::fprintf(stderr,"[syscall_code] at=%llx bytes=",static_cast<unsigned long long>(word-192));
+            for(std::uint64_t at=word-192;at<word+32;++at)std::fprintf(stderr,"%02x",static_cast<unsigned>(memory.load(GuestAddress{at},8)));
+            std::fprintf(stderr,"\n");
+        }catch(const MemoryFault&){std::fprintf(stderr,"\n");}
+        std::fprintf(stderr,"[syscall_code] pc=%llx bytes=",static_cast<unsigned long long>(frame.resume-64));
+        if(trace_code)try{for(std::uint64_t at=frame.resume-64;at<frame.resume+32;++at)std::fprintf(stderr,"%02x",static_cast<unsigned>(memory.load(GuestAddress{at},8)));}catch(const MemoryFault&){}
+        std::fprintf(stderr,"\n");}
     if(tracing){
         // 與一般 API 追蹤相同的指定地址觀測；可選擇再讀一次指標所指的 64 bytes。
         // 僅由使用者明列的診斷地址觸發，不掃描資料區，也不改寫客體內容。
@@ -1174,6 +1207,25 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_native(GuestState& state
             memory.check(GuestAddress{call(0)},unit,Access::Write);const auto attr=object_attributes(memory,call(2),x86_);if(!attr.name.empty() || attr.root || attr.security || !call(3))return finish(0xc000000dU);
             const auto pid=memory.load(GuestAddress{call(3)},bits),tid=memory.load(GuestAddress{call(3)+unit},bits);if(pid>UINT32_MAX || tid>UINT32_MAX)return finish(0xc000000bU);
             if(name=="NtOpenThread" && pid && pid!=process_id())return finish(0xc00000bbU);
+            // 本程序的執行緒：與 kernel32 OpenThread 相同的權限檢查與 open_local_thread（DACL、授與權限、繼承旗標），直接建立 handle，
+            // 不經客體回呼。保護層以直接 syscall 逐一開啟執行緒檢查（FH6 片頭後每秒數百次），回呼往返使協調者無法本地完成而結束平行批次。
+            // 不存在或跨程序的執行緒仍走 OpenThread 的完整路徑。
+            if(name=="NtOpenThread"){
+                const auto found=threads_.items.find(thread_from_identifier(static_cast<std::uint32_t>(tid)));
+                if(found!=threads_.items.end()){
+                    const auto rights=static_cast<std::uint32_t>(call(1));
+                    if(rights&0x1000000U)return finish(nt_status(1314));
+                    if(rights&~0xf21fffffU)return finish(nt_status(50));
+                    if(runtime_.process_thread_handles.size()>=1024)return finish(nt_status(8));
+                    std::uint64_t handle=0;
+                    try{handle=open_local_thread(found->first,rights,(attr.flags&2U)!=0);}
+                    catch(const SecurityDescriptorError& error){return finish(nt_status(error.code));}
+                    catch(const std::bad_alloc&){return finish(nt_status(8));}
+                    memory.store(GuestAddress{call(0)},bits,handle);return finish(0);
+                }
+                // 協調者本地完成時，回呼路徑在登記原生操作前就交回（避免拒絕後留下未完成的操作記錄）。
+                if(local_plain_service_)throw LocalServiceRefused{};
+            }
             return start("kernel32.dll",name=="NtOpenProcess"?"OpenProcess":"OpenThread",{call(1),(attr.flags&2U)!=0,name=="NtOpenProcess"?pid:tid});
         }
         if(name.starts_with("NtOpen") && name.find("Token")!=name.npos){

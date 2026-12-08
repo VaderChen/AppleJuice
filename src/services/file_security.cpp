@@ -6,9 +6,11 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -80,17 +82,48 @@ struct IdentityLookups {
     void clear() noexcept {uuids.clear();sids.clear();}
 };
 thread_local IdentityLookups identity_lookups;
+// 每個 ACE 轉換都要經 opendirectoryd RPC（well-known WD／CO／CG 三次＋uuid→id 一次），
+// 單次約 50～100 µs；FH6 開機期間每個 CreateFileW 讀 ACL 要四次以上，占開檔成本約六成。
+// 只保存成功結果，並限制有效期，帳號資料庫變更最慢在有效期後生效；失敗照舊每次重試。
+struct SharedIdentityLookups {
+    using Clock=std::chrono::steady_clock;
+    std::mutex mutex;
+    std::map<std::pair<int,Bytes>,std::pair<std::array<unsigned char,16>,Clock::time_point>> uuids;
+    std::map<std::array<unsigned char,16>,std::pair<Bytes,Clock::time_point>> sids;
+};
+constexpr auto shared_identity_lifetime=std::chrono::seconds(30);
+SharedIdentityLookups* shared_identity_lookups() {
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_IDENTITY_CACHE");return !value || std::string_view(value)!="0";}();
+    static auto* value=new SharedIdentityLookups;  // 程序結束時不解構，避免與結束期間的檔案操作競爭。
+    return enabled?value:nullptr;
+}
 int identity_uuid(int type,const void* identifier,std::size_t size,unsigned char* uuid) {
     const auto* bytes=static_cast<const std::uint8_t*>(identifier);
     const auto key=std::pair{type,Bytes(bytes,bytes+size)};
     if(const auto found=identity_lookups.uuids.find(key);found!=identity_lookups.uuids.end()) {
         std::copy(found->second.begin(),found->second.end(),uuid);return 0;
     }
+    const auto remember=[&] {
+        std::array<unsigned char,16> value{};std::copy_n(uuid,value.size(),value.begin());
+        if(identity_lookups.depth && identity_lookups.uuids.size()<4096)identity_lookups.uuids.emplace(key,value);
+        return value;
+    };
+    auto* shared=shared_identity_lookups();
+    if(shared) {
+        std::lock_guard lock(shared->mutex);
+        if(const auto found=shared->uuids.find(key);found!=shared->uuids.end() && SharedIdentityLookups::Clock::now()-found->second.second<shared_identity_lifetime) {
+            std::copy(found->second.first.begin(),found->second.first.end(),uuid);remember();return 0;
+        }
+    }
     const auto error=::mbr_identifier_to_uuid(type,identifier,size,uuid);
     // 失敗可在同一操作稍後重試；避免把暫時性身分服務錯誤保存為永久映射。
-    if(!error && identity_lookups.depth && identity_lookups.uuids.size()<4096) {
-        std::array<unsigned char,16> value{};std::copy_n(uuid,value.size(),value.begin());
-        identity_lookups.uuids.emplace(key,value);
+    if(!error) {
+        const auto value=remember();
+        if(shared) {
+            std::lock_guard lock(shared->mutex);
+            if(shared->uuids.size()>=4096)shared->uuids.clear();
+            shared->uuids.insert_or_assign(key,std::pair{value,SharedIdentityLookups::Clock::now()});
+        }
     }
     return error;
 }
@@ -106,8 +139,21 @@ bool flag(acl_flagset_t flags, acl_flag_t bit) {
 Bytes uuid_sid(const uuid_t uuid) {
     std::array<unsigned char,16> key{};std::copy_n(uuid,key.size(),key.begin());
     if(const auto found=identity_lookups.sids.find(key);found!=identity_lookups.sids.end())return found->second;
+    auto* shared=shared_identity_lookups();
+    if(shared) {
+        std::lock_guard lock(shared->mutex);
+        if(const auto found=shared->sids.find(key);found!=shared->sids.end() && SharedIdentityLookups::Clock::now()-found->second.second<shared_identity_lifetime) {
+            if(identity_lookups.depth && identity_lookups.sids.size()<4096)identity_lookups.sids.emplace(key,found->second.first);
+            return found->second.first;
+        }
+    }
     const auto remember=[&](Bytes sid) {
         if(identity_lookups.depth && identity_lookups.sids.size()<4096)identity_lookups.sids.emplace(key,sid);
+        if(shared) {
+            std::lock_guard lock(shared->mutex);
+            if(shared->sids.size()>=4096)shared->sids.clear();
+            shared->sids.insert_or_assign(key,std::pair{sid,SharedIdentityLookups::Clock::now()});
+        }
         return sid;
     };
     // well-known UUID 不能轉成同名 Unix group，否則往返會改變 trustee。

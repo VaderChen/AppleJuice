@@ -791,14 +791,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_io(GuestState& state,Gu
             }
         }
     }else if(symbol=="_open_osfhandle") {
+        // 與 UCRT 相同：只有 _O_TEXT 或 Unicode 文字模式才以文字模式接手，未指定時為二進位（_fdopen 的 b／t 不改變描述元模式）。
         const auto flags=u32(1);const auto handle=arg(0);
         const auto unicode=flags&0x70000U;
         if((flags&~0x7c08bU) || (flags&3U)==3U || (flags&0xc000U)==0xc000U || (unicode && ((unicode&(unicode-1)) || (flags&0x8000U))))error(22);
         else if(handle>=0x100 && handle<=0x102 && standard_open_[handle-0x100]){
-            CrtFile file;file.standard_handle=handle;file.readable=handle==0x100;file.writable=handle!=0x100;file.text=!(flags&0x8000);file.lowio_extended=crt_lowio::with_mode(file.lowio_extended,unicode);file.noinherit=(flags&0x80)!=0;install(std::move(file));result=result?runtime_.streams.at(result).descriptor:UINT32_MAX;
+            CrtFile file;file.standard_handle=handle;file.readable=handle==0x100;file.writable=handle!=0x100;file.text=(flags&0x74000U)!=0;file.lowio_extended=crt_lowio::with_mode(file.lowio_extended,unicode);file.noinherit=(flags&0x80)!=0;install(std::move(file));result=result?runtime_.streams.at(result).descriptor:UINT32_MAX;
         }else if(const auto found=files_.find(handle);found!=files_.end()){
             const auto& source=found->second;CrtFile file;file.native=source.native;if(source.bytes)file.bytes=*source.bytes;
-            file.key=source.key;file.metadata=source.metadata;file.os_handle=handle;file.readable=(source.access&(0x80000000U|1U))!=0;file.writable=(source.access&(0x40000000U|2U|4U))!=0;file.text=!(flags&0x8000);file.append=(flags&8U)!=0;
+            file.key=source.key;file.metadata=source.metadata;file.os_handle=handle;file.readable=(source.access&(0x80000000U|1U))!=0;file.writable=(source.access&(0x40000000U|2U|4U))!=0;file.text=(flags&0x74000U)!=0;file.append=(flags&8U)!=0;
             file.noinherit=(flags&0x80)!=0;
             file.lowio_extended=crt_lowio::with_mode(file.lowio_extended,unicode);
             install(std::move(file));result=result?runtime_.streams.at(result).descriptor:UINT32_MAX;

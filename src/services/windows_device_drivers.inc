@@ -1,5 +1,5 @@
 // psapi 的裝置驅動程式列舉（由 windows_process.cpp 的 invoke_process 引入；kernel32 的 K32* 為同名別名）。
-// 與 NtQuerySystemInformation(SystemModuleInformation) 共用 capture_kernel_modules：同一 sandbox 已載入的核心驅動及映射依賴，
+// 與 NtQuerySystemInformation(SystemModuleInformation) 共用 capture_kernel_modules：系統映像基線（ntoskrnl.exe 起）加上同一 sandbox 已載入的核心驅動及映射依賴，
 // 中等完整性以下拒絕存取。32 位元程序取得的位址截為 32 位元。EnumDeviceDrivers 寫出 ImageBase 陣列與所需位元組數；GetDeviceDriverBaseName／FileName 以 ImageBase 查詢，
 // 依 nSize 截斷並回傳複製的字元數（不含結尾 NUL），找不到時回報 ERROR_INVALID_HANDLE。完整路徑與模組資訊相同：磁碟機路徑加上「\??\」。
 if(service.family=="psapi.dll" && (service.symbol=="EnumDeviceDrivers" || service.symbol.starts_with("GetDeviceDriver"))){

@@ -82,6 +82,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_thread_control(GuestState& 
             if(const auto error=thread_context::validate_flags(mode,flags))return fail(error);
             if(setter){context.resize(thread_context::size(mode));memory.read(GuestAddress{call(1)},context);}
         }
+        // 診斷（X64ARM_TRACE_THREAD_CONTEXT）：取／設內容時的旗標、Rip／Rsp／Rax 與除錯暫存器，不改變任何結果。
+        const auto trace_context=[&](const char* what,const std::vector<std::uint8_t>& bytes,const GuestState* live){
+            static const bool enabled=[]{const auto* v=std::getenv("X64ARM_TRACE_THREAD_CONTEXT");return v && *v && *v!='0';}();
+            if(!enabled || mode!=ExecutionMode::X64 || bytes.size()<256)return;
+            const auto q=[&](unsigned offset){std::uint64_t v=0;for(unsigned i=0;i<8;++i)v|=std::uint64_t{bytes[offset+i]}<<(8*i);return v;};
+            std::fprintf(stderr,"[thread_context] pid=%u thread=%llu op=%s target=%llu flags=0x%x rip=0x%llx rsp=0x%llx rax=0x%llx dr0=0x%llx dr1=0x%llx dr2=0x%llx dr3=0x%llx dr6=0x%llx dr7=0x%llx live_rip=0x%llx live_rsp=0x%llx\n",
+                process_id(),static_cast<unsigned long long>(threads_.current),what,static_cast<unsigned long long>(id),flags,
+                static_cast<unsigned long long>(q(248)),static_cast<unsigned long long>(q(152)),static_cast<unsigned long long>(q(120)),
+                static_cast<unsigned long long>(q(72)),static_cast<unsigned long long>(q(80)),static_cast<unsigned long long>(q(88)),static_cast<unsigned long long>(q(96)),
+                static_cast<unsigned long long>(q(104)),static_cast<unsigned long long>(q(112)),
+                static_cast<unsigned long long>(live?live->rip.value:0),static_cast<unsigned long long>(live?live->reg(Gpr::Rsp):0));
+        };
         if(id) {
             auto& thread=threads_.items.at(id);
             // 自己的客體執行緒已在服務邊界停止。重建呼叫返回狀態，避免把
@@ -103,10 +115,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_thread_control(GuestState& 
             if(getter) {
                 if(id!=threads_.current && !thread.suspended)return fail(87);
                 bool syscall=false;
-                context=thread_context::capture(id==threads_.current?self_return(syscall):thread.context,mode,flags);
+                const auto live=id==threads_.current?self_return(syscall):thread.context;
+                context=thread_context::capture(live,mode,flags);
+                trace_context("get",context,&live);
             } else if(setter) {
                 if(id==threads_.current){
                     bool syscall=false;const auto returned=self_return(syscall);
+                    trace_context("set_self",context,&returned);
                     // 完整驗證後才提交，失敗時不能改變暫存器或消耗 syscall 框架。
                     GuestState restored;
                     try{restored=thread_context::restore(returned,mode,context);}catch(const HostCallFault&){return fail(50);}
@@ -119,6 +134,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_thread_control(GuestState& 
                 }
                 if(!thread.suspended)return fail(87);
                 if((flags&1U) && thread.status==ThreadStatus::Waiting)return fail(170);
+                trace_context("set",context,&thread.context);
                 try{thread.context=thread_context::restore(thread.context,mode,context);}catch(const HostCallFault&){return fail(50);}value=1;
             } else if(suspend) {
                 if(thread.suspended>=127)return fail(156);value=thread.suspended++;

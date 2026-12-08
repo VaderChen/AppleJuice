@@ -1,6 +1,10 @@
+#include "callback_return_sites.hpp"
 #include "windows_callback_stack.hpp"
+#include "vectored_fast_frame.hpp"
+#include "seh_fast_frame.hpp"
 #include "crt_search_guest.hpp"
 #include "x64arm/windows_services.hpp"
+#include "x64arm/unicode.hpp"
 #include "windows_write_watch.hpp"
 #include "x64arm/interpreter.hpp"
 #include "x64arm/windows_unwind.hpp"
@@ -294,6 +298,8 @@ bool WindowsServices::dispatch_cpu_trap(GuestState& state,GuestMemory& memory,st
 bool WindowsServices::dispatch_cpu_exception(GuestState& state, GuestMemory& memory, std::uint32_t code) {
     d3d11_stream_quiesced();
     std::vector<std::uint64_t> parameters;
+    // INT3 的 EXCEPTION_RECORD 與 Windows 相同帶一個參數 BREAKPOINT_BREAK（0）。
+    if(code==0x80000003U)parameters={0};
     if(is_simd_fp_fault(state,memory,code)){
         parameters={0,state.mxcsr};
         if(x86_){
@@ -387,6 +393,7 @@ bool WindowsServices::enter_user_exception(GuestState& state,GuestMemory& memory
     memory.store(GuestAddress{stack+0x588},64,origin.reg(Gpr::Rsp));memory.store(GuestAddress{stack+0x590},64,0x2b);
     dispatch.native_stack=stack;dispatch.native_entry=entry;
     state=origin;state.reg(Gpr::Rsp)=stack;state.reg(Gpr::Rcx)=stack;state.reg(Gpr::Rdx)=stack+0x4d0;state.rip=GuestAddress{entry};
+    state.rflags&=~UINT64_C(0x100); // KiUserExceptionDispatcher 以清除 TF 的狀態執行；CONTEXT 保留原值。
     enter_process_instrumentation(state);
     return true;
 }
@@ -463,15 +470,42 @@ void WindowsServices::begin_exception(GuestState& state, GuestMemory& memory, st
     exceptions_.stack.reserve(16);
     if(code==0xe06d7363U && parameters.size()>=3)for(auto& outer:exceptions_.stack)if(outer.msvc_owned_object && outer.msvc_owned_object==parameters[1]){dispatch.msvc_owned_object=outer.msvc_owned_object;outer.msvc_owned_object=0;break;}
     exceptions_.stack.push_back(std::move(dispatch));sync_msvc_uncaught(memory); state.rip = exception_entry_;
+    // CPU 進入例外處理時清除 TF：派送與處理常式不單步，CONTEXT 保留原值，續行時恢復。
+    state.rflags&=~UINT64_C(0x100);
 }
 std::optional<bool> WindowsServices::append_exception_frame(GuestState& state,GuestMemory& memory, ExceptionDispatch& dispatch) {
     // 準備回呼內的巢狀例外可跨越核心建立的框架，從原 CONTEXT 繼續搜尋。
     if(!x86_)for(std::size_t i=exceptions_.stack.size();i>0;--i){const auto& outer=exceptions_.stack[i-1];
         if(&outer!=&dispatch && outer.native_stack && dispatch.walk.rip.value>=outer.native_entry && dispatch.walk.rip.value<outer.native_entry+32 && dispatch.walk.reg(Gpr::Rsp)==outer.native_stack){
-            dispatch.walk=read_context(memory,outer.native_stack,outer.original);dispatch.walk_exception_depth=i-1;dispatch.walk_callback_depth=outer.callback_depth;break;
+            dispatch.walk=read_context(memory,outer.native_stack,outer.original);dispatch.unwound=false; // 框架上的 CONTEXT 是例外點本身，不是返回位址。
+            dispatch.walk_exception_depth=i-1;dispatch.walk_callback_depth=outer.callback_depth;break;
         }
     }
-    while(handles(dispatch.walk.rip)) {
+    // 沒有宿主派送狀態的 KiUserExceptionDispatcher 框架（worker 在派送器被攔截時本地轉入，或客體自行建立框架轉入）：攔截程式經準備回呼
+    // 被呼叫時返回位置在匯出樁內、RSP 正是框架。與 Windows 依 MACHINE_FRAME 展開相同，從框架上的 CONTEXT 繼續（不算一格框架）。
+    if(!x86_ && dispatch.walk.rip.value)if(const auto module=runtime_.modules.find("ntdll.dll");module!=runtime_.modules.end())
+        if(const auto* image=module_image(module->second))if(const auto name=image->export_names.find("KiUserExceptionDispatcher");name!=image->export_names.end()){
+            const auto entry=image->base+image->export_ordinals.at(name->second);
+            try{
+                if(dispatch.walk.rip.value-entry<32 && detail::vectored_fast::user_frame_at(memory,dispatch.walk.reg(Gpr::Rsp))){
+                    dispatch.walk=read_context(memory,dispatch.walk.reg(Gpr::Rsp),dispatch.walk);dispatch.unwound=false;
+                }
+            }catch(const MemoryFault&){}
+        }
+    // 推入客體堆疊的系統映像返回跳板（callback_return_sites.hpp）對應回引擎入口，沿用既有框架契約。
+    const auto normalize=[&]{dispatch.walk.rip=GuestAddress{callback_return_sites::internal(x86_,dispatch.walk.rip.value)};return true;};
+    while(normalize() && handles(dispatch.walk.rip)) {
+        // worker 本地派送框架（VEH +0xc0、SEH +0xd0）內的巢狀例外：與 Windows 經過 KiUserExceptionDispatcher 框架相同，
+        // 從外層例外的原 CONTEXT（框架上的 CONTEXT）繼續搜尋。這些框架不留宿主狀態，不必結束任何回呼。
+        if(!x86_ && (dispatch.walk.rip.value==callback_return_.value+detail::vectored_fast::return_offset ||
+                     dispatch.walk.rip.value==callback_return_.value+detail::seh_fast::return_offset)){
+            std::optional<std::uint64_t> origin;
+            if(dispatch.walk.rip.value==callback_return_.value+detail::vectored_fast::return_offset){
+                if(const auto info=detail::vectored_fast::inspect(memory,dispatch.walk,callback_return_.value))origin=info->stack;
+            }else if(const auto info=detail::seh_fast::inspect(memory,dispatch.walk,callback_return_.value))origin=info->stack;
+            if(!origin)throw HostCallFault("例外堆疊經過的本地派送框架不符");
+            dispatch.walk=read_context(memory,*origin,dispatch.walk);dispatch.unwound=false;continue;
+        }
         if(dispatch.walk.rip.value==callback_return_.value+0xe0){
             const auto& calls=threads_.items.at(threads_.current).system_calls;const auto found=std::find_if(calls.rbegin(),calls.rend(),[&](const auto& frame){return dispatch.walk.reg(Gpr::Rsp)==frame.stack+8;});
             if(found==calls.rend())throw HostCallFault("NT 系統呼叫例外框架不符");dispatch.walk.rip=GuestAddress{found->caller};continue;
@@ -717,6 +751,55 @@ std::optional<std::uint32_t> WindowsServices::advance_exception(GuestState& stat
             dispatch.etw_thread=runtime_.callbacks[i].value;dispatch.etw_callback_depth=i;dispatch.etw_exception_depth=runtime_.callbacks[i].exception_depth;
             dispatch.etw_seh_boundary=runtime_.callbacks[i].etw_seh_boundary;break;}
         if(dispatch.etw_thread)return finish_etw_exception(state,memory);
+        // 診斷（X64ARM_TRACE_UNHANDLED=1）：沒有任何 frame 處理的例外，進頂層篩選器前印一次原始位置與堆疊上的返回位址候選。
+        if(static const bool unhandled_trace=std::getenv("X64ARM_TRACE_UNHANDLED")!=nullptr;unhandled_trace && !dispatch.unhandled_called)try{
+            const auto& origin=dispatch.original;const auto* image=module_image(origin.rip.value,true);
+            const auto count=memory.load(GuestAddress{dispatch.record+(x86_?16:24)},32);
+            std::fprintf(stderr,"[unhandled] pid=%u thread=%llu code=0x%x rip=0x%llx module=%s+0x%llx rsp=0x%llx filter=0x%llx parameters=%u",process_id(),
+                static_cast<unsigned long long>(threads_.current),dispatch.code,static_cast<unsigned long long>(origin.rip.value),image?utf16_to_utf8(image->path).c_str():"?",
+                static_cast<unsigned long long>(image?origin.rip.value-image->base:0),static_cast<unsigned long long>(origin.reg(Gpr::Rsp)),
+                static_cast<unsigned long long>(runtime_.unhandled_filter),static_cast<unsigned>(count));
+            for(std::uint64_t i=0;i<count && i<4;++i)std::fprintf(stderr," p%llu=0x%llx",static_cast<unsigned long long>(i),
+                static_cast<unsigned long long>(memory.load(GuestAddress{dispatch.record+(x86_?20:32)+i*(x86_?4:8)},x86_?32:64)));
+            std::fputc('\n',stderr);
+            const unsigned unit=x86_?4U:8U;unsigned shown=0;
+            // MSVC C++ 例外（0xE06D7363）：依 ThrowInfo→CatchableTypeArray→TypeDescriptor 印出可捕捉型別名稱，
+            // 並把丟出物件第二個欄位當 std::exception 的訊息指標試讀（訊息在堆積，事後無法由映像傾印取回）。
+            // x64 以 p3 映像基底加 RVA；x86 為絕對位址。
+            if(dispatch.code==0xe06d7363U && count>=3)try{
+                const auto parameter=[&](unsigned i){return memory.load(GuestAddress{dispatch.record+(x86_?20:32)+i*unit},static_cast<std::uint8_t>(unit*8));};
+                const auto magic=parameter(0),object=parameter(1),info=parameter(2),base=count>=4?parameter(3):0;
+                const auto text=[&](std::uint64_t p,std::size_t limit){std::string value;
+                    for(std::size_t i=0;i<limit;++i){const auto c=static_cast<char>(memory.load(GuestAddress{p+i},8));if(!c)break;value.push_back(c>=0x20 && c<0x7f?c:'?');}return value;};
+                if(info && (magic==0x19930520U || magic==0x19930521U || magic==0x19930522U)){
+                    const auto at=[&](std::uint64_t value){return x86_?value:base+value;};
+                    const auto array=at(memory.load(GuestAddress{info+12},32));
+                    const auto types=memory.load(GuestAddress{array},32);
+                    std::uint64_t object_size=0;
+                    for(std::uint64_t i=0;i<types && i<8;++i){
+                        const auto catchable=at(memory.load(GuestAddress{array+4+4*i},32));
+                        const auto descriptor=at(memory.load(GuestAddress{catchable+4},32));
+                        if(!i)object_size=memory.load(GuestAddress{catchable+20},32);
+                        std::fprintf(stderr,"[unhandled_cxx] type%llu=%s\n",static_cast<unsigned long long>(i),text(descriptor+2*unit,160).c_str());
+                    }
+                    // 型別名稱被剝除時，從丟出物件的原始內容判斷種類（例如 HRESULT 例外的標記與錯誤碼）；最多 128 位元組。
+                    if(object)try{std::fprintf(stderr,"[unhandled_cxx] object size=%llu",static_cast<unsigned long long>(object_size));
+                        for(std::uint64_t at_byte=0;at_byte<std::min<std::uint64_t>(object_size?object_size:32,128);at_byte+=8)
+                            std::fprintf(stderr," %016llx",static_cast<unsigned long long>(memory.load(GuestAddress{object+at_byte},64)));
+                        std::fputc('\n',stderr);}catch(const MemoryFault&){std::fputc('\n',stderr);}
+                    if(object)try{const auto message=memory.load(GuestAddress{object+unit},static_cast<std::uint8_t>(unit*8));
+                        if(message)std::fprintf(stderr,"[unhandled_cxx] what=%s\n",text(message,240).c_str());}catch(const MemoryFault&){}
+                }
+            }catch(const MemoryFault&){}
+            for(unsigned slot=0;slot<2048 && shown<24;++slot)try{
+                const auto target=memory.load(GuestAddress{origin.reg(Gpr::Rsp)+slot*unit},static_cast<std::uint8_t>(unit*8));
+                if(const auto* frame=module_image(target,true)){++shown;
+                    std::fprintf(stderr,"[unhandled_stack] offset=0x%x %s+0x%llx\n",slot*unit,utf16_to_utf8(frame->path).c_str(),static_cast<unsigned long long>(target-frame->base));}
+            }catch(const MemoryFault&){break;}
+            trace_fault_memory(origin,memory,process_id(),threads_.current,true);
+            // 程式自帶的頂層篩選器通常不再返回（顯示自己的崩潰視窗），下方結束前的傾印不會執行；進篩選器前先寫（X64ARM_TRAP_DUMP_DIR）。
+            detail::dump_main_image(memory,runtime_.image.base,runtime_.image.size);
+        }catch(...){ /* 診斷不得改變派送。 */ }
         if (runtime_.unhandled_filter && !dispatch.unhandled_called) { dispatch.unhandled_called = true; call(runtime_.unhandled_filter, {dispatch.pointers}); return std::nullopt; }
         const auto code = dispatch.code;state=dispatch.original;auto disposition=debugger::not_handled;
         if(debugger_attached()){
@@ -743,6 +826,12 @@ std::optional<std::uint32_t> WindowsServices::resume_exception(GuestState& state
     if (resume) {
         if (dispatch.flags & 1) throw HostCallFault("handler 嘗試繼續不可繼續的例外");
         state = read_exception_context(memory, dispatch.context, dispatch.original);
+        if(state.reg(Gpr::Rsp)<256 && std::getenv("X64ARM_TRACE_FAULT_MEMORY"))
+            std::fprintf(stderr,"[exception_resume_invalid_stack] thread=%llu code=0x%x stage=%u index=%zu context=0x%llx flags=0x%x original_rip=0x%llx original_rsp=0x%llx new_rip=0x%llx\n",
+                static_cast<unsigned long long>(threads_.current),dispatch.code,static_cast<unsigned>(dispatch.stage),dispatch.index,
+                static_cast<unsigned long long>(dispatch.context),static_cast<unsigned>(memory.load(GuestAddress{dispatch.context+(x86_?0U:48U)},32)),
+                static_cast<unsigned long long>(dispatch.original.rip.value),static_cast<unsigned long long>(dispatch.original.reg(Gpr::Rsp)),
+                static_cast<unsigned long long>(state.rip.value));
         detail::trace_handler_resume_instruction(state,memory,dispatch.code,dispatch.original.rip.value,process_id(),threads_.current);
         std::vector<GuestCallback> callbacks;
         for (const auto& handler : exceptions_.continue_vectors) callbacks.push_back({handler.second,{dispatch.pointers}});
@@ -890,7 +979,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_exception(GuestState& state
     if(symbol=="DebugBreak"){
         const auto address=state.rip.value;auto caller=state;arg.return_to(caller,state.reg(Gpr::Rax));
         if(emit_debug_event(caller,memory,debugger::Exception{0x80000003U,0,0,address,{},true})==debugger::handled){state=caller;return std::nullopt;}
-        begin_exception(caller,memory,0x80000003U,0,{});
+        constexpr std::array<std::uint64_t,1> breakpoint_break{0};
+        begin_exception(caller,memory,0x80000003U,0,breakpoint_break);
         memory.store(GuestAddress{exceptions_.stack.back().record+(x86_?12:16)},x86_?32:64,address);state=caller;return std::nullopt;
     }else if(symbol=="UnhandledExceptionFilter" || symbol=="__crtUnhandledException"){
         const unsigned unit=x86_?4:8;const std::uint8_t bits=x86_?32:64;

@@ -1,12 +1,18 @@
 #pragma once
+#include "visible_processors.hpp"
 #include "x64arm/cpu_features.hpp"
 #include "x64arm/memory.hpp"
 #include <cstdint>
 
 namespace x64arm::ndis_processor {
-// 此虛擬機的 vCPU 各佔一個實體核心，共用同一個封裝及 NUMA 節點。
+// 此虛擬機的每個 vCPU 槽位為一個核心（核心內的 SMT 執行緒見 visible_processors.hpp），共用同一個封裝及 NUMA 節點。
+// count 是客體可見的邏輯處理器數，slots 是 vCPU 槽位數（0＝與 count 相同）。
 inline std::uint32_t topology(GuestMemory& memory, bool x86, unsigned count,
-                              std::uint64_t output, std::uint64_t size_pointer, bool extended) {
+                              std::uint64_t output, std::uint64_t size_pointer, bool extended, unsigned slots=0) {
+    if(!count)count=1;
+    if(!slots || slots>count)slots=count;
+    const VisibleProcessors layout{slots,count};
+    const unsigned cores=slots,threads=layout.max_threads();
     constexpr std::uint32_t too_short=0xc0010016U;
     const std::uint8_t width=x86?32:64;
     const unsigned rss_pointer=x86?36:40;
@@ -32,13 +38,13 @@ inline std::uint32_t topology(GuestMemory& memory, bool x86, unsigned count,
     const bool amd=cpu[1]==0x68747541 && cpu[3]==0x69746e65 && cpu[2]==0x444d4163;
     put(0,8,0x80);put(1,8,1);put(2,16,extended?header:required);
     put(4,32,0);put(8,32,intel?1:amd?2:0);put(12,32,1);
-    put(16,32,count);put(20,32,count);put(24,32,1);
+    put(16,32,cores);put(20,32,cores);put(24,32,threads);
     put(28,32,extended?header:0);put(32,32,count);
     if(extended)put(36,32,stride);
     for(unsigned i=0;i<count;++i){
         const auto offset=header+stride*i;
         put(offset,32,extended?i<<16:i);
-        put(offset+4,32,0);put(offset+8,32,i);put(offset+12,32,0);
+        const auto core=layout.slot(i);put(offset+4,32,0);put(offset+8,32,core);put(offset+12,32,i-layout.number(core));
         // 目前無已註冊的 NDIS miniport。一般呼叫者沒有 NIC 距離資訊。
         if(extended)put(offset+16,32,0xffff0000U);
         if(rss)memory.store(GuestAddress{rss+i},8,i);

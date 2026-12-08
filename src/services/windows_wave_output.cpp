@@ -17,6 +17,35 @@
 #include <cstdlib>
 
 namespace x64arm {
+namespace {
+struct PlaySoundWave {
+    PcmWaveFormat format;
+    std::vector<std::uint8_t> samples;
+};
+std::optional<PlaySoundWave> decode_play_sound(std::span<const std::uint8_t> bytes,std::size_t limit,const AcmState* catalog){
+    const auto wave=parse_wave_file_chunks(bytes);
+    if(!wave || wave->samples.empty())return {};
+    if(const auto format=parse_pcm_wave_format(wave->format,true,true)){
+        if(wave->samples.size()%format->align)return {};
+        return PlaySoundWave{*format,{wave->samples.begin(),wave->samples.end()}};
+    }
+    auto codec=wave::AcmStream::open(wave->format,catalog);
+    if(!codec)return {};
+    const auto format=codec->pcm_format();
+    try{
+        auto samples=codec->convert(wave->samples,limit,true);
+        if(wave->fact){
+            if(wave->fact->size()<4)return {};
+            const auto frames=riff::word(*wave->fact);
+            if(!frames || frames>samples.size()/format.align)return {};
+            samples.resize(static_cast<std::size_t>(frames)*format.align);
+        }
+        if(samples.empty())return {};
+        return PlaySoundWave{format,std::move(samples)};
+    }catch(const std::invalid_argument&){return {};}
+    catch(const std::length_error&){return {};}
+}
+}
 struct WinmmBeepTone {
     std::shared_ptr<audio::Buffer> buffer;
     std::unique_ptr<audio::Output> output;
@@ -132,13 +161,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_play_sound(GuestState& stat
             if(source!=0x20000U){const auto path=alias_path(name);if(!path.empty())bytes=wave_file(path);}
             if(!alias && bytes.empty())bytes=wave_file(name);
         }
-        auto wave=parse_pcm_wave_file(bytes);
-        if(!wave && !(flags&2U) && !(flags&4U)){const auto path=alias_path(u"SystemDefault");if(!path.empty())bytes=wave_file(path);wave=parse_pcm_wave_file(bytes);}
+        auto wave=decode_play_sound(bytes,limit,acm_.get());
+        if(!wave && !(flags&2U) && !(flags&4U)){
+            const auto path=alias_path(u"SystemDefault");
+            if(!path.empty())wave=decode_play_sound(wave_file(path),limit,acm_.get());
+        }
         if(!wave)return finish(false,2);
         if(beep_tones_.size()>=64)return finish(false,8);
         auto tone=std::make_shared<WinmmBeepTone>();tone->buffer=std::make_shared<audio::Buffer>();auto& buffer=*tone->buffer;
         buffer.channels=wave->format.channels;buffer.bits=wave->format.bits;buffer.rate=buffer.frequency=wave->format.rate;buffer.floating=wave->format.floating;
-        buffer.pcm.assign(wave->samples.begin(),wave->samples.end());buffer.looping=(flags&8U)!=0;buffer.playing=true;
+        buffer.pcm=std::move(wave->samples);buffer.looping=(flags&8U)!=0;buffer.playing=true;
         tone->waveform=true;tone->asynchronous=(flags&1U)!=0;
         try{tone->output=audio::open_output(tone->buffer);}catch(const std::runtime_error&){return finish(false,50);}if(!tone->output)return finish(false,50);
         const auto handle=runtime_.allocate_wait_handle();WaitObject event;event.kind=WaitObject::Kind::Event;event.manual_reset=true;event.access=0x100000U;

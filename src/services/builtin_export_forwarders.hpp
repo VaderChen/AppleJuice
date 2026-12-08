@@ -516,6 +516,17 @@ inline constexpr ForwardedExportName mf_media_sink_names[]{
     {"MFCreateFMPEG4MediaSink",3},{"MFCreateMP3MediaSink",3},{"MFCreateMPEG4MediaSink",3}
 };
 inline constexpr ForwardedExportName mf_topology_names[]{{"MFCreateTopoLoader",3},{"MFGetTopoNodeCurrentType",3}};
+inline constexpr ForwardedExportName mf_wire_names[]{
+    {"CopyPropVariant",3},{"CreatePropVariant",3},{"DestroyPropVariant",3},
+    {"MFBeginGetHostByName",3},{"MFCompareSockaddrAddresses",3},{"MFCreateMemoryStream",3},
+    {"MFCreateSocket",3},{"MFCreateSocketListener",3},{"MFCreateUdpSockets",3},
+    {"MFDeserializeEvent",3},{"MFDeserializePresentationDescriptor",3},
+    {"MFEndGetHostByName",3},{"MFFreeAdaptersAddresses",3},{"MFGetAdaptersAddresses",3},
+    {"MFGetConfigurationDWORD",3},{"MFGetConfigurationPolicy",3},{"MFGetConfigurationStore",3},
+    {"MFGetConfigurationString",3},{"MFGetNumericNameFromSockaddr",3},{"MFGetSockaddrFromNumericName",3},
+    {"MFSerializeEvent",3},{"MFSerializePresentationDescriptor",3},
+    {"MFSetSockaddrAny",3}
+};
 inline constexpr ForwardedExportName mf_audio_renderer_names[]{{"MFCreateAudioRenderer",3}};
 inline constexpr ForwardedExportName mf_video_renderer_names[]{{"MFCreateVideoRenderer",3}};
 inline constexpr ForwardedExportName mf_source_plugin_names[]{
@@ -530,7 +541,8 @@ inline constexpr ForwardedExports mf_forwarders[]{
     {"mf.dll","applejuice-mf-audio-renderer.dll",mf_audio_renderer_names},
     {"mf.dll","applejuice-mf-video-renderer.dll",mf_video_renderer_names},
     {"mf.dll","applejuice-mf-topology.dll",mf_topology_names},
-    {"mf.dll","applejuice-mf-source-plugins.dll",mf_source_plugin_names}
+    {"mf.dll","applejuice-mf-source-plugins.dll",mf_source_plugin_names},
+    {"mfplat.dll","applejuice-mf-topology.dll",mf_wire_names}
 };
 
 inline constexpr ForwardedExportName ndr_full_pointer_names[]{

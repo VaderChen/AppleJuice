@@ -2,6 +2,7 @@
 #include "x64arm/registry_store.hpp"
 #include "x64arm/unicode.hpp"
 #include "xaudio_interfaces.hpp"
+#include "shell_link_activation.hpp"
 #include <algorithm>
 
 namespace x64arm {
@@ -40,16 +41,48 @@ void WindowsServices::discard_winrt_operation(GuestState& state,GuestMemory& mem
     }
     (void)free_heap(memory,scratch,state);
 }
+// 未登錄於 ActivatableClassId 的系統 WinRT 類別由自有客體 DLL 提供（程序自行登錄的工廠與登錄表仍優先）。
+// system：網路連線資訊與 HostName／EndpointPair（IP Helper、Winsock）、EAS 裝置資訊（虛擬 SMBIOS）、
+// 密碼雜湊與 CryptographicBuffer（CNG）、系統設定類（語系、版本、登錄）、Package 與 ThreadPool（程序執行緒池）。
+static const char16_t* builtin_winrt_module(std::u16string_view class_name){
+    static constexpr std::pair<std::u16string_view,const char16_t*> classes[]{
+        {u"Windows.Foundation.PropertyValue",u"C:\\Windows\\System32\\applejuice-winrt-foundation.dll"},
+        {u"Windows.Storage.Streams.Buffer",u"C:\\Windows\\System32\\applejuice-winrt-streams.dll"},
+        {u"Windows.Storage.Streams.InMemoryRandomAccessStream",u"C:\\Windows\\System32\\applejuice-winrt-streams.dll"},
+        {u"Windows.Networking.Connectivity.NetworkInformation",u"C:\\Windows\\System32\\applejuice-winrt-system.dll"},
+        {u"Windows.Networking.HostName",u"C:\\Windows\\System32\\applejuice-winrt-system.dll"},
+        {u"Windows.Networking.EndpointPair",u"C:\\Windows\\System32\\applejuice-winrt-system.dll"},
+        {u"Windows.Security.ExchangeActiveSyncProvisioning.EasClientDeviceInformation",u"C:\\Windows\\System32\\applejuice-winrt-system.dll"},
+        {u"Windows.Security.Cryptography.Core.HashAlgorithmProvider",u"C:\\Windows\\System32\\applejuice-winrt-system.dll"},
+        {u"Windows.Security.Cryptography.Core.HashAlgorithmNames",u"C:\\Windows\\System32\\applejuice-winrt-system.dll"},
+        {u"Windows.Security.Cryptography.CryptographicBuffer",u"C:\\Windows\\System32\\applejuice-winrt-system.dll"},
+        {u"Windows.System.Profile.AnalyticsInfo",u"C:\\Windows\\System32\\applejuice-winrt-system.dll"},
+        {u"Windows.System.UserProfile.GlobalizationPreferences",u"C:\\Windows\\System32\\applejuice-winrt-system.dll"},
+        {u"Windows.UI.ViewManagement.AccessibilitySettings",u"C:\\Windows\\System32\\applejuice-winrt-system.dll"},
+        {u"Windows.Media.ClosedCaptioning.ClosedCaptionProperties",u"C:\\Windows\\System32\\applejuice-winrt-system.dll"},
+        {u"Windows.ApplicationModel.Package",u"C:\\Windows\\System32\\applejuice-winrt-system.dll"},
+        {u"Windows.System.Threading.ThreadPool",u"C:\\Windows\\System32\\applejuice-winrt-system.dll"},
+        {u"Windows.Media.SpeechSynthesis.SpeechSynthesizer",u"C:\\Windows\\System32\\applejuice-winrt-system.dll"},
+    };
+    for(const auto& [name,module]:classes)if(name==class_name)return module;
+    return nullptr;
+}
 std::optional<std::uint32_t> WindowsServices::invoke_winrt_activation(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const bool activate=service.symbol=="RoActivateInstance";
     const auto output=arg(activate?1:2);const std::uint8_t bits=x86_?32:64;
-    const auto done=[&](std::uint32_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
+    // 診斷：X64ARM_TRACE_WINRT_ACTIVATION=1 列出類別名稱與立即結果（不關閉常駐路徑；載入 DLL 後的工廠結果另由客體回呼完成）。
+    static const bool trace_activation=std::getenv("X64ARM_TRACE_WINRT_ACTIVATION")!=nullptr;
+    std::u16string traced_class;
+    const auto done=[&](std::uint32_t value){
+        if(trace_activation)std::fprintf(stderr,"[winrt_activation] pid=%u api=%.*s class=%s hr=%#x\n",process_id(),static_cast<int>(service.symbol.size()),service.symbol.data(),utf16_to_utf8(traced_class).c_str(),value);
+        arg.return_to(state,value);return std::optional<std::uint32_t>{};};
     std::uint64_t scratch=0;
     try{
         if(!output || (!activate && !arg(1)))return done(pointer_error);
         memory.store(GuestAddress{output},bits,0);
-        const auto apartment=com_apartment(threads_.current);if(!apartment)return done(not_initialized);
+        auto apartment=com_apartment(threads_.current);if(!apartment && mta_alive())apartment=0;if(!apartment)return done(not_initialized);
         const auto class_name=winrt_string_content(memory,arg(0));
+        if(trace_activation)traced_class=class_name;
         if(class_name.empty() || class_name.size()>32767 || class_name.find(u'\0')!=class_name.npos)return done(invalid);
         std::u16string path;
         // RoRegisterActivationFactories 登錄的程序內工廠優先，不需載入 DLL。
@@ -64,10 +97,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_winrt_activation(GuestState
             const auto key=registry_view_path(std::u16string(1,2)+u"\\software\\microsoft\\windowsruntime\\activatableclassid\\"+fold(class_name),registry_view(0,x86_));
             const auto found=runtime_.registry.keys.find(key);
             if(found==runtime_.registry.keys.end()){
-                if(class_name==u"Windows.Foundation.PropertyValue")path=u"C:\\Windows\\System32\\applejuice-winrt-foundation.dll";
-                else if(class_name==u"Windows.Storage.Streams.Buffer" || class_name==u"Windows.Storage.Streams.InMemoryRandomAccessStream")
-                    path=u"C:\\Windows\\System32\\applejuice-winrt-streams.dll";
-                else return done(class_not_registered);
+                const auto builtin=builtin_winrt_module(class_name);if(!builtin)return done(class_not_registered);
+                path=builtin;
             }else{
                 const auto dll=found->second.find(u"dllpath");if(dll==found->second.end())return done(class_not_registered);
                 path=registry_text(dll->second);if(path.empty())return done(class_not_registered);
@@ -144,9 +175,15 @@ bool WindowsServices::begin_inproc_com(GuestState& state,GuestMemory& memory,con
                 break;
             }
         }
+        if(!path_type && clsid==shell_link_activation::class_id) {
+            path=shell_link_activation::module_path;
+            threading=u"both";
+            path_type=1;
+        }
         if(!path_type)return false; // 未登錄時繼續原有內建 COM 工廠。
         if(path.empty())return done(class_not_registered);
-        const auto apartment=com_apartment(threads_.current);if(!apartment)return done(not_initialized);
+        // 未初始化 COM 的執行緒在 MTA 存在時屬於隱含 MTA（CoIncrementMTAUsage 或其他 MTA 執行緒），可直接啟用元件。
+        auto apartment=com_apartment(threads_.current);if(!apartment && mta_alive())apartment=0;if(!apartment)return done(not_initialized);
         const auto context=static_cast<std::uint32_t>(arg(create?2:1));if(!context)return done(invalid);
         if(!(context&1U))return done(class_not_registered);
         if(!create && arg(2))return done(0x80004001U);
@@ -176,7 +213,11 @@ std::optional<std::uint32_t> WindowsServices::resume_winrt_operation(GuestState&
     const auto read=[&](unsigned offset,std::uint8_t bits=64){return memory.load(GuestAddress{scratch+offset},bits);};
     const auto put=[&](unsigned offset,std::uint64_t number,std::uint8_t bits=64){memory.store(GuestAddress{scratch+offset},bits,number);};
     const std::uint8_t bits=x86_?32:64;const auto phase=static_cast<unsigned>(read(0,32));
-    const auto finish=[&](std::uint32_t result){discard_winrt_operation(state,memory,scratch);complete_call(state,memory,result);return std::optional<std::uint32_t>{};};
+    const auto finish=[&](std::uint32_t result){
+        if(static const bool trace=std::getenv("X64ARM_TRACE_WINRT_ACTIVATION")!=nullptr;trace && phase<FindUnload){
+            std::string module;try{module=utf16_to_utf8(read_utf16(memory,GuestAddress{read(48)}));}catch(const MemoryFault&){}
+            std::fprintf(stderr,"[winrt_activation] pid=%u resume kind=%u phase=%u module=%s hr=%#x\n",process_id(),static_cast<unsigned>(read(4,32)),phase,module.c_str(),result);}
+        discard_winrt_operation(state,memory,scratch);complete_call(state,memory,result);return std::optional<std::uint32_t>{};};
     const auto call=[&](unsigned next,std::uint64_t target,std::vector<std::uint64_t> arguments){put(0,next,32);start_callbacks(state,memory,{{target,std::move(arguments)}},Continuation::WinrtOperation,scratch);return std::optional<std::uint32_t>{};};
     if(phase==Load){
         if(!value)return finish(read(4,32)>=2?(last_error_==126?0x800401f8U:last_error_==193?0x800401f9U:hresult(last_error_)):hresult(last_error_));put(16,value);

@@ -1,5 +1,7 @@
 #include "opengl_backend.hpp"
 #include "x64arm/windows_opengl.hpp"
+#include "x64arm/gl_convolution.hpp"
+#include "x64arm/gl_texture_palette.hpp"
 #include "x64arm/gpu_memory.hpp"
 #include "x64arm/resource_usage.hpp"
 #import <AppKit/AppKit.h>
@@ -13,6 +15,16 @@
 #include <cstdlib>
 #include <set>
 #include <stdexcept>
+
+// SDK 標頭停用這組宣告，OpenGL.framework 仍匯出這些 C ABI。
+extern "C" {
+void glColorTableEXT(GLenum,GLenum,GLsizei,GLenum,GLenum,const GLvoid*);
+void glColorSubTableEXT(GLenum,GLsizei,GLsizei,GLenum,GLenum,const GLvoid*);
+void glGetColorTableEXT(GLenum,GLenum,GLenum,GLvoid*);
+void glGetColorTableParameterivEXT(GLenum,GLenum,GLint*);
+void glGetColorTableParameterfvEXT(GLenum,GLenum,GLfloat*);
+}
+
 namespace x64arm {
 namespace {
 std::map<void*,std::size_t> view_users;
@@ -20,12 +32,13 @@ void retain_view(NSView* view){if(!view)return;auto& count=view_users[(__bridge 
 void release_view(NSView* view){if(!view)return;const auto it=view_users.find((__bridge void*)view);if(it!=view_users.end() && --it->second==0){view_users.erase(it);if([view respondsToSelector:NSSelectorFromString(@"setOpenGLManaged:")]){[view setValue:@NO forKey:@"openGLManaged"];[view setNeedsDisplay:YES];}}}
 class MacOpenGl final:public NativeOpenGlContext {
     NSOpenGLContext* context_;
+    std::optional<bool> native_convolution_;
     NSView* view_{};
     GLuint framebuffer_{},color_{},depth_{};
     std::uint32_t width_{},height_{};
     OpenGlRendererInfo info_;
     struct Upload {GLuint buffer{};std::size_t capacity{};std::shared_ptr<GpuMemoryReservation> memory;};
-    std::array<Upload,4> arrays_;
+    std::array<Upload,gl_client_array_count> arrays_;
     std::shared_ptr<GpuMemoryReservation> surface_memory_;
     std::map<GLuint,std::map<GLint,std::shared_ptr<GpuMemoryReservation>>> texture_memory_;
     std::set<GLint> rejected_proxy_levels_;
@@ -56,7 +69,9 @@ class MacOpenGl final:public NativeOpenGlContext {
     static bool primitive_attribute(GlOperation op){switch(op){
         case GlOperation::Normal3f:case GlOperation::Normal3fv:case GlOperation::Normal3dv:
         case GlOperation::Color3f:case GlOperation::Color4f:case GlOperation::Color4fv:case GlOperation::Color4dv:
-        case GlOperation::TexCoord2f:case GlOperation::TexCoord2fv:case GlOperation::TexCoord4fv:case GlOperation::TexCoord4dv:return true;
+        case GlOperation::FogCoorddv:case GlOperation::SecondaryColor3dv:
+        case GlOperation::TexCoord2f:case GlOperation::TexCoord2fv:case GlOperation::TexCoord4fv:case GlOperation::TexCoord4dv:
+        case GlOperation::MultiTexCoord4dv:return true;
         default:return false;}}
     static bool primitive_vertex(GlOperation op){switch(op){case GlOperation::Vertex2f:case GlOperation::Vertex2i:case GlOperation::Vertex3f:case GlOperation::Vertex3fv:case GlOperation::Vertex4fv:case GlOperation::Vertex4dv:return true;default:return false;}}
     void finish_pending_primitive(){if(pending_end_){glEnd();pending_end_=false;primitive_open_=false;}}
@@ -136,17 +151,25 @@ public:
     }
     std::string string(std::uint32_t name)override{bind();finish_pending_primitive();const auto* p=glGetString(name);return p?reinterpret_cast<const char*>(p):"";}
     void array(unsigned index,std::int32_t size,std::uint32_t type,std::span<const std::uint8_t> bytes,bool enabled)override{
-        bind();finish_pending_primitive();constexpr GLenum names[]{GL_VERTEX_ARRAY,GL_NORMAL_ARRAY,GL_COLOR_ARRAY,GL_TEXTURE_COORD_ARRAY};
-        if(index>=4)throw std::runtime_error("OpenGL client array index 不合法");
-        if(!enabled){glDisableClientState(names[index]);return;}
+        bind();finish_pending_primitive();
+        constexpr std::array<GLenum,gl_extra_texture_array> names{
+            GL_VERTEX_ARRAY,GL_NORMAL_ARRAY,GL_COLOR_ARRAY,GL_TEXTURE_COORD_ARRAY,0,0,GL_FOG_COORD_ARRAY,GL_SECONDARY_COLOR_ARRAY};
+        if(index>=arrays_.size())throw std::runtime_error("OpenGL client array index 不合法");
+        const auto attribute=index>=gl_extra_texture_array?3:index;
+        const auto name=names[attribute];
+        if(!name)throw std::runtime_error("OpenGL client array index 不合法");
+        if(name==GL_TEXTURE_COORD_ARRAY)glClientActiveTexture(GL_TEXTURE0+gl_array_texture_unit(index));
+        if(!enabled){glDisableClientState(name);return;}
         auto& buffer=arrays_[index];
         if(!buffer.buffer)glGenBuffers(1,&buffer.buffer);
         glBindBuffer(GL_ARRAY_BUFFER,buffer.buffer);
         if(bytes.size()>buffer.capacity){glFinish();const auto capacity=(bytes.size()+65535U)/65536U*65536U;auto reservation=reserve_gpu_memory(capacity);glBufferData(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(capacity),nullptr,GL_STREAM_DRAW);buffer.memory=std::move(reservation);buffer.capacity=capacity;}
         if(!bytes.empty())glBufferSubData(GL_ARRAY_BUFFER,0,static_cast<GLsizeiptr>(bytes.size()),bytes.data());
         const void* data=nullptr;
-        switch(index){case 0:glVertexPointer(size,type,0,data);break;case 1:glNormalPointer(type,0,data);break;case 2:glColorPointer(size,type,0,data);break;case 3:glTexCoordPointer(size,type,0,data);break;default:break;}
-        glEnableClientState(names[index]);glBindBuffer(GL_ARRAY_BUFFER,0);
+        switch(attribute){case 0:glVertexPointer(size,type,0,data);break;case 1:glNormalPointer(type,0,data);break;case 2:glColorPointer(size,type,0,data);break;case 3:glTexCoordPointer(size,type,0,data);break;
+        case gl_fog_coord_array:glFogCoordPointer(type,0,data);break;
+        case gl_secondary_color_array:glSecondaryColorPointer(size,type,0,data);break;default:break;}
+        glEnableClientState(name);glBindBuffer(GL_ARRAY_BUFFER,0);
     }
     std::uint64_t execute(GlOperation op,std::span<const std::uint64_t> a,std::span<const std::uint8_t> data,std::span<std::uint8_t> output)override{
         bind();const auto u=[&](unsigned i){return static_cast<GLuint>(a[i]);};const auto n=[&](unsigned i){return std::bit_cast<GLint>(u(i));};
@@ -171,16 +194,52 @@ public:
         case GlOperation::Color3f:glColor3f(f(0),f(1),f(2));break;case GlOperation::Color4f:glColor4f(f(0),f(1),f(2),f(3));break;case GlOperation::Color4fv:glColor4fv(fv);break;
         case GlOperation::TexCoord2f:glTexCoord2f(f(0),f(1));break;case GlOperation::TexCoord2fv:glTexCoord2fv(fv);break;case GlOperation::TexCoord4fv:glTexCoord4fv(fv);break;
         case GlOperation::Color4dv:glColor4dv(dv);break;case GlOperation::Normal3dv:glNormal3dv(dv);break;case GlOperation::TexCoord4dv:glTexCoord4dv(dv);break;case GlOperation::Vertex4dv:glVertex4dv(dv);break;
+        case GlOperation::MultiTexCoord4dv:glMultiTexCoord4dv(u(0),dv);break;
+        case GlOperation::ActiveTexture:glActiveTexture(u(0));break;
+        case GlOperation::FogCoorddv:glFogCoordd(dv[0]);break;
+        case GlOperation::SecondaryColor3dv:glSecondaryColor3dv(dv);break;
         case GlOperation::Clear:glClear(u(0));break;case GlOperation::ClearColor:glClearColor(f(0),f(1),f(2),f(3));break;case GlOperation::ClearDepth:glClearDepth(d(0));break;
         case GlOperation::Enable:glEnable(u(0));break;case GlOperation::Disable:glDisable(u(0));break;case GlOperation::CullFace:glCullFace(u(0));break;case GlOperation::FrontFace:glFrontFace(u(0));break;case GlOperation::BlendFunc:glBlendFunc(u(0),u(1));break;
         case GlOperation::StencilFunc:glStencilFunc(u(0),n(1),u(2));break;
         case GlOperation::StencilMask:glStencilMask(u(0));break;
         case GlOperation::StencilOp:glStencilOp(u(0),u(1),u(2));break;
+        case GlOperation::StencilFuncSeparate:glStencilFuncSeparate(u(0),u(1),n(2),u(3));break;
+        case GlOperation::StencilMaskSeparate:glStencilMaskSeparate(u(0),u(1));break;
+        case GlOperation::StencilOpSeparate:glStencilOpSeparate(u(0),u(1),u(2),u(3));break;
+        case GlOperation::StencilFuncSeparateAti:glStencilFuncSeparateATI(u(0),u(1),n(2),u(3));break;
+        case GlOperation::ActiveStencilFaceExt:glActiveStencilFaceEXT(u(0));break;
+        case GlOperation::SampleCoverage:glSampleCoverage(f(0),static_cast<GLboolean>(u(1)));break;
+        case GlOperation::ClampColor:glClampColorARB(u(0),u(1));break;
+        case GlOperation::TextureBarrier:glTextureBarrierNV();break;
+        case GlOperation::GenQueries:case GlOperation::DeleteQueries:{
+            preserve_driver_errors();
+            GLint active=0;glGetQueryiv(GL_SAMPLES_PASSED,GL_CURRENT_QUERY,&active);
+            if(active){remember_error(GL_INVALID_OPERATION);return 0;}
+            if(op==GlOperation::GenQueries)glGenQueries(n(0),reinterpret_cast<GLuint*>(output.data()));
+            else glDeleteQueries(n(0),reinterpret_cast<const GLuint*>(data.data()));
+            return !preserve_driver_errors();
+        }
+        case GlOperation::IsQuery:return glIsQuery(u(0));
+        case GlOperation::BeginQuery:glBeginQuery(u(0),u(1));break;
+        case GlOperation::EndQuery:glEndQuery(u(0));break;
+        case GlOperation::GetQueryiv:case GlOperation::GetQueryObjectiv:case GlOperation::GetQueryObjectuiv:{
+            preserve_driver_errors();
+            if(op==GlOperation::GetQueryiv)glGetQueryiv(u(0),u(1),reinterpret_cast<GLint*>(output.data()));
+            else if(op==GlOperation::GetQueryObjectiv)glGetQueryObjectiv(u(0),u(1),reinterpret_cast<GLint*>(output.data()));
+            else glGetQueryObjectuiv(u(0),u(1),reinterpret_cast<GLuint*>(output.data()));
+            return !preserve_driver_errors();
+        }
         case GlOperation::ClearStencil:glClearStencil(n(0));break;
         case GlOperation::AlphaFunc:glAlphaFunc(u(0),f(1));break;
         case GlOperation::DepthFunc:glDepthFunc(u(0));break;case GlOperation::DepthRange:glDepthRange(d(0),d(1));break;case GlOperation::DepthMask:glDepthMask(static_cast<GLboolean>(u(0)));break;
         case GlOperation::ColorMask:glColorMask(static_cast<GLboolean>(u(0)!=0),static_cast<GLboolean>(u(1)!=0),static_cast<GLboolean>(u(2)!=0),static_cast<GLboolean>(u(3)!=0));break;
         case GlOperation::LineWidth:glLineWidth(f(0));break;case GlOperation::PointSize:glPointSize(f(0));break;case GlOperation::IndexMask:glIndexMask(u(0));break;case GlOperation::PixelZoom:glPixelZoom(f(0),f(1));break;
+        case GlOperation::PointParameterfv:
+            if(u(0)==GL_POINT_SPRITE_R_MODE_NV){
+                if(fv[0]!=0 && fv[0]!=GL_S && fv[0]!=GL_R){remember_error(GL_INVALID_VALUE);break;}
+                glPointParameteriNV(u(0),static_cast<GLint>(fv[0]));
+            }else glPointParameterfv(u(0),fv);
+            break;
         case GlOperation::RenderMode:{
             GLint previous=GL_RENDER;glGetIntegerv(GL_RENDER_MODE,&previous);const GLint result=glRenderMode(u(0));
             std::vector<std::uint32_t> words;
@@ -213,16 +272,217 @@ public:
             break;}
         case GlOperation::GetPixelMap:{
             if(output.empty())return 0;const std::size_t width=u(1)==0x1403?2U:4U;std::vector<std::uint8_t> values(output.size()+width);
+            preserve_driver_errors();
             if(u(1)==0x1403)glGetPixelMapusv(u(0),reinterpret_cast<GLushort*>(values.data()));else if(u(1)==0x1405)glGetPixelMapuiv(u(0),reinterpret_cast<GLuint*>(values.data()));
             else glGetPixelMapfv(u(0),reinterpret_cast<GLfloat*>(values.data()));
+            if(preserve_driver_errors())return 0;
             std::memcpy(output.data(),values.data(),output.size());return output.size();}
+        case GlOperation::Histogram:glHistogram(u(0),n(1),u(2),static_cast<GLboolean>(u(3)));break;
+        case GlOperation::Minmax:glMinmax(u(0),u(1),static_cast<GLboolean>(u(2)));break;
+        case GlOperation::ResetHistogram:glResetHistogram(u(0));break;
+        case GlOperation::ResetMinmax:glResetMinmax(u(0));break;
+        case GlOperation::GetHistogramParameter:case GlOperation::GetMinmaxParameter:{
+            if(primitive_open_){remember_error(GL_INVALID_OPERATION);return 0;}
+            if(output.size()<4)return 0;
+            preserve_driver_errors();
+            if(u(2)){
+                GLfloat value{};
+                if(op==GlOperation::GetHistogramParameter)glGetHistogramParameterfv(u(0),u(1),&value);
+                else glGetMinmaxParameterfv(u(0),u(1),&value);
+                if(preserve_driver_errors())return 0;
+                std::memcpy(output.data(),&value,sizeof(value));
+            }else{
+                GLint value{};
+                if(op==GlOperation::GetHistogramParameter)glGetHistogramParameteriv(u(0),u(1),&value);
+                else glGetMinmaxParameteriv(u(0),u(1),&value);
+                if(preserve_driver_errors())return 0;
+                std::memcpy(output.data(),&value,sizeof(value));
+            }
+            return 4;
+        }
+        case GlOperation::GetHistogram:case GlOperation::GetMinmax:{
+            // CGL 的核心入口會重設全部分量，EXT 入口可只重設回傳的分量。
+            if(primitive_open_ || u(4)){remember_error(GL_INVALID_OPERATION);return 0;}
+            preserve_driver_errors();
+            void* destination=output.empty()?nullptr:output.data();
+            if(op==GlOperation::GetHistogram)glGetHistogram(u(0),static_cast<GLboolean>(u(1)),u(2),u(3),destination);
+            else glGetMinmax(u(0),static_cast<GLboolean>(u(1)),u(2),u(3),destination);
+            return preserve_driver_errors()?0:output.size();
+        }
+        case GlOperation::ColorTable:case GlOperation::ColorSubTable:{
+            if(op==GlOperation::ColorTable)glColorTable(u(0),u(1),n(2),u(3),u(4),data.empty()?nullptr:data.data());
+            else glColorSubTable(u(0),n(1),n(2),u(3),u(4),data.empty()?nullptr:data.data());
+            break;
+        }
+        case GlOperation::TexturePalette:
+            glColorTableEXT(u(0),u(1),n(2),u(3),u(4),data.empty()?nullptr:data.data());
+            break;
+        case GlOperation::TexturePaletteSubTable:
+            if(n(2))glColorSubTableEXT(u(0),n(1),n(2),u(3),u(4),data.data());
+            break;
+        case GlOperation::GetTexturePalette:{
+            if(primitive_open_){remember_error(GL_INVALID_OPERATION);return 0;}
+            if(output.empty())return 0;
+            preserve_driver_errors();
+            glGetColorTableEXT(u(0),u(1),u(2),output.data());
+            return preserve_driver_errors()?0:output.size();
+        }
+        case GlOperation::GetTexturePaletteParameter:{
+            if(primitive_open_){remember_error(GL_INVALID_OPERATION);return 0;}
+            if(output.size()<4)return 0;
+            preserve_driver_errors();
+            if(u(2)){
+                GLfloat value{};
+                glGetColorTableParameterfvEXT(u(0),u(1),&value);
+                if(preserve_driver_errors())return 0;
+                std::memcpy(output.data(),&value,4);
+            }else{
+                GLint value{},list{};
+                if(u(3))glGetIntegerv(GL_LIST_INDEX,&list);
+                if(list)value=gl_palette_limit;
+                else glGetColorTableParameterivEXT(u(0),u(1),&value);
+                if(preserve_driver_errors())return 0;
+                std::memcpy(output.data(),&value,4);
+            }
+            return 4;
+        }
+        case GlOperation::CopyColorTable:glCopyColorTable(u(0),u(1),n(2),n(3),n(4));break;
+        case GlOperation::CopyColorSubTable:glCopyColorSubTable(u(0),n(1),n(2),n(3),n(4));break;
+        case GlOperation::SetColorTableParameter:{
+            if(data.size()<16){remember_error(GL_INVALID_VALUE);return 0;}
+            if(u(2)){
+                std::array<GLfloat,4> values;
+                std::memcpy(values.data(),data.data(),16);
+                glColorTableParameterfv(u(0),u(1),values.data());
+            }else{
+                std::array<GLint,4> values;
+                std::memcpy(values.data(),data.data(),16);
+                glColorTableParameteriv(u(0),u(1),values.data());
+            }
+            break;
+        }
+        case GlOperation::GetColorTableParameter:{
+            if(primitive_open_){remember_error(GL_INVALID_OPERATION);return 0;}
+            const auto bytes=u(1)==GL_COLOR_TABLE_SCALE || u(1)==GL_COLOR_TABLE_BIAS?16U:4U;
+            if(output.size()<bytes)return 0;
+            preserve_driver_errors();
+            if(u(2)){
+                std::array<GLfloat,4> values{};
+                glGetColorTableParameterfv(u(0),u(1),values.data());
+                if(preserve_driver_errors())return 0;
+                std::memcpy(output.data(),values.data(),bytes);
+            }else{
+                std::array<GLint,4> values{};
+                glGetColorTableParameteriv(u(0),u(1),values.data());
+                if(preserve_driver_errors())return 0;
+                std::memcpy(output.data(),values.data(),bytes);
+            }
+            return bytes;
+        }
+        case GlOperation::GetColorTable:{
+            if(primitive_open_){remember_error(GL_INVALID_OPERATION);return 0;}
+            if(output.empty())return 0;
+            preserve_driver_errors();
+            glGetColorTable(u(0),u(1),u(2),output.data());
+            return preserve_driver_errors()?0:output.size();
+        }
+        case GlOperation::ConvolutionFilter:{
+            const auto* row=data.empty()?nullptr:data.data();
+            if(u(0)==GL_CONVOLUTION_1D)glConvolutionFilter1D(u(0),u(1),n(2),u(4),u(5),row);
+            else if(u(0)==GL_CONVOLUTION_2D)glConvolutionFilter2D(u(0),u(1),n(2),n(3),u(4),u(5),row);
+            else glSeparableFilter2D(u(0),u(1),n(2),n(3),u(4),u(5),row,row?row+a[6]:nullptr);
+            break;
+        }
+        case GlOperation::CopyConvolutionFilter:
+            if(u(0)==GL_CONVOLUTION_1D)glCopyConvolutionFilter1D(u(0),u(1),n(2),n(3),n(4));
+            else glCopyConvolutionFilter2D(u(0),u(1),n(2),n(3),n(4),n(5));
+            break;
+        case GlOperation::SetConvolutionParameter:case GlOperation::GetConvolutionParameter:{
+            if(primitive_open_){remember_error(GL_INVALID_OPERATION);return 0;}
+            const auto bytes=gl_convolution_parameter_count(u(1))*4;
+            if(!bytes){remember_error(GL_INVALID_ENUM);return 0;}
+            const bool setting=op==GlOperation::SetConvolutionParameter;
+            if(setting?data.size()<bytes:output.size()<bytes)return 0;
+            const auto transfer=[&](auto& values,auto set,auto query)->std::uint64_t{
+                if(setting){
+                    std::memcpy(values.data(),data.data(),bytes);
+                    set(u(0),u(1),values.data());
+                    return 0;
+                }
+                preserve_driver_errors();
+                query(u(0),u(1),values.data());
+                if(preserve_driver_errors())return 0;
+                std::memcpy(output.data(),values.data(),bytes);
+                return bytes;
+            };
+            if(u(2)){
+                std::array<GLfloat,4> values{};
+                return transfer(values,glConvolutionParameterfv,glGetConvolutionParameterfv);
+            }
+            std::array<GLint,4> values{};
+            return transfer(values,glConvolutionParameteriv,glGetConvolutionParameteriv);
+        }
+        case GlOperation::GetConvolutionFilter:{
+            if(primitive_open_){remember_error(GL_INVALID_OPERATION);return 0;}
+            if(output.empty() || a[3]>output.size())return 0;
+            preserve_driver_errors();
+            if(u(0)==GL_SEPARABLE_2D)glGetSeparableFilter(u(0),u(1),u(2),output.data(),output.data()+a[3],nullptr);
+            else glGetConvolutionFilter(u(0),u(1),u(2),output.data());
+            return preserve_driver_errors()?0:output.size();
+        }
+        case GlOperation::ConvolutionExtent:{
+            GlConvolutionExtent size{u(1),u(2)};
+            if(!native_convolution_){
+                const auto* extensions=glGetString(GL_EXTENSIONS);
+                const std::string names=extensions?" "+std::string(reinterpret_cast<const char*>(extensions))+" ":"";
+                native_convolution_=names.find(" GL_ARB_imaging ")!=std::string::npos ||
+                    names.find(" GL_EXT_convolution ")!=std::string::npos;
+            }
+            if(*native_convolution_){
+                const GLenum target=u(0)==1?(glIsEnabled(GL_CONVOLUTION_1D)?gl_convolution_1d:0U):
+                    glIsEnabled(GL_CONVOLUTION_2D)?gl_convolution_2d:
+                    glIsEnabled(GL_SEPARABLE_2D)?gl_separable_2d:0U;
+                if(target){
+                    GLint width=0,height=1,mode=GL_REDUCE;
+                    glGetConvolutionParameteriv(target,GL_CONVOLUTION_WIDTH,&width);
+                    if(target!=GL_CONVOLUTION_1D)glGetConvolutionParameteriv(target,GL_CONVOLUTION_HEIGHT,&height);
+                    glGetConvolutionParameteriv(target,GL_CONVOLUTION_BORDER_MODE,&mode);
+                    size=gl_convolution_extent(size,{static_cast<unsigned>(width),static_cast<unsigned>(height)},static_cast<unsigned>(mode));
+                }
+            }
+            return (std::uint64_t{size.width}<<32)|size.height;
+        }
         case GlOperation::DrawPixels:glDrawPixels(n(0),n(1),u(2),u(3),data.empty()?nullptr:data.data());break;
         case GlOperation::CopyPixels:glCopyPixels(n(0),n(1),n(2),n(3),u(4));break;
         // 宿主表面為離屏 FBO，沒有累積緩衝：glAccum 由系統回報 GL_INVALID_OPERATION，清除值與邏輯運算照常保存與套用。
         case GlOperation::Accum:glAccum(u(0),f(1));break;case GlOperation::ClearAccum:glClearAccum(f(0),f(1),f(2),f(3));break;case GlOperation::LogicOp:glLogicOp(u(0));break;
         case GlOperation::PolygonStipple:if(data.size()<128)remember_error(GL_INVALID_VALUE);else glPolygonStipple(data.data());break;
-        case GlOperation::GetPolygonStipple:if(output.empty())return 0;glGetPolygonStipple(output.data());return output.size();
+        case GlOperation::GetPolygonStipple:
+            if(output.empty())return 0;
+            preserve_driver_errors();glGetPolygonStipple(output.data());
+            return preserve_driver_errors()?0:output.size();
         case GlOperation::GetTexImage:if(output.empty())return 0;glGetTexImage(u(0),n(1),u(2),u(3),output.data());return output.size();
+        case GlOperation::GetCompressedTexImage:{
+            if(!output.empty()){glGetCompressedTexImage(u(0),n(1),output.data());return output.size();}
+            GLint size=0;
+            glGetTexLevelParameteriv(u(0),n(1),GL_TEXTURE_COMPRESSED_IMAGE_SIZE,&size);
+            return size>0?static_cast<std::uint64_t>(size):0;
+        }
+        case GlOperation::CompressedTexImage:{
+            if(list_definition_){remember_error(GL_INVALID_OPERATION);break;}
+            const void* pixels=data.empty()?nullptr:data.data();
+            if(u(11)==1)glCompressedTexImage1D(u(0),n(1),u(2),n(3),n(6),n(10),pixels);
+            else if(u(11)==2)glCompressedTexImage2D(u(0),n(1),u(2),n(3),n(4),n(6),n(10),pixels);
+            else glCompressedTexImage3D(u(0),n(1),u(2),n(3),n(4),n(5),n(6),n(10),pixels);
+            break;
+        }
+        case GlOperation::CompressedTexSubImage:{
+            if(list_definition_ || (data.empty() && u(10))){remember_error(GL_INVALID_OPERATION);break;}
+            if(u(11)==1)glCompressedTexSubImage1D(u(0),n(1),n(7),n(3),u(2),n(10),data.data());
+            else if(u(11)==2)glCompressedTexSubImage2D(u(0),n(1),n(7),n(8),n(3),n(4),u(2),n(10),data.data());
+            else glCompressedTexSubImage3D(u(0),n(1),n(7),n(8),n(9),n(3),n(4),n(5),u(2),n(10),data.data());
+            break;
+        }
         case GlOperation::ClipPlane:if(data.size()<32)remember_error(GL_INVALID_VALUE);else glClipPlane(u(0),dv);break;
         case GlOperation::GetClipPlane:if(output.size()<32){GLdouble scratch[4]{};glGetClipPlane(u(0),scratch);return 0;}glGetClipPlane(u(0),reinterpret_cast<GLdouble*>(output.data()));return 4;
         case GlOperation::InitNames:glInitNames();break;case GlOperation::LoadName:glLoadName(u(0));break;
@@ -240,10 +500,18 @@ public:
         case GlOperation::Fogf:glFogf(u(0),f(1));break;case GlOperation::Fogi:glFogi(u(0),n(1));break;case GlOperation::Fogfv:glFogfv(u(0),fv);break;
         case GlOperation::PushAttrib:glPushAttrib(u(0));break;case GlOperation::PopAttrib:glPopAttrib();break;
         case GlOperation::PushClientAttrib:glPushClientAttrib(u(0));break;case GlOperation::PopClientAttrib:glPopClientAttrib();break;
-        case GlOperation::TexEnvi:glTexEnvi(u(0),u(1),n(2));break;
-        case GlOperation::TexEnvf:glTexEnvf(u(0),u(1),f(2));break;
-        case GlOperation::TexEnviv:glTexEnviv(u(0),u(1),reinterpret_cast<const GLint*>(data.data()));break;
-        case GlOperation::TexEnvfv:glTexEnvfv(u(0),u(1),fv);break;
+        case GlOperation::TexEnvi:case GlOperation::TexEnvf:case GlOperation::TexEnviv:case GlOperation::TexEnvfv:{
+            if(op==GlOperation::TexEnvi)glTexEnvi(u(0),u(1),n(2));
+            else if(op==GlOperation::TexEnvf)glTexEnvf(u(0),u(1),f(2));
+            else if(op==GlOperation::TexEnviv)glTexEnviv(u(0),u(1),reinterpret_cast<const GLint*>(data.data()));
+            else glTexEnvfv(u(0),u(1),fv);
+            // Apple 相容管線會快取點精靈的座標替換。切換再恢復開關，使即時繪製採用剛設定的值。
+            if(u(0)==GL_POINT_SPRITE && u(1)==GL_COORD_REPLACE && !list_definition_ && glIsEnabled(GL_POINT_SPRITE)){
+                glDisable(GL_POINT_SPRITE);
+                glEnable(GL_POINT_SPRITE);
+            }
+            break;
+        }
         case GlOperation::GetTexEnviv:glGetTexEnviv(u(0),u(1),reinterpret_cast<GLint*>(output.data()));break;
         case GlOperation::GetTexEnvfv:glGetTexEnvfv(u(0),u(1),reinterpret_cast<GLfloat*>(output.data()));break;
         case GlOperation::TextureCombine:throw std::invalid_argument("D3D texture combine 僅提供 Metal 後端");
@@ -257,6 +525,36 @@ public:
         case GlOperation::IsTexture:return glIsTexture(u(0));
         case GlOperation::GenTextures:glGenTextures(n(0),reinterpret_cast<GLuint*>(output.data()));break;
         case GlOperation::DeleteTextures:{glFinish();const auto* ids=reinterpret_cast<const GLuint*>(data.data());glDeleteTextures(n(0),ids);for(GLint i=0;i<n(0);++i)if(ids[i])texture_memory_.erase(ids[i]);break;}
+        case GlOperation::TexImage3D:{
+            preserve_driver_errors();
+            const auto target=u(0);
+            if(target!=GL_TEXTURE_3D && target!=GL_PROXY_TEXTURE_3D){remember_error(GL_INVALID_ENUM);break;}
+            if(target==GL_PROXY_TEXTURE_3D){
+                glTexImage3D(target,n(1),n(2),n(3),n(4),n(5),n(6),u(7),u(8),nullptr);break;
+            }
+            if(list_definition_){remember_error(GL_INVALID_OPERATION);break;}
+            GLint maximum=0;glGetIntegerv(GL_MAX_3D_TEXTURE_SIZE,&maximum);
+            if(n(1)<0 || n(6)<0 || n(6)>1 || n(3)<0 || n(4)<0 || n(5)<0 ||
+               n(3)>maximum+2*n(6) || n(4)>maximum+2*n(6) || n(5)>maximum+2*n(6)){
+                remember_error(GL_INVALID_VALUE);break;
+            }
+            const auto bytes=static_cast<std::size_t>(u(3))*u(4)*u(5)*texture_pixel_bytes(n(2));
+            auto lease=bytes?reserve_gpu_memory(bytes):nullptr;
+            GLint binding=0;glGetIntegerv(GL_TEXTURE_BINDING_3D,&binding);
+            auto& levels=texture_memory_[static_cast<GLuint>(binding)];
+            const auto [slot,inserted]=levels.try_emplace(n(1),nullptr);
+            glTexImage3D(target,n(1),n(2),n(3),n(4),n(5),n(6),u(7),u(8),data.empty()?nullptr:data.data());
+            if(!preserve_driver_errors()){
+                if(slot->second)glFinish();
+                slot->second=std::move(lease);if(!slot->second)levels.erase(slot);
+            }else if(inserted)levels.erase(slot);
+            if(levels.empty())texture_memory_.erase(static_cast<GLuint>(binding));
+            break;}
+        case GlOperation::TexSubImage3D:
+            if(list_definition_ || (data.empty() && n(5)>0 && n(6)>0 && n(7)>0)){remember_error(GL_INVALID_OPERATION);break;}
+            glTexSubImage3D(u(0),n(1),n(2),n(3),n(4),n(5),n(6),n(7),u(8),u(9),data.empty()?nullptr:data.data());break;
+        case GlOperation::CopyTexSubImage3D:
+            glCopyTexSubImage3D(u(0),n(1),n(2),n(3),n(4),n(5),n(6),n(7),n(8));break;
         case GlOperation::TexImage2D:{
             preserve_driver_errors();
             // List 內的 TexImage 會在 replay 才修改物件，尚不能追蹤此資源生命週期；明確拒絕，不假記帳。
@@ -317,10 +615,30 @@ public:
         case GlOperation::GetDoublev:glGetDoublev(u(0),reinterpret_cast<GLdouble*>(output.data()));break;
         case GlOperation::GetBooleanv:glGetBooleanv(u(0),output.data());break;
         case GlOperation::IsEnabled:return glIsEnabled(u(0));
-        case GlOperation::ReadPixels:glReadPixels(n(0),n(1),n(2),n(3),u(4),u(5),output.data());break;
+        case GlOperation::ReadPixels:
+            preserve_driver_errors();glReadPixels(n(0),n(1),n(2),n(3),u(4),u(5),output.data());
+            return preserve_driver_errors()?0:output.size();
         case GlOperation::PolygonMode:glPolygonMode(u(0),u(1));break;
         case GlOperation::Flush:glFlush();break;case GlOperation::Finish:glFinish();break;
         case GlOperation::RasterPos4dv:glRasterPos4dv(dv);break;case GlOperation::Indexd:glIndexd(d(0));break;
+        case GlOperation::WindowPos4dv:{
+            if(u(0)){remember_error(GL_INVALID_OPERATION);break;}
+            // 顯示清單必須在回放時取目前顏色，不能把編譯時的值寫入原生清單。
+            if(list_definition_){glWindowPos3dv(dv);break;}
+            // Apple 的相容驅動在這裡忽略頂點顏色截限。只更改光柵位置快照，還原目前顏色與材質追蹤。
+            std::array<GLfloat,4> current{};
+            glGetFloatv(GL_CURRENT_COLOR,current.data());
+            auto raster=current;
+            for(auto& component:raster)component=std::clamp(component,0.F,1.F);
+            if(raster==current){glWindowPos3dv(dv);break;}
+            const bool color_material=glIsEnabled(GL_COLOR_MATERIAL);
+            if(color_material)glDisable(GL_COLOR_MATERIAL);
+            glColor4fv(raster.data());
+            glWindowPos3dv(dv);
+            glColor4fv(current.data());
+            if(color_material)glEnable(GL_COLOR_MATERIAL);
+            break;
+        }
         case GlOperation::EdgeFlag:glEdgeFlag(u(0)?GL_TRUE:GL_FALSE);break;case GlOperation::ClearIndex:glClearIndex(f(0));break;
         case GlOperation::IsList:return glIsList(u(0));case GlOperation::ListBase:glListBase(u(0));break;
         case GlOperation::CallLists:glCallLists(static_cast<GLsizei>(data.size()/4),GL_UNSIGNED_INT,data.data());break;
@@ -364,7 +682,7 @@ public:
             const auto target=u(0),query=u(1);const auto k=gl_map_components(target);const bool two=target>=0xdb0;
             GLint order[2]{1,1};if(k)glGetMapiv(target,GL_ORDER,order);
             const std::size_t count=!k?0:query==GL_COEFF?static_cast<std::size_t>(std::max(order[0],0))*static_cast<std::size_t>(two?std::max(order[1],0):1)*k:query==GL_ORDER?(two?2U:1U):(two?4U:2U);
-            if(!count || count*8>output.size()){GLdouble scratch[16]{};glGetMapdv(target,query,scratch);return 0;}
+            if(!count || count>output.size()/sizeof(GLdouble))return 0;
             glGetMapdv(target,query,reinterpret_cast<GLdouble*>(output.data()));return count;
         }
         default:remember_error(GL_INVALID_OPERATION);break;
@@ -373,6 +691,11 @@ public:
 };
 }
 std::shared_ptr<NativeOpenGlContext> make_native_opengl(void* view,std::uint32_t width,std::uint32_t height){
+    return make_native_opengl(view,width,height,1);
+}
+std::shared_ptr<NativeOpenGlContext> make_native_opengl(void* view,std::uint32_t width,std::uint32_t height,unsigned window_samples){
+    // 已選定的視窗格式必須以相同樣本數建立 drawable。
+    if(window_samples>1)return make_metal_opengl(view,width,height,window_samples);
     const auto* mode=std::getenv("X64ARM_GL_BACKEND");
     return detail::select_opengl_backend(mode?mode:"auto",
         [&]{return make_metal_opengl(view,width,height);},

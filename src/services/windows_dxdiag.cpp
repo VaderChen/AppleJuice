@@ -114,7 +114,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_dxdiag(GuestState& state,Gu
             // (rclsid, pUnkOuter, dwClsContext, riid, ppv)／(rclsid, dwClsContext, pServerInfo, riid, ppv)
             const bool creating=symbol=="CoCreateInstance";
             if(!arg(4))return done(e_pointer);memory.store(GuestAddress{arg(4)},bits,0);if(!arg(3))return done(e_invalidarg);
-            if(!com_apartment(threads_.current))return done(co_e_notinitialized);
+            if(!com_apartment(threads_.current) && !mta_alive())return done(co_e_notinitialized);
             if(!(static_cast<std::uint32_t>(arg(creating?2:1))&1U))return done(regdb_e_classnotreg);
             if(creating && arg(1))return done(class_e_noaggregation);
             return done(make(creating?Provider:Factory,arg(3),arg(4)));

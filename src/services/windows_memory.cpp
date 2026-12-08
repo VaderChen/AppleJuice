@@ -1,6 +1,8 @@
 #include "x64arm/windows_services.hpp"
+#include "visible_processors.hpp"
 #include "x64arm/registry_store.hpp"
 #include "windows_write_watch.hpp"
+#include "page_protection_merge.hpp"
 #include "x64arm/windows_security_attributes.hpp"
 #include "x64arm/security_descriptor.hpp"
 #include "x64arm/unicode.hpp"
@@ -89,7 +91,9 @@ VirtualMemoryInformation WindowsServices::virtual_memory_information(const Guest
         const auto page_address=address&~(page-1);const auto override=runtime_.virtual_page_protections.find(page_address);
         if(override!=runtime_.virtual_page_protections.end()){
             mode=override->second.mode;if((mode==8 || mode==128) && !memory.is_copy_on_write(GuestAddress{address}))mode>>=1;initial=override->second.initial;auto cursor=page_address+page;
-            while(cursor<end){const auto next=runtime_.virtual_page_protections.find(cursor);if(next==runtime_.virtual_page_protections.end() || next->second!=override->second)break;cursor+=page;}end=std::min(end,cursor);
+            // 相同覆寫值的連續頁在表內相鄰，沿迭代器前進，不逐頁重新搜尋。
+            for(auto next=std::next(override);cursor<end && next!=runtime_.virtual_page_protections.end() && next->first==cursor && next->second==override->second;++next)cursor+=page;
+            end=std::min(end,cursor);
         }else if(const auto next=runtime_.virtual_page_protections.upper_bound(page_address);next!=runtime_.virtual_page_protections.end())end=std::min(end,next->first);
         while (!section_image && !provider_reservation && end<address_limit) {
             const auto next=memory.query(GuestAddress{end});
@@ -245,11 +249,18 @@ std::uint32_t WindowsServices::local_memory_operation(GuestMemory& memory,std::u
             else if (!(actual & permission(Access::Write)) && ((output && at < output + 4 && output < end) || (at <= frame && frame < end))) fail(87);
             else {
                 try {
-                    auto protections=runtime_.virtual_page_protections;
-                    for(auto cursor=at;cursor<end;cursor+=page){const auto info=virtual_memory_information(memory,cursor);if(copy && (info.allocation!=previous.allocation || (info.type!=0x1000000U && info.type!=0x40000U)))throw std::invalid_argument("私人寫入必須在同一映射內");protections.insert_or_assign(cursor,RuntimeState::PageProtection{mode,info.initial});}
+                    // 本次的頁保護先寫入暫存表，權限變更成功後再移入共用表（不整份複製全程序的表）。
+                    // 同一查詢區間的配置基底、類型與初始保護相同，整段處理，不逐頁重新查詢。
+                    detail::PageProtectionMap changed;
+                    for(auto cursor=at;cursor<end;){
+                        const auto info=virtual_memory_information(memory,cursor);
+                        if(copy && (info.allocation!=previous.allocation || (info.type!=0x1000000U && info.type!=0x40000U)))throw std::invalid_argument("私人寫入必須在同一映射內");
+                        const auto span=std::max<std::uint64_t>(page,info.size&~(page-1));const auto run=span<end-cursor?cursor+span:end;
+                        for(;cursor<run;cursor+=page)changed.emplace_hint(changed.end(),cursor,RuntimeState::PageProtection{mode,info.initial});
+                    }
                     detail::collect_write_watch(runtime_,memory,at,end);
                     if(copy)memory.make_copy_on_write(GuestAddress{at},static_cast<std::size_t>(end-at),actual);else memory.protect(GuestAddress{at}, static_cast<std::size_t>(end - at), actual);
-                    runtime_.virtual_page_protections=std::move(protections);detail::arm_write_watch(runtime_,memory,at,end);result = 1;
+                    detail::merge_page_protections(runtime_.virtual_page_protections,changed);detail::arm_write_watch(runtime_,memory,at,end);result = 1;
                 }
                 catch (const MemoryFault&) { fail(487); } catch(const std::invalid_argument&){fail(5);}
                 if(result)values[4]=old;
@@ -334,16 +345,21 @@ std::uint32_t WindowsServices::local_memory_operation(GuestMemory& memory,std::u
                         if(reserve){regions.erase(begin);if(reserved_recorded)memory.release_virtual_range(GuestAddress{begin},span);}
                     };
                     try {
-                        auto protections=runtime_.virtual_page_protections;
+                        // 保護頁先寫入暫存表，全部提交成功後才移入共用表；一般提交則清除範圍內的覆寫（皆不整份複製全程序的表）。
+                        detail::PageProtectionMap changed;
                         detail::collect_write_watch(runtime_,memory,begin,begin+span);
-                        if(type&0x1000)for(auto cursor=begin;cursor<begin+span;cursor+=page){
-                            if(mode&0x100U)protections.insert_or_assign(cursor,RuntimeState::PageProtection{mode,reserve || replace?mode:found->second.protection});else protections.erase(cursor);}
+                        if((type&0x1000) && (mode&0x100U))for(auto cursor=begin;cursor<begin+span;cursor+=page)
+                            changed.emplace_hint(changed.end(),cursor,RuntimeState::PageProtection{mode,reserve || replace?mode:found->second.protection});
                         if (reserve){memory.reserve_virtual_range(GuestAddress{begin},span);reserved_recorded=true;regions.emplace(begin,VirtualRegion{span,mode,placeholder,false,bool(type&0x200000U),{}});}
                         for (const auto& [base,count] : commits) {memory.map(GuestAddress{base},count,actual);++committed;}
                         // 重新提交保留既有內容，但必須套用本次 flProtect。
                         if(reprotect)memory.protect(GuestAddress{begin},static_cast<std::size_t>(span),actual);
                         if(replace){found->second.placeholder=false;found->second.replaced_placeholder=true;found->second.protection=mode;}
-                        runtime_.virtual_page_protections=std::move(protections);
+                        if(type&0x1000){
+                            auto& protections=runtime_.virtual_page_protections;
+                            if(mode&0x100U)detail::merge_page_protections(protections,changed);
+                            else protections.erase(protections.lower_bound(begin),protections.lower_bound(begin+span));
+                        }
                         detail::arm_write_watch(runtime_,memory,begin,begin+span);result=begin;
                         if (!requested && !(type&0x100000)) runtime_.next_virtual=(begin+span+granularity-1)&~(granularity-1);
                     } catch (const std::bad_alloc&) {
@@ -886,7 +902,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_memory(GuestState& state,Gu
         const auto name=service.symbol;const bool extended=name.ends_with("Ex");
         const auto fail=[&](std::uint32_t error){last_error_=error;call.return_to(state,0);return std::optional<std::uint32_t>{};};
         // 虛擬 CPU 與同一 GuestMemory 共用一個 NUMA node；不借用宿主 CPU 編號／群組。
-        const auto count=runtime_.processor_count;const auto mask=count==64?UINT64_MAX:(UINT64_C(1)<<count)-1;
+        const auto count=visible_processors(runtime_.processor_count,x86_).count();const auto mask=count>=64?UINT64_MAX:(UINT64_C(1)<<count)-1;
         try{
             if(name=="GetNumaHighestNodeNumber"){
                 if(!call(0))return fail(87);memory.store(GuestAddress{call(0)},32,0);

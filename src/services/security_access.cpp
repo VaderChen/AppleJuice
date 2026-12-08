@@ -16,9 +16,28 @@ std::uint32_t creation_access(std::uint32_t desired,const AccessMapping& mapping
     if(mapped&~mapping[3])throw SddlError{87};
     return mapped|((desired&0x02000000U)?mapping[3]:0U);
 }
+FileSidAliases file_sid_aliases(const AccessMapping& mapping,const Bytes& user,const Bytes& group){
+#if !defined(_WIN32)
+    if(mapping==file_access_mapping)
+        return {user,group,unix_sid(false,static_cast<std::uint32_t>(::geteuid())),
+                           unix_sid(true,static_cast<std::uint32_t>(::getegid()))};
+#else
+    (void)mapping;(void)user;(void)group;
+#endif
+    return {};
+}
 namespace {
-bool sid_matches(const VirtualToken& token,std::span<const std::uint8_t> sid,bool deny,bool restricting){
-    const auto equal=[&](const Bytes& candidate){return std::equal(candidate.begin(),candidate.end(),sid.begin(),sid.end());};
+bool sid_matches(const VirtualToken& token,std::span<const std::uint8_t> sid,bool deny,bool restricting,const FileSidAliases& aliases){
+    const auto same=[](std::span<const std::uint8_t> a,std::span<const std::uint8_t> b){
+        return std::equal(a.begin(),a.end(),b.begin(),b.end());
+    };
+    const auto file_sid=[&](std::span<const std::uint8_t> value)->std::span<const std::uint8_t>{
+        if(!aliases.user.empty() && same(value,aliases.user))return aliases.native_user;
+        if(!aliases.group.empty() && same(value,aliases.group))return aliases.native_group;
+        return value;
+    };
+    const auto identity=file_sid(sid);
+    const auto equal=[&](const Bytes& candidate){return same(file_sid(candidate),identity);};
     const auto matches=[&](const TokenSid& item){return equal(item.sid) && ((item.attributes&0x10)?deny:bool(item.attributes&4));};
     if(restricting)return std::any_of(token.restricted.begin(),token.restricted.end(),matches);
     if(equal(token.user.sid) && (!(token.user.attributes&0x10) || deny))return true;
@@ -26,14 +45,19 @@ bool sid_matches(const VirtualToken& token,std::span<const std::uint8_t> sid,boo
 }
 }
 bool token_sid_matches(const VirtualToken& token,const Bytes& sid,bool deny,bool restricting){
-    return sid_matches(token,sid,deny,restricting);
+    return sid_matches(token,sid,deny,restricting,{});
+}
+bool token_sid_matches(const VirtualToken& token,const Bytes& sid,bool deny,bool restricting,const FileSidAliases& aliases){
+    return sid_matches(token,sid,deny,restricting,aliases);
 }
 std::uint32_t token_acl_access(const VirtualToken& token,const SecurityDescriptor& sd,std::uint32_t desired,
                               const std::array<std::uint32_t,4>& mapping){
     return token_acl_access(token,sd,desired,mapping,{},{});
 }
-std::vector<std::uint32_t> token_acl_access_nodes(const VirtualToken& token,const SecurityDescriptor& sd,std::uint32_t desired,
-                              const AccessMapping& mapping,std::span<const ObjectTypeNode> types,std::span<const std::uint8_t> self_sid){
+namespace {
+std::vector<std::uint32_t> acl_access_nodes(const VirtualToken& token,const SecurityDescriptor& sd,std::uint32_t desired,
+                              const AccessMapping& mapping,std::span<const ObjectTypeNode> types,
+                              std::span<const std::uint8_t> self_sid,const FileSidAliases& aliases){
     const bool maximum=desired&0x02000000U;const auto requested=desired&~0x02000000U;
     if(!(sd.control&4) || sd.data[3].empty())return std::vector<std::uint32_t>(std::max<std::size_t>(types.size(),1),maximum?(mapping[3]|requested):requested);
     const auto& acl=sd.data[3];
@@ -44,7 +68,7 @@ std::vector<std::uint32_t> token_acl_access_nodes(const VirtualToken& token,cons
     static constexpr std::array<std::uint8_t,12> rights_sid{1,1,0,0,0,0,0,3,4,0,0,0},principal_self{1,1,0,0,0,0,0,5,10,0,0,0};
     const auto pass=[&](bool restricted){
         std::vector<std::uint32_t> allowed(nodes),denied(nodes);
-        const bool owner=!restricted && sid_matches(token,sd.data[0],false,false);
+        const bool owner=!restricted && sid_matches(token,sd.data[0],false,false,aliases);
         bool owner_rights=false;
         const auto grant=[&](std::size_t i,std::uint32_t mask,bool deny){
             if(deny)denied[i]|=mask&~allowed[i];else allowed[i]|=mask&~denied[i];
@@ -65,7 +89,7 @@ std::vector<std::uint32_t> token_acl_access_nodes(const VirtualToken& token,cons
             const bool rights=std::equal(sid.begin(),sid.end(),rights_sid.begin(),rights_sid.end());
             if(rights)owner_rights=true;
             if(!self_sid.empty() && std::equal(sid.begin(),sid.end(),principal_self.begin(),principal_self.end()))sid=self_sid;
-            if(!(rights && owner) && !sid_matches(token,sid,deny,restricted))return;
+            if(!(rights && owner) && !sid_matches(token,sid,deny,restricted,aliases))return;
             const auto mapped=mapped_access(mask,mapping);
             if(!node){for(std::size_t i=0;i<nodes;++i)grant(i,mapped,deny);return;}
             // 授權作用於節點及其子樹；拒絕另外上溯到所有祖先節點。
@@ -98,12 +122,21 @@ std::vector<std::uint32_t> token_acl_access_nodes(const VirtualToken& token,cons
     for(auto& value:granted)value=(requested&value)!=requested?0U:maximum?value:requested;
     return granted;
 }
+}
+std::vector<std::uint32_t> token_acl_access_nodes(const VirtualToken& token,const SecurityDescriptor& sd,std::uint32_t desired,
+                              const AccessMapping& mapping,std::span<const ObjectTypeNode> types,std::span<const std::uint8_t> self_sid){
+    return acl_access_nodes(token,sd,desired,mapping,types,self_sid,{});
+}
 std::uint32_t token_acl_access(const VirtualToken& token,const SecurityDescriptor& sd,std::uint32_t desired,
                               const AccessMapping& mapping,std::span<const ObjectTypeNode> types,std::span<const std::uint8_t> self_sid){
     return token_acl_access_nodes(token,sd,desired,mapping,types,self_sid)[0];
 }
 AccessCheckResult access_check(const VirtualToken& token,const SecurityDescriptor& sd,std::uint32_t desired,const AccessMapping& mapping,
                                std::span<const ObjectTypeNode> types,std::span<const std::uint8_t> self_sid){
+    return access_check(token,sd,desired,mapping,types,self_sid,{});
+}
+AccessCheckResult access_check(const VirtualToken& token,const SecurityDescriptor& sd,std::uint32_t desired,const AccessMapping& mapping,
+                               std::span<const ObjectTypeNode> types,std::span<const std::uint8_t> self_sid,const FileSidAliases& aliases){
     AccessCheckResult result;
     constexpr std::uint32_t system_security=0x01000000U,write_owner=0x80000U,maximum_allowed=0x02000000U;
     auto remaining=desired;
@@ -114,7 +147,7 @@ AccessCheckResult access_check(const VirtualToken& token,const SecurityDescripto
     };
     if((desired&system_security) && !use(system_security,8)){result.error=1314;return result;}
     (void)use(write_owner,9);
-    const auto dacl_granted=token_acl_access(token,sd,remaining,mapping,types,self_sid)&~system_security;
+    const auto dacl_granted=acl_access_nodes(token,sd,remaining,mapping,types,self_sid,aliases)[0]&~system_security;
     const auto requested=remaining&~maximum_allowed;
     if((dacl_granted&requested)!=requested || ((remaining&maximum_allowed) && !dacl_granted && !result.granted)){
         result.granted=0;result.error=5;return result;
@@ -123,6 +156,10 @@ AccessCheckResult access_check(const VirtualToken& token,const SecurityDescripto
 }
 std::vector<AccessCheckResult> access_check_list(const VirtualToken& token,const SecurityDescriptor& sd,std::uint32_t desired,const AccessMapping& mapping,
                                                  std::span<const ObjectTypeNode> types,std::span<const std::uint8_t> self_sid){
+    return access_check_list(token,sd,desired,mapping,types,self_sid,{});
+}
+std::vector<AccessCheckResult> access_check_list(const VirtualToken& token,const SecurityDescriptor& sd,std::uint32_t desired,const AccessMapping& mapping,
+                                                 std::span<const ObjectTypeNode> types,std::span<const std::uint8_t> self_sid,const FileSidAliases& aliases){
     // 特權（ACCESS_SYSTEM_SECURITY、WRITE_OWNER）對整個物件裁決一次；DACL 依物件型別樹逐節點裁決，節點結果互不影響。
     AccessCheckResult base;
     constexpr std::uint32_t system_security=0x01000000U,write_owner=0x80000U,maximum_allowed=0x02000000U;
@@ -133,7 +170,7 @@ std::vector<AccessCheckResult> access_check_list(const VirtualToken& token,const
     };
     if((desired&system_security) && !use(system_security,8)){base.error=1314;return std::vector<AccessCheckResult>(nodes,base);}
     (void)use(write_owner,9);
-    const auto per_node=token_acl_access_nodes(token,sd,remaining,mapping,types,self_sid);
+    const auto per_node=acl_access_nodes(token,sd,remaining,mapping,types,self_sid,aliases);
     const auto requested=remaining&~maximum_allowed;
     std::vector<AccessCheckResult> results(nodes,base);
     for(std::size_t i=0;i<nodes;++i){
@@ -313,29 +350,29 @@ std::uint32_t duplicate_object_access(const VirtualToken& token,const SecurityDe
     if((granted&requested)!=requested || ((desired&0x02000000U) && !granted))throw SddlError{5};
     return (desired&0x02000000U)?granted:requested;
 }
-std::uint32_t object_access(const VirtualToken& token,const SecurityDescriptor& sd,std::uint32_t desired,const AccessMapping& mapping){
+namespace {
+std::uint32_t check_object_access(const VirtualToken& token,const SecurityDescriptor& sd,std::uint32_t desired,
+                                  const AccessMapping& mapping,const FileSidAliases& aliases){
     const auto mapped=mapped_access(desired&~0x02000000U,mapping),all=mapping[3];
     if(mapped&0x01000000U)throw SddlError{1314};if(mapped&~all)throw SddlError{87};
-    const auto granted=integrity_access(token,sd,token_acl_access(token,sd,mapped|(desired&0x02000000U),mapping)&all,mapping);
+    const auto acl=acl_access_nodes(token,sd,mapped|(desired&0x02000000U),mapping,{},{},aliases)[0];
+    const auto granted=integrity_access(token,sd,acl&all,mapping);
     if((granted&mapped)!=mapped || (desired&0x02000000U && !granted))throw SddlError{5};return granted;
+}
+}
+std::uint32_t object_access(const VirtualToken& token,const SecurityDescriptor& sd,std::uint32_t desired,const AccessMapping& mapping){
+    return check_object_access(token,sd,desired,mapping,{});
 }
 std::uint32_t file_token_access(const FileTokenContext& context,const SecurityDescriptor& descriptor,std::uint32_t desired){
 #if !defined(_WIN32)
-    auto token=context.token;auto sd=descriptor;
-    const auto alias=[&](const Bytes& sid){if(sid==context.primary_user)return unix_sid(false,static_cast<std::uint32_t>(::geteuid()));if(sid==context.primary_group)return unix_sid(true,static_cast<std::uint32_t>(::getegid()));return sid;};
-    token.user.sid=alias(token.user.sid);for(auto& group:token.groups)group.sid=alias(group.sid);for(auto& group:token.restricted)group.sid=alias(group.sid);
-    sd.data[0]=alias(sd.data[0]);sd.data[1]=alias(sd.data[1]);
-    if(!sd.data[3].empty()){
-        const auto acl=parse_acl(sd.data[3]);std::vector<Bytes> entries;
-        for(std::size_t i=0;i<acl.offsets.size();++i){const auto at=acl.offsets[i],end=i+1<acl.offsets.size()?acl.offsets[i+1]:acl.used;auto ace=basic_ace(std::span{acl.bytes}.subspan(at,end-at));ace.sid=alias(ace.sid);entries.push_back(encode_ace(ace));}sd.data[3]=encode_acl(entries,acl.bytes[0]);
-    }
-    return object_access(token,sd,desired,{0x120089U,0x120116U,0x1200a0U,0x1f01ffU});
+    const auto aliases=file_sid_aliases(file_access_mapping,context.primary_user,context.primary_group);
+    return check_object_access(context.token,descriptor,desired,file_access_mapping,aliases);
 #else
     (void)context;(void)descriptor;(void)desired;throw SddlError{50};
 #endif
 }
 std::uint32_t file_integrity_access(const FileTokenContext& context,const SecurityDescriptor& descriptor,std::uint32_t desired){
-    return integrity_access(context.token,descriptor,desired,{0x120089U,0x120116U,0x1200a0U,0x1f01ffU});
+    return integrity_access(context.token,descriptor,desired,file_access_mapping);
 }
 Bytes integrity_label(std::uint32_t level,std::uint8_t flags,std::uint32_t policy){
     if((level&0xfffU) || level>0x5000 || flags&~31U || policy&~7U)throw SddlError{87};

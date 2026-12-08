@@ -11,6 +11,7 @@
 //   Invoke 結束後還原（MmcssLeave），工作執行緒由多個佇列共用。登錄結果經非同步結果送回，End 函式取回狀態與工作索引。
 //   MFLockSharedWorkQueue 帶類別名稱時同樣是 MMCSS 佇列。標準佇列（識別碼 0～8）沿用 MFRegisterPlatformWithMMCSS 的設定。
 if(name=="MFAllocateWorkQueue" || name=="MFAllocateWorkQueueEx" || name=="MFAllocateSerialWorkQueue" || name=="MFLockWorkQueue" || name=="MFUnlockWorkQueue" ||
+   name=="MFIsQueueThread" || name=="MFBlockThread" || name=="MFUnblockThread" || name=="MFGetIoPortHandle" || name=="MFJoinIoPort" ||
    name=="MFLockSharedWorkQueue" || name=="MFLockPlatform" || name=="MFUnlockPlatform" || name=="MFGetTimerPeriodicity" || name=="MFScheduleWorkItem" ||
    name=="MFScheduleWorkItemEx" || name=="MFCancelWorkItem" || name=="MFPutWaitingWorkItem" || name=="MFAddPeriodicCallback" || name=="MFRemovePeriodicCallback" ||
    name=="TimedFire" || name=="PeriodicFire" || name=="QueueDone" || name=="MmcssEnter" || name=="MmcssLeave" ||
@@ -90,6 +91,54 @@ if(name=="MFAllocateWorkQueue" || name=="MFAllocateWorkQueueEx" || name=="MFAllo
         require(standard(id) || bridge.queues.contains(id),invalid_queue);
         if(d(1))bridge.long_running_queues.insert(id);
         else bridge.long_running_queues.erase(id);
+    }else if(name=="MFIsQueueThread" || name=="MFBlockThread" || name=="MFUnblockThread"){
+        // 舊版 3／4 共用 I/O 佇列，其他未指定的標準識別碼使用一般佇列。
+        const auto root_queue=[&](std::uint32_t id){
+            for(auto found=bridge.queues.find(id);found!=bridge.queues.end() && found->second.target;found=bridge.queues.find(id))
+                id=found->second.target;
+            if(id>=0x10000U)return id;
+            if(id==2 || id==7)return id;
+            return id==3 || id==4?3U:1U;
+        };
+        const auto worker=wait_workers_.find(threads_.current);
+        const auto work=worker==wait_workers_.end()?registered_waits_.end():registered_waits_.find(worker->second);
+        const auto active=work==registered_waits_.end()?0U:work->second.mf_queue;
+        if(name=="MFIsQueueThread"){
+            const auto requested=d(0);
+            result=!bridge.work_queues_available() ||
+                (requested>=0x10000U && !bridge.queues.contains(requested)) ||
+                (active && root_queue(active)==root_queue(requested));
+        }else if(active && root_queue(active)==1){
+            if(name=="MFBlockThread"){
+                std::erase_if(bridge.blocked_work_items,[&](const auto& item){return !registered_waits_.contains(item.first);});
+                auto [block,first]=bridge.blocked_work_items.try_emplace(work->first,0);
+                if(first && !prepare_long_callback_worker(state,memory,0)){
+                    bridge.blocked_work_items.erase(block);
+                    throw Failure{0x8007000eU};
+                }
+                require(block->second<UINT32_MAX,0x8007000eU);
+                ++block->second;
+            }else if(const auto block=bridge.blocked_work_items.find(work->first);block!=bridge.blocked_work_items.end()){
+                if(!--block->second)bridge.blocked_work_items.erase(block);
+            }
+        }
+    }else if(name=="MFGetIoPortHandle" || name=="MFJoinIoPort"){
+        if(name=="MFJoinIoPort"){
+            require(bridge.work_platform_active(),0xc00d36b0U);
+            require(!bridge.platform_stopping,0x8000ffffU);
+        }
+        if(bridge.work_queues_available()){
+            if(!runtime_.completion_ports.contains(bridge.legacy_io_port)){
+                bridge.legacy_io_port=nested_service(state,memory,"kernel32.dll","CreateIoCompletionPort",
+                    {x86_?UINT32_MAX:UINT64_MAX,0,0,0});
+            }
+            if(name=="MFGetIoPortHandle")result=bridge.legacy_io_port;
+            else{
+                require(bridge.legacy_io_port!=0,0x80070000U|(last_error_&0xffffU));
+                if(!nested_service(state,memory,"kernel32.dll","CreateIoCompletionPort",{arg(0),bridge.legacy_io_port,0,0}))
+                    throw Failure{0x80070000U|(last_error_&0xffffU)};
+            }
+        }
     }else if(name=="MFLockSharedWorkQueue"){
         // (wszClass, BasePriority, pdwTaskId, pID)
         require(arg(0)!=0 && arg(3)!=0,pointer_error);put(arg(3),0);const auto text=read_utf16(memory,GuestAddress{arg(0)},64);

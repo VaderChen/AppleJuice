@@ -1,4 +1,5 @@
 #include "kernel_clock_layout.h"
+#include "visible_processors.hpp"
 #include "nt_time_bias.h"
 #include "registry_direct_write.hpp"
 #include "registry_native_status.hpp"
@@ -643,7 +644,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_time(GuestState& state,Gues
         if(symbol=="ExGetCurrentProcessorCounts"){
             memory.store(GuestAddress{arg(0)},32,sample.idle/X64ARM_KERNEL_TICK_INCREMENT);
             memory.store(GuestAddress{arg(1)},32,total/X64ARM_KERNEL_TICK_INCREMENT);
-            memory.store(GuestAddress{arg(2)},32,state.processor_id);
+            memory.store(GuestAddress{arg(2)},32,visible_processors(runtime_.processor_count,x86_).number(state.processor_id));
         }else{
             const auto used=total?100-static_cast<unsigned __int128>(sample.idle)*100/total:0;
             memory.store(GuestAddress{arg(0)},32,static_cast<unsigned>(used));

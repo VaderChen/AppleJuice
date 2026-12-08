@@ -17,7 +17,9 @@ inline void put(std::vector<std::uint8_t>& bytes,unsigned at,std::uint64_t value
     for(unsigned i=0;i<width;++i)bytes.at(at+i)=static_cast<std::uint8_t>(value>>(i*8));
 }
 // SMBIOS 3.6（DMTF DSP0134）：描述實際的客體 CPU／記憶體額度，不讀取宿主韌體。
-inline std::vector<std::uint8_t> smbios(unsigned processors,std::uint64_t memory,std::uint64_t identity,const ProcessorInformation& cpu={}){
+// processors 是客體可見的邏輯處理器數；cores 為核心數（0＝每個邏輯處理器一核心，見 visible_processors.hpp）。
+inline std::vector<std::uint8_t> smbios(unsigned processors,std::uint64_t memory,std::uint64_t identity,const ProcessorInformation& cpu={},unsigned cores=0){
+    if(!cores || cores>processors)cores=processors;
     std::vector<std::uint8_t> table;
     const auto append=[&](unsigned type,unsigned length,unsigned handle,std::initializer_list<std::string_view> strings,auto fill){
         std::vector<std::uint8_t> entry(length);entry[0]=static_cast<std::uint8_t>(type);entry[1]=static_cast<std::uint8_t>(length);put(entry,2,handle);
@@ -36,8 +38,9 @@ inline std::vector<std::uint8_t> smbios(unsigned processors,std::uint64_t memory
         e[4]=1;e[5]=3;e[6]=2;e[7]=2;e[16]=3;
         const auto signature=virtual_cpuid(1,0,processors);put(e,8,signature[0],4);put(e,12,signature[3],4);
         put(e,20,std::min(cpu.maximum_mhz,65535U));put(e,22,std::min(cpu.nominal_mhz,65535U));e[24]=0x41;e[25]=2;put(e,26,0xffff);put(e,28,0xffff);put(e,30,0xffff);
-        e[35]=e[36]=e[37]=static_cast<std::uint8_t>(processors>=255?255:processors);put(e,38,4);
-        for(unsigned offset:{42U,44U,46U})put(e,offset,std::min(processors,65535U));
+        // Core Count／Core Enabled／Thread Count 及其 3.0 版的 16 位元欄位。
+        e[35]=e[36]=static_cast<std::uint8_t>(cores>=255?255:cores);e[37]=static_cast<std::uint8_t>(processors>=255?255:processors);put(e,38,4);
+        put(e,42,std::min(cores,65535U));put(e,44,std::min(cores,65535U));put(e,46,std::min(processors,65535U));
     });
     append(16,0x17,4,{},[&](auto& e){e[4]=3;e[5]=3;e[6]=2;const auto kb=memory/1024;put(e,7,kb>=0x80000000U?0x80000000U:kb,4);put(e,11,0xfffe);put(e,13,1);if(kb>=0x80000000U)put(e,15,memory,8);});
     append(17,0x28,5,{"Virtual memory","Virtual Bank 0",manufacturer},[&](auto& e){

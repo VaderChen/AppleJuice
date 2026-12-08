@@ -26,7 +26,7 @@ std::uint64_t MetalGl::stipple(GlOperation op,std::span<const std::uint64_t> a,s
 }
 void MetalGl::line_stipple_counters(std::vector<Vertex>& pairs,bool independent){
     // 每對頂點是一段；以視窗座標的主軸長度（max(|dx|,|dy|)）作為片段數，計數放在 shininess.y 供著色器線性內插。
-    const auto& mv=matrices_[0].back();const auto& projection=matrices_[1].back();const auto& v=state_.viewport;
+    const auto& mv=matrices_[0].back();const auto& projection=matrices_[1].back();const auto& v=state_.viewports[0].box;
     const auto window=[&](const Vertex& vertex){const auto clip=transform(projection,transform(mv,vertex.position));const float w=clip[3]!=0?clip[3]:1;
         return std::array<float,2>{(clip[0]/w+1)*static_cast<float>(v[2])/2+static_cast<float>(v[0]),(clip[1]/w+1)*static_cast<float>(v[3])/2+static_cast<float>(v[1])};};
     float counter=0;

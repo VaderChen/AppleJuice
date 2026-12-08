@@ -1,5 +1,6 @@
 #include "x64arm/readonly_files.hpp"
 #include "x64arm/windows_paths.hpp"
+#include "readonly_parent_memo.hpp"
 #include <algorithm>
 #include <cerrno>
 #if !defined(_WIN32)
@@ -26,13 +27,20 @@ FileReparse ReadOnlyFiles::reparse(std::string path) const {
         if(mapped.readonly_file && (S_ISREG(info.st_mode) || S_ISDIR(info.st_mode)))return {};
     }
     if(parent.error)return {{},{},0,0,0,parent.error};struct stat info{};
-    if(::fstatat(fd.value,leaf.c_str(),&info,AT_SYMLINK_NOFOLLOW)<0)return {{},{},0,0,0,error()};
+    // 葉節點不是 reparse point（或不存在）：把父目錄解析交給同一次開檔的建立階段重用。
+    const auto remember=[&]{
+        auto* memo=detail::active_parent_resolve_memo(this);if(!memo)return;
+        const int copy=::fcntl(fd.value,F_DUPFD_CLOEXEC,0);if(copy<0)return;
+        auto* stored=new Resolved(parent);stored->descriptor=copy;memo->path=path;memo->leaf=leaf;
+        memo->resolved=std::shared_ptr<void>(stored,[](void* value){auto* resolved=static_cast<Resolved*>(value);if(resolved->descriptor>=0)::close(resolved->descriptor);delete resolved;});
+    };
+    if(::fstatat(fd.value,leaf.c_str(),&info,AT_SYMLINK_NOFOLLOW)<0){const auto code=error();if(code==2)remember();return {{},{},0,0,0,code};}
     if(S_ISDIR(info.st_mode)){
         Fd directory{::openat(fd.value,leaf.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW)};if(directory.value<0)return {};
-        const auto point=volumes_->reparse(directory.value);if(point.error==4390 || point.error==50)return {};if(point.error)return {{},{},0,0,0,point.error};
+        const auto point=volumes_->reparse(directory.value);if(point.error==4390 || point.error==50){remember();return {};}if(point.error)return {{},{},0,0,0,point.error};
         return {windows_volume_path(point.mount.target),{},point.mount.device,point.mount.inode,3,0,0x410U};
     }
-    if(!S_ISLNK(info.st_mode))return {};return file_reparse::read(fd.value,leaf);
+    if(!S_ISLNK(info.st_mode)){remember();return {};}return file_reparse::read(fd.value,leaf);
 #else
     (void)path;return {{},{},0,0,0,50};
 #endif

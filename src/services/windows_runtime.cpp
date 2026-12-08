@@ -1,3 +1,6 @@
+#include "process_exit_trace.hpp"
+#include "callback_return_sites.hpp"
+#include "visible_processors.hpp"
 #include "windows_callback_stack.hpp"
 #include "windows_thread_segments.hpp"
 #include "component_category_defaults.hpp"
@@ -1133,7 +1136,10 @@ void WindowsServices::configure_image_after_unwind_validation(GuestState& state,
     memory.store(GuestAddress{runtime_base_.value+detail::crt_wpgmptr_offset},program_bits,program_wide);
     std::vector<std::uint64_t> builtins;const auto native=load_module(memory,u"ntdll.dll",0,builtins);runtime_.main_dependencies.insert(native);
     install_guard(memory,runtime_.image);
-    if(initial_thread)memory.map(teb_base_, x86_?0x4000:GUEST_CRT_TEB_SIZE, read_write);
+    if(initial_thread){
+        memory.map(teb_base_, x86_?0x4000:GUEST_CRT_TEB_SIZE, read_write);
+        initialize_activation_stack(memory,teb_base_.value);
+    }
     memory.map(peb_base_, 0x1000, read_write);
     memory.store(GuestAddress{peb_base_.value+(x86_?KI_PEB32_SESSION:KI_PEB64_SESSION)},32,KI_INTERACTIVE_SESSION);
     const auto& api_sets=detail::api_set_namespace();
@@ -1189,7 +1195,7 @@ void WindowsServices::configure_image_after_unwind_validation(GuestState& state,
     }
     memory.store(GuestAddress{peb_base_.value + 0x10}, 64, runtime_.image.base);
     memory.store(GuestAddress{peb_base_.value + 0x30}, 64, process_heap); // ProcessHeap
-    memory.store(GuestAddress{peb_base_.value + 0xb8}, 32, std::max(1U, runtime_.processor_count)); // NumberOfProcessors
+    memory.store(GuestAddress{peb_base_.value + 0xb8}, 32, visible_processors(runtime_.processor_count,false).count()); // NumberOfProcessors（客體可見處理器數）
     // OSMajorVersion／OSMinorVersion／OSBuildNumber／OSPlatformId：PEB 維持真實版本（ntdll 的 RtlGetVersion 讀這裡）；
     // 依主程式清單回報的相容版本只套用在 kernel32 的 GetVersion／GetVersionEx／VerifyVersionInfo 與 CRT 版本變數。
     memory.store(GuestAddress{peb_base_.value + 0x118}, 32, windows_version_major);memory.store(GuestAddress{peb_base_.value + 0x11c}, 32, windows_version_minor);
@@ -1211,6 +1217,7 @@ void WindowsServices::configure_image_after_unwind_validation(GuestState& state,
     }
     }
     }
+    initialize_process_activation_context(memory);
     if(initial_thread && replace_process_environment(memory,state,encode_guest_environment(runtime_.environment)))
         throw HostCallFault("程序環境區塊初始化失敗");
     awaiting_initial_thread_=!initial_thread;
@@ -2026,7 +2033,7 @@ void WindowsServices::enter_callback(GuestState& state, GuestMemory& memory) {
     if (x86_) {
         const auto sp=callback_stack::entry(frame,true);
         memory.check(GuestAddress{sp},(call.arguments.size()-call.x86_register_arguments+static_cast<unsigned>(std::popcount(call.wide_arguments))+1)*4,Access::Write);
-        memory.store(GuestAddress{sp},32,callback_return_.value);
+        memory.store(GuestAddress{sp},32,callback_return_sites::site(true,callback_return_sites::Kind::Callback,callback_return_.value));
         std::uint64_t at=sp+4;
         for(std::size_t i=call.x86_register_arguments;i<call.arguments.size();++i){const bool wide=(call.wide_arguments&(1U<<i))!=0;memory.store(GuestAddress{at},wide?64:32,call.arguments[i]);at+=wide?8:4;}
         state=frame.saved;
@@ -2037,7 +2044,7 @@ void WindowsServices::enter_callback(GuestState& state, GuestMemory& memory) {
     }
     const auto sp=callback_stack::entry(frame,false);
     memory.check(GuestAddress{sp}, 168, Access::Write);
-    memory.store(GuestAddress{sp}, 64, callback_return_.value);
+    memory.store(GuestAddress{sp}, 64, callback_return_sites::site(false,callback_return_sites::Kind::Callback,callback_return_.value));
     // 先完成可能失敗的客體寫入，再提交暫存器；保留 fault 時原狀態，
     // 同時避免每次 x64 callback 將完整 GuestState 複製兩遍。
     for (std::size_t i = 4; i < call.arguments.size(); ++i)
@@ -2492,6 +2499,11 @@ std::optional<std::uint32_t> WindowsServices::resume_callback(GuestState& state,
         const auto& dispatch=exceptions_.stack.back();
         state=x86_ ? read_exception_context(memory,dispatch.context,dispatch.original)
                    : read_context(memory,dispatch.context,finished.saved);
+        if(state.reg(Gpr::Rsp)<256 && std::getenv("X64ARM_TRACE_FAULT_MEMORY"))
+            std::fprintf(stderr,"[continue_handler_invalid_stack] thread=%llu code=0x%x context=0x%llx original_rip=0x%llx original_rsp=0x%llx new_rip=0x%llx\n",
+                static_cast<unsigned long long>(threads_.current),dispatch.code,static_cast<unsigned long long>(dispatch.context),
+                static_cast<unsigned long long>(dispatch.original.rip.value),static_cast<unsigned long long>(dispatch.original.reg(Gpr::Rsp)),
+                static_cast<unsigned long long>(state.rip.value));
         resume_api_exception_boundary(state,dispatch);
         exceptions_.stack.pop_back();sync_msvc_uncaught(memory);return std::nullopt;
     }
@@ -2508,6 +2520,8 @@ std::optional<std::uint32_t> WindowsServices::resume_callback(GuestState& state,
 }
 std::optional<std::uint32_t> WindowsServices::finish_process(GuestState& state, GuestMemory& memory, std::uint32_t code) {
     if(code && code!=0xc0000409U)report_crt_fast_fail(state,memory,"ExitProcess"); // 非 0 自行結束：回溯客體堆疊。
+    // 診斷（X64ARM_TRACE_THREAD_LIFE=1）：結束碼 0 也記下發起結束的執行緒與堆疊上的主程式位址；重新進入的結束入口不重複記錄。
+    if(state.rip!=process_exit_retry_)detail::trace_process_exit(state,memory,x86_,runtime_.image.base,runtime_.image.size,threads_.current,code,"ExitProcess");
     // CRT callback 已可能從框架堆疊移除；以獨立入口保存退出碼，不能重跑 callback_return_。
     state.rip = process_exit_retry_; state.reg(Gpr::Rcx) = code;
     if (await_loader(state, memory)) return std::nullopt;

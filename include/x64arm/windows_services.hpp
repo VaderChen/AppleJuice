@@ -1729,6 +1729,8 @@ private:
     void remember_pointer_message(const GuiMessage&);
     void release_pointer_input(std::uint64_t,std::uint64_t);
     std::optional<std::uint32_t> invoke_pointer_input(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> invoke_wintab(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    void deliver_wintab(const struct PointerPacket&,const struct PointerDeviceState&,bool);
     void refresh_raw_input(const std::vector<input::Device>&);
     bool raw_input_injecting_{}; // 正在處理注入（SendInput／自動化）事件：前景判定不看宿主視窗。
     void raw_input_event(const input::Event&);
@@ -2311,6 +2313,7 @@ private:
     std::optional<std::uint32_t> invoke_metafile(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::shared_ptr<RasterSurface> gdi_translated_brush(std::uint64_t brush,std::uint64_t hdc) const;
     std::shared_ptr<RasterSurface> gdi_brush_raster(GuestMemory& memory,std::uint64_t brush,std::uint64_t hdc,GuiDraw& draw);
+    std::shared_ptr<RasterSurface> gdi_blit_pattern(GuestMemory&,std::uint64_t hdc,const GuiDc&,std::uint64_t brush,GuiDraw&);
     std::uint64_t create_pattern_brush(GuestState&,GuestMemory&,GuiBitmap pattern,std::span<const std::uint8_t> bits,
                                        std::uint64_t source,std::optional<std::uint32_t> dib_usage);
     bool raster_draw(GuestMemory&,std::uint64_t dc,GuiDraw&);
@@ -2319,6 +2322,7 @@ private:
     // only 非零時只抽取該 socket 的監看（WSAEnumNetworkEvents）；為零時全量抽取，距上次未滿 X64ARM_NETWORK_PUMP_US 則略過。
     void pump_gui_network(std::uint64_t only=0);
     void enqueue_gui_message(GuiMessage);
+    void enqueue_gui_message(GuiMessage,bool update_cursor);
     void post_gui_quit(std::uint64_t thread,std::uint32_t code);
     void remember_gui_message(GuestMemory&,const GuiMessage&);
     // 游標：控制代碼解析（自訂、被 SetSystemCursor 取代或原生系統游標）、依目前游標重設原生游標、回收動畫幀控制代碼。
@@ -2357,6 +2361,7 @@ private:
     void notify_clipboard(const GuiClipboardNoticeResult* published=nullptr);
     GuiClipboardNoticeResult clipboard_notice(ClipboardNoticeAction,std::uint64_t=0,std::uint64_t=0,std::optional<std::uint64_t> = {});
     void dispatch_clipboard_notifications(GuestState&,GuestMemory&);
+    void update_mouse_tracking(const std::array<std::int32_t,2>& point,bool deliver_hover);
     void pump_mouse_tracking();
     void pump_gui(GuestMemory& memory, bool wait,std::uint64_t wait_ticks=500000);
     void poll_desktop_notifications();
@@ -2526,13 +2531,23 @@ private:
     std::uint64_t shell_image_list(std::uint32_t size);
     bool draw_gui_icon(GuestMemory&,std::uint64_t dc,std::uint64_t icon,std::int32_t x,std::int32_t y,std::uint32_t width,std::uint32_t height,std::uint32_t flags,std::uint64_t brush,std::uint32_t step=0);
     std::uint64_t draw_image_list(GuestMemory&,const GuiImageList&,std::uint32_t index,std::uint64_t dc,std::int32_t x,std::int32_t y,std::uint32_t cx,std::uint32_t cy,
-        std::uint32_t source_x,std::uint32_t source_y,std::uint32_t background,std::uint32_t foreground,std::uint32_t style,std::uint32_t effect=0,std::uint32_t alpha=255);
+        std::uint32_t source_x,std::uint32_t source_y,std::uint32_t background,std::uint32_t foreground,std::uint32_t style,std::uint32_t effect=0,std::uint32_t alpha=255,std::uint32_t rop=0);
+    bool draw_image_list_rop(GuestMemory&,const GuiImageList&,const GuiIcon&,std::uint64_t dc,std::int32_t x,std::int32_t y,
+        std::uint32_t source_x,std::uint32_t source_y,std::uint32_t background,std::uint32_t style,std::uint32_t rop);
     std::vector<GuiWindowCreation> plan_gui_control_children(std::uint64_t handle,bool wide);
     void layout_gui_combo(std::uint64_t handle);
     std::uint64_t write_gui_combo_info(GuestMemory&,std::uint64_t handle,std::uint64_t output);
     std::optional<std::uint32_t> invoke_property_sheet(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> resume_property_sheet(GuestState&,GuestMemory&,const CallbackFrame&,std::uint64_t);
     std::optional<std::uint32_t> advance_property_sheet(GuestState&,GuestMemory&,std::uint64_t,std::uint64_t);
+    std::optional<std::uint32_t> create_property_sheet_window(GuestState&,GuestMemory&,std::uint64_t);
+    std::optional<std::uint64_t> property_sheet_query(GuestMemory&,std::uint64_t,std::uint32_t,std::uint64_t,std::uint64_t);
+    std::u16string property_sheet_text(GuestMemory&,std::uint64_t instance,std::uint64_t text,bool wide);
+    void select_property_page(std::uint64_t sheet,std::size_t index);
+    void set_property_sheet_button(std::uint64_t sheet,std::uint32_t id,std::optional<bool> visible,std::optional<bool> enabled,const std::u16string* text=nullptr);
+    void update_property_wizard_buttons(std::uint64_t sheet);
+    std::array<std::int32_t,4> property_page_rect(std::uint64_t sheet,std::size_t index);
+    void discard_property_sheet(GuestMemory&,const GuestState&,std::uint64_t sheet);
     std::optional<std::uint32_t> invoke_gui_dialog(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> resume_gui_dialog(GuestState&,GuestMemory&,const CallbackFrame&,std::uint64_t);
     std::uint64_t prepare_gui_create_data(GuestMemory&,GuiWindow&,std::vector<std::uint64_t>& scratch,bool wide,std::uint64_t parameter=0,std::optional<std::uint64_t> class_pointer={},std::optional<std::uint64_t> name_pointer={});
@@ -2997,6 +3012,24 @@ private:
     std::optional<std::uint32_t> invoke_properties(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     void release_gui_atom(std::uint16_t atom,const std::shared_ptr<SharedJob>& job={});
     std::optional<std::uint32_t> invoke_activation(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::uint64_t process_activation_context(const GuestMemory&) const;
+    std::uint64_t current_activation_context() const;
+    bool valid_activation_context(const GuestMemory&,std::uint64_t) const;
+    std::uint64_t activation_context_data(const GuestMemory&,std::uint64_t) const;
+    std::uint64_t allocate_activation_context(GuestMemory&,std::uint64_t data,std::uint64_t extra,
+                                              std::uint64_t callback,std::uint64_t callback_context);
+    bool retain_activation_context(GuestMemory&,std::uint64_t);
+    void activation_notification(GuestState&,GuestMemory&,std::uint64_t,unsigned);
+    void release_activation_context(GuestMemory&,GuestState&,std::uint64_t,bool notify=true);
+    void initialize_activation_stack(GuestMemory&,std::uint64_t teb);
+    std::uint64_t activation_stack_address() const;
+    void trim_activation_stack(GuestMemory&,GuestState&,std::size_t keep);
+    void release_activation_stack(GuestMemory&,GuestState&);
+    std::uint64_t create_activation_context(GuestMemory&,std::span<const std::uint8_t>);
+    std::vector<std::uint8_t> activation_manifest_resource(const GuestMemory&,std::uint64_t module,
+                                                          std::uint64_t name,bool wide,int language) const;
+    void initialize_process_activation_context(GuestMemory&);
+    std::optional<std::u16string> activation_module_path(const GuestMemory&,std::u16string_view) const;
     bool intercept_gui_cbt(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> resume_gui_cbt_action(GuestState&,GuestMemory&,const CallbackFrame&,std::uint64_t);
     void cancel_gui_cbt_action(std::uint64_t,GuestMemory&,const GuestState&);

@@ -271,7 +271,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole_stream(GuestState& stat
         }
         if(name=="Read" || name=="Write"){
             const auto count=d(2);if(arg(3))memory.store(GuestAddress{arg(3)},32,0);if(count && !arg(1))return finish(pointer_error);if(!count)return finish(0);
-            if(name=="Read"){const auto bytes=stream.position<size?std::min<std::uint64_t>(count,size-stream.position):0;if(bytes){std::vector<std::uint8_t> buffer(static_cast<std::size_t>(bytes));memory.read(GuestAddress{global->second.address+stream.position},buffer);memory.write(GuestAddress{arg(1)},buffer);}stream.position+=bytes;if(arg(3))memory.store(GuestAddress{arg(3)},32,bytes);return finish(bytes==count?0:1);}
+            if(name=="Read"){
+                const auto bytes=stream.position<size?std::min<std::uint64_t>(count,size-stream.position):0;
+                if(bytes){
+                    std::vector<std::uint8_t> buffer(static_cast<std::size_t>(bytes));
+                    memory.read(GuestAddress{global->second.address+stream.position},buffer);
+                    memory.write(GuestAddress{arg(1)},buffer);
+                }
+                stream.position+=bytes;
+                if(arg(3))memory.store(GuestAddress{arg(3)},32,bytes);
+                // Shell 記憶體串流未讀滿時回傳 S_FALSE；OLE HGLOBAL 透過實際讀取量回報。
+                return finish(stream.storage->shell_memory && bytes<count?1U:0U);
+            }
             if(stream.position>output_limit || count>output_limit-stream.position)return finish(medium_full);std::vector<std::uint8_t> buffer(count);memory.read(GuestAddress{arg(1)},buffer);if(const auto error=resize(*stream.storage,std::max(size,stream.position+count)))return finish(error);
             memory.write(GuestAddress{gui_.global_memory.at(stream.storage->global).address+stream.position},buffer);stream.position+=count;if(arg(3))memory.store(GuestAddress{arg(3)},32,count);return finish(0);
         }
@@ -287,7 +298,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole_stream(GuestState& stat
         if(name=="LockRegion" || name=="UnlockRegion")return finish(0x80030001U);
         if(name=="Commit" || name=="Revert" || name=="Flush")return finish(0); // 直接模式，資料已即時寫入共用 HGLOBAL。
         if(name=="CopyTo"){
-            if(!arg(1))return finish(pointer_error);for(unsigned i=3;i<5;++i)if(arg(i))memory.store(GuestAddress{arg(i)},64,0);const auto count=stream.position<size?std::min(arg(2),size-stream.position):0;if(!count)return finish(0);
+            if(!arg(1))return finish(pointer_error);
+            for(unsigned i=3;i<5;++i)if(arg(i))memory.store(GuestAddress{arg(i)},64,0);
+            const auto requested=arg(2);
+            const auto count=stream.position<size?std::min(requested,size-stream.position):0;
+            if(!count)return finish(requested && stream.storage->shell_memory?1U:0U);
             const auto table=memory.load(GuestAddress{arg(1)},bits),write=memory.load(GuestAddress{table+4*unit},bits);if(!handles(GuestAddress{write}))memory.check(GuestAddress{write},1,Access::Execute);
             const auto scratch=allocate_heap(memory,count+32);if(!scratch)return finish(out_of_memory);try{memory.store(GuestAddress{scratch},64,count);memory.store(GuestAddress{scratch+8},64,arg(4));memory.store(GuestAddress{scratch+16},32,0);std::vector<std::uint8_t> data(static_cast<std::size_t>(count));memory.read(GuestAddress{global->second.address+stream.position},data);memory.write(GuestAddress{scratch+32},data);stream.position+=count;if(arg(3))memory.store(GuestAddress{arg(3)},64,count);start_callbacks(state,memory,{{write,{arg(1),scratch+32,count,scratch+16}}},Continuation::OleStreamCopy,scratch);return std::nullopt;}catch(...){(void)free_heap(memory,scratch,state);throw;}
         }

@@ -119,15 +119,20 @@ void WindowsServices::post_gui_quit(std::uint64_t thread,std::uint32_t code){
     enqueue_gui_message(std::move(message));
 }
 void WindowsServices::enqueue_gui_message(GuiMessage message) {
+    enqueue_gui_message(std::move(message),true);
+}
+void WindowsServices::enqueue_gui_message(GuiMessage message,bool update_cursor) {
     detail::peek_idle_invalidate(); // worker 的 PeekMessage 空閒快取：有新訊息入列即作廢
     if(message.queue_priority==1 && !message.input_order)message.input_order=gui_.next_input_order++;
     if(!message.injected)message.queued_time=static_cast<std::uint32_t>(runtime_.clock_ticks/10000);
-    if(message.has_point && message.screen_point)gui_.pointer_position=message.point;
-    else if(message.has_point && message.message>=0x200 && message.message<=0x20e && message.message!=0x20a && message.message!=0x20e){
-        const auto origin=gui_client_origin(gui_,message.window);
-        for(unsigned i=0;i<2;++i)gui_.pointer_position[i]=static_cast<std::int32_t>(std::clamp<std::int64_t>(origin[i]+message.point[i],INT32_MIN,INT32_MAX));
-    }else if(!message.injected && native_gui_)if(const auto position=native_gui_->cursor_position())gui_.pointer_position=*position;
-    message.queued_cursor=gui_.pointer_position;
+    if(update_cursor){
+        if(message.has_point && message.screen_point)gui_.pointer_position=message.point;
+        else if(message.has_point && message.message>=0x200 && message.message<=0x20e && message.message!=0x20a && message.message!=0x20e){
+            const auto origin=gui_client_origin(gui_,message.window);
+            for(unsigned i=0;i<2;++i)gui_.pointer_position[i]=static_cast<std::int32_t>(std::clamp<std::int64_t>(origin[i]+message.point[i],INT32_MIN,INT32_MAX));
+        }else if(!message.injected && native_gui_)if(const auto position=native_gui_->cursor_position())gui_.pointer_position=*position;
+        message.queued_cursor=gui_.pointer_position;
+    }
     trace_gui_input(trace_services_,"enqueue",message,threads_.current,runtime_.clock_ticks);
     // 滑鼠先經過可重入的 NCHITTEST／MOUSEACTIVATE；較晚的鍵盤已入列時，
     // 仍須將較早的滑鼠放回原順序，否則放開會被按鍵超越，拖曳尚未結束。
@@ -351,17 +356,27 @@ void WindowsServices::refresh_clipboard(bool local){
 void WindowsServices::pump_mouse_tracking(){
     if(gui_.mouse_tracking.empty())return;
     if(native_gui_)if(const auto point=native_gui_->cursor_position())gui_.pointer_position=*point;
-    const auto point=gui_.pointer_position;const auto hit=gui_mouse_hit(gui_,point[0],point[1],gui_.input_desktop);
+    update_mouse_tracking(gui_.pointer_position,true);
+}
+void WindowsServices::update_mouse_tracking(const std::array<std::int32_t,2>& point,bool deliver_hover){
+    if(gui_.mouse_tracking.empty())return;
+    const auto hit=gui_mouse_hit(gui_,point[0],point[1],gui_.input_desktop);
     for(auto it=gui_.mouse_tracking.begin();it!=gui_.mouse_tracking.end();){auto& track=it->second;const bool nonclient=(track.flags&16)!=0;
         const auto found=gui_.windows.find(track.window);if(found==gui_.windows.end()){it=gui_.mouse_tracking.erase(it);continue;}
-        const auto notify=[&](unsigned message,std::uint64_t wp,std::uint64_t lp){GuiMessage event{track.window,wp,lp,message};event.thread=it->first;event.queue_priority=1;event.modifiers=((gui_.async_keyboard[16]&128)?1U:0U)|((gui_.async_keyboard[17]&128)?2U:0U)|((gui_.async_keyboard[18]&128)?4U:0U);enqueue_gui_message(std::move(event));};
+        const auto notify=[&](unsigned message,std::uint64_t wp,std::uint64_t lp){
+            GuiMessage event{track.window,wp,lp,message};
+            event.thread=it->first;event.queue_priority=1;
+            event.modifiers=((gui_.async_keyboard[16]&128)?1U:0U)|((gui_.async_keyboard[17]&128)?2U:0U)|((gui_.async_keyboard[18]&128)?4U:0U);
+            event.queued_cursor=point;
+            enqueue_gui_message(std::move(event),false);
+        };
         if(hit.first!=track.window || ((hit.second!=1)!=nonclient)){
             if(track.flags&2)notify(nonclient?0x2a2:0x2a3,0,0);it=gui_.mouse_tracking.erase(it);continue;
         }
         if(track.flags&1){const auto dx=static_cast<std::int64_t>(point[0])-track.anchor[0],dy=static_cast<std::int64_t>(point[1])-track.anchor[1];
             const auto half_x=std::max<std::int64_t>(1,gui_.mouse_hover_width/2),half_y=std::max<std::int64_t>(1,gui_.mouse_hover_height/2);
             if(dx< -half_x || dx>=half_x || dy< -half_y || dy>=half_y){track.anchor=point;track.deadline=runtime_.clock_ticks+std::uint64_t{track.hover_time}*10000;}
-            if(runtime_.clock_ticks>=track.deadline){const auto origin=nonclient?std::array<std::int64_t,2>{}:gui_client_origin(gui_,track.window);const auto position=static_cast<std::uint16_t>(point[0]-origin[0])|(std::uint64_t{static_cast<std::uint16_t>(point[1]-origin[1])}<<16);
+            if(deliver_hover && runtime_.clock_ticks>=track.deadline){const auto origin=nonclient?std::array<std::int64_t,2>{}:gui_client_origin(gui_,track.window);const auto position=static_cast<std::uint16_t>(point[0]-origin[0])|(std::uint64_t{static_cast<std::uint16_t>(point[1]-origin[1])}<<16);
                 const auto keys=((gui_.async_keyboard[1]&128)?1U:0U)|((gui_.async_keyboard[2]&128)?2U:0U)|((gui_.async_keyboard[16]&128)?4U:0U)|((gui_.async_keyboard[17]&128)?8U:0U)|((gui_.async_keyboard[4]&128)?16U:0U)|((gui_.async_keyboard[5]&128)?32U:0U)|((gui_.async_keyboard[6]&128)?64U:0U);
                 notify(nonclient?0x2a0:0x2a1,nonclient?hit.second:keys,position);track.flags&=~1U;}
         }
@@ -531,6 +546,11 @@ void WindowsServices::pump_gui(GuestMemory& memory, bool wait,std::uint64_t wait
         const auto found = gui_.windows.find(msg.window); if (found == gui_.windows.end()) continue;
         auto& w=found->second;if(w.desktop_object!=gui_.input_desktop)continue;
         if(msg.message>=0xa0 && msg.message<=0xad){
+            if(msg.message==0xa0 && !gui_.mouse_tracking.empty()){
+                const auto point=msg.has_point && msg.screen_point?msg.point:
+                    std::array<std::int32_t,2>{static_cast<std::int16_t>(msg.lparam),static_cast<std::int16_t>(msg.lparam>>16)};
+                update_mouse_tracking(point,false);
+            }
             if(!msg.injected)msg.queued_time=static_cast<std::uint32_t>(runtime_.clock_ticks/10000);
             classify_gui_click(memory,msg,static_cast<std::int32_t>(msg.wparam));
         }
@@ -646,8 +666,11 @@ void WindowsServices::destroy_window(GuestState& state, GuestMemory& memory, std
     if (window.destroying) { complete_call(state,memory,0); return; }
     window.destroying = true;
     std::vector<GuestCallback> callbacks;
-    if(window.mdi_child)if(const auto parent=gui_.windows.find(window.parent);parent!=gui_.windows.end() && parent->second.mdi && !parent->second.destroying && parent->second.mdi->active==handle)
-        callbacks=activate_mdi(window.parent,next_mdi_child(window.parent,handle,false),memory);
+    // 銷毀作用中的 MDI 子視窗前先交棒；沒有其他可用子視窗時通知它停用（啟用對象為空），應用程式藉此還原框架選單。
+    if(window.mdi_child)if(const auto parent=gui_.windows.find(window.parent);parent!=gui_.windows.end() && parent->second.mdi && !parent->second.destroying && parent->second.mdi->active==handle) {
+        const auto next=next_mdi_child(window.parent,handle,false);
+        callbacks=activate_mdi(window.parent,next==handle?0:next,memory);
+    }
     if(gui_.clipboard_owner==handle && !gui_.clipboard_ole_object && std::any_of(gui_.clipboard.begin(),gui_.clipboard.end(),[](const auto& entry){return !entry.second;}))
         callbacks.push_back({resolve("user32.dll","SendMessageW").value,{handle,0x306,0,0}});
     append_window_event(callbacks,handle,WindowObjectEvent::Destroy);
@@ -1050,6 +1073,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, Gues
                     if(gui_message_matches(*it,threads_.current,arg(1),dword(2),dword(3)) && selected(*it) &&
                        (found==gui_.queue.end() || gui_retrieval_priority(it->queue_priority)<gui_retrieval_priority(found->queue_priority)))found=it;
                 if (found != gui_.queue.end()) {
+                    // 協調者本地的 Peek／GetMessage：取出訊息後要執行 GETMESSAGE hook（WM_QUEUESYNC 另有 CBT hook），回呼不能在本地啟動。
+                    // 在改動佇列與輸入狀態前交回完整路徑重做；沒有符合的訊息時 Windows 不呼叫這些 hook，照常本地完成（見 run_plain_local）。
+                    if(local_plain_service_ && std::any_of(gui_.hooks.begin(),gui_.hooks.end(),[](const auto& item){return item.second.type==3 || item.second.type==5;}))
+                        throw LocalServiceRefused{};
                     if(remove){
                         consume_gui_input(*found);consume_shell_message(*found);
                     }

@@ -1,4 +1,5 @@
 #include "kernel_clock_layout.h"
+#include "visible_processors.hpp"
 #include "x64arm/windows_version.hpp"
 #include "fsrtl_mcb_guest.hpp"
 #include "ndis_buffers_guest.hpp"
@@ -893,7 +894,7 @@ std::vector<std::uint8_t> WindowsServices::physical_memory_snapshot(std::uint64_
     std::vector<std::uint8_t> bytes(size,0xff);
     static thread_local std::vector<std::uint8_t> bios;bios.assign(0x20000,0);
     const auto info=filesystem_.information("C:\\");
-    const auto raw=virtual_firmware::smbios(memory.processor_count(),installed_physical_memory(memory),info.metadata.id^(info.metadata.device<<32),guest_processor_information(memory));
+    const auto raw=virtual_firmware::smbios(memory.processor_count(),installed_physical_memory(memory),info.metadata.id^(info.metadata.device<<32),guest_processor_information(memory),visible_processors(runtime_.processor_count,x86_).slots);
     if(raw.size()>8 && raw.size()-8<=0x10000){
         const auto table=std::span(raw).subspan(8);const std::uint64_t table_address=0xe0000,entry=0xf0000;
         std::copy(table.begin(),table.end(),bios.begin());

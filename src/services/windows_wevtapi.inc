@@ -381,5 +381,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_wevtapi(GuestState& state,G
             result=1;
         }else throw HostCallFault("未知的 wevtapi 服務："+std::string(symbol));
     }catch(const EventError& error){last_error_=error.code;result=0;}catch(const MemoryFault&){last_error_=998;result=0;}catch(const std::bad_alloc&){last_error_=8;result=0;}
+    // 診斷：X64ARM_TRACE_EVT=1 印出每次 wevtapi 呼叫的結果；訂閱與查詢另印通道、XPath 與旗標。
+    static const bool trace=[]{const auto* value=std::getenv("X64ARM_TRACE_EVT");return value && *value=='1';}();
+    if(trace){
+        const auto text=[&](std::uint64_t pointer)->std::string{
+            if(!pointer)return "(null)";
+            try{return utf16_to_utf8(read_utf16(memory,GuestAddress{pointer},4096));}catch(...){return "(無法讀取)";}
+        };
+        std::string detail;
+        if(symbol=="EvtSubscribe")detail=" channel="+text(arg(2))+" query="+text(arg(3))+" flags=0x"+std::to_string(static_cast<std::uint32_t>(arg(7)))+(arg(1)?" signal":"")+(arg(6)?" callback":"");
+        else if(symbol=="EvtQuery")detail=" path="+text(arg(1))+" query="+text(arg(2))+" flags=0x"+std::to_string(static_cast<std::uint32_t>(arg(3)));
+        std::fprintf(stderr,"[evt] %.*s a0=%llx result=%llx error=%u%s\n",static_cast<int>(symbol.size()),symbol.data(),
+                     static_cast<unsigned long long>(arg(0)),static_cast<unsigned long long>(result),result?0U:last_error_,detail.c_str());
+    }
     arg.return_to(state,result);return std::nullopt;
 }

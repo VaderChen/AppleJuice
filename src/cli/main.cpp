@@ -2,11 +2,15 @@
 #include "engine_bundle.hpp"
 #include "apflg_probe.hpp"
 #include "../platform/host_file_limit.hpp"
+#include "../services/builtin_pe_images.hpp"
 #include "x64arm/native_application.hpp"
 #if !defined(_WIN32)
 #include <unistd.h>
 #include <sys/stat.h>
 #include <cerrno>
+#endif
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
 #endif
 #include "x64arm/gpu_memory.hpp"
 #include "x64arm/resource_usage.hpp"
@@ -16,6 +20,7 @@
 #include "x64arm/api_audit.hpp"
 #include <csignal>
 #include "backend_policy.hpp"
+#include "program_compatibility.hpp"
 #include "x64arm/platform.hpp"
 #include "x64arm/aot_engine.hpp"
 #include "x64arm/cross_architecture.hpp"
@@ -114,6 +119,19 @@ unsigned compiler_worker_count(){
         count=static_cast<unsigned>(workers);
     }
     return count;
+}
+// 共享轉譯快取的程序映射預算（核心預設 2048 MB）依實體記憶體決定：RAM／16，夾在 2048～8192 MB。配額以每個區段的整段容量計，
+// 大型遊戲 EXE 兩種政策就占約 1.15 GB：Forza Horizon 6 在 2048 MB 時 25 個 DLL（Steam 覆蓋層、PlayFab、Streamline、保護層第二政策）
+// 拿不到區段、每次重編；64 GiB 主機用 4096 MB 後開機編譯少 1.0～1.5 秒、交錯四輪 MuThread 都較早。16／32 GiB 主機維持 2048。
+// 每映像上限仍為 512 MiB（預算一半以上時不影響區段名稱），只有實際寫入的頁占用實體記憶體。明確設定 X64ARM_AOT_MEMORY_CACHE_BUDGET_MB 時沿用。
+void default_memory_cache_budget(){
+    if(std::getenv("X64ARM_AOT_MEMORY_CACHE_BUDGET_MB"))return;
+#if defined(__APPLE__)
+    std::uint64_t bytes=0;std::size_t size=sizeof bytes;
+    if(::sysctlbyname("hw.memsize",&bytes,&size,nullptr,0)!=0 || size!=sizeof bytes || !bytes)return;
+    const auto megabytes=std::clamp<std::uint64_t>((bytes>>20)/16,2048,8192);
+    if(megabytes>2048)::setenv("X64ARM_AOT_MEMORY_CACHE_BUDGET_MB",std::to_string(megabytes).c_str(),1);
+#endif
 }
 bool equal_result(const ExecutionResult& a, const ExecutionResult& b) {
     return a.reason == b.reason && a.completed == b.completed && a.rip == b.rip && a.exit_code == b.exit_code &&
@@ -411,6 +429,7 @@ ExecutionResult execute_module(GuestState& state,GuestMemory& memory,RunOptions 
                                const std::filesystem::path& dump,std::ostream& diagnostics,const std::filesystem::path& source){
     const auto workers=compiler_worker_count();
     if(!std::getenv("X64ARM_JIT_COMPILER_WORKERS"))::setenv("X64ARM_JIT_COMPILER_WORKERS",std::to_string(workers).c_str(),1);
+    default_memory_cache_budget();
     diagnostics<<"aot_compiler_workers="<<(std::getenv("X64ARM_AOT_BACKGROUND_COMPILE")?std::getenv("X64ARM_AOT_BACKGROUND_COMPILE"):std::getenv("X64ARM_JIT_COMPILER_WORKERS"))<<'\n';
     AotEngine engine;ExecutionResult result;std::uint64_t completed=0;
     const auto* setting=std::getenv("X64ARM_AOT_PERSISTENT");
@@ -722,6 +741,7 @@ int main(int argc, char** argv) {
         std::optional<std::array<std::uint64_t,3>> startup_handles;bool startup_suspended=false,startup_detached=false,ignore_ctrl_c=false;std::uint64_t console_identity=0;std::uint32_t console_group=0;ProcessStartupData startup_data;
         bool native_gui = false, live_stdio = false, host_clock = false;
         std::optional<std::array<std::uint64_t,3>> process_image_source;
+        std::span<const std::uint8_t> builtin_program;
         std::set<std::string_view> seen;
         for (int i = 3; i < argc; i += 2) {
             const std::string_view option = argv[i];
@@ -776,6 +796,13 @@ int main(int argc, char** argv) {
                 const auto first=value.find(':'),last=value.rfind(':');
                 if(command!="run-pe" || first==value.npos || last==first)throw std::invalid_argument("程序映像快照格式無效");
                 process_image_source=std::array{number(value.substr(0,first)),number(value.substr(first+1,last-first-1)),number(value.substr(last+1))};
+            }
+            else if(option=="--process-builtin-program"){
+                const bool x86=value.starts_with("x86:");
+                if(command!="run-pe" || (!x86 && !value.starts_with("x64:")))
+                    throw std::invalid_argument("內建程序映像架構無效");
+                builtin_program=detail::builtin_program_bytes(value.substr(4),x86);
+                if(builtin_program.empty())throw std::invalid_argument("找不到內建程序映像");
             }
             else if(option=="--process-detached"){if(command!="run-pe" || value!="1")throw std::invalid_argument("子程序 console 分離參數無效");startup_detached=true;}
             else if(option=="--process-console-id"){if(command!="run-pe")throw std::invalid_argument("console 身分只供子程序使用");console_identity=number(value);}
@@ -848,6 +875,30 @@ int main(int argc, char** argv) {
         if(processor_count>1 && (command!="run-pe" || !jit || !host_clock))throw std::invalid_argument("多核心需要 run-pe、JIT 與 --clock host");
         // run-pe 預設以宿主硬體時鐘計時；compare／inspect 與 raw 仍維持可重現的 virtual 時鐘。
         if (!seen.contains("--clock") && command=="run-pe") host_clock = true;
+        // 個別程式核心數（program_compatibility.hpp）：受影響的程式改用指定的 vCPU 數（不超過宿主實體核心數），
+        // 並在需要時回報較多的邏輯處理器（X64ARM_GUEST_LOGICAL_PROCESSORS，明確設定時以設定為準；子程序沿用）。
+        // 父程序（例如 Steam）傳下的 affinity 若是原核心數的完整遮罩，改為新核心數的完整遮罩；其他遮罩只保留新核心數內的位元。
+        if(command=="run-pe" && jit && host_clock && argc>=3){
+            if(const auto* program=cli::find_program_compatibility(argv[2]); program && program->processors){
+                const auto full_mask=[](unsigned count){return count>=64?~std::uint64_t{0}:(std::uint64_t{1}<<count)-1;};
+                const auto previous=full_mask(processor_count);
+                processor_count=std::min<unsigned>(program->processors,static_cast<unsigned>(host_physical_processors()));
+                if(process_affinity){ // 0＝未指定（全部核心）
+                    if(process_affinity==previous || !(process_affinity&full_mask(processor_count)))process_affinity=full_mask(processor_count);
+                    else process_affinity&=full_mask(processor_count);
+                }
+                if(program->visible_processors>processor_count){
+                    const auto* requested=std::getenv("X64ARM_GUEST_LOGICAL_PROCESSORS");
+                    if(!requested || !*requested)::setenv("X64ARM_GUEST_LOGICAL_PROCESSORS",std::to_string(program->visible_processors).c_str(),1);
+                }
+                if(program->smc_rate){
+                    const auto* requested=std::getenv("X64ARM_AOT_SMC_RATE");
+                    if(!requested || !*requested)::setenv("X64ARM_AOT_SMC_RATE",std::to_string(program->smc_rate).c_str(),1);
+                }
+                std::clog<<"program_compatibility processors="<<processor_count<<" visible="<<std::max(program->visible_processors,processor_count)
+                         <<" smc_rate="<<(program->smc_rate?program->smc_rate:64U)<<'\n';
+            }
+        }
         if (host_clock && (comparison || inspection)) throw std::invalid_argument("--clock host 僅用於 run-pe；compare 需要可重現的 virtual 時鐘");
         if(live_stdio && (comparison || inspection || !stdin_file.empty()))throw std::invalid_argument("--stdio live 僅用於執行，不能與 compare、inspect 或 --stdin-file 併用");
         if (host_files.supported)
@@ -857,17 +908,20 @@ int main(int argc, char** argv) {
                     <<"apflg enabled="<<hardware_apflg_enabled()<<'\n';diagnostics->flush();
         if(pe_options.no_initial_thread!=process_image_source.has_value() || (pe_options.no_initial_thread && startup_suspended))
             throw std::invalid_argument("零執行緒程序需要映像快照，且不可同時暫停初始執行緒");
-        auto pe_bytes = process_image_source?read_process_image(*process_image_source):(command == "run-pe" || inspection || comparison) ?
+        const bool embedded=!builtin_program.empty();
+        if(embedded && (process_image_source || !startup_suspended || !seen.contains("--process-result-fd")))
+            throw std::invalid_argument("內建程序映像僅供正常子程序啟動");
+        auto pe_bytes = process_image_source?read_process_image(*process_image_source):!embedded && (command == "run-pe" || inspection || comparison) ?
             read_pe_snapshot(argv[2],comparison?GuestMemory::capacity_limit:std::size_t{2}*1024*1024*1024) : PeFileBytes{};
-        auto raw_bytes = pe_bytes ? std::vector<std::uint8_t>{} : read_raw_file(argv[2]);
-        auto bytes = pe_bytes ? std::span<const std::uint8_t>{*pe_bytes} : std::span<const std::uint8_t>{raw_bytes};
+        auto raw_bytes = (pe_bytes || embedded) ? std::vector<std::uint8_t>{} : read_raw_file(argv[2]);
+        auto bytes = embedded?builtin_program:pe_bytes?std::span<const std::uint8_t>{*pe_bytes}:std::span<const std::uint8_t>{raw_bytes};
         const auto release_source = [&] {
             // 載入器已持有映像及匯入資料；不把完整來源（含未映射 overlay）留到客體退出。
             // 僅釋放 CLI 的引用，仍由既有有界 PE 快取決定可重用快照的生命週期。
             bytes={};pe_bytes.reset();std::vector<std::uint8_t>{}.swap(raw_bytes);
         };
         const bool child_jit = jit;
-        if (command == "run-pe" && !process_image_source) {
+        if (command == "run-pe" && !process_image_source && !embedded) {
             const auto* image = std::getenv("X64ARM_DIAGNOSTIC_SERVICE_IMAGE");
             const auto* trace = std::getenv("X64ARM_DIAGNOSTIC_SERVICES");
             if (image && *image && trace && *trace) {
@@ -878,7 +932,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (command == "run-pe" && jit && !process_image_source) {
+        if (command == "run-pe" && jit && !process_image_source && !embedded) {
             // 讓 Steam 照常建立遊戲程序與繼承控制代碼，只對指定的磁碟映像做直譯對照。
             if (const auto* image = std::getenv("X64ARM_DIAGNOSTIC_INTERPRETER_IMAGE"); image && *image) {
                 std::error_code error;
@@ -892,7 +946,7 @@ int main(int argc, char** argv) {
         if (pe) {
             for (const auto option : {"--load-address", "--entry", "--stack-address", "--stack-size"})
                 if (seen.contains(option)) throw std::invalid_argument(std::string("PE 不接受 raw 選項：") + option);
-            if(process_image_source)pe_options.guest_image_path=utf8_to_utf16(argv[2]);
+            if(process_image_source || embedded)pe_options.guest_image_path=utf8_to_utf16(argv[2]);
             else pe_options.executable_path=argv[2];
             pe_options.primary_token_descriptor=process_token_descriptor;
             pe_options.defer_imports=startup_suspended || pe_options.no_initial_thread;

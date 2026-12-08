@@ -6,6 +6,10 @@
 namespace x64arm::metal_gl {
 using Vec=std::array<float,4>;
 using Matrix=std::array<float,16>;
+inline constexpr Vec clamp_rgba(Vec value){
+    for(auto& component:value)component=std::clamp(component,0.F,1.F);
+    return value;
+}
 inline Vec transform(const Matrix& m,const Vec& v){
     Vec result{};
     for(unsigned r=0;r<4;++r)for(unsigned c=0;c<4;++c)result[r]+=m[c*4+r]*v[c];
@@ -27,6 +31,19 @@ inline Matrix normal_matrix(const Matrix& m){
     Matrix result{};for(unsigned r=0;r<4;++r)for(unsigned c=0;c<4;++c)result[c*4+r]=static_cast<float>(rows[c][r+4]);
     return result;
 }
+inline constexpr unsigned gl_rescale_normal=0x803a;
+inline float normal_rescale(const Matrix& inverse_transpose){
+    const auto length=std::hypot(inverse_transpose[8],inverse_transpose[9],inverse_transpose[10]);
+    return length>0 ? 1.F/length : 1.F;
+}
+inline Matrix fixed_normal_matrix(const Matrix& modelview,bool rescale){
+    auto result=normal_matrix(modelview);
+    if(rescale){
+        const auto scale=normal_rescale(result);
+        for(auto& component:result)component*=scale;
+    }
+    return result;
+}
 struct Material {
     Vec ambient{.2F,.2F,.2F,1},diffuse{.8F,.8F,.8F,1},specular{0,0,0,1},emission{0,0,0,1},shininess{};
     Vec indexes{0,1,1,0};
@@ -39,7 +56,8 @@ struct Light {
 // fixed_gl.metal 的 light_vertex 在 CPU 端的同式實作（回饋模式要回傳光照後的頂點顏色）：lights[8] 為光照模型
 // （ambient＝全域環境光、spot.x＝區域觀察者、spot.z＝分離鏡面色），mask 為啟用的光源位元；回傳主色，分離鏡面時鏡面項不計入。
 inline Vec light_vertex(const Vec& vertex_normal,const Vec& ambient,const Vec& diffuse_color,const Vec& specular_color,const Vec& emission,float shininess,
-                        const Vec& eye,const Matrix& normal,const std::array<Light,9>& lights,bool normalize,unsigned mask){
+                        const Vec& eye,const Matrix& normal,const std::array<Light,9>& lights,bool normalize,unsigned mask,
+                        bool clamp,Vec* secondary=nullptr){
     const auto unit=[](std::array<float,3> v){const float n=std::sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]);if(n>0)for(auto& c:v)c/=n;else v={0,0,0};return v;};
     const auto dot=[](const std::array<float,3>& a,const std::array<float,3>& b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];};
     const auto transformed=transform(normal,{vertex_normal[0],vertex_normal[1],vertex_normal[2],0});std::array<float,3> n{transformed[0],transformed[1],transformed[2]};if(normalize)n=unit(n);
@@ -58,7 +76,9 @@ inline Vec light_vertex(const Vec& vertex_normal,const Vec& ambient,const Vec& d
         for(unsigned c=0;c<3;++c){color[c]+=attenuation*(ambient[c]*light.ambient[c]+diffuse*diffuse_color[c]*light.diffuse[c]);specular_sum[c]+=attenuation*specular*specular_color[c]*light.specular[c];}
     }
     if(model.spot[2]==0)for(unsigned c=0;c<3;++c)color[c]+=specular_sum[c];
-    return {std::clamp(color[0],0.F,1.F),std::clamp(color[1],0.F,1.F),std::clamp(color[2],0.F,1.F),std::clamp(diffuse_color[3],0.F,1.F)};
+    else if(secondary)for(unsigned c=0;c<3;++c)(*secondary)[c]=clamp?std::clamp(specular_sum[c],0.F,1.F):specular_sum[c];
+    const Vec result{color[0],color[1],color[2],diffuse_color[3]};
+    return clamp?clamp_rgba(result):result;
 }
 inline std::array<Light,8> default_lights(){std::array<Light,8> lights;lights[0].diffuse=lights[0].specular={1,1,1,1};return lights;}
 inline bool lighting_cap(unsigned cap){return cap==0xb50 || cap==0xb57 || cap==0xba1 || (cap>=0x4000 && cap<=0x4007);}

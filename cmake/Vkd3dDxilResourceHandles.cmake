@@ -80,7 +80,7 @@ static void sm6_parser_emit_dx_annotate_handle(struct sm6_parser *sm6, enum dx_i
 {
     const struct sm6_descriptor_info *d = operands[0]->u.handle.d;
     const unsigned int *properties = operands[1]->u.constant.immconst.immconst_u32;
-    unsigned int kind = properties[0] & 0xff, expected = 0, count, samples;
+    unsigned int kind = properties[0] & 0xff, expected = 0, mask = 0xf000, count, samples;
     struct sm6_value *dst = sm6_parser_get_current_value(sm6);
 
     if (!d && operands[0]->u.handle.heap)
@@ -95,12 +95,14 @@ static void sm6_parser_emit_dx_annotate_handle(struct sm6_parser *sm6, enum dx_i
         expected = 0x1000;
         if (d->declaration_flags & VKD3DSUF_RASTERISER_ORDERED_VIEW) expected |= 0x2000;
         if (d->declaration_flags & VKD3DSUF_GLOBALLY_COHERENT) expected |= 0x4000;
-        if (d->declaration_flags & VKD3DSUF_ORDER_PRESERVING_COUNTER) expected |= 0x8000;
+        /* HasCounter（0x8000）：DXC 不一定在每個 annotated handle 都設定（例如只做讀寫的 handle），
+         * counter 宣告以 metadata 為準，UAV 不比對此位元。 */
+        mask = 0x7000;
     }
     else if (d->type == VKD3D_SHADER_DESCRIPTOR_TYPE_SAMPLER
             && (d->declaration_flags & VKD3DSI_SAMPLER_COMPARISON_MODE))
         expected = 0x8000;
-    if ((properties[0] & 0xf000) != expected)
+    if ((properties[0] & mask) != expected)
         goto invalid;
     if (kind >= RESOURCE_KIND_TEXTURE1D && kind <= RESOURCE_KIND_TYPEDBUFFER)
     {

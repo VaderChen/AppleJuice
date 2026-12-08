@@ -1,5 +1,8 @@
 // MF 與 RTWorkQ 共用同一個程序平台，各自配對啟停。只有完整的 MF 啟動會持有網路參照。
-if(name=="MFStartup" || name=="MFShutdown" || name=="RtwqStartup" || name=="RtwqShutdown" ||
+if(name=="MFGetPrivateWorkqueues"){
+    require(arg(0)!=0);
+    put(arg(0),bridge.legacy_private_work_queues);
+}else if(name=="MFStartup" || name=="MFShutdown" || name=="RtwqStartup" || name=="RtwqShutdown" ||
    name=="RtwqRegisterPlatformEvents" || name=="RtwqUnregisterPlatformEvents" ||
    name=="PlatformEvent" || name=="PlatformEventDone" || name=="PlatformDrain" || name=="PlatformStop"){
     const auto notify=[&](unsigned slot){
@@ -28,9 +31,14 @@ if(name=="MFStartup" || name=="MFShutdown" || name=="RtwqStartup" || name=="Rtwq
             release(pending);
         }
         bridge.joins.clear();
+        if(bridge.legacy_io_port){
+            (void)nested_service(state,memory,"kernel32.dll","CloseHandle",{bridge.legacy_io_port});
+            bridge.legacy_io_port=0;
+        }
         bridge.deadlines.clear();
         refresh_work_deadlines();
         bridge.long_running_queues.clear();
+        bridge.blocked_work_items.clear();
         bridge.shared_queues.clear();
         bridge.queues.clear();
         bridge.platform={};
@@ -98,7 +106,27 @@ if(name=="MFStartup" || name=="MFShutdown" || name=="RtwqStartup" || name=="Rtwq
             require(d(0)==0x20070U || d(0)==0x10070U,0xc00d36e3U);
             require(d(1)<=1);
             require(bridge.startups.size()<65536 && (d(1) || runtime_.network.startups<UINT32_MAX),0x8007000eU);
+            // RT\AssignQueues 在成功啟動後鎖定為真，媒體平台關閉後也保留程序的設定。
+            const auto assign_queues=[&]{
+                auto& registry=runtime_.registry;
+                const auto file=runtime_.network.external_io?registry_file_:std::filesystem::path{};
+                RegistryTransaction transaction(registry,file,&registry_store_cache_,true);
+                if(transaction.error)return false;
+                try{
+                    const auto machine=registry_security_handle(0x80000002U,0x20019U).first;
+                    const auto path=registry_view_path(machine+u"\\software\\microsoft\\windows media foundation\\rt",registry_view(0,x86_));
+                    const auto key=registry.keys.find(path);
+                    if(key==registry.keys.end())return false;
+                    (void)registry_security_access(path,0x20019U);
+                    const auto value=key->second.find(u"assignqueues");
+                    return value!=key->second.end() && value->second.type==4 && value->second.bytes.size()==4 &&
+                        std::ranges::any_of(value->second.bytes,[](auto byte){return byte!=0;});
+                }catch(const SecurityDescriptorError&){return false;}
+            };
+            const bool private_queues=bridge.legacy_private_work_queues || assign_queues();
             bridge.startups.push_back(d(1));
+            bridge.startup_version=d(0);
+            bridge.legacy_private_work_queues=private_queues;
             if(!d(1))++runtime_.network.startups;
         }else{
             require(bridge.rt_startups<UINT32_MAX,0x8007000eU);

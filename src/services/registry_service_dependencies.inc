@@ -26,7 +26,11 @@ bool registry_dependent_service(const WindowsServiceDescriptor& service) {
     if(family=="cryptnet.dll" && one_of(name,{"DllRegisterServer","DllUnregisterServer"}))return true;
     if(family=="crypt32.dll" && one_of(name,{"CryptRegisterDefaultOIDFunction","CryptUnregisterDefaultOIDFunction"}))return true;
     if(family=="internal-wasapi" || family=="audioses.dll" || family=="internal-dsound")return false;
-    if(family=="avrt.dll")return one_of(name,{"AvSetMmThreadCharacteristicsA","AvSetMmThreadCharacteristicsW"});
+    // 既有 MMCSS 工作的優先權調整與還原只改執行緒狀態；設定工作、查詢回應度及
+    // AvRt 執行緒排序群組都會讀取 Multimedia\SystemProfile。
+    if(family=="avrt.dll")return !one_of(name,{"AvRevertMmThreadCharacteristics","AvSetMmThreadPriority"});
+    // 自我登錄入口一律寫入登錄，不論所屬家族。
+    if(one_of(name,{"DllRegisterServer","DllUnregisterServer","DllInstall"}))return true;
     if(family=="winmm.dll")return name.starts_with("PlaySound") || name.starts_with("sndPlaySound");
 
     // 包含 Win32／NT 登錄、SHGetValue／SHDeleteKey 及依 guest service handle
@@ -40,6 +44,13 @@ bool registry_dependent_service(const WindowsServiceDescriptor& service) {
     if(contains(printing_service_descriptors()) || contains(print_dialog_service_descriptors()) ||
        contains(property_page_service_descriptors()))return true;
     if(family=="gdi32.dll" && one_of(name,{"CreateDCA","CreateDCW","CreateICA","CreateICW"}))return true;
+    // 轉接器資訊的 KMTQAITYPE_QUERYREGISTRY 與功能開關讀取驅動程式登錄。
+    if((family=="gdi32.dll" || family=="win32u.dll") && one_of(name,{"D3DKMTQueryAdapterInfo","NtGdiDdDDIQueryAdapterInfo",
+        "D3DKMTIsFeatureEnabled","NtDxgkIsFeatureEnabled"}))return true;
+    // Winsock 目錄（WSC*）、服務類型對照與提供者變更通知都讀寫目錄登錄。
+    if((family=="ws2_32.dll" || family=="wsock32.dll" || family=="mswsock.dll") &&
+       (name.starts_with("WSC") || name.starts_with("GetTypeByName") || name.starts_with("GetNameByType") ||
+        name.starts_with("WSAEnumProtocols") || name=="WSAProviderConfigChange"))return true;
 
     if(name=="SetTimeZoneInformation" || name=="RtlSetTimeZoneInformation")return true;
     const bool kernel=family=="kernel32.dll" || family=="kernelbase.dll";
@@ -52,6 +63,9 @@ bool registry_dependent_service(const WindowsServiceDescriptor& service) {
             "GetCurrencyFormatA","GetCurrencyFormatW","GetCurrencyFormatEx",
             "GetDateFormatA","GetDateFormatW","GetDateFormatEx",
             "GetTimeFormatA","GetTimeFormatW","GetTimeFormatEx"}))return true;
+        // 曆法列舉共用同一份使用者覆寫；登錄配額與套件相依性也直接讀取 store。
+        if(name.starts_with("EnumCalendarInfo") || name=="GetSystemRegistryQuota" ||
+           name.find("PackageDependency")!=std::string_view::npos)return true;
         // pending 交易保留 C++ 呼叫堆疊；其間不可銷毀、暫停或改寫該堆疊所屬
         // 執行緒，也不可讓整份 RegistryState 回滾覆蓋其他呼叫的 handle 變動。
         if(one_of(name,{"ExitProcess","TerminateProcess","ExitThread","TerminateThread",
@@ -117,7 +131,7 @@ bool registry_dependent_service(const WindowsServiceDescriptor& service) {
 
     if((family=="ole32.dll" || family=="combase.dll") && one_of(name,{"CoCreateInstance","CoCreateInstanceEx","CoGetClassObject",
         "ProgIDFromCLSID","CLSIDFromProgID","CLSIDFromString","RoGetActivationFactory","RoActivateInstance"}))return true;
-    if(family=="shlwapi.dll" && one_of(name,{"#236","#343","#344","WhichPlatform"}))return true;
+    if(family=="shlwapi.dll" && one_of(name,{"#236","#244","#343","#344","WhichPlatform","SHRestricted"}))return true;
     if(family=="internal-shell-guid" && (name=="GUIDFromStringA" || name=="GUIDFromStringW"))return true;
     if(family=="internal-com-rot" && name=="Register")return true;
     // 外部型別參照會惰性查詢 TypeLib 登錄，包含 COM metadata 與 Invoke。
@@ -159,8 +173,38 @@ bool registry_dependent_service(const WindowsServiceDescriptor& service) {
        (name.starts_with("OpenEventLog") || name.starts_with("RegisterEventSource"))))return true;
     if(family=="internal-url-security" && one_of(name,{"MapUrlToZone","GetSecurityId","ProcessUrlAction"}))return true;
 
+    // 以下是上方沒有逐一列出的入口。核心 OS、執行階段、繪圖、音訊與輸入家族
+    // 已在上方列出會查詢登錄的入口，其餘入口維持可執行，不因私有 I/O 暫停。
+    const auto family_prefix=[&](std::initializer_list<std::string_view> prefixes) {
+        for(const auto prefix:prefixes)if(family.starts_with(prefix))return true;
+        return false;
+    };
+    if(kernel || crt_exit_exports::provider(family) ||
+       one_of(family,{"crt","crtdll.dll","ntdll.dll","user32.dll","gdi32.dll","win32u.dll","ws2_32.dll","wsock32.dll","mswsock.dll",
+           "winmm.dll","shlwapi.dll","dinput.dll","dinput8.dll","windows.gaming.input.dll","hid.dll","psapi.dll","version.dll",
+           "dbghelp.dll","dbgcore.dll","imagehlp.dll","imm32.dll","usp10.dll","msimg32.dll","glu32.dll","opengl32.dll","vulkan-1.dll",
+           "opencl.dll","dxgi.dll","d2d1.dll","dcomp.dll","dwrite.dll","directml.dll","dxcore.dll","libxess.dll",
+           "amd_fidelityfx_loader_dx12.dll","zlib1.dll","normaliz.dll","pathcch.dll",
+           // 引擎自有的宿主服務 DLL 只處理宿主資源（語音合成、封包檔），不讀客體登錄。
+           "applejuice-speech-host.dll","applejuice-pcap-host.dll"}) ||
+       family_prefix({"d3d","xinput","xaudio2_","x3daudio","xapofx","msvcr","msvcp","vcruntime","vcomp","concrt","ucrtbase","icu",
+           "internal-d3d","internal-dxgi","internal-dxcore","internal-opencl","internal-kmt","internal-dwrite","internal-xaudio",
+           "internal-winmm","internal-dinput","internal-msvcp","internal-concrt","internal-nt-","internal-file-apc",
+           "internal-apc-dispatch","internal-interlocked64","internal-threadpool","internal-thread-ref","internal-console",
+           "internal-wsock","internal-rtl-byteswap","internal-icu","internal-winrt-error","internal-restricted-error"}))return false;
+    // COM／Automation 的記憶體、字串與初始化入口不讀類別登錄；其餘入口（TreatAs、
+    // PSClsid、OleReg* 等）經 class_registry_value 查詢 HKCR。
+    if((family=="ole32.dll" || family=="combase.dll") &&
+       (name.starts_with("CoTaskMem") || name.starts_with("Windows") || name.starts_with("PropVariant") ||
+        name.starts_with("CoInitialize") || name.starts_with("CoUninitialize") || name.starts_with("RoInitialize") ||
+        name.starts_with("RoUninitialize") || name.starts_with("CoWaitForMultiple") ||
+        one_of(name,{"CoCreateGuid","StringFromGUID2","CoGetMalloc","CoGetCurrentProcess","CoGetApartmentType"})))return false;
+    if(family=="oleaut32.dll" && (name.starts_with("Sys") || name.starts_with("SafeArray") || name.starts_with("Variant")))return false;
+    // 其他家族（加密、憑證、網路設定、電源、主題、殼層、媒體等）的實作常在服務內部
+    // 查詢登錄設定，預設等待目前交易發布。等待只多一次私有 I/O；若放行，服務會在中途
+    // 借用另一個客體保留中的 RegistryIoScope（重入即終止程序），或在同程序內再取同一把檔案鎖。
     // callback_return、背景 poll、初始化／析構不具有本函式的 API descriptor，
     // 必須由呼叫端另行延後其登錄存取；不能藉由封鎖一般事件／音訊服務替代。
-    return false;
+    return true;
 }
 }

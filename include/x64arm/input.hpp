@@ -45,6 +45,8 @@ struct Gamepad {
     std::array<bool,2> supported_triggers{},rumble{};
     std::array<bool,4> supported_sticks{};
     std::optional<bool> wireless;
+    // 原生框架回報的控制器名稱（通常等於 HID 產品字串），供 WinRT 將同一實體的手把與 HID 控制器配對。
+    std::string name;
 };
 // IOHID 原始 wire report：具 ID 的報告保留第一個 ID byte；ID 0 不含 Windows 的補零 byte。
 struct Report {Guid device{};std::uint32_t id{};std::vector<std::uint8_t> bytes{};};

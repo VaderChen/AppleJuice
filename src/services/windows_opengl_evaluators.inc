@@ -1,7 +1,7 @@
 // opengl32 求值器（由 windows_opengl.cpp 的 invoke_opengl 引入）：glMap1／2、glMapGrid1／2、glEvalCoord1／2（含 v 變體）、glEvalMesh1／2、
 // glEvalPoint1／2、glGetMapdv／fv／iv。f 與 d 變體在此統一換成雙精度；控制點依 stride 讀出後以 [u][v][分量] 緊密排列交給後端，
 // 讓 display list 記錄的是呼叫當下的副本。求值本身由後端完成（Metal 自行求 Bézier，宿主 OpenGL 直接轉給系統實作）。
-if(symbol.starts_with("glMap") || symbol.starts_with("glEval") || symbol.starts_with("glGetMap")){
+if(symbol.starts_with("glMap") || symbol.starts_with("glEval") || symbol.starts_with("glGetMap") || symbol.starts_with("glGetnMap")){
     const bool wide=symbol.ends_with("d") || symbol.ends_with("dv");const unsigned unit=wide?8U:4U;
     const auto real=[&](unsigned i)->double{const auto raw=floating_argument(i,wide);return wide?std::bit_cast<double>(raw):static_cast<double>(std::bit_cast<float>(static_cast<std::uint32_t>(raw)));};
     const auto stored=[&](std::uint64_t address)->double{const auto raw=memory.load(GuestAddress{address},static_cast<std::uint8_t>(unit*8));return wide?std::bit_cast<double>(raw):static_cast<double>(std::bit_cast<float>(static_cast<std::uint32_t>(raw)));};
@@ -44,15 +44,23 @@ if(symbol.starts_with("glMap") || symbol.starts_with("glEval") || symbol.starts_
     if(symbol=="glEvalMesh2"){const std::array<std::uint64_t,5> values{d(0),d(1),d(2),d(3),d(4)};run(GlOperation::EvalMesh2,values,{},{});return finish(0);}
     if(symbol=="glEvalPoint1"){const std::array<std::uint64_t,1> values{d(0)};run(GlOperation::EvalPoint1,values,{},{});return finish(0);}
     if(symbol=="glEvalPoint2"){const std::array<std::uint64_t,2> values{d(0),d(1)};run(GlOperation::EvalPoint2,values,{},{});return finish(0);}
-    if(symbol=="glGetMapdv" || symbol=="glGetMapfv" || symbol=="glGetMapiv"){
+    if(symbol.starts_with("glGetMap") || symbol.starts_with("glGetnMap")){
         // GL_COEFF 0x0A00、GL_ORDER 0x0A01、GL_DOMAIN 0x0A02；整數版依規格四捨五入。
+        const bool bounded=symbol.starts_with("glGetn");
+        if(bounded && n(2)<0){error(c,invalid_value);return finish(0);}
         const auto target=d(0),query=d(1);if(!gl_map_components(target) || query<0xa00 || query>0xa02){error(c,invalid_enum);return finish(0);}
         auto& result=c.output_scratch;result.assign(static_cast<std::size_t>(gl_max_eval_order)*gl_max_eval_order*4*8,0);
         const std::array<std::uint64_t,2> values{target,query};const auto count=static_cast<std::size_t>(std::min<std::uint64_t>(run(GlOperation::GetMapdv,values,{},result),result.size()/8));
-        const unsigned width=symbol=="glGetMapdv"?8U:4U;
-        for(std::size_t i=0;i<count;++i){double value;std::memcpy(&value,result.data()+i*8,8);
-            const std::uint64_t raw=symbol=="glGetMapdv"?bits(value):symbol=="glGetMapfv"?std::bit_cast<std::uint32_t>(static_cast<float>(value)):static_cast<std::uint32_t>(gl_integer(value,false));
-            memory.store(GuestAddress{arg(2)+i*width},static_cast<std::uint8_t>(width*8),raw);}
+        const auto length=count*unit;
+        if(bounded && length>d(2)){error(c,invalid_operation);return finish(0);}
+        if(!wide)for(std::size_t i=0;i<count;++i){
+            double value;
+            std::memcpy(&value,result.data()+i*sizeof(value),sizeof(value));
+            const auto word=symbol.ends_with("fv")?std::bit_cast<std::uint32_t>(static_cast<float>(value)):
+                                                  static_cast<std::uint32_t>(gl_integer(value,false));
+            std::memcpy(result.data()+i*sizeof(word),&word,sizeof(word));
+        }
+        if(length)memory.write(GuestAddress{arg(bounded?3U:2U)},std::span(result).first(length));
         return finish(0);
     }
 }

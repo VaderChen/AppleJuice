@@ -288,14 +288,20 @@ struct GuiProperty {
 };
 struct GuiPropertyPage {
     std::uint64_t descriptor{},instance{},resource{},procedure{},window{},handle{},callback{},ref_parent{};
-    std::uint32_t flags{},width{},height{},phase{};std::u16string title{};bool dirty{},wide{true},used{};
+    std::uint32_t flags{},width{},height{},phase{};std::u16string title{},header_title{},header_subtitle{};bool dirty{},wide{true},used{},sheet_owned{};
     bool operator==(const GuiPropertyPage&)const=default;
 };
+// PropertySheet 的執行狀態：pages 依分頁順序，selected 為作用中頁（無作用頁時為 SIZE_MAX）。
+// phase 是等待中的回呼種類、action 是進行中的流程；flags 保留 PROPSHEETHEADER 的 dwFlags。
 struct GuiPropertySheet {
     std::vector<GuiPropertyPage> pages{};
     std::vector<std::uint64_t> scratch{};
-    std::uint64_t notification{};std::size_t selected{},target{},index{};
-    std::uint32_t phase{},action{},page_y{40};bool wide{true},saved{};
+    std::u16string title{};
+    std::uint64_t notification{},callback{},instance{},owner{},icon{},tab{},result{},templ{},removed{},query_wparam{},query_lparam{};
+    std::size_t selected{SIZE_MAX},target{},index{},steps{},start{};
+    std::uint32_t phase{},action{},flags{},style{},ex_style{},restart{},width{},height{},wizard_buttons{3};
+    std::int32_t direction{};
+    bool wide{true},saved{},closed{},close_button{},premature{};
     bool operator==(const GuiPropertySheet&)const=default;
 };
 struct GuiDialogLayout {std::uint32_t width{},height{},base_x{8},base_y{16};std::u16string title;std::optional<GuiFont> font;};
@@ -664,6 +670,9 @@ struct GuiMouseClick {
     bool operator==(const GuiMouseClick&) const = default;
 };
 GuiBitmap decode_dib_bitmap(std::span<const std::uint8_t> bytes);
+GuiBitmap decode_dib_bitmap(std::span<const std::uint8_t> bytes,bool preserve_alpha);
+GuiIcon image_list_bitmap_icon(const GuiImageList&,const GuiBitmap&,const GuiBitmap* mask,
+                               std::uint32_t left,std::uint32_t top,std::optional<std::uint32_t> transparent);
 struct GuiPathPoint {double x{},y{};std::uint8_t type{};bool operator==(const GuiPathPoint&)const=default;};
 struct GuiPath {unsigned state{};bool new_figure{true};std::vector<GuiPathPoint> points;bool operator==(const GuiPath&)const=default;};
 struct GuiDc {
@@ -1071,7 +1080,21 @@ struct GuiFindReplace {
     bool wide{true},replace{};
     bool operator==(const GuiFindReplace&)const=default;
 };
+// IFileDialogCustomize 的自訂控制項：kind 依 GuiFileDialogControl::Kind；state 為 CDCONTROLSTATEF；group 為所屬視覺群組的控制項 ID。
+struct GuiFileDialogControlItem {
+    std::uint32_t id{},state{3};std::u16string label{};
+    bool operator==(const GuiFileDialogControlItem&)const=default;
+};
+struct GuiFileDialogControl {
+    enum Kind : std::uint8_t {Menu,PushButton,ComboBox,RadioButtonList,CheckButton,EditBox,Separator,Text,VisualGroup,OpenDropDown};
+    std::uint32_t id{},state{3},selected{},group{};
+    std::uint8_t kind{};bool checked{},has_selection{},grouped{};
+    std::u16string label{},text{};
+    std::vector<GuiFileDialogControlItem> items{};
+    bool operator==(const GuiFileDialogControl&)const=default;
+};
 // IFileOpenDialog／IFileSaveDialog：物件狀態；events 為 Advise 的 cookie → IFileDialogEvents（已 AddRef）。
+// 物件在客體占兩個指標：第一個是 IFileDialog 系列 vtable，第二個是 IFileDialogCustomize vtable（同一參考計數）。
 struct GuiFileDialog {
     std::uint32_t references{1},options{},type_index{1},next_cookie{1},close_result{};
     bool save{},showing{},closed{},append_default{true},has_client{};
@@ -1081,6 +1104,8 @@ struct GuiFileDialog {
     std::map<std::uint32_t,std::uint64_t> events{};
     std::array<std::uint8_t,16> client{};
     std::uint64_t properties{},collected{};
+    std::vector<GuiFileDialogControl> controls{};
+    std::uint32_t active_group{},prominent{};bool has_group{},has_prominent{};
     bool operator==(const GuiFileDialog&)const=default;
 };
 struct GuiFileDialogFactory {
@@ -1279,7 +1304,7 @@ struct GuiState : GuiStationNamespace {
     std::map<std::uint64_t,GuiFileDialogFactory> file_dialog_factories;
     // SetClientGuid 的資料：每個用戶端 GUID 上次確定的資料夾（程序存續期間）。
     std::map<std::array<std::uint8_t,16>,std::u16string> file_dialog_folders;
-    std::uint64_t file_open_dialog_vtable{},file_save_dialog_vtable{},file_dialog_factory_vtable{};std::uint32_t file_dialog_locks{};
+    std::uint64_t file_open_dialog_vtable{},file_save_dialog_vtable{},file_dialog_factory_vtable{},file_dialog_customize_vtable{};std::uint32_t file_dialog_locks{};
     std::map<std::uint64_t,GuiPrintServices> print_services;
     std::uint64_t print_services_vtable{};
     std::vector<std::uint64_t> z_order;

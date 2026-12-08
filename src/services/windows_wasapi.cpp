@@ -48,7 +48,8 @@ constexpr std::uint32_t pointer_error=0x80004003U,invalid=0x80070057U,no_interfa
 constexpr Guid unknown{0,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
 constexpr Guid factory_iid{1,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
 constexpr Guid float_format{3,0,0,0,0,0,0x10,0,0x80,0,0,0xaa,0,0x38,0x9b,0x71};
-enum Kind:unsigned {Enumerator,Collection,Device,Endpoint,Properties,Client,Render,Clock,Volume,SessionControl,Client2,Activation,Factory,SimpleVolume};
+enum Kind:unsigned {Enumerator,Collection,Device,Endpoint,Properties,Client,Render,Clock,Volume,SessionControl,Client2,Activation,Factory,SimpleVolume,
+    SpatialClient,FormatEnumerator,SpatialStream,SpatialObject};
 constexpr Guid interfaces[]{
     {0xd2,0x64,0x56,0xa9,0x14,0x96,0x35,0x4f,0xa7,0x46,0xde,0x8d,0xb6,0x36,0x17,0xe6},
     {0xbe,0xa1,0xd7,0x0b,0x1a,0x7a,0xdb,0x44,0x83,0x97,0xcc,0x53,0x92,0x38,0x7b,0x5e},
@@ -62,7 +63,14 @@ constexpr Guid interfaces[]{
     {0x99,0xa5,0xb1,0xf4,0x66,0x72,0x19,0x43,0xa8,0xca,0xe7,0x0a,0xcb,0x11,0xe8,0xcd},
     {0xcd,0x78,0x67,0x72,0x0a,0xf6,0xda,0x4e,0x82,0xde,0xe4,0x76,0x10,0xcd,0x78,0xaa},
     {0x78,0x2d,0xa2,0x72,0xe4,0xcd,0x1d,0x43,0xb8,0xcc,0x84,0x3a,0x71,0x19,0x9b,0x6d},factory_iid,
-    {0x98,0x54,0xce,0x87,0xd6,0x68,0xe5,0x44,0x92,0x15,0x6d,0xa4,0x7e,0xf8,0x83,0xd8}};
+    {0x98,0x54,0xce,0x87,0xd6,0x68,0xe5,0x44,0x92,0x15,0x6d,0xa4,0x7e,0xf8,0x83,0xd8},
+    {0x66,0xe0,0xf8,0xbb,0xaa,0xaa,0xbe,0x49,0x9a,0x4d,0xfd,0x2a,0x85,0x8e,0xa2,0x7f},  // ISpatialAudioClient
+    {0x58,0xa8,0xda,0xdc,0x5a,0x89,0x22,0x4a,0xa5,0xeb,0x67,0xbd,0xa5,0x06,0x09,0x6d},  // IAudioFormatEnumerator
+    {0x73,0xf4,0xb5,0xba,0x23,0xb4,0x7b,0x47,0x85,0xf5,0xb5,0xa3,0x32,0xa0,0x41,0x53},  // ISpatialAudioObjectRenderStream
+    {0x67,0x89,0xe2,0xdd,0x1b,0x52,0xe5,0x46,0x8f,0x00,0xbd,0x6f,0x2b,0xc8,0xab,0x1d}}; // ISpatialAudioObject
+// 衍生介面的基底：ISpatialAudioObjectRenderStreamBase／ISpatialAudioObjectBase 與衍生介面共用同一個 vtable 前段。
+constexpr Guid spatial_stream_base{0x03,0xf4,0xaa,0xfe,0xd8,0xc1,0x0d,0x45,0xaa,0x05,0xe0,0xcc,0xee,0x75,0x02,0xa8};
+constexpr Guid spatial_object_base{0xf2,0xb8,0xe0,0xcc,0x4d,0x8d,0xfb,0x4e,0xa8,0xcf,0x3d,0x6e,0xcf,0x1c,0x30,0xe0};
 struct Method {std::string_view name;unsigned args;std::uint32_t wide{},narrow{};};
 constexpr Method common[]={{"QueryInterface",3},{"AddRef",1},{"Release",1}};
 constexpr Method enumerator[]={{"E_EnumAudioEndpoints",4,0,6},{"E_GetDefaultAudioEndpoint",4,0,6},{"E_GetDevice",3},{"E_Register",2},{"E_Unregister",2}};
@@ -79,7 +87,17 @@ constexpr Method volume[]={{"V_GetChannelCount",2},{"V_SetChannelVolume",3,0,2},
 constexpr Method session_control[]={{"S_GetState",2},{"S_GetDisplayName",2},{"S_SetDisplayName",3},{"S_GetIconPath",2},{"S_SetIconPath",3},{"S_GetGroupingParam",2},{"S_SetGroupingParam",3},{"S_Register",2},{"S_Unregister",2}};
 constexpr Method factory[]={{"F_CreateInstance",4},{"F_LockServer",2,0,2}};
 constexpr Method simple_volume[]={{"SV_SetMasterVolume",3},{"SV_GetMasterVolume",2},{"SV_SetMute",3,0,2},{"SV_GetMute",2}};
-std::span<const Method> methods(Kind k){switch(k){case Enumerator:return enumerator;case Collection:return collection;case Device:return device;case Endpoint:return endpoint;case Properties:return properties;case Client:return client;case Client2:return client2;case Activation:return activation;case Render:return render;case Clock:return clock_methods;case Volume:return volume;case SessionControl:return session_control;case Factory:return factory;case SimpleVolume:return simple_volume;}return {};}
+constexpr Method spatial_client[]={{"SC_GetStaticObjectPosition",5,0,2},{"SC_GetNativeStaticObjectTypeMask",2},{"SC_GetMaxDynamicObjectCount",2},
+    {"SC_GetSupportedAudioObjectFormatEnumerator",2},{"SC_GetMaxFrameCount",3},{"SC_IsAudioObjectFormatSupported",2},{"SC_IsSpatialAudioStreamAvailable",3},
+    {"SC_ActivateSpatialAudioStream",4}};
+constexpr Method format_enumerator[]={{"SF_GetCount",2},{"SF_GetFormat",3,0,2}};
+constexpr Method spatial_stream[]={{"SS_GetAvailableDynamicObjectCount",2},{"SS_GetService",3},{"SS_Start",1},{"SS_Stop",1},{"SS_Reset",1},
+    {"SS_BeginUpdatingAudioObjects",3},{"SS_EndUpdatingAudioObjects",1},{"SS_ActivateSpatialAudioObject",3,0,2}};
+constexpr Method spatial_object[]={{"SO_GetBuffer",3},{"SO_SetEndOfStream",2,0,2},{"SO_IsActive",2},{"SO_GetAudioObjectType",2},{"SO_SetPosition",4},{"SO_SetVolume",2}};
+std::span<const Method> methods(Kind k){switch(k){case Enumerator:return enumerator;case Collection:return collection;case Device:return device;case Endpoint:return endpoint;case Properties:return properties;case Client:return client;case Client2:return client2;case Activation:return activation;case Render:return render;case Clock:return clock_methods;case Volume:return volume;case SessionControl:return session_control;case Factory:return factory;case SimpleVolume:return simple_volume;
+    case SpatialClient:return spatial_client;case FormatEnumerator:return format_enumerator;case SpatialStream:return spatial_stream;case SpatialObject:return spatial_object;}return {};}
+// 輸出串流的物件種類（輪詢事件節奏、等待判斷只處理一次）。
+constexpr bool stream_owner(Kind k){return k==Client || k==SpatialStream;}
 // 舊版固定 ID；WinMM 的 DRV_QUERYFUNCTIONINSTANCEID 仍回傳它，視為系統預設播放端點的別名。
 constexpr std::u16string_view legacy_device_id=wave::output_id;
 struct Property {Guid guid;std::uint32_t pid;};
@@ -98,6 +116,71 @@ inline std::vector<EndpointInfo> render_endpoints(){return audio_endpoint::rende
 using audio_endpoint::form_factor;
 struct PointerError {};
 struct Stream;
+// Spatial Audio（ISpatialAudioClient）：物件格式固定為 48 kHz 單聲道 float，每個處理週期 10 ms（480 frames）。
+// 靜態聲道與動態物件依位置以聲像混成立體聲，經與共用模式 WASAPI 相同的 PCM 佇列與事件節奏輸出。
+constexpr std::uint32_t spatial_rate=48000,spatial_static_types=0x3fffeU;
+constexpr std::uint32_t spatial_destroyed=0x88890100U,spatial_out_of_order=0x88890101U,spatial_invalidated=0x88890102U,
+    spatial_no_more_objects=0x88890103U,spatial_property_not_supported=0x88890104U,spatial_stream_not_available=0x88890107U,
+    spatial_stream_not_stopped=0x8889010aU,spatial_static_not_available=0x8889010bU,spatial_already_active=0x8889010cU;
+// 可同時使用的動態物件數。預設 0，與 Windows 預設（空間音效關閉）相同：只提供端點本身的靜態聲道，其餘靜態聲道照樣混音。
+// X64ARM_SPATIAL_AUDIO_OBJECTS（0～256）模擬開啟 Windows Sonic 等空間音效格式，供對照與 Smoke。
+std::uint32_t spatial_dynamic_objects(){
+    static const std::uint32_t value=[] {const auto* text=std::getenv("X64ARM_SPATIAL_AUDIO_OBJECTS");if(!text || !*text)return 0U;
+        const auto parsed=std::strtoul(text,nullptr,10);return parsed<=256?static_cast<std::uint32_t>(parsed):0U;}();
+    return value;
+}
+constexpr bool spatial_static_type(std::uint32_t type){return type>=2 && type<=0x20000U && std::has_single_bit(type);}
+// IMMDevice::Activate／ActivateAudioInterfaceAsync 的 pActivationParams（PROPVARIANT）：NULL 或 VT_EMPTY 等同沒有參數；啟用 ISpatialAudioClient 時
+// 另接受 VT_BLOB 的 SpatialAudioClientActivationParams（tracingContextId、appId 兩個 GUID＋4 個版本整數，共 48 位元組），Windows 只用於遙測，
+// 驗證可讀後忽略。FMOD 的 winsonic 輸出帶這個結構啟用，原本一律拒絕使 FMOD Studio 初始化失敗（Forza Horizon 6 隨後拋未處理的 C++ 例外）。
+// 回傳 true 表示參數可接受；其他組合由呼叫端沿用原本的錯誤碼。
+bool accepted_activation_params(GuestMemory& memory,std::uint64_t params,bool x86,bool spatial){
+    if(!params)return true;
+    const auto vt=memory.load(GuestAddress{params},16);
+    if(vt==0)return true;
+    if(!spatial || vt!=65)return false;
+    const unsigned unit=x86?4U:8U;
+    const auto size=static_cast<std::uint32_t>(memory.load(GuestAddress{params+8},32));
+    const auto blob=memory.load(GuestAddress{params+8+unit},x86?32:64);
+    if(size!=48 || !blob)return false;
+    memory.check(GuestAddress{blob},size,Access::Read);
+    return true;
+}
+struct SpatialPosition {float x{},y{},z{};};
+// 各靜態聲道在聽者座標（x 右、y 上、z 後，單位球面）上的標準位置：前置 ±30°、側置 ±90°、後置 ±135°、上下層仰角 ±45°。
+SpatialPosition spatial_static_position(std::uint32_t type){
+    constexpr float h=0.70710678F;
+    switch(type){
+        case 0x2:return {-0.5F,0,-0.8660254F};case 0x4:return {0.5F,0,-0.8660254F};case 0x8:return {0,0,-1};case 0x10:return {};
+        case 0x20:return {-1,0,0};case 0x40:return {1,0,0};case 0x80:return {-h,0,h};case 0x100:return {h,0,h};
+        case 0x200:return {-0.5F*h,h,-0.8660254F*h};case 0x400:return {0.5F*h,h,-0.8660254F*h};case 0x800:return {-0.5F,h,0.5F};case 0x1000:return {0.5F,h,0.5F};
+        case 0x2000:return {-0.5F*h,-h,-0.8660254F*h};case 0x4000:return {0.5F*h,-h,-0.8660254F*h};case 0x8000:return {-0.5F,-h,0.5F};case 0x10000:return {0.5F,-h,0.5F};
+        case 0x20000:return {0,0,1};default:return {};
+    }
+}
+// 立體聲聲像：前方 ±30° 兩支虛擬喇叭的切線定律（等功率），超出範圍貼齊該側、後方鏡射到前方；正上下方與原點置中。
+// 因此前左／前右靜態聲道完全落在各自一側，中置與低音各以 −3 dB 分到兩側。
+std::pair<float,float> spatial_stereo(SpatialPosition position){
+    if(!std::isfinite(position.x) || !std::isfinite(position.z) || (position.x==0 && position.z==0))return {0.70710678F,0.70710678F};
+    constexpr float half_pi=1.5707964F,pi=3.1415927F,limit=0.52359878F;
+    auto azimuth=std::atan2(position.x,-position.z);
+    if(azimuth>half_pi)azimuth=pi-azimuth;else if(azimuth<-half_pi)azimuth=-pi-azimuth;
+    const float t=std::tan(std::clamp(azimuth,-limit,limit))/std::tan(limit),left=1-t,right=1+t,norm=std::sqrt(left*left+right*right);
+    return {left/norm,right/norm};
+}
+// 一個 ISpatialAudioObject：客體緩衝（每週期 frames 個 float）、位置與音量跨週期保留，結束 frame 數只用於標記的那個週期。
+struct SpatialVoice {
+    std::uint32_t type{};std::uint64_t buffer{};
+    SpatialPosition position{0,0,-1};float volume{1};
+    std::uint64_t written_pass{},end_pass{};std::uint32_t end_frames{};bool active{true};
+};
+struct SpatialRender {
+    std::uint32_t static_mask{},max_dynamic{},category{},frames{};std::uint64_t notify{},pass{};
+    std::vector<std::shared_ptr<SpatialVoice>> voices; // 目前作用中的物件
+    bool updating{},destroyed{};
+    std::uint32_t dynamic_active() const {return static_cast<std::uint32_t>(std::count_if(voices.begin(),voices.end(),[](const auto& v){return v->type==1;}));}
+    std::uint32_t available() const {const auto used=dynamic_active();return max_dynamic>used?max_dynamic-used:0;}
+};
 struct Session {
     std::u16string display,icon;Guid grouping{};
     std::vector<std::weak_ptr<Stream>> streams;
@@ -114,6 +197,7 @@ struct Stream {
     std::uint32_t flags{},capacity{},requested{},category{},options{};
     std::uint64_t data{},event{},clock_frames{},observed_frames{},event_origin_frames{},event_periods{};
     std::array<float,18> volumes=[] {std::array<float,18> result;result.fill(1);return result;}();
+    std::shared_ptr<SpatialRender> spatial; // ISpatialAudioObjectRenderStream 的物件混音狀態
     // 診斷（X64ARM_TRACE_AUDIO=start／1／stats）：客體補資料與事件節奏，定位斷續來源。
     struct Stats {std::uint64_t releases{},frames{},events{},catchups{},requested{};double max_release_gap{},max_event_gap{};
         std::chrono::steady_clock::time_point last_release{},last_event{},last_report{};std::uint64_t starved{},runs{},thread{};int priority{},base_priority{};bool multimedia{};
@@ -138,6 +222,8 @@ struct Object {
     Kind canonical{};std::uint32_t refs{1};std::map<Kind,std::uint64_t> pointers;std::shared_ptr<Stream> stream;std::shared_ptr<Session> session;unsigned count{};std::set<std::uint64_t> notifications;
     std::uint64_t activated{},handler{};std::uint32_t activation_result{};bool ready{};
     std::shared_ptr<EndpointInfo> endpoint;std::vector<EndpointInfo> items;
+    std::shared_ptr<SpatialVoice> voice;std::shared_ptr<SpatialRender> render; // ISpatialAudioObject
+    std::uint64_t owned{}; // 物件釋放時一併歸還的客體配置（格式列舉器回傳的 WAVEFORMATEX）
 };
 struct Entry {std::shared_ptr<Object> object;Kind kind;};
 // 共用引擎每秒 100 次處理；以累計 frame 算週期，不能用本次輪詢時刻重設相位。
@@ -187,20 +273,20 @@ std::span<const WindowsServiceDescriptor> wasapi_service_descriptors(){
         std::vector<WindowsServiceDescriptor> result{{"mmdevapi.dll","DllRegisterServer",0},{"mmdevapi.dll","DllUnregisterServer",0},
             {"mmdevapi.dll","DllGetClassObject",3},{"mmdevapi.dll","DllCanUnloadNow",0},{"mmdevapi.dll","ActivateAudioInterfaceAsync",5},{"audioses.dll","DllGetClassObject",3},{"audioses.dll","DllCanUnloadNow",0},{"internal-wasapi","ActivateWorker",1},{"internal-wasapi","ActivateReady",1}};
         for(const auto& m:common)result.push_back({"internal-wasapi",m.name,m.args,m.wide,0,m.narrow});
-        for(unsigned k=0;k<=SimpleVolume;++k)for(const auto& m:methods(static_cast<Kind>(k)))result.push_back({"internal-wasapi",m.name,m.args,m.wide,0,m.narrow});
+        for(unsigned k=0;k<=SpatialObject;++k)for(const auto& m:methods(static_cast<Kind>(k)))result.push_back({"internal-wasapi",m.name,m.args,m.wide,0,m.narrow});
         return result;
     }();return table;
 }
 bool WindowsServices::wasapi_waiting() const {
     if(!wasapi_)return false;
-    for(const auto& [pointer,entry]:wasapi_->objects){(void)pointer;if(entry.kind==Client && entry.object->stream->started)return true;}
+    for(const auto& [pointer,entry]:wasapi_->objects){(void)pointer;if(stream_owner(entry.kind) && entry.object->stream->started)return true;}
     return false;
 }
 std::uint64_t WindowsServices::wasapi_wakeup_ns() const {
     if(!wasapi_)return 0;
     std::uint64_t earliest=0;
     for(const auto& [pointer,entry]:wasapi_->objects){
-        (void)pointer;if(entry.kind!=Client)continue;const auto& s=*entry.object->stream;
+        (void)pointer;if(!stream_owner(entry.kind))continue;const auto& s=*entry.object->stream;
         if(!s.started || !s.event)continue;
         std::lock_guard lock(s.pcm->mutex);
         const auto elapsed=s.clock_frames+s.pcm->rendered_frames-s.observed_frames-s.event_origin_frames;
@@ -213,7 +299,7 @@ std::uint64_t WindowsServices::wasapi_wakeup_ns() const {
 void WindowsServices::poll_wasapi(){
     if(!wasapi_)return;
     for(const auto& [pointer,entry]:wasapi_->objects){
-        (void)pointer;if(entry.kind!=Client)continue;auto& s=*entry.object->stream;
+        (void)pointer;if(!stream_owner(entry.kind))continue;auto& s=*entry.object->stream;
         std::lock_guard lock(s.pcm->mutex);advance(s);
         const auto periods=s.initialized?periods_at(s.clock_frames-s.event_origin_frames,s.format.rate):0;
         if(s.started && s.event && periods>s.event_periods){
@@ -303,6 +389,19 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
         const auto p=create(object,Client);
         try{return k==Client?p:create(object,k);}catch(...){bridge.objects.erase(p);(void)free_heap(memory,p,state);throw;}
     };
+    const auto make_spatial_client=[&](const EndpointInfo& info){auto object=std::make_shared<Object>();object->canonical=SpatialClient;object->endpoint=std::make_shared<EndpointInfo>(info);return create(object,SpatialClient);};
+    // Spatial Audio 物件格式：只接受格式列舉器提供的 48 kHz 單聲道 32-bit float（WAVE_FORMAT_IEEE_FLOAT 或對應的 EXTENSIBLE）。
+    const auto object_format=[&](std::uint64_t p){
+        if(!p)throw PointerError{};
+        const auto value=read_pcm_wave_format(memory,p,true,true,8000,192000,{18,32,true,true});
+        return value && value->floating && value->bits==32 && value->valid_bits==32 && value->channels==1 && value->rate==spatial_rate;
+    };
+    // float 引數：x86 在堆疊上的 32-bit 字組，x64 在對應位置的 XMM 暫存器低 32 位元。
+    const auto float_arg=[&](unsigned i){
+        std::uint32_t word=d(i);
+        if(!x86_){word=0;for(unsigned b=0;b<4;++b)word|=static_cast<std::uint32_t>(state.xmm[i][b])<<(8*b);}
+        return std::bit_cast<float>(word);
+    };
     std::vector<GuestCallback> callbacks;std::uint64_t event_data=0;
     const auto foreign_method=[&](std::uint64_t object,unsigned slot){
         if(!object)throw PointerError{};
@@ -336,16 +435,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
             out(4);if(!arg(0) || !arg(3))throw PointerError{};
             const auto iid=guid(arg(1));auto path=read_utf16(memory,GuestAddress{arg(0)},32768);
             for(auto& c:path)if(c>=u'A' && c<=u'Z')c=static_cast<char16_t>(c-u'A'+u'a');
-            const auto params=arg(2)?memory.load(GuestAddress{arg(2)},16):0;
+            const bool params=!accepted_activation_params(memory,arg(2),x86_,iid==interfaces[SpatialClient]);
             (void)foreign_method(arg(3),2);(void)foreign_method(arg(3),3);callback(arg(3),1,{arg(3)});
             const auto p=make(Activation);auto operation=bridge.objects.at(p).object;
             try{
                 // 預設介面路徑跟隨系統預設輸出；端點 ID 綁定該 Core Audio 裝置。
                 const bool follows_default=path==legacy_device_id || path==u"{e6327cad-dcec-4949-ae8a-991e976a79d2}";const auto target=find_endpoint(path);
                 if(!target)operation->activation_result=0x80070490U;
-                else if(iid!=interfaces[Client] && iid!=interfaces[Client2])operation->activation_result=no_interface;
+                else if(iid!=interfaces[Client] && iid!=interfaces[Client2] && iid!=interfaces[SpatialClient])operation->activation_result=no_interface;
                 else if(params)operation->activation_result=invalid;
                 else if(!audio::output_available())operation->activation_result=0x88890004U;
+                else if(iid==interfaces[SpatialClient])operation->activated=make_spatial_client(*target);
                 else operation->activated=make_client(iid==interfaces[Client2]?Client2:Client,follows_default?std::string{}:target->device.uid);
                 // caller 與 worker 各持一份 operation；先完成 handler AddRef 才喚醒 worker。
                 callbacks.reserve(3);
@@ -387,6 +487,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
                 else if(iid==interfaces[kind])p=arg(0);
                 else if(object->canonical==Device && iid==interfaces[Endpoint])p=create(object,Endpoint);
                 else if(object->canonical==Client && iid==interfaces[Client2])p=create(object,Client2);
+                else if((object->canonical==SpatialStream && iid==spatial_stream_base) || (object->canonical==SpatialObject && iid==spatial_object_base))
+                    p=object->pointers.at(object->canonical);
                 if(p){if(object->refs==UINT32_MAX)throw std::bad_alloc{};++object->refs;put(arg(2),p,bits);}else result=no_interface;
             }else if(name=="AddRef"){if(object->refs==UINT32_MAX)throw std::bad_alloc{};result=++object->refs;}
             else if(name=="Release"){
@@ -394,6 +496,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
                     if(object->canonical==Activation){if(object->activated)callback(object->activated,2,{object->activated});if(object->handler)callback(object->handler,2,{object->handler});}
                     for(const auto& [k,p]:object->pointers){(void)k;bridge.objects.erase(p);(void)free_heap(memory,p,state);}
                     if(object->canonical==SessionControl && !--object->session->controls){object->session->display.clear();object->session->icon.clear();}
+                    // 釋放 ISpatialAudioObject 即撤銷該物件；釋放串流則停止輸出、撤銷全部物件並歸還通知物件。
+                    if(object->canonical==SpatialObject && object->voice){
+                        object->voice->active=false;
+                        if(object->render)std::erase(object->render->voices,object->voice);
+                        if(object->voice->buffer){(void)free_heap(memory,object->voice->buffer,state);object->voice->buffer=0;}
+                    }
+                    if(object->canonical==SpatialStream && object->stream && object->stream->spatial){
+                        auto& spatial_state=*object->stream->spatial;spatial_state.destroyed=true;spatial_state.updating=false;
+                        for(const auto& voice:spatial_state.voices)voice->active=false;
+                        spatial_state.voices.clear();
+                        {std::lock_guard lock(object->stream->pcm->mutex);object->stream->started=false;object->stream->pcm->playing=false;}
+                        if(spatial_state.notify){callback(spatial_state.notify,2,{spatial_state.notify});spatial_state.notify=0;}
+                    }
+                    if(object->owned){(void)free_heap(memory,object->owned,state);object->owned=0;}
                     if(object->stream && object->stream.use_count()==1){
                         auto& stream=*object->stream;stream.closed=true;stream.output.reset();
                         if(stream.data)(void)free_heap(memory,stream.data,state);update_session(stream.session);
@@ -489,7 +605,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
                 else if(name=="D_GetId"){out(1);put(arg(1),text(object->endpoint->id),bits);}
                 else if(name=="D_GetState")put(arg(1),present(*object->endpoint)?1U:4U); // DEVICE_STATE_ACTIVE／NOTPRESENT
                 else if(name=="D_OpenPropertyStore"){out(2);if(d(1)!=0)result=0x80070005U;else {auto store=std::make_shared<Object>();store->canonical=Properties;store->endpoint=object->endpoint;put(arg(2),create(store,Properties),bits);}}
-                else if(name=="D_Activate"){out(4);const auto iid=guid(arg(1));if(!(d(2)&1U))result=invalid;else if(arg(3))result=0x80004001U;else if(iid!=interfaces[Client] && iid!=interfaces[Client2])result=no_interface;else if(!audio::output_available() || !present(*object->endpoint))result=0x88890004U;else put(arg(4),make_client(iid==interfaces[Client2]?Client2:Client,object->endpoint->device.uid),bits);}
+                else if(name=="D_Activate"){out(4);const auto iid=guid(arg(1));if(!(d(2)&1U))result=invalid;else if(!accepted_activation_params(memory,arg(3),x86_,iid==interfaces[SpatialClient]))result=0x80004001U;else if(iid!=interfaces[Client] && iid!=interfaces[Client2] && iid!=interfaces[SpatialClient])result=no_interface;else if(!audio::output_available() || !present(*object->endpoint))result=0x88890004U;
+                    else if(iid==interfaces[SpatialClient])put(arg(4),make_spatial_client(*object->endpoint),bits);
+                    else put(arg(4),make_client(iid==interfaces[Client2]?Client2:Client,object->endpoint->device.uid),bits);}
                 else result=invalid;
             }else if(kind==Properties){
                 if(name=="P_GetCount")put(arg(1),std::size(property_keys));
@@ -506,6 +624,178 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
                     else if(index==1){put(arg(2),19,16);put(arg(2)+8,audio::environment_enabled()?audio::channel_mask(8):(info.device.output_channels==1?4U:3U));}
                     else if(index==2){const auto bytes=mix();const auto data=allocation(bytes);put(arg(2),65,16);put(arg(2)+8,bytes.size());put(arg(2)+8+unit,data,bits);}
                 }else if(name=="P_SetValue" || name=="P_Commit")result=0x80070005U;else result=invalid;
+            }else if(kind==SpatialClient){
+                const auto& info=*object->endpoint;
+                if(name=="SC_GetStaticObjectPosition"){
+                    check(arg(2),4);check(arg(3),4);check(arg(4),4);
+                    if(!spatial_static_type(d(1)))result=invalid;
+                    else {const auto p=spatial_static_position(d(1));put(arg(2),std::bit_cast<std::uint32_t>(p.x));put(arg(3),std::bit_cast<std::uint32_t>(p.y));put(arg(4),std::bit_cast<std::uint32_t>(p.z));}
+                }
+                // 端點本身的靜態聲道與 PKEY_AudioEndpoint_PhysicalSpeakers 一致：單聲道＝中置、立體聲＝前左右、環境音效開啟時 7.1。
+                else if(name=="SC_GetNativeStaticObjectTypeMask")put(arg(1),audio::environment_enabled()?0x1feU:(info.device.output_channels==1?0x8U:0x6U));
+                else if(name=="SC_GetMaxDynamicObjectCount")put(arg(1),spatial_dynamic_objects());
+                else if(name=="SC_GetSupportedAudioObjectFormatEnumerator"){
+                    out(1);
+                    std::vector<std::uint8_t> bytes(18);
+                    const auto store=[&](unsigned at,std::uint32_t value,unsigned count){for(unsigned i=0;i<count;++i)bytes[at+i]=static_cast<std::uint8_t>(value>>(8*i));};
+                    store(0,3,2);store(2,1,2);store(4,spatial_rate,4);store(8,spatial_rate*4,4);store(12,4,2);store(14,32,2);
+                    auto enumerator_object=std::make_shared<Object>();enumerator_object->canonical=FormatEnumerator;enumerator_object->owned=allocation(bytes);
+                    try{put(arg(1),create(enumerator_object,FormatEnumerator),bits);}catch(...){(void)free_heap(memory,enumerator_object->owned,state);throw;}
+                }
+                else if(name=="SC_GetMaxFrameCount"){check(arg(2),4);if(!object_format(arg(1)))result=unsupported_format;else put(arg(2),static_cast<std::uint32_t>(frames_at(1,spatial_rate)));}
+                else if(name=="SC_IsAudioObjectFormatSupported"){if(!object_format(arg(1)))result=unsupported_format;}
+                else if(name=="SC_IsSpatialAudioStreamAvailable"){const auto iid=guid(arg(1));if(iid!=interfaces[SpatialStream] && iid!=spatial_stream_base)result=spatial_stream_not_available;}
+                else if(name=="SC_ActivateSpatialAudioStream"){
+                    out(3);if(!arg(1))throw PointerError{};
+                    const auto iid=guid(arg(2));
+                    // PROPVARIANT（VT_BLOB）包住 SpatialAudioObjectRenderStreamActivationParams；Params2 在尾端多一個 Options。
+                    const auto vt=memory.load(GuestAddress{arg(1)},16);
+                    const auto size=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(1)+8},32));
+                    const auto blob=memory.load(GuestAddress{arg(1)+8+unit},bits);
+                    const std::uint32_t base=x86_?28U:40U;
+                    if(iid!=interfaces[SpatialStream] && iid!=spatial_stream_base)result=no_interface;
+                    else if(vt!=65 || !blob || (size!=base && size!=base+unit))result=invalid;
+                    else {
+                        memory.check(GuestAddress{blob},size,Access::Read);
+                        const auto field=[&](unsigned offset,unsigned width){return memory.load(GuestAddress{blob+offset},static_cast<std::uint8_t>(width));};
+                        const auto format_pointer=field(0,bits);
+                        const auto mask=static_cast<std::uint32_t>(field(unit,32)),min_dynamic=static_cast<std::uint32_t>(field(unit+4,32)),
+                            max_dynamic=static_cast<std::uint32_t>(field(unit+8,32)),category=static_cast<std::uint32_t>(field(unit+12,32));
+                        const auto event_handle=field(unit+16,bits),notify_object=field(2*unit+16,bits);
+                        const auto options=size>base?static_cast<std::uint32_t>(field(base,32)):0U;
+                        const auto event=runtime_.wait_objects.find(event_handle);
+                        if(!format_pointer)result=invalid;
+                        else if(!object_format(format_pointer))result=unsupported_format;
+                        else if((mask&~spatial_static_types) || (!mask && !max_dynamic) || min_dynamic>max_dynamic || category>14 || (options&~1U))result=invalid;
+                        else if(event==runtime_.wait_objects.end() || event->second.kind!=WaitObject::Kind::Event || !(event->second.access&2U))result=invalid;
+                        else if(options)result=0x88890022U; // 共用 PCM 路徑沒有硬體 offload
+                        else if(min_dynamic>spatial_dynamic_objects())result=spatial_no_more_objects;
+                        else if(!audio::output_available() || !present(*object->endpoint))result=0x88890004U;
+                        else {
+                            if(notify_object)(void)foreign_method(notify_object,3);
+                            auto stream_object=std::make_shared<Object>();stream_object->canonical=SpatialStream;stream_object->stream=std::make_shared<Stream>();
+                            auto& s=*stream_object->stream;auto& pcm=*s.pcm;s.device=info.device.uid;
+                            auto spatial_state=std::make_shared<SpatialRender>();
+                            spatial_state->static_mask=mask;spatial_state->max_dynamic=std::min(max_dynamic,spatial_dynamic_objects());spatial_state->category=category;
+                            spatial_state->frames=static_cast<std::uint32_t>(frames_at(1,spatial_rate));
+                            s.spatial=spatial_state;
+                            (void)mapping_session();
+                            pcm.progress_notify=[wake=mapping_wake()]() noexcept {if(wake)wake->notify();};
+                            {
+                                std::lock_guard lock(pcm.mutex);
+                                pcm.channels=2;pcm.channel_mask=3;pcm.bits=32;pcm.floating=true;pcm.rate=pcm.frequency=spatial_rate;pcm.streaming=true;
+                                try{s.output=audio::open_output(s.pcm,s.device);}catch(const std::runtime_error&){result=0x8889000fU;}
+                                if(!result){
+                                    s.format=PcmWaveFormat{2,spatial_rate,32,8,true,3,32};
+                                    s.capacity=static_cast<std::uint32_t>(frames_at(wasapi_min_periods(),spatial_rate));
+                                    s.event=event_handle;s.flags=0x40000U;s.category=category;s.initialized=true;s.observed_frames=pcm.rendered_frames;
+                                    apply_stream_volume(s);
+                                }
+                            }
+                            if(!result){
+                                put(arg(3),create(stream_object,SpatialStream),bits);
+                                if(notify_object){callback(notify_object,1,{notify_object});spatial_state->notify=notify_object;}
+                                trace_audio_event("spatial_initialize",&s,spatial_rate);
+                                if(audio_stats_enabled())std::fprintf(stderr,"spatial_init pid=%d stream=%p static_mask=0x%x max_dynamic=%u category=%u capacity=%u\n",
+                                    static_cast<int>(::getpid()),static_cast<const void*>(&s),mask,spatial_state->max_dynamic,category,s.capacity);
+                            }
+                        }
+                    }
+                }else result=invalid;
+            }else if(kind==FormatEnumerator){
+                if(name=="SF_GetCount")put(arg(1),1);
+                else if(name=="SF_GetFormat"){out(2);if(d(1))result=invalid;else put(arg(2),object->owned,bits);} // 列舉器持有，呼叫端不釋放
+                else result=invalid;
+            }else if(kind==SpatialStream){
+                auto& s=*object->stream;auto& spatial_state=*s.spatial;auto& pcm=*s.pcm;std::lock_guard lock(pcm.mutex);advance(s);
+                if(name=="SS_GetAvailableDynamicObjectCount")put(arg(1),spatial_state.available());
+                else if(name=="SS_GetService"){out(2);if(guid(arg(1))==interfaces[Clock])put(arg(2),make(Clock,object->stream),bits);else result=no_interface;}
+                else if(name=="SS_Start"){
+                    // 開始即要求第一個週期的資料；之後依實際播放量每 10 ms 通知一次。
+                    if(s.started)result=not_stopped;
+                    else {s.started=true;pcm.playing=true;s.observed_frames=pcm.rendered_frames;s.event_origin_frames=s.clock_frames;s.event_periods=0;
+                        signal_stream(s,runtime_);trace_audio_event("spatial_start",&s);}
+                }else if(name=="SS_Stop"){
+                    if(!s.started)result=1;
+                    else {
+                        s.started=false;pcm.playing=false;trace_audio_event("spatial_stop",&s,static_cast<std::uint32_t>(s.clock_frames));
+                        if(const auto trace=std::getenv("X64ARM_TRACE_AUDIO");trace && std::string_view(trace)=="1")
+                            std::cerr<<"spatial_output frames="<<s.clock_frames<<" peak_left="<<pcm.rendered_left_peak<<" peak_right="<<pcm.rendered_right_peak<<'\n';
+                    }
+                }else if(name=="SS_Reset"){
+                    // 清掉未播放資料、時鐘歸零，並撤銷全部作用中的物件。
+                    if(s.started)result=spatial_stream_not_stopped;else if(spatial_state.updating)result=spatial_out_of_order;
+                    else {pcm.pcm.clear();pcm.cursor=0;s.clock_frames=s.event_origin_frames=s.event_periods=0;for(const auto& voice:spatial_state.voices)voice->active=false;spatial_state.voices.clear();}
+                }else if(name=="SS_BeginUpdatingAudioObjects"){
+                    check(arg(1),4);check(arg(2),4);
+                    if(spatial_state.updating)result=spatial_out_of_order;
+                    else {spatial_state.updating=true;++spatial_state.pass;put(arg(1),spatial_state.available());put(arg(2),spatial_state.frames);}
+                }else if(name=="SS_EndUpdatingAudioObjects"){
+                    if(!spatial_state.updating)result=spatial_out_of_order;
+                    else {
+                        // 本週期取過緩衝的物件依位置與音量混成立體聲；沒取緩衝的物件本週期靜音。設定結束的物件只取到指定 frame，之後撤銷。
+                        const auto frames=spatial_state.frames;
+                        std::vector<float> mixed(static_cast<std::size_t>(frames)*2,0.0F);
+                        std::vector<std::uint8_t> samples(static_cast<std::size_t>(frames)*4);
+                        for(auto it=spatial_state.voices.begin();it!=spatial_state.voices.end();){
+                            auto& voice=**it;
+                            if(voice.written_pass==spatial_state.pass && voice.volume>0){
+                                memory.read(GuestAddress{voice.buffer},samples);
+                                const auto [left,right]=spatial_stereo(voice.type==1?voice.position:spatial_static_position(voice.type));
+                                const float gain_left=left*voice.volume,gain_right=right*voice.volume;
+                                const auto limit=voice.end_pass==spatial_state.pass?std::min(voice.end_frames,frames):frames;
+                                for(std::uint32_t f=0;f<limit;++f){
+                                    float sample;std::memcpy(&sample,samples.data()+f*4,4);
+                                    if(!std::isfinite(sample))continue;
+                                    mixed[f*2]+=sample*gain_left;mixed[f*2+1]+=sample*gain_right;
+                                }
+                            }
+                            if(voice.end_pass==spatial_state.pass){voice.active=false;it=spatial_state.voices.erase(it);}else ++it;
+                        }
+                        spatial_state.updating=false;
+                        const auto old_size=pcm.pcm.size();
+                        pcm.pcm.resize(old_size+mixed.size()*4);
+                        std::memcpy(pcm.pcm.data()+old_size,mixed.data(),mixed.size()*4);
+                        // 不等事件連續提交時只保留最近的資料，延遲不超過佇列容量再多一個週期。
+                        const std::size_t frame_bytes=pcm.frame_bytes(),queued=pcm.pcm.size()/frame_bytes,limit=static_cast<std::size_t>(s.capacity)+frames;
+                        if(queued>limit)pcm.pcm.erase(pcm.pcm.begin(),pcm.pcm.begin()+static_cast<std::ptrdiff_t>((queued-limit)*frame_bytes));
+                        // 佇列還放得下完整週期就追加通知，開始後很快填到與共用模式串流相同的緩衝深度。
+                        if(s.started && pcm.pcm.size()/frame_bytes+frames<=s.capacity)signal_stream(s,runtime_,true);
+                    }
+                }else if(name=="SS_ActivateSpatialAudioObject"){
+                    out(2);const auto type=d(1);
+                    if(type!=1 && !spatial_static_type(type))result=invalid;
+                    else if(type==1 && !spatial_state.available())result=spatial_no_more_objects;
+                    else if(type!=1 && !(spatial_state.static_mask&type))result=spatial_static_not_available;
+                    else if(type!=1 && std::any_of(spatial_state.voices.begin(),spatial_state.voices.end(),[&](const auto& v){return v->type==type;}))result=spatial_already_active;
+                    else {
+                        auto voice=std::make_shared<SpatialVoice>();voice->type=type;
+                        voice->buffer=allocate_heap(memory,static_cast<std::size_t>(spatial_state.frames)*4);if(!voice->buffer)throw std::bad_alloc{};
+                        auto voice_object=std::make_shared<Object>();voice_object->canonical=SpatialObject;voice_object->voice=voice;voice_object->render=s.spatial;
+                        try{put(arg(2),create(voice_object,SpatialObject),bits);}catch(...){(void)free_heap(memory,voice->buffer,state);throw;}
+                        spatial_state.voices.push_back(std::move(voice));
+                    }
+                }else result=invalid;
+            }else if(kind==SpatialObject){
+                auto& voice=*object->voice;auto& spatial_state=*object->render;
+                if(name=="SO_IsActive")put(arg(1),voice.active && !spatial_state.destroyed?1U:0U);
+                else if(name=="SO_GetAudioObjectType")put(arg(1),voice.type);
+                else if(spatial_state.destroyed)result=spatial_destroyed;
+                else if(!voice.active)result=spatial_invalidated;
+                // 緩衝、結束、位置與音量都只能在 Begin／EndUpdatingAudioObjects 之間設定；位置與音量延續到之後的週期。
+                else if(!spatial_state.updating)result=spatial_out_of_order;
+                else if(name=="SO_GetBuffer"){
+                    out(1);check(arg(2),4);
+                    memory.write(GuestAddress{voice.buffer},std::vector<std::uint8_t>(static_cast<std::size_t>(spatial_state.frames)*4));
+                    voice.written_pass=spatial_state.pass;put(arg(1),voice.buffer,bits);put(arg(2),spatial_state.frames*4);
+                }else if(name=="SO_SetEndOfStream"){if(d(1)>spatial_state.frames)result=invalid;else {voice.end_frames=d(1);voice.end_pass=spatial_state.pass;}}
+                else if(name=="SO_SetPosition"){
+                    const SpatialPosition position{float_arg(1),float_arg(2),float_arg(3)};
+                    if(voice.type!=1)result=spatial_property_not_supported;
+                    else if(!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z))result=invalid;
+                    else voice.position=position;
+                }else if(name=="SO_SetVolume"){const auto level=float_arg(1);if(!std::isfinite(level) || level<0 || level>1)result=invalid;else voice.volume=level;}
+                else result=invalid;
             }else if(object->stream && std::any_of(methods(kind).begin(),methods(kind).end(),[&](const auto& method){return method.name==name;})){
                 auto& s=*object->stream;auto& pcm=*s.pcm;std::lock_guard lock(pcm.mutex);advance(s);
                 if(name=="A_GetMixFormat"){out(1);put(arg(1),allocation(mix()),bits);}
@@ -634,7 +924,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
                                 }
                             }}
                     }
-                }else if(name=="C_GetFrequency")put(arg(1),wasapi_mix_rate(),64); // 端點時鐘頻率即混音取樣率
+                }else if(name=="C_GetFrequency")put(arg(1),s.spatial?s.format.rate:wasapi_mix_rate(),64); // 端點時鐘頻率即混音取樣率；空間音訊串流以 48 kHz 物件格式計
                 else if(name=="C_GetPosition"){check(arg(1),8);if(arg(2))check(arg(2),8);put(arg(1),s.clock_frames,64);if(arg(2))put(arg(2),runtime_.clock_ticks,64);}
                 else if(name=="C_GetCharacteristics")put(arg(1),0);
                 else if(name=="V_GetChannelCount")put(arg(1),s.format.channels);
@@ -651,6 +941,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
             }else result=invalid;
         }
     }catch(const PointerError&){result=pointer_error;}catch(const MemoryFault&){result=pointer_error;}catch(const std::bad_alloc&){result=0x8007000eU;}
+    // 診斷（X64ARM_TRACE_AUDIO=1 或 fail）：印出回傳失敗 HRESULT 的方法，定位音訊中介層初始化失敗的呼叫（成功與 S_FALSE 不印）。
+    static const bool trace_failures=[] {const auto* trace=std::getenv("X64ARM_TRACE_AUDIO");
+        return trace && (std::string_view(trace)=="1" || std::string_view(trace)=="fail");}();
+    if(trace_failures && (result&0x80000000U))std::fprintf(stderr,"[audio_fail] pid=%d %.*s hr=0x%08x\n",static_cast<int>(::getpid()),
+        static_cast<int>(name.size()),name.data(),static_cast<unsigned>(result));
     if(!result && !callbacks.empty()){
         try{start_callbacks(state,memory,std::move(callbacks),event_data?Continuation::ReturnZeroFreeHeap:Continuation::Return,event_data);}
         catch(...){if(event_data)(void)free_heap(memory,event_data,state);throw;}

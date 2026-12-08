@@ -193,6 +193,8 @@ void WindowsServices::swap_gui_mouse_buttons(const GuestMemory& memory,GuiMessag
 }
 void WindowsServices::record_mouse_move_point(std::int64_t x,std::int64_t y,std::uint32_t time,std::uint64_t extra){
     if(!interactive_station())return;
+    // 位置仍個別可見時更新追蹤，避免同一批輸入快速離開再返回而漏掉離開通知或停留重計。
+    update_mouse_tracking({static_cast<std::int32_t>(x),static_cast<std::int32_t>(y)},false);
     const MouseMoveSample sample{x,y,time,std::bit_cast<std::int64_t>(extra)};
     initialize_shared_windows();
     if(shared_windows_){append_shared_mouse_move(*shared_windows_,sample);return;}

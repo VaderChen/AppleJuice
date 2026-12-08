@@ -7,7 +7,7 @@ if(symbol=="glTexImage1D" || symbol=="glTexSubImage1D"){
     if(n(3)<0 || (!proxy && n(3)>16384)){error(c,invalid_value);return finish(0);}
     const auto format=d(sub?4:5),type=d(sub?5:6);const auto pixels=arg(sub?6:7);
     auto& input=c.input_scratch;input.clear();
-    if(!proxy && pixels){const auto bytes=pixel_bytes(c.client,n(3),1,format,type,false);if(!bytes){error(c,invalid_enum);return finish(0);}read_reusable(memory,pixels,*bytes,input);}
+    if(!proxy && (pixels || has_pixel_unpack())){const auto bytes=pixel_bytes(c.client,n(3),1,format,type,false);if(!bytes){error(c,invalid_enum);return finish(0);}if(!copy_pixel_input(pixels,*bytes,input))return finish(0);}
     const std::array<std::uint64_t,9> values=sub?std::array<std::uint64_t,9>{d(0),d(1),d(2),0,d(3),1,format,type,pixels}:std::array<std::uint64_t,9>{d(0),d(1),d(2),d(3),1,d(4),format,type,pixels};
     try{c.native->execute(sub?GlOperation::TexSubImage2D:GlOperation::TexImage2D,values,input,{});}catch(const std::bad_alloc&){error(c,out_of_memory);}
     return finish(0);

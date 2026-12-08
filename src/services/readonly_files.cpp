@@ -1,4 +1,5 @@
 #include "x64arm/startup_profile.hpp"
+#include "readonly_parent_memo.hpp"
 #include "x64arm/readonly_files.hpp"
 #include <string_view>
 #include <tuple>
@@ -15,6 +16,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
@@ -233,8 +235,31 @@ bool ReadOnlyFiles::readonly_descriptor(int descriptor) const {
 }
 bool ReadOnlyFiles::readonly_identity(std::uint64_t device,std::uint64_t inode) const {
 #if !defined(_WIN32)
+    // readonly_files_ 含每個已發布的內建模組（FH6 約數百個），原本每次 open_host 都逐一 stat，
+    // 開檔一次約 1 ms。來源身分依宿主路徑快取並設短有效期：發布模組不可變，其餘唯讀來源客體無法改寫，
+    // 宿主端替換最慢在有效期後生效；stat 失敗不快取，下次照舊重試。
+    using Clock=std::chrono::steady_clock;
+    struct Identity {std::uint64_t device{},inode{};Clock::time_point checked{};};
+    struct Cache {std::mutex mutex;std::unordered_map<std::string,Identity> paths;};
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_READONLY_IDENTITY_CACHE");return !value || std::string_view(value)!="0";}();
+    static auto* cache=new Cache;  // 程序結束時不解構，避免與結束期間的檔案操作競爭。
+    constexpr auto lifetime=std::chrono::seconds(5);
+    const auto now=Clock::now();
+    std::unique_lock lock(cache->mutex,std::defer_lock);if(enabled)lock.lock();
     for(const auto& [key,path]:readonly_files_) {
-        (void)key;struct stat original{};
+        (void)key;
+        if(enabled) {
+            auto found=cache->paths.find(path.native());
+            if(found==cache->paths.end() || now-found->second.checked>=lifetime) {
+                struct stat original{};
+                if(::stat(path.c_str(),&original)!=0){if(found!=cache->paths.end())cache->paths.erase(found);continue;}
+                if(cache->paths.size()>=65536)cache->paths.clear();
+                found=cache->paths.insert_or_assign(path.native(),Identity{static_cast<std::uint64_t>(original.st_dev),static_cast<std::uint64_t>(original.st_ino),now}).first;
+            }
+            if(device==found->second.device && inode==found->second.inode)return true;
+            continue;
+        }
+        struct stat original{};
         if(::stat(path.c_str(),&original)==0 && device==static_cast<std::uint64_t>(original.st_dev) && inode==original.st_ino)return true;
     }
 #else
@@ -298,6 +323,14 @@ bool ReadOnlyFiles::readonly_descendants(std::string_view key) const {
         std::any_of(readonly_files_.begin(),readonly_files_.end(),[&](const auto& item){return item.first.starts_with(prefix);});
 }
 ReadOnlyFiles::Resolved ReadOnlyFiles::resolve(std::string path, bool directory_only, std::string* leaf, bool metadata_only,bool follow_leaf,unsigned depth,bool strict_root) const {
+#if !defined(_WIN32)
+    // 同一次開檔已由 reparse 解析相同父目錄且確認葉節點不是 reparse point：直接取用（一次即失效）。
+    // 此時 follow_leaf 只影響葉節點 reparse 展開，結果與重新解析相同。
+    if(directory_only && leaf && !metadata_only && !depth && !strict_root)if(auto* memo=detail::active_parent_resolve_memo(this);memo && memo->resolved && memo->path==path){
+        const auto stored=std::move(memo->resolved);auto& value=*static_cast<Resolved*>(stored.get());
+        Resolved result=value;value.descriptor=-1;*leaf=std::move(memo->leaf);return result;
+    }
+#endif
     security::NativeFileIdentityScope identity_scope;
     auto result=resolve_mapped(std::move(path),directory_only,leaf,metadata_only,depth,follow_leaf,strict_root);
     if(result.error && result.key.size()>2 && result.key[1]==':'){
@@ -1513,7 +1546,8 @@ OpenHostFile ReadOnlyFiles::open_host(std::string path,std::uint32_t access,std:
     }
     if(!writable_)return {{},{},{},50,false};
     const bool open_reparse=(flags_value&0x00200000U)!=0;
-    if(!open_reparse){const auto followed=follow_reparse(path);if(followed.second && followed.second!=50)return {{},{},{},followed.second,false};if(!followed.second)path=followed.first;}
+    std::optional<detail::ParentResolveScope> parent_memo;
+    if(!open_reparse){parent_memo.emplace(this);const auto followed=follow_reparse(path);if(followed.second && followed.second!=50)return {{},{},{},followed.second,false};if(!followed.second)path=followed.first;}
 #if defined(__APPLE__)
     if(open_reparse){
         const auto point=reparse(path);
@@ -1542,23 +1576,30 @@ OpenHostFile ReadOnlyFiles::open_host(std::string path,std::uint32_t access,std:
     const bool deleting=(flags_value&0x04000000U)!=0;
     if(deleting)access|=0x10000U;
 #if !defined(_WIN32)
-    if(!readonly_files_.empty() || !readonly_mounts_.empty() || network_path(path)) {
+    // 唯讀來源（唯讀檔、唯讀掛載、應用程式來源）以完整解析取得內容描述元。一般路徑不必每次先完整解析
+    // 再丟棄：父目錄解析已回報唯讀對應，葉節點另以 inode 核對唯讀檔；網路路徑維持原本先完整解析的順序。
+    const bool readonly_sources=!readonly_files_.empty() || !readonly_mounts_.empty();
+    const bool network=network_path(path);
+    const auto readonly_open=[&]()->std::optional<OpenHostFile>{
         auto mapped=resolve(path);FileDescriptor descriptor{mapped.descriptor};
-        if(mapped.readonly_file) {
-            if(mapped.error)return {mapped.key,{},{},mapped.error,false};
+        if(!mapped.readonly_file)return std::nullopt;
+            if(mapped.error)return OpenHostFile{mapped.key,{},{},mapped.error,false};
             constexpr std::uint32_t read_access=0x80000000U|0x20000000U|1U|8U|0x20U|0x80U|0x20000U|0x100000U;
-            if((access&~read_access) || disposition!=3)return {mapped.key,{},{},5,true};
-            if(const auto error=authorize(descriptor.value,access))return {mapped.key,{},{},error,true};
-            struct stat info{};if(::fstat(descriptor.value,&info)<0)return {mapped.key,{},{},native_error(),true};
-            const auto details=metadata(info,descriptor.value);if(const auto error=sharing_error(details,access,sharing))return {mapped.key,{},{},error,true};
+            if((access&~read_access) || disposition!=3)return OpenHostFile{mapped.key,{},{},5,true};
+            if(const auto error=authorize(descriptor.value,access))return OpenHostFile{mapped.key,{},{},error,true};
+            struct stat info{};if(::fstat(descriptor.value,&info)<0)return OpenHostFile{mapped.key,{},{},native_error(),true};
+            const auto details=metadata(info,descriptor.value);if(const auto error=sharing_error(details,access,sharing))return OpenHostFile{mapped.key,{},{},error,true};
             auto state=file_state(details,true);
             auto file=std::make_shared<HostFile>(descriptor.value);descriptor.value=-1;
-            file->state_=state;file->access_=access;file->sharing_=sharing;file->readonly_=true;file->volume_=mapped.volume;file->network_lease_=mapped.network_lease;if(const auto error=attach_shared_file(*file))return {mapped.key,{},{},error,true};std::erase_if(state->opens,[](const auto& weak){return weak.expired();});state->opens.push_back(file);
-            return {mapped.key,file,file->information().metadata,0,true};
-        }
-    }
+            file->state_=state;file->access_=access;file->sharing_=sharing;file->readonly_=true;file->volume_=mapped.volume;file->network_lease_=mapped.network_lease;if(const auto error=attach_shared_file(*file))return OpenHostFile{mapped.key,{},{},error,true};std::erase_if(state->opens,[](const auto& weak){return weak.expired();});state->opens.push_back(file);
+            return OpenHostFile{mapped.key,file,file->information().metadata,0,true};
+    };
+    if(network)if(auto opened=readonly_open())return std::move(*opened);
 #endif
     std::string leaf;auto parent=resolve(path,true,&leaf,false,!(flags_value&0x00200000U));
+#if !defined(_WIN32)
+    if(!network && readonly_sources && parent.readonly_file){if(parent.descriptor>=0){::close(parent.descriptor);parent.descriptor=-1;}if(auto opened=readonly_open())return std::move(*opened);}
+#endif
     if(parent.error==5 && parent.key.size()==3 && parent.key[1]==':' && parent.key[2]=='/' && disposition==3 && (flags_value&0x02000000U)){
         auto root=resolve(std::move(path),false,nullptr,false,!(flags_value&0x00200000U));if(!root.error){parent=std::move(root);leaf=".";}
     }
@@ -1569,6 +1610,8 @@ OpenHostFile ReadOnlyFiles::open_host(std::string path,std::uint32_t access,std:
     FileDescriptor directory{parent.descriptor};struct stat previous{};
     bool existed=::fstatat(directory.value,leaf.c_str(),&previous,AT_SYMLINK_NOFOLLOW)==0;
     if(!existed && errno!=ENOENT)return {parent.key,{},{},native_error(),false};
+    // 以其他路徑（例如硬連結）到達唯讀檔：沿用唯讀開啟契約。
+    if(existed && !network && !readonly_files_.empty() && readonly_identity(static_cast<std::uint64_t>(previous.st_dev),previous.st_ino))if(auto opened=readonly_open())return std::move(*opened);
     if(existed && disposition==1)return {parent.key,{},{},80,true};
     if(existed && !S_ISREG(previous.st_mode) && !S_ISDIR(previous.st_mode))return {parent.key,{},{},5,true};
     if(existed)if(const auto error=sharing_error(metadata(previous),access,sharing))return {parent.key,{},{},error,true};

@@ -347,7 +347,7 @@ void WindowsServices::poll_joystick_captures(){
     }
 }
 std::optional<std::uint32_t> WindowsServices::invoke_dinput(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
-    if(service.family=="internal-dinput" && service.symbol.starts_with("Winrt."))return invoke_winrt_gamepad(state,memory,service);
+    if(service.family=="internal-dinput" && (service.symbol.starts_with("Winrt.") || service.symbol.starts_with("Ff.") || service.symbol.starts_with("Async.")))return invoke_winrt_gamepad(state,memory,service);
     if(service.family=="windows.gaming.input.dll"){
         const WindowsCall call(state,memory,service);
         const auto finish=[&](std::uint32_t result){call.return_to(state,result);return std::optional<std::uint32_t>{};};
@@ -358,9 +358,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_dinput(GuestState& state,Gu
             for(const auto& [address,view]:gamepads.views){
                 const auto& object=view.object;
                 if(address!=object->canonical)continue;
-                const auto pad=gamepads.pads.find(object->device);
-                const auto cached=object==gamepads.factory || (pad!=gamepads.pads.end() && object==pad->second);
-                // 工廠與已連線手把各持有一個程序快取引用，僅客體引用與事件阻止卸載。
+                bool cached=false;
+                if(object->kind==WinrtGamepadObject::Kind::Factory){const auto it=gamepads.factories.find(object->type);cached=it!=gamepads.factories.end() && it->second==object;}
+                else if(object->kind==WinrtGamepadObject::Kind::Pad){const auto it=gamepads.controllers.find({object->type,object->device});cached=it!=gamepads.controllers.end() && it->second==object;}
+                else if(object->kind==WinrtGamepadObject::Kind::Motor){const auto it=gamepads.motors.find(object->device);cached=it!=gamepads.motors.end() && it->second==object;}
+                // 工廠、已連線控制器與力回饋馬達各持有一個程序快取引用，僅客體引用與事件阻止卸載。
                 if(object->references>static_cast<std::uint32_t>(cached))return finish(1);
             }
             return finish(0);

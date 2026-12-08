@@ -261,5 +261,6 @@ static HRESULT WINAPI named_at(INamedPropertyStore *p,DWORD i,BSTR *out)
     release_list(list);return hr;
 }
 #include "guest_propsys_memstore_persist.inc"
+#include "guest_mf_propvariant_stream.inc"
 #include "guest_propsys_set_storage.inc"
 #include "guest_propsys_store_adapter.inc"

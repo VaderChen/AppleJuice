@@ -48,9 +48,9 @@ struct Format {
     }
 };
 bool is_adpcm_format(unsigned tag){return tag==2 || tag==audio::ima_adpcm_tag;}
-Format read_format(GuestMemory& memory,std::uint64_t pointer,unsigned available=UINT32_MAX){
-    if(!pointer || available<16)throw AcmError{11};
-    const auto get=[&](unsigned at,std::uint8_t bits){return static_cast<unsigned>(memory.load(GuestAddress{pointer+at},bits));};
+template<class Get,class Read>
+Format parse_acm_format(const Get& get,const Read& read,std::size_t available){
+    if(available<16)throw AcmError{11};
     Format f{get(0,16),get(2,16),get(4,32),get(8,32),get(12,16),get(14,16),{}};
     if(!f.channels || f.channels>2 || f.rate<1000 || f.rate>384000 || !f.align || !f.average)throw AcmError{512};
     if(f.tag==1 || f.tag==3){if((f.tag==3 && f.bits!=32) || (f.bits!=8 && f.bits!=16 && f.bits!=24 && f.bits!=32) || f.align!=f.channels*f.bits/8 || f.average!=f.rate*f.align)throw AcmError{512};}
@@ -58,7 +58,7 @@ Format read_format(GuestMemory& memory,std::uint64_t pointer,unsigned available=
         if(available<22)throw AcmError{11};
         const auto extra=get(16,16);
         if(extra>available-18U)throw AcmError{11};
-        std::vector<std::uint8_t> bytes(18U+extra);memory.read(GuestAddress{pointer},bytes);
+        std::vector<std::uint8_t> bytes(18U+extra);read(bytes);
         f.adpcm=audio::parse_adpcm_format(bytes);if(!f.adpcm)throw AcmError{512};
     }else if(f.tag==audio::ima_adpcm_tag){
         if(available<20)throw AcmError{11};
@@ -85,6 +85,23 @@ Format read_format(GuestMemory& memory,std::uint64_t pointer,unsigned available=
         f.mpeg_layer=3;
     }else throw AcmError{512};
     return f;
+}
+Format read_format(GuestMemory& memory,std::uint64_t pointer,unsigned available=UINT32_MAX){
+    if(!pointer)throw AcmError{11};
+    const auto get=[&](unsigned at,std::uint8_t bits){
+        return static_cast<unsigned>(memory.load(GuestAddress{pointer+at},bits));
+    };
+    const auto read=[&](std::span<std::uint8_t> bytes){memory.read(GuestAddress{pointer},bytes);};
+    return parse_acm_format(get,read,available);
+}
+Format read_format(std::span<const std::uint8_t> format){
+    const auto get=[&](unsigned at,std::uint8_t bits){
+        std::uint32_t value=0;
+        for(unsigned i=0;i<bits/8;++i)value|=std::uint32_t{format[at+i]}<<(8*i);
+        return value;
+    };
+    const auto read=[&](std::span<std::uint8_t> bytes){std::copy_n(format.begin(),bytes.size(),bytes.begin());};
+    return parse_acm_format(get,read,format.size());
 }
 unsigned builtin_codec_for(unsigned source,unsigned destination){
     if(source==2 || destination==2)return acm::ms_adpcm_codec;
@@ -359,6 +376,7 @@ struct wave::AcmStream::Data {
     Stream stream;
     bool capture;
     Data(Format source,Format destination,bool input):stream(std::move(source),std::move(destination),{}),capture(input){}
+    static std::unique_ptr<AcmStream> open(Format wire,bool capture,const AcmState* catalog);
     const Format& wire()const{return capture?stream.destination:stream.source;}
     const Format& pcm()const{return capture?stream.source:stream.destination;}
 };
@@ -414,18 +432,23 @@ struct AcmState {std::map<std::uint64_t,std::shared_ptr<Stream>> streams;std::ma
         for(unsigned i=0;i<enabled.size();++i)order.push_back(acm::builtin_driver_base+i);
     }
 };
+std::unique_ptr<wave::AcmStream> wave::AcmStream::Data::open(Format wire,bool capture,const AcmState* catalog){
+    if(wire.tag==1 || wire.tag==3)return {};
+    const auto codec=builtin_codec_for(wire.tag,1);
+    if(catalog && (!catalog->installed[codec] || !catalog->enabled[codec]))return {};
+    const auto align=2*wire.channels;
+    Format pcm{1,wire.channels,wire.rate,wire.rate*align,align,16,{}};
+    auto data=capture?std::make_unique<Data>(std::move(pcm),std::move(wire),true):
+        std::make_unique<Data>(std::move(wire),std::move(pcm),false);
+    return std::unique_ptr<AcmStream>(new AcmStream(std::move(data)));
+}
 std::unique_ptr<wave::AcmStream> wave::AcmStream::open(GuestMemory& memory,std::uint64_t address,bool capture,const AcmState* catalog){
-    try{
-        auto wire=read_format(memory,address);
-        if(wire.tag==1 || wire.tag==3)return {};
-        const auto codec=builtin_codec_for(wire.tag,1);
-        if(catalog && (!catalog->installed[codec] || !catalog->enabled[codec]))return {};
-        const auto align=2*wire.channels;
-        Format pcm{1,wire.channels,wire.rate,wire.rate*align,align,16,{}};
-        auto data=capture?std::make_unique<Data>(std::move(pcm),std::move(wire),true):
-            std::make_unique<Data>(std::move(wire),std::move(pcm),false);
-        return std::unique_ptr<AcmStream>(new AcmStream(std::move(data)));
-    }catch(const AcmError&){return {};}
+    try{return Data::open(read_format(memory,address),capture,catalog);}
+    catch(const AcmError&){return {};}
+}
+std::unique_ptr<wave::AcmStream> wave::AcmStream::open(std::span<const std::uint8_t> format,const AcmState* catalog){
+    try{return Data::open(read_format(format),false,catalog);}
+    catch(const AcmError&){return {};}
 }
 std::optional<std::uint32_t> WindowsServices::invoke_acm(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     AcmCall arg(state,memory,service);auto name=service.symbol;const auto d=[&](unsigned n){return static_cast<unsigned>(arg(n));};const std::uint8_t pointer_bits=x86_?32:64;std::uint32_t result=0;

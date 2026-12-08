@@ -27,6 +27,8 @@
 #include <csignal>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <setjmp.h>
 #include <unistd.h>
 #include "x64arm/startup_profile.hpp"
 #include "parallel_mapping_lock.hpp"
@@ -40,6 +42,9 @@
 #include "service_callback_task.hpp"
 #include "x64arm/windows_unwind.hpp"
 #include "guest_heap_layout.hpp"
+#include "windows_callback_stack.hpp"
+#include "vectored_fast_frame.hpp"
+#include "seh_fast_frame.hpp"
 #include "wow64_work_list.hpp"
 #include "resident_service_policy.hpp"
 #include "gui_timing_layout.h"
@@ -250,20 +255,27 @@
 
 #include <shared_mutex>
 namespace x64arm::detail {void peek_idle_invalidate() noexcept;}
-namespace x64arm::detail {bool api_ring_enabled() noexcept;void api_ring_record(std::uint64_t rsp,std::uint64_t rip,std::uint64_t first,std::uint64_t second) noexcept;}
-namespace x64arm::detail {ParallelMappingLock& parallel_mapping_mutex() noexcept;void stream_timing_dump(std::FILE*) noexcept;}
+namespace x64arm::detail {bool api_ring_enabled() noexcept;void api_ring_record(std::uint64_t rsp,std::uint64_t rip,std::uint64_t first,std::uint64_t second) noexcept;
+    std::vector<std::pair<std::uint64_t,std::array<std::uint64_t,4>>> api_ring_all();}
+namespace x64arm::detail {ParallelMappingLock& parallel_mapping_mutex() noexcept;void stream_timing_dump(std::FILE*) noexcept;void worker_exception_dump(std::FILE*) noexcept;}
+namespace x64arm {bool d3d12_fence_events_any(const D3D12State&,const std::function<bool(std::uint64_t)>&);}
 namespace x64arm {
 namespace {
-// 診斷（X64ARM_DEBUG_HOST_FAULT=<檔案>，預設關閉）：宿主 SIGSEGV／SIGBUS 時把訊號、位址與呼叫堆疊附加到檔案，再交給原本的處理程序
-// （客體記憶體錯誤仍由既有處理程序承接）。用於子程序在宿主層級崩潰、沒有留下停止原因的情形。
-struct sigaction host_fault_previous[2];int host_fault_fd=-1;
+// 診斷（X64ARM_DEBUG_HOST_FAULT=<檔案>，預設關閉）：宿主 SIGSEGV／SIGBUS／SIGABRT／SIGILL／SIGTRAP 時把訊號、位址、執行緒與
+// 呼叫堆疊附加到檔案，再交給原本的處理程序（客體記憶體錯誤仍由既有處理程序承接）。用於子程序在宿主層級崩潰、沒有留下停止原因，
+// 且系統當機報告因數量上限未產生的情形（abort、斷言與 __builtin_trap 也要涵蓋）。
+constexpr std::array<int,5> host_fault_signals{SIGSEGV,SIGBUS,SIGABRT,SIGILL,SIGTRAP};
+struct sigaction host_fault_previous[host_fault_signals.size()];int host_fault_fd=-1;
 void host_fault_handler(int sig,siginfo_t* info,void* context){
     if(host_fault_fd>=0){
-        char header[96];const int length=std::snprintf(header,sizeof(header),"signal=%d address=%p\n",sig,info?info->si_addr:nullptr);
+        std::uint64_t thread=0;(void)::pthread_threadid_np(nullptr,&thread);
+        char header[160];const int length=std::snprintf(header,sizeof(header),"signal=%d address=%p pid=%d host_thread=%llu\n",sig,info?info->si_addr:nullptr,
+            static_cast<int>(::getpid()),static_cast<unsigned long long>(thread));
         if(length>0)(void)::write(host_fault_fd,header,static_cast<std::size_t>(length));
         void* frames[64];const int count=::backtrace(frames,64);::backtrace_symbols_fd(frames,count,host_fault_fd);
     }
-    const auto& previous=host_fault_previous[sig==SIGBUS?1:0];
+    std::size_t index=0;while(index+1<host_fault_signals.size() && host_fault_signals[index]!=sig)++index;
+    const auto& previous=host_fault_previous[index];
     if((previous.sa_flags&SA_SIGINFO) && previous.sa_sigaction){previous.sa_sigaction(sig,info,context);return;}
     if(!(previous.sa_flags&SA_SIGINFO) && previous.sa_handler!=SIG_DFL && previous.sa_handler!=SIG_IGN && previous.sa_handler){previous.sa_handler(sig);return;}
     ::signal(sig,SIG_DFL);
@@ -273,13 +285,56 @@ void install_host_fault_diagnostic(){
         const char* path=std::getenv("X64ARM_DEBUG_HOST_FAULT");if(!path || !*path)return;
         host_fault_fd=::open(path,O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC,0600);if(host_fault_fd<0)return;
         struct sigaction action{};action.sa_sigaction=host_fault_handler;action.sa_flags=SA_SIGINFO|SA_ONSTACK;sigemptyset(&action.sa_mask);
-        ::sigaction(SIGSEGV,&action,&host_fault_previous[0]);::sigaction(SIGBUS,&action,&host_fault_previous[1]);
+        for(std::size_t index=0;index<host_fault_signals.size();++index)::sigaction(host_fault_signals[index],&action,&host_fault_previous[index]);
     });
+}
+// 宿主執行緒的受保護複製（detail::guarded_host_copy）：只有已登錄複製框架的執行緒在複製期間發生 SIGSEGV／SIGBUS 時，
+// 跳回複製起點回報失敗；其他故障照原順序交給先前的處理程序。核心的客體 MMU 處理器安裝較晚，非客體故障會轉交到這裡，
+// 客體 worker 的熱故障路徑不經過此處。框架以 pthread 鍵登錄（訊號處理器內不觸發執行緒區域變數的延遲配置）。
+struct GuardedCopyFrame {jmp_buf env;};
+pthread_key_t guarded_copy_key{};std::atomic<bool> guarded_copy_ready{};
+struct sigaction guarded_copy_previous[2];
+void guarded_copy_handler(int sig,siginfo_t* info,void* context){
+    if(auto* frame=static_cast<GuardedCopyFrame*>(::pthread_getspecific(guarded_copy_key))){
+        // _longjmp 不還原訊號遮罩：先解除處理器期間自動封鎖的兩個訊號，之後的故障才不會直接終止程序。
+        sigset_t unblock;sigemptyset(&unblock);sigaddset(&unblock,SIGSEGV);sigaddset(&unblock,SIGBUS);
+        (void)::pthread_sigmask(SIG_UNBLOCK,&unblock,nullptr);
+        _longjmp(frame->env,1);
+    }
+    const auto& previous=guarded_copy_previous[sig==SIGBUS?1:0];
+    if((previous.sa_flags&SA_SIGINFO) && previous.sa_sigaction){previous.sa_sigaction(sig,info,context);return;}
+    if(!(previous.sa_flags&SA_SIGINFO) && previous.sa_handler!=SIG_DFL && previous.sa_handler!=SIG_IGN && previous.sa_handler){previous.sa_handler(sig);return;}
+    ::signal(sig,SIG_DFL);
+}
+void install_guarded_host_copy(){
+    static std::once_flag once;std::call_once(once,[]{
+        if(::pthread_key_create(&guarded_copy_key,nullptr)!=0)return;
+        struct sigaction action{};action.sa_sigaction=guarded_copy_handler;action.sa_flags=SA_SIGINFO;
+        sigemptyset(&action.sa_mask);sigaddset(&action.sa_mask,SIGSEGV);sigaddset(&action.sa_mask,SIGBUS);
+        if(::sigaction(SIGSEGV,&action,&guarded_copy_previous[0])!=0)return;
+        if(::sigaction(SIGBUS,&action,&guarded_copy_previous[1])!=0){::sigaction(SIGSEGV,&guarded_copy_previous[0],nullptr);return;}
+        guarded_copy_ready.store(true,std::memory_order_release);
+    });
+}
+}
+namespace detail {
+// 來源或目的頁不可存取（客體釋放、MMU 別名撤銷、唯讀別名）時回傳 false，不讓宿主程序崩潰。處理器未安裝時退回一般複製。
+__attribute__((noinline)) bool guarded_host_copy(void* destination,const void* source,std::size_t size) noexcept {
+    if(!size)return true;
+    if(!guarded_copy_ready.load(std::memory_order_acquire)){std::memcpy(destination,source,size);return true;}
+    GuardedCopyFrame frame;
+    void* const previous=::pthread_getspecific(guarded_copy_key);
+    if(_setjmp(frame.env)){(void)::pthread_setspecific(guarded_copy_key,previous);return false;}
+    (void)::pthread_setspecific(guarded_copy_key,&frame);
+    std::memcpy(destination,source,size);
+    (void)::pthread_setspecific(guarded_copy_key,previous);
+    return true;
 }
 }
 WindowsServices::WindowsServices() {
     startup_profile::Scope phase("services","construct_body",true);
     install_host_fault_diagnostic();
+    install_guarded_host_copy();
     native_angle_=make_native_angle();
     if(const auto* trace=std::getenv("X64ARM_TRACE_SERVICES"))trace_services_=trace;
     if(const auto* counts=std::getenv("X64ARM_SERVICE_COUNTS");counts && *counts){service_counts_enabled_=true;if(std::string_view(counts)!="1")service_counts_directory_=counts;}
@@ -339,6 +394,7 @@ void WindowsServices::dump_service_counts() {
             std::fprintf(out,"[service_counts] mapping_reader_site address=%p waits=%llu wait_ns=%llu\n",address,
                 static_cast<unsigned long long>(site.locks.load()),static_cast<unsigned long long>(site.hold_ns.load()));}
     detail::stream_timing_dump(out);
+    detail::worker_exception_dump(out);
     std::fprintf(out,"[service_counts] resolve_waits calls=%llu skipped=%llu changed=%llu\n",static_cast<unsigned long long>(resolve_wait_stats_.calls),
         static_cast<unsigned long long>(resolve_wait_stats_.skipped),static_cast<unsigned long long>(resolve_wait_stats_.changed));
     if(out!=stderr){std::fclose(out);std::rename(path.c_str(),path.substr(0,path.size()-4).c_str());}
@@ -348,7 +404,14 @@ WindowsServices::~WindowsServices(){
     cryptnet_cancel::clear(this);
     // 診斷取樣執行緒會讀下面要解構的表；開啟診斷時先讓它結束（它每毫秒檢查一次）。
     if(std::getenv("X64ARM_TRACE_THREAD_BUSY")){detail::thread_busy_stop().store(true,std::memory_order_release);std::this_thread::sleep_for(std::chrono::milliseconds(20));}
-    service_callback::clear(this);if(service_counts_enabled_)dump_service_counts();report_guard_statistics();while(!policy_sections_.empty())discard_policy_thread(policy_sections_.begin()->second.thread);release_url_cache();
+    service_callback::clear(this);if(service_counts_enabled_)dump_service_counts();report_guard_statistics();
+    if(detail::api_ring_enabled()){
+        // 診斷：全部執行緒最近的服務呼叫依時間合併；stack 是 rsp>>20，依此對回執行緒（見 SIGUSR2 傾印的 rsp）。
+        const auto rows=detail::api_ring_all();const auto last=rows.empty()?0:rows.back().second[3];
+        for(const auto& [key,item]:rows){const GuestAddress entry{item[0]&~(3ULL<<62)};const auto symbol=handles(entry)?std::string(name(entry)):std::string("?");
+            std::fprintf(stderr,"[api_ring_exit] before_ms=%llu stack=%llx %s%s a0=%llx a1=%llx\n",static_cast<unsigned long long>(last-item[3]),
+                static_cast<unsigned long long>(key),(item[0]>>63)?"w:":((item[0]>>62)&1U)?"c:":"",symbol.c_str(),static_cast<unsigned long long>(item[1]),static_cast<unsigned long long>(item[2]));}
+    }while(!policy_sections_.empty())discard_policy_thread(policy_sections_.begin()->second.thread);release_url_cache();
     if(std::getenv("X64ARM_IO_WAIT_PROFILE"))std::fprintf(stderr,"[io_wait] guest_packets=%llu guest_timeouts=%llu immediate=%llu waits=%llu\n",
         static_cast<unsigned long long>(io_wait_stats_.packets),static_cast<unsigned long long>(io_wait_stats_.timeouts),
         static_cast<unsigned long long>(io_wait_stats_.immediate),static_cast<unsigned long long>(io_wait_stats_.waits));
@@ -391,8 +454,10 @@ bool trace_clock() noexcept {
     return enabled;
 }
 }
+namespace detail {void trace_timestamp_site(const GuestState&,const GuestMemory&) noexcept;}
 std::uint64_t WindowsServices::timestamp_counter(const GuestState& state,GuestMemory& memory){
     if(!runtime_.host_clock)return state.tsc;
+    detail::trace_timestamp_site(state,memory);
     retired(memory,0);
     // 宿主時鐘模式的 TSC 依客體處理器身分的標稱頻率計數（宿主未公告標稱值時用最高頻率），與 CPUID 0x16 同源；
     // 兩者皆未知才沿用 100 ns 刻度。由同一宿主單調時鐘換算，跨執行緒與程序保持單調。
@@ -2084,6 +2149,24 @@ void WindowsServices::initialize(GuestMemory& memory, std::u16string_view comman
     }
     runtime_.process_creation_time=runtime_.filetime_base;
     map_shared_user_data(memory);
+    // 診斷（X64ARM_DIAG_SEAL_PRIVATE_HEADERS=1，預設關閉）：私有常駐映像不在客體記憶體露出 MZ／PE 標頭；
+    // 程式碼與資料頁不變，宿主仍以解析後的映像紀錄提供匯出與展開資訊。
+    if(std::getenv("X64ARM_DIAG_SEAL_PRIVATE_HEADERS")){
+        std::size_t sealed=0;
+        for(const auto& [base,image]:runtime_.builtin_images){
+            if(!image.private_code)continue;
+            try{
+                if(memory.load(GuestAddress{base},16)!=0x5a4dU)continue;
+                const auto nt=memory.load(GuestAddress{base+0x3c},32);if(nt>=image.size)continue;
+                const auto headers=memory.load(GuestAddress{base+nt+24+60},32);
+                const auto size=(headers+GuestMemory::guest_page_size-1)&~std::uint64_t{GuestMemory::guest_page_size-1};
+                const auto mapped=memory.query(GuestAddress{base});
+                if(!size || size>image.size || !mapped || (mapped->permissions&permission(Access::Execute)) || mapped->base.value+mapped->size<base+size)continue;
+                memory.initialize_readonly(GuestAddress{base},std::vector<std::uint8_t>(size));++sealed;
+            }catch(const MemoryFault&){}
+        }
+        std::fprintf(stderr,"[seal_private_headers] sealed=%zu\n",sealed);
+    }
     retired(memory, 0);
 }
 std::u16string WindowsServices::map_executable(const std::filesystem::path& path) {
@@ -4329,6 +4412,8 @@ bool WindowsServices::handles(GuestAddress address) const noexcept {
     if (address.value >= unresolved_base_.value && address.value - unresolved_base_.value < unresolved_imports_.size() * 16 &&
         (address.value - unresolved_base_.value) % 16 == 0) return true;
     if(address.value==callback_return_.value+0xe0 || address.value==callback_return_.value+0x60 || address.value==callback_return_.value+0x70)return true;
+    if(!x86_ && address.value==callback_return_.value+detail::vectored_fast::return_offset)return true;
+    if(!x86_ && address.value==callback_return_.value+detail::seh_fast::return_offset)return true;
     return address.value == callback_return_.value+0xa0 || address.value == callback_return_.value+0x80 || address == thread_start_ || address == thread_return_ || address == process_exit_retry_ || address == callback_return_ || address == startup_entry_ || address == exception_entry_ || (address.value >= stub_base_.value && address.value - stub_base_.value < (services.size() + runtime_service_descriptors().size()) * 16 &&
         (address.value - stub_base_.value) % 16 == 0);
 }
@@ -4345,6 +4430,8 @@ std::string_view WindowsServices::name(GuestAddress address) const noexcept {
     if (address.value >= unresolved_base_.value && address.value - unresolved_base_.value < unresolved_imports_.size() * 16 &&
         (address.value - unresolved_base_.value) % 16 == 0) return unresolved_imports_[(address.value - unresolved_base_.value) / 16];
     if(address.value==callback_return_.value+0xe0)return "NT syscall return";
+    if(address.value==callback_return_.value+detail::vectored_fast::return_offset)return "VEH 本地派送返回";
+    if(address.value==callback_return_.value+detail::seh_fast::return_offset)return "SEH 本地派送返回";
     if(address.value==callback_return_.value+0x60)return "CFG call target 檢查";
     if(address.value==callback_return_.value+0x70)return "CFG dispatch";
     if (address.value == callback_return_.value+0xa0) return "Windows 強制執行緒結束";
@@ -5154,6 +5241,25 @@ bool plain_local_service(const WindowsServiceDescriptor& descriptor) noexcept {
         static const bool cursor=[] {const auto* value=std::getenv("X64ARM_LOCAL_CURSOR");return !value || std::string_view(value)!="0";}();
         if(cursor && family=="user32.dll" && (symbol=="GetCursorInfo" || symbol=="GetCursorPos" || symbol=="GetPhysicalCursorPos"))return true;
         if(family=="crt" && (symbol=="_difftime64" || symbol=="_difftime32" || symbol=="difftime"))return true;
+        // 開機期間的高頻純轉換與查詢：檔案時間換算、字串長度、除錯器旗標、實體記憶體量、目錄搜尋的下一筆（只讀本程序的搜尋快照）、
+        // DOS→NT 路徑（輸出緩衝區由程序 heap 配置，與本地 Heap* 同一契約）、映像 RVA 換算與殼層視窗查詢。只讀參數、程序或 GUI 狀態
+        // 並寫回參數緩衝區與 LastError，不阻塞、不啟動回呼、不改映射；記憶體故障由 run_plain_local 還原後交回完整路徑。
+        // FH6 開機約 4.2 萬次原本每次全停（FileTimeToSystemTime 7.9 千、FindNextFileA 7.1 千、IsDebuggerPresent 5.8 千、
+        // RtlDosPathNameToNtPathName_U 5.1 千、SystemTimeToFileTime 4.8 千、_wcslwr_s 4.2 千、lstrlenW 3.6 千）。X64ARM_LOCAL_BOOT_PURE=0 關閉。
+        static const bool boot_pure=[] {const auto* value=std::getenv("X64ARM_LOCAL_BOOT_PURE");return !value || std::string_view(value)!="0";}();
+        if(boot_pure){
+            if(family=="kernel32.dll"){
+                static constexpr std::string_view names[]{"FileTimeToSystemTime","SystemTimeToFileTime","CompareFileTime","FileTimeToDosDateTime",
+                    "DosDateTimeToFileTime","FileTimeToLocalFileTime","LocalFileTimeToFileTime","lstrlenA","lstrlenW","IsDebuggerPresent",
+                    "GetPhysicallyInstalledSystemMemory","FindNextFileA","FindNextFileW"};
+                if(std::find(std::begin(names),std::end(names),symbol)!=std::end(names))return true;
+            }
+            if(family=="ntdll.dll" && (symbol=="RtlDosPathNameToNtPathName_U" || symbol=="RtlDosPathNameToNtPathName_U_WithStatus" ||
+               symbol=="RtlGetFullPathName_U" || symbol=="RtlDetermineDosPathNameType_U" || symbol=="RtlIsDosDeviceName_U"))return true;
+            if(family=="crt" && (symbol.starts_with("_wcslwr") || symbol.starts_with("_wcsupr") || symbol.starts_with("_strlwr") || symbol.starts_with("_strupr")))return true;
+            if(family=="dbghelp.dll" && (symbol=="ImageRvaToVa" || symbol=="ImageRvaToSection" || symbol=="ImageNtHeader"))return true;
+            if(family=="user32.dll" && (symbol=="GetShellWindow" || symbol=="GetDesktopWindow"))return true;
+        }
     }
     // 帶輸出指標或 errno 的浮點分解，以及會寫入的 CRT 字串複製／串接：輸出只由輸入決定，errno 由本地流程換成呼叫者的格位。
     // 可在 worker 完成的 strcpy／strncpy 與唯讀字串函式先走 worker 路徑（windows_parallel_services.cpp），COW 或故障才到這裡。
@@ -5175,6 +5281,14 @@ bool plain_local_service(const WindowsServiceDescriptor& descriptor) noexcept {
     }
     // 臨界區段初始化的 CRT 包裝：與下方 kernel32 的 InitializeCriticalSectionEx 共用同一流程。
     if(family=="crt" && symbol=="__vcrt_InitializeCriticalSectionEx")return true;
+    // atexit 家族：只把位址推入宿主端的結束回呼表（核對可執行權限），不啟動回呼、不阻塞。FH6 載入期間持續登錄全域解構
+    //（片頭後 60 秒約 2500 次原本每次全停）。exit／_cexit 會啟動回呼，留在完整路徑。
+    if(family=="crt" && (symbol=="_crt_atexit" || symbol=="atexit" || symbol=="_onexit" || symbol=="_crt_at_quick_exit" || symbol=="at_quick_exit"))return true;
+    // 執行緒檢查的 NT 服務：保護層以直接 syscall 逐一 NtOpenThread→NtQueryInformationThread→NtClose（FH6 片頭後每秒數百組），
+    // syscall 陷阱與返回本來就在協調者本地完成，中間的 NT 服務卻每次結束平行批次。本程序執行緒只讀寫執行緒表與 handle 表；
+    // 跨程序目標、登錄 handle 與要經回呼的 handle 種類由 provider 在本地模式拒絕。X64ARM_LOCAL_NT_THREAD=0 關閉。
+    static const bool nt_thread=[] {const auto* value=std::getenv("X64ARM_LOCAL_NT_THREAD");return !value || std::string_view(value)!="0";}();
+    if(nt_thread && family=="ntdll.dll" && (symbol=="NtOpenThread" || symbol=="NtQueryInformationThread" || symbol=="ZwQueryInformationThread" || symbol=="NtClose"))return true;
     if(family=="crt"){
         // 數值轉換、浮點分解、亂數，以及寫入緩衝區的格式化（不含寫檔案串流的 printf／fprintf）。
         static constexpr std::string_view names[]{"rand","srand","atof","_wtof","strtod","wcstod","strtof","wcstof",
@@ -5293,7 +5407,13 @@ bool plain_local_service(const WindowsServiceDescriptor& descriptor) noexcept {
     if(family=="internal-wasapi")
         return symbol=="A_GetCurrentPadding" || symbol=="A_GetBufferSize" || symbol=="R_GetBuffer" || symbol=="R_ReleaseBuffer" ||
             // 音訊時鐘：只讀串流位置、混音取樣率與固定特性。
-            symbol=="C_GetPosition" || symbol=="C_GetFrequency" || symbol=="C_GetCharacteristics";
+            symbol=="C_GetPosition" || symbol=="C_GetFrequency" || symbol=="C_GetCharacteristics" ||
+            // 空間音效的週期更新：Begin／End 與物件的取緩衝、位置、音量、結束只改空間串流狀態與 PCM 佇列（持串流 PCM 鎖），
+            // EndUpdating 的串流通知與 ReleaseBuffer 同一契約；物件啟用（配置客體堆積）留在完整路徑。FH6 片頭後音訊執行緒
+            // 每秒約 530 次 SO_GetBuffer 原本每次全停（60 秒內其他 slot 損失約 11.5 秒）。
+            symbol=="SS_BeginUpdatingAudioObjects" || symbol=="SS_EndUpdatingAudioObjects" || symbol=="SS_GetAvailableDynamicObjectCount" ||
+            symbol=="SO_GetBuffer" || symbol=="SO_SetEndOfStream" || symbol=="SO_IsActive" || symbol=="SO_GetAudioObjectType" ||
+            symbol=="SO_SetPosition" || symbol=="SO_SetVolume";
     // 內建 XAudio 的 SubmitSourceBuffer：只把封包複製進語音圖（自帶鎖）並重新發布控制狀態，不啟動回呼；Work／Render／Complete 與所有
     // provider 都在協調者執行，彼此仍是序列。待辦的音訊工作只排進佇列，由下一次完整排程派送。X64ARM_LOCAL_XAUDIO_SUBMIT=0 關閉。
     if(family=="internal-xaudio")return symbol=="SubmitSourceBuffer" && [] {
@@ -5303,6 +5423,9 @@ bool plain_local_service(const WindowsServiceDescriptor& descriptor) noexcept {
 }
 bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory& memory) {
     detail::peek_idle_invalidate(); // 協調者本地服務可能送出訊息或改 GUI 狀態
+    // 診斷（X64ARM_TRACE_API_RING）：協調者本地服務（含直接 syscall 的陷阱續行）也記入 API 環，結束傾印標為 c:；交回完整路徑時會再記一次。
+    if(detail::api_ring_enabled())detail::api_ring_record(state.reg(Gpr::Rsp),state.rip.value|(1ULL<<62),state.reg(Gpr::Rcx),
+        state.pending_cpu_trap && static_cast<std::uint32_t>(state.pending_cpu_trap)!=cpu_system_call_trap?state.pending_cpu_trap:state.reg(Gpr::Rdx));
     // 協調服務代表客體已恢復（全停之後的命令串流暫停可以解除）；串流失敗時走全停，由完整服務邊界重新拋出。
     if(d3d11_stream_){d3d11_stream_resume();if(d3d11_stream_failed())return false;}
     static const bool debug_park=std::getenv("X64ARM_DEBUG_PARK")!=nullptr; // 暫時診斷：偵測執行目前執行緒的過期副本
@@ -5368,6 +5491,123 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
         refresh_guard_table(memory);
         return true;
     }
+    // CPU 陷阱與例外框架（x64）：核心把 worker 停在無本體入口的無效指令／syscall 轉成待處理陷阱後交來，以及之後的
+    // KiUserExceptionDispatcher、例外處理常式返回（Continuation::Exception）與 NT 系統呼叫返回。這幾步只改這條執行緒的
+    // 例外堆疊、回呼框架、系統呼叫框架、TEB 欄位與它自己的堆疊／例外區，不換執行緒、不改映射；比照 XAudio 回呼鏈借用執行緒身分，
+    // 在獨占映射鎖下完成，其他 worker 不停。原本每一步都全停：例外微基準 4 vCPU＋3 條運算執行緒每次例外約 85 µs（單獨約 3 µs），
+    // 保護層以刻意的無效指令＋VEH 與 syscall 驅動的程式（FH6）因此慢到觸發自身的時序檢查。終止程序、例外或拒絕時把 GuestState、
+    // 例外堆疊與回呼框架整份還原，交回原本的全停流程重做。X64ARM_LOCAL_CPU_TRAPS=0 關閉。
+    static const bool local_cpu_traps=[] {const auto* value=std::getenv("X64ARM_LOCAL_CPU_TRAPS");return !value || std::string_view(value)!="0";}();
+    // KiUserExceptionDispatcher 的位址在 ntdll 載入後固定；第一次用到時查匯出表並快取（每個宿主程序一個客體程序）。
+    static std::atomic<std::uint64_t> exception_dispatcher{0};
+    const auto dispatcher_entry=[&]()->std::uint64_t{
+        if(const auto known=exception_dispatcher.load(std::memory_order_relaxed))return known;
+        const auto module=runtime_.modules.find("ntdll.dll");if(module==runtime_.modules.end())return 0;
+        const auto* image=module_image(module->second);if(!image)return 0;
+        const auto name=image->export_names.find("KiUserExceptionDispatcher");if(name==image->export_names.end())return 0;
+        const auto entry=image->base+image->export_ordinals.at(name->second);
+        exception_dispatcher.store(entry,std::memory_order_relaxed);return entry;
+    };
+    // 匯出樁先呼叫可寫的準備回呼，再以尾端 jmp [rip+disp32]（entry+26，版面見 windows_modules.cpp）轉入宿主服務樁；
+    // 客體執行樁後到達的是服務樁，RSP 仍等於派送時的 CONTEXT。服務樁位址固定，第一次讀出並以服務名稱核對後快取。
+    static std::atomic<std::uint64_t> exception_service{};
+    const auto dispatcher_service=[&]()->std::uint64_t{
+        if(const auto known=exception_service.load(std::memory_order_relaxed))return known;
+        const auto entry=dispatcher_entry();if(!entry)return 0;
+        try{
+            const GuestAddress target{detail::vectored_fast::dispatcher_jump_target(memory,entry)};
+            if(!target.value || !handles(target) || !name(target).ends_with("KiUserExceptionDispatcher"))return 0;
+            exception_service.store(target.value,std::memory_order_relaxed);return target.value;
+        }catch(const MemoryFault&){return 0;}
+    };
+    // NtContinue／NtContinueEx（處理常式以指定 CONTEXT 續行；保護層的 VEH 處理常式與直接 syscall 樁都這樣結束例外）：
+    // 續行只改這條執行緒的狀態（restore_user_context：跨過的回呼與例外派送、系統呼叫框架、自己的堆疊），與上述例外框架同樣借用身分本地完成。
+    // 只收跨過的回呼全是例外派送框架者（其他回呼的 discard 會碰 GUI、堆積、fiber 等共用狀態），否則照舊交回完整路徑。X64ARM_LOCAL_NT_CONTINUE=0 關閉。
+    static const bool local_continue=[] {const auto* value=std::getenv("X64ARM_LOCAL_NT_CONTINUE");return !value || std::string_view(value)!="0";}();
+    const WindowsServiceDescriptor* continue_stub=nullptr;
+    if(!x86_ && local_cpu_traps && local_continue && !state.pending_cpu_trap)
+        if(const auto* stub=detail::runtime_stub_descriptor(stub_base_,state.rip);stub && (stub->symbol=="NtContinue" || stub->symbol=="NtContinueEx"))continue_stub=stub;
+    if(!x86_ && local_cpu_traps && (state.pending_cpu_trap || state.rip==callback_return_ || state.rip.value==callback_return_.value+0xe0 ||
+       state.rip.value==dispatcher_entry() || state.rip.value==dispatcher_service() || continue_stub)){
+        const auto key=resident_context_key(state);
+        const auto found=threads_.items.find(key);
+        const bool trap=state.pending_cpu_trap!=0;
+        const auto trap_code=static_cast<std::uint32_t>(state.pending_cpu_trap);
+        const bool system_call=trap && trap_code==cpu_system_call_trap;
+        // 只收無效指令（#UD）與 syscall：其他陷阱（斷點、整數除法、軟體中斷）維持原本流程。
+        const bool eligible_trap=trap && (system_call || trap_code==0xc000001dU);
+        if(found!=threads_.items.end() && found->second.teb==state.gs_base && !debugger_attached() && (eligible_trap || !trap)){
+            const bool current=key==threads_.current;
+            const auto& exceptions=current?exceptions_.stack:found->second.exceptions;
+            const auto& frames=current?runtime_.callbacks:found->second.callbacks;
+            bool exception_landing=!trap && !exceptions.empty() && exceptions.back().native_stack==state.reg(Gpr::Rsp) &&
+                (exceptions.back().native_entry==state.rip.value || state.rip.value==dispatcher_service());
+            // worker 本地轉入被攔截的派送器（vectored_fast::enter_dispatcher）後，攔截程式轉回原派送器的落地：框架在客體堆疊、
+            // 沒有對應的宿主派送，finish_user_exception_entry 依框架開始派送（與客體自行轉入相同）。
+            if(!trap && !exception_landing && state.rip.value==dispatcher_service())
+                try{exception_landing=detail::vectored_fast::user_frame_at(memory,state.reg(Gpr::Rsp));}catch(const MemoryFault&){exception_landing=false;}
+            const bool exception_return=!trap && state.rip==callback_return_ && !frames.empty() && frames.back().continuation==Continuation::Exception;
+            const bool system_return=!trap && state.rip.value==callback_return_.value+0xe0 && !found->second.system_calls.empty();
+            bool nt_continue=false;
+            if(continue_stub && !trap)try{
+                // CONTEXT.Rsp（x64 偏移 0x98）決定續行會跨過哪些回呼框架。
+                if(const auto context=state.reg(Gpr::Rcx)){
+                    const auto restored_rsp=memory.load(GuestAddress{context+0x98},64);nt_continue=true;
+                    for(auto it=frames.rbegin();it!=frames.rend() && restored_rsp>callback_stack::entry(*it,false);++it)
+                        if(it->continuation!=Continuation::Exception && it->continuation!=Continuation::ContinueException){nt_continue=false;break;}
+                }
+            }catch(const MemoryFault&){nt_continue=false;}
+            if(eligible_trap || exception_landing || exception_return || system_return || nt_continue){
+                const std::unique_lock mapping_guard(detail::parallel_mapping_mutex());
+                struct Borrow {
+                    WindowsServices& self;GuestThread* thread;std::uint64_t current;std::uint32_t error;
+                    void swap() noexcept {std::swap(self.runtime_.callbacks,thread->callbacks);std::swap(self.runtime_.sorts,thread->sorts);std::swap(self.exceptions_.stack,thread->exceptions);}
+                    ~Borrow(){if(thread){swap();self.threads_.current=current;}self.last_error_=error;}
+                } borrow{*this,current?nullptr:&found->second,threads_.current,last_error_};
+                if(borrow.thread){borrow.swap();threads_.current=key;}
+                const GuestAddress error_slot{state.gs_base+X64ARM_TLS_X64_ERROR_OFFSET};
+                const auto entry_error=static_cast<std::uint32_t>(memory.load(error_slot,32));last_error_=entry_error;
+                const auto entry_state=state;const auto saved_callbacks=runtime_.callbacks;const auto saved_exceptions=exceptions_.stack;
+                const auto saved_calls=found->second.system_calls;
+                const auto rollback=[&]{state=entry_state;runtime_.callbacks=saved_callbacks;exceptions_.stack=saved_exceptions;found->second.system_calls=saved_calls;};
+                bool completed=false;
+                try{
+                    if(eligible_trap){
+                        state.pending_cpu_trap=0;
+                        completed=system_call?dispatch_system_call(state,memory,SystemCallEntry::Syscall):
+                            dispatch_cpu_trap(state,memory,trap_code,static_cast<unsigned>(entry_state.pending_cpu_trap>>32));
+                        // 例外已派送到 KiUserExceptionDispatcher：匯出樁仍是原始版面、準備回呼為 0 時，執行它只等於 CLD 後跳到落地服務，
+                        // 直接在同一次服務完成落地（找處理常式並啟動回呼），每次例外少一次協調者往返（保護層以 #UD＋VEH 驅動控制流程）。
+                        // 樁被改寫（攔截）、回呼已設定或落地失敗時退回陷阱後的狀態，客體照常執行匯出樁。X64ARM_LOCAL_EXCEPTION_LANDING_FOLD=0 關閉。
+                        static const bool fold_landing=[] {const auto* value=std::getenv("X64ARM_LOCAL_EXCEPTION_LANDING_FOLD");return !value || std::string_view(value)!="0";}();
+                        if(completed && !system_call && fold_landing && state.rip.value==dispatcher_entry() && !exceptions_.stack.empty() &&
+                           exceptions_.stack.back().native_stack==state.reg(Gpr::Rsp)){
+                            const auto service=dispatcher_service();
+                            bool ready=false;
+                            try{ready=service && detail::vectored_fast::dispatcher_pristine(memory,state.rip.value,service);}catch(const MemoryFault&){ready=false;}
+                            if(ready){
+                                const auto trapped=state;const auto trapped_callbacks=runtime_.callbacks;const auto trapped_exceptions=exceptions_.stack;
+                                state.rflags&=~UINT64_C(0x400);state.rip.value=service;state.tsc+=5;
+                                bool landed=false;
+                                try{landed=!finish_user_exception_entry(state,memory);}catch(...){landed=false;}
+                                if(landed){++state.tsc;state.rep_compare={};}
+                                else{state=trapped;runtime_.callbacks=trapped_callbacks;exceptions_.stack=trapped_exceptions;}
+                            }
+                        }
+                    }else{
+                        const auto result=nt_continue?invoke_nt_continuation(state,memory,*continue_stub):system_return?finish_system_call(state,memory):
+                            exception_return?resume_callback(state,memory):finish_user_exception_entry(state,memory);
+                        completed=!result;
+                    }
+                }catch(...){completed=false;}
+                if(!completed){rollback();return false;}
+                if(last_error_!=entry_error)memory.store(error_slot,32,last_error_);
+                resident_service_requests_.erase(key);
+                if(!trap){++state.tsc;state.rep_compare={};}
+                return true;
+            }
+        }
+    }
     // 內建 XAudio 的一輪混音：Work → 客體回呼 → Render → … → Complete，每一步都要回協調者（33 號遠征隊每幀約 20 次），原本都全停。
     // 這串框架只碰這條執行緒的回呼框架與 XAudio 自己的狀態，獨占映射鎖下其他 worker 的服務不會同時進行，可以不停其他客體。
     // 只收框架最後一項是內建 XAudio 工作的 Return 框架，其他回呼（視窗程序、排序、例外）仍走全停。X64ARM_LOCAL_XAUDIO_CHAIN=0 關閉。
@@ -5375,10 +5615,15 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
     // x86 客體同樣適用（TEB 在 fs_base）：FINAL FANTASY XIII（32 位元、XAudio 2.7）每幀約 185 次回呼返回原本全部全停，
     // 主執行緒每幀被停約 20 ms。X64ARM_AUDIO_LOCAL_CHAIN_X86=0 只讓 x86 恢復全停（對照用）。
     static const bool local_xaudio_chain_x86=[] {const auto* value=std::getenv("X64ARM_AUDIO_LOCAL_CHAIN_X86");return !value || std::string_view(value)!="0";}();
-    if(local_xaudio_chain && (!x86_ || local_xaudio_chain_x86)){
+    // CRT 靜態初始化（_initterm／_initterm_e）逐一呼叫表格中的函式，每個函式返回都經 callback 返回樁；續行只讀下一筆表格並進入下一個
+    // 函式（或結束框架、回到 _initterm 的呼叫端），同樣只碰這條執行緒的回呼框架。FH6 保護層與遊戲本體約 4.6 萬個初始化函式，閒置階段
+    // 的全停約 85% 來自這裡。X64ARM_LOCAL_INITTERM=0 關閉（恢復全停，對照用）。
+    static const bool local_initterm=[] {const auto* value=std::getenv("X64ARM_LOCAL_INITTERM");return !value || std::string_view(value)!="0";}();
+    const bool xaudio_chain=local_xaudio_chain && (!x86_ || local_xaudio_chain_x86);
+    if(xaudio_chain || (local_initterm && state.rip==callback_return_)){
         const auto chain_teb=x86_?state.fs_base:state.gs_base;
         const bool chain_return=state.rip==callback_return_;
-        const auto* chain_stub=chain_return?nullptr:detail::runtime_stub_descriptor(stub_base_,state.rip);
+        const auto* chain_stub=chain_return || !xaudio_chain?nullptr:detail::runtime_stub_descriptor(stub_base_,state.rip);
         // 語音建立／銷毀／效果鏈與客體 XAPO 的初始化步驟（XapoStep）同樣只碰 XAudio 狀態與這條執行緒的回呼框架：效果鏈含客體 XAPO 時
         // 服務在返回前啟動 QueryInterface／GetRegistrationProperties／LockForProcess 回呼（框架最後一項是 XapoStep），回呼返回也由上面的
         // 框架判定本地完成。仁王遊玩中每幀約 4 次 SetEffectChain（客體 XAPO）與 5 次 CreateSourceVoice／DestroyVoice，原本各自全停
@@ -5392,9 +5637,14 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
             if(found==threads_.items.end() || found->second.teb!=chain_teb)return false;
             const auto& frames=key==threads_.current?runtime_.callbacks:found->second.callbacks;
             if(chain_return){
-                if(frames.empty() || frames.back().continuation!=Continuation::Return || frames.back().callbacks.empty())return false;
-                const auto* last=detail::runtime_stub_descriptor(stub_base_,GuestAddress{frames.back().callbacks.back().target});
-                if(!last || last->family!="internal-xaudio")return false;
+                if(frames.empty() || frames.back().callbacks.empty())return false;
+                const auto continuation=frames.back().continuation;
+                if(continuation==Continuation::InitTerm || continuation==Continuation::InitTermE){if(!local_initterm)return false;}
+                else{
+                    if(!xaudio_chain || continuation!=Continuation::Return)return false;
+                    const auto* last=detail::runtime_stub_descriptor(stub_base_,GuestAddress{frames.back().callbacks.back().target});
+                    if(!last || last->family!="internal-xaudio")return false;
+                }
             }
             // 目前客體的框架、排序與例外狀態在 runtime_／exceptions_（schedule 換出時才存回執行緒表）：借用期間換入這條執行緒的份。
             struct Borrow {
@@ -5405,7 +5655,7 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
             if(borrow.thread){borrow.swap();threads_.current=key;}
             resident_service_requests_.erase(key);
             const auto result=chain_return?resume_callback(state,memory):invoke_xaudio(state,memory,*chain_stub);
-            if(result)throw std::logic_error("XAudio 回呼鏈意外終止客體");
+            if(result)throw std::logic_error("協調者本地回呼鏈意外終止客體");
             return true;
         }
     }
@@ -5418,8 +5668,11 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
         if(thread==threads_.items.end() || thread->second.teb!=teb)return false;
         // loader lock 的釋放會通知等待載入的執行緒，留在完整路徑。
         if(!x86_ && symbol.find("CriticalSection")!=std::string_view::npos && state.reg(Gpr::Rcx)==peb_base_.value+0x800)return false;
-        // 取出訊息後才執行 GETMESSAGE／CBT hook；必須在改動佇列前選擇可啟動回呼的完整路徑。
-        if((symbol.starts_with("PeekMessage") || symbol.starts_with("GetMessage")) &&
+        // 取出訊息後才執行 GETMESSAGE／CBT hook；必須在改動佇列前選擇可啟動回呼的完整路徑。provider 在找到要取出的訊息、改動佇列前
+        // 自行拒絕（windows_gui.cpp），佇列沒有符合的訊息時（遊戲迴圈每幀的空 PeekMessage）不呼叫 hook，裝有 hook 的程式也照常本地完成。
+        // X64ARM_LOCAL_PEEK_HOOK_LATE=0 恢復「有這類 hook 就一律交回」。
+        static const bool peek_hook_late=[] {const auto* value=std::getenv("X64ARM_LOCAL_PEEK_HOOK_LATE");return !value || std::string_view(value)!="0";}();
+        if(!peek_hook_late && (symbol.starts_with("PeekMessage") || symbol.starts_with("GetMessage")) &&
            std::any_of(gui_.hooks.begin(),gui_.hooks.end(),[](const auto& item){return item.second.type==3 || item.second.type==5;}))return false;
         // 會抽取宿主事件的 GUI 服務先在不持獨占映射鎖時向 Cocoa 抽取（nextEventMatchingMask 每次約 40 µs；原本在持鎖的 pump_gui 內
         // 執行，期間 worker 上的 D3D11 服務全在讀鎖讓出——雙人成行協調者每秒約 600 次 PeekMessage，占持鎖時間約四分之一）。
@@ -5491,6 +5744,22 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
                 try{eligible=state.reg(Gpr::R9)!=0 && !memory.load(GuestAddress{state.reg(Gpr::Rsp)+0x28},64);}catch(...){eligible=false;}
             }
             if(eligible)return run_plain_local(symbol,"kernel32.dll",[&]{return invoke_service(state,memory);});
+        }
+        // 一般磁碟檔案的開啟與關閉：只改檔案表、宿主檔案與共用檔案紀錄，不阻塞、不排程、不改映射。CreateFile 家族的資格由 invoke_file_open
+        // 在本地模式下自行核對（裝置、管道、保留名稱、範本檔與改寫的 NtCreateFile 在副作用前拒絕）；CloseHandle 只收一般檔案、沒有待處理
+        // I/O（取消會完成要求並喚醒等待者）且沒有執行緒正在等待該 handle 者，NtClose 被改寫時 provider 啟動回呼前即被拒絕。
+        // FH6 啟動到 MuThread 約 6,500 次 CreateFileW、1.7 萬次 CloseHandle 原本幾乎都全停（合計約 5.8 秒、期間其他 vCPU 一起停住）。
+        // X64ARM_LOCAL_FILE_OPEN=0 關閉。
+        static const bool local_file_open=[] {const auto* value=std::getenv("X64ARM_LOCAL_FILE_OPEN");return !value || std::string_view(value)!="0";}();
+        if(local_file_open && (symbol=="CreateFileW" || symbol=="CreateFileA" || symbol=="CreateFile2"))
+            return run_plain_local(symbol,"kernel32.dll",[&]{return invoke_service(state,memory);});
+        if(local_file_open && symbol=="CloseHandle" && regular_file(state.reg(Gpr::Rcx))){
+            const auto handle=state.reg(Gpr::Rcx);
+            const bool pending=std::any_of(pending_file_io_.begin(),pending_file_io_.end(),[&](const auto& io){
+                return !io.done && (io.handle==handle || (io.copy && io.source_handle==handle));});
+            const bool waited=std::any_of(threads_.items.begin(),threads_.items.end(),[&](const auto& entry){
+                return entry.second.status==ThreadStatus::Waiting && std::find(entry.second.wait.handles.begin(),entry.second.wait.handles.end(),handle)!=entry.second.wait.handles.end();});
+            if(!pending && !waited)return run_plain_local(symbol,"kernel32.dll",[&]{return invoke_service(state,memory);});
         }
     }
     const auto begin=stub_base_.value+services.size()*16;
@@ -5566,7 +5835,32 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
         const auto key=resident_context_key(state);const auto thread=threads_.items.find(key);
         if(thread==threads_.items.end() || thread->second.teb!=state.gs_base)return false;
         const bool signal=descriptor.symbol=="Queue.Signal" || descriptor.symbol=="Fence.Signal" || descriptor.symbol=="Fence.SetEventOnCompletion";
-        if(signal && (!registered_waits_.empty() || !wait_completion_packets_.empty()))return false; // 已登錄等待的回呼要在全停路徑啟動。
+        // 已登錄等待（RegisterWait、等待完成封包）的回呼要在全停路徑啟動：Signal／SetEventOnCompletion 可能設定 fence 的完成事件，
+        // 只在仍待命的登錄等待正以這些事件為目標時交回全停（與本地 SetEvent 相同的物件判斷）。原本只要有任何登錄項目（含執行緒池
+        // 工作項目與計時器，目標為 0）就全部交回，FH6 每次 Queue.Signal 都全停（片頭後每次牆鐘約 2.6 ms）。
+        // X64ARM_LOCAL_D3D12_SIGNAL_PRECISE=0 恢復「有任何登錄項目就交回」。
+        if(signal && (!registered_waits_.empty() || !wait_completion_packets_.empty())){
+            static const bool precise=[] {const auto* value=std::getenv("X64ARM_LOCAL_D3D12_SIGNAL_PRECISE");return !value || std::string_view(value)!="0";}();
+            if(!precise)return false;
+            std::vector<std::uint64_t> targets;
+            for(const auto& [id,wait]:registered_waits_){(void)id;if(wait.target && wait.armed && !wait.active && !wait.ready && !wait.closing)targets.push_back(wait.target);}
+            for(const auto& [id,wait]:wait_completion_packets_){(void)id;if(wait.target && wait.phase==WaitCompletionPacketState::Phase::Armed)targets.push_back(wait.target);}
+            if(!targets.empty()){
+                const auto targeted=[&](std::uint64_t event){
+                    const auto object=runtime_.wait_objects.find(event);
+                    for(const auto target:targets){
+                        if(target==event)return true;
+                        const auto other=runtime_.wait_objects.find(target);
+                        if(other==runtime_.wait_objects.end())continue;
+                        if(other->second.shared_event)return true;
+                        if(object!=runtime_.wait_objects.end() && object->second.identity && other->second.identity==object->second.identity)return true;
+                    }
+                    return false;
+                };
+                if(descriptor.symbol=="Fence.SetEventOnCompletion" && targeted(state.reg(Gpr::R8)))return false;
+                if(d3d12_ && d3d12_fence_events_any(*d3d12_,targeted))return false;
+            }
+        }
         if(descriptor.symbol=="Fence.SetEventOnCompletion" && !state.reg(Gpr::R8))return false; // NULL 事件：停駐呼叫執行緒，走完整路徑。
         // 交換鏈全螢幕狀態查詢在全螢幕下要取回輸出（ppTarget 非空）時會持有 DXGI 輸出物件並經 D3D11／DXGI 橋接層的完整處理器
         //（可能配置或釋放 heap），交回全停路徑；只讀狀態或視窗模式（ppTarget 寫 NULL）的每幀查詢留在本地。
@@ -5635,8 +5929,25 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
     // gui_.regions 只由協調者修改；這裡就是協調者，判定不必持鎖。
     const bool region_delete=!x86_ && descriptor.family=="gdi32.dll" && descriptor.symbol=="DeleteObject" && local_gdi_region_enabled() && gui_.regions.contains(state.reg(Gpr::Rcx));
     // 一般檔案的 SetFilePointer／GetFileSize：與上方固定表的檔案位置查詢同一資格（《古墓奇兵：暗影》載入期間約 1.2 萬次原本每次全停）。
-    if(!x86_ && local_file_io && descriptor.family=="kernel32.dll" && (descriptor.symbol=="SetFilePointer" || descriptor.symbol=="GetFileSize") && regular_file(state.reg(Gpr::Rcx)))
+    // 檔案資訊與時間查詢（GetFileInformationByHandle[Ex]／GetFileTime／GetFileType）同樣只讀宿主檔案中繼資料並寫回參數緩衝區，
+    // 不阻塞、不啟動回呼、不改映射；目錄、裝置、管線等由 regular_file 排除。FH6 開機每次資產開檔後各查數次
+    //（GetFileInformationByHandleEx 約 6 萬次，原本約一半要全停）。X64ARM_LOCAL_FILE_QUERY=0 關閉。
+    static const bool local_file_query=[] {const auto* value=std::getenv("X64ARM_LOCAL_FILE_QUERY");return !value || std::string_view(value)!="0";}();
+    const bool file_query=local_file_query && (descriptor.symbol=="GetFileInformationByHandleEx" || descriptor.symbol=="GetFileInformationByHandle" ||
+        descriptor.symbol=="GetFileTime" || descriptor.symbol=="GetFileType");
+    if(!x86_ && local_file_io && descriptor.family=="kernel32.dll" && (descriptor.symbol=="SetFilePointer" || descriptor.symbol=="GetFileSize" || file_query) && regular_file(state.reg(Gpr::Rcx)))
         return run_plain_local(descriptor.symbol,descriptor.family,[&]{return invoke_runtime(state,memory,descriptor);});
+    // 未具名的事件／號誌建立：只建安全描述元、配置 handle 並插入本程序的等待物件表，不阻塞、不喚醒、不啟動回呼、不改映射；
+    // worker 上讀寫等待物件表的服務都持共用映射鎖，與本地流程的獨占鎖互斥。具名物件要查跨程序命名空間（可能掃描具名物件），
+    // 留在完整路徑。FH6 開機約 1.75 萬次 CreateEventA、1.4 千次 CreateSemaphoreA 原本每次全停。X64ARM_LOCAL_SYNC_CREATE=0 關閉。
+    static const bool local_sync_create=[] {const auto* value=std::getenv("X64ARM_LOCAL_SYNC_CREATE");return !value || std::string_view(value)!="0";}();
+    if(!x86_ && local_sync_create && descriptor.family=="kernel32.dll"){
+        const auto symbol=descriptor.symbol;
+        const bool event=symbol=="CreateEventA" || symbol=="CreateEventW",event_ex=symbol=="CreateEventExA" || symbol=="CreateEventExW";
+        const bool semaphore=symbol=="CreateSemaphoreA" || symbol=="CreateSemaphoreW" || symbol=="CreateSemaphoreExA" || symbol=="CreateSemaphoreExW";
+        if(((event || semaphore) && !state.reg(Gpr::R9)) || (event_ex && !state.reg(Gpr::Rdx)))
+            return run_plain_local(symbol,descriptor.family,[&]{return invoke_runtime(state,memory,descriptor);});
+    }
     // OpenGL 沒有 worker 版：遊戲執行緒在 worker slot 時每個 GL 呼叫原本都要全體靜止（MonoGame 每幀上千次，Stardew Valley 4 vCPU
     // 每秒約 5.8 萬次全停）。context 只由目前執行緒使用，服務只讀寫參數緩衝區與後端狀態，在協調者持獨占映射鎖本地執行；
     // context 建立／刪除／切換、共用清單與狀態複製（改寫執行緒與 context 對應）以及 wglUseFont*（GDI 字型）留在完整路徑。
@@ -5646,7 +5957,8 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
         const auto symbol=descriptor.symbol;
         const bool context_change=symbol.starts_with("wglCreate") || symbol=="wglDeleteContext" || symbol=="wglMakeCurrent" || symbol=="wglShareLists" ||
             symbol=="wglCopyContext" || symbol.starts_with("wglUseFont");
-        if(!context_change)return run_plain_local(symbol,descriptor.family,[&]{return invoke_runtime(state,memory,descriptor);});
+        const bool client_wait=symbol=="glClientWaitSync" && state.reg(Gpr::R8)!=0;
+        if(!context_change && !client_wait)return run_plain_local(symbol,descriptor.family,[&]{return invoke_runtime(state,memory,descriptor);});
     }
     if(region_delete || (!x86_ && plain_local_service(descriptor)))
         return run_plain_local(descriptor.symbol,descriptor.family,[&]{
@@ -5659,7 +5971,27 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
         });
     // 虛擬記憶體家族沿用同一個 provider；不重新實作配置、權限、錯誤或撤銷語義。
     // 跨程序操作可能等待另一個程序，保留完整服務邊界。
-    const auto symbol=descriptor.symbol;
+    // 直接 syscall 的 NtSetEvent／NtResetEvent：與 kernel32 SetEvent／ResetEvent 共用下方本地流程（同一事件物件、存取權、已登錄等待與喚醒判斷），
+    // 只差回傳 NTSTATUS、寫回可選的先前狀態（NT 版只收事件物件）。FH6 保護層片頭後每秒數百次，原本每次結束平行批次。
+    // X64ARM_LOCAL_NT_EVENT=0 關閉（X64ARM_LOCAL_SYNC_SERVICE=0 一併關閉）。
+    static const bool local_nt_event=[] {const auto* value=std::getenv("X64ARM_LOCAL_NT_EVENT");return !value || std::string_view(value)!="0";}();
+    static const bool local_sync_enabled=[] {const auto* value=std::getenv("X64ARM_LOCAL_SYNC_SERVICE");return !value || std::string_view(value)!="0";}();
+    const bool nt_event=!x86_ && local_nt_event && local_sync_enabled && descriptor.family=="ntdll.dll" &&
+        (descriptor.symbol=="NtSetEvent" || descriptor.symbol=="NtResetEvent");
+    // 直接 syscall 的 NtWaitForSingleObject(handle, alertable, timeout*)：完整路徑把 100 ns 逾時換成毫秒後交給 WaitForSingleObjectEx，
+    // 回傳值即 NTSTATUS（0／0x80／0x102 與 WAIT_* 相同）。已就緒或逾時為 0（含已過的絕對時間）時共用下方的就緒判斷與消耗；
+    // 需要阻塞、無效 handle、權限或讀不到逾時一律交回完整路徑。FH6 保護層片頭後每秒數十次。X64ARM_LOCAL_NT_WAIT=0 關閉。
+    static const bool local_nt_wait=[] {const auto* value=std::getenv("X64ARM_LOCAL_NT_WAIT");return !value || std::string_view(value)!="0";}();
+    const bool nt_wait=!x86_ && local_nt_wait && local_sync_enabled && descriptor.family=="ntdll.dll" && descriptor.symbol=="NtWaitForSingleObject";
+    const auto symbol=nt_event || nt_wait?descriptor.symbol.substr(2):descriptor.symbol;
+    // NT 逾時：NULL＝無限（視為非 0）；負值為相對時間、正值為絕對時間（已過即 0）。讀不到時回 nullopt 交回完整路徑。
+    const auto nt_timeout_nonzero=[&](std::uint64_t pointer)->std::optional<bool>{
+        if(!pointer)return true;
+        std::uint64_t value=0;
+        try{value=memory.load(GuestAddress{pointer},64);}catch(...){return std::nullopt;}
+        if(value>>63)return true;
+        return value>runtime_.system_filetime();
+    };
     // 同步家族中不必切換客體執行緒的情況：已就緒或逾時為 0 的物件等待、SetEvent（有等待者時本地喚醒）、ResetEvent，
     // 以及每個 runnable 都已有 vCPU 時的 Sleep(0)／SwitchToThread。沿用排程器 resolve_thread_waits 的就緒判斷與
     // 消耗（wait_ready／acquire_wait_object），在其他 worker 繼續執行時本地完成；需要阻塞、讓出 vCPU（worker slot
@@ -5668,7 +6000,7 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
     static const bool local_sync=[] {const auto* value=std::getenv("X64ARM_LOCAL_SYNC_SERVICE");return !value || std::string_view(value)!="0";}();
     const bool wait_service=symbol=="WaitForSingleObject" || symbol=="WaitForSingleObjectEx" ||
         symbol=="WaitForMultipleObjects" || symbol=="WaitForMultipleObjectsEx";
-    if(local_sync && descriptor.family=="kernel32.dll" &&
+    if(local_sync && (descriptor.family=="kernel32.dll" || nt_event || nt_wait) &&
        (wait_service || symbol=="SetEvent" || symbol=="ResetEvent" || symbol=="ReleaseSemaphore" || symbol=="ReleaseMutex" || symbol=="SwitchToThread" || symbol=="Sleep")){
         mutex_wake_handoff_=nullptr;
         const auto key=resident_context_key(state);const auto thread=threads_.items.find(key);
@@ -5688,7 +6020,10 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
             if(symbol=="Sleep" && static_cast<std::uint32_t>(early(0)))return refuse_wait(CoordinatedTrace::Sleeping);
             // NULL handle 不必取獨占鎖就知道這裡處理不了；核心接著呼叫 resident_block_service 回 WAIT_FAILED 並讓出。
             if(symbol=="WaitForSingleObject" && !early(0))return refuse_wait(CoordinatedTrace::OtherHandle);
-            if((symbol=="WaitForSingleObject" || symbol=="WaitForSingleObjectEx") && static_cast<std::uint32_t>(early(1))){
+            // NT 版的逾時在第三個參數（R8）指向的 LARGE_INTEGER；讀不到時交回完整路徑回報存取違規。
+            std::optional<bool> nt_nonzero;
+            if(nt_wait){nt_nonzero=nt_timeout_nonzero(state.reg(Gpr::R8));if(!nt_nonzero)return false;}
+            if((symbol=="WaitForSingleObject" || symbol=="WaitForSingleObjectEx") && (nt_wait?*nt_nonzero:static_cast<std::uint32_t>(early(1))!=0)){
                 if(resident_file_wait_pending(early(0)))return refuse_wait(CoordinatedTrace::MustBlock);
                 const auto object=runtime_.wait_objects.find(early(0));
                 if(object!=runtime_.wait_objects.end() && (object->second.access&0x100000)){
@@ -5706,9 +6041,25 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
         const WindowsCall arg(state,memory,descriptor);
         std::uint64_t value=0;
         if(symbol=="SetEvent" || symbol=="ResetEvent"){
+            // 診斷：X64ARM_TRACE_COORDINATED 或 X64ARM_TRACE_LOCAL_EVENT 時依原因統計交回完整路徑的次數（次數為 2 的冪時印出）。
+            static const bool trace_event=trace || std::getenv("X64ARM_TRACE_LOCAL_EVENT")!=nullptr;
+            static std::array<std::atomic<std::uint64_t>,10> event_refused{};
+            const auto refuse_event=[&](unsigned reason){
+                if(trace_event){const auto hits=event_refused[reason].fetch_add(1,std::memory_order_relaxed)+1;
+                    if(!(hits&(hits-1)))std::fprintf(stderr,"[coordinated_event] %.*s%s reason=%u(0無物件 1共用 2權限 3型別 4不本地喚醒 5已登錄等待 6等待封包 7持鎖換手 8非事件 9先前狀態不可寫) hits=%llu handle=0x%llx\n",
+                        static_cast<int>(symbol.size()),symbol.data(),nt_event?"(NT)":"",reason,static_cast<unsigned long long>(hits),static_cast<unsigned long long>(arg(0)));}
+                return false;
+            };
             const auto found=runtime_.wait_objects.find(arg(0));
-            if(found==runtime_.wait_objects.end() || found->second.shared_event || !(found->second.access&2U) ||
-               (found->second.kind!=WaitObject::Kind::Event && found->second.kind!=WaitObject::Kind::MemoryResource))return false;
+            if(found==runtime_.wait_objects.end())return refuse_event(0);
+            // 跨程序共用（具名）事件：SharedEvent::set 自己在命名空間鎖下改訊號並通知其他程序，與完整路徑的 set_signal 相同；
+            // 本程序的等待者照下方物件範圍喚醒（same_object 對任何共用事件都視為同一物件）。完整路徑對共用事件不做持鎖換手，這裡相同。
+            // FH6 經保護層轉送的 Steam IPC 事件每秒上千次原本都結束平行批次。X64ARM_LOCAL_SHARED_EVENT=0 交回完整路徑。
+            static const bool local_shared_event=[] {const auto* value=std::getenv("X64ARM_LOCAL_SHARED_EVENT");return !value || std::string_view(value)!="0";}();
+            const bool shared=static_cast<bool>(found->second.shared_event);
+            if(shared && !local_shared_event)return refuse_event(1);
+            if(!(found->second.access&2U))return refuse_event(2);
+            if(found->second.kind!=WaitObject::Kind::Event && found->second.kind!=WaitObject::Kind::MemoryResource)return refuse_event(3);
             bool waiters=false;
             if(symbol=="SetEvent"){
                 // 同一物件（同 handle、共用狀態身分或任何跨程序 event）有等待者時，設訊號後在獨占鎖下以物件範圍
@@ -5725,16 +6076,26 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
                     (void)id;if(other.status!=ThreadStatus::Waiting)continue;
                     if(std::any_of(other.wait.handles.begin(),other.wait.handles.end(),same_object)){waiters=true;break;}
                 }
-                if(waiters && !local_wake)return false;
-                for(const auto& [id,wait]:registered_waits_){(void)id;if(same_object(wait.target))return false;}
-                for(const auto& [id,wait]:wait_completion_packets_){(void)id;if(wait.phase==WaitCompletionPacketState::Phase::Armed && same_object(wait.target))return false;}
+                if(waiters && !local_wake)return refuse_event(4);
+                for(const auto& [id,wait]:registered_waits_){(void)id;if(same_object(wait.target))return refuse_event(5);}
+                for(const auto& [id,wait]:wait_completion_packets_){(void)id;if(wait.phase==WaitCompletionPacketState::Phase::Armed && same_object(wait.target))return refuse_event(6);}
                 // 持互斥鎖時喚醒等待者：Windows 的喚醒加權讓被喚醒者先跑，它若要同一把鎖就排進等待清單，釋放時直接交接。呼叫者不讓出時，
                 // 第三條執行緒可能搶先取得鎖、再持鎖等只有被喚醒者會發出的通知（咲稻姬讀檔死結）。不持鎖的 SetEvent 維持不讓出。
                 // 交給 resident_block_service 換手（不全停）；X64ARM_MUTEX_WAKE_HANDOFF=0 關閉。
                 static const bool wake_handoff=[] {const auto* value=std::getenv("X64ARM_MUTEX_WAKE_HANDOFF");return !value || std::string_view(value)!="0";}();
-                if(waiters && wake_handoff && owns_local_mutex(key)){mutex_wake_handoff_=&state;return false;}
+                // NT 版從 syscall 續行點進來，核心不為它安排換手：直接交回完整路徑。
+                if(waiters && wake_handoff && !shared && owns_local_mutex(key)){if(!nt_event)mutex_wake_handoff_=&state;return refuse_event(7);}
+            }
+            // NT 版：只收事件物件（其他型別回 STATUS_OBJECT_TYPE_MISMATCH 留給完整路徑），先前狀態的輸出位址先核對可寫，
+            // 改訊號後才不會因寫回故障而留下半套結果。
+            bool previous=false;
+            if(nt_event){
+                if(found->second.kind!=WaitObject::Kind::Event)return refuse_event(8);
+                if(arg(1))try{memory.check(GuestAddress{arg(1)},4,Access::Write);}catch(...){return refuse_event(9);}
+                previous=found->second.signaled();
             }
             found->second.set_signal(symbol=="SetEvent");value=1;
+            if(nt_event){if(arg(1))memory.store(GuestAddress{arg(1)},32,previous?1U:0U);value=0;thread->second.last_native_status=0;}
             trace_event_operation(symbol=="SetEvent"?'S':'R',arg(0),key,memory.load(GuestAddress{state.reg(Gpr::Rsp)},pointer_bits));
             if(waiters)(void)resolve_thread_waits(memory,ThreadWakeScope::Objects);
             // 發出訊號（交出工作）的呼叫者短暫保住 vCPU，不在送出後立刻被搶占或重選擠下（見 resident_preempt_plan）。
@@ -5843,9 +6204,16 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
             thread->second.wake_grant_ticks=detail::monotonic_ticks();
         }else if(wait_service){
             const bool multiple=symbol.find("Multiple")!=std::string_view::npos;
-            const auto count=multiple?static_cast<std::uint32_t>(arg(0)):1U,timeout=static_cast<std::uint32_t>(arg(multiple?3:1));
+            const auto count=multiple?static_cast<std::uint32_t>(arg(0)):1U;
+            std::uint32_t timeout=static_cast<std::uint32_t>(arg(multiple?3:1));
             const bool all=multiple && static_cast<std::uint32_t>(arg(2));
-            const bool alertable=symbol.ends_with("Ex") && static_cast<std::uint32_t>(arg(multiple?4:2));
+            bool alertable=symbol.ends_with("Ex") && static_cast<std::uint32_t>(arg(multiple?4:2));
+            if(nt_wait){
+                // NtWaitForSingleObject(handle, BOOLEAN alertable, timeout*)：只關心逾時是否為 0。
+                const auto nonzero=nt_timeout_nonzero(arg(2));
+                if(!nonzero)return false;
+                timeout=*nonzero?1U:0U;alertable=static_cast<std::uint8_t>(arg(1))!=0;
+            }
             if(!count || count>64)return refuse_wait(CoordinatedTrace::BadCount);
             if(alertable && !thread->second.apcs.empty())return refuse_wait(CoordinatedTrace::PendingApc);
             std::vector<std::uint64_t> handles;handles.reserve(count);
@@ -5895,6 +6263,7 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
             if(runnable>std::max<std::size_t>(1,runtime_.processor_count))return false;
             value=0;
         }
+        if(nt_wait)thread->second.last_native_status=static_cast<std::uint32_t>(value);
         arg.return_to(state,value);
         ++state.tsc;state.rep_compare={};
         return true;
@@ -5903,8 +6272,14 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
     const auto mapping=detail::resident_mapping_service(symbol);
     const bool extended=mapping==detail::ResidentMappingService::Process;
     const bool allocation2=mapping==detail::ResidentMappingService::Allocation2;
-    if(descriptor.family!="kernel32.dll" || mapping==detail::ResidentMappingService::None || !local_mapping)return false;
-    if((extended || allocation2) && !(allocation2 && !state.reg(Gpr::Rcx)) &&
+    // 直接 syscall 的 NtQueryVirtualMemory／NtReadVirtualMemory（目標為本程序）：invoke_process_memory 的 NT 分支同步完成、不經客體回呼，
+    // 與 VirtualQueryEx／ReadProcessMemory 共用同一 provider 與錯誤對應。FH6 保護層每秒數十到上百次原本都結束平行批次。
+    // 其他程序的 handle 交回完整路徑。X64ARM_LOCAL_NT_MEMORY=0 關閉。
+    static const bool local_nt_memory=[] {const auto* value=std::getenv("X64ARM_LOCAL_NT_MEMORY");return !value || std::string_view(value)!="0";}();
+    const bool nt_memory=local_nt_memory && descriptor.family=="ntdll.dll" &&
+        (descriptor.symbol=="NtQueryVirtualMemory" || descriptor.symbol=="NtReadVirtualMemory") && current_process_handle(state.reg(Gpr::Rcx));
+    if(!local_mapping || (!nt_memory && (descriptor.family!="kernel32.dll" || mapping==detail::ResidentMappingService::None)))return false;
+    if(!nt_memory && (extended || allocation2) && !(allocation2 && !state.reg(Gpr::Rcx)) &&
        !current_process_handle(state.reg(Gpr::Rcx)))return false;
     // 先排空 worker 服務，再暫借身分；Restore 必須先於 mapping_guard 解構，
     // 避免等待取鎖或釋放鎖後的空窗讓 worker 把 TLS／FLS 寫進另一執行緒的狀態。
@@ -6274,6 +6649,25 @@ std::optional<std::uint32_t> WindowsServices::invoke_boundary(GuestState& state,
                 }
             }catch(const MemoryFault&){}catch(const HostCallFault&){}
         }
+        // 診斷（X64ARM_TRACE_SERVICE_STACK_TEXT=<位元組>）：列出呼叫者堆疊上方連續 8 字元以上的可列印 ASCII，
+        // 用來讀出錯誤處理路徑在堆疊上組好的訊息；只讀取。
+        static const unsigned stack_text=[] {const auto* value=std::getenv("X64ARM_TRACE_SERVICE_STACK_TEXT");if(!value || !*value)return 0U;
+            unsigned bytes{};const std::string_view text{value};const auto parsed=std::from_chars(text.data(),text.data()+text.size(),bytes);
+            return parsed.ec==std::errc{} && bytes<=65536?bytes:0U;}();
+        if(stack_text){
+            std::vector<std::uint8_t> bytes(stack_text);std::size_t readable=0;
+            for(std::size_t offset=0;offset<bytes.size();offset+=256){
+                std::array<std::uint8_t,256> chunk{};
+                try{memory.read(GuestAddress{state.reg(Gpr::Rsp)+offset},chunk);}catch(const MemoryFault&){break;}
+                std::copy_n(chunk.begin(),std::min<std::size_t>(256,bytes.size()-offset),bytes.begin()+static_cast<std::ptrdiff_t>(offset));readable=offset+256;
+            }
+            readable=std::min(readable,bytes.size());
+            for(std::size_t i=0;i<readable;){
+                std::size_t j=i;while(j<readable && bytes[j]>=0x20 && bytes[j]<0x7f)++j;
+                if(j-i>=8)std::fprintf(stderr,"[api] stack_text +0x%zx %.*s\n",i,static_cast<int>(j-i),reinterpret_cast<const char*>(bytes.data()+i));
+                i=j+1;
+            }
+        }
         // 診斷指定位置的客體狀態；僅讀取，不更動記憶體或 API 結果。
         static const auto observed_address=[]()->std::optional<std::uint64_t> {
             const auto* setting=std::getenv("X64ARM_TRACE_MEMORY_ADDRESS");if(!setting || !*setting)return std::nullopt;
@@ -6397,6 +6791,67 @@ std::optional<std::uint32_t> WindowsServices::invoke_service(GuestState& state, 
         throw HostCallFault(text);
     }
     if(state.rip.value==callback_return_.value+0xe0)return finish_system_call(state,memory);
+    if(!x86_ && state.rip.value==callback_return_.value+detail::vectored_fast::return_offset){
+        // worker 本地 VEH 派送的返回入口（vectored_fast_frame.hpp）：worker 無法完成的情形在這裡接續。呼叫下一個處理常式與 worker 相同；
+        // 續行沿用 NtContinue 的 restore_user_context（可結束被跨過的回呼框架）；continue handler、全部處理常式都繼續搜尋、不可繼續
+        // 的例外，則把客體堆疊上的框架轉成一般例外派送（與 finish_user_exception_entry 收到客體直接轉入的框架相同），已呼叫過的
+        // 處理常式不重複呼叫，之後由完整派送進行 continue handler 或 SEH 搜尋。
+        const auto info=detail::vectored_fast::inspect(memory,state,callback_return_.value);
+        if(!info)throw HostCallFault("VEH 本地派送返回入口的框架不符");
+        if(info->result==0 && info->called<info->count){detail::vectored_fast::call_next(state,memory,*info,state.rip.value);return std::nullopt;}
+        if(info->result==UINT32_MAX && !(info->flags&1U) && exceptions_.continue_vectors.empty()){
+            restore_user_context(state,memory,read_context(memory,info->stack,state));return std::nullopt;
+        }
+        if(info->result!=0 && info->result!=UINT32_MAX)throw HostCallFault("vectored handler 回傳值不合法");
+        const auto record=info->stack+0x4d0;const auto count=static_cast<std::uint32_t>(memory.load(GuestAddress{record+24},32));
+        if(count>15)throw HostCallFault("使用者例外紀錄參數超過上限");
+        std::vector<std::uint64_t> parameters;for(unsigned i=0;i<count;++i)parameters.push_back(memory.load(GuestAddress{record+32+i*8},64));
+        auto origin=read_context(memory,info->stack,state);
+        begin_exception(origin,memory,static_cast<std::uint32_t>(memory.load(GuestAddress{record},32)),info->flags,parameters);
+        auto& dispatch=exceptions_.stack.back();
+        std::array<std::uint8_t,0x4d0> context{};memory.read(GuestAddress{info->stack},context);memory.write(GuestAddress{dispatch.context},context);
+        std::array<std::uint8_t,0x98> bytes{};memory.read(GuestAddress{record},bytes);memory.write(GuestAddress{dispatch.record},bytes);
+        dispatch.original=read_context(memory,dispatch.context,dispatch.original);dispatch.walk=dispatch.original;
+        dispatch.vectors.clear();for(std::uint32_t i=0;i<info->count;++i)dispatch.vectors.push_back(memory.load(GuestAddress{info->handlers+i*8},64));
+        dispatch.index=info->called;
+        if(info->result==UINT32_MAX)return resume_exception(state,memory,UINT32_MAX);
+        state=dispatch.original;state.rip=exception_entry_;return advance_exception(state,memory);
+    }
+    if(!x86_ && state.rip.value==callback_return_.value+detail::seh_fast::return_offset){
+        // worker 本地 SEH 派送的返回入口（seh_fast_frame.hpp）：worker 無法完成的結果（繼續搜尋、碰撞展開、continue handler、
+        // 不可繼續的例外、改了 ContextFlags）在這裡把客體堆疊上的框架轉成一般例外派送：重建到同一個處理常式框架的搜尋狀態
+        // （frames、DISPATCHER_CONTEXT、展開後的 CONTEXT），再把處理常式的回傳值交給 resume_exception，與完整路徑呼叫同一個
+        // 處理常式後返回的狀態相同，之後由完整派送接續（繼續往上搜尋、展開、continue handler 或未處理例外）。
+        const auto info=detail::seh_fast::inspect(memory,state,callback_return_.value);
+        if(!info)throw HostCallFault("SEH 本地派送返回入口的框架不符");
+        const auto record=info->stack+0x4d0;const auto count=static_cast<std::uint32_t>(memory.load(GuestAddress{record+24},32));
+        if(count>15)throw HostCallFault("使用者例外紀錄參數超過上限");
+        std::vector<std::uint64_t> parameters;for(unsigned i=0;i<count;++i)parameters.push_back(memory.load(GuestAddress{record+32+i*8},64));
+        // 原狀態以建立時的 ContextFlags 讀取（處理常式只改部分欄位時，其餘欄位仍取自例外點，與 read_exception_context 的基準相同）。
+        const GuestAddress flags_at{info->stack+0x30};
+        memory.store(flags_at,32,info->created_flags);auto origin=read_context(memory,info->stack,state);memory.store(flags_at,32,info->context_flags);
+        begin_exception(origin,memory,static_cast<std::uint32_t>(memory.load(GuestAddress{record},32)),info->flags,parameters);
+        auto& dispatch=exceptions_.stack.back();
+        std::array<std::uint8_t,0x4d0> context{};memory.read(GuestAddress{info->stack},context);memory.write(GuestAddress{dispatch.context},context);
+        std::array<std::uint8_t,0x98> bytes{};memory.read(GuestAddress{record},bytes);memory.write(GuestAddress{dispatch.record},bytes);
+        dispatch.original=read_context(memory,dispatch.context,dispatch.original);dispatch.walk=dispatch.original;
+        dispatch.vectors.clear();dispatch.stage=ExceptionStage::Search;dispatch.index=0;
+        for(std::uint32_t frame=0;;++frame){
+            const auto appended=append_exception_frame(state,memory,dispatch);
+            if(!appended || !*appended)throw HostCallFault("SEH 本地派送無法重建處理常式框架");
+            if(frame==info->frame)break;
+            dispatch.walk=dispatch.frames.back().unwind.caller;dispatch.unwound=true;
+        }
+        const auto& unwind=dispatch.frames.back().unwind;
+        if(unwind.handler!=info->handler || unwind.establisher!=info->establisher || !(unwind.handler_flags&1U))throw HostCallFault("SEH 本地派送重建的處理常式框架不符");
+        prepare_handler(memory,dispatch,dispatch.frames.back(),false);
+        // 處理常式可改寫 DISPATCHER_CONTEXT 與展開後的 CONTEXT（碰撞展開以此指定另一框架）：沿用客體堆疊上的內容，
+        // ContextRecord 仍指向本地展開 CONTEXT 時改指派送區的副本。
+        std::array<std::uint8_t,0x50> dispatcher{};memory.read(GuestAddress{info->dispatcher},dispatcher);memory.write(GuestAddress{dispatch.dispatcher},dispatcher);
+        std::array<std::uint8_t,0x4d0> walk{};memory.read(GuestAddress{info->walk},walk);memory.write(GuestAddress{dispatch.walk_context},walk);
+        if(memory.load(GuestAddress{dispatch.dispatcher+40},64)==info->walk)memory.store(GuestAddress{dispatch.dispatcher+40},64,dispatch.walk_context);
+        return resume_exception(state,memory,info->result);
+    }
     if(!stock_gui_class(state.rip.value).empty())return invoke_stock_gui(state,memory);
     if (state.rip.value >= unresolved_base_.value && state.rip.value - unresolved_base_.value < unresolved_imports_.size() * 16){
         detail::dump_main_image(memory,runtime_.image.base,runtime_.image.size);

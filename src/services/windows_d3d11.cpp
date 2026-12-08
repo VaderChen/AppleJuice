@@ -134,28 +134,58 @@ constexpr std::uint32_t d3d11_visibility_pool_bytes=65536; // 與原每查詢緩
 // 緩衝換成資源目前的內容（graphics_adopt_alias），不複製。配對由租約持有：資源目前的內容、以及後端仍被在飛命令使用的舊內容
 // 各持一份，全部放掉後配對才回到池中再交給應用程式，與驅動的緩衝更名相同。
 // Persona 5 Royal 場景每幀約 182 次這種整份上傳，佔渲染執行緒服務的大半並拖住映射鎖；不上傳的上限實驗 27→50～59 FPS。
-// 配對只由協調者建立（變更客體映射），依配置粒度取整後的大小分類，常駐到程序結束；總量上限 X64ARM_D3D11_DISCARD_ALIAS_LIMIT_MIB
+// 配對只由協調者建立（變更客體映射），依配置粒度取整後的大小與建立它的後端分類；總量上限 X64ARM_D3D11_DISCARD_ALIAS_LIMIT_MIB
 // （預設 x64 512、x86 64 MiB），用完時退回原本的複製路徑。X64ARM_D3D11_DISCARD_ALIAS=0 關閉。
+// 後端以 weak_ptr 識別：裝置銷毀後同一位址建立的新後端不會拿到舊後端的配對；舊後端的閒置配對在總量不足時由協調者解除映射回收。
 // 延遲內容的 Map(WRITE_DISCARD) 同樣直接取配對：錄製的命令只持有租約，重播時請後端換手，不再把整份內容讀出、存進命令、再寫進後端
 // （Persona 5 Royal 的大緩衝都由延遲內容寫入）。
 struct D3D11DiscardAliasPool {
-    struct Pair {std::uint64_t address{};std::size_t size{};std::shared_ptr<GraphicsResource> alias;const void* native{};std::uint8_t* host{};};
+    using Backend=std::shared_ptr<NativeOpenGlContext>;
+    struct Pair {std::uint64_t address{};std::size_t size{};std::shared_ptr<GraphicsResource> alias;std::weak_ptr<NativeOpenGlContext> native;const void* backend{};std::uint8_t* host{};};
     mutable std::mutex mutex;
     std::unordered_map<std::size_t,std::vector<Pair>> free;
+    std::vector<std::weak_ptr<NativeOpenGlContext>> backends; // 曾建立配對的後端（通常一兩個）：用來發現已銷毀後端留下的配對。
     std::size_t bytes{};
     std::atomic<std::uint64_t> renames{},created{},fallbacks{};
-    std::atomic<bool> full{}; // 建立配對曾因總量上限或映射失敗而中止：worker 不再為了建立配對交回協調者。
+    // 建立配對曾因總量上限或映射失敗而中止：worker 不再為了建立配對交回協調者。
+    // 發現已銷毀後端的配對時清除，讓下一次交回協調者回收後重建。
+    mutable std::atomic<bool> full{};
     static std::size_t rounded(std::size_t width) noexcept {return (width+0xffffU)&~std::size_t{0xffff};}
-    bool available(std::size_t width,const void* native) const {
+    // 同一控制區塊（排除位址重用）且同一物件（排除共用控制區塊的別名指標）。
+    static bool same(const std::weak_ptr<NativeOpenGlContext>& owner,const Backend& native) noexcept {return !owner.owner_before(native) && !native.owner_before(owner);}
+    static bool same(const Pair& pair,const Backend& native) noexcept {return pair.backend==native.get() && same(pair.native,native);}
+    bool available(std::size_t width,const Backend& native) const {
         const std::lock_guard lock(mutex);const auto found=free.find(rounded(width));
-        return found!=free.end() && std::any_of(found->second.begin(),found->second.end(),[&](const Pair& pair){return pair.native==native;});
-    }
-    bool take(std::size_t width,const void* native,Pair& out){
-        const std::lock_guard lock(mutex);const auto found=free.find(rounded(width));if(found==free.end())return false;
-        for(auto pair=found->second.rbegin();pair!=found->second.rend();++pair)if(pair->native==native){out=std::move(*pair);found->second.erase(std::next(pair).base());return true;}
+        if(found!=free.end() && std::any_of(found->second.begin(),found->second.end(),[&](const Pair& pair){return same(pair,native);}))return true;
+        if(full.load(std::memory_order_relaxed) && std::any_of(backends.begin(),backends.end(),[](const auto& owner){return owner.expired();}))
+            full.store(false,std::memory_order_relaxed);
         return false;
     }
-    void put(Pair&& pair){const std::lock_guard lock(mutex);free[pair.size].push_back(std::move(pair));}
+    bool take(std::size_t width,const Backend& native,Pair& out){
+        const std::lock_guard lock(mutex);const auto found=free.find(rounded(width));if(found==free.end())return false;
+        for(auto pair=found->second.rbegin();pair!=found->second.rend();++pair)if(same(*pair,native)){out=std::move(*pair);found->second.erase(std::next(pair).base());return true;}
+        return false;
+    }
+    void put(Pair&& pair){
+        const bool stale=pair.native.expired();const std::lock_guard lock(mutex);free[pair.size].push_back(std::move(pair));
+        if(stale)full.store(false,std::memory_order_relaxed);
+    }
+    void track(const Backend& native){
+        const std::lock_guard lock(mutex);
+        if(std::none_of(backends.begin(),backends.end(),[&](const auto& owner){return same(owner,native);}))backends.emplace_back(native);
+    }
+    // 取出已銷毀後端的閒置配對並扣掉總量；呼叫端（協調者）解除客體映射後放掉別名緩衝。仍被租約持有的配對歸還時再回收。
+    std::vector<Pair> expired(){
+        std::vector<Pair> out;const std::lock_guard lock(mutex);
+        for(auto& [size,list]:free){
+            for(auto pair=list.begin();pair!=list.end();){
+                if(!pair->native.expired()){++pair;continue;}
+                bytes-=pair->size;out.push_back(std::move(*pair));pair=list.erase(pair);
+            }
+        }
+        std::erase_if(backends,[](const auto& owner){return owner.expired();});
+        return out;
+    }
 };
 // 配對的租約：最後一個持有者（資源身分或後端的舊內容）放掉時配對回到池中；可能在後端的命令執行緒上解構。
 struct D3D11DiscardAliasLease {
@@ -782,6 +812,11 @@ bool d3d11_discard_alias_enabled() noexcept {
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_D3D11_DISCARD_ALIAS");return !value || std::string_view(value)!="0";}();
     return enabled;
 }
+// 診斷：回收已銷毀後端的配對時印出數量（d3d11_discard_rename_reclaim Smoke 以此確認回收路徑）。
+bool d3d11_discard_alias_trace() noexcept {
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_TRACE_D3D11_DISCARD_ALIAS");return value && *value && std::string_view(value)!="0";}();
+    return enabled;
+}
 std::size_t d3d11_discard_alias_limit(bool x86) noexcept {
     static const long configured=[] {const auto* value=std::getenv("X64ARM_D3D11_DISCARD_ALIAS_LIMIT_MIB");return value && *value?std::strtol(value,nullptr,10):-1L;}();
     const auto megabytes=configured>=0?static_cast<std::size_t>(std::min(configured,x86?512L:16384L)):std::size_t{x86?64U:512U};
@@ -948,7 +983,7 @@ bool WindowsServices::d3d11_local_eligible(const GuestState& state,GuestMemory& 
                 if(symbol=="Map"){
                     const auto type=static_cast<std::uint32_t>(arg(3));
                     if(type==4 && !index && d3d11_discard_alias_enabled() && d3d11_discard_alias_resource(id,false)){
-                        alias_path=d3d11_->discard_aliases->available(d.width,context.native.get());
+                        alias_path=d3d11_->discard_aliases->available(d.width,context.native);
                         if(!alias_path && !d3d11_->discard_aliases->full.load(std::memory_order_relaxed))return false;
                     }else if(type==5 && alias_mapped)alias_path=true;
                 }else alias_path=alias_mapped && found_map->second.pointer==found_map->second.alias->pair.address;
@@ -987,7 +1022,7 @@ bool WindowsServices::d3d11_local_eligible(const GuestState& state,GuestMemory& 
                 const bool front_caller=d3d11_stream_front_map_enabled() && d3d11_stream_ && !static_cast<std::uint32_t>(arg(4)) && id.resource->desc.width<=D3D11CommandStream::snapshot_item_limit &&
                     arg(0)==d3d11_stream_->context.load(std::memory_order_relaxed) && (x86_?state.fs_base:state.gs_base)==d3d11_stream_->owner.load(std::memory_order_relaxed);
                 const bool wanted=d3d11_discard_alias_resource(id) && (id.rename_current || !front_caller);
-                alias_ready=wanted && d3d11_->discard_aliases->available(id.resource->desc.width,found->second.identity->native.get());
+                alias_ready=wanted && d3d11_->discard_aliases->available(id.resource->desc.width,found->second.identity->native);
                 // 沒有可用配對：已在更名模式要由協調者處理；還在複製模式時，池未滿就交協調者建立配對，池滿則留在 worker 照常複製。
                 if(!alias_ready && (id.rename_current || (wanted && !d3d11_->discard_aliases->full.load(std::memory_order_relaxed))))return false;
                 // 從複製模式切換要交回原本的 heap 區塊：放不進保留清單（keep_block 的條件）就交協調者釋放。
@@ -1314,21 +1349,33 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
     // DISCARD 免複製更名的配對（見 D3D11DiscardAliasPool）：先取現成的；沒有而且不在 worker／串流執行緒上時由這裡建立（一次數個，
     // 之後 worker 直接取用）：宿主分頁映入客體，並建立以同一段記憶體為內容的別名緩衝。取不到回 false，呼叫端走複製路徑。
     const auto take_alias_pair=[&](const std::shared_ptr<NativeOpenGlContext>& native,std::size_t width,D3D11DiscardAliasPool::Pair& pair)->bool {
-        auto& pool=*bridge.discard_aliases;const auto* const backend=native.get();
-        if(pool.take(width,backend,pair))return true;
+        auto& pool=*bridge.discard_aliases;
+        if(pool.take(width,native,pair))return true;
         if(graphics_local())return false;
         const auto size=D3D11DiscardAliasPool::rounded(width);const auto limit=d3d11_discard_alias_limit(x86_);
+        const auto reserve=[&]{const std::lock_guard lock(pool.mutex);if(pool.bytes+size>limit)return false;pool.bytes+=size;return true;};
+        bool reclaimed=false;
+        pool.track(native);
         for(int created=0;created<4;++created){
-            {const std::lock_guard lock(pool.mutex);if(pool.bytes+size>limit){pool.full.store(true,std::memory_order_relaxed);break;}pool.bytes+=size;}
+            bool reserved=reserve();
+            if(!reserved && !reclaimed){
+                // 總量不足時先回收已銷毀後端留下的閒置配對（只有協調者能解除客體映射）。
+                reclaimed=true;
+                const auto stale=pool.expired();
+                for(const auto& item:stale){try{memory.unmap(GuestAddress{item.address},item.size);}catch(const std::exception&){}}
+                if(!stale.empty() && d3d11_discard_alias_trace())std::fprintf(stderr,"[d3d11_alias] reclaimed=%zu\n",stale.size());
+                reserved=reserve();
+            }
+            if(!reserved){pool.full.store(true,std::memory_order_relaxed);break;}
             const auto undo=[&]{const std::lock_guard lock(pool.mutex);pool.bytes-=size;pool.full.store(true,std::memory_order_relaxed);};
             auto pages=detail::host_anonymous_pages(size);if(!pages){undo();break;}
             const std::span<std::uint8_t> bytes(static_cast<std::uint8_t*>(pages.get()),size);
             const auto address=map_host_memory(memory,pages,bytes);if(!address){undo();break;}
             auto alias=native->graphics_buffer_alias(pages,bytes);
             if(!alias){try{memory.unmap(GuestAddress{address},size);}catch(const std::exception&){}undo();break;}
-            pool.put(D3D11DiscardAliasPool::Pair{address,size,std::move(alias),backend,bytes.data()});pool.created.fetch_add(1,std::memory_order_relaxed);
+            pool.put(D3D11DiscardAliasPool::Pair{address,size,std::move(alias),native,native.get(),bytes.data()});pool.created.fetch_add(1,std::memory_order_relaxed);
         }
-        return pool.take(width,backend,pair);
+        return pool.take(width,native,pair);
     };
     // 遞迴釋放不經 std::function：其捕獲超過小物件緩衝，原本每個 D3D11 呼叫都多一次堆積配置。
     const auto on12_reference=[&](std::uint64_t address,bool retain){

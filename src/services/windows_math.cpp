@@ -38,6 +38,10 @@ extern "C" {
 #include <numeric>
 #include <fstream>
 
+// 宿主 libm 的可重入 lgamma（不寫共用 signgam）；嚴格 C++ 模式的 <math.h> 不宣告。
+extern "C" double lgamma_r(double,int*);
+extern "C" float lgammaf_r(float,int*);
+
 namespace x64arm {
 namespace {
 #define rm_sin std::sin
@@ -293,6 +297,21 @@ void conversion_result(GuestState& state,bool x86,double value,bool single){
         for(unsigned i=0;i<(single?4U:8U);++i)state.xmm[0][i]=static_cast<std::uint8_t>(raw>>(8*i));
     }
 }
+// lgamma 的 Windows CRT 錯誤契約：極點（x ≤ 0 的整數）舉起 divide-by-zero、有限輸入溢位舉起 overflow，errno 皆為 ERANGE。
+// 宿主 libm 對極點不一定設定 errno／fenv，在運算函式內補足，讓純量快速路徑（含 worker 常駐入口）與完整服務提交相同結果。
+// 使用可重入的 lgamma_r：worker 同時運算時不寫共用的 signgam。
+template<class T,T(*Function)(T,int*)>
+static T windows_lgamma_value(T input){
+#if defined(__clang__)
+#pragma STDC FENV_ACCESS ON
+#endif
+    int sign{};const auto value=Function(input,&sign);
+    if(std::isfinite(input) && input<=T{} && std::trunc(input)==input){errno=ERANGE;std::feraiseexcept(FE_DIVBYZERO);}
+    else if(std::isfinite(input) && std::isinf(value)){errno=ERANGE;std::feraiseexcept(FE_OVERFLOW);}
+    return value;
+}
+static double windows_lgamma(double input){return windows_lgamma_value<double,::lgamma_r>(input);}
+static float windows_lgammaf(float input){return windows_lgamma_value<float,::lgammaf_r>(input);}
 using Unary = double(*)(double);
 static const std::pair<std::string_view, Unary> math_double_unary[]{
     {"acos",std::acos},{"acosh",std::acosh},{"asin",std::asin},{"asinh",std::asinh},{"atan",std::atan},{"atanh",std::atanh},
@@ -300,7 +319,7 @@ static const std::pair<std::string_view, Unary> math_double_unary[]{
     {"exp",std::exp},{"exp2",std::exp2},{"expm1",std::expm1},{"floor",std::floor},
     {"log",std::log},{"log10",std::log10},{"log1p",std::log1p},{"log2",std::log2},{"logb",std::logb},
     {"nearbyint",std::nearbyint},{"rint",std::rint},{"round",std::round},{"sin",std::sin},{"sinh",std::sinh},
-    {"sqrt",std::sqrt},{"tan",std::tan},{"tanh",std::tanh},{"tgamma",std::tgamma},{"lgamma",std::lgamma},{"trunc",std::trunc}
+    {"sqrt",std::sqrt},{"tan",std::tan},{"tanh",std::tanh},{"tgamma",std::tgamma},{"lgamma",windows_lgamma},{"lgammal",windows_lgamma},{"trunc",std::trunc}
 };
 // 宿主 libm 的 fmod／remainder 在 y＝0 或 x＝±∞ 時只回 NaN，不舉起 invalid 也不設定 errno；
 // Windows CRT 與 x87 FPREM 會舉起 invalid（errno＝EDOM）並回 x86 預設 NaN。共用給數學表與 x87 _CIfmod。
@@ -325,7 +344,8 @@ static const std::pair<std::string_view,FloatUnary> math_float_unary[]{
     {"sinhf",std::sinh},{"coshf",std::cosh},{"tanhf",std::tanh},{"sqrtf",std::sqrt},{"cbrtf",std::cbrt},
     {"asinhf",std::asinh},{"acoshf",std::acosh},{"atanhf",std::atanh},{"erff",std::erf},{"erfcf",std::erfc},
     {"expf",std::exp},{"exp2f",std::exp2},{"expm1f",std::expm1},{"logf",std::log},{"logbf",std::logb},{"log2f",std::log2},{"log10f",std::log10},{"log1pf",std::log1p},
-    {"floorf",std::floor},{"ceilf",std::ceil},{"roundf",std::round},{"truncf",std::trunc},{"nearbyintf",std::nearbyint},{"rintf",std::rint}};
+    {"floorf",std::floor},{"ceilf",std::ceil},{"roundf",std::round},{"truncf",std::trunc},{"nearbyintf",std::nearbyint},{"rintf",std::rint},
+    {"lgammaf",windows_lgammaf}};
 using FloatBinary=float(*)(float,float);
 static const std::pair<std::string_view,FloatBinary> math_float_binary[]{
     {"atan2f",std::atan2},{"powf",std::pow},{"fmodf",ieee_fmodf},{"remainderf",ieee_remainderf},{"hypotf",std::hypot},{"_hypotf",std::hypot},
@@ -407,7 +427,7 @@ const ScalarMathOperation* scalar_math_operation(const WindowsServiceDescriptor&
     // 同一登錄表同時供一般 provider 與快速入口使用，不另外辨識程式或呼叫位址。
     static const auto operations=[]{
         std::vector<ScalarMathOperation> result;
-        for(const auto& [name,function]:math_double_unary)if(name!="lgamma")result.push_back({name,function});
+        for(const auto& [name,function]:math_double_unary)result.push_back({name,function});
         for(const auto& [name,function]:math_double_binary)result.push_back({name,{},function});
         for(const auto& [name,function]:math_float_unary)result.push_back({name,{},{},function});
         for(const auto& [name,function]:math_float_binary)result.push_back({name,{},{},{},function});
@@ -962,11 +982,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_math(GuestState& state, Gue
         Environment environment(x86_?static_cast<std::uint32_t>((state.x87_control>>10)&3U)<<13:state.mxcsr);
         // MSVC 的 long double 與 double 同為 64 位；Win32 參數在堆疊、結果在 ST(0)。
         const auto input=single?static_cast<double>(x86_?std::bit_cast<float>(static_cast<std::uint32_t>(arg(0))):scalar_float(state,0)):(x86_?std::bit_cast<double>(arg(0)):scalar(state,0));
-        const auto value=single?static_cast<double>(std::lgamma(static_cast<float>(input))):std::lgamma(input);
-        auto raised=Environment::raised();
-        // 宿主 libm 對 pole 不一定設定 errno／fenv；依數學定義補足 Windows CRT 的錯誤契約。
-        if(std::isfinite(input) && input<=0 && std::trunc(input)==input){errno=ERANGE;raised|=FE_DIVBYZERO;}
-        else if(std::isfinite(input) && std::isinf(value)){errno=ERANGE;raised|=FE_OVERFLOW;}
+        // 極點與溢位的 Windows CRT 錯誤契約由 windows_lgamma／windows_lgammaf 補足（與純量快速路徑共用）。
+        const auto value=single?static_cast<double>(windows_lgammaf(static_cast<float>(input))):windows_lgamma(input);
+        const auto raised=Environment::raised();
         const unsigned flags=((raised&FE_INVALID)?1U:0U)|((raised&FE_DIVBYZERO)?4U:0U)|((raised&FE_OVERFLOW)?8U:0U)|((raised&FE_UNDERFLOW)?16U:0U)|((raised&FE_INEXACT)?32U:0U);
         if(x86_){state.x87_status=static_cast<std::uint16_t>(state.x87_status|flags);if(flags&~static_cast<unsigned>(state.x87_control)&63U)state.x87_status|=0x8080;}
         else state.mxcsr|=flags;

@@ -15,6 +15,8 @@ if (symbol == "TerminateProcess" || symbol == "NtTerminateProcess" || symbol == 
     if (!process_handle_pid(target, 1))
         return finish(0xc0000022U, 5);
     if (current_process_handle(target)) {
+        detail::trace_process_exit(state, memory, x86_, runtime_.image.base, runtime_.image.size, threads_.current, code,
+                                   native && !arg(0) ? "NtTerminateProcess(NULL)" : native ? "NtTerminateProcess" : "TerminateProcess");
         if (native && !arg(0)) {
             bool changed = false;
             for (auto& [id, thread] : threads_.items)

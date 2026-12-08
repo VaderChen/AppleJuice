@@ -13,6 +13,8 @@
 #include <libxml/parser.h>
 #include <libxml/xpath.h>
 #include <ctime>
+#include <cstdio>
+#include <cstdlib>
 namespace x64arm {
 namespace {
 struct EventError {std::uint32_t code;};

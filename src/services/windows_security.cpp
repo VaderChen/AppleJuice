@@ -286,6 +286,7 @@ std::pair<std::uint64_t,std::uint32_t> WindowsServices::allocate_luid(){
 }
 std::optional<WindowsServices::ObjectMetadata> WindowsServices::object_metadata(std::uint64_t handle)const{
     if(const auto device=kernel_device_metadata(handle))return device;
+    const bool counts=!detail::object_metadata_counts_skipped; // 列舉全部 handle 時略過 O(N) 計數（system_object_identity.hpp）
     if(const auto mapping=mapping_object_metadata(handle))return mapping;
     if(const auto job=job_object_metadata(handle))return job;
     if(const auto process=process_object_metadata(handle))return process;
@@ -294,37 +295,37 @@ std::optional<WindowsServices::ObjectMetadata> WindowsServices::object_metadata(
         // 內建目錄以索引識別；動態目錄、符號連結與私有命名空間以建立時的隨機身分識別。
         const auto identity=[](const ObjectDirectory& object){return object.dynamic()?object.entry().serial:UINT64_C(0x4449520000000000)+object.index();};
         out.access=directory->second.access;out.identity=identity(*directory->second.object);out.handles=0;
-        for(const auto& [id,item]:runtime_.object_directories){(void)id;if(identity(*item.object)==out.identity)++out.handles;}out.pointers=out.handles;
+        if(counts)for(const auto& [id,item]:runtime_.object_directories){(void)id;if(identity(*item.object)==out.identity)++out.handles;}out.pointers=out.handles;
     }else if(const auto file=files_.find(handle);file!=files_.end()){
         out.access=security::mapped_access(file->second.access,{0x120089U,0x120116U,0x1200a0U,0x1f01ffU});out.identity=file->second.object;out.handles=0;
-        for(const auto& [h,item]:files_){(void)h;if(item.object==out.identity)++out.handles;}out.pointers=out.handles;
-        for(const auto& io:pending_file_io_)if(const auto at=files_.find(io.handle);at!=files_.end() && at->second.object==out.identity)++out.pointers;
+        if(counts)for(const auto& [h,item]:files_){(void)h;if(item.object==out.identity)++out.handles;}out.pointers=out.handles;
+        if(counts)for(const auto& io:pending_file_io_)if(const auto at=files_.find(io.handle);at!=files_.end() && at->second.object==out.identity)++out.pointers;
     }else if(const auto token=runtime_.token_handles.find(handle);token!=runtime_.token_handles.end()){
-        out.access=token->second;out.identity=runtime_.token_handle_objects.at(handle);out.handles=0;for(const auto& [h,id]:runtime_.token_handle_objects){(void)h;if(id==out.identity)++out.handles;}out.pointers=out.handles;if(out.identity==1)++out.pointers;
+        out.access=token->second;out.identity=runtime_.token_handle_objects.at(handle);out.handles=0;if(counts)for(const auto& [h,id]:runtime_.token_handle_objects){(void)h;if(id==out.identity)++out.handles;}out.pointers=out.handles;if(out.identity==1)++out.pointers;
     }else if(const auto wait=runtime_.wait_objects.find(handle);wait!=runtime_.wait_objects.end()){
         const auto& source=wait->second;out.access=source.access;out.identity=source.shared_event?reinterpret_cast<std::uintptr_t>(source.shared_event.get()):source.mutex?source.mutex:source.identity?source.identity:handle;out.handles=0;
-        for(const auto& [h,item]:runtime_.wait_objects){if(item.kind!=source.kind)continue;const auto identity=item.shared_event?reinterpret_cast<std::uintptr_t>(item.shared_event.get()):item.mutex?item.mutex:item.identity?item.identity:h;if(identity==out.identity)++out.handles;}out.pointers=out.handles;
+        if(counts)for(const auto& [h,item]:runtime_.wait_objects){if(item.kind!=source.kind)continue;const auto identity=item.shared_event?reinterpret_cast<std::uintptr_t>(item.shared_event.get()):item.mutex?item.mutex:item.identity?item.identity:h;if(identity==out.identity)++out.handles;}out.pointers=out.handles;
     }else if(const auto key=runtime_.registry.handles.find(handle);key!=runtime_.registry.handles.end()){
-        out.access=key->second.access;out.identity=std::hash<std::u16string>{}(key->second.path);out.handles=0;for(const auto& [h,item]:runtime_.registry.handles){(void)h;if(item.path==key->second.path)++out.handles;}out.pointers=out.handles;
+        out.access=key->second.access;out.identity=std::hash<std::u16string>{}(key->second.path);out.handles=0;if(counts)for(const auto& [h,item]:runtime_.registry.handles){(void)h;if(item.path==key->second.path)++out.handles;}out.pointers=out.handles;
     }else if(type==u"Thread"){
         const auto id=thread_id(handle);out.access=thread_access(handle);out.identity=(std::uint64_t{process_id()}<<32)|id;
-        out.handles=0;for(const auto& [h,item]:runtime_.process_thread_handles){(void)h;if(item.first==id)++out.handles;}out.pointers=out.handles+(threads_.items.contains(id)?1U:0U);
+        out.handles=0;if(counts)for(const auto& [h,item]:runtime_.process_thread_handles){(void)h;if(item.first==id)++out.handles;}out.pointers=out.handles+(threads_.items.contains(id)?1U:0U);
     }else if(handle>=0x100 && handle<=0x102)out.access=handle==0x100?0x120089U:0x120116U;
     else if(runtime_.completion_ports.contains(handle))out.access=runtime_.completion_ports.at(handle).access;
     else if(const auto packet=wait_completion_handles_.find(handle);packet!=wait_completion_handles_.end()){
         out.access=packet->second.second;out.identity=packet->second.first;out.handles=0;
-        for(const auto& [h,p]:wait_completion_handles_){(void)h;if(p.first==out.identity)++out.handles;}
+        if(counts)for(const auto& [h,p]:wait_completion_handles_){(void)h;if(p.first==out.identity)++out.handles;}
         out.pointers=out.handles+(wait_completion_packets_.at(out.identity).phase!=WaitCompletionPacketState::Phase::Idle);
     }
     else if(const auto debug=debug_object_handles_.find(handle);debug!=debug_object_handles_.end()){
         out.access=debug->second.second;out.identity=debug->second.first;out.handles=0;
-        for(const auto& [h,item]:debug_object_handles_){(void)h;if(item.first==out.identity)++out.handles;}out.pointers=out.handles;
+        if(counts)for(const auto& [h,item]:debug_object_handles_){(void)h;if(item.first==out.identity)++out.handles;}out.pointers=out.handles;
     }
     else if(runtime_.process_snapshots.contains(handle))out.access=0xf001f;
-    else if(runtime_.network.sockets.contains(handle)){out.access=0x1f01ff;out.identity=reinterpret_cast<std::uintptr_t>(runtime_.network.sockets.at(handle).get());out.handles=0;for(const auto& [h,socket]:runtime_.network.sockets){(void)h;if(reinterpret_cast<std::uintptr_t>(socket.get())==out.identity)++out.handles;}out.pointers=out.handles;}
+    else if(runtime_.network.sockets.contains(handle)){out.access=0x1f01ff;out.identity=reinterpret_cast<std::uintptr_t>(runtime_.network.sockets.at(handle).get());out.handles=0;if(counts)for(const auto& [h,socket]:runtime_.network.sockets){(void)h;if(reinterpret_cast<std::uintptr_t>(socket.get())==out.identity)++out.handles;}out.pointers=out.handles;}
     else if(runtime_.directory_searches.contains(handle))out.access=0x120089;
     else if(const auto transaction=transaction_identity(handle)){out.access=0x12003fU;out.identity=transaction->first;out.handles=transaction->second;out.pointers=out.handles;}
-    else if(power_requests_.contains(handle)){out.access=0x1f0003;out.identity=reinterpret_cast<std::uintptr_t>(power_requests_.at(handle).get());out.handles=0;for(const auto& [h,request]:power_requests_){(void)h;if(reinterpret_cast<std::uintptr_t>(request.get())==out.identity)++out.handles;}out.pointers=out.handles;}
+    else if(power_requests_.contains(handle)){out.access=0x1f0003;out.identity=reinterpret_cast<std::uintptr_t>(power_requests_.at(handle).get());out.handles=0;if(counts)for(const auto& [h,request]:power_requests_){(void)h;if(reinterpret_cast<std::uintptr_t>(request.get())==out.identity)++out.handles;}out.pointers=out.handles;}
     return out;
 }
 std::string WindowsServices::system_object_key(std::uint64_t handle)const{
@@ -367,6 +368,7 @@ std::string WindowsServices::system_object_key(std::uint64_t handle)const{
 std::uint32_t WindowsServices::local_system_handles(std::vector<SystemHandleRecord>& output){
     detail::SystemObjectIdentities identities(mapping_session());if(identities.error())return identities.error();
     std::vector<SystemHandleRecord> captured;
+    const detail::ObjectCountsSkipped counts_skipped; // 只取存取權與身分；逐一計數會使整份清單 O(N²)
     for(auto handle:local_process_handles()){
         const auto info=object_metadata(handle);const auto key=system_object_key(handle);if(!info || key.empty())return 50;
         const auto object=identities.resolve(key);if(identities.error())return identities.error();
@@ -1570,7 +1572,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_token(GuestState& state,Gue
             }
             const auto size=memory.load(GuestAddress{privileges_size},32);
             const auto sd=read_descriptor(memory,arg(0),x86_,true);if(sd.data[0].empty() || sd.data[1].empty())throw SddlError{1338};
-            const auto checked=security::access_check(token,sd,desired,mapping,types,self);
+            const auto& primary=runtime_.token_objects.at(1);
+            const auto aliases=security::file_sid_aliases(mapping,primary.user.sid,primary.primary_group);
+            const auto checked=security::access_check(token,sd,desired,mapping,types,self,aliases);
             const auto needed=8+checked.privileges.size()*12;
             memory.store(GuestAddress{privileges_size},32,needed);if(size<needed || !privileges)throw SddlError{122};
             memory.check(GuestAddress{privileges},needed,Access::Write);memory.check(GuestAddress{granted_out},4,Access::Write);memory.check(GuestAddress{status_out},4,Access::Write);

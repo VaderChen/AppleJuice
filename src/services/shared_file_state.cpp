@@ -6,9 +6,16 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
+#include <list>
+#include <unordered_map>
 #include <map>
 #include <mutex>
+#include <string_view>
+#include <vector>
+#include <thread>
+#include <condition_variable>
 #if defined(__APPLE__)
 #include <fcntl.h>
 #include <sys/file.h>
@@ -38,7 +45,8 @@ std::pair<std::uint32_t,std::uint64_t> identity(){
     if(pid!=cached_pid || !cached_birth){const auto result=process_debugger::query(pid);cached_pid=pid;cached_birth=result.error||result.exited?0:result.identity;}
     return {pid,cached_birth};
 }
-bool alive(std::uint32_t pid,std::uint64_t birth){const auto result=process_debugger::query(pid);return !result.error && !result.exited && birth && result.identity==birth;}
+// 自身程序必然存活：每次加鎖的 reap 都會檢查本程序的紀錄，略過 sysctl。
+bool alive(std::uint32_t pid,std::uint64_t birth){if(const auto self=identity();birth && pid==self.first && birth==self.second)return true;const auto result=process_debugger::query(pid);return !result.error && !result.exited && birth && result.identity==birth;}
 void update_pending(Header& h){
     h.pending=0;
     for(std::size_t i=0;i<h.target_count;++i)h.targets[i].pending=h.targets[i].permanent_pending;
@@ -57,11 +65,32 @@ void reap(Header& h){
     for(std::size_t i=0;i<h.open_count;++i){auto& entry=h.opens[i];if(entry.count && !live(entry.pid,entry.birth)){entry.count=0;close_object(h,entry.object,entry.close_target,entry.disposition_target);}}
     update_pending(h);
 }
+// 紀錄檔已在紀錄鎖內退役（名稱移除）、flock 已釋放、映射已解除時，最後一次 close 只剩釋放資源，
+// 但會觸發 APFS 刪除該 inode：系統卷接近滿載時單次數百 µs，FH6 開機每次 CloseHandle 約 250 µs 都在這裡。
+// 交給背景執行緒關閉，不占用協調者；建立執行緒或配置失敗時照舊同步關閉。X64ARM_SHARED_FILE_ASYNC_CLOSE=0 關閉。
+struct DeferredClose {
+    std::mutex mutex;std::condition_variable ready;std::vector<int> descriptors;
+    void run(){std::vector<int> batch;for(;;){{std::unique_lock lock(mutex);ready.wait(lock,[&]{return !descriptors.empty();});batch.swap(descriptors);}for(const auto fd:batch)(void)::close(fd);batch.clear();}}
+};
+DeferredClose* deferred_close(){
+    static auto* value=[]() -> DeferredClose* {
+        const char* setting=std::getenv("X64ARM_SHARED_FILE_ASYNC_CLOSE");if(setting && std::string_view(setting)=="0")return nullptr;
+        try{auto* created=new DeferredClose;std::thread([created]{created->run();}).detach();return created;}catch(...){return nullptr;}  // 程序結束時不解構。
+    }();
+    return value;
+}
+void close_record(int fd){
+    if(fd<0)return;
+    if(auto* closer=deferred_close())try{{std::lock_guard lock(closer->mutex);closer->descriptors.push_back(fd);}closer->ready.notify_one();return;}catch(...){}
+    (void)::close(fd);
+}
 #endif
 }
 struct SharedFileState::Storage {
 #if defined(__APPLE__)
     int descriptor{-1};Header* data{};std::uint32_t pid{};std::uint64_t birth{};bool registered{};
+    // retained：已取消登錄、留在程序內快取的紀錄；淘汰時仍要依最後參與者規則收尾。
+    bool retained{};std::string key,record_name;
     int range_directory{-1},range_descriptor{-1};RangeHeader* ranges{};
     std::mutex mutex;std::map<std::uint32_t,int> directories;
     struct Guard {Storage& storage;std::unique_lock<std::mutex> lock;Guard(Storage& s):storage(s),lock(s.mutex){while(::flock(s.descriptor,LOCK_EX)<0)if(errno!=EINTR)throw HostCallFault("無法鎖定共用檔案狀態");}~Guard(){(void)::flock(storage.descriptor,LOCK_UN);}};
@@ -131,24 +160,116 @@ struct SharedFileState::Storage {
         remove(range_descriptor,range_name);remove(descriptor,lifetime_name);
         (void)::flock(range_directory,LOCK_UN);
     }
+    // 呼叫者持有紀錄鎖：以本程序身分登錄參與者。
+    std::uint32_t register_owner(){
+        auto& h=*data;Owner* owner=nullptr;for(std::size_t i=0;i<h.owner_count;++i)if(h.owners[i].pid==pid && h.owners[i].birth==birth){owner=&h.owners[i];break;}
+        if(!owner)for(std::size_t i=0;i<h.owner_count;++i)if(!h.owners[i].count){owner=&h.owners[i];break;}
+        if(!owner){if(h.owner_count==h.owners.size())return 8;owner=&h.owners[h.owner_count++];}
+        if(owner->count==UINT32_MAX)return 8;*owner={pid,owner->count+1,birth};registered=true;return 0;
+    }
+    void unregister_owner(){
+        for(std::size_t i=0;i<data->owner_count;++i){auto& owner=data->owners[i];if(owner.pid==pid && owner.birth==birth && owner.count){--owner.count;break;}}
+        registered=false;
+    }
+    // 名稱仍指向本描述元的 inode（未被其他程序退役或替換）。
+    bool linked(int fd,const std::string& entry_name){
+        struct stat opened{},entry{};
+        return fd>=0 && !::fstat(fd,&opened) && !::fstatat(range_directory,entry_name.c_str(),&entry,AT_SYMLINK_NOFOLLOW) && opened.st_dev==entry.st_dev && opened.st_ino==entry.st_ino;
+    }
+    // 最後一個 SharedFileState 釋放時：照常取消登錄並執行待刪除；沒有待刪除時保留描述元與映射供重開，
+    // 不退役紀錄名稱。回傳 false 表示已依原規則退役，由解構關閉。
+    bool release_for_retain(){
+        Guard guard(*this);reap(*data);unregister_owner();cleanup();
+        if(data->pending){retire();return false;}
+        retained=true;return true;
+    }
+    // 從快取重新登錄：名稱與檔案身分都要一致，否則交回完整開啟流程（淘汰時依規則退役）。
+    bool reuse(const FileMetadata& info){
+        Guard guard(*this);auto& h=*data;
+        if(h.signature!=magic || h.device!=info.device || h.inode!=info.id || h.created!=info.created || !ranges)return false;
+        const auto range_name="file-ranges-v2-"+std::to_string(h.device)+"-"+std::to_string(h.inode)+"-"+std::to_string(h.created);
+        if(!linked(descriptor,record_name) || !linked(range_descriptor,range_name))return false;
+        reap(h);if(register_owner())return false;
+        retained=false;refresh();clean_ranges();return true;
+    }
     ~Storage(){
-        if(registered && data)try{Guard guard(*this);reap(*data);for(std::size_t i=0;i<data->owner_count;++i){auto& owner=data->owners[i];if(owner.pid==pid && owner.birth==birth && owner.count){--owner.count;break;}}cleanup();retire();}catch(...){}
-        for(const auto& [index,fd]:directories){(void)index;::close(fd);}if(ranges)::munmap(ranges,sizeof(RangeHeader));if(range_descriptor>=0)::close(range_descriptor);if(range_directory>=0)::close(range_directory);if(data)::munmap(data,sizeof(Header));if(descriptor>=0)::close(descriptor);
+        if((registered || retained) && data)try{Guard guard(*this);reap(*data);if(registered)unregister_owner();retained=false;cleanup();retire();}catch(...){}
+        for(const auto& [index,fd]:directories){(void)index;::close(fd);}if(ranges)::munmap(ranges,sizeof(RangeHeader));close_record(range_descriptor);if(range_directory>=0)::close(range_directory);if(data)::munmap(data,sizeof(Header));close_record(descriptor);
     }
 #endif
 };
+#if defined(__APPLE__)
+namespace {
+// 程序內保留最近關閉的共用檔案紀錄。素材載入反覆「開檔→讀→關檔」，每次都重建約 2.7 MB 的紀錄
+//（openat／ftruncate／mmap，關檔再 munmap／unlink，約 15 個系統呼叫、數百 µs）。保留期間不登錄為參與者，
+// 其他程序的共用模式、待刪除與退役規則都不受影響；重開時核對名稱仍指向同一 inode 再重新登錄。
+// X64ARM_SHARED_FILE_RETAIN=0 關閉。
+bool retain_enabled(){
+    static const bool enabled=[]{const char* value=std::getenv("X64ARM_SHARED_FILE_RETAIN");return !value || std::string_view(value)!="0";}();
+    return enabled;
+}
+// 容量：大型遊戲開機逐一開啟上千個資產檔並反覆重開（FH6 開機約 6600 次 CreateFileW），64 筆時幾乎每次都淘汰重建
+//（706 個檔案的目錄重開與首次開檔同樣約 300 µs，保留命中時約 100 µs）。每筆約占 3～4 個描述元與兩段共享映射
+//（稀疏檔只寫入標頭頁），1024 筆約 4 千個描述元。以雜湊索引取用，避免線性搜尋。X64ARM_SHARED_FILE_RETAIN_CAPACITY 覆寫。
+std::size_t retained_capacity(){
+    static const std::size_t value=[]{const char* text=std::getenv("X64ARM_SHARED_FILE_RETAIN_CAPACITY");
+        if(!text || !*text)return std::size_t{1024};const auto parsed=std::strtoull(text,nullptr,10);return static_cast<std::size_t>(std::clamp<unsigned long long>(parsed,1,65536));}();
+    return value;
+}
+// Storage 是私有型別：快取以型別抹除保存，刪除器由成員函式提供（解構即依最後參與者規則收尾）。
+using RetainedStorage=std::unique_ptr<void,void(*)(void*)>;
+using RetainedList=std::list<std::pair<std::string,RetainedStorage>>;
+struct Retained {std::mutex mutex;RetainedList items;std::unordered_map<std::string,RetainedList::iterator> index;};
+Retained& retained(){
+    // 程序結束時清空：依規則退役保留的紀錄，不在共用命名空間留下沒有參與者的檔案。
+    static auto* value=[]{auto* created=new Retained;std::atexit([]{RetainedList items;
+        {std::lock_guard lock(retained().mutex);items.swap(retained().items);retained().index.clear();}});return created;}();
+    return *value;
+}
+RetainedStorage retained_take(const std::string& key){
+    auto& cache=retained();std::lock_guard lock(cache.mutex);
+    const auto found=cache.index.find(key);if(found==cache.index.end())return RetainedStorage{nullptr,nullptr};
+    auto storage=std::move(found->second->second);cache.items.erase(found->second);cache.index.erase(found);return storage;
+}
+}  // namespace
+#endif
 SharedFileState::SharedFileState(std::unique_ptr<Storage> storage):storage_(std::move(storage)){}
-SharedFileState::~SharedFileState()=default;
+SharedFileState::~SharedFileState(){
+#if defined(__APPLE__)
+    if(!storage_ || !storage_->registered || !storage_->data || storage_->key.empty() || !retain_enabled())return;
+    try{
+        if(!storage_->release_for_retain())return;
+        auto key=storage_->key;RetainedStorage entry{storage_.release(),[](void* value){delete static_cast<Storage*>(value);}};
+        // 淘汰項：同鍵的舊保留項（另一個 SharedFileState 先釋放）與超過容量的最舊項，都在快取鎖外收尾。
+        RetainedStorage replaced{nullptr,nullptr},evicted{nullptr,nullptr};
+        {
+            auto& cache=retained();std::lock_guard lock(cache.mutex);
+            if(const auto previous=cache.index.find(key);previous!=cache.index.end()){replaced=std::move(previous->second->second);cache.items.erase(previous->second);cache.index.erase(previous);}
+            cache.items.emplace_front(key,std::move(entry));cache.index[std::move(key)]=cache.items.begin();
+            if(cache.items.size()>retained_capacity()){evicted=std::move(cache.items.back().second);cache.index.erase(cache.items.back().first);cache.items.pop_back();}
+        }
+        // 淘汰的紀錄在快取鎖外收尾（取紀錄鎖、依規則退役）。
+    }catch(...){}
+#endif
+}
 std::pair<std::shared_ptr<SharedFileState>,std::uint32_t> SharedFileState::open(const std::string& session,const FileMetadata& info,bool create,bool volume_device){
 #if !defined(__APPLE__)
     (void)session;(void)info;(void)create;(void)volume_device;return {{},50};
 #else
-    if(session.empty())return {{},0};auto storage=std::make_unique<Storage>();
+    if(session.empty())return {{},0};
+    const auto name=std::string(volume_device?"volume-lifetime-":"file-lifetime-")+std::to_string(info.device)+"-"+std::to_string(info.id);
+    const auto key=session+"/"+name;
+    if(retain_enabled())if(auto erased=retained_take(key)){
+        std::unique_ptr<Storage> cached(static_cast<Storage*>(erased.release()));
+        if(cached->reuse(info))return {std::shared_ptr<SharedFileState>(new SharedFileState(std::move(cached))),0};
+        cached.reset();  // 名稱已退役或檔案已替換：依最後參與者規則收尾後走完整開啟。
+    }
+    auto storage=std::make_unique<Storage>();storage->key=key;storage->record_name=name;
     struct Fd {int value;~Fd(){if(value>=0)::close(value);}} directory{::open(session.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW)};struct stat root{};
     if(directory.value<0 || ::fstat(directory.value,&root) || root.st_uid!=::geteuid() || (root.st_mode&077))return {{},5};
     // 同一命名空間的建立／載入序列化，接收端不會讀到半初始化的 record。
     struct DirectoryGuard {int fd;explicit DirectoryGuard(int value):fd(value){while(::flock(fd,LOCK_EX)<0)if(errno!=EINTR)throw HostCallFault("無法鎖定檔案共享命名空間");}~DirectoryGuard(){(void)::flock(fd,LOCK_UN);}} directory_guard(directory.value);
-    const auto name=std::string(volume_device?"volume-lifetime-":"file-lifetime-")+std::to_string(info.device)+"-"+std::to_string(info.id);bool fresh=false;
+    bool fresh=false;
     struct FreshCleanup {int directory;const std::string& name;const std::unique_ptr<Storage>& storage;const bool& fresh;bool keep{};~FreshCleanup(){if(keep || !fresh || !storage)return;struct stat opened{},entry{};if(!::fstat(storage->descriptor,&opened) && !::fstatat(directory,name.c_str(),&entry,AT_SYMLINK_NOFOLLOW) && opened.st_dev==entry.st_dev && opened.st_ino==entry.st_ino)(void)::unlinkat(directory,name.c_str(),0);}} fresh_cleanup{directory.value,name,storage,fresh};
     if(create){storage->descriptor=::openat(directory.value,name.c_str(),O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);fresh=storage->descriptor>=0;if(!fresh && errno!=EEXIST)return {{},error()};}
     if(storage->descriptor<0)storage->descriptor=::openat(directory.value,name.c_str(),O_RDWR|O_CLOEXEC|O_NOFOLLOW);
@@ -162,10 +283,7 @@ std::pair<std::shared_ptr<SharedFileState>,std::uint32_t> SharedFileState::open(
     if(!fresh && (h.signature!=magic || h.device!=info.device || h.inode!=info.id || h.owner_count>h.owners.size() || h.open_count>h.opens.size() || h.target_count>h.targets.size() || h.pending>1))return {{},6};
     if(!fresh){for(std::size_t i=0;i<h.open_count;++i)if(h.opens[i].sharing>7 || h.opens[i].close_target>h.target_count || h.opens[i].disposition_target>h.target_count)return {{},6};for(std::size_t i=0;i<h.target_count;++i){const auto& t=h.targets[i];if(t.pending>1 || t.permanent_pending>1 || t.directory>1 || t.parent[0]!='/' || !std::memchr(t.parent.data(),0,t.parent.size()) || !std::memchr(t.leaf.data(),0,t.leaf.size()) || !t.leaf[0] || std::strcmp(t.leaf.data(),".")==0 || std::strcmp(t.leaf.data(),"..")==0 || std::strchr(t.leaf.data(),'/'))return {{},6};}reap(h);storage->cleanup();}
     if(fresh || h.created!=info.created){if(!fresh && (std::any_of(h.owners.begin(),h.owners.begin()+h.owner_count,[](const auto& v){return v.count;}) || std::any_of(h.opens.begin(),h.opens.begin()+h.open_count,[](const auto& v){return v.count;})))return {{},6};if(!fresh)std::memset(mapped,0,sizeof(Header));h.signature=magic;h.device=info.device;h.inode=info.id;h.created=info.created;}
-    Owner* owner=nullptr;for(std::size_t i=0;i<h.owner_count;++i)if(h.owners[i].pid==pid && h.owners[i].birth==birth){owner=&h.owners[i];break;}
-    if(!owner)for(std::size_t i=0;i<h.owner_count;++i)if(!h.owners[i].count){owner=&h.owners[i];break;}
-    if(!owner){if(h.owner_count==h.owners.size())return {{},8};owner=&h.owners[h.owner_count++];}
-    if(owner->count==UINT32_MAX)return {{},8};*owner={pid,owner->count+1,birth};storage->registered=true;storage->refresh();
+    if(const auto code=storage->register_owner())return {{},code};storage->refresh();
     if(const auto code=storage->open_ranges())return {{},code};storage->clean_ranges();
     fresh_cleanup.keep=true;return {std::shared_ptr<SharedFileState>(new SharedFileState(std::move(storage))),0};
 #endif

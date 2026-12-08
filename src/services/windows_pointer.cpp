@@ -3,8 +3,10 @@
 #include "x64arm/windows_geometry.hpp"
 #include "x64arm/unicode.hpp"
 #include "gui_cursor_bounds.hpp"
+#include "ansi_codepage.hpp"
 #include <algorithm>
 #include <bit>
+#include <cmath>
 
 namespace x64arm {
 namespace {
@@ -169,8 +171,13 @@ std::span<const WindowsServiceDescriptor> pointer_service_descriptors(){
         // INPUT_MESSAGE_SOURCE：最近取出訊息的裝置與來源；SendMessage 期間改由 GetCIMSSM 取寄送端的來源。
         {"user32.dll","GetCurrentInputMessageSource",1},{"user32.dll","GetCIMSSM",1},
         // 滑鼠是否以 WM_POINTER 傳遞（Windows 8 起）。
-        {"user32.dll","EnableMouseInPointer",1},{"user32.dll","IsMouseInPointerEnabled",0}};return table;
+        {"user32.dll","EnableMouseInPointer",1},{"user32.dll","IsMouseInPointerEnabled",0},
+#define WINTAB_EXPORT(name,ordinal,args,dwords) {"wintab32.dll",#name,args,0,0,dwords},
+#include "wintab_exports.inc"
+#undef WINTAB_EXPORT
+    };return table;
 }
+#include "windows_wintab.inc"
 void WindowsServices::notify_pointer_devices(std::uint32_t message,std::uint64_t device,std::uint32_t change){
     for(const auto& [window,ranges]:pointer_input_->registrations){
         const auto found=gui_.windows.find(window);
@@ -263,6 +270,7 @@ void WindowsServices::deliver_pointer_frame(std::span<const input::PointerSample
         packet.flags|=down?0x10000U:up?0x40000U:0x20000U;
         packet.button_change=down?1U:up?2U:0U;
         if(!had_range && sample.in_range)packet.flags|=1U;
+        if(entry.device.type<=2 && !entry.injected && !state.tablet_contexts.empty())deliver_wintab(packet,entry,had_range);
         if(sample.in_range || sample.in_contact)state.current[id]=packet;
         else state.current.erase(id);
 
@@ -320,9 +328,12 @@ void WindowsServices::release_pointer_input(std::uint64_t window,std::uint64_t t
     std::erase_if(state.packets,[&](const auto& item){const auto& packet=item.second.pointer();return (window && packet.window==window) || (thread && packet.thread==thread);});
     std::erase_if(state.current,[&](const auto& item){return (window && item.second.window==window) || (thread && item.second.thread==thread);});
     std::erase_if(state.delivered,[&](const auto& item){return (thread && item.first==thread) || !state.packets.contains(item.second);});
+    std::erase_if(state.tablet_contexts,[&](const auto& item){return (window && item.second.window==window) || (thread && item.second.thread==thread);});
+    std::erase_if(state.tablet_order,[&](auto handle){return !state.tablet_contexts.contains(handle);});
     std::erase_if(gui_.queue,[&](const auto& message){return message.pointer_packet && !state.packets.contains(message.pointer_packet);});
 }
 std::optional<std::uint32_t> WindowsServices::invoke_pointer_input(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if(service.family=="wintab32.dll")return invoke_wintab(state,memory,service);
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;std::uint64_t result=0;
     const auto fail=[&](std::uint32_t error){last_error_=error;result=0;};
     try {

@@ -421,6 +421,20 @@ std::shared_ptr<RasterSurface> WindowsServices::gdi_brush_raster(GuestMemory& me
     rasters_.emplace(handle,surface);
     return surface;
 }
+std::shared_ptr<RasterSurface> WindowsServices::gdi_blit_pattern(GuestMemory& memory,std::uint64_t hdc,const GuiDc& dc,
+                                                                 std::uint64_t handle,GuiDraw& brush){
+    const auto solid=gui_.brushes.find(handle);
+    brush.color=handle==0xb012?dc.dc_brush_color:solid!=gui_.brushes.end()?solid->second:
+        handle==0xb000?0xffffff:handle==0xb001?0xc0c0c0:handle==0xb002?0x808080:handle==0xb003?0x404040:0;
+    const auto hatch=gui_.brush_hatches.find(handle);
+    brush.hatch=hatch!=gui_.brush_hatches.end()?hatch->second:-1;
+    brush.pattern_opaque=dc.mode==2;
+    brush.pattern_background=dc.background;
+    brush.pattern_color=dc.color;
+    brush.brush_origin=dc.brush_origin;
+    gui_resolve_draw_colors(gui_,dc,brush);
+    return gdi_brush_raster(memory,handle,hdc,brush);
+}
 
 bool WindowsServices::raster_draw(GuestMemory& memory,std::uint64_t dc,GuiDraw& draw){
     gui_resolve_draw_colors(gui_,gui_.contexts.at(dc),draw);
@@ -889,11 +903,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
                 auto src=reads_source?raster_surface(memory,arg(5),false):std::shared_ptr<RasterSurface>{};
                 if(reads_source && !src)last_error_=50;
                 else {
-                    RasterBlit options;options.operation=rop;options.transparent=transparent?mode&0xffffffU:UINT32_MAX;auto& brush=options.brush;
-                    const auto handle=brush_handle;brush.color=handle==0xb012?dc.dc_brush_color:gui_.brushes.contains(handle)?gui_.brushes.at(handle):handle==0xb000?0xffffff:handle==0xb001?0xc0c0c0:handle==0xb002?0x808080:handle==0xb003?0x404040:0;
-                    brush.hatch=gui_.brush_hatches.contains(handle)?gui_.brush_hatches.at(handle):-1;brush.pattern_opaque=dc.mode==2;brush.pattern_background=dc.background;brush.pattern_color=dc.color;brush.brush_origin=dc.brush_origin;
-                    gui_resolve_draw_colors(gui_,dc,brush);
-                    const auto pattern=reads_pattern?gdi_brush_raster(memory,handle,arg(0),brush):nullptr;
+                    RasterBlit options;options.operation=rop;options.transparent=transparent?mode&0xffffffU:UINT32_MAX;
+                    const auto pattern=reads_pattern?gdi_blit_pattern(memory,arg(0),dc,brush_handle,options.brush):nullptr;
                     auto target_dc=dc;if(!stretch || alpha || (transparent && dc.stretch_mode<3))target_dc.stretch_mode=3;
                     GuiRect source_rect=*source;bool valid=true;
                     if(reads_source){const auto transform=gui_device_transform(gui_.contexts.at(arg(5)));if(transform[1]!=0 || transform[2]!=0){last_error_=87;valid=false;}
@@ -1163,7 +1174,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
             if(native_open)port=counted(arg(2));
             if(pdev)memory.check(GuestAddress{pdev},unit,Access::Write);
         }catch(const std::invalid_argument&){return fail(87);}
-        if((driver.empty() || driver==u"winspool") && device==u"win64 pdf"){
+        // 印表機裝置只依裝置名稱辨識：GDI 忽略 lpszDriver（DEVNAMES 的驅動程式欄或舊式驅動程式名稱都可傳入），只有顯示器驅動程式名稱不算印表機。
+        const bool display_driver=driver==u"display" || driver==u"\\\\.\\display1";
+        if(device==u"win64 pdf" && !display_driver){
             if(kind==compatible)return fail(87);
             if(native_open && arg(7)){
                 const auto address=arg(7);
@@ -1424,12 +1437,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
         checked(static_cast<std::int64_t>(draw.x)+text_width);checked(static_cast<std::int64_t>(draw.y)+metrics.height);
         const auto next_x=checked(static_cast<std::int64_t>(reference_x)+((dc.alignment&6)==6?0:(dc.alignment&2)?-static_cast<std::int64_t>(text_width):text_width));
         const auto next_y=checked(static_cast<std::int64_t>(reference_y)+((dc.alignment&6)==6?0:(dc.alignment&2)?-static_cast<std::int64_t>(text_height):text_height));
-        draw.clipped=dc.clipped;draw.clip=dc.clip;draw.excluded=dc.excluded;draw.transform=gui_device_transform(dc);if(ext && (options&4) && arg(4)){GuiRect rect{};for(unsigned i=0;i<4;++i)rect[i]=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(memory.load(GuestAddress{arg(4)+i*4},32)));logical_clip(draw,dc,rect);}
+        draw.clipped=dc.clipped;draw.clip=dc.clip;draw.excluded=dc.excluded;draw.transform=gui_device_transform(dc);if(ext && (options&4) && arg(4)){GuiRect rect{};for(unsigned i=0;i<4;++i)rect[i]=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(memory.load(GuestAddress{arg(4)+i*4},32)));if(rect[0]>rect[2])std::swap(rect[0],rect[2]);if(rect[1]>rect[3])std::swap(rect[1],rect[3]);logical_clip(draw,dc,rect);}
+        // ExtTextOut 的不透明／裁切矩形一律先正規化（Windows 於座標轉換後排序；點陣化以邏輯座標判定，軸對齊時覆蓋相同）。
         const auto rectangle=[&](GuiDraw& fill){
             fill.kind=GuiDraw::Kind::Fill;fill.color=gui_resolve_color(gui_,dc,dc.background);
             if(ext && (options&2) && arg(4)){
                 std::int32_t* edges[]{&fill.x,&fill.y,&fill.right,&fill.bottom};
                 for(unsigned i=0;i<4;++i)*edges[i]=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(memory.load(GuestAddress{arg(4)+i*4},32)));
+                if(fill.x>fill.right)std::swap(fill.x,fill.right);
+                if(fill.y>fill.bottom)std::swap(fill.y,fill.bottom);
             }else{
                 fill.x=draw.x;fill.y=draw.y;fill.right=checked(static_cast<std::int64_t>(draw.x)+text_width);
                 fill.bottom=checked(static_cast<std::int64_t>(draw.y)+metrics.height);
@@ -1452,7 +1468,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
             if(dc.mode==2 || (options&2)){GuiDraw fill;rectangle(fill);fill.clipped=draw.clipped;fill.clip=draw.clip;fill.excluded=draw.excluded;fill.transform=gui_device_transform(dc);surface->draw(fill);}
             if(!draw.text.empty()){draw.transform=gui_device_transform(dc);surface->draw(draw);}
             // 保留有界的文字診斷，畫面本身存在 GPU，不重播歷史圖元。
-            if(window!=gui_.windows.end()){auto& history=window->second.drawing;if(history.size()>=256)history.erase(history.begin(),history.begin()+128);history.push_back(draw);if(!draw.glyph_indices)native_gui_->graphics_text(window->first,draw);}result=1;
+            if(window!=gui_.windows.end()){auto& history=window->second.drawing;if(history.size()>=256)history.erase(history.begin(),history.begin()+128);history.push_back(draw);if(native_gui_ && !draw.glyph_indices)native_gui_->graphics_text(window->first,draw);}result=1;
         }else if(window!=gui_.windows.end()){
             if(window->second.drawing.size()>65536)throw HostCallFault("GDI 繪圖命令超出上限");
             if(dc.mode==2 || (options&2)){GuiDraw fill;rectangle(fill);fill.clipped=draw.clipped;fill.clip=draw.clip;fill.excluded=draw.excluded;fill.transform=gui_device_transform(dc);window->second.drawing.push_back(fill);}

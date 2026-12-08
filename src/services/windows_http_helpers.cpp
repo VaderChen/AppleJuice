@@ -9,6 +9,7 @@
 //   且依文件一律為 ICU_BROWSER_MODE（不編碼 "?"、"#" 之後）。HRESULT 轉成 BOOL 與 Win32 錯誤碼。
 // - Cookie 與隱私設定 API 同屬本服務群組，實作見 windows_http_cookies.cpp。
 #include "ansi_codepage.hpp"
+#include "http_time.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include <algorithm>
@@ -68,6 +69,11 @@ std::u16string escape_unsafe(std::u16string_view text){
     return out;
 }
 }
+std::optional<std::array<std::uint16_t,8>> http_time_system_fields(std::string_view text){
+    const auto parsed=parse_http_time(text);if(!parsed)return std::nullopt;
+    return std::array<std::uint16_t,8>{static_cast<std::uint16_t>(parsed->year),static_cast<std::uint16_t>(parsed->month),static_cast<std::uint16_t>(day_of_week(parsed->year,parsed->month,parsed->day)),
+        static_cast<std::uint16_t>(parsed->day),static_cast<std::uint16_t>(parsed->hour),static_cast<std::uint16_t>(parsed->minute),static_cast<std::uint16_t>(parsed->second),0};
+}
 std::span<const WindowsServiceDescriptor> http_helper_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"winhttp.dll","WinHttpCreateUrl",4,0,0,0x2},{"winhttp.dll","WinHttpTimeFromSystemTime",2},{"winhttp.dll","WinHttpTimeToSystemTime",2},
@@ -111,10 +117,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_http_helpers(GuestState& st
             const auto text_at=call(0),system=call(1);if(!text_at || !system)return fail(87);
             const bool unicode=!inet || name.ends_with('W');
             const auto text=unicode?utf16_to_utf8(read_utf16(memory,GuestAddress{text_at},256)):ansi_to_utf8(read_ansi(memory,text_at,256));
-            const auto parsed=parse_http_time(text);if(!parsed)return fail(87);
-            const std::array<std::uint16_t,8> fields{static_cast<std::uint16_t>(parsed->year),static_cast<std::uint16_t>(parsed->month),static_cast<std::uint16_t>(day_of_week(parsed->year,parsed->month,parsed->day)),
-                static_cast<std::uint16_t>(parsed->day),static_cast<std::uint16_t>(parsed->hour),static_cast<std::uint16_t>(parsed->minute),static_cast<std::uint16_t>(parsed->second),0};
-            for(unsigned i=0;i<8;++i)memory.store(GuestAddress{system+i*2},16,fields[i]);return finish(1);
+            const auto fields=http_time_system_fields(text);if(!fields)return fail(87);
+            for(unsigned i=0;i<8;++i)memory.store(GuestAddress{system+i*2},16,(*fields)[i]);return finish(1);
         }
         if(name.starts_with("InternetCanonicalizeUrl") || name.starts_with("InternetCombineUrl")){
             const bool combine=name.starts_with("InternetCombineUrl");const auto length=call(combine?3:2);const auto flags=static_cast<std::uint32_t>(call(combine?4:3));

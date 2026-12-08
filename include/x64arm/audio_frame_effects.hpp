@@ -40,6 +40,13 @@ public:
         if(output_.size()>=output_channels){for(unsigned c=0;c<output_channels;++c){frame[c]=output_.front();output_.pop_front();}}
         else std::fill(frame,frame+output_channels,0.F);
     }
+    // 連續 frames 個取樣框（間距 stride 個 float）依序交換，結果與逐幀 exchange 相同，只取一次鎖。
+    void exchange_block(float* frames,std::size_t count,std::size_t stride){
+        std::lock_guard lock(mutex_);
+        for(std::size_t f=0;f<count;++f){float* frame=frames+f*stride;input_.insert(input_.end(),frame,frame+input_channels);
+            if(output_.size()>=output_channels){for(unsigned c=0;c<output_channels;++c){frame[c]=output_.front();output_.pop_front();}}
+            else std::fill(frame,frame+output_channels,0.F);}
+    }
     std::vector<float> take_input(){std::lock_guard lock(mutex_);std::vector<float> result;result.swap(input_);return result;}
     void append_output(std::span<const float> samples){
         std::lock_guard lock(mutex_);output_.insert(output_.end(),samples.begin(),samples.end());

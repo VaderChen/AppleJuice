@@ -42,6 +42,56 @@ MF_EXPORT MFConvertColorInfoToDXVA(MfImageWord *dxva,const MfImageByte *format){
 MF_EXPORT MFGetUncompressedVideoFormat(const MfImageByte *format){
     return format?mf_video_uncompressed_format(format):0;
 }
+MF_EXPORT MFInitVideoFormat(MfImageByte *output,MfImageWord standard){
+    return mf_video_init_standard(output,standard);
+}
+MF_EXPORT MFInitVideoFormat_RGB(MfImageByte *output,MfImageWord width,MfImageWord height,MfImageWord format){
+    return mf_video_init_rgb(output,width,height,format);
+}
+typedef struct { MfImageWord words[4]; } MfMediaBlockGuid;
+__declspec(dllexport) MfMediaBlockGuid MF_CALL GetAMSubtypeFromD3DFormat(MfImageWord format){
+    MfMediaBlockGuid subtype;
+    mf_am_subtype_from_d3d(format,(MfImageByte *)&subtype);
+    return subtype;
+}
+MF_EXPORT GetD3DFormatFromMFSubtype(const MfImageByte *subtype){return mf_d3d_from_subtype(subtype);}
+__declspec(dllexport) __UINT16_TYPE__ MF_CALL FormatTagFromWfx(const MfImageByte *format){return (__UINT16_TYPE__)mf_wave_tag(format);}
+MF_EXPORT ValidateWaveFormat(const MfImageByte *format){return (MfImageWord)mf_wave_validate(format);}
+MF_EXPORT MFPlatformLittleEndian(void){return (MfImageWord)mf_platform_little_endian();}
+MF_EXPORT MFPlatformBigEndian(void){return (MfImageWord)!mf_platform_little_endian();}
+
+typedef struct MfCollectionInterface MfCollectionInterface;
+typedef struct {
+    MfImageLong (MF_CALL *query_interface)(MfCollectionInterface *,const void *,void **);
+    MfImageWord (MF_CALL *add_ref)(MfCollectionInterface *);
+    MfImageWord (MF_CALL *release)(MfCollectionInterface *);
+    MfImageLong (MF_CALL *count)(MfCollectionInterface *,MfImageWord *);
+    MfImageLong (MF_CALL *get)(MfCollectionInterface *,MfImageWord,MfShutdownInterface **);
+    MfImageLong (MF_CALL *add)(MfCollectionInterface *,MfShutdownInterface *);
+} MfCollectionVtable;
+struct MfCollectionInterface {const MfCollectionVtable *methods;};
+
+MF_EXPORT MFAppendCollection(MfCollectionInterface *destination,MfCollectionInterface *source){
+    if(!destination || !source)return MF_IMAGE_POINTER;
+    MfImageWord count=0;
+    MfImageLong status=source->methods->count(source,&count);
+    for(MfImageWord i=0;status>=0 && i<count;++i){
+        MfShutdownInterface *element=0;
+        status=source->methods->get(source,i,&element);
+        if(status>=0)status=destination->methods->add(destination,element);
+        if(element)element->methods->release(element);
+    }
+    return (MfImageWord)status;
+}
+
+static int mf_media_guest_read(const void *context,MfImageWord offset,MfImageByte *bytes,unsigned size){
+    const MfImageByte *source=(const MfImageByte *)context+offset;
+    for(unsigned i=0;i<size;++i)bytes[i]=source[i];
+    return 1;
+}
+MF_EXPORT MFValidateMediaTypeSize(MfMediaBlockGuid type,const void *block,MfImageWord size){
+    return mf_media_validate(mf_media_block_kind((const MfImageByte *)&type),mf_media_guest_read,block,size,sizeof(void *)==4);
+}
 MF_EXPORT MFIsFormatYUV(MfImageWord format){
     return (MfImageWord)mf_evr_yuv_format(format);
 }

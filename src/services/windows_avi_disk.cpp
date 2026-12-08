@@ -188,7 +188,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_avi_disk(GuestState& state,
         if(!output)return done(pointer_error);
         setptr(output,0);
         if(direct && guid(call(0))!=ole_standard_guid(0x20000))return done(0x80040111);
-        if(!direct && !com_apartment(threads_.current))return done(0x800401f0);
+        if(!direct && !com_apartment(threads_.current) && !mta_alive())return done(0x800401f0);
         if(!direct && !(number(create?2:1)&1))return done(0x80040154);
         if(create && call(1))return done(0x80040110);
         return done(object(create?Kind::file:Kind::factory,guid(call(direct?1:3)),output));

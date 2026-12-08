@@ -5,6 +5,7 @@
 // - MFAverageTimePerFrameToFrameRate：常見幀率（NTSC 1000/1001 系列與整數幀率）誤差在 1 個 100 ns 內時回傳標準分數，否則為 10000000/平均時間（約分）。
 // - MFllMulDiv：以 128 位元計算 (a*b+d)/c，超出範圍時飽和。MFHeapAlloc／MFHeapFree：程序堆積。媒體路徑與 URL 共用 Shell 的轉換規則，以 COM 工作配置器回傳。
 if(name=="MFGetAttributesAsBlobSize" || name=="MFGetAttributesAsBlob" || name=="MFInitAttributesFromBlob" || name=="MFWrapMediaType" || name=="MFUnwrapMediaType" ||
+   name=="MFStreamDescriptorProtectMediaType" ||
    name=="MFCompareFullToPartialMediaType" || name=="MFAverageTimePerFrameToFrameRate" || name=="MFllMulDiv" || name=="MFHeapAlloc" || name=="MFHeapFree" || name=="MFCreatePathFromURL" || name=="MFCreateURLFromPath"){
     const Guid wrapped=mf::guid(0x4d3f7b23,0xd02f,0x4e6c,{0x9b,0xee,0xe4,0xbf,0x2c,0x6c,0x69,0x5d});
     const auto attributes_of=[&](std::uint64_t pointer){require(pointer!=0,pointer_error);auto item=entry(pointer).object;require(mf::attributes(item->kind),no_interface);return item;};
@@ -12,6 +13,17 @@ if(name=="MFGetAttributesAsBlobSize" || name=="MFGetAttributesAsBlob" || name=="
         const auto items=decode_attributes(bytes);require(items.has_value(),invalid);
         for(const auto& [key,value]:target.attributes)if(value.type==13)release(value.scalar);target.attributes.clear();
         for(const auto& [key,value]:*items){require(value.type!=13,invalid);set(target,key,value);}};
+    const auto wrap_type=[&](const Object& original,const Guid& major,const Guid& subtype){
+        Value blob;blob.type=0x1011;blob.blob=encode_attributes(original.attributes,false);
+        const auto pointer=make(mf::MediaType);
+        try{
+            auto type=object(pointer,mf::MediaType);
+            set(*type,mf::MF_MT_MAJOR_TYPE,valueguid(major));
+            set(*type,mf::MF_MT_SUBTYPE,valueguid(subtype));
+            set(*type,wrapped,std::move(blob));
+        }catch(...){release(pointer);throw;}
+        return pointer;
+    };
     if(name=="MFGetAttributesAsBlobSize"){require(arg(1)!=0,pointer_error);put(arg(1),encode_attributes(attributes_of(arg(0))->attributes,false).size());}
     else if(name=="MFGetAttributesAsBlob"){
         const auto bytes=encode_attributes(attributes_of(arg(0))->attributes,false);require(arg(1)!=0,pointer_error);
@@ -20,9 +32,16 @@ if(name=="MFGetAttributesAsBlobSize" || name=="MFGetAttributesAsBlob" || name=="
         auto target=attributes_of(arg(0));require(arg(1)!=0 || !d(2),pointer_error);load_items(*target,data(arg(1),d(2)));
     }else if(name=="MFWrapMediaType"){
         out(arg(3));auto original=object(arg(0),mf::MediaType);const auto major=guid(arg(1)),sub=guid(arg(2));
-        const auto p=make(mf::MediaType);auto item=object(p,mf::MediaType);
-        Value v;v.type=72;v.id=major;set(*item,mf::MF_MT_MAJOR_TYPE,v);v.id=sub;set(*item,mf::MF_MT_SUBTYPE,v);
-        Value blob;blob.type=0x1011;blob.blob=encode_attributes(original->attributes,false);set(*item,wrapped,blob);put(arg(3),p,bits);
+        put(arg(3),wrap_type(*original,major,sub),bits);
+    }else if(name=="MFStreamDescriptorProtectMediaType"){
+        auto descriptor=object(arg(0),mf::Stream);
+        const auto protection=guid(arg(1));
+        // 逐一包裝可列舉的媒體型別；目前已協商的型別有獨立參照。
+        for(auto& child:descriptor->children){
+            const auto original=child;
+            child=wrap_type(*object(original,mf::MediaType),mf::MFMediaType_Protected,protection);
+            release(original);
+        }
     }else if(name=="MFUnwrapMediaType"){
         out(arg(1));auto item=object(arg(0),mf::MediaType);const auto& blob=get(*item,wrapped,0x1011);
         const auto p=make(mf::MediaType);try{load_items(*object(p,mf::MediaType),blob.blob);}catch(...){release(p);throw;}put(arg(1),p,bits);

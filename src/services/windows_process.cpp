@@ -1,4 +1,6 @@
+#include "process_exit_trace.hpp"
 #include "dwm_thumbnails.hpp"
+#include "visible_processors.hpp"
 #include "smart_card_state.hpp"
 #include "gdi_driver_surfaces.hpp"
 #include "kmt_primary_surface.hpp"
@@ -7,6 +9,7 @@
 #include "x64arm/windows_services.hpp"
 #include "windows_forced_thread_stop.hpp"
 #include "x64arm/windows_cpu_time.hpp"
+#include "x64arm/cpu_features.hpp"
 #include "x64arm/unicode.hpp"
 #include "x64arm/windows_paths.hpp"
 #include "x64arm/windows_default_environment.hpp"
@@ -24,6 +27,9 @@
 #include "windows_session_identity.hpp"
 #include "child_presentation_options.hpp"
 #include "service_callback_task.hpp"
+#include "remote_process_batch.hpp"
+#include "process_snapshot_page.hpp"
+#include "builtin_pe_images.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -32,6 +38,8 @@
 #include <cstring>
 #include <fstream>
 #include <thread>
+#include <mutex>
+#include <unordered_map>
 #include <sstream>
 #include <set>
 #if !defined(_WIN32)
@@ -57,6 +65,23 @@ bool WindowsServices::executable_needs_current_directory(std::u16string_view ima
     return image.find(u'\\')!=image.npos || !runtime_.environment.contains(u"NODEFAULTCURRENTDIRECTORYINEXEPATH");
 }
 namespace {
+// 診斷（X64ARM_TRACE_SNAPSHOT_PAGES=1，預設關閉）：程序／執行緒清單採用發布頁或退回跨程序請求的次數、原因與請求耗時。
+// 原因：1 身分查詢、2 頁不存在、3 檔案屬性、4 映射、5 序號一直在寫入、6 標頭不符、7 有未發布的變更（generation）。
+thread_local int snapshot_page_miss_reason = 0;
+bool snapshot_page_trace_enabled() {
+    static const bool value = std::getenv("X64ARM_TRACE_SNAPSHOT_PAGES") != nullptr;
+    return value;
+}
+struct SnapshotPageTrace {
+    std::mutex lock;
+    std::uint64_t calls{}, hits{}, requests{}, request_calls{}, request_ns{}, max_ns{};
+    std::array<std::uint64_t, 8> reasons{};
+    std::unordered_map<std::uint32_t, std::uint64_t> pids;
+};
+SnapshotPageTrace &snapshot_page_trace() {
+    static SnapshotPageTrace value;
+    return value;
+}
 struct Packet {
     std::uint64_t magic{0x4352504d52413458ULL};
     std::uint32_t kind{}, value{};
@@ -433,6 +458,157 @@ void resolve_thread_record(Handle& object,const std::string& session){
     }
     refresh_thread_exit(object);
 }
+// 遠端程序快照（kind 14）的批次請求：每個仍存活的遠端程序配一個暫存檔給對方寫入，全部送出後一起等回覆
+// （remote_process_batch.hpp）。各陣列與 ids 同序；沒有請求（本程序、紀錄不存在或已結束）時 item_of 為 SIZE_MAX。
+struct RemoteSnapshotRequests {
+    std::vector<std::shared_ptr<ProcessRecord>> records;
+    std::vector<int> descriptors;
+    std::vector<std::size_t> item_of;
+    std::vector<detail::RemoteProcessBatchItem> items;
+    // 對方的快照發布頁已是最新時直接取用其內容（process_snapshot_page.hpp），不送請求也不配暫存檔。
+    std::vector<std::vector<std::uint8_t>> published;
+    std::vector<bool> from_page;
+    ~RemoteSnapshotRequests() {
+        for (const auto fd : descriptors)
+            if (fd >= 0)
+                ::close(fd);
+    }
+};
+std::uint32_t request_remote_snapshots(const std::string &session, const std::vector<std::uint32_t> &ids, std::uint32_t self,
+                                       std::uint32_t operation, HandleTransferState *transfer, bool external_io,
+                                       RemoteSnapshotRequests &out, const std::function<void()> &poll,
+                                       const std::function<bool(std::uint32_t)> &available) {
+    out.records.assign(ids.size(), nullptr);
+    out.descriptors.assign(ids.size(), -1);
+    out.item_of.assign(ids.size(), SIZE_MAX);
+    out.published.assign(ids.size(), {});
+    out.from_page.assign(ids.size(), false);
+    const bool trace = snapshot_page_trace_enabled();
+    std::uint64_t traced_hits = 0;
+    std::vector<std::pair<std::uint32_t, int>> traced_misses;
+    for (std::size_t index = 0; index < ids.size(); ++index) {
+        const auto pid = ids[index];
+        if (pid == self)
+            continue;
+        if ((operation == 8 || operation == 12) && detail::process_snapshot_pages_enabled()) {
+            // 發布頁的讀取已核對對方存活與出生時間；採用時不必再開身分紀錄（只有請求失敗的路徑會用到）。
+            detail::PublishedProcessSnapshot page;
+            snapshot_page_miss_reason = 0;
+            const bool hit = detail::read_process_snapshot(session, pid, page);
+            if (trace) {
+                if (hit)
+                    ++traced_hits;
+                else
+                    traced_misses.emplace_back(pid, snapshot_page_miss_reason);
+            }
+            if (hit) {
+                // 回覆欄位與對方處理 kind 14 時相同：名稱 bytes 數、父程序、執行中執行緒數、基本優先順序／清單 bytes 數。
+                detail::RemoteProcessBatchItem item;
+                item.pid = pid;
+                item.kind = 14;
+                item.operation = operation;
+                item.done = true;
+                if (operation == 8) {
+                    item.values = {page.name.size(), page.parent, page.active_threads, page.base_priority, 0};
+                    out.published[index] = std::move(page.name);
+                } else {
+                    item.values = {page.threads.size(), 0, 0, 0, 0};
+                    out.published[index] = std::move(page.threads);
+                }
+                out.from_page[index] = true;
+                out.item_of[index] = out.items.size();
+                out.items.push_back(item);
+                continue;
+            }
+        }
+        auto record = ProcessRecord::open(session, pid, false);
+        if (!record || !record->alive())
+            continue;
+        auto pattern = (std::filesystem::temp_directory_path() / "x64arm-snapshot-XXXXXX").string();
+        std::vector<char> name(pattern.begin(), pattern.end());
+        name.push_back(0);
+        const auto fd = ::mkstemp(name.data());
+        if (fd < 0)
+            return 8;
+        out.descriptors[index] = fd;
+        (void)::unlink(name.data());
+        (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+        if (::fchmod(fd, 0600) || ::ftruncate(fd, 65534))
+            return 8;
+        detail::RemoteProcessBatchItem item;
+        item.pid = pid;
+        item.kind = 14;
+        item.operation = operation;
+        item.birth = record->data->birth;
+        item.descriptor = fd;
+        // 與逐一請求相同的前提：需要外部 I/O、傳輸通道與出生時間，缺一即為 50。
+        if (!external_io || !transfer || !item.birth) {
+            item.error = 50;
+            item.done = true;
+        }
+        out.item_of[index] = out.items.size();
+        out.items.push_back(item);
+        out.records[index] = std::move(record);
+    }
+    const auto started = std::chrono::steady_clock::now();
+    if (transfer && !out.items.empty())
+        detail::remote_process_batch(*transfer, self, out.items, poll, available);
+    if (trace) {
+        const auto ns = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+        auto &stats = snapshot_page_trace();
+        const std::lock_guard guard(stats.lock);
+        ++stats.calls;
+        stats.hits += traced_hits;
+        stats.requests += traced_misses.size();
+        if (!traced_misses.empty()) {
+            ++stats.request_calls;
+            stats.request_ns += ns;
+            stats.max_ns = std::max(stats.max_ns, ns);
+        }
+        for (const auto &[pid, reason] : traced_misses) {
+            ++stats.reasons[static_cast<std::size_t>(reason) < stats.reasons.size() ? static_cast<std::size_t>(reason) : 0];
+            ++stats.pids[pid];
+        }
+        if (!(stats.calls & (stats.calls - 1)) || !(stats.calls % 512)) {
+            std::fprintf(stderr, "[snapshot_pages] pid=%u op=%u calls=%llu hits=%llu requests=%llu request_calls=%llu request_ms=%.1f max_ms=%.1f"
+                                 " reasons=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu",
+                         self, operation, static_cast<unsigned long long>(stats.calls), static_cast<unsigned long long>(stats.hits),
+                         static_cast<unsigned long long>(stats.requests), static_cast<unsigned long long>(stats.request_calls),
+                         static_cast<double>(stats.request_ns) / 1e6, static_cast<double>(stats.max_ns) / 1e6,
+                         static_cast<unsigned long long>(stats.reasons[0]), static_cast<unsigned long long>(stats.reasons[1]),
+                         static_cast<unsigned long long>(stats.reasons[2]), static_cast<unsigned long long>(stats.reasons[3]),
+                         static_cast<unsigned long long>(stats.reasons[4]), static_cast<unsigned long long>(stats.reasons[5]),
+                         static_cast<unsigned long long>(stats.reasons[6]), static_cast<unsigned long long>(stats.reasons[7]));
+            for (const auto &[pid, count] : stats.pids)
+                std::fprintf(stderr, " miss_pid=%u:%llu", pid, static_cast<unsigned long long>(count));
+            std::fputc('\n', stderr);
+        }
+    }
+    return 0;
+}
+// 取回快照回覆的資料：發布頁的內容已在記憶體中，否則從對方寫入的暫存檔讀出。
+bool remote_snapshot_bytes(const RemoteSnapshotRequests &remote, std::size_t index, std::size_t size,
+                           std::vector<std::uint8_t> &bytes) {
+    if (remote.from_page[index]) {
+        if (remote.published[index].size() != size)
+            return false;
+        bytes = remote.published[index];
+        return true;
+    }
+    bytes.assign(size, 0);
+    const auto fd = remote.descriptors[index];
+    std::size_t done = 0;
+    while (done < size) {
+        const auto count = ::pread(fd, bytes.data() + done, size - done, static_cast<off_t>(done));
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0)
+            return false;
+        done += static_cast<std::size_t>(count);
+    }
+    return true;
+}
 #endif
 } // namespace
 void set_child_result_descriptor(int descriptor) {
@@ -510,7 +686,19 @@ struct ProcessState {
     std::map<std::uint64_t,Creation> creations;
     std::map<std::uint64_t,NativeProcessParameters> native_parameters;
     std::map<std::uint64_t,ProcessImageSource> native_images;
+    // 本程序的快照發布頁（process_snapshot_page.hpp）；建立失敗時不重試，其他程序改用跨程序請求。
+    detail::ProcessSnapshotHeader* snapshot_page{};
+    int snapshot_descriptor{-1};
+    std::string snapshot_path;
+    bool snapshot_attempted{};
+    std::chrono::steady_clock::time_point snapshot_next{};
     ~ProcessState() {
+        if (snapshot_page)
+            ::munmap(snapshot_page, detail::ProcessSnapshotHeader::page_size);
+        if (snapshot_descriptor >= 0)
+            ::close(snapshot_descriptor);
+        if (!snapshot_path.empty())
+            (void)::unlink(snapshot_path.c_str());
         // Windows 的程序／執行緒 handles 與建立者生命週期不擁有子程序。
         // 長期存活的宿主需要回收 waitpid；CLI 宿主退出後由作業系統接管。
         std::erase_if(children, [](const auto &child) { return child->exited; });
@@ -539,6 +727,153 @@ struct ProcessState {
     }
 #endif
 };
+namespace detail {
+bool process_snapshot_pages_enabled() noexcept {
+    static const bool enabled = [] {
+        const auto *value = std::getenv("X64ARM_PROCESS_SNAPSHOT_PAGE");
+        return !value || std::string_view(value) != "0";
+    }();
+    return enabled;
+}
+void bump_process_snapshot(ProcessState &state) noexcept {
+#if !defined(_WIN32)
+    if (state.snapshot_page)
+        __atomic_fetch_add(&state.snapshot_page->generation, 1U, __ATOMIC_RELEASE);
+#else
+    (void)state;
+#endif
+}
+bool process_snapshot_due(const ProcessState &state) noexcept {
+#if !defined(_WIN32)
+    if (!state.snapshot_page)
+        return false;
+    if (__atomic_load_n(&state.snapshot_page->generation, __ATOMIC_ACQUIRE) != state.snapshot_page->published)
+        return true;
+    return std::chrono::steady_clock::now() >= state.snapshot_next;
+#else
+    (void)state;
+    return false;
+#endif
+}
+struct ProcessSnapshotReadScope::State {
+    std::map<std::uint32_t, std::optional<PublishedProcessSnapshot>> pages;
+    std::optional<std::vector<std::uint32_t>> ids;
+};
+namespace {
+thread_local ProcessSnapshotReadScope::State *current_snapshot_scope = nullptr;
+bool read_process_snapshot_page(const std::string &session, std::uint32_t pid, PublishedProcessSnapshot &out);
+}
+ProcessSnapshotReadScope::ProcessSnapshotReadScope() : state_(new State), previous_(current_snapshot_scope) {
+    current_snapshot_scope = state_;
+}
+ProcessSnapshotReadScope::~ProcessSnapshotReadScope() {
+    current_snapshot_scope = previous_;
+    delete state_;
+}
+bool scoped_session_process_ids(std::vector<std::uint32_t> &ids) {
+    if (!current_snapshot_scope || !current_snapshot_scope->ids)
+        return false;
+    ids = *current_snapshot_scope->ids;
+    return true;
+}
+void store_scoped_session_process_ids(const std::vector<std::uint32_t> &ids) {
+    if (current_snapshot_scope)
+        current_snapshot_scope->ids = ids;
+}
+bool read_process_snapshot(const std::string &session, std::uint32_t pid, PublishedProcessSnapshot &out) {
+    auto *scope = current_snapshot_scope;
+    if (!scope)
+        return read_process_snapshot_page(session, pid, out);
+    auto found = scope->pages.find(pid);
+    if (found == scope->pages.end()) {
+        PublishedProcessSnapshot page;
+        found = scope->pages.emplace(pid, read_process_snapshot_page(session, pid, page)
+                                              ? std::optional<PublishedProcessSnapshot>{std::move(page)}
+                                              : std::nullopt).first;
+    }
+    if (!found->second)
+        return false;
+    out = *found->second;
+    return true;
+}
+namespace {
+bool read_process_snapshot_page(const std::string &session, std::uint32_t pid, PublishedProcessSnapshot &out) {
+#if !defined(_WIN32)
+    const auto status = process_identity::query(pid);
+    if (status.error || status.exited || !status.identity)
+        return snapshot_page_miss_reason = 1, false;
+    const auto birth = status.identity.birth;
+    const auto path = session + "/process-snapshot-" + std::to_string(pid) + "-" + std::to_string(birth);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return snapshot_page_miss_reason = 2, false;
+    struct Close {
+        int fd;
+        ~Close() { ::close(fd); }
+    } close_guard{fd};
+    constexpr auto size = ProcessSnapshotHeader::page_size;
+    struct stat info{};
+    if (::fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_uid != ::geteuid() || (info.st_mode & 077) ||
+        info.st_size != static_cast<off_t>(size))
+        return snapshot_page_miss_reason = 3, false;
+    void *mapped = ::mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+    if (mapped == MAP_FAILED)
+        return snapshot_page_miss_reason = 4, false;
+    struct Unmap {
+        void *address;
+        ~Unmap() { ::munmap(address, ProcessSnapshotHeader::page_size); }
+    } unmap_guard{mapped};
+    const auto *page = static_cast<const ProcessSnapshotHeader *>(mapped);
+    const auto *data = static_cast<const std::uint8_t *>(mapped) + sizeof(ProcessSnapshotHeader);
+    constexpr auto capacity = size - sizeof(ProcessSnapshotHeader);
+    // seqlock：序號為奇數表示擁有者寫入中；讀完後序號不變才代表內容一致。
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+        const auto first = __atomic_load_n(&page->sequence, __ATOMIC_ACQUIRE);
+        if (first & 1U) {
+            std::this_thread::yield();
+            continue;
+        }
+        ProcessSnapshotHeader header;
+        std::memcpy(&header, page, sizeof header);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (__atomic_load_n(&page->sequence, __ATOMIC_RELAXED) != first)
+            continue;
+        if (header.magic != ProcessSnapshotHeader::expected_magic || header.pid != pid || header.birth != birth ||
+            header.name_bytes < 2 || header.name_bytes > 520 || header.name_bytes % 2 || header.thread_bytes % 12 ||
+            header.thread_bytes > capacity - header.name_bytes)
+            return snapshot_page_miss_reason = 6, false;
+        PublishedProcessSnapshot result;
+        result.parent = header.parent;
+        result.active_threads = header.active_threads;
+        result.base_priority = header.base_priority;
+        result.handle_count = header.handle_count;
+        result.accounting = header.accounting;
+        result.name.assign(data, data + header.name_bytes);
+        result.threads.assign(data + header.name_bytes, data + header.name_bytes + header.thread_bytes);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (__atomic_load_n(&page->sequence, __ATOMIC_RELAXED) != first)
+            continue;
+        // 擁有者有尚未發布的執行緒／優先順序變更：清單可能比請求的回覆舊，改走請求。
+        if (__atomic_load_n(&page->generation, __ATOMIC_ACQUIRE) != header.published)
+            return snapshot_page_miss_reason = 7, false;
+        if (header.host_clock)
+            if (const auto cpu = host_process_cpu_time(static_cast<int>(pid))) {
+                result.accounting[2] = cpu->kernel >= header.kernel_start ? cpu->kernel - header.kernel_start : 0;
+                result.accounting[3] = cpu->user >= header.user_start ? cpu->user - header.user_start : 0;
+            }
+        out = std::move(result);
+        return true;
+    }
+    return snapshot_page_miss_reason = 5, false;
+#else
+    (void)session;
+    (void)pid;
+    (void)out;
+    return false;
+#endif
+}
+}
+}
 std::shared_ptr<SmartCardState>& process_smart_cards(std::shared_ptr<ProcessState>& process){
     if(!process)process=std::make_shared<ProcessState>();
     return process->smart_cards;
@@ -1040,29 +1375,27 @@ std::uint32_t WindowsServices::capture_thread_snapshot(GuestMemory &memory,
     if (const auto error = session_process_ids(ids))
         return error;
     std::vector<ProcessSnapshot::Thread> captured;
-    for (const auto pid : ids) {
+#if !defined(_WIN32)
+    // 遠端程序的執行緒清單一起請求，再依程序編號順序組合。
+    RemoteSnapshotRequests remote;
+    if (const auto error = request_remote_snapshots(mapping_session(), ids, process_id(), 12, handle_transfers_.get(),
+                                                    runtime_.network.external_io, remote, [&] { poll_handle_transfers(memory, true); },
+                                                    [&](std::uint32_t pid) { return remote_process_available(pid); }))
+        return error;
+#endif
+    for (std::size_t index = 0; index < ids.size(); ++index) {
+        const auto pid = ids[index];
         if (pid == process_id()) {
             const auto local = local_thread_snapshot();
             captured.insert(captured.end(), local.begin(), local.end());
         } else {
 #if !defined(_WIN32)
-            const auto record = ProcessRecord::open(mapping_session(), pid, false);
-            if (!record || !record->alive())
+            if (remote.item_of[index] == SIZE_MAX)
                 continue;
-            auto pattern = (std::filesystem::temp_directory_path() / "x64arm-threads-XXXXXX").string();
-            std::vector<char> name(pattern.begin(), pattern.end());
-            name.push_back(0);
-            const auto fd = ::mkstemp(name.data());
-            if (fd < 0)
-                return 8;
-            struct Close { int fd; ~Close() { ::close(fd); } } cleanup{fd};
-            (void)::unlink(name.data());
-            (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
-            if (::fchmod(fd, 0600) || ::ftruncate(fd, 65534))
-                return 8;
-            std::array<std::uint64_t, 5> values{};
-            std::uint32_t bits{};
-            const auto error = remote_process_request(memory, pid, record->data->birth, 14, 12, values, bits, fd);
+            const auto &record = remote.records[index];
+            const auto &reply = remote.items[remote.item_of[index]];
+            const auto &values = reply.values;
+            const auto error = reply.error;
             if (error) {
                 if (!record->alive() || !remote_process_available(pid))
                     continue;
@@ -1070,16 +1403,9 @@ std::uint32_t WindowsServices::capture_thread_snapshot(GuestMemory &memory,
             }
             if (values[0] > 4096 * 12 || values[0] % 12)
                 return 13;
-            std::vector<std::uint8_t> bytes(static_cast<std::size_t>(values[0]));
-            std::size_t done = 0;
-            while (done < bytes.size()) {
-                const auto count = ::pread(fd, bytes.data() + done, bytes.size() - done, static_cast<off_t>(done));
-                if (count < 0 && errno == EINTR)
-                    continue;
-                if (count <= 0)
-                    return 13;
-                done += static_cast<std::size_t>(count);
-            }
+            std::vector<std::uint8_t> bytes;
+            if (!remote_snapshot_bytes(remote, index, static_cast<std::size_t>(values[0]), bytes))
+                return 13;
             const auto get = [&](std::size_t at) {
                 std::uint32_t value{};
                 for (unsigned n = 0; n < 4; ++n)
@@ -1105,28 +1431,29 @@ std::uint32_t WindowsServices::capture_thread_snapshot(GuestMemory &memory,
 std::uint32_t WindowsServices::capture_system_handles(GuestMemory& memory,std::vector<SystemHandleRecord>& entries){
     std::vector<std::uint32_t> ids;if(const auto error=session_process_ids(ids))return error;
     std::vector<SystemHandleRecord> captured;
-    for(auto pid:ids){
+#if !defined(_WIN32)
+    // 其他程序的 handle 清單一起送出請求、一起等回覆（各自寫入暫存檔），總耗時是最慢的一個而不是逐一相加。
+    RemoteSnapshotRequests remote;
+    if(const auto error=request_remote_snapshots(mapping_session(),ids,process_id(),14,handle_transfers_.get(),runtime_.network.external_io,remote,
+                                                 [&]{poll_handle_transfers(memory,true);},[&](std::uint32_t pid){return remote_process_available(pid);}))
+        return error;
+#endif
+    for(std::size_t index=0;index<ids.size();++index){
+        const auto pid=ids[index];
         if(pid==process_id()){
             std::vector<SystemHandleRecord> local;if(const auto error=local_system_handles(local))return error;
             captured.insert(captured.end(),local.begin(),local.end());
         }else{
 #if !defined(_WIN32)
-            const auto record=ProcessRecord::open(mapping_session(),pid,false);if(!record || !record->alive())continue;
-            auto pattern=(std::filesystem::temp_directory_path()/"x64arm-handles-XXXXXX").string();
-            std::vector<char> name(pattern.begin(),pattern.end());name.push_back(0);const auto fd=::mkstemp(name.data());if(fd<0)return 8;
-            struct Close{int fd;~Close(){::close(fd);}} cleanup{fd};
-            (void)::unlink(name.data());(void)::fcntl(fd,F_SETFD,FD_CLOEXEC);
-            if(::fchmod(fd,0600) || ::ftruncate(fd,65534))return 8;
-            std::array<std::uint64_t,5> values{};std::uint32_t bits{};
-            if(const auto error=remote_process_request(memory,pid,record->data->birth,14,14,values,bits,fd)){
-                if(!record->alive() || !remote_process_available(pid))continue;return error;
+            if(remote.item_of[index]==SIZE_MAX)continue;
+            const auto& record=remote.records[index];const auto& reply=remote.items[remote.item_of[index]];const auto& values=reply.values;
+            if(reply.error){
+                if(!record || !record->alive() || !remote_process_available(pid))continue;
+                return reply.error;
             }
             if(values[0]>32*1024*1024 || values[0]%32)return 13;
-            std::vector<std::uint8_t> bytes(static_cast<std::size_t>(values[0]));std::size_t done=0;
-            while(done<bytes.size()){
-                const auto count=::pread(fd,bytes.data()+done,bytes.size()-done,static_cast<off_t>(done));
-                if(count<0 && errno==EINTR)continue;if(count<=0)return 13;done+=static_cast<std::size_t>(count);
-            }
+            std::vector<std::uint8_t> bytes;
+            if(!remote_snapshot_bytes(remote,index,static_cast<std::size_t>(values[0]),bytes))return 13;
             const auto get=[&](std::size_t at,unsigned size){std::uint64_t value=0;for(unsigned n=0;n<size;++n)value|=std::uint64_t{bytes[at+n]}<<(n*8);return value;};
             for(std::size_t at=0;at<bytes.size();at+=32){
                 SystemHandleRecord item{get(at,8),get(at+8,8),static_cast<std::uint32_t>(get(at+16,4)),static_cast<std::uint32_t>(get(at+20,4)),static_cast<std::uint16_t>(get(at+24,2)),static_cast<std::uint16_t>(get(at+26,2))};
@@ -1143,7 +1470,33 @@ std::uint32_t WindowsServices::capture_system_handles(GuestMemory& memory,std::v
 }
 std::uint32_t WindowsServices::capture_kernel_modules(GuestMemory& memory,std::vector<KernelModuleRecord>& entries){
     std::vector<std::uint32_t> ids;if(const auto error=session_process_ids(ids))return error;
-    std::vector<KernelModuleRecord> captured;
+    std::vector<KernelModuleRecord> captured;std::size_t baseline_count=0;
+    {
+        // Windows 的核心模組串列固定以核心映像（LoadOrderIndex 0）與 HAL 開頭，接著是開機載入的系統驅動；
+        // 使用者模式程式常以只容得下前幾筆的緩衝取得 ntoskrnl。sandbox 沒有真正的核心，以 Windows 10 22H2
+        // 的系統映像基線表示：位址在核心位址空間（使用者模式不可存取），每次開機固定；微碼更新模組依虛擬 CPU 廠商。
+        const auto vendor=virtual_cpuid(0,0,std::max(1U,runtime_.processor_count));
+        const bool amd=vendor[1]==0x68747541U && vendor[3]==0x69746e65U && vendor[2]==0x444d4163U;
+        const struct {const char16_t* path;std::uint32_t size;} baseline[]{
+            {u"\\SystemRoot\\system32\\ntoskrnl.exe",0x1046000},{u"\\SystemRoot\\system32\\hal.dll",0x6000},
+            {amd?u"\\SystemRoot\\system32\\mcupdate_AuthenticAMD.dll":u"\\SystemRoot\\system32\\mcupdate_GenuineIntel.dll",amd?0x37000U:0x2c7000U},
+            {u"\\SystemRoot\\System32\\drivers\\CLFS.SYS",0x6a000},{u"\\SystemRoot\\System32\\drivers\\tm.sys",0x27000},
+            {u"\\SystemRoot\\system32\\PSHED.dll",0x1a000},{u"\\SystemRoot\\system32\\BOOTVID.dll",0xb000},
+            {u"\\SystemRoot\\System32\\drivers\\FLTMGR.SYS",0x6f000},{u"\\SystemRoot\\System32\\drivers\\msrpc.sys",0x62000},
+            {u"\\SystemRoot\\System32\\drivers\\ksecdd.sys",0x2b000},{u"\\SystemRoot\\system32\\CI.dll",0xe4000},
+            {u"\\SystemRoot\\System32\\drivers\\cng.sys",0xb3000},{u"\\SystemRoot\\System32\\drivers\\Wdf01000.sys",0xd4000},
+            {u"\\SystemRoot\\System32\\drivers\\ACPI.sys",0xcc000},{u"\\SystemRoot\\System32\\drivers\\volmgr.sys",0x1b000},
+            {u"\\SystemRoot\\System32\\drivers\\mountmgr.sys",0x1c000},{u"\\SystemRoot\\System32\\drivers\\disk.sys",0x1e000},
+            {u"\\SystemRoot\\System32\\drivers\\Ntfs.sys",0x2e9000},{u"\\SystemRoot\\System32\\drivers\\NETIO.SYS",0x94000},
+            {u"\\SystemRoot\\System32\\drivers\\tcpip.sys",0x2fc000},{u"\\SystemRoot\\System32\\drivers\\dxgkrnl.sys",0x3de000},
+            {u"\\SystemRoot\\System32\\win32k.sys",0x93000},{u"\\SystemRoot\\System32\\win32kbase.sys",0x2b4000},
+            {u"\\SystemRoot\\System32\\win32kfull.sys",0x3b7000}};
+        std::uint64_t base=UINT64_C(0xfffff80462000000);baseline_count=std::size(baseline);
+        for(const auto& image:baseline){
+            captured.push_back({base,image.size,1,image.path});
+            base=(base+image.size+UINT64_C(0xffff))&~UINT64_C(0xffff);
+        }
+    }
     for(auto pid:ids){
         if(pid==process_id()){
             auto local=local_kernel_modules();captured.insert(captured.end(),local.begin(),local.end());
@@ -1181,7 +1534,21 @@ std::uint32_t WindowsServices::capture_kernel_modules(GuestMemory& memory,std::v
         }
         if(captured.size()>65535)return 8;
     }
-    entries=std::move(captured);return 0;
+    // 驅動匯入的內建核心映像（ntoskrnl.exe、hal.dll…）就是基線中的同名模組：併入基線那一筆（位址改為實際映像），不重複列出。
+    const auto file_name=[](const std::u16string& path){
+        const auto slash=path.find_last_of(u"\\/");auto name=path.substr(slash==path.npos?0:slash+1);
+        for(auto& ch:name)if(ch>=u'A' && ch<=u'Z')ch=static_cast<char16_t>(ch-u'A'+u'a');
+        return name;};
+    std::vector<KernelModuleRecord> merged(captured.begin(),captured.begin()+static_cast<std::ptrdiff_t>(baseline_count));
+    std::vector<bool> replaced(baseline_count);
+    for(std::size_t n=baseline_count;n<captured.size();++n){
+        const auto name=file_name(captured[n].path);std::size_t slot=0;
+        while(slot<baseline_count && file_name(merged[slot].path)!=name)++slot;
+        if(slot==baseline_count){merged.push_back(std::move(captured[n]));continue;}
+        if(!replaced[slot]){replaced[slot]=true;merged[slot].base=captured[n].base;merged[slot].size=captured[n].size;merged[slot].references=0;}
+        merged[slot].references+=captured[n].references;
+    }
+    entries=std::move(merged);return 0;
 }
 std::uint32_t WindowsServices::capture_process_snapshot(GuestMemory &memory,
                                                         std::vector<ProcessSnapshot::Process> &entries) {
@@ -1190,7 +1557,16 @@ std::uint32_t WindowsServices::capture_process_snapshot(GuestMemory &memory,
     if (status)
         return status;
     std::vector<ProcessSnapshot::Process> captured;
-    for (const auto pid : ids) {
+#if !defined(_WIN32)
+    // 遠端程序的程序資訊一起請求，再依程序編號順序組合。
+    RemoteSnapshotRequests remote;
+    if (const auto error = request_remote_snapshots(mapping_session(), ids, process_id(), 8, handle_transfers_.get(),
+                                                    runtime_.network.external_io, remote, [&] { poll_handle_transfers(memory, true); },
+                                                    [&](std::uint32_t pid) { return remote_process_available(pid); }))
+        return error;
+#endif
+    for (std::size_t index = 0; index < ids.size(); ++index) {
+        const auto pid = ids[index];
         ProcessSnapshot::Process entry;
         entry.id = pid;
         if (pid == process_id()) {
@@ -1214,26 +1590,12 @@ std::uint32_t WindowsServices::capture_process_snapshot(GuestMemory &memory,
                 entry.executable.erase(0, slash + 1);
         } else {
 #if !defined(_WIN32)
-            const auto record = ProcessRecord::open(mapping_session(), pid, false);
-            if (!record || !record->alive())
+            if (remote.item_of[index] == SIZE_MAX)
                 continue;
-            auto pattern = (std::filesystem::temp_directory_path() / "x64arm-snapshot-XXXXXX").string();
-            std::vector<char> name(pattern.begin(), pattern.end());
-            name.push_back(0);
-            const auto fd = ::mkstemp(name.data());
-            if (fd < 0)
-                return 8;
-            struct Close {
-                int fd;
-                ~Close() { ::close(fd); }
-            } cleanup{fd};
-            (void)::unlink(name.data());
-            (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
-            if (::fchmod(fd, 0600) || ::ftruncate(fd, 65534))
-                return 8;
-            std::array<std::uint64_t, 5> values{};
-            std::uint32_t bits{};
-            const auto error = remote_process_request(memory, pid, record->data->birth, 14, 8, values, bits, fd);
+            const auto &record = remote.records[index];
+            const auto &reply = remote.items[remote.item_of[index]];
+            const auto &values = reply.values;
+            const auto error = reply.error;
             if (error) {
                 if (!record->alive() || !remote_process_available(pid))
                     continue;
@@ -1242,16 +1604,9 @@ std::uint32_t WindowsServices::capture_process_snapshot(GuestMemory &memory,
             if (values[0] < 2 || values[0] > 520 || values[0] % 2 || values[1] > UINT32_MAX || values[2] > UINT32_MAX ||
                 values[3] > 31)
                 return 13;
-            std::vector<std::uint8_t> bytes(static_cast<std::size_t>(values[0]));
-            std::size_t done = 0;
-            while (done < bytes.size()) {
-                const auto count = ::pread(fd, bytes.data() + done, bytes.size() - done, static_cast<off_t>(done));
-                if (count < 0 && errno == EINTR)
-                    continue;
-                if (count <= 0)
-                    return 13;
-                done += static_cast<std::size_t>(count);
-            }
+            std::vector<std::uint8_t> bytes;
+            if (!remote_snapshot_bytes(remote, index, static_cast<std::size_t>(values[0]), bytes))
+                return 13;
             if (bytes[bytes.size() - 2] || bytes.back())
                 return 13;
             for (std::size_t i = 0; i + 2 < bytes.size(); i += 2)
@@ -1443,11 +1798,92 @@ void WindowsServices::publish_process_information() {
     if (local_process_information(0, values, bits, -1))
         return;
     auto &record = *processes_->record;
-    SharedEventLock lock(record.descriptor);
-    record.data->information = values;
-    record.data->bits = bits;
-    record.data->session_number=runtime_.token_objects.at(1).session+1;
-    std::atomic_ref(record.data->information_valid).store(1, std::memory_order_release);
+    {
+        SharedEventLock lock(record.descriptor);
+        record.data->information = values;
+        record.data->bits = bits;
+        record.data->session_number=runtime_.token_objects.at(1).session+1;
+        std::atomic_ref(record.data->information_valid).store(1, std::memory_order_release);
+    }
+    // 快照發布頁（process_snapshot_page.hpp）：第一次發布時建立，之後由排程邊界在有變更或定期間隔到時重寫。
+    auto &state = *processes_;
+    constexpr auto page_size = detail::ProcessSnapshotHeader::page_size;
+    if (!state.snapshot_attempted) {
+        state.snapshot_attempted = true;
+        const auto path = mapping_session() + "/process-snapshot-" + std::to_string(process_id()) + "-" +
+                          std::to_string(record.data->birth);
+        const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd >= 0) {
+            void *mapped = ::ftruncate(fd, static_cast<off_t>(page_size)) ? MAP_FAILED
+                           : ::mmap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (mapped != MAP_FAILED) {
+                auto *page = static_cast<detail::ProcessSnapshotHeader *>(mapped);
+                page->birth = record.data->birth;
+                page->pid = process_id();
+                std::atomic_thread_fence(std::memory_order_release);
+                __atomic_store_n(&page->magic, detail::ProcessSnapshotHeader::expected_magic, __ATOMIC_RELEASE);
+                state.snapshot_page = page;
+                state.snapshot_descriptor = fd;
+                state.snapshot_path = path;
+            } else {
+                ::close(fd);
+                (void)::unlink(path.c_str());
+            }
+        }
+    }
+    auto *page = state.snapshot_page;
+    if (!page)
+        return;
+    const auto generation = __atomic_load_n(&page->generation, __ATOMIC_ACQUIRE);
+    // 名稱與執行緒清單沿用對方處理 kind 14（操作 8／12）時的同一來源與格式。
+    auto name = runtime_.image.path;
+    if (const auto slash = name.find_last_of(u"\\/"); slash != name.npos)
+        name.erase(0, slash + 1);
+    name.resize(std::min<std::size_t>(259, name.size()));
+    std::vector<std::uint8_t> name_bytes, thread_bytes;
+    std::array<std::uint64_t, 5> accounting{};
+    std::uint32_t handles = 0, active = 0;
+    bool valid = false;
+    try {
+        name_bytes = utf16_bytes(name);
+        const auto threads = local_thread_snapshot();
+        thread_bytes.reserve(threads.size() * 12);
+        for (const auto &thread : threads)
+            for (const auto value : {thread.id, thread.owner, thread.priority})
+                for (unsigned shift = 0; shift < 32; shift += 8)
+                    thread_bytes.push_back(static_cast<std::uint8_t>(value >> shift));
+        if (local_process_accounting(accounting))
+            accounting = {};
+        handles = local_process_handle_count();
+        active = active_thread_count();
+        valid = name_bytes.size() >= 2 && name_bytes.size() <= 520 &&
+                name_bytes.size() + thread_bytes.size() <= page_size - sizeof(detail::ProcessSnapshotHeader);
+    } catch (const std::exception &) {
+        valid = false;
+    }
+    const auto sequence = page->sequence;
+    __atomic_store_n(&page->sequence, sequence + 1, __ATOMIC_RELAXED);
+    std::atomic_thread_fence(std::memory_order_release);
+    if (valid) {
+        auto *data = reinterpret_cast<std::uint8_t *>(page) + sizeof(detail::ProcessSnapshotHeader);
+        page->parent = static_cast<std::uint32_t>(values[4]);
+        page->active_threads = active;
+        page->base_priority = static_cast<std::uint32_t>(values[3]);
+        page->handle_count = handles;
+        page->name_bytes = static_cast<std::uint32_t>(name_bytes.size());
+        page->thread_bytes = static_cast<std::uint32_t>(thread_bytes.size());
+        page->host_clock = runtime_.host_clock ? 1U : 0U;
+        page->accounting = accounting;
+        page->user_start = runtime_.host_clock ? runtime_.process_start_user : 0;
+        page->kernel_start = runtime_.host_clock ? runtime_.process_start_kernel : 0;
+        std::memcpy(data, name_bytes.data(), name_bytes.size());
+        if (!thread_bytes.empty())
+            std::memcpy(data + name_bytes.size(), thread_bytes.data(), thread_bytes.size());
+    } else
+        page->name_bytes = 0; // 無法完整發布：列舉方改走請求。
+    page->published = generation;
+    __atomic_store_n(&page->sequence, sequence + 2, __ATOMIC_RELEASE);
+    state.snapshot_next = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
 #endif
 }
 std::uint32_t WindowsServices::collect_pss_process_data(GuestMemory& memory,std::vector<std::uint8_t>& bytes){
@@ -2228,11 +2664,12 @@ std::optional<WindowsServices::ObjectMetadata> WindowsServices::process_object_m
             if(const auto& record=found->second.record;record)
                 out.system_key=detail::object_key(detail::system_object_type_index(type),'p',{record->data->pid,record->data->birth,found->second.thread?record->data->thread_id:0U});
         }
-        for (const auto &[h, item] : processes_->handles) {
-            (void)h;
-            if (item.thread == (type == u"Thread") && identity(item) == out.identity)
-                ++out.handles;
-        }
+        if (!detail::object_metadata_counts_skipped)
+            for (const auto &[h, item] : processes_->handles) {
+                (void)h;
+                if (item.thread == (type == u"Thread") && identity(item) == out.identity)
+                    ++out.handles;
+            }
     }
 #endif
     out.pointers = out.handles + 1;
@@ -2774,7 +3211,12 @@ bool WindowsServices::create_guest_process(GuestMemory &memory, const std::array
                 std::uint32_t search_error=2;
                 for(const auto& directory:directories){if(directory.empty())continue;const auto candidate=normalized_windows_path(directory+u"\\"+leaf,runtime_.current_directory);
                     const auto executable_result=filesystem_.executable_path(utf16_to_utf8(candidate),runtime_.application_source,utf16_to_utf8(runtime_.application_directory));
-                    if(!executable_result.second){image=candidate;search_error=0;break;}if(executable_result.second!=2 && executable_result.second!=3){search_error=executable_result.second;break;}}
+                    if(!executable_result.second ||
+                       ((executable_result.second==2 || executable_result.second==3) &&
+                        !detail::builtin_program_at(candidate,x86_).name.empty())){
+                        image=candidate;search_error=0;break;
+                    }
+                    if(executable_result.second!=2 && executable_result.second!=3){search_error=executable_result.second;break;}}
                 if(search_error){fail(search_error);return false;}
             }
             full = utf16_to_utf8(normalized_windows_path(image, runtime_.current_directory));
@@ -2784,8 +3226,11 @@ bool WindowsServices::create_guest_process(GuestMemory &memory, const std::array
         }
         const auto executable_file = image_source?OpenHostFile{}:filesystem_.open_library_reader(full, runtime_.application_source,
                                                             utf16_to_utf8(runtime_.application_directory));
-        const auto host=image_source?std::filesystem::path{full}:executable_file.source;
-        if (executable_file.error)
+        const auto builtin_program=!image_source && (executable_file.error==2 || executable_file.error==3)?
+            detail::builtin_program_at(utf8_to_utf16(full),x86_):detail::BuiltinProgram{};
+        const bool embedded=!builtin_program.name.empty();
+        const auto host=image_source || embedded?std::filesystem::path{full}:executable_file.source;
+        if (executable_file.error && !embedded)
             fail(executable_file.error);
         else {
             process_manifest::Inspection image_metadata;
@@ -2793,6 +3238,11 @@ bool WindowsServices::create_guest_process(GuestMemory &memory, const std::array
                 if(image_source){
                     image_metadata.machine=image_source->machine;image_metadata.subsystem=image_source->subsystem;
                     image_metadata.file_bytes=image_source->size;
+                }else if(embedded){
+                    image_metadata.machine=builtin_program.x86?0x14c:0x8664;
+                    image_metadata.subsystem=3;
+                    image_metadata.file_bytes=detail::builtin_program_bytes(builtin_program.name,builtin_program.x86).size();
+                    if(!image_metadata.file_bytes){fail(193);return false;}
                 }else image_metadata=process_manifest::inspect(*executable_file.file,host);
                 const auto level=image_metadata.level;
                 if((image_metadata.flags&0x2000U) || (image_metadata.subsystem!=2 && image_metadata.subsystem!=3)){fail(193);return false;}
@@ -2940,6 +3390,10 @@ bool WindowsServices::create_guest_process(GuestMemory &memory, const std::array
                             // 客體進入點先暫停；完成身分紀錄與啟動握手後才依 CREATE_SUSPENDED 決定放行。
                             values.push_back(image_source?"--process-no-initial-thread":"--process-startup-suspended");
                             values.push_back("1");
+                            if(embedded){
+                                values.push_back("--process-builtin-program");
+                                values.push_back(std::string(builtin_program.x86?"x86:":"x64:")+std::string(builtin_program.name));
+                            }
                             if(image_source){
                                 values.push_back("--process-image-source");
                                 values.push_back("192:"+std::to_string(image_source->offset)+":"+std::to_string(image_source->size));
@@ -3347,6 +3801,8 @@ std::uint32_t WindowsServices::local_process_priority_operation(std::uint32_t op
 #endif
     runtime_.process_priority_class = priority;
     runtime_.process_background = background;
+    if (processes_)
+        detail::bump_process_snapshot(*processes_); // 基本優先順序列在其他程序的程序快照
     notify_concurrency_changed();
     return 0;
 }
@@ -3564,7 +4020,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_process(GuestState &state, 
         else if (!current_process_handle(arg(0)))
             fail(50);
         else if (setting) {
-            if (!set_process_affinity(state, arg(1)))
+            // 遮罩是客體可見處理器；程序親和性以 vCPU 槽位保存（見 visible_processors.hpp）。
+            const auto visible = visible_processors(runtime_.processor_count, x86_);
+            if (!arg(1) || (arg(1) & ~visible.mask()) || !set_process_affinity(state, visible.fold(arg(1))))
                 fail(87);
             else
                 result = 1;
@@ -3575,9 +4033,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_process(GuestState &state, 
             const std::uint8_t width = x86_ ? 32 : 64;
             memory.check(GuestAddress{arg(1)}, unit, Access::Write);
             memory.check(GuestAddress{arg(2)}, unit, Access::Write);
-            memory.store(GuestAddress{arg(1)}, width, runtime_.process_affinity);
-            memory.store(GuestAddress{arg(2)}, width,
-                         runtime_.processor_count == 64 ? UINT64_MAX : (UINT64_C(1) << runtime_.processor_count) - 1);
+            const auto visible = visible_processors(runtime_.processor_count, x86_);
+            memory.store(GuestAddress{arg(1)}, width, visible.expand(runtime_.process_affinity));
+            memory.store(GuestAddress{arg(2)}, width, visible.mask());
             result = 1;
         }
     } else if (symbol == "SetProcessShutdownParameters") {

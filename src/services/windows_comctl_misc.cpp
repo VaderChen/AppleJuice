@@ -9,14 +9,15 @@
 // - ImageList 拖曳：BeginDrag、DragEnter、DragMove、DragShowNolock、DragLeave、EndDrag、GetDragImage、SetDragCursorImage。座標相對於鎖定
 //   視窗的左上角（NULL 為桌面），在工作區 DC 上繪製（扣掉非工作區位移，非工作區部分被裁切）。顯示前以 BitBlt 保存被覆蓋的畫面，
 //   隱藏或移動時貼回。
-// - ImageList_Write／ImageList_Read：經客體 IStream（Read＝vtable 3、Write＝vtable 4）讀寫 ILHEAD（'IL'、版本 0x101、影像數、容量、增量、
-//   cx、cy、背景色、旗標、前 4 個覆蓋圖）＋每列 4 格的影像條帶 BMP（ILC_COLOR32 為 32 位元，其餘 24 位元）＋ILC_MASK 時的 1 位元遮罩 BMP。
+// - ImageList_Write／WriteEx／Read：經客體 IStream 讀寫 ILHEAD、色彩條帶及遮罩。v5 條帶每列四格，v6 條帶直向排列。
 // - HIMAGELIST_QueryInterface：回傳包裝該清單的 IImageList（IUnknown 亦可；IImageList2 回 E_NOINTERFACE），32 個方法轉給 ImageList_*；
 //   同一清單只有一個物件（COM 識別一致），Release 到 0 時銷毀清單。
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_icon.hpp"
 #include "x64arm/windows_gui_abi.hpp"
 #include "x64arm/windows_geometry.hpp"
+#include "x64arm/windows_dib_rows.hpp"
+#include "x64arm/windows_palette.hpp"
 #include "x64arm/windows_userdraw.hpp"
 #include "x64arm/unicode.hpp"
 #include "service_callback_task.hpp"
@@ -30,28 +31,73 @@ namespace x64arm {
 namespace {
 constexpr std::uint32_t clr_none=0xffffffffU,clr_default=0xff000000U;
 std::int32_t as_int(std::uint64_t value){return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(value));}
-// 影像的 0xAARRGGBB 未預乘像素（不透明 alpha=255、透明 0）；Merge 以此合成後再由 finish_icon 建立遮罩／色彩平面。
-// ImageList 串流的 BMP（BITMAPFILEHEADER＋BITMAPINFOHEADER＋調色盤＋由下而上的像素列）。pixel 依 GuiBitmap 的 COLORREF 排列。
-std::vector<std::uint8_t> bitmap_file(std::uint32_t width,std::uint32_t height,unsigned depth,const std::function<std::uint32_t(std::uint32_t,std::uint32_t)>& pixel){
-    const auto stride=(static_cast<std::size_t>(width)*depth+31)/32*4;const std::size_t palette=depth==1?8:0;
-    const auto offset=14+40+palette,size=offset+stride*height;
-    std::vector<std::uint8_t> out(size,0);
-    const auto put=[&](std::size_t at,std::uint64_t value,unsigned bytes){for(unsigned i=0;i<bytes;++i)out[at+i]=static_cast<std::uint8_t>(value>>(i*8));};
-    out[0]='B';out[1]='M';put(2,size,4);put(10,offset,4);
-    put(14,40,4);put(18,width,4);put(22,height,4);put(26,1,2);put(28,depth,2);put(34,stride*height,4);
-    if(depth==1){put(54,0,4);put(58,0xffffffU,4);} // 0 黑（不透明）、1 白（透明）。
-    for(std::uint32_t y=0;y<height;++y){
-        const auto row=offset+static_cast<std::size_t>(height-1-y)*stride;
-        for(std::uint32_t x=0;x<width;++x){
-            const auto color=pixel(x,y);
-            if(depth==1){if(color)out[row+x/8]|=static_cast<std::uint8_t>(0x80U>>(x%8));continue;}
-            const auto at=row+static_cast<std::size_t>(x)*(depth/8);
-            out[at]=static_cast<std::uint8_t>(color>>16);out[at+1]=static_cast<std::uint8_t>(color>>8);out[at+2]=static_cast<std::uint8_t>(color);
-            if(depth==32)out[at+3]=static_cast<std::uint8_t>(color>>24);
-        }
-    }
-    return out;
+constexpr std::uint32_t image_list_pixel_limit=16U*1024U*1024U;
+constexpr std::uint32_t image_list_bitmap_limit=8192;
+constexpr std::uint32_t image_list_stream_limit=image_list_pixel_limit*4+4096;
+void store_le(std::span<std::uint8_t> bytes,std::size_t at,std::uint32_t value,unsigned size){
+    for(unsigned i=0;i<size;++i)bytes[at+i]=static_cast<std::uint8_t>(value>>(i*8));
 }
+std::uint32_t load_le(std::span<const std::uint8_t> bytes,std::size_t at,unsigned size){
+    std::uint32_t value=0;
+    for(unsigned i=0;i<size;++i)value|=std::uint32_t{bytes[at+i]}<<(i*8);
+    return value;
+}
+// ImageList 串流的 BMP（BITMAPFILEHEADER＋BITMAPINFOHEADER＋調色盤＋由下而上的像素列）。pixel 依 GuiBitmap 的 COLORREF 排列。
+template<class Pixel>
+void append_bitmap_file(std::vector<std::uint8_t>& payload,std::uint32_t width,std::uint32_t height,
+                        unsigned depth,bool legacy_size,Pixel pixel){
+    const auto stride=(width*depth+31)/32*4;
+    const auto palette=gui_dib_palette(depth);
+    const auto offset=54U+static_cast<std::uint32_t>(palette.size())*4;
+    const auto size=offset+stride*height;
+    const auto start=payload.size();
+    payload.resize(start+size);
+    auto out=std::span(payload).subspan(start);
+    out[0]='B';out[1]='M';
+    // Windows 的 ImageList BMP 將 bfSize 設為首列偏移。保留舊版服務既有的完整長度編碼。
+    store_le(out,2,legacy_size?size:offset,4);store_le(out,10,offset,4);
+    store_le(out,14,40,4);store_le(out,18,width,4);store_le(out,22,height,4);
+    store_le(out,26,1,2);store_le(out,28,depth,2);store_le(out,34,stride*height,4);
+    for(std::size_t i=0;i<palette.size();++i){
+        const auto color=palette[i];
+        store_le(out,54+i*4,((color&0xffU)<<16)|(color&0xff00U)|(color>>16),4);
+    }
+    const std::array<std::uint32_t,4> masks=depth==16?std::array<std::uint32_t,4>{0x7c00U,0x3e0U,0x1fU,0}:
+        std::array<std::uint32_t,4>{0xff0000U,0xff00U,0xffU,depth==32?0xff000000U:0U};
+    const DibRowCodec codec(depth,masks,palette);
+    std::vector<std::uint32_t> colors(width);
+    for(std::uint32_t y=0;y<height;++y){
+        for(std::uint32_t x=0;x<width;++x)colors[x]=pixel(x,y);
+        (void)codec.encode(colors,out.subspan(offset+static_cast<std::size_t>(height-1-y)*stride,stride));
+    }
+}
+// BMP 檔頭的像素偏移可能包含填補位元組。共用 DIB 解碼器接收緊密排列的標頭、色表及像素。
+struct ImageListBitmapLayout {
+    std::uint32_t metadata_size{},pixel_offset{},pixel_size{},stream_size{};
+};
+std::optional<ImageListBitmapLayout> image_list_bitmap_layout(std::span<const std::uint8_t> header){
+    const auto file_size=load_le(header,2,4),offset=load_le(header,10,4),dib_size=load_le(header,14,4);
+    const auto width=as_int(load_le(header,18,4)),signed_height=as_int(load_le(header,22,4));
+    if(width<=0 || width>static_cast<int>(image_list_bitmap_limit) || !signed_height ||
+       signed_height>static_cast<int>(image_list_bitmap_limit) || signed_height<-static_cast<int>(image_list_bitmap_limit))return std::nullopt;
+    const auto height=static_cast<std::uint32_t>(signed_height<0?-signed_height:signed_height);
+    if(static_cast<std::uint32_t>(width)*height>image_list_pixel_limit)return std::nullopt;
+    const auto bpp=load_le(header,28,2),compression=load_le(header,30,4);
+    if((bpp!=1 && bpp!=4 && bpp!=8 && bpp!=16 && bpp!=24 && bpp!=32) ||
+       load_le(header,26,2)!=1 || (compression!=0 && compression!=3) ||
+       (compression==3 && (bpp!=16 && bpp!=32)) || dib_size<40 || offset<54 ||
+       offset>image_list_stream_limit || dib_size>offset-14)return std::nullopt;
+    const auto declared_colors=load_le(header,46,4);
+    const auto colors=bpp<=8?(declared_colors?declared_colors:1U<<bpp):0;
+    if(bpp<=8 && colors>(1U<<bpp))return std::nullopt;
+    const auto metadata=dib_size+(compression==3 && dib_size==40?12U:0U)+colors*4;
+    const auto pixels=(static_cast<std::uint32_t>(width)*bpp+31)/32*4*height;
+    const auto minimum=offset+pixels;
+    const auto total=file_size==offset?minimum:file_size;
+    if(metadata>offset-14 || total<minimum || total>image_list_stream_limit)return std::nullopt;
+    return ImageListBitmapLayout{metadata,offset,pixels,total};
+}
+// 影像的未預乘 COLORREF 像素。Merge 合成後再由 finish_icon 建立遮罩與色彩平面。
 std::vector<std::uint32_t> straight_pixels(GuiIcon icon){
     const auto count=static_cast<std::size_t>(icon.width)*icon.height;
     if(icon.rgba.size()==count)return icon.rgba;
@@ -97,6 +143,7 @@ std::span<const WindowsServiceDescriptor> comctl_misc_service_descriptors(){
         {"comctl32.dll","ImageList_DragShowNolock",1,0,0,0x1},{"comctl32.dll","ImageList_DragLeave",1},{"comctl32.dll","ImageList_EndDrag",0},
         {"comctl32.dll","ImageList_GetDragImage",2},{"comctl32.dll","ImageList_SetDragCursorImage",4,0,0,0xe},
         {"comctl32.dll","ImageList_Write",2},{"comctl32.dll","ImageList_Read",1},{"comctl32.dll","HIMAGELIST_QueryInterface",3},
+        {"comctl32_v6.dll","ImageList_Write",2},{"comctl32_v6.dll","ImageList_WriteEx",3,0,0,0x2},
         // IImageList 的 vtable 順序（commoncontrols.h）。
         {"internal-imagelist","QueryInterface",3,0,0,0x0},{"internal-imagelist","AddRef",1,0,0,0x0},{"internal-imagelist","Release",1,0,0,0x0},{"internal-imagelist","Add",4,0,0,0x0},{"internal-imagelist","ReplaceIcon",4,0,0,0x2},{"internal-imagelist","SetOverlayImage",3,0,0,0x6},{"internal-imagelist","Replace",4,0,0,0x2},{"internal-imagelist","AddMasked",4,0,0,0x4},{"internal-imagelist","Draw",2,0,0,0x0},{"internal-imagelist","Remove",2,0,0,0x2},{"internal-imagelist","GetIcon",4,0,0,0x6},{"internal-imagelist","GetImageInfo",3,0,0,0x2},{"internal-imagelist","Copy",5,0,0,0x1a},{"internal-imagelist","Merge",8,0,0,0x3a},{"internal-imagelist","Clone",3,0,0,0x0},{"internal-imagelist","GetImageRect",3,0,0,0x2},{"internal-imagelist","GetIconSize",3,0,0,0x0},{"internal-imagelist","SetIconSize",3,0,0,0x6},{"internal-imagelist","GetImageCount",2,0,0,0x0},{"internal-imagelist","SetImageCount",2,0,0,0x2},{"internal-imagelist","SetBkColor",3,0,0,0x2},{"internal-imagelist","GetBkColor",2,0,0,0x0},{"internal-imagelist","BeginDrag",4,0,0,0xe},{"internal-imagelist","EndDrag",1,0,0,0x0},{"internal-imagelist","DragEnter",4,0,0,0xc},{"internal-imagelist","DragLeave",2,0,0,0x0},{"internal-imagelist","DragMove",3,0,0,0x6},{"internal-imagelist","SetDragCursorImage",5,0,0,0x1c},{"internal-imagelist","DragShowNolock",2,0,0,0x2},{"internal-imagelist","GetDragImage",5,0,0,0x0},{"internal-imagelist","GetItemFlags",3,0,0,0x2},{"internal-imagelist","GetOverlayImage",3,0,0,0x2}};
     return table;
@@ -462,74 +509,122 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
             if(!call(2) || overlay<1 || overlay>15)co_return finish(e_invalidarg);
             m.store(GuestAddress{call(2)},32,static_cast<std::uint32_t>(gui_.image_lists.at(list).overlays[overlay-1]));co_return finish(s_ok);
         }
-        if(name=="ImageList_Write" || name=="ImageList_Read"){
+        if(name=="ImageList_Write" || name=="ImageList_WriteEx" || name=="ImageList_Read"){
             const auto bits=static_cast<std::uint8_t>(unit*8);
-            const auto stream=name=="ImageList_Write"?call(1):call(0);if(!stream)co_return finish(0);
-            // IStream::Read／Write(this, pv, cb, pcb)：要求完整傳輸。
-            const auto transfer=[&](unsigned method,std::uint64_t buffer,std::uint64_t size)->service_callback::Task<bool>{
+            const bool extended=name=="ImageList_WriteEx",writing=name!="ImageList_Read";
+            const bool legacy_writer=writing && !extended && service.family=="comctl32.dll";
+            const auto stream=call(extended?2:writing?1:0);
+            constexpr std::uint32_t invalid_argument=0x80070057U,pointer_error=0x80004003U,write_fault=0x8003001dU;
+            if(!stream)co_return finish(extended?pointer_error:0U);
+            const auto done=scratch(4);
+            // 由客體實作 IStream，保留其 HRESULT 和實際傳輸量。
+            const auto transfer=[&](unsigned method,std::uint64_t buffer,std::size_t size)->service_callback::Task<std::uint32_t>{
                 const auto table=m.load(GuestAddress{stream},bits);const auto function=m.load(GuestAddress{table+method*unit},bits);
-                const auto done=scratch(4);
-                const auto status=static_cast<std::uint32_t>(co_await service_callback::call(function,{stream,buffer,size,done}));
-                co_return status<0x80000000U && m.load(GuestAddress{done},32)==size;
+                m.store(GuestAddress{done},32,0);
+                co_return static_cast<std::uint32_t>(co_await service_callback::call(function,{stream,buffer,size,done}));
             };
-            constexpr std::uint32_t columns=4;
-            if(name=="ImageList_Write"){
-                const auto found=gui_.image_lists.find(call(0));if(found==gui_.image_lists.end())co_return finish(0);
-                const auto list=found->second;const auto count=static_cast<std::uint32_t>(list.images.size());
+            if(writing){
+                const auto flags=extended?static_cast<std::uint32_t>(call(1)):0U;
+                const auto found=gui_.image_lists.find(call(0));
+                if(flags>1 || found==gui_.image_lists.end())co_return finish(extended?invalid_argument:0U);
+                const bool modern=!legacy_writer && flags==0;
+                const auto columns=modern?1U:4U;
+                const auto& list=found->second;
+                const auto count=static_cast<std::uint32_t>(list.images.size());
                 const auto cx=static_cast<std::uint32_t>(list.width),cy=static_cast<std::uint32_t>(list.height);
-                const auto rows=std::max<std::uint32_t>(1,(count+columns-1)/columns);
-                if(count>65535 || cx>65535 || cy>65535 || static_cast<std::uint64_t>(cx)*columns*cy*rows>16U*1024U*1024U)co_return finish(0);
-                std::vector<std::vector<std::uint32_t>> pixels;for(const auto& icon:list.images)pixels.push_back(straight_pixels(icon));
+                const auto valid_rows=[&](std::uint32_t rows){
+                    return cy*static_cast<std::uint64_t>(rows)<=image_list_bitmap_limit &&
+                           static_cast<std::uint64_t>(cx)*columns*cy*rows<=image_list_pixel_limit;
+                };
+                auto rows=std::max(1U,(count+columns-1)/columns);
+                if(!cx || !cy || cx>image_list_bitmap_limit/columns || count>UINT16_MAX || !valid_rows(rows))
+                    co_return finish(extended?invalid_argument:0U);
+                if(modern && count && count<UINT16_MAX && valid_rows(rows+1))++rows;
+                const auto color_flag=list.flags&0xfeU;
+                const auto depth=color_flag==32?32U:!legacy_writer && (color_flag==4 || color_flag==8 || color_flag==16)?color_flag:
+                    !legacy_writer && color_flag==0?4U:24U;
+                std::vector<std::vector<std::uint32_t>> pixels;
+                pixels.reserve(count);
+                for(const auto& icon:list.images)pixels.push_back(straight_pixels(icon));
                 const auto sample=[&](std::uint32_t x,std::uint32_t y)->std::uint32_t{
-                    const auto n=(y/cy)*columns+x/cx;if(n>=count)return 0;const auto& icon=list.images[n];
-                    const auto ix=x%cx,iy=y%cy;if(ix>=icon.width || iy>=icon.height)return 0;
+                    const auto n=(y/cy)*columns+x/cx;
+                    if(n>=count)return 0;
+                    const auto& icon=list.images[n];
+                    const auto ix=x%cx,iy=y%cy;
+                    if(ix>=icon.width || iy>=icon.height)return 0;
                     return pixels[n][static_cast<std::size_t>(iy)*icon.width+ix];
                 };
-                std::array<std::uint8_t,28> head{};
-                const auto put=[&](std::size_t at,std::uint64_t value,unsigned size){for(unsigned i=0;i<size;++i)head[at+i]=static_cast<std::uint8_t>(value>>(i*8));};
-                put(0,0x4c49U,2);put(2,0x101U,2);put(4,count,2);put(6,rows*columns,2);put(8,columns,2);put(10,cx,2);put(12,cy,2);put(14,list.background,4);put(18,list.flags,2);
-                for(unsigned i=0;i<4;++i)put(20+i*2,static_cast<std::uint16_t>(static_cast<std::int16_t>(list.overlays[i])),2);
-                const bool alpha=(list.flags&0xfeU)==0x20U;
-                // 色彩條帶：透明像素寫黑色；32 位元時保留 alpha。遮罩：透明為白（1）。
-                const auto color=bitmap_file(cx*columns,cy*rows,alpha?32U:24U,[&](std::uint32_t x,std::uint32_t y){
-                    const auto value=sample(x,y);if(!(value>>24))return 0U;
-                    return alpha?value:(value&0xffffffU);});
-                std::vector<std::uint8_t> payload(head.begin(),head.end());payload.insert(payload.end(),color.begin(),color.end());
-                if(list.flags&1U){const auto mask=bitmap_file(cx*columns,cy*rows,1,[&](std::uint32_t x,std::uint32_t y){return (sample(x,y)>>24)?0U:1U;});
-                    payload.insert(payload.end(),mask.begin(),mask.end());}
-                const auto buffer=scratch(payload.size());m.write(GuestAddress{buffer},payload);
-                co_return finish((co_await transfer(4,buffer,payload.size()))?1U:0U);
+                std::vector<std::uint8_t> payload(28);
+                store_le(payload,0,0x4c49U,2);store_le(payload,2,modern?0x620U:0x101U,2);
+                store_le(payload,4,count,2);store_le(payload,6,std::min<std::uint32_t>(UINT16_MAX,rows*columns),2);
+                store_le(payload,8,4,2);store_le(payload,10,cx,2);store_le(payload,12,cy,2);
+                store_le(payload,14,list.background,4);store_le(payload,18,list.flags,2);
+                for(unsigned i=0;i<4;++i)store_le(payload,20+i*2,static_cast<std::uint16_t>(list.overlays[i]),2);
+                append_bitmap_file(payload,cx*columns,cy*rows,depth,legacy_writer,[&](std::uint32_t x,std::uint32_t y){
+                    const auto value=sample(x,y);
+                    if(!(value>>24))return 0U;
+                    const auto index=static_cast<std::size_t>(y/cy)*columns+x/cx;
+                    return depth==32 && (modern || list.images[index].alpha)?value:(value&0xffffffU);
+                });
+                if(list.flags&1U)append_bitmap_file(payload,cx*columns,cy*rows,1,legacy_writer,
+                    [&](std::uint32_t x,std::uint32_t y){return sample(x,y)>>24?0U:0xffffffU;});
+                const auto buffer=scratch(payload.size());
+                m.write(GuestAddress{buffer},payload);
+                const auto status=co_await transfer(4,buffer,payload.size());
+                if(status>=0x80000000U)co_return finish(extended?status:0U);
+                const bool full=m.load(GuestAddress{done},32)==payload.size();
+                co_return finish(extended?(full?0U:write_fault):static_cast<unsigned>(full));
             }
-            // ImageList_Read：逐段讀取，BMP 依 bfSize 取得完整大小。
-            const auto head=scratch(28);if(!co_await transfer(3,head,28))co_return finish(0);
+            const auto read=[&](std::uint64_t buffer,std::size_t size)->service_callback::Task<bool>{
+                const auto status=co_await transfer(3,buffer,size);
+                co_return status<0x80000000U && m.load(GuestAddress{done},32)==size;
+            };
+            const auto head=scratch(28);
+            if(!co_await read(head,28))co_return finish(0);
             const auto word=[&](unsigned at){return static_cast<std::uint32_t>(m.load(GuestAddress{head+at},16));};
-            if(word(0)!=0x4c49U || word(2)!=0x101U)co_return finish(0);
+            const auto version=word(2);
+            const bool modern=version==0x600U || version==0x620U;
+            if(word(0)!=0x4c49U || (!modern && version!=0x101U))co_return finish(0);
+            const auto columns=modern?1U:4U;
             const auto count=word(4),cx=word(10),cy=word(12),flags=word(18);
             if(!cx || !cy || cx>4096 || cy>4096)co_return finish(0);
-            const auto read_bitmap=[&]()->service_callback::Task<std::optional<GuiBitmap>>{
-                const auto file=scratch(14);if(!co_await transfer(3,file,14))co_return std::nullopt;
-                if(m.load(GuestAddress{file},16)!=0x4d42U)co_return std::nullopt;
-                const auto size=static_cast<std::uint32_t>(m.load(GuestAddress{file+2},32));if(size<=54 || size>64U*1024U*1024U)co_return std::nullopt;
-                const auto body=scratch(size-14);if(!co_await transfer(3,body,size-14))co_return std::nullopt;
-                std::vector<std::uint8_t> bytes(size-14);m.read(GuestAddress{body},bytes);
-                try{co_return decode_dib_bitmap(bytes);}catch(const HostCallFault&){co_return std::nullopt;}
+            const auto read_bitmap=[&](bool preserve_alpha,bool* at_end)->service_callback::Task<std::optional<GuiBitmap>>{
+                const auto file=scratch(54);
+                const auto status=co_await transfer(3,file,14);
+                const auto received=m.load(GuestAddress{done},32);
+                if(status>=0x80000000U || received!=14){
+                    if(at_end)*at_end=status<0x80000000U && received==0;
+                    co_return std::nullopt;
+                }
+                if(m.load(GuestAddress{file},16)!=0x4d42U || !co_await read(file+14,40))co_return std::nullopt;
+                std::array<std::uint8_t,54> header{};
+                m.read(GuestAddress{file},header);
+                const auto layout=image_list_bitmap_layout(header);
+                if(!layout)co_return std::nullopt;
+                const auto remaining=layout->stream_size-54;
+                const auto body=scratch(remaining);
+                if(!co_await read(body,remaining))co_return std::nullopt;
+                std::vector<std::uint8_t> bytes(layout->metadata_size+layout->pixel_size);
+                std::copy(header.begin()+14,header.end(),bytes.begin());
+                auto dib=std::span(bytes);
+                m.read(GuestAddress{body},dib.subspan(40,layout->metadata_size-40));
+                m.read(GuestAddress{body+layout->pixel_offset-54},dib.subspan(layout->metadata_size));
+                try{co_return decode_dib_bitmap(bytes,preserve_alpha);}catch(const HostCallFault&){co_return std::nullopt;}
             };
-            const auto color=co_await read_bitmap();if(!color)co_return finish(0);
-            std::optional<GuiBitmap> mask;if(flags&1U){mask=co_await read_bitmap();if(!mask)co_return finish(0);}
+            const auto color=co_await read_bitmap((flags&0xfeU)==0x20U,nullptr);
+            if(!color)co_return finish(0);
+            std::optional<GuiBitmap> mask;
+            if(flags&1U){
+                bool at_end=false;
+                mask=co_await read_bitmap(false,&at_end);
+                if(!mask && !(modern && color->raw_alpha && at_end))co_return finish(0);
+            }
             const auto rows=(count+columns-1)/columns;
             if(color->width<cx*columns || color->height<cy*rows || (mask && (mask->width<color->width || mask->height<color->height)))co_return finish(0);
             GuiImageList list;list.width=static_cast<std::int32_t>(cx);list.height=static_cast<std::int32_t>(cy);list.flags=flags;
             list.background=static_cast<std::uint32_t>(m.load(GuestAddress{head+14},32));
-            for(std::uint32_t n=0;n<count;++n){
-                GuiIcon icon;icon.width=cx;icon.height=cy;icon.rgba.resize(static_cast<std::size_t>(cx)*cy);
-                const auto left=(n%columns)*cx,top=(n/columns)*cy;
-                for(std::uint32_t y=0;y<cy;++y)for(std::uint32_t x=0;x<cx;++x){
-                    const auto at=static_cast<std::size_t>(top+y)*color->width+left+x;
-                    const bool clear=mask && (mask->pixels[at]&0xffffffU)!=0;
-                    icon.rgba[static_cast<std::size_t>(y)*cx+x]=(color->pixels[at]&0xffffffU)|(clear?0U:0xff000000U);
-                }
-                finish_icon(icon);list.images.push_back(std::move(icon));
-            }
+            for(std::uint32_t n=0;n<count;++n)
+                list.images.push_back(image_list_bitmap_icon(list,*color,mask?&*mask:nullptr,(n%columns)*cx,(n/columns)*cy,std::nullopt));
             for(unsigned i=0;i<4;++i){const auto overlay=static_cast<std::int16_t>(word(20+i*2));list.overlays[i]=overlay>=0 && static_cast<std::uint32_t>(overlay)<count?overlay:-1;}
             const auto handle=gui_.next_object++;gui_.image_lists.emplace(handle,std::move(list));co_return finish(handle);
         }
@@ -697,7 +792,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
             const auto background=field(6)==clr_default?found->second.background:field(6);
             const auto effect=size==full?field(10):0U,alpha=size==full?field(11):255U;
             co_return finish(draw_image_list(m,found->second,index,dc,as_int(field(0)),as_int(field(1)),field(2),field(3),field(4),field(5),
-                background,field(7),field(8),effect,std::min<std::uint32_t>(alpha,255U)));
+                background,field(7),field(8),effect,std::min<std::uint32_t>(alpha,255U),field(9)));
         }
         if(name=="ImageList_Merge"){
             const auto first=gui_.image_lists.find(call(0)),second=gui_.image_lists.find(call(2));

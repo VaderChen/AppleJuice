@@ -1,4 +1,5 @@
 #include "ansi_codepage.hpp"
+#include "visible_processors.hpp"
 #include "shared_policy.hpp"
 #include "x64arm/shared_wake.hpp"
 #include <chrono>
@@ -62,12 +63,16 @@ std::u16string profile_directory(const RegistryState& registry,std::u16string si
     for(auto& c:sid)if(c>=u'A' && c<=u'Z')c=static_cast<char16_t>(c+32);
     return read(root+u"\\"+sid,u"profileimagepath",current?defaults.at(u"USERPROFILE").second:std::u16string{});
 }
-// 與 CPUID、GetSystemInfo 及排程器一致：每個客體邏輯 CPU 為一核心、共用單一群組。
-// 不把宿主的核心或快取資訊當成客體可平行執行的資源。
+// 與 GetSystemInfo 及排程器一致：每個 vCPU 槽位為一核心、共用單一群組；客體可見處理器多於槽位時，
+// 核心內有 SMT 執行緒（核心記錄的遮罩含該核心的執行緒位元，多於一個時標示 LTP_PC_SMT，見 visible_processors.hpp）。
+// processors 是客體可見的邏輯處理器數，cores 是 vCPU 槽位數（0＝與 processors 相同）。不把宿主的核心或快取資訊當成客體可平行執行的資源。
 constexpr unsigned legacy_processor_record_size(bool x86){return x86?24U:32U;}
-std::vector<std::uint8_t> processor_relationships(std::uint32_t requested,unsigned processors,bool x86,bool legacy=false) {
+std::vector<std::uint8_t> processor_relationships(std::uint32_t requested,unsigned processors,bool x86,bool legacy=false,unsigned cores=0) {
+    if(!processors)processors=1;
+    if(!cores || cores>processors)cores=processors;
+    const VisibleProcessors layout{cores,processors};
     std::vector<std::uint8_t> bytes;
-    const auto append=[&](std::uint32_t relation,std::uint64_t mask,const VirtualProcessorCache* cache=nullptr) {
+    const auto append=[&](std::uint32_t relation,std::uint64_t mask,const VirtualProcessorCache* cache=nullptr,std::uint8_t flags=0) {
         const auto base=bytes.size();const auto size=legacy?legacy_processor_record_size(x86):relation==4?(x86?76U:80U):relation==2?(x86?52U:56U):(x86?44U:48U);bytes.resize(base+size);
         const auto put=[&](std::size_t offset,std::uint64_t value,unsigned count) {
             for(unsigned i=0;i<count;++i)bytes[base+offset+i]=static_cast<std::uint8_t>(value>>(i*8));
@@ -76,20 +81,21 @@ std::vector<std::uint8_t> processor_relationships(std::uint32_t requested,unsign
             put(offset,cache->level,1);put(offset+1,cache->ways,1);put(offset+2,cache->line_size,2);put(offset+4,cache->size,4);
             put(offset+8,cache->type==3?0:cache->type==2?1:2,4); // Windows 的 Unified／Instruction／Data。
         };
-        if(legacy){put(0,mask,x86?4:8);put(x86?4:8,relation,4);if(cache)cache_fields(x86?8:16);return;}
+        if(legacy){put(0,mask,x86?4:8);put(x86?4:8,relation,4);if(cache)cache_fields(x86?8:16);else if(relation==0)put(x86?8:16,flags,1);return;}
         put(0,relation,4);put(4,size,4);
         if(cache){cache_fields(8);put(38,1,2);put(40,mask,x86?4:8);}
         else if(relation==4) {
             put(8,1,2);put(10,1,2); // GROUP_RELATIONSHIP 的最大／啟用群組數。
             put(32,processors,1);put(33,processors,1);put(72,mask,x86?4:8);
-        } else {put(30,1,2);put(32,mask,x86?4:8);} // GroupCount / GROUP_AFFINITY.Mask。
+        } else {if(relation==0)put(8,flags,1);put(30,1,2);put(32,mask,x86?4:8);} // PROCESSOR_RELATIONSHIP.Flags、GroupCount、GROUP_AFFINITY.Mask。
     };
-    const auto mask=processors==64?UINT64_MAX:(UINT64_C(1)<<processors)-1;
+    const auto mask=processors>=64?UINT64_MAX:(UINT64_C(1)<<processors)-1;
+    const auto core_mask=[&](unsigned core){return layout.core_mask(core)&mask;};
     const auto relation=[&](std::uint32_t kind){
-        if(kind==0)for(unsigned cpu=0;cpu<processors;++cpu)append(0,UINT64_C(1)<<cpu);
-        else if(kind==2)for(const auto& cache:virtual_processor_caches(processors)){
+        if(kind==0)for(unsigned core=0;core<cores;++core)append(0,core_mask(core),nullptr,layout.threads(core)>1?1:0); // LTP_PC_SMT
+        else if(kind==2)for(const auto& cache:virtual_processor_caches(processors)){ // L3 容量與 CPUID 葉 4 一致（依邏輯處理器數）
             if(cache.level==3)append(2,mask,&cache);
-            else for(unsigned cpu=0;cpu<processors;++cpu)append(2,UINT64_C(1)<<cpu,&cache);
+            else for(unsigned core=0;core<cores;++core)append(2,core_mask(core),&cache);
         }else append(kind,mask);
     };
     if(requested==0xffff){for(const auto kind:{0U,1U,2U,3U})relation(kind);if(!legacy)relation(4);}
@@ -380,7 +386,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
         catch(const std::bad_alloc&){return 8U;}
         catch(const std::length_error&){return 8U;}
     };
-    const auto processor_mask=runtime_.processor_count==64?UINT64_MAX:(UINT64_C(1)<<runtime_.processor_count)-1;
+    // 客體可見的邏輯處理器（數量、遮罩、編號）；排程狀態以 vCPU 槽位保存，於此換算（見 visible_processors.hpp）。
+    const auto visible=visible_processors(runtime_.processor_count,x86_);
+    const auto processor_mask=visible.mask();
+    const auto current_processor=visible.number(state.processor_id);
     std::uint64_t result=0;
     if(symbol.starts_with("NeedCurrentDirectoryForExePath")){
         if(!arg(0)){last_error_=87;arg.return_to(state,0);return std::nullopt;}
@@ -735,9 +744,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
         else if(!(thread_access(arg(0))&(setting?0x420U:0x840U)))last_error_=5;
         else if(!arg(1))last_error_=87;
         else {
-            auto& thread=threads_.items.at(id);const auto previous=thread.affinity&processor_mask;auto selected=previous;bool valid=true;
-            if(setting){memory.check(GuestAddress{arg(1)},unit+8,Access::Read);selected=memory.load(GuestAddress{arg(1)},width);
-                valid=selected && !(selected&~runtime_.process_affinity) && memory.load(GuestAddress{arg(1)+unit},64)==0;}
+            auto& thread=threads_.items.at(id);const auto previous=visible.expand(thread.affinity&runtime_.process_affinity);auto selected=thread.affinity;bool valid=true;
+            if(setting){memory.check(GuestAddress{arg(1)},unit+8,Access::Read);const auto requested=memory.load(GuestAddress{arg(1)},width);
+                valid=requested && !(requested&~visible.expand(runtime_.process_affinity)) && memory.load(GuestAddress{arg(1)+unit},64)==0;selected=visible.fold(requested);}
             if(!valid)last_error_=87;
             else {
                 const auto output=arg(setting?2:1);
@@ -752,39 +761,39 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
         last_error_=50;
     } else if(symbol=="NdisGetProcessorInformation" || symbol=="NdisGetProcessorInformationEx"){
         const bool extended=symbol.ends_with("Ex");
-        result=ndis_processor::topology(memory,x86_,runtime_.processor_count,arg(extended?1:0),extended?arg(2):0,extended);
+        result=ndis_processor::topology(memory,x86_,visible.count(),arg(extended?1:0),extended?arg(2):0,extended,visible.slots);
     } else if(symbol=="NdisCurrentGroupAndProcessor"){
-        result=state.processor_id<<16;
+        result=current_processor<<16;
     } else if(symbol=="NdisProcessorNumberToIndex"){
         const auto number=static_cast<std::uint32_t>(arg(0));
         const auto index=(number>>16)&0xffU;
-        result=!(number&0xffffU) && index<runtime_.processor_count?index:UINT32_MAX;
+        result=!(number&0xffffU) && index<visible.count()?index:UINT32_MAX;
     } else if(symbol=="KeQueryActiveProcessorCount"){
         if(arg(0))memory.store(GuestAddress{arg(0)},x86_?32:64,processor_mask);
-        result=runtime_.processor_count;
+        result=visible.count();
     } else if(symbol=="KeQueryActiveProcessors")result=processor_mask;
     else if(symbol=="KeQueryGroupAffinity")result=static_cast<std::uint16_t>(arg(0))==0 ? processor_mask : 0;
-    else if(symbol=="KeQueryMaximumProcessorCount")result=runtime_.processor_count;
+    else if(symbol=="KeQueryMaximumProcessorCount")result=visible.count();
     else if(symbol=="KeGetCurrentProcessorNumberEx"){
-        if(arg(0))memory.store(GuestAddress{arg(0)},32,state.processor_id<<16);
-        result=state.processor_id;
+        if(arg(0))memory.store(GuestAddress{arg(0)},32,current_processor<<16);
+        result=current_processor;
     } else if(symbol=="KeGetProcessorNumberFromIndex"){
         const auto index=static_cast<std::uint32_t>(arg(0));
-        if(index>=runtime_.processor_count)result=0xc000000dU;
+        if(index>=visible.count())result=0xc000000dU;
         else memory.store(GuestAddress{arg(1)},32,index<<16);
     } else if(symbol=="KeGetProcessorIndexFromNumber"){
         const auto id=memory.load(GuestAddress{arg(0)},32);
         const auto index=(id>>16)&0xffU;
-        result=!(id&0xffffU) && index<runtime_.processor_count ? index : UINT32_MAX;
+        result=!(id&0xffffU) && index<visible.count() ? index : UINT32_MAX;
     } else if(symbol=="ExIsProcessorFeaturePresent" || symbol=="NtWow64IsProcessorFeaturePresent")
         result=windows_processor_feature(static_cast<std::uint32_t>(arg(0)),x86_);
     else if(symbol=="KeGetRecommendedSharedDataAlignment")result=X64ARM_PROCESSOR_CACHE_ALIGNMENT;
     else if(symbol=="GetActiveProcessorGroupCount" || symbol=="GetMaximumProcessorGroupCount" || symbol=="KeQueryActiveGroupCount")result=1;
     else if(symbol=="GetActiveProcessorCount" || symbol=="GetMaximumProcessorCount" || symbol=="KeQueryActiveProcessorCountEx"){
-        const auto group=static_cast<std::uint16_t>(arg(0));if(group==0 || group==65535)result=runtime_.processor_count;else if(symbol!="KeQueryActiveProcessorCountEx")last_error_=87;
+        const auto group=static_cast<std::uint16_t>(arg(0));if(group==0 || group==65535)result=visible.count();else if(symbol!="KeQueryActiveProcessorCountEx")last_error_=87;
     } else if(symbol=="GetCurrentProcessorNumberEx") {
-        memory.store(GuestAddress{arg(0)},32,state.processor_id<<16);
-    } else if(symbol=="GetCurrentProcessorNumber" || symbol=="KeGetCurrentProcessorNumber")result=state.processor_id;
+        memory.store(GuestAddress{arg(0)},32,current_processor<<16);
+    } else if(symbol=="GetCurrentProcessorNumber" || symbol=="KeGetCurrentProcessorNumber")result=current_processor;
     else if(symbol=="GetPhysicallyInstalledSystemMemory"){
         if(!arg(0))last_error_=87;else if(!runtime_.network.external_io)last_error_=50;
         else {const auto snapshot=native_system_performance();if(snapshot.error)last_error_=snapshot.error;
@@ -822,7 +831,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
                 else if(count>4096)last_error_=87;
                 else{
                     std::vector<std::uint32_t> ids(count);bool valid=true;
-                    for(unsigned i=0;i<count;++i){ids[i]=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(1)+i*4},32));valid=valid && ids[i]>=0x100 && ids[i]<0x100+runtime_.processor_count;}
+                    for(unsigned i=0;i<count;++i){ids[i]=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(1)+i*4},32));valid=valid && ids[i]>=0x100 && ids[i]<0x100+visible.count();}
                     if(!valid)last_error_=87;else {*selected=std::move(ids);result=1;}
                 }
             }else if(!arg(3))last_error_=87;
@@ -838,13 +847,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
         if(!arg(2) || static_cast<std::uint32_t>(arg(4)))last_error_=87;
         else if(process && !self)last_error_=6;
         else {
-            const auto size=runtime_.processor_count*32U;memory.store(GuestAddress{arg(2)},32,size);
+            const auto size=visible.count()*32U;memory.store(GuestAddress{arg(2)},32,size);
             if(!arg(0) || static_cast<std::uint32_t>(arg(1))<size)last_error_=122;
             else {
                 memory.write(GuestAddress{arg(0)},std::vector<std::uint8_t>(size));
-                for(unsigned cpu=0;cpu<runtime_.processor_count;++cpu){const auto entry=arg(0)+cpu*32;
+                // SYSTEM_CPU_SET_INFORMATION：Id 0x100＋b、LogicalProcessorIndex b、CoreIndex 為所屬核心（同核心的 SMT 執行緒相同）。
+                for(unsigned cpu=0;cpu<visible.count();++cpu){const auto entry=arg(0)+cpu*32;
                     memory.store(GuestAddress{entry},32,32);memory.store(GuestAddress{entry+8},32,0x100+cpu);
-                    memory.store(GuestAddress{entry+14},8,cpu);memory.store(GuestAddress{entry+15},8,cpu);
+                    memory.store(GuestAddress{entry+14},8,cpu);memory.store(GuestAddress{entry+15},8,visible.slot(cpu));
                 }result=1;
             }
         }
@@ -855,7 +865,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
         const auto output=arg(legacy?0:1),length=arg(legacy?1:2);
         if(!length || (relation>7 && relation!=0xffff))last_error_=87;
         else {
-            const auto bytes=processor_relationships(relation,runtime_.processor_count,x86_,legacy);
+            const auto bytes=processor_relationships(relation,visible.count(),x86_,legacy,visible.slots);
             const auto capacity=memory.load(GuestAddress{length},32);
             memory.check(GuestAddress{length},4,Access::Write);
             if(!output || capacity<bytes.size()) {memory.store(GuestAddress{length},32,bytes.size());last_error_=122;}

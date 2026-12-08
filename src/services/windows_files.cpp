@@ -207,6 +207,23 @@ std::optional<std::uint32_t> WindowsServices::invoke_file_open(GuestState& state
         // Win64 呼叫端只寫 DWORD 的低半部；A、W、CreateFile2 共用同一份已解碼的開檔契約。
         for(const auto index:{1U,2U,4U,5U})values[index]=static_cast<std::uint32_t>(values[index]);
     }catch(const MemoryFault&){return invalid(87);}catch(const std::invalid_argument&){return invalid(123);}catch(const std::bad_alloc&){return invalid(8);}
+    // 協調者本地模式（resident_coordinated_service，X64ARM_LOCAL_FILE_OPEN）只承接一般磁碟檔案：磁碟機絕對路徑或不以 \ 開頭的相對路徑，
+    // 且最後一段不是 DOS 保留裝置名稱。UNC／裝置命名空間、mailslot、管道、NUL、序列埠、範本檔與客體改寫的 NtCreateFile（回呼前會先配置
+    // heap）一律在任何副作用之前交回完整路徑。
+    if(local_plain_service_){
+        const std::u16string_view path(guest_path);
+        const bool drive=path.size()>=3 && ((path[0]|0x20)>=u'a' && (path[0]|0x20)<=u'z') && path[1]==u':' && (path[2]==u'\\' || path[2]==u'/');
+        const bool relative=!path.empty() && path[0]!=u'\\' && path[0]!=u'/' && path.find(u':')==std::u16string_view::npos;
+        auto leaf=path.substr(path.find_last_of(u"\\/")==std::u16string_view::npos?0:path.find_last_of(u"\\/")+1);
+        if(const auto dot=leaf.find(u'.');dot!=std::u16string_view::npos)leaf=leaf.substr(0,dot);
+        while(!leaf.empty() && leaf.back()==u' ')leaf.remove_suffix(1);
+        std::string device;for(const auto c:leaf)device.push_back(c<128?static_cast<char>(c|((c>=u'A' && c<=u'Z')?0x20:0)):'?');
+        const bool reserved=device=="con" || device=="prn" || device=="aux" || device=="nul" || device=="conin$" || device=="conout$" ||
+            (device.size()==4 && (device.starts_with("com") || device.starts_with("lpt")) && device[3]>='0' && device[3]<='9');
+        const bool templated=values[6]!=0;
+        if((!drive && !relative) || reserved || templated || windows_null_device(guest_path) || native_file_entry(memory,"NtCreateFile").second)
+            throw LocalServiceRefused{};
+    }
     if(!mailslot::server(guest_path).empty())try {
         const auto share=static_cast<std::uint32_t>(values[2]);
         if(values[4]!=3 || values[6] || (share&~7U))return invalid(87);

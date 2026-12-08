@@ -15,6 +15,7 @@
 #include "cng_algorithms.hpp"
 #include "cng_provider_buffer.hpp"
 #include "cng_config_notify.hpp"
+#include "cng_hash_worker.hpp"
 #include <algorithm>
 #include <functional>
 #include <optional>
@@ -110,12 +111,23 @@ std::vector<std::u16string> cng_config::storage_provider_names(const RegistrySta
 }
 bool WindowsServices::cng_function_enabled(std::u16string_view algorithm){
     // BCryptOpenAlgorithmProvider：Default 內容已在登錄設定該演算法所屬介面時，必須列在 Functions 中。
+    // 結果連同登錄資料檔戳記記入 worker 快取（見 cng_hash_worker.hpp），worker 本地的 BCryptOpenAlgorithmProvider 據此判斷。
+    const std::lock_guard crypto_lock(detail::crypto_state_mutex());
     const auto* entry=std::find_if(std::begin(cng_catalog::algorithms),std::end(cng_catalog::algorithms),[&](const auto& a){return same(a.name,algorithm);});
-    if(entry==std::end(cng_catalog::algorithms) || (!registry_file_.empty() && !runtime_.network.external_io))return true;
+    if(entry==std::end(cng_catalog::algorithms) || (!registry_file_.empty() && !runtime_.network.external_io)){
+        detail::cng_function_cache_store(algorithm,true,registry_file_,nullptr);return true;
+    }
     RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);if(transaction.error)return true;
-    const auto key=folded(interface_display(u"Default",entry->kind));if(!runtime_.registry.keys.contains(key))return builtin_context(runtime_.registry,u"Default");
-    const auto functions=multi_strings(find_value(runtime_.registry,key,u"Functions"));
-    return std::any_of(functions.begin(),functions.end(),[&](const auto& f){return same(f,algorithm);});
+    const bool stamped=registry_store_cache_.valid && !registry_file_.empty() && registry_store_cache_.path==registry_file_;
+    const auto key=folded(interface_display(u"Default",entry->kind));
+    bool enabled{};
+    if(!runtime_.registry.keys.contains(key))enabled=builtin_context(runtime_.registry,u"Default");
+    else{
+        const auto functions=multi_strings(find_value(runtime_.registry,key,u"Functions"));
+        enabled=std::any_of(functions.begin(),functions.end(),[&](const auto& f){return same(f,algorithm);});
+    }
+    if(stamped)detail::cng_function_cache_store(algorithm,enabled,registry_file_,&registry_store_cache_.stamp);
+    return enabled;
 }
 std::uint32_t WindowsServices::cng_configuration_call(GuestState& state,GuestMemory& memory,const WindowsCall& arg,const WindowsServiceDescriptor& service){
     const auto symbol=service.symbol;

@@ -72,6 +72,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_object(GuestState& entry
                     const bool set=name=="NtSetEvent" || name=="NtSetEventBoostPriority";
                     if(!co_await service_callback::call(api(set?"SetEvent":"ResetEvent"),{call(0)}))co_return finish(failure(call(0)));
                     if((name=="NtSetEvent" || name=="NtResetEvent") && call(1))memory.store(GuestAddress{call(1)},32,previous?1U:0U);
+                    // 設訊號後立即解析等這個事件的執行緒（與 kernel32 SetEvent 的 worker／協調者本地路徑相同）。kernel32 provider 的
+                    // 完整路徑只改訊號、喚醒留給之後的排程點；直接 syscall 或 ntdll 匯出的呼叫者不讓出時（常駐模式兼跑 slot 0 的協調者），
+                    // 等待者會一直睡。X64ARM_NT_EVENT_RESOLVE=0 恢復只設訊號（對照用）。
+                    static const bool resolve_waits=[] {const auto* value=std::getenv("X64ARM_NT_EVENT_RESOLVE");return !value || std::string_view(value)!="0";}();
+                    if(set && resolve_waits)(void)resolve_thread_waits(memory,ThreadWakeScope::Objects);
                     co_return finish(0);
                 }
                 if(name=="NtQueryEvent"){

@@ -1,10 +1,10 @@
-// CLIPDATA 陣列內嵌描述元，CAPROPVARIANT 則逐一沿用客體 ABI 的複製與清理。
+// CLIPDATA 與 BLOB 陣列內嵌描述元，CAPROPVARIANT 則逐一沿用客體 ABI 的複製與清理。
 if(name=="PropVariantClear" || name=="PropVariantCopy"){
     const bool copy=name=="PropVariantCopy";
     const auto output=call(0),source=copy?call(1):output;
     const auto type=m.load(GuestAddress{source},16);
-    const bool variants=type==0x100c,vector=type!=71;
-    const unsigned variant_size=x86_?16:24,stride=variants?variant_size:8+unit;
+    const bool variants=type==0x100c,blobs=type==0x1041,vector=type!=71;
+    const unsigned variant_size=x86_?16:24,payload_slot=blobs?unit:8,stride=variants?variant_size:payload_slot+unit;
     const auto slot=8+(vector?unit:0);
     const auto first=m.load(GuestAddress{source+slot},bits);
     const auto count=vector?m.load(GuestAddress{source+8},32):static_cast<std::uint64_t>(first!=0);
@@ -33,17 +33,19 @@ if(name=="PropVariantClear" || name=="PropVariantCopy"){
                     copy?std::vector<std::uint64_t>{to,from}:std::vector<std::uint64_t>{from}));
                 if(hr && !status)status=hr;
             }else{
-                const auto data=m.load(GuestAddress{from+8},bits);
+                const auto data=m.load(GuestAddress{from+payload_slot},bits);
                 if(copy){
                     const auto size=m.load(GuestAddress{from},32);
-                    if(size<4 || (size>4 && !data)){status=e_invalidarg;break;}
-                    m.store(GuestAddress{to},64,m.load(GuestAddress{from},64));
-                    if(size>4){
-                        const auto n=size-4;
+                    const unsigned prefix=blobs?0:4;
+                    if(size<prefix || (size>prefix && !data)){status=e_invalidarg;break;}
+                    const auto n=size-prefix;
+                    if(blobs)m.store(GuestAddress{to},32,size);
+                    else m.store(GuestAddress{to},64,m.load(GuestAddress{from},64));
+                    if(n){
                         m.check(GuestAddress{data},n,Access::Read);
                         const auto address=allocate_heap(m,n);
                         if(!address){status=e_outofmemory;break;}
-                        m.store(GuestAddress{to+8},bits,address);
+                        m.store(GuestAddress{to+payload_slot},bits,address);
                         std::vector<std::uint8_t> bytes_to_copy(n);
                         m.read(GuestAddress{data},bytes_to_copy);m.write(GuestAddress{address},bytes_to_copy);
                     }

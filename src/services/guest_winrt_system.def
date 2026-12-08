@@ -1,0 +1,4 @@
+LIBRARY applejuice-winrt-system.dll
+EXPORTS
+    DllGetActivationFactory
+    DllCanUnloadNow

@@ -13,8 +13,7 @@ const Guid fmt_video_info=mf::guid(0x05589f80,0xc356,0x11ce,{0xbf,0x01,0x00,0xaa
     fmt_mpeg2=mf::guid(0xe06d80e3,0xdb46,0x11cf,{0xb4,0xd1,0x00,0x80,0x5f,0x6c,0xbb,0xea}),
     fmt_mf_video=mf::guid(0xaed4ab2d,0x7326,0x43cb,{0x94,0x64,0xc8,0x79,0xca,0xb9,0xc4,0x3d}),
     fmt_am_representation=mf::guid(0xe2e42ad2,0x132c,0x491e,{0xa2,0x68,0x3c,0x7c,0x2d,0xca,0x18,0x1f}),
-    fmt_mpeg2_subtype=mf::guid(0xe06d8026,0xdb46,0x11cf,{0xb4,0xd1,0x00,0x80,0x5f,0x6c,0xbb,0xea}),
-    fmt_dshow_argb32=mf::guid(0x773c9ac0,0x3274,0x11d0,{0xb7,0x24,0x00,0xaa,0x00,0x6c,0x1a,0x01});
+    fmt_mpeg2_subtype=mf::guid(0xe06d8026,0xdb46,0x11cf,{0xb4,0xd1,0x00,0x80,0x5f,0x6c,0xbb,0xea});
 const Guid key_chroma=mf::guid(0x65df2370,0xc773,0x4c33,{0xaa,0x64,0x84,0x3e,0x06,0x8e,0xfb,0x0c}),
     key_transfer=mf::guid(0x5fb0fce9,0xbe5c,0x4935,{0xa8,0x11,0xec,0x83,0x8f,0x8e,0xed,0x93}),
     key_primaries=mf::guid(0xdbfbe4d7,0x0740,0x4ee0,{0x81,0x92,0x85,0x0a,0xb0,0xe2,0x19,0x35}),
@@ -40,14 +39,11 @@ const auto fmt_le=[&](std::span<const std::uint8_t> bytes,std::size_t at,unsigne
 const auto fmt_put=[](std::vector<std::uint8_t>& bytes,std::size_t at,std::uint64_t value,unsigned width){for(unsigned n=0;n<width;++n)bytes[at+n]=static_cast<std::uint8_t>(value>>(8*n));};
 const auto media_guid=[](std::uint32_t code){return mf::guid(code,0,0x10,{0x80,0,0,0xaa,0,0x38,0x9b,0x71});};
 // 子型別的 D3DFORMAT／FOURCC 碼；DirectShow RGB 子型別也對應到 D3DFORMAT（與 MFGetStrideForBitmapInfoHeader 相同規則），其他 GUID 為 0。
-const auto media_code=[](const Guid& id){return static_cast<std::uint32_t>(mf_image_guid_format(id.data()));};
-const auto from_dshow=[&](const Guid& id){if(id==fmt_dshow_argb32)return media_guid(21);const auto code=media_code(id);return code && id!=media_guid(code)?media_guid(code):id;};
+const auto media_code=[](const Guid& id){return static_cast<std::uint32_t>(mf_d3d_from_subtype(id.data()));};
+const auto from_dshow=[&](const Guid& id){const auto code=media_code(id);return code?media_guid(code):id;};
 const auto to_dshow=[&](const Guid& id){
-    const auto code=media_code(id);if(id!=media_guid(code))return id;
-    if(code==21)return fmt_dshow_argb32;
-    static constexpr std::array<std::pair<std::uint32_t,std::uint32_t>,7> rgb{{{118,0xe436eb78U},{MF_IMAGE_FOURCC('4','P','x','x'),0xe436eb79U},{41,0xe436eb7aU},{23,0xe436eb7bU},{24,0xe436eb7cU},{20,0xe436eb7dU},{22,0xe436eb7eU}}};
-    for(const auto& [format,dshow]:rgb)if(format==code)return mf::guid(dshow,0x524f,0x11ce,{0x9f,0x53,0x00,0x20,0xaf,0x0b,0xa7,0x70});
-    return id;};
+    const auto code=media_code(id);if(!code || id!=media_guid(code))return id;
+    Guid subtype;mf_am_subtype_from_d3d(code,subtype.data());return subtype;};
 const auto attribute=[](const Object& item,const Guid& key)->const Value*{const auto found=item.attributes.find(key);return found==item.attributes.end()?nullptr:&found->second;};
 const auto attribute_scalar=[&](const Object& item,const Guid& key,std::uint64_t fallback=0){const auto* value=attribute(item,key);return value && (value->type==19 || value->type==21)?value->scalar:fallback;};
 const auto attribute_blob=[&](const Object& item,const Guid& key){const auto* value=attribute(item,key);return value && value->type==0x1011?value->blob:std::vector<std::uint8_t>{};};

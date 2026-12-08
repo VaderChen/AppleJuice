@@ -28,6 +28,7 @@ public:
     iterator end(){return map_->end();}
     bool contains(std::uint64_t name)const{return map_->contains(key(name));}
     bool empty()const{return map_->empty();}
+    bool exclusive()const{return map_.use_count()==1;}
     std::size_t size()const{return map_->size();}
     std::size_t erase(std::uint64_t name){return map_->erase(key(name));}
     iterator erase(iterator it){return map_->erase(it);}

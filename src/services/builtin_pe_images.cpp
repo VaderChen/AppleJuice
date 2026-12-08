@@ -20,10 +20,12 @@
 #include "guest_ndr_full_pointer_code.hpp"
 #include "guest_pcap_catalog_code.hpp"
 #include "guest_sdb_codec_code.hpp"
+#include "guest_shell_link_code.hpp"
 #include "guest_msasn1_code.hpp"
 #include "guest_odbc_installer_code.hpp"
 #include "guest_odbc_manager_code.hpp"
 #include "guest_cm_range_code.hpp"
+#include "guest_cmd_code.hpp"
 #include "guest_winsqlite3_code.hpp"
 #include "guest_olecli32_code.hpp"
 #include "guest_msvcirt_code.hpp"
@@ -34,9 +36,12 @@
 #include "guest_vc_strstream_code.hpp"
 #include "guest_winrt_property_code.hpp"
 #include "guest_winrt_streams_code.hpp"
+#include "guest_winrt_system_code.hpp"
 #include "guest_winhttp_request_code.hpp"
 #include "guest_wing_code.hpp"
 #include "x64arm/pe_loader.hpp"
+#include "x64arm/unicode.hpp"
+#include "x64arm/windows_system_paths.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -104,6 +109,8 @@ const std::array images{BuiltinImage{"atlthunk.dll",atl_thunk::image_x86,atl_thu
     BuiltinImage{"applejuice-mapi-props.dll",mapi_packed::image_x86,mapi_packed::image_x64},
     BuiltinImage{"applejuice-winrt-foundation.dll",winrt_property::image_x86,winrt_property::image_x64},
     BuiltinImage{"applejuice-winrt-streams.dll",winrt_streams::image_x86,winrt_streams::image_x64},
+    BuiltinImage{"applejuice-shell-link.dll",shell_link::image_x86,shell_link::image_x64},
+    BuiltinImage{"applejuice-winrt-system.dll",winrt_system::image_x86,winrt_system::image_x64},
     BuiltinImage{"applejuice-winhttp-request.dll",winhttp_request::image_x86,winhttp_request::image_x64},
     BuiltinImage{"wing32.dll",wing::image_x86,wing::image_x64},
     BuiltinImage{"msasn1.dll",msasn1::image_x86,msasn1::image_x64},
@@ -124,6 +131,29 @@ std::span<const std::uint8_t> builtin_pe_bytes(std::string_view module, bool x86
     const auto entry=find_image(module);
     if(entry==images.end())return {};
     return x86?entry->x86:entry->x64;
+}
+
+BuiltinProgram builtin_program_at(std::u16string_view path, bool caller_x86) {
+    const std::u16string_view root=windows_directory;
+    if(path.size()<=root.size() ||
+        !std::equal(root.begin(),root.end(),path.begin(),
+                    [](char16_t a,char16_t b){return unicode_case_unit(a,false)==unicode_case_unit(b,false);}))
+        return {};
+    const auto tail=path.substr(root.size());
+    const auto equal=[&](std::u16string_view name){
+        return std::equal(name.begin(),name.end(),tail.begin(),tail.end(),
+                          [](char16_t a,char16_t b){return a==unicode_case_unit(b,false);});
+    };
+    if(equal(u"\\system32\\cmd.exe"))return {"cmd.exe",caller_x86};
+    if(equal(u"\\syswow64\\cmd.exe"))return {"cmd.exe",true};
+    if(caller_x86 && equal(u"\\sysnative\\cmd.exe"))return {"cmd.exe",false};
+    return {};
+}
+
+std::span<const std::uint8_t> builtin_program_bytes(std::string_view program, bool x86) {
+    if (program=="cmd.exe")
+        return x86?std::span<const std::uint8_t>{cmd_program::image_x86}:std::span<const std::uint8_t>{cmd_program::image_x64};
+    return {};
 }
 
 bool builtin_pe_has_export(std::string_view module, std::string_view symbol, bool x86) {

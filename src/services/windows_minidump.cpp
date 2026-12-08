@@ -1,4 +1,5 @@
 #include "x64arm/windows_services.hpp"
+#include "visible_processors.hpp"
 #include "x64arm/minidump.hpp"
 #include "x64arm/unicode.hpp"
 #include <algorithm>
@@ -93,7 +94,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_minidump(GuestState& state,
         if(!minidump_)minidump_=std::make_shared<MinidumpState>();else if(minidump_.use_count()!=1)minidump_=std::make_shared<MinidumpState>(*minidump_);
         if(minidump_->operations.size()>=16)throw DumpFailure{8};token=minidump_->next++;
         auto& operation=minidump_->operations[token];operation.service=service;operation.process=process;operation.file=arg(2);operation.original_error=last_error_;
-        auto& snapshot=operation.snapshot;snapshot.x86=x86_;snapshot.flags=flags;snapshot.pid=pid;snapshot.processors=runtime_.processor_count;
+        auto& snapshot=operation.snapshot;snapshot.x86=x86_;snapshot.flags=flags;snapshot.pid=pid;snapshot.processors=visible_processors(runtime_.processor_count,x86_).count();
         const auto filetime=runtime_.system_filetime();snapshot.timestamp=static_cast<std::uint32_t>(filetime/10000000-11644473600ULL);
         if(arg(6)){operation.callback=read(memory,arg(6),unit);operation.parameter=read(memory,arg(6)+unit,unit);}
         std::uint32_t exception_thread=0;std::optional<GuestState> exception_context;
@@ -112,7 +113,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_minidump(GuestState& state,
             }
         }
         for(const auto& [id,thread]:threads_.items){if(thread.status==ThreadStatus::Exited)continue;if(snapshot.threads.size()>=4096)throw DumpFailure{8};
-            DumpThread item;item.id=static_cast<std::uint32_t>(id);item.teb=thread.teb;item.suspend=thread.suspended;item.priority_class=runtime_.process_priority_class;item.priority=static_cast<std::uint32_t>(thread.priority);item.start=thread.entry;item.affinity=thread.affinity;item.name=thread.description;item.writing=id==threads_.current;
+            DumpThread item;item.id=static_cast<std::uint32_t>(id);item.teb=thread.teb;item.suspend=thread.suspended;item.priority_class=runtime_.process_priority_class;item.priority=static_cast<std::uint32_t>(thread.priority);item.start=thread.entry;item.affinity=visible_processors(runtime_.processor_count,x86_).expand(thread.affinity);item.name=thread.description;item.writing=id==threads_.current;
             auto cursor=id==threads_.current?state:thread.context;if(exception_context && id==exception_thread)cursor=*exception_context;item.context=minidump_context(cursor,x86_);
             const auto stack_low=thread.stack_base,stack_high=stack_low+thread.stack_size;item.stack_begin=cursor.reg(Gpr::Rsp);item.stack_end=stack_high;item.stack_limit=stack_low;item.instruction=cursor.rip.value;
             // active fiber 的 StackLimit／StackBase 位於同一份 TEB，不依舊 thread reserve 推測。

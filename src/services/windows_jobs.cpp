@@ -9,6 +9,7 @@
 #include "x64arm/windows_security_attributes.hpp"
 #include "x64arm/unicode.hpp"
 #include "monotonic_clock.hpp"
+#include "system_object_identity.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +31,7 @@ struct JobState {
 std::optional<WindowsServices::ObjectMetadata> WindowsServices::job_object_metadata(std::uint64_t handle)const{
     if(!jobs_)return {};const auto at=jobs_->handles.find(handle);if(at==jobs_->handles.end())return {};const auto identity=at->second.object->snapshot().identity;
     ObjectMetadata out;out.access=at->second.access;out.identity=identity;
+    if(detail::object_metadata_counts_skipped)return out;
     for(const auto& [h,item]:jobs_->handles){(void)h;if(item.object->snapshot().identity==identity)++out.handles;}
     out.pointers=out.handles;if(jobs_->current && jobs_->current->snapshot().identity==identity)++out.pointers;
     for(const auto& [h,item]:jobs_->associations){(void)h;if(item.observer->snapshot().identity==identity)++out.pointers;}return out;
