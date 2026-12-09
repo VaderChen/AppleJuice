@@ -10,6 +10,7 @@ namespace x64arm {
 std::span<const WindowsServiceDescriptor> icon_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"comctl32.dll","LoadIconMetric",4},{"comctl32.dll","LoadIconWithScaleDown",5},
+        {"comctl32.dll","#414",2},{"comctl32_v6.dll","#414",2},
         {"user32.dll","LoadCursorFromFileA",1},{"user32.dll","LoadCursorFromFileW",1},
         {"user32.dll","CopyImage",5},
         {"user32.dll","CreateIconFromResource",4},{"user32.dll","CreateIconFromResourceEx",7},
@@ -63,6 +64,34 @@ void decorate_stock(GuiIcon& icon,std::uint32_t flags){
     if(flags&0x10000)for(auto& pixel:icon.rgba){const auto r=pixel&255U,g=(pixel>>8)&255U,b=(pixel>>16)&255U;pixel=(pixel&0xff000000U)|((r+40)/2)|(((g+100)/2)<<8)|(((b+220)/2)<<16);}
     icon.color_pixels.clear();icon.mask_pixels.clear();finish_icon(icon);
 }
+bool reflect_icon(GuiIcon& icon){
+    if(!icon.width || !icon.height)return false;
+    const auto pixels=static_cast<std::size_t>(icon.width)*icon.height;
+    if(icon.rgba.size()!=pixels ||
+       (!icon.color_pixels.empty() && icon.color_pixels.size()!=pixels) ||
+       (icon.monochrome && icon.mask_pixels.empty()) ||
+       (!icon.mask_pixels.empty() && icon.mask_pixels.size()!=pixels*(icon.monochrome?2U:1U)))return false;
+    for(auto& frame:icon.animation_frames)if(!reflect_icon(frame))return false;
+    // 各列分別反轉；單色圖示的 AND／XOR 平面及原有透明度都留給共用繪圖流程。
+    const auto reflect_rows=[width=icon.width](auto& plane){
+        auto row=std::span{plane};
+        while(!row.empty()){
+            std::ranges::reverse(row.first(width));
+            row=row.subspan(width);
+        }
+    };
+    reflect_rows(icon.rgba);
+    reflect_rows(icon.color_pixels);
+    reflect_rows(icon.mask_pixels);
+    if(!icon.is_icon)icon.hotspot_x=icon.width-1-icon.hotspot_x;
+    icon.system=0;
+    icon.shared=false;
+    icon.resource_instance=0;
+    icon.resource_name_id=0;
+    icon.resource_name.clear();
+    finish_icon(icon);
+    return true;
+}
 }
 std::optional<std::uint32_t> WindowsServices::invoke_icon_api(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto symbol=service.symbol;const auto d=[&](unsigned n){return static_cast<std::uint32_t>(arg(n));};const auto unit=x86_?4U:8U;
@@ -88,6 +117,36 @@ std::optional<std::uint32_t> WindowsServices::invoke_icon_api(GuestState& state,
             if(!handle)return finish(0x80070000U|(last_error_?last_error_:1813U));
             memory.store(GuestAddress{output},static_cast<std::uint8_t>(unit*8),handle);
             return finish(0);
+        }else if(symbol=="#414"){
+            const auto fail=[&](std::uint32_t error){last_error_=error;arg.return_to(state,0);return std::optional<std::uint32_t>{};};
+            auto pointers=std::array{arg(0),arg(1)};
+            if(pointers[0]==pointers[1])pointers[1]=0;
+            if(pointers[0] && pointers[1] && std::max(pointers[0],pointers[1])-std::min(pointers[0],pointers[1])<unit)
+                return fail(87);
+            const auto bits=static_cast<std::uint8_t>(unit*8);
+            std::array<std::optional<GuiIcon>,2> reflected;
+            for(std::size_t i=0;i<pointers.size();++i){
+                if(!pointers[i])continue;
+                const auto handle=memory.load(GuestAddress{pointers[i]},bits);
+                if(!handle)continue;
+                memory.check(GuestAddress{pointers[i]},unit,Access::Write);
+                const auto original=gui_.icons.find(handle);
+                if(original!=gui_.icons.end())reflected[i]=original->second;
+                else reflected[i]=resolve_system_cursor(gui_,handle);
+                if(!reflected[i] || !reflect_icon(*reflected[i]))return fail(1402);
+            }
+            if(!reflected[0] && !reflected[1])return fail(87);
+            // 先完成兩份影像，再發布控制代碼，任一來源無效時保留呼叫端原值。
+            allocated.reserve(reflected.size());
+            std::array<std::uint64_t,2> handles{};
+            for(std::size_t i=0;i<reflected.size();++i){
+                if(!reflected[i])continue;
+                handles[i]=store_gui_icon(std::move(*reflected[i]));
+                allocated.push_back(handles[i]);
+            }
+            for(std::size_t i=0;i<handles.size();++i)
+                if(handles[i])memory.store(GuestAddress{pointers[i]},bits,handles[i]);
+            result=1;
         }else if(symbol=="SetSystemCursor"){
             // 以 hcur 的內容取代 OCR_* 系統游標，並依文件以 DestroyCursor 銷毀 hcur；目前正使用該系統游標時立即更新。
             const auto id=d(1);const auto found=gui_.icons.find(arg(0));

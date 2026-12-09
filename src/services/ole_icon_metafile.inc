@@ -70,10 +70,24 @@ if(name=="OleMetafilePictFromIconAndLabel" || name=="OleGetIconOfFile" || name==
                 if(previous)(void)co_await service_callback::call(api("gdi32.dll","SelectObject"),{screen,previous});(void)co_await service_callback::call(api("user32.dll","ReleaseDC"),{0,screen});
             }
             const auto picture_width=std::max(icon_width,label_width),picture_height=icon_height+label_height;
+            if(picture_width<=0 || picture_height<=0 || picture_width>INT16_MAX || picture_height>INT16_MAX){
+                if(font)(void)co_await service_callback::call(api("gdi32.dll","DeleteObject"),{font});
+                co_return 0;
+            }
             const auto dc=value_of(co_await service_callback::call_value(api("gdi32.dll","CreateMetaFileW"),{0}));if(!dc){if(font)(void)co_await service_callback::call(api("gdi32.dll","DeleteObject"),{font});co_return 0;}
             const auto signed_value=[](std::int32_t v){return static_cast<std::uint64_t>(static_cast<std::uint32_t>(v));};
-            (void)co_await service_callback::call(api("gdi32.dll","SetWindowOrgEx"),{dc,0,0,0});(void)co_await service_callback::call(api("gdi32.dll","SetWindowExtEx"),{dc,signed_value(picture_width),signed_value(picture_height),0});
-            (void)co_await service_callback::call(api("user32.dll","DrawIcon"),{dc,signed_value((picture_width-icon_width)/2),0,icon});
+            // 錄製以像素為單位。播放端設定 viewport 後，WMF 的視窗範圍把像素映射到容器指定的矩形。
+            auto& recording=gui_.emf_recorders.at(dc);
+            const std::uint16_t origin[]{0,0};
+            const std::uint16_t window_extent[]{static_cast<std::uint16_t>(picture_height),static_cast<std::uint16_t>(picture_width)};
+            wmf_record(recording,0x020b,origin);
+            wmf_record(recording,0x020c,window_extent);
+            if(!co_await service_callback::call(api("user32.dll","DrawIcon"),{dc,signed_value((picture_width-icon_width)/2),0,icon})){
+                const auto discarded=value_of(co_await service_callback::call_value(api("gdi32.dll","CloseMetaFile"),{dc}));
+                if(discarded)(void)co_await service_callback::call(api("gdi32.dll","DeleteMetaFile"),{discarded});
+                if(font)(void)co_await service_callback::call(api("gdi32.dll","DeleteObject"),{font});
+                co_return 0;
+            }
             const auto comment=[&](std::string_view bytes)->service_callback::Task<bool>{const auto at=scratch.allocate(bytes.size()+1);if(!at)co_return false;
                 std::vector<std::uint8_t> data(bytes.begin(),bytes.end());data.push_back(0);m.write(GuestAddress{at},data);
                 co_return co_await service_callback::call(api("gdi32.dll","Escape"),{dc,15,data.size(),at,0})!=0;};
@@ -89,9 +103,15 @@ if(name=="OleMetafilePictFromIconAndLabel" || name=="OleGetIconOfFile" || name==
             const auto global=value_of(co_await service_callback::call_value(api("kernel32.dll","GlobalAlloc"),{0x2002,x86_?16U:24U}));
             if(!global){(void)co_await service_callback::call(api("gdi32.dll","DeleteMetaFile"),{metafile});co_return 0;}
             const auto picture=co_await service_callback::call_value(api("kernel32.dll","GlobalLock"),{global});
+            if(!picture){
+                (void)co_await service_callback::call(api("kernel32.dll","GlobalFree"),{global});
+                (void)co_await service_callback::call(api("gdi32.dll","DeleteMetaFile"),{metafile});
+                co_return 0;
+            }
             // HIMETRIC：像素 × 2540 ／ 96。
             m.store(GuestAddress{picture},32,8);m.store(GuestAddress{picture+4},32,static_cast<std::uint32_t>(picture_width*2540/96));m.store(GuestAddress{picture+8},32,static_cast<std::uint32_t>(picture_height*2540/96));
-            m.store(GuestAddress{picture+(x86_?12U:16U)},bits,metafile); // METAFILEPICT：mm、xExt、yExt、hMF（x64 對齊到 16）(void)co_await service_callback::call(api("kernel32.dll","GlobalUnlock"),{global});
+            m.store(GuestAddress{picture+(x86_?12U:16U)},bits,metafile); // hMF 在 x64 對齊到 16。
+            (void)co_await service_callback::call(api("kernel32.dll","GlobalUnlock"),{global});
             co_return global;
         };
         if(symbol=="OleMetafilePictFromIconAndLabel")

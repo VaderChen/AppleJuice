@@ -672,7 +672,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_monikers(GuestState& st
                 if(kind==mksys_file){
                     const auto path=text(me.name);const auto mode=co_await bind_mode(pbc);Guid iid{};m.read(GuestAddress{riid},iid);
                     if(storage){
-                        if(iid==iid_storage)co_return finish(co_await api("ole32.dll","StgOpenStorage",{path,0,mode,0,0,output}));
+                        if(iid==iid_storage){
+                            // BIND_OPTS 預設只有存取權限，直接模式的根儲存還需要共用模式。
+                            auto storage_mode=mode;
+                            if(!(storage_mode&0x10070U))storage_mode|=(storage_mode&3U)?0x10U:0x20U;
+                            co_return finish(co_await api("ole32.dll","StgOpenStorage",{path,0,storage_mode,0,0,output}));
+                        }
                         if(iid==iid_stream)co_return finish(co_await api("shlwapi.dll","SHCreateStreamOnFileW",{path,mode,output}));
                         co_return finish(mk_e_nostorage);
                     }

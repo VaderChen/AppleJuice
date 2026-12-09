@@ -11,7 +11,7 @@ namespace x64arm {
 std::span<const WindowsServiceDescriptor> lsa_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"secur32.dll","LsaRegisterLogonProcess",3},{"secur32.dll","LsaConnectUntrusted",1},{"secur32.dll","LsaDeregisterLogonProcess",1},
-        {"secur32.dll","LsaFreeReturnBuffer",1},{"secur32.dll","LsaLookupAuthenticationPackage",3},
+        {"secur32.dll","LsaFreeReturnBuffer",1},{"secur32.dll","LsaCallAuthenticationPackage",7,0,0,0xa},{"secur32.dll","LsaLookupAuthenticationPackage",3},
         {"secur32.dll","LsaLogonUser",14},{"secur32.dll","LsaGetLogonSessionData",2},
         {"secur32.dll","LsaEnumerateLogonSessions",2}
     };return table;
@@ -115,6 +115,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_lsa(GuestState& state,Guest
             connection();runtime_.lsa.connections.erase(arg(0));
         }else if(name=="LsaFreeReturnBuffer"){
             if(!runtime_.lsa.buffers.contains(arg(0)))throw Failure{0xc000000dU};if(!free_heap(memory,arg(0),state))throw Failure{0xc000000dU};runtime_.lsa.buffers.erase(arg(0));
+        }else if(name=="LsaCallAuthenticationPackage"){
+            // (LsaHandle, AuthenticationPackage, ProtocolSubmitBuffer, SubmitBufferLength, *ProtocolReturnBuffer, *ReturnBufferLength, *ProtocolStatus)：
+            // 唯一的內建套件（編號 0）沒有提供套件專屬訊息；輸出清為空並回 STATUS_NOT_SUPPORTED。
+            connection();if(static_cast<std::uint32_t>(arg(1)))throw Failure{0xc00000feU};if(!arg(2) || !static_cast<std::uint32_t>(arg(3)))throw Failure{0xc000000dU};
+            if(arg(4)){out(arg(4),unit);write(arg(4),0);}if(arg(5)){out(arg(5),4);write(arg(5),0,32);}if(arg(6)){out(arg(6),4);write(arg(6),0xc00000bbU,32);}
+            throw Failure{0xc00000bbU};
         }else if(name=="LsaLookupAuthenticationPackage"){
             connection();out(arg(2),4);auto text=ansi_counted(memory,arg(1),x86_);if(text.size()>127)throw Failure{0xc0000106U};for(auto& c:text)if(c>='a' && c<='z')c=static_cast<char>(c-'a'+'A');if(text!=utf16_to_utf8(package))throw Failure{0xc00000feU};write(arg(2),0,32);
         }else if(name=="LsaEnumerateLogonSessions"){

@@ -1,3 +1,4 @@
+#include "ansi_codepage.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include "sandbox_certificate_roots.hpp"
@@ -85,6 +86,19 @@ void WindowsServices::close_http_callbacks(GuestState& state,GuestMemory& memory
 }
 std::optional<std::uint32_t> WindowsServices::invoke_autoproxy(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const auto symbol=service.symbol;
+    if(symbol=="InternetInitializeAutoProxyDll" || symbol=="DeleteWpadCacheForNetworks"){
+        // WinINet 的自動代理狀態與 WinHTTP 共用同一份宿主快取（偵測結果、已下載的指令碼）。
+        // InternetInitializeAutoProxyDll(dwReserved)：重新載入代理設定，清除全部快取，下次查詢重新偵測與下載。
+        // DeleteWpadCacheForNetworks(WPAD_CACHE_DELETE)：0 清除目前網路、1 清除全部網路的 WPAD 偵測結果。
+        using namespace autoproxy;
+        const WindowsCall arg(state,memory,service);
+        const auto finish=[&](std::uint32_t error){if(error)last_error_=error;arg.return_to(state,error?0:1);return std::optional<std::uint32_t>{};};
+        const bool wpad=symbol=="DeleteWpadCacheForNetworks";const auto value=static_cast<std::uint32_t>(arg(0));
+        if(wpad && value>1)return finish(87);
+        if(!runtime_.network.external_io)return finish(50);
+        try{return finish(reset_native_autoproxy(mapping_session(),reset_service|(wpad?(value?reset_all_wpad:reset_current_wpad):reset_all)));}
+        catch(const std::bad_alloc&){return finish(8);}
+    }
     if(symbol=="WinHttpResetAutoProxy"){
         using namespace autoproxy;
         const WindowsCall arg(state,memory,service);
@@ -101,7 +115,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_autoproxy(GuestState& state
         try{return finish(reset_native_autoproxy(mapping_session(),flags));}
         catch(const std::bad_alloc&){return finish(8);}
     }
-    if(symbol!="WinHttpGetProxyForUrl" && symbol!="WinHttpDetectAutoProxyConfigUrl"){
+    if(symbol!="WinHttpGetProxyForUrl" && symbol!="WinHttpDetectAutoProxyConfigUrl" && symbol!="DetectAutoProxyUrl"){
         const WindowsCall arg(state,memory,service);const unsigned unit=x86_?4:8;const std::uint8_t bits=x86_?32:64;
         struct Error{std::uint32_t code;};std::uint64_t result=0;
         const bool setter=symbol=="WinHttpSetStatusCallback",free_result=symbol.starts_with("WinHttpFreeProxyResult");
@@ -186,17 +200,22 @@ std::optional<std::uint32_t> WindowsServices::invoke_autoproxy(GuestState& state
         catch(const std::bad_alloc&){fail(8);}
         arg.return_to(state,result);return std::nullopt;
     }
-    const WindowsCall arg(state,memory,service);const bool discover=service.symbol=="WinHttpDetectAutoProxyConfigUrl";
+    // DetectAutoProxyUrl(pszAutoProxyUrl, cchAutoProxyUrl, dwDetectFlags)：WinINet 的 WPAD 偵測，結果以 ANSI 寫入呼叫端緩衝區
+    // （PROXY_AUTO_DETECT_TYPE_DHCP 1、DNS_A 2，與 WinHTTP 的偵測旗標相同）。
+    const WindowsCall arg(state,memory,service);const bool inet_detect=service.symbol=="DetectAutoProxyUrl";
+    const bool discover=service.symbol=="WinHttpDetectAutoProxyConfigUrl" || inet_detect;
     const auto token=UINT64_MAX-threads_.current;const unsigned unit=x86_?4:8;const std::uint8_t bits=x86_?32:64;std::uint64_t result=0,allocated=0;
     struct Error {std::uint32_t code;};
     const auto text=[&](std::uint64_t at){return utf16_to_utf8(read_utf16(memory,GuestAddress{at}));};
     const auto allocate=[&](const std::string& text){const auto bytes=utf16_bytes(utf8_to_utf16(text));const auto pointer=allocate_heap(memory,bytes.size());if(!pointer)throw Error{8};try{memory.write(GuestAddress{pointer},bytes);gui_.global_memory.emplace(pointer,GuiGlobalMemory{pointer,bytes.size(),0,0,false});}catch(...){free_heap(memory,pointer,state);throw;}return pointer;};
     try{
-        const auto output=arg(discover?1:3);if(!output)throw Error{87};memory.check(GuestAddress{output},discover?unit:3*unit,Access::Write);
+        const auto output=arg(inet_detect?0:discover?1:3);if(!output)throw Error{87};
+        const auto capacity=inet_detect?static_cast<std::uint32_t>(arg(1)):0U;if(inet_detect && !capacity)throw Error{87};
+        memory.check(GuestAddress{output},inet_detect?capacity:discover?unit:3*unit,Access::Write);
         auto pending=autoproxy_.find(token);
         if(pending==autoproxy_.end()){
             AutoProxyInput input;input.discovery_only=discover;
-            if(discover){input.detect_flags=static_cast<std::uint32_t>(arg(0));if(!input.detect_flags || (input.detect_flags&~3U))throw Error{87};memory.store(GuestAddress{output},bits,0);}
+            if(discover){input.detect_flags=static_cast<std::uint32_t>(arg(inet_detect?2:0));if(!input.detect_flags || (input.detect_flags&~3U))throw Error{87};memory.store(GuestAddress{output},inet_detect?8:bits,0);}
             else{
                 const auto session=runtime_.http.handles.find(arg(0));if(session==runtime_.http.handles.end())throw Error{6};if(session->second.kind!=HttpHandle::Kind::Session)throw Error{12018};
                 if(!arg(1) || !arg(2))throw Error{87};memory.check(GuestAddress{arg(2)},x86_?24:32,Access::Read);
@@ -221,6 +240,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_autoproxy(GuestState& state
         }
         auto proxy=pending->second.task->take();autoproxy_.erase(pending);if(proxy.error)throw Error{proxy.error};
         if(!discover && proxy.proxy.empty() && !proxy.entries.empty() && std::all_of(proxy.entries.begin(),proxy.entries.end(),[](const auto& entry){return entry.proxy;}))throw Error{12178};
+        if(inet_detect){
+            auto bytes=utf16_to_ansi(utf8_to_utf16(proxy.script_url));if(bytes.empty())throw Error{12180};
+            if(bytes.size()+1>capacity)throw Error{122};
+            bytes.push_back(0);memory.write(GuestAddress{output},std::span(reinterpret_cast<const std::uint8_t*>(bytes.data()),bytes.size()));
+            arg.return_to(state,1);return std::nullopt;
+        }
         const auto pointer=discover?allocate(proxy.script_url):proxy.proxy.empty()?0:allocate(proxy.proxy);allocated=pointer;
         if(discover)memory.store(GuestAddress{output},bits,pointer);
         else{memory.write(GuestAddress{output},std::vector<std::uint8_t>(3*unit));memory.store(GuestAddress{output},32,pointer?3:1);memory.store(GuestAddress{output+unit},bits,pointer);}

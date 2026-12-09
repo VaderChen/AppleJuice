@@ -1,4 +1,5 @@
 #include "ansi_codepage.hpp"
+#include "gui_edit_word_break.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_gui_abi.hpp"
 #include "x64arm/windows_calendar.hpp"
@@ -21,6 +22,7 @@ bool WindowsServices::begin_gui_control(GuestState& state,GuestMemory& memory,co
     const auto window=gui_.windows.find(message.window);
     if(window==gui_.windows.end())return false;
     const auto& cls=gui_control_class(window->second);
+    if(cls==u"edit" && edit_word_arrow(message) && begin_edit_word_break(state,memory,message))return true;
     if(cls==u"scrollbar"){
         const auto msg=message.message;
         if(msg==0xe3){

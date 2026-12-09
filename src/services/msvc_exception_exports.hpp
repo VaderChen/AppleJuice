@@ -6,6 +6,12 @@
 #include <string_view>
 
 namespace x64arm::detail {
+inline constexpr std::string_view thread_lock_throw="?_Throw_lock_error@threads@stdext@@YAXXZ";
+inline constexpr std::string_view thread_resource_throw="?_Throw_resource_error@threads@stdext@@YAXXZ";
+inline constexpr bool thread_exception_throw(std::string_view symbol){
+    return symbol==thread_lock_throw || symbol==thread_resource_throw;
+}
+
 enum class MsvcExceptionOperation {
     Default, DefaultClosure, BorrowMessage, IndirectMessage, Message, Copy,
     StringMessage, Assign, What, StringWhat, Destroy, ScalarDelete, VectorDelete, Raise, Vtable,

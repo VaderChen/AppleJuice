@@ -1,7 +1,10 @@
 #include "ansi_codepage.hpp"
+#include "gui_edit_word_break.hpp"
+#include "service_callback_task.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include <algorithm>
+#include <bit>
 
 namespace x64arm {
 namespace {
@@ -16,10 +19,13 @@ std::uint32_t edit_position(std::u16string_view text,std::uint32_t position,bool
         if(count>position-bytes)break;bytes+=count;index+=pair?2:1;
     }return index;
 }
-EditLines edit_lines(const GuiWindow& window,std::uint64_t handle,NativeGui* native,const GuiFont& font){
+EditLines edit_lines(const GuiWindow& window,std::uint64_t handle,NativeGui* native,const GuiFont& font,bool path=false){
     const auto& text=window.title;const auto length=static_cast<std::uint32_t>(text.size());
     if(!(window.style&4U))return {{0,length}};
-    if(native)if(auto lines=native->text_line_ranges(handle))return *lines;
+    if(native && !path){
+        if(auto lines=native->text_line_ranges(handle);lines && !lines->empty() &&
+           std::ranges::all_of(*lines,[&](const auto& line){return line[0]<=line[1] && line[1]<=length;}))return *lines;
+    }
     const auto metrics=native?native->font_metrics(font).value_or(fallback_font_metrics(font)):fallback_font_metrics(font);
     const auto cell=std::max(1,metrics.average_width);const auto width=std::max<std::int64_t>(1,static_cast<std::int64_t>(window.width)-10);
     const bool wrap=!(window.style&(0x80U|0x100000U));EditLines lines;std::uint32_t begin=0;
@@ -32,7 +38,8 @@ EditLines edit_lines(const GuiWindow& window,std::uint64_t handle,NativeGui* nat
             while(index<hard_end){const auto c=text[index];const bool pair=c>=0xd800 && c<=0xdbff && index+1<hard_end && text[index+1]>=0xdc00 && text[index+1]<=0xdfff;
                 const auto advance=c==u'\t'?cell*8-used%(cell*8):(pair || (c>=0x2e80 && c<=0xa4cf) || c>=0xff01)?cell*2:cell;
                 if(used+advance>width && index>first)break;used+=advance;index+=pair?2:1;
-                if(c==u' ' || c==u'\t' || c==u'-' || (c>=0x2e80 && c<=0xa4cf))last_break=index;
+                const bool boundary=path?edit_path_delimiter(c):c==u' ' || c==u'\t' || c==u'-' || (c>=0x2e80 && c<=0xa4cf);
+                if(boundary)last_break=index;
             }
             if(index<hard_end && last_break>first)index=last_break;
             lines.push_back({first,index});first=index;
@@ -40,9 +47,91 @@ EditLines edit_lines(const GuiWindow& window,std::uint64_t handle,NativeGui* nat
         if(hard_end==length)break;begin=hard_end+1;if(text[hard_end]==u'\r' && begin<length && text[begin]==u'\n')++begin;
     }return lines;
 }
+struct EditWordMove {
+    std::uint32_t start{},end{},cursor{};
+    std::optional<std::uint32_t> adjacent{};
+};
+EditWordMove edit_word_position(const EditLines& lines,std::uint32_t cursor,bool left){
+    std::size_t index=0;
+    while(index+1<lines.size() && lines[index+1][0]<=cursor)++index;
+    const auto [start,end]=lines[index];
+    EditWordMove result{start,end,std::clamp(cursor,start,end),{}};
+    if(left && result.cursor==start)result.adjacent=index?lines[index-1][1]:start;
+    if(!left && result.cursor==end)result.adjacent=index+1<lines.size()?lines[index+1][0]:end;
+    return result;
+}
+std::uint32_t edit_default_word_boundary(std::u16string_view line,std::uint32_t cursor,bool left){
+    constexpr std::u16string_view whitespace=u" \t\r\n";
+    if(left){
+        while(cursor && whitespace.find(line[cursor-1])!=whitespace.npos)--cursor;
+        while(cursor && whitespace.find(line[cursor-1])==whitespace.npos)--cursor;
+    }else{
+        while(cursor<line.size() && whitespace.find(line[cursor])==whitespace.npos)++cursor;
+        while(cursor<line.size() && whitespace.find(line[cursor])!=whitespace.npos)++cursor;
+    }
+    return cursor;
+}
+}
+bool WindowsServices::begin_edit_word_break(GuestState& state,GuestMemory& memory,const GuiMessage& message){
+    const auto& keys=threads_.input_queue(threads_.current).keys;
+    if(!(keys[17]&0x80U))return false;
+    const auto& window=gui_.windows.at(message.window);
+    const auto procedure=edit_word_break_procedure(window);
+    if(!procedure || procedure==resolve(edit_word_break_family,edit_path_word_break_symbol).value)return false;
+    const bool left=message.wparam==0x25,extend=keys[16]&0x80U;
+    const auto text=window.title;
+    const auto start=window.edit_start,end=window.edit_end;
+    const auto range=edit_word_position(edit_lines(window,message.window,native_gui_.get(),gui_font(gui_,window.font)),end,left);
+    if(range.adjacent){
+        auto& current=gui_.windows.at(message.window);
+        if(!extend)current.edit_start=*range.adjacent;
+        current.edit_end=*range.adjacent;
+        present_gui(message.window);
+        complete_call(state,memory,0);
+        return true;
+    }
+    (void)nested_continuation(state,memory,"EDIT word break",
+        [this,handle=message.window,procedure,left,extend,start,end,range,wide=window.unicode,text]
+        (GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+            const auto line=std::u16string_view(text).substr(range.start,range.end-range.start);
+            const auto cursor=range.cursor-range.start;
+            const auto offset=left?cursor:cursor+1;
+            const auto ansi=wide?std::string{}:utf16_to_ansi(line);
+            const auto count=wide?line.size():ansi.size();
+            const auto position=wide?offset:utf16_to_ansi(line.substr(0,offset)).size();
+            GuestScratch scratch(*this,m,s);
+            const auto buffer=scratch.allocate((count+1)*(wide?2:1));
+            if(wide)m.write(GuestAddress{buffer},utf16_bytes(line));
+            else m.write(GuestAddress{buffer},std::span(reinterpret_cast<const std::uint8_t*>(ansi.c_str()),ansi.size()+1));
+            const auto answer=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(co_await service_callback::call(
+                procedure,{buffer,position,count,left?word_break_left:word_break_right})));
+            const auto result=static_cast<std::size_t>(std::clamp<std::int64_t>(answer,0,static_cast<std::int64_t>(count)));
+            const auto units=wide?result:ansi_to_utf16_lossy(std::string_view(ansi).substr(0,ansi_prefix_length(ansi,result))).size();
+            if(const auto found=gui_.windows.find(handle);found!=gui_.windows.end()){
+                auto& current=found->second;
+                if(current.title==text && current.edit_start==start && current.edit_end==end && edit_word_break_procedure(current)==procedure){
+                    const auto cursor_result=range.start+static_cast<std::uint32_t>(units);
+                    if(!extend)current.edit_start=cursor_result;
+                    current.edit_end=cursor_result;
+                    present_gui(handle);
+                }
+            }
+            complete_call(s,m,0);
+            co_return std::nullopt;
+        });
+    return true;
 }
 std::optional<std::uint64_t> WindowsServices::gui_edit_input(GuestMemory& memory,const GuiMessage& message,bool wide){
     auto& window=gui_.windows.at(message.window);const auto code=message.message;
+    if(code==edit_get_word_break_proc)return edit_word_break_procedure(window);
+    if(code==edit_set_word_break_proc){
+        if(edit_word_break_procedure(window)==message.lparam)return 0;
+        if(message.lparam)window.properties[edit_word_break_property].value=message.lparam;
+        else window.properties.erase(edit_word_break_property);
+        // 原生單行和多行控制項皆須同步回呼，鍵盤導覽才會交回客體。
+        present_gui(message.window);
+        return 0;
+    }
     if(window.control_class.starts_with(u"richedit")){
         if(code==0x435){window.text_limit=message.lparam?static_cast<std::uint32_t>(message.lparam):65536U;return 0;}
         if(code==0x445){const auto previous=window.rich_event_mask;window.rich_event_mask=static_cast<std::uint32_t>(message.lparam);return previous;}
@@ -53,6 +142,10 @@ std::optional<std::uint64_t> WindowsServices::gui_edit_input(GuestMemory& memory
     const auto notify=[&](unsigned event){if(gui_.windows.contains(window.parent))enqueue_gui_message({window.parent,(std::uint64_t{event}<<16)|(window.id&65535U),message.window,0x111});};
     const auto previous=[&](unsigned at){if(at && at>1 && window.title[at-1]>=0xdc00 && window.title[at-1]<=0xdfff && window.title[at-2]>=0xd800 && window.title[at-2]<=0xdbff)return at-2;return at?at-1:0;};
     const auto following=[&](unsigned at){if(at<length && at+1<length && window.title[at]>=0xd800 && window.title[at]<=0xdbff && window.title[at+1]>=0xdc00 && window.title[at+1]<=0xdfff)return at+2;return std::min(at+1,length);};
+    const auto path_words=[&]{
+        const auto procedure=edit_word_break_procedure(window);
+        return procedure && procedure==resolve(edit_word_break_family,edit_path_word_break_symbol).value;
+    };
     const auto replace=[&](std::u16string text,bool undo){
         if(!window.enabled || (window.style&0x800U))return;
         const auto first=std::min(start,end),last=std::max(start,end);const auto retained=length-(last-first);
@@ -83,7 +176,7 @@ std::optional<std::uint64_t> WindowsServices::gui_edit_input(GuestMemory& memory
         const auto first=position(std::min(start,end)),last=position(std::max(start,end));if(message.wparam)memory.store(GuestAddress{message.wparam},32,first);if(message.lparam)memory.store(GuestAddress{message.lparam},32,last);return first>65535 || last>65535?UINT32_MAX:first|(last<<16);}
     if(code==0xb1){const auto first=static_cast<std::uint32_t>(message.wparam),last=static_cast<std::uint32_t>(message.lparam);if(first==UINT32_MAX)start=end;else {start=position(first,true);end=position(last,true);}present_gui(message.window);return 0;}
     if(code==0xba || code==0xbb || code==0xc1 || code==0xc4 || code==0xc9){
-        const auto lines=edit_lines(window,message.window,native_gui_.get(),gui_font(gui_,window.font));
+        const auto lines=edit_lines(window,message.window,native_gui_.get(),gui_font(gui_,window.font),path_words());
         const auto line_at=[&](std::uint32_t at){std::size_t index=0;while(index+1<lines.size() && lines[index+1][0]<=at)++index;return index;};
         const auto parameter=static_cast<std::uint32_t>(message.wparam);
         if(code==0xba)return lines.size();
@@ -116,7 +209,25 @@ std::optional<std::uint64_t> WindowsServices::gui_edit_input(GuestMemory& memory
     if(code==0x303){replace({},true);return 0;}
     if(code==0xc){start=end=0;window.edit_undo.reset();window.edit_modified=false;return std::nullopt;}
     if(code==0x100){
-        const auto key=static_cast<unsigned>(message.wparam);const bool shift=threads_.input_queue(threads_.current).keys[16]&0x80U;
+        const auto key=static_cast<unsigned>(message.wparam);const auto& keys=threads_.input_queue(threads_.current).keys;
+        const bool shift=keys[16]&0x80U;
+        if(edit_word_arrow(message) && (keys[17]&0x80U)){
+            const bool left=key==0x25,path=path_words();
+            const auto range=edit_word_position(edit_lines(window,message.window,native_gui_.get(),gui_font(gui_,window.font),path),end,left);
+            auto at=range.adjacent.value_or(range.cursor);
+            if(!range.adjacent){
+                const auto line=std::u16string_view(window.title).substr(range.start,range.end-range.start);
+                const auto cursor=range.cursor-range.start;
+                if(path){
+                    const auto probe=left?previous(range.cursor)-range.start:following(range.cursor)-range.start;
+                    const auto boundary=edit_path_word_break(static_cast<std::int32_t>(probe),static_cast<std::int32_t>(line.size()),
+                        left?word_break_left:word_break_right,[&](std::int32_t index){return line[static_cast<std::size_t>(index)];});
+                    at=range.start+static_cast<std::uint32_t>(boundary);
+                }else at=range.start+edit_default_word_boundary(line,cursor,left);
+            }
+            if(!shift)start=at;
+            end=at;present_gui(message.window);return 0;
+        }
         if(key==0x2e){if(start==end)end=following(end);replace({},true);return 0;}
         if(key==0x25 || key==0x27 || key==0x24 || key==0x23){unsigned at=end;
             if(key==0x24)at=0;else if(key==0x23)at=length;else if(start!=end && !shift)at=key==0x25?std::min(start,end):std::max(start,end);else at=key==0x25?previous(end):following(end);

@@ -90,8 +90,11 @@ inline HttpResult fetch_native_http(HttpInput input,std::chrono::steady_clock::t
     if(!request->wait_until(deadline)){request->cancel();failed.error=12002;return failed;}
     return request->take();
 }
+// WinINet FTP／Gopher handle 的協定狀態（控制連線、目錄項目、傳輸），定義在 windows_http.cpp。
+struct InternetProtocolState;
 struct HttpHandle {
-    enum class Kind {Session,Connection,Request,Resolver,Probe,WebSocket} kind{Kind::Session};
+    // Ftp*／Gopher* 依 INTERNET_HANDLE_TYPE：CONNECT_FTP、FTP_FIND、FTP_FILE、CONNECT_GOPHER、GOPHER_FIND、GOPHER_FILE。
+    enum class Kind {Session,Connection,Request,Resolver,Probe,WebSocket,FtpConnection,FtpFind,FtpFile,GopherConnection,GopherFind,GopherFile} kind{Kind::Session};
     std::uint64_t parent{},context{};
     std::uint64_t callback{};
     std::uint32_t callback_flags{};
@@ -115,6 +118,7 @@ struct HttpHandle {
     // 每個客體執行緒進行中的 WebSocket 操作：{種類(1 收、2 送、3 關閉、4 shutdown), 送出序號, 期限(steady ns)}；
     // 重新進入時沿用同一筆，避免重送訊框。
     std::map<std::uint64_t,std::array<std::uint64_t,3>> websocket_operations;
+    std::shared_ptr<InternetProtocolState> protocol;
     bool operator==(const HttpHandle&) const = default;
 };
 // WinINet Cookie（RFC 6265）：domain 小寫且無前導點；expires 為 FILETIME，0 表示 session Cookie。

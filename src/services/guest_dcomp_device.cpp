@@ -16,6 +16,8 @@ constexpr GUID iid_surface{0xbb8a4953,0x2c99,0x4f5a,{0x96,0xf5,0x48,0x19,0x02,0x
 constexpr GUID iid_visual{0x4d93059d,0x097b,0x4651,{0x9a,0x60,0xf0,0xf2,0x51,0x16,0xe2,0xf3}};
 constexpr GUID iid_private_visual{0xbf85844e,0x9264,0x43c0,{0xb4,0x3a,0x36,0xd9,0xd1,0x36,0x59,0x42}};
 constexpr GUID iid_private_surface{0x6b482fd7,0x50b8,0x44c0,{0x96,0xfd,0x03,0xb2,0xc6,0x22,0x41,0x73}};
+// 合成交換鏈與視窗的直接繫結（宿主 DXGI 交換鏈的私有資料；值為 HWND，清空即解除）。
+constexpr GUID guid_window_binding{0x8f1d2c6a,0x53b7,0x4e19,{0xa4,0x0d,0x6b,0x3e,0x91,0x7c,0x25,0xd8}};
 constexpr HRESULT drawing_active=static_cast<HRESULT>(0x88980801);
 constexpr HRESULT surface_not_being_rendered=static_cast<HRESULT>(0x88980802);
 constexpr HRESULT window_already_composed=static_cast<HRESULT>(0x88980800);
@@ -412,6 +414,8 @@ class Visual final:public IDCompositionVisual2 {
 public:
     Reference<Device> owner;
     Reference<Surface> content;
+    Reference<IDXGISwapChain1> chain; // 內容為 CreateSwapChainForComposition 的交換鏈時使用，與 content 互斥。
+    Reference<Backend> chain_backend;
     Visual *first{},*last{},*parent{},*previous{},*next{};
     Target *root{};
     Matrix transform;
@@ -475,13 +479,23 @@ public:
     }
     HRESULT STDMETHODCALLTYPE SetContent(IUnknown *value) override{
         Lock lock(owner->mutex);
-        if(!value){content.reset();return S_OK;}
+        if(!value){content.reset();chain.reset();chain_backend.reset();return S_OK;}
         IDCompositionSurface *surface=nullptr;
-        if(FAILED(value->QueryInterface(iid_private_surface,reinterpret_cast<void **>(&surface))))return E_NOINTERFACE;
-        Reference<Surface> replacement;
-        *replacement.put()=static_cast<Surface *>(surface);
-        if(replacement->owner.get()!=owner.get())return E_INVALIDARG;
-        content=replacement;return S_OK;
+        if(SUCCEEDED(value->QueryInterface(iid_private_surface,reinterpret_cast<void **>(&surface)))){
+            Reference<Surface> replacement;
+            *replacement.put()=static_cast<Surface *>(surface);
+            if(replacement->owner.get()!=owner.get())return E_INVALIDARG;
+            chain.reset();chain_backend.reset();
+            content=replacement;return S_OK;
+        }
+        Reference<IDXGISwapChain1> swap;
+        if(FAILED(value->QueryInterface(__uuidof(IDXGISwapChain1),reinterpret_cast<void **>(swap.put()))))return E_NOINTERFACE;
+        Reference<ID3D11Device> device;
+        Reference<Backend> graphics;
+        HRESULT hr=swap->GetDevice(__uuidof(ID3D11Device),reinterpret_cast<void **>(device.put()));
+        if(SUCCEEDED(hr))hr=backend_for(device.get(),graphics.put());
+        if(FAILED(hr) || !graphics)return E_INVALIDARG;
+        content.reset();chain=swap;chain_backend=graphics;return S_OK;
     }
     HRESULT STDMETHODCALLTYPE AddVisual(IDCompositionVisual *value,BOOL above,IDCompositionVisual *reference) override{
         Reference<Visual> child,relative;
@@ -544,17 +558,18 @@ static RECT transformed_clip(const D2D_RECT_F& clip,const Matrix& transform,cons
             coordinate(r,current.left,current.right),coordinate(b,current.top,current.bottom)};
 }
 
-static HRESULT draw_surface(DrawState& draw,const Surface& surface,const Matrix& transform,const RECT& clip,bool linear) {
-    if(!surface.image)return S_OK;
-    if(surface.backend->d3d.get()!=draw.backend->d3d.get())return DXGI_ERROR_INVALID_CALL;
+static HRESULT draw_image(DrawState& draw,ID3D11Texture2D *image,Backend *owner,UINT image_width,UINT image_height,bool ignore_alpha,
+                          const Matrix& transform,const RECT& clip,bool linear) {
+    if(!image)return S_OK;
+    if(owner->d3d.get()!=draw.backend->d3d.get())return DXGI_ERROR_INVALID_CALL;
     Vertex quad[6];
     static constexpr float coordinates[6][2]={{0,0},{0,1},{1,0},{1,0},{0,1},{1,1}};
     for(unsigned i=0;i<6;++i){
         const float u=coordinates[i][0],v=coordinates[i][1];
-        const auto p=transform.apply(u*surface.width,v*surface.height);
+        const auto p=transform.apply(u*image_width,v*image_height);
         if(!finite(p.x) || !finite(p.y))return E_INVALIDARG;
         quad[i]={2.0f*(p.x/draw.width)-1.0f,1.0f-2.0f*(p.y/draw.height),u,v,
-                 surface.alpha==DXGI_ALPHA_MODE_IGNORE?0.0f:1.0f};
+                 ignore_alpha?0.0f:1.0f};
     }
     D3D11_BUFFER_DESC desc{};
     desc.ByteWidth=sizeof(quad);desc.Usage=D3D11_USAGE_IMMUTABLE;desc.BindFlags=D3D11_BIND_VERTEX_BUFFER;
@@ -563,7 +578,7 @@ static HRESULT draw_surface(DrawState& draw,const Surface& surface,const Matrix&
     HRESULT hr=draw.backend->d3d->CreateBuffer(&desc,&vertices,buffer.put());
     if(FAILED(hr))return hr;
     Reference<ID3D11ShaderResourceView> source;
-    hr=draw.backend->d3d->CreateShaderResourceView(surface.image.get(),nullptr,source.put());
+    hr=draw.backend->d3d->CreateShaderResourceView(image,nullptr,source.put());
     if(FAILED(hr))return hr;
     auto *ctx=draw.context;
     const UINT stride=sizeof(Vertex),offset=0;
@@ -576,6 +591,20 @@ static HRESULT draw_surface(DrawState& draw,const Surface& surface,const Matrix&
     ctx->RSSetScissorRects(1,&clip);
     ctx->Draw(6,0);
     return S_OK;
+}
+static HRESULT draw_surface(DrawState& draw,const Surface& surface,const Matrix& transform,const RECT& clip,bool linear) {
+    return draw_image(draw,surface.image.get(),surface.backend.get(),surface.width,surface.height,
+                      surface.alpha==DXGI_ALPHA_MODE_IGNORE,transform,clip,linear);
+}
+// 交換鏈內容：取目前的後方緩衝（宿主在 Present 後仍保留最新畫面於 0 號緩衝）。
+static HRESULT draw_chain(DrawState& draw,IDXGISwapChain1 *chain,Backend *owner,const Matrix& transform,const RECT& clip,bool linear) {
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    HRESULT hr=chain->GetDesc1(&desc);
+    if(FAILED(hr))return hr;
+    Reference<ID3D11Texture2D> image;
+    hr=chain->GetBuffer(0,__uuidof(ID3D11Texture2D),reinterpret_cast<void **>(image.put()));
+    if(FAILED(hr))return hr;
+    return draw_image(draw,image.get(),owner,desc.Width,desc.Height,desc.AlphaMode==DXGI_ALPHA_MODE_IGNORE,transform,clip,linear);
 }
 
 static HRESULT draw_tree(DrawState& draw,const Visual& visual,const Matrix& parent,RECT clip,bool inherited_linear,unsigned depth) {
@@ -596,6 +625,10 @@ static HRESULT draw_tree(DrawState& draw,const Visual& visual,const Matrix& pare
         const HRESULT hr=draw_surface(draw,*visual.content.get(),world,clip,linear);
         if(FAILED(hr))return hr;
     }
+    if(visual.chain){
+        const HRESULT hr=draw_chain(draw,visual.chain.get(),visual.chain_backend.get(),world,clip,linear);
+        if(FAILED(hr))return hr;
+    }
     for(auto *child=visual.first;child;child=child->next){
         const HRESULT hr=draw_tree(draw,*child,world,clip,linear,depth+1);
         if(FAILED(hr))return hr;
@@ -610,11 +643,37 @@ static HRESULT select_backend(const Visual& visual,Backend **out,unsigned depth,
         if(*out && (*out)->d3d.get()!=backend->d3d.get())return DXGI_ERROR_INVALID_CALL;
         if(!*out)*out=backend;
     }
+    if(visual.chain){
+        auto *backend=visual.chain_backend.get();
+        if(*out && (*out)->d3d.get()!=backend->d3d.get())return DXGI_ERROR_INVALID_CALL;
+        if(!*out)*out=backend;
+    }
     for(auto *child=visual.first;child;child=child->next){
         const HRESULT hr=select_backend(*child,out,depth+1,count);
         if(FAILED(hr))return hr;
     }
     return S_OK;
+}
+
+// 整棵樹只有一個內容、它是交換鏈、未經變換且未被裁切時，交換鏈可直接繫結到視窗：之後每次 Present 即時顯示，
+// 不必等下一次 Commit 重新合成。
+struct DirectScan {IDXGISwapChain1 *chain{};unsigned contents{};bool exact{true};};
+static void scan_direct(DirectScan& scan,const Visual& visual,const Matrix& parent,RECT clip,const RECT& full,unsigned depth) {
+    if(depth>max_tree_depth){scan.exact=false;return;}
+    const Matrix offset{1,0,0,1,visual.offset_x,visual.offset_y};
+    const Matrix world=visual.transform.then(offset).then(parent);
+    if(!world.valid()){scan.exact=false;return;}
+    if(visual.has_clip){
+        if(!world.aligned()){scan.exact=false;return;}
+        clip=transformed_clip(visual.clip,world,clip);
+    }
+    if(visual.content && visual.content->image)++scan.contents;
+    if(visual.chain){
+        ++scan.contents;scan.chain=visual.chain.get();
+        if(world.a!=1 || world.b!=0 || world.c!=0 || world.d!=1 || world.x!=0 || world.y!=0 ||
+           clip.left!=full.left || clip.top!=full.top || clip.right!=full.right || clip.bottom!=full.bottom)scan.exact=false;
+    }
+    for(auto *child=visual.first;child;child=child->next)scan_direct(scan,*child,world,clip,full,depth+1);
 }
 
 SRWLOCK target_lock=SRWLOCK_INIT;
@@ -623,6 +682,7 @@ class Target final:public IDCompositionTarget {
     Lifetime life_;
     Reference<Backend> renderer_;
     Reference<IDXGISwapChain1> swap_;
+    Reference<IDXGISwapChain1> direct_; // 直接繫結到視窗的內容交換鏈；此時不建立自己的合成交換鏈。
     Reference<ID3D11Query> fence_;
     UINT width_{},height_{};
     bool prepared_{},pending_{};
@@ -635,6 +695,7 @@ public:
     Target(Device *owner,HWND window,BOOL topmost):owner(owner),window(window),topmost(topmost){}
     ~Target(){
         Lock lock(owner->mutex);
+        if(direct_)direct_->SetPrivateData(guid_window_binding,0,nullptr);
         if(root)root->root=nullptr;
         for(auto **at=&owner->targets;*at;at=&(*at)->next)if(*at==this){*at=next;break;}
         AcquireSRWLockExclusive(&target_lock);
@@ -679,6 +740,28 @@ public:
         const UINT w=static_cast<UINT>(client.right-client.left),h=static_cast<UINT>(client.bottom-client.top);
         if(!w || !h)return S_OK;
         if(!valid_dimension(w,h))return E_INVALIDARG;
+        IDXGISwapChain1 *candidate=nullptr;
+        if(root){
+            DirectScan scan;
+            const RECT full{0,0,static_cast<LONG>(w),static_cast<LONG>(h)};
+            scan_direct(scan,*root.get(),{},full,full,1);
+            DXGI_SWAP_CHAIN_DESC1 desc{};
+            if(scan.exact && scan.contents==1 && scan.chain && SUCCEEDED(scan.chain->GetDesc1(&desc)) &&
+               desc.Width==w && desc.Height==h)candidate=scan.chain;
+        }
+        if(direct_.get()!=candidate){
+            if(direct_){direct_->SetPrivateData(guid_window_binding,0,nullptr);direct_.reset();}
+            if(candidate){
+                const HRESULT waited=wait();
+                if(FAILED(waited))return waited;
+                fence_.reset();swap_.reset();renderer_.reset();
+                if(SUCCEEDED(candidate->SetPrivateData(guid_window_binding,sizeof(window),&window))){
+                    direct_.reset(candidate);
+                    candidate->Present(0,0); // 繫結前已呈現的畫面立即顯示。
+                }
+            }
+        }
+        if(direct_)return S_OK;
         Backend *backend=owner->backend.get();
         unsigned visited=0;
         if(root){

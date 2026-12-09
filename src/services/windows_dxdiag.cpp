@@ -202,7 +202,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_dxdiag(GuestState& state,Gu
                     display.text(u"szDedicatedMemoryEnglish",std::u16string(u"0 MB"));display.text(u"szSharedMemoryEnglish",dx_format("%llu MB",mib(shared)));
                     display.number(u"dwWidth",mode[0]);display.number(u"dwHeight",mode[1]);display.number(u"dwBpp",mode[2]);display.number(u"dwRefreshRate",mode[3]);
                     display.text(u"szDriverName",std::u16string(display_identity::provider));display.text(u"szDriverVersion",std::u16string(display_identity::version));
-                    display.text(u"szVendorId",dx_format("0x%04X",display_identity::vendor_id));display.text(u"szDeviceId",std::u16string(u"0x0000"));
+                    display.text(u"szVendorId",dx_format("0x%04X",display_identity::reported_vendor_id()));display.text(u"szDeviceId",std::u16string(u"0x0000"));
                     display.text(u"szSubSysId",std::u16string(u"0x00000000"));display.text(u"szRevisionId",std::u16string(u"0x0000"));
                     display.text(u"szKeyDeviceID",u"Enum\\"+std::u16string(display_identity::adapter_hardware_id));
                     display.number(u"dwDDIVersion",12);display.flag(u"bDriverSigned",true);display.flag(u"bDriverBeta",false);display.flag(u"bDriverDebug",false);

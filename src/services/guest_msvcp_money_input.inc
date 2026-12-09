@@ -1,5 +1,5 @@
 // 使用原串流的前瞻與取字入口；_Getmfld 的兩個參照保留其客體快取及 VC8 容器指標。
-CELL money_input_scope{},money_buffer_read[2][2][2]{},money_strings[2][2][4]{};
+CELL money_input_scope{},money_buffer_read[3][2][2]{},money_strings[3][2][4]{};
 CELL money_parse[5]{},money_errno{},money_narrow{};
 struct MoneyInput : Field {
     void *first,*last,*target;
@@ -33,17 +33,18 @@ template<class Unit> struct MoneyReader {
     Read peek,take;
     Punct* classification{};
     View<Unit> sign{};
+    Unit atoms[sizeof(money_atoms)]{};
     bool negative{};
     static Cursor& cursor(void* object,unsigned version){
         return *reinterpret_cast<Cursor*>(static_cast<unsigned char*>(object)+(version==80?sizeof(Word):0));
     }
     MoneyReader(MoneyInput& field,Punct* facet):f(field),punct(facet),
         head(cursor(f.first,f.version)),tail(cursor(f.last,f.version)),
-        peek(reinterpret_cast<Read>(money_buffer_read[f.version!=60][sizeof(Unit)!=1][0])),
-        take(reinterpret_cast<Read>(money_buffer_read[f.version!=60][sizeof(Unit)!=1][1])){}
+        peek(reinterpret_cast<Read>(money_buffer_read[money_row(f.version)][sizeof(Unit)!=1][0])),
+        take(reinterpret_cast<Read>(money_buffer_read[money_row(f.version)][sizeof(Unit)!=1][1])){}
     bool more(){head.refresh(peek);tail.refresh(peek);return bool(head.stream)!=bool(tail.stream);}
     void advance(){head.advance(take);}
-    template<class Char> Word routine(StringMethod m)const{return money_strings[f.version!=60][sizeof(Char)!=1][m];}
+    template<class Char> Word routine(StringMethod m)const{return money_strings[money_row(f.version)][sizeof(Char)!=1][m];}
     template<class Char> void init(void* object){
         reinterpret_cast<void* (MEMBER *)(void*,Word)>(routine<Char>(Initialize))(object,0);
     }
@@ -66,19 +67,26 @@ template<class Unit> struct MoneyReader {
     bool space(Unit c)const{
         if constexpr(sizeof(Unit)==1){
             if(!classification)return c==' ' || (c>=9 && c<=13);
+            if(f.version>=120){
+                const auto* masks=reinterpret_cast<const unsigned short* const*>(classification)[3];
+                return (masks[c]&8)!=0;
+            }
             return reinterpret_cast<bool (MEMBER *)(Punct*,short,char)>(money_byte_is)(classification,8,static_cast<char>(c));
         }else{
             using Is=bool (MEMBER *)(Punct*,short,Wide);
-            auto method=classification?reinterpret_cast<Is>(classification->table[2]):reinterpret_cast<Is>(money_default_wide_is);
+            auto method=classification?reinterpret_cast<Is>(classification->table[f.version>=120?4:2]):reinterpret_cast<Is>(money_default_wide_is);
             return method(classification,8,c);
         }
     }
-    bool digit(Unit c)const{return f.version<=70?old_digit(classification,c):c>='0' && c<='9';}
+    bool digit(Unit c)const{return f.version>=120?digit_index(atoms,c)<10:f.version<=70?old_digit(classification,c):c>='0' && c<='9';}
     void read_sign(){
         if(!more())return;
+        bool had_positive=false;
         for(unsigned method=5;method<=6;++method){
-            if(!get<Unit>(2,method).size)continue;
+            if(f.version<120 && !get<Unit>(2,method).size)continue;
             auto prefix=get<Unit>(2,method);
+            if(method==5)had_positive=prefix.size!=0;
+            else if(f.version>=120 && had_positive && !prefix.size)negative=true;
             if(!prefix.size || head.value!=prefix.data[0])continue;
             advance();sign=get<Unit>(1,method);if(method==6)negative=true;break;
         }
@@ -90,7 +98,12 @@ template<class Unit> struct MoneyReader {
         bool optional=false;
         if(f.version==60)optional=!(flags&8) && ((pos==3 && sign.size<=1) || !more() || !symbol.size || head.value!=symbol.data[0]);
         else if(f.version<=71)optional=!(flags&8) && pos==3 && sign.size<=1 && (!more() || !symbol.size || head.value!=symbol.data[0]);
-        else optional=(!(flags&8) || (pos==3 && sign.size<=1)) && (!more() || !symbol.size || head.value!=symbol.data[0]);
+        else if(f.version<120)optional=(!(flags&8) || (pos==3 && sign.size<=1)) && (!more() || !symbol.size || head.value!=symbol.data[0]);
+        else{
+            const bool has_input=more();
+            const bool matches=has_input && symbol.size && head.value==symbol.data[0];
+            optional=(!matches && (has_input && !(flags&8))) || (!matches && pos==3 && sign.size<=1);
+        }
         if(!optional)for(Word i=0;i<symbol.size;++i){
             if(!more() || head.value!=symbol.data[i])return false;
             advance();
@@ -112,12 +125,13 @@ template<class Unit> struct MoneyReader {
         return true;
     }
     bool value(){
-        const int fraction=scalar<int>(punct,7);
+        const int fraction=scalar<int>(punct,f.version,7);
         const auto rules=get<signed char>(0,3);
         const int first=rules.size?rules.data[0]:0;
-        const bool use=f.version<=70?first>0:f.version==90?rules.size!=0:static_cast<unsigned char>(first)<127;
-        const Unit separator=use?scalar<Unit>(punct,2):0;
-        const bool grouping=use && (f.version==60 || separator) && (f.version!=90 || static_cast<unsigned char>(first)<127);
+        const bool precise_fraction=f.version>=90;
+        const bool use=f.version<=70?first>0:precise_fraction?rules.size!=0:static_cast<unsigned char>(first)<127;
+        const Unit separator=use?scalar<Unit>(punct,f.version,2):0;
+        const bool grouping=use && (f.version==60 || separator) && (!precise_fraction || static_cast<unsigned char>(first)<127);
         create<unsigned char>(4);
         unsigned group_size=0;Word groups_seen=0;
         Word n=view<Unit>(3).size;
@@ -133,25 +147,26 @@ template<class Unit> struct MoneyReader {
             if(!valid_groups(rules,view<unsigned char>(4)))return false;
         }
         int taken=0;
-        const bool look=f.version==90 || more();
-        const Unit point=look?scalar<Unit>(punct,1):0;
-        if(look && (f.version!=90 || point) && more() && head.value==point){
+        const bool look=precise_fraction || more();
+        const Unit point=look?scalar<Unit>(punct,f.version,1):0;
+        if(look && (!precise_fraction || point) && more() && head.value==point){
             advance();
-            while(more() && (f.version!=90 || taken<fraction) && digit(head.value)){
+            while(more() && (!precise_fraction || taken<fraction) && digit(head.value)){
                 if(taken<fraction){resize<Unit>(3,++n,head.value);++taken;}
                 advance();
             }
-            if(f.version==90 && taken<fraction)return false;
+            if(precise_fraction && taken<fraction)return false;
         }
         if(!n)return false;
-        if(taken<fraction)resize<Unit>(3,n+static_cast<unsigned>(fraction-taken),static_cast<Unit>('0'));
+        if(taken<fraction)resize<Unit>(3,n+static_cast<unsigned>(fraction-taken),f.version>=120?atoms[0]:static_cast<Unit>('0'));
         return true;
     }
     bool parse(){
         create<Unit>(3);
-        if(f.version<=70)classification=money_character_type(f.version,f.kind,reinterpret_cast<void*>(f.ios));
+        if(f.version<=70 || f.version>=120)classification=money_character_type(f.version,f.kind,reinterpret_cast<void*>(f.ios));
+        if(f.version>=120)money_widen(classification,money_atoms,money_atoms+sizeof(money_atoms),atoms);
         Pattern pattern{};
-        reinterpret_cast<Pattern* (MEMBER *)(Punct*,Pattern*)>(punct->table[9])(punct,&pattern);
+        reinterpret_cast<Pattern* (MEMBER *)(Punct*,Pattern*)>(punct->table[money_method(f.version,9)])(punct,&pattern);
         for(unsigned i=0;i<4;++i)switch(pattern.items[i]){
             case '$':if(!read_symbol(i))return false;break;
             case '+':read_sign();break;
@@ -159,7 +174,8 @@ template<class Unit> struct MoneyReader {
             case 'x':if(f.version>=70 && f.version<80)break;[[fallthrough]];
             case ' ':
                 if(i==3)break;
-                if(f.version>=71)classification=money_character_type(f.version,f.kind,reinterpret_cast<void*>(f.ios));
+                if(f.version>=71 && f.version<120)classification=money_character_type(f.version,f.kind,reinterpret_cast<void*>(f.ios));
+                if(f.version>=120 && pattern.items[i]==' ' && (!more() || !space(head.value)))return false;
                 while(more() && space(head.value))advance();
                 break;
         }
@@ -173,7 +189,7 @@ template<class Unit> struct MoneyReader {
         if(negative){
             const Word n=view<Unit>(3).size;resize<Unit>(3,n+1,0);
             auto data=const_cast<Unit*>(view<Unit>(3).data);
-            for(Word i=n;i;--i)data[i]=data[i-1];data[0]='-';
+            for(Word i=n;i;--i)data[i]=data[i-1];data[0]=f.version>=120?atoms[10]:'-';
         }
         return true;
     }
@@ -181,7 +197,10 @@ template<class Unit> struct MoneyReader {
         create<unsigned char>(5);resize<unsigned char>(5,digits.size,0);
         auto bytes=const_cast<unsigned char*>(view<unsigned char>(5).data);
         for(Word i=0;i<digits.size;++i){
-            if(sizeof(Unit)==2 && f.version<=70)
+            if(f.version>=120){
+                if(i==0 && negative)bytes[i]='-';
+                else bytes[i]=static_cast<unsigned char>('0'+digit_index(atoms,digits.data[i]));
+            }else if(sizeof(Unit)==2 && f.version<=70)
                 bytes[i]=static_cast<unsigned char>(reinterpret_cast<int (__cdecl *)(unsigned)>(money_narrow)(digits.data[i]));
             else bytes[i]=static_cast<unsigned char>(digits.data[i]);
         }
@@ -246,3 +265,4 @@ GET_METHODS(60,0,In2) GET_METHODS(60,1,In2)
 THREE_GET(70,In2) THREE_GET(71,In2)
 #endif
 THREE_GET(80,In3) THREE_GET(90,In2)
+THREE_GET(120,In2) THREE_GET(140,In2)

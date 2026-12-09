@@ -173,6 +173,7 @@ inline std::string frame_target(std::string_view dll,std::string_view name){
     }
     if(name=="_fpieee_flt")return std::string(ieee_filter_target(dll));
     if(dll=="vcruntime140.dll" && name=="__C_specific_handler_noexcept")return "frameCSpecificNoexcept";
+    if(dll=="msvcp140.dll" && name=="?_ReportUnobservedException@details@Concurrency@@YAXXZ")return "frameInvalidArgFastFail";
     if(name=="_chkesp" && (frame_owner(dll) || dll=="msvcrtd.dll"))return "frameCheckEsp";
     if(name=="__report_gsfailure" && windows_fast_fail_available){
         const auto* owner=frame_owner(dll);

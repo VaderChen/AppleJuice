@@ -1,5 +1,6 @@
 #include "ansi_codepage.hpp"
 #include "x64arm/windows_services.hpp"
+#include "remote_process_batch.hpp"
 #include "windows_file_copy.hpp"
 #include "default_pipe_acl.hpp"
 #include "mailslot_path.hpp"
@@ -502,6 +503,7 @@ void WindowsServices::poll_file_io(GuestMemory &memory, bool scheduler_poll) {
                 io.result = {0, 998};
             }
         complete_file_io(memory,io,io.kind==PendingFileIo::Kind::Lock && io.result.error==33?0xc0000055U:file_io_status(io.result.error));
+        if(handle_transfers_ && file!=files_.end() && file->second.pipe)detail::transfer_pipe_completed(*handle_transfers_);
         if (io.native_scratch) {
             (void)free_heap(memory, io.native_scratch, threads_.items.at(io.thread).context);
             io.native_scratch = 0;

@@ -21,6 +21,7 @@
 #include "guest_pcap_catalog_code.hpp"
 #include "guest_sdb_codec_code.hpp"
 #include "guest_shell_link_code.hpp"
+#include "guest_packager_code.hpp"
 #include "guest_msasn1_code.hpp"
 #include "guest_odbc_installer_code.hpp"
 #include "guest_odbc_manager_code.hpp"
@@ -28,6 +29,8 @@
 #include "guest_cmd_code.hpp"
 #include "guest_winsqlite3_code.hpp"
 #include "guest_olecli32_code.hpp"
+#include "guest_mfc140_code.hpp"
+#include "guest_mfc140u_code.hpp"
 #include "guest_msvcirt_code.hpp"
 #include "guest_stl_atomic_wait_code.hpp"
 #include "guest_vcomp_legacy_code.hpp"
@@ -110,6 +113,7 @@ const std::array images{BuiltinImage{"atlthunk.dll",atl_thunk::image_x86,atl_thu
     BuiltinImage{"applejuice-winrt-foundation.dll",winrt_property::image_x86,winrt_property::image_x64},
     BuiltinImage{"applejuice-winrt-streams.dll",winrt_streams::image_x86,winrt_streams::image_x64},
     BuiltinImage{"applejuice-shell-link.dll",shell_link::image_x86,shell_link::image_x64},
+    BuiltinImage{"packager.dll",packager::image_x86,packager::image_x64},
     BuiltinImage{"applejuice-winrt-system.dll",winrt_system::image_x86,winrt_system::image_x64},
     BuiltinImage{"applejuice-winhttp-request.dll",winhttp_request::image_x86,winhttp_request::image_x64},
     BuiltinImage{"wing32.dll",wing::image_x86,wing::image_x64},
@@ -120,6 +124,8 @@ const std::array images{BuiltinImage{"atlthunk.dll",atl_thunk::image_x86,atl_thu
     BuiltinImage{"msvcp140_atomic_wait.dll",stl_atomic_wait::image_x86,stl_atomic_wait::image_x64},
     BuiltinImage{"vccorlib140.dll",vccorlib140::image_x86,vccorlib140::image_x64},
     BuiltinImage{"winsqlite3.dll",winsqlite3::image_x86,winsqlite3::image_x64},
+    BuiltinImage{"mfc140.dll",mfc140::image_x86,{}},
+    BuiltinImage{"mfc140u.dll",mfc140u::image_x86,{}},
     BuiltinImage{"msvcirt.dll",msvcirt::image_x86,msvcirt::image_x64},BuiltinImage{"olecli32.dll",olecli32::image_x86,{}},vc8,vc9,vc10,vc11,vc12};
 
 auto find_image(std::string_view module) {

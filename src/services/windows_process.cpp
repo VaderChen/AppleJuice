@@ -2830,6 +2830,13 @@ std::span<const WindowsServiceDescriptor> process_service_descriptors() {
         {"ntdll.dll", "ZwCreateUserProcess", 11, 0, 0, 0xcc},
         {"advapi32.dll", "CreateProcessAsUserW", 11, 0, 0, 0x60},
         {"advapi32.dll", "CreateProcessWithLogonW", 11},
+        {"advapi32.dll", "CreateProcessWithTokenW", 9},
+        {"kernel32.dll", "CreateProcessInternalW", 12, 0, 0, 0x60}, {"kernel32.dll", "CreateProcessInternalA", 12, 0, 0, 0x60}, {"kernel32.dll", "BaseThreadInitThunk", 3},
+        {"kernel32.dll", "IsEnclaveTypeSupported", 1, 0, 0, 1}, {"kernel32.dll", "QueueUserAPC2", 4, 0, 0, 8}, {"kernel32.dll", "RequestWakeupLatency", 1, 0, 0, 1},
+        {"kernel32.dll", "RequestDeviceWakeup", 1}, {"kernel32.dll", "ConvertToGlobalHandle", 1}, {"kernel32.dll", "MakeCriticalSectionGlobal", 1},
+        {"kernel32.dll", "RegisterServiceProcess", 2, 0, 0, 3}, {"kernel32.dll", "GetProcessFlags", 1, 0, 0, 1}, {"kernel32.dll", "BaseFlushAppcompatCache", 0},
+        {"advapi32.dll", "OpenThreadWaitChainSession", 2, 0, 0, 1}, {"advapi32.dll", "GetThreadWaitChain", 7, 0, 0, 0xc},
+        {"advapi32.dll", "CloseThreadWaitChainSession", 1}, {"advapi32.dll", "RegisterWaitChainCOMCallback", 2},
         {"kernel32.dll", "CreateProcessAsUserW", 11, 0, 0, 0x60},
         {"advapi32.dll", "CreateProcessAsUserA", 11, 0, 0, 0x60},
         {"kernel32.dll", "OpenProcess", 3, 0, 0, 0x7},
@@ -3808,6 +3815,7 @@ std::uint32_t WindowsServices::local_process_priority_operation(std::uint32_t op
 }
 std::optional<std::uint32_t> WindowsServices::invoke_process(GuestState &state, GuestMemory &memory,
                                                              const WindowsServiceDescriptor &service) {
+#include "wait_chain.inc"
 #include "windows_native_user_process.inc"
 #include "windows_native_process_only.inc"
 #include "windows_process_logon.inc"

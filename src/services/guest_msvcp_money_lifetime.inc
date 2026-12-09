@@ -12,6 +12,18 @@ template<unsigned V> __attribute__((noinline)) static MoneyPunctuation* construc
     if(slot)*slot=self;
     return self;
 }
+EXPORT MoneyPunctuation* __cdecl modern_mp_create(unsigned version,unsigned kind,Word table,bool international,
+                                                  const char* locale,bool defaults,MoneyPunctuation** slot){
+    unsigned char flags[8];
+    auto* self=reinterpret_cast<PrepareMoney>(prepare_money_punct)(version,kind,nullptr,flags,
+        MoneyLocaleSource::Named,locale,international,slot);
+    self->prefix[0]=table;
+    self->prefix[1]=0;
+    self->international=international;
+    apply_money_formats<120>(self,defaults,flags);
+    *slot=self;
+    return self;
+}
 EXPORT void MEMBER mp_destroy(MoneyPunctuation* self){
     const auto release=reinterpret_cast<Release>(release_storage);
     release(reinterpret_cast<void*>(self->prefix[2]));

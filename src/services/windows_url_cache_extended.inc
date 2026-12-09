@@ -2,7 +2,8 @@
 if(const bool groups=symbol=="CreateUrlCacheGroup" || symbol=="DeleteUrlCacheGroup" || symbol.starts_with("SetUrlCacheEntryGroup") || symbol.starts_with("GetUrlCacheGroupAttribute") ||
        symbol.starts_with("SetUrlCacheGroupAttribute") || symbol=="FindFirstUrlCacheGroup" || symbol=="FindNextUrlCacheGroup" || symbol.starts_with("IsUrlCacheEntryExpired") ||
        symbol.starts_with("GetUrlCacheConfigInfo") || symbol.starts_with("SetUrlCacheConfigInfo") || symbol.starts_with("FreeUrlCacheSpace") || symbol.starts_with("CreateUrlCacheContainer") ||
-       symbol.starts_with("DeleteUrlCacheContainer") || symbol.starts_with("FindFirstUrlCacheContainer") || symbol.starts_with("FindNextUrlCacheContainer") || symbol=="IncrementUrlCacheHeaderData";groups){
+       symbol.starts_with("DeleteUrlCacheContainer") || symbol.starts_with("FindFirstUrlCacheContainer") || symbol.starts_with("FindNextUrlCacheContainer") || symbol=="IncrementUrlCacheHeaderData" ||
+       symbol=="GetUrlCacheHeaderData" || symbol=="SetUrlCacheHeaderData";groups){
     Transaction transaction(runtime_.registry,registry_file_);auto& registry=runtime_.registry;auto metadata=url_cache::load_metadata(registry);
     const auto find_group=[&](std::uint64_t id)->url_cache::Group&{for(auto& group:metadata.groups)if(group.id==id)return group;throw CacheError{2};};
     const auto all_entries=[&]{std::vector<Entry> entries;const auto index=registry.keys.find(url_cache::index);if(index!=registry.keys.end())for(const auto& [name,value]:index->second){(void)name;auto entry=url_cache::decode(value.bytes);if(entry.type)entries.push_back(std::move(entry));}return entries;};
@@ -134,6 +135,12 @@ if(const bool groups=symbol=="CreateUrlCacheGroup" || symbol=="DeleteUrlCacheGro
         // (nIdx, lpdwData)：32 個持久的快取標頭 DWORD，遞增後回傳新值。
         if(d(0)>=32 || !arg(1))throw CacheError{87};memory.check(GuestAddress{arg(1)},4,Access::Write);const auto value=++metadata.header[d(0)];
         url_cache::store_metadata(registry,metadata);transaction.commit();memory.store(GuestAddress{arg(1)},32,value);result=1;
+    }else if(symbol=="GetUrlCacheHeaderData" || symbol=="SetUrlCacheHeaderData"){
+        // (nIdx, lpdwData)／(nIdx, dwData)：讀取或設定同一組持久的快取標頭 DWORD。
+        if(d(0)>=32)throw CacheError{87};
+        if(symbol=="GetUrlCacheHeaderData"){if(!arg(1))throw CacheError{87};memory.check(GuestAddress{arg(1)},4,Access::Write);memory.store(GuestAddress{arg(1)},32,metadata.header[d(0)]);}
+        else{metadata.header[d(0)]=d(1);url_cache::store_metadata(registry,metadata);transaction.commit();}
+        result=1;
     }
     if(result)last_error_=0;arg.return_to(state,result);return std::nullopt;
 }

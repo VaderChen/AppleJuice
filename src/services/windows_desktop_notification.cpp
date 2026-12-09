@@ -6,6 +6,7 @@ namespace x64arm {
 std::span<const WindowsServiceDescriptor> desktop_notification_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"shell32.dll","Shell_NotifyIconA",2},{"shell32.dll","Shell_NotifyIconW",2},
+        {"shell32.dll","Shell_NotifyIconGetRect",2},
         {"shell32.dll","SHQueryUserNotificationState",1},
         {"user32.dll","FlashWindow",2,0,0,0x2},{"user32.dll","FlashWindowEx",1}
     };return table;
@@ -33,8 +34,33 @@ void WindowsServices::poll_desktop_notifications(){
 std::optional<std::uint32_t> WindowsServices::invoke_desktop_notification(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;
     const auto done=[&](std::uint64_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
-    const auto fail=[&](std::uint32_t error){last_error_=error;return done(name=="SHQueryUserNotificationState"?0x80070000U|error:0);};
+    const bool geometry=name=="Shell_NotifyIconGetRect";
+    const auto fail=[&](std::uint32_t error){
+        if(geometry)return done(0x80070000U|error);
+        last_error_=error;
+        return done(name=="SHQueryUserNotificationState"?0x80070000U|error:0);
+    };
     try{
+        if(geometry){
+            const auto identifier=arg(0),output=arg(1);
+            if(!identifier || !output)return fail(87);
+            const desktop::IdentifierLayout layout(x86_);
+            if(memory.load(GuestAddress{identifier},32)!=layout.size)return fail(87);
+            memory.check(GuestAddress{identifier},layout.size,Access::Read);
+            memory.check(GuestAddress{output},16,Access::Write);
+            WindowsGuid guid{};
+            memory.read(GuestAddress{identifier+layout.guid},guid);
+            const auto owner=memory.load(GuestAddress{identifier+layout.owner},x86_?32:64);
+            const auto id=static_cast<std::uint32_t>(memory.load(GuestAddress{identifier+layout.id},32));
+            const auto token=gui_.status_icons.find_token(owner,id,guid==WindowsGuid{}?std::nullopt:std::optional{guid});
+            if(!token || (gui_.status_icons.values().at(*token).state&1))return fail(1168);
+            if(!native_gui_)return done(0x80004005U);
+            const auto bounds=native_gui_->status_icon_rectangle(*token);
+            if(!bounds)return done(0x80004005U);
+            for(std::size_t edge=0;edge<bounds->size();++edge)
+                memory.store(GuestAddress{output+edge*4},32,static_cast<std::uint32_t>((*bounds)[edge]));
+            return done(0);
+        }
         if(name=="SHQueryUserNotificationState"){
             if(!arg(0))return done(0x80070057U);
             memory.check(GuestAddress{arg(0)},4,Access::Write);

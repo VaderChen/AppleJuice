@@ -39,6 +39,7 @@
 #include <shared_mutex>
 #include <unordered_map>
 #include "d3d11_guids.hpp"
+#include "d3d11_video_processor.hpp"
 #include "d3d10_guids.hpp"
 #include "d3dx10_version.h"
 #include "d3d10_effect.hpp"
@@ -77,7 +78,7 @@ constexpr bool supports_shader_reflection(std::uint64_t abi,const Guid& iid){
 }
 constexpr std::uint32_t invalid=0x80070057U, no_interface=0x80004002U, not_supported=0x887a0004U,
     not_found=0x887a0002U, out_of_memory=0x8007000eU, failure=0x80004005U;
-enum class Kind { Mesh10, MeshBuffer10, Sprite10, Font10, Effect10, EffectPool10, EffectType10, EffectVariable10, EffectScalar10, EffectVector10, EffectMatrix10, EffectString10, EffectResource10, EffectRenderTarget10, EffectDepthView10, EffectBuffer10, EffectShader10, EffectBlend10, EffectDepth10, EffectRaster10, EffectSampler10, EffectTechnique10, EffectPass10, StateBlock10, ClassLinkage, ClassInstance, Reflection, Reflection10_1, ReflectionBuffer, ReflectionVariable, ReflectionType, Device, Context, VideoDevice, VideoContext, Multithread, Texture, Decoder, View, Factory, Adapter, BufferObject, Texture1D, Texture3D, ShaderResource, Unordered, RenderTarget, DepthView, VertexShader, PixelShader, ComputeShader, GeometryShader, HullShader, DomainShader, Layout, Blend, DepthState, Raster, Sampler, Query, Predicate, CommandList, DxgiDevice, SwapChain, Output, Blob, DxgiResource, Fence, Annotation, DataLoader, DataProcessor, On12Device, DxgiSurface };
+enum class Kind { Mesh10, MeshBuffer10, Sprite10, Font10, Effect10, EffectPool10, EffectType10, EffectVariable10, EffectScalar10, EffectVector10, EffectMatrix10, EffectString10, EffectResource10, EffectRenderTarget10, EffectDepthView10, EffectBuffer10, EffectShader10, EffectBlend10, EffectDepth10, EffectRaster10, EffectSampler10, EffectTechnique10, EffectPass10, StateBlock10, ClassLinkage, ClassInstance, Reflection, Reflection10_1, ReflectionBuffer, ReflectionVariable, ReflectionType, Device, Context, VideoDevice, VideoContext, Multithread, Texture, Decoder, View, Factory, Adapter, BufferObject, Texture1D, Texture3D, ShaderResource, Unordered, RenderTarget, DepthView, VertexShader, PixelShader, ComputeShader, GeometryShader, HullShader, DomainShader, Layout, Blend, DepthState, Raster, Sampler, Query, Predicate, CommandList, DxgiDevice, SwapChain, Output, Blob, DxgiResource, Fence, Annotation, DataLoader, DataProcessor, On12Device, DxgiSurface, VideoEnumerator, VideoProcessor };
 struct Buffer { std::uint64_t address{}; std::uint32_t capacity{}; bool acquired{}; std::vector<std::uint8_t> submitted; };
 struct ReferenceSurface {
     std::array<std::int32_t,2> poc;
@@ -239,11 +240,28 @@ bool d3d11_deferred_draw_pool_enabled() noexcept {
     static const bool value=[] {const auto* text=std::getenv("X64ARM_D3D11_DEFERRED_DRAW_POOL");return !text || std::string_view(text)!="0";}();
     return value;
 }
+// 運算快照池（recorded_dispatch_pooled）：驗證中，X64ARM_D3D11_DEFERRED_DISPATCH_POOL=1 才啟用（2026-12-09；跨遊戲確認後改為預設開啟）。
+bool d3d11_deferred_dispatch_pool_enabled() noexcept {
+    static const bool value=[] {const auto* text=std::getenv("X64ARM_D3D11_DEFERRED_DISPATCH_POOL");return text && std::string_view(text)=="1";}();
+    return value;
+}
 [[gnu::noinline]] RecordedGraphicsCommand recorded_draw_pooled(const std::shared_ptr<D3D11DeferredDrawPool>& pool,std::unique_ptr<D3D11DrawCache> cache){
     auto* const raw=cache.release();
     // 建構 shared_ptr 失敗時會以同一刪除器處理，物件照樣回到池中。
     std::shared_ptr<const GraphicsDraw> snapshot(&raw->draw,[pool,raw](const GraphicsDraw*){pool->release(std::unique_ptr<D3D11DrawCache>(raw));});
     return {[snapshot=std::move(snapshot)](NativeOpenGlContext& native){native.graphics_draw_shared(snapshot);},1,0};
+}
+// 延遲內容的 Dispatch 沿用同一種快照池物件（只用其中的運算階段）：不再每次配置並複製約 11.5 KB 的階段狀態（272 個 view／資源引用），
+// 命令清單用完後回到運算專用的池（Identity::deferred_dispatch_pool），與繪製分開輪替，繪製池的對位不受影響。
+[[gnu::noinline]] RecordedGraphicsCommand recorded_dispatch_pooled(const std::shared_ptr<D3D11DeferredDrawPool>& pool,std::unique_ptr<D3D11DrawCache> cache,std::array<std::uint32_t,3> groups){
+    auto* const raw=cache.release();
+    std::shared_ptr<const GraphicsStage> snapshot(&raw->draw.stages[5],[pool,raw](const GraphicsStage*){pool->release(std::unique_ptr<D3D11DrawCache>(raw));});
+    return {[snapshot=std::move(snapshot),groups](NativeOpenGlContext& native){native.graphics_dispatch_shared(snapshot,groups);},0,1};
+}
+[[gnu::noinline]] RecordedGraphicsCommand recorded_dispatch_indirect_pooled(const std::shared_ptr<D3D11DeferredDrawPool>& pool,std::unique_ptr<D3D11DrawCache> cache,std::shared_ptr<GraphicsResource> resource,std::uint32_t offset){
+    auto* const raw=cache.release();
+    std::shared_ptr<const GraphicsStage> snapshot(&raw->draw.stages[5],[pool,raw](const GraphicsStage*){pool->release(std::unique_ptr<D3D11DrawCache>(raw));});
+    return {[snapshot=std::move(snapshot),resource=std::move(resource),offset](NativeOpenGlContext& native){native.graphics_dispatch_indirect_shared(snapshot,resource,offset);},0,1};
 }
 // 固定名稱綁定的節點指標（8 個共用名稱＋6 stage 各 5 個名稱＋繪製狀態 5 個名稱，見 d3d11_setter_front_path.inc）。
 using D3D11FixedBindings=std::array<std::vector<std::uint64_t>*,43>;
@@ -307,6 +325,7 @@ struct Identity {
     // 輪流使用的繪製狀態快取（實際份數見 d3d11_draw_cache_count，上限 32）。
     std::array<std::unique_ptr<D3D11DrawCache>,32> draw_caches;unsigned draw_slot{};
     std::shared_ptr<D3D11DeferredDrawPool> deferred_draw_pool; // 延遲內容才建立。
+    std::shared_ptr<D3D11DeferredDrawPool> deferred_dispatch_pool; // 延遲內容的 Dispatch 專用（見 recorded_dispatch_pooled）。
     std::map<Guid,std::vector<std::uint8_t>> private_data;
     std::map<Guid,std::uint64_t> private_interfaces;
     std::vector<std::array<float,6>> viewports;
@@ -324,6 +343,7 @@ struct Identity {
     std::uint32_t topology{},index_format{42},index_offset{},sample_mask{UINT32_MAX},stencil_reference{},priority{},query_size{},context_type{};
     std::uint64_t window{},factory{},adapter{},frames{},draws{},dispatches{};
     bool remote_window{};
+    bool composition{}; // CreateSwapChainForComposition：沒有 HWND，window 為合成層繫結的視窗（0 表示只保留後方緩衝供合成）。
     std::vector<RecordedGraphicsCommand> commands;
     std::map<std::pair<std::uint64_t,std::uint32_t>,DeferredGraphicsMap> deferred_maps;
     bool offered{};
@@ -390,6 +410,11 @@ struct Identity {
     std::vector<std::uint64_t> generations;
     std::shared_ptr<GpuMemoryReservation> gpu_allocation;
     std::vector<std::uint8_t> desc, config, view_desc;
+    // 影片處理器家族（d3d11_video_processor.inc）：Kind::View 的角色（0 解碼輸出、1 處理器輸入、2 處理器輸出）、
+    // 處理器的狀態，以及裝置上各處理器共用的轉換核心（第一次 Blt 時建立）。
+    std::uint32_t video_role{};
+    std::shared_ptr<d3d11_video::State> video_processor;
+    std::shared_ptr<std::shared_ptr<GraphicsShader>> video_shader;
     std::map<std::uint32_t,Buffer> buffers;
     std::unique_ptr<video::HardwareDecoder> codec;
     std::vector<std::vector<std::uint8_t>> parameter_sets;
@@ -464,7 +489,7 @@ bool valid_decoder_desc(std::span<const std::uint8_t> value) {
 bool resource_kind(Kind k){return k==Kind::Texture || k==Kind::BufferObject || k==Kind::Texture1D || k==Kind::Texture3D;}
 bool graphics_view_kind(Kind k){return k==Kind::ShaderResource || k==Kind::Unordered || k==Kind::RenderTarget || k==Kind::DepthView;}
 bool child(Kind k) {
-    switch(k){case Kind::ClassLinkage:case Kind::ClassInstance:case Kind::Context:case Kind::VideoContext:case Kind::Texture:case Kind::Texture1D:case Kind::Texture3D:case Kind::BufferObject:case Kind::Decoder:case Kind::View:case Kind::ShaderResource:case Kind::Unordered:case Kind::RenderTarget:case Kind::DepthView:case Kind::VertexShader:case Kind::PixelShader:case Kind::ComputeShader:case Kind::GeometryShader:case Kind::HullShader:case Kind::DomainShader:case Kind::Layout:case Kind::Blend:case Kind::DepthState:case Kind::Raster:case Kind::Sampler:case Kind::Query:case Kind::Predicate:case Kind::CommandList:case Kind::Fence:return true;default:return false;}
+    switch(k){case Kind::ClassLinkage:case Kind::ClassInstance:case Kind::Context:case Kind::VideoContext:case Kind::Texture:case Kind::Texture1D:case Kind::Texture3D:case Kind::BufferObject:case Kind::Decoder:case Kind::View:case Kind::VideoEnumerator:case Kind::VideoProcessor:case Kind::ShaderResource:case Kind::Unordered:case Kind::RenderTarget:case Kind::DepthView:case Kind::VertexShader:case Kind::PixelShader:case Kind::ComputeShader:case Kind::GeometryShader:case Kind::HullShader:case Kind::DomainShader:case Kind::Layout:case Kind::Blend:case Kind::DepthState:case Kind::Raster:case Kind::Sampler:case Kind::Query:case Kind::Predicate:case Kind::CommandList:case Kind::Fence:return true;default:return false;}
 }
 }
 
@@ -780,6 +805,7 @@ std::span<const WindowsServiceDescriptor> d3d11_service_descriptors() {
         {"internal-d3d11","GetDecoderBuffer",5},{"internal-d3d11","ReleaseDecoderBuffer",3},{"internal-d3d11","DecoderBeginFrame",5},
         {"internal-d3d11","DecoderEndFrame",2},{"internal-d3d11","SubmitDecoderBuffers",4},{"internal-d3d11","GetCreationParameters",3},
         {"internal-d3d11","ViewGetResource",2},{"internal-d3d11","ViewGetDesc",2},
+#include "d3d11_video_processor_descriptors.inc"
         {"internal-d3d11","Enter",1},{"internal-d3d11","Leave",1},{"internal-d3d11","SetMultithreadProtected",2},{"internal-d3d11","GetMultithreadProtected",1},
         {"internal-d3d11","EnumOutputs",3},{"internal-d3d11","AdapterCheckInterfaceSupport",3},{"internal-d3d11","DxgiGetParent",3},{"internal-d3d11","EnumAdapters",3},{"internal-d3d11","FactoryGetCreationFlags",1},{"internal-d3d11","EnumAdapterByLuid",4,1U<<1},{"internal-d3d11","EnumWarpAdapter",3},{"internal-d3d11","FactoryCheckFeatureSupport",4},{"internal-d3d11","EnumAdapterByGpuPreference",5},{"internal-d3d11","RegisterAdaptersChangedEvent",3},{"internal-d3d11","UnregisterAdaptersChangedNotification",2},{"internal-d3d11","AdapterGetDesc",2},{"internal-d3d11","AdapterGetDesc1",2},{"internal-d3d11","AdapterGetDesc2",2},{"internal-d3d11","AdapterGetDesc3",2},
         {"internal-d3d11","QueryVideoMemoryInfo",4},{"internal-d3d11","SetVideoMemoryReservation",4,1U<<3},
@@ -1486,8 +1512,29 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
 #include "d3d10_sprite_vtables.inc"
 #include "d3d10_mesh_vtables.inc"
 #include "d3d11_reflection_vtables.inc"
-        case Kind::VideoDevice:count=20;methods.insert({{3,"CreateVideoDecoder"},{7,"CreateVideoDecoderOutputView"},{11,"GetVideoDecoderProfileCount"},{12,"GetVideoDecoderProfile"},{13,"CheckVideoDecoderFormat"},{14,"GetVideoDecoderConfigCount"},{15,"GetVideoDecoderConfig"}});break;
-        case Kind::VideoContext:count=65;methods.insert({{7,"GetDecoderBuffer"},{8,"ReleaseDecoderBuffer"},{9,"DecoderBeginFrame"},{10,"DecoderEndFrame"},{11,"SubmitDecoderBuffers"}});break;
+        case Kind::VideoDevice:count=20;methods.insert({{3,"CreateVideoDecoder"},{4,"CreateVideoProcessor"},{7,"CreateVideoDecoderOutputView"},{8,"CreateVideoProcessorInputView"},{9,"CreateVideoProcessorOutputView"},{10,"CreateVideoProcessorEnumerator"},{11,"GetVideoDecoderProfileCount"},{12,"GetVideoDecoderProfile"},{13,"CheckVideoDecoderFormat"},{14,"GetVideoDecoderConfigCount"},{15,"GetVideoDecoderConfig"}});break;
+        case Kind::VideoContext:count=65;methods.insert({{7,"GetDecoderBuffer"},{8,"ReleaseDecoderBuffer"},{9,"DecoderBeginFrame"},{10,"DecoderEndFrame"},{11,"SubmitDecoderBuffers"}});
+            // 13～53 與 63、64：影片處理器的輸出／串流狀態與 Blt（順序即 ID3D11VideoContext 的宣告順序）。
+            {
+                static constexpr std::array<std::string_view,41> names{
+                    "VideoProcessorSetOutputTargetRect","VideoProcessorSetOutputBackgroundColor","VideoProcessorSetOutputColorSpace","VideoProcessorSetOutputAlphaFillMode",
+                    "VideoProcessorSetOutputConstriction","VideoProcessorSetOutputStereoMode","VideoProcessorSetOutputExtension",
+                    "VideoProcessorGetOutputTargetRect","VideoProcessorGetOutputBackgroundColor","VideoProcessorGetOutputColorSpace","VideoProcessorGetOutputAlphaFillMode",
+                    "VideoProcessorGetOutputConstriction","VideoProcessorGetOutputStereoMode","VideoProcessorGetOutputExtension",
+                    "VideoProcessorSetStreamFrameFormat","VideoProcessorSetStreamColorSpace","VideoProcessorSetStreamOutputRate","VideoProcessorSetStreamSourceRect",
+                    "VideoProcessorSetStreamDestRect","VideoProcessorSetStreamAlpha","VideoProcessorSetStreamPalette","VideoProcessorSetStreamPixelAspectRatio",
+                    "VideoProcessorSetStreamLumaKey","VideoProcessorSetStreamStereoFormat","VideoProcessorSetStreamAutoProcessingMode","VideoProcessorSetStreamFilter",
+                    "VideoProcessorSetStreamExtension",
+                    "VideoProcessorGetStreamFrameFormat","VideoProcessorGetStreamColorSpace","VideoProcessorGetStreamOutputRate","VideoProcessorGetStreamSourceRect",
+                    "VideoProcessorGetStreamDestRect","VideoProcessorGetStreamAlpha","VideoProcessorGetStreamPalette","VideoProcessorGetStreamPixelAspectRatio",
+                    "VideoProcessorGetStreamLumaKey","VideoProcessorGetStreamStereoFormat","VideoProcessorGetStreamAutoProcessingMode","VideoProcessorGetStreamFilter",
+                    "VideoProcessorGetStreamExtension","VideoProcessorBlt"};
+                for(std::size_t i=0;i<names.size();++i)methods.emplace(13+i,names[i]);
+                methods.insert({{63,"VideoProcessorSetStreamRotation"},{64,"VideoProcessorGetStreamRotation"}});
+            }
+            break;
+        case Kind::VideoEnumerator:count=13;methods.insert({{7,"GetVideoProcessorContentDesc"},{8,"CheckVideoProcessorFormat"},{9,"GetVideoProcessorCaps"},{10,"GetVideoProcessorRateConversionCaps"},{11,"GetVideoProcessorCustomRate"},{12,"GetVideoProcessorFilterRange"}});break;
+        case Kind::VideoProcessor:count=9;methods.insert({{7,"VideoProcessorGetContentDesc"},{8,"VideoProcessorGetRateConversionCaps"}});break;
         case Kind::Texture:count=12;methods.insert({{7,"ResourceGetType"},{10,"TextureGetDesc"},{11,"Texture2DGetDesc1"}});break;
         case Kind::Fence:count=10;methods.insert({{7,"FenceCreateSharedHandle"},{8,"FenceGetCompletedValue"},{9,"FenceSetEventOnCompletion"}});break;
         case Kind::Annotation:count=7;methods.insert({{3,"AnnotationBeginEvent"},{4,"AnnotationEndEvent"},{5,"AnnotationSetMarker"},{6,"AnnotationGetStatus"}});break;
@@ -1845,7 +1892,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
             } else if(id->kind==Kind::Texture)supported=guid==IID_ID3D11Texture2D || guid==IID_ID3D11Texture2D1 || guid==IID_ID3D11Resource || guid==IID_ID3D11DeviceChild;
             else if(id->kind==Kind::Fence)supported=guid==IID_ID3D11Fence || guid==IID_ID3D11DeviceChild;
             else if(id->kind==Kind::Decoder)supported=guid==IID_ID3D11VideoDecoder || guid==IID_ID3D11DeviceChild;
-            else if(id->kind==Kind::View)supported=guid==IID_ID3D11VideoDecoderOutputView || guid==IID_ID3D11View || guid==IID_ID3D11DeviceChild;
+            else if(id->kind==Kind::View)supported=guid==(id->video_role==1?IID_ID3D11VideoProcessorInputView:id->video_role==2?IID_ID3D11VideoProcessorOutputView:IID_ID3D11VideoDecoderOutputView) || guid==IID_ID3D11View || guid==IID_ID3D11DeviceChild;
+            else if(id->kind==Kind::VideoEnumerator)supported=guid==IID_ID3D11VideoProcessorEnumerator || guid==IID_ID3D11DeviceChild;
+            else if(id->kind==Kind::VideoProcessor)supported=guid==IID_ID3D11VideoProcessor || guid==IID_ID3D11DeviceChild;
             else if(id->kind==Kind::Reflection){
                 supported=supports_shader_reflection(id->sequence,guid);
                 target=guid==d3d10_guid::IID_ID3D10ShaderReflection1?Kind::Reflection10_1:Kind::Reflection;
@@ -1958,7 +2007,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
         else if(symbol=="AdapterCheckInterfaceSupport") {
             (void)typed(arg(0),Kind::Adapter);const auto guid=read_guid(memory,arg(1));
             if(guid!=IID_IDXGIDevice && guid!=IID_ID3D11Device)result=not_supported;
-            else if(arg(2))memory.store(GuestAddress{arg(2)},64,display_identity::version_number);
+            else if(arg(2))memory.store(GuestAddress{arg(2)},64,display_identity::reported_version_number());
         } else if(symbol=="DxgiGetParent") {
             const auto value=object(arg(0));const auto guid=read_guid(memory,arg(1));output(2);memory.store(GuestAddress{arg(2)},pointer_bits,0);
             std::uint64_t parent=0;Kind kind=Kind::Factory;
@@ -2006,8 +2055,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
             auto device=typed(arg(0),Kind::Device);if(arg(3)){output(3);memory.store(GuestAddress{arg(3)},pointer_bits,0);}
             const auto bytes=read_bytes(memory,arg(1),44);std::array<std::uint32_t,11> desc{};for(unsigned i=0;i<11;++i)desc[i]=word(bytes,4*i);
             const auto size=std::uint64_t{desc[0]}*desc[1]*3/2;
-            if(!desc[0] || !desc[1] || desc[0]>4096 || desc[1]>4096 || (desc[0]%2) || (desc[1]%2) || desc[2]!=1 || !desc[3] || desc[3]>128 || desc[4]!=103 || desc[5]!=1 || desc[6] || (desc[7]!=0 && desc[7]!=3) || (desc[8]&~0x200U) || (desc[9]&~0x30000U) || desc[10])result=invalid;
-            else if((desc[7]==0 && desc[9]) || (desc[7]==3 && desc[8]))result=invalid;
+            if(!desc[0] || !desc[1] || desc[0]>4096 || desc[1]>4096 || (desc[0]%2) || (desc[1]%2) || desc[2]!=1 || !desc[3] || desc[3]>128 || desc[4]!=103 || desc[5]!=1 || desc[6] || (desc[7]!=0 && desc[7]!=2 && desc[7]!=3) || (desc[8]&~0x200U) || (desc[9]&~0x30000U) || desc[10])result=invalid;
+            // DYNAMIC：只能由 CPU 經 WRITE_DISCARD 寫入，必須帶繫結旗標且只有一個子資源（軟體解碼的影格上傳後交給影片處理器）。
+            else if((desc[7]==0 && desc[9]) || (desc[7]==3 && desc[8]) || (desc[7]==2 && (desc[9]!=0x10000U || !desc[8] || desc[3]!=1)))result=invalid;
             else {
                 std::vector<std::vector<std::uint8_t>> pixels(desc[3]);bool valid=true;
                 if(arg(2))for(unsigned index=0;index<desc[3];++index){
@@ -2049,7 +2099,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
         else if(symbol=="GetCreationParameters") {auto id=typed(arg(0),Kind::Decoder);memory.check(GuestAddress{arg(1)},28,Access::Write);memory.check(GuestAddress{arg(2)},100,Access::Write);memory.write(GuestAddress{arg(1)},id->desc);memory.write(GuestAddress{arg(2)},id->config);}
         else if(symbol=="DecoderBeginFrame") {
             auto context=typed(arg(0),Kind::VideoContext),decoder=typed(arg(1),Kind::Decoder),view=typed(arg(2),Kind::View);
-            if(context->device!=decoder->device || view->device!=decoder->device || decoder->frame_active || u32(3) || arg(4))result=invalid;
+            if(context->device!=decoder->device || view->device!=decoder->device || view->video_role || decoder->frame_active || u32(3) || arg(4))result=invalid;
             else {decoder->frame_active=true;decoder->submitted=false;decoder->current_view=arg(2);retain(arg(2));for(auto& [type,buffer]:decoder->buffers){(void)type;buffer.submitted.clear();}}
         } else if(symbol=="GetDecoderBuffer") {
             auto context=typed(arg(0),Kind::VideoContext),decoder=typed(arg(1),Kind::Decoder);
@@ -2117,6 +2167,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
                 } catch(...) {decoder->codec.reset();decoder->parameter_sets.clear();decoder->reference_poc.clear();release_internal(current_view);throw;}
                 release_internal(current_view);
             }
+        } else if(symbol.starts_with("VideoProcessor") || symbol.starts_with("CreateVideoProcessor") || symbol.starts_with("GetVideoProcessor") || symbol=="CheckVideoProcessorFormat") {
+#include "d3d11_video_processor.inc"
         } else if(symbol=="CopySubresourceRegion" || symbol=="CopyResource") {
             auto context=typed(arg(0),Kind::Context),destination=typed(arg(1),Kind::Texture);
             const bool entire=symbol=="CopyResource";auto source=typed(arg(entire?2:6),Kind::Texture);
@@ -2127,7 +2179,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
         } else if(symbol=="Map") {
             auto context=typed(arg(0),Kind::Context),texture=typed(arg(1),Kind::Texture);memory.check(GuestAddress{arg(5)},x86_?12:16,Access::Write);
             const auto type=u32(3),index=u32(2);const auto access=texture->texture_desc[9];
-            if(context->device!=texture->device || texture->texture_desc[7]!=3 || texture->subresource_maps.contains(index) || index>=texture->pixels.size() || (type!=1 && type!=2 && type!=3) || (u32(4)&~0x100000U) || ((type==1 || type==3) && !(access&0x20000)) || ((type==2 || type==3) && !(access&0x10000)))result=invalid;
+            const auto usage=texture->texture_desc[7];
+            if(context->device!=texture->device || (usage!=2 && usage!=3) || texture->subresource_maps.contains(index) || index>=texture->pixels.size() || (usage==3?(type!=1 && type!=2 && type!=3):type!=4) || (u32(4)&~0x100000U) || ((type==1 || type==3) && !(access&0x20000)) || ((type==2 || type==3) && !(access&0x10000)))result=invalid;
             else {
                 const auto size=static_cast<std::size_t>(texture->texture_desc[0])*texture->texture_desc[1]*3/2;
                 auto& pixels=texture->pixels[index];

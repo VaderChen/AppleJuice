@@ -1,5 +1,6 @@
 #include "gui_listbox_scroll.hpp"
 #include "gui_combo_info.hpp"
+#include "image_list_palette.hpp"
 #include "ansi_codepage.hpp"
 #include "service_callback_task.hpp"
 #include "x64arm/windows_services.hpp"
@@ -24,13 +25,14 @@ std::span<const WindowsServiceDescriptor> control_service_descriptors(){
         {"user32.dll","GetComboBoxInfo",2},
         {"comctl32.dll","SetWindowSubclass",4},{"comctl32.dll","GetWindowSubclass",4},{"comctl32.dll","RemoveWindowSubclass",3},{"comctl32.dll","DefSubclassProc",4},
         {"comctl32.dll","__x64arm_master_subclass_proc",4},
-        {"comctl32.dll","ImageList_Create",5},{"comctl32.dll","ImageList_Destroy",1},
+        {"comctl32.dll","ImageList_Create",5},
         {"comctl32.dll","ImageList_ReplaceIcon",3},{"comctl32.dll","ImageList_AddIcon",2},
         {"comctl32.dll","ImageList_AddMasked",3},{"comctl32.dll","ImageList_Add",3},{"comctl32.dll","ImageList_Replace",4},
         {"comctl32.dll","ImageList_GetImageCount",1},{"comctl32.dll","ImageList_SetImageCount",2},
         {"comctl32.dll","ImageList_GetIcon",3},{"comctl32.dll","ImageList_Remove",2},{"comctl32.dll","ImageList_GetIconSize",3},
         {"comctl32.dll","ImageList_SetBkColor",2},{"comctl32.dll","ImageList_GetBkColor",1},
         {"comctl32.dll","ImageList_Draw",6},{"comctl32.dll","ImageList_DrawEx",10},{"comctl32.dll","ImageList_GetImageInfo",3},
+        {"comctl32.dll","#390",4,0,0,0x06},{"comctl32_v6.dll","#390",4,0,0,0x06},
         {"comctl32.dll","CreateToolbarEx",13,0,0,0x1f8e},{"comctl32.dll","CreateStatusWindowA",4},{"comctl32.dll","CreateStatusWindowW",4}
     };return table;
 }
@@ -41,7 +43,7 @@ std::span<const WindowsServiceDescriptor> control_service_descriptors(){
 std::uint64_t WindowsServices::draw_image_list(GuestMemory& memory,const GuiImageList& list,std::uint32_t index,std::uint64_t dc,std::int32_t x,std::int32_t y,
     std::uint32_t cx,std::uint32_t cy,std::uint32_t source_x,std::uint32_t source_y,std::uint32_t background,std::uint32_t foreground,std::uint32_t style,
     std::uint32_t effect,std::uint32_t alpha,std::uint32_t rop){
-    if(index>=list.images.size())return 0;
+    if(!list.has_image(index))return 0;
     auto icon=list.images[index];
     // 舊影像若未拆成遮罩與色彩平面，在交給 DrawIconEx 前補齊。
     if(icon.mask_pixels.empty() || (!icon.monochrome && icon.color_pixels.empty()))finish_icon(icon);
@@ -159,6 +161,9 @@ GuiBitmap decode_dib_bitmap(std::span<const std::uint8_t> bytes){
     return decode_dib_bitmap(bytes,false);
 }
 GuiBitmap decode_dib_bitmap(std::span<const std::uint8_t> bytes,bool preserve_alpha){
+    return decode_dib_bitmap(bytes,preserve_alpha,nullptr);
+}
+GuiBitmap decode_dib_bitmap(std::span<const std::uint8_t> bytes,bool preserve_alpha,std::vector<std::uint8_t>* indices){
     const auto integer=[&](std::size_t at,unsigned size){
         if(at>bytes.size() || size>bytes.size()-at)throw HostCallFault("DIB bitmap 資料截斷");
         std::uint32_t value=0;for(unsigned n=0;n<size;++n)value|=std::uint32_t{bytes[at+n]}<<(n*8U);return value;
@@ -190,9 +195,18 @@ GuiBitmap decode_dib_bitmap(std::span<const std::uint8_t> bytes,bool preserve_al
     bitmap.dib_masks={masks[0],masks[1],masks[2],bitmap.raw_alpha?0xff000000U:0U};
     bitmap.dib_palette=palette;
     const DibRowCodec codec(bpp,bitmap.dib_masks,palette);
+    if(indices){
+        indices->clear();
+        if(bpp<=8)indices->resize(bitmap.pixels.size());
+    }
     for(std::uint32_t y=0;y<height;++y){const auto row=pixel_start+(signed_height<0?y:height-y-1)*stride;
-        auto target=std::span(bitmap.pixels).subspan(static_cast<std::size_t>(y)*bitmap.width,bitmap.width);
-        if(!codec.decode(bytes.subspan(static_cast<std::size_t>(row),static_cast<std::size_t>(stride)),target))throw HostCallFault("DIB palette index 越界");
+        const auto base=static_cast<std::size_t>(y)*bitmap.width;
+        auto target=std::span(bitmap.pixels).subspan(base,bitmap.width);
+        const auto packed=bytes.subspan(static_cast<std::size_t>(row),static_cast<std::size_t>(stride));
+        if(!codec.decode(packed,target))throw HostCallFault("DIB palette index 越界");
+        if(indices && !indices->empty()){
+            for(std::uint32_t x=0;x<bitmap.width;++x)(*indices)[base+x]=static_cast<std::uint8_t>(dib_palette_index(packed,x,bpp));
+        }
         if(!bitmap.raw_alpha)for(auto& pixel:target)pixel&=0xffffffU;
     }
     return bitmap;
@@ -233,6 +247,41 @@ GuiIcon image_list_bitmap_icon(const GuiImageList& list,const GuiBitmap& bitmap,
     return icon;
 }
 namespace {
+void apply_image_list_palette(GuiIcon& icon,std::span<const std::uint32_t> palette,std::span<const std::uint8_t> indices){
+    if(indices.empty() || icon.monochrome)return;
+    for(std::size_t i=0;i<indices.size();++i){
+        const auto alpha=icon.rgba[i]&0xff000000U;
+        icon.rgba[i]=alpha?alpha|palette[indices[i]]:0;
+    }
+    icon.color_pixels.clear();
+    finish_icon(icon);
+}
+}
+std::vector<std::uint8_t> index_image_list_icon(GuiIcon& icon,std::span<const std::uint32_t> palette,std::vector<std::uint8_t> source_indices){
+    if(palette.empty() || icon.rgba.empty())return {};
+    const bool preserve_indices=source_indices.size()==icon.rgba.size();
+    source_indices.resize(icon.rgba.size());
+    const DibRowCodec codec(8,{0xff0000,0xff00,0xff,0},palette);
+    (void)codec.encode(icon.rgba,source_indices,preserve_indices);
+    apply_image_list_palette(icon,palette,source_indices);
+    return source_indices;
+}
+void initialize_image_list_palette(GuiImageList& list){
+    const auto depth=image_list_palette_depth(list.flags);
+    if(list.palette.size()==(depth?1U<<depth:0U))return;
+    auto palette=gui_dib_palette(depth);
+    std::vector<std::vector<std::uint8_t>> indices;
+    if(!palette.empty()){
+        auto images=list.images;
+        indices.reserve(images.size());
+        for(auto& icon:images)indices.push_back(index_image_list_icon(icon,palette));
+        list.images=std::move(images);
+    }
+    list.palette=std::move(palette);
+    list.color_indices=std::move(indices);
+    list.palette_set=false;
+}
+namespace {
 // CreateToolbar、CreateToolbarEx 與工具列訊息共用客體按鈕結構的長度與欄位。
 bool valid_toolbar_stride(const GuiControlAbi& abi,unsigned size){
     return size==12 || size==abi.toolbar_string || size==abi.toolbar_size;
@@ -256,15 +305,82 @@ GuiToolbarButton read_toolbar_button(const GuestMemory& memory,const GuiControlA
     }
     return button;
 }
-std::uint64_t bitmap_images(GuiImageList& list,const GuiBitmap& bitmap,const GuiBitmap* mask,std::optional<std::uint32_t> transparent,bool replace,std::int32_t index){
+std::vector<std::uint8_t> bitmap_image_indices(const GuestMemory& memory,const GuiBitmap& bitmap,
+    std::uint32_t left,std::uint32_t width,std::uint32_t height){
+    const auto depth=bitmap.bits_per_pixel;
+    if(!bitmap.dib_address || (depth!=1 && depth!=4 && depth!=8))return {};
+    const auto first_byte=left*depth/8;
+    const auto row_size=((left+width)*depth+7)/8-first_byte;
+    const auto first_pixel=left-first_byte*8/depth;
+    std::vector<std::uint8_t> row(row_size),indices(static_cast<std::size_t>(width)*height);
+    for(std::uint32_t y=0;y<height;++y){
+        const auto physical=bitmap.signed_height<0?y:bitmap.height-y-1;
+        memory.read(GuestAddress{bitmap.dib_address+static_cast<std::size_t>(physical)*bitmap.stride+first_byte},row);
+        for(std::uint32_t x=0;x<width;++x)
+            indices[static_cast<std::size_t>(y)*width+x]=static_cast<std::uint8_t>(dib_palette_index(row,first_pixel+x,depth));
+    }
+    return indices;
+}
+void project_indexed_list(const GuiImageList& list,GuiBitmap& atlas){
+    if(list.palette.empty())return;
+    constexpr std::uint32_t columns=4;
+    atlas.bits_per_pixel=static_cast<std::uint16_t>(image_list_palette_depth(list.flags));
+    atlas.dib_palette=list.palette;
+    atlas.raw_alpha=false;
+    std::fill(atlas.pixels.begin(),atlas.pixels.end(),list.palette.front());
+    const auto width=static_cast<std::uint32_t>(list.width),height=static_cast<std::uint32_t>(list.height);
+    for(std::size_t n=0;n<list.color_indices.size();++n){
+        const auto& indices=list.color_indices[n];
+        if(indices.size()!=static_cast<std::size_t>(width)*height)continue;
+        const auto left=n%columns*width,top=n/columns*height;
+        if(left+width>atlas.width || top+height>atlas.height)break;
+        for(std::uint32_t y=0;y<height;++y){
+            const auto in=indices.begin()+static_cast<std::ptrdiff_t>(y*width);
+            auto out=atlas.pixels.begin()+static_cast<std::ptrdiff_t>((top+y)*atlas.width+left);
+            std::transform(in,in+width,out,[&](auto index){return list.palette[index];});
+        }
+    }
+}
+std::uint64_t bitmap_images(const GuestMemory& memory,GuiImageList& list,const GuiBitmap& bitmap,const GuiBitmap* mask,
+                            std::optional<std::uint32_t> transparent,bool replace,std::int32_t index){
         const auto width=static_cast<std::uint32_t>(list.width),height=static_cast<std::uint32_t>(list.height);
         if(!width || !height || bitmap.width<width || bitmap.height<height || (mask && (mask->width<bitmap.width || mask->height<height)))return UINT64_MAX;
         const auto count=replace?1U:bitmap.width/width;
         if((replace && (index<0 || static_cast<std::size_t>(index)>=list.images.size())) || (!replace && count>65536-list.images.size()))return UINT64_MAX;
+        const bool indexed=!list.palette.empty();
+        auto palette=list.palette;
+        const bool adopt=indexed && !replace && list.images.empty() && !list.palette_set && !bitmap.dib_palette.empty();
+        if(adopt)std::copy_n(bitmap.dib_palette.begin(),std::min(palette.size(),bitmap.dib_palette.size()),palette.begin());
         std::vector<GuiIcon> icons;icons.reserve(count);
-        for(std::uint32_t n=0;n<count;++n)icons.push_back(image_list_bitmap_icon(list,bitmap,mask,n*width,0,transparent));
-        if(replace){list.images[static_cast<std::size_t>(index)]=std::move(icons.front());return UINT64_C(1);}
-        const auto first=list.images.size();for(auto& icon:icons)list.images.push_back(std::move(icon));return static_cast<std::uint64_t>(first);
+        std::vector<std::vector<std::uint8_t>> indices;
+        if(indexed)indices.reserve(count);
+        for(std::uint32_t n=0;n<count;++n){
+            auto icon=image_list_bitmap_icon(list,bitmap,mask,n*width,0,transparent);
+            if(indexed){
+                auto source=bitmap_image_indices(memory,bitmap,n*width,width,height);
+                // 遮罩與色彩索引各自保存；即使像素被遮罩，也可沿用來源條帶的顏色索引。
+                for(std::size_t i=0;i<source.size();++i){
+                    if(!(icon.rgba[i]>>24) && source[i]<bitmap.dib_palette.size())icon.rgba[i]=bitmap.dib_palette[source[i]];
+                }
+                indices.push_back(index_image_list_icon(icon,palette,std::move(source)));
+            }
+            icons.push_back(std::move(icon));
+        }
+        if(replace){
+            const auto slot=static_cast<std::size_t>(index);
+            list.images[slot]=std::move(icons.front());
+            if(indexed)list.color_indices[slot]=std::move(indices.front());
+            list.item_states.erase(slot);
+            return UINT64_C(1);
+        }
+        const auto first=list.images.size();
+        if(indexed && first+count>list.color_indices.capacity())
+            list.color_indices.reserve(std::max(first+count,list.color_indices.capacity()*2));
+        list.images.insert(list.images.end(),std::make_move_iterator(icons.begin()),std::make_move_iterator(icons.end()));
+        if(indexed)list.color_indices.insert(list.color_indices.end(),std::make_move_iterator(indices.begin()),std::make_move_iterator(indices.end()));
+        if(adopt){list.palette=std::move(palette);list.palette_set=true;}
+        list.account_for_append(count);
+        return static_cast<std::uint64_t>(first);
     }
 constexpr std::size_t notify_bytes=gui_control_notification_bytes;
 std::u16string list_text(const GuiItem& item,std::uint32_t subitem){
@@ -722,36 +838,66 @@ std::optional<std::uint32_t> WindowsServices::invoke_control_api(GuestState& sta
         result=write_gui_combo_info(memory,arg(0),arg(1));
     }else if(symbol=="ImageList_Create"){
         if(d(0) && d(1) && d(0)<=4096 && d(1)<=4096 && d(3)<=65536 && gui_.image_lists.size()<4096){
-            result=gui_.next_object++;GuiImageList list;list.width=signed_value(arg(0));list.height=signed_value(arg(1));list.flags=d(2);gui_.image_lists.emplace(result,std::move(list));
+            GuiImageList list;
+            list.width=signed_value(arg(0));list.height=signed_value(arg(1));list.flags=d(2);
+            list.initialize_capacity(d(3),signed_value(arg(4)));
+            initialize_image_list_palette(list);
+            result=gui_.next_object++;
+            gui_.image_lists.emplace(result,std::move(list));
         }
-    }else if(symbol=="ImageList_Destroy"){
-        // 仍有 IImageList 參照（HIMAGELIST_QueryInterface）時只釋放建立者的參照。
-        const auto com=gui_.image_list_com.find(arg(0));
-        if(com!=gui_.image_list_com.end() && com->second.references>1 && gui_.image_lists.contains(arg(0))){--com->second.references;arg.return_to(state,1);return std::nullopt;}
-        if(com!=gui_.image_list_com.end()){(void)free_heap(memory,com->second.object,state);gui_.image_list_com.erase(com);}
-        if(const auto found=gui_.image_lists.find(arg(0));found!=gui_.image_lists.end()){
-            for(const auto bitmap:{found->second.image_bitmap,found->second.mask_bitmap}){
-                gui_.bitmaps.erase(bitmap);rasters_.erase(bitmap);raster_shared_.erase(bitmap);
-            }
-        }
-        result=gui_.image_lists.erase(arg(0))?1:0;
-        for(const auto& [handle,window]:gui_.windows)if((window.tab && window.tab->image_list==arg(0)) || (window.header && std::find(window.header->image_lists.begin(),window.header->image_lists.end(),arg(0))!=window.header->image_lists.end()) || std::find(window.list_image_lists.begin(),window.list_image_lists.end(),arg(0))!=window.list_image_lists.end())present_gui(handle);
     }
-    else if(symbol.starts_with("ImageList_")){
+    else if(symbol.starts_with("ImageList_") || symbol=="#390"){
         const auto found=gui_.image_lists.find(arg(0));
         if(found==gui_.image_lists.end())result=symbol=="ImageList_ReplaceIcon" || symbol.starts_with("ImageList_Add")?UINT64_MAX:0;
         else {
             auto& list=found->second;
             if(symbol=="ImageList_GetImageCount")result=list.images.size();
-            else if(symbol=="ImageList_SetImageCount"){if(d(1)<=65536){list.images.resize(d(1));result=1;}}
+            else if(symbol=="ImageList_SetImageCount"){
+                if(d(1)<=65536){
+                    if(!list.palette.empty())list.color_indices.reserve(d(1));
+                    list.images.resize(d(1));
+                    if(!list.palette.empty())list.color_indices.resize(d(1));
+                    list.item_states.erase(list.item_states.lower_bound(d(1)),list.item_states.end());
+                    list.capacity=GuiImageList::slot_count(list.images.size()+1);
+                    for(auto& overlay:list.overlays)if(overlay>=static_cast<std::int32_t>(d(1)))overlay=-1;
+                    result=1;
+                }
+            }
             else if(symbol=="ImageList_GetIconSize"){if(arg(1))memory.store(GuestAddress{arg(1)},32,static_cast<std::uint32_t>(list.width));if(arg(2))memory.store(GuestAddress{arg(2)},32,static_cast<std::uint32_t>(list.height));result=1;}
             else if(symbol=="ImageList_GetBkColor")result=list.background;
             else if(symbol=="ImageList_SetBkColor"){result=list.background;list.background=d(1);}
+            else if(symbol=="#390"){
+                const auto start=d(1);
+                const auto count=start<list.palette.size()?std::min<std::size_t>(d(2),list.palette.size()-start):0;
+                if(count && arg(3)){
+                    memory.check(GuestAddress{arg(3)},count*4,Access::Read);
+                    auto palette=list.palette;
+                    for(std::size_t i=0;i<count;++i){
+                        const auto value=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(3)+i*4},32));
+                        palette[start+i]=((value>>16)&0xffU)|(value&0xff00U)|((value&0xffU)<<16);
+                    }
+                    if(palette!=list.palette){
+                        auto recolored=list.images;
+                        for(std::size_t i=0;i<list.color_indices.size();++i)
+                            apply_image_list_palette(recolored[i],palette,list.color_indices[i]);
+                        list.palette=std::move(palette);
+                        list.images=std::move(recolored);
+                        if(const auto atlas=gui_.bitmaps.find(list.image_bitmap);atlas!=gui_.bitmaps.end()){
+                            project_indexed_list(list,atlas->second);
+                            rasters_.erase(atlas->first);raster_shared_.erase(atlas->first);
+                        }
+                    }
+                    list.palette_set=true;
+                    result=count;
+                }
+            }
             else if(symbol=="ImageList_Draw" || symbol=="ImageList_DrawEx"){
                 // DrawEx 的 dx／dy 是自左上角裁取的繪製範圍，不是縮放；CLR_DEFAULT 背景沿用清單背景色。
                 const bool ex=symbol=="ImageList_DrawEx";
                 const auto background=!ex || d(7)==0xff000000U?list.background:d(7),foreground=ex?d(8):0xff000000U;
-                result=draw_image_list(memory,list,d(1),arg(2),signed_value(arg(3)),signed_value(arg(4)),ex?d(5):0,ex?d(6):0,0,0,background,foreground,d(ex?9:5));
+                const auto style=d(ex?9:5);
+                if(list.prepare_image_draw(d(1),style))
+                    result=draw_image_list(memory,list,d(1),arg(2),signed_value(arg(3)),signed_value(arg(4)),ex?d(5):0,ex?d(6):0,0,0,background,foreground,style);
             }else if(symbol=="ImageList_GetImageInfo"){
                 // comctl32 v6 以每列 4 格排列內部條帶；hbmMask 僅在 ILC_MASK 清單存在。
                 if(arg(2) && d(1)<list.images.size()){
@@ -764,7 +910,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_control_api(GuestState& sta
                     image.raw_alpha=(list.flags&0xfeU)==0x20U;
                     GuiBitmap mask;mask.width=image.width;mask.height=image.height;mask.bits_per_pixel=1;
                     if(list.flags&1U)mask.pixels.assign(pixels,0xffffffU);
-                    for(std::size_t n=0;n<list.images.size();++n){auto icon=list.images[n];if(icon.mask_pixels.empty() || (!icon.monochrome && icon.color_pixels.empty()))finish_icon(icon);const auto count=static_cast<std::size_t>(icon.width)*icon.height;
+                    for(std::size_t n=0;n<list.images.size();++n){auto icon=list.images[n];if(!icon.width || !icon.height)continue;
+                        if(icon.mask_pixels.empty() || (!icon.monochrome && icon.color_pixels.empty()))finish_icon(icon);const auto count=static_cast<std::size_t>(icon.width)*icon.height;
                         if(icon.mask_pixels.size()<count*(icon.monochrome?2U:1U) || (!icon.monochrome && icon.color_pixels.size()!=count))continue;const auto left=static_cast<std::uint32_t>(n%columns)*width,top=static_cast<std::uint32_t>(n/columns)*height;
                         for(std::uint32_t y=0;y<std::min(height,icon.height);++y)for(std::uint32_t x=0;x<std::min(width,icon.width);++x){const auto i=static_cast<std::size_t>(y)*icon.width+x,at=static_cast<std::size_t>(top+y)*image.width+left+x;
                             image.pixels[at]=icon.monochrome?(icon.mask_pixels[count+i]?0xffffffU:0U):
@@ -772,6 +919,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_control_api(GuestState& sta
                             if(!mask.pixels.empty())mask.pixels[at]=icon.mask_pixels[i]?0xffffffU:0U;
                         }
                     }
+                    project_indexed_list(list,image);
                     const auto update_bitmap=[&](std::uint64_t& handle,GuiBitmap&& bitmap){
                         if(!handle)handle=gui_.next_object++;
                         rasters_.erase(handle);raster_shared_.erase(handle);
@@ -787,15 +935,44 @@ std::optional<std::uint32_t> WindowsServices::invoke_control_api(GuestState& sta
             }
             else if(symbol=="ImageList_ReplaceIcon" || symbol=="ImageList_AddIcon"){
                 const auto index=symbol=="ImageList_AddIcon"?-1:signed_value(arg(1));const auto icon=gui_.icons.find(arg(symbol=="ImageList_AddIcon"?1:2));result=UINT64_MAX;
-                if(icon!=gui_.icons.end()){
+                if(icon!=gui_.icons.end() && list.width && list.height){
                     auto resized=icon->second;if(resized.width && resized.height)resize_icon(resized,static_cast<std::uint32_t>(list.width),static_cast<std::uint32_t>(list.height));
-                    if(index==-1 && list.images.size()<65536){result=list.images.size();list.images.push_back(std::move(resized));}
-                    else if(index>=0 && static_cast<std::size_t>(index)<list.images.size()){list.images[static_cast<std::size_t>(index)]=std::move(resized);result=static_cast<std::uint32_t>(index);}
+                    auto indices=index_image_list_icon(resized,list.palette);
+                    if(index==-1 && list.images.size()<65536){
+                        result=list.images.size();
+                        if(!list.palette.empty() && list.color_indices.size()==list.color_indices.capacity())
+                            list.color_indices.reserve(std::max<std::size_t>(1,list.color_indices.capacity()*2));
+                        list.images.push_back(std::move(resized));
+                        if(!list.palette.empty())list.color_indices.push_back(std::move(indices));
+                        list.account_for_append(1);
+                    }
+                    else if(index>=0 && static_cast<std::size_t>(index)<list.images.size()){
+                        const auto slot=static_cast<std::size_t>(index);
+                        list.images[slot]=std::move(resized);
+                        if(!list.palette.empty())list.color_indices[slot]=std::move(indices);
+                        result=static_cast<std::uint32_t>(index);
+                    }
+                    if(result!=UINT64_MAX){
+                        list.item_states.erase(result);
+                        if(icon->second.width!=static_cast<std::uint32_t>(list.width) ||
+                           icon->second.height!=static_cast<std::uint32_t>(list.height))
+                            list.item_states[result]={icon->second.width,icon->second.height};
+                    }
                 }
             }else if(symbol=="ImageList_GetIcon"){
-                if(d(1)<list.images.size()){result=gui_.next_object++;gui_.icons.emplace(result,list.images[d(1)]);}
+                if(list.has_image(d(1))){list.touch_image(d(1));result=gui_.next_object++;gui_.icons.emplace(result,list.images[d(1)]);}
             }else if(symbol=="ImageList_Remove"){
-                if(d(1)==UINT32_MAX){list.images.clear();result=1;}else if(d(1)<list.images.size()){list.images.erase(list.images.begin()+d(1));result=1;}
+                if(d(1)==UINT32_MAX){
+                    list.images.clear();
+                    list.color_indices.clear();
+                    list.item_states.clear();
+                    list.capacity=list.growth_v5;
+                    list.overlays.fill(-1);
+                    result=1;
+                }else if(d(1)<list.images.size()){
+                    list.erase_image(d(1));
+                    result=1;
+                }
             }else if(symbol=="ImageList_Add" || symbol=="ImageList_AddMasked" || symbol=="ImageList_Replace"){
                 const bool replace=symbol=="ImageList_Replace",masked=symbol=="ImageList_AddMasked";
                 sync_raster_bitmap(memory,arg(replace?2:1));if(!masked)sync_raster_bitmap(memory,arg(replace?3:2));
@@ -803,7 +980,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_control_api(GuestState& sta
                 result=replace?0:UINT64_MAX;
                 if(bitmap!=gui_.bitmaps.end() && (masked || !arg(replace?3:2) || mask!=gui_.bitmaps.end())){
                     std::optional<std::uint32_t> color;if(masked)color=d(2)==0xff000000U?bitmap->second.pixels.front():d(2);
-                    const auto value=bitmap_images(list,bitmap->second,mask==gui_.bitmaps.end()?nullptr:&mask->second,color,replace,signed_value(arg(1)));
+                    const auto value=bitmap_images(memory,list,bitmap->second,mask==gui_.bitmaps.end()?nullptr:&mask->second,color,replace,signed_value(arg(1)));
                     result=replace && value==UINT64_MAX?0:value;
                 }
             }
@@ -836,7 +1013,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_control_api(GuestState& sta
                     const auto images=gui_.next_object++;window.list_image_lists[0]=images;window.list_icons=list->images;gui_.image_lists.emplace(images,std::move(*list));
                 }
                 layout_gui_toolbar(window);
-                if(bitmap){GuiImageList list;list.width=static_cast<std::int32_t>(window.toolbar_bitmap_width);list.height=static_cast<std::int32_t>(window.toolbar_bitmap_height);(void)bitmap_images(list,*bitmap,nullptr,bitmap->pixels.front(),false,-1);const auto images=gui_.next_object++;window.list_image_lists[0]=images;window.list_icons=list.images;gui_.image_lists.emplace(images,std::move(list));}
+                if(bitmap){GuiImageList list;list.width=static_cast<std::int32_t>(window.toolbar_bitmap_width);list.height=static_cast<std::int32_t>(window.toolbar_bitmap_height);(void)bitmap_images(memory,list,*bitmap,nullptr,bitmap->pixels.front(),false,-1);const auto images=gui_.next_object++;window.list_image_lists[0]=images;window.list_icons=list.images;gui_.image_lists.emplace(images,std::move(list));}
             }else {window.title=arg(1)?symbol.ends_with('W')?read_utf16(memory,GuestAddress{arg(1)}):ansi_to_utf16_lossy(read_ansi(memory,arg(1))):std::u16string{};window.status_parts.push_back({window.title,-1,0});}
             result=allocate_gui_window();gui_.windows.emplace(result,std::move(window));if(native_gui_)native_gui_->create(result,gui_.windows.at(result));
         }
@@ -1108,11 +1285,21 @@ std::optional<std::uint64_t> WindowsServices::gui_control_message(GuestMemory& m
                 auto stock=stock_toolbar_images(resource);if(!stock)return UINT64_MAX;
                 if(!gui_.image_lists.contains(w.list_image_lists[0])){const auto handle=gui_.next_object++;w.list_image_lists[0]=handle;gui_.image_lists.emplace(handle,GuiImageList{stock->width,stock->height});}
                 auto& list=gui_.image_lists.at(w.list_image_lists[0]);if(list.width!=stock->width || list.height!=stock->height)return UINT64_MAX;
-                const auto first=list.images.size();list.images.insert(list.images.end(),stock->images.begin(),stock->images.end());return update(first);
+                const auto first=list.images.size();
+                if(!list.palette.empty()){
+                    std::vector<std::vector<std::uint8_t>> indices;
+                    indices.reserve(stock->images.size());
+                    for(auto& icon:stock->images)indices.push_back(index_image_list_icon(icon,list.palette));
+                    list.color_indices.reserve(first+indices.size());
+                    list.images.insert(list.images.end(),std::make_move_iterator(stock->images.begin()),std::make_move_iterator(stock->images.end()));
+                    list.color_indices.insert(list.color_indices.end(),std::make_move_iterator(indices.begin()),std::make_move_iterator(indices.end()));
+                }else list.images.insert(list.images.end(),stock->images.begin(),stock->images.end());
+                list.account_for_append(stock->images.size());
+                return update(first);
             }
             if(!bitmap)return UINT64_MAX;
             if(!gui_.image_lists.contains(w.list_image_lists[0])){GuiImageList list;list.width=static_cast<std::int32_t>(w.toolbar_bitmap_width);list.height=static_cast<std::int32_t>(w.toolbar_bitmap_height);const auto handle=gui_.next_object++;gui_.image_lists.emplace(handle,std::move(list));w.list_image_lists[0]=handle;}
-            auto& list=gui_.image_lists.at(w.list_image_lists[0]);const auto first=bitmap_images(list,*bitmap,nullptr,bitmap->pixels.front(),false,-1);return update(first);
+            auto& list=gui_.image_lists.at(w.list_image_lists[0]);const auto first=bitmap_images(memory,list,*bitmap,nullptr,bitmap->pixels.front(),false,-1);return update(first);
         }
         if(m==0x43b){const auto minimum=static_cast<std::uint16_t>(lp),maximum=static_cast<std::uint16_t>(lp>>16);if(maximum<minimum || maximum>4096)return 0;w.toolbar_min_width=minimum;w.toolbar_max_width=maximum;return update(1);}
         if(m==0x43c){if(wp>1)return 0;w.toolbar_text_rows=wp;return update(1);}

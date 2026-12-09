@@ -6,7 +6,9 @@
 #include "gui_cursor_bounds.hpp"
 #include "service_callback_task.hpp"
 #include "windows_input_layout.hpp"
+#include "gui_input_block.hpp"
 #include "x64arm/windows_services.hpp"
+#include "gui_edit_word_break.hpp"
 #include "windows_icm_store.hpp"
 #include "gui_lifecycle_trace.hpp"
 #include "gui_paint_region.hpp"
@@ -180,6 +182,8 @@ std::optional<std::uint64_t> WindowsServices::default_gui_control(GuestMemory& m
     if(message.message==0x10d || message.message==0x10e)return 0;
     if(message.message==0xff){release_raw_input(message.lparam);return 0;}
     if(window.combo_owner && gui_control_class(window)==u"edit" && message.message==0x100 && (message.wparam==13 || message.wparam==27))return std::nullopt;
+    if(edit_word_arrow(message) && (threads_.input_queue(threads_.current).keys[17]&0x80U) &&
+       gui_control_class(window)==u"edit" && edit_word_break_procedure(window))return std::nullopt;
     if((window.calendar_owner || window.header_owner) && gui_control_class(window)==u"edit" && (message.message==8 || (message.message==0x100 && (message.wparam==13 || message.wparam==27))))return std::nullopt;
     if((gui_.clipboard_ole_object || gui_.clipboard_owner || !gui_.clipboard.empty()) && gui_control_class(window)==u"edit" &&
        ((message.message>=0x300 && message.message<=0x302) || (message.message==0x102 && (message.wparam==3 || message.wparam==22 || message.wparam==24))))return std::nullopt;
@@ -480,6 +484,11 @@ void WindowsServices::pump_gui(GuestMemory& memory, bool wait,std::uint64_t wait
         }
         if(msg.status_icon){if(const auto translated=gui_.status_icons.event(*msg.status_icon);translated && gui_.windows.contains(translated->owner))enqueue_gui_message({translated->owner,translated->wparam,translated->lparam,translated->message});continue;}
         msg.queue_priority=msg.message==15?2:1;
+        // BlockInput：封鎖期間丟棄宿主的鍵盤與滑鼠事件（注入的事件照常）；封鎖者已結束時解除。
+        if(const auto blocker=gui_input_blocker().load();blocker && !msg.injected && ((msg.message>=0x100 && msg.message<=0x108) || (msg.message>=0x200 && msg.message<=0x20e))){
+            if(threads_.items.contains(blocker))continue;
+            gui_input_blocker().store(0);
+        }
         if(msg.message==0x20a || msg.message==0x20e)dinput_mouse_wheel(static_cast<std::int16_t>(msg.wparam>>16),msg.message==0x20e);
         const bool physical_key=msg.message>=0x100 && msg.message<=0x105;
         const bool physical_mouse=msg.message>=0x200 && msg.message<=0x20e;

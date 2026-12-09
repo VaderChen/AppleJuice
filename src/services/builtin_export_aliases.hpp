@@ -384,7 +384,6 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     COMCTL_V6_EXPORT(FlatSB_SetScrollProp)
     COMCTL_V6_EXPORT(FlatSB_SetScrollRange)
     COMCTL_V6_EXPORT(FlatSB_ShowScrollBar)
-    COMCTL_V6_EXPORT(HIMAGELIST_QueryInterface)
 #define COMCTL_V6_IMAGE(name) COMCTL_V6_EXPORT(ImageList_##name)
     COMCTL_V6_IMAGE(Add)
     COMCTL_V6_IMAGE(AddIcon)
@@ -1492,6 +1491,29 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"sspicli.dll","LsaRegisterPolicyChangeNotification","advapi32.dll","LsaRegisterPolicyChangeNotification"},
     {"sspicli.dll","LsaUnregisterPolicyChangeNotification","advapi32.dll","LsaUnregisterPolicyChangeNotification"},
     {"sspicli.dll","LsaConnectUntrusted","secur32.dll","LsaConnectUntrusted"},
+    {"sspicli.dll","MakeSignature","secur32.dll","MakeSignature"},
+    {"sspicli.dll","VerifySignature","secur32.dll","VerifySignature"},
+    {"sspicli.dll","ImpersonateSecurityContext","secur32.dll","ImpersonateSecurityContext"},
+    {"sspicli.dll","RevertSecurityContext","secur32.dll","RevertSecurityContext"},
+    {"sspicli.dll","QuerySecurityContextToken","secur32.dll","QuerySecurityContextToken"},
+    {"sspicli.dll","ExportSecurityContext","secur32.dll","ExportSecurityContext"},
+    {"sspicli.dll","ImportSecurityContextA","secur32.dll","ImportSecurityContextA"},
+    {"sspicli.dll","ImportSecurityContextW","secur32.dll","ImportSecurityContextW"},
+    {"sspicli.dll","AddCredentialsA","secur32.dll","AddCredentialsA"},
+    {"sspicli.dll","AddCredentialsW","secur32.dll","AddCredentialsW"},
+    {"sspicli.dll","AddSecurityPackageA","secur32.dll","AddSecurityPackageA"},
+    {"sspicli.dll","AddSecurityPackageW","secur32.dll","AddSecurityPackageW"},
+    {"sspicli.dll","DeleteSecurityPackageA","secur32.dll","DeleteSecurityPackageA"},
+    {"sspicli.dll","DeleteSecurityPackageW","secur32.dll","DeleteSecurityPackageW"},
+    {"sspicli.dll","LsaCallAuthenticationPackage","secur32.dll","LsaCallAuthenticationPackage"},
+    {"sspicli.dll","SspiEncodeAuthIdentityAsStrings","secur32.dll","SspiEncodeAuthIdentityAsStrings"},
+    {"sspicli.dll","SspiEncodeStringsAsAuthIdentity","secur32.dll","SspiEncodeStringsAsAuthIdentity"},
+    {"sspicli.dll","SspiFreeAuthIdentity","secur32.dll","SspiFreeAuthIdentity"},
+    {"sspicli.dll","SspiLocalFree","secur32.dll","SspiLocalFree"},
+    {"sspicli.dll","SspiMarshalAuthIdentity","secur32.dll","SspiMarshalAuthIdentity"},
+    {"sspicli.dll","SspiPrepareForCredWrite","secur32.dll","SspiPrepareForCredWrite"},
+    {"sspicli.dll","SspiUnmarshalAuthIdentity","secur32.dll","SspiUnmarshalAuthIdentity"},
+    {"sspicli.dll","SspiZeroAuthIdentity","secur32.dll","SspiZeroAuthIdentity"},
     {"sspicli.dll","LsaRegisterLogonProcess","secur32.dll","LsaRegisterLogonProcess"},
     {"sspicli.dll","LsaLookupAuthenticationPackage","secur32.dll","LsaLookupAuthenticationPackage"},
     {"sspicli.dll","LsaDeregisterLogonProcess","secur32.dll","LsaDeregisterLogonProcess"},
@@ -1517,6 +1539,9 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"sspicli.dll","UnsealMessage","secur32.dll","DecryptMessage"},
     {"sspicli.dll","GetUserNameExA","secur32.dll","GetUserNameExA"},
     {"sspicli.dll","GetUserNameExW","secur32.dll","GetUserNameExW"},
+    {"mstask.dll","NetrJobAdd","netapi32.dll","NetScheduleJobAdd"},
+    {"mstask.dll","NetrJobDel","netapi32.dll","NetScheduleJobDel"},
+    {"mstask.dll","NetrJobGetInfo","netapi32.dll","NetScheduleJobGetInfo"},
     {"shlwapi.dll","#68","kernel32.dll","FormatMessageW"},
     {"unicows.dll","FormatMessageW","kernel32.dll","FormatMessageW"},
     {"ntoskrnl.exe","RtlZeroMemory","ntdll.dll","RtlZeroMemory"},{"ntoskrnl.exe","VerSetConditionMask","kernel32.dll","VerSetConditionMask"},{"ntoskrnl.exe","__C_specific_handler","kernel32.dll","__C_specific_handler"},
@@ -4025,6 +4050,11 @@ inline constexpr ServiceExportAlias service_export_aliases[]{
     {"kernel32.dll","_local_unwind","msvcrt.dll","_local_unwind"},
     // crypt32 的 Unicode 包裝與 TLS 內部輔助：簽章與 kernel32／advapi32 相同，沿用同一實作。
     {"kernelbase.dll","SetLocaleInfoW","kernel32.dll","SetLocaleInfoW"},
+    {"kernelbase.dll","CreateProcessInternalA","kernel32.dll","CreateProcessInternalA"},
+    {"kernelbase.dll","CreateProcessInternalW","kernel32.dll","CreateProcessInternalW"},
+    {"kernelbase.dll","IsEnclaveTypeSupported","kernel32.dll","IsEnclaveTypeSupported"},
+    {"kernelbase.dll","QueueUserAPC2","kernel32.dll","QueueUserAPC2"},
+    {"kernelbase.dll","BaseFlushAppcompatCache","kernel32.dll","BaseFlushAppcompatCache"},
     // cryptbase 是 advapi32 SystemFunction 加密輔助函式的實際提供者；兩邊同簽章同語義，共用 advapi32 的實作。
 #define CRYPTSP_PROVIDER_API(name,argc) {"cryptsp.dll",#name,"advapi32.dll",#name},
 #include "cryptsp_provider_exports.inc"

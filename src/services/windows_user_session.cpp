@@ -1,5 +1,6 @@
 #include "ansi_codepage.hpp"
 #include "gui_cursor_bounds.hpp"
+#include "gui_input_block.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_keyboard.hpp"
 #include "x64arm/windows_pointer.hpp"
@@ -52,7 +53,14 @@ std::span<const WindowsServiceDescriptor> user_session_service_descriptors(){
         {"user32.dll","LoadKeyboardLayoutEx",3},{"win32u.dll","NtUserLoadKeyboardLayoutEx",8},
         {"user32.dll","InitializeTouchInjection",2},{"user32.dll","InjectTouchInput",2},
         {"user32.dll","CreateSyntheticPointerDevice",3,0,0,7},{"user32.dll","InjectSyntheticPointerInput",3,0,0,4},{"user32.dll","DestroySyntheticPointerDevice",1},
-        {"win32u.dll","NtUserInitializePointerDeviceInjection",5,0,0,11},{"win32u.dll","NtUserRemoveInjectionDevice",1}
+        {"win32u.dll","NtUserInitializePointerDeviceInjection",5,0,0,11},{"win32u.dll","NtUserRemoveInjectionDevice",1},
+        // 輸入封鎖、工作站／登入程序登記與相容入口（user32_session_misc.inc）。
+        {"user32.dll","BlockInput",1},{"user32.dll","DrawAnimatedRects",4},{"user32.dll","SetDebugErrorLevel",1},{"user32.dll","RegisterSystemThread",2},{"user32.dll","LoadLocalFonts",0},
+        {"user32.dll","GetAppCompatFlags",1},{"user32.dll","WINNLSGetIMEHotkey",1},{"user32.dll","RegisterLogonProcess",2},{"user32.dll","RegisterServicesProcess",1},
+        {"user32.dll","SetLogonNotifyWindow",2},{"user32.dll","SetWindowStationUser",2},{"user32.dll","LockWindowStation",1},{"user32.dll","UnlockWindowStation",1},
+        {"user32.dll","RegisterUserApiHook",2},{"user32.dll","UnregisterUserApiHook",0},{"user32.dll","RegisterTasklist",1},{"user32.dll","IsWindowRedirectedForPrint",1},
+        {"user32.dll","User32InitializeImmEntryTable",1},{"user32.dll","UserClientDllInitialize",3},{"user32.dll","SetDeskWallpaper",1},{"user32.dll","DdeGetQualityOfService",3},
+        {"user32.dll","GetInputDesktop",0}
     };return table;
 }
 bool WindowsServices::window_update_locked(std::uint64_t handle)const{
@@ -171,6 +179,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_user_session(GuestState& st
         bridge.devices.erase(found);
     };
     try{
+#include "user32_session_misc.inc"
         if(symbol=="LockWindowUpdate"){
             if(!arg(0)){
                 // 解除鎖定：重新呈現整個視窗樹，並讓客體重新繪製被擋下的內容。

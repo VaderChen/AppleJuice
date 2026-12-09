@@ -225,12 +225,85 @@ struct GuiHeaderControl {
 struct GuiImageList {
     std::int32_t width{},height{};
     std::uint32_t flags{};
+    std::uint16_t capacity{1},initial_capacity{1};
     std::vector<GuiIcon> images{};
     std::uint32_t background{0xffffffffU};
+    std::uint16_t growth_v5{4},growth_v6{4};
     // ImageList_GetImageInfo 回傳的內部影像／遮罩條帶點陣圖；每次查詢依目前影像重建。
     std::uint64_t image_bitmap{},mask_bitmap{};
     // ImageList_SetOverlayImage：覆蓋遮罩 1～15 對應的影像索引（-1 未設定）。
     std::array<std::int32_t,15> overlays{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+    // 索引色清單保留實際色表與影像索引。GuiIcon 的像素是繪圖所用的投影。
+    std::vector<std::uint32_t> palette{};
+    std::vector<std::vector<std::uint8_t>> color_indices{};
+    bool palette_set{};
+    struct ItemState {
+        std::uint32_t original_width{},original_height{};
+        bool standby{},accessed{};
+        bool operator==(const ItemState&) const = default;
+    };
+    std::map<std::size_t,ItemState> item_states{};
+    bool track_access{};
+    static constexpr std::uint32_t max_serialized_slots=65535;
+    static std::uint16_t slot_count(std::size_t requested) noexcept {
+        return static_cast<std::uint16_t>(std::min<std::size_t>(requested,max_serialized_slots));
+    }
+    void initialize_capacity(std::uint32_t initial,std::int32_t grow) noexcept {
+        capacity=initial_capacity=slot_count(static_cast<std::size_t>(initial)+1);
+        const auto requested=static_cast<std::uint32_t>(std::clamp(grow,1,65530));
+        growth_v5=static_cast<std::uint16_t>((requested+3U)&~3U);
+        growth_v6=static_cast<std::uint16_t>((requested+5U)&~3U);
+    }
+    void account_for_append(std::size_t added) noexcept {
+        if(images.size()<capacity)return;
+        const auto expanded=capacity+std::max<std::size_t>(added,growth_v5)+1;
+        capacity=slot_count(std::max(expanded,images.size()+1));
+    }
+    void erase_image(std::size_t index) {
+        using Offset=std::vector<GuiIcon>::difference_type;
+        images.erase(images.begin()+static_cast<Offset>(index));
+        if(index<color_indices.size())color_indices.erase(color_indices.begin()+static_cast<Offset>(index));
+        item_states.erase(index);
+        for(auto next=item_states.upper_bound(index);next!=item_states.end();){
+            auto item=item_states.extract(next++);
+            --item.key();
+            item_states.insert(std::move(item));
+        }
+        for(auto& overlay:overlays){
+            if(overlay==static_cast<std::int32_t>(index))overlay=-1;
+            else if(overlay>static_cast<std::int32_t>(index))--overlay;
+        }
+    }
+    bool has_image(std::size_t index) const {
+        return index<images.size() && images[index].width && images[index].height;
+    }
+    bool image_is_standby(std::size_t index) const {
+        const auto found=item_states.find(index);
+        return found!=item_states.end() && found->second.standby;
+    }
+    void touch_image(std::size_t index) {
+        if(track_access || image_is_standby(index)){
+            auto& item=item_states[index];
+            item.standby=false;
+            item.accessed=true;
+        }
+    }
+    bool prepare_image_draw(std::size_t index,std::uint32_t style) {
+        const auto slot=(style>>8)&15U;
+        const auto overlay=slot?overlays[slot-1]:-1;
+        const auto overlay_index=static_cast<std::size_t>(overlay);
+        if(!has_image(index))return false;
+        if((style&0x8000U) && (image_is_standby(index) ||
+           (overlay>=0 && (!has_image(overlay_index) || image_is_standby(overlay_index)))))return false;
+        touch_image(index);
+        if(has_image(overlay_index))touch_image(overlay_index);
+        return true;
+    }
+    void copy_item_state(std::size_t target,const GuiImageList& source,std::size_t index) {
+        if(const auto found=source.item_states.find(index);found!=source.item_states.end())
+            item_states.insert_or_assign(target,found->second);
+        else item_states.erase(target);
+    }
     bool operator==(const GuiImageList&) const = default;
 };
 // comctl32 MRU 清單（CreateMRUListW）：值名從 a 到 }，共 29 個資料格，order 是由新到舊的格位字母（即登錄值 MRUList）。
@@ -1450,7 +1523,12 @@ struct GuiState : GuiStationNamespace {
     GuiImageDrag image_drag{};
     // HIMAGELIST_QueryInterface 的 IImageList 包裝：每個清單一個 COM 物件（客體記憶體只存 vtable 指標）；references 含建立者的參照，
     // ImageList_Destroy 只釋放建立者那一份，最後一個 Release 才銷毀清單。
-    struct ImageListCom {std::uint64_t object{};std::uint32_t references{};bool operator==(const ImageListCom&) const = default;};
+    struct ImageListCom {
+        std::uint64_t object{},callback{};
+        std::uint32_t references{};
+        bool extended{};
+        bool operator==(const ImageListCom&) const = default;
+    };
     std::map<std::uint64_t,ImageListCom> image_list_com{};std::uint64_t image_list_vtable{};
     bool eudc_enabled{true};
     std::map<std::uint64_t,std::shared_ptr<const void>> font_natives;
@@ -1645,6 +1723,8 @@ public:
     virtual bool accessibility_event(std::uint64_t,std::uint32_t,std::uint32_t) {return false;}
     // UIA notification 對應的朗讀公告；important=true 代表 NotificationProcessing_Important*。
     virtual bool accessibility_announcement(std::uint64_t,std::u16string_view,bool) {return false;}
+    // 螢幕排列、解析度或工作區變更的世代；後端收到宿主的螢幕參數變更通知時遞增，螢幕／工作區快取據此立即失效。
+    virtual std::uint64_t display_generation(){return 0;}
     virtual std::array<std::int32_t,4> work_area(){return {0,0,1440,900};}
     virtual std::array<std::int32_t,4> screen_area(){return {0,0,1440,900};}
     // 第一筆為主螢幕；預設只回報 screen_area／work_area（work_area 為 x, y, 寬, 高）。
@@ -1756,6 +1836,8 @@ public:
         if(!monitor || monitor>monitors().size())return std::nullopt;
         return true;
     }
+    // 桌面通知圖示的客體螢幕矩形（左、上、右、下）。未呈現的圖示沒有矩形。
+    virtual std::optional<std::array<std::int32_t,4>> status_icon_rectangle(std::uint64_t)const{return {};}
 };
 GuiFont gui_font(const GuiState&,std::uint64_t font_handle);
 // 字型字元集對應的 ANSI 碼頁（windows_fonts.cpp）；SYMBOL_CHARSET 回 0，代表位元組直接對應字碼。

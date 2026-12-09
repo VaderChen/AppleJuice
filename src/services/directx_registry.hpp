@@ -46,7 +46,7 @@ inline void refresh_directx_registry(RegistryState& registry,std::uint64_t share
         number(path,u"DedicatedVideoMemory",field(272,8),true);number(path,u"DedicatedSystemMemory",field(280,8),true);
         number(path,u"SharedSystemMemory",field(288,8),true);number(path,u"AdapterLuid",field(296,8),true);
         // 與 SetupAPI／KMT 驅動鍵的 DriverVersion 字串同一版本（a.b.c.d 依 16 位元分段組成 QWORD）。
-        number(path,u"DriverVersion",display_identity::version_number,true);
+        number(path,u"DriverVersion",display_identity::reported_version_number(),true);
         // 與 D3D11CreateDevice（最高 11_0、最低 10_0）及 D3D12CreateDevice（最高 12_1）實際接受的層級一致。
         number(path,u"MinFeatureLevel",0xa000,false);number(path,u"MaxD3D11FeatureLevel",0xb000,false);
         number(path,u"MaxD3D12FeatureLevel",0xc100,false);

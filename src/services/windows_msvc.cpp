@@ -554,12 +554,20 @@ std::span<const WindowsServiceDescriptor> msvc_service_descriptors(){
         }
         for(std::string_view dll:{"msvcp60.dll","msvcp70.dll","msvcp71.dll","msvcp80.dll","msvcp90.dll","msvcp100.dll","msvcp110.dll","msvcp120.dll","msvcp140.dll"}){
             const auto ver=msvcp_detail::stream_version(dll);
-            for(const auto& entry:msvcp_classic::entries){
+            for(const auto group:{std::span<const msvcp_classic::Entry>{msvcp_classic::entries},
+                                  std::span<const msvcp_classic::Entry>{msvcp_classic::modern_lifetime},
+                                  std::span<const msvcp_classic::Entry>{msvcp_classic::facet_builders}})for(const auto& entry:group){
                 if(ver<entry.first || ver>entry.last)continue;
                 all.push_back({dll,entry.win32,entry.arguments,0,0,0,!entry.member});
                 if(ver!=70 && ver!=71 && entry.win64!=entry.win32)
                     all.push_back({dll,entry.win64,entry.arguments+entry.member,0,0,0,!entry.member});
             }
+        }
+        for(const auto dll:{"msvcp110.dll","msvcp120.dll"}){
+            all.push_back({dll,"?_Throw_Cpp_error@std@@YAXH@Z",1,0,0,0,true});
+            all.push_back({dll,"?_Xregex_error@std@@YAXW4error_type@regex_constants@1@@Z",1,0,0,0,true});
+            all.push_back({dll,detail::thread_lock_throw,0,0,0,0,true});
+            all.push_back({dll,detail::thread_resource_throw,0,0,0,0,true});
         }
         for(std::string_view dll:{"msvcp60.dll","msvcp70.dll","msvcp71.dll","msvcp80.dll","msvcp90.dll","msvcp100.dll","msvcp110.dll"}){
             const auto ver=msvcp_detail::stream_version(dll);
@@ -1317,10 +1325,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvc(GuestState& state,Gues
         throw_msvc_exception(state,memory,service,service.family=="msvcp60.dll"?MsvcExceptionKind::BadAlloc60:MsvcExceptionKind::BadAlloc);
         return {};
     }
-    if(service.symbol==msvcp_string_abi::invalid_argument || detail::find_msvc_exception_export(service.family,service.symbol,x86_))
+    if(service.symbol==msvcp_string_abi::invalid_argument || detail::thread_exception_throw(service.symbol) ||
+       detail::find_msvc_exception_export(service.family,service.symbol,x86_))
         return invoke_rtti(state,memory,service);
     if((service.family=="msvcp100.dll" || service.family=="msvcp120.dll") && service.symbol.find("_Lockit@std@@")!=service.symbol.npos)return invoke_nt_native(state,memory,service);
-    if(service.symbol.starts_with("?_Throw_C_error@") || service.symbol.starts_with("?_XGetLastError@") || service.symbol.starts_with("?generic_category@") || service.symbol.starts_with("?system_category@") || service.symbol.starts_with("?iostream_category@") || service.symbol.starts_with("?_Winerror_map@") || service.symbol.starts_with("?_Winerror_message@") || service.symbol.starts_with("?_Syserror_map@") || service.symbol.starts_with("?_Throw_future_error@") || service.symbol.starts_with("?_Rethrow_future_exception@"))return invoke_msvcp100(state,memory,service);
+    if(service.symbol.starts_with("?_Throw_C_error@") || service.symbol.starts_with("?_Throw_Cpp_error@") || service.symbol.starts_with("?_XGetLastError@") || service.symbol.starts_with("?generic_category@") || service.symbol.starts_with("?system_category@") || service.symbol.starts_with("?iostream_category@") || service.symbol.starts_with("?_Winerror_map@") || service.symbol.starts_with("?_Winerror_message@") || service.symbol.starts_with("?_Syserror_map@") || service.symbol.starts_with("?_Throw_future_error@") || service.symbol.starts_with("?_Rethrow_future_exception@"))return invoke_msvcp100(state,memory,service);
     // 只有 std 命名空間的自由函式使用這組拋出服務。類別的 _Xsgetn_s 等成員沿其 thiscall 版面派送。
     const auto owner=service.symbol.find('@');
     const bool std_throw=service.symbol.starts_with("?_X") && owner!=service.symbol.npos && service.symbol.substr(owner).starts_with("@std@@YA");
@@ -1331,7 +1340,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvc(GuestState& state,Gues
     const auto abi_version=msvcp_detail::stream_version(service.family);
     if(msvcp_ctype_lifetime::modern_member(abi_version,symbol,x86_) || msvcp_ctype_lifetime::find(abi_version,symbol,x86_) || msvcp_ctype_lifetime::deletion(service.family,x86_)>=0)
         return invoke_msvcp100(state,memory,service);
-    if(msvcp_classic::find(abi_version,symbol,x86_) || service.family==msvcp_classic::cleanup ||
+    if(msvcp_classic::exported(abi_version,symbol,x86_) || service.family==msvcp_classic::cleanup ||
        service.family==msvcp_classic::compact_default || service.family==msvcp_classic::deletion[!x86_])return invoke_msvcp100(state,memory,service);
 #include "msvcp_locimp_add_facet.inc"
     if(const auto id=msvcp_cvt_links::id(abi_version,symbol);id>=0){
@@ -1637,7 +1646,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvc(GuestState& state,Gues
         symbol.find("@threads@stdext@@")!=symbol.npos || symbol.find("ctype_base@")!=symbol.npos || symbol.find("_Timevec@")!=symbol.npos || symbol.find("_Winit@")!=symbol.npos || symbol.find("_UShinit@")!=symbol.npos ||
         symbol.starts_with("?setbase@") || symbol.starts_with("?setiosflags@") || symbol.starts_with("?resetiosflags@") || symbol=="?set_new_handler@std@@YAP6AXXZP6AXXZ@Z" || symbol.find("numpunct_byname@")!=symbol.npos ||
         symbol.find("@locale@std@@")!=symbol.npos || symbol.starts_with("?__ExceptionPtr") || symbol.starts_with("?setw@") || symbol.starts_with("?setprecision@") || symbol.starts_with("?_Throw_C_error@") ||
-        symbol.starts_with("?_Throw_Cpp_error@") || symbol.find("ios_base@std@@")!=symbol.npos || symbol.find("time_put@")!=symbol.npos || symbol.find("time_get@")!=symbol.npos ||
+        symbol.find("ios_base@std@@")!=symbol.npos || symbol.find("time_put@")!=symbol.npos || symbol.find("time_get@")!=symbol.npos ||
         symbol.find("_Init_locks@std@@")!=symbol.npos)))return invoke_msvcp100(state,memory,service);
     if(symbol=="__processing_throw"){
         // vcruntime 每執行緒的 _ProcessingThrow；FH4 在派送 catch 期間增減。

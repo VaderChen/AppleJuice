@@ -212,13 +212,27 @@ std::span<const WritableExport> builtin_writable_exports(std::string_view module
             auto& data=result[family];
             const bool vc12=std::string_view(family)=="msvcp120.dll";
             data.push_back({msvcp_classic::classic_cell[0],msvcp_classic::classic_cell[1]});
-            data.push_back({counter,counter,std::size(classic_symbols)});
+            constexpr unsigned money_start=classic_cell_count+msvcp_messages::ids.size();
+            data.push_back({counter,counter,money_start+msvcp_money::facet_count-1});
             for(const auto& entries:{std::span<const std::string_view>(classic_symbols),std::span<const std::string_view>(deferred_symbols)}){
                 for(const auto symbol:entries){
                     const auto name=modern_symbol(symbol,vc12);
                     data.push_back({name,name,compact_classic_id(symbol)});
                 }
             }
+            for(unsigned kind=0;kind<msvcp_messages::ids.size();++kind){
+                const auto id=msvcp_messages::ids[kind];
+                data.push_back({id,id,classic_cell_count+kind});
+            }
+            for(unsigned kind=0;kind<msvcp_money::punct_ids.size();++kind)for(unsigned international=0;international<2;++international){
+                const auto id=msvcp_money::punct_ids[kind][international];
+                data.push_back({id,id,money_start+msvcp_money::punct_index(kind,international)});
+            }
+            for(unsigned output=0;output<msvcp_money::io_ids.size();++output)
+                for(unsigned kind=0;kind<msvcp_money::io_ids[output].size();++kind){
+                    const auto id=msvcp_money::io_ids[output][kind];
+                    data.push_back({id,id,money_start+msvcp_money::io_index(output,kind)});
+                }
             append(family,modern_ushort);
         }
         for(auto dll:{"msvcp120.dll","msvcp140.dll"}){
@@ -234,7 +248,7 @@ std::span<const WritableExport> builtin_writable_exports(std::string_view module
             result[module.name].push_back({msvcp_ios_words::index,msvcp_ios_words::index});
         for(const auto& e:msvcp_filebuf::initializers())if(e.win32==win32)
             result[e.dll].push_back({e.cell,e.cell});
-        append("msvcp_win.dll",system_facets);
+        result["msvcp_win.dll"].push_back({time_get_ushort,time_get_ushort});
         append(satellite,unicode_facets);
         for(auto family:{"msvcp60.dll","msvcp70.dll","msvcp71.dll","msvcp80.dll","msvcp90.dll"}){
             if(!win32 && (std::string_view(family)=="msvcp70.dll" || std::string_view(family)=="msvcp71.dll"))continue;

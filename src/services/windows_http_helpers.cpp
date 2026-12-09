@@ -87,11 +87,13 @@ std::span<const WindowsServiceDescriptor> http_helper_service_descriptors(){
         {"wininet.dll","InternetSetPerSiteCookieDecisionA",2,0,0,0x2},{"wininet.dll","InternetSetPerSiteCookieDecisionW",2,0,0,0x2},
         {"wininet.dll","InternetGetPerSiteCookieDecisionA",2},{"wininet.dll","InternetGetPerSiteCookieDecisionW",2},
         {"wininet.dll","InternetEnumPerSiteCookieDecisionA",4,0,0,0x8},{"wininet.dll","InternetEnumPerSiteCookieDecisionW",4,0,0,0x8},{"wininet.dll","InternetClearAllPerSiteCookieDecisions",0},
-        {"wininet.dll","PrivacySetZonePreferenceW",4,0,0,0x7},{"wininet.dll","PrivacyGetZonePreferenceW",5,0,0,0x3}};
+        {"wininet.dll","PrivacySetZonePreferenceW",4,0,0,0x7},{"wininet.dll","PrivacyGetZonePreferenceW",5,0,0,0x3},
+        // 只以序數匯出的 Cookie 入口：#108／#110 ImportCookieFileA／W、#109／#111 ExportCookieFileA／W、#116／#117 IsDomainLegalCookieDomainA／W。
+        {"wininet.dll","#108",1},{"wininet.dll","#109",2},{"wininet.dll","#110",1},{"wininet.dll","#111",2},{"wininet.dll","#116",2},{"wininet.dll","#117",2}};
     return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_http_helpers(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
-    if(service.symbol.find("Cookie")!=std::string_view::npos || service.symbol.starts_with("Privacy"))return invoke_http_cookies(state,memory,service);
+    if(service.symbol.find("Cookie")!=std::string_view::npos || service.symbol.starts_with("Privacy") || service.symbol.starts_with('#'))return invoke_http_cookies(state,memory,service);
     const WindowsCall call(state,memory,service);const auto name=service.symbol;const bool inet=service.family=="wininet.dll";
     const bool wide=name.ends_with('W') || !inet;const unsigned unit=x86_?4:8;const std::uint8_t pointer_bits=x86_?32:64;
     const auto finish=[&](std::uint64_t value){call.return_to(state,value);return std::optional<std::uint32_t>{};};

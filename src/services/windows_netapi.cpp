@@ -41,6 +41,34 @@ std::span<const WindowsServiceDescriptor> netapi_service_descriptors(){
         {"ntdsapi.dll","DsIsMangledRdnValueA",3,0,0,6},{"ntdsapi.dll","DsIsMangledRdnValueW",3,0,0,6},
         {"ntdsapi.dll","DsIsMangledDnA",2,0,0,2},{"ntdsapi.dll","DsIsMangledDnW",2,0,0,2},
         {"netapi32.dll","NetApiBufferAllocate",2,0,0,1},{"netapi32.dll","NetapipBufferAllocate",2,0,0,1},{"netapi32.dll","NetApiBufferReallocate",3,0,0,2},{"netapi32.dll","NetApiBufferSize",2},
+        // 帳號／群組／共用寫入端、密碼原則、排程、NetBIOS 狀態與名稱驗證（netapi_account_write.inc）。
+        {"netapi32.dll","NetUserAdd",4,0,0,2},{"netapi32.dll","NetUserDel",2},{"netapi32.dll","NetUserSetInfo",5,0,0,4},{"netapi32.dll","NetUserSetGroups",5,0,0,0x14},
+        {"netapi32.dll","NetUserChangePassword",4},{"netapi32.dll","NetUserModalsGet",3,0,0,2},{"netapi32.dll","NetUserModalsSet",4,0,0,2},
+        {"netapi32.dll","NetLocalGroupAdd",4,0,0,2},{"netapi32.dll","NetLocalGroupDel",2},{"netapi32.dll","NetLocalGroupSetInfo",5,0,0,4},
+        {"netapi32.dll","NetLocalGroupAddMember",3},{"netapi32.dll","NetLocalGroupDelMember",3},
+        {"netapi32.dll","NetLocalGroupAddMembers",5,0,0,0x14},{"netapi32.dll","NetLocalGroupDelMembers",5,0,0,0x14},{"netapi32.dll","NetLocalGroupSetMembers",5,0,0,0x14},
+        {"netapi32.dll","NetGroupAdd",4,0,0,2},{"netapi32.dll","NetGroupDel",2},{"netapi32.dll","NetGroupSetInfo",5,0,0,4},{"netapi32.dll","NetGroupSetUsers",5,0,0,0x14},
+        {"netapi32.dll","NetGroupAddUser",3},{"netapi32.dll","NetGroupDelUser",3},{"netapi32.dll","NetGroupGetUsers",8,0,0,0x14},{"netapi32.dll","NetGetDisplayInformationIndex",4,0,0,2},
+        {"netapi32.dll","NetShareAdd",4,0,0,2},{"netapi32.dll","NetShareSetInfo",5,0,0,4},{"netapi32.dll","NetShareDel",3,0,0,4},{"netapi32.dll","NetShareDelSticky",3,0,0,4},{"netapi32.dll","NetShareCheck",3},
+        {"netapi32.dll","NetWkstaSetInfo",4,0,0,2},{"netapi32.dll","NetServerSetInfo",4,0,0,2},{"netapi32.dll","NetUseAdd",4,0,0,2},
+        {"netapi32.dll","NetScheduleJobAdd",3},{"netapi32.dll","NetScheduleJobDel",3,0,0,6},{"netapi32.dll","NetScheduleJobEnum",6,0,0,4},{"netapi32.dll","NetScheduleJobGetInfo",3,0,0,2},
+        {"netapi32.dll","NetValidatePasswordPolicy",5,0,0,4},{"netapi32.dll","NetValidatePasswordPolicyFree",1},
+        {"netapi32.dll","NetpNetBiosStatusToApiStatus",1,0,0,1},{"netapi32.dll","I_NetNameValidate",4,0,0,0xc},{"netapi32.dll","I_NetNameCompare",5,0,0,0x18},
+        // 服務已移除或未啟動的入口（netapi_retired.inc）。
+        {"netapi32.dll","NetAuditClear",3},{"netapi32.dll","NetAuditRead",11},{"netapi32.dll","NetAuditWrite",5},{"netapi32.dll","NetErrorLogClear",3},
+        {"netapi32.dll","NetErrorLogRead",11},{"netapi32.dll","NetErrorLogWrite",8},{"netapi32.dll","NetConfigGet",4},{"netapi32.dll","NetConfigGetAll",3},
+        {"netapi32.dll","NetConfigSet",7},{"netapi32.dll","NetServiceControl",5},{"netapi32.dll","NetServiceEnum",7},{"netapi32.dll","NetServiceGetInfo",4},
+        {"netapi32.dll","NetServiceInstall",5},{"netapi32.dll","NetMessageBufferSend",5},{"netapi32.dll","NetMessageNameAdd",2},{"netapi32.dll","NetMessageNameDel",2},
+        {"netapi32.dll","NetMessageNameEnum",7},{"netapi32.dll","NetMessageNameGetInfo",4},{"netapi32.dll","NetAlertRaise",3},{"netapi32.dll","NetAlertRaiseEx",4},
+        {"netapi32.dll","NetReplExportDirAdd",4},{"netapi32.dll","NetReplExportDirDel",2},{"netapi32.dll","NetReplExportDirEnum",7},
+        {"netapi32.dll","NetReplExportDirGetInfo",4},{"netapi32.dll","NetReplExportDirLock",2},{"netapi32.dll","NetReplExportDirSetInfo",5},
+        {"netapi32.dll","NetReplExportDirUnlock",3},{"netapi32.dll","NetReplGetInfo",3},{"netapi32.dll","NetReplImportDirAdd",4},{"netapi32.dll","NetReplImportDirDel",2},
+        {"netapi32.dll","NetReplImportDirEnum",7},{"netapi32.dll","NetReplImportDirGetInfo",4},{"netapi32.dll","NetReplImportDirLock",2},
+        {"netapi32.dll","NetReplImportDirUnlock",3},{"netapi32.dll","NetReplSetInfo",4},{"netapi32.dll","NetSessionDel",3},{"netapi32.dll","NetSessionGetInfo",5},
+        {"netapi32.dll","NetFileClose",2},{"netapi32.dll","NetFileGetInfo",4},{"netapi32.dll","NetConnectionEnum",8},{"netapi32.dll","NetServerTransportAdd",3},
+        {"netapi32.dll","NetServerTransportAddEx",3},{"netapi32.dll","NetServerTransportDel",3},{"netapi32.dll","NetServerTransportEnum",7},
+        {"netapi32.dll","NetServerComputerNameAdd",3},{"netapi32.dll","NetServerComputerNameDel",2},{"netapi32.dll","NetShareEnumSticky",7},
+        {"netapi32.dll","NetWkstaTransportAdd",4},{"netapi32.dll","NetWkstaTransportDel",3},
         {"netapi32.dll","NetWkstaGetInfo",3,0,0,2},{"netapi32.dll","NetServerGetInfo",3,0,0,2},{"netapi32.dll","NetWkstaUserGetInfo",3,0,0,2},
         {"netapi32.dll","NetWkstaUserEnum",7,0,0,0xa},{"netapi32.dll","NetWkstaTransportEnum",7,0,0,0xa},
         {"netapi32.dll","NetUserEnum",8,0,0,0x16},{"netapi32.dll","NetUserGetLocalGroups",8,0,0,0x2c},{"netapi32.dll","NetUserGetGroups",7,0,0,0x14},
@@ -258,7 +286,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_netapi(GuestState& state,Gu
         }
         // 以下皆以第一個引數為伺服器名稱（NetWkstaUserGetInfo 為保留參數）。
         const bool reserved_first=name=="NetWkstaUserGetInfo";
-        if(!reserved_first && !name.starts_with("DsGetSiteName") && !name.starts_with("DsGetDcName") && !local_server(arg(0)))return finish(bad_netpath);
+        // NetValidatePasswordPolicyFree 與 NetpNetBiosStatusToApiStatus 的第一個引數不是伺服器名稱。
+        const bool no_server=name=="NetValidatePasswordPolicyFree" || name=="NetpNetBiosStatusToApiStatus" || name=="NetAuditWrite" || name=="NetErrorLogWrite" ||
+            name=="NetAlertRaise" || name=="NetAlertRaiseEx";
+        if(!reserved_first && !no_server && !name.starts_with("DsGetSiteName") && !name.starts_with("DsGetDcName") && !local_server(arg(0)))return finish(bad_netpath);
         if(name.starts_with("DsGetDcName") || name.starts_with("DsGetSiteName")){
             // 工作群組電腦沒有網域與站台。
             const bool site=name.starts_with("DsGetSiteName");const auto out=arg(site?1:5);if(!out)return finish(invalid_parameter);memory.check(GuestAddress{out},unit,Access::Write);memory.store(GuestAddress{out},width,0);
@@ -393,6 +424,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_netapi(GuestState& state,Gu
         }
         if(name=="NetUseEnum"){if(u32(1)>2)return finish(invalid_level);return enumerate({},arg(2),u32(3),arg(4),arg(5),arg(6));} // 沒有連線中的網路磁碟或資源。
         if(name=="NetUseGetInfo"){if(!arg(1) || !arg(3))return finish(invalid_parameter);memory.store(GuestAddress{arg(3)},width,0);return finish(use_not_found);}
+#include "netapi_account_write.inc"
+#include "netapi_retired.inc"
         if(name=="NetUseDel"){if(!arg(1))return finish(invalid_parameter);if(u32(2)>2)return finish(invalid_parameter);return finish(use_not_found);}
         throw HostCallFault("尚未實作 netapi32 服務："+std::string(name));
     }catch(const MemoryFault&){return finish(invalid_parameter);}catch(const std::bad_alloc&){return finish(8);}

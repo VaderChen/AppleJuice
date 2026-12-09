@@ -1,5 +1,7 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_icon.hpp"
+#include "x64arm/windows_transform.hpp"
+#include "windows_wmf.hpp"
 #include <algorithm>
 #include <limits>
 
@@ -20,6 +22,19 @@ bool WindowsServices::draw_gui_icon(GuestMemory& memory,std::uint64_t hdc,std::u
     if(brush && !gui_.brushes.contains(brush) && !gui_.brush_pattern(brush) && (brush<0xb000 || brush>0xb005) && brush!=0xb012)brush=0;
     const std::array<std::int32_t,4> destination{x,y,x+static_cast<std::int32_t>(width),y+static_cast<std::int32_t>(height)},source{0,0,static_cast<std::int32_t>(icon.width),static_cast<std::int32_t>(icon.height)};
     if(!(flags&3) && !brush)return true;
+    if(const auto recorder=gui_.emf_recorders.find(hdc);recorder!=gui_.emf_recorders.end() && recorder->second.wmf){
+        if(brush)return fail(50);
+        const auto& dc=context->second;
+        GuiDraw draw;
+        draw.kind=GuiDraw::Kind::Icon;
+        draw.x=x;draw.y=y;draw.right=destination[2];draw.bottom=destination[3];
+        draw.transform=gui_device_transform(dc);
+        draw.clipped=dc.clipped;draw.clip=dc.clip;draw.excluded=dc.excluded;
+        try{wmf_draw_icon(recorder->second,draw,icon,flags&3);return true;}
+        catch(const std::bad_alloc&){return fail(8);}
+        catch(const std::logic_error&){return fail(50);}
+        catch(const std::range_error&){return fail(87);}
+    }
     auto target=raster_surface(memory,hdc);auto dc=context->second;
     if(!target){
         if(brush || (flags&3)!=3)return fail(50);

@@ -10,8 +10,7 @@
 //   視窗的左上角（NULL 為桌面），在工作區 DC 上繪製（扣掉非工作區位移，非工作區部分被裁切）。顯示前以 BitBlt 保存被覆蓋的畫面，
 //   隱藏或移動時貼回。
 // - ImageList_Write／WriteEx／Read：經客體 IStream 讀寫 ILHEAD、色彩條帶及遮罩。v5 條帶每列四格，v6 條帶直向排列。
-// - HIMAGELIST_QueryInterface：回傳包裝該清單的 IImageList（IUnknown 亦可；IImageList2 回 E_NOINTERFACE），32 個方法轉給 ImageList_*；
-//   同一清單只有一個物件（COM 識別一致），Release 到 0 時銷毀清單。
+// - HIMAGELIST_QueryInterface／ImageList_CoCreateInstance：同一清單共用 COM 身分與底層影像，v6 提供 IImageList2。
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_icon.hpp"
 #include "x64arm/windows_gui_abi.hpp"
@@ -22,6 +21,8 @@
 #include "x64arm/unicode.hpp"
 #include "service_callback_task.hpp"
 #include "ansi_codepage.hpp"
+#include "gui_edit_word_break.hpp"
+#include "image_list_palette.hpp"
 #include <algorithm>
 #include <bit>
 #include <cstdlib>
@@ -31,6 +32,20 @@ namespace x64arm {
 namespace {
 constexpr std::uint32_t clr_none=0xffffffffU,clr_default=0xff000000U;
 std::int32_t as_int(std::uint64_t value){return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(value));}
+void resize_image_list_icon(GuiIcon& icon,std::vector<std::uint8_t>& indices,std::uint32_t width,std::uint32_t height){
+    if(!icon.width || !icon.height || (icon.width==width && icon.height==height))return;
+    if(!indices.empty()){
+        std::vector<std::uint8_t> scaled(static_cast<std::size_t>(width)*height);
+        for(std::uint32_t y=0;y<height;++y){
+            const auto source_row=static_cast<std::size_t>(y)*icon.height/height*icon.width;
+            const auto target_row=static_cast<std::size_t>(y)*width;
+            for(std::uint32_t x=0;x<width;++x)
+                scaled[target_row+x]=indices[source_row+static_cast<std::size_t>(x)*icon.width/width];
+        }
+        indices=std::move(scaled);
+    }
+    resize_icon(icon,width,height);
+}
 constexpr std::uint32_t image_list_pixel_limit=16U*1024U*1024U;
 constexpr std::uint32_t image_list_bitmap_limit=8192;
 constexpr std::uint32_t image_list_stream_limit=image_list_pixel_limit*4+4096;
@@ -45,9 +60,10 @@ std::uint32_t load_le(std::span<const std::uint8_t> bytes,std::size_t at,unsigne
 // ImageList 串流的 BMP（BITMAPFILEHEADER＋BITMAPINFOHEADER＋調色盤＋由下而上的像素列）。pixel 依 GuiBitmap 的 COLORREF 排列。
 template<class Pixel>
 void append_bitmap_file(std::vector<std::uint8_t>& payload,std::uint32_t width,std::uint32_t height,
-                        unsigned depth,bool legacy_size,Pixel pixel){
+                        unsigned depth,bool legacy_size,Pixel pixel,std::span<const std::uint32_t> indexed_palette={}){
     const auto stride=(width*depth+31)/32*4;
-    const auto palette=gui_dib_palette(depth);
+    const auto default_palette=indexed_palette.empty()?gui_dib_palette(depth):std::vector<std::uint32_t>{};
+    const auto palette=indexed_palette.empty()?std::span<const std::uint32_t>(default_palette):indexed_palette;
     const auto offset=54U+static_cast<std::uint32_t>(palette.size())*4;
     const auto size=offset+stride*height;
     const auto start=payload.size();
@@ -61,6 +77,13 @@ void append_bitmap_file(std::vector<std::uint8_t>& payload,std::uint32_t width,s
     for(std::size_t i=0;i<palette.size();++i){
         const auto color=palette[i];
         store_le(out,54+i*4,((color&0xffU)<<16)|(color&0xff00U)|(color>>16),4);
+    }
+    if(!indexed_palette.empty()){
+        for(std::uint32_t y=0;y<height;++y){
+            const auto row=out.subspan(offset+static_cast<std::size_t>(height-1-y)*stride,stride);
+            for(std::uint32_t x=0;x<width;++x)store_dib_palette_index(row,x,depth,pixel(x,y));
+        }
+        return;
     }
     const std::array<std::uint32_t,4> masks=depth==16?std::array<std::uint32_t,4>{0x7c00U,0x3e0U,0x1fU,0}:
         std::array<std::uint32_t,4>{0xff0000U,0xff00U,0xffU,depth==32?0xff000000U:0U};
@@ -120,6 +143,9 @@ constexpr std::u16string_view comctl_classes[]{u"button",u"static",u"edit",u"lis
 std::span<const WindowsServiceDescriptor> comctl_misc_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"comctl32.dll","#341",4,0,0,0x4},{"comctl32.dll","#342",5,0,0,0x14},
+        {"comctl32.dll","#383",1},{"comctl32_v6.dll","#383",1},
+        {"comctl32.dll","#384",2,0,0,0x2},{"comctl32_v6.dll","#384",2,0,0,0x2},
+        {edit_word_break_family,edit_path_word_break_symbol,4,0,0,0x0e},
         {"comctl32.dll","InitializeFlatSB",1},{"comctl32.dll","UninitializeFlatSB",1},
         {"comctl32.dll","FlatSB_GetScrollProp",3,0,0,0x2},{"comctl32.dll","FlatSB_SetScrollProp",4,0,0,0xa},
         {"comctl32.dll","GetMUILanguage",0},{"comctl32.dll","InitMUILanguage",1,0,0,0x1},
@@ -143,9 +169,17 @@ std::span<const WindowsServiceDescriptor> comctl_misc_service_descriptors(){
         {"comctl32.dll","ImageList_DragShowNolock",1,0,0,0x1},{"comctl32.dll","ImageList_DragLeave",1},{"comctl32.dll","ImageList_EndDrag",0},
         {"comctl32.dll","ImageList_GetDragImage",2},{"comctl32.dll","ImageList_SetDragCursorImage",4,0,0,0xe},
         {"comctl32.dll","ImageList_Write",2},{"comctl32.dll","ImageList_Read",1},{"comctl32.dll","HIMAGELIST_QueryInterface",3},
+        {"comctl32.dll","ImageList_Destroy",1},{"comctl32_v6.dll","HIMAGELIST_QueryInterface",3},{"comctl32_v6.dll","ImageList_CoCreateInstance",4},
         {"comctl32_v6.dll","ImageList_Write",2},{"comctl32_v6.dll","ImageList_WriteEx",3,0,0,0x2},
         // IImageList 的 vtable 順序（commoncontrols.h）。
-        {"internal-imagelist","QueryInterface",3,0,0,0x0},{"internal-imagelist","AddRef",1,0,0,0x0},{"internal-imagelist","Release",1,0,0,0x0},{"internal-imagelist","Add",4,0,0,0x0},{"internal-imagelist","ReplaceIcon",4,0,0,0x2},{"internal-imagelist","SetOverlayImage",3,0,0,0x6},{"internal-imagelist","Replace",4,0,0,0x2},{"internal-imagelist","AddMasked",4,0,0,0x4},{"internal-imagelist","Draw",2,0,0,0x0},{"internal-imagelist","Remove",2,0,0,0x2},{"internal-imagelist","GetIcon",4,0,0,0x6},{"internal-imagelist","GetImageInfo",3,0,0,0x2},{"internal-imagelist","Copy",5,0,0,0x1a},{"internal-imagelist","Merge",8,0,0,0x3a},{"internal-imagelist","Clone",3,0,0,0x0},{"internal-imagelist","GetImageRect",3,0,0,0x2},{"internal-imagelist","GetIconSize",3,0,0,0x0},{"internal-imagelist","SetIconSize",3,0,0,0x6},{"internal-imagelist","GetImageCount",2,0,0,0x0},{"internal-imagelist","SetImageCount",2,0,0,0x2},{"internal-imagelist","SetBkColor",3,0,0,0x2},{"internal-imagelist","GetBkColor",2,0,0,0x0},{"internal-imagelist","BeginDrag",4,0,0,0xe},{"internal-imagelist","EndDrag",1,0,0,0x0},{"internal-imagelist","DragEnter",4,0,0,0xc},{"internal-imagelist","DragLeave",2,0,0,0x0},{"internal-imagelist","DragMove",3,0,0,0x6},{"internal-imagelist","SetDragCursorImage",5,0,0,0x1c},{"internal-imagelist","DragShowNolock",2,0,0,0x2},{"internal-imagelist","GetDragImage",5,0,0,0x0},{"internal-imagelist","GetItemFlags",3,0,0,0x2},{"internal-imagelist","GetOverlayImage",3,0,0,0x2}};
+        {"internal-imagelist","QueryInterface",3,0,0,0x0},{"internal-imagelist","AddRef",1,0,0,0x0},{"internal-imagelist","Release",1,0,0,0x0},{"internal-imagelist","Add",4,0,0,0x0},{"internal-imagelist","ReplaceIcon",4,0,0,0x2},{"internal-imagelist","SetOverlayImage",3,0,0,0x6},{"internal-imagelist","Replace",4,0,0,0x2},{"internal-imagelist","AddMasked",4,0,0,0x4},{"internal-imagelist","Draw",2,0,0,0x0},{"internal-imagelist","Remove",2,0,0,0x2},{"internal-imagelist","GetIcon",4,0,0,0x6},{"internal-imagelist","GetImageInfo",3,0,0,0x2},{"internal-imagelist","Copy",5,0,0,0x1a},{"internal-imagelist","Merge",8,0,0,0x3a},{"internal-imagelist","Clone",3,0,0,0x0},{"internal-imagelist","GetImageRect",3,0,0,0x2},{"internal-imagelist","GetIconSize",3,0,0,0x0},{"internal-imagelist","SetIconSize",3,0,0,0x6},{"internal-imagelist","GetImageCount",2,0,0,0x0},{"internal-imagelist","SetImageCount",2,0,0,0x2},{"internal-imagelist","SetBkColor",3,0,0,0x2},{"internal-imagelist","GetBkColor",2,0,0,0x0},{"internal-imagelist","BeginDrag",4,0,0,0xe},{"internal-imagelist","EndDrag",1,0,0,0x0},{"internal-imagelist","DragEnter",4,0,0,0xc},{"internal-imagelist","DragLeave",2,0,0,0x0},{"internal-imagelist","DragMove",3,0,0,0x6},{"internal-imagelist","SetDragCursorImage",5,0,0,0x1c},{"internal-imagelist","DragShowNolock",2,0,0,0x2},{"internal-imagelist","GetDragImage",5,0,0,0x0},{"internal-imagelist","GetItemFlags",3,0,0,0x2},{"internal-imagelist","GetOverlayImage",3,0,0,0x2},
+        // IImageList2 接在 IImageList 後，兩種客體 ABI 都使用 SDK 的方法順序。
+        {"internal-imagelist","Resize",3,0,0,0x6},{"internal-imagelist","GetOriginalSize",5,0,0,0x2},
+        {"internal-imagelist","SetOriginalSize",4,0,0,0xe},{"internal-imagelist","SetCallback",2},
+        {"internal-imagelist","GetCallback",3},{"internal-imagelist","ForceImagePresent",3,0,0,0x2},
+        {"internal-imagelist","DiscardImages",4,0,0,0x6},{"internal-imagelist","PreloadImages",2},
+        {"internal-imagelist","GetStatistics",2},{"internal-imagelist","Initialize",6,0,0,0x36},
+        {"internal-imagelist","Replace2",6,0,0,0x2},{"internal-imagelist","ReplaceFromImageList",6,0,0,0xa}};
     return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
@@ -162,6 +196,118 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
         // HMENU 等控制代碼在 LPINT 陣列中以 int 保存：符號延伸回原寬度。
         const auto handle_from_int=[&](std::uint32_t value){return x86_?std::uint64_t{value}:static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(value)));};
 
+        if(name=="#383"){
+            // READERMODEINFO 的 hwnd、RECT 與回呼欄位按客體指標寬度對齊。
+            constexpr std::uint32_t center_cursor=1,vertical_only=2,horizontal_only=4;
+            const auto info=call(0);
+            const auto bits=static_cast<std::uint8_t>(unit*8);
+            if(!info || m.load(GuestAddress{info},32)!=7*unit)co_return finish(0);
+            const auto hwnd=m.load(GuestAddress{info+unit},bits);
+            const auto flags=static_cast<std::uint32_t>(m.load(GuestAddress{info+2*unit},32));
+            const auto rectangle=m.load(GuestAddress{info+3*unit},bits);
+            const auto scroll=m.load(GuestAddress{info+4*unit},bits);
+            const auto translate=m.load(GuestAddress{info+5*unit},bits);
+            const auto initial=gui_.windows.find(hwnd);
+            if(!scroll || flags&~7U || initial==gui_.windows.end())co_return finish(0);
+            const auto area=rectangle?rect_at(rectangle):std::array<std::int32_t,4>{0,0,
+                static_cast<std::int32_t>(initial->second.width),static_cast<std::int32_t>(initial->second.height)};
+            if(area[0]>=area[2] || area[1]>=area[3])co_return finish(0);
+            const auto msg=scratch(x86_?32U:48U);
+            const auto user32=[&](std::string_view symbol){return entry("user32.dll",symbol);};
+            const auto capture=user32("SetCapture"),release_capture=user32("ReleaseCapture");
+            const auto expected_capture=gui_.capture_generation+(gui_.capture==hwnd?0U:1U);
+            const auto previous_capture=co_await service_callback::call_value(capture,{hwnd});
+            const auto captured=[&]{return gui_.capture==hwnd && gui_.capture_generation==expected_capture && gui_.windows.contains(hwnd);};
+            if(!captured())co_return finish(0);
+
+            const auto initial_origin=gui_client_origin(gui_,hwnd);
+            using Point=std::array<std::int64_t,2>;
+            const auto inside=[&](const Point& p){return p[0]>=area[0] && p[0]<area[2] && p[1]>=area[1] && p[1]<area[3];};
+            Point start{gui_.pointer_position[0]-initial_origin[0],gui_.pointer_position[1]-initial_origin[1]};
+            if(flags&center_cursor){
+                const Point center{(std::int64_t{area[0]}+area[2])/2,(std::int64_t{area[1]}+area[3])/2};
+                if(api("user32.dll","SetCursorPos",{static_cast<std::uint32_t>(center[0]+initial_origin[0]),
+                    static_cast<std::uint32_t>(center[1]+initial_origin[1])}))start=center;
+            }
+            auto previous=inside(start)?std::optional{start}:std::nullopt;
+            std::optional<std::uint64_t> saved_cursor;
+            const auto set_reader_cursor=[&](bool active){
+                const auto current=api("user32.dll","GetCursor",{});
+                if(active){
+                    if(!saved_cursor)saved_cursor=current;
+                    if(current)(void)api("user32.dll","SetCursor",{0});
+                }else if(saved_cursor){
+                    if(!current)(void)api("user32.dll","SetCursor",{*saved_cursor});
+                    saved_cursor.reset();
+                }
+            };
+            const auto peek=user32("PeekMessageW"),wait=user32("MsgWaitForMultipleObjectsEx");
+            const auto translate_message=user32("TranslateMessage"),dispatch=user32("DispatchMessageW");
+            std::optional<std::uint32_t> quit;
+            while(captured()){
+                if(!(co_await service_callback::call(peek,{msg,0,0,0,1}))){
+                    // 有限等候讓其他執行緒奪走擷取時也能結束，平時交由客體排程等待訊息。
+                    if((co_await service_callback::call(wait,{0,0,50,0x4ffU,4}))==UINT32_MAX)break;
+                    continue;
+                }
+                const auto type=static_cast<std::uint32_t>(m.load(GuestAddress{msg+unit},32));
+                if(type==0x12){quit=static_cast<std::uint32_t>(m.load(GuestAddress{msg+2*unit},bits));break;}
+                const auto target=m.load(GuestAddress{msg},bits);
+                const bool reader_window=target==hwnd || (target && api("user32.dll","IsChild",{hwnd,target}));
+                if(reader_window){
+                    if(translate && (co_await service_callback::call(translate,{msg})))continue;
+                    if(!captured())break;
+                    // 先由呼叫端攔截；未處理的按鍵、第二次按下滑鼠及取消擷取結束模式。
+                    if(type==0x100 || type==0x104 || type==0x1f || type==0x215 ||
+                       type==0x201 || type==0x204 || type==0x207 || type==0x20b)break;
+                    if(type==0x200){
+                        const auto lp=static_cast<std::uint32_t>(m.load(GuestAddress{msg+3*unit},bits));
+                        const auto origin=gui_client_origin(gui_,hwnd);
+                        const auto target_origin=gui_client_origin(gui_,target);
+                        const Point point{static_cast<std::int16_t>(lp)+target_origin[0]-origin[0],
+                            static_cast<std::int16_t>(lp>>16)+target_origin[1]-origin[1]};
+                        const bool active=inside(point);
+                        set_reader_cursor(active);
+                        if(active){
+                            if(previous){
+                                const auto dx=(flags&vertical_only)?0:point[0]-(*previous)[0];
+                                const auto dy=(flags&horizontal_only)?0:point[1]-(*previous)[1];
+                                previous=point;
+                                if(dx || dy)(void)co_await service_callback::call(scroll,{info,
+                                    static_cast<std::uint32_t>(std::clamp<std::int64_t>(dx,INT32_MIN,INT32_MAX)),
+                                    static_cast<std::uint32_t>(std::clamp<std::int64_t>(dy,INT32_MIN,INT32_MAX))});
+                            }else previous=point;
+                            continue;
+                        }
+                        previous.reset();
+                    }
+                }
+                (void)co_await service_callback::call(translate_message,{msg});
+                (void)co_await service_callback::call(dispatch,{msg});
+            }
+            set_reader_cursor(false);
+            if(captured() && previous_capture!=hwnd){
+                if(previous_capture && gui_.windows.contains(previous_capture))
+                    (void)co_await service_callback::call(capture,{previous_capture});
+                else (void)co_await service_callback::call(release_capture,{});
+            }
+            if(quit)(void)api("user32.dll","PostQuitMessage",{*quit});
+            co_return finish(0);
+        }
+        if(name=="#384"){
+            const auto procedure=call(1)?entry(edit_word_break_family,edit_path_word_break_symbol):0;
+            co_return finish(co_await service_callback::call_value(entry("user32.dll","SendMessageW"),
+                {call(0),edit_set_word_break_proc,0,procedure}));
+        }
+        if(service.family==edit_word_break_family){
+            const auto buffer=call(0);
+            if(!buffer)co_return finish(0);
+            const auto character_at=[&](std::int32_t index){
+                return static_cast<char16_t>(m.load(GuestAddress{buffer+static_cast<std::uint64_t>(index)*2},16));
+            };
+            co_return finish(static_cast<std::uint32_t>(edit_path_word_break(
+                as_int(call(1)),as_int(call(2)),static_cast<std::uint32_t>(call(3)),character_at)));
+        }
         if(name=="#341" || name=="#342"){
             const auto sender=call(1);
             auto receiver=call(0);
@@ -323,6 +469,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
                 const auto x=shell_drag?(call(1)?as_int(m.load(GuestAddress{call(1)},32)):0):as_int(call(2));
                 const auto y=shell_drag?(call(1)?as_int(m.load(GuestAddress{call(1)+4},32)):0):as_int(call(3));
                 GuiImageList list;list.width=source->second.width;list.height=source->second.height;list.flags=source->second.flags;list.images.push_back(source->second.images[index]);
+                list.palette=source->second.palette;
+                list.palette_set=source->second.palette_set;
+                if(!list.palette.empty())list.color_indices.push_back(source->second.color_indices[index]);
                 const auto handle=gui_.next_object++;gui_.image_lists.emplace(handle,std::move(list));
                 end();drag.list=handle;drag.shell_thread=shell_drag?tid:0;
                 drag.hotspot_x=x;drag.hotspot_y=y;co_return finish(1);
@@ -397,64 +546,199 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
             else{hide();drag.shown=false;}
             co_return finish(1);
         }
-        if(name=="HIMAGELIST_QueryInterface" || service.family=="internal-imagelist"){
-            constexpr std::uint32_t s_ok=0,e_fail=0x80004005U,e_invalidarg=0x80070057U,e_nointerface=0x80004002U,e_pointer=0x80004003U;
+        if(name=="HIMAGELIST_QueryInterface" || name=="ImageList_CoCreateInstance" ||
+           name=="ImageList_Destroy" || service.family=="internal-imagelist"){
+            constexpr std::uint32_t s_ok=0,e_fail=0x80004005U,e_invalidarg=0x80070057U,
+                e_nointerface=0x80004002U,e_pointer=0x80004003U,e_outofmemory=0x8007000eU,
+                e_pending=0x8000000aU,class_e_noaggregation=0x80040110U;
             const auto bits=static_cast<std::uint8_t>(unit*8);
-            // IID_IUnknown {00000000-0000-0000-C000-000000000046}、IID_IImageList {46EB5926-582E-4017-9FDF-E8998DAA0950}。
-            const auto supported=[&](std::uint64_t iid){
-                std::array<std::uint8_t,16> value{};m.read(GuestAddress{iid},value);
-                constexpr std::array<std::uint8_t,16> unknown{0,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46},image_list{0x26,0x59,0xeb,0x46,0x2e,0x58,0x17,0x40,0x9f,0xdf,0xe8,0x99,0x8d,0xaa,0x09,0x50};
-                return value==unknown || value==image_list;
+            using Guid=std::array<std::uint8_t,16>;
+            constexpr Guid unknown{0,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46},
+                image_list{0x26,0x59,0xeb,0x46,0x2e,0x58,0x17,0x40,0x9f,0xdf,0xe8,0x99,0x8d,0xaa,0x09,0x50},
+                image_list2{0x83,0x9d,0x2b,0x19,0xfc,0x50,0x7b,0x45,0x90,0xa0,0x2b,0x82,0xa8,0xb5,0xda,0xe1},
+                image_list_class{0xa2,0x6b,0x47,0x7c,0xb1,0x02,0xf4,0x48,0x80,0x48,0xb2,0x46,0x19,0xdd,0xc0,0x58};
+            const auto guid_at=[&](std::uint64_t address){
+                Guid value{};
+                if(address)m.read(GuestAddress{address},value);
+                return value;
             };
-            // 取得（必要時建立）清單的 COM 物件並增加一份參照；新清單（Merge／Clone）只有這一份。
-            const auto acquire=[&](std::uint64_t list)->std::uint64_t{
-                if(!gui_.image_lists.contains(list))return 0;
-                if(auto found=gui_.image_list_com.find(list);found!=gui_.image_list_com.end()){++found->second.references;return found->second.object;}
-                if(!gui_.image_list_vtable){
-                    std::size_t count=0;for(const auto& entry:comctl_misc_service_descriptors())if(entry.family=="internal-imagelist")++count;
-                    const auto table=runtime_allocate(m,{},count*unit);std::size_t i=0;
-                    for(const auto& entry:comctl_misc_service_descriptors())if(entry.family=="internal-imagelist")m.store(GuestAddress{table+unit*i++},bits,resolve(entry.family,entry.symbol).value);
-                    gui_.image_list_vtable=table;
+            const auto supported=[&](const Guid& iid,bool extended){
+                return iid==unknown || iid==image_list || (extended && iid==image_list2);
+            };
+            const auto method=[&](std::uint64_t object,unsigned index){
+                const auto table=m.load(GuestAddress{object},bits);
+                return m.load(GuestAddress{table+index*unit},bits);
+            };
+            const auto destroy=[&](std::uint64_t list) {
+                if(const auto com=gui_.image_list_com.find(list);com!=gui_.image_list_com.end()){
+                    (void)free_heap(m,com->second.object,s);
+                    gui_.image_list_com.erase(com);
                 }
-                const auto object=allocate_heap(m,unit);if(!object)return 0;
-                m.store(GuestAddress{object},bits,gui_.image_list_vtable);gui_.image_list_com[list]={object,1};return object;
+                const auto found=gui_.image_lists.find(list);
+                if(found==gui_.image_lists.end())return false;
+                for(const auto bitmap:{found->second.image_bitmap,found->second.mask_bitmap}){
+                    gui_.bitmaps.erase(bitmap);rasters_.erase(bitmap);raster_shared_.erase(bitmap);
+                }
+                gui_.image_lists.erase(found);
+                for(const auto& [handle,window]:gui_.windows){
+                    if((window.tab && window.tab->image_list==list) ||
+                       (window.header && std::ranges::find(window.header->image_lists,list)!=window.header->image_lists.end()) ||
+                       std::ranges::find(window.list_image_lists,list)!=window.list_image_lists.end())
+                        present_gui(handle);
+                }
+                return true;
             };
             const auto handle_of=[&](std::uint64_t object)->std::uint64_t{
                 for(const auto& [list,com]:gui_.image_list_com)if(com.object==object && object)return list;
                 return 0;
             };
-            const auto hand_out=[&](std::uint64_t list,std::uint64_t iid,std::uint64_t out,bool fresh)->std::uint32_t{
-                if(!out)return e_pointer;m.store(GuestAddress{out},bits,0);
-                if(!list)return e_fail;
-                if(!supported(iid)){if(fresh)(void)api("comctl32.dll","ImageList_Destroy",{list});return e_nointerface;}
-                const bool existed=gui_.image_list_com.contains(list);
-                const auto object=acquire(list);if(!object)return e_fail;
-                if(!existed && !fresh)++gui_.image_list_com.at(list).references; // 既有清單第一次包裝：另計建立者的參照
-                m.store(GuestAddress{out},bits,object);return s_ok;
+            const auto hand_out=[&](std::uint64_t list,std::uint64_t iid,std::uint64_t out,bool fresh,bool extended)->std::uint32_t{
+                const auto fail=[&](std::uint32_t hr){if(fresh && list)destroy(list);return hr;};
+                if(!out)return fail(e_pointer);
+                m.store(GuestAddress{out},bits,0);
+                const auto image=gui_.image_lists.find(list);
+                if(image==gui_.image_lists.end())return e_fail;
+                auto found=gui_.image_list_com.find(list);
+                const bool enable_extended=extended || (found!=gui_.image_list_com.end() && found->second.extended);
+                if(!iid)return fail(e_pointer);
+                if(!supported(guid_at(iid),enable_extended))return fail(e_nointerface);
+                if(found!=gui_.image_list_com.end()){
+                    ++found->second.references;
+                    found->second.extended=enable_extended;
+                    image->second.track_access=enable_extended;
+                    m.store(GuestAddress{out},bits,found->second.object);
+                    return s_ok;
+                }
+                if(!gui_.image_list_vtable){
+                    const auto entries=comctl_misc_service_descriptors();
+                    const auto count=std::ranges::count(entries,std::string_view{"internal-imagelist"},&WindowsServiceDescriptor::family);
+                    const auto table=runtime_allocate(m,{},static_cast<std::size_t>(count)*unit);
+                    if(!table)return fail(e_outofmemory);
+                    std::size_t offset=0;
+                    for(const auto& entry:entries)if(entry.family=="internal-imagelist"){
+                        m.store(GuestAddress{table+offset},bits,resolve(entry.family,entry.symbol).value);
+                        offset+=unit;
+                    }
+                    gui_.image_list_vtable=table;
+                }
+                const auto object=allocate_heap(m,unit);
+                if(!object)return fail(e_outofmemory);
+                m.store(GuestAddress{object},bits,gui_.image_list_vtable);
+                image->second.track_access=enable_extended;
+                if(fresh && enable_extended){
+                    // 新的 v6 物件也能直接作為 HIMAGELIST 傳給 C API。
+                    auto node=gui_.image_lists.extract(image);
+                    node.key()=object;
+                    gui_.image_lists.insert(std::move(node));
+                    list=object;
+                }
+                gui_.image_list_com.emplace(list,GuiState::ImageListCom{object,0,fresh?1U:2U,enable_extended});
+                m.store(GuestAddress{out},bits,object);
+                return s_ok;
             };
+            if(name=="ImageList_Destroy"){
+                const auto list=call(0);
+                const auto com=gui_.image_list_com.find(list);
+                if(com!=gui_.image_list_com.end() && com->second.references>1){
+                    --com->second.references;
+                    co_return finish(1);
+                }
+                const auto callback=com!=gui_.image_list_com.end()?com->second.callback:0;
+                const auto removed=destroy(list);
+                if(callback)(void)co_await service_callback::call(method(callback,2),{callback});
+                co_return finish(removed);
+            }
+            if(name=="ImageList_CoCreateInstance"){
+                const auto out=call(3);
+                if(!out)co_return finish(e_pointer);
+                m.store(GuestAddress{out},bits,0);
+                if(!call(0) || !call(2))co_return finish(e_pointer);
+                if(guid_at(call(0))!=image_list_class)co_return finish(e_nointerface);
+                if(call(1))co_return finish(class_e_noaggregation);
+                if(!supported(guid_at(call(2)),true))co_return finish(e_nointerface);
+                if(gui_.image_lists.size()>=4096)co_return finish(e_outofmemory);
+                const auto list=gui_.next_object++;
+                gui_.image_lists.try_emplace(list);
+                co_return finish(hand_out(list,call(2),out,true,true));
+            }
             if(name=="HIMAGELIST_QueryInterface"){
                 if(!call(2))co_return finish(e_pointer);
                 if(!gui_.image_lists.contains(call(0))){m.store(GuestAddress{call(2)},bits,0);co_return finish(e_invalidarg);}
-                co_return finish(hand_out(call(0),call(1),call(2),false));
+                co_return finish(hand_out(call(0),call(1),call(2),false,service.family=="comctl32_v6.dll"));
             }
             const auto self=call(0);const auto list=handle_of(self);
             if(!list)co_return finish(e_fail);
             const auto result_int=[&](std::uint64_t value,std::uint64_t out)->std::uint32_t{
                 if(as_int(value)<0)return e_fail;if(out)m.store(GuestAddress{out},32,static_cast<std::uint32_t>(value));return s_ok;};
             const auto ok=[&](std::uint64_t value){return static_cast<std::uint32_t>(value)?s_ok:e_fail;};
-            const auto release_list=[&]{
-                auto& com=gui_.image_list_com.at(list);if(--com.references)return com.references;
-                (void)api("comctl32.dll","ImageList_Destroy",{list});return 0U;
-            };
+            const bool extended=gui_.image_list_com.at(list).extended;
             if(name=="QueryInterface"){
                 if(!call(2))co_return finish(e_pointer);
-                if(!supported(call(1))){m.store(GuestAddress{call(2)},bits,0);co_return finish(e_nointerface);}
+                m.store(GuestAddress{call(2)},bits,0);
+                if(!call(1))co_return finish(e_pointer);
+                if(!supported(guid_at(call(1)),extended))co_return finish(e_nointerface);
                 ++gui_.image_list_com.at(list).references;m.store(GuestAddress{call(2)},bits,self);co_return finish(s_ok);
             }
             if(name=="AddRef")co_return finish(++gui_.image_list_com.at(list).references);
-            if(name=="Release")co_return finish(release_list());
-            if(!gui_.image_lists.contains(list))co_return finish(e_fail);
+            if(name=="Release"){
+                auto& com=gui_.image_list_com.at(list);
+                if(--com.references)co_return finish(com.references);
+                const auto callback=com.callback;
+                destroy(list);
+                if(callback)(void)co_await service_callback::call(method(callback,2),{callback});
+                co_return finish(0);
+            }
+            auto& image=gui_.image_lists.at(list);
             const auto il=[&](std::string_view symbol,std::initializer_list<std::uint64_t> arguments){return api("comctl32.dll",symbol,arguments);};
+            if(name=="Initialize"){
+                if(!extended)co_return finish(e_nointerface);
+                const auto width=as_int(call(1)),height=as_int(call(2)),initial=as_int(call(4));
+                if(image.width || image.height)co_return finish(e_fail);
+                if(width<=0 || height<=0 || width>4096 || height>4096 || initial<0 || initial>65536)
+                    co_return finish(e_invalidarg);
+                GuiImageList initialized;
+                initialized.width=width;initialized.height=height;initialized.flags=static_cast<std::uint32_t>(call(3));
+                initialized.initialize_capacity(static_cast<std::uint32_t>(initial),as_int(call(5)));
+                initialize_image_list_palette(initialized);
+                initialized.track_access=true;
+                image=std::move(initialized);
+                co_return finish(s_ok);
+            }
+            if(name=="SetCallback"){
+                if(!extended)co_return finish(e_nointerface);
+                const auto replacement=call(1);
+                if(gui_.image_list_com.at(list).callback==replacement)co_return finish(s_ok);
+                if(replacement)(void)co_await service_callback::call(method(replacement,1),{replacement});
+                const auto current=gui_.image_list_com.find(list);
+                if(current==gui_.image_list_com.end() || current->second.object!=self){
+                    if(replacement)(void)co_await service_callback::call(method(replacement,2),{replacement});
+                    co_return finish(e_fail);
+                }
+                const auto previous=std::exchange(current->second.callback,replacement);
+                if(previous)(void)co_await service_callback::call(method(previous,2),{previous});
+                co_return finish(s_ok);
+            }
+            if(name=="GetCallback"){
+                if(!extended)co_return finish(e_nointerface);
+                if(!call(2))co_return finish(e_pointer);
+                m.store(GuestAddress{call(2)},bits,0);
+                if(!call(1))co_return finish(e_pointer);
+                const auto callback=gui_.image_list_com.at(list).callback;
+                if(!callback)co_return finish(e_nointerface);
+                co_return finish(co_await service_callback::call(method(callback,0),{callback,call(1),call(2)}));
+            }
+            if(!image.width || !image.height)co_return finish(e_fail);
+            const auto draw_size=[&](std::uint64_t params){
+                if(!params)return 0U;
+                const auto size=static_cast<std::uint32_t>(m.load(GuestAddress{params},32));
+                return (size==(x86_?56U:72U) || size==(x86_?68U:88U))?size:0U;
+            };
+            const auto draw_slots=[&](std::uint64_t params){
+                const auto index=static_cast<std::size_t>(m.load(GuestAddress{params+(x86_?8U:16U)},32));
+                const auto style=static_cast<std::uint32_t>(m.load(GuestAddress{params+(x86_?48U:64U)},32));
+                const auto overlay=(style>>8)&15U;
+                return std::pair{std::array{index,static_cast<std::size_t>(overlay?image.overlays[overlay-1]:-1)},style};
+            };
             if(name=="Add")co_return finish(result_int(il("ImageList_Add",{list,call(1),call(2)}),call(3)));
             if(name=="ReplaceIcon")co_return finish(result_int(il("ImageList_ReplaceIcon",{list,call(1),call(2)}),call(3)));
             if(name=="SetOverlayImage")co_return finish(ok(il("ImageList_SetOverlayImage",{list,call(1),call(2)})));
@@ -462,8 +746,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
             if(name=="AddMasked")co_return finish(result_int(il("ImageList_AddMasked",{list,call(1),call(2)}),call(3)));
             if(name=="Draw"){
                 // IMAGELISTDRAWPARAMS 的 himl 由介面本身決定：複製一份並填入這個清單。
-                if(!call(1))co_return finish(e_invalidarg);
-                const auto size=static_cast<std::uint32_t>(m.load(GuestAddress{call(1)},32));if(size<(x86_?56U:72U) || size>(x86_?68U:88U))co_return finish(e_invalidarg);
+                const auto size=draw_size(call(1));
+                if(!size)co_return finish(e_invalidarg);
+                const auto [slots,style]=draw_slots(call(1));
+                if(slots[0]>=image.images.size())co_return finish(e_invalidarg);
+                if(extended && (style&0x8000U)){
+                    for(const auto slot:slots)
+                        if(slot!=SIZE_MAX && (!image.has_image(slot) || image.image_is_standby(slot)))co_return finish(e_pending);
+                }
                 const auto params=scratch(size);std::vector<std::uint8_t> bytes(size);m.read(GuestAddress{call(1)},bytes);m.write(GuestAddress{params},bytes);
                 m.store(GuestAddress{params+(x86_?4U:8U)},bits,list);co_return finish(ok(il("ImageList_DrawIndirect",{params})));
             }
@@ -474,9 +764,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
             if(name=="Merge"){
                 const auto other=handle_of(call(2));if(!other)co_return finish(e_invalidarg);
                 const auto merged=il("ImageList_Merge",{list,call(1),other,call(3),call(4),call(5)});
-                co_return finish(hand_out(merged,call(6),call(7),true));
+                co_return finish(hand_out(merged,call(6),call(7),true,extended));
             }
-            if(name=="Clone")co_return finish(hand_out(il("ImageList_Duplicate",{list}),call(1),call(2),true));
+            if(name=="Clone")co_return finish(hand_out(il("ImageList_Duplicate",{list}),call(1),call(2),true,extended));
             if(name=="GetImageRect")co_return finish(ok(il("ImageList_GetImageRect",{list,call(1),call(2)})));
             if(name=="GetIconSize")co_return finish(ok(il("ImageList_GetIconSize",{list,call(1),call(2)})));
             if(name=="SetIconSize")co_return finish(ok(il("ImageList_SetIconSize",{list,call(1),call(2)})));
@@ -494,7 +784,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
             if(name=="GetDragImage"){
                 const auto drag=il("ImageList_GetDragImage",{call(1),call(2)});
                 if(!call(4))co_return finish(e_pointer);if(!drag){m.store(GuestAddress{call(4)},bits,0);co_return finish(e_fail);}
-                co_return finish(hand_out(drag,call(3),call(4),false));
+                co_return finish(hand_out(drag,call(3),call(4),false,extended));
             }
             if(name=="GetItemFlags"){
                 // ILIF_ALPHA：影像帶有 alpha 色版。
@@ -504,10 +794,148 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
                 if(!alpha && images[index].rgba.size())alpha=std::any_of(images[index].rgba.begin(),images[index].rgba.end(),[](std::uint32_t p){const auto a=p>>24;return a && a!=255;});
                 m.store(GuestAddress{call(2)},32,alpha?1U:0U);co_return finish(s_ok);
             }
-            // GetOverlayImage(iOverlay, piIndex)：覆蓋遮罩 1～15。
-            const auto overlay=static_cast<std::uint32_t>(call(1));
-            if(!call(2) || overlay<1 || overlay>15)co_return finish(e_invalidarg);
-            m.store(GuestAddress{call(2)},32,static_cast<std::uint32_t>(gui_.image_lists.at(list).overlays[overlay-1]));co_return finish(s_ok);
+            if(name=="GetOverlayImage"){
+                const auto overlay=static_cast<std::uint32_t>(call(1));
+                if(!call(2) || overlay<1 || overlay>15)co_return finish(e_invalidarg);
+                m.store(GuestAddress{call(2)},32,static_cast<std::uint32_t>(image.overlays[overlay-1]));
+                co_return finish(s_ok);
+            }
+            if(!extended)co_return finish(e_nointerface);
+            if(name=="Resize"){
+                const auto width=as_int(call(1)),height=as_int(call(2));
+                if(width<=0 || height<=0 || width>4096 || height>4096)co_return finish(e_invalidarg);
+                if(width==image.width && height==image.height)co_return finish(s_ok);
+                auto resized=image;
+                for(std::size_t index=0;index<resized.images.size();++index){
+                    if(!resized.has_image(index))continue;
+                    auto& icon=resized.images[index];
+                    auto& slot=resized.item_states[index];
+                    if(!slot.original_width){slot.original_width=icon.width;slot.original_height=icon.height;}
+                    std::vector<std::uint8_t> no_indices;
+                    auto& indices=resized.palette.empty()?no_indices:resized.color_indices[index];
+                    resize_image_list_icon(icon,indices,static_cast<std::uint32_t>(width),static_cast<std::uint32_t>(height));
+                }
+                resized.width=width;resized.height=height;
+                image=std::move(resized);
+                co_return finish(s_ok);
+            }
+            if(name=="GetStatistics"){
+                const auto stats=call(1);
+                if(!stats)co_return finish(e_pointer);
+                if(m.load(GuestAddress{stats},32)!=16)co_return finish(e_invalidarg);
+                const auto used=std::ranges::count_if(image.images,[](const GuiIcon& icon){return icon.width && icon.height;});
+                const auto standby=std::ranges::count_if(image.item_states,[](const auto& item){return item.second.standby;});
+                m.store(GuestAddress{stats+4},32,image.capacity);
+                m.store(GuestAddress{stats+8},32,static_cast<std::uint32_t>(used-standby));
+                m.store(GuestAddress{stats+12},32,static_cast<std::uint32_t>(standby));
+                co_return finish(s_ok);
+            }
+            if(name=="PreloadImages"){
+                if(!draw_size(call(1)))co_return finish(e_invalidarg);
+                const auto slots=draw_slots(call(1)).first;
+                if(slots[0]>=image.images.size())co_return finish(e_invalidarg);
+                for(const auto slot:slots)if(slot!=SIZE_MAX && !image.has_image(slot))co_return finish(e_fail);
+                for(const auto slot:slots)if(slot!=SIZE_MAX)image.touch_image(slot);
+                co_return finish(s_ok);
+            }
+            if(name=="DiscardImages"){
+                constexpr std::uint32_t purge=1,standby=2,reset_access=4,query_access=8;
+                const auto flags=static_cast<std::uint32_t>(call(3));
+                const auto first=as_int(call(1))==-1?0:as_int(call(1));
+                const auto last=as_int(call(2))==-1?static_cast<std::int32_t>(image.images.size())-1:as_int(call(2));
+                if(first<0 || last<first || static_cast<std::size_t>(last)>=image.images.size() ||
+                   !flags || (flags&~15U) || (flags&(purge|standby))==(purge|standby) ||
+                   ((flags&query_access) && flags!=query_access))
+                    co_return finish(e_invalidarg);
+                if(flags==query_access){
+                    auto it=image.item_states.lower_bound(static_cast<std::size_t>(first));
+                    while(it!=image.item_states.end() && it->first<=static_cast<std::size_t>(last)){
+                        if(it->second.accessed)co_return finish(s_ok);
+                        ++it;
+                    }
+                    co_return finish(1); // S_FALSE：範圍內沒有影像被存取。
+                }
+                for(auto i=static_cast<std::size_t>(first);i<=static_cast<std::size_t>(last);++i){
+                    if(!image.has_image(i))continue;
+                    if(flags&purge){
+                        image.images[i]={};
+                        if(!image.palette.empty())image.color_indices[i].clear();
+                        image.item_states.erase(i);
+                    }else if(flags&standby)image.item_states[i].standby=true;
+                    if(flags&reset_access){
+                        const auto item=image.item_states.find(i);
+                        if(item!=image.item_states.end())item->second.accessed=false;
+                    }
+                }
+                co_return finish(s_ok);
+            }
+            const auto index=static_cast<std::uint32_t>(call(1));
+            if(index>=image.images.size())co_return finish(e_invalidarg);
+            if(name=="GetOriginalSize"){
+                if(!call(3) || !call(4))co_return finish(e_pointer);
+                const auto flags=static_cast<std::uint32_t>(call(2));
+                if(flags>1)co_return finish(e_invalidarg);
+                const auto item=image.item_states.find(index);
+                if(!image.has_image(index) && (flags || item==image.item_states.end() || !item->second.original_width))
+                    co_return finish(e_fail);
+                const bool have_size=item!=image.item_states.end() && item->second.original_width;
+                m.store(GuestAddress{call(3)},32,have_size?item->second.original_width:image.images[index].width);
+                m.store(GuestAddress{call(4)},32,have_size?item->second.original_height:image.images[index].height);
+                co_return finish(s_ok);
+            }
+            if(name=="SetOriginalSize"){
+                const auto width=as_int(call(2)),height=as_int(call(3));
+                if(width<=0 || height<=0)co_return finish(e_invalidarg);
+                auto& item=image.item_states[index];
+                item.original_width=static_cast<std::uint32_t>(width);
+                item.original_height=static_cast<std::uint32_t>(height);
+                co_return finish(s_ok);
+            }
+            if(name=="ForceImagePresent"){
+                if(call(2)>1)co_return finish(e_invalidarg);
+                if(!image.has_image(index))co_return finish(e_fail);
+                image.touch_image(index);
+                co_return finish(s_ok);
+            }
+            if(name=="Replace2"){
+                if(call(5))co_return finish(e_invalidarg);
+                if(call(4))co_return finish(e_nointerface);
+                co_return finish(ok(il("ImageList_Replace",{list,index,call(2),call(3)})));
+            }
+            if(name=="ReplaceFromImageList"){
+                if(!call(2) || call(5))co_return finish(e_invalidarg);
+                if(call(4))co_return finish(e_nointerface);
+                const auto source=handle_of(call(2));
+                if(!source){
+                    const auto output=scratch(unit);
+                    const auto hr=static_cast<std::uint32_t>(co_await service_callback::call(method(call(2),10),{call(2),call(3),0,output}));
+                    if(hr&0x80000000U)co_return finish(hr);
+                    const auto icon=m.load(GuestAddress{output},bits);
+                    if(!icon)co_return finish(e_fail);
+                    const auto current=gui_.image_list_com.find(list);
+                    const auto replaced=current!=gui_.image_list_com.end() && current->second.object==self &&
+                        as_int(il("ImageList_ReplaceIcon",{list,index,icon}))>=0;
+                    (void)api("user32.dll","DestroyIcon",{icon});
+                    co_return finish(replaced?s_ok:e_fail);
+                }
+                auto& list_source=gui_.image_lists.at(source);
+                const auto slot=static_cast<std::uint32_t>(call(3));
+                if(!list_source.has_image(slot))co_return finish(e_invalidarg);
+                if(source==list && slot==index)co_return finish(s_ok);
+                auto icon=list_source.images[slot];
+                const auto state=list_source.item_states.find(slot);
+                const auto width=state!=list_source.item_states.end() && state->second.original_width?state->second.original_width:icon.width;
+                const auto height=state!=list_source.item_states.end() && state->second.original_height?state->second.original_height:icon.height;
+                std::vector<std::uint8_t> indices;
+                if(!image.palette.empty() && image.palette==list_source.palette)indices=list_source.color_indices[slot];
+                resize_image_list_icon(icon,indices,static_cast<std::uint32_t>(image.width),static_cast<std::uint32_t>(image.height));
+                if(!image.palette.empty())image.color_indices[index]=index_image_list_icon(icon,image.palette,std::move(indices));
+                image.images[index]=std::move(icon);
+                image.item_states[index]={width,height};
+                list_source.touch_image(slot);
+                co_return finish(s_ok);
+            }
+            co_return finish(e_nointerface);
         }
         if(name=="ImageList_Write" || name=="ImageList_WriteEx" || name=="ImageList_Read"){
             const auto bits=static_cast<std::uint8_t>(unit*8);
@@ -532,16 +960,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
                 const auto& list=found->second;
                 const auto count=static_cast<std::uint32_t>(list.images.size());
                 const auto cx=static_cast<std::uint32_t>(list.width),cy=static_cast<std::uint32_t>(list.height);
-                const auto valid_rows=[&](std::uint32_t rows){
-                    return cy*static_cast<std::uint64_t>(rows)<=image_list_bitmap_limit &&
-                           static_cast<std::uint64_t>(cx)*columns*cy*rows<=image_list_pixel_limit;
-                };
-                auto rows=std::max(1U,(count+columns-1)/columns);
-                if(!cx || !cy || cx>image_list_bitmap_limit/columns || count>UINT16_MAX || !valid_rows(rows))
+                if(!cx || !cy || cx>image_list_bitmap_limit/columns || cy>image_list_bitmap_limit ||
+                   count>GuiImageList::max_serialized_slots)
                     co_return finish(extended?invalid_argument:0U);
-                if(modern && count && count<UINT16_MAX && valid_rows(rows+1))++rows;
+                const auto max_rows=std::min(image_list_bitmap_limit/cy,image_list_pixel_limit/(cx*columns)/cy);
+                const auto max_slots=max_rows*columns;
+                if(!max_slots || count>max_slots)co_return finish(extended?invalid_argument:0U);
+                const auto capacity=std::min(max_slots,std::max<std::uint32_t>({1,count,list.capacity}));
+                const auto rows=(capacity+columns-1)/columns;
                 const auto color_flag=list.flags&0xfeU;
-                const auto depth=color_flag==32?32U:!legacy_writer && (color_flag==4 || color_flag==8 || color_flag==16)?color_flag:
+                const bool indexed=!list.palette.empty();
+                const auto depth=indexed?image_list_palette_depth(list.flags):color_flag==32?32U:!legacy_writer && (color_flag==4 || color_flag==8 || color_flag==16)?color_flag:
                     !legacy_writer && color_flag==0?4U:24U;
                 std::vector<std::vector<std::uint32_t>> pixels;
                 pixels.reserve(count);
@@ -556,11 +985,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
                 };
                 std::vector<std::uint8_t> payload(28);
                 store_le(payload,0,0x4c49U,2);store_le(payload,2,modern?0x620U:0x101U,2);
-                store_le(payload,4,count,2);store_le(payload,6,std::min<std::uint32_t>(UINT16_MAX,rows*columns),2);
-                store_le(payload,8,4,2);store_le(payload,10,cx,2);store_le(payload,12,cy,2);
+                store_le(payload,4,count,2);store_le(payload,6,capacity,2);
+                store_le(payload,8,modern?list.growth_v6:list.growth_v5,2);
+                store_le(payload,10,cx,2);store_le(payload,12,cy,2);
                 store_le(payload,14,list.background,4);store_le(payload,18,list.flags,2);
                 for(unsigned i=0;i<4;++i)store_le(payload,20+i*2,static_cast<std::uint16_t>(list.overlays[i]),2);
-                append_bitmap_file(payload,cx*columns,cy*rows,depth,legacy_writer,[&](std::uint32_t x,std::uint32_t y){
+                if(indexed)append_bitmap_file(payload,cx*columns,cy*rows,depth,legacy_writer,[&](std::uint32_t x,std::uint32_t y){
+                    const auto n=(y/cy)*columns+x/cx;
+                    if(n>=count || list.color_indices[n].empty())return 0U;
+                    const auto& icon=list.images[n];
+                    const auto ix=x%cx,iy=y%cy;
+                    if(ix>=icon.width || iy>=icon.height)return 0U;
+                    return static_cast<unsigned>(list.color_indices[n][static_cast<std::size_t>(iy)*icon.width+ix]);
+                },list.palette);
+                else append_bitmap_file(payload,cx*columns,cy*rows,depth,legacy_writer,[&](std::uint32_t x,std::uint32_t y){
                     const auto value=sample(x,y);
                     if(!(value>>24))return 0U;
                     const auto index=static_cast<std::size_t>(y/cy)*columns+x/cx;
@@ -586,9 +1024,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
             const bool modern=version==0x600U || version==0x620U;
             if(word(0)!=0x4c49U || (!modern && version!=0x101U))co_return finish(0);
             const auto columns=modern?1U:4U;
-            const auto count=word(4),cx=word(10),cy=word(12),flags=word(18);
+            const auto count=word(4),saved_capacity=word(6),saved_growth=word(8),cx=word(10),cy=word(12),flags=word(18);
             if(!cx || !cy || cx>4096 || cy>4096)co_return finish(0);
-            const auto read_bitmap=[&](bool preserve_alpha,bool* at_end)->service_callback::Task<std::optional<GuiBitmap>>{
+            const auto read_bitmap=[&](bool preserve_alpha,bool* at_end,std::vector<std::uint8_t>* indices)->service_callback::Task<std::optional<GuiBitmap>>{
                 const auto file=scratch(54);
                 const auto status=co_await transfer(3,file,14);
                 const auto received=m.load(GuestAddress{done},32);
@@ -609,22 +1047,49 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
                 auto dib=std::span(bytes);
                 m.read(GuestAddress{body},dib.subspan(40,layout->metadata_size-40));
                 m.read(GuestAddress{body+layout->pixel_offset-54},dib.subspan(layout->metadata_size));
-                try{co_return decode_dib_bitmap(bytes,preserve_alpha);}catch(const HostCallFault&){co_return std::nullopt;}
+                try{co_return decode_dib_bitmap(bytes,preserve_alpha,indices);}catch(const HostCallFault&){co_return std::nullopt;}
             };
-            const auto color=co_await read_bitmap((flags&0xfeU)==0x20U,nullptr);
+            std::vector<std::uint8_t> source_indices;
+            const auto color=co_await read_bitmap((flags&0xfeU)==0x20U,nullptr,
+                image_list_palette_depth(flags)?&source_indices:nullptr);
             if(!color)co_return finish(0);
             std::optional<GuiBitmap> mask;
             if(flags&1U){
                 bool at_end=false;
-                mask=co_await read_bitmap(false,&at_end);
+                mask=co_await read_bitmap(false,&at_end,nullptr);
                 if(!mask && !(modern && color->raw_alpha && at_end))co_return finish(0);
             }
             const auto rows=(count+columns-1)/columns;
             if(color->width<cx*columns || color->height<cy*rows || (mask && (mask->width<color->width || mask->height<color->height)))co_return finish(0);
             GuiImageList list;list.width=static_cast<std::int32_t>(cx);list.height=static_cast<std::int32_t>(cy);list.flags=flags;
+            const auto backed_slots=(color->height/cy)*columns;
+            list.capacity=list.initial_capacity=GuiImageList::slot_count(std::clamp(saved_capacity,std::max(1U,count),std::max(1U,backed_slots)));
+            list.growth_v5=list.growth_v6=saved_growth?static_cast<std::uint16_t>(saved_growth):4U;
             list.background=static_cast<std::uint32_t>(m.load(GuestAddress{head+14},32));
-            for(std::uint32_t n=0;n<count;++n)
-                list.images.push_back(image_list_bitmap_icon(list,*color,mask?&*mask:nullptr,(n%columns)*cx,(n/columns)*cy,std::nullopt));
+            initialize_image_list_palette(list);
+            const bool indexed=!list.palette.empty();
+            if(indexed && !color->dib_palette.empty()){
+                std::copy_n(color->dib_palette.begin(),std::min(color->dib_palette.size(),list.palette.size()),list.palette.begin());
+                list.palette_set=true;
+            }
+            for(std::uint32_t n=0;n<count;++n){
+                const auto left=(n%columns)*cx,top=(n/columns)*cy;
+                auto image=image_list_bitmap_icon(list,*color,mask?&*mask:nullptr,left,top,std::nullopt);
+                if(indexed){
+                    std::vector<std::uint8_t> tile;
+                    if(!source_indices.empty()){
+                        tile.resize(static_cast<std::size_t>(cx)*cy);
+                        for(std::uint32_t y=0;y<cy;++y){
+                            const auto row=static_cast<std::size_t>(top+y)*color->width+left;
+                            const auto at=static_cast<std::size_t>(y)*cx;
+                            std::copy_n(source_indices.data()+row,cx,tile.data()+at);
+                            for(std::uint32_t x=0;x<cx;++x)if(!(image.rgba[at+x]>>24))image.rgba[at+x]=color->pixels[row+x];
+                        }
+                    }
+                    list.color_indices.push_back(index_image_list_icon(image,list.palette,std::move(tile)));
+                }
+                list.images.push_back(std::move(image));
+            }
             for(unsigned i=0;i<4;++i){const auto overlay=static_cast<std::int16_t>(word(20+i*2));list.overlays[i]=overlay>=0 && static_cast<std::uint32_t>(overlay)<count?overlay:-1;}
             const auto handle=gui_.next_object++;gui_.image_lists.emplace(handle,std::move(list));co_return finish(handle);
         }
@@ -791,6 +1256,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
             const auto dc=m.load(GuestAddress{params+(x86_?12U:24U)},static_cast<std::uint8_t>(unit*8));
             const auto background=field(6)==clr_default?found->second.background:field(6);
             const auto effect=size==full?field(10):0U,alpha=size==full?field(11):255U;
+            if(!found->second.prepare_image_draw(index,field(8)))co_return finish(0);
             co_return finish(draw_image_list(m,found->second,index,dc,as_int(field(0)),as_int(field(1)),field(2),field(3),field(4),field(5),
                 background,field(7),field(8),effect,std::min<std::uint32_t>(alpha,255U),field(9)));
         }
@@ -822,7 +1288,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
             place(bottom,-left,-upper);place(top,dx-left,dy-upper);
             finish_icon(merged);
             GuiImageList list;list.width=static_cast<std::int32_t>(width);list.height=static_cast<std::int32_t>(height);
-            list.flags=first->second.flags|1U;list.images.push_back(std::move(merged));
+            list.flags=first->second.flags|1U;list.palette=first->second.palette;list.palette_set=first->second.palette_set;
+            if(!list.palette.empty())list.color_indices.push_back(index_image_list_icon(merged,list.palette));
+            list.images.push_back(std::move(merged));
+            list.account_for_append(1);
             const auto handle=gui_.next_object++;gui_.image_lists.emplace(handle,std::move(list));co_return finish(handle);
         }
         if(name=="ImageList_Copy"){
@@ -830,9 +1299,21 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
             const auto found=gui_.image_lists.find(call(0));const auto target=static_cast<std::uint32_t>(call(1)),source=static_cast<std::uint32_t>(call(3));
             const auto flags=static_cast<std::uint32_t>(call(4));
             if(found==gui_.image_lists.end() || call(2)!=call(0) || flags>1 || target>=found->second.images.size() || source>=found->second.images.size())co_return finish(0);
-            auto& images=found->second.images;
-            if(flags)std::swap(images[target],images[source]);
-            else if(target!=source)images[target]=images[source];
+            auto& list=found->second;
+            if(flags){
+                const auto old_target=list.item_states.find(target);
+                const auto stored=old_target!=list.item_states.end()?std::optional{old_target->second}:std::nullopt;
+                list.copy_item_state(target,list,source);
+                if(stored)list.item_states.insert_or_assign(source,*stored);
+                else list.item_states.erase(source);
+                std::swap(list.images[target],list.images[source]);
+                if(!list.palette.empty())std::swap(list.color_indices[target],list.color_indices[source]);
+            }else if(target!=source){
+                auto copy=list.images[source];
+                if(!list.palette.empty())list.color_indices[target]=list.color_indices[source];
+                list.images[target]=std::move(copy);
+                list.copy_item_state(target,list,source);
+            }
             co_return finish(1);
         }
         if(name=="ImageList_Duplicate"){
@@ -844,12 +1325,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_comctl_misc(GuestState& sta
         if(found==gui_.image_lists.end())co_return finish(0);
         auto& list=found->second;
         if(name=="ImageList_GetFlags")co_return finish(list.flags);
-        if(name=="ImageList_SetFlags"){list.flags=static_cast<std::uint32_t>(call(1));co_return finish(1);}
+        if(name=="ImageList_SetFlags"){
+            const auto previous=list.flags;
+            list.flags=static_cast<std::uint32_t>(call(1));
+            try{initialize_image_list_palette(list);}catch(...){list.flags=previous;throw;}
+            co_return finish(1);
+        }
         if(name=="ImageList_SetIconSize"){
             // 變更影像尺寸並移除全部影像。
             const auto cx=as_int(call(1)),cy=as_int(call(2));
             if(cx<=0 || cy<=0 || cx>4096 || cy>4096)co_return finish(0);
-            list.width=cx;list.height=cy;list.images.clear();list.overlays.fill(-1);co_return finish(1);
+            list.width=cx;list.height=cy;list.images.clear();list.color_indices.clear();list.item_states.clear();
+            list.capacity=list.initial_capacity;list.overlays.fill(-1);co_return finish(1);
         }
         if(name=="ImageList_GetImageRect"){
             // 與 ImageList_GetImageInfo 相同的內部條帶配置（每列 4 格）。

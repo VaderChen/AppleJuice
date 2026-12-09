@@ -26,5 +26,24 @@ struct RemoteProcessBatchItem {
 // poll：排空本程序的傳輸通道（收進回覆表）；available：目標程序是否仍存活。
 void remote_process_batch(HandleTransferState& transfer, std::uint32_t self, std::vector<RemoteProcessBatchItem>& items,
                           const std::function<void()>& poll, const std::function<bool(std::uint32_t)>& available);
+// 不全停的等待解析（resident_resolve_waits）用的輕量排空：只處理 handle 匯入／匯出、回覆與確認，需要完整狀態的請求
+// （執行緒控制、記憶體操作、程序資訊等）留在佇列，交給下一次完整排程。
+// transfer_light_pending：本程序的轉移通道可讀、且沒有留待完整排程的請求。
+bool transfer_light_pending(const HandleTransferState& transfer) noexcept;
+// transfer_recent：最近（2 秒內）收過其他程序的 handle 匯入／匯出請求；協調者據此在客體運算時縮短輪詢期限。
+bool transfer_recent(const HandleTransferState& transfer) noexcept;
+// 不全停的等待解析上次輪詢管道重疊 I/O 時的 session 喚醒世代（與轉移通道同屬跨程序狀態，放在同一個結構）。
+std::uint64_t& transfer_pipe_epoch(HandleTransferState& transfer) noexcept;
+// 管道重疊 I/O 完成時記下時間；transfer_pipe_recent：最近（2 秒內）有管道重疊 I/O 完成。
+void transfer_pipe_completed(HandleTransferState& transfer) noexcept;
+bool transfer_pipe_recent(const HandleTransferState& transfer) noexcept;
+// 範圍內的 poll_handle_transfers 走輕量排空。
+struct TransferLightScope {
+    HandleTransferState& transfer;
+    explicit TransferLightScope(HandleTransferState& state) noexcept;
+    ~TransferLightScope();
+    TransferLightScope(const TransferLightScope&)=delete;
+    TransferLightScope& operator=(const TransferLightScope&)=delete;
+};
 }
 }

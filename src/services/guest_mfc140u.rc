@@ -1,0 +1,416 @@
+// mfc140u 客體 DLL 的標準資源：MFC 共用 DLL 版框架在應用程式與擴充 DLL 都沒有提供時，從核心 DLL 取得的
+// 游標、列印預覽加速鍵與工具列、列印中與新文件類型對話方塊，以及框架提示、錯誤與驗證訊息字串。
+// 識別碼依 MFC 公開的 AFX_ID* 編號；內容（文字措辭、版面、游標圖形）為本專案自行撰寫。
+// 游標檔由 scripts/generate_guest_mfc140u.py 產生到建置輸出目錄。
+#include <windows.h>
+
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+#pragma code_page(65001)
+
+// ---- 游標（AFX_IDC_*） ----
+0x7901 CURSOR "mfc_cursor_7901.cur"   // 說明模式
+0x7902 CURSOR "mfc_cursor_7902.cur"   // 預覽放大
+0x7903 CURSOR "mfc_cursor_7903.cur"   // 分割視窗：雙向
+0x7904 CURSOR "mfc_cursor_7904.cur"   // 分割視窗：欄
+0x7905 CURSOR "mfc_cursor_7905.cur"   // 分割視窗：列
+0x7906 CURSOR "mfc_cursor_7906.cur"   // 不可放下
+0x7907 CURSOR "mfc_cursor_7907.cur"   // 追蹤器握把
+0x7908 CURSOR "mfc_cursor_7908.cur"
+0x7909 CURSOR "mfc_cursor_7909.cur"
+0x790a CURSOR "mfc_cursor_790a.cur"
+0x790b CURSOR "mfc_cursor_790b.cur"
+0x790c CURSOR "mfc_cursor_790c.cur"
+0x7916 CURSOR "mfc_cursor_7916.cur"   // 中鍵平移方向
+0x7917 CURSOR "mfc_cursor_7917.cur"
+0x7918 CURSOR "mfc_cursor_7918.cur"
+0x7919 CURSOR "mfc_cursor_7919.cur"
+0x791a CURSOR "mfc_cursor_791a.cur"
+0x791b CURSOR "mfc_cursor_791b.cur"
+0x791c CURSOR "mfc_cursor_791c.cur"
+0x791d CURSOR "mfc_cursor_791d.cur"
+0x791e CURSOR "mfc_cursor_791e.cur"
+0x791f CURSOR "mfc_cursor_791f.cur"
+0x7920 CURSOR "mfc_cursor_7920.cur"
+0x7921 CURSOR "mfc_cursor_7921.cur"   // 中鍵平移起點
+0x7922 CURSOR "mfc_cursor_7922.cur"
+0x7923 CURSOR "mfc_cursor_7923.cur"
+
+// ---- 列印預覽加速鍵（AFX_IDR_PREVIEW_ACCEL）：Page Down／Page Up 換頁、Esc 關閉 ----
+0x7915 ACCELERATORS
+BEGIN
+    VK_NEXT,   0xe302, VIRTKEY, NOINVERT
+    VK_PRIOR,  0xe303, VIRTKEY, NOINVERT
+    VK_ESCAPE, 0xe300, VIRTKEY, NOINVERT
+END
+
+// ---- 新文件類型選擇（AFX_IDD_NEWTYPEDLG）：清單 100、說明按鈕 ID_HELP ----
+0x7801 DIALOG 10, 24, 186, 72
+STYLE DS_MODALFRAME | DS_SETFONT | DS_3DLOOK | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "New"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT           "Choose a &type:", -1, 7, 6, 124, 8
+    LISTBOX         100, 7, 16, 124, 50, LBS_NOTIFY | WS_VSCROLL | WS_TABSTOP
+    DEFPUSHBUTTON   "OK", IDOK, 138, 6, 42, 14, WS_GROUP
+    PUSHBUTTON      "Cancel", IDCANCEL, 138, 23, 42, 14, WS_GROUP
+    PUSHBUTTON      "&Help", 0xe146, 138, 44, 42, 14, WS_GROUP
+END
+
+// ---- 列印中（AFX_IDD_PRINTDLG）：文件 201、印表機 202、連接埠 203、頁碼 204；標題由框架設為應用程式名稱 ----
+0x7802 DIALOG 6, 18, 184, 88
+STYLE DS_MODALFRAME | DS_SETFONT | DS_3DLOOK | WS_POPUP | WS_CAPTION
+FONT 8, "MS Shell Dlg"
+BEGIN
+    CTEXT           "Printing in progress", -1, 6, 7, 172, 8, SS_NOPREFIX
+    RTEXT           "Document:", -1, 6, 20, 66, 8, SS_NOPREFIX
+    LTEXT           "", 201, 78, 20, 100, 8, SS_NOPREFIX
+    RTEXT           "Page:", -1, 6, 32, 66, 8, SS_NOPREFIX
+    LTEXT           "", 204, 78, 32, 100, 8, SS_NOPREFIX
+    RTEXT           "Printer:", -1, 6, 44, 66, 8, SS_NOPREFIX
+    LTEXT           "", 202, 78, 44, 100, 8, SS_NOPREFIX
+    RTEXT           "Port:", -1, 6, 56, 66, 8, SS_NOPREFIX
+    LTEXT           "", 203, 78, 56, 100, 8, SS_NOPREFIX
+    PUSHBUTTON      "Cancel", IDCANCEL, 71, 69, 42, 14
+END
+
+// ---- 列印預覽工具列（AFX_IDD_PREVIEW_TOOLBAR）：單頁／雙頁按鈕的文字由框架依狀態設定 ----
+0x7803 DIALOG 0, 0, 344, 16
+STYLE DS_SETFONT | DS_3DLOOK | WS_CHILD
+FONT 8, "MS Shell Dlg"
+BEGIN
+    PUSHBUTTON      "&Print...", 0xe304, 2, 2, 46, 12
+    PUSHBUTTON      "&Next Page", 0xe302, 50, 2, 46, 12
+    PUSHBUTTON      "Pre&v Page", 0xe303, 98, 2, 46, 12
+    PUSHBUTTON      "", 0xe301, 146, 2, 46, 12
+    PUSHBUTTON      "Zoom &In", 0xe305, 194, 2, 46, 12
+    PUSHBUTTON      "Zoom &Out", 0xe306, 242, 2, 46, 12
+    PUSHBUTTON      "&Close", 0xe300, 290, 2, 46, 12
+END
+
+// ---- 空白對話方塊範本（AFX_IDD_EMPTYDIALOG）：以程式建立內容的對話方塊使用 ----
+0x780e DIALOG 10, 24, 186, 72
+STYLE DS_MODALFRAME | DS_SETFONT | DS_3DLOOK | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+FONT 8, "MS Shell Dlg"
+BEGIN
+END
+
+// ---- 字串表 ----
+STRINGTABLE
+BEGIN
+    // 視窗標題格式（AFX_IDS_APP_TITLE_EMBEDDING、AFX_IDS_OBJ_TITLE_INPLACE）
+    0xe003 "%1 in %2"
+    0xe005 "%1 - %2"
+
+    // 檔案命令提示（狀態列說明\n工具提示）
+    0xe100 "Start a new document\nNew"
+    0xe101 "Open a document that already exists\nOpen"
+    0xe102 "Close the current document\nClose"
+    0xe103 "Save the current document\nSave"
+    0xe104 "Save the current document under a different name\nSave As"
+    0xe105 "Adjust the page layout for printing\nPage Setup"
+    0xe106 "Choose a printer and adjust its options\nPrint Setup"
+    0xe107 "Print the current document\nPrint"
+    0xe109 "Show how the printed pages will look\nPrint Preview"
+    0xe10c "Send the current document by e-mail\nSend Mail"
+    0xe110 "Open this recently used document"
+    0xe111 "Open this recently used document"
+    0xe112 "Open this recently used document"
+    0xe113 "Open this recently used document"
+    0xe114 "Open this recently used document"
+    0xe115 "Open this recently used document"
+    0xe116 "Open this recently used document"
+    0xe117 "Open this recently used document"
+    0xe118 "Open this recently used document"
+    0xe119 "Open this recently used document"
+    0xe11a "Open this recently used document"
+    0xe11b "Open this recently used document"
+    0xe11c "Open this recently used document"
+    0xe11d "Open this recently used document"
+    0xe11e "Open this recently used document"
+    0xe11f "Open this recently used document"
+
+    // 編輯命令提示
+    0xe120 "Delete the selected content\nErase"
+    0xe121 "Delete all content\nErase All"
+    0xe122 "Copy the selection to the Clipboard\nCopy"
+    0xe123 "Move the selection to the Clipboard\nCut"
+    0xe124 "Search for text\nFind"
+    0xe125 "Insert what is on the Clipboard\nPaste"
+    0xe126 "Insert the Clipboard contents linked to their source\nPaste Link"
+    0xe127 "Insert the Clipboard contents in a chosen format\nPaste Special"
+    0xe128 "Do the last action again\nRepeat"
+    0xe129 "Find text and replace it with other text\nReplace"
+    0xe12a "Select the whole document\nSelect All"
+    0xe12b "Reverse the last action\nUndo"
+    0xe12c "Do again the action that was undone\nRedo"
+
+    // 視窗與說明命令提示
+    0xe130 "Open one more window on the current document\nNew Window"
+    0xe131 "Line up minimized window icons\nArrange Icons"
+    0xe132 "Stack the windows so that they overlap\nCascade Windows"
+    0xe133 "Place the windows side by side without overlap\nTile Windows"
+    0xe134 "Place the windows side by side without overlap\nTile Windows"
+    0xe135 "Divide the current window into panes\nSplit"
+    0xe140 "Show the program's name, version and copyright\nAbout"
+    0xe141 "Close the program, asking to save open documents\nExit"
+    0xe142 "Show the list of help topics\nHelp Index"
+    0xe143 "Show the list of help topics\nHelp Topics"
+    0xe144 "Explain how to use the help system\nHelp"
+    0xe145 "Get help on the next button, menu or window you click\nHelp"
+    0xe146 "Get help on the current task or command\nHelp"
+    0xe150 "Move to the next pane of the window\nNext Pane"
+    0xe151 "Move to the previous pane of the window\nPrevious Pane"
+    0xe160 "Choose a font for the selection\nFont"
+
+    // OLE 物件命令提示
+    0xe200 "Insert a new embedded object\nNew Object"
+    0xe201 "Change the links to linked objects\nEdit Links"
+    0xe202 "Change the selected object to another type\nConvert Object"
+    0xe203 "Change the icon shown for the selected object\nChange Icon"
+    0xe210 "Activate the embedded or linked object"
+    0xe211 "Activate the embedded or linked object"
+    0xe212 "Activate the embedded or linked object"
+    0xe213 "Activate the embedded or linked object"
+    0xe214 "Activate the embedded or linked object"
+    0xe215 "Activate the embedded or linked object"
+    0xe216 "Activate the embedded or linked object"
+    0xe217 "Activate the embedded or linked object"
+    0xe218 "Activate the embedded or linked object"
+    0xe219 "Activate the embedded or linked object"
+    0xe21a "Activate the embedded or linked object"
+    0xe21b "Activate the embedded or linked object"
+    0xe21c "Activate the embedded or linked object"
+    0xe21d "Activate the embedded or linked object"
+    0xe21e "Activate the embedded or linked object"
+    0xe21f "Activate the embedded or linked object"
+
+    // 列印預覽工具列（AFX_ID_PREVIEW_*）
+    0xe300 "Leave print preview\n&Close"
+    0xe301 "Switch between one and two pages\nOne/Two Pages"
+    0xe302 "Show the next page\nNext Page"
+    0xe303 "Show the previous page\nPrevious Page"
+    0xe304 "Print the document\n&Print"
+    0xe305 "Enlarge the page\nZoom In"
+    0xe306 "Reduce the page\nZoom Out"
+
+    // 狀態列指示器（ID_INDICATOR_*）
+    0xe700 "EXT"
+    0xe701 "CAP"
+    0xe702 "NUM"
+    0xe703 "SCRL"
+    0xe704 "OVR"
+    0xe705 "REC"
+    0xe706 "KANA"
+
+    // 控制列與資料錄瀏覽
+    0xe800 "Show or hide the toolbar\nToggle Toolbar"
+    0xe801 "Show or hide the status bar\nToggle Status Bar"
+    0xe900 "Go to the first record\nFirst Record"
+    0xe901 "Go to the last record\nLast Record"
+    0xe902 "Go to the next record\nNext Record"
+    0xe903 "Go to the previous record\nPrevious Record"
+
+    // 系統選單提示（AFX_IDS_SC*）
+    0xef00 "Resize the window"
+    0xef01 "Move the window"
+    0xef02 "Minimize the window to an icon"
+    0xef03 "Maximize the window"
+    0xef04 "Go to the next document window"
+    0xef05 "Go to the previous document window"
+    0xef06 "Close the window, asking to save its documents"
+    0xef12 "Return the window to its normal size"
+    0xef13 "Show the task list"
+    0xef1f "Bring this window to the front"
+    0xefda "Open the item that is selected"
+
+    // 檔案對話方塊與文件標題
+    0xf000 "Open"
+    0xf001 "Save As"
+    0xf002 "All Files (*.*)"
+    0xf003 "Untitled"
+    0xf004 "Save a Copy As"
+    0xf005 "Leave print preview mode\nCancel Preview"
+    0xf006 "an unnamed file"
+    0xf011 "&Hide"
+
+    // 例外訊息（AFX_IDP_NO_ERROR_AVAILABLE 等）
+    0xf020 "No error message is available."
+    0xf021 "The requested operation is not supported."
+    0xf022 "A required resource could not be obtained."
+    0xf023 "Not enough memory."
+    0xf024 "An unknown error occurred."
+    0xf025 "An invalid argument was supplied."
+
+    // 列印與預覽
+    0xf040 "on %1"
+    0xf041 "&One Page"
+    0xf042 "&Two Pages"
+    0xf043 "Page %u"
+    0xf044 "Page %u\nPages %u-%u\n"
+    0xf045 "prn"
+    0xf046 "Output.prn"
+    0xf047 "Printer Files (*.prn)|*.prn|All Files (*.*)|*.*||"
+    0xf048 "Print to File"
+    0xf049 "to %1"
+
+    // OLE 伺服器與剪貼簿格式
+    0xf089 "&Update %1"
+    0xf08c "E&xit && Return to %1"
+    0xf08d "Updating ActiveX objects"
+    0xf08e "Picture (Metafile)\na picture"
+    0xf08f "Device Independent Bitmap\na device-independent bitmap"
+    0xf090 "Bitmap\na bitmap"
+    0xf091 "%Ts\n%Ts"
+    0xf092 "%Ts\n%Ts"
+    0xf094 "Linked %Ts"
+    0xf095 "Unknown Type"
+    0xf096 "Rich Text (RTF)\ntext with font and paragraph formatting"
+    0xf097 "Unformatted Text\nplain text without formatting"
+    0xf098 "The currency value is not valid."
+
+    // 應用程式提示（AFX_IDP_*）
+    0xf100 "The file name is not valid."
+    0xf101 "The document could not be opened."
+    0xf102 "The document could not be saved."
+    0xf103 "Do you want to save the changes to %1?"
+    0xf104 "An empty document could not be created."
+    0xf105 "The file is too large to be opened."
+    0xf106 "The print job could not be started."
+    0xf107 "Help could not be started."
+    0xf108 "An internal application error occurred."
+    0xf109 "The command could not be completed."
+    0xf10a "There is not enough memory to complete the operation."
+    0xf10b "The registry entries were removed and the INI file, if present, was deleted."
+    0xf10c "Some of the registry entries or the INI file could not be removed."
+    0xf10d "This program needs the file %Ts, which could not be found on this system."
+    0xf10e "This program uses the export %Ts from the file %Ts, which this system does not provide. The installed version of the file may not be compatible."
+
+    // 對話方塊資料驗證（DDV）
+    0xf110 "Please enter a whole number."
+    0xf111 "Please enter a number."
+    0xf112 "Please enter a whole number from %1 to %2."
+    0xf113 "Please enter a number from %1 to %2."
+    0xf114 "Please enter at most %1 characters."
+    0xf115 "Please choose one of the buttons."
+    0xf116 "Please enter a whole number from 0 to 255."
+    0xf117 "Please enter a positive whole number."
+    0xf118 "Please enter a date, a time, or both."
+    0xf119 "Please enter a currency value."
+    0xf11a "Please enter a GUID."
+    0xf11b "Please enter a time."
+    0xf11c "Please enter a date."
+
+    // 檔案存取錯誤
+    0xf120 "The file format was not expected."
+    0xf121 "%1\nThis file could not be found.\nCheck that the path and file name are correct."
+    0xf122 "The destination disk is full."
+    0xf123 "%1 could not be read because another program has it open."
+    0xf124 "%1 could not be written because it is read-only or another program has it open."
+    0xf125 "An unexpected error occurred while reading %1."
+    0xf126 "An unexpected error occurred while writing %1."
+
+    // Automation
+    0xf130 "%1: %2\nDo you want to continue running the script?"
+    0xf131 "Dispatch exception: %1"
+
+    // OLE 錯誤
+    0xf180 "A static ActiveX object cannot be activated."
+    0xf181 "The connection failed.\nThe link may be broken."
+    0xf182 "The server is busy and cannot process the command."
+    0xf183 "The server operation failed."
+    0xf184 "This file is not supported by a Document Object server."
+    0xf185 "%1\nThe document could not be registered.\nIt may already be open."
+    0xf186 "The server application could not be started."
+    0xf187 "Do you want to update %1 before continuing?"
+    0xf188 "The embedded OLE object could not be saved in its container."
+    0xf189 "Registration failed. ActiveX features may not work correctly."
+    0xf18a "The system registry could not be updated.\nTry using REGEDIT."
+    0xf18b "The ActiveX object could not be converted."
+    0xf18c "This property is write-only and cannot be read."
+    0xf18d "This property is read-only and cannot be written."
+    0xf18e "ActiveX objects cannot be saved while Windows is shutting down.\nDo you want to discard all changes to %1?"
+    0xf18f "The object could not be created. Check that the application is registered in the system registry."
+    0xf190 "Mail system support could not be loaded."
+    0xf191 "The mail system DLL is not valid."
+    0xf192 "Send Mail could not send the message."
+
+    // CFileException 原因（AFX_IDP_FILE_*）
+    0xf1a0 "No error occurred."
+    0xf1a1 "An unknown error occurred while accessing %1."
+    0xf1a2 "%1 could not be found."
+    0xf1a3 "%1 has an invalid path."
+    0xf1a4 "%1 could not be opened because too many files are open."
+    0xf1a5 "Access to %1 was denied."
+    0xf1a6 "An invalid file handle was used with %1."
+    0xf1a7 "%1 could not be removed because it is the current directory."
+    0xf1a8 "%1 could not be created because the directory is full."
+    0xf1a9 "Seeking failed on %1."
+    0xf1aa "A hardware I/O error occurred while accessing %1."
+    0xf1ab "A sharing violation occurred while accessing %1."
+    0xf1ac "A locking violation occurred while accessing %1."
+    0xf1ad "The disk became full while accessing %1."
+    0xf1ae "An attempt was made to access %1 beyond its end."
+
+    // CArchiveException 原因（AFX_IDP_ARCH_*）
+    0xf1b0 "No error occurred."
+    0xf1b1 "An unknown error occurred while accessing %1."
+    0xf1b2 "An attempt was made to write to %1 while it was being read."
+    0xf1b3 "An attempt was made to access %1 beyond its end."
+    0xf1b4 "An attempt was made to read from %1 while it was being written."
+    0xf1b5 "%1 is not in the expected format."
+    0xf1b6 "%1 contained an object that was not expected."
+    0xf1b7 "%1 has a schema that is not valid."
+
+    0xf1c0 "pixels"
+
+    // ODBC 資料庫類別（AFX_IDP_SQL_*）
+    0xf281 "The data source connection failed."
+    0xf282 "This recordset can only move forward."
+    0xf283 "The table could not be opened because no columns were specified."
+    0xf284 "The query returned column data types that were not expected."
+    0xf285 "The update or delete failed."
+    0xf286 "More than one row was updated."
+    0xf287 "The operation failed because there is no current record."
+    0xf288 "No rows were affected by the update or delete."
+    0xf289 "The recordset is read-only."
+    0xf28a "The ODBC driver does not support the long binary data model used by MFC."
+    0xf28b "The required component ODBC32.DLL could not be loaded."
+    0xf28c "The ODBC driver does not support dynasets."
+    0xf28d "Snapshots need ODBC static cursors."
+    0xf28e "The ODBC driver is not compatible with the MFC database classes (API_CONFORMANCE >= SQL_OAC_LEVEL1 is required)."
+    0xf28f "The ODBC driver is not compatible with the MFC database classes (SQL_CONFORMANCE >= SQL_OSC_MINIMUM is required)."
+    0xf290 "Scrolling past the end or before the start of the data was attempted."
+    0xf291 "The ODBC driver does not support dynasets."
+    0xf292 "An ODBC Level 2 compliant driver is required."
+    0xf293 "The ODBC driver does not support positioned updates."
+    0xf294 "The requested lock mode is not supported."
+    0xf295 "The data was truncated."
+    0xf296 "The record could not be retrieved."
+    0xf297 "A required ODBC entry point could not be found. Check that ODBC is installed correctly."
+    0xf298 "The update or delete failed."
+    0xf299 "The ODBC driver does not support dynamic cursors."
+    0xf29a "The field name or field index is not valid."
+    0xf29b "The ODBC driver does not support bookmarks."
+    0xf29c "Bookmarks are not enabled on this recordset."
+    0xf29d "<Deleted>"
+
+    // DAO 資料庫類別（AFX_IDP_DAO_*）
+    0xf2b0 "The DAO/Jet database engine could not be initialized."
+    0xf2b1 "A DFX value parameter is not valid."
+    0xf2b2 "The DAO TableDef or QueryDef is not open."
+    0xf2b3 "GetRows failed because not enough memory was allocated for a row."
+    0xf2b4 "GetRows could not bind a column, probably because the data types do not match."
+    0xf2b5 "GetRows failed because the requested column is not part of this recordset."
+
+    // 核取清單與自動儲存復原
+    0xf2e1 "Uncheck"
+    0xf2e2 "Check"
+    0xf2e3 "Mixed"
+    0xf2e4 "Auto-saved copies of one or more documents were found."
+    0xf2e5 "They were saved more recently than the documents that are open now and contain changes made before the program closed unexpectedly."
+    0xf2e6 "Do you want to recover the auto-saved documents?"
+    0xf2e7 "If you recover the auto-saved documents, save them explicitly to replace the original files."
+    0xf2e8 "Recover the auto-saved documents\nOpen the auto-saved versions instead of the last saved versions"
+    0xf2e9 "Do not recover the auto-saved documents\nKeep the versions of the documents that were last saved"
+    0xf2ea "%Ts [Recovered]"
+END

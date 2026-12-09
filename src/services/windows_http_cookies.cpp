@@ -14,6 +14,9 @@
 //   決定套用到主機與其子網域，優先於區域範本。
 // - PrivacySetZonePreferenceW／PrivacyGetZonePreferenceW：區域 0～4、第一方／第三方各自的範本（0～5、CUSTOM 100、ADVANCED 101，預設 MEDIUM）與偏好字串
 //   （只有 CUSTOM／ADVANCED 保存）；以回傳值表示 Win32 錯誤碼。PRIVACY_TEMPLATE_NO_COOKIES 封鎖網際網路區域的 Cookie 讀寫，其他範本接受。
+// - 只以序數匯出的入口：#116／#117 IsDomainLegalCookieDomainA／W（Domain 屬性對完整主機名稱是否合法）、
+//   #108／#110 ImportCookieFileA／W 與 #109／#111 ExportCookieFileA／W（Netscape cookies.txt；只處理持久 Cookie，HttpOnly 以 "#HttpOnly_" 前綴保留）。
+#include "ansi_codepage.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/registry_store.hpp"
 #include "x64arm/unicode.hpp"
@@ -171,6 +174,72 @@ std::optional<std::uint32_t> WindowsServices::invoke_http_cookies(GuestState& st
     const auto read=[&](std::uint64_t at)->std::string{if(!at)return {};return wide?utf16_to_utf8_lossy(read_utf16(memory,GuestAddress{at},65536)):read_ansi(memory,at,65536);};
     const auto encode=[&](std::string_view text){std::vector<std::uint8_t> bytes;if(wide)bytes=utf16_bytes(utf8_to_utf16_lossy(text));else{bytes.assign(text.begin(),text.end());bytes.push_back(0);}return bytes;};
     try{
+        if(name=="#116" || name=="#117"){
+            // IsDomainLegalCookieDomainA／W(pchDomain, pchFullDomain)：兩者都要含句點（單一標籤不能當 Cookie 網域），
+            // 且網域等於主機或是主機在標籤邊界上的尾段；IP 位址只接受完全相同。
+            const bool unicode=name=="#117";if(!call(0) || !call(1))return fail(87);
+            const auto host_text=[&](std::uint64_t at){return lower(unicode?utf16_to_utf8_lossy(read_utf16(memory,GuestAddress{at},1024)):read_ansi(memory,at,1024));};
+            auto domain=host_text(call(0));const auto full=host_text(call(1));if(domain.starts_with('.'))domain.erase(0,1);
+            if(domain.empty() || full.empty())return fail(87);
+            if(domain.size()>full.size() || domain.find('.')==domain.npos || full.find('.')==full.npos)return fail(14007); // ERROR_SXS_KEY_NOT_FOUND
+            if(!domain_match(full,domain) || domain.ends_with('.'))return fail(87);
+            return finish(1);
+        }
+        if(name=="#108" || name=="#109" || name=="#110" || name=="#111"){
+            // ImportCookieFileA／W(szFilename)、ExportCookieFileA／W(szFilename, fAppend)。每列七欄，以 TAB 分隔：
+            // 網域（前導 "." 表示含子網域）、含子網域 TRUE／FALSE、路徑、Secure TRUE／FALSE、到期時間（Unix 秒）、名稱、值。
+            const bool unicode=name=="#110" || name=="#111",exporting=name=="#109" || name=="#111";if(!call(0))return fail(87);
+            const auto path=unicode?utf16_to_utf8(read_utf16(memory,GuestAddress{call(0)},32768)):ansi_to_utf8(read_ansi(memory,call(0),32768));if(path.empty())return fail(87);
+            constexpr std::uint64_t epoch=UINT64_C(116444736000000000);const auto now=url_cache::now();
+            if(exporting){
+                std::vector<HttpCookie> persistent;
+                {RegistryTransaction view(runtime_.registry,registry_file_,&registry_store_cache_,true);if(view.error)return fail(view.error);persistent=url_cache::load_cookies(runtime_.registry);}
+                const bool append=d(1)!=0;auto file=filesystem_.open_host(path,0x40000000U,append?4U:2U,0x80U,0);if(file.error)return fail(file.error);
+                std::uint64_t offset=0;if(append){const auto info=file.file->information();if(info.error)return fail(info.error);offset=info.metadata.size;}
+                std::string out;if(!offset)out="# Netscape HTTP Cookie File\r\n# http://www.netscape.com/newsref/std/cookie_spec.html\r\n# This is a generated file!  Do not edit.\r\n\r\n";
+                for(const auto& c:persistent){
+                    if(!c.expires || expired(c,now))continue;
+                    out+=std::string(c.http_only?"#HttpOnly_":"")+(c.host_only?"":".")+c.domain+"\t"+(c.host_only?"FALSE":"TRUE")+"\t"+c.path+"\t"+(c.secure?"TRUE":"FALSE")+"\t"+
+                         std::to_string(c.expires>epoch?(c.expires-epoch)/10000000:0)+"\t"+c.name+"\t"+c.value+"\r\n";
+                }
+                const auto io=file.file->write(std::span(reinterpret_cast<const std::uint8_t*>(out.data()),out.size()),offset);
+                if(io.error)return fail(io.error);if(io.bytes!=out.size())return fail(112);
+                if(const auto error=file.file->flush())return fail(error);
+                return finish(1);
+            }
+            auto file=filesystem_.open_host(path,0x80000000U,3U,0,1);if(file.error)return fail(file.error);
+            const auto info=file.file->information();if(info.error)return fail(info.error);if(info.metadata.size>(std::uint64_t{16}<<20))return fail(223); // ERROR_FILE_TOO_LARGE
+            std::vector<std::uint8_t> content(static_cast<std::size_t>(info.metadata.size));
+            if(!content.empty()){const auto io=file.file->read(content,0);if(io.error)return fail(io.error);content.resize(io.bytes);}
+            std::vector<HttpCookie> imported;const std::string_view all(reinterpret_cast<const char*>(content.data()),content.size());
+            for(std::size_t begin=0;begin<all.size();){
+                auto end=all.find('\n',begin);if(end==all.npos)end=all.size();auto line=all.substr(begin,end-begin);begin=end+1;
+                if(!line.empty() && line.back()=='\r')line.remove_suffix(1);
+                HttpCookie c;if(line.starts_with("#HttpOnly_")){c.http_only=true;line.remove_prefix(10);}
+                if(line.empty() || line.front()=='#' || control(line))continue;
+                std::array<std::string_view,7> fields;std::size_t count=0,at=0;
+                for(;count<7;++count){const auto tab=count==6?line.npos:line.find('\t',at);fields[count]=line.substr(at,tab==line.npos?line.npos:tab-at);if(tab==line.npos){++count;break;}at=tab+1;}
+                if(count!=7)continue;
+                auto domain=lower(std::string(trim(fields[0])));const bool dotted=domain.starts_with('.');if(dotted)domain.erase(0,1);
+                if(site(domain).empty() || fields[2].empty() || fields[2].front()!='/' || fields[2].size()>1024 || fields[4].empty() || fields[4].find_first_not_of("0123456789")!=fields[4].npos || fields[4].size()>12)continue;
+                std::uint64_t seconds=0;for(const char digit:fields[4])seconds=seconds*10+static_cast<unsigned>(digit-'0');
+                c.domain=std::move(domain);c.host_only=!dotted && lower(std::string(trim(fields[1])))!="true";c.path=std::string(fields[2]);c.secure=lower(std::string(trim(fields[3])))=="true";
+                c.expires=epoch+seconds*10000000;c.name=std::string(fields[5]);c.value=std::string(fields[6]);c.created=now;
+                if((c.name.empty() && c.value.empty()) || c.name.size()+c.value.size()>4096 || expired(c,now))continue;
+                imported.push_back(std::move(c));
+            }
+            if(!imported.empty()){
+                CookieStore store(runtime_.registry,registry_file_,&registry_store_cache_);auto persistent=url_cache::load_cookies(runtime_.registry);
+                for(auto& c:imported){
+                    std::erase_if(persistent,[&](const auto& old){return old.name==c.name && old.domain==c.domain && old.path==c.path;});
+                    // 與 InternetSetCookie 相同的上限：持久 Cookie 最多 3000 個，超過時移除最舊者。
+                    while(persistent.size()>=3000)persistent.erase(std::min_element(persistent.begin(),persistent.end(),[](const auto& a,const auto& b){return a.created<b.created;}));
+                    persistent.push_back(std::move(c));
+                }
+                url_cache::store_cookies(runtime_.registry,persistent);store.commit();
+            }
+            return finish(1);
+        }
         if(name.starts_with("InternetGetCookie")){
             const bool ex=name.starts_with("InternetGetCookieEx");const auto data=call(2),size_at=call(3);const auto flags=ex?d(4):0U;
             if(!call(0) || !size_at || (ex && call(5)))return fail(87);

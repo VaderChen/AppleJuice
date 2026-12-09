@@ -30,13 +30,18 @@ public:
     void lock_shared() noexcept {
         auto& reader=readers_[slot()];
         // 巢狀讀鎖：外層已讓寫者等待，直接累加，不可再讓步（否則與等待外層釋放的寫者互等）。
-        if(depth_++){reader.count.fetch_add(1,std::memory_order_relaxed);return;}
+        if(depth_++){(graphics_held_?reader.graphics:reader.count).fetch_add(1,std::memory_order_relaxed);return;}
+        // 圖形範圍的讀者（見 GraphicsScope）只與完整寫者互斥；一般讀者另外讓狀態寫者（lock_state）。
+        graphics_held_=graphics_scope_;
+        auto& count=graphics_held_?reader.graphics:reader.count;
+        const auto blocked=[this]() noexcept {
+            return writer_.load(std::memory_order_seq_cst) || (!graphics_held_ && state_writer_.load(std::memory_order_seq_cst));};
         for(;;){
-            reader.count.fetch_add(1,std::memory_order_seq_cst);
-            if(!writer_.load(std::memory_order_seq_cst))return;
-            reader.count.fetch_sub(1,std::memory_order_release);
+            count.fetch_add(1,std::memory_order_seq_cst);
+            if(!blocked())return;
+            count.fetch_sub(1,std::memory_order_release);
             const auto started=timing()?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
-            unsigned spins=0;std::uint64_t since=0;for(;writer_.load(std::memory_order_acquire);++spins)backoff(spins,since);
+            unsigned spins=0;std::uint64_t since=0;for(;blocked();++spins)backoff(spins,since);
             if(timing()){auto& s=stats();s.reader_waits.fetch_add(1,std::memory_order_relaxed);
                 const auto waited=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-started).count());
                 s.reader_wait_ns.fetch_add(waited,std::memory_order_relaxed);
@@ -51,20 +56,45 @@ public:
         }
     }
     void unlock_shared() noexcept {
-        --depth_;readers_[slot()].count.fetch_sub(1,std::memory_order_release);
+        --depth_;auto& reader=readers_[slot()];(graphics_held_?reader.graphics:reader.count).fetch_sub(1,std::memory_order_release);
     }
+    // 圖形範圍：存活期間本執行緒最外層的讀鎖記在圖形讀者計數，狀態寫者不等它排空。只用於不碰執行緒／等待狀態的
+    // D3D11 內容錄製方法（X64ARM_PARALLEL_MAPPING_SPLIT=1 時由 worker 服務入口設定）。
+    struct GraphicsScope {
+        bool previous;explicit GraphicsScope(bool enable) noexcept:previous(graphics_scope_){if(enable)graphics_scope_=true;}
+        ~GraphicsScope(){graphics_scope_=previous;}
+        GraphicsScope(const GraphicsScope&)=delete;GraphicsScope& operator=(const GraphicsScope&)=delete;
+    };
+    static bool split() noexcept {static const bool value=[] {const auto* text=std::getenv("X64ARM_PARALLEL_MAPPING_SPLIT");return text && *text=='1';}();return value;}
+    // 狀態寫者：只改執行緒、等待與同步物件狀態的協調者路徑。與一般讀者、其他寫者互斥，但不排空圖形範圍的讀者，
+    // 因此持有期間不可改映射：不配置／釋放／改保護，客體寫入只限 TEB、堆疊與已寫過的鎖字（不會遇到寫入時複製頁）；
+    // 寫入客體提供的輸出指標前須先以 is_copy_on_write 預檢，命中時以 full=true 取完整寫鎖。也不可等候 D3D11 串流或
+    // 阻塞取圖形鎖（圖形讀者可能正持映射共用鎖等圖形鎖；只允許 try_lock）。
+    struct StateWriter {
+        ParallelMappingLock& lock;const bool state;
+        // full=true：這次可能私有化寫入時複製頁或改映射（呼叫端預檢），改取完整寫鎖。
+        __attribute__((always_inline)) explicit StateWriter(ParallelMappingLock& target,bool full=false) noexcept:lock(target),state(split() && !full){if(state)lock.lock_state();else lock.lock();}
+        ~StateWriter(){if(state)lock.unlock_state();else lock.unlock();}
+        StateWriter(const StateWriter&)=delete;StateWriter& operator=(const StateWriter&)=delete;
+    };
+    __attribute__((noinline)) void lock_state() noexcept {acquire(__builtin_return_address(0),false);}
+    void unlock_state() noexcept {release(state_writer_);}
     // 是否有寫者正在等讀者排空：長時間持讀鎖的一方（D3D11 串流重播的整批上鎖）據此提早放開。只是提示，不保證同步。
-    bool writer_waiting() const noexcept {return writer_.load(std::memory_order_relaxed)!=0;}
+    bool writer_waiting() const noexcept {return (writer_.load(std::memory_order_relaxed)|state_writer_.load(std::memory_order_relaxed))!=0;}
     // 這條執行緒是否持獨占鎖（等背景工作前核對，避免與被擋住的讀者互等）。
     bool held_exclusive() const noexcept {return exclusive_;}
-    __attribute__((noinline)) void lock() noexcept {
+    __attribute__((noinline)) void lock() noexcept {acquire(__builtin_return_address(0),true);}
+    void unlock() noexcept {release(writer_);}
+private:
+    void acquire(const void* caller,bool full) noexcept {
         const auto started=timing()?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
-        const void* caller=__builtin_return_address(0);
         writers_.lock();exclusive_=true;
-        writer_.store(1,std::memory_order_seq_cst);
+        (full?writer_:state_writer_).store(1,std::memory_order_seq_cst);
         std::uint64_t since=0;
-        for(auto& reader:readers_)
+        for(auto& reader:readers_){
             for(unsigned spins=0;reader.count.load(std::memory_order_seq_cst);++spins)backoff(spins,since);
+            if(full)for(unsigned spins=0;reader.graphics.load(std::memory_order_seq_cst);++spins)backoff(spins,since);
+        }
         if(timing()){hold_started_=std::chrono::steady_clock::now();
             const auto drain=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(hold_started_-started).count());
             stats().writer_drain_ns.fetch_add(drain,std::memory_order_relaxed);
@@ -76,16 +106,15 @@ public:
             }
         }
     }
-    void unlock() noexcept {
+    void release(std::atomic<std::uint32_t>& flag) noexcept {
         if(timing()){auto& s=stats();s.writer_locks.fetch_add(1,std::memory_order_relaxed);
             const auto hold=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-hold_started_).count());
             s.writer_hold_ns.fetch_add(hold,std::memory_order_relaxed);if(site_)site_->hold_ns.fetch_add(hold,std::memory_order_relaxed);}
-        writer_.store(0,std::memory_order_release);
+        flag.store(0,std::memory_order_release);
         exclusive_=false;writers_.unlock();
     }
-private:
     static constexpr std::size_t reader_slots=64;
-    struct alignas(128) Reader {std::atomic<std::uint32_t> count{};};
+    struct alignas(128) Reader {std::atomic<std::uint32_t> count{},graphics{};};
     // 依宿主執行緒首次使用的順序分配讀者槽；worker 池最多 64 條，超過時共用槽只影響擴展性，不影響正確性。
     static std::size_t slot() noexcept {
         static std::atomic<std::size_t> next{};
@@ -123,13 +152,14 @@ private:
         std::this_thread::yield();
     }
     std::array<Reader,reader_slots> readers_{};
-    alignas(128) std::atomic<std::uint32_t> writer_{};
+    alignas(128) std::atomic<std::uint32_t> writer_{},state_writer_{};
     std::chrono::steady_clock::time_point hold_started_{}; // 只由持鎖者讀寫
     Site* site_{}; // 只由持鎖者讀寫
     std::mutex writers_;
     // 只有單一實例（parallel_mapping_mutex），巢狀深度以執行緒區域變數記錄即可。
     static inline thread_local unsigned depth_{};
     static inline thread_local bool exclusive_{};
+    static inline thread_local bool graphics_scope_{},graphics_held_{};
 };
 // worker 服務入口持有的映射共用鎖（其他路徑為空）：D3D11 繪製前置路徑通過資格後可提早放開，之後不再碰客體記憶體。
 // 放開後才失敗時拋 D3D11RelockMapping：完整路徑要讀客體記憶體，由 worker 入口依鎖序（映射 → 圖形）重新取鎖後再呼叫一次。

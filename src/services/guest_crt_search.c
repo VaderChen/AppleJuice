@@ -129,5 +129,9 @@ ENTRY __attribute__((naked)) void frameGsFastFail(void) {
 #endif
         "movl $2,%ecx\n\tint $0x29");
 }
+/* PPL 未觀察的例外使用 FAST_FAIL_INVALID_ARG，直接由客體中斷終止程序。 */
+ENTRY __attribute__((naked)) void frameInvalidArgFastFail(void) {
+    __asm__("movl $5,%ecx\n\tint $0x29");
+}
 /* 每版 CRT 具有自己的靜態失敗報告。初值使連結器把空間放在已映射的可寫資料節。 */
 ENTRY __attribute__((aligned(16))) unsigned char frameGsReports[6][1536]={{1}};

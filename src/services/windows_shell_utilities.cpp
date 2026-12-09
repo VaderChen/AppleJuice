@@ -6,6 +6,7 @@
 // - SHSetUnreadMailCountW／SHGetUnreadMailCountW／SHEnumerateUnreadMailAccountsW：HKCU（或指定的使用者機碼）\Software\Microsoft\Windows\CurrentVersion\UnreadMail\<帳號>
 //   的 MessageCount（DWORD）、TimeStamp（FILETIME 二進位）與 Application（字串）。不指定帳號時取得的是時間戳晚於 pFileTime 的帳號未讀數總和。
 // - ShellExec_RunDLL（A／W；無後綴為 ANSI）：rundll32 進入點；命令列可先接「?十六進位旗標?」作為 SEE_MASK 旗標，接著是檔案（可加引號）與參數，以 ShellExecuteExW 執行。
+#include "token_elevation.hpp"
 #include "ansi_codepage.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
@@ -30,7 +31,22 @@ std::span<const WindowsServiceDescriptor> shell_utility_service_descriptors(){
         {"urlmon.dll","RevokeFormatEnumerator",2},
         {"shell32.dll","SHGetLocalizedName",4,0,0,0x4},{"shell32.dll","SHSetLocalizedName",3,0,0,0x4},{"shell32.dll","SHRemoveLocalizedName",1},
         {"shell32.dll","SHSetUnreadMailCountW",3,0,0,0x2},{"shell32.dll","SHGetUnreadMailCountW",6,0,0,0x20},{"shell32.dll","SHEnumerateUnreadMailAccountsW",4,0,0,0xa},
-        {"shell32.dll","ShellExec_RunDLL",4,0,0,0x8},{"shell32.dll","ShellExec_RunDLLA",4,0,0,0x8},{"shell32.dll","ShellExec_RunDLLW",4,0,0,0x8}};
+        {"shell32.dll","ShellExec_RunDLL",4,0,0,0x8},{"shell32.dll","ShellExec_RunDLLA",4,0,0,0x8},{"shell32.dll","ShellExec_RunDLLW",4,0,0,0x8},
+        {"shell32.dll","Control_RunDLL",4,0,0,0x8},{"shell32.dll","Control_RunDLLA",4,0,0,0x8},{"shell32.dll","Control_RunDLLW",4,0,0,0x8},
+        {"shell32.dll","SHHelpShortcuts_RunDLL",4,0,0,0x8},{"shell32.dll","SHHelpShortcuts_RunDLLA",4,0,0,0x8},{"shell32.dll","SHHelpShortcuts_RunDLLW",4,0,0,0x8},
+        {"shell32.dll","SHFormatDrive",4,0,0,0xe},{"shell32.dll","RegenerateUserEnvironment",2,0,0,0x2},{"shell32.dll","WOWShellExecute",7,0,0,0x20},
+        {"shell32.dll","SHLoadInProc",1},
+        {"advpack.dll","IsNTAdmin",2,0,0,1},{"advpack.dll","NeedRebootInit",0},{"advpack.dll","NeedReboot",1,0,0,1},{"advpack.dll","RegisterOCX",4,0,0,8},
+        {"advpack.dll","LaunchINFSection",4,0,0,8},{"advpack.dll","LaunchINFSectionA",4,0,0,8},{"advpack.dll","LaunchINFSectionW",4,0,0,8},
+        {"advpack.dll","LaunchINFSectionEx",4,0,0,8},{"advpack.dll","LaunchINFSectionExA",4,0,0,8},{"advpack.dll","LaunchINFSectionExW",4,0,0,8},
+        {"advpack.dll","DoInfInstall",1},{"advpack.dll","RegInstall",3},{"advpack.dll","RegInstallA",3},{"advpack.dll","RegInstallW",3},
+        {"urlmon.dll","CoInternetIsFeatureEnabled",2,0,0,3},{"urlmon.dll","CoInternetSetFeatureEnabled",3,0,0,7},{"urlmon.dll","CoInternetIsFeatureEnabledForUrl",4,0,0,3},
+        {"urlmon.dll","IsLoggingEnabledA",1},{"urlmon.dll","IsLoggingEnabledW",1},{"urlmon.dll","ShouldShowIntranetWarningSecband",1,0,0,1},{"urlmon.dll","IsAsyncMoniker",1},
+        {"urlmon.dll","RegisterBindStatusCallback",4,0,0,8},{"urlmon.dll","RevokeBindStatusCallback",2},{"urlmon.dll","CreateAsyncBindCtx",4,0,0,1},{"urlmon.dll","CreateAsyncBindCtxEx",6,0,0,0x22},
+        {"url.dll","FileProtocolHandler",4,0,0,8},{"url.dll","FileProtocolHandlerA",4,0,0,8},{"url.dll","OpenURL",4,0,0,8},{"url.dll","OpenURLA",4,0,0,8},
+        {"url.dll","InetIsOffline",1,0,0,1},{"url.dll","TranslateURLA",3,0,0,2},{"url.dll","TranslateURLW",3,0,0,2},
+        {"shell32.dll","SHEvaluateSystemCommandTemplate",4},{"shell32.dll","ShellHookProc",3,0,0,0x1},
+        {"shell32.dll","DllInstall",2,0,0,0x1},{"shell32.dll","DllRegisterServer",0},{"shell32.dll","DllUnregisterServer",0}};
     return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_shell_utilities(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
@@ -264,6 +280,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell_utilities(GuestState&
                 }
                 m.store(GuestAddress{call(2)},32,total);co_return finish(0);
             }
+#include "shell_rundll_entries.inc"
+#include "advpack_install.inc"
+#include "urlmon_misc.inc"
             if(name.starts_with("ShellExec_RunDLL")){
                 // (hwnd, hinst, pszCmdLine, nCmdShow)
                 const bool wide=name.ends_with('W');if(!call(2))co_return finish(0);

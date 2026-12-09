@@ -27,6 +27,15 @@ extern "C" __declspec(dllimport) void __cdecl _unlock_locales();
 #include "guest_msvcp_tss.inc"
 #include "guest_msvcp_atexit.inc"
 
+EXPORT const __UINTPTR_TYPE__ guest_legacy_once_slow{};
+EXPORT void __cdecl guest_legacy_once(const volatile unsigned* flag,void (__cdecl *callback)()){
+    // VC8～VC12 使用 32 位元旗標，2 代表客體已發布初始化結果。
+    if(__atomic_load_n(flag,__ATOMIC_ACQUIRE)==2)return;
+    using Slow=void (__cdecl *)(const volatile unsigned*,void (__cdecl *)());
+    const auto target=*static_cast<const volatile __UINTPTR_TYPE__*>(&guest_legacy_once_slow);
+    reinterpret_cast<Slow>(target)(flag,callback);
+}
+
 static int __stdcall initialize_lock_bank(void*,void* data,void**){
     auto* bank=static_cast<StlLockBank*>(data);
     for(auto& lock:bank->locks)InitializeCriticalSection(lock);

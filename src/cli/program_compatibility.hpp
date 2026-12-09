@@ -12,9 +12,11 @@ namespace x64arm::cli {
 // X64ARM_PROGRAM_COMPATIBILITY=0 全部關閉（只供對照與診斷）。
 struct ProgramCompatibility {
     std::string_view image;      // 小寫 EXE 檔名
-    unsigned processors;         // 使用的 vCPU 數（取代 --cpu；不超過宿主實體核心數）
+    unsigned processors;         // 使用的 vCPU 數（取代 --cpu；不超過宿主實體核心數；0＝不改）
     unsigned visible_processors; // 客體可見的邏輯處理器數（大於 vCPU 數時以 SMT 呈現，見 services/visible_processors.hpp；0＝與 vCPU 數相同）
     unsigned smc_rate{};         // 熱自修改頁門檻（X64ARM_AOT_SMC_RATE，每秒影響轉譯的寫入次數；0＝核心預設 64；明確設定環境變數時以設定為準）
+    unsigned gpu_vendor{};       // 回報的顯示卡廠商編號（X64ARM_GPU_VENDOR_ID；0＝不改，回報 Apple 0x106B；明確設定環境變數時以設定為準）
+    std::string_view gpu_driver_version{}; // 與 gpu_vendor 一起回報的驅動版本 "a.b.c.d"（X64ARM_GPU_DRIVER_VERSION；空＝本引擎的版本）
 };
 inline constexpr ProgramCompatibility program_compatibility[]{
     // Forza Horizon 6：邏輯處理器少於 5 個即顯示 FH101 並只能結束。6 個 vCPU 的協調（全停）成本過高，
@@ -22,6 +24,12 @@ inline constexpr ProgramCompatibility program_compatibility[]{
     // 保護層逐頁、每秒只改寫數次已轉譯的遊戲函式入口（分散數千頁），預設門檻 64 永遠達不到熱頁，每次寫入都全體靜止撤銷；
     // 門檻 2 時開機期間的全體靜止次數約降為十分之一以下。
     {"forzahorizon6.exe", 4, 6, 2},
+    // Steam 的 Chromium（CEF）在 Windows 上只對名單內的顯示卡廠商開啟 GPU 柵格化；回報 Apple（0x106B）時整個介面
+    // 改在 CPU 柵格化後逐塊上傳，影片也走不到可用的上傳路徑（商店預告片顯示成全白），已影響正常使用。
+    // 因此只對這支程式改報 AMD 的廠商編號，其子程序（GPU／renderer 程序）沿用；其他程式看到的顯示卡不變。
+    // 驅動版本要一併回報：Chromium 對版本 8.17.12.6973 以下的同廠商驅動停用 D3D11（ANGLE 只剩 D3D9，GPU 程序無法啟動）。
+    // 不選 NVIDIA：Chromium 會對 NVIDIA 使用可取樣的 NV12 貼圖與廠商私有的影片處理器擴充。
+    {"steamwebhelper.exe", 0, 0, 0, 0x1002, "31.0.24033.1003"},
 };
 inline std::string program_compatibility_image_name(std::string_view image) {
     auto name = std::filesystem::path(std::string(image)).filename().string();

@@ -6,7 +6,7 @@
 // - CertRegisterSystemStore／CertUnregisterSystemStore：建立或刪除系統存放區的登錄機碼（刪除時連同內容）。
 if(symbol=="CertSerializeCertificateStoreElement" || symbol=="CertSerializeCRLStoreElement" || symbol=="CertAddSerializedElementToStore" ||
    symbol.starts_with("CertAddEncodedCertificateToSystemStore") || symbol=="CertEnumSystemStore" || symbol=="CertEnumPhysicalStore" ||
-   symbol=="CertRegisterSystemStore" || symbol=="CertUnregisterSystemStore"){
+   symbol=="CertRegisterSystemStore" || symbol=="CertUnregisterSystemStore" || symbol=="CertRegisterPhysicalStore" || symbol=="CertUnregisterPhysicalStore"){
     const auto location_of=[&](std::uint32_t flags){const auto location=flags&0xff0000U;if(location!=0x10000U && location!=0x20000U)throw CertificateError{0x80070057};return location;};
     const auto blob_pointer=[&](std::uint64_t pointer,std::uint32_t size){if(!size || !pointer)throw CertificateError{0x80092004};if(size>output_limit)throw CertificateError{8};std::vector<std::uint8_t> bytes(size);memory.read(GuestAddress{pointer},bytes);return bytes;};
     static constexpr const char16_t* predefined[]{u"My",u"Root",u"Trust",u"CA",u"TrustedPublisher",u"Disallowed",u"TrustedPeople",u"AddressBook"};
@@ -50,6 +50,18 @@ if(symbol=="CertSerializeCertificateStoreElement" || symbol=="CertSerializeCRLSt
         const auto store=nested_service(state,memory,"crypt32.dll",symbol.ends_with('W')?"CertOpenSystemStoreW":"CertOpenSystemStoreA",{0,arg(0)})&(x86_?UINT32_MAX:UINT64_MAX);if(!store)throw CertificateError{last_error_};
         const auto added=nested_service(state,memory,"crypt32.dll","CertAddEncodedCertificateToStore",{store,1,arg(1),arg(2),2,0})&UINT32_MAX;const auto error=last_error_;
         (void)nested_service(state,memory,"crypt32.dll","CertCloseStore",{store,0});if(!added)throw CertificateError{error};result=1;
+    }else if(symbol=="CertRegisterPhysicalStore" || symbol=="CertUnregisterPhysicalStore"){
+        // Register(pvSystemStore, dwFlags, pwszStoreName, PCERT_PHYSICAL_STORE_INFO, pvReserved)／Unregister(pvSystemStore, dwFlags, pwszStoreName)
+        // 引擎的每個系統存放區只有一個 .Default 實體存放區（與 CertEnumPhysicalStore 一致），不支援另外掛接實體存放區：
+        // 登錄 .Default 視為已存在（CERT_STORE_CREATE_NEW_FLAG 0x2000 回 ERROR_FILE_EXISTS），其他名稱回 ERROR_NOT_SUPPORTED；.Default 不能移除，其他名稱不存在。
+        const bool registering=symbol=="CertRegisterPhysicalStore";
+        if(!arg(0) || !arg(2) || (u32(1)&0x80000000U) || (registering && (!arg(3) || arg(4))))throw CertificateError{87};
+        (void)location_of(u32(1));auto name=read_utf16(memory,GuestAddress{arg(2)},256);for(auto& c:name)c=unicode_case_unit(c,false);
+        if(name.empty() || name.find(u'\\')!=name.npos)throw CertificateError{87};
+        std::u16string standard=u".Default";for(auto& c:standard)c=unicode_case_unit(c,false);
+        const bool is_default=name==standard;
+        if(registering){if(!is_default)throw CertificateError{50};if(u32(1)&0x2000U)throw CertificateError{80};result=1;}
+        else throw CertificateError{is_default?5U:2U};
     }else if(symbol=="CertRegisterSystemStore" || symbol=="CertUnregisterSystemStore"){
         // Register(pvSystemStore, dwFlags, pStoreInfo, pvReserved)／Unregister(pvSystemStore, dwFlags)
         const bool registering=symbol=="CertRegisterSystemStore";if(!arg(0) || (u32(1)&0x80000000U) || (registering && arg(3)))throw CertificateError{87};

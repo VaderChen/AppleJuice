@@ -1,7 +1,4 @@
 R"msl(
-#include <metal_stdlib>
-using namespace metal;
-
 struct VideoRenderParameters {
     uint4 pixels;           // width, height, stride, source format
     uint4 options;          // pixel flags, plane rows, overlay, unused
@@ -11,39 +8,7 @@ struct VideoRenderParameters {
 };
 
 float4 unpack_video(device const uchar *bytes, uint2 coordinate, constant VideoRenderParameters& p) {
-    const uint width=p.pixels.x, height=p.pixels.y, stride=p.pixels.z, format=p.pixels.w;
-    const uint x=coordinate.x, y=(p.options.x & 1) ? height-1-coordinate.y : coordinate.y;
-    const uint row=y*stride;
-    if (format <= 1 || format == 7) {
-        const uint offset=row + x*(format==7 ? 3 : 4);
-        const float alpha=format==1 ? float(bytes[offset+3])/255.0 : 1.0;
-        return float4(float3(bytes[offset+2],bytes[offset+1],bytes[offset])/255.0,alpha);
-    }
-    float yy, cb, cr;
-    if (format == 3 || format == 4) {
-        const uint base=row+(x & ~1u)*2;
-        const bool uyvy=format==4;
-        yy=bytes[base+2*(x & 1)+(uyvy ? 1 : 0)];
-        cb=bytes[base+(uyvy ? 0 : 1)];
-        cr=bytes[base+(uyvy ? 2 : 3)];
-    } else {
-        yy=bytes[row+x];
-        const uint luma_size=stride*p.options.y;
-        if (format==2) {
-            const uint base=luma_size+(y/2)*stride+(x & ~1u);
-            cb=bytes[base]; cr=bytes[base+1];
-        } else {
-            const uint base=luma_size + (y/2)*(stride/2) + x/2;
-            const uint second=base+(stride/2)*(p.options.y/2);
-            cb=bytes[format==5 ? base : second]; cr=bytes[format==5 ? second : base];
-        }
-    }
-    const bool full=p.options.x & 2, hd=p.options.x & 4;
-    const float l=(yy - (full ? 0.0 : 16.0)) / (full ? 255.0 : 219.0);
-    const float u=(cb-128.0)/(full ? 255.0 : 224.0), v=(cr-128.0)/(full ? 255.0 : 224.0);
-    const float3 rgb=hd ? float3(l+1.5748*v,l-0.187324*u-0.468124*v,l+1.8556*u)
-        : float3(l+1.402*v,l-0.344136*u-0.714136*v,l+1.772*u);
-    return float4(saturate(rgb),1);
+    return unpack_video_pixel(bytes,coordinate,p.pixels,p.options.x,p.options.y);
 }
 
 kernel void present_video(constant VideoRenderParameters& p [[buffer(0)]],

@@ -1402,6 +1402,16 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
         measure=(sample>>(32U-sample_bits))==0;
     }
     const auto before_mapping=measure && sample_bits?Clock::now():Clock::time_point{};
+    // 實驗（X64ARM_PARALLEL_MAPPING_SPLIT=1）：D3D11 內容的錄製方法記為圖形範圍讀者，協調者的狀態寫者不必等它們排空。
+    const auto graphics_scope_service=[&]() noexcept {
+        const auto* graphics=graphics_worker_service(state.rip);
+        if(!graphics || graphics->family!="internal-d3d11")return false;
+        const auto name=graphics->symbol;
+        for(const std::string_view prefix:{"Draw","Dispatch","Map","Unmap","IASet","VSSet","PSSet","GSSet","HSSet","DSSet","CSSet","OMSet","RSSet","GetResource"})
+            if(name.starts_with(prefix))return true;
+        return false;
+    };
+    const detail::ParallelMappingLock::GraphicsScope graphics_scope(detail::ParallelMappingLock::split() && graphics_scope_service());
     std::shared_lock mapping_guard(detail::parallel_mapping_mutex());
     const auto start=measure?Clock::now():Clock::time_point{};
     struct CountScope {
@@ -2413,8 +2423,10 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
             for(;;){
                 // 未持有則交回原路徑回報錯誤；有等待者而不能延後解析時須由原服務喚醒。
                 if(shared?!(value>>2):!(value&1)){detail::record_srw(detail::SrwEvent::WorkerDefer);return false;}
-                if((value&2) && (!retry || !complete_with_resolve(progress))){detail::record_srw(detail::SrwEvent::WorkerDefer);return false;}
-                wake=(value&2)!=0;
+                // 共用釋放後仍有其他共用持有者：等待者（只會是等獨占的）還不能前進，不必喚醒也不必往返協調者；bit1 保留給最後一個釋放者。
+                const bool still_shared=shared && (value>>2)>1;
+                if((value&2) && !still_shared && (!retry || !complete_with_resolve(progress))){detail::record_srw(detail::SrwEvent::WorkerDefer);return false;}
+                wake=(value&2)!=0 && !still_shared;
                 if(lock.compare_exchange_weak(value,shared?value-Word{4}:value&~Word{1},std::memory_order_acq_rel,std::memory_order_acquire))break;
             }
             detail::record_srw(wake?detail::SrwEvent::HostReleaseWake:detail::SrwEvent::WorkerRelease);
@@ -2535,6 +2547,8 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
             try{object=msvcp_sync::legacy_objects(*msvcp100_).address(memory,first,64);}
             catch(const MemoryFault&){return false;}
         }
+        if(descriptor->family=="msvcp140.dll" &&
+           msvcp_sync::modes(*msvcp100_).backend(object)!=msvcp_sync::MutexBackend::Srw)return false;
         auto* word=pointer(object+16,8,3);auto* owner=pointer(object+72,4,3);auto* count=pointer(object+76,4,3);auto* type=pointer(object,4,1);
         if(!word || !owner || !count || !type)return false;
         const bool timed=symbol=="_Mtx_timedlock";

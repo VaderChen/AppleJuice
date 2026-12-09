@@ -12,8 +12,18 @@
 #include "http_time.hpp"
 #include "sandbox_certificate_roots.hpp"
 #include "socket_address.hpp"
+#include "x64arm/http_proxy_bypass.hpp"
+#include "service_callback_task.hpp"
+#include <openssl/evp.h>
 #include <algorithm>
 #include <bit>
+#include <cctype>
+#include <condition_variable>
+#include <cstring>
+#include <ctime>
+#include <deque>
+#include <functional>
+#include <thread>
 #include <charconv>
 #include <chrono>
 #include <stdexcept>
@@ -35,8 +45,38 @@ void debug_http_response(const HttpInput& input,const HttpResult& response) noex
 }
 HttpState::HttpState(const HttpState& other):session_cookies(other.session_cookies),next(other.next),last_responses(other.last_responses),nearest_server(other.nearest_server){if(!other.handles.empty() || !other.connection_probes.empty() || other.cache_active)throw std::logic_error("無法複製使用中的 WinHTTP session");}
 HttpState& HttpState::operator=(const HttpState& other){if(this!=&other)*this=HttpState(other);return *this;}
+#include "wininet_ftp_client.inc"
 namespace {
 struct HttpError {std::uint32_t code;};
+constexpr std::uint32_t internet_flag_no_auth = 0x00040000U;
+constexpr std::uint32_t internet_flag_no_ui = 0x00000200U;
+constexpr std::uint32_t wininet_http_request_flags = 0xa5e83303U | internet_flag_no_auth | internet_flag_no_ui;
+// INTERNET_OPTION_HANDLE_TYPE 的值。
+std::uint32_t internet_handle_type(HttpHandle::Kind kind){
+    switch(kind){
+    case HttpHandle::Kind::Session:return 1;case HttpHandle::Kind::FtpConnection:return 2;case HttpHandle::Kind::GopherConnection:return 3;
+    case HttpHandle::Kind::Connection:return 4;case HttpHandle::Kind::FtpFind:return 5;case HttpHandle::Kind::FtpFile:return 7;
+    case HttpHandle::Kind::GopherFind:return 9;case HttpHandle::Kind::GopherFile:return 11;default:return 13;
+    }
+}
+// InternetOpenUrl 的網址是否為 ftp:// 或 gopher://（交給 FTP／Gopher 用戶端）。
+bool protocol_url(GuestMemory& memory,std::uint64_t address,bool ansi){
+    if(!address)return false;std::string scheme;
+    for(unsigned i=0;i<8;++i){
+        const auto c=memory.load(GuestAddress{address+i*(ansi?1U:2U)},ansi?8:16);if(!c || c==':')break;
+        if(c>127)return false;scheme.push_back(static_cast<char>(std::tolower(static_cast<int>(c))));
+    }
+    return scheme=="ftp" || scheme=="gopher";
+}
+
+void apply_wininet_http_request_flags(HttpHandle& request, std::uint32_t flags) {
+    request.cache_flags = flags;
+    request.input.follow_redirects = !(flags & 0x00200000U);
+    request.input.certificate_exceptions |= flags & 0x00003000U;
+    // 宿主依沙箱的 Cookie 政策判斷是否接受，無須顯示 Cookie 對話框。
+    if (flags & internet_flag_no_auth) request.input.disabled_features |= 4U;  // WINHTTP_DISABLE_AUTHENTICATION
+}
+
 std::uint32_t sens_link_flags(const NetworkInterface& interface){
     if(interface.status!=1 || interface.type==24 || interface.addresses.empty())return 0;
     if(interface.type==23)return 2;
@@ -113,7 +153,16 @@ std::span<const WindowsServiceDescriptor> http_service_descriptors(){
         {"wininet.dll","InternetAttemptConnect",1},
         {"wininet.dll","InternetCheckConnectionA",3},{"wininet.dll","InternetCheckConnectionW",3},
         {"sensapi.dll","IsDestinationReachableA",2},{"sensapi.dll","IsDestinationReachableW",2},{"sensapi.dll","IsNetworkAlive",1},
-        {"wininet.dll","InternetGetConnectedState",2},{"wininet.dll","InternetGetConnectedStateEx",4},{"wininet.dll","InternetGetConnectedStateExA",4},{"wininet.dll","InternetGetConnectedStateExW",4},
+        {"wininet.dll","InternetGetConnectedState",2},
+        {"wininet.dll","InternetAutodial",2},{"wininet.dll","InternetAutodialHangup",1},{"wininet.dll","InternetDial",5},{"wininet.dll","InternetDialA",5},{"wininet.dll","InternetDialW",5},
+        {"wininet.dll","InternetHangUp",2},{"wininet.dll","InternetGoOnline",3},{"wininet.dll","InternetGoOnlineA",3},{"wininet.dll","InternetGoOnlineW",3},
+        {"wininet.dll","InternetSetDialState",3},{"wininet.dll","InternetSetDialStateA",3},{"wininet.dll","InternetSetDialStateW",3},{"wininet.dll","#101",0},
+        {"wininet.dll","InternetAutodialCallback",2},{"wininet.dll","InternetAlgIdToStringA",4},{"wininet.dll","InternetAlgIdToStringW",4},
+        {"wininet.dll","InternetSecurityProtocolToStringA",4},{"wininet.dll","InternetSecurityProtocolToStringW",4},{"wininet.dll","InternetDebugGetLocalTime",2},
+        {"wininet.dll","InternetQueryFortezzaStatus",2},{"wininet.dll","InternetFortezzaCommand",3},{"wininet.dll","IsHostInProxyBypassList",3},
+        {"wininet.dll","#112",0},{"wininet.dll","HttpCheckDavCompliance",5},{"wininet.dll","#104",5},{"wininet.dll","#105",5},
+        {"wininet.dll","ForceNexusLookup",0},{"wininet.dll","ForceNexusLookupExW",5},{"wininet.dll","CreateMD5SSOHash",4},{"wininet.dll","DllInstall",2},{"wininet.dll","#102",4},{"wininet.dll","UrlZonesDetach",0},
+        {"wininet.dll","DetectAutoProxyUrl",3},{"wininet.dll","InternetInitializeAutoProxyDll",1},{"wininet.dll","DeleteWpadCacheForNetworks",1},{"wininet.dll","InternetGetConnectedStateEx",4},{"wininet.dll","InternetGetConnectedStateExA",4},{"wininet.dll","InternetGetConnectedStateExW",4},
         {"wininet.dll","CreateUrlCacheGroup",2},{"wininet.dll","DeleteUrlCacheGroup",3,1},{"wininet.dll","SetUrlCacheEntryGroup",6,4},{"wininet.dll","SetUrlCacheEntryGroupA",6,4},{"wininet.dll","SetUrlCacheEntryGroupW",6,4},
         {"wininet.dll","GetUrlCacheGroupAttributeA",6,1},{"wininet.dll","GetUrlCacheGroupAttributeW",6,1},{"wininet.dll","SetUrlCacheGroupAttributeA",5,1},{"wininet.dll","SetUrlCacheGroupAttributeW",5,1},
         {"wininet.dll","FindFirstUrlCacheGroup",6},{"wininet.dll","FindNextUrlCacheGroup",3},{"wininet.dll","FindFirstUrlCacheEntryExA",9,8},{"wininet.dll","FindFirstUrlCacheEntryExW",9,8},
@@ -122,6 +171,9 @@ std::span<const WindowsServiceDescriptor> http_service_descriptors(){
         {"wininet.dll","FreeUrlCacheSpaceA",3},{"wininet.dll","FreeUrlCacheSpaceW",3},{"wininet.dll","CreateUrlCacheContainerA",8},{"wininet.dll","CreateUrlCacheContainerW",8},
         {"wininet.dll","DeleteUrlCacheContainerA",2},{"wininet.dll","DeleteUrlCacheContainerW",2},{"wininet.dll","FindFirstUrlCacheContainerA",4},{"wininet.dll","FindFirstUrlCacheContainerW",4},
         {"wininet.dll","FindNextUrlCacheContainerA",3},{"wininet.dll","FindNextUrlCacheContainerW",3},{"wininet.dll","IncrementUrlCacheHeaderData",2},
+        {"wininet.dll","GetUrlCacheHeaderData",2},{"wininet.dll","SetUrlCacheHeaderData",2},{"wininet.dll","LoadUrlCacheContent",0},{"wininet.dll","UpdateUrlCacheContentPath",1},{"wininet.dll","DeleteIE3Cache",4},{"wininet.dll","RunOnceUrlCache",4},
+        {"wininet.dll","RegisterUrlCacheNotification",5,0x4},{"wininet.dll","InternetLockRequestFile",2},{"wininet.dll","InternetUnlockRequestFile",1},
+        {"wininet.dll","InternetWriteFileExA",4},{"wininet.dll","InternetWriteFileExW",4},{"wininet.dll","ResumeSuspendedDownload",2},
         {"wininet.dll","CreateUrlCacheEntryA",5},{"wininet.dll","CreateUrlCacheEntryW",5},{"wininet.dll","CommitUrlCacheEntryA",9,12},{"wininet.dll","CommitUrlCacheEntryW",9,12},{"wininet.dll","GetUrlCacheEntryInfoA",3},{"wininet.dll","GetUrlCacheEntryInfoW",3},{"wininet.dll","GetUrlCacheEntryInfoExA",7},{"wininet.dll","GetUrlCacheEntryInfoExW",7},{"wininet.dll","RetrieveUrlCacheEntryFileA",4},{"wininet.dll","RetrieveUrlCacheEntryFileW",4},{"wininet.dll","UnlockUrlCacheEntryFileA",2},{"wininet.dll","UnlockUrlCacheEntryFileW",2},{"wininet.dll","DeleteUrlCacheEntryA",1},{"wininet.dll","DeleteUrlCacheEntryW",1},{"wininet.dll","SetUrlCacheEntryInfoA",3},{"wininet.dll","SetUrlCacheEntryInfoW",3},{"wininet.dll","RetrieveUrlCacheEntryStreamA",5},{"wininet.dll","RetrieveUrlCacheEntryStreamW",5},{"wininet.dll","FindFirstUrlCacheEntryA",3},{"wininet.dll","FindFirstUrlCacheEntryW",3},{"wininet.dll","FindNextUrlCacheEntryA",3},{"wininet.dll","FindNextUrlCacheEntryW",3},{"wininet.dll","UnlockUrlCacheEntryFile",2},{"wininet.dll","ReadUrlCacheEntryStream",5},{"wininet.dll","ReadUrlCacheEntryStreamEx",4,2},{"wininet.dll","UnlockUrlCacheEntryStream",2},{"wininet.dll","FindCloseUrlCache",1},
         {"wininet.dll","InternetOpenA",5},{"wininet.dll","InternetOpenW",5},{"wininet.dll","InternetOpenUrlA",6},{"wininet.dll","InternetOpenUrlW",6},
         {"wininet.dll","InternetConnectA",8},{"wininet.dll","InternetConnectW",8},{"wininet.dll","HttpOpenRequestA",8},{"wininet.dll","HttpOpenRequestW",8},
@@ -134,6 +186,16 @@ std::span<const WindowsServiceDescriptor> http_service_descriptors(){
         {"wininet.dll","InternetSetFilePointer",5},{"wininet.dll","InternetGetLastResponseInfoA",3},{"wininet.dll","InternetGetLastResponseInfoW",3},
         {"wininet.dll","InternetReadFile",4},{"wininet.dll","InternetReadFileExA",4,0,0,4},{"wininet.dll","InternetReadFileExW",4,0,0,4},
         {"wininet.dll","InternetQueryDataAvailable",4},{"wininet.dll","HttpQueryInfoA",5},{"wininet.dll","HttpQueryInfoW",5},{"wininet.dll","InternetCloseHandle",1},
+        {"wininet.dll","FtpCommandA",6},{"wininet.dll","FtpCommandW",6},{"wininet.dll","FtpCreateDirectoryA",2},{"wininet.dll","FtpCreateDirectoryW",2},
+        {"wininet.dll","FtpDeleteFileA",2},{"wininet.dll","FtpDeleteFileW",2},{"wininet.dll","FtpFindFirstFileA",5},{"wininet.dll","FtpFindFirstFileW",5},
+        {"wininet.dll","FtpGetCurrentDirectoryA",3},{"wininet.dll","FtpGetCurrentDirectoryW",3},{"wininet.dll","FtpGetFileA",7},{"wininet.dll","FtpGetFileW",7},
+        {"wininet.dll","FtpGetFileEx",7},{"wininet.dll","FtpGetFileSize",2},{"wininet.dll","FtpOpenFileA",5},{"wininet.dll","FtpOpenFileW",5},
+        {"wininet.dll","FtpPutFileA",5},{"wininet.dll","FtpPutFileW",5},{"wininet.dll","FtpPutFileEx",5},{"wininet.dll","FtpRemoveDirectoryA",2},
+        {"wininet.dll","FtpRemoveDirectoryW",2},{"wininet.dll","FtpRenameFileA",3},{"wininet.dll","FtpRenameFileW",3},
+        {"wininet.dll","FtpSetCurrentDirectoryA",2},{"wininet.dll","FtpSetCurrentDirectoryW",2},{"wininet.dll","InternetFindNextFileA",2},{"wininet.dll","InternetFindNextFileW",2},
+        {"wininet.dll","GopherCreateLocatorA",7},{"wininet.dll","GopherCreateLocatorW",7},{"wininet.dll","GopherFindFirstFileA",6},{"wininet.dll","GopherFindFirstFileW",6},
+        {"wininet.dll","GopherGetAttributeA",8},{"wininet.dll","GopherGetAttributeW",8},{"wininet.dll","GopherGetLocatorTypeA",2},{"wininet.dll","GopherGetLocatorTypeW",2},
+        {"wininet.dll","GopherOpenFileA",5},{"wininet.dll","GopherOpenFileW",5},
         {"winhttp.dll","WinHttpOpen",5},{"winhttp.dll","WinHttpConnect",4},{"winhttp.dll","WinHttpOpenRequest",7},
         {"winhttp.dll","WinHttpSetTimeouts",5},{"winhttp.dll","WinHttpAddRequestHeaders",4},{"winhttp.dll","WinHttpSendRequest",7},
         {"winhttp.dll","WinHttpSetOption",4},{"winhttp.dll","WinHttpQueryOption",4},
@@ -197,11 +259,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
     if(service.symbol.starts_with("WinHttpGetProxyForUrl") || service.symbol.starts_with("WinHttpGetProxyResult") ||
        service.symbol.starts_with("WinHttpFreeProxyResult") || service.symbol=="WinHttpDetectAutoProxyConfigUrl" ||
        service.symbol=="WinHttpCreateProxyResolver" || service.symbol=="WinHttpSetStatusCallback" ||
-       service.symbol=="WinHttpResetAutoProxy")
+       service.symbol=="WinHttpResetAutoProxy" || service.symbol=="DetectAutoProxyUrl" || service.symbol=="InternetInitializeAutoProxyDll" ||
+       service.symbol=="DeleteWpadCacheForNetworks")
         return invoke_autoproxy(state,memory,service);
     // WinHttpCheckPlatform：回報目前平台是否支援 WinHTTP。本引擎提供完整的 WinHTTP 家族，固定為支援（TRUE），不改 last error。
     if(service.symbol=="WinHttpCheckPlatform"){const WindowsCall call(state,memory,service);call.return_to(state,1);return std::nullopt;}
-    if(service.symbol.find("UrlCache")!=std::string_view::npos)return invoke_url_cache(state,memory,service);
+    if(service.symbol.find("UrlCache")!=std::string_view::npos || service.symbol=="DeleteIE3Cache" || service.symbol=="InternetLockRequestFile" || service.symbol=="InternetUnlockRequestFile")return invoke_url_cache(state,memory,service);
     const WindowsCall arg(state,memory,service);const bool inet=service.family=="wininet.dll",ansi=inet && (service.symbol.ends_with('A') || service.symbol=="InternetGetConnectedStateEx");
     const bool extended_read=inet && service.symbol.starts_with("InternetReadFileEx");
     std::string_view symbol=service.symbol;
@@ -221,8 +284,24 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
         else if(symbol=="InternetCloseHandle")symbol="WinHttpCloseHandle";
         else if(symbol=="InternetReadFile" || extended_read)symbol="WinHttpReadData";
         else if(symbol=="InternetQueryDataAvailable")symbol="WinHttpQueryDataAvailable";
+        else if(symbol.starts_with("InternetWriteFileEx"))symbol="InternetWriteFileEx";
     }
     const auto d=[&](unsigned n){return static_cast<std::uint32_t>(arg(n));};const unsigned unit=x86_?4:8;const std::uint8_t pointer_bits=x86_?32:64;std::uint64_t result=0;bool completed=false;
+    // InternetWriteFileEx 的 INTERNET_BUFFERS 串列（x86 40／x64 56 位元組，A／W 版面相同）：依序串接各節點的 lpvBuffer／dwBufferLength。
+    const auto gather_buffers=[&](std::uint64_t node){
+        std::vector<std::uint8_t> data;const auto size=x86_?40U:56U;
+        for(unsigned count=0;node;++count){
+            if(count>=1024)throw HttpError{87};
+            memory.check(GuestAddress{node},size,Access::Read);if(memory.load(GuestAddress{node},32)!=size)throw HttpError{87};
+            const auto buffer=memory.load(GuestAddress{node+3*unit+8},pointer_bits);const auto length=static_cast<std::uint32_t>(memory.load(GuestAddress{node+4*unit+8},32));
+            if(length){
+                if(!buffer || length>(64U<<20)-std::min<std::size_t>(64U<<20,data.size()))throw HttpError{87};
+                const auto at=data.size();data.resize(at+length);memory.read(GuestAddress{buffer},std::span(data).subspan(at));
+            }
+            node=memory.load(GuestAddress{node+unit},pointer_bits);
+        }
+        return data;
+    };
     auto& handles=runtime_.http.handles;
     const auto text=[&](std::uint64_t address,std::uint32_t length=UINT32_MAX){
         if(!address){if(length && length!=UINT32_MAX)throw HttpError{87};return std::u16string{};}
@@ -258,6 +337,24 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
         }
         if(request.inet && request.received && !request.response.error){const auto host=internet_connection::url_host(request.response.effective_url.empty()?request.input.url:request.response.effective_url);if(host)runtime_.http.nearest_server=*host;}
     };
+    // 不經 handle 的單次請求（HttpCheckDavCompliance、ForceNexusLookup）：與連線探測共用「每個執行緒一筆進行中的操作」，
+    // 傳輸未完成時停駐執行緒並回傳 nullopt，重新進入時取回同一筆請求的結果。
+    const auto oneshot=[&](const std::function<HttpInput()>& make)->std::optional<HttpResult>{
+        if(!runtime_.network.external_io)throw HttpError{2250};
+        auto pending=runtime_.http.connection_probes.find(threads_.current);std::uint64_t id=0;
+        if(pending==runtime_.http.connection_probes.end()){
+            HttpHandle request;request.kind=HttpHandle::Kind::Request;request.input=make();auto input=request.input;
+            if(assign_sandbox_certificate_roots(filesystem_,input.certificate_roots,input.url.starts_with("https:")))throw HttpError{12175};
+            request.pending=start_native_http(std::move(input));if(!request.pending)throw HttpError{50};
+            id=insert(std::move(request));try{runtime_.http.connection_probes.emplace(threads_.current,id);}catch(...){handles.erase(id);throw;}
+        }else id=pending->second;
+        const auto entry=handles.find(id);if(entry==handles.end()){runtime_.http.connection_probes.erase(threads_.current);throw HttpError{6};}auto& request=entry->second;
+        if(!request.pending->done()){auto& thread=threads_.items.at(threads_.current);thread.status=ThreadStatus::Waiting;thread.wait={};thread.wait.kind=ThreadWaitKind::Http;thread.wait.handles={id};threads_.yield=true;notify_concurrency_changed();return std::nullopt;}
+        auto response=request.pending->take();account_http_io(request);runtime_.http.connection_probes.erase(threads_.current);handles.erase(id);
+        return response;
+    };
+    const auto header_value=[&](const HttpHeaders& headers,std::string_view wanted){
+        std::string joined;for(const auto& [key,value]:headers)if(lower(key)==wanted){if(!joined.empty())joined+=',';joined+=value;}return joined;};
     if(symbol.starts_with("WinHttpWebSocket")){
         // WinHTTP WebSocket（同步模式）：CompleteUpgrade 回傳 handle、失敗時設定 LastError；其餘函式直接回傳 DWORD 錯誤碼、不改 LastError。
         // 阻塞的收送與關閉以 {handle, 種類, 序號, 期限} 停駐，重新進入時沿用同一筆操作，不重送訊框。
@@ -362,12 +459,198 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
             if(ansi){std::vector<std::uint8_t> bytes(message.begin(),message.end());bytes.push_back(0);memory.write(GuestAddress{arg(1)},bytes);}
             else memory.write(GuestAddress{arg(1)},utf16_bytes(wide_latin(message)));
             memory.store(GuestAddress{arg(2)},32,chars);result=1;
-        }else if(symbol=="InternetAttemptConnect" || symbol.starts_with("InternetGetConnectedState")){
+        }else if(symbol.starts_with("GopherCreateLocator") || symbol.starts_with("GopherGetLocatorType")){
+            // 定位字串＝Gopher 選單列：類型字元＋顯示文字 TAB 選擇子 TAB 主機 TAB 埠 [TAB +] CRLF。
+            namespace ip=internet_protocol;
+            const auto wire=[&](std::uint64_t address)->std::string{
+                if(!address)return {};
+                try{return ansi?read_ansi(memory,address,65536):utf16_to_ansi(read_utf16(memory,GuestAddress{address},65536));}catch(const std::invalid_argument&){throw HttpError{87};}
+            };
+            if(symbol.starts_with("GopherCreateLocator")){
+                // (lpszHost, nServerPort, lpszDisplayString, lpszSelectorString, dwGopherType, lpszLocator, lpdwBufferLength)；類型 0 為目錄。
+                if(!arg(0) || !arg(6))throw HttpError{87};memory.check(GuestAddress{arg(6)},4,Access::Write);
+                ip::GopherLocator locator;locator.host=wire(arg(0));locator.display=wire(arg(2));locator.selector=wire(arg(3));
+                const auto port=d(1)&0xffffU;locator.port=static_cast<std::uint16_t>(port?port:70U);
+                const auto invalid=[](const std::string& value,std::size_t limit){return value.size()>limit || value.find_first_of("\t\r\n")!=std::string::npos;};
+                if(locator.host.empty() || invalid(locator.host,256) || invalid(locator.display,128) || invalid(locator.selector,256))throw HttpError{87};
+                const auto type=d(4)?d(4):0x2U;const auto code=ip::gopher_type_code(type&~(ip::gopher_type_plus|ip::gopher_type_ask));
+                if(!code || ((type&ip::gopher_type_ask) && !(type&ip::gopher_type_plus)))throw HttpError{87};
+                locator.code=*code;locator.type=type;const auto formatted=ip::format_gopher_locator(locator);
+                std::vector<std::uint8_t> bytes;if(ansi){bytes.assign(formatted.begin(),formatted.end());bytes.push_back(0);}else bytes=utf16_bytes(ansi_to_utf16_lossy(formatted));
+                const auto chars=bytes.size()/(ansi?1U:2U);
+                if(!arg(5) || memory.load(GuestAddress{arg(6)},32)<chars){memory.store(GuestAddress{arg(6)},32,chars);throw HttpError{122};}
+                memory.write(GuestAddress{arg(5)},bytes);memory.store(GuestAddress{arg(6)},32,chars-1);result=1;
+            }else{
+                if(!arg(0) || !arg(1))throw HttpError{87};memory.check(GuestAddress{arg(1)},4,Access::Write);
+                const auto locator=ip::parse_gopher_locator(wire(arg(0)));if(!locator)throw HttpError{ip::error_gopher_invalid_locator};
+                memory.store(GuestAddress{arg(1)},32,locator->type);result=1;
+            }
+        }else if(symbol.starts_with("InternetAlgIdToString") || symbol.starts_with("InternetSecurityProtocolToString")){
+            // (識別碼, lpstr, lpdwstrLength, dwReserved)：演算法（ALG_ID）或安全協定（SP_PROT_*，用戶端與伺服器端位元成對）的顯示名稱。
+            // 長度以字元計；緩衝不足時回報需要的字元數（含結尾），成功時為複製的字元數。
+            if(!arg(2) || d(3))throw HttpError{87};memory.check(GuestAddress{arg(2)},4,Access::Read);memory.check(GuestAddress{arg(2)},4,Access::Write);
+            std::string_view label;
+            if(symbol.starts_with("InternetAlgIdToString")){
+                static constexpr std::pair<std::uint32_t,std::string_view> algorithms[]{
+                    {0x8001,"MD2"},{0x8002,"MD4"},{0x8003,"MD5"},{0x8004,"SHA"},{0x8005,"MAC"},{0x8009,"HMAC"},{0x800c,"SHA256"},{0x800d,"SHA384"},{0x800e,"SHA512"},
+                    {0x2400,"RSA"},{0xa400,"RSA"},{0x2200,"DSS"},{0x2203,"ECDSA"},{0x6601,"DES"},{0x6609,"3DES 112"},{0x6603,"3DES"},{0x6604,"DESX"},{0x6602,"RC2"},{0x6801,"RC4"},
+                    {0x6802,"SEAL"},{0x660d,"RC5"},{0x660a,"Skipjack"},{0x660b,"TEK"},{0x660e,"AES"},{0x660f,"AES"},{0x6610,"AES"},{0x6611,"AES"},
+                    {0xaa01,"DH"},{0xaa02,"DH"},{0xaa04,"KEA"},{0xaa05,"ECDH"},{0xae06,"ECDH"}};
+                for(const auto& item:algorithms)if(item.first==d(0))label=item.second;
+            }else{
+                static constexpr std::pair<std::uint32_t,std::string_view> protocols[]{{0x3,"PCT 1.0"},{0xc,"SSL 2.0"},{0x30,"SSL 3.0"},{0xc0,"TLS 1.0"},{0x300,"TLS 1.1"},{0xc00,"TLS 1.2"},{0x3000,"TLS 1.3"}};
+                for(const auto& item:protocols)if(d(0)&item.first)label=item.second;
+            }
+            if(label.empty())throw HttpError{87};
+            const auto capacity=memory.load(GuestAddress{arg(2)},32);
+            if(!arg(1) || capacity<=label.size()){memory.store(GuestAddress{arg(2)},32,label.size()+1);throw HttpError{122};}
+            if(ansi){std::vector<std::uint8_t> bytes(label.begin(),label.end());bytes.push_back(0);memory.write(GuestAddress{arg(1)},bytes);}
+            else memory.write(GuestAddress{arg(1)},utf16_bytes(wide_latin(label)));
+            memory.store(GuestAddress{arg(2)},32,label.size());result=1;
+        }else if(symbol=="InternetDebugGetLocalTime"){
+            // (pstLocalTime, pdwReserved)：一般版本回報目前本地時間（偵錯版才能換成測試用時間）；直接回傳 DWORD 錯誤碼。
+            if(!arg(0)){arg.return_to(state,87);return std::nullopt;}
+            memory.check(GuestAddress{arg(0)},16,Access::Write);(void)nested_service(state,memory,"kernel32.dll","GetLocalTime",{arg(0)});
+            arg.return_to(state,0);return std::nullopt;
+        }else if(symbol=="InternetQueryFortezzaStatus"){
+            // (pdwStatus, dwReserved)：FORTSTAT_INSTALLED 1、FORTSTAT_LOGGEDON 2。沙箱沒有 Fortezza 加密卡的 CSP，狀態為未安裝。
+            if(!arg(0))throw HttpError{87};memory.check(GuestAddress{arg(0)},4,Access::Write);memory.store(GuestAddress{arg(0)},32,0);result=1;
+        }else if(symbol=="InternetFortezzaCommand"){
+            // (dwCommand, hwnd, dwReserved)：FORTCMD_LOGON 1、LOGOFF 2、CHG_PERSONALITY 3，都需要已安裝的 Fortezza CSP。
+            if(d(0)<1 || d(0)>3)throw HttpError{87};throw HttpError{50};
+        }else if(symbol=="IsHostInProxyBypassList"){
+            // (tScheme, lpszHost, cchHost)：主機是否在目前使用者代理設定的略過清單（ProxyEnable 開啟時的 ProxyOverride）；
+            // 比對規則與實際送出請求時相同（http_proxy_bypass）。埠取協定預設值：FTP 21、Gopher 70、HTTP 80、HTTPS 443、SOCKS 1080。
+            if(!arg(1) || !d(2) || d(2)>2048)throw HttpError{87};
+            std::vector<std::uint8_t> raw(d(2));memory.read(GuestAddress{arg(1)},raw);
+            std::string host(raw.begin(),std::find(raw.begin(),raw.end(),std::uint8_t{0}));host=lower(std::move(host));if(host.empty())throw HttpError{87};
+            const std::string_view port=d(0)==1?"21":d(0)==2?"70":d(0)==4?"443":d(0)==8?"1080":"80";
+            if(!registry_file_.empty() && !runtime_.network.external_io)throw HostCallFault("比較模式不允許持久登錄檔 I/O");
+            std::string bypass;
+            {
+                RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);if(transaction.error)throw HttpError{transaction.error};
+                const auto key=runtime_.registry.keys.find(std::u16string(1,u'\1')+u"\\software\\microsoft\\windows\\currentversion\\internet settings");
+                if(key!=runtime_.registry.keys.end()){
+                    const auto enabled=key->second.find(u"proxyenable"),list=key->second.find(u"proxyoverride");
+                    if(enabled!=key->second.end() && enabled->second.type==4 && std::any_of(enabled->second.bytes.begin(),enabled->second.bytes.end(),[](auto byte){return byte!=0;}) &&
+                       list!=key->second.end() && list->second.type==1){
+                        std::u16string wide;const auto& bytes=list->second.bytes;
+                        for(std::size_t i=0;i+1<bytes.size();i+=2){const auto c=static_cast<char16_t>(bytes[i]|static_cast<unsigned>(bytes[i+1])<<8);if(!c)break;wide.push_back(c);}
+                        bypass=utf16_to_utf8(wide);
+                    }
+                }
+            }
+            result=http_proxy_bypass::matches(bypass,host,port)?1:0;
+        }else if(symbol=="#112"){
+            // IsProfilesEnabled()：NT 系列的使用者設定檔一律啟用（Windows 9x 才由登錄決定）。
+            result=1;
+        }else if(symbol=="#102"){
+            // GetDiskInfoA(pszPath, pdwClusterSize, pdlAvail, pdlTotal)：路徑所在磁碟的叢集大小與呼叫者可用／總容量，沿用 kernel32 的磁碟容量查詢。
+            if(!arg(0))throw HttpError{87};
+            GuestScratch temporary(*this,memory,state);const auto block=temporary.allocate(48);if(!block)throw HttpError{8};
+            if(!nested_service(state,memory,"kernel32.dll","GetDiskFreeSpaceExA",{arg(0),block,block+8,0}))throw HttpError{last_error_?last_error_:3U};
+            std::uint32_t cluster=0;
+            {
+                // 叢集大小由磁碟根目錄查詢；非磁碟機代號路徑（UNC 等）直接以原路徑查詢。
+                const auto path=read_ansi(memory,arg(0),32768);std::uint64_t root=arg(0);
+                if(path.size()>=2 && path[1]==':'){root=block+40;memory.store(GuestAddress{root},8,static_cast<unsigned char>(path[0]));memory.store(GuestAddress{root+1},8,':');memory.store(GuestAddress{root+2},8,'\\');memory.store(GuestAddress{root+3},8,0);}
+                if(nested_service(state,memory,"kernel32.dll","GetDiskFreeSpaceA",{root,block+16,block+20,block+24,block+28}))
+                    cluster=static_cast<std::uint32_t>(memory.load(GuestAddress{block+16},32)*memory.load(GuestAddress{block+20},32));
+            }
+            if(arg(1)){memory.check(GuestAddress{arg(1)},4,Access::Write);memory.store(GuestAddress{arg(1)},32,cluster?cluster:1U);}
+            if(arg(2)){memory.check(GuestAddress{arg(2)},8,Access::Write);memory.store(GuestAddress{arg(2)},64,memory.load(GuestAddress{block},64));}
+            if(arg(3)){memory.check(GuestAddress{arg(3)},8,Access::Write);memory.store(GuestAddress{arg(3)},64,memory.load(GuestAddress{block+8},64));}
+            result=1;
+        }else if(symbol.starts_with("HttpCheckDavCompliance") || symbol=="#104" || symbol=="#105"){
+            // (lpszUrl, lpszComplianceToken, lpfFound, hWnd, lpvReserved)：對 URL 送出 OPTIONS，檢查回應的 DAV 標頭是否列出指定的相容等級
+            // （例如 "1"、"2"）。#104／#105 是 A／W 版本的序數匯出。
+            const bool unicode=symbol=="#105" || symbol.ends_with('W');
+            const auto string=[&](std::uint64_t at){return unicode?utf16_to_utf8(read_utf16(memory,GuestAddress{at},32768)):ansi_to_utf8(read_ansi(memory,at,32768));};
+            if(!arg(0) || !arg(1) || !arg(2))throw HttpError{87};memory.check(GuestAddress{arg(2)},4,Access::Write);
+            const auto url=string(arg(0));auto token=lower(string(arg(1)));
+            if(token.empty() || !(lower(url).starts_with("http://") || lower(url).starts_with("https://")))throw HttpError{87};
+            const auto response=oneshot([&]{HttpInput input;input.url=url;input.method="OPTIONS";input.headers.emplace_back("Accept","*/*");return input;});
+            if(!response)return std::nullopt;
+            if(response->error)throw HttpError{response->error};
+            bool found=false;const auto dav=lower(header_value(response->headers,"dav"));
+            for(std::size_t begin=0;begin<=dav.size();){
+                auto end=dav.find(',',begin);if(end==dav.npos)end=dav.size();std::string_view item(dav.data()+begin,end-begin);
+                while(!item.empty() && (item.front()==' ' || item.front()=='\t'))item.remove_prefix(1);while(!item.empty() && (item.back()==' ' || item.back()=='\t'))item.remove_suffix(1);
+                if(item==token)found=true;begin=end+1;
+            }
+            memory.store(GuestAddress{arg(2)},32,found?1U:0U);result=1;
+        }else if(symbol=="ForceNexusLookup" || symbol=="ForceNexusLookupExW"){
+            // Passport 的 Nexus 查詢：向 nexus.passport.com 取得 PassportURLs 標頭（DARealm、DAReg、DALogin……）。
+            // ForceNexusLookupExW(fForce, pwszRegUrl, pdwRegUrlLen, pwszDARealm, pdwDARealmLen) 另回傳註冊 URL 與 realm（長度以字元計，含結尾 NUL）；
+            // 服務無法連線或回應沒有該標頭時失敗。
+            const bool extended=symbol=="ForceNexusLookupExW";
+            if(extended)for(const unsigned index:{2U,4U})if(arg(index)){memory.check(GuestAddress{arg(index)},4,Access::Read);memory.check(GuestAddress{arg(index)},4,Access::Write);}
+            const auto response=oneshot([&]{HttpInput input;input.url="https://nexus.passport.com/rdr/pprdr.asp";input.method="GET";return input;});
+            if(!response)return std::nullopt;
+            if(response->error)throw HttpError{response->error};
+            const auto urls=header_value(response->headers,"passporturls");if(urls.empty())throw HttpError{12152}; // ERROR_HTTP_INVALID_SERVER_RESPONSE
+            const auto field=[&](std::string_view wanted){
+                for(std::size_t begin=0;begin<urls.size();){
+                    auto end=urls.find(',',begin);if(end==urls.npos)end=urls.size();std::string_view item(urls.data()+begin,end-begin);begin=end+1;
+                    while(!item.empty() && item.front()==' ')item.remove_prefix(1);
+                    const auto equal=item.find('=');if(equal!=item.npos && lower(std::string(item.substr(0,equal)))==wanted)return std::string(item.substr(equal+1));
+                }
+                return std::string{};
+            };
+            if(extended){
+                bool short_buffer=false;
+                const auto emit_text=[&](std::uint64_t buffer,std::uint64_t length,const std::string& value){
+                    if(!length)return;const auto wide_value=utf8_to_utf16_lossy(value);const auto needed=static_cast<std::uint32_t>(wide_value.size()+1);
+                    const auto capacity=static_cast<std::uint32_t>(memory.load(GuestAddress{length},32));memory.store(GuestAddress{length},32,needed);
+                    if(!buffer || capacity<needed){short_buffer=true;return;}
+                    memory.check(GuestAddress{buffer},needed*2U,Access::Write);
+                    for(std::size_t i=0;i<wide_value.size();++i)memory.store(GuestAddress{buffer+i*2},16,wide_value[i]);memory.store(GuestAddress{buffer+wide_value.size()*2},16,0);
+                };
+                emit_text(arg(1),arg(2),field("dareg"));emit_text(arg(3),arg(4),field("darealm"));
+                if(short_buffer)throw HttpError{122};
+            }
+            result=1;
+        }else if(symbol=="CreateMD5SSOHash"){
+            // (pszChallengeInfo, pwszRealm, pwszTarget, pbHexHash)：以保存的認證計算 MD5 SSO 回應：
+            // MD5(挑戰 + 密碼 + realm)（各字串轉為 ANSI），以 32 個小寫十六進位字元加結尾 NUL 寫入 pbHexHash。
+            // 密碼取自認證管理員中 pwszTarget（沒有時取 realm）的一般認證；找不到時為 ERROR_NOT_FOUND。
+            if(!arg(0) || !arg(3))throw HttpError{87};memory.check(GuestAddress{arg(3)},33,Access::Write);
+            const auto challenge=utf16_to_ansi(read_utf16(memory,GuestAddress{arg(0)},8192)),realm=arg(1)?utf16_to_ansi(read_utf16(memory,GuestAddress{arg(1)},8192)):std::string{};
+            GuestScratch temporary(*this,memory,state);const auto slot=temporary.allocate(unit);if(!slot)throw HttpError{8};
+            std::string secret;bool located=false;
+            for(const auto name_at:{arg(2),arg(1)}){
+                if(!name_at || located)continue;memory.store(GuestAddress{slot},pointer_bits,0);
+                // CredReadW(TargetName, CRED_TYPE_GENERIC, 0, &pCredential)；CREDENTIALW 的 CredentialBlobSize／CredentialBlob 在 x86 24／28、x64 32／40。
+                if(!nested_service(state,memory,"advapi32.dll","CredReadW",{name_at,1,0,slot}))continue;
+                const auto credential=memory.load(GuestAddress{slot},pointer_bits);if(!credential)continue;
+                const auto size=static_cast<std::uint32_t>(memory.load(GuestAddress{credential+(x86_?24U:32U)},32));const auto blob=memory.load(GuestAddress{credential+(x86_?28U:40U)},pointer_bits);
+                if(blob && size && size<=1024 && size%2==0){
+                    std::u16string password;for(std::uint32_t i=0;i<size;i+=2)password.push_back(static_cast<char16_t>(memory.load(GuestAddress{blob+i},16)));
+                    while(!password.empty() && password.back()==u'\0')password.pop_back();secret=utf16_to_ansi(password);located=true;
+                }
+                (void)nested_service(state,memory,"advapi32.dll","CredFree",{credential});
+            }
+            if(!located)throw HttpError{1168};
+            const auto message=challenge+secret+realm;std::array<unsigned char,EVP_MAX_MD_SIZE> digest{};unsigned length=0;
+            const bool hashed=EVP_Digest(message.data(),message.size(),digest.data(),&length,EVP_md5(),nullptr)==1 && length==16;
+            std::fill(secret.begin(),secret.end(),'\0');if(!hashed)throw HttpError{8};
+            static constexpr char digits[]="0123456789abcdef";std::array<std::uint8_t,33> hex{};
+            for(unsigned i=0;i<16;++i){hex[i*2]=static_cast<std::uint8_t>(digits[digest[i]>>4]);hex[i*2+1]=static_cast<std::uint8_t>(digits[digest[i]&15]);}
+            memory.write(GuestAddress{arg(3)},hex);result=1;
+        }else if(symbol=="DllInstall"){
+            // (bInstall, pszCmdLine)：安裝時寫入 WinINet 的預設登錄設定。本實作的預設值由引擎在讀取時提供，沒有要寫入或移除的項目；回傳 S_OK。
+            arg.return_to(state,0);return std::nullopt;
+        }else if(symbol=="UrlZonesDetach"){
+            // 行程卸載前由 urlmon 通知釋放區域管理員的快取物件；本實作不保留跨模組的區域物件，沒有要釋放的狀態。
+            result=0;
+        }else if(symbol=="InternetAttemptConnect" || symbol.starts_with("InternetGetConnectedState") || symbol.starts_with("InternetAutodial") || symbol.starts_with("InternetDial") ||
+                 symbol=="InternetHangUp" || symbol.starts_with("InternetGoOnline") || symbol.starts_with("InternetSetDialState") || symbol=="#101"){
             // 依宿主網路設定：有已啟用、非回送且有預設閘道的介面即為 LAN 連線（一般 PC 回報 LAN｜RAS_INSTALLED）；否則 OFFLINE。
             const bool attempt=symbol=="InternetAttemptConnect",extended=symbol.starts_with("InternetGetConnectedStateEx");
+            const bool dialing=!attempt && !symbol.starts_with("InternetGetConnectedState");
             // InternetAttemptConnect 直接回傳 DWORD 錯誤碼；不套用 BOOL／LastError 契約。
             if(attempt && d(0)){arg.return_to(state,87);return std::nullopt;}
-            if(!attempt && (!arg(0) || d(extended?3:1)))throw HttpError{87};
+            if(!attempt && !dialing && (!arg(0) || d(extended?3:1)))throw HttpError{87};
             // 宿主網路設定的列舉每次約 2 ms；連線狀態很少變動，結果保留 2 秒。Persona 5 Royal 每幀查詢一次（原本每幀多 2.4 ms 全停）。
             // X64ARM_WININET_CONNECTED_CACHE_MS=<毫秒> 調整，0 每次重新列舉。
             static const std::uint64_t cache_ns=[] {const auto* text=std::getenv("X64ARM_WININET_CONNECTED_CACHE_MS");return (text && *text?std::strtoull(text,nullptr,10):UINT64_C(2000))*UINT64_C(1000000);}();
@@ -384,6 +667,39 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
                 online=cached_online;
             }
             if(attempt){arg.return_to(state,online?0U:2250U);return std::nullopt;}
+            if(dialing){
+                // 撥號家族：沙箱沒有 RAS 電話簿與數據機，具名撥號項目一律不存在（ERROR_CANNOT_FIND_PHONEBOOK_ENTRY 623）；
+                // 宿主已有 LAN 連線時不需要撥號，自動撥號與預設撥號視為已連線。InternetDial／InternetHangUp 直接回傳 DWORD 錯誤碼。
+                // 無尾碼名稱（InternetDial、InternetGoOnline、InternetSetDialState）是 ANSI 版本。
+                const bool narrow_name=!symbol.ends_with('W');
+                const auto entry_name=[&](std::uint64_t address){if(!address)return std::u16string{};return narrow_name?ansi_to_utf16_lossy(read_ansi(memory,address,1024)):read_utf16(memory,GuestAddress{address},1024);};
+                if(symbol=="#101"){result=0;} // DoConnectoidsExist()：電話簿沒有撥號項目
+                else if(symbol=="InternetAutodialCallback"){
+                    // (dwOpCode, lpParam)：Winsock 自動撥號掛勾（WINSOCK_CALLBACK_CONNECT 1 … SENDTO 6）；TRUE 表示連線可用、呼叫端可重試。
+                    if(d(0)<1 || d(0)>6)throw HttpError{87};if(!online)throw HttpError{12163};result=1;
+                }else if(symbol=="InternetAutodial"){
+                    // (dwFlags, hwndParent)：FORCE_ONLINE 1、FORCE_UNATTENDED 2、FAILIFSECURITYCHECK 4、OVERRIDE_NET_PRESENT 8。
+                    if(d(0)&~0xfU)throw HttpError{87};if(!online)throw HttpError{12163}; // ERROR_INTERNET_DISCONNECTED：沒有可撥號的項目
+                    result=1;
+                }else if(symbol=="InternetAutodialHangup"){if(d(0))throw HttpError{87};result=1;} // 沒有自動撥號建立的連線需要掛斷
+                else if(symbol.starts_with("InternetDial")){
+                    // (hwndParent, lpszConnectoid, dwFlags, lpdwConnection, dwReserved)：旗標 INTERNET_DIAL_FORCE_PROMPT 0x2000、SHOW_OFFLINE 0x4000、UNATTENDED 0x8000。
+                    std::uint32_t code=0;
+                    if(!arg(3) || d(4) || (d(2)&~0xe000U))code=87;
+                    else{memory.check(GuestAddress{arg(3)},4,Access::Write);memory.store(GuestAddress{arg(3)},32,0);code=!entry_name(arg(1)).empty()?623U:online?0U:623U;}
+                    arg.return_to(state,code);return std::nullopt;
+                }else if(symbol=="InternetHangUp"){
+                    // (dwConnection, dwReserved)：0 表示沒有撥號連線；其他值不是本程序建立的連線。
+                    arg.return_to(state,d(1)?87U:d(0)?6U:0U);return std::nullopt;
+                }else if(symbol.starts_with("InternetGoOnline")){
+                    // (lpszURL, hwndParent, dwReserved)：沒有離線模式狀態；宿主連線時即在線上。
+                    if(d(2))throw HttpError{87};if(!online)throw HttpError{12163};result=1;
+                }else{
+                    // InternetSetDialState(lpszConnectoid, dwState, dwReserved)：狀態只有 INTERNET_DIALSTATE_DISCONNECTED（1）。
+                    if(!arg(0) || d(1)!=1 || d(2))throw HttpError{87};throw HttpError{623};
+                }
+                arg.return_to(state,result);return std::nullopt;
+            }
             memory.check(GuestAddress{arg(0)},4,Access::Write);memory.store(GuestAddress{arg(0)},32,online?0x12U:0x20U);
             if(extended && arg(1) && d(2)){
                 const std::u16string name=online?u"LAN Connection":u"";const auto count=std::min<std::size_t>(name.size(),d(2)-1);
@@ -531,6 +847,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
                 if(!object.inet)throw HttpError{12018};if(object.pending)throw HttpError{12019};
                 if(arg(1))memory.check(GuestAddress{arg(1)},1,Access::Execute);
                 result=object.callback;object.callback=arg(1);completed=true;
+            }else if(inet && (symbol.starts_with("Ftp") || symbol.starts_with("Gopher") || symbol.starts_with("InternetFindNextFile") ||
+                              (symbol=="WinHttpConnect" && (d(5)==1 || d(5)==2)) || (symbol=="InternetOpenUrl" && protocol_url(memory,arg(1),ansi)) ||
+                              (object.kind>=HttpHandle::Kind::FtpConnection && (symbol=="WinHttpReadData" || symbol=="WinHttpQueryDataAvailable" || symbol=="InternetWriteFile" || symbol=="InternetWriteFileEx")))){
+                #include "wininet_ftp_calls.inc"
             }else if(symbol=="InternetSetFilePointer"){
                 require(HttpHandle::Kind::Request);
                 if(!object.inet || !object.received)throw HttpError{12019};
@@ -558,11 +878,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
             }else if(symbol=="InternetOpenUrl"){
                 require(HttpHandle::Kind::Session);if(!arg(1))throw HttpError{87};
                 // INTERNET_FLAG_EXISTING_CONNECT 只是重用連線的提示；TRANSFER_ASCII／BINARY 只影響 FTP 傳輸，HTTP 照常處理。
-                if(d(4)&~0xa5e83303U)throw HttpError{50};
+                if(d(4)&~wininet_http_request_flags)throw HttpError{50};
                 auto pending=object.opening.find(threads_.current);std::uint64_t id=0;
                 if(pending==object.opening.end()){
-                    HttpHandle request;request.kind=HttpHandle::Kind::Request;request.inet=inet;request.cache_flags=d(symbol=="InternetOpenUrl"?4:6);request.parent=arg(0);request.input=object.input;request.input.url=ansi?read_ansi(memory,arg(1)):utf16_to_utf8(text(arg(1)));request.input.method="GET";request.context=arg(5);request.input.follow_redirects=!(d(4)&0x200000U);
-                    request.input.certificate_exceptions|=d(4)&0x3000U;
+                    HttpHandle request;request.kind=HttpHandle::Kind::Request;request.inet=inet;request.parent=arg(0);request.input=object.input;request.input.url=ansi?read_ansi(memory,arg(1)):utf16_to_utf8(text(arg(1)));request.input.method="GET";request.context=arg(5);
+                    apply_wininet_http_request_flags(request,d(4));
                     const auto authority=request.input.url.find("://");const auto path_at=authority==std::string::npos?authority:request.input.url.find('/',authority+3);request.path=path_at==std::string::npos?"/":request.input.url.substr(path_at);
                     const auto scheme=request.input.url.substr(0,request.input.url.find(':'));if(lower(scheme)!="http" && lower(scheme)!="https")throw HttpError{12006};request.secure=lower(scheme)=="https";
                     if((d(4)&0x800000U) && lower(scheme)!="https")throw HttpError{12005};
@@ -583,7 +903,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
                 if(!timeout && option!=45 && option!=9 && option!=31 && !string)throw HttpError{12009};
                 if(option==31)require(HttpHandle::Kind::Request);
                 if(option==41)require(HttpHandle::Kind::Session);
-                if(option==28 || option==29)require(HttpHandle::Kind::Connection);
+                if((option==28 || option==29) && object.kind!=HttpHandle::Kind::FtpConnection && object.kind!=HttpHandle::Kind::GopherConnection)require(HttpHandle::Kind::Connection);
                 if(setting){
                     if(option==9)throw HttpError{87};if(object.pending)throw HttpError{12019};if(!arg(2))throw HttpError{87};
                     if(string){
@@ -605,7 +925,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
                         const auto& value=option==41?object.agent:option==28?object.input.username:object.input.password;
                         if(ansi){const auto narrow=option==41?value:latin(utf8_to_utf16(value));bytes.assign(narrow.begin(),narrow.end());bytes.push_back(0);}else bytes=utf16_bytes(option==41?wide_latin(value):utf8_to_utf16(value));
                     }else{
-                        const auto value=timeout?static_cast<std::uint32_t>(object.input.timeouts[timeout_index]):option==45?object.context:option==31?object.input.certificate_exceptions|(object.secure?1U:0U):object.kind==HttpHandle::Kind::Session?1U:object.kind==HttpHandle::Kind::Connection?4U:13U;
+                        const auto value=timeout?static_cast<std::uint32_t>(object.input.timeouts[timeout_index]):option==45?object.context:option==31?object.input.certificate_exceptions|(object.secure?1U:0U):internet_handle_type(object.kind);
                         bytes.resize(option==45?unit:4U);for(unsigned i=0;i<bytes.size();++i)bytes[i]=static_cast<std::uint8_t>(value>>(i*8));
                     }
                     if(!arg(2) || capacity<bytes.size()){memory.store(GuestAddress{arg(3)},32,bytes.size());throw HttpError{122};}
@@ -621,7 +941,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
                 if((inet?(d(5)!=3 || d(6)!=0):d(3)!=0) || !arg(1) || d(2)>65535)throw HttpError{87};HttpHandle connection;connection.kind=HttpHandle::Kind::Connection;connection.parent=arg(0);connection.inet=inet;connection.context=object.context;connection.input=object.input;connection.agent=object.agent;connection.host=utf16_to_utf8(text(arg(1)));connection.port=static_cast<std::uint16_t>(d(2));if(inet){connection.context=arg(7);connection.input.username=utf16_to_utf8(text(arg(3)));connection.input.password=utf16_to_utf8(text(arg(4)));}
                 if(connection.host.empty() || connection.host.find_first_of("/@?# \r\n")!=std::string::npos)throw HttpError{12005};result=insert(std::move(connection));
             }else if(symbol=="WinHttpOpenRequest"){
-                require(HttpHandle::Kind::Connection);if(d(6)&~(inet?0xa5e83303U:0x00800100U))throw HttpError{50};HttpHandle request;request.kind=HttpHandle::Kind::Request;request.inet=inet;request.cache_flags=d(symbol=="InternetOpenUrl"?4:6);request.parent=arg(0);request.context=object.context;request.agent=object.agent;request.input=object.input;request.secure=(d(6)&0x00800000U)!=0;if(inet){request.context=arg(7);request.input.follow_redirects=!(d(6)&0x200000U);request.input.certificate_exceptions|=d(6)&0x3000U;}
+                require(HttpHandle::Kind::Connection);if(d(6)&~(inet?wininet_http_request_flags:0x00800100U))throw HttpError{50};HttpHandle request;request.kind=HttpHandle::Kind::Request;request.inet=inet;request.cache_flags=d(6);request.parent=arg(0);request.context=object.context;request.agent=object.agent;request.input=object.input;request.secure=(d(6)&0x00800000U)!=0;
+                if(inet){request.context=arg(7);apply_wininet_http_request_flags(request,d(6));}
                 request.input.method=arg(1)?latin(text(arg(1))):"GET";if(!token(request.input.method))throw HttpError{87};
                 // HTTP/1.0（MFC 的預設版本）與 HTTP/1.1 都接受；實際傳輸由原生 HTTP 層協商，可處理兩種回應。
                 if(arg(3)){const auto version=lower(utf16_to_utf8(text(arg(3))));if(version!="http/1.1" && version!="http/1.0")throw HttpError{50};}request.path=arg(2)?utf16_to_utf8(text(arg(2))):"/";if(request.path.empty())request.path="/";if(request.path[0]!='/')request.path="/"+request.path;
@@ -687,6 +1008,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
                     if(!object.sent || object.received || object.pending)throw HttpError{12019};const std::uint32_t limit=object.total?object.total:16*1024*1024;
                     if(d(2)>limit-std::min<std::size_t>(limit,object.input.body.size()) || (d(2) && !arg(1)))throw HttpError{87};
                     std::vector<std::uint8_t> data(d(2));if(d(2))memory.read(GuestAddress{arg(1)},data);object.input.body.insert(object.input.body.end(),data.begin(),data.end());memory.store(GuestAddress{arg(3)},32,d(2));result=1;
+                }else if(symbol=="InternetWriteFileEx"){
+                    // (hFile, lpBuffersIn, dwFlags, dwContext)：把串列中每個節點的資料依序附加到請求本文，限制與 InternetWriteFile 相同。
+                    if(!arg(1))throw HttpError{87};if(!object.sent || object.received || object.pending)throw HttpError{12019};
+                    auto data=gather_buffers(arg(1));const std::uint32_t limit=object.total?object.total:16*1024*1024;
+                    if(data.size()>limit-std::min<std::size_t>(limit,object.input.body.size()))throw HttpError{87};
+                    object.input.body.insert(object.input.body.end(),data.begin(),data.end());result=1;
+                }else if(symbol=="ResumeSuspendedDownload"){
+                    // (hRequest, dwResultCode)：繼續因等待使用者輸入（INTERNET_STATUS_USER_INPUT_REQUIRED）而暫停的請求。
+                    // 本實作的請求不進入暫停狀態：憑證與認證問題以錯誤碼回報，處理後由呼叫端重送，所以沒有可繼續的下載。
+                    throw HttpError{12019};
                 }else if(symbol=="HttpEndRequest"){
                     if(arg(1))throw HttpError{87};
                     if(!object.pending){if(!object.sent || object.received || (object.total && object.input.body.size()!=object.total))throw HttpError{12019};object.total=static_cast<std::uint32_t>(object.input.body.size());start(object);}
@@ -754,7 +1085,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
             }
         }
     }catch(const HttpError& error){last_error_=error.code;}catch(const http_proxy::Error& error){last_error_=error.code;}catch(const SecurityDescriptorError& error){last_error_=error.code;}catch(const MemoryFault&){last_error_=998;}catch(const std::bad_alloc&){last_error_=8;}
-    if(!completed && (symbol=="InternetSetFilePointer" || symbol.starts_with("InternetSetStatusCallback")))result=(symbol=="InternetSetFilePointer" || x86_)?UINT32_MAX:UINT64_MAX;
+    if(!completed && (symbol=="InternetSetFilePointer" || symbol=="FtpGetFileSize" || symbol.starts_with("InternetSetStatusCallback")))result=(symbol=="InternetSetFilePointer" || symbol=="FtpGetFileSize" || x86_)?UINT32_MAX:UINT64_MAX;
     arg.return_to(state,result);return std::nullopt;
 }
 }

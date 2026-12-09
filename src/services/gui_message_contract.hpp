@@ -12,6 +12,8 @@ inline constexpr std::uint32_t gui_destroy_child_message=0x81000003U;
 // 僅引擎間傳送，讓目標程序核對私有的快顯視窗恢復狀態。
 inline constexpr std::uint32_t gui_owned_popup_request=0x81000001U;
 inline constexpr std::uint32_t gui_move_minimized_window=0x81000002U;
+// 其他程序要求把本程序的視窗改掛到指定父視窗下（跨程序 SetParent）；wparam 為新的父視窗。
+inline constexpr std::uint32_t gui_set_parent_message=0x81000004U;
 inline bool gui_pointer_message(std::uint32_t message,std::uint64_t wparam) {
     // WM_USER 以下的系統訊息與標準控制項訊息由 Windows 定義指標生命週期。
     // 判斷訊息契約，不把碰巧落在客體位址範圍的整數當成指標。

@@ -31,7 +31,7 @@ using Words=std::vector<std::uint16_t>;
 constexpr std::uint16_t meta_savedc=0x001e,meta_restoredc=0x0127,meta_setrop2=0x0104,meta_setbkmode=0x0102,meta_setbkcolor=0x0201,meta_settextcolor=0x0209,
     meta_settextalign=0x012e,meta_intersectcliprect=0x0416,meta_excludecliprect=0x0415,meta_createpenindirect=0x02fa,meta_createbrushindirect=0x02fc,
     meta_createfontindirect=0x02fb,meta_selectobject=0x012d,meta_deleteobject=0x01f0,meta_rectangle=0x041b,meta_ellipse=0x0418,meta_moveto=0x0214,
-    meta_lineto=0x0213,meta_patblt=0x061d,meta_exttextout=0x0a32,meta_escape=0x0626;
+    meta_lineto=0x0213,meta_patblt=0x061d,meta_exttextout=0x0a32,meta_escape=0x0626,meta_stretchdib=0x0f43;
 std::uint16_t s16(double value){
     const auto rounded=std::round(value);if(!std::isfinite(rounded) || rounded<-32768 || rounded>32767)throw std::range_error("WMF 座標超出 16 位元");
     return static_cast<std::uint16_t>(static_cast<std::int16_t>(rounded));
@@ -119,8 +119,8 @@ void wmf_finish(GuiMetafile& meta){
     put(6,static_cast<std::uint16_t>(size));put(8,static_cast<std::uint16_t>(size>>16));put(10,static_cast<std::uint16_t>(std::min(peak,65535U)));
     put(12,static_cast<std::uint16_t>(largest));put(14,static_cast<std::uint16_t>(largest>>16));put(16,0);
 }
-void wmf_draw(GuiMetafile& meta,const GuiDraw& draw,const GuiTransform& output){
-    if(draw.kind==GuiDraw::Kind::Icon || draw.pattern_brush)throw std::domain_error("WMF 圖示與圖樣筆刷記錄尚未支援");
+static void wmf_draw_impl(GuiMetafile& meta,const GuiDraw& draw,const GuiTransform& output,const GuiIcon* icon,unsigned flags){
+    if((draw.kind==GuiDraw::Kind::Icon && !icon) || draw.pattern_brush)throw std::domain_error("WMF 缺少可用的圖示或筆刷資料");
     const auto m=draw.device_coordinates?output:gui_multiply(draw.transform,output);
     if(m[1]!=0 || m[2]!=0 || !gui_valid_transform(m))throw std::domain_error("WMF 無法表示旋轉或斜切");
     // 先在本地組完整筆記錄，驗證或溢位失敗時不留下半筆。
@@ -139,7 +139,41 @@ void wmf_draw(GuiMetafile& meta,const GuiDraw& draw,const GuiTransform& output){
         const auto index=static_cast<std::uint16_t>(objects.size());add(meta_createbrushindirect,std::move(words));add(meta_selectobject,{index});objects.push_back(index);
     };
     const auto p0=point(draw.x,draw.y),p1=point(draw.right,draw.bottom);
-    if(draw.kind==GuiDraw::Kind::Text){
+    if(icon){
+        const auto width=s16(icon->width),height=s16(icon->height);
+        const auto dst_width=s16(static_cast<std::int16_t>(p1[0])-static_cast<std::int16_t>(p0[0]));
+        const auto dst_height=s16(static_cast<std::int16_t>(p1[1])-static_cast<std::int16_t>(p0[1]));
+        const auto count=std::size_t{icon->width}*icon->height;
+        if(count>(windows_metafile_limit-meta.bytes.size())/(flags==3?8:4))throw std::length_error("WMF 圖示超過大小上限");
+        // WMF 的標準位元圖記錄以遮罩表達覆蓋範圍。半透明圖示以 alpha >= 128 轉成 1 位元覆蓋率。
+        const bool alpha_mask=flags==3 && icon->alpha && icon->rgba.size()==count;
+        const auto emit=[&](std::uint32_t rop,bool mask){
+            Words words;
+            words.reserve(31+count*2);
+            push_dword(words,rop);
+            words.insert(words.end(),{0,height,width,0,0,dst_height,dst_width,p0[1],p0[0]});
+            // BITMAPINFOHEADER，32 位元 BI_RGB，正高度表示由底往上排列。
+            push_dword(words,40);
+            push_dword(words,icon->width);
+            push_dword(words,icon->height);
+            words.insert(words.end(),{1,32});
+            words.resize(31,0);
+            for(auto y=icon->height;y>0;--y)for(std::uint32_t x=0;x<icon->width;++x){
+                const auto index=std::size_t{y-1}*icon->width+x;
+                const bool transparent=alpha_mask?(icon->rgba[index]>>24)<128:icon->mask_pixels[index]!=0;
+                std::uint32_t rgb;
+                if(mask)rgb=transparent?0xffffffU:0;
+                else if(alpha_mask)rgb=transparent?0:icon->rgba[index]&0xffffffU;
+                else if(icon->monochrome)rgb=icon->mask_pixels[count+index]?0xffffffU:0;
+                else rgb=icon->color_pixels[index]&0xffffffU;
+                // GuiIcon 儲存 COLORREF 順序，DIB 的低位元組須為藍色。
+                push_dword(words,((rgb&0xff)<<16)|(rgb&0xff00)|(rgb>>16));
+            }
+            add(meta_stretchdib,std::move(words));
+        };
+        if(flags&1)emit(flags&2?0x008800c6U:0x00cc0020U,true);
+        if(flags&2)emit(flags&1?0x00660046U:0x00cc0020U,false);
+    }else if(draw.kind==GuiDraw::Kind::Text){
         if(draw.glyph_indices)throw std::domain_error("WMF 無法表示字形索引");
         if(std::any_of(draw.advances_y.begin(),draw.advances_y.end(),[](std::int32_t value){return value!=0;}))throw std::domain_error("WMF 無法表示垂直字距");
         const auto page=gdi_charset_code_page(draw.font.charset);std::vector<std::int32_t> scaled;
@@ -172,6 +206,12 @@ void wmf_draw(GuiMetafile& meta,const GuiDraw& draw,const GuiTransform& output){
     std::size_t bytes=0;for(const auto& [function,words]:out){(void)function;bytes+=6+words.size()*2;}
     if(meta.bytes.size()+bytes>windows_metafile_limit)throw std::length_error("WMF 超過大小上限");
     for(const auto& [function,words]:out)wmf_record(meta,function,words);
+}
+void wmf_draw(GuiMetafile& meta,const GuiDraw& draw,const GuiTransform& output){
+    wmf_draw_impl(meta,draw,output,nullptr,0);
+}
+void wmf_draw_icon(GuiMetafile& meta,const GuiDraw& draw,const GuiIcon& icon,unsigned flags){
+    wmf_draw_impl(meta,draw,gui_identity,&icon,flags);
 }
 void wmf_embed_emf(GuiMetafile& meta,std::span<const std::uint8_t> emf){
     std::uint16_t sum=0;for(std::size_t i=0;i+1<emf.size();i+=2)sum^=static_cast<std::uint16_t>(emf[i]|static_cast<unsigned>(emf[i+1])<<8);

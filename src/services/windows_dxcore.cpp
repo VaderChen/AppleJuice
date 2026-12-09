@@ -313,9 +313,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_dxcore(GuestState& state,Gu
                 const auto number=[&](std::uint64_t value,unsigned size){data.resize(size);for(unsigned i=0;i<size;++i)data[i]=static_cast<std::uint8_t>(value>>(8*i));};
                 switch(u32(1)){
                 case 0:number(display_identity::adapter_luid,8);break;
-                case 1:number(display_identity::version_number,8);break;
+                case 1:number(display_identity::reported_version_number(),8);break;
                 case 2:data.assign(display_identity::adapter_name_utf8.begin(),display_identity::adapter_name_utf8.end());data.push_back(0);break;
-                case 3:case 14:number(display_identity::vendor_id,4);data.resize(u32(1)==3?16:20);break;
+                case 3:case 14:number(display_identity::reported_vendor_id(),4);data.resize(u32(1)==3?16:20);break;
                 // 不冒充 WDDM 驅動，也不宣告未提供的搶占／引擎遙測屬性。
                 case 7:case 8:number(0,8);break;
                 case 9:number(gpu_memory_stats().limit,8);break;

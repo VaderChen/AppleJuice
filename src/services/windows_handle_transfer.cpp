@@ -259,6 +259,11 @@ struct HandleTransferState {
     std::string directory,path;int descriptor{-1};std::uint64_t next_sequence{1};
     std::chrono::steady_clock::time_point next_idle_poll{};
     std::unique_ptr<DescriptorWatch> watch;bool watch_attempted{};
+    // light：這次輪詢走輕量排空；deferred：佇列前端是需要完整狀態的請求，等完整排程處理（期間不再輕量排空）；
+    // last_request：最近一次收到其他程序請求的時間。
+    bool light{},deferred{};std::chrono::steady_clock::time_point last_request{};
+    std::uint64_t pipe_epoch{}; // 見 detail::transfer_pipe_epoch。
+    std::chrono::steady_clock::time_point last_pipe{}; // 見 detail::transfer_pipe_completed。
     std::map<TransferKey,TransferReply> replies;
     std::map<TransferKey,std::shared_ptr<FamilyRequest>> family_requests;
     std::map<TransferKey,FamilyCancel> family_cancellations;
@@ -274,6 +279,23 @@ struct HandleTransferState {
 #endif
     }
 };
+bool detail::transfer_light_pending(const HandleTransferState& transfer) noexcept {
+#if !defined(_WIN32)
+    return !transfer.deferred && transfer.watch && transfer.watch->primary_signalled();
+#else
+    (void)transfer;return false;
+#endif
+}
+bool detail::transfer_recent(const HandleTransferState& transfer) noexcept {
+    return transfer.last_request!=std::chrono::steady_clock::time_point{} && std::chrono::steady_clock::now()-transfer.last_request<std::chrono::seconds(2);
+}
+std::uint64_t& detail::transfer_pipe_epoch(HandleTransferState& transfer) noexcept {return transfer.pipe_epoch;}
+void detail::transfer_pipe_completed(HandleTransferState& transfer) noexcept {transfer.last_pipe=std::chrono::steady_clock::now();}
+bool detail::transfer_pipe_recent(const HandleTransferState& transfer) noexcept {
+    return transfer.last_pipe!=std::chrono::steady_clock::time_point{} && std::chrono::steady_clock::now()-transfer.last_pipe<std::chrono::seconds(2);
+}
+detail::TransferLightScope::TransferLightScope(HandleTransferState& state) noexcept:transfer(state){transfer.light=true;}
+detail::TransferLightScope::~TransferLightScope(){transfer.light=false;}
 void WindowsServices::configure_handle_transfer(){
 #if !defined(_WIN32)
     if(handle_transfers_)return;
@@ -497,7 +519,8 @@ void WindowsServices::poll_named_mutex_promotions(){
 void WindowsServices::poll_handle_transfers(GuestMemory& memory,bool force){
 #if !defined(_WIN32)
     bool signalled=false;
-    if(handle_transfers_){
+    const bool light=handle_transfers_ && handle_transfers_->light;
+    if(handle_transfers_ && !light){
         auto& transfer=*handle_transfers_;
         static const bool watch_enabled=[] {const auto* setting=std::getenv("X64ARM_HOST_WAIT_WATCH");return !setting || std::string_view(setting)!="0";}();
         if(!transfer.watch_attempted && runtime_.host_clock && watch_enabled){
@@ -523,9 +546,12 @@ void WindowsServices::poll_handle_transfers(GuestMemory& memory,bool force){
        debug_memory_->pending.empty() && debug_memory_->transport.listener_only())
         listener_watched=handle_transfers_->watch->watches(debug_memory_->transport.listener_descriptor());
 #endif
-    if(!listener_watched)poll_debug_memory(memory,0,force || signalled);
+    if(!light && !listener_watched)poll_debug_memory(memory,0,force || signalled);
     if(!handle_transfers_)return;auto& transfer=*handle_transfers_;
     // 排空後讓監看執行緒重新等待；之後的可讀事件再次通知共用喚醒。
+    // 輕量排空與完整輪詢相同，收尾一律恢復監看：前端留有完整請求時通道仍可讀，監看執行緒會再次通知並推進 session 喚醒世代，
+    // 閒置喚醒與服務邊界的排空都靠這個通知（留著暫停不恢復時，留待的請求等不到處理，Steam 啟動卡住）。
+    // 重複的輕量嘗試由 deferred 旗標擋下，直到完整輪詢實際排空。
     struct ResumeWatch {DescriptorWatch* watch;~ResumeWatch(){if(watch)watch->resume();}} resume_watch{transfer.watch.get()};
     // 完整監看中的空通道依通知接收；取消重試仍按原期限處理。
     // 沒有監看或監看已停止時沿用每毫秒退避；同步請求與通知都立即排空。
@@ -534,7 +560,8 @@ void WindowsServices::poll_handle_transfers(GuestMemory& memory,bool force){
     if(!force && !signalled && watched && transfer.family_cancellations.empty())return;
     if(!force && !signalled && now<transfer.next_idle_poll)return;
     transfer.next_idle_poll={};
-    for(auto it=transfer.family_cancellations.begin();it!=transfer.family_cancellations.end();){
+    if(!light)transfer.deferred=false; // 完整輪詢從這裡開始實際排空，留待的請求一併處理。
+    for(auto it=transfer.family_cancellations.begin();!light && it!=transfer.family_cancellations.end();){
         auto& cancel=it->second;const auto& packet=cancel.packet;
         const auto status=process_identity::query(it->first.first);
         if(now>=cancel.deadline || status.gone({it->first.first,packet.auxiliary})){
@@ -550,29 +577,38 @@ void WindowsServices::poll_handle_transfers(GuestMemory& memory,bool force){
     }
     if(!force && !signalled && watched){transfer.next_idle_poll=now+std::chrono::milliseconds(1);return;}
     for(unsigned received=0;received<64;++received){
-        if(registry_io_busy_){
+        if(registry_io_busy_ || light){
             // 外部程序也可能暫停／改寫目前保留原生框架的 owner。請求仍留在
             // 有界 socket 佇列，交易完成後依原順序處理，不回傳假的 busy 成功。
-            // peek 同樣可能複製 SCM_RIGHTS；沿完整 control buffer 契約接收並
-            // 立即關閉 peek 的副本，不能讓無 control buffer 的 recv 洩漏 fd。
+            // SCM_RIGHTS 與預覽：Linux 的 MSG_PEEK 會安裝一份描述元副本，必須沿完整 control buffer 接收並立即關閉副本。
+            // macOS／BSD 的 MSG_PEEK 不安裝描述元，控制訊息的資料不是有效的描述元（實測為 0）——照 Linux 的做法關閉會把
+            // 本程序的 fd 0 關掉，之後重用 fd 0 的檔案（例如剛匯入的共享記憶體）在下一次預覽又被關閉，匯入的 handle 因此失效
+            //（Chromium 的 renderer 收到 handle 後 CHECK 失敗）。macOS 上預覽不取控制資料。
             TransferMessage next{};iovec peek_data{&next,sizeof(next)};msghdr peek_message{};
-            alignas(cmsghdr) std::array<char,8192> peek_control{};
             peek_message.msg_iov=&peek_data;peek_message.msg_iovlen=1;
+#if !defined(__APPLE__)
+            alignas(cmsghdr) std::array<char,8192> peek_control{};
             peek_message.msg_control=peek_control.data();peek_message.msg_controllen=peek_control.size();
+#endif
             const auto peek=socket_detail::SocketStateAccess::receive_rights(transfer.descriptor,peek_message,MSG_PEEK|MSG_DONTWAIT);
             if(peek<0){
                 if(errno==EINTR)continue;
                 if(errno==EINPROGRESS || errno==EAGAIN || errno==EWOULDBLOCK)break;
                 throw HostCallFault("程序控制通道預覽失敗");
             }
+#if !defined(__APPLE__)
             if(peek>=0)for(auto* header=CMSG_FIRSTHDR(&peek_message);header;header=CMSG_NXTHDR(&peek_message,header))
                 if(header->cmsg_level==SOL_SOCKET && header->cmsg_type==SCM_RIGHTS && header->cmsg_len>=CMSG_LEN(sizeof(int))){
                     const auto bytes=header->cmsg_len-CMSG_LEN(0);
                     for(std::size_t at=0;at+sizeof(int)<=bytes;at+=sizeof(int)){int fd=-1;std::memcpy(&fd,CMSG_DATA(header)+at,sizeof(fd));(void)socket_detail::SocketStateAccess::close_descriptor(fd);}
                 }
-            if(peek>=static_cast<ssize_t>(sizeof(next)) &&
+#endif
+            if(registry_io_busy_ && peek>=static_cast<ssize_t>(sizeof(next)) &&
                (next.kind==6 || next.kind==7 || next.kind==11 || next.kind==12 ||
                 next.kind==14 || next.kind==15 || next.kind==18 || next.kind==23 || next.kind==family_request_kind))break;
+            // 輕量排空：handle 匯入（1）／匯出（2）、回覆（3）、確認與取消（4、5）、socket 複製取消（17）只改 handle 表與回覆表，
+            // 在獨占映射鎖下即可處理；其他請求需要完整狀態，留給完整排程。
+            if(light && !(peek>=static_cast<ssize_t>(sizeof(next)) && (next.kind==1 || next.kind==2 || next.kind==3 || next.kind==4 || next.kind==5 || next.kind==17))){transfer.deferred=true;break;}
         }
         TransferMessage packet;sockaddr_un sender{};std::array<std::uint8_t,1232> context{};std::array<iovec,2> data{{{&packet,sizeof(packet)},{context.data(),context.size()}}};msghdr message{};
         alignas(cmsghdr) std::array<char,CMSG_SPACE(2*sizeof(int))> control{};message.msg_name=&sender;message.msg_namelen=sizeof(sender);message.msg_iov=data.data();message.msg_iovlen=data.size();message.msg_control=control.data();message.msg_controllen=control.size();
@@ -598,6 +634,7 @@ void WindowsServices::poll_handle_transfers(GuestMemory& memory,bool force){
                 (void)position;if(inserted)descriptor=-1;
             }continue;
         }
+        if(packet.kind==1 || packet.kind==2)transfer.last_request=now; // 其他程序的 handle 匯入／匯出請求（輕量排空能處理的請求；例行的程序查詢不算）。
         if(packet.kind==4 || packet.kind==5){transfer.exports.erase(key);if(const auto found=transfer.imports.find(key);found!=transfer.imports.end()){if(packet.kind==5)close_transfer_handle(memory,found->second);transfer.imports.erase(found);}continue;}
         TransferMessage reply;reply.kind=3;reply.sequence=packet.sequence;reply.sender=process_id();reply.reserved=packet.reserved;InheritedHandle item;
         if(packet.kind==6){reply.handle=local_process_handle_count();reply.type=active_thread_count();(void)send_transfer(transfer.descriptor,path,reply);}

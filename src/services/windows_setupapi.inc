@@ -179,16 +179,33 @@
                 if(arg(7))return failed(1004);if(!arg(2) || !arg(3))return failed(87);
                 if(!arg(4) && arg(5))return failed(1784);
                 const auto key=read_device_property_key(memory,arg(2));if(!valid_device_property_key(key))return failed(0xe0000209U);
-                const auto property=device_property(node,key,nodes);if(!property)return failed(1168);
+                auto property=device_property(node,key,nodes);if(!property)property=custom_property(node,key);if(!property)return failed(1168);
                 memory.check(GuestAddress{arg(3)},4,Access::Write);if(arg(6))memory.check(GuestAddress{arg(6)},4,Access::Write);
                 const bool fits=arg(4) && arg(5)>=property->bytes.size();if(fits)memory.check(GuestAddress{arg(4)},property->bytes.size(),Access::Write);
                 memory.store(GuestAddress{arg(3)},32,property->type);if(arg(6))memory.store(GuestAddress{arg(6)},32,property->bytes.size());
                 if(!fits)return failed(122);memory.write(GuestAddress{arg(4)},property->bytes);return finish(1);
             }
+            if(name=="SetupDiSetDevicePropertyW"){
+                // (Set, Data, PropertyKey, PropertyType, PropertyBuffer, PropertyBufferSize, Flags)：與 CM_Set_DevNode_PropertyW 同一份自訂屬性。
+                if(arg(6))return failed(1004);if(!arg(2))return failed(87);
+                const auto key=read_device_property_key(memory,arg(2));if(!valid_device_property_key(key))return failed(0xe0000209U);
+                if(const auto error=ensure_registry(node,false))return failed(error);
+                if(const auto error=set_custom_property(node,key,static_cast<std::uint32_t>(arg(3)),arg(4),static_cast<std::uint32_t>(arg(5))))return failed(error==87?1784U:error);
+                return finish(1);
+            }
+            if(name=="SetupDiDeleteDevRegKey"){
+                // (Set, Data, Scope, HwProfile, KeyType)：DIREG_DEV 1 刪除硬體鍵下使用者可存取的 Device Parameters 內容、DIREG_DRV 2 刪除驅動鍵、DIREG_BOTH 4 兩者。
+                const auto kind=static_cast<std::uint32_t>(arg(4));
+                if(arg(2)!=1 || arg(3) || (kind!=1 && kind!=2 && kind!=4))return failed(87);
+                if(!administrator())return failed(5);
+                if(kind!=1 && !node.class_guid.empty() && !node.driver_instance.empty())if(const auto error=erase_registry_tree(runtime_.registry,registry_file_,registry_path(node,true)))return failed(error);
+                if(kind!=2)if(const auto error=erase_registry_tree(runtime_.registry,registry_file_,std::u16string(1,2)+u"\\system\\currentcontrolset\\enum\\"+node.id+u"\\device parameters"))return failed(error);
+                return finish(1);
+            }
             if(name=="SetupDiGetDevicePropertyKeys"){
                 // (Set, Data, PropertyKeyArray, PropertyKeyCount, RequiredPropertyKeyCount*, Flags)：與 CM_Get_DevNode_Property_Keys 同一份鍵清單（DEVPROPKEY 20 bytes）。
                 if(arg(5))return failed(1004);if(!arg(2) && arg(3))return failed(87);
-                const auto keys=device_property_keys(node,nodes);
+                auto keys=device_property_keys(node,nodes);for(const auto& key:custom_property_keys(node))if(std::find(keys.begin(),keys.end(),key)==keys.end())keys.push_back(key);
                 if(arg(4))memory.store(GuestAddress{arg(4)},32,keys.size());
                 if(arg(3)<keys.size())return failed(122);
                 for(std::size_t i=0;i<keys.size();++i){memory.write(GuestAddress{arg(2)+i*20},keys[i].format);memory.store(GuestAddress{arg(2)+i*20+16},32,keys[i].id);}

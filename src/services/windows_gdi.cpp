@@ -659,7 +659,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi(GuestState& state,Guest
     if(symbol=="GetDIBColorTable" || symbol=="SetDIBColorTable"){
         const bool set=symbol=="SetDIBColorTable";const auto selected=gui_.bitmaps.find(dc.bitmap);
         if(!known_dc)last_error_=6;
-        else if(selected==gui_.bitmaps.end() || !selected->second.dib_address || selected->second.bits_per_pixel>8)last_error_=87;
+        else if(selected==gui_.bitmaps.end() || selected->second.bits_per_pixel>8 ||
+                selected->second.dib_palette.empty() || (set && !selected->second.dib_address))last_error_=87;
         else {auto& bitmap=selected->second;const auto start=native_palette?static_cast<std::uint16_t>(d(1)):d(1);
             if(start<bitmap.dib_palette.size()){
                 const auto count=std::min<std::size_t>(native_palette?static_cast<std::uint16_t>(d(2)):d(2),bitmap.dib_palette.size()-start);

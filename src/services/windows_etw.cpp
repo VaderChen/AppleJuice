@@ -9,7 +9,7 @@ std::span<const WindowsServiceDescriptor> etw_service_descriptors(){
         {"advapi32.dll","StartTraceW",3},{"advapi32.dll","StartTraceA",3},
         {"advapi32.dll","StopTraceW",3,1},{"advapi32.dll","StopTraceA",3,1},
         {"advapi32.dll","QueryTraceW",3,1},{"advapi32.dll","QueryTraceA",3,1},
-        {"advapi32.dll","FlushTraceW",3,1},{"advapi32.dll","FlushTraceA",3,1},
+        {"advapi32.dll","FlushTraceW",3,1},{"advapi32.dll","FlushTraceA",3,1},{"advapi32.dll","UpdateTraceW",3,1},{"advapi32.dll","UpdateTraceA",3,1},
         {"advapi32.dll","ControlTraceW",4,1},{"advapi32.dll","ControlTraceA",4,1},
         {"advapi32.dll","OpenTraceW",1},{"advapi32.dll","OpenTraceA",1},
         {"advapi32.dll","ProcessTrace",4},{"advapi32.dll","CloseTrace",1,1},
@@ -20,12 +20,18 @@ std::span<const WindowsServiceDescriptor> etw_service_descriptors(){
         {"advapi32.dll","EnableTraceEx2",8,0x31},{"advapi32.dll","EventActivityIdControl",2},
         {"advapi32.dll","EventWriteString",4,5},
         {"advapi32.dll","QueryAllTracesW",3,0,0,2},{"advapi32.dll","QueryAllTracesA",3,0,0,2},{"advapi32.dll","EnumerateTraceGuids",3,0,0,2},
+        {"advapi32.dll","WmiOpenBlock",3,0,0,2},{"advapi32.dll","WmiCloseBlock",1},{"advapi32.dll","WmiQueryAllDataA",3},{"advapi32.dll","WmiQueryAllDataW",3},
+        {"advapi32.dll","WmiQuerySingleInstanceA",4},{"advapi32.dll","WmiQuerySingleInstanceW",4},{"advapi32.dll","WmiSetSingleInstanceA",5,0,0,0xc},{"advapi32.dll","WmiSetSingleInstanceW",5,0,0,0xc},
+        {"advapi32.dll","WmiSetSingleItemA",6,0,0,0x1c},{"advapi32.dll","WmiSetSingleItemW",6,0,0,0x1c},{"advapi32.dll","WmiExecuteMethodA",7,0,0,0xc},{"advapi32.dll","WmiExecuteMethodW",7,0,0,0xc},
+        {"advapi32.dll","WmiFreeBuffer",1},{"advapi32.dll","WmiMofEnumerateResourcesA",3},{"advapi32.dll","WmiMofEnumerateResourcesW",3},
+        {"advapi32.dll","WmiNotificationRegistrationA",5,0,0,0x12},{"advapi32.dll","WmiNotificationRegistrationW",5,0,0,0x12},{"advapi32.dll","WmiQueryGuidInformation",2},
         {"advapi32.dll","EnumerateTraceGuidsEx",6,0,0,0x15},{"advapi32.dll","TraceSetInformation",4,1,0,0xa}
     };return entries;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_etw(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const auto name=service.symbol;
-    if(name.starts_with("StartTrace") || name.starts_with("ControlTrace") || name.starts_with("StopTrace") || name.starts_with("QueryTrace") || name.starts_with("FlushTrace") || name.starts_with("EnableTrace") ||
+#include "wmi_data_blocks.inc"
+    if(name.starts_with("StartTrace") || name.starts_with("ControlTrace") || name.starts_with("StopTrace") || name.starts_with("QueryTrace") || name.starts_with("FlushTrace") || name.starts_with("UpdateTrace") || name.starts_with("EnableTrace") ||
        name.starts_with("QueryAllTraces") || name.starts_with("EnumerateTraceGuids") || name=="TraceSetInformation")return invoke_etw_controller(state,memory,service);
     if(name.starts_with("OpenTrace") || name=="CloseTrace" || name=="ProcessTrace" || name=="SetTraceCallback" || name=="RemoveTraceCallback")return invoke_etw_consumer(state,memory,service);
     return invoke_etw_provider(state,memory,service);

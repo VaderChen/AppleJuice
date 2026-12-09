@@ -1085,7 +1085,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_legacy_gdi(GuestState& stat
                 case 15: // KMTQAITYPE_ADAPTERTYPE：RenderSupported｜DisplaySupported。
                     if(!need(4))return finish(invalid);memory.store(GuestAddress{data},32,3);return finish(ok);
                 case 18:case 49: // UMD／KMD 驅動版本：與 SetupAPI 的 DriverVersion 相同。
-                    if(!need(8))return finish(invalid);memory.store(GuestAddress{data},64,display_identity::version_number);return finish(ok);
+                    if(!need(8))return finish(invalid);memory.store(GuestAddress{data},64,display_identity::reported_version_number());return finish(ok);
                 case 25:{ // KMTQAITYPE_NODEMETADATA：單一 3D 引擎節點；UMA 經 IOMMU 存取系統記憶體。
                     // D3DKMT_NODEMETADATA：索引(4)＋EngineType(4)＋FriendlyName[32]＋Flags(4)＋GpuMmu／IoMmu 兩個 BOOLEAN，SDK 大小 78。
                     if(!need(78))return finish(invalid);if(memory.load(GuestAddress{data},32)!=0)return finish(invalid);
@@ -1100,7 +1100,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_legacy_gdi(GuestState& stat
                 case 30: // KMTQAITYPE_PHYSICALADAPTERCOUNT
                     if(!need(4))return finish(invalid);memory.store(GuestAddress{data},32,1);return finish(ok);
                 case 31: // KMTQAITYPE_PHYSICALADAPTERDEVICEIDS：VendorID 0x106B，非 PCI 匯流排的 root 裝置沒有 DeviceID／子系統。
-                    if(!need(28))return finish(invalid);if(memory.load(GuestAddress{data},32))return finish(invalid);memory.fill(GuestAddress{data+4},0,24);memory.store(GuestAddress{data+4},32,display_identity::vendor_id);return finish(ok);
+                    if(!need(28))return finish(invalid);if(memory.load(GuestAddress{data},32))return finish(invalid);memory.fill(GuestAddress{data+4},0,24);memory.store(GuestAddress{data+4},32,display_identity::reported_vendor_id());return finish(ok);
                 default:diagnose("QueryAdapterInfo",type);return finish(unsupported);
                 }
             }

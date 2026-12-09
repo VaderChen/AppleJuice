@@ -346,6 +346,51 @@
         else status=lsa_notifications_.erase(key)?status_success:status_invalid_handle;
     }else if(access_audit_service(symbol)){
 #include "windows_access_audit.inc"
+    }else if(symbol=="LsaQueryTrustedDomainInfo" || symbol=="LsaQueryTrustedDomainInfoByName" || symbol=="LsaOpenTrustedDomainByName" ||
+             symbol=="LsaSetTrustedDomainInformation" || symbol=="LsaSetTrustedDomainInfoByName" || symbol=="LsaDeleteTrustedDomain" || symbol=="LsaCreateTrustedDomainEx"){
+        // 信任網域物件：工作群組電腦沒有任何信任網域，也不是網域控制站。
+        // Query(Policy, Sid／Name, InformationClass 1～13, Buffer**) 需要 POLICY_VIEW_LOCAL_INFORMATION；Open(Policy, Name, DesiredAccess, Handle*)；
+        // Set(Policy, Sid／Name, InformationClass, Buffer)、Delete(Policy, Sid)、CreateEx(Policy, Info, AuthInfo, DesiredAccess, Handle*) 需要 POLICY_TRUST_ADMIN。
+        constexpr std::uint32_t object_name_not_found=0xc0000034U,directory_service_required=0xc00002b1U;
+        const bool query=symbol.starts_with("LsaQuery"),open=symbol.starts_with("LsaOpen"),create=symbol.starts_with("LsaCreate"),remove=symbol.starts_with("LsaDelete");
+        const bool by_name=symbol.ends_with("ByName");
+        if(const auto denied=policy(arg(0),query || open?view_local:0x8U))status=*denied;
+        else if(!arg(1) || ((query || open || create) && !arg(create?4:3)) || (!query && !open && !create && !remove && !arg(3)))status=status_invalid_parameter;
+        else if((query || (!open && !create && !remove)) && (u32(2)<1 || u32(2)>13))status=status_invalid_info_class;
+        else{
+            if(query || open || create)store_pointer(arg(create?4:3),0);
+            if(by_name || create)(void)read_string(arg(1)); // 驗證 LSA_UNICODE_STRING（CreateEx 的第一個欄位是 Name）
+            status=create?directory_service_required:object_name_not_found;
+        }
+    }else if(symbol=="LsaStorePrivateData" || symbol=="LsaRetrievePrivateData"){
+        // LsaStorePrivateData(Policy, KeyName, PrivateData｜NULL＝刪除) 需要 POLICY_CREATE_SECRET 0x20；
+        // LsaRetrievePrivateData(Policy, KeyName, PrivateData**) 需要 POLICY_GET_PRIVATE_INFORMATION 0x4，輸出以 LsaFreeMemory 釋放。
+        // 資料以沙箱的機器範圍資料保護金鑰加密後，存於沙箱登錄 HKLM\SECURITY\Policy 的值 x64arm_secret_<名稱>。
+        constexpr std::uint32_t object_name_not_found=0xc0000034U;const bool storing=symbol=="LsaStorePrivateData";
+        if(const auto denied=policy(arg(0),storing?0x20U:0x4U))status=*denied;
+        else if(!arg(1) || (!storing && !arg(2)))status=status_invalid_parameter;
+        else{
+            if(!storing)store_pointer(arg(2),0);
+            auto key=read_string(arg(1));if(key.empty() || key.size()>256)throw LsaStatus{status_invalid_parameter};
+            for(auto& c:key)if(c>=u'A' && c<=u'Z')c=static_cast<char16_t>(c+32);
+            const auto value_name=u"x64arm_secret_"+key;const auto existing=read_policy(value_name);
+            if(storing && !arg(2)){if(!existing)status=object_name_not_found;else write_policy({{value_name,RegistryValue{}}});}
+            else if(storing){
+                const auto length=memory.load(GuestAddress{arg(2)},16),buffer=memory.load(GuestAddress{arg(2)+(x86_?4U:8U)},bits);
+                if(length && !buffer)throw LsaStatus{status_invalid_parameter};
+                std::vector<std::uint8_t> plain(static_cast<std::size_t>(length));if(length)memory.read(GuestAddress{buffer},plain);
+                try{write_policy({{value_name,RegistryValue{3,protect_sandbox_data(private_key_context(),plain,u"LSA private data",true),value_name}}});}
+                catch(const DataProtectionError&){status=status_unsuccessful;}
+            }else if(!existing)status=object_name_not_found;
+            else{
+                try{
+                    const auto plain=unprotect_sandbox_data(private_key_context(),existing->bytes).bytes;if(plain.size()>0xfffeU)throw LsaStatus{status_unsuccessful};
+                    Block block;block.reserve(string_size,unit);block.set(0,plain.size(),2);block.set(2,plain.size(),2);
+                    if(!plain.empty())block.pointers.push_back({x86_?4U:8U,data(block,plain)});
+                    store_pointer(arg(2),commit(block));
+                }catch(const DataProtectionError&){status=status_unsuccessful;}
+            }
+        }
     }else status=status_not_implemented;
     }catch(const LsaStatus& failure){status=failure.code;}catch(const SecurityDescriptorError&){status=status_invalid_parameter;}catch(const MemoryFault&){status=0xc0000005U;}catch(const std::bad_alloc&){status=status_no_memory;}
     // Audit* 回傳 BOOLEAN 並設定 LastError；例外對應：記憶體存取錯誤 998、記憶體不足 8、參數錯誤 87、其他 1。

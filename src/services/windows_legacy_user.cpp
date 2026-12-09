@@ -2,6 +2,7 @@
 #include "gui_message_contract.hpp"
 #include "shared_window_order.hpp"
 #include "service_callback_task.hpp"
+#include "windows_wmf.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_geometry.hpp"
 #include "gui_paint_region.hpp"

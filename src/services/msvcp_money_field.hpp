@@ -3,7 +3,7 @@
 namespace x64arm::msvcp_money {
 template<class Word> struct Field {
     Word source,size,trailing,digits;
-    Word version,kind,ios,fill,negative,stream,failed;
+    Word version,kind,ios,fill,negative,stream,failed,zero;
     volatile Word built;
     alignas(Word) unsigned char strings[6][40];
 };

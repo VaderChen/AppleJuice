@@ -1,5 +1,8 @@
 #include "../services/iphelper_legacy.hpp"
 #include "x64arm/startup_profile.hpp"
+#include <cstdlib>
+#include <set>
+#include <string_view>
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cstring>
@@ -215,6 +218,7 @@ bool capture_metadata(NetworkConfiguration& config,bool* dns_captured){
         Owned global(copy(store,snapshot,"Setup:/Network/Global/IPv4"));
         const auto order=field(global.value,kSCPropNetServiceOrder);
         std::map<std::string,CFIndex> service_ranks,interface_ranks;
+        std::set<std::string> hidden_devices,visible_devices;
         if(order && CFGetTypeID(order)==CFArrayGetTypeID()){
             const auto ids=static_cast<CFArrayRef>(order);
             for(CFIndex j=0;j<CFArrayGetCount(ids);++j)service_ranks.emplace(string(CFArrayGetValueAtIndex(ids,j)),j);
@@ -225,6 +229,11 @@ bool capture_metadata(NetworkConfiguration& config,bool* dns_captured){
             const auto state=std::string("State:")+prefix.substr(6);
             Owned settings(copy(store,snapshot,prefix+"/IPv4")),link(copy(store,snapshot,link_key)),active(copy(store,snapshot,state+"/IPv4"));
             auto device=string(field(active.value,kSCPropInterfaceName));if(device.empty())device=string(field(link.value,kSCPropNetInterfaceDeviceName));
+            if(!device.empty()){
+                const auto hidden=field(link.value,CFSTR("HiddenConfiguration"));
+                if(hidden && CFGetTypeID(hidden)==CFBooleanGetTypeID() && CFBooleanGetValue(static_cast<CFBooleanRef>(hidden)))hidden_devices.insert(device);
+                else visible_devices.insert(device);
+            }
             const auto item=std::find_if(config.interfaces.begin(),config.interfaces.end(),[&](const auto& value){return value.name==device;});
             if(item==config.interfaces.end())continue;
             if(const auto rank=service_ranks.find(id);rank!=service_ranks.end()){
@@ -250,6 +259,13 @@ bool capture_metadata(NetworkConfiguration& config,bool* dns_captured){
                 if(const auto end=config.scope_id.find('\0');end!=config.scope_id.npos)config.scope_id.resize(end);
             }
         }
+        // macOS 標為 HiddenConfiguration 的服務（iPad／iPhone USB 等裝置的私有連結）不顯示給使用者，也不列入系統的網路介面清單；
+        // 只有自行指定的連結本機位址、沒有路由器。照實回報成「已連線但沒有可用位址的網卡」時，等 DHCP 完成才連線的程式
+        //（Steam 登入每次多等 10 秒才逾時）會把它當成尚未就緒的網路。這類介面沒有路由器時不當成客體網卡；
+        // 有預設路由（例如經由該裝置上網）仍照常回報。X64ARM_NETWORK_HIDDEN_SERVICES=1 恢復回報。
+        static const bool report_hidden=[] {const auto* value=std::getenv("X64ARM_NETWORK_HIDDEN_SERVICES");return value && std::string_view(value)=="1";}();
+        if(!report_hidden)std::erase_if(config.interfaces,[&](const NetworkInterface& item){
+            return hidden_devices.contains(item.name) && !visible_devices.contains(item.name) && item.gateways.empty() && item.ipv6_gateways.empty();});
         if(!interface_ranks.empty()){
             // 多個服務可共用同一介面；未配置服務優先序的介面沿用快照順序。
             const auto rank=[&](const NetworkInterface& item){

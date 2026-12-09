@@ -53,6 +53,7 @@ std::span<const WindowsServiceDescriptor> volume_service_descriptors() {
         {"kernel32.dll","FindFirstVolumeMountPointA",3},{"kernel32.dll","FindFirstVolumeMountPointW",3},
         {"kernel32.dll","FindNextVolumeMountPointA",3},{"kernel32.dll","FindNextVolumeMountPointW",3},
         {"kernel32.dll","FindVolumeClose",1},{"kernel32.dll","FindVolumeMountPointClose",1},
+        {"kernel32.dll","DefineDosDeviceA",3,0,0,1},{"kernel32.dll","DefineDosDeviceW",3,0,0,1},
         {"kernel32.dll","QueryDosDeviceA",3},{"kernel32.dll","QueryDosDeviceW",3},{"kernel32.dll", "GetLogicalDrives", 0},
         {"kernel32.dll", "GetLogicalDriveStringsA", 2}, {"kernel32.dll", "GetLogicalDriveStringsW", 2},
         {"kernel32.dll", "GetDriveTypeA", 1}, {"kernel32.dll", "GetDriveTypeW", 1},
@@ -276,6 +277,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_volume(GuestState& state, G
         return invoke_directory_notification(state,memory,service);
     } else if (symbol == "FindNextChangeNotification" || symbol == "FindCloseChangeNotification" || symbol == "ReadDirectoryChangesW" || symbol == "ReadDirectoryChangesExW") {
         return invoke_directory_notification(state,memory,service);
+    } else if(symbol.starts_with("DefineDosDevice")){
+        // (dwFlags, lpDeviceName, lpTargetPath)：DDD_RAW_TARGET_PATH 1、DDD_REMOVE_DEFINITION 2、DDD_EXACT_MATCH_ON_REMOVE 4、DDD_NO_BROADCAST_SYSTEM 8。
+        // 沙盒的磁碟機對應由啟動設定決定，執行期間不開放客體改寫：檢查旗標與名稱後，移除不存在的定義回 ERROR_FILE_NOT_FOUND，其餘回 ERROR_ACCESS_DENIED。
+        const auto flags=u32(0);result=0;
+        if(namespace_state.error)fail(namespace_state.error);
+        else if((flags&~0xfU) || !arg(1) || ((flags&4U) && !(flags&2U)) || (!(flags&2U) && !arg(2)))fail(87);
+        else{
+            auto device=utf8_to_utf16(text(1));if(!device.empty() && device.back()==u':' && device.size()==2 && device[0]>=u'a' && device[0]<=u'z')device[0]=static_cast<char16_t>(device[0]-32);
+            const bool drive=device.size()==2 && device[1]==u':' && device[0]>=u'A' && device[0]<=u'Z';
+            const bool defined=drive && namespace_state.drives.contains(static_cast<char>(device[0]));
+            if(device.empty())fail(87);else if((flags&2U) && !defined)fail(2);else fail(5);
+        }
     } else if(symbol.starts_with("QueryDosDevice")){
         std::u16string value;std::uint32_t error=0;
         if(namespace_state.error)error=namespace_state.error;

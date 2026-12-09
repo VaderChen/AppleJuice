@@ -1,4 +1,6 @@
 #include "x64arm/http.hpp"
+#include "x64arm/http_proxy_bypass.hpp"
+#include "x64arm/http_peer_certificate.hpp"
 #include "x64arm/resource_usage.hpp"
 #include "x64arm/tls_openssl.hpp"
 #include <curl/curl.h>
@@ -22,7 +24,36 @@
 
 namespace x64arm {
 namespace {
+struct PeerCertificates {std::mutex mutex;std::deque<std::pair<std::string,HttpPeerCertificate>> items;};
+PeerCertificates& peer_certificates(){static PeerCertificates store;return store;}
+std::string peer_key(std::string_view host,std::string_view port){std::string key(host);for(auto& c:key)if(c>='A' && c<='Z')c=static_cast<char>(c+32);key+=':';key+=port;return key;}
+}
+void remember_http_peer_certificate(std::string_view host,std::string_view port,HttpPeerCertificate certificate){
+    auto& store=peer_certificates();auto key=peer_key(host,port);const std::lock_guard lock(store.mutex);
+    std::erase_if(store.items,[&](const auto& item){return item.first==key;});
+    if(store.items.size()>=256)store.items.pop_front();
+    store.items.emplace_back(std::move(key),std::move(certificate));
+}
+std::optional<HttpPeerCertificate> http_peer_certificate(std::string_view host,std::string_view port){
+    auto& store=peer_certificates();const auto key=peer_key(host,port);const std::lock_guard lock(store.mutex);
+    for(const auto& item:store.items)if(item.first==key)return item.second;
+    return std::nullopt;
+}
+namespace {
 struct HttpError {std::uint32_t code;};
+// 傳輸結束後（連線仍由 curl 持有）從 TLS 工作階段取出伺服器憑證與連線參數。
+void capture_peer_certificate(CURL* curl,std::string_view host,std::string_view port){
+    curl_tlssessioninfo* session=nullptr;
+    if(curl_easy_getinfo(curl,CURLINFO_TLS_SSL_PTR,&session)!=CURLE_OK || !session || session->backend!=CURLSSLBACKEND_OPENSSL || !session->internals)return;
+    auto* ssl=static_cast<SSL*>(session->internals);
+    std::unique_ptr<X509,decltype(&X509_free)> peer(SSL_get1_peer_certificate(ssl),X509_free);if(!peer)return;
+    unsigned char* der=nullptr;const auto size=i2d_X509(peer.get(),&der);if(size<=0)return;
+    HttpPeerCertificate certificate;certificate.der.assign(der,der+size);OPENSSL_free(der);
+    if(const auto* version=SSL_get_version(ssl))certificate.protocol=version;
+    if(const auto* cipher=SSL_get_current_cipher(ssl)){if(const auto* name=SSL_CIPHER_get_name(cipher))certificate.cipher=name;certificate.strength=static_cast<std::uint32_t>(SSL_CIPHER_get_bits(cipher,nullptr));}
+    certificate.verified=SSL_get_verify_result(ssl)==X509_V_OK;
+    remember_http_peer_certificate(host,port,std::move(certificate));
+}
 // 憑證例外：libcurl 與 Schannel 使用同一份靜態 OpenSSL 與驗證回呼（tls_openssl.hpp）。
 // 這個連線的 HttpInput 掛在 curl 建立的 SSL_CTX 上，驗證回呼依它的 SECURITY_FLAG_IGNORE_* 決定例外。
 int http_input_index(){static const int index=SSL_CTX_get_ex_new_index(0,nullptr,nullptr,nullptr,nullptr);return index;}
@@ -46,25 +77,10 @@ Url parse_url(const std::string& text){
         std::unique_ptr<char,decltype(&curl_free)> owned(raw,curl_free);return lower(std::string(raw));};
     Url value{part(CURLUPART_SCHEME),part(CURLUPART_HOST),part(CURLUPART_PORT)};if(value.scheme!="http" && value.scheme!="https")throw HttpError{12006};return value;
 }
-std::vector<std::string> entries(std::string_view list){
-    std::vector<std::string> result;for(std::size_t i=0;i<list.size();){const auto begin=list.find_first_not_of(";, \t",i);if(begin==list.npos)break;
-        const auto end=list.find_first_of(";, \t",begin);result.emplace_back(list.substr(begin,end==list.npos?list.size()-begin:end-begin));if(end==list.npos)break;i=end+1;}return result;
-}
-bool wildcard(std::string_view pattern,std::string_view value){
-    std::size_t p=0,v=0,star=pattern.npos,retry=0;
-    while(v<value.size()){
-        if(p<pattern.size() && (pattern[p]=='?' || pattern[p]==value[v])){++p;++v;}
-        else if(p<pattern.size() && pattern[p]=='*'){star=p++;retry=v;}
-        else if(star!=pattern.npos){p=star+1;v=++retry;}
-        else return false;
-    }
-    while(p<pattern.size() && pattern[p]=='*')++p;return p==pattern.size();
-}
+// 略過清單的切分與比對在 http_proxy_bypass.hpp，與 WinINet 的 IsHostInProxyBypassList 共用。
+using http_proxy_bypass::entries;
 std::string proxy_for_url(const HttpInput& input,const Url& url){
-    for(auto pattern:entries(input.bypass)){
-        pattern=lower(std::move(pattern));if(pattern=="<local>" && url.host.find('.')==url.host.npos)return {};
-        if(wildcard(pattern,url.host) || wildcard(pattern,url.host+":"+url.port))return {};
-    }
+    if(http_proxy_bypass::matches(input.bypass,url.host,url.port))return {};
     std::string fallback;
     for(const auto& entry:entries(input.proxy)){
         const auto equal=entry.find('=');if(equal==entry.npos){if(fallback.empty())fallback=entry;}
@@ -574,6 +590,7 @@ std::shared_ptr<NativeHttp> start_native_http(HttpInput input){
                 const auto code=curl_easy_perform(curl);if(!state->result.error)state->result.error=curl_error(code);
                 long status=0;curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,&status);state->result.status=static_cast<std::uint32_t>(status);
                 char* effective=nullptr;curl_easy_getinfo(curl,CURLINFO_EFFECTIVE_URL,&effective);if(effective)state->result.effective_url=effective;
+                if(parsed.scheme=="https")capture_peer_certificate(curl,parsed.host,parsed.port);
                 if(std::getenv("X64ARM_TRACE_HTTP"))std::fprintf(stderr,"[http] pid=%d host=%s status=%ld error=%u response_bytes=%zu certificate_exceptions=%x\n",getpid(),parsed.host.c_str(),status,state->result.error,state->result.body.size(),input.certificate_exceptions);
                 if(state->result.error || !input.follow_redirects || !input.redirect_policy || (input.disabled_features&2U))break;char* next=nullptr;curl_easy_getinfo(curl,CURLINFO_REDIRECT_URL,&next);if(!next)break;
                 if(redirects>=input.max_redirects)throw HttpError{12156};previous_scheme=parsed.scheme;url=next;

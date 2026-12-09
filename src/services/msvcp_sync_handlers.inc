@@ -26,6 +26,51 @@ if(name.find("_Lockit@std@@")!=name.npos){
     return start("kernel32.dll","InitOnceExecuteOnce",{runtime_.msvcp_global_locks,resolve("internal-msvcp","GlobalLocksInit").value,runtime_.msvcp_global_locks,0});
 }
 if(service.family=="internal-msvcp" && name=="OnceComplete"){memory.store(GuestAddress{call(0)},32,2);return finish(0);}
+if((name=="_Once" && msvcp_sync::legacy_once_provider(service.family)) ||
+   (service.family=="internal-msvcp" && name=="LegacyOnce")){
+    const GuestAddress flag{call(0)};
+    const auto function=call(1);
+    memory.check(flag,4,Access::Write);
+    const auto wait=resolve("kernel32.dll","WaitOnAddress").value;
+    return nested_continuation(state,memory,"舊版 CRT 一次初始化",
+        [this,service,flag,function,wait](GuestState& saved,GuestMemory& mem)->service_callback::Task<std::optional<std::uint32_t>>{
+            using Atomic=GuestMemory::AtomicRmw;
+            GuestScratch snapshot(*this,mem,saved);
+            std::uint64_t compare=0;
+            for(;;){
+                const auto observed=mem.atomic_rmw(flag,32,Atomic::CompareExchange,1,0);
+                if(observed==0)break;
+                if(observed==2){
+                    WindowsCall(saved,mem,service).return_to(saved,0);
+                    co_return std::nullopt;
+                }
+                if(observed!=1)throw HostCallFault("舊版 CRT 一次初始化旗標無效");
+                if(!compare){
+                    compare=snapshot.allocate(4);
+                    if(!compare){
+                        throw_msvc_exception(saved,mem,service,MsvcExceptionKind::BadAlloc);
+                        co_return std::nullopt;
+                    }
+                    mem.store(GuestAddress{compare},32,1);
+                }
+                (void)co_await service_callback::call(wait,{flag.value,compare,4,UINT32_MAX});
+            }
+            // 客體回呼的非正常展開也歸還旗標，讓等待者可以重新取得初始化所有權。
+            struct Completion {
+                WindowsServices& self;GuestMemory& memory;GuestAddress flag;bool pending=true;
+                void publish(unsigned value){
+                    (void)memory.atomic_rmw(flag,32,Atomic::Exchange,value);
+                    pending=false;
+                    self.wake_address_waiters(memory,flag.value,false);
+                }
+                ~Completion(){if(pending){try{publish(0);}catch(...){}}}
+            } completion{*this,mem,flag};
+            (void)co_await service_callback::call_value(function,{});
+            completion.publish(2);
+            WindowsCall(saved,mem,service).return_to(saved,0);
+            co_return std::nullopt;
+        });
+}
 if(service.family=="internal-msvcp" && name=="ThreadRunner"){
     // _Thrd_create 的 __stdcall 執行緒進入點：binder｛cdecl int(*)(void*), 引數｝讀出後即釋放，函式回傳值即執行緒結束碼。
     const auto binder=call(0);const auto function=memory.load(GuestAddress{binder},bits),argument=memory.load(GuestAddress{binder+unit},bits);
@@ -46,23 +91,23 @@ if(service.family=="msvcp140.dll" && name.find("@Concurrency@@")!=name.npos){
     if(name.starts_with("?GetCurrentThreadId@platform@"))return finish(thread_identifier(threads_.current));
     // 沒有 WinRT 例外與 causality tracer 時，未處理錯誤回報與工作事件記錄在 Windows 桌面版本身就不做事。
     if(name.starts_with("?ReportUnhandledError@") || name.find("@_TaskEventLogger@")!=name.npos)return finish(0);
-    if(name.starts_with("?_ReportUnobservedException@")){start_callbacks(state,memory,{{resolve("crt","abort").value,{}}},Continuation::Return,0);return std::nullopt;}
+    if(name=="?_ReportUnobservedException@details@Concurrency@@YAXXZ"){
+        const auto base=crt_search::image_address(x86_);
+        const auto target=crt_search::frame_target(service.family,name);
+        state.rip=GuestAddress{base+runtime_.builtin_images.at(base).export_names.at(target)};
+        return std::nullopt;
+    }
+    // 無套件身分的桌面 STL 不指派 WinRT 內容，也不把 STA 標成 WinRT 非阻塞執行緒。
+    if(name.starts_with("?_Assign@_ContextCallback@") ||
+       name.starts_with("?_IsCurrentOriginSTA@_ContextCallback@") ||
+       name.starts_with("?_IsNonBlockingThread@_Task_impl_base@"))return finish(0);
     // 桌面 MTA 的物件內容不需要轉送；不擷取 IContextCallback，_CallInContext 直接在目前執行緒呼叫。
     if(name.starts_with("?_Capture@_ContextCallback@")){memory.store(GuestAddress{self},bits,0);return finish(0);}
     if(name.starts_with("?_Reset@_ContextCallback@")){
         const auto context=memory.load(GuestAddress{self},bits);if(!context || context==1)return finish(0);
         start_callbacks(state,memory,{{memory.load(GuestAddress{memory.load(GuestAddress{context},bits)+2*unit},bits),{context}}},Continuation::Return,0);return std::nullopt;
     }
-    if(name.starts_with("?_CallInContext@_ContextCallback@")){
-        // std::function<void()> 以值傳遞（x64 指向暫存複本，被呼叫端解構）：impl 位於第 8 個指標槽；_Do_call 為虛擬表 2、_Delete_this 為 4。
-        const auto context=memory.load(GuestAddress{self},bits);
-        if(context && context!=1)throw HostCallFault("PPL _CallInContext 不支援已擷取的 COM 內容");
-        const auto function=call(1),impl=memory.load(GuestAddress{function+7*unit},bits);
-        if(!impl)throw HostCallFault("PPL _CallInContext 收到空的 std::function");
-        const auto table=memory.load(GuestAddress{impl},bits);
-        start_callbacks(state,memory,{{memory.load(GuestAddress{table+2*unit},bits),{impl}},{memory.load(GuestAddress{table+4*unit},bits),{impl,impl!=function?1U:0U}}},Continuation::Return,0);
-        return std::nullopt;
-    }
+    if(name.starts_with("?_CallInContext@_ContextCallback@"))return invoke_msvcp100(state,memory,service);
     if(name.starts_with("?_Schedule_chore@")){
         memory.check(GuestAddress{call(0)},unit*3,Access::Write);
         return start("kernel32.dll","CreateThreadpoolWork",{resolve("internal-msvcp","TaskSchedulerCallback").value,call(0),0});
@@ -94,7 +139,14 @@ if(service.family=="msvcp140.dll" && name.find("@Concurrency@@")!=name.npos){
         memory.store(GuestAddress{call(0)},bits,0);return start("kernel32.dll","CloseThreadpoolWork",{work});
     }
 }
-if(service.family=="msvcp140.dll" || service.family=="msvcp110.dll" || service.family=="msvcp120.dll"){
+if(service.family=="msvcp140.dll" || service.family=="msvcp_win.dll" || service.family=="msvcp110.dll" || service.family=="msvcp120.dll"){
+    const bool desktop_vc14=service.family=="msvcp140.dll";
+    if(name=="__set_stl_sync_api_mode"){
+        const auto mode=static_cast<std::uint32_t>(call(0));
+        // Windows 隨附的 STL 固定使用 SRW，這個入口仍須接受舊程式的呼叫。
+        if(desktop_vc14)msvcp_sync::modes(*msvcp100_).select(mode);
+        return finish(0);
+    }
     // x64：讓出／睡眠直接尾跳到 kernel32 的 SwitchToThread／Sleep（返回位址與影子空間沿用呼叫端），由該服務自行返回，
     // 不經客體回呼與回呼返回邊界（平行模式每次各多一次全停；電馭判客 Benchmark 每秒數百次）。x86 的 cdecl 與 stdcall
     // 堆疊清理不同，沿用回呼。
@@ -201,6 +253,23 @@ if(service.family=="msvcp140.dll" || service.family=="msvcp110.dll" || service.f
         start_callbacks(state,memory,std::move(steps),Continuation::Return,0);return std::nullopt;
     }
     const bool legacy_handles=msvcp_sync::indirect_handles(service.family);
+    using Backend=msvcp_sync::MutexBackend;
+    auto& sync_modes=msvcp_sync::modes(*msvcp100_);
+    const auto backend_of=[&](std::uint64_t mutex){
+        return legacy_handles?Backend::Srw:sync_modes.backend(mutex);
+    };
+    const auto initialize_mutex=[&](std::uint64_t mutex,std::uint32_t type,Backend backend){
+        const auto owner=mutex+(x86_?40U:72U);
+        if(!legacy_handles)sync_modes.assign(mutex,backend);
+        memory.store(GuestAddress{mutex},32,type);
+        memory.store(GuestAddress{mutex+unit},bits,0);
+        msvcp_sync::set_concrt_owner(memory,mutex,unit,backend,0);
+        memory.store(GuestAddress{owner},32,UINT32_MAX);
+        memory.store(GuestAddress{owner+4},32,0);
+    };
+    const auto release_symbol=[](Backend backend){
+        return backend==Backend::CriticalSection?"LeaveCriticalSection":"ReleaseSRWLockExclusive";
+    };
     const auto sync_address=[&](unsigned index){
         const auto argument=call(index);
         return legacy_handles?msvcp_sync::legacy_objects(*msvcp100_).address(memory,argument,bits):argument;
@@ -224,7 +293,10 @@ if(service.family=="msvcp140.dll" || service.family=="msvcp110.dll" || service.f
             if(count>1)memory.store(GuestAddress{owner+4},32,count-1);
             else {
                 memory.store(GuestAddress{owner},32,UINT32_MAX);memory.store(GuestAddress{owner+4},32,0);
-                steps.push_back({resolve("kernel32.dll","ReleaseSRWLockExclusive").value,{entry[2]+unit*2}});
+                const auto backend=backend_of(entry[2]);
+                msvcp_sync::set_concrt_owner(memory,entry[2],unit,backend,0);
+                steps.push_back({resolve("kernel32.dll",release_symbol(backend)).value,
+                                 {msvcp_sync::mutex_primitive(entry[2],unit,backend)}});
             }
             steps.push_back({resolve("kernel32.dll","WakeAllConditionVariable").value,{entry[1]+unit}});
             return true;
@@ -233,12 +305,20 @@ if(service.family=="msvcp140.dll" || service.family=="msvcp110.dll" || service.f
         start_callbacks(state,memory,std::move(steps),Continuation::Return,0);return std::nullopt;
     }
     if(name=="_Mtx_init" || name=="_Cnd_init"){
-        // 配置版與 *_init_in_situ 使用相同物件佈局；SRW／條件變數字組為 0 即初始狀態。
+        // 配置版與 *_init_in_situ 共用佈局。Vista 模式的原生臨界區段初始化完成後才發布指標。
         const bool creating_mutex=name=="_Mtx_init";const auto size=creating_mutex?(x86_?48U:80U):(x86_?40U:72U);
         memory.check(GuestAddress{call(0)},unit,Access::Write);
+        memory.store(GuestAddress{call(0)},bits,0);
         const auto object=allocate_heap(memory,size);if(!object)return finish(1);
         memory.write(GuestAddress{object},std::vector<std::uint8_t>(size));
-        if(creating_mutex){memory.store(GuestAddress{object},32,call(1));memory.store(GuestAddress{object+(x86_?40U:72U)},32,UINT32_MAX);}
+        if(creating_mutex){
+            const auto backend=desktop_vc14?sync_modes.selected():Backend::Srw;
+            initialize_mutex(object,static_cast<std::uint32_t>(call(1)),backend);
+            if(backend==Backend::CriticalSection){
+                op.arguments[0]=object;op.arguments[1]=call(0);op.information=static_cast<std::uint64_t>(backend);
+                return start("kernel32.dll","InitializeCriticalSectionAndSpinCount",{object+unit*2,4000});
+            }
+        }
         if(legacy_handles)msvcp_sync::legacy_objects(*msvcp100_).insert(object);
         memory.store(GuestAddress{call(0)},bits,object);return finish(0);
     }
@@ -249,8 +329,14 @@ if(service.family=="msvcp140.dll" || service.family=="msvcp110.dll" || service.f
         if(const auto object=sync_address(0)){
             if(legacy_handles)msvcp_sync::legacy_objects(*msvcp100_).erase(object);
             if(name=="_Mtx_destroy"){
+                const auto backend=backend_of(object);
+                if(backend==Backend::CriticalSection){
+                    op.arguments[0]=object;op.information=static_cast<std::uint64_t>(backend);
+                    return start("kernel32.dll","DeleteCriticalSection",{object+unit*2});
+                }
                 if(memory.load(GuestAddress{object+(x86_?44U:76U)},32))busy_destroy();
-                else runtime_.slim_locks.erase(object+unit*2);
+                else runtime_.slim_locks.erase(msvcp_sync::mutex_primitive(object,unit,backend));
+                if(!legacy_handles)sync_modes.forget(object);
             }
             (void)free_heap(memory,object,state);
         }
@@ -259,22 +345,30 @@ if(service.family=="msvcp140.dll" || service.family=="msvcp110.dll" || service.f
     const bool mutex=name.starts_with("_Mtx_");
     const auto address=name.ends_with("_in_situ")?call(0):sync_address(0);
     op.arguments[0]=address;
-    const auto owner=address+(x86_?40U:72U),lock=address+unit*2;
+    const auto backend=mutex?backend_of(address):Backend::Srw;
+    const auto owner=address+(x86_?40U:72U),lock=msvcp_sync::mutex_primitive(address,unit,backend);
+    op.information=static_cast<std::uint64_t>(backend);
     memory.check(GuestAddress{address},mutex?(x86_?48U:80U):(x86_?40U:72U),Access::Write);
     if(name.ends_with("init_in_situ")){
         if(mutex){
-            memory.store(GuestAddress{address},32,call(1));
-            memory.store(GuestAddress{address+unit},bits,0);
-            memory.store(GuestAddress{owner},32,UINT32_MAX);
-            memory.store(GuestAddress{owner+4},32,0);
+            const auto selected=desktop_vc14?sync_modes.selected():Backend::Srw;
+            initialize_mutex(address,static_cast<std::uint32_t>(call(1)),selected);
+            op.information=static_cast<std::uint64_t>(selected);
+            const auto primitive=msvcp_sync::mutex_primitive(address,unit,selected);
+            if(selected==Backend::CriticalSection)
+                return start("kernel32.dll","InitializeCriticalSectionAndSpinCount",{primitive,4000});
+            return start("kernel32.dll","InitializeSRWLock",{primitive});
         }else memory.store(GuestAddress{address},bits,0);
-        return start("kernel32.dll",mutex?"InitializeSRWLock":"InitializeConditionVariable",
-                     {mutex?lock:address+unit});
+        return start("kernel32.dll","InitializeConditionVariable",{address+unit});
     }
     if(name.ends_with("destroy_in_situ")){
         if(mutex){
             if(memory.load(GuestAddress{owner+4},32))busy_destroy();
-            else runtime_.slim_locks.erase(lock);
+            else{
+                if(backend==Backend::CriticalSection)return start("kernel32.dll","DeleteCriticalSection",{lock});
+                runtime_.slim_locks.erase(lock);
+                if(!legacy_handles)sync_modes.forget(address);
+            }
         }
         // 條件變數沒有獨立配置；STL 的原位解構器本身不修改儲存區。
         return finish(0);
@@ -299,6 +393,11 @@ if(service.family=="msvcp140.dll" || service.family=="msvcp110.dll" || service.f
                 if((!plain && !(type&0x100U)) || count==INT32_MAX)return finish(timed?2:3);
                 memory.store(GuestAddress{owner+4},32,count+1);return finish(0);
             }
+            if(backend==Backend::CriticalSection){
+                if(timed && timeout==UINT32_MAX)op.allocation=1;
+                return start("kernel32.dll",name=="_Mtx_lock" || op.allocation?
+                             "EnterCriticalSection":"TryEnterCriticalSection",{lock});
+            }
             if(timed){
                 op.attributes=timeout==0xfffffffeU;
                 return start("internal-sync","TryAcquireSRWLockExclusiveFor",{lock,timeout});
@@ -309,7 +408,8 @@ if(service.family=="msvcp140.dll" || service.family=="msvcp110.dll" || service.f
         memory.store(GuestAddress{owner+4},32,count-1);
         if(count>1)return finish(0);
         memory.store(GuestAddress{owner},32,UINT32_MAX);
-        return start("kernel32.dll","ReleaseSRWLockExclusive",{lock});
+        msvcp_sync::set_concrt_owner(memory,address,unit,backend,0);
+        return start("kernel32.dll",release_symbol(backend),{lock});
     }
     if(name=="_Cnd_wait" || name=="_Cnd_timedwait"){
         const auto mtx=sync_address(1);
@@ -320,7 +420,13 @@ if(service.family=="msvcp140.dll" || service.family=="msvcp110.dll" || service.f
             throw HostCallFault("MSVC 條件變數必須搭配只取得一次的 mutex");
         memory.store(GuestAddress{mtx_owner},32,UINT32_MAX);
         memory.store(GuestAddress{mtx_owner+4},32,0);
-        return start("kernel32.dll","SleepConditionVariableSRW",{address+unit,mtx+unit*2,name=="_Cnd_timedwait"?milliseconds_until(call(2)):UINT32_MAX,0});
+        const auto mtx_backend=backend_of(mtx);
+        op.information=static_cast<std::uint64_t>(mtx_backend);
+        msvcp_sync::set_concrt_owner(memory,mtx,unit,mtx_backend,0);
+        const auto primitive=msvcp_sync::mutex_primitive(mtx,unit,mtx_backend);
+        const auto timeout=name=="_Cnd_timedwait"?milliseconds_until(call(2)):UINT32_MAX;
+        if(mtx_backend==Backend::CriticalSection)return start("kernel32.dll","SleepConditionVariableCS",{address+unit,primitive,timeout});
+        return start("kernel32.dll","SleepConditionVariableSRW",{address+unit,primitive,timeout,0});
     }
     return start("kernel32.dll",name=="_Cnd_signal"?"WakeConditionVariable":"WakeAllConditionVariable",{address+unit});
 }

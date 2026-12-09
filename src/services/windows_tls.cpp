@@ -183,6 +183,10 @@ std::span<const WindowsServiceDescriptor> tls_service_descriptors() {
         {"secur32.dll","QueryContextAttributesExA",4,0,0,0xa},{"secur32.dll","QueryContextAttributesExW",4,0,0,0xa},
         {"secur32.dll","SetContextAttributesA",4,0,0,0xa},{"secur32.dll","SetContextAttributesW",4,0,0,0xa},
         {"secur32.dll","EncryptMessage",4},{"secur32.dll","DecryptMessage",4},{"secur32.dll","ApplyControlToken",2},
+        {"secur32.dll","MakeSignature",4,0,0,0xa},{"secur32.dll","VerifySignature",4,0,0,4},{"secur32.dll","ImpersonateSecurityContext",1},{"secur32.dll","RevertSecurityContext",1},
+        {"secur32.dll","QuerySecurityContextToken",2},{"secur32.dll","ExportSecurityContext",4,0,0,2},{"secur32.dll","ImportSecurityContextA",4},{"secur32.dll","ImportSecurityContextW",4},
+        {"secur32.dll","AddCredentialsA",8,0,0,8},{"secur32.dll","AddCredentialsW",8,0,0,8},{"secur32.dll","AddSecurityPackageA",2},{"secur32.dll","AddSecurityPackageW",2},
+        {"secur32.dll","DeleteSecurityPackageA",1},{"secur32.dll","DeleteSecurityPackageW",1},
         {"secur32.dll","InitSecurityInterfaceW",0},{"secur32.dll","InitSecurityInterfaceA",0},
         {"secur32.dll","QueryCredentialsAttributesA",3,0,0,0x2},{"secur32.dll","QueryCredentialsAttributesW",3,0,0,0x2},
         {"sspicli.dll","QueryCredentialsAttributesExA",4,0,0,0xa},{"sspicli.dll","QueryCredentialsAttributesExW",4,0,0,0xa},
@@ -345,6 +349,35 @@ std::optional<std::uint32_t> WindowsServices::invoke_tls(GuestState& state,Guest
                 memory.store(GuestAddress{arg(5)},bits,blob);memory.store(GuestAddress{arg(6)},32,secret.size());return finish(ok);
             }
         }catch(const MemoryFault&){return finish(bad_parameter);}catch(const SspiBadInput&){return finish(bad_parameter);}
+    }
+    if(symbol=="MakeSignature" || symbol=="VerifySignature" || symbol=="ImpersonateSecurityContext" || symbol=="RevertSecurityContext" || symbol=="QuerySecurityContextToken" ||
+       symbol=="ExportSecurityContext" || symbol.starts_with("ImportSecurityContext") || symbol.starts_with("AddCredentials") || symbol.starts_with("AddSecurityPackage") ||
+       symbol.starts_with("DeleteSecurityPackage")){
+        const auto finish=[&](std::uint32_t code){arg.return_to(state,code);return std::optional<std::uint32_t>{};};
+        const unsigned unit=x86_?4U:8U;const auto width=static_cast<std::uint8_t>(unit*8);
+        try{
+            if(symbol.starts_with("AddSecurityPackage")){
+                // (pszPackageName, pOptions)：已內建的套件回 SEC_E_OK；沙盒不載入其他 SSP DLL（SEC_E_SECPKG_NOT_FOUND）。
+                if(!arg(0))return finish(0x8009035d);auto package=text(0);for(auto& c:package)if(c>='A' && c<='Z')c=static_cast<char>(c+32);
+                return finish(package_name(package) || package=="wdigest" || package=="digest"?0U:0x80090305U);
+            }
+            // DeleteSecurityPackage 在 Windows 上即為不支援；AddCredentials 與安全內容的匯入沒有任何內建套件提供。
+            if(symbol.starts_with("DeleteSecurityPackage") || symbol.starts_with("AddCredentials"))return finish(unsupported);
+            if(symbol.starts_with("ImportSecurityContext")){
+                // (pszPackage, pPackedContext, Token, phContext)
+                if(!arg(1) || !arg(3))return finish(0x8009035d);memory.check(GuestAddress{arg(3)},2*unit,Access::Write);return finish(unsupported);
+            }
+            // 其餘第一個參數是 PCtxtHandle：必須是存活的 Schannel 或 Digest 安全內容。
+            if(!arg(0))return finish(invalid);
+            const bool digest=memory.load(GuestAddress{arg(0)+unit},width)==(x86_?static_cast<std::uint32_t>(sspi_digest::cookie):sspi_digest::cookie);
+            if(!digest && !tls.sessions.contains(read_handle(memory,arg(0))))return finish(invalid);
+            if(symbol=="QuerySecurityContextToken"){if(!arg(1))return finish(0x8009035d);memory.check(GuestAddress{arg(1)},unit,Access::Write);memory.store(GuestAddress{arg(1)},width,0);}
+            if(symbol=="ExportSecurityContext"){if(!arg(2))return finish(0x8009035d);memory.check(GuestAddress{arg(2)},2*unit,Access::Write);if(arg(3)){memory.check(GuestAddress{arg(3)},unit,Access::Write);memory.store(GuestAddress{arg(3)},width,0);}}
+            // 模擬用戶端需要伺服端內容對應到 Windows 帳戶；兩個內建套件都沒有帳戶對應（SEC_E_NO_IMPERSONATION）。
+            if(symbol=="ImpersonateSecurityContext" || symbol=="RevertSecurityContext" || symbol=="QuerySecurityContextToken")return finish(0x8009030b);
+            // Schannel 不提供 MakeSignature／VerifySignature 與內容匯出；Digest 的訊息簽章（qop=auth-int）尚未實作。
+            return finish(unsupported);
+        }catch(const MemoryFault&){return finish(invalid);}
     }
     if(symbol=="CompleteAuthToken" || symbol.starts_with("QuerySecurityPackageInfo") || symbol.starts_with("EnumerateSecurityPackages"))return invoke_digest(state,memory,service);
     if(symbol.starts_with("AcquireCredentialsHandle")){

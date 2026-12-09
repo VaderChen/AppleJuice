@@ -3,6 +3,7 @@
 #include "x64arm/unicode.hpp"
 #include "xaudio_interfaces.hpp"
 #include "shell_link_activation.hpp"
+#include "ole_package_class.h"
 #include <algorithm>
 
 namespace x64arm {
@@ -10,7 +11,9 @@ namespace {
 constexpr std::uint32_t invalid=0x80070057U,pointer_error=0x80004003U,no_memory=0x8007000eU;
 constexpr std::uint32_t not_initialized=0x800401f0U,class_not_registered=0x80040154U,no_interface=0x80004002U;
 enum Phase : unsigned { Load,FindFactory,GetFactory,QueryFactory,Activate,ReleaseFactory,FindUnload=10,CanUnload,FreeModule };
+enum FactoryOperation : unsigned { GetWinrtFactory,CreateWinrtInstance,GetClassFactory,CreateClassInstance,CreateOleDataCache,CreateEmbeddingHandler };
 constexpr unsigned operation_size=160,header_offset=96,class_offset=160;
+constexpr WindowsGuid ole_cache_factory_guid=X64ARM_OLE_CACHE_FACTORY_GUID;
 std::u16string fold(std::u16string value){for(auto& c:value)if(c>=u'A' && c<=u'Z')c=static_cast<char16_t>(c+32);return value;}
 std::uint32_t hresult(std::uint32_t error){return error?0x80070000U|(error&65535U):0x80004005U;}
 std::uint64_t method(const GuestMemory& memory,std::uint64_t object,unsigned slot){
@@ -69,7 +72,9 @@ static const char16_t* builtin_winrt_module(std::u16string_view class_name){
 }
 std::optional<std::uint32_t> WindowsServices::invoke_winrt_activation(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const bool activate=service.symbol=="RoActivateInstance";
-    const auto output=arg(activate?1:2);const std::uint8_t bits=x86_?32:64;
+    const bool create_cache=service.symbol=="CreateDataCache";
+    const bool embedding=service.symbol=="OleCreateEmbeddingHelper",handler=embedding || service.symbol=="OleCreateDefaultHandler";
+    const auto output=arg(embedding?5:(create_cache || handler)?3:activate?1:2);const std::uint8_t bits=x86_?32:64;
     // 診斷：X64ARM_TRACE_WINRT_ACTIVATION=1 列出類別名稱與立即結果（不關閉常駐路徑；載入 DLL 後的工廠結果另由客體回呼完成）。
     static const bool trace_activation=std::getenv("X64ARM_TRACE_WINRT_ACTIVATION")!=nullptr;
     std::u16string traced_class;
@@ -78,8 +83,35 @@ std::optional<std::uint32_t> WindowsServices::invoke_winrt_activation(GuestState
         arg.return_to(state,value);return std::optional<std::uint32_t>{};};
     std::uint64_t scratch=0;
     try{
-        if(!output || (!activate && !arg(1)))return done(pointer_error);
+        if(!output || (!handler && !create_cache && !activate && !arg(1)))return done(pointer_error);
         memory.store(GuestAddress{output},bits,0);
+        if(create_cache || handler){
+            const auto clsid=arg(handler?0:1),outer=arg(handler?1:0),iid=arg(embedding?4:2);
+            if(!clsid || !iid)return done(invalid);
+            WindowsGuid requested{};
+            memory.read(GuestAddress{iid},requested);
+            if(outer && requested!=ole_standard_guid(0))return done(0x80040110U); // CLASS_E_NOAGGREGATION
+            const auto path=utf16_bytes(u"C:\\Windows\\System32\\packager.dll");
+            const auto path_offset=operation_size+(handler?32U:16U);
+            scratch=allocate_heap(memory,path_offset+path.size());
+            if(!scratch)return done(no_memory);
+            memory.fill(GuestAddress{scratch},0,path_offset);
+            memory.store(GuestAddress{scratch+4},32,handler?CreateEmbeddingHandler:CreateOleDataCache);
+            memory.store(GuestAddress{scratch+40},64,output);
+            memory.store(GuestAddress{scratch+48},64,scratch+path_offset);
+            memory.store(GuestAddress{scratch+56},64,outer);
+            memory.write(GuestAddress{scratch+64},requested);
+            memory.write(GuestAddress{scratch+96},ole_cache_factory_guid);
+            memory.write(GuestAddress{scratch+112},ole_cache_factory_guid);
+            memory.write(GuestAddress{scratch+128},std::array<std::uint8_t,18>{'D','l','l','G','e','t','C','l','a','s','s','O','b','j','e','c','t',0});
+            memory.move(GuestAddress{scratch+class_offset},GuestAddress{clsid},16);
+            if(embedding){
+                memory.store(GuestAddress{scratch+class_offset+16},64,arg(3));
+                memory.store(GuestAddress{scratch+class_offset+24},32,arg(2));
+            }
+            memory.write(GuestAddress{scratch+path_offset},path);
+            return start_activation_module(state,memory,scratch);
+        }
         auto apartment=com_apartment(threads_.current);if(!apartment && mta_alive())apartment=0;if(!apartment)return done(not_initialized);
         const auto class_name=winrt_string_content(memory,arg(0));
         if(trace_activation)traced_class=class_name;
@@ -180,6 +212,16 @@ bool WindowsServices::begin_inproc_com(GuestState& state,GuestMemory& memory,con
             threading=u"both";
             path_type=1;
         }
+        constexpr auto package_id=ole_standard_guid(X64ARM_OLE_PACKAGE_CLASS);
+        const bool picture=clsid==ole_standard_guid(X64ARM_OLE_STATIC_WMF_CLASS) ||
+            clsid==ole_standard_guid(X64ARM_OLE_STATIC_DIB_CLASS) ||
+            clsid==ole_standard_guid(X64ARM_OLE_STATIC_EMF_CLASS);
+        const bool link=clsid==ole_standard_guid(X64ARM_OLE_LINK_CLASS);
+        if(!path_type && (clsid==package_id || picture || link)){
+            path=u"C:\\Windows\\System32\\packager.dll";
+            threading=picture || link?u"both":u"apartment";
+            path_type=1;
+        }
         if(!path_type)return false; // 未登錄時繼續原有內建 COM 工廠。
         if(path.empty())return done(class_not_registered);
         // 未初始化 COM 的執行緒在 MTA 存在時屬於隱含 MTA（CoIncrementMTAUsage 或其他 MTA 執行緒），可直接啟用元件。
@@ -229,14 +271,20 @@ std::optional<std::uint32_t> WindowsServices::resume_winrt_operation(GuestState&
     }
     if(phase==FindFactory){
         if(!value)return finish(read(4,32)>=2?0x800401f9U:hresult(last_error_));put(80,0,bits);
-        if(read(4,32)>=2)return call(GetFactory,value,{scratch+96,scratch+(read(4,32)==3?112:64),scratch+80});
+        if(read(4,32)>=GetClassFactory)
+            return call(GetFactory,value,{scratch+96,scratch+(read(4,32)==GetClassFactory?64:112),scratch+80});
         return call(GetFactory,value,{scratch+header_offset,scratch+80});
     }
     if(phase==GetFactory){
         if(static_cast<std::uint32_t>(value)&0x80000000U)return finish(static_cast<std::uint32_t>(value));
         const auto factory=read(80,bits);if(!factory)return finish(no_interface);put(24,factory);put(88,0,bits);
-        if(read(4,32)==2){memory.store(GuestAddress{read(40)},bits,factory);return finish(0);}
-        if(read(4,32)==3)return call(Activate,method(memory,factory,3),{factory,read(56),scratch+64,scratch+88});
+        if(read(4,32)==GetClassFactory){memory.store(GuestAddress{read(40)},bits,factory);return finish(0);}
+        if(read(4,32)==CreateClassInstance)return call(Activate,method(memory,factory,3),{factory,read(56),scratch+64,scratch+88});
+        if(read(4,32)==CreateOleDataCache)
+            return call(Activate,method(memory,factory,3),{factory,read(56),scratch+operation_size,scratch+64,scratch+88});
+        if(read(4,32)==CreateEmbeddingHandler)
+            return call(Activate,method(memory,factory,4),{factory,read(56),scratch+class_offset,read(class_offset+24,32),
+                read(class_offset+16),scratch+64,scratch+88});
         if(read(4,32))return call(Activate,method(memory,factory,6),{factory,scratch+88});
         return call(QueryFactory,method(memory,factory,0),{factory,scratch+64,scratch+88});
     }

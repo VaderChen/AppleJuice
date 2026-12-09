@@ -1,4 +1,5 @@
 #pragma once
+#include "msvcp_money_ids.hpp"
 #include "msvcp_lockit_exports.hpp"
 #include "msvcp_position_cells.hpp"
 #include "x64arm/windows_abi.hpp"
@@ -153,6 +154,10 @@ inline std::span<const Constant> module_constants(std::string_view library){
             if(found==indexed.end())throw std::logic_error("MSVCP 數值資料缺少實作："+std::string(row.name));
             result[row.library].push_back(*found->second);
         }
+        for(auto family:{"msvcp120.dll","msvcp140.dll"})
+            for(const auto& values:msvcp_money::intl_constants)
+                for(unsigned international=0;international<values.size();++international)
+                    result[family].push_back({std::string(values[international]),international,1});
         // 保留目前 VC9／VC10 使用的相容資料名稱，仍僅由 VC10 加入新的 max_digits10。
         for(const auto library_name:{"msvcp90.dll","msvcp100.dll"}){
             auto& values=result[library_name];
@@ -200,11 +205,6 @@ inline std::span<const Constant> module_constants(std::string_view library){
                         result[dll].push_back({msvcp_string_abi::empty_storage(t.width,x86),0,t.width,arch});
                 }
             }
-        }
-        for(auto family:{"msvcp140.dll","msvcp_win.dll"})for(auto type:{"D","G","_W"}){
-            const auto prefix=std::string("?intl@?$moneypunct@")+type;
-            result[family].push_back({prefix+"$0A@@std@@2_NB",0,1});
-            result[family].push_back({prefix+"$00@std@@2_NB",1,1});
         }
         // vbtable 的兩格都是 32 位元。第一格為零，第二格是客體 ABI 的 basic_ios 位移。
         using msvcp_stringbuf::Owner;

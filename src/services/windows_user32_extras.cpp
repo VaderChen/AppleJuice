@@ -78,7 +78,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_user32_extra(GuestState& st
             // 先取快照：回呼中可安全增刪屬性。字串 atom 傳名稱，整數 atom 直接傳數值；沒有屬性時回 -1。
             struct Entry {std::uint16_t atom;std::uint64_t value;bool string_name;};
             std::vector<Entry> entries;
-            for(const auto& [key,property]:window->second.properties)entries.push_back({key.second,property.value,property.string_name});
+            for(const auto& [key,property]:window->second.properties){
+                if(key.second)entries.push_back({key.second,property.value,property.string_name});
+            }
             // Atom 名稱最多 255 個 UTF-16 碼元；UTF-8 每碼元至多三個位元組，另留結尾零。
             const std::uint64_t capacity=wide?256:255*3+1;
             GuestScratch scratch(*this,m,s);const auto buffer=scratch.allocate(capacity*(wide?2:1));std::uint64_t result=UINT32_MAX;

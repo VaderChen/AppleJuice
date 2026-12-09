@@ -159,7 +159,22 @@ std::optional<std::uint32_t> WindowsServices::invoke_metafile(GuestState& state,
             if(offset<100 || offset>meta.bytes.size() || size>meta.bytes.size()-offset){last_error_=13;return finish(UINT32_MAX);}
             if(arg(2) && static_cast<std::uint32_t>(arg(1)))memory.write(GuestAddress{arg(2)},std::span(meta.bytes).subspan(offset,std::min<std::size_t>(size,static_cast<std::uint32_t>(arg(1)))));return finish(size);
         }
-        if(name=="GetEnhMetaFilePaletteEntries"){if(emf_get(meta.bytes,68))return fail(50);return finish(0);}
+        if(name=="GetEnhMetaFilePaletteEntries"){
+            const std::span bytes(meta.bytes);
+            const auto size=emf_get(bytes,bytes.size()-4);
+            if(size<20 || size>bytes.size())return fail(13);
+            const auto eof=bytes.last(size);
+            if(emf_get(eof,0)!=14 || emf_get(eof,4)!=size)return fail(13);
+            const auto count=emf_get(eof,8),offset=emf_get(eof,12);
+            if(count!=emf_get(bytes,68))return fail(13);
+            if(!count)return finish(0);
+            // 索引有可能含記錄內填補；色表資料不能跨越記錄最後的 SizeLast。
+            if(offset<16 || offset>size-4 || count>(size-4-offset)/4)return fail(13);
+            if(!arg(2))return finish(count);
+            const auto entries=std::min(count,static_cast<std::uint32_t>(arg(1)));
+            if(entries)memory.write(GuestAddress{arg(2)},eof.subspan(offset,std::size_t{entries}*4));
+            return finish(entries);
+        }
         if(name=="GetEnhMetaFileBits" || name=="GetEnhMetaFileHeader"){
             const auto size=name=="GetEnhMetaFileBits"?meta.bytes.size():std::size_t{emf_get(meta.bytes,4)};if(!arg(2))return finish(size);if(arg(1)<size && name=="GetEnhMetaFileBits")return fail(122);const auto count=std::min<std::size_t>(size,static_cast<std::size_t>(arg(1)));memory.write(GuestAddress{arg(2)},std::span(meta.bytes).first(count));return finish(count);
         }

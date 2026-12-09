@@ -70,6 +70,12 @@
         };
         // 與 submit 的立即路徑相同的條件與計數；X64ARM_D3D11_DIRECT_DRAW=0 回到一律經 submit（同引擎對照）。
         const auto direct_submit=[&](const std::shared_ptr<Identity>& context){return d3d11_direct_draw_enabled() && !context->context_type && !binding(context,"Predicate");};
+        // 延遲內容的 Dispatch／DispatchIndirect 用的快照池物件；立即內容或停用快照池時為空（走輪替快取與整份複製）。
+        const auto dispatch_lease=[&](const std::shared_ptr<Identity>& context)->std::unique_ptr<D3D11DrawCache> {
+            if(!context->context_type || !d3d11_deferred_draw_pool_enabled() || !d3d11_deferred_dispatch_pool_enabled())return {};
+            if(!context->deferred_dispatch_pool)context->deferred_dispatch_pool=std::make_shared<D3D11DeferredDrawPool>();
+            return context->deferred_dispatch_pool->acquire();
+        };
         // 非等待提交的共用判斷。命令依序執行，序號 ticket 以前的命令已被先前的提交涵蓋（flush_ticket>=ticket）就不再提交：查詢的 fence
         // 掛在排入當下的批次上，之後排入的任何提交都會送出該批次，完成回呼直接觸發旗標，不需要第二次提交。
         // ticket 為 0 一律提交：同步後端序號恆為 0 無從判斷、延遲內容的 End 尚未重播，或呼叫端要求實際提交。
@@ -505,6 +511,11 @@
                 std::vector<std::uint8_t> value;const auto pointer=symbol=="SetPrivateDataInterface"?arg(2):0;
                 if(symbol=="SetPrivateData"){require(u32(2)<=1024*1024 && (!u32(2) || arg(3)));if(u32(2))value=read_bytes(memory,arg(3),u32(2));}
                 if(pointer){hold(pointer);try{id->private_interfaces.try_emplace(guid,0);}catch(...){release(pointer);throw;}}
+                if(symbol=="SetPrivateData" && guid==GUID_CompositionWindowBinding && id->kind==Kind::SwapChain && id->composition){
+                    std::uint64_t bound=0;if(!value.empty()){require(value.size()==pointer_size);std::memcpy(&bound,value.data(),pointer_size);require(gui_.windows.contains(bound));}
+                    id->window=bound;id->present_frame.reset();id->present_spare.reset();
+                    if(bound)id->native->drawable(native_gui_?native_gui_->graphics_view(bound):nullptr,word(id->desc,0),word(id->desc,4));
+                }
                 if(!value.empty())id->private_data.insert_or_assign(guid,std::move(value));else id->private_data.erase(guid);
                 const auto previous=id->private_interfaces.find(guid);const auto old=previous==id->private_interfaces.end()?0:previous->second;
                 if(pointer)previous->second=pointer;else if(previous!=id->private_interfaces.end())id->private_interfaces.erase(previous);
@@ -701,8 +712,10 @@
             const auto& desc=arguments->resource->desc;
             if(arguments->device!=context->device || !(desc.misc&0x10U) || (offset&3U) || std::uint64_t{offset}+size>desc.width)bridge.last_error=std::string(symbol)+" 的參數 buffer、旗標或 offset 不合法";
             else if(dispatch){
-                const auto& stage=d3d11_draw_state(bridge,context,D3D11DrawScope::Compute,symbol).stages[5];auto resource=arguments->resource;
+                auto lease=dispatch_lease(context);
+                const auto& stage=d3d11_draw_state(bridge,context,D3D11DrawScope::Compute,symbol,lease.get()).stages[5];auto resource=arguments->resource;
                 if(direct_submit(context)){context->native->graphics_dispatch_indirect(stage,resource,offset);count_direct(context,0,1);}
+                else if(lease)submit(context,recorded_dispatch_indirect_pooled(context->deferred_dispatch_pool,std::move(lease),resource,offset));
                 else submit(context,recorded_dispatch_indirect(stage,resource,offset));
             }else{
                 auto& draw=draw_state(context);draw.indexed=indexed;draw.indirect=arguments->resource;draw.indirect_offset=offset;
@@ -715,8 +728,11 @@
             submit(context,recorded_draw_auto(draw));
         }else if(symbol=="Dispatch"){
             // 只建運算階段（與立即內容的前端路徑相同）：延遲內容不走前端路徑，原本每次 Dispatch 都重建整組繪製狀態（仁王每幀約 300 次、每次約 11 µs）。
-            graphics_handled=true;auto context=typed(arg(0),Kind::Context);const auto& stage=d3d11_draw_state(bridge,context,D3D11DrawScope::Compute,symbol).stages[5];const std::array groups{u32(1),u32(2),u32(3)};
+            // 延遲內容再從運算快照池取一份快取物件就地增量更新，直接交給命令清單（見 recorded_dispatch_pooled）；原本每次輪替 32 份快取並複製整個階段。
+            graphics_handled=true;auto context=typed(arg(0),Kind::Context);auto lease=dispatch_lease(context);
+            const auto& stage=d3d11_draw_state(bridge,context,D3D11DrawScope::Compute,symbol,lease.get()).stages[5];const std::array groups{u32(1),u32(2),u32(3)};
             if(direct_submit(context)){context->native->graphics_dispatch_retained(stage,groups);count_direct(context,0,1);}
+            else if(lease)submit(context,recorded_dispatch_pooled(context->deferred_dispatch_pool,std::move(lease),groups));
             else submit(context,recorded_dispatch(stage,groups));
         }else if(symbol=="ClearRenderTargetView" || symbol=="ClearDepthStencilView"){
             graphics_handled=true;auto context=typed(arg(0),Kind::Context);auto view=view_of(arg(1));std::array<float,4> values{};const bool depth=symbol=="ClearDepthStencilView";if(depth){const auto bits=x86_?u32(3):(std::uint32_t{state.xmm[3][0]}|(std::uint32_t{state.xmm[3][1]}<<8)|(std::uint32_t{state.xmm[3][2]}<<16)|(std::uint32_t{state.xmm[3][3]}<<24));values[0]=std::bit_cast<float>(bits);values[1]=static_cast<float>(u32(4));}else {auto bytes=read_bytes(memory,arg(2),16);std::memcpy(values.data(),bytes.data(),16);}const auto flags=depth?u32(2):0;submit(context,{[view,values,flags](auto& native){native.graphics_clear(view,values,flags);}});
@@ -959,6 +975,12 @@
                 return exit;
             }
             auto factory=typed(arg(0),Kind::Factory),device=object(arg(1)).identity;require(device->kind==Kind::Device);const auto out=modern?6U:3U;output(out);write_pointer(arg(out),0);auto swap=make_swap(device,factory->root,arg(modern?3:2),modern?arg(2):0,modern,modern?arg(4):0,modern?arg(5):0);write_pointer(arg(out),swap->root);
+        }else if(symbol=="CreateSwapChainForComposition"){
+            // 沒有 HWND 的翻轉模型交換鏈：內容由 DirectComposition 視覺取用，或經合成層直接繫結到視窗。
+            // D3D12 命令佇列的合成交換鏈尚未承接，回 DXGI_ERROR_UNSUPPORTED。
+            graphics_handled=true;auto factory=typed(arg(0),Kind::Factory);output(4);write_pointer(arg(4),0);
+            if(d3d12_queue(arg(1)))result=0x887a0004U;
+            else{auto device=object(arg(1)).identity;require(device->kind==Kind::Device);auto swap=make_swap(device,factory->root,arg(2),0,true,0,arg(3),nullptr,true);write_pointer(arg(4),swap->root);}
         }else if(symbol=="MakeWindowAssociation" || symbol=="GetWindowAssociation"){
             graphics_handled=true;auto factory=typed(arg(0),Kind::Factory);if(symbol=="MakeWindowAssociation"){require(!arg(1) || gui_.windows.contains(arg(1)) || shared_gui_window(arg(1)).has_value());require(!(u32(2)&~7U));factory->window=arg(1);}else write_pointer(arg(1),factory->window);
         }else if(symbol=="GetBuffer"){
@@ -1009,8 +1031,8 @@
                         throw WindowPresentationFault("ResizeBuffers 的後方緩衝檢視仍有外部引用");
                 }
             }
-            const auto remote=gui_.windows.contains(swap->window)?std::nullopt:shared_gui_window(swap->window);require(gui_.windows.contains(swap->window) || remote.has_value());const auto count=u32(1)?u32(1):word(swap->desc,40),width=u32(2)?u32(2):(remote?remote->width:gui_.windows.at(swap->window).width),height=u32(3)?u32(3):(remote?remote->height:gui_.windows.at(swap->window).height),format=u32(4)?u32(4):word(swap->desc,16);swap_buffers(swap,width,height,format,count,word(swap->desc,36),word(swap->desc,28));put_word(swap->desc,0,width);put_word(swap->desc,4,height);put_word(swap->desc,16,format);put_word(swap->desc,40,count);put_word(swap->desc,x86_?56:64,u32(5));
-        }else if(symbol=="GetHwnd"){graphics_handled=true;write_pointer(arg(1),typed(arg(0),Kind::SwapChain)->window);}
+            const bool detached=swap->composition && !gui_.windows.contains(swap->window);const auto remote=detached || gui_.windows.contains(swap->window)?std::nullopt:shared_gui_window(swap->window);require(detached || gui_.windows.contains(swap->window) || remote.has_value());const auto count=u32(1)?u32(1):word(swap->desc,40),width=u32(2)?u32(2):(detached?word(swap->desc,0):remote?remote->width:gui_.windows.at(swap->window).width),height=u32(3)?u32(3):(detached?word(swap->desc,4):remote?remote->height:gui_.windows.at(swap->window).height),format=u32(4)?u32(4):word(swap->desc,16);swap_buffers(swap,width,height,format,count,word(swap->desc,36),word(swap->desc,28));put_word(swap->desc,0,width);put_word(swap->desc,4,height);put_word(swap->desc,16,format);put_word(swap->desc,40,count);put_word(swap->desc,x86_?56:64,u32(5));
+        }else if(symbol=="GetHwnd"){graphics_handled=true;auto swap=typed(arg(0),Kind::SwapChain);if(swap->composition){write_pointer(arg(1),0);result=0x887a0001U;}else write_pointer(arg(1),swap->window);}
         else if(symbol=="GetLastPresentCount"){graphics_handled=true;memory.store(GuestAddress{arg(1)},32,typed(arg(0),Kind::SwapChain)->frames);}
         else if(symbol=="GetFrameStatistics"){
             // 依目前顯示模式的更新率，把最後一次 Present 對齊到其後的第一個 vblank；尚未呈現時統計不連續。

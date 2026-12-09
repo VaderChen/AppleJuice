@@ -167,6 +167,18 @@ public:
     bool focus(std::uint64_t token)override{
         const auto found=entries_.find(token);return found!=entries_.end() && found->second.item.visible && [found->second.view.window makeFirstResponder:found->second.view];
     }
+    std::optional<std::array<std::int32_t,4>> icon_rectangle(std::uint64_t token)const override{
+        const auto found=entries_.find(token);
+        if(found==entries_.end() || !found->second.item.visible)return {};
+        NSStatusBarButton* button=found->second.item.button;
+        NSWindow* window=button.window;
+        if(!window.visible)return {};
+        const NSRect frame=[window convertRectToScreen:[button convertRect:button.bounds toView:nil]];
+        if(NSIsEmptyRect(frame))return {};
+        const auto top_left=native_guest_point(NSMakePoint(NSMinX(frame),NSMaxY(frame)));
+        const auto bottom_right=native_guest_point(NSMakePoint(NSMaxX(frame),NSMinY(frame)));
+        return std::array{top_left[0],top_left[1],bottom_right[0],bottom_right[1]};
+    }
     bool attention(std::uint64_t owner,void* window,bool caption,bool tray)override{
         NSWindow* native=(__bridge NSWindow*)window;if(!native)return false;
         if(caption){auto found=highlights_.find(owner);if(found==highlights_.end())found=highlights_.emplace(owner,Highlight{native,native.backgroundColor,native.titlebarAppearsTransparent,true}).first;

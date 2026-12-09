@@ -58,15 +58,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_properties(GuestState& stat
             const auto& properties=window->second.properties;
             std::uint64_t index=0;
             for(const auto& [key,entry]:properties){
-                if(index==capacity)break;
+                if(!key.second)continue;
+                if(index>=capacity){++index;continue;}
                 // 兩種 ABI 共用 16 位元組記錄；尾端填充保留呼叫端的內容。
                 const auto address=buffer+16*index++;
                 memory.store(GuestAddress{address},64,entry.value);
                 memory.store(GuestAddress{address+8},16,key.second);
                 memory.store(GuestAddress{address+10},8,entry.string_name);
             }
-            memory.store(GuestAddress{count},32,properties.size());
-            if(properties.size()>capacity)status=0xc0000023U;
+            memory.store(GuestAddress{count},32,index);
+            if(index>capacity)status=0xc0000023U;
         }
         arg.return_to(state,status);return std::nullopt;
     }

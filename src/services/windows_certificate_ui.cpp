@@ -2,11 +2,14 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include "sandbox_certificate_roots.hpp"
+#include "service_callback_task.hpp"
+#include "x64arm/http_peer_certificate.hpp"
 #include <openssl/pem.h>
 #include <openssl/bio.h>
 #include <openssl/evp.h>
 #include <openssl/objects.h>
 #include <openssl/x509.h>
+#include <cstdio>
 #include <functional>
 #include <memory>
 
@@ -35,13 +38,46 @@ std::optional<std::u16string> describe(std::span<const std::uint8_t> der){
     if(X509_digest(certificate.get(),EVP_sha256(),digest.data(),&length))text+="\n\nSHA-256 指紋：\n  "+hex({digest.data(),length});
     return utf8_to_utf16_lossy(text);
 }
+// 清單用的一列文字：簽發對象的一般名稱（沒有時取組織單位、組織），後接簽發者。
+std::optional<std::u16string> list_entry(std::span<const std::uint8_t> der){
+    const unsigned char* cursor=der.data();
+    std::unique_ptr<X509,decltype(&X509_free)> certificate(d2i_X509(nullptr,&cursor,static_cast<long>(der.size())),X509_free);if(!certificate)return std::nullopt;
+    const auto label=[](const X509_NAME* value){
+        std::string out;
+        for(const int nid:{NID_commonName,NID_organizationalUnitName,NID_organizationName}){
+            const auto at=X509_NAME_get_index_by_NID(value,nid,-1);if(at<0)continue;
+            unsigned char* text=nullptr;const auto length=ASN1_STRING_to_UTF8(&text,X509_NAME_ENTRY_get_data(X509_NAME_get_entry(value,at)));
+            if(length>0){out.assign(reinterpret_cast<char*>(text),static_cast<std::size_t>(length));OPENSSL_free(text);break;}
+        }
+        return out.empty()?std::string("(未命名)"):out;
+    };
+    return utf8_to_utf16_lossy(label(X509_get_subject_name(certificate.get()))+"（簽發者："+label(X509_get_issuer_name(certificate.get()))+"）");
+}
 }
 std::span<const WindowsServiceDescriptor> certificate_ui_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
-        {"cryptui.dll","CryptUIDlgViewCertificateW",2},{"cryptui.dll","CryptUIDlgViewCertificateA",2},{"cryptui.dll","CryptUIDlgCertMgr",1}
+        {"cryptui.dll","CryptUIDlgViewCertificateW",2},{"cryptui.dll","CryptUIDlgViewCertificateA",2},{"cryptui.dll","CryptUIDlgCertMgr",1},
+        // WinINet 的對話框與憑證／安全性資訊入口（wininet_security_ui.inc）。
+        {"wininet.dll","InternetErrorDlg",5},{"wininet.dll","InternetConfirmZoneCrossing",4},{"wininet.dll","InternetConfirmZoneCrossingA",4},{"wininet.dll","InternetConfirmZoneCrossingW",4},
+        {"wininet.dll","InternetGetSecurityInfoByURL",3},{"wininet.dll","InternetGetSecurityInfoByURLA",3},{"wininet.dll","InternetGetSecurityInfoByURLW",3},
+        {"wininet.dll","InternetShowSecurityInfoByURL",2},{"wininet.dll","InternetShowSecurityInfoByURLA",2},{"wininet.dll","InternetShowSecurityInfoByURLW",2},
+        {"wininet.dll","InternetGetCertByURL",3},{"wininet.dll","InternetGetCertByURLA",3},
+        {"wininet.dll","ShowX509EncodedCertificate",3},{"wininet.dll","ParseX509EncodedCertificateForListBoxEntry",4},{"wininet.dll","ShowClientAuthCerts",1},
+        {"wininet.dll","ShowSecurityInfo",2},{"wininet.dll","ShowCertificate",2}
     };return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_certificate_ui(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if(service.family=="wininet.dll"){
+        try{
+            return nested_continuation(state,memory,"WinINet 對話框",[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+#include "wininet_security_ui.inc"
+            });
+        }catch(const MemoryFault&){
+            // 回傳 BOOL 的入口設定 LastError；其餘入口直接回傳錯誤碼。
+            const WindowsCall call(state,memory,service);const bool boolean=service.symbol.find("ByURL")!=std::string_view::npos;
+            if(boolean)last_error_=998;call.return_to(state,boolean?0U:998U);return std::nullopt;
+        }
+    }
     const WindowsCall arg(state,memory,service);const bool wide=service.symbol.ends_with('W');const unsigned unit=x86_?4:8;const auto bits=static_cast<std::uint8_t>(unit*8);
     const auto fail=[&](std::uint32_t error){last_error_=error;arg.return_to(state,0);return std::optional<std::uint32_t>{};};
     try{

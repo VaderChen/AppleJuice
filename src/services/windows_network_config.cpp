@@ -1027,7 +1027,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
             if(!refresh_configuration(config,true,false))result=232;
             else{
                 const auto route=best_ip_route(config,0,0,{},destination);result=route.status;
-                if(!result){std::uint32_t index=0;for(unsigned i=0;i<4;++i)index|=std::uint32_t(route.row[8+i])<<(8*i);memory.store(GuestAddress{arg(1)},32,index);}
+                std::uint32_t traced_index=0;
+                if(!result){std::uint32_t index=0;for(unsigned i=0;i<4;++i)index|=std::uint32_t(route.row[8+i])<<(8*i);memory.store(GuestAddress{arg(1)},32,index);traced_index=index;}
+                static const bool trace_config=std::getenv("X64ARM_TRACE_NETWORK_CONFIG")!=nullptr;
+                if(trace_config){static std::atomic<std::uint64_t> count{};const auto n=count.fetch_add(1);if(n<60 || n%500==0)
+                    std::fprintf(stderr,"[netcfg] pid=%d GetBestInterface#%llu destination=%u.%u.%u.%u status=%u index=%u\n",static_cast<int>(::getpid()),static_cast<unsigned long long>(n),destination[4],destination[5],destination[6],destination[7],static_cast<unsigned>(result),traced_index);}
             }
         }catch(const MemoryFault&){result=87;}catch(const std::invalid_argument&){result=87;}catch(const std::bad_alloc&){result=8;}
         arg.return_to(state,mib_status(service,result));return std::nullopt;
@@ -1159,6 +1163,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
                 }
             }
             const auto capacity=memory.load(GuestAddress{arg(4)},32);memory.check(GuestAddress{arg(4)},4,Access::Write);
+            // 診斷：X64ARM_TRACE_NETWORK_CONFIG=1 印出介面清單與最佳介面查詢的參數與結果（前 60 次與之後每 500 次）。
+            static const bool trace_config=std::getenv("X64ARM_TRACE_NETWORK_CONFIG")!=nullptr;
+            if(trace_config){static std::atomic<std::uint64_t> count{};const auto n=count.fetch_add(1);if(n<60 || n%500==0)
+                std::fprintf(stderr,"[netcfg] pid=%d GetAdaptersAddresses#%llu family=%u flags=%x buffer=%d capacity=%llu required=%zu\n",static_cast<int>(::getpid()),static_cast<unsigned long long>(n),family,flags_value,arg(3)?1:0,static_cast<unsigned long long>(capacity),bytes.size());}
             if(bytes.empty())result=232;
             else if(!arg(3) || capacity<bytes.size()) {memory.store(GuestAddress{arg(4)},32,bytes.size());result=111;}
             else {

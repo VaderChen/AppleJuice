@@ -6,7 +6,7 @@
 // - BindMoniker：CreateBindCtx 後 IMoniker::BindToObject（grfOpt 必須為 0）。
 // - OleNoteObjectVisible：CoLockObjectExternal(pUnknown, fVisible, FALSE)。
 // - OleQueryCreateFromData：資料物件列出 Embedded Object／Embed Source 為 S_OK；只有 CF_METAFILEPICT／CF_BITMAP／CF_DIB／CF_ENHMETAFILE 為 OLE_S_STATIC；否則 S_FALSE。
-//   OleQueryLinkFromData：列出 Link Source 為 S_OK，否則 S_FALSE。格式以 IDataObject::EnumFormatEtc(DATADIR_GET) 列舉。
+//   OleQueryLinkFromData：列出 Link Source 或可作為連結的檔名時回 S_OK。格式以 DATADIR_GET 列舉。
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include "service_callback_task.hpp"
@@ -482,6 +482,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole_wrappers(GuestState& st
                 const auto registered=[&](std::u16string_view format)->service_callback::Task<std::uint32_t>{
                     co_return static_cast<std::uint32_t>(co_await api("user32.dll","RegisterClipboardFormatW",{bytes(utf16_bytes(format))}))&0xffffU;};
                 const auto embedded=co_await registered(u"Embedded Object"),source=co_await registered(u"Embed Source"),link=co_await registered(u"Link Source");
+                const auto filename=co_await registered(u"FileName"),filename_w=co_await registered(u"FileNameW");
                 const unsigned stride=x86_?20U:32U;const auto items=scratch(16*stride),fetched=scratch(4);
                 bool embed=false,linkable=false,picture=false;
                 for(unsigned round=0;round<4096;++round){
@@ -489,7 +490,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole_wrappers(GuestState& st
                     const auto count=std::min<std::uint32_t>(static_cast<std::uint32_t>(m.load(GuestAddress{fetched},32)),16);
                     for(std::uint32_t i=0;i<count;++i){
                         const auto at=items+std::uint64_t{i}*stride;const auto format=static_cast<std::uint32_t>(m.load(GuestAddress{at},16));
-                        if(format==embedded || format==source)embed=true;else if(format==link)linkable=true;else if(format==3 || format==2 || format==8 || format==14)picture=true;
+                        const bool file=format && (format==filename || format==filename_w);
+                        if(file || (format && (format==embedded || format==source)))embed=true;
+                        if(file || (format && format==link))linkable=true;
+                        if(format==3 || format==2 || format==8 || format==14)picture=true;
                         if(const auto device=m.load(GuestAddress{at+unit},bits))(void)co_await api("ole32.dll","CoTaskMemFree",{device});
                     }
                     if(status || count<16)break;

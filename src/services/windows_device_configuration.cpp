@@ -765,6 +765,44 @@ std::optional<std::uint32_t> WindowsServices::invoke_device_configuration(GuestS
              name=="SetupDiEnumDeviceInfo" || name=="SetupDiDestroyDeviceInfoList");
         if(!set_member_read)refresh_device_configuration(enumerate_hid);
         auto& nodes=device_configuration_->nodes;
+        // 自訂裝置屬性（SetupDiSetDevicePropertyW／CM_Set_DevNode_PropertyW 寫入的 DEVPROPKEY）：存在裝置硬體鍵下的
+        // Properties\{fmtid}\<pid 四位十六進位>，預設值的型別為 0xFFFF0000｜DEVPROPTYPE。內建來源（device_property）優先。
+        // 屬性放在裝置執行個體鍵（Enum\\<instance>）下，不隨 Device Parameters 的硬體值同步而改寫。
+        const auto custom_property_root=[&](const DeviceNode& node){return folded(std::u16string(1,2)+u"\\system\\currentcontrolset\\enum\\"+node.id+u"\\properties\\");};
+        const auto custom_property_path=[&](const DeviceNode& node,const DevicePropertyKey& key){
+            constexpr char16_t digits[]=u"0123456789abcdef";std::u16string id;for(int shift=12;shift>=0;shift-=4)id+=digits[(key.id>>shift)&15U];
+            if(key.id>0xffffU){id.clear();for(int shift=28;shift>=0;shift-=4)id+=digits[(key.id>>shift)&15U];}
+            return custom_property_root(node)+guid_name(key.format)+u"\\"+id;};
+        const auto custom_property=[&](const DeviceNode& node,const DevicePropertyKey& key)->std::optional<UnifiedDeviceProperty>{
+            RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);if(transaction.error)return {};
+            const auto found=runtime_.registry.keys.find(folded(custom_property_path(node,key)));if(found==runtime_.registry.keys.end())return {};
+            const auto value=found->second.find(u"");if(value==found->second.end() || (value->second.type&0xffff0000U)!=0xffff0000U)return {};
+            return UnifiedDeviceProperty{value->second.type&0xffffU,value->second.bytes};};
+        const auto custom_property_keys=[&](const DeviceNode& node){
+            std::vector<DevicePropertyKey> keys;
+            RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);if(transaction.error)return keys;
+            const auto prefix=custom_property_root(node);
+            const auto hex=[](char16_t c)->int{return c>=u'0' && c<=u'9'?c-u'0':c>=u'a' && c<=u'f'?c-u'a'+10:-1;};
+            for(auto item=runtime_.registry.keys.lower_bound(prefix);item!=runtime_.registry.keys.end() && item->first.starts_with(prefix);++item){
+                const auto rest=std::u16string_view(item->first).substr(prefix.size()); // {8-4-4-4-12}\xxxx
+                if(rest.size()<40 || rest[0]!=u'{' || rest[37]!=u'}' || rest[38]!=u'\\' || !item->second.contains(u""))continue;
+                constexpr std::array<unsigned,16> order{3,2,1,0,5,4,7,6,8,9,10,11,12,13,14,15};DevicePropertyKey key;bool valid=true;std::size_t at=1;
+                for(unsigned i=0;i<16 && valid;++i){if(i==4 || i==6 || i==8 || i==10)++at;const auto high=hex(rest[at]),low=hex(rest[at+1]);at+=2;
+                    if(high<0 || low<0)valid=false;else key.format[order[i]]=static_cast<std::uint8_t>(high*16+low);}
+                for(const auto c:rest.substr(39)){const auto digit=hex(c);if(digit<0){valid=false;break;}key.id=key.id*16+static_cast<std::uint32_t>(digit);}
+                if(valid)keys.push_back(key);
+            }
+            return keys;};
+        // 寫入或刪除（DEVPROP_TYPE_EMPTY）自訂屬性；回傳 Win32 錯誤碼。內建鍵由裝置狀態決定，不能覆寫。
+        const auto set_custom_property=[&](const DeviceNode& node,const DevicePropertyKey& key,std::uint32_t type,std::uint64_t buffer,std::uint64_t size)->std::uint32_t{
+            if(key.format==legacy_property_format || key.format==instance_property_format || key.format==state_property_format || key.format==present_property_format || key.format==driver_property_format)return 5;
+            if((type&~0x3fffU) || (type&0xfffU)>0x19U || (type&0x3000U)==0x3000U)return 13;
+            if(type?(!buffer && size):(buffer || size))return 87;
+            if(size>65536)return 8;
+            if(!administrator())return 5;
+            if(!type)return erase_registry_tree(runtime_.registry,registry_file_,custom_property_path(node,key));
+            RegistryValue value;value.type=0xffff0000U|type;value.bytes.resize(static_cast<std::size_t>(size));if(size)memory.read(GuestAddress{buffer},value.bytes);
+            return write_registry_key(runtime_.registry,registry_file_,custom_property_path(node,key),{{std::u16string{},std::move(value)}},{},output_limit);};
         // 裝置介面的 Device Parameters 鍵（SetupDiOpenDeviceInterfaceRegKey 與 CM_Open_Device_Interface_Key 共用）：第一次開啟時寫入 DeviceInstance、SymbolicLink（序列埠另有 PortName），
         // 因此每個介面的鍵在此模型中都存在。回傳 Win32 錯誤與 HKEY。
         const auto open_interface_key=[&](const DeviceNode& node,const std::array<std::uint8_t,16>& guid,std::uint32_t sam)->std::pair<std::uint32_t,std::uint64_t>{
@@ -970,6 +1008,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_device_configuration(GuestS
             memory.store(GuestAddress{arg(0)},32,depth);
             return finish(0);
         }
+#include "cm_resource_configuration.inc"
         const auto node_at=name=="CM_Get_DevNode_Status"?arg(2):name=="CM_Get_Device_ID_Size" || name=="CM_Get_Child" || name=="CM_Get_Parent" || name=="CM_Get_Sibling"?arg(1):arg(0);
         const auto found=nodes.find(static_cast<std::uint32_t>(node_at));if(found==nodes.end())return finish(13);const auto& node=found->second;
         if(name=="CM_Get_Child" || name=="CM_Get_Parent" || name=="CM_Get_Sibling"){
@@ -1006,6 +1045,40 @@ std::optional<std::uint32_t> WindowsServices::invoke_device_configuration(GuestS
             if(!arg(1))return finish(3);if(arg(3))return finish(4);const auto ansi=utf16_to_ansi(node.id);if(arg(2)<=(wide?node.id.size():ansi.size()))return finish(26);
             auto bytes=wide?utf16_bytes(node.id):std::vector<std::uint8_t>(ansi.begin(),ansi.end());if(!wide)bytes.push_back(0);memory.write(GuestAddress{arg(1)},bytes);return finish(0);
         }
+        if(name.starts_with("CM_Set_DevNode_Registry_Property")){
+            // (dnDevInst, ulProperty, Buffer, ulLength, ulFlags)：CM_DRP_*＝SPDRP_*＋1；與 SetupDiSetDeviceRegistryProperty 相同的可寫屬性與儲存方式
+            // （寫入 Enum\\<instance>），Buffer 為 NULL 表示刪除。需要系統管理員權限。
+            if(arg(4))return finish(4);const auto drp=static_cast<std::uint32_t>(arg(1)),size=static_cast<std::uint32_t>(arg(3));
+            if(!drp)return finish(0x35); // CR_INVALID_PROPERTY
+            const auto property=drp-1;
+            constexpr std::array<std::uint32_t,13> settable{0,1,2,0xa,0xc,0xd,0x11,0x12,0x19,0x1a,0x1b,0x1d,0x21};
+            const auto writable=std::find_if(setup_property_names.begin(),setup_property_names.end(),[&](const auto& item){return item.first==drp;});
+            if(writable==setup_property_names.end() || std::find(settable.begin(),settable.end(),property)==settable.end())return finish(0x35);
+            if(!arg(2) && size)return finish(3);
+            if(node.pending_set)return finish(13);
+            if(!administrator())return finish(0x33);
+            const bool number=property==10 || property==0x19 || property==0x1a || property==0x1b || property==0x21,multiple=property==1 || property==2 || property==0x11 || property==0x12;
+            auto& target=found->second;auto saved=target;
+            if(!arg(2))target.properties.erase(drp);
+            else{
+                if(size>65536)return finish(0x1f);std::vector<std::uint8_t> bytes(size);memory.read(GuestAddress{arg(2)},bytes);
+                RegistryValue value;value.display_name=std::u16string(writable->second);value.type=number?4U:multiple?7U:1U;
+                if(number){if(size!=4)return finish(0x1f);value.bytes=std::move(bytes);}
+                else if(wide){if(size%2)return finish(0x1f);value.bytes=std::move(bytes);}
+                else{
+                    std::u16string converted;std::string part;
+                    for(const auto byte:bytes){if(byte){part.push_back(static_cast<char>(byte));continue;}converted+=ansi_to_utf16(part);converted.push_back(0);part.clear();}
+                    if(!part.empty()){converted+=ansi_to_utf16(part);converted.push_back(0);}value.bytes=utf16_bytes(converted);
+                }
+                if(!number){const auto ends_with_nul=[&]{const auto n=value.bytes.size();return n>=2 && !value.bytes[n-1] && !value.bytes[n-2];};
+                    if(!ends_with_nul()){value.bytes.push_back(0);value.bytes.push_back(0);}
+                    if(multiple && (value.bytes.size()<4 || value.bytes[value.bytes.size()-3] || value.bytes[value.bytes.size()-4])){value.bytes.push_back(0);value.bytes.push_back(0);}}
+                target.properties.insert_or_assign(drp,std::pair{value.display_name,std::move(value)});
+            }
+            if(const auto error=write_enum_key(runtime_.registry,registry_file_,target,output_limit)){target=std::move(saved);return finish(error==5?0x33U:error==8?2U:0x1dU);}
+            device_configuration_->usb_snapshot.reset(); // 下一次盤點重新同步宿主 USB 節點
+            return finish(0);
+        }
         if(name.starts_with("CM_Get_DevNode_Registry_Property")){
             if(!arg(4))return finish(3);if(arg(5))return finish(4);const auto property=node.properties.find(static_cast<std::uint32_t>(arg(1)));
             if(arg(1)<1 || arg(1)>37)return finish(53);if(property==node.properties.end())return finish(37);
@@ -1018,16 +1091,24 @@ std::optional<std::uint32_t> WindowsServices::invoke_device_configuration(GuestS
             if(arg(5))return finish(4);if(!arg(1) || !arg(2) || !arg(4))return finish(3);
             const auto capacity=memory.load(GuestAddress{arg(4)},32);if(!arg(3) && capacity)return finish(3);
             const auto key=read_device_property_key(memory,arg(1));if(!valid_device_property_key(key))return finish(53);
-            const auto property=device_property(node,key,nodes);if(!property)return finish(37);
+            auto property=device_property(node,key,nodes);if(!property)property=custom_property(node,key);if(!property)return finish(37);
             memory.check(GuestAddress{arg(2)},4,Access::Write);memory.check(GuestAddress{arg(4)},4,Access::Write);
             const bool fits=arg(3) && capacity>=property->bytes.size();if(fits)memory.check(GuestAddress{arg(3)},property->bytes.size(),Access::Write);
             memory.store(GuestAddress{arg(2)},32,property->type);memory.store(GuestAddress{arg(4)},32,property->bytes.size());
             if(!fits)return finish(26);memory.write(GuestAddress{arg(3)},property->bytes);return finish(0);
         }
+        if(name=="CM_Set_DevNode_PropertyW"){
+            // (dnDevInst, PropertyKey, PropertyType, PropertyBuffer, PropertyBufferSize, ulFlags)
+            if(arg(5))return finish(4);if(!arg(1))return finish(3);
+            const auto key=read_device_property_key(memory,arg(1));if(!valid_device_property_key(key))return finish(53);
+            const auto error=set_custom_property(node,key,static_cast<std::uint32_t>(arg(2)),arg(3),static_cast<std::uint32_t>(arg(4)));
+            return finish(error==0?0U:error==5?0x33U:error==8?2U:error==87?3U:error==13?0x1fU:0x13U);
+        }
         if(name=="CM_Get_DevNode_Property_Keys"){
             // (dnDevInst, PropertyKeyArray, PropertyKeyCount, ulFlags)：列出 device_property 實際有值的鍵。
             if(arg(3))return finish(4);if(!arg(2))return finish(3);const auto capacity=memory.load(GuestAddress{arg(2)},32);if(!arg(1) && capacity)return finish(3);
-            const auto keys=device_property_keys(node,nodes);memory.check(GuestAddress{arg(2)},4,Access::Write);memory.store(GuestAddress{arg(2)},32,keys.size());
+            auto keys=device_property_keys(node,nodes);for(const auto& key:custom_property_keys(node))if(std::find(keys.begin(),keys.end(),key)==keys.end())keys.push_back(key);
+            memory.check(GuestAddress{arg(2)},4,Access::Write);memory.store(GuestAddress{arg(2)},32,keys.size());
             if(!arg(1) || capacity<keys.size())return finish(26);
             std::vector<std::uint8_t> bytes;for(const auto& key:keys){bytes.insert(bytes.end(),key.format.begin(),key.format.end());for(unsigned shift=0;shift<32;shift+=8)bytes.push_back(static_cast<std::uint8_t>(key.id>>shift));}
             memory.write(GuestAddress{arg(1)},bytes);return finish(0);

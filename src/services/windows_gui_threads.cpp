@@ -257,6 +257,10 @@ bool WindowsServices::dispatch_gui_send(GuestState& state,GuestMemory& memory,st
             start_callbacks(state,memory,{{resolve("user32.dll","ShowWindow").value,{message.window,message.wparam}}},Continuation::GuiSentMessage,token);
             return true;
         }
+        if(message.message==gui_set_parent_message){
+            start_callbacks(state,memory,{{resolve("user32.dll","SetParent").value,{message.window,message.wparam}}},Continuation::GuiSentMessage,token);
+            return true;
+        }
         if(begin_gui_text_thunk(state,memory,message,request.wide,Continuation::GuiSentMessage,token))return true;
         request.active=false;
         if(const auto result=default_gui_control(memory,message,request.wide)){finish_gui_send(memory,token,*result);continue;}

@@ -1,6 +1,7 @@
 #include "mailslot_path.hpp"
 #include "nt_time_bias.h"
 #include "msvcp_sync_objects.hpp"
+#include "crt_search_guest.hpp"
 #include "windows_callback_stack.hpp"
 #include "ansi_codepage.hpp"
 #include "service_callback_task.hpp"
@@ -328,6 +329,10 @@ std::span<const WindowsServiceDescriptor> nt_native_service_descriptors(){
         {"ntdll.dll","RtlCreateHeap",6,0,0,0x1},{"ntdll.dll","RtlDestroyHeap",1},
         {"ntdll.dll","RtlRunOnceExecuteOnce",4},
         // MSVC ABI 包裝沿用此處的非同步服務轉接，底層同步物件仍由 Win32 共用流程持有。
+        {"msvcp140.dll","__set_stl_sync_api_mode",1,0,0,0x1,true},
+        {"msvcp_win.dll","__set_stl_sync_api_mode",1,0,0,0x1,true},
+        {"msvcp_win.dll","_Mtx_init_in_situ",2,0,0,0,true},
+        {"msvcp_win.dll","_Mtx_init",2,0,0,0,true},
         {"msvcp140.dll","_Mtx_init_in_situ",2,0,0,0,true},
         {"msvcp140.dll","_Mtx_destroy_in_situ",1,0,0,0,true},
         {"msvcp140.dll","_Mtx_lock",1,0,0,0,true},
@@ -373,6 +378,9 @@ std::span<const WindowsServiceDescriptor> nt_native_service_descriptors(){
         {"msvcp140.dll","_Thrd_create",3,0,0,0,true},{"msvcp140.dll","_Thrd_current",1,0,0,0,true},{"msvcp140.dll","_Thrd_equal",2,3,0,0,true},{"msvcp140.dll","_Xtime_diff_to_millis",1,0,0,0,true},{"msvcp140.dll","_Xtime_diff_to_millis2",2,0,0,0,true},{"msvcp140.dll","xtime_get",2,0,0,0,true},
         {"internal-msvcp","ThreadRunner",1},
         {"internal-msvcp","OnceComplete",1},{"msvcp110.dll","_Call_once",2,0,0,0,true},{"msvcp110.dll","_Call_onceEx",3,0,0,0,true},{"msvcp120.dll","_Call_once",2,0,0,0,true},{"msvcp120.dll","_Call_onceEx",3,0,0,0,true},
+        {"internal-msvcp","LegacyOnce",2,0,0,0,true},
+        {"msvcp80.dll","_Once",2,0,0,0,true},{"msvcp90.dll","_Once",2,0,0,0,true},{"msvcp100.dll","_Once",2,0,0,0,true},
+        {"msvcp110.dll","_Once",2,0,0,0,true},{"msvcp120.dll","_Once",2,0,0,0,true},
         {"msvcp140.dll","??0_Lockit@std@@QEAA@H@Z",2},
         {"msvcp140.dll","??0_Lockit@std@@QEAA@XZ",1},
         {"msvcp140.dll","??1_Lockit@std@@QEAA@XZ",1},
@@ -386,6 +394,11 @@ std::span<const WindowsServiceDescriptor> nt_native_service_descriptors(){
         {"msvcp140.dll","?GetCurrentThreadId@platform@details@Concurrency@@YAJXZ",0,0,0,0,true},
         {"msvcp140.dll","?ReportUnhandledError@_ExceptionHolder@details@Concurrency@@AEAAXXZ",1},{"msvcp140.dll","?ReportUnhandledError@_ExceptionHolder@details@Concurrency@@AAEXXZ",0},
         {"msvcp140.dll","?_CallInContext@_ContextCallback@details@Concurrency@@QEBAXV?$function@$$A6AXXZ@std@@_N@Z",3},
+        {"msvcp140.dll","?_CallInContext@_ContextCallback@details@Concurrency@@QBEXV?$function@$$A6AXXZ@std@@_N@Z",11},
+        {"msvcp140.dll","?_Assign@_ContextCallback@details@Concurrency@@AEAAXPEAX@Z",2},
+        {"msvcp140.dll","?_Assign@_ContextCallback@details@Concurrency@@AAEXPAX@Z",1},
+        {"msvcp140.dll","?_IsCurrentOriginSTA@_ContextCallback@details@Concurrency@@CA_NXZ",0,0,0,0,true},
+        {"msvcp140.dll","?_IsNonBlockingThread@_Task_impl_base@details@Concurrency@@SA_NXZ",0,0,0,0,true},
         {"msvcp140.dll","?_Capture@_ContextCallback@details@Concurrency@@AEAAXXZ",1},{"msvcp140.dll","?_Capture@_ContextCallback@details@Concurrency@@AAEXXZ",0},
         {"msvcp140.dll","?_Reset@_ContextCallback@details@Concurrency@@AEAAXXZ",1},{"msvcp140.dll","?_Reset@_ContextCallback@details@Concurrency@@AAEXXZ",0},
         {"msvcp140.dll","?_LogCancelTask@_TaskEventLogger@details@Concurrency@@QEAAXXZ",1},{"msvcp140.dll","?_LogScheduleTask@_TaskEventLogger@details@Concurrency@@QEAAX_N@Z",2},
@@ -1414,26 +1427,56 @@ std::optional<std::uint32_t> WindowsServices::resume_nt_native(GuestState& state
     if(name.starts_with("_Mtx_") || name.starts_with("_Cnd_") || name.starts_with("_Thrd_") || name.starts_with("?_Execute_once@std@@")){
         // _Thrd_result：_Success 0、_Timedout 2、_Busy 3、_Error 4。
         std::uint64_t result=0;
+        using Backend=msvcp_sync::MutexBackend;
+        const auto backend=static_cast<Backend>(op.information);
+        const bool critical=backend==Backend::CriticalSection;
+        if(critical && (name=="_Mtx_init" || name=="_Mtx_init_in_situ" || name=="_Mtx_destroy" || name=="_Mtx_destroy_in_situ")){
+            auto& modes=msvcp_sync::modes(*msvcp100_);
+            const bool allocated=name=="_Mtx_init" || name=="_Mtx_destroy";
+            const bool initializing=name=="_Mtx_init" || name=="_Mtx_init_in_situ";
+            if(initializing && value){if(allocated)memory.store(GuestAddress{a[1]},bits,a[0]);}
+            else{
+                modes.forget(a[0]);
+                if(allocated)(void)free_heap(memory,a[0],state);
+                if(initializing && allocated)result=1;
+            }
+            last_error_=op.saved_error;complete_call(state,memory,result);return std::nullopt;
+        }
         const bool timed_mutex=name=="_Mtx_timedlock";
-        if(timed_mutex && !value && op.attributes){
+        if(timed_mutex && critical && !op.allocation && (op.attributes || !(value&0xffU))){
+            // Vista 的臨界區段只有立即嘗試，有限期限內讓出執行緒後重試。
+            if(msvcp_wait_milliseconds(memory,a[1])){
+                const auto retry=op.attributes!=0;
+                op.attributes=retry?0U:1U;
+                const auto token=next_native_operation_++;native_operations_.emplace(token,op);
+                start_callbacks(state,memory,{{resolve("kernel32.dll",retry?"TryEnterCriticalSection":"Sleep").value,
+                    {retry?msvcp_sync::mutex_primitive(a[0],unit,backend):1U}}},Continuation::NativeOperation,token);
+                return std::nullopt;
+            }
+            value=0;
+        }
+        if(timed_mutex && !critical && !value && op.attributes){
             // 超過 Win32 單次可表示的等待長度，依原絕對期限接續等待。
             const auto remaining=msvcp_wait_milliseconds(memory,a[1]);
             if(remaining){
                 op.attributes=remaining==0xfffffffeU;
                 const auto token=next_native_operation_++;native_operations_.emplace(token,op);
                 start_callbacks(state,memory,{{resolve("internal-sync","TryAcquireSRWLockExclusiveFor").value,
-                    {a[0]+2*unit,remaining}}},Continuation::NativeOperation,token);
+                    {msvcp_sync::mutex_primitive(a[0],unit,backend),remaining}}},Continuation::NativeOperation,token);
                 return std::nullopt;
             }
         }
-        const bool acquired=name=="_Mtx_lock" || name=="_Cnd_wait" || name=="_Cnd_timedwait" || ((timed_mutex || name=="_Mtx_trylock") && (value&0xffU));
-        if((timed_mutex || name=="_Mtx_trylock") && !(value&0xffU))result=timed_mutex?2:3;
+        const bool lock_acquired=(value&0xffU) || (timed_mutex && critical && op.allocation);
+        const bool acquired=name=="_Mtx_lock" || name=="_Cnd_wait" || name=="_Cnd_timedwait" ||
+                            ((timed_mutex || name=="_Mtx_trylock") && lock_acquired);
+        if((timed_mutex || name=="_Mtx_trylock") && !lock_acquired)result=timed_mutex?2:3;
         if(name=="_Cnd_timedwait" && !value)result=last_error_==1460?2:4;
         if(name=="_Thrd_detach" && !value)result=4;
         // _Thrd_start 與 STL 相同：handle 寫回 _Thrd_t，建立失敗時 id 清為 0 並回 _Error。
         if(name=="_Thrd_start" || name=="_Thrd_create"){memory.store(GuestAddress{a[0]},bits,value);if(!value){memory.store(GuestAddress{a[0]+unit},32,0);result=4;}}
         if(acquired){
             const auto address=a[name.starts_with("_Cnd_")?1:0],owner=address+(x86_?40U:72U);
+            msvcp_sync::set_concrt_owner(memory,address,unit,backend,threads_.current);
             memory.store(GuestAddress{owner},32,thread_identifier(threads_.current));
             memory.store(GuestAddress{owner+4},32,memory.load(GuestAddress{owner+4},32)+1);
         }

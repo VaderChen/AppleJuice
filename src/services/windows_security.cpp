@@ -1,5 +1,8 @@
+#include "x64arm/data_protection.hpp"
+#include "x64arm/private_key_store.hpp"
 #include "ansi_codepage.hpp"
 #include "system_object_identity.hpp"
+#include "service_callback_task.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include "x64arm/windows_paths.hpp"
@@ -33,7 +36,7 @@ std::span<const WindowsServiceDescriptor> security_service_descriptors() {
         {"advapi32.dll","AllocateLocallyUniqueId",1},
         {"advapi32.dll","BuildSecurityDescriptorA",9},{"advapi32.dll","BuildSecurityDescriptorW",9},
         {"advapi32.dll","GetNamedSecurityInfoA",8},{"advapi32.dll","GetNamedSecurityInfoW",8},
-        {"advapi32.dll","SetNamedSecurityInfoA",7},{"advapi32.dll","SetNamedSecurityInfoW",7},
+        {"advapi32.dll","TreeSetNamedSecurityInfoW",11,0,0,0x286},{"advapi32.dll","TreeResetNamedSecurityInfoW",11,0,0,0x286},{"advapi32.dll","SetNamedSecurityInfoA",7},{"advapi32.dll","SetNamedSecurityInfoW",7},
         {"advapi32.dll","SetEntriesInAclA",4},{"advapi32.dll","SetEntriesInAclW",4},{"advapi32.dll","GetExplicitEntriesFromAclA",3},{"advapi32.dll","GetExplicitEntriesFromAclW",3},{"advapi32.dll","BuildExplicitAccessWithNameA",5},{"advapi32.dll","BuildExplicitAccessWithNameW",5},{"advapi32.dll","BuildTrusteeWithNameA",2},{"advapi32.dll","BuildTrusteeWithNameW",2},{"advapi32.dll","BuildTrusteeWithSidA",2},{"advapi32.dll","BuildTrusteeWithSidW",2},{"advapi32.dll","GetTrusteeNameA",1},{"advapi32.dll","GetTrusteeNameW",1},{"advapi32.dll","GetTrusteeTypeA",1},{"advapi32.dll","GetTrusteeTypeW",1},{"advapi32.dll","GetTrusteeFormA",1},{"advapi32.dll","GetTrusteeFormW",1},
         {"advapi32.dll","GetEffectiveRightsFromAclA",3},{"advapi32.dll","GetEffectiveRightsFromAclW",3},
         {"advapi32.dll","IsValidAcl",1},{"advapi32.dll","GetAclInformation",4},{"advapi32.dll","SetAclInformation",4},
@@ -127,6 +130,8 @@ std::span<const WindowsServiceDescriptor> security_service_descriptors() {
         {"advapi32.dll","LsaFreeMemory",1},{"advapi32.dll","LsaLookupNames",5,0,0,0x2},{"advapi32.dll","LsaLookupNames2",6,0,0,0x6},{"advapi32.dll","LsaLookupSids",5,0,0,0x2},
         {"advapi32.dll","LsaLookupPrivilegeName",3},{"advapi32.dll","LsaLookupPrivilegeDisplayName",4},{"advapi32.dll","LsaQueryInformationPolicy",3,0,0,0x2},{"advapi32.dll","LsaSetInformationPolicy",3,0,0,0x2},
         {"advapi32.dll","AuditQuerySystemPolicy",3,0,0,0x2},{"advapi32.dll","AuditSetSystemPolicy",2,0,0,0x2},{"advapi32.dll","AuditFree",1},{"advapi32.dll","LsaGetUserName",2},
+        {"advapi32.dll","LsaQueryTrustedDomainInfo",4,0,0,4},{"advapi32.dll","LsaQueryTrustedDomainInfoByName",4,0,0,4},{"advapi32.dll","LsaOpenTrustedDomainByName",4,0,0,4},
+        {"advapi32.dll","LsaSetTrustedDomainInformation",4,0,0,4},{"advapi32.dll","LsaSetTrustedDomainInfoByName",4,0,0,4},{"advapi32.dll","LsaDeleteTrustedDomain",2},{"advapi32.dll","LsaStorePrivateData",3},{"advapi32.dll","LsaRetrievePrivateData",3},{"advapi32.dll","LsaCreateTrustedDomainEx",5,0,0,8},
         {"advapi32.dll","LsaEnumerateTrustedDomains",5,0,0,0x8},{"advapi32.dll","LsaEnumerateTrustedDomainsEx",5,0,0,0x8},
         {"advapi32.dll","LsaRegisterPolicyChangeNotification",2,0,0,0x1},{"advapi32.dll","LsaUnregisterPolicyChangeNotification",2,0,0,0x1},
         {"advapi32.dll","LsaRemoveAccountRights",5,0,0,0x14},{"advapi32.dll","LsaEnumerateAccountRights",4},{"advapi32.dll","LsaEnumerateAccountsWithUserRight",4},{"advapi32.dll","LsaEnumerateAccounts",5,0,0,0x8},
@@ -384,6 +389,7 @@ static bool access_audit_service(std::string_view symbol){
 }
 std::optional<std::uint32_t> WindowsServices::invoke_security(GuestState& state, GuestMemory& memory,
                                                            const WindowsServiceDescriptor& service) {
+#include "tree_security.inc"
     security::NativeFileIdentityScope identity_scope;
     if(service.symbol=="GetSecurityInfo" || service.symbol=="SetSecurityInfo" || service.symbol.starts_with("GetNamedSecurityInfo") || service.symbol.starts_with("SetNamedSecurityInfo")){
         const auto kind=WindowsCall(state,memory,service)(1);

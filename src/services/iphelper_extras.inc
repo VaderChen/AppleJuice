@@ -59,7 +59,10 @@ std::span<const WindowsServiceDescriptor> iphelper_extra_service_descriptors(){
         {"netio.sys","NotifyUnicastIpAddressChange",5,0,0,0x9},{"netio.sys","NotifyStableUnicastIpAddressTable",5,0,0,1},
         {"netio.sys","NotifyRouteChange2",5,0,0,0x9},{"netio.sys","CancelMibChangeNotify2",1},
         {"iphlpapi.dll","CancelMibChangeNotify2",1},{"iphlpapi.dll","NotifyStableUnicastIpAddressTable",5,0,0,0x1},
-        {"iphlpapi.dll","GetRTTAndHopCount",4,0,0,0x5}};
+        {"iphlpapi.dll","GetRTTAndHopCount",4,0,0,0x5},
+        {"iphlpapi.dll","CreateProxyArpEntry",3,0,0,7},{"iphlpapi.dll","DeleteProxyArpEntry",3,0,0,7},{"iphlpapi.dll","SetIfEntry",1},{"iphlpapi.dll","SetTcpEntry",1},
+        {"iphlpapi.dll","GetPerTcpConnectionEStats",11,0,0,0x6da},{"iphlpapi.dll","GetPerTcp6ConnectionEStats",11,0,0,0x6da},
+        {"iphlpapi.dll","SetPerTcpConnectionEStats",6,0,0,0x3a},{"iphlpapi.dll","SetPerTcp6ConnectionEStats",6,0,0,0x3a}};
     return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_iphelper_extras(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
@@ -92,6 +95,18 @@ if(name=="SetIpTTL" || name=="SetIpStatistics" || name=="SetIpStatisticsEx"){
     return finish(global_ip_settings(open_network_state_directory("ip-global"),family,result,&change));
 }
 
+        if(name=="CreateProxyArpEntry" || name=="DeleteProxyArpEntry" || name=="SetIfEntry" || name=="SetTcpEntry" || name.find("PerTcp")!=name.npos){
+            // 會改動宿主網路堆疊的入口：Proxy ARP 項目 (dwAddress, dwMask, dwIfIndex)、介面管理狀態 SetIfEntry(PMIB_IFROW)、
+            // 中斷連線 SetTcpEntry(PMIB_TCPROW，只接受 MIB_TCP_STATE_DELETE_TCB 12)、TCP 擴充統計 Get／SetPerTcp(6)ConnectionEStats(Row, EstatsType, …)。
+            // 先依 Windows 的順序檢查參數與系統管理員權限；宿主的介面、ARP 與他人連線不開放給沙盒改動，也沒有逐連線的擴充統計（ERROR_NOT_SUPPORTED）。
+            if(name.ends_with("ProxyArpEntry")){if(!d(0) || !d(2))return finish(87);}
+            else if(!arg(0))return finish(87);
+            if(name=="SetTcpEntry" && memory.load(GuestAddress{arg(0)},32)!=12)return finish(87);
+            if(name.find("PerTcp")!=name.npos && d(1)>8)return finish(87); // TCP_ESTATS_TYPE：TcpConnectionEstatsSynOpts 0～TcpConnectionEstatsFineRtt 8
+            initialize_tokens();
+            if(!elevated_administrator(runtime_.token_objects.at(effective_token_id())))return finish(5);
+            return finish(50);
+        }
         if(name=="GetFriendlyIfIndex")return finish(d(0)&0x00ffffffU);
         if(name=="ConvertGuidToStringA" || name=="ConvertGuidToStringW"){
             if(!arg(0) || !arg(1))return finish(87);std::array<std::uint8_t,16> guid{};memory.read(GuestAddress{arg(0)},guid);

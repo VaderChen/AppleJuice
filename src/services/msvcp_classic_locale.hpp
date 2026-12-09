@@ -9,7 +9,7 @@ static_assert(image_slot<windows_address_layout::private_code_slots);
 inline constexpr auto image_address(bool win32){
     return windows_address_layout::private_code_address(win32?ExecutionMode::X86:ExecutionMode::X64,image_slot);
 }
-enum class Op { Current, Set, Init, InitRef, Classic, Cell, Find, Find60, IsClassic, Default, Empty, Tidy, Construct, Closure, Destroy, DestroyBody, Copy, CopyBody, NewCopy };
+enum class Op { Current, Set, Init, InitRef, Classic, Cell, Find, Find60, IsClassic, Default, Empty, Tidy, Construct, NewTransparent, Closure, Destroy, DestroyBody, Copy, CopyBody, NewCopy, MakeAll, MakeExotic, MakeWide, MakeUnsignedShort };
 struct Entry {
     Op op;
     std::string_view win32,win64;
@@ -39,6 +39,18 @@ inline constexpr Entry entries[]{
     {Op::Destroy,"??1_Locimp@locale@std@@MAE@XZ","??1_Locimp@locale@std@@MEAA@XZ",80,90,0,true,false,{}},
     {Op::DestroyBody,"?_Locimp_dtor@_Locimp@locale@std@@CAXPAV123@@Z","?_Locimp_dtor@_Locimp@locale@std@@CAXPEAV123@@Z",80,90,1,false,true,{}}
 };
+inline constexpr Entry modern_lifetime[]{
+    {Op::Construct,"??0_Locimp@locale@std@@AAE@_N@Z","??0_Locimp@locale@std@@AEAA@_N@Z",120,140,1,true,false,{}},
+    {Op::NewTransparent,"?_New_Locimp@_Locimp@locale@std@@CAPAV123@_N@Z","?_New_Locimp@_Locimp@locale@std@@CAPEAV123@_N@Z",120,140,1,false,false,{}},
+    {Op::Destroy,"??1_Locimp@locale@std@@MAE@XZ","??1_Locimp@locale@std@@MEAA@XZ",120,140,0,true,false,{}},
+    {Op::DestroyBody,"?_Locimp_dtor@_Locimp@locale@std@@CAXPAV123@@Z","?_Locimp_dtor@_Locimp@locale@std@@CAXPEAV123@@Z",120,140,1,false,true,{}}
+};
+inline constexpr Entry facet_builders[]{
+    {Op::MakeAll,"?_Makeloc@_Locimp@locale@std@@CAPAV123@ABV_Locinfo@3@HPAV123@PBV23@@Z","?_Makeloc@_Locimp@locale@std@@CAPEAV123@AEBV_Locinfo@3@HPEAV123@PEBV23@@Z",120,140,4,false,false,{}},
+    {Op::MakeExotic,"?_Makexloc@_Locimp@locale@std@@CAXABV_Locinfo@3@HPAV123@PBV23@@Z","?_Makexloc@_Locimp@locale@std@@CAXAEBV_Locinfo@3@HPEAV123@PEBV23@@Z",120,140,4,false,false,{}},
+    {Op::MakeWide,"?_Makewloc@_Locimp@locale@std@@CAXABV_Locinfo@3@HPAV123@PBV23@@Z","?_Makewloc@_Locimp@locale@std@@CAXAEBV_Locinfo@3@HPEAV123@PEBV23@@Z",120,140,4,false,false,{}},
+    {Op::MakeUnsignedShort,"?_Makeushloc@_Locimp@locale@std@@CAXABV_Locinfo@3@HPAV123@PBV23@@Z","?_Makeushloc@_Locimp@locale@std@@CAXAEBV_Locinfo@3@HPEAV123@PEBV23@@Z",120,140,4,false,false,{}}
+};
 inline constexpr std::array<std::string_view,2> classic_cell{"?_Clocptr@_Locimp@locale@std@@0PAV123@A","?_Clocptr@_Locimp@locale@std@@0PEAV123@EA"};
 inline constexpr std::array<std::string_view,2> current_cell{"?_Global@_Locimp@locale@std@@0PAV123@A","?_Global@_Locimp@locale@std@@0PEAV123@EA"};
 inline constexpr std::string_view vtable="??_7_Locimp@locale@std@@6B@";
@@ -50,6 +62,21 @@ inline constexpr const Entry* find(unsigned ver,std::string_view symbol,bool x86
     for(const auto& entry:entries)
         if(entry.first<=ver && ver<=entry.last && symbol==(x86?entry.win32:entry.win64))return &entry;
     return nullptr;
+}
+inline constexpr const Entry* find_lifetime(unsigned ver,std::string_view symbol,bool x86){
+    for(const auto& entry:modern_lifetime)
+        if(entry.first<=ver && ver<=entry.last && symbol==(x86?entry.win32:entry.win64))return &entry;
+    return nullptr;
+}
+inline constexpr const Entry* find_builder(unsigned ver,std::string_view symbol,bool x86){
+    for(const auto& entry:facet_builders)
+        if(entry.first<=ver && ver<=entry.last && symbol==(x86?entry.win32:entry.win64))return &entry;
+    return nullptr;
+}
+inline constexpr const Entry* exported(unsigned ver,std::string_view symbol,bool x86){
+    if(const auto* entry=find(ver,symbol,x86))return entry;
+    if(const auto* entry=find_lifetime(ver,symbol,x86))return entry;
+    return find_builder(ver,symbol,x86);
 }
 inline constexpr unsigned row(unsigned version){return version==60?0:version==70?1:version==71?2:version==80?3:version==90?4:version==100?5:6;}
 }

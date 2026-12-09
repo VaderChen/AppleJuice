@@ -1,11 +1,18 @@
 #include "x64arm/desktop_notifications.hpp"
 #include <algorithm>
 namespace x64arm::desktop {
+std::optional<std::uint64_t> Icons::find_token(std::uint64_t owner,std::uint32_t id,const std::optional<WindowsGuid>& guid)const{
+    const auto found=std::find_if(values_.begin(),values_.end(),[&](const auto& row){
+        const auto& icon=row.second;
+        return guid?icon.guid==guid:!icon.guid && icon.owner==owner && icon.id==id;
+    });
+    if(found==values_.end())return std::nullopt;
+    return found->first;
+}
 Result Icons::apply(std::uint32_t action,const Change& change){
     const auto& input=change.value;
     if(action>4 || input.flags&~255U)return {Status::Invalid,0};
-    auto found=std::find_if(values_.begin(),values_.end(),[&](const auto& row){const auto& value=row.second;
-        return input.guid?value.guid==input.guid:!value.guid && value.owner==input.owner && value.id==input.id;});
+    auto found=values_.find(find_token(input.owner,input.id,input.guid).value_or(0));
     if(action==0 && found!=values_.end())return {Status::Exists,found->first};
     if(action!=0 && found==values_.end())return {Status::Missing,0};
     if(action==2){const auto token=found->first;if(focused_==token)focused_=0;values_.erase(found);return {Status::Ok,token};}

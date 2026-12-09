@@ -47,6 +47,13 @@ std::span<const WindowsServiceDescriptor> wts_service_descriptors(){
         {"wtsapi32.dll","WTSEnumerateProcessesExA",5,0,0,0x4},{"wtsapi32.dll","WTSEnumerateProcessesExW",5,0,0,0x4},
         {"wtsapi32.dll","WTSFreeMemoryExA",3,0,0,0x5},{"wtsapi32.dll","WTSFreeMemoryExW",3,0,0,0x5},
         {"wtsapi32.dll","WTSRegisterSessionNotificationEx",3,0,0,0x4},{"wtsapi32.dll","WTSUnRegisterSessionNotificationEx",2},
+        {"wtsapi32.dll","WTSConnectSessionA",4,0,0,0xb},{"wtsapi32.dll","WTSConnectSessionW",4,0,0,0xb},{"wtsapi32.dll","WTSDisconnectSession",3,0,0,6},{"wtsapi32.dll","WTSLogoffSession",3,0,0,6},
+        {"wtsapi32.dll","WTSShutdownSystem",2,0,0,2},{"wtsapi32.dll","WTSEnableChildSessions",1,0,0,1},
+        {"wtsapi32.dll","WTSQueryUserConfigA",5,0,0,4},{"wtsapi32.dll","WTSQueryUserConfigW",5,0,0,4},{"wtsapi32.dll","WTSSetUserConfigA",5,0,0,0x14},{"wtsapi32.dll","WTSSetUserConfigW",5,0,0,0x14},
+        {"wtsapi32.dll","WTSStartRemoteControlSessionA",4,0,0,0xe},{"wtsapi32.dll","WTSStartRemoteControlSessionW",4,0,0,0xe},{"wtsapi32.dll","WTSStopRemoteControlSession",1,0,0,1},
+        {"wtsapi32.dll","WTSVirtualChannelOpen",3,0,0,2},{"wtsapi32.dll","WTSVirtualChannelOpenEx",3,0,0,5},{"wtsapi32.dll","WTSVirtualChannelClose",1},
+        {"wtsapi32.dll","WTSVirtualChannelPurgeInput",1},{"wtsapi32.dll","WTSVirtualChannelPurgeOutput",1},{"wtsapi32.dll","WTSVirtualChannelQuery",4,0,0,2},
+        {"wtsapi32.dll","WTSVirtualChannelRead",5,0,0,0xa},{"wtsapi32.dll","WTSVirtualChannelWrite",4,0,0,4},
         {"wtsapi32.dll","WTSWaitSystemEvent",3,0,0,0x2},
         {"wtsapi32.dll","WTSSendMessageA",10,0,0,0x2ea},{"wtsapi32.dll","WTSSendMessageW",10,0,0,0x2ea},
         {"wtsapi32.dll","WTSTerminateProcess",3,0,0,0x6}};
@@ -148,6 +155,41 @@ std::optional<std::uint32_t> WindowsServices::invoke_wts(GuestState& state,Guest
                 const auto descriptor=service;const auto result=co_await service_callback::call_value(wait,{handle,UINT32_MAX});
                 const WindowsCall call(s,m,descriptor);if(static_cast<std::uint32_t>(result)!=0){call.return_to(s,0);co_return std::optional<std::uint32_t>{};}
                 m.store(GuestAddress{flags},32,0);call.return_to(s,1);co_return std::optional<std::uint32_t>{};});
+        }
+        // 工作階段管理與虛擬通道（wtsapi32.h）。沙盒只有一個本機主控台工作階段（1），不是遠端桌面工作階段：
+        // 沒有可連線、中斷、登出、遠端控制的對象，也沒有 RDP 用戶端提供虛擬通道。以下入口檢查參數後回對應的真實錯誤。
+        const auto known_session=[&](std::uint32_t session){return session==1 || session==current_session;};
+        if(name=="WTSConnectSessionA" || name=="WTSConnectSessionW"){ // (LogonId, TargetLogonId, pPassword, bWait)
+            if(!known_session(d(0)) || !known_session(d(1)))return fail(7022);return fail(7045);
+        }
+        if(name=="WTSDisconnectSession" || name=="WTSLogoffSession"){ // (hServer, SessionId, bWait)
+            if(!valid_server(arg(0)))return fail(6);if(!known_session(d(1)))return fail(d(1)==0?5:7022);return fail(7045);
+        }
+        if(name=="WTSShutdownSystem"){ // (hServer, ShutdownFlag)：WTS_WSD_* 旗標 0x1～0x10；客體不能關閉宿主。
+            if(!valid_server(arg(0)))return fail(6);if(d(1)&~0x1fU)return fail(87);return fail(5);
+        }
+        if(name=="WTSEnableChildSessions")return fail(50); // 沒有子工作階段功能
+        if(name.starts_with("WTSQueryUserConfig") || name.starts_with("WTSSetUserConfig")){
+            // (pServerName, pUserName, WTSConfigClass 0～16, 緩衝區, 長度)：沒有遠端桌面服務的使用者設定資料庫。
+            if(!arg(1) || d(2)>16 || !arg(3) || (name.starts_with("WTSQuery") && !arg(4)))return fail(87);
+            if(name.starts_with("WTSQuery")){memory.store(GuestAddress{arg(3)},bits,0);memory.store(GuestAddress{arg(4)},32,0);}
+            return fail(50);
+        }
+        if(name.starts_with("WTSStartRemoteControlSession")){ // (pTargetServerName, TargetLogonId, HotkeyVk, HotkeyModifiers)
+            if(!known_session(d(1)))return fail(7022);return fail(7051);
+        }
+        if(name=="WTSStopRemoteControlSession"){if(!known_session(d(0)))return fail(7022);return fail(7057);}
+        if(name=="WTSVirtualChannelOpen" || name=="WTSVirtualChannelOpenEx"){
+            // Open(hServer, SessionId, pVirtualName)；OpenEx(SessionId, pVirtualName, flags)：主控台工作階段沒有通道另一端。
+            const bool ex=name.ends_with("Ex");
+            if(!ex && !valid_server(arg(0)))return fail(6);if(!arg(ex?1:2))return fail(87);
+            if(!known_session(d(ex?0:1)))return fail(7022);return fail(7038);
+        }
+        if(name.starts_with("WTSVirtualChannel")){
+            // Close／PurgeInput／PurgeOutput／Query／Read／Write：不會有開啟成功的通道 handle。
+            if(name=="WTSVirtualChannelQuery" && arg(2) && arg(3)){memory.store(GuestAddress{arg(2)},bits,0);memory.store(GuestAddress{arg(3)},32,0);}
+            if((name=="WTSVirtualChannelRead" || name=="WTSVirtualChannelWrite") && arg(name.ends_with("Read")?4:3))memory.store(GuestAddress{arg(name.ends_with("Read")?4:3)},32,0);
+            return fail(6);
         }
         if(name.starts_with("WTSSendMessage")){
             if(!valid_server(arg(0)))return fail(6);

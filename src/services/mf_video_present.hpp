@@ -64,7 +64,9 @@ class VideoOutput {
             GraphicsModernShader program;
             program.entry="present_video";program.threads={8,8,1};
             program.bindings={{0,0,0},{3,0,1},{1,1,0},{5,0,1}};
-            program.source=
+            program.source=std::string(
+#include "video_unpack_metal.inc"
+            )+
 #include "mf_video_present_metal.inc"
             ;
             shader_=native_->graphics_compute_source(program);

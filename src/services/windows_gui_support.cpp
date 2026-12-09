@@ -1,3 +1,4 @@
+#include "gui_message_contract.hpp"
 #include "dwm_thumbnails.hpp"
 #include "ansi_codepage.hpp"
 #include "gui_window_menu.hpp"
@@ -94,7 +95,9 @@ std::span<const WindowsServiceDescriptor> gui_service_descriptors(){
         {"dwmapi.dll","DwmSetIconicThumbnail",3,0,0,4},{"dwmapi.dll","DwmInvalidateIconicBitmaps",1},
         {"dwmapi.dll","DwmSetIconicLivePreviewBitmap",4,0,0,8},
         {"dwmapi.dll","DwmDefWindowProc",5},{"dwmapi.dll","DwmGetCompositionTimingInfo",2},{"dwmapi.dll","DwmFlush",0},
-        {"dwmapi.dll","DwmGetColorizationColor",2},{"dwmapi.dll","#127",1},{"dwmapi.dll","#131",2,0,0,2},
+        {"dwmapi.dll","DwmGetColorizationColor",2},{"dwmapi.dll","DwmEnableMMCSS",1},{"dwmapi.dll","DwmGetTransportAttributes",3},{"dwmapi.dll","DwmShowContact",2},
+        {"dwmapi.dll","DwmAttachMilContent",1},{"dwmapi.dll","DwmDetachMilContent",1},{"dwmapi.dll","DwmGetGraphicsStreamClient",2},{"dwmapi.dll","DwmGetGraphicsStreamTransformHint",2},{"dwmapi.dll","DwmSetPresentParameters",2},
+        {"dwmapi.dll","#127",1},{"dwmapi.dll","#131",2,0,0,2},
         {"user32.dll","RegisterTouchWindow",2},{"user32.dll","UnregisterTouchWindow",1},{"user32.dll","IsTouchWindow",2},
         {"user32.dll","GetTouchInputInfo",4},{"user32.dll","CloseTouchInputHandle",1},
         
@@ -472,6 +475,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
         } else if(symbol=="DwmDefWindowProc")result=0; // FALSE：交回客體一般視窗程序處理。
         // Windows 8 以後合成持續運作，舊式的兩種要求都不會切換呈現後端。
         else if(symbol=="DwmEnableComposition")result=d(0)>1?0x80070057U:0U;
+        // 合成器的排程由宿主負責，MMCSS 的開關沒有要變更的狀態。
+        else if(symbol=="DwmEnableMMCSS")result=0;
+        else if(symbol=="DwmGetTransportAttributes"){
+            // (BOOL* pfIsRemoting, BOOL* pfIsConnected, DWORD* pDwGeneration)：本機合成，沒有遠端傳輸；世代只在重新連線時遞增。
+            if(!arg(0) || !arg(1) || !arg(2))result=0x80070057U;
+            else{memory.check(GuestAddress{arg(0)},4,Access::Write);memory.check(GuestAddress{arg(1)},4,Access::Write);memory.check(GuestAddress{arg(2)},4,Access::Write);
+                memory.store(GuestAddress{arg(0)},32,0);memory.store(GuestAddress{arg(1)},32,1);memory.store(GuestAddress{arg(2)},32,1);}
+        }
+        else if(symbol=="DwmShowContact"){
+            // (dwPointerID, DWM_SHOW_CONTACT 旗標 0～0x1F 或 DWMSC_ALL)：顯示觸控接觸點的回饋；宿主沒有觸控指標，任何指標識別碼都不存在。
+            result=0x80070057U; // E_INVALIDARG：指標識別碼無效
+        }
+        // 官方文件標示為未實作的入口：MIL 內容附加與圖形串流（Windows Vista 之後移除）、呈現參數（Windows 8.1 起不再支援）。
+        else if(symbol=="DwmAttachMilContent" || symbol=="DwmDetachMilContent" || symbol=="DwmGetGraphicsStreamClient" || symbol=="DwmGetGraphicsStreamTransformHint" || symbol=="DwmSetPresentParameters")result=0x80004001U;
         else result=0x80263001U; // DWM_E_COMPOSITIONDISABLED；不回填不存在的合成資訊。
     }
     else if(symbol.starts_with("FindWindow") || symbol=="NtUserFindWindowEx"){
@@ -980,7 +997,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
                 if(cursor==gui_message_parent || cursor==gui_.desktop)break;
                 if(cursor==parent){result=1;break;}
             }
-        }else if(found==gui_.windows.end() || (parent && parent!=gui_message_parent && !gui_.windows.contains(parent)))fail(1400);
+        }else if(found==gui_.windows.end() && child && (!parent || parent==gui_message_parent || gui_.windows.contains(parent)) && shared_gui_window(child)){
+            // 子視窗屬於其他程序（例如繪圖程序替本程序視窗建立的合成子視窗）：由擁有者在自己的執行緒改掛，回傳先前的父視窗。
+            start_callbacks(state,memory,{{resolve("user32.dll","SendMessageW").value,{child,gui_set_parent_message,arg(1),0}}},Continuation::ReturnCallback);
+            return {};
+        }else if(found==gui_.windows.end() || (parent && parent!=gui_message_parent && !gui_.windows.contains(parent) && !shared_gui_window(parent)))fail(1400);
         else {
             bool cycle=parent==child;auto cursor=parent;std::set<std::uint64_t> visited;
             while(cursor && visited.insert(cursor).second){if(cursor==child){cycle=true;break;}const auto w=gui_.windows.find(cursor);if(w==gui_.windows.end())break;cursor=w->second.parent;}
@@ -1137,7 +1158,42 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
         else if(batch->second.thread!=threads_.current)fail(5);
         else {auto items=std::move(batch->second.items);gui_.deferred_positions.erase(batch);return start_gui_window_pos(state,memory,std::move(items));}
     } else if(symbol=="MoveWindow" || symbol=="SetWindowPos"){
-        const bool move=symbol=="MoveWindow";GuiWindowPosition item;item.window=arg(0);
+        const bool move=symbol=="MoveWindow";
+        // Windows 允許同程序的其他執行緒定位視窗：WM_WINDOWPOSCHANGING／NCCALCSIZE／WINDOWPOSCHANGED 在視窗所屬執行緒處理，
+        // 呼叫端等到完成才返回（例如繪圖執行緒調整由專用視窗執行緒建立的子視窗）。沿用 sent-message 的 rpc 管線：
+        // 以實際 API frame 辨識重試，接收端在自己的訊息迴圈中重新呼叫同一個 API。
+        {
+            auto pending=std::find_if(gui_.sent_messages.begin(),gui_.sent_messages.end(),[&](const auto& entry){
+                const auto& request=entry.second;
+                return request.rpc && request.sender==threads_.current && request.sender_stack==state.reg(Gpr::Rsp) && request.sender_rip==state.rip.value;
+            });
+            if(pending==gui_.sent_messages.end()){
+                const auto target=gui_.windows.find(arg(0));
+                if(target!=gui_.windows.end() && !target->second.destroying && target->second.thread!=threads_.current){
+                    const auto receiver=threads_.items.find(target->second.thread);
+                    if(receiver==threads_.items.end() || receiver->second.status==ThreadStatus::Exited){last_error_=1400;complete_call(state,memory,0);return {};}
+                    if(gui_.sent_messages.size()>=8192){last_error_=1816;complete_call(state,memory,0);return {};}
+                    GuestCallback callback;callback.target=state.rip.value;
+                    for(unsigned i=0;i<(move?6U:7U);++i)callback.arguments.push_back(arg(i));
+                    GuiSentMessage request;request.sender=threads_.current;request.receiver=target->second.thread;
+                    request.sender_stack=state.reg(Gpr::Rsp);request.sender_rip=state.rip.value;request.rpc=std::move(callback);
+                    pending=gui_.sent_messages.emplace(gui_.next_object++,std::move(request)).first;
+                }
+            }
+            if(pending!=gui_.sent_messages.end()){
+                if(pending->second.done){
+                    const auto finished=pending->second;gui_.sent_messages.erase(pending);
+                    threads_.items.at(threads_.current).wait={};
+                    if(finished.error)last_error_=finished.error;
+                    complete_call(state,memory,finished.error?0:finished.result);return {};
+                }
+                const auto token=pending->first;
+                if(dispatch_gui_send(state,memory,0,false))return {};
+                auto& sender=threads_.items.at(threads_.current);sender.wait={};sender.wait.kind=ThreadWaitKind::GuiSend;
+                sender.wait.handles={token};sender.status=ThreadStatus::Waiting;schedule(state,memory);return {};
+            }
+        }
+        GuiWindowPosition item;item.window=arg(0);
         // MoveWindow 等同 SetWindowPos(SWP_NOZORDER | SWP_NOACTIVATE [| SWP_NOREDRAW])：不啟用視窗。
         item.flags=move?(0x14U|(d(5)?0U:8U)):d(6);item.after=move?0:arg(1);
         if(x86_ && item.after>=UINT32_MAX-1)item.after=static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(item.after)));

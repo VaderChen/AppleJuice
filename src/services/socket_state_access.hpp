@@ -63,6 +63,11 @@ public:
             const auto count=::recvmsg(fd,&received,flags);if(count<0)return count;const auto saved=errno;
             const bool fits=received.msg_controllen<=message.msg_controllen && !(received.msg_flags&MSG_CTRUNC);
             message.msg_namelen=received.msg_namelen;message.msg_flags=received.msg_flags;
+#if defined(__APPLE__)
+            // Darwin 的 MSG_PEEK 不 externalize rights：控制訊息的資料不是本程序的描述元（實測為 0），不交付也不關閉——
+            // 當成描述元關閉會關掉 fd 0，之後重用 fd 0 的檔案在下一次預覽又被關閉（跨程序匯入的 handle 因此失效）。
+            if(flags&MSG_PEEK){message.msg_controllen=0;errno=saved;return count;}
+#endif
             if(fits){if(received.msg_controllen)std::memcpy(message.msg_control,control.data(),received.msg_controllen);message.msg_controllen=received.msg_controllen;}
             else{
                 // 交付不完整 rights 會讓 parser 誤讀長度；整份丟棄並收尾所有 FD。

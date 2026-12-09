@@ -68,6 +68,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_call_security(GuestStat
 }
 std::span<const WindowsServiceDescriptor> com_context_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
+        {"ole32.dll","CoRegisterMallocSpy",1},{"combase.dll","CoRegisterMallocSpy",1},{"ole32.dll","CoRevokeMallocSpy",0},{"combase.dll","CoRevokeMallocSpy",0},{"ole32.dll","CoRegisterChannelHook",2},{"combase.dll","CoRegisterChannelHook",2},{"ole32.dll","CoRegisterSurrogate",1},{"combase.dll","CoRegisterSurrogate",1},{"ole32.dll","CoRegisterSurrogateEx",2},{"combase.dll","CoRegisterSurrogateEx",2},{"ole32.dll","CoRegisterActivationFilter",1},{"combase.dll","CoRegisterActivationFilter",1},{"ole32.dll","CoGetCallerTID",1},{"combase.dll","CoGetCallerTID",1},{"ole32.dll","CoGetCallState",2,0,0,1},{"combase.dll","CoGetCallState",2,0,0,1},{"ole32.dll","DllDebugObjectRPCHook",2,0,0,1},{"combase.dll","DllDebugObjectRPCHook",2,0,0,1},
         {"ole32.dll","CoGetDefaultContext",3,0,0,1},{"combase.dll","CoGetDefaultContext",3,0,0,1},
         {"ole32.dll","CoGetContextToken",1},{"combase.dll","CoGetContextToken",1},{"ole32.dll","CoGetObjectContext",2},{"combase.dll","CoGetObjectContext",2},
         {"ole32.dll","CoGetApartmentType",2},{"combase.dll","CoGetApartmentType",2},
@@ -279,6 +280,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_context(GuestState& sta
 #include "windows_com_context_callback.inc"
     }
     try{
+#include "com_registration_misc.inc"
         if(name=="CoGetSystemSecurityPermissions"){
             const auto selector=static_cast<std::uint32_t>(arg(0));
             const auto out=arg(1);

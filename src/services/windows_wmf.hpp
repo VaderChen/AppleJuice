@@ -24,6 +24,7 @@ std::vector<std::pair<std::size_t,std::size_t>> wmf_records(std::span<const std:
 // WMF 沒有世界座標矩陣，旋轉／斜切、字形索引、垂直字距與圖樣筆刷擲 domain_error；座標超出 16 位元擲 range_error。
 void wmf_begin(GuiMetafile& meta,bool disk);
 void wmf_draw(GuiMetafile& meta,const GuiDraw& draw,const GuiTransform& output=gui_identity);
+void wmf_draw_icon(GuiMetafile& meta,const GuiDraw& draw,const GuiIcon& icon,unsigned flags);
 void wmf_record(GuiMetafile& meta,std::uint16_t function,std::span<const std::uint16_t> parameters);
 void wmf_finish(GuiMetafile& meta);
 // EMF → WMF 共用 GDI 的映射模式；旗標依序為內嵌原圖、placeable 標頭、傳統裁切。

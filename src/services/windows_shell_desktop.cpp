@@ -24,15 +24,20 @@ std::string file_uri(std::string value){
 }
 namespace {
 std::chrono::milliseconds gui_area_cache_window(){
-    static const auto window=[] {const auto* value=std::getenv("X64ARM_GUI_AREA_CACHE_MS");return std::chrono::milliseconds(value && *value?std::atoll(value):100LL);}();
+    static const auto window=[] {const auto* value=std::getenv("X64ARM_GUI_AREA_CACHE_MS");return std::chrono::milliseconds(value && *value?std::atoll(value):1000LL);}();
     return window;
 }
 }
 // 螢幕與工作區一起查、一起快取：GetMonitorInfo 每次都要兩者，Chromium 的 GPU 程序每個 Present 呼叫一次。
-// 顯示器設定變更後最多沿用快取 100 ms；X64ARM_GUI_AREA_CACHE_MS=0 關閉。
+// 宿主的螢幕參數變更通知（後端 display_generation）讓快取立即失效；沒有通知的變更（Dock 大小、自動隱藏只影響工作區）
+// 最多沿用 1 秒。原本固定 100 ms 過期，NSScreen.visibleFrame 不時要 1～2 ms，每 100 ms 在協調者上重查一次。
+// X64ARM_GUI_AREA_CACHE_MS=<毫秒> 調整保底時間，0 關閉快取。
 void WindowsServices::refresh_gui_areas(){
     const auto now=std::chrono::steady_clock::now();
-    if(gui_area_cached_!=std::chrono::steady_clock::time_point{} && gui_area_cache_window().count()>0 && now-gui_area_cached_<gui_area_cache_window())return;
+    const auto generation=native_gui_?native_gui_->display_generation():0;
+    if(gui_area_cached_!=std::chrono::steady_clock::time_point{} && gui_area_cache_window().count()>0 && generation==gui_area_generation_ &&
+       now-gui_area_cached_<gui_area_cache_window())return;
+    gui_area_generation_=generation;
     gui_screen_cache_=native_gui_?native_gui_->screen_area():Rect{0,0,1440,900};
     gui_work_cache_=native_gui_?native_gui_->work_area():Rect{0,0,1440,900};
     gui_monitor_cache_=native_gui_?native_gui_->monitors():std::vector<GuiMonitor>{};

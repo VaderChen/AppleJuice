@@ -437,6 +437,7 @@ public:
     mutable std::shared_ptr<const ResidentExternalWake> resident_external_source_;
     // 螢幕／工作區查詢結果的短期快取（X64ARM_GUI_AREA_CACHE_MS，預設 100）；NSScreen 每次約 0.45 ms，Chromium 每幀都查。
     std::chrono::steady_clock::time_point gui_area_cached_{};
+    std::uint64_t gui_area_generation_{};
     std::array<std::int32_t,4> gui_screen_cache_{},gui_work_cache_{};
     std::vector<GuiMonitor> gui_monitor_cache_;
     // 常駐熱路徑（每次服務返回、每次重新進入本體）的執行緒索引。執行緒表只增不刪：已結束者
@@ -1561,7 +1562,7 @@ private:
                           const CrtLocaleCategory&,bool,std::uint64_t,bool);
     std::uint64_t create_msvcp_ctype(GuestState&,GuestMemory&,unsigned,unsigned,const CrtLocaleCategory&,unsigned);
     std::array<std::uint64_t,3> initialize_msvcp_punctuation(GuestMemory&,GuestState&,std::uint64_t,unsigned,std::string_view,std::uint16_t,std::uint16_t);
-    void release_msvcp_money_field(GuestState&,GuestMemory&,std::uint64_t,std::uint64_t,unsigned,unsigned);
+    void release_msvcp_money_field(GuestState&,GuestMemory&,std::uint64_t,std::uint64_t,std::uint64_t,unsigned,unsigned);
     void release_msvcp_field_cow(GuestState&,GuestMemory&,std::uint64_t,unsigned);
     void initialize_msvcp_numeric_facet(GuestState&,GuestMemory&,std::uint64_t,bool,bool,const CrtLocaleCategory&,std::uint32_t,bool=false,unsigned variant=0);
     void queue_msvcp_facet_retirement(std::uint64_t);
@@ -1938,6 +1939,7 @@ private:
     void wake_threads(GuestMemory& memory);
     enum class ThreadWakeScope { All, Condition, Slim, Critical, Objects, Address };
     bool resolve_thread_waits(GuestMemory&,ThreadWakeScope scope=ThreadWakeScope::All,std::uint64_t address=0);
+    void wake_address_waiters(GuestMemory&,std::uint64_t address,bool single);
     void schedule(GuestState& state, GuestMemory& memory, bool control_requests_only=false);
     // 常駐平行時協調者在其他 worker 執行中切換 slot 0 的目前客體（只做 schedule 的保存／載入，不輪詢、不選人）。
     void switch_resident_current(GuestState& state, GuestMemory& memory, std::uint64_t target);
@@ -2357,6 +2359,7 @@ private:
     bool match_gui_hotkey(const GuiMessage&);
     bool translate_gui_key(const GuiMessage&,std::uint32_t flags);
     std::optional<std::uint64_t> gui_edit_input(GuestMemory&,const GuiMessage&,bool);
+    bool begin_edit_word_break(GuestState&,GuestMemory&,const GuiMessage&);
     void refresh_clipboard(bool local = false);
     void notify_clipboard(const GuiClipboardNoticeResult* published=nullptr);
     GuiClipboardNoticeResult clipboard_notice(ClipboardNoticeAction,std::uint64_t=0,std::uint64_t=0,std::optional<std::uint64_t> = {});

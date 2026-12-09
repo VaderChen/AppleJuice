@@ -66,6 +66,11 @@ std::uint32_t resource_type(const Resource& value,std::uint32_t filter){return !
 }
 std::span<const WindowsServiceDescriptor> mpr_service_descriptors(){
     static constexpr WindowsServiceDescriptor values[]{
+        {"mpr.dll","MultinetGetConnectionPerformanceA",2},{"mpr.dll","MultinetGetConnectionPerformanceW",2},
+        {"mpr.dll","WNetLogonA",2},{"mpr.dll","WNetLogonW",2},{"mpr.dll","WNetLogoffA",2},{"mpr.dll","WNetLogoffW",2},{"mpr.dll","WNetVerifyPasswordA",2},{"mpr.dll","WNetVerifyPasswordW",2},
+        {"mpr.dll","WNetCachePassword",6},{"mpr.dll","WNetGetCachedPassword",5},{"mpr.dll","WNetRemoveCachedPassword",3},{"mpr.dll","WNetEnumCachedPasswords",5},
+        {"mpr.dll","PwdChangePasswordA",4},{"mpr.dll","PwdChangePasswordW",4},{"mpr.dll","PwdGetPasswordStatusA",3},{"mpr.dll","PwdGetPasswordStatusW",3},
+        {"mpr.dll","PwdSetPasswordStatusA",3},{"mpr.dll","PwdSetPasswordStatusW",3},
         {"mpr.dll","#22",1,0,0,1},{"mpr.dll","#23",2,0,0,2},{"mpr.dll","#24",1},
         {"mpr.dll","WNetOpenEnumA",5},{"mpr.dll","WNetOpenEnumW",5},{"mpr.dll","WNetEnumResourceA",4},{"mpr.dll","WNetEnumResourceW",4},{"mpr.dll","WNetCloseEnum",1},
         {"mpr.dll","WNetGetResourceParentA",3},{"mpr.dll","WNetGetResourceParentW",3},{"mpr.dll","WNetGetResourceInformationA",4},{"mpr.dll","WNetGetResourceInformationW",4},
@@ -434,6 +439,28 @@ std::optional<std::uint32_t> WindowsServices::invoke_mpr(GuestState& state,Guest
             return done(error);
         }
         const auto network_files=filesystem_.network_files();
+        if(symbol.starts_with("MultinetGetConnectionPerformance")){
+            // (LPNETRESOURCE lpNetResource, LPNETCONNECTINFOSTRUCT｛cbStructure, dwFlags, dwSpeed, dwDelay, dwOptDataSize｝)：
+            // 查詢已連線資源的連線品質；以本機名稱或遠端名稱比對目前的連線。宿主沒有提供速度與延遲量測，欄位為 0（文件定義的「未知」）。
+            require(arg(0) && arg(1));
+            if(memory.load(GuestAddress{arg(1)},32)<20)return done(87);
+            memory.check(GuestAddress{arg(1)},20,Access::Write);
+            const auto local=text(memory.load(GuestAddress{arg(0)+16},bits)),remote=text(memory.load(GuestAddress{arg(0)+16+unit},bits));
+            const auto letter=local.size()==2 && local[1]==u':'?static_cast<char16_t>(local[0]>=u'a' && local[0]<=u'z'?local[0]-u'a'+u'A':local[0]):u'\0';
+            bool connected=false;
+            for(const auto& row:network_files->connections(scope)){
+                if(letter && row->drive && static_cast<char16_t>(row->drive)==letter)connected=true;
+                if(!remote.empty() && canonical(row->remote)==canonical(remote))connected=true;
+            }
+            if(!connected)return done(2250); // ERROR_NOT_CONNECTED
+            for(unsigned offset=4;offset<20;offset+=4)memory.store(GuestAddress{arg(1)+offset},32,0);
+            return done(0);
+        }
+        if(symbol.starts_with("WNetLogon") || symbol.starts_with("WNetLogoff") || symbol.starts_with("WNetVerifyPassword") || symbol=="WNetCachePassword" || symbol=="WNetGetCachedPassword" ||
+           symbol=="WNetRemoveCachedPassword" || symbol=="WNetEnumCachedPasswords" || symbol.starts_with("PwdChangePassword") || symbol.starts_with("PwdGetPasswordStatus") || symbol.starts_with("PwdSetPasswordStatus")){
+            // Windows 9x 的網路登入與密碼清單（.pwl）家族；NT 系列沒有這套機制（WN_NOT_SUPPORTED）。
+            return done(50);
+        }
         if(symbol=="WNetClearConnections"){
             std::set<std::u16string> names;
             for(const auto& row:network_files->connections(scope))

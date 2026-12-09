@@ -27,6 +27,7 @@ struct Message {std::uint64_t owner{},wparam{},lparam{};std::uint32_t message{};
 class Icons {
 public:
     Result apply(std::uint32_t action,const Change&);
+    std::optional<std::uint64_t> find_token(std::uint64_t owner,std::uint32_t id,const std::optional<WindowsGuid>& guid)const;
     const std::map<std::uint64_t,Icon>& values()const{return values_;}
     std::uint64_t focused()const{return focused_;}
     std::optional<Message> event(const Event&)const;

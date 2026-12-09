@@ -879,7 +879,18 @@ int main(int argc, char** argv) {
         // 並在需要時回報較多的邏輯處理器（X64ARM_GUEST_LOGICAL_PROCESSORS，明確設定時以設定為準；子程序沿用）。
         // 父程序（例如 Steam）傳下的 affinity 若是原核心數的完整遮罩，改為新核心數的完整遮罩；其他遮罩只保留新核心數內的位元。
         if(command=="run-pe" && jit && host_clock && argc>=3){
-            if(const auto* program=cli::find_program_compatibility(argv[2]); program && program->processors){
+            const auto* program=cli::find_program_compatibility(argv[2]);
+            if(program && program->gpu_vendor){
+                // 個別程式的顯示卡廠商編號（services/windows_display_identity.hpp 的 reported_vendor_id）。
+                const auto* requested=std::getenv("X64ARM_GPU_VENDOR_ID");
+                if(!requested || !*requested){char text[16];std::snprintf(text,sizeof(text),"0x%04x",program->gpu_vendor);::setenv("X64ARM_GPU_VENDOR_ID",text,1);}
+                if(!program->gpu_driver_version.empty()){
+                    const auto* version=std::getenv("X64ARM_GPU_DRIVER_VERSION");
+                    if(!version || !*version)::setenv("X64ARM_GPU_DRIVER_VERSION",std::string(program->gpu_driver_version).c_str(),1);
+                }
+                std::clog<<"program_compatibility gpu_vendor="<<std::getenv("X64ARM_GPU_VENDOR_ID")<<'\n';
+            }
+            if(program && program->processors){
                 const auto full_mask=[](unsigned count){return count>=64?~std::uint64_t{0}:(std::uint64_t{1}<<count)-1;};
                 const auto previous=full_mask(processor_count);
                 processor_count=std::min<unsigned>(program->processors,static_cast<unsigned>(host_physical_processors()));

@@ -1,7 +1,18 @@
             graphics_handled=true;auto swap=typed(arg(0),Kind::SwapChain);if(!d3d11_on_stream_thread)present_thread_=threads_.current;
             require(u32(1)<=4 && !(u32(2)&~0x21bU));
-            const bool target_available=swap->remote_window || gui_.windows.contains(swap->window);
-            if(!target_available)result=0x887a0001U; // 本程序已經銷毀交換鏈綁定的 HWND。
+            // 合成交換鏈尚未繫結視窗（或視窗已銷毀）：畫面留在後方緩衝，由合成層在提交時取用。
+            const bool composition_only=swap->composition && !gui_.windows.contains(swap->window);
+            const bool target_available=!composition_only && (swap->remote_window || gui_.windows.contains(swap->window));
+            // 本程序的子視窗掛在其他程序的視窗下（例如繪圖程序替瀏覽器程序視窗建立的合成子視窗）：螢幕上可見的是父視窗，
+            // 子視窗在本程序沒有可見的原生視圖，影格改發布到父視窗的共用影格，由父視窗擁有者呈現。
+            std::uint64_t remote_parent=0;
+            if(const auto local=gui_.windows.find(swap->window);local!=gui_.windows.end() && (local->second.style&0x40000000U) && local->second.parent &&
+               !gui_.windows.contains(local->second.parent)){
+                const auto shared=shared_gui_window(local->second.parent);
+                if(shared && shared->process!=process_id())remote_parent=local->second.parent;
+            }
+            if(composition_only){++swap->frames;swap->present_ticks=runtime_.clock_ticks;}
+            else if(!target_available)result=0x887a0001U; // 本程序已經銷毀交換鏈綁定的 HWND。
             // 顯示緩衝都在途時，呈現會在 nextDrawable 等到下一次垂直同步；Present 在全體靜止的服務邊界執行，等待期間
             // 所有客體執行緒一起停（DQ3 讀取畫面每幀約 12 ms，讀取執行緒近四成時間被凍結）。改讓呼叫端進入重試等待、
             // 交出 vCPU，緩衝釋出或約兩幀的保底期限到時重新執行整個 Present（見 resolve_thread_waits）。只用於常駐 AOT 多 vCPU：
@@ -45,7 +56,7 @@
                 auto producer=object(swap->device).identity->native;
                 static const bool gpu_handoff=[] {const auto* value=std::getenv("X64ARM_METAL_PRESENT_HANDOFF");return !value || std::string_view(value)=="1";}();
                 // 命令串流：整段呈現依序交給命令執行緒（只碰 GPU 資源，不碰客體記憶體），串流執行緒不必等它把前面的繪製編碼完。交換鏈其他方法都走完整服務，那裡會先等呈現做完。
-                const bool stream_present=d3d11_on_stream_thread && gpu_handoff && dirty.empty() && !scroll && view.resource->desc.samples==1 && gui_.windows.contains(swap->window);
+                const bool stream_present=d3d11_on_stream_thread && gpu_handoff && dirty.empty() && !scroll && view.resource->desc.samples==1 && !remote_parent && gui_.windows.contains(swap->window);
                 if(stream_present){
                     d3d11_stream_post_present(producer,[swap,producer,view,shared_view,interval=u32(1)?1:0]{
                         producer->graphics_handoff(*swap->native,shared_view);
@@ -85,7 +96,8 @@
                         {static_cast<std::uint32_t>(r[0]),static_cast<std::uint32_t>(r[1]),0},
                         {static_cast<std::uint32_t>(r[0]),static_cast<std::uint32_t>(r[1]),0,static_cast<std::uint32_t>(r[2]),static_cast<std::uint32_t>(r[3]),1});
                 }
-                if(gui_.windows.contains(swap->window)){swap->native->graphics_present(composed);record_diagnostic("d3d11_present_local");}
+                if(remote_parent){publish_remote_frame(remote_parent,*swap->native,composed);record_diagnostic("d3d11_present_remote_parent");}
+                else if(gui_.windows.contains(swap->window)){swap->native->graphics_present(composed);record_diagnostic("d3d11_present_local");}
                 else {publish_remote_frame(swap->window,*swap->native,composed);record_diagnostic("d3d11_present_remote");}
                 std::swap(swap->present_frame,swap->present_spare);
                 if(gpu_handoff)swap->native->graphics_handoff(*producer,shared_view);else swap->native->graphics_flush(true);

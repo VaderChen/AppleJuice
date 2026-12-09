@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <iterator>
 #include <string_view>
 #include "x64arm/memory.hpp"
 
@@ -14,6 +15,7 @@ inline constexpr std::string_view classic_symbols[]{
     "?id@?$numpunct@D@std@@2V0locale@2@A","?id@?$ctype@_W@std@@2V0locale@2@A",
     "?id@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A","?id@?$numpunct@_W@std@@2V0locale@2@A"
 };
+inline constexpr unsigned classic_cell_count=1+std::size(classic_symbols);
 inline constexpr unsigned compact_classic_id(std::string_view name){
     if(name=="?id@?$codecvt@_WDH@std@@2V0locale@2@A")return 2;
     for(unsigned i=0;i<sizeof(classic_symbols)/sizeof(classic_symbols[0]);++i)
@@ -115,16 +117,11 @@ inline constexpr std::string_view vc6_facets[]{
 };
 inline constexpr std::string_view wide_facets[]{X64ARM_STD_FACETS("_W"),X64ARM_FACET_ITER("time_get","_W","istream")};
 inline constexpr std::string_view modern_ushort[]{X64ARM_FACET_ID("collate@G"),X64ARM_FACET_ID("numpunct@G")};
-#define X64ARM_MONEY_MESSAGE(ch) X64ARM_FACET_ID("messages@" ch),X64ARM_FACET_ITER("money_get",ch,"istream"), \
-    X64ARM_FACET_ITER("money_put",ch,"ostream"),X64ARM_FACET_ID("moneypunct@" ch "$00"),X64ARM_FACET_ID("moneypunct@" ch "$0A@")
-inline constexpr std::string_view system_facets[]{
-    X64ARM_MONEY_MESSAGE("D"),X64ARM_MONEY_MESSAGE("G"),X64ARM_MONEY_MESSAGE("_W"),X64ARM_FACET_ITER("time_get","G","istream")
-};
+inline constexpr std::string_view time_get_ushort=X64ARM_FACET_ITER("time_get","G","istream");
 inline constexpr std::string_view unicode_facets[]{
     X64ARM_FACET_ID("codecvt@_SDU_Mbstatet@@"),X64ARM_FACET_ID("codecvt@_S_QU_Mbstatet@@"),
     X64ARM_FACET_ID("codecvt@_UDU_Mbstatet@@"),X64ARM_FACET_ID("codecvt@_U_QU_Mbstatet@@")
 };
-#undef X64ARM_MONEY_MESSAGE
 #undef X64ARM_STD_FACETS
 #undef X64ARM_FACET_ITER
 #undef X64ARM_FACET_ID

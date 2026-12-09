@@ -10,6 +10,7 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include "service_callback_task.hpp"
+#include "ole_package_class.h"
 #include <algorithm>
 #include <array>
 
@@ -32,9 +33,17 @@ std::u16string guid_text(const Guid& g){
 }
 std::span<const WindowsServiceDescriptor> ole_advise_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
-        {"ole32.dll","CreateOleAdviseHolder",1},{"ole32.dll","CreateDataAdviseHolder",1},{"ole32.dll","OleRegEnumVerbs",2},
+        {"ole32.dll","CreateOleAdviseHolder",1},{"ole32.dll","CreateDataAdviseHolder",1},{"ole32.dll","CreateDataCache",4},
+        {"ole32.dll","OleCreateDefaultHandler",4},{"ole32.dll","OleCreateEmbeddingHelper",6,0,0,0x4},
+        {"ole32.dll","OleRegEnumVerbs",2},
         {"ole32.dll","OleRegEnumFormatEtc",3,0,0,0x2},{"ole32.dll","OleDraw",4,0,0,0x2},{"ole32.dll","OleLoad",4},{"ole32.dll","OleSave",3,0,0,0x4},
+        {"ole32.dll","OleCreate",7,0,0,0x4},{"ole32.dll","OleCreateEx",12,0,0,0x1c},
         {"ole32.dll","OleCreateFromFile",8,0,0,0x8},{"ole32.dll","OleCreateFromFileEx",13,0,0,0x38},
+        {"ole32.dll","OleCreateFromData",7,0,0,0x4},{"ole32.dll","OleCreateFromDataEx",12,0,0,0x1c},
+        {"ole32.dll","OleCreateLink",7,0,0,0x4},{"ole32.dll","OleCreateLinkEx",12,0,0,0x1c},
+        {"ole32.dll","OleCreateLinkToFile",7,0,0,0x4},{"ole32.dll","OleCreateLinkToFileEx",12,0,0,0x1c},
+        {"ole32.dll","OleCreateLinkFromData",7,0,0,0x4},{"ole32.dll","OleCreateLinkFromDataEx",12,0,0,0x1c},
+        {"ole32.dll","OleCreateStaticFromData",7,0,0,0x4},
         {"internal-ole32-oleadvise","QueryInterface",3},{"internal-ole32-oleadvise","AddRef",1},{"internal-ole32-oleadvise","Release",1},
         {"internal-ole32-oleadvise","Advise",3},{"internal-ole32-oleadvise","Unadvise",2,0,0,0x2},{"internal-ole32-oleadvise","EnumAdvise",2},
         {"internal-ole32-oleadvise","SendOnRename",2},{"internal-ole32-oleadvise","SendOnSave",1},{"internal-ole32-oleadvise","SendOnClose",1},
@@ -48,6 +57,8 @@ std::span<const WindowsServiceDescriptor> ole_advise_service_descriptors(){
     return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_ole_advise(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if(service.symbol=="CreateDataCache" || service.symbol=="OleCreateDefaultHandler" || service.symbol=="OleCreateEmbeddingHelper")
+        return invoke_winrt_activation(state,memory,service);
     return nested_continuation(state,memory,"OLE advise",[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
         using service_callback::Task;
         const WindowsCall call(s,m,service);const auto finish=[&](std::uint64_t value){call.return_to(s,value);return std::optional<std::uint32_t>{};};
@@ -110,9 +121,21 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole_advise(GuestState& stat
                     const auto open=[&](std::uint64_t parent,std::u16string_view path)->Task<std::uint64_t>{const auto cell=out_cell();
                         if(co_await api("advapi32.dll","RegOpenKeyExW",{parent,text(path),0,0x20019,cell}))co_return 0;co_return m.load(GuestAddress{cell},bits);};
                     const auto close=[&](std::uint64_t key)->Task<std::uint32_t>{if(key)(void)co_await api("advapi32.dll","RegCloseKey",{key});co_return 0;};
-                    const auto class_key=co_await open(root,u"CLSID\\"+guid_text(clsid));if(!class_key)co_return finish(regdb_e_classnotreg);
-                    const auto list_key=co_await open(class_key,verbs?u"Verb":u"DataFormats\\GetSet");(void)co_await close(class_key);
-                    if(!list_key)co_return finish(verbs?oleobj_e_noverbs:regdb_e_keymissing);
+                    const auto publish_verbs=[&](OleVerbEnum e){
+                        const auto object=object_of(3);ole_verb_enums_.emplace(object,std::move(e));
+                        m.store(GuestAddress{output},bits,object);return finish(s_ok);
+                    };
+                    const auto class_key=co_await open(root,u"CLSID\\"+guid_text(clsid));
+                    const auto list_key=class_key?co_await open(class_key,verbs?u"Verb":u"DataFormats\\GetSet"):0;
+                    if(class_key)(void)co_await close(class_key);
+                    if(!list_key){
+                        // 內建封裝類別可由 COM 直接啟用，即使客體尚無登錄項目。
+                        if(verbs && clsid==ole_guid(X64ARM_OLE_PACKAGE_CLASS)){
+                            OleVerbEnum e;e.verbs.push_back({0,u"Open",0,2});
+                            co_return publish_verbs(std::move(e));
+                        }
+                        co_return finish(!class_key?regdb_e_classnotreg:verbs?oleobj_e_noverbs:regdb_e_keymissing);
+                    }
                     // 子機碼名稱與預設值。
                     std::vector<std::pair<std::u16string,std::u16string>> rows;const auto name_buffer=scratch(512),value_buffer=scratch(2048),length=scratch(4),type=scratch(4);
                     for(std::uint32_t index=0;index<4096;++index){
@@ -136,7 +159,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole_advise(GuestState& stat
                                     row.name=value.substr(0,value.size()-parts.back().size()-parts[parts.size()-2].size()-2);}}
                             e.verbs.push_back(std::move(row));}
                         std::stable_sort(e.verbs.begin(),e.verbs.end(),[](const auto& a,const auto& b){return a.verb<b.verb;});
-                        const auto object=object_of(3);ole_verb_enums_.emplace(object,std::move(e));m.store(GuestAddress{output},bits,object);co_return finish(s_ok);
+                        co_return publish_verbs(std::move(e));
                     }
                     const auto direction=static_cast<std::uint32_t>(call(1));std::vector<std::uint8_t> formats;std::uint32_t count=0;
                     for(const auto& [sub,value]:rows){(void)sub;const auto parts=fields(value);if(parts.size()<4)continue;
@@ -157,6 +180,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole_advise(GuestState& stat
                     (void)co_await release(view);co_return finish(result);
                 }
                 #include "ole_create_from_file.inc"
+                #include "ole_create_static_from_data.inc"
                 if(name=="OleSave"){
                     // (pPS, pStg, fSameAsLoad)
                     if(!call(0) || !call(1))co_return finish(e_invalidarg);const auto clsid=scratch(16);
@@ -168,8 +192,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole_advise(GuestState& stat
                     // (pStg, riid, pClientSite, ppvObj)
                     if(!call(3))co_return finish(e_invalidarg);m.store(GuestAddress{call(3)},bits,0);if(!call(0) || !call(1))co_return finish(e_invalidarg);
                     const auto clsid=scratch(16);if(const auto hr=static_cast<std::uint32_t>(co_await api("ole32.dll","ReadClassStg",{call(0),clsid}));failed(hr))co_return finish(hr);
+                    if(!(m.load(GuestAddress{clsid},64) | m.load(GuestAddress{clsid+8},64)))co_return finish(regdb_e_classnotreg);
                     const auto cell=out_cell();
-                    if(const auto hr=static_cast<std::uint32_t>(co_await api("ole32.dll","CoCreateInstance",{clsid,0,3,bytes(iid_unknown),cell}));failed(hr))co_return finish(hr);
+                    const auto unknown=bytes(iid_unknown);
+                    auto activated=static_cast<std::uint32_t>(co_await api("ole32.dll","CoCreateInstance",{clsid,0,3,unknown,cell}));
+                    if(activated==regdb_e_classnotreg || activated==0x80040111U)
+                        activated=static_cast<std::uint32_t>(co_await api("ole32.dll","OleCreateDefaultHandler",{clsid,0,unknown,cell}));
+                    if(failed(activated))co_return finish(activated);
                     const auto object=m.load(GuestAddress{cell},bits);std::uint64_t ole_object=0;bool site_set=false;
                     if(call(2)){const auto ole_cell=out_cell();if(!failed(co_await com(object,0,{bytes(iid_ole_object),ole_cell})))ole_object=m.load(GuestAddress{ole_cell},bits);
                         if(ole_object){const auto status=scratch(4);

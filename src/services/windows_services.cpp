@@ -8,6 +8,7 @@
 #include "msvcp_legacy_multibyte.hpp"
 #include "msvcp_mp_integer.hpp"
 #include "msvcp_future_exports.hpp"
+#include "msvcp_sync_objects.hpp"
 #include "concrt_identity.hpp"
 #include "concrt_exception.hpp"
 #include "concrt_resource.hpp"
@@ -1318,6 +1319,9 @@ void WindowsServices::initialize(GuestMemory& memory, std::u16string_view comman
         initialize_guest_image(lockit_base,x86_?std::span<const std::uint8_t>{msvcp_lockit::image_x86}:
             std::span<const std::uint8_t>{msvcp_lockit::image_x64},u"[guest-msvcp-lockit]",{},lockit_imports,msvcp_lockit::image_slots,"guest_stl_lock_banks");
         auto& lock_exports=runtime_.builtin_images.at(lockit_base).export_names;
+        const auto once_slow=std::bit_cast<std::array<std::uint8_t,8>>(host_service_stub("internal-msvcp","LegacyOnce").value);
+        memory.initialize_readonly(GuestAddress{lockit_base+lock_exports.at("guest_legacy_once_slow")},
+            std::span(once_slow).first(x86_?4U:8U));
         static const auto latin1_masks=[]{
             std::array<std::uint16_t,256> masks{};
             for(unsigned i=0;i<masks.size();++i)masks[i]=windows_nls_character_type(static_cast<char16_t>(i),1);
@@ -1694,22 +1698,34 @@ void WindowsServices::initialize(GuestMemory& memory, std::u16string_view comman
             if(!x86_ && (ver==70 || ver==71))continue;
             money_bind("money_parse",row,resolve("msvcp"+std::to_string(ver)+".dll",ver<80?"_Stold":"_Stoldx"));
         }
-        for(unsigned modern=0;modern<2;++modern){
-            const auto dll=modern?"msvcp90.dll":"msvcp60.dll";
-            const auto& entries=runtime_.builtin_images.at(stream_base).export_names;
+        const auto& money_string_exports=runtime_.builtin_images.at(collate_base).export_names;
+        static constexpr const char* money_runtime[]{"msvcp60.dll","msvcp90.dll","msvcp140.dll"};
+        for(unsigned row=0;row<std::size(money_runtime);++row){
+            const auto dll=money_runtime[row];
+            const auto& legacy_strings=runtime_.builtin_images.at(stream_base).export_names;
             for(unsigned wide=0;wide<2;++wide){
-                const unsigned at=2*modern+wide;
+                const unsigned at=2*row+wide;
                 money_bind("money_buffer_read",2*at,resolve(dll,wide?peek_wide:peek_byte));
                 money_bind("money_buffer_read",2*at+1,resolve(dll,wide?take_wide:take_byte));
-                for(unsigned i=0;i<msvcp_money::field_methods.size();++i){
-                    const auto operation=msvcp_money::string_method(!modern,wide,msvcp_money::field_methods[i]);
-                    money_bind("money_strings",4*at+i,GuestAddress{stream_base+entries.at(operation)});
+                if(row<2){
+                    for(unsigned i=0;i<msvcp_money::field_methods.size();++i){
+                        const auto operation=msvcp_money::string_method(!row,wide,msvcp_money::field_methods[i]);
+                        money_bind("money_strings",4*at+i,GuestAddress{stream_base+legacy_strings.at(operation)});
+                    }
+                }else{
+                    const char* const methods[]{wide?"modern_mp_init_wide":"modern_mp_init_narrow",
+                        wide?"modern_mp_destroy_wide":"modern_mp_destroy_narrow",
+                        wide?"modern_mp_resize_wide":"modern_mp_resize_narrow","modern_mp_swap"};
+                    for(unsigned i=0;i<std::size(methods);++i)
+                        money_bind("money_strings",4*at+i,GuestAddress{collate_base+money_string_exports.at(methods[i])});
                 }
             }
         }
         money_bind("money_locale_lock",0,resolve("crt","_lock_locales"));
         money_bind("money_locale_lock",1,resolve("crt","_unlock_locales"));
         money_bind("money_ctype",0,host_service_stub("x64arm.msvc","LookupMoneyCtype"));
+        money_bind("money_modern_ctype",0,host_service_stub("x64arm.msvc","LookupCtype"));
+        money_bind("money_ctype_error",0,host_service_stub("x64arm.msvc","ThrowCtypeError"));
         money_bind("money_bad_cast",0,host_service_stub("x64arm.msvc","ThrowFieldBadCast"));
         money_bind("money_create",0,host_service_stub("x64arm.msvc","CreateNumericFacet"));
         money_bind("money_printf",0,resolve("ucrtbase.dll","__stdio_common_vsprintf"));
@@ -1717,8 +1733,8 @@ void WindowsServices::initialize(GuestMemory& memory, std::u16string_view comman
         const auto& ctype_entries=runtime_.builtin_images.at(lockit_base).export_names;
         money_bind("money_byte_is",0,GuestAddress{lockit_base+ctype_entries.at("guest_ctype_is_old")});
         money_bind("money_default_wide_is",0,GuestAddress{lockit_base+ctype_entries.at("guest_ctype_do_is")});
-        for(unsigned i=0;i<2;++i){
-            const auto dll=i?"msvcp90.dll":"msvcp60.dll";
+        for(unsigned i=0;i<std::size(money_runtime);++i){
+            const auto dll=money_runtime[i];
             money_bind("money_write",2*i,resolve(dll,narrow_put));
             money_bind("money_write",2*i+1,resolve(dll,wide_put));
         }
@@ -1745,7 +1761,12 @@ void WindowsServices::initialize(GuestMemory& memory, std::u16string_view comman
         for(unsigned wide=0;wide<2;++wide){
             coll_bind("coll_nls",2*wide,resolve("msvcp90.dll",wide?"_Wcscoll":"_Strcoll"));
             coll_bind("coll_nls",2*wide+1,resolve("msvcp90.dll",wide?"_Wcsxfrm":"_Strxfrm"));
+            // VC11 以後共用含語系名稱的 _Collvec。
+            coll_bind("modern_coll_nls",2*wide,resolve("msvcp120.dll",wide?"_Wcscoll":"_Strcoll"));
+            coll_bind("modern_coll_nls",2*wide+1,resolve("msvcp120.dll",wide?"_Wcsxfrm":"_Strxfrm"));
         }
+        coll_bind("modern_coll_allocate",0,resolve("crt","malloc"));
+        coll_bind("modern_coll_bad_alloc",0,resolve("msvcp120.dll","?_Xbad_alloc@std@@YAXXZ"));
         constexpr const char* conversion_dlls[]{"msvcp90.dll","msvcp120.dll","msvcp140.dll"};
         for(unsigned version_index=0;version_index<std::size(conversion_dlls);++version_index){
             coll_bind("coll_conversion_hosts",2*version_index,host_service_stub(conversion_dlls[version_index],"_Mbrtowc"));
@@ -2213,6 +2234,14 @@ GuestAddress WindowsServices::resolve_service(std::string_view dll,std::string_v
             return GuestAddress{};
         }
         lower=host;
+    }
+    if(symbol=="_Once" && msvcp_sync::legacy_once_provider(lower)){
+        if(allow_resident && trace_services_.empty() && !startup_profile::enabled()){
+            const auto base=msvcp_lockit::image_address(x86_);
+            if(const auto image=runtime_.builtin_images.find(base);image!=runtime_.builtin_images.end())
+                return GuestAddress{base+image->second.export_names.at("guest_legacy_once")};
+        }
+        return host_service_stub(lower,symbol);
     }
     if(x86_ && lower=="ntoskrnl.exe" && symbol.ends_with("ULONG64") &&
        (symbol.starts_with("READ_REGISTER_") || symbol.starts_with("WRITE_REGISTER_"))){
@@ -2910,16 +2939,17 @@ GuestAddress WindowsServices::resolve_service(std::string_view dll,std::string_v
     if((lower=="msvcp110.dll" || lower=="msvcp120.dll" || lower=="msvcp140.dll") &&
        std::ranges::find(msvcp_ctype_lifetime::tables,symbol)!=msvcp_ctype_lifetime::tables.end())
         return builtin_constant_address(lower,symbol);
-    if(const auto* entry=msvcp_classic::find(stream_version,symbol,x86_); entry && lower!="msvcp120_app.dll" && lower!="msvcp_win.dll"){
+    const auto* classic_locale=msvcp_classic::exported(stream_version,symbol,x86_);
+    if(classic_locale && lower!="msvcp120_app.dll" && lower!="msvcp_win.dll"){
         static const bool guest=[] {const auto* value=std::getenv("X64ARM_GUEST_CPP_STREAMS");return !value || std::string_view(value)!="0";}();
-        if(allow_resident && guest && !entry->resident.empty() && trace_services_.empty() && !startup_profile::enabled()){
+        if(allow_resident && guest && !classic_locale->resident.empty() && trace_services_.empty() && !startup_profile::enabled()){
             const auto base=msvcp_classic::image_address(x86_);
             if(const auto image=runtime_.builtin_images.find(base);image!=runtime_.builtin_images.end())
-                return GuestAddress{base+image->second.export_names.at(std::string(entry->resident)+std::to_string(stream_version))};
+                return GuestAddress{base+image->second.export_names.at(std::string(classic_locale->resident)+std::to_string(stream_version))};
         }
         return host_service_stub(lower,symbol);
     }
-    if(msvcp_classic::find(stream_version,symbol,!x86_)){
+    if(!classic_locale && msvcp_classic::exported(stream_version,symbol,!x86_)){
         if(required)throw std::invalid_argument("locale 入口與客體架構不符");
         return GuestAddress{};
     }
@@ -5359,9 +5389,11 @@ bool plain_local_service(const WindowsServiceDescriptor& descriptor) noexcept {
         // 原本每次全停（4 vCPU 每次約 93～195 µs）。X64ARM_LOCAL_PIPE_PEEK=0 關閉。
         static const bool pipe_peek=[] {const auto* value=std::getenv("X64ARM_LOCAL_PIPE_PEEK");return !value || std::string_view(value)!="0";}();
         if(pipe_peek && symbol=="PeekNamedPipe")return true;
-        static const bool sync_wake=[] {const auto* value=std::getenv("X64ARM_LOCAL_SYNC_WAKE");return value && std::string_view(value)=="1";}();
-        if(sync_wake && (symbol=="ReleaseSRWLockExclusive" || symbol=="ReleaseSRWLockShared" || symbol=="WakeConditionVariable" ||
-           symbol=="WakeAllConditionVariable" || symbol=="WakeByAddressSingle" || symbol=="WakeByAddressAll"))return true;
+        // X64ARM_LOCAL_SYNC_WAKE=1 全部開啟；=<位元遮罩> 個別開啟：2 SRW 釋放、4 WakeConditionVariable、8 WakeAllConditionVariable、16 WakeByAddress*。
+        static const unsigned sync_wake=[] {const auto* value=std::getenv("X64ARM_LOCAL_SYNC_WAKE");
+            const unsigned parsed=value?static_cast<unsigned>(std::strtoul(value,nullptr,0)):0U;return parsed==1U?30U:parsed;}();
+        if(sync_wake && (((sync_wake&2U) && (symbol=="ReleaseSRWLockExclusive" || symbol=="ReleaseSRWLockShared")) || ((sync_wake&4U) && symbol=="WakeConditionVariable") ||
+           ((sync_wake&8U) && symbol=="WakeAllConditionVariable") || ((sync_wake&16U) && (symbol=="WakeByAddressSingle" || symbol=="WakeByAddressAll"))))return true;
         // SRW 不交接（X64ARM_PARALLEL_SRW_RETRY=1）時，釋放只把最早的等待者改回可執行、不替它取得，沒有護送：SRW 釋放預設本地完成，
         // 被喚醒者由核心在回覆後交給停駐 slot（wake_parked）或單 slot 搶占。條件變數與位址等待的 Wake* 仍須 X64ARM_LOCAL_SYNC_WAKE=1。
         // X64ARM_LOCAL_SRW_WAKE=0 關閉。
@@ -6036,7 +6068,17 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
                 }
             }
         }
-        const std::unique_lock mapping_guard(detail::parallel_mapping_mutex());
+        // 狀態寫者不排空圖形讀者，不可私有化寫入時複製頁：NtSetEvent／NtResetEvent 的 PreviousState（第二參數）與
+        // ReleaseSemaphore 的前一計數（第三參數）指向寫入時複製頁時改取完整寫鎖。x86 參數在堆疊，沿用上方已讀好的 early_call。
+        const auto output_copy_on_write=[&]() noexcept -> bool {
+            const unsigned index=nt_event?1U:symbol=="ReleaseSemaphore"?2U:0U;
+            if(!index)return false;
+            try{
+                const auto pointer=x86_?(*early_call)(index):index==1?state.reg(Gpr::Rdx):state.reg(Gpr::R8);
+                return pointer && (memory.is_copy_on_write(GuestAddress{pointer}) || memory.is_copy_on_write(GuestAddress{pointer+3}));
+            }catch(...){return true;}
+        };
+        const detail::ParallelMappingLock::StateWriter mapping_guard{detail::parallel_mapping_mutex(),output_copy_on_write()};
         entry_runtime_profile::Scope duration(entry_runtime_profile::Kind::Service,state.rip.value,symbol);
         const WindowsCall arg(state,memory,descriptor);
         std::uint64_t value=0;

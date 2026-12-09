@@ -195,10 +195,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_etw_controller(GuestState& 
             const auto& saved=etw_sessions_.at(result.handle);const auto output=props.output(result.handle,*runtime_.traces.session(result.handle),saved.minimum,saved.maximum,saved.flush_timer,saved.file_errors,used(result.handle));
             memory.store(GuestAddress{arg(0)},64,result.handle);return finish(output);
         }
-        if(!name.starts_with("ControlTrace") && !name.starts_with("StopTrace") && !name.starts_with("QueryTrace") && !name.starts_with("FlushTrace"))throw HostCallFault("未知 ETW controller 入口");if(!arg(0) && !arg(1))return finish(87);
+        if(!name.starts_with("ControlTrace") && !name.starts_with("StopTrace") && !name.starts_with("QueryTrace") && !name.starts_with("FlushTrace") && !name.starts_with("UpdateTrace"))throw HostCallFault("未知 ETW controller 入口");if(!arg(0) && !arg(1))return finish(87);
         const auto handle=arg(0)?arg(0):runtime_.traces.find_session(text(arg(1)));auto found=etw_sessions_.find(handle);const auto core=runtime_.traces.session(handle);
         if(found==etw_sessions_.end() || !core || !core->active)return finish(4201);if(!etw_session_access(found->second))return finish(5);
-        const auto code=name.starts_with("StopTrace")?1U:name.starts_with("QueryTrace")?0U:name.starts_with("FlushTrace")?3U:static_cast<std::uint32_t>(arg(3));if(code>3)return finish(code<=5?50U:87U);std::uint32_t error=0;
+        const auto code=name.starts_with("StopTrace")?1U:name.starts_with("QueryTrace")?0U:name.starts_with("FlushTrace")?3U:name.starts_with("UpdateTrace")?2U:static_cast<std::uint32_t>(arg(3));if(code>3)return finish(code<=5?50U:87U);std::uint32_t error=0;
         if(code==2){auto options=core->options;auto info=found->second;const auto input_mode=props.get(64),timer=props.get(68),maximum=props.get(56);
             if(props.get(72))return finish(50);if(input_mode&~0x100U)return finish(87);
             if(info.private_logger){if(input_mode || maximum)return finish(87);}else{options.realtime=(input_mode&0x100U)!=0;options.header.mode=(options.header.mode&~0x100U)|input_mode;

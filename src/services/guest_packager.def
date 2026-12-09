@@ -1,0 +1,6 @@
+LIBRARY packager.dll
+EXPORTS
+    DllCanUnloadNow
+    DllGetClassObject
+    DllRegisterServer
+    DllUnregisterServer

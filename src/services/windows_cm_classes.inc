@@ -23,6 +23,16 @@ if(name.starts_with("CM_Get_Class_Key_Name")){
     const auto capacity=memory.load(GuestAddress{arg(2)},32);memory.check(GuestAddress{arg(2)},4,Access::Write);memory.store(GuestAddress{arg(2)},32,required);
     if(!arg(1) || capacity<required)return finish(26);memory.write(GuestAddress{arg(1)},bytes);return finish(0);
 }
+if(name.starts_with("CM_Get_Class_Name")){
+    // (ClassGuid, Buffer, pulLength, ulFlags)：安裝類別的名稱（Control\\Class\\{GUID} 的 Class 值）；類別不存在回 CR_NO_SUCH_VALUE。
+    if(!arg(0) || !arg(2))return finish(3);if(arg(3))return finish(4);
+    const auto* value=value_of(class_key(false,class_guid(arg(0))),u"class");if(!value || value->type!=1)return finish(37);
+    auto text=std::u16string(value->bytes.size()/2,u'\0');for(std::size_t i=0;i<text.size();++i)text[i]=static_cast<char16_t>(value->bytes[i*2]|value->bytes[i*2+1]<<8);
+    if(const auto end=text.find(u'\0');end!=text.npos)text.resize(end);
+    const auto bytes=encode(text);const auto required=wide?bytes.size()/2:bytes.size();
+    const auto capacity=memory.load(GuestAddress{arg(2)},32);memory.check(GuestAddress{arg(2)},4,Access::Write);memory.store(GuestAddress{arg(2)},32,required);
+    if(!arg(1) || capacity<required)return finish(26);memory.write(GuestAddress{arg(1)},bytes);return finish(0);
+}
 if(name.starts_with("CM_Open_Class_Key")){
     // (ClassGuid, pszClassName, samDesired, Disposition, phkClass, ulFlags)：HKLM 類別鍵對未提升的帳號只開放讀取，
     // 與 CM_Open_DevNode_Key 相同；建立新類別鍵需要寫入權，回 CR_ACCESS_DENIED。

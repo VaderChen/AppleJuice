@@ -1,3 +1,4 @@
+#include "token_elevation.hpp"
 #include "ansi_codepage.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/native_pdf.hpp"
@@ -241,6 +242,15 @@ std::span<const WindowsServiceDescriptor> printing_service_descriptors(){
         {"spoolss.dll","DllFreeSplStr",1},{"spoolss.dll","ReallocSplStr",2},
         {"spoolss.dll","PackStrings",4},
         {"spoolss.dll","AddFormA",3},{"spoolss.dll","AddFormW",3},{"spoolss.dll","SetFormA",4},{"spoolss.dll","SetFormW",4},{"spoolss.dll","DeleteFormA",2},{"spoolss.dll","DeleteFormW",2},
+        {"winspool.drv","AddMonitorA",3},{"winspool.drv","AddMonitorW",3},{"winspool.drv","AddPortA",3},{"winspool.drv","AddPortExA",4},{"winspool.drv","AddPortExW",4},
+        {"winspool.drv","AddPortW",3},{"winspool.drv","AddPrintProcessorA",4},{"winspool.drv","AddPrintProcessorW",4},{"winspool.drv","AddPrintProvidorA",3},{"winspool.drv","AddPrintProvidorW",3},
+        {"winspool.drv","AddPrinterA",3},{"winspool.drv","AddPrinterConnectionA",1},{"winspool.drv","AddPrinterConnectionW",1},{"winspool.drv","AddPrinterDriverA",3},{"winspool.drv","AddPrinterDriverExA",4},
+        {"winspool.drv","AddPrinterDriverExW",4},{"winspool.drv","AddPrinterDriverW",3},{"winspool.drv","AddPrinterW",3},{"winspool.drv","AdvancedDocumentPropertiesA",5},{"winspool.drv","AdvancedDocumentPropertiesW",5},
+        {"winspool.drv","ConfigurePortA",3},{"winspool.drv","ConfigurePortW",3},{"winspool.drv","ConnectToPrinterDlg",2},{"winspool.drv","DeleteMonitorA",3},{"winspool.drv","DeleteMonitorW",3},
+        {"winspool.drv","DeletePortA",3},{"winspool.drv","DeletePortW",3},{"winspool.drv","DeletePrintProcessorA",3},{"winspool.drv","DeletePrintProcessorW",3},{"winspool.drv","DeletePrintProvidorA",3},
+        {"winspool.drv","DeletePrintProvidorW",3},{"winspool.drv","DeletePrinter",1},{"winspool.drv","DeletePrinterConnectionA",1},{"winspool.drv","DeletePrinterConnectionW",1},{"winspool.drv","DeletePrinterDriverA",3},
+        {"winspool.drv","DeletePrinterDriverExA",5},{"winspool.drv","DeletePrinterDriverExW",5},{"winspool.drv","DeletePrinterDriverW",3},{"winspool.drv","DeviceCapabilities",5},{"winspool.drv","PrinterProperties",2},
+        {"winspool.drv","UploadPrinterDriverPackageA",7},{"winspool.drv","UploadPrinterDriverPackageW",7},{"winspool.drv","XcvDataW",8},
         {"winspool.drv","EnumPrintersA",7},{"winspool.drv","EnumPrintersW",7},{"winspool.drv","OpenPrinterA",3},{"winspool.drv","OpenPrinterW",3},{"winspool.drv","ClosePrinter",1},
         {"winspool.drv","GetPrinterA",5},{"winspool.drv","GetPrinterW",5},{"winspool.drv","GetPrinterDriverA",6},{"winspool.drv","GetPrinterDriverW",6},
         {"winspool.drv","DocumentPropertiesA",6},{"winspool.drv","DocumentPropertiesW",6},{"winspool.drv","DeviceCapabilitiesA",5},{"winspool.drv","DeviceCapabilitiesW",5},
@@ -712,6 +722,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_spooler(GuestState& state,G
         if(!needed || !returned)return fail(87);memory.store(GuestAddress{returned},32,0);
         if(capacity>=buffer.bytes.size() && (target || buffer.bytes.empty()))memory.store(GuestAddress{returned},32,count);return copy(buffer,target,capacity,needed);
     };
+#include "spooler_administration.inc"
     if(name.starts_with("EnumPorts") || name.starts_with("EnumMonitors")){
         if(!local_server(arg(0)))return fail(1801);const auto level=d(1);if(level!=1 && level!=2)return fail(124);
         const bool port=name.starts_with("EnumPorts");

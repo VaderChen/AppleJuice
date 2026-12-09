@@ -43,6 +43,36 @@ inline constexpr std::array<std::uint8_t,16> directdraw_identifier(std::uint32_t
     return guid;
 }
 inline constexpr std::uint32_t vendor_id=0x106b;
+// 實際回報的驅動版本（DXGI CheckInterfaceSupport、DXCore、D3DKMT 與 DirectX 登錄的 64 位元數值，四段各 16 位元）。
+// 預設是本引擎的版本；改報廠商時一併由個別程式設定（gpu_driver_version，X64ARM_GPU_DRIVER_VERSION="a.b.c.d"）指定，
+// 因為程式的驅動問題清單同時比對廠商與版本（Chromium 對版本 8.17.12.6973 以下的 NVIDIA 驅動停用 D3D11）。
+inline std::uint64_t reported_version_number() noexcept {
+    static const std::uint64_t value=[] {
+        const auto* text=std::getenv("X64ARM_GPU_DRIVER_VERSION");if(!text || !*text)return version_number;
+        std::uint64_t result=0;unsigned parts=0;
+        for(const char* at=text;;){
+            char* end=nullptr;const auto part=std::strtoul(at,&end,10);
+            if(end==at || part>0xffffUL)return version_number;
+            result=(result<<16)|part;++parts;
+            if(!*end)break;
+            if(*end!='.' || parts==4)return version_number;
+            at=end+1;
+        }
+        return parts==4?result:version_number;
+    }();
+    return value;
+}
+// 實際回報的廠商編號：預設就是 Apple。只有程式依廠商編號關閉必要功能、影響正常運作時，才由個別程式設定
+//（cli/program_compatibility.hpp 的 gpu_vendor，經 X64ARM_GPU_VENDOR_ID 傳入；明確設定環境變數時以設定為準）改報。
+// 影響 DXGI／DXCore／D3D9／D3DKMT／DxDiag 的數值欄位；配接器名稱、驅動資訊與 PnP 硬體 ID 不變。
+inline std::uint32_t reported_vendor_id() noexcept {
+    static const std::uint32_t value=[] {
+        const auto* text=std::getenv("X64ARM_GPU_VENDOR_ID");if(!text || !*text)return vendor_id;
+        char* end=nullptr;const auto parsed=std::strtoul(text,&end,0);
+        return (end && !*end && parsed && parsed<=0xffffUL)?static_cast<std::uint32_t>(parsed):vendor_id;
+    }();
+    return value;
+}
 inline constexpr std::u16string_view vendor_name=u"Apple";
 // DXGI_ADAPTER_DESC 的 DeviceId、SubSysId、Revision 均為 0（配接器描述零初始化）。
 // 程式常以描述組成 PnP 硬體 ID，再經 SetupAPI 找到裝置節點與驅動鍵，因此第一個硬體 ID 與執行個體前綴依相同數值組成。
@@ -105,6 +135,8 @@ inline constexpr std::u16string_view warp_adapter_name=u"Microsoft Basic Render 
 // 對照用（預設關閉）：X64ARM_DXGI_DEDICATED_VIDEO_MEMORY=1 時把同一份受管理的 GPU 額度也填入 DedicatedVideoMemory。
 // 統一記憶體沒有獨立顯存，預設維持 0；有些程式只依 DedicatedVideoMemory 決定資源池大小，用這個開關確認行為是否由此而來。
 inline void apply_dedicated_video_memory(std::array<std::uint8_t,320>& description,bool x86,std::uint64_t limit) noexcept {
+    // 硬體配接器描述的共同後處理：VendorId 依 reported_vendor_id()。
+    if(const auto vendor=reported_vendor_id();vendor!=vendor_id)for(unsigned i=0;i<4;++i)description[256+i]=static_cast<std::uint8_t>(vendor>>(8*i));
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_DXGI_DEDICATED_VIDEO_MEMORY");return value && std::string_view(value)=="1";}();
     if(!enabled)return;
     const auto value=x86?std::min<std::uint64_t>(limit,UINT32_MAX):limit;

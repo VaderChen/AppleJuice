@@ -1,5 +1,6 @@
 #include "x64arm/raster_surface.hpp"
 #include "../../services/dwm_thumbnails.hpp"
+#include "../../services/gui_edit_word_break.hpp"
 #include "x64arm/windows_gui.hpp"
 #include "x64arm/display_gamma.hpp"
 #include "gui_timing.hpp"
@@ -1079,8 +1080,15 @@ NSDictionary* menu_bitmap_details(NSImage* image){
         if(clipboard){if(!self.model->enabled)return YES;const auto handle=[self editHandle];self.events->push_back({handle,0,0,0x10013});self.events->push_back({handle,0,0,clipboard});return YES;}
     }
     const bool backwards=command==@selector(insertBacktab:);
-    const unsigned key=command==@selector(insertNewline:)?13U:command==@selector(cancelOperation:)?27U:command==@selector(insertTab:) || backwards?9U:0U;if(!key)return NO;
-    const std::uint64_t scan=key==13?0x1cU:key==9?0xfU:1U;
+    unsigned word_key=0;
+    if(cls==u"edit" && (flags&NSEventModifierFlagControl) && x64arm::edit_word_break_procedure(*self.model)){
+        if(command==@selector(moveLeft:) || command==@selector(moveWordLeft:) ||
+           command==@selector(moveLeftAndModifySelection:) || command==@selector(moveWordLeftAndModifySelection:))word_key=0x25;
+        if(command==@selector(moveRight:) || command==@selector(moveWordRight:) ||
+           command==@selector(moveRightAndModifySelection:) || command==@selector(moveWordRightAndModifySelection:))word_key=0x27;
+    }
+    const unsigned key=word_key?word_key:command==@selector(insertNewline:)?13U:command==@selector(cancelOperation:)?27U:command==@selector(insertTab:) || backwards?9U:0U;if(!key)return NO;
+    const std::uint64_t scan=key==0x25?0x14bU:key==0x27?0x14dU:key==13?0x1cU:key==9?0xfU:1U;
     const std::uint32_t modifiers=(((flags&NSEventModifierFlagShift) || backwards)?1U:0U)|((flags&NSEventModifierFlagControl)?2U:0U)|((flags&NSEventModifierFlagOption)?4U:0U);
     const auto handle=[self editHandle];self.events->push_back({handle,0,0,0x10013});
     // 導覽必須先經過客體 WM_GETDLGCODE；不能由 AppKit 的 key-view 次序自行跳轉。
@@ -1558,6 +1566,8 @@ class CocoaGui final : public NativeGui, public DwmThumbnailPresenter {
     std::uint64_t pending_activation_{};
     bool interactive_activation_{},application_launched_{};
     id __strong app_deactivate_observer_{};
+    id __strong screen_parameters_observer_{};
+    std::atomic<std::uint64_t> display_generation_{1};
     id __strong app_activate_observer_{};
     bool foreground_lost_{},levels_dirty_{};
     std::map<CGDirectDisplayID,DisplayGammaState> gamma_states_;
@@ -1856,7 +1866,11 @@ class CocoaGui final : public NativeGui, public DwmThumbnailPresenter {
                 NSMutableArray* tabs=[NSMutableArray array];if(w.model.tab){const auto& t=*w.model.tab;for(std::size_t i=0;i<t.items.size();++i){const auto r=i<t.rectangles.size()?t.rectangles[i]:std::array<std::int32_t,4>{};[tabs addObject:@{@"text":nsstring(t.items[i].text),@"state":@(t.items[i].state),@"rect":@[@(r[0]),@(r[1]),@(r[2]),@(r[3])]}];}}
                 NSMutableDictionary* calendar=[NSMutableDictionary dictionary];if(w.model.calendar){const auto& c=*w.model.calendar;NSMutableArray* cells=[NSMutableArray array];for(const auto& cell:c.cells)[cells addObject:@{@"date":@[@(cell.date[0]),@(cell.date[1]),@(cell.date[3])],@"rect":@[@(cell.rect[0]),@(cell.rect[1]),@(cell.rect[2]),@(cell.rect[3])],@"text":nsstring(cell.text),@"selected":@(cell.selected),@"disabled":@(cell.disabled),@"action":@(cell.action),@"bold":@(cell.bold),@"row":@(cell.row),@"column":@(cell.column),@"calendar":@(cell.calendar),@"end":@[@(cell.end[0]),@(cell.end[1]),@(cell.end[3])]}];[calendar addEntriesFromDictionary:@{@"value":@[@(c.value[0]),@(c.value[1]),@(c.value[3]),@(c.value[4]),@(c.value[5]),@(c.value[6])],@"last":@[@(c.last[0]),@(c.last[1]),@(c.last[3])],@"none":@(c.none),@"open":@(c.open),@"month_window":@(c.month_window),@"calendar_count":@(c.calendar_count),@"view":@(c.view),@"border":@(c.border),@"cells":cells}];}
                 [entries addObject:@{@"handle":@(h),@"id":@(w.model.id),@"parent":@(w.model.parent),@"class":nsstring(w.model.class_name),@"control_class":nsstring(gui_control_class(w.model)),@"text":nsstring(w.model.title),@"visible":@(w.view.window.visible && !w.view.hidden),@"raster_surface":@(graphics_surfaces_.contains(h)),@"native_key":@(w.view.window.keyWindow),@"native_active":@(NSApp.active),@"native_owner_pid":@(::getpid()),@"native_window_number":@(w.view.window.windowNumber),@"native_level":@(w.native?w.native.level:0),@"native_screen_display":@([w.view.window.screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue]),@"native_sharing_type":@(w.view.window.sharingType),@"display_affinity":@(w.model.display_affinity),@"native_activation_allowed":@(interactive_activation_),@"native_pending_activation":@(pending_activation_),@"native_application_launched":@(application_launched_),@"enabled":@(w.model.enabled),@"x":@(w.model.x),@"y":@(w.model.y),@"width":@(w.model.width),@"height":@(w.model.height),@"style":@(w.model.style),@"ex_style":@(w.model.ex_style),@"check":@(w.model.check),@"selection":@(w.model.selection),@"items":items,@"columns":columns,@"native_columns":native_columns,@"native_frame":@[@(w.view.frame.origin.x),@(w.view.frame.origin.y),@(w.view.frame.size.width),@(w.view.frame.size.height)],@"header_visible":@(w.model.header && w.model.visible),@"toolbar":toolbar,@"native_buttons":native_buttons,@"native_tooltips":native_tooltips,@"native_edit_line_ranges":native_lines,@"native_edit_wrap":@(w.editor && w.editor.textContainer.widthTracksTextView),@"native_edit_font_size":@(w.editor.font.pointSize),@"image_count":@(w.model.list_icons.size()),@"native_tree_rows":@([w.control isKindOfClass:NSOutlineView.class]?[(NSOutlineView*)w.control numberOfRows]:0),@"menu_titles":menu_titles,@"icon":@(w.model.icon),@"status":status,@"drawing":drawing,@"calendar":calendar,@"tabs":tabs}];}
-            NSData* data=[NSJSONSerialization dataWithJSONObject:@{@"windows":entries,@"actions":@(action_),@"automation_errors":automation_errors_,@"popups":popup_history_} options:NSJSONWritingPrettyPrinted error:nil];[data writeToFile:state_path_ atomically:YES];
+            NSData* data=[NSJSONSerialization dataWithJSONObject:@{@"windows":entries,@"actions":@(action_),@"automation_errors":automation_errors_,@"popups":popup_history_} options:NSJSONWritingPrettyPrinted error:nil];
+            // 先寫暫存檔再 rename：讀取端仍看到完整內容，但不經 atomically:YES 的 fsync。
+            // 自動化每個動作後都在主執行緒寫一次狀態，外接磁碟上 fsync 一次可達 100 ms 以上，會讓被操作的程式出現長幀。
+            NSString* temporary=[state_path_ stringByAppendingString:@".tmp"];
+            if([data writeToFile:temporary atomically:NO])::rename(temporary.fileSystemRepresentation,state_path_.fileSystemRepresentation);
         }
     }
     void automate(){
@@ -2144,6 +2158,10 @@ public:
                 // finishLaunching 本身會排程啟用應用程式，先 deactivate 也不能取消它。
                 startup_profile::Scope measurement("gui_init","background_display");(void)background_display();
             }else {startup_profile::Scope measurement("gui_init","finish_launching");[NSApp finishLaunching];application_launched_=true;}
+            // 螢幕接上／拔除、解析度、排列與 Dock 所在螢幕變更：遞增世代讓服務層的螢幕／工作區快取立即失效。
+            auto* generation=&display_generation_;
+            screen_parameters_observer_=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:^(NSNotification* note){
+                (void)note;generation->fetch_add(1,std::memory_order_relaxed);}];
             app_deactivate_observer_=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidResignActiveNotification object:NSApp queue:nil usingBlock:^(NSNotification* note){
                 (void)note;interactive_activation_=false;pending_activation_=0;mouse_target_=nil;dirty_=true;foreground_lost_=true;levels_dirty_=true;
                 // 跨應用程式失去前景時，客體仍須收到 capture 失效；不能只重設宿主啟用旗標。
@@ -2203,7 +2221,7 @@ public:
         const auto display=CGMainDisplayID();return change_gamma(display,gamma_states_[display],DisplayGammaState::Change::adjust,{},adjustment);
     }
     ~CocoaGui() override { while (!thumbnail_views_.empty()) hide_thumbnail(thumbnail_views_.begin()->first);
-        webview_delegate_.events=nullptr; native_snapshot_batch_->active=false;if(automation_snapshot_)automation_snapshot_->active=false;(void)restore_display_mode();restore_gamma(); @autoreleasepool { if(activity_)[NSProcessInfo.processInfo endActivity:activity_];help_.reset();desktop_notifications_.reset();if(cursor_hidden_)[NSCursor unhide]; if(automation_input_monitor_)[NSEvent removeMonitor:automation_input_monitor_];if(app_deactivate_observer_)[NSNotificationCenter.defaultCenter removeObserver:app_deactivate_observer_];if(app_activate_observer_)[NSNotificationCenter.defaultCenter removeObserver:app_activate_observer_];for (auto& [handle, window] : windows_) { (void)handle; window.native.commandShortcut=nil;window.native.guestModel=nullptr;window.native.delegate = nil; [window.native close]; } } }
+        webview_delegate_.events=nullptr; native_snapshot_batch_->active=false;if(automation_snapshot_)automation_snapshot_->active=false;(void)restore_display_mode();restore_gamma(); @autoreleasepool { if(activity_)[NSProcessInfo.processInfo endActivity:activity_];help_.reset();desktop_notifications_.reset();if(cursor_hidden_)[NSCursor unhide]; if(automation_input_monitor_)[NSEvent removeMonitor:automation_input_monitor_];if(app_deactivate_observer_)[NSNotificationCenter.defaultCenter removeObserver:app_deactivate_observer_];if(screen_parameters_observer_)[NSNotificationCenter.defaultCenter removeObserver:screen_parameters_observer_];if(app_activate_observer_)[NSNotificationCenter.defaultCenter removeObserver:app_activate_observer_];for (auto& [handle, window] : windows_) { (void)handle; window.native.commandShortcut=nil;window.native.guestModel=nullptr;window.native.delegate = nil; [window.native close]; } } }
     void create(std::uint64_t handle, const GuiWindow& model) override {
         @autoreleasepool {
             auto& window=windows_[handle];window.model=model;std::erase(z_order_,handle);z_order_.insert(z_order_.begin(),handle);
@@ -2398,6 +2416,7 @@ public:
     }
     std::array<std::int32_t,4> work_area() override {if(const auto size=virtual_display_size())return {0,0,static_cast<std::int32_t>(size->first),static_cast<std::int32_t>(size->second)};const auto screen=coordinate_screen();const auto frame=screen.visibleFrame;return {static_cast<std::int32_t>(frame.origin.x-screen.frame.origin.x),static_cast<std::int32_t>(NSMaxY(screen.frame)-NSMaxY(frame)),static_cast<std::int32_t>(frame.size.width),static_cast<std::int32_t>(frame.size.height)};}
     std::array<std::int32_t,4> screen_area() override {if(const auto size=virtual_display_size())return {0,0,static_cast<std::int32_t>(size->first),static_cast<std::int32_t>(size->second)};const auto r=coordinate_screen().frame;return {0,0,static_cast<std::int32_t>(r.size.width),static_cast<std::int32_t>(r.size.height)};}
+    std::uint64_t display_generation() override {return display_generation_.load(std::memory_order_relaxed);}
     std::vector<x64arm::GuiMonitor> monitors() override {
         // 虛擬解析度只公開一台客體桌面。其餘依 NSScreen 排列換算為 Windows 虛擬桌面座標：基準螢幕（背景螢幕模式為該螢幕，
         // 否則為選單列所在的主螢幕）是主顯示器、左上為原點，其他螢幕依實際排列落在負值或基準之外。背景螢幕模式也公開全部螢幕，
@@ -3206,6 +3225,9 @@ public:
         return help_->execute(request,anchor);
     }
     bool status_focus(std::uint64_t token)override{return desktop_notifications_->focus(token);}
+    std::optional<std::array<std::int32_t,4>> status_icon_rectangle(std::uint64_t token)const override{
+        return desktop_notifications_->icon_rectangle(token);
+    }
     bool attention(std::uint64_t owner,bool caption,bool tray)override{
         const auto found=windows_.find(owner);return found!=windows_.end() && desktop_notifications_->attention(owner,(__bridge void*)found->second.view.window,caption,tray);
     }
@@ -3438,6 +3460,9 @@ public:
     bool status_icons(const std::map<std::uint64_t,desktop::Icon>& icons) override {return real("status_icons").status_icons(icons);}
     std::uint32_t help(const NativeHelpRequest& request) override {return real("help").help(request);}
     bool status_focus(std::uint64_t handle) override {return real("status_focus").status_focus(handle);}
+    std::optional<std::array<std::int32_t,4>> status_icon_rectangle(std::uint64_t token)const override{
+        return real("status_icon_rectangle").status_icon_rectangle(token);
+    }
     bool attention(std::uint64_t handle,bool flash,bool request) override {return real("attention").attention(handle,flash,request);}
     std::optional<std::uint32_t> notification_state() const override {return real("notification_state").notification_state();}
     bool ime_mark(std::uint64_t handle,const GuiImeData& data,std::array<std::int32_t,2> caret) override {return real("ime_mark").ime_mark(handle,data,caret);}

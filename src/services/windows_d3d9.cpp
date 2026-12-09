@@ -1371,7 +1371,7 @@ const auto d3dx_path=[&](std::string_view path){return utf16_to_utf8(normalized_
                 else if(symbol=="GetAdapterIdentifier"){
                     require(!u(1) && !(u(2)&~2U) && arg(3));std::vector<std::uint8_t> data(x86_?1100:1104);
                     const auto text=[&](unsigned offset,unsigned size,std::string source){source.resize(std::min<std::size_t>(source.size(),size-1));std::copy(source.begin(),source.end(),data.begin()+offset);};
-                    text(0,512,"x64arm Metal");text(512,512,object.native->info().renderer);text(1024,32,"\\\\.\\DISPLAY1");put(data,1064,0x106b);constexpr auto identifier=display_identity::directdraw_identifier(1);std::copy(identifier.begin(),identifier.end(),data.begin()+1080);memory.write(GuestAddress{arg(3)},data);
+                    text(0,512,"x64arm Metal");text(512,512,object.native->info().renderer);text(1024,32,"\\\\.\\DISPLAY1");put(data,1064,display_identity::reported_vendor_id());constexpr auto identifier=display_identity::directdraw_identifier(1);std::copy(identifier.begin(),identifier.end(),data.begin()+1080);memory.write(GuestAddress{arg(3)},data);
                 }else if(symbol=="GetAdapterDisplayMode"){require(!u(1));display(arg(2));}
                 else if(symbol=="EnumAdapterModes"){require(!u(1) && d9_display(u(2)));const auto modes=display_modes();require(u(3)<modes.size());display(arg(4),modes[u(3)],u(2));}
                 else if(symbol=="GetDeviceCaps"){require(!u(1) && (u(2)==1 || u(2)==4) && arg(3));caps(memory,arg(3));memory.store(GuestAddress{arg(3)},32,u(2));}

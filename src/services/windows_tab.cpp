@@ -158,7 +158,7 @@ std::optional<std::uint64_t> WindowsServices::gui_tab_message(GuestMemory& memor
         tab.item_width=std::max(1,static_cast<std::int32_t>(lp&65535U));tab.item_height=std::max(1,static_cast<std::int32_t>((lp>>16)&65535U));return update(static_cast<std::uint32_t>(old_width)|(static_cast<std::uint32_t>(old_height)<<16));
     }
     if(m==first+42){const auto image=gui_.image_lists.find(tab.image_list);if(index<0 || image==gui_.image_lists.end() || static_cast<std::size_t>(index)>=image->second.images.size())return 0;
-        image->second.images.erase(image->second.images.begin()+index);for(auto& item:tab.items){if(item.image==index)item.image=-1;else if(item.image>index)--item.image;}
+        image->second.erase_image(static_cast<std::size_t>(index));for(auto& item:tab.items){if(item.image==index)item.image=-1;else if(item.image>index)--item.image;}
         for(const auto& [handle,other]:gui_.windows)if(handle!=message.window && ((other.tab && other.tab->image_list==tab.image_list) || std::find(other.list_image_lists.begin(),other.list_image_lists.end(),tab.image_list)!=other.list_image_lists.end()))present_gui(handle);
         return update(0);
     }

@@ -14,6 +14,7 @@ namespace {
 // 結構依 Clang MicrosoftCXXABI 的編譯器輸出，不依物件名稱或呼叫位址判斷。
 enum ExceptionKind : unsigned { BadCast,BadTypeid,NonRtti,Exception,BadAlloc,BadFunction,LogicError,LengthError,OutOfRange,RuntimeError,RegexError,InvalidArgument,OverflowError,SystemError,IosFailure,BadException,FutureError,ImproperLock,ImproperSchedulerAttach,ImproperSchedulerDetach,InvalidMultipleScheduling,InvalidSchedulerPolicyKey,InvalidSchedulerPolicyThreadSpecification,InvalidSchedulerPolicyValue,MissingWait,SchedulerResourceAllocationError,LegacyBadCast,LegacyBadTypeid,LegacyNonRtti,LegacyException,BadAlloc60,BadException60,BadCast60,BadTypeid60,NonRtti60,LogicError60,RuntimeError60,DomainError60,LengthError60,OutOfRange60,OverflowError60,RangeError60,UnderflowError60,
     IoFailure60,IoRuntime70,IoFailure70,IoRuntime90,IoFailure90,LogicError89,InvalidArgument89,IoSystemBase12,IoSystem12,IoFailure12,FutureError11,BadAlloc70,RangeError,
+    ThreadLockError,ThreadResourceError,
 #define CONCRT_EXCEPTION(kind,scope,versions,parent,sig) kind,
 #include "concrt_exception_types.inc"
 #undef CONCRT_EXCEPTION
@@ -79,6 +80,8 @@ constexpr std::array<ExceptionType,TypeCount> exception_types{{
     {".?AVfuture_error@std@@","future error",LogicError,true},
     {".?AVbad_alloc@std@@","bad allocation",LegacyException,false},
     {".?AVrange_error@std@@","range error",RuntimeError,false},
+    {".?AVlock_error@threads@stdext@@","lock error",RuntimeError,false},
+    {".?AVthread_resource_error@threads@stdext@@","thread resource error",RuntimeError,false},
 #define CONCRT_EXCEPTION(kind,scope,versions,parent,sig) {".?AV" scope "@@","Unknown exception",parent,concrt_exception::sig==concrt_exception::Hresult},
 #include "concrt_exception_types.inc"
 #undef CONCRT_EXCEPTION
@@ -402,6 +405,7 @@ void WindowsServices::throw_msvc_exception(GuestState& state,GuestMemory& memory
     const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);const auto public_kind=static_cast<unsigned>(type);
     auto kind=public_kind;
     if(kind==FutureError && service.family=="msvcp110.dll")kind=FutureError11;
+    if(kind==SystemError && service.family=="msvcp120.dll")kind=IoSystem12;
     if(kind==BadAlloc && (service.family=="msvcp70.dll" || service.family=="msvcp71.dll"))kind=BadAlloc70;
     if(public_kind>=static_cast<unsigned>(MsvcExceptionKind::Count))throw HostCallFault("MSVC 例外型別無效");
         initialize_msvc_exception_types(memory);auto& data=runtime_.cxx_exceptions;
@@ -709,6 +713,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_rtti(GuestState& state,Gues
     }
     const WindowsCall call(state,memory,service);
     const auto ensure_exception_types=[&]{initialize_msvc_exception_types(memory);};
+    if(detail::thread_exception_throw(symbol)){
+        const auto kind=symbol==detail::thread_lock_throw?ThreadLockError:ThreadResourceError;
+        ensure_exception_types();
+        const auto rtti_image=runtime_.cxx_exceptions.image.base;
+        const auto metadata=rtti_image+type_block(kind);
+        const auto object=begin_msvc_value_exception(state,memory,service,metadata);
+        memory.store(GuestAddress{object},bits,type_vtable(rtti_image,kind,unit));
+        memory.store(GuestAddress{object+unit},bits,metadata+0x100);
+        memory.store(GuestAddress{object+2*unit},bits,0);
+        return {};
+    }
     const auto throw_exception=[&](unsigned kind,std::uint64_t custom_message=0,std::uint32_t error_code=0,bool random_error=false){throw_msvc_exception(state,memory,service,static_cast<MsvcExceptionKind>(kind),custom_message,error_code,0,random_error);};
     // VC10～VC12 exception 物件採 vptr、訊息指標、擁有權欄位；
     // x86 成員使用 ECX this 與 callee-pop，x64 使用統一暫存器 ABI。

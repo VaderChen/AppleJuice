@@ -15,6 +15,7 @@ public:
     // 原生繪圖表面，供 UI 整合及快照使用；不轉移 AppKit 物件所有權。
     virtual void* icon_view(std::uint64_t)const=0;
     virtual void* balloon_window()const=0;
+    virtual std::optional<std::array<std::int32_t,4>> icon_rectangle(std::uint64_t)const=0;
 };
 std::shared_ptr<NativeDesktopNotifications> make_native_desktop_notifications();
 }

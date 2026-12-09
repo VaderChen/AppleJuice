@@ -12,6 +12,7 @@ struct Facet {Word table,refs;Collation sort;};
 #define CELL EXPORT __attribute__((section(".rdata"))) const volatile Word
 CELL coll_public[5][3]{},coll_tables[5][3][5]{},coll_snapshot[5]{},coll_locinfo[2][2]{};
 CELL coll_strings[2][2][3]{},coll_nls[2][2]{},coll_length{},coll_classic{},coll_base{},coll_free{},coll_create{};
+CELL modern_coll_nls[2][2]{},modern_coll_allocate{},modern_coll_bad_alloc{};
 // 三組 ABI 分別使用 LCID 向量、VC11/12 向量、VC14 向量與寬狀態。
 CELL coll_conversion_hosts[3][2]{};
 template<unsigned Layout> static bool classic_conversion(const unsigned* vector){
@@ -75,6 +76,139 @@ template<class T> static int ordinal(const T* a,const T* ae,const T* b,const T* 
     }
     return (a!=ae)-(b!=be);
 }
+struct ModernCollation {unsigned page;const Wide* name;};
+struct ModernCollate {Word table,refs;ModernCollation sort;};
+struct ModernString {
+    union {void* heap;alignas(Word) unsigned char local[16];};
+    Word length,capacity;
+};
+static_assert(sizeof(ModernString)==16+2*sizeof(Word));
+static_assert(sizeof(ModernCollation)==2*sizeof(Word));
+template<class T> static constexpr Word modern_inline_capacity=16/sizeof(T)-1;
+template<class T> static T* allocate_modern_string(ModernString* out,Word count){
+    if(count>=~Word{0}/sizeof(T)){
+        reinterpret_cast<void (__cdecl *)()>(coll_length)();
+        __builtin_unreachable();
+    }
+    if(count<=modern_inline_capacity<T>)return reinterpret_cast<T*>(out->local);
+    auto* data=static_cast<T*>(reinterpret_cast<void* (__cdecl *)(Word)>(modern_coll_allocate)((count+1)*sizeof(T)));
+    if(!data){
+        reinterpret_cast<void (__cdecl *)()>(modern_coll_bad_alloc)();
+        __builtin_unreachable();
+    }
+    return data;
+}
+template<class T> static ModernString* finish_modern_string(ModernString* out,T* data,Word count){
+    data[count]=0;
+    const bool local=data==reinterpret_cast<T*>(out->local);
+    if(!local)out->heap=data;
+    out->length=count;
+    out->capacity=local?modern_inline_capacity<T>:count;
+    return out;
+}
+template<class T> static ModernString* copy_modern_units(ModernString* out,const T* source,Word count){
+    auto* data=allocate_modern_string<T>(out,count);
+    for(Word i=0;i<count;++i)data[i]=source[i];
+    return finish_modern_string(out,data,count);
+}
+template<class T> static ModernString* copy_modern_message(ModernString* out,const ModernString* fallback){
+    const auto* source=fallback->capacity<=modern_inline_capacity<T>?
+        reinterpret_cast<const T*>(fallback->local):static_cast<const T*>(fallback->heap);
+    return copy_modern_units(out,source,fallback->length);
+}
+template<class T,unsigned Slot> static ModernString* money_punct_string(const Word* self,ModernString* out){
+    const auto* text=reinterpret_cast<const T*>(self[Slot]);
+    Word count=0;
+    while(text[count])++count;
+    return copy_modern_units(out,text,count);
+}
+EXPORT ModernString* MEMBER modern_mp_group(const Word* self,ModernString* out){
+    return money_punct_string<unsigned char,2>(self,out);
+}
+#define MODERN_MONEY_TEXT(tag,T) \
+    EXPORT ModernString* MEMBER modern_mp_symbol_##tag(const Word* self,ModernString* out){return money_punct_string<T,4>(self,out);} \
+    EXPORT ModernString* MEMBER modern_mp_positive_##tag(const Word* self,ModernString* out){return money_punct_string<T,5>(self,out);} \
+    EXPORT ModernString* MEMBER modern_mp_negative_##tag(const Word* self,ModernString* out){return money_punct_string<T,6>(self,out);}
+MODERN_MONEY_TEXT(narrow,unsigned char)
+MODERN_MONEY_TEXT(wide,Wide)
+#undef MODERN_MONEY_TEXT
+template<class T> static T* modern_string_data(ModernString* text){
+    return text->capacity<=modern_inline_capacity<T>?reinterpret_cast<T*>(text->local):static_cast<T*>(text->heap);
+}
+template<class T> static void resize_modern_units(ModernString* text,Word count,T fill){
+    auto* data=modern_string_data<T>(text);
+    if(count>text->capacity){
+        const auto extra=text->capacity/2;
+        const auto maximum=~Word{0}/sizeof(T)-1;
+        const Word growth=text->capacity<=maximum-extra?text->capacity+extra:count;
+        const Word capacity=count>growth?count:growth;
+        auto* replacement=allocate_modern_string<T>(text,capacity);
+        for(Word i=0;i<text->length;++i)replacement[i]=data[i];
+        if(text->capacity>modern_inline_capacity<T>)reinterpret_cast<void (__cdecl *)(void*)>(coll_free)(data);
+        text->heap=replacement;text->capacity=capacity;
+        data=replacement;
+    }
+    for(Word i=text->length;i<count;++i)data[i]=fill;
+    data[count]=0;
+    text->length=count;
+}
+EXPORT void MEMBER modern_mp_swap(ModernString* target,ModernString* source){
+    const auto old=*target;*target=*source;*source=old;
+}
+#define MODERN_MONEY_STRING(tag,T) \
+    EXPORT ModernString* MEMBER modern_mp_init_##tag(ModernString* text,Word){ \
+        return finish_modern_string(text,reinterpret_cast<T*>(text->local),0);} \
+    EXPORT void MEMBER modern_mp_destroy_##tag(ModernString* text){ \
+        if(text->capacity>modern_inline_capacity<T>)reinterpret_cast<void (__cdecl *)(void*)>(coll_free)(text->heap); \
+        modern_mp_init_##tag(text,0);} \
+    EXPORT void MEMBER modern_mp_resize_##tag(ModernString* text,Word count,T fill){resize_modern_units(text,count,fill);}
+MODERN_MONEY_STRING(narrow,unsigned char)
+MODERN_MONEY_STRING(wide,Wide)
+#undef MODERN_MONEY_STRING
+// MSVC 的預設 messages facet 回報目錄無法開啟；get 依值複製呼叫端的預設字串。
+EXPORT int MEMBER modern_msg_open(const void*,const void*,const void*){return -1;}
+EXPORT void MEMBER modern_msg_close(const void*,int){}
+EXPORT ModernString* MEMBER modern_msg_get_narrow(const void*,ModernString* out,int,int,int,const ModernString* fallback){
+    return copy_modern_message<unsigned char>(out,fallback);
+}
+EXPORT ModernString* MEMBER modern_msg_get_wide(const void*,ModernString* out,int,int,int,const ModernString* fallback){
+    return copy_modern_message<Wide>(out,fallback);
+}
+template<class T,bool Generic> static int modern_order(const ModernCollate* self,const T* a,const T* ae,const T* b,const T* be){
+    if(Generic || !self->sort.name)return ordinal(a,ae,b,be);
+    using Compare=int (__cdecl *)(const T*,const T*,const T*,const T*,const ModernCollation*);
+    const int order=reinterpret_cast<Compare>(modern_coll_nls[sizeof(T)!=1][0])(a,ae,b,be,&self->sort);
+    return (order>0)-(order<0);
+}
+template<class T,bool Generic> static ModernString* modern_key(const ModernCollate* self,ModernString* out,const T* first,const T* last){
+    using Map=Word (__cdecl *)(T*,T*,const T*,const T*,const ModernCollation*);
+    const auto map=reinterpret_cast<Map>(modern_coll_nls[sizeof(T)!=1][1]);
+    const auto begin=reinterpret_cast<Word>(first),end=reinterpret_cast<Word>(last);
+    const bool valid=end>=begin && (end-begin)%sizeof(T)==0;
+    const bool direct=Generic || (!self->sort.name && (sizeof(T)!=1 || !self->sort.page));
+    Word count=0;
+    if(valid && begin!=end){
+        count=direct?(end-begin)/sizeof(T):map(nullptr,nullptr,first,last,&self->sort);
+        if(!direct && (count==~Word{0} || count==0x7fffffffU))count=0;
+    }
+    T* const local=reinterpret_cast<T*>(out->local);
+    T* data=allocate_modern_string<T>(out,count);
+    if(count && direct){
+        for(Word i=0;i<count;++i)data[i]=first[i];
+    }else if(count && map(data,data+count,first,last,&self->sort)!=count){
+        if(data!=local)reinterpret_cast<void (__cdecl *)(void*)>(coll_free)(data);
+        data=local;
+        count=0;
+    }
+    return finish_modern_string(out,data,count);
+}
+#define MODERN_COLLATE(kind,T,generic) \
+    EXPORT int MEMBER modern_coll_order_##kind(const ModernCollate* self,const T* a,const T* ae,const T* b,const T* be){return modern_order<T,generic>(self,a,ae,b,be);} \
+    EXPORT ModernString* MEMBER modern_coll_key_##kind(const ModernCollate* self,ModernString* out,const T* first,const T* last){return modern_key<T,generic>(self,out,first,last);}
+MODERN_COLLATE(narrow,unsigned char,false)
+MODERN_COLLATE(ushort,Wide,true)
+MODERN_COLLATE(wide,Wide,false)
+#undef MODERN_COLLATE
 template<class T,bool Generic> static int order(Facet* self,const T* a,const T* ae,const T* b,const T* be){
     if(Generic || !self->sort.lcid)return ordinal(a,ae,b,be);
     using Nls=int (__cdecl *)(const T*,const T*,const T*,const T*,Collation*);
