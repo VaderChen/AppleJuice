@@ -154,6 +154,13 @@ bool WindowsServices::route_gui_send(GuestState& state,GuestMemory& memory,const
         const auto& request=entry.second;
         return !request.rpc && request.kind==GuiSentMessage::Kind::Synchronous && request.sender==threads_.current && request.sender_stack==state.reg(Gpr::Rsp) && request.sender_rip==state.rip.value;
     });
+    // X64ARM_TRACE_GUI_SEND：列出每次同步送訊比對到的進行中請求（診斷重試辨識）。
+    static const bool trace_send=std::getenv("X64ARM_TRACE_GUI_SEND")!=nullptr;
+    if(trace_send){
+        std::fprintf(stderr,"[gui-send] thread=%llu window=0x%llx message=0x%x rsp=0x%llx",static_cast<unsigned long long>(threads_.current),static_cast<unsigned long long>(message.window),static_cast<unsigned>(message.message),static_cast<unsigned long long>(state.reg(Gpr::Rsp)));
+        if(found==gui_.sent_messages.end())std::fprintf(stderr," retry=none\n");
+        else std::fprintf(stderr," retry=%llu queued_window=0x%llx queued_message=0x%x done=%d active=%d result=%llu error=%u receiver=%llu\n",static_cast<unsigned long long>(found->first),static_cast<unsigned long long>(found->second.message.window),static_cast<unsigned>(found->second.message.message),found->second.done,found->second.active,static_cast<unsigned long long>(found->second.result),found->second.error,static_cast<unsigned long long>(found->second.receiver));
+    }
     if(found==gui_.sent_messages.end()){
         const auto target=gui_.windows.find(message.window);
         if(target==gui_.windows.end() || target->second.thread==threads_.current)return false;

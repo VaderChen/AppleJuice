@@ -74,6 +74,19 @@ std::uint32_t WindowsServices::storage_crypto_call(GuestMemory& memory,const Win
         const auto create=[&](StorageCryptoKey value,unsigned output_arg){require(arg(output_arg)!=0);memory.check(GuestAddress{arg(output_arg)},unit,Access::Write);require(runtime_.storage_crypto_keys.size()<4096,no_memory);const auto handle=runtime_.next_crypto_handle++;runtime_.storage_crypto_keys.emplace(handle,std::move(value));memory.store(GuestAddress{arg(output_arg)},bits,handle);return 0U;};
         auto key=runtime_.storage_crypto_keys.find(arg(0));const bool provider=runtime_.storage_crypto_providers.contains(arg(0));
         if(symbol=="NCryptIsKeyHandle")return key!=runtime_.storage_crypto_keys.end();
+        // 金鑰協議（ECDH）：協議結果與 BCrypt 共用同一個祕密表，NCryptDeriveKey 以別名交給 BCryptDeriveKey（目前只支援 TRUNCATE）。
+        if(symbol=="NCryptSecretAgreement"){ // (私鑰, 對方公鑰, 祕密*, 旗標)
+            require(key!=runtime_.storage_crypto_keys.end(),bad_handle);const auto peer=runtime_.storage_crypto_keys.find(arg(1));require(peer!=runtime_.storage_crypto_keys.end(),bad_handle);
+            require(!(u32(3)&~0x40U),bad_flags);require(arg(2)!=0); // NCRYPT_SILENT_FLAG
+            const auto& value=key->second;require(value.algorithm.starts_with("ECDH"),unsupported);
+            require(value.finalized && value.private_key && peer->second.finalized && peer->second.algorithm==value.algorithm);require(value.usage&4U,key_permission); // NCRYPT_ALLOW_KEY_AGREEMENT_FLAG（1 解密、2 簽章、4 金鑰協議）
+            memory.check(GuestAddress{arg(2)},unit,Access::Write);require(runtime_.crypto_secrets.size()<4096,no_memory);
+            auto native=decode(value),other=decode(peer->second);auto bytes=cng::agreement(native.get(),other.get());
+            const auto handle=runtime_.next_crypto_handle++;runtime_.crypto_secrets.emplace(handle,std::move(bytes));memory.store(GuestAddress{arg(2)},bits,handle);return 0;
+        }
+        // NCryptKeyDerivation(金鑰, 參數, 輸出, 長度, 結果*, 旗標)：只適用 KDF 演算法的金鑰（SP800-108、PBKDF2 等）；儲存提供者沒有這類金鑰。
+        if(symbol=="NCryptKeyDerivation"){require(key!=runtime_.storage_crypto_keys.end(),bad_handle);return unsupported;}
+        if(symbol=="NCryptFreeObject"){if(const auto secret=runtime_.crypto_secrets.find(arg(0));secret!=runtime_.crypto_secrets.end()){OPENSSL_cleanse(secret->second.data(),secret->second.size());runtime_.crypto_secrets.erase(secret);return 0;}}
         if(symbol=="NCryptFreeObject"){if(key!=runtime_.storage_crypto_keys.end()){(void)release_storage_crypto_key(runtime_,arg(0));return 0;}require(runtime_.storage_crypto_providers.erase(arg(0))!=0,bad_handle);return 0;}
         if(symbol=="NCryptOpenStorageProvider"){
             require(!u32(2),bad_flags);require(arg(0)!=0);memory.check(GuestAddress{arg(0)},unit,Access::Write);if(arg(1))require(wide(arg(1))=="Microsoft Software Key Storage Provider",0x80090013);require(runtime_.storage_crypto_providers.size()<1024,no_memory);const auto handle=runtime_.next_crypto_handle++;runtime_.storage_crypto_providers.insert(handle);memory.store(GuestAddress{arg(0)},bits,handle);return 0;

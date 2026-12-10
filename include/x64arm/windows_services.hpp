@@ -724,8 +724,16 @@ private:
     std::shared_ptr<UriState> uri_state_; // urlmon 的 IUri／IUriBuilder 物件（windows_url_security.cpp）
     // urlmon 工作階段選項：UrlMkSetSessionOption 設定的 User-Agent 與 URL 編碼政策（未設定時依登錄與預設值）。
     std::optional<std::string> urlmon_user_agent_;std::optional<std::uint32_t> urlmon_url_encoding_;
+    // IInternetZoneManager／Ex／Ex2 物件（參考數）、安全／區域管理員的類別工廠（種類 0 安全、1 區域與參考數）與區域列舉（CreateZoneEnumerator 的區域清單）。
+    std::map<std::uint64_t,std::uint32_t> url_zone_managers_;std::map<std::uint64_t,std::pair<std::uint8_t,std::uint32_t>> url_security_factories_;
+    std::uint64_t url_zone_table_{},url_factory_table_{};std::map<std::uint32_t,std::vector<std::uint32_t>> url_zone_enumerators_;std::uint32_t url_zone_enumerator_next_{1};
+    // IInternetSession：暫時登錄的命名空間（通訊協定）與 MIME 篩選器；類別工廠已 AddRef，最新登錄者優先。
+    struct UrlmonNamespace {std::uint64_t factory{};std::array<std::uint8_t,16> clsid{};std::u16string protocol;std::vector<std::u16string> patterns;bool operator==(const UrlmonNamespace&)const=default;};
+    std::vector<UrlmonNamespace> urlmon_namespaces_,urlmon_mime_filters_;std::uint64_t urlmon_session_{},urlmon_session_table_{};
     std::uint32_t url_zone(std::u16string_view url);
     std::optional<std::uint32_t> invoke_url_security(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::uint64_t create_url_security_object(GuestMemory&,unsigned kind); // 0 安全管理員、1 區域管理員、2／3 其類別工廠；失敗擲 bad_alloc
+    bool begin_url_security_com(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     struct Dxva2Manager {std::uint64_t device{},locked{};std::uint32_t references{1},token{},generation{};std::map<std::uint64_t,std::uint32_t> handles;bool operator==(const Dxva2Manager&)const=default;};
     struct Dxva2Service {std::uint64_t device{};std::uint32_t references{1};bool processor{};bool operator==(const Dxva2Service&)const=default;};
     std::map<std::uint64_t,Dxva2Manager> dxva2_managers_;std::map<std::uint64_t,Dxva2Service> dxva2_services_;

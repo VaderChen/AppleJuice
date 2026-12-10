@@ -8,7 +8,8 @@
 #include <cmath>
 namespace x64arm {
 struct WinmmMixerState {
-    struct Handle {std::uint64_t token{},window{};unsigned id{};std::optional<audio::MixerEndpoint> observed;};
+    struct Handle {std::uint64_t token{},window{};unsigned id{};std::optional<audio::MixerEndpoint> observed;
+        std::uint64_t changes{};std::chrono::steady_clock::time_point checked{};}; // 後端變更計數與上次完整查詢時間（見 poll_winmm_mixer）
     std::map<std::uint64_t,Handle> handles;
     std::chrono::steady_clock::time_point polled{};
 };
@@ -33,8 +34,15 @@ void WindowsServices::set_audio_mixer_backend(std::shared_ptr<audio::MixerBacken
 void WindowsServices::poll_winmm_mixer(){
     if(!winmm_mixer_ || !audio_mixer_backend_ || winmm_mixer_->handles.empty())return;
     auto& bridge=*winmm_mixer_;const auto now=std::chrono::steady_clock::now();if(now-bridge.polled<std::chrono::milliseconds(50))return;bridge.polled=now;
+    // 後端能監看端點時（變更計數非 0），計數沒變就不重查：每次查詢要向宿主音訊系統讀約 6 個屬性，開著混音器的程序
+    // 閒置時每輪都付這筆成本。仍每 2 秒完整查詢一次，涵蓋沒有通知的狀況；計數在查詢前讀取，
+    // 查詢途中的變更留給下一輪。X64ARM_MIXER_CHANGE_WATCH=0 恢復每輪查詢。
+    static const bool change_watch=[] {const auto* value=std::getenv("X64ARM_MIXER_CHANGE_WATCH");return !value || std::string_view(value)!="0";}();
     for(auto& [handle,item]:bridge.handles){
         if(item.window && wave_callbacks_.size()+4>4096)continue;
+        const auto changes=change_watch?audio_mixer_backend_->changes(item.token):0;
+        if(changes && changes==item.changes && now-item.checked<std::chrono::seconds(2))continue;
+        item.changes=changes;item.checked=now;
         const auto current=audio_mixer_backend_->query(item.token);const auto old=item.observed;
         const auto notify=[&](unsigned message,unsigned id){if(item.window && wave_callbacks_.size()<4096)wave_callbacks_.push_back({resolve("user32.dll","PostMessageW").value,{item.window,message,handle,id}});};
         if(bool(current)!=bool(old)){for(bool source:{false,true})notify(0x3d0,line_id(item.id,source));}

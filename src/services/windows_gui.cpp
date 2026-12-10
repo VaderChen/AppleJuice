@@ -1,4 +1,5 @@
 #include "dwm_thumbnails.hpp"
+#include "idle_cost.hpp"
 #include "ansi_codepage.hpp"
 #include "gui_message_contract.hpp"
 #include "gui_window_menu.hpp"
@@ -50,6 +51,7 @@ class GuiPumpTrace {
     bool enabled_;
     const char* stage_{"cursor_animation"};
     Clock::time_point begin_{};
+    idle_cost::Lap cost_{"gui","cursor_animation"}; // X64ARM_TRACE_IDLE_COST：各階段累計耗時（見 idle_cost.hpp）
     static bool enabled() {
         static const bool value=[] {const auto* setting=std::getenv("X64ARM_TRACE_GUI_POLL");
             return setting && *setting && std::string_view(setting)!="0";}();
@@ -69,6 +71,7 @@ public:
         if(enabled_)begin_=Clock::now();
     }
     void next(const char* stage) {
+        cost_.next(stage);
         if(!enabled_)return;
         const auto now=Clock::now();finish(now);begin_=now;stage_=stage;
     }
@@ -459,7 +462,7 @@ void WindowsServices::pump_gui(GuestMemory& memory, bool wait,std::uint64_t wait
     for(const auto& [handle,w]:gui_.windows){(void)handle;if(w.header && w.header->filter_editing && w.header->filter_deadline)bounded=std::min(bounded,w.header->filter_deadline>runtime_.clock_ticks?w.header->filter_deadline-runtime_.clock_ticks:0);}
     bounded=std::min(bounded,gui_.attention.deadline()>runtime_.clock_ticks?gui_.attention.deadline()-runtime_.clock_ticks:0);
     for(const auto& capture:gui_.joystick_captures)if(capture)bounded=std::min(bounded,capture->deadline>runtime_.clock_ticks?capture->deadline-runtime_.clock_ticks:0);
-    trace.next("native_poll");
+    trace.next(bounded?"native_wait":"native_poll"); // 有等待時間的呼叫含阻塞時間，分開統計
     const auto before=std::chrono::steady_clock::now();auto events=native_gui_->poll_for(bounded*100);
     trace.next("retired");
     if(wait){const auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-before).count();if(elapsed>0){if(!runtime_.host_clock)runtime_.clock_ticks+=static_cast<std::uint64_t>(elapsed)/100;retired(memory,0);}}

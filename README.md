@@ -49,7 +49,7 @@ Recorded on Apple M4 Pro with 64 GiB of unified memory and macOS 27.2.1 at 1920 
 
 <!-- compatibility:start -->
 
-**Tested games · 57** (2026-12-04) · Tools listed separately · 5
+**Tested games · 57** (2026-12-10) · Tools listed separately · 5
 
 - <img src="docs/images/support-levels/good.png" width="16" alt=""> Works well · 39
 - <img src="docs/images/support-levels/metalfx.png" width="16" alt=""> Works well (MetalFX) · 7

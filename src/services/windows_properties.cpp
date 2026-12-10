@@ -78,7 +78,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_properties(GuestState& stat
        symbol.starts_with("GlobalAddAtom") || symbol.starts_with("GlobalFindAtom"))){
         arg.return_to(state,0);return std::nullopt;
     }
-    const auto atom_job=job_atom_table();const auto atom_namespace=atom_job?atom_job->snapshot().identity:0;
+    const auto atom_job=job_atom_table();const auto atom_namespace=atom_job?atom_job->identity():0;
     struct Failure {std::uint32_t error;};
     // 名稱解析共用：整數 atom（指標值 ≤ 0xFFFF 或 "#十進位"）回 {atom, 空字串}，字串 atom 回 {0, 名稱}。
     const auto parse_atom=[&](std::uint64_t pointer,bool property_key)->std::pair<std::uint16_t,std::u16string> {

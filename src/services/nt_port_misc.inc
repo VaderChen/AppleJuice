@@ -10,7 +10,7 @@ if(service.family=="ntdll.dll"){
         "WriteRequestData","ImpersonateClientOfPort","RegisterThreadTerminatePort","AlpcAcceptConnectPort","AlpcDisconnectPort","AlpcImpersonateClientOfPort","AlpcSendWaitReceivePort"});
     const bool port_open=in({"ConnectPort","SecureConnectPort","AlpcConnectPort","CreatePort","AlpcCreatePort"});
     const bool other=in({"QueryEaFile","SetEaFile","QueueApcThreadEx2","SetIoCompletionEx","NotifyChangeMultipleKeys","LoadKeyEx","RaiseHardError","SystemDebugControl","CreateToken",
-        "OpenIoCompletion","QuerySystemEnvironmentValue","QuerySystemEnvironmentValueEx","SetDebugFilterState","SetIntervalProfile","SetSystemInformation","TraceControl","CreateLowBoxToken"});
+        "OpenIoCompletion","QuerySystemEnvironmentValue","QuerySystemEnvironmentValueEx","SetDebugFilterState","SetIntervalProfile","SetSystemInformation","TraceControl","CreateLowBoxToken","SetDefaultLocale","SetDefaultUILanguage"});
     if(symbol=="RtlUserThreadStart"){
         // (StartAddress, Argument)：執行緒的使用者模式起點；呼叫起始常式後以其回傳值結束執行緒。
         return nested_continuation(state,memory,"RtlUserThreadStart",[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
@@ -49,6 +49,8 @@ if(service.family=="ntdll.dll"){
             if(base=="NotifyChangeMultipleKeys"){
                 // (Key, Count, SubordinateObjects, Event, ApcRoutine, ApcContext, IoStatusBlock, Filter, WatchTree, Buffer, Length, Asynchronous)
                 if(d(1) || arg(2))return finish(d(1)>1?invalid_parameter:not_supported);
+                // 同步模式（Asynchronous＝FALSE）會讓執行緒進入等待，不能在巢狀呼叫內完成。限制：這個入口只支援非同步模式。
+                if(!d(11))return finish(not_supported);
                 return finish(nested_service(state,memory,"ntdll.dll","NtNotifyChangeKey",{arg(0),arg(3),arg(4),arg(5),arg(6),d(7),d(8),arg(9),d(10),d(11)}));
             }
             if(base=="LoadKeyEx"){
@@ -78,6 +80,13 @@ if(service.family=="ntdll.dll"){
             if(base=="SetDebugFilterState"){
                 // (ComponentId, Level, State)：需要 SeDebugPrivilege（20）。沒有核心偵錯輸出，篩選狀態不保存（查詢仍回未啟用）。
                 return finish(privileged(20)?0U:0xc0000022U);
+            }
+            if(base=="SetDefaultLocale" || base=="SetDefaultUILanguage"){
+                // NtSetDefaultLocale(BOOLEAN UserProfile, LCID)／NtSetDefaultUILanguage(LANGID)：沙盒的預設地區與介面語言由 Launcher 設定決定，
+                // 客體不能變更：識別碼無效回 STATUS_INVALID_PARAMETER，其餘回 STATUS_ACCESS_DENIED（查詢結果維持不變）。
+                const auto locale=base=="SetDefaultLocale"?arg(1)&0xffffffffULL:arg(0)&0xffffULL;
+                if(!locale || !nested_service(state,memory,"kernel32.dll","IsValidLocale",{locale,1}))return finish(0xc000000dU);
+                return finish(0xc0000022U);
             }
             if(base=="SetIntervalProfile"){
                 // (Interval, KPROFILE_SOURCE)：需要 SeSystemProfilePrivilege（11）。沙盒沒有核心取樣剖析器，間隔沒有作用。

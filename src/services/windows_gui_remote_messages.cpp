@@ -18,12 +18,21 @@ bool WindowsServices::invoke_remote_gui_message(GuestState& state,GuestMemory& m
     if(!post && symbol!="SendMessageA" && symbol!="SendMessageW")return false;
     const WindowsCall call(state,memory,service);
     const GuiMessage message{gui_expand_short_window(gui_,call(0)),call(2),call(3),static_cast<std::uint32_t>(call(1))};
+    const auto same_frame=[&](const GuiSentMessage& request){
+        return request.sender==threads_.current && request.sender_stack==state.reg(Gpr::Rsp) && request.sender_rip==state.rip.value;
+    };
     const auto pending=std::find_if(gui_.sent_messages.begin(),gui_.sent_messages.end(),[&](const auto& item){
         const auto& request=item.second;
-        return request.remote_sequence && !request.remote_server && request.sender==threads_.current &&
-            request.sender_stack==state.reg(Gpr::Rsp) && request.sender_rip==state.rip.value;
+        return request.remote_sequence && !request.remote_server && same_frame(request);
     });
     if(pending==gui_.sent_messages.end() && (!message.window || message.window==0xffff || gui_.windows.contains(message.window)))return false;
+    // 本程序跨執行緒 SendMessage 的重試：接收端可能在處理這則訊息時銷毀了視窗，這時 HWND 已不在本程序的視窗表。
+    // 這筆請求仍由本地流程取回結果；當成其他程序的視窗查詢會回報無效控制代碼並留下已完成的請求，
+    // 下一次從同一個呼叫位置送出的訊息會被誤認成它的重試而不分派。
+    if(pending==gui_.sent_messages.end() && std::any_of(gui_.sent_messages.begin(),gui_.sent_messages.end(),[&](const auto& item){
+        const auto& request=item.second;
+        return !request.remote_sequence && !request.rpc && request.kind==GuiSentMessage::Kind::Synchronous && same_frame(request);
+    }))return false;
     // 本地服務不得在承諾不排程的路徑建立遠端工作；回到完整服務後才提交。
     if(local_plain_service_)throw LocalServiceRefused{};
     if(pending==gui_.sent_messages.end()){

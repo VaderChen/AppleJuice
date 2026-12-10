@@ -43,6 +43,7 @@ struct WlanState {
     struct Client {std::uint32_t version{},sources{},previous_sources{};std::uint64_t callback{},context{},work{},cancelling_thread{};bool ignore_duplicates{};std::optional<Notice> last;std::deque<Notice> pending;};
     struct Pending {std::string interface;unsigned kind{};std::shared_ptr<wlan::Operation> operation;ConnectionState connection;};
     std::uint64_t next_handle{0x6f000000};std::map<std::uint64_t,Client> clients;std::set<std::uint64_t> buffers;
+    std::map<std::uint32_t,Bytes> filters;std::map<std::uint32_t,std::uint32_t> autoconf; // 使用者允許／拒絕清單（原始 DOT11_NETWORK_LIST）與自動設定參數
     std::map<std::string,ConnectionState> connections;std::vector<Pending> operations;bool monitoring{},wake_ready{};
     void emit(const std::string& interface,std::uint32_t source,std::uint32_t code,Bytes data={}){
         Notice n{source,code,network_interface_guid(interface),std::move(data)};
@@ -59,7 +60,10 @@ std::span<const WindowsServiceDescriptor> wlan_service_descriptors(){
         {"wlanapi.dll","WlanGetNetworkBssList",7,0,0,24},{"wlanapi.dll","WlanScan",5},
         {"wlanapi.dll","WlanConnect",4},{"wlanapi.dll","WlanDisconnect",3},{"wlanapi.dll","WlanRegisterNotification",7,0,0,6},
         {"wlanapi.dll","WlanGetProfile",7},{"wlanapi.dll","WlanGetProfileList",4},{"wlanapi.dll","WlanDeleteProfile",4},
-        {"wlanapi.dll","WlanSetProfile",8,0,0,36},{"wlanapi.dll","WlanSaveTemporaryProfile",7,0,0,48}};
+        {"wlanapi.dll","WlanSetProfile",8,0,0,36},{"wlanapi.dll","WlanSaveTemporaryProfile",7,0,0,48},
+        {"wlanapi.dll","WlanReasonCodeToString",4},{"wlanapi.dll","WlanGetFilterList",4},{"wlanapi.dll","WlanSetFilterList",4},
+        {"wlanapi.dll","WlanQueryAutoConfigParameter",6},{"wlanapi.dll","WlanSetAutoConfigParameter",5},{"wlanapi.dll","WlanIhvControl",8},
+        {"wlanapi.dll","WlanExtractPsdIEDataList",6},{"wlanapi.dll","WlanSetPsdIEDataList",4},{"wlanapi.dll","WlanSetProfileEapXmlUserData",6}};
     return table;
 }
 void WindowsServices::set_wlan_backend(std::shared_ptr<wlan::Backend> backend){
@@ -121,7 +125,38 @@ std::optional<std::uint32_t> WindowsServices::invoke_wlan(GuestState& state,Gues
             const auto negotiated=std::min(version,2U);const auto handle=bridge.next_handle++;bridge.clients[handle].version=negotiated;
             memory.store(GuestAddress{arg(2)},32,negotiated);memory.store(GuestAddress{arg(3)},bits,handle);return finish();
         }
+        if(name=="WlanReasonCodeToString"){
+            // (reasonCode, bufferSize（字元）, buffer, reserved)：不需要用戶端 handle。只有常見代碼有說明文字，其餘輸出通用訊息。
+            require(arg(2) && !arg(3) && static_cast<std::uint32_t>(arg(1))!=0);const auto code=static_cast<std::uint32_t>(arg(0));
+            std::u16string text=code==0?u"The operation was successful.":code==0x10001?u"Unknown error.":u"The wireless operation failed (reason code "+utf8_to_utf16(std::to_string(code))+u").";
+            const auto capacity=static_cast<std::uint32_t>(arg(1));if(text.size()>=capacity)text.resize(capacity-1);
+            auto bytes=utf16_bytes(text);bytes.push_back(0);bytes.push_back(0);memory.write(GuestAddress{arg(2)},bytes);return finish();
+        }
         require(arg(0)!=0);const auto found=bridge.clients.find(arg(0));require(found!=bridge.clients.end(),6);auto& client=found->second;
+        if(name=="WlanGetFilterList" || name=="WlanSetFilterList"){
+            // 類型：群組原則允許 0／拒絕 1（唯讀、永遠是空的）、使用者允許 2／拒絕 3。DOT11_NETWORK_LIST｛項目數, 索引, DOT11_NETWORK[]｛DOT11_SSID 36 位元組, bssType｝｝。
+            // 限制：清單只保存與回報，不套用到可用網路列表；不跨次執行保存。
+            const auto type=static_cast<std::uint32_t>(arg(1));require(type<=3);
+            if(name=="WlanGetFilterList"){require(!arg(2));const auto saved=bridge.filters.find(type);blob(arg(3),saved==bridge.filters.end()?Bytes(48):saved->second);return finish();}
+            require(!arg(3));require(type>=2,5);
+            if(!arg(2)){bridge.filters.erase(type);return finish();}
+            const auto items=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(2)},32));require(items<=4096);
+            Bytes data(8+std::max<std::size_t>(items,1)*40);memory.read(GuestAddress{arg(2)},std::span(data).first(8+std::size_t{items}*40));bridge.filters[type]=std::move(data);return finish();
+        }
+        if(name=="WlanQueryAutoConfigParameter" || name=="WlanSetAutoConfigParameter"){
+            // 參數：顯示被拒絕的網路 1、省電設定 2（唯讀）、只用群組原則設定檔 3（唯讀）、允許明確認證 4（唯讀）、封鎖期間 5（唯讀）、允許虛擬基地台擴充 6。
+            const auto code=static_cast<std::uint32_t>(arg(1));require(code>=1 && code<=6);
+            static constexpr std::uint32_t defaults[]{0,1,0,0,1,0,1};
+            if(name=="WlanSetAutoConfigParameter"){
+                require(!arg(4) && arg(3) && static_cast<std::uint32_t>(arg(2))==4);require(code==1 || code==6,5);
+                bridge.autoconf[code]=memory.load(GuestAddress{arg(3)},32)?1U:0U;return finish();
+            }
+            require(!arg(2));output(arg(3),4);if(arg(5))output(arg(5),4);
+            const auto saved=bridge.autoconf.find(code);Bytes data(4);put(data,0,saved==bridge.autoconf.end()?defaults[code]:saved->second);blob(arg(4),data);
+            memory.store(GuestAddress{arg(3)},32,4);if(arg(5))memory.store(GuestAddress{arg(5)},32,code==1 || code==6?2U:0U);return finish(); // 可由使用者設定／僅供查詢
+        }
+        // 宿主的無線網路介面沒有廠商擴充（IHV）、鄰近服務探索資訊元素，也不提供 EAP 使用者資料設定。
+        if(name=="WlanIhvControl" || name=="WlanExtractPsdIEDataList" || name=="WlanSetPsdIEDataList" || name=="WlanSetProfileEapXmlUserData")return finish(50);
         const auto backend=[&]() -> wlan::Backend& {require(runtime_.network.external_io,50);if(!wlan_backend_)wlan_backend_=wlan::native_backend();require(bool(wlan_backend_),50);bridge.wake_ready=wlan_backend_->set_wake(mapping_wake());return *wlan_backend_;};
         if(name=="WlanCloseHandle" || name=="WlanRegisterNotification"){
             const bool close=name=="WlanCloseHandle";require(!arg(close?1:5));

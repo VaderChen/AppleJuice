@@ -4,6 +4,7 @@
 #include "windows_globalroot_path.hpp"
 #include "x64arm/windows_services.hpp"
 #include "service_callback_task.hpp"
+#include "platform_query_trace.hpp"
 #include "x64arm/unicode.hpp"
 #include "x64arm/windows_api_sets.hpp"
 #include "builtin_version.hpp"
@@ -442,6 +443,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_version(GuestState& state,G
     }catch(const VersionFailure& failure){last_error_=failure.error;if(service.symbol.starts_with("VerQueryValue") && arg(3))memory.store(GuestAddress{arg(3)},32,0);}
     catch(const std::invalid_argument&){last_error_=1113;if(service.symbol.starts_with("VerQueryValue") && arg(3))memory.store(GuestAddress{arg(3)},32,0);}
     catch(const std::bad_alloc&){last_error_=8;}
+    if(detail::platform_query_trace() && service.symbol.starts_with("GetFileVersionInfo")){
+        // 平台查詢追蹤：列出被查詢版本資源的檔案與結果（成功為 0，失敗為錯誤碼）。
+        std::string path;try{if(arg(0))path=utf16_to_utf8(text(arg(0)));}catch(const std::exception&){}
+        detail::platform_query("version",service.symbol,path,"",result?0:last_error_);
+    }
     call.return_to(state,result);return std::nullopt;
 }
 }

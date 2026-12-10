@@ -64,6 +64,9 @@ std::span<const WindowsServiceDescriptor> opencl_service_descriptors(){
         {"opencl.dll","clGetDeviceInfo",5},{"opencl.dll","clCreateContext",6},{"opencl.dll","clCreateContextFromType",5},{"opencl.dll","clRetainContext",1},
         {"opencl.dll","clReleaseContext",1},{"opencl.dll","clGetContextInfo",5},{"opencl.dll","clCreateCommandQueue",4},{"opencl.dll","clCreateCommandQueueWithProperties",4},
         {"opencl.dll","clRetainCommandQueue",1},{"opencl.dll","clReleaseCommandQueue",1},{"opencl.dll","clGetCommandQueueInfo",5},{"opencl.dll","clSetCommandQueueProperty",4},
+        {"opencl.dll","clCreateFromGLBuffer",4,1U<<1,0,4},{"opencl.dll","clCreateFromGLRenderbuffer",4,1U<<1,0,4},{"opencl.dll","clCreateFromGLTexture",6,1U<<1,0,0x1c},
+        {"opencl.dll","clCreateFromGLTexture2D",6,1U<<1,0,0x1c},{"opencl.dll","clCreateFromGLTexture3D",6,1U<<1,0,0x1c},
+        {"opencl.dll","clEnqueueAcquireGLObjects",6,0,0,0xa},{"opencl.dll","clEnqueueReleaseGLObjects",6,0,0,0xa},{"opencl.dll","clGetGLObjectInfo",3},{"opencl.dll","clGetGLTextureInfo",5,0,0,2},
         {"opencl.dll","clCreateBuffer",5},{"opencl.dll","clCreateBufferWithProperties",6},{"opencl.dll","clCreateSubBuffer",5},{"opencl.dll","clCreateImage",6},
         {"opencl.dll","clCreateImageWithProperties",7},{"opencl.dll","clCreateImage2D",8},{"opencl.dll","clCreateImage3D",10},{"opencl.dll","clRetainMemObject",1},
         {"opencl.dll","clReleaseMemObject",1},{"opencl.dll","clGetSupportedImageFormats",6},{"opencl.dll","clGetMemObjectInfo",5},{"opencl.dll","clGetImageInfo",5},
@@ -115,6 +118,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_opencl(GuestState& state,Gu
         if(trace && value!=0)std::fprintf(stderr,"[opencl] %.*s -> %d\n",static_cast<int>(name.size()),name.data(),value);
         arg.return_to(state,static_cast<std::uint32_t>(value));return std::optional<std::uint32_t>{};
     };
+    // OpenGL 共享（cl_khr_gl_sharing）：裝置不宣告這個擴充，context 也不能以 GL context 屬性建立，
+    // 所以依規格：建立共享物件與取得／釋放回 CL_INVALID_CONTEXT（−34），查詢回 CL_INVALID_GL_OBJECT（−60）。
+    if(name.starts_with("clCreateFromGL")){
+        const auto error=arg(name=="clCreateFromGLBuffer" || name=="clCreateFromGLRenderbuffer"?3:5);
+        try{if(error)memory.store(GuestAddress{error},32,static_cast<std::uint32_t>(-34));}catch(const MemoryFault&){}
+        arg.return_to(state,0);return std::nullopt;
+    }
+    if(name=="clEnqueueAcquireGLObjects" || name=="clEnqueueReleaseGLObjects")return status(-34);
+    if(name=="clGetGLObjectInfo" || name=="clGetGLTextureInfo")return status(-60);
 #if !defined(__APPLE__)
     (void)memory;return status(name=="clGetPlatformIDs" || name=="clIcdGetPlatformIDsKHR"?platform_not_found:invalid_operation);
 #else

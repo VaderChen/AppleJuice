@@ -216,6 +216,25 @@ std::optional<std::uint32_t> WindowsServices::invoke_esent(GuestState& state,Gue
                                            args(2),d(3),args(4),static_cast<std::uint32_t>(priority));
             return done(0);
         }
+        // 交易：資料庫以唯讀開啟，沒有可回復的修改；這裡維護工作階段的巢狀層級（JetGetSessionInfo／JET_sesparamTransactionLevel 讀同一欄位）。
+        if(name=="JetBeginTransaction" || name=="JetBeginTransaction2"){
+            auto& session=bridge.session(args(0));if(name.ends_with('2'))require(!(d(1)&~1U),-900); // JET_bitTransactionReadOnly
+            require(session.transaction_level<7,-1103); // JET_errTransTooDeep
+            ++session.transaction_level;return done(0);
+        }
+        if(name=="JetCommitTransaction" || name=="JetRollback"){
+            auto& session=bridge.session(args(0));const bool commit=name=="JetCommitTransaction";
+            require(!(d(1)&~(commit?0x7U:0x1U)),-900); // 提交：LazyFlush／WaitLastLevel0Commit／WaitAllLevel0Commit；回復：JET_bitRollbackAll
+            require(session.transaction_level!=0,-1054); // JET_errNotInTransaction
+            if(!commit && (d(1)&1U))session.transaction_level=0;else --session.transaction_level;
+            return done(0);
+        }
+        if(name=="JetIdle"){(void)bridge.session(args(0));return done(1058);} // JET_wrnNoIdleActivity：沒有背景整理工作
+        if(name=="JetStopBackup" || name=="JetStopBackupInstance")return done(0); // 沒有進行中的備份
+        if(name=="JetGetThreadStats"){
+            // JET_THREADSTATS（cbStruct 與七個計數）；引擎不統計分頁與記錄活動，全部為 0。
+            require(args(0)!=0);require(d(1)>=32,-1038);ese_api::writable(memory,args(0),32);memory.fill(GuestAddress{args(0)},0,32);memory.store(GuestAddress{args(0)},32,32);return done(0);
+        }
         if(name=="JetEndSession"){require(!(d(1)&~1U),-900);bridge.end_session(args(0));return done(0);}
         if(name.starts_with("JetGetDatabaseFileInfo")){
             EsentState::Operation op;

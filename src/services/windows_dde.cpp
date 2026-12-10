@@ -65,7 +65,7 @@ std::span<const WindowsServiceDescriptor> dde_service_descriptors(){
         {"user32.dll","DdeQueryStringA",5},{"user32.dll","DdeQueryStringW",5},{"user32.dll","DdeCmpStringHandles",2},
         {"user32.dll","DdeCreateDataHandle",7},{"user32.dll","DdeAddData",4},{"user32.dll","DdeGetData",4},{"user32.dll","DdeAccessData",2},
         {"user32.dll","DdeUnaccessData",1},{"user32.dll","DdeFreeDataHandle",1},
-        {"user32.dll","DdeNameService",4},{"user32.dll","DdeConnect",4},{"user32.dll","DdeDisconnect",1},
+        {"user32.dll","DdeNameService",4},{"user32.dll","DdeConnect",4},{"user32.dll","DdeDisconnect",1},{"user32.dll","DdeReconnect",1},
         {"user32.dll","DdeClientTransaction",8},{"user32.dll","DdeQueryConvInfo",3},{"user32.dll","DdeEnableCallback",3},{"user32.dll","DdeImpersonateClient",1},
         {"user32.dll","DdeConnectList",5},{"user32.dll","DdeQueryNextServer",2},{"user32.dll","DdeDisconnectList",1},{"user32.dll","DdePostAdvise",3},
         {"user32.dll","DdeSetUserHandle",3,0,0,0x2},{"user32.dll","DdeAbandonTransaction",3,0,0,0x5},{"user32.dll","DdeSetQualityOfService",3},{"user32.dll","ImpersonateDdeClientWindow",2}
@@ -160,9 +160,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_dde(GuestState& state,Guest
             if(u32(2)){std::vector<std::uint8_t> bytes(u32(2));memory.read(GuestAddress{arg(1)},bytes);memory.write(GuestAddress{value.pointer+u32(3)},bytes);}
             result=arg(0);return finish();
         }
-        if(symbol=="DdeDisconnect" || symbol=="DdeQueryConvInfo" || symbol=="DdeImpersonateClient"){
+        if(symbol=="DdeDisconnect" || symbol=="DdeReconnect" || symbol=="DdeQueryConvInfo" || symbol=="DdeImpersonateClient"){
             const auto found=dde.conversations.find(arg(0));
             if(found==dde.conversations.end() || !instance_of(found->second.instance))return finish();
+            // DdeReconnect：只重建「伺服器已終止」的客戶端對話。這裡的對話在任一端中斷時就整個移除，表中留著的都仍連線，沒有可重建的對象。
+            if(symbol=="DdeReconnect"){instance_of(found->second.instance)->error=dml_no_conv;return finish();}
             if(symbol=="DdeImpersonateClient"){result=found->second.client?0:1;return finish();} // 同程序客戶端與伺服器共用同一 token。
             if(symbol=="DdeQueryConvInfo"){
                 // CONVINFO：cb、hUser、hConvPartner、hszSvcPartner、hszServiceReq、hszTopic、hszItem、wFmt、wType、wStatus、wConvst、wLastError、hConvList、ConvCtxt、hwnd、hwndPartner。

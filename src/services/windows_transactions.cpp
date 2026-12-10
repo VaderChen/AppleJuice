@@ -63,7 +63,7 @@ std::uint32_t transaction_status(ReadOnlyFiles& files,KtmTransaction& transactio
 }
 std::span<const WindowsServiceDescriptor> transaction_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
-        {"ktmw32.dll","CreateTransaction",7},{"ktmw32.dll","CommitTransaction",1},{"ktmw32.dll","CommitTransactionAsync",1},
+        {"ktmw32.dll","CreateTransaction",7},{"ktmw32.dll","OpenTransaction",2},{"ktmw32.dll","CommitTransaction",1},{"ktmw32.dll","CommitTransactionAsync",1},
         {"ktmw32.dll","RollbackTransaction",1},{"ktmw32.dll","RollbackTransactionAsync",1},{"ktmw32.dll","GetTransactionId",2},
         {"ktmw32.dll","GetTransactionInformation",7},{"ktmw32.dll","SetTransactionInformation",5},
         {"kernel32.dll","DeleteFileTransactedA",2},{"kernel32.dll","DeleteFileTransactedW",2},
@@ -340,6 +340,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_transactions(GuestState& st
             }
             return finish();
         }
+        if(symbol=="OpenTransaction"){
+            // (dwDesiredAccess, LPGUID TransactionId)：依識別碼開啟本程序內仍有 handle 的交易，新 handle 與原 handle 指向同一個交易物件。
+            // 限制：不檢查要求的存取權；不能開啟其他程序建立的交易。
+            result=invalid_handle;
+            if(!arg(1))fail(87);
+            else {
+                std::array<std::uint8_t,16> id{};memory.read(GuestAddress{arg(1)},id);std::shared_ptr<KtmTransaction> existing;
+                for(const auto& [handle,item]:ktm.handles){(void)handle;if(item && std::equal(id.begin(),id.end(),std::begin(item->id))){existing=item;break;}}
+                if(!existing)fail(6715); // ERROR_TRANSACTION_NOT_FOUND
+                else if(ktm.handles.size()>=4096)fail(8);
+                else {result=runtime_.allocate_wait_handle();ktm.handles.emplace(result,std::move(existing));runtime_.handle_flags[result]=0;last_error_=0;}
+            }
+            return finish();
+        }
         std::shared_ptr<KtmTransaction> transaction;
         if(symbol=="GetTransactionId"){
             const auto error=active(arg(0),transaction);
@@ -536,8 +550,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_transactions(GuestState& st
         }else throw HostCallFault("未知的交易式檔案入口");
         if(transaction->operations.size()>=65536){fail(8);return finish();}
         transaction->operations.push_back(std::move(operation));result=1;last_error_=0;
-    }catch(const MemoryFault&){fail(998);result=symbol=="CreateTransaction" || symbol.starts_with("FindFirstFileTransacted") || symbol.starts_with("CreateFileTransacted")?invalid_handle:0;}
-    catch(const std::bad_alloc&){fail(8);result=symbol=="CreateTransaction" || symbol.starts_with("FindFirstFileTransacted") || symbol.starts_with("CreateFileTransacted")?invalid_handle:0;}
+    }catch(const MemoryFault&){fail(998);result=symbol=="CreateTransaction" || symbol=="OpenTransaction" || symbol.starts_with("FindFirstFileTransacted") || symbol.starts_with("CreateFileTransacted")?invalid_handle:0;}
+    catch(const std::bad_alloc&){fail(8);result=symbol=="CreateTransaction" || symbol=="OpenTransaction" || symbol.starts_with("FindFirstFileTransacted") || symbol.starts_with("CreateFileTransacted")?invalid_handle:0;}
     return finish();
 }
 std::uint32_t WindowsServices::commit_transaction(KtmTransaction& transaction,GuestState& state,GuestMemory& memory){

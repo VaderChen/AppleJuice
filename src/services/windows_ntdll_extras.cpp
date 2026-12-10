@@ -65,7 +65,8 @@ std::span<const WindowsServiceDescriptor> ntdll_extras_service_descriptors(){
         {"ntdll.dll","NtCreatePagingFile",4},{"ntdll.dll","ZwCreatePagingFile",4},{"ntdll.dll","NtDisplayString",1},{"ntdll.dll","ZwDisplayString",1},
         {"ntdll.dll","NtSetLdtEntries",6},{"ntdll.dll","ZwSetLdtEntries",6},
         {"kernel32.dll","AllocateUserPhysicalPages",3},{"kernel32.dll","AllocateUserPhysicalPagesNuma",4},{"kernel32.dll","FreeUserPhysicalPages",3},
-        {"kernel32.dll","MapUserPhysicalPages",3}};
+        {"kernel32.dll","MapUserPhysicalPages",3},{"kernel32.dll","MapUserPhysicalPagesScatter",3},
+        {"ntdll.dll","NtMapUserPhysicalPagesScatter",3},{"ntdll.dll","ZwMapUserPhysicalPagesScatter",3}};
     return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_ntdll_extras(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
@@ -157,10 +158,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_extras(GuestState& st
             co_return done(0);
         }
         if(name=="SetLdtEntries")co_return done(not_implemented);
-        if(name=="AllocateUserPhysicalPages" || name=="AllocateUserPhysicalPagesNuma" || name=="FreeUserPhysicalPages" || name=="MapUserPhysicalPages"){
+        // (PVOID* VirtualAddresses, ULONG_PTR NumberOfPages, PULONG_PTR PageArray)：同 MapUserPhysicalPages，沒有 AWE 區域可對應。
+        if(name=="NtMapUserPhysicalPagesScatter" || name=="ZwMapUserPhysicalPagesScatter")co_return done(status_invalid_parameter);
+        if(name=="AllocateUserPhysicalPages" || name=="AllocateUserPhysicalPagesNuma" || name=="FreeUserPhysicalPages" || name=="MapUserPhysicalPages" || name=="MapUserPhysicalPagesScatter"){
             // Win32 介面：BOOL＋LastError（不經 done 還原）。
             const auto fail=[&](std::uint32_t error){m.store(GuestAddress{error_at},32,error);last_error_=error;return finish(0);};
-            if(name=="MapUserPhysicalPages"){
+            if(name=="MapUserPhysicalPages" || name=="MapUserPhysicalPagesScatter"){
                 // (PVOID VirtualAddress, ULONG_PTR NumberOfPages, PULONG_PTR PageArray)：位址必須落在 MEM_PHYSICAL 配置的 AWE 區域內。
                 co_return fail(87);
             }

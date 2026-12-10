@@ -63,7 +63,8 @@ std::u16string diagnose(const Target& target){
 }
 std::span<const WindowsServiceDescriptor> network_diagnostic_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
-        {"ndfapi.dll","NdfCreateWebIncident",2},{"ndfapi.dll","NdfExecuteDiagnosis",2},{"ndfapi.dll","NdfCloseIncident",1}
+        {"ndfapi.dll","NdfCreateWebIncident",2},{"ndfapi.dll","NdfExecuteDiagnosis",2},{"ndfapi.dll","NdfCloseIncident",1},
+        {"ndfapi.dll","NdfCreateConnectivityIncident",1},{"ndfapi.dll","NdfCreateWinSockIncident",6,0,0,4}
     };return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_network_diagnostics(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
@@ -75,6 +76,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_diagnostics(GuestSt
             const auto url=read_utf16(memory,GuestAddress{arg(0)},2084);if(url.empty())return finish(invalid);
             if(network_incidents_.size()>=1024)return finish(no_memory);
             const auto handle=runtime_.allocate_wait_handle();network_incidents_.emplace(handle,url);memory.store(GuestAddress{arg(1)},bits,handle);return finish(0);
+        }
+        if(name=="NdfCreateConnectivityIncident" || name=="NdfCreateWinSockIncident"){
+            // 連線能力事件：以 Windows 連線探測用的網址為診斷目標。WinSock 事件：(SOCKET, LPCWSTR host, USHORT port, LPCWSTR appId, SID*, NDFHANDLE*)，
+            // 以主機與連接埠為目標；主機省略時原本取 socket 的對端，這裡不查 socket，回 E_INVALIDARG。
+            const bool socket=name=="NdfCreateWinSockIncident";const auto out=arg(socket?5:0);
+            if(!out)return finish(invalid);memory.check(GuestAddress{out},unit,Access::Write);memory.store(GuestAddress{out},bits,0);
+            std::u16string url=u"http://www.msftconnecttest.com/";
+            if(socket){
+                const auto host=arg(1)?read_utf16(memory,GuestAddress{arg(1)},256):std::u16string{};if(host.empty())return finish(invalid);
+                const auto port=static_cast<std::uint32_t>(arg(2))&0xffffU;
+                url=u"http://"+(host.find(u':')!=host.npos && !host.starts_with(u"[")?u"["+host+u"]":host)+(port?u":"+utf8_to_utf16_lossy(std::to_string(port)):u"")+u"/";
+            }
+            if(network_incidents_.size()>=1024)return finish(no_memory);
+            const auto handle=runtime_.allocate_wait_handle();network_incidents_.emplace(handle,url);memory.store(GuestAddress{out},bits,handle);return finish(0);
         }
         const auto found=network_incidents_.find(arg(0));if(found==network_incidents_.end())return finish(invalid);
         if(name=="NdfCloseIncident"){network_incidents_.erase(found);return finish(0);}

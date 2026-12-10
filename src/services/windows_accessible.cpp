@@ -124,7 +124,7 @@ std::span<const WindowsServiceDescriptor> accessible_service_descriptors(){
         {"oleacc.dll","GetOleaccVersionInfo",2},{"oleacc.dll","GetProcessHandleFromHwnd",1},{"oleacc.dll","AccessibleObjectFromEvent",5,0,0,0x6},{"oleacc.dll","AccessibleObjectFromPoint",3,0x1},
         {"uiautomationcore.dll","UiaGetReservedMixedAttributeValue",1},{"uiautomationcore.dll","UiaGetReservedNotSupportedValue",1},
         {"uiautomationcore.dll","UiaHostProviderFromHwnd",2},{"uiautomationcore.dll","UiaReturnRawElementProvider",4},
-        {"uiautomationcore.dll","UiaRaiseAutomationEvent",2},{"uiautomationcore.dll","UiaRaiseAutomationPropertyChangedEvent",4,0,12},
+        {"uiautomationcore.dll","UiaRaiseAutomationEvent",2},{"uiautomationcore.dll","UiaRaiseAsyncContentLoadedEvent",3,4},{"uiautomationcore.dll","UiaRaiseTextEditTextChangedEvent",3},{"uiautomationcore.dll","UiaRaiseChangesEvent",3},{"uiautomationcore.dll","UiaRaiseAutomationPropertyChangedEvent",4,0,12},
         {"uiautomationcore.dll","UiaRaiseStructureChangedEvent",4},{"uiautomationcore.dll","UiaRaiseNotificationEvent",5},{"uiautomationcore.dll","UiaClientsAreListening",0},{"uiautomationcore.dll","UiaDisconnectProvider",1},{"uiautomationcore.dll","UiaDisconnectAllProviders",0}};
         for(const auto group:{std::span(methods, std::size(methods)),std::span(enum_methods, std::size(enum_methods)),
                               std::span(identity_methods, std::size(identity_methods)),std::span(uia_methods, std::size(uia_methods)),

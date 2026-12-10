@@ -2,7 +2,7 @@
 // URL 的正規化、合併、比較、跳脫與 file:// 轉換沿用 shlwapi 的 Url*／Path*Url 服務；scheme 與主機沿用安全區域判定的 parse()。
 // FindMimeFromData 依官方「MIME Type Detection in Internet Explorer」的六個步驟；副檔名對應讀 HKCR\.ext 的 Content Type。
 if(name=="CoInternetParseUrl" || name=="CoInternetCombineUrl" || name=="CoInternetCompareUrl" || name=="IsValidURL" || name=="FindMimeFromData" ||
-   name=="ObtainUserAgentString" || name=="UrlMkGetSessionOption" || name=="UrlMkSetSessionOption"){
+   name=="ObtainUserAgentString" || name=="UrlMkGetSessionOption" || name=="UrlMkSetSessionOption" || name=="MapBrowserEmulationModeToUserAgent"){
     constexpr std::uint32_t s_false=1,e_fail=0x80004005U,e_pointer=0x80004003U,e_outofmemory=0x8007000eU;
     const auto host=[&](std::string_view family,std::string_view symbol,std::initializer_list<std::uint64_t> args){return static_cast<std::uint32_t>(nested_service(state,memory,family,symbol,args));};
     const auto wide=[&](unsigned index){return read_utf16(memory,GuestAddress{arg(index)},32768);};
@@ -197,6 +197,15 @@ if(name=="CoInternetParseUrl" || name=="CoInternetCombineUrl" || name=="CoIntern
         const auto required=static_cast<std::uint32_t>(agent->size()+1),capacity=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(2)},32));
         memory.store(GuestAddress{arg(2)},32,required);if(capacity<required)return finish(e_outofmemory);
         std::vector<std::uint8_t> bytes(agent->begin(),agent->end());bytes.push_back(0);memory.write(GuestAddress{arg(1)},bytes);return finish(0);
+    }
+    if(name=="MapBrowserEmulationModeToUserAgent"){
+        // 序號 445 (const void* 模式資訊, WCHAR** 結果)：只用第一個 DWORD（文件模式版本 7～11）組出該模式的 User-Agent，其他值用目前的 User-Agent；
+        // 結果以 CoTaskMemAlloc 配置，由呼叫端釋放。
+        if(!arg(0) || !arg(1))return finish(invalid);memory.store(GuestAddress{arg(1)},bits,0);
+        const auto version=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(0)},32));
+        auto bytes=utf16_bytes(utf8_to_utf16(*user_agent(version>=7 && version<=11?version:0U)));bytes.push_back(0);bytes.push_back(0);
+        const auto copy=nested_service(state,memory,"ole32.dll","CoTaskMemAlloc",{bytes.size()});if(!copy)return finish(e_outofmemory);
+        memory.write(GuestAddress{copy},bytes);memory.store(GuestAddress{arg(1)},bits,copy);return finish(0);
     }
     if(name=="UrlMkGetSessionOption"){
         // (Option, Buffer, BufferLength, pdwBufferLengthOut, Reserved)

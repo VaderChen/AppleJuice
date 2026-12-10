@@ -890,6 +890,16 @@ int main(int argc, char** argv) {
                 }
                 std::clog<<"program_compatibility gpu_vendor="<<std::getenv("X64ARM_GPU_VENDOR_ID")<<'\n';
             }
+            if(program && !program->guest_environment.empty()){
+                // 個別程式的初始環境變數（services/guest_environment_request.hpp）：明確設定的排在後面、同名時優先；子程序沿用同一份。
+                const auto* requested=std::getenv("X64ARM_GUEST_ENVIRONMENT");
+                if(!requested || std::string_view(requested).find(program->guest_environment)==std::string_view::npos){
+                    std::string lines(program->guest_environment);
+                    if(requested && *requested){lines.push_back('\n');lines.append(requested);}
+                    ::setenv("X64ARM_GUEST_ENVIRONMENT",lines.c_str(),1);
+                }
+                std::clog<<"program_compatibility guest_environment="<<program->guest_environment<<'\n';
+            }
             if(program && program->processors){
                 const auto full_mask=[](unsigned count){return count>=64?~std::uint64_t{0}:(std::uint64_t{1}<<count)-1;};
                 const auto previous=full_mask(processor_count);

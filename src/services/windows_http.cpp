@@ -14,6 +14,7 @@
 #include "socket_address.hpp"
 #include "x64arm/http_proxy_bypass.hpp"
 #include "service_callback_task.hpp"
+#include "winhttp_async.hpp"
 #include <openssl/evp.h>
 #include <algorithm>
 #include <bit>
@@ -26,12 +27,23 @@
 #include <thread>
 #include <charconv>
 #include <chrono>
+#include <set>
 #include <stdexcept>
 #include <system_error>
 #include <tuple>
 
 namespace x64arm {
 namespace {
+// 以 WINHTTP_FLAG_SECURE_DEFAULTS 建立的 WinHTTP session（每個客體程序一份，與 handle 表同樣在 HTTP 服務的序列化下存取）。
+std::set<std::uint64_t>& secure_default_sessions(){static std::set<std::uint64_t> sessions;return sessions;}
+// WinHTTP 以 handle 為對象、由 winhttp_options.inc 實作的選項。
+constexpr bool winhttp_handle_option(std::uint32_t option){
+    switch(option){
+    case 1:case 2:case 3:case 5:case 6:case 9:case 21:case 31:case 34:case 38:case 41:case 45:case 47:case 63:case 84:case 88:case 89:case 94:
+    case 114:case 115:case 116:case 118:case 122:case 123:case 133:case 140:case 0x1000:case 0x1001:case 0x1002:case 0x1003:return true;
+    default:return false;
+    }
+}
 // 診斷（X64ARM_DEBUG_HTTP=1，預設關閉）：WinINet／WinHTTP 請求完成時列出方法、網址、請求長度、錯誤碼、狀態列與回應長度及開頭，
 // 用來分辨「連不上」與「伺服器回了內容但客體不接受」。只寫 stderr。
 void debug_http_response(const HttpInput& input,const HttpResult& response) noexcept {
@@ -232,6 +244,47 @@ void WindowsServices::cancel_http_connection_probe(std::uint64_t thread){
 }
 void WindowsServices::poll_http_io(){
     for(auto& [id,request]:runtime_.http.handles){(void)id;account_http_io(request);}
+    // WinHTTP 非同步請求（winhttp_async.hpp）：宿主傳輸完成後取回結果；回呼由緊接著的 poll_autoproxy 填入狀態並放行。
+    for(auto& [handle,operation]:winhttp_async::requests()){
+        if(!operation.waiting || operation.finished)continue;
+        const auto found=runtime_.http.handles.find(handle);if(found==runtime_.http.handles.end())continue;
+        auto& request=found->second;if(!request.pending || !request.pending->done())continue;
+        request.response=request.pending->take();account_http_io(request);debug_http_response(request.input,request.response);
+        if(request.input.websocket && !request.response.error && request.response.status==101){request.websocket=request.pending->upgrade();request.websocket_io_accounted=request.io_accounted;}
+        request.pending.reset();operation.error=request.response.error;operation.finished=true;if(!operation.error)request.received=true;
+    }
+    // WebSocket 非同步操作（winhttp_async.hpp）：判定完成、失敗或逾時；寫回客體與回呼放行由緊接著的 poll_autoproxy 處理。
+    for(auto& [handle,operations]:winhttp_async::websockets()){
+        const auto found=runtime_.http.handles.find(handle);if(found==runtime_.http.handles.end() || !found->second.websocket)continue;
+        auto& object=found->second;auto& socket=*object.websocket;const auto now=websocket_clock();
+        const auto finish=[&](unsigned index,std::uint32_t error){operations[index].finished=true;operations[index].error=error;};
+        const auto waiting=[&](unsigned index){return operations[index].active && !operations[index].finished;};
+        if(waiting(1)){
+            auto& receive=operations[1];
+            if(socket.readable()){
+                const auto error=socket.receive(receive.length,receive.data,receive.type);
+                if(!error && receive.type==4)object.close_delivered=true;
+                finish(1,error);
+            }else if(now>=receive.deadline)finish(1,12002);
+        }
+        for(const unsigned index:{0U,3U}){
+            if(!waiting(index))continue;
+            if(socket.written()>=operations[index].ticket)finish(index,0);
+            else if(const auto error=socket.error())finish(index,error);
+            else if(now>=operations[index].deadline)finish(index,12002);
+        }
+        if(waiting(2)){
+            std::uint16_t status=0;std::vector<std::uint8_t> reason;std::optional<std::uint32_t> outcome;
+            if(socket.close_status(status,reason) && socket.written()>=operations[2].ticket)outcome=0;
+            else if(const auto error=socket.error())outcome=error;
+            else if(now>=operations[2].deadline)outcome=12002;
+            if(outcome){
+                // 關閉結束（含失敗）：連線到此為止，其餘還在等待的操作以取消結束。
+                finish(2,*outcome);object.closed=true;socket.cancel();
+                for(const unsigned index:{0U,1U,3U})if(waiting(index))finish(index,winhttp_async::error_operation_cancelled);
+            }
+        }
+    }
     for(auto it=canceled_http_io_.begin();it!=canceled_http_io_.end();){
         // done acquire 之後再取最後快照，涵蓋取消與完成之間已實際傳輸的資料。
         const bool done=it->task->done();harvest_http_io(it->task,it->accounted);
@@ -253,7 +306,11 @@ bool WindowsServices::http_ready(const std::vector<std::uint64_t>& wait) const {
     return socket.written()>=wait[2];
 }
 bool WindowsServices::http_waiting() const {
-    return std::any_of(threads_.items.begin(),threads_.items.end(),[](const auto& item){return item.second.status==ThreadStatus::Waiting && item.second.wait.kind==ThreadWaitKind::Http;});
+    // 非同步請求沒有停駐的客體執行緒，等待中的傳輸同樣要讓排程持續輪詢。
+    return std::any_of(threads_.items.begin(),threads_.items.end(),[](const auto& item){return item.second.status==ThreadStatus::Waiting && item.second.wait.kind==ThreadWaitKind::Http;}) ||
+        std::any_of(winhttp_async::requests().begin(),winhttp_async::requests().end(),[](const auto& item){return item.second.waiting;}) ||
+        std::any_of(winhttp_async::websockets().begin(),winhttp_async::websockets().end(),[](const auto& item){
+            return std::any_of(item.second.begin(),item.second.end(),[](const auto& operation){return operation.active;});});
 }
 std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     if(service.symbol.starts_with("WinHttpGetProxyForUrl") || service.symbol.starts_with("WinHttpGetProxyResult") ||
@@ -330,6 +387,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
         if(assign_sandbox_certificate_roots(filesystem_,input.certificate_roots,input.url.starts_with("https:")))throw HttpError{12175};
         request.pending=start_native_http(std::move(input));if(!request.pending)throw HttpError{50};
     };
+    // 已開始的傳輸無法交付（回呼排不進去）時取消，I/O 計數照常收尾。
+    const auto abandon=[&](HttpHandle& request){
+        if(!request.pending)return;
+        request.pending->cancel();account_http_io(request);
+        if(!request.pending->done())canceled_http_io_.push_back({request.pending,request.io_accounted});
+        request.pending.reset();
+    };
     const auto remember_server=[&](HttpHandle& request){
         if(request.inet){
             runtime_.http.last_responses[threads_.current]={request.response.error,request.response.error?request.response.status_line:std::string{}};
@@ -356,8 +420,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
     const auto header_value=[&](const HttpHeaders& headers,std::string_view wanted){
         std::string joined;for(const auto& [key,value]:headers)if(lower(key)==wanted){if(!joined.empty())joined+=',';joined+=value;}return joined;};
     if(symbol.starts_with("WinHttpWebSocket")){
-        // WinHTTP WebSocket（同步模式）：CompleteUpgrade 回傳 handle、失敗時設定 LastError；其餘函式直接回傳 DWORD 錯誤碼、不改 LastError。
-        // 阻塞的收送與關閉以 {handle, 種類, 序號, 期限} 停駐，重新進入時沿用同一筆操作，不重送訊框。
+        // WinHTTP WebSocket：CompleteUpgrade 回傳 handle、失敗時設定 LastError；其餘函式直接回傳 DWORD 錯誤碼、不改 LastError。
+        // 同步 session：阻塞的收送與關閉以 {handle, 種類, 序號, 期限} 停駐，重新進入時沿用同一筆操作，不重送訊框。
+        // 非同步 session：受理後立即回傳，結果由狀態回呼通知（winhttp_async.hpp）。
         const bool completing=symbol=="WinHttpWebSocketCompleteUpgrade";std::uint32_t code=0;
         const auto deadline=[](std::int64_t milliseconds){return milliseconds>0?websocket_clock()+static_cast<std::uint64_t>(milliseconds)*1000000ULL:UINT64_MAX;};
         const auto park=[&](std::uint64_t handle,const std::array<std::uint64_t,3>& operation){
@@ -381,7 +446,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
                 if(!object.input.websocket || !object.received || object.upgraded)throw HttpError{12019};
                 // 伺服器沒有以 101 接受升級（或 Sec-WebSocket-Accept 不符已在接收回應時拒絕）。
                 if(!object.websocket)throw HttpError{12152};if(handles.size()>=4096)throw HttpError{8};
-                HttpHandle socket;socket.kind=HttpHandle::Kind::WebSocket;socket.callback=object.callback;socket.callback_flags=object.callback_flags;socket.context=arg(1);
+                HttpHandle socket;socket.kind=HttpHandle::Kind::WebSocket;socket.asynchronous=object.asynchronous;socket.callback=object.callback;socket.callback_flags=object.callback_flags;socket.context=arg(1);
                 socket.host=object.host;socket.path=object.path;socket.port=object.port;socket.secure=object.secure;socket.input=object.input;socket.input.body.clear();
                 socket.websocket=std::move(object.websocket);socket.websocket_io_accounted=object.websocket_io_accounted;object.upgraded=true;
                 const auto handle=runtime_.http.next++;handles.emplace(handle,std::move(socket));arg.return_to(state,handle);return std::nullopt;
@@ -396,11 +461,58 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
                 std::uint16_t status=0;std::vector<std::uint8_t> reason;if(!socket.close_status(status,reason))throw HttpError{4317};
                 memory.store(GuestAddress{arg(1)},16,status);memory.store(GuestAddress{arg(4)},32,reason.size());
                 if(d(3)<reason.size())throw HttpError{122};if(!reason.empty())memory.write(GuestAddress{arg(2)},reason);
+            }else if(object.asynchronous){
+                const bool receive=symbol=="WinHttpWebSocketReceive",send=symbol=="WinHttpWebSocketSend",shutdown=symbol=="WinHttpWebSocketShutdown",close=symbol=="WinHttpWebSocketClose";
+                if(!receive && !send && !shutdown && !close)throw HttpError{50};
+                if(object.closed)throw HttpError{4317};
+                const auto slots=winhttp_async::websockets().find(arg(0));
+                const auto active=[&](unsigned index){return slots!=winhttp_async::websockets().end() && slots->second[index].active;};
+                winhttp_async::WebSocketOperation accepted;accepted.active=true;std::vector<std::uint8_t> payload;unsigned index=0;
+                if(receive){
+                    // 輸出指標在非同步模式不使用（可為 NULL）；位元組數與類型由 READ_COMPLETE 的 WINHTTP_WEB_SOCKET_STATUS 提供。
+                    // 等待中的接收不套用 receive timeout：連線閒置時持續等待，直到資料、close、錯誤或 handle 關閉。
+                    if(!arg(1) || !d(2))throw HttpError{87};if(object.close_delivered || active(1) || active(2))throw HttpError{4317};
+                    memory.check(GuestAddress{arg(1)},d(2),Access::Write);
+                    index=1;accepted.buffer=arg(1);accepted.length=d(2);accepted.deadline=UINT64_MAX;
+                }else if(send){
+                    if(d(1)>3 || (d(3) && !arg(2)))throw HttpError{87};if(d(3)>64*1024*1024)throw HttpError{8};if(active(0) || active(3))throw HttpError{4317};
+                    payload.resize(d(3));if(d(3))memory.read(GuestAddress{arg(2)},payload);
+                    index=0;accepted.type=d(1);accepted.length=d(3);accepted.deadline=deadline(object.input.timeouts[2]);
+                }else{
+                    payload=close_payload(static_cast<std::uint16_t>(d(1)),arg(2),d(3));
+                    if(shutdown){
+                        if(active(0) || active(3) || socket.close_sent())throw HttpError{4317};
+                        index=3;accepted.deadline=deadline(object.input.timeouts[2]);
+                    }else{
+                        if(active(2))throw HttpError{4317};
+                        index=2;accepted.deadline=deadline(static_cast<std::int64_t>(object.input.websocket_close_timeout)*1000);
+                    }
+                }
+                // 回呼先排入（可能因工作執行緒不足而失敗），成功後才送出訊框；訊框送不出去時收回這筆回呼。
+                accepted.callback_wait=queue_http_callback(state,memory,arg(0),winhttp_async::websocket_completion(index)|winhttp_async::status_request_error,
+                    std::vector<std::uint8_t>(3*unit),object.context,false);
+                std::uint32_t failed=0;
+                if(send){const auto [error,ticket]=socket.send(d(1),payload);failed=error;accepted.ticket=ticket;}
+                else if(shutdown || (close && !socket.close_sent())){const auto [error,ticket]=socket.send_close(static_cast<std::uint16_t>(d(1)),payload);failed=error;accepted.ticket=ticket;}
+                if(failed){
+                    if(const auto registered=registered_waits_.find(accepted.callback_wait);accepted.callback_wait && registered!=registered_waits_.end()){
+                        for(const auto pointer:registered->second.callback_storage)free_heap(memory,pointer,state);
+                        registered->second.callback_storage.clear();release_registered_wait(accepted.callback_wait);
+                    }
+                    http_callbacks_.erase(accepted.callback_wait);throw HttpError{failed};
+                }
+                // 關閉時丟棄未讀資料，只等伺服器的 close（與同步模式相同）；等待中的接收當下取消（REQUEST_ERROR、OPERATION_CANCELLED）。
+                if(close){
+                    socket.discard_data();
+                    if(active(1) && !slots->second[1].finished){slots->second[1].finished=true;slots->second[1].error=winhttp_async::error_operation_cancelled;}
+                }
+                winhttp_async::websockets()[arg(0)][index]=std::move(accepted);
             }else if(symbol=="WinHttpWebSocketReceive"){
                 if(operation==object.websocket_operations.end()){
                     if(!arg(1) || !d(2) || !arg(3) || !arg(4))throw HttpError{87};
                     if(object.closed || object.close_delivered || busy({1}))throw HttpError{4317};
-                    operation=object.websocket_operations.emplace(thread,std::array<std::uint64_t,3>{1,0,deadline(object.input.timeouts[3])}).first;
+                    // HTTP 的 receive timeout 在升級成 WebSocket 後不再適用：閒置的連線持續等待，直到資料、close、錯誤或 handle 關閉。
+                    operation=object.websocket_operations.emplace(thread,std::array<std::uint64_t,3>{1,0,UINT64_MAX}).first;
                 }
                 if(socket.readable()){
                     finish();memory.check(GuestAddress{arg(1)},d(2),Access::Write);memory.check(GuestAddress{arg(3)},4,Access::Write);memory.check(GuestAddress{arg(4)},4,Access::Write);
@@ -825,22 +937,50 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
             // nScheme 依呼叫的 API：WinINet 為 INTERNET_SCHEME（HTTP／HTTPS 為 3／4，不認得為 -1），WinHTTP 為 1／2。
             memory.store(GuestAddress{arg(3)+(x86_?12:20)},32,static_cast<std::uint32_t>(scheme_value));memory.store(GuestAddress{arg(3)+(x86_?24:36)},16,port);result=1;
         }else if(symbol=="WinHttpOpen"){
-            if(d(4)&~(inet?0U:0x10000000U))throw HttpError{50};if(d(1)==4)throw HttpError{50};if(d(1)!=0 && d(1)!=1 && d(1)!=3)throw HttpError{87};
-            HttpHandle session;session.inet=inet;session.asynchronous=(d(4)&0x10000000U)!=0;session.agent=latin(text(arg(0)));if(session.agent.find_first_of("\r\n")!=std::string::npos)throw HttpError{87};
+            // WINHTTP_FLAG_SECURE_DEFAULTS（0x30000000，設定後一併為非同步）：只允許 TLS 1.2 以上，之後不能以 WINHTTP_OPTION_SECURE_PROTOCOLS 降低。
+            const bool secure_defaults=!inet && (d(4)&0x20000000U);
+            if(d(4)&~(inet?0U:0x30000000U))throw HttpError{50};
+            if(d(1)!=0 && d(1)!=1 && d(1)!=3 && d(1)!=4)throw HttpError{87};
+            HttpHandle session;session.inet=inet;session.asynchronous=(d(4)&0x10000000U)!=0 || secure_defaults;session.agent=latin(text(arg(0)));if(session.agent.find_first_of("\r\n")!=std::string::npos)throw HttpError{87};
+            if(secure_defaults)session.input.secure_protocols=0x2800;
             if(d(1)==3){session.input.proxy=utf16_to_utf8(text(arg(2)));if(session.input.proxy.empty() || session.input.proxy.find_first_of("\r\n")!=std::string::npos)throw HttpError{87};session.input.bypass=utf16_to_utf8(text(arg(3)));if(session.input.bypass.find_first_of("\r\n")!=std::string::npos)throw HttpError{87};}
-            if(d(1)==0){
+            if(d(1)==0 || d(1)==4){
                 if(!registry_file_.empty() && !runtime_.network.external_io)throw HostCallFault("比較模式不允許持久登錄檔 I/O");
                 RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);if(transaction.error)throw HttpError{transaction.error};
-                if(!inet){
+                const auto machine_proxy=[&]{
                     const auto path=http_proxy::key(x86_);if(runtime_.registry.keys.contains(path))(void)registry_security_access(path,1);
                     const auto config=http_proxy::read(runtime_.registry,x86_);session.input.proxy=config.proxy;session.input.bypass=config.bypass;
-                }else{
+                };
+                if(!inet && d(1)==0)machine_proxy();
+                else{
+                    // 依使用者的 Internet 設定（HKCU\…\Internet Settings）：WinHTTP 的 AUTOMATIC_PROXY（4）與 WinINet 的
+                    // PRECONFIG_WITH_NO_AUTOPROXY（4，不使用自動設定）採用 ProxyEnable＋ProxyServer／ProxyOverride 的固定代理；
+                    // AutoDetect／AutoConfigURL 需要逐請求解析 PAC，尚未接到連線流程，設定了才回報不支援。
+                    // WinINet 的 PRECONFIG（0）維持既有行為：三項任一設定即回報不支援。
                     const auto key=runtime_.registry.keys.find(std::u16string(1,u'\1')+u"\\software\\microsoft\\windows\\currentversion\\internet settings");
-                    if(key!=runtime_.registry.keys.end())for(const auto& [name,value]:key->second)if((name==u"proxyenable" || name==u"autodetect" || name==u"autoconfigurl") && std::any_of(value.bytes.begin(),value.bytes.end(),[](auto byte){return byte!=0;}))throw HttpError{50};
+                    const auto enabled=[&](const char16_t* name){if(key==runtime_.registry.keys.end())return false;const auto found=key->second.find(name);return found!=key->second.end() && std::any_of(found->second.bytes.begin(),found->second.bytes.end(),[](auto byte){return byte!=0;});};
+                    const auto string=[&](const char16_t* name){
+                        std::u16string value;if(key==runtime_.registry.keys.end())return std::string{};const auto found=key->second.find(name);
+                        if(found==key->second.end() || (found->second.type!=1 && found->second.type!=2))return std::string{};
+                        const auto& bytes=found->second.bytes;
+                        for(std::size_t at=0;at+1<bytes.size();at+=2){const auto c=static_cast<char16_t>(bytes[at]|(static_cast<unsigned>(bytes[at+1])<<8));if(!c)break;value.push_back(c);}
+                        return utf16_to_utf8(value);
+                    };
+                    if(!(inet && d(1)==4) && (enabled(u"autodetect") || enabled(u"autoconfigurl")))throw HttpError{50};
+                    if(inet && d(1)==0 && enabled(u"proxyenable"))throw HttpError{50};
+                    auto proxy=enabled(u"proxyenable")?string(u"proxyserver"):std::string{};
+                    if(proxy.find_first_of("\r\n")!=std::string::npos)throw HttpError{87};
+                    if(!proxy.empty()){session.input.proxy=std::move(proxy);session.input.bypass=string(u"proxyoverride");}
+                    else if(!inet)machine_proxy(); // 沒有使用者層級的代理時沿用系統（WinHTTP）代理設定
                 }
             }
             result=insert(std::move(session));
+            // WINHTTP_FLAG_SECURE_DEFAULTS 的 session：winhttp_options.inc 依此拒絕降低 TLS 版本；handle 值重用時一併更新。
+            if(secure_defaults)secure_default_sessions().insert(result);else secure_default_sessions().erase(result);
         }else{
+            // 選項函式的 handle 為 NULL：程序層級的選項（WORKER_THREAD_COUNT、ENABLETRACING、UNLOAD_NOTIFY_EVENT 等）本實作不提供，
+            // 與不認得的選項同樣回報 ERROR_WINHTTP_INVALID_OPTION（呼叫端據此判斷這個系統不支援）；需要 handle 的選項維持 ERROR_INVALID_HANDLE。
+            if(!arg(0) && (symbol=="WinHttpSetOption" || symbol=="WinHttpQueryOption") && !winhttp_handle_option(d(1)))throw HttpError{12009};
             const auto found=handles.find(arg(0));if(found==handles.end() || found->second.kind==HttpHandle::Kind::Probe)throw HttpError{6};auto& object=found->second;
             const auto require=[&](HttpHandle::Kind kind){if(object.kind!=kind)throw HttpError{12018};};
             if(symbol.starts_with("InternetSetStatusCallback")){
@@ -866,7 +1006,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
                 object.cursor=static_cast<std::size_t>(position);result=static_cast<std::uint32_t>(position);last_error_=0;completed=true;
             }else if(symbol=="WinHttpCloseHandle"){
                 std::vector<std::uint64_t> closing{arg(0)};for(std::size_t i=0;i<closing.size();++i)for(const auto& [id,item]:handles)if(item.parent==closing[i])closing.push_back(id);for(auto id:closing){
-                    close_http_callbacks(state,memory,id);
+                    secure_default_sessions().erase(id);
+                    close_http_callbacks(state,memory,id);winhttp_async::requests().erase(id);winhttp_async::websockets().erase(id);
                     auto& request=handles.at(id);
                     if(request.websocket){for(const auto& [thread,operation]:request.websocket_operations){(void)operation;if(thread!=threads_.current)runtime_.http.canceled_websocket_operations[thread]=id;}
                         request.websocket->cancel();account_http_io(request);}
@@ -937,15 +1078,24 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
                 for(unsigned i=0;i<4;++i){const auto value=static_cast<std::int32_t>(d(i+1));if(value< -1)throw HttpError{87};timeouts[i]=value;}if(object.pending)throw HttpError{12019};object.input.timeouts=timeouts;result=1;
             }else if(symbol=="WinHttpConnect"){
                 require(HttpHandle::Kind::Session);
-                if(object.asynchronous)throw HttpError{50}; // 非同步 session 現階段提供代理解析；一般 HTTP 串流仍需獨立的非同步後端。
-                if((inet?(d(5)!=3 || d(6)!=0):d(3)!=0) || !arg(1) || d(2)>65535)throw HttpError{87};HttpHandle connection;connection.kind=HttpHandle::Kind::Connection;connection.parent=arg(0);connection.inet=inet;connection.context=object.context;connection.input=object.input;connection.agent=object.agent;connection.host=utf16_to_utf8(text(arg(1)));connection.port=static_cast<std::uint16_t>(d(2));if(inet){connection.context=arg(7);connection.input.username=utf16_to_utf8(text(arg(3)));connection.input.password=utf16_to_utf8(text(arg(4)));}
+                if(object.asynchronous && inet)throw HttpError{50}; // WinINet 的非同步 session 尚未提供；WinHTTP 的非同步請求見 winhttp_async.hpp。
+                if((inet?(d(5)!=3 || d(6)!=0):d(3)!=0) || !arg(1) || d(2)>65535)throw HttpError{87};HttpHandle connection;connection.kind=HttpHandle::Kind::Connection;connection.parent=arg(0);connection.inet=inet;connection.asynchronous=object.asynchronous;connection.context=object.context;connection.input=object.input;connection.agent=object.agent;connection.host=utf16_to_utf8(text(arg(1)));connection.port=static_cast<std::uint16_t>(d(2));if(inet){connection.context=arg(7);connection.input.username=utf16_to_utf8(text(arg(3)));connection.input.password=utf16_to_utf8(text(arg(4)));}
                 if(connection.host.empty() || connection.host.find_first_of("/@?# \r\n")!=std::string::npos)throw HttpError{12005};result=insert(std::move(connection));
             }else if(symbol=="WinHttpOpenRequest"){
-                require(HttpHandle::Kind::Connection);if(d(6)&~(inet?wininet_http_request_flags:0x00800100U))throw HttpError{50};HttpHandle request;request.kind=HttpHandle::Kind::Request;request.inet=inet;request.cache_flags=d(6);request.parent=arg(0);request.context=object.context;request.agent=object.agent;request.input=object.input;request.secure=(d(6)&0x00800000U)!=0;
+                require(HttpHandle::Kind::Connection);
+                // WinHTTP：SECURE、REFRESH／BYPASS_PROXY_CACHE、ESCAPE_PERCENT、NULL_CODEPAGE、ESCAPE_DISABLE、ESCAPE_DISABLE_QUERY。
+                // 物件名稱原樣送出（不另外跳脫），因此兩個 ESCAPE_DISABLE 旗標不需要額外處理。
+                if(d(6)&~(inet?wininet_http_request_flags:0x008001ccU))throw HttpError{50};HttpHandle request;request.kind=HttpHandle::Kind::Request;request.inet=inet;request.asynchronous=object.asynchronous;request.cache_flags=d(6);request.parent=arg(0);request.context=object.context;request.agent=object.agent;request.input=object.input;request.secure=(d(6)&0x00800000U)!=0;
                 if(inet){request.context=arg(7);apply_wininet_http_request_flags(request,d(6));}
                 request.input.method=arg(1)?latin(text(arg(1))):"GET";if(!token(request.input.method))throw HttpError{87};
                 // HTTP/1.0（MFC 的預設版本）與 HTTP/1.1 都接受；實際傳輸由原生 HTTP 層協商，可處理兩種回應。
                 if(arg(3)){const auto version=lower(utf16_to_utf8(text(arg(3))));if(version!="http/1.1" && version!="http/1.0")throw HttpError{50};}request.path=arg(2)?utf16_to_utf8(text(arg(2))):"/";if(request.path.empty())request.path="/";if(request.path[0]!='/')request.path="/"+request.path;
+                if(!inet && (d(6)&0x4U) && !(d(6)&0x40U)){
+                    // WINHTTP_FLAG_ESCAPE_PERCENT：百分比符號也轉成跳脫序列；指定 ESCAPE_DISABLE_QUERY 時查詢字串維持原樣。
+                    const auto query=request.path.find('?');std::string escaped;
+                    for(std::size_t i=0;i<request.path.size();++i){if(request.path[i]=='%' && !((d(6)&0x80U) && i>query))escaped+="%25";else escaped.push_back(request.path[i]);}
+                    request.path=std::move(escaped);
+                }
                 const auto port=object.port?object.port:request.secure?443:80;auto host=object.host;if(host.find(':')!=std::string::npos && host.front()!='[')host="["+host+"]";
                 request.input.url=std::string(request.secure?"https://":"http://")+host+":"+std::to_string(port)+url_path(request.path);
                 if(d(6)&(inet?0x80000100U:0x100U)){request.input.headers.emplace_back("Cache-Control","no-cache");request.input.headers.emplace_back("Pragma","no-cache");}
@@ -1027,37 +1177,73 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
                 else if(symbol=="WinHttpSendRequest"){
                     if(object.upgraded || object.websocket)throw HttpError{12019};if(object.input.websocket && object.input.method!="GET")throw HttpError{87};
                     if(object.pending || (object.sent && !object.received && object.total!=d(5)))throw HttpError{12019};if(d(5)>16*1024*1024 || d(4)>d(5) || (d(4) && !arg(3)))throw HttpError{87};
+                    // 非同步：上一個接收操作的結果還沒通知完成前不可重送（預先排入的回呼仍掛在該操作上）。
+                    if(const auto operation=winhttp_async::requests().find(arg(0));operation!=winhttp_async::requests().end() && operation->second.waiting)throw HttpError{12019};
                     auto headers=object.input.headers;if(arg(1))add_headers(headers,text(arg(1),d(2)),0xa0000000);
                     for(const auto& [name,value]:headers){const auto key=lower(name);if(key=="transfer-encoding")throw HttpError{50};if(key=="content-length"){std::uint64_t amount=0;const auto parsed=std::from_chars(value.data(),value.data()+value.size(),amount);if(parsed.ec!=std::errc{} || parsed.ptr!=value.data()+value.size() || amount!=d(5))throw HttpError{87};}}
-                    std::vector<std::uint8_t> body(d(4));if(d(4))memory.read(GuestAddress{arg(3)},body);object.input.headers=std::move(headers);object.input.body=std::move(body);object.total=d(5);object.context=arg(6);object.response={};object.cursor=0;object.sent=true;object.received=false;if(object.input.body.size()==object.total)start(object);result=1;
+                    std::vector<std::uint8_t> body(d(4));if(d(4))memory.read(GuestAddress{arg(3)},body);object.input.headers=std::move(headers);object.input.body=std::move(body);object.total=d(5);if(arg(6))object.context=arg(6);object.response={};object.cursor=0;object.sent=true;object.received=false;if(object.input.body.size()==object.total)start(object);
+                    if(object.asynchronous && !inet){
+                        // 非同步（winhttp_async.hpp）：請求已受理即通知；傳輸結果在 WinHttpReceiveResponse 之後回報。
+                        try{queue_http_callback(state,memory,arg(0),winhttp_async::status_sendrequest_complete,{},object.context);}
+                        catch(...){abandon(object);throw;}
+                    }
+                    result=1;
                 }else if(symbol=="WinHttpWriteData"){
-                    if(!object.sent || object.received || object.pending)throw HttpError{12019};if(!arg(3) || d(2)>object.total-object.input.body.size())throw HttpError{87};memory.check(GuestAddress{arg(3)},4,Access::Write);
-                    std::vector<std::uint8_t> data(d(2));if(d(2))memory.read(GuestAddress{arg(1)},data);object.input.body.insert(object.input.body.end(),data.begin(),data.end());if(object.input.body.size()==object.total)start(object);memory.store(GuestAddress{arg(3)},32,d(2));result=1;
+                    // 非同步 session 的 lpdwNumberOfBytesWritten 可為 NULL，寫入量由 WRITE_COMPLETE 通知。
+                    const bool async=object.asynchronous && !inet;
+                    if(!object.sent || object.received || object.pending || object.input.body.size()==object.total)throw HttpError{12019};if((!arg(3) && !async) || d(2)>object.total-object.input.body.size())throw HttpError{87};if(arg(3))memory.check(GuestAddress{arg(3)},4,Access::Write);
+                    std::vector<std::uint8_t> data(d(2));if(d(2))memory.read(GuestAddress{arg(1)},data);object.input.body.insert(object.input.body.end(),data.begin(),data.end());if(object.input.body.size()==object.total)start(object);if(arg(3))memory.store(GuestAddress{arg(3)},32,d(2));
+                    if(async){
+                        std::array<std::uint8_t,4> written{};for(unsigned i=0;i<4;++i)written[i]=static_cast<std::uint8_t>(d(2)>>(i*8));
+                        try{queue_http_callback(state,memory,arg(0),winhttp_async::status_write_complete,written,object.context);}
+                        catch(...){abandon(object);throw;}
+                    }
+                    result=1;
                 }else if(symbol=="WinHttpReceiveResponse"){
                     if(arg(1))throw HttpError{87};if(!object.sent || object.received || object.input.body.size()!=object.total)throw HttpError{12019};
-                    if(!object.pending)throw HttpError{12019};if(!object.pending->done()){auto& thread=threads_.items.at(threads_.current);thread.status=ThreadStatus::Waiting;thread.wait={};thread.wait.kind=ThreadWaitKind::Http;thread.wait.handles={arg(0)};threads_.yield=true;notify_concurrency_changed();return std::nullopt;}
-                    object.response=object.pending->take();account_http_io(object);debug_http_response(object.input,object.response);
-                    // 101 升級：連線改由 WebSocket 物件持有，I/O 計數沿用請求的基線。
-                    if(object.input.websocket && !object.response.error && object.response.status==101){object.websocket=object.pending->upgrade();object.websocket_io_accounted=object.io_accounted;}
-                    object.pending.reset();if(object.inet && object.response.error)runtime_.http.last_responses[threads_.current]={object.response.error,object.response.status_line};if(object.response.error)throw HttpError{object.response.error};object.received=true;remember_http_cookies(object);cache_http_response(object);remember_server(object);result=1;
+                    if(!object.pending)throw HttpError{12019};
+                    if(object.asynchronous && !inet){
+                        // 非同步：立即返回；poll_http_io 取回結果後由預先排入的回呼通知 HEADERS_AVAILABLE 或 REQUEST_ERROR。
+                        auto& operation=winhttp_async::requests()[arg(0)];if(operation.waiting)throw HttpError{12019};
+                        operation={};operation.callback_wait=queue_http_callback(state,memory,arg(0),winhttp_async::status_headers_available|winhttp_async::status_request_error,std::vector<std::uint8_t>(2*unit),object.context,false);
+                        operation.waiting=true;result=1;
+                    }else{
+                        if(!object.pending->done()){auto& thread=threads_.items.at(threads_.current);thread.status=ThreadStatus::Waiting;thread.wait={};thread.wait.kind=ThreadWaitKind::Http;thread.wait.handles={arg(0)};threads_.yield=true;notify_concurrency_changed();return std::nullopt;}
+                        object.response=object.pending->take();account_http_io(object);debug_http_response(object.input,object.response);
+                        // 101 升級：連線改由 WebSocket 物件持有，I/O 計數沿用請求的基線。
+                        if(object.input.websocket && !object.response.error && object.response.status==101){object.websocket=object.pending->upgrade();object.websocket_io_accounted=object.io_accounted;}
+                        object.pending.reset();if(object.inet && object.response.error)runtime_.http.last_responses[threads_.current]={object.response.error,object.response.status_line};if(object.response.error)throw HttpError{object.response.error};object.received=true;remember_http_cookies(object);cache_http_response(object);remember_server(object);result=1;
+                    }
                 }else if(symbol=="WinHttpReadData" || symbol=="WinHttpQueryDataAvailable"){
                     if(extended_read && !object.inet)throw HttpError{12018};
                     if(!object.received)throw HttpError{12019};
                     const bool read=symbol=="WinHttpReadData";
                     const auto output=extended_read?arg(1)+4*unit+8:arg(read?3:1);
-                    if(!output && (read || !inet))throw HttpError{87};
+                    // 非同步 session 的輸出指標可為 NULL，結果由 DATA_AVAILABLE／READ_COMPLETE 通知。
+                    const bool async=object.asynchronous && !inet;
+                    if(!output && (read || !inet) && !async)throw HttpError{87};
                     if(output)memory.check(GuestAddress{output},4,Access::Write);
                     auto count=object.response.body.size()-std::min(object.cursor,object.response.body.size());
+                    std::uint64_t buffer=0;
                     if(read){
                         // 回應已完整接收；立即供應緩衝資料或 EOF，NO_WAIT 亦共用同一個游標。
                         const auto capacity=extended_read?memory.load(GuestAddress{output},32):d(2);
-                        const auto buffer=extended_read?memory.load(GuestAddress{arg(1)+3*unit+8},pointer_bits):arg(1);
+                        buffer=extended_read?memory.load(GuestAddress{arg(1)+3*unit+8},pointer_bits):arg(1);
                         count=std::min<std::size_t>(count,capacity);
-                        if(count){
-                            memory.check(GuestAddress{buffer},count,Access::Write);
-                            memory.write(GuestAddress{buffer},std::span(object.response.body).subspan(object.cursor,count));
-                            object.cursor+=count;
-                        }
+                        if(count)memory.check(GuestAddress{buffer},count,Access::Write);
+                    }
+                    // 回呼先排入（可能因工作執行緒不足而失敗），成功後才移動游標。
+                    std::uint64_t completion=0;
+                    if(async){
+                        std::array<std::uint8_t,4> available{};for(unsigned i=0;i<4;++i)available[i]=static_cast<std::uint8_t>(count>>(i*8));
+                        completion=queue_http_callback(state,memory,arg(0),read?winhttp_async::status_read_complete:winhttp_async::status_data_available,
+                            read?std::span<const std::uint8_t>{}:std::span<const std::uint8_t>(available),object.context);
+                        // READ_COMPLETE 的狀態資訊是呼叫端的緩衝區與實際讀取長度。
+                        if(completion && read){auto& callback=registered_waits_.at(completion).callback_batch.front();callback.arguments[3]=buffer;callback.arguments[4]=count;}
+                    }
+                    if(read && count){
+                        memory.write(GuestAddress{buffer},std::span(object.response.body).subspan(object.cursor,count));
+                        object.cursor+=count;
                     }
                     if(output)memory.store(GuestAddress{output},32,count);
                     result=1;

@@ -8,11 +8,15 @@
 // - ShellExec_RunDLL（A／W；無後綴為 ANSI）：rundll32 進入點；命令列可先接「?十六進位旗標?」作為 SEE_MASK 旗標，接著是檔案（可加引號）與參數，以 ShellExecuteExW 執行。
 #include "token_elevation.hpp"
 #include "ansi_codepage.hpp"
+#include "cabinet_archive.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include "service_callback_task.hpp"
 #include "shell_defclass_layout.h"
 #include <algorithm>
+#include <array>
+#include <cstdio>
+#include <map>
 #include <bit>
 #include <ctime>
 
@@ -39,9 +43,33 @@ std::span<const WindowsServiceDescriptor> shell_utility_service_descriptors(){
         {"advpack.dll","IsNTAdmin",2,0,0,1},{"advpack.dll","NeedRebootInit",0},{"advpack.dll","NeedReboot",1,0,0,1},{"advpack.dll","RegisterOCX",4,0,0,8},
         {"advpack.dll","LaunchINFSection",4,0,0,8},{"advpack.dll","LaunchINFSectionA",4,0,0,8},{"advpack.dll","LaunchINFSectionW",4,0,0,8},
         {"advpack.dll","LaunchINFSectionEx",4,0,0,8},{"advpack.dll","LaunchINFSectionExA",4,0,0,8},{"advpack.dll","LaunchINFSectionExW",4,0,0,8},
-        {"advpack.dll","DoInfInstall",1},{"advpack.dll","RegInstall",3},{"advpack.dll","RegInstallA",3},{"advpack.dll","RegInstallW",3},
+        {"advpack.dll","DoInfInstall",1},{"advpack.dll","ExecuteCab",3},{"advpack.dll","ExecuteCabA",3},{"advpack.dll","ExecuteCabW",3},
+        {"advpack.dll","SetPerUserSecValues",1},{"advpack.dll","SetPerUserSecValuesA",1},{"advpack.dll","SetPerUserSecValuesW",1},
+        {"riched20.dll","RichEditANSIWndProc",4,0,0,2},{"riched20.dll","RichEdit10ANSIWndProc",4,0,0,2},{"user32.dll","EditWndProc",4,0,0,2},
+        {"advpack.dll","AddDelBackupEntry",4,0,0,8},{"advpack.dll","AddDelBackupEntryA",4,0,0,8},{"advpack.dll","AddDelBackupEntryW",4,0,0,8},
+        {"advpack.dll","FileSaveMarkNotExist",3},{"advpack.dll","FileSaveMarkNotExistA",3},{"advpack.dll","FileSaveMarkNotExistW",3},
+        {"advpack.dll","ExtractFiles",6,0,0,0x24},{"advpack.dll","ExtractFilesA",6,0,0,0x24},{"advpack.dll","ExtractFilesW",6,0,0,0x24},
+        {"advpack.dll","AdvInstallFile",7,0,0,0x60},{"advpack.dll","AdvInstallFileA",7,0,0,0x60},{"advpack.dll","AdvInstallFileW",7,0,0,0x60},
+        {"advpack.dll","RunSetupCommand",8,0,0,0x40},{"advpack.dll","RunSetupCommandA",8,0,0,0x40},{"advpack.dll","RunSetupCommandW",8,0,0,0x40},
+        {"advpack.dll","RegInstall",3},{"advpack.dll","RegInstallA",3},{"advpack.dll","RegInstallW",3},
+        {"urlmon.dll","CompareSecurityIds",5,0,0,0x1a},{"urlmon.dll","CoInternetGetSecurityUrl",4,0,0,0xc},{"urlmon.dll","HlinkSimpleNavigateToString",8,0,0,0xc0},{"urlmon.dll","HlinkNavigateString",2},
         {"urlmon.dll","CoInternetIsFeatureEnabled",2,0,0,3},{"urlmon.dll","CoInternetSetFeatureEnabled",3,0,0,7},{"urlmon.dll","CoInternetIsFeatureEnabledForUrl",4,0,0,3},
         {"urlmon.dll","IsLoggingEnabledA",1},{"urlmon.dll","IsLoggingEnabledW",1},{"urlmon.dll","ShouldShowIntranetWarningSecband",1,0,0,1},{"urlmon.dll","IsAsyncMoniker",1},
+        {"urlmon.dll","BindAsyncMoniker",5,0,0,0x2},{"urlmon.dll","MkParseDisplayNameEx",4},{"urlmon.dll","CoInternetGetSession",3,0,0,0x5},
+        {"urlmon.dll","CoInternetQueryInfo",7,0,0,0x56},{"urlmon.dll","GetClassFileOrMime",7,0,0,0x28},{"urlmon.dll","CoGetClassObjectFromURL",10,0,0,0x4c},
+        {"urlmon.dll","CoInternetGetSecurityUrlEx",4,0,0,0x4},{"urlmon.dll","CoInternetIsFeatureZoneElevationEnabled",4,0,0,0x8},{"urlmon.dll","FaultInIEFeature",4,0,0,0x8},
+        {"urlmon.dll","HlinkSimpleNavigateToMoniker",8,0,0,0xc0},{"urlmon.dll","AsyncInstallDistributionUnit",9,0,0,0x118},{"urlmon.dll","GetSoftwareUpdateInfo",2},
+        {"urlmon.dll","DllCanUnloadNow",0},{"urlmon.dll","DllGetClassObject",3},{"urlmon.dll","DllInstall",2,0,0,0x1},{"urlmon.dll","DllRegisterServer",0},
+        {"urlmon.dll","DllRegisterServerEx",0},{"urlmon.dll","DllUnregisterServer",0},{"urlmon.dll","GetIUriPriv",2},
+        {"urlmon.dll","IsInternetESCEnabledLocal",0},{"urlmon.dll","IsProtectedModeURL",1},{"urlmon.dll","LogSqmBits",2,0,0,0x3},{"urlmon.dll","LogSqmIncrement",2,0,0,0x3},
+        {"urlmon.dll","LogSqmUXCommandOffsetInternal",4,0,0,0xf},{"urlmon.dll","FlushUrlmonZonesCache",0},
+        {"urlmon.dll","HlinkGoBack",1},{"urlmon.dll","HlinkGoForward",1},{"urlmon.dll","HlinkNavigateMoniker",2},{"urlmon.dll","WriteHitLogging",1},
+        {"urlmon.dll","IEInstallScope",1},{"urlmon.dll","CoInternetGetProtocolFlags",3,0,0,0x4},{"urlmon.dll","GetClassURL",2},
+        {"urlmon.dll","CoInstall",5,0,0,0x2},{"urlmon.dll","AsyncGetClassBits",10,0,0,0x298},{"urlmon.dll","SetSoftwareUpdateAdvertisementState",4,0,0,0xe},
+        {"internal-urlmon-session","QueryInterface",3},{"internal-urlmon-session","AddRef",1},{"internal-urlmon-session","Release",1},
+        {"internal-urlmon-session","RegisterNameSpace",7,0,0,0x50},{"internal-urlmon-session","UnregisterNameSpace",3},{"internal-urlmon-session","RegisterMimeFilter",4},
+        {"internal-urlmon-session","UnregisterMimeFilter",3},{"internal-urlmon-session","CreateBinding",7,0,0,0x40},{"internal-urlmon-session","SetSessionOption",5,0,0,0x1a},
+        {"internal-urlmon-session","GetSessionOption",5,0,0,0x12},
         {"urlmon.dll","RegisterBindStatusCallback",4,0,0,8},{"urlmon.dll","RevokeBindStatusCallback",2},{"urlmon.dll","CreateAsyncBindCtx",4,0,0,1},{"urlmon.dll","CreateAsyncBindCtxEx",6,0,0,0x22},
         {"url.dll","FileProtocolHandler",4,0,0,8},{"url.dll","FileProtocolHandlerA",4,0,0,8},{"url.dll","OpenURL",4,0,0,8},{"url.dll","OpenURLA",4,0,0,8},
         {"url.dll","InetIsOffline",1,0,0,1},{"url.dll","TranslateURLA",3,0,0,2},{"url.dll","TranslateURLW",3,0,0,2},

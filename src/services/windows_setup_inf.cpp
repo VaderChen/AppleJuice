@@ -234,6 +234,8 @@ std::span<const WindowsServiceDescriptor> setup_inf_service_descriptors(){
         // INF 安裝區段、服務安裝與 rundll32 入口（windows_setup_sections.inc）
         {"setupapi.dll","SetupInstallFromInfSectionA",11,0,0,0x48},{"setupapi.dll","SetupInstallFromInfSectionW",11,0,0,0x48},
         {"setupapi.dll","SetupInstallServicesFromInfSectionA",3,0,0,0x4},{"setupapi.dll","SetupInstallServicesFromInfSectionW",3,0,0,0x4},
+        // 延伸版多帶 (DeviceInfoSet, DeviceInfoData, Reserved1, Reserved2)；服務安裝相同。限制：不把服務關聯到裝置元素。
+        {"setupapi.dll","SetupInstallServicesFromInfSectionExA",7,0,0,0x4},{"setupapi.dll","SetupInstallServicesFromInfSectionExW",7,0,0,0x4},
         {"setupapi.dll","InstallHinfSection",4,0,0,0x8},{"setupapi.dll","InstallHinfSectionA",4,0,0,0x8},{"setupapi.dll","InstallHinfSectionW",4,0,0,0x8},
         // 公用輔助函式（windows_setup_helpers.inc）
         {"setupapi.dll","AssertFail",3,0,0,0x2},{"setupapi.dll","DelayedMove",2},{"setupapi.dll","DoesUserHavePrivilege",1},{"setupapi.dll","EnablePrivilege",2,0,0,0x2},

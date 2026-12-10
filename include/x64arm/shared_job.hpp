@@ -43,6 +43,10 @@ public:
     void record_memory(std::uint64_t current,std::uint64_t peak);
     // 控制狀態版本；不加鎖讀取，只用來判斷是否需要立即完整輪詢。
     std::uint64_t revision() const noexcept;
+    // 識別碼在建立時決定、之後不變；UI 限制是單一 32 位元欄位。兩者都不需要跨程序鎖，也不必掃描成員存活，
+    // 供每次視窗發布、視窗存取檢查這類高頻路徑使用；需要成員清單或計數時仍用 snapshot()。
+    std::uint64_t identity() const noexcept;
+    std::uint32_t ui_restrictions() const noexcept;
     // 成員的限制、記憶體記帳與終止狀態在同一次持鎖掃描完成。
     JobMemberPoll poll_member(std::uint64_t current,std::uint64_t peak);
     std::uint32_t join();

@@ -49,7 +49,7 @@ Apple M4 Pro、64 GiB のユニファイドメモリ、macOS 27.2.1 で 1920 × 
 
 <!-- compatibility:start -->
 
-**動作確認済みゲーム · 57** (2026-12-04) · 別掲のツール · 5
+**動作確認済みゲーム · 57** (2026-12-10) · 別掲のツール · 5
 
 - <img src="docs/images/support-levels/good.png" width="16" alt=""> 良好 · 39
 - <img src="docs/images/support-levels/metalfx.png" width="16" alt=""> 良好（MetalFX） · 7

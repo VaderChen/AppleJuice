@@ -2,6 +2,7 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include "sandbox_certificate_roots.hpp"
+#include "winhttp_async.hpp"
 #include <algorithm>
 
 namespace x64arm {
@@ -11,7 +12,8 @@ std::uint64_t WindowsServices::queue_http_callback(const GuestState& state,Guest
     if(found->second.inet?!context:!(found->second.callback_flags&status))return 0;
     if(registered_waits_.size()>=64)throw std::bad_alloc{};
     // callback 使用共用工作執行緒；宿主 PAC 執行緒不會直接進入客體程式碼。
-    const auto worker=acquire_wait_worker(state,memory,65536);if(!worker)throw std::bad_alloc{};
+    // 狀態回呼會在應用程式的回呼內繼續呼叫 WinHTTP 與解析回應，堆疊比照執行緒池的預設大小。
+    const auto worker=acquire_wait_worker(state,memory,1024*1024);if(!worker)throw std::bad_alloc{};
     std::uint64_t payload=0,id=0;
     try{
         if(!information.empty()){
@@ -24,7 +26,10 @@ std::uint64_t WindowsServices::queue_http_callback(const GuestState& state,Guest
         if(payload)wait.callback_storage.push_back(payload);
         registered_waits_.emplace(id,std::move(wait));wait_workers_[worker]=id;
         std::vector<std::uint64_t> dependencies;
-        if(found->second.inet)for(const auto& [previous,operation]:http_callbacks_)if(operation.handle==handle)dependencies.push_back(previous);
+        // WinINet 與 WinHTTP 非同步 handle：同一個 handle 的回呼逐一執行，順序依放行先後。
+        // 預先排入、還在等結果的回呼不擋住後來的通知；它在結果到齊時才排到當時已放行的回呼之後（poll_autoproxy 的 release）。
+        if(ready && (found->second.inet || found->second.asynchronous))
+            for(const auto& [previous,operation]:http_callbacks_)if(operation.handle==handle && operation.ready)dependencies.push_back(previous);
         http_callbacks_.emplace(id,HttpCallbackOperation{handle,std::move(dependencies),ready});
         auto& thread=threads_.items.at(worker);thread.status=ThreadStatus::Waiting;thread.wait={};thread.wait.kind=ThreadWaitKind::RegisteredWait;
         return id;
@@ -32,6 +37,13 @@ std::uint64_t WindowsServices::queue_http_callback(const GuestState& state,Guest
 }
 void WindowsServices::poll_autoproxy(GuestMemory& memory){
     const unsigned unit=x86_?4:8;
+    // 預先排入的回呼在結果到齊時放行：排在同一個 handle 已放行、尚未執行完的回呼之後。
+    const auto release=[&](std::uint64_t id){
+        const auto pending=http_callbacks_.find(id);if(pending==http_callbacks_.end() || pending->second.ready)return;
+        pending->second.dependencies.clear();
+        for(const auto& [other,operation]:http_callbacks_)if(other!=id && operation.handle==pending->second.handle && operation.ready)pending->second.dependencies.push_back(other);
+        pending->second.ready=true;
+    };
     for(auto& [handle,resolver]:proxy_resolvers_){
         if(!resolver.task || !resolver.task->done())continue;
         resolver.result=resolver.task->take();resolver.task.reset();resolver.completed=true;
@@ -47,7 +59,65 @@ void WindowsServices::poll_autoproxy(GuestMemory& memory){
             if(resolver.result.error){memory.store(GuestAddress{callback.arguments[3]},x86_?32:64,6);memory.store(GuestAddress{callback.arguments[3]+unit},32,resolver.result.error);}
             else callback.arguments[3]=0;
         }
-        pending->second.ready=true;
+        release(resolver.callback_wait);
+    }
+    // WinHTTP 非同步請求（winhttp_async.hpp）：poll_http_io 已取回傳輸結果，把預先排入的回呼改成實際狀態並放行。
+    for(auto it=winhttp_async::requests().begin();it!=winhttp_async::requests().end();){
+        auto& operation=it->second;const auto owner=runtime_.http.handles.find(it->first);
+        if(owner==runtime_.http.handles.end()){it=winhttp_async::requests().erase(it);continue;}
+        if(operation.finished){
+            const auto status=operation.error?winhttp_async::status_request_error:winhttp_async::status_headers_available;
+            const auto pending=http_callbacks_.find(operation.callback_wait);
+            const auto registered=registered_waits_.find(operation.callback_wait);
+            if(pending!=http_callbacks_.end() && registered!=registered_waits_.end()){
+                auto& wait=registered->second;
+                if(!owner->second.callback || !(owner->second.callback_flags&status))wait.callback_batch.clear();
+                else if(!wait.callback_batch.empty()){
+                    auto& callback=wait.callback_batch.front();callback.target=owner->second.callback;callback.arguments[2]=status;
+                    if(operation.error){
+                        // WINHTTP_ASYNC_RESULT{dwResult=API_RECEIVE_RESPONSE, dwError}
+                        memory.store(GuestAddress{callback.arguments[3]},x86_?32:64,winhttp_async::api_receive_response);
+                        memory.store(GuestAddress{callback.arguments[3]+unit},32,operation.error);callback.arguments[4]=2*unit;
+                    }else{callback.arguments[3]=0;callback.arguments[4]=0;}
+                }
+                release(operation.callback_wait);
+            }
+            operation={};
+        }
+        ++it;
+    }
+    // WebSocket 非同步操作（winhttp_async.hpp）：poll_http_io 已確定結果；接收的資料寫回呼叫端緩衝區，再把預先排入的回呼改成實際狀態並放行。
+    for(auto it=winhttp_async::websockets().begin();it!=winhttp_async::websockets().end();){
+        const auto owner=runtime_.http.handles.find(it->first);
+        if(owner==runtime_.http.handles.end()){it=winhttp_async::websockets().erase(it);continue;}
+        for(const auto index:winhttp_async::websocket_notify_order){
+            auto& operation=it->second[index];if(!operation.finished)continue;
+            auto error=operation.error;
+            // 呼叫端在完成前釋放了緩衝區：這次接收以 ERROR_NOACCESS 結束。
+            if(!error && index==1 && !operation.data.empty()){try{memory.write(GuestAddress{operation.buffer},operation.data);}catch(const MemoryFault&){error=998;}}
+            const auto status=error?winhttp_async::status_request_error:winhttp_async::websocket_completion(index);
+            const auto registered=registered_waits_.find(operation.callback_wait);
+            if(http_callbacks_.contains(operation.callback_wait) && registered!=registered_waits_.end()){
+                auto& wait=registered->second;
+                if(!owner->second.callback || !(owner->second.callback_flags&status))wait.callback_batch.clear();
+                else if(!wait.callback_batch.empty()){
+                    auto& callback=wait.callback_batch.front();callback.target=owner->second.callback;callback.arguments[2]=status;
+                    const auto information=callback.arguments[3];
+                    if(error){
+                        // WINHTTP_WEB_SOCKET_ASYNC_RESULT{AsyncResult{dwResult=0, dwError}, Operation}
+                        memory.store(GuestAddress{information},x86_?32:64,0);memory.store(GuestAddress{information+unit},32,error);
+                        memory.store(GuestAddress{information+2*unit},32,index);callback.arguments[4]=3*unit;
+                    }else if(index<2){
+                        // WINHTTP_WEB_SOCKET_STATUS{dwBytesTransferred, eBufferType}
+                        memory.store(GuestAddress{information},32,index==1?operation.data.size():operation.length);
+                        memory.store(GuestAddress{information+4},32,operation.type);callback.arguments[4]=8;
+                    }else{callback.arguments[3]=0;callback.arguments[4]=0;}
+                }
+                release(operation.callback_wait);
+            }
+            operation={};
+        }
+        ++it;
     }
     for(auto it=http_callbacks_.begin();it!=http_callbacks_.end();){
         const auto registered=registered_waits_.find(it->first);
@@ -82,7 +152,26 @@ void WindowsServices::close_http_callbacks(GuestState& state,GuestMemory& memory
         const auto birth=process_identity_birth();
         close_native_autoproxy_session({mapping_session(),birth?birth:UINT64_MAX-process_id(),handle});
     }
-    if(const auto closing=queue_http_callback(state,memory,handle,found->second.inet?70U:0x800U,bytes,found->second.context))http_callbacks_.at(closing).dependencies=std::move(dependencies);
+    // WinHTTP 非同步請求還在等待回應時關閉：先通知該操作已取消（REQUEST_ERROR），HANDLE_CLOSING 排在其後。
+    if(const auto operation=winhttp_async::requests().find(handle);operation!=winhttp_async::requests().end() && operation->second.waiting){
+        std::vector<std::uint8_t> result(2*unit);result[0]=static_cast<std::uint8_t>(winhttp_async::api_receive_response);
+        for(unsigned i=0;i<4;++i)result[unit+i]=static_cast<std::uint8_t>(winhttp_async::error_operation_cancelled>>(i*8));
+        operation->second={};
+        if(const auto canceled=queue_http_callback(state,memory,handle,winhttp_async::status_request_error,result,found->second.context))dependencies.push_back(canceled);
+    }
+    // WebSocket 的非同步操作還沒通知就關閉 handle：每個操作各通知一次取消（WINHTTP_WEB_SOCKET_ASYNC_RESULT），HANDLE_CLOSING 排在其後。
+    if(const auto sockets=winhttp_async::websockets().find(handle);sockets!=winhttp_async::websockets().end()){
+        const auto operations=std::move(sockets->second);winhttp_async::websockets().erase(sockets);
+        for(const auto index:winhttp_async::websocket_notify_order){
+            if(!operations[index].active)continue;
+            std::vector<std::uint8_t> result(3*unit);result[2*unit]=static_cast<std::uint8_t>(index);
+            for(unsigned i=0;i<4;++i)result[unit+i]=static_cast<std::uint8_t>(winhttp_async::error_operation_cancelled>>(i*8));
+            if(const auto canceled=queue_http_callback(state,memory,handle,winhttp_async::status_request_error,result,found->second.context))dependencies.push_back(canceled);
+        }
+    }
+    if(const auto closing=queue_http_callback(state,memory,handle,found->second.inet?70U:0x800U,bytes,found->second.context)){
+        auto& required=http_callbacks_.at(closing).dependencies;required.insert(required.end(),dependencies.begin(),dependencies.end());
+    }
 }
 std::optional<std::uint32_t> WindowsServices::invoke_autoproxy(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const auto symbol=service.symbol;

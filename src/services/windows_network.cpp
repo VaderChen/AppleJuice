@@ -1,4 +1,5 @@
 #include "ansi_codepage.hpp"
+#include "socket_idle_watch.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/resource_usage.hpp"
 #include "x64arm/unicode.hpp"
@@ -109,8 +110,17 @@ bool WindowsServices::socket_select_ready(const ThreadWait& wait) const {
         if(entries[i].revents)return true;
     }return false;
 }
+namespace {
+// 完整網路輪詢（含 socket 閒置監看安靜狀態的定期複查）中的全量抽取不受安靜閘門影響（見 pump_gui_network）。
+bool watch_pump_forced=false;
+}
 void WindowsServices::poll_network_io(GuestMemory& memory){
-    poll_socket_lookups(memory);pump_gui_network();
+    poll_socket_lookups(memory);
+    {
+        watch_pump_forced=true;
+        struct Reset {~Reset(){watch_pump_forced=false;}} reset;
+        pump_gui_network();
+    }
     auto& network=runtime_.network;const unsigned unit=x86_?4:8;const std::uint8_t bits=x86_?32:64;
     std::erase_if(network.pending_icmp,[&](const auto& pending){
         auto& request=*pending;
@@ -215,6 +225,7 @@ void WindowsServices::poll_network_io(GuestMemory& memory){
     poll_socket_io(memory);
 }
 bool WindowsServices::cancel_network_io(GuestMemory& memory,std::uint64_t handle,std::uint64_t thread,std::uint64_t overlapped){
+    ++gui_.network_activity; // 取消也會改變待命的 socket I/O（CancelIo、關閉 handle、執行緒結束不經 Winsock 入口）。
     bool any=false;for(auto& io:runtime_.network.pending_accepts)if(!io.done && (!handle || io.listener==handle || io.accepted==handle) && (!thread || io.thread==thread) && (!overlapped || io.overlapped==overlapped)){io.error=995;any=true;}
     for(auto& io:runtime_.network.pending_socket_io)if(!io.done && (!handle || io.socket==handle) && (!thread || io.thread==thread) && (!overlapped || io.overlapped==overlapped)){io.error=995;any=true;}
     if(!handle && !thread && !runtime_.network.startups){
@@ -291,6 +302,16 @@ void WindowsServices::pump_gui_network(std::uint64_t only){
             if(gui_.network_pump_ticks && now-gui_.network_pump_ticks<interval)return;
             gui_.network_pump_ticks=now;
         }
+#if defined(__APPLE__)
+        // socket 閒置監看處於安靜狀態（已登記的描述元沒有事件、客體沒有新的 Winsock 呼叫）時，監看中的 socket 不會有新的就緒
+        // 狀態，略過全量抽取；排程輪詢已用同一判定略過網路輪詢，這裡涵蓋 GUI 抽取（有執行緒等 GUI 輸入的程序每毫秒一次，
+        // 每次一個 poll 系統呼叫）。放在節流之後：判定本身要查一次核心事件佇列，同樣受抽取間隔限制。
+        if(!watch_pump_forced)if(auto* watch=SocketIdleWatch::current())switch(watch->pump_state(gui_.network_activity)){
+            case SocketIdleWatch::Poll::Skip:return;
+            case SocketIdleWatch::Poll::Changed:socket_poll_due_.clear();break;
+            case SocketIdleWatch::Poll::Normal:break;
+        }
+#endif
     }
     // 單一 socket 的抽取（WSAEnumNetworkEvents）：同一 socket 距上次抽取未滿 X64ARM_NETWORK_ENUM_PUMP_US（預設 500，0 為每次都抽取）
     // 且期間本程序沒有其他 Winsock 呼叫（送出、接收、連線、選項等，見 network_activity）就略過宿主查詢，直接回報已記錄的事件。

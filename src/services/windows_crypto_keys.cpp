@@ -5,6 +5,7 @@
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <openssl/err.h>
 #include <openssl/param_build.h>
 #include <openssl/rsa.h>
@@ -208,9 +209,40 @@ std::uint32_t WindowsServices::crypto_key_call(GuestMemory& memory,const Windows
     }
     if (symbol=="BCryptDeriveKey") {
         const auto found=runtime_.crypto_secrets.find(arg(0));if (found==runtime_.crypto_secrets.end()) return bad_handle;
-        if (arg(2) || u32(6)) return invalid;
-        if (wide(1)!="TRUNCATE") return unsupported;
-        return output(found->second,3,4,5);
+        const auto function=wide(1);
+        if (function=="TRUNCATE") {if (arg(2) || u32(6)) return invalid;return output(found->second,3,4,5);}
+        // BCRYPT_KDF_HASH／BCRYPT_KDF_HMAC：對「前置資料‖祕密‖後置資料」做雜湊或 HMAC；祕密以 big-endian 整數參與（表內為 little-endian）。
+        // 參數（BCryptBufferDesc）：KDF_HASH_ALGORITHM 0、KDF_SECRET_PREPEND 1、KDF_SECRET_APPEND 2、KDF_HMAC_KEY 3；預設 SHA1。
+        // 尚未提供 SP800_56A_CONCAT、TLS_PRF、HKDF 等其他衍生函式。
+        if (function!="HASH" && function!="HMAC") return unsupported;
+        const bool hmac=function=="HMAC";const auto flags=u32(6);if (flags&~(hmac?1U:0U)) return invalid; // KDF_USE_SECRET_AS_HMAC_KEY_FLAG
+        std::string digest_name="SHA1";Bytes prepend,append_data,hmac_key;bool has_key=false;
+        if (arg(2)) {
+            const unsigned unit=x86_?4U:8U;const auto count=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(2)+4},32));const auto buffers=memory.load(GuestAddress{arg(2)+8},static_cast<std::uint8_t>(unit*8));
+            if (count>16 || (count && !buffers)) return invalid;
+            for (std::uint32_t i=0;i<count;++i) {
+                const auto at=buffers+i*(8U+unit);const auto size=static_cast<std::uint32_t>(memory.load(GuestAddress{at},32)),type=static_cast<std::uint32_t>(memory.load(GuestAddress{at+4},32));
+                const auto data=memory.load(GuestAddress{at+8},static_cast<std::uint8_t>(unit*8));if (size>65536 || (size && !data)) return invalid;
+                Bytes bytes(size);memory.read(GuestAddress{data},bytes);
+                if (type==0) digest_name=utf16_to_utf8(read_utf16(memory,GuestAddress{data},64));
+                else if (type==1) prepend=std::move(bytes);else if (type==2) append_data=std::move(bytes);
+                else if (type==3 && hmac) {hmac_key=std::move(bytes);has_key=true;}
+                else return invalid;
+            }
+        }
+        const EVP_MD* digest=digest_name=="SHA1"?EVP_sha1():digest_name=="SHA256"?EVP_sha256():digest_name=="SHA384"?EVP_sha384():digest_name=="SHA512"?EVP_sha512():digest_name=="MD5"?EVP_md5():nullptr;
+        if (!digest) return unsupported;
+        Bytes secret(found->second.rbegin(),found->second.rend());
+        if (hmac) {if (flags&1U) {if (has_key) return invalid;hmac_key=secret;} else if (!has_key) return invalid;}
+        Bytes message=prepend;append(message,secret);append(message,append_data);
+        Bytes derived(static_cast<std::size_t>(EVP_MD_get_size(digest)));unsigned written=0;
+        const bool ok=hmac?HMAC(digest,hmac_key.data(),static_cast<int>(hmac_key.size()),message.data(),message.size(),derived.data(),&written)!=nullptr
+                          :EVP_Digest(message.data(),message.size(),derived.data(),&written,digest,nullptr)==1;
+        OPENSSL_cleanse(secret.data(),secret.size());OPENSSL_cleanse(message.data(),message.size());if (hmac) OPENSSL_cleanse(hmac_key.data(),hmac_key.size());
+        if (!ok) return no_memory;derived.resize(written);
+        // 輸出：緩衝區較小時截斷到要求的長度（與 Windows 相同，只取前段）。
+        if (arg(3) && u32(4)<derived.size()) derived.resize(u32(4));
+        return output(derived,3,4,5);
     }
     if (key==runtime_.crypto_keys.end()) return bad_handle;
     auto& value=key->second;const auto& kind=value.algorithm.name;

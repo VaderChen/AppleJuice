@@ -63,6 +63,28 @@
             }
             // 選取的裝置與驅動：SetupDiSet／GetSelectedDevice、SetupDiSet／GetSelectedDriverA／W、SetupDiSelectBestCompatDrv。
             // 選取的驅動以列舉時的 token 指回驅動清單；清單銷毀或元素移除後選取一併失效。
+            if(name.starts_with("SetupDiGetDriverInstallParams") || name.starts_with("SetupDiSetDriverInstallParams")){
+                // (set, device 可省略, SP_DRVINFO_DATA*, SP_DRVINSTALL_PARAMS*｛cbSize, Rank, Flags, PrivateData, Reserved｝)：依列舉時的 token 找回驅動節點。
+                // Flags 與 PrivateData 由呼叫端設定後保存（以 token 為鍵）；Rank：相容清單為 0（清單只收硬體識別碼相符者），類別清單為 0xFFFF。
+                std::uint32_t device=0;if(arg(1)){const auto node=read_node(arg(1));if(!node)return failed(87);device=*node;}
+                const auto unit=x86_?4U:8U,parameter_size=x86_?20U:32U,private_at=x86_?12U:16U;
+                if(!arg(2) || !arg(3))return failed(87);
+                const auto type=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(2)+4},32));const auto token=memory.load(GuestAddress{arg(2)+8},static_cast<std::uint8_t>(unit*8));
+                const auto list=info.driver_lists.find(std::pair{device,type});
+                if(list==info.driver_lists.end() || std::none_of(list->second.begin(),list->second.end(),[&](const auto& model){return model.token==token;}))return failed(87);
+                if(memory.load(GuestAddress{arg(3)},32)!=parameter_size)return failed(1784); // ERROR_INVALID_USER_BUFFER
+                static std::mutex parameter_mutex;static std::map<std::pair<const WindowsServices*,std::uint64_t>,std::pair<std::uint32_t,std::uint64_t>> parameters;
+                std::lock_guard parameter_lock(parameter_mutex);const auto key=std::pair{static_cast<const WindowsServices*>(this),token};
+                if(name.starts_with("SetupDiSetDriverInstallParams")){
+                    parameters[key]={static_cast<std::uint32_t>(memory.load(GuestAddress{arg(3)+8},32)),memory.load(GuestAddress{arg(3)+private_at},static_cast<std::uint8_t>(unit*8))};
+                    return finish(1);
+                }
+                memory.check(GuestAddress{arg(3)},parameter_size,Access::Write);
+                const auto saved=parameters.find(key);
+                memory.store(GuestAddress{arg(3)+4},32,type==2?0U:0xffffU);memory.store(GuestAddress{arg(3)+8},32,saved==parameters.end()?0U:saved->second.first);
+                memory.store(GuestAddress{arg(3)+private_at},static_cast<std::uint8_t>(unit*8),saved==parameters.end()?0U:saved->second.second);
+                memory.store(GuestAddress{arg(3)+private_at+unit},32,0);return finish(1);
+            }
             if(name=="SetupDiSetSelectedDevice" || name=="SetupDiGetSelectedDevice"){
                 if(name=="SetupDiSetSelectedDevice"){const auto node=read_node(arg(1));if(!node)return failed(87);info.selected_device=*node;return finish(1);}
                 if(!info.selected_device || std::find(info.nodes.begin(),info.nodes.end(),*info.selected_device)==info.nodes.end())return failed(0xe0000211U); // ERROR_NO_DEVICE_SELECTED

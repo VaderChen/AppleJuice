@@ -3,6 +3,7 @@
 #include "x64arm/processor_information.hpp"
 #include "x64arm/registry.hpp"
 #include "x64arm/unicode.hpp"
+#include "virtual_firmware.hpp"
 #include <cstdio>
 
 namespace x64arm {
@@ -47,6 +48,26 @@ inline void refresh_processor_registry(RegistryState& registry,unsigned count,co
         std::vector<std::uint8_t> value(4);
         for(unsigned i=0;i<4;++i)value[i]=static_cast<std::uint8_t>(mhz>>(i*8));
         put(u"~MHz",{4,std::move(value),{}});
+    }
+    // 韌體描述（HKLM\HARDWARE\DESCRIPTION\System\BIOS）：與 SMBIOS、WMI、DxDiag 回報的同一組虛擬平台字串
+    //（virtual_firmware.hpp），程式用來辨識機型或填入裝置資訊；不讀取宿主韌體。與 CPU 鍵一樣是產生的揮發鍵。
+    const auto bios=root.substr(0,root.rfind(u'\\'))+u"\\bios";
+    if(const auto found=registry.keys.find(bios);found!=registry.keys.end() && registry.generated_keys.contains(bios)){
+        for(const auto& [name,value]:found->second){(void)name;registry.bytes-=value.bytes.size();--registry.values;}
+        found->second.clear();
+    }
+    key(bios,u"BIOS");
+    if(registry.generated_keys.contains(bios)){
+        const auto firmware=[&](std::u16string name,std::string_view text){
+            auto lower=name;for(auto& c:lower)if(c>=u'A' && c<=u'Z')c+=32;
+            RegistryValue value{1,utf16_bytes(utf8_to_utf16(text)),std::move(name)};
+            auto& values=registry.keys.at(bios);++registry.values;registry.bytes+=value.bytes.size();values[lower]=std::move(value);
+        };
+        firmware(u"SystemManufacturer",virtual_firmware::manufacturer);firmware(u"SystemProductName",virtual_firmware::product);
+        firmware(u"SystemVersion",virtual_firmware::version);firmware(u"SystemFamily",virtual_firmware::product);firmware(u"SystemSKU","");
+        firmware(u"BaseBoardManufacturer",virtual_firmware::manufacturer);firmware(u"BaseBoardProduct",virtual_firmware::board);
+        firmware(u"BaseBoardVersion",virtual_firmware::version);
+        firmware(u"BIOSVendor",virtual_firmware::manufacturer);firmware(u"BIOSVersion",virtual_firmware::bios);firmware(u"BIOSReleaseDate",virtual_firmware::bios_date);
     }
 }
 }

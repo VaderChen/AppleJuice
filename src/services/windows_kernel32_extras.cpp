@@ -3,6 +3,7 @@
 #include "x64arm/crypto.hpp"
 #include "x64arm/unicode.hpp"
 #include "service_callback_task.hpp"
+#include "platform_query_trace.hpp"
 #include <algorithm>
 #if defined(__APPLE__)
 #include <mach/mach_time.h>
@@ -135,12 +136,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_kernel32_extra(GuestState& 
         if(name=="GetPackagePathByFullName"){
             // (PackageFullName, PathLength*, Path)：格式錯誤為 ERROR_INVALID_PARAMETER；引擎未安裝任何封裝，合法名稱回 ERROR_NOT_FOUND。
             if(!arg(0) || !arg(1))return done(error_invalid_parameter);
+            if(detail::platform_query_trace()){std::string full;try{full=utf16_to_utf8(read_utf16(memory,GuestAddress{arg(0)},128));}catch(const std::exception&){}detail::platform_query("package",name,full,"",error_not_found);}
             if(!parse_package_full_name(read_utf16(memory,GuestAddress{arg(0)},128)))return done(error_invalid_parameter);
             return done(error_not_found);
         }
         if(name=="GetPackagesByPackageFamily"){
             // (FamilyName, Count*, FullNames, BufferLength*, Buffer)：沒有已安裝封裝，回 0 筆。
             if(!arg(0) || !arg(1) || !arg(3))return done(error_invalid_parameter);
+            if(detail::platform_query_trace()){std::string family;try{family=utf16_to_utf8(read_utf16(memory,GuestAddress{arg(0)},260));}catch(const std::exception&){}detail::platform_query("package",name,family,"",0);}
             memory.store(GuestAddress{arg(1)},32,0);memory.store(GuestAddress{arg(3)},32,0);return done(0);
         }
         if(name=="LoadPackagedLibrary"){

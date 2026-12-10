@@ -656,8 +656,10 @@ inline std::string_view numbered_export(std::span<const std::string_view> table,
 
 inline std::span<const std::string_view> builtin_numbered_exports(std::string_view module){
     static constexpr std::string_view ole_dialog[]{
-        {}, "OleUIAddVerbMenuA", {}, {}, {}, {}, {}, {}, "OleUIBusyA", {}, {}, {}, {}, {},
-        "OleUIAddVerbMenuW", "OleUIBusyW"
+        {}, "OleUIAddVerbMenuA", "OleUICanConvertOrActivateAs", "OleUIInsertObjectA", "OleUIPasteSpecialA", "OleUIEditLinksA",
+        "OleUIChangeIconA", "OleUIConvertA", "OleUIBusyA", "OleUIUpdateLinksA", {} /* OleUIPromptUserA */, "OleUIObjectPropertiesA",
+        "OleUIChangeSourceA", {} /* OleUIPromptUserW */, "OleUIAddVerbMenuW", "OleUIBusyW", "OleUIChangeIconW", "OleUIChangeSourceW",
+        "OleUIConvertW", "OleUIEditLinksW", "OleUIInsertObjectW", "OleUIObjectPropertiesW", "OleUIPasteSpecialW", "OleUIUpdateLinksW"
     };
     static constexpr std::string_view retained_math[]{
         {},
@@ -671,7 +673,7 @@ inline std::span<const std::string_view> builtin_numbered_exports(std::string_vi
         return names;
     }();
     static constexpr auto wintab=[]{
-        std::array<std::string_view,1063> names{};
+        std::array<std::string_view,1204> names{};
 #define WINTAB_EXPORT(name,ordinal,args,dwords) names[ordinal]=#name;
 #include "wintab_exports.inc"
 #undef WINTAB_EXPORT

@@ -8,7 +8,7 @@
 #include <vector>
 namespace x64arm::detail {
 // 診斷：X64ARM_TRAP_DUMP_DIR=<目錄>：把主映像目前的記憶體（含執行期才解開的程式碼）逐頁寫成 image-<基底>.bin，
-// 讀不到的頁補零；用來離線反組譯加殼程式。停在未實作匯入與未處理例外結束時各寫一次（同名覆寫）。只讀取。
+// 讀不到的頁補零；用來離線反組譯加殼程式。停在未實作匯入、未處理例外結束時，以及收到 SIGUSR2 時各寫一次（同名覆寫）。只讀取。
 inline void dump_main_image(const GuestMemory& memory,std::uint64_t base,std::uint64_t size) noexcept {
     const auto* directory=std::getenv("X64ARM_TRAP_DUMP_DIR");
     if(!directory || !*directory || !base || !size)return;

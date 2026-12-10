@@ -14,6 +14,10 @@
 #include "windows_crt_character.hpp"
 #include <algorithm>
 #include <array>
+#include <vector>
+#include <string>
+#include <mutex>
+#include <map>
 
 // CRT 執行階段補充家族（msvcrt／msvcr*／ucrtbase 共用 crt 家族）：
 // 標準輸入輸出補充（getwchar／putwchar、gets(_s)、_getws／_putws、_getw／_putw、fread_s、clearerr_s、freopen_s）、
@@ -66,6 +70,11 @@ std::span<const WindowsServiceDescriptor> crt_runtime_extra_service_descriptors(
         result.push_back({crt_file_modes::debug,"_pipe",3,0,0,0,true});
         for(const auto module:secure_crt_libraries)
             result.push_back({module,"_getws_s",2,0,0,0,true});
+        // VC7 的 /GS 失敗處理：只有 msvcr70／msvcr71 匯出（cdecl）。
+        for(const auto module:{"msvcr70.dll","msvcr71.dll"}){
+            result.push_back({module,"__security_error_handler",2,0,0,0,true});
+            result.push_back({module,"_set_security_error_handler",1,0,0,0,true});
+        }
         for(const auto module:crt_version_exports::modules){
             for(const auto& field:crt_version_exports::exports(module,true)){
                 if(field.name!="_osplatform" || module=="msvcr80.dll")
@@ -117,6 +126,34 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_runtime_extra(GuestStat
     if(crt_ctype_tables::query(name))return invoke_locale(entry_state,entry_memory,service);
     if(const auto target=crt_output_format::amblksiz_entry(runtime_.builtin_images,x86_,service.family,name);target.value){
         entry_state.rip=target;
+        return std::nullopt;
+    }
+    if(name=="_set_security_error_handler" || name=="__security_error_handler"){
+        // VC7 /GS 安全檢查失敗：_set_security_error_handler 設定本程序的處理常式並傳回前一個；
+        // __security_error_handler(code, data) 有處理常式就呼叫它，否則顯示訊息框，兩者之後都以結束碼 3 終止程序（與 _exit(3) 相同）。
+        // 限制：處理常式內丟出的例外不會被攔下（VC7 以 __try／__except 吞掉）。
+        auto& state=entry_state;auto& memory=entry_memory;const WindowsCall arg(state,memory,service);
+        static std::mutex guard;static std::map<const WindowsServices*,std::uint64_t> handlers;
+        std::uint64_t handler{};
+        {
+            const std::lock_guard lock(guard);auto& slot=handlers[this];
+            if(name=="_set_security_error_handler"){const auto previous=slot;slot=arg(0);arg.return_to(state,previous);return std::nullopt;}
+            handler=slot;
+        }
+        const auto exit_process=resolve("kernel32.dll","ExitProcess").value;
+        if(handler){start_callbacks(state,memory,{{handler,{static_cast<std::uint32_t>(arg(0)),arg(1)}},{exit_process,{3}}},Continuation::Return,0);return std::nullopt;}
+        constexpr std::string_view title="Runtime Library";
+        const std::string text=static_cast<std::uint32_t>(arg(0))==1?
+            "Buffer overrun detected.\n\nThe program's internal state has been corrupted and it cannot continue safely. It will now be terminated.":
+            "A security check failed (code "+std::to_string(static_cast<std::int32_t>(arg(0)))+").\n\nThe program will now be terminated.";
+        const auto block=allocate_heap(memory,title.size()+text.size()+2);
+        if(!block){start_callbacks(state,memory,{{exit_process,{3}}},Continuation::Return,0);return std::nullopt;}
+        std::vector<std::uint8_t> bytes(title.begin(),title.end());bytes.push_back(0);bytes.insert(bytes.end(),text.begin(),text.end());bytes.push_back(0);
+        memory.write(GuestAddress{block},bytes);
+        start_callbacks(state,memory,{
+            {resolve("user32.dll","MessageBoxA").value,{0,block+title.size()+1,block,0x2010}}, // MB_ICONHAND｜MB_TASKMODAL
+            {exit_process,{3}}
+        },Continuation::Return,0);
         return std::nullopt;
     }
     // ---- 宿主端直接完成 ----

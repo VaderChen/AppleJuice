@@ -243,6 +243,7 @@ void WindowsServices::poll_socket_io(GuestMemory& memory) {
 }
 std::optional<std::uint32_t> WindowsServices::invoke_socket_io(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) {
     const WindowsCall arg(state,memory,service);const auto symbol=service.symbol;auto& network=runtime_.network;
+    ++gui_.network_activity; // 以檔案 API 讀寫 socket 時不經 Winsock 入口：同樣算一次會改變 socket 狀態的呼叫。
     const bool controlling=symbol=="WSAIoctl",messaging=symbol=="WSASendMsg",message_receive=symbol=="WSARecvMsg",connect=symbol=="ConnectEx",disconnect=symbol=="DisconnectEx",sending=symbol.starts_with("WSASend"),addressed=messaging || message_receive || symbol=="WSASendTo" || symbol=="WSARecvFrom";
     const bool transmit=symbol=="TransmitFile",extension=connect || disconnect || transmit;const unsigned unit=x86_?4:8;const std::uint8_t bits=x86_?32:64;
     const auto d=[&](unsigned index){return static_cast<std::uint32_t>(arg(index));};

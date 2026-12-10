@@ -1,15 +1,40 @@
 #include "x64arm/audio_mixer.hpp"
 #include <CoreAudio/CoreAudio.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <map>
+#include <memory>
+#include <mutex>
 namespace x64arm::audio {
 namespace {
 AudioObjectPropertyAddress property(AudioObjectPropertySelector selector,bool capture,AudioObjectPropertyElement element=0){return {selector,capture?kAudioDevicePropertyScopeInput:kAudioDevicePropertyScopeOutput,element};}
 template<class T>bool read(AudioDeviceID device,const AudioObjectPropertyAddress& address,T& value){UInt32 size=sizeof(T);return AudioObjectGetPropertyData(device,&address,0,nullptr,&size,&value)==noErr && size==sizeof(T);}
 bool writable(AudioDeviceID device,const AudioObjectPropertyAddress& address){Boolean value=false;return AudioObjectIsPropertySettable(device,&address,&value)==noErr && value;}
 template<class T>bool write(AudioDeviceID device,const AudioObjectPropertyAddress& address,const T& value){return writable(device,address) && AudioObjectSetPropertyData(device,&address,0,nullptr,sizeof(T),&value)==noErr;}
+// 裝置的屬性監聽：任何屬性（音量、靜音、是否存活、串流組態）改變都只遞增計數，由輪詢端決定何時重查。
+struct DeviceWatch {
+    AudioDeviceID device{};std::atomic<std::uint64_t> changes{1};bool registered{};
+    static constexpr AudioObjectPropertyAddress any{kAudioObjectPropertySelectorWildcard,kAudioObjectPropertyScopeWildcard,kAudioObjectPropertyElementWildcard};
+    static OSStatus changed(AudioObjectID,UInt32,const AudioObjectPropertyAddress*,void* context){
+        static_cast<DeviceWatch*>(context)->changes.fetch_add(1,std::memory_order_relaxed);return noErr;
+    }
+    explicit DeviceWatch(AudioDeviceID value):device(value){registered=AudioObjectAddPropertyListener(device,&any,changed,this)==noErr;}
+    ~DeviceWatch(){if(registered)(void)AudioObjectRemovePropertyListener(device,&any,changed,this);}
+    DeviceWatch(const DeviceWatch&)=delete;DeviceWatch& operator=(const DeviceWatch&)=delete;
+};
 class CoreAudioMixer final:public MixerBackend {
+    mutable std::mutex mutex_;
+    mutable std::map<AudioDeviceID,std::unique_ptr<DeviceWatch>> watches_;
 public:
+    std::uint64_t changes(std::uint64_t token) const override {
+        const auto device=static_cast<AudioDeviceID>(token>>1);
+        if(!device || token>>33)return 0;
+        const std::lock_guard lock(mutex_);
+        auto& watch=watches_[device];
+        if(!watch)watch=std::make_unique<DeviceWatch>(device);
+        return watch->registered?watch->changes.load(std::memory_order_relaxed):0;
+    }
     std::optional<MixerEndpoint> query(std::uint64_t token) const override {
         const auto device=static_cast<AudioDeviceID>(token>>1);const bool capture=token&1U;
         if(!device || token>>33)return {};

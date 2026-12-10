@@ -1,3 +1,4 @@
+#include "windows_image_dump.hpp"
 #include "remote_process_batch.hpp"
 #include "callback_return_sites.hpp"
 #include "visible_processors.hpp"
@@ -59,6 +60,10 @@
 #include "io_wait_policy.hpp"
 #include "monotonic_clock.hpp"
 #include "thread_ordering.hpp"
+#include "socket_idle_watch.hpp"
+#include "idle_cost.hpp"
+#include <poll.h>
+#include <sys/socket.h>
 namespace x64arm::detail {bool api_ring_enabled() noexcept;std::vector<std::array<std::uint64_t,4>> api_ring_snapshot(std::uint64_t rsp);}
 namespace x64arm {
 namespace {
@@ -392,13 +397,14 @@ long long idle_timeline_unix_us(std::chrono::steady_clock::time_point point) {
 // 沿用明確啟用的排程時間線；一般執行不讀時鐘、不記錄輪詢細節。
 class WakePollScope {
     startup_profile::Scope profile_;
+    idle_cost::Lap cost_; // X64ARM_TRACE_IDLE_COST：各段累計耗時（見 idle_cost.hpp）
 #if !defined(_WIN32)
     std::FILE* file_{};
     const char* name_{};
     std::chrono::steady_clock::time_point start_{};
 #endif
 public:
-    explicit WakePollScope(const char* name):profile_("wake_poll",name) {
+    explicit WakePollScope(const char* name):profile_("wake_poll",name),cost_("wake",name) {
 #if !defined(_WIN32)
         file_=idle_timeline_file();name_=name;
         if(file_)start_=std::chrono::steady_clock::now();
@@ -448,12 +454,26 @@ public:
     class Armed {
         GuiWakeBridge& bridge_;
     public:
-        Armed(GuiWakeBridge& bridge,std::uint64_t epoch) noexcept:bridge_(bridge){
-            bridge_.epoch_.store(epoch,std::memory_order_release);bridge_.armed_.store(true,std::memory_order_seq_cst);bridge_.armed_.notify_one();
+        // reads 非空：只為這些管道的待命讀取武裝。session 喚醒世代由 session 內所有程序共用，其他程序之間的通訊
+        // 也會推進它；世代改變時先以管道的無鎖提示確認其中之一可能有資料才叫醒 GUI 等待（每次叫醒要投遞一個
+        // 原生事件並讓協調者完整輪詢一輪）。reads 為空時世代改變即叫醒。
+        Armed(GuiWakeBridge& bridge,std::uint64_t epoch,std::vector<std::shared_ptr<NamedPipe>> reads={}):bridge_(bridge){
+            {const std::lock_guard guard(bridge_.reads_lock_);bridge_.reads_.swap(reads);}
+            bridge_.epoch_.store(epoch,std::memory_order_release);bridge_.generation_.fetch_add(1,std::memory_order_release);
+            bridge_.armed_.store(true,std::memory_order_seq_cst);bridge_.armed_.notify_one();
         }
-        ~Armed(){bridge_.armed_.store(false,std::memory_order_release);}
+        // 橋接執行緒只在持鎖時讀管道提示（提示欄位由協調者輪詢時改寫）：解除後取鎖清空，之後它不會再碰這些管道，
+        // 管道的最後一份參考也一定在協調者上釋放。
+        ~Armed(){
+            bridge_.armed_.store(false,std::memory_order_release);
+            std::vector<std::shared_ptr<NamedPipe>> reads;
+            {const std::lock_guard guard(bridge_.reads_lock_);bridge_.reads_.swap(reads);}
+        }
         Armed(const Armed&)=delete;Armed& operator=(const Armed&)=delete;
     };
+    // 診斷：叫醒 GUI 等待的次數與因管道沒有資料而略過的世代改變次數（執行緒傾印列出）。
+    struct Counters {std::uint64_t fired{},skipped{};};
+    static Counters counters() noexcept {return {fired_.load(std::memory_order_relaxed),skipped_.load(std::memory_order_relaxed)};}
 private:
     GuiWakeBridge(std::shared_ptr<SharedWake> wake,const std::shared_ptr<NativeGui>& gui):wake_(std::move(wake)),gui_(gui){
         std::thread([this]{run();}).detach();
@@ -464,18 +484,62 @@ private:
 #endif
         for(;;){
             if(!armed_.load(std::memory_order_acquire)){armed_.wait(false,std::memory_order_acquire);continue;}
-            const auto epoch=epoch_.load(std::memory_order_acquire);
-            if(wake_->snapshot()!=epoch){
-                if(armed_.exchange(false,std::memory_order_acq_rel))if(const auto gui=gui_.lock())gui->interrupt_wait();
-                continue;
+            // 同一次武裝內自行推進基準：略過無關的世代改變後以新世代繼續等。先讀世代、再看管道提示，
+            // 之後才到的資料一定再推進世代，不會遺漏。
+            const auto generation=generation_.load(std::memory_order_acquire);
+            auto epoch=epoch_.load(std::memory_order_acquire);
+            while(armed_.load(std::memory_order_acquire) && generation_.load(std::memory_order_acquire)==generation){
+                if(const auto now=wake_->snapshot();now!=epoch){
+                    if(!relevant()){epoch=now;skipped_.fetch_add(1,std::memory_order_relaxed);continue;}
+                    if(armed_.exchange(false,std::memory_order_acq_rel)){
+                        fired_.fetch_add(1,std::memory_order_relaxed);if(const auto gui=gui_.lock())gui->interrupt_wait();
+                    }
+                    break;
+                }
+                // 最多等 20 ms 再核對是否仍在等待；等待失敗時退讓 1 ms，避免空轉。
+                if(!wake_->wait_for(epoch,20'000'000))std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
-            // 最多等 20 ms 再核對是否仍在等待；等待失敗時退讓 1 ms，避免空轉。
-            if(!wake_->wait_for(epoch,20'000'000))std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
+    // 未限定管道、已解除（管道清單已清空）都視為相關；解除後 armed_ 已為 false，不會真的叫醒。
+    bool relevant() noexcept {
+        const std::lock_guard guard(reads_lock_);
+        return reads_.empty() || std::any_of(reads_.begin(),reads_.end(),[](const auto& pipe){return !pipe->read_would_block();});
+    }
     std::shared_ptr<SharedWake> wake_;std::weak_ptr<NativeGui> gui_;
-    std::atomic<std::uint64_t> epoch_{};std::atomic<bool> armed_{false};
+    std::atomic<std::uint64_t> epoch_{},generation_{};std::atomic<bool> armed_{false};
+    std::mutex reads_lock_;std::vector<std::shared_ptr<NamedPipe>> reads_;
+    static inline std::atomic<std::uint64_t> fired_{},skipped_{};
 };
+#if defined(__APPLE__)
+// socket 閒置監看的武裝範圍：期間 socket 事件會叫醒協調者（local 非空時呼叫它，否則推進共用喚醒）；等待結束（含例外）即解除。
+// watch 為空時不做事。armed() 為 false（監看執行緒還沒回到待命，或它取走了尚未處理的 socket 事件）時呼叫端不要等待，
+// 直接重跑排程。武裝後不到 socket_idle_min_wait_ticks 就有 socket 事件（流量密集）時進入靜默期：事件之後要重新登記並多跑
+// 一輪完整輪詢，比短輪詢貴。
+constexpr std::uint64_t socket_idle_min_wait_ticks = 40000; // 4 ms
+class SocketIdleArmed {
+    SocketIdleWatch *watch_;
+    std::int64_t started_{};
+    bool armed_{};
+public:
+    explicit SocketIdleArmed(SocketIdleWatch *target, std::function<void()> local = {}) : watch_(target) {
+        if (!watch_)
+            return;
+        started_ = SocketIdleWatch::now_ns();
+        armed_ = watch_->arm(std::move(local));
+    }
+    ~SocketIdleArmed() {
+        if (armed_ && watch_->disarm() &&
+            SocketIdleWatch::now_ns() - started_ < static_cast<std::int64_t>(socket_idle_min_wait_ticks * 100))
+            watch_->defer();
+    }
+    bool armed() const noexcept { return !watch_ || armed_; }
+    SocketIdleArmed(const SocketIdleArmed &) = delete;
+    SocketIdleArmed &operator=(const SocketIdleArmed &) = delete;
+};
+// 這一輪排程略過 socket 就緒檢查（見 wake_threads 的 socket 閒置監看）；只在 wake_threads 執行期間為 true，協調者專用。
+bool socket_poll_skipped = false;
+#endif
 std::uint64_t external_wait_poll_limit() {
     static const auto ticks = [] {
         const auto *raw = std::getenv("X64ARM_WAIT_POLL_US");
@@ -1171,6 +1235,17 @@ bool WindowsServices::concurrent_guest_threads() const noexcept {
     return value;
 }
 namespace detail {bool worker_critical_object_waits() noexcept;}
+namespace detail {
+// 位址等待（WaitOnAddress）沒有替換者時停駐 slot，WakeByAddress* 有等待者時由協調者本地喚醒，不全停（驗證中，
+// X64ARM_RESIDENT_PARK_ADDRESS=1 才啟用，2026-12-09）。工作系統以位址等待讓閒置工作執行緒睡眠的程式（Unity 的工作佇列等）
+// 每次等待與喚醒原本各全停一次，多核下每秒可達數千次。
+// slot 0 停駐遇到重選時不撤銷等待（位址等待沒有物件狀態可保留通知，回 API 入口重做期間不改值的喚醒會遺失），改以虛假喚醒完成呼叫
+//（見 resident_unpark）：WaitOnAddress 的契約允許沒有對應喚醒就返回，呼叫端必須重新比對。
+bool resident_address_parking() noexcept {
+    static const bool value=[] {const auto* text=std::getenv("X64ARM_RESIDENT_PARK_ADDRESS");return text && std::string_view(text)=="1";}();
+    return value;
+}
+}
 namespace {
 // slot 停駐範圍：0 關閉、1 全部可停駐的等待、2 只停駐 Sleep（X64ARM_RESIDENT_PARK_SLOT=sleep）、3 Sleep 與物件等待（預設，=objects 同義）。
 // Sleep 只有到期時間、沒有喚醒物件：協調者的期限本來就涵蓋等待中執行緒的到期時間，到期解析後原地續跑，
@@ -1487,6 +1562,7 @@ bool x86_resident_slot_enabled() noexcept {return x86_resident_slot_mode()==2;}
 // 待處理慢出口、CPU trap 的客體，才設定 plan.replacement 交回全停輪替。slot 0（協調者持有的目前執行緒）只由完整
 // 排程輪替。不得改映射、程式碼或 active 客體的狀態。
 bool WindowsServices::resident_preempt_plan(GuestMemory& memory,std::span<GuestState* const> active,ResidentPreemptPlan& plan) {
+    idle_cost::Lap cost("resident","preempt_plan");
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_RESIDENT_PREEMPT_SLOT");return value && std::string_view(value)=="1";}();
     if(!enabled || (x86_ && !x86_resident_slot_enabled()) || active.size()<2 || threads_.yield || debugger_stopped() || !runtime_.host_clock || !trace_services_.empty())return false;
     static const std::uint64_t poll_ticks=[] {const auto* value=std::getenv("X64ARM_RESIDENT_PREEMPT_POLL_US");
@@ -1708,7 +1784,7 @@ bool WindowsServices::resident_block_service_impl(GuestState& state,GuestMemory&
     static const bool block_slim_explicit=[] {const auto* value=std::getenv("X64ARM_RESIDENT_BLOCK_SLIM");return value && std::string_view(value)=="1";}();
     static const bool block_slim=[] {const auto* value=std::getenv("X64ARM_RESIDENT_BLOCK_SLIM");return value?std::string_view(value)=="1":srw_retry_waits();}();
     const bool slim_service=block_slim && (symbol=="AcquireSRWLockExclusive" || symbol=="AcquireSRWLockShared");
-    const bool address_service=block_slim_explicit && symbol=="WaitOnAddress";
+    const bool address_service=(block_slim_explicit || detail::resident_address_parking()) && symbol=="WaitOnAddress";
     if(!wait_service && !condition_service && !condition_cs_service && !signal_handoff && !slim_service && !address_service &&
        symbol!="Sleep" && symbol!="SleepEx" && symbol!="SwitchToThread" && symbol!="EnterCriticalSection")return false;
     const auto key=resident_context_key(state);
@@ -1975,7 +2051,9 @@ bool WindowsServices::resident_block_service_impl(GuestState& state,GuestMemory&
     // X64ARM_RESIDENT_PARK_CONDITION=0 恢復全停。
     static const bool park_condition=[] {const auto* value=std::getenv("X64ARM_RESIDENT_PARK_CONDITION");return !value || std::string_view(value)!="0";}();
     const bool condition_park=park_condition && !current && wait.kind==ThreadWaitKind::Condition;
-    if(!best && (!resident_block_parking() || !(resident_parkable(wait.kind) || condition_park))){if(outcome)*outcome=1;return false;}
+    // 位址等待比照辦理（見 resident_address_parking）。
+    const bool address_park=detail::resident_address_parking() && wait.kind==ThreadWaitKind::Address;
+    if(!best && (!resident_block_parking() || !(resident_parkable(wait.kind) || condition_park || address_park))){if(outcome)*outcome=1;return false;}
     if(srw_release.pending && memory.atomic_rmw(GuestAddress{srw_release.address},pointer_bits,GuestMemory::AtomicRmw::CompareExchange,srw_release.next,srw_release.expected)!=srw_release.expected)
         return false; // 字組在核對後被改寫（客體常式並行取得等待位元）：尚未登記等待，交回完整路徑。
     if(critical_release_pending){
@@ -2156,6 +2234,11 @@ void WindowsServices::resident_unpark(GuestState& state,GuestMemory& memory) {
         if(thread.status==ThreadStatus::Waiting){
             if(runtime_.host_clock)retired(memory,0);
             (void)resolve_thread_waits(memory,ThreadWakeScope::All);
+        }
+        // 位址等待不撤銷：以虛假喚醒完成呼叫（返回 TRUE，呼叫端重新比對後再等），通知不會落在撤銷與重做之間。
+        if(thread.status==ThreadStatus::Waiting && thread.wait.kind==ThreadWaitKind::Address && !thread.wait.handles.empty()){
+            thread.wait.signaled=true;thread.wait.deadline=UINT64_MAX;
+            (void)resolve_thread_waits(memory,ThreadWakeScope::Address,thread.wait.handles.front());
         }
         if(thread.status==ThreadStatus::Waiting){
             if(thread.wait.kind==ThreadWaitKind::Objects){thread.revoked_wait.order=thread.wait.order;thread.revoked_wait.rip=thread.context.rip.value;thread.revoked_wait.rsp=thread.context.gpr[4];}
@@ -2405,6 +2488,7 @@ bool WindowsServices::resident_resolve_waits(GuestMemory& memory) {
     // 取鎖排空約占一半）。時間頁仍照常刷新（update_readonly 不改映射）。X64ARM_RESIDENT_RESOLVE_PRECHECK=0 關閉。
     static const bool precheck=[] {const auto* value=std::getenv("X64ARM_RESIDENT_RESOLVE_PRECHECK");return !value || std::string_view(value)!="0";}();
     ++resolve_wait_stats_.calls;
+    idle_cost::Lap cost("resident","resolve_precheck"); // 診斷：常駐等待解析各段
     if(precheck && !runtime_.lowio_standard_dirty){
         if(runtime_.host_clock)retired(memory,0);
         if(!resident_resolve_waits_pending(memory)){++resolve_wait_stats_.skipped;return false;}
@@ -2416,9 +2500,12 @@ bool WindowsServices::resident_resolve_waits(GuestMemory& memory) {
         return entry.second.status==ThreadStatus::Waiting && entry.second.wait.kind==ThreadWaitKind::GuiInput;}) &&
         (!resident_gui_poll_rate() || gui_poll_due(gui_,runtime_.clock_ticks,runtime_.host_clock));
     static const bool prefetch_gui=[] {const auto* value=std::getenv("X64ARM_GUI_PREFETCH");return !value || std::string_view(value)!="0";}();
+    cost.next("resolve_prefetch");
     if(gui_pump && prefetch_gui && resident_gui_poll_rate())native_gui_->prefetch_events();
+    cost.next("resolve_lock");
     // 完整寫鎖：這裡會抽 GUI 事件、派送波形回呼與完成除錯等待（寫入客體提供的緩衝），不適用狀態寫者。
     const std::unique_lock mapping_guard{detail::parallel_mapping_mutex()};
+    cost.next("resolve_signals");
     dump_threads_on_signal(memory);
     if(runtime_.host_clock)retired(memory,0);
     // GPU 完成通知（D3D12／D3D11 fence、讀回）：與 wake_threads 的週期輪詢相同只嘗試取圖形鎖（提交執行緒持鎖重播時略過，
@@ -2446,10 +2533,12 @@ bool WindowsServices::resident_resolve_waits(GuestMemory& memory) {
     }
     // 與 wake_threads 相同：有執行緒等 GUI 輸入時抽取宿主事件（協調者即宿主主執行緒）。平行批次中 worker 持續運算時
     // 不會經過完整排程，等 GUI 的執行緒只能靠這裡被解析（Steam 強制平行曾因此觸發 stalled cross-thread pipe）。
+    cost.next("resolve_pump_gui");
     if(gui_pump){
         gui_.scheduler_poll_deadline=runtime_.clock_ticks+10000;
         pump_gui(memory,false);
     }
+    cost.next("resolve_waits");
     // 服務本地化後全停變少，計時器不能再靠完整排程順帶推進：只有運算執行緒與等待者時，到期訊號會一路拖到等待逾時。
     advance_waitable_timers();
     // XAudio 混音（見 resident_parallel_wakeup_ns）：到期就排入 Work，並以既有的閒置工作執行緒派送；不在批次中建立執行緒。
@@ -2500,7 +2589,12 @@ public:
     explicit SharedWakeSource(std::shared_ptr<SharedWake> wake):wake_(std::move(wake)){}
     bool wait_changed(std::uint64_t observed,std::uint64_t nanoseconds) const noexcept override {
         if(wake_->snapshot()!=observed)return true;
-        if(!wake_->wait_for(observed,nanoseconds))std::this_thread::sleep_for(std::chrono::nanoseconds(nanoseconds));
+        if(wake_->wait_for(observed,nanoseconds))return wake_->snapshot()!=observed;
+        // 沒有位址等待可用：以至多 2 ms 的片段睡眠並核對，世代改變後不會整段睡完才返回（呼叫端可能給很長的片段）。
+        for(auto remaining=nanoseconds;remaining && wake_->snapshot()==observed;){
+            const auto slice=std::min<std::uint64_t>(remaining,2000000);
+            std::this_thread::sleep_for(std::chrono::nanoseconds(slice));remaining-=slice;
+        }
         return wake_->snapshot()!=observed;
     }
     bool changed(std::uint64_t observed) const noexcept override {return wake_->snapshot()!=observed;}
@@ -3322,6 +3416,15 @@ void WindowsServices::dump_threads_on_signal(GuestMemory& memory) {
             for(const auto& io:pending_file_io_)if(!io.done)++io_open;
             for(const auto& [handle,wait]:registered_waits_){(void)handle;if(!wait.armed || wait.active || wait.ready || wait.closing)continue;
                 const auto object=runtime_.wait_objects.find(wait.target);if((object!=runtime_.wait_objects.end() && runtime_.wait_state(object->second).signaled()) || wait.deadline<=now)++registered_ready;}
+            {const auto bridge=GuiWakeBridge::counters();
+                std::fprintf(out,"  gui_wake_bridge fired=%llu skipped=%llu\n",static_cast<unsigned long long>(bridge.fired),static_cast<unsigned long long>(bridge.skipped));}
+#if defined(__APPLE__)
+            {const auto sockets=SocketIdleWatch::counters();
+                std::fprintf(out,"  socket_idle_watch prepared=%llu skipped=%llu changes=%llu fired=%llu notified=%llu deferred=%llu\n",
+                    static_cast<unsigned long long>(sockets.prepared),static_cast<unsigned long long>(sockets.skipped),static_cast<unsigned long long>(sockets.changes),
+                    static_cast<unsigned long long>(sockets.fired),static_cast<unsigned long long>(sockets.notified),static_cast<unsigned long long>(sockets.deferred));}
+#endif
+            idle_cost::dump(out);
             std::fprintf(out,"  full_schedule_queues timers_active=%zu timers_due=%zu work_items=%zu file_io=%zu/%zu registered=%zu ready=%zu wait_packets=%zu\n",
                 timers_active,timers_due,pending_work_items_.size(),io_open,pending_file_io_.size(),registered_waits_.size(),registered_ready,wait_completion_packets_.size());
         }
@@ -3346,6 +3449,8 @@ void WindowsServices::dump_threads_on_signal(GuestMemory& memory) {
         }
         std::fclose(out);
     }
+    // 執行中的主映像（X64ARM_TRAP_DUMP_DIR 有設定時）：沒有崩潰也能離線看執行期才解開的程式碼。
+    detail::dump_main_image(memory,runtime_.image.base,runtime_.image.size);
 }
 void WindowsServices::wake_threads(GuestMemory &memory) {
     // 快照發布頁有未發布的變更或定期間隔已到時重寫（process_snapshot_page.hpp）；平常只多一次時鐘比較。
@@ -3371,6 +3476,30 @@ void WindowsServices::wake_threads(GuestMemory &memory) {
 #endif
     // 診斷：卡住的程序無法再設環境變數，也無法附加除錯器。收到 SIGUSR2 時把各客體執行緒的等待寫到 $TMPDIR/x64arm-threads-<pid>.log。
     dump_threads_on_signal(memory);
+#if defined(__APPLE__)
+    // socket 閒置監看的安靜狀態（見排程閒置分支）：登記之後沒有 socket 事件、客體也沒有新的 Winsock 呼叫時，這一輪略過網路
+    // 輪詢與 select 的就緒檢查（期限照常判定）。有 socket 事件時取消節流、立即完整輪詢。名稱解析與 ICMP 沒有登記，進行中不略過。
+    struct SocketPollScope {
+        ~SocketPollScope() { socket_poll_skipped = false; }
+    } socket_poll_scope;
+    if (auto *watch = SocketIdleWatch::current()) {
+        const auto &network = runtime_.network;
+        if (!network.resolvers.empty() || !network.pending_lookups.empty() || !network.pending_icmp.empty())
+            watch->end_quiet();
+        else
+            switch (watch->poll_state(gui_.network_activity)) {
+            case SocketIdleWatch::Poll::Skip:
+                socket_poll_skipped = true;
+                break;
+            case SocketIdleWatch::Poll::Changed:
+                gui_.network_pump_ticks = 0;
+                socket_poll_due_.clear();
+                break;
+            case SocketIdleWatch::Poll::Normal:
+                break;
+            }
+    }
+#endif
     WakePollScope wake_measurement("wake_threads");
     process_io::Scope io_scope(runtime_.io_counters, io_publisher_.get());
     {
@@ -3409,7 +3538,12 @@ void WindowsServices::wake_threads(GuestMemory &memory) {
     }
     {
         WakePollScope poll_measurement("poll_network_io");
+#if defined(__APPLE__)
+        if (!socket_poll_skipped)
+            poll_network_io(memory);
+#else
         poll_network_io(memory);
+#endif
     }
     {
         WakePollScope poll_measurement("poll_midi_input");
@@ -3478,6 +3612,9 @@ void WindowsServices::wake_threads(GuestMemory &memory) {
     {
         WakePollScope poll_measurement("poll_registry_notifications");
         poll_registry_notifications(true,{},0,&memory);
+    }
+    {
+        WakePollScope poll_measurement("poll_guest_services");
         poll_guest_services(memory);
     }
     {
@@ -3895,6 +4032,11 @@ bool WindowsServices::resolve_thread_waits(GuestMemory& memory,ThreadWakeScope s
         if (wait.kind == ThreadWaitKind::SocketSelect) {
             // 就緒檢查每次要數個系統呼叫（Darwin 的 TCP 例外狀態每次另建 kqueue）；每輪排程都查時，戴夫 4 vCPU 協調者約六成
             // 時間耗在這裡。期限照常每輪判定，就緒檢查依宿主時間節流（socket_poll_due）。
+#if defined(__APPLE__)
+            // socket 閒置監看的安靜狀態下 socket 沒有變化：只判定期限。
+            if (socket_poll_skipped && wait.deadline > runtime_.clock_ticks)
+                continue;
+#endif
             if (wait.deadline <= runtime_.clock_ticks || socket_poll_due(id)) {
                 if (socket_select_ready(wait)) {
                     thread.status = ThreadStatus::Runnable;
@@ -4364,6 +4506,8 @@ void WindowsServices::schedule(GuestState &state, GuestMemory &memory, bool cont
     // 持續閒置則退至 1 ms，避免長等待保持高頻輪詢。固定時鐘沿用原步長。
     std::uint64_t external_poll_ticks = runtime_.host_clock ? 500 : 10000;
     std::uint64_t spin_deadline = 0;
+    bool socket_idle_prepared = false; // 見下方 socket 閒置監看：上一輪已登記並重跑過不節流的就緒檢查。
+    unsigned socket_idle_attempts = 0; // 連續登記（沒有實際等待）的次數；超過上限時這次排程沿用短輪詢。
     const auto wake = runtime_.host_clock ? mapping_wake() : nullptr;
     auto handled_wake = wake ? wake->snapshot() : 0;
 #if !defined(_WIN32)
@@ -4378,6 +4522,7 @@ void WindowsServices::schedule(GuestState &state, GuestMemory &memory, bool cont
     for (;;) {
         const auto wake_epoch = wake ? wake->snapshot() : 0;
         resident_external_polled_ = wake_epoch; // 常駐中斷以此為基準；之後的外部通知一定會被看見。
+        idle_cost::Lap round_cost("schedule", "wake"); // 診斷：每輪排程分成輪詢、選擇與期限計算、等待三段
         if (runtime_.host_clock){
             WakePollScope poll_measurement("retired");retired(memory, 0);
         }
@@ -4389,6 +4534,7 @@ void WindowsServices::schedule(GuestState &state, GuestMemory &memory, bool cont
         }
         wake_threads(memory);
         wait_debugger(memory);
+        round_cost.next("select_plan");
         // 時間關鍵（優先序 15 以上：TIME_CRITICAL、MMCSS 多媒體／音訊）的 runnable 依 Windows 語義優先搶占，
         // 同優先序從目前執行緒之後輪流；一般優先序之間維持全體輪流——單核模擬下對一般優先序嚴格排序會讓
         // 低優先序的載入執行緒長期得不到 CPU（DQ3 首次可聽 90→200 秒），真實多核上它們本是並行。
@@ -4814,6 +4960,20 @@ void WindowsServices::schedule(GuestState &state, GuestMemory &memory, bool cont
         });
         const auto smart_card_wake=smart_card_wakeup_ns();
         if(smart_card_wake)next=std::min(next,runtime_.clock_ticks+(smart_card_wake+99)/100);
+        // 客體服務的控制等待（StartServiceCtrlDispatcher、ControlService 等）以登錄值交換，poll_guest_services 每 10 ms 才查一次：
+        // 宿主時鐘下以這個期限承接，不必每 1 ms 短輪詢（服務程序閒置時協調者原本每秒空轉約一千輪）。期限對齊「下一次可查的
+        // 時刻」（上次查詢後 10 ms；與 guest_service::now() 同為 steady_clock 毫秒）：從進入閒置起算固定 10 ms 會錯過節流、
+        // 多等一輪，服務啟動握手的每一步最長要 20 ms。X64ARM_GUEST_SERVICE_POLL_ALIGN=0 恢復固定 10 ms。
+        const bool guest_service_poll=!guest_service_waits_.empty();
+        if(guest_service_poll && runtime_.host_clock){
+            static const bool aligned=[] {const auto* value=std::getenv("X64ARM_GUEST_SERVICE_POLL_ALIGN");return !value || std::string_view(value)!="0";}();
+            std::uint64_t delay=100000;
+            if(aligned){
+                const auto now=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+                const auto due=guest_service_poll_time_+10;delay=due>now?std::min<std::uint64_t>(due-now,10)*10000:10000;
+            }
+            next=std::min(next,runtime_.clock_ticks+delay);
+        }
         const bool host_work=!host_task_waits_.empty();
         const bool lazy_external =
             shared_wait || suspended_wait || (host_work && wake) ||
@@ -4823,26 +4983,127 @@ void WindowsServices::schedule(GuestState &state, GuestMemory &memory, bool cont
             }) ||
             !change_notifications_.empty() || address_notification_waiting() || smart_card_wake ||
             registry_external || (!registry_file_.empty() && printer_form_notifications_waiting());
-        const bool urgent_external =
+        const bool socket_select_wait = std::any_of(threads_.items.begin(), threads_.items.end(), [](const auto &item) {
+            return item.second.status == ThreadStatus::Waiting && item.second.wait.kind == ThreadWaitKind::SocketSelect;
+        });
+        const bool socket_wait = socket_select_wait || !runtime_.network.pending_accepts.empty() ||
+                                 !runtime_.network.pending_socket_io.empty() || !gui_.socket_watches.empty();
+        const bool urgent_other =
             debugger_attached() || policy_wait || (host_work && !wake) || media_foundation_waiting() || midi_input_waiting() || midi_output_waiting() || wave_output_waiting() || dsound_waiting() || xaudio_waiting() ||
             wasapi_waiting() || directmusic_waiting() || dinput_waiting() || processes_waiting() || http_waiting() || bluetooth_waiting() || winusb_waiting() || wlan_waiting() ||
             remote_family_waiting() || remote_gui_messages_waiting() || perflib_remote_waiting() || remote_thread_creations_waiting() ||
             std::any_of(threads_.items.begin(), threads_.items.end(),
                         [](const auto &item) {
                             return item.second.status == ThreadStatus::Waiting &&
-                                   (item.second.wait.kind == ThreadWaitKind::SocketSelect ||
-                                    item.second.wait.kind == ThreadWaitKind::ProcessCreation ||
+                                   (item.second.wait.kind == ThreadWaitKind::ProcessCreation ||
                                     item.second.wait.kind == ThreadWaitKind::RegistryIo ||
-                                    item.second.wait.kind == ThreadWaitKind::EtwTrace ||
                                     item.second.wait.kind == ThreadWaitKind::DebugEvent ||
                                     item.second.wait.kind == ThreadWaitKind::CrtProcess ||
                                     item.second.wait.kind == ThreadWaitKind::PresentRetry ||
                                     item.second.wait.kind == ThreadWaitKind::ShaderRetry);
                         }) ||
-            !runtime_.network.resolvers.empty() || !runtime_.network.pending_lookups.empty() || !runtime_.network.pending_accepts.empty() ||
-            !runtime_.network.pending_icmp.empty() || !runtime_.network.pending_socket_io.empty() || !gui_.socket_watches.empty() || !file_deadline ||
-            !guest_service_waits_.empty() || (lazy_external && !lazy_external_wait_enabled());
-        const bool external_wait = urgent_external || lazy_external;
+            !runtime_.network.resolvers.empty() || !runtime_.network.pending_lookups.empty() ||
+            !runtime_.network.pending_icmp.empty() || !file_deadline ||
+            (guest_service_poll && !runtime_.host_clock) || (lazy_external && !lazy_external_wait_enabled());
+        // ETW 即時取用端的等待（ProcessTrace）不列入：追蹤狀態只在本程序內，紀錄由本程序的寫入、停止，或 session 清空期限
+        //（etw_next_deadline，已計入 next）產生，沒有需要輪詢的外部來源。
+        // socket 就緒（WSAEventSelect／WSAAsyncSelect 監看、重疊收送與連線、AcceptEx、select／WSAPoll）沒有共用喚醒通知，原本
+        // 一律每 1 ms 短輪詢，每輪都要查全部待命的接收與監看。這類等待交給 socket 閒置監看（見 socket_idle_watch.hpp）：
+        // 這一輪登記描述元、取消就緒檢查的節流並重跑排程；下一輪要等的描述元沒變就進入安靜狀態。安靜狀態下每輪排程略過
+        // 網路輪詢（見 wake_threads），外部來源只剩 socket 時武裝後延後等待（上限 50 ms），事件到達時由監看執行緒叫醒：
+        // GUI 事件等待以程序內的 interrupt_wait，其餘推進共用喚醒。客體沒有新的 Winsock 呼叫、socket 也沒有事件時安靜狀態
+        // 跨排程保留，被其他來源叫醒不必重新登記。帶外資料、篩選控制、尚未開始或下一輪就會完成的作業沒有邊緣通知，維持
+        // 短輪詢。推進共用喚醒、或武裝後不到 4 ms 就有 socket 事件之後的 X64ARM_SOCKET_IDLE_QUIET_MS（預設 20）內不登記：
+        // 流量密集時沿用短輪詢，也不會頻繁推進整個 session 的喚醒世代；安靜狀態很快失效時登記的間隔逐次加倍。
+        // X64ARM_SOCKET_IDLE_WATCH=0 關閉。
+        bool socket_watched = false;
+#if defined(__APPLE__)
+        SocketIdleWatch *socket_watch = nullptr;
+        if (socket_wait && wake && runtime_.host_clock && lazy_external_wait_enabled()) {
+            static const bool enabled = [] {const auto *value = std::getenv("X64ARM_SOCKET_IDLE_WATCH");return !value || std::string_view(value) != "0";}();
+            static const std::int64_t quiet_ns = [] {const auto *value = std::getenv("X64ARM_SOCKET_IDLE_QUIET_MS");
+                return static_cast<std::int64_t>(value ? std::strtoull(value, nullptr, 10) : 20) * 1000000;}();
+            // 宿主不支援位址等待時延後等待無法被通知打斷，不使用監看。
+            static const bool wait_supported = wake->wait_for(0, 0);
+            socket_watch = enabled && wait_supported ? SocketIdleWatch::get(wake) : nullptr;
+            if (socket_watch) {
+                std::vector<SocketIdleWatch::Interest> interests;
+                const auto &network = runtime_.network;
+                bool covered = network.resolvers.empty() && network.pending_lookups.empty() && network.pending_icmp.empty();
+                // 可讀一律監看：對端關閉、重設與連線錯誤都由它回報（輪詢時不論查詢哪個方向都會看到 POLLHUP／POLLERR）。
+                // 資料報另監看共享佇列狀態檔：其他程序放入資料報時改寫它。
+                const auto add = [&](std::uint64_t handle, bool write) {
+                    const auto found = network.sockets.find(handle);
+                    if (found == network.sockets.end() || found->second->descriptor < 0)
+                        return false;
+                    const auto &socket = *found->second;
+                    interests.push_back({socket.descriptor, write, socket.type == SOCK_DGRAM && socket.shared ? socket.shared->descriptor() : -1});
+                    return true;
+                };
+                for (auto item = gui_.socket_watches.begin(); covered && item != gui_.socket_watches.end(); ++item) {
+                    // 與 pump_gui_network 的查詢相同：連線中或 FD_WRITE 待重新通知時另監看可寫。帶外資料（FD_OOB）沒有邊緣通知。
+                    const auto &watch = item->second;
+                    if (watch.events & watch.armed & 4)
+                        covered = false;
+                    else if (network.sockets.contains(item->first))
+                        covered = add(item->first, watch.connecting || (watch.armed & 2));
+                }
+                for (auto io = network.pending_accepts.begin(); covered && io != network.pending_accepts.end(); ++io) {
+                    if (io->done)
+                        continue;
+                    // 已有錯誤、或連線已接受且不需等第一筆資料：下一輪輪詢就完成。
+                    if (io->error || (io->connected && !io->receive_size))
+                        covered = false;
+                    else
+                        covered = add(io->connected ? io->accepted : io->listener, false);
+                }
+                for (auto io = network.pending_socket_io.begin(); covered && io != network.pending_socket_io.end(); ++io) {
+                    if (io->done)
+                        continue;
+                    using Kind = PendingSocketIo::Kind;
+                    if (io->error || io->kind == Kind::Control || io->kind == Kind::Disconnect || io->transmit_file || (io->flags & 1) ||
+                        (io->kind == Kind::Connect && !io->started) || (io->kind == Kind::Send && io->data.empty()))
+                        covered = false;
+                    else
+                        covered = add(io->socket, io->kind != Kind::Receive);
+                }
+                for (auto item = threads_.items.begin(); covered && item != threads_.items.end(); ++item) {
+                    const auto &wait = item->second.wait;
+                    if (item->second.status != ThreadStatus::Waiting || wait.kind != ThreadWaitKind::SocketSelect)
+                        continue;
+                    for (std::size_t n = 0; covered && n < wait.handles.size(); ++n) {
+                        const auto events = n < wait.socket_events.size() ? wait.socket_events[n] : 0U;
+                        covered = !(events & POLLPRI) && add(wait.handles[n], (events & POLLOUT) != 0);
+                    }
+                }
+                if (covered && socket_watch->quiet(gui_.network_activity) && socket_watch->registered(interests))
+                    socket_watched = true;
+                else if (covered && socket_idle_prepared && socket_watch->registered(interests)) {
+                    // 登記之後剛完整輪詢過一輪，要等的描述元也沒變：進入安靜狀態。
+                    socket_watch->begin_quiet(gui_.network_activity);
+                    socket_watched = true;
+                } else {
+                    socket_watch->end_quiet();
+                    if (covered && !urgent_other && socket_idle_attempts < 4 && socket_watch->may_prepare(quiet_ns)) {
+                        // 要等的描述元每輪都在變、或登記失敗（描述元不支援監看、監看執行緒尚未離開上次等待）：計入上限，不反覆重試。
+                        ++socket_idle_attempts;
+                        if (socket_watch->prepare(interests)) {
+                            // 登記之前已到達的資料只有就緒檢查看得到：取消監看抽取與 select 檢查的節流，重跑一輪完整輪詢。
+                            gui_.network_pump_ticks = 0;
+                            socket_poll_due_.clear();
+                            socket_idle_prepared = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        socket_idle_prepared = false;
+        if (!socket_watched)
+            socket_watch = nullptr;
+#endif
+        const bool urgent_external = urgent_other || (socket_wait && !socket_watched);
+        const bool external_wait = urgent_external || lazy_external || socket_watched;
         // 只剩可由共用喚醒叫醒或低急迫性的來源時，等待到期限（上限 50 ms），不逐次加倍短輪詢。
         const bool lazy_wait = runtime_.host_clock && wake && external_wait && !urgent_external;
 #if !defined(_WIN32)
@@ -4869,7 +5130,7 @@ void WindowsServices::schedule(GuestState &state, GuestMemory &memory, bool cont
                 add(!runtime_.network.pending_icmp.empty(),"icmp");add(!runtime_.network.pending_socket_io.empty(),"socket_io");add(!gui_.socket_watches.empty(),"socket_watches");add(!file_deadline,"file_io");
                 add(!change_notifications_.empty(),"change_notifications");add(address_notification_waiting(),"address_notifications");
                 add(registry_external,"registry_notifications");add(!registry_file_.empty() && printer_form_notifications_waiting(),"printer_forms");
-                add(!guest_service_waits_.empty(),"guest_service");
+                add(!guest_service_waits_.empty(),"guest_service");add(socket_watched,"socket_watched");
                 // file_io 不能延後時列出各筆待處理 I/O：種類、是否管道、已嘗試、仍待命、錯誤、管道期限、是否接入同一共用喚醒。
                 if(!file_deadline)for(const auto& io:pending_file_io_){
                     if(io.done)continue;const auto file=files_.find(io.handle);const bool pipe=file!=files_.end() && file->second.pipe;
@@ -4894,16 +5155,61 @@ void WindowsServices::schedule(GuestState &state, GuestMemory &memory, bool cont
                 continue;
             }
         }
+        round_cost.next("wait");
         if (gui_polling) {
             next = std::min(next, gui_.attention.deadline());
             const auto until_deadline = next > runtime_.clock_ticks ? next - runtime_.clock_ticks : 0;
-            const bool bridged = lazy_wait && gui_wake_bridge;
+            // 已接入共用喚醒的管道重疊 I/O（file_deadline 有期限）不列入 external_wait：非 GUI 的閒置路徑本來就在共用喚醒上
+            // 等待，對端一寫入就醒。GUI 事件等待只能靠橋接在世代改變時叫醒，所以只剩這類 I/O 待完成時同樣要武裝橋接；
+            // 否則對端寫入的資料要等 GUI 等待逾時（下一個客體期限，上限 50 ms）才輪詢得到。有執行緒停在訊息等待的
+            // Chromium 程序（GPU 程序、瀏覽器主程序）閒置時，每則 Mojo 訊息因此最多晚一個垂直同步週期才處理。
+            const bool pipe_wake = file_deadline && *file_deadline != UINT64_MAX;
+            const bool bridged = gui_wake_bridge && (lazy_wait || (runtime_.host_clock && wake && !urgent_external && pipe_wake));
             const auto ticks = std::min(until_deadline, external_wait && !bridged ? external_poll_ticks : UINT64_C(500000));
             if (bridged) {
                 // 共用喚醒世代改變時由橋接叫醒 GUI 等待；GUI 事件照常叫醒。等待結束（含例外）即解除。
                 WakePollScope poll_measurement("pump_gui_bridged");
-                const GuiWakeBridge::Armed armed(*gui_wake_bridge, wake_epoch);
+                // 只為管道武裝（沒有其他外部來源）時交給橋接待命讀取的管道，讓它略過無關的世代改變。有無鎖提示涵蓋不到的
+                // 待完成 I/O（連線、寫入等待對端消耗等）就不限定；目錄變更依期限核對，不靠世代。
+                std::vector<std::shared_ptr<NamedPipe>> reads;
+                if (!lazy_external) {
+                    for (const auto &io : pending_file_io_) {
+                        if (io.done || io.kind == PendingFileIo::Kind::Directory || io.kind == PendingFileIo::Kind::ProviderChange)
+                            continue;
+                        const auto file = files_.find(io.handle);
+                        if (!io.attempted || !io.result.pending || io.result.error || file == files_.end() || !file->second.pipe ||
+                            (io.kind != PendingFileIo::Kind::Read && !(io.kind == PendingFileIo::Kind::Transact && io.written))) {
+                            reads.clear();
+                            break;
+                        }
+                        reads.push_back(file->second.pipe);
+                    }
+                }
+#if defined(__APPLE__)
+                {
+                    // 只剩 socket（已交給閒置監看）時沒有來源依賴共用喚醒世代，不武裝橋接：其他程序之間的通訊不叫醒這個等待。
+                    // socket 事件由監看執行緒以 interrupt_wait 叫醒，不推進共用喚醒。
+                    std::optional<GuiWakeBridge::Armed> armed;
+                    if (lazy_external || pipe_wake)
+                        armed.emplace(*gui_wake_bridge, wake_epoch, std::move(reads));
+                    std::function<void()> interrupt;
+                    if (socket_watched)
+                        interrupt = [gui = std::weak_ptr<NativeGui>(native_gui_)] {
+                            if (const auto target = gui.lock())
+                                target->interrupt_wait();
+                        };
+                    const SocketIdleArmed socket_armed(socket_watched ? socket_watch : nullptr, std::move(interrupt));
+                    if (socket_armed.armed())
+                        pump_gui(memory, true, ticks);
+                    else
+                        pump_gui(memory, false);
+                }
+                if (socket_watched)
+                    socket_idle_attempts = 0;
+#else
+                const GuiWakeBridge::Armed armed(*gui_wake_bridge, wake_epoch, std::move(reads));
                 pump_gui(memory, true, ticks);
+#endif
             } else if (wake && external_wait) {
                 WakePollScope poll_measurement("pump_gui");
         pump_gui(memory, false);
@@ -4928,8 +5234,19 @@ void WindowsServices::schedule(GuestState &state, GuestMemory &memory, bool cont
             const auto until_deadline = next > runtime_.clock_ticks ? next - runtime_.clock_ticks : 0;
             const bool lazy = lazy_wait && !console_object_wait && power_notifications_.empty();
             const auto ticks = runtime_.host_clock ? std::min(until_deadline, lazy ? UINT64_C(500000) : external_poll_ticks) : UINT64_C(10000);
+#if defined(__APPLE__)
+            const bool socket_arm = lazy && socket_watched && ticks;
+            {
+                const SocketIdleArmed socket_armed(socket_arm ? socket_watch : nullptr);
+                if (socket_armed.armed() && ticks && (!wake || !wake->wait_for(wake_epoch, ticks * 100)))
+                    std::this_thread::sleep_for(std::chrono::nanoseconds(ticks * 100));
+            }
+            if (socket_arm)
+                socket_idle_attempts = 0;
+#else
             if (ticks && (!wake || !wake->wait_for(wake_epoch, ticks * 100)))
                 std::this_thread::sleep_for(std::chrono::nanoseconds(ticks * 100));
+#endif
             external_poll_ticks =
                 std::min(runtime_.host_clock ? external_wait_poll_limit() : UINT64_C(10000), external_poll_ticks * 2);
             if (!runtime_.host_clock) {

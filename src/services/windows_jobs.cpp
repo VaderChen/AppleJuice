@@ -27,14 +27,16 @@ struct JobState {
     // 宿主時鐘下，排程器與記憶體服務的共享 Job 輪詢依硬體時間限制頻率；
     // 本程序自己的 Job API 需要最新狀態時設定 immediate。
     std::uint64_t next_poll{},current_revision{};bool immediate{};
+    // 上次記入共享 Job 的本程序記憶體用量；沒有變化時完整輪詢放寬（見 poll_job_termination）。
+    std::uint64_t recorded_commit{UINT64_MAX},recorded_peak{};
 };
 std::optional<WindowsServices::ObjectMetadata> WindowsServices::job_object_metadata(std::uint64_t handle)const{
-    if(!jobs_)return {};const auto at=jobs_->handles.find(handle);if(at==jobs_->handles.end())return {};const auto identity=at->second.object->snapshot().identity;
+    if(!jobs_)return {};const auto at=jobs_->handles.find(handle);if(at==jobs_->handles.end())return {};const auto identity=at->second.object->identity();
     ObjectMetadata out;out.access=at->second.access;out.identity=identity;
     if(detail::object_metadata_counts_skipped)return out;
-    for(const auto& [h,item]:jobs_->handles){(void)h;if(item.object->snapshot().identity==identity)++out.handles;}
-    out.pointers=out.handles;if(jobs_->current && jobs_->current->snapshot().identity==identity)++out.pointers;
-    for(const auto& [h,item]:jobs_->associations){(void)h;if(item.observer->snapshot().identity==identity)++out.pointers;}return out;
+    for(const auto& [h,item]:jobs_->handles){(void)h;if(item.object->identity()==identity)++out.handles;}
+    out.pointers=out.handles;if(jobs_->current && jobs_->current->identity()==identity)++out.pointers;
+    for(const auto& [h,item]:jobs_->associations){(void)h;if(item.observer->identity()==identity)++out.pointers;}return out;
 }
 bool WindowsServices::job_handle(std::uint64_t handle)const{return jobs_ && jobs_->handles.contains(handle);}
 bool WindowsServices::export_job_handle(std::uint64_t handle,InheritedHandle& item)const{
@@ -56,7 +58,8 @@ std::uint32_t WindowsServices::job_security_location(std::uint64_t handle,std::u
     if(!jobs_ || !jobs_->handles.contains(handle))return 6;const auto& item=jobs_->handles.at(handle);if((item.access&needed)!=needed)return 5;
     native=item.object->descriptor();lock=item.object->lock_descriptor();return 0;
 }
-std::uint64_t WindowsServices::current_job_identity()const{return jobs_ && jobs_->current?jobs_->current->snapshot().identity:0;}
+// 視窗狀態每次發布都會帶上 Job 識別碼；這裡不可持跨程序鎖掃描成員（協調者在全停期間呼叫）。
+std::uint64_t WindowsServices::current_job_identity()const{return jobs_ && jobs_->current?jobs_->current->identity():0;}
 std::uint32_t WindowsServices::import_process_job(int descriptor){
     if(jobs_ && jobs_->current)return 50;
     const auto imported=import_shared_job(mapping_session(),descriptor,false);if(imported.error)return imported.error;
@@ -82,14 +85,14 @@ int WindowsServices::startup_job_descriptor(std::span<const std::uint64_t> handl
         selected=item.object;
     }
     if(!selected){error=87;return -1;}
-    if(inherited>=0 && jobs_->current->snapshot().identity!=selected->snapshot().identity){error=50;return -1;}
+    if(inherited>=0 && jobs_->current->identity()!=selected->identity()){error=50;return -1;}
     return selected->descriptor();
 }
-std::uint32_t WindowsServices::job_ui_restrictions()const{return jobs_ && jobs_->current?jobs_->current->snapshot().ui_restrictions:0;}
+std::uint32_t WindowsServices::job_ui_restrictions()const{return jobs_ && jobs_->current?jobs_->current->ui_restrictions():0;}
 std::shared_ptr<SharedJob> WindowsServices::job_atom_table()const{return (job_ui_restrictions()&0x20U)?jobs_->current:nullptr;}
 bool WindowsServices::allowed_gui_window(const SharedWindowInfo& window)const{
     if(window.process==process_id() || !jobs_ || !jobs_->current)return true;
-    const auto limits=jobs_->current->snapshot();return !(limits.ui_restrictions&1U) || window.job==limits.identity || jobs_->current->user_handle_granted(window.handle,window.process);
+    return !(jobs_->current->ui_restrictions()&1U) || window.job==jobs_->current->identity() || jobs_->current->user_handle_granted(window.handle,window.process);
 }
 void WindowsServices::record_job_exit(std::uint32_t code){if(jobs_ && jobs_->current)jobs_->current->record_exit_code(code);}
 void WindowsServices::poll_job_termination(GuestMemory& memory){
@@ -97,9 +100,15 @@ void WindowsServices::poll_job_termination(GuestMemory& memory){
     // 不加鎖比對到變更時立即完整輪詢；版本未變時，存活核對與記憶體記帳每 5 ms 一次即可，
     // 避免 JIT 每個時間片都付出這筆成本。virtual 時鐘維持每次輪詢以保持可重現。
     constexpr std::uint64_t job_poll_interval=50000;
-    bool throttled=false;
+    // 共享版本沒有變更、本程序的記憶體用量與上次記帳相差不到 1 MiB 時（閒置的程序），下一次完整輪詢放寬到 50 ms：每次完整輪詢
+    // 都要取 session 共用的跨程序鎖，成員多的 Job 閒置時每個成員各自反覆取鎖。每次完整輪詢仍記入
+    // 實際用量，誤差不累積；版本變更或用量變化達 1 MiB 就回到 5 ms，Job API 呼叫照常立即輪詢。成員異常結束的偵測最遲 50 ms
+    //（正常結束會遞增共享版本，立即輪詢）。X64ARM_JOB_IDLE_POLL_MS 調整，0 關閉。
+    static const std::uint64_t job_idle_poll_interval=[] {const auto* value=std::getenv("X64ARM_JOB_IDLE_POLL_MS");
+        return (value && *value?std::min<std::uint64_t>(std::strtoull(value,nullptr,10),1000):UINT64_C(50))*10000U;}();
+    bool throttled=false,changed=false;
     if(jobs_ && runtime_.host_clock && !jobs_->immediate){
-        bool changed=jobs_->current && jobs_->current->revision()!=jobs_->current_revision;
+        changed=jobs_->current && jobs_->current->revision()!=jobs_->current_revision;
         for(const auto& [handle,association]:jobs_->associations){(void)handle;if(!changed && association.observer->revision()!=association.revision)changed=true;}
         const auto now=detail::monotonic_ticks();
         if(!changed && now<jobs_->next_poll)throttled=true;else jobs_->next_poll=now+job_poll_interval;
@@ -114,11 +123,18 @@ void WindowsServices::poll_job_termination(GuestMemory& memory){
         if(const auto port=runtime_.completion_ports.find(association.port);port!=runtime_.completion_ports.end())for(const auto& notification:*notifications)port->second.packets.push_back({association.key,notification.pid,0,notification.message});
         ++it;
     }
-    if(jobs_ && jobs_->current && !throttled){jobs_->current_revision=jobs_->current->revision();const auto usage=memory.usage();const auto limits=jobs_->current->poll_member(usage.private_commit,usage.peak_private_commit);const bool die=bool(limits.flags&0x400U);
+    bool idle=jobs_ && !throttled && !changed && job_idle_poll_interval && runtime_.host_clock;
+    if(jobs_ && jobs_->current && !throttled){jobs_->current_revision=jobs_->current->revision();const auto usage=memory.usage();
+        const auto apart=[](std::uint64_t left,std::uint64_t right){return (left>right?left-right:right-left)>=UINT64_C(1048576);};
+        if(apart(usage.private_commit,jobs_->recorded_commit) || apart(usage.peak_private_commit,jobs_->recorded_peak))idle=false;
+        jobs_->recorded_commit=usage.private_commit;jobs_->recorded_peak=usage.peak_private_commit;
+        const auto limits=jobs_->current->poll_member(usage.private_commit,usage.peak_private_commit);const bool die=bool(limits.flags&0x400U);
         if(die && !jobs_->die_on_unhandled_exception)runtime_.error_mode|=2U;
         jobs_->die_on_unhandled_exception=die;
         memory.set_private_commit_limit(limits.process_memory_limit?limits.process_memory_limit:UINT64_MAX);
         if(!runtime_.job_exit_code)runtime_.job_exit_code=limits.termination_code;}
+    // 不是成員、只持有完成埠關聯的程序（建立 Job 的父程序）同樣放寬：每個關聯的通知讀取都要取跨程序鎖並掃描成員存活。
+    if(idle)jobs_->next_poll=std::max(jobs_->next_poll,detail::monotonic_ticks()+job_idle_poll_interval);
     if(!runtime_.job_exit_code)return;
     record_job_exit(*runtime_.job_exit_code);
     // 終止不執行 DLL/FLS 清理；由既有服務退出入口將客體碼送回父程序。
@@ -147,7 +163,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_job(GuestState& state,Guest
     if(symbol=="UserHandleGrantAccess"){
         const auto job=jobs_->handles.find(arg(1));const auto window=shared_gui_window(arg(0));
         if(job==jobs_->handles.end())fail(6);else if(!(job->second.access&2U))fail(5);else if(!window)fail(1400);
-        else if(current_job_identity()==job->second.object->snapshot().identity || window->job==job->second.object->snapshot().identity)fail(5);
+        else if(current_job_identity()==job->second.object->identity() || window->job==job->second.object->identity())fail(5);
         else {const auto error=job->second.object->grant_user_handle(window->handle,window->process,arg(2)!=0);if(error)fail(error);else result=1;}
     }else if(symbol.starts_with("CreateJobObject") || symbol.starts_with("OpenJobObject")){
         const bool create=symbol.starts_with("Create");const auto nameptr=arg(create?1:2);const auto rights=create?0x1f003fU:access_mask(u32(0));
@@ -174,7 +190,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_job(GuestState& state,Guest
         else if(arg(1) && !job_handle(arg(1)))fail(6);
         else if(arg(1) && !(jobs_->handles.at(arg(1)).access&4U))fail(5);
         else if(!arg(2))fail(87);
-        else {memory.check(GuestAddress{arg(2)},4,Access::Write);std::uint64_t identity=0;const auto error=remote_process_job(memory,pid,-1,identity);if(error)fail(error);else{memory.store(GuestAddress{arg(2)},32,identity && (!arg(1) || identity==jobs_->handles.at(arg(1)).object->snapshot().identity));result=1;}}
+        else {memory.check(GuestAddress{arg(2)},4,Access::Write);std::uint64_t identity=0;const auto error=remote_process_job(memory,pid,-1,identity);if(error)fail(error);else{memory.store(GuestAddress{arg(2)},32,identity && (!arg(1) || identity==jobs_->handles.at(arg(1)).object->identity()));result=1;}}
     }else {
         std::shared_ptr<SharedJob> object;std::uint32_t rights=0;
         if(symbol=="QueryInformationJobObject" && !arg(0)){object=jobs_->current;rights=4;}else if(const auto found=jobs_->handles.find(arg(0));found!=jobs_->handles.end()){object=found->second.object;rights=found->second.access;}

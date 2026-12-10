@@ -1,6 +1,7 @@
 #include "x64arm/raster_surface.hpp"
 #include "../../services/dwm_thumbnails.hpp"
 #include "../../services/gui_edit_word_break.hpp"
+#include "../../services/idle_cost.hpp"
 #include "x64arm/windows_gui.hpp"
 #include "x64arm/display_gamma.hpp"
 #include "gui_timing.hpp"
@@ -16,6 +17,12 @@
 #import <QuartzCore/CATransaction.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <WebKit/WebKit.h>
+// HIToolbox 的事件佇列查詢（AppKit 的事件也經過這個佇列；不引入整個 Carbon 標頭）。
+extern "C" {
+typedef struct OpaqueEventQueueRef* EventQueueRef;
+EventQueueRef GetMainEventQueue(void);
+unsigned long GetNumEventsInQueue(EventQueueRef);
+}
 namespace {
 // 僅診斷開啟時讀時鐘；記錄超過 5 ms 的原生輪詢階段，不改事件順序或等待期限。
 class NativeGuiPollTrace {
@@ -23,13 +30,14 @@ class NativeGuiPollTrace {
     const char* stage_;
     bool enabled_;
     Clock::time_point begin_{};
+    x64arm::idle_cost::Lap cost_; // X64ARM_TRACE_IDLE_COST：各階段累計耗時（見 idle_cost.hpp）
     static bool enabled() noexcept {
         static const bool value=[] {const auto* setting=std::getenv("X64ARM_TRACE_GUI_POLL");
             return setting && *setting && std::string_view(setting)!="0";}();
         return value;
     }
 public:
-    explicit NativeGuiPollTrace(const char* stage):stage_(stage),enabled_(enabled()) {
+    explicit NativeGuiPollTrace(const char* stage):stage_(stage),enabled_(enabled()),cost_("native",stage) {
         if(enabled_)begin_=Clock::now();
     }
     ~NativeGuiPollTrace() {
@@ -1759,6 +1767,8 @@ class CocoaGui final : public NativeGui, public DwmThumbnailPresenter {
     NSDate* graphics_snapshot_time_{};
     std::vector<GuiMessage> events_;
     bool prefetched_{};std::chrono::steady_clock::time_point prefetch_time_{};
+    // 非等待抽取的預檢狀態（見 poll_for_impl）：上次完整進 AppKit 取事件流程的時間、當時的工作階段輸入事件計數、互動期間的期限。
+    std::chrono::steady_clock::time_point full_drain_time_{},drain_active_until_{};std::uint32_t drain_input_count_{};
     NSView* __strong mouse_target_{};
     std::filesystem::path snapshot_;
     std::filesystem::path native_snapshot_directory_;
@@ -1865,7 +1875,7 @@ class CocoaGui final : public NativeGui, public DwmThumbnailPresenter {
                 // 分頁控制項的項目與版面矩形，供自動化點擊與診斷。
                 NSMutableArray* tabs=[NSMutableArray array];if(w.model.tab){const auto& t=*w.model.tab;for(std::size_t i=0;i<t.items.size();++i){const auto r=i<t.rectangles.size()?t.rectangles[i]:std::array<std::int32_t,4>{};[tabs addObject:@{@"text":nsstring(t.items[i].text),@"state":@(t.items[i].state),@"rect":@[@(r[0]),@(r[1]),@(r[2]),@(r[3])]}];}}
                 NSMutableDictionary* calendar=[NSMutableDictionary dictionary];if(w.model.calendar){const auto& c=*w.model.calendar;NSMutableArray* cells=[NSMutableArray array];for(const auto& cell:c.cells)[cells addObject:@{@"date":@[@(cell.date[0]),@(cell.date[1]),@(cell.date[3])],@"rect":@[@(cell.rect[0]),@(cell.rect[1]),@(cell.rect[2]),@(cell.rect[3])],@"text":nsstring(cell.text),@"selected":@(cell.selected),@"disabled":@(cell.disabled),@"action":@(cell.action),@"bold":@(cell.bold),@"row":@(cell.row),@"column":@(cell.column),@"calendar":@(cell.calendar),@"end":@[@(cell.end[0]),@(cell.end[1]),@(cell.end[3])]}];[calendar addEntriesFromDictionary:@{@"value":@[@(c.value[0]),@(c.value[1]),@(c.value[3]),@(c.value[4]),@(c.value[5]),@(c.value[6])],@"last":@[@(c.last[0]),@(c.last[1]),@(c.last[3])],@"none":@(c.none),@"open":@(c.open),@"month_window":@(c.month_window),@"calendar_count":@(c.calendar_count),@"view":@(c.view),@"border":@(c.border),@"cells":cells}];}
-                [entries addObject:@{@"handle":@(h),@"id":@(w.model.id),@"parent":@(w.model.parent),@"class":nsstring(w.model.class_name),@"control_class":nsstring(gui_control_class(w.model)),@"text":nsstring(w.model.title),@"visible":@(w.view.window.visible && !w.view.hidden),@"raster_surface":@(graphics_surfaces_.contains(h)),@"native_key":@(w.view.window.keyWindow),@"native_active":@(NSApp.active),@"native_owner_pid":@(::getpid()),@"native_window_number":@(w.view.window.windowNumber),@"native_level":@(w.native?w.native.level:0),@"native_screen_display":@([w.view.window.screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue]),@"native_sharing_type":@(w.view.window.sharingType),@"display_affinity":@(w.model.display_affinity),@"native_activation_allowed":@(interactive_activation_),@"native_pending_activation":@(pending_activation_),@"native_application_launched":@(application_launched_),@"enabled":@(w.model.enabled),@"x":@(w.model.x),@"y":@(w.model.y),@"width":@(w.model.width),@"height":@(w.model.height),@"style":@(w.model.style),@"ex_style":@(w.model.ex_style),@"check":@(w.model.check),@"selection":@(w.model.selection),@"items":items,@"columns":columns,@"native_columns":native_columns,@"native_frame":@[@(w.view.frame.origin.x),@(w.view.frame.origin.y),@(w.view.frame.size.width),@(w.view.frame.size.height)],@"header_visible":@(w.model.header && w.model.visible),@"toolbar":toolbar,@"native_buttons":native_buttons,@"native_tooltips":native_tooltips,@"native_edit_line_ranges":native_lines,@"native_edit_wrap":@(w.editor && w.editor.textContainer.widthTracksTextView),@"native_edit_font_size":@(w.editor.font.pointSize),@"image_count":@(w.model.list_icons.size()),@"native_tree_rows":@([w.control isKindOfClass:NSOutlineView.class]?[(NSOutlineView*)w.control numberOfRows]:0),@"menu_titles":menu_titles,@"icon":@(w.model.icon),@"status":status,@"drawing":drawing,@"calendar":calendar,@"tabs":tabs}];}
+                [entries addObject:@{@"handle":@(h),@"id":@(w.model.id),@"parent":@(w.model.parent),@"class":nsstring(w.model.class_name),@"control_class":nsstring(gui_control_class(w.model)),@"text":nsstring(w.model.title),@"visible":@(w.view.window.visible && !w.view.hidden),@"raster_surface":@(graphics_surfaces_.contains(h)),@"native_key":@(w.view.window.keyWindow),@"native_active":@(NSApp.active),@"native_owner_pid":@(::getpid()),@"native_window_number":@(w.view.window.windowNumber),@"native_level":@(w.native?w.native.level:0),@"native_screen_display":@([w.view.window.screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue]),@"native_sharing_type":@(w.view.window.sharingType),@"display_affinity":@(w.model.display_affinity),@"native_activation_allowed":@(interactive_activation_),@"native_pending_activation":@(pending_activation_),@"native_application_launched":@(application_launched_),@"enabled":@(w.model.enabled),@"x":@(w.model.x),@"y":@(w.model.y),@"width":@(w.model.width),@"height":@(w.model.height),@"style":@(w.model.style),@"ex_style":@(w.model.ex_style),@"check":@(w.model.check),@"selection":@(w.model.selection),@"items":items,@"columns":columns,@"native_columns":native_columns,@"native_title":w.native.title?:@"",@"native_frame":@[@(w.view.frame.origin.x),@(w.view.frame.origin.y),@(w.view.frame.size.width),@(w.view.frame.size.height)],@"header_visible":@(w.model.header && w.model.visible),@"toolbar":toolbar,@"native_buttons":native_buttons,@"native_tooltips":native_tooltips,@"native_edit_line_ranges":native_lines,@"native_edit_wrap":@(w.editor && w.editor.textContainer.widthTracksTextView),@"native_edit_font_size":@(w.editor.font.pointSize),@"image_count":@(w.model.list_icons.size()),@"native_tree_rows":@([w.control isKindOfClass:NSOutlineView.class]?[(NSOutlineView*)w.control numberOfRows]:0),@"menu_titles":menu_titles,@"icon":@(w.model.icon),@"status":status,@"drawing":drawing,@"calendar":calendar,@"tabs":tabs}];}
             NSData* data=[NSJSONSerialization dataWithJSONObject:@{@"windows":entries,@"actions":@(action_),@"automation_errors":automation_errors_,@"popups":popup_history_} options:NSJSONWritingPrettyPrinted error:nil];
             // 先寫暫存檔再 rename：讀取端仍看到完整內容，但不經 atomically:YES 的 fsync。
             // 自動化每個動作後都在主執行緒寫一次狀態，外接磁碟上 fsync 一次可達 100 ms 以上，會讓被操作的程式出現長幀。
@@ -2455,10 +2465,14 @@ public:
     std::uint32_t shell_open(const std::shared_ptr<HostFile>& file,std::string_view uri,const shell::Application& app) override {return shell::open(file,uri,app);}
     std::optional<shell::Application> shell_default_application(const std::shared_ptr<HostFile>& file,std::string_view uri) override {return shell::default_application(file,uri);}
     void show(std::uint64_t handle,bool visible) override {
-        @autoreleasepool {const auto f=windows_.find(handle);if(f==windows_.end())return;auto& w=f->second;w.model.visible=visible;
+        @autoreleasepool {const auto f=windows_.find(handle);if(f==windows_.end())return;auto& w=f->second;const bool unchanged=w.model.visible==visible;w.model.visible=visible;
             if(w.alias)return;
-            levels_dirty_=true;
             if(w.model.parent==gui_message_parent || offline_render_enabled())visible=false;
+            // 已隱藏的視窗再次被要求隱藏（有些程式閒置時仍週期性對隱藏視窗呼叫 ShowWindow(SW_HIDE)／SetWindowPos）：
+            // 原生視窗已不在畫面上、沒有掛在父視窗下也沒有縮到 Dock 時沒有可改的狀態。照做 orderOut 會讓 AppKit 在下一輪 run loop
+            // 重新排版並提交圖層，層級與診斷快照也跟著重做。
+            if(!visible && unchanged && (w.native?!w.native.visible && !w.native.miniaturized && !w.native.parentWindow:w.view.hidden && (!w.mdi_frame || w.mdi_frame.hidden)))return;
+            levels_dirty_=true;
             if(x64arm::gui_geometry_trace_enabled() && w.native)std::fprintf(stderr,"[gui-geometry] pid=%d hwnd=%llx op=show visible=%d native_visible=%d key=%d owner=%llx style=%x ex_style=%x\n",::getpid(),
                 static_cast<unsigned long long>(handle),visible?1:0,w.native.visible?1:0,w.native.keyWindow?1:0,static_cast<unsigned long long>(w.model.owner),w.model.style,w.model.ex_style);
             if(w.native){w.delegate.updating=YES;if(visible){
@@ -2477,7 +2491,17 @@ public:
         }
     }
     void present(std::uint64_t handle,const GuiWindow& model) override {
-        @autoreleasepool {const auto f=windows_.find(handle);if(f==windows_.end())return;auto& w=f->second;const auto old=w.model;w.model=model;if(w.alias)return;w.target.updating=YES;
+        @autoreleasepool {const auto f=windows_.find(handle);if(f==windows_.end())return;auto& w=f->second;
+            // 隱藏中的頂層視窗、模型與上次呈現完全相同（有些程式閒置時仍週期性對隱藏視窗呼叫 SetWindowPos／ShowWindow）：
+            // 沒有可套用的變更。照做會重設標題、分享類型、背景色並標記重繪，AppKit 在下一輪 run loop 重排標題列、
+            // 重畫圖層並向視窗伺服器提交交易。視窗顯示時模型的 visible 會改變，屆時走完整流程；原生幾何由委派
+            // 回寫 w.model，與服務端模型不一致時同樣走完整流程。X64ARM_GUI_PRESENT_HIDDEN_SKIP=0 恢復每次套用。
+            static const bool hidden_skip=[] {const auto* value=std::getenv("X64ARM_GUI_PRESENT_HIDDEN_SKIP");return !value || std::strcmp(value,"0")!=0;}();
+            if(hidden_skip && w.native && !w.alias && !model.visible && !w.native.visible && !w.native.miniaturized && w.model==model){
+                const x64arm::idle_cost::Lap skipped("native","present_hidden_same");return;
+            }
+            const x64arm::idle_cost::Lap cost("native","present");
+            const auto old=w.model;w.model=model;if(w.alias)return;w.target.updating=YES;
             if(w.native)w.native.sharingType=model.display_affinity?NSWindowSharingNone:NSWindowSharingReadOnly;
             if(w.native && model.display_affinity && !old.display_affinity)w.native.miniwindowImage=nil;
             if(!model.parent && !model.owner && model.application_icon!=dock_icon_ && (!model.application_icon.image.empty() || !model.application_icon.rgba.empty() || model.application_icon.system)){
@@ -3277,17 +3301,44 @@ public:
         // 已預先抽取且未超過 2 ms：直接回傳暫存事件，不再進 AppKit 事件迴圈；要等待或已過期則照常抽取（暫存事件一併回傳）。
         if(prefetched_){prefetched_=false;if(!wait && std::chrono::steady_clock::now()-prefetch_time_<std::chrono::milliseconds(2))return take_events(record_input);}
         @autoreleasepool {
+            // 非等待的抽取（協調者每毫秒一次）：AppKit 的取事件入口每次都要走訪全部視窗的手勢辨識器，視窗多的程式
+            // 閒置時這是協調者的固定成本。沒有跡象顯示有事件時改成只跑一輪 run loop——計時器、圖層提交、主佇列區塊照常
+            // 執行，其他執行緒投遞的事件（含 interrupt_wait 的喚醒事件）也在這一輪進事件佇列——不進 AppKit 的取事件與視窗更新
+            // 流程。以下任一成立就照常完整抽取：
+            //  - 事件佇列裡有事件；
+            //  - 工作階段或硬體的輸入事件計數有變化（實體滑鼠、鍵盤、捲動與一般合成輸入；視窗伺服器的事件要由 AppKit 的
+            //    取事件流程拉取，不會自己出現在佇列）；
+            //  - 最近 250 ms 內取到過事件（互動期間每次都完整抽取，延遲與原本相同）；
+            //  - 距上次完整抽取已滿 X64ARM_GUI_IDLE_DRAIN_US（預設 8000；0 為每次都完整抽取），涵蓋直接投遞給本程序、不計入
+            //    工作階段計數的事件與視窗伺服器通知，這類事件在閒置後的第一筆最多晚這段時間。
+            // 等待中的抽取不受影響。
+            static const auto idle_drain=[] {const auto* value=std::getenv("X64ARM_GUI_IDLE_DRAIN_US");
+                return std::chrono::microseconds(value && *value?std::min<unsigned long long>(std::strtoull(value,nullptr,10),100000ULL):8000ULL);}();
+            const auto input_count=CGEventSourceCounterForEventType(kCGEventSourceStateCombinedSessionState,kCGAnyInputEventType)+
+                CGEventSourceCounterForEventType(kCGEventSourceStateHIDSystemState,kCGAnyInputEventType);
+            bool drain=true;
+            if(!wait && idle_drain.count() && events_.empty() && input_count==drain_input_count_){
+                const auto now=std::chrono::steady_clock::now();
+                if(now>=drain_active_until_ && now-full_drain_time_<idle_drain){
+                    const NativeGuiPollTrace probe_trace("run_loop_probe");
+                    (void)CFRunLoopRunInMode(kCFRunLoopDefaultMode,0,true);
+                    drain=GetNumEventsInQueue(GetMainEventQueue())!=0;
+                }
+            }
+            if(drain){full_drain_time_=std::chrono::steady_clock::now();drain_input_count_=input_count;}
+            bool received=false;
             // 第一次最多等待呼叫者的期限；已有待送訊息時不再額外睡眠。
             // 依原順序排空一小批事件，避免每個按鍵／滑鼠事件都重做更新與渲染輪詢。
             auto batch_deadline=std::chrono::steady_clock::time_point::max();
-            for(unsigned count=0;count<64;++count){
+            for(unsigned count=0;drain && count<64;++count){
             NSEvent* event;
-            {const NativeGuiPollTrace event_trace("next_event");
+            {const NativeGuiPollTrace event_trace((count==0 && events_.empty() && wait)?"next_event_wait":"next_event");
                 event=[NSApp nextEventMatchingMask:NSEventMaskAny untilDate:(count==0 && events_.empty() && wait)?[NSDate dateWithTimeIntervalSinceNow:static_cast<double>(nanoseconds)*1e-9]:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES];}
             if(!event)break;
             if(!count)batch_deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(4);
             // interrupt_wait 的喚醒事件只結束本次等待；其餘事件照常以不等待的方式排空。
             if(event.type==NSEventTypeApplicationDefined && event.subtype==gui_wake_subtype)continue;
+            received=true;
             {const NativeGuiPollTrace dispatch_trace("dispatch_event");
                 const auto type=event.type;const bool keyboard=type==NSEventTypeKeyDown || type==NSEventTypeKeyUp || type==NSEventTypeFlagsChanged;
                 const bool mouse=type==NSEventTypeLeftMouseDown || type==NSEventTypeLeftMouseUp || type==NSEventTypeRightMouseDown || type==NSEventTypeRightMouseUp || type==NSEventTypeOtherMouseDown || type==NSEventTypeOtherMouseUp || type==NSEventTypeMouseMoved || type==NSEventTypeLeftMouseDragged || type==NSEventTypeRightMouseDragged || type==NSEventTypeOtherMouseDragged || type==NSEventTypeScrollWheel;
@@ -3334,7 +3385,8 @@ public:
             if(std::chrono::steady_clock::now()>=batch_deadline)break;
             }
             if(levels_dirty_){levels_dirty_=false;update_window_levels();}
-            {const NativeGuiPollTrace update_trace("update_windows");[NSApp updateWindows];}
+            if(received)drain_active_until_=std::chrono::steady_clock::now()+std::chrono::milliseconds(250);
+            if(drain){const NativeGuiPollTrace update_trace("update_windows");[NSApp updateWindows];}
             if(pending_activation_ && NSApp.active){
                 const auto handle=pending_activation_;pending_activation_=0;
                 const auto found=windows_.find(handle);
@@ -3365,7 +3417,7 @@ public:
                 }
                 capture_native_windows_async(native_snapshot_batch_,requests);
             }
-            if(wait || automation_live_path_ || (action_<automation_.count && [automation_[action_][@"nonblocking"] boolValue]))automate();
+            if(wait || automation_live_path_ || (action_<automation_.count && [automation_[action_][@"nonblocking"] boolValue])){const NativeGuiPollTrace automate_trace("automate");automate();}
             return take_events(record_input);
         }
     }

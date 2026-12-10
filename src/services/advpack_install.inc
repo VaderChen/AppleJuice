@@ -34,8 +34,151 @@ if(service.family=="advpack.dll"){
         std::uint32_t status=failed;if(entry)status=static_cast<std::uint32_t>(co_await service_callback::call_value(entry,{}));
         (void)co_await api("kernel32.dll","FreeLibrary",{module});co_return finish(status&0x80000000U?failed:0U);
     }
+    const auto from_win32=[&]{const auto error=last_error_;return !error?failed:error&0x80000000U?error:0x80070000U|(error&0xffffU);};
+    if(name.starts_with("AdvInstallFile")){
+        // (hwnd, lpszSourceDir, lpszSourceFile, lpszDestDir, lpszDestFile, dwFlags, dwReserved)：把來源檔複製到目的目錄；目的檔名省略時沿用來源檔名。
+        // 限制：直接複製並覆寫，不做版本比較，也不處理使用中檔案的延後取代（dwFlags 的 AIF_* 不解讀）。
+        const bool ansi=!wide;if(!call(1) || !call(2) || !call(3))co_return finish(e_invalidarg);
+        const auto directory=string_at(call(1),!ansi),file=string_at(call(2),!ansi),target_directory=string_at(call(3),!ansi);
+        const auto target_file=call(4)?string_at(call(4),!ansi):file;if(file.empty() || target_directory.empty())co_return finish(e_invalidarg);
+        const auto join=[](std::u16string base,const std::u16string& leaf){if(!base.empty() && base.back()!=u'\\' && base.back()!=u'/')base.push_back(u'\\');return base+leaf;};
+        (void)co_await api("kernel32.dll","CreateDirectoryW",{text(target_directory),0});
+        if(!static_cast<std::uint32_t>(co_await api("kernel32.dll","CopyFileW",{text(join(directory,file)),text(join(target_directory,target_file.empty()?file:target_file)),0})))co_return finish(from_win32());
+        co_return finish(0);
+    }
+    if(name.starts_with("AddDelBackupEntry") || name.starts_with("FileSaveMarkNotExist")){
+        // AddDelBackupEntry(lpcszFileList, lpcszBackupDir, lpcszBaseName, dwFlags)／FileSaveMarkNotExist(同前三個引數，等於 AADBE_ADD_ENTRY)。
+        // 檔案清單是以雙 NUL 結尾的字串序列。在〈備份目錄〉\〈基底名稱〉.ini 的 [backup] 區段，把每個檔案標為「原本不存在」
+        // （AADBE_ADD_ENTRY 1：值 "-1,0,0,0,0,0,-1"）或刪除該項（AADBE_DEL_ENTRY 2）。備份目錄省略時用 Windows 目錄。
+        const bool mark=name.starts_with("FileSaveMarkNotExist");const auto flags=mark?1U:static_cast<std::uint32_t>(call(3));
+        if(!call(0) || !call(2))co_return finish(mark?e_invalidarg:0U);
+        std::vector<std::u16string> files;
+        for(std::uint64_t at=call(0);files.size()<4096;){
+            const auto item=string_at(at,wide);if(item.empty())break;
+            at+=wide?(item.size()+1)*2:read_ansi(m,at,32768).size()+1;files.push_back(item);
+        }
+        auto directory=string_at(call(1),wide);
+        if(directory.empty()){const auto buffer=scratch(520);const auto length=static_cast<std::uint32_t>(co_await api("kernel32.dll","GetWindowsDirectoryW",{buffer,260}));if(!length || length>=260)co_return finish(failed);directory=read_utf16(m,GuestAddress{buffer},260);}
+        if(directory.back()!=u'\\' && directory.back()!=u'/')directory.push_back(u'\\');
+        const auto ini=text(directory+string_at(call(2),wide)+u".ini"),backup=text(u"backup"),absent=text(u"-1,0,0,0,0,0,-1");
+        (void)co_await api("kernel32.dll","SetFileAttributesW",{ini,0x80});
+        if(flags&3U)for(const auto& file:files)(void)co_await api("kernel32.dll","WritePrivateProfileStringW",{backup,text(file),flags&1U?absent:0,ini});
+        (void)co_await api("kernel32.dll","WritePrivateProfileStringW",{0,0,0,ini}); // 寫回快取
+        (void)co_await api("kernel32.dll","SetFileAttributesW",{ini,0x3}); // 唯讀＋隱藏
+        co_return finish(0);
+    }
+    if(name.starts_with("SetPerUserSecValues")){
+        // (PERUSERSECTION*｛szGUID[59], szDispName[128], szLocale[10], szStub[1040], szVersion[32], szCompID[128], DWORD dwIsInstalled, BOOL bRollback｝)：
+        // 在 HKLM\Software\Microsoft\Active Setup\Installed Components\〈GUID〉寫入每位使用者安裝存根的設定。限制：不處理 bRollback 的還原鍵。
+        if(!call(0))co_return finish(e_invalidarg);
+        const unsigned width=wide?2U:1U;const auto field=[&](unsigned at){return string_at(call(0)+std::uint64_t{at}*width,wide);};
+        const auto guid=field(0),display=field(59),locale=field(187),stub=field(197),version=field(1237),component=field(1269);
+        const auto installed=static_cast<std::uint32_t>(m.load(GuestAddress{call(0)+(wide?2796U:1400U)},32));
+        if(guid.empty())co_return finish(e_invalidarg);
+        const auto cell=scratch(16);
+        if(static_cast<std::uint32_t>(co_await api("advapi32.dll","RegCreateKeyExW",{x86_?0x80000002ULL:0xffffffff80000002ULL,
+            text(u"Software\\Microsoft\\Active Setup\\Installed Components\\"+guid),0,0,0,0xf003f,0,cell,0})))co_return finish(failed);
+        const auto key=m.load(GuestAddress{cell},bits);bool complete=true;
+        const auto set_text=[&](std::u16string_view value_name,const std::u16string& value)->std::pair<std::uint64_t,std::vector<std::uint64_t>>{
+            return {0,{key,value_name.empty()?0:text(value_name),0,1,text(value),(value.size()+1)*2}};};
+        for(const auto& [value_name,value]:std::initializer_list<std::pair<std::u16string_view,const std::u16string*>>{{u"",&display},{u"ComponentID",&component},{u"Locale",&locale},{u"StubPath",&stub},{u"Version",&version}}){
+            if(value->empty())continue;const auto arguments=set_text(value_name,*value).second;
+            if(static_cast<std::uint32_t>(co_await api("advapi32.dll","RegSetValueExW",{arguments[0],arguments[1],arguments[2],arguments[3],arguments[4],arguments[5]})))complete=false;
+        }
+        m.store(GuestAddress{cell+8},32,installed);
+        if(static_cast<std::uint32_t>(co_await api("advapi32.dll","RegSetValueExW",{key,text(u"IsInstalled"),0,4,cell+8,4})))complete=false;
+        (void)co_await api("advapi32.dll","RegCloseKey",{key});
+        co_return finish(complete?0U:failed);
+    }
+    if(name.starts_with("ExtractFiles")){
+        // (CabName, ExpandDir, Flags, FileList, LReserved, Reserved)：把 CAB 內的檔案解到目錄；FileList 是以冒號分隔的檔名（NULL 表示全部）。
+        // 解碼沿用 cabinet_archive.hpp（未壓縮與 MSZIP）。限制：不支援 LZX／Quantum 與跨卷檔案；Flags 不解讀；單一 CAB 上限 256 MiB。
+        if(!call(0) || !call(1))co_return finish(e_invalidarg);
+        const auto cabinet_path=string_at(call(0),wide),directory=string_at(call(1),wide);if(cabinet_path.empty() || directory.empty())co_return finish(e_invalidarg);
+        const auto lower=[](std::u16string value){for(auto& c:value)if(c>=u'A' && c<=u'Z')c=static_cast<char16_t>(c+32);return value;};
+        std::vector<std::u16string> wanted;
+        if(call(3)){std::u16string part;for(const auto c:string_at(call(3),wide)+u":"){if(c!=u':'){part.push_back(c);continue;}part=lower(trimmed(part));if(!part.empty())wanted.push_back(part);part.clear();}}
+        const auto mask=x86_?0xffffffffULL:~0ULL;
+        const auto source_file=co_await api("kernel32.dll","CreateFileW",{text(cabinet_path),0x80000000ULL,1,0,3,0,0});
+        if((source_file&mask)==mask)co_return finish(from_win32());
+        const auto length=static_cast<std::uint32_t>(co_await api("kernel32.dll","GetFileSize",{source_file,0}));
+        std::vector<std::uint8_t> image;std::uint32_t status=0;
+        if(length==0xffffffffU || length<36 || length>(256U<<20))status=failed;
+        else{
+            const auto buffer=scratch(length),count=scratch(4);
+            if(!static_cast<std::uint32_t>(co_await api("kernel32.dll","ReadFile",{source_file,buffer,length,count,0})) || m.load(GuestAddress{count},32)!=length)status=from_win32();
+            else{image.resize(length);m.read(GuestAddress{buffer},image);}
+        }
+        (void)co_await api("kernel32.dll","CloseHandle",{source_file});
+        if(status)co_return finish(status);
+        if(!cabinet::is_cabinet(image))co_return finish(failed);
+        const auto archive=cabinet::parse(image);if(!archive)co_return finish(failed);
+        (void)co_await api("kernel32.dll","CreateDirectoryW",{text(directory),0});
+        std::map<std::uint16_t,cabinet::Data> folders;
+        for(std::size_t index=0;index<archive->files.size();++index){
+            const auto& entry=archive->files[index];
+            auto relative=entry.attributes&0x80U?utf8_to_utf16_lossy(entry.name):ansi_to_utf16_lossy(entry.name);
+            for(auto& c:relative)if(c==u'/')c=u'\\';
+            if(!wanted.empty() && std::find(wanted.begin(),wanted.end(),lower(relative))==wanted.end())continue;
+            // 不允許離開目的目錄的路徑。
+            if(relative.empty() || relative.front()==u'\\' || relative.find(u':')!=relative.npos || relative==u".." || relative.starts_with(u"..\\") || relative.ends_with(u"\\..") || relative.find(u"\\..\\")!=relative.npos){status=failed;break;}
+            if(entry.folder>=0xfffdU){status=failed;break;}
+            auto found=folders.find(entry.folder);if(found==folders.end())found=folders.emplace(entry.folder,cabinet::folder_data(image,*archive,entry.folder)).first;
+            if(found->second.error || std::size_t{entry.offset}+entry.size>found->second.bytes.size()){status=failed;break;}
+            auto target=directory;if(target.back()!=u'\\' && target.back()!=u'/')target.push_back(u'\\');
+            for(std::size_t at=relative.find(u'\\');at!=relative.npos;at=relative.find(u'\\',at+1))(void)co_await api("kernel32.dll","CreateDirectoryW",{text(target+relative.substr(0,at)),0});
+            const auto output=co_await api("kernel32.dll","CreateFileW",{text(target+relative),0x40000000ULL,0,0,2,static_cast<std::uint64_t>(entry.attributes&0x27U),0});
+            if((output&mask)==mask){status=from_win32();break;}
+            bool written=true;
+            if(entry.size){
+                const auto buffer=scratch(entry.size),count=scratch(4);
+                m.write(GuestAddress{buffer},std::span(found->second.bytes.data()+entry.offset,entry.size));
+                written=static_cast<std::uint32_t>(co_await api("kernel32.dll","WriteFile",{output,buffer,entry.size,count,0})) && m.load(GuestAddress{count},32)==entry.size;
+                if(!written)status=from_win32();
+            }
+            if(written){
+                const auto times=scratch(16);
+                if(static_cast<std::uint32_t>(co_await api("kernel32.dll","DosDateTimeToFileTime",{entry.date,entry.time,times})) &&
+                   static_cast<std::uint32_t>(co_await api("kernel32.dll","LocalFileTimeToFileTime",{times,times+8})))(void)co_await api("kernel32.dll","SetFileTime",{output,0,0,times+8});
+            }
+            (void)co_await api("kernel32.dll","CloseHandle",{output});
+            if(!written)break;
+        }
+        co_return finish(status);
+    }
     std::u16string inf,section,source;std::uint64_t window=0,temporary=0;std::uint32_t install_flags=0x7ff;
-    if(name.starts_with("LaunchINFSection")){
+    if(name.starts_with("RunSetupCommand")){
+        // (hWnd, szCmdName, szInfSection, szDir, lpszTitle, HANDLE* phEXE, dwFlags, pvReserved)。RSC_FLAG_INF（1）：安裝 INF 區段，否則執行命令列。
+        if(!call(1) || !call(3))co_return finish(e_invalidarg);
+        const auto command=string_at(call(1),wide),directory=string_at(call(3),wide);window=call(0);
+        if(command.empty())co_return finish(e_invalidarg);
+        if(static_cast<std::uint32_t>(call(6))&1U){
+            inf=command;if(inf.find_first_of(u"\\/")==inf.npos && !directory.empty())inf=directory+u"\\"+inf;
+            section=string_at(call(2),wide);if(section.empty())section=u"DefaultInstall";source=directory;
+        }else{
+            // 執行檔：phEXE 非 NULL 時交回程序 handle 並回 S_ASYNCHRONOUS（0x401E8），否則等它結束。
+            const unsigned startup_size=x86_?68U:104U;const auto startup=scratch(startup_size),process=scratch(4*unit);
+            m.store(GuestAddress{startup},32,startup_size);
+            if(!static_cast<std::uint32_t>(co_await api("kernel32.dll","CreateProcessW",{0,text(command),0,0,0,0,0,directory.empty()?0:text(directory),startup,process})))co_return finish(from_win32());
+            const auto handle=m.load(GuestAddress{process},bits),thread=m.load(GuestAddress{process+unit},bits);
+            (void)co_await api("kernel32.dll","CloseHandle",{thread});
+            if(call(5)){m.check(GuestAddress{call(5)},unit,Access::Write);m.store(GuestAddress{call(5)},bits,handle);co_return finish(0x401e8U);}
+            (void)co_await api("kernel32.dll","WaitForSingleObject",{handle,0xffffffffULL});(void)co_await api("kernel32.dll","CloseHandle",{handle});
+            co_return finish(0);
+        }
+    }else if(name.starts_with("ExecuteCab")){
+        // (hwnd, CABINFO*｛pszCab, pszInf, pszSection, szSrcPath[MAX_PATH], dwFlags｝, pReserved)：指定 CAB 時先把 INF 解到來源路徑，再安裝指定區段（省略時為 DefaultInstall）。
+        // 限制：dwFlags 不解讀；INF 區段要複製的其他檔案不會自動從 CAB 取出（只解出 INF 本身）。
+        if(!call(1))co_return finish(e_invalidarg);const auto pointer=[&](unsigned index){return m.load(GuestAddress{call(1)+index*unit},bits);};
+        window=call(0);const auto cabinet_name=string_at(pointer(0),wide);inf=string_at(pointer(1),wide);section=string_at(pointer(2),wide);source=string_at(call(1)+3*unit,wide);
+        if(inf.empty())co_return finish(e_invalidarg);if(section.empty())section=u"DefaultInstall";
+        if(!cabinet_name.empty()){
+            if(source.empty())co_return finish(e_invalidarg);
+            const auto status=static_cast<std::uint32_t>(co_await api("advpack.dll","ExtractFilesW",{text(cabinet_name),text(source),0,text(inf),0,0}));
+            if(status)co_return finish(status);
+        }
+        if(inf.find_first_of(u"\\/")==inf.npos && !source.empty())inf=source+(source.back()==u'\\'?u"":u"\\")+inf;
+    }else if(name.starts_with("LaunchINFSection")){
         // (hWnd, hInst, cmdline, show)：「INF,區段,旗標[,重新開機]」；Ex 版為「INF,區段,CAB,旗標[,重新開機]」。區段省略時為 DefaultInstall。
         const bool extended=name.starts_with("LaunchINFSectionEx");const auto parts=fields(string_at(call(2),wide));window=call(0);
         if(parts.empty() || parts[0].empty())co_return finish(e_invalidarg);

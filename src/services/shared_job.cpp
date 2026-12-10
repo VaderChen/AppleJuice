@@ -1,4 +1,5 @@
 #include "named_object_file_name.hpp"
+#include "monotonic_clock.hpp"
 #include "x64arm/shared_job.hpp"
 #include "x64arm/shared_event.hpp"
 #include "x64arm/unicode.hpp"
@@ -39,6 +40,9 @@ struct JobHeader {
     std::array<JobNotification,1024> notifications{};
     // 控制狀態（限制、終止、成員、通知、完成埠）每次變更遞增；輪詢端不加鎖即可判斷是否需要完整掃描。
     std::uint64_t revision{};
+    // 最近一次由成員週期輪詢完成存活掃描的時間（100 ns 單調刻度，各程序同一時間軸）。
+    // 只能加在結構尾端：同一個 session 可能有不同版本的引擎共用這塊儲存，舊版忽略此欄、新版讀到 0 就照常掃描。
+    std::uint64_t member_sweep_ticks{};
 };
 static_assert(sizeof(JobHeader)<storage_size);
 std::string object_name(std::u16string_view name){return detail::named_object_file_name("section-",name);}
@@ -250,7 +254,7 @@ std::uint32_t SharedJob::set_limits(std::uint32_t flags,std::uint32_t active_lim
 std::uint32_t SharedJob::set_ui_restrictions(std::uint32_t flags){
 #if !defined(_WIN32)
     if(flags&~0xffU)return 87U;
-    SharedEventLock lock(storage_->directory);storage_->data->ui_restrictions=flags;touch(*storage_->data);return 0;
+    SharedEventLock lock(storage_->directory);std::atomic_ref(storage_->data->ui_restrictions).store(flags,std::memory_order_release);touch(*storage_->data);return 0;
 #else
     (void)flags;return 50;
 #endif
@@ -328,10 +332,29 @@ std::uint64_t SharedJob::revision() const noexcept{
     return 0;
 #endif
 }
+std::uint64_t SharedJob::identity() const noexcept{
+#if !defined(_WIN32)
+    return storage_->data->identity;
+#else
+    return 0;
+#endif
+}
+std::uint32_t SharedJob::ui_restrictions() const noexcept{
+#if !defined(_WIN32)
+    return std::atomic_ref(storage_->data->ui_restrictions).load(std::memory_order_acquire);
+#else
+    return 0;
+#endif
+}
 JobMemberPoll SharedJob::poll_member(std::uint64_t current,std::uint64_t peak){
     JobMemberPoll result;
 #if !defined(_WIN32)
-    SharedEventLock lock(storage_->directory);auto& data=*storage_->data;sweep(storage_->directory,data);
+    // 每個成員程序都以相同週期呼叫這裡；存活掃描要對每個擁有者與成員各做數次系統呼叫，而且全程持有
+    // session 共用的跨程序鎖。同一個 Job 由任一成員剛掃過就不重複掃描，掃描次數不再隨成員數倍增；
+    // 偵測成員異常結束的延遲仍是一個輪詢週期。Job API 呼叫需要的即時狀態仍各自完整掃描。
+    constexpr std::uint64_t member_sweep_interval=50000;
+    SharedEventLock lock(storage_->directory);auto& data=*storage_->data;
+    if(detail::monotonic_ticks()-data.member_sweep_ticks>=member_sweep_interval){sweep(storage_->directory,data);data.member_sweep_ticks=detail::monotonic_ticks();}
     result.flags=data.flags;result.process_memory_limit=data.process_memory_limit;
     result.termination_code=record_member_memory(data,current,peak);
 #else

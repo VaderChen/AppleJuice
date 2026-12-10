@@ -243,6 +243,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_wintab(GuestState& state,Gu
     const auto fail=[&](std::uint32_t error){last_error_=error;return done(0);};
     const bool wide=name.ends_with('W');
     try{
+        // 管理端（WTMgr*）供數位板控制台修改全系統設定、攔截封包：沙盒不提供管理控制代碼，WTMgrOpen 回 NULL，其餘以無效管理控制代碼的結果（0／FALSE）返回。
+        // WTConfig 沒有設定對話方塊可顯示（設定未變更，FALSE）；沒有可用的擴充，WTExtGet／WTExtSet 回 FALSE。
+        if(name.starts_with("WTMgr") || name=="WTConfig" || name=="WTExtGet" || name=="WTExtSet")return done(0);
         if(!pointer_input_)pointer_input_=std::make_shared<PointerInputState>();
         auto& bridge=*pointer_input_;
         const bool open=name.starts_with("WTOpen") || name=="WTRestore";

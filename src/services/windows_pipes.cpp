@@ -1,4 +1,5 @@
 #include "ansi_codepage.hpp"
+#include "idle_cost.hpp"
 #include "x64arm/windows_services.hpp"
 #include "remote_process_batch.hpp"
 #include "windows_file_copy.hpp"
@@ -353,6 +354,8 @@ void WindowsServices::poll_file_io(GuestMemory &memory, bool scheduler_poll) {
     for (auto &io : pending_file_io_) {
         if (io.done)
             continue;
+        static constexpr const char *kind_names[]{"connect", "read", "write", "transact", "flush", "lock", "directory", "comm_event", "copy", "provider_change"};
+        idle_cost::Lap cost("file_io", kind_names[static_cast<unsigned>(io.kind)]); // 診斷：依待命 I/O 種類累計
         const auto file = files_.find(io.handle);
         if (wake && !io.result.error && file != files_.end() && file->second.pipe) {
             if (io.attempted && io.result.pending && io.pipe_wake_epoch == epoch &&

@@ -40,8 +40,34 @@
 #include <unistd.h>
 
 #include "component_category_defaults.hpp"
+#include "platform_query_trace.hpp"
+#include "system_registry_defaults.hpp"
 namespace x64arm {
 #include "windows_registry_io.inc"
+namespace {
+// 平台查詢追蹤（X64ARM_TRACE_PLATFORM_QUERIES=1）：依 API 家族讀出子鍵／值名稱，連同已解析的機碼路徑與結果碼輸出一行。只讀取，讀不到就留空。
+void trace_registry_query(GuestMemory& memory,std::string_view symbol,const RegistryHandle* key,const std::function<std::uint64_t(unsigned)>& argument,std::uint32_t status){
+    if(symbol=="RegCloseKey")return;
+    const bool wide=symbol.ends_with("W");
+    const auto text=[&](std::uint64_t pointer)->std::string{
+        if(pointer<0x10000)return {};
+        try{return wide?utf16_to_utf8(read_utf16(memory,GuestAddress{pointer},520)):read_ansi(memory,pointer,520);}catch(const std::exception&){return "?";}
+    };
+    // 第二個引數是字串的家族：開啟／建立／刪除子鍵、查詢／設定／刪除值；下列 paired 家族的第三個引數是值名稱。
+    const bool paired=symbol.starts_with("RegGetValue") || symbol.starts_with("RegSetKeyValue") || symbol.starts_with("RegDeleteKeyValue");
+    const bool named=paired || symbol.starts_with("RegOpenKey") || symbol.starts_with("RegCreateKey") || symbol.starts_with("RegDeleteKey") || symbol.starts_with("RegDeleteValue") ||
+        symbol.starts_with("RegQueryValue") || symbol.starts_with("RegSetValue") || symbol.starts_with("RegDeleteTree");
+    std::string path;
+    if(key && !key->path.empty()){
+        // 路徑第一個字元可能是根鍵代碼（HKEY 低 8 位元）。
+        const auto first=key->path.front();
+        path=first<0x20?"<"+std::to_string(static_cast<unsigned>(first))+">"+utf16_to_utf8(std::u16string_view(key->path).substr(1)):utf16_to_utf8(key->path);
+    }
+    auto names=named?text(argument(1)):std::string{};
+    if(paired)names+=" | "+text(argument(2));
+    detail::platform_query("registry",symbol,path,names,status);
+}
+}
 void WindowsServices::set_registry_file(std::filesystem::path path) {
     registry_file_=std::move(path);
     if(registry_file_.empty() || !runtime_.network.external_io) return;
@@ -52,12 +78,19 @@ void WindowsServices::set_registry_file(std::filesystem::path path) {
     initialize_machine_time_zone();
     const bool install_components=!builtin_components_provisioned(runtime_.registry);
     const bool install_network=!network_registry_present(runtime_.registry);
-    if(!install_components && !install_network) return;
+    // 系統預設值（安裝位置、系統版本、機器識別碼）：既有沙箱的登錄檔缺少時在同一個交易內補上。
+    // 安裝紀錄（system components\system-defaults）只由這裡寫入：全新登錄檔時記憶體內已有預設值、沒有東西要補，
+    // 仍要提交一次，隨機產生的機器識別碼才會留在登錄檔內、之後每個程序讀到同一個。
+    const bool system_recorded=component_provisioned(runtime_.registry,u"system-defaults");
+    const bool install_system=!system_recorded || provision_system_registry(runtime_.registry,0,false);
+    if(!install_components && !install_network && !install_system) return;
     const auto before=runtime_.registry;
     try {
         if(install_components)provision_builtin_components(runtime_.registry);
         const bool network_changed=install_network && initialize_network_registry(runtime_.registry,*runtime_.network.configuration);
-        if(install_components || network_changed)
+        bool system_changed=install_system && provision_system_registry(runtime_.registry);
+        if(!system_recorded){registry_direct::put_value(runtime_.registry,std::u16string(system_components_key),u"system-defaults",4,{1,0,0,0},0);system_changed=true;}
+        if(install_components || network_changed || system_changed)
             if(transaction.commit()) runtime_.registry=before;
     } catch(...) {runtime_.registry=before;throw;}
 }
@@ -137,7 +170,20 @@ void WindowsServices::poll_registry_notifications(bool reload,std::u16string_vie
     bool compare_snapshots=!registry_io_busy_ && (!reload || registry_file_.empty());
     if(!registry_io_busy_ && reload && !registry_file_.empty()) {
         const auto now=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-        if(now>=registry_poll_time_+100){RegistryTransaction transaction(registry,registry_file_,&registry_store_cache_,true);if(transaction.error)return;restore_app_hives(registry);registry_poll_time_=now;compare_snapshots=true;}
+        if(now>=registry_poll_time_+100){RegistryTransaction transaction(registry,registry_file_,&registry_store_cache_,true);if(transaction.error)return;restore_app_hives(registry);registry_poll_time_=now;
+            // 重載後的內容與上次比對快照時是同一份登錄檔（已解析快取的檔案戳記相同）就不重比：比對要對每個監看走訪全部的鍵
+            //（有監看的程序每次輪詢都付這筆成本）。登錄檔只以原子取代更新，戳記相同即內容相同；本程序自己的變更由
+            // API 內的通知（mutation／filter）立即比對，不靠這裡。快取停用或不屬於這份狀態時照舊每次比對。
+            // X64ARM_REGISTRY_NOTIFY_STAMP=0 恢復每次比對。
+            static const bool stamp_check=[] {const auto* value=std::getenv("X64ARM_REGISTRY_NOTIFY_STAMP");return !value || std::string_view(value)!="0";}();
+            static thread_local const RegistryState* compared_registry{};
+            static thread_local std::array<std::uint64_t,7> compared_stamp{};
+            const auto& cache=registry_store_cache_;
+            const bool cached=cache.valid && cache.owner==&registry;
+            if(!stamp_check || !cached || compared_registry!=&registry || cache.stamp!=compared_stamp){
+                compare_snapshots=true;compared_registry=cached?&registry:nullptr;compared_stamp=cache.stamp;
+            }
+        }
     }
     // 交易重載／變更與 API 內明確通知仍完整比對。只有背景輪詢、同一份狀態且世代未變時，
     // 才沿用上次確認的鍵存在性；關閉 handle、路徑替換、執行緒退出及待發布 IOSB 每次都檢查。
@@ -517,7 +563,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,
     const auto& finish_transaction=done;
     const auto operation=[&](std::string_view symbol,std::span<const std::uint64_t> supplied)->std::optional<std::uint32_t>{
     const auto arg=[&](unsigned i){return supplied.empty()?caller(i):supplied[i];};
-    const auto done=[&](std::uint32_t status){return batch?std::optional{status}:finish_transaction(status);};
+    const RegistryHandle* traced_key=nullptr; // 平台查詢追蹤用：已解析的機碼。
+    const auto done=[&](std::uint32_t status){
+        if(detail::platform_query_trace())trace_registry_query(memory,symbol,traced_key,[&](unsigned i){return arg(i);},status);
+        return batch?std::optional{status}:finish_transaction(status);};
     const bool legacy_set=symbol=="RegSetValueA" || symbol=="RegSetValueW";
     const bool set_key_value=legacy_set || symbol.starts_with("RegSetKeyValue"),delete_key_value=symbol.starts_with("RegDeleteKeyValue");
     const bool key_value=set_key_value || delete_key_value;
@@ -546,6 +595,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,
     else {
         const auto found=registry.handles.find(arg(0));if(found==registry.handles.end())return done(6);handle=found->second;
     }
+    traced_key=&handle;
     if(symbol=="RegCloseKey"){
         if(!predefined){
             close_registry_ktm(arg(0));

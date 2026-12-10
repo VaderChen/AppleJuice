@@ -17,13 +17,17 @@ struct ProgramCompatibility {
     unsigned smc_rate{};         // 熱自修改頁門檻（X64ARM_AOT_SMC_RATE，每秒影響轉譯的寫入次數；0＝核心預設 64；明確設定環境變數時以設定為準）
     unsigned gpu_vendor{};       // 回報的顯示卡廠商編號（X64ARM_GPU_VENDOR_ID；0＝不改，回報 Apple 0x106B；明確設定環境變數時以設定為準）
     std::string_view gpu_driver_version{}; // 與 gpu_vendor 一起回報的驅動版本 "a.b.c.d"（X64ARM_GPU_DRIVER_VERSION；空＝本引擎的版本）
+    std::string_view guest_environment{};  // 加入程序初始環境的變數 "NAME=VALUE"（多筆以 \n 分隔；經 X64ARM_GUEST_ENVIRONMENT 傳入，見 services/guest_environment_request.hpp；明確設定的同名變數優先）
 };
 inline constexpr ProgramCompatibility program_compatibility[]{
     // Forza Horizon 6：邏輯處理器少於 5 個即顯示 FH101 並只能結束。6 個 vCPU 的協調（全停）成本過高，
     // 因此只對 FH6 改以 4 個 vCPU 模擬 6 個邏輯處理器（2 核 × 2 SMT＋2 核 × 1），不改變回報的處理器身分。
     // 保護層逐頁、每秒只改寫數次已轉譯的遊戲函式入口（分散數千頁），預設門檻 64 永遠達不到熱頁，每次寫入都全體靜止撤銷；
     // 門檻 2 時開機期間的全體靜止次數約降為十分之一以下。
-    {"forzahorizon6.exe", 4, 6, 2},
+    // 遊戲要求已安裝的 Microsoft Gaming Services（版本取自登錄 HKLM\Software\Microsoft\GamingServices），沒有時在標題顯示
+    //「Invalid Gaming Services Detected」無法繼續；遊戲本身支援的另一條路徑是 Steam Deck：ISteamUtils::IsSteamRunningOnSteamDeck()
+    //（steamclient64.dll 讀程序環境變數 SteamDeck）為真時略過該檢查、存檔改用行程內上傳。因此只對 FH6 加上這個環境變數。
+    {"forzahorizon6.exe", 4, 6, 2, 0, {}, "SteamDeck=1"},
     // Steam 的 Chromium（CEF）在 Windows 上只對名單內的顯示卡廠商開啟 GPU 柵格化；回報 Apple（0x106B）時整個介面
     // 改在 CPU 柵格化後逐塊上傳，影片也走不到可用的上傳路徑（商店預告片顯示成全白），已影響正常使用。
     // 因此只對這支程式改報 AMD 的廠商編號，其子程序（GPU／renderer 程序）沿用；其他程式看到的顯示卡不變。

@@ -1,17 +1,38 @@
 // WinHTTP 的選項直接更新共用傳輸狀態；子 handle 在建立時取得快照。
 const bool setting=symbol=="WinHttpSetOption";const auto option=d(1);
+// 不走共用緩衝區驗證的選項（session／request，WinHTTP handle）：
+//   47 CLIENT_CERT_CONTEXT（只能設定，request）：緩衝區 NULL、長度 0 即 WINHTTP_NO_CLIENT_CERT_CONTEXT——伺服器要求用戶端憑證時不提供、
+//      照常繼續，與傳輸層不帶用戶端憑證的行為一致。指定憑證需要把沙箱憑證的私鑰交給 TLS 傳輸，尚未提供。
+//   133 ENABLE_HTTP_PROTOCOL（HTTP2=1、HTTP3=2）、140 IPV6_FAST_FALLBACK（BOOL）：只能設定。兩者都是「允許」而非要求：
+//      傳輸層固定以 HTTP/1.1 送出並由 libcurl 並行嘗試 IPv6／IPv4，設定只驗證參數。
+//   94 CLIENT_CERT_ISSUER_LIST（只能查詢）：只在請求以 ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED 失敗後有效，本實作不會進入該狀態。
+if(option==47 || option==94 || option==133 || option==140){
+    if(object.inet)throw HttpError{12018};
+    if(option==47 || option==94)require(HttpHandle::Kind::Request);
+    else if(object.kind!=HttpHandle::Kind::Session && object.kind!=HttpHandle::Kind::Request)throw HttpError{12018};
+    if(option==94){if(setting)throw HttpError{12011};throw HttpError{12019};}
+    if(!setting)throw HttpError{12009};
+    if(option==47){
+        if(object.sent)throw HttpError{12019};
+        if(arg(2) || d(3)){if(!arg(2) || d(3)<(x86_?20U:40U))throw HttpError{122};throw HttpError{50};}
+    }else{
+        if(!arg(2))throw HttpError{87};if(d(3)!=4)throw HttpError{122};
+        const auto value=memory.load(GuestAddress{arg(2)},32);
+        if(option==133 && (value&~3U))throw HttpError{87};
+    }
+}else{
 const bool timeout=option==2 || option==3 || option==5 || option==6;
 const unsigned timeout_index=option==2?0:option==3?1:option==5?2:3;
-const bool string=option==41 || (option>=0x1000 && option<=0x1003);
+// 34 WINHTTP_OPTION_URL（唯讀，request）：請求的完整 URL；收到回應後是重新導向後的最終 URL。
+const bool string=option==34 || option==41 || (option>=0x1000 && option<=0x1003);
 const bool pointer=option==1 || option==21 || option==45;
-const bool readonly=option==1 || option==9 || option==21;
-if(!timeout && !string && !pointer && option!=9 && option!=31 && option!=38 && option!=63 && option!=84 && option!=88 && option!=89 && option!=118 &&
-   option!=114 && option!=115 && option!=116 && option!=122 && option!=123)throw HttpError{12009};
+const bool readonly=option==1 || option==9 || option==21 || option==34;
+if(!winhttp_handle_option(option))throw HttpError{12009};
 if(object.inet)throw HttpError{12018};
 // WebSocket handle 只接受 context、關閉等待與保活間隔；其他 WebSocket 選項須在升級前設定於 session／request。
 if(!readonly && option!=45 && object.kind!=HttpHandle::Kind::Session && object.kind!=HttpHandle::Kind::Request &&
    !(object.kind==HttpHandle::Kind::WebSocket && (option==115 || option==116)))throw HttpError{12018};
-if(option==31 || option==63 || option==114 || (option>=0x1000 && option<=0x1003))require(HttpHandle::Kind::Request);
+if(option==31 || option==34 || option==63 || option==114 || (option>=0x1000 && option<=0x1003))require(HttpHandle::Kind::Request);
 // WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET：只能設定、不帶緩衝區，須在送出請求前；查詢視為無效選項。
 if(option==114){if(!setting)throw HttpError{12009};if(object.pending || object.sent)throw HttpError{12019};object.input.websocket=true;}
 else {
@@ -64,6 +85,12 @@ if(setting){
         else if(option==84){
             // curl 以最小／最大版本表達協定集合；不擴大不連續集合或接受無法提供的 SSL2/3。
             if(!value || (value&~0x2a80U))throw HttpError{87};
+            // 以 WINHTTP_FLAG_SECURE_DEFAULTS 建立的 session（含其子 handle）不能啟用 TLS 1.2 之前的版本：ERROR_ACCESS_DENIED。
+            if(value&0x280U){
+                auto root=arg(0);
+                for(auto at=handles.find(root);at!=handles.end() && at->second.parent;at=handles.find(root))root=at->second.parent;
+                if(secure_default_sessions().contains(root))throw HttpError{5};
+            }
             constexpr unsigned protocols[]{0x80,0x200,0x800,0x2000};bool begun=false,gap=false;
             for(auto flag:protocols){if(value&flag){if(gap)throw HttpError{50};begun=true;}else if(begun)gap=true;}
             object.input.secure_protocols=static_cast<std::uint32_t>(value);
@@ -72,7 +99,8 @@ if(setting){
 }else{
     if(!arg(3))throw HttpError{87};const auto capacity=memory.load(GuestAddress{arg(3)},32);memory.check(GuestAddress{arg(3)},4,Access::Write);
     std::vector<std::uint8_t> bytes;
-    if(string){const auto& value=option==41?object.agent:option==0x1000?object.input.username:option==0x1001?object.input.password:option==0x1002?object.input.proxy_username:object.input.proxy_password;
+    if(option==34)bytes=utf16_bytes(utf8_to_utf16(object.received && !object.response.effective_url.empty()?object.response.effective_url:object.input.url));
+    else if(string){const auto& value=option==41?object.agent:option==0x1000?object.input.username:option==0x1001?object.input.password:option==0x1002?object.input.proxy_username:object.input.proxy_password;
         bytes=utf16_bytes(option==41?wide_latin(value):utf8_to_utf16(value));}
     else if(option==38)bytes.resize(unit*3);
     else{
@@ -96,6 +124,7 @@ if(setting){
         bytes[0]=proxy?3:1;for(unsigned i=0;i<unit;++i){bytes[unit+i]=static_cast<std::uint8_t>(proxy>>(i*8));bytes[unit*2+i]=static_cast<std::uint8_t>(bypass>>(i*8));}
     }
     memory.write(GuestAddress{arg(2)},bytes);memory.store(GuestAddress{arg(3)},32,bytes.size()-(string?2U:0U));
+}
 }
 }
 result=1;

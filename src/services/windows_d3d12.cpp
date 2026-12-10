@@ -1978,7 +1978,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                             const auto pixels=producer.graphics_read(view);
                             std::ofstream out(std::filesystem::path(dump)/("present-"+std::to_string(n)+".raw"),std::ios::binary);
                             out.write(reinterpret_cast<const char*>(pixels.data()),static_cast<std::streamsize>(pixels.size()));
-                            std::fprintf(stderr,"[d3d12] present dump %u bytes=%zu\n",n,pixels.size());
+                            // 原始像素的位元組順序依交換鏈格式（28 為 R、G、B、A；87 為 B、G、R、A；24 為 10:10:10:2）：另存寬、高與 DXGI 格式供轉檔工具判讀。
+                            if(view.resource){
+                                const auto& desc=view.resource->desc;
+                                std::ofstream(std::filesystem::path(dump)/("present-"+std::to_string(n)+".raw.txt"))<<desc.width<<' '<<desc.height<<' '<<desc.format<<'\n';
+                                std::fprintf(stderr,"[d3d12] present dump %u bytes=%zu width=%u height=%u format=%u\n",n,pixels.size(),desc.width,desc.height,desc.format);
+                            }else std::fprintf(stderr,"[d3d12] present dump %u bytes=%zu\n",n,pixels.size());
                         }catch(const std::exception& error){std::fprintf(stderr,"[d3d12] present dump 失敗：%s\n",error.what());}
                     }
                 }

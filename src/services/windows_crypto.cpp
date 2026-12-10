@@ -38,7 +38,7 @@ constexpr unsigned object_length=256;
 #include "windows_clr_hash.inc"
 std::span<const WindowsServiceDescriptor> crypto_service_descriptors() {
     static constexpr WindowsServiceDescriptor table[]{
-#define RSA_CSP(name,count,target,context,key,other_key,hash) {"rsaenh.dll",#name,count},{"rsabase.dll",#name,count},
+#define RSA_CSP(name,count,target,context,key,other_key,hash) {"rsaenh.dll",#name,count},{"rsabase.dll",#name,count},{"dssenh.dll",#name,count},
 #include "rsa_csp_exports.inc"
 #undef RSA_CSP
         {"crypt32.dll","CryptHashCertificate",7},{"crypt32.dll","CryptHashCertificate2",7},
@@ -102,7 +102,7 @@ std::span<const WindowsServiceDescriptor> crypto_service_descriptors() {
         {"ncrypt.dll","NCryptSetProperty",5},{"ncrypt.dll","NCryptGetProperty",6},
         {"ncrypt.dll","NCryptIsKeyHandle",1},{"ncrypt.dll","NCryptIsAlgSupported",3},{"ncrypt.dll","NCryptEnumAlgorithms",5,0,0,0x12},{"ncrypt.dll","NCryptEnumKeys",5,0,0,0x10},{"ncrypt.dll","NCryptFreeBuffer",1},
         {"ncrypt.dll","NCryptSignHash",8},{"ncrypt.dll","NCryptVerifySignature",7},
-        {"ncrypt.dll","NCryptEncrypt",8},{"ncrypt.dll","NCryptDecrypt",8},
+        {"ncrypt.dll","NCryptEncrypt",8},{"ncrypt.dll","NCryptDecrypt",8},{"ncrypt.dll","NCryptSecretAgreement",4},{"ncrypt.dll","NCryptKeyDerivation",6},
         {"imagehlp.dll","ImageAddCertificate",3},{"imagehlp.dll","ImageEnumerateCertificates",5},
         {"imagehlp.dll","ImageRemoveCertificate",2},{"imagehlp.dll","ImageGetCertificateData",4},
         {"imagehlp.dll","ImageGetCertificateHeader",3},
@@ -179,7 +179,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_crypto(GuestState& state,Gu
     // CNG 雜湊狀態與 worker 本地路徑（cng_hash_worker_call）共用；巢狀服務會重入，故用遞迴鎖。
     const std::lock_guard crypto_lock(detail::crypto_state_mutex());
     const WindowsCall arg(state,memory,service);const auto symbol=service.symbol;
-    if(service.family=="rsaenh.dll" || service.family=="rsabase.dll"){
+    // dssenh（DSS／Diffie-Hellman 提供者）共用同一組 CP* 入口。限制：引擎沒有 DSS 提供者型別（3／13），
+    // CPAcquireContext 回 NTE_BAD_PROV_TYPE，其餘入口因提供者控制代碼無效回 NTE_BAD_UID。
+    if(service.family=="rsaenh.dll" || service.family=="rsabase.dll" || service.family=="dssenh.dll"){
         const auto finish=[&](std::uint64_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
         const auto fail=[&](std::uint32_t error){last_error_=error;return finish(0);};
         if(symbol=="CPAcquireContext"){
@@ -190,8 +192,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_crypto(GuestState& state,Gu
             memory.check(GuestAddress{arg(0)},unit,Access::Write);
             const auto version=memory.load(GuestAddress{table},32);
             if(version<1 || version>3)return fail(0x80090007U);
-            const auto type=version>=2?static_cast<std::uint32_t>(memory.load(GuestAddress{table+3*unit},32)):1U;
-            const auto* provider=legacy_crypto::provider(type);
+            const auto type=version>=2?static_cast<std::uint32_t>(memory.load(GuestAddress{table+3*unit},32)):service.family=="dssenh.dll"?3U:1U;
+            const auto* provider=service.family=="dssenh.dll" && type!=3 && type!=13?nullptr:legacy_crypto::provider(type);
             if(!provider)return fail(0x80090014U);
             const auto name=version>=3?memory.load(GuestAddress{table+6*unit},bits):0;
             std::string provider_name=type==1 && service.family=="rsabase.dll"?

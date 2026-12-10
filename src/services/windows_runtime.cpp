@@ -4,6 +4,8 @@
 #include "windows_callback_stack.hpp"
 #include "windows_thread_segments.hpp"
 #include "component_category_defaults.hpp"
+#include "system_registry_defaults.hpp"
+#include "guest_environment_request.hpp"
 #include "x64arm/windows_services.hpp"
 #include "kernel_identity_layout.h"
 #include "windows_api_set_namespace.hpp"
@@ -1080,37 +1082,13 @@ void WindowsServices::initialize_runtime(GuestMemory& memory, std::u16string_vie
     // 資料匯出可在第一次時間 API 呼叫前由 IAT 直接讀取。
     initialize_crt_timezone_names(memory);
     // 程序看到的是一致的 Windows 安裝位置；宿主路徑只由 filesystem 映射決定。
-    runtime_.environment=guest_default_environment(true);runtime_.crt_environment=runtime_.environment;
+    runtime_.environment=guest_default_environment(true);
+    // 啟動端指定的環境變數（guest_environment_request.hpp）：由宿主直接啟動的程序以指定值為準。
+    (void)detail::add_requested_guest_environment(runtime_.environment,true);
+    runtime_.crt_environment=runtime_.environment;
     rebuild_crt_environment(memory,GuestState{});
-    // 標準安裝位置：64 位元與 WOW64（Wow6432Node）兩個檢視都提供完整的 ProgramFiles／CommonFiles 值。
-    // Inno Setup 等安裝程式以 KEY_WOW64_64KEY 讀 CommonFilesDir，缺少時直接以內部錯誤中止。
-    // 兩個檢視沿用本沙箱 x86 程序看到的同一組路徑（%ProgramFiles%、CSIDL_PROGRAM_FILES 與之一致）。
-    // 既有值保留使用者或安裝程式的修改；ProgramFilesDir／ProgramW6432Dir 維持原本每次重設的行為。
-    for(const auto* view:{u"",u"\\wow6432node"}) {
-        std::u16string key(1,2);runtime_.registry.keys.try_emplace(key);
-        key+=u"\\software";runtime_.registry.keys.try_emplace(key);
-        key+=view;runtime_.registry.keys.try_emplace(key);
-        for(const auto* part:{u"microsoft",u"windows",u"currentversion"}) {key+=u'\\';key+=part;runtime_.registry.keys.try_emplace(key);}
-        auto& values=runtime_.registry.keys[key];
-        const auto store=[&](std::u16string_view display,std::uint32_t type,std::u16string_view text,bool reset) {
-            std::u16string name(display);for(auto& c:name)if(c>=u'A' && c<=u'Z')c=static_cast<char16_t>(c+32);
-            auto data=utf16_bytes(text);
-            const auto found=values.find(name);
-            if(found!=values.end()){if(!reset)return;runtime_.registry.bytes-=std::min<std::uint64_t>(runtime_.registry.bytes,found->second.bytes.size());}
-            else ++runtime_.registry.values;
-            runtime_.registry.bytes+=data.size();values[name]={type,std::move(data),std::u16string(display)};
-        };
-        for(const auto* name:{u"ProgramFilesDir",u"ProgramW6432Dir"})store(name,1,u"C:\\Program Files",true);
-        store(u"ProgramFilesDir (x86)",1,u"C:\\Program Files (x86)",false);
-        store(u"CommonFilesDir",1,u"C:\\Program Files\\Common Files",false);
-        store(u"CommonW6432Dir",1,u"C:\\Program Files\\Common Files",false);
-        store(u"CommonFilesDir (x86)",1,u"C:\\Program Files (x86)\\Common Files",false);
-        store(u"ProgramFilesPath",2,u"%ProgramFiles%",false);
-    }
-    // HKLM\Software\Microsoft\Windows NT\CurrentVersion\Fonts 是 32／64 位元共用的標準機碼（見 registry_view），
-    // 安裝程式註冊字型時以 KEY_SET_VALUE 開啟；機碼不存在會讓字型安裝整批中止並回復。
-    {std::u16string key(1,2);runtime_.registry.keys.try_emplace(key);
-        for(const auto* part:{u"software",u"microsoft",u"windows nt",u"currentversion",u"fonts"}){key+=u'\\';key+=part;runtime_.registry.keys.try_emplace(key);}}
+    // 標準安裝位置、系統版本與機器識別碼：與既有沙箱登錄檔共用同一份佈建（system_registry_defaults.hpp）。
+    (void)provision_system_registry(runtime_.registry,0,true,true);
     if(!builtin_components_provisioned(runtime_.registry))provision_builtin_components(runtime_.registry);
     {startup_profile::Scope network("services","network_configuration",true);
         if(runtime_.network.external_io && !runtime_.network.configuration->captured)

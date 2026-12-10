@@ -459,7 +459,7 @@ std::span<const WindowsServiceDescriptor> certificate_service_descriptors(){
         {"crypt32.dll","CertSerializeCertificateStoreElement",4},{"crypt32.dll","CertSerializeCRLStoreElement",4},{"crypt32.dll","CertAddSerializedElementToStore",8},
         {"crypt32.dll","CertAddEncodedCertificateToSystemStoreA",3},{"crypt32.dll","CertAddEncodedCertificateToSystemStoreW",3},{"crypt32.dll","CertEnumSystemStore",4},
         {"crypt32.dll","CertEnumPhysicalStore",4},{"crypt32.dll","CertRegisterPhysicalStore",5},{"crypt32.dll","CertUnregisterPhysicalStore",3},{"crypt32.dll","CertRegisterSystemStore",4},{"crypt32.dll","CertUnregisterSystemStore",2},
-        {"crypt32.dll","CryptMsgOpenToEncode",6},{"crypt32.dll","CryptMsgControl",4},{"crypt32.dll","CryptSignMessage",7},{"crypt32.dll","CryptVerifyMessageSignature",7},
+        {"crypt32.dll","CryptMsgOpenToEncode",6},{"crypt32.dll","CryptEncryptMessage",7,0,0,0x12},{"crypt32.dll","CryptDecryptMessage",6,0,0,4},{"crypt32.dll","CryptMsgControl",4},{"crypt32.dll","CryptSignMessage",7},{"crypt32.dll","CryptVerifyMessageSignature",7},
         {"crypt32.dll","CryptMsgSignCTL",7,0,0,0x15},{"crypt32.dll","CryptMsgEncodeAndSignCTL",6,0,0,0x9},
         {"crypt32.dll","CertCreateCTLContext",3,0,0,5},{"crypt32.dll","CertDuplicateCTLContext",1},
         {"crypt32.dll","CertAddCTLContextToStore",4,0,0,4},{"crypt32.dll","CertAddEncodedCTLToStore",6,0,0,0x1a},

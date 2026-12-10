@@ -276,7 +276,8 @@ std::span<const WindowsServiceDescriptor> pdh_service_descriptors(){
         {"pdh.dll","PdhExpandCounterPathA",3},{"pdh.dll","PdhExpandCounterPathW",3},{"pdh.dll","PdhValidatePathExA",2},{"pdh.dll","PdhValidatePathExW",2},
         {"pdh.dll","PdhGetCounterInfoA",4,0,0,0x2},{"pdh.dll","PdhGetCounterInfoW",4,0,0,0x2},{"pdh.dll","PdhSetCounterScaleFactor",2},{"pdh.dll","PdhGetCounterTimeBase",2},
         {"pdh.dll","PdhGetRawCounterArrayA",4},{"pdh.dll","PdhGetRawCounterArrayW",4},{"pdh.dll","PdhCalculateCounterFromRawValue",5},
-        {"pdh.dll","PdhGetDllVersion",1},{"pdh.dll","PdhSetDefaultRealTimeDataSource",1},{"pdh.dll","PdhVbAddCounter",3},{"pdh.dll","PdhVbGetDoubleCounterValue",2}
+        {"pdh.dll","PdhGetDllVersion",1},{"pdh.dll","PdhSetDefaultRealTimeDataSource",1},{"pdh.dll","PdhVbAddCounter",3},{"pdh.dll","PdhVbGetDoubleCounterValue",2},
+        {"pdh.dll","PdhOpenQueryH",3},{"pdh.dll","PdhIsRealTimeQuery",1},{"pdh.dll","PdhSetQueryTimeRange",2},{"pdh.dll","PdhGetDataSourceTimeRangeA",4},{"pdh.dll","PdhGetDataSourceTimeRangeW",4},{"pdh.dll","PdhGetDataSourceTimeRangeH",4},{"pdh.dll","PdhAdd009CounterA",4},{"pdh.dll","PdhAdd009CounterW",4},{"pdh.dll","PdhEnumMachinesHA",3},{"pdh.dll","PdhEnumMachinesHW",3},{"pdh.dll","PdhEnumObjectsHA",6},{"pdh.dll","PdhEnumObjectsHW",6},{"pdh.dll","PdhEnumObjectItemsHA",9},{"pdh.dll","PdhEnumObjectItemsHW",9},{"pdh.dll","PdhExpandWildCardPathHA",5},{"pdh.dll","PdhExpandWildCardPathHW",5},{"pdh.dll","PdhGetDefaultPerfObjectA",4},{"pdh.dll","PdhGetDefaultPerfObjectW",4},{"pdh.dll","PdhGetDefaultPerfObjectHA",4},{"pdh.dll","PdhGetDefaultPerfObjectHW",4},{"pdh.dll","PdhGetDefaultPerfCounterA",5},{"pdh.dll","PdhGetDefaultPerfCounterW",5},{"pdh.dll","PdhGetDefaultPerfCounterHA",5},{"pdh.dll","PdhGetDefaultPerfCounterHW",5},{"pdh.dll","PdhTranslate009CounterA",3},{"pdh.dll","PdhTranslate009CounterW",3},{"pdh.dll","PdhTranslateLocaleCounterA",3},{"pdh.dll","PdhTranslateLocaleCounterW",3},{"pdh.dll","PdhVbIsGoodStatus",1},{"pdh.dll","PdhVbOpenQuery",1},{"pdh.dll","PdhBrowseCountersA",1},{"pdh.dll","PdhBrowseCountersW",1},{"pdh.dll","PdhBrowseCountersHA",1},{"pdh.dll","PdhBrowseCountersHW",1},{"pdh.dll","PdhSelectDataSourceA",4},{"pdh.dll","PdhSelectDataSourceW",4},{"pdh.dll","PdhOpenLogA",7},{"pdh.dll","PdhOpenLogW",7},{"pdh.dll","PdhUpdateLogA",2},{"pdh.dll","PdhUpdateLogW",2},{"pdh.dll","PdhUpdateLogFileCatalog",1},{"pdh.dll","PdhCloseLog",2},{"pdh.dll","PdhGetLogFileSize",2},{"pdh.dll","PdhGetLogSetGUID",3},{"pdh.dll","PdhSetLogSetRunID",2},{"pdh.dll","PdhEnumLogSetNamesA",3},{"pdh.dll","PdhEnumLogSetNamesW",3},{"pdh.dll","PdhListLogFileHeaderA",3},{"pdh.dll","PdhListLogFileHeaderW",3},{"pdh.dll","PdhFormatFromRawValue",6},{"pdh.dll","PdhComputeCounterStatistics",6}
     };return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_pdh(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
@@ -433,6 +434,79 @@ std::optional<std::uint32_t> WindowsServices::invoke_pdh(GuestState& state,Guest
             std::vector<std::u16string> paths;if(const auto status=pdh::expand(text_at(arg(shift)),extended?static_cast<std::uint32_t>(arg(4)):0U,count,paths))return finish(status);
             return finish(store_list(arg(1+shift),arg(2+shift),multi(paths))?0:pdh::more_data);
         }
+        // 單一字串輸出：長度含結尾 NUL，單位為字元。
+        const auto store_text=[&](std::uint64_t buffer,std::uint64_t length_at,const std::u16string& value)->std::uint32_t{
+            if(!length_at)return pdh::invalid_argument;
+            const auto encoded=utf16_to_ansi(value);const auto length=(wide?value.size():encoded.size())+1;const auto capacity=memory.load(GuestAddress{length_at},32);
+            memory.store(GuestAddress{length_at},32,length);if(!buffer || capacity<length)return pdh::more_data;
+            if(wide)memory.write(GuestAddress{buffer},utf16_bytes(value));
+            else{memory.write(GuestAddress{buffer},std::span(reinterpret_cast<const std::uint8_t*>(encoded.data()),encoded.size()));memory.store(GuestAddress{buffer+encoded.size()},8,0);}
+            return 0;
+        };
+        constexpr std::uint32_t real_time_source=0xC0000BCFU,dialog_cancelled=0x800007D9U; // PDH_DATA_SOURCE_IS_REAL_TIME、PDH_DIALOG_CANCELLED
+        if(symbol=="PdhIsRealTimeQuery")return finish(pdh_state.queries.contains(arg(0))?1U:0U); // 只有即時查詢
+        if(symbol=="PdhSetQueryTimeRange")return finish(!pdh_state.queries.contains(arg(0))?pdh::invalid_handle:arg(1)?real_time_source:pdh::invalid_argument);
+        if(symbol.starts_with("PdhGetDataSourceTimeRange")){ // (資料來源, DWORD* 筆數, PDH_TIME_INFO*, DWORD* 位元組)：即時資料沒有時間範圍
+            if(arg(0))return finish(pdh::not_implemented);return finish(arg(1) && arg(2) && arg(3)?real_time_source:pdh::invalid_argument);
+        }
+        if(symbol.starts_with("PdhGetDefaultPerfObject")){ // (資料來源, 電腦, 緩衝區, DWORD* 長度)
+            if(arg(0))return finish(pdh::not_implemented);if(!local_machine(arg(1)))return finish(pdh::no_machine);
+            return finish(store_text(arg(2),arg(3),std::u16string(pdh::object_names[0])));
+        }
+        if(symbol.starts_with("PdhGetDefaultPerfCounter")){ // (資料來源, 電腦, 物件, 緩衝區, DWORD* 長度)：取該物件計數器表的第一項
+            if(arg(0))return finish(pdh::not_implemented);if(!local_machine(arg(1)))return finish(pdh::no_machine);if(!arg(2))return finish(pdh::invalid_argument);
+            const auto object=pdh::fold(text_at(arg(2)));
+            for(std::size_t i=0;i<std::size(pdh::object_names);++i){
+                if(pdh::fold(pdh::object_names[i])!=object)continue;
+                for(const auto& item:pdh::display_names)if(item.object==static_cast<pdh::Object>(i))return finish(store_text(arg(3),arg(4),std::u16string(item.name)));
+            }
+            return finish(pdh::no_object);
+        }
+        if(symbol.starts_with("PdhTranslate009Counter") || symbol.starts_with("PdhTranslateLocaleCounter")){
+            // (路徑, 輸出, DWORD* 長度)：計數器名稱只有英文一種，兩個方向都是原樣複製（先確認路徑可解析）。
+            if(!arg(0))return finish(pdh::invalid_argument);const auto source=text_at(arg(0));pdh::Path path;if(const auto error=pdh::parse(source,path))return finish(error);
+            return finish(store_text(arg(1),arg(2),source));
+        }
+        if(symbol=="PdhVbIsGoodStatus")return finish((static_cast<std::uint32_t>(arg(0))>>30)<2U?1U:0U); // 成功或資訊等級
+        if(symbol=="PdhVbOpenQuery"){ // (query*)：即時資料來源、使用者資料為 0
+            if(!arg(0))return finish(pdh::invalid_argument);memory.check(GuestAddress{arg(0)},unit,Access::Write);
+            if(pdh_state.queries.size()>=4096)return finish(pdh::memory_failure);
+            const auto handle=runtime_.allocate_wait_handle();pdh_state.queries.emplace(handle,pdh::Query{0,{}});memory.store(GuestAddress{arg(0)},bits,handle);return finish(0);
+        }
+        // 計數器瀏覽與資料來源選擇對話方塊尚未實作：以使用者取消返回。
+        if(symbol.starts_with("PdhBrowseCounters"))return finish(arg(0)?dialog_cancelled:pdh::invalid_argument);
+        if(symbol.starts_with("PdhSelectDataSource"))return finish(arg(2) && arg(3)?dialog_cancelled:pdh::invalid_argument);
+        // 記錄檔：尚未提供寫入或讀取（與 PdhOpenQuery 的記錄檔資料來源一致）。沒有任何記錄檔控制代碼存在，針對控制代碼的呼叫都是無效控制代碼。
+        if(symbol.starts_with("PdhOpenLog")){ // (檔名, 存取, DWORD* 類型, query, 上限, 標題, log*)
+            if(!arg(0) || !arg(2) || !arg(6))return finish(pdh::invalid_argument);memory.store(GuestAddress{arg(6)},bits,0);return finish(pdh::not_implemented);
+        }
+        if(symbol.starts_with("PdhEnumLogSetNames") || symbol.starts_with("PdhListLogFileHeader"))return finish(arg(0) && arg(2)?pdh::not_implemented:pdh::invalid_argument);
+        if(symbol.starts_with("PdhUpdateLog") || symbol=="PdhCloseLog" || symbol=="PdhGetLogFileSize" || symbol=="PdhGetLogSetGUID" || symbol=="PdhSetLogSetRunID")return finish(pdh::invalid_handle);
+        if(symbol=="PdhFormatFromRawValue"){
+            // (計數器類型, 格式, LONGLONG* 時基, 較新原始值, 較舊原始值, 輸出)：不需計數器控制代碼。
+            // 支援引擎提供的類型：計時（含反向）、原始值、原始分數；其他類型回 PDH_NOT_IMPLEMENTED。
+            const auto type=static_cast<std::uint32_t>(arg(0)),format=static_cast<std::uint32_t>(arg(1));const auto kind_bits=format&0x700U;
+            if(!arg(3) || !arg(5) || (kind_bits!=0x100U && kind_bits!=0x200U && kind_bits!=0x400U))return finish(pdh::invalid_argument);
+            memory.check(GuestAddress{arg(5)},16,Access::Write);
+            const auto first_of=[&](std::uint64_t at){return static_cast<std::int64_t>(memory.load(GuestAddress{at+16},64));};
+            const auto second_of=[&](std::uint64_t at){return static_cast<std::int64_t>(memory.load(GuestAddress{at+24},64));};
+            if(static_cast<std::uint32_t>(memory.load(GuestAddress{arg(3)},32))>1U)return finish(pdh::invalid_data);
+            double result=0;bool percent=false;
+            if(type==pdh::raw || type==pdh::large_raw)result=static_cast<double>(first_of(arg(3)));
+            else if(type==pdh::fraction){const auto base=second_of(arg(3));result=base?100.0*static_cast<double>(first_of(arg(3)))/static_cast<double>(base):0.0;percent=true;}
+            else if(type==pdh::timer || type==pdh::timer_inverse){
+                if(!arg(4))return finish(pdh::invalid_argument);if(static_cast<std::uint32_t>(memory.load(GuestAddress{arg(4)},32))>1U)return finish(pdh::invalid_data);
+                const auto total=static_cast<double>(second_of(arg(3))-second_of(arg(4))),part=static_cast<double>(first_of(arg(3))-first_of(arg(4)));
+                const auto share=total>0?100.0*part/total:0.0;result=type==pdh::timer_inverse?100.0-share:share;percent=true;
+            }else return finish(pdh::not_implemented);
+            if(percent && !(format&0x8000U))result=std::clamp(result,0.0,100.0);
+            if(format&0x2000U)result*=1000;
+            std::uint64_t encoded=0;
+            if(kind_bits==0x200U)encoded=std::bit_cast<std::uint64_t>(result);
+            else if(kind_bits==0x400U)encoded=static_cast<std::uint64_t>(static_cast<std::int64_t>(std::llround(std::clamp(result,-9.2e18,9.2e18))));
+            else encoded=static_cast<std::uint32_t>(static_cast<std::int32_t>(std::lround(std::clamp(result,-2147483648.0,2147483647.0))));
+            memory.fill(GuestAddress{arg(5)},0,16);memory.store(GuestAddress{arg(5)+8},64,encoded);return finish(0);
+        }
         const auto counter=pdh_state.counters.find(arg(0));if(counter==pdh_state.counters.end())return finish(pdh::invalid_handle);
         const auto names=pdh::instances(counter->second.path.object,count);
         // 原始值：計時型以 100 ns CPU 時間（FirstValue＝該狀態時間、SecondValue＝總時間），其他以計算後的值為 FirstValue。
@@ -528,6 +602,38 @@ std::optional<std::uint32_t> WindowsServices::invoke_pdh(GuestState& state,Guest
                 const auto share=total>0?100.0*part/total:0.0;result=counter_name.counter==pdh::Counter::ProcessorTime?100.0-share:share;
             }
             format_value(result,format,bytes);memory.write(GuestAddress{arg(4)},bytes);return finish(0);
+        }
+        if(symbol=="PdhComputeCounterStatistics"){
+            // (counter, format, 第一筆索引, 筆數, PDH_RAW_COUNTER 環狀陣列, PDH_STATISTICS*)：依時間順序走訪環狀陣列，
+            // 計時型以相鄰兩筆的差計算（n 筆得 n-1 個值），其餘每筆取 FirstValue；輸出筆數、最小、最大與平均。
+            const auto format=static_cast<std::uint32_t>(arg(1));const auto kind_bits=format&0x700U;const auto first=static_cast<std::uint32_t>(arg(2)),total=static_cast<std::uint32_t>(arg(3));
+            if(!arg(4) || !arg(5) || !total || total>1048576U || first>=total || (kind_bits!=0x100U && kind_bits!=0x200U && kind_bits!=0x400U))return finish(pdh::invalid_argument);
+            memory.check(GuestAddress{arg(5)},56,Access::Write);
+            const auto& counter_name=*counter->second.path.counter;
+            const bool timer=counter_name.counter==pdh::Counter::ProcessorTime || counter_name.counter==pdh::Counter::IdleTime || counter_name.counter==pdh::Counter::UserTime || counter_name.counter==pdh::Counter::PrivilegedTime;
+            double minimum=0,maximum=0,sum=0;std::uint32_t values=0;bool have_previous=false;std::int64_t previous_first=0,previous_second=0;
+            for(std::uint32_t i=0;i<total;++i){
+                const auto at=arg(4)+static_cast<std::uint64_t>((first+i)%total)*40U;
+                if(static_cast<std::uint32_t>(memory.load(GuestAddress{at},32))>1U){have_previous=false;continue;}
+                const auto current_first=static_cast<std::int64_t>(memory.load(GuestAddress{at+16},64)),current_second=static_cast<std::int64_t>(memory.load(GuestAddress{at+24},64));
+                double result=static_cast<double>(current_first);bool usable=true;
+                if(timer){
+                    usable=have_previous;
+                    if(usable){
+                        const auto span_total=static_cast<double>(current_second-previous_second),part=static_cast<double>(current_first-previous_first);
+                        const auto share=span_total>0?100.0*part/span_total:0.0;result=counter_name.counter==pdh::Counter::ProcessorTime?100.0-share:share;
+                    }
+                    previous_first=current_first;previous_second=current_second;have_previous=true;
+                }
+                if(!usable)continue;
+                if(!values){minimum=maximum=result;}else{minimum=std::min(minimum,result);maximum=std::max(maximum,result);}
+                sum+=result;++values;
+            }
+            memory.fill(GuestAddress{arg(5)},0,56);memory.store(GuestAddress{arg(5)},32,format);memory.store(GuestAddress{arg(5)+4},32,values);
+            if(!values){for(unsigned slot=0;slot<3;++slot)memory.store(GuestAddress{arg(5)+8+slot*16U},32,pdh::invalid_cstatus);return finish(0);}
+            const double results[3]{minimum,maximum,sum/values};
+            for(unsigned slot=0;slot<3;++slot){std::array<std::uint8_t,16> bytes{};format_value(results[slot],format,bytes);memory.write(GuestAddress{arg(5)+8+slot*16U},bytes);}
+            return finish(0);
         }
         if(symbol=="PdhVbGetDoubleCounterValue"){
             // 以 PDH_FMT_DOUBLE 取第一個符合的實例；CStatus 寫入 pdwCounterStatus，回傳值為 double（x86 ST0、x64 XMM0）。

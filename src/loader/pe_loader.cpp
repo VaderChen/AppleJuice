@@ -497,7 +497,8 @@ void relocation(Image& image, Directory dir, std::uint64_t delta, PeMetadata& me
         if (end - at < 8) { padding(); break; }
         const auto page = image.integer(at, 4), size = image.integer(at + 4, 4);
         if (!page && !size) { padding(); break; }
-        if (page % 4096 || size < 8 || size % 4 || size > end - at) reject("重定位區塊大小或頁地址不合法");
+        // Windows 載入器只要求區塊大小為偶數（項目數＝(大小－8)／2）；Go 等連結器產生的區塊只有 2 位元組對齊。
+        if (page % 4096 || size < 8 || size % 2 || size > end - at) reject("重定位區塊大小或頁地址不合法");
         for (std::uint64_t offset = 8; offset < size; offset += 2) {
             const auto item = image.integer(at + offset, 2);
             const auto type = item >> 12;
@@ -540,7 +541,9 @@ std::vector<PeImport> imports(const Image& image, Directory directory, PeMetadat
         const auto original = image.integer(at, 4), timestamp = image.integer(at + 4, 4);
         const auto forward = image.integer(at + 8, 4), dll_rva = image.integer(at + 12, 4), first = image.integer(at + 16, 4);
         if (!(original | timestamp | forward | dll_rva | first)) break;
-        if ((timestamp || forward) && (!inventory_only || !original)) reject("尚未支援 bound import 或 forwarder chain");
+        // 預先繫結（TimeDateStamp／ForwarderChain 非零）只是提示：有 OriginalFirstThunk 時一律重新解析並覆寫 IAT；
+        // 沒有原始查詢表時 IAT 內是繫結位址而非名稱，無法重新繫結。
+        if ((timestamp || forward) && !original) reject("尚未支援 bound import 或 forwarder chain");
         if (!dll_rva || !first) reject("匯入描述子缺少名稱或 IAT");
         const auto dll = image.string(dll_rva);
         const auto lookup = original ? original : first;
@@ -756,6 +759,9 @@ ParsedPeImage parse_pe_image_impl(std::span<const std::uint8_t> bytes, std::opti
         if(resource_only && i!=2)continue;
         if(inventory_only && i!=0 && i!=1 && i!=12 && i!=13)continue;
         if ((directory.rva == 0) != (directory.size == 0)) reject("data directory RVA/size 必須同時為零或非零");
+        // ARCHITECTURE（7，保留）、GLOBALPTR（8，x86／x64 無用）與 BOUND_IMPORT（11，預先繫結提示）載入器不使用：
+        // 匯入一律依 OriginalFirstThunk 重新解析並覆寫 IAT，與預先繫結失效時的 Windows 行為相同。
+        if (directory.rva && (i == 7 || i == 8 || i == 11)) { directories[i] = directory; continue; }
         if (directory.rva) {
             if (i != 0 && i != 1 && i != 2 && i != 3 && i != 4 && i != 5 && i != 6 && i != 9 && i != 10 && i != 12 && i != 13)
                 reject("尚未支援必要的 PE data directory，index=" + std::to_string(i) + "（例如 resource、CLR 或 load config）");

@@ -1,4 +1,5 @@
 #include "ansi_codepage.hpp"
+#include "guest_environment_request.hpp"
 #include "visible_processors.hpp"
 #include "shared_policy.hpp"
 #include "x64arm/shared_wake.hpp"
@@ -206,6 +207,11 @@ void WindowsServices::import_guest_environment(GuestMemory& memory,const GuestSt
 #endif
 }
 void WindowsServices::configure_initial_environment(GuestMemory& memory,const GuestState& state,std::span<const std::uint8_t> bytes){
+    // 啟動端指定的環境變數（guest_environment_request.hpp）：父程序交付的環境優先，只補上其中沒有的變數。
+    std::vector<std::uint8_t> merged;
+    if(auto environment=decode_guest_environment(bytes,true);environment && detail::add_requested_guest_environment(*environment,false)){
+        merged=encode_guest_environment(*environment);bytes=merged;
+    }
     if(replace_process_environment(memory,state,bytes))throw HostCallFault("子程序環境區塊初始化失敗");
     runtime_.crt_environment=runtime_.environment;rebuild_crt_environment(memory,state);
     // 匯入發生在子程序啟動前；以啟動資料取代建構時的預設快照，之後 _putenv 不再改動初始環境。

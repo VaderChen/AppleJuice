@@ -77,6 +77,15 @@ if(service.family=="uiautomationcore.dll" || name.starts_with("UIA.")){
             property=event;event=20004;if(property<30000 || property>39999)return finish(invalid);
             // 兩個 VARIANT 由 ABI 按值傳入；必須驗證完整寬度，而非讀宿主指標。
             for(unsigned i=2;i<4;++i){if(!arg(i))return finish(pointer_error);memory.check(GuestAddress{arg(i)},variant_size,Access::Read);}
+        }else if(name=="UiaRaiseAsyncContentLoadedEvent"){
+            // (provider, AsyncContentLoadedState 0–2, double percentComplete)
+            if(event>2)return finish(invalid);event=20006;
+        }else if(name=="UiaRaiseTextEditTextChangedEvent"){
+            // (provider, TextEditChangeType 0–4, SAFEARRAY(BSTR)* changedData)
+            if(event>4 || !arg(2))return finish(invalid);event=20032;
+        }else if(name=="UiaRaiseChangesEvent"){
+            // (provider, int eventIdCount, UiaChangeInfo*)
+            const auto count=static_cast<std::int32_t>(arg(1));if(count<=0 || count>65536 || !arg(2))return finish(invalid);event=20034;
         }else{
             if(event>5)return finish(invalid);event=20002;
             const auto count=static_cast<std::int32_t>(arg(3));if(count<0 || count>65536 || (count && !arg(2)))return finish(invalid);

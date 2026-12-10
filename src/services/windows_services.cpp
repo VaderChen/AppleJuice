@@ -1,4 +1,5 @@
 #include "kernel_clock_layout.h"
+#include "idle_cost.hpp"
 #include "cng_config_notify.hpp"
 #include "cryptnet_cancel.hpp"
 #include "crt_ctype_tables.hpp"
@@ -401,6 +402,7 @@ void WindowsServices::dump_service_counts() {
     if(out!=stderr){std::fclose(out);std::rename(path.c_str(),path.substr(0,path.size()-4).c_str());}
 }
 namespace detail {std::atomic<bool>& thread_busy_stop() noexcept;}
+namespace detail {bool resident_address_parking() noexcept;}
 WindowsServices::~WindowsServices(){
     cryptnet_cancel::clear(this);
     // 診斷取樣執行緒會讀下面要解構的表；開啟診斷時先讓它結束（它每毫秒檢查一次）。
@@ -5394,6 +5396,9 @@ bool plain_local_service(const WindowsServiceDescriptor& descriptor) noexcept {
             const unsigned parsed=value?static_cast<unsigned>(std::strtoul(value,nullptr,0)):0U;return parsed==1U?30U:parsed;}();
         if(sync_wake && (((sync_wake&2U) && (symbol=="ReleaseSRWLockExclusive" || symbol=="ReleaseSRWLockShared")) || ((sync_wake&4U) && symbol=="WakeConditionVariable") ||
            ((sync_wake&8U) && symbol=="WakeAllConditionVariable") || ((sync_wake&16U) && (symbol=="WakeByAddressSingle" || symbol=="WakeByAddressAll"))))return true;
+        // 位址等待停駐開啟時（X64ARM_RESIDENT_PARK_ADDRESS=1）喚醒同樣本地完成：沒有鎖所有權要交接，不形成護送；被喚醒者停駐在 slot 上，
+        // 由核心在回覆後續跑。
+        if(detail::resident_address_parking() && (symbol=="WakeByAddressSingle" || symbol=="WakeByAddressAll"))return true;
         // SRW 不交接（X64ARM_PARALLEL_SRW_RETRY=1）時，釋放只把最早的等待者改回可執行、不替它取得，沒有護送：SRW 釋放預設本地完成，
         // 被喚醒者由核心在回覆後交給停駐 slot（wake_parked）或單 slot 搶占。條件變數與位址等待的 Wake* 仍須 X64ARM_LOCAL_SYNC_WAKE=1。
         // X64ARM_LOCAL_SRW_WAKE=0 關閉。
@@ -5454,6 +5459,7 @@ bool plain_local_service(const WindowsServiceDescriptor& descriptor) noexcept {
 }
 }
 bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory& memory) {
+    idle_cost::Lap cost("resident","coordinated_service");
     detail::peek_idle_invalidate(); // 協調者本地服務可能送出訊息或改 GUI 狀態
     // 診斷（X64ARM_TRACE_API_RING）：協調者本地服務（含直接 syscall 的陷阱續行）也記入 API 環，結束傾印標為 c:；交回完整路徑時會再記一次。
     if(detail::api_ring_enabled())detail::api_ring_record(state.reg(Gpr::Rsp),state.rip.value|(1ULL<<62),state.reg(Gpr::Rcx),
@@ -6649,10 +6655,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_boundary(GuestState& state,
         GuestState& state;HostServices& services;std::uint64_t tsc,nested;
         ~PreserveClock(){state.tsc=tsc+services.nested_instruction_count()-nested;}
     } clock{state,*this,state.tsc,nested_instruction_count()};
-    const std::string_view trace=trace_services_;
+    // X64ARM_TRACE_CALLS=<名稱,…>：輸出與 X64ARM_TRACE_SERVICES 相同，但不關閉常駐快速路徑與 worker 本地服務
+    //（只看得到進入宿主慢路徑的呼叫）；用於啟動時序敏感、不能整體變慢的程式。名單以逗號分隔、比對完整名稱
+    //（X64ARM_TRACE_SERVICES 是子字串比對，WinHttpCloseHandle 會連 CloseHandle 一起印出）。
+    static const std::string light_trace=[]{const auto* value=std::getenv("X64ARM_TRACE_CALLS");return std::string(value?value:"");}();
+    const std::string_view trace=trace_services_.empty()?std::string_view(light_trace):std::string_view(trace_services_);
     count_scope.phase("trace");
     const auto service_name=trace.empty()?std::string_view{}:name(state.rip);
-    const bool tracing=!trace.empty() && (trace=="*" || trace.find(service_name)!=trace.npos);
+    const auto listed=[&]{
+        for(std::size_t at=0;at<=trace.size();){const auto end=std::min(trace.find(',',at),trace.size());if(trace.substr(at,end-at)==service_name)return true;at=end+1;}
+        return false;
+    };
+    const bool tracing=!trace.empty() && (trace=="*" || (trace_services_.empty()?listed():trace.find(service_name)!=trace.npos));
     std::uint64_t trace_duplicate_output{};
     if(tracing && service_name=="DuplicateHandle")try{trace_duplicate_output=WindowsCall(state,memory,7)(3);}catch(const MemoryFault&){}
     if(tracing)std::fprintf(stderr,"[api] %.*s rcx=%llx rdx=%llx r8=%llx r9=%llx rsp=%llx\n",static_cast<int>(service_name.size()),service_name.data(),static_cast<unsigned long long>(state.reg(Gpr::Rcx)),static_cast<unsigned long long>(state.reg(Gpr::Rdx)),static_cast<unsigned long long>(state.reg(Gpr::R8)),static_cast<unsigned long long>(state.reg(Gpr::R9)),static_cast<unsigned long long>(state.reg(Gpr::Rsp)));

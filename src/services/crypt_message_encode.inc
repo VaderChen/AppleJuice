@@ -10,7 +10,7 @@ if(symbol=="CryptMsgOpenToEncode" || symbol=="CryptMsgControl" || symbol=="Crypt
    symbol=="CryptMsgEncodeAndSignCTL" || symbol.starts_with("CryptMsgCountersign") ||
    symbol.starts_with("CryptMsgVerifyCountersignatureEncoded") || encoder_message() || symbol=="CryptSignMessage" || symbol=="CryptVerifyMessageSignature" ||
    symbol=="CryptVerifyDetachedMessageSignature" || symbol=="CryptGetMessageSignerCount" || symbol=="CryptGetMessageCertificates" || symbol=="CryptMsgGetAndVerifySigner" ||
-   symbol=="CryptHashMessage" || symbol=="CryptVerifyMessageHash" || symbol=="CryptVerifyDetachedMessageHash"){
+   symbol=="CryptHashMessage" || symbol=="CryptVerifyMessageHash" || symbol=="CryptVerifyDetachedMessageHash" || symbol=="CryptEncryptMessage" || symbol=="CryptDecryptMessage"){
     const auto load=[&](std::uint64_t at){return memory.load(GuestAddress{at},bits);};
     const auto load32=[&](std::uint64_t at)->std::uint64_t{return static_cast<std::uint32_t>(memory.load(GuestAddress{at},32));};
     const auto bytes_at=[&](std::uint64_t pointer,std::uint64_t size){if(size>output_limit)throw CertificateError{8};if(size && !pointer)throw CertificateError{87};std::vector<std::uint8_t> out(static_cast<std::size_t>(size));if(size)memory.read(GuestAddress{pointer},out);return out;};
@@ -307,6 +307,87 @@ if(symbol=="CryptMsgOpenToEncode" || symbol=="CryptMsgControl" || symbol=="Crypt
             output(signed_message,arg(5),arg(6),signed_message.size()+(ec?16:0));result=1;
         }catch(const CertificateError& error){failure=error.code;}
         if(failure){if(owned && !signed_message.size())(void)nested_service(state,memory,spec==UINT32_MAX?"ncrypt.dll":"advapi32.dll",spec==UINT32_MAX?"NCryptFreeObject":"CryptReleaseContext",spec==UINT32_MAX?std::initializer_list<std::uint64_t>{handle}:std::initializer_list<std::uint64_t>{handle,0});throw CertificateError{failure};}
+    }else if(symbol=="CryptEncryptMessage"){
+        // (CRYPT_ENCRYPT_MESSAGE_PARA*｛cbSize, dwMsgEncodingType, hCryptProv, ContentEncryptionAlgorithm…｝, cRecipientCert, rgpRecipientCert, pbToBeEncrypted, cbToBeEncrypted,
+        //  pbEncryptedBlob, pcbEncryptedBlob)：產生 PKCS#7 EnvelopedData，內容金鑰以各收件者憑證的公鑰包裝（金鑰傳輸，RSA）。
+        // 限制：內容加密演算法支援 3DES、AES-128／192／256-CBC、DES-CBC；不支援 RC2／RC4、金鑰協議（ECDH）收件者、dwInnerContentType 與演算法參數。
+        const auto para=arg(0);if(!para || !arg(6))throw CertificateError{87};if(load32(para)<8+2*unit)throw CertificateError{0x80070057};
+        if((load32(para+4)&0xffff0000U)!=0x10000U)throw CertificateError{0x80070057}; // PKCS_7_ASN_ENCODING
+        const std::uint32_t count=u32(1),size=u32(4);const auto table=arg(2);if(!count || count>256 || !table || (size && !arg(3)))throw CertificateError{87};
+        const auto oid_pointer=load(para+8+unit);if(!oid_pointer)throw CertificateError{0x80091002}; // CRYPT_E_UNKNOWN_ALGO
+        const auto algorithm=read_ansi(memory,oid_pointer,128);
+        const EVP_CIPHER* cipher=algorithm=="1.2.840.113549.3.7"?EVP_des_ede3_cbc():algorithm=="2.16.840.1.101.3.4.1.2"?EVP_aes_128_cbc():algorithm=="2.16.840.1.101.3.4.1.22"?EVP_aes_192_cbc():
+            algorithm=="2.16.840.1.101.3.4.1.42"?EVP_aes_256_cbc():algorithm=="1.3.14.3.2.7"?EVP_des_cbc():nullptr;
+        if(!cipher)throw CertificateError{0x80091002};
+        std::unique_ptr<STACK_OF(X509),void(*)(STACK_OF(X509)*)> recipients(sk_X509_new_null(),[](STACK_OF(X509)* stack){sk_X509_pop_free(stack,X509_free);});
+        if(!recipients)throw CertificateError{8};
+        for(std::uint32_t i=0;i<count;++i){
+            const auto context=load(table+std::uint64_t{i}*unit);if(!context)throw CertificateError{87};
+            auto certificate=decode_certificate(context_der(context,false));
+            if(!X509_up_ref(certificate.get()))throw CertificateError{8};
+            if(!sk_X509_push(recipients.get(),certificate.get())){X509_free(certificate.get());throw CertificateError{8};}
+        }
+        std::vector<std::uint8_t> plain(size);if(size)memory.read(GuestAddress{arg(3)},plain);
+        std::unique_ptr<BIO,int(*)(BIO*)> input(BIO_new_mem_buf(plain.data(),static_cast<int>(plain.size())),BIO_free);if(!input)throw CertificateError{8};
+        std::unique_ptr<PKCS7,void(*)(PKCS7*)> envelope(PKCS7_encrypt(recipients.get(),input.get(),cipher,PKCS7_BINARY),PKCS7_free);
+        if(!envelope){ERR_clear_error();throw CertificateError{0x80091002};} // 收件者金鑰型別不支援金鑰傳輸
+        const auto length=i2d_PKCS7(envelope.get(),nullptr);if(length<=0)throw CertificateError{0x80093100}; // CRYPT_E_ASN1_ERROR
+        std::vector<std::uint8_t> der(static_cast<std::size_t>(length));auto* cursor=der.data();(void)i2d_PKCS7(envelope.get(),&cursor);
+        output(der,arg(5),arg(6),der.size());result=1;
+    }else if(symbol=="CryptDecryptMessage"){
+        // (CRYPT_DECRYPT_MESSAGE_PARA*｛cbSize, dwMsgAndCertEncodingType, cCertStore, rghCertStore｝, pbEncryptedBlob, cbEncryptedBlob, pbDecrypted, pcbDecrypted, PCCERT_CONTEXT* ppXchgCert)
+        // 在指定的憑證存放區找出與某個收件者（簽發者＋序號）相符且有私鑰的憑證，解開 EnvelopedData。限制：只支援金鑰傳輸（RSA）收件者。
+        const auto para=arg(0);if(!para || !arg(1))throw CertificateError{87};const auto stores_at=x86_?12U:16U;if(load32(para)<stores_at+unit)throw CertificateError{0x80070057};
+        const auto store_count=static_cast<std::uint32_t>(load32(para+8));const std::uint32_t blob_size=u32(2);const auto store_table=load(para+stores_at);
+        if(store_count>256 || (store_count && !store_table) || !blob_size)throw CertificateError{87};
+        if(arg(5)){memory.check(GuestAddress{arg(5)},unit,Access::Write);memory.store(GuestAddress{arg(5)},bits,0);}
+        std::vector<std::uint8_t> sealed(blob_size);memory.read(GuestAddress{arg(1)},sealed);const auto* blob_cursor=sealed.data();
+        std::unique_ptr<PKCS7,void(*)(PKCS7*)> envelope(d2i_PKCS7(nullptr,&blob_cursor,static_cast<long>(sealed.size())),PKCS7_free);
+        if(!envelope){ERR_clear_error();throw CertificateError{0x80093100};} // CRYPT_E_ASN1_ERROR
+        if(!PKCS7_type_is_enveloped(envelope.get()) || !envelope->d.enveloped)throw CertificateError{0x80091004}; // CRYPT_E_INVALID_MSG_TYPE
+        auto* recipients=envelope->d.enveloped->recipientinfo;
+        GuestScratch scratch(*this,memory,state);const auto slots=scratch.allocate(3*8);if(!slots)throw CertificateError{8};
+        bool done=false;
+        for(std::uint32_t index=0;index<store_count && !done;++index){
+            const auto store=load(store_table+std::uint64_t{index}*unit);if(!store)continue;
+            for(auto context=nested_service(state,memory,"crypt32.dll","CertEnumCertificatesInStore",{store,0});context && !done;){
+                bool matched=false;
+                {
+                    auto certificate=decode_certificate(context_der(context,false));
+                    for(int i=0;i<sk_PKCS7_RECIP_INFO_num(recipients) && !matched;++i){
+                        const auto* recipient=sk_PKCS7_RECIP_INFO_value(recipients,i);if(!recipient || !recipient->issuer_and_serial)continue;
+                        matched=!X509_NAME_cmp(recipient->issuer_and_serial->issuer,X509_get_issuer_name(certificate.get())) &&
+                                !ASN1_INTEGER_cmp(recipient->issuer_and_serial->serial,X509_get0_serialNumber(certificate.get()));
+                    }
+                    memory.fill(GuestAddress{slots},0,24);
+                    if(matched && (nested_service(state,memory,"crypt32.dll","CryptAcquireCertificatePrivateKey",{context,0x10040U,0,slots,slots+8,slots+16})&UINT32_MAX)){
+                        const auto handle=load(slots);const auto spec=load32(slots+8);const bool owned=load32(slots+16)!=0;
+                        std::vector<std::uint8_t> plain;
+                        try{
+                            const auto [der,private_key]=key_der(handle,spec);
+                            if(private_key){
+                                const auto key=cng::decode(der,true);
+                                std::unique_ptr<BIO,int(*)(BIO*)> out(BIO_new(BIO_s_mem()),BIO_free);
+                                if(out && PKCS7_decrypt(envelope.get(),key.get(),certificate.get(),out.get(),0)==1){
+                                    char* data=nullptr;const auto length=BIO_get_mem_data(out.get(),&data);
+                                    if(length>0)plain.assign(reinterpret_cast<const std::uint8_t*>(data),reinterpret_cast<const std::uint8_t*>(data)+length);
+                                    done=true;
+                                }else ERR_clear_error();
+                            }
+                        }catch(const CertificateError&){}catch(const cng::Error&){}
+                        if(owned)(void)nested_service(state,memory,spec==UINT32_MAX?"ncrypt.dll":"advapi32.dll",spec==UINT32_MAX?"NCryptFreeObject":"CryptReleaseContext",spec==UINT32_MAX?std::initializer_list<std::uint64_t>{handle}:std::initializer_list<std::uint64_t>{handle,0});
+                        if(done){
+                            // 交還憑證內容（呼叫端釋放）；不要時釋放列舉持有的參照。
+                            try{output(plain,arg(3),arg(4),plain.size());}catch(...){(void)nested_service(state,memory,"crypt32.dll","CertFreeCertificateContext",{context});throw;}
+                            if(arg(5))memory.store(GuestAddress{arg(5)},bits,context);else (void)nested_service(state,memory,"crypt32.dll","CertFreeCertificateContext",{context});
+                            result=1;
+                        }
+                    }
+                }
+                if(!done)context=nested_service(state,memory,"crypt32.dll","CertEnumCertificatesInStore",{store,context});
+            }
+        }
+        if(!done)throw CertificateError{0x8009200c}; // CRYPT_E_NO_DECRYPT_CERT
     }else if(symbol=="CryptVerifyMessageSignature" || symbol=="CryptVerifyDetachedMessageSignature"){
         // Verify(pVerifyPara, dwSignerIndex, pbSignedBlob, cbSignedBlob, pbDecoded, pcbDecoded, ppSignerCert)
         // Detached(pVerifyPara, dwSignerIndex, pbDetachedSignBlob, cbDetachedSignBlob, cToBeSigned, rgpbToBeSigned, rgcbToBeSigned, ppSignerCert)

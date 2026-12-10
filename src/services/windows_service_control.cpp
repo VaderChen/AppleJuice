@@ -1,4 +1,5 @@
 #include "ansi_codepage.hpp"
+#include "idle_cost.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_service_control.hpp"
 #include "x64arm/unicode.hpp"
@@ -6,6 +7,7 @@
 #include "guest_service_store.hpp"
 #include <algorithm>
 #include <bit>
+#include "platform_query_trace.hpp"
 
 namespace x64arm {
 std::span<const WindowsServiceDescriptor> service_control_descriptors() {
@@ -279,6 +281,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_service_control(GuestState&
             else if(!arg(1))fail(123);
             else {
                 const auto requested=text(arg(1));auto lookup=folded(requested);std::optional<bool> domain;
+                if(detail::platform_query_trace())detail::platform_query("service",name,utf16_to_utf8(requested),"",0);
                 if(lookup.starts_with(u"SYSTEM:")){domain=true;lookup.erase(0,7);}else if(lookup.starts_with(u"USER:")){domain=false;lookup.erase(0,5);}
                 const auto access=mapped_access(static_cast<std::uint32_t>(arg(2)),false);
                 if(requested.empty() || requested.size()>256 || lookup.empty() || requested.find_first_of(u"/\\")!=requested.npos)fail(123);

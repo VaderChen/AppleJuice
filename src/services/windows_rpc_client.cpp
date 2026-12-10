@@ -4,6 +4,14 @@
 #include "service_callback_task.hpp"
 #include "windows_sddl.hpp"
 #include <algorithm>
+#include <vector>
+#include <string>
+#include <span>
+#include <mutex>
+#include <map>
+#include <cstdlib>
+#include <cstdio>
+#include <array>
 
 namespace x64arm {
 namespace {
@@ -74,6 +82,21 @@ std::span<const WindowsServiceDescriptor> rpc_client_service_descriptors(){
         {"rpcrt4.dll","RpcImpersonateClient",1},{"rpcrt4.dll","RpcRevertToSelf",0},{"rpcrt4.dll","RpcRevertToSelfEx",1},
         {"rpcrt4.dll","RpcBindingInqAuthClientA",6},{"rpcrt4.dll","RpcBindingInqAuthClientW",6},{"rpcrt4.dll","RpcBindingInqAuthClientExA",7},{"rpcrt4.dll","RpcBindingInqAuthClientExW",7},
         {"rpcrt4.dll","RpcBindingServerFromClient",2},{"rpcrt4.dll","RpcMgmtIsServerListening",1},{"rpcrt4.dll","RpcMgmtWaitServerListen",0},
+        // 非同步呼叫狀態、伺服器介面登錄、端點對應器、管理查詢、訊息層與通訊協定塔（引數個數依公開標頭 rpcasync.h／rpcdce.h／rpcdcep.h）。
+        {"rpcrt4.dll","RpcAsyncInitializeHandle",2},{"rpcrt4.dll","RpcAsyncGetCallStatus",1},{"rpcrt4.dll","RpcAsyncCompleteCall",2},
+        {"rpcrt4.dll","RpcAsyncAbortCall",2},{"rpcrt4.dll","RpcAsyncCancelCall",2},{"rpcrt4.dll","I_RpcAsyncAbortCall",2},
+        {"rpcrt4.dll","RpcServerRegisterIf",3},{"rpcrt4.dll","RpcServerRegisterIfEx",6},{"rpcrt4.dll","RpcServerRegisterIf2",7},{"rpcrt4.dll","RpcServerRegisterIf3",8},
+        {"rpcrt4.dll","RpcServerUnregisterIf",3},{"rpcrt4.dll","RpcServerUnregisterIfEx",3},
+        {"rpcrt4.dll","RpcServerUseProtseqA",3},{"rpcrt4.dll","RpcServerUseProtseqW",3},{"rpcrt4.dll","RpcServerUseProtseqEpA",4},{"rpcrt4.dll","RpcServerUseProtseqEpW",4},
+        {"rpcrt4.dll","RpcServerUseProtseqEpExA",5},{"rpcrt4.dll","RpcServerUseProtseqEpExW",5},{"rpcrt4.dll","RpcServerListen",3},{"rpcrt4.dll","RpcMgmtStopServerListening",1},
+        {"rpcrt4.dll","RpcServerInqBindings",1},{"rpcrt4.dll","RpcServerRegisterAuthInfoA",4},{"rpcrt4.dll","RpcServerRegisterAuthInfoW",4},
+        {"rpcrt4.dll","RpcEpRegisterA",4},{"rpcrt4.dll","RpcEpRegisterW",4},{"rpcrt4.dll","RpcEpRegisterNoReplaceA",4},{"rpcrt4.dll","RpcEpRegisterNoReplaceW",4},
+        {"rpcrt4.dll","RpcEpUnregister",3},{"rpcrt4.dll","RpcEpResolveBinding",2},{"rpcrt4.dll","RpcMgmtEpEltInqBegin",6},
+        {"rpcrt4.dll","RpcMgmtInqIfIds",2},{"rpcrt4.dll","RpcMgmtInqStats",2},{"rpcrt4.dll","RpcCancelThread",1},{"rpcrt4.dll","RpcCancelThreadEx",2},
+        {"rpcrt4.dll","RpcSmDestroyClientContext",1},{"rpcrt4.dll","RpcSsDestroyClientContext",1},
+        {"rpcrt4.dll","I_RpcGetBuffer",1},{"rpcrt4.dll","I_RpcFreeBuffer",1},{"rpcrt4.dll","I_RpcSendReceive",1},{"rpcrt4.dll","I_RpcSend",1},
+        {"rpcrt4.dll","I_RpcNegotiateTransferSyntax",1},{"rpcrt4.dll","I_RpcBindingInqLocalClientPID",2},{"rpcrt4.dll","I_RpcGetCurrentCallHandle",0},
+        {"rpcrt4.dll","TowerConstruct",6},{"rpcrt4.dll","TowerExplode",6},
     };return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_rpc_client(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
@@ -305,6 +328,199 @@ std::optional<std::uint32_t> WindowsServices::invoke_rpc_client(GuestState& stat
             if(!arg(1))return done(rpc_invalid_parameter);
             if(!arg(0))return done(rpc_no_call_active);
             return done(runtime_.rpc_bindings.contains(arg(0))?rpc_wrong_kind:rpc_invalid_binding);
+        }
+        // ---- 非同步呼叫狀態 ----
+        // RPC_ASYNC_STATE：Size、Signature、Lock、Flags、StubInfo、UserInfo、RuntimeInfo、Event、NotificationType、通知聯集、Reserved[4]；
+        // x86 為 68 位元組、x64 為 112 位元組。初始化寫入簽章並清除執行階段欄位，其餘由應用程式設定。
+        // 沙箱內沒有可啟動的非同步呼叫（NdrAsyncClientCall 未提供），所以已初始化的狀態都沒有進行中的呼叫：回 RPC_S_INVALID_ASYNC_CALL。
+        constexpr std::uint32_t async_signature=0x43595341U,invalid_async_handle=1914,invalid_async_call=1915;
+        if(name=="RpcAsyncInitializeHandle"){
+            if(!arg(0) || static_cast<std::uint32_t>(arg(1))!=(x86_?68U:112U))return done(rpc_invalid_parameter);
+            memory.store(GuestAddress{arg(0)},32,static_cast<std::uint32_t>(arg(1)));memory.store(GuestAddress{arg(0)+4},32,async_signature);
+            memory.store(GuestAddress{arg(0)+8},32,0);memory.store(GuestAddress{arg(0)+12},32,0);
+            memory.store(GuestAddress{arg(0)+16},bits,0);memory.store(GuestAddress{arg(0)+16+2*unit},bits,0); // StubInfo、RuntimeInfo
+            return done(rpc_ok);
+        }
+        if(name.starts_with("RpcAsync") || name=="I_RpcAsyncAbortCall"){
+            if(!arg(0) || memory.load(GuestAddress{arg(0)+4},32)!=async_signature)return done(invalid_async_handle);
+            return done(invalid_async_call);
+        }
+        // ---- 伺服器介面登錄 ----
+        // RPC_SERVER_INTERFACE 的 InterfaceId（GUID＋主／次版本，即 RPC_IF_ID）在 Length 之後。登錄表每個程序一份；
+        // 沙箱內沒有可監聽的伺服器傳輸（UseProtseq 一律不支援），所以已登錄的介面不會收到呼叫，Listen 回 RPC_S_NO_PROTSEQS_REGISTERED。
+        struct ServerInterface {std::array<std::uint8_t,20> id{};std::array<std::uint8_t,16> type{};std::uint64_t epv{};};
+        static std::mutex server_guard;static std::map<const WindowsServices*,std::vector<ServerInterface>> server_tables;
+        const auto read_id=[&](std::uint64_t spec){std::array<std::uint8_t,20> id{};memory.read(GuestAddress{spec+4},id);return id;};
+        const auto read_type=[&](std::uint64_t uuid){std::array<std::uint8_t,16> type{};if(uuid)memory.read(GuestAddress{uuid},type);return type;};
+        constexpr std::uint32_t type_already_registered=1712,unknown_mgr_type=1716,unknown_if=1717,no_protseqs=1714,no_bindings=1718,ept_cant_perform=1752;
+        if(name.starts_with("RpcServerRegisterIf")){
+            if(!arg(0))return done(rpc_invalid_parameter);
+            ServerInterface item{read_id(arg(0)),read_type(arg(1)),arg(2)};
+            const std::lock_guard lock(server_guard);auto& table=server_tables[this];
+            if(std::any_of(table.begin(),table.end(),[&](const ServerInterface& e){return e.id==item.id && e.type==item.type;}))return done(type_already_registered);
+            table.push_back(item);return done(rpc_ok);
+        }
+        if(name.starts_with("RpcServerUnregisterIf")){
+            // IfSpec 為 NULL 移除全部介面；MgrTypeUuid 為 NULL 移除該介面的全部管理員型別。
+            const std::lock_guard lock(server_guard);auto& table=server_tables[this];
+            const auto id=arg(0)?read_id(arg(0)):std::array<std::uint8_t,20>{};const auto type=read_type(arg(1));
+            const auto before=table.size();
+            if(arg(0) && std::none_of(table.begin(),table.end(),[&](const ServerInterface& e){return e.id==id;}))return done(unknown_if);
+            std::erase_if(table,[&](const ServerInterface& e){return (!arg(0) || e.id==id) && (!arg(1) || e.type==type);});
+            return done(table.size()==before && arg(1)?unknown_mgr_type:rpc_ok);
+        }
+        if(name.starts_with("RpcServerUseProtseq")){
+            const auto protocol=read(arg(0));if(protocol.empty())return done(rpc_invalid_parameter);
+            return done(find_protocol(protocol)?rpc_protseq_not_supported:rpc_invalid_protseq);
+        }
+        if(name=="RpcServerListen")return done(no_protseqs);
+        if(name=="RpcMgmtStopServerListening"){if(arg(0) && !runtime_.rpc_bindings.contains(arg(0)))return done(rpc_invalid_binding);return done(rpc_not_listening);}
+        if(name=="RpcServerInqBindings"){if(!arg(0))return done(rpc_invalid_parameter);memory.store(GuestAddress{arg(0)},bits,0);return done(no_bindings);}
+        if(name.starts_with("RpcServerRegisterAuthInfo")){
+            // 只記錄可接受的驗證服務；沒有伺服器傳輸，因此不會用到。
+            constexpr std::uint32_t services[]{0,9,10,14,16,0xffffffffU};
+            return done(std::find(std::begin(services),std::end(services),static_cast<std::uint32_t>(arg(1)))==std::end(services)?rpc_unknown_authn_service:rpc_ok);
+        }
+        // ---- 端點對應器：沙箱內沒有 RpcSs 端點對應服務 ----
+        if(name.starts_with("RpcEpRegister") || name=="RpcEpUnregister"){if(!arg(0) || !arg(1))return done(rpc_invalid_parameter);return done(ept_cant_perform);}
+        if(name=="RpcEpResolveBinding"){
+            const auto found=runtime_.rpc_bindings.find(arg(0));if(found==runtime_.rpc_bindings.end())return done(rpc_invalid_binding);
+            return done(found->second.endpoint.empty()?ept_not_registered:rpc_ok); // 已有端點時不需查詢
+        }
+        if(name=="RpcMgmtEpEltInqBegin"){
+            if(!arg(5) || static_cast<std::uint32_t>(arg(1))>3)return done(rpc_invalid_parameter);memory.store(GuestAddress{arg(5)},bits,0);
+            if(arg(0) && !runtime_.rpc_bindings.contains(arg(0)))return done(rpc_invalid_binding);return done(ept_cant_perform);
+        }
+        // ---- 管理查詢：NULL binding 表示本程序的伺服器 ----
+        if(name=="RpcMgmtInqIfIds" || name=="RpcMgmtInqStats"){
+            if(!arg(1))return done(rpc_invalid_parameter);memory.store(GuestAddress{arg(1)},bits,0);
+            if(arg(0))return done(runtime_.rpc_bindings.contains(arg(0))?rpc_server_unavailable:rpc_invalid_binding);
+            if(name=="RpcMgmtInqStats"){
+                // RPC_STATS_VECTOR｛Count, Stats[]｝：收到呼叫、送出呼叫、收到封包、送出封包，沒有伺服器傳輸所以都是 0；以 RpcMgmtStatsVectorFree 釋放。
+                const auto vector=allocate_heap(memory,20);if(!vector)return done(rpc_no_memory);
+                memory.store(GuestAddress{vector},32,4);for(unsigned i=0;i<4;++i)memory.store(GuestAddress{vector+4+i*4},32,0);
+                memory.store(GuestAddress{arg(1)},bits,vector);return done(rpc_ok);
+            }
+            // RPC_IF_ID_VECTOR｛Count, RPC_IF_ID* IfId[]｝，與 RpcIfIdVectorFree 的版面一致（項目從第二個指標寬度起）。
+            std::vector<std::array<std::uint8_t,20>> ids;
+            {const std::lock_guard lock(server_guard);for(const auto& e:server_tables[this])if(std::find(ids.begin(),ids.end(),e.id)==ids.end())ids.push_back(e.id);}
+            const auto vector=allocate_heap(memory,unit*(ids.size()+1));if(!vector)return done(rpc_no_memory);
+            memory.store(GuestAddress{vector},bits,0);memory.store(GuestAddress{vector},32,ids.size());
+            for(std::size_t i=0;i<ids.size();++i){
+                const auto item=allocate_heap(memory,20);
+                if(!item){for(std::size_t j=0;j<i;++j)(void)free_heap(memory,memory.load(GuestAddress{vector+(j+1)*unit},bits),state);(void)free_heap(memory,vector,state);return done(rpc_no_memory);}
+                memory.write(GuestAddress{item},ids[i]);memory.store(GuestAddress{vector+(i+1)*unit},bits,item);
+            }
+            memory.store(GuestAddress{arg(1)},bits,vector);return done(rpc_ok);
+        }
+        // 呼叫都是同步完成，沒有可取消的進行中呼叫；取消為無事可做。
+        if(name.starts_with("RpcCancelThread"))return done(arg(0)?rpc_ok:6U);
+        if(name=="RpcSmDestroyClientContext" || name=="RpcSsDestroyClientContext"){
+            // 沒有連線成功的呼叫，也就不會有用戶端內容 handle：NULL 內容為 RPC_X_SS_IN_NULL_CONTEXT，其餘為 RPC_X_SS_CONTEXT_MISMATCH（ERROR_INVALID_HANDLE）。
+            const std::uint32_t status=!arg(0)?rpc_invalid_parameter:memory.load(GuestAddress{arg(0)},bits)?6U:rpc_null_context;
+            if(name=="RpcSmDestroyClientContext")return done(status);
+            start_callbacks(state,memory,{{resolve("kernel32.dll","RaiseException").value,{status,1,0,0}}},Continuation::Return,0);return std::nullopt; // Ss 版以例外回報
+        }
+        // ---- 訊息層：RPC_MESSAGE｛Handle, DataRepresentation, Buffer, BufferLength, ProcNum, TransferSyntax, RpcInterfaceInformation, …｝ ----
+        const auto message_field=[&](unsigned field)->std::uint64_t{ // 0 Handle、2 Buffer、3 BufferLength、5 TransferSyntax、6 RpcInterfaceInformation
+            constexpr std::array<std::uint8_t,7> x86_offsets{0,4,8,12,16,20,24},x64_offsets{0,8,16,24,28,32,40};
+            return arg(0)+(x86_?x86_offsets:x64_offsets)[field];
+        };
+        if(name=="I_RpcGetBuffer" || name=="I_RpcFreeBuffer" || name=="I_RpcSendReceive" || name=="I_RpcSend" || name=="I_RpcNegotiateTransferSyntax"){
+            if(!arg(0))return done(rpc_invalid_parameter);
+            if(name=="I_RpcFreeBuffer"){const auto buffer=memory.load(GuestAddress{message_field(2)},bits);if(buffer)(void)free_heap(memory,buffer,state);memory.store(GuestAddress{message_field(2)},bits,0);return done(rpc_ok);}
+            const auto found=runtime_.rpc_bindings.find(memory.load(GuestAddress{message_field(0)},bits));
+            if(found==runtime_.rpc_bindings.end())return done(rpc_invalid_binding);
+            if(name=="I_RpcGetBuffer"){
+                const auto length=memory.load(GuestAddress{message_field(3)},32);const auto buffer=allocate_heap(memory,std::max<std::uint64_t>(length,1));
+                if(!buffer)return done(rpc_no_memory);memory.store(GuestAddress{message_field(2)},bits,buffer);return done(rpc_ok);
+            }
+            if(name=="I_RpcNegotiateTransferSyntax"){
+                // 只有 NDR 2.0：TransferSyntax 指向介面描述（RPC_CLIENT_INTERFACE）中 InterfaceId 之後的 TransferSyntax。
+                const auto info=memory.load(GuestAddress{message_field(6)},bits);if(!info)return done(rpc_invalid_parameter);
+                memory.store(GuestAddress{message_field(5)},bits,info+24);return done(rpc_ok);
+            }
+            // 與 NdrClientCall 相同：沒有可連線的 RPC 伺服器。
+            return done(found->second.endpoint.empty()?ept_not_registered:rpc_server_unavailable);
+        }
+        if(name=="I_RpcBindingInqLocalClientPID"){
+            if(!arg(1))return done(rpc_invalid_parameter);if(!arg(0))return done(rpc_no_call_active);
+            return done(runtime_.rpc_bindings.contains(arg(0))?rpc_wrong_kind_of_binding:rpc_invalid_binding);
+        }
+        if(name=="I_RpcGetCurrentCallHandle")return done(0); // 本執行緒沒有正在處理的伺服器呼叫
+        // ---- 通訊協定塔（DCE 端點對應器格式）----
+        // twr_t｛tower_length, octets｝；octets＝樓層數（16 位元小端）＋各樓層｛左側長度、左側、右側長度、右側｝。
+        // 第 1、2 層是介面與傳輸語法（0x0d＋UUID＋主版本｜次版本），第 3 層是 RPC 協定（連線 0x0b／非連線 0x0a，次版本 0），
+        // 第 4 層是端點（TCP 0x07／UDP 0x08／HTTP 0x1f：大端埠號；SMB 0x0f：管道名稱字串），第 5 層是位址（IP 0x09：4 位元組；NetBIOS 0x11：主機名稱字串）。
+        // 限制：只支援 ncacn_ip_tcp、ncadg_ip_udp、ncacn_http、ncacn_np；IP 位址只接受點分十進位 IPv4。
+        struct TowerKind {std::string_view protseq;std::uint8_t rpc,endpoint,address;bool strings;};
+        constexpr TowerKind tower_kinds[]{{"ncacn_ip_tcp",0x0b,0x07,0x09,false},{"ncadg_ip_udp",0x0a,0x08,0x09,false},{"ncacn_http",0x0b,0x1f,0x09,false},{"ncacn_np",0x0b,0x0f,0x11,true}};
+        constexpr std::uint32_t invalid_net_addr=1707;
+        if(name=="TowerConstruct"){
+            if(!arg(0) || !arg(1) || !arg(2) || !arg(5))return done(rpc_invalid_parameter);memory.store(GuestAddress{arg(5)},bits,0);
+            const auto protseq=read_ansi(memory,arg(2),256),endpoint=arg(3)?read_ansi(memory,arg(3),1024):std::string{},address=arg(4)?read_ansi(memory,arg(4),1024):std::string{};
+            const TowerKind* kind=nullptr;for(const auto& k:tower_kinds)if(k.protseq==protseq)kind=&k;
+            if(!kind)return done(find_protocol(utf8_to_utf16(protseq))?rpc_protseq_not_supported:rpc_invalid_protseq);
+            std::vector<std::uint8_t> octets{5,0};
+            const auto floor=[&](std::span<const std::uint8_t> lhs,std::span<const std::uint8_t> rhs){
+                octets.push_back(static_cast<std::uint8_t>(lhs.size()));octets.push_back(static_cast<std::uint8_t>(lhs.size()>>8));octets.insert(octets.end(),lhs.begin(),lhs.end());
+                octets.push_back(static_cast<std::uint8_t>(rhs.size()));octets.push_back(static_cast<std::uint8_t>(rhs.size()>>8));octets.insert(octets.end(),rhs.begin(),rhs.end());
+            };
+            for(const auto syntax:{arg(0),arg(1)}){
+                std::array<std::uint8_t,20> id{};memory.read(GuestAddress{syntax},id);
+                std::array<std::uint8_t,19> lhs{};lhs[0]=0x0d;std::copy(id.begin(),id.begin()+18,lhs.begin()+1);floor(lhs,std::span(id).subspan(18,2));
+            }
+            const std::array<std::uint8_t,1> rpc{kind->rpc};const std::array<std::uint8_t,2> minor{0,0};floor(rpc,minor);
+            const std::array<std::uint8_t,1> endpoint_id{kind->endpoint},address_id{kind->address};
+            const auto with_nul=[](const std::string& text){std::vector<std::uint8_t> b(text.begin(),text.end());b.push_back(0);return b;};
+            if(kind->strings){floor(endpoint_id,with_nul(endpoint));floor(address_id,with_nul(address));}
+            else{
+                unsigned long port=0;if(!endpoint.empty()){char* end=nullptr;port=std::strtoul(endpoint.c_str(),&end,10);if(*end || port>65535)return done(rpc_invalid_parameter);}
+                const std::array<std::uint8_t,2> port_bytes{static_cast<std::uint8_t>(port>>8),static_cast<std::uint8_t>(port)};floor(endpoint_id,port_bytes);
+                std::array<std::uint8_t,4> ip{};
+                if(!address.empty()){
+                    unsigned parts[4]{};char tail=0;
+                    if(std::sscanf(address.c_str(),"%u.%u.%u.%u%c",&parts[0],&parts[1],&parts[2],&parts[3],&tail)!=4)return done(invalid_net_addr);
+                    for(unsigned i=0;i<4;++i){if(parts[i]>255)return done(invalid_net_addr);ip[i]=static_cast<std::uint8_t>(parts[i]);}
+                }
+                floor(address_id,ip);
+            }
+            const auto tower=allocate_heap(memory,4+octets.size());if(!tower)return done(rpc_no_memory);
+            memory.store(GuestAddress{tower},32,octets.size());memory.write(GuestAddress{tower+4},octets);memory.store(GuestAddress{arg(5)},bits,tower);return done(rpc_ok);
+        }
+        if(name=="TowerExplode"){
+            if(!arg(0))return done(rpc_invalid_parameter);
+            for(unsigned i=3;i<6;++i)if(arg(i))memory.store(GuestAddress{arg(i)},bits,0);
+            const auto length=memory.load(GuestAddress{arg(0)},32);if(length<2 || length>65536)return done(ept_not_registered);
+            std::vector<std::uint8_t> octets(length);memory.read(GuestAddress{arg(0)+4},octets);
+            std::size_t at=2;std::vector<std::pair<std::vector<std::uint8_t>,std::vector<std::uint8_t>>> floors;
+            const auto take=[&](std::vector<std::uint8_t>& out){if(at+2>octets.size())return false;const std::size_t n=octets[at]|(std::size_t{octets[at+1]}<<8);at+=2;if(at+n>octets.size())return false;out.assign(octets.begin()+static_cast<std::ptrdiff_t>(at),octets.begin()+static_cast<std::ptrdiff_t>(at+n));at+=n;return true;};
+            const unsigned count=octets[0]|(unsigned{octets[1]}<<8);
+            for(unsigned i=0;i<count;++i){std::vector<std::uint8_t> lhs,rhs;if(!take(lhs) || !take(rhs))return done(ept_not_registered);floors.emplace_back(std::move(lhs),std::move(rhs));}
+            if(floors.size()<3)return done(ept_not_registered);
+            for(unsigned i=0;i<2;++i){
+                const auto& [lhs,rhs]=floors[i];if(lhs.size()!=19 || lhs[0]!=0x0d || rhs.size()!=2)return done(ept_not_registered);
+                if(const auto out=arg(i+1)){std::array<std::uint8_t,20> id{};std::copy(lhs.begin()+1,lhs.end(),id.begin());id[18]=rhs[0];id[19]=rhs[1];memory.write(GuestAddress{out},id);}
+            }
+            if(floors.size()<5 || floors[2].first.size()!=1 || floors[3].first.size()!=1 || floors[4].first.size()!=1)return done(ept_not_registered);
+            const TowerKind* kind=nullptr;
+            for(const auto& k:tower_kinds)if(floors[2].first[0]==k.rpc && floors[3].first[0]==k.endpoint && floors[4].first[0]==k.address)kind=&k;
+            if(!kind)return done(ept_not_registered);
+            const auto text_of=[](const std::vector<std::uint8_t>& b){std::string t(b.begin(),b.end());if(const auto z=t.find('\0');z!=t.npos)t.resize(z);return t;};
+            std::string endpoint,address;
+            if(kind->strings){endpoint=text_of(floors[3].second);address=text_of(floors[4].second);}
+            else{
+                if(floors[3].second.size()!=2 || floors[4].second.size()!=4)return done(ept_not_registered);
+                endpoint=std::to_string((unsigned{floors[3].second[0]}<<8)|floors[3].second[1]);
+                const auto& ip=floors[4].second;address=std::to_string(ip[0])+"."+std::to_string(ip[1])+"."+std::to_string(ip[2])+"."+std::to_string(ip[3]);
+            }
+            // 字串以 RpcStringFree 釋放（客體 heap、含結尾 NUL）。
+            const auto store_text=[&](unsigned index,std::string_view text)->bool{
+                if(!arg(index))return true;const auto pointer=allocate_heap(memory,text.size()+1);if(!pointer)return false;
+                std::vector<std::uint8_t> b(text.begin(),text.end());b.push_back(0);memory.write(GuestAddress{pointer},b);memory.store(GuestAddress{arg(index)},bits,pointer);return true;
+            };
+            if(!store_text(3,kind->protseq) || !store_text(4,endpoint) || !store_text(5,address))return done(rpc_no_memory);
+            return done(rpc_ok);
         }
     }catch(const MemoryFault&){return done(rpc_invalid_parameter);}
     catch(const SddlError&){return done(rpc_invalid_string_uuid);}

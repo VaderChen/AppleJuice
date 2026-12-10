@@ -12,7 +12,7 @@ namespace x64arm::virtual_firmware {
 // 客體平台採傳統 BIOS 描述，不公開宿主 UEFI 或韌體服務。
 enum class Type : std::uint32_t { Bios=1, Uefi=2 };
 inline constexpr Type type=Type::Bios;
-inline constexpr std::string_view manufacturer="x64arm",product="Windows compatibility environment",board="Virtual platform",version="1",bios="Virtual firmware",processor="x64arm virtual AMD64 processor";
+inline constexpr std::string_view manufacturer="x64arm",product="Windows compatibility environment",board="Virtual platform",version="1",bios="Virtual firmware",bios_date="01/01/2026",processor="x64arm virtual AMD64 processor";
 inline void put(std::vector<std::uint8_t>& bytes,unsigned at,std::uint64_t value,unsigned width=2){
     for(unsigned i=0;i<width;++i)bytes.at(at+i)=static_cast<std::uint8_t>(value>>(i*8));
 }
@@ -27,7 +27,7 @@ inline std::vector<std::uint8_t> smbios(unsigned processors,std::uint64_t memory
         for(const auto text:strings){table.insert(table.end(),text.begin(),text.end());table.push_back(0);}
         if(strings.size()==0)table.push_back(0);table.push_back(0);
     };
-    append(0,0x1a,0,{manufacturer,bios,"01/01/2026"},[](auto& e){e[4]=1;e[5]=2;e[8]=3;put(e,10,8,8);e[19]=type==Type::Uefi?8:0;e[20]=1;e[22]=e[23]=0xff;});
+    append(0,0x1a,0,{manufacturer,bios,bios_date},[](auto& e){e[4]=1;e[5]=2;e[8]=3;put(e,10,8,8);e[19]=type==Type::Uefi?8:0;e[20]=1;e[22]=e[23]=0xff;});
     append(1,0x1b,1,{manufacturer,product,version},[&](auto& e){
         e[4]=1;e[5]=2;e[6]=3;put(e,8,identity,8);put(e,16,identity^UINT64_C(0x78363461726d0001),8);
         e[15]=static_cast<std::uint8_t>((e[15]&0x0f)|0x40);e[16]=static_cast<std::uint8_t>((e[16]&0x3f)|0x80);e[24]=2;

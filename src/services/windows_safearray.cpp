@@ -16,7 +16,7 @@ std::span<const WindowsServiceDescriptor> safearray_service_descriptors(){
         {"oleaut32.dll","SafeArrayLock",1},{"oleaut32.dll","SafeArrayUnlock",1},{"oleaut32.dll","SafeArrayAccessData",2},{"oleaut32.dll","SafeArrayUnaccessData",1},
         {"oleaut32.dll","SafeArrayGetElement",3},{"oleaut32.dll","SafeArrayPutElement",3},{"oleaut32.dll","SafeArrayPtrOfIndex",3},
         {"oleaut32.dll","SafeArrayCopy",2},{"oleaut32.dll","SafeArrayCopyData",2},{"oleaut32.dll","SafeArrayRedim",2},
-        {"oleaut32.dll","SafeArraySetIID",2},{"oleaut32.dll","SafeArrayGetIID",2},
+        {"oleaut32.dll","SafeArraySetIID",2},{"oleaut32.dll","SafeArraySetRecordInfo",2},{"oleaut32.dll","SafeArrayGetRecordInfo",2},{"oleaut32.dll","SafeArrayGetIID",2},
         {"activeds.dll","ADsBuildVarArrayStr",3,0,0,2},{"activeds.dll","ADsBuildVarArrayInt",3,0,0,2}
     };return table;
 }
@@ -174,6 +174,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_safearray(GuestState& guest
         const auto a=op.view(arg(0),false);
         if(name=="SafeArrayGetVartype"){if(!arg(1) || !a.type)throw ArrayError{invalid};op.store(arg(1),16,a.type);return done(0);}
         if(name=="SafeArrayGetLBound" || name=="SafeArrayGetUBound"){if(!arg(2))throw ArrayError{invalid};if(!d(1) || d(1)>a.dims)throw ArrayError{badindex};const auto& bound=a.bounds[a.dims-d(1)];const auto value=static_cast<std::int64_t>(bound.second)+(name=="SafeArrayGetUBound"?static_cast<std::int64_t>(bound.first)-1:0);if(value<INT32_MIN || value>INT32_MAX)throw ArrayError{badindex};op.store(arg(2),32,static_cast<std::uint32_t>(value));return done(0);}
+        // 記錄陣列（FADF_RECORD）引擎尚未支援，view 已回 E_NOTIMPL；走到這裡的都不是記錄陣列，依文件回 E_INVALIDARG。
+        if(name=="SafeArraySetRecordInfo" || name=="SafeArrayGetRecordInfo"){if(name=="SafeArrayGetRecordInfo" && arg(1))op.store(arg(1),op.bits,0);throw ArrayError{invalid};}
         if(name=="SafeArraySetIID" || name=="SafeArrayGetIID"){if(!(a.flags&0x40) || !arg(1))throw ArrayError{invalid};if(name=="SafeArrayGetIID")op.copy_bytes(arg(1),a.address-16,16);else op.copy_bytes(a.address-16,arg(1),16);return done(0);}
         if(name=="SafeArrayLock" || name=="SafeArrayAccessData"){if(a.locks==UINT32_MAX)throw ArrayError{0x8000ffffU};if(name=="SafeArrayAccessData"){if(!arg(1))throw ArrayError{invalid};op.store(arg(1),op.bits,a.data);}op.store(a.address+8,32,a.locks+1);return done(0);}
         if(name=="SafeArrayUnlock" || name=="SafeArrayUnaccessData"){if(!a.locks)throw ArrayError{0x8000ffffU};op.store(a.address+8,32,a.locks-1);return done(0);}

@@ -255,7 +255,28 @@ std::optional<std::uint32_t> WindowsServices::invoke_guest_service(GuestState& s
 void WindowsServices::poll_guest_services(GuestMemory& memory){
     if(registry_io_busy_)return; // 不可重入尚未完成的登錄交易；其他 I/O／音訊輪詢照常進行。
     (void)memory;namespace gs=guest_service;if(guest_service_waits_.empty() || gs::now()<guest_service_poll_time_+10)return;guest_service_poll_time_=gs::now();
+    idle_cost::Lap cost("guest_service","transaction"); // 診斷：分開登錄重載與逐一判定
     RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);if(transaction.error)return;
+    cost.next("evaluate");
+    // 判定只取決於登錄內容、等待本身（服務、種類、序號、期限）、分派器是否已停止，以及相關程序是否存活。前三者與上次判定時
+    // 相同就不重做（每個等待要查一到兩次程序存活，服務程序閒置時每輪都付這筆成本），程序存活另以
+    // 100 ms 週期複查。登錄檔只以原子取代更新，已解析快取的檔案戳記相同即內容相同。X64ARM_GUEST_SERVICE_POLL_GATE=0 恢復每輪判定。
+    static const bool gate=[] {const auto* value=std::getenv("X64ARM_GUEST_SERVICE_POLL_GATE");return !value || std::string_view(value)!="0";}();
+    if(gate){
+        struct Seen {const WindowsServices* owner{};std::array<std::uint64_t,7> stamp{};std::vector<std::uint64_t> waits;std::uint64_t checked{};};
+        static thread_local Seen seen;
+        std::vector<std::uint64_t> waits;bool due=false;const auto now=gs::now();
+        for(const auto& [id,wait]:guest_service_waits_){
+            const auto it=threads_.items.find(id);if(it==threads_.items.end() || it->second.status!=ThreadStatus::Waiting || it->second.wait.kind!=ThreadWaitKind::ServiceControl)continue;
+            const auto dispatch=std::find_if(guest_service_dispatchers_.begin(),guest_service_dispatchers_.end(),[&](const auto& entry){return entry.second.dispatcher==id;});
+            waits.insert(waits.end(),{id,wait.kind,wait.sequence,wait.deadline,std::hash<std::u16string>{}(wait.label),
+                dispatch==guest_service_dispatchers_.end()?std::uint64_t{2}:std::uint64_t{dispatch->second.stopped}});
+            if(wait.kind!=2 && now>=wait.deadline)due=true;
+        }
+        const auto& cache=registry_store_cache_;const bool cached=cache.valid && cache.owner==&runtime_.registry;
+        if(cached && !due && seen.owner==this && seen.stamp==cache.stamp && seen.waits==waits && now<seen.checked+100)return;
+        seen.owner=cached?this:nullptr;seen.stamp=cache.stamp;seen.waits=std::move(waits);seen.checked=now;
+    }
     for(const auto& [id,wait]:guest_service_waits_){auto it=threads_.items.find(id);if(it==threads_.items.end() || it->second.status!=ThreadStatus::Waiting || it->second.wait.kind!=ThreadWaitKind::ServiceControl)continue;
         try{
             const auto record=runtime_.registry.keys.find(gs::path(wait.label));bool ready=record==runtime_.registry.keys.end();
