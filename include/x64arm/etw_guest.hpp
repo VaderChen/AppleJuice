@@ -17,7 +17,8 @@ Descriptor descriptor(const GuestMemory&,std::uint64_t);
 void data(const GuestMemory&,Record&,std::uint32_t count,std::uint64_t descriptors,bool descriptor_type);
 Record classic(const GuestMemory&,std::uint64_t header,bool x86);
 struct InstanceInfo {Guid event_class{};std::uint32_t id{};};
-Record instance(const GuestMemory&,std::uint64_t header,bool x86,const InstanceInfo& child,const InstanceInfo& parent);
+// header_size：EVENT_INSTANCE_HEADER 為 56；NtTraceEvent 的 EVENT_INSTANCE_GUID_HEADER 為 72（事件類別與上層以 GUID 表示）。
+Record instance(const GuestMemory&,std::uint64_t header,bool x86,const InstanceInfo& child,const InstanceInfo& parent,unsigned header_size=56);
 Bytes logfile_header(const Header&,bool x86,std::uint64_t logger_name,std::uint64_t file_name);
 std::size_t event_size(const Record&,bool x86,bool event_record);
 Bytes event(const Record&,bool x86,bool event_record,std::uint64_t arena,std::uint64_t timestamp,std::uint64_t context);

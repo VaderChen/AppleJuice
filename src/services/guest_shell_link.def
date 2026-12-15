@@ -2,3 +2,7 @@ LIBRARY applejuice-shell-link.dll
 EXPORTS
     DllGetClassObject
     DllCanUnloadNow
+    SHCreateShellFolderView=shell_view_create
+    SHCreateShellFolderViewEx=shell_view_create_ex
+    SHFind_InitMenuPopup=shell_find_menu
+    SHShellFolderView_Message=shell_view_message

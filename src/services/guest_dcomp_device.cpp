@@ -52,6 +52,12 @@ struct Lifetime {
     Lifetime(){InterlockedIncrement(&live_objects);}
     ~Lifetime(){InterlockedDecrement(&live_objects);}
     ULONG retain(){return InterlockedIncrement(&refs);}
+    // 只有尚未歸零（未進入解構）時才加一；給只握有原始指標的全域串列使用。
+    bool try_retain(){
+        LONG count=refs;
+        while(count>0){const LONG previous=InterlockedCompareExchange(&refs,count+1,count);if(previous==count)return true;count=previous;}
+        return false;
+    }
     template<class T> ULONG dispose(T *self){
         const ULONG count=InterlockedDecrement(&refs);
         if(!count){self->~T();HeapFree(GetProcessHeap(),0,self);}
@@ -422,9 +428,11 @@ public:
     float offset_x{},offset_y{};
     D2D_RECT_F clip{};
     bool has_clip{};
+    // DCompositionAttachMouseWheelToHwnd／DCompositionAttachMouseDragToHwnd：落在這個視覺子樹的滾輪／拖曳輸入改送到的視窗。
+    HWND wheel_window{},drag_window{};
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE interpolation=DCOMPOSITION_BITMAP_INTERPOLATION_MODE_INHERIT;
     explicit Visual(Device *device):owner(device){}
-    ~Visual(){Lock lock(owner->mutex);while(first)detach_child(first);}
+    ~Visual();
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,void **out) override{
         if(!out)return E_POINTER;
         *out=nullptr;
@@ -678,6 +686,11 @@ static void scan_direct(DirectScan& scan,const Visual& visual,const Matrix& pare
 
 SRWLOCK target_lock=SRWLOCK_INIT;
 Target *all_targets;
+LONG attached_visuals; // 附加了滾輪或拖曳視窗的視覺數；為 0 時勾點直接放行
+// 曾要求輸入轉送（不清除，勾點也不卸除）。附加時先設定再掃描既有目標；建立目標時在插入清單之後讀取：
+// 新目標不論插在掃描之前或之後，至少一方會替它的執行緒安裝勾點。
+LONG input_wanted;
+static HRESULT hook_window_thread(HWND window);
 class Target final:public IDCompositionTarget {
     Lifetime life_;
     Reference<Backend> renderer_;
@@ -693,6 +706,7 @@ public:
     HWND window;
     BOOL topmost;
     Target(Device *owner,HWND window,BOOL topmost):owner(owner),window(window),topmost(topmost){}
+    bool acquire(){return life_.try_retain();}
     ~Target(){
         Lock lock(owner->mutex);
         if(direct_)direct_->SetPrivateData(guid_window_binding,0,nullptr);
@@ -909,7 +923,10 @@ HRESULT Device::CreateTargetForHwnd(HWND hwnd,BOOL top,IDCompositionTarget **out
     }
     target->all_next=all_targets;all_targets=target;
     ReleaseSRWLockExclusive(&target_lock);
-    target->next=targets;targets=target;*out=target;return S_OK;
+    target->next=targets;targets=target;*out=target;
+    // 曾要求輸入轉送時，新目標視窗的執行緒也要攔截（失敗不影響合成）。
+    if(InterlockedCompareExchange(&input_wanted,0,0))(void)hook_window_thread(hwnd);
+    return S_OK;
 }
 HRESULT Device::CreateVisual(IDCompositionVisual **out){
     if(!out)return E_POINTER;
@@ -949,8 +966,185 @@ static HRESULT create_device(IUnknown *rendering_device,REFIID iid,void **out,bo
     hr=device->QueryInterface(iid,out);
     device->Release();return hr;
 }
+// ---- 輸入轉送 ----
+// 合成目標視窗收到的滑鼠滾輪（WM_MOUSEWHEEL／WM_MOUSEHWHEEL）與左鍵拖曳（按下到放開之間的 WM_LBUTTONDOWN／WM_MOUSEMOVE／WM_LBUTTONUP），
+// 依目前的視覺樹命中測試：最上層命中的內容（後加入的子視覺在上、子視覺在父內容之上）往上找最近一個附加了視窗的視覺，訊息改送到該視窗，
+// 用戶端座標依 MapWindowPoints 換算。以 WH_GETMESSAGE 勾點攔截，勾點裝在目標視窗所屬的執行緒（附加時對既有目標安裝，之後建立的目標於建立時安裝）。
+// 勾點不卸除，所以安裝時把本模組釘住，避免 FreeLibrary 後勾點指向已卸載的程式碼。
+Visual::~Visual(){
+    Lock lock(owner->mutex);
+    if(wheel_window)InterlockedDecrement(&attached_visuals);
+    if(drag_window)InterlockedDecrement(&attached_visuals);
+    while(first)detach_child(first);
+}
+static bool content_bounds(const Visual& visual,const Matrix& world,RECT& out){
+    UINT w=0,h=0;
+    if(visual.content){w=visual.content->width;h=visual.content->height;}
+    else if(visual.chain){DXGI_SWAP_CHAIN_DESC1 desc{};if(FAILED(visual.chain->GetDesc1(&desc)))return false;w=desc.Width;h=desc.Height;}
+    else return false;
+    const D2D_POINT_2F corners[4]{world.apply(0,0),world.apply(static_cast<float>(w),0),world.apply(0,static_cast<float>(h)),world.apply(static_cast<float>(w),static_cast<float>(h))};
+    float l=corners[0].x,r=l,t=corners[0].y,b=t;
+    for(const auto& p:corners){if(!finite(p.x)||!finite(p.y))return false;l=p.x<l?p.x:l;r=p.x>r?p.x:r;t=p.y<t?p.y:t;b=p.y>b?p.y:b;}
+    out={static_cast<LONG>(l),static_cast<LONG>(t),static_cast<LONG>(r+0.999f),static_cast<LONG>(b+0.999f)};
+    return true;
+}
+// 回傳最上層命中的視覺（沒有命中回 nullptr）。
+static const Visual *hit_tree(const Visual& visual,const Matrix& parent,RECT clip,POINT point,unsigned depth){
+    if(depth>max_tree_depth)return nullptr;
+    const Matrix offset{1,0,0,1,visual.offset_x,visual.offset_y};
+    const Matrix world=visual.transform.then(offset).then(parent);
+    if(!world.valid())return nullptr;
+    if(visual.has_clip && world.aligned())clip=transformed_clip(visual.clip,world,clip);
+    if(empty(clip) || point.x<clip.left || point.x>=clip.right || point.y<clip.top || point.y>=clip.bottom)return nullptr;
+    for(auto *child=visual.last;child;child=child->previous)if(const auto *hit=hit_tree(*child,world,clip,point,depth+1))return hit;
+    RECT bounds{};
+    if(content_bounds(visual,world,bounds) && point.x>=bounds.left && point.x<bounds.right && point.y>=bounds.top && point.y<bounds.bottom)return &visual;
+    return nullptr;
+}
+// 目標視窗內用戶端座標 point 的附加視窗（wheel＝true 取滾輪，否則取拖曳）。
+// 鎖定順序與 CreateTargetForHwnd 相同（裝置鎖在 target_lock 之前）：先在 target_lock 下取得目標的參考，放開後才鎖裝置。
+static HWND attached_window(HWND window,POINT point,bool wheel){
+    Target *target=nullptr;
+    AcquireSRWLockShared(&target_lock);
+    for(auto *at=all_targets;at;at=at->all_next)if(at->window==window){if(at->acquire())target=at;break;}
+    ReleaseSRWLockShared(&target_lock);
+    if(!target)return nullptr;
+    HWND found=nullptr;
+    RECT client{};
+    if(GetClientRect(window,&client)){
+        Lock lock(target->owner->mutex);
+        if(target->root)for(const Visual *hit=hit_tree(*target->root.get(),{},client,point,1);hit && !found;hit=hit->parent){
+            const HWND candidate=wheel?hit->wheel_window:hit->drag_window;
+            if(candidate)found=candidate;
+        }
+    }
+    target->Release();
+    return found && IsWindow(found)?found:nullptr;
+}
+static void move_client_point(MSG& msg,HWND to){
+    POINT p{static_cast<SHORT>(LOWORD(msg.lParam)),static_cast<SHORT>(HIWORD(msg.lParam))};
+    MapWindowPoints(msg.hwnd,to,&p,1);
+    msg.lParam=MAKELPARAM(static_cast<WORD>(p.x),static_cast<WORD>(p.y));
+    msg.hwnd=to;
+}
+// 每個目標視窗執行緒一個勾點與拖曳狀態。執行緒識別碼可能重用，所以另記建立時間；已結束執行緒的節點重複使用。
+// 拖曳狀態只由該執行緒的勾點讀寫；其他欄位在 input_lock 下由安裝端寫入。
+struct InputThread {
+    InputThread *next;
+    DWORD thread;
+    HANDLE handle; // 持有執行緒控制代碼：執行緒識別碼在控制代碼關閉前不會被重用
+    HHOOK hook;
+    HWND source,destination;
+};
+SRWLOCK input_lock=SRWLOCK_INIT;
+InputThread *input_threads;
+static bool live_thread(const InputThread& node){return node.handle && WaitForSingleObject(node.handle,0)==WAIT_TIMEOUT;}
+static InputThread *current_input(){
+    const DWORD self=GetCurrentThreadId();
+    InputThread *found=nullptr;
+    AcquireSRWLockShared(&input_lock);
+    for(auto *at=input_threads;at && !found;at=at->next)if(at->thread==self && at->hook)found=at;
+    ReleaseSRWLockShared(&input_lock);
+    return found;
+}
+LRESULT CALLBACK input_hook(int code,WPARAM removal,LPARAM data){
+    if(code==HC_ACTION && removal==PM_REMOVE && data && InterlockedCompareExchange(&attached_visuals,0,0)){
+        auto& msg=*reinterpret_cast<MSG *>(data);
+        InputThread *state=current_input();
+        if(msg.message==WM_MOUSEWHEEL || msg.message==WM_MOUSEHWHEEL){
+            POINT p{static_cast<SHORT>(LOWORD(msg.lParam)),static_cast<SHORT>(HIWORD(msg.lParam))}; // 螢幕座標
+            if(ScreenToClient(msg.hwnd,&p))if(const HWND to=attached_window(msg.hwnd,p,true))msg.hwnd=to;
+        }else if(msg.message==WM_LBUTTONDOWN || msg.message==WM_LBUTTONDBLCLK){
+            // 每次按下重新決定拖曳；沒命中附加視覺就結束先前遺留的拖曳。
+            const POINT p{static_cast<SHORT>(LOWORD(msg.lParam)),static_cast<SHORT>(HIWORD(msg.lParam))};
+            const HWND to=attached_window(msg.hwnd,p,false);
+            if(state){state->source=to?msg.hwnd:nullptr;state->destination=to;}
+            if(to)move_client_point(msg,to);
+        }else if(state && state->source && msg.message==WM_MOUSEMOVE && msg.hwnd==state->source){
+            // 左鍵已放開（放開訊息送到別的視窗）就結束拖曳，不再轉送。
+            const HWND to=state->destination;
+            if(!(msg.wParam&MK_LBUTTON))state->source=state->destination=nullptr;
+            else if(to && IsWindow(to))move_client_point(msg,to);
+        }else if(state && state->source && msg.message==WM_LBUTTONUP){
+            const HWND to=state->destination;
+            const bool from_source=msg.hwnd==state->source;
+            state->source=state->destination=nullptr;
+            if(from_source && to && IsWindow(to))move_client_point(msg,to);
+        }
+    }
+    return CallNextHookEx(nullptr,code,removal,data);
+}
+// 在視窗所屬的執行緒安裝勾點（已安裝則略過）。已結束執行緒的節點（控制代碼已觸發）回收重用。
+static HRESULT hook_window_thread(HWND window){
+    DWORD process=0;
+    const DWORD thread=GetWindowThreadProcessId(window,&process);
+    if(!thread || process!=GetCurrentProcessId())return HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE);
+    AcquireSRWLockExclusive(&input_lock);
+    InputThread *node=nullptr,*spare=nullptr;
+    for(auto *at=input_threads;at && !node;at=at->next){
+        const bool live=live_thread(*at);
+        if(live && at->thread==thread)node=at;
+        else if(!live && !spare)spare=at;
+    }
+    if(node && node->hook){ReleaseSRWLockExclusive(&input_lock);return S_OK;}
+    HRESULT hr=S_OK;
+    if(!node){
+        const HANDLE handle=OpenThread(SYNCHRONIZE|THREAD_QUERY_LIMITED_INFORMATION,FALSE,thread);
+        if(!handle){const DWORD error=GetLastError();ReleaseSRWLockExclusive(&input_lock);return HRESULT_FROM_WIN32(error?error:ERROR_INVALID_THREAD_ID);}
+        if(spare){
+            node=spare;
+            if(node->hook)UnhookWindowsHookEx(node->hook);
+            if(node->handle)CloseHandle(node->handle);
+        }else{
+            node=static_cast<InputThread *>(HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(InputThread)));
+            if(!node){CloseHandle(handle);ReleaseSRWLockExclusive(&input_lock);return E_OUTOFMEMORY;}
+            node->next=input_threads;input_threads=node;
+        }
+        node->thread=thread;node->handle=handle;node->hook=nullptr;node->source=node->destination=nullptr;
+    }
+    HMODULE self=nullptr;
+    if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,reinterpret_cast<LPCWSTR>(&input_hook),&self))
+        hr=HRESULT_FROM_WIN32(GetLastError());
+    if(SUCCEEDED(hr)){
+        node->hook=SetWindowsHookExW(WH_GETMESSAGE,input_hook,self,thread);
+        if(!node->hook){const DWORD error=GetLastError();hr=HRESULT_FROM_WIN32(error?error:ERROR_HOOK_NOT_INSTALLED);}
+    }
+    ReleaseSRWLockExclusive(&input_lock);
+    return hr;
+}
+// 對所有既有目標視窗的執行緒盡力安裝勾點（與 CreateTargetForHwnd 相同）：已銷毀或其他程序的視窗略過，
+// 個別失敗不影響其他目標；只有記憶體不足時回報。鎖定順序 target_lock 在 input_lock 之前。
+static HRESULT hook_targets(){
+    HRESULT hr=S_OK;
+    AcquireSRWLockShared(&target_lock);
+    for(auto *at=all_targets;at;at=at->all_next){
+        if(!IsWindow(at->window))continue;
+        if(hook_window_thread(at->window)==E_OUTOFMEMORY)hr=E_OUTOFMEMORY;
+    }
+    ReleaseSRWLockShared(&target_lock);
+    return hr;
+}
+static HRESULT attach_input(IDCompositionVisual *visual,HWND window,BOOL enable,bool wheel){
+    Reference<Visual> target;
+    if(FAILED(Visual::get(visual,target)))return E_INVALIDARG;
+    if(enable && (!window || !IsWindow(window)))return HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE);
+    if(enable){InterlockedExchange(&input_wanted,1);const HRESULT hr=hook_targets();if(FAILED(hr))return hr;}
+    Lock lock(target->owner->mutex);
+    HWND& slot=wheel?target->wheel_window:target->drag_window;
+    const bool had=slot!=nullptr;
+    slot=enable?window:nullptr;
+    if(!had && slot)InterlockedIncrement(&attached_visuals);
+    else if(had && !slot)InterlockedDecrement(&attached_visuals);
+    return S_OK;
+}
 } // namespace
 
+extern "C" HRESULT WINAPI DCompositionAttachMouseWheelToHwnd(IDCompositionVisual *visual,HWND hwnd,BOOL enable){
+    return attach_input(visual,hwnd,enable,true);
+}
+extern "C" HRESULT WINAPI DCompositionAttachMouseDragToHwnd(IDCompositionVisual *visual,HWND hwnd,BOOL enable){
+    return attach_input(visual,hwnd,enable,false);
+}
 extern "C" HRESULT WINAPI DCompositionCreateDevice(IDXGIDevice *dxgi,REFIID iid,void **out){
     return create_device(dxgi,iid,out,true);
 }

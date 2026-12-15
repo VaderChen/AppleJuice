@@ -96,6 +96,9 @@ if(service.family=="tapi32.dll"){
         if(one_of({"phoneGetIcon","phoneConfigDialog"}))return finish(phone_bad_device);
         // 輔助電話：沒有登記的請求接收者（TAPIERR_NOREQUESTRECIPIENT −2）；沒有撥號位置（TAPIERR_REQUESTFAILED −16）。
         if(base=="tapiRequestMakeCall")return finish(static_cast<std::uint32_t>(-2));
+        // 已淘汰的 tapiRequestMediaCall(hwnd, wRequestID, 裝置類別, 裝置識別碼, dwSize, dwSecure, 目的位址, 程式名稱, 受話方, 註解) 與
+        // tapiRequestDrop(hwnd, wRequestID)：同樣沒有登記的請求接收者。
+        if(base=="tapiRequestMediaCall" || base=="tapiRequestDrop")return finish(static_cast<std::uint32_t>(-2));
         if(base=="tapiGetLocationInfo")return finish(static_cast<std::uint32_t>(-16));
         // 其餘 phone*：第一個參數是 hPhone。
         if(phone)return finish(phone_bad_phone);

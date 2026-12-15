@@ -17,6 +17,7 @@
 #include "crt_timezone.hpp"
 #include "crt_time_limits.h"
 #include "monotonic_clock.hpp"
+#include "filetime_calendar.hpp"
 #include "windows_math_environment.hpp"
 #include "service_callback_task.hpp"
 #include <algorithm>
@@ -189,16 +190,12 @@ std::int64_t read_time_value(const GuestMemory& memory,std::uint64_t address,boo
 bool crt_calendar(std::int64_t seconds,std::int64_t maximum,std::tm& value){
     const auto stamp=static_cast<std::time_t>(seconds);return seconds>=0 && seconds<=maximum && ::gmtime_r(&stamp,&value);
 }
-bool valid_date(unsigned year,unsigned month,unsigned day,unsigned hour,unsigned minute,unsigned second,unsigned millisecond=0){
-    if(year<1601 || year>30827 || !month || month>12 || !day || hour>23 || minute>59 || second>59 || millisecond>999)return false;
-    constexpr std::array<unsigned,12> days{31,28,31,30,31,30,31,31,30,31,30,31};
-    return day<=days[month-1]+(month==2 && year%4==0 && (year%100!=0 || year%400==0)?1U:0U);
-}
+using filetime_calendar::valid_date; // 與 worker 本地路徑共用（filetime_calendar.hpp）
 using SystemTime=std::array<unsigned,8>;
 SystemTime system_time(const GuestMemory& memory,std::uint64_t address){SystemTime result{};for(unsigned i=0;i<8;++i)result[i]=static_cast<unsigned>(memory.load(GuestAddress{address+i*2},16));return result;}
 std::optional<std::int64_t> system_seconds(const SystemTime& f){
-    if(!valid_date(f[0],f[1],f[3],f[4],f[5],f[6],f[7]))return {};
-    std::tm value{};value.tm_year=static_cast<int>(f[0])-1900;value.tm_mon=static_cast<int>(f[1])-1;value.tm_mday=static_cast<int>(f[3]);value.tm_hour=static_cast<int>(f[4]);value.tm_min=static_cast<int>(f[5]);value.tm_sec=static_cast<int>(f[6]);return static_cast<std::int64_t>(::timegm(&value));
+    // 與檔案時間換算共用整數算式（filetime_calendar.hpp）：宿主 timegm 對 1900 年以前回 -1。
+    return filetime_calendar::unix_seconds(f);
 }
 struct Zone {std::int64_t bias{},standard_bias{},daylight_bias{};SystemTime standard{},daylight{};};
 std::optional<std::int64_t> transition(SystemTime date,unsigned year){
@@ -233,7 +230,7 @@ std::optional<std::int64_t> cutover_time(const SystemTime& rule,std::int64_t cur
 }
 #include "windows_time_zone.inc"
 void write_system_time(GuestMemory& memory,std::uint64_t address,const std::tm& value,unsigned milliseconds){
-    const std::array<unsigned,8> out{static_cast<unsigned>(value.tm_year+1900),static_cast<unsigned>(value.tm_mon+1),static_cast<unsigned>(value.tm_wday),static_cast<unsigned>(value.tm_mday),static_cast<unsigned>(value.tm_hour),static_cast<unsigned>(value.tm_min),static_cast<unsigned>(value.tm_sec),milliseconds};
+    const auto out=filetime_calendar::system_time_fields(value,milliseconds);
     memory.check(GuestAddress{address},16,Access::Write);for(unsigned i=0;i<8;++i)memory.store(GuestAddress{address+i*2},16,out[i]);
 }
 
@@ -842,9 +839,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_time(GuestState& state,Gues
             result=1;
         }
     }else if(symbol=="FileTimeToSystemTime" || symbol=="FileTimeToDosDateTime"){
-        const auto ticks=memory.load(GuestAddress{arg(0)},64);const auto seconds=static_cast<std::time_t>(static_cast<std::int64_t>(ticks/10000000)-INT64_C(11644473600));std::tm value{};
-        if(ticks>>63 || !::gmtime_r(&seconds,&value))last_error_=87;
-        else if(symbol=="FileTimeToSystemTime"){write_system_time(memory,arg(1),value,static_cast<unsigned>((ticks/10000)%1000));result=1;}
+        // 換算與 worker 本地路徑共用 filetime_calendar.hpp；worker 只處理成功的情況，錯誤交回這裡設 LastError。
+        const auto ticks=memory.load(GuestAddress{arg(0)},64);const auto calendar=filetime_calendar::to_calendar(ticks);std::tm value=calendar.value_or(std::tm{});
+        if(!calendar)last_error_=87;
+        else if(symbol=="FileTimeToSystemTime"){write_system_time(memory,arg(1),value,filetime_calendar::filetime_milliseconds(ticks));result=1;}
         else if(value.tm_year<80 || value.tm_year>207)last_error_=87;
         else {memory.check(GuestAddress{arg(1)},2,Access::Write);memory.check(GuestAddress{arg(2)},2,Access::Write);
             const auto date=(static_cast<unsigned>(value.tm_year-80)<<9)|(static_cast<unsigned>(value.tm_mon+1)<<5)|static_cast<unsigned>(value.tm_mday);
@@ -854,11 +852,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_time(GuestState& state,Gues
         std::array<unsigned,8> fields_in{};const bool system=symbol=="SystemTimeToFileTime";
         if(system)for(unsigned i=0;i<8;++i)fields_in[i]=static_cast<unsigned>(memory.load(GuestAddress{arg(0)+i*2},16));
         else {const auto date=static_cast<std::uint16_t>(arg(0)),time=static_cast<std::uint16_t>(arg(1));fields_in={1980U+(date>>9),static_cast<unsigned>((date>>5)&15),0,static_cast<unsigned>(date&31),static_cast<unsigned>(time>>11),static_cast<unsigned>((time>>5)&63),static_cast<unsigned>((time&31)*2),0};}
-        if(!valid_date(fields_in[0],fields_in[1],fields_in[3],fields_in[4],fields_in[5],fields_in[6],fields_in[7]))last_error_=87;
-        else {std::tm value{};value.tm_year=static_cast<int>(fields_in[0])-1900;value.tm_mon=static_cast<int>(fields_in[1])-1;value.tm_mday=static_cast<int>(fields_in[3]);value.tm_hour=static_cast<int>(fields_in[4]);value.tm_min=static_cast<int>(fields_in[5]);value.tm_sec=static_cast<int>(fields_in[6]);
-            const auto seconds=static_cast<std::int64_t>(::timegm(&value))+INT64_C(11644473600);const auto ticks=static_cast<std::uint64_t>(seconds)*10000000+fields_in[7]*10000;
-            if(seconds<0 || ticks>>63)last_error_=87;else {memory.store(GuestAddress{arg(system?1:2)},64,ticks);result=1;}
-        }
+        if(const auto ticks=filetime_calendar::to_filetime(fields_in)){memory.store(GuestAddress{arg(system?1:2)},64,*ticks);result=1;}
+        else last_error_=87;
     }else if (symbol=="__timezone") result=timezone_cell;
     else if (symbol=="__daylight") result=daylight_cell;
     else if (symbol=="__tzname") result=names;

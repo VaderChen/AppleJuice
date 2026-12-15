@@ -1,9 +1,12 @@
+// spirv_buffer_bounds.hpp 需要 spv::HasResultAndType：必須在第一次引入 spirv.hpp（經 spirv_msl.hpp）之前定義。
+#define SPV_ENABLE_UTILITY_CODE
 #include "x64arm/windows_graphics.hpp"
 #include "shader_memory_cache.hpp"
 #include <vkd3d_shader.h>
 #include <spirv_msl.hpp>
 #include "spirv_point_geometry.hpp"
 #include "spirv_geometry_stream.hpp"
+#include "spirv_buffer_bounds.hpp"
 #include "d3d12_geometry_stream.hpp"
 #include <algorithm>
 #include <bit>
@@ -138,6 +141,8 @@ template<typename T> struct spvTypedBufferEntry { T value; uint offset; uint cou
 template<typename T> struct spvTypedBuffer
 {
     T value; uint offset; uint count;
+    spvTypedBuffer(T value_, uint offset_, uint count_) : value(value_), offset(offset_), count(count_) {}
+    spvTypedBuffer(T value_) : value(value_), offset(0u), count(0xffffffffu) {}
     auto read(uint i) { return i < count ? value.read(i + offset) : decltype(value.read(0u))(0); }
     template<typename V> void write(V v, uint i) { if (i < count) value.write(v, i + offset); }
     uint get_width() { return count; }
@@ -175,6 +180,56 @@ void rewrite_typed_buffer_arrays(GraphicsModernShader& result){
     if(header==std::string::npos)throw std::invalid_argument("MSL 缺少 metal 命名空間宣告");
     source.insert(source.find('\n',header)+1,typed_buffer_helpers);
 }
+// 離散的型別化緩衝（Buffer<T>／RWBuffer<T>，非陣列）：Metal 的 texture buffer 檢視只能從 16 位元組對齊的位移開始，D3D12 的
+// FirstElement 沒有這個限制（Forza Horizon 6 每幀在上傳環形緩衝配置一段 R32_UINT 實例清單，起點多半只對齊 4 位元組；
+// 檢視退回整段緩衝後著色器從緩衝開頭讀，道具每幀隨機缺漏）。與描述元陣列相同：檢視從對齊後的位移建立，殘餘元素位移與
+// 元素數經常數表（種類 15，依原生貼圖槽索引，每筆 uint2）傳入；入口參數改名後在本體開頭包成 spvTypedBuffer，
+// 輔助函式的參數型別一併改成包裝型別。未綁定的槽元素數為 0，讀取回傳 0（與 D3D 的空描述元相同）。
+// X64ARM_D3D12_TYPED_BUFFER_RANGES=0 關閉（對照）。
+void rewrite_typed_buffers(GraphicsModernShader& result){
+    static const bool enabled=[] {const auto* text=std::getenv("X64ARM_D3D12_TYPED_BUFFER_RANGES");return !text || std::string_view(text)!="0";}();
+    auto& source=result.source;
+    if(!enabled || source.find("texture_buffer<")==std::string::npos)return;
+    const auto entry=source.rfind(" xlatMtlMain(");if(entry==std::string::npos)return;
+    const auto params_open=source.find('(',entry);const auto params_close=reduction_match(source,params_open);if(params_close==std::string::npos)return;
+    const auto body_open=source.find('{',params_close);if(body_open==std::string::npos)return;
+    const std::string params=source.substr(params_open+1,params_close-params_open-1);
+    struct Typed {std::string type,name;unsigned slot{};std::size_t name_end{};};std::vector<Typed> typed;unsigned limit=0;
+    {static const std::regex declared(R"(\b(texture_buffer<[^<>]*>)\s+(\w+)\s*\[\[\s*texture\((\d+)\)\s*\]\])");
+        for(auto it=std::sregex_iterator(params.begin(),params.end(),declared);it!=std::sregex_iterator();++it){
+            const auto slot=static_cast<unsigned>(std::stoul((*it)[3]));if(slot>=128)return; // 超出常數表範圍：整支維持原樣
+            typed.push_back({(*it)[1],(*it)[2],slot,params_open+1+static_cast<std::size_t>(it->position(2)+it->length(2))});limit=std::max(limit,slot+1);
+        }}
+    if(typed.empty())return;
+    // 已用的 buffer 槽：常數表接在最大槽之後（不得超過 30）。
+    unsigned next_slot=0;{static const std::regex slot(R"(\[\[\s*buffer\((\d+)\)\s*\]\])");for(auto it=std::sregex_iterator(params.begin(),params.end(),slot);it!=std::sregex_iterator();++it)next_slot=std::max(next_slot,static_cast<unsigned>(std::stoul((*it)[1]))+1);}
+    if(result.buffer_sizes_slot!=UINT32_MAX)next_slot=std::max(next_slot,result.buffer_sizes_slot+1);
+    for(const auto slot:result.tess_slots)if(slot!=UINT32_MAX)next_slot=std::max(next_slot,slot+1);
+    for(const auto& b:result.bindings)if(b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=15))next_slot=std::max(next_slot,b.native_slot+1);
+    if(next_slot>30)return; // 沒有可用的 buffer 槽：維持原樣（與改寫前行為相同）
+    // 由後往前改寫，前面的位置不受影響：本體開頭的包裝宣告 → 新增的入口參數 → 入口參數改名 → 輔助函式的參數型別。
+    std::string wrapped="\n";
+    for(const auto& item:typed)wrapped+="    spvTypedBuffer<"+item.type+"> "+item.name+"{"+item.name+"_spvRaw, spvTypedRanges["+std::to_string(item.slot)+"].x, spvTypedRanges["+std::to_string(item.slot)+"].y};\n";
+    source.insert(body_open+1,wrapped);
+    source.insert(params_close,", constant uint2* spvTypedRanges [[buffer("+std::to_string(next_slot)+")]]");
+    for(auto item=typed.rbegin();item!=typed.rend();++item)source.insert(item->name_end,"_spvRaw");
+    {constexpr std::string_view token="texture_buffer<";std::vector<std::size_t> sites;
+        for(auto at=source.find(token);at!=std::string::npos && at<entry;at=source.find(token,at+1)){
+            const auto prefixed=[&](std::string_view prefix){return at>=prefix.size() && std::string_view(source).substr(at-prefix.size(),prefix.size())==prefix;};
+            if(prefixed("spvTypedBufferArray<") || prefixed("spvDescriptorArray<") || prefixed("spvTypedBuffer<"))continue;
+            sites.push_back(at);
+        }
+        for(auto site=sites.rbegin();site!=sites.rend();++site){
+            const auto close=source.find('>',*site);if(close==std::string::npos)continue;
+            source.insert(close+1,">");source.insert(*site,"spvTypedBuffer<");
+        }}
+    if(source.find("struct spvTypedBufferEntry")==std::string::npos){
+        const auto header=source.find("using namespace metal;");
+        if(header==std::string::npos)throw std::invalid_argument("MSL 缺少 metal 命名空間宣告");
+        source.insert(source.find('\n',header)+1,typed_buffer_helpers);
+    }
+    GraphicsBinding ranges{};ranges.type=15;ranges.native_slot=next_slot;ranges.count=limit;result.bindings.push_back(ranges);
+}
 void rewrite_reduction_samples(GraphicsModernShader& result,std::uint32_t stage){
     // X64ARM_D3D12_SAMPLER_REDUCTION=0 關閉（對照）；預設模擬明確 LOD 的取樣（SampleLevel，Hi-Z 等 min/max 金字塔的用法）；
     // X64ARM_D3D12_SAMPLER_REDUCTION_IMPLICIT=1 另含像素著色器的隱含 LOD 取樣（對照用，待量測成本後決定預設）。
@@ -190,13 +245,20 @@ void rewrite_reduction_samples(GraphicsModernShader& result,std::uint32_t stage)
     // 已用的 buffer 槽：新增的旗標參數接在最大槽之後（不得超過 30）。
     unsigned next_slot=0;{static const std::regex slot(R"(\[\[\s*buffer\((\d+)\)\s*\]\])");for(auto it=std::sregex_iterator(params.begin(),params.end(),slot);it!=std::sregex_iterator();++it)next_slot=std::max(next_slot,static_cast<unsigned>(std::stoul((*it)[1]))+1);}
     if(result.buffer_sizes_slot!=UINT32_MAX)next_slot=std::max(next_slot,result.buffer_sizes_slot+1);
-    for(const auto& b:result.bindings)if(b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=12))next_slot=std::max(next_slot,b.native_slot+1);
+    for(const auto& b:result.bindings)if(b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=15))next_slot=std::max(next_slot,b.native_slot+1);
     // 取樣器陣列：名稱 → 參數 buffer 槽（對應種類 11 的綁定）。
     struct ArraySampler {unsigned native{};std::string flags;};std::map<std::string,ArraySampler> arrays;
+    // 函式本體內的兩種宣告都以固定字首開頭：先用字串搜尋找出字首，再從該位置做錨定比對（match_continuous），
+    // 結果與整段 regex_iterator 相同。原本讓 std::regex 逐字元掃過整個本體，Forza Horizon 6 的著色器最佳化階段
+    // 這個函式占背景轉譯執行緒 25%（該執行緒滿載）。
+    const auto body_last=source.cbegin()+static_cast<std::ptrdiff_t>(body_close);
     {static const std::regex declared(R"(spvDescriptorArray<sampler>\s+(\w+)\s*\{\s*(\w+)\s*\})");
-        for(auto it=std::sregex_iterator(source.begin()+static_cast<std::ptrdiff_t>(body_open),source.begin()+static_cast<std::ptrdiff_t>(body_close),declared);it!=std::sregex_iterator();++it){
-            std::smatch slot;const std::string param=(*it)[2];const std::regex find_param("device const void\\*\\s+"+param+R"(\s*\[\[\s*buffer\((\d+)\)\s*\]\])");
-            if(std::regex_search(params,slot,find_param))arrays[(*it)[1]]={static_cast<unsigned>(std::stoul(slot[1])),{}};
+        static constexpr std::string_view prefix="spvDescriptorArray<sampler>";
+        for(auto at=source.find(prefix,body_open);at!=std::string::npos && at<body_close;at=source.find(prefix,at+1)){
+            std::smatch declaration;
+            if(!std::regex_search(source.cbegin()+static_cast<std::ptrdiff_t>(at),body_last,declaration,declared,std::regex_constants::match_continuous))continue;
+            std::smatch slot;const std::string param=declaration[2];const std::regex find_param("device const void\\*\\s+"+param+R"(\s*\[\[\s*buffer\((\d+)\)\s*\]\])");
+            if(std::regex_search(params,slot,find_param))arrays[declaration[1]]={static_cast<unsigned>(std::stoul(slot[1])),{}};
         }}
     std::map<std::string,unsigned> discrete;
     {static const std::regex declared(R"(\bsampler\s+(\w+)\s*\[\[\s*sampler\((\d+)\)\s*\]\])");
@@ -205,7 +267,12 @@ void rewrite_reduction_samples(GraphicsModernShader& result,std::uint32_t stage)
     // 貼圖型別：只處理 float 的 2D 與 2D 陣列（描述元陣列或離散參數）。
     std::map<std::string,int> textures; // 1＝texture2d<float>、2＝texture2d_array<float>
     {static const std::regex declared(R"(spvDescriptorArray<(texture2d|texture2d_array)<float>>\s+(\w+))");
-        for(auto it=std::sregex_iterator(source.begin()+static_cast<std::ptrdiff_t>(body_open),source.begin()+static_cast<std::ptrdiff_t>(body_close),declared);it!=std::sregex_iterator();++it)textures[(*it)[2]]=(*it)[1]=="texture2d"?1:2;
+        static constexpr std::string_view prefix="spvDescriptorArray<texture2d";
+        for(auto at=source.find(prefix,body_open);at!=std::string::npos && at<body_close;at=source.find(prefix,at+1)){
+            std::smatch declaration;
+            if(std::regex_search(source.cbegin()+static_cast<std::ptrdiff_t>(at),body_last,declaration,declared,std::regex_constants::match_continuous))
+                textures[declaration[2]]=declaration[1]=="texture2d"?1:2;
+        }
         static const std::regex parameter(R"(\b(texture2d|texture2d_array)<float>\s+(\w+)\s*\[\[\s*texture\()");
         for(auto it=std::sregex_iterator(params.begin(),params.end(),parameter);it!=std::sregex_iterator();++it)textures[(*it)[2]]=(*it)[1]=="texture2d"?1:2;}
     if(textures.empty())return;
@@ -299,6 +366,10 @@ std::optional<spirv_cross::MSLConstexprSampler> constant_sampler(const GraphicsS
 }
 // io_layout：轉譯前的介面變數形狀 {輸出, location, 分量, 向量長度, patch}，供細分連結對齊（只有連結建立時需要）。
 // statics：根簽章的靜態取樣器；符合的離散取樣器改為常數取樣器（見 graphics_modern_shader 的 statics 版本）。
+static bool d3d12_buffer_bounds_enabled(){
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_D3D12_BUFFER_BOUNDS");return !value || std::string_view(value)!="0";}();
+    return enabled;
+}
 static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::span<const std::uint8_t> bytes,bool point_capture=false,GraphicsGeometryStream* geometry=nullptr,const GraphicsModernTessellationLink* link=nullptr,
                                                     std::vector<std::array<std::uint32_t,5>>* io_layout=nullptr,std::span<const GraphicsStaticSampler> statics={}){
     static std::mutex lock;const std::lock_guard guard(lock);
@@ -476,6 +547,9 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
         }
         if(variable_type)if(const auto array=arrays.find(pointers[variable_type]);array!=arrays.end())payload_bytes=constants[array->second]*4U;
     }
+    // D3D12 緩衝 view 的範圍保證（讀取越界回 0、寫入與原子越界不生效）：長度取自緩衝大小表或描述元表的長度欄。
+    // X64ARM_D3D12_BUFFER_BOUNDS=0 關閉（對照用；關閉時不讀寫跨程序翻譯快取）。
+    if(d3d12_buffer_bounds_enabled())words=spirv_buffer_bounds(words);
     spirv_cross::CompilerMSL compiler(std::move(words));
     if(io_layout){
         const auto io=compiler.get_shader_resources();
@@ -807,6 +881,7 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
         result.buffer_sizes_slot=next_buffer;
     }
     rewrite_typed_buffer_arrays(result);
+    rewrite_typed_buffers(result);
     rewrite_reduction_samples(result,stage);
     // Metal 沒有 64 位元浮點，裝置也回報 DoublePrecisionFloatShaderOps=FALSE；DXIL 轉譯仍可能為布林轉換產生 double
     // （例如 float(double(a<b)*double(c<d))）。整個字詞換成對應的 float 型別，這類用法的結果不變。
@@ -955,7 +1030,7 @@ GraphicsModernShader graphics_modern_shader(std::uint32_t stage,std::span<const 
     if(!graphics_modern_shader_required(bytes))throw std::invalid_argument("著色器不是 DXIL 或 SM5.1 DXBC");
     // 關閉 MIN／MAX 模擬（X64ARM_D3D12_SAMPLER_REDUCTION=0，對照用）時不讀寫跨程序快取：快取鍵不含此設定，避免與預設結果互相覆蓋。
     static const bool reduction_default=std::getenv("X64ARM_D3D12_SAMPLER_REDUCTION")==nullptr && std::getenv("X64ARM_D3D12_SAMPLER_REDUCTION_IMPLICIT")==nullptr;
-    if(!detail::shader_memory_cache_enabled() || !reduction_default)return translate_modern_shader(stage,bytes);
+    if(!detail::shader_memory_cache_enabled() || !reduction_default || !d3d12_buffer_bounds_enabled())return translate_modern_shader(stage,bytes);
     const auto key=detail::shader_cache_key(stage,bytes);
     if(const auto cached=detail::shader_memory_cache_find(key))
         if(auto shader=decode_modern_shader(*cached))return std::move(*shader);

@@ -18,6 +18,8 @@ std::u16string bookmark_xml(const EventBookmark& bookmark){
 }
 std::optional<std::uint32_t> WindowsServices::invoke_wevtapi(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto symbol=service.symbol;std::uint64_t result=0;
+    // tdh.dll 與 wevtapi 共用發行者中繼資料；tdh 的回傳值是錯誤碼（成功為 ERROR_SUCCESS），不設定 LastError。
+    const bool tdh=service.family=="tdh.dll";
     auto& logs=runtime_.eventlog;const auto unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
     const auto log_directory=[this]{return registry_file_.empty()?std::filesystem::path(mapping_session()):registry_file_.parent_path();};
     const auto string=[&](std::uint64_t pointer){if(!pointer)throw EventError{87};return read_utf16(memory,GuestAddress{pointer},16384);};
@@ -67,7 +69,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_wevtapi(GuestState& state,G
     try{
         if(!runtime_.network.external_io && symbol!="EvtClose" && symbol!="EvtCreateRenderContext" && symbol!="EvtRender" && symbol!="EvtCreateBookmark" && symbol!="EvtUpdateBookmark" && symbol!="EvtGetExtendedStatus")
             throw HostCallFault("比較模式不允許事件記錄 I/O");
-        const auto handles=[&]{return logs.queries.size()+logs.events.size()+logs.contexts.size()+logs.sessions.size()+logs.channel_enums.size()+logs.channel_configs.size()+logs.log_files.size()+logs.bookmarks.size()+logs.subscriptions.size();};
+        const auto handles=[&]{return logs.queries.size()+logs.events.size()+logs.contexts.size()+logs.sessions.size()+logs.channel_enums.size()+logs.channel_configs.size()+logs.log_files.size()+logs.bookmarks.size()+logs.subscriptions.size()+
+            logs.publisher_enums.size()+logs.publishers.size()+logs.object_arrays.size()+logs.metadata_enums.size()+logs.event_metadata.size();};
         const auto new_handle=[&](){if(handles()>=4096)throw EventError{8};return logs.next++;};
         const auto session=[&](std::uint64_t handle){if(handle && !logs.sessions.contains(handle))throw EventError{6};};
         // 通道：Application／System／Security 以外的記錄必須在登錄中登記；回傳小寫名稱與顯示名稱。
@@ -132,7 +135,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_wevtapi(GuestState& state,G
             // (Session, Path, Query, Flags)：EvtQueryChannelPath（1）或 EvtQueryFilePath（2），方向 0x100／0x200，TolerateQueryErrors 0x1000。
             session(arg(0));const auto flags=static_cast<unsigned>(arg(3));
             if(flags&~0x1303U)throw EventError{50};if(((flags&3)!=1 && (flags&3)!=2) || (flags&0x300)==0x300)throw EventError{87};
-            EventQuery selected;selected.thread=threads_.current;selected.records=select(arg(1),arg(2),(flags&3)==2);
+            EventQuery selected;selected.thread=threads_.current;selected.records=select(arg(1),arg(2),(flags&3)==2);selected.names={string(arg(1))};
             if(flags&0x200)std::reverse(selected.records.begin(),selected.records.end());const auto handle=new_handle();logs.queries.emplace(handle,std::move(selected));result=handle;
         }else if(symbol=="EvtSubscribe"){
             // (Session, SignalEvent, ChannelPath, Query, Bookmark, Context, Callback, Flags)：ToFutureEvents（1）、StartAtOldestRecord（2）、StartAfterBookmark（3），
@@ -190,7 +193,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_wevtapi(GuestState& state,G
         }else if(symbol=="EvtClose"){
             const auto handle=arg(0);
             if(logs.queries.erase(handle) || logs.subscriptions.erase(handle)){std::erase_if(logs.events,[&](const auto& item){return item.second.parent==handle;});result=1;}
-            else if(logs.events.erase(handle) || logs.contexts.erase(handle) || logs.sessions.erase(handle) || logs.channel_enums.erase(handle) || logs.channel_configs.erase(handle) || logs.log_files.erase(handle) || logs.bookmarks.erase(handle))result=1;
+            else if(logs.events.erase(handle) || logs.contexts.erase(handle) || logs.sessions.erase(handle) || logs.channel_enums.erase(handle) || logs.channel_configs.erase(handle) || logs.log_files.erase(handle) || logs.bookmarks.erase(handle) ||
+                    logs.publisher_enums.erase(handle) || logs.publishers.erase(handle) || logs.object_arrays.erase(handle) || logs.metadata_enums.erase(handle) || logs.event_metadata.erase(handle))result=1;
             else throw EventError{6};
         }else if(symbol=="EvtCancel"){
             // 本實作的查詢、匯出與訂閱都在呼叫期間完成，沒有可取消的進行中作業；有效的 handle 回 TRUE。
@@ -259,9 +263,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_wevtapi(GuestState& state,G
                 const auto display=runtime_.registry.display_names.find(key);names.emplace(rest,display!=runtime_.registry.display_names.end() && !display->second.empty()?display->second.substr(display->second.find_last_of(u'\\')+1):rest);}
             EventChannelEnum enumeration;for(auto& [lowered,display]:names){(void)lowered;enumeration.names.push_back(display);}
             const auto handle=new_handle();logs.channel_enums.emplace(handle,std::move(enumeration));result=handle;
-        }else if(symbol=="EvtNextChannelPath"){
-            // (ChannelEnum, BufferSize, Buffer, BufferUsed)：大小以字元計且含結尾 NUL；緩衝不足時不前進。
-            const auto found=logs.channel_enums.find(arg(0));if(found==logs.channel_enums.end())throw EventError{6};if(!arg(3))throw EventError{87};
+        }else if(symbol=="EvtNextChannelPath" || symbol=="EvtNextPublisherId"){
+            // (ChannelEnum／PublisherEnum, BufferSize, Buffer, BufferUsed)：大小以字元計且含結尾 NUL；緩衝不足時不前進。
+            auto& enums=symbol=="EvtNextChannelPath"?logs.channel_enums:logs.publisher_enums;
+            const auto found=enums.find(arg(0));if(found==enums.end())throw EventError{6};if(!arg(3))throw EventError{87};
             auto& enumeration=found->second;if(enumeration.position>=enumeration.names.size())throw EventError{259};
             const auto& name=enumeration.names[enumeration.position];memory.store(GuestAddress{arg(3)},32,name.size()+1);
             if(static_cast<std::uint32_t>(arg(1))<name.size()+1 || !arg(2))throw EventError{122};
@@ -379,8 +384,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_wevtapi(GuestState& state,G
             auto opened=filesystem_.open_host(utf16_to_utf8(string(arg(3))),0x40000000U,(flags&0x2000)?2U:1U,0x80,0);if(opened.error)throw EventError{opened.error};
             const auto written=opened.file->write(bytes,0);if(written.error)throw EventError{written.error};if(written.bytes!=bytes.size())throw EventError{112};if(const auto flushed=opened.file->flush())throw EventError{flushed};
             result=1;
+        }else if(symbol=="EvtOpenPublisherEnum" || symbol=="EvtOpenPublisherMetadata" || symbol=="EvtGetPublisherMetadataProperty" || symbol=="EvtGetObjectArraySize" ||
+                 symbol=="EvtGetObjectArrayProperty" || symbol=="EvtOpenEventMetadataEnum" || symbol=="EvtNextEventMetadata" || symbol=="EvtGetEventMetadataProperty" ||
+                 symbol=="EvtGetEventInfo" || symbol=="EvtGetQueryInfo" || symbol=="EvtFormatMessage" || symbol=="EvtArchiveExportedLog" || tdh){
+#include "windows_wevtapi_metadata.inc"
         }else throw HostCallFault("未知的 wevtapi 服務："+std::string(symbol));
-    }catch(const EventError& error){last_error_=error.code;result=0;}catch(const MemoryFault&){last_error_=998;result=0;}catch(const std::bad_alloc&){last_error_=8;result=0;}
+    }catch(const EventError& error){if(tdh)result=error.code;else{last_error_=error.code;result=0;}}
+     catch(const MemoryFault&){if(tdh)result=998;else{last_error_=998;result=0;}}
+     catch(const std::bad_alloc&){if(tdh)result=8;else{last_error_=8;result=0;}}
     // 診斷：X64ARM_TRACE_EVT=1 印出每次 wevtapi 呼叫的結果；訂閱與查詢另印通道、XPath 與旗標。
     static const bool trace=[]{const auto* value=std::getenv("X64ARM_TRACE_EVT");return value && *value=='1';}();
     if(trace){

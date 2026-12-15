@@ -1,10 +1,12 @@
 #pragma once
 #include "x64arm/com_marshal.hpp"
 #include "x64arm/com_exporter.hpp"
+#include <set>
 #include <string>
 namespace x64arm {
+// aggregated：CoGetStdMarshalEx 建立的聚合 standard marshaler，outer 是控制 IUnknown（不持有參考），IMarshal 的 IUnknown 方法委派給它。
 struct ComMarshalObject {
-    std::uint64_t outer{};std::uint32_t references{1},pins{};bool standard{};
+    std::uint64_t outer{};std::uint32_t references{1},pins{};bool standard{},aggregated{};
     bool operator==(const ComMarshalObject&)const=default;
 };
 struct ComMarshalOperation {
@@ -27,6 +29,7 @@ struct ComMarshalBridge {
     std::map<std::uint64_t,ComMarshalObject> objects;
     std::map<std::uint64_t,ComMarshalOperation> operations;
     std::uint64_t unknown_table{},marshal_table{},standard_table{},next{1};
+    std::set<WindowsGuid> allowed_unmarshalers; // CoAllowUnmarshalerCLSID：本程序的 unmarshaler 允許清單
     bool operator==(const ComMarshalBridge&)const=default;
 };
 }

@@ -1,4 +1,6 @@
 #include "windows_esent_session.hpp"
+#include "windows_esent_data.hpp"
+#include "service_callback_task.hpp"
 #include "windows_esent_open_info.hpp"
 #include "windows_esent_instance_info.hpp"
 #include "windows_locale_data.hpp"
@@ -30,6 +32,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_esent(GuestState& state,Gue
     const auto text=[&](unsigned i){return ese_api::input(memory,args(i),wide);};
     const auto done=[&](std::int32_t result){last_error_=saved;args.return_to(state,static_cast<std::uint32_t>(result));return std::optional<std::uint32_t>{};};
     try{
+        // 協程完成後原 API 重新進入一次取回結果（不重做操作）。
+        if(service_callback::completed(this,threads_.current,service.symbol,state))return invoke_esent_store(state,memory,service);
+        if(esent_ && ese_api::stop_blocked(*esent_,name,args(0)))return done(-1329);   // JET_errClientRequestToStopJetService
+        // 需要呼叫客體（建立／寫回檔案、回呼、配置函式）的操作改走協程入口。
+        if(esent_needs_guest(state,memory,service))return invoke_esent_store(state,memory,service);
         auto& bridge=esent_bridge();
         const auto path=[&](unsigned i){auto value=text(i);require(!value.empty(),-1217);return full_windows_environment_path(std::move(value),runtime_.current_directory,runtime_.environment);};
         const auto output_handle=[&](unsigned i){ese_api::writable(memory,args(i),bits/8);};
@@ -60,7 +67,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_esent(GuestState& state,Gue
                     bridge.info_buffers.insert(buffer);
                 }catch(...){(void)free_heap(memory,buffer,state);throw;}
             }
-            memory.store(GuestAddress{count_out},32,bridge.instances.size());
+            memory.store(GuestAddress{count_out},32,image.count());
             memory.store(GuestAddress{array_out},bits,buffer);
             return done(0);
         }
@@ -153,7 +160,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_esent(GuestState& state,Gue
                     else if(id==3){require(value.size()==3 && value.find_first_of(u"\\/:.*?\"")==value.npos);}
                     else {value=full_windows_environment_path(std::move(value),runtime_.current_directory,runtime_.environment);if(id!=1 && value.back()!=u'\\')value+=u'\\';}
                     parameter.text=std::move(value);
-                }else {require(args(3)<=(id==102?1U:id==5?30000U:2147483647U));parameter.number=args(3);}return done(0);
+                }else {
+                    if(id!=73)require(args(3)<=(id==102?1U:id==5?30000U:2147483647U));   // JET_paramRuntimeCallback（73）為函式指標
+                    else if(x86_)require(args(3)<=UINT32_MAX);
+                    parameter.number=args(3);
+                }
+                return done(0);
             }
             if(string)return done(ese_api::text_output(memory,parameter.text,wide,args(4),d(5)));
             ese_api::writable(memory,args(3),bits/8);memory.store(GuestAddress{args(3)},bits,parameter.number);return done(0);
@@ -165,20 +177,30 @@ std::optional<std::uint32_t> WindowsServices::invoke_esent(GuestState& state,Gue
             require(bridge.instances.size()<bridge.maximum_instances,-1214);EsentState::Instance inst;inst.name=std::move(instance_name);inst.display=extended?text(2):inst.name;inst.parameters=bridge.defaults;
             const auto id=bridge.handle();bridge.instances.emplace(id,std::move(inst));bridge.multi_instance=true;memory.store(GuestAddress{args(0)},bits,id);return done(0);
         }
-        if(name=="JetInit" || name=="JetInit2"){
-            if(name=="JetInit2")require(d(1)==0,-900);if(args(0))output_handle(0);
+        if(name=="JetInit" || name=="JetInit2" || name.starts_with("JetInit3")){
+            if(name=="JetInit2"){const auto grbit=d(1);require(!(grbit&~0x10fcU),-900);require(!(grbit&0x40U),-1811);}   // 與 JetInit3 相同的旗標
+            if(name.starts_with("JetInit3")){
+                // 沒有交易記錄檔：不需重播，JET_RSTINFO 只檢查格式；要求記錄檔存在時失敗。
+                const auto grbit=d(2);require(!(grbit&~0x10fcU),-900);require(!(grbit&0x40U),-1811);   // JET_bitLogStreamMustExist → JET_errFileNotFound
+                if(const auto info=args(1)){
+                    const unsigned size=x86_?32U:48U;memory.check(GuestAddress{info},size,Access::Read);require(memory.load(GuestAddress{info},32)==size);
+                    const auto count=static_cast<std::int32_t>(memory.load(GuestAddress{info+(x86_?8U:16U)},32));
+                    require(count>=0 && count<=1024 && (!count || memory.load(GuestAddress{info+(x86_?4U:8U)},bits)!=0));
+                }
+            }
+            if(args(0))output_handle(0);
             auto id=args(0)?memory.load(GuestAddress{args(0)},bits):0;if(id==(x86_?std::uint64_t{UINT32_MAX}:UINT64_MAX))id=0;
             if(!id){require(!bridge.multi_instance,-1081);id=bridge.legacy_instance;
                 if(!id){EsentState::Instance inst;inst.parameters=bridge.defaults;id=bridge.handle();bridge.instances.emplace(id,std::move(inst));bridge.legacy_instance=id;}}
-            auto& inst=bridge.instance(id);require(!inst.initialized,-1030);inst.initialized=true;if(args(0))memory.store(GuestAddress{args(0)},bits,id);return done(0);
+            auto& inst=bridge.instance(id);require(!inst.initialized,-1030);
+            std::array<std::uint8_t,4> random{};(void)random_bytes(random);const auto created=ese_api::logtime_now();
+            std::copy(random.begin(),random.end(),inst.signature.begin());std::copy(created.begin(),created.end(),inst.signature.begin()+4);
+            inst.initialized=true;inst.stopping=false;if(args(0))memory.store(GuestAddress{args(0)},bits,id);return done(0);
         }
         if(name=="JetTerm" || name=="JetTerm2"){
-            const auto flags=name=="JetTerm2"?d(1):0U;require(!(flags&~7U) && (flags&3U)!=3U,-900);
-            auto id=args(0);if(!id && !bridge.multi_instance)id=bridge.legacy_instance;(void)bridge.instance(id);
-            for(const auto& [sid,s]:bridge.sessions){(void)sid;require(s.instance!=id || !s.busy,-1914);}
-            std::erase_if(bridge.cursors,[&](const auto& entry){return entry.second.instance==id;});std::erase_if(bridge.sessions,[&](const auto& entry){return entry.second.instance==id;});
-            for(auto it=bridge.documents.begin();it!=bridge.documents.end();){if(it->second.instance!=id){++it;continue;}if(it->second.file)close_transfer_handle(memory,it->second.file);it=bridge.documents.erase(it);}
-            bridge.instances.erase(id);if(bridge.legacy_instance==id)bridge.legacy_instance=0;return done(0);
+            const auto id=ese_api::term_instance(bridge,args(0),name=="JetTerm2"?d(1):0U);
+            // 未提交的交易回復；已提交的內容已由協程入口寫回（有待寫回內容時不會走到這裡）。
+            ese_api::terminate_instance(bridge,id,[&](std::uint64_t file){close_transfer_handle(memory,file);});return done(0);
         }
         if(name.starts_with("JetBeginSession") || name=="JetDupSession"){
             output_handle(1);auto instance=args(0);if(name=="JetDupSession")instance=bridge.session(instance).instance;
@@ -216,21 +238,30 @@ std::optional<std::uint32_t> WindowsServices::invoke_esent(GuestState& state,Gue
                                            args(2),d(3),args(4),static_cast<std::uint32_t>(priority));
             return done(0);
         }
-        // 交易：資料庫以唯讀開啟，沒有可回復的修改；這裡維護工作階段的巢狀層級（JetGetSessionInfo／JET_sesparamTransactionLevel 讀同一欄位）。
+        // 交易：快照隔離與巢狀層級（JetGetSessionInfo／JET_sesparamTransactionLevel 讀同一欄位）。
         if(name=="JetBeginTransaction" || name=="JetBeginTransaction2"){
-            auto& session=bridge.session(args(0));if(name.ends_with('2'))require(!(d(1)&~1U),-900); // JET_bitTransactionReadOnly
-            require(session.transaction_level<7,-1103); // JET_errTransTooDeep
-            ++session.transaction_level;return done(0);
+            (void)bridge.session(args(0));const auto grbit=name.ends_with('2')?d(1):0U;require(!(grbit&~1U),-900); // JET_bitTransactionReadOnly
+            ese_api::begin_transaction(bridge,args(0),grbit&1U);return done(0);
         }
         if(name=="JetCommitTransaction" || name=="JetRollback"){
             auto& session=bridge.session(args(0));const bool commit=name=="JetCommitTransaction";
-            require(!(d(1)&~(commit?0x7U:0x1U)),-900); // 提交：LazyFlush／WaitLastLevel0Commit／WaitAllLevel0Commit；回復：JET_bitRollbackAll
+            require(!(d(1)&~(commit?0x1bU:0x1U)),-900); // 提交：LazyFlush 1／WaitLastLevel0Commit 2／WaitAllLevel0Commit 8／ForceNewLog 0x10；回復：JET_bitRollbackAll
+            if(commit && !session.transaction_level && (d(1)&0xaU))return done(0);   // 沒有待寫回的第 0 層提交
             require(session.transaction_level!=0,-1054); // JET_errNotInTransaction
-            if(!commit && (d(1)&1U))session.transaction_level=0;else --session.transaction_level;
+            if(commit)(void)ese_api::commit_transaction(bridge,args(0));else ese_api::rollback_transaction(bridge,args(0),d(1)&1U);
             return done(0);
         }
-        if(name=="JetIdle"){(void)bridge.session(args(0));return done(1058);} // JET_wrnNoIdleActivity：沒有背景整理工作
-        if(name=="JetStopBackup" || name=="JetStopBackupInstance")return done(0); // 沒有進行中的備份
+        if(name=="JetIdle"){(void)bridge.session(args(0));require(!(d(1)&~7U),-900);return done(1058);} // JET_wrnNoIdleActivity：沒有待寫回或整理的工作
+        if(name=="JetStopBackup" || name=="JetStopBackupInstance"){
+            // 進行中的外部備份被中止：其後的備份呼叫回傳 JET_errBackupAbortByServer，直到 JetEndExternalBackup。
+            auto id=name=="JetStopBackup"?0:args(0);if(!id || id==(x86_?std::uint64_t{UINT32_MAX}:UINT64_MAX))id=bridge.multi_instance?0:bridge.legacy_instance;
+            if(const auto it=bridge.instances.find(id);it!=bridge.instances.end() && it->second.backup){auto& b=*it->second.backup;b.aborted=true;b.file=0;b.bytes.clear();}
+            return done(0);
+        }
+        if(name.starts_with("JetEnableMultiInstance") || name.starts_with("JetStopService") || name=="JetComputeStats" || name.starts_with("JetBeginExternalBackup")
+           || name.starts_with("JetGetAttachInfo") || name.starts_with("JetOpenFile") || name.starts_with("JetReadFile") || name.starts_with("JetCloseFile")
+           || name.starts_with("JetGetLogInfo") || name.starts_with("JetGetTruncateLogInfo") || name.starts_with("JetTruncateLog") || name.starts_with("JetEndExternalBackup")
+           || name.starts_with("JetOSSnapshot") || name=="JetGetInstanceMiscInfo" || name.starts_with("JetDefragment"))return invoke_esent_admin(state,memory,service);
         if(name=="JetGetThreadStats"){
             // JET_THREADSTATS（cbStruct 與七個計數）；引擎不統計分頁與記錄活動，全部為 0。
             require(args(0)!=0);require(d(1)>=32,-1038);ese_api::writable(memory,args(0),32);memory.fill(GuestAddress{args(0)},0,32);memory.store(GuestAddress{args(0)},32,32);return done(0);
@@ -273,20 +304,19 @@ std::optional<std::uint32_t> WindowsServices::invoke_esent(GuestState& state,Gue
             return done(0);
         }
         if(name.starts_with("JetAttachDatabase")){
-            auto& session=bridge.session(args(0));const bool extended=name.starts_with("JetAttachDatabase2");const auto flags=d(extended?3U:2U);require(!(flags&~1U),-900);
+            auto& session=bridge.session(args(0));const bool extended=name.starts_with("JetAttachDatabase2");const auto flags=d(extended?3U:2U);require(!(flags&~0x1e11U),-900);   // 唯讀以外的旗標與本引擎無關（沒有記錄檔或背景維護），忽略
             auto value=path(1);const auto key=ese_api::folded(value);
             for(const auto& [id,doc]:bridge.documents){(void)id;if(doc.instance==session.instance && doc.key==key)return done(1007);}
             for(const auto& [id,op]:bridge.operations){(void)id;require(op.instance!=session.instance || op.key!=key,-1202);}
-            EsentState::Operation op;op.instance=session.instance;op.session=args(0);op.path=std::move(value);op.key=key;op.flags=flags;op.maximum_pages=extended?d(2):0;op.saved_error=saved;
+            EsentState::Operation op;op.instance=session.instance;op.session=args(0);op.path=std::move(value);op.key=key;op.flags=flags&1U;op.maximum_pages=extended?d(2):0;op.saved_error=saved;
             const auto token=bridge.next_operation++;bridge.operations.emplace(token,std::move(op));session.busy=token;return resume_esent(state,memory,token,0);
         }
         if(name.starts_with("JetDetachDatabase")){
-            const auto instance=bridge.session(args(0)).instance;if(name.starts_with("JetDetachDatabase2"))require(d(2)==0,-900);
-            const auto key=args(1)?ese_api::folded(path(1)):std::u16string{};std::vector<std::uint32_t> selected;
-            for(const auto& [id,doc]:bridge.documents)if(doc.instance==instance && (key.empty() || doc.key==key))selected.push_back(id);
-            require(key.empty() || !selected.empty(),-1203);
-            for(const auto id:selected)for(const auto& [sid,s]:bridge.sessions){(void)sid;require(!s.databases.contains(id),-1202);}
-            for(const auto id:selected){auto& doc=bridge.documents.at(id);if(doc.file)close_transfer_handle(memory,doc.file);bridge.documents.erase(id);}return done(0);
+            const auto& session=bridge.session(args(0));const auto instance=session.instance;require(!session.transaction_level,-1108);   // JET_errInTransaction
+            const auto grbit=name.starts_with("JetDetachDatabase2")?d(2):0U;require(!(grbit&~3U) && grbit!=2U,-900);
+            const auto key=args(1)?ese_api::folded(path(1)):std::u16string{};
+            if(grbit&2U)ese_api::force_close(bridge,instance,key);
+            ese_api::detach_documents(bridge,ese_api::detach_selection(bridge,instance,key),[&](std::uint64_t file){close_transfer_handle(memory,file);});return done(0);
         }
         if(name.starts_with("JetOpenDatabase")){
             auto& session=bridge.session(args(0));ese_api::writable(memory,args(3),4);require(!args(2));const auto flags=d(4);require(!(flags&~3U),-900);const auto key=ese_api::folded(path(1));
@@ -296,11 +326,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_esent(GuestState& state,Gue
             for(const auto& [sid,s]:bridge.sessions){if(sid==args(0))continue;const auto other=s.databases.find(id);if(other!=s.databases.end()){require(!(other->second.flags&2),-1207);require(!(flags&2),-1202);}}
             auto& open=session.databases[id];require(open.references<UINT32_MAX,-1011);++open.references;open.flags|=flags|(doc.flags&1);memory.store(GuestAddress{args(3)},32,id);return done((doc.flags&1) && !(flags&1)?1813:0);
         }
-        if(name=="JetCloseDatabase"){
-            require(d(2)==0,-900);(void)bridge.document(args(0),d(1));auto& session=bridge.session(args(0));auto& open=session.databases.at(d(1));
-            open.flags&=~2U;
-            if(--open.references==0){session.databases.erase(d(1));std::erase_if(bridge.cursors,[&](const auto& entry){return entry.second.session==args(0) && entry.second.database==d(1);});}return done(0);
-        }
+        if(name=="JetCloseDatabase"){require(d(2)==0,-900);ese_api::close_database(bridge,args(0),d(1));return done(0);}
+        if(name.starts_with("JetCreateTable") || name.starts_with("JetDeleteTable") || name.starts_with("JetRenameTable") || name.starts_with("JetSetColumnDefaultValue")
+           || name.starts_with("JetOpenTempTable") || name=="JetOpenTemporaryTable" || name=="JetRegisterCallback" || name=="JetUnregisterCallback"
+           || name.starts_with("JetAddColumn") || name.starts_with("JetDeleteColumn") || name.starts_with("JetRenameColumn") || name.starts_with("JetCreateIndex")
+           || name.starts_with("JetDeleteIndex"))return invoke_esent_schema(state,memory,service);
+        if(name.starts_with("JetGetTableColumnInfo") || name.starts_with("JetGetColumnInfo") || name.starts_with("JetGetTableInfo") || name.starts_with("JetGetIndexInfo")
+           || name.starts_with("JetGetTableIndexInfo") || name.starts_with("JetGetObjectInfo"))return invoke_esent_info(state,memory,service);
         return invoke_esent_cursor(state,memory,service);
     }catch(const ese_api::Error& error){return done(error.code);}catch(const esent::Error& error){return done(ese_api::format_error(error));}
     catch(const MemoryFault&){return done(-1003);}catch(const std::bad_alloc&){return done(-1011);}catch(const std::invalid_argument&){return done(-1003);}

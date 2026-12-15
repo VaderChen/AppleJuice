@@ -1,4 +1,6 @@
 #include "ansi_codepage.hpp"
+#include "file_read_prefetch.hpp"
+#include "native_segments.hpp"
 #include "idle_cost.hpp"
 #include "x64arm/windows_services.hpp"
 #include "remote_process_batch.hpp"
@@ -284,11 +286,53 @@ void WindowsServices::cancel_file_io(GuestMemory &memory, std::uint64_t handle, 
     // 只有真的取消到要求時才立即輪詢讓它們以 995 完成；沒有符合的要求時，其他 I/O 照常由排程器輪詢完成。
     // CloseHandle 每次都經過這裡，FH6 這類同時有管線／目錄監看等待處理項的程式原本每次關檔都要全部輪詢一遍。
     bool cancelled=false;
+    (void)cancel_device_requests(memory,handle,thread,overlapped);
     for (auto &io : pending_file_io_)
         if ((io.handle == handle || (io.copy && io.source_handle==handle)) && !io.done && (!thread || io.thread == thread) &&
             (!overlapped || io.overlapped == overlapped || io.native_iosb == overlapped))
             {if(io.copy)io.copy->cancel.store(true,std::memory_order_relaxed);else io.result = {0, 995};cancelled=true;}
     if(cancelled)poll_file_io(memory);
+}
+// 執行緒結束時取消它發出、handle 沒有關聯完成連接埠的裝置要求；關聯 IOCP 的要求與執行緒無關，繼續擱置（ExitThread 的 I/O 取消規則）。
+void WindowsServices::cancel_thread_device_requests(GuestMemory& memory,std::uint64_t thread){
+    std::vector<std::pair<std::uint64_t,std::uint64_t>> orphaned;
+    for(const auto& request:device_requests_){
+        if(request.thread!=thread)continue;
+        const auto file=files_.find(request.handle);
+        if(file==files_.end() || !file->second.completion_port)orphaned.emplace_back(request.handle,request.overlapped);
+    }
+    for(const auto& [handle,overlapped]:orphaned)(void)cancel_device_requests(memory,handle,thread,overlapped);
+}
+// 與 handle 指向同一裝置物件的所有客體可見 handle（DuplicateHandle 的複本共用 FileHandle::object）。
+// 等待完成封包的內部保留複本（wait_completion_targets_）持有的是物件參照，客體看不到也不能關閉，不列入。
+std::vector<std::uint64_t> WindowsServices::device_object_handles(std::uint64_t handle)const{
+    std::vector<std::uint64_t> handles{handle};
+    const auto file=files_.find(handle);if(file==files_.end() || !file->second.object || device_requests_.empty())return handles;
+    for(const auto& [other,entry]:files_)
+        if(other!=handle && !wait_completion_targets_.contains(other) && entry.object==file->second.object && entry.path==file->second.path)handles.push_back(other);
+    return handles;
+}
+// handle 即將關閉：裝置要求屬於裝置物件，還有其他客體可見的 handle 指向同一物件時移交給它（successor 指定時優先，例如 DuplicateHandle
+// 剛建立的複本）；最後一個 handle 關閉時才以 ERROR_OPERATION_ABORTED 取消（IRP_MJ_CLEANUP）。CloseHandle 與 DUPLICATE_CLOSE_SOURCE 共用。
+void WindowsServices::release_device_requests(GuestMemory& memory,std::uint64_t handle,std::uint64_t successor){
+    if(std::none_of(device_requests_.begin(),device_requests_.end(),[&](const DeviceRequest& request){return request.handle==handle;}))return;
+    auto target=successor;
+    if(!target){const auto handles=device_object_handles(handle);if(handles.size()>1)target=handles[1];}
+    if(target){for(auto& request:device_requests_)if(request.handle==handle)request.handle=target;}
+    else (void)cancel_device_requests(memory,handle);
+}
+bool WindowsServices::cancel_device_requests(GuestMemory& memory,std::uint64_t handle,std::uint64_t thread,std::uint64_t overlapped){
+    std::vector<DeviceRequest> cancelled;
+    std::erase_if(device_requests_,[&](const DeviceRequest& request){
+        // handle 為 0 時不比對 handle（執行緒結束時取消該執行緒的全部裝置要求）；佇列 handle 不會是 0。
+        if((handle && request.handle!=handle) || (thread && request.thread!=thread) || (overlapped && request.overlapped!=overlapped))return false;
+        cancelled.push_back(request);return true;});
+    for(const auto& request:cancelled){
+        PendingFileIo io;io.kind=PendingFileIo::Kind::Read;io.handle=request.handle;io.thread=request.thread;io.overlapped=request.overlapped;
+        io.event=request.event;io.notify=true;io.result={0,995};
+        try{complete_file_io(memory,io,file_io_status(995));}catch(const MemoryFault&){} // 客體已釋放 OVERLAPPED：略過寫入
+    }
+    return !cancelled.empty();
 }
 void WindowsServices::complete_file_io(GuestMemory& memory,PendingFileIo& io,std::uint32_t status) {
     const auto unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
@@ -571,10 +615,85 @@ bool WindowsServices::pipe_io_worker(GuestState& state,GuestMemory& memory,bool 
 // 控制代碼表、檔案位置表與位元組範圍鎖只在協調者持獨占映射鎖時變更，worker 持共用映射鎖讀取；同一檔案物件的游標以分段鎖序列化。
 // 不改變 handle 訊號（只收已在訊號狀態者，同步讀取前後皆為訊號）、不記 I/O 次數（同 PeekNamedPipe）。
 // 標準串流、主控台、通訊端、裝置、管線類、完成埠、目錄、跨程序共用游標、NtReadFile 被客體改寫與任何錯誤都交回協調者重做。
+// worker 讀檔的目的範圍：私人可寫 backing 優先；否則逐頁取原生視窗（含零複製 GPU 上傳堆積等引擎持有的共用區段，
+// 見 collect_native_segments），相鄰頁合併後依序 pread。FH6 串流素材直接讀進上傳堆積，原本整段交回協調者在獨占映射鎖下讀取。
+// 回傳 false 表示目的範圍不可直接寫入（尚未寫入任何資料）或宿主讀取錯誤（可能已寫入部分資料，由呼叫端交回完整路徑重做）。
+namespace {
+enum class WorkerRead {Done,Target,Error};
+WorkerRead worker_read_into(GuestMemory& memory,const HostFile& file,std::uint64_t buffer,std::size_t extent,std::uint64_t offset,
+                            std::size_t& transferred,bool& shared){
+    thread_local NativeSegments segments;segments.clear();transferred=0;shared=false;
+    if(const auto span=memory.native_private_span(GuestAddress{buffer},extent,2);!span.empty())segments.emplace_back(span.data(),span.size());
+    else if(collect_native_segments(memory,buffer,extent,2,segments))shared=true;
+    else return WorkerRead::Target;
+    for(const auto& [data,size]:segments){
+        std::size_t done=0;
+        while(done<size){
+            const auto io=file.read(std::span<std::uint8_t>(data+done,size-done),offset+transferred,0);
+            if(io.error)return WorkerRead::Error;
+            if(!io.bytes)return WorkerRead::Done;
+            done+=static_cast<std::size_t>(io.bytes);transferred+=static_cast<std::size_t>(io.bytes);
+        }
+    }
+    return WorkerRead::Done;
+}
+}
 bool WindowsServices::file_read_worker(GuestState& state,GuestMemory& memory){
     const WindowsCall arg(state,memory,{"kernel32.dll","ReadFile",5});
     const auto handle=arg(0),buffer=arg(1),count_pointer=arg(3),overlapped=arg(4);const auto count=static_cast<std::uint32_t>(arg(2));
-    if(overlapped || !count_pointer || (handle>=0x100 && handle<=0x102) || console_handle(handle) || runtime_.network.sockets.contains(handle) ||
+    // overlapped：只做鎖外預讀（見 file_read_prefetch.hpp），一律回傳 false 交回協調者完成；任何不確定都不預讀。
+    // X64ARM_FILE_READ_PREFETCH=0 關閉（對照、診斷）。
+    if(overlapped){
+        static const bool prefetch=[] {const auto* value=std::getenv("X64ARM_FILE_READ_PREFETCH");return !value || std::string_view(value)!="0";}();
+        const auto reject=[](file_read_prefetch::Outcome outcome){file_read_prefetch::note(outcome);return false;};
+        if(!prefetch || !count || (handle>=0x100 && handle<=0x102) || console_handle(handle) || runtime_.network.sockets.contains(handle) ||
+           kernel_device_handle(handle))return reject(file_read_prefetch::WorkerRejected);
+        const auto found=files_.find(handle);if(found==files_.end())return reject(file_read_prefetch::WorkerRejected);
+        const auto& file=found->second;
+        if(!file.native || file.pipe || file.serial || file.hid || file.usb || file.completion_port ||
+           (file.metadata.attributes&0x10U) || !(file.access&(0x80000000U|1U)) || file.native->null_device())return reject(file_read_prefetch::WorkerRejected);
+        if(static const char* const read_trace=std::getenv("X64ARM_TRACE_FILE_READ");read_trace && *read_trace)return false;
+        if(native_file_entry(memory,"NtReadFile").second)return reject(file_read_prefetch::WorkerRejected);
+        // OVERLAPPED：Offset／OffsetHigh 在兩個指標寬欄位之後，hEvent 再其後（低位元為「不送完成埠」旗標）；事件須為本程序的事件物件，
+        // 否則完整路徑會報錯，不可先寫入緩衝。
+        const unsigned unit=x86_?4U:8U;
+        const auto offset=static_cast<std::uint64_t>(memory.load(GuestAddress{overlapped+2*unit},64));
+        const auto event=static_cast<std::uint64_t>(memory.load(GuestAddress{overlapped+(x86_?16U:24U)},x86_?32:64))&~UINT64_C(1);
+        if(event){const auto object=runtime_.wait_objects.find(event);
+            if(object==runtime_.wait_objects.end() || object->second.kind!=WaitObject::Kind::Event)return reject(file_read_prefetch::WorkerEvent);}
+        const auto size=file.native->current_size();
+        const auto extent=static_cast<std::size_t>(std::min<std::uint64_t>(count,size>offset?size-offset:0));
+        if(!extent || file.native->validate_io(offset,count,false,0))return reject(file_read_prefetch::WorkerExtent);
+        std::size_t transferred=0;bool shared=false;std::shared_ptr<std::vector<std::uint8_t>> bounce;
+        const auto read=worker_read_into(memory,*file.native,buffer,extent,offset,transferred,shared);
+        if(read==WorkerRead::Error)return reject(file_read_prefetch::WorkerError);
+        if(read==WorkerRead::Target){
+            // 目的範圍不可直接寫入（寫入時複製、可執行、宿主更新頁、與其他位址別名等）：讀進宿主暫存，協調者完成時以一般客體寫入
+            // 搬入（保留寫入時複製、程式碼失效等完整語義），協調者只做記憶體複製、不在獨占鎖下讀磁碟。FH6 載入畫面約四分之三的
+            // overlapped 讀取屬此類。暫存上限 8 MiB；同一 worker 的暫存在協調者用完後重複使用。
+            constexpr std::size_t bounce_limit=std::size_t{8}<<20;
+            if(extent>bounce_limit)return reject(file_read_prefetch::WorkerTarget);
+            thread_local std::shared_ptr<std::vector<std::uint8_t>> spare;
+            try{
+                if(!spare || spare.use_count()!=1)spare=std::make_shared<std::vector<std::uint8_t>>();
+                spare->resize(extent);
+            }catch(const std::bad_alloc&){spare.reset();return reject(file_read_prefetch::WorkerTarget);}
+            transferred=0;
+            while(transferred<extent){
+                const auto io=file.native->read(std::span<std::uint8_t>(*spare).subspan(transferred),offset+transferred,0);
+                if(io.error)return reject(file_read_prefetch::WorkerError);
+                if(!io.bytes)break;
+                transferred+=static_cast<std::size_t>(io.bytes);
+            }
+            bounce=spare;file_read_prefetch::note(file_read_prefetch::WorkerBounce);
+        }
+        if(shared)file_read_prefetch::note(file_read_prefetch::WorkerShared);
+        file_read_prefetch::note(file_read_prefetch::WorkerPut);
+        file_read_prefetch::put(this,x86_?state.fs_base:state.gs_base,
+            {handle,buffer,overlapped,offset,file.object,file.native.get(),count,static_cast<std::uint32_t>(transferred),std::move(bounce)});
+        return false;
+    }
+    if(!count_pointer || (handle>=0x100 && handle<=0x102) || console_handle(handle) || runtime_.network.sockets.contains(handle) ||
        kernel_device_handle(handle))return false;
     const auto found=files_.find(handle);if(found==files_.end())return false;
     const auto& file=found->second;
@@ -593,15 +712,8 @@ bool WindowsServices::file_read_worker(GuestState& state,GuestMemory& memory){
     const auto extent=static_cast<std::size_t>(std::min<std::uint64_t>(count,size>offset?size-offset:0));
     if(extent && count_pointer<buffer+extent && buffer<count_pointer+4)return false;
     if(file.native->validate_io(offset,count,false,0))return false;
-    std::size_t transferred=0;
-    if(extent){
-        const auto target=memory.native_private_span(GuestAddress{buffer},extent,2);if(target.empty())return false;
-        while(transferred<extent){
-            const auto io=file.native->read(target.subspan(transferred),offset+transferred,0);
-            if(io.error)return false;
-            transferred+=static_cast<std::size_t>(io.bytes);if(!io.bytes)break;
-        }
-    }
+    std::size_t transferred=0;bool shared=false;
+    if(extent && worker_read_into(memory,*file.native,buffer,extent,offset,transferred,shared)!=WorkerRead::Done)return false;
     position->second=offset+transferred;
     const auto bytes=static_cast<std::uint32_t>(transferred);std::memcpy(counter.data(),&bytes,4);
     arg.return_to(state,1);return true;
@@ -1132,13 +1244,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_file_io(GuestState &state, 
             }
         } else if (symbol == "CancelIo" || symbol == "CancelIoEx") {
             const bool extended = symbol == "CancelIoEx";
+            const auto handles = device_object_handles(arg(0)); // 裝置要求屬於裝置物件：經同一物件任何一個 handle（含複本）發出的都算
             const auto present = std::any_of(pending_file_io_.begin(), pending_file_io_.end(), [&](const auto &io) {
                 return io.handle == arg(0) && !io.done &&
                        (extended ? (!arg(1) || arg(1) == io.overlapped || arg(1) == io.native_iosb) : io.thread == threads_.current);
+            }) || std::any_of(device_requests_.begin(), device_requests_.end(), [&](const auto &request) {
+                return std::find(handles.begin(), handles.end(), request.handle) != handles.end() &&
+                       (extended ? (!arg(1) || arg(1) == request.overlapped) : request.thread == threads_.current);
             });
             if (!present && extended)
                 fail(1168);
             else {
+                for (const auto other : handles)
+                    if (other != arg(0))
+                        (void)cancel_device_requests(memory, other, extended ? 0 : threads_.current, extended ? arg(1) : 0);
                 cancel_file_io(memory, arg(0), extended ? 0 : threads_.current, extended ? arg(1) : 0);
                 result = 1;
             }

@@ -4,7 +4,7 @@ else if(name.starts_with("V_")){
         out(arg(2));if(!item->result_object){
             if(item->identifier==1 || item->identifier==3){require(item->identifier==3?video::hardware_encode_supported(video::Codec::H264):video::hardware_decode_supported(video::Codec::H264),0xc00d3704U);const auto p=make(mf::Transform);auto transform=object(p,mf::Transform);transform->identifier=item->identifier;transform->attribute_store=make(mf::Attributes);transform->input_attributes=make(mf::Attributes);transform->output_attributes=make(mf::Attributes);set(*object(transform->attribute_store,mf::Attributes),mf::MF_TRANSFORM_ASYNC,value32(1));item->result_object=p;}
             else if(item->identifier==2)item->result_object=source_create(*item);
-            else if(item->identifier==4)throw Failure{0x80004001U}; // Sample Grabber 由既有 Media Session 拓撲啟用。
+            else if(item->identifier==4)throw Failure{0xc00d3e85U}; // 取樣器接收端由 windows_media_foundation.cpp 的客體工廠建立；到這裡表示已關閉。
             else throw Failure{invalid};
         }query(item->result_object,guid(arg(1)),arg(2));
     }else if(name=="V_DetachObject"){
@@ -12,12 +12,14 @@ else if(name.starts_with("V_")){
         release(std::exchange(item->result_object,0));
     }else if(name=="V_ShutdownObject"){
         ++item->generation;
-        if(item->identifier==4 && !item->closed){item->closed=true;if(item->callback)callbacks.push_back({foreign_method(item->callback,mf::sink_shutdown),{item->callback}});}
+        // 取樣器：已啟用成客體接收端時由接收端的 Shutdown 通知回呼（OnShutdown），否則直接通知。
+        if(item->identifier==4 && !item->closed){item->closed=true;if(item->callback && !item->result_object)callbacks.push_back({foreign_method(item->callback,mf::sink_shutdown),{item->callback}});}
         if(const auto pointer=std::exchange(item->result_object,0)){
             if(bridge.objects.contains(pointer)){
                 auto target=entry(pointer).object;
                 if(!target->closed)object_shutdown(target);
-            }else if(item->identifier==mf::audio_renderer_activation || item->identifier==mf::video_renderer_activation){
+            }else if(item->identifier==mf::audio_renderer_activation || item->identifier==mf::video_renderer_activation || item->identifier==mf::asf_sink_activation ||
+                     item->identifier==4){
                 // 獨立接收端的 IMFMediaSink::Shutdown，與引用回收同一個續行執行。
                 callbacks.push_back({foreign_method(pointer,11),{pointer}});
             }

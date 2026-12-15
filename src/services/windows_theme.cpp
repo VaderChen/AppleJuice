@@ -6,6 +6,8 @@
 #include "service_callback_task.hpp"
 #include <algorithm>
 #include <bit>
+#include <cstdio>
+#include <cstdlib>
 
 namespace x64arm {
 namespace {
@@ -691,6 +693,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_theme(GuestState& state,Gue
                     if(!result && width && height) {
                         auto bitmap=native_gui_->theme_background(data.class_name,part,status,data.dpi,{static_cast<std::int32_t>(width),static_cast<std::int32_t>(height)});
                         auto surface=raster_surface(memory,arg(1));
+                        // 診斷（X64ARM_TRACE_THEME_DRAW=1）：列出主題類別、部件、狀態、矩形、選項與目標 DC；只讀取。
+                        static const bool trace_draw=std::getenv("X64ARM_TRACE_THEME_DRAW")!=nullptr;
+                        if(trace_draw){std::string ascii;for(const auto c:data.class_name)ascii.push_back(c<0x80?static_cast<char>(c):'?');
+                            const auto context=gui_.contexts.find(arg(1));const auto target=context==gui_.contexts.end()?0ULL:static_cast<unsigned long long>(context->second.bitmap);
+                            std::fprintf(stderr,"[theme-draw] %s part=%d state=%d rect=%d,%d,%d,%d flags=%x clip=%d dc=%llx bitmap=%llx native=%d surface=%d\n",ascii.c_str(),part,status,rect[0],rect[1],rect[2],rect[3],flags,clip?1:0,
+                                static_cast<unsigned long long>(arg(1)),target,bitmap?1:0,surface?1:0);}
                         if(!bitmap || !surface)result=e_notimpl;
                         else {
                             if(flags&12){const auto measured=native_gui_->theme_metrics(data.class_name,part,status,data.dpi,{static_cast<std::int32_t>(width),static_cast<std::int32_t>(height)});

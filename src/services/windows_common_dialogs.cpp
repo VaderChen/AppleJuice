@@ -293,7 +293,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_common_dialog(GuestState& s
     }catch(const HostCallFault&){fail(file?0x3002:2);return std::nullopt;}catch(const std::invalid_argument&){fail(file?0x3002:2);return std::nullopt;}
     // Headless 回傳使用者取消；原生模式才建立可操作的共用對話框。
     if(!native_gui_ && !data.hook){arg.return_to(state,0);return std::nullopt;}
-    GuiWindow dialog;dialog.dpi_context=effective_dpi_context();dialog.thread=threads_.current;dialog.class_name=u"#32770";dialog.dialog=true;dialog.modal=true;dialog.builtin=true;dialog.visible=true;dialog.owner=load(abi.owner);dialog.width=600;dialog.height=file?480:data.kind==Kind::Font && (data.flags&0x100U)?400:data.kind==Kind::Colour?460:300;
+    GuiWindow dialog;dialog.dpi_context=effective_dpi_context();dialog.thread=threads_.current;dialog.class_name=u"#32770";dialog.dialog=true;dialog.modal=true;dialog.builtin=true;dialog.visible=true;dialog.owner=load(abi.owner);if(const auto root=dialog.owner?gui_root_window(dialog.owner):0;root)dialog.owner=root; /* 擁有者正規化為頂層視窗 */dialog.width=600;dialog.height=file?480:data.kind==Kind::Font && (data.flags&0x100U)?400:data.kind==Kind::Colour?460:300;
     if(preview){dialog.width=878;dialog.style|=0x10000000U;data.preview_timer=gui_.next_object++;}
     dialog.procedure=resolve("comdlg32.dll",wide?"__CommonDialogProcW":"__CommonDialogProcA").value;
     dialog.unicode=wide;

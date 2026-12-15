@@ -57,7 +57,8 @@ std::uint32_t token_acl_access(const VirtualToken& token,const SecurityDescripto
 namespace {
 std::vector<std::uint32_t> acl_access_nodes(const VirtualToken& token,const SecurityDescriptor& sd,std::uint32_t desired,
                               const AccessMapping& mapping,std::span<const ObjectTypeNode> types,
-                              std::span<const std::uint8_t> self_sid,const FileSidAliases& aliases){
+                              std::span<const std::uint8_t> self_sid,const FileSidAliases& aliases,std::span<const Bytes> extra={},
+                              std::span<const Bytes> extra_sacl={}){
     const bool maximum=desired&0x02000000U;const auto requested=desired&~0x02000000U;
     if(!(sd.control&4) || sd.data[3].empty())return std::vector<std::uint32_t>(std::max<std::size_t>(types.size(),1),maximum?(mapping[3]|requested):requested);
     const auto& acl=sd.data[3];
@@ -66,6 +67,18 @@ std::vector<std::uint32_t> acl_access_nodes(const VirtualToken& token,const Secu
     const std::size_t nodes=std::max<std::size_t>(types.size(),1);
     const auto level=[&](std::size_t i){return types.empty()?0U:unsigned{types[i].level};};
     static constexpr std::array<std::uint8_t,12> rights_sid{1,1,0,0,0,0,0,3,4,0,0,0},principal_self{1,1,0,0,0,0,0,5,10,0,0,0};
+    // 條件式 ACE 的 @Resource. 屬性取自 SACL 的資源屬性 ACE（0x12，不含僅繼承者）：主要 SACL 之後接著額外 SACL 的 ACE；
+    // 虛擬權杖沒有使用者／裝置宣告與裝置群組。
+    std::vector<conditional::Claim> resource_claims;
+    try{
+        const auto collect=[&](const Bytes& bytes){
+            if(bytes.size()<8 || bytes[0]!=0x12 || (bytes[1]&8U))return;
+            const auto ace=read_ace(bytes);
+            if(auto claim=conditional::resource_claim(ace.application))resource_claims.push_back(std::move(*claim));
+        };
+        if(!sd.data[2].empty())for(const auto& bytes:acl_entries(sd.data[2]))collect(bytes);
+        for(const auto& bytes:extra_sacl)collect(bytes);
+    }catch(const SddlError&){resource_claims.clear();}
     const auto pass=[&](bool restricted){
         std::vector<std::uint32_t> allowed(nodes),denied(nodes);
         const bool owner=!restricted && sid_matches(token,sd.data[0],false,false,aliases);
@@ -77,15 +90,25 @@ std::vector<std::uint32_t> acl_access_nodes(const VirtualToken& token,const Secu
             if(bytes[1]&8)return;
             AceRecord object;std::span<const std::uint8_t> sid;std::uint32_t mask{};bool deny{};std::optional<std::size_t> node;
             if(bytes[0]<=1){const auto ace=basic_ace_view(bytes);sid=ace.sid;mask=ace.mask;deny=ace.type==1;}
-            else if(bytes[0]==5 || bytes[0]==6){
+            else if(bytes[0]==5 || bytes[0]==6 || (bytes[0]>=9 && bytes[0]<=12)){
                 // 物件 ACE：未帶 ObjectType 時等同一般 ACE；帶 ObjectType 時只作用在清單中相同 GUID 的節點。
-                object=read_ace(bytes);sid=object.sid;mask=object.mask;deny=bytes[0]==6;
-                if(object.objects->flags&1U){
+                // 回呼 ACE（9～12）：應用資料是條件運算式（artx）時依評估結果套用——允許 ACE 只在 TRUE 時、拒絕 ACE 在 TRUE 或
+                // UNKNOWN 時；不是條件運算式的回呼 ACE 屬於 Authz 資源管理員，存取檢查略過。
+                object=read_ace(bytes);sid=object.sid;mask=object.mask;deny=bytes[0]==6 || bytes[0]==10 || bytes[0]==12;
+                if(object.objects && (object.objects->flags&1U)){
                     const auto found=std::find_if(types.begin(),types.end(),[&](const ObjectTypeNode& item){return item.type==object.objects->type;});
                     if(found==types.end())return;
                     node=static_cast<std::size_t>(found-types.begin());
                 }
-            }else throw SddlError{50};
+                if(bytes[0]>=9){
+                    if(!conditional::is_conditional(object.application))return;
+                    conditional::Context context;
+                    context.member=[&](std::span<const std::uint8_t> candidate){return sid_matches(token,candidate,deny,restricted,aliases);};
+                    context.resource=resource_claims;
+                    const auto truth=conditional::evaluate(object.application,context);
+                    if(truth==conditional::Truth::False || (truth==conditional::Truth::Unknown && !deny))return;
+                }
+            }else return; // Windows 的存取檢查略過不認得的 ACE 型別（警示、稽核類型不應出現在 DACL）
             const bool rights=std::equal(sid.begin(),sid.end(),rights_sid.begin(),rights_sid.end());
             if(rights)owner_rights=true;
             if(!self_sid.empty() && std::equal(sid.begin(),sid.end(),principal_self.begin(),principal_self.end()))sid=self_sid;
@@ -101,6 +124,11 @@ std::vector<std::uint32_t> acl_access_nodes(const VirtualToken& token,const Secu
             if(cursor+4>acl.size())throw SddlError{1336};const auto size=std::size_t{acl[cursor+2]}|(std::size_t{acl[cursor+3]}<<8);
             if(size<4)throw SddlError{1336};if(size>acl.size()-cursor)throw SddlError{1336};
             apply(std::span(acl).subspan(cursor,size));cursor+=size;
+        }
+        // 額外 ACE（AuthzAccessCheck 的額外描述元）：邏輯上串接在主要 DACL 之後依序套用。
+        for(const auto& bytes:extra){
+            if(bytes.size()<4)throw SddlError{1336};const auto size=std::size_t{bytes[2]}|(std::size_t{bytes[3]}<<8);
+            if(size<4 || size>bytes.size())throw SddlError{1336};apply(std::span(bytes).first(size));
         }
         if(owner && !owner_rights)for(auto& value:allowed)value|=0x60000U;
         // 子節點全部取得的權限同時授予父節點；清單中子節點必在父節點之後。
@@ -136,7 +164,8 @@ AccessCheckResult access_check(const VirtualToken& token,const SecurityDescripto
     return access_check(token,sd,desired,mapping,types,self_sid,{});
 }
 AccessCheckResult access_check(const VirtualToken& token,const SecurityDescriptor& sd,std::uint32_t desired,const AccessMapping& mapping,
-                               std::span<const ObjectTypeNode> types,std::span<const std::uint8_t> self_sid,const FileSidAliases& aliases){
+                               std::span<const ObjectTypeNode> types,std::span<const std::uint8_t> self_sid,const FileSidAliases& aliases,std::span<const Bytes> extra_dacl,
+                               std::span<const Bytes> extra_sacl){
     AccessCheckResult result;
     constexpr std::uint32_t system_security=0x01000000U,write_owner=0x80000U,maximum_allowed=0x02000000U;
     auto remaining=desired;
@@ -147,7 +176,7 @@ AccessCheckResult access_check(const VirtualToken& token,const SecurityDescripto
     };
     if((desired&system_security) && !use(system_security,8)){result.error=1314;return result;}
     (void)use(write_owner,9);
-    const auto dacl_granted=acl_access_nodes(token,sd,remaining,mapping,types,self_sid,aliases)[0]&~system_security;
+    const auto dacl_granted=acl_access_nodes(token,sd,remaining,mapping,types,self_sid,aliases,extra_dacl,extra_sacl)[0]&~system_security;
     const auto requested=remaining&~maximum_allowed;
     if((dacl_granted&requested)!=requested || ((remaining&maximum_allowed) && !dacl_granted && !result.granted)){
         result.granted=0;result.error=5;return result;
@@ -159,7 +188,8 @@ std::vector<AccessCheckResult> access_check_list(const VirtualToken& token,const
     return access_check_list(token,sd,desired,mapping,types,self_sid,{});
 }
 std::vector<AccessCheckResult> access_check_list(const VirtualToken& token,const SecurityDescriptor& sd,std::uint32_t desired,const AccessMapping& mapping,
-                                                 std::span<const ObjectTypeNode> types,std::span<const std::uint8_t> self_sid,const FileSidAliases& aliases){
+                                                 std::span<const ObjectTypeNode> types,std::span<const std::uint8_t> self_sid,const FileSidAliases& aliases,std::span<const Bytes> extra_dacl,
+                                                 std::span<const Bytes> extra_sacl){
     // 特權（ACCESS_SYSTEM_SECURITY、WRITE_OWNER）對整個物件裁決一次；DACL 依物件型別樹逐節點裁決，節點結果互不影響。
     AccessCheckResult base;
     constexpr std::uint32_t system_security=0x01000000U,write_owner=0x80000U,maximum_allowed=0x02000000U;
@@ -170,7 +200,7 @@ std::vector<AccessCheckResult> access_check_list(const VirtualToken& token,const
     };
     if((desired&system_security) && !use(system_security,8)){base.error=1314;return std::vector<AccessCheckResult>(nodes,base);}
     (void)use(write_owner,9);
-    const auto per_node=acl_access_nodes(token,sd,remaining,mapping,types,self_sid,aliases);
+    const auto per_node=acl_access_nodes(token,sd,remaining,mapping,types,self_sid,aliases,extra_dacl,extra_sacl);
     const auto requested=remaining&~maximum_allowed;
     std::vector<AccessCheckResult> results(nodes,base);
     for(std::size_t i=0;i<nodes;++i){

@@ -62,7 +62,23 @@ std::span<const WindowsServiceDescriptor> iphelper_extra_service_descriptors(){
         {"iphlpapi.dll","GetRTTAndHopCount",4,0,0,0x5},
         {"iphlpapi.dll","CreateProxyArpEntry",3,0,0,7},{"iphlpapi.dll","DeleteProxyArpEntry",3,0,0,7},{"iphlpapi.dll","SetIfEntry",1},{"iphlpapi.dll","SetTcpEntry",1},
         {"iphlpapi.dll","GetPerTcpConnectionEStats",11,0,0,0x6da},{"iphlpapi.dll","GetPerTcp6ConnectionEStats",11,0,0,0x6da},
-        {"iphlpapi.dll","SetPerTcpConnectionEStats",6,0,0,0x3a},{"iphlpapi.dll","SetPerTcp6ConnectionEStats",6,0,0,0x3a}};
+        {"iphlpapi.dll","SetPerTcpConnectionEStats",6,0,0,0x3a},{"iphlpapi.dll","SetPerTcp6ConnectionEStats",6,0,0,0x3a},
+        // iphelper_misc_entries.inc：封包篩選（fltdefs.h）
+        {"iphlpapi.dll","PfCreateInterface",6,0,0,0x1f},{"iphlpapi.dll","PfDeleteInterface",1},{"iphlpapi.dll","PfAddFiltersToInterface",6,0,0,0xa},{"iphlpapi.dll","PfRemoveFiltersFromInterface",5,0,0,0xa},
+        {"iphlpapi.dll","PfRemoveFilterHandles",3,0,0,0x2},{"iphlpapi.dll","PfUnBindInterface",1},{"iphlpapi.dll","PfBindInterfaceToIndex",4,0,0,0x6},{"iphlpapi.dll","PfBindInterfaceToIPAddress",3,0,0,0x2},
+        {"iphlpapi.dll","PfRebindFilters",2},{"iphlpapi.dll","PfAddGlobalFilterToInterface",2,0,0,0x2},{"iphlpapi.dll","PfRemoveGlobalFilterFromInterface",2,0,0,0x2},{"iphlpapi.dll","PfMakeLog",1},
+        {"iphlpapi.dll","PfSetLogBuffer",7,0,0,0xe},{"iphlpapi.dll","PfDeleteLog",0},{"iphlpapi.dll","PfGetInterfaceStatistics",4,0,0,0x8},{"iphlpapi.dll","PfTestPacket",5,0,0,0x4},
+        // iphelper_misc_entries.inc
+        {"iphlpapi.dll","GetIpErrorString",3,0,0,0x1},{"iphlpapi.dll","ResolveNeighbor",3},
+        {"iphlpapi.dll","CreatePersistentTcpPortReservation",3,0,0,0x3},{"iphlpapi.dll","CreatePersistentUdpPortReservation",3,0,0,0x3},
+        {"iphlpapi.dll","DeletePersistentTcpPortReservation",2,0,0,0x3},{"iphlpapi.dll","DeletePersistentUdpPortReservation",2,0,0,0x3},
+        {"iphlpapi.dll","LookupPersistentTcpPortReservation",3,0,0,0x3},{"iphlpapi.dll","LookupPersistentUdpPortReservation",3,0,0,0x3},
+        {"iphlpapi.dll","DisableMediaSense",2},{"iphlpapi.dll","RestoreMediaSense",2},
+        {"iphlpapi.dll","GetSessionCompartmentId",1,0,0,0x1},{"iphlpapi.dll","SetSessionCompartmentId",2,0,0,0x3},
+        {"iphlpapi.dll","GetNetworkInformation",5,0,0,0x10},{"iphlpapi.dll","SetNetworkInformation",3,0,0,0x2},
+        {"iphlpapi.dll","GetTeredoPort",1},{"iphlpapi.dll","NotifyTeredoPortChange",4,0,0,0x4},
+        {"netio.sys","GetTeredoPort",1},{"netio.sys","NotifyTeredoPortChange",4,0,0,0x4},
+        {"iphlpapi.dll","NhpAllocateAndGetInterfaceInfoFromStack",5,0,0,0x14}};
     return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_iphelper_extras(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
@@ -72,6 +88,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_iphelper_extras(GuestState&
     const unsigned unit=x86_?4:8;
     const auto config=[&]()->NetworkConfiguration*{auto& c=*runtime_.network.configuration;return refresh_configuration(c,runtime_.network.external_io,false,false)?&c:nullptr;};
     try{
+        // 封包篩選 Pf*（Vista 起回 ERROR_CALL_NOT_SUPPORTED，說明見 iphelper_misc_entries.inc）須在依名稱片段比對（如 Statistics）的分支之前攔截。
+        if(name.starts_with("Pf") && service.family=="iphlpapi.dll")return finish(120);
 #include "iphelper_tables2.inc"
 if(name=="SetIpTTL" || name=="SetIpStatistics" || name=="SetIpStatisticsEx"){
     const bool ttl_only=name=="SetIpTTL";
@@ -271,6 +289,7 @@ if(name=="SetIpTTL" || name=="SetIpStatistics" || name=="SetIpStatisticsEx"){
             if(status){if(table)(void)free_heap(memory,table,state);return finish(status);}
             memory.store(GuestAddress{arg(0)},static_cast<std::uint8_t>(unit*8),table);return finish(0);
         }
+#include "iphelper_misc_entries.inc"
     }catch(const MemoryFault&){return finish(998);}catch(const std::bad_alloc&){return finish(8);}
     return finish(50);
 }

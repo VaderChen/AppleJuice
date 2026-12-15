@@ -6,6 +6,7 @@
 #include "windows_sddl.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 
 namespace x64arm::security {
 Bytes read_sid(const GuestMemory& memory, std::uint64_t address) {
@@ -136,10 +137,23 @@ Bytes relative_descriptor(const SecurityDescriptor& sd) {
 }
 SecurityDescriptor parse_relative_descriptor(std::span<const std::uint8_t> bytes) {
     if(bytes.size()<20 || bytes.size()>262144 || !(bytes[3]&0x80U))throw SddlError{1338};
+    // 解析結果只取決於位元組：每條執行緒保留最近 8 份（4 KiB 以下）解析成功的描述元，位元組完全相同時直接回傳複本。
+    // 解析本身要建立一份客體記憶體並映射、複製後再讀，FH6 保護層每秒上千次 NtOpenThread 以同一份執行緒描述元檢查權限，
+    // 這段占協調者獨占映射鎖時間約 1/8。失敗（丟出錯誤）的不快取。X64ARM_SECURITY_PARSE_CACHE=0 關閉。
+    struct Entry {Bytes key;SecurityDescriptor value;};
+    struct Cache {std::array<Entry,8> entries;std::size_t next{};};
+    static const bool cache_enabled=[] {const auto* value=std::getenv("X64ARM_SECURITY_PARSE_CACHE");return !value || std::string_view(value)!="0";}();
+    thread_local Cache cache;
+    const bool cacheable=cache_enabled && bytes.size()<=4096;
+    if(cacheable)for(const auto& entry:cache.entries)
+        if(entry.key.size()==bytes.size() && std::equal(bytes.begin(),bytes.end(),entry.key.begin()))return entry.value;
+    SecurityDescriptor parsed;
     try {
         GuestMemory memory;memory.map(GuestAddress{0x10000},bytes.size(),read_write,bytes);
-        return read_descriptor(memory,0x10000,false,true);
+        parsed=read_descriptor(memory,0x10000,false,true);
     }catch(const MemoryFault&){throw SddlError{1338};}
+    if(cacheable){auto& slot=cache.entries[cache.next];cache.next=(cache.next+1)%cache.entries.size();slot.key.assign(bytes.begin(),bytes.end());slot.value=parsed;}
+    return parsed;
 }
 SecurityDescriptor select_descriptor(const SecurityDescriptor& sd,std::uint32_t information) {
     SecurityDescriptor out;out.rm_control=sd.rm_control;
@@ -196,9 +210,11 @@ AceRecord read_ace(std::span<const std::uint8_t> bytes) {
             std::copy_n(bytes.begin()+static_cast<std::ptrdiff_t>(at),16,(bit==1?objects.type:objects.inherited).begin());at+=16;
         }
         ace.objects=objects;
-    }else if(ace.type>3 && ace.type!=0x11 && ace.type!=0x13 && ace.type!=0x14)throw SddlError{50}; // callback／條件式 ACE 不在此版面。
+    }else if(ace.type>3 && ace.type!=0x11 && ace.type!=0x13 && ace.type!=0x14 && !application_ace_type(ace.type))throw SddlError{50};
     if(size<at+8 || bytes[at]!=1 || bytes[at+1]>15 || size<at+8+4U*bytes[at+1])throw SddlError{1336};
-    ace.sid.assign(bytes.begin()+static_cast<std::ptrdiff_t>(at),bytes.begin()+static_cast<std::ptrdiff_t>(at+8+4U*bytes[at+1]));
+    const auto sid_end=at+8+4U*bytes[at+1];
+    ace.sid.assign(bytes.begin()+static_cast<std::ptrdiff_t>(at),bytes.begin()+static_cast<std::ptrdiff_t>(sid_end));
+    if(application_ace_type(ace.type))ace.application.assign(bytes.begin()+static_cast<std::ptrdiff_t>(sid_end),bytes.begin()+static_cast<std::ptrdiff_t>(size));
     return ace;
 }
 Bytes encode_ace(const ExplicitAce& ace) {
@@ -211,6 +227,11 @@ Bytes encode_ace(const ExplicitAce& ace) {
         if(objects.flags&2U)bytes.insert(bytes.end(),objects.inherited.begin(),objects.inherited.end());
     }
     bytes.insert(bytes.end(),ace.sid.begin(),ace.sid.end());
+    if(!ace.application.empty()){
+        if(!application_ace_type(ace.type))throw SddlError{87};
+        bytes.insert(bytes.end(),ace.application.begin(),ace.application.end());
+        while(bytes.size()%4)bytes.push_back(0);
+    }
     if(bytes.size()>65535)throw SddlError{1344};
     sddl_put(bytes,2,static_cast<std::uint32_t>(bytes.size()),2);return bytes;
 }
@@ -399,13 +420,15 @@ Bytes merge_acl(std::span<const std::uint8_t> source, const std::vector<Explicit
     unsigned revision=source.empty()?2U:unsigned{parse_acl(source).bytes[0]};
     auto aces=acl_entries(source);
     // 物件 ACE 與一般 ACE 依基本種類（允許 0、拒絕 1、稽核 2）比較，SID 與物件 GUID 都相同才視為同一 trustee。
-    const auto kind=[](unsigned type){return object_ace_type(type)?type-5U:type;};
+    const auto kind=[](unsigned type){return ace_base_kind(type);};
     for (const auto& entry:entries) {
         auto addition=entry.ace; bool merged=false;
         for (auto it=aces.begin();it!=aces.end();) {
             const auto old=read_ace(*it); const bool same=old.sid==addition.sid && old.objects==addition.objects;
-            // REVOKE 保留 deny；SET_ACCESS 取代 allow／deny，保留審計權限。
-            if (same && ((entry.mode==4 && kind(old.type)!=1) || (entry.mode==2 && kind(old.type)!=2))) {
+            // REVOKE_ACCESS 只移除允許（0）與稽核（2）；SET_ACCESS 只取代允許（0）與拒絕（1）。
+            // 資源屬性、範圍原則、信任標籤、存取篩選、強制標籤與警示 ACE（基本種類大於 2）一律保留。
+            const auto old_kind=kind(old.type);
+            if (same && ((entry.mode==4 && (old_kind==0 || old_kind==2)) || (entry.mode==2 && old_kind<=1))) {
                 it=aces.erase(it); continue;
             }
             if (same && entry.mode!=2 && entry.mode!=4 && old.type==addition.type && old.flags==addition.flags) {

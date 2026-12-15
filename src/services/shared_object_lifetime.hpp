@@ -44,6 +44,40 @@ inline int named_object_find_fd(pid_t pid,const struct stat& identity) {
         if(fds[i].proc_fdtype==PROX_FDTYPE_VNODE && named_object_fd_matches(pid,fds[i].proc_fd,identity))return fds[i].proc_fd;
     return -1;
 }
+// 只查 fd 的持有者掃描：事件、semaphore、mutex 與命名空間目錄物件在每個持有程序都保留 fd 直到解構（映射與 fd 一起釋放，
+// 沒有「只剩映射」的持有者），存活判定只需核對全系統程序的 vnode fd，不必像 proc_listpidspath 走訪每個程序的映射區段：
+// 引擎程序各有約 93 萬個區段，全系統掃描每次約 220 ms（遊戲執行中約 560 ms，且在命名空間鎖與全停內），只查 fd 約 10～20 ms。
+// 被強制結束的程序留下的具名物件在下次同名建立時都要走這段（《Forza Horizon 6》每輪 Continue 後 3 次、各約 560 ms）。
+// Section 的 view 可在 handle 關閉後存續，仍走完整掃描。回傳持有者數，查詢失敗回 -1；found 記第一個持有者。
+// X64ARM_NAMED_OBJECT_FD_SCAN=0 恢復完整掃描。
+inline bool named_object_fd_scan_enabled() {
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_NAMED_OBJECT_FD_SCAN");return !value || std::string_view(value)!="0";}();
+    return enabled;
+}
+inline int named_object_fd_holders(const struct stat& identity,NamedObjectHolder& found) {
+    const int estimate=::proc_listpids(PROC_ALL_PIDS,0,nullptr,0);
+    if(estimate<=0)return -1;
+    std::vector<pid_t> pids(static_cast<std::size_t>(estimate)/sizeof(pid_t)+256);
+    const int listed=::proc_listpids(PROC_ALL_PIDS,0,pids.data(),static_cast<int>(pids.size()*sizeof(pid_t)));
+    if(listed<=0)return -1;
+    int holders=0;
+    std::vector<proc_fdinfo> fds(1024);
+    for(std::size_t i=0;i<static_cast<std::size_t>(listed)/sizeof(pid_t);++i) {
+        const pid_t pid=pids[i];if(pid<=0)continue;
+        // 緩衝填滿時可能截斷，加倍重讀；無權讀取或已結束的程序略過（與 proc_listpidspath 相同）。
+        int bytes=0;
+        for(;;) {
+            bytes=::proc_pidinfo(pid,PROC_PIDLISTFDS,0,fds.data(),static_cast<int>(fds.size()*sizeof(proc_fdinfo)));
+            if(bytes<static_cast<int>(fds.size()*sizeof(proc_fdinfo)) || fds.size()>=(std::size_t{1}<<20))break;
+            fds.resize(fds.size()*2);
+        }
+        for(std::size_t k=0;bytes>0 && k<static_cast<std::size_t>(bytes)/sizeof(proc_fdinfo);++k)
+            if(fds[k].proc_fdtype==PROX_FDTYPE_VNODE && named_object_fd_matches(pid,fds[k].proc_fd,identity)) {
+                ++holders;if(found.fd<0)found={pid,fds[k].proc_fd};break;
+            }
+    }
+    return holders;
+}
 // 跨程序持有者提示：建立者（或完整掃描確認的持有者）把 {pid, fd} 寫在物件標頭未使用的尾端；之後其他程序開啟時，
 // 先以一次 proc_pidfdinfo 核對該 fd 仍指向同一 inode，成立即證明仍有存活引用，不必掃描全系統程序（Steam IPC 每條
 // 連線都新建對應檔、互斥鎖與事件，遊戲第一次開啟時原本每個物件都要完整掃描約百毫秒，協調者因此連續數秒無法服務）。
@@ -109,14 +143,19 @@ inline int reopen_live_named_object(const std::string& session,int directory,
     if(named_object_hint_alive(descriptor,hint_offset,before))return descriptor;
     // 本次探查的 fd 不得被算成仍然存在的 Windows handle。
     ::close(descriptor);
-    std::array<int,256> holders{};
-    const auto path=session+"/"+name;
-    const int bytes=::proc_listpidspath(PROC_ALL_PIDS,0,path.c_str(),0,holders.data(),sizeof(holders));
-    // 記錄一個確認持有 fd 的程序；只靠映射、沒有 fd 的持有者不記錄，下次照常完整掃描。
+    // bytes：>0 仍有持有者、0 沒有、<0 查詢失敗（與 proc_listpidspath 的回傳值同義）。
+    int bytes=0;
     NamedObjectHolder found{};
-    if(cache || named_object_hint_enabled())
-        for(std::size_t i=0;bytes>0 && i<static_cast<std::size_t>(bytes)/sizeof(int) && i<holders.size() && found.fd<0;++i)
-            if(holders[i]>0){const auto fd=named_object_find_fd(holders[i],before);if(fd>=0)found={holders[i],fd};}
+    if(hint_offset==named_object_page_hint_offset && named_object_fd_scan_enabled())bytes=named_object_fd_holders(before,found);
+    else {
+        std::array<int,256> holders{};
+        const auto path=session+"/"+name;
+        bytes=::proc_listpidspath(PROC_ALL_PIDS,0,path.c_str(),0,holders.data(),sizeof(holders));
+        // 記錄一個確認持有 fd 的程序；只靠映射、沒有 fd 的持有者不記錄，下次照常完整掃描。
+        if(cache || named_object_hint_enabled())
+            for(std::size_t i=0;bytes>0 && i<static_cast<std::size_t>(bytes)/sizeof(int) && i<holders.size() && found.fd<0;++i)
+                if(holders[i]>0){const auto fd=named_object_find_fd(holders[i],before);if(fd>=0)found={holders[i],fd};}
+    }
     if(cache) {
         auto& value=named_object_holder_cache();std::lock_guard lock(value.mutex);
         if(found.fd>=0){if(value.holders.size()>=4096)value.holders.clear();value.holders[identity]=found;}

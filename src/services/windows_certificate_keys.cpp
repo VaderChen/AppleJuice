@@ -41,10 +41,7 @@ std::uint32_t WindowsServices::certificate_key_property(GuestMemory& memory,cons
         bool owned=(flags&1U)==0;if(id==6)if(const auto old=props.find(5);old!=props.end())owned=std::get<2>(key_context(old->second));set_context(handle,spec,owned);return 1;
     }
     if(!arg(3))throw CertificateError{87};const auto capacity=memory.load(GuestAddress{arg(3)},32);memory.check(GuestAddress{arg(3)},4,Access::Write);CertificatePacket packet(x86_);
-    if(id==2){const auto found=props.find(2);if(found==props.end())throw CertificateError{0x80092004};const auto info=key_info(found->second);packet.reserve(x86_?28:48,unit);
-        if(!info.container.empty())packet.point(0,packet.data(utf16_bytes(utf8_to_utf16(info.container))));if(!info.name.empty())packet.point(unit,packet.data(utf16_bytes(utf8_to_utf16(info.name))));
-        packet.put(2*unit,info.type);packet.put(2*unit+4,info.flags);packet.put(2*unit+8,info.parameters.size());packet.put(x86_?24:40,info.spec);
-        if(!info.parameters.empty()){const auto params=packet.reserve(info.parameters.size()*(x86_?16:24),unit);packet.point(x86_?20:32,params);for(std::size_t i=0;i<info.parameters.size();++i){const auto at=params+i*(x86_?16:24);const auto& param=info.parameters[i];packet.put(at,param.id);packet.put(at+2*unit,param.bytes.size());packet.put(at+2*unit+4,param.flags);if(!param.bytes.empty())packet.point(at+unit,packet.data(param.bytes));}}
+    if(id==2){const auto found=props.find(2);if(found==props.end())throw CertificateError{0x80092004};key_provider_packet(packet,key_info(found->second),x86_);
     }else {const auto found=props.find(5);std::uint64_t handle=0;std::uint32_t spec=0;
         if(found!=props.end())std::tie(handle,spec,std::ignore)=key_context(found->second);
         else if(id==6 && props.contains(2))spec=key_info(props.at(2)).spec;

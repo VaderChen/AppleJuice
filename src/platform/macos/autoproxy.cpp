@@ -163,6 +163,40 @@ public:
     AutoProxyResult take()override{if(!done())throw std::logic_error("自動代理查詢尚未完成");return std::move(state_->result);}
     void cancel()noexcept override{state_->cancel.store(true);}
 };
+// 以 CFNetwork 執行 PAC 指令碼：FindProxyForURL 收到完整的 target_url 與 host；回傳清單寫入 result.entries／proxy。
+// 失敗時設定 result.error 並回 false（12005 URL 無效、12166 指令碼錯誤、8 結果過多、取消時由 aborted 決定）。
+template<class Aborted> bool run_pac(AutoProxyResult& result,const std::string& source,const std::string& target_url,const std::string& host,Aborted aborted){
+    // CFNetwork 會省略 HTTPS URL 路徑；WinHTTP 的 PAC 則須收到客體交付的完整 URL。
+    auto text=source+"\n;(function(){var original=FindProxyForURL;FindProxyForURL=function(){return original("+javascript_string(target_url)+","+javascript_string(host)+");};})();\n";
+    Owned<CFStringRef> script{CFStringCreateWithBytes(nullptr,reinterpret_cast<const UInt8*>(text.data()),static_cast<CFIndex>(text.size()),kCFStringEncodingUTF8,false)};
+    if(!script.value){result.error=12166;return false;}
+    CFErrorRef error=nullptr;
+    // CFNetwork 依目標 URL 將 PROXY 標成 HTTP／HTTPS；WinHTTP 的 scheme 則代表
+    // PAC 回傳的代理協定。PAC 仍收到上方包裝保留的完整原始 URL 與 host，
+    // 只以 HTTP URL 解析回傳清單，避免把 HTTP CONNECT 代理誤標為 HTTPS。
+    const auto colon=target_url.find(':');if(colon==target_url.npos){result.error=12005;return false;}
+    const auto parser_url="http"+target_url.substr(colon);
+    Owned<CFURLRef> parser_target{CFURLCreateWithBytes(nullptr,reinterpret_cast<const UInt8*>(parser_url.data()),static_cast<CFIndex>(parser_url.size()),kCFStringEncodingUTF8,nullptr)};
+    if(!parser_target.value){result.error=12005;return false;}
+    Owned<CFArrayRef> proxies{CFNetworkCopyProxiesForAutoConfigurationScript(script.value,parser_target.value,&error)};Owned<CFErrorRef> owned_error{error};
+    if(aborted())return false;
+    if(!proxies.value){result.error=12166;return false;}
+    bool legacy_finished=false;
+    if(CFArrayGetCount(proxies.value)>8192){result.error=8;return false;}
+    for(CFIndex i=0;i<CFArrayGetCount(proxies.value);++i){
+        const auto proxy=static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(proxies.value,i));
+        const auto type=static_cast<CFStringRef>(CFDictionaryGetValue(proxy,kCFProxyTypeKey));
+        if(type && CFEqual(type,kCFProxyTypeNone)){result.entries.push_back({});legacy_finished=true;continue;}
+        if(!type || (!CFEqual(type,kCFProxyTypeHTTP) && !CFEqual(type,kCFProxyTypeHTTPS) && !CFEqual(type,kCFProxyTypeSOCKS)))continue;
+        const auto proxy_host=string(static_cast<CFStringRef>(CFDictionaryGetValue(proxy,kCFProxyHostNameKey)));
+        const auto port=static_cast<CFNumberRef>(CFDictionaryGetValue(proxy,kCFProxyPortNumberKey));int number=0;
+        if(proxy_host.empty() || !port || !CFNumberGetValue(port,kCFNumberIntType,&number) || number<1 || number>65535)continue;
+        const auto scheme=CFEqual(type,kCFProxyTypeHTTPS)?2U:CFEqual(type,kCFProxyTypeSOCKS)?4U:1U;
+        result.entries.push_back({proxy_host,scheme,static_cast<std::uint16_t>(number),true,false});
+        if(!legacy_finished && scheme!=4){if(!result.proxy.empty())result.proxy+=';';result.proxy+=(proxy_host.find(':')!=proxy_host.npos?"["+proxy_host+"]":proxy_host)+":"+std::to_string(number);}
+    }
+    return true;
+}
 void evaluate(State& state,AutoProxyInput input){
     const bool service=!input.cache.process && !input.cache.session;
     const bool reusable=!input.cache.directory.empty() && !(input.flags&(service?0x100000U:0x80000U)) && !(service && input.auto_logon);
@@ -208,37 +242,16 @@ void evaluate(State& state,AutoProxyInput input){
     Owned<CFURLRef> target{CFURLCreateWithBytes(nullptr,reinterpret_cast<const UInt8*>(input.target_url.data()),static_cast<CFIndex>(input.target_url.size()),kCFStringEncodingUTF8,nullptr)};
     if(!target.value){state.result.error=12005;return;}
     Owned<CFStringRef> target_host{CFURLCopyHostName(target.value)};
-    // CFNetwork 會省略 HTTPS URL 路徑；WinHTTP 的 PAC 則須收到客體交付的完整 URL。
-    source+="\n;(function(){var original=FindProxyForURL;FindProxyForURL=function(){return original("+javascript_string(input.target_url)+","+javascript_string(string(target_host.value))+");};})();\n";
-    Owned<CFStringRef> script{CFStringCreateWithBytes(nullptr,reinterpret_cast<const UInt8*>(source.data()),static_cast<CFIndex>(source.size()),kCFStringEncodingUTF8,false)};
-    if(!script.value || !target.value){state.result.error=12166;return;}
-    CFErrorRef error=nullptr;
-    // CFNetwork 依目標 URL 將 PROXY 標成 HTTP／HTTPS；WinHTTP 的 scheme 則代表
-    // PAC 回傳的代理協定。PAC 仍收到上方包裝保留的完整原始 URL 與 host，
-    // 只以 HTTP URL 解析回傳清單，避免把 HTTP CONNECT 代理誤標為 HTTPS。
-    const auto parser_url="http"+input.target_url.substr(input.target_url.find(':'));
-    Owned<CFURLRef> parser_target{CFURLCreateWithBytes(nullptr,reinterpret_cast<const UInt8*>(parser_url.data()),static_cast<CFIndex>(parser_url.size()),kCFStringEncodingUTF8,nullptr)};
-    if(!parser_target.value){state.result.error=12005;return;}
-    Owned<CFArrayRef> proxies{CFNetworkCopyProxiesForAutoConfigurationScript(script.value,parser_target.value,&error)};Owned<CFErrorRef> owned_error{error};
-    if(aborted())return;
-    if(!proxies.value){state.result.error=12166;return;}
-    bool legacy_finished=false;
-    if(CFArrayGetCount(proxies.value)>8192){state.result.error=8;return;}
-    for(CFIndex i=0;i<CFArrayGetCount(proxies.value);++i){
-        const auto proxy=static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(proxies.value,i));
-        const auto type=static_cast<CFStringRef>(CFDictionaryGetValue(proxy,kCFProxyTypeKey));
-        if(type && CFEqual(type,kCFProxyTypeNone)){state.result.entries.push_back({});legacy_finished=true;continue;}
-        if(!type || (!CFEqual(type,kCFProxyTypeHTTP) && !CFEqual(type,kCFProxyTypeHTTPS) && !CFEqual(type,kCFProxyTypeSOCKS)))continue;
-        const auto host=string(static_cast<CFStringRef>(CFDictionaryGetValue(proxy,kCFProxyHostNameKey)));
-        const auto port=static_cast<CFNumberRef>(CFDictionaryGetValue(proxy,kCFProxyPortNumberKey));int number=0;
-        if(host.empty() || !port || !CFNumberGetValue(port,kCFNumberIntType,&number) || number<1 || number>65535)continue;
-        const auto scheme=CFEqual(type,kCFProxyTypeHTTPS)?2U:CFEqual(type,kCFProxyTypeSOCKS)?4U:1U;
-        state.result.entries.push_back({host,scheme,static_cast<std::uint16_t>(number),true,false});
-        if(!legacy_finished && scheme!=4){if(!state.result.proxy.empty())state.result.proxy+=';';state.result.proxy+=(host.find(':')!=host.npos?"["+host+"]":host)+":"+std::to_string(number);}
-    }
+    if(!run_pac(state.result,source,input.target_url,string(target_host.value),aborted))return;
     if(state.result.entries.empty())state.result.error=12178;
     else if(expires)cache.store(kind,network,key,std::string_view(source).substr(0,script_bytes),generation,*expires);
 }
+}
+AutoProxyResult evaluate_autoproxy_script(const std::string& source,const std::string& target_url,const std::string& host){
+    AutoProxyResult result;
+    if(target_url.find_first_of("\r\n")!=std::string::npos || host.find_first_of("\r\n")!=std::string::npos){result.error=12005;return result;}
+    if(run_pac(result,source,target_url,host,[]{return false;}) && result.entries.empty())result.error=12178;
+    return result;
 }
 std::shared_ptr<NativeAutoProxy> start_native_autoproxy(AutoProxyInput input){
     auto state=std::make_shared<State>();auto task=std::make_shared<Task>(state);

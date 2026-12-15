@@ -35,6 +35,7 @@
 #define X64ARM_HOST_SERVICES_RESIDENT_CONTEXT_ERRORS 1
 #define X64ARM_HOST_SERVICES_RESIDENT_CONTROL_DRAIN 1
 #define X64ARM_HOST_SERVICES_RESIDENT_PREEMPT 1
+#define X64ARM_HOST_SERVICES_RESIDENT_SLOT_COMMIT 1
 #define X64ARM_HOST_SERVICES_RESIDENT_BLOCK 1
 #define X64ARM_HOST_SERVICES_RESIDENT_CONTEXT_SCALAR 1
 #define X64ARM_HOST_SERVICES_RESIDENT_IDLE_WAKE 1
@@ -298,7 +299,7 @@ public:
         return invoke_parallel_service(state,memory)?ResidentServiceProgress::Completed:ResidentServiceProgress::Coordinator;
     }
     // active 是本 epoch 真正取得 worker 的 context，已排除尚待補譯／完整服務者。
-    // 身分與集合到下次一致邊界前不變；只比較指標，不讀取同伴正在改變的 GuestState。
+    // 只在與 resident_commit_slot 互斥的服務範圍內比較指標，不讀取同伴正在改變的 GuestState。
     virtual ResidentServiceProgress resident_parallel_service(GuestState& state,GuestMemory& memory,
                                                                std::span<GuestState* const>) {
         return resident_parallel_service(state,memory);
@@ -320,8 +321,8 @@ public:
     // 控制器沿原服務／精確語義流程處理後再詢問，清空待辦才重派 worker。
     virtual bool resident_select_control_request(GuestState&,GuestMemory&) { return false; }
     // 協調者信箱等待逾時、全部 slot 都有客體在運算時，不停止全體 worker：provider 自行同步地解析逾時／就緒等待，
-    // 若有 runnable 客體需要 vCPU，指定一個可被換下的 active slot（不含 slot 0，其 context 由協調者持有）與替換
-    // context。replacement 不在 active 中、沒有待辦、不停在服務入口；victim 仍視為 Runnable。false 表示不搶占：
+    // 若有 runnable 客體需要 vCPU，指定可被換下的 active slot 與替換 context。replacement 不在 active 中、
+    // 沒有待辦，只能從已發布的客體或 worker 入口續跑。victim 仍視為 Runnable。false 表示不搶占：
     // 此時 plan.replacement 非空代表仍有 runnable 候選（協調者須沿全停輪替排程），為空代表沒有客體需要 vCPU，
     // 協調者只重算期限。期間其他 worker 繼續運算，不得改映射、程式碼或 active 客體的狀態。
     virtual bool resident_preempt_plan(GuestMemory&,std::span<GuestState* const>,ResidentPreemptPlan&) { return false; }
@@ -352,5 +353,15 @@ public:
     virtual bool resident_context_scalar_service(GuestAddress) const noexcept { return false; }
     virtual bool invoke_resident_context_scalar(ResidentScalarCall&,GuestMemory&,
                                                const ResidentScalarErrors&) noexcept { return false; }
+    // 協調者持有已交出狀態的 slot。provider 在保護 active 讀者的同一臨界區提交排程與指標。
+    // 若指定 slot 0，須原地交換目前客體的完整狀態，保留協調者的 GuestState 位址。
+    // false 表示沒有改變，須走完整排程。停駐與阻塞換手沿用相同的指標發布契約。
+    virtual bool resident_commit_slot(GuestMemory&,GuestState*& slot,GuestState& replacement) {
+        resident_preempt_commit(*slot,replacement);
+        slot=&replacement;
+        return true;
+    }
+    // 已選人但未提交（入口失效、已在信箱、全停或結束）時立即撤銷保留。
+    virtual void resident_cancel_preempt() noexcept {}
 };
 }

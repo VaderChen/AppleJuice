@@ -1,3 +1,4 @@
+#include "windows_locale_data.hpp"
 #include "mailslot_path.hpp"
 #include "nt_time_bias.h"
 #include "msvcp_sync_objects.hpp"
@@ -7,8 +8,10 @@
 #include "service_callback_task.hpp"
 #include "guest_counted_string.hpp"
 #include "x64arm/windows_services.hpp"
+#include "x64arm/windows_error_support.hpp"
 #include "windows_loader_lock.hpp"
 #include "windows_nt_entry.hpp"
+#include "windows_nt_system_calls.hpp"
 #include "windows_exception_diagnostics.hpp"
 #include "windows_object_identity.hpp"
 #include "windows_file_stat.hpp"
@@ -269,6 +272,7 @@ static bool object_namespace_service(std::string_view symbol){
 std::span<const WindowsServiceDescriptor> nt_native_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"ntdll.dll","RtlDisownModuleHeapAllocation",2},
+        {"ntdll.dll","RtlInitializeNtUserPfn",6,0,0,0x2a},{"ntdll.dll","RtlRetrieveNtUserPfn",3},{"ntdll.dll","RtlResetNtUserPfn",0},
         {"kernel32.dll","BaseGetNamedObjectDirectory",1},
         // 分散／集中 I/O（windows_file_segments.inc）
         {"kernel32.dll","ReadFileScatter",5,0,0,0x4},{"kernel32.dll","WriteFileGather",5,0,0,0x4},
@@ -314,7 +318,7 @@ std::span<const WindowsServiceDescriptor> nt_native_service_descriptors(){
         {"ntdll.dll","NtOpenProcessToken",3,0,0,0x2},{"ntdll.dll","NtOpenProcessTokenEx",4,0,0,0x6},
         {"ntdll.dll","NtOpenThreadToken",4,0,0,0x6},{"ntdll.dll","NtOpenThreadTokenEx",5,0,0,0xe},
         {"ntdll.dll","NtCreateDebugObject",4,0,0,0xa},{"ntdll.dll","ZwCreateDebugObject",4,0,0,0xa},{"ntdll.dll","NtSetInformationDebugObject",5,0,0,0xa},{"ntdll.dll","ZwSetInformationDebugObject",5,0,0,0xa},
-        {"ntdll.dll","NtCreateWaitCompletionPacket",3,0,0,0x2},{"ntdll.dll","NtAssociateWaitCompletionPacket",8,0,0,0x20},{"ntdll.dll","NtCancelWaitCompletionPacket",2,0,0,0x2},
+        {"ntdll.dll","NtAllocateReserveObject",3,0,0,0x4},{"ntdll.dll","NtGetNlsSectionPtr",5},{"ntdll.dll","NtCreateWaitCompletionPacket",3,0,0,0x2},{"ntdll.dll","NtAssociateWaitCompletionPacket",8,0,0,0x20},{"ntdll.dll","NtCancelWaitCompletionPacket",2,0,0,0x2},
         {"ntdll.dll","NtCreateIoCompletion",4,0,0,0xa},{"ntdll.dll","NtSetIoCompletion",5,0,0,0x8},{"ntdll.dll","NtQueryIoCompletion",5,0,0,0xa},
         {"ntdll.dll","NtRemoveIoCompletion",5},{"ntdll.dll","NtRemoveIoCompletionEx",6,0,0,0x24},
         {"ntdll.dll","NtDuplicateObject",7,0,0,0x70},{"ntdll.dll","NtWaitForSingleObject",3,0,0,0x2},{"ntdll.dll","NtQueryMutant",5,0,0,0xa},{"ntdll.dll","NtSignalAndWaitForSingleObject",4,0,0,0x4},
@@ -414,7 +418,7 @@ std::span<const WindowsServiceDescriptor> nt_native_service_descriptors(){
         {"msvcp140.dll","?_Execute_once@std@@YAHAEAUonce_flag@1@P6AHPEAX1PEAPEAX@Z1@Z",3,0,0,0,true},
         {"msvcp140.dll","?_Execute_once@std@@YAHAAUonce_flag@1@P6GHPAX1PAPAX@Z1@Z",3,0,0,0,true},
         {"ndis.sys","NdisAnsiStringToUnicodeString",2},
-        {"ntdll.dll","RtlAnsiStringToUnicodeString",3,0,0,0x4},{"ntdll.dll","RtlCompareUnicodeString",3,0,0,0x4},{"ntdll.dll","RtlEqualUnicodeString",3,0,0,0x4},
+        {"ntdll.dll","RtlAnsiStringToUnicodeString",3,0,0,0x4},{"ntdll.dll","RtlOemStringToUnicodeString",3,0,0,0x4},{"ntdll.dll","RtlCompareUnicodeString",3,0,0,0x4},{"ntdll.dll","RtlEqualUnicodeString",3,0,0,0x4},
         {"ntdll.dll","RtlFreeUnicodeString",1},{"ntdll.dll","RtlGetLastNtStatus",0}
         ,{"ntdll.dll","RtlDetermineDosPathNameType_U",1},{"ntdll.dll","RtlIsDosDeviceName_U",1}
         ,{"ntdll.dll","RtlGetFullPathName_U",4},{"ntdll.dll","RtlDosPathNameToNtPathName_U",4},{"ntdll.dll","RtlDosPathNameToNtPathName_U_WithStatus",4}
@@ -433,13 +437,13 @@ std::span<const WindowsServiceDescriptor> nt_native_service_descriptors(){
         ,{"ntdll.dll","NtSetTimerResolution",3},{"ntdll.dll","NtQueryTimerResolution",3}
         ,{"ntdll.dll","NtDelayExecution",2},{"ntdll.dll","NtYieldExecution",0},{"ntdll.dll","NtQueryPerformanceCounter",2},{"ntdll.dll","NtQuerySystemTime",1}
         ,{"ntdll.dll","NtSetSystemTime",2},{"ntdll.dll","NtGetTickCount",0},{"ntdll.dll","NtGetCurrentProcessorNumber",0},{"ntdll.dll","NtFlushProcessWriteBuffers",0}
-        ,{"ntdll.dll","NtTestAlert",0},{"ntdll.dll","NtQueueApcThread",5},{"ntdll.dll","NtQueueApcThreadEx",6}
+        ,{"ntdll.dll","NtTestAlert",0},{"ntdll.dll","NtAlertThread",1},{"ntdll.dll","NtAlertResumeThread",2},{"ntdll.dll","NtQueueApcThread",5},{"ntdll.dll","NtQueueApcThreadEx",6}
         ,{"ntdll.dll","NtAlertThreadByThreadId",1},{"ntdll.dll","NtWaitForAlertByThreadId",2}
         // 以 CONTEXT 續行與例外派送。
         ,{"ntdll.dll","NtContinue",2},{"ntdll.dll","NtContinueEx",2},{"ntdll.dll","NtRaiseException",3}
         ,{"ntdll.dll","KiUserExceptionDispatcher",0},{"ntdll.dll","KiUserApcDispatcher",0}
         ,{"internal-apc-dispatch","Invoke",3}
-        ,{"ntdll.dll","RtlRestoreContext",2},{"kernel32.dll","RtlRestoreContext",2},{"ntdll.dll","RtlRaiseException",1},{"kernel32.dll","RtlRaiseException",1},{"ntdll.dll","RtlRaiseStatus",1}
+        ,{"ntdll.dll","RtlRestoreContext",2},{"kernel32.dll","RtlRestoreContext",2},{"ntdll.dll","RtlRaiseException",1},{"kernel32.dll","RtlRaiseException",1},{"ntdll.dll","RtlRaiseStatus",1},{"ntdll.dll","LdrInitializeThunk",4},{"ntdll.dll","NtCallbackReturn",3,0,0,0x6},{"ntdll.dll","KiUserCallbackDispatcher",3,0,0,0x5},{"ntdll.dll","NtWorkerFactoryWorkerReady",1},{"ntdll.dll","KiRaiseUserExceptionDispatcher",0}
         // 權杖、程序、Job、Atom、地區設定、電源與雜項（windows_nt_families.inc）。
         ,{"ntdll.dll","NtQueryInformationToken",5,0,0,0xa},{"ntdll.dll","NtSetInformationToken",4,0,0,0xa}
         ,{"ntdll.dll","NtAdjustPrivilegesToken",6,0,0,0xa},{"ntdll.dll","NtAdjustGroupsToken",6,0,0,0xa}
@@ -469,7 +473,7 @@ std::span<const WindowsServiceDescriptor> nt_native_service_descriptors(){
         ,{"ntdll.dll","RtlDeleteTimer",3},{"ntdll.dll","RtlDeleteTimerQueueEx",2},{"ntdll.dll","RtlUpdateTimer",4,0,0,0xc},{"ntdll.dll","RtlRegisterWait",6,0,0,0x30}
         ,{"ntdll.dll","RtlDeregisterWait",1},{"ntdll.dll","RtlDeregisterWaitEx",2},{"ntdll.dll","RtlQueueWorkItem",3,0,0,0x4},{"ntdll.dll","RtlSetThreadErrorMode",2,0,0,0x1}
         ,{"ntdll.dll","RtlRunOnceComplete",3,0,0,0x2},{"ntdll.dll","RtlQueryHeapInformation",5,0,0,0xa},{"ntdll.dll","RtlSetHeapInformation",4,0,0,0xa}
-        ,{"ntdll.dll","RtlEnterCriticalSection",1},{"ntdll.dll","RtlLeaveCriticalSection",1},{"ntdll.dll","RtlTryEnterCriticalSection",1},{"ntdll.dll","RtlInitializeCriticalSection",1}
+        ,{"ntdll.dll","RtlpWaitForCriticalSection",1},{"ntdll.dll","RtlpUnWaitCriticalSection",1},{"ntdll.dll","RtlEnterCriticalSection",1},{"ntdll.dll","RtlLeaveCriticalSection",1},{"ntdll.dll","RtlTryEnterCriticalSection",1},{"ntdll.dll","RtlInitializeCriticalSection",1}
         ,{"ntdll.dll","RtlInitializeCriticalSectionAndSpinCount",2,0,0,0x2},{"ntdll.dll","RtlInitializeCriticalSectionEx",3,0,0,0x6}
         ,{"ntdll.dll","RtlIsCriticalSectionLocked",1},{"ntdll.dll","RtlIsCriticalSectionLockedByThread",1}
         ,{"ntdll.dll","RtlSleepConditionVariableCS",3},{"ntdll.dll","RtlSleepConditionVariableSRW",4,0,0,0x8},{"ntdll.dll","RtlRunOnceBeginInitialize",3,0,0,0x2}
@@ -502,6 +506,7 @@ std::span<const WindowsServiceDescriptor> nt_native_service_descriptors(){
         ,{"ntdll.dll","RtlConvertSidToUnicodeString",3},{"ntdll.dll","RtlEncodeSystemPointer",1},{"ntdll.dll","RtlDecodeSystemPointer",1}
         ,{"ntdll.dll","RtlGetFullPathName_UEx",5,0,0,0x2},{"ntdll.dll","RtlGetLongestNtPathLength",0}
         ,{"ntdll.dll","RtlDosPathNameToRelativeNtPathName_U",4},{"ntdll.dll","RtlDosPathNameToRelativeNtPathName_U_WithStatus",4},{"ntdll.dll","RtlReleaseRelativeName",1}
+#include "windows_nt_reserved_descriptors.inc"
     };return table;
 }
 const WindowsServices::SystemCallTable& WindowsServices::system_call_table() const {
@@ -515,10 +520,26 @@ const WindowsServices::SystemCallTable& WindowsServices::system_call_table() con
         if(descriptor.family=="ntdll.dll" && detail::nt_system_service(descriptor.symbol))
             if(const auto target=resolve_service("ntdll.dll",descriptor.symbol,false);target.value)
                 entries.try_emplace(target.value,&descriptor);
-    // 系統呼叫編號＝NT 入口依位址排序的名次（從 0 起）。Windows 的 ntdll 依編號排列 stub，所以讀 stub 內 mov eax 的程式
-    // 與自行把 Zw 匯出依位址排序推算編號的程式（防護層常見做法）得到同一個編號；兩種算法在這裡也必須一致。
-    auto table=std::make_unique<SystemCallTable>();std::uint32_t rank=0;
-    for(const auto& [target,descriptor]:entries){table->numbers.emplace(target,rank++);table->targets.push_back(target);table->descriptors.push_back(descriptor);}
+    // 系統呼叫編號依回報組建的真實號碼（windows_nt_system_calls.hpp）；表外入口接在最大號碼之後、依位址排序。
+    // 內建 ntdll 依編號連續排列入口（builtin_headers）並匯出全部號碼，所以讀 stub 內 mov eax、把 Zw 匯出依位址排序取名次、
+    // 依組建查自帶號碼表三種做法得到同一個編號。
+    static const auto real_numbers=[] {
+        std::map<std::string_view,std::uint32_t> numbers;
+        for(std::uint32_t id=0;id<detail::windows_system_call_names.size();++id)numbers.emplace(detail::windows_system_call_names[id],id);
+        return numbers;
+    }();
+    auto table=std::make_unique<SystemCallTable>();
+    table->targets.assign(detail::windows_system_call_names.size(),0);table->descriptors.assign(detail::windows_system_call_names.size(),nullptr);
+    for(const auto& [target,descriptor]:entries){
+        const auto found=real_numbers.find(descriptor->symbol.substr(2));
+        std::uint32_t id=static_cast<std::uint32_t>(table->targets.size());
+        if(found!=real_numbers.end()){
+            id=found->second;
+            // Nt 與 Zw 各有描述元且目標不同時共用同一號碼：派送取先登錄（位址較低）者，兩個入口的 stub 都帶此號碼。
+            if(table->targets[id]){table->numbers.emplace(target,id);continue;}
+        }else{table->targets.push_back(0);table->descriptors.push_back(nullptr);}
+        table->numbers.emplace(target,id);table->targets[id]=target;table->descriptors[id]=descriptor;
+    }
     system_call_cache_.owner=std::move(table);system_call_cache_.table.store(system_call_cache_.owner.get(),std::memory_order_release);
     return *system_call_cache_.owner;
 }
@@ -534,14 +555,42 @@ std::optional<std::uint32_t> WindowsServices::finish_system_call(GuestState& sta
     auto& frames=threads_.items.at(threads_.current).system_calls;if(frames.empty())throw HostCallFault("NT 系統呼叫返回缺少框架");
     const auto& frame=frames.back();if(state.reg(Gpr::Rsp)!=frame.expected_stack)throw HostCallFault("NT 系統呼叫返回堆疊不符");
     if(frame.traced_call!=UINT32_MAX){
-        const auto& calls=system_call_table();const auto symbol=frame.traced_call<calls.descriptors.size()?calls.descriptors[frame.traced_call]->symbol:std::string_view{"unknown"};
+        const auto& calls=system_call_table();const auto symbol=frame.traced_call<calls.descriptors.size() && calls.descriptors[frame.traced_call]?calls.descriptors[frame.traced_call]->symbol:std::string_view{"unknown"};
         std::fprintf(stderr,"[syscall_return] pid=%u thread=%llu name=%.*s pc=%llx status=%llx\n",process_id(),static_cast<unsigned long long>(threads_.current),int(symbol.size()),symbol.data(),static_cast<unsigned long long>(frame.resume),static_cast<unsigned long long>(state.reg(Gpr::Rax)&0xffffffffU));
     }
     if(x86_)memory.write(GuestAddress{frame.stack},frame.saved_memory);else memory.store(GuestAddress{frame.stack},64,frame.caller);
     state.reg(Gpr::Rsp)=frame.resume_stack;state.reg(Gpr::Rcx)=frame.resume_rcx;state.reg(Gpr::Rdx)=frame.resume_rdx;
     state.reg(Gpr::R11)=frame.resume_r11;state.rflags=frame.flags;state.rip=GuestAddress{frame.resume};
+    if(frame.win32_bool){
+        // Win32 包裝的尾呼叫（tail_call_native_bool）：失敗時與 BaseSetLastNTError 相同；成功時保留呼叫者的 LastError
+        //（與原本經回呼呼叫掛勾的路徑相同契約，掛勾自行改的 LastError 不外露）。
+        const auto status=static_cast<std::uint32_t>(state.reg(Gpr::Rax));const bool success=static_cast<std::int32_t>(status)>=0;
+        state.reg(Gpr::Rax)=success?1U:0U;last_error_=success?frame.win32_error:windows_nt_status_to_dos_error(status);
+    }
     const bool instrumented=frame.instrumented;frames.pop_back();
     if(instrumented)enter_process_instrumentation(state);return std::nullopt;
+}
+bool WindowsServices::tail_call_native_bool(GuestState& state,GuestMemory& memory,std::uint64_t target){
+    // x64 Win32 包裝（目前是 CloseHandle）在對應的 ntdll 入口被改寫（保護層掛勾）時，原本以客體回呼呼叫掛勾再轉換結果；
+    // 回呼框架不能在協調者本地或 worker 建立，每次都全體靜止（MONSTER HUNTER RISE 4 vCPU 每秒約 2,850 次 CloseHandle，
+    // 連同掛勾內的 NtClose 每秒全停逾萬次，4 vCPU 只剩 2 vCPU 的四成幀率）。改成尾跳到掛勾：返回位址格暫放 syscall 返回入口
+    //（callbacks+0xe0），呼叫者的返回位址記在這條執行緒的 system_calls 框架（與直接 syscall 共用格式與例外回溯規則），
+    // 掛勾返回後由 finish_system_call 還原並把 NTSTATUS 轉成 BOOL／LastError。呼叫者提供的 home space 沿用給掛勾，堆疊對齊不變。
+    // X64ARM_TAIL_CALL_HOOKED_NATIVE=0 恢復回呼路徑（對照用）。
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_TAIL_CALL_HOOKED_NATIVE");return !value || std::string_view(value)!="0";}();
+    if(x86_ || !enabled || debugger_attached())return false;
+    const auto found=threads_.items.find(threads_.current);
+    if(found==threads_.items.end() || found->second.teb!=state.gs_base)return false;
+    const auto stack=state.reg(Gpr::Rsp);
+    GuestThread::SystemCallFrame frame;
+    try{frame.caller=memory.load(GuestAddress{stack},64);}catch(const MemoryFault&){return false;}
+    frame.stack=stack;frame.resume=frame.caller;frame.resume_stack=stack+8;frame.expected_stack=stack+8;frame.flags=state.rflags;
+    frame.resume_rcx=state.reg(Gpr::Rcx);frame.resume_rdx=state.reg(Gpr::Rdx);frame.resume_r11=state.reg(Gpr::R11);
+    frame.win32_bool=true;frame.win32_error=last_error_;
+    try{memory.store(GuestAddress{stack},64,callback_return_.value+0xe0);}catch(const MemoryFault&){return false;}
+    found->second.system_calls.push_back(frame);
+    state.rip=GuestAddress{target};state.rep_compare={};
+    return true;
 }
 bool WindowsServices::dispatch_system_call(GuestState& state,GuestMemory& memory,SystemCallEntry entry){
     if((entry==SystemCallEntry::Syscall && x86_) || (entry==SystemCallEntry::Sysenter && !x86_))return false;
@@ -561,7 +610,7 @@ bool WindowsServices::dispatch_system_call(GuestState& state,GuestMemory& memory
     const auto id=static_cast<std::uint32_t>(state.reg(Gpr::Rax));const auto& calls=system_call_table();
     frame.call_id=id;
     const std::uint64_t target=id<calls.targets.size()?calls.targets[id]:0;
-    const auto symbol=id<calls.descriptors.size()?calls.descriptors[id]->symbol:std::string_view{"unknown"};
+    const auto symbol=id<calls.descriptors.size() && calls.descriptors[id]?calls.descriptors[id]->symbol:std::string_view{"unknown"};
     static const bool count_calls=std::getenv("X64ARM_TRACE_SYSCALL_COUNTS")!=nullptr;
     if(count_calls)count_native_call(symbol);
     const bool tracing=trace_native_call(symbol) && trace_native_thread(threads_.current);if(tracing && target)frame.traced_call=id;
@@ -791,8 +840,44 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_native(GuestState& state
     if(service.symbol=="NtSuspendThread" || service.symbol=="NtResumeThread" || service.symbol.ends_with("tContextThread"))return invoke_thread_control(state,memory,service);
     const WindowsCall call(state,memory,service);const auto name=service.symbol;const auto saved_error=last_error_;const auto unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
     const auto finish=[&](std::uint64_t status){if(name.starts_with("Nt"))threads_.items.at(threads_.current).last_native_status=static_cast<std::uint32_t>(status);last_error_=saved_error;call.return_to(state,status);return std::optional<std::uint32_t>{};};
+    // 只為號碼連續而匯出的系統呼叫（windows_nt_system_calls.hpp）：尚未實作，回傳 STATUS_NOT_IMPLEMENTED。
+    if(detail::nt_reserved_system_call(name))return finish(0xc0000002U);
     // Microsoft 明訂：未啟用 Application Verifier 時為 no-op；不可釋放、移轉或改變配置內容。
     if(name=="RtlDisownModuleHeapAllocation")return finish(0);
+    // RtlInitializeNtUserPfn(ClientProcsA, SizeA, ClientProcsW, SizeW, ClientWorkers, SizeWorkers)／RtlRetrieveNtUserPfn(&A, &W, &Workers)／
+    // RtlResetNtUserPfn()：user32 初始化時交給 ntdll 的用戶端回呼表（核心回呼 user 模式時使用），ntdll 保存一份副本。
+    // 各表須為非零、指標寬度的倍數且不超過 64 個指標；已初始化再初始化、未初始化時取回或重設都回 STATUS_INVALID_PARAMETER。
+    if(name=="RtlInitializeNtUserPfn" || name=="RtlRetrieveNtUserPfn" || name=="RtlResetNtUserPfn"){
+        try{
+            auto& pfn=ntuser_pfn_;
+            if(name=="RtlResetNtUserPfn"){if(!pfn.initialized)return finish(0xc000000dU);pfn.initialized=false;return finish(0);}
+            if(name=="RtlRetrieveNtUserPfn"){
+                if(!pfn.initialized)return finish(0xc000000dU);
+                for(unsigned i=0;i<3;++i)memory.check(GuestAddress{call(i)},unit,Access::Write);
+                for(unsigned i=0;i<3;++i)memory.store(GuestAddress{call(i)},bits,pfn.tables[i]);
+                return finish(0);
+            }
+            if(pfn.initialized)return finish(0xc000000dU);
+            std::array<std::uint32_t,3> sizes{};std::uint64_t total=0;
+            for(unsigned i=0;i<3;++i){
+                sizes[i]=static_cast<std::uint32_t>(call(2*i+1));
+                if(!call(2*i) || !sizes[i] || sizes[i]%unit || sizes[i]>64U*unit)return finish(0xc000000dU);
+                memory.check(GuestAddress{call(2*i)},sizes[i],Access::Read);total+=sizes[i];
+            }
+            // 重新初始化時沿用上一份副本（大小不足才重新配置）；副本由 ntdll 持有，程序結束前不釋放。
+            if(!pfn.block || pfn.capacity<total){
+                const auto block=allocate_heap(memory,total);if(!block)return finish(0xc0000017U);
+                if(pfn.block)(void)free_heap(memory,pfn.block,state);
+                pfn.block=block;pfn.capacity=total;
+            }
+            std::uint64_t offset=0;
+            for(unsigned i=0;i<3;++i){
+                std::vector<std::uint8_t> bytes(sizes[i]);memory.read(GuestAddress{call(2*i)},bytes);
+                memory.write(GuestAddress{pfn.block+offset},bytes);pfn.tables[i]=pfn.block+offset;offset+=sizes[i];
+            }
+            pfn.initialized=true;return finish(0);
+        }catch(const MemoryFault&){return finish(0xc0000005U);}
+    }
     if(name=="RtlLocalTimeToSystemTime" || name=="RtlSystemTimeToLocalTime"){
         const auto ticks=memory.load(GuestAddress{call(0)},64);
         memory.store(GuestAddress{call(1)},64,nt_time::convert(memory,ticks,name=="RtlLocalTimeToSystemTime"));
@@ -801,6 +886,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_native(GuestState& state
     const auto failure=[&](std::uint32_t status){return finish(name=="RtlDosPathNameToNtPathName_U" || name=="RtlGetFullPathName_U" || name=="RtlDetermineDosPathNameType_U" || name=="RtlIsDosDeviceName_U"?0:status);};
     NativeOperation op;op.symbol=name;op.saved_error=saved_error;for(unsigned i=0;i<service.arguments;++i)op.arguments[i]=call(i);
     const auto start=[&](std::string_view family,std::string_view symbol,std::vector<std::uint64_t> arguments){
+        // 協調者本地模式不能切換回呼框架：內部服務直接在宿主端巢狀完成，再接同一段完成程式。內部服務在副作用之前拒絕時，
+        // 釋放這次配置的暫存並原樣往外丟，由完整路徑重做；尚未登記原生操作，不會留下記錄。
+        if(local_plain_service_){
+            std::uint64_t value=0;
+            try{value=nested_service(state,memory,family,symbol,std::span<const std::uint64_t>(arguments));}
+            catch(...){if(op.scratch)(void)free_heap(memory,std::exchange(op.scratch,0),state);throw LocalServiceRefused{};}
+            const auto id=next_native_operation_++;native_operations_.emplace(id,op);
+            return resume_nt_native(state,memory,id,value);
+        }
         const auto id=next_native_operation_++;native_operations_.emplace(id,op);start_callbacks(state,memory,{{resolve(family,symbol).value,std::move(arguments)}},Continuation::NativeOperation,id);return std::optional<std::uint32_t>{};
     };
     const auto scratch=[&](std::size_t size){op.scratch=allocate_heap(memory,size);if(!op.scratch)throw NativeError{0xc0000017U};memory.write(GuestAddress{op.scratch},std::vector<std::uint8_t>(size));return op.scratch;};
@@ -833,6 +927,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_native(GuestState& state
     try{
 #include "windows_nt_directory_api.inc"
 #include "windows_wait_completion_native.inc"
+#include "windows_nls_native.inc"
 #include "windows_debug_native.inc"
 #include "concrt_sync_handlers.inc"
 #include "concrt_lock_handlers.inc"
@@ -1034,7 +1129,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_native(GuestState& state
             const auto count=std::min(a.size(),b.size());std::int32_t result=0;for(std::size_t i=0;i<count;++i)if(a[i]!=b[i]){result=static_cast<std::int32_t>(a[i])-b[i];break;}if(!result)result=static_cast<std::int32_t>(a.size()*2)-static_cast<std::int32_t>(b.size()*2);
             return finish(name=="RtlEqualUnicodeString"?result==0:static_cast<std::uint32_t>(result));
         }
-        if(name=="RtlAnsiStringToUnicodeString" || name=="NdisAnsiStringToUnicodeString"){
+        if(name=="RtlAnsiStringToUnicodeString" || name=="RtlOemStringToUnicodeString" || name=="NdisAnsiStringToUnicodeString"){
+            // ANSI／OEM 碼頁見 rtl_to_unicode（預設程序 ANSI 碼頁，RtlResetRtlTranslations 後為其碼頁表）。
+            const bool oem=name=="RtlOemStringToUnicodeString";
             const auto input=call(1),output=call(0);
             const auto length=memory.load(GuestAddress{input},16);
             const auto maximum=memory.load(GuestAddress{input+2},16);
@@ -1042,13 +1139,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_native(GuestState& state
             if(length>maximum || (length && !source))return finish(0xc000000dU);
             std::string bytes(length,'\0');
             if(length)memory.read(GuestAddress{source},std::span(reinterpret_cast<std::uint8_t*>(bytes.data()),bytes.size()));
-            const auto converted=ansi_to_utf16_lossy(bytes);
+            const auto converted=rtl_to_unicode(memory,bytes,oem);
             if(converted.size()>32766)return finish(0xc00000f0U);
             const auto encoded=utf16_bytes(converted);
             memory.check(GuestAddress{output},unit*2,Access::Write);
             memory.store(GuestAddress{output},16,encoded.size()-2);
             std::uint64_t destination;
-            if(name=="RtlAnsiStringToUnicodeString" && (call(2)&255U)){
+            if(name!="NdisAnsiStringToUnicodeString" && (call(2)&255U)){
                 destination=allocate_heap(memory,encoded.size());
                 memory.store(GuestAddress{output+2},16,encoded.size());
                 memory.store(GuestAddress{output+unit},bits,destination);
@@ -1200,6 +1297,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_native(GuestState& state
             const auto info=device?FileInformation{}:filesystem_.information(utf16_to_utf8(file));const bool existed=device || !info.error;if(info.error && info.error!=2 && info.error!=3)return finish(nt_status(info.error));
             if(existed && (options&0x40U) && (info.metadata.attributes&0x10U))return finish(0xc00000baU);
             if(existed && (options&1U) && !(info.metadata.attributes&0x10U))return finish(0xc0000103U);
+            // 協調者本地只承接一般磁碟檔案：裝置、管道與會先建立目錄的要求在任何副作用之前交回完整路徑。
+            if(local_plain_service_ && (device || (!existed && (options&1U))))throw LocalServiceRefused{};
             auto flags=create?static_cast<std::uint32_t>(call(5)):0x80U;if(!flags)flags=0x80U;flags|=attr.file_qos;
             if(options&2U)flags|=0x80000000U;if(options&4U)flags|=0x08000000U;if(options&8U)flags|=0x20000000U;
             if(options&0x800U)flags|=0x10000000U;if(options&0x400000U)flags|=0x00100000U;
@@ -1285,6 +1384,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_native(GuestState& state
             // 共用等待 API 的排程及 APC 行為；保留 NT 的 100 ns 截止時間供排程器使用。
             op.information=ticks==UINT64_MAX?UINT64_MAX:ticks>UINT64_MAX-runtime_.clock_ticks?UINT64_MAX:runtime_.clock_ticks+ticks;
             const auto millis=ticks==UINT64_MAX?UINT32_MAX:std::min<std::uint64_t>(0xfffffffeU,ticks/10000+(ticks%10000!=0));
+            // 可警示的 NT 等待：Win32 等待服務依頂層的 NativeOperation 框架登記為原生可警示等待（ThreadWait::native_alert）。物件已有信號時
+            // 照常回物件狀態（與 Windows 先判斷物件、再判斷警示的順序相同，NtSignalAndWaitForSingleObject 也先發出信號）；物件未滿足時，
+            // 已有或之後到達的 NtAlertThread 警示由等待解析以 STATUS_ALERTED 結束並清除警示（resume_nt_native 原樣轉成 NTSTATUS）。
             if(multiple)return start("kernel32.dll","WaitForMultipleObjectsEx",{call(0),captured,call(2)==0,millis,static_cast<std::uint8_t>(call(3))});
             return start("kernel32.dll",signal?"SignalObjectAndWait":"WaitForSingleObjectEx",signal?std::vector<std::uint64_t>{call(0),call(1),millis,static_cast<std::uint8_t>(call(2))}:std::vector<std::uint64_t>{call(0),millis,static_cast<std::uint8_t>(call(1))});
         }
@@ -1517,7 +1619,9 @@ std::optional<std::uint32_t> WindowsServices::resume_nt_native(GuestState& state
         if(!status){memory.store(GuestAddress{a[0]},bits,value);if(existed)status=0x40000000U;}
         else if(value)(void)close_mapping(value);
     }
-    else if(name=="NtWaitForSingleObject" || name=="NtSignalAndWaitForSingleObject" || name.starts_with("NtWaitForMultipleObjects"))status=value==UINT32_MAX?status:static_cast<std::uint32_t>(value);
+    else if(name=="NtWaitForSingleObject" || name=="NtSignalAndWaitForSingleObject" || name.starts_with("NtWaitForMultipleObjects")){
+        status=value==UINT32_MAX?status:static_cast<std::uint32_t>(value);
+    }
     else if(name=="NtCancelIoFile" || name=="NtCancelIoFileEx"){
         status=value?0:status;const auto ios=a[name.ends_with("Ex")?2:1];memory.store(GuestAddress{ios},bits,status);memory.store(GuestAddress{ios+unit},bits,0);
     }

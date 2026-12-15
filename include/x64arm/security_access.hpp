@@ -31,13 +31,17 @@ struct AccessCheckResult {
 };
 AccessCheckResult access_check(const VirtualToken&,const SecurityDescriptor&,std::uint32_t,const AccessMapping&,
                                std::span<const ObjectTypeNode> types = {},std::span<const std::uint8_t> self_sid = {});
+// extra_dacl：邏輯上串接在主要 DACL 之後依序評估的 ACE（AuthzAccessCheck 的額外描述元），不受單一 ACL 64 KiB／65535 筆的限制；
+// 主要描述元為 NULL DACL 時不使用。extra_sacl：同樣串接在主要 SACL 之後的 ACE，只取其中的資源屬性 ACE 作為條件式 ACE 的 @Resource 屬性。
 AccessCheckResult access_check(const VirtualToken&,const SecurityDescriptor&,std::uint32_t,const AccessMapping&,
-                               std::span<const ObjectTypeNode>,std::span<const std::uint8_t>,const FileSidAliases&);
+                               std::span<const ObjectTypeNode>,std::span<const std::uint8_t>,const FileSidAliases&,std::span<const Bytes> extra_dacl={},
+                               std::span<const Bytes> extra_sacl={});
 // 依物件型別樹逐節點的存取結果（AccessCheckByTypeResultList 家族）；types 為空時只有物件本身一筆。
 std::vector<AccessCheckResult> access_check_list(const VirtualToken&,const SecurityDescriptor&,std::uint32_t,const AccessMapping&,
                                                  std::span<const ObjectTypeNode> types = {},std::span<const std::uint8_t> self_sid = {});
 std::vector<AccessCheckResult> access_check_list(const VirtualToken&,const SecurityDescriptor&,std::uint32_t,const AccessMapping&,
-                                                 std::span<const ObjectTypeNode>,std::span<const std::uint8_t>,const FileSidAliases&);
+                                                 std::span<const ObjectTypeNode>,std::span<const std::uint8_t>,const FileSidAliases&,std::span<const Bytes> extra_dacl={},
+                                                 std::span<const Bytes> extra_sacl={});
 std::vector<std::uint32_t> token_acl_access_nodes(const VirtualToken&,const SecurityDescriptor&,std::uint32_t,const AccessMapping&,
                                                   std::span<const ObjectTypeNode> types,std::span<const std::uint8_t> self_sid);
 std::uint32_t integrity_access(const VirtualToken&,const SecurityDescriptor&,std::uint32_t,const AccessMapping&);

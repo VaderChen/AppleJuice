@@ -62,7 +62,8 @@ else if(name.starts_with("TN_")){
     const auto enqueue=[&](SessionCommand command){require(s.commands.size()<4096,0x8007000eU);s.commands.push_back(std::move(command));session_sync_job(item);};
     if(name=="MS_SetTopology"){
         require(!(d(1)&~7U));require(arg(2) || (d(1)&4U),pointer_error);if(arg(2))(void)object(arg(2),mf::Topology);
-        SessionCommand command;command.kind=SessionCommand::SetTopology;command.flags=d(1);command.topology=arg(2);hold(arg(2));
+        SessionCommand command;command.kind=SessionCommand::SetTopology;command.flags=d(1);command.topology=arg(2);
+        command.generic=arg(2) && s.engine && bridge.session_topology_generic(arg(2));hold(arg(2));
         try{enqueue(std::move(command));}catch(const Failure&){release(arg(2));throw;}
     }else if(name=="MS_ClearTopologies"){SessionCommand command;command.kind=SessionCommand::ClearTopologies;enqueue(std::move(command));}
     else if(name=="MS_Start"){

@@ -231,19 +231,30 @@ std::optional<std::uint32_t> WindowsServices::invoke_guest_service(GuestState& s
             if(!resumed || *resumed){reload();auto& failed=registry.keys.at(gs::path(label));gs::put_status(failed,std::array<std::uint32_t,7>{static_cast<std::uint32_t>(gs::number(failed,u"type")),1,0,resumed?*resumed:6U,0,0,0});save();throw SecurityDescriptorError{resumed?*resumed:6U};}
             return suspend(label,wait_kind);
         }
-        if(name=="ControlService"){
-            const auto control=static_cast<std::uint32_t>(arg(1));const auto access=control==1?0x20U:control==4?0x80U:(control==2 || control==3)?0x40U:(control>=128 && control<=255)?0x100U:0U;if(!access)throw SecurityDescriptorError{87};require(object,access);if(!arg(2))throw SecurityDescriptorError{87};
+        if(name=="ControlService" || name.starts_with("ControlServiceEx")){
+            // ControlServiceEx 的引數與停止原因已在 invoke_service_control 驗證；狀態寫入參數結構內的 SERVICE_STATUS_PROCESS。
+            const bool ex=name.starts_with("ControlServiceEx");const auto output=ex?arg(3)+(x86_?8U:16U):arg(2);const unsigned count=ex?9U:7U;
+            // PARAMCHANGE 6、NETBIND* 7～10 與原生目錄相同需要 SERVICE_PAUSE_CONTINUE。
+            const auto control=static_cast<std::uint32_t>(arg(1));const auto access=control==1?0x20U:control==4?0x80U:(control==2 || control==3 || (control>=6 && control<=10))?0x40U:(control>=128 && control<=255)?0x100U:0U;if(!access)throw SecurityDescriptorError{87};require(object,access);if(!output)throw SecurityDescriptorError{87};
             const auto words=gs::status(values);
+            // SCM 在 ERROR_INVALID_SERVICE_CONTROL、ERROR_SERVICE_CANNOT_ACCEPT_CTRL 與 ERROR_SERVICE_NOT_ACTIVE 時也填入目前狀態。
+            const auto refuse=[&](std::uint32_t code){put_status(output,words,count);throw SecurityDescriptorError{code};};
             if(gs::number(values,u"type")==1){
                 // 驅動只接受 STOP 與 INTERROGATE；STOP 呼叫 DriverUnload。
-                if(words[1]==1)throw SecurityDescriptorError{1062};if(control==4){put_status(arg(2),words,7);return finish(1);}if(control!=1)throw SecurityDescriptorError{1052};
-                if(!(words[2]&1U))throw SecurityDescriptorError{1052};const auto label=gs::text(values,u"name",object.label);transaction.reset();return stop_kernel_driver(state,memory,label,arg(2));
+                if(words[1]==1)refuse(1062);if(control==4){put_status(output,words,count);return finish(1);}if(control!=1)refuse(1052);
+                if(!(words[2]&1U))refuse(1052);
+                // 卸載完成時寫入 SERVICE_STATUS 的 7 個 DWORD；驅動沒有服務程序，Ex 版的 dwProcessId／dwServiceFlags 為 0。
+                // 先填入目前狀態：卸載失敗（1062／1052／1061）時呼叫端仍取得完整的狀態結構，成功時由卸載完成覆寫。
+                put_status(output,words,count);if(ex){memory.store(GuestAddress{output+28},32,0);memory.store(GuestAddress{output+32},32,0);}
+                const auto label=gs::text(values,u"name",object.label);transaction.reset();return stop_kernel_driver(state,memory,label,output);
             }
             if(const auto wait=guest_service_waits_.find(threads_.current);wait!=guest_service_waits_.end()){
-                const bool done=gs::number(values,u"x64arm_control_done")>=wait->second.sequence;const bool expired=gs::now()>=wait->second.deadline;const bool alive=process_identity::query(gs::identity(values).pid).live(gs::identity(values));if(done || !alive || expired){guest_service_waits_.erase(wait);put_status(arg(2),words,7);return finish(done?1:0,done?0:expired?1053:1062);}return suspend(object.label,1,wait->second.sequence);
+                const bool done=gs::number(values,u"x64arm_control_done")>=wait->second.sequence;const bool expired=gs::now()>=wait->second.deadline;const bool alive=process_identity::query(gs::identity(values).pid).live(gs::identity(values));if(done || !alive || expired){guest_service_waits_.erase(wait);put_status(output,words,count);return finish(done?1:0,done?0:expired?1053:1062);}return suspend(object.label,1,wait->second.sequence);
             }
-            if(words[1]==1)throw SecurityDescriptorError{1062};if(words[1]==2 || words[1]==3)throw SecurityDescriptorError{1061};if(control==1 && !(words[2]&1U))throw SecurityDescriptorError{1052};if((control==2 || control==3) && !(words[2]&2U))throw SecurityDescriptorError{1052};
-            if(gs::number(values,u"x64arm_control_sequence")!=gs::number(values,u"x64arm_control_done"))throw SecurityDescriptorError{1061};const auto sequence=gs::number(values,u"x64arm_control_sequence")+1;gs::put_number(values,u"x64arm_control",control);gs::put_number(values,u"x64arm_control_sequence",sequence,true);save();return suspend(object.label,1,sequence);
+            if(words[1]==1)refuse(1062);if(words[1]==2 || words[1]==3)refuse(1061);if(control==1 && !(words[2]&1U))refuse(1052);if((control==2 || control==3) && !(words[2]&2U))refuse(1052);
+            if(control==6 && !(words[2]&8U))refuse(1052);if(control>=7 && control<=10 && !(words[2]&0x10U))refuse(1052); // SERVICE_ACCEPT_PARAMCHANGE、SERVICE_ACCEPT_NETBINDCHANGE
+            // 已有控制在進行時同樣填入目前狀態。
+            if(gs::number(values,u"x64arm_control_sequence")!=gs::number(values,u"x64arm_control_done"))refuse(1061);const auto sequence=gs::number(values,u"x64arm_control_sequence")+1;gs::put_number(values,u"x64arm_control",control);gs::put_number(values,u"x64arm_control_sequence",sequence,true);save();return suspend(object.label,1,sequence);
         }
         throw SecurityDescriptorError{50};
     }catch(const SecurityDescriptorError& error){return finish(0,error.code);}

@@ -21,6 +21,9 @@ std::span<const WindowsServiceDescriptor> com_marshal_service_descriptors(){
         {"internal-com-agile","Prepare",1},{"internal-com-agile","ReleasePacket",1},{"internal-com-agile","Cleanup",1},
         {"ole32.dll","CoCreateFreeThreadedMarshaler",2},{"combase.dll","CoCreateFreeThreadedMarshaler",2},{"combase.dll","RoGetBufferMarshaler",1},
         {"ole32.dll","CoAllowSetForegroundWindow",2},{"ole32.dll","CoGetStandardMarshal",6},{"combase.dll","CoGetStandardMarshal",6},
+        {"ole32.dll","CoGetStdMarshalEx",3},{"combase.dll","CoGetStdMarshalEx",3},{"ole32.dll","CoDisconnectContext",1},{"combase.dll","CoDisconnectContext",1},
+        {"ole32.dll","CoInvalidateRemoteMachineBindings",1},{"combase.dll","CoInvalidateRemoteMachineBindings",1},
+        {"ole32.dll","CoAllowUnmarshalerCLSID",1},{"combase.dll","CoAllowUnmarshalerCLSID",1},
         {"ole32.dll","CoMarshalInterface",6},{"combase.dll","CoMarshalInterface",6},
         {"ole32.dll","CoUnmarshalInterface",3},{"combase.dll","CoUnmarshalInterface",3},
         {"ole32.dll","CoReleaseMarshalData",1},{"combase.dll","CoReleaseMarshalData",1},
@@ -162,6 +165,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_marshal(GuestState& sta
         }
         if(name=="CoCreateFreeThreadedMarshaler"){output(arg(1),unit);memory.store(GuestAddress{arg(1)},bits,0);const auto object=create_com_marshaler(state,memory,arg(0));memory.store(GuestAddress{arg(1)},bits,object);return done(0);}
         if(name=="CoAllowSetForegroundWindow"){if(arg(1))return done(invalid);if(!arg(0))return done(pointer_error);if(gui_.foreground_locked || !interactive_station() || gui_.input_desktop!=thread_desktop_object(threads_.current) || !gui_.menu_tracks.empty())return done(0x80070005U);ComMarshalOperation op;op.kind=ComMarshalOperation::Kind::Foreground;op.object=arg(0);return begin(op);}
+        if(name=="CoInvalidateRemoteMachineBindings"){
+            // 只有系統管理員可呼叫；SCM 的遠端繫結快取依電腦名稱保存，本程序不做遠端 activation（COSERVERINFO 回 E_NOTIMPL），快取一律是空的：
+            // 指定的名稱與空字串（清空全部）都回 CO_S_MACHINENAMENOTFOUND。
+            if(!arg(0))return done(invalid);
+            (void)memory.load(GuestAddress{arg(0)},16);
+            if(!nested_service(state,memory,"shell32.dll","IsUserAnAdmin",{}))return done(0x80070005U);
+            return done(0x00080013U);
+        }
+        if(name=="CoAllowUnmarshalerCLSID"){
+            // 加入本程序的允許清單；EOAC_NO_CUSTOM_MARSHAL 的 unmarshaling 政策（windows_com_marshal_public.cpp）據此放行。
+            const auto id=guid(arg(0));
+            if(!bridge.allowed_unmarshalers.contains(id)){if(bridge.allowed_unmarshalers.size()>=4096)return done(no_memory);bridge.allowed_unmarshalers.insert(id);}
+            return done(0);
+        }
         using Kind=ComMarshalOperation::Kind;
         const auto initialized=gui_.com_initializations.find(threads_.current);
         const bool ready=initialized!=gui_.com_initializations.end() && initialized->second>=16;
@@ -199,6 +216,22 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_marshal(GuestState& sta
             if(name=="CoMarshalInterface" || name=="CoUnmarshalInterface")runtime_.initialize_implicit_com_security();
             return begin(op);
         }
+        if(name=="CoDisconnectContext"){
+            // 公寓只有預設內容（沒有以 IContextCallback 建立、可中斷連線的內容）：預設內容不能中斷連線，回 CO_E_NOTSUPPORTED。
+            if(!ready)return done(0x800401f0U);
+            return done(0x80004021U);
+        }
+        if(name=="CoGetStdMarshalEx"){
+            // 伺服器（SMEXF_SERVER）或用戶端處理常式（SMEXF_HANDLER；文件另列 0）聚合的 standard marshaler：傳回內部 IUnknown，
+            // 它的 IMarshal 委派控制 IUnknown，封送的物件就是控制 IUnknown 所代表的物件。
+            output(arg(2),unit);memory.store(GuestAddress{arg(2)},bits,0);
+            if(!ready)return done(0x800401f0U);
+            const auto flags=static_cast<std::uint32_t>(arg(1));
+            if(!arg(0) || flags>2)return done(invalid);
+            const auto object=create_com_marshaler(state,memory,arg(0),true);
+            bridge.objects.at(object).aggregated=true;
+            memory.store(GuestAddress{arg(2)},bits,object);return done(0);
+        }
         if(name=="CoGetStandardMarshal"){
             output(arg(5),unit);memory.store(GuestAddress{arg(5)},bits,0);(void)guid(arg(0));
             if(!ready)return done(0x800401f0U);
@@ -211,13 +244,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_marshal(GuestState& sta
         }
         const bool unknown=service.family=="internal-com-marshal-unknown";const auto root=unknown?arg(0):arg(0)-unit;const auto found=bridge.objects.find(root);if(found==bridge.objects.end())return done(disconnected);auto& object=found->second;
         if(name=="QueryInterface"){
-            const auto id=guid(arg(1));output(arg(2),unit);memory.store(GuestAddress{arg(2)},bits,0);if(!unknown && object.outer && !object.standard){ComMarshalOperation op;op.kind=ComMarshalOperation::Kind::Forward;op.symbol="QueryOuter";op.marshal=root;op.reference=object.outer;op.result=method(memory,object.outer,0);op.output=arg(2);op.iid=id;return begin(op);}
+            const auto id=guid(arg(1));output(arg(2),unit);memory.store(GuestAddress{arg(2)},bits,0);if(!unknown && object.outer && (!object.standard || object.aggregated)){ComMarshalOperation op;op.kind=ComMarshalOperation::Kind::Forward;op.symbol="QueryOuter";op.marshal=root;op.reference=object.outer;op.result=method(memory,object.outer,0);op.output=arg(2);op.iid=id;return begin(op);}
             if(id!=iid_value(0) && id!=iid_value(3))return done(no_interface);const auto address=id==iid_value(0)?root:root+unit;
-            if(id==iid_value(3) && object.outer && !object.standard){memory.store(GuestAddress{arg(2)},bits,address);ComMarshalOperation op;op.kind=ComMarshalOperation::Kind::Forward;op.marshal=root;op.reference=object.outer;op.result=method(memory,object.outer,1);op.symbol="QueryMarshal";op.output=arg(2);return begin(op);}if(object.references==UINT32_MAX)return done(no_memory);++object.references;memory.store(GuestAddress{arg(2)},bits,address);return done(0);
+            if(id==iid_value(3) && object.outer && (!object.standard || object.aggregated)){memory.store(GuestAddress{arg(2)},bits,address);ComMarshalOperation op;op.kind=ComMarshalOperation::Kind::Forward;op.marshal=root;op.reference=object.outer;op.result=method(memory,object.outer,1);op.symbol="QueryMarshal";op.output=arg(2);return begin(op);}if(object.references==UINT32_MAX)return done(no_memory);++object.references;memory.store(GuestAddress{arg(2)},bits,address);return done(0);
         }
         if(name=="AddRef" || name=="Release"){
-            if(!unknown && object.outer && !object.standard){ComMarshalOperation op;op.kind=ComMarshalOperation::Kind::Forward;op.marshal=root;op.reference=object.outer;op.result=method(memory,object.outer,name=="AddRef"?1:2);return begin(op);}
+            if(!unknown && object.outer && (!object.standard || object.aggregated)){ComMarshalOperation op;op.kind=ComMarshalOperation::Kind::Forward;op.marshal=root;op.reference=object.outer;op.result=method(memory,object.outer,name=="AddRef"?1:2);return begin(op);}
             if(name=="AddRef"){if(object.references==UINT32_MAX)return done(no_memory);return done(++object.references);}if(!object.references)return done(disconnected);const auto count=--object.references;
+            if(!count && object.aggregated)object.outer=0; // 聚合時沒有持有控制 IUnknown 的參考
             if(!count && object.standard && object.outer){ComMarshalOperation op;op.kind=ComMarshalOperation::Kind::Forward;op.symbol="DropStandard";op.marshal=root;op.reference=object.outer;op.result=method(memory,object.outer,2);object.outer=0;return begin(op);}if(!count && !object.pins){bridge.objects.erase(found);(void)free_heap(memory,root,state);}return done(count);
         }
         if(name=="DisconnectObject"){
@@ -238,7 +272,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_marshal(GuestState& sta
                 return begin(op);
             }
             if(object.standard && !com_proxy::kind_for(op.iid))return done(no_interface);
-            const bool remote=object.standard && op.context<=1;
+            // MSHCTX_LOCAL／NOSHAREDMEM／DIFFERENTMACHINE 都產生遠端 wire；引擎沒有跨機器傳輸，DIFFERENTMACHINE 在 wire 中記為 NOSHAREDMEM（沙箱內同一台宿主）。
+            const bool remote=object.standard && op.context<=2;
             if(!local_context(op.context) && !remote)return done(0x800706baU);
             if(!write){output(arg(6),name=="GetUnmarshalClass"?16:4);if(name=="GetUnmarshalClass")memory.write(GuestAddress{arg(6)},iid_value(object.standard?0x17:0x33a));else memory.store(GuestAddress{arg(6)},32,remote?com_marshal::remote_wire_size:32);return done(0);}
             if(!op.reference || !arg(1))return done(pointer_error);(void)method(memory,op.reference,1);op.kind=ComMarshalOperation::Kind::Marshal;op.stream=arg(1);op.remote=remote;return begin(op);

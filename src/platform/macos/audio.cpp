@@ -6,6 +6,11 @@
 #include <AudioUnit/AudioUnit.h>
 #include <CoreAudio/CoreAudio.h>
 #include <stdexcept>
+#include <thread>
+#include <mutex>
+#include <deque>
+#include <condition_variable>
+#include <atomic>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -44,10 +49,12 @@ class CoreAudioOutput final : public Output {
         for(auto i=trace_count_>trace_->size()?trace_count_-trace_->size():0;i<trace_count_;++i)emit((*trace_)[i%trace_->size()]);
         if(trace_current_.frames){auto window=trace_current_;window.end=trace_frames_;emit(window);}
     }
+    std::atomic<bool> silenced_{};
     static OSStatus render(void* context,AudioUnitRenderActionFlags*,const AudioTimeStamp*,UInt32,UInt32 frames,AudioBufferList* data) {
         auto& self=*static_cast<CoreAudioOutput*>(context);
         if(data->mNumberBuffers!=1 || !data->mBuffers[0].mData || data->mBuffers[0].mDataByteSize<frames*2*sizeof(float))return kAudio_ParamError;
         auto* output=static_cast<float*>(data->mBuffers[0].mData);
+        if(self.silenced_.load(std::memory_order_acquire)){std::fill_n(output,static_cast<std::size_t>(frames)*2,0.0F);return noErr;}
         if(self.environment_){
             for(unsigned offset=0;offset<frames;){const auto count=std::min(maximum_spatial_frames,frames-offset);
                 const std::span<float> input{self.spatial_pcm_.data(),static_cast<std::size_t>(count)*self.buffer_->channels};
@@ -95,7 +102,29 @@ public:
            AudioUnitSetProperty(unit_,kAudioUnitProperty_SetRenderCallback,kAudioUnitScope_Input,0,&callback,sizeof(callback))!=noErr ||
            AudioUnitInitialize(unit_)!=noErr || AudioOutputUnitStart(unit_)!=noErr){close();throw std::runtime_error("Core Audio output initialization failed");}
     }
+    void silence() noexcept override {silenced_.store(true,std::memory_order_release);}
     ~CoreAudioOutput() override {close();report();}
+};
+// retire_output 的背景銷毀佇列：單一宿主執行緒依序停止並銷毀輸出。物件刻意不解構（程序結束時由系統回收音訊單元），
+// 避免靜態解構順序與仍在執行的執行緒互相等待。
+struct OutputReaper {
+    std::mutex mutex;std::condition_variable ready;std::deque<std::unique_ptr<Output>> pending;bool started{};
+    // 佇列或執行緒建立失敗時退回同步銷毀（與原本行為相同），不遺失輸出。
+    void push(std::unique_ptr<Output>& output) noexcept {
+        try{
+            std::lock_guard lock(mutex);
+            if(!started){std::thread([this]{run();}).detach();started=true;}
+            pending.push_back(std::move(output));
+        }catch(...){}
+        if(output)output.reset();else ready.notify_one();
+    }
+    [[noreturn]] void run(){
+        for(;;){
+            std::unique_ptr<Output> output;
+            {std::unique_lock lock(mutex);ready.wait(lock,[&]{return !pending.empty();});output=std::move(pending.front());pending.pop_front();}
+            output.reset();
+        }
+    }
 };
 AudioDeviceID input_device(){AudioDeviceID device=kAudioObjectUnknown;UInt32 size=sizeof(device);const AudioObjectPropertyAddress property{kAudioHardwarePropertyDefaultInputDevice,kAudioObjectPropertyScopeGlobal,kAudioObjectPropertyElementMain};if(AudioObjectGetPropertyData(kAudioObjectSystemObject,&property,0,nullptr,&size,&device)!=noErr)return kAudioObjectUnknown;return device;}
 class CoreAudioInput final:public Input {
@@ -127,6 +156,15 @@ public:
 }
 bool output_available(){AudioComponentDescription d{};d.componentType=kAudioUnitType_Output;d.componentSubType=kAudioUnitSubType_DefaultOutput;d.componentManufacturer=kAudioUnitManufacturer_Apple;return AudioComponentFindNext(nullptr,&d)!=nullptr;}
 std::unique_ptr<Output> open_output(std::shared_ptr<Buffer> buffer){return std::make_unique<CoreAudioOutput>(std::move(buffer));}
+void retire_output(std::unique_ptr<Output> output) noexcept {
+    if(!output)return;
+    // 音訊追蹤（X64ARM_TRACE_AUDIO）在解構時輸出視窗報告：診斷模式維持同步銷毀，報告順序與程序結束前的輸出都不變。
+    static const bool traced=std::getenv("X64ARM_TRACE_AUDIO")!=nullptr;
+    if(traced){output.reset();return;}
+    output->silence();
+    static auto* const reaper=new OutputReaper;
+    reaper->push(output);
+}
 namespace {
 template<class T>bool device_value(AudioObjectID object,AudioObjectPropertySelector selector,AudioObjectPropertyScope scope,T& value){
     const AudioObjectPropertyAddress address{selector,scope,kAudioObjectPropertyElementMain};UInt32 size=sizeof(T);

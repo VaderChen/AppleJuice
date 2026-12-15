@@ -76,6 +76,78 @@ if(webview_trace_enabled())std::fprintf(stderr,"[webview] finish url=%s frame=%.
 - (void)webView:(WKWebView*)view didFailProvisionalNavigation:(WKNavigation*)navigation withError:(NSError*)error {(void)view;(void)navigation;if(webview_trace_enabled())std::fprintf(stderr,"[webview] provisional fail %s\n",error.localizedDescription.UTF8String?:"");}
 - (void)webViewWebContentProcessDidTerminate:(WKWebView*)view {(void)view;if(webview_trace_enabled())std::fprintf(stderr,"[webview] content process terminated\n");}
 @end
+// 頁面→服務層的通道：window.webkit.messageHandlers.x64arm.postMessage(字串) 成為 0x10043 事件；
+// res: 與 x64arm-file: 網址的請求成為 0x10045 事件（wparam＝請求序號），由服務層以 webview_resource_reply 回覆。
+// 頁面的 alert／confirm／prompt 成為 0x10046 事件（wparam＝請求序號、lparam＝0 alert／1 confirm／2 prompt，
+// 文字＝訊息＋NUL＋預設值），由服務層以 webview_dialog_reply 回覆；檢視銷毀時未回覆者以取消完成。
+@interface X64ArmWebBridge : NSObject<WKScriptMessageHandler,WKURLSchemeHandler,WKUIDelegate>
+@property(nonatomic) std::vector<x64arm::GuiMessage>* events;
+@property(nonatomic,strong) NSMutableDictionary<NSNumber*,id<WKURLSchemeTask>>* tasks;
+@property(nonatomic) std::uint64_t nextToken;
+@property(nonatomic,strong) NSMutableDictionary<NSNumber*,NSArray*>* dialogs;   // 序號 → @[完成區塊, 種類, 檢視識別碼]
+- (void)reply:(std::uint64_t)token status:(std::uint32_t)status mime:(NSString*)mime data:(NSData*)data;
+- (void)answer:(std::uint64_t)token ok:(BOOL)ok text:(NSString*)text;
+- (void)cancelDialogsForView:(std::uint64_t)view all:(BOOL)all;
+@end
+static std::u16string web_bridge_text(NSString* value){
+    std::u16string text(value.length,u'\0');if(value.length)[value getCharacters:reinterpret_cast<unichar*>(text.data()) range:NSMakeRange(0,value.length)];return text;
+}
+@implementation X64ArmWebBridge
+- (instancetype)init {if((self=[super init])){_tasks=[NSMutableDictionary dictionary];_dialogs=[NSMutableDictionary dictionary];_nextToken=1;}return self;}
+- (BOOL)queueDialog:(WKWebView*)view kind:(std::uint64_t)kind message:(NSString*)message defaultText:(NSString*)text handler:(id)handler {
+    if(!self.events || !view.identifier.length || self.events->size()>=8192 || self.dialogs.count>=64)return NO;
+    const auto token=self.nextToken++;const auto id=static_cast<std::uint64_t>(view.identifier.longLongValue);
+    self.dialogs[@(token)]=@[[handler copy],@(kind),@(id)];
+    // 訊息與預設文字以 NUL 分隔：訊息本身截到第一個 NUL（C 字串語義），分隔不會錯位。
+    auto payload=web_bridge_text(message?:@"");if(const auto nul=payload.find(u'\0');nul!=std::u16string::npos)payload.resize(nul);
+    payload.push_back(u'\0');payload+=web_bridge_text(text?:@"");
+    self.events->push_back({id,token,kind,0x10046,std::move(payload)});
+    return YES;
+}
+- (void)webView:(WKWebView*)view runJavaScriptAlertPanelWithMessage:(NSString*)message initiatedByFrame:(WKFrameInfo*)frame completionHandler:(void(^)(void))handler {(void)frame;
+    if(![self queueDialog:view kind:0 message:message defaultText:nil handler:handler])handler();
+}
+- (void)webView:(WKWebView*)view runJavaScriptConfirmPanelWithMessage:(NSString*)message initiatedByFrame:(WKFrameInfo*)frame completionHandler:(void(^)(BOOL))handler {(void)frame;
+    if(![self queueDialog:view kind:1 message:message defaultText:nil handler:handler])handler(NO);
+}
+- (void)webView:(WKWebView*)view runJavaScriptTextInputPanelWithPrompt:(NSString*)prompt defaultText:(NSString*)text initiatedByFrame:(WKFrameInfo*)frame completionHandler:(void(^)(NSString*))handler {(void)frame;
+    if(![self queueDialog:view kind:2 message:prompt defaultText:text handler:handler])handler(nil);
+}
+- (void)answer:(std::uint64_t)token ok:(BOOL)ok text:(NSString*)text {
+    NSArray* entry=self.dialogs[@(token)];if(!entry)return;[self.dialogs removeObjectForKey:@(token)];
+    const auto kind=[entry[1] unsignedLongLongValue];
+    if(kind==0)((void(^)(void))entry[0])();
+    else if(kind==1)((void(^)(BOOL))entry[0])(ok);
+    else ((void(^)(NSString*))entry[0])(ok?(text?:@""):nil);
+}
+- (void)cancelDialogsForView:(std::uint64_t)view all:(BOOL)all {
+    for(NSNumber* key in self.dialogs.allKeys)if(all || [self.dialogs[key][2] unsignedLongLongValue]==view)[self answer:key.unsignedLongLongValue ok:NO text:nil];
+}
+- (void)userContentController:(WKUserContentController*)controller didReceiveScriptMessage:(WKScriptMessage*)message {(void)controller;
+    WKWebView* view=message.webView;
+    // 只接受主框架：子框架（含跨來源 iframe）不能代替頁面傳回結果或操作視窗。
+    if(!message.frameInfo.isMainFrame)return;
+    if(!self.events || !view.identifier.length || ![message.body isKindOfClass:NSString.class] || self.events->size()>=8192)return;
+    NSString* body=(NSString*)message.body;if(body.length>(1U<<20))return;
+    self.events->push_back({static_cast<std::uint64_t>(view.identifier.longLongValue),0,0,0x10043,web_bridge_text(body)});
+}
+- (void)webView:(WKWebView*)view startURLSchemeTask:(id<WKURLSchemeTask>)task {
+    if(!self.events || !view.identifier.length || self.events->size()>=8192){
+        [task didFailWithError:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorResourceUnavailable userInfo:nil]];return;
+    }
+    const auto token=self.nextToken++;self.tasks[@(token)]=task;
+    self.events->push_back({static_cast<std::uint64_t>(view.identifier.longLongValue),token,0,0x10045,web_bridge_text(task.request.URL.absoluteString?:@"")});
+}
+- (void)webView:(WKWebView*)view stopURLSchemeTask:(id<WKURLSchemeTask>)task {(void)view;
+    for(NSNumber* key in self.tasks.allKeys)if(self.tasks[key]==task){[self.tasks removeObjectForKey:key];break;}
+}
+- (void)reply:(std::uint64_t)token status:(std::uint32_t)status mime:(NSString*)mime data:(NSData*)data {
+    id<WKURLSchemeTask> task=self.tasks[@(token)];if(!task)return;[self.tasks removeObjectForKey:@(token)];
+    NSDictionary* headers=@{@"Content-Type":mime.length?mime:@"application/octet-stream",@"Content-Length":[NSString stringWithFormat:@"%lu",static_cast<unsigned long>(data.length)]};
+    NSHTTPURLResponse* response=[[NSHTTPURLResponse alloc] initWithURL:task.request.URL statusCode:status HTTPVersion:@"HTTP/1.1" headerFields:headers];
+    [task didReceiveResponse:response];if(data.length)[task didReceiveData:data];[task didFinish];
+}
+@end
 #include "x64arm/windows_control_images.hpp"
 #include "x64arm/windows_fonts.hpp"
 #include "x64arm/native_font_data.hpp"
@@ -1424,6 +1496,13 @@ NSImage* native_gui_icon_image(const GuiIcon& icon){
     return icon.width || icon.height || icon.system || !icon.image.empty() || !icon.rgba.empty()?list_icon(icon):nil;
 }
 namespace {
+// 自動化輸出（快照 PNG 與附帶狀態）先寫暫存檔再 rename：讀取端只看到完整檔案，但不經 atomically:YES 的 fsync。
+// 這些寫入在協調者的主執行緒上，外接磁碟一次 fsync 可達 100 ms 以上，會讓被量測的程式出現停頓。
+bool write_automation_file(NSData* data,NSString* path){
+    if(!data || !path)return false;
+    NSString* temporary=[path stringByAppendingString:@".tmp"];
+    return [data writeToFile:temporary atomically:NO] && ::rename(temporary.fileSystemRepresentation,path.fileSystemRepresentation)==0;
+}
 // 協調者在 AppKit 事件等待中阻塞時，其他宿主執行緒以這個應用程式定義事件提早叫醒它（postEvent 可從任何執行緒呼叫）。
 // 事件迴圈辨識子型別後直接丟棄，不交給客體或 AppKit 派送。
 constexpr short gui_wake_subtype=0x5841;
@@ -1603,6 +1682,7 @@ class CocoaGui final : public NativeGui, public DwmThumbnailPresenter {
     // WebView2 嵌入檢視：鍵為服務層的 Controller id，檢視為父視窗 client view 的子 view。
     std::map<std::uint64_t,WKWebView* __strong> webviews_;
     X64ArmWebViewDelegate* __strong webview_delegate_{[X64ArmWebViewDelegate new]};
+    X64ArmWebBridge* __strong web_bridge_{[X64ArmWebBridge new]};
     std::vector<std::uint64_t> z_order_;
     bool command_shortcut(std::uint64_t owner,NSEvent* event) {
         if(event.type!=NSEventTypeKeyDown || !(event.modifierFlags&NSEventModifierFlagCommand))return false;
@@ -1856,7 +1936,7 @@ class CocoaGui final : public NativeGui, public DwmThumbnailPresenter {
         if(path.empty() || !view.window.visible)return;
         NSBitmapImageRep* bitmap=capture_view(view);if(!bitmap)return;
         NSData* png=[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-        if(!png || ![png writeToFile:[NSString stringWithUTF8String:path.c_str()] atomically:YES])throw std::runtime_error("GUI PNG 快照寫入失敗");
+        if(!write_automation_file(png,[NSString stringWithUTF8String:path.c_str()]))throw std::runtime_error("GUI PNG 快照寫入失敗");
     }
     void diagnostics(){
         if(state_path_){
@@ -2113,9 +2193,9 @@ class CocoaGui final : public NativeGui, public DwmThumbnailPresenter {
             if(automation_snapshot_->pending && -automation_snapshot_started_.timeIntervalSinceNow<10)return;
             const bool captured=automation_snapshot_->succeeded.load()==1;automation_snapshot_->active=false;automation_snapshot_.reset();
             if(!captured)[automation_errors_ addObject:@{@"action":@(action_),@"operation":@"snapshot_native",@"path":step[@"path"],@"error":@"原生視窗擷取失敗或逾時"}];
-            diagnostics();if(state_path_){NSData* state=[NSData dataWithContentsOfFile:state_path_];[state writeToFile:[step[@"path"] stringByAppendingString:@".json"] atomically:YES];}
+            diagnostics();if(state_path_){NSData* state=[NSData dataWithContentsOfFile:state_path_];write_automation_file(state,[step[@"path"] stringByAppendingString:@".json"]);}
         }
-        else if([operation isEqualToString:@"snapshot"]){snapshot(w.view.window.contentView,[step[@"path"] UTF8String]);diagnostics();if(state_path_){NSData* state=[NSData dataWithContentsOfFile:state_path_];[state writeToFile:[step[@"path"] stringByAppendingString:@".json"] atomically:YES];}}
+        else if([operation isEqualToString:@"snapshot"]){snapshot(w.view.window.contentView,[step[@"path"] UTF8String]);diagnostics();if(state_path_){NSData* state=[NSData dataWithContentsOfFile:state_path_];write_automation_file(state,[step[@"path"] stringByAppendingString:@".json"]);}}
         else if([operation isEqualToString:@"close"]) [w.view.window performClose:nil];
         else return;
         ++action_;last_action_=[NSDate date];diagnostics();
@@ -2231,7 +2311,7 @@ public:
         const auto display=CGMainDisplayID();return change_gamma(display,gamma_states_[display],DisplayGammaState::Change::adjust,{},adjustment);
     }
     ~CocoaGui() override { while (!thumbnail_views_.empty()) hide_thumbnail(thumbnail_views_.begin()->first);
-        webview_delegate_.events=nullptr; native_snapshot_batch_->active=false;if(automation_snapshot_)automation_snapshot_->active=false;(void)restore_display_mode();restore_gamma(); @autoreleasepool { if(activity_)[NSProcessInfo.processInfo endActivity:activity_];help_.reset();desktop_notifications_.reset();if(cursor_hidden_)[NSCursor unhide]; if(automation_input_monitor_)[NSEvent removeMonitor:automation_input_monitor_];if(app_deactivate_observer_)[NSNotificationCenter.defaultCenter removeObserver:app_deactivate_observer_];if(screen_parameters_observer_)[NSNotificationCenter.defaultCenter removeObserver:screen_parameters_observer_];if(app_activate_observer_)[NSNotificationCenter.defaultCenter removeObserver:app_activate_observer_];for (auto& [handle, window] : windows_) { (void)handle; window.native.commandShortcut=nil;window.native.guestModel=nullptr;window.native.delegate = nil; [window.native close]; } } }
+        webview_delegate_.events=nullptr;web_bridge_.events=nullptr;[web_bridge_ cancelDialogsForView:0 all:YES]; native_snapshot_batch_->active=false;if(automation_snapshot_)automation_snapshot_->active=false;(void)restore_display_mode();restore_gamma(); @autoreleasepool { if(activity_)[NSProcessInfo.processInfo endActivity:activity_];help_.reset();desktop_notifications_.reset();if(cursor_hidden_)[NSCursor unhide]; if(automation_input_monitor_)[NSEvent removeMonitor:automation_input_monitor_];if(app_deactivate_observer_)[NSNotificationCenter.defaultCenter removeObserver:app_deactivate_observer_];if(screen_parameters_observer_)[NSNotificationCenter.defaultCenter removeObserver:screen_parameters_observer_];if(app_activate_observer_)[NSNotificationCenter.defaultCenter removeObserver:app_activate_observer_];for (auto& [handle, window] : windows_) { (void)handle; window.native.commandShortcut=nil;window.native.guestModel=nullptr;window.native.delegate = nil; [window.native close]; } } }
     void create(std::uint64_t handle, const GuiWindow& model) override {
         @autoreleasepool {
             auto& window=windows_[handle];window.model=model;std::erase(z_order_,handle);z_order_.insert(z_order_.begin(),handle);
@@ -2740,8 +2820,12 @@ public:
                 "window.chrome.webview={addEventListener:t.addEventListener.bind(t),removeEventListener:t.removeEventListener.bind(t),postMessage:function(){},"
                 "__dispatch:function(d){var e=new Event('message');e.data=d;t.dispatchEvent(e);}};})();";
             [configuration.userContentController addUserScript:[[WKUserScript alloc] initWithSource:bootstrap injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO]];
+            web_bridge_.events=&events_;
+            [configuration setURLSchemeHandler:web_bridge_ forURLScheme:@"res"];
+            [configuration setURLSchemeHandler:web_bridge_ forURLScheme:@"x64arm-file"];
+            [configuration.userContentController addScriptMessageHandler:web_bridge_ name:@"x64arm"];
             WKWebView* view=[[WKWebView alloc] initWithFrame:NSZeroRect configuration:configuration];
-            view.autoresizingMask=NSViewNotSizable;view.navigationDelegate=webview_delegate_;view.identifier=[NSString stringWithFormat:@"%llu",static_cast<unsigned long long>(id)];webview_delegate_.events=&events_;
+            view.autoresizingMask=NSViewNotSizable;view.navigationDelegate=webview_delegate_;view.UIDelegate=web_bridge_;view.identifier=[NSString stringWithFormat:@"%llu",static_cast<unsigned long long>(id)];webview_delegate_.events=&events_;
             if(webview_trace_enabled())std::fprintf(stderr,"[webview] create parent=%llu view=%s flipped=%d layer=%s\n",static_cast<unsigned long long>(parent),
                 NSStringFromClass(found->second.view.class).UTF8String,found->second.view.isFlipped?1:0,found->second.view.layer?NSStringFromClass(found->second.view.layer.class).UTF8String:"none");
             [found->second.view addSubview:view positioned:NSWindowAbove relativeTo:nil];
@@ -2784,7 +2868,9 @@ public:
     }
     bool webview_loading(std::uint64_t id) override {return webview(id).loading;}
     void webview_destroy(std::uint64_t id) override {
-        @autoreleasepool {const auto found=webviews_.find(id);if(found==webviews_.end())return;found->second.navigationDelegate=nil;[found->second stopLoading];[found->second removeFromSuperview];webviews_.erase(found);dirty_=true;}
+        @autoreleasepool {const auto found=webviews_.find(id);if(found==webviews_.end())return;found->second.navigationDelegate=nil;found->second.UIDelegate=nil;[web_bridge_ cancelDialogsForView:id all:NO];
+            // 識別碼可能被之後建立的檢視重用：丟棄尚未取走的導覽完成、頁面訊息與對話框事件（對話框已以取消完成）。
+            std::erase_if(events_,[&](const GuiMessage& e){return e.window==id && (e.message==0x10041 || e.message==0x10043 || e.message==0x10046);});[found->second.configuration.userContentController removeScriptMessageHandlerForName:@"x64arm"];[found->second stopLoading];[found->second removeFromSuperview];webviews_.erase(found);dirty_=true;}
     }
     void webview_visible(std::uint64_t id,bool visible) override {if(auto* view=webview(id))view.hidden=!visible;}
     void webview_bounds(std::uint64_t id,const std::array<std::int32_t,4>& rect) override {
@@ -2813,6 +2899,12 @@ public:
             if(!json){NSData* data=[NSJSONSerialization dataWithJSONObject:payload options:NSJSONWritingFragmentsAllowed error:nil];if(!data)return;payload=[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];}
             [view evaluateJavaScript:[NSString stringWithFormat:@"window.chrome&&window.chrome.webview&&window.chrome.webview.__dispatch(%@);",payload] completionHandler:nil];
         }
+    }
+    void webview_dialog_reply(std::uint64_t id,std::uint64_t token,bool ok,const std::u16string& text) override {
+        (void)id;@autoreleasepool {[web_bridge_ answer:token ok:ok?YES:NO text:webview_text(text)];}
+    }
+    void webview_resource_reply(std::uint64_t id,std::uint64_t token,std::uint32_t status,const std::u16string& mime,const std::vector<std::uint8_t>& bytes) override {
+        (void)id;@autoreleasepool {[web_bridge_ reply:token status:status mime:webview_text(mime) data:[NSData dataWithBytes:bytes.data() length:bytes.size()]];}
     }
     std::optional<std::uint32_t> text_line_count(std::uint64_t handle) override {
         const auto lines=text_line_ranges(handle);return lines?std::optional<std::uint32_t>{static_cast<std::uint32_t>(lines->size())}:std::nullopt;
@@ -3622,6 +3714,8 @@ public:
     void webview_script(std::uint64_t id,const std::u16string& script) override {real("webview_script").webview_script(id,script);}
     void webview_user_script(std::uint64_t id,const std::u16string& script) override {real("webview_user_script").webview_user_script(id,script);}
     void webview_post_message(std::uint64_t id,const std::u16string& message,bool json) override {real("webview_post_message").webview_post_message(id,message,json);}
+    void webview_resource_reply(std::uint64_t id,std::uint64_t token,std::uint32_t status,const std::u16string& mime,const std::vector<std::uint8_t>& bytes) override {real("webview_resource_reply").webview_resource_reply(id,token,status,mime,bytes);}
+    void webview_dialog_reply(std::uint64_t id,std::uint64_t token,bool ok,const std::u16string& text) override {real("webview_dialog_reply").webview_dialog_reply(id,token,ok,text);}
     std::optional<std::vector<std::array<std::uint32_t,2>>> text_line_ranges(std::uint64_t handle) override {return real("text_line_ranges").text_line_ranges(handle);}
 private:
     NativeGui& real(const char* method) const {

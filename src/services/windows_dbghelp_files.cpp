@@ -1,5 +1,6 @@
 // dbghelp 檔案工具：SymMatchFileName(W)、SymSetHomeDirectory(W)／SymGetHomeDirectory(W)、EnumDirTree(W)、
-// SymSrvGetFileIndexInfo(W)、SymSrvGetFileIndexes(W)、SymSrvGetFileIndexString(W)、SymFindFileInPath(W)。
+// SymSrvGetFileIndexInfo(W)、SymSrvGetFileIndexes(W)、SymSrvGetFileIndexString(W)、SymFindFileInPath(W)、
+// SymSrvStoreFile(W)、SymSrvStoreSupplement(W)、SymSrvGetSupplement(W)、SymSrvDeltaName(W)、SymGetSymbolFile(W)。
 // - 檔案索引與符號伺服器相同：PE 映像與 DBG 為 TimeDateStamp＋SizeOfImage；PDB 7.0（MSF 7.00）為 GUID＋Age（DBI 串流的 Age，
 //   沒有 DBI 時取 PDB 串流），PDB 2.0（JG）為簽章＋Age。映像的 PDB／DBG 名稱取自 CodeView（RSDS／NB10）與 MISC 偵錯目錄項目。
 // - 符號路徑以 ';' 分隔：一般目錄直接找同名檔；srv*／symsrv*／cache* 元素中的本機目錄依符號存放區版面（檔名\索引\檔名）尋找，
@@ -11,6 +12,7 @@
 #include "x64arm/windows_system_paths.hpp"
 #include "x64arm/unicode.hpp"
 #include "service_callback_task.hpp"
+#include "cabinet_archive.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -179,6 +181,48 @@ bool same_fold(std::u16string a,std::u16string b){
     for(auto& c:a)c=unicode_case_unit(c,true);for(auto& c:b)c=unicode_case_unit(c,true);return a==b;
 }
 bool starts_fold(std::u16string_view text,std::u16string_view prefix){return text.size()>=prefix.size() && same_fold(std::u16string(text.substr(0,prefix.size())),std::u16string(prefix));}
+// 符號存放區的壓縮檔名：最後一個字元換成 '_'（foo.pdb → foo.pd_）。
+std::u16string compressed_name(std::u16string leaf){if(!leaf.empty())leaf.back()=u'_';return leaf;}
+// FILETIME（UTC）→ CAB 的 DOS 日期／時間；1980 年以前取 1980-01-01，2107 年以後取上限。
+std::pair<std::uint16_t,std::uint16_t> dos_date_time(std::uint64_t filetime){
+    constexpr std::uint64_t unix_epoch=116444736000000000ULL,dos_epoch=unix_epoch+315532800ULL*10000000ULL;
+    if(filetime<dos_epoch)return {std::uint16_t{0x21},std::uint16_t{0}};
+    const auto seconds=static_cast<std::int64_t>((filetime-unix_epoch)/10000000ULL);const auto rest=seconds%86400;
+    const std::int64_t days=seconds/86400+719468,era=days/146097,doe=days-era*146097,yoe=(doe-doe/1460+doe/36524-doe/146096)/365;
+    const std::int64_t doy=doe-(365*yoe+yoe/4-yoe/100),mp=(5*doy+2)/153,day=doy-(153*mp+2)/5+1,month=mp<10?mp+3:mp-9;
+    const std::int64_t year=yoe+era*400+(month<=2?1:0);
+    if(year>2107)return {static_cast<std::uint16_t>((127<<9)|(12<<5)|31),static_cast<std::uint16_t>((23<<11)|(59<<5)|29)};
+    return {static_cast<std::uint16_t>(((year-1980)<<9)|(month<<5)|day),static_cast<std::uint16_t>(((rest/3600)<<11)|(((rest/60)%60)<<5)|((rest%60)/2))};
+}
+// SYMSTOREOPT_COMPRESS 的存放格式：單一檔案、不壓縮（typeCompress＝0）的 CAB，讀取端照一般 CAB 展開。
+// CFHEADER（36 位元組）、一個 CFFOLDER（8）、一個 CFFILE（16＋名稱＋NUL）、每 32768 位元組一個 CFDATA（csum 0 表示不檢查、cbData＝cbUncomp）。
+std::optional<std::vector<std::uint8_t>> stored_cabinet(std::span<const std::uint8_t> data,const std::string& name,bool utf8,std::uint16_t date,std::uint16_t time){
+    constexpr std::size_t block=32768;
+    const auto blocks=(data.size()+block-1)/block;
+    if(blocks>65535 || data.size()>UINT32_MAX)return std::nullopt;
+    const std::size_t files_at=36+8,data_at=files_at+16+name.size()+1,total=data_at+blocks*8+data.size();
+    if(total>UINT32_MAX)return std::nullopt;
+    std::vector<std::uint8_t> out;out.reserve(total);
+    const auto put=[&](std::uint64_t value,unsigned size){for(unsigned i=0;i<size;++i)out.push_back(static_cast<std::uint8_t>(value>>(8*i)));};
+    put(0x4643534dU,4);put(0,4);put(total,4);put(0,4);put(files_at,4);put(0,4);out.push_back(3);out.push_back(1); // 'MSCF'、版本 1.3
+    put(1,2);put(1,2);put(0,2);put(0,2);put(0,2);                    // cFolders、cFiles、flags、setID、iCabinet
+    put(data_at,4);put(blocks,2);put(0,2);                            // CFFOLDER：coffCabStart、cCFData、typeCompress＝NONE
+    put(data.size(),4);put(0,4);put(0,2);put(date,2);put(time,2);put(0x20U|(utf8?0x80U:0U),2); // CFFILE：_A_ARCH，名稱非 ASCII 時 _A_NAME_IS_UTF
+    out.insert(out.end(),name.begin(),name.end());out.push_back(0);
+    for(std::size_t at=0;at<data.size();at+=block){
+        const auto size=std::min(block,data.size()-at);put(0,4);put(size,2);put(size,2);
+        out.insert(out.end(),data.begin()+static_cast<std::ptrdiff_t>(at),data.begin()+static_cast<std::ptrdiff_t>(at+size));
+    }
+    return out;
+}
+// 存放區壓縮檔（CAB）中的第一個檔案，共用 cabinet_archive.hpp 的讀取器（未壓縮與 MSZIP）。
+std::optional<std::vector<std::uint8_t>> cabinet_first_file(std::span<const std::uint8_t> bytes){
+    const auto archive=cabinet::parse(bytes);if(!archive || archive->files.empty())return std::nullopt;
+    auto data=cabinet::file_data(bytes,*archive,archive->files.front());if(data.error)return std::nullopt;
+    return std::move(data.bytes);
+}
+// 搜尋候選：一般檔、存放區的壓縮檔（file 與 index 用來決定展開位置）或 file.ptr 指標檔。
+struct SearchCandidate {std::u16string path;bool verify;enum class Kind {Plain,Compressed,Pointer} kind{Kind::Plain};std::u16string file,index;};
 }
 
 std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_files(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
@@ -200,8 +244,76 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_files(GuestState& s
         }catch(const std::invalid_argument&){return false;}
     };
     const auto exists=[path_exists](const std::u16string& path){return path_exists(path,false);};
+    // 符號路徑的候選檔案（SymFindFileInPath 與 SymGetSymbolFile 共用）：以 ';' 分隔；srv*／symsrv*／cache* 的本機目錄與含 pingme.txt 的目錄
+    // 依存放區版面（檔名\索引\檔名，有 index2.txt 時多一層檔名前兩字元）並核對索引；網址元素不連線；一般目錄直接找同名檔
+    // （SYMOPT_EXACT_SYMBOLS 0x400 時也核對索引）。check 為 false 時沒有可用的索引，存放區略過。
+    const auto search_candidates=[this,exists](const std::u16string& path,const std::u16string& file,const std::u16string& index,bool check){
+        std::vector<SearchCandidate> candidates;
+        const auto add_store=[&](std::u16string root){
+            if(!check)return;
+            if(exists(join_path(root,u"index2.txt")))root=join_path(root,file.substr(0,2));
+            const auto directory=join_path(join_path(std::move(root),file),index);
+            candidates.push_back({join_path(directory,file),true,SearchCandidate::Kind::Plain,file,index});
+            candidates.push_back({join_path(directory,compressed_name(file)),true,SearchCandidate::Kind::Compressed,file,index});
+            candidates.push_back({join_path(directory,u"file.ptr"),true,SearchCandidate::Kind::Pointer,file,index});
+        };
+        for(std::size_t at=0;at<=path.size();){
+            const auto end=path.find(u';',at);auto element=path.substr(at,end==path.npos?path.npos:end-at);at=end==path.npos?path.size()+1:end+1;
+            while(!element.empty() && element.front()==u' ')element.erase(0,1);while(!element.empty() && element.back()==u' ')element.pop_back();
+            if(element.empty())continue;
+            if(starts_fold(element,u"srv*") || starts_fold(element,u"symsrv*") || starts_fold(element,u"cache*")){
+                // 符號存放區：symsrv* 的第二段是伺服器 DLL 名稱。
+                if(!check)continue;std::vector<std::u16string> parts;
+                for(std::size_t p=element.find(u'*')+1;p<=element.size();){const auto q=element.find(u'*',p);parts.push_back(element.substr(p,q==element.npos?element.npos:q-p));p=q==element.npos?element.size()+1:q+1;}
+                if(starts_fold(element,u"symsrv*") && !parts.empty())parts.erase(parts.begin());
+                for(const auto& store:parts)if(!store.empty() && !starts_fold(store,u"http://") && !starts_fold(store,u"https://"))
+                    add_store(store);
+            }else if(exists(join_path(element,u"pingme.txt"))){
+                add_store(element);
+            }else candidates.push_back({join_path(element,file),check && (runtime_.symbol_options&0x400U),SearchCandidate::Kind::Plain,file,{}});
+        }
+        return candidates;
+    };
+    // 候選對應的實際檔案：一般檔直接採用；壓縮檔（CAB）展開到 家目錄\sym\檔名\索引\檔名（預設下游存放區，已展開過就沿用）；
+    // file.ptr 讀出 "PATH:" 之後的路徑（"MSG:" 等其他內容表示沒有檔案）。比對模式不允許宿主寫入，不展開壓縮檔。
+    const auto resolve_candidate=[this,path_exists](const SearchCandidate& item)->std::optional<std::u16string>{
+        const auto present=[&](const std::u16string& path){return path_exists(path,false);};
+        std::u16string path;
+        try{path=normalized_windows_path(item.path,runtime_.current_directory);}catch(const std::invalid_argument&){return std::nullopt;}
+        if(!present(path))return std::nullopt;
+        if(item.kind==SearchCandidate::Kind::Plain)return path;
+        const auto opened=filesystem_.open(utf16_to_utf8(path));if(opened.error || !opened.bytes)return std::nullopt;
+        if(item.kind==SearchCandidate::Kind::Pointer){
+            std::string text(opened.bytes->begin(),opened.bytes->end());
+            if(!text.starts_with("PATH:"))return std::nullopt;
+            text.erase(0,5);while(!text.empty() && (text.back()=='\r' || text.back()=='\n' || text.back()==' '))text.pop_back();
+            std::u16string target;
+            try{target=normalized_windows_path(utf8_to_utf16_lossy(text),runtime_.current_directory);}catch(const std::invalid_argument&){return std::nullopt;}
+            if(!present(target))return std::nullopt;
+            return target;
+        }
+        if(!runtime_.network.external_io || item.file.empty() || item.index.empty())return std::nullopt;
+        const auto home=runtime_.symbol_home_directory.empty()?std::u16string(x86_?windows_wow64_directory:windows_system_directory):runtime_.symbol_home_directory;
+        std::u16string directory,target;
+        try{
+            directory=normalized_windows_path(join_path(join_path(join_path(home,u"sym"),item.file),item.index),runtime_.current_directory);
+            target=join_path(directory,item.file);
+        }catch(const std::invalid_argument&){return std::nullopt;}
+        if(present(target))return target;
+        const auto expanded=cabinet_first_file(*opened.bytes);if(!expanded)return std::nullopt;
+        if(windows_dos_path_type(directory)!=WindowsDosPathType::DriveAbsolute)return std::nullopt;
+        for(std::size_t at=3;at<=directory.size();++at){
+            if(at<directory.size() && directory[at]!=u'\\')continue;
+            const auto part=directory.substr(0,at);if(path_exists(part,true))continue;
+            if(const auto error=filesystem_.create_directory(utf16_to_utf8(part));error && error!=183)return std::nullopt;
+        }
+        auto output=filesystem_.open_host(utf16_to_utf8(target),0x40000000U,2U,0x80U);
+        if(output.error || !output.file)return std::nullopt;
+        if(!expanded->empty()){const auto written=output.file->write(*expanded,0);if(written.error || written.bytes!=expanded->size())return std::nullopt;}
+        return target;
+    };
     if(name.starts_with("EnumDirTree") || name.starts_with("SymFindFileInPath") || name=="FindFileInPath" || name=="FindFileInSearchPath")
-        return nested_continuation(state,memory,"dbghelp 檔案搜尋",[this,service,unit,read_text,encode,index_of,exists](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+        return nested_continuation(state,memory,"dbghelp 檔案搜尋",[this,service,unit,read_text,encode,index_of,search_candidates,resolve_candidate](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
             const WindowsCall call(s,m,service);const auto symbol=service.symbol;
             const auto finish=[&](bool ok,std::uint32_t error){if(!ok)last_error_=error;call.return_to(s,ok?1U:0U);return std::optional<std::uint32_t>{};};
             std::uint64_t buffer=0;
@@ -249,34 +361,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_files(GuestState& s
                     if(candidate.kind==FileIndex::Kind::Pdb)return !candidate.guid_present?candidate.sig==id && candidate.age==two:false;
                     return candidate.timestamp==id && candidate.size==two;
                 };
-                struct Candidate {std::u16string path;bool verify;};
-                std::vector<Candidate> candidates;
-                const auto add_store=[&](std::u16string root){
-                    if(!check)return;
-                    if(exists(join_path(root,u"index2.txt")))root=join_path(root,file.substr(0,2));
-                    const auto directory=join_path(join_path(std::move(root),file),index_string(wanted));
-                    candidates.push_back({join_path(directory,file),true});
-                };
-                for(std::size_t at=0;at<=path.size();){
-                    const auto end=path.find(u';',at);auto element=path.substr(at,end==path.npos?path.npos:end-at);at=end==path.npos?path.size()+1:end+1;
-                    while(!element.empty() && element.front()==u' ')element.erase(0,1);while(!element.empty() && element.back()==u' ')element.pop_back();
-                    if(element.empty())continue;
-                    if(starts_fold(element,u"srv*") || starts_fold(element,u"symsrv*") || starts_fold(element,u"cache*")){
-                        // 符號存放區：本機目錄依 檔名\索引\檔名 版面；symsrv* 的第二段是伺服器 DLL 名稱。
-                        if(!check)continue;std::vector<std::u16string> parts;
-                        for(std::size_t p=element.find(u'*')+1;p<=element.size();){const auto q=element.find(u'*',p);parts.push_back(element.substr(p,q==element.npos?element.npos:q-p));p=q==element.npos?element.size()+1:q+1;}
-                        if(starts_fold(element,u"symsrv*") && !parts.empty())parts.erase(parts.begin());
-                        for(const auto& store:parts)if(!store.empty() && !starts_fold(store,u"http://") && !starts_fold(store,u"https://"))
-                            add_store(store);
-                    }else if(exists(join_path(element,u"pingme.txt"))){
-                        add_store(element);
-                    }else candidates.push_back({join_path(element,file),check && (runtime_.symbol_options&0x400U)});
-                }
+                const auto candidates=search_candidates(path,file,index_string(wanted),check);
                 for(const auto& item:candidates){
-                    std::u16string candidate;
-                    try{candidate=normalized_windows_path(item.path,runtime_.current_directory);}
-                    catch(const std::invalid_argument&){continue;}
-                    if(!exists(candidate))continue;
+                    const auto resolved=resolve_candidate(item);if(!resolved)continue;
+                    const auto& candidate=*resolved;
                     if(item.verify){
                         std::uint32_t error=0;
                         const auto index=index_of(candidate,error);
@@ -359,6 +447,206 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_files(GuestState& s
             if(explicit_store?path_exists(root,true):exists(join_path(root,u"pingme.txt")))return done(1);
             return fail(2);
         }
+        // ---- 符號存放區寫入、補充檔、差異檔名與 SymGetSymbolFile ----
+        // 回傳 PCSTR／PCWSTR 的入口共用一塊程序內緩衝區（下一次呼叫時重新配置，依文件呼叫端須立即複製）。
+        const auto result_text=[&](const std::u16string& text)->std::optional<std::uint32_t>{
+            auto& block=runtime_.symbol_server_text[wide?1:0];const auto bytes=encode(text);
+            if(block){(void)free_heap(memory,block,state);block=0;}
+            block=allocate_heap(memory,bytes.size());if(!block)return fail(8);
+            memory.write(GuestAddress{block},bytes);return done(block);
+        };
+        const auto host_path=[this](const std::u16string& path){return utf16_to_utf8(normalized_windows_path(path,runtime_.current_directory));};
+        const auto session_path=[this](std::uint64_t process)->std::optional<std::u16string>{
+            const auto found=runtime_.symbol_sessions.find(process);if(found==runtime_.symbol_sessions.end())return std::nullopt;return found->second.search_path;};
+        // 符號路徑中的本機存放區：srv*／symsrv*DLL*／cache* 的各段；plain 為 true 時一般目錄也算。remote 表示有網址存放區（無法寫入）。
+        struct Roots {std::vector<std::u16string> local;bool remote{};};
+        const auto store_roots=[&](const std::u16string& path,bool plain){
+            Roots roots;
+            for(std::size_t at=0;at<=path.size();){
+                const auto end=path.find(u';',at);auto element=path.substr(at,end==path.npos?path.npos:end-at);at=end==path.npos?path.size()+1:end+1;
+                while(!element.empty() && element.front()==u' ')element.erase(0,1);while(!element.empty() && element.back()==u' ')element.pop_back();
+                if(element.empty())continue;
+                const bool standard=starts_fold(element,u"srv*") || starts_fold(element,u"symsrv*") || starts_fold(element,u"cache*");
+                std::vector<std::u16string> parts;
+                if(!standard){if(plain)parts.push_back(element);}
+                else{
+                    for(std::size_t q=element.find(u'*')+1;q<=element.size();){const auto r=element.find(u'*',q);parts.push_back(element.substr(q,r==element.npos?element.npos:r-q));q=r==element.npos?element.size()+1:r+1;}
+                    if(starts_fold(element,u"symsrv*") && !parts.empty())parts.erase(parts.begin());
+                }
+                for(const auto& part:parts){
+                    if(part.empty())continue;
+                    if(starts_fold(part,u"http://") || starts_fold(part,u"https://")){roots.remote=true;continue;}
+                    roots.local.push_back(part);
+                }
+            }
+            return roots;
+        };
+        const auto make_directories=[&](const std::u16string& directory)->std::uint32_t{
+            const auto full=normalized_windows_path(directory,runtime_.current_directory);
+            const auto type=windows_dos_path_type(full);
+            const std::size_t start=type==WindowsDosPathType::DriveAbsolute?3:type==WindowsDosPathType::UncAbsolute?windows_unc_root_length(full)+1:0;
+            if(!start)return 3;
+            for(std::size_t index=start;index<=full.size();++index){
+                if(index<full.size() && full[index]!=u'\\')continue;
+                const auto part=full.substr(0,index);if(part.size()<start || path_exists(part,true))continue;
+                if(const auto error=filesystem_.create_directory(utf16_to_utf8(part));error && error!=183)return error;
+            }
+            return 0;
+        };
+        const auto write_file=[&](const std::u16string& path,std::span<const std::uint8_t> bytes,bool overwrite)->std::uint32_t{
+            auto output=filesystem_.open_host(host_path(path),0x40000000U,overwrite?2U:1U,0x80U);
+            if(output.error)return output.error;if(!output.file)return 5;
+            if(bytes.empty())return 0;
+            const auto written=output.file->write(bytes,0);
+            return written.error?written.error:written.bytes!=bytes.size()?112U:0U;
+        };
+        const auto read_file=[&](const std::u16string& path,std::uint32_t& error)->std::shared_ptr<const std::vector<std::uint8_t>>{
+            const auto opened=filesystem_.open(host_path(path));
+            if(opened.error || !opened.bytes){error=opened.error?opened.error:2U;return nullptr;}
+            return opened.bytes;
+        };
+        // 存成壓縮檔（不壓縮資料的 CAB）：CAB 內的檔名是原始檔名，日期取原始檔的修改時間。
+        const auto store_compressed=[&](const std::u16string& source,const std::u16string& target)->std::uint32_t{
+            std::uint32_t error=0;const auto bytes=read_file(source,error);if(!bytes)return error;
+            const auto info=filesystem_.information(host_path(source));
+            const auto [date,time]=dos_date_time(info.error?0:info.metadata.modified);
+            const auto leaf=leaf_name(source);const auto name=utf16_to_utf8(leaf);
+            const bool ascii=std::all_of(leaf.begin(),leaf.end(),[](char16_t c){return c<0x80;});
+            const auto cabinet=stored_cabinet(*bytes,name,!ascii,date,time);if(!cabinet)return 8;
+            return write_file(target,*cabinet,true);
+        };
+        const auto writable_check=[&]{if(!runtime_.network.external_io)throw HostCallFault("比較模式不允許符號存放區的宿主寫入");};
+        if(name=="SymSrvStoreFile" || name=="SymSrvStoreFileW"){
+            // (hProcess, SrvPath, File, Flags)：存到 存放區\檔名\索引\檔名（有 index2.txt 時多一層檔名前兩字元），回傳存放後的完整路徑。
+            // SYMSTOREOPT_COMPRESS（1）存成 檔名末字元改 '_' 的 CAB；OVERWRITE（2）覆寫既有檔案；RETURNINDEX（4）只回傳索引字串、不存放；
+            // POINTER（8）在同一目錄寫 file.ptr（內容 "PATH:" 加原始檔完整路徑）；PASS_IF_EXISTS（0x40）既有檔案視為成功。
+            // SrvPath 為 NULL 時用工作階段的搜尋路徑；寫到第一個本機存放區，只有網址存放區時 ERROR_NOT_SUPPORTED。
+            if(arg(0) && !runtime_.symbol_sessions.contains(arg(0)))return fail(6);
+            const auto flags=static_cast<std::uint32_t>(arg(3));
+            if(!arg(2) || (flags&~0x4fU))return fail(87);
+            const auto file=read_text(memory,arg(2));const auto leaf=leaf_name(file);if(leaf.empty())return fail(87);
+            std::uint32_t error=0;const auto index=index_of(file,error);if(!index)return fail(error);
+            const auto index_text=index_string(*index);
+            if(flags&4U)return result_text(index_text);
+            std::u16string path;
+            if(arg(1))path=read_text(memory,arg(1));
+            else if(const auto found=session_path(arg(0)))path=*found;
+            const auto roots=store_roots(path,true);
+            if(roots.local.empty())return fail(roots.remote?50U:87U);
+            writable_check();
+            const auto& root=roots.local.front();
+            auto store=root;if(exists(join_path(store,u"index2.txt")))store=join_path(store,leaf.substr(0,2));
+            const auto directory=join_path(join_path(store,leaf),index_text);
+            const auto target=normalized_windows_path(join_path(directory,(flags&8U)?std::u16string(u"file.ptr"):(flags&1U)?compressed_name(leaf):leaf),runtime_.current_directory);
+            if(exists(target) && !(flags&2U)){if(flags&0x40U)return result_text(target);return fail(80);}
+            if(const auto created=make_directories(directory))return fail(created);
+            if(!exists(join_path(root,u"pingme.txt")))(void)write_file(join_path(root,u"pingme.txt"),{},false); // 新存放區的標記檔
+            std::uint32_t result=0;
+            if(flags&8U){
+                const auto pointer=utf16_to_utf8(u"PATH:"+normalized_windows_path(file,runtime_.current_directory));
+                result=write_file(target,{reinterpret_cast<const std::uint8_t*>(pointer.data()),pointer.size()},true);
+            }else if(flags&1U)result=store_compressed(file,target);
+            else result=filesystem_.copy(host_path(file),host_path(target),false);
+            if(result)return fail(result);
+            return result_text(target);
+        }
+        // 補充檔的目錄：存放區\supplement\Node\<副檔名>（同副檔名的補充檔放在同一目錄；沒有副檔名時直接放在 Node 目錄）。
+        const auto supplement_directory=[&](const std::u16string& root,const std::u16string& node,const std::u16string& leaf){
+            auto directory=join_path(join_path(root,u"supplement"),leaf_name(node));
+            if(const auto dot=leaf.find_last_of(u'.');dot!=leaf.npos && dot+1<leaf.size())directory=join_path(directory,leaf.substr(dot+1));
+            return directory;
+        };
+        if(name=="SymSrvStoreSupplement" || name=="SymSrvStoreSupplementW"){
+            // (hProcess, SymPath, Node, File, Flags)：只支援 SYMSTOREOPT_COMPRESS。存放區根目錄有唯讀的 Supplement 檔時不可寫入（ERROR_ACCESS_DENIED）。
+            if(arg(0) && !runtime_.symbol_sessions.contains(arg(0)))return fail(6);
+            const auto flags=static_cast<std::uint32_t>(arg(4));
+            if(!arg(2) || !arg(3) || (flags&~1U))return fail(87);
+            const auto node=read_text(memory,arg(2)),file=read_text(memory,arg(3));const auto leaf=leaf_name(file);
+            if(leaf_name(node).empty() || leaf.empty())return fail(87);
+            std::u16string path;
+            if(arg(1))path=read_text(memory,arg(1));
+            else if(const auto found=session_path(arg(0)))path=*found;
+            const auto roots=store_roots(path,true);
+            if(roots.local.empty())return fail(roots.remote?50U:87U);
+            const auto& root=roots.local.front();
+            if(const auto lock=filesystem_.information(host_path(join_path(root,u"Supplement")));!lock.error && !(lock.metadata.attributes&16U) && (lock.metadata.attributes&1U))return fail(5);
+            std::uint32_t error=0;if(!read_file(file,error))return fail(error);
+            writable_check();
+            const auto directory=supplement_directory(root,node,leaf);
+            if(const auto created=make_directories(directory))return fail(created);
+            const auto target=normalized_windows_path(join_path(directory,(flags&1U)?compressed_name(leaf):leaf),runtime_.current_directory);
+            const auto result=(flags&1U)?store_compressed(file,target):filesystem_.copy(host_path(file),host_path(target),false);
+            if(result)return fail(result);
+            return result_text(target);
+        }
+        if(name=="SymSrvGetSupplement" || name=="SymSrvGetSupplementW"){
+            // (hProcess, SymPath, Node, File)：與 SymSrvStoreSupplement 相同的存放區規則（srv*／symsrv*／cache* 的本機各段與一般目錄）；NULL 用工作階段的搜尋路徑。
+            // 只有壓縮檔（CAB，未壓縮或 MSZIP）時展開到第一個存放區的同一位置後回傳；無法展開視為找不到。
+            if(arg(0) && !runtime_.symbol_sessions.contains(arg(0)))return fail(6);
+            if(!arg(2) || !arg(3))return fail(87);
+            const auto node=read_text(memory,arg(2)),leaf=leaf_name(read_text(memory,arg(3)));
+            if(leaf_name(node).empty() || leaf.empty())return fail(87);
+            std::u16string path;
+            if(arg(1))path=read_text(memory,arg(1));
+            else if(const auto found=session_path(arg(0)))path=*found;else return fail(6);
+            const auto roots=store_roots(path,true);
+            for(const auto& root:roots.local){
+                const auto directory=supplement_directory(root,node,leaf);
+                if(const auto plain=join_path(directory,leaf);exists(plain))return result_text(normalized_windows_path(plain,runtime_.current_directory));
+            }
+            for(const auto& root:roots.local){
+                const auto packed=join_path(supplement_directory(root,node,leaf),compressed_name(leaf));if(!exists(packed))continue;
+                std::uint32_t error=0;const auto bytes=read_file(packed,error);if(!bytes)continue;
+                const auto expanded=cabinet_first_file(*bytes);if(!expanded)continue;
+                writable_check();
+                const auto directory=supplement_directory(roots.local.front(),node,leaf);
+                if(const auto created=make_directories(directory))return fail(created);
+                const auto target=normalized_windows_path(join_path(directory,leaf),runtime_.current_directory);
+                if(const auto result=write_file(target,*expanded,true))return fail(result);
+                return result_text(target);
+            }
+            return fail(2);
+        }
+        if(name=="SymSrvDeltaName" || name=="SymSrvDeltaNameW"){
+            // (hProcess, SymPath, Type, File1, File2)：兩個檔案標頭的索引以 '-' 相接，加上副檔名 Type（例如 3F3D5C755000-3F3D647621000.xml）。
+            if(arg(0) && !runtime_.symbol_sessions.contains(arg(0)))return fail(6);
+            if(!arg(2) || !arg(3) || !arg(4))return fail(87);
+            auto type=read_text(memory,arg(2));if(!type.empty() && type.front()==u'.')type.erase(0,1);if(type.empty())return fail(87);
+            std::uint32_t error=0;
+            const auto first=index_of(read_text(memory,arg(3)),error);if(!first)return fail(error);
+            const auto second=index_of(read_text(memory,arg(4)),error);if(!second)return fail(error);
+            return result_text(index_string(*first)+u"-"+index_string(*second)+u"."+type);
+        }
+        if(name=="SymGetSymbolFile" || name=="SymGetSymbolFileW"){
+            // (hProcess, SymPath, ImageFile, Type, SymbolFile, cSymbolFile, DbgFile, cDbgFile)：Type 為 sfImage（0）、sfDbg（1）、sfPdb（2），sfMpd（3）保留。
+            // 依映像標頭的索引（映像與 DBG：時間戳記＋映像大小；PDB：CodeView 的 GUID 或簽章＋Age）在符號路徑中找相符的檔案；
+            // SymbolFile 收到符號檔名、DbgFile 收到完整路徑，兩者大小以字元計。hProcess 為 0 時 SymPath 不可為 NULL。
+            const auto type=static_cast<std::uint32_t>(arg(3));
+            if(!arg(2) || type>2 || !arg(4) || !arg(6))return fail(87);
+            if(!arg(0) && !arg(1))return fail(87);
+            if(arg(0) && !runtime_.symbol_sessions.contains(arg(0)))return fail(6);
+            std::u16string path;if(arg(1))path=read_text(memory,arg(1));
+            if(path.empty()){if(const auto found=session_path(arg(0)))path=*found;else return fail(87);}
+            const auto image=read_text(memory,arg(2));
+            std::uint32_t error=0;const auto index=index_of(image,error);if(!index)return fail(error);
+            if(index->kind!=FileIndex::Kind::Image)return fail(11);
+            FileIndex wanted=*index;std::u16string file;
+            if(type==0)file=leaf_name(image);
+            else if(type==1){file=leaf_name(index->dbg);wanted.kind=FileIndex::Kind::Dbg;}
+            else {file=leaf_name(index->pdb);wanted.kind=FileIndex::Kind::Pdb;}
+            if(file.empty())return fail(2);
+            const auto wanted_text=index_string(wanted);
+            for(const auto& item:search_candidates(path,file,wanted_text,true)){
+                const auto resolved=resolve_candidate(item);if(!resolved)continue;
+                const auto& candidate=*resolved;
+                std::uint32_t candidate_error=0;const auto found=index_of(candidate,candidate_error);
+                if(!found || found->kind!=wanted.kind || index_string(*found)!=wanted_text)continue;
+                const auto name_bytes=encode(file),path_bytes=encode(candidate);
+                if(name_bytes.size()/unit>arg(5) || path_bytes.size()/unit>arg(7))return fail(122);
+                memory.write(GuestAddress{arg(4)},name_bytes);memory.write(GuestAddress{arg(6)},path_bytes);return done(1);
+            }
+            return fail(2);
+        }
         if(name.starts_with("SymSrvGetFileIndexInfo")){
             // (File, SYMSRV_INDEX_INFO(W)*, Flags)：sizeofstruct 須為 828（A）／1608（W）。
             const std::uint32_t size=wide?1608U:828U;
@@ -394,11 +682,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_files(GuestState& s
         }
     }catch(const MemoryFault&){return fail(998);}
     catch(const std::bad_alloc&){return fail(8);}
+    catch(const std::invalid_argument&){return fail(87);}
     throw HostCallFault("未知的 dbghelp 檔案工具："+std::string(name));
 }
 bool dbghelp_file_tool(std::string_view name){
     if(name=="FindFileInPath" || name=="FindFileInSearchPath")return true;
-    for(const auto* candidate:{"SymMatchFileName","SymSetHomeDirectory","SymGetHomeDirectory","EnumDirTree","SymSrvGetFileIndexInfo","SymSrvGetFileIndexes","SymSrvGetFileIndexString","SymSrvIsStore","SymFindFileInPath"}){
+    for(const auto* candidate:{"SymMatchFileName","SymSetHomeDirectory","SymGetHomeDirectory","EnumDirTree","SymSrvGetFileIndexInfo","SymSrvGetFileIndexes","SymSrvGetFileIndexString","SymSrvIsStore","SymFindFileInPath",
+                               "SymSrvStoreFile","SymSrvStoreSupplement","SymSrvGetSupplement","SymSrvDeltaName","SymGetSymbolFile"}){
         const std::string_view base(candidate);if(name==base || (name.size()==base.size()+1 && name.starts_with(base) && name.back()=='W'))return true;}
     return false;
 }

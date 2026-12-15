@@ -29,6 +29,9 @@
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <poll.h>
@@ -417,6 +420,8 @@ std::span<const WindowsServiceDescriptor> network_service_descriptors() {
         {"mswsock.dll","WSARecvEx",4},{"mswsock.dll","EnumProtocolsA",3},{"mswsock.dll","EnumProtocolsW",3},
         {"mswsock.dll","GetTypeByNameA",2},{"mswsock.dll","GetTypeByNameW",2},
         {"mswsock.dll","GetNameByTypeA",3},{"mswsock.dll","GetNameByTypeW",3},
+        {"mswsock.dll","GetAddressByNameA",10,0,0,0x11},{"mswsock.dll","GetAddressByNameW",10,0,0,0x11},
+        {"mswsock.dll","SetServiceA",6,0,0,0x7},{"mswsock.dll","SetServiceW",6,0,0,0x7},{"mswsock.dll","GetServiceA",7,0,0,0x9},{"mswsock.dll","GetServiceW",7,0,0,0x9},
         {"ws2_32.dll","WSAConnectByNameA",9},{"ws2_32.dll","WSAConnectByNameW",9},{"ws2_32.dll","GetHostNameW",2},
         {"ws2_32.dll","getprotobyname",1},{"ws2_32.dll","getprotobynumber",1},
         {"ws2_32.dll","WSAAsyncGetHostByName",5},{"ws2_32.dll","WSAAsyncGetHostByAddr",7},
@@ -457,7 +462,10 @@ std::span<const WindowsServiceDescriptor> network_service_descriptors() {
         {"ws2_32.dll","WSAInstallServiceClassA",1},{"ws2_32.dll","WSAInstallServiceClassW",1},{"ws2_32.dll","WSARemoveServiceClass",1},
         {"ws2_32.dll","WSAGetServiceClassInfoA",4},{"ws2_32.dll","WSAGetServiceClassInfoW",4},
         {"ws2_32.dll","WSAGetServiceClassNameByClassIdA",3},{"ws2_32.dll","WSAGetServiceClassNameByClassIdW",3},
-        {"ws2_32.dll","WSCGetApplicationCategory",6,0,0,0xa},{"ws2_32.dll","WSCSetApplicationCategory",7,0,0,0x1a}
+        {"ws2_32.dll","WSCGetApplicationCategory",6,0,0,0xa},{"ws2_32.dll","WSCSetApplicationCategory",7,0,0,0x1a},
+        {"qwave.dll","QOSCreateHandle",2},{"qwave.dll","QOSCloseHandle",1},{"qwave.dll","QOSAddSocketToFlow",6,0,0,0x18},{"qwave.dll","QOSRemoveSocketFromFlow",4,0,0,0xc},
+        {"qwave.dll","QOSSetFlow",7,0,0,0x2e},{"qwave.dll","QOSQueryFlow",7,0,0,0x26},{"qwave.dll","QOSNotifyFlow",7,0,0,0x26},{"qwave.dll","QOSCancel",2},
+        {"qwave.dll","QOSEnumerateFlows",3},{"qwave.dll","QOSStartTrackingClient",3,0,0,0x4},{"qwave.dll","QOSStopTrackingClient",3,0,0,0x4}
     };return table;
 }
 #include "windows_socket_accept.inc"
@@ -467,12 +475,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
 #include "windows_socket_connect_name.inc"
 #include "windows_socket_legacy.inc"
 #include "windows_socket_blocking.inc"
+#include "qwave_flows.inc"
     if(service.symbol!="WSAEnumNetworkEvents" && service.symbol!="WSAGetLastError")++gui_.network_activity;
     if(service.symbol=="WSAProviderConfigChange")return invoke_provider_change(state,memory,service);
     if(service.symbol=="accept" || service.symbol=="WSAAccept")return invoke_socket_accept(state,memory,service);
     if(service.symbol.starts_with("WSALookupService") || service.symbol.starts_with("WSASetService") || service.symbol.starts_with("WSAEnumNameSpaceProviders") ||
        service.symbol.starts_with("WSAInstallServiceClass") || service.symbol=="WSARemoveServiceClass" || service.symbol.starts_with("WSAGetServiceClass") ||
-       service.symbol.starts_with("GetTypeByName") || service.symbol.starts_with("GetNameByType") ||
+       service.symbol.starts_with("GetTypeByName") || service.symbol.starts_with("GetNameByType") || service.symbol.starts_with("GetAddressByName") ||
+       service.symbol=="SetServiceA" || service.symbol=="SetServiceW" || service.symbol=="GetServiceA" || service.symbol=="GetServiceW" ||
        service.symbol=="WSCGetApplicationCategory" || service.symbol=="WSCSetApplicationCategory")return invoke_socket_namespace(state,memory,service);
     if(service.symbol=="WSAPoll" || service.symbol=="WSASendDisconnect" || service.symbol=="WSARecvDisconnect" || service.symbol=="WSAJoinLeaf")return invoke_socket_poll(state,memory,service);
     if(service.symbol.starts_with("WSAAsyncGet") || service.symbol=="WSACancelAsyncRequest" || service.symbol=="gethostbyname" || service.symbol=="gethostbyaddr" || service.symbol=="getservbyname" || service.symbol=="getservbyport" || service.symbol=="getprotobyname" || service.symbol=="getprotobynumber")return invoke_socket_database(state,memory,service);
@@ -855,13 +865,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
             else {const auto address=read_address(memory,arg(0),u32(1));
                 if(!address.size || !socket_text_provider(memory,arg(2),guest_family(address.storage.ss_family),wide))fail(10022);
                 else {memory.check(GuestAddress{arg(4)},4,Access::Write);const auto capacity=memory.load(GuestAddress{arg(4)},32);
-                    std::array<char,INET6_ADDRSTRLEN> host{};const bool ipv6=address.storage.ss_family==AF_INET6;
-                    const auto& v4=*reinterpret_cast<const sockaddr_in*>(&address.storage);const auto& v6=*reinterpret_cast<const sockaddr_in6*>(&address.storage);
-                    const auto* raw=ipv6?static_cast<const void*>(&v6.sin6_addr):static_cast<const void*>(&v4.sin_addr);
-                    if(!::inet_ntop(address.storage.ss_family,raw,host.data(),host.size()))fail(socket_error(errno));
-                    else {std::string text=host.data();if(ipv6 && v6.sin6_scope_id)text+="%"+std::to_string(v6.sin6_scope_id);const auto port=ntohs(ipv6?v6.sin6_port:v4.sin_port);
-                        if(port){if(ipv6)text="["+text+"]";text+=":"+std::to_string(port);}
-                        const auto encoded=encoded_text(text);memory.store(GuestAddress{arg(4)},32,encoded.size()/(wide?2:1));
+                    const auto text=address_text(address); // 與 wsdapi 的位址物件共用格式
+                    if(!text)fail(socket_error(errno));
+                    else {
+                        const auto encoded=encoded_text(*text);memory.store(GuestAddress{arg(4)},32,encoded.size()/(wide?2:1));
                         if(!arg(3) || capacity<encoded.size()/(wide?2:1))fail(10014);else memory.write(GuestAddress{arg(3)},encoded);
                     }
                 }
@@ -1312,6 +1319,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                     } else if (u32(1)==6 && u32(2)==1) {level=IPPROTO_TCP;option=TCP_NODELAY;}
                     else if (u32(1)==41 && u32(2)==27) {level=IPPROTO_IPV6;option=IPV6_V6ONLY;}
                     else if (u32(1)==0 && u32(2)==3 && socket->family==AF_INET) {level=IPPROTO_IP;option=IP_TOS;}
+                    else if (u32(1)==41 && u32(2)==39 && socket->family==AF_INET6) {level=IPPROTO_IPV6;option=IPV6_TCLASS;} // IPV6_TCLASS：流量類別（DSCP＋ECN）
                     else if (u32(1)==0 && u32(2)==4 && socket->family==AF_INET) {level=IPPROTO_IP;option=IP_TTL;}
                     else if (u32(1)==41 && u32(2)==4 && socket->family==AF_INET6) {level=IPPROTO_IPV6;option=IPV6_UNICAST_HOPS;}
                     else if (fragmentation.option) {level=fragmentation.level;option=fragmentation.option;}
@@ -1345,11 +1353,24 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                             if(level==SOL_SOCKET && option==SO_ERROR && integer && socket->shared->data().connect_result.load()==1)
                                 socket->shared->data().connect_result.store(static_cast<std::uint16_t>(socket_error(integer)));
                             if(send_buffer && socket->shared->data().zero_send_buffer.load())integer=0;
+                            // macOS 新建的 IPv6 socket 讀 IPV6_UNICAST_HOPS 得到 -1（表示使用系統預設）；Windows 回實際的跳數上限。
+                            if(level==IPPROTO_IPV6 && option==IPV6_UNICAST_HOPS && integer<0){
+                                int limit=0;
+#if defined(__APPLE__)
+                                std::size_t length=sizeof(limit);if(::sysctlbyname("net.inet6.ip6.hlim",&limit,&length,nullptr,0)!=0)limit=0;
+#endif
+                                integer=limit>0 && limit<=255?limit:128;
+                            }
                             const auto number=timeout?static_cast<std::uint32_t>(time.tv_sec*1000+time.tv_usec/1000):linger_value?
                                 (static_cast<std::uint32_t>(linger_option.l_linger)<<16)|static_cast<std::uint16_t>(linger_option.l_onoff!=0):
                                 level==SOL_SOCKET && option==SO_ERROR?socket_error(integer):
                                 ((level==SOL_SOCKET && (u32(2)==4 || u32(2)==8 || u32(2)==16 || u32(2)==32 || u32(2)==256)) || (level==IPPROTO_TCP && option==TCP_NODELAY) || (level==IPPROTO_IPV6 && option==IPV6_V6ONLY) || fragmentation.option || randomize)?static_cast<std::uint32_t>(integer!=0):static_cast<std::uint32_t>(integer);
                             memory.store(GuestAddress{arg(3)},32,number);memory.store(GuestAddress{arg(4)},32,4);
+                        }
+                        else if(level==SOL_SOCKET && option==SO_REUSEADDR && socket->type==SOCK_DGRAM){
+                            // Windows 的 SO_REUSEADDR 允許多個 UDP socket 綁定相同的位址與埠（SSDP、WS-Discovery 等多播接收端共用埠）；
+                            // Darwin 綁定非多播位址時還需要 SO_REUSEPORT。客體讀回的仍是 SO_REUSEADDR。
+                            const int reuse_port=integer?1:0;(void)::setsockopt(fd,SOL_SOCKET,SO_REUSEPORT,&reuse_port,sizeof(reuse_port));
                         }
                         else if(send_buffer)socket->shared->data().zero_send_buffer.store(zero_buffer?1U:0U);
                     }

@@ -66,9 +66,15 @@ struct Buffer {
 class Output {
 public:
     virtual ~Output() = default;
+    // 交給 retire_output 前立即靜音：即時回呼此後只輸出 0，不再讀取 Buffer。
+    virtual void silence() noexcept {}
 };
 // Throws on unavailable output; the API must not report silent success.
 bool output_available();
+// 釋放輸出：先 silence()，再由背景宿主執行緒停止並銷毀輸出單元。Core Audio 的 Stop／Uninitialize／Dispose 要等 IO 執行緒，
+// 每次約 10～30 ms；客體 Release／DestroyVoice 多在協調者或全體靜止中呼叫，同步銷毀會讓全部 vCPU 一起等待。
+// 即時回呼只讀宿主擁有的 Buffer（見上），延後銷毀不觸及客體記憶體。
+void retire_output(std::unique_ptr<Output>) noexcept;
 std::unique_ptr<Output> open_output(std::shared_ptr<Buffer>);
 // 指定宿主裝置 UID；空字串為系統預設輸出（隨系統切換預設裝置）。
 std::unique_ptr<Output> open_output(std::shared_ptr<Buffer>,std::string_view device);

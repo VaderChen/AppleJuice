@@ -216,6 +216,9 @@ std::uint64_t wasapi_min_periods(){static const std::uint64_t value=[] {const au
     const auto parsed=v && *v?std::strtoull(v,nullptr,10):5ULL;return parsed>=1 && parsed<=20?parsed:5ULL;}();return value;}
 bool audio_stats_enabled(){static const bool value=[] {const auto* trace=std::getenv("X64ARM_TRACE_AUDIO");
     return trace && (std::string_view(trace)=="start" || std::string_view(trace)=="1" || std::string_view(trace)=="stats");}();return value;}
+// 診斷：X64ARM_TRACE_AUDIO_OPEN=1 時，空間音訊串流啟用與 IAudioClient::Initialize 各印一行分段耗時（端點檢查、開啟宿主輸出、其餘），
+// 用來找全停期間的音訊開啟成本。預設關閉。
+bool trace_audio_open(){static const bool value=std::getenv("X64ARM_TRACE_AUDIO_OPEN")!=nullptr;return value;}
 double elapsed_ms(std::chrono::steady_clock::time_point from,std::chrono::steady_clock::time_point to){
     return from.time_since_epoch().count()?std::chrono::duration<double,std::milli>(to-from).count():0.0;}
 struct Object {
@@ -268,6 +271,43 @@ void advance(Stream& s){
 }
 }
 struct WasapiState {std::map<std::uint64_t,Entry> objects;std::map<Kind,std::uint64_t> tables;std::map<Guid,std::weak_ptr<Session>> sessions;std::uint32_t locks{};};
+bool wasapi::shared_mapping_call(const WasapiState* bridge,GuestMemory& memory,std::string_view name,
+                                std::uint64_t object,std::uint64_t second,std::uint64_t third) noexcept {
+    if(!bridge)return false;
+    const auto found=bridge->objects.find(object);
+    if(found==bridge->objects.end())return false;
+    // 與 worker 使用同一視窗契約。跨頁逐段檢查，執行頁、外部 backing、尚未觀察或寫入時複製頁交回完整寫鎖。
+    const auto private_range=[&](std::uint64_t address,std::uint64_t bytes){
+        if(!address || !bytes || bytes>UINT64_MAX-address)return false;
+        for(const auto end=address+bytes;address<end;){
+            const auto window=memory.native_window(GuestAddress{address},2);
+            if(!window.data || !window.after)return false;
+            if(window.after>=end-address)return true;
+            address+=window.after;
+        }
+        return true;
+    };
+    const auto kind=found->second.kind;
+    if(kind==Client || kind==Client2)return (name=="A_GetBufferSize" || name=="A_GetCurrentPadding") && private_range(second,4);
+    if(kind==Render)return name=="R_GetBuffer" && private_range(third,8);
+    if(kind==Clock){
+        if(name=="C_GetFrequency")return private_range(second,8);
+        if(name=="C_GetPosition")return private_range(second,8) && (!third || private_range(third,8));
+        return name=="C_GetCharacteristics" && private_range(second,4);
+    }
+    if(kind==SpatialStream){
+        if(name=="SS_BeginUpdatingAudioObjects")return private_range(second,4) && private_range(third,4);
+        return name=="SS_GetAvailableDynamicObjectCount" && private_range(second,4);
+    }
+    if(kind!=SpatialObject)return false;
+    if(name=="SO_GetBuffer"){
+        const auto& entry=*found->second.object;
+        return private_range(second,8) && private_range(third,4) &&
+            private_range(entry.voice->buffer,static_cast<std::uint64_t>(entry.render->frames)*4);
+    }
+    if(name=="SO_GetAudioObjectType" || name=="SO_IsActive")return private_range(second,4);
+    return name=="SO_SetPosition" || name=="SO_SetVolume" || name=="SO_SetEndOfStream";
+}
 std::span<const WindowsServiceDescriptor> wasapi_service_descriptors(){
     static const auto table=[] {
         std::vector<WindowsServiceDescriptor> result{{"mmdevapi.dll","DllRegisterServer",0},{"mmdevapi.dll","DllUnregisterServer",0},
@@ -403,6 +443,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
         return std::bit_cast<float>(word);
     };
     std::vector<GuestCallback> callbacks;std::uint64_t event_data=0;
+    // X64ARM_TRACE_AUDIO_OPEN 的分段時間點（端點檢查開始／結束、宿主輸出開啟開始／結束）。
+    std::chrono::steady_clock::time_point open_started{},open_checked{},open_output_start{},open_output_done{};
+    const auto endpoint_ready=[&](const EndpointInfo& info){
+        open_started=std::chrono::steady_clock::now();const bool ready=audio::output_available() && present(info);open_checked=std::chrono::steady_clock::now();return ready;};
     const auto foreign_method=[&](std::uint64_t object,unsigned slot){
         if(!object)throw PointerError{};
         const auto table=memory.load(GuestAddress{object},bits),target=memory.load(GuestAddress{table+slot*unit},bits);
@@ -511,7 +555,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
                     }
                     if(object->owned){(void)free_heap(memory,object->owned,state);object->owned=0;}
                     if(object->stream && object->stream.use_count()==1){
-                        auto& stream=*object->stream;stream.closed=true;stream.output.reset();
+                        auto& stream=*object->stream;stream.closed=true;audio::retire_output(std::move(stream.output));
                         if(stream.data)(void)free_heap(memory,stream.data,state);update_session(stream.session);
                     }
                 }
@@ -670,7 +714,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
                         else if(event==runtime_.wait_objects.end() || event->second.kind!=WaitObject::Kind::Event || !(event->second.access&2U))result=invalid;
                         else if(options)result=0x88890022U; // 共用 PCM 路徑沒有硬體 offload
                         else if(min_dynamic>spatial_dynamic_objects())result=spatial_no_more_objects;
-                        else if(!audio::output_available() || !present(*object->endpoint))result=0x88890004U;
+                        else if(!endpoint_ready(*object->endpoint))result=0x88890004U;
                         else {
                             if(notify_object)(void)foreign_method(notify_object,3);
                             auto stream_object=std::make_shared<Object>();stream_object->canonical=SpatialStream;stream_object->stream=std::make_shared<Stream>();
@@ -684,7 +728,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
                             {
                                 std::lock_guard lock(pcm.mutex);
                                 pcm.channels=2;pcm.channel_mask=3;pcm.bits=32;pcm.floating=true;pcm.rate=pcm.frequency=spatial_rate;pcm.streaming=true;
+                                const auto output_start=std::chrono::steady_clock::now();
                                 try{s.output=audio::open_output(s.pcm,s.device);}catch(const std::runtime_error&){result=0x8889000fU;}
+                                open_output_done=std::chrono::steady_clock::now();open_output_start=output_start;
                                 if(!result){
                                     s.format=PcmWaveFormat{2,spatial_rate,32,8,true,3,32};
                                     s.capacity=static_cast<std::uint32_t>(frames_at(wasapi_min_periods(),spatial_rate));
@@ -696,6 +742,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
                                 put(arg(3),create(stream_object,SpatialStream),bits);
                                 if(notify_object){callback(notify_object,1,{notify_object});spatial_state->notify=notify_object;}
                                 trace_audio_event("spatial_initialize",&s,spatial_rate);
+                                if(trace_audio_open()){const auto done=std::chrono::steady_clock::now();
+                                    std::fprintf(stderr,"[audio-open] kind=spatial check_ms=%.3f prepare_ms=%.3f open_ms=%.3f finish_ms=%.3f total_ms=%.3f\n",
+                                        elapsed_ms(open_started,open_checked),elapsed_ms(open_checked,open_output_start),elapsed_ms(open_output_start,open_output_done),
+                                        elapsed_ms(open_output_done,done),elapsed_ms(open_started,done));}
                                 if(audio_stats_enabled())std::fprintf(stderr,"spatial_init pid=%d stream=%p static_mask=0x%x max_dynamic=%u category=%u capacity=%u\n",
                                     static_cast<int>(::getpid()),static_cast<const void*>(&s),mask,spatial_state->max_dynamic,category,s.capacity);
                             }
@@ -786,7 +836,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
                 else if(!spatial_state.updating)result=spatial_out_of_order;
                 else if(name=="SO_GetBuffer"){
                     out(1);check(arg(2),4);
-                    memory.write(GuestAddress{voice.buffer},std::vector<std::uint8_t>(static_cast<std::size_t>(spatial_state.frames)*4));
+                    memory.fill(GuestAddress{voice.buffer},0,static_cast<std::size_t>(spatial_state.frames)*4);
                     voice.written_pass=spatial_state.pass;put(arg(1),voice.buffer,bits);put(arg(2),spatial_state.frames*4);
                 }else if(name=="SO_SetEndOfStream"){if(d(1)>spatial_state.frames)result=invalid;else {voice.end_frames=d(1);voice.end_pass=spatial_state.pass;}}
                 else if(name=="SO_SetPosition"){
@@ -845,7 +895,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
                         (void)mapping_session();
                         pcm.progress_notify=[wake=mapping_wake()]() noexcept {if(wake)wake->notify();};
                         const auto data=allocate_heap(memory,frames*f->align);if(!data)throw std::bad_alloc{};
+                        const auto output_start=std::chrono::steady_clock::now();
                         try{pcm.channels=f->channels;pcm.channel_mask=f->channel_mask;pcm.bits=f->bits;pcm.floating=f->floating;pcm.rate=pcm.frequency=f->rate;pcm.streaming=true;s.output=audio::open_output(s.pcm,s.device);}catch(const std::runtime_error&){(void)free_heap(memory,data,state);result=0x8889000fU;}
+                        if(trace_audio_open())std::fprintf(stderr,"[audio-open] kind=client rate=%u channels=%u open_ms=%.3f result=%#llx\n",static_cast<unsigned>(f->rate),static_cast<unsigned>(f->channels),
+                            elapsed_ms(output_start,std::chrono::steady_clock::now()),static_cast<unsigned long long>(result));
                         if(!result){s.data=data;s.capacity=static_cast<std::uint32_t>(frames);s.format=*f;s.flags=d(2);s.initialized=true;s.observed_frames=pcm.rendered_frames;s.session=std::move(session);s.session->streams.push_back(object->stream);
                             apply_stream_volume(s);trace_audio_event("initialize",&s,f->rate);update_session(s.session);
                             if(audio_stats_enabled())std::fprintf(stderr,"wasapi_init pid=%d stream=%p rate=%u channels=%u bits=%u flags=0x%x requested_hns=%llu period_hns=%llu capacity=%u\n",

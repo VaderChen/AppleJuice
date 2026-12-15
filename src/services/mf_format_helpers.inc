@@ -87,7 +87,7 @@ const auto init_video=[&](Object& item,const VideoHeader& header){
         const unsigned end=compression==6?56U:52U;
         require((size==40 || size>=end) && bitmap.size()>=end,invalid_media_type);
         extra=std::max<std::size_t>(size,end);
-    }
+    }else if(compression>2 && size>40)extra=40; // 壓縮格式的編碼器私有資料緊接 BITMAPINFOHEADER，biSize 涵蓋它
     Guid subtype{};
     if(header.subtype && *header.subtype!=Guid{})subtype=from_dshow(*header.subtype);
     else if(compression==0){
@@ -130,7 +130,7 @@ const auto init_video=[&](Object& item,const VideoHeader& header){
     }
     if(header.trailing && extra<bitmap.size()){
         std::vector<std::uint8_t> rest(bitmap.begin()+static_cast<std::ptrdiff_t>(extra),bitmap.end());
-        if(compression==0 && depth<=8){
+        if((compression==0 || compression==1 || compression==2) && depth<=8){ // BI_RGB、BI_RLE8、BI_RLE4 的色彩表
             const std::size_t entries=used?used:(std::size_t{1}<<depth);const auto bytes=std::min(rest.size(),entries*4)/4*4;
             if(bytes){Value value;value.type=0x1011;value.blob.assign(rest.begin(),rest.begin()+static_cast<std::ptrdiff_t>(bytes));set(item,key_palette,std::move(value));}
             rest.erase(rest.begin(),rest.begin()+static_cast<std::ptrdiff_t>(bytes));
@@ -293,20 +293,47 @@ const auto write_am=[&](std::uint64_t address,const Object& item,const Guid& req
     fmt_put(bytes,32,attribute_scalar(item,mf::MF_MT_FIXED_SIZE_SAMPLES)?1:0,4);fmt_put(bytes,36,attribute_scalar(item,mf::MF_MT_ALL_SAMPLES_INDEPENDENT)?0:1,4);
     fmt_put(bytes,40,attribute_scalar(item,mf::MF_MT_SAMPLE_SIZE),4);std::copy(type.begin(),type.end(),bytes.begin()+44);
     fmt_put(bytes,am_length,block.size(),4);fmt_put(bytes,am_format,pointer,x86_?4:8);memory.write(GuestAddress{address},bytes);};
-const auto read_am=[&](Object& item,std::uint64_t address){
-    require(address!=0,pointer_error);const auto bytes=data(address,am_size);Guid major{},subtype{},type{};
-    std::copy_n(bytes.begin(),16,major.begin());std::copy_n(bytes.begin()+16,16,subtype.begin());std::copy_n(bytes.begin()+44,16,type.begin());
-    const auto length=static_cast<std::uint32_t>(fmt_le(bytes,am_length,4));const auto pointer=fmt_le(bytes,am_format,x86_?4:8);const auto block=data(pointer,length);
+// AM_MEDIA_TYPE 的內容設定到媒體型別：MFInitMediaTypeFromAMMediaType 與 ASF 標頭解析（WM_MEDIA_TYPE）共用。
+// temporal 為 bTemporalCompression（true 表示樣本彼此相依）。
+const auto am_init=[&](Object& item,const Guid& major,const Guid& subtype,const Guid& type,bool fixed,bool temporal,std::uint32_t sample_size,std::span<const std::uint8_t> block){
     if(type==fmt_wave)init_wave(item,block);
     else if(type==fmt_video_info || type==fmt_video_info2)init_video(item,[&]{auto header=video_header_of(block,type==fmt_video_info?1:2);header.subtype=subtype;return header;}());
     else if(type==fmt_mpeg1 || type==fmt_mpeg2)init_mpeg(item,block,type==fmt_mpeg1?1:2,subtype);
     else if(type==fmt_mf_video)init_mf_video(item,block);
     else {set(item,mf::MF_MT_MAJOR_TYPE,valueguid(major));set(item,mf::MF_MT_SUBTYPE,valueguid(major==mf::MFMediaType_Video?from_dshow(subtype):subtype));
-        if(!block.empty()){Value value;value.type=0x1011;value.blob=block;set(item,mf::MF_MT_USER_DATA,std::move(value));}}
+        if(!block.empty()){Value value;value.type=0x1011;value.blob.assign(block.begin(),block.end());set(item,mf::MF_MT_USER_DATA,std::move(value));}}
     if(type==fmt_wave || type==fmt_video_info || type==fmt_video_info2 || type==fmt_mpeg1 || type==fmt_mpeg2 || type==fmt_mf_video)
         if(major!=Guid{})require(get(item,mf::MF_MT_MAJOR_TYPE,72).id==major,invalid_media_type);
-    set(item,mf::MF_MT_FIXED_SIZE_SAMPLES,value32(fmt_le(bytes,32,4)?1:0));set(item,mf::MF_MT_ALL_SAMPLES_INDEPENDENT,value32(fmt_le(bytes,36,4)?0:1));
-    put_nonzero(item,mf::MF_MT_SAMPLE_SIZE,fmt_le(bytes,40,4));if(type!=Guid{})set(item,key_am_format,valueguid(type));};
+    set(item,mf::MF_MT_FIXED_SIZE_SAMPLES,value32(fixed?1:0));set(item,mf::MF_MT_ALL_SAMPLES_INDEPENDENT,value32(temporal?0:1));
+    put_nonzero(item,mf::MF_MT_SAMPLE_SIZE,sample_size);if(type!=Guid{})set(item,key_am_format,valueguid(type));};
+const auto read_am=[&](Object& item,std::uint64_t address){
+    require(address!=0,pointer_error);const auto bytes=data(address,am_size);Guid major{},subtype{},type{};
+    std::copy_n(bytes.begin(),16,major.begin());std::copy_n(bytes.begin()+16,16,subtype.begin());std::copy_n(bytes.begin()+44,16,type.begin());
+    const auto length=static_cast<std::uint32_t>(fmt_le(bytes,am_length,4));const auto pointer=fmt_le(bytes,am_format,x86_?4:8);const auto block=data(pointer,length);
+    am_init(item,major,subtype,type,fmt_le(bytes,32,4)!=0,fmt_le(bytes,36,4)!=0,static_cast<std::uint32_t>(fmt_le(bytes,40,4)),block);};
+// 媒體型別 → WM_MEDIA_TYPE（格式區塊依 MF_MT_AM_FORMAT_TYPE 或主類型的預設格式）：ASF 設定檔產生標頭時與 wmvcore 共用 ASF 串流轉換。
+const auto am_media=[&](const Object& item){
+    // ASF 視訊只有 VIDEOINFOHEADER／VIDEOINFOHEADER2，音訊只有 WAVEFORMATEX；記錄了 MF_MT_AM_FORMAT_TYPE 時沿用。
+    Guid requested{};const auto* major=attribute(item,mf::MF_MT_MAJOR_TYPE);const auto* stored=attribute(item,key_am_format);
+    if(major && major->type==72 && major->id==mf::MFMediaType_Video)requested=stored && stored->type==72 && stored->id==fmt_video_info2?fmt_video_info2:fmt_video_info;
+    else if(major && major->type==72 && major->id==mf::MFMediaType_Audio)requested=fmt_wave;
+    auto [type,block]=am_block(item,requested);wm::MediaType out;out.major=get(item,mf::MF_MT_MAJOR_TYPE,72).id;
+    // 壓縮視訊的編碼器私有資料（MF_MT_USER_DATA）接在 BITMAPINFOHEADER 之後：ASF 的 Format Data 即整段，biSize 要涵蓋它
+    // （讀取端以 biSize-40 取私有資料）。BI_RGB／BI_BITFIELDS 之後的遮罩與調色盤不計入 biSize；有調色盤時私有資料接在
+    // 調色盤之後，biSize 不調整（色彩表必須位於 bmiHeader+biSize）。
+    if((requested==fmt_video_info || requested==fmt_video_info2) && !attribute(item,key_palette)){
+        const std::size_t base=requested==fmt_video_info2?72U:48U;
+        if(block.size()>=base+40U){
+            std::uint32_t compression=0;for(unsigned n=0;n<4;++n)compression|=std::uint32_t{block[base+16+n]}<<(8*n);
+            if(compression!=0U && compression!=1U && compression!=2U && compression!=3U && compression!=6U){
+                const auto size=static_cast<std::uint32_t>(block.size()-base);
+                for(unsigned n=0;n<4;++n)block[base+n]=static_cast<std::uint8_t>(size>>(n*8));
+            }
+        }
+    }
+    out.subtype=out.major==mf::MFMediaType_Video?to_dshow(subtype_of(item)):subtype_of(item);
+    out.fixed=attribute_scalar(item,mf::MF_MT_FIXED_SIZE_SAMPLES)!=0;out.temporal=attribute_scalar(item,mf::MF_MT_ALL_SAMPLES_INDEPENDENT)==0;
+    out.sample_size=static_cast<std::uint32_t>(attribute_scalar(item,mf::MF_MT_SAMPLE_SIZE));out.format_type=type;out.format=block;return out;};
 const auto free_am=[&](std::uint64_t address){
     if(!address)return;const auto pointer=memory.load(GuestAddress{address+am_format},x86_?32:64);
     if(pointer){gui_.task_allocations.erase(pointer);(void)free_heap(memory,pointer,state);}

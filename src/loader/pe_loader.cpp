@@ -307,7 +307,7 @@ bool load_config_heap_hint(std::uint64_t offset,std::uint64_t size,unsigned poin
         if(field+pointer_bytes<=size && offset>=field && offset<field+pointer_bytes)return true;
     return false;
 }
-void load_config32(const Image& image,Directory dir,std::uint64_t base,RuntimeImage& runtime,bool guarded){
+void load_config32(const Image& image,Directory dir,std::uint64_t base,RuntimeImage& runtime,bool guarded,PeMetadata& metadata){
     if(!dir.rva){if(guarded)reject("PE32 GuardCF 缺少 Load Config");return;}
     if(dir.size<4)reject("PE32 Load Config 標頭截斷");
     const auto size=image.integer(dir.rva,4);
@@ -321,9 +321,11 @@ void load_config32(const Image& image,Directory dir,std::uint64_t base,RuntimeIm
     if(!cfg && (guard_flags&~UINT64_C(0x100)))reject("PE32 GuardFlags 缺少完整 CFG 結構");
     if(cfg && value(76))reject("PE32 不提供 AMD64 CFG dispatch ABI");
     runtime.guard_cf=cfg;
+    // ProcessAffinityMask（offset 48）：Windows 建立程序時套用為程序 affinity（見 apply_image_process_affinity）。
+    metadata.image_process_affinity=value(48);
     constexpr std::array pointers{60U,72U,76U,184U,188U};
     for(std::uint64_t offset=12;offset<std::max<std::uint64_t>(size,dir.size);++offset){
-        bool accepted=load_config_heap_hint(offset,size,4);
+        bool accepted=load_config_heap_hint(offset,size,4) || (offset>=48 && offset<52 && size>=52);
         for(auto field:pointers)if(field+4<=size && offset>=field && offset<field+4)accepted=true;
         if(cfg && ((offset>=80 && offset<92) || (offset>=104 && offset<120)))accepted=true;
         for(auto field:{64U,68U,88U,160U})if(field+4<=size && offset>=field && offset<field+4)accepted=true;
@@ -376,7 +378,7 @@ void load_config32(const Image& image,Directory dir,std::uint64_t base,RuntimeIm
         for(std::uint64_t n=0;n<range_size;n+=8)image.check(image.integer(ranges+n,4),image.integer(ranges+n+4,4));
     }
 }
-void load_config(const Image& image, Directory dir, std::uint64_t base, RuntimeImage& runtime, bool guarded) {
+void load_config(const Image& image, Directory dir, std::uint64_t base, RuntimeImage& runtime, bool guarded, PeMetadata& metadata) {
     if (!dir.rva) { if(guarded)reject("GuardCF 缺少 Load Config");return; }
     if (dir.size < 4) reject("Load Config 標頭截斷");
     const auto size = image.integer(dir.rva, 4);
@@ -391,6 +393,8 @@ void load_config(const Image& image, Directory dir, std::uint64_t base, RuntimeI
     if(cfg && ((guard_flags&0x500)!=0x500 || (guard_flags&~UINT64_C(0x10c17d00))))reject("尚未支援此 GuardCF policy");
     if((guard_flags&0x800000U) && (!cfg || size<304))reject("XFG Load Config 缺少完整的相容入口");
     runtime.guard_cf=cfg;
+    // ProcessAffinityMask（offset 64，pointer-sized）：同 PE32，程序啟動時套用。
+    if(size>=72)metadata.image_process_affinity=image.integer(std::uint64_t{dir.rva}+64,8);
     if(size>=230){
         const auto offset=image.integer(std::uint64_t{dir.rva}+224,4),section=image.integer(std::uint64_t{dir.rva}+228,2);
         if(section || offset){
@@ -402,7 +406,7 @@ void load_config(const Image& image, Directory dir, std::uint64_t base, RuntimeI
     }
     constexpr std::array pointer_offsets{88U, 112U, 120U, 256U, 280U, 288U, 296U, 304U, 312U};
     for (std::uint64_t offset = 12; offset < dir.size; ++offset) {
-        bool accepted = load_config_heap_hint(offset,size,8);
+        bool accepted = load_config_heap_hint(offset,size,8) || (offset>=64 && offset<72 && size>=72);
         for (const auto pointer : pointer_offsets) if (offset >= pointer && offset < pointer + 8 && pointer + 8 <= size) accepted = true;
         if (offset>=224 && offset<230 && size>=230)accepted=true;
         if (offset >= 144 && offset < 148 && size >= 148) accepted = true;
@@ -803,8 +807,8 @@ ParsedPeImage parse_pe_image_impl(std::span<const std::uint8_t> bytes, std::opti
     resources(image,directories[2]);
     debug_directory(file,image,directories[6]);
     relocation(image,directories[5],base-preferred,parsed.metadata);
-    if(x86)load_config32(image,directories[10],base,runtime,bool(file.u16(opt+70)&0x4000));
-    else load_config(image,directories[10],base,runtime,bool(file.u16(opt+70)&0x4000));
+    if(x86)load_config32(image,directories[10],base,runtime,bool(file.u16(opt+70)&0x4000),parsed.metadata);
+    else load_config(image,directories[10],base,runtime,bool(file.u16(opt+70)&0x4000),parsed.metadata);
     std::set<std::uint32_t> protected_delay_pages;
     if(runtime.guard_cf && !delay_tables.empty()){
         // 保留原始 helper thunk 與 metadata；由客體 delay helper 透過
@@ -845,7 +849,10 @@ ParsedPeImage parse_pe_image_impl(std::span<const std::uint8_t> bytes, std::opti
             image.executable(begin,end-begin,"RUNTIME_FUNCTION 不在 executable section");
             const auto header = image.integer(unwind, 1), count_codes = image.integer(unwind + 2, 1);
             if((unwind&1U) || ((unwind&2U) && (header>>3)))reject("UNWIND_INFO 未對齊");
-            if (((header & 7) != 1 && (header & 7) != 2) || (header >> 3) > 7 || ((header & 32) && (header & 24))) reject("尚未支援此 UNWIND_INFO 版本或旗標");
+            // Windows 載入器不解析 UNWIND_INFO，只在查詢／展開時讀當下的內容。加殼映像的 xdata 落在只有虛擬大小、檔案資料
+            // 不涵蓋的 section（載入時全為零，執行期才解開；《MONSTER HUNTER RISE》53 萬筆都是），不能在載入時拒絕整個映像。
+            // 內容不合法的紀錄略過載入時的範圍核對；執行期展開（windows_unwind.cpp）照舊以當下內容驗證版本與旗標。
+            if (((header & 7) != 1 && (header & 7) != 2) || (header >> 3) > 7 || ((header & 32) && (header & 24))) continue;
             const auto slots=(header>>3)?((count_codes + 1) & ~UINT64_C(1)):count_codes;
             image.check(unwind + 4, slots * 2);
             const auto tail = unwind + 4 + slots * 2;

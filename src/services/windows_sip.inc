@@ -62,6 +62,60 @@ std::vector<std::uint8_t> spc_pe_image_data(){
     std::vector<std::uint8_t> value{0x30,0x25,0x03,0x01,0x00,0xa0,0x20,0xa2,0x1e,0x80,0x1c};
     for(const char c:std::string_view("<<<Obsolete>>>")){value.push_back(0);value.push_back(static_cast<std::uint8_t>(c));}return value;
 }
+std::vector<std::uint8_t> sip_der(std::uint8_t tag,std::span<const std::uint8_t> content){
+    std::vector<std::uint8_t> out{tag};const auto size=content.size();
+    if(size<0x80)out.push_back(static_cast<std::uint8_t>(size));
+    else{std::array<std::uint8_t,8> digits{};unsigned count=0;for(auto rest=size;rest;rest>>=8)digits[count++]=static_cast<std::uint8_t>(rest);
+        out.push_back(static_cast<std::uint8_t>(0x80U|count));while(count)out.push_back(digits[--count]);}
+    out.insert(out.end(),content.begin(),content.end());return out;
+}
+// 附頁面雜湊的 SpcPeImageData：file 為 SpcLink [1] moniker（SpcSerializedObject，classId a6b586d5-b4a1-2466-ae05-a217da8e60d6），
+// serializedData 為 SET { SEQUENCE { OID, SET { OCTET STRING 頁面雜湊表 } } }；SHA-1 用 1.3.6.1.4.1.311.2.3.1、其他演算法用 .2（SHA-256）。
+// 頁面雜湊表（每頁 4 KiB）：第一筆位移 0、雜湊檔頭（略過 CheckSum 與憑證表目錄項，補零到一頁）；接著依區段表順序，每個區段的原始資料
+// 每頁一筆 {檔案位移, 雜湊}（最後一頁補零）；結尾一筆 {最後區段結束位移, 全零雜湊}。不是合法的 PE 時回空值（改用不含頁面雜湊的格式）。
+std::optional<std::vector<std::uint8_t>> spc_pe_image_data_with_page_hashes(std::span<const std::uint8_t> image,bool sha1){
+    constexpr std::size_t page=4096;
+    const auto u16=[&](std::size_t at)->std::uint32_t{return at+2<=image.size()?static_cast<std::uint32_t>(image[at]|image[at+1]<<8):UINT32_MAX;};
+    const auto u32=[&](std::size_t at)->std::uint64_t{return at+4<=image.size()?static_cast<std::uint64_t>(image[at])|static_cast<std::uint64_t>(image[at+1])<<8|
+        static_cast<std::uint64_t>(image[at+2])<<16|static_cast<std::uint64_t>(image[at+3])<<24:UINT64_MAX;};
+    if(image.size()<0x40 || image[0]!='M' || image[1]!='Z')return std::nullopt;
+    const auto pe=u32(0x3c);if(pe==UINT64_MAX || pe>image.size() || u32(pe)!=0x4550)return std::nullopt;
+    const auto sections=u16(pe+6),optional_size=u16(pe+20),magic=u16(pe+24);
+    if(sections==UINT32_MAX || !sections || optional_size==UINT32_MAX || (magic!=0x10b && magic!=0x20b))return std::nullopt;
+    const std::size_t wide=magic==0x20b?16:0;const auto headers=u32(pe+84);
+    const std::size_t table=pe+24+optional_size;
+    if(headers==UINT64_MAX || headers>page || headers>image.size() || headers<pe+160+wide || table+std::size_t{sections}*40>image.size())return std::nullopt;
+    const std::string digest_name=sha1?"SHA1":"SHA256";
+    std::vector<std::uint8_t> zeros(page,0),hashes;
+    // 每頁補零到 target：區段頁為整頁；檔頭頁略過 CheckSum 與憑證表目錄項（12 位元組），只補到 page-12（與 Authenticode／CI 相同）。
+    const auto add=[&](std::uint64_t offset,const std::vector<std::span<const std::uint8_t>>& parts,std::size_t target){
+        for(unsigned i=0;i<4;++i)hashes.push_back(static_cast<std::uint8_t>(offset>>(8*i)));
+        CryptoHash hash(digest_name,false,{});std::size_t total=0;for(const auto part:parts){hash.update(part);total+=part.size();}
+        if(total<target)hash.update(std::span<const std::uint8_t>(zeros).first(target-total));
+        const auto digest=hash.digest();hashes.insert(hashes.end(),digest.begin(),digest.end());};
+    add(0,{image.first(pe+88),image.subspan(pe+92,60+wide),image.subspan(pe+160+wide,headers-(pe+160+wide))},page-12);
+    std::uint64_t last=0;
+    for(std::size_t i=0;i<sections;++i){
+        const auto entry=table+i*40;const auto raw_size=u32(entry+16),raw_offset=u32(entry+20);
+        if(!raw_size)continue;
+        if(raw_offset>image.size() || raw_size>image.size()-raw_offset)return std::nullopt;
+        for(std::uint64_t at=0;at<raw_size;at+=page){
+            const auto length=static_cast<std::size_t>(std::min<std::uint64_t>(page,raw_size-at));
+            add(raw_offset+at,{image.subspan(static_cast<std::size_t>(raw_offset+at),length)},page);
+        }
+        last=raw_offset+raw_size;
+    }
+    for(unsigned i=0;i<4;++i)hashes.push_back(static_cast<std::uint8_t>(last>>(8*i)));
+    hashes.insert(hashes.end(),sha1?20:32,0);
+    static constexpr std::array<std::uint8_t,12> oid_v1{0x06,0x0a,0x2b,0x06,0x01,0x04,0x01,0x82,0x37,0x02,0x03,0x01};
+    auto oid=std::vector<std::uint8_t>(oid_v1.begin(),oid_v1.end());if(!sha1)oid.back()=0x02;
+    auto attribute=oid;const auto values=sip_der(0x31,sip_der(0x04,hashes));attribute.insert(attribute.end(),values.begin(),values.end());
+    const auto serialized=sip_der(0x04,sip_der(0x31,sip_der(0x30,attribute)));
+    static constexpr std::array<std::uint8_t,16> class_id{0xa6,0xb5,0x86,0xd5,0xb4,0xa1,0x24,0x66,0xae,0x05,0xa2,0x17,0xda,0x8e,0x60,0xd6};
+    auto moniker=sip_der(0x04,class_id);moniker.insert(moniker.end(),serialized.begin(),serialized.end());
+    std::vector<std::uint8_t> body{0x03,0x01,0x00};const auto file=sip_der(0xa0,sip_der(0xa1,moniker));body.insert(body.end(),file.begin(),file.end());
+    return sip_der(0x30,body);
+}
 }
 std::vector<std::uint8_t> WindowsServices::trust_file_contents(GuestMemory& memory,std::uint64_t handle,std::uint64_t path){
     std::shared_ptr<HostFile> native;std::shared_ptr<const std::vector<std::uint8_t>> snapshot;
@@ -256,7 +310,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_sip(GuestState& state,Guest
             // (SubjectInfo, pcbIndirectData, pIndirectData)：以 SubjectInfo 的 DigestAlgorithm 計算 PE 映像雜湊；pIndirectData 為 NULL 時只回報大小。
             require(arg(1),87);const auto oid_at=load(info,x86_?32:56,bits);require(oid_at,87);const auto oid=read_ansi(memory,oid_at,128);
             const auto algorithm=sip_digest_name(oid);if(!algorithm)return finish(false,bad_algorithm);
-            const auto digest=catalog_file_hash(subject_bytes(info),*algorithm);const auto value=spc_pe_image_data();const std::string data_oid="1.3.6.1.4.1.311.2.1.15";
+            // SIP_SUBJECTINFO.dwFlags：SPC_INC_PE_PAGE_HASHES_FLAG（0x100）附頁面雜湊、SPC_EXC_PE_PAGE_HASHES_FLAG（0x10）不附；
+            // 兩者都沒有時依 WintrustSetDefaultIncludePEPageHashes 的程序預設。
+            const auto subject_flags=static_cast<std::uint32_t>(load(info,x86_?44:80));
+            const bool page_hashes=(subject_flags&0x100U)?true:(subject_flags&0x10U)?false:wintrust_page_hashes_default_;
+            const auto image=subject_bytes(info);const auto digest=catalog_file_hash(image,*algorithm);
+            std::vector<std::uint8_t> value;
+            if(page_hashes)if(auto with_pages=spc_pe_image_data_with_page_hashes(image,*algorithm=="SHA1"))value=std::move(*with_pages);
+            if(value.empty())value=spc_pe_image_data();const std::string data_oid="1.3.6.1.4.1.311.2.1.15";
             const auto align=[](std::size_t value){return (value+7)&~std::size_t{7};};
             const std::size_t data_oid_at=struct_size,digest_oid_at=align(data_oid_at+data_oid.size()+1),value_at=align(digest_oid_at+oid.size()+1),digest_at=align(value_at+value.size());
             const auto required=static_cast<std::uint32_t>(digest_at+digest.size());

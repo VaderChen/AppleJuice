@@ -7,6 +7,7 @@
 #include "x64arm/unicode.hpp"
 #include "service_callback_task.hpp"
 #include "windows_geo_data.hpp"
+#include "dialing_codes.hpp"
 #include <unicode/ucal.h>
 #include <unicode/ucurr.h>
 #include <unicode/uenum.h>
@@ -116,7 +117,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_geo(GuestState& state,Guest
         const auto value=[](std::optional<std::u16string> text){return text?std::pair<std::uint32_t,std::u16string>{0,std::move(*text)}:std::pair<std::uint32_t,std::u16string>{87,{}};};
         switch(type){
         case 1:if(extended || geo::region(entry))co_return none(87);co_return value(decimal(entry.id));                 // GEO_NATION
-        case 2:case 3:case 11:case 14:co_return none(50);                                                              // 經緯度、官方語言、電話碼
+        case 2:case 3:case 11:co_return none(50);                                                                      // 經緯度、官方語言（GEO_OFFICIALLANGUAGES）
+        case 14:{const auto calling=geo::calling_code(entry.code);if(!calling)co_return none(87);co_return value(decimal(*calling));} // GEO_DIALINGCODE（ITU-T E.164）
         case 4:co_return value(widen(entry.code));                                                                     // GEO_ISO2
         case 5:co_return value(iso3(entry));                                                                           // GEO_ISO3
         case 6:if(extended)co_return none(87);co_return value(language_tag(entry));                                    // GEO_RFC1766

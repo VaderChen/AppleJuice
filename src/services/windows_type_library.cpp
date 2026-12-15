@@ -3,6 +3,7 @@
 #include "x64arm/registry_store.hpp"
 #include "x64arm/unicode.hpp"
 #include "type_library_guest.hpp"
+#include "type_library_write.hpp"
 #include "service_callback_task.hpp"
 #include "windows_locale_data.hpp"
 #include "x64arm/pe_loader.hpp"
@@ -14,6 +15,11 @@
 namespace x64arm {
 bool TypeLibraryView::operator==(const TypeLibraryView& other)const{
     return path==other.path && library==other.library && index==other.index && references==other.references && modules==other.modules &&
+        (data && other.data?*data==*other.data:!data && !other.data);
+}
+bool TypeLibraryBridge::Builder::operator==(const Builder& other)const{
+    return file==other.file && view==other.view && references==other.references && next_reference==other.next_reference &&
+        next_external==other.next_external && dirty==other.dirty && types==other.types && externals==other.externals &&
         (data && other.data?*data==*other.data:!data && !other.data);
 }
 namespace {
@@ -95,7 +101,31 @@ std::span<const WindowsServiceDescriptor> type_library_service_descriptors(){
         {"internal-type-compiler","Bind",7},{"internal-type-compiler","BindType",5},
         {"oleaut32.dll","LoadTypeLib",2},{"oleaut32.dll","LoadRegTypeLib",5},{"oleaut32.dll","LoadTypeLibEx",3},
         {"oleaut32.dll","UnRegisterTypeLib",5},{"oleaut32.dll","RegisterTypeLib",3},
-        {"oleaut32.dll","UnRegisterTypeLibForUser",5},{"oleaut32.dll","RegisterTypeLibForUser",3},{"oleaut32.dll","QueryPathOfRegTypeLib",5},
+        {"oleaut32.dll","UnRegisterTypeLibForUser",5},{"oleaut32.dll","RegisterTypeLibForUser",3},{"oleaut32.dll","QueryPathOfRegTypeLib",5},{"oleaut32.dll","CreateDispTypeInfo",3,0,0,0x2},
+        {"oleaut32.dll","GetRecordInfoFromTypeInfo",2},{"oleaut32.dll","GetRecordInfoFromGuids",6,0,0,0xe},
+        {"oleaut32.dll","CreateTypeLib",3,0,0,0x1},{"oleaut32.dll","CreateTypeLib2",3,0,0,0x1},
+        // ICreateTypeLib2 與 ICreateTypeInfo2 的 vtable 順序（windows_create_type_library.inc）。
+        {"internal-create-type-library","QueryInterface",3},{"internal-create-type-library","AddRef",1},{"internal-create-type-library","Release",1},
+        {"internal-create-type-library","CreateTypeInfo",4,0,0,0x4},{"internal-create-type-library","SetName",2},{"internal-create-type-library","SetVersion",3,0,0,0x6},
+        {"internal-create-type-library","SetGuid",2},{"internal-create-type-library","SetDocString",2},{"internal-create-type-library","SetHelpFileName",2},
+        {"internal-create-type-library","SetHelpContext",2,0,0,0x2},{"internal-create-type-library","SetLcid",2,0,0,0x2},{"internal-create-type-library","SetLibFlags",2,0,0,0x2},
+        {"internal-create-type-library","SaveAllChanges",1},{"internal-create-type-library","DeleteTypeInfo",2},{"internal-create-type-library","SetCustData",3},
+        {"internal-create-type-library","SetHelpStringContext",2,0,0,0x2},{"internal-create-type-library","SetHelpStringDll",2},
+        {"internal-create-type-info","QueryInterface",3},{"internal-create-type-info","AddRef",1},{"internal-create-type-info","Release",1},
+        {"internal-create-type-info","SetGuid",2},{"internal-create-type-info","SetTypeFlags",2,0,0,0x2},{"internal-create-type-info","SetDocString",2},
+        {"internal-create-type-info","SetHelpContext",2,0,0,0x2},{"internal-create-type-info","SetVersion",3,0,0,0x6},{"internal-create-type-info","AddRefTypeInfo",3},
+        {"internal-create-type-info","AddFuncDesc",3,0,0,0x2},{"internal-create-type-info","AddImplType",3,0,0,0x6},{"internal-create-type-info","SetImplTypeFlags",3,0,0,0x6},
+        {"internal-create-type-info","SetAlignment",2,0,0,0x2},{"internal-create-type-info","SetSchema",2},{"internal-create-type-info","AddVarDesc",3,0,0,0x2},
+        {"internal-create-type-info","SetFuncAndParamNames",4,0,0,0xa},{"internal-create-type-info","SetVarName",3,0,0,0x2},{"internal-create-type-info","SetTypeDescAlias",2},
+        {"internal-create-type-info","DefineFuncAsDllEntry",4,0,0,0x2},{"internal-create-type-info","SetFuncDocString",3,0,0,0x2},{"internal-create-type-info","SetVarDocString",3,0,0,0x2},
+        {"internal-create-type-info","SetFuncHelpContext",3,0,0,0x6},{"internal-create-type-info","SetVarHelpContext",3,0,0,0x6},{"internal-create-type-info","SetMops",3,0,0,0x2},
+        {"internal-create-type-info","SetTypeIdldesc",2},{"internal-create-type-info","LayOut",1},
+        {"internal-create-type-info","DeleteFuncDesc",2,0,0,0x2},{"internal-create-type-info","DeleteFuncDescByMemId",3,0,0,0x6},{"internal-create-type-info","DeleteVarDesc",2,0,0,0x2},
+        {"internal-create-type-info","DeleteVarDescByMemId",2,0,0,0x2},{"internal-create-type-info","DeleteImplType",2,0,0,0x2},{"internal-create-type-info","SetCustData",3},
+        {"internal-create-type-info","SetFuncCustData",4,0,0,0x2},{"internal-create-type-info","SetParamCustData",5,0,0,0x6},{"internal-create-type-info","SetVarCustData",4,0,0,0x2},
+        {"internal-create-type-info","SetImplTypeCustData",4,0,0,0x2},{"internal-create-type-info","SetHelpStringContext",2,0,0,0x2},
+        {"internal-create-type-info","SetFuncHelpStringContext",3,0,0,0x6},{"internal-create-type-info","SetVarHelpStringContext",3,0,0,0x6},
+        {"internal-create-type-info","Invalidate",1},{"internal-create-type-info","SetName",2},
         {"internal-type-library","QueryInterface",3},{"internal-type-library","AddRef",1},{"internal-type-library","Release",1},
         {"internal-type-library","GetTypeInfoCount",1},{"internal-type-library","GetTypeInfo",3},{"internal-type-library","GetTypeInfoType",3},
         {"internal-type-library","GetTypeInfoOfGuid",3},{"internal-type-library","GetLibAttr",2},{"internal-type-library","GetTypeComp",2},
@@ -106,8 +136,40 @@ std::span<const WindowsServiceDescriptor> type_library_service_descriptors(){
         {"internal-type-info","GetIDsOfNames",4},{"internal-type-info","Invoke",8},{"internal-type-info","GetDocumentation",6},
         {"internal-type-info","GetDllEntry",6},{"internal-type-info","GetRefTypeInfo",3},{"internal-type-info","AddressOfMember",4},
         {"internal-type-info","CreateInstance",4},{"internal-type-info","GetMops",3},{"internal-type-info","GetContainingTypeLib",3},
-        {"internal-type-info","ReleaseTypeAttr",2},{"internal-type-info","ReleaseFuncDesc",2},{"internal-type-info","ReleaseVarDesc",2}
+        {"internal-type-info","ReleaseTypeAttr",2},{"internal-type-info","ReleaseFuncDesc",2},{"internal-type-info","ReleaseVarDesc",2},
+        // IRecordInfo 的 vtable 順序。
+        {"internal-record-info","QueryInterface",3},{"internal-record-info","AddRef",1},{"internal-record-info","Release",1},
+        {"internal-record-info","RecordInit",2},{"internal-record-info","RecordClear",2},{"internal-record-info","RecordCopy",3},
+        {"internal-record-info","GetGuid",2},{"internal-record-info","GetName",2},{"internal-record-info","GetSize",2},{"internal-record-info","GetTypeInfo",2},
+        {"internal-record-info","GetField",4},{"internal-record-info","GetFieldNoCopy",5},{"internal-record-info","PutField",5,0,0,0x2},
+        {"internal-record-info","PutFieldNoCopy",5,0,0,0x2},{"internal-record-info","GetFieldNames",3},{"internal-record-info","IsMatchingType",2},
+        {"internal-record-info","RecordCreate",1},{"internal-record-info","RecordCreateCopy",3},{"internal-record-info","RecordDestroy",2}
     };return table;
+}
+namespace {
+// 型別庫 COM 物件所需的宿主資源；由成員函式以 lambda 提供，讓磁碟載入與 CreateDispTypeInfo 共用同一建立流程。
+struct TypeLibraryHost {
+    std::function<std::uint64_t(std::size_t)> table_memory; // 常駐 vtable 表；空間不足丟例外
+    std::function<std::uint64_t(const WindowsServiceDescriptor&)> entry;
+    std::function<std::uint64_t(std::size_t)> heap;
+    std::function<void(std::uint64_t)> release;
+};
+std::uint64_t adopt_type_library(TypeLibraryBridge& bridge,GuestMemory& memory,unsigned unit,const TypeLibraryHost& host,
+    std::shared_ptr<const typelib::Library> data,std::string key,std::vector<std::string> aliases){
+    const auto bits=static_cast<std::uint8_t>(unit*8);
+    const auto table=[&](std::string_view family,std::uint64_t& target,unsigned count){
+        if(target)return;const auto at=host.table_memory(std::size_t{count}*unit);unsigned index{};
+        for(const auto& d:type_library_service_descriptors())if(d.family==family)memory.store(GuestAddress{at+unit*index++},bits,host.entry(d));
+        target=at;
+    };
+    table("internal-type-library",bridge.library_table,13);table("internal-type-info",bridge.info_table,22);table("internal-type-compiler",bridge.compiler_table,5);
+    table("internal-record-info",bridge.record_table,19);
+    if(bridge.views.size()>=4096)failure(nomemory);const auto object=host.heap(unit);if(!object)failure(nomemory);
+    try{auto paths=bridge.loaded_paths;for(auto& alias:aliases)paths.emplace(std::move(alias),object);
+        memory.store(GuestAddress{object},bits,bridge.library_table);bridge.views.emplace(object,TypeLibraryView{std::move(data),std::move(key),object,-1,1});bridge.loaded_paths.swap(paths);}
+    catch(...){host.release(object);throw;}
+    return object;
+}
 }
 std::uint64_t WindowsServices::load_type_library(GuestState& state,GuestMemory& memory,std::u16string_view requested){
     auto& bridge=runtime_.type_libraries;if(requested.empty())failure(invalid);
@@ -141,19 +203,11 @@ std::uint64_t WindowsServices::load_type_library(GuestState& state,GuestMemory& 
     auto data=std::make_shared<typelib::Library>(typelib::read(bytes));
     // 描述中的 instance offset 及 vtable offset 目前沿用磁碟 ABI；禁止靜默提供錯誤跨架構資料。
     if(data->system!=(x86_?1:3))failure(typelib::unsupported_format);
-    const unsigned unit=x86_?4:8;const auto bits=static_cast<std::uint8_t>(unit*8);
-    const auto table=[&](std::string_view family,std::uint64_t& target,unsigned count){
-        if(target)return;if(runtime_.arena_next+count*unit>1024U*1024U)failure(nomemory);
-        const auto at=runtime_allocate(memory,{},count*unit);unsigned index{};
-        for(const auto& d:type_library_service_descriptors())if(d.family==family)memory.store(GuestAddress{at+unit*index++},bits,resolve(d.family,d.symbol).value);
-        target=at;
-    };
-    table("internal-type-library",bridge.library_table,13);table("internal-type-info",bridge.info_table,22);table("internal-type-compiler",bridge.compiler_table,5);
-    if(bridge.views.size()>=4096)failure(nomemory);const auto object=allocate_heap(memory,unit);if(!object)failure(nomemory);
-    try{auto paths=bridge.loaded_paths;paths.emplace(requested_key,object);paths.emplace(key,object);
-        memory.store(GuestAddress{object},bits,bridge.library_table);bridge.views.emplace(object,TypeLibraryView{std::move(data),key,object,-1,1});bridge.loaded_paths.swap(paths);}
-    catch(...){(void)free_heap(memory,object,state);throw;}
-    return object;
+    const TypeLibraryHost host{
+        [&](std::size_t size){if(runtime_.arena_next+size>1024U*1024U)failure(nomemory);return runtime_allocate(memory,{},size);},
+        [&](const WindowsServiceDescriptor& d){return resolve(d.family,d.symbol).value;},
+        [&](std::size_t size){return allocate_heap(memory,size);},[&](std::uint64_t at){(void)free_heap(memory,at,state);}};
+    return adopt_type_library(bridge,memory,x86_?4U:8U,host,std::move(data),key,{requested_key,key});
 }
 namespace {
 void dispatch_function(typelib::Function& function){
@@ -168,6 +222,67 @@ void dispatch_function(typelib::Function& function){
                 if(!(parameter.flags&12U))return false;
                 if((parameter.flags&16U) && function.optional_parameters>0)--function.optional_parameters;return true;
             });
+}
+// 雙重介面 GetFuncDesc 為繼承自其他程式庫的函式加在檢視上的外部參考從這裡編號，與建立中程式庫（CreateTypeLib）的 0x80000001 起編號錯開。
+constexpr std::uint32_t mapped_reference_base=0xc0000001U;
+// CreateTypeLib／CreateTypeLib2：檢視（ITypeLib／ITypeInfo）→ 所屬的建立中程式庫（windows_create_type_library.inc）。
+std::pair<std::uint64_t,TypeLibraryBridge::Builder*> type_library_builder(TypeLibraryBridge& bridge,std::uint64_t object){
+    const auto v=bridge.views.find(object);if(v==bridge.views.end())return {0,nullptr};
+    const auto library_view=v->second.index<0?object:v->second.library;
+    for(auto& [address,b]:bridge.builders)if(b.view==library_view)return {address,&b};
+    return {0,nullptr};
+}
+// 把建立中程式庫的模型同步到它的檢視（雙重介面依 type_library_info 的規則轉換）；removed 為剛刪除的型別索引（其後的檢視索引減一）。
+// 雙重介面的函式在 AddFuncDesc／SetTypeFlags 已核對 FRETVAL；仍無法轉成分派形式時保留原參數，不讓整次同步失敗。
+void sync_type_library_builder(TypeLibraryBridge& bridge,TypeLibraryBridge::Builder& b,std::optional<std::size_t> removed){
+    if(!b.dirty && !removed)return;
+    const auto snapshot=std::make_shared<const typelib::Library>(*b.data);
+    std::shared_ptr<const typelib::Library> dispatch_variant,native_variant;
+    if(std::any_of(snapshot->types.begin(),snapshot->types.end(),[](const auto& t){return t.kind==4 && (t.flags&0x40U);})){
+        for(const bool native:{false,true}){
+            auto copy=std::make_shared<typelib::Library>(*snapshot);
+            for(auto& t:copy->types){
+                if(t.kind!=4 || !(t.flags&0x40U))continue;
+                if(native){t.kind=3;continue;}
+                for(auto& f:t.functions){auto converted=f;try{dispatch_function(converted);f=std::move(converted);}catch(const typelib::Error&){f.kind=4;f.vtable_offset=0;}}
+            }
+            (native?native_variant:dispatch_variant)=std::move(copy);
+        }
+    }
+    // 檢視上由 GetFuncDesc 加入的外部參考（mapped_reference_base 起）帶到新快照，先前傳出的 FUNCDESC 中的 hreftype 仍可解析。
+    const auto carried=[](const std::shared_ptr<const typelib::Library>& previous,const std::shared_ptr<const typelib::Library>& fresh)->std::shared_ptr<const typelib::Library>{
+        if(!previous)return fresh;
+        std::vector<const typelib::ExternalReference*> extra;
+        for(const auto& e:previous->external_references)
+            if(e.reference>=mapped_reference_base && e.import_index<previous->imports.size() &&
+               std::none_of(fresh->external_references.begin(),fresh->external_references.end(),[&](const auto& f){return f.reference==e.reference;}))extra.push_back(&e);
+        if(extra.empty())return fresh;
+        auto copy=std::make_shared<typelib::Library>(*fresh);
+        for(const auto* e:extra){
+            const auto& source=previous->imports[e->import_index];
+            const auto found=std::find_if(copy->imports.begin(),copy->imports.end(),[&](const auto& i){return i.guid==source.guid && i.major==source.major && i.minor==source.minor && i.lcid==source.lcid;});
+            std::uint32_t index{};
+            if(found==copy->imports.end()){index=static_cast<std::uint32_t>(copy->imports.size());copy->imports.push_back(source);}
+            else index=static_cast<std::uint32_t>(found-copy->imports.begin());
+            auto entry=*e;entry.import_index=index;copy->external_references.push_back(std::move(entry));
+        }
+        return copy;
+    };
+    for(auto& [pointer,v]:bridge.views){
+        if(pointer==b.view){v.data=snapshot;continue;}
+        if(v.library!=b.view || v.index<0)continue;
+        auto position=static_cast<std::size_t>(v.index);
+        const bool native=v.data && position<v.data->types.size() && v.data->types[position].kind==3 && (v.data->types[position].flags&0x40U);
+        if(removed && position>*removed)v.index=static_cast<std::int32_t>(--position);
+        if(position>=snapshot->types.size())continue;
+        const auto& selected=snapshot->types[position];
+        v.data=carried(v.data,selected.kind==4 && (selected.flags&0x40U)?(native?native_variant:dispatch_variant):snapshot);
+    }
+    b.dirty=false;
+}
+// 直接讀取檢視資料的入口（RegisterTypeLib、IRecordInfo、記錄配置）先把所屬建立中程式庫的修改同步過來。
+void sync_type_library_view(TypeLibraryBridge& bridge,std::uint64_t object){
+    if(const auto owner=type_library_builder(bridge,object).second)sync_type_library_builder(bridge,*owner,std::nullopt);
 }
 }
 
@@ -287,6 +402,76 @@ std::u16string WindowsServices::registered_type_library(const WindowsGuid& guid,
     }
     failure(notregistered);
 }
+std::optional<RecordLayout> WindowsServices::record_layout(GuestState& state,GuestMemory& memory,std::uint64_t record_info){
+    auto& bridge=runtime_.type_libraries;const auto found=bridge.records.find(record_info);if(found==bridge.records.end())return std::nullopt;
+    const unsigned unit=x86_?4U:8U,variant_bytes=x86_?16U:24U;
+    ReferenceLeases leases{{},[&](std::uint64_t owner){(void)release_type_library(state,memory,owner);}};
+    const auto described=[&](std::uint64_t view)->const typelib::TypeInfo&{const auto& v=bridge.views.at(view);return v.data->types.at(static_cast<std::size_t>(v.index));};
+    const auto referenced=[&](std::uint64_t owner,std::uint32_t reference)->std::uint64_t{
+        const auto target=reference_type_library(state,memory,owner,reference);
+        try{leases.owners.push_back(target);}catch(...){(void)release_type_library(state,memory,target);throw;}
+        return target;
+    };
+    // 計算期間另持記錄型別的檢視，解析外部參考時載入的型別庫在結束時釋放。
+    const auto record=found->second.info;sync_type_library_view(bridge,record);
+    {auto& held=bridge.views.at(record);if(held.references==UINT32_MAX)failure(nomemory);leases.owners.reserve(leases.owners.size()+1);++held.references;leases.owners.push_back(record);}
+    // 型別在記錄中的大小（C 陣列＝元素大小×元素數；巢狀記錄與聯集取 cbSizeInstance；列舉 4 位元組）。
+    std::function<std::uint64_t(const typelib::Type&,std::uint64_t,unsigned)> size_of=[&](const typelib::Type& type,std::uint64_t owner,unsigned depth)->std::uint64_t{
+        if(depth>32)failure(typelib::invalid_data);
+        switch(type.vartype){
+        case 16:case 17:return 1;case 2:case 11:case 18:return 2;case 3:case 4:case 10:case 19:case 22:case 23:case 25:return 4;
+        case 5:case 6:case 7:case 20:case 21:return 8;case 8:case 9:case 13:case 26:case 27:case 30:case 31:case 37:case 38:return unit;
+        case 12:return variant_bytes;case 14:return 16;
+        case 28:{
+            if(!type.element)failure(typelib::invalid_data);std::uint64_t count=1;
+            for(const auto& bound:type.bounds){count*=bound.count;if(count>UINT32_MAX)failure(typelib::invalid_data);}
+            return count*size_of(*type.element,owner,depth+1);
+        }
+        case 29:{
+            const auto target=referenced(owner,type.reference);const auto& info=described(target);
+            if(info.kind==6 && info.alias)return size_of(*info.alias,target,depth+1);
+            if(info.kind==0)return 4;if(info.kind==1 || info.kind==7)return info.size;
+            failure(typelib::invalid_data);
+        }
+        default:failure(typelib::invalid_data);
+        }
+    };
+    RecordLayout result;result.size=described(record).size;
+    const auto add=[&](std::uint64_t offset,std::uint8_t kind){
+        if(offset+(kind==3?variant_bytes:unit)>result.size)failure(typelib::invalid_data);
+        if(result.slots.size()>=65536)failure(nomemory);result.slots.push_back({offset,kind});
+    };
+    std::function<void(const typelib::TypeInfo&,std::uint64_t,std::uint64_t,unsigned)> walk_record;
+    std::function<void(const typelib::Type&,std::uint64_t,std::uint64_t,unsigned)> walk_type=[&](const typelib::Type& type,std::uint64_t owner,std::uint64_t offset,unsigned depth){
+        if(depth>32)failure(typelib::invalid_data);
+        switch(type.vartype){
+        case 8:add(offset,1);break;case 9:case 13:add(offset,2);break;case 12:add(offset,3);break;case 27:add(offset,4);break;
+        case 26: // 指向介面的指標欄位持有參考計數，與 VT_UNKNOWN 相同處理
+            if(type.element && type.element->vartype==29){const auto& info=described(referenced(owner,type.element->reference));if(info.kind==3 || info.kind==4)add(offset,2);}
+            break;
+        case 28:{
+            if(!type.element)failure(typelib::invalid_data);std::uint64_t count=1;
+            for(const auto& bound:type.bounds){count*=bound.count;if(count>UINT32_MAX)failure(typelib::invalid_data);}
+            if(!count)break;const auto step=size_of(*type.element,owner,depth+1);
+            // 只走第一個元素；元素含資源時依元素大小平移到其餘元素。
+            const auto first=result.slots.size();walk_type(*type.element,owner,offset,depth+1);const auto per=result.slots.size()-first;
+            for(std::uint64_t i=1;per && i<count;++i)for(std::size_t k=0;k<per;++k){const auto item=result.slots[first+k];add(item.offset+i*step,item.kind);}
+            break;
+        }
+        case 29:{
+            const auto target=referenced(owner,type.reference);const auto& info=described(target);
+            if(info.kind==1)walk_record(info,target,offset,depth+1);else if(info.kind==6 && info.alias)walk_type(*info.alias,target,offset,depth+1);
+            break;
+        }
+        default:break;
+        }
+    };
+    walk_record=[&](const typelib::TypeInfo& info,std::uint64_t owner,std::uint64_t offset,unsigned depth){
+        if(depth>32)failure(typelib::invalid_data);
+        for(const auto& variable:info.variables)if(variable.kind==0)walk_type(variable.type,owner,offset+variable.instance_offset,depth+1);
+    };
+    walk_record(described(record),record,0,0);return result;
+}
 std::optional<std::uint32_t> WindowsServices::invoke_type_library(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;auto& bridge=runtime_.type_libraries;
     const bool per_user=name=="RegisterTypeLibForUser" || name=="UnRegisterTypeLibForUser";
@@ -298,6 +483,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_type_library(GuestState& st
         try{
             if(!arg(0) || !arg(1))failure(0x80070057U);
             if(!bridge.views.contains(arg(0)))failure(0x80028029U);
+            sync_type_library_view(bridge,arg(0));
             const auto path=read_utf16(memory,GuestAddress{arg(1)});if(path.empty())failure(0x80070057U);
             const auto help=arg(2)?read_utf16(memory,GuestAddress{arg(2)}):std::u16string{};
             register_type_library(arg(0),path,help,per_user?1U:0U);
@@ -399,6 +585,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_type_library(GuestState& st
         const auto& view=bridge.views.at(target);return ReferencedType{view.data.get(),&view.data->types.at(static_cast<std::size_t>(view.index))};
     };
     try{
+#include "windows_create_type_library.inc"
         if(service.family=="internal-type-compiler"){
             const auto found=bridge.compilers.find(arg(0));if(found==bridge.compilers.end())return done(invalid);auto& object=found->second;
             if(name=="AddRef"){if(object.references==UINT32_MAX)return done(nomemory);return done(++object.references);}
@@ -452,6 +639,54 @@ std::optional<std::uint32_t> WindowsServices::invoke_type_library(GuestState& st
             }
             catch(...){(void)release_type_library(state,memory,info);throw;}
             put(arg(4),info);memory.store(GuestAddress{arg(5)},32,member.function?1:2);put(arg(6),description);return done(0);
+        }
+        if(name=="GetRecordInfoFromTypeInfo" || name=="GetRecordInfoFromGuids" || service.family=="internal-record-info"){
+#include "windows_record_info.inc"
+        }
+        if(name=="CreateDispTypeInfo"){
+            // (INTERFACEDATA*, LCID, ITypeInfo**)：依 METHODDATA 在記憶體建立只含兩個型別的型別庫——介面（FUNC_VIRTUAL，oVft＝iMeth×指標大小，
+            // 參數只有名稱與 VARTYPE）與以它為預設介面的 coclass，回傳 coclass 的 ITypeInfo（與 Windows 相同）。
+            // CreateStdDispatch／ITypeInfo::Invoke 經 coclass 的預設介面以 vtable 呼叫物件；GetIDsOfNames 依名稱比對（不分大小寫）。
+            if(!arg(0) || !arg(2))return done(invalid);output(arg(2),unit);put(arg(2),0);
+            const auto methods=memory.load(GuestAddress{arg(0)},bits);const auto count=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(0)+unit},32));
+            if(count>4096 || (count && !methods))return done(invalid);
+            // METHODDATA：szName、ppdata、dispid、iMeth、cc、cArgs、wFlags、vtReturn（x86 28 位元組、x64 40）；PARAMDATA：szName、vt（x86 8、x64 16）。
+            const unsigned stride=x86_?28U:40U,parameter_stride=x86_?8U:16U;
+            typelib::TypeInfo face;face.kind=3;face.reference=0;face.alignment=static_cast<std::uint16_t>(unit);face.size=unit;
+            std::uint32_t slots=0;
+            for(std::uint32_t i=0;i<count;++i){
+                const auto at=methods+std::uint64_t{i}*stride;typelib::Function function;
+                if(const auto label=memory.load(GuestAddress{at},bits))function.doc.name=utf16_to_utf8(read_utf16(memory,GuestAddress{label}));
+                const auto parameters=memory.load(GuestAddress{at+unit},bits);
+                function.id=static_cast<std::int32_t>(memory.load(GuestAddress{at+unit*2},32));
+                const auto slot=static_cast<std::uint32_t>(memory.load(GuestAddress{at+unit*2+4},32));
+                function.calling_convention=static_cast<std::uint16_t>(memory.load(GuestAddress{at+unit*2+8},32));
+                const auto argc=static_cast<std::uint32_t>(memory.load(GuestAddress{at+unit*2+12},32));
+                function.invocation=static_cast<std::uint16_t>(memory.load(GuestAddress{at+unit*2+16},16));
+                function.result.vartype=static_cast<std::uint16_t>(memory.load(GuestAddress{at+unit*2+18},16));
+                if(slot>=0xffffU/unit || argc>256 || (argc && !parameters))return done(invalid);
+                function.kind=0;function.vtable_offset=static_cast<std::uint16_t>(slot*unit);slots=std::max(slots,slot+1);
+                for(std::uint32_t n=0;n<argc;++n){
+                    const auto entry=parameters+std::uint64_t{n}*parameter_stride;typelib::Parameter parameter;
+                    if(const auto label=memory.load(GuestAddress{entry},bits))parameter.name=utf16_to_utf8(read_utf16(memory,GuestAddress{label}));
+                    parameter.type.vartype=static_cast<std::uint16_t>(memory.load(GuestAddress{entry+unit},16));function.parameters.push_back(std::move(parameter));
+                }
+                face.functions.push_back(std::move(function));
+            }
+            face.vtable_size=static_cast<std::uint16_t>(slots*unit);
+            typelib::TypeInfo coclass;coclass.kind=5;coclass.reference=0x64;coclass.alignment=static_cast<std::uint16_t>(unit);coclass.size=unit;
+            coclass.implementations.push_back({0,1,{}}); // IMPLTYPEFLAG_FDEFAULT
+            auto data=std::make_shared<typelib::Library>();data->lcid=static_cast<std::uint32_t>(arg(1));data->system=static_cast<std::uint16_t>(x86_?1:3);
+            data->types.push_back(std::move(face));data->types.push_back(std::move(coclass));
+            const TypeLibraryHost host{
+                [&](std::size_t size){if(runtime_.arena_next+size>1024U*1024U)failure(nomemory);return runtime_allocate(memory,{},size);},
+                [&](const WindowsServiceDescriptor& d){return resolve(d.family,d.symbol).value;},
+                [&](std::size_t size){return allocate_heap(memory,size);},[&](std::uint64_t at){(void)free_heap(memory,at,state);}};
+            // 記憶體型別庫不進路徑快取；鍵以 '*' 開頭，不會與檔案路徑相同。
+            const auto library=adopt_type_library(bridge,memory,unit,host,std::move(data),"*CreateDispTypeInfo",{});
+            std::uint64_t info{};
+            try{info=type_library_info(memory,library,1);}catch(...){(void)release_type_library(state,memory,library);throw;}
+            (void)release_type_library(state,memory,library);put(arg(2),info);return done(0);
         }
         if(service.family=="oleaut32.dll"){
             const bool registered=name=="LoadRegTypeLib";const auto destination=arg(registered?4:name=="LoadTypeLibEx"?2:1);
@@ -520,7 +755,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_type_library(GuestState& st
                             const auto prior=std::find_if(mapped->external_references.begin(),mapped->external_references.end(),[&](const auto& entry){return entry.import_index==import_index && (has_guid?entry.guid==target.info->guid:!entry.guid && entry.type_index==target_index);});
                             if(prior!=mapped->external_references.end()){type.reference=prior->reference;return;}
                             if(mapped->external_references.size()>=65535)failure(nomemory);
-                            std::uint32_t ref=0x80000001U;
+                            std::uint32_t ref=mapped_reference_base;
                             while(by_reference(*mapped,ref) || std::any_of(mapped->external_references.begin(),mapped->external_references.end(),[&](const auto& entry){return entry.reference==ref;})){if(ref>=0xffffffedU)failure(nomemory);ref+=4;}
                             typelib::ExternalReference entry;entry.reference=ref;entry.import_index=import_index;entry.type_index=target_index;entry.kind=static_cast<std::uint8_t>(target.info->kind);if(has_guid)entry.guid=target.info->guid;mapped->external_references.push_back(entry);type.reference=ref;
                         };

@@ -40,7 +40,7 @@ std::span<const WindowsServiceDescriptor> system_object_service_descriptors(){
         {"kernel32.dll","WerRegisterMemoryBlock",2},{"kernel32.dll","WerUnregisterMemoryBlock",1},
         {"kernel32.dll","WerRegisterExcludedMemoryBlock",2},{"kernel32.dll","WerUnregisterExcludedMemoryBlock",1},
         {"wer.dll","WerReportCreate",4},{"wer.dll","WerReportSetParameter",4},{"wer.dll","WerReportAddFile",4},{"wer.dll","WerReportAddDump",7},
-        {"wer.dll","WerReportSetUIOption",3},{"wer.dll","WerReportSubmit",4},{"wer.dll","WerReportCloseHandle",1},{"wer.dll","WerAddExcludedApplication",2},{"wer.dll","WerRemoveExcludedApplication",2},{"kernel32.dll","QuirkIsEnabled",1},
+        {"wer.dll","WerReportSetUIOption",3},{"wer.dll","WerReportSubmit",4},{"wer.dll","WerReportCloseHandle",1},{"wer.dll","WerAddExcludedApplication",2},{"wer.dll","WerRemoveExcludedApplication",2},{"kernel32.dll","QuirkIsEnabled",1},{"kernel32.dll","QuirkIsEnabled3",2},
         {"faultrep.dll","AddERExcludedApplicationA",1},{"faultrep.dll","AddERExcludedApplicationW",1},
         {"user32.dll","SetLastErrorEx",2},
         {"gdi32.dll","D3DKMTSetProcessSchedulingPriorityClass",2},{"gdi32.dll","D3DKMTGetProcessSchedulingPriorityClass",2},

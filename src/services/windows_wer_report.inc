@@ -1,8 +1,8 @@
 // WER 報告 API（wer.dll，ext-ms-win-wer-reporting）與 kernelbase 的 QuirkIsEnabled（由 windows_system_objects.cpp 引入）。
 // 報告物件（HREPORT）保存事件類型、P0～P9 參數、附加檔案、傾印要求與 UI 文字，並做與 Windows 相同的參數檢查；沙箱不產生錯誤報告
 // （與以原則停用 WER 相同，見下方 WER 註冊的說明），WerReportSubmit 回 S_OK 並以 WerDisabled（5）表示沒有排入佇列或上傳。
-// QuirkIsEnabled：本相容層沒有應用程式相容性修正（quirk）資料庫，任何 quirk 都未啟用。
-if(symbol=="QuirkIsEnabled")return finish(0);
+// QuirkIsEnabled／QuirkIsEnabled3（quirk 識別資料、附加內容）：本相容層沒有應用程式相容性修正（quirk）資料庫，任何 quirk 都未啟用。
+if(symbol=="QuirkIsEnabled" || symbol=="QuirkIsEnabled3")return finish(0);
 if(symbol=="WerAddExcludedApplication" || symbol=="WerRemoveExcludedApplication" ||
    symbol=="AddERExcludedApplicationA" || symbol=="AddERExcludedApplicationW"){
     const bool legacy=service.family=="faultrep.dll";

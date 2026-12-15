@@ -81,6 +81,21 @@ inline bool provision_system_registry(RegistryState& state,std::uint64_t now=0,b
         dword(nt,u"InstallDate",static_cast<std::uint32_t>((now-UINT64_C(116444736000000000))/10000000));
         {std::vector<std::uint8_t> time(8);for(unsigned i=0;i<8;++i)time[i]=static_cast<std::uint8_t>(now>>(i*8));put(nt,u"InstallTime",11,std::move(time));}
     }
+    // Windows 內建的編碼器 MFT 是已登錄的 COM 類別：程式常直接 CoCreateInstance(CLSID_CMSH264EncoderMFT／CLSID_AACMFTEncoder…)。
+    // 伺服器 DLL 是內建轉送模組（builtin_export_forwarders.hpp 的 mf_encoder_server_forwarders），64 位元與 WOW64 兩個檢視各一份。
+    struct ComServer {std::u16string_view clsid,name,dll;};
+    static constexpr ComServer encoders[]{
+        {u"{93AF0C51-2275-45D2-A35B-F2BA21CAED00}",u"Microsoft AAC Audio Encoder MFT",u"mfAACEnc.dll"},
+        {u"{6CA50344-051A-4DED-9779-A43305165E35}",u"H264 Encoder MFT",u"mfh264enc.dll"},
+        {u"{70F598E9-F4AB-495A-99E2-A7C4D3D89ABF}",u"WMAudio Encoder MFT",u"WMADMOE.DLL"},
+        {u"{7E320092-596A-41B2-BBEB-175D10504EB6}",u"WMVideo8 Encoder MFT",u"wmvencod.dll"}};
+    for(const auto& server:encoders)
+        for(const auto& [view,folder]:{std::pair{u"",u"System32"},std::pair{u"\\WOW6432Node",u"SysWOW64"}}){
+            const auto key=machine+u"\\SOFTWARE\\Classes"+view+u"\\CLSID\\"+std::u16string(server.clsid);
+            text(key,u"",server.name);
+            text(key+u"\\InprocServer32",u"",u"C:\\Windows\\"+std::u16string(folder)+u"\\"+std::u16string(server.dll));
+            text(key+u"\\InprocServer32",u"ThreadingModel",u"Both");
+        }
     // HKLM\Software\Microsoft\Windows NT\CurrentVersion\Fonts 是 32／64 位元共用的標準機碼（見 registry_view），
     // 安裝程式註冊字型時以 KEY_SET_VALUE 開啟；機碼不存在會讓字型安裝整批中止並回復。
     ensure(machine+u"\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts");

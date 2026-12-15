@@ -6,6 +6,26 @@ constexpr TrustPhase trust_phases[]{
     {u"CertCheck",12},{u"FinalPolicy",11},{u"DiagnosticPolicy",13},{u"Cleanup",15}
 };
 constexpr std::string_view trust_functions[]{"Allocate","Free","AddStore","AddSigner","AddCertificate","AddPrivateData"};
+// Windows 預設登錄的信任動作（wintrust.dll 的 Softpub* 步驟，階段順序同 trust_phases）。SoftpubDllRegisterServer 寫入這些值；
+// 登錄缺少時 WintrustLoadFunctionPointers 也以此為後備，既有沙箱的登錄檔沒有這些鍵仍可取得步驟。
+struct DefaultTrustAction {WindowsGuid guid;std::array<std::u16string_view,std::size(trust_phases)> steps;};
+constexpr std::u16string_view no_step{};
+constexpr DefaultTrustAction default_trust_actions[]{
+    {{0x6b,0xc5,0xaa,0x00,0x44,0xcd,0xd0,0x11,0x8c,0xc2,0x00,0xc0,0x4f,0xc2,0x95,0xee}, // WINTRUST_ACTION_GENERIC_VERIFY_V2
+     {u"SoftpubInitialize",u"SoftpubLoadMessage",u"SoftpubLoadSignature",u"WintrustCertificateTrust",u"SoftpubCheckCert",u"SoftpubAuthenticode",no_step,u"SoftpubCleanup"}},
+    {{0xf8,0x31,0x3e,0x57,0xba,0xdd,0xd0,0x11,0x8c,0xcb,0x00,0xc0,0x4f,0xc2,0x95,0xee}, // WINTRUST_ACTION_TRUSTPROVIDER_TEST
+     {u"SoftpubInitialize",u"SoftpubLoadMessage",u"SoftpubLoadSignature",u"WintrustCertificateTrust",u"SoftpubCheckCert",u"SoftpubAuthenticode",u"SoftpubDumpStructure",u"SoftpubCleanup"}},
+    {{0x42,0x38,0x9a,0x18,0x41,0x30,0xd1,0x11,0x85,0xe1,0x00,0xc0,0x4f,0xc2,0x95,0xee}, // WINTRUST_ACTION_GENERIC_CERT_VERIFY
+     {u"SoftpubDefCertInit",u"SoftpubLoadMessage",u"SoftpubLoadSignature",u"WintrustCertificateTrust",u"SoftpubCheckCert",u"SoftpubAuthenticode",no_step,u"SoftpubCleanup"}},
+    {{0x16,0x1c,0x45,0xfc,0x75,0xac,0xd1,0x11,0xb4,0xb8,0x00,0xc0,0x4f,0xb6,0x6e,0xa0}, // WINTRUST_ACTION_GENERIC_CHAIN_VERIFY
+     {u"SoftpubInitialize",u"SoftpubLoadMessage",u"SoftpubLoadSignature",u"GenericChainCertificateTrust",u"SoftpubCheckCert",u"GenericChainFinalProv",no_step,u"SoftpubCleanup"}},
+    {{0xf8,0x31,0x3e,0x57,0xba,0xaa,0xd0,0x11,0x8c,0xcb,0x00,0xc0,0x4f,0xc2,0x95,0xee}, // HTTPSPROV_ACTION
+     {u"SoftpubInitialize",u"SoftpubLoadMessage",u"SoftpubLoadSignature",u"HTTPSCertificateTrust",u"SoftpubCheckCert",u"HTTPSFinalProv",no_step,u"SoftpubCleanup"}},
+    {{0xcd,0xc2,0x55,0x55,0xfb,0x17,0xd1,0x11,0x85,0xc4,0x00,0xc0,0x4f,0xc2,0x95,0xee}, // OFFICESIGN_ACTION_VERIFY
+     {u"OfficeInitializePolicy",u"SoftpubLoadMessage",u"SoftpubLoadSignature",u"WintrustCertificateTrust",u"SoftpubCheckCert",u"SoftpubAuthenticode",no_step,u"OfficeCleanupPolicy"}},
+    {{0xc3,0xe6,0x50,0xf7,0xee,0x38,0xd1,0x11,0x85,0xe5,0x00,0xc0,0x4f,0xc2,0x95,0xee}, // DRIVER_ACTION_VERIFY
+     {u"DriverInitializePolicy",u"SoftpubLoadMessage",u"SoftpubLoadSignature",u"WintrustCertificateTrust",u"SoftpubCheckCert",u"DriverFinalPolicy",no_step,u"DriverCleanupPolicy"}},
+};
 }
 
 std::optional<std::uint32_t> WindowsServices::invoke_trust_provider(GuestState& state,GuestMemory& memory,
@@ -14,6 +34,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_trust_provider(GuestState& 
     const unsigned unit=x86_?4:8;
     const std::uint8_t bits=x86_?32:64;
     const std::uint64_t machine=x86_?0x80000002ULL:0xffffffff80000002ULL;
+#include "windows_wintrust_softpub.inc"
     if(symbol=="WintrustLoadFunctionPointers"){
         return nested_continuation(state,memory,symbol,[this,service,unit,bits,machine](GuestState& s,GuestMemory& m)
                 ->service_callback::Task<std::optional<std::uint32_t>>{
@@ -42,6 +63,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_trust_provider(GuestState& 
                 for(std::size_t i=0;i<entries.size();++i){
                     const auto key=scratch.text(std::u16string(trust_actions)+std::u16string(trust_phases[i].key)+u"\\"+guid);
                     require(key,8);entries[i]={read_value(key,dll),read_value(key,function)};
+                }
+                // 內建預設動作：登錄缺少的階段改用 wintrust.dll 的步驟。
+                for(const auto& builtin:default_trust_actions){
+                    if(builtin.guid!=action)continue;
+                    for(std::size_t i=0;i<entries.size();++i)
+                        if((entries[i].first.empty() || entries[i].second.empty()) && !builtin.steps[i].empty())entries[i]={u"WINTRUST.DLL",std::u16string(builtin.steps[i])};
+                    break;
                 }
                 std::array<std::uint64_t,16> pointers{};
                 pointers[0]=16*unit;
@@ -110,6 +138,27 @@ std::optional<std::uint32_t> WindowsServices::invoke_trust_provider(GuestState& 
             }
             if(error && (call(1)&1U)){last_error_=error;return finish(0);}
             return finish(1);
+        }
+        if(symbol=="SoftpubDllRegisterServer" || symbol=="SoftpubDllUnregisterServer"){
+            // 寫入（或移除）內建預設信任動作的 Providers\\Trust 階段：$DLL=WINTRUST.DLL、$Function=步驟名稱。回 HRESULT。
+            const bool add=symbol=="SoftpubDllRegisterServer";std::uint32_t error=0;
+            const auto registry=[&](std::string_view api,std::initializer_list<std::uint64_t> args){
+                return static_cast<std::uint32_t>(nested_service(state,memory,"advapi32.dll",api,args));};
+            for(const auto& builtin:default_trust_actions){
+                const auto guid=windows_guid_text(builtin.guid);
+                for(std::size_t i=0;i<std::size(trust_phases);++i){
+                    if(builtin.steps[i].empty())continue;
+                    GuestScratch scratch(*this,memory,state);
+                    const auto key=scratch.text(std::u16string(trust_actions)+std::u16string(trust_phases[i].key)+u"\\"+guid);require(key,8);
+                    if(!add){if(const auto status=registry("RegDeleteTreeW",{machine,key});status && status!=2 && !error)error=status;continue;}
+                    const auto set=[&](std::u16string_view name,std::u16string_view value){
+                        const auto field=scratch.text(name),text=scratch.text(value);require(field && text,8);
+                        return registry("RegSetKeyValueW",{machine,key,field,1,text,(value.size()+1)*sizeof(char16_t)});};
+                    if(const auto status=set(u"$DLL",u"WINTRUST.DLL");status && !error)error=status;
+                    if(const auto status=set(u"$Function",builtin.steps[i]);status && !error)error=status;
+                }
+            }
+            return finish(error?(error<=0xffff?0x80070000U|error:error):0);
         }
         if(symbol=="Allocate"){
             const auto size=static_cast<std::uint32_t>(call(0));

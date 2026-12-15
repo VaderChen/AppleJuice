@@ -36,6 +36,27 @@ if(name=="MFCreateMediaSession"){
     const auto callback=object(result_pointer,mf::Async)->callback;
     const auto priority=shift?static_cast<std::int32_t>(d(1)):0;
     bridge.enqueue({result_pointer,foreign_method(callback,4),callback,queue,priority},runtime_.clock_ticks);
+}else if(name=="SessionEngineEvent"){
+    // 客體工作階段引擎（guest_mf_session_engine.inc）的事件放回宿主工作階段的事件佇列。GetFullTopology 依事件追蹤拓撲：
+    // 成功的 MESessionTopologySet（完整拓撲）排入 s.queued，MESessionTopologyStatus 為 READY 時移為目前拓撲。
+    // 工作階段已 Shutdown 時回報 MF_E_SHUTDOWN。
+    const auto found=bridge.objects.find(arg(0));
+    require(found!=bridge.objects.end() && found->second.object->kind==mf::Session && found->second.object->session,0x80070057U);
+    auto target=found->second.object;require(!target->closed,shutdown);
+    require(arg(1)!=0,pointer_error);auto notice=object(arg(1),mf::Event);require(target->events.size()<65536,0x8007000eU);
+    const auto topology=notice->value.type==13 && notice->value.scalar && bridge.objects.contains(notice->value.scalar) &&
+                        entry(notice->value.scalar).object->kind==mf::Topology?notice->value.scalar:0;
+    auto& s=*target->session;
+    if(topology && notice->identifier==101 && !(notice->status&0x80000000U) && s.queued.size()<4096 &&
+       std::find(s.queued.begin(),s.queued.end(),topology)==s.queued.end()){hold(topology);s.queued.push_back(topology);}
+    if(topology && notice->identifier==111){
+        const auto status=notice->attributes.find(mf::MF_EVENT_TOPOLOGY_STATUS);
+        if(status!=notice->attributes.end() && status->second.type==19 && status->second.scalar==100 && topology!=s.topology){
+            hold(topology);release(std::exchange(s.topology,topology));
+            if(const auto queued=std::find(s.queued.begin(),s.queued.end(),topology);queued!=s.queued.end()){s.queued.erase(queued);release(topology);}
+        }
+    }
+    hold(arg(1));target->events.push_back(arg(1));session_sync_job(target);
 }else if(name=="SessionPump"){
     session_pump(object(arg(0),mf::Session),arg(0));
 }else if(name=="SessionPumpDone"){

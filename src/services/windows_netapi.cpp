@@ -7,6 +7,10 @@
 #include "ntds_spn_service.hpp"
 #include "ntds_spn_parse_service.hpp"
 #include "x64arm/windows_version.hpp"
+#include "computer_name_rules.hpp"
+#include "primary_domain_policy.hpp"
+#include "token_elevation.hpp"
+#include <unicode/uchar.h>
 #include <algorithm>
 #include <optional>
 #include <variant>
@@ -49,7 +53,7 @@ std::span<const WindowsServiceDescriptor> netapi_service_descriptors(){
         {"netapi32.dll","NetLocalGroupAddMembers",5,0,0,0x14},{"netapi32.dll","NetLocalGroupDelMembers",5,0,0,0x14},{"netapi32.dll","NetLocalGroupSetMembers",5,0,0,0x14},
         {"netapi32.dll","NetGroupAdd",4,0,0,2},{"netapi32.dll","NetGroupDel",2},{"netapi32.dll","NetGroupSetInfo",5,0,0,4},{"netapi32.dll","NetGroupSetUsers",5,0,0,0x14},
         {"netapi32.dll","NetGroupAddUser",3},{"netapi32.dll","NetGroupDelUser",3},{"netapi32.dll","NetGroupGetUsers",8,0,0,0x14},{"netapi32.dll","NetGetDisplayInformationIndex",4,0,0,2},
-        {"netapi32.dll","NetShareAdd",4,0,0,2},{"netapi32.dll","NetShareSetInfo",5,0,0,4},{"netapi32.dll","NetShareDel",3,0,0,4},{"netapi32.dll","NetShareDelSticky",3,0,0,4},{"netapi32.dll","NetShareCheck",3},
+        {"netapi32.dll","NetShareAdd",4,0,0,2},{"netapi32.dll","NetShareSetInfo",5,0,0,4},{"netapi32.dll","NetShareDel",3,0,0,4},{"netapi32.dll","NetShareDelSticky",3,0,0,4},{"netapi32.dll","NetShareDelEx",3,0,0,2},{"netapi32.dll","NetShareCheck",3},
         {"netapi32.dll","NetWkstaSetInfo",4,0,0,2},{"netapi32.dll","NetServerSetInfo",4,0,0,2},{"netapi32.dll","NetUseAdd",4,0,0,2},
         {"netapi32.dll","NetScheduleJobAdd",3},{"netapi32.dll","NetScheduleJobDel",3,0,0,6},{"netapi32.dll","NetScheduleJobEnum",6,0,0,4},{"netapi32.dll","NetScheduleJobGetInfo",3,0,0,2},
         {"netapi32.dll","NetValidatePasswordPolicy",5,0,0,4},{"netapi32.dll","NetValidatePasswordPolicyFree",1},
@@ -80,7 +84,14 @@ std::span<const WindowsServiceDescriptor> netapi_service_descriptors(){
         {"netapi32.dll","NetServerEnum",9,0,0,0x4a},{"netapi32.dll","NetServerEnumEx",9,0,0,0x4a},
         {"netapi32.dll","NetServerDiskEnum",7,0,0,0xa},{"netapi32.dll","NetStatisticsGet",5},{"netapi32.dll","NetShareEnum",7,0,0,0xa},{"netapi32.dll","NetShareGetInfo",4,0,0,4},{"netapi32.dll","NetSessionEnum",9,0,0,0x28},{"netapi32.dll","NetFileEnum",9,0,0,0x28},
         {"netapi32.dll","NetUseEnum",7,0,0,0xa},{"netapi32.dll","NetUseGetInfo",4,0,0,4},{"netapi32.dll","NetUseDel",3,0,0,4},
-        {"netapi32.dll","NetpGetComputerName",1},{"netapi32.dll","DavGetHTTPFromUNCPath",3},{"netapi32.dll","DavGetUNCFromHTTPPath",3}};
+        {"netapi32.dll","NetpGetComputerName",1},{"netapi32.dll","DavGetHTTPFromUNCPath",3},{"netapi32.dll","DavGetUNCFromHTTPPath",3},
+        // 網域加入與電腦名稱（lmjoin.h，wkscli 轉送）、工作站使用者設定、Netlogon 控制與樹系信任資訊（netapi_join.inc）。
+        {"netapi32.dll","NetJoinDomain",6,0,0,0x20},{"netapi32.dll","NetUnjoinDomain",4,0,0,0x8},{"netapi32.dll","NetRenameMachineInDomain",5,0,0,0x10},
+        {"netapi32.dll","NetValidateName",5,0,0,0x10},{"netapi32.dll","NetGetJoinableOUs",6},
+        {"netapi32.dll","NetAddAlternateComputerName",5,0,0,0x10},{"netapi32.dll","NetRemoveAlternateComputerName",5,0,0,0x10},
+        {"netapi32.dll","NetSetPrimaryComputerName",5,0,0,0x10},{"netapi32.dll","NetEnumerateComputerNames",5,0,0,0x6},
+        {"netapi32.dll","NetWkstaUserSetInfo",4,0,0,0x2},{"netapi32.dll","I_NetLogonControl",4,0,0,0x6},{"netapi32.dll","I_NetLogonControl2",5,0,0,0x6},
+        {"netapi32.dll","DsGetForestTrustInformationW",4,0,0,0x4},{"netapi32.dll","DsMergeForestTrustInformationW",4}};
     return table;
 }
 
@@ -169,6 +180,40 @@ std::optional<std::uint32_t> WindowsServices::invoke_netapi(GuestState& state,Gu
     const auto group_name=[](std::string_view value){return utf8_to_utf16(std::string(value));};
     const auto find_group=[&](std::u16string value)->const LocalGroup*{value=folded(value);if(value.starts_with(u"builtin\\"))value.erase(0,8);for(const auto& group:local_groups)if(folded(group_name(group.name))==value)return &group;return nullptr;};
     const auto sid_of=[](std::string_view account){return security::account_sid(*security::find_account(account));};
+    // 經 advapi32 讀寫 HKLM 的登錄值（沿用登錄的 ACL、交易與通知）：網域加入／電腦名稱家族與 NetWkstaUser* 共用，回傳 Win32 錯誤。
+    const auto hklm=x86_?UINT64_C(0x80000002):UINT64_C(0xffffffff80000002);
+    const auto scratch_text=[&](GuestScratch& scratch,std::u16string_view text){const auto at=scratch.text(text);if(!at)throw std::bad_alloc();return at;};
+    // REG_MULTI_SZ：鍵或值不存在時為空清單。
+    const auto read_machine_list=[&](GuestScratch& scratch,std::u16string_view key,std::u16string_view value,std::vector<std::u16string>& items)->std::uint32_t{
+        items.clear();const auto size=scratch.allocate(4);if(!size)throw std::bad_alloc();memory.store(GuestAddress{size},32,0);
+        const auto key_at=scratch_text(scratch,key),value_at=scratch_text(scratch,value);
+        auto status=static_cast<std::uint32_t>(nested_service(state,memory,"advapi32.dll","RegGetValueW",{hklm,key_at,value_at,0x20,0,0,size}));
+        if(status==2 || status==3)return 0;if(status && status!=234)return status;
+        const auto bytes=static_cast<std::uint32_t>(memory.load(GuestAddress{size},32));if(bytes>1024*1024)return 8;
+        const auto buffer=scratch.allocate(bytes+4);if(!buffer)throw std::bad_alloc();memory.store(GuestAddress{size},32,bytes+4);
+        status=static_cast<std::uint32_t>(nested_service(state,memory,"advapi32.dll","RegGetValueW",{hklm,key_at,value_at,0x20,0,buffer,size}));
+        if(status==2 || status==3)return 0;if(status)return status;
+        const auto units=read_utf16_counted(memory,GuestAddress{buffer},static_cast<std::uint32_t>(memory.load(GuestAddress{size},32))/2);
+        std::u16string current;for(const auto c:units){if(c){current.push_back(c);continue;}if(current.empty())break;items.push_back(std::move(current));current.clear();}
+        if(!current.empty())items.push_back(std::move(current));
+        return 0;};
+    // REG_SZ／REG_MULTI_SZ 寫入：REG_MULTI_SZ 的 data 已含各項結尾，scratch_text 再補最後一個 NUL，大小含該 NUL。
+    const auto write_machine_value=[&](GuestScratch& scratch,std::u16string_view key,std::u16string_view value,std::uint32_t type,std::u16string_view data)->std::uint32_t{
+        const auto key_at=scratch_text(scratch,key),value_at=scratch_text(scratch,value),data_at=scratch_text(scratch,data);
+        return static_cast<std::uint32_t>(nested_service(state,memory,"advapi32.dll","RegSetKeyValueW",{hklm,key_at,value_at,type,data_at,(data.size()+1)*2}));};
+    // 清單為空時刪除值。
+    const auto write_machine_list=[&](GuestScratch& scratch,std::u16string_view key,std::u16string_view value,const std::vector<std::u16string>& items)->std::uint32_t{
+        if(items.empty()){
+            const auto key_at=scratch_text(scratch,key),value_at=scratch_text(scratch,value);
+            const auto status=static_cast<std::uint32_t>(nested_service(state,memory,"advapi32.dll","RegDeleteKeyValueW",{hklm,key_at,value_at}));return status==2 || status==3?0U:status;}
+        std::u16string joined;for(const auto& item:items){joined+=item;joined.push_back(0);}
+        return write_machine_value(scratch,key,value,7,joined);};
+    const std::u16string workstation_parameters=u"SYSTEM\\CurrentControlSet\\Services\\LanmanWorkstation\\Parameters";
+    // WKSTA_USER_INFO_1／1101 的其他網域（NetWkstaUserSetInfo 寫入的 OtherDomains，以空白串接）；讀取失敗時為空白。
+    const auto other_domains=[&]{
+        GuestScratch scratch(*this,memory,state);std::vector<std::u16string> items;std::u16string text;
+        if(read_machine_list(scratch,workstation_parameters,u"OtherDomains",items))return text;
+        for(const auto& item:items){if(!text.empty())text.push_back(u' ');text+=item;}return text;};
     try{
         if(name=="NetApiBufferAllocate" || name=="NetapipBufferAllocate"){
             if(!arg(1))return finish(invalid_parameter);memory.check(GuestAddress{arg(1)},unit,Access::Write);const auto address=allocate_heap(memory,std::max<std::uint64_t>(u32(0),1));
@@ -285,10 +330,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_netapi(GuestState& state,Gu
             return finish(more?more_data:nerr_success);
         }
         // 以下皆以第一個引數為伺服器名稱（NetWkstaUserGetInfo 為保留參數）。
-        const bool reserved_first=name=="NetWkstaUserGetInfo";
+        const bool reserved_first=name=="NetWkstaUserGetInfo" || name=="NetWkstaUserSetInfo";
         // NetValidatePasswordPolicyFree 與 NetpNetBiosStatusToApiStatus 的第一個引數不是伺服器名稱。
         const bool no_server=name=="NetValidatePasswordPolicyFree" || name=="NetpNetBiosStatusToApiStatus" || name=="NetAuditWrite" || name=="NetErrorLogWrite" ||
-            name=="NetAlertRaise" || name=="NetAlertRaiseEx";
+            name=="NetAlertRaise" || name=="NetAlertRaiseEx" || name=="DsMergeForestTrustInformationW";
         if(!reserved_first && !no_server && !name.starts_with("DsGetSiteName") && !name.starts_with("DsGetDcName") && !local_server(arg(0)))return finish(bad_netpath);
         if(name.starts_with("DsGetDcName") || name.starts_with("DsGetSiteName")){
             // 工作群組電腦沒有網域與站台。
@@ -297,7 +342,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_netapi(GuestState& state,Gu
         }
         if(name=="NetGetDCName" || name=="NetGetAnyDCName"){if(!arg(2))return finish(invalid_parameter);memory.store(GuestAddress{arg(2)},width,0);return finish(name=="NetGetDCName"?dc_not_found:no_such_domain);}
         if(name=="NetWkstaGetInfo"){
-            const auto level=u32(1);Record record{500U,u"X64ARM",u"WORKGROUP",static_cast<std::uint32_t>(windows_version_major),static_cast<std::uint32_t>(windows_version_minor)};
+            // wki*_langroup：工作群組或主要網域名稱（與 LSA 共用，primary_domain_policy.hpp）。
+            primary_domain::Info domain;if(const auto error=primary_domain::read(runtime_.registry,registry_file_,&registry_store_cache_,domain))return finish(error);
+            const auto level=u32(1);Record record{500U,u"X64ARM",domain.name,static_cast<std::uint32_t>(windows_version_major),static_cast<std::uint32_t>(windows_version_minor)};
             if(level==101 || level==102)record.push_back(u"C:\\Windows");if(level==102)record.push_back(1U);
             if(level!=100 && level!=101 && level!=102)return finish(level==502?access_denied:invalid_level);return single(record,arg(2));
         }
@@ -309,7 +356,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_netapi(GuestState& state,Gu
         }
         if(name=="NetWkstaUserGetInfo" || name=="NetWkstaUserEnum"){
             const bool enumerate_users=name=="NetWkstaUserEnum";const auto level=u32(1);std::optional<Record> record;
-            if(level==0)record=Record{u"user"};else if(level==1)record=Record{u"user",u"X64ARM",u"",u"X64ARM"};else if(level==1101 && !enumerate_users)record=Record{u""};
+            if(level==0)record=Record{u"user"};else if(level==1)record=Record{u"user",u"X64ARM",other_domains(),u"X64ARM"};else if(level==1101 && !enumerate_users)record=Record{other_domains()};
             if(!record)return finish(invalid_level);
             if(!enumerate_users){if(arg(0))return finish(invalid_parameter);return single(*record,arg(2));}
             return enumerate(std::vector<Record>{*record},arg(2),u32(3),arg(4),arg(5),arg(6));
@@ -426,8 +473,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_netapi(GuestState& state,Gu
         if(name=="NetUseGetInfo"){if(!arg(1) || !arg(3))return finish(invalid_parameter);memory.store(GuestAddress{arg(3)},width,0);return finish(use_not_found);}
 #include "netapi_account_write.inc"
 #include "netapi_retired.inc"
+#include "netapi_join.inc"
         if(name=="NetUseDel"){if(!arg(1))return finish(invalid_parameter);if(u32(2)>2)return finish(invalid_parameter);return finish(use_not_found);}
         throw HostCallFault("尚未實作 netapi32 服務："+std::string(name));
     }catch(const MemoryFault&){return finish(invalid_parameter);}catch(const std::bad_alloc&){return finish(8);}
+    catch(const std::invalid_argument&){return finish(invalid_parameter);} // 客體字串超過讀取上限或不是有效的 UTF-16
 }
 }

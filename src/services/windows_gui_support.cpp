@@ -29,6 +29,9 @@
 #include "gui_lifecycle_trace.hpp"
 #include "dinput_interfaces.hpp"
 #include "dxdiag_interfaces.hpp"
+#include "comsvcs_interfaces.hpp"
+#include "sti_interfaces.hpp"
+#include "msctf_interfaces.hpp"
 #include "gui_timing_layout.h"
 #include "x64arm/raster_surface.hpp"
 #include "x64arm/windows_transform.hpp"
@@ -96,7 +99,7 @@ std::span<const WindowsServiceDescriptor> gui_service_descriptors(){
         {"dwmapi.dll","DwmSetIconicLivePreviewBitmap",4,0,0,8},
         {"dwmapi.dll","DwmDefWindowProc",5},{"dwmapi.dll","DwmGetCompositionTimingInfo",2},{"dwmapi.dll","DwmFlush",0},
         {"dwmapi.dll","DwmGetColorizationColor",2},{"dwmapi.dll","DwmEnableMMCSS",1},{"dwmapi.dll","DwmGetTransportAttributes",3},{"dwmapi.dll","DwmShowContact",2},
-        {"dwmapi.dll","DwmAttachMilContent",1},{"dwmapi.dll","DwmDetachMilContent",1},{"dwmapi.dll","DwmGetGraphicsStreamClient",2},{"dwmapi.dll","DwmGetGraphicsStreamTransformHint",2},{"dwmapi.dll","DwmSetPresentParameters",2},
+        {"dwmapi.dll","DwmAttachMilContent",1},{"dwmapi.dll","DwmDetachMilContent",1},{"dwmapi.dll","DwmGetGraphicsStreamClient",2},{"dwmapi.dll","DwmGetGraphicsStreamTransformHint",2},{"dwmapi.dll","DwmSetPresentParameters",2},{"dwmapi.dll","DwmSetDxFrameDuration",2,0,0,0x2},{"dwmapi.dll","DwmModifyPreviousDxFrameDuration",3,0,0,0x6},
         {"dwmapi.dll","#127",1},{"dwmapi.dll","#131",2,0,0,2},
         {"user32.dll","RegisterTouchWindow",2},{"user32.dll","UnregisterTouchWindow",1},{"user32.dll","IsTouchWindow",2},
         {"user32.dll","GetTouchInputInfo",4},{"user32.dll","CloseTouchInputHandle",1},
@@ -176,7 +179,9 @@ std::span<const WindowsServiceDescriptor> gui_service_descriptors(){
         {"user32.dll","BringWindowToTop",1},{"user32.dll","WindowFromDC",1},{"user32.dll","GetDC",1},{"user32.dll","GetDCEx",3},{"user32.dll","GetWindowDC",1},{"user32.dll","ReleaseDC",2},{"user32.dll","GetSysColor",1},{"user32.dll","GetSysColorBrush",1},
         {"user32.dll","GetDoubleClickTime",0},{"user32.dll","SetDoubleClickTime",1},{"user32.dll","GetCaretBlinkTime",0},{"user32.dll","SetCaretBlinkTime",1},{"user32.dll","GetMessageTime",0},{"user32.dll","GetMessagePos",0},{"user32.dll","GetMessageExtraInfo",0},{"user32.dll","SetMessageExtraInfo",1},
         {"win32u.dll","NtUserGetWindowProcessHandle",2,0,0,0x2},
-        {"user32.dll","GetWindowThreadProcessId",2},{"user32.dll","GetGuiResources",2},
+        {"user32.dll","GetWindowThreadProcessId",2},{"user32.dll","GetGuiResources",2},{"user32.dll","SetAdditionalForegroundBoostProcesses",3,0,0,0x2},
+        // win32u 系統呼叫層名稱：參數與 user32 版本相同（HWND, count, HANDLE*），共用同一處理。
+        {"win32u.dll","NtUserSetAdditionalForegroundBoostProcesses",3,0,0,0x2},
         {"win32u.dll","NtUserGetAtomName",2},{"win32u.dll","NtUserGetClipboardFormatName",3},{"win32u.dll","NtUserRegisterWindowMessage",1},{"user32.dll","RegisterWindowMessageA",1},{"user32.dll","RegisterWindowMessageW",1},
         {"gdi32.dll","GetCharWidth32A",4},{"gdi32.dll","GetCharWidth32W",4},
         {"gdi32.dll","GetCharABCWidthsFloatA",4},{"gdi32.dll","GetCharABCWidthsFloatW",4},
@@ -447,6 +452,27 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
             }result=1;}
         }else if(symbol=="InSendMessage")result=flags!=0;
         else if(arg(0))fail(87);else result=flags;
+    }else if(symbol=="SetAdditionalForegroundBoostProcesses" || symbol=="NtUserSetAdditionalForegroundBoostProcesses"){
+        // (HWND topLevelWindow, DWORD processHandleCount, HANDLE* processHandleArray)：視窗在前景時，列出的程序一併取得前景加速；
+        // 數量 0 清除。視窗必須是本程序的最上層視窗；每個 handle 要有 PROCESS_SET_LIMITED_INFORMATION（或含它的 PROCESS_SET_INFORMATION）。
+        // 本引擎的排程對一般優先序類別的客體程序一律採前景承載（宿主 QoS USER_INITIATED，見 execution_policy），列出的程序已取得與前景
+        // 相同的加速，因此驗證參數後不另改變排程；低於一般類別的程序維持其類別，與 Windows 的前景加速只延長一般類別的時間片相同。
+        const auto window=gui_.windows.find(arg(0));const auto count=d(1);const auto array=arg(2);
+        if(window==gui_.windows.end())fail(nested_service(state,memory,"user32.dll","IsWindow",{arg(0)})?5U:1400U);
+        else if((window->second.style&0x40000000U) || window->second.parent)fail(87);
+        else if(count && (!array || count>4096))fail(87);
+        else {
+            const unsigned unit=x86_?4U:8U;bool valid=true;
+            try{
+                memory.check(GuestAddress{array},std::uint64_t{count}*unit,Access::Read);
+                for(std::uint32_t i=0;i<count && valid;++i){
+                    const auto handle=memory.load(GuestAddress{array+std::uint64_t{i}*unit},static_cast<std::uint8_t>(unit*8));
+                    if(process_object_type(handle)!=u"Process"){fail(6);valid=false;}
+                    else if(!process_handle_pid(handle,0x2000) && !process_handle_pid(handle,0x200)){fail(5);valid=false;}
+                }
+            }catch(const MemoryFault&){fail(998);valid=false;}
+            if(valid){result=1;last_error_=0;}
+        }
     }else if(symbol=="GetGuiResources"){
         const auto flags=d(1);const auto process=arg(0);
         if(flags!=0 && flags!=1 && flags!=2 && flags!=4)fail(87);
@@ -487,8 +513,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
             // (dwPointerID, DWM_SHOW_CONTACT 旗標 0～0x1F 或 DWMSC_ALL)：顯示觸控接觸點的回饋；宿主沒有觸控指標，任何指標識別碼都不存在。
             result=0x80070057U; // E_INVALIDARG：指標識別碼無效
         }
-        // 官方文件標示為未實作的入口：MIL 內容附加與圖形串流（Windows Vista 之後移除）、呈現參數（Windows 8.1 起不再支援）。
-        else if(symbol=="DwmAttachMilContent" || symbol=="DwmDetachMilContent" || symbol=="DwmGetGraphicsStreamClient" || symbol=="DwmGetGraphicsStreamTransformHint" || symbol=="DwmSetPresentParameters")result=0x80004001U;
+        // 官方文件標示為未實作的入口：MIL 內容附加與圖形串流（Windows Vista 之後移除）、呈現參數與 DirectX 畫面時長
+        // （DwmSetPresentParameters、DwmSetDxFrameDuration、DwmModifyPreviousDxFrameDuration：Windows 8.1 起一律回 E_NOTIMPL）。
+        else if(symbol=="DwmAttachMilContent" || symbol=="DwmDetachMilContent" || symbol=="DwmGetGraphicsStreamClient" || symbol=="DwmGetGraphicsStreamTransformHint" ||
+                symbol=="DwmSetPresentParameters" || symbol=="DwmSetDxFrameDuration" || symbol=="DwmModifyPreviousDxFrameDuration")result=0x80004001U;
         else result=0x80263001U; // DWM_E_COMPOSITIONDISABLED；不回填不存在的合成資訊。
     }
     else if(symbol.starts_with("FindWindow") || symbol=="NtUserFindWindowEx"){
@@ -569,7 +597,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
             if(!callbacks.empty()){start_callbacks(state,memory,std::move(callbacks),Continuation::Return,0);return std::nullopt;}
         }}
     }
-    else if(symbol=="CoCreateInstance" || symbol=="CoGetClassObject"){if(begin_registered_com(state,memory,service))return std::nullopt;if(begin_avi_disk(state,memory,service))return std::nullopt;if(begin_msxml_com(state,memory,service))return std::nullopt;if(begin_webbrowser_com(state,memory,service))return std::nullopt;if(begin_ribbon_com(state,memory,service))return std::nullopt;if(begin_moniker_com(state,memory,service))return std::nullopt;if(begin_url_security_com(state,memory,service))return std::nullopt;if(begin_ole_picture_com(state,memory,service))return std::nullopt;if(begin_file_dialog_com(state,memory,service))return std::nullopt;if(dmusic::is_class(memory,arg(0)))return invoke_directmusic(state,memory,service);if(wic::is_class(memory,arg(0)))return invoke_wic(state,memory,service);if(dsound::is_class(memory,arg(0)))return invoke_dsound(state,memory,service);if(xaudio::is_class(memory,arg(0)))return invoke_xaudio(state,memory,service);if(wasapi::is_class(memory,arg(0)))return invoke_wasapi(state,memory,service);if(dinput::is_class(memory,arg(0)))return invoke_dinput(state,memory,service);if(dxdiag::is_class(memory,arg(0)))return invoke_dxdiag(state,memory,service);if(symbol=="CoGetClassObject"){memory.store(GuestAddress{arg(4)},x86_?32:64,0);arg.return_to(state,0x80040154U);return std::nullopt;}return invoke_wmi(state,memory,service);}
+    else if(symbol=="CoCreateInstance" || symbol=="CoGetClassObject"){if(begin_registered_com(state,memory,service))return std::nullopt;if(begin_avi_disk(state,memory,service))return std::nullopt;if(begin_msxml_com(state,memory,service))return std::nullopt;if(begin_webbrowser_com(state,memory,service))return std::nullopt;if(begin_ribbon_com(state,memory,service))return std::nullopt;if(begin_moniker_com(state,memory,service))return std::nullopt;if(begin_hlink_com(state,memory,service))return std::nullopt;if(begin_url_security_com(state,memory,service))return std::nullopt;if(begin_ole_picture_com(state,memory,service))return std::nullopt;if(begin_file_dialog_com(state,memory,service))return std::nullopt;if(dmusic::is_class(memory,arg(0)))return invoke_directmusic(state,memory,service);if(wic::is_class(memory,arg(0)))return invoke_wic(state,memory,service);if(dsound::is_class(memory,arg(0)))return invoke_dsound(state,memory,service);if(xaudio::is_class(memory,arg(0)))return invoke_xaudio(state,memory,service);if(wasapi::is_class(memory,arg(0)))return invoke_wasapi(state,memory,service);if(dinput::is_class(memory,arg(0)))return invoke_dinput(state,memory,service);if(dxdiag::is_class(memory,arg(0)))return invoke_dxdiag(state,memory,service);if(comsvcs::is_class(memory,arg(0)))return invoke_comsvcs(state,memory,service);if(sti::is_class(memory,arg(0)))return invoke_sti(state,memory,service);if(msctf::is_class(memory,arg(0)))return invoke_msctf(state,memory,service);if(symbol=="CoGetClassObject"){memory.store(GuestAddress{arg(4)},x86_?32:64,0);arg.return_to(state,0x80040154U);return std::nullopt;}return invoke_wmi(state,memory,service);}
     else if(symbol.starts_with("InitCommonControls")){if(symbol.ends_with("Ex")){if(memory.load(GuestAddress{arg(0)},32)!=8)fail(87);else result=1;}}
     else if(symbol=="DisableProcessWindowsGhosting"){
         // 此 void API 停用的是 Windows 的替身視窗；AppKit 後端本來不建立替身。
@@ -896,6 +924,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
             // Help callback 與自訂 icon 尚未接入；回報失敗，不誤讀未啟用欄位。
             if(style&(0x4000U|0x80U)){fail(50);arg.return_to(state,0);return std::nullopt;}
         }
+        // 模態對話框的擁有者是頂層視窗：本程序的子視窗改用頂層祖先（與 DialogBox 相同），停用整個框架而不只是子控制項。
+        if(const auto root=owner?gui_root_window(owner):0;root)owner=root;
         GuiWindow w;w.dpi_context=effective_dpi_context();w.thread=threads_.current;w.title=read(caption);w.class_name=u"#32770";w.dialog=true;w.modal=true;w.builtin=true;w.owner=owner;w.width=500;w.height=190;w.style=0x10000000;w.visible=true;w.extra.resize(40);
         // MessageBoxTimeout(hWnd, lpText, lpCaption, uType, wLanguageId, dwMilliseconds)：到期以 MB_TIMEDOUT（32000）結束；INFINITE 不限時。
         if(symbol.starts_with("MessageBoxTimeout") && d(5)!=UINT32_MAX)w.modal_deadline=runtime_.clock_ticks+std::uint64_t{d(5)}*10000+(d(5)?0U:1U);
@@ -1236,7 +1266,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
             static std::atomic<unsigned> reported{0};
             if(reported.fetch_add(1,std::memory_order_relaxed)<32)std::fprintf(stderr,"[iswindow_invalid] pid=%u thread=%llu hwnd=0x%llx\n",process_id(),static_cast<unsigned long long>(threads_.current),static_cast<unsigned long long>(arg(0)));
         }
-        if(f!=gui_.windows.end()){if(symbol=="IsWindow")result=1;else if(symbol=="IsWindowEnabled")result=f->second.enabled?1:0;else if(symbol=="IsIconic")result=f->second.show_command==2;else if(symbol=="IsZoomed")result=f->second.show_command==3;}
+        // 桌面視窗（GetDesktopWindow）不在視窗表內，但一律是有效、啟用、非最小化／最大化的視窗。
+        if(arg(0) && arg(0)==gui_.desktop){if(symbol=="IsWindow" || symbol=="IsWindowEnabled")result=1;}
+        else if(f!=gui_.windows.end()){if(symbol=="IsWindow")result=1;else if(symbol=="IsWindowEnabled")result=f->second.enabled?1:0;else if(symbol=="IsIconic")result=f->second.show_command==2;else if(symbol=="IsZoomed")result=f->second.show_command==3;}
         else if(remote){if(symbol=="IsWindow")result=1;else if(symbol=="IsWindowEnabled")result=remote->enabled?1:0;else if(symbol=="IsIconic")result=remote->show==2;else if(symbol=="IsZoomed")result=remote->show==3;}
     } else if(symbol=="SetFocus" || symbol=="GetFocus"){
         detail::trace_gui_lifecycle(symbol,gui_,process_id(),threads_.current,symbol=="SetFocus"?arg(0):0);

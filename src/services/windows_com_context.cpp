@@ -8,6 +8,7 @@
 #include "shared_rot.hpp"
 #include "shared_com_mailbox.hpp"
 #include "service_callback_task.hpp"
+#include "comsvcs_interfaces.hpp"
 #include <openssl/rand.h>
 #include <algorithm>
 #include <limits>
@@ -74,6 +75,8 @@ std::span<const WindowsServiceDescriptor> com_context_service_descriptors(){
         {"ole32.dll","CoGetApartmentType",2},{"combase.dll","CoGetApartmentType",2},
         {"ole32.dll","CoGetCallContext",2},{"combase.dll","CoGetCallContext",2},{"ole32.dll","CoSwitchCallContext",2},{"combase.dll","CoSwitchCallContext",2},
         {"combase.dll","CoGetSystemSecurityPermissions",2,0,0,1},
+        // CoDecodeProxy(DWORD dwClientPid, UINT64 ui64ProxyAddress, PServerInformation)：UINT64 在 x86 佔兩個堆疊槽。
+        {"combase.dll","CoDecodeProxy",3,2,0,1},
         {"ole32.dll","CoQueryClientBlanket",7},{"combase.dll","CoQueryClientBlanket",7},
         {"ole32.dll","CoImpersonateClient",0},{"combase.dll","CoImpersonateClient",0},{"ole32.dll","CoRevertToSelf",0},{"combase.dll","CoRevertToSelf",0},
         {"ole32.dll","CoSetCancelObject",1},{"combase.dll","CoSetCancelObject",1},
@@ -281,6 +284,21 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_context(GuestState& sta
     }
     try{
 #include "com_registration_misc.inc"
+        if(name=="CoDecodeProxy"){
+            // 偵錯工具用：由 proxy 介面位址找出伺服器端物件。引擎的跨 apartment proxy 都登錄在 com_proxies：proxy 對應來源物件與擁有它的執行緒。
+            // ServerInformation｛dwServerPid, dwServerTid, ui64ServerAddress｝。只能解析本程序的 proxy；其他程序回 ERROR_NOT_SUPPORTED（引擎各程序的
+            // proxy 表不互通）；不是 proxy 的位址回 E_INVALIDARG，已斷線的 proxy 回 RPC_E_DISCONNECTED。
+            const auto client=static_cast<std::uint32_t>(arg(0));const auto address=arg(1),information=arg(2);
+            if(!information)return done(context_invalid);
+            memory.check(GuestAddress{information},16,Access::Write);
+            if(client!=process_id())return done(0x80070032U);
+            const auto* entry=runtime_.com_proxies.objects.get(address);
+            if(!entry)return done(context_invalid);
+            if(!entry->connected)return done(0x80010108U);
+            memory.store(GuestAddress{information},32,process_id());memory.store(GuestAddress{information+4},32,thread_identifier(entry->key.owner));
+            memory.store(GuestAddress{information+8},64,entry->key.original);
+            return done(0);
+        }
         if(name=="CoGetSystemSecurityPermissions"){
             const auto selector=static_cast<std::uint32_t>(arg(0));
             const auto out=arg(1);
@@ -403,6 +421,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_context(GuestState& sta
             if(iid_at)memory.read(GuestAddress{iid_at},iid);
             memory.store(GuestAddress{out},bits,0);
             if(!iid_at)return done(context_invalid);
+            // COM+ 物件內容介面（IObjectContext 等）來自目前執行緒的服務網域（comsvcs）；不在服務網域內時沒有這些介面。
+            if(!selected && comsvcs::is_context_iid(iid)){
+                const auto context=comsvcs_context_interface(iid);
+                if(!context)return done(context_no_interface);
+                memory.store(GuestAddress{out},bits,context);return done(0);
+            }
             const auto token=default_context(selected?static_cast<std::uint32_t>(arg(0)):UINT32_MAX);
             if(!token)return done(failure);
             const bool callback=iid==context_iid(0x1da);

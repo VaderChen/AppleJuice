@@ -81,6 +81,13 @@ std::span<const WindowsServiceDescriptor> ole_wrapper_service_descriptors(){
         {"combase.dll","WdtpInterfacePointer_UserMarshal64",5},
         {"combase.dll","WdtpInterfacePointer_UserUnmarshal64",4},
         {"combase.dll","WdtpInterfacePointer_UserFree64",1},
+        // OLE Automation／資料傳輸的 user marshal（windows_ole_variant_marshal.inc）：Size 的 StartingSize 是 ULONG。
+        {"oleaut32.dll","VARIANT_UserSize",3,0,0,0x2},{"oleaut32.dll","VARIANT_UserMarshal",3},
+        {"oleaut32.dll","VARIANT_UserUnmarshal",3},{"oleaut32.dll","VARIANT_UserFree",2},
+        {"oleaut32.dll","LPSAFEARRAY_UserSize",3,0,0,0x2},{"oleaut32.dll","LPSAFEARRAY_UserMarshal",3},
+        {"oleaut32.dll","LPSAFEARRAY_UserUnmarshal",3},{"oleaut32.dll","LPSAFEARRAY_UserFree",2},
+        {"ole32.dll","STGMEDIUM_UserSize",3,0,0,0x2},{"ole32.dll","STGMEDIUM_UserMarshal",3},
+        {"ole32.dll","STGMEDIUM_UserUnmarshal",3},{"ole32.dll","STGMEDIUM_UserFree",2},
         {"ole32.dll","CoCreateInstanceFromApp",6,0,0,0x14},{"ole32.dll","CoGetInstanceFromFile",8,0,0,0x58},{"ole32.dll","CoGetInstanceFromIStorage",7,0,0,0x28},
         {"ole32.dll","ReadOleStg",6},{"ole32.dll","WriteOleStg",4,0,0,4},
         {"ole32.dll","OpenOrCreateStream",3},{"ole32.dll","ReadStringStream",2},{"ole32.dll","WriteStringStream",2},
@@ -398,6 +405,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole_wrappers(GuestState& st
 #include "windows_propvariant_aggregate.inc"
 #include "windows_ole_record.inc"
 #include "windows_ole_interface_marshal.inc"
+#include "windows_ole_variant_marshal.inc"
             if(name=="OpenOrCreateStream"){
                 const auto storage=call(0),stream_name=call(1),out=call(2);
                 if(!out)co_return finish(e_pointer);

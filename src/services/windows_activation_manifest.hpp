@@ -3,6 +3,7 @@
 #include "image_file_metadata.hpp"
 #include "x64arm/unicode.hpp"
 #include <libxml/parser.h>
+#include <algorithm>
 #include <map>
 #include <set>
 
@@ -65,11 +66,34 @@ inline bool element(xmlNodePtr node,const char* name,const char* ns="urn:schemas
            xmlStrEqual(node->ns->href,BAD_CAST ns) && xmlStrEqual(node->name,BAD_CAST name);
 }
 
+// 識別欄位（架構、公開金鑰權杖、語言、類型）：空白、單一「*」或英數與「-」「_」「.」（不含「..」）。這些欄位會組成存放區路徑。
+inline bool valid_identity_field(std::u16string_view value) {
+    if(value.empty() || value==u"*")return true;
+    if(value.size()>64 || value.find(u"..")!=value.npos)return false;
+    return std::all_of(value.begin(),value.end(),[](char16_t c){
+        return (c>=u'a' && c<=u'z') || (c>=u'A' && c<=u'Z') || (c>=u'0' && c<=u'9') || c==u'-' || c==u'_' || c==u'.';
+    });
+}
+// 版本：1～4 段十進位數字（各段 0～65535），以「.」分隔。
+inline bool valid_version(std::u16string_view text) {
+    std::size_t parts=0,digits=0;std::uint32_t value=0;
+    for(const auto c:text){
+        if(c==u'.'){if(!digits || ++parts>=4)return false;digits=0;value=0;continue;}
+        if(c<u'0' || c>u'9')return false;
+        value=value*10+static_cast<std::uint32_t>(c-u'0');if(value>65535)return false;++digits;
+    }
+    return digits!=0;
+}
+inline bool valid_identity(const Identity& value) {
+    return !value.name.empty() && safe_relative(value.name) && value.name.find_first_of(u"\\/:")==value.name.npos &&
+           valid_version(value.version) && valid_identity_field(value.architecture) && valid_identity_field(value.token) &&
+           valid_identity_field(value.language) && valid_identity_field(value.type);
+}
+
 inline Identity read_identity(xmlNodePtr node) {
     Identity value{fold(attribute(node,"name")),attribute(node,"version"),fold(attribute(node,"processorArchitecture")),
         fold(attribute(node,"publicKeyToken")),fold(attribute(node,"language")),fold(attribute(node,"type"))};
-    if(!safe_relative(value.name) || value.name.find_first_of(u"\\/")!=value.name.npos || value.version.empty())
-        throw SecurityDescriptorError{14001};
+    if(!valid_identity(value))throw SecurityDescriptorError{14001};
     return value;
 }
 
@@ -150,6 +174,33 @@ inline bool matches(const Identity& request,const Identity& candidate,std::u16st
            optional_match(candidate.architecture,architecture);
 }
 
+// WinSxS 組件存放區（sxs.dll IAssemblyCache 的安裝位置）：檔案在 C:\Windows\WinSxS\<鍵>\，資訊清單在 Manifests\<鍵>.manifest。
+// 鍵由架構、名稱、公開金鑰權杖、版本與語言組成（空白或 * 記為 none），尾端是這些欄位的 FNV-1a 雜湊，查詢時不必列舉目錄。
+inline constexpr std::u16string_view sxs_root=u"C:\\Windows\\WinSxS";
+inline std::u16string sxs_key(const Identity& id,std::u16string_view architecture) {
+    if(!valid_identity(id) || !valid_identity_field(architecture))throw SecurityDescriptorError{14001};
+    const auto field=[](std::u16string_view value){return value.empty() || value==u"*"?std::u16string(u"none"):fold(std::u16string(value));};
+    std::u16string key=field(architecture)+u"_"+fold(id.name)+u"_"+field(id.token)+u"_"+id.version+u"_"+field(id.language);
+    std::uint32_t hash=2166136261U;
+    for(const auto c:key){hash^=static_cast<std::uint32_t>(c);hash*=16777619U;}
+    constexpr char16_t digits[]=u"0123456789abcdef";
+    key+=u'_';
+    for(int shift=28;shift>=0;shift-=4)key+=digits[(hash>>shift)&15U];
+    return key;
+}
+// 安裝用的架構欄位：不分架構（空白或 *）記為 none。
+inline std::u16string sxs_install_architecture(const Identity& id) {
+    return id.architecture.empty() || id.architecture==u"*"?std::u16string(u"none"):id.architecture;
+}
+// 查詢時依序嘗試的架構：指定架構只查該架構；空白先查程序架構再查 none；「*」只查 none。
+inline std::vector<std::u16string> sxs_lookup_architectures(const Identity& id,std::u16string_view process) {
+    if(id.architecture==u"*")return {u"none"};
+    if(id.architecture.empty())return {std::u16string(process),u"none"};
+    return {id.architecture,u"none"};
+}
+inline std::u16string sxs_manifest_path(std::u16string_view key) {return std::u16string(sxs_root)+u"\\Manifests\\"+std::u16string(key)+u".manifest";}
+inline std::u16string sxs_assembly_directory(std::u16string_view key) {return std::u16string(sxs_root)+u"\\"+std::u16string(key);}
+
 inline ResolvedManifest resolve(ReadOnlyFiles& files,const Manifest& root,std::u16string_view source_directory,
                                 std::u16string_view assembly_directory,bool x86) {
     struct SystemAssembly {std::u16string_view name,version,filename,provider;};
@@ -183,22 +234,36 @@ inline ResolvedManifest resolve(ReadOnlyFiles& files,const Manifest& root,std::u
                 resolved.dlls.try_emplace(std::u16string(found->filename),Redirect{append_path(u"C:\\Windows\\System32",found->provider),assembly});
                 continue;
             }
+            // 候選位置：私有組件（應用程式目錄、同名子目錄）與 WinSxS 存放區（依程序架構，再查不分架構）。
+            // 帶公開金鑰權杖的共用組件先查存放區；識別不符的候選略過，改試下一個。
             const auto base=std::u16string(assembly_directory.empty()?folder:assembly_directory);
-            const auto subfolder=append_path(base,id.name);
-            bool loaded=false;
-            for(const auto& directory:{base,subfolder}){
-                try{
-                    const auto bytes=read_manifest(files,append_path(directory,id.name+u".manifest"));
-                    const auto child=parse(bytes);
-                    if(!child.identity || !matches(id,*child.identity,architecture))throw SecurityDescriptorError{14001};
-                    const auto assembly=next++;
-                    assemblies.emplace(id,assembly);
-                    self(self,child,directory,assembly,depth+1);
-                    loaded=true;
-                    break;
-                }catch(const SecurityDescriptorError& error){
-                    if(error.code!=2 && error.code!=3)throw;
+            struct Candidate {std::u16string manifest,directory;};
+            std::vector<Candidate> privates{{append_path(base,id.name+u".manifest"),base},
+                {append_path(append_path(base,id.name),id.name+u".manifest"),append_path(base,id.name)}};
+            std::vector<Candidate> stored;
+            if(valid_identity(id))
+                for(const auto& candidate:sxs_lookup_architectures(Identity{id.name,id.version,id.architecture==u"*"?std::u16string():id.architecture,
+                                                                             id.token,id.language,id.type},architecture)){
+                    const auto key=sxs_key(id,candidate);
+                    stored.push_back({sxs_manifest_path(key),sxs_assembly_directory(key)});
                 }
+            const bool shared=!id.token.empty() && id.token!=u"*" && id.token!=u"null";
+            std::vector<Candidate> order=shared?stored:privates;
+            order.insert(order.end(),shared?privates.begin():stored.begin(),shared?privates.end():stored.end());
+            bool loaded=false;
+            for(const auto& candidate:order){
+                Manifest child;
+                try{child=parse(read_manifest(files,candidate.manifest));}
+                catch(const SecurityDescriptorError& error){
+                    if(error.code!=2 && error.code!=3)throw;
+                    continue;
+                }
+                if(!child.identity || !matches(id,*child.identity,architecture))continue;
+                const auto assembly=next++;
+                assemblies.emplace(id,assembly);
+                self(self,child,candidate.directory,assembly,depth+1);
+                loaded=true;
+                break;
             }
             if(!loaded && !dep.optional)throw SecurityDescriptorError{14003};
         }

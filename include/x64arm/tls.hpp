@@ -5,10 +5,13 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <vector>
 namespace x64arm {
 struct NativeTlsSession;
 struct TlsCredentials {
     std::uint32_t protocols{},flags{},minimum_bits{},maximum_bits{};
+    // SCHANNEL_CRED.palgSupportedAlgs 或 SetCredentialsAttributes(SECPKG_ATTR_SUPPORTED_ALGS) 指定的 ALG_ID；空白表示不限制。
+    std::vector<std::uint32_t> algorithms;
     bool operator==(const TlsCredentials&) const = default;
 };
 struct TlsState {

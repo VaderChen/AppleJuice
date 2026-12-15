@@ -226,6 +226,11 @@ const RuntimeFunction* lookup_function(const RuntimeImage& image, std::uint64_t 
         const auto& row=image.functions[static_cast<std::size_t>(delta/12)];
         return row.begin<=offset && offset<row.end?&row:nullptr;
     }
+    if(image.unsorted_functions){
+        // 未排序的動態表：與 Windows 的 RF_UNSORTED 相同逐筆比對，取第一筆涵蓋位址的項目。
+        for(const auto& function:image.functions)if(function.begin<=offset && offset<function.end)return &function;
+        return nullptr;
+    }
     auto found = std::upper_bound(image.functions.begin(), image.functions.end(), offset,
         [](std::uint64_t value, const RuntimeFunction& function) { return value < function.begin; });
     while(found!=image.functions.begin()){
@@ -238,12 +243,19 @@ const RuntimeFunction* lookup_function(const RuntimeImage& image, std::uint64_t 
 namespace {
 template<class Memory>
 void validate_unwind_impl(const Memory& memory, const RuntimeImage& image) {
+    // Windows 載入器不解析 UNWIND_INFO，只在查詢／展開時讀當下內容。加殼映像的 xdata 在載入時可能還是零
+    //（只有虛擬大小的 section，執行期才解開），版本／旗標尚不合法的紀錄留給執行期 parse 驗證，不在載入時拒絕整個映像。
+    const auto unpacked=[&](std::uint64_t unwind){
+        const auto header=memory.load(GuestAddress{rva(image,unwind,1)},8);
+        return ((header&7)==1 || (header&7)==2) && !((header&32) && (header&24));
+    };
     for (const auto& function : image.functions) {
         if(function.begin>=function.end)continue;
         auto current = function;std::array<std::uint32_t,32> visited{};std::size_t depth=0;
         for (;;) {
             if(depth==visited.size() || std::find(visited.begin(),visited.begin()+depth,current.unwind)!=visited.begin()+depth)throw HostCallFault("chained unwind 循環或過深");
             visited[depth++]=current.unwind;
+            if(!unpacked(current.unwind))break;
             const auto info = parse(memory, image, current.unwind, false);
             // Windows 以 ControlPc 相對 CodeOffset 決定要還原的操作；SizeOfProlog
             // 可大於此筆函式範圍（例如重排後共用 xdata），不是載入時的範圍限制。
@@ -254,6 +266,7 @@ void validate_unwind_impl(const Memory& memory, const RuntimeImage& image) {
                     throw HostCallFault("unwind v2 epilog 超出函式範圍");
             if (!(info.flags & 4)) break;
             const auto linked = chain(memory, image, info.tail);
+            if(!unpacked(linked.unwind))break;
             const auto parent = parse(memory, image, linked.unwind, false);
             if (info.frame != parent.frame || info.frame_offset != parent.frame_offset) throw HostCallFault("chained unwind frame register 不一致");
             current = linked;
@@ -309,7 +322,7 @@ UnwindResult virtual_unwind(const GuestMemory& memory, const RuntimeImage& image
                 const auto frame = checked_add(sp, code.info * 8U);
                 next.rip = GuestAddress{memory.load(GuestAddress{frame}, 64)};
                 next.rflags = memory.load(GuestAddress{frame + 16}, 64);
-                sp = memory.load(GuestAddress{frame + 24}, 64); return result;
+                sp = memory.load(GuestAddress{frame + 24}, 64); result.machine_frame = true; return result;
             }
             default: throw HostCallFault("未支援的 unwind code");
             }

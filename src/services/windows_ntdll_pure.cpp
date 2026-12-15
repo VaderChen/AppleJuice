@@ -3,6 +3,8 @@
 #include "guest_counted_string.hpp"
 #include "x64arm/windows_version.hpp"
 #include "message_digest.hpp"
+#include "nls_codepage_table.hpp"
+#include "ansi_codepage.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -116,7 +118,7 @@ std::span<const WindowsServiceDescriptor> ntdll_pure_service_descriptors(){
         {"ntdll.dll","MD4Init",1},{"ntdll.dll","MD4Update",3,0,0,0x4},{"ntdll.dll","MD4Final",1},{"ntdll.dll","MD5Init",1},{"ntdll.dll","MD5Update",3,0,0,0x4},{"ntdll.dll","MD5Final",1},
         {"ntdll.dll","A_SHAInit",1},{"ntdll.dll","A_SHAUpdate",3,0,0,0x4},{"ntdll.dll","A_SHAFinal",2},
         // 自訂字碼頁表
-        {"ntdll.dll","RtlInitCodePageTable",2},{"ntdll.dll","RtlCustomCPToUnicodeN",6,0,0,0x24},{"ntdll.dll","RtlUnicodeToCustomCPN",6,0,0,0x24},{"ntdll.dll","RtlUpcaseUnicodeToCustomCPN",6,0,0,0x24},
+        {"ntdll.dll","RtlInitCodePageTable",2},{"ntdll.dll","RtlInitNlsTables",4},{"ntdll.dll","RtlResetRtlTranslations",1},{"ntdll.dll","RtlCustomCPToUnicodeN",6,0,0,0x24},{"ntdll.dll","RtlUnicodeToCustomCPN",6,0,0,0x24},{"ntdll.dll","RtlUpcaseUnicodeToCustomCPN",6,0,0,0x24},
         // PE 映像
         {"ntdll.dll","RtlImageNtHeader",1},{"ntdll.dll","RtlImageDirectoryEntryToData",4,0,0,0x6},{"ntdll.dll","RtlImageRvaToSection",3,0,0,0x4},
         {"ntdll.dll","RtlImageRvaToVa",4,0,0,0x4},{"ntdll.dll","RtlAddressInSectionTable",3,0,0,0x4},
@@ -399,19 +401,24 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_pure(GuestState& stat
             for(auto& c:first)c=upper(c);for(auto& c:second)c=upper(c);return done(first==second?1U:0U);
         }
         if(name=="RtlAnsiCharToUnicodeChar"){
-            // (PUCHAR* Source)：解碼一個 UTF-8 字元並前移指標；無效位元組視為單一位元組並回 U+FFFD。
+            // (PUCHAR* Source)：以 ANSI 碼頁解碼一個字元並前移指標。DBCS 前導位元組一律連同下一個位元組（與 Windows 相同）；
+            // UTF-8 的無效位元組視為單一位元組並回 U+FFFD。
             const auto pointer=memory.load(GuestAddress{arg(0)},bits);const auto lead=static_cast<std::uint8_t>(memory.load(GuestAddress{pointer},8));
-            const unsigned length=lead<0x80?1U:(lead>>5)==6?2U:(lead>>4)==14?3U:(lead>>3)==30?4U:1U;
+            const NlsCodePageTable* table=rtl_translations_?&(*rtl_translations_)[0]:nullptr;
+            const bool utf8=table?table->page==65001:process_ansi_is_utf8();
+            unsigned length=1;
+            if(utf8)length=lead<0x80?1U:(lead>>5)==6?2U:(lead>>4)==14?3U:(lead>>3)==30?4U:1U;
+            else if(table?(table->dbcs && nls_table::word(memory,table->offsets+std::uint64_t{lead}*2)):ansi_lead_byte(lead))length=2;
             std::string bytes(length,'\0');for(unsigned i=0;i<length;++i)bytes[i]=static_cast<char>(memory.load(GuestAddress{pointer+i},8));
-            const auto text=utf8_to_utf16_lossy(bytes);const auto consumed=text.size()==1 || lead<0x80?length:1U;
+            const auto text=rtl_to_unicode(memory,bytes,false);const auto consumed=!utf8 || text.size()==1 || lead<0x80?length:1U;
             memory.store(GuestAddress{arg(0)},bits,pointer+consumed);return done(text.empty()?0xfffdU:text[0]);
         }
         if(name.ends_with("StringToAnsiSize") || name.ends_with("StringToOemSize")){
-            // UNICODE_STRING → 系統碼頁所需位元組數（含 NUL）。
-            return done(utf16_to_utf8_lossy(wide_text(header(arg(0)))).size()+1);
+            // UNICODE_STRING → ANSI／OEM 碼頁所需位元組數（含 NUL）。
+            return done(rtl_from_unicode(memory,wide_text(header(arg(0))),name.ends_with("OemSize")).size()+1);
         }
         if(name.ends_with("StringToUnicodeSize")){
-            return done((utf8_to_utf16_lossy(narrow_text(header(arg(0)))).size()+1)*2);
+            return done((rtl_to_unicode(memory,narrow_text(header(arg(0))),name.find("Oem")!=std::string_view::npos).size()+1)*2);
         }
         if(name=="RtlOemStringToCountedUnicodeString" || name=="RtlUnicodeStringToCountedOemString" ||
            name=="RtlUpcaseUnicodeStringToCountedOemString"){
@@ -419,11 +426,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_pure(GuestState& stat
             const auto source=header(arg(1));
             std::vector<std::uint8_t> data;
             if(name=="RtlOemStringToCountedUnicodeString"){
-                data=bytes_of(utf8_to_utf16_lossy(narrow_text(source)));
+                data=bytes_of(rtl_to_unicode(memory,narrow_text(source),true));
             }else{
                 auto text=wide_text(source);
                 if(upcase)for(auto& c:text)c=upper(c);
-                const auto encoded=utf16_to_utf8_lossy(text);
+                const auto encoded=rtl_from_unicode(memory,text,true);
                 data.assign(encoded.begin(),encoded.end());
             }
             const auto destination=arg(0);
@@ -443,8 +450,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_pure(GuestState& stat
                 if(data.size()>target.capacity){
                     // 大寫版本會複製可容納的完整字元；一般版本只回報所需長度。
                     if(upcase){
-                        std::size_t used=target.capacity;
-                        while(used && (data[used]&0xc0U)==0x80U)--used;
+                        const auto used=rtl_prefix(memory,std::string_view(reinterpret_cast<const char*>(data.data()),data.size()),target.capacity,true);
                         if(used)memory.write(GuestAddress{target.buffer},std::span(data).first(used));
                         set_length(destination,target.capacity);
                     }
@@ -454,31 +460,49 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_pure(GuestState& stat
             return done(store_counted(destination,std::move(data),0,allocate));
         }
         if(name=="RtlUpcaseUnicodeStringToAnsiString" || name=="RtlUpcaseUnicodeStringToOemString"){
-            auto text=wide_text(header(arg(1)));for(auto& c:text)c=upper(c);const auto converted=utf16_to_utf8_lossy(text);
-            return done(store_counted(arg(0),std::vector<std::uint8_t>(converted.begin(),converted.end()),1,byte(2)!=0));
+            // NT 語義：所需長度（含 NUL）超過 MAXUSHORT 回 STATUS_INVALID_PARAMETER_2；不配置時先把 Length 設成所需長度，
+            // Length >= MaximumLength（放不下 NUL）回 STATUS_BUFFER_OVERFLOW、不寫內容（大寫版本沒有部分複製）。
+            auto text=wide_text(header(arg(1)));for(auto& c:text)c=upper(c);const auto converted=rtl_from_unicode(memory,text,name.ends_with("OemString"));
+            if(converted.size()+1>0xffffU)return done(0xc00000f0U);
+            const bool allocate=byte(2)!=0;
+            if(!allocate){const auto target=header(arg(0));set_length(arg(0),converted.size());if(converted.size()>=target.capacity)return done(0x80000005U);}
+            return done(store_counted(arg(0),std::vector<std::uint8_t>(converted.begin(),converted.end()),1,allocate));
         }
         if(name=="RtlUpcaseUnicodeToMultiByteN" || name=="RtlUpcaseUnicodeToOemN"){
             // (Dest, DestBytes, BytesWritten*, Source, SourceBytes)：不附加 NUL，截斷在完整字元邊界。
             auto text=read_utf16_counted(memory,GuestAddress{arg(3)},u32(4)/2);for(auto& c:text)c=upper(c);
-            auto converted=utf16_to_utf8_lossy(text);std::size_t written=std::min<std::size_t>(converted.size(),u32(1));
-            if(written<converted.size())while(written && (static_cast<unsigned char>(converted[written])&0xc0U)==0x80U)--written;
+            const bool oem=name=="RtlUpcaseUnicodeToOemN";
+            const auto converted=rtl_from_unicode(memory,text,oem);const auto written=rtl_prefix(memory,converted,u32(1),oem);
             if(written)memory.write(GuestAddress{arg(0)},std::span(reinterpret_cast<const std::uint8_t*>(converted.data()),written));
             if(arg(2))memory.store(GuestAddress{arg(2)},32,written);return done(0);
         }
         if(name=="RtlIsNameLegalDOS8Dot3"){
             // (UNICODE_STRING* Name, OEM_STRING* OemName 可為 NULL, BOOLEAN* NameContainsSpaces)：檢查 8.3 名稱規則。
-            const auto text=wide_text(header(arg(0)));const auto converted=[&]{std::u16string up=text;for(auto& c:up)c=upper(c);return utf16_to_utf8_lossy(up);}();
-            if(arg(1)){const auto oem=header(arg(1));if(converted.size()<=oem.capacity){memory.write(GuestAddress{oem.buffer},std::span(reinterpret_cast<const std::uint8_t*>(converted.data()),converted.size()));set_length(arg(1),converted.size());}}
+            const auto text=wide_text(header(arg(0)));const auto converted=[&]{std::u16string up=text;for(auto& c:up)c=upper(c);return rtl_from_unicode(memory,up,true);}();
+            // OemName 由 RtlUpcaseUnicodeStringToCountedOemString(OemName, Name, FALSE) 填入：容量不足（STATUS_BUFFER_OVERFLOW）即回 FALSE，不寫 NameContainsSpaces。
+            if(arg(1)){const auto oem=header(arg(1));if(converted.size()>oem.capacity)return done(0);
+                memory.write(GuestAddress{oem.buffer},std::span(reinterpret_cast<const std::uint8_t*>(converted.data()),converted.size()));set_length(arg(1),converted.size());}
             bool spaces=false,legal=!converted.empty() && converted.size()<=12;
             if(converted=="." || converted==".."){if(arg(2))memory.store(GuestAddress{arg(2)},8,0);return done(1);}
             const auto dot=converted.find('.');
             if(legal){
                 const auto base=converted.substr(0,dot),extension=dot==std::string::npos?std::string{}:converted.substr(dot+1);
                 legal=!base.empty() && base.size()<=8 && extension.size()<=3 && (dot==std::string::npos || (!extension.empty() && extension.find('.')==std::string::npos));
-                for(const auto c:base+extension){
-                    if(static_cast<unsigned char>(c)<0x20 || std::string_view("\"*+,/:;<=>?[\\]|").find(c)!=std::string_view::npos)legal=false;
-                    if(c==' ')spaces=true;
-                }
+                // OEM 雙位元組字元：尾隨位元組不檢查非法字元；前導位元組不可是主檔名第 8 個位元組或段落的最後一個位元組。
+                const NlsCodePageTable* oem_table=rtl_translations_?&(*rtl_translations_)[1]:nullptr;
+                const auto lead_byte=[&](unsigned char c){
+                    if(oem_table)return oem_table->dbcs && nls_table::word(memory,oem_table->offsets+std::uint64_t{c}*2)!=0;
+                    return !process_ansi_is_utf8() && ansi_lead_byte(c);
+                };
+                const auto scan=[&](const std::string& part,bool primary){
+                    for(std::size_t i=0;i<part.size();++i){
+                        const auto c=static_cast<unsigned char>(part[i]);
+                        if(lead_byte(c)){if((primary && i>=7) || i+1>=part.size())legal=false;++i;continue;}
+                        if(c<0x20 || std::string_view("\"*+,/:;<=>?[\\]|").find(static_cast<char>(c))!=std::string_view::npos)legal=false;
+                        if(c==' ')spaces=true;
+                    }
+                };
+                scan(base,true);scan(extension,false);
                 if(legal && (base.back()==' ' || (!extension.empty() && extension.back()==' ')))legal=false;
             }
             if(arg(2))memory.store(GuestAddress{arg(2)},8,spaces?1U:0U);return done(legal?1U:0U);
@@ -713,58 +737,55 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_pure(GuestState& stat
             store_state();return done(0);
         }
         if(name=="RtlInitCodePageTable" || name=="RtlCustomCPToUnicodeN" || name=="RtlUnicodeToCustomCPN" || name=="RtlUpcaseUnicodeToCustomCPN"){
-            // CPTABLEINFO {USHORT CodePage, MaximumCharacterSize, DefaultChar, UniDefaultChar, TransDefaultChar, TransUniDefaultChar, DBCSCodePage; UCHAR LeadByte[12];
-            //              PUSHORT MultiByteTable; PVOID WideCharTable; PUSHORT DBCSRanges; PUSHORT DBCSOffsets}；指標從 28（x86）或 32（x64）位元組開始。
-            const std::uint64_t pointers=x86_?28:32;const auto info=arg(0);
-            const auto word=[&](std::uint64_t address){return static_cast<std::uint16_t>(memory.load(GuestAddress{address},16));};
-            const auto pointer=[&](unsigned index){return memory.load(GuestAddress{info+pointers+index*unit},bits);};
+            // CPTABLEINFO 與 NLS 碼頁檔的格式、查表規則見 nls_codepage_table.hpp（RtlInitNlsTables 與 RtlResetRtlTranslations 共用）。
             if(name=="RtlInitCodePageTable"){
-                // NLS 碼頁檔：表頭（字數、碼頁、最大字元長度、四個預設字元、12 個前導位元組），接著 [到 WideCharTable 的字數] MultiByteTable[256]、
-                // [字形表旗標（非 0 時接 256 項）]、[DBCS 範圍數] 與各前導位元組的位移表；UTF-8（65001）沒有表格。
-                const auto base=arg(0),out=arg(1);
-                for(std::uint64_t offset=0;offset<pointers+4*unit;offset+=2)memory.store(GuestAddress{out+offset},16,0);
-                if(word(base+2)==65001){
-                    const std::array<std::uint16_t,6> fields{65001,4,'?',0xfffd,'?','?'};for(unsigned i=0;i<fields.size();++i)memory.store(GuestAddress{out+i*2},16,fields[i]);return done(0);
-                }
-                for(unsigned i=1;i<=6;++i)memory.store(GuestAddress{out+(i-1)*2},16,word(base+i*2));
-                std::array<std::uint8_t,12> lead{};memory.read(GuestAddress{base+14},lead);memory.write(GuestAddress{out+14},lead);
-                auto at=base+std::uint64_t{word(base)}*2;const auto wide=at+(std::uint64_t{word(at)}+1)*2;const auto multi=at+2;at=multi+512;
-                // 字形表旗標之後（有字形表時再跳過 256 項）為 DBCS 範圍數。
-                const auto glyph=at;at=glyph+2;if(word(glyph))at+=512;const auto ranges=at;const bool dbcs=word(ranges)!=0;
-                memory.store(GuestAddress{out+12},16,dbcs?1:0);
-                memory.store(GuestAddress{out+pointers},bits,multi);memory.store(GuestAddress{out+pointers+unit},bits,wide);
-                memory.store(GuestAddress{out+pointers+2*unit},bits,ranges);memory.store(GuestAddress{out+pointers+3*unit},bits,dbcs?ranges+2:0);
-                return done(0);
+                // (USHORT* TableBase, CPTABLEINFO*)：解析 NLS 碼頁檔；UTF-8（65001）沒有表格。
+                nls_table::write_info(memory,arg(1),x86_,nls_table::parse_file(memory,arg(0)));return done(0);
             }
             // 轉換：(info, 目的, 目的位元組上限, 寫入位元組數（可為 NULL）, 來源, 來源位元組數)；輸出不足時截斷，與 RtlMultiByteToUnicodeN 相同回傳 STATUS_SUCCESS。
             const auto destination=arg(1),capacity=static_cast<std::uint64_t>(u32(2)),count_pointer=arg(3),source=arg(4),length=static_cast<std::uint64_t>(u32(5));
             if(length>output_limit)return done(status_no_memory);
-            const bool utf8=word(info)==65001,dbcs=word(info+12)!=0;const auto multi=pointer(0),wide=pointer(1),offsets=pointer(3);
+            const auto table=nls_table::read_info(memory,arg(0),x86_);
             std::vector<std::uint8_t> out;
             if(name=="RtlCustomCPToUnicodeN"){
                 std::vector<std::uint8_t> input(static_cast<std::size_t>(length));memory.read(GuestAddress{source},input);
-                if(utf8){auto text=utf8_to_utf16_lossy(std::string_view(reinterpret_cast<const char*>(input.data()),input.size()));out=utf16_payload(text);
-                    out.resize(std::min<std::size_t>(out.size(),static_cast<std::size_t>(capacity&~std::uint64_t{1})));
-                    if(out.size()>=2 && out.size()<text.size()*2){const auto last=static_cast<unsigned>(out[out.size()-2])|(static_cast<unsigned>(out[out.size()-1])<<8);if(last>=0xd800 && last<=0xdbff)out.resize(out.size()-2);}}
-                else for(std::size_t i=0;i<input.size() && out.size()+2<=capacity;++i){
-                    std::uint16_t value=word(multi+std::uint64_t{input[i]}*2);
-                    if(dbcs){const auto lead=word(offsets+std::uint64_t{input[i]}*2);if(lead && i+1<input.size())value=word(offsets+(std::uint64_t{lead}+input[++i])*2);}
-                    out.push_back(static_cast<std::uint8_t>(value));out.push_back(static_cast<std::uint8_t>(value>>8));
-                }
+                out=utf16_payload(nls_table::decode(memory,table,input,static_cast<std::size_t>(capacity/2)));
             }else{
                 auto text=read_utf16_counted(memory,GuestAddress{source},static_cast<std::size_t>(length/2));
                 if(name.starts_with("RtlUpcase"))for(auto& c:text)c=upper(c);
-                if(utf8){const auto narrow=utf16_to_utf8_lossy(text);out.assign(narrow.begin(),narrow.end());
-                    if(out.size()>capacity){std::size_t keep=static_cast<std::size_t>(capacity);while(keep && (out[keep]&0xc0U)==0x80U)--keep;out.resize(keep);}}
-                else for(const auto c:text){
-                    if(!dbcs){if(out.size()+1>capacity)break;out.push_back(static_cast<std::uint8_t>(memory.load(GuestAddress{wide+c},8)));continue;}
-                    const auto value=word(wide+std::uint64_t{c}*2);
-                    if(value&0xff00U){if(out.size()+2>capacity)break;out.push_back(static_cast<std::uint8_t>(value>>8));out.push_back(static_cast<std::uint8_t>(value));}
-                    else{if(out.size()+1>capacity)break;out.push_back(static_cast<std::uint8_t>(value));}
-                }
+                out=nls_table::encode(memory,table,text,static_cast<std::size_t>(capacity));
             }
             if(!out.empty())memory.write(GuestAddress{destination},out);
             if(count_pointer)memory.store(GuestAddress{count_pointer},32,out.size());
+            return done(0);
+        }
+        if(name=="RtlInitNlsTables"){
+            // (AnsiNlsBase, OemNlsBase, LanguageNlsBase, NLSTABLEINFO*)：NLSTABLEINFO 依序為 OemTableInfo、AnsiTableInfo、
+            // UpperCaseTable、LowerCaseTable。兩個碼頁檔各自以 RtlInitCodePageTable 的規則解析；大小寫檔（l_intl.nls）為
+            // [版本][大寫表 WORD 數+1][大寫表][小寫表 WORD 數+1][小寫表]，兩個指標指向各表的第一個 WORD。
+            const auto size=nls_table::info_size(x86_),info=arg(3),casing=arg(2);
+            memory.check(GuestAddress{info},static_cast<std::size_t>(2*size+2*unit),Access::Write);
+            const auto ansi=nls_table::parse_file(memory,arg(0)),oem=nls_table::parse_file(memory,arg(1));
+            const auto upper_words=nls_table::word(memory,casing+2);
+            nls_table::write_info(memory,info,x86_,oem);nls_table::write_info(memory,info+size,x86_,ansi);
+            memory.store(GuestAddress{info+2*size},bits,casing+4);
+            memory.store(GuestAddress{info+2*size+unit},bits,casing+(std::uint64_t{upper_words}+2)*2);
+            return done(0);
+        }
+        if(name=="RtlResetRtlTranslations"){
+            // (const NLSTABLEINFO*)：之後 ntdll 的 ANSI／OEM 轉換（RtlMultiByteToUnicodeN、RtlAnsiStringToUnicodeString、
+            // RtlUnicodeToOemN 等）改用這兩個碼頁表（表格留在呼叫端的記憶體，與 Windows 相同只複製 CPTABLEINFO），並更新
+            // NlsAnsiCodePage 與 NlsMbCodePageTag／NlsMbOemCodePageTag；大小寫表不變。GetACP 等 Win32 碼頁不受影響。
+            const auto size=nls_table::info_size(x86_);
+            const auto oem=nls_table::read_info(memory,arg(0),x86_),ansi=nls_table::read_info(memory,arg(0)+size,x86_);
+            rtl_translations_=std::array<NlsCodePageTable,2>{ansi,oem};
+            const auto publish=[&](std::string_view symbol,std::uint16_t value,unsigned bytes){
+                const auto address=builtin_constant_address("ntdll.dll",symbol);if(!address.value)return;
+                const std::array<std::uint8_t,2> data{static_cast<std::uint8_t>(value),static_cast<std::uint8_t>(value>>8)};
+                memory.update_readonly(address,std::span<const std::uint8_t>(data).first(bytes));
+            };
+            // 與載入時的匯出值同一規則：UTF-8 與 DBCS 碼頁都屬多位元組碼頁。
+            publish("NlsAnsiCodePage",ansi.page,2);publish("NlsMbCodePageTag",ansi.max_bytes>1?1:0,1);publish("NlsMbOemCodePageTag",oem.max_bytes>1?1:0,1);
             return done(0);
         }
         if(name=="RtlComputeCrc32"){
@@ -846,5 +867,19 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_pure(GuestState& stat
         }
     }catch(const std::bad_alloc&){return done(status_no_memory);}
     throw HostCallFault("未知的 ntdll 純運算服務");
+}
+// Rtl ANSI／OEM 轉換的共用碼頁：預設為程序 ANSI 碼頁（與匯出的 NlsAnsiCodePage 相同，OEM 碼頁與 ANSI 相同）；
+// RtlResetRtlTranslations 之後改用呼叫端提供的碼頁表。
+std::u16string WindowsServices::rtl_to_unicode(const GuestMemory& memory,std::string_view bytes,bool oem) const{
+    if(rtl_translations_)return nls_table::decode(memory,(*rtl_translations_)[oem?1:0],std::span(reinterpret_cast<const std::uint8_t*>(bytes.data()),bytes.size()));
+    return ansi_to_utf16_lossy(bytes);
+}
+std::string WindowsServices::rtl_from_unicode(const GuestMemory& memory,std::u16string_view text,bool oem) const{
+    if(rtl_translations_){const auto bytes=nls_table::encode(memory,(*rtl_translations_)[oem?1:0],text);return std::string(bytes.begin(),bytes.end());}
+    return process_ansi_is_utf8()?utf16_to_utf8_lossy(text):utf16_to_ansi(text);
+}
+std::size_t WindowsServices::rtl_prefix(const GuestMemory& memory,std::string_view bytes,std::size_t maximum,bool oem) const{
+    if(rtl_translations_)return nls_table::prefix(memory,(*rtl_translations_)[oem?1:0],std::span(reinterpret_cast<const std::uint8_t*>(bytes.data()),bytes.size()),maximum);
+    return ansi_prefix_length(bytes,maximum);
 }
 }

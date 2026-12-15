@@ -77,13 +77,30 @@ std::optional<std::uint32_t> WindowsServices::invoke_etw_consumer(GuestState& st
             if(etw_class_callbacks_.size()>=4096 && !etw_class_callbacks_.contains(guid))return finish(8);
             etw_class_callbacks_.insert_or_assign(guid,arg(1));return finish(0);
         }
+        if(name=="QueryTraceProcessingHandle"){
+            // (ProcessingHandle, InformationClass, InBuffer, InBufferSize, OutBuffer, OutBufferSize, ReturnLength)：OpenTrace 取得的消費端 handle。
+            // EtwQueryPartitionInformation（1）：ETW_TRACE_PARTITION_INFORMATION {PartitionId, ParentId, QpcOffsetFromRoot, PartitionType}（48 位元組）；
+            // sandbox 的追蹤不屬於任何容器分割區，各欄為 0。EtwQueryLogFileHeader（4）：OpenTrace 時取得的 TRACE_LOGFILE_HEADER
+            // （名稱指標指向本 handle 的快照，CloseTrace 前有效）。輸出緩衝區不足時 ReturnLength 寫回所需大小並回報 ERROR_INSUFFICIENT_BUFFER。
+            const auto found=etw_consumers_.find(arg(0));if(found==etw_consumers_.end())return finish(6);
+            const auto info_class=static_cast<std::uint32_t>(arg(1)),out_size=static_cast<std::uint32_t>(arg(5));
+            if(static_cast<std::uint32_t>(arg(3)) && !arg(2))return finish(87);
+            std::vector<std::uint8_t> bytes;
+            if(info_class==1)bytes.assign(48,0);
+            else if(info_class==4){bytes.resize(etw::guest::logfile_header(found->second.header,x86_,0,0).size());memory.read(GuestAddress{found->second.snapshot+shape.logfile_header},bytes);}
+            else return finish(info_class==2 || info_class==3?50U:87U);
+            if(arg(6))memory.store(GuestAddress{arg(6)},32,bytes.size());
+            if(out_size<bytes.size())return finish(122);
+            if(!arg(4))return finish(87);
+            memory.write(GuestAddress{arg(4)},bytes);return finish(0);
+        }
         if(opening){if(!arg(0))return fail(87);memory.check(GuestAddress{arg(0)},shape.logfile,Access::Read);memory.check(GuestAddress{arg(0)},shape.logfile,Access::Write);
             const auto file=memory.load(GuestAddress{arg(0)},static_cast<std::uint8_t>(shape.unit*8)),logger=memory.load(GuestAddress{arg(0)+shape.unit},static_cast<std::uint8_t>(shape.unit*8));
             const auto mode=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(0)+shape.unit*2+12},32));if(mode&~0x10001100U)return fail(87);
             const bool realtime=(mode&0x100U)!=0,wide=name.ends_with('W');if((file && logger) || (realtime?(!logger || file):(!file || logger)))return fail(161);
             const auto source=wide?read_utf16(memory,GuestAddress{realtime?logger:file}):ansi_to_utf16(read_ansi(memory,realtime?logger:file,32767));etw::Result result;
             if(realtime){const auto session=runtime_.traces.find_session(source);const auto found=etw_sessions_.find(session);if(found==etw_sessions_.end())return fail(4201);
-                if(!etw_session_access(found->second))return fail(5);result=runtime_.traces.open_realtime(source);}
+                if(!etw_session_access(found->second,0x400U))return fail(5);result=runtime_.traces.open_realtime(source);}
             else{const auto opened=filesystem_.open_reader(utf16_to_utf8(source));if(opened.error)return fail(opened.error);if(opened.metadata.size>512U*1024U*1024U)return fail(8);
                 etw::Bytes bytes(static_cast<std::size_t>(opened.metadata.size));std::size_t at=0;while(at<bytes.size()){const auto read=opened.file->read(std::span(bytes).subspan(at),at);if(read.error || !read.bytes)return fail(read.error?read.error:38U);at+=static_cast<std::size_t>(read.bytes);}
                 try{result=runtime_.traces.open_file(etw::parse(bytes));}catch(const etw::Error& error){return fail(error.failure==etw::Failure::Unsupported?50U:13U);}}

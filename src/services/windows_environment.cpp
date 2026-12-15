@@ -23,6 +23,8 @@
 #include "windows_native_process_parameters.hpp"
 #include "windows_session_identity.hpp"
 #include "crt_os_error.hpp"
+#include "computer_name_rules.hpp"
+#include "primary_domain_policy.hpp"
 #include <algorithm>
 #include <bit>
 #include <functional>
@@ -33,10 +35,10 @@
 #endif
 namespace x64arm {
 namespace {
-// 與虛擬 Windows 的本機帳號／電腦名稱一致；沒有網域加入或 AD 升級作業。
+// 與虛擬 Windows 的本機帳號／電腦名稱一致；沒有 AD 升級作業。工作群組／主要網域與 LSA 共用（primary_domain_policy.hpp）。
 struct VirtualDomainState {
     std::u16string_view computer{guest_computer_name};
-    std::uint32_t join_status{1},role{},flags{},upgrade{},operation{};
+    std::uint32_t flags{},upgrade{},operation{};
 };
 constexpr VirtualDomainState virtual_domain;
 std::u16string environment_key(std::u16string value) {
@@ -890,15 +892,35 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
             if(!server.empty() && server!=virtual_domain.computer)result=53;
             else if(level<1 || level>3)result=87;
             else {
-                const auto structure=level==1?(x86_?36U:48U):level==2?8U:4U;
-                const auto size=structure+(level==1?2U:0U);const auto buffer=allocate_heap(memory,size);
-                if(!buffer)result=8;
+                // DSROLE_PRIMARY_DOMAIN_INFO_BASIC {MachineRole, Flags, DomainNameFlat, DomainNameDns, DomainForestName, DomainGuid}：工作群組為
+                // DsRole_RoleStandaloneWorkstation（0），DomainNameFlat 為工作群組名稱；LSA 主要網域有 SID 時為 DsRole_RoleMemberWorkstation（1），
+                // DNS 網域與樹系名稱、網域 GUID 取自 LSA 的 DNS 網域原則（PolicyDnsDomainInformation），沒有設定時為 NULL；GUID 非零時 Flags 含
+                // DSROLE_PRIMARY_DOMAIN_GUID_PRESENT（0x01000000）。
+                primary_domain::Info domain;
+                if(level==1)if(const auto error=primary_domain::read(runtime_.registry,registry_file_,&registry_store_cache_,domain))result=error;
+                const auto structure=level==1?(x86_?36U:48U):level==2?8U:4U;const unsigned unit=x86_?4U:8U;
+                std::vector<std::pair<unsigned,std::vector<std::uint8_t>>> strings; // (指標欄位位移, UTF-16 內容)
+                bool guid_present=false;
+                if(level==1){
+                    strings.emplace_back(8U,utf16_bytes(domain.name));
+                    if(domain.member()){
+                        if(!domain.dns_domain.empty())strings.emplace_back(8U+unit,utf16_bytes(domain.dns_domain));
+                        if(!domain.dns_forest.empty())strings.emplace_back(8U+2*unit,utf16_bytes(domain.dns_forest));
+                        guid_present=domain.guid.size()==16 && std::any_of(domain.guid.begin(),domain.guid.end(),[](auto b){return b!=0;});
+                    }
+                }
+                std::uint32_t size=structure;for(const auto& item:strings)size+=static_cast<std::uint32_t>(item.second.size());
+                const auto buffer=result?0:allocate_heap(memory,size);
+                if(result){}
+                else if(!buffer)result=8;
                 else {
                     memory.write(GuestAddress{buffer},std::vector<std::uint8_t>(size));
                     if(level==1){
-                        memory.store(GuestAddress{buffer},32,virtual_domain.role);
-                        memory.store(GuestAddress{buffer+4},32,virtual_domain.flags);
-                        memory.store(GuestAddress{buffer+8},x86_?32:64,buffer+structure);
+                        memory.store(GuestAddress{buffer},32,domain.member()?1U:0U);
+                        memory.store(GuestAddress{buffer+4},32,virtual_domain.flags|(guid_present?0x01000000U:0U));
+                        auto at=buffer+structure;
+                        for(const auto& [field,bytes]:strings){memory.store(GuestAddress{buffer+field},x86_?32:64,at);memory.write(GuestAddress{at},bytes);at+=bytes.size();}
+                        if(guid_present)memory.write(GuestAddress{buffer+8+3*unit},domain.guid);
                     }else memory.store(GuestAddress{buffer},32,level==2?virtual_domain.upgrade:virtual_domain.operation);
                     memory.store(GuestAddress{arg(2)},x86_?32:64,buffer);
                 }
@@ -916,8 +938,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
         auto server=arg(0)?environment_key(read_utf16(memory,GuestAddress{arg(0)})):std::u16string{};if(server.starts_with(u"\\\\"))server.erase(0,2);
         if(!arg(1) || !arg(2))result=87;
         else if(!server.empty() && server!=virtual_domain.computer)result=53;
-        else {memory.check(GuestAddress{arg(1)},x86_?4:8,Access::Write);memory.check(GuestAddress{arg(2)},4,Access::Write);
-            memory.store(GuestAddress{arg(1)},x86_?32:64,0);memory.store(GuestAddress{arg(2)},32,virtual_domain.join_status);} // 與 GetComputerNameEx 的獨立、未加入網域狀態一致。
+        else {
+            // 工作群組電腦回 NetSetupWorkgroupName（2）與工作群組名稱，LSA 主要網域有 SID 時回 NetSetupDomainName（3）；名稱以 NetApiBufferFree 釋放。
+            memory.check(GuestAddress{arg(1)},x86_?4:8,Access::Write);memory.check(GuestAddress{arg(2)},4,Access::Write);
+            memory.store(GuestAddress{arg(1)},x86_?32:64,0);memory.store(GuestAddress{arg(2)},32,0);
+            primary_domain::Info domain;
+            if(const auto error=primary_domain::read(runtime_.registry,registry_file_,&registry_store_cache_,domain))result=error;
+            else {
+                const auto bytes=utf16_bytes(domain.name);const auto buffer=allocate_heap(memory,bytes.size());
+                if(!buffer)result=8;
+                else {memory.write(GuestAddress{buffer},bytes);memory.store(GuestAddress{arg(1)},x86_?32:64,buffer);memory.store(GuestAddress{arg(2)},32,domain.member()?3U:2U);}
+            }
+        }
     } else if(symbol=="NetUserGetInfo"){
         // 與 GetUserName／GetUserNameEx／IsUserAnAdmin 共用同一個未提升、本機虛擬帳號。
         // 目前沒有網域帳號資料庫；不從宿主洩漏使用者或管理權限。
@@ -1086,15 +1118,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
         // 新名稱寫入登錄，重新開機後才生效（與 Windows 相同），GetComputerName 仍回報目前名稱。
         // 經 RegSetKeyValueW 寫入，沿用登錄的 ACL、交易與通知契約；DNS 主機名稱同時更新 NetBIOS 名稱。
         const bool extended=symbol.starts_with("SetComputerNameEx");const auto type=extended?static_cast<std::uint32_t>(arg(0)):4U;const unsigned index=extended?1U:0U;
-        const auto netbios=[](std::u16string_view name){
-            if(name.empty() || name.size()>15)return false;
-            for(const auto c:name)if(!((c>=u'0'&&c<=u'9')||(c>=u'a'&&c<=u'z')||(c>=u'A'&&c<=u'Z')||std::u16string_view(u"!@#$%^&')(.-_{}~").find(c)!=std::u16string_view::npos))return false;
-            return true;};
-        const auto dns=[](std::u16string_view name,bool domain){
-            if(name.empty() || name.size()>(domain?255U:63U))return false;std::size_t label=0;
-            for(const auto c:name){if(c==u'.'){if(!domain || !label)return false;label=0;continue;}
-                if(!((c>=u'0'&&c<=u'9')||(c>=u'a'&&c<=u'z')||(c>=u'A'&&c<=u'Z')||c==u'-'||c==u'_') || ++label>63)return false;}
-            return label>0;};
+        // 名稱規則與 NetValidateName、NetSetPrimaryComputerName 等共用（computer_name_rules.hpp）。
+        const auto netbios=computer_name::netbios;const auto dns=computer_name::dns;
         if(!arg(index) || (type!=0 && type!=1 && type!=2 && type!=4 && type!=5 && type!=6))last_error_=87;
         else {
             const auto name=text(index);const bool hostname=type==1 || type==5,domain=type==2 || type==6;

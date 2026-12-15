@@ -124,8 +124,17 @@ inline std::u16string stored_inf(ReadOnlyFiles& fs,std::u16string file,bool x86)
     // 也不把任意來源目錄當成已安裝的 package。
     std::vector<std::u16string> matches;std::size_t examined=0;
     for(const auto& package:packages.entries){if(!(package.metadata.attributes&0x10U) || package.name=="." || package.name=="..")continue;
-        const auto name=fold(utf8_to_utf16(package.name));if((name.find(u"_amd64_")!=name.npos && x86) || (name.find(u"_x86_")!=name.npos && !x86) || name.find(u"_arm")!=name.npos)continue;
+        const auto name=fold(utf8_to_utf16(package.name));
+        // 套件資料夾名稱是「主要 INF 名稱_架構_雜湊」：架構標記取最後出現者（INF 檔名本身可能含 _x86_、_arm 等字樣），依它略過其他架構，
+        // 並只比對主要 INF；套件內一併放入的 CopyINF 附加 INF 不代表這個套件（否則附加 INF 另行發佈後會對應到主套件，移除時刪掉主套件資料夾）。
+        // 沒有架構標記的資料夾仍比對其中所有 INF。
+        std::size_t marker=name.npos;std::u16string_view architecture;
+        for(const std::u16string_view tag:{std::u16string_view{u"_amd64_"},std::u16string_view{u"_x86_"},std::u16string_view{u"_arm64_"},std::u16string_view{u"_arm_"}}){
+            const auto at=name.rfind(tag);if(at!=name.npos && (marker==name.npos || at>marker)){marker=at;architecture=tag;}}
+        if(marker!=name.npos && (architecture==u"_arm64_" || architecture==u"_arm_" || (architecture==u"_amd64_")==x86))continue;
+        const auto primary=marker==name.npos?std::u16string{}:name.substr(0,marker);
         for(const auto& candidate:inf_files(fs,std::u16string(repository)+u"\\"+utf8_to_utf16(package.name))){
+            if(!primary.empty() && fold(candidate.substr(candidate.find_last_of(u'\\')+1))!=primary)continue;
             if(++examined>4096)throw Error{8};const auto info=fs.information(utf16_to_utf8(candidate));if(info.error || info.metadata.size!=source->size())continue;
             if(*read_file(fs,candidate)==*source)matches.push_back(candidate);
         }
@@ -176,6 +185,21 @@ inline std::vector<std::u16string> package_files(const Sections& inf){
     for(const auto* key:{u"catalogfile.ntamd64",u"catalogfile.nt",u"catalogfile"}){const auto catalog=expand(inf,value(inf,u"version",key));if(!catalog.empty()){add(catalog);break;}}
     return files;
 }
+// CopyINF 指示（任一安裝段落的 CopyINF=a.inf[,b.inf…]）列出的附加 INF 檔名：必須與主 INF 在同一目錄，隨套件一起放入 DriverStore。
+inline std::vector<std::u16string> copy_inf_files(const Sections& inf){
+    std::vector<std::u16string> names;
+    for(const auto& [section,lines]:inf){(void)section;
+        for(const auto& [key,raw]:lines){
+            if(fold(key)!=u"copyinf")continue;
+            for(auto name:fields(expand(inf,raw))){
+                name=trim(std::move(name));
+                if(name.empty() || name.find_first_of(u"\\/:")!=name.npos || !fold(name).ends_with(u".inf"))continue; // 只接受同目錄的 INF 檔名
+                if(std::none_of(names.begin(),names.end(),[&](const auto& item){return fold(item)==fold(name);})){if(names.size()>=256)throw Error{8};names.push_back(std::move(name));}
+            }
+        }
+    }
+    return names;
+}
 struct StagedPackage {std::u16string published;bool existed{};};
 inline StagedPackage stage_package(ReadOnlyFiles& fs,const std::u16string& source,std::uint32_t copy_style){
     const auto bytes=read_file(fs,source);const auto inf=parse(*bytes);const auto signature=fold(expand(inf,value(inf,u"version",u"signature")));
@@ -195,6 +219,12 @@ inline StagedPackage stage_package(ReadOnlyFiles& fs,const std::u16string& sourc
             for(const auto& relative:files){const auto target=folder+u"\\"+relative;make_directories(fs,parent_of(target),&created);
                 if(const auto error=fs.copy(utf16_to_utf8(directory+u"\\"+relative),utf16_to_utf8(target),false))throw Error{error};copied.push_back(target);}
             if(const auto error=fs.copy(utf16_to_utf8(source),utf16_to_utf8(folder+u"\\"+name),false))throw Error{error};copied.push_back(folder+u"\\"+name);
+            // CopyINF 的附加 INF 一起放入套件（DiInstallDevice 的 DIIDFLAG_INSTALLCOPYINFDRIVERS 由此安裝）；來源目錄沒有的檔案略過。
+            for(const auto& extra:copy_inf_files(inf)){
+                const auto origin=directory+u"\\"+extra,target=folder+u"\\"+extra;
+                if(fold(extra)==fold(name) || fs.information(utf16_to_utf8(origin)).error || !fs.information(utf16_to_utf8(target)).error)continue;
+                if(const auto error=fs.copy(utf16_to_utf8(origin),utf16_to_utf8(target),false))throw Error{error};copied.push_back(target);
+            }
         }
         make_directories(fs,std::u16string(inf_directory),&created);
         for(unsigned number=0;number<10000;++number){

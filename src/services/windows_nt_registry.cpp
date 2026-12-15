@@ -36,6 +36,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_registry(GuestState& sta
         // 登錄 handle 的關閉會處理變更通知（設定事件）：協調者本地完成時交回完整路徑。
         if(local_plain_service_ && registry.handles.contains(arg(0)))throw LocalServiceRefused{};
         if(registry.handles.erase(arg(0))){close_registry_ktm(arg(0));runtime_.handle_flags.erase(arg(0));if(!app_hives_.empty())release_app_hives();poll_registry_notifications(false,{},0,&memory);return finish(0);}
+        // 其他 handle 直接以共用的同步關閉完成（與 CloseHandle 同一份，不再經 internal-nt-file 的客體回呼，也不改呼叫者的 LastError）；
+        // 只有核心裝置 handle 仍經回呼關閉。協調者本地模式只收 local_close_eligible 的種類，其他交回完整路徑。
+        // 保護層以直接 syscall 關閉 handle 時，原本每次都經回呼全體靜止（MONSTER HUNTER RISE 4 vCPU 每秒約 2,850 次）。X64ARM_NT_CLOSE_INLINE=0 恢復回呼。
+        static const bool inline_close=[] {const auto* value=std::getenv("X64ARM_NT_CLOSE_INLINE");return !value || std::string_view(value)!="0";}();
+        if(inline_close && !kernel_device_handle(arg(0))){
+            if(local_plain_service_ && !local_close_eligible(arg(0)))throw LocalServiceRefused{};
+            const auto error=close_handle_now(memory,arg(0));
+            if(error)return finish(!*error?0U:*error==6?0xc0000008U:*error==5?0xc0000022U:0xc0000001U);
+        }
         start_callbacks(state,memory,{{resolve("internal-nt-file","CloseHandle").value,{arg(0)}}},Continuation::NtCloseResult);return std::nullopt;
     }
     std::optional<std::uint64_t> transaction_handle;

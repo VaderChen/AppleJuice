@@ -95,8 +95,9 @@ const char* decode_utf8(std::string_view text,std::size_t& i,std::uint32_t& valu
 }
 template<bool Lossy> std::u16string convert_utf8(std::string_view text) {
     std::u16string result;
-    // 小型多位元組字串可能仍適用 SSO；不因輸入的 byte 數強迫配置 heap。
-    if(text.size()>32)result.reserve(text.size());
+    // UTF-16 單位數不超過輸入 byte 數（lossy 替代也是每個 byte 一個單位）：超過 SSO 容量時一次配置，轉換中不再重新配置，
+    // 呼叫端清除結果（密碼等）時不會留下擴充前的舊緩衝區。
+    if(text.size()>result.capacity())result.reserve(text.size());
     for(std::size_t i=0;i<text.size();){
         if(static_cast<std::uint8_t>(text[i])<128){
 #if defined(__aarch64__)
@@ -169,6 +170,10 @@ void replace_lone_surrogates(std::u16string& text) {
 }
 std::string utf16_to_utf8_lossy(std::u16string_view text) {
     std::u16string copy(text);replace_lone_surrogates(copy);return utf16_to_utf8(copy);
+}
+std::u16string read_utf16_truncated(const GuestMemory& memory,GuestAddress address,std::size_t limit) {
+    try{return read_utf16(memory,address,limit);}
+    catch(const std::invalid_argument&){return read_utf16_counted(memory,address,limit);} // 前 limit＋1 個字元都沒有 NUL
 }
 std::u16string read_utf16_counted(const GuestMemory& memory,GuestAddress address,std::size_t count) {
     std::u16string result;

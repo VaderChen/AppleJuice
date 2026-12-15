@@ -8,7 +8,18 @@ EXPORTS
     MFCreateMemoryStream
     MFCreateSocket
     MFCreateSocketListener
+    MFCreateAggregateSource
+    CreateSessionEngine
+    MFCreateSequencerSegmentOffset
+    MFCreateSequencerSource
+    MFReadSequencerSegmentOffset
+    MFCreatePMPMediaSession
+    MFCreatePMPServer
+    MFCreateProxyLocator
+    MFCreateRemoteDesktopPlugin
+    MFCreateStandardQualityManager
     MFCreateTopoLoader
+    MFRequireProtectedEnvironment
     MFCreateUdpSockets
     MFDeserializeEvent
     MFEndGetHostByName

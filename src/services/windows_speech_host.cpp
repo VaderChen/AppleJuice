@@ -5,6 +5,8 @@
 // 匯出（cdecl）：
 //   UINT32  SpeechVoiceList(WCHAR* buffer, UINT32 capacity)  — 回傳所需字元數；每筆為
 //           id\0name\0language\0description\0旗標\0，旗標第 0 位元為女聲、第 1 位元為該語言的宿主預設；整串以額外 \0 結尾。
+//           清單由宿主執行緒列舉（平台列舉一次要 0.5～3 秒，不可占住客體排程）：尚未就緒時回傳 0xFFFFFFFF，
+//           客體短暫睡眠後重試；查詢大小（buffer 為 NULL）與取回內容使用同一份清單。
 //   UINT32  SpeechBegin(const WCHAR* text, UINT32 length, const WCHAR* voice, UINT32 flags,
 //                       UINT32 volume, UINT32 rate, UINT32 pitch) — 千分比數值；flags 第 0 位元為 SSML。0 表示失敗。
 //   HRESULT SpeechStatus(UINT32 job, UINT32* bytes) — S_FALSE 進行中、S_OK 完成（bytes 為 WAVE 大小）、其他為失敗。
@@ -14,8 +16,12 @@
 #include "x64arm/speech_synthesis.hpp"
 #include "x64arm/unicode.hpp"
 #include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 
@@ -70,6 +76,110 @@ std::shared_ptr<Job> find(std::uint32_t id) {
     const auto found = table.items.find(id);
     return found == table.items.end() ? nullptr : found->second;
 }
+// 語音清單：平台列舉（NSSpeechSynthesizer／AVSpeechSynthesisVoice，逐一查屬性）一次要 0.5～3 秒。原本由客體連續呼叫兩次
+//（查大小、取內容）且在客體排程停住的狀態下進行，載入中的程式所有執行緒跟著停 1 秒以上。改由宿主執行緒列舉一次並保留結果；
+// 進行中回傳 voice_list_pending，客體睡眠後重試，其他客體執行緒照常執行。清單保留 60 秒，過期後在下一次「查大小」時重新列舉
+//（取內容一律用目前這份，兩次呼叫的大小一定相符）。X64ARM_SPEECH_VOICE_LIST_ASYNC=0 恢復在呼叫者身上同步列舉。
+constexpr std::uint32_t voice_list_pending = 0xFFFFFFFFU;
+struct VoiceCatalog {
+    std::mutex mutex;
+    std::u16string text;
+    std::chrono::steady_clock::time_point loaded{};
+    bool ready{}, running{};
+};
+// 列舉執行緒可能晚於程序結束時的靜態解構；保留到程序結束。
+VoiceCatalog& voice_catalog() {
+    static auto* value = new VoiceCatalog;
+    return *value;
+}
+std::u16string voice_list_text() {
+    // X64ARM_TRACE_SPEECH_VOICES=1：印出平台列舉語音的耗時。
+    static const bool trace = [] {
+        const char* value = std::getenv("X64ARM_TRACE_SPEECH_VOICES");
+        return value && *value && std::string_view(value) != "0";
+    }();
+    const auto started = std::chrono::steady_clock::now();
+    struct Report {
+        bool enabled;
+        std::chrono::steady_clock::time_point started;
+        const std::u16string& text;
+        ~Report() {
+            if (enabled)
+                std::fprintf(stderr, "[speech_voices] 列舉 %.1f ms、%zu 字元\n",
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), text.size());
+        }
+    };
+    std::u16string text;
+    const Report report{trace, started, text};
+    for (const auto& voice : speech::voices()) {
+        for (const auto* field : {&voice.id, &voice.name, &voice.language, &voice.description}) {
+            text += *field;
+            text.push_back(0);
+        }
+        text.push_back(static_cast<char16_t>(u'0' + (voice.gender ? 1 : 0) + (voice.preferred ? 2 : 0)));
+        text.push_back(0);
+    }
+    text.push_back(0);
+    return text;
+}
+bool voice_list_async() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("X64ARM_SPEECH_VOICE_LIST_ASYNC");
+        return !value || std::string_view(value) != "0";
+    }();
+    return enabled;
+}
+// 回傳目前的清單；尚未就緒時啟動列舉並回傳 false。size_query 為 true（查大小，一次取用的開頭）才會讓過期的清單重新列舉。
+bool voice_list(bool size_query, std::u16string& text) {
+    auto& catalog = voice_catalog();
+    std::unique_lock lock(catalog.mutex);
+    const bool expired = catalog.ready && size_query && std::chrono::steady_clock::now() - catalog.loaded > std::chrono::seconds(60);
+    if (catalog.ready && !expired) {
+        text = catalog.text;
+        return true;
+    }
+    if (!voice_list_async()) {
+        lock.unlock();
+        auto listed = voice_list_text();
+        lock.lock();
+        catalog.text = std::move(listed);
+        catalog.loaded = std::chrono::steady_clock::now();
+        catalog.ready = true;
+        text = catalog.text;
+        return true;
+    }
+    if (!catalog.running) {
+        catalog.running = true;  // 過期重列期間 ready 不變：取內容的呼叫繼續用目前這份
+        lock.unlock();
+        try {
+            std::thread([] {
+                std::u16string listed;
+                try {
+                    listed = voice_list_text();
+                } catch (...) {
+                    listed.assign(1, u'\0');  // 列舉失敗：空清單
+                }
+                auto& target = voice_catalog();
+                const std::lock_guard update(target.mutex);
+                target.text = std::move(listed);
+                target.loaded = std::chrono::steady_clock::now();
+                target.ready = true;
+                target.running = false;
+            }).detach();
+        } catch (...) {
+            // 無法建立執行緒：在呼叫者身上列舉。
+            auto listed = voice_list_text();
+            lock.lock();
+            catalog.text = std::move(listed);
+            catalog.loaded = std::chrono::steady_clock::now();
+            catalog.ready = true;
+            catalog.running = false;
+            text = catalog.text;
+            return true;
+        }
+    }
+    return false;
+}
 constexpr std::uint32_t e_handle = 0x80070006U, e_outofmemory = 0x8007000EU, e_invalidarg = 0x80070057U;
 constexpr std::size_t max_jobs = 64, max_text = 1U << 20;
 }  // namespace
@@ -83,18 +193,10 @@ std::optional<std::uint32_t> invoke_speech_host(GuestState& state, GuestMemory& 
         return std::optional<std::uint32_t>{};
     };
     if (symbol == "SpeechVoiceList") {
-        std::u16string text;
-        for (const auto& voice : speech::voices()) {
-            for (const auto* field : {&voice.id, &voice.name, &voice.language, &voice.description}) {
-                text += *field;
-                text.push_back(0);
-            }
-            text.push_back(static_cast<char16_t>(u'0' + (voice.gender ? 1 : 0) + (voice.preferred ? 2 : 0)));
-            text.push_back(0);
-        }
-        text.push_back(0);
-        const auto needed = static_cast<std::uint32_t>(text.size());
         const auto buffer = call(0), capacity = call(1);
+        std::u16string text;
+        if (!voice_list(!buffer, text)) return finish(voice_list_pending);
+        const auto needed = static_cast<std::uint32_t>(text.size());
         if (buffer && capacity >= needed) {
             std::vector<std::uint8_t> bytes(text.size() * 2);
             for (std::size_t i = 0; i < text.size(); ++i) {

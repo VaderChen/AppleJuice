@@ -34,7 +34,10 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <thread>
@@ -109,6 +112,9 @@ struct ProcessRecord {
         // 固定 4096 位元組紀錄的零初始化尾端。由裝置生命週期發布，列舉不喚醒其他客體。
         std::uint32_t kmt_adapter_active{};
         std::uint32_t session_number{}; // session ID + 1，舊紀錄保留 0。
+        // 核心驅動：kernel_modules_published 為 1 表示這個程序會發布 kernel_drivers_active（目前有沒有執行中的核心驅動，
+        // 有才需要經遠端請求取得它的核心模組）；舊版引擎的紀錄兩者皆為 0，列舉核心模組時照舊向該程序查詢。
+        std::uint32_t kernel_modules_published{}, kernel_drivers_active{};
     };
     static_assert(sizeof(Header) <= 4096);
     int descriptor{-1};
@@ -468,10 +474,15 @@ struct RemoteSnapshotRequests {
     // 對方的快照發布頁已是最新時直接取用其內容（process_snapshot_page.hpp），不送請求也不配暫存檔。
     std::vector<std::vector<std::uint8_t>> published;
     std::vector<bool> from_page;
+    // 具名交換檔（remote_process_batch.hpp）的路徑；讀完回覆後與描述元一起關閉並刪除。
+    std::vector<std::string> names;
     ~RemoteSnapshotRequests() {
         for (const auto fd : descriptors)
             if (fd >= 0)
                 ::close(fd);
+        for (const auto &name : names)
+            if (!name.empty())
+                (void)::unlink(name.c_str());
     }
 };
 std::uint32_t request_remote_snapshots(const std::string &session, const std::vector<std::uint32_t> &ids, std::uint32_t self,
@@ -483,6 +494,7 @@ std::uint32_t request_remote_snapshots(const std::string &session, const std::ve
     out.item_of.assign(ids.size(), SIZE_MAX);
     out.published.assign(ids.size(), {});
     out.from_page.assign(ids.size(), false);
+    out.names.assign(ids.size(), {});
     const bool trace = snapshot_page_trace_enabled();
     std::uint64_t traced_hits = 0;
     std::vector<std::pair<std::uint32_t, int>> traced_misses;
@@ -524,14 +536,34 @@ std::uint32_t request_remote_snapshots(const std::string &session, const std::ve
         auto record = ProcessRecord::open(session, pid, false);
         if (!record || !record->alive())
             continue;
-        auto pattern = (std::filesystem::temp_directory_path() / "x64arm-snapshot-XXXXXX").string();
-        std::vector<char> name(pattern.begin(), pattern.end());
-        name.push_back(0);
-        const auto fd = ::mkstemp(name.data());
-        if (fd < 0)
-            return 8;
+        // 對方支援時在 session 目錄建立具名交換檔，請求只帶代號（不以 SCM_RIGHTS 傳描述元）；否則沿用未連結的暫存檔。
+        std::uint64_t exchange = 0;
+        int fd = -1;
+        if (transfer && external_io && detail::named_exchange_supported(session, pid)) {
+            exchange = detail::next_named_exchange();
+            auto path = detail::named_exchange_path(session, self, exchange);
+            do
+                fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+            while (fd < 0 && errno == EINTR);
+            if (fd >= 0) {
+                static const bool trace_exchange = std::getenv("X64ARM_TRACE_PEER_SOCKETS") != nullptr;
+                static std::atomic<unsigned> traced{};
+                if (trace_exchange && traced.fetch_add(1, std::memory_order_relaxed) < 16)
+                    std::fprintf(stderr, "[named_exchange] pid=%u peer=%u operation=%u %s\n", self, pid, operation, path.c_str());
+                out.names[index] = std::move(path);
+            } else
+                exchange = 0;
+        }
+        if (fd < 0) {
+            auto pattern = (std::filesystem::temp_directory_path() / "x64arm-snapshot-XXXXXX").string();
+            std::vector<char> name(pattern.begin(), pattern.end());
+            name.push_back(0);
+            fd = ::mkstemp(name.data());
+            if (fd < 0)
+                return 8;
+            (void)::unlink(name.data());
+        }
         out.descriptors[index] = fd;
-        (void)::unlink(name.data());
         (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
         if (::fchmod(fd, 0600) || ::ftruncate(fd, 65534))
             return 8;
@@ -541,6 +573,7 @@ std::uint32_t request_remote_snapshots(const std::string &session, const std::ve
         item.operation = operation;
         item.birth = record->data->birth;
         item.descriptor = fd;
+        item.exchange = exchange;
         // 與逐一請求相同的前提：需要外部 I/O、傳輸通道與出生時間，缺一即為 50。
         if (!external_io || !transfer || !item.birth) {
             item.error = 50;
@@ -1293,13 +1326,15 @@ void WindowsServices::configure_processes(ProcessOptions options, GuestMemory &m
 #if !defined(_WIN32)
     processes_->parent = static_cast<std::uint32_t>(::getppid());
     console_identity_=processes_->options.console_identity;console_group_=processes_->options.console_group==UINT32_MAX?process_id():processes_->options.console_group;
-    runtime_.ignore_ctrl_c=processes_->options.ignore_ctrl_c;
+    runtime_.ignore_ctrl_c=processes_->options.ignore_ctrl_c;sync_console_interrupt_ignored();
     publish_console_identity(console_identity_!=0);
 #endif
 }
 void WindowsServices::publish_console_identity(bool attached,bool fresh){
     if(!attached)console_identity_=0;
     else {
+        // 連接主控台的程序（不論標準串流是否重新導向）都接收 Ctrl+C：SIGINT 改由排程點轉成 CTRL_C_EVENT，不以預設處置直接結束引擎。
+        install_console_interrupt();
         if(fresh || !console_identity_)console_identity_=process_identity_birth();
         if(!console_identity_)console_identity_=process_id();
         if(!console_group_)console_group_=process_id();
@@ -1326,33 +1361,67 @@ std::uint32_t WindowsServices::console_members(std::vector<ConsoleMember>& membe
     }
     return 0;
 }
-std::uint32_t WindowsServices::generate_console_control(GuestMemory& memory,std::uint32_t event,std::uint32_t group){
+// 主控台身分為 identity 的存活程序（不含目前程序）：ClosePseudoConsole 結束連在虛擬主控台上的全部程序（直接用戶端已結束或
+// FreeConsole 後，沿用該主控台的後代仍在內；已分離的程序不在內），Ctrl+C 在直接用戶端都結束後挑一個成員轉送。
+std::vector<std::uint32_t> WindowsServices::console_attached_processes(std::uint64_t identity){
+    std::vector<std::uint32_t> result;
+#if !defined(_WIN32)
+    std::vector<std::uint32_t> ids;
+    if(identity && !session_process_ids(ids))
+        for(const auto pid:ids){
+            if(pid==process_id())continue;
+            const auto record=ProcessRecord::open(mapping_session(),pid,false);if(!record || !record->alive())continue;
+            SharedEventLock lock(record->descriptor);if(record->data->console_identity==identity)result.push_back(pid);
+        }
+#else
+    (void)identity;
+#endif
+    return result;
+}
+std::uint32_t WindowsServices::generate_console_control(GuestMemory& memory,std::uint32_t event,std::uint32_t group,bool post,std::uint64_t origin){
     if(event>1)return 87;
     if(!console_identity_)return 6;
     // CTRL_C 的非零群組契約是成功但不傳送，不改成 CTRL_BREAK 的群組選擇。
     if(!event && group)return 0;
     std::vector<ConsoleMember> members;if(const auto error=console_members(members))return error;
-    bool matched=false;
+    // 每個成員各自接收：其他程序的請求一起送出、共用一個等待期限，一個沒有回應的成員不會讓名單後面的成員漏收；
+    // 回傳第一個仍存活成員的錯誤（已結束的成員不算失敗）。
+    bool matched=false;std::uint32_t failure=0;
+#if !defined(_WIN32)
+    std::vector<detail::RemoteProcessBatchItem> remote;
+#endif
     for(const auto& member:members){
         if(group && member.group!=group)continue;
         matched=true;
-        if(member.pid==process_id()){if(const auto error=queue_console_control(memory,event))return error;continue;}
+        if(member.pid==process_id()){if(const auto error=queue_console_control(memory,event);error && !failure)failure=error;continue;}
 #if !defined(_WIN32)
-        std::array<std::uint64_t,5> values{console_identity_,group};std::uint32_t mode{};
-        const auto error=remote_process_request(memory,member.pid,member.birth,20,event,values,mode);
-        if(error){const auto record=ProcessRecord::open(mapping_session(),member.pid,false);if(record && record->alive())return error;}
+        detail::RemoteProcessBatchItem item;item.pid=member.pid;item.kind=20;item.operation=event;item.birth=member.birth;
+        item.values={console_identity_,group,origin};remote.push_back(item);
 #endif
     }
+#if !defined(_WIN32)
+    // 排程點的轉送（post）在全停中執行：只送出，回覆在之後的輪詢回收，不讓本程序的客體（含剛排入的 CTRL_C 分派執行緒）停住。
+    if(post && handle_transfers_){for(auto& item:remote)detail::remote_process_post(*handle_transfers_,process_id(),item);remote.clear();}
+    if(!remote.empty()){
+        detail::remote_process_batch(*handle_transfers_,process_id(),remote,[&]{poll_handle_transfers(memory,true);},
+                                     [&](std::uint32_t pid){return remote_process_available(pid);});
+        for(const auto& item:remote)if(item.error && !failure){
+            const auto record=ProcessRecord::open(mapping_session(),item.pid,false);if(record && record->alive())failure=item.error;}
+    }
+#endif
+    if(failure)return failure;
     return group && !matched?87U:0U;
 }
-std::uint32_t WindowsServices::receive_console_control(GuestMemory& memory,std::uint32_t sender,std::uint64_t birth,std::uint64_t identity,std::uint32_t group,std::uint32_t event){
+std::uint32_t WindowsServices::receive_console_control(GuestMemory& memory,std::uint32_t sender,std::uint64_t birth,std::uint64_t identity,std::uint32_t group,std::uint32_t event,std::uint64_t origin){
     if(event>1 || !birth || birth!=process_identity_birth() || !identity || identity!=console_identity_ || (group && group!=console_group_))return 87;
 #if !defined(_WIN32)
     const auto record=ProcessRecord::open(mapping_session(),sender,false);if(!record || !record->alive())return 87;
     {SharedEventLock lock(record->descriptor);if(record->data->console_identity!=identity)return 5;}
 #else
-    (void)sender;return 50;
+    (void)sender;(void)origin;return 50;
 #endif
+    // 分送的 Ctrl+C 帶來源時間：同一次已由本程序自己的 SIGINT 或其他成員的分送排入過時略過（成功、不重複排入）。
+    if(!event && !detail::console_interrupt_accept(origin,sender))return 0;
     return queue_console_control(memory,event);
 }
 std::uint32_t WindowsServices::process_parent_id() const { return processes_ ? processes_->parent : 0; }
@@ -1429,7 +1498,24 @@ std::uint32_t WindowsServices::capture_thread_snapshot(GuestMemory &memory,
     return 0;
 }
 std::uint32_t WindowsServices::capture_system_handles(GuestMemory& memory,std::vector<SystemHandleRecord>& entries){
+    // 診斷：X64ARM_TRACE_SYSINFO 下分段累計（session 程序編號／遠端批次等待／本地與組裝），每 64 次印一次 [sysinfo16]。
+    static const bool phase_trace=std::getenv("X64ARM_TRACE_SYSINFO")!=nullptr;
+    struct PhaseStats{std::mutex lock;std::uint64_t calls{},remote_items{};std::array<std::uint64_t,3> ns{};std::uint64_t max_wait{};};
+    static PhaseStats phase_stats;
+    struct PhaseClock{
+        bool on;PhaseStats& stats;std::chrono::steady_clock::time_point mark=std::chrono::steady_clock::now();std::array<std::uint64_t,3> parts{};unsigned next{};std::uint64_t items{};
+        void step(){if(!on)return;const auto now=std::chrono::steady_clock::now();if(next<parts.size())parts[next++]=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now-mark).count());mark=now;}
+        ~PhaseClock(){
+            if(!on)return;step();const std::lock_guard guard(stats.lock);++stats.calls;stats.remote_items+=items;
+            for(unsigned n=0;n<parts.size();++n)stats.ns[n]+=parts[n];stats.max_wait=std::max(stats.max_wait,parts[1]);
+            if(stats.calls%64)return;
+            std::fprintf(stderr,"[sysinfo16] calls=%llu remote_items=%llu ids_ms=%.1f wait_ms=%.1f local_ms=%.1f max_wait_ms=%.1f\n",static_cast<unsigned long long>(stats.calls),
+                         static_cast<unsigned long long>(stats.remote_items),static_cast<double>(stats.ns[0])/1e6,static_cast<double>(stats.ns[1])/1e6,
+                         static_cast<double>(stats.ns[2])/1e6,static_cast<double>(stats.max_wait)/1e6);
+        }
+    } phase_clock{phase_trace,phase_stats};
     std::vector<std::uint32_t> ids;if(const auto error=session_process_ids(ids))return error;
+    phase_clock.step();
     std::vector<SystemHandleRecord> captured;
 #if !defined(_WIN32)
     // 其他程序的 handle 清單一起送出請求、一起等回覆（各自寫入暫存檔），總耗時是最慢的一個而不是逐一相加。
@@ -1437,7 +1523,9 @@ std::uint32_t WindowsServices::capture_system_handles(GuestMemory& memory,std::v
     if(const auto error=request_remote_snapshots(mapping_session(),ids,process_id(),14,handle_transfers_.get(),runtime_.network.external_io,remote,
                                                  [&]{poll_handle_transfers(memory,true);},[&](std::uint32_t pid){return remote_process_available(pid);}))
         return error;
+    phase_clock.items=remote.items.size();
 #endif
+    phase_clock.step();
     for(std::size_t index=0;index<ids.size();++index){
         const auto pid=ids[index];
         if(pid==process_id()){
@@ -1503,6 +1591,10 @@ std::uint32_t WindowsServices::capture_kernel_modules(GuestMemory& memory,std::v
         }else{
 #if !defined(_WIN32)
             const auto record=ProcessRecord::open(mapping_session(),pid,false);if(!record || !record->alive())continue;
+            // 對方已發布「沒有執行中的核心驅動」就不必送遠端請求：每個請求要等對方的排程迴圈處理，工作階段裡每個程序各一次。
+            // 保護層在啟動時反覆列舉核心模組（Forza Horizon 6 啟動早期主執行緒每次停在這裡約 50 ms，程序 CPU 只有 10～20%）。
+            if(std::atomic_ref(record->data->kernel_modules_published).load(std::memory_order_acquire) &&
+               !std::atomic_ref(record->data->kernel_drivers_active).load(std::memory_order_acquire))continue;
             auto pattern=(std::filesystem::temp_directory_path()/"x64arm-modules-XXXXXX").string();
             std::vector<char> name(pattern.begin(),pattern.end());name.push_back(0);const auto fd=::mkstemp(name.data());if(fd<0)return 8;
             struct Close{int fd;~Close(){::close(fd);}} cleanup{fd};
@@ -1798,12 +1890,16 @@ void WindowsServices::publish_process_information() {
     if (local_process_information(0, values, bits, -1))
         return;
     auto &record = *processes_->record;
+    const std::uint32_t drivers_active = local_kernel_modules().empty() ? 0U : 1U;
     {
         SharedEventLock lock(record.descriptor);
         record.data->information = values;
         record.data->bits = bits;
         record.data->session_number=runtime_.token_objects.at(1).session+1;
         std::atomic_ref(record.data->information_valid).store(1, std::memory_order_release);
+        // 先寫狀態再標記已發布：讀取端看到 published 時 active 一定是有效值。
+        std::atomic_ref(record.data->kernel_drivers_active).store(drivers_active, std::memory_order_release);
+        std::atomic_ref(record.data->kernel_modules_published).store(1, std::memory_order_release);
     }
     // 快照發布頁（process_snapshot_page.hpp）：第一次發布時建立，之後由排程邊界在有變更或定期間隔到時重寫。
     auto &state = *processes_;
@@ -2209,7 +2305,7 @@ std::uint32_t WindowsServices::local_process_handle_count() const {
     std::vector<std::uint64_t> additional;append_kernel_device_handles(additional);append_transaction_handles(additional);
     std::size_t count = power_requests_.size() + files_.size() + job_handle_count() + mapping_handle_count() +
                         runtime_.object_directories.size() + additional.size() +
-                        runtime_.wait_objects.size() + runtime_.completion_ports.size() + wait_completion_handles_.size() + debug_object_handles_.size() +
+                        runtime_.wait_objects.size() + runtime_.completion_ports.size() + wait_completion_handles_.size() + debug_object_handles_.size() + reserve_object_handles_.size() +
                         runtime_.process_thread_handles.size() + runtime_.token_handles.size() +
                         runtime_.process_snapshots.size() + runtime_.network.sockets.size() +
                         runtime_.registry.handles.size() + runtime_.directory_searches.size();
@@ -2246,6 +2342,7 @@ std::vector<std::uint64_t> WindowsServices::local_process_handles() const {
     append(runtime_.completion_ports);
     append(wait_completion_handles_);
     append(debug_object_handles_);
+    append(reserve_object_handles_);
     append(runtime_.process_thread_handles);
     append(runtime_.token_handles);
     append(runtime_.process_snapshots);
@@ -3010,6 +3107,7 @@ bool WindowsServices::create_guest_process(GuestMemory &memory, const std::array
         memory.check(GuestAddress{arg(9)}, x86_ ? 16 : 24, Access::Write);
         std::vector<std::uint64_t> selected, startup_jobs;
         bool explicit_list = false, explicit_policy = false, explicit_jobs = false;
+        std::uint64_t pseudo_console = 0; // PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE 的 HPCON
         std::uint32_t inherit_error = 0, child_policy = 0;
         const std::uint8_t width = x86_ ? 4 : 8, bits = x86_ ? 32 : 64;
         if (flags & 0x80000U) {
@@ -3045,6 +3143,17 @@ bool WindowsServices::create_guest_process(GuestMemory &memory, const std::array
                                 inherit_error = 50;
                                 break;
                             }
+                        } else if (attribute == 0x20016) {
+                            // PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE：lpValue 本身就是 HPCON，大小為指標寬度。
+                            if (pseudo_console || size != width) {
+                                inherit_error = 87;
+                                break;
+                            }
+                            if (pseudo_console_terminal(pointer) < 0) {
+                                inherit_error = 6;
+                                break;
+                            }
+                            pseudo_console = pointer;
                         } else if (attribute == 0x20002 || attribute == 0x2000d) {
                             auto &seen = attribute == 0x20002 ? explicit_list : explicit_jobs;
                             if (seen || (attribute == 0x20002 && !arg(4)) || !size || size % width ||
@@ -3137,6 +3246,7 @@ bool WindowsServices::create_guest_process(GuestMemory &memory, const std::array
         selected.erase(std::unique(selected.begin(), selected.end()), selected.end());
         std::vector<InheritedHandle> inherited;
         for (const auto handle : selected) {
+            if(pseudo_console && handle>=0x100 && handle<=0x102 && console_handle(handle))continue;
             if((flags&8U) && !explicit_list && handle>=0x100 && handle<=0x102){
                 bool requested=false;
                 if(memory.load(GuestAddress{arg(8)+(x86_?44U:60U)},32)&0x100U)
@@ -3355,6 +3465,12 @@ bool WindowsServices::create_guest_process(GuestMemory &memory, const std::array
                                 passed_startup.fd=create_process_startup_descriptor(startup_data,static_cast<int>(200+inherited.size()));
                                 if(passed_startup.fd<0){::close(pipes[1]);fail(8);return false;}
                             }
+                            StartupDescriptor passed_terminal;
+                            if(pseudo_console){
+                                const auto terminal=pseudo_console_terminal(pseudo_console);
+                                if(terminal>=0)passed_terminal.fd=::fcntl(terminal,F_DUPFD_CLOEXEC,static_cast<int>(200+inherited.size()));
+                                if(passed_terminal.fd<0){::close(pipes[1]);fail(terminal<0?6:8);return false;}
+                            }
                             std::vector<std::string> values{settings.engine.string(),
                                                             "run-pe",
                                                             host.string(),
@@ -3390,10 +3506,15 @@ bool WindowsServices::create_guest_process(GuestMemory &memory, const std::array
                                     std::to_string(memory.load(GuestAddress{arg(8) + (x86_ ? 48U : 64U)}, 16)));
                             }
                             if(passed_startup.fd>=0){values.push_back("--process-startup-data-fd");values.push_back("193");}
-                            if(flags&8U){values.push_back("--process-detached");values.push_back("1");}
-                            if(!(flags&0x18U) && console_identity_){values.push_back("--process-console-id");values.push_back(std::to_string(console_identity_));}
-                            values.push_back("--process-console-group");values.push_back(std::to_string((flags&0x200U) && !(flags&0x10U)?UINT32_MAX:console_group_));
-                            if(runtime_.ignore_ctrl_c || ((flags&0x200U) && !(flags&0x10U))){values.push_back("--process-ignore-ctrl-c");values.push_back("1");}
+                            // 虛擬主控台的用戶端如同 CREATE_NEW_CONSOLE：不分離、不沿用父程序主控台，標準串流接 pty 從端並以即時模式建立主控台。
+                            // 同一個 HPCON 的用戶端連到同一個主控台（Windows 的同一個 conhost）：共用虛擬主控台的身分，各自是新程序群組的根。
+                            const auto console_flags=pseudo_console?((flags&~8U)|0x10U):flags;
+                            if(pseudo_console){values.push_back("--stdio");values.push_back("live");
+                                values.push_back("--process-console-id");values.push_back(std::to_string(pseudo_console_identity(pseudo_console)));}
+                            if(console_flags&8U){values.push_back("--process-detached");values.push_back("1");}
+                            if(!(console_flags&0x18U) && console_identity_){values.push_back("--process-console-id");values.push_back(std::to_string(console_identity_));}
+                            values.push_back("--process-console-group");values.push_back(std::to_string(pseudo_console || ((console_flags&0x200U) && !(console_flags&0x10U))?UINT32_MAX:console_group_));
+                            if(runtime_.ignore_ctrl_c || ((console_flags&0x200U) && !(console_flags&0x10U))){values.push_back("--process-ignore-ctrl-c");values.push_back("1");}
                             // 客體進入點先暫停；完成身分紀錄與啟動握手後才依 CREATE_SUSPENDED 決定放行。
                             values.push_back(image_source?"--process-no-initial-thread":"--process-startup-suspended");
                             values.push_back("1");
@@ -3413,9 +3534,12 @@ bool WindowsServices::create_guest_process(GuestMemory &memory, const std::array
                                 for (unsigned i = 0; i < 3; ++i) {
                                     if (i)
                                         handles += ',';
-                                    handles += std::to_string(
-                                        memory.load(GuestAddress{arg(8) + (x86_ ? 56U : 80U) + i * (x86_ ? 4U : 8U)},
-                                                    x86_ ? 32 : 64));
+                                    auto value = memory.load(GuestAddress{arg(8) + (x86_ ? 56U : 80U) + i * (x86_ ? 4U : 8U)},
+                                                             x86_ ? 32 : 64);
+                                    // 新主控台（虛擬主控台）的 NULL 標準 handle 由主控台 handle 取代。
+                                    if (pseudo_console && !value)
+                                        value = 0x100U + i;
+                                    handles += std::to_string(value);
                                 }
                                 values.push_back("--process-startup-handles");
                                 values.push_back(std::move(handles));
@@ -3640,11 +3764,28 @@ bool WindowsServices::create_guest_process(GuestMemory &memory, const std::array
                             move_descriptor(passed_token, 196);
                             if (passed_job >= 0)
                                 move_descriptor(passed_job, 197);
+                            if(passed_terminal.fd>=0){
+                                // 最後才接到 0～2（之前的關閉動作可能涉及低位描述元）；來源位於 200+N 之上，不會被其他轉移目標覆寫。
+                                for(int stream=0;stream<3 && !action_error;++stream)
+                                    action_error=::posix_spawn_file_actions_adddup2(&actions,passed_terminal.fd,stream);
+                                add_close(passed_terminal.fd);
+                            }
                             // 子引擎與本程序是同一個已授權引擎。本程序已在 4 KiB 頁面時直接以相同頁面大小啟動子程序，
                             // 省去子程序啟動後再以 4 KiB 屬性重新 exec 一次（每個子程序約 15–25 ms）。
                             // 屬性不可用或帶屬性的啟動失敗時，退回原本的啟動方式，由子程序自行切換。
                             auto spawned = -1;
                             launch.event("spawn_begin");
+                            // 虛擬主控台的用戶端放進自己的程序群組（後代沿用）：真實終端機的 Ctrl+C 只送給宿主所在的前景程序群組，
+                            // 不會傳到另一個主控台的程序；虛擬主控台的 Ctrl+C 由轉接執行緒轉送。設定失敗時照常啟動（只少了這層隔離）。
+                            // 虛擬主控台的用戶端：自成程序群組（外層終端的 SIGINT 送不到），SIGINT 恢復預設處置——宿主引擎繼承了
+                            // SIG_IGN 時，用戶端仍要接收轉接執行緒送來的 Ctrl+C（忽略 Ctrl+C 的語義另以 --process-ignore-ctrl-c 傳遞）。
+                            const auto group_attributes=[&](posix_spawnattr_t& attributes){
+                                if(!pseudo_console)return true;
+                                short spawn_flags=0;sigset_t defaults;sigemptyset(&defaults);sigaddset(&defaults,SIGINT);
+                                return ::posix_spawnattr_getflags(&attributes,&spawn_flags)==0 &&
+                                    ::posix_spawnattr_setflags(&attributes,static_cast<short>(spawn_flags|POSIX_SPAWN_SETPGROUP|POSIX_SPAWN_SETSIGDEF))==0 &&
+                                    ::posix_spawnattr_setpgroup(&attributes,0)==0 && ::posix_spawnattr_setsigdefault(&attributes,&defaults)==0;
+                            };
 #if defined(__APPLE__) && defined(__aarch64__)
                             if (!action_error && ::getpagesize() == 4096) {
                                 using SetPages = int (*)(posix_spawnattr_t *);
@@ -3652,7 +3793,7 @@ bool WindowsServices::create_guest_process(GuestMemory &memory, const std::array
                                     ::dlsym(RTLD_DEFAULT, "posix_spawnattr_set_4k_page_size_np"));
                                 posix_spawnattr_t attributes;
                                 if (set_pages && ::posix_spawnattr_init(&attributes) == 0) {
-                                    if (set_pages(&attributes) == 0)
+                                    if (set_pages(&attributes) == 0 && group_attributes(attributes))
                                         spawned = ::posix_spawn(&child->pid, settings.engine.c_str(), &actions, &attributes,
                                                                 argv.data(), environment.data());
                                     ::posix_spawnattr_destroy(&attributes);
@@ -3661,9 +3802,16 @@ bool WindowsServices::create_guest_process(GuestMemory &memory, const std::array
 #endif
                             if (action_error)
                                 spawned = action_error;
-                            else if (spawned)
-                                spawned = ::posix_spawn(&child->pid, settings.engine.c_str(), &actions, nullptr,
+                            else if (spawned) {
+                                posix_spawnattr_t attributes;bool grouped=false;
+                                if(pseudo_console && ::posix_spawnattr_init(&attributes)==0){
+                                    grouped=group_attributes(attributes);
+                                    if(!grouped)::posix_spawnattr_destroy(&attributes);
+                                }
+                                spawned = ::posix_spawn(&child->pid, settings.engine.c_str(), &actions, grouped ? &attributes : nullptr,
                                                         argv.data(), environment.data());
+                                if(grouped)::posix_spawnattr_destroy(&attributes);
+                            }
                             if (!spawned)
                                 launch.peer(static_cast<std::uint32_t>(child->pid));
                             launch.event("spawn_end");
@@ -3701,6 +3849,9 @@ bool WindowsServices::create_guest_process(GuestMemory &memory, const std::array
                                         set_shared_object_security(record->descriptor, thread_security.bytes, true);
                                     record->data->session_number=creation_token->session+1;
                                 }
+                                // 虛擬主控台記住用戶端：Ctrl+C 轉送與 ClosePseudoConsole 結束用戶端時只處理仍存活的同一程序。
+                                if(pseudo_console)
+                                    attach_pseudo_console_client(pseudo_console,static_cast<std::uint32_t>(child->pid),[record]{return record->alive();});
                                 launch.event("startup_wait_begin");
                                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
                                 ProcessState::Creation creation{child,record,arg(9),0,flags,completion_arguments,
@@ -4144,9 +4295,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_process(GuestState &state, 
                        used = memory.load(GuestAddress{arg(0) + 8}, 32);
             if (!count || count > 64 || used > count)
                 fail(87);
-            else if (attribute != 0x20002 && attribute != 0x2000d && attribute != 0x2000e)
+            else if (attribute != 0x20002 && attribute != 0x2000d && attribute != 0x2000e && attribute != 0x20016)
                 fail(50);
-            else if (attribute == 0x2000e ? size != 4 : (!size || size % width || size / width > 4096))
+            else if (attribute == 0x2000e ? size != 4 : attribute == 0x20016 ? size != width : (!size || size % width || size / width > 4096))
                 fail(24);
             else if (attribute == 0x2000e && (memory.load(GuestAddress{arg(3)}, 32) & ~7U))
                 fail(87);

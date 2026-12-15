@@ -52,7 +52,7 @@ std::span<const WindowsServiceDescriptor> crt_runtime_extra_service_descriptors(
         // 舊版 CRT 的資料指標存取（與資料匯出同一資料格）、va_list 複製、已停用的 _heapadd、未啟用 RTC 時的 _CRT_RTC_INIT 與 __crt* 系統包裝。
         {"crt","__p__iob",0},{"crt","__p__pctype",0},{"crt","__p__pwctype",0},{"crt","__p__dstbias",0},{"crt","__p__amblksiz",0},
         {"crt","__p__winver",0},{"crt","__p__winmajor",0},{"crt","__p__winminor",0},{"crt","__p__osver",0},
-        {"crt","_vacopy",2},{"crt","_heapadd",2},{"crt","_CRT_RTC_INIT",5},{"crt","_CRT_RTC_INITW",5},
+        {"crt","_vacopy",2},{"crt","_heapadd",2},{"crt","_heapused",2},{"crt","_CRT_RTC_INIT",5},{"crt","_CRT_RTC_INITW",5},
         {"crt","__crtSleep",1},{"crt","__crtInitializeCriticalSectionEx",3},{"crt","__crtGetLocaleInfoEx",4},
     };
     static const auto versioned=[] {
@@ -160,7 +160,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_runtime_extra(GuestStat
     if(name=="_seterrormode" || name=="_getdrives" || name=="_getdiskfree" || name=="_getdllprocaddr" || name=="_pipe" ||
        name.find("mktemp")!=name.npos || name.find("searchenv")!=name.npos || name=="__fpecode" || name=="__pxcptinfoptrs" ||
        name.starts_with("_get_os") || name.starts_with("_get_win") || name=="_set_SSE2_enable" || name.ends_with("_sbh_threshold") ||
-       name.starts_with("__p__") || name=="_vacopy" || name=="_heapadd" || name.starts_with("_CRT_RTC_INIT")){
+       name.starts_with("__p__") || name=="_vacopy" || name=="_heapadd" || name=="_heapused" || name.starts_with("_CRT_RTC_INIT")){
         auto& state=entry_state;auto& memory=entry_memory;const WindowsCall arg(state,memory,service);
         const auto done=[&](std::uint64_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
         const auto set_errno=[&](std::uint32_t code){memory.store(GuestAddress{runtime_.errno_cell},32,code);};
@@ -321,6 +321,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_runtime_extra(GuestStat
             if(name=="_vacopy"){if(!arg(0))return invalid(0);memory.store(GuestAddress{arg(0)},bits,arg(1));return done(0);}
             // _heapadd 自 VC2005 起不再支援：一律回 -1 並設 errno 為 ENOSYS。
             if(name=="_heapadd"){set_errno(40);return done(UINT32_MAX);}
+            // _heapused 在 Win32 堆積（WINHEAP）版 CRT 不提供使用量：設 errno 為 ENOSYS、回 0，不寫入兩個輸出參數。
+            if(name=="_heapused"){set_errno(40);return done(0);}
             // 未連結 RTC 支援時 _CRT_RTC_INIT 回傳 NULL（沒有錯誤報告函式）。
             if(name.starts_with("_CRT_RTC_INIT"))return done(0);
         }catch(const MemoryFault&){return invalid(0);}

@@ -17,5 +17,7 @@ std::string utf16_to_utf8_lossy(std::u16string_view text);
 void replace_lone_surrogates(std::u16string& text);
 std::u16string read_utf16(const GuestMemory& memory, GuestAddress address, std::size_t limit = 32767);
 std::u16string read_utf16_counted(const GuestMemory& memory, GuestAddress address, std::size_t count);
+// 讀到 NUL 為止，超過 limit 個字元時截斷成 limit 個（介面標題、提示等 Windows 不因過長而失敗的文字）；無法讀取時丟 MemoryFault。
+std::u16string read_utf16_truncated(const GuestMemory& memory, GuestAddress address, std::size_t limit);
 std::vector<std::uint8_t> utf16_bytes(std::u16string_view text);
 }

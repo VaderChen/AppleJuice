@@ -62,6 +62,7 @@ constexpr RtlForward rtl_forwards[]{
     {"RtlSetHeapInformation","kernel32.dll","HeapSetInformation"},
 };
 constexpr std::string_view rtl_custom_symbols[]{
+    "RtlpWaitForCriticalSection","RtlpUnWaitCriticalSection",
     "RtlEnterCriticalSection","RtlLeaveCriticalSection","RtlTryEnterCriticalSection","RtlInitializeCriticalSection",
     "RtlInitializeCriticalSectionAndSpinCount","RtlInitializeCriticalSectionEx","RtlIsCriticalSectionLocked","RtlIsCriticalSectionLockedByThread",
     "RtlSleepConditionVariableCS","RtlSleepConditionVariableSRW","RtlRunOnceBeginInitialize",
@@ -110,7 +111,30 @@ std::optional<std::uint32_t> WindowsServices::invoke_rtl_family(GuestState& entr
             return finish(ok?0U:nt_status(last_error_));
         }catch(const MemoryFault&){return finish(0xc0000005U);}
     }
-    if(service.symbol=="RtlEnterCriticalSection"){
+    if(service.symbol=="RtlpUnWaitCriticalSection"){
+        // NT 的內部喚醒：自行展開 RtlLeaveCriticalSection 的呼叫端已清 OwningThread／RecursionCount 並 lock dec LockCount（結果 >= 0 表示
+        // 有等待者）。接手這次釋放（字組改成未持有），再喚醒宿主排程的等待者重新取得；沒有等待者時清除等待者位元。未登錄的物件沒有等待者。
+        const WindowsCall call(entry_state,entry_memory,service);const auto address=call(0);
+        try{
+            if(const auto found=runtime_.critical_sections.find(address);address && found!=runtime_.critical_sections.end()){
+                critical_adopt_external_release(entry_memory,address,found->second);
+                resolve_thread_waits(entry_memory,ThreadWakeScope::Critical,address);critical_settle_waiters(entry_memory,address,found->second);
+            }
+        }catch(const MemoryFault&){call.return_to(entry_state,0xc0000005U);return std::nullopt;}
+        call.return_to(entry_state,0);return std::nullopt;
+    }
+    // RtlpWaitForCriticalSection：自行展開 RtlEnterCriticalSection 的呼叫端在競爭時已 lock inc LockCount，返回後自行設定
+    // OwningThread 與 RecursionCount=1。先把遞增轉成引擎字組協定（扣回，或接手內嵌 Leave 的交接），之後與 RtlEnterCriticalSection
+    // 相同等到可取得時取得並回 STATUS_SUCCESS。未登錄的物件先扣回遞增，讓一般路徑以 LockCount＝RecursionCount－1 接手。
+    if(service.symbol=="RtlpWaitForCriticalSection"){
+        const WindowsCall call(entry_state,entry_memory,service);const auto address=call(0);
+        try{
+            if(const auto found=runtime_.critical_sections.find(address);address && found!=runtime_.critical_sections.end()){
+                if(critical_adopt_external_wait(entry_memory,address,found->second,threads_.current)){call.return_to(entry_state,0);return std::nullopt;}
+            }else if(address)(void)entry_memory.atomic_rmw(GuestAddress{address+(x86_?4U:8U)},32,GuestMemory::AtomicRmw::Add,UINT32_MAX);
+        }catch(const MemoryFault&){call.return_to(entry_state,0xc0000005U);return std::nullopt;}
+    }
+    if(service.symbol=="RtlEnterCriticalSection" || service.symbol=="RtlpWaitForCriticalSection"){
         // 未競爭時在宿主端直接取得（含遞迴）；只有需要等待時才走客體回呼續行。
         const WindowsCall call(entry_state,entry_memory,service);const auto saved_error=last_error_;
         if(nested_service(entry_state,entry_memory,"kernel32.dll","TryEnterCriticalSection",{call(0)})){last_error_=saved_error;call.return_to(entry_state,0);return std::nullopt;}
@@ -165,7 +189,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_rtl_family(GuestState& entr
                     co_return finish(status_of(ok));
                 }
                 if(name=="RtlLeaveCriticalSection"){(void)host("kernel32.dll","LeaveCriticalSection",{call(0)});co_return finish(0);}
-                if(name=="RtlEnterCriticalSection"){
+                if(name=="RtlEnterCriticalSection" || name=="RtlpWaitForCriticalSection"){
                     // 競爭時需要讓執行緒等待，經客體回呼續行讓排程器接手；取得後回 STATUS_SUCCESS。
                     (void)co_await service_callback::call(kernel("EnterCriticalSection"),{call(0)});co_return finish(0);
                 }

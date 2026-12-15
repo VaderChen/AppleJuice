@@ -26,10 +26,11 @@ struct ObjectCountsSkipped {
     ~ObjectCountsSkipped(){object_metadata_counts_skipped=previous;}
     ObjectCountsSkipped(const ObjectCountsSkipped&)=delete;ObjectCountsSkipped& operator=(const ObjectCountsSkipped&)=delete;
 };
-// ObjectTypeIndex 是本虛擬平台的目錄索引，NtQueryObject 與系統快照共用。
-inline constexpr std::array<std::u16string_view,19> system_object_types{
+// ObjectTypeIndex 是本虛擬平台的目錄索引，NtQueryObject 與系統快照共用。新型別一律加在最後，既有索引與跨程序紀錄不變。
+inline constexpr std::array<std::u16string_view,21> system_object_types{
     u"Process",u"Thread",u"File",u"Token",u"PowerRequest",u"Job",u"IoCompletion",u"Section",
-    u"Key",u"Event",u"Semaphore",u"Timer",u"WaitCompletionPacket",u"Mutant",u"Directory",u"TmTx",u"SymbolicLink",u"Composition",u"DebugObject"};
+    u"Key",u"Event",u"Semaphore",u"Timer",u"WaitCompletionPacket",u"Mutant",u"Directory",u"TmTx",u"SymbolicLink",u"Composition",u"DebugObject",
+    u"UserApcReserve",u"IoCompletionReserve"};
 inline std::uint16_t system_object_type_index(std::u16string_view type){
     for(std::size_t n=0;n<system_object_types.size();++n)if(system_object_types[n]==type)return static_cast<std::uint16_t>(n+2);
     return 0;

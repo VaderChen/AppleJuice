@@ -39,7 +39,7 @@ MetalTessellationDraw MetalGl::graphics_tessellation(const GraphicsDraw& d,const
     // 逐頂點輸入優先讓 GPU 直接讀原始緩衝：索引走 stage-in 的索引步進，base vertex／起始頂點併入 binding offset，不經 CPU 收集與暫存複製。
     // stride 不符 Metal 要求（0、非 4 倍數、元素超出 stride）或 offset 為負時才退回 CPU 收集。X64ARM_METAL_TESS_DIRECT=0 關閉。
     static const bool direct_enabled=[] {const auto* value=std::getenv("X64ARM_METAL_TESS_DIRECT");return !value || std::string_view(value)!="0";}();
-    const auto element_of=[&](const auto& input){return std::find_if(d.layout.begin(),d.layout.end(),[&](const auto& e){return e.semantic==input.semantic && e.index==input.index;});};
+    const auto element_of=[&](const auto& input){return std::find_if(d.layout.begin(),d.layout.end(),[&](const auto& e){return metal_semantic_equal(e.semantic,input.semantic) && e.index==input.index;});};
     const auto direct_offset=[&](const GraphicsVertexBuffer& v){return std::int64_t{v.offset}+std::int64_t{v.stride}*(d.indexed?std::int64_t{d.base_vertex}:std::int64_t{d.start});};
     // 逐實例輸入同樣由 GPU 直接讀：stage-in 以執行緒格子 Y（實例）步進，步進率即 InstanceDataStepRate，0 為常數；起始實例併入 binding offset。
     const auto instance_offset=[&](const GraphicsVertexBuffer& v){return std::uint64_t{v.offset}+std::uint64_t{v.stride}*d.start_instance;};
@@ -96,7 +96,7 @@ MetalTessellationDraw MetalGl::graphics_tessellation(const GraphicsDraw& d,const
         p->patch_slot=dependencies.hasPatchConstant?slot("patchConstants"):UINT32_MAX;
         p->factor_slot=slot("tessFactors");p->info_slot=slot("patchInfo");
         std::set<unsigned> kernel_slots{p->factor_slot,p->info_slot};if(p->control_slot!=UINT32_MAX)kernel_slots.insert(p->control_slot);if(p->patch_slot!=UINT32_MAX)kernel_slots.insert(p->patch_slot);
-        for(unsigned i=0;i<2;++i)for(const auto& b:p->stages[i]->bindings)if(b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=14))kernel_slots.insert(b.native_slot);
+        for(unsigned i=0;i<2;++i)for(const auto& b:p->stages[i]->bindings)if(b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=15))kernel_slots.insert(b.native_slot);
         for(unsigned i=0;i<2;++i)if(p->stages[i]->buffer_sizes_slot!=UINT32_MAX)kernel_slots.insert(p->stages[i]->buffer_sizes_slot);
         // VS／HS 共用 kernel，但 typed buffer 的 view 範圍各自獨立。
         for(unsigned i=0;i<2;++i)if(p->stages[i]->source.find("x64arm_buffer_views[")!=std::string::npos){
@@ -116,7 +116,7 @@ MetalTessellationDraw MetalGl::graphics_tessellation(const GraphicsDraw& d,const
         };
         p->vertex_id_slot=reserve_slot(kernel_slots);
         std::set<unsigned> domain_slots;
-        for(const auto& b:p->stages[2]->bindings)if(b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=14))domain_slots.insert(b.native_slot);
+        for(const auto& b:p->stages[2]->bindings)if(b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=15))domain_slots.insert(b.native_slot);
         if(p->stages[2]->buffer_views_slot!=UINT32_MAX)domain_slots.insert(p->stages[2]->buffer_views_slot);
         if(p->stages[2]->buffer_sizes_slot!=UINT32_MAX)domain_slots.insert(p->stages[2]->buffer_sizes_slot);
         p->domain_control_slot=reserve_slot(domain_slots);p->domain_patch_slot=reserve_slot(domain_slots);
@@ -151,7 +151,7 @@ MetalTessellationDraw MetalGl::graphics_tessellation(const GraphicsDraw& d,const
         for(unsigned i=0;i<2;++i)if(p->stages[i]->buffer_views_slot!=UINT32_MAX)occupied.insert(p->stages[i]->buffer_views_slot);
         for(unsigned i=0;i<2;++i)if(p->stages[i]->buffer_sizes_slot!=UINT32_MAX)occupied.insert(p->stages[i]->buffer_sizes_slot);
         unsigned next=30;
-        for(const auto& input:p->stages[0]->inputs){auto element=std::find_if(d.layout.begin(),d.layout.end(),[&](const auto& e){return e.semantic==input.semantic && e.index==input.index;});
+        for(const auto& input:p->stages[0]->inputs){auto element=std::find_if(d.layout.begin(),d.layout.end(),[&](const auto& e){return metal_semantic_equal(e.semantic,input.semantic) && e.index==input.index;});
             if(element==d.layout.end() || element->slot>=32 || !d.vertices[element->slot].resource)throw std::invalid_argument("細分頂點 layout 缺少 semantic");
             while(occupied.contains(next)){if(!next)throw std::invalid_argument("細分頂點 binding 配額不足");--next;}
             const auto& e=*element;auto attribute=inputs.attributes[input.attribute];attribute.format=static_cast<MTLAttributeFormat>(metal_vertex_format(e.format));attribute.offset=e.offset;attribute.bufferIndex=next;
@@ -267,7 +267,7 @@ MetalTessellationDraw MetalGl::graphics_tessellation(const GraphicsDraw& d,const
     MetalEncoderScope scope{encoder};[encoder setComputePipelineState:p->compute];
     std::set<unsigned> occupied{p->factor_slot,p->info_slot,p->vertex_id_slot};if(p->control_slot!=UINT32_MAX)occupied.insert(p->control_slot);if(p->patch_slot!=UINT32_MAX)occupied.insert(p->patch_slot);
     if(p->raw_factor_slot!=UINT32_MAX){occupied.insert(p->raw_factor_slot);[encoder setBuffer:result.raw_factors offset:0 atIndex:p->raw_factor_slot];}
-    for(unsigned i=0;i<2;++i){auto stage=d.stages[i?3:0];stage.shader=p->stages[i];graphics_bind(nil,encoder,stage,false);for(const auto& b:stage.shader->bindings)if(b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=14))occupied.insert(b.native_slot);}
+    for(unsigned i=0;i<2;++i){auto stage=d.stages[i?3:0];stage.shader=p->stages[i];graphics_bind(nil,encoder,stage,false);for(const auto& b:stage.shader->bindings)if(b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=15))occupied.insert(b.native_slot);}
     for(unsigned i=0;i<2;++i)if(p->stages[i]->buffer_views_slot!=UINT32_MAX)occupied.insert(p->stages[i]->buffer_views_slot);
         for(unsigned i=0;i<2;++i)if(p->stages[i]->buffer_sizes_slot!=UINT32_MAX)occupied.insert(p->stages[i]->buffer_sizes_slot);
     unsigned next=30;for(const auto& [buffer,offset]:gathered){while(occupied.contains(next))--next;[encoder setBuffer:buffer offset:offset atIndex:next];occupied.insert(next);--next;}
@@ -390,7 +390,7 @@ std::shared_ptr<MetalTessellationPipeline> MetalGl::graphics_modern_tessellation
     const unsigned input_count=d.topology-32;
     auto& vertex_shader=dynamic_cast<MetalShader&>(*d.stages[0].shader);auto& hull_shader=dynamic_cast<MetalShader&>(*d.stages[3].shader);auto& domain_shader=dynamic_cast<MetalShader&>(*d.stages[4].shader);
     const unsigned index_type=d.indexed?(d.index_format==57?1U:2U):0U;
-    const auto element_of=[&](const GraphicsInput& input){return std::find_if(d.layout.begin(),d.layout.end(),[&](const auto& e){return e.semantic==input.semantic && e.index==input.index;});};
+    const auto element_of=[&](const GraphicsInput& input){return std::find_if(d.layout.begin(),d.layout.end(),[&](const auto& e){return metal_semantic_equal(e.semantic,input.semantic) && e.index==input.index;});};
     // 管線取決於三個著色器、patch topology、索引型別與頂點 layout（stage-in 描述含步距）。
     std::ostringstream tess_key;tess_key<<"modern:"<<vertex_shader.serial<<':'<<hull_shader.serial<<':'<<domain_shader.serial<<':'<<d.topology<<':'<<index_type;
     for(const auto& input:vertex_shader.inputs){const auto it=element_of(input);if(it==d.layout.end())continue;
@@ -437,7 +437,7 @@ std::shared_ptr<MetalTessellationPipeline> MetalGl::graphics_modern_tessellation
         // VS kernel：頂點屬性走 stage-in（逐頂點 X、逐實例 Y），起始頂點／base vertex／起始實例併入綁定位移；索引由 kernel 讀取。
         auto vertex_descriptor=[MTLComputePipelineDescriptor new];vertex_descriptor.computeFunction=library(*p->stages[0]," VS ");
         auto inputs=[MTLStageInputOutputDescriptor stageInputOutputDescriptor];
-        std::set<unsigned> occupied;for(const auto& b:p->stages[0]->bindings)if(b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=14))occupied.insert(b.native_slot);
+        std::set<unsigned> occupied;for(const auto& b:p->stages[0]->bindings)if(b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=15))occupied.insert(b.native_slot);
         for(const auto slot:p->vertex_slots)if(slot!=UINT32_MAX)occupied.insert(slot);if(p->stages[0]->buffer_sizes_slot!=UINT32_MAX)occupied.insert(p->stages[0]->buffer_sizes_slot);
         unsigned next=30;std::map<unsigned,unsigned> buffer_for_slot;
         for(const auto& input:p->stages[0]->inputs){const auto it=element_of(input);
@@ -473,7 +473,7 @@ std::shared_ptr<MetalTessellationPipeline> MetalGl::graphics_modern_tessellation
         if(!p->compute)throw std::invalid_argument("Metal 現代細分 HS kernel 建立失敗："+std::string(error.localizedDescription.UTF8String));
         p->control_stride=stride_of(reflection,p->hull_slots[graphics_tess_output]);p->patch_stride=stride_of(reflection,p->hull_slots[graphics_tess_patch_output]);
         // DS 沒讀的內部緩衝仍由繪製端綁定：放在 DS 未占用的槽位。
-        std::set<unsigned> domain_used;for(const auto& b:p->stages[2]->bindings)if(b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=14))domain_used.insert(b.native_slot);
+        std::set<unsigned> domain_used;for(const auto& b:p->stages[2]->bindings)if(b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=15))domain_used.insert(b.native_slot);
         for(const auto slot:domain_slots)if(slot!=UINT32_MAX)domain_used.insert(slot);if(p->stages[2]->buffer_sizes_slot!=UINT32_MAX)domain_used.insert(p->stages[2]->buffer_sizes_slot);
         const auto spare=[&]{unsigned at=30;while(domain_used.contains(at)){if(!at)throw std::invalid_argument("DS 內部緩衝配額不足");--at;}domain_used.insert(at);return at;};
         if(p->isoline){
@@ -600,7 +600,7 @@ bool MetalGl::graphics_modern_tessellation_indirect_ready(const GraphicsDraw& d)
        std::any_of(d.stream_targets.begin(),d.stream_targets.end(),[](const auto& target){return bool(target);}) ||
        !graphics_modern_shader_required(dynamic_cast<MetalShader&>(*d.stages[3].shader).bytecode))return false;
     for(const auto& input:dynamic_cast<MetalShader&>(*d.stages[0].shader).inputs){
-        const auto it=std::find_if(d.layout.begin(),d.layout.end(),[&](const auto& e){return e.semantic==input.semantic && e.index==input.index;});
+        const auto it=std::find_if(d.layout.begin(),d.layout.end(),[&](const auto& e){return metal_semantic_equal(e.semantic,input.semantic) && e.index==input.index;});
         if(it!=d.layout.end() && it->classification && it->step>1)return false;
     }
     try{const auto p=graphics_modern_tessellation_pipeline(d);return p->flat_instances && !p->isoline;}catch(const std::exception&){return false;}

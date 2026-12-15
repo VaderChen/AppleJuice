@@ -38,5 +38,17 @@ public:
     bool administrator()const;
     void save(Profile,bool overwrite,std::optional<std::string> security);
     void erase(std::u16string_view);
+    // 自訂使用者資料（WlanGet/SetProfileCustomUserData）：與設定檔同範圍保存，WlanSetProfile 與刪除時清除。
+    Bytes custom_data(std::u16string_view);
+    void set_custom_data(std::u16string_view,std::span<const std::uint8_t>);
+    void rename(std::u16string_view from,std::u16string_view to);
+    // WlanUIEditProfile 連線頁的選項：connectionMode（auto／manual）與 SSIDConfig／nonBroadcast；保留金鑰、權限、順序與自訂使用者資料。
+    void set_options(std::u16string_view name,bool automatic,bool hidden);
+    // 以完整的新順序重排（WlanSetProfileList／WlanSetProfilePosition）；群組原則設定檔位置不變。
+    void reorder(const std::vector<std::u16string>& names);
+    // WLAN_SECURABLE_OBJECT 的安全性設定（機器範圍）：回傳 SDDL、是否由使用者設定、呼叫者被授予的 WLAN 存取。
+    std::string security(std::uint32_t object,bool& user_set);
+    std::uint32_t security_access(std::uint32_t object);
+    void set_security(std::uint32_t object,const std::string& sddl);
 };
 }

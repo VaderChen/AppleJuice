@@ -204,6 +204,31 @@ void PUBLIC(ASN1intx_setuint32)(ASN1intx_t *out,U32 value){
     if(data)for(U32 i=bytes;i>0;--i){data[sign+i-1]=(Octet)value;value>>=8;}
     out->value=data;out->length=data?bytes+sign:0;
 }
+// ASN1intx_add／ASN1intx_sub：大端序二補數任意長度整數。結果另行配置（由 ASN1intx_free 釋放），去掉多餘的符號位元組成為最短表示；
+// 配置失敗時結果為空（length 0、value NULL）。輸出可以與輸入是同一個結構（先算完再寫回）。
+static Octet intx_byte(const ASN1intx_t *v,U32 index_from_right){
+    if(!v || !v->value || !v->length)return 0;
+    if(index_from_right<v->length)return v->value[v->length-1-index_from_right];
+    return (v->value[0]&128)?0xff:0;
+}
+static void intx_combine(ASN1intx_t *out,ASN1intx_t *a,ASN1intx_t *b,int subtract){
+    if(!out)return;
+    U32 la=a && a->value?a->length:0,lb=b && b->value?b->length:0;
+    U32 size=(la>lb?la:lb)+1;
+    Octet *data=alloc_zero(size);
+    if(!data){out->value=NULL;out->length=0;return;}
+    unsigned carry=subtract?1u:0u; // a - b = a + ~b + 1
+    for(U32 i=0;i<size;++i){
+        unsigned x=intx_byte(a,i),y=intx_byte(b,i);if(subtract)y=(~y)&0xffu;
+        unsigned sum=x+y+carry;data[size-1-i]=(Octet)sum;carry=sum>>8;
+    }
+    U32 first=0;
+    while(first+1<size && ((data[first]==0 && !(data[first+1]&128)) || (data[first]==0xff && (data[first+1]&128))))++first;
+    if(first){for(U32 i=first;i<size;++i)data[i-first]=data[i];}
+    out->value=data;out->length=size-first;
+}
+void PUBLIC(ASN1intx_add)(ASN1intx_t *out,ASN1intx_t *a,ASN1intx_t *b){intx_combine(out,a,b,0);}
+void PUBLIC(ASN1intx_sub)(ASN1intx_t *out,ASN1intx_t *a,ASN1intx_t *b){intx_combine(out,a,b,1);}
 
 static U32 string_unit(const Octet *p,U32 width){
     U32 value=p[0];
@@ -235,4 +260,19 @@ COMPARE_COUNTED(ASN1char32string_cmp,ASN1char32string_t,value,4)
 COMPARE_COUNTED(ASN1open_cmp,ASN1open_t,encoded,1)
 #undef COMPARE_COUNTED
 int PUBLIC(ASN1ztcharstring_cmp)(ASN1ztcharstring_t a,ASN1ztcharstring_t b){return compare_strings(a,0,b,0,1,1);}
+// ASN1bitstring_cmp：length 以位元計、位元 0 為第一個位元組的最高位。trailing_zero 非 0 時結尾的 0 位元不影響比較（具名位元清單的語義）。
+static U32 bitstring_length(const ASN1bitstring_t *v,int trailing_zero){
+    U32 length=v && v->value?v->length:0;
+    if(trailing_zero)while(length && !((v->value[(length-1)/8]>>(7-(length-1)%8))&1))--length;
+    return length;
+}
+int PUBLIC(ASN1bitstring_cmp)(ASN1bitstring_t *a,ASN1bitstring_t *b,int trailing_zero){
+    if(!a || !b)return (a!=NULL)-(b!=NULL);
+    U32 la=bitstring_length(a,trailing_zero),lb=bitstring_length(b,trailing_zero),count=la<lb?la:lb;
+    for(U32 i=0;i<count;++i){
+        unsigned x=(a->value[i/8]>>(7-i%8))&1,y=(b->value[i/8]>>(7-i%8))&1;
+        if(x!=y)return x<y?-1:1;
+    }
+    return (la>lb)-(la<lb);
+}
 int PUBLIC(ASN1ztchar16string_cmp)(ASN1ztchar16string_t a,ASN1ztchar16string_t b){return compare_strings(a,0,b,0,2,1);}

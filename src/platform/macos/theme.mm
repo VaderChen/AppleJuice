@@ -11,8 +11,8 @@
 @end
 namespace x64arm {
 namespace {
-enum class Kind {Button,Check,Radio,Group,Edit,Caret,Drop,Combo,Arrow,ScrollSlot,ScrollThumb,SliderTrack,SliderThumb,Progress,Tab,Header,Tip,Glyph,ListItem};
-struct Part {Kind kind;NSCell* __strong cell{};NSView* __strong view{};NSSize size{};bool disabled{},pressed{},hot{},focused{},fixed{},transparent{},vertical{};unsigned direction{};};
+enum class Kind {Button,Check,Radio,Group,Edit,Caret,Drop,Combo,Arrow,ScrollSlot,ScrollThumb,SliderTrack,SliderThumb,Progress,Tab,Header,Tip,Glyph,ListItem,Empty};
+struct Part {Kind kind;NSCell* __strong cell{};NSView* __strong view{};NSSize size{};bool disabled{},pressed{},hot{},focused{},fixed{},transparent{},vertical{},fill{};unsigned direction{};};
 std::optional<Part> part_for(std::u16string_view cls,int part,int state) {
     if(part<0 || state<0)return {};if(!part)part=1;if(!state)state=1;
     Part item{Kind::Button};const auto group=[&](unsigned maximum){return static_cast<unsigned>(state)<=maximum;};
@@ -31,8 +31,11 @@ std::optional<Part> part_for(std::u16string_view cls,int part,int state) {
         if(part<1 || part>4 || !group(4))return {};item.kind=Kind::Arrow;item.direction=part==1?0U:part==2?2U:part==3?1U:3U;item.fixed=true;
     }else if(cls==u"SCROLLBAR") {
         if(part<1 || part>10)return {};
-        if(part==1){if(!group(20))return {};item.kind=Kind::Arrow;constexpr unsigned directions[]{0,2,3,1};item.direction=directions[state>=17?state-17:(state-1)/4];item.disabled=state<17 && (state-1)%4==3;item.hot=state>=17 || (state-1)%4==1;item.pressed=state<17 && (state-1)%4==2;item.fixed=true;}
-        else {if(!group(5))return {};item.kind=part==2 || part==3 || part==8 || part==9?Kind::ScrollThumb:part==10?Kind::Group:Kind::ScrollSlot;item.transparent=true;}
+        if(part==1){if(!group(20))return {};item.kind=Kind::Arrow;constexpr unsigned directions[]{0,2,3,1};item.direction=directions[state>=17?state-17:(state-1)/4];item.disabled=state<17 && (state-1)%4==3;item.hot=state>=17 || (state-1)%4==1;item.pressed=state<17 && (state-1)%4==2;item.fixed=true;item.fill=true;item.transparent=false;}
+        // 箭頭、拇指與軌道在 Windows 是不透明部件（呼叫端例如 Qt 會依 IsThemeBackgroundPartiallyTransparent 直接畫進緩衝、不另鋪底）；
+        // 握把只是拇指上的小圖示，macOS 的捲軸拇指沒有握把，畫成透明。
+        else {if(!group(5))return {};item.kind=part==2 || part==3?Kind::ScrollThumb:part==8 || part==9?Kind::Empty:part==10?Kind::Group:Kind::ScrollSlot;
+            item.fill=item.kind==Kind::ScrollThumb || item.kind==Kind::ScrollSlot;item.transparent=!item.fill;item.fixed=item.kind==Kind::Empty;}
     }else if(cls==u"TRACKBAR") {
         if(part<1 || part>8 || !group(part<=2?1:5))return {};item.kind=part<=2?Kind::SliderTrack:Kind::SliderThumb;item.vertical=part==2 || part>=6;item.disabled=state==5;item.focused=state==4;item.transparent=true;item.fixed=item.kind==Kind::SliderThumb;
     }else if(cls==u"PROGRESS") {
@@ -63,12 +66,14 @@ std::optional<Part> part_for(std::u16string_view cls,int part,int state) {
     }else if(item.kind==Kind::SliderTrack || item.kind==Kind::SliderThumb) {
         auto* cell=[[NSSliderCell alloc] init];cell.minValue=0;cell.maxValue=1;cell.doubleValue=.5;cell.enabled=!item.disabled;cell.vertical=item.vertical;item.cell=cell;item.size=item.vertical?NSMakeSize(20,item.fixed?20:40):NSMakeSize(item.fixed?20:40,20);
     }else if(item.kind==Kind::ScrollSlot || item.kind==Kind::ScrollThumb) {
-        const bool vertical=part==3 || part==5 || part==7 || part==9;const auto width=[NSScroller scrollerWidthForControlSize:NSControlSizeRegular scrollerStyle:NSScrollerStyleLegacy];
-        auto* scroller=[[NSScroller alloc] initWithFrame:NSMakeRect(0,0,vertical?width:64,vertical?64:width)];scroller.scrollerStyle=NSScrollerStyleLegacy;scroller.enabled=!item.disabled;scroller.knobProportion=.5;scroller.doubleValue=.5;item.view=scroller;item.size=scroller.frame.size;
+        const bool vertical=part==3 || part==6 || part==7 || part==9; // SBP_THUMBBTNVERT、LOWERTRACKVERT、UPPERTRACKVERT、GRIPPERVERT
+        const auto width=[NSScroller scrollerWidthForControlSize:NSControlSizeRegular scrollerStyle:NSScrollerStyleLegacy];
+        auto* scroller=[[NSScroller alloc] initWithFrame:NSMakeRect(0,0,vertical?width:64,vertical?64:width)];scroller.scrollerStyle=NSScrollerStyleLegacy;scroller.enabled=!item.disabled;scroller.knobProportion=item.kind==Kind::ScrollThumb?1:.5;scroller.doubleValue=.5;item.view=scroller;item.size=scroller.frame.size; // 拇指部件本身就是整個拇指，畫滿矩形
     }else if(item.kind==Kind::Progress){auto* bar=[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0,0,80,16)];bar.style=NSProgressIndicatorStyleBar;bar.indeterminate=NO;bar.minValue=0;bar.maxValue=1;bar.doubleValue=part==1 || part==2?0:1;item.view=bar;item.size=item.vertical?NSMakeSize(16,80):bar.frame.size;}
     else if(item.kind==Kind::Group || item.kind==Kind::Tip){auto* box=[[NSBox alloc] initWithFrame:NSMakeRect(0,0,24,20)];box.boxType=NSBoxCustom;box.cornerRadius=4;box.borderWidth=1;box.fillColor=item.kind==Kind::Tip?[NSColor windowBackgroundColor]:[NSColor clearColor];box.borderColor=[NSColor separatorColor];item.view=box;item.size=box.frame.size;}
     else if(item.kind==Kind::Caret)item.size=NSMakeSize(1,20);
     else if(item.kind==Kind::Glyph)item.size=NSMakeSize(14,14);
+    else if(item.kind==Kind::Empty)item.size=NSMakeSize(8,8);
     else item.size=NSMakeSize(24,20);
     item.size.width=std::max<CGFloat>(1,item.size.width);item.size.height=std::max<CGFloat>(1,item.size.height);return item;
 }
@@ -97,6 +102,8 @@ std::optional<GuiBitmap> native_theme_background(std::u16string_view cls,std::in
         auto* transform=[NSAffineTransform transform];[transform translateXBy:0 yBy:size[1]];[transform scaleXBy:scale yBy:-scale];[transform concat];
         const NSRect bounds=NSMakeRect(0,0,size[0]/scale,size[1]/scale);NSRectClip(bounds);auto* view=[[MacWinThemeView alloc] initWithFrame:bounds];view.appearance=[NSAppearance appearanceNamed:NSAppearanceNameAqua];
         [view.appearance performAsCurrentDrawingAppearance:^{
+            // 不透明部件先鋪視窗底色：AppKit 的元件（舊式捲軸軌道、小尺寸按鈕外框）可能只畫半透明或不畫。
+            if(item->fill){[[NSColor windowBackgroundColor] setFill];NSRectFill(bounds);}
             if(item->cell){if(item->kind==Kind::SliderTrack)[(NSSliderCell*)item->cell drawBarInside:bounds flipped:YES];else if(item->kind==Kind::SliderThumb)[(NSSliderCell*)item->cell drawKnob:bounds];else [item->cell drawWithFrame:bounds inView:view];}
             else if(item->view){item->view.appearance=view.appearance;item->view.frame=item->vertical?NSMakeRect(0,0,bounds.size.height,bounds.size.width):bounds;
                 if(item->kind==Kind::ScrollSlot)[(NSScroller*)item->view drawKnobSlotInRect:bounds highlight:item->pressed];else if(item->kind==Kind::ScrollThumb)[(NSScroller*)item->view drawKnob];
@@ -105,7 +112,7 @@ std::optional<GuiBitmap> native_theme_background(std::u16string_view cls,std::in
             else if(item->kind==Kind::Glyph){NSString* const symbols[]{@"chevron.up",@"chevron.right",@"chevron.down",@"chevron.left"};auto* image=[NSImage imageWithSystemSymbolName:symbols[item->direction] accessibilityDescription:nil];const auto width=std::min(item->size.width,bounds.size.width),height=std::min(item->size.height,bounds.size.height);const auto frame=NSMakeRect(0,(bounds.size.height-height)/2,width,height);[image drawInRect:frame fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:item->disabled?.45:1 respectFlipped:YES hints:nil];}
             else if(item->kind==Kind::Caret){[[NSColor textColor] setFill];NSRectFill(NSMakeRect(0,0,std::min<CGFloat>(1,bounds.size.width),bounds.size.height));}
             else if(item->kind==Kind::ListItem){if(item->focused || item->hot){[(item->focused?[NSColor selectedContentBackgroundColor]:[NSColor unemphasizedSelectedContentBackgroundColor]) setFill];NSRectFill(bounds);}}
-            if(item->hot || item->focused){[[NSColor controlAccentColor] setStroke];auto* ring=[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(bounds,.5,.5) xRadius:4 yRadius:4];ring.lineWidth=1;[ring stroke];}
+            if((item->hot || item->focused) && item->kind!=Kind::Empty){[[NSColor controlAccentColor] setStroke];auto* ring=[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(bounds,.5,.5) xRadius:4 yRadius:4];ring.lineWidth=1;[ring stroke];}
         }];
         [NSGraphicsContext restoreGraphicsState];GuiBitmap result{static_cast<std::uint32_t>(size[0]),static_cast<std::uint32_t>(size[1]),{}};result.pixels.resize(static_cast<std::size_t>(size[0])*static_cast<std::size_t>(size[1]));
         for(std::int32_t y=0;y<size[1];++y)for(std::int32_t x=0;x<size[0];++x){const auto offset=static_cast<std::size_t>(y)*static_cast<std::size_t>(rep.bytesPerRow)+static_cast<std::size_t>(x)*4;const auto* bytes=rep.bitmapData+offset;

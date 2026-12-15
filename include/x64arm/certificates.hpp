@@ -91,9 +91,13 @@ struct CryptMessage {
     // 編碼用的訊息：累積的內容、分離簽章、簽署者、雜湊演算法、附帶的憑證與 CRL；完成時產生 encoded。
     bool encoder{},detached{};
     SignedMessageContent signed_content{SignedMessageContent::Data};
+    std::string inner_oid; // 非 data 內層的型別 OID（空字串為 CTL）；例如 Authenticode 的 SPC_INDIRECT_DATA
     std::vector<std::uint8_t> content;std::vector<CryptMessageSigner> signers;std::string hash_oid;
     std::vector<std::vector<std::uint8_t>> certificates,crls;
     std::optional<CertificateTrustListContext> trust_list;
+    // CMSG_CRYPT_RELEASE_CONTEXT_FLAG：最後一次 CryptMsgUpdate（未完成就關閉時為 CryptMsgClose）要釋放的 hCryptProv 與 dwKeySpec
+    //（CERT_NCRYPT_KEY_SPEC 0xFFFFFFFF 為 NCrypt 金鑰）。
+    std::vector<std::pair<std::uint64_t,std::uint32_t>> release_providers;
     bool operator==(const CryptMessage&) const = default;
 };
 struct CryptOidFunction {
@@ -115,6 +119,11 @@ struct CryptOidInfoEntry {
     std::string oid;std::u16string name;std::uint32_t group{},value{};std::vector<std::uint32_t> extra;std::u16string cng,cng_extra;
     bool operator==(const CryptOidInfoEntry&) const = default;
 };
+// HCRYPTASYNC 的參數（CryptSetAsyncParam）：OID 以字串比對（數值 OID 為「#n」），pointer 為呼叫端傳入的原始 OID 指標（交給釋放函式）。
+struct CryptAsyncParam {
+    std::string oid;std::uint64_t pointer{},value{},free{};
+    bool operator==(const CryptAsyncParam&) const = default;
+};
 struct CertificateFind {
     std::uint64_t store{},identity{},pending_context{},callback{},argument{},chain_index{},element_index{};
     std::uint32_t flags{},key_spec{},acquire_flags{};
@@ -135,6 +144,7 @@ struct CertificateState {
     std::map<std::uint64_t,CryptMessage> messages;
     std::map<std::uint64_t,CryptOidFunctionSet> oid_sets;
     std::map<std::uint64_t,CryptOidFunction> oid_addresses;
+    std::map<std::uint64_t,std::vector<CryptAsyncParam>> async_handles;
     bool operator==(const CertificateState&) const = default;
 };
 }

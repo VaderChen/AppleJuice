@@ -5,10 +5,13 @@
 // - SymGetLineNext／Prev(64／W64)：同一原始檔中依位址的下一／上一行；沒有時 ERROR_NO_MORE_ITEMS。
 // - SymEnumLines(W)、SymEnumSourceLines(W)（ESLFLAG_FULLPATH／NEAREST／PREV／NEXT）、SymEnumSourceFiles(W)：依行號表順序回呼，回呼回 FALSE 即停止。
 // - SymQueryInlineTrace：沒有行內框架，目前內容為 0、框架索引 0。SymGetSourceFileToken(W)：PDB 的 srcsrv 串流中列出的原始檔回傳該列為 token。
+// - SymAddSourceStream(W)：以緩衝區（優先）或檔案取代模組的 srcsrv 資料。SymGetSourceFile(W)、SymGetSourceFileFromToken(W)、
+//   SymGetSourceVarFromToken(W)：依 srcsrv 的變數區段展開 SRCSRVTRG（擷取目標）或指定變數；目標檔已存在時回傳路徑。
 // - ExtensionApiVersion／WinDbgExtensionDllInit：DbgHelp 作為偵錯器延伸模組時的版本與 WINDBG_EXTENSION_APIS 登記。
 namespace {
 bool dbghelp_line_service(std::string_view name){
-    for(const auto prefix:{"SymGetLineFrom","SymGetLineNext","SymGetLinePrev","SymEnumLines","SymEnumSourceLines","SymEnumSourceFiles","SymQueryInlineTrace","SymGetSourceFileToken"})
+    for(const auto prefix:{"SymGetLineFrom","SymGetLineNext","SymGetLinePrev","SymEnumLines","SymEnumSourceLines","SymEnumSourceFiles","SymQueryInlineTrace","SymGetSourceFile",
+                           "SymGetSourceVarFromToken","SymAddSourceStream"})
         if(name.starts_with(prefix))return true;
     return name=="SymGetFileLineOffsets64" || name=="ExtensionApiVersion" || name=="WinDbgExtensionDllInit";
 }
@@ -20,6 +23,72 @@ bool line_file_match(std::string_view path,std::u16string_view wanted,bool full)
     if(wanted.find_first_of(u"*?[")!=wanted.npos)return symbol_match(text,wanted,false) || symbol_match(leaf(text),wanted,false);
     if(text.size()>wanted.size() && equal(std::u16string_view(text).substr(text.size()-wanted.size()),wanted)){const auto c=text[text.size()-wanted.size()-1];return c==u'\\' || c==u'/';}
     return false;
+}
+// srcsrv 的變數區段（「SRCSRV: variables」與下一個 SRCSRV: 標頭之間的 名稱=值，名稱不分大小寫，後出現者取代先前定義）。
+std::string source_upper(std::string_view text){std::string out(text);for(auto& c:out)if(c>='a' && c<='z')c=static_cast<char>(c-32);return out;}
+std::map<std::string,std::string> source_variables(std::span<const std::uint8_t> bytes){
+    std::map<std::string,std::string> out;
+    std::string_view rows(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+    bool inside=false;
+    while(!rows.empty()){
+        const auto end=rows.find('\n');auto row=rows.substr(0,end);rows=end==rows.npos?std::string_view{}:rows.substr(end+1);
+        if(!row.empty() && row.back()=='\r')row.remove_suffix(1);
+        if(row.starts_with("SRCSRV:")){if(inside)break;inside=row.starts_with("SRCSRV: variables");continue;}
+        if(!inside)continue;
+        const auto equal=row.find('=');if(equal==row.npos || equal==0)continue;
+        out.insert_or_assign(source_upper(row.substr(0,equal)),std::string(row.substr(equal+1)));
+    }
+    return out;
+}
+// 一個 srcsrv 檔案列的展開環境：var1～var10 是以 '*' 分隔的欄位，targ 是擷取根目錄（家目錄\src）。
+struct SourceContext {std::map<std::string,std::string> variables;std::vector<std::string> fields;std::string target;};
+SourceContext source_context(std::span<const std::uint8_t> bytes,std::string_view row,std::string target){
+    SourceContext context{source_variables(bytes),{},std::move(target)};
+    for(std::size_t at=0;at<=row.size() && context.fields.size()<10;){
+        const auto end=row.find('*',at);context.fields.emplace_back(row.substr(at,end==row.npos?row.npos:end-at));at=end==row.npos?row.size()+1:end+1;
+    }
+    return context;
+}
+// 展開 %名稱%：var1～var10 與 targ 為字面值；其他名稱取變數區段並遞迴展開，未定義者為空字串；"%%" 為一個 '%'。
+// 函式 %fnvar%(x)（x 展開後當變數名再展開）、%fnbksl%(x)（'/' 換成 '\'）、%fnfile%(x)（只取檔名）先展開括號內的引數，括號可巢狀。
+// 遞迴深度上限 32，互相參照的定義回 nullopt。客體可控的變數彼此倍增參照時，展開量會指數成長：
+// 全部遞迴共用 2^20 步的工作量，任一層結果超過 32768 字元都回 nullopt。
+constexpr std::size_t source_expand_limit=32768;
+std::optional<std::string> source_expand(std::string_view text,const SourceContext& context,unsigned depth,std::size_t& budget){
+    if(depth>32)return std::nullopt;
+    const auto lookup=[&](const std::string& name)->std::optional<std::string>{
+        if(name.size()>3 && name.size()<=5 && name.starts_with("VAR") && std::all_of(name.begin()+3,name.end(),[](char c){return c>='0' && c<='9';})){
+            const auto number=std::stoul(name.substr(3));return number>=1 && number<=context.fields.size()?context.fields[number-1]:std::string{};
+        }
+        if(name=="TARG")return context.target;
+        const auto found=context.variables.find(name);if(found==context.variables.end())return std::string{};
+        return source_expand(found->second,context,depth+1,budget);
+    };
+    std::string out;
+    for(std::size_t i=0;i<text.size();){
+        if(!budget || out.size()>source_expand_limit)return std::nullopt;
+        --budget;
+        if(text[i]!='%'){out+=text[i++];continue;}
+        const auto close=text.find('%',i+1);if(close==text.npos){out.append(text.substr(i));break;}
+        const auto name=source_upper(text.substr(i+1,close-i-1));i=close+1;
+        if(name.empty()){out+='%';continue;}
+        if((name=="FNVAR" || name=="FNBKSL" || name=="FNFILE") && i<text.size() && text[i]=='('){
+            std::size_t end=i,level=0;
+            for(;end<text.size();++end){if(text[end]=='(')++level;else if(text[end]==')' && --level==0)break;}
+            if(end>=text.size())return std::nullopt;
+            auto value=source_expand(text.substr(i+1,end-i-1),context,depth+1,budget);i=end+1;if(!value)return std::nullopt;
+            if(name=="FNVAR"){value=lookup(source_upper(*value));if(!value)return std::nullopt;}
+            else if(name=="FNBKSL")std::replace(value->begin(),value->end(),'/','\\');
+            else if(const auto slash=value->find_last_of("\\/");slash!=value->npos)value->erase(0,slash+1);
+            out+=*value;continue;
+        }
+        const auto value=lookup(name);if(!value)return std::nullopt;out+=*value;
+    }
+    if(out.size()>source_expand_limit)return std::nullopt;
+    return out;
+}
+std::optional<std::string> source_expand(std::string_view text,const SourceContext& context){
+    std::size_t budget=std::size_t{1}<<20;return source_expand(text,context,0,budget);
 }
 }
 std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_lines(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
@@ -143,10 +212,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_lines(GuestState& s
             // (hProcess, Base, FileSpec, Token*, Size*)：srcsrv 的「SRCSRV: source files」區段中第一欄與 FileSpec 相同的列。
             if(!arg(2) || !arg(3) || !arg(4))throw SymbolFailure{87};
             auto* module=session.images.contains(arg(1))?&session.images.at(arg(1)):nullptr;if(!module)throw SymbolFailure{126};materialize(*module);
-            if(!module->pdb || module->pdb->source_server.empty())throw SymbolFailure{1168};
+            const auto index=source_index(*module);if(index.empty())throw SymbolFailure{1168};
             const auto wanted=text(arg(2));
             std::string_view match;
-            visit_source_tokens(module->pdb->source_server,[&](std::string_view row){
+            visit_source_tokens(index,[&](std::string_view row){
                 if(!line_file_match(row.substr(0,row.find('*')),wanted,true))return true;
                 match=row;return false;
             });
@@ -156,7 +225,106 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_lines(GuestState& s
             std::vector<std::uint8_t> token(match.begin(),match.end());token.push_back(0);
             const auto block=allocate_heap(memory,token.size());if(!block)throw SymbolFailure{8};
             memory.write(GuestAddress{block},token);memory.store(GuestAddress{arg(3)},bits,block);
+            session.source_tokens.insert_or_assign(block,std::pair{arg(1),static_cast<std::uint32_t>(token.size())});
             memory.store(GuestAddress{arg(4)},32,token.size());return finish(1);
+        }
+        if(name.starts_with("SymAddSourceStream")){
+            // (hProcess, Base, StreamFile, Buffer, Size)：Buffer 非 NULL 時取 Size 位元組，否則讀 StreamFile；兩者皆 NULL 為 ERROR_INVALID_PARAMETER。
+            // 資料只存在工作階段（不寫回 PDB），之後的 token 查詢、列舉與 SourceIndexed 都使用它。
+            if(!arg(2) && !arg(3))throw SymbolFailure{87};
+            auto* module=session.images.contains(arg(1))?&session.images.at(arg(1)):nullptr;if(!module)throw SymbolFailure{126};
+            const std::uint64_t size=x86_?(arg(4)&UINT32_MAX):arg(4);
+            std::vector<std::uint8_t> bytes;
+            if(arg(3)){
+                if(!size || size>(64U<<20))throw SymbolFailure{87};
+                bytes.resize(static_cast<std::size_t>(size));memory.read(GuestAddress{arg(3)},bytes);
+            }else{
+                std::u16string path;
+                try{path=normalized_windows_path(text(arg(2)),runtime_.current_directory);}catch(const std::invalid_argument&){throw SymbolFailure{123};}
+                const auto opened=filesystem_.open(utf16_to_utf8(path));
+                if(opened.error || !opened.bytes)throw SymbolFailure{opened.error?opened.error:2U};
+                if(opened.bytes->size()>(64U<<20))throw SymbolFailure{8};
+                bytes=*opened.bytes;
+            }
+            if(bytes.empty())throw SymbolFailure{13};
+            // 只保存串流，不實體化符號（materialize 以副本更新模組，source_stream 會保留）。
+            module->source_stream=std::move(bytes);return finish(1);
+        }
+        if(name.starts_with("SymGetSourceFile") || name.starts_with("SymGetSourceVarFromToken")){
+            // SymGetSourceFile(hProcess, Base, Params, FileSpec, FilePath, Size)：Base 為 0 時依序找每個模組。
+            // SymGetSourceFileFromToken(hProcess, Token, Params, FilePath, Size)、SymGetSourceVarFromToken(hProcess, Token, Params, VarName, Value, Size)：
+            // Token 是 SymGetSourceFileToken／SymEnumSourceFileTokens 回傳的 srcsrv 檔案列，變數區段取自含有該列的模組。Params 保留不用，Size 以字元計。
+            // 擷取目標為 SRCSRVTRG 的展開結果（%targ% 為家目錄\src；沒有 SRCSRVTRG 時取檔案列第一欄的原始路徑）；目標已存在時回傳。srcsrv 指定的擷取命令（SRCSRVCMD）不執行，
+            // 網址目標不下載；目標不存在時 ERROR_FILE_NOT_FOUND。
+            const bool from_token=name.starts_with("SymGetSourceFileFromToken"),variable=name.starts_with("SymGetSourceVarFromToken");
+            const auto output=arg(from_token?3:4);const auto capacity=static_cast<std::uint32_t>(arg(from_token?4:5));
+            if(!output || !capacity)throw SymbolFailure{87};
+            std::string row;std::span<const std::uint8_t> index;
+            // srcsrv 資料在載入時就已存在（source_stream 或 PDB 的具名串流），跨模組搜尋不實體化其他模組的符號。
+            const auto has_row=[](std::span<const std::uint8_t> data,std::string_view row){
+                bool hit=false;visit_source_tokens(data,[&](std::string_view item){if(item!=row)return true;hit=true;return false;});return hit;};
+            if(from_token || variable){
+                const auto token=arg(1);if(!token)throw SymbolFailure{87};
+                // 先依發出紀錄找來源模組（內容仍須是該模組的檔案列），沒有紀錄時才依內容比對各模組。
+                const auto recorded=[&](const std::map<std::uint64_t,std::pair<std::uint64_t,std::uint32_t>>& table)->bool{
+                    const auto hit=table.find(token);if(hit==table.end() || !hit->second.second)return false;
+                    const auto image=session.images.find(hit->second.first);if(image==session.images.end())return false;
+                    std::vector<std::uint8_t> bytes(hit->second.second);
+                    try{memory.read(GuestAddress{token},bytes);}catch(const MemoryFault&){return false;}
+                    if(bytes.back()!=0)return false;
+                    std::string candidate(bytes.begin(),bytes.end()-1);
+                    const auto data=source_index(image->second);if(candidate.empty() || !has_row(data,candidate))return false;
+                    row=std::move(candidate);index=data;return true;};
+                if(!recorded(session.source_tokens) && !recorded(session.enumerated_source_tokens)){
+                    try{row=read_ansi(memory,token,std::size_t{1}<<20);}catch(const HostCallFault&){throw SymbolFailure{1168};}
+                    if(row.empty())throw SymbolFailure{87};
+                    for(auto& [base,module]:session.images){
+                        (void)base;const auto data=source_index(module);
+                        if(has_row(data,row)){index=data;break;}
+                    }
+                }
+                if(index.empty())throw SymbolFailure{1168};
+            }else{
+                if(!arg(3))throw SymbolFailure{87};
+                const auto wanted=text(arg(3));
+                std::vector<SymbolModule*> modules;
+                if(arg(1)){auto* module=session.images.contains(arg(1))?&session.images.at(arg(1)):nullptr;if(!module)throw SymbolFailure{126};materialize(*module);modules.push_back(module);}
+                else for(auto& [base,module]:session.images){(void)base;modules.push_back(&module);}
+                for(auto* module:modules){
+                    const auto data=source_index(*module);
+                    visit_source_tokens(data,[&](std::string_view item){
+                        if(!line_file_match(item.substr(0,item.find('*')),wanted,true))return true;
+                        row=std::string(item);return false;});
+                    if(!row.empty()){index=data;break;}
+                }
+                if(row.empty())throw SymbolFailure{1168};
+            }
+            auto home=runtime_.symbol_home_directory.empty()?std::u16string(x86_?windows_wow64_directory:windows_system_directory):runtime_.symbol_home_directory;
+            const auto context=source_context(index,row,utf16_to_utf8(home+u"\\src"));
+            std::u16string value;
+            if(variable){
+                if(!arg(3))throw SymbolFailure{87};
+                const auto requested=source_upper(utf16_to_utf8(text(arg(3))));if(requested.empty())throw SymbolFailure{87};
+                const bool field=requested.size()>3 && requested.size()<=5 && requested.starts_with("VAR") &&
+                    std::all_of(requested.begin()+3,requested.end(),[](char c){return c>='0' && c<='9';});
+                if(!field && requested!="TARG" && !context.variables.contains(requested))throw SymbolFailure{1168};
+                const auto expanded=source_expand("%"+requested+"%",context);if(!expanded)throw SymbolFailure{13};
+                value=utf8_to_utf16_lossy(*expanded);
+            }else{
+                const auto target=context.variables.contains("SRCSRVTRG")?source_expand("%SRCSRVTRG%",context):std::optional<std::string>{context.fields.empty()?std::string{}:context.fields.front()};
+                if(!target)throw SymbolFailure{13};
+                const auto path=utf8_to_utf16_lossy(*target);
+                if(path.empty() || path.find(u"://")!=path.npos)throw SymbolFailure{2};
+                std::u16string full;
+                try{full=normalized_windows_path(path,runtime_.current_directory);}catch(const std::invalid_argument&){throw SymbolFailure{123};}
+                const auto info=filesystem_.information(utf16_to_utf8(full));
+                if(info.error || (info.metadata.attributes&16U))throw SymbolFailure{2};
+                value=full;
+            }
+            std::vector<std::uint8_t> bytes;
+            if(wide)bytes=utf16_bytes(value);else{const auto ansi=utf16_to_ansi(value);bytes.assign(ansi.begin(),ansi.end());bytes.push_back(0);}
+            if(bytes.size()/(wide?2U:1U)>capacity)throw SymbolFailure{122};
+            memory.write(GuestAddress{output},bytes);return finish(1);
         }
         // 列舉：先實體化模組（可能送出延遲載入事件），回呼在協程中依序執行。
         const bool files_only=name.starts_with("SymEnumSourceFiles"),source_lines=name.starts_with("SymEnumSourceLines");

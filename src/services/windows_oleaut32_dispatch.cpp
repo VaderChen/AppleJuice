@@ -1,13 +1,16 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
+#include "ansi_codepage.hpp"
 #include "service_callback_task.hpp"
 #include <algorithm>
 #include <array>
+#include <mutex>
 
 // oleaut32 IDispatch 輔助家族：DispGetParam／DispGetIDsOfNames／DispInvoke 轉到參數 VARIANT 與 ITypeInfo 的既有入口；
 // DispCallFunc 依 VARTYPE 在宿主端組出完整呼叫規格（x86 八位元組參數占兩槽、VARIANT／DECIMAL 以值展開，x64 浮點走 XMM），
 // CreateStdDispatch 的 IDispatch 物件以宿主服務實作 vtable，Invoke 交給 ITypeInfo::Invoke。
-// 另含 OleTranslateColor、ClearCustData、BstrFromVector／VectorFromBstr、VarMonthName／VarWeekdayName、OaBuildVersion、SetOaNoCache。
+// 另含 OleTranslateColor、ClearCustData、BstrFromVector／VectorFromBstr、VarMonthName／VarWeekdayName、OaBuildVersion、SetOaNoCache、
+// LHashValOfNameSys／LHashValOfNameSysA。
 namespace x64arm {
 namespace {
 constexpr std::uint32_t invalid=0x80070057U,nomemory=0x8007000eU,nointerface=0x80004002U,pointer_error=0x80004003U,
@@ -25,6 +28,7 @@ std::span<const WindowsServiceDescriptor> oleaut32_dispatch_service_descriptors(
         {"oleaut32.dll","BstrFromVector",2},{"oleaut32.dll","VectorFromBstr",2},
         {"oleaut32.dll","VarMonthName",4},{"oleaut32.dll","VarWeekdayName",5},
         {"oleaut32.dll","OaBuildVersion",0},{"oleaut32.dll","SetOaNoCache",0},
+        {"oleaut32.dll","LHashValOfNameSys",3,0,0,0x3},{"oleaut32.dll","LHashValOfNameSysA",3,0,0,0x3},
         // CreateStdDispatch 物件：內部 IUnknown（聚合時的非委派介面）與 IDispatch。
         {"internal-std-dispatch-unknown","QueryInterface",3},{"internal-std-dispatch-unknown","AddRef",1},{"internal-std-dispatch-unknown","Release",1},
         {"internal-std-dispatch","QueryInterface",3},{"internal-std-dispatch","AddRef",1},{"internal-std-dispatch","Release",1},
@@ -37,6 +41,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_oleaut32_dispatch(GuestStat
     const auto name=service.symbol;
     // 純宿主端：不需要客體回呼。
     if(name=="OaBuildVersion" || name=="SetOaNoCache" || name=="OleTranslateColor" || name=="BstrFromVector" || name=="VectorFromBstr" ||
+       name=="LHashValOfNameSys" || name=="LHashValOfNameSysA" ||
        name=="VarMonthName" || name=="VarWeekdayName" || (service.family=="internal-std-dispatch-unknown" && name=="AddRef")){
         auto& state=entry_state;auto& memory=entry_memory;const WindowsCall arg(state,memory,service);
         const auto done=[&](std::uint64_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
@@ -44,6 +49,49 @@ std::optional<std::uint32_t> WindowsServices::invoke_oleaut32_dispatch(GuestStat
         try{
             if(name=="OaBuildVersion")return done(0x000a0000U); // HIWORD 主版本 10（Windows 10 系列的 OLE Automation），LOWORD 次版本 0。
             if(name=="SetOaNoCache")return done(0); // 引擎的 BSTR 直接由 heap 配置，沒有可停用的快取。
+            if(name=="LHashValOfNameSys" || name=="LHashValOfNameSysA"){
+                // (SYSKIND syskind, LCID lcid, name)：型別程式庫名稱雜湊（LHashValOfName 巨集、ITypeComp::Bind／ITypeLib::IsName 的 lHashVal）。
+                // 結構依公開行為：W 版先以 CP_ACP 轉成多位元組再與 A 版相同處理；低 16 位元為 (37 倍累乘、初值 0x0deadbee) mod 65599，
+                // 高位元組（IsHashValCompatible 比對的 0x00ff0000）依 LCID 的主要語言群組，SYS_MAC 另設位元 0。NULL 名稱回 0。
+                // Windows 的逐字元權重表未公開：ASCII 以大寫折疊（大小寫不同的名稱雜湊相同），其他單位元組字元以碼頁的大寫字元，DBCS 位元組照原值，
+                // 因此非 ASCII 名稱的數值可能與 Windows 不同。引擎的 ITypeComp／ITypeLib 以名稱比對，不依賴雜湊值。
+                const auto text=arg(2);if(!text)return done(0);
+                const auto bytes=name.ends_with('A')?read_ansi(memory,text,65536):utf16_to_ansi(read_utf16(memory,GuestAddress{text},65536));
+                const auto lcid=static_cast<std::uint32_t>(host("kernel32.dll","ConvertDefaultLocale",{static_cast<std::uint32_t>(arg(1))}));
+                const auto language=lcid&0x3ffU,sublanguage=(lcid>>10)&0x3fU;
+                std::uint32_t group=16; // 拉丁語系（含未列出的語言）
+                switch(language){
+                case 0x05:case 0x0e:case 0x15:case 0x1b:case 0x0a:group=32;break; // 捷克、匈牙利、波蘭、斯洛伐克、西班牙
+                case 0x0d:group=48;break;case 0x11:group=64;break;case 0x12:group=80;break;case 0x04:group=112;break; // 希伯來、日、韓、中
+                case 0x08:group=128;break;case 0x0f:group=144;break;case 0x1f:group=160;break; // 希臘、冰島、土耳其
+                case 0x14:group=sublanguage==2?176U:16U;break; // 挪威（新挪威文另成一組）
+                case 0x01:case 0x29:group=208;break;case 0x19:group=224;break; // 阿拉伯、波斯、俄
+                default:break;
+                }
+                // 權重表依程序 ANSI 碼頁建立一次並快取（碼頁在程序內固定）。
+                static std::mutex weight_lock;static std::uint32_t weight_page=UINT32_MAX;static std::array<std::uint8_t,256> weight_table{};
+                std::array<std::uint8_t,256> weight{};
+                {
+                    const std::lock_guard guard(weight_lock);const auto page=process_ansi_codepage();
+                    if(weight_page!=page){
+                        const bool multibyte=process_ansi_is_utf8();
+                        for(unsigned c=0;c<256;++c){
+                            weight_table[c]=static_cast<std::uint8_t>(c>='a' && c<='z'?c-32:c);
+                            if(c<0x80 || multibyte || ansi_lead_byte(static_cast<std::uint8_t>(c)))continue;
+                            const auto wide=ansi_to_utf16_lossy(std::string(1,static_cast<char>(c)));
+                            if(wide.size()!=1)continue;
+                            const auto folded=utf16_to_ansi(std::u16string(1,unicode_case_unit(wide[0],true)));
+                            if(folded.size()==1)weight_table[c]=static_cast<std::uint8_t>(folded[0]);
+                        }
+                        weight_page=page;
+                    }
+                    weight=weight_table;
+                }
+                std::uint32_t low=0x0deadbeeU;
+                for(const auto c:bytes)low=37U*low+weight[static_cast<std::uint8_t>(c)];
+                low=(low%65599U)&0xffffU;
+                return done(((group|(static_cast<std::uint32_t>(arg(0))==2?1U:0U))<<16)|low);
+            }
             if(service.family=="internal-std-dispatch-unknown"){
                 const auto count=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(0)+2*unit},32))+1;memory.store(GuestAddress{arg(0)+2*unit},32,count);return done(count);
             }

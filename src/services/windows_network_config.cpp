@@ -4,6 +4,7 @@
 #include "x64arm/registry_store.hpp"
 #include "x64arm/security_descriptor.hpp"
 #include "iphelper_legacy.hpp"
+#include "service_callback_task.hpp"
 #include "netio_interface_name.h"
 #include "netio_mib.h"
 #include "token_elevation.hpp"
@@ -44,6 +45,7 @@
 #include <ctime>
 #include <cstdio>
 #include <cctype>
+#include <random>
 #include <chrono>
 #include <thread>
 
@@ -76,6 +78,7 @@ std::uint64_t mib_status(const WindowsServiceDescriptor& service,std::uint64_t e
     case 2:case 1168:return 0xc0000225u; // STATUS_NOT_FOUND
     case 6:return 0xc0000008u; // STATUS_INVALID_HANDLE
     case 5:return 0xc0000022u; // STATUS_ACCESS_DENIED
+    case 21:return 0xc00000a3u; // STATUS_DEVICE_NOT_READY
     case 67:return 0xc00000ccu; // STATUS_BAD_NETWORK_NAME
     case 5010:return 0xc000022bu; // STATUS_OBJECTID_EXISTS
     case 13:return 0xc000003eu; // STATUS_DATA_ERROR
@@ -105,6 +108,22 @@ std::array<std::uint8_t,unicast_row_size> unicast_row(const NetworkInterface& it
 std::array<std::uint8_t,16> interface_guid(const NetworkInterface& item){
     return network_interface_guid(item.name);
 }
+// 介面所連網路的識別（MIB_IF_ROW2.NetworkGuid）：運作中且有預設閘道的介面，由 IPv4／IPv6 閘道與 DHCP 伺服器位址穩定衍生，
+// 同一網路上的多個介面得到相同 GUID；沒有連線或沒有閘道時為全零。限制：Windows 以閘道 MAC 等網路位置資訊識別，這裡只用位址。
+std::array<std::uint8_t,16> network_guid(const NetworkInterface& item){
+    std::array<std::uint8_t,16> value{};
+    if(item.status!=1 || (item.gateways.empty() && item.ipv6_gateways.empty()))return value;
+    std::string seed="x64arm-network-";
+    for(const auto& gateway:item.gateways)seed.append(reinterpret_cast<const char*>(gateway.data()),gateway.size());
+    if(!item.ipv6_gateways.empty() && item.ipv6_gateways.front().size()>=24)seed.append(reinterpret_cast<const char*>(item.ipv6_gateways.front().data()+8),16);
+    seed.append(reinterpret_cast<const char*>(item.dhcp_server.data()),item.dhcp_server.size());
+    for(unsigned half=0;half<2;++half){
+        std::uint64_t hash=14695981039346656037ULL;
+        for(const auto c:std::to_string(half)+seed){hash^=static_cast<unsigned char>(c);hash*=1099511628211ULL;}
+        for(unsigned i=0;i<8;++i)value[half*8+i]=static_cast<std::uint8_t>(hash>>(8*i));
+    }
+    value[7]=(value[7]&15)|0x80;value[8]=(value[8]&63)|0x80;return value;
+}
 std::vector<std::uint8_t> interface_row(const NetworkInterface& item,bool statistics){
     std::vector<std::uint8_t> bytes(1352);const auto put=[&](unsigned at,std::uint64_t value,unsigned count){for(unsigned i=0;i<count;++i)bytes[at+i]=static_cast<std::uint8_t>(value>>(i*8));};
     put(0,interface_luid(item),8);put(8,item.index,4);const auto guid=interface_guid(item);std::copy(guid.begin(),guid.end(),bytes.begin()+12);
@@ -116,6 +135,7 @@ std::vector<std::uint8_t> interface_row(const NetworkInterface& item,bool statis
     put(1144,item.type==24?1:item.type==131?3:2,4);put(1148,0,4);
     bytes[1152]=static_cast<std::uint8_t>((item.hardware?5:0)|(item.media_state==2?16:0));
     put(1156,item.status,4);put(1160,item.admin_status,4);put(1164,item.media_state,4);put(1184,1,4);
+    {const auto network=network_guid(item);std::copy(network.begin(),network.end(),bytes.begin()+1168);}
     put(1192,item.speed,8);put(1200,item.speed,8);if(statistics)for(unsigned i=0;i<item.statistics.size();++i)put(1208+i*8,item.statistics[i],8);return bytes;
 }
 std::vector<std::uint8_t> socket_bytes(const sockaddr* value) {
@@ -432,7 +452,13 @@ void WindowsServices::poll_address_notifications(GuestMemory& memory){
         (void)handle;if(!watch.pending)continue;
         auto& snapshot=watch.routes?routes:addresses;auto& read=watch.routes?routes_read:addresses_read;
         if(!read){snapshot=watch.routes?ipv4_route_snapshot():ipv4_unicast_snapshot();read=true;}
-        if(!snapshot || watch.snapshot==*snapshot)continue;watch.pending=false;
+        if(!snapshot || watch.snapshot==*snapshot)continue;
+        if(watch.persistent){
+            watch.snapshot=*snapshot;
+            if(const auto e=runtime_.wait_objects.find(watch.event);e!=runtime_.wait_objects.end())e->second.set_signal(true);
+            runtime_.network.configuration->captured=false;runtime_.network.configuration->routes.clear();continue;
+        }
+        watch.pending=false;
         memory.store(GuestAddress{watch.overlapped},x86_?32:64,0);
         if(const auto e=runtime_.wait_objects.find(watch.event);e!=runtime_.wait_objects.end())e->second.set_signal(true);
         runtime_.network.configuration->captured=false;runtime_.network.configuration->routes.clear();
@@ -503,6 +529,11 @@ std::span<const WindowsServiceDescriptor> network_config_service_descriptors(){
         {"iphlpapi.dll","ConvertLengthToIpv4Mask",2,0,0,1},{"iphlpapi.dll","ConvertIpv4MaskToLength",2,0,0,1},
         {"winhttp.dll","WinHttpGetIEProxyConfigForCurrentUser",1},{"winhttp.dll","WinHttpGetDefaultProxyConfiguration",1},
         {"winhttp.dll","WinHttpSetDefaultProxyConfiguration",1},{"iphlpapi.dll","GetBestRoute2",7,0,0,0x12},{"dhcpcsvc.dll","DhcpCApiInitialize",1},{"dhcpcsvc.dll","DhcpCApiCleanup",0},
+        {"dhcpcsvc.dll","DhcpRegisterParamChange",6,1U<<4,0,0x1},{"dhcpcsvc.dll","DhcpDeRegisterParamChange",3,0,0,0x1},{"dhcpcsvc.dll","DhcpUndoRequestParams",4,0,0,0x1},
+        {"dhcpcsvc.dll","McastApiStartup",1},{"dhcpcsvc.dll","McastApiCleanup",0},{"dhcpcsvc.dll","McastGenUID",1},{"dhcpcsvc.dll","McastEnumerateScopes",5,0,0,0x3},
+        {"dhcpcsvc6.dll","Dhcpv6CApiInitialize",1},{"dhcpcsvc6.dll","Dhcpv6CApiCleanup",0},{"dhcpcsvc6.dll","Dhcpv6RequestParams",7,1U<<4,0,0x1},
+        {"dhcpcsvc6.dll","Dhcpv6RequestPrefix",4},{"dhcpcsvc6.dll","Dhcpv6RenewPrefix",5,0,0,0x10},{"dhcpcsvc6.dll","Dhcpv6ReleasePrefix",3},
+        {"dhcpcsvc.dll","McastRequestAddress",5,0,0,0x1},{"dhcpcsvc.dll","McastRenewAddress",4,0,0,0x1},{"dhcpcsvc.dll","McastReleaseAddress",3,0,0,0x1},
         {"winhttp.dll","WinHttpReadProxySettings",7,0,0,0xc},{"winhttp.dll","WinHttpWriteProxySettings",3,0,0,2},
         {"winhttp.dll","WinHttpGetProxySettingsVersion",2},{"winhttp.dll","WinHttpFreeProxySettings",1},
         {"dhcpcsvc.dll","DhcpRequestParams",9,(1U<<4)|(1U<<5)},{"iphlpapi.dll","GetBestInterface",2,0,0,1},{"iphlpapi.dll","GetBestInterfaceEx",2},{"iphlpapi.dll","NotifyAddrChange",2},
@@ -562,6 +593,77 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
         try {
             if(service.symbol=="DhcpCApiInitialize"){require(arg(0));memory.check(GuestAddress{arg(0)},4,Access::Write);require(runtime_.dhcp_startups<UINT32_MAX,8);++runtime_.dhcp_startups;memory.store(GuestAddress{arg(0)},32,2);}
             else if(service.symbol=="DhcpCApiCleanup"){if(runtime_.dhcp_startups)--runtime_.dhcp_startups;}
+            else if(service.symbol=="DhcpRegisterParamChange" || service.symbol=="DhcpDeRegisterParamChange" || service.symbol=="DhcpUndoRequestParams"){
+                // DHCP 用戶端 API v2 的參數變更只提供事件通知（DHCPCAPI_REGISTER_HANDLE_EVENT）：事件由本 API 建立，DhcpDeRegisterParamChange 解除登錄並關閉它。
+                // 宿主的 DHCP 用戶端沒有選項層級的變更通知，以 IPv4 單播位址設定的變化（租約取得、更新或改變）近似參數變更，沿用 NotifyAddrChange 的共用輪詢；
+                // 位址不變而只有選項改變時不會觸發。持續性要求（DHCPCAPI_REQUEST_PERSISTENT）在 DhcpRequestParams 不受支援，
+                // 因此不會有可復原的持續性要求，DhcpUndoRequestParams 驗證引數後即完成。
+                require(runtime_.dhcp_startups!=0,5023);const auto flags=static_cast<std::uint32_t>(arg(0));require(!arg(1));
+                const unsigned unit=x86_?4:8;const auto bits=static_cast<std::uint8_t>(unit*8);
+                if(service.symbol=="DhcpDeRegisterParamChange"){
+                    require(!flags && arg(2));
+                    const auto found=std::find_if(address_notifications_.begin(),address_notifications_.end(),[&](const auto& p){return p.second.persistent && p.second.event==arg(2);});
+                    require(found!=address_notifications_.end());address_notifications_.erase(found);
+                    (void)nested_service(state,memory,"kernel32.dll","CloseHandle",{arg(2)});
+                }else if(service.symbol=="DhcpUndoRequestParams"){
+                    // AdapterName 已不使用，但仍須少於 256 個字元；RequestIdStr 須是可列印字串，不可含逗號、反斜線或冒號。
+                    require(!flags && arg(3));if(arg(2))require(read_utf16(memory,GuestAddress{arg(2)},256).size()<256);
+                    const auto id=read_utf16(memory,GuestAddress{arg(3)},256);
+                    require(!id.empty() && std::none_of(id.begin(),id.end(),[](char16_t c){return c<0x20 || c==0x7f || c==u',' || c==u'\\' || c==u':';}));
+                }else{
+                    // (Flags, Reserved, AdapterName, ClassId（保留，須為 NULL）, DHCPCAPI_PARAMS_ARRAY Params（以值傳遞）, LPHANDLE Handle)
+                    require(flags==1 && arg(2) && !arg(3) && arg(5));
+                    const auto name=read_utf16(memory,GuestAddress{arg(2)},256);require(!name.empty() && name.size()<256);
+                    const auto count=x86_?static_cast<std::uint32_t>(arg(4)):static_cast<std::uint32_t>(memory.load(GuestAddress{arg(4)},32));
+                    const auto pointer=x86_?arg(4)>>32:memory.load(GuestAddress{arg(4)+8},64);require(count<=255 && (!count || pointer));
+                    for(std::uint32_t i=0;i<count;++i)require(memory.load(GuestAddress{pointer+i*(x86_?20U:32U)+4},32)<=255); // DHCPCAPI_PARAMS.OptionId（x86 20／x64 32 位元組）
+                    memory.check(GuestAddress{arg(5)},unit,Access::Write);require(address_notifications_.size()<1024,8);
+                    if(!runtime_.network.external_io)throw HostCallFault("compare 不支援原生網路變更監聽");
+                    const auto snapshot=ipv4_unicast_snapshot();require(snapshot.has_value(),232);
+                    const auto event=nested_service(state,memory,"kernel32.dll","CreateEventW",{0,0,0,0});require(event!=0,8);
+                    address_notifications_[next_address_notification_++]={0,event,*snapshot,true,false,true};
+                    memory.store(GuestAddress{arg(5)},bits,event);
+                }
+            }
+            else if(service.symbol.starts_with("Mcast")){
+                // MADCAP 用戶端（madcapcl.h）：未實作 RFC 2730 協定，視為網路上沒有 MADCAP 伺服器——範圍列舉為空，位址要求／更新／釋放等不到回應（ERROR_TIMEOUT）。
+                // McastGenUID 產生 17 位元組（MCAST_CLIENT_ID_LEN）的隨機識別碼。
+                const unsigned unit=x86_?4:8;
+                if(service.symbol=="McastApiStartup"){
+                    // Version 輸入要求的版本（0 表示自動協商為版本 1），輸出一律為 MCAST_API_CURRENT_VERSION（1）。
+                    require(arg(0));const auto requested=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(0)},32));memory.check(GuestAddress{arg(0)},4,Access::Write);
+                    memory.store(GuestAddress{arg(0)},32,1);require(requested<=1,50);require(runtime_.mcast_startups<UINT32_MAX,1450);++runtime_.mcast_startups;
+                }else if(service.symbol=="McastApiCleanup"){if(runtime_.mcast_startups)--runtime_.mcast_startups;}
+                else if(service.symbol=="McastGenUID"){
+                    require(arg(0));const auto buffer=memory.load(GuestAddress{arg(0)},static_cast<std::uint8_t>(unit*8));
+                    const auto length=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(0)+unit},32));require(buffer && length>=17);
+                    memory.check(GuestAddress{arg(0)+unit},4,Access::Write);memory.check(GuestAddress{buffer},17,Access::Write);
+                    require(fill_random(memory,buffer,17),31);memory.store(GuestAddress{arg(0)+unit},32,17);
+                }else{
+                    require(runtime_.mcast_startups!=0,21); // ERROR_NOT_READY：尚未呼叫 McastApiStartup
+                    const auto family=static_cast<std::uint16_t>(arg(0));require(family==2 || family==23);
+                    if(service.symbol=="McastEnumerateScopes"){
+                        // (AddrFamily, ReQuery, pScopeList, pScopeLen, pScopeCount)：pScopeList 為 NULL 時只回報所需大小。
+                        require(arg(3));memory.check(GuestAddress{arg(3)},4,Access::Write);if(arg(4))memory.check(GuestAddress{arg(4)},4,Access::Write);
+                        memory.store(GuestAddress{arg(3)},32,0);if(arg(4))memory.store(GuestAddress{arg(4)},32,0);
+                    }else{
+                        // MCAST_CLIENT_UID 必須是已產生的識別碼；MCAST_LEASE_REQUEST（x86 40／x64 48 位元組）的 AddrCount 不可小於 MinAddrCount。
+                        require(arg(1));const auto uid=memory.load(GuestAddress{arg(1)},static_cast<std::uint8_t>(unit*8));
+                        const auto uid_length=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(1)+unit},32));require(uid && uid_length);memory.check(GuestAddress{uid},uid_length,Access::Read);
+                        const bool request=service.symbol=="McastRequestAddress";const unsigned lease=request?3U:2U;
+                        if(request){require(arg(2));memory.check(GuestAddress{arg(2)},48,Access::Read);}
+                        require(arg(lease));memory.check(GuestAddress{arg(lease)},x86_?40U:48U,Access::Read);
+                        const auto minimum=memory.load(GuestAddress{arg(lease)+32},16),wanted=memory.load(GuestAddress{arg(lease)+34},16);
+                        require(service.symbol=="McastReleaseAddress" || (wanted && minimum<=wanted));
+                        if(service.symbol!="McastReleaseAddress"){
+                            // MCAST_LEASE_RESPONSE：呼叫端配置 pAddrBuf（x86 位移 28／x64 32）。
+                            require(arg(lease+1));memory.check(GuestAddress{arg(lease+1)},x86_?32U:40U,Access::Write);
+                            require(memory.load(GuestAddress{arg(lease+1)+(x86_?28U:32U)},static_cast<std::uint8_t>(unit*8))!=0);
+                        }
+                        throw Error{1460};
+                    }
+                }
+            }
             else {
                 require(runtime_.dhcp_startups!=0,5023);require(static_cast<std::uint32_t>(arg(0))==2 && !arg(1) && !arg(8),static_cast<std::uint32_t>(arg(0))&1?50:87);require(arg(2) && arg(7));
                 const auto name=utf16_to_utf8(read_utf16(memory,GuestAddress{arg(2)},256));require(!name.empty() && name.size()<256);const unsigned unit=x86_?4:8,bits=x86_?32:64;
@@ -579,7 +681,171 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
                 std::size_t needed=0;for(const auto& item:received){const auto& values=item.vendor?vendor:options;const auto found=values.find(item.option);if(found!=values.end())needed+=found->second.size();}require(needed<=output_limit,8);memory.store(GuestAddress{arg(7)},32,needed);require(needed<=capacity && (!needed || arg(6)),234);if(needed)memory.check(GuestAddress{arg(6)},needed,Access::Write);std::size_t offset=0;
                 for(const auto& item:received){const auto& values=item.vendor?vendor:options;const auto found=values.find(item.option);const auto size=found==values.end()?0:found->second.size();memory.store(GuestAddress{item.record+(x86_?12:16)},static_cast<std::uint8_t>(bits),size?arg(6)+offset:0);memory.store(GuestAddress{item.record+(x86_?16:24)},32,size);if(size){memory.write(GuestAddress{arg(6)+offset},found->second);offset+=size;}}
             }
-        }catch(const Error& error){result=error.code;}catch(const MemoryFault&){result=87;}catch(const std::bad_alloc&){result=8;}
+        }catch(const Error& error){result=error.code;}catch(const MemoryFault&){result=87;}catch(const std::invalid_argument&){result=87;}catch(const std::bad_alloc&){result=8;}
+        arg.return_to(state,result);return std::nullopt;
+    }
+    if(service.family=="dhcpcsvc6.dll"){
+        // DHCPv6 用戶端 API：參數查詢以真正的 Information-Request（無狀態 DHCPv6）取得，前置碼委派以 Solicit／Advertise／Request／Reply、
+        // Renew 或 Rebind、Release 與伺服器交換（RFC 8415）。用戶端 DUID 為介面 MAC 的 DUID-LL。限制：沒有宿主 DHCPv6 租約的快取可讀，
+        // forceNewInform 為 FALSE 時也一律送出新的查詢；前置碼委派的 classId 只驗證（文件說明不支援 User Class）；回應等待最多 3 秒。
+        struct Error {std::uint32_t code;};const auto require=[](bool ok,std::uint32_t code=87){if(!ok)throw Error{code};};
+        const auto& symbol=service.symbol;const unsigned unit=x86_?4:8;const auto bits=static_cast<std::uint8_t>(unit*8);
+        try{
+            if(symbol=="Dhcpv6CApiInitialize"){
+                if(arg(0)){memory.check(GuestAddress{arg(0)},4,Access::Write);memory.store(GuestAddress{arg(0)},32,1);}
+                if(runtime_.dhcpv6_startups<UINT32_MAX)++runtime_.dhcpv6_startups;
+            }else if(symbol=="Dhcpv6CApiCleanup"){if(runtime_.dhcpv6_startups)--runtime_.dhcpv6_startups;}
+            else{
+                const bool params=symbol=="Dhcpv6RequestParams";if(params)require(!arg(1));
+                const unsigned name_at=params?2U:0U,class_at=params?3U:1U;require(arg(name_at));
+                auto name=utf16_to_utf8(read_utf16(memory,GuestAddress{arg(name_at)},256));
+                // adapterName 為 {xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}；格式錯誤回 ERROR_INVALID_NAME。
+                const bool guid_form=name.size()==38 && name.front()=='{' && name.back()=='}' && [&]{for(std::size_t i=1;i<37;++i){const auto c=static_cast<unsigned char>(name[i]);
+                    if(i==9 || i==14 || i==19 || i==24){if(c!='-')return false;}else if(!std::isxdigit(c))return false;}return true;}();
+                require(guid_form,123);std::transform(name.begin(),name.end(),name.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
+                std::vector<std::uint8_t> class_id;
+                if(arg(class_at)){ // DHCPV6CAPI_CLASSID｛Flags（須為 0）, Data, nBytesData｝
+                    const auto flags=memory.load(GuestAddress{arg(class_at)},32),pointer=memory.load(GuestAddress{arg(class_at)+unit},bits),size=memory.load(GuestAddress{arg(class_at)+unit*2},32);
+                    require(!flags && size<=255 && (!size || pointer));class_id.resize(static_cast<std::size_t>(size));if(size)memory.read(GuestAddress{pointer},class_id);
+                }
+                // 前置碼租約資訊（time_t 為 64 位元，x86 以 8 位元組對齊）：nPrefixes、prefixArray、iaid、T1、T2、MaxLeaseExpirationTime、LastRenewalTime、status、ServerId、ServerIdLen。
+                const unsigned o_array=unit,o_iaid=2*unit,o_t1=x86_?16U:24U,o_status=o_t1+32,o_server=x86_?52U:64U,o_server_length=o_server+unit;
+                const auto lease=params?0:arg(2);
+                if(!params){require(lease);memory.check(GuestAddress{lease},x86_?64U:80U,Access::Read);}
+                if(symbol=="Dhcpv6RequestPrefix" || symbol=="Dhcpv6RenewPrefix")require(arg(3));
+                if(params){require(arg(5) && arg(6));memory.check(GuestAddress{arg(6)},4,Access::Write);}
+                std::uint32_t capacity=0,iaid=0,server_capacity=0;std::uint64_t prefix_array=0,server_buffer=0;
+                if(!params){
+                    capacity=static_cast<std::uint32_t>(memory.load(GuestAddress{lease},32));prefix_array=memory.load(GuestAddress{lease+o_array},bits);
+                    iaid=static_cast<std::uint32_t>(memory.load(GuestAddress{lease+o_iaid},32));server_buffer=memory.load(GuestAddress{lease+o_server},bits);
+                    server_capacity=static_cast<std::uint32_t>(memory.load(GuestAddress{lease+o_server_length},32));
+                    require(iaid && capacity<=64 && (!capacity || prefix_array) && server_capacity<=130 && (!server_capacity || server_buffer)); // DUID 最長 130 位元組（RFC 8415 第 11.1 節）
+                    if(capacity)memory.check(GuestAddress{prefix_array},capacity*32U,Access::Read);
+                }
+                if(!runtime_.network.external_io)throw HostCallFault("compare 不允許原生 DHCPv6 交換");
+                auto& config=*runtime_.network.configuration;require(capture(config),232);
+                const auto adapter=std::find_if(config.interfaces.begin(),config.interfaces.end(),[&](const auto& item){const auto guid=interface_guid(item);char text[39];
+                    std::snprintf(text,sizeof(text),"{%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x}",guid[3],guid[2],guid[1],guid[0],guid[5],guid[4],guid[7],guid[6],guid[8],guid[9],guid[10],guid[11],guid[12],guid[13],guid[14],guid[15]);
+                    return name==text;});
+                require(adapter!=config.interfaces.end());require(adapter->physical.size()==6,50);
+                // 訊息組成與解析（選項為 2 位元組代碼＋2 位元組長度，大端序）。
+                const auto be=[](std::span<const std::uint8_t> b,std::size_t at,unsigned width){std::uint32_t v=0;for(unsigned i=0;i<width;++i)v=(v<<8)|b[at+i];return v;};
+                const auto put_be=[](std::vector<std::uint8_t>& b,std::uint32_t v,unsigned width){for(unsigned i=width;i-->0;)b.push_back(static_cast<std::uint8_t>(v>>(i*8)));};
+                const auto option=[&](std::vector<std::uint8_t>& b,std::uint16_t code,std::span<const std::uint8_t> data){require(data.size()<=65535);put_be(b,code,2);put_be(b,static_cast<std::uint32_t>(data.size()),2);b.insert(b.end(),data.begin(),data.end());};
+                const auto parse=[&](std::span<const std::uint8_t> data){std::vector<std::pair<std::uint16_t,std::span<const std::uint8_t>>> list;
+                    for(std::size_t at=0;at+4<=data.size();){const auto code=static_cast<std::uint16_t>(be(data,at,2));const auto size=be(data,at+2,2);require(at+4+size<=data.size(),13);
+                        list.emplace_back(code,data.subspan(at+4,size));at+=4+size;}return list;};
+                const auto find=[](const auto& list,std::uint16_t code)->std::optional<std::span<const std::uint8_t>>{for(const auto& [c,d]:list)if(c==code)return d;return std::nullopt;};
+                const std::vector<std::uint8_t> duid{0,3,0,1,adapter->physical[0],adapter->physical[1],adapter->physical[2],adapter->physical[3],adapter->physical[4],adapter->physical[5]};
+                const auto start=[&](std::uint8_t type){std::vector<std::uint8_t> m{type,0,0,0};std::random_device device;const auto transaction=device();for(unsigned i=1;i<4;++i)m[i]=static_cast<std::uint8_t>(transaction>>(i*8));option(m,1,duid);const std::array<std::uint8_t,2> elapsed{};option(m,8,elapsed);return m;};
+                // Option Request（RFC 8415 第 21.7 節）：Solicit／Request／Renew／Rebind 至少要求 SOL_MAX_RT（82）；Information-request 至少要求 INF_MAX_RT（83）與 Information Refresh Time（32）。
+                const auto request_options=[&](std::vector<std::uint8_t>& m,std::vector<std::uint16_t> codes){std::vector<std::uint8_t> list;for(const auto code:codes)put_be(list,code,2);option(m,6,list);};
+                // 回覆檢查（RFC 8415 第 16 節）：Client Identifier 必須等於本機 DUID、必須有長度合法的 Server Identifier；
+                // Advertise 必須至少提供一個 IA Prefix 且沒有 NoPrefixAvail（6），否則丟棄並繼續等待其他伺服器。
+                const auto acceptable=[&](std::span<const std::uint8_t> reply,bool advertise){
+                    try{
+                        const auto list=parse(reply.subspan(4));
+                        const auto client=find(list,1);if(!client || !std::equal(client->begin(),client->end(),duid.begin(),duid.end()))return false;
+                        const auto server=find(list,2);if(!server || server->size()<3 || server->size()>130)return false;
+                        if(!advertise)return true;
+                        if(const auto s=find(list,13);s && s->size()>=2 && be(*s,0,2)==6)return false;
+                        bool prefix=false;
+                        for(const auto& [code,data]:list)if(code==25 && data.size()>=12)for(const auto& [sub,value]:parse(data.subspan(12))){
+                            if(sub==13 && value.size()>=2 && be(value,0,2)==6)return false;
+                            if(sub==26 && value.size()>=25)prefix=true;}
+                        return prefix;
+                    }catch(const Error&){return false;}
+                };
+                const auto exchange=[&](const std::vector<std::uint8_t>& m,std::initializer_list<std::uint8_t> accepted){std::vector<std::uint8_t> reply;const std::vector<std::uint8_t> types(accepted);
+                    const bool advertise=m[0]==1;
+                    const auto status=iphelper::dhcpv6_exchange(*adapter,m,types,reply,[&](std::span<const std::uint8_t> packet){return acceptable(packet,advertise);});require(!status,status);return reply;};
+                if(params){
+                    // DHCPV6CAPI_PARAMS_ARRAY 以值傳遞（x86 佔兩格：nParams、Params；x64 傳指標）；DHCPV6CAPI_PARAMS 為 x86 20／x64 32 位元組。
+                    const auto buffer_size=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(6)},32));
+                    const auto count=x86_?static_cast<std::uint32_t>(arg(4)):static_cast<std::uint32_t>(memory.load(GuestAddress{arg(4)},32));
+                    const auto pointer=x86_?arg(4)>>32:memory.load(GuestAddress{arg(4)+8},64);require(count<=255 && (!count || pointer));const unsigned stride=x86_?20:32;
+                    struct Wanted {std::uint64_t record;std::uint16_t code;bool vendor;};std::vector<Wanted> wanted;std::vector<std::uint16_t> oro;
+                    for(std::uint32_t i=0;i<count;++i){const auto at=pointer+i*stride;const auto code=memory.load(GuestAddress{at+4},32);const bool vendor=memory.load(GuestAddress{at+8},32)!=0;
+                        require(code<=65535);memory.check(GuestAddress{at+(x86_?12:16)},x86_?8:16,Access::Write);wanted.push_back({at,static_cast<std::uint16_t>(code),vendor});
+                        const auto requested=vendor?std::uint16_t{17}:static_cast<std::uint16_t>(code);if(std::find(oro.begin(),oro.end(),requested)==oro.end())oro.push_back(requested);}
+                    auto message=start(11); // INFORMATION-REQUEST
+                    for(const std::uint16_t code:{std::uint16_t{83},std::uint16_t{32}})if(std::find(oro.begin(),oro.end(),code)==oro.end())oro.push_back(code);
+                    request_options(message,oro);
+                    if(!class_id.empty()){std::vector<std::uint8_t> user;put_be(user,static_cast<std::uint32_t>(class_id.size()),2);user.insert(user.end(),class_id.begin(),class_id.end());option(message,15,user);}
+                    const auto reply=exchange(message,{7}); // REPLY
+                    const auto options=parse(std::span(reply).subspan(4));
+                    if(const auto status=find(options,13);status && status->size()>=2 && be(*status,0,2))throw Error{31};
+                    // 廠商專屬選項：VENDOR_OPTS（17）中企業編號 311 的子選項。
+                    std::vector<std::pair<std::uint16_t,std::span<const std::uint8_t>>> vendor;
+                    for(const auto& [code,data]:options)if(code==17 && data.size()>=4 && be(data,0,4)==311){const auto sub=parse(data.subspan(4));vendor.insert(vendor.end(),sub.begin(),sub.end());}
+                    std::size_t needed=0;for(const auto& item:wanted)if(const auto d=find(item.vendor?vendor:options,item.code))needed+=d->size();
+                    require(needed<=UINT32_MAX,8);memory.store(GuestAddress{arg(6)},32,needed); // 成功時為使用的位元組數，不足時為需要的大小
+                    if(needed>buffer_size)throw Error{234};
+                    if(needed)memory.check(GuestAddress{arg(5)},needed,Access::Write);std::size_t offset=0;
+                    for(const auto& item:wanted){const auto d=find(item.vendor?vendor:options,item.code);const auto size=d?d->size():0;
+                        memory.store(GuestAddress{item.record+(x86_?12:16)},bits,size?arg(5)+offset:0);memory.store(GuestAddress{item.record+(x86_?16:24)},32,size);
+                        if(size){memory.write(GuestAddress{arg(5)+offset},std::vector<std::uint8_t>(d->begin(),d->end()));offset+=size;}}
+                }else{
+                    // 呼叫端的前置碼（RequestPrefix 為提示，Renew／Release 為既有租約）：DHCPV6Prefix｛prefix[16], prefixLength, preferredLifeTime, validLifeTime, status｝。
+                    struct Prefix {std::array<std::uint8_t,16> address{};std::uint32_t length{},preferred{},valid{},status{};};std::vector<Prefix> given;
+                    const auto le=[](const std::vector<std::uint8_t>& b,std::size_t at){return std::uint32_t{b[at]}|(std::uint32_t{b[at+1]}<<8)|(std::uint32_t{b[at+2]}<<16)|(std::uint32_t{b[at+3]}<<24);};
+                    for(std::uint32_t i=0;i<capacity;++i){Prefix p;std::vector<std::uint8_t> raw(32);memory.read(GuestAddress{prefix_array+i*32U},raw);std::copy_n(raw.begin(),16,p.address.begin());
+                        p.length=le(raw,16);p.preferred=le(raw,20);p.valid=le(raw,24);if(p.length && p.length<=128)given.push_back(p);}
+                    std::vector<std::uint8_t> server_id(server_capacity);if(server_capacity)memory.read(GuestAddress{server_buffer},server_id);
+                    const auto ia_pd=[&](bool lifetimes){std::vector<std::uint8_t> ia;put_be(ia,iaid,4);put_be(ia,0,4);put_be(ia,0,4);
+                        for(const auto& p:given){std::vector<std::uint8_t> prefix;put_be(prefix,lifetimes?p.preferred:0,4);put_be(prefix,lifetimes?p.valid:0,4);prefix.push_back(static_cast<std::uint8_t>(p.length));
+                            prefix.insert(prefix.end(),p.address.begin(),p.address.end());option(ia,26,prefix);}return ia;};
+                    if(symbol=="Dhcpv6ReleasePrefix"){
+                        require(!server_id.empty() && !given.empty());auto message=start(8);option(message,2,server_id);option(message,25,ia_pd(true));(void)exchange(message,{7});
+                    }else{
+                        std::vector<std::uint8_t> reply;
+                        if(symbol=="Dhcpv6RequestPrefix"){
+                            auto solicit=start(1);request_options(solicit,{82});option(solicit,25,ia_pd(false));const auto advertise=exchange(solicit,{2});
+                            const auto offered=parse(std::span(advertise).subspan(4));const auto server=find(offered,2);require(server && !server->empty(),13);
+                            server_id.assign(server->begin(),server->end());
+                            if(const auto ia=find(offered,25)){given.clear();
+                                if(ia->size()>=12)for(const auto& [code,data]:parse(ia->subspan(12)))if(code==26 && data.size()>=25){Prefix p;p.length=data[8];std::copy_n(data.begin()+9,16,p.address.begin());given.push_back(p);}}
+                            auto request=start(3);option(request,2,server_id);request_options(request,{82});option(request,25,ia_pd(false));reply=exchange(request,{7});
+                        }else{
+                            // bValidatePrefix 為 TRUE 時送 REBIND（不指定伺服器），否則送 RENEW（必須有原伺服器的 DUID）。
+                            const bool rebind=static_cast<std::uint32_t>(arg(4))!=0;require(!given.empty() && (rebind || !server_id.empty()));
+                            auto message=start(static_cast<std::uint8_t>(rebind?6:5));if(!rebind)option(message,2,server_id);request_options(message,{82});option(message,25,ia_pd(true));reply=exchange(message,{7});
+                        }
+                        const auto options=parse(std::span(reply).subspan(4));
+                        if(const auto server=find(options,2))server_id.assign(server->begin(),server->end());
+                        std::uint32_t status=0;if(const auto s=find(options,13);s && s->size()>=2)status=be(*s,0,2);
+                        std::uint32_t t1=0,t2=0;std::vector<Prefix> leased;
+                        for(const auto& [code,data]:options){if(code!=25 || data.size()<12 || be(data,0,4)!=iaid)continue;t1=be(data,4,4);t2=be(data,8,4);
+                            for(const auto& [sub,value]:parse(data.subspan(12))){
+                                if(sub==13 && value.size()>=2)status=be(value,0,2);
+                                if(sub!=26 || value.size()<25)continue;Prefix p;p.preferred=be(value,0,4);p.valid=be(value,4,4);p.length=value[8];std::copy_n(value.begin()+9,16,p.address.begin());
+                                for(const auto& [inner,code_data]:parse(value.subspan(25)))if(inner==13 && code_data.size()>=2)p.status=be(code_data,0,2);
+                                leased.push_back(p);}
+                        }
+                        // 呼叫端配置的陣列或伺服器識別碼緩衝區不足：回 ERROR_MORE_DATA，並把需要的數量寫回 nPrefixes／ServerIdLen
+                        // （需要量都在輸入上限內：Server Identifier 已檢查不超過 130 位元組；超過 64 筆前置碼的回覆無法交給呼叫端，回 ERROR_INVALID_DATA）。
+                        require(leased.size()<=64 && server_id.size()<=130,13);
+                        if(leased.size()>capacity || server_id.size()>server_capacity){
+                            memory.check(GuestAddress{lease},x86_?64U:80U,Access::Write);memory.store(GuestAddress{lease},32,leased.size());memory.store(GuestAddress{lease+o_server_length},32,server_id.size());throw Error{234};}
+                        memory.check(GuestAddress{lease},x86_?64U:80U,Access::Write);memory.check(GuestAddress{arg(3)},4,Access::Write);
+                        const auto now=static_cast<std::int64_t>(std::time(nullptr));std::uint32_t shortest=0xffffffffU,longest=0;
+                        for(std::size_t i=0;i<leased.size();++i){const auto& p=leased[i];std::vector<std::uint8_t> raw(p.address.begin(),p.address.end());
+                            for(const auto value:{p.length,p.preferred,p.valid,p.status})for(unsigned b=0;b<4;++b)raw.push_back(static_cast<std::uint8_t>(value>>(b*8)));
+                            memory.write(GuestAddress{prefix_array+i*32U},raw);shortest=std::min(shortest,p.preferred);longest=std::max(longest,p.valid);}
+                        // T1／T2 為 0 時由用戶端決定（RFC 8415：最短偏好壽命的 0.5／0.8 倍）；結構保存絕對時間，pdwTimeToWait 為距下次 Renew 的秒數。
+                        // 最短偏好壽命為無限時 T1／T2 也是無限（RFC 8415 第 21.21 節）。
+                        if(!t1 && !leased.empty())t1=shortest==0xffffffffU?0xffffffffU:shortest/2;
+                        if(!t2 && !leased.empty())t2=shortest==0xffffffffU?0xffffffffU:static_cast<std::uint32_t>(std::uint64_t{shortest}*4/5);
+                        const auto absolute=[&](std::uint32_t seconds){return seconds==0xffffffffU?std::int64_t{INT64_MAX}:now+seconds;};
+                        memory.store(GuestAddress{lease},32,leased.size());memory.store(GuestAddress{lease+o_t1},64,static_cast<std::uint64_t>(absolute(t1)));
+                        memory.store(GuestAddress{lease+o_t1+8},64,static_cast<std::uint64_t>(absolute(t2)));memory.store(GuestAddress{lease+o_t1+16},64,static_cast<std::uint64_t>(absolute(longest)));
+                        memory.store(GuestAddress{lease+o_t1+24},64,static_cast<std::uint64_t>(now));memory.store(GuestAddress{lease+o_status},32,status);
+                        if(!server_id.empty())memory.write(GuestAddress{server_buffer},server_id);memory.store(GuestAddress{lease+o_server_length},32,server_id.size());
+                        memory.store(GuestAddress{arg(3)},32,leased.empty() || t1==0xffffffffU?0xffffffffU:t1);
+                    }
+                }
+            }
+        }catch(const Error& error){result=error.code;}catch(const MemoryFault&){result=87;}catch(const std::invalid_argument&){result=87;}catch(const std::bad_alloc&){result=8;}
         arg.return_to(state,result);return std::nullopt;
     }
 #include "winhttp_proxy_settings.inc"
@@ -638,7 +904,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
                 }
                 last_error_=static_cast<std::uint32_t>(result);
             }else if(service.symbol=="CancelIPChangeNotify"){
-                const auto found=std::find_if(address_notifications_.begin(),address_notifications_.end(),[&](const auto& p){return p.second.overlapped==arg(0) && p.second.pending;});
+                const auto found=std::find_if(address_notifications_.begin(),address_notifications_.end(),[&](const auto& p){return p.second.overlapped==arg(0) && p.second.pending && !p.second.persistent;});
                 if(found==address_notifications_.end())last_error_=1168;
                 else {auto& watch=found->second;memory.store(GuestAddress{watch.overlapped},bits,0xc0000120U);watch.pending=false;
                     if(const auto e=runtime_.wait_objects.find(watch.event);e!=runtime_.wait_objects.end())e->second.set_signal(true);result=1;}

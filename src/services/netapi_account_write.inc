@@ -90,13 +90,16 @@
         if(only.empty() || std::u16string_view(prefix)>only)return finish(no_more_items);
         memory.store(GuestAddress{arg(3)},32,0);return finish(nerr_success);
     }
-    if(name=="NetShareAdd" || name=="NetShareSetInfo" || name=="NetShareDel" || name=="NetShareDelSticky" || name=="NetShareCheck"){
+    if(name=="NetShareAdd" || name=="NetShareSetInfo" || name=="NetShareDel" || name=="NetShareDelSticky" || name=="NetShareDelEx" || name=="NetShareCheck"){
         // Server 服務未啟動：核對參數後回 NERR_ServerNotStarted，與本機的 NetShareEnum 一致。
         if(name=="NetShareAdd"){const auto level=u32(1);if(level!=2 && level!=502 && level!=503)return finish(invalid_level);if(!arg(2))return finish(invalid_parameter);
             if(first_name(arg(2)).empty()){parm_error(arg(3),1);return finish(invalid_parameter);}}
         else if(name=="NetShareSetInfo"){const auto level=u32(2);if(!arg(1) || !arg(3))return finish(invalid_parameter);
             if(level!=1 && level!=2 && level!=502 && level!=503 && level!=1004 && level!=1005 && level!=1006 && level!=1501)return finish(invalid_level);}
         else if(name=="NetShareCheck"){if(!arg(1) || !arg(2))return finish(invalid_parameter);memory.check(GuestAddress{arg(2)},4,Access::Write);}
+        else if(name=="NetShareDelEx"){ // (servername, level, buf)：SHARE_INFO_0／1／2／502／503 的第一個欄位都是 shi*_netname
+            const auto level=u32(1);if(level!=0 && level!=1 && level!=2 && level!=502 && level!=503)return finish(invalid_level);
+            if(!arg(2) || first_name(arg(2)).empty())return finish(invalid_parameter);}
         else if(!arg(1) || u32(2))return finish(invalid_parameter);
         return finish(server_not_started);
     }

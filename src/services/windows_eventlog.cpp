@@ -1,5 +1,9 @@
 #include "ansi_codepage.hpp"
+#include "event_manifest.hpp"
+#include "message_table_entry.hpp"
 #include "service_callback_task.hpp"
+#include "x64arm/windows_error_support.hpp"
+#include "x64arm/windows_guid.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include "x64arm/registry_store.hpp"
@@ -14,6 +18,9 @@
 #include <libxml/xpath.h>
 #include <ctime>
 #include <cstdio>
+#include <cstring>
+#include <set>
+#include <span>
 #include <cstdlib>
 namespace x64arm {
 namespace {
@@ -151,14 +158,14 @@ std::uint32_t WindowsServices::data_protection_audit(std::u16string_view descrip
 }
 // 物件存取與特殊權限稽核（AccessCheck／Object*／Privileged* AuditAlarm）：與 DPAPI 稽核共用 Security 記錄檔與 EVENTLOGRECORD 格式；
 // 使用者 SID 為呼叫端（模擬中的用戶端）的權杖使用者，category 為工作類別（物件存取 12804、控制代碼操作 12807、敏感權限使用 13056）。
-std::uint32_t WindowsServices::security_audit_event(std::uint32_t id,bool success,std::uint16_t category,std::span<const std::u16string> strings,std::span<const std::uint8_t> sid){
+std::uint32_t WindowsServices::security_audit_event(std::uint32_t id,bool success,std::uint16_t category,std::span<const std::u16string> strings,std::span<const std::uint8_t> sid,std::u16string_view source){
     try {
         if(!runtime_.network.external_io)return 50;if(strings.size()>0xffff)return 87;
         std::vector<std::uint8_t> record(56);put(record,4,0x654c664c);const auto ticks=runtime_.system_filetime();
         const auto seconds=static_cast<std::uint32_t>(ticks<UINT64_C(116444736000000000)?0:(ticks-UINT64_C(116444736000000000))/10000000);
         put(record,12,seconds);put(record,16,seconds);put(record,20,id);put(record,24,success?8U:16U,2);put(record,26,static_cast<std::uint32_t>(strings.size()),2);put(record,28,category,2);
         const auto add=[&](std::u16string_view value){const auto bytes=utf16_bytes(std::u16string(value));record.insert(record.end(),bytes.begin(),bytes.end());};
-        add(u"Microsoft-Windows-Security-Auditing");add(u"X64ARM");record.resize((record.size()+3)&~std::size_t{3});
+        add(source);add(u"X64ARM");record.resize((record.size()+3)&~std::size_t{3});
         put(record,40,static_cast<std::uint32_t>(sid.size()));put(record,44,static_cast<std::uint32_t>(record.size()));record.insert(record.end(),sid.begin(),sid.end());
         put(record,36,static_cast<std::uint32_t>(record.size()));for(const auto& value:strings)add(value);
         put(record,52,static_cast<std::uint32_t>(record.size()));record.resize((record.size()+3)&~std::size_t{3});record.resize(record.size()+4);
@@ -175,6 +182,13 @@ std::span<const WindowsServiceDescriptor> eventlog_service_descriptors(){
         {"wevtapi.dll","EvtCreateBookmark",1},{"wevtapi.dll","EvtUpdateBookmark",2},{"wevtapi.dll","EvtOpenChannelEnum",2},{"wevtapi.dll","EvtNextChannelPath",4},
         {"wevtapi.dll","EvtOpenChannelConfig",3},{"wevtapi.dll","EvtGetChannelConfigProperty",6},{"wevtapi.dll","EvtSetChannelConfigProperty",4},{"wevtapi.dll","EvtSaveChannelConfig",2},
         {"wevtapi.dll","EvtOpenLog",3},{"wevtapi.dll","EvtGetLogInfo",5},{"wevtapi.dll","EvtClearLog",4},{"wevtapi.dll","EvtExportLog",5},
+        // 發行者列舉與中繼資料、物件陣列、事件中繼資料、查詢／事件資訊、訊息排版與記錄封存（windows_wevtapi_metadata.inc）。
+        {"wevtapi.dll","EvtOpenPublisherEnum",2},{"wevtapi.dll","EvtNextPublisherId",4},{"wevtapi.dll","EvtOpenPublisherMetadata",5},
+        {"wevtapi.dll","EvtGetPublisherMetadataProperty",6},{"wevtapi.dll","EvtGetObjectArraySize",2},{"wevtapi.dll","EvtGetObjectArrayProperty",7},
+        {"wevtapi.dll","EvtOpenEventMetadataEnum",2},{"wevtapi.dll","EvtNextEventMetadata",2},{"wevtapi.dll","EvtGetEventMetadataProperty",6},
+        {"wevtapi.dll","EvtGetEventInfo",5},{"wevtapi.dll","EvtGetQueryInfo",5},{"wevtapi.dll","EvtFormatMessage",9},{"wevtapi.dll","EvtArchiveExportedLog",4},
+        {"tdh.dll","TdhEnumerateProviders",2},{"tdh.dll","TdhEnumerateProviderFieldInformation",4},{"tdh.dll","TdhQueryProviderFieldInformation",5,1U<<1},
+        {"tdh.dll","TdhGetEventInformation",5},{"tdh.dll","TdhGetEventMapInformation",4},{"tdh.dll","TdhGetPropertySize",6},{"tdh.dll","TdhGetProperty",7},
         {"internal-evt-subscription","Deliver",1},
         {"advapi32.dll","OpenEventLogA",2},{"advapi32.dll","OpenEventLogW",2},
         {"advapi32.dll","ReadEventLogA",7},{"advapi32.dll","ReadEventLogW",7},{"advapi32.dll","CloseEventLog",1},
@@ -186,7 +200,7 @@ std::span<const WindowsServiceDescriptor> eventlog_service_descriptors(){
     };return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_eventlog(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
-    if(service.family=="wevtapi.dll" || service.family=="internal-evt-subscription")return invoke_wevtapi(state,memory,service);
+    if(service.family=="wevtapi.dll" || service.family=="tdh.dll" || service.family=="internal-evt-subscription")return invoke_wevtapi(state,memory,service);
     const WindowsCall arg(state,memory,service);const auto symbol=service.symbol;const bool wide=symbol.ends_with('W');std::uint64_t result=0;
     const auto text=[&](std::uint64_t address,std::size_t maximum){if(!address)throw EventError{87};return wide?read_utf16(memory,GuestAddress{address},maximum):ansi_to_utf16(read_ansi(memory,address,maximum));};
     const auto log_directory=[&]{return registry_file_.empty()?std::filesystem::path(mapping_session()):registry_file_.parent_path();};

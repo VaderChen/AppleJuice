@@ -13,6 +13,7 @@ typedef struct ObjectEntry {
     OLE_RELEASE_METHOD operation;
     ObjectPhase phase;
     OLESTATUS completion;
+    BOOL handed_out;        /* 非同步建立已把物件交給用戶端：失敗時保留，由用戶端刪除 */
 } ObjectEntry;
 struct Document {
     Document *next;
@@ -76,7 +77,7 @@ static void unlink_entry(ObjectEntry *entry){
 static void finish_operation(ObjectEntry *entry,ObjectPhase phase,unsigned generation,OLESTATUS status){
     if(!entry->document || entry->phase!=phase || entry->generation!=generation || status==OLE_WAIT_FOR_RELEASE)return;
     entry->completion=status;
-    if((phase==Creating && status!=OLE_OK) || (phase==Disposing && status==OLE_OK))unlink_entry(entry);
+    if((phase==Creating && status!=OLE_OK && !entry->handed_out) || (phase==Disposing && status==OLE_OK))unlink_entry(entry);
     else entry->phase=Live;
 }
 static int CALLBACK client_notification(LPOLECLIENT proxy,OLE_NOTIFICATION notice,LPOLEOBJECT object){
@@ -223,7 +224,7 @@ static OLESTATUS create_from_object(CreateMethod method,LPOLEOBJECT source,LPCST
     OLESTATUS status=reserve_object(handle,name,client,method==CopyLink?OLE_COPYFROMLNK:OLE_OTHER,&entry);
     if(status!=OLE_OK)return status;
     status=OLE_ERROR_OBJECT;
-    BOOL owns_clone=method==CloneItem && source->lpvtbl==&stored_methods;
+    BOOL owns_created=source->lpvtbl==&stored_methods; /* 本程式庫的物件產生的新物件也是本程式庫配置的 */
     LPOLEOBJECT created=NULL;
     if(method==CloneItem && source->lpvtbl->Clone)
         status=source->lpvtbl->Clone(source,&entry->notify,handle,name,&created);
@@ -236,7 +237,8 @@ static OLESTATUS create_from_object(CreateMethod method,LPOLEOBJECT source,LPCST
         if(!created)status=OLE_ERROR_OBJECT;
         else if(entry->document){
             entry->object=created;*out=created;
-            if(owns_clone)entry->destroy_owned=destroy_stream_object;
+            if(owns_created)entry->destroy_owned=destroy_stream_object;
+            if(status==OLE_WAIT_FOR_RELEASE)entry->handed_out=TRUE;
         }
         else status=entry->completion!=OLE_OK?entry->completion:OLE_ERROR_OBJECT;
     }
@@ -308,6 +310,7 @@ OLESTATUS WINAPI OleRename(LPOLEOBJECT object,LPCSTR name){
 BOOL WINAPI OleClientModule(HINSTANCE module,DWORD reason,LPVOID reserved){
     (void)module;
     if(reason==DLL_PROCESS_DETACH && !reserved){
+        release_server_state();
         while(documents){
             Document *doc=documents;
             while(doc->objects)unlink_entry(doc->objects);

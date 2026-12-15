@@ -332,3 +332,13 @@ SCODE WINAPI ScDupPropset(int count, LPSPropValue src, LPALLOCATEBUFFER allocate
     if (SUCCEEDED(sc)) *out = data;
     return sc;
 }
+
+#include "guest_mapi_entry_id.inc"
+#include "guest_mapi_validate.inc"
+#include "guest_mapi_prop_data.inc"
+#include "guest_mapi_table.inc"
+#include "guest_mapi_display.inc"
+#include "guest_mapi_ipm.inc"
+#include "guest_mapi_imsg.inc"
+#include "guest_mapi_rtf_sync.inc"
+#include "guest_mapi_tnef_object.inc"

@@ -170,9 +170,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_dialog(GuestState& stat
     const auto fail=[&](std::uint32_t error){last_error_=error;arg.return_to(state,modal?UINT64_MAX:0);};
     if(!arg(1)){fail(87);return std::nullopt;}
     auto owner=arg(2);
-    if(modal && owner==gui_.desktop)owner=0;
+    if(owner==gui_.desktop)owner=0; // 桌面視窗作為父／擁有者：與 CreateWindowEx 相同，建立沒有擁有者的頂層對話框
     if(owner && !gui_.windows.contains(owner)){last_error_=1400;arg.return_to(state,0);return std::nullopt;}
-    if(modal && owner)owner=gui_root_window(owner);
+    if(modal && owner){if(const auto root=gui_root_window(owner);root)owner=root;}
     try {
         std::uint64_t begin=arg(1),size=output_limit;
         if(!indirect){

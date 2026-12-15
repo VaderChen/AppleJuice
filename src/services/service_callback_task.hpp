@@ -12,7 +12,7 @@
 
 namespace x64arm::service_callback {
 // API 的 C++ 區域資料由 coroutine frame 持有，客體 callback 則沿原排程器執行。
-// 完成後只重新進入原 API 的純前置解析；consume 交回既有結果，不重做操作。
+// 整個 API 已由協程完成時，可在回呼返回時直接交付。仍需外層收尾者才重新進入原 API。
 struct Suspended {};
 
 template<class T> class Task {
@@ -77,6 +77,7 @@ struct Context {
     std::coroutine_handle<> continuation;
     std::uint64_t callback_value{};
     bool waiting{};
+    bool direct_result{};
     // call_native 的完整回呼規格（64 位元／浮點參數與回傳、fastcall）；只有支援的 begin 會取用並清除。
     GuestCallback native{};
     bool native_pending{};
@@ -93,6 +94,15 @@ inline std::mutex contexts_mutex;
 inline std::map<std::uint64_t,std::shared_ptr<Context>> contexts;
 inline std::uint64_t next_id=1;
 inline thread_local Context* active{};
+
+using ServiceResult=std::optional<std::uint32_t>;
+// 僅供最外層協程使用。它必須自行完成 ABI 返回與副作用，呼叫端不能還有後處理。
+// 重新發布原 RIP 會讓其他派送路徑有機會把領取結果當作另一次服務。
+inline void return_directly(){
+    if(!active || !dynamic_cast<TypedContext<ServiceResult>*>(active))
+        throw HostCallFault("直接返回需要完整的服務續行");
+    active->direct_result=true;
+}
 
 inline void advance(Context& context,std::coroutine_handle<> continuation){
     struct Scope {Context* previous;~Scope(){active=previous;}} scope{active};
@@ -142,7 +152,7 @@ inline BasicCall<std::uint64_t> call_value(std::uint64_t target,std::vector<std:
 // 依完整規格呼叫客體函式（DispCallFunc 一類需要 64 位元／浮點參數或回傳值者）；回傳值含 EDX:EAX 或 ST(0)／XMM0。
 inline BasicCall<std::uint64_t> call_native(GuestCallback spec){auto target=spec.target;auto arguments=spec.arguments;return {target,std::move(arguments),nullptr,{},std::move(spec)};}
 
-// 續行完成後原 API 會重新進入一次以取回結果（state 回到進入點）；進入續行前有副作用的服務以此判斷，重播時直接取回結果、不重做副作用。
+// 仍需外層收尾的服務重入時，以此判斷是否只須取回結果。
 inline bool completed(void* service,std::uint64_t thread,std::string_view kind,const GuestState& state){
     std::lock_guard lock(contexts_mutex);
     for(const auto& [id,candidate]:contexts){
@@ -184,7 +194,7 @@ T invoke(void* service,std::uint64_t thread,GuestState& state,GuestMemory& memor
     erase(context->id);return context->task.take();
 }
 
-inline void resume(void* service,std::uint64_t thread,std::uint64_t id,GuestState& state,std::uint64_t value){
+[[nodiscard]] inline ServiceResult resume(void* service,std::uint64_t thread,std::uint64_t id,GuestState& state,std::uint64_t value){
     std::shared_ptr<Context> context;
     {std::lock_guard lock(contexts_mutex);const auto it=contexts.find(id);
      if(it==contexts.end() || it->second->service!=service || it->second->thread!=thread){
@@ -193,9 +203,16 @@ inline void resume(void* service,std::uint64_t thread,std::uint64_t id,GuestStat
      context=it->second;}
     if(!context->waiting || context->done())throw HostCallFault("服務續行重複返回");
     context->state=state;context->callback_value=value;
-    advance(*context,context->continuation);
-    // 尚有下一個 Native 呼叫時直接進入它；完成時讓原 API 取回一次結果。
-    const auto elapsed=context->state.tsc;
-    state=context->done()?context->entry:context->state;state.tsc=elapsed;
+    try{advance(*context,context->continuation);}
+    catch(...){erase(id);throw;}
+    if(!context->done()){state=context->state;return std::nullopt;}
+    if(context->direct_result){
+        // 以本次回呼持有的 id 消費一次。先從表中移除，再傳回結果或傳播例外。
+        state=context->state;
+        erase(id);
+        return static_cast<TypedContext<ServiceResult>&>(*context).task.take();
+    }
+    state=context->entry;state.tsc=context->state.tsc;
+    return std::nullopt;
 }
 } // namespace x64arm::service_callback

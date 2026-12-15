@@ -154,7 +154,7 @@ std::uint32_t WindowsServices::release_dsound_object(GuestState& state,GuestMemo
         release_dsound_object(state,memory,source);return result;
     }
     auto o=bridge.objects.at(pointer);if(--o->references)return o->references;
-    o->output.reset();o->input.reset();
+    audio::retire_output(std::move(o->output));o->input.reset();
     if(std::getenv("X64ARM_TRACE_AUDIO")){auto& pcm=*o->pcm;std::lock_guard lock(pcm.mutex);if(pcm.rendered_frames)std::fprintf(stderr,"[dsound-output] handle=%llu channels=%u rate=%u bits=%u frames=%llu peak_left=%g peak_right=%g\n",static_cast<unsigned long long>(pointer),pcm.channels,pcm.rate,pcm.bits,static_cast<unsigned long long>(pcm.rendered_frames),static_cast<double>(pcm.rendered_left_peak),static_cast<double>(pcm.rendered_right_peak));}
     for(auto child:o->links)release_dsound_object(state,memory,child);
     for(const auto& effect:o->effects)if(effect.object)release_dsound_object(state,memory,effect.object);

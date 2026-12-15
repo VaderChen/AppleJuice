@@ -7,6 +7,7 @@ struct UnwindResult {
     GuestState caller;
     std::uint64_t establisher{}, handler{}, handler_data{}, function_entry{};
     unsigned handler_flags{};
+    bool machine_frame{}; // 展開了 UWOP_PUSH_MACHFRAME（RtlVirtualUnwind2 的 MachineFrameUnwound）
     std::array<std::uint64_t,16> integer_sources{}, floating_sources{};
     bool operator==(const UnwindResult&) const = default;
 };

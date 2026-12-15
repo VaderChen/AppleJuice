@@ -1,6 +1,7 @@
 #include "ansi_codepage.hpp"
 #include "font_embedding_policy.hpp"
 #include "scalable_font_resource.hpp"
+#include "service_callback_task.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_fonts.hpp"
 #include "x64arm/windows_transform.hpp"
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <bit>
 #include <map>
+#include <mutex>
 #include <set>
 #include <tuple>
 #include <cmath>
@@ -139,6 +141,13 @@ std::span<const WindowsServiceDescriptor> font_service_descriptors(){
         {"t2embed.dll","TTIsEmbeddingEnabled",2},{"t2embed.dll","_TTIsEmbeddingEnabled@8",2},
         {"t2embed.dll","TTIsEmbeddingEnabledForFacename",2},{"t2embed.dll","_TTIsEmbeddingEnabledForFacename@8",2},
         {"t2embed.dll","TTEnableEmbeddingForFacename",2,0,0,2},{"t2embed.dll","_TTEnableEmbeddingForFacename@8",2,0,0,2},
+        {"t2embed.dll","TTEmbedFont",11,0,0,0x306},{"t2embed.dll","_TTEmbedFont@44",11,0,0,0x306},{"t2embed.dll","TTEmbedFontEx",11,0,0,0x306},
+        {"t2embed.dll","TTEmbedFontFromFileA",13,0,0,0xc1c},{"t2embed.dll","_TTEmbedFontFromFileA@52",13,0,0,0xc1c},
+        {"t2embed.dll","TTLoadEmbeddedFont",10,0,0,0xa},{"t2embed.dll","_TTLoadEmbeddedFont@40",10,0,0,0xa},
+        {"t2embed.dll","TTGetEmbeddedFontInfo",7,0,0,0x5},{"t2embed.dll","_TTGetEmbeddedFontInfo@28",7,0,0,0x5},
+        {"t2embed.dll","TTDeleteEmbeddedFont",3,0,0,0x2},{"t2embed.dll","_TTDeleteEmbeddedFont@12",3,0,0,0x2},{"t2embed.dll","TTGetNewFontName",5,0,0,0x14},
+        {"t2embed.dll","TTCharToUnicode",6,0,0,0x34},{"t2embed.dll","_TTCharToUnicode@24",6,0,0,0x34},
+        {"t2embed.dll","TTRunValidationTests",2},{"t2embed.dll","_TTRunValidationTests@8",2},{"t2embed.dll","TTRunValidationTestsEx",2},
         {"gdi32.dll","GetETM",2},{"win32u.dll","NtGdiGetETM",2},
         {"win32u.dll","NtGdiGetTextMetricsW",3,0,0,4},{"win32u.dll","NtGdiGetTextFaceW",4,0,0,0xa},
         {"win32u.dll","NtGdiGetOutlineTextMetricsInternalW",4,0,0,2},{"win32u.dll","NtGdiGetCharacterPlacementW",6,0,0,0x2c},

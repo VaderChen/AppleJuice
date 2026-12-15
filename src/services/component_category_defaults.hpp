@@ -1,5 +1,9 @@
 #pragma once
 #include "ddraw_classes.hpp"
+#include "dpnaddr_classes.hpp"
+#include "dpnathelp_classes.hpp"
+#include "dplay_classes.hpp"
+#include "dpnet_classes.hpp"
 #include "dxfile_classes.hpp"
 #include "font_embedding_policy.hpp"
 #include "mf_readwrite_registration.h"
@@ -21,7 +25,9 @@ inline bool builtin_components_provisioned(const RegistryState& state) {
            component_provisioned(state,u"ddraw") && component_provisioned(state,u"ddrawex") &&
            component_provisioned(state,u"d3dxof") && component_provisioned(state,u"oleacc") &&
            component_provisioned(state,u"t2embed") && component_provisioned(state,u"winhttp") &&
-           component_provisioned(state,u"mfreadwrite");
+           component_provisioned(state,u"mfreadwrite") && component_provisioned(state,u"dpnaddr") &&
+           component_provisioned(state,u"dpnhupnp") && component_provisioned(state,u"dpnhpast") &&
+           component_provisioned(state,u"dplayx") && component_provisioned(state,u"dpnet");
 }
 inline void provision_inproc_classes(RegistryState& state,const char16_t* component,
                                      std::span<const com_registry::ClassEntry> classes,std::u16string_view module) {
@@ -62,6 +68,11 @@ inline void provision_builtin_components(RegistryState& state) {
     provision_inproc_classes(state,u"ddrawex",ddraw::extended_classes,ddraw::extended_server_path());
     provision_inproc_classes(state,u"d3dxof",dxfile::classes,dxfile::server_path());
     provision_inproc_classes(state,u"oleacc",oleacc::classes,oleacc::server_path());
+    provision_inproc_classes(state,u"dpnaddr",dpnaddr::classes,dpnaddr::server_path());
+    provision_inproc_classes(state,u"dpnhupnp",dpnathelp::upnp_classes,dpnathelp::upnp_server_path());
+    provision_inproc_classes(state,u"dpnhpast",dpnathelp::past_classes,dpnathelp::past_server_path());
+    provision_inproc_classes(state,u"dplayx",dplay_classes::classes,dplay_classes::server_path());
+    provision_inproc_classes(state,u"dpnet",dpnet_classes::classes,dpnet_classes::server_path());
     provision_inproc_classes(state,u"mfreadwrite",readwrite,u"" MF_READWRITE_SERVER);
     if(!component_provisioned(state,u"winhttp")){
         for(const auto view:{RegistryView::Native64,RegistryView::Wow32}){

@@ -5,6 +5,7 @@
 #include "x64arm/registry_store.hpp"
 #include "x64arm/unicode.hpp"
 #include "token_elevation.hpp"
+#include "socket_database.hpp"
 #include <algorithm>
 #include <stdexcept>
 #include <tuple>
@@ -112,6 +113,205 @@ std::optional<std::uint32_t> WindowsServices::invoke_socket_namespace(GuestState
         if(symbol=="WSAEnumNameSpaceProvidersA" || symbol=="WSAEnumNameSpaceProvidersW"){
             if(!call(0))throw Error{10014};const auto capacity=memory.load(GuestAddress{call(0)},32);memory.check(GuestAddress{call(0)},4,Access::Write);const auto bytes=providers(wide,x86_,call(1));
             if(!call(1) || capacity<bytes.size()){memory.store(GuestAddress{call(0)},32,bytes.size());throw Error{10014};}memory.check(GuestAddress{call(1)},bytes.size(),Access::Write);memory.write(GuestAddress{call(1)},bytes);result=2;
+        }else if(symbol.starts_with("GetAddressByName")){
+            // (dwNameSpace, lpServiceType, lpServiceName, lpiProtocols, dwResolution, lpServiceAsyncInfo, lpCsaddrBuffer, lpdwBufferLength,
+            //  lpAliasBuffer, lpdwAliasBufferLength)：舊式名稱空間解析，回傳寫入的 CSADDR_INFO 筆數。
+            // - 服務型別：SVCID_TCP／SVCID_UDP（{000900xx／000A00xx-0000-0000-C000-000000000046}，低 16 位元為連接埠），或 ServiceTypes
+            //   登錄／WSAInstallServiceClass 中具 TcpPort／UdpPort 的型別；lpiProtocols（以 0 結尾）再篩選 IPPROTO_TCP／IPPROTO_UDP。
+            // - RES_SERVICE：回傳服務應繫結的本機位址（INADDR_ANY＋連接埠，遠端位址同本機）；否則以宿主解析器（與 gethostbyname 相同的
+            //   socket_database）解析 IPv4 位址，本機位址為 INADDR_ANY:0。lpServiceName 為空時解析本機名稱。別名以雙 NUL 結尾的字串清單輸出。
+            // - 支援 NS_DEFAULT／NS_ALL（0）、NS_TCPIP_LOCAL（10）、NS_TCPIP_HOSTS（11）、NS_DNS（12）；lpServiceAsyncInfo 保留須為 NULL。
+            const auto name_space=d(0),resolution=d(4);
+            if(!call(1) || !call(7) || call(5) || (resolution&~0x7U))throw Error{87};
+            if(name_space!=0 && name_space!=local_namespace && name_space!=11 && name_space!=12)throw Error{87};
+            WindowsGuid type{};memory.read(GuestAddress{call(1)},type);
+            std::vector<std::pair<std::uint32_t,std::uint16_t>> ports;
+            const auto data1=std::uint32_t{type[0]}|std::uint32_t{type[1]}<<8|std::uint32_t{type[2]}<<16|std::uint32_t{type[3]}<<24;
+            const auto standard=ole_standard_guid(0);
+            if(std::equal(type.begin()+4,type.end(),standard.begin()+4) && ((data1>>16)==9 || (data1>>16)==0xa))
+                ports.emplace_back((data1>>16)==9?6U:17U,static_cast<std::uint16_t>(data1));
+            else{
+                if(!registry_file_.empty() && !network.external_io)throw HostCallFault("比較模式不讀取持久 Winsock 服務目錄");
+                RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);
+                require(registry_error(transaction.error));
+                ports=legacy_service_ports(runtime_.registry,type);
+                if(ports.empty())throw Error{10108}; // WSASERVICE_NOT_FOUND
+            }
+            if(call(3)){
+                std::vector<std::uint32_t> wanted;
+                for(unsigned i=0;i<64;++i){const auto value=static_cast<std::uint32_t>(memory.load(GuestAddress{call(3)+4U*i},32));if(!value)break;wanted.push_back(value);}
+                std::erase_if(ports,[&](const auto& item){return std::find(wanted.begin(),wanted.end(),item.first)==wanted.end();});
+            }
+            std::vector<std::array<std::uint8_t,4>> remotes;std::vector<std::string> aliases;
+            if(resolution&4)remotes.push_back({});
+            else if(!ports.empty()){
+                if(!network.external_io)throw HostCallFault("比較模式不執行宿主名稱解析");
+                socket_database::Query query;query.kind=socket_database::Kind::HostName;query.family=2;query.name=utf16_to_utf8(text(call(2)));
+                const auto found=socket_database::lookup(query);
+                if(found.error && found.addresses.empty())throw Error{found.error};
+                for(const auto& address:found.addresses)if(address.size()==4)remotes.push_back({address[0],address[1],address[2],address[3]});
+                aliases=found.aliases;
+            }
+            const auto count=ports.size()*remotes.size();const unsigned record=x86_?24U:40U;
+            const auto needed=count*(record+32U);if(needed>0x10000000U)throw Error{8};
+            memory.check(GuestAddress{call(7)},4,Access::Write);
+            std::vector<std::uint8_t> alias_bytes;
+            for(const auto& alias:aliases){
+                if(wide){const auto bytes=utf16_bytes(utf8_to_utf16(alias));alias_bytes.insert(alias_bytes.end(),bytes.begin(),bytes.end());}
+                else{const auto narrow=utf16_to_ansi(utf8_to_utf16(alias));alias_bytes.insert(alias_bytes.end(),narrow.begin(),narrow.end());alias_bytes.push_back(0);}
+            }
+            alias_bytes.insert(alias_bytes.end(),wide?2U:1U,std::uint8_t{0});
+            const auto capacity=memory.load(GuestAddress{call(7)},32);
+            if(needed && (!call(6) || capacity<needed)){memory.store(GuestAddress{call(7)},32,needed);throw Error{122};}
+            if(call(8) && call(9)){
+                const auto alias_capacity=memory.load(GuestAddress{call(9)},32);memory.store(GuestAddress{call(9)},32,alias_bytes.size());
+                if(alias_capacity<alias_bytes.size())throw Error{122};
+                memory.check(GuestAddress{call(8)},alias_bytes.size(),Access::Write);
+            }else if(call(9))memory.store(GuestAddress{call(9)},32,alias_bytes.size());
+            const auto base=call(6);if(x86_ && base>UINT32_MAX-needed)throw Error{10014};
+            std::vector<std::uint8_t> out(needed);
+            const auto put=[&](std::size_t at,std::uint64_t value,unsigned size){for(unsigned i=0;i<size;++i)out[at+i]=static_cast<std::uint8_t>(value>>(8*i));};
+            std::size_t index=0;
+            for(const auto& remote:remotes)for(const auto& [protocol,port]:ports){
+                const auto at=index*record,local=count*record+index*32U,peer=local+16U;
+                const bool service=(resolution&4)!=0;
+                put(local,2,2); // sockaddr_in｛sin_family, sin_port（網路位元組序）, sin_addr｝；本機位址只在 RES_SERVICE 帶連接埠
+                if(service){out[local+2]=static_cast<std::uint8_t>(port>>8);out[local+3]=static_cast<std::uint8_t>(port&0xff);}
+                put(peer,2,2);out[peer+2]=static_cast<std::uint8_t>(port>>8);out[peer+3]=static_cast<std::uint8_t>(port&0xff);
+                std::copy(remote.begin(),remote.end(),out.begin()+static_cast<std::ptrdiff_t>(peer+4));
+                put(at,base+local,unit);put(at+unit,16,4);put(at+2U*unit,base+peer,unit);put(at+3U*unit,16,4); // SOCKET_ADDRESS｛lpSockaddr, iSockaddrLength｝×2
+                put(at+4U*unit,protocol==6?1U:2U,4);put(at+4U*unit+4U,protocol,4); // iSocketType、iProtocol
+                ++index;
+            }
+            if(!out.empty()){memory.check(GuestAddress{base},needed,Access::Write);memory.write(GuestAddress{base},out);}
+            memory.store(GuestAddress{call(7)},32,needed);
+            if(call(8) && call(9))memory.write(GuestAddress{call(8)},alias_bytes);
+            result=count;
+        }else if(symbol=="SetServiceA" || symbol=="SetServiceW" || symbol=="GetServiceA" || symbol=="GetServiceW"){
+            // 舊式 RnR 服務登錄（nspapi.h），與 WSASetService／WSALookupService 共用同一份本機（NS_TCPIP_LOCAL）服務目錄與服務類別結構描述。
+            // SERVICE_INFO｛lpServiceType, lpServiceName, lpComment, lpLocale, dwDisplayHint, dwVersion, dwTime, lpMachineName,
+            //               LPSERVICE_ADDRESSES lpServiceAddress, BLOB ServiceSpecificInfo｝；SERVICE_ADDRESS｛dwAddressType, dwAddressFlags,
+            //               dwAddressLength, dwPrincipalLength, lpAddress, lpPrincipal｝。
+            const bool setting=symbol.starts_with("SetService");
+            if(d(0)!=0 && d(0)!=local_namespace)throw Error{87};
+            const unsigned info_size=x86_?44U:80U,address_size=x86_?24U:32U,addresses_header=x86_?4U:8U;
+            const unsigned version_at=x86_?20U:36U,address_at=x86_?32U:56U,blob_at=x86_?36U:64U; // lpMachineName 在 28／48
+            if(!registry_file_.empty() && !network.external_io)throw HostCallFault(setting?"比較模式不寫入持久 Winsock 服務目錄":"比較模式不讀取持久 Winsock 服務目錄");
+            if(setting){
+                // (dwNameSpace, dwOperation, dwFlags, lpServiceInfo, lpServiceAsyncInfo, lpdwStatusFlags)
+                // SERVICE_REGISTER 1／DEREGISTER 2 對應 RNRSERVICE_REGISTER／DEREGISTER；SERVICE_FLUSH 3 無延後作業（立即寫入）；
+                // SERVICE_ADD_TYPE 4／DELETE_TYPE 5 以 ServiceSpecificInfo 的 SERVICE_TYPE_INFO_ABS 安裝／移除服務類別。
+                const auto operation=d(1),flags=d(2);const auto info=call(3);
+                if(operation<1 || operation>5 || (flags&~0x3U) || call(4))throw Error{87};
+                if(call(5)){memory.check(GuestAddress{call(5)},4,Access::Write);memory.store(GuestAddress{call(5)},32,0);}
+                if(operation==3){result=0;}
+                else{
+                    if(!info)throw Error{87};memory.check(GuestAddress{info},info_size,Access::Read);
+                    const auto type_at=memory.load(GuestAddress{info},bits);if(!type_at)throw Error{87};
+                    std::array<std::uint8_t,16> type{};const auto type_bytes=read(type_at,16);std::copy(type_bytes.begin(),type_bytes.end(),type.begin());
+                    const auto blob_size=static_cast<std::uint32_t>(memory.load(GuestAddress{info+blob_at},32));const auto blob=memory.load(GuestAddress{info+blob_at+unit},bits);
+                    if(blob_size>1024U*1024U || (blob_size && !blob))throw Error{87};
+                    Transaction transaction(runtime_.registry,registry_file_);
+                    if(operation>=4){
+                        auto classes=load_classes(runtime_.registry);
+                        const auto existing=std::find_if(classes.begin(),classes.end(),[&](const auto& item){return item.id==type;});
+                        if(operation==5){if(existing==classes.end())throw Error{1060};classes.erase(existing);}
+                        else{
+                            // SERVICE_TYPE_INFO_ABS｛lpTypeName, dwValueCount, SERVICE_TYPE_VALUE_ABS Values[]｝；
+                            // SERVICE_TYPE_VALUE_ABS｛dwNameSpace, dwValueType, dwValueSize, lpValueName, lpValue｝。
+                            if(existing!=classes.end())throw Error{1242}; // ERROR_ALREADY_REGISTERED
+                            if(!blob || blob_size<2U*unit)throw Error{87};
+                            ServiceClass item;item.id=type;const auto type_name=memory.load(GuestAddress{blob},bits);if(!type_name)throw Error{87};
+                            item.name=text(type_name);if(item.name.empty())throw Error{87};
+                            const auto count=static_cast<std::uint32_t>(memory.load(GuestAddress{blob+unit},32));const unsigned entry=x86_?20U:32U;if(count>256)throw Error{87};
+                            const auto values=blob+2U*unit;
+                            for(std::uint32_t i=0;i<count;++i){
+                                const auto at=values+std::uint64_t{i}*entry;memory.check(GuestAddress{at},entry,Access::Read);
+                                ClassInfo value;value.namespace_id=static_cast<std::uint32_t>(memory.load(GuestAddress{at},32));value.value_type=static_cast<std::uint32_t>(memory.load(GuestAddress{at+4},32));
+                                const auto size=static_cast<std::uint32_t>(memory.load(GuestAddress{at+8},32));
+                                const auto name_at=memory.load(GuestAddress{at+(x86_?12U:16U)},bits);const auto data_at=memory.load(GuestAddress{at+(x86_?16U:24U)},bits);
+                                if(!name_at || size>65536 || (size && !data_at))throw Error{87};
+                                value.name=text(name_at);if(value.name.empty())throw Error{87};if(size)value.value=read(data_at,size);
+                                item.infos.push_back(std::move(value));
+                            }
+                            classes.push_back(std::move(item));
+                        }
+                        save_classes(runtime_.registry,classes);transaction.commit();
+                    }else{
+                        Record record;record.service_class=type;
+                        const auto name_at=memory.load(GuestAddress{info+unit},bits);if(!name_at)throw Error{87};
+                        record.name=text(name_at);if(record.name.empty())throw Error{87};
+                        record.comment=text(memory.load(GuestAddress{info+2U*unit},bits));
+                        record.version=std::array{static_cast<std::uint32_t>(memory.load(GuestAddress{info+version_at},32)),0U}; // WSAVERSION｛dwVersion, COMP_EQUAL｝
+                        if(blob_size)record.blob=read(blob,blob_size);
+                        // 位址的通訊端型別：標準 SVCID_TCP／SVCID_UDP 或已登錄的服務型別連接埠；都沒有時依 SERVICE_ADDRESS_FLAG_RPC_DG 判斷。
+                        std::uint32_t stream_protocol=0;
+                        const auto data1=std::uint32_t{type[0]}|std::uint32_t{type[1]}<<8|std::uint32_t{type[2]}<<16|std::uint32_t{type[3]}<<24;
+                        const auto standard=ole_standard_guid(0);
+                        if(std::equal(type.begin()+4,type.end(),standard.begin()+4) && ((data1>>16)==9 || (data1>>16)==0xa))stream_protocol=(data1>>16)==9?6U:17U;
+                        else if(const auto ports=legacy_service_ports(runtime_.registry,type);!ports.empty())stream_protocol=ports.front().first;
+                        if(const auto list=memory.load(GuestAddress{info+address_at},bits)){
+                            const auto count=static_cast<std::uint32_t>(memory.load(GuestAddress{list},32));if(count>256)throw Error{87};
+                            for(std::uint32_t i=0;i<count;++i){
+                                const auto at=list+addresses_header+std::uint64_t{i}*address_size;memory.check(GuestAddress{at},address_size,Access::Read);
+                                const auto address_flags=static_cast<std::uint32_t>(memory.load(GuestAddress{at+4},32));const auto length=static_cast<std::uint32_t>(memory.load(GuestAddress{at+8},32));
+                                const auto pointer=memory.load(GuestAddress{at+16},bits);if(!pointer || length>128)throw Error{87};
+                                Address address;address.local=read(pointer,length);
+                                const auto protocol=stream_protocol?stream_protocol:(address_flags&2U)?17U:6U;address.protocol=protocol;address.type=protocol==17U?2U:1U;
+                                if(!valid(address))throw Error{87};
+                                record.addresses.push_back(std::move(address));
+                            }
+                        }
+                        auto records=load(runtime_.registry);
+                        const auto status=change(records,std::move(record),operation==1?0U:1U,false);
+                        if(status==10108)throw Error{1060};require(status);
+                        save(runtime_.registry,records);transaction.commit();
+                    }
+                    result=0;
+                }
+            }else{
+                // (dwNameSpace, lpGuid, lpServiceName, dwProperties, lpBuffer, lpdwBufferSize, lpServiceAsyncInfo)：lpBuffer 收到 NS_SERVICE_INFO
+                // ｛dwNameSpace, SERVICE_INFO｝陣列（x86 48、x64 88 位元組），回傳筆數；找不到服務時回 0 並設 ERROR_SERVICE_NOT_FOUND。
+                // PROP_COMMENT 1、PROP_VERSION 8、PROP_ADDRESSES 0x100、PROP_ALL 0x80000000；其餘屬性（地區、顯示提示、啟動時間、電腦名稱、
+                // 安全性描述元）本機目錄不保存，欄位為 0／NULL。
+                if(!call(1) || !call(2) || !call(5) || call(6))throw Error{87};
+                std::array<std::uint8_t,16> type{};const auto type_bytes=read(call(1),16);std::copy(type_bytes.begin(),type_bytes.end(),type.begin());
+                const auto wanted=fold(text(call(2)));const auto properties=d(3);const bool all=(properties&0x80000000U)!=0;
+                std::vector<Record> matches;
+                {Transaction transaction(runtime_.registry,registry_file_);for(auto& record:load(runtime_.registry))if(record.registered && record.service_class==type && fold(record.name)==wanted)matches.push_back(std::move(record));}
+                memory.check(GuestAddress{call(5)},4,Access::Write);
+                if(matches.empty()){last_error_=1060;result=0;call.return_to(state,result);return std::nullopt;} // ERROR_SERVICE_NOT_FOUND：不是 SOCKET_ERROR
+                const unsigned ns_header=x86_?4U:8U,ns_entry=info_size+ns_header; // SERVICE_INFO 含指標，依指標大小對齊
+                const auto base=call(4);std::vector<std::uint8_t> out(matches.size()*ns_entry);
+                const auto put=[&](std::size_t at,std::uint64_t value,unsigned size){for(unsigned i=0;i<size;++i)out[at+i]=static_cast<std::uint8_t>(value>>(8*i));};
+                const auto append=[&](std::span<const std::uint8_t> data,unsigned alignment){while(out.size()%alignment)out.push_back(0);const auto at=out.size();out.insert(out.end(),data.begin(),data.end());return at;};
+                const auto string=[&](std::u16string_view value){
+                    if(wide)return append(utf16_bytes(value),2);
+                    auto narrow=utf16_to_ansi(value);narrow.push_back('\0');return append(std::vector<std::uint8_t>(narrow.begin(),narrow.end()),1);
+                };
+                for(std::size_t i=0;i<matches.size();++i){
+                    const auto& record=matches[i];const auto entry_at=i*ns_entry,at=entry_at+ns_header;
+                    put(entry_at,record.namespace_id,4);
+                    put(at,base+append(record.service_class,4),unit);put(at+unit,base+string(record.name),unit);
+                    if((all || (properties&1U)) && !record.comment.empty())put(at+2U*unit,base+string(record.comment),unit);
+                    if((all || (properties&8U)) && record.version)put(at+version_at,(*record.version)[0],4);
+                    if((all || (properties&0x100U)) && !record.addresses.empty()){
+                        const auto list=append(std::vector<std::uint8_t>(addresses_header+record.addresses.size()*address_size),unit);put(list,record.addresses.size(),4);
+                        for(std::size_t n=0;n<record.addresses.size();++n){
+                            const auto& address=record.addresses[n].remote.empty()?record.addresses[n].local:record.addresses[n].remote;
+                            const auto bytes_at=append(address,4);const auto entry=list+addresses_header+n*address_size;
+                            put(entry,static_cast<std::uint32_t>(address[0]|static_cast<unsigned>(address[1])<<8),4); // dwAddressType：位址族
+                            put(entry+4,record.addresses[n].protocol==17U?2U:0U,4);put(entry+8,address.size(),4);put(entry+16,base+bytes_at,unit);
+                        }
+                        put(at+address_at,base+list,unit);
+                    }
+                    if(record.blob && !record.blob->empty()){const auto blob=append(*record.blob,unit);put(at+blob_at,record.blob->size(),4);put(at+blob_at+unit,base+blob,unit);}
+                }
+                const auto capacity=memory.load(GuestAddress{call(5)},32);memory.store(GuestAddress{call(5)},32,out.size());
+                if(!base || capacity<out.size())throw Error{122};if(x86_ && base>UINT32_MAX-out.size())throw Error{10014};
+                memory.check(GuestAddress{base},out.size(),Access::Write);memory.write(GuestAddress{base},out);
+                result=matches.size();
+            }
         }else if(symbol=="WSASetServiceA" || symbol=="WSASetServiceW"){
             if(d(1)>2 || (d(2)&~1U))throw Error{10022};Record request;std::vector<std::pair<std::uint32_t,std::uint32_t>> ignored;parse(call(0),true,request,ignored);
             if(!registry_file_.empty() && !network.external_io)throw HostCallFault("比較模式不寫入持久 Winsock 服務目錄");

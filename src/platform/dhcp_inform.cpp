@@ -8,6 +8,7 @@
 #include <sys/socket.h>
 #include <sys/random.h>
 #include <arpa/inet.h>
+#include <netinet/in.h>
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <sys/random.h>
@@ -46,5 +47,42 @@ std::uint32_t dhcp_inform(const NetworkInterface& interface,std::span<const std:
             if(valid && options[53]==std::vector<std::uint8_t>{5}){result=std::move(options);return 0;}
         }
     }return 1460;
+}
+std::uint32_t dhcpv6_exchange(const NetworkInterface& interface,std::span<const std::uint8_t> message,std::span<const std::uint8_t> accepted,std::vector<std::uint8_t>& reply,
+    const std::function<bool(std::span<const std::uint8_t>)>& valid,unsigned attempts){
+    if(message.size()<4 || message.size()>1452 || !attempts)return 87;
+    // 介面必須啟用 IPv6（有連結本地位址；Windows SOCKADDR_IN6 位元組，位址在位移 8）。
+    const bool link_local=std::any_of(interface.addresses.begin(),interface.addresses.end(),[](const auto& value){return value.bytes.size()==28 && value.bytes[0]==23 && value.bytes[8]==0xfe && (value.bytes[9]&0xc0)==0x80;});
+    if(!link_local || !interface.index)return 232;
+    Socket socket{::socket(AF_INET6,SOCK_DGRAM,IPPROTO_UDP)};if(socket.fd<0)return error();int enabled=1;
+    if(::setsockopt(socket.fd,SOL_SOCKET,SO_REUSEADDR,&enabled,sizeof(enabled)))return error();
+#ifdef SO_REUSEPORT
+    if(::setsockopt(socket.fd,SOL_SOCKET,SO_REUSEPORT,&enabled,sizeof(enabled)))return error();
+#endif
+    const auto index=interface.index;
+#ifdef IPV6_BOUND_IF
+    if(::setsockopt(socket.fd,IPPROTO_IPV6,IPV6_BOUND_IF,&index,sizeof(index)))return error();
+#endif
+    if(::setsockopt(socket.fd,IPPROTO_IPV6,IPV6_MULTICAST_IF,&index,sizeof(index)))return error();
+    sockaddr_in6 local{};local.sin6_family=AF_INET6;local.sin6_port=htons(546);local.sin6_addr=in6addr_any;
+    if(::bind(socket.fd,reinterpret_cast<sockaddr*>(&local),sizeof(local)))return error();
+    sockaddr_in6 server{};server.sin6_family=AF_INET6;server.sin6_port=htons(547);server.sin6_scope_id=index;
+    if(::inet_pton(AF_INET6,"ff02::1:2",&server.sin6_addr)!=1)return 31;
+    for(unsigned attempt=0;attempt<attempts;++attempt){
+        if(::sendto(socket.fd,message.data(),message.size(),0,reinterpret_cast<sockaddr*>(&server),sizeof(server))!=static_cast<ssize_t>(message.size()))return error();
+        const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(1);
+        while(std::chrono::steady_clock::now()<end){
+            const auto remaining=std::chrono::duration_cast<std::chrono::milliseconds>(end-std::chrono::steady_clock::now()).count();pollfd event{socket.fd,POLLIN,0};
+            const int polled=::poll(&event,1,static_cast<int>(std::max<std::int64_t>(1,remaining)));if(polled<0){if(errno==EINTR)continue;return error();}if(!polled)break;
+            std::vector<std::uint8_t> bytes(65536);sockaddr_in6 peer{};socklen_t size=sizeof(peer);
+            const auto count=::recvfrom(socket.fd,bytes.data(),bytes.size(),MSG_DONTWAIT,reinterpret_cast<sockaddr*>(&peer),&size);
+            if(count<0){if(errno==EAGAIN || errno==EINTR)continue;return error();}
+            if(count<4 || peer.sin6_port!=server.sin6_port || std::find(accepted.begin(),accepted.end(),bytes[0])==accepted.end() || !std::equal(message.begin()+1,message.begin()+4,bytes.begin()+1))continue;
+            bytes.resize(static_cast<std::size_t>(count));
+            if(valid && !valid(bytes))continue;
+            reply=std::move(bytes);return 0;
+        }
+    }
+    return 1460;
 }
 }

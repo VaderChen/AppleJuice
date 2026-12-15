@@ -3,14 +3,23 @@
 #include "x64arm/native_console.hpp"
 #include "windows_console_encoding.hpp"
 #include "x64arm/unicode.hpp"
+#include "x64arm/named_pipe.hpp"
+#include "x64arm/shared_wake.hpp"
+#include "service_callback_task.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
+#include <mutex>
+#include <system_error>
 #include <thread>
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/ioctl.h>
+#include <termios.h>
 #include <unistd.h>
 #endif
 
@@ -52,11 +61,13 @@ std::vector<ConsoleRecord> converted(std::deque<ConsoleRecord>& records,std::deq
     }return result;
 }
 }
+#include "windows_pseudo_console.inc"
 std::span<const WindowsServiceDescriptor> console_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"kernel32.dll","AllocConsole",0},{"kernel32.dll","AttachConsole",1},{"kernel32.dll","FreeConsole",0},
         {"kernel32.dll","GenerateConsoleCtrlEvent",2,0,0,3},
-        {"internal-console","DispatchControl",1,0,0,1},
+        {"internal-console","DispatchControl",1,0,0,1},{"kernel32.dll","CtrlRoutine",1},{"kernel32.dll","CmdBatNotification",1,0,0,1},
+        {"kernel32.dll","CreatePseudoConsole",5,0,0,0x9},{"kernel32.dll","ResizePseudoConsole",2,0,0,0x2},{"kernel32.dll","ClosePseudoConsole",1},
         {"kernel32.dll","GetConsoleWindow",0},{"kernel32.dll","SetConsoleScreenBufferSize",2},{"kernel32.dll","SetConsoleWindowInfo",3},
         {"crt","_cputs",1},{"crt","_cputws",1},
         {"crt","_getch",0},{"crt","_getche",0},{"crt","_getwch",0},{"crt","_getwche",0},{"crt","_kbhit",0},
@@ -75,6 +86,125 @@ std::span<const WindowsServiceDescriptor> console_service_descriptors(){
         {"kernel32.dll","PeekConsoleInputA",4},{"kernel32.dll","PeekConsoleInputW",4},
         {"kernel32.dll","ReadConsoleOutputCharacterA",5},{"kernel32.dll","ReadConsoleOutputCharacterW",5},{"kernel32.dll","ReadConsoleOutputAttribute",5}
     };return table;
+}
+namespace {
+// 原生終端的 SIGINT（Ctrl+C）只在這裡記數；訊號處理常式只做 lock-free 原子操作與重設處置（async-signal-safe）。
+// 前一次要求還沒在排程點處理時再收到 SIGINT，恢復預設處置並重送：客體卡住時連按兩次仍可中止引擎。
+// 處理常式記數後推進 session 喚醒世代：協調者在常駐批次或排程閒置時都等這個世代，醒來後走完整排程（worker 停住）處理。
+std::atomic<int> console_interrupts{0};
+std::atomic<SharedWake*> console_interrupt_wake{nullptr};
+// 第一次 SIGINT 的時間（CLOCK_UPTIME_RAW，全系統共用的單調時鐘，奈秒），作為這次 Ctrl+C 的來源時間：分送給其他成員時一併帶上，
+// 讓同一次 Ctrl+C 經多條路徑（整個程序群組都收到 SIGINT、各自分送）到達同一程序時只排入一個 CTRL_C_EVENT。
+std::atomic<std::uint64_t> console_interrupt_origin{0};
+std::uint64_t console_interrupt_clock() noexcept {
+#if !defined(_WIN32)
+    timespec now{};if(::clock_gettime(CLOCK_UPTIME_RAW,&now))return 0;
+    return static_cast<std::uint64_t>(now.tv_sec)*UINT64_C(1000000000)+static_cast<std::uint64_t>(now.tv_nsec);
+#else
+    return 0;
+#endif
+}
+// 最近幾次按鍵的來源紀錄：每次按鍵記下已到達本程序的 {來源程序, 來源時間}。只在服務／排程點（非訊號處理常式）存取。
+struct ConsoleInterruptPress {std::uint64_t time{};std::vector<std::pair<std::uint32_t,std::uint64_t>> members;};
+std::mutex console_interrupt_presses_lock;
+std::vector<ConsoleInterruptPress> console_interrupt_presses;
+// 程序忽略 Ctrl+C（CREATE_NEW_PROCESS_GROUP、SetConsoleCtrlHandler(NULL, TRUE) 或繼承）：照常記數與喚醒（非前景路徑仍要分送給
+// 同主控台的其他程序），但連按兩次不恢復預設處置。
+std::atomic<bool> console_interrupt_ignored{false};
+static_assert(std::atomic<int>::is_always_lock_free && std::atomic<SharedWake*>::is_always_lock_free && std::atomic<bool>::is_always_lock_free);
+void console_interrupt_attach_wake(std::shared_ptr<SharedWake> wake){
+    // 喚醒物件刻意不釋放：處理常式可能在程序結束途中執行。
+    static auto* owner=new std::shared_ptr<SharedWake>();
+    if(!wake || console_interrupt_wake.load(std::memory_order_acquire))return;
+#if defined(__APPLE__)
+    // notify 內的系統版本判斷第一次會初始化（dispatch_once）；先在一般情境完成，處理常式內只剩讀取。
+    if(__builtin_available(macOS 14.4,*)){}
+#endif
+    *owner=std::move(wake);console_interrupt_wake.store(owner->get(),std::memory_order_release);
+}
+}
+bool detail::console_interrupt_installed() noexcept {return console_interrupt_wake.load(std::memory_order_acquire)!=nullptr;}
+// 同一次 Ctrl+C 的去重。每個程序對每次按鍵各自記下來源時間，分送時帶上分送者的程序識別碼與來源時間：
+// - 同一來源程序的不同來源時間一定是不同次按鍵（不論間隔多短）；完全相同的 {來源, 時間} 是同一份分送重複到達。
+// - 不同來源程序之間，時間相差不到 200 ms 且該次按鍵還沒有這個來源的紀錄，視為同一次（各成員幾乎同時收到 SIGINT）。
+// 來源時間 0（GenerateConsoleCtrlEvent 等程式產生的事件）一律接受、不參與去重。回傳 true 表示是新的一次按鍵。
+bool detail::console_interrupt_accept(std::uint64_t origin,std::uint32_t source) noexcept {
+    if(!origin)return true;
+    constexpr std::uint64_t window=UINT64_C(200000000),retain=UINT64_C(5000000000);
+    const auto distance=[](std::uint64_t a,std::uint64_t b){return a>b?a-b:b-a;};
+    try{
+        const std::lock_guard guard(console_interrupt_presses_lock);
+        std::erase_if(console_interrupt_presses,[&](const auto& press){return distance(press.time,origin)>=retain;});
+        for(auto& press:console_interrupt_presses){
+            if(distance(press.time,origin)>=window)continue;
+            const auto member=std::find_if(press.members.begin(),press.members.end(),[&](const auto& item){return item.first==source;});
+            if(member!=press.members.end()){if(member->second==origin)return false;continue;}
+            press.members.emplace_back(source,origin);return false;
+        }
+        if(console_interrupt_presses.size()>=64)console_interrupt_presses.erase(console_interrupt_presses.begin());
+        console_interrupt_presses.push_back({origin,{{source,origin}}});
+    }catch(const std::bad_alloc&){}
+    return true;
+}
+bool detail::console_interrupt_pending() noexcept {
+    return console_interrupts.load(std::memory_order_acquire) || pseudo_console_orphan_interrupts.load(std::memory_order_acquire);
+}
+void WindowsServices::sync_console_interrupt_ignored() noexcept {console_interrupt_ignored.store(runtime_.ignore_ctrl_c,std::memory_order_release);}
+void WindowsServices::install_console_interrupt(){
+#if !defined(_WIN32)
+    static const bool installed=[]{
+        // 父程序交下的 SIGINT 是 SIG_IGN（非互動 shell 的背景工作、nohup 等）：保留忽略處置，不接管。
+        struct sigaction previous{};
+        if(::sigaction(SIGINT,nullptr,&previous)==0 && !(previous.sa_flags&SA_SIGINFO) && previous.sa_handler==SIG_IGN)return false;
+        struct sigaction action{};
+        action.sa_handler=[](int){
+            const int saved=errno;
+            if(console_interrupts.fetch_add(1,std::memory_order_acq_rel)>=1 && !console_interrupt_ignored.load(std::memory_order_acquire)){
+                struct sigaction fallback{};fallback.sa_handler=SIG_DFL;sigemptyset(&fallback.sa_mask);
+                (void)::sigaction(SIGINT,&fallback,nullptr);(void)::raise(SIGINT);return;
+            }
+            // 原子加、clock_gettime 與位址喚醒系統呼叫，不取鎖、不配置（async-signal-safe）；被中斷的程式碼看到的 errno 不變。
+            std::uint64_t expected=0;(void)console_interrupt_origin.compare_exchange_strong(expected,console_interrupt_clock(),std::memory_order_acq_rel);
+            if(auto* wake=console_interrupt_wake.load(std::memory_order_acquire))wake->notify();
+            errno=saved;
+        };
+        sigemptyset(&action.sa_mask);action.sa_flags=SA_RESTART;
+        return ::sigaction(SIGINT,&action,nullptr)==0;
+    }();
+    if(installed)console_interrupt_attach_wake(mapping_wake());
+#endif
+}
+// 由完整排程（worker 停住，與跨程序主控台控制要求同處）呼叫：把記下的 Ctrl+C 轉成 CTRL_C_EVENT。排入事件要建立客體執行緒、
+// 分送要等其他程序回覆，不在常駐批次的等待解析（持獨占映射鎖、其他 worker 仍在運算）處理；那裡只由 resident_runnable_waiting
+// 回報需要全停。
+// - 本程序在控制終端的前景程序群組：真實終端機的 Ctrl+C，核心已把 SIGINT 送給該群組的每個引擎程序，各自只排入自己的事件。
+// - 否則（虛擬主控台的用戶端在自己的程序群組，轉接執行緒或宿主只送給一個成員）分送給同一主控台的全部程序，每個成員一次。
+// 宿主程序另轉送虛擬主控台輸入的 Ctrl+C：送 SIGINT 給每個仍連在該主控台的程序（不在前景，各自分送；同一次按鍵在每個成員
+// 只排入一個事件）。沒有處理常式、正在純運算的成員只延後自己的事件，不擋住其他成員。
+void WindowsServices::service_console_interrupt(GuestMemory& memory){
+#if !defined(_WIN32)
+    // 安裝處理常式時映射命名空間可能還沒建立，之後補上喚醒物件。
+    if(!console_interrupt_wake.load(std::memory_order_relaxed) && console_identity_)install_console_interrupt();
+    if(pseudo_console_orphan_interrupts.load(std::memory_order_acquire) && pseudo_console_orphan_interrupts.exchange(0,std::memory_order_acq_rel))
+        for(const auto& [handle,console]:pseudo_consoles_){
+            (void)handle;if(!console->orphan_interrupt.exchange(false,std::memory_order_acq_rel))continue;
+            for(const auto pid:console_attached_processes(console->identity))(void)::kill(static_cast<pid_t>(pid),SIGINT);
+        }
+    if(!console_interrupts.load(std::memory_order_relaxed) || !console_interrupts.exchange(0,std::memory_order_relaxed))return;
+    auto origin=console_interrupt_origin.exchange(0,std::memory_order_acq_rel);if(!origin)origin=console_interrupt_clock();
+    // AllocConsole／CREATE_NEW_CONSOLE 的視窗主控台不接收外層終端的 Ctrl+C（Windows 上那是另一個主控台）。
+    if(consoles_[0] && consoles_[0]->buffer && consoles_[0]->buffer->window)return;
+    const auto foreground=[]{
+        const int terminal=::open("/dev/tty",O_RDONLY|O_NOCTTY|O_CLOEXEC);if(terminal<0)return false;
+        const auto group=::tcgetpgrp(terminal);::close(terminal);return group>=0 && group==::getpgrp();
+    };
+    // 前景：每個程序各自收到 SIGINT，只排入自己的事件（仍記下來源時間，晚到的同次分送會被略過）。
+    // 非前景：同一次 Ctrl+C 已由其他成員分送到這裡時不再排入、也不再分送；否則排入並帶來源時間分送。
+    if(!console_identity_ || foreground()){(void)detail::console_interrupt_accept(origin,process_id());(void)queue_console_control(memory,0);}
+    else if(detail::console_interrupt_accept(origin,process_id()))(void)generate_console_control(memory,0,0,true,origin);
+#else
+    (void)memory;
+#endif
 }
 std::uint32_t WindowsServices::queue_console_control(GuestMemory& memory,std::uint32_t event){
     if(event>1)return 87;
@@ -290,10 +420,17 @@ std::uint32_t WindowsServices::write_crt_console(std::u16string_view units,bool 
     const auto error=terminal_write(endpoint->descriptor,text);if(!error)screen.write(text);return error;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_console_control(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if(service.symbol.ends_with("PseudoConsole"))return invoke_pseudo_console(state,memory,service);
     const WindowsCall arg(state,memory,service);auto name=service.symbol;if(name.ends_with("_nolock"))name.remove_suffix(7);std::uint64_t result=0;
-    if(service.family=="internal-console"){
-        std::vector<GuestCallback> callbacks;auto handlers=std::move(threads_.items.at(threads_.current).console_handlers);
-        for(const auto handler:handlers)callbacks.push_back({handler,{static_cast<std::uint32_t>(arg(0))}});
+    if(service.family=="internal-console" || name=="CtrlRoutine"){
+        // CtrlRoutine(event)：kernelbase 匯出的主控台控制事件分派常式（Windows 以它當遠端執行緒進入點）。
+        // DispatchControl 執行緒使用事件發生當下的處理常式快照；直接呼叫 CtrlRoutine 時使用目前登錄的處理常式，
+        // SetConsoleCtrlHandler(NULL, TRUE) 後忽略 CTRL_C。之後的分派與預設結束程序行為兩者共用。
+        const auto event=static_cast<std::uint32_t>(arg(0));
+        if(name=="CtrlRoutine" && !event && runtime_.ignore_ctrl_c){arg.return_to(state,0);return std::nullopt;}
+        std::vector<GuestCallback> callbacks;
+        auto handlers=name=="CtrlRoutine"?runtime_.console_handlers:std::move(threads_.items.at(threads_.current).console_handlers);
+        for(const auto handler:handlers)callbacks.push_back({handler,{event}});
         arg.return_to(state,0);
         if(callbacks.empty())return finish_process(state,memory,0xc000013aU);
         start_callbacks(state,memory,std::move(callbacks),Continuation::ConsoleControl,0);return std::nullopt;
@@ -310,7 +447,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_console_control(GuestState&
     const auto reset_standard=[&]{
         standard_open_={true,true,true};standard_duplicates_={};runtime_.standard_handles={0x100,0x101,0x102};
         runtime_.standard_input.bytes.clear();runtime_.standard_input.position=0;runtime_.console_input.clear();
-        runtime_.console_handlers.clear();runtime_.ignore_ctrl_c=false;live_input_eof_=false;
+        runtime_.console_handlers.clear();runtime_.ignore_ctrl_c=false;sync_console_interrupt_ignored();live_input_eof_=false;
         runtime_.conio_byte_pushback.reset();runtime_.conio_wide_pushback.reset();
     };
     const auto output_character=[&](std::uint16_t value,bool wide){
@@ -420,13 +557,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_console_control(GuestState&
                 fail(50);
 #endif
             }
+        }else if(name=="CmdBatNotification"){
+            // (bBatchRunning)：命令直譯器通知主控台批次檔開始／結束。本主控台沒有依批次狀態改變的行為，
+            // 已連結主控台時接受通知；沒有主控台時與其他主控台 API 相同回報 ERROR_INVALID_HANDLE。
+            if(!attached)fail(6);else result=1;
         }else if(name=="GenerateConsoleCtrlEvent"){
             const auto error=generate_console_control(memory,d(0),d(1));if(error)fail(error);else result=1;
         }else if(name=="FreeConsole"){
             for(const auto& endpoint:consoles_)if(endpoint && endpoint->buffer->window_handle){const auto handle=endpoint->buffer->window_handle;endpoint->buffer->window_handle=0;erase_window(handle);}
             consoles_={};live_stdio_={-1,-1,-1};standard_open_={false,false,false};standard_duplicates_={};runtime_.standard_handles={0,0,0};
             runtime_.console_input.clear();runtime_.standard_input.bytes.clear();runtime_.standard_input.position=0;
-            runtime_.console_handlers.clear();runtime_.ignore_ctrl_c=false;live_input_eof_=true;result=1;
+            runtime_.console_handlers.clear();runtime_.ignore_ctrl_c=false;sync_console_interrupt_ignored();live_input_eof_=true;result=1;
             publish_console_identity(false);
         }else if(name.starts_with("GetConsoleTitle") || name.starts_with("GetConsoleOriginalTitle") || name.starts_with("SetConsoleTitle") || name=="GetConsoleDisplayMode"){
             if(!attached)fail(6);else {

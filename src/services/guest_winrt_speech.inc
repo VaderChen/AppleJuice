@@ -4,6 +4,7 @@
    預設語音依 Speech_OneCore 的 DefaultTokenId，其次依使用者地區設定挑選宿主為該語言選定的語音。 */
 
 UINT32 __cdecl SpeechVoiceList(WCHAR *buffer, UINT32 capacity);
+#define SPEECH_LIST_PENDING 0xffffffffU /* 宿主仍在列舉語音：稍後重試 */
 UINT32 __cdecl SpeechBegin(const WCHAR *text, UINT32 length, const WCHAR *voice, UINT32 flags, UINT32 volume, UINT32 rate,
                            UINT32 pitch);
 HRESULT __cdecl SpeechStatus(UINT32 job, UINT32 *bytes);
@@ -167,7 +168,13 @@ static BOOL CALLBACK load_speech_voices(PINIT_ONCE once, void *parameter, void *
     (void)once;
     (void)parameter;
     (void)context;
-    UINT32 needed = SpeechVoiceList(NULL, 0);
+    /* 宿主在自己的執行緒列舉語音（平台列舉要 0.5～3 秒）：尚未就緒時回傳 SPEECH_LIST_PENDING，這裡睡眠後重試，
+       其他執行緒照常執行。最多等 60 秒，逾時視為沒有宿主語音。 */
+    UINT32 needed = SPEECH_LIST_PENDING;
+    for (unsigned attempt = 0; attempt < 12000 && (needed = SpeechVoiceList(NULL, 0)) == SPEECH_LIST_PENDING; ++attempt)
+        Sleep(5);
+    if (needed == SPEECH_LIST_PENDING)
+        needed = 0;
     WCHAR *text = needed ? alloc_zero(needed * sizeof(WCHAR)) : NULL;
     if (!text || SpeechVoiceList(text, needed) != needed) {
         dispose_memory(text);

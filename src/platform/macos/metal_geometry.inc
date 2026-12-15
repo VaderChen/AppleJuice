@@ -113,7 +113,7 @@ std::vector<unsigned> metal_free_buffers(const MetalShader& shader,const std::ar
     std::set<unsigned> occupied;
     if(shader.buffer_views_slot!=UINT32_MAX)occupied.insert(shader.buffer_views_slot);
     if(shader.buffer_sizes_slot!=UINT32_MAX)occupied.insert(shader.buffer_sizes_slot);
-    for(const auto& b:shader.bindings)if(b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=14)){occupied.insert(b.native_slot);if(b.counter_slot!=UINT32_MAX)occupied.insert(b.counter_slot);}
+    for(const auto& b:shader.bindings)if(b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=15)){occupied.insert(b.native_slot);if(b.counter_slot!=UINT32_MAX)occupied.insert(b.counter_slot);}
     if(slots)for(int slot:*slots)if(slot>=0)occupied.insert(static_cast<unsigned>(slot));
     std::vector<unsigned> result;for(unsigned i=0;i<31 && result.size()<count;++i)if(!occupied.contains(i))result.push_back(i);
     if(result.size()!=count)throw std::invalid_argument("Metal 幾何階段 buffer binding 配額不足");return result;
@@ -235,8 +235,7 @@ MetalGeometryDraw MetalGl::graphics_geometry(const GraphicsDraw& d,MTLVertexDesc
             // 簽章可保留未使用的欄位；只串接 DXBC 宣告所產生的 Metal 成員。
             if(!std::regex_search(input_members,std::regex("\\b"+input.name+"\\s*\\[")))continue;
             // D3D 語意不分大小寫（VS 寫 SV_Position、GS 寫 SV_POSITION 也要對上）。
-            const auto same=[](const std::string& a,const std::string& b){return a.size()==b.size() && std::equal(a.begin(),a.end(),b.begin(),[](char x,char y){return std::toupper(static_cast<unsigned char>(x))==std::toupper(static_cast<unsigned char>(y));});};
-            const auto linked=std::find_if(vs.output_varyings.begin(),vs.output_varyings.end(),[&](const auto& v){return same(v.semantic,input.semantic) && v.index==input.index;});
+            const auto linked=std::find_if(vs.output_varyings.begin(),vs.output_varyings.end(),[&](const auto& v){return metal_semantic_equal(v.semantic,input.semantic) && v.index==input.index;});
             // VS 沒有寫的欄位：D3D11 是未定義值，維持 input{} 的零值（VS 完全沒有輸出時也不擷取）。型別或分量數不符仍拒絕。
             if(linked==vs.output_varyings.end())continue;
             if(linked->type!=input.type || linked->components<input.components)throw std::invalid_argument("VS／GS semantic 不相容："+input.semantic);
@@ -407,7 +406,7 @@ std::shared_ptr<const MetalGeometryMesh> MetalGl::graphics_geometry_mesh(const G
             const auto members=text.substr(input_begin,input_end-input_begin);
             for(const auto& input:gs->input_varyings){
                 if(!std::regex_search(members,std::regex("\\b"+input.name+"\\s*\\[")))continue;
-                const auto linked=std::find_if(vs->output_varyings.begin(),vs->output_varyings.end(),[&](const auto& v){return v.semantic==input.semantic && v.index==input.index;});
+                const auto linked=std::find_if(vs->output_varyings.begin(),vs->output_varyings.end(),[&](const auto& v){return metal_semantic_equal(v.semantic,input.semantic) && v.index==input.index;});
                 if(linked==vs->output_varyings.end())continue;
                 if(linked->type!=input.type || linked->components<input.components)return nullptr;
                 vertex_inputs+="input."+input.name+"[i]="+metal_unpack_varying(input,metal_pack_varying(*linked,"x64V."+linked->name))+";\n";

@@ -459,4 +459,236 @@ void AudioDecoder::flush() { state_->flush(); }
 unsigned AudioDecoder::rate() const { return static_cast<unsigned>(state_->context->sample_rate); }
 unsigned AudioDecoder::channels() const { return static_cast<unsigned>(state_->context->ch_layout.nb_channels); }
 
+namespace {
+// 編碼器共用：開啟、send／receive 與私有資料。重新開啟（flush 或 drain 之後）沿用同一組設定。
+struct EncoderCore {
+    const AVCodec* codec{};
+    std::unique_ptr<AVCodecContext, ContextDeleter> context;
+    std::unique_ptr<AVFrame, FrameDeleter> frame{av_frame_alloc()};
+    std::unique_ptr<AVPacket, PacketDeleter> packet{av_packet_alloc()};
+    std::vector<std::uint8_t> extra;
+
+    explicit EncoderCore(AVCodecID id) {
+        quiet_logging();
+        if (!frame || !packet) throw std::bad_alloc{};
+        codec = avcodec_find_encoder(id);
+        if (!codec) throw std::invalid_argument("內建 FFmpeg 未包含此編碼器");
+    }
+    template <class Configure> void open(const Configure& configure) {
+        context.reset(avcodec_alloc_context3(codec));
+        if (!context) throw std::bad_alloc{};
+        context->thread_count = 1;
+        configure(*context);
+        if (const int status = avcodec_open2(context.get(), codec, nullptr); status < 0)
+            throw std::invalid_argument("無法開啟編碼器：" + error_text(status));
+        extra.assign(context->extradata, context->extradata + std::max(context->extradata_size, 0));
+    }
+    template <class Emit> void receive(Emit&& emit) {
+        for (;;) {
+            av_packet_unref(packet.get());
+            const int status = avcodec_receive_packet(context.get(), packet.get());
+            if (status == AVERROR(EAGAIN) || status == AVERROR_EOF) return;
+            if (status < 0) throw std::runtime_error("編碼失敗：" + error_text(status));
+            emit(*packet);
+        }
+    }
+    template <class Emit> void send(const AVFrame* input, Emit&& emit) {
+        for (;;) {
+            const int status = avcodec_send_frame(context.get(), input);
+            if (status == AVERROR(EAGAIN)) { receive(emit); continue; }
+            if (status == AVERROR_EOF && !input) break;
+            if (status < 0) throw std::runtime_error("送入編碼資料失敗：" + error_text(status));
+            break;
+        }
+        receive(emit);
+    }
+};
+std::int64_t scaled_time(std::int64_t value, AVRational from) {
+    return av_rescale_q(value, from, media_time_base);
+}
+}
+
+bool audio_encoder_available(std::uint16_t format_tag) {
+    return format_tag == 0x0161 && avcodec_find_encoder(AV_CODEC_ID_WMAV2) != nullptr;
+}
+bool video_encoder_available(std::uint32_t fourcc) {
+    const auto id = video_codec(fourcc);
+    return (id == AV_CODEC_ID_WMV1 || id == AV_CODEC_ID_WMV2) && avcodec_find_encoder(id) != nullptr;
+}
+
+struct AudioEncoder::State : EncoderCore {
+    unsigned rate{}, channels{}, bitrate{};
+    std::vector<float> pending;      // 尚未湊滿一個編碼框的交錯樣本
+    std::int64_t origin{}, sent{};   // origin：第一個樣本的時間；sent：已送入編碼器的樣本數
+    bool started{};
+    using EncoderCore::EncoderCore;
+    void reopen() {
+        open([&](AVCodecContext& context) {
+            context.sample_rate = static_cast<int>(rate);
+            av_channel_layout_default(&context.ch_layout, static_cast<int>(channels));
+            context.sample_fmt = AV_SAMPLE_FMT_FLTP;
+            context.bit_rate = bitrate;
+            context.time_base = {1, static_cast<int>(rate)};
+        });
+        if (context->frame_size <= 0) throw std::invalid_argument("編碼器沒有固定框長");
+        av_frame_unref(frame.get());
+        frame->nb_samples = context->frame_size;
+        frame->format = AV_SAMPLE_FMT_FLTP;
+        frame->sample_rate = context->sample_rate;
+        if (av_channel_layout_copy(&frame->ch_layout, &context->ch_layout) < 0 || av_frame_get_buffer(frame.get(), 0) < 0)
+            throw std::bad_alloc{};
+        pending.clear();
+        sent = 0;
+        started = false;
+    }
+    template <class Emit> void submit(const float* samples, Emit&& emit) {
+        if (av_frame_make_writable(frame.get()) < 0) throw std::bad_alloc{};
+        const auto count = static_cast<std::size_t>(frame->nb_samples);
+        for (unsigned c = 0; c < channels; ++c) {
+            auto* plane = reinterpret_cast<float*>(frame->extended_data[c]);
+            for (std::size_t n = 0; n < count; ++n) plane[n] = samples[n * channels + c];
+        }
+        frame->pts = sent;
+        sent += frame->nb_samples;
+        send(frame.get(), emit);
+    }
+    auto emitter(std::vector<EncodedPacket>& out) {
+        return [this, &out](const AVPacket& packet) {
+            EncodedPacket result;
+            result.bytes.assign(packet.data, packet.data + packet.size);
+            // 編碼器把封包時間減去 initial_padding（WMA 為一框）；加回後第 k 個封包對應輸入第 k 框，時間不重複。
+            const auto pts = packet.pts == AV_NOPTS_VALUE ? 0 : std::max<std::int64_t>(packet.pts + context->initial_padding, 0);
+            result.time = origin + scaled_time(pts, context->time_base);
+            result.duration = packet.duration > 0 ? scaled_time(packet.duration, context->time_base) : 0;
+            result.key = true;
+            out.push_back(std::move(result));
+        };
+    }
+};
+AudioEncoder::AudioEncoder(std::uint16_t format_tag, unsigned rate, unsigned channels, unsigned bitrate) {
+    if (format_tag != 0x0161) throw std::invalid_argument("不支援的音訊編碼格式");
+    if (rate < 8000 || rate > 48000 || channels < 1 || channels > 2 || bitrate < 8000 || bitrate > 384000)
+        throw std::invalid_argument("音訊編碼參數無效");
+    state_ = std::make_unique<State>(AV_CODEC_ID_WMAV2);
+    state_->rate = rate;
+    state_->channels = channels;
+    state_->bitrate = bitrate;
+    state_->reopen();
+}
+AudioEncoder::~AudioEncoder() = default;
+const std::vector<std::uint8_t>& AudioEncoder::extra() const { return state_->extra; }
+unsigned AudioEncoder::block_align() const { return static_cast<unsigned>(std::max(state_->context->block_align, 0)); }
+unsigned AudioEncoder::bitrate() const { return static_cast<unsigned>(state_->context->bit_rate); }
+std::vector<EncodedPacket> AudioEncoder::encode(std::span<const float> samples, std::int64_t time) {
+    auto& state = *state_;
+    if (samples.size() % state.channels) throw std::invalid_argument("音訊樣本不是完整的聲道組");
+    if (!state.started) {
+        state.origin = time == INT64_MIN ? 0 : time;
+        state.started = true;
+    }
+    std::vector<EncodedPacket> out;
+    state.pending.insert(state.pending.end(), samples.begin(), samples.end());
+    const auto block = static_cast<std::size_t>(state.frame->nb_samples) * state.channels;
+    std::size_t used = 0;
+    for (; state.pending.size() - used >= block; used += block) state.submit(state.pending.data() + used, state.emitter(out));
+    state.pending.erase(state.pending.begin(), state.pending.begin() + static_cast<std::ptrdiff_t>(used));
+    return out;
+}
+std::vector<EncodedPacket> AudioEncoder::drain() {
+    auto& state = *state_;
+    std::vector<EncodedPacket> out;
+    if (!state.pending.empty()) {
+        state.pending.resize(static_cast<std::size_t>(state.frame->nb_samples) * state.channels, 0.0f);
+        state.submit(state.pending.data(), state.emitter(out));
+    }
+    if (state.started) state.send(nullptr, state.emitter(out));
+    state.reopen();
+    return out;
+}
+void AudioEncoder::flush() { state_->reopen(); }
+
+struct VideoEncoder::State : EncoderCore {
+    unsigned width{}, height{}, bitrate{}, numerator{}, denominator{}, key_interval{};
+    std::int64_t frames{};
+    std::vector<std::pair<std::int64_t, std::int64_t>> times;  // 已送入、尚未輸出的畫格時間與長度（無 B 畫格，依序輸出）
+    using EncoderCore::EncoderCore;
+    void reopen() {
+        open([&](AVCodecContext& context) {
+            context.width = static_cast<int>(width);
+            context.height = static_cast<int>(height);
+            context.pix_fmt = AV_PIX_FMT_YUV420P;
+            context.time_base = {static_cast<int>(denominator), static_cast<int>(numerator)};
+            context.framerate = {static_cast<int>(numerator), static_cast<int>(denominator)};
+            context.bit_rate = bitrate;
+            context.gop_size = static_cast<int>(key_interval);
+            context.max_b_frames = 0;
+        });
+        av_frame_unref(frame.get());
+        frame->width = static_cast<int>(width);
+        frame->height = static_cast<int>(height);
+        frame->format = AV_PIX_FMT_YUV420P;
+        if (av_frame_get_buffer(frame.get(), 0) < 0) throw std::bad_alloc{};
+        frames = 0;
+        times.clear();
+    }
+    auto emitter(std::vector<EncodedPacket>& out) {
+        return [this, &out](const AVPacket& packet) {
+            EncodedPacket result;
+            result.bytes.assign(packet.data, packet.data + packet.size);
+            if (!times.empty()) {
+                result.time = times.front().first;
+                result.duration = times.front().second;
+                times.erase(times.begin());
+            }
+            result.key = (packet.flags & AV_PKT_FLAG_KEY) != 0;
+            out.push_back(std::move(result));
+        };
+    }
+};
+VideoEncoder::VideoEncoder(std::uint32_t fourcc, unsigned width, unsigned height, unsigned bitrate,
+                           unsigned rate_numerator, unsigned rate_denominator, unsigned key_interval) {
+    const auto id = video_codec(fourcc);
+    if (id != AV_CODEC_ID_WMV1 && id != AV_CODEC_ID_WMV2) throw std::invalid_argument("不支援的視訊編碼格式");
+    if (!width || !height || (width & 1) || (height & 1) || width > 4096 || height > 4096 || !rate_numerator || !rate_denominator ||
+        rate_numerator > INT32_MAX || rate_denominator > INT32_MAX || !bitrate || bitrate > INT32_MAX)
+        throw std::invalid_argument("視訊編碼參數無效");
+    state_ = std::make_unique<State>(id);
+    auto& state = *state_;
+    state.width = width;
+    state.height = height;
+    state.bitrate = bitrate;
+    state.numerator = rate_numerator;
+    state.denominator = rate_denominator;
+    state.key_interval = std::clamp(key_interval, 1U, 600U);
+    state.reopen();
+}
+VideoEncoder::~VideoEncoder() = default;
+const std::vector<std::uint8_t>& VideoEncoder::extra() const { return state_->extra; }
+std::vector<EncodedPacket> VideoEncoder::encode(std::span<const std::uint8_t> i420, std::int64_t time, std::int64_t duration, bool key) {
+    auto& state = *state_;
+    const std::size_t luma = std::size_t{state.width} * state.height, chroma = luma / 4;
+    if (i420.size() < luma + chroma * 2) throw std::invalid_argument("I420 畫面資料不足");
+    auto& frame = *state.frame;
+    if (av_frame_make_writable(&frame) < 0) throw std::bad_alloc{};
+    const std::uint8_t* planes[3]{i420.data(), i420.data() + luma, i420.data() + luma + chroma};
+    for (int plane = 0; plane < 3; ++plane) {
+        const auto columns = plane ? state.width / 2 : state.width, rows = plane ? state.height / 2 : state.height;
+        for (unsigned y = 0; y < rows; ++y)
+            std::memcpy(frame.data[plane] + static_cast<std::ptrdiff_t>(y) * frame.linesize[plane], planes[plane] + std::size_t{y} * columns, columns);
+    }
+    frame.pts = state.frames++;
+    frame.pict_type = key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+    state.times.emplace_back(time, duration);
+    std::vector<EncodedPacket> out;
+    state.send(&frame, state.emitter(out));
+    return out;
+}
+std::vector<EncodedPacket> VideoEncoder::drain() {
+    std::vector<EncodedPacket> out;
+    state_->send(nullptr, state_->emitter(out));
+    state_->reopen();
+    return out;
+}
+void VideoEncoder::flush() { state_->reopen(); }
+
 } // namespace x64arm::media

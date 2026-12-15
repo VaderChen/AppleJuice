@@ -10,11 +10,14 @@
 #include "x64arm/windows_unwind.hpp"
 #include "windows_memory_diagnostics.hpp"
 #include "windows_exception_diagnostics.hpp"
+#include "windows_trace_peek.hpp"
 #include "windows_image_dump.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <charconv>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -22,6 +25,30 @@
 #include <set>
 #include <sstream>
 #include <tuple>
+// 走訪失敗診斷沿用的 API 環形紀錄（windows_parallel_services.cpp）。
+namespace x64arm::detail {bool api_ring_enabled() noexcept;std::vector<std::array<std::uint64_t,4>> api_ring_snapshot(std::uint64_t rsp);}
+// 診斷（X64ARM_TRACE_API_RING 開啟時）：例外走訪失敗或沒有任何框架處理時，印出這條執行緒最近的 API 呼叫、前 8 格框架的保留暫存器，
+// 以及第 2～6 格框架之間的堆疊內容（x64）。where 把位址轉成「模組+偏移」，api_name 轉成 API 名稱，code 判斷位址是否落在映像內。
+template<class Where,class ApiName,class Code>
+static void trace_exception_api_context(const x64arm::ExceptionDispatch& dispatch,x64arm::GuestMemory& memory,Where&& where,ApiName&& api_name,Code&& code){
+    using namespace x64arm;
+    if(!detail::api_ring_enabled())return;
+    try{
+            const auto now_ms=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+            for(const auto& item:detail::api_ring_snapshot(dispatch.original.reg(Gpr::Rsp))){const GuestAddress entry{item[0]&~(3ULL<<62)};
+                std::fprintf(stderr,"[exception_walk_api] age_ms=%llu %s%s a0=%llx a1=%llx\n",static_cast<unsigned long long>(now_ms-item[3]),(item[0]>>63)?"w:":((item[0]>>62)&1U)?"c:":"",
+                    api_name(entry).c_str(),static_cast<unsigned long long>(item[1]),static_cast<unsigned long long>(item[2]));}
+            for(std::size_t i=0;i<dispatch.frames.size() && i<8;++i){const auto& c=dispatch.frames[i].context;
+                std::fprintf(stderr,"[exception_walk_regs] %zu rbx=%llx rbp=%llx rsi=%llx rdi=%llx r12=%llx r13=%llx r14=%llx r15=%llx\n",i,
+                    static_cast<unsigned long long>(c.reg(Gpr::Rbx)),static_cast<unsigned long long>(c.reg(Gpr::Rbp)),static_cast<unsigned long long>(c.reg(Gpr::Rsi)),static_cast<unsigned long long>(c.reg(Gpr::Rdi)),
+                    static_cast<unsigned long long>(c.reg(Gpr::R12)),static_cast<unsigned long long>(c.reg(Gpr::R13)),static_cast<unsigned long long>(c.reg(Gpr::R14)),static_cast<unsigned long long>(c.reg(Gpr::R15)));}
+            if(dispatch.frames.size()>2){
+                const auto low=dispatch.frames[2].context.reg(Gpr::Rsp),high=dispatch.frames[std::min<std::size_t>(6,dispatch.frames.size()-1)].context.reg(Gpr::Rsp);
+                for(std::uint64_t at=low;at<high && at<low+0x800;at+=8){const auto value=memory.load(GuestAddress{at},64);
+                    std::fprintf(stderr,"[exception_walk_slot] 0x%llx %016llx%s%s\n",static_cast<unsigned long long>(at),static_cast<unsigned long long>(value),code(value)?" ":"",code(value)?where(value).c_str():"");}
+            }
+    }catch(const MemoryFault&){}
+}
 // 例外派送每次都會查的診斷旗標：只讀一次環境變數。
 static bool exception_trace_faults() noexcept {static const bool value=std::getenv("X64ARM_TRACE_FAULTS")!=nullptr;return value;}
 
@@ -354,6 +381,8 @@ bool WindowsServices::dispatch_fault(GuestState& state, GuestMemory& memory, con
                 cursor=*next==','?next+1:next;}
             std::cerr<<std::dec<<'\n';
         }
+        // X64ARM_TRACE_FAULT_MEMORY：故障當下依 windows_trace_peek.hpp 的格式讀出暫存器、指標鏈與程式碼。
+        if(const char* spec=std::getenv("X64ARM_TRACE_FAULT_MEMORY"))detail::trace_memory_peek("fault_memory",state,memory,spec);
     }
     if(release_stack_guard(state,memory,fault.address.value)){
         constexpr std::uint32_t overflow=0xc00000fdU;
@@ -492,6 +521,35 @@ std::optional<bool> WindowsServices::append_exception_frame(GuestState& state,Gu
                 }
             }catch(const MemoryFault&){}
         }
+    // 診斷：堆疊走訪失敗會結束程序，丟出前印一次例外來源、MSVC C++ 例外的型別與訊息、已走過的框架（模組＋偏移）
+    // 與失敗位置之上的返回位址候選；訊息在堆積、框架在堆疊，程序結束後無法取回。
+    const auto walk_failure=[&](const char* reason){
+        const auto where=[&](std::uint64_t address){const auto* image=module_image(address,true);
+            char text[400];std::snprintf(text,sizeof text,"%s+0x%llx",image?utf16_to_utf8(image->path).c_str():"?",static_cast<unsigned long long>(image?address-image->base:address));return std::string(text);};
+        const unsigned unit=x86_?4U:8U;
+        std::fprintf(stderr,"[exception_walk_failure] pid=%u thread=%llu code=0x%x rip=%s rsp=0x%llx walk_rip=0x%llx walk_rsp=0x%llx callback_depth=%zu callbacks=%zu frames=%zu 原因=%s\n",process_id(),
+            static_cast<unsigned long long>(threads_.current),dispatch.code,where(dispatch.original.rip.value).c_str(),static_cast<unsigned long long>(dispatch.original.reg(Gpr::Rsp)),
+            static_cast<unsigned long long>(dispatch.walk.rip.value),static_cast<unsigned long long>(dispatch.walk.reg(Gpr::Rsp)),dispatch.walk_callback_depth,runtime_.callbacks.size(),dispatch.frames.size(),reason);
+        if(dispatch.code==0xe06d7363U)try{
+            const auto parameter=[&](unsigned i){return memory.load(GuestAddress{dispatch.record+(x86_?20:32)+i*unit},static_cast<std::uint8_t>(unit*8));};
+            const auto text=[&](std::uint64_t p,std::size_t limit){std::string value;
+                for(std::size_t i=0;i<limit;++i){const auto c=static_cast<char>(memory.load(GuestAddress{p+i},8));if(!c)break;value.push_back(c>=0x20 && c<0x7f?c:'?');}return value;};
+            const auto object=parameter(1),info=parameter(2),base=x86_?0:parameter(3);
+            if(info){const auto array=base+memory.load(GuestAddress{info+12},32);
+                if(memory.load(GuestAddress{array},32)){const auto catchable=base+memory.load(GuestAddress{array+4},32);
+                    std::fprintf(stderr,"[exception_walk_cxx] type=%s\n",text(base+memory.load(GuestAddress{catchable+4},32)+2*unit,160).c_str());}}
+            if(object)if(const auto message=memory.load(GuestAddress{object+unit},static_cast<std::uint8_t>(unit*8)))
+                std::fprintf(stderr,"[exception_walk_cxx] what=%s\n",text(message,240).c_str());
+        }catch(const MemoryFault&){}
+        for(std::size_t i=0;i<dispatch.frames.size() && i<64;++i)
+            std::fprintf(stderr,"[exception_walk_frame] %zu %s rsp=0x%llx\n",i,where(dispatch.frames[i].pc).c_str(),static_cast<unsigned long long>(dispatch.frames[i].context.reg(Gpr::Rsp)));
+        if(!x86_)trace_exception_api_context(dispatch,memory,where,[&](GuestAddress entry){return handles(entry)?std::string(name(entry)):where(entry.value);},[&](std::uint64_t value){return module_image(value,true)!=nullptr;});
+        unsigned shown=0;
+        for(unsigned slot=0;slot<1024 && shown<16;++slot)try{
+            const auto target=memory.load(GuestAddress{dispatch.walk.reg(Gpr::Rsp)+slot*unit},static_cast<std::uint8_t>(unit*8));
+            if(module_image(target,true) || handles(GuestAddress{target})){++shown;std::fprintf(stderr,"[exception_walk_stack] offset=0x%x %s\n",slot*unit,where(target).c_str());}
+        }catch(const MemoryFault&){break;}
+    };
     // 推入客體堆疊的系統映像返回跳板（callback_return_sites.hpp）對應回引擎入口，沿用既有框架契約。
     const auto normalize=[&]{dispatch.walk.rip=GuestAddress{callback_return_sites::internal(x86_,dispatch.walk.rip.value)};return true;};
     while(normalize() && handles(dispatch.walk.rip)) {
@@ -510,17 +568,19 @@ std::optional<bool> WindowsServices::append_exception_frame(GuestState& state,Gu
             const auto& calls=threads_.items.at(threads_.current).system_calls;const auto found=std::find_if(calls.rbegin(),calls.rend(),[&](const auto& frame){return dispatch.walk.reg(Gpr::Rsp)==frame.stack+8;});
             if(found==calls.rend())throw HostCallFault("NT 系統呼叫例外框架不符");dispatch.walk.rip=GuestAddress{found->caller};continue;
         }
-        if(dispatch.walk.rip==thread_return_) {dispatch.walk.rip=return_sentinel;break;}
+        // 纖程起始函式的返回位置（callback_return_+0x80，返回即以 0 結束執行緒）與執行緒起始函式的返回位置同樣是堆疊底：
+        // 纖程內沒有任何框架處理的例外走到這裡，交給頂層篩選器。
+        if(dispatch.walk.rip==thread_return_ || dispatch.walk.rip.value==callback_return_.value+0x80) {dispatch.walk.rip=return_sentinel;break;}
         // 一般 API gateway 在客體側沒有堆疊框架；直接呼叫或客體常式尾跳
         // 進入的記憶體故障，沿下方共用 x64 leaf unwind 讀取原返回位址。
         // 回呼、系統呼叫及執行緒入口仍使用各自已登錄的框架契約。
         if(!x86_ && detail::stub_service_index(stub_base_,dispatch.walk.rip)!=SIZE_MAX)break;
-        if(dispatch.walk.rip!=callback_return_ || !dispatch.walk_callback_depth)throw HostCallFault("例外堆疊包含無對應框架的主機入口");
+        if(dispatch.walk.rip!=callback_return_ || !dispatch.walk_callback_depth){walk_failure("主機入口沒有對應框架");throw HostCallFault("例外堆疊包含無對應框架的主機入口");}
         const auto& callback=runtime_.callbacks.at(--dispatch.walk_callback_depth);
         const auto expected=(callback.saved.reg(Gpr::Rsp)-256)&~UINT64_C(15);
         if(dispatch.walk.reg(Gpr::Rsp)!=expected){
             if(exception_trace_faults())std::cerr<<"[exception_callback] rsp=0x"<<std::hex<<dispatch.walk.reg(Gpr::Rsp)<<" expected=0x"<<expected<<" saved_rsp=0x"<<callback.saved.reg(Gpr::Rsp)<<" saved_rip=0x"<<callback.saved.rip.value<<" target=0x"<<(callback.index<callback.callbacks.size()?callback.callbacks[callback.index].target:0)<<std::dec<<" depth="<<dispatch.walk_callback_depth<<" continuation="<<static_cast<unsigned>(callback.continuation)<<'\n';
-            throw HostCallFault("例外 callback 堆疊位置不符");
+            walk_failure("callback 堆疊位置不符");throw HostCallFault("例外 callback 堆疊位置不符");
         }
         if(callback.continuation==Continuation::UnwindConsolidate && callback.unwind_target){
             // catch 內再次拋出例外時，跨過已經完成清理的框架。
@@ -592,7 +652,7 @@ std::optional<bool> WindowsServices::append_exception_frame(GuestState& state,Gu
     static const RuntimeImage leaf_image;
     const auto unwind=virtual_unwind(memory,image?*image:leaf_image,pc,dispatch.walk,3);
     dispatch.function_query_ready=false;
-    if(unwind.caller.reg(Gpr::Rsp)<=dispatch.walk.reg(Gpr::Rsp))throw HostCallFault("例外 unwind 未向上推進堆疊");
+    if(unwind.caller.reg(Gpr::Rsp)<=dispatch.walk.reg(Gpr::Rsp)){walk_failure("unwind 未向上推進堆疊");throw HostCallFault("例外 unwind 未向上推進堆疊");}
     // 診斷：逐框架列出查到的函式表項目、處理常式與展開後的呼叫者。
     if(exception_trace_faults())std::cerr<<"[exception_frame] index="<<dispatch.frames.size()<<" pc=0x"<<std::hex<<pc<<" rsp=0x"<<dispatch.walk.reg(Gpr::Rsp)
         <<" entry=0x"<<unwind.function_entry<<" handler=0x"<<unwind.handler<<" flags="<<unwind.handler_flags<<" establisher=0x"<<unwind.establisher
@@ -762,6 +822,14 @@ std::optional<std::uint32_t> WindowsServices::advance_exception(GuestState& stat
             for(std::uint64_t i=0;i<count && i<4;++i)std::fprintf(stderr," p%llu=0x%llx",static_cast<unsigned long long>(i),
                 static_cast<unsigned long long>(memory.load(GuestAddress{dispatch.record+(x86_?20:32)+i*(x86_?4:8)},x86_?32:64)));
             std::fputc('\n',stderr);
+            // 故障當下的 16 個通用暫存器，以及故障位置前 96、後 32 位元組的指令（映像在磁碟上經過包裝時，事後無法由檔案反組譯）。
+            std::fprintf(stderr,"[unhandled_regs]");
+            for(unsigned i=0;i<(x86_?8U:16U);++i)std::fprintf(stderr," r%u=%llx",i,static_cast<unsigned long long>(origin.reg(static_cast<Gpr>(i))));
+            std::fprintf(stderr,"\n[unhandled_code] base=0x%llx",static_cast<unsigned long long>(origin.rip.value-96));
+            for(std::uint64_t at=origin.rip.value-96;at<origin.rip.value+32;++at){
+                std::uint64_t byte=0;try{byte=memory.load(GuestAddress{at},8);}catch(...){std::fprintf(stderr," ??");continue;}
+                std::fprintf(stderr," %02x",static_cast<unsigned>(byte));}
+            std::fputc('\n',stderr);
             const unsigned unit=x86_?4U:8U;unsigned shown=0;
             // MSVC C++ 例外（0xE06D7363）：依 ThrowInfo→CatchableTypeArray→TypeDescriptor 印出可捕捉型別名稱，
             // 並把丟出物件第二個欄位當 std::exception 的訊息指標試讀（訊息在堆積，事後無法由映像傾印取回）。
@@ -796,6 +864,13 @@ std::optional<std::uint32_t> WindowsServices::advance_exception(GuestState& stat
                 if(const auto* frame=module_image(target,true)){++shown;
                     std::fprintf(stderr,"[unhandled_stack] offset=0x%x %s+0x%llx\n",slot*unit,utf16_to_utf8(frame->path).c_str(),static_cast<unsigned long long>(target-frame->base));}
             }catch(const MemoryFault&){break;}
+            if(!x86_){
+                const auto where=[&](std::uint64_t address){const auto* found=module_image(address,true);
+                    char text[400];std::snprintf(text,sizeof text,"%s+0x%llx",found?utf16_to_utf8(found->path).c_str():"?",static_cast<unsigned long long>(found?address-found->base:address));return std::string(text);};
+                for(std::size_t i=0;i<dispatch.frames.size() && i<64;++i)std::fprintf(stderr,"[exception_walk_frame] %zu %s rsp=0x%llx\n",i,where(dispatch.frames[i].pc).c_str(),
+                    static_cast<unsigned long long>(dispatch.frames[i].context.reg(Gpr::Rsp)));
+                trace_exception_api_context(dispatch,memory,where,[&](GuestAddress entry){return handles(entry)?std::string(name(entry)):where(entry.value);},[&](std::uint64_t value){return module_image(value,true)!=nullptr;});
+            }
             trace_fault_memory(origin,memory,process_id(),threads_.current,true);
             // 程式自帶的頂層篩選器通常不再返回（顯示自己的崩潰視窗），下方結束前的傾印不會執行；進篩選器前先寫（X64ARM_TRAP_DUMP_DIR）。
             detail::dump_main_image(memory,runtime_.image.base,runtime_.image.size);
@@ -963,7 +1038,7 @@ std::span<const WindowsServiceDescriptor> exception_service_descriptors(){
         {"ntdll.dll", "RtlInstallFunctionTableCallback", 6},{"ntdll.dll", "RtlAddGrowableFunctionTable", 6},{"ntdll.dll", "RtlGrowFunctionTable", 2},{"ntdll.dll", "RtlDeleteGrowableFunctionTable", 1},
         {"kernel32.dll", "RaiseException", 4},{"kernel32.dll", "AddVectoredExceptionHandler", 2},{"kernel32.dll", "RemoveVectoredExceptionHandler", 1},{"kernel32.dll", "AddVectoredContinueHandler", 2},
         {"kernel32.dll", "RemoveVectoredContinueHandler", 1},{"kernel32.dll", "RtlPcToFileHeader", 2},{"ntdll.dll", "RtlPcToFileHeader", 2},{"kernel32.dll", "RtlCaptureContext", 1},
-        {"kernel32.dll", "RtlLookupFunctionEntry", 3},{"ntdll.dll", "RtlLookupFunctionTable", 3},{"ntdll.dll", "RtlIsEcCode", 1},{"kernel32.dll", "RtlIsEcCode", 1},{"kernel32.dll", "RtlVirtualUnwind", 8},{"kernel32.dll", "RtlUnwindEx", 6},{"crt", "_local_unwind", 2},
+        {"kernel32.dll", "RtlLookupFunctionEntry", 3},{"ntdll.dll", "RtlLookupFunctionTable", 3},{"ntdll.dll", "RtlIsEcCode", 1},{"kernel32.dll", "RtlIsEcCode", 1},{"kernel32.dll", "RtlVirtualUnwind", 8},{"ntdll.dll", "RtlVirtualUnwind2", 13,0,0,0x1001},{"kernel32.dll", "RtlUnwindEx", 6},{"crt", "_local_unwind", 2},
         {"crt", "__C_specific_handler", 4},{"kernel32.dll", "__C_specific_handler", 4},{"ntdll.dll", "__C_specific_handler", 4},{"crt", "setjmp", 1},
         {"crt", "_setjmp", 2},{"crt", "__intrinsic_setjmp", 1},{"crt", "_setjmpex", 2},{"crt", "__intrinsic_setjmpex", 2},
         {"crt", "longjmp", 2},{"crt", "_setjmp3", 2},{"crt", "_longjmpex", 2},
@@ -1142,6 +1217,41 @@ std::optional<std::uint32_t> WindowsServices::invoke_exception(GuestState& state
             if(unwind.floating_sources[i])memory.store(GuestAddress{arg(7)+i*8},64,unwind.floating_sources[i]);
             if(unwind.integer_sources[i])memory.store(GuestAddress{arg(7)+128+i*8},64,unwind.integer_sources[i]);
         }
+    } else if (symbol == "RtlVirtualUnwind2") {
+        // (HandlerType, ImageBase, ControlPc, FunctionEntry, ContextRecord, MachineFrameUnwound, HandlerData, EstablisherFrame,
+        //  ContextPointers, LowLimit, HighLimit, HandlerRoutine, Flags)：與 RtlVirtualUnwind 共用展開，改回 NTSTATUS、處理常式經 HandlerRoutine 交回。
+        // MachineFrameUnwound 回報是否展開了 UWOP_PUSH_MACHFRAME；LowLimit／HighLimit 都提供時，建立者框架須落在 [Low, High) 且 8 位元組對齊。
+        // Flags 的 RTL_VIRTUAL_UNWIND2_VALIDATE_PAC 只適用 ARM64，x64 不需處理。x86 沒有表格式展開（Windows x86 的 ntdll 也沒有此入口）。
+        result=[&]()->std::uint64_t{
+            if(x86_)return 0xc0000002U; // STATUS_NOT_IMPLEMENTED
+            if(arg(0)>3 || !arg(4))return 0xc000000dU; // STATUS_INVALID_PARAMETER
+            RuntimeImage leaf;leaf.base=arg(1);leaf.size=UINT64_MAX-leaf.base;
+            const auto* image=arg(3)?unwind_image(memory,arg(2),arg(3)):&leaf;
+            if(!image || image->base!=arg(1))return 0xc00000ffU; // STATUS_BAD_FUNCTION_TABLE
+            auto context=read_context_registers(memory,arg(4),state);
+            UnwindResult unwind;
+            try{unwind=virtual_unwind(memory,*image,arg(2),context,static_cast<unsigned>(arg(0)),arg(3));}
+            catch(const HostCallFault&){return 0xc00000ffU;} // 展開資料不合法
+            if(unwind.function_entry!=arg(3))return 0xc00000ffU;
+            if(arg(9) && arg(10)){
+                const auto low=memory.load(GuestAddress{arg(9)},64),high=memory.load(GuestAddress{arg(10)},64);
+                if(unwind.establisher<low || unwind.establisher>=high || (unwind.establisher&7U))return 0xc0000028U; // STATUS_BAD_STACK
+            }
+            memory.check(GuestAddress{arg(4)},1232,Access::Write);
+            for(const unsigned index:{6U,7U,11U})if(arg(index))memory.check(GuestAddress{arg(index)},8,Access::Write);
+            if(arg(5))memory.check(GuestAddress{arg(5)},1,Access::Write);
+            if(arg(8))memory.check(GuestAddress{arg(8)},256,Access::Write);
+            write_context_registers(memory,arg(4),unwind.caller);
+            if(arg(5))memory.store(GuestAddress{arg(5)},8,unwind.machine_frame?1U:0U);
+            if(arg(6))memory.store(GuestAddress{arg(6)},64,unwind.handler_data);
+            if(arg(7))memory.store(GuestAddress{arg(7)},64,unwind.establisher);
+            if(arg(11))memory.store(GuestAddress{arg(11)},64,unwind.handler);
+            if(arg(8))for(unsigned i=0;i<16;++i){
+                if(unwind.floating_sources[i])memory.store(GuestAddress{arg(8)+i*8},64,unwind.floating_sources[i]);
+                if(unwind.integer_sources[i])memory.store(GuestAddress{arg(8)+128+i*8},64,unwind.integer_sources[i]);
+            }
+            return 0;
+        }();
     } else if (symbol == "RtlUnwindEx" || symbol == "RtlUnwind" || symbol == "_local_unwind") {
         if(x86_)throw HostCallFault("RtlUnwindEx 僅支援 AMD64；Win32 請使用 RtlUnwind");
         const auto target=arg(0),ip=arg(1),record=symbol=="_local_unwind"?UINT64_C(0):arg(2),value=symbol=="_local_unwind"?UINT64_C(0):arg(3);

@@ -1,9 +1,11 @@
-// 封裝已編碼的媒體樣本，共用串流接收端、時鐘及非同步收尾。
+// 封裝已編碼的媒體樣本，共用串流接收端、時鐘及非同步收尾。ASF 接收端以公開的 ASF 內容資訊、多工器與索引器寫出
+// 標頭、資料封包與索引，串流接收端依內容資訊的設定檔建立（識別碼為 ASF 串流編號）。
 #define _WIN32_WINNT 0x0a00
 #define INITGUID
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mferror.h>
+#include <wmcontainer.h>
 #include <ole2.h>
 #include "guest_mf_com.hpp"
 #include "mf_container_mux_abi.h"
@@ -23,7 +25,14 @@ constexpr DWORD mp3_header_size = 26;
 constexpr UINT32 aac_rates[]{96000, 88200, 64000, 48000, 44100, 32000, 24000,
                             22050, 16000, 12000, 11025, 8000, 7350};
 
-enum class Codec { Mp3, Aac, Ac3, Container };
+enum class Codec { Mp3, Aac, Ac3, Container, Asf };
+
+// 啟用物件的私有屬性（與宿主 mf_asf_profile_exports.inc 相同，見 mf_container_mux_abi.h）。
+constexpr GUID asf_sink_url{0x6c1a6f0e, 0x3b0e, 0x4c38, {0x9e, 0x7a, 0x1f, 0x2d, 0x5a, 0x8b, 0x3c, 0x01}};
+constexpr GUID asf_sink_content{0x6c1a6f0e, 0x3b0e, 0x4c38, {0x9e, 0x7a, 0x1f, 0x2d, 0x5a, 0x8b, 0x3c, 0x02}};
+constexpr GUID asf_sink_creator{0x6c1a6f0e, 0x3b0e, 0x4c38, {0x9e, 0x7a, 0x1f, 0x2d, 0x5a, 0x8b, 0x3c, 0x03}};
+constexpr GUID asf_sink_streaming{0x6c1a6f0e, 0x3b0e, 0x4c38, {0x9e, 0x7a, 0x1f, 0x2d, 0x5a, 0x8b, 0x3c, 0x04}};
+constexpr unsigned max_streams = 127;
 
 struct AudioFormat {
     bool add_adts{};
@@ -124,11 +133,12 @@ class MediaSink final : public IMFFinalizableMediaSink, public IMFClockStateSink
         AudioFormat format;
     };
     class Stream final : public IMFStreamSink, public IMFMediaTypeHandler {
-        MediaSink& sink_;
-        const unsigned index_;
-        StreamState& slot() const { return sink_.slots_[index_]; }
+        MediaSink *owner_{};
+        unsigned index_{};
+        MediaSink& sink() const { return *owner_; }
+        StreamState& slot() const { return owner_->slots_[index_]; }
     public:
-        Stream(MediaSink& sink, unsigned index) : sink_(sink), index_(index) {}
+        void bind(MediaSink *owner, unsigned index) { owner_ = owner; index_ = index; }
 
         HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
             if (!out) return E_POINTER;
@@ -141,8 +151,8 @@ class MediaSink final : public IMFFinalizableMediaSink, public IMFClockStateSink
             AddRef();
             return S_OK;
         }
-        ULONG STDMETHODCALLTYPE AddRef() override { return sink_.AddRef(); }
-        ULONG STDMETHODCALLTYPE Release() override { return sink_.Release(); }
+        ULONG STDMETHODCALLTYPE AddRef() override { return sink().AddRef(); }
+        ULONG STDMETHODCALLTYPE Release() override { return sink().Release(); }
         HRESULT STDMETHODCALLTYPE GetEvent(DWORD flags, IMFMediaEvent **out) override {
             return slot().events->GetEvent(flags, out);
         }
@@ -159,70 +169,70 @@ class MediaSink final : public IMFFinalizableMediaSink, public IMFClockStateSink
         HRESULT STDMETHODCALLTYPE GetMediaSink(IMFMediaSink **out) override {
             if (!out) return E_POINTER;
             *out = nullptr;
-            Lock lock(sink_.lock_);
-            if (sink_.closed_) return MF_E_STREAMSINK_REMOVED;
-            *out = &sink_;
-            sink_.AddRef();
+            Lock lock(sink().lock_);
+            if (sink().closed_) return MF_E_STREAMSINK_REMOVED;
+            *out = &sink();
+            sink().AddRef();
             return S_OK;
         }
         HRESULT STDMETHODCALLTYPE GetIdentifier(DWORD *out) override {
             if (!out) return E_POINTER;
-            Lock lock(sink_.lock_);
-            if (sink_.closed_) return MF_E_STREAMSINK_REMOVED;
-            *out = sink_.id(index_);
+            Lock lock(sink().lock_);
+            if (sink().closed_) return MF_E_STREAMSINK_REMOVED;
+            *out = sink().id(index_);
             return S_OK;
         }
         HRESULT STDMETHODCALLTYPE GetMediaTypeHandler(IMFMediaTypeHandler **out) override {
             if (!out) return E_POINTER;
             *out = nullptr;
-            Lock lock(sink_.lock_);
-            if (sink_.closed_) return MF_E_STREAMSINK_REMOVED;
+            Lock lock(sink().lock_);
+            if (sink().closed_) return MF_E_STREAMSINK_REMOVED;
             *out = this;
             AddRef();
             return S_OK;
         }
-        HRESULT STDMETHODCALLTYPE ProcessSample(IMFSample *sample) override { return sink_.write_sample(index_, sample); }
+        HRESULT STDMETHODCALLTYPE ProcessSample(IMFSample *sample) override { return sink().write_sample(index_, sample); }
         HRESULT STDMETHODCALLTYPE PlaceMarker(MFSTREAMSINK_MARKER_TYPE type, const PROPVARIANT *,
                                                const PROPVARIANT *context) override {
-            Lock lock(sink_.lock_);
-            if (sink_.closed_) return MF_E_STREAMSINK_REMOVED;
-            if (sink_.busy_ || sink_.finalized_) return MF_E_INVALIDREQUEST;
+            Lock lock(sink().lock_);
+            if (sink().closed_) return MF_E_STREAMSINK_REMOVED;
+            if (sink().busy_ || sink().finalized_) return MF_E_INVALIDREQUEST;
             if (type < MFSTREAMSINK_MARKER_DEFAULT || type > MFSTREAMSINK_MARKER_EVENT) return E_INVALIDARG;
-            return QueueEvent(MEStreamSinkMarker, no_extension, sink_.write_status_, context);
+            return QueueEvent(MEStreamSinkMarker, no_extension, sink().write_status_, context);
         }
         HRESULT STDMETHODCALLTYPE Flush() override {
-            Lock lock(sink_.lock_);
+            Lock lock(sink().lock_);
             // 只清理未寫入的封裝資料，保留目的串流上已寫入的部分。
-            if (sink_.closed_) return MF_E_STREAMSINK_REMOVED;
-            if (sink_.busy_ || sink_.finalized_) return MF_E_INVALIDREQUEST;
-            return sink_.mux_ ? FlushMuxTrack(sink_.mux_.get(), index_) : S_OK;
+            if (sink().closed_) return MF_E_STREAMSINK_REMOVED;
+            if (sink().busy_ || sink().finalized_) return MF_E_INVALIDREQUEST;
+            return sink().mux_ ? FlushMuxTrack(sink().mux_.get(), index_) : S_OK;
         }
         HRESULT STDMETHODCALLTYPE IsMediaTypeSupported(IMFMediaType *type, IMFMediaType **closest) override {
             if (closest) *closest = nullptr;
             if (!type) return E_POINTER;
-            Lock lock(sink_.lock_);
-            if (sink_.closed_) return MF_E_SHUTDOWN;
-            return sink_.set_media_type(index_, type, true, true);
+            Lock lock(sink().lock_);
+            if (sink().closed_) return MF_E_SHUTDOWN;
+            return sink().set_media_type(index_, type, true, true);
         }
         HRESULT STDMETHODCALLTYPE GetMediaTypeCount(DWORD *out) override {
             if (!out) return E_POINTER;
-            Lock lock(sink_.lock_);
-            if (sink_.closed_) return MF_E_SHUTDOWN;
-            *out = sink_.type_count();
+            Lock lock(sink().lock_);
+            if (sink().closed_) return MF_E_SHUTDOWN;
+            *out = sink().type_count();
             return S_OK;
         }
         HRESULT STDMETHODCALLTYPE GetMediaTypeByIndex(DWORD index, IMFMediaType **out) override {
             if (!out) return E_POINTER;
             *out = nullptr;
-            Lock lock(sink_.lock_);
-            if (sink_.closed_) return MF_E_SHUTDOWN;
-            if (index >= sink_.type_count()) return MF_E_NO_MORE_TYPES;
-            if (sink_.mux_) return GetCurrentMediaType(out);
+            Lock lock(sink().lock_);
+            if (sink().closed_) return MF_E_SHUTDOWN;
+            if (index >= sink().type_count()) return MF_E_NO_MORE_TYPES;
+            if (sink().mux_ || sink().codec_ == Codec::Asf) return GetCurrentMediaType(out);
             Ref<IMFMediaType> type;
             HRESULT hr = MFCreateMediaType(type.put());
             if (SUCCEEDED(hr)) hr = type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-            if (SUCCEEDED(hr)) hr = type->SetGUID(MF_MT_SUBTYPE, subtype_for(sink_.codec_, index));
-            if (SUCCEEDED(hr) && sink_.codec_ == Codec::Aac) hr = type->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, index);
+            if (SUCCEEDED(hr)) hr = type->SetGUID(MF_MT_SUBTYPE, subtype_for(sink().codec_, index));
+            if (SUCCEEDED(hr) && sink().codec_ == Codec::Aac) hr = type->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, index);
             if (SUCCEEDED(hr)) {
                 *out = type.get();
                 (*out)->AddRef();
@@ -230,13 +240,13 @@ class MediaSink final : public IMFFinalizableMediaSink, public IMFClockStateSink
             return hr;
         }
         HRESULT STDMETHODCALLTYPE SetCurrentMediaType(IMFMediaType *type) override {
-            return sink_.set_media_type(index_, type, false, false);
+            return sink().set_media_type(index_, type, false, false);
         }
         HRESULT STDMETHODCALLTYPE GetCurrentMediaType(IMFMediaType **out) override {
             if (!out) return E_POINTER;
             *out = nullptr;
-            Lock lock(sink_.lock_);
-            if (sink_.closed_) return MF_E_SHUTDOWN;
+            Lock lock(sink().lock_);
+            if (sink().closed_) return MF_E_SHUTDOWN;
             if (!slot().type) return MF_E_NOT_INITIALIZED;
             *out = slot().type.get();
             (*out)->AddRef();
@@ -244,9 +254,10 @@ class MediaSink final : public IMFFinalizableMediaSink, public IMFClockStateSink
         }
         HRESULT STDMETHODCALLTYPE GetMajorType(GUID *out) override {
             if (!out) return E_POINTER;
-            Lock lock(sink_.lock_);
-            if (sink_.closed_) return MF_E_SHUTDOWN;
-            *out = sink_.mux_ && index_ == 0 ? MFMediaType_Video : MFMediaType_Audio;
+            Lock lock(sink().lock_);
+            if (sink().closed_) return MF_E_SHUTDOWN;
+            if (sink().codec_ == Codec::Asf) return slot().type ? slot().type->GetMajorType(out) : MF_E_NOT_INITIALIZED;
+            *out = sink().mux_ && index_ == 0 ? MFMediaType_Video : MFMediaType_Audio;
             return S_OK;
         }
     };
@@ -274,8 +285,16 @@ class MediaSink final : public IMFFinalizableMediaSink, public IMFClockStateSink
     Lifetime life_;
     CRITICAL_SECTION lock_;
     const Codec codec_;
-    Stream streams_[2];
-    StreamState slots_[2];
+    Stream streams_[max_streams];
+    StreamState slots_[max_streams];
+    DWORD ids_[max_streams]{};
+    unsigned asf_count_{};
+    bool streaming_{};
+    QWORD base_{};
+    DWORD header_size_{};
+    Ref<IMFASFContentInfo> info_;
+    Ref<IMFASFMultiplexer> asf_mux_;
+    Ref<IMFASFIndexer> indexer_;
     Ref<IMFByteStream> output_;
     Ref<IMFMediaEventQueue> events_;
     Ref<IMFPresentationClock> clock_;
@@ -291,8 +310,40 @@ class MediaSink final : public IMFFinalizableMediaSink, public IMFClockStateSink
         ~Operation() { busy = false; }
     };
 
-    DWORD id(unsigned index) const { return index && slots_[0].events ? 2 : 1; }
-    DWORD type_count() const { return mux_ || codec_ == Codec::Mp3 ? 1 : 2; }
+    unsigned slot_count() const { return codec_ == Codec::Asf ? asf_count_ : 2; }
+    DWORD id(unsigned index) const {
+        if (codec_ == Codec::Asf) return ids_[index];
+        return index && slots_[0].events ? 2 : 1;
+    }
+    DWORD type_count() const { return mux_ || codec_ == Codec::Mp3 || codec_ == Codec::Asf ? 1 : 2; }
+
+    // ASF：寫出開始前，依內容資訊目前的設定檔重建串流接收端（設定檔可再以 SetProfile 改變）；事件佇列保留重用。
+    HRESULT sync_streams() {
+        if (codec_ != Codec::Asf || wrote_header_) return S_OK;
+        Ref<IMFASFProfile> profile;
+        HRESULT hr = info_->GetProfile(profile.put());
+        if (hr == MF_E_NOT_INITIALIZED) {
+            asf_count_ = 0;
+            return S_OK;
+        }
+        DWORD count = 0;
+        if (SUCCEEDED(hr)) hr = profile->GetStreamCount(&count);
+        if (SUCCEEDED(hr) && count > max_streams) hr = MF_E_INVALIDSTREAMNUMBER;
+        for (DWORD index = 0; SUCCEEDED(hr) && index < count; ++index) {
+            WORD number = 0;
+            Ref<IMFASFStreamConfig> config;
+            Ref<IMFMediaType> type;
+            hr = profile->GetStream(index, &number, config.put());
+            if (SUCCEEDED(hr)) hr = config->GetMediaType(type.put());
+            if (SUCCEEDED(hr) && !slots_[index].events) hr = MFCreateEventQueue(slots_[index].events.put());
+            if (SUCCEEDED(hr)) {
+                ids_[index] = number;
+                slots_[index].type.reset(type.get());
+            }
+        }
+        if (SUCCEEDED(hr)) asf_count_ = count;
+        return hr;
+    }
     HRESULT set_media_type(unsigned index, IMFMediaType *type, bool allow_partial, bool validate_only) {
         if (!type) return E_POINTER;
         Lock lock(lock_);
@@ -310,8 +361,16 @@ class MediaSink final : public IMFFinalizableMediaSink, public IMFClockStateSink
         HRESULT hr = MFCreateMediaType(copy.put());
         if (SUCCEEDED(hr)) hr = type->CopyAllItems(copy.get());
         if (SUCCEEDED(hr)) {
-            hr = mux_ ? ConfigureMuxTrack(mux_.get(), index, copy.get(), validate_only) :
-                audio_format(codec_, copy.get(), format, allow_partial);
+            if (codec_ == Codec::Asf) {
+                // 串流格式由設定檔決定：只接受相同主要型別。
+                GUID wanted{}, given{};
+                hr = slot.type ? slot.type->GetMajorType(&wanted) : MF_E_NOT_INITIALIZED;
+                if (SUCCEEDED(hr)) hr = copy->GetMajorType(&given);
+                if (SUCCEEDED(hr) && wanted != given) hr = MF_E_INVALIDMEDIATYPE;
+            } else {
+                hr = mux_ ? ConfigureMuxTrack(mux_.get(), index, copy.get(), validate_only) :
+                    audio_format(codec_, copy.get(), format, allow_partial);
+            }
         }
         if (SUCCEEDED(hr) && !validate_only) {
             slot.type.reset(copy.get());
@@ -411,6 +470,109 @@ class MediaSink final : public IMFFinalizableMediaSink, public IMFClockStateSink
         return FAILED(hr) ? hr : restored;
     }
 
+    // ASF：第一次寫出時建立多工器與（檔案接收端的）索引器並寫入廣播標頭；之後每個封包寫出並交給索引器。
+    HRESULT start_asf() {
+        if (wrote_header_) return S_OK;
+        HRESULT hr = sync_streams();  // 標頭與多工器依目前設定檔建立，串流接收端從此固定
+        if (SUCCEEDED(hr)) hr = MFCreateASFMultiplexer(asf_mux_.put());
+        if (SUCCEEDED(hr)) hr = asf_mux_->Initialize(info_.get());
+        if (SUCCEEDED(hr) && !streaming_) {
+            hr = MFCreateASFIndexer(indexer_.put());
+            if (SUCCEEDED(hr)) hr = indexer_->SetFlags(MFASF_INDEXER_WRITE_NEW_INDEX);
+            if (SUCCEEDED(hr)) hr = indexer_->Initialize(info_.get());
+        }
+        Ref<IMFMediaBuffer> header;
+        DWORD size = 0;
+        if (SUCCEEDED(hr)) hr = info_->GenerateHeader(nullptr, &size);
+        if (SUCCEEDED(hr)) hr = MFCreateMemoryBuffer(size, header.put());
+        if (SUCCEEDED(hr)) hr = info_->GenerateHeader(header.get(), &size);
+        if (SUCCEEDED(hr)) hr = write_output_buffer(header.get());
+        if (SUCCEEDED(hr)) {
+            header_size_ = size;
+            wrote_header_ = true;
+        }
+        return hr;
+    }
+    HRESULT drain_asf() {
+        for (;;) {
+            DWORD status = 0;
+            Ref<IMFSample> packet;
+            HRESULT hr = asf_mux_->GetNextPacket(&status, packet.put());
+            if (FAILED(hr)) return hr;
+            if (!packet) return S_OK;
+            if (indexer_) {
+                hr = indexer_->GenerateIndexEntries(packet.get());
+                if (FAILED(hr)) return hr;
+            }
+            Ref<IMFMediaBuffer> bytes;
+            hr = packet->ConvertToContiguousBuffer(bytes.put());
+            if (SUCCEEDED(hr)) hr = write_output_buffer(bytes.get());
+            if (FAILED(hr)) return hr;
+        }
+    }
+    HRESULT write_asf_sample(unsigned index, IMFSample *sample) {
+        HRESULT hr = start_asf();
+        if (SUCCEEDED(hr) && index >= asf_count_) hr = MF_E_STREAMSINK_REMOVED;  // 設定檔已不含此串流
+        if (SUCCEEDED(hr)) hr = asf_mux_->ProcessSample(static_cast<WORD>(ids_[index]), sample, 0);
+        if (SUCCEEDED(hr)) hr = drain_asf();
+        return hr;
+    }
+    // 收尾：送出未滿的封包、End 寫回最終標頭；檔案接收端再附加索引並回到開頭改寫標頭（檔案大小含索引）。
+    HRESULT finish_asf() {
+        HRESULT hr = start_asf();
+        if (SUCCEEDED(hr)) hr = asf_mux_->Flush();
+        if (SUCCEEDED(hr)) hr = drain_asf();
+        if (SUCCEEDED(hr)) hr = asf_mux_->End(info_.get());
+        if (FAILED(hr) || streaming_) return hr;
+        QWORD index_size = 0;
+        hr = indexer_->CommitIndex(info_.get());
+        if (SUCCEEDED(hr)) hr = indexer_->GetIndexWriteSpace(&index_size);
+        if (SUCCEEDED(hr) && index_size) {
+            Ref<IMFMediaBuffer> index;
+            hr = index_size > 0x7fffffff ? E_OUTOFMEMORY : MFCreateMemoryBuffer(static_cast<DWORD>(index_size), index.put());
+            if (SUCCEEDED(hr)) hr = indexer_->GetCompletedIndex(index.get(), 0);
+            if (SUCCEEDED(hr)) hr = write_output_buffer(index.get());
+        }
+        Ref<IMFMediaBuffer> header;
+        DWORD size = 0;
+        QWORD end = 0;
+        if (SUCCEEDED(hr)) hr = info_->GenerateHeader(nullptr, &size);
+        if (SUCCEEDED(hr) && size != header_size_) hr = E_UNEXPECTED;
+        if (SUCCEEDED(hr)) hr = MFCreateMemoryBuffer(size, header.put());
+        if (SUCCEEDED(hr)) hr = info_->GenerateHeader(header.get(), &size);
+        if (SUCCEEDED(hr)) hr = output_->GetCurrentPosition(&end);
+        if (SUCCEEDED(hr)) hr = patch_file_size(header.get(), end - base_);
+        if (SUCCEEDED(hr)) hr = output_->SetCurrentPosition(base_);
+        if (SUCCEEDED(hr)) hr = write_output_buffer(header.get());
+        const HRESULT restored = SUCCEEDED(hr) ? output_->SetCurrentPosition(end) : S_OK;
+        return FAILED(hr) ? hr : restored;
+    }
+    // File Properties（8CABDCA1-A947-11CF-8EE4-00C00C205365）的 File Size 欄位（物件開頭起 40）改成實際檔案大小。
+    static HRESULT patch_file_size(IMFMediaBuffer *header, QWORD total) {
+        static constexpr BYTE file_properties[16]{0xa1, 0xdc, 0xab, 0x8c, 0x47, 0xa9, 0xcf, 0x11,
+                                                  0x8e, 0xe4, 0x00, 0xc0, 0x0c, 0x20, 0x53, 0x65};
+        BYTE *data = nullptr;
+        DWORD length = 0;
+        HRESULT hr = header->Lock(&data, nullptr, &length);
+        if (FAILED(hr)) return hr;
+        hr = MF_E_ASF_INVALIDDATA;
+        for (DWORD at = 30; length >= 24 && at <= length - 24;) {
+            QWORD size = 0;
+            for (unsigned n = 0; n < 8; ++n) size |= QWORD{data[at + 16 + n]} << (8 * n);
+            if (size < 24 || size > length - at) break;
+            bool match = true;
+            for (unsigned n = 0; n < 16; ++n) match = match && data[at + n] == file_properties[n];
+            if (match && size >= 48) {
+                for (unsigned n = 0; n < 8; ++n) data[at + 40 + n] = static_cast<BYTE>(total >> (8 * n));
+                hr = S_OK;
+                break;
+            }
+            at += static_cast<DWORD>(size);
+        }
+        const HRESULT unlocked = header->Unlock();
+        return FAILED(hr) ? hr : unlocked;
+    }
+
     HRESULT write_sample(unsigned index, IMFSample *sample) {
         if (!sample) return E_POINTER;
         Lock lock(lock_);
@@ -422,6 +584,19 @@ class MediaSink final : public IMFFinalizableMediaSink, public IMFClockStateSink
         if (clock_state_ == MFCLOCK_STATE_PAUSED || clock_state_ == MFCLOCK_STATE_STOPPED)
             return MF_E_NOTACCEPTING;
         Operation operation(busy_);
+        if (codec_ == Codec::Asf) {
+            // 多工器自行取用樣本內容；寫出失敗後之後的寫入都回報同一個錯誤。
+            const HRESULT written = write_asf_sample(index, sample);
+            if (FAILED(written)) {
+                if (written != MF_E_INVALIDSTREAMNUMBER && written != E_INVALIDARG && written != MF_E_NO_SAMPLE_TIMESTAMP)
+                    write_status_ = written;
+                return written;
+            }
+            wrote_data_ = true;
+            if (clock_state_ == MFCLOCK_STATE_RUNNING)
+                streams_[index].QueueEvent(MEStreamSinkRequestSample, no_extension, S_OK, nullptr);
+            return S_OK;
+        }
         Ref<IMFMediaBuffer> buffer;
         HRESULT hr = sample->ConvertToContiguousBuffer(buffer.put());
         if (FAILED(hr)) return hr;
@@ -447,8 +622,8 @@ class MediaSink final : public IMFFinalizableMediaSink, public IMFClockStateSink
         if (closed_) return MF_E_SHUTDOWN;
         if (changing_clock_ || finalized_) return S_OK;
         clock_state_ = state;
-        HRESULT status = S_OK;
-        for (unsigned index = 0; index < 2; ++index) {
+        HRESULT status = sync_streams();
+        for (unsigned index = 0; index < slot_count(); ++index) {
             if (!slots_[index].events) continue;
             auto& stream = streams_[index];
             HRESULT hr = mux_ && state == MFCLOCK_STATE_STOPPED ? FlushMuxTrack(mux_.get(), index) : S_OK;
@@ -466,7 +641,8 @@ class MediaSink final : public IMFFinalizableMediaSink, public IMFClockStateSink
             Lock lock(lock_);
             Operation operation(busy_);
             status = closed_ ? MF_E_SHUTDOWN : write_status_;
-            if (SUCCEEDED(status)) status = mux_ ? finish_container() : write_mp3_header();
+            if (SUCCEEDED(status))
+                status = codec_ == Codec::Asf ? finish_asf() : mux_ ? finish_container() : write_mp3_header();
             if (SUCCEEDED(status)) status = output_->Flush();
         }
         const HRESULT hr = result->SetStatus(status);
@@ -474,7 +650,8 @@ class MediaSink final : public IMFFinalizableMediaSink, public IMFClockStateSink
     }
 
 public:
-    MediaSink(Codec codec, IMFByteStream *output) : codec_(codec), streams_{{*this, 0}, {*this, 1}}, output_(output) {
+    MediaSink(Codec codec, IMFByteStream *output) : codec_(codec), output_(output) {
+        for (unsigned index = 0; index < max_streams; ++index) streams_[index].bind(this, index);
         InitializeCriticalSection(&lock_);
     }
     ~MediaSink() {
@@ -487,6 +664,21 @@ public:
             if (!slot.events) continue;
             const HRESULT stopped = slot.events->Shutdown();
             if (SUCCEEDED(hr)) hr = stopped;
+        }
+        return hr;
+    }
+    // ASF：沿用給定的內容資訊（啟用物件），否則建立新的，由應用程式以 QueryInterface 取得後設定。
+    HRESULT initialize_asf(IMFASFContentInfo *info, bool streaming) {
+        streaming_ = streaming;
+        HRESULT hr = output_->GetCurrentPosition(&base_);
+        if (SUCCEEDED(hr)) {
+            if (info) info_.reset(info);
+            else hr = MFCreateASFContentInfo(info_.put());
+        }
+        if (SUCCEEDED(hr)) hr = MFCreateEventQueue(events_.put());
+        if (SUCCEEDED(hr)) {
+            Lock lock(lock_);
+            hr = sync_streams();
         }
         return hr;
     }
@@ -515,6 +707,8 @@ public:
             *out = static_cast<IMFClockStateSink *>(this);
         else if (iid == __uuidof(IMFMediaEventGenerator) && events_)
             *out = static_cast<IMFMediaEventGenerator *>(this);
+        else if (iid == __uuidof(IMFASFContentInfo) && info_)
+            return info_->QueryInterface(iid, out);  // 接收端的內容資訊（設定檔與編碼屬性）
         else return E_NOINTERFACE;
         AddRef();
         return S_OK;
@@ -554,7 +748,11 @@ public:
         if (!out) return E_POINTER;
         Lock lock(lock_);
         if (closed_) return MF_E_SHUTDOWN;
-        *out = unsigned(bool(slots_[0].events)) + unsigned(bool(slots_[1].events));
+        const HRESULT hr = sync_streams();
+        if (FAILED(hr)) return hr;
+        unsigned count = 0;
+        for (unsigned slot = 0; slot < slot_count(); ++slot) count += unsigned(bool(slots_[slot].events));
+        *out = count;
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetStreamSinkByIndex(DWORD index, IMFStreamSink **out) override {
@@ -562,7 +760,9 @@ public:
         *out = nullptr;
         Lock lock(lock_);
         if (closed_) return MF_E_SHUTDOWN;
-        for (unsigned slot = 0; slot < 2; ++slot) {
+        const HRESULT hr = sync_streams();
+        if (FAILED(hr)) return hr;
+        for (unsigned slot = 0; slot < slot_count(); ++slot) {
             if (!slots_[slot].events) continue;
             if (index--) continue;
             *out = &streams_[slot];
@@ -576,7 +776,9 @@ public:
         *out = nullptr;
         Lock lock(lock_);
         if (closed_) return MF_E_SHUTDOWN;
-        for (unsigned slot = 0; slot < 2; ++slot) {
+        const HRESULT hr = sync_streams();
+        if (FAILED(hr)) return hr;
+        for (unsigned slot = 0; slot < slot_count(); ++slot) {
             if (!slots_[slot].events || id != this->id(slot)) continue;
             *out = &streams_[slot];
             (*out)->AddRef();
@@ -629,6 +831,9 @@ public:
             clock_.reset();
             for (auto& slot : slots_) slot.type.reset();
             mux_.reset();
+            asf_mux_.reset();
+            indexer_.reset();
+            info_.reset();
             output.reset(output_.get());
             output_.reset();
         }
@@ -707,6 +912,57 @@ HRESULT create_sink(Codec codec, IMFByteStream *output, IMFMediaType *primary, I
 }
 }
 
+// ASF 檔案接收端要能寫入與搜尋（收尾時改寫標頭）；串流接收端只需可寫入。
+static HRESULT create_asf_sink(IMFByteStream *output, IMFASFContentInfo *info, bool streaming, IMFMediaSink **out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!output) return E_POINTER;
+    DWORD flags = 0;
+    HRESULT hr = output->GetCapabilities(&flags);
+    if (FAILED(hr)) return hr;
+    const DWORD required = MFBYTESTREAM_IS_WRITABLE | (streaming ? 0 : MFBYTESTREAM_IS_SEEKABLE);
+    if ((flags & required) != required) return E_FAIL;
+    auto *sink = make<MediaSink>(Codec::Asf, output);
+    if (!sink) return E_OUTOFMEMORY;
+    hr = sink->initialize_asf(info, streaming);
+    if (SUCCEEDED(hr)) *out = sink;
+    else sink->Release();
+    return hr;
+}
+
+extern "C" HRESULT WINAPI MFCreateASFMediaSink(IMFByteStream *output, IMFMediaSink **out) {
+    return create_asf_sink(output, nullptr, false, out);
+}
+
+extern "C" HRESULT WINAPI MFCreateASFStreamingMediaSink(IMFByteStream *output, IMFMediaSink **out) {
+    return create_asf_sink(output, nullptr, true, out);
+}
+
+// MFCreateASFMediaSinkActivate／MFCreateASFStreamingMediaSinkActivate 的 ActivateObject：讀回宿主放在啟用物件上的
+// 內容資訊與輸出（檔名或建立 byte stream 的啟用物件）。
+extern "C" HRESULT WINAPI CreateASFSinkFromActivate(IMFActivate *activation, IMFMediaSink **out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!activation) return E_POINTER;
+    Ref<IMFASFContentInfo> info;
+    Ref<IMFByteStream> output;
+    UINT32 streaming = 0;
+    HRESULT hr = activation->GetUnknown(asf_sink_content, __uuidof(IMFASFContentInfo), reinterpret_cast<void **>(info.put()));
+    if (SUCCEEDED(hr) && FAILED(activation->GetUINT32(asf_sink_streaming, &streaming))) streaming = 0;
+    if (SUCCEEDED(hr) && streaming) {
+        Ref<IMFActivate> creator;
+        hr = activation->GetUnknown(asf_sink_creator, __uuidof(IMFActivate), reinterpret_cast<void **>(creator.put()));
+        if (SUCCEEDED(hr)) hr = creator->ActivateObject(__uuidof(IMFByteStream), reinterpret_cast<void **>(output.put()));
+    } else if (SUCCEEDED(hr)) {
+        LPWSTR url = nullptr;
+        UINT32 length = 0;
+        hr = activation->GetAllocatedString(asf_sink_url, &url, &length);
+        if (SUCCEEDED(hr)) hr = MFCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, MF_FILEFLAGS_NONE, url, output.put());
+        CoTaskMemFree(url);
+    }
+    return SUCCEEDED(hr) ? create_asf_sink(output.get(), info.get(), streaming != 0, out) : hr;
+}
+
 extern "C" HRESULT WINAPI MFCreateMP3MediaSink(IMFByteStream *output, IMFMediaSink **out) {
     return create_sink(Codec::Mp3, output, nullptr, nullptr, 0, out);
 }
@@ -733,3 +989,7 @@ extern "C" HRESULT WINAPI MFCreate3GPMediaSink(IMFByteStream *output, IMFMediaTy
                                        IMFMediaType *audio, IMFMediaSink **out) {
     return create_sink(Codec::Container, output, video, audio, MF_MUX_3GP, out);
 }
+
+#include "guest_mf_encoder.inc"
+#include "guest_mf_transcode.inc"
+#include "guest_mf_sample_grabber.inc"

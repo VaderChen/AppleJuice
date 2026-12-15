@@ -2,6 +2,8 @@
 // - CancelTimerQueueTimer：DeleteTimerQueueTimer(TimerQueue, Timer, NULL)。
 // - ReinitializeCriticalSection（重新初始化）／UninitializeCriticalSection（等同 DeleteCriticalSection）。
 // - GlobalCompact／LocalCompact：回報可用的最大區塊（以 GlobalMemoryStatusEx 的可用虛擬位址空間計，不超過 SIZE_T）。
+// - LocalShrink(hMem, cbNewSize)：Win32 沒有可縮減的 16 位元區域堆積，與 LocalCompact 相同地壓縮後回報最大可用區塊，忽略兩個引數。
+// - CreateSocketHandle：Windows 9x 的 VxD socket 入口，NT 系列沒有對應機制；回傳 NULL 並設定 ERROR_CALL_NOT_IMPLEMENTED。
 // - GlobalFix／GlobalUnfix／GlobalWire／GlobalUnWire：鎖定／解除鎖定可移動記憶體（GlobalLock／GlobalUnlock）。
 // - HeapSummary：以 HeapWalk 累計使用中區塊（cbAllocated）與含額外負擔的已提交量；cb 必須是 HEAP_SUMMARY 大小。
 // - FatalExit：沒有除錯器時直接以指定代碼結束程序（TerminateProcess）。
@@ -15,7 +17,7 @@ namespace x64arm {
 std::span<const WindowsServiceDescriptor> kernel32_legacy_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"kernel32.dll","CancelTimerQueueTimer",2},{"kernel32.dll","ReinitializeCriticalSection",1},{"kernel32.dll","UninitializeCriticalSection",1},
-        {"kernel32.dll","GlobalCompact",1,0,0,0x1},{"kernel32.dll","LocalCompact",1,0,0,0x1},{"kernel32.dll","GlobalFix",1},{"kernel32.dll","GlobalUnfix",1},
+        {"kernel32.dll","GlobalCompact",1,0,0,0x1},{"kernel32.dll","LocalCompact",1,0,0,0x1},{"kernel32.dll","LocalShrink",2,0,0,0x2},{"kernel32.dll","CreateSocketHandle",0},{"kernel32.dll","GlobalFix",1},{"kernel32.dll","GlobalUnfix",1},
         {"kernel32.dll","GlobalWire",1},{"kernel32.dll","GlobalUnWire",1},{"kernel32.dll","HeapSummary",3,0,0,0x2},{"kernel32.dll","FatalExit",1,0,0,0x1},
         {"kernel32.dll","LoadModule",2}};
     return table;
@@ -36,7 +38,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_kernel32_legacy(GuestState&
         if(name=="CancelTimerQueueTimer")co_return finish(static_cast<std::uint32_t>(co_await api("DeleteTimerQueueTimer",{call(0),call(1),0})));
         if(name=="ReinitializeCriticalSection"){(void)co_await api("InitializeCriticalSection",{call(0)});co_return finish(0);}
         if(name=="UninitializeCriticalSection"){(void)co_await api("DeleteCriticalSection",{call(0)});co_return finish(0);}
-        if(name=="GlobalCompact" || name=="LocalCompact"){
+        if(name=="CreateSocketHandle"){set_error(120);co_return finish(0);}
+        if(name=="GlobalCompact" || name=="LocalCompact" || name=="LocalShrink"){
             // MEMORYSTATUSEX {dwLength=64, dwMemoryLoad, ullTotalPhys, ullAvailPhys, ullTotalPageFile, ullAvailPageFile, ullTotalVirtual, ullAvailVirtual@40, …}。
             const auto status=scratch(64);m.store(GuestAddress{status},32,64);
             if(!co_await api("GlobalMemoryStatusEx",{status}))co_return finish(0);

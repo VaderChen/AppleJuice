@@ -19,79 +19,15 @@
                 else if(const auto copy=driver_store::published_copy(filesystem_,*driver_store::read_file(filesystem_,inf)))published=*copy;
                 else return failed(2);
             }
-            const auto oem=driver_store::leaf_of(published);
-            refresh_device_configuration(false);auto& nodes=device_configuration_->nodes;
-            const auto class_root=std::u16string(1,2)+u"\\SYSTEM\\CurrentControlSet\\Control\\Class\\";
-            const auto multi=[&](const DeviceNode& node,std::uint32_t property){
-                std::vector<std::u16string> list;const auto found=node.properties.find(property);if(found==node.properties.end())return list;std::u16string item;const auto& bytes=found->second.second.bytes;
-                for(std::size_t i=0;i+1<bytes.size();i+=2){const auto c=static_cast<char16_t>(bytes[i]|(std::uint16_t{bytes[i+1]}<<8));if(c)item.push_back(c);else if(!item.empty()){list.push_back(folded(item));item.clear();}}
-                return list;
-            };
-            const auto installed_inf=[&](const DeviceNode& node)->std::u16string{
-                RegistryTransaction view(runtime_.registry,registry_file_,nullptr,true);const auto driver=property_text(node,10);if(driver.empty())return {};
-                const auto key=runtime_.registry.keys.find(folded(class_root+driver));if(key==runtime_.registry.keys.end())return {};
-                const auto value=key->second.find(u"infpath");if(value==key->second.end())return {};
-                std::u16string text;for(std::size_t i=0;i+1<value->second.bytes.size();i+=2){const auto c=static_cast<char16_t>(value->second.bytes[i]|(std::uint16_t{value->second.bytes[i+1]}<<8));if(!c)break;text.push_back(c);}return folded(text);
-            };
-            const auto text_value=[](std::u16string name_text,std::u16string_view value){RegistryValue data;data.type=1;data.bytes=utf16_bytes(value);data.display_name=name_text;return std::pair{std::move(name_text),std::move(data)};};
-            const std::vector<std::u16string> driver_values{u"DriverDesc",u"ProviderName",u"DriverDate",u"DriverVersion",u"MatchingDeviceId",u"InfPath",u"InfSection"};
             if(install){
-                const auto models=driver_store::models(filesystem_,published,false);
-                const auto inf_sections=driver_store::parse(*driver_store::read_file(filesystem_,published));
-                const auto class_name=driver_store::expand(inf_sections,driver_store::value(inf_sections,u"version",u"class"));
-                for(auto& [handle,node]:nodes){
-                    if(node.pending_set || !node.present)continue;
-                    // 硬體 ID 優先於相容 ID，愈前面的 ID 等級愈高。
-                    const auto hardware=multi(node,2),compatible=multi(node,3);std::optional<std::pair<std::size_t,const driver_store::Model*>> best;
-                    for(const auto& model:models){
-                        if(!node.setup_created && model.class_guid!=node.guid)continue; // 原生裝置的類別由宿主功能決定。
-                        for(std::size_t rank=0;rank<hardware.size()+compatible.size();++rank){
-                            const auto& id=rank<hardware.size()?hardware[rank]:compatible[rank-hardware.size()];const auto score=rank<hardware.size()?rank:0x1000+rank;
-                            if(std::find(model.ids.begin(),model.ids.end(),id)!=model.ids.end()){if(!best || score<best->first)best=std::pair{score,&model};break;}
-                        }
-                    }
-                    if(!best)continue;const auto& model=*best->second;
-                    const auto current=installed_inf(node);if(current==folded(oem) || (!current.empty() && !(flags&2U)))continue;
-                    if(model.class_guid==smart_card_reader_class)
-                        if(const auto error=start_smart_card_resource_manager())return failed(error);
-                    // 驅動軟體鍵：原生裝置沿用既有 Driver 鍵；root 虛擬裝置配置 Control\Class\{guid}\NNNN。
-                    std::u16string driver=property_text(node,10);
-                    if(node.setup_created){
-                        const auto guid_text=guid_name(model.class_guid);
-                        if(driver.empty() || folded(driver.substr(0,driver.find(u'\\')))!=guid_text){
-                            RegistryTransaction view(runtime_.registry,registry_file_,nullptr,true);
-                            for(unsigned number=0;number<10000;++number){const auto digits=std::to_string(number);auto candidate=guid_text+u"\\"+std::u16string(4-digits.size(),u'0');candidate.append(digits.begin(),digits.end());
-                                if(!runtime_.registry.keys.contains(folded(class_root+candidate))){driver=std::move(candidate);break;}}
-                            if(driver.empty())return failed(8);
-                        }
-                        node.guid=model.class_guid;node.class_guid=guid_text;
-                        for(const auto property:{1U,8U,9U,10U,12U})node.properties.erase(property);
-                        text_property(node,1,u"DeviceDesc",model.description);text_property(node,9,u"ClassGUID",guid_text);if(!class_name.empty())text_property(node,8,u"Class",class_name);
-                        text_property(node,10,u"Driver",driver);if(!model.manufacturer.empty())text_property(node,12,u"Mfg",model.manufacturer);
-                        if(const auto error=write_enum_key(runtime_.registry,registry_file_,node,output_limit))return failed(error);
-                        node.problem=setup_problem(node);node.status=0x0401U;
-                    }else if(driver.empty())continue;
-                    // DriverDate 為 M-D-YYYY、DriverVersion 為 a.b.c.d，與 INF DriverVer 一致。
-                    std::u16string date_text,version_text;
-                    if(model.date){const auto days=std::chrono::sys_days{std::chrono::days{static_cast<long>(model.date/UINT64_C(864000000000))-134774}};const std::chrono::year_month_day ymd{days};
-                        date_text=utf8_to_utf16(std::to_string(static_cast<unsigned>(ymd.month()))+"-"+std::to_string(static_cast<unsigned>(ymd.day()))+"-"+std::to_string(static_cast<int>(ymd.year())));}
-                    if(model.version)version_text=utf8_to_utf16(std::to_string(model.version>>48)+"."+std::to_string((model.version>>32)&0xffff)+"."+std::to_string((model.version>>16)&0xffff)+"."+std::to_string(model.version&0xffff));
-                    const auto matched=best->first<hardware.size()?hardware[best->first]:compatible[best->first-0x1000-hardware.size()];
-                    std::vector<std::pair<std::u16string,RegistryValue>> values{text_value(u"DriverDesc",model.description),text_value(u"ProviderName",model.provider),
-                        text_value(u"MatchingDeviceId",matched),text_value(u"InfPath",oem),text_value(u"InfSection",model.section)};
-                    if(!date_text.empty())values.push_back(text_value(u"DriverDate",date_text));if(!version_text.empty())values.push_back(text_value(u"DriverVersion",version_text));
-                    if(const auto error=write_registry_key(runtime_.registry,registry_file_,class_root+driver,values,{},output_limit))return failed(error);
-                    (void)handle;
-                }
+                // DIIRFLAG_FORCE_INF（2）：已有其他驅動的裝置也換成這個套件；DIIRFLAG_NOBACKUP（0x10）：不把被換掉的驅動記為備份驅動。
+                if(const auto error=install_driver_package_on_devices(published,(flags&2U)!=0,!(flags&0x10U)))return failed(error);
             }else{
-                for(auto& [handle,node]:nodes){
-                    (void)handle;if(node.pending_set || installed_inf(node)!=folded(oem))continue;const auto driver=property_text(node,10);
-                    if(node.setup_created){
-                        if(const auto error=erase_registry_tree(runtime_.registry,registry_file_,class_root+driver))return failed(error);
-                        node.properties.erase(10);node.properties.erase(12);
-                        if(const auto error=write_enum_key(runtime_.registry,registry_file_,node,output_limit))return failed(error);
-                        node.problem=setup_problem(node);
-                    }else if(const auto error=write_registry_key(runtime_.registry,registry_file_,class_root+driver,{},driver_values,output_limit))return failed(error);
+                const auto oem=folded(driver_store::leaf_of(published));
+                refresh_device_configuration(false);
+                for(auto& [handle,node]:device_configuration_->nodes){
+                    if(node.pending_set || bound_inf(runtime_.registry,registry_file_,node)!=oem)continue;
+                    if(const auto error=unbind_device_driver(handle))return failed(error);
                 }
                 if(!(flags&1U))driver_store::remove_package(filesystem_,published); // DIURFLAG_NO_REMOVE_INF 時保留套件。
             }

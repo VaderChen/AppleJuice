@@ -1,6 +1,7 @@
 // Windows 認證管理員（advapi32 Cred*）。依專案規定認證只留在 sandbox 的 C: 磁碟，依虛擬使用者 SID 隔離，
 // 不使用 macOS 鑰匙圈或宿主家目錄；內容以 DPAPI 同一套 sandbox 金鑰加密後放進私鑰儲存。
 // CRED_PERSIST_SESSION 只存在本程序的記憶體（真實系統是登入工作階段，本專案沒有跨程序的工作階段服務）。
+// CredProtect／CredUnprotect 以同一套 sandbox DPAPI 金鑰保護字串；CredFindBestCredential 在一般認證中找完全相同或萬用字元最具體的目標。
 // 網域認證（CredReadDomainCredentials／CredWriteDomainCredentials）沿用同一份儲存，依 CREDENTIAL_TARGET_INFORMATION 由最具體到最廣的名稱比對；
 // CRED_CACHE_TARGET_INFORMATION 快取的目標資訊與工作階段認證同樣只在本程序有效，供 CredGetTargetInfo 取回。
 #include "ansi_codepage.hpp"
@@ -90,11 +91,13 @@ std::span<const WindowsServiceDescriptor> credential_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"advapi32.dll","CredReadW",4},{"advapi32.dll","CredReadA",4},{"advapi32.dll","CredWriteW",2},{"advapi32.dll","CredWriteA",2},
         {"advapi32.dll","CredDeleteW",3},{"advapi32.dll","CredDeleteA",3},{"advapi32.dll","CredEnumerateW",4},{"advapi32.dll","CredEnumerateA",4},
-        {"advapi32.dll","CredFree",1},
+        {"advapi32.dll","CredFree",1},{"secur32.dll","CredMarshalTargetInfo",3},{"secur32.dll","CredUnmarshalTargetInfo",4,0,0,0x2},
         {"advapi32.dll","CredMarshalCredentialA",3,0,0,1},{"advapi32.dll","CredMarshalCredentialW",3,0,0,1},{"advapi32.dll","CredUnmarshalCredentialA",3},{"advapi32.dll","CredUnmarshalCredentialW",3},
         {"advapi32.dll","CredIsMarshaledCredentialA",1},{"advapi32.dll","CredIsMarshaledCredentialW",1},{"advapi32.dll","CredGetSessionTypes",2,0,0,1},
         {"advapi32.dll","CredReadDomainCredentialsW",4},{"advapi32.dll","CredReadDomainCredentialsA",4},{"advapi32.dll","CredWriteDomainCredentialsW",3},{"advapi32.dll","CredWriteDomainCredentialsA",3},
-        {"advapi32.dll","CredGetTargetInfoW",3},{"advapi32.dll","CredGetTargetInfoA",3}};
+        {"advapi32.dll","CredGetTargetInfoW",3},{"advapi32.dll","CredGetTargetInfoA",3},
+        {"advapi32.dll","CredFindBestCredentialW",4,0,0,0x6},{"advapi32.dll","CredFindBestCredentialA",4,0,0,0x6},{"advapi32.dll","CredIsProtectedW",2},{"advapi32.dll","CredIsProtectedA",2},
+        {"advapi32.dll","CredProtectW",6,0,0,0x5},{"advapi32.dll","CredProtectA",6,0,0,0x5},{"advapi32.dll","CredUnprotectW",5,0,0,0x5},{"advapi32.dll","CredUnprotectA",5,0,0,0x5}};
     return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_credentials(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
@@ -112,10 +115,70 @@ std::optional<std::uint32_t> WindowsServices::invoke_credentials(GuestState& sta
         if(arg(0) && !free_heap(memory,arg(0),state))throw HostCallFault("CredFree 收到無效的緩衝區");
         arg.return_to(state,0);return std::nullopt;
     }
+    if(symbol=="CredMarshalTargetInfo" || symbol=="CredUnmarshalTargetInfo"){
+        // NTSTATUS CredMarshalTargetInfo(PCREDENTIAL_TARGET_INFORMATIONW, PUSHORT* Buffer, PULONG BufferSize)／
+        // CredUnmarshalTargetInfo(PUSHORT Buffer, ULONG BufferSize, PCREDENTIAL_TARGET_INFORMATIONW* RetTargetInfo, PULONG RetActualSize)。
+        // 序列化格式官方未記載，採本專案的格式（只保證兩者互通，與 Windows 產生的位元組不相容）：七個字串依序為「ULONG 位元組數（0xFFFFFFFF 表示 NULL）
+        // ＋UTF-16」，接著 Flags、CredTypeCount 與各 CredType，最後是「ULONG 總長度＋ULONG 標記 "TICR"」。解序列化從緩衝區尾端找標記，前面可接
+        // 其他資料（例如目標名稱），RetActualSize 為序列化部分的位元組數；兩個輸出都可省略。所有輸出以 CredFree 釋放。
+        constexpr std::uint32_t success=0,invalid=0xc000000dU,no_memory=0xc0000017U,access_violation=0xc0000005U,magic=0x52434954U;
+        const auto status=[&](std::uint32_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
+        const unsigned info_size=x86_?40U:72U,t_flags=unit*7,t_count=t_flags+4,t_types=x86_?36U:64U;
+        const auto get32=[](const Bytes& bytes,std::size_t at){return static_cast<std::uint32_t>(bytes[at])|static_cast<std::uint32_t>(bytes[at+1])<<8|static_cast<std::uint32_t>(bytes[at+2])<<16|static_cast<std::uint32_t>(bytes[at+3])<<24;};
+        try{
+            if(symbol=="CredMarshalTargetInfo"){
+                if(!arg(0) || !arg(1) || !arg(2))return status(invalid);
+                memory.check(GuestAddress{arg(0)},info_size,Access::Read);memory.check(GuestAddress{arg(1)},unit,Access::Write);memory.check(GuestAddress{arg(2)},4,Access::Write);
+                Bytes out;const auto put32=[&](std::uint32_t value){for(unsigned i=0;i<4;++i)out.push_back(static_cast<std::uint8_t>(value>>(8*i)));};
+                for(unsigned i=0;i<7;++i){
+                    const auto pointer=memory.load(GuestAddress{arg(0)+i*unit},bits);if(!pointer){put32(UINT32_MAX);continue;}
+                    const auto text=read_utf16(memory,GuestAddress{pointer},32767);auto bytes=utf16_bytes(text);bytes.resize(text.size()*2);
+                    put32(static_cast<std::uint32_t>(bytes.size()));out.insert(out.end(),bytes.begin(),bytes.end());
+                }
+                const auto flags=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(0)+t_flags},32)),count=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(0)+t_count},32));
+                const auto types=memory.load(GuestAddress{arg(0)+t_types},bits);if(count>1024 || (count && !types))return status(invalid);
+                put32(flags);put32(count);for(std::uint32_t i=0;i<count;++i)put32(static_cast<std::uint32_t>(memory.load(GuestAddress{types+i*4},32)));
+                put32(static_cast<std::uint32_t>(out.size()+8));put32(magic);
+                const auto block=allocate_heap(memory,out.size());if(!block)return status(no_memory);memory.write(GuestAddress{block},out);
+                memory.store(GuestAddress{arg(1)},bits,block);memory.store(GuestAddress{arg(2)},32,out.size());return status(success);
+            }
+            constexpr std::uint32_t minimum=7*4+8+8;const auto size=static_cast<std::uint32_t>(arg(1));
+            if(!arg(0) || size<minimum || (size&1U) || size>output_limit)return status(invalid);
+            Bytes tail(8);memory.read(GuestAddress{arg(0)+size-8},tail);
+            const auto total=get32(tail,0);if(get32(tail,4)!=magic || total<minimum || total>size || (total&1U))return status(invalid);
+            Bytes data(total);memory.read(GuestAddress{arg(0)+size-total},data);const std::size_t end=data.size()-8;std::size_t cursor=0;
+            const auto take32=[&]{if(cursor+4>end)throw std::invalid_argument("序列化目標資訊截斷");const auto value=get32(data,cursor);cursor+=4;return value;};
+            std::array<std::optional<Bytes>,7> strings;
+            for(auto& text:strings){
+                const auto length=take32();if(length==UINT32_MAX)continue;
+                if((length&1U) || length>end-cursor)throw std::invalid_argument("序列化目標資訊字串長度");
+                text=Bytes(data.begin()+static_cast<std::ptrdiff_t>(cursor),data.begin()+static_cast<std::ptrdiff_t>(cursor+length));cursor+=length;
+            }
+            const auto flags=take32(),count=take32();if(count>1024)throw std::invalid_argument("序列化目標資訊類型數");
+            std::vector<std::uint32_t> types(count);for(auto& type:types)type=take32();
+            if(cursor!=end)throw std::invalid_argument("序列化目標資訊有多餘資料");
+            if(arg(3))memory.check(GuestAddress{arg(3)},4,Access::Write);
+            if(arg(2)){
+                // 單一配置：結構、CredTypes 陣列、各字串（以 NUL 結尾）。
+                memory.check(GuestAddress{arg(2)},unit,Access::Write);
+                std::size_t bytes=info_size+std::size_t{count}*4;for(const auto& text:strings)if(text)bytes+=text->size()+2;
+                const auto block=allocate_heap(memory,bytes);if(!block)return status(no_memory);
+                Bytes image(bytes);std::size_t at=info_size;
+                const auto set=[&](std::size_t offset,std::uint64_t value,unsigned width){for(unsigned i=0;i<width;++i)image[offset+i]=static_cast<std::uint8_t>(value>>(8*i));};
+                if(count){set(t_types,block+at,unit);for(std::uint32_t i=0;i<count;++i)set(at+i*4,types[i],4);at+=std::size_t{count}*4;}
+                for(unsigned i=0;i<7;++i){if(!strings[i])continue;set(i*unit,block+at,unit);std::copy(strings[i]->begin(),strings[i]->end(),image.begin()+static_cast<std::ptrdiff_t>(at));at+=strings[i]->size()+2;}
+                set(t_flags,flags,4);set(t_count,count,4);
+                memory.write(GuestAddress{block},image);memory.store(GuestAddress{arg(2)},bits,block);
+            }
+            if(arg(3))memory.store(GuestAddress{arg(3)},32,total);
+            return status(success);
+        }catch(const MemoryFault&){return status(access_violation);}catch(const std::invalid_argument&){return status(invalid);}
+    }
     // CredMarshalCredential／CredUnmarshalCredential／CredIsMarshaledCredential：「@@」＋類型字元（'A'＋類型）＋位元流的 64 字元編碼（每個位元組自低位元起，每 6 位元一字）。
     // CertCredential（1）：SHA-1 雜湊 20 位元組（固定 27 字）；UsernameTargetCredential（2）：4 位元組長度＋UTF-16 名稱；BinaryBlobCredential（3）：4 位元組長度＋資料。
     // 輸出以 CredFree 釋放。CredGetSessionTypes：各認證類型（1～7）可用的最高保存範圍；本機儲存支援到 CRED_PERSIST_ENTERPRISE。
-    if(symbol.starts_with("CredMarshalCredential") || symbol.starts_with("CredUnmarshalCredential") || symbol.starts_with("CredIsMarshaledCredential") || symbol=="CredGetSessionTypes"){
+    if(symbol.starts_with("CredMarshalCredential") || symbol.starts_with("CredUnmarshalCredential") || symbol.starts_with("CredIsMarshaledCredential") || symbol=="CredGetSessionTypes" ||
+       symbol.starts_with("CredIsProtected") || symbol.starts_with("CredProtect") || symbol.starts_with("CredUnprotect")){
         static constexpr std::string_view alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789#-";
         const auto encode=[](std::span<const std::uint8_t> bytes){
             std::u16string out;std::uint32_t value=0;unsigned count=0;
@@ -129,8 +192,82 @@ std::optional<std::uint32_t> WindowsServices::invoke_credentials(GuestState& sta
             if(type==1){if(body.size()!=27)return std::nullopt;bytes.resize(20);return std::pair{type,bytes};}
             if(bytes.size()<4)return std::nullopt;const auto length=static_cast<std::uint64_t>(bytes[0])|static_cast<std::uint64_t>(bytes[1])<<8|static_cast<std::uint64_t>(bytes[2])<<16|static_cast<std::uint64_t>(bytes[3])<<24;
             if(4+length>bytes.size() || (type==2 && (!length || length%2)) || body.size()!=((4+length)*8+5)/6)return std::nullopt;bytes.resize(static_cast<std::size_t>(4+length));return std::pair{type,bytes};};
-        const auto marshaled_text=[&](std::uint64_t pointer){return wide?read_utf16(memory,GuestAddress{pointer},32767):ansi_to_utf16(read_ansi(memory,pointer,32767));};
+        // 超過 32767 字元的字串不可能是封送後的認證：讀取上限的例外改為空字串（解析失敗），不越過服務邊界。
+        const auto marshaled_text=[&](std::uint64_t pointer)->std::u16string{
+            try{return wide?read_utf16(memory,GuestAddress{pointer},32767):ansi_to_utf16(read_ansi(memory,pointer,32767));}
+            catch(const std::invalid_argument&){return {};}catch(const HostCallFault&){return {};}};
         try{
+            if(symbol.starts_with("CredIsProtected") || symbol.starts_with("CredProtect") || symbol.starts_with("CredUnprotect")){
+                // CredProtect 的輸出：「@@D」＋ 0x07 0x08 0x0C 0x0A 0x0D（與 CredMarshalCredential 的「@@D」二進位資料區分，控制字元不在編碼字母表內）＋
+                // 「4 位元組長度＋DPAPI blob」的 64 字元編碼。DPAPI 使用 sandbox 的使用者金鑰：fAsSelf 為 TRUE 時取程序權杖的使用者，
+                // FALSE 時取呼叫執行緒（模擬中則為模擬權杖）的使用者；解密端的使用者不同時金鑰不同，回報 ERROR_NOT_CAPABLE。
+                static constexpr std::u16string_view protected_prefix=u"@@D\a\b\f\n\r";
+                const auto protected_blob=[&](std::u16string_view text)->std::optional<Bytes>{
+                    if(!text.starts_with(protected_prefix))return std::nullopt;
+                    const auto body=text.substr(protected_prefix.size());Bytes bytes;std::uint32_t value=0;unsigned count=0;
+                    for(const auto c:body){const auto at=c<128?alphabet.find(static_cast<char>(c)):std::string_view::npos;if(at==std::string_view::npos)return std::nullopt;
+                        value|=static_cast<std::uint32_t>(at)<<count;count+=6;if(count>=8){bytes.push_back(static_cast<std::uint8_t>(value));value>>=8;count-=8;}}
+                    if(bytes.size()<4)return std::nullopt;
+                    const auto length=static_cast<std::uint64_t>(bytes[0])|static_cast<std::uint64_t>(bytes[1])<<8|static_cast<std::uint64_t>(bytes[2])<<16|static_cast<std::uint64_t>(bytes[3])<<24;
+                    if(!length || 4+length>bytes.size() || body.size()!=((4+length)*8+5)/6)return std::nullopt;
+                    return Bytes(bytes.begin()+4,bytes.begin()+static_cast<std::ptrdiff_t>(4+length));};
+                // CredProtect 的輸出與 CredUnprotect 的輸入都以此為上限（字元數，含結尾 NUL）。
+                constexpr std::uint32_t max_protect_chars=0x100000;
+                if(symbol.starts_with("CredIsProtected")){
+                    // (pszProtectedCredentials, pProtectionType)：以 NUL 結尾的字串；CredUnprotected 0／CredUserProtection 1。
+                    // 先逐字比對前綴，相符才讀完整字串；超過 CredProtect 輸出上限的字串不是受保護字串。
+                    if(!arg(0) || !arg(1))return finish(87);
+                    bool prefixed=true;
+                    for(std::size_t i=0;i<protected_prefix.size() && prefixed;++i)prefixed=memory.load(GuestAddress{arg(0)+i*(wide?2U:1U)},wide?16:8)==protected_prefix[i];
+                    std::uint32_t type=0;
+                    if(prefixed){
+                        try{type=protected_blob(wide?read_utf16(memory,GuestAddress{arg(0)},max_protect_chars-1):ansi_to_utf16(read_ansi(memory,arg(0),max_protect_chars-1)))?1U:0U;}
+                        catch(const std::invalid_argument&){}catch(const HostCallFault&){}
+                    }
+                    memory.check(GuestAddress{arg(1)},4,Access::Write);memory.store(GuestAddress{arg(1)},32,type);return finish(0);
+                }
+                // CredProtect(fAsSelf, pszCredentials, cchCredentials, pszProtectedCredentials, pcchMaxChars, ProtectionType)
+                // CredUnprotect(fAsSelf, pszProtectedCredentials, cchProtectedCredentials, pszCredentials, pcchMaxChars)
+                // 輸入是 cch 個字元的緩衝區，遇到 NUL 即結束。*pcchMaxChars 輸入為輸出緩衝區的字元數，不足時寫回所需字元數（含結尾 NUL）並回報
+                // ERROR_INSUFFICIENT_BUFFER；成功時寫回輸出的字元數（含結尾 NUL）。已保護的字串交給 CredProtect、未保護的字串交給 CredUnprotect 時原樣輸出。
+                // 保護後超過 max_protect_chars 的輸入為 ERROR_INVALID_PARAMETER，讓輸出一定能再交給 CredUnprotect／CredIsProtected。
+                const bool unprotect=symbol.starts_with("CredUnprotect"),as_self=static_cast<std::uint32_t>(arg(0))!=0;
+                const auto input=arg(1),output=arg(3),size_at=arg(4);const auto cch=static_cast<std::uint32_t>(arg(2));
+                if(!input || !cch || cch>max_protect_chars || !size_at)return finish(87);
+                std::u16string text;
+                if(wide){
+                    Bytes raw(std::size_t{cch}*2);memory.read(GuestAddress{input},raw);
+                    for(std::uint32_t i=0;i<cch;++i){const auto c=static_cast<char16_t>(raw[i*2]|(raw[i*2+1]<<8));if(!c)break;text.push_back(c);}
+                }else{
+                    Bytes raw(cch);memory.read(GuestAddress{input},raw);const auto end=std::find(raw.begin(),raw.end(),std::uint8_t{0});
+                    text=ansi_to_utf16(std::string(raw.begin(),end));
+                }
+                const auto capacity=static_cast<std::uint32_t>(memory.load(GuestAddress{size_at},32));
+                std::u16string result;
+                try{
+                    const auto context=private_key_context(token_user_sid_string(as_self?1:effective_token_id()));
+                    if(!unprotect){
+                        if(protected_blob(text))result=text;
+                        else{
+                            auto plain=utf16_bytes(text);plain.resize(plain.size()-2);
+                            const auto blob=protect_sandbox_data(context,plain,u"CredProtect",false);
+                            Bytes payload;for(unsigned i=0;i<4;++i)payload.push_back(static_cast<std::uint8_t>(blob.size()>>(8*i)));payload.insert(payload.end(),blob.begin(),blob.end());
+                            result=std::u16string(protected_prefix)+encode(payload);
+                            if(result.size()>=max_protect_chars)return finish(87);
+                        }
+                    }else if(const auto blob=protected_blob(text)){
+                        const auto plain=unprotect_sandbox_data(context,*blob).bytes;if(plain.size()%2)return finish(13);
+                        for(std::size_t i=0;i<plain.size();i+=2)result.push_back(static_cast<char16_t>(plain[i]|(plain[i+1]<<8)));
+                    }else result=text;
+                }catch(const DataProtectionError&){return finish(unprotect?775U:13U);}catch(const std::bad_alloc&){return finish(8);}
+                Bytes out;if(wide)out=utf16_bytes(result);else{const auto narrow=utf16_to_ansi(result);out.assign(narrow.begin(),narrow.end());out.push_back(0);}
+                const auto needed=static_cast<std::uint32_t>(wide?out.size()/2:out.size());
+                if(capacity<needed){memory.store(GuestAddress{size_at},32,needed);return finish(122);}
+                if(!output)return finish(87);
+                memory.write(GuestAddress{output},out);memory.store(GuestAddress{size_at},32,needed);
+                if(!unprotect && arg(5))memory.store(GuestAddress{arg(5)},32,1U);
+                return finish(0);
+            }
             if(symbol=="CredGetSessionTypes"){
                 // (MaximumPersistCount, MaximumPersist)
                 const auto count=static_cast<std::uint32_t>(arg(0));if(count && !arg(1))return finish(87);if(count>1024)return finish(87);
@@ -259,6 +396,33 @@ std::optional<std::uint32_t> WindowsServices::invoke_credentials(GuestState& sta
             memory.store(GuestAddress{count_out},32,items.size());memory.store(GuestAddress{array_out},bits,at);
             return finish(0);
         };
+        if(symbol.starts_with("CredFindBestCredential")){
+            // (TargetName, Type, Flags, Credential)：只支援 CRED_TYPE_GENERIC，Flags 保留須為 0。先找目標名稱相同（不分大小寫）的一般認證，
+            // 否則以含單一「*」的已存目標名稱作萬用比對（前綴*後綴），取固定字元最多者；涵蓋保存的認證與本程序的工作階段認證。結果以 CredFree 釋放。
+            if(!arg(0) || !arg(3) || static_cast<std::uint32_t>(arg(1))!=1)return finish(invalid_parameter);
+            if(static_cast<std::uint32_t>(arg(2)))return finish(1004);
+            memory.check(GuestAddress{arg(3)},unit,Access::Write);memory.store(GuestAddress{arg(3)},bits,0);
+            const auto target=folded(read_text(arg(0)));if(target.empty())return finish(invalid_parameter);
+            std::vector<std::string> names;
+            if(const auto status=private_key_store_list(context,store_type,false,names);status && credential_status(status)!=not_found)return finish(status);
+            for(const auto& [name,value]:session_credentials()){(void)value;if(std::find(names.begin(),names.end(),name)==names.end())names.push_back(name);}
+            std::optional<Credential> best;std::size_t best_score=0;
+            for(const auto& name:names){
+                if(!name.starts_with("1:"))continue;
+                Credential item;if(load(name,item) || item.type!=1)continue;
+                const auto pattern=folded(item.target);std::size_t score=0;
+                if(pattern==target)score=static_cast<std::size_t>(-1);
+                else if(const auto star=pattern.find(u'*');star!=pattern.npos && pattern.find(u'*',star+1)==pattern.npos && target.size()>=pattern.size()-1){
+                    const auto tail=pattern.size()-star-1;
+                    if(target.compare(0,star,pattern,0,star)!=0 || target.compare(target.size()-tail,tail,pattern,star+1,tail)!=0)continue;
+                    score=pattern.size();
+                }else continue;
+                if(!best || score>best_score){best=std::move(item);best_score=score;}
+            }
+            if(!best)return finish(not_found);
+            const auto at=allocate_heap(memory,block_size(*best));if(!at)return finish(8);
+            (void)write_record(*best,at);memory.store(GuestAddress{arg(3)},bits,at);return finish(0);
+        }
         if(symbol.starts_with("CredWriteDomainCredentials")){
             // (TargetInfo, Credential, Flags)：認證名稱須是 TargetInfo 的候選名稱之一，類型須為網域認證。
             if(!arg(0) || !arg(1))return finish(invalid_parameter);

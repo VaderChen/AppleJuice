@@ -904,6 +904,11 @@ int main(int argc, char** argv) {
                 const auto full_mask=[](unsigned count){return count>=64?~std::uint64_t{0}:(std::uint64_t{1}<<count)-1;};
                 const auto previous=full_mask(processor_count);
                 processor_count=std::min<unsigned>(program->processors,static_cast<unsigned>(host_physical_processors()));
+                // 對照用：X64ARM_PROGRAM_PROCESSORS=<1～64> 覆寫個別程式的 vCPU 數（其餘個別設定照常套用），用來以同版成品比較核心數配置。
+                if(const auto* requested=std::getenv("X64ARM_PROGRAM_PROCESSORS");requested && *requested){
+                    const auto count=std::strtoul(requested,nullptr,10);
+                    if(count>=1 && count<=64)processor_count=std::min<unsigned>(static_cast<unsigned>(count),static_cast<unsigned>(host_physical_processors()));
+                }
                 if(process_affinity){ // 0＝未指定（全部核心）
                     if(process_affinity==previous || !(process_affinity&full_mask(processor_count)))process_affinity=full_mask(processor_count);
                     else process_affinity&=full_mask(processor_count);
@@ -982,6 +987,9 @@ int main(int argc, char** argv) {
             if (program.memory.execution_mode() == ExecutionMode::X86) run.sentinel = GuestAddress{0x7ffffff0};
             program.services.set_processor_count(program.memory,processor_count);
             if(process_affinity && !program.services.set_process_affinity(program.state,process_affinity))throw std::invalid_argument("程序 affinity 超出客體核心範圍");
+            // EXE Load Config 指定的 ProcessAffinityMask 比繼承來的 affinity 優先（與 Windows 建立程序時相同）。
+            if(program.metadata.image_process_affinity)
+                (void)program.services.apply_image_process_affinity(program.memory,program.state,program.metadata.image_process_affinity);
             if (host_clock) program.services.set_host_clock(program.memory);
             if (!stdin_file.empty()) {
                 if (inspection) throw std::invalid_argument("inspect-pe 不接受 stdin 輸入");

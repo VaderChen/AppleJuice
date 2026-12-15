@@ -805,3 +805,5 @@ HRESULT WINAPI DllGetClassObject(REFCLSID class_id,REFIID iid,void **out) {
 HRESULT WINAPI DllCanUnloadNow(void) {
     return !InterlockedCompareExchange(&objects,0,0) && !InterlockedCompareExchange(&server_locks,0,0)?S_OK:S_FALSE;
 }
+
+#include "guest_shell_view.inc"

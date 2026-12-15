@@ -71,7 +71,15 @@ inline GeometryStreamModule spirv_geometry_stream(const std::vector<uint32_t>& s
             const bool input=p[3]==StorageClassInput;
             if(t.columns!=1 || t.width!=32 || t.vecsize>4 ||
                (input?(t.array.size()!=1 || !t.array_size_literal[0] || t.array[0]!=result.input_vertices):!t.array.empty()))
-                throw std::invalid_argument("幾何介面需要 32 位元純量或向量");
+            {
+                // 訊息帶出變數形狀（輸入／輸出、location 或 BuiltIn、欄數、位元寬、向量長度、陣列維度），供判讀缺少的是哪一種介面。
+                std::string shape=input?"輸入":"輸出";
+                if(reflect.has_decoration(id,DecorationBuiltIn))shape+=" BuiltIn "+std::to_string(reflect.get_decoration(id,DecorationBuiltIn));
+                else if(reflect.has_decoration(id,DecorationLocation))shape+=" location "+std::to_string(reflect.get_decoration(id,DecorationLocation));
+                shape+=" columns="+std::to_string(t.columns)+" width="+std::to_string(t.width)+" vecsize="+std::to_string(t.vecsize)+" array=";
+                for(size_t i=0;i<t.array.size();++i)shape+=(i?",":"")+std::to_string(t.array[i]);
+                throw std::invalid_argument("幾何介面需要 32 位元純量或向量（"+shape+"）");
+            }
             bool position=false;uint32_t layer=0;
             if(reflect.has_decoration(id,DecorationBuiltIn)){
                 const auto builtin=reflect.get_decoration(id,DecorationBuiltIn);

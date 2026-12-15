@@ -4,6 +4,16 @@
 #include <algorithm>
 
 namespace x64arm {
+namespace {
+// NtTraceEvent 的錯誤：以 RtlNtStatusToDosError 可還原成 TraceEvent 錯誤碼的 NTSTATUS 回報（234 ERROR_MORE_DATA ↔ STATUS_BUFFER_OVERFLOW）。
+std::uint32_t etw_nt_status(std::uint32_t error){
+    switch(error){
+    case 0:return 0;case 6:return 0xc0000008U;case 87:case 186:case 1004:return 0xc000000dU;case 8:return 0xc0000017U;
+    case 534:return 0xc0000095U;case 50:return 0xc00000bbU;case 4201:return 0xc0000295U;case 234:return 0x80000005U;
+    case 1502:case 0xc0000188U:return 0xc0000188U;case 170:return 0x80000011U;case 183:return 0xc0000035U;default:return 0xc0000001U;
+    }
+}
+}
 std::optional<std::uint32_t> WindowsServices::invoke_etw_provider(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;const auto shape=etw::guest::layout(x86_);const auto bits=x86_?32:64;
     const auto finish=[&](std::uint64_t value,bool wide=false){arg.return_to(state,value,wide);return std::optional<std::uint32_t>{};};
@@ -66,41 +76,68 @@ std::optional<std::uint32_t> WindowsServices::invoke_etw_provider(GuestState& st
             memory.store(GuestAddress{arg(1)+shape.unit},32,sequence);
             return finish(0);
         }
-        if(name=="TraceEvent" || name=="TraceEventInstance"){
-            const bool instance=name=="TraceEventInstance";
-            if(instance && (!arg(0) || !arg(1) || !arg(2)))return finish(87);
-            if(!runtime_.traces.classic_info(arg(0)))return finish(6);
+        if(name=="TraceEvent" || name=="TraceEventInstance" || name=="NtTraceEvent"){
+            // NtTraceEvent(TraceHandle, Flags, FieldSize, Fields)：ntdll 內部的事件寫入，型別在 Flags 的 ETW_NT_TRACE_TYPE_MASK（0xff00）；
+            // 低位元組是系統事件版本，0x000f0000 是略過的堆疊框數，0x40000000／0x80000000 為原生標頭與 WOW64 呼叫標記，皆不影響型別。
+            // 0x100（TRACE_HEADER）的 Fields 是 EVENT_TRACE_HEADER，與 TraceEvent 相同；0x800（TRACE_INSTANCE）是 72 位元組的
+            // EVENT_INSTANCE_GUID_HEADER：事件類別與上層類別已由 ntdll 換成 GUID（+24／+56，USE_GUID_PTR 時為指標），instance ID 在 +48／+52。
+            // 其他已知型別（WPP 訊息的內部封包、系統／安全性記錄器、Mark、未登錄事件）的欄位格式未公開：STATUS_NOT_SUPPORTED。
+            const bool native=name=="NtTraceEvent";
+            const auto native_type=native?(static_cast<std::uint32_t>(arg(1))&0xff00U)>>8:0U;
+            const auto done=[&](std::uint32_t error){return finish(native?etw_nt_status(error):error);};
+            if(native && native_type!=1 && native_type!=8)return finish(native_type>=2 && native_type<=9?0xc00000bbU:0xc000000dU);
+            const bool instance=name=="TraceEventInstance" || native_type==8;
+            auto logger=arg(0);const auto header=native?arg(3):arg(1);
+            if(native && x86_ && logger){
+                // x86 的 HANDLE 只有 32 位元，呼叫端傳入截斷的 TRACEHANDLE：以低 32 位元對應記錄器 handle。
+                for(const auto& [id,info]:etw_sessions_){const auto session=runtime_.traces.session(id);if(!session || !session->active)continue;
+                    for(const auto& [guid,binding]:session->bindings)if((binding.logger&UINT32_MAX)==logger)logger=binding.logger;}
+            }
+            if(!header || (name=="TraceEventInstance" && (!logger || !arg(2))))return done(87);
+            if(!runtime_.traces.classic_info(logger))return done(6);
             etw::guest::InstanceInfo child,parent;
             if(instance){
                 // 產生識別碼與寫入事件可分屬不同執行緒。實際寫入時解析仍在登錄的事件類別。
-                const auto read_info=[&](std::uint64_t pointer,unsigned header_offset){
-                    const auto handle=memory.load(GuestAddress{pointer},static_cast<std::uint8_t>(bits));
-                    const auto id=static_cast<std::uint32_t>(memory.load(GuestAddress{pointer+shape.unit},32));
-                    if(!handle || !id || memory.load(GuestAddress{arg(1)+header_offset},64)!=handle)throw etw::guest::Fault{87};
+                const auto resolve=[&](std::uint64_t handle,std::uint32_t id){
+                    if(!handle || !id)throw etw::guest::Fault{87};
                     for(const auto& [registration,provider]:runtime_.event_providers){
                         for(const auto& [registered,guid]:provider.trace_classes)
                             if(registered==handle)return etw::guest::InstanceInfo{guid,id};
                     }
                     throw etw::guest::Fault{6};
                 };
-                if(memory.load(GuestAddress{arg(1)},16)<56)return finish(87);
-                child=read_info(arg(2),24);
-                if(arg(3))parent=read_info(arg(3),48);
-                memory.check(GuestAddress{arg(1)+8},32,Access::Write);
+                const auto read_info=[&](std::uint64_t pointer,unsigned header_offset){
+                    const auto handle=memory.load(GuestAddress{pointer},static_cast<std::uint8_t>(bits));
+                    const auto id=static_cast<std::uint32_t>(memory.load(GuestAddress{pointer+shape.unit},32));
+                    if(memory.load(GuestAddress{header+header_offset},64)!=handle)throw etw::guest::Fault{87};
+                    return resolve(handle,id);
+                };
+                if(memory.load(GuestAddress{header},16)<(native?72U:56U))return done(87);
+                if(native){
+                    // WNODE_FLAG_USE_GUID_PTR 只作用於 +24 的 Guid／GuidPtr union；+56 的 ParentGuid 固定內嵌，沒有指標形式。
+                    const bool pointers=memory.load(GuestAddress{header+44},32)&0x80000U;
+                    const auto at=pointers?memory.load(GuestAddress{header+24},64):header+24;if(!at)throw etw::guest::Fault{87};
+                    memory.read(GuestAddress{at},child.event_class);child.id=static_cast<std::uint32_t>(memory.load(GuestAddress{header+48},32));
+                    if((parent.id=static_cast<std::uint32_t>(memory.load(GuestAddress{header+52},32))))memory.read(GuestAddress{header+56},parent.event_class);
+                }else {
+                    child=read_info(arg(2),24);
+                    if(arg(3))parent=read_info(arg(3),48);
+                }
+                memory.check(GuestAddress{header+8},32,Access::Write);
             }
-            auto record=instance?etw::guest::instance(memory,arg(1),x86_,child,parent):etw::guest::classic(memory,arg(1),x86_);
+            auto record=instance?etw::guest::instance(memory,header,x86_,child,parent,native?72U:56U):etw::guest::classic(memory,header,x86_);
             std::uint32_t clock=0;for(const auto& [id,info]:etw_sessions_){const auto session=runtime_.traces.session(id);if(!session || !session->active)continue;
-                for(const auto& [guid,binding]:session->bindings)if(binding.logger==arg(0))clock=session->options.header.clock;}
-            if(!clock)return finish(6);if(!(memory.load(GuestAddress{arg(1)+44},32)&0x200U))record.timestamp=etw_timestamp(clock,state);
+                for(const auto& [guid,binding]:session->bindings)if(binding.logger==logger)clock=session->options.header.clock;}
+            if(!clock)return done(6);if(!(memory.load(GuestAddress{header+44},32)&0x200U))record.timestamp=etw_timestamp(clock,state);
             record.thread=thread_identifier(threads_.current);record.process=static_cast<std::uint32_t>(process_id());record.processor=static_cast<std::uint16_t>(state.processor_id);
             record.processor_time=threads_.items.at(threads_.current).cycles;
-            const auto status=runtime_.traces.write_classic(arg(0),record);
+            const auto status=runtime_.traces.write_classic(logger,record);
             if(instance && status==etw::Status::Success){
-                memory.store(GuestAddress{arg(1)+8},32,record.thread);memory.store(GuestAddress{arg(1)+12},32,record.process);
-                memory.store(GuestAddress{arg(1)+16},64,record.timestamp);
-                memory.store(GuestAddress{arg(1)+32},32,child.id);memory.store(GuestAddress{arg(1)+36},32,parent.id);
+                memory.store(GuestAddress{header+8},32,record.thread);memory.store(GuestAddress{header+12},32,record.process);
+                memory.store(GuestAddress{header+16},64,record.timestamp);
+                memory.store(GuestAddress{header+(native?48U:32U)},32,child.id);memory.store(GuestAddress{header+(native?52U:36U)},32,parent.id);
             }
-            return finish(etw::win_error(status));
+            return done(etw::win_error(status));
         }
         if(name=="TraceMessage" || name=="TraceMessageVa"){
             // WPP 訊息：依旗標前置序號、GUID／元件 ID、時間戳與系統資訊，再串接 (指標, 長度) 參數直到 NULL。
@@ -156,6 +193,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_etw_provider(GuestState& st
         }
         if(!registration->second.traits.empty() && std::none_of(record.extensions.begin(),record.extensions.end(),[](const auto& e){return e.type==12;}))record.extensions.push_back({12,0,registration->second.traits});
         return finish(etw::win_error(runtime_.traces.write_timed(arg(0),record,etw_timestamp(2,state))));
-    }catch(const etw::guest::Fault& error){return finish(error.code);}catch(const MemoryFault&){if(name=="GetTraceLoggerHandle"){last_error_=998;return finish(UINT64_MAX,true);}return finish(998);}catch(const etw::Error& error){return finish(error.failure==etw::Failure::TooLarge?534:87);}
+    }catch(const etw::guest::Fault& error){return finish(name=="NtTraceEvent"?etw_nt_status(error.code):error.code);}
+    catch(const MemoryFault&){if(name=="GetTraceLoggerHandle"){last_error_=998;return finish(UINT64_MAX,true);}return finish(name=="NtTraceEvent"?0xc0000005U:998);}
+    catch(const etw::Error& error){if(name=="NtTraceEvent")return finish(error.failure==etw::Failure::TooLarge?0xc0000095U:0xc000000dU);return finish(error.failure==etw::Failure::TooLarge?534:87);}
 }
 }

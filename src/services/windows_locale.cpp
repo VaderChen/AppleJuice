@@ -66,6 +66,8 @@ struct WindowsLocaleState {
     mlang::ConversionState converters;
     std::optional<unsigned> automation_mode;
     std::map<std::uint32_t,std::pair<std::u16string,automation::LocaleProfile>> cached_profiles;
+    std::map<std::uint32_t,std::uint64_t> nls_locale_blocks; // NlsValidateLocale：每個已解析 LCID 一份常駐區塊
+    std::uint64_t kernelbase_global_data{};                  // KernelBaseGetGlobalData：程序內單一常駐區塊
 };
 namespace {
 struct Locale {std::u16string name;std::uint32_t id{};bool neutral{};};
@@ -545,6 +547,119 @@ std::span<const std::uint16_t> windows_nls_dbcs_offsets(std::uint32_t page){
     if(const auto* tables=codepage_tables(page))return tables->offsets;
     return {};
 }
+namespace {
+std::vector<std::uint8_t> nls_words_to_bytes(const std::vector<std::uint16_t>& words){
+    std::vector<std::uint8_t> bytes;bytes.reserve(words.size()*2);
+    for(const auto value:words){bytes.push_back(static_cast<std::uint8_t>(value));bytes.push_back(static_cast<std::uint8_t>(value>>8));}
+    return bytes;
+}
+}
+std::shared_ptr<const std::vector<std::uint8_t>> windows_nls_codepage_file(std::uint32_t page){
+    static std::mutex lock;static std::map<std::uint32_t,std::shared_ptr<const std::vector<std::uint8_t>>> cache;
+    const std::lock_guard guard(lock);
+    if(!page || page==65001 || page>UINT16_MAX)return {};
+    if(const auto found=cache.find(page);found!=cache.end())return found->second;
+    auto& slot=cache[page];
+    const auto* tables=codepage_tables(page);
+    if(!tables || tables->category.maximum_character_bytes>2)return slot;
+    UErrorCode error=U_ZERO_ERROR;
+    std::unique_ptr<UConverter,decltype(&ucnv_close)> converter(ucnv_open(codepage_encoding(page).c_str(),&error),ucnv_close);
+    if(U_FAILURE(error) || !converter)return slot;
+    // 只有無狀態的單／雙位元組碼頁有 NLS 碼頁檔（ISO-2022、EBCDIC 移位等狀態式碼頁由轉換函式特別處理）。
+    const auto type=ucnv_getType(converter.get());
+    if(type!=UCNV_SBCS && type!=UCNV_DBCS && type!=UCNV_MBCS && type!=UCNV_LATIN_1 && type!=UCNV_US_ASCII)return slot;
+    const auto& info=tables->category;const bool dbcs=info.maximum_character_bytes==2;
+    // 預設字元與 GetCPInfoEx 相同：DefaultChar 為 '?'；UniDefaultChar 在日文碼頁是中點，其他為 '?'（與 DBCS 位移表的無效尾隨位元組一致）。
+    // TransDefaultChar＝MultiByteTable[DefaultChar]、TransUniDefaultChar＝WideCharTable[UniDefaultChar]（932：U+30FB→0x8145），兩表產生後回填。
+    const std::uint16_t default_char='?',uni_default=page==932?0x30fb:u'?';
+    std::vector<std::uint16_t> words{13,static_cast<std::uint16_t>(page),static_cast<std::uint16_t>(dbcs?2:1),default_char,uni_default,default_char,uni_default};
+    // LeadByte：最多五組 [起, 迄] 範圍，以 0,0 結尾；DBCS 範圍數記全部範圍。
+    std::array<std::uint8_t,12> lead{};unsigned lead_at=0;std::uint16_t ranges=0;
+    for(unsigned i=0;i<256;++i)if(info.lead[i]){
+        const auto first=i;while(i+1<256 && info.lead[i+1])++i;++ranges;
+        if(lead_at+2<=10){lead[lead_at++]=static_cast<std::uint8_t>(first);lead[lead_at++]=static_cast<std::uint8_t>(i);}
+    }
+    for(unsigned i=0;i<12;i+=2)words.push_back(static_cast<std::uint16_t>(lead[i]|(lead[i+1]<<8)));
+    const auto wide_offset=words.size();words.push_back(0);
+    // MultiByteTable：單位元組的 Unicode 值；前導位元組（後面沒有尾隨位元組時）對應 UniDefaultChar。
+    ucnv_setToUCallBack(converter.get(),UCNV_TO_U_CALLBACK_STOP,nullptr,nullptr,nullptr,&error);
+    for(unsigned byte=0;byte<256;++byte){
+        std::uint16_t value=uni_default;
+        if(!info.lead[byte]){
+            const char input=static_cast<char>(byte);const char* next=&input;error=U_ZERO_ERROR;ucnv_resetToUnicode(converter.get());
+            const auto decoded=ucnv_getNextUChar(converter.get(),&next,&input+1,&error);
+            if(U_SUCCESS(error) && decoded>=0 && decoded<=UINT16_MAX)value=static_cast<std::uint16_t>(decoded);
+        }
+        words.push_back(value);
+    }
+    words[5]=words[wide_offset+1+default_char];
+    words.push_back(0); // 沒有 OEM 字形表
+    if(dbcs && !tables->offsets.empty() && ranges){words.push_back(ranges);words.insert(words.end(),tables->offsets.begin(),tables->offsets.end());}
+    else words.push_back(0);
+    if(words.size()-wide_offset-1>UINT16_MAX)return slot;
+    words[wide_offset]=static_cast<std::uint16_t>(words.size()-wide_offset-1);
+    // WideCharTable：每個 BMP 碼元的編碼（含最佳對應，與 Windows 碼頁檔相同）；無法對應或代理碼元為 DefaultChar。
+    error=U_ZERO_ERROR;ucnv_setFallback(converter.get(),true);
+    ucnv_setFromUCallBack(converter.get(),UCNV_FROM_U_CALLBACK_STOP,nullptr,nullptr,nullptr,&error);
+    if(U_FAILURE(error))return slot;
+    auto bytes=nls_words_to_bytes(words);bytes.reserve(bytes.size()+(dbcs?131072:65536));
+    for(unsigned c=0;c<0x10000;++c){
+        std::uint16_t value=default_char;
+        if(c<0xd800 || c>0xdfff){
+            const UChar input=static_cast<UChar>(c);char output[8];error=U_ZERO_ERROR;ucnv_resetFromUnicode(converter.get());
+            const auto count=ucnv_fromUChars(converter.get(),output,sizeof(output),&input,1,&error);
+            if(U_SUCCESS(error) || error==U_STRING_NOT_TERMINATED_WARNING){
+                if(count==1)value=static_cast<std::uint8_t>(output[0]);
+                else if(count==2 && dbcs)value=static_cast<std::uint16_t>((static_cast<std::uint8_t>(output[0])<<8)|static_cast<std::uint8_t>(output[1]));
+            }
+        }
+        bytes.push_back(static_cast<std::uint8_t>(value));if(dbcs)bytes.push_back(static_cast<std::uint8_t>(value>>8));
+    }
+    {
+        const auto at=words.size()*2+std::size_t{uni_default}*(dbcs?2U:1U);
+        const std::uint16_t trans=dbcs?static_cast<std::uint16_t>(bytes[at]|(bytes[at+1]<<8)):bytes[at];
+        bytes[12]=static_cast<std::uint8_t>(trans);bytes[13]=static_cast<std::uint8_t>(trans>>8);
+    }
+    slot=std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes));
+    return slot;
+}
+std::shared_ptr<const std::vector<std::uint8_t>> windows_nls_casemap_file(){
+    // l_intl.nls：[版本 1][大寫表 WORD 數+1][大寫表][小寫表 WORD 數+1][小寫表]。每個表是三層查表：
+    // table[table[table[c>>8]+((c>>4)&15)]+(c&15)] 為 c 的位移量（模 65536），第一層 256 項，第二、三層每塊 16 項並共用相同內容的塊。
+    static const auto file=[]{
+        const auto compress=[](bool upper){
+            std::vector<std::array<std::uint16_t,16>> leaves,middles;std::map<std::array<std::uint16_t,16>,std::uint16_t> leaf_index,middle_index;
+            std::array<std::uint16_t,256> first{};
+            for(unsigned high=0;high<256;++high){
+                std::array<std::uint16_t,16> middle{};
+                for(unsigned mid=0;mid<16;++mid){
+                    std::array<std::uint16_t,16> leaf{};
+                    for(unsigned low=0;low<16;++low){
+                        const auto c=static_cast<char16_t>((high<<8)|(mid<<4)|low);
+                        leaf[low]=static_cast<std::uint16_t>(unicode_case_unit(c,upper)-c);
+                    }
+                    const auto [at,added]=leaf_index.emplace(leaf,static_cast<std::uint16_t>(leaves.size()));if(added)leaves.push_back(leaf);
+                    middle[mid]=at->second;
+                }
+                const auto [at,added]=middle_index.emplace(middle,static_cast<std::uint16_t>(middles.size()));if(added)middles.push_back(middle);
+                first[high]=at->second;
+            }
+            // 位移以 WORD 計、相對表格起點：第一層之後依序放第二層與第三層的塊。
+            std::vector<std::uint16_t> table;const auto middle_base=256U,leaf_base=256U+16U*static_cast<unsigned>(middles.size());
+            for(const auto index:first)table.push_back(static_cast<std::uint16_t>(middle_base+16U*index));
+            for(const auto& middle:middles)for(const auto index:middle)table.push_back(static_cast<std::uint16_t>(leaf_base+16U*index));
+            for(const auto& leaf:leaves)table.insert(table.end(),leaf.begin(),leaf.end());
+            return table;
+        };
+        const auto upper=compress(true),lower=compress(false);
+        // 位移是 16 位元：表格超過 65535 個 WORD 時無法表示（實際只有數千個 WORD）。
+        if(upper.size()>=UINT16_MAX || lower.size()>=UINT16_MAX)return std::shared_ptr<const std::vector<std::uint8_t>>{};
+        std::vector<std::uint16_t> words{1,static_cast<std::uint16_t>(upper.size()+1)};words.insert(words.end(),upper.begin(),upper.end());
+        words.push_back(static_cast<std::uint16_t>(lower.size()+1));words.insert(words.end(),lower.begin(),lower.end());
+        return std::make_shared<const std::vector<std::uint8_t>>(nls_words_to_bytes(words));
+    }();
+    return file;
+}
 // 呼叫端以暫存副本解析混合語系；全部分類有效後才發布。
 bool windows_crt_select_categories(CrtLocaleObject& replacement,unsigned category,std::u16string_view text){
     if(category>=replacement.categories.size())return false;
@@ -800,7 +915,14 @@ std::optional<std::uint32_t> windows_resolved_locale_id(std::uint32_t id){
     if(const auto locale=numbered(id))return locale->id;
     return {};
 }
+std::optional<std::vector<std::uint8_t>> windows_nls_sort_key(std::u16string text,std::uint32_t id,std::uint32_t flags){
+    const auto locale=numbered(id);if(!locale)return {};
+    return collation_key(std::move(text),*locale,flags);
+}
 std::uint16_t windows_nls_character_type(char16_t value,unsigned type){return static_cast<std::uint16_t>(character_type(value,type));}
+std::optional<std::u16string> windows_locale_name_of(std::uint32_t id){
+    const auto locale=numbered(id);if(!locale)return {};return std::u16string(locale->name);
+}
 std::optional<CrtLocaleCategory> windows_crt_locale_id(std::uint32_t id){
     if(!id)return CrtLocaleCategory{};
     const auto locale=numbered(id);if(!locale)return {};
@@ -1043,6 +1165,12 @@ std::span<const WindowsServiceDescriptor> locale_service_descriptors(){
         {"kernel32.dll","EnumDateFormatsA",3},{"kernel32.dll","EnumDateFormatsW",3},{"kernel32.dll","EnumDateFormatsExA",3},{"kernel32.dll","EnumDateFormatsExW",3},
         {"kernel32.dll","EnumDateFormatsExEx",4},{"kernel32.dll","EnumTimeFormatsA",3},{"kernel32.dll","EnumTimeFormatsW",3},{"kernel32.dll","EnumTimeFormatsEx",4},
         {"kernel32.dll","EnumSystemCodePagesA",2},{"kernel32.dll","EnumSystemCodePagesW",2},{"kernel32.dll","EnumUILanguagesA",3},{"kernel32.dll","EnumUILanguagesW",3},
+        // kernelbase 的內部列舉（kernelbase 由 kernel32 承接，同一入口兩邊都匯出）：引數位置與 W 版相同，最後附 unicode／Ex／ExEx 旗標（及 ExEx 的 lParam）。
+        // narrow 遮罩涵蓋 LCID／CALID／旗標與 BOOL（x64 的 32 位元引數高位元未定義），回呼指標與 LPARAM 不截斷。
+        {"kernel32.dll","Internal_EnumCalendarInfo",8,0,0,0x7e},{"kernel32.dll","Internal_EnumDateFormats",7,0,0,0x3e},{"kernel32.dll","Internal_EnumTimeFormats",6,0,0,0x1e},
+        {"kernel32.dll","Internal_EnumSystemCodePages",3,0,0,0x6},{"kernel32.dll","Internal_EnumUILanguages",4,0,0,0xa},
+        {"kernel32.dll","Internal_EnumSystemLanguageGroups",4,0,0,0xa},{"kernel32.dll","Internal_EnumLanguageGroupLocales",5,0,0,0x16},
+        {"kernel32.dll","NlsValidateLocale",2,0,0,0x2},{"kernel32.dll","KernelBaseGetGlobalData",0},
         {"kernel32.dll","FindNLSString",7},{"kernel32.dll","FindNLSStringEx",10},{"kernel32.dll","FindStringOrdinal",6},
         {"kernel32.dll","GetNLSVersion",3},{"kernel32.dll","GetNLSVersionEx",3},{"kernel32.dll","IsValidNLSVersion",3},{"kernel32.dll","IsNLSDefinedString",5},
         {"kernel32.dll","InvalidateNLSCache",0},{"kernel32.dll","IdnToNameprepUnicode",5},{"normaliz.dll","IdnToNameprepUnicode",5},
@@ -2309,11 +2437,40 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
             }return finish(0);
         }catch(const std::invalid_argument&){return finish(mismatch);}catch(const std::range_error&){return finish(overflow);}catch(const std::bad_alloc&){return finish(nomemory);}
     }
+    if(name=="KernelBaseGetGlobalData"){
+        // kernelbase 內部全域資料的位址；本實作不在其中保存狀態，提供程序內固定、清零的區塊供 kernel32 內部呼叫端取用。
+        if(!windows_locale_)windows_locale_=std::make_shared<WindowsLocaleState>();
+        auto& block=windows_locale_->kernelbase_global_data;
+        if(!block){const auto size=x86_?0x200U:0x400U;block=allocate_heap(memory,size);if(!block)return finish(0);memory.fill(GuestAddress{block},0,size);}
+        arg.return_to(state,block);return std::nullopt;
+    }
     if(locales().empty())return fail(50);
+    if(name=="NlsValidateLocale"){
+        // (LCID* lcid, ULONG flags)：解析 LOCALE_USER_DEFAULT／SYSTEM_DEFAULT 等預設值並寫回 *lcid，回傳該地區設定的常駐資料區塊；
+        // 無效時回傳 NULL。LOCALE_NEUTRAL 與 LOCALE_CUSTOM_* 視為使用者預設；中性語言除非帶 LOCALE_ALLOW_NEUTRAL_NAMES（0x08000000）
+        // 否則換成該語言的預設特定地區。區塊內容：DWORD LCID、DWORD 保留、以 NUL 結尾的 UTF-16 地區名稱（只供 kernel32 內部呼叫端使用）。
+        if(!arg(0)){arg.return_to(state,0);return std::nullopt;}
+        auto requested_id=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(0)},32));
+        if(!requested_id || requested_id==0xc00 || requested_id==0x1000 || requested_id==0x1400)requested_id=0x400;
+        auto locale=numbered(requested_id);
+        if(locale && locale->neutral && !(static_cast<std::uint32_t>(arg(1))&0x08000000U))locale=specific(*locale);
+        if(!locale){arg.return_to(state,0);return std::nullopt;}
+        if(!windows_locale_)windows_locale_=std::make_shared<WindowsLocaleState>();
+        auto& block=windows_locale_->nls_locale_blocks[locale->id];
+        if(!block){
+            auto text=utf16_bytes(locale->name);std::vector<std::uint8_t> data(8);
+            for(unsigned i=0;i<4;++i)data[i]=static_cast<std::uint8_t>(locale->id>>(8*i));data.insert(data.end(),text.begin(),text.end());
+            block=allocate_heap(memory,data.size());if(!block){windows_locale_->nls_locale_blocks.erase(locale->id);last_error_=8;arg.return_to(state,0);return std::nullopt;}
+            memory.write(GuestAddress{block},data);
+        }
+        memory.store(GuestAddress{arg(0)},32,locale->id);arg.return_to(state,block);return std::nullopt;
+    }
     const auto requested=[&](){return requested_locale_name(memory,arg(0)==(x86_?UINT32_MAX:UINT64_MAX)?0:arg(0));};
-    if(name.starts_with("GetCalendarInfo") || name.starts_with("EnumCalendarInfo") || name.starts_with("SetCalendarInfo")){
+    if(name.starts_with("GetCalendarInfo") || name.starts_with("EnumCalendarInfo") || name.starts_with("SetCalendarInfo") || name=="Internal_EnumCalendarInfo"){
         try{
-            const bool enumeration=name.starts_with("Enum"),setting=name.starts_with("Set"),wide=!name.ends_with('A');
+            // Internal_EnumCalendarInfo(proc, lcid, calid, caltype, unicode, ex, exex, lParam)：前四個引數與 EnumCalendarInfoW 相同。
+            const bool internal=name=="Internal_EnumCalendarInfo";
+            const bool enumeration=internal || name.starts_with("Enum"),setting=name.starts_with("Set"),wide=internal?arg(4)!=0:!name.ends_with('A');
             const bool named_locale=name=="GetCalendarInfoEx" || name=="EnumCalendarInfoExEx";
             const unsigned locale_arg=enumeration?1:0,calendar_arg=enumeration?2:1;
             const unsigned type_arg=enumeration?(named_locale?4:3):(named_locale?3:2);
@@ -2367,8 +2524,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
                 std::vector<std::pair<std::vector<std::uint8_t>,std::vector<std::uint64_t>>> items;
                 for(const auto id:calendar==UINT32_MAX?available:std::vector<std::uint32_t>{calendar}){
                     const auto info=information(*calendar_kind(id));if(!info)return fail(1004);
-                    std::vector<std::uint64_t> extra;if(name!="EnumCalendarInfoA" && name!="EnumCalendarInfoW")extra.push_back(id);
+                    std::vector<std::uint64_t> extra;if(internal?(arg(5) || arg(6)):(name!="EnumCalendarInfoA" && name!="EnumCalendarInfoW"))extra.push_back(id);
                     if(named_locale){extra.push_back(0);extra.push_back(arg(5));}
+                    else if(internal && arg(6)){extra.push_back(0);extra.push_back(arg(7));} // ExEx 回呼：(資訊, CALID, 保留 NULL, lParam)
                     items.emplace_back(wide?utf16_bytes(info->text):ansi_output(info->text+u'\0',encoding),std::move(extra));
                 }
                 return enumerate(arg(0),std::move(items),14);
@@ -2593,8 +2751,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
         return finish((flags==1 || flags==2) && group && group<=std::size(language_group_names) &&
                       (windows_nls_language_group_mask()&(1U<<(group-1))));
     }
-    if(name.starts_with("EnumSystemLanguageGroups") || name.starts_with("EnumLanguageGroupLocales")){
-        const bool groups=name.starts_with("EnumSystem"),wide=name.ends_with('W');
+    if(name.starts_with("EnumSystemLanguageGroups") || name.starts_with("EnumLanguageGroupLocales") ||
+       name=="Internal_EnumSystemLanguageGroups" || name=="Internal_EnumLanguageGroupLocales"){
+        // Internal_*：引數位置與 W 版相同，最後一個引數為 unicode 旗標。
+        const bool internal=name.starts_with("Internal_");
+        const bool groups=internal?name=="Internal_EnumSystemLanguageGroups":name.starts_with("EnumSystem");
+        const bool wide=internal?arg(groups?3:4)!=0:name.ends_with('W');
         const auto group=groups?0U:static_cast<std::uint32_t>(arg(1));
         auto flags=static_cast<std::uint32_t>(arg(groups?1:2));
         if(!arg(0) || (!groups && (!group || group>std::size(language_group_names))))return fail(87);
@@ -2729,9 +2891,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
         if(arg(6))memory.store(GuestAddress{arg(6)},32,static_cast<std::uint32_t>(found->second));
         last_error_=0;return finish(static_cast<std::uint32_t>(found->first));
     }
-    if(name.starts_with("EnumDateFormats") || name.starts_with("EnumTimeFormats")){
+    if(name.starts_with("EnumDateFormats") || name.starts_with("EnumTimeFormats") || name=="Internal_EnumDateFormats" || name=="Internal_EnumTimeFormats"){
         // 回呼引數：A／W 只有格式字串；DateFormatsEx 另帶曆法識別碼；DateFormatsExEx／TimeFormatsEx 另帶 lParam。
-        const bool date=name.starts_with("EnumDate"),named_locale=name=="EnumDateFormatsExEx" || name=="EnumTimeFormatsEx",ansi=name.ends_with('A');
+        // Internal_EnumDateFormats(proc, lcid, flags, unicode, ex, exex, lParam)、Internal_EnumTimeFormats(proc, lcid, flags, unicode, ex, lParam)：
+        // 前三個引數與 W 版相同，以 LCID 指定地區設定。
+        const bool internal=name.starts_with("Internal_");
+        const bool date=internal?name=="Internal_EnumDateFormats":name.starts_with("EnumDate"),named_locale=name=="EnumDateFormatsExEx" || name=="EnumTimeFormatsEx";
+        const bool ansi=internal?arg(3)==0:name.ends_with('A');
         if(!arg(0))return fail(87);
         const auto locale=named_locale?named(requested_locale_name(memory,arg(1))):numbered(static_cast<std::uint32_t>(arg(1)));if(!locale)return fail(87);
         const auto raw=static_cast<std::uint32_t>(arg(2));const auto flags=ansi?raw&~0x40000000U:raw;
@@ -2748,12 +2914,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
             format=calendar_information(*locale,*kind,type==0x1f?5U:type==0x20?6U:type==0x1006?0x2fU:0x38U,false);if(format){calendar=id;break;}
         }
         if(!format)format=locale_information(*locale,type,false);if(!format)return fail(1004);
-        std::vector<std::uint64_t> extra;if(name.starts_with("EnumDateFormatsEx"))extra.push_back(calendar);if(named_locale)extra.push_back(arg(3));
+        std::vector<std::uint64_t> extra;
+        if(internal){if(date){if(arg(4) || arg(5))extra.push_back(calendar);if(arg(5))extra.push_back(arg(6));}else if(arg(4))extra.push_back(arg(5));}
+        else {if(name.starts_with("EnumDateFormatsEx"))extra.push_back(calendar);if(named_locale)extra.push_back(arg(3));}
         std::vector<std::pair<std::vector<std::uint8_t>,std::vector<std::uint64_t>>> items;
         items.emplace_back(ansi?ansi_output(format->text+u'\0',ansi_encoding(*locale,(raw&0x40000000U)!=0)):utf16_bytes(format->text),std::move(extra));
         return enumerate(arg(0),std::move(items),8);
     }
-    if(name=="EnumSystemCodePagesA" || name=="EnumSystemCodePagesW"){
+    if(name=="EnumSystemCodePagesA" || name=="EnumSystemCodePagesW" || name=="Internal_EnumSystemCodePages"){
+        const bool wide=name=="Internal_EnumSystemCodePages"?arg(2)!=0:name.ends_with('W'); // Internal_*(proc, flags, unicode)
         // 與 IsValidCodePage 使用同一份碼頁支援判斷；CP_INSTALLED 與 CP_SUPPORTED 的集合相同。
         const auto flags=static_cast<std::uint32_t>(arg(1));if(flags!=1 && flags!=2)return fail(1004);if(!arg(0))return fail(87);
         memory.check(GuestAddress{arg(0)},1,Access::Execute);
@@ -2765,7 +2934,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
             57011,65000,65001};
         std::vector<std::pair<std::vector<std::uint8_t>,std::vector<std::uint64_t>>> items;
         for(const auto page:candidates)if(windows_nls_codepage(page)){const auto text=std::to_string(page);
-            items.emplace_back(name.ends_with('W')?utf16_bytes(utf8_to_utf16(text)):std::vector<std::uint8_t>(text.c_str(),text.c_str()+text.size()+1),std::vector<std::uint64_t>{});}
+            items.emplace_back(wide?utf16_bytes(utf8_to_utf16(text)):std::vector<std::uint8_t>(text.c_str(),text.c_str()+text.size()+1),std::vector<std::uint64_t>{});}
         return enumerate(arg(0),std::move(items),8);
     }
     // MUI 偏好 UI 語言：以 locale 名稱保存；MUI_LANGUAGE_ID（4）輸出四位十六進位 LANGID，否則輸出名稱。
@@ -2980,13 +3149,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
         auto id=static_cast<std::uint32_t>(arg(0));if(id==0x400 || id==0x800)id=0x409;
         const auto locale=numbered(id);if(!locale || locale->name.empty() || locale->neutral || thread==threads_.items.end())return fail(87);thread->second.locale=id;return finish(1);
     }
-    if(name=="EnumUILanguagesA" || name=="EnumUILanguagesW"){
+    if(name=="EnumUILanguagesA" || name=="EnumUILanguagesW" || name=="Internal_EnumUILanguages"){
+        const bool wide=name=="Internal_EnumUILanguages"?arg(3)!=0:name.ends_with('W'); // Internal_*(proc, flags, lParam, unicode)
         const auto flags=static_cast<std::uint32_t>(arg(1));if(!arg(0))return fail(87);if((flags&~0xacU) || (flags&0xc)==0xc)return fail(1004);
         memory.check(GuestAddress{arg(0)},1,Access::Execute);
         std::vector<std::pair<std::vector<std::uint8_t>,std::vector<std::uint64_t>>> items;
         for(const auto& language:mui_packages::packages){if(!(language.attributes&mui_packages::installed))continue;
             const std::u16string text((flags&8)?language.name:language.id);
-            items.emplace_back(name.ends_with('W')?utf16_bytes(text):ansi_output(text+u'\0',"UTF-8"),std::vector<std::uint64_t>{arg(2)});}
+            items.emplace_back(wide?utf16_bytes(text):ansi_output(text+u'\0',"UTF-8"),std::vector<std::uint64_t>{arg(2)});}
         return enumerate(arg(0),std::move(items),8);
     }
     if(name=="IdnToNameprepUnicode"){

@@ -7,6 +7,7 @@
 #include "x64arm/unicode.hpp"
 #include "x64arm/windows_guid.hpp"
 #include "x64arm/windows_system_paths.hpp"
+#include "x64arm/windows_default_environment.hpp"
 #include "automation_value.hpp"
 #include "x64arm/crypto.hpp"
 #include "image_file_metadata.hpp"
@@ -26,7 +27,7 @@ std::span<const WindowsServiceDescriptor> shell_service_descriptors() {
         {"shell32.dll","ShellExecuteExA",1},{"shell32.dll","ShellExecuteExW",1},
         {"shell32.dll","FindExecutableA",3},{"shell32.dll","FindExecutableW",3},
         {"shell32.dll","SHAppBarMessage",2},{"shell32.dll","SHOpenFolderAndSelectItems",4},{"shell32.dll","SHOpenWithDialog",2},
-        {"shell32.dll","SHChangeNotify",4},{"shell32.dll","SHGetPropertyStoreForWindow",3},
+        {"shell32.dll","SHChangeNotify",4},{"shell32.dll","SHGetPropertyStoreForWindow",3},{"shell32.dll","SHGetPropertyStoreFromParsingName",5,0,0,0x4},
         {"shell32.dll","SHAddToRecentDocs",2},
         {"shell32.dll","DllGetClassObject",3},{"shell32.dll","#128",3},{"shell32.dll","DllCanUnloadNow",0},
         {"ole32.dll","PropVariantClear",1},{"ole32.dll","PropVariantCopy",2},{"propsys.dll","InitPropVariantFromCLSID",2},{"propsys.dll","PSCreateMemoryPropertyStore",2},{"propsys.dll","VariantCompare",2},{"propsys.dll","PropVariantToStringAlloc",2},{"propsys.dll","PropVariantToString",3},
@@ -42,7 +43,14 @@ std::span<const WindowsServiceDescriptor> shell_service_descriptors() {
         {"internal-shell","IPropertyStore.GetCount",2},{"internal-shell","IPropertyStore.GetAt",3},{"internal-shell","IPropertyStore.GetValue",3},{"internal-shell","IPropertyStore.SetValue",3},{"internal-shell","IPropertyStore.Commit",1},
         {"shell32.dll","SHGetKnownFolderPath",4},{"shell32.dll","SHGetKnownFolderIDList",4},
         {"shell32.dll","#15",2},{"shell32.dll","#186",4,0,0,8},
-        {"shell32.dll","SHGetFolderPathA",5},{"shell32.dll","SHGetFolderPathW",5},{"shell32.dll","SHGetFolderPathAndSubDirA",6},{"shell32.dll","SHGetFolderPathAndSubDirW",6},{"shell32.dll","SHGetSettings",2},{"shell32.dll","SHGetSetSettings",3},{"shell32.dll","ReadCabinetState",2},{"shell32.dll","SHGetImageList",3},{"shell32.dll","SHGetNewLinkInfoA",5},{"shell32.dll","SHGetNewLinkInfoW",5},{"shell32.dll","SHGetSetFolderCustomSettings",3},{"shell32.dll","SHIsFileAvailableOffline",2},{"shell32.dll","ShellAboutA",4},{"shell32.dll","ShellAboutW",4},
+        {"shell32.dll","SHGetFolderPathA",5},{"shell32.dll","SHGetFolderPathW",5},
+        {"shell32.dll","SHSetFolderPathA",4},{"shell32.dll","SHSetFolderPathW",4},{"shell32.dll","SHSetKnownFolderPath",4},{"shell32.dll","SHGetFolderPathAndSubDirA",6},{"shell32.dll","SHGetFolderPathAndSubDirW",6},{"shell32.dll","SHGetSettings",2},{"shell32.dll","SHGetSetSettings",3},{"shell32.dll","ReadCabinetState",2},{"shell32.dll","WriteCabinetState",1},{"shell32.dll","SHGetImageList",3},{"shell32.dll","SHGetNewLinkInfoA",5},{"shell32.dll","SHGetNewLinkInfoW",5},{"shell32.dll","SHGetSetFolderCustomSettings",3},{"shell32.dll","SHIsFileAvailableOffline",2},{"shell32.dll","ShellAboutA",4},{"shell32.dll","ShellAboutW",4},
+        // shell_misc_dialogs.inc：重新啟動提示、變更圖示、拖放、最近文件通知、名稱輸入限制、搜尋。
+        {"shell32.dll","RestartDialog",3,0,0,0x4},{"shell32.dll","RestartDialogEx",4,0,0,0xc},{"shell32.dll","PickIconDlg",4,0,0,0x4},
+        {"shell32.dll","SHDoDragDrop",5,0,0,0x8},{"shell32.dll","SignalFileOpen",1},{"shell32.dll","SHLimitInputEdit",2},{"shell32.dll","SHFindFiles",2},
+        {"internal-shell-pick-icon","DialogProc",4,0,0,0x2},{"internal-shell-limit-input","SubclassProc",6,0,0,0x2},
+        {"internal-shell-drop-source","QueryInterface",3},{"internal-shell-drop-source","AddRef",1},{"internal-shell-drop-source","Release",1},
+        {"internal-shell-drop-source","QueryContinueDrag",3,0,0,0x6},{"internal-shell-drop-source","GiveFeedback",2,0,0,0x2},
         {"shell32.dll","OpenAs_RunDLL",4},{"shell32.dll","OpenAs_RunDLLA",4},{"shell32.dll","OpenAs_RunDLLW",4},{"internal-shell-about","DialogProc",4},{"shell32.dll","SHRestricted",1},
         {"shlwapi.dll","#266",4,0,0,1},{"shlwapi.dll","#271",3},{"shell32.dll","#244",2},
         {"shfolder.dll","SHGetFolderPathA",5},{"shfolder.dll","SHGetFolderPathW",5},
@@ -129,7 +137,31 @@ std::u16string known_folder(std::uint32_t id){
         default:return {};
     }
 }
+// 可重新導向的資料夾在 Explorer\User Shell Folders 的值名稱（common＝所有使用者，存於 HKLM）；沒有列出者為固定位置。
+struct ShellFolderValue {const char16_t* name;bool common;};
+std::optional<ShellFolderValue> shell_folder_value(std::uint32_t id){
+    switch(id){
+        case 0x10:return ShellFolderValue{u"Desktop",false};case 2:return ShellFolderValue{u"Programs",false};case 5:return ShellFolderValue{u"Personal",false};
+        case 6:return ShellFolderValue{u"Favorites",false};case 7:return ShellFolderValue{u"Startup",false};case 8:return ShellFolderValue{u"Recent",false};
+        case 9:return ShellFolderValue{u"SendTo",false};case 0xb:return ShellFolderValue{u"Start Menu",false};case 0xd:return ShellFolderValue{u"My Music",false};
+        case 0xe:return ShellFolderValue{u"My Video",false};case 0x13:return ShellFolderValue{u"NetHood",false};case 0x15:return ShellFolderValue{u"Templates",false};
+        case 0x1a:return ShellFolderValue{u"AppData",false};case 0x1b:return ShellFolderValue{u"PrintHood",false};case 0x1c:return ShellFolderValue{u"Local AppData",false};
+        case 0x20:return ShellFolderValue{u"Cache",false};case 0x21:return ShellFolderValue{u"Cookies",false};case 0x22:return ShellFolderValue{u"History",false};
+        case 0x27:return ShellFolderValue{u"My Pictures",false};case 0x30:return ShellFolderValue{u"Administrative Tools",false};case 0x3b:return ShellFolderValue{u"CD Burning",false};
+        case 0x100:return ShellFolderValue{u"{374DE290-123F-4565-9164-39C4925E467B}",false}; // Downloads
+        case 0x102:return ShellFolderValue{u"{4C5C32FF-BB9D-43b0-B5B4-2D72E54EAAA4}",false}; // SavedGames
+        case 0x16:return ShellFolderValue{u"Common Start Menu",true};case 0x17:return ShellFolderValue{u"Common Programs",true};case 0x18:return ShellFolderValue{u"Common Startup",true};
+        case 0x19:return ShellFolderValue{u"Common Desktop",true};case 0x1f:return ShellFolderValue{u"Common Favorites",true};case 0x23:return ShellFolderValue{u"Common AppData",true};
+        case 0x2d:return ShellFolderValue{u"Common Templates",true};case 0x2e:return ShellFolderValue{u"Common Documents",true};case 0x2f:return ShellFolderValue{u"Common Administrative Tools",true};
+        case 0x35:return ShellFolderValue{u"CommonMusic",true};case 0x36:return ShellFolderValue{u"CommonPictures",true};case 0x37:return ShellFolderValue{u"CommonVideo",true};
+        default:return std::nullopt;
+    }
+}
+std::uint32_t known_folder_id(const GuestMemory& memory,std::uint64_t address);
 std::u16string known_folder_guid(const GuestMemory& memory,std::uint64_t address){
+    const auto id=known_folder_id(memory,address);return id==UINT32_MAX?std::u16string{}:known_folder(id);
+}
+std::uint32_t known_folder_id(const GuestMemory& memory,std::uint64_t address){
     // 識別值來自 Microsoft KNOWNFOLDERID；路徑共用本沙箱既有 CSIDL 模型。
     static const std::map<std::array<std::uint8_t,16>,std::uint32_t> ids{
         {{0x81,0x6f,0x09,0xae,0x1d,0x33,0x4c,0x4d,0xad,0xc9,0xe3,0xe3,0xa9,0x4a,0x6b,0xc1},8}, // Recent
@@ -164,7 +196,7 @@ std::u16string known_folder_guid(const GuestMemory& memory,std::uint64_t address
         {{0xa2,0x76,0xdf,0xdf,0x2a,0xc8,0x63,0x4d,0x90,0x6a,0x56,0x44,0xac,0x45,0x73,0x85},259}, // Public
         {{0x72,0xd2,0x62,0x07,0x0a,0xc5,0xb0,0x4b,0xa3,0x82,0x69,0x7d,0xcd,0x72,0x9b,0x80},260}, // UserProfiles
     };
-    std::array<std::uint8_t,16> guid{};memory.read(GuestAddress{address},guid);const auto found=ids.find(guid);return found==ids.end()?std::u16string{}:known_folder(found->second);
+    std::array<std::uint8_t,16> guid{};memory.read(GuestAddress{address},guid);const auto found=ids.find(guid);return found==ids.end()?UINT32_MAX:found->second;
 }
 void write_text(GuestMemory& memory,std::uint64_t address,const std::u16string& text,bool wide){
     if(wide)memory.write(GuestAddress{address},utf16_bytes(text));
@@ -173,6 +205,22 @@ void write_text(GuestMemory& memory,std::uint64_t address,const std::u16string& 
 
 }
 std::u16string WindowsServices::known_folder_path(const GuestMemory& memory,std::uint64_t address){return known_folder_guid(memory,address);}
+std::u16string WindowsServices::shell_folder_location(std::uint32_t id,bool current){
+    auto path=known_folder(id);if(path.empty() || !current)return path;
+    // CSIDL_DESKTOP（0）與 CSIDL_DESKTOPDIRECTORY（0x10）都是 FOLDERID_Desktop：讀取時共用同一個重新導向值。
+    const auto value=shell_folder_value(id==0?0x10U:id);if(!value)return path;
+    if(!registry_file_.empty() && !runtime_.network.external_io)return path; // 比較模式不讀持久登錄檔，使用預設位置
+    RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);if(transaction.error)return path;
+    // 與客體看到的登錄檢視相同（x86 程序的 HKLM\Software 依 WOW64 規則）；值名稱與機碼路徑以登錄的大小寫折疊比對。
+    const auto key=registry_view_path((value->common?std::u16string(1,char16_t{2}):registry_current_user_path())+u"\\software\\microsoft\\windows\\currentversion\\explorer\\user shell folders",registry_view(0,x86_));
+    const auto entry=runtime_.registry.keys.find(key);if(entry==runtime_.registry.keys.end())return path;
+    std::u16string name=value->name;for(auto& c:name)c=unicode_case_unit(c,false);
+    const auto found=entry->second.find(name);if(found==entry->second.end() || (found->second.type!=1 && found->second.type!=2))return path;
+    std::u16string text;for(std::size_t i=0;i+1<found->second.bytes.size();i+=2){const auto c=static_cast<char16_t>(found->second.bytes[i]|(unsigned{found->second.bytes[i+1]}<<8));if(!c)break;text.push_back(c);}
+    try{text=expand_guest_environment(text,runtime_.environment);}catch(const std::length_error&){return path;}
+    auto redirected=normalized(std::move(text));while(redirected.size()>3 && redirected.back()==u'\\')redirected.pop_back();
+    return redirected.empty() || redirected.size()>=32767?path:redirected; // 不是磁碟機絕對路徑時保留預設位置
+}
 std::uint64_t WindowsServices::shell_make_pidl(GuestMemory& memory,std::u16string path){return shell_encode_pidl(memory,u"",std::move(path),true);}
 std::uint64_t WindowsServices::shell_encode_pidl(GuestMemory& memory,std::u16string_view base,std::u16string path,bool absolute){
     if(path.empty() || path.size()>=260 || gui_.shell_pidls.size()>=8192)return 0;
@@ -280,6 +328,17 @@ std::uint32_t WindowsServices::finish_shell_delete(GuestMemory& memory,const Gui
     return finish(0);
 }
 #include "windows_shell_recent.inc"
+std::uint64_t WindowsServices::create_shell_property_store(GuestMemory& memory,GuiPropertyStore store){
+    const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
+    if(gui_.shell_property_stores.size()>=65536)return 0;
+    if(!gui_.shell_property_vtable){
+        constexpr std::array names{"QueryInterface","AddRef","Release","GetCount","GetAt","GetValue","SetValue","Commit"};
+        const auto table=runtime_allocate(memory,{},names.size()*unit);for(unsigned i=0;i<names.size();++i)memory.store(GuestAddress{table+i*unit},bits,resolve("internal-shell",std::string("IPropertyStore.")+names[i]).value);gui_.shell_property_vtable=table;
+    }
+    const auto object=allocate_heap(memory,unit);if(!object)return 0;memory.store(GuestAddress{object},bits,gui_.shell_property_vtable);
+    gui_.shell_property_stores.emplace(object,std::move(store));return object;
+}
+
 std::optional<std::uint32_t> WindowsServices::invoke_shell(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     if(service.symbol=="SHAddToRecentDocs")return invoke_recent_document(state,memory,service);
     if(service.symbol=="DllGetClassObject" || service.symbol=="#128" || service.symbol=="DllCanUnloadNow"){
@@ -321,6 +380,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell(GuestState& state,Gue
     }
 #include "windows_shell_about.inc"
 #include "windows_shell_misc.inc"
+#include "shell_misc_dialogs.inc"
     if(service.symbol=="SHAppBarMessage" || service.symbol=="SHOpenFolderAndSelectItems" || service.symbol=="SHOpenWithDialog")return invoke_shell_desktop(state,memory,service);
     if(service.symbol=="SHChangeNotify")return invoke_shell_notification(state,memory,service);
     if(service.symbol.starts_with("ShellExecute") || service.symbol.starts_with("FindExecutable"))return invoke_shell_execute(state,memory,service);
@@ -412,7 +472,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell(GuestState& state,Gue
         }catch(const MemoryFault&){result=0x80070057U;}catch(const std::bad_alloc&){result=0x8007000eU;}
         arg.return_to(state,result);return std::nullopt;
     }
-    if(symbol.starts_with("PropVariant") || symbol.starts_with("InitPropVariantFrom") || symbol.starts_with("InitVariantFrom") || symbol.starts_with("VariantTo") || symbol=="SHGetPropertyStoreForWindow" || symbol=="PSCreateMemoryPropertyStore" || symbol=="VariantCompare" || symbol.starts_with("IPropertyStore.") || symbol=="PropVariantClear" || symbol=="PropVariantCopy"){
+    if(symbol.starts_with("PropVariant") || symbol.starts_with("InitPropVariantFrom") || symbol.starts_with("InitVariantFrom") || symbol.starts_with("VariantTo") || symbol=="SHGetPropertyStoreForWindow" || symbol=="SHGetPropertyStoreFromParsingName" || symbol=="PSCreateMemoryPropertyStore" || symbol=="VariantCompare" || symbol.starts_with("IPropertyStore.") || symbol=="PropVariantClear" || symbol=="PropVariantCopy"){
         const auto bits=static_cast<std::uint8_t>(x86_?32:64);const unsigned unit=x86_?4:8,size=x86_?16:24;
         constexpr std::uint32_t pointer_error=0x80004003U,no_interface=0x80004002U;
         constexpr std::array<std::uint8_t,16> iid{0xeb,0x8e,0x6d,0x88,0xf2,0x8c,0x46,0x44,0x8d,0x02,0xcd,0xba,0x1d,0xbd,0xcf,0x99},unknown{0,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
@@ -631,18 +691,80 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell(GuestState& state,Gue
                 start_callbacks(state,memory,{{target.value,{arg(0),arg(1)}}},Continuation::ReturnCallback);
                 return std::nullopt;
             }
+            // PROPERTYKEY 的 map 鍵：GUID 16 位元組＋pid（小端）。
+            const auto property_key=[](const std::array<std::uint8_t,16>& format,std::uint32_t pid){
+                std::array<std::uint8_t,20> key{};std::copy(format.begin(),format.end(),key.begin());for(unsigned i=0;i<4;++i)key[16+i]=static_cast<std::uint8_t>(pid>>(8*i));return key;};
+            // {B725F130-47EF-101A-A5F1-02608C9EEBAC}：ItemTypeText 4、ItemNameDisplay 10、Size 12、FileAttributes 13、DateModified 14、DateCreated 15、DateAccessed 16。
+            constexpr std::array<std::uint8_t,16> storage_format{0x30,0xf1,0x25,0xb7,0xef,0x47,0x1a,0x10,0xa5,0xf1,0x02,0x60,0x8c,0x9e,0xeb,0xac};
+            // GPS_READWRITE 可寫回的鍵：建立、存取、修改時間（VT_FILETIME）與檔案屬性（VT_UI4），順序同 dirty 位元。
+            const std::array file_writable{property_key(storage_format,15),property_key(storage_format,16),property_key(storage_format,14),property_key(storage_format,13)};
+            const auto publish_store=[&](GuiPropertyStore store,std::uint64_t out)->std::optional<std::uint32_t>{
+                const auto object=create_shell_property_store(memory,std::move(store));if(!object)return finish(0x8007000eU);
+                memory.store(GuestAddress{out},bits,object);return finish(0);
+            };
             if(symbol=="SHGetPropertyStoreForWindow"){
                 if(!arg(2))return finish(pointer_error);memory.store(GuestAddress{arg(2)},bits,0);
                 if(!gui_.windows.contains(arg(0)))return finish(0x80070578U);
                 if(!arg(1))return finish(pointer_error);std::array<std::uint8_t,16> requested{};memory.read(GuestAddress{arg(1)},requested);
                 if(requested!=iid && requested!=unknown)return finish(no_interface);
-                if(gui_.shell_property_stores.size()>=65536)return finish(0x8007000eU);
-                if(!gui_.shell_property_vtable){
-                    constexpr std::array names{"QueryInterface","AddRef","Release","GetCount","GetAt","GetValue","SetValue","Commit"};
-                    const auto table=runtime_allocate(memory,{},names.size()*unit);for(unsigned i=0;i<names.size();++i)memory.store(GuestAddress{table+i*unit},bits,resolve("internal-shell",std::string("IPropertyStore.")+names[i]).value);gui_.shell_property_vtable=table;
+                GuiPropertyStore store;store.window=arg(0);return publish_store(std::move(store),arg(2));
+            }
+            if(symbol=="SHGetPropertyStoreFromParsingName"){
+                // (pszPath, pbc, GETPROPERTYSTOREFLAGS, riid, ppv)：檔案系統項目的屬性集（路徑解析與 SHCreateItemFromParsingName 相同，pbc 不使用）。
+                // GPS_TEMPORARY（4）為空白可寫的暫時屬性集，不寫回檔案；GPS_HANDLERPROPERTIESONLY（1）只含檔案格式屬性處理常式提供的屬性，
+                // 沙箱沒有格式處理常式所以為空；GPS_READWRITE（2）可寫回建立／存取／修改時間與檔案屬性，其他鍵 STG_E_ACCESSDENIED；其餘旗標下為唯讀。
+                const auto out=arg(4);if(!out)return finish(pointer_error);memory.store(GuestAddress{out},bits,0);
+                const auto flags=static_cast<std::uint32_t>(arg(2));
+                if(!arg(0) || !arg(3) || (flags&~gps_mask_valid))return finish(invalid_argument);
+                std::array<std::uint8_t,16> requested{};memory.read(GuestAddress{arg(3)},requested);if(requested!=iid && requested!=unknown)return finish(no_interface);
+                std::u16string path;
+                {
+                    auto raw=read_utf16(memory,GuestAddress{arg(0)},32767);
+                    // 與 SHCreateItemFromParsingName 的 canonical() 一致：空字串與磁碟相對路徑（"D:foo"、"D:"）為 E_INVALIDARG。
+                    if(raw.empty() || (raw.size()>=2 && raw[1]==u':' && (raw.size()==2 || (raw[2]!=u'\\' && raw[2]!=u'/'))))return finish(invalid_argument);
+                    try{path=normalized_windows_path(std::move(raw),runtime_.current_directory);}catch(const std::invalid_argument&){return finish(invalid_argument);}
                 }
-                const auto object=allocate_heap(memory,unit);if(!object)return finish(0x8007000eU);memory.store(GuestAddress{object},bits,gui_.shell_property_vtable);
-                GuiPropertyStore store;store.window=arg(0);gui_.shell_property_stores.emplace(object,std::move(store));memory.store(GuestAddress{arg(2)},bits,object);return finish(0);
+                const auto info=filesystem_.information(utf16_to_utf8(path));if(info.error)return finish(0x80070000U|(info.error&0xffffU));
+                GuiPropertyStore store;store.memory=true;
+                // GPS_EXTRINSICPROPERTIESONLY（0x800）／GPS_VOLATILEPROPERTIESONLY（0x2000）：沙箱沒有次要或揮發性屬性來源，與只要求處理常式屬性相同為空集合；
+                // GPS_MERGE（0x200）、GPS_EXTRINSICPROPERTIES（0x400）、GPS_VOLATILEPROPERTIES（0x1000）只表示另外加入這些來源，照預設屬性集處理。
+                const bool temporary=(flags&4U)!=0,handler_only=(flags&(1U|0x800U|0x2000U))!=0,writable=(flags&2U)!=0;
+                if(!temporary && !handler_only){
+                    const auto text_value=[](const std::u16string& text){GuiStoredVariant v;v.type=31;v.payload=utf16_bytes(text);return v;};
+                    const auto number=[](std::uint16_t type,std::uint64_t value,unsigned bytes){GuiStoredVariant v;v.type=type;for(unsigned i=0;i<bytes;++i)v.scalar[i]=static_cast<std::uint8_t>(value>>(8*i));return v;};
+                    constexpr std::array<std::uint8_t,16> file_name_format{0xe0,0x5a,0xcf,0x41,0x5a,0xf7,0x06,0x48,0xbd,0x87,0x59,0xc7,0xd9,0x24,0x8e,0xb9}; // FileName 100
+                    constexpr std::array<std::uint8_t,16> item_name_format{0x74,0xa0,0x8d,0x6b,0x5c,0x3b,0xbc,0x43,0x88,0x6f,0x0a,0x2c,0xdc,0xe0,0x0b,0x6f}; // ItemName 100
+                    constexpr std::array<std::uint8_t,16> path_format{0x4c,0x58,0xe0,0xe3,0x88,0xb7,0x5a,0x4a,0xbb,0x20,0x7f,0x5a,0x44,0xc9,0xac,0xdd}; // ItemFolderPathDisplay 6、ItemPathDisplay 7
+                    constexpr std::array<std::uint8_t,16> shell_details{0xa6,0x6a,0x63,0x28,0x3d,0x95,0xd2,0x11,0xb5,0xd6,0x00,0xc0,0x4f,0xd9,0x18,0xd0}; // ItemType 11、ParsingName 24、ParsingPath 30
+                    constexpr std::array<std::uint8_t,16> extension_format{0x3c,0x0a,0xf1,0xe4,0xe6,0x49,0x5d,0x40,0x82,0x88,0xa2,0x3b,0xd4,0xee,0xaa,0x6c}; // FileExtension 100
+                    const bool folder=(info.metadata.attributes&16U)!=0,root=path.size()==3 && path[1]==u':';
+                    const auto slash=path.find_last_of(u'\\');const auto leaf=root || slash==path.npos?path:path.substr(slash+1);
+                    auto& values=store.properties;
+                    values[property_key(storage_format,10)]=text_value(leaf);values[property_key(file_name_format,100)]=text_value(leaf);
+                    values[property_key(item_name_format,100)]=text_value(leaf);values[property_key(shell_details,24)]=text_value(leaf);
+                    values[property_key(shell_details,30)]=text_value(path);values[property_key(path_format,7)]=text_value(path);
+                    if(!root && slash!=path.npos){auto parent=path.substr(0,slash);if(parent.size()==2 && parent[1]==u':')parent+=u'\\';if(!parent.empty())values[property_key(path_format,6)]=text_value(parent);}
+                    if(!folder){
+                        const auto dot=leaf.find_last_of(u'.');
+                        if(dot!=leaf.npos && dot+1<leaf.size()){values[property_key(extension_format,100)]=text_value(leaf.substr(dot));values[property_key(shell_details,11)]=text_value(leaf.substr(dot));}
+                        values[property_key(storage_format,12)]=number(21,info.metadata.size,8);
+                    }else if(!root)values[property_key(shell_details,11)]=text_value(u"Directory");
+                    values[property_key(storage_format,13)]=number(19,info.metadata.attributes,4);
+                    values[property_key(storage_format,14)]=number(64,info.metadata.modified,8);
+                    values[property_key(storage_format,15)]=number(64,info.metadata.created,8);
+                    values[property_key(storage_format,16)]=number(64,info.metadata.accessed,8);
+                    // System.ItemTypeText 沿用 SHGetFileInfo(SHGFI_TYPENAME)；SHFILEINFOW 的 szTypeName 在 x86 532／x64 536。
+                    GuestScratch scratch(*this,memory,state);const unsigned info_size=x86_?692U:696U;const auto text=scratch.text(path);const auto file_info=scratch.allocate(info_size);
+                    if(text && file_info){
+                        memory.fill(GuestAddress{file_info},0,info_size);
+                        if(nested_service(state,memory,"shell32.dll","SHGetFileInfoW",{text,0,file_info,info_size,0x400})&(x86_?UINT32_MAX:UINT64_MAX)){
+                            auto type=read_utf16_counted(memory,GuestAddress{file_info+(x86_?532U:536U)},80);if(const auto end=type.find(u'\0');end!=type.npos)type.resize(end);
+                            if(!type.empty())values[property_key(storage_format,4)]=text_value(type);
+                        }
+                    }
+                }
+                if(!temporary){if(writable && !handler_only)store.file=path;else store.read_only=true;}
+                return publish_store(std::move(store),out);
             }
             const auto found=gui_.shell_property_stores.find(arg(0));if(found==gui_.shell_property_stores.end())throw HostCallFault("無效的視窗屬性 COM 介面");auto& object=found->second;
             if(symbol=="IPropertyStore.QueryInterface"){
@@ -654,13 +776,48 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell(GuestState& state,Gue
             if(symbol=="IPropertyStore.Release"){const auto refs=--object.references;if(!refs){gui_.shell_property_stores.erase(found);(void)free_heap(memory,arg(0),state);}return finish(refs);}
             const auto window=object.memory?gui_.windows.end():gui_.windows.find(object.window);if(!object.memory && window==gui_.windows.end())return finish(0x80070578U);
             auto& properties=object.memory?object.properties:window->second.shell_properties;
-            if(symbol=="IPropertyStore.Commit")return finish(0); // 視窗屬性在 SetValue 立即更新。
+            if(symbol=="IPropertyStore.Commit"){
+                // 視窗與記憶體屬性在 SetValue 立即更新；GPS_READWRITE 檔案屬性集把變更過的時間（SetFileTime）與屬性（SetFileAttributesW）寫回檔案。
+                if(object.file.empty() || !object.dirty)return finish(0);
+                const auto value_of=[&](unsigned index)->const GuiStoredVariant*{const auto it=properties.find(file_writable[index]);return it==properties.end()?nullptr:&it->second;};
+                const auto scalar_of=[](const GuiStoredVariant& v,unsigned bytes){std::uint64_t value=0;for(unsigned i=0;i<bytes;++i)value|=std::uint64_t{v.scalar[i]}<<(8*i);return value;};
+                GuestScratch scratch(*this,memory,state);const auto text=scratch.text(object.file);if(!text)return finish(0x8007000eU);
+                const auto commit_failed=[&](std::uint32_t fallback){const auto error=last_error_?last_error_:fallback;return finish(0x80070000U|(error&0xffffU));};
+                if(object.dirty&7U){
+                    const auto times=scratch.allocate(24);if(!times)return finish(0x8007000eU);std::array<std::uint64_t,3> slots{};
+                    for(unsigned i=0;i<3;++i)if(object.dirty&(1U<<i))if(const auto v=value_of(i)){memory.store(GuestAddress{times+8*i},64,scalar_of(*v,8));slots[i]=times+8*i;}
+                    // FILE_WRITE_ATTRIBUTES、共用讀寫刪除、OPEN_EXISTING、FILE_FLAG_BACKUP_SEMANTICS（資料夾也可開啟）。
+                    auto file=nested_service(state,memory,"kernel32.dll","CreateFileW",{text,0x100,7,0,3,0x02000000U,0});if(x86_)file&=UINT32_MAX;
+                    if(!file || file==(x86_?UINT32_MAX:UINT64_MAX))return commit_failed(5);
+                    const bool ok=(nested_service(state,memory,"kernel32.dll","SetFileTime",{file,slots[0],slots[1],slots[2]})&UINT32_MAX)!=0;const auto error=last_error_;
+                    (void)nested_service(state,memory,"kernel32.dll","CloseHandle",{file});last_error_=error;
+                    if(!ok)return commit_failed(5);
+                    object.dirty&=static_cast<std::uint8_t>(~7U);
+                }
+                if(object.dirty&8U){
+                    if(const auto v=value_of(3)){
+                        // SetFileAttributesW 可設定的屬性：唯讀、隱藏、系統、封存、一般、暫存、離線、不編製索引。
+                        auto attributes=static_cast<std::uint32_t>(scalar_of(*v,4))&(0x1U|0x2U|0x4U|0x20U|0x80U|0x100U|0x1000U|0x2000U);if(!attributes)attributes=0x80U;
+                        if(!(nested_service(state,memory,"kernel32.dll","SetFileAttributesW",{text,attributes})&UINT32_MAX))return commit_failed(5);
+                    }
+                    object.dirty&=static_cast<std::uint8_t>(~8U);
+                }
+                return finish(0);
+            }
             if(!arg(1) && symbol!="IPropertyStore.GetAt")return finish(pointer_error);
             if(symbol=="IPropertyStore.GetCount"){memory.store(GuestAddress{arg(1)},32,properties.size());return finish(0);}
             if(!arg(2))return finish(pointer_error);
             if(symbol=="IPropertyStore.GetAt"){if(arg(1)>=properties.size())return finish(invalid_argument);auto it=properties.begin();std::advance(it,arg(1));memory.write(GuestAddress{arg(2)},it->first);return finish(0);}
             std::array<std::uint8_t,20> key{};memory.read(GuestAddress{arg(1)},key);
             if(symbol=="IPropertyStore.GetValue"){const auto value=properties.find(key);write_variant(arg(2),value==properties.end()?GuiStoredVariant{}:value->second);return finish(0);}
+            // 唯讀檔案屬性集拒絕寫入；GPS_READWRITE 屬性集只接受可寫回的鍵，型別須為 VT_FILETIME（時間）或 VT_UI4（屬性），Commit 時才寫入檔案。
+            if(object.read_only)return finish(0x80030005U);
+            if(!object.file.empty()){
+                unsigned bit=4;for(unsigned i=0;i<4;++i)if(key==file_writable[i])bit=i;
+                if(bit==4)return finish(0x80030005U);
+                const auto changed=read_variant(arg(2));if(changed.type!=(bit==3?19U:64U))return finish(invalid_argument);
+                properties[key]=changed;object.dirty|=static_cast<std::uint8_t>(1U<<bit);return finish(0);
+            }
             const auto value=read_variant(arg(2));if(!value.type)properties.erase(key);else {if(properties.size()>=4096 && !properties.contains(key))return finish(0x8007000eU);properties[key]=value;}return finish(0);
         }catch(const std::bad_alloc&){return finish(0x8007000eU);}
         catch(const std::invalid_argument&){return finish((symbol.starts_with("PropVariantToString") || symbol=="VariantToString")?automation::mismatch:not_implemented);}
@@ -909,8 +1066,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell(GuestState& state,Gue
         }
     }else if(symbol=="SHGetSpecialFolderLocation" || symbol=="SHGetFolderLocation" || symbol=="SHCloneSpecialIDList"){
         const bool clone=symbol=="SHCloneSpecialIDList",extended=symbol=="SHGetFolderLocation";const auto output=arg(extended?4:2);
-        const auto flags=static_cast<std::uint32_t>(arg(1))|(clone && arg(2)?0x8000U:0U);const auto path=known_folder(flags&0xff);
-        if((!clone && !output) || (flags&~0xc8ffU) || (extended && arg(3)))result=invalid_argument;
+        const auto flags=static_cast<std::uint32_t>(arg(1))|(clone && arg(2)?0x8000U:0U);const auto path=shell_folder_location(flags&0xff);
+        if((!clone && !output) || (flags&~0xf8ffU) || (extended && arg(3)))result=invalid_argument;
         else {
             if(!clone)memory.store(GuestAddress{output},x86_?32:64,0);std::uint32_t error=0;
             if(path.empty())result=not_implemented;
@@ -1044,9 +1201,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell(GuestState& state,Gue
         if(!arg(3))result=invalid_argument;
         else{
             memory.store(GuestAddress{arg(3)},x86_?32:64,0);
-            if(!arg(0) || (flags&~0x1d700U) || ((flags&0x200) && !(flags&0x400)))error=87;
+            // 接受文件列出的全部 KF_FLAG_*（0x100～0x80000 與 KF_FLAG_ALIAS_ONLY 0x80000000）；回傳的路徑一律是已展開的實際路徑，
+            // DONT_UNEXPAND、INIT、NO_ALIAS、套件／AppContainer 重新導向等旗標不改變結果。
+            if(!arg(0) || (flags&~0x800fff00U) || ((flags&0x200) && !(flags&0x400)))error=87;
             else if(arg(2))error=(arg(2)==UINT64_MAX || arg(2)==UINT32_MAX)?5U:50U;
-            const auto path=error?std::u16string{}:known_folder_guid(memory,arg(0));if(!error && path.empty())error=87;
+            // KF_FLAG_DEFAULT_PATH（0x400）：預設位置，不套用重新導向。
+            const auto id=error?UINT32_MAX:known_folder_id(memory,arg(0));const auto path=id==UINT32_MAX?std::u16string{}:shell_folder_location(id,!(flags&0x400U));if(!error && path.empty())error=87;
             if(!error && (flags&0x8000)){
                 for(std::size_t at=3;at<=path.size();++at)if(at==path.size() || path[at]==u'\\'){
                     const auto prefix=utf16_to_utf8(path.substr(0,at));const auto info=filesystem_.information(prefix);
@@ -1064,11 +1224,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell(GuestState& state,Gue
     }else if(symbol.starts_with("SHGetFolderPath") || symbol.starts_with("SHGetSpecialFolderPath")){
         // SHGetFolderPathAndSubDir：在資料夾後接相對子目錄 pszSubDir（可多層），CSIDL_FLAG_CREATE 時連子目錄一併建立；子目錄不可為絕對路徑。
         const bool special=symbol.starts_with("SHGetSpecial"),with_subdir=symbol.starts_with("SHGetFolderPathAndSubDir");const auto flags=static_cast<std::uint32_t>(arg(special?2:1));const auto output=arg(special?1:with_subdir?5:4);
-        const bool create=(flags&0x8000) || (special && arg(3));auto path=known_folder(flags&0xff);
+        const bool create=(flags&0x8000) || (special && arg(3));auto path=shell_folder_location(flags&0xff,special || arg(3)==0); // SHGFP_TYPE_DEFAULT（1）：預設位置
         if(output)memory.store(GuestAddress{output},wide?16:8,0);
         std::uint32_t error=0;
         const auto subdir=with_subdir?read(arg(4)):std::u16string{};
-        if(!output || (flags&~0xc8ffU) || (!special && (arg(2) || arg(3)>1)))error=87;
+        if(!output || (flags&~0xf8ffU) || (!special && (arg(2) || arg(3)>1)))error=87; // CSIDL_FLAG_CREATE／DONT_VERIFY／DONT_UNEXPAND／NO_ALIAS／PER_USER_INIT
         else if(subdir.size()>=248 || (!subdir.empty() && (subdir.front()==u'\\' || subdir.front()==u'/' || subdir.find(u':')!=subdir.npos)))error=87;
         else if(path.empty())error=50;
         else {
@@ -1087,6 +1247,51 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell(GuestState& state,Gue
             if(!error)write_text(memory,output,path,wide);
         }
         if(error)last_error_=error;result=special?(error?0:1):(error==50?not_implemented:hresult(error));
+    }else if(symbol.starts_with("SHSetFolderPath") || symbol=="SHSetKnownFolderPath"){
+        // SHSetFolderPath(csidl, hToken, dwFlags, pszPath)／SHSetKnownFolderPath(rfid, dwFlags, hToken, pszPath)：重新導向可移動的資料夾。
+        // 寫入 HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders（REG_EXPAND_SZ；設定檔下的路徑換成 %USERPROFILE%，
+        // CSIDL_FLAG_DONT_UNEXPAND／KF_FLAG_DONT_UNEXPAND（0x2000）時原樣保存）與 Shell Folders（REG_SZ 展開後路徑，供直接讀登錄的舊程式）；
+        // 之後 SHGetFolderPath（SHGFP_TYPE_CURRENT）、SHGetKnownFolderPath 與 SHGetSpecialFolderLocation 回傳新位置。與 Windows 相同，不建立或搬移資料夾。
+        // 限制：所有使用者的資料夾存於 HKLM，需要系統管理員，沙箱帳號未提升，回 E_ACCESSDENIED；固定位置（Windows、System、Program Files 等）回 E_INVALIDARG；
+        // 只接受目前使用者（hToken 為 NULL），預設使用者（-1）回 E_ACCESSDENIED，其他權杖回 E_NOTSUPPORTED（與 SHGetKnownFolderPath 相同）。
+        const bool known=symbol=="SHSetKnownFolderPath";
+        const auto token=arg(known?2:1);const auto flags=static_cast<std::uint32_t>(arg(known?1:2));
+        std::uint32_t id=UINT32_MAX;bool keep=false;
+        if(known){if(arg(0))id=known_folder_id(memory,arg(0));keep=(flags&0x2000U)!=0;}
+        else{const auto csidl=static_cast<std::uint32_t>(arg(0));keep=(csidl&0x2000U)!=0;if(!(csidl&~0x20ffU))id=csidl&0xffU;}
+        const auto value=id==UINT32_MAX?std::nullopt:shell_folder_value(id);
+        std::uint32_t status=0;
+        if((known?(flags&~0x2000U):flags) || !arg(3) || !value)status=invalid_argument;
+        else if(token)status=hresult(token==UINT64_MAX || token==UINT32_MAX?5U:50U);
+        else if(value->common)status=hresult(5);
+        else{
+            // 超過 32767 個字元（或上限內沒有 NUL）視為無效路徑：text 留空，回 E_INVALIDARG。
+            std::u16string text;
+            try{text=known?read_utf16(memory,GuestAddress{arg(3)},32767):(wide?read_utf16(memory,GuestAddress{arg(3)},32767):ansi_to_utf16_lossy(read_ansi(memory,arg(3),32767)));}
+            catch(const std::invalid_argument&){text.clear();}
+            catch(const HostCallFault&){text.clear();}
+            std::u16string expanded;
+            try{expanded=normalized(expand_guest_environment(text,runtime_.environment));}catch(const std::length_error&){}
+            while(expanded.size()>3 && expanded.back()==u'\\')expanded.pop_back();
+            if(text.empty() || expanded.empty() || expanded.size()>=32767)status=invalid_argument;
+            else{
+                std::u16string stored=keep?text:expanded;
+                if(!keep)if(const auto profile=runtime_.environment.find(u"USERPROFILE");profile!=runtime_.environment.end() && !profile->second.second.empty() &&
+                    within(expanded,profile->second.second))stored=u"%USERPROFILE%"+expanded.substr(profile->second.second.size());
+                GuestScratch scratch(*this,memory,state);
+                const auto key=scratch.text(u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders");
+                const auto legacy=scratch.text(u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders");
+                const auto name=scratch.text(value->name),stored_text=scratch.text(stored),plain_text=scratch.text(expanded);
+                if(!key || !legacy || !name || !stored_text || !plain_text)status=0x8007000eU;
+                else{
+                    const auto root=x86_?0x80000001ULL:0xffffffff80000001ULL;
+                    auto error=static_cast<std::uint32_t>(nested_service(state,memory,"advapi32.dll","RegSetKeyValueW",{root,key,name,2,stored_text,(stored.size()+1)*2}));
+                    if(!error)error=static_cast<std::uint32_t>(nested_service(state,memory,"advapi32.dll","RegSetKeyValueW",{root,legacy,name,1,plain_text,(expanded.size()+1)*2}));
+                    status=hresult(error);
+                }
+            }
+        }
+        result=status;
     }else if(symbol.starts_with("SHBrowseForFolder")){
         const auto p=arg(0);if(!p){last_error_=87;arg.return_to(state,0);return std::nullopt;}
         // BROWSEINFO 的八個欄位各從一個指標槽開始；ulFlags 與 iImage 在兩種 ABI 都是 DWORD。

@@ -432,7 +432,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& stat
         // 拆除已轉譯的串流（音訊輸出或內部影片裝置）：圖表銷毀，或串流依賴的來源／轉譯濾鏡被移除時共用。
         const auto release_stream=[&](DirectShowGraph& graph){
             if(graph.buffer){std::lock_guard lock(graph.buffer->mutex);graph.buffer->playing=false;}
-            graph.output.reset();graph.buffer.reset();
+            audio::retire_output(std::move(graph.output));graph.buffer.reset();
             if(graph.video){auto& bridge=mci_state();if(auto device=bridge.videos.find(graph.video);device!=bridge.videos.end()){device->second->stop(runtime_.clock_ticks);bridge.videos.erase(device);}}
             graph.video=0;graph.video_width=graph.video_height=0;graph.frame_time=0;
             graph.frames=0;graph.rate=0;graph.duration=0;graph.file.clear();graph.stream_source=0;graph.completed=false;graph.stop.reset();};

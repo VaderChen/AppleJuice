@@ -328,7 +328,10 @@ std::span<const WindowsServiceDescriptor> shell_icon_service_descriptors(){
         {"shell32.dll","Shell_GetCachedImageIndexA",3,0,0,0x6},{"shell32.dll","Shell_GetCachedImageIndexW",3,0,0,0x6},
         {"shell32.dll","SHUpdateImageA",4,0,0,0xe},{"shell32.dll","SHUpdateImageW",4,0,0,0xe},{"shell32.dll","SHHandleUpdateImage",1},
         {"shell32.dll","SHGetIconOverlayIndexA",2,0,0,0x2},{"shell32.dll","SHGetIconOverlayIndexW",2,0,0,0x2},{"shell32.dll","SHLoadNonloadedIconOverlayIdentifiers",0},
-        {"shell32.dll","SHCreateFileExtractIconW",4,0,0,0x2},
+        {"shell32.dll","SHCreateFileExtractIconW",4,0,0,0x2},{"shell32.dll","SHCreateDefaultExtractIcon",2},
+        {"internal-default-extract-icon","QueryInterface",3},{"internal-default-extract-icon","AddRef",1},{"internal-default-extract-icon","Release",1},
+        {"internal-default-extract-icon","SetFlags",2,0,0,0x2},{"internal-default-extract-icon","SetKey",2},{"internal-default-extract-icon","SetNormalIcon",3,0,0,0x4},
+        {"internal-default-extract-icon","SetOpenIcon",3,0,0,0x4},{"internal-default-extract-icon","SetShortcutIcon",3,0,0,0x4},{"internal-default-extract-icon","SetDefaultIcon",3,0,0,0x4},
         {"internal-extract-icon","QueryInterface",3},{"internal-extract-icon","AddRef",1},{"internal-extract-icon","Release",1},
         {"internal-extract-icon","GetIconLocation",6,0,0,0xa},{"internal-extract-icon","Extract",6,0,0,0x24},
     };return table;
@@ -441,22 +444,89 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell_icons(GuestState& sta
             const auto text=temporary.text(file);if(!text)return done(UINT32_MAX);
             return done(nested_service(state,memory,"shell32.dll","Shell_GetCachedImageIndexW",{text,field(2),field(10)})&UINT32_MAX);
         }
+        // 方法表：每個家族只建一次，依描述表順序。
+        const auto vtable=[&](std::string_view family,std::uint64_t& cached)->std::uint64_t{
+            if(cached)return cached;std::vector<std::uint64_t> entries;
+            for(const auto& entry:shell_icon_service_descriptors())if(entry.family==family)entries.push_back(resolve(entry.family,entry.symbol).value);
+            const auto table=runtime_allocate(memory,{},entries.size()*unit);if(!table)return 0;
+            for(std::size_t i=0;i<entries.size();++i)memory.store(GuestAddress{table+unit*i},bits,entries[i]);cached=table;return table;};
+        constexpr std::array<std::uint8_t,16> default_init_iid{0x7d,0xd1,0xde,0x41,0xb3,0xd6,0x61,0x42,0x99,0x7d,0x88,0xc6,0x0e,0x4b,0x1d,0x58}; // IDefaultExtractIconInit
         if(name=="SHCreateFileExtractIconW"){
             // (檔案, FILE_ATTRIBUTE_*, riid, ppv)：不要求檔案存在，依名稱與屬性決定圖示。
             if(!arg(3))return done(0x80004003U);memory.store(GuestAddress{arg(3)},bits,0);if(!arg(0) || !arg(2))return done(0x80070057U);
             std::array<std::uint8_t,16> iid{};memory.read(GuestAddress{arg(2)},iid);if(iid!=unknown && iid!=extract_iid)return done(0x80004002U);
             if(gui_.shell_extract_icons.size()>=4096)return done(0x8007000eU);
-            if(!gui_.shell_extract_icon_vtable){const auto table=runtime_allocate(memory,{},5*unit);unsigned i=0;
-                for(const auto& entry:shell_icon_service_descriptors())if(entry.family=="internal-extract-icon")memory.store(GuestAddress{table+unit*i++},bits,resolve(entry.family,entry.symbol).value);gui_.shell_extract_icon_vtable=table;}
-            const auto object=allocate_heap(memory,unit);if(!object)return done(0x8007000eU);memory.store(GuestAddress{object},bits,gui_.shell_extract_icon_vtable);
+            const auto table=vtable("internal-extract-icon",gui_.shell_extract_icon_vtable);if(!table)return done(0x8007000eU);
+            const auto object=allocate_heap(memory,unit);if(!object)return done(0x8007000eU);memory.store(GuestAddress{object},bits,table);
             gui_.shell_extract_icons.emplace(object,GuiState::ShellExtractIcon{read(arg(0)),d(1)});memory.store(GuestAddress{arg(3)},bits,object);return done(0);
         }
+        if(name=="SHCreateDefaultExtractIcon"){
+            // (riid, ppv)：IDefaultExtractIconInit 物件，設定圖示後以同一物件的 IExtractIconW 提供位置（命名空間擴充用的預設圖示擷取器）。
+            if(!arg(1))return done(0x80004003U);memory.store(GuestAddress{arg(1)},bits,0);if(!arg(0))return done(0x80070057U);
+            std::array<std::uint8_t,16> iid{};memory.read(GuestAddress{arg(0)},iid);if(iid!=unknown && iid!=extract_iid && iid!=default_init_iid)return done(0x80004002U);
+            if(gui_.shell_extract_icons.size()>=4096)return done(0x8007000eU);
+            const auto init_table=vtable("internal-default-extract-icon",gui_.shell_default_extract_icon_vtable),extract_table=vtable("internal-extract-icon",gui_.shell_extract_icon_vtable);
+            if(!init_table || !extract_table)return done(0x8007000eU);
+            const auto object=allocate_heap(memory,2*unit);if(!object)return done(0x8007000eU);
+            memory.store(GuestAddress{object},bits,init_table);memory.store(GuestAddress{object+unit},bits,extract_table);
+            GuiState::ShellExtractIcon value;value.configurable=true;gui_.shell_extract_icons.emplace(object,std::move(value));
+            memory.store(GuestAddress{arg(1)},bits,iid==extract_iid?object+unit:object);return done(0);
+        }
+        // 由介面指標找物件：一般物件為其位址；可設定物件的 IExtractIconW 在位址＋一個指標。
+        const auto lookup=[&](std::uint64_t pointer,bool extract)->std::pair<std::uint64_t,GuiState::ShellExtractIcon*>{
+            if(const auto found=gui_.shell_extract_icons.find(pointer);found!=gui_.shell_extract_icons.end() && (!found->second.configurable || !extract))return {pointer,&found->second};
+            if(extract && pointer>=unit)if(const auto found=gui_.shell_extract_icons.find(pointer-unit);found!=gui_.shell_extract_icons.end() && found->second.configurable)return {pointer-unit,&found->second};
+            return {0,nullptr};};
+        // 共用的 IUnknown：可設定物件的 IUnknown 與 IDefaultExtractIconInit 為物件位址，IExtractIconW 為位址＋一個指標。
+        const auto unknown_method=[&](std::uint64_t base,GuiState::ShellExtractIcon& object)->std::optional<std::uint64_t>{
+            if(name=="AddRef")return ++object.references;
+            if(name=="Release"){if(--object.references)return object.references;gui_.shell_extract_icons.erase(base);(void)free_heap(memory,base,state);return 0;}
+            if(name=="QueryInterface"){if(!arg(2))return 0x80004003U;memory.store(GuestAddress{arg(2)},bits,0);if(!arg(1))return 0x80004003U;
+                std::array<std::uint8_t,16> iid{};memory.read(GuestAddress{arg(1)},iid);
+                std::uint64_t pointer=0;
+                if(!object.configurable){if(iid==unknown || iid==extract_iid)pointer=base;}
+                else if(iid==unknown || iid==default_init_iid)pointer=base;else if(iid==extract_iid)pointer=base+unit;
+                if(!pointer)return 0x80004002U;++object.references;memory.store(GuestAddress{arg(2)},bits,pointer);return 0;}
+            return std::nullopt;};
+        if(service.family=="internal-default-extract-icon"){
+            const auto [base,found]=lookup(arg(0),false);if(!found || !found->configurable)return done(0x80010108U);auto& object=*found;
+            if(const auto result=unknown_method(base,object))return done(*result);
+            if(name=="SetFlags"){object.flags=d(1);return done(0);}
+            try{
+                if(name=="SetKey"){
+                    // (HKEY)：讀取該機碼的 DefaultIcon 預設值（"路徑,索引"，REG_EXPAND_SZ 會展開）；機碼沒有這個值時不使用。NULL 清除。
+                    object.icons[3].reset();if(!arg(1))return done(0);
+                    GuestScratch temporary(*this,memory,state);const auto field=temporary.text(u"DefaultIcon"),buffer=temporary.allocate(2*1024),size=temporary.allocate(4);
+                    if(!field || !buffer || !size)return done(0x8007000eU);memory.store(GuestAddress{size},32,2*1024);
+                    // RRF_RT_REG_SZ：REG_EXPAND_SZ 由 RegGetValueW 展開後以 REG_SZ 回傳（RRF_RT_REG_EXPAND_SZ 不搭配 RRF_NOEXPAND 是無效參數）。
+                    const auto status=static_cast<std::uint32_t>(nested_service(state,memory,"advapi32.dll","RegGetValueW",{arg(1),field,0,2,0,buffer,size}));
+                    if(status==6)return done(0x80070006U); // E_HANDLE：不是有效的登錄機碼
+                    if(!status){const auto text=read_utf16(memory,GuestAddress{buffer},1023);if(!text.empty())object.icons[3]=location(text,u"");}
+                    return done(0);
+                }
+                // SetNormalIcon／SetOpenIcon／SetShortcutIcon／SetDefaultIcon(pszFile, iIcon)：pszFile 為 NULL 時為 shell32.dll 的圖示，負索引為資源 ID。
+                const unsigned slot=name=="SetNormalIcon"?0U:name=="SetOpenIcon"?1U:name=="SetShortcutIcon"?2U:4U;
+                auto file=arg(1)?read_utf16(memory,GuestAddress{arg(1)},32767):std::u16string(u"C:\\Windows\\System32\\shell32.dll");
+                object.icons[slot]=std::pair{std::move(file),static_cast<std::int32_t>(d(2))};return done(0);
+            }catch(const std::invalid_argument&){return done(0x80070057U);}
+        }
         if(service.family=="internal-extract-icon"){
-            const auto found=gui_.shell_extract_icons.find(arg(0));if(found==gui_.shell_extract_icons.end())return done(0x80010108U);auto& object=found->second;
-            if(name=="AddRef")return done(++object.references);
-            if(name=="Release"){if(--object.references)return done(object.references);gui_.shell_extract_icons.erase(found);(void)free_heap(memory,arg(0),state);return done(0);}
-            if(name=="QueryInterface"){if(!arg(2))return done(0x80004003U);memory.store(GuestAddress{arg(2)},bits,0);if(!arg(1))return done(0x80004003U);
-                std::array<std::uint8_t,16> iid{};memory.read(GuestAddress{arg(1)},iid);if(iid!=unknown && iid!=extract_iid)return done(0x80004002U);++object.references;memory.store(GuestAddress{arg(2)},bits,arg(0));return done(0);}
+            const auto [base,found]=lookup(arg(0),true);if(!found)return done(0x80010108U);auto& object=*found;
+            if(const auto result=unknown_method(base,object))return done(*result);
+            if(name=="GetIconLocation" && object.configurable){
+                // 依 uFlags 選擇：GIL_DEFAULTICON（0x40）取後備圖示（SetDefaultIcon，其次機碼 DefaultIcon、一般圖示）；GIL_FORSHORTCUT（0x80）取捷徑圖示
+                //（與開啟狀態無關，優先於 GIL_OPENICON）；GIL_OPENICON（1）取開啟圖示。沒有設定時依序退回一般、機碼 DefaultIcon、預設圖示；
+                // 都沒有時回 S_FALSE（由呼叫端使用預設圖示）。pwFlags 為 SetFlags 設定的 GIL_* 值。
+                if(!arg(2) || !d(3) || !arg(4) || !arg(5))return done(0x80070057U);
+                const auto request=d(1);std::optional<std::pair<std::u16string,std::int32_t>> chosen;
+                if(request&0x40U){for(const unsigned index:{4U,3U,0U})if(!chosen && object.icons[index])chosen=object.icons[index];}
+                else if((request&0x80U) && object.icons[2])chosen=object.icons[2];
+                else if((request&1U) && object.icons[1])chosen=object.icons[1];
+                for(const unsigned index:{0U,3U,4U})if(!chosen && object.icons[index])chosen=object.icons[index];
+                memory.store(GuestAddress{arg(5)},32,object.flags);
+                if(!chosen){memory.store(GuestAddress{arg(2)},16,0);memory.store(GuestAddress{arg(4)},32,0);return done(1);}
+                if(!write(arg(2),chosen->first,d(3)))return done(0x8007007aU);memory.store(GuestAddress{arg(4)},32,static_cast<std::uint32_t>(chosen->second));return done(0);
+            }
             if(name=="GetIconLocation"){
                 // (uFlags, 圖示檔 輸出, cch, 索引*, GIL_* 旗標*)
                 if(!arg(2) || !d(3) || !arg(4) || !arg(5))return done(0x80070057U);std::uint32_t flags=0;const auto [where,at]=icon_location(object.path,object.attributes,flags);

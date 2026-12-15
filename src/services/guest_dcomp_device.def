@@ -1,5 +1,7 @@
 LIBRARY applejuice-dcomp-device.dll
 EXPORTS
+    DCompositionAttachMouseDragToHwnd
+    DCompositionAttachMouseWheelToHwnd
     DCompositionCreateDevice
     DCompositionCreateDevice2
     DCompositionCreateDevice3

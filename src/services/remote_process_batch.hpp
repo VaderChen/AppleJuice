@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 
 namespace x64arm {
@@ -16,6 +17,8 @@ struct RemoteProcessBatchItem {
     std::uint64_t birth{};
     std::array<std::uint64_t, 5> values{};
     int descriptor{-1};
+    // 具名交換檔的代號（非 0 時不隨請求傳 descriptor，對方依 named_exchange_path 開啟同一個檔案，見下）。
+    std::uint64_t exchange{};
     // 回覆：error 為 0 時 values／mode／handle／type 是對方回覆的欄位。
     std::uint32_t error{}, type{};
     std::uint64_t handle{};
@@ -23,9 +26,21 @@ struct RemoteProcessBatchItem {
     std::uint64_t sequence{};
     bool sent{}, done{};
 };
+// 具名交換檔（12-14）：快照類請求（kind 14）原本把未連結的暫存檔以 SCM_RIGHTS 隨請求傳給對方。FH6 每輪約 300 次
+// 向 9 個 Steam 程序請求 handle 清單，描述元傳遞每次都要取核心全系統的 uipc_lock；兩次整機卡死都從這條通道開始。
+// 對方支援時（程序端點帶 owner 執行位元，與逐對 socket 相同）改在 session 目錄建立 xfer-<請求者>-<代號>，請求只帶代號，
+// 對方以路徑開啟、寫入後回覆，請求者讀完即刪除。X64ARM_TRANSFER_NAMED_FILES=0 停用（改回 SCM_RIGHTS）。
+constexpr std::uint32_t named_exchange_protocol = 0x31585846U;
+std::string named_exchange_path(const std::string& directory, std::uint32_t sender, std::uint64_t exchange);
+bool named_exchange_supported(const std::string& directory, std::uint32_t pid);
+std::uint64_t next_named_exchange() noexcept;
 // poll：排空本程序的傳輸通道（收進回覆表）；available：目標程序是否仍存活。
 void remote_process_batch(HandleTransferState& transfer, std::uint32_t self, std::vector<RemoteProcessBatchItem>& items,
                           const std::function<void()>& poll, const std::function<bool(std::uint32_t)>& available);
+// 只送出、不等回覆（非同步通知，例如 Ctrl+C 分送；Windows 也不回報個別成員失敗）：配序號並送出一次。暫時送不出
+// （對方佇列滿、端點尚未綁定）時由之後的輪詢重送，回覆到達即丟棄（不佔回覆表），5 秒或對方結束後放棄。
+// 不接受隨附描述元（重送時無法保證擁有權）；立即失敗時 item.done 為 true、item.error 為錯誤碼。
+void remote_process_post(HandleTransferState& transfer, std::uint32_t self, RemoteProcessBatchItem& item);
 // 不全停的等待解析（resident_resolve_waits）用的輕量排空：只處理 handle 匯入／匯出、回覆與確認，需要完整狀態的請求
 // （執行緒控制、記憶體操作、程序資訊等）留在佇列，交給下一次完整排程。
 // transfer_light_pending：本程序的轉移通道可讀、且沒有留待完整排程的請求。

@@ -127,6 +127,7 @@ BOOL WINAPI aj_SQLValidDSN(LPCSTR name){
 #include "guest_odbc_setup.inc"
 #include "guest_odbc_components.inc"
 #include "guest_odbc_driver_removal.inc"
+#include "guest_odbc_dialogs.inc"
 
 /* 讓本機 SDK 驗證所有參數、指標寬度與 x86 stdcall；不連結其實作。 */
 #define INSTALLER_API(name,bytes,ordinal) _Static_assert(__builtin_types_compatible_p(__typeof__(&aj_##name),__typeof__(&name)),#name);

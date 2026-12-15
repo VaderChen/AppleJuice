@@ -84,7 +84,8 @@ std::vector<std::uint8_t> sign_pkcs7(std::span<const std::uint8_t> content,bool 
                                     const std::vector<MessageSignerInput>& signers,
                                     const std::vector<std::vector<std::uint8_t>>& certificates,
                                     const std::vector<std::vector<std::uint8_t>>& crls,
-                                    SignedMessageContent form=SignedMessageContent::Data,bool size_only=false){
+                                    SignedMessageContent form=SignedMessageContent::Data,bool size_only=false,
+                                    std::string_view inner_oid={}){
     SignedMessage message(PKCS7_new(),PKCS7_free);
     if(!message || !PKCS7_set_type(message.get(),NID_pkcs7_signed) || !PKCS7_content_new(message.get(),NID_pkcs7_data))throw CertificateError{8};
     const bool ctl=form!=SignedMessageContent::Data;
@@ -93,13 +94,21 @@ std::vector<std::uint8_t> sign_pkcs7(std::span<const std::uint8_t> content,bool 
         const auto* cursor=content.data();
         std::unique_ptr<ASN1_TYPE,decltype(&ASN1_TYPE_free)> value(
             d2i_ASN1_TYPE(nullptr,&cursor,static_cast<long>(content.size())),ASN1_TYPE_free);
-        if(!value || value->type!=V_ASN1_SEQUENCE || cursor!=content.data()+content.size()){
+        // 內層型別預設為 CTL（必須是 SEQUENCE）；其他型別（如 SPC_INDIRECT_DATA）接受任何單一 DER 值。
+        const std::string type_text=inner_oid.empty()?std::string(ctl_content_oid):std::string(inner_oid);
+        if(!value || (type_text==ctl_content_oid && value->type!=V_ASN1_SEQUENCE) || cursor!=content.data()+content.size()){
             ERR_clear_error();
             throw CertificateError{0x8009310bU};
         }
         SignedMessage inner(PKCS7_new(),PKCS7_free);
-        std::unique_ptr<ASN1_OBJECT,decltype(&ASN1_OBJECT_free)> type(OBJ_txt2obj(ctl_content_oid,1),ASN1_OBJECT_free);
+        std::unique_ptr<ASN1_OBJECT,decltype(&ASN1_OBJECT_free)> type(OBJ_txt2obj(type_text.c_str(),1),ASN1_OBJECT_free);
         if(!inner || !type)throw CertificateError{8};
+        // d.other（ASN1_TYPE）只能搭配 OpenSSL ADB 的預設型別；data 與其他 PKCS #7 型別的 d 是不同結構，放進去會型別混淆。
+        switch(OBJ_obj2nid(type.get())){
+        case NID_pkcs7_data:case NID_pkcs7_signed:case NID_pkcs7_enveloped:case NID_pkcs7_signedAndEnveloped:case NID_pkcs7_digest:case NID_pkcs7_encrypted:
+            throw CertificateError{0x80070057U};
+        default:break;
+        }
         if(form==SignedMessageContent::CmsCtl){
             std::unique_ptr<ASN1_OCTET_STRING,decltype(&ASN1_OCTET_STRING_free)> octets(ASN1_OCTET_STRING_new(),ASN1_OCTET_STRING_free);
             if(!octets || !ASN1_OCTET_STRING_set(octets.get(),content.data(),static_cast<int>(content.size())) ||
@@ -160,8 +169,18 @@ std::uint32_t verify_pkcs7_signer(PKCS7* message,int index,EVP_PKEY* key,std::sp
     auto* signers=PKCS7_get_signer_info(message);
     if(!signers || index<0 || index>=sk_PKCS7_SIGNER_INFO_num(signers))return 0x8009100eU;
     auto* inner=PKCS7_type_is_signed(message)?message->d.sign->contents:nullptr;
-    if(inner && !PKCS7_type_is_data(inner) && inner->d.other && inner->d.other->type!=V_ASN1_OCTET_STRING)
-        content=pkcs7_content_octets(content);
+    if(inner && !PKCS7_type_is_data(inner)){
+        // PKCS #7 v1.5：非 data 內容以 DER 內容本體（去掉外層 tag 與長度）計算雜湊。巢狀 PKCS #7 型別的 d 不是 ASN1_TYPE，依型別判斷。
+        switch(OBJ_obj2nid(inner->type)){
+        case NID_pkcs7_signed:case NID_pkcs7_enveloped:case NID_pkcs7_signedAndEnveloped:case NID_pkcs7_digest:case NID_pkcs7_encrypted:content=pkcs7_content_octets(content);break;
+        default:
+            if(inner->d.other){if(inner->d.other->type!=V_ASN1_OCTET_STRING)content=pkcs7_content_octets(content);}
+            else if(message->d.sign && message->d.sign->version && ASN1_INTEGER_get(message->d.sign->version)<3){
+                // 分離的 PKCS #7 v1.5 非 data 內容：呼叫端提供完整 DER，與簽章端相同只雜湊內容本體；CMS 封裝（版本 3）的分離內容是 OCTET STRING 的值，保持原樣。
+                content=pkcs7_content_octets(content);
+            }
+        }
+    }
     return verify_message_info(sk_PKCS7_SIGNER_INFO_value(signers,index),key,content);
 }
 // 第 index 個簽署者的簽發者 DER 與小端序序號。

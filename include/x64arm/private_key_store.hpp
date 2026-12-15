@@ -16,5 +16,7 @@ std::uint32_t private_key_store_check_create(const PrivateKeyStoreContext&,std::
 std::uint32_t private_key_store_modify(const PrivateKeyStoreContext&,std::uint32_t,const std::string&,bool,const std::function<std::uint32_t(std::vector<std::uint8_t>&)>&);
 std::uint32_t private_key_store_delete(const PrivateKeyStoreContext&,std::uint32_t,const std::string&,bool);
 std::uint32_t private_key_store_list(const PrivateKeyStoreContext&,std::uint32_t,bool,std::vector<std::string>&);
+// 金鑰存放目錄的客體路徑（以 / 分隔）；可寫入時不存在就以同樣的保護 DACL 建立。供 NCryptNotifyChangeKey 監看。
+std::uint32_t private_key_store_directory(const PrivateKeyStoreContext&,std::uint32_t,bool machine,std::string& path);
 std::uint32_t private_key_store_security(const PrivateKeyStoreContext&,std::uint32_t,const std::string&,bool,std::uint32_t,const std::function<std::uint32_t(const HostFile&)>&);
 }

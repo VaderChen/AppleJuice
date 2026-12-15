@@ -40,6 +40,13 @@ std::span<const WindowsServiceDescriptor> storage_service_descriptors(){
         {"ole32.dll","StgCreateDocfileOnILockBytes",4},{"ole32.dll","StgOpenStorageOnILockBytes",6},{"ole32.dll","StgIsStorageILockBytes",1},
         {"ole32.dll","StgCreateDocfile",4,0,0,0x6},{"ole32.dll","StgOpenStorage",6,0,0,0x14},{"ole32.dll","StgIsStorageFile",1},
         {"ole32.dll","StgCreateStorageEx",8,0,0,0xe},{"ole32.dll","StgOpenStorageEx",8,0,0,0xe},{"ole32.dll","StgSetTimes",4},
+        {"ole32.dll","StgGetIFillLockBytesOnILockBytes",2},{"ole32.dll","StgGetIFillLockBytesOnFile",2},{"ole32.dll","StgOpenAsyncDocfileOnIFillLockBytes",4,0,0,0x6},
+        {"internal-storage-fill","QueryInterface",3},{"internal-storage-fill","AddRef",1},{"internal-storage-fill","Release",1},
+        {"internal-storage-fill","FillAppend",4,0,0,0x4},{"internal-storage-fill","FillAt",5,2,0,0x8},{"internal-storage-fill","SetFillSize",2,2},{"internal-storage-fill","Terminate",2,0,0,0x2},
+        {"internal-storage-fill-bytes","QueryInterface",3},{"internal-storage-fill-bytes","AddRef",1},{"internal-storage-fill-bytes","Release",1},
+        {"internal-storage-fill-bytes","ReadAt",5,2,0,0x8},{"internal-storage-fill-bytes","WriteAt",5,2,0,0x8},{"internal-storage-fill-bytes","Flush",1},
+        {"internal-storage-fill-bytes","SetSize",2,2},{"internal-storage-fill-bytes","LockRegion",4,6,0,0x8},{"internal-storage-fill-bytes","UnlockRegion",4,6,0,0x8},
+        {"internal-storage-fill-bytes","Stat",3,0,0,0x4},
         {"ntdll.dll","RtlGuidToPropertySetName",2},{"ntdll.dll","RtlPropertySetNameToGuid",3,0,0,1},
         {"ole32.dll","ReadClassStg",2},{"ole32.dll","WriteClassStg",2},{"ole32.dll","FmtIdToPropStgName",2},{"ole32.dll","PropStgNameToFmtId",2},
         {"ole32.dll","StgCreatePropSetStg",3,0,0,0x2},
@@ -132,6 +139,7 @@ void WindowsServices::storage_stat(GuestState& state,GuestMemory& memory,std::ui
 }
 std::optional<std::uint32_t> WindowsServices::invoke_storage(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
 #include "windows_property_storage.inc"
+#include "windows_async_storage.inc"
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;const auto bits=static_cast<std::uint8_t>(x86_?32:64);
     const auto done=[&](std::uint64_t result){arg.return_to(state,result);return std::optional<std::uint32_t>{};};
     const auto d=[&](unsigned index){return static_cast<std::uint32_t>(arg(index));};

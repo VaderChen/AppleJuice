@@ -58,7 +58,7 @@ namespace {
 // （8 bytes 共用映射），程序綁定自己的端點後與移除端點後各遞增一次；列舉方在世代未變時沿用上次掃到的程序編號清單。
 // 先讀世代再走訪：走訪期間有新端點時世代已不同，下次必定重掃；新程序在端點綁定並遞增世代後才完成啟動，因此建立者返回後的列舉一定看得到它。
 // 被強制結束的程序不會遞增世代（端點殘留），清單多出的編號仍由呼叫者逐一核對存活。不認得世代檔的舊版引擎程序不會遞增，
-// 所以清單最多沿用 2 秒就重新走訪。X64ARM_SESSION_PROCESS_CACHE=0 每次重新走訪。
+// 所以清單沿用滿 2 秒就重新走訪（由背景執行緒進行，見 session_process_entries）。X64ARM_SESSION_PROCESS_CACHE=0 每次重新走訪。
 volatile std::uint64_t* endpoint_generation(const std::string& directory){
     // 映射在程序結束前不解除（列舉方可能仍在讀）；鎖與表刻意不解構：端點在程序收尾解構傳輸狀態時仍會遞增世代。
     static auto& lock=*new std::mutex;static auto& mapped=*new std::map<std::string,volatile std::uint64_t*>;
@@ -82,19 +82,10 @@ volatile std::uint64_t* endpoint_generation(const std::string& directory){
 void bump_endpoint_generation(const std::string& directory){
     if(auto* generation=endpoint_generation(directory))__atomic_fetch_add(generation,1U,__ATOMIC_RELEASE);
 }
-bool session_process_entries(const std::string& directory,std::vector<std::uint32_t>& out){
-    static const bool cache_enabled=[] {const auto* value=std::getenv("X64ARM_SESSION_PROCESS_CACHE");return !value || std::string_view(value)!="0";}();
-    struct Cache {std::mutex lock;std::string directory;std::uint64_t generation{};std::chrono::steady_clock::time_point scanned{};std::vector<std::uint32_t> ids;bool valid{};};
-    static auto& cache=*new Cache;
-    volatile std::uint64_t* const generation=cache_enabled?endpoint_generation(directory):nullptr;
-    const std::uint64_t stamp=generation?__atomic_load_n(generation,__ATOMIC_ACQUIRE):0;
-    const auto started=std::chrono::steady_clock::now();
-    if(generation){
-        const std::lock_guard guard(cache.lock);
-        if(cache.valid && cache.generation==stamp && started-cache.scanned<std::chrono::seconds(2) && cache.directory==directory){out=cache.ids;return true;}
-    }
+// 走訪工作階段目錄，取出 process-<pid> 端點的程序編號（已排序、不重複）。
+bool scan_session_process_entries(const std::string& directory,std::vector<std::uint32_t>& found){
     DIR* stream=::opendir(directory.c_str());if(!stream)return false;
-    std::vector<std::uint32_t> found;
+    found.clear();
     while(const auto* entry=::readdir(stream)){
         const std::string_view name{entry->d_name};
         if(!name.starts_with("process-"))continue;
@@ -104,6 +95,45 @@ bool session_process_entries(const std::string& directory,std::vector<std::uint3
     }
     ::closedir(stream);
     std::sort(found.begin(),found.end());found.erase(std::unique(found.begin(),found.end()),found.end());
+    return true;
+}
+bool session_process_entries(const std::string& directory,std::vector<std::uint32_t>& out){
+    static const bool cache_enabled=[] {const auto* value=std::getenv("X64ARM_SESSION_PROCESS_CACHE");return !value || std::string_view(value)!="0";}();
+    // 世代未變但清單滿 2 秒（只為了不遞增世代的舊版引擎程序）時，不在呼叫者身上重新走訪：長時間執行的工作階段目錄會累積數萬筆紀錄
+    //（實例：Steam 開 14 小時後 4 萬筆，走訪一次約 80 ms），持續查詢程序清單的程式（保護層、Steam 輪詢）每 2 秒就讓協調者停 80 ms。
+    // 改為先回上次的清單、由背景執行緒重新走訪；清單超過 10 秒沒更新（查詢間隔很長）才同步走訪，舊版引擎程序最晚約 10 秒內出現。
+    // 世代有變（本版引擎的程序啟動／結束）仍然同步走訪，建立者返回後一定看得到新程序。X64ARM_SESSION_PROCESS_ASYNC=0 恢復到期即同步走訪。
+    static const bool async_enabled=[] {const auto* value=std::getenv("X64ARM_SESSION_PROCESS_ASYNC");return !value || std::string_view(value)!="0";}();
+    struct Cache {std::mutex lock;std::string directory;std::uint64_t generation{};std::chrono::steady_clock::time_point scanned{};std::vector<std::uint32_t> ids;bool valid{},refreshing{};};
+    static auto& cache=*new Cache; // 刻意不解構：背景走訪可能晚於程序收尾
+    volatile std::uint64_t* const generation=cache_enabled?endpoint_generation(directory):nullptr;
+    const std::uint64_t stamp=generation?__atomic_load_n(generation,__ATOMIC_ACQUIRE):0;
+    const auto started=std::chrono::steady_clock::now();
+    if(generation){
+        std::unique_lock guard(cache.lock);
+        if(cache.valid && cache.generation==stamp && cache.directory==directory){
+            const auto age=started-cache.scanned;
+            if(age<std::chrono::seconds(2)){out=cache.ids;return true;}
+            if(async_enabled && age<std::chrono::seconds(10)){
+                out=cache.ids;
+                if(!cache.refreshing){
+                    cache.refreshing=true;guard.unlock();
+                    try{
+                        std::thread([directory,generation]{
+                            // 先讀世代再走訪：走訪期間有新端點時世代已不同，下一次查詢會同步重掃。
+                            const std::uint64_t before=__atomic_load_n(generation,__ATOMIC_ACQUIRE);const auto begun=std::chrono::steady_clock::now();
+                            std::vector<std::uint32_t> found;const bool scanned=scan_session_process_entries(directory,found);
+                            const std::lock_guard update(cache.lock);
+                            if(scanned && cache.directory==directory && cache.generation==before){cache.ids=std::move(found);cache.scanned=begun;}
+                            cache.refreshing=false;
+                        }).detach();
+                    }catch(...){const std::lock_guard failed(cache.lock);cache.refreshing=false;}
+                }
+                return true;
+            }
+        }
+    }
+    std::vector<std::uint32_t> found;if(!scan_session_process_entries(directory,found))return false;
     if(generation){
         const std::lock_guard guard(cache.lock);
         cache.directory=directory;cache.generation=stamp;cache.scanned=started;cache.ids=found;cache.valid=true;
@@ -166,17 +196,111 @@ struct DuplicateRequest {
 };
 std::string endpoint(const std::string& directory,std::uint32_t pid){return directory+"/process-"+std::to_string(pid);}
 #if !defined(_WIN32)
+// 逐對連線的傳輸 socket（2026-12-14）。
+// 路徑定址的 datagram（sendmsg 帶 msg_name）在 XNU 每送一則都做一次隱含 connect 與 disconnect：取全系統共用的
+// unp_connect_lock 與 disconnect 權杖，再依位址順序鎖兩端 socket。FH6 與 Steam 的 9 個程序互送大量請求時兩次都先卡在
+// sendmsg，數秒內 mDNSResponder 等系統常駐程式的 AF_UNIX 作業也停住，整台 Mac 直到重開機都無法操作。
+// 改為對每個目標程序建一條已連線的 datagram socket（綁在 session 目錄的 peer-<自己>-<對方>，對方據此核對寄件者）：
+// connect 只在建立時做一次，之後每則訊息不再經過 connect／disconnect 與全系統權杖。對方端點檔帶 owner 執行位元（0700）
+// 表示接受逐對 socket；舊版引擎（0600）照舊以路徑定址往來。X64ARM_TRANSFER_PEER_SOCKETS=0 停用（對照與診斷）。
+struct PeerSocket {
+    int descriptor{-1};std::string bound;
+    PeerSocket()=default;PeerSocket(const PeerSocket&)=delete;PeerSocket& operator=(const PeerSocket&)=delete;
+    ~PeerSocket(){if(descriptor>=0)::close(descriptor);if(!bound.empty())(void)::unlink(bound.c_str());}
+};
+struct PeerSockets {
+    std::mutex lock;std::string directory;std::uint32_t self{};
+    std::map<std::string,std::shared_ptr<PeerSocket>> peers;
+    // 對方不支援或建立失敗：到期前直接以路徑定址送出，到期後重新檢查（對方可能剛綁定、尚未設定權限）。
+    std::map<std::string,std::chrono::steady_clock::time_point> retry;
+};
+PeerSockets& peer_sockets(){static auto* value=new PeerSockets;return *value;}
+bool peer_sockets_enabled(){
+    static const bool enabled=[]{const char* value=std::getenv("X64ARM_TRANSFER_PEER_SOCKETS");return !(value && value[0]=='0' && !value[1]);}();
+    return enabled;
+}
+std::string peer_socket_path(const std::string& directory,std::uint32_t from,std::uint32_t to){
+    return directory+"/peer-"+std::to_string(from)+"-"+std::to_string(to);
+}
+constexpr mode_t endpoint_peer_mode=0700; // 端點檔權限：owner 執行位元表示接受逐對 socket（見上）。
+void configure_peer_sockets(const std::string& directory,std::uint32_t self){
+    auto& table=peer_sockets();const std::lock_guard guard(table.lock);
+    table.peers.clear();table.retry.clear();table.directory=directory;table.self=self;
+}
+void reset_peer_sockets(){
+    std::map<std::string,std::shared_ptr<PeerSocket>> closing;
+    {auto& table=peer_sockets();const std::lock_guard guard(table.lock);closing.swap(table.peers);table.retry.clear();table.directory.clear();table.self=0;}
+}
+// 建立到 path（process-<pid> 端點）的逐對 socket；對方不支援或任何一步失敗時回傳空指標，呼叫端改用路徑定址。
+std::shared_ptr<PeerSocket> open_peer_socket(const std::string& directory,std::uint32_t self,const std::string& path){
+    const auto slash=path.rfind('/');if(slash==std::string::npos || path.compare(0,slash,directory) || slash!=directory.size())return nullptr;
+    const std::string_view name(path.data()+slash+1,path.size()-slash-1);if(!name.starts_with("process-"))return nullptr;
+    std::uint32_t target=0;const auto parsed=std::from_chars(name.data()+8,name.data()+name.size(),target);
+    if(parsed.ec!=std::errc{} || parsed.ptr!=name.data()+name.size() || !target || target==self)return nullptr;
+    struct stat info{};if(::lstat(path.c_str(),&info) || !S_ISSOCK(info.st_mode) || info.st_uid!=::geteuid() || !(info.st_mode&S_IXUSR))return nullptr;
+    sockaddr_un local{},remote{};local.sun_family=remote.sun_family=AF_UNIX;
+    const auto bound=peer_socket_path(directory,self,target);
+    if(bound.size()>=sizeof(local.sun_path) || path.size()>=sizeof(remote.sun_path))return nullptr;
+    std::memcpy(local.sun_path,bound.c_str(),bound.size()+1);std::memcpy(remote.sun_path,path.c_str(),path.size()+1);
+    auto peer=std::make_shared<PeerSocket>();
+    peer->descriptor=::socket(AF_UNIX,SOCK_DGRAM,0);if(peer->descriptor<0)return nullptr;
+    (void)::fcntl(peer->descriptor,F_SETFD,FD_CLOEXEC);(void)::fcntl(peer->descriptor,F_SETFL,O_NONBLOCK);
+    if(detail::bind_unix_endpoint(peer->descriptor,local,SOCK_DGRAM))return nullptr;
+    peer->bound=bound;if(::chmod(bound.c_str(),0600))return nullptr;
+    for(;;){if(!::connect(peer->descriptor,reinterpret_cast<const sockaddr*>(&remote),sizeof(remote)))return peer;if(errno!=EINTR)return nullptr;}
+}
+// 取得（必要時建立）到 path 的逐對 socket；replace 為已失效的連線時先丟棄它再重建一次。
+std::shared_ptr<PeerSocket> acquire_peer_socket(const std::string& path,const std::shared_ptr<PeerSocket>& replace={}){
+    auto& table=peer_sockets();std::string directory;std::uint32_t self{};
+    {
+        const std::lock_guard guard(table.lock);
+        if(table.directory.empty() || !table.self)return nullptr;
+        const auto found=table.peers.find(path);
+        if(found!=table.peers.end()){if(found->second!=replace || !replace)return found->second;table.peers.erase(found);}
+        if(const auto waiting=table.retry.find(path);waiting!=table.retry.end()){
+            if(std::chrono::steady_clock::now()<waiting->second)return nullptr;table.retry.erase(waiting);
+        }
+        directory=table.directory;self=table.self;
+    }
+    auto peer=open_peer_socket(directory,self,path);
+    const std::lock_guard guard(table.lock);
+    if(table.directory!=directory || table.self!=self)return nullptr;
+    if(!peer){table.retry.insert_or_assign(path,std::chrono::steady_clock::now()+std::chrono::seconds(1));return nullptr;}
+    // 其他執行緒同時建立時沿用先放進表的那一條（新建的這條在離開時關閉並移除綁定檔）。
+    if(const auto found=table.peers.find(path);found!=table.peers.end())return found->second;
+    static const bool trace=std::getenv("X64ARM_TRACE_PEER_SOCKETS")!=nullptr;
+    if(trace)std::fprintf(stderr,"[peer_socket] pid=%u open %s connections=%zu\n",self,peer->bound.c_str(),table.peers.size()+1);
+    table.peers.emplace(path,peer);return peer;
+}
+// 收到的 datagram 寄件者：對方的程序端點（路徑定址）或對方綁給本程序的逐對 socket（見上）。
+bool transfer_sender_matches(const sockaddr_un& sender,const std::string& path,const std::string& directory,std::uint32_t from,std::uint32_t self){
+    const std::string_view name(sender.sun_path,strnlen(sender.sun_path,sizeof(sender.sun_path)));
+    return name==path || name==peer_socket_path(directory,from,self);
+}
 int send_transfer(int socket,const std::string& path,const TransferMessage& packet,int descriptor=-1,int state_descriptor=-1,std::span<const std::uint8_t> context={}){
     sockaddr_un address{};address.sun_family=AF_UNIX;if(path.size()>=sizeof(address.sun_path))return ENAMETOOLONG;std::memcpy(address.sun_path,path.c_str(),path.size()+1);
     std::array<iovec,2> data{{{const_cast<TransferMessage*>(&packet),sizeof(packet)},{const_cast<std::uint8_t*>(context.data()),context.size()}}};msghdr message{};message.msg_name=&address;message.msg_namelen=sizeof(address);message.msg_iov=data.data();message.msg_iovlen=context.empty()?1:2;
     alignas(cmsghdr) std::array<char,CMSG_SPACE(2*sizeof(int))> control{};
     if(descriptor>=0){const std::array descriptors{descriptor,state_descriptor};const auto bytes=(state_descriptor>=0?2U:1U)*sizeof(int);message.msg_control=control.data();message.msg_controllen=static_cast<decltype(message.msg_controllen)>(CMSG_SPACE(bytes));auto* header=CMSG_FIRSTHDR(&message);header->cmsg_level=SOL_SOCKET;header->cmsg_type=SCM_RIGHTS;header->cmsg_len=static_cast<decltype(header->cmsg_len)>(CMSG_LEN(bytes));std::memcpy(CMSG_DATA(header),descriptors.data(),bytes);}
+    const auto expected=static_cast<ssize_t>(sizeof(packet)+context.size());
+    const auto delivered=[&]{if(auto wake=SharedWake::open(std::filesystem::path(path).parent_path().string()))wake->notify();return 0;};
+    if(peer_sockets_enabled()){
+        // 已連線的 socket 不可再帶位址；連線失效（對方結束、PID 重用後換了新端點）時重建一次，仍不行就改用路徑定址。
+        std::shared_ptr<PeerSocket> stale;
+        for(unsigned attempt=0;attempt<2;++attempt){
+            const auto peer=acquire_peer_socket(path,stale);if(!peer)break;
+            msghdr connected=message;connected.msg_name=nullptr;connected.msg_namelen=0;
+            ssize_t count;do count=::sendmsg(peer->descriptor,&connected,0);while(count<0 && errno==EINTR);
+            if(count==expected)return delivered();
+            if(count>=0)return EIO;
+            const int error=errno;
+            if(error!=ENOTCONN && error!=ECONNRESET && error!=ECONNREFUSED && error!=EPIPE && error!=EDESTADDRREQ && error!=ENOENT)return error;
+            stale=peer;
+        }
+    }
     for(;;){
         const auto count=::sendmsg(socket,&message,0);if(count<0 && errno==EINTR)continue;
-        if(count==static_cast<ssize_t>(sizeof(packet)+context.size())){
-            if(auto wake=SharedWake::open(std::filesystem::path(path).parent_path().string()))wake->notify();
-            return 0;
-        }
+        if(count==expected)return delivered();
         return count<0?errno:EIO;
     }
 }
@@ -189,8 +313,8 @@ struct DescriptorWatch {
     int queue{-1};std::shared_ptr<SharedWake> wake;
     std::atomic<bool> ready{false},stop{false};bool paused{};
     // 第一個描述元是本程序的 handle 轉移通道；它可讀時另設旗標，讓服務邊界只在真的有轉移請求時才排空，
-    // 不因子程序管線等其他描述元可讀而每個邊界都輪詢。
-    int primary{-1};std::atomic<bool> primary_ready{false};
+    // 不因子程序管線等其他描述元可讀而每個邊界都輪詢。旗標以共享指標保存，常駐框架的外部喚醒來源（等待執行緒）也讀它。
+    int primary{-1};std::shared_ptr<std::atomic<bool>> primary_ready=std::make_shared<std::atomic<bool>>(false);
     std::mutex mutex;std::condition_variable resumed;std::thread thread;
     mutable std::mutex registry_mutex;std::set<int> registered;
     static constexpr std::uintptr_t stop_ident=1;
@@ -213,7 +337,7 @@ struct DescriptorWatch {
     }
     bool active()const noexcept{return thread.joinable();}
     bool signalled()const noexcept{return ready.load(std::memory_order_acquire);}
-    bool primary_signalled()const noexcept{return primary_ready.load(std::memory_order_acquire);}
+    bool primary_signalled()const noexcept{return primary_ready->load(std::memory_order_acquire);}
     // 任一執行緒可加入；kqueue 的註冊與等待可同時進行。
     void add(int fd)noexcept{
         if(queue<0 || fd<0)return;
@@ -229,7 +353,7 @@ struct DescriptorWatch {
     void resume()noexcept{
         {
             std::lock_guard<std::mutex> lock(mutex);
-            ready.store(false,std::memory_order_release);primary_ready.store(false,std::memory_order_release);
+            ready.store(false,std::memory_order_release);primary_ready->store(false,std::memory_order_release);
             if(!paused)return;
             paused=false;
         }
@@ -249,7 +373,7 @@ struct DescriptorWatch {
             }
             if(!readable)continue;
             {std::lock_guard<std::mutex> lock(mutex);ready.store(true,std::memory_order_release);
-                if(transfer)primary_ready.store(true,std::memory_order_release);paused=true;}
+                if(transfer)primary_ready->store(true,std::memory_order_release);paused=true;}
             if(wake)wake->notify();
             std::unique_lock<std::mutex> lock(mutex);resumed.wait(lock,[&]{return !paused || stop.load(std::memory_order_acquire);});
         }
@@ -271,10 +395,14 @@ struct HandleTransferState {
     std::map<TransferKey,std::uint64_t> imports;
     std::map<std::uint64_t,std::shared_ptr<DuplicateRequest>> duplicates;
     std::set<TransferKey> duplicate_requests;
+    // 只送出、不等回覆的請求（見 detail::remote_process_post）：未送出的在輪詢時重送，回覆到達即移除，過期或對方結束時放棄。
+    struct PostedRequest {TransferMessage packet;std::chrono::steady_clock::time_point deadline,next_attempt;bool sent{};};
+    std::map<TransferKey,PostedRequest> posted;
     ~HandleTransferState(){
 #if !defined(_WIN32)
         watch.reset(); // 先停止監看執行緒，再關閉它等待的描述元。
         for(const auto& [key,reply]:replies){(void)key;if(reply.descriptor>=0)::close(reply.descriptor);}
+        reset_peer_sockets(); // 關閉逐對 socket 並移除其綁定檔（send_transfer 前的說明）。
         if(descriptor>=0)::close(descriptor);if(!path.empty()){(void)::unlink(path.c_str());bump_endpoint_generation(directory);}
 #endif
     }
@@ -305,7 +433,8 @@ void WindowsServices::configure_handle_transfer(){
     sockaddr_un address{};address.sun_family=AF_UNIX;if(transfer->path.size()>=sizeof(address.sun_path))throw HostCallFault("程序 handle 通道路徑過長");
     std::memcpy(address.sun_path,transfer->path.c_str(),transfer->path.size()+1);
     if(detail::bind_unix_endpoint(transfer->descriptor,address,SOCK_DGRAM))throw HostCallFault("無法綁定程序 handle 傳輸通道");
-    if(::chmod(transfer->path.c_str(),0600))throw HostCallFault("無法綁定程序 handle 傳輸通道");
+    if(::chmod(transfer->path.c_str(),endpoint_peer_mode))throw HostCallFault("無法綁定程序 handle 傳輸通道");
+    configure_peer_sockets(transfer->directory,process_id());
     bump_endpoint_generation(transfer->directory); // 程序端點世代（session_process_entries）
     configure_process_io();
     handle_transfers_=std::move(transfer);
@@ -469,6 +598,8 @@ void WindowsServices::close_transfer_handle(GuestMemory& memory,std::uint64_t ha
     if(const auto file=files_.find(handle);file!=files_.end()){
         // directory 只在複製控制代碼之間共用（FileHandle::directory）：計數為 1 就是該檔案物件的最後一個 handle，
         // 不必在關閉後掃描全部檔案確認（上萬個 handle 時每次 CloseHandle 的主要成本）。
+        // 擱置的裝置要求（HTTP 要求佇列等）屬於裝置物件：還有其他 handle 指向同一物件時改由它承接，只有最後一個 handle 關閉時才取消。
+        release_device_requests(memory,handle);
         cancel_file_io(memory,handle);const auto object=file->second.object;
         const bool last=file->second.directory && file->second.directory.use_count()==1;files_.erase(file);
         // CRT 擁有的客體 HANDLE 被直接關閉時，也要釋放其宿主參照。
@@ -489,6 +620,15 @@ void WindowsServices::watch_descriptor(int descriptor) noexcept {
 bool WindowsServices::handle_transfer_polling() const noexcept {
     // 監看執行緒會以共用喚醒通知通道事件；沒有監看（非 host clock、無共用喚醒或建立失敗）時沿用排程器輪詢。
     return handle_transfers_ && !(handle_transfers_->watch && handle_transfers_->watch->active());
+}
+// 轉移通道可讀旗標（監看執行緒設定、排空後清除）；沒有監看或關閉即時排空時為空。只在協調執行緒呼叫（監看只在這裡建立）。
+std::shared_ptr<const std::atomic<bool>> WindowsServices::handle_transfer_request_flag() const noexcept {
+#if !defined(_WIN32)
+    static const bool enabled=[] {const auto* setting=std::getenv("X64ARM_HANDLE_TRANSFER_PROMPT");
+        return !setting || std::string_view(setting)!="0";}();
+    if(enabled && handle_transfers_ && handle_transfers_->watch && handle_transfers_->watch->active())return handle_transfers_->watch->primary_ready;
+#endif
+    return {};
 }
 bool WindowsServices::handle_transfer_requested() const noexcept {
 #if !defined(_WIN32)
@@ -557,7 +697,7 @@ void WindowsServices::poll_handle_transfers(GuestMemory& memory,bool force){
     // 沒有監看或監看已停止時沿用每毫秒退避；同步請求與通知都立即排空。
     const auto now=std::chrono::steady_clock::now();
     const bool watched=transfer.watch && transfer.watch->active();
-    if(!force && !signalled && watched && transfer.family_cancellations.empty())return;
+    if(!force && !signalled && watched && transfer.family_cancellations.empty() && transfer.posted.empty())return;
     if(!force && !signalled && now<transfer.next_idle_poll)return;
     transfer.next_idle_poll={};
     if(!light)transfer.deferred=false; // 完整輪詢從這裡開始實際排空，留待的請求一併處理。
@@ -574,6 +714,17 @@ void WindowsServices::poll_handle_transfers(GuestMemory& memory,bool force){
         catch(const std::bad_alloc&){error=ENOBUFS;}
         if(!error){it=transfer.family_cancellations.erase(it);continue;}
         cancel.next_attempt=now+std::chrono::milliseconds(1);++it;
+    }
+    for(auto it=transfer.posted.begin();!light && it!=transfer.posted.end();){
+        auto& posted=it->second;
+        if(now>=posted.deadline || process_identity::query(it->first.first).gone({it->first.first,posted.packet.auxiliary})){it=transfer.posted.erase(it);continue;}
+        if(posted.sent || now<posted.next_attempt){++it;continue;}
+        int error;
+        try{error=send_transfer(transfer.descriptor,endpoint(transfer.directory,it->first.first),posted.packet);}
+        catch(const std::bad_alloc&){error=ENOBUFS;}
+        if(!error){posted.sent=true;++it;continue;}
+        if(error!=EAGAIN && error!=ENOBUFS && error!=ENOENT && error!=ECONNREFUSED){it=transfer.posted.erase(it);continue;}
+        posted.next_attempt=now+std::chrono::milliseconds(1);++it;
     }
     if(!force && !signalled && watched){transfer.next_idle_poll=now+std::chrono::milliseconds(1);return;}
     for(unsigned received=0;received<64;++received){
@@ -620,12 +771,14 @@ void WindowsServices::poll_handle_transfers(GuestMemory& memory,bool force){
         const auto path=endpoint(transfer.directory,packet.sender);
         const auto context_size=count>=static_cast<ssize_t>(sizeof(packet))?static_cast<std::size_t>(count)-sizeof(packet):0;
         const bool context_packet=packet.kind==3 || (packet.kind==18 && packet.options==4 && ((packet.mode==32 && context_size==716) || (packet.mode==64 && context_size==1232)));
-        if(count<static_cast<ssize_t>(sizeof(packet)) || (context_size && (!context_packet || packet.reserved!=0x31585443U || (context_size!=716 && context_size!=1232) || descriptor_count)) || (message.msg_flags&(MSG_TRUNC|MSG_CTRUNC)) || packet.magic!=TransferMessage{}.magic || sender.sun_family!=AF_UNIX || std::string(sender.sun_path,strnlen(sender.sun_path,sizeof(sender.sun_path)))!=path)continue;
+        if(count<static_cast<ssize_t>(sizeof(packet)) || (context_size && (!context_packet || packet.reserved!=0x31585443U || (context_size!=716 && context_size!=1232) || descriptor_count)) || (message.msg_flags&(MSG_TRUNC|MSG_CTRUNC)) || packet.magic!=TransferMessage{}.magic || sender.sun_family!=AF_UNIX || !transfer_sender_matches(sender,path,transfer.directory,packet.sender,process_id()))continue;
         if(descriptor>=0)(void)::fcntl(descriptor,F_SETFD,FD_CLOEXEC);if(state_descriptor>=0)(void)::fcntl(state_descriptor,F_SETFD,FD_CLOEXEC);
         if(descriptor_count>2 || (state_descriptor>=0 && packet.kind!=16 && packet.kind!=family_request_kind))continue;
         const TransferKey key{packet.sender,packet.sequence};
         if(packet.kind==17){std::erase_if(runtime_.network.duplications,[&](const auto& item){return item.second.sender==packet.sender && item.second.sequence==packet.sequence;});continue;}
         if(packet.kind==3){
+            // 只送出的請求沒有人等回覆：收到即結束追蹤，不放進回覆表。
+            if(const auto posted=transfer.posted.find(key);posted!=transfer.posted.end()){transfer.posted.erase(posted);continue;}
             // 已取消或完成的家族 RPC 回覆直接忽略，不佔用其他程序控制的回覆表。
             if(packet.reserved==family_protocol && !transfer.family_requests.contains(key))continue;
             if(packet.reserved==duplicate_protocol && !transfer.duplicate_requests.contains(key))continue;
@@ -664,7 +817,7 @@ void WindowsServices::poll_handle_transfers(GuestMemory& memory,bool force){
             (void)send_transfer(transfer.descriptor,path,reply,reply.error?-1:output);
         }
         else if(packet.kind==20){
-            reply.error=descriptor_count?87U:receive_console_control(memory,packet.sender,packet.auxiliary,packet.accounting[0],static_cast<std::uint32_t>(packet.accounting[1]),packet.options);
+            reply.error=descriptor_count?87U:receive_console_control(memory,packet.sender,packet.auxiliary,packet.accounting[0],static_cast<std::uint32_t>(packet.accounting[1]),packet.options,packet.accounting[2]);
             (void)send_transfer(transfer.descriptor,path,reply);
         }
         else if(packet.kind==family_request_kind){
@@ -701,9 +854,16 @@ void WindowsServices::poll_handle_transfers(GuestMemory& memory,bool force){
             // 每次請求仍核對建立時間，避免舊 handle 因 PID 重用操作另一程序。
             if(!packet.auxiliary || packet.auxiliary!=process_identity_birth())reply.error=87;
             else {
+                // 具名交換檔（remote_process_batch.hpp）：請求只帶代號，從 session 目錄開啟請求者建立的檔案；檢查同下，但連結數為 1。
+                bool named=false;
+                if(descriptor<0 && packet.kind==14 && packet.reserved==detail::named_exchange_protocol && packet.handle){
+                    const auto exchange=detail::named_exchange_path(transfer.directory,packet.sender,packet.handle);
+                    do descriptor=::open(exchange.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);while(descriptor<0 && errno==EINTR);
+                    named=descriptor>=0;
+                }
                 const bool needs_file=packet.kind==14?(packet.options==6 || packet.options==7 || packet.options==8 || packet.options==9 || packet.options==12 || packet.options==13 || packet.options==14):packet.kind==15 && (packet.options<=1 || packet.options==9 || packet.options==10 || packet.options==13);
                 struct stat info{};const auto size=packet.kind==14?UINT64_C(65534):packet.options==9?UINT64_C(24):packet.accounting[1];
-                if(needs_file && (descriptor<0 || size>static_cast<std::uint64_t>(INT64_MAX) || ::fstat(descriptor,&info) || !S_ISREG(info.st_mode) || info.st_uid!=::geteuid() || (info.st_mode&077) || info.st_nlink || info.st_size<0 || static_cast<std::uint64_t>(info.st_size)!=size))reply.error=13;
+                if(needs_file && (descriptor<0 || size>static_cast<std::uint64_t>(INT64_MAX) || ::fstat(descriptor,&info) || !S_ISREG(info.st_mode) || info.st_uid!=::geteuid() || (info.st_mode&077) || info.st_nlink!=(named?1U:0U) || info.st_size<0 || static_cast<std::uint64_t>(info.st_size)!=size))reply.error=13;
                 else if(packet.kind==19){
                     if(packet.options&~0x1ffffU)reply.error=87;
                     else reply.error=local_process_api_information(memory,packet.options&0xffffU,(packet.options&0x10000U)!=0,reply.accounting);
@@ -786,6 +946,47 @@ std::uint32_t WindowsServices::remote_process_accounting(GuestMemory& memory,std
     (void)memory;(void)pid;(void)values;return 50;
 #endif
 }
+void detail::remote_process_post(HandleTransferState& transfer,std::uint32_t self,detail::RemoteProcessBatchItem& item){
+#if !defined(_WIN32)
+    if(item.done)return;
+    if(item.descriptor>=0){item.error=87;item.done=true;return;}
+    const auto now=std::chrono::steady_clock::now();
+    // 追蹤數量有上限：先移除已過期的，仍滿時放棄最早到期的一筆（只送出的通知重複或遺漏一筆不影響其他成員）。
+    if(transfer.posted.size()>=256){
+        std::erase_if(transfer.posted,[&](const auto& entry){return now>=entry.second.deadline;});
+        if(transfer.posted.size()>=256)transfer.posted.erase(std::min_element(transfer.posted.begin(),transfer.posted.end(),
+            [](const auto& a,const auto& b){return a.second.deadline<b.second.deadline;}));
+    }
+    item.sequence=transfer.next_sequence++;
+    TransferMessage request;request.kind=item.kind;request.sender=self;request.sequence=item.sequence;request.options=item.operation;
+    request.auxiliary=item.birth;request.accounting=item.values;request.mode=item.mode;
+    int error;
+    try{error=send_transfer(transfer.descriptor,endpoint(transfer.directory,item.pid),request);}
+    catch(const std::bad_alloc&){error=ENOBUFS;}
+    if(error && error!=EAGAIN && error!=ENOBUFS && error!=ENOENT && error!=ECONNREFUSED){item.error=50;item.done=true;return;}
+    item.sent=!error;
+    transfer.posted.insert_or_assign(TransferKey{item.pid,item.sequence},
+        HandleTransferState::PostedRequest{request,now+std::chrono::seconds(5),now+std::chrono::milliseconds(1),item.sent});
+#else
+    (void)transfer;(void)self;item.error=50;item.done=true;
+#endif
+}
+std::string detail::named_exchange_path(const std::string& directory,std::uint32_t sender,std::uint64_t exchange){
+    return directory+"/xfer-"+std::to_string(sender)+"-"+std::to_string(exchange);
+}
+bool detail::named_exchange_supported(const std::string& directory,std::uint32_t pid){
+#if !defined(_WIN32)
+    static const bool enabled=[]{const char* value=std::getenv("X64ARM_TRANSFER_NAMED_FILES");return !(value && value[0]=='0' && !value[1]);}();
+    if(!enabled)return false;
+    struct stat info{};const auto path=endpoint(directory,pid);
+    return !::lstat(path.c_str(),&info) && S_ISSOCK(info.st_mode) && info.st_uid==::geteuid() && (info.st_mode&S_IXUSR);
+#else
+    (void)directory;(void)pid;return false;
+#endif
+}
+std::uint64_t detail::next_named_exchange() noexcept{
+    static std::atomic<std::uint64_t> next{1};return next.fetch_add(1,std::memory_order_relaxed);
+}
 void detail::remote_process_batch(HandleTransferState& transfer,std::uint32_t self,std::vector<detail::RemoteProcessBatchItem>& items,
                                   const std::function<void()>& poll,const std::function<bool(std::uint32_t)>& available){
 #if !defined(_WIN32)
@@ -797,7 +998,9 @@ void detail::remote_process_batch(HandleTransferState& transfer,std::uint32_t se
             if(item.done || item.sent)continue;
             TransferMessage request;request.kind=item.kind;request.sender=self;request.sequence=item.sequence;request.options=item.operation;
             request.auxiliary=item.birth;request.accounting=item.values;request.mode=item.mode;
-            const auto error=send_transfer(transfer.descriptor,endpoint(transfer.directory,item.pid),request,item.descriptor);
+            // 具名交換檔：只帶代號，不以 SCM_RIGHTS 傳描述元（remote_process_batch.hpp）。
+            if(item.exchange){request.reserved=detail::named_exchange_protocol;request.handle=item.exchange;}
+            const auto error=send_transfer(transfer.descriptor,endpoint(transfer.directory,item.pid),request,item.exchange?-1:item.descriptor);
             if(!error){item.sent=true;if(item.kind==14)trace_process_request("begin",self,item.pid,request);}
             else if(error!=EAGAIN && error!=ENOBUFS && error!=ENOENT && error!=ECONNREFUSED){item.error=50;item.done=true;--pending;}
         }

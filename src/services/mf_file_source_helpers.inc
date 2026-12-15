@@ -115,7 +115,9 @@ const auto file_source_create=[&](const std::shared_ptr<ByteStreamState>& stream
     if(external)file=external_stream_metadata(external,expected);
     else {
         require(!stream->closed,shutdown);require((stream->capabilities&5)==5,0xc00d36b2U);
-        file=std::make_shared<FileSourceState>();file->file=stream->file;file->base=stream->position;
+        file=std::make_shared<FileSourceState>();file->file=stream->file;
+        // 子範圍 byte stream（MFCreateASFIndexerByteStream）的位置相對於其 base。
+        require(stream->position<=UINT64_MAX-stream->base,0xc00d36c4U);file->base=stream->base+stream->position;
         const auto size=file->file->current_size();require(file->base<=size,0xc00d36c4U);
         const auto read=[&](std::uint64_t at,std::span<std::uint8_t> bytes){
             while(!bytes.empty()){const auto r=file->file->read(bytes,file->base+at);require(!r.error && r.bytes && r.bytes<=bytes.size(),sink_io_error(r.error?r.error:38));at+=r.bytes;bytes=bytes.subspan(r.bytes);}

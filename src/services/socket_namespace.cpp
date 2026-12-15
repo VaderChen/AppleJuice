@@ -48,10 +48,11 @@ constexpr KnownType known_types[]{
     {u"hpprintserver",0xb030c},{u"snaserver",0xb0444},{u"saaserver",0xb0130}
 };
 }
-std::vector<ServiceClass> legacy_service_classes(const RegistryState& registry){
-    // 登錄 API 保存鍵名的原始大小寫。只讀取 ServiceTypes 的直接子鍵。
+namespace {
+// 舊式服務型別：HKLM\System\CurrentControlSet\Control\ServiceProvider\ServiceTypes 的直接子鍵，GUID 值為 REG_SZ。
+// 登錄 API 保存鍵名的原始大小寫；callback 收到子鍵名稱、其值與解析出的 GUID。
+template<class Visit> void visit_legacy_types(const RegistryState& registry,Visit visit){
     static const auto prefix=std::u16string(1,2)+u"\\system\\currentcontrolset\\control\\serviceprovider\\servicetypes\\";
-    std::vector<ServiceClass> classes;
     for(auto it=registry.keys.lower_bound(prefix);it!=registry.keys.end() && it->first.starts_with(prefix);++it){
         const auto name=std::u16string_view(it->first).substr(prefix.size());
         if(name.empty() || name.find(u'\\')!=name.npos)continue;
@@ -62,13 +63,44 @@ std::vector<ServiceClass> legacy_service_classes(const RegistryState& registry){
         if(bytes.size()!=76 && (bytes.size()!=78 || bytes[76] || bytes[77]))continue;
         std::u16string text;
         for(unsigned i=0;i<76;i+=2)text.push_back(static_cast<char16_t>(bytes[i]|(bytes[i+1]<<8)));
-        if(const auto id=parse_windows_guid(text,true)){
-            const auto display=registry.display_names.find(it->first);
-            classes.push_back({*id,display==registry.display_names.end()?std::u16string(name):display->second,{}});
-        }
+        if(const auto id=parse_windows_guid(text,true))visit(it->first,name,it->second,*id);
     }
+}
+}
+std::vector<ServiceClass> legacy_service_classes(const RegistryState& registry){
+    std::vector<ServiceClass> classes;
+    visit_legacy_types(registry,[&](const std::u16string& key,std::u16string_view name,const auto&,const WindowsGuid& id){
+        const auto display=registry.display_names.find(key);
+        classes.push_back({id,display==registry.display_names.end()?std::u16string(name):display->second,{}});
+    });
     for(auto& installed:load_classes(registry))classes.push_back(std::move(installed));
     return classes;
+}
+std::vector<std::pair<std::uint32_t,std::uint16_t>> legacy_service_ports(const RegistryState& registry,const WindowsGuid& id){
+    // 服務型別的連接埠：ServiceTypes 子鍵的 TcpPort／UdpPort（REG_DWORD），以及 WSAInstallServiceClass 結構描述中 NS_ALL、NS_TCPIP_LOCAL、
+    // NS_DNS 的同名 REG_DWORD（SERVICE_TYPE_VALUE_TCPPORT／UDPPORT）。結果為 (IPPROTO_TCP 6／IPPROTO_UDP 17, 連接埠)，不重複。
+    std::vector<std::pair<std::uint32_t,std::uint16_t>> ports;
+    const auto add=[&](std::uint32_t protocol,std::span<const std::uint8_t> bytes){
+        if(bytes.size()<4)return;
+        const auto value=std::uint32_t{bytes[0]}|std::uint32_t{bytes[1]}<<8|std::uint32_t{bytes[2]}<<16|std::uint32_t{bytes[3]}<<24;
+        if(value>0xffff)return;
+        const std::pair item{protocol,static_cast<std::uint16_t>(value)};
+        if(std::find(ports.begin(),ports.end(),item)==ports.end())ports.push_back(item);
+    };
+    visit_legacy_types(registry,[&](const std::u16string&,std::u16string_view,const auto& values,const WindowsGuid& found){
+        if(found!=id)return;
+        if(const auto tcp=values.find(u"tcpport");tcp!=values.end() && tcp->second.type==4)add(6,tcp->second.bytes);
+        if(const auto udp=values.find(u"udpport");udp!=values.end() && udp->second.type==4)add(17,udp->second.bytes);
+    });
+    for(const auto& installed:load_classes(registry)){
+        if(installed.id!=id)continue;
+        for(const auto& info:installed.infos){
+            if(info.value_type!=4 || (info.namespace_id!=0 && info.namespace_id!=local_namespace && info.namespace_id!=12))continue;
+            const auto name=fold(info.name);
+            if(name==u"tcpport")add(6,info.value);else if(name==u"udpport")add(17,info.value);
+        }
+    }
+    return ports;
 }
 std::optional<WindowsGuid> service_type_by_name(const std::vector<ServiceClass>& classes,std::u16string_view name){
     const auto folded=fold(name);

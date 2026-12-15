@@ -77,6 +77,12 @@ Url parse_url(const std::string& text){
         std::unique_ptr<char,decltype(&curl_free)> owned(raw,curl_free);return lower(std::string(raw));};
     Url value{part(CURLUPART_SCHEME),part(CURLUPART_HOST),part(CURLUPART_PORT)};if(value.scheme!="http" && value.scheme!="https")throw HttpError{12006};return value;
 }
+// 診斷用：URL 的路徑（不含查詢字串與片段，避免記下權杖）。
+std::string trace_path(const std::string& url){
+    auto at=url.find("://");at=at==std::string::npos?0:url.find('/',at+3);if(at==std::string::npos)return "/";
+    const auto stop=url.find_first_of("?#",at);return url.substr(at,stop==std::string::npos?std::string::npos:stop-at);
+}
+bool http_trace_enabled(){static const bool enabled=std::getenv("X64ARM_TRACE_HTTP")!=nullptr;return enabled;}
 // 略過清單的切分與比對在 http_proxy_bypass.hpp，與 WinINet 的 IsHostInProxyBypassList 共用。
 using http_proxy_bypass::entries;
 std::string proxy_for_url(const HttpInput& input,const Url& url){
@@ -453,6 +459,7 @@ void run_websocket(const std::shared_ptr<WebSocketState>& state,const HttpInput&
             const auto colon=line.find(':');if(colon==std::string::npos)continue;auto value=line.substr(colon+1);const auto first=value.find_first_not_of(" \t");value=first==std::string::npos?"":value.substr(first);
             while(!value.empty() && (value.back()==' ' || value.back()=='\t'))value.pop_back();result.headers.emplace_back(line.substr(0,colon),std::move(value));
         }
+        if(http_trace_enabled())std::fprintf(stderr,"[ws] pid=%d host=%s path=%s status=%u\n",getpid(),parsed.host.c_str(),trace_path(input.url).c_str(),result.status);
         if(result.status==101){
             CryptoHash hash("SHA1",false,{});const auto source=key+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";hash.update({reinterpret_cast<const std::uint8_t*>(source.data()),source.size()});
             const auto expected=crypto_base64_encode(hash.digest());const auto requested=header_value(input.headers,"sec-websocket-protocol"),chosen=header_value(result.headers,"sec-websocket-protocol");
@@ -489,7 +496,9 @@ void run_websocket(const std::shared_ptr<WebSocketState>& state,const HttpInput&
             {std::lock_guard lock(state->mutex);state->result=std::move(result);}
             finish_handshake();curl_easy_cleanup(curl);return;
         }
-    }catch(const HttpError& error){std::lock_guard lock(state->mutex);state->result={};state->result.error=error.code;}
+    }catch(const HttpError& error){
+        if(http_trace_enabled())std::fprintf(stderr,"[ws-error] pid=%d path=%s error=%u\n",getpid(),trace_path(input.url).c_str(),error.code);
+        std::lock_guard lock(state->mutex);state->result={};state->result.error=error.code;}
     catch(...){std::lock_guard lock(state->mutex);state->result={};state->result.error=8;}
     if(!state->handshake_done.load()){finish_handshake();if(curl)curl_easy_cleanup(curl);return;}
     // 升級後的訊框迴圈：持續讀入（受接收上限節流）、寫出佇列、回覆 ping、保活 pong，雙方 close 後結束。
@@ -538,7 +547,9 @@ void run_websocket(const std::shared_ptr<WebSocketState>& state,const HttpInput&
             if(state->wake[0]>=0 && (fds[1].revents&POLLIN))state->drain();
         }
     }catch(...){std::lock_guard lock(state->mutex);if(!state->error)state->error=12030;}
-    {std::lock_guard lock(state->mutex);state->finished=true;if(state->cancel.load() && !state->error && !state->close_received)state->error=12017;}
+    {std::lock_guard lock(state->mutex);state->finished=true;if(state->cancel.load() && !state->error && !state->close_received)state->error=12017;
+     if(http_trace_enabled())std::fprintf(stderr,"[ws-end] pid=%d path=%s upgraded=%d error=%u close_received=%d close_code=%u cancel=%d\n",getpid(),trace_path(input.url).c_str(),
+         state->upgraded?1:0,state->error,state->close_received?1:0,static_cast<unsigned>(state->close_code),state->cancel.load()?1:0);}
     state->notify();curl_easy_cleanup(curl);
 }
 }
@@ -587,7 +598,13 @@ std::shared_ptr<NativeHttp> start_native_http(HttpInput input){
                 if(method!="HEAD" && send_body && (!input.body.empty() || method=="POST" || method=="PUT")){
                     curl_easy_setopt(curl,CURLOPT_POSTFIELDS,input.body.empty()?"":reinterpret_cast<const char*>(input.body.data()));curl_easy_setopt(curl,CURLOPT_POSTFIELDSIZE_LARGE,static_cast<curl_off_t>(input.body.size()));}
                 curl_easy_setopt(curl,CURLOPT_CUSTOMREQUEST,method.c_str());
+                // 診斷：X64ARM_TRACE_HTTP 時一併輸出 CURLcode 與 libcurl 的錯誤說明（12175 等對應自多種 TLS 失敗）。
+                static const bool trace_http=std::getenv("X64ARM_TRACE_HTTP")!=nullptr;
+                char curl_message[CURL_ERROR_SIZE]{};if(trace_http)curl_easy_setopt(curl,CURLOPT_ERRORBUFFER,curl_message);
+                if(trace_http)std::fprintf(stderr,"[http-start] pid=%d host=%s method=%s path=%s\n",getpid(),parsed.host.c_str(),method.c_str(),trace_path(url).c_str());
                 const auto code=curl_easy_perform(curl);if(!state->result.error)state->result.error=curl_error(code);
+                if(trace_http){curl_easy_setopt(curl,CURLOPT_ERRORBUFFER,nullptr);
+                    if(code!=CURLE_OK)std::fprintf(stderr,"[http-error] pid=%d host=%s curl=%d message=%s\n",getpid(),parsed.host.c_str(),static_cast<int>(code),curl_message[0]?curl_message:curl_easy_strerror(code));}
                 long status=0;curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,&status);state->result.status=static_cast<std::uint32_t>(status);
                 char* effective=nullptr;curl_easy_getinfo(curl,CURLINFO_EFFECTIVE_URL,&effective);if(effective)state->result.effective_url=effective;
                 if(parsed.scheme=="https")capture_peer_certificate(curl,parsed.host,parsed.port);

@@ -19,6 +19,7 @@
 #include <map>
 #include <bit>
 #include <ctime>
+#include <zlib.h>
 
 namespace x64arm {
 namespace {
@@ -39,7 +40,8 @@ std::span<const WindowsServiceDescriptor> shell_utility_service_descriptors(){
         {"shell32.dll","Control_RunDLL",4,0,0,0x8},{"shell32.dll","Control_RunDLLA",4,0,0,0x8},{"shell32.dll","Control_RunDLLW",4,0,0,0x8},
         {"shell32.dll","SHHelpShortcuts_RunDLL",4,0,0,0x8},{"shell32.dll","SHHelpShortcuts_RunDLLA",4,0,0,0x8},{"shell32.dll","SHHelpShortcuts_RunDLLW",4,0,0,0x8},
         {"shell32.dll","SHFormatDrive",4,0,0,0xe},{"shell32.dll","RegenerateUserEnvironment",2,0,0,0x2},{"shell32.dll","WOWShellExecute",7,0,0,0x20},
-        {"shell32.dll","SHLoadInProc",1},
+        {"shell32.dll","SHLoadInProc",1},{"shell32.dll","SHLoadOLE",1},{"shell32.dll","SHRunControlPanel",2},{"internal-shell-control-panel","Thread",1},
+        {"shell32.dll","PathProcessCommand",4,0,0,0xc},{"shell32.dll","SHCreateProcessAsUserW",1},
         {"advpack.dll","IsNTAdmin",2,0,0,1},{"advpack.dll","NeedRebootInit",0},{"advpack.dll","NeedReboot",1,0,0,1},{"advpack.dll","RegisterOCX",4,0,0,8},
         {"advpack.dll","LaunchINFSection",4,0,0,8},{"advpack.dll","LaunchINFSectionA",4,0,0,8},{"advpack.dll","LaunchINFSectionW",4,0,0,8},
         {"advpack.dll","LaunchINFSectionEx",4,0,0,8},{"advpack.dll","LaunchINFSectionExA",4,0,0,8},{"advpack.dll","LaunchINFSectionExW",4,0,0,8},
@@ -52,6 +54,14 @@ std::span<const WindowsServiceDescriptor> shell_utility_service_descriptors(){
         {"advpack.dll","AdvInstallFile",7,0,0,0x60},{"advpack.dll","AdvInstallFileA",7,0,0,0x60},{"advpack.dll","AdvInstallFileW",7,0,0,0x60},
         {"advpack.dll","RunSetupCommand",8,0,0,0x40},{"advpack.dll","RunSetupCommandA",8,0,0,0x40},{"advpack.dll","RunSetupCommandW",8,0,0,0x40},
         {"advpack.dll","RegInstall",3},{"advpack.dll","RegInstallA",3},{"advpack.dll","RegInstallW",3},
+        {"advpack.dll","FileSaveRestore",5,0,0,0x10},{"advpack.dll","FileSaveRestoreA",5,0,0,0x10},{"advpack.dll","FileSaveRestoreW",5,0,0,0x10},
+        {"advpack.dll","FileSaveRestoreOnINF",7,0,0,0x40},{"advpack.dll","FileSaveRestoreOnINFA",7,0,0,0x40},{"advpack.dll","FileSaveRestoreOnINFW",7,0,0,0x40},
+        {"advpack.dll","RebootCheckOnInstall",4,0,0,0x8},{"advpack.dll","RebootCheckOnInstallA",4,0,0,0x8},{"advpack.dll","RebootCheckOnInstallW",4,0,0,0x8},
+        {"advpack.dll","RegRestoreAll",3},{"advpack.dll","RegRestoreAllA",3},{"advpack.dll","RegRestoreAllW",3},
+        {"advpack.dll","RegSaveRestore",7,0,0,0x40},{"advpack.dll","RegSaveRestoreA",7,0,0,0x40},{"advpack.dll","RegSaveRestoreW",7,0,0,0x40},
+        {"advpack.dll","RegSaveRestoreOnINF",7,0,0,0x40},{"advpack.dll","RegSaveRestoreOnINFA",7,0,0,0x40},{"advpack.dll","RegSaveRestoreOnINFW",7,0,0,0x40},
+        {"advpack.dll","UserInstStubWrapper",4,0,0,0x8},{"advpack.dll","UserInstStubWrapperA",4,0,0,0x8},{"advpack.dll","UserInstStubWrapperW",4,0,0,0x8},
+        {"advpack.dll","UserUnInstStubWrapper",4,0,0,0x8},{"advpack.dll","UserUnInstStubWrapperA",4,0,0,0x8},{"advpack.dll","UserUnInstStubWrapperW",4,0,0,0x8},
         {"urlmon.dll","CompareSecurityIds",5,0,0,0x1a},{"urlmon.dll","CoInternetGetSecurityUrl",4,0,0,0xc},{"urlmon.dll","HlinkSimpleNavigateToString",8,0,0,0xc0},{"urlmon.dll","HlinkNavigateString",2},
         {"urlmon.dll","CoInternetIsFeatureEnabled",2,0,0,3},{"urlmon.dll","CoInternetSetFeatureEnabled",3,0,0,7},{"urlmon.dll","CoInternetIsFeatureEnabledForUrl",4,0,0,3},
         {"urlmon.dll","IsLoggingEnabledA",1},{"urlmon.dll","IsLoggingEnabledW",1},{"urlmon.dll","ShouldShowIntranetWarningSecband",1,0,0,1},{"urlmon.dll","IsAsyncMoniker",1},
@@ -73,6 +83,8 @@ std::span<const WindowsServiceDescriptor> shell_utility_service_descriptors(){
         {"urlmon.dll","RegisterBindStatusCallback",4,0,0,8},{"urlmon.dll","RevokeBindStatusCallback",2},{"urlmon.dll","CreateAsyncBindCtx",4,0,0,1},{"urlmon.dll","CreateAsyncBindCtxEx",6,0,0,0x22},
         {"url.dll","FileProtocolHandler",4,0,0,8},{"url.dll","FileProtocolHandlerA",4,0,0,8},{"url.dll","OpenURL",4,0,0,8},{"url.dll","OpenURLA",4,0,0,8},
         {"url.dll","InetIsOffline",1,0,0,1},{"url.dll","TranslateURLA",3,0,0,2},{"url.dll","TranslateURLW",3,0,0,2},
+        {"url.dll","URLAssociationDialogA",6,0,0,0x22},{"url.dll","URLAssociationDialogW",6,0,0,0x22},
+        {"url.dll","MIMEAssociationDialogA",6,0,0,0x22},{"url.dll","MIMEAssociationDialogW",6,0,0,0x22},
         {"shell32.dll","SHEvaluateSystemCommandTemplate",4},{"shell32.dll","ShellHookProc",3,0,0,0x1},
         {"shell32.dll","DllInstall",2,0,0,0x1},{"shell32.dll","DllRegisterServer",0},{"shell32.dll","DllUnregisterServer",0}};
     return table;
@@ -310,6 +322,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell_utilities(GuestState&
             }
 #include "shell_rundll_entries.inc"
 #include "advpack_install.inc"
+#include "advpack_backup.inc"
 #include "urlmon_misc.inc"
             if(name.starts_with("ShellExec_RunDLL")){
                 // (hwnd, hinst, pszCmdLine, nCmdShow)

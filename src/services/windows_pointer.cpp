@@ -171,7 +171,7 @@ std::span<const WindowsServiceDescriptor> pointer_service_descriptors(){
         // INPUT_MESSAGE_SOURCE：最近取出訊息的裝置與來源；SendMessage 期間改由 GetCIMSSM 取寄送端的來源。
         {"user32.dll","GetCurrentInputMessageSource",1},{"user32.dll","GetCIMSSM",1},
         // 滑鼠是否以 WM_POINTER 傳遞（Windows 8 起）。
-        {"user32.dll","EnableMouseInPointer",1},{"user32.dll","IsMouseInPointerEnabled",0},
+        {"user32.dll","EnableMouseInPointer",1},{"user32.dll","EnableMouseInPointerForThread",0},{"user32.dll","IsMouseInPointerEnabled",0},
 #define WINTAB_EXPORT(name,ordinal,args,dwords) {"wintab32.dll",#name,args,0,0,dwords},
 #include "wintab_exports.inc"
 #undef WINTAB_EXPORT
@@ -347,6 +347,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_pointer_input(GuestState& s
             if(bridge.mouse_in_pointer_set){if(enable!=bridge.mouse_in_pointer)fail(5);else result=1;}
             else if(enable)fail(50);
             else{bridge.mouse_in_pointer_set=true;bridge.mouse_in_pointer=false;result=1;}
+        }else if(name=="EnableMouseInPointerForThread"){
+            // ()：只對呼叫端執行緒啟用滑鼠的指標輸入。與 EnableMouseInPointer 共用同一個輸入橋接限制：程序已啟用時回 TRUE，
+            // 否則（PT_MOUSE 封包尚未接上輸入路徑）回 ERROR_NOT_SUPPORTED，執行緒照常收到 WM_MOUSE* 訊息。
+            if(bridge.mouse_in_pointer)result=1;else fail(50);
         }else if(name=="RegisterPointerDeviceNotifications"){
             if(!gui_.windows.contains(arg(0)))fail(1400);
             else {

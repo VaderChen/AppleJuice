@@ -27,7 +27,9 @@ inline Tokens tokenize(std::string_view text){
             bool closed=false;while(i<text.size()){if(text[i]=='\\'){i=std::min(text.size(),i+2);continue;}if(static_cast<unsigned char>(text[i++])==c){closed=true;break;}}if(!closed)throw std::invalid_argument("HLSL 字串未結束");
         }else if(i<text.size()){
             const auto pair=text.substr(start,2);
-            if(pair=="::" || pair=="==" || pair=="!=" || pair=="<=" || pair==">=" || pair=="&&" || pair=="||" || pair=="++" || pair=="--" || pair=="+=" || pair=="-=" || pair=="*=" || pair=="/=" || pair=="<<" || pair==">>")++i;
+            if(text.substr(start,3)=="<<=" || text.substr(start,3)==">>=")i+=2;
+            else if(pair=="::" || pair=="==" || pair=="!=" || pair=="<=" || pair==">=" || pair=="&&" || pair=="||" || pair=="++" || pair=="--" || pair=="+=" || pair=="-=" || pair=="*=" || pair=="/=" ||
+                    pair=="%=" || pair=="&=" || pair=="|=" || pair=="^=" || pair=="<<" || pair==">>")++i;
         }
         out.emplace_back(text.substr(start,i-start));
     }

@@ -1,6 +1,7 @@
     if(service.family=="t2embed.dll"){
         auto name=service.symbol;
-        if(name.starts_with('_')){name.remove_prefix(1);name.remove_suffix(2);} // stdcall 的 @8 別名
+        if(name.starts_with('_')){name.remove_prefix(1);name=name.substr(0,name.find('@'));} // stdcall 的 _名稱@N 別名
+#include "font_embedding_streams.inc"
         const bool privilege=name=="TTGetEmbeddingType";
         const bool set=name=="TTEnableEmbeddingForFacename";
         const bool from_dc=privilege || name=="TTIsEmbeddingEnabled";

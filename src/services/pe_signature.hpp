@@ -37,4 +37,6 @@ bool is_catalog_file(std::span<const std::uint8_t>);
 bool certificate_self_signed(std::span<const std::uint8_t> der);
 std::vector<std::uint8_t> catalog_file_hash(std::span<const std::uint8_t>,std::string_view algorithm);
 PeSignature authenticate_microsoft_pe(std::span<const std::uint8_t> bytes);
+// PKCS #7 中 DER 與 signer_der 相同的簽署者已驗證的時間戳時間（PKCS #9 連署或 RFC 3161；時間戳憑證鏈以 roots 驗證）；沒有或驗證失敗時為空。
+std::optional<std::int64_t> verified_signer_timestamp(std::span<const std::uint8_t> pkcs7,std::span<const std::uint8_t> signer_der,std::string_view roots);
 }

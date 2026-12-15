@@ -517,7 +517,23 @@ std::uint32_t WindowsServices::process_memory_copy(GuestMemory& memory,std::uint
                 auto mapping=memory.query(GuestAddress{destination});if(!mapping)mapping=memory.next_mapping(GuestAddress{destination});
                 for(;mapping && mapping->base.value<end;mapping=memory.next_mapping(GuestAddress{mapping->base.value+mapping->size}))if(mapping->permissions&permission(Access::Execute))return 1655;
             }
-            memory.check(GuestAddress{source},static_cast<std::size_t>(size),Access::Read);memory.check(GuestAddress{destination},static_cast<std::size_t>(size),Access::Write);
+            memory.check(GuestAddress{source},static_cast<std::size_t>(size),Access::Read);
+            // kernel32 的 WriteProcessMemory（與 Windows 相同）：目的地第一頁不可寫但可執行時，整段暫時改成 PAGE_EXECUTE_READWRITE、
+            // 寫入後以第一頁原保護還原（失效轉譯碼與清除指令快取沿用保護變更與寫入的既有契約）；唯讀或不可存取則失敗（ERROR_NOACCESS）。
+            // 保護層以此直接修補程式碼頁（例如掛勾 ntdll 入口）。NtWriteVirtualMemory 不做此處理。
+            if(writing && !native && size){
+                const auto mapping=memory.query(GuestAddress{destination});
+                if(mapping && !(mapping->permissions&permission(Access::Write))){
+                    const auto old=virtual_memory_information(memory,destination).protection&0xffU;
+                    if(old!=0x10U && old!=0x20U)return 998;
+                    std::array<std::uint64_t,5> values{destination,size,0x40U,0,0};
+                    if(local_memory_operation(memory,4,values,-1))return 998;
+                    const auto restore=[&]{std::array<std::uint64_t,5> back{destination,size,values[4],0,0};(void)local_memory_operation(memory,4,back,-1);};
+                    try{memory.move(GuestAddress{destination},GuestAddress{source},static_cast<std::size_t>(size));}catch(...){restore();throw;}
+                    restore();copied=size;return 0;
+                }
+            }
+            memory.check(GuestAddress{destination},static_cast<std::size_t>(size),Access::Write);
             // 沿用 SDK 的重疊／別名與可執行頁失效契約，不再另配一份完整大小的服務層暫存。
             memory.move(GuestAddress{destination},GuestAddress{source},static_cast<std::size_t>(size));copied=size;return 0;
         }

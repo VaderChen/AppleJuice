@@ -10,6 +10,12 @@
 #include "windows_thread_segments.hpp"
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <optional>
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <unistd.h>
@@ -17,6 +23,22 @@
 
 namespace x64arm {
 namespace {
+// 診斷：X64ARM_TRACE_PROCESS_INFO=1 依「查詢／設定 × 資訊類別」累計 Nt*InformationProcess／Thread 的服務耗時，每 512 次印一行 [procinfo]。
+struct ProcessInfoTimer {
+    std::uint32_t key;std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
+    explicit ProcessInfoTimer(std::uint32_t value):key(value){}
+    ProcessInfoTimer(const ProcessInfoTimer&)=delete;ProcessInfoTimer& operator=(const ProcessInfoTimer&)=delete;
+    ~ProcessInfoTimer(){
+        static std::mutex lock;static std::map<std::uint32_t,std::pair<std::uint64_t,std::uint64_t>> table;static std::uint64_t calls=0;
+        const auto ns=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count());
+        const std::lock_guard guard(lock);auto& entry=table[key];++entry.first;entry.second+=ns;
+        if(++calls%512)return;
+        std::fprintf(stderr,"[procinfo] calls=%llu",static_cast<unsigned long long>(calls));
+        for(const auto& [k,item]:table)std::fprintf(stderr," %s%s%u=%llu/%.1fms",k&0x20000U?"set":"q",k&0x10000U?"P":"T",k&0xffffU,
+            static_cast<unsigned long long>(item.first),static_cast<double>(item.second)/1e6);
+        std::fprintf(stderr,"\n");
+    }
+};
 template<class Files,class Accepts,class Sockets> bool pending_io(std::uint64_t thread,const Files& files,const Accepts& accepts,const Sockets& sockets){
     const auto pending=[&](const auto& items){return std::any_of(items.begin(),items.end(),[&](const auto& item){return item.thread==thread && !item.done;});};
     return pending(files) || pending(accepts) || pending(sockets);
@@ -272,9 +294,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_process(GuestState& stat
         }
         const bool query64=service.symbol.ends_with("Wow64QueryInformationProcess64");
         const auto cls=static_cast<std::uint32_t>(call(1));const bool process=query64 || service.symbol.ends_with("Process"),setting=service.symbol.find("SetInformation")!=service.symbol.npos;
+        static const bool trace_process_info=std::getenv("X64ARM_TRACE_PROCESS_INFO")!=nullptr;
+        std::optional<ProcessInfoTimer> process_info_timer;
+        if(trace_process_info)process_info_timer.emplace((cls&0xffffU)|(process?0x10000U:0U)|(setting?0x20000U:0U));
         const bool narrow=x86_ && !query64;const auto unit=narrow?4U:8U;
         const auto length=static_cast<std::uint32_t>(call(3));const auto output=call(2);
         if(!setting && call(4))memory.check(GuestAddress{call(4)},4,Access::Write);
+        // 協調者本地完成（見 plain_local_service 的 NtQueryInformationProcess）：本程序的查詢只讀程序狀態並寫回參數緩衝區。
+        // 其他程序要經 IPC 往返，只有已快取的映像名稱（類別 27，存取權與存活仍照常核對）可留在本地，其餘在取值前交回。
+        if(local_plain_service_ && process && !current_process_handle(call(0))){
+            const auto target=process_handle_pid(call(0),0);
+            if(cls!=27 || !target || !remote_process_available(target))throw LocalServiceRefused{};
+        }
         if(query64 && cls!=0 && cls!=20 && cls!=26 && cls!=27 && cls!=58)return finish(0xc0000003U);
         if(query64 && cls==0 && length<48){if(call(4))memory.store(GuestAddress{call(4)},32,48);return finish(0xc0000004U);}
 #ifdef X64ARM_HOST_SERVICES_MEMORY_WATCH
@@ -312,6 +343,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_process(GuestState& stat
             memory.store(GuestAddress{output},32,present?0U:1U);return finish(0);
         }
         std::array<std::uint64_t,5> values{};std::uint32_t pid{},bits{};std::uint64_t tid{},birth{};std::uint32_t error=0;
+#if !defined(_WIN32)
+        if(process && cls!=0 && cls!=26 && !current_process_handle(call(0),0x400) && !current_process_handle(call(0),0x1000)){
+            // 只需 PID 的類別（映像名稱、handle 數、handle 清單、常數類別）不做 op 0 的跨程序往返：存取權與 handle 種類照
+            // process_basic_information 核對，對方的實際存取由各類別自己的 process_memory_target 或 IPC 驗證。
+            // 《Forza Horizon 6》的保護層掃描對其他程序反覆查類別 27，快取命中時仍每次付出約 1.9 ms 的 op 0 往返。
+            if(current_process_handle(call(0)))error=5;
+            else if(const auto target=process_handle_pid(call(0),0x400U)?process_handle_pid(call(0),0x400U):process_handle_pid(call(0),0x1000U))pid=target;
+            else error=process_handle_pid(call(0),0)?5U:6U;
+            if(error)return finish(error==6 && !object_type(call(0)).empty()?0xc0000024U:native_status(error));
+        }else
+#endif
         if(process){error=process_basic_information(memory,call(0),values,pid,bits);if(error)return finish(error==6 && !object_type(call(0)).empty()?0xc0000024U:native_status(error));}
         else {
             tid=thread_id(call(0));
@@ -377,16 +419,42 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_process(GuestState& stat
         else if(process && cls==61){bytes.resize(1);}
         else if(process && cls==27){
 #if !defined(_WIN32)
-            auto name=(std::filesystem::temp_directory_path()/"x64arm-image-XXXXXX").string();std::vector<char> pattern(name.begin(),name.end());pattern.push_back(0);
-            const auto fd=::mkstemp(pattern.data());if(fd<0)return finish(0xc0000017U);
-            struct Close{int fd;~Close(){::close(fd);}} cleanup{fd};(void)::unlink(pattern.data());(void)::fcntl(fd,F_SETFD,FD_CLOEXEC);
-            if(::ftruncate(fd,65534))return finish(0xc0000017U);
-            if(pid==process_id())error=local_process_information(6,values,bits,fd);
-            else {std::uint32_t target_pid{};error=process_memory_target(memory,call(0),0x400U,target_pid,birth);if(error==5)error=process_memory_target(memory,call(0),0x1000U,target_pid,birth);if(!error)error=remote_process_request(memory,pid,birth,14,6,values,bits,fd);}
-            if(error)return finish(native_status(error));if(values[0]<2 || values[0]>65534 || values[0]%2)return finish(0xc000000dU);
-            const auto header=narrow?8U:16U;bytes.resize(header+values[0]);
-            std::size_t done=0;while(done<values[0]){const auto count=::pread(fd,bytes.data()+header+done,static_cast<std::size_t>(values[0]-done),static_cast<off_t>(done));if(count<0 && errno==EINTR)continue;if(count<=0)return finish(0xc000000dU);done+=static_cast<std::size_t>(count);}
-            put(0,2,values[0]-2);put(2,2,values[0]);put(narrow?4U:8U,unit,output+header);
+            // 映像路徑在程序生命期內不變：依（PID, 出生身分）快取 UTF-16 名稱，存取權每次照常核對。保護層的掃描迴圈對同一批
+            // 程序反覆查詢（《Forza Horizon 6》開機到標題約 2100 次、每次建暫存檔＋跨程序往返約 5 ms、全在協調者上）。
+            // 本程序以 UINT64_MAX 作出生身分。X64ARM_PROCESS_IMAGE_CACHE=0 關閉。
+            static const bool image_cache_enabled=[]{const auto* value=std::getenv("X64ARM_PROCESS_IMAGE_CACHE");return !value || std::string_view(value)!="0";}();
+            static std::mutex image_cache_lock;static std::map<std::pair<std::uint32_t,std::uint64_t>,std::vector<std::uint8_t>> image_cache;
+            std::uint64_t image_birth=UINT64_MAX;
+            if(pid!=process_id()){
+                std::uint32_t target_pid{};error=process_memory_target(memory,call(0),0x400U,target_pid,birth);
+                if(error==5)error=process_memory_target(memory,call(0),0x1000U,target_pid,birth);
+                if(error)return finish(native_status(error));
+                image_birth=birth;
+            }
+            std::vector<std::uint8_t> image_name;
+            if(image_cache_enabled){
+                const std::lock_guard guard(image_cache_lock);
+                if(const auto found=image_cache.find({pid,image_birth});found!=image_cache.end())image_name=found->second;
+            }
+            if(image_name.empty()){
+                if(local_plain_service_ && pid!=process_id())throw LocalServiceRefused{};
+                auto name=(std::filesystem::temp_directory_path()/"x64arm-image-XXXXXX").string();std::vector<char> pattern(name.begin(),name.end());pattern.push_back(0);
+                const auto fd=::mkstemp(pattern.data());if(fd<0)return finish(0xc0000017U);
+                struct Close{int fd;~Close(){::close(fd);}} cleanup{fd};(void)::unlink(pattern.data());(void)::fcntl(fd,F_SETFD,FD_CLOEXEC);
+                if(::ftruncate(fd,65534))return finish(0xc0000017U);
+                error=pid==process_id()?local_process_information(6,values,bits,fd):remote_process_request(memory,pid,birth,14,6,values,bits,fd);
+                if(error)return finish(native_status(error));if(values[0]<2 || values[0]>65534 || values[0]%2)return finish(0xc000000dU);
+                image_name.resize(static_cast<std::size_t>(values[0]));
+                std::size_t done=0;while(done<image_name.size()){const auto count=::pread(fd,image_name.data()+done,image_name.size()-done,static_cast<off_t>(done));if(count<0 && errno==EINTR)continue;if(count<=0)return finish(0xc000000dU);done+=static_cast<std::size_t>(count);}
+                if(image_cache_enabled){
+                    const std::lock_guard guard(image_cache_lock);
+                    if(image_cache.size()>=256)image_cache.clear();
+                    image_cache.insert_or_assign({pid,image_birth},image_name);
+                }
+            }
+            const auto header=narrow?8U:16U;bytes.resize(header+image_name.size());
+            std::copy(image_name.begin(),image_name.end(),bytes.begin()+header);
+            put(0,2,image_name.size()-2);put(2,2,image_name.size());put(narrow?4U:8U,unit,output+header);
 #else
             return finish(0xc00000bbU);
 #endif

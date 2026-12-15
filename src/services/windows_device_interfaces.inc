@@ -44,10 +44,13 @@
                 const auto& entry=info.interfaces.at(*token);const auto& node=nodes.at(entry.node);const auto error=interface_property_call(node,node.interface_guid,false);
                 if(error)return failed(error);return finish(1);
             }
-            if(name.starts_with("SetupDiGetDeviceInterfaceDetail") || name=="SetupDiOpenDeviceInterfaceRegKey" || name=="SetupDiDeleteDeviceInterfaceData"){
+            if(name.starts_with("SetupDiGetDeviceInterfaceDetail") || name=="SetupDiOpenDeviceInterfaceRegKey" || name=="SetupDiDeleteDeviceInterfaceData" || name=="SetupDiDeleteDeviceInterfaceRegKey"){
                 const auto token=read_interface(arg(1));if(!token)return failed(87);
                 const auto& entry=info.interfaces.at(*token);const auto node_handle=entry.node;const auto& node=nodes.at(node_handle);
                 if(name=="SetupDiDeleteDeviceInterfaceData"){info.interfaces.erase(*token);return finish(1);}
+                if(name=="SetupDiDeleteDeviceInterfaceRegKey"){ // (DeviceInfoSet, DeviceInterfaceData, Reserved 須為 0)
+                    if(arg(2))return failed(87);if(const auto error=delete_interface_key(node,entry.guid))return failed(error);return finish(1);
+                }
                 if(name.starts_with("SetupDiGetDeviceInterfaceDetail")){
                     if((!arg(2) && arg(3)) || (arg(2) && arg(3)<4+(wide?2U:1U)))return failed(87);
                     const auto encoded=utf16_to_utf8(node.interface_path);
@@ -65,5 +68,5 @@
                 }
                 if(arg(2) || (arg(3)&0x300U)==0x300U)return failed(87);
                 if((arg(3)&0x200U) || (arg(3)&~0x020f013fU))return failed(50);
-                const auto [error,handle]=open_interface_key(node,entry.guid,static_cast<std::uint32_t>(arg(3)));if(error)return failed(error);return finish(handle);
+                const auto [error,handle]=open_interface_key(node,entry.guid,static_cast<std::uint32_t>(arg(3)),true);if(error)return failed(error);return finish(handle);
             }

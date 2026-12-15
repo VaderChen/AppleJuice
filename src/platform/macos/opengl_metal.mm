@@ -761,7 +761,24 @@ class MetalGl final:public NativeOpenGlContext {
             }
             text+="}";
         }
+        hang_dump(label);
         return text;
+    }
+    // 診斷 X64ARM_METAL_HANG_DUMP_DIR=<目錄>＋X64ARM_METAL_HANG_DUMP_KEYS=<內容雜湊,…>：GPU 卡住時把命中著色器的各繫結範圍
+    // （每個最多 4 MiB）寫成 <序號>-<雜湊>-<tag>.bin，內容是卡住當下的記憶體，用來核對迴圈次數等資料。
+    static void hang_dump(const HangLabel& label){
+        static const char* const dir=std::getenv("X64ARM_METAL_HANG_DUMP_DIR");static const char* const keys=std::getenv("X64ARM_METAL_HANG_DUMP_KEYS");
+        if(!dir || !keys || label.name.size()<19)return;
+        const auto hash=label.name.substr(3,16);
+        if(std::string_view(keys)!="*" && std::string_view(keys).find(hash)==std::string_view::npos)return;
+        static std::atomic<unsigned> serial{0};const auto index=serial++;if(index>=256)return;
+        for(const auto& binding:label.bindings){
+            if(!binding.buffer.contents || binding.first>=binding.buffer.length)continue;
+            const auto end=std::min<std::uint64_t>(binding.buffer.length,binding.count?binding.first+binding.count:binding.buffer.length);
+            const auto size=std::min<std::uint64_t>(end-binding.first,4u<<20);
+            char name[64];std::snprintf(name,sizeof name,"/%03u-%s-%s.bin",index,hash.c_str(),binding.tag.c_str());
+            if(auto* out=std::fopen((std::string(dir)+name).c_str(),"wb")){std::fwrite(static_cast<const std::uint8_t*>(binding.buffer.contents)+binding.first,1,size,out);std::fclose(out);}
+        }
     }
     // glDeleteTextures 後仍可能被已編碼／在途命令引用的紋理（連同 GPU 額度）：送出時掛到該批次，批次完成才釋放，
     // 不必為刪除整個同步等 GPU（D3D9 每次把第 0 層貼圖設為 NULL 都會刪除名稱 1）。X64ARM_METAL_DELETE_SYNC=1 恢復同步。

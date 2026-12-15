@@ -7,4 +7,5 @@ bool output_available(){return false;}
 std::unique_ptr<Output> open_output(std::shared_ptr<Buffer>){throw std::runtime_error("Core Audio requires macOS");}
 std::unique_ptr<Output> open_output(std::shared_ptr<Buffer>,std::string_view){throw std::runtime_error("Core Audio requires macOS");}
 std::vector<DeviceInfo> devices(){return {};}
+void retire_output(std::unique_ptr<Output> output) noexcept {output.reset();}
 }

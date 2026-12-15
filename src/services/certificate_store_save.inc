@@ -10,7 +10,7 @@ std::vector<std::uint8_t> serialized_key_info(const std::vector<std::uint8_t>& v
 // 序列化 key provider info 的反向轉換：相對位移的 CRYPT_KEY_PROV_INFO 轉回內部格式。
 std::vector<std::uint8_t> deserialized_key_info(std::span<const std::uint8_t> value){
     const auto get=[&](std::size_t at){if(at>value.size() || value.size()-at<4)throw CertificateError{0x80092004};std::uint32_t n=0;for(unsigned i=0;i<4;++i)n|=std::uint32_t{value[at+i]}<<(8*i);return n;};
-    const auto text=[&](std::size_t at){const auto offset=get(at);if(!offset)return std::string{};std::u16string out;for(auto i=static_cast<std::size_t>(offset);i+1<value.size();i+=2){const auto c=static_cast<char16_t>(value[i]|(value[i+1]<<8));if(!c)break;out+=c;}return utf16_to_utf8(out);};
+    const auto text=[&](std::size_t at){const auto offset=get(at);if(!offset)return std::string{};std::u16string out;for(auto i=static_cast<std::size_t>(offset);i+1<value.size();i+=2){const auto c=static_cast<char16_t>(value[i]|(value[i+1]<<8));if(!c)break;out+=c;}return utf16_to_utf8_lossy(out);};
     KeyProviderInfo info;info.container=text(0);info.name=text(4);info.type=get(8);info.flags=get(12);const auto count=get(16);info.spec=get(24);if(count>64)throw CertificateError{0x80092004};
     for(std::uint32_t i=0;i<count;++i){const auto at=std::size_t{get(20)}+i*16;KeyProviderParameter param;param.id=get(at);const auto offset=get(at+4),size=get(at+8);param.flags=get(at+12);
         if(size){if(offset>value.size() || size>value.size()-offset)throw CertificateError{0x80092004};param.bytes.assign(value.begin()+offset,value.begin()+offset+size);}info.parameters.push_back(std::move(param));}

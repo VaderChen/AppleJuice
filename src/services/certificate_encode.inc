@@ -170,6 +170,11 @@ struct Encode {
         case 14:case 26:return bits(at);
         case 15:{std::vector<Bytes> fields;if(get(at))fields.push_back(der_object(1,Bytes{255}));if(get(at+4))fields.push_back(integer32(static_cast<std::uint32_t>(get(at+8)),true));return sequence(fields);}
         case 17:case 30:return date(at,kind==17);case 19:case 43:case 72:return rsa(at,kind);case 25:return der_object(4,blob(at));
+        case 44:{ // CRYPT_PRIVATE_KEY_INFO → PrivateKeyInfo（attributes 以 [0] IMPLICIT 編碼）
+            std::vector<Bytes> fields{integer32(static_cast<std::uint32_t>(get(at)),true),algorithm(at+unit),der_object(4,blob(at+4*unit))};
+            if(const auto attributes_at=pointer(at+6*unit)){auto value=attributes(attributes_at);value[0]=0xa0;fields.push_back(std::move(value));}
+            return sequence(fields);}
+        case 45:return sequence({algorithm(at),der_object(4,blob(at+3*unit))}); // CRYPT_ENCRYPTED_PRIVATE_KEY_INFO
         case 27:case 29:return integer32(static_cast<std::uint32_t>(get(at)),false,kind==29?10:2);
         case 28:case 38:return number(blob(at),kind==38);
         case 39:case 47:{std::vector<Bytes> fields;for(unsigned i=0;i<(kind==39?3U:2U);++i)fields.push_back(number(blob(at+i*2*unit),true));return sequence(fields);}

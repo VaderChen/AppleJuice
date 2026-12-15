@@ -1,7 +1,7 @@
-// amsi.dll（Antimalware Scan Interface）與 sfc.dll／sfc_os.dll（Windows 檔案保護、系統還原點）。
+// amsi.dll（Antimalware Scan Interface）與 sfc.dll／sfc_os.dll／srclient.dll（Windows 檔案保護、系統還原點）。
 // AMSI：沙盒沒有登記任何反惡意程式提供者，掃描結果為 AMSI_RESULT_NOT_DETECTED（1）；context 與 session 仍依契約驗證。
 // SFC：系統檔案由引擎內建提供，沒有 Windows 檔案保護清單，也沒有系統還原服務。
-if(service.family=="amsi.dll" || service.family=="sfc.dll" || service.family=="sfc_os.dll"){
+if(service.family=="amsi.dll" || service.family=="sfc.dll" || service.family=="sfc_os.dll" || service.family=="srclient.dll"){
     const WindowsCall call(state,memory,service);const auto name=service.symbol;
     const auto done=[&](std::uint64_t value){call.return_to(state,value);return std::optional<std::uint32_t>{};};
     const auto failed=[&](std::uint32_t error){last_error_=error;call.return_to(state,0);return std::optional<std::uint32_t>{};};
@@ -43,6 +43,17 @@ if(service.family=="amsi.dll" || service.family=="sfc.dll" || service.family=="s
             // (HANDLE RpcHandle, LPCWSTR ProtFileName)：不在保護清單回 FALSE，LastError＝ERROR_FILE_NOT_FOUND。
             if(!call(1))return failed(87);(void)read_utf16(memory,GuestAddress{call(1)},32768);return failed(2);
         }
+        if(name=="SfpVerifyFile"){
+            // (LPCSTR pszFileName, LPSTR pszError, DWORD dwErrSize)：沒有受保護檔案清單與目錄可比對，與 SfcIsFileProtected 相同視為不在保護範圍：
+            // 回 FALSE、LastError＝ERROR_FILE_NOT_FOUND，並把對應的系統錯誤訊息寫入 pszError（依 dwErrSize 截斷）。
+            if(!call(0))return failed(87);(void)read_ansi(memory,call(0),32768);
+            const auto size=static_cast<std::uint32_t>(call(2));
+            if(call(1) && size){
+                memory.check(GuestAddress{call(1)},size,Access::Write);
+                if(!nested_service(state,memory,"kernel32.dll","FormatMessageA",{0x1200,0,2,0,call(1),size,0}))memory.store(GuestAddress{call(1)},8,0); // FROM_SYSTEM｜IGNORE_INSERTS
+            }
+            return failed(2);
+        }
         if(name=="SfcIsKeyProtected"){
             // (HKEY KeyHandle, LPCWSTR SubKeyName, REGSAM KeySam)：沒有受保護的機碼。
             if(!call(0))return failed(6);return failed(2);
@@ -57,6 +68,8 @@ if(service.family=="amsi.dll" || service.family=="sfc.dll" || service.family=="s
             memory.check(GuestAddress{call(1)},12,Access::Write);memory.store(GuestAddress{call(1)},32,1058);memory.store(GuestAddress{call(1)+4},64,0);
             return failed(1058);
         }
+        // SRRemoveRestorePoint(DWORD dwRPNum)：回傳錯誤碼。沒有系統還原服務，ERROR_SERVICE_DISABLED。
+        if(name=="SRRemoveRestorePoint")return done(1058);
         throw HostCallFault("未知的 sfc 入口");
     }catch(const MemoryFault&){if(service.family=="amsi.dll")return done(e_invalidarg);return failed(998);}
 }

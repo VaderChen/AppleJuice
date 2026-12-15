@@ -56,6 +56,7 @@
 #include "d3dx_shader_entry.hpp"
 #include "texture_transform.hpp"
 #include "hlsl_include.hpp"
+#include "hlsl_library.hpp"
 #include "dxbc_reflection.hpp"
 #include "d3d_stream_output.hpp"
 #include <algorithm>
@@ -916,6 +917,12 @@ bool WindowsServices::d3d11_local_eligible(const GuestState& state,GuestMemory& 
         const auto guid=read_guid(memory,call(1));
         if(id.kind==Kind::Texture && (guid==IID_ID3D11Texture2D || guid==IID_ID3D11Resource))return verdict(7,true);
         if(id.kind==Kind::BufferObject && (guid==IID_ID3D11Buffer || guid==IID_ID3D11Resource))return verdict(7,true);
+        // DXGI 介面卡／工廠查自己支援的介面（IDXGIAdapter～4、IDXGIFactory～7、IDXGIObject）與任一物件查 IUnknown：完整路徑的目標種類
+        // 就是物件本身，上面已核對該介面早已建立，同樣只加參考計數回傳同一指標。《Forza Horizon 6》反覆查 IDXGIAdapter3
+        //（開機到標題約 5.4 萬次、Continue 後每次全停約 0.5 ms）。
+        if(guid==IID_IUnknown)return verdict(7,true);
+        if(id.kind==Kind::Adapter && (dxgi_adapter_guid(guid) || guid==IID_IDXGIObject))return verdict(7,true);
+        if(id.kind==Kind::Factory && (dxgi_factory_guid(guid) || guid==IID_IDXGIObject))return verdict(7,true);
         return verdict(6,false);
     }
     // worker 上：FinishCommandList 只取預備槽建立命令清單物件（vtable 已快取、至少 6 個槽且頁面不是寫入時複製頁），

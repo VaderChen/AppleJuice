@@ -278,7 +278,9 @@ std::uint64_t WindowsServices::xaudio_wakeup_ns() const {
         {std::lock_guard lock(e.pcm->mutex);const auto& b=*e.pcm;const auto frames=b.pcm.size()/std::max<std::size_t>(1,b.frame_bytes());
             buffered=frames>static_cast<std::size_t>(b.cursor)?frames-static_cast<std::size_t>(b.cursor):0;}
         const std::uint64_t lead=std::uint64_t{e.rate}*e.lead_quanta/100;
-        const auto remaining=buffered>lead?(buffered-lead)*UINT64_C(1000000000)/e.rate:1;
+        // poll_xaudio 只在緩衝低於預填量時排入 Work：剛好等於時這裡若回報「立即」，協調者每次醒來都取獨占映射鎖卻不排工作，
+        // 一路空轉到宿主音訊再消耗一段（約 10 ms）。未低於預填量時至少還有 lead_quanta×10 ms 可播，最快 1 ms 後再查。
+        const auto remaining=buffered>=lead?std::max<std::uint64_t>((buffered-lead+1)*UINT64_C(1000000000)/e.rate,UINT64_C(1000000)):1;
         earliest=earliest?std::min(earliest,remaining):remaining;
     }
     return earliest;
@@ -775,7 +777,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_xaudio(GuestState& state,Gu
             }else if(name=="AddRef")result=++o.references;
             else if(name=="Release"){
                 require(o.kind!=Object::Voice);result=--o.references;if(!result){
-                    if(e){e->output.reset();if(trace_audio()){std::lock_guard lock(e->pcm->mutex);const auto& pcm=*e->pcm;
+                    if(e){audio::retire_output(std::move(e->output));if(trace_audio()){std::lock_guard lock(e->pcm->mutex);const auto& pcm=*e->pcm;
                         std::fprintf(stderr,"xaudio_output pid=%d version=%u rendered_frames=%llu starved_frames=%llu starved_runs=%llu peak_left=%g peak_right=%g\n",static_cast<int>(::getpid()),e->version,static_cast<unsigned long long>(pcm.rendered_frames),static_cast<unsigned long long>(pcm.starved_frames),static_cast<unsigned long long>(pcm.starved_runs),double(pcm.rendered_left_peak),double(pcm.rendered_right_peak));}
                         std::vector<std::uint64_t> voices;for(const auto& [p,item]:bridge.objects)if(item.engine==e && item.kind==Object::Voice)voices.push_back(p);for(auto p:voices){drop_chain(object(p));bridge.objects.erase(p);(void)free_heap(memory,p,state);}}
                     bridge.objects.erase(arg(0));(void)free_heap(memory,arg(0),state);
@@ -965,7 +967,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_xaudio(GuestState& state,Gu
                                 require(adpcm && adpcm->rate>=1000 && adpcm->rate<=max_rate && adpcm->samples_per_block>=32 && adpcm->samples_per_block<=512 && std::ranges::equal(adpcm->coefficients,audio::adpcm_coefficients));
                                 format={adpcm->channels,adpcm->rate,16,false};
                             }else {const auto parsed=read_pcm_wave_format(memory,arg(2),true,true,1000,max_rate,{64,32,true,true});require(bool(parsed));format={parsed->channels,parsed->rate,parsed->bits,parsed->floating,parsed->channel_mask};}
-                            kind=Graph::Kind::Source;flags=d(3);ratio=fp(4);callback=arg(5);send=arg(6);effects=arg(7);if(callback)for(unsigned i=0;i<7;++i)(void)method(callback,i);
+                            kind=Graph::Kind::Source;flags=d(3);if(e->version>=8)require(!(flags&16U));ratio=fp(4);callback=arg(5);send=arg(6);effects=arg(7);if(callback)for(unsigned i=0;i<7;++i)(void)method(callback,i);
                         }else if(name=="CreateSubmixVoice"){format={d(2),d(3),32,true};kind=Graph::Kind::Submix;flags=d(4);stage=d(5);send=arg(6);effects=arg(7);}
                         else {require(!e->master && !d(4));format={d(2)?d(2):(audio::environment_enabled()?8U:2U),d(3)?d(3):48000U,32,true};kind=Graph::Kind::Master;effects=arg(6);
                             if(e->version<=7){require(d(5)<e->devices.size());device=e->devices[d(5)].device.uid;}
@@ -1070,11 +1072,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_xaudio(GuestState& state,Gu
                 else if(name=="Discontinuity")e->graph->discontinuity(o.voice);
                 else if(name=="GetState27" || name=="GetState28"){if(name=="GetState28")require(!(d(2)&~256U));check(arg(1),unit+12);put(arg(1),info.context,bits);put(arg(1)+unit,info.queued);put(arg(1)+unit+4,info.samples,64);}
                 else if(name=="SetSourceSampleRate"){require(d(1)<=(e->version<=7?200000U:384000U));e->graph->set_sample_rate(o.voice,d(1));}
-                else if(name=="DestroyVoice"){e->graph->destroy(o.voice);drop_chain(o);if(arg(0)==e->master){e->output.reset();e->master=0;}bridge.objects.erase(arg(0));(void)free_heap(memory,arg(0),state);}
+                else if(name=="DestroyVoice"){e->graph->destroy(o.voice);drop_chain(o);if(arg(0)==e->master){audio::retire_output(std::move(e->output));e->master=0;}bridge.objects.erase(arg(0));(void)free_heap(memory,arg(0),state);}
                 else throw HostCallFault("尚未實作 XAudio2 音源方法："+std::string(name));
             }
         }
     }catch(const MemoryFault&){if(void_method(name))throw;result=pointer_error;}catch(const std::invalid_argument&){result=invalid;
+        // X64ARM_TRACE_AUDIO：CreateSourceVoice 被拒時列出 WAVEFORMATEX 前 24 bytes 與旗標（分辨尚未支援的格式或參數）。
+        if(trace_audio() && name=="CreateSourceVoice")try{
+            std::array<std::uint8_t,24> raw{};memory.read(GuestAddress{arg(2)},raw);std::string hex;
+            for(const auto b:raw){char text[4];std::snprintf(text,sizeof(text),"%02x",b);hex+=text;}
+            diagnostic_output::print("xaudio_source_reject tag=0x%x channels=%u rate=%u bits=%u cb=%u flags=0x%x ratio=%g format=%s\n",
+                unsigned{raw[0]}|(unsigned{raw[1]}<<8),unsigned{raw[2]}|(unsigned{raw[3]}<<8),
+                unsigned{raw[4]}|(unsigned{raw[5]}<<8)|(unsigned{raw[6]}<<16)|(unsigned{raw[7]}<<24),unsigned{raw[14]}|(unsigned{raw[15]}<<8),
+                unsigned{raw[16]}|(unsigned{raw[17]}<<8),static_cast<unsigned>(d(3)),static_cast<double>(fp(4)),hex.c_str());
+        }catch(...){}
         // X64ARM_TRACE_AUDIO：SubmitSourceBuffer 被拒時每 2000 次列一次語音狀態與緩衝參數（分辨佇列已滿或參數不合）。
         if(trace_audio() && name=="SubmitSourceBuffer"){static std::atomic<unsigned> rejects{0};const auto count=rejects.fetch_add(1,std::memory_order_relaxed);
             if(!(count%2000))try{

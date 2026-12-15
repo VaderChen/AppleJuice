@@ -1,4 +1,5 @@
-/* OLE 1 的應用程式及物件處理常式共用 OLEOBJECTVTBL，所有回呼均採 x86 stdcall。 */
+/* OLE 1 的應用程式及物件處理常式共用 OLEOBJECTVTBL，所有回呼均採 x86 stdcall。
+   olesvr32.dll 的伺服器程式庫也在本映像（NONAME 序號 102～112），用戶端與伺服器共用同程序的登錄表。 */
 #define WIN32_LEAN_AND_MEAN
 #define STRICT 1
 #include <windows.h>
@@ -50,8 +51,11 @@ OBJECT_METHOD(OLE_RELEASE_METHOD,QueryReleaseMethod,(LPOLEOBJECT object),(object
 
 static OLEOBJECTVTBL stored_methods;
 static void destroy_stream_object(LPOLEOBJECT);
+static void release_server_state(void);
 #include "guest_olecli_documents.inc"
 #include "guest_olecli_stream.inc"
+#include "guest_olecli_image.inc"
+#include "guest_olecli_server.inc"
 
 BOOL WINAPI OleIsDcMeta(HDC dc){
     DWORD type=GetObjectType(dc);

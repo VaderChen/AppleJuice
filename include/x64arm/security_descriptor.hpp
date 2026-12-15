@@ -33,11 +33,14 @@ struct AceObjects {
     bool operator==(const AceObjects&) const = default;
 };
 // 一般 ACE（0～3、0x11、0x13、0x14）與物件 ACE 共用；objects 有值即物件 ACE 版面。
+// application：回呼 ACE（9～16）、資源屬性（0x12）與存取篩選（0x15）在 SID 之後的應用資料（條件運算式「artx」或
+// CLAIM_SECURITY_ATTRIBUTE_RELATIVE_V1），讀取時含 ACE 結尾的補齊位元組，編碼時補齊到 4 位元組。
 struct ExplicitAce {
     std::uint8_t type{}, flags{};
     std::uint32_t mask{};
     Bytes sid;
     std::optional<AceObjects> objects{};
+    Bytes application{};
 };
 using AceRecord = ExplicitAce;
 // 借用已驗證 ACE 的 SID；有效期間由呼叫端的 ACL 儲存空間決定。
@@ -50,7 +53,21 @@ struct ExplicitEntry {
     std::uint32_t mode{};
     ExplicitAce ace;
 };
-constexpr bool object_ace_type(unsigned type) { return type>=5 && type<=8; }
+// 物件 ACE 版面：允許／拒絕／稽核／警示物件 ACE（5～8）與其回呼版本（11、12、15、16）。
+constexpr bool object_ace_type(unsigned type) { return (type>=5 && type<=8) || type==11 || type==12 || type==15 || type==16; }
+constexpr bool callback_ace_type(unsigned type) { return type>=9 && type<=16; }
+// SID 之後帶應用資料的 ACE：回呼 ACE、資源屬性（0x12）、存取篩選（0x15）。
+constexpr bool application_ace_type(unsigned type) { return callback_ace_type(type) || type==0x12 || type==0x15; }
+// 基本種類：允許 0、拒絕 1、稽核 2、警示 3（物件與回呼版本歸入同一種）；其他型別原值回傳。
+constexpr unsigned ace_base_kind(unsigned type) {
+    switch(type){
+    case 0: case 5: case 9: case 11: return 0;
+    case 1: case 6: case 10: case 12: return 1;
+    case 2: case 7: case 13: case 15: return 2;
+    case 3: case 8: case 14: case 16: return 3;
+    default: return type;
+    }
+}
 // 繼承選項：mapping 不為空時對有效 ACE 套用 generic 對應；object_types 是新物件的型別 GUID；
 // auto_inherit 決定是否標記 INHERITED_ACE（Windows 2000 自動繼承）。
 struct InheritOptions {

@@ -469,6 +469,7 @@ void WindowsServices::pump_gui(GuestMemory& memory, bool wait,std::uint64_t wait
     trace.next("event_translation");
     for (auto msg : events) {
         if(msg.message==0x10041){queue_webbrowser_event(msg);continue;}
+        if(msg.message==0x10043 || msg.message==0x10045 || msg.message==0x10046){queue_web_page_event(memory,msg);continue;}
         if(msg.message==0x1000d && !msg.wparam){
             // 宿主應用失去前景沒有新的客體 HWND。先撤銷擷取與移動迴圈的世代，
             // 再由原 owner 的執行緒派送 WM_CAPTURECHANGED，保留可重入通知契約。
@@ -535,6 +536,10 @@ void WindowsServices::pump_gui(GuestMemory& memory, bool wait,std::uint64_t wait
             if(raw_input_)
                 raw_input_mouse(0,x-automation_mouse_->first,y-automation_mouse_->second,0,0,
                                 static_cast<std::uint32_t>(runtime_.clock_ticks/10000),0,automation_raw_device(*raw_input_,false));
+            // 與 SendInput 相同，相對位移也送進 DirectInput 滑鼠軸（只以 DirectInput 讀滑鼠的程式才看得到自動化轉向）。
+            {const auto time=static_cast<std::uint32_t>(runtime_.clock_ticks/10000);
+             if(const auto dx=x-automation_mouse_->first)inject_dinput(false,0,dx,time);
+             if(const auto dy=y-automation_mouse_->second)inject_dinput(false,1,dy,time);}
             automation_mouse_=std::pair{x,y};
         }
         // 注入的滑鼠按鍵：RI_MOUSE_{LEFT,RIGHT,MIDDLE}_BUTTON_{DOWN,UP}。
@@ -618,10 +623,33 @@ void WindowsServices::pump_gui(GuestMemory& memory, bool wait,std::uint64_t wait
         }
         if(msg.message>=0x10001 && msg.message<=0x10003){
             const auto handle=msg.window;unsigned notification=0;
-            if(msg.message==0x10001){const auto previous=w.title;w.title=msg.text.substr(0,w.text_limit);notification=gui_control_class(w)==u"combobox"?5:0x300;
+            if(msg.message==0x10001){
+                // SHLimitInputEdit：原生 Edit 的鍵入與輸入法確定文字不經 WM_CHAR，套用前先移除這次新插入片段中不允許的字元（既有文字不動），
+                // 再把第一個被擋下的字元投遞為 WM_CHAR，由子類別程序發出提示音與氣球提示（它判定不允許時不轉送，字元不會插入）。
+                char16_t rejected=0;
+                if(gui_control_class(w)==u"edit")if(const auto limit=shell_limit_inputs_.find(handle);limit!=shell_limit_inputs_.end()){
+                    const auto& rule=limit->second;const auto& old_text=w.title;
+                    std::size_t prefix=0;while(prefix<old_text.size() && prefix<msg.text.size() && old_text[prefix]==msg.text[prefix])++prefix;
+                    std::size_t suffix=0;
+                    while(suffix<old_text.size()-prefix && suffix<msg.text.size()-prefix && old_text[old_text.size()-1-suffix]==msg.text[msg.text.size()-1-suffix])++suffix;
+                    const auto end=msg.text.size()-suffix;std::u16string kept=msg.text.substr(0,prefix);std::vector<std::size_t> removed;
+                    for(auto i=prefix;i<end;++i){
+                        const auto c=msg.text[i];
+                        const bool ok=c<0x20 || ((rule.invalid.empty() || rule.invalid.find(c)==std::u16string::npos) && (rule.valid.empty() || rule.valid.find(c)!=std::u16string::npos));
+                        if(ok)kept+=c;else{if(!rejected)rejected=c;removed.push_back(i);}
+                    }
+                    if(rejected){
+                        kept+=msg.text.substr(end);
+                        // 選取位置往前移動「位於它之前而被移除的字元數」。
+                        for(auto& index:msg.indices)index-=static_cast<std::uint32_t>(std::lower_bound(removed.begin(),removed.end(),static_cast<std::size_t>(index))-removed.begin());
+                        msg.text=std::move(kept);
+                    }
+                }
+                const auto previous=w.title;w.title=msg.text.substr(0,w.text_limit);notification=gui_control_class(w)==u"combobox"?5:0x300;
                 if(gui_control_class(w)==u"edit"){const auto length=static_cast<std::uint32_t>(w.title.size());
                     w.edit_start=msg.indices.size()==2?std::min(msg.indices[0],length):length;w.edit_end=msg.indices.size()==2?std::min(msg.indices[1],length):length;
                     if(w.title!=previous){w.edit_undo=previous;w.edit_modified=true;enqueue_gui_message({w.parent,UINT64_C(0x4000000)|(w.id&65535U),handle,0x111});}}
+                if(rejected){if(native_gui_)present_native_window(handle,w);enqueue_gui_message({handle,rejected,1,0x102});} // 原生欄位改回過濾後的文字
             }
             else if(msg.message==0x10002){
                 if(gui_control_class(w)==u"systreeview32"){
@@ -701,7 +729,10 @@ std::optional<std::uint32_t> WindowsServices::resume_gui(GuestState& state, Gues
     };
     if(frame.continuation==Continuation::GuiModalEnd)return erase_with_releases(gui_.windows.at(handle).dialog_result);
     if(frame.continuation==Continuation::GuiModalInit || frame.continuation==Continuation::GuiModalDispatch){
-        if(frame.continuation==Continuation::GuiModalInit){auto& w=gui_.windows.at(handle);w.visible=true;if(native_gui_)show_native_window(handle,true);if(gui_.windows.contains(w.owner)){
+        if(frame.continuation==Continuation::GuiModalInit){auto& w=gui_.windows.at(handle);
+            // 模態視窗的擁有者一律是頂層視窗（子視窗改用頂層祖先），停用整個框架；建立時已正規化的內建對話框不受影響。
+            if(const auto root=w.owner?gui_root_window(w.owner):0;root)w.owner=root;
+            w.visible=true;if(native_gui_)show_native_window(handle,true);if(gui_.windows.contains(w.owner)){
             w.modal_owner_was_enabled=gui_.shell_open_with.contains(handle)?gui_.shell_open_with.at(handle).owner_enabled:gui_.print_dialogs.contains(handle)?gui_.print_dialogs.at(handle).owner_enabled:gui_.common_dialogs.contains(handle)?gui_.common_dialogs.at(handle).owner_enabled:gui_.windows.at(w.owner).enabled;
             gui_set_window_enabled(gui_.windows.at(w.owner),false);present_gui(w.owner);}}
         return advance_gui_modal(state,memory,handle);
@@ -807,8 +838,21 @@ std::optional<std::uint32_t> WindowsServices::advance_gui_modal(GuestState& stat
             }
             dialog.dialog_result=*operation.result;
         }
-        if(dialog.ended && dialog.certificate_manager && dialog.dialog_result==3){dialog.ended=false;show_certificate_selection(handle);continue;}
-        if(dialog.ended && dialog.certificate_manager)dialog.dialog_result=1; // 關閉憑證管理員即成功。
+        // 「檢視」（3）與清單（200）的通知（LBN_SELCHANGE 等）不結束憑證對話框；只有確定／取消／關閉才結束。
+        if(dialog.ended && dialog.certificate_manager && (dialog.dialog_result==3 || dialog.dialog_result==200)){
+            dialog.ended=false;dialog.dialog_result=0;show_certificate_selection(handle);continue;
+        }
+        if(dialog.ended && dialog.certificate_manager && dialog.certificate_manager->select){
+            // 選取憑證：「確定」回清單所選項目的索引＋1，取消或關閉回 0。CERT_CONTEXT 參照由呼叫端的協程持有並自行釋放，
+            // 對話框建立失敗或中途被銷毀時也就不會洩漏或把 -1 當成指標交出。
+            auto& manager=*dialog.certificate_manager;
+            if(!manager.resolved){
+                std::int32_t selected=-1;for(const auto& [child,window]:gui_.windows)if(window.parent==handle && window.id==200)selected=window.selection;
+                const bool chosen=dialog.dialog_result==1 && selected>=0 && static_cast<std::size_t>(selected)<manager.certificates.size();
+                manager.resolved=true;dialog.dialog_result=chosen?static_cast<std::uint64_t>(selected)+1:0;
+            }
+        }
+        else if(dialog.ended && dialog.certificate_manager)dialog.dialog_result=1; // 關閉憑證管理員即成功。
         if(dialog.ended && dialog.credential_prompt){
             if(!dialog.credential_prompt->result){
                 const auto error=finish_credential_prompt(memory,handle,dialog.dialog_result==1);

@@ -147,6 +147,8 @@ std::span<const WindowsServiceDescriptor> dbghelp_service_descriptors() {
         {"imagehlp.dll","MapAndLoad",5},{"imagehlp.dll","UnMapAndLoad",1},
         {"imagehlp.dll","CheckSumMappedFile",4},{"imagehlp.dll","MapFileAndCheckSumA",3},{"imagehlp.dll","MapFileAndCheckSumW",3},
         {"imagehlp.dll","GetImageUnusedHeaderBytes",2},{"imagehlp.dll","ImageLoad",2},{"imagehlp.dll","ImageUnload",1},{"imagehlp.dll","TouchFileTimes",2},
+        {"imagehlp.dll","ReBaseImage",11,0,0,0x43c},{"imagehlp.dll","ReBaseImage64",11,0,0,0x43c},{"imagehlp.dll","SplitSymbols",4,0,0,0x8},
+        {"imagehlp.dll","UpdateDebugInfoFile",4},{"imagehlp.dll","UpdateDebugInfoFileEx",5,0,0,0x10},{"imagehlp.dll","ImageGetDigestStream",4,0,0,0x2},
         {"dbghelp.dll","FindExecutableImage",3},{"dbghelp.dll","FindExecutableImageEx",5},{"dbghelp.dll","FindExecutableImageExW",5},
         {"dbghelp.dll","FindDebugInfoFile",3},{"dbghelp.dll","FindDebugInfoFileEx",5},{"dbghelp.dll","FindDebugInfoFileExW",5},
         {"dbghelp.dll","SymFindDebugInfoFile",5},{"dbghelp.dll","SymFindDebugInfoFileW",5},
@@ -241,6 +243,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp(GuestState& state,G
         arg.return_to(state,1);return std::nullopt;
     }
 #include "windows_imagehlp_tools.inc"
+#include "imagehlp_image_edit.inc"
     if(name.starts_with("Image") && !name.starts_with("Imagehlp")){
         // PE 標頭工具（ImagehlpApiVersion* 是版本查詢，不屬此類）：呼叫端傳入已映射的映像或檔案 view；非 PE 回 NULL 與 ERROR_BAD_EXE_FORMAT。
         const auto nt_header=[&](std::uint64_t base)->std::uint64_t{

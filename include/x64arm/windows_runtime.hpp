@@ -30,6 +30,7 @@
 #include "x64arm/guest_callback.hpp"
 #include "x64arm/windows_com_proxy.hpp"
 #include "x64arm/diagnostic_events.hpp"
+#include <unordered_map>
 #include <algorithm>
 #include <array>
 #include <map>
@@ -52,6 +53,8 @@ struct RuntimeImage {
     std::uint64_t function_table{};
     std::vector<std::uint64_t> tls_callbacks;
     std::vector<RuntimeFunction> functions;
+    // RtlAddFunctionTable 登錄的表不要求排序（Windows 標為 RF_UNSORTED）：未排序或範圍重疊時保留原順序，查詢改用線性搜尋。
+    bool unsorted_functions{};
     std::map<std::string, std::uint32_t> export_names;
     std::map<std::uint32_t, std::uint32_t> export_ordinals;
     std::u16string path;
@@ -275,9 +278,10 @@ inline constexpr std::size_t process_handle_limit=std::size_t{1}<<24;
 // 放不下時呼叫端回 ERROR_NOT_ENOUGH_MEMORY（8），與 wait 物件等其他 handle 表一致。
 [[nodiscard]] constexpr bool file_table_has_room(std::size_t current,std::size_t needed=1) noexcept {return current<=process_handle_limit && needed<=process_handle_limit-current;}
 static_assert(file_table_has_room(process_handle_limit-1) && !file_table_has_room(process_handle_limit) && file_table_has_room(process_handle_limit-2,2) && !file_table_has_room(process_handle_limit-1,2) && !file_table_has_room(process_handle_limit+1) && !file_table_has_room(0,process_handle_limit+1));
-// wait 物件 handle 表：沿用 std::map 介面，另外維護計時器 handle 索引。
+// wait 物件 handle 表：沿用 std::map 介面，另外維護計時器 handle 索引，以及指向同一物件（identity／mutex）的 handle 計數。
 // 排程器每個時間片只需處理計時器；索引讓成本與計時器數量相關，而不是與全部 handle 數量相關。
-// kind 只在建立時設定（插入後不改變），因此由 emplace／erase 維護即可。
+// 計數讓關閉 handle 時判斷「是否為最後一個」不必掃過整個表（Forza Horizon 6 每秒約兩百次關閉，掃描期間持映射獨占鎖）。
+// kind、identity、mutex 只在建立時設定（插入後不改變），因此由 emplace／erase 維護即可。
 class WaitObjectTable {
 public:
     using map_type=std::map<std::uint64_t,WaitObject>;
@@ -296,19 +300,39 @@ public:
     bool empty() const noexcept {return items_.empty();}
     template<class... Args> std::pair<iterator,bool> emplace(Args&&... args){
         auto result=items_.emplace(std::forward<Args>(args)...);
-        if(result.second && (result.first->second.kind==WaitObject::Kind::Timer || result.first->second.display_event)){
-            try{timers_.insert(result.first->first);}catch(...){items_.erase(result.first);throw;}
+        if(!result.second)return result;
+        const auto& object=result.first->second;bool identity=false,mutex=false;
+        try{
+            if(object.identity){++identities_[object.identity];identity=true;}
+            if(counted_mutex(object)){++mutexes_[object.mutex];mutex=true;}
+            if(object.kind==WaitObject::Kind::Timer || object.display_event)timers_.insert(result.first->first);
+        }catch(...){
+            if(identity)release(identities_,object.identity);
+            if(mutex)release(mutexes_,object.mutex);
+            items_.erase(result.first);throw;
         }
         return result;
     }
-    size_type erase(key_type key){timers_.erase(key);return items_.erase(key);}
-    iterator erase(iterator at){timers_.erase(at->first);return items_.erase(at);}
-    iterator erase(const_iterator at){timers_.erase(at->first);return items_.erase(at);}
+    size_type erase(key_type key){const auto at=items_.find(key);if(at==items_.end())return 0;erase(at);return 1;}
+    iterator erase(iterator at){forget(at->first,at->second);return items_.erase(at);}
+    iterator erase(const_iterator at){forget(at->first,at->second);return items_.erase(at);}
     const std::set<key_type>& timers() const noexcept {return timers_;}
+    // 目前有幾個 handle 指向這個 semaphore／timer 狀態（identity）或 mutex 物件。
+    size_type identity_references(std::uint64_t identity) const {const auto found=identities_.find(identity);return found==identities_.end()?0:found->second;}
+    size_type mutex_references(std::uint64_t mutex) const {const auto found=mutexes_.find(mutex);return found==mutexes_.end()?0:found->second;}
     bool operator==(const WaitObjectTable&) const = default;
 private:
+    using count_type=std::unordered_map<std::uint64_t,size_type>;
+    static bool counted_mutex(const WaitObject& object) noexcept {return object.kind==WaitObject::Kind::Mutex && object.mutex;}
+    static void release(count_type& counts,std::uint64_t key){const auto found=counts.find(key);if(found!=counts.end() && !--found->second)counts.erase(found);}
+    void forget(key_type key,const WaitObject& object){
+        timers_.erase(key);
+        if(object.identity)release(identities_,object.identity);
+        if(counted_mutex(object))release(mutexes_,object.mutex);
+    }
     map_type items_;
     std::set<key_type> timers_;
+    count_type identities_,mutexes_;
 };
 struct MutexObject {
     std::u16string name;
@@ -488,6 +512,8 @@ struct SymbolModule {
     // line_text 為 IMAGEHLP_LINE(W)64.FileName 指向的客體字串（依檔案索引，ANSI 與寬字元分開），隨模組卸載釋放。
     std::shared_ptr<const pdb::Database> pdb;std::u16string pdb_name;
     std::map<std::uint32_t,std::uint64_t> line_text,line_text_wide;
+    // SymAddSourceStream(W) 提供的 srcsrv 資料（不持久保存）；非空時取代 PDB 內的 srcsrv 串流。
+    std::vector<std::uint8_t> source_stream;
     bool operator==(const SymbolModule&) const = default;
 };
 struct SymbolSession {
@@ -503,6 +529,9 @@ struct SymbolSession {
     std::uint8_t event_kind{};
     // SymSetContext／SymSetScopeFrom*：目前的 IMAGEHLP_STACK_FRAME（InstructionOffset、ReturnOffset、FrameOffset、StackOffset）。
     std::array<std::uint64_t,4> scope{};
+    // srcsrv token 的發出來源：位址 → {模組基底, 位元組數（含結尾 0）}。SymGetSourceFileToken 的 token 持續有效；
+    // SymEnumSourceFileTokens 的 token 只在回呼期間有效，只保留最近一次列舉。
+    std::map<std::uint64_t,std::pair<std::uint64_t,std::uint32_t>> source_tokens, enumerated_source_tokens;
     bool operator==(const SymbolSession&) const = default;
 };
 // 送給 SymRegisterCallback 回呼的事件：CBA_DEFERRED_SYMBOL_LOAD_START／COMPLETE／FAILURE、CBA_SYMBOLS_UNLOADED 帶模組資訊，
@@ -526,6 +555,7 @@ struct ComClassRegistration {
 // 用戶端 binding：字串欄位、RpcBindingSetAuthInfo(Ex) 的認證資訊（identity、QOS 版本 1 的四個欄位）、通訊逾時（0～10，預設 5）與 RpcBindingSetOption 設定。
 struct RpcBinding {std::u16string object,protocol,address,endpoint,options,principal;std::uint32_t authn_level{},authn_service{},authz_service{};
     std::uint64_t identity{};std::array<std::uint32_t,4> qos{};bool authenticated{},qos_set{};std::uint32_t com_timeout{5};std::map<std::uint32_t,std::uint64_t> settings;
+    std::u16string entry_name; // I_RpcNsBindingSetEntryName 設定、RpcNsBindingInqEntryName 回報的名稱服務項目名稱
     bool operator==(const RpcBinding&)const=default;};
 struct WinrtModule {std::u16string path{};std::uint32_t active{},references{1};bool unloading{};std::set<std::u16string> aliases{};bool operator==(const WinrtModule&)const=default;};
 struct WinrtString {std::uint64_t data{};std::uint32_t length{},references{1};bool buffer{};bool operator==(const WinrtString&)const=default;}; // buffer：WindowsPreallocateStringBuffer 尚未 promote 的 HSTRING_BUFFER。
@@ -560,6 +590,8 @@ struct RuntimeState {
     std::uint64_t symbol_parent_window{};
     // SymSetHomeDirectory 設定的家目錄（空字串為預設：dbghelp.dll 所在系統目錄）與 dir 為 NULL 時傳回的 ANSI／UTF-16 字串區塊。
     std::u16string symbol_home_directory;std::array<std::uint64_t,2> symbol_home_text{};
+    // SymSrvStoreFile／StoreSupplement／GetSupplement／DeltaName 回傳的程序內緩衝區（ANSI、寬字元各一塊，下次呼叫時重新配置）。
+    std::array<std::uint64_t,2> symbol_server_text{};
     std::map<std::uint64_t,SymbolSession> symbol_sessions;
     // SymRegisterCallback 事件回呼結束後要還原的 API 結果：事件區塊 → {結果, 錯誤碼, 是否 64 位元回傳}。
     std::map<std::uint64_t,std::array<std::uint64_t,3>> symbol_event_returns;
@@ -632,6 +664,8 @@ struct RuntimeState {
     std::map<std::pair<std::uint64_t,std::uint32_t>,LegacyCryptKey> legacy_crypto_user_keys;
     std::map<std::uint64_t, CryptoKey> crypto_keys;
     std::uint32_t dhcp_startups{};
+    std::uint32_t mcast_startups{}; // McastApiStartup／McastApiCleanup 的配對計數
+    std::uint32_t dhcpv6_startups{}; // Dhcpv6CApiInitialize／Dhcpv6CApiCleanup 的配對計數
     std::map<WinTrustContextKey,WinTrustState> trust_states;
     std::map<std::uint64_t,CatalogAdmin> catalog_admins;
     std::map<std::uint64_t,CatalogContext> catalog_contexts;
@@ -911,6 +945,7 @@ struct RuntimeState {
     std::uint32_t crt_abort_behavior{3};
     std::map<std::uint64_t,std::uint64_t> crt_redirects;
     bool exiting{};
+    bool loader_shutdown{}; // LdrShutdownProcess 已送出 DLL_PROCESS_DETACH（結束流程不再重複主程式的 TLS 回呼）
     bool operator==(const RuntimeState&) const = default;
 };
 }

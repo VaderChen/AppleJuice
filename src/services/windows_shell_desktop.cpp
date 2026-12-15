@@ -196,7 +196,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell_desktop(GuestState& s
         memory.check(GuestAddress{p},unit*2+4,Access::Read);const auto file_at=memory.load(GuestAddress{p},bits),class_at=memory.load(GuestAddress{p+unit},bits),flags=memory.load(GuestAddress{p+unit*2},32);
         if((flags&~0xefULL) || !file_at)return finish(0x80070057U);
         auto name=read_utf16(memory,GuestAddress{file_at});const auto description=class_at && !(flags&64U)?read_utf16(memory,GuestAddress{class_at}):std::u16string{};
-        if(name.empty())return finish(0x80070057U);GuiShellOpenWith data;data.execute=(flags&4U)!=0;data.owner_enabled=owner?gui_.windows.at(owner).enabled:false;
+        if(name.empty())return finish(0x80070057U);GuiShellOpenWith data;data.execute=(flags&4U)!=0;data.owner_enabled=false;if(owner){const auto top=gui_root_window(owner);data.owner_enabled=gui_.windows.at(top?top:owner).enabled;} // 模態停用的是頂層擁有者
         if(data.execute){
             auto encoded=utf16_to_utf8(name);
             if(flags&192U){
@@ -212,7 +212,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell_desktop(GuestState& s
         if(!native_gui_)return finish(hr(50));if(!runtime_.network.external_io)throw HostCallFault("比較模式不允許啟動原生應用程式");
         if(data.execute)data.applications=native_gui_->shell_applications(data.file,data.uri);
         if(data.applications.size()>256)data.applications.resize(256);
-        GuiWindow dialog;dialog.dpi_context=effective_dpi_context();dialog.thread=threads_.current;dialog.class_name=u"#32770";dialog.dialog=true;dialog.modal=true;dialog.builtin=true;dialog.owner=owner;dialog.width=600;dialog.height=data.execute?350:200;dialog.title=u"選擇開啟方式";
+        GuiWindow dialog;dialog.dpi_context=effective_dpi_context();dialog.thread=threads_.current;dialog.class_name=u"#32770";dialog.dialog=true;dialog.modal=true;dialog.builtin=true;dialog.owner=owner;if(const auto top=owner?gui_root_window(owner):0;top)dialog.owner=top;dialog.width=600;dialog.height=data.execute?350:200;dialog.title=u"選擇開啟方式";
         const auto handle=allocate_gui_window();gui_.windows.emplace(handle,dialog);
         try {
             native_gui_->create(handle,dialog);

@@ -203,7 +203,7 @@ std::span<const WindowsServiceDescriptor> setup_inf_service_descriptors(){
         {"setupapi.dll","SetupQueueCopySectionA",6,0,0,0x20},{"setupapi.dll","SetupQueueCopySectionW",6,0,0,0x20},{"setupapi.dll","SetupQueueDeleteA",3},{"setupapi.dll","SetupQueueDeleteW",3},
         {"setupapi.dll","SetupQueueDeleteSectionA",4},{"setupapi.dll","SetupQueueDeleteSectionW",4},{"setupapi.dll","SetupQueueRenameA",5},{"setupapi.dll","SetupQueueRenameW",5},
         {"setupapi.dll","SetupQueueRenameSectionA",4},{"setupapi.dll","SetupQueueRenameSectionW",4},{"setupapi.dll","SetupGetFileQueueCount",3,0,0,0x2},{"setupapi.dll","SetupGetFileQueueFlags",2},
-        {"setupapi.dll","SetupSetFileQueueFlags",3,0,0,0x6},{"setupapi.dll","pSetupGetQueueFlags",1},{"setupapi.dll","pSetupSetQueueFlags",2,0,0,0x2},
+        {"setupapi.dll","SetupSetFileQueueFlags",3,0,0,0x6},{"setupapi.dll","pSetupGetQueueFlags",1},{"setupapi.dll","SetupGetBackupInformationA",2},{"setupapi.dll","SetupGetBackupInformationW",2},{"setupapi.dll","pSetupSetQueueFlags",2,0,0,0x2},
         {"setupapi.dll","SetupSetFileQueueAlternatePlatformA",3},{"setupapi.dll","SetupSetFileQueueAlternatePlatformW",3},
         {"setupapi.dll","SetupScanFileQueueA",6,0,0,0x2},{"setupapi.dll","SetupScanFileQueueW",6,0,0,0x2},
         {"setupapi.dll","SetupCommitFileQueue",4},{"setupapi.dll","SetupCommitFileQueueA",4},{"setupapi.dll","SetupCommitFileQueueW",4},

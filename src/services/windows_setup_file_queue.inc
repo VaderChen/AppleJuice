@@ -130,7 +130,7 @@
             const auto written=opened.file->write(*expanded.bytes,0);if(written.error)return written.error;return opened.file->truncate(expanded.bytes->size());};
         if(name.find("FileQueue")!=std::string_view::npos || name.starts_with("SetupQueue") || name.find("QueueCallback")!=std::string_view::npos ||
            name.starts_with("SetupPromptForDisk") || name.starts_with("SetupCopyError") || name.starts_with("SetupDeleteError") || name.starts_with("SetupRenameError") ||
-           name=="pSetupGetQueueFlags" || name=="pSetupSetQueueFlags"){
+           name=="pSetupGetQueueFlags" || name=="pSetupSetQueueFlags" || name.starts_with("SetupGetBackupInformation")){
             if(name=="SetupOpenFileQueue"){
                 std::uint64_t value=0;while(!value || queues.contains(value)){value=allocate_heap(memory,16);if(!value)return fail(8,invalid_handle);}
                 queues.emplace(value,State::FileQueue{});return succeed(value);
@@ -187,6 +187,14 @@
                 // (Queue, FlagMask, Flags)：SPQ_FLAG_BACKUP_AWARE、ABORT_IF_UNSIGNED、FILES_MODIFIED、DO_SHUFFLEMOVE。
                 auto& queue=queue_of(arg(0));const auto mask=static_cast<std::uint32_t>(arg(1)),flags=static_cast<std::uint32_t>(arg(2));if(mask&~0xfU)return fail(87);
                 queue.flags=(queue.flags&~mask)|(flags&mask);return succeed();
+            }
+            if(name.starts_with("SetupGetBackupInformation")){
+                // (QueueHandle, SP_BACKUP_QUEUE_PARAMS)：V1／V2 的 cbSize（A 268／528、W 528／1048 位元組）。備份集合（備份 INF 路徑與重新安裝執行個體）
+                // 只在裝置驅動安裝期間由系統對佇列建立；引擎的檔案佇列不做驅動安裝備份，依實際狀態回 ERROR_NO_BACKUP。
+                (void)queue_of(arg(0));if(!arg(1))return fail(87);
+                const bool w=name.back()=='W';const auto size=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(1)},32));
+                if(size!=(w?528U:268U) && size!=(w?1048U:528U))return fail(1784); // ERROR_INVALID_USER_BUFFER
+                return fail(0xe0000103U); // ERROR_NO_BACKUP
             }
             if(name=="pSetupGetQueueFlags"){const auto& queue=queue_of(arg(0));last_error_=0;return finish(queue.private_flags);}
             if(name=="pSetupSetQueueFlags"){queue_of(arg(0)).private_flags=static_cast<std::uint32_t>(arg(1));return succeed();}

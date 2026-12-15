@@ -1,6 +1,6 @@
 // ntdll 的 LPC／ALPC 連接埠與雜項 Nt／Zw 入口。包含於 invoke_compatibility 開頭。
 // 沙盒的實際狀態：沒有任何 LPC／ALPC 伺服端（沒有 csrss、lsass 等連接埠），所以連線回找不到名稱、連接埠 handle 一律無效。
-// 限制：本程序自建連接埠（NtCreatePort／NtAlpcCreatePort）未提供（STATUS_NOT_SUPPORTED）；NtRaiseHardError 不顯示對話框（回 ResponseNotHandled）；
+// 限制：本程序自建連接埠（NtCreatePort／NtAlpcCreatePort）未提供（STATUS_NOT_SUPPORTED）；NtRaiseHardError 不顯示對話框（回 ResponseNotHandled，字串參數寫進診斷輸出）；
 // NtNotifyChangeMultipleKeys 只支援沒有附屬機碼的形式；NtLoadKeyEx 不支援信任機碼、事件與根 handle 輸出；特殊使用者 APC 不支援。
 if(service.family=="ntdll.dll"){
     const std::string_view symbol=service.symbol;const bool native=symbol.starts_with("Nt") || symbol.starts_with("Zw");
@@ -62,6 +62,16 @@ if(service.family=="ntdll.dll"){
                 // (ErrorStatus, NumberOfParameters, UnicodeStringParameterMask, Parameters, ResponseOption, Response*)：OptionShutdownSystem 6 需要 SeShutdownPrivilege。
                 if(d(1)>5 || d(4)>8 || (d(1) && !arg(3)))return finish(invalid_parameter);
                 if(d(4)==6){initialize_tokens();if(!runtime_.token_objects.at(effective_token_id()).has_privilege(19,true))return finish(privilege_not_held);}
+                // 對話框不顯示：把字串參數（如 STATUS_SERVICE_NOTIFICATION 的訊息與標題、保護層的錯誤說明）寫進診斷輸出。
+                try{
+                    for(std::uint32_t i=0;i<d(1);++i){
+                        if(!((d(2)>>i)&1U))continue;
+                        const auto counted=memory.load(GuestAddress{arg(3)+i*unit},bits);if(!counted)continue;
+                        const auto length=std::min<std::uint64_t>(memory.load(GuestAddress{counted},16),4096)/2;const auto buffer=memory.load(GuestAddress{counted+unit},bits);
+                        std::u16string value;for(std::uint64_t n=0;n<length && buffer;++n)value.push_back(static_cast<char16_t>(memory.load(GuestAddress{buffer+n*2},16)));
+                        std::fprintf(stderr,"[hard_error] pid=%u status=%x parameter=%u text=%s\n",process_id(),d(0),i,utf16_to_utf8(value).c_str());
+                    }
+                }catch(const MemoryFault&){}
                 if(arg(5)){memory.check(GuestAddress{arg(5)},4,Access::Write);memory.store(GuestAddress{arg(5)},32,1);} // ResponseNotHandled
                 return finish(0);
             }

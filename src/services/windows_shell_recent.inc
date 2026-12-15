@@ -20,7 +20,7 @@ std::vector<std::uint8_t> recent_link(const std::u16string& path,const FileMetad
 }
 std::uint32_t WindowsServices::store_recent_document(std::u16string path,std::u16string app,bool link,std::u16string arguments,std::u16string icon,int icon_index){
     const auto root=registry_current_user_path()+u"\\software\\applejuice\\recentdocs";
-    const auto folder=known_folder(8);RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_);
+    const auto folder=shell_folder_location(8);RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_);
     if(transaction.error)return transaction.error;
     if(path.empty()){
         const auto listing=filesystem_.list(utf16_to_utf8(folder));

@@ -46,7 +46,7 @@ void WindowsServices::discard_winrt_operation(GuestState& state,GuestMemory& mem
 }
 // 未登錄於 ActivatableClassId 的系統 WinRT 類別由自有客體 DLL 提供（程序自行登錄的工廠與登錄表仍優先）。
 // system：網路連線資訊與 HostName／EndpointPair（IP Helper、Winsock）、EAS 裝置資訊（虛擬 SMBIOS）、
-// 密碼雜湊與 CryptographicBuffer（CNG）、系統設定類（語系、版本、登錄）、Package 與 ThreadPool（程序執行緒池）。
+// 密碼雜湊與 CryptographicBuffer（CNG）、系統設定類（語系、版本、登錄）、Package 與 ThreadPool（程序執行緒池）、DispatcherQueue（訊息專用視窗）。
 static const char16_t* builtin_winrt_module(std::u16string_view class_name){
     static constexpr std::pair<std::u16string_view,const char16_t*> classes[]{
         {u"Windows.Foundation.PropertyValue",u"C:\\Windows\\System32\\applejuice-winrt-foundation.dll"},
@@ -66,6 +66,8 @@ static const char16_t* builtin_winrt_module(std::u16string_view class_name){
         {u"Windows.ApplicationModel.Package",u"C:\\Windows\\System32\\applejuice-winrt-system.dll"},
         {u"Windows.System.Threading.ThreadPool",u"C:\\Windows\\System32\\applejuice-winrt-system.dll"},
         {u"Windows.Media.SpeechSynthesis.SpeechSynthesizer",u"C:\\Windows\\System32\\applejuice-winrt-system.dll"},
+        {u"Windows.System.DispatcherQueue",u"C:\\Windows\\System32\\applejuice-winrt-system.dll"},
+        {u"Windows.System.DispatcherQueueController",u"C:\\Windows\\System32\\applejuice-winrt-system.dll"},
     };
     for(const auto& [name,module]:classes)if(name==class_name)return module;
     return nullptr;

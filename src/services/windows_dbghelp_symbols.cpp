@@ -1,6 +1,8 @@
 #include "ansi_codepage.hpp"
 #include "x64arm/pe_loader.hpp"
 #include "x64arm/unicode.hpp"
+#include "x64arm/windows_paths.hpp"
+#include "x64arm/windows_system_paths.hpp"
 #include "pdb_reader.hpp"
 #include "service_callback_task.hpp"
 #include <algorithm>
@@ -124,6 +126,17 @@ bool symbol_match(std::u16string_view text,std::u16string_view pattern,bool exac
     std::size_t width=1;char16_t literal=pattern[0];if(literal==u'\\' && pattern.size()>1){literal=pattern[1];width=2;}
     return fold(text[0])==fold(literal) && symbol_match(text.substr(1),pattern.substr(width),exact_case);
 }
+// 模組全域範圍（SymTagExe）的保留符號索引：PDB／SymAddSymbol 從 1 起算、匯出為序數（≤ 65535）、COFF 為符號表索引，都不會用到這個值。
+constexpr std::uint32_t global_scope_index=0xffffffffU;
+SymbolEntry global_scope(const SymbolModule& module){
+    return {utf16_to_utf8(module.name),module.image.base,static_cast<std::uint32_t>(std::min<std::uint64_t>(module.image.size,UINT32_MAX)),global_scope_index,0,1};
+}
+// 模組目前的 srcsrv 資料：SymAddSourceStream 加入的串流優先，其次是 PDB 的 srcsrv 具名串流。
+std::span<const std::uint8_t> source_index(const SymbolModule& module){
+    if(!module.source_stream.empty())return module.source_stream;
+    if(module.pdb)return module.pdb->source_server;
+    return {};
+}
 // srcsrv 的每一個檔案列都是同一種 opaque token；列舉與具名查詢共用區段邊界。
 template<class Visitor> void visit_source_tokens(std::span<const std::uint8_t> bytes,Visitor&& visit){
     if(bytes.empty())return;
@@ -230,8 +243,18 @@ std::span<const WindowsServiceDescriptor> dbghelp_symbol_service_descriptors(){
         {"dbghelp.dll","SymSrvGetFileIndexString",6,0,0,0x20},{"dbghelp.dll","SymSrvGetFileIndexStringW",6,0,0,0x20},
         {"dbghelp.dll","SymSrvIsStore",2},{"dbghelp.dll","SymSrvIsStoreW",2},
         {"dbghelp.dll","SymFindFileInPath",10,0,0,0x70},{"dbghelp.dll","SymFindFileInPathW",10,0,0,0x70},
+        {"dbghelp.dll","SymSrvStoreFile",4,0,0,0x8},{"dbghelp.dll","SymSrvStoreFileW",4,0,0,0x8},
+        {"dbghelp.dll","SymSrvStoreSupplement",5,0,0,0x10},{"dbghelp.dll","SymSrvStoreSupplementW",5,0,0,0x10},
+        {"dbghelp.dll","SymSrvGetSupplement",4},{"dbghelp.dll","SymSrvGetSupplementW",4},{"dbghelp.dll","SymSrvDeltaName",5},{"dbghelp.dll","SymSrvDeltaNameW",5},
+        {"dbghelp.dll","SymGetSymbolFile",8,0,0,0x8},{"dbghelp.dll","SymGetSymbolFileW",8,0,0,0x8},
         // 符號索引與型別查詢（匯出表／COFF 符號模型）
-        {"dbghelp.dll","SymFromIndex",4,2,0,0x4},{"dbghelp.dll","SymFromIndexW",4,2,0,0x4},{"dbghelp.dll","SymGetTypeInfo",5,2,0,0xc},
+        {"dbghelp.dll","SymFromIndex",4,2,0,0x4},{"dbghelp.dll","SymFromIndexW",4,2,0,0x4},
+        {"dbghelp.dll","SymGetScope",4,2,0,0x4},{"dbghelp.dll","SymGetScopeW",4,2,0,0x4},{"dbghelp.dll","SymFromToken",4,2,0,0x4},{"dbghelp.dll","SymFromTokenW",4,2,0,0x4},
+        // SymAddSourceStream 的 Size 是 size_t（x64 為 64 位元），不標 narrow。
+        {"dbghelp.dll","SymAddSourceStream",5,2},{"dbghelp.dll","SymAddSourceStreamA",5,2},{"dbghelp.dll","SymAddSourceStreamW",5,2},
+        {"dbghelp.dll","SymGetSourceFile",6,2,0,0x20},{"dbghelp.dll","SymGetSourceFileW",6,2,0,0x20},
+        {"dbghelp.dll","SymGetSourceFileFromToken",5,0,0,0x10},{"dbghelp.dll","SymGetSourceFileFromTokenW",5,0,0,0x10},
+        {"dbghelp.dll","SymGetSourceVarFromToken",6,0,0,0x20},{"dbghelp.dll","SymGetSourceVarFromTokenW",6,0,0,0x20},{"dbghelp.dll","SymGetTypeInfo",5,2,0,0xc},
         {"dbghelp.dll","SymEnumTypes",4,2},{"dbghelp.dll","SymEnumTypesW",4,2},{"dbghelp.dll","SymEnumTypesByName",5,2},{"dbghelp.dll","SymEnumTypesByNameW",5,2},
         {"dbghelp.dll","SymGetTypeFromName",4,2},{"dbghelp.dll","SymGetTypeFromNameW",4,2},
         // 事件回呼（UserContext 在 64 版是 ULONG64）與 32 位元位址的函式入口回呼。
@@ -487,13 +510,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_symbol_core(GuestSt
             materialize(it->second);
             std::vector<std::vector<std::uint8_t>> tokens;
             std::vector<std::size_t> sizes;
-            if(it->second.pdb)visit_source_tokens(it->second.pdb->source_server,[&](std::string_view row){
+            visit_source_tokens(source_index(it->second),[&](std::string_view row){
                 tokens.emplace_back(row.begin(),row.end());
                 tokens.back().push_back(0);
                 sizes.push_back(tokens.back().size());
                 return true;
             });
+            // 記下每個 token 的來源模組，回呼中的 SymGetSourceFileFromToken／SymGetSourceVarFromToken 依此取變數區段。
+            session.enumerated_source_tokens.clear();
+            const auto module_base=it->first;
             if(enumerate(std::move(tokens),[&](std::uint64_t at,std::size_t i){
+                session.enumerated_source_tokens.insert_or_assign(at,std::pair{module_base,static_cast<std::uint32_t>(sizes[i])});
                 return std::vector<std::uint64_t>{at,sizes[i]};
             },arg(2)))return std::nullopt;
             result=1;
@@ -587,23 +614,51 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_symbol_core(GuestSt
             if(!containing(session,arg(1)))throw SymbolFailure{126};session.scope={arg(1),0,0,0};result=1;
         }else if(name=="SymSetScopeFromIndex"){
             auto* module=session.images.contains(arg(1))?&session.images.at(arg(1)):nullptr;if(!module)throw SymbolFailure{126};materialize(*module);
-            const auto index=static_cast<std::uint32_t>(arg(2));const auto symbol=std::find_if(module->symbols.begin(),module->symbols.end(),[&](const auto& item){return item.index==index;});
-            if(symbol==module->symbols.end())throw SymbolFailure{1168};session.scope={symbol->address,0,0,0};result=1;
+            const auto index=static_cast<std::uint32_t>(arg(2));
+            if(index==global_scope_index){session.scope={module->image.base,0,0,0};result=1;}
+            else{
+                const auto symbol=std::find_if(module->symbols.begin(),module->symbols.end(),[&](const auto& item){return item.index==index;});
+                if(symbol==module->symbols.end())throw SymbolFailure{1168};session.scope={symbol->address,0,0,0};result=1;
+            }
         }else if(name=="SymFromIndex" || name=="SymFromIndexW"){
             // (hProcess, BaseOfDll, Index, PSYMBOL_INFO)：模組內的符號索引（匯出表為序數索引、COFF 為符號表索引），與 SYMBOL_INFO 的 Index 相同。
             auto* module=session.images.contains(arg(1))?&session.images.at(arg(1)):nullptr;if(!module)throw SymbolFailure{126};materialize(*module);
             if(!arg(3) || memory.load(GuestAddress{arg(3)},32)!=88)throw SymbolFailure{87};
             const auto index=static_cast<std::uint32_t>(arg(2));
+            if(index==global_scope_index){symbol_info(*module,global_scope(*module),arg(3));result=1;}
+            else{
+                const auto symbol=std::find_if(module->symbols.begin(),module->symbols.end(),[&](const auto& item){return visible(item) && item.index==index;});
+                if(symbol==module->symbols.end())throw SymbolFailure{1168};symbol_info(*module,*symbol,arg(3));result=1;
+            }
+        }else if(name=="SymGetScope" || name=="SymGetScopeW"){
+            // (hProcess, BaseOfDll, Index, PSYMBOL_INFO)：符號所屬的範圍。函式（SymTagFunction 5）與區塊（SymTagBlock 6）本身就是範圍；
+            // 其餘符號（公開符號、資料、匯出與 COFF 符號）沒有詞法父項記錄，範圍為模組的全域範圍（SymTagExe 1，名稱為模組名、位址為基底、
+            // 索引為保留值 global_scope_index，可再交給 SymFromIndex／SymGetTypeInfo／SymSetScopeFromIndex）。
+            auto* module=session.images.contains(arg(1))?&session.images.at(arg(1)):nullptr;if(!module)throw SymbolFailure{126};materialize(*module);
+            if(!arg(3) || memory.load(GuestAddress{arg(3)},32)!=88)throw SymbolFailure{87};
+            const auto index=static_cast<std::uint32_t>(arg(2));
             const auto symbol=std::find_if(module->symbols.begin(),module->symbols.end(),[&](const auto& item){return visible(item) && item.index==index;});
-            if(symbol==module->symbols.end())throw SymbolFailure{1168};symbol_info(*module,*symbol,arg(3));result=1;
+            if(symbol==module->symbols.end())throw SymbolFailure{1168};
+            if(symbol->tag==5 || symbol->tag==6)symbol_info(*module,*symbol,arg(3));
+            else symbol_info(*module,global_scope(*module),arg(3));
+            result=1;
+        }else if(name=="SymFromToken" || name=="SymFromTokenW"){
+            // (hProcess, Base, Token, PSYMBOL_INFO)：Token 是受控碼（CLR 中繼資料）的權杖。載入器不載入含 CLR 標頭的映像，
+            // 工作階段的模組都沒有受控碼權杖，相符模組存在時回 ERROR_NOT_FOUND。
+            auto* module=session.images.contains(arg(1))?&session.images.at(arg(1)):nullptr;if(!module)throw SymbolFailure{126};materialize(*module);
+            if(!arg(3) || memory.load(GuestAddress{arg(3)},32)!=88)throw SymbolFailure{87};
+            throw SymbolFailure{1168};
         }else if(name=="SymGetTypeInfo"){
             // (hProcess, ModBase, TypeId, GetType, pInfo)：TypeId 為符號索引。匯出表與 COFF 只有符號、沒有型別記錄，提供 TI_GET_SYMTAG（0）、
             // TI_GET_SYMNAME（1，LocalAlloc 配置、LocalFree 釋放）、TI_GET_LENGTH（2）、TI_FINDCHILDREN（7，沒有子項）、TI_GET_CHILDRENCOUNT（13）、
             // TI_GET_SYMINDEX（20）與 TI_GET_ADDRESS（22）；其他屬性（型別、資料種類、偏移……）在這些符號上不存在，回 FALSE。
             auto* module=session.images.contains(arg(1))?&session.images.at(arg(1)):nullptr;if(!module)throw SymbolFailure{126};materialize(*module);
             const auto index=static_cast<std::uint32_t>(arg(2));const auto out=arg(4);if(!out)throw SymbolFailure{87};
-            const auto symbol=std::find_if(module->symbols.begin(),module->symbols.end(),[&](const auto& item){return item.index==index;});
-            if(symbol==module->symbols.end())throw SymbolFailure{1168};
+            // 全域範圍（保留索引）：標記 SymTagExe、名稱為模組名、長度為映像大小；沒有子項記錄。
+            const auto scope=global_scope(*module);
+            const auto entry=index==global_scope_index?module->symbols.end():std::find_if(module->symbols.begin(),module->symbols.end(),[&](const auto& item){return item.index==index;});
+            if(index!=global_scope_index && entry==module->symbols.end())throw SymbolFailure{1168};
+            const SymbolEntry* symbol=index==global_scope_index?&scope:&*entry;
             switch(static_cast<std::uint32_t>(arg(3))){
             case 0:memory.store(GuestAddress{out},32,symbol->tag);break;
             case 1:{
@@ -777,8 +832,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_dbghelp_symbol_core(GuestSt
                     // PDB 7.0：LoadedPdbName、CVSig（RSDS）、CVData（PDB 路徑）、PdbSig70、PdbAge、LineNumbers、SourceIndexed。
                     string(36+544*unit,256,module->pdb_name);put(36+800*unit,32,0x53445352U);string(40+800*unit,780,module->pdb_name);
                     memory.write(GuestAddress{arg(2)+(wide?3204U:1624U)},module->pdb->guid);put(wide?3220:1640,32,module->pdb->age);
-                    put(wide?3232:1652,32,!module->pdb->lines.empty());put(wide?3244:1664,32,!module->pdb->source_server.empty());
+                    put(wide?3232:1652,32,!module->pdb->lines.empty());
                 }
+                put(wide?3244:1664,32,!source_index(*module).empty());
                 put(wide?3248:1668,32,std::any_of(module->symbols.begin(),module->symbols.end(),[](const auto& symbol){return symbol.flags&0x200;}) || (module->pdb && std::any_of(module->pdb->symbols.begin(),module->pdb->symbols.end(),[](const auto& item){return item.pub;})));put(wide?3252:1672,32,module->machine);result=1;
             }else if(name=="SymAddSymbol" || name=="SymAddSymbolW"){
                 if(arg(1)!=module->image.base || !arg(2))throw SymbolFailure{87};const auto symbol=text(arg(2));const auto offset=arg(3)-module->image.base;

@@ -6,7 +6,12 @@
 #include "ansi_codepage.hpp"
 #include "oleacc_annotations.hpp"
 #include "oleacc_classes.hpp"
+#include "uia_identifier_table.hpp"
+#include <bit>
 #include <algorithm>
+#include <exception>
+#include <map>
+#include <set>
 namespace x64arm {
 namespace {
 // MSAA 角色（ROLE_SYSTEM_*，1～0x40）與狀態位元（STATE_SYSTEM_*）的英文顯示名稱；0 號狀態為 normal。
@@ -99,6 +104,106 @@ constexpr WindowsServiceDescriptor uia_methods[]{
     {"internal-accessible","UIA.ProviderOptions",2},{"internal-accessible","UIA.GetPatternProvider",3},
     {"internal-accessible","UIA.GetPropertyValue",3},{"internal-accessible","UIA.HostRawElementProvider",2}
 };
+// HUIANODE（IUnknown）與 IAccessible 轉接的 IRawElementProviderSimple（windows_uia_client.inc）
+constexpr WindowsServiceDescriptor uia_node_methods[]{
+    {"internal-accessible","UiaNode.QueryInterface",3},{"internal-accessible","UiaNode.AddRef",1},{"internal-accessible","UiaNode.Release",1}
+};
+// HUIAPATTERNOBJECT 也是 IUnknown 物件（快取陣列以 VT_UNKNOWN 存放，VariantClear／SafeArrayDestroy 經 Release 釋放）
+constexpr WindowsServiceDescriptor uia_pattern_methods[]{
+    {"internal-accessible","UiaPattern.QueryInterface",3},{"internal-accessible","UiaPattern.AddRef",1},{"internal-accessible","UiaPattern.Release",1}
+};
+constexpr WindowsServiceDescriptor uia_msaa_methods[]{
+    {"internal-accessible","UiaMsaa.QueryInterface",3},{"internal-accessible","UiaMsaa.AddRef",1},{"internal-accessible","UiaMsaa.Release",1},
+    {"internal-accessible","UiaMsaa.ProviderOptions",2},{"internal-accessible","UiaMsaa.GetPatternProvider",3,0,0,0x2},
+    {"internal-accessible","UiaMsaa.GetPropertyValue",3,0,0,0x2},{"internal-accessible","UiaMsaa.HostRawElementProvider",2}
+};
+// IAccessible 轉接提供者的 ILegacyIAccessibleProvider（同一物件的第二個介面指標，this 為物件位址＋一個指標寬）
+constexpr WindowsServiceDescriptor uia_legacy_methods[]{
+    {"internal-accessible","UiaLegacy.QueryInterface",3},{"internal-accessible","UiaLegacy.AddRef",1},{"internal-accessible","UiaLegacy.Release",1},
+    {"internal-accessible","UiaLegacy.Select",2,0,0,0x2},{"internal-accessible","UiaLegacy.DoDefaultAction",1},{"internal-accessible","UiaLegacy.SetValue",2},
+    {"internal-accessible","UiaLegacy.GetIAccessible",2},{"internal-accessible","UiaLegacy.get_ChildId",2},{"internal-accessible","UiaLegacy.get_Name",2},
+    {"internal-accessible","UiaLegacy.get_Value",2},{"internal-accessible","UiaLegacy.get_Description",2},{"internal-accessible","UiaLegacy.get_Role",2},
+    {"internal-accessible","UiaLegacy.get_State",2},{"internal-accessible","UiaLegacy.get_Help",2},{"internal-accessible","UiaLegacy.get_KeyboardShortcut",2},
+    {"internal-accessible","UiaLegacy.GetSelection",2},{"internal-accessible","UiaLegacy.get_DefaultAction",2}
+};
+// 控制模式（UIA_*PatternId）的提供者介面 IID，與模式屬性的 getter（介面 vtable 槽位與值型別）；UiaGetPropertyValue 在提供者的
+// GetPropertyValue 沒有值時，以 GetPatternProvider 判斷 IsXxxPatternAvailable 並讀取模式屬性。
+struct UiaPatternInterface {std::int32_t pattern;Guid iid;};
+constexpr UiaPatternInterface uia_pattern_interfaces[]{
+    {10001,{0xaf,0x03,0x8b,0xfb,0xdf,0x3b,0xd4,0x48,0xbd,0x36,0x1a,0x65,0x79,0x3b,0xe1,0x68}},
+    {10002,{0x80,0x51,0x93,0xc7,0xb3,0x6f,0x01,0x42,0xb1,0x74,0x7d,0xf7,0x3a,0xdb,0xf6,0x4a}},
+    {10003,{0xef,0x7a,0xdc,0x36,0xe6,0x33,0x91,0x46,0xaf,0xe1,0x2b,0xe7,0x27,0x4b,0x3d,0x33}},
+    {10004,{0x77,0x80,0x8b,0xb3,0xc3,0x1f,0xa5,0x42,0x8c,0xae,0xd4,0x0c,0x22,0x15,0x05,0x5a}},
+    {10005,{0xa5,0xd3,0x47,0xd8,0xb0,0xca,0x98,0x4a,0x8c,0x32,0xec,0xb4,0x5c,0x59,0xad,0x24}},
+    {10006,{0x87,0x61,0x7d,0xb1,0x07,0x09,0x4b,0x46,0xa1,0x68,0x0e,0xf1,0x7a,0x15,0x72,0xb1}},
+    {10007,{0xf1,0x41,0x25,0xd0,0x81,0xfb,0x64,0x4d,0xae,0x32,0xf5,0x20,0xf8,0xa6,0xdb,0xd1}},
+    {10008,{0xb1,0xca,0x78,0x62,0x56,0xb5,0x1a,0x4a,0xb4,0xe0,0x41,0x8a,0xcc,0x52,0x32,0x01}},
+    {10009,{0x7b,0xf7,0x7d,0x98,0x06,0xdb,0x77,0x4d,0x8f,0x8a,0x86,0xa9,0xc3,0xbb,0x90,0xb9}},
+    {10010,{0x08,0xd8,0xca,0x2a,0xd4,0xb2,0x2d,0x45,0xa4,0x07,0x91,0xff,0x1a,0xd1,0x67,0xb2}},
+    {10011,{0x2c,0xc7,0x9b,0x15,0xd3,0x4a,0x5e,0x48,0x96,0x37,0xd7,0x05,0x2e,0xdf,0x01,0x46}},
+    {10012,{0x95,0x03,0x86,0x9c,0xb3,0x97,0x0a,0x49,0xb5,0x2a,0x85,0x8c,0xc2,0x2a,0xf1,0x66}},
+    {10013,{0xa6,0x4f,0x73,0xb9,0x1f,0x77,0x78,0x4d,0x9c,0x90,0x25,0x17,0x99,0x93,0x49,0xcd}},
+    {10015,{0xd0,0x0b,0xd0,0x56,0xf4,0xc4,0x3c,0x43,0xa8,0x36,0x1a,0x52,0xa5,0x7e,0x08,0x92}},
+    {10016,{0xc4,0xdd,0x29,0x68,0x91,0x4f,0xfa,0x4f,0xb8,0x6f,0xbd,0x3e,0x29,0x87,0xcb,0x4c}},
+    {10018,{0x66,0x35,0x4c,0xe4,0x5d,0x91,0x70,0x40,0x99,0xc6,0x04,0x7b,0xff,0x5a,0x08,0xf5}},
+    {10023,{0x80,0x7e,0x5c,0xf9,0x63,0xbd,0x01,0x46,0x97,0x82,0x44,0x5e,0xbf,0xf0,0x11,0xfc}},
+    {10025,{0x49,0xb6,0xb6,0x19,0xd7,0xf5,0x6d,0x4a,0xbd,0xcb,0x12,0x92,0x52,0xbe,0x58,0x8a}},
+    {10027,{0x60,0x46,0xed,0xea,0x3d,0x7b,0x79,0x48,0xa2,0xe6,0x36,0x5c,0xe6,0x03,0xf3,0xd0}},
+    {10028,{0x2f,0x74,0x58,0x47,0xc2,0x7a,0x0c,0x46,0xbc,0x48,0x09,0xfc,0x09,0x30,0x8a,0x93}},
+    {10030,{0xbb,0xbb,0xa7,0x6a,0xf9,0x7f,0x7d,0x49,0x90,0x4f,0xd2,0x0b,0x89,0x79,0x29,0xd8}},
+    {10031,{0xfd,0x2b,0xe8,0xba,0x8a,0x35,0x1c,0x48,0x85,0xa0,0xd8,0xb4,0xd9,0x0a,0x5d,0x61}},
+    {10034,{0x75,0x84,0xf6,0x14,0x1c,0xee,0xf6,0x44,0xa8,0x69,0xd2,0x39,0x38,0x1f,0x0f,0xe7}}};
+constexpr Guid uia_legacy_iid=uia_pattern_interfaces[15].iid;
+// getter 的值型別：double→VT_R8、BOOL→VT_BOOL、int／列舉→VT_I4、BSTR→VT_BSTR、元素→節點（VT_UNKNOWN）、SAFEARRAY（元素、int、BSTR）
+enum class UiaValueKind:std::uint8_t {Double,Bool,Int,Text,Element,Elements,Ints,Texts};
+struct UiaPatternProperty {std::int32_t property,pattern;std::uint8_t slot;UiaValueKind kind;};
+constexpr UiaPatternProperty uia_pattern_properties[]{
+    {30045,10002,4,UiaValueKind::Text},{30046,10002,5,UiaValueKind::Bool},                                     // Value
+    {30047,10003,4,UiaValueKind::Double},{30048,10003,5,UiaValueKind::Bool},{30049,10003,7,UiaValueKind::Double},{30050,10003,6,UiaValueKind::Double},
+    {30051,10003,8,UiaValueKind::Double},{30052,10003,9,UiaValueKind::Double},                                 // RangeValue
+    {30053,10004,5,UiaValueKind::Double},{30054,10004,7,UiaValueKind::Double},{30055,10004,6,UiaValueKind::Double},{30056,10004,8,UiaValueKind::Double},
+    {30057,10004,9,UiaValueKind::Bool},{30058,10004,10,UiaValueKind::Bool},                                    // Scroll
+    {30059,10001,3,UiaValueKind::Elements},{30060,10001,4,UiaValueKind::Bool},{30061,10001,5,UiaValueKind::Bool}, // Selection
+    {30062,10006,4,UiaValueKind::Int},{30063,10006,5,UiaValueKind::Int},                                       // Grid
+    {30064,10007,3,UiaValueKind::Int},{30065,10007,4,UiaValueKind::Int},{30066,10007,5,UiaValueKind::Int},{30067,10007,6,UiaValueKind::Int},
+    {30068,10007,7,UiaValueKind::Element},                                                                      // GridItem
+    {30069,10011,4,UiaValueKind::Int},{30070,10005,5,UiaValueKind::Int},                                       // Dock、ExpandCollapse
+    {30071,10008,5,UiaValueKind::Int},{30072,10008,6,UiaValueKind::Ints},                                      // MultipleView
+    {30073,10009,6,UiaValueKind::Bool},{30074,10009,7,UiaValueKind::Bool},{30075,10009,9,UiaValueKind::Int},{30076,10009,10,UiaValueKind::Int},
+    {30077,10009,8,UiaValueKind::Bool},{30078,10009,11,UiaValueKind::Bool},                                    // Window
+    {30079,10010,6,UiaValueKind::Bool},{30080,10010,7,UiaValueKind::Element},                                  // SelectionItem
+    {30081,10012,3,UiaValueKind::Elements},{30082,10012,4,UiaValueKind::Elements},{30083,10012,5,UiaValueKind::Int}, // Table
+    {30084,10013,3,UiaValueKind::Elements},{30085,10013,4,UiaValueKind::Elements},                             // TableItem
+    {30086,10015,4,UiaValueKind::Int},                                                                          // Toggle
+    {30087,10016,6,UiaValueKind::Bool},{30088,10016,7,UiaValueKind::Bool},{30089,10016,8,UiaValueKind::Bool},  // Transform
+    {30091,10018,7,UiaValueKind::Int},{30092,10018,8,UiaValueKind::Text},{30093,10018,9,UiaValueKind::Text},{30094,10018,10,UiaValueKind::Text},
+    {30095,10018,11,UiaValueKind::Int},{30096,10018,12,UiaValueKind::Int},{30097,10018,13,UiaValueKind::Text},{30098,10018,14,UiaValueKind::Text},
+    {30099,10018,15,UiaValueKind::Elements},{30100,10018,16,UiaValueKind::Text},                               // LegacyIAccessible
+    {30113,10023,3,UiaValueKind::Int},{30114,10023,4,UiaValueKind::Text},{30115,10023,5,UiaValueKind::Text},{30116,10023,6,UiaValueKind::Text},
+    {30117,10023,7,UiaValueKind::Element},                                                                      // Annotation
+    {30120,10025,3,UiaValueKind::Int},{30121,10025,4,UiaValueKind::Text},{30122,10025,5,UiaValueKind::Int},{30123,10025,6,UiaValueKind::Text},
+    {30124,10025,7,UiaValueKind::Text},{30125,10025,8,UiaValueKind::Int},{30126,10025,9,UiaValueKind::Text},   // Styles
+    {30129,10027,3,UiaValueKind::Text},{30130,10027,4,UiaValueKind::Elements},{30131,10027,5,UiaValueKind::Ints}, // SpreadsheetItem
+    {30133,10028,10,UiaValueKind::Bool},{30145,10028,11,UiaValueKind::Double},{30146,10028,12,UiaValueKind::Double},{30147,10028,13,UiaValueKind::Double}, // Transform2
+    {30138,10030,3,UiaValueKind::Bool},{30139,10030,4,UiaValueKind::Text},{30140,10030,5,UiaValueKind::Texts},{30144,10030,6,UiaValueKind::Elements}, // Drag
+    {30142,10031,3,UiaValueKind::Text},{30143,10031,4,UiaValueKind::Texts},                                    // DropTarget
+    {30169,10034,6,UiaValueKind::Element},{30170,10034,7,UiaValueKind::Element},{30171,10034,8,UiaValueKind::Element},{30172,10034,9,UiaValueKind::Int}}; // Selection2
+// IsXxxPatternAvailable 屬性 → 模式
+constexpr std::pair<std::int32_t,std::int32_t> uia_pattern_availability[]{
+    {30027,10011},{30028,10005},{30029,10007},{30030,10006},{30031,10000},{30032,10008},{30033,10003},{30034,10004},{30035,10017},{30036,10010},
+    {30037,10001},{30038,10012},{30039,10013},{30040,10014},{30041,10015},{30042,10016},{30043,10002},{30044,10009},{30090,10018},{30108,10019},
+    {30109,10020},{30110,10021},{30112,10022},{30118,10023},{30119,10024},{30127,10025},{30128,10026},{30132,10027},{30134,10028},{30136,10029},
+    {30137,10030},{30141,10031},{30149,10032},{30151,10033},{30168,10034}};
+// MSAA 角色（ROLE_SYSTEM_*）→ UIA 控制類型（UIA_*ControlTypeId）；沒有對應的角色為 Custom。
+std::uint32_t uia_control_type(std::uint32_t role){
+    static constexpr std::pair<std::uint32_t,std::uint32_t> types[]{
+        {43,50000},{44,50002},{46,50003},{47,50003},{42,50004},{30,50005},{40,50006},{34,50007},{33,50008},{11,50009},{2,50010},{12,50011},
+        {48,50012},{45,50013},{3,50014},{51,50015},{52,50016},{23,50017},{60,50018},{37,50019},{41,50020},{22,50021},{13,50022},{35,50023},
+        {36,50024},{20,50026},{39,50027},{29,50029},{15,50030},{62,50031},{56,50031},{9,50032},{18,50032},{10,50033},{16,50033},{25,50035},
+        {24,50036},{1,50037},{21,50038}};
+    for(const auto& [from,to]:types)if(from==role)return to;
+    return 50025;
+}
 }
 struct AccessibleState {
     struct Transfer {std::uint64_t object{},wparam{};};
@@ -114,6 +219,34 @@ struct AccessibleState {
     std::uint64_t property_object{},property_table{},property_factory_table{};
     std::uint32_t property_refs{},property_locks{};
     std::map<oleacc::Key,oleacc::Annotation> annotations;
+    // UIA 用戶端（windows_uia_client.inc）：HUIANODE 與其提供者、模式／文字範圍代碼、提供者回呼、IAccessible 轉接提供者
+    struct UiaNode {std::vector<std::uint64_t> providers;std::uint64_t window{};std::uint32_t references{1};};
+    std::map<std::uint64_t,UiaNode> uia_nodes;
+    std::uint64_t uia_node_table{},uia_provider_callback{};
+    struct UiaPattern {std::uint64_t provider{};std::uint32_t references{1};};
+    std::map<std::uint64_t,UiaPattern> uia_patterns;
+    std::map<std::uint64_t,std::uint64_t> uia_text_ranges;
+    std::uint64_t uia_pattern_table{};
+    // 條件與快取要求的主機端表示（windows_uia_client.inc 解析；事件登錄保存解析後的副本）
+    struct UiaValue {std::uint16_t type{};std::int64_t integer{};double real{};std::u16string text;std::vector<std::int64_t> integers;std::vector<double> reals;std::uint64_t pointer{};};
+    struct UiaCondition {std::uint32_t type{},flags{};std::int32_t property{};UiaValue value;std::vector<std::size_t> children;};
+    struct UiaRequest {std::uint64_t view{};std::uint32_t scope{},mode{};std::vector<std::int32_t> properties,patterns;};
+    // UiaAddEvent 的登錄（HUIAEVENT → 節點的一份參考、回呼、事件、範圍、屬性、快取要求與視圖條件、UiaEventAddWindow 加入的視窗）
+    // serial 為登錄的世代編號：代碼（客體 heap 位址）釋放後可能被新登錄重用，送出時以 (代碼, serial) 確認仍是同一份登錄
+    struct UiaEvent {std::uint64_t node{},callback{};std::int32_t event{};std::uint32_t scope{};std::vector<std::int32_t> properties;UiaRequest request;
+        std::vector<UiaCondition> view;std::set<std::uint64_t> windows;std::uint64_t serial{};};
+    std::map<std::uint64_t,UiaEvent> uia_events;
+    std::uint64_t uia_registration_serial{};
+    // UiaRaise* 排入、等待 UiaEvent.Deliver 送出的事件（引發當下由提供者建立的來源節點一份參考與深複製的事件資料；
+    // WindowClosed 的 runtime_id 亦在引發當下取得）
+    struct UiaPendingEvent {std::uint64_t node{},values{},array{},changes{};std::int32_t event{},property{},count{};std::uint32_t detail{};double percent{};
+        std::vector<std::int32_t> runtime_id;};
+    std::map<std::uint64_t,UiaPendingEvent> uia_pending_events;
+    std::uint64_t uia_event_serial{};
+    // 轉接提供者：IAccessible（一份參考）、子項 ID、所屬視窗；root 為是否為該視窗 OBJID_CLIENT 的根物件（-1 未判斷）
+    struct UiaMsaa {std::uint64_t accessible{},window{};std::uint32_t child{},references{1};std::int8_t root{-1};};
+    std::map<std::uint64_t,UiaMsaa> uia_msaa;
+    std::uint64_t uia_msaa_table{},uia_legacy_table{};
 };
 std::span<const WindowsServiceDescriptor> accessible_service_descriptors(){
     static const auto descriptors=[] {std::vector<WindowsServiceDescriptor> list{{"oleacc.dll","CreateStdAccessibleObject",4},{"oleacc.dll","AccessibleObjectFromWindow",4},{"oleacc.dll","AccessibleChildren",5},{"oleacc.dll","WindowFromAccessibleObject",2},{"oleacc.dll","LresultFromObject",3},{"oleacc.dll","ObjectFromLresult",4},
@@ -126,9 +259,22 @@ std::span<const WindowsServiceDescriptor> accessible_service_descriptors(){
         {"uiautomationcore.dll","UiaHostProviderFromHwnd",2},{"uiautomationcore.dll","UiaReturnRawElementProvider",4},
         {"uiautomationcore.dll","UiaRaiseAutomationEvent",2},{"uiautomationcore.dll","UiaRaiseAsyncContentLoadedEvent",3,4},{"uiautomationcore.dll","UiaRaiseTextEditTextChangedEvent",3},{"uiautomationcore.dll","UiaRaiseChangesEvent",3},{"uiautomationcore.dll","UiaRaiseAutomationPropertyChangedEvent",4,0,12},
         {"uiautomationcore.dll","UiaRaiseStructureChangedEvent",4},{"uiautomationcore.dll","UiaRaiseNotificationEvent",5},{"uiautomationcore.dll","UiaClientsAreListening",0},{"uiautomationcore.dll","UiaDisconnectProvider",1},{"uiautomationcore.dll","UiaDisconnectAllProviders",0}};
+        list.insert(list.end(),{
+            {"uiautomationcore.dll","UiaLookupId",2,0,0,0x1},{"uiautomationcore.dll","UiaRegisterProviderCallback",1},
+            {"uiautomationcore.dll","UiaNodeFromProvider",2},{"uiautomationcore.dll","UiaNodeFromHandle",2},{"uiautomationcore.dll","UiaGetRootNode",1},
+            {"uiautomationcore.dll","UiaNodeRelease",1},{"uiautomationcore.dll","UiaHUiaNodeFromVariant",2},{"uiautomationcore.dll","UiaHasServerSideProvider",1},
+            {"uiautomationcore.dll","UiaGetPropertyValue",3,0,0,0x2},{"uiautomationcore.dll","UiaGetRuntimeId",2},
+            {"uiautomationcore.dll","UiaPatternRelease",1},{"uiautomationcore.dll","UiaTextRangeRelease",1},
+            {"uiautomationcore.dll","UiaProviderFromIAccessible",4,0,0,0x6},
+            {"uiautomationcore.dll","UiaGetUpdatedCache",6,0,0,0x4},{"uiautomationcore.dll","UiaNavigate",6,0,0,0x2},
+            {"uiautomationcore.dll","UiaFind",6},{"uiautomationcore.dll","UiaNodeFromFocus",3},
+        {"uiautomationcore.dll","UiaAddEvent",8,0,0,0x2a},{"uiautomationcore.dll","UiaRemoveEvent",1},{"uiautomationcore.dll","UiaEventAddWindow",2},
+        {"uiautomationcore.dll","UiaEventRemoveWindow",2},{"internal-accessible","UiaEvent.Deliver",1}});
         for(const auto group:{std::span(methods, std::size(methods)),std::span(enum_methods, std::size(enum_methods)),
                               std::span(identity_methods, std::size(identity_methods)),std::span(uia_methods, std::size(uia_methods)),
-                              std::span(acc_factory_methods, std::size(acc_factory_methods)),std::span(acc_property_methods, std::size(acc_property_methods))})
+                              std::span(acc_factory_methods, std::size(acc_factory_methods)),std::span(acc_property_methods, std::size(acc_property_methods)),
+                              std::span(uia_node_methods, std::size(uia_node_methods)),std::span(uia_msaa_methods, std::size(uia_msaa_methods)),
+                              std::span(uia_legacy_methods, std::size(uia_legacy_methods)),std::span(uia_pattern_methods, std::size(uia_pattern_methods))})
             list.insert(list.end(),group.begin(),group.end());
         return list;}();return descriptors;
 }
@@ -301,6 +447,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_accessible(GuestState& stat
         const auto method=[&](std::uint64_t object,unsigned index){const auto table=memory.load(GuestAddress{object},bits),target=memory.load(GuestAddress{table+index*unit},bits);if(!handles(GuestAddress{target}))memory.check(GuestAddress{target},1,Access::Execute);return target;};
         const auto scratch_for=[&](unsigned operation){const auto at=allocate_heap(memory,112);if(!at)throw std::bad_alloc{};memory.write(GuestAddress{at},std::vector<std::uint8_t>(112));memory.store(GuestAddress{at},64,operation);return at;};
 #include "windows_msaa_properties.inc"
+#include "windows_uia_client.inc"
 #include "windows_uia_provider.inc"
         if(name.starts_with("GetRoleText") || name.starts_with("GetStateText")){
             // (id, buffer, capacity)：回傳字元數（不含 NUL）；buffer 為 NULL 時回傳所需長度，容量不足時截斷並保留 NUL；未知角色或非單一狀態位元回 0。
@@ -347,11 +494,47 @@ std::optional<std::uint32_t> WindowsServices::invoke_accessible(GuestState& stat
             start_callbacks(state,memory,{{window.procedure,{arg(0),0x3d,0,static_cast<std::uint32_t>(arg(1))}}},Continuation::AccessibleOperation,scratch);return {};
         }
         if(name=="WindowFromAccessibleObject"){
-            if(!arg(0) || !arg(1))return finish(invalid);put(arg(1),0);const auto found=bridge.objects.find(arg(0));
-            if(found!=bridge.objects.end()){if(!gui_.windows.contains(found->second.window))return finish(0x80070578U);put(arg(1),found->second.window);return finish(0);}
-            constexpr Guid ole_window{0x14,1,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
-            const auto target=method(arg(0),0),scratch=scratch_for(4);memory.write(GuestAddress{scratch+24},ole_window);memory.store(GuestAddress{scratch+16},64,arg(1));
-            start_callbacks(state,memory,{{target,{arg(0),scratch+24,scratch+8}}},Continuation::AccessibleOperation,scratch);return {};
+            // (IAccessible*, HWND*)：本引擎的標準代理直接取所屬視窗；其他物件以 IOleWindow::GetWindow 取得，沒有 IOleWindow 時沿 get_accParent
+            // 往上找（最多 64 層）。到頂端仍沒有視窗時 *phwnd 為 NULL，傳回 get_accParent 的結果（S_FALSE 等）。
+            if(!arg(0) || !arg(1))return finish(invalid);put(arg(1),0);
+            return nested_continuation(state,memory,name,[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+                const WindowsCall call(s,m,service);const unsigned size=x86_?4U:8U;const auto width=static_cast<std::uint8_t>(size*8);
+                const auto finish=[&](std::uint64_t value){call.return_to(s,value);return std::optional<std::uint32_t>{};};
+                const auto load=[&](std::uint64_t at){return m.load(GuestAddress{at},width);};
+                const auto method=[&](std::uint64_t object,unsigned index){const auto target=load(load(object)+index*size);if(!handles(GuestAddress{target}))m.check(GuestAddress{target},1,Access::Execute);return target;};
+                constexpr Guid ole_window{0x14,1,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
+                GuestScratch scratch(*this,m,s);const auto iid=scratch.allocate(16),slot=scratch.allocate(size);if(!iid || !slot)co_return finish(0x8007000eU);
+                const auto out=call(1);std::uint64_t current=call(0);bool owned=false;std::uint32_t status=0x80004005U;
+                try{
+                    for(unsigned depth=0;depth<64;++depth){
+                        {auto& b=*accessible_;const auto found=b.objects.find(current);
+                         if(found!=b.objects.end()){
+                             status=gui_.windows.contains(found->second.window)?0U:0x80070578U;if(!status)m.store(GuestAddress{out},width,found->second.window);break;
+                         }}
+                        m.write(GuestAddress{iid},ole_window);m.store(GuestAddress{slot},width,0);
+                        auto hr=static_cast<std::uint32_t>(co_await service_callback::call(method(current,0),{current,iid,slot}));
+                        if(!(hr&0x80000000U) && load(slot)){
+                            const auto window=load(slot);
+                            status=static_cast<std::uint32_t>(co_await service_callback::call(method(window,3),{window,out}));
+                            (void)co_await service_callback::call(method(window,2),{window});break;
+                        }
+                        m.store(GuestAddress{slot},width,0);
+                        hr=static_cast<std::uint32_t>(co_await service_callback::call(method(current,7),{current,slot}));
+                        const auto parent=(hr&0x80000000U)?0:load(slot);
+                        if(owned){owned=false;(void)co_await service_callback::call(method(current,2),{current});}
+                        current=0;
+                        if((hr&0x80000000U) || !parent){status=hr;if(parent)(void)co_await service_callback::call(method(parent,2),{parent});break;}
+                        m.write(GuestAddress{iid},accessible_iid);m.store(GuestAddress{slot},width,0);
+                        hr=static_cast<std::uint32_t>(co_await service_callback::call(method(parent,0),{parent,iid,slot}));
+                        (void)co_await service_callback::call(method(parent,2),{parent});
+                        if(hr&0x80000000U){status=hr;break;}
+                        current=load(slot);if(!current){status=0x80004005U;break;}owned=true;status=0x80004005U;
+                    }
+                }catch(const MemoryFault&){status=0x80070057U;}
+                if(owned && current){try{(void)co_await service_callback::call(method(current,2),{current});}catch(const MemoryFault&){}}
+                if(status&0x80000000U)m.store(GuestAddress{out},width,0);
+                co_return finish(status);
+            });
         }
         const auto children=[&](const Object& parent){std::vector<Object> out;if(!parent.id)out.push_back({parent.window,0xfffffffcU,1,parent.proxy_class});else for(const auto& [h,w]:gui_.windows)if(w.parent==parent.window)out.push_back({h,0xfffffffcU,1});return out;};
         if(name=="AccessibleChildren"){

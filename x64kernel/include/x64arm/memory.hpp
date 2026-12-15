@@ -252,6 +252,16 @@ public:
         LocalCodeWriteScope(const LocalCodeWriteScope&)=delete;LocalCodeWriteScope& operator=(const LocalCodeWriteScope&)=delete;
     };
     bool local_code_write_target(GuestAddress address,std::size_t size) const noexcept;
+    // 熱自修改頁的直接寫入（資格與時機由 AOT 引擎負責，見 aot_engine 的 smc_update）：頁上沒有任何已轉譯來源、指令一律由
+    // worker 直譯時，把該頁的原生 MMU 別名改為可寫並在資格表標記，翻譯碼的 store 直接完成，不留可執行寫入紀錄、也不遞增
+    // code_generation；解碼快取對這類頁改以位元組比對（見 Decoder）。只收整頁落在私有、非寫入時複製、原本就可寫的 RWX
+    // region 且宿主頁為 4 KiB；標記存在資格表內，重建別名時沿用。只由協調者呼叫，可在 worker 執行中進行：開啟先放寬別名再
+    // 發布資格，關閉先收回資格再把別名改回唯讀，返回後不會再有直接寫入。
+    static constexpr unsigned native_mmu_direct_code=1U<<7;
+    bool set_direct_code_write(GuestAddress page,bool enabled) const noexcept;
+    bool direct_code_write(GuestAddress address) const noexcept;
+    // 收回這份記憶體上所有直接寫入頁（引擎第一次接手這份記憶體時呼叫，不沿用前一個引擎留下的標記）。
+    void reset_direct_code_writes() const noexcept;
     // 不含已記錄範圍的可執行寫入／映射／權限／範圍刷新；JIT 依此判斷是否需全域清除。
     // 直譯器與 AOT 解碼快取仍使用 code_generation()；環狀紀錄遺失由各觀察者處理，不遞增此值。
     std::uint64_t code_structure_generation() const noexcept { return structure_generation_; }

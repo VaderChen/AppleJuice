@@ -98,6 +98,8 @@ void WindowsServices::set_live_standard_io(int input,int output,int error) {
         }
     }
 #endif
+    // 原生終端輸入的 Ctrl+C（ISIG 的 SIGINT）改由排程點轉成 CTRL_C_EVENT，不再以預設處置直接結束引擎。
+    if(consoles_[0])install_console_interrupt();
     runtime_.standard_input.standard_handle=0x100;
     runtime_.standard_input.text=runtime_.descriptor_modes[0]==0x4000;
     for(unsigned i=0;i<3;++i)runtime_.handle_flags.try_emplace(0x100+i,1U);
@@ -215,14 +217,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_console(GuestState& state,G
                 memory.store(GuestAddress{arg(1)},32,flags);result=1;}
         }else if(symbol=="SetConsoleMode"){
             const auto flags=static_cast<std::uint32_t>(arg(1));
-            // 原生視窗提供 keyboard／mouse／resize；TTY 保留其控制訊號政策。
+            // 原生視窗提供 keyboard／mouse／resize。TTY 的 ENABLE_PROCESSED_INPUT 對應 ISIG：開啟時 Ctrl+C 經 SIGINT 轉成
+            // CTRL_C_EVENT（install_console_interrupt），關閉時 Ctrl+C 以字元 0x03 讀入。
             if((flags&~(stream?7U:0x1ffU)) || (native && stream && (flags&6U)!=6U) ||
-               (native && !stream && ((flags&1U)!=((mode.c_lflag&ISIG)?1U:0U))) ||
                (native && !stream && (flags&16U)))fail(50);
             else if(!stream && (flags&4U) && !(flags&2U))fail(87);
             else {
                 if(stream){if(flags&1U)mode.c_oflag|=OPOST;else mode.c_oflag&=~static_cast<tcflag_t>(OPOST);}
-                else {mode.c_lflag&=~static_cast<tcflag_t>(ICANON|ECHO);if(flags&2U)mode.c_lflag|=ICANON;if(flags&4U)mode.c_lflag|=ECHO;mode.c_cc[VMIN]=1;mode.c_cc[VTIME]=0;}
+                else {mode.c_lflag&=~static_cast<tcflag_t>(ICANON|ECHO|ISIG);if(flags&1U)mode.c_lflag|=ISIG;if(flags&2U)mode.c_lflag|=ICANON;if(flags&4U)mode.c_lflag|=ECHO;mode.c_cc[VMIN]=1;mode.c_cc[VTIME]=0;}
                 if(native && ::tcsetattr(console.descriptor,TCSANOW,&mode))fail(87);
                 else {if(native)console.changed=true;if(stream)buffer.output_mode=flags;else buffer.input_mode=flags;result=1;}
             }

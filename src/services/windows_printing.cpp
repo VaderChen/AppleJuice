@@ -12,9 +12,14 @@
 #include "spoolss_pack_guest_memory.hpp"
 #include "service_callback_task.hpp"
 #include <algorithm>
+#include <charconv>
 #include <chrono>
+#include <cstring>
+#include <set>
 #include <unistd.h>
 #include <ctime>
+#include <libxml/parser.h>
+#include <libxml/tree.h>
 namespace x64arm {
 struct PrintingState {
     using SpoolBytes = std::vector<std::uint8_t>;
@@ -77,6 +82,8 @@ struct PrintingState {
     std::vector<Device> queue;bool paused{};std::uint32_t status{},priority{1},default_priority{1};
     std::u16string comment{u"CoreGraphics PDF"},location;std::optional<PrinterSettings> defaults;
     std::uint64_t form_poll_time{};
+    // prntvpt：開啟的 Print Ticket 提供者（handle → 建立的執行緒）與 PTConvertPrintTicketToDevMode 配置、待 PTReleaseMemory 釋放的緩衝區。
+    std::map<std::uint64_t,std::uint64_t> ticket_providers;std::set<std::uint64_t> ticket_buffers;
 };
 unsigned PrintingState::Reader::index_pages(unsigned through) {
     const auto data=std::span(*spool);
@@ -220,6 +227,12 @@ void WindowsServices::delete_printer_dc(std::uint64_t dc){
     }
     const auto bitmap=device.bitmap;rasters_.erase(bitmap);raster_shared_.erase(bitmap);gui_.bitmaps.erase(bitmap);printing_->devices.erase(dc);
 }
+unsigned WindowsServices::reserve_print_job(){
+    if(!printing_)printing_=std::make_shared<PrintingState>();
+    const auto job=printing_->available_job();
+    if(job>INT32_MAX)return 0;
+    ++printing_->next_job;return job;
+}
 std::optional<std::uint32_t> WindowsServices::printer_device_cap(std::uint64_t dc,unsigned cap)const{
     if(!is_printer_dc(dc))return {};const auto& device=printing_->devices.at(dc);
     switch(cap){case 0:return 0x400;case 2:return 2;case 4:return device.width*254/960;case 6:return device.height*254/960;
@@ -228,6 +241,11 @@ std::optional<std::uint32_t> WindowsServices::printer_device_cap(std::uint64_t d
 }
 std::span<const WindowsServiceDescriptor> printing_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
+        // prntvpt（windows_print_ticket.inc）：BindPTProviderThunk／UnbindPTProviderThunk 是 PTOpenProviderEx／PTCloseProvider 的別名匯出。
+        {"prntvpt.dll","PTQuerySchemaVersionSupport",2},{"prntvpt.dll","PTOpenProvider",3,0,0,0x2},{"prntvpt.dll","PTOpenProviderEx",5,0,0,0x6},
+        {"prntvpt.dll","BindPTProviderThunk",5,0,0,0x6},{"prntvpt.dll","PTCloseProvider",1},{"prntvpt.dll","UnbindPTProviderThunk",1},
+        {"prntvpt.dll","PTReleaseMemory",1},{"prntvpt.dll","PTGetPrintCapabilities",4},{"prntvpt.dll","PTMergeAndValidatePrintTicket",6,0,0,0x8},
+        {"prntvpt.dll","PTConvertPrintTicketToDevMode",7,0,0,0xc},{"prntvpt.dll","PTConvertDevModeToPrintTicket",5,0,0,0xa},
         {"win32u.dll","NtGdiStartDoc",4},{"win32u.dll","NtGdiStartPage",1},{"win32u.dll","NtGdiEndPage",1},
         {"win32u.dll","NtGdiEndDoc",1},{"win32u.dll","NtGdiAbortDoc",1},{"win32u.dll","NtGdiCancelDC",1},{"win32u.dll","NtGdiResetDC",5},
         {"gdi32.dll","GdiGetSpoolFileHandle",3},{"gdi32.dll","GdiGetDC",1},
@@ -372,6 +390,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gdi_escape(GuestState& stat
     catch(const std::bad_alloc&){return finish(UINT32_MAX,8);}
 }
 std::optional<std::uint32_t> WindowsServices::invoke_printing(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if(service.family=="prntvpt.dll")return invoke_print_ticket(state,memory,service);
     if(service.family=="winspool.drv" || service.family=="spoolss.dll" || service.symbol.starts_with("Gdi"))return invoke_spooler(state,memory,service);
     const WindowsCall arg(state,memory,service);auto name=service.symbol;
     const bool native=service.family=="win32u.dll";
@@ -1068,4 +1087,5 @@ std::optional<std::uint32_t> WindowsServices::invoke_printer_data(GuestState& st
         co_return finish(0);
     });
 }
+#include "windows_print_ticket.inc"
 }

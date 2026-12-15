@@ -35,7 +35,10 @@ void derive(Context& c){
     std::string key;
     if(c.algorithm=="md5-sess"){
         // SASL 的 A1 使用原始 16 bytes；HTTP MD5-sess 使用第一輪的十六進位值。
-        Secret session(c.http?hex(initial):std::string(reinterpret_cast<const char*>(initial.data()),initial.size()));session.value+=":"+c.nonce+":"+c.cnonce;key=hash(session.value);
+        Secret session(c.http?hex(initial):std::string(reinterpret_cast<const char*>(initial.data()),initial.size()));session.value+=":"+c.nonce+":"+c.cnonce;
+        // RFC 2831：SASL 指定 authzid 時 A1 另附「:authzid」（UTF-8）。
+        if(!c.http && (!c.authzid.empty() || c.authzid_sent))session.value+=":"+c.authzid;
+        key=hash(session.value);
     }else {require(c.http && c.algorithm=="md5",unsupported);key=hex(initial);}
     c.key=std::make_shared<Secret>(std::move(key));
 }
@@ -52,7 +55,8 @@ Directives authorization(const Context& c,std::string value){
     Directives out{{"username",wire_identity(c,c.credentials.user)},{"realm",wire_identity(c,c.realm)},{"nonce",c.nonce},{c.http?"uri":"digest-uri",c.uri},{"response",std::move(value)}};
     if(c.http)out["algorithm"]=c.algorithm=="md5-sess"?"MD5-sess":"MD5";
     if(!c.qop.empty()){out["qop"]=c.qop;out["nc"]=count(c.nc);out["cnonce"]=c.cnonce;}else if(c.algorithm=="md5-sess")out["cnonce"]=c.cnonce;
-    if(!c.opaque.empty() && c.http)out["opaque"]=c.opaque;if(c.utf8)out["charset"]="utf-8";return out;
+    if(!c.opaque.empty() && c.http)out["opaque"]=c.opaque;if(c.utf8)out["charset"]="utf-8";
+    if(!c.http && !c.authzid.empty())out["authzid"]=c.authzid;return out;
 }
 void verify_authorization(const Context& c,const Directives& values){
     require(equal(field(values,"username",true),wire_identity(c,c.credentials.user)),logon_denied);
@@ -63,14 +67,17 @@ void verify_authorization(const Context& c,const Directives& values){
     if(c.http && !c.opaque.empty())require(equal(field(values,"opaque",true),c.opaque),altered);
     const auto algorithm=lower(field(values,"algorithm"));require(algorithm.empty() || algorithm==c.algorithm,altered);
     const auto charset=lower(field(values,"charset"));require(charset.empty() || (c.utf8 && charset=="utf-8"),altered);
-    require(field(values,"authzid").empty(),unsupported);
+    // HTTP Digest 沒有 authzid；SASL 的 authzid 必須與內容記錄的值相同（伺服端在驗證前已記錄收到的值）。
+    const auto authzid=field(values,"authzid");if(c.http)require(authzid.empty(),unsupported);
+    else require(equal(authzid,c.authzid) && values.contains("authzid")==(c.authzid_sent || !c.authzid.empty()),altered);
 }
 Directives proof(const Context& c,std::string value){Directives out{{"rspauth",std::move(value)}};if(c.http && !c.qop.empty()){out["qop"]=c.qop;out["cnonce"]=c.cnonce;out["nc"]=count(c.nc);}return out;}
 }
 Secret::~Secret(){if(!value.empty())OPENSSL_cleanse(value.data(),value.size());}
 bool Credentials::operator==(const Credentials& x)const{return user==x.user && domain==x.domain && use==x.use && (password==x.password || (password && x.password && equal(password->value,x.password->value)));}
 bool Context::operator==(const Context& x)const{
-    return credentials==x.credentials && phase==x.phase && server==x.server && http==x.http && utf8==x.utf8 && mutual==x.mutual && flags==x.flags && nc==x.nc && realm==x.realm && nonce==x.nonce && cnonce==x.cnonce && qop==x.qop && algorithm==x.algorithm && uri==x.uri && opaque==x.opaque && method==x.method && entity==x.entity && (key==x.key || (key && x.key && equal(key->value,x.key->value)));
+    return credentials==x.credentials && phase==x.phase && server==x.server && http==x.http && utf8==x.utf8 && mutual==x.mutual && flags==x.flags && nc==x.nc && realm==x.realm && nonce==x.nonce && cnonce==x.cnonce && qop==x.qop && algorithm==x.algorithm && uri==x.uri && opaque==x.opaque && method==x.method && entity==x.entity &&
+        sasl_send==x.sasl_send && sasl_recv==x.sasl_recv && sasl_authz==x.sasl_authz && authzid==x.authzid && sasl==x.sasl && authzid_sent==x.authzid_sent && (key==x.key || (key && x.key && equal(key->value,x.key->value)));
 }
 bool equal(std::string_view a,std::string_view b){return a.size()==b.size() && (a.empty() || CRYPTO_memcmp(a.data(),b.data(),a.size())==0);}
 std::string hash(std::string_view value){CryptoHash digest("MD5",false,{});digest.update({reinterpret_cast<const std::uint8_t*>(value.data()),value.size()});return hex(digest.digest());}
@@ -110,6 +117,8 @@ Result client(Context& c,std::string_view token,std::string_view target,std::str
     c.qop.clear();if(integrity){require(c.http && std::find(options.begin(),options.end(),"auth-int")!=options.end(),unsupported);c.qop="auth-int";}
     else if(!options.empty()){if(std::find(options.begin(),options.end(),"auth")!=options.end())c.qop="auth";else if(c.http && std::find(options.begin(),options.end(),"auth-int")!=options.end())c.qop="auth-int";else throw Error{unsupported};}
     require(c.http || c.qop=="auth",unsupported);require(!target.empty() && std::all_of(target.begin(),target.end(),[](unsigned char c){return c>32 && c<127;}));
+    // SASL authzid：HTTP 沒有此欄位；禁止 authzid（SASL_OPTION_AUTHZ_PROCESSING）時不能送出。
+    if(!c.authzid.empty()){require(!c.http,unsupported);require(c.sasl_authz!=0,algorithm_mismatch);}
     c.uri=target;c.cnonce=random;require(!c.cnonce.empty(),0x80090304);c.nc=1;c.opaque=field(values,"opaque");c.method=method;c.entity=entity;
     if(c.http)require(!c.method.empty() && std::all_of(c.method.begin(),c.method.end(),[](unsigned char v){return token_char(v);}));
     derive(c);c.phase=Context::Phase::ClientPending;c.mutual=!c.http || (c.flags&2U)!=0;
@@ -127,7 +136,11 @@ Result server(Context& c,std::string_view token,std::string_view realm,std::stri
     }
     require(c.phase==Context::Phase::Challenge,out_of_sequence);const auto values=parse(token);
     c.uri=field(values,c.http?"uri":"digest-uri",true);c.cnonce=field(values,"cnonce",true);const auto next=count(field(values,"nc",true));require(next==c.nc+1,out_of_sequence);c.nc=next;
-    c.method=method;c.entity=entity;if(c.http)require(!method.empty());verify_authorization(c,values);derive(c);
+    c.method=method;c.entity=entity;if(c.http)require(!method.empty());
+    // 收到的 authzid 先記錄（RFC 2831 的 A1 包含它）；禁止 authzid 時拒絕。
+    {const auto authz=field(values,"authzid");c.authzid_sent=values.contains("authzid");
+     if(c.authzid_sent){require(!c.http,unsupported);require(c.sasl_authz!=0,algorithm_mismatch);(void)utf8_to_utf16(authz);}c.authzid=authz;}
+    verify_authorization(c,values);derive(c);
     require(equal(lower(field(values,"response",true)),response(c,false,method,entity)),altered);
     c.phase=Context::Phase::ServerPending;c.mutual=true;
     return {encode(proof(c,response(c,true,"",{}))),complete_needed};

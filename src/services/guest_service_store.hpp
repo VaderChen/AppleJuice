@@ -39,7 +39,8 @@ inline std::array<std::uint32_t,9> status(const Values& values){
     }
     const auto owner=identity(values);
     if(words[1]!=1 && (!owner || !process_identity::query(owner.pid).live(owner))){words[1]=1;words[2]=0;words[3]=1067;words[4]=words[5]=words[6]=0;}
-    if(words[1]!=1)words[7]=owner.pid;return words;
+    // dwProcessId 只對 Win32 服務（SERVICE_WIN32_OWN_PROCESS／SHARE_PROCESS）填入；驅動沒有服務程序，所有入口都回 0。
+    if(words[1]!=1 && (words[0]&0x30U))words[7]=owner.pid;return words;
 }
 inline void put_status(Values& values,std::span<const std::uint32_t> words){
     if(words.size()<7)throw SecurityDescriptorError{87};security::Bytes data(28);for(unsigned i=0;i<7;++i)for(unsigned j=0;j<4;++j)data[i*4+j]=static_cast<std::uint8_t>(words[i]>>(j*8));values[u"x64arm_status"]={3,std::move(data),{}};

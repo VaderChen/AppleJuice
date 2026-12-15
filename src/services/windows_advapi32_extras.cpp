@@ -12,6 +12,7 @@ std::span<const WindowsServiceDescriptor> advapi32_extra_service_descriptors(){
         {"advapi32.dll","RegLoadMUIStringW",7,0,0,0x28},{"advapi32.dll","RegLoadMUIStringA",7,0,0,0x28},
         {"internal-shell-resource","SHLoadRegUIStringA",4,0,0,0x8},{"internal-shell-resource","SHLoadRegUIStringW",4,0,0,0x8},
         {"shlwapi.dll","SHLoadIndirectString",4,0,0,0x4},
+        {"kernelbase.dll","LoadStringByReference",7,0,0,0x11},{"kernel32.dll","LoadStringByReference",7,0,0,0x11},
         {"internal-shell-mime","RegisterMIMETypeForExtensionA",2},
         {"internal-shell-mime","RegisterMIMETypeForExtensionW",2},
         {"internal-shell-mime","UnregisterMIMETypeForExtensionA",1},
@@ -42,8 +43,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_advapi32_extra(GuestState& 
     GuestScratch temporary(*this,memory,state);
     const auto allocate=[&](std::size_t size)->std::uint64_t{const auto address=temporary.allocate(size);if(!address)throw std::bad_alloc();return address;};
     const auto wide_copy=[&](const std::u16string& text)->std::uint64_t{const auto address=temporary.text(text);if(!address)throw std::bad_alloc();return address;};
-    // "@[路徑],-資源識別碼[;註解]"：以資料檔方式載入模組並讀出字串資源。
-    const auto indirect=[&](std::u16string text,std::u16string& result)->std::uint32_t{
+    // "@[路徑],-資源識別碼[;註解]"：以資料檔方式載入模組並讀出字串資源。directory 非空時（LoadStringByReference 的 Directory），
+    // 展開環境變數後的相對檔名才接上它；資料夾本身不經過註解截斷與環境變數展開。
+    const auto indirect=[&](std::u16string text,std::u16string& result,const std::u16string& directory=std::u16string{})->std::uint32_t{
         if(text.empty() || text.front()!=u'@'){result=std::move(text);return 0;}
         text.erase(0,1);if(const auto comment=text.find(u';');comment!=text.npos)text.resize(comment);
         const auto comma=text.rfind(u',');if(comma==text.npos || comma+2>=text.size() || text[comma+1]!=u'-')return 87;
@@ -51,8 +53,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_advapi32_extra(GuestState& 
         auto path=text.substr(0,comma);
         const auto source=wide_copy(path),expanded=allocate(32768*2);
         const auto chars=static_cast<std::uint32_t>(host("kernel32.dll","ExpandEnvironmentStringsW",{source,expanded,32768}));if(!chars || chars>32768)return 87;
-        auto module=host("kernel32.dll","LoadLibraryExW",{expanded,0,0x22});if(x86_)module&=UINT32_MAX;if(!module)return last_error_?last_error_:2;
+        auto load=expanded;
+        if(!directory.empty()){
+            // 相對路徑（含子資料夾，例如 res\strings.dll）接上資料夾；根目錄相對、UNC 與磁碟代號路徑不接。
+            const auto file=read_utf16(memory,GuestAddress{expanded},32768);
+            const bool relative=!file.empty() && file.front()!=u'\\' && file.front()!=u'/' && !(file.size()>=2 && file[1]==u':');
+            if(relative){auto joined=directory;if(joined.back()!=u'\\' && joined.back()!=u'/')joined+=u'\\';load=wide_copy(joined+file);}
+        }
+        last_error_=0; // 只採用本次巢狀呼叫設定的錯誤碼，不沿用客體先前的值
+        auto module=host("kernel32.dll","LoadLibraryExW",{load,0,0x22});if(x86_)module&=UINT32_MAX;if(!module)return last_error_?last_error_:2;
         const auto output=allocate(65536);
+        last_error_=0;
         const auto length=static_cast<std::uint32_t>(host("user32.dll","LoadStringW",{module,id,output,32767}));const auto error=last_error_;
         (void)host("kernel32.dll","FreeLibrary",{module});
         if(!length)return error?error:1814; // ERROR_RESOURCE_NAME_NOT_FOUND
@@ -404,7 +415,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_advapi32_extra(GuestState& 
             auto text=read_utf16(memory,GuestAddress{raw},size/2);
             if(type==2){const auto source=wide_copy(text),expanded=allocate(65536);
                 const auto chars=static_cast<std::uint32_t>(host("kernel32.dll","ExpandEnvironmentStringsW",{source,expanded,32768}));if(chars && chars<=32768)text=read_utf16_counted(memory,GuestAddress{expanded},chars-1);}
-            std::u16string result;if((error=indirect(text,result)))return done(error);
+            // pszDirectory：與 LoadStringByReference 相同，只有展開後的相對檔名接上該資料夾。
+            const auto directory=arg(6)?read_utf16(memory,GuestAddress{arg(6)},32767):std::u16string{};
+            std::u16string result;if((error=indirect(text,result,directory)))return done(error);
             const auto needed=static_cast<std::uint32_t>(result.size()*2+2);
             if(arg(4))memory.store(GuestAddress{arg(4)},32,needed);
             if(capacity<needed){
@@ -412,6 +425,22 @@ std::optional<std::uint32_t> WindowsServices::invoke_advapi32_extra(GuestState& 
                 result.resize(capacity/2-1);
             }
             memory.write(GuestAddress{arg(2)},utf16_bytes(result));return done(0);
+        }
+        if(name=="LoadStringByReference"){
+            // (Flags, Language, SourceString, Buffer, cchBuffer, Directory, pcchBufferOut)：文件標為不支援、建議改用 SHLoadIndirectString，與它共用 "@檔案,-識別碼" 解析。
+            // Flags 保留（必須為 0）；只有一種 UI 語言，Language 不影響結果；Directory 是相對檔名所在的資料夾。成功時 pcchBufferOut 回寫入的字元數（不含結尾 NUL）；
+            // 緩衝區不足時回需要的字元數（含 NUL）並以 ERROR_INSUFFICIENT_BUFFER 失敗。
+            const auto fail=[&](std::uint32_t error){arg.return_to(state,0);last_error_=error;return std::optional<std::uint32_t>{};};
+            const auto capacity=static_cast<std::uint32_t>(arg(4));
+            if(static_cast<std::uint32_t>(arg(0)) || !arg(2) || (!arg(3) && capacity))return fail(87);
+            if(arg(6))memory.store(GuestAddress{arg(6)},32,0);
+            const auto source=read_utf16(memory,GuestAddress{arg(2)},32767);
+            const auto directory=arg(5)?read_utf16(memory,GuestAddress{arg(5)},32767):std::u16string{};
+            std::u16string result;if(const auto error=indirect(source,result,directory))return fail(error);
+            const auto needed=static_cast<std::uint32_t>(result.size()+1);
+            if(capacity<needed){if(arg(6))memory.store(GuestAddress{arg(6)},32,needed);return fail(122);}
+            memory.write(GuestAddress{arg(3)},utf16_bytes(result));if(arg(6))memory.store(GuestAddress{arg(6)},32,needed-1);
+            return done(1);
         }
         if(name=="SHLoadIndirectString"){
             // (Source, OutBuf, OutBufChars, Reserved)：非 "@" 開頭的字串原樣複製；回 HRESULT。
@@ -421,8 +450,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_advapi32_extra(GuestState& 
             const auto capacity=static_cast<std::uint32_t>(arg(2));if(result.size()>=capacity)result.resize(capacity-1);
             memory.write(GuestAddress{arg(1)},utf16_bytes(result));return done(0);
         }
-    }catch(const MemoryFault&){return done(name.starts_with("SHLoad")?0x800703e6U:998U);}
-    catch(const std::bad_alloc&){return done(name.starts_with("SHLoad")?0x8007000eU:8U);}
+    }catch(const MemoryFault&){if(name=="LoadStringByReference"){arg.return_to(state,0);last_error_=998;return std::nullopt;}return done(name.starts_with("SHLoad")?0x800703e6U:998U);}
+    catch(const std::bad_alloc&){if(name=="LoadStringByReference"){arg.return_to(state,0);last_error_=8;return std::nullopt;}return done(name.starts_with("SHLoad")?0x8007000eU:8U);}
     (void)unit;
     throw HostCallFault("未知的 advapi32 補充服務");
 }

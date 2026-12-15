@@ -6,6 +6,7 @@
 #endif
 #include "x64arm/shared_event.hpp"
 #include "x64arm/shared_wake.hpp"
+#include "x64arm/shared_wake_deferral.hpp"
 #include "shared_object_lifetime.hpp"
 #include "x64arm/host_services.hpp"
 #include <algorithm>
@@ -123,13 +124,14 @@ std::uint32_t SharedEvent::release(std::uint32_t increment,std::uint32_t* previo
      if(increment>available){if(!saturate)return 298;increment=available;}
      if(previous)*previous=before;
      std::atomic_ref(storage_->data->signal).store(before+increment,std::memory_order_release);}
-    if(increment && storage_->wake)storage_->wake->notify();return 0;
+    // worker 服務內由 SharedWakeDeferral 延到放開共用映射讀鎖後才喚醒其他程序。
+    if(increment && storage_->wake)notify_shared_wake(storage_->wake);return 0;
 }
 int SharedEvent::descriptor()const noexcept{return storage_->file;}
 int SharedEvent::lock_descriptor()const noexcept{return storage_->directory;}
 void SharedEvent::set(bool value){
     {SharedEventLock lock(storage_->directory);std::atomic_ref(storage_->data->signal).store(value?1U:0U,std::memory_order_release);}
-    if(value && storage_->wake)storage_->wake->notify();
+    if(value && storage_->wake)notify_shared_wake(storage_->wake);
     // 診斷：X64ARM_TRACE_SHARED_EVENTS=1 時記錄跨程序事件的 Set／Reset（含毫秒時間與名稱），用來找 Set 後立即 Reset
     // 使其他程序的等待者錯過訊號的情況。預設關閉。
     static const bool trace=std::getenv("X64ARM_TRACE_SHARED_EVENTS")!=nullptr;
@@ -232,28 +234,84 @@ OpenSharedEvent inherit_shared_event(const std::string& session,int descriptor){
 OpenSharedEvent inherit_shared_semaphore(const std::string& session,int descriptor){return inherit_shared_signal(session,descriptor,true);}
 OpenSharedEvent open_shared_event(const std::string& session,std::u16string name,bool create,bool manual,bool initial,const ObjectSecurityFactory& security,bool exclusive){return open_shared_signal(session,std::move(name),create,manual,initial,1,false,security,exclusive);}
 OpenSharedEvent open_shared_semaphore(const std::string& session,std::u16string name,bool create,std::uint32_t initial,std::uint32_t maximum,const ObjectSecurityFactory& security){return open_shared_signal(session,std::move(name),create,false,initial,maximum,true,security);}
-std::vector<std::uint8_t> shared_object_security(int descriptor,bool thread) {
 #if defined(__APPLE__) || defined(__linux__)
-    const auto name=thread?"user.x64arm.thread-security-v1":"user.x64arm.object-security-v1";
+namespace {
+// 物件安全描述元的行程內快取：描述元存在跨程序共享檔的延伸屬性，每次開啟物件（OpenThread、具名物件、區段）都要讀出來計算授與權限。
+// 以 (裝置, inode, 種類) 為鍵、fstat 的 ctime 驗證——fsetxattr 一定更新 ctime，其他程序改了 DACL 下一次讀取就會重讀；
+// 本程序的寫入另外直接移除項目。ctime 在讀屬性之前取得：讀取期間被改寫時存下的是「舊 ctime＋新內容」，下一次仍會重讀，不會留下過期內容。
+// Forza Horizon 6 保護層以直接 syscall 逐一 NtOpenThread 檢查執行緒（載入期累計十幾萬次），原本每次兩次 fgetxattr 約 12 µs。
+// X64ARM_OBJECT_SECURITY_CACHE=0 關閉。
+struct SecurityCacheKey {
+    std::uint64_t device,inode;bool thread;
+    bool operator<(const SecurityCacheKey& other) const noexcept {
+        return device!=other.device?device<other.device:inode!=other.inode?inode<other.inode:thread<other.thread;
+    }
+};
+struct SecurityCacheEntry {std::int64_t seconds,nanoseconds;std::vector<std::uint8_t> bytes;};
+std::mutex security_cache_mutex;
+std::map<SecurityCacheKey,SecurityCacheEntry> security_cache;
+bool security_cache_enabled() noexcept {
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_OBJECT_SECURITY_CACHE");return !value || std::string(value)!="0";}();
+    return enabled;
+}
+bool security_cache_stamp(int descriptor,bool thread,SecurityCacheKey& key,std::int64_t& seconds,std::int64_t& nanoseconds) noexcept {
+    struct stat info{};
+    if(!security_cache_enabled() || ::fstat(descriptor,&info)!=0)return false;
+    key={static_cast<std::uint64_t>(info.st_dev),static_cast<std::uint64_t>(info.st_ino),thread};
 #if defined(__APPLE__)
-    const auto size=::fgetxattr(descriptor,name,nullptr,0,0,0);
+    seconds=info.st_ctimespec.tv_sec;nanoseconds=info.st_ctimespec.tv_nsec;
 #else
-    const auto size=::fgetxattr(descriptor,name,nullptr,0);
+    seconds=info.st_ctim.tv_sec;nanoseconds=info.st_ctim.tv_nsec;
 #endif
-    if(size<0 && (errno==ENODATA
+    return true;
+}
+std::vector<std::uint8_t> read_object_security(int descriptor,const char* name) {
+    const auto get=[&](void* buffer,std::size_t capacity){
 #if defined(__APPLE__)
-       || errno==ENOATTR
+        return ::fgetxattr(descriptor,name,buffer,capacity,0,0);
+#else
+        return ::fgetxattr(descriptor,name,buffer,capacity);
 #endif
-       ))return {};
+    };
+    const auto absent=[]{return errno==ENODATA
+#if defined(__APPLE__)
+        || errno==ENOATTR
+#endif
+        ;};
+    // 一般描述元遠小於 1 KiB：先以堆疊緩衝區一次讀出，放不下（ERANGE）才走「先問大小再讀」。
+    std::array<std::uint8_t,1024> small;
+    const auto direct=get(small.data(),small.size());
+    if(direct>=0)return {small.begin(),small.begin()+direct};
+    if(absent())return {};
+    if(errno!=ERANGE)throw SecurityDescriptorError{error_code()};
+    const auto size=get(nullptr,0);
+    if(size<0 && absent())return {};
     if(size<0)throw SecurityDescriptorError{error_code()};
     if(size>131072)throw SecurityDescriptorError{1338};
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
-#if defined(__APPLE__)
-    const auto read=::fgetxattr(descriptor,name,bytes.data(),bytes.size(),0,0);
-#else
-    const auto read=::fgetxattr(descriptor,name,bytes.data(),bytes.size());
+    const auto read=get(bytes.data(),bytes.size());
+    if(read!=size)throw SecurityDescriptorError{1237};
+    return bytes;
+}
+}
 #endif
-    if(read!=size)throw SecurityDescriptorError{1237};return bytes;
+std::vector<std::uint8_t> shared_object_security(int descriptor,bool thread) {
+#if defined(__APPLE__) || defined(__linux__)
+    const auto name=thread?"user.x64arm.thread-security-v1":"user.x64arm.object-security-v1";
+    SecurityCacheKey key{};std::int64_t seconds=0,nanoseconds=0;
+    const bool cacheable=security_cache_stamp(descriptor,thread,key,seconds,nanoseconds);
+    if(cacheable){
+        const std::lock_guard lock(security_cache_mutex);
+        if(const auto found=security_cache.find(key);found!=security_cache.end() &&
+           found->second.seconds==seconds && found->second.nanoseconds==nanoseconds)return found->second.bytes;
+    }
+    auto bytes=read_object_security(descriptor,name);
+    if(cacheable){
+        const std::lock_guard lock(security_cache_mutex);
+        if(security_cache.size()>=512)security_cache.clear();
+        security_cache[key]=SecurityCacheEntry{seconds,nanoseconds,bytes};
+    }
+    return bytes;
 #else
     (void)descriptor;(void)thread;throw SecurityDescriptorError{50};
 #endif
@@ -267,6 +325,9 @@ void set_shared_object_security(int descriptor,const std::vector<std::uint8_t>& 
 #else
     const auto result=::fsetxattr(descriptor,name,bytes.data(),bytes.size(),0);
 #endif
+    // 本程序的寫入直接移除快取項目（不論成功與否），不依賴 ctime 的解析度。
+    {SecurityCacheKey key{};std::int64_t seconds=0,nanoseconds=0;
+     if(security_cache_stamp(descriptor,thread,key,seconds,nanoseconds)){const std::lock_guard lock(security_cache_mutex);security_cache.erase(key);}}
     if(result<0)throw SecurityDescriptorError{error_code()};
 #else
     (void)descriptor;(void)bytes;(void)thread;throw SecurityDescriptorError{50};

@@ -1,4 +1,5 @@
 #include "x64arm/windows_services.hpp"
+#include "x64arm/windows_guid.hpp"
 #include <array>
 
 namespace x64arm {
@@ -130,6 +131,30 @@ std::optional<std::uint32_t> WindowsServices::resume_com_marshal_public(
                     const auto root=create_com_marshaler(state,memory,0,cls==marshal_iid(0x17));
                     op.temporary=root+unit;op.temporary_owned=true;
                 }else{
+                    // EOAC_NO_CUSTOM_MARSHAL：只接受系統 COM 程式庫實作的、登錄 CATID_Marshaler 實作類別的，或 CoAllowUnmarshalerCLSID 允許的 unmarshaler。
+                    if(runtime_.com_security && ((*runtime_.com_security)[2]&0x2000U) && !runtime_.com_marshal.allowed_unmarshalers.contains(cls)){
+                        bool trusted=false;
+                        try{
+                            const auto key=u"clsid\\"+windows_guid_text(cls);
+                            trusted=class_registry_root(key+u"\\implemented categories\\{00000003-0000-0000-c000-000000000046}")>=0;
+                            if(!trusted)if(const auto server=class_registry_value(key+u"\\inprocserver32",u"")){
+                                // 與載入器的系統模組規則相同：只有裸名稱或位於系統目錄的同名 DLL 才是系統 COM 程式庫，其他目錄的同名 DLL 不算。
+                                auto path=*server;
+                                const auto first=path.find_first_not_of(u" \t\""),last=path.find_last_not_of(u" \t\"");
+                                path=first==path.npos?std::u16string{}:path.substr(first,last-first+1);
+                                for(auto& c:path){if(c>=u'A' && c<=u'Z')c=static_cast<char16_t>(c-u'A'+u'a');else if(c==u'/')c=u'\\';}
+                                for(const auto& [variable,value]:{std::pair{std::u16string_view{u"%systemroot%"},std::u16string_view{u"c:\\windows"}},
+                                                                  std::pair{std::u16string_view{u"%windir%"},std::u16string_view{u"c:\\windows"}},
+                                                                  std::pair{std::u16string_view{u"%systemdrive%"},std::u16string_view{u"c:"}}})
+                                    if(path.starts_with(variable)){path=std::u16string(value)+path.substr(variable.size());break;}
+                                const auto slash=path.find_last_of(u'\\');
+                                const auto file=slash==path.npos?path:path.substr(slash+1),folder=slash==path.npos?std::u16string{}:path.substr(0,slash+1);
+                                trusted=(folder.empty() || folder==u"c:\\windows\\system32\\" || folder==u"c:\\windows\\syswow64\\") &&
+                                        (file==u"ole32.dll" || file==u"combase.dll" || file==u"comsvcs.dll" || file==u"comadmin.dll" || file==u"es.dll");
+                            }
+                        }catch(const HostCallFault&){}
+                        if(!trusted)return cleanup(0x80070005U);
+                    }
                     memory.write(GuestAddress{op.scratch+96},marshal_iid(3));
                     return api("CoCreateInstance",{op.scratch+24,0,1,op.scratch+96,op.scratch+80},2);
                 }

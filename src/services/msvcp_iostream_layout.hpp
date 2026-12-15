@@ -14,7 +14,7 @@ constexpr unsigned ios_offset(Owner owner,unsigned version,unsigned p){
 }
 constexpr unsigned ios_displacement(Owner owner,bool output_side,unsigned version,unsigned p){
     const auto side=owner==Owner::Both && output_side?input_size(version,p):0;
-    return ios_offset(owner,version,p)-side;
+    return msvcp_iostream::ios_offset(owner,version,p)-side; // 限定名稱：Owner 來自 msvcp_stringbuf，ADL 會另找到同名的 msvcp_stringbuf::ios_offset
 }
 constexpr unsigned class_index(unsigned row,Owner owner,unsigned kind){
     return row*9+(static_cast<unsigned>(owner)-1)*3+kind;

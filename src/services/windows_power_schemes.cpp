@@ -8,12 +8,14 @@
 //   寫入的結構 Revision 必須為 1（否則 ERROR_REVISION_MISMATCH）；不能刪除使用中的方案與原生方案（ERROR_ACCESS_DENIED）。
 // - IsPwr*Allowed 依 GetPwrCapabilities 的 S1～S5 與 hiberfile 欄位；GetPwrDiskSpindownRange 為 macOS 以分鐘計的磁碟睡眠範圍。
 // - IsAdminOverrideActive：沙箱沒有系統管理員電源原則，回 FALSE。
+// - cfgmgr32 的 CM_*PowerScheme／CM_Set_ActiveScheme／CM_Write_UserPowerKey／CM_Apply_PowerScheme 使用同一份方案儲存（回傳 CONFIGRET，錯誤碼寫入 *Error）。
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_power_values.hpp"
 #include "x64arm/registry_store.hpp"
 #include "registry_direct_write.hpp"
 #include "x64arm/unicode.hpp"
 #include "service_callback_task.hpp"
+#include "registry_hive.hpp"
 #include <algorithm>
 #include <random>
 
@@ -133,7 +135,10 @@ std::span<const WindowsServiceDescriptor> power_scheme_service_descriptors(){
         {"powrprof.dll","ReadPwrScheme",2,0,0,0x1},{"powrprof.dll","WritePwrScheme",4},{"powrprof.dll","DeletePwrScheme",1,0,0,0x1},
         {"powrprof.dll","SetActivePwrScheme",3,0,0,0x1},
         {"powrprof.dll","ReadProcessorPwrScheme",2,0,0,0x1},{"powrprof.dll","WriteProcessorPwrScheme",2,0,0,0x1},
-        {"powrprof.dll","PowerSetActiveScheme",2},{"powrprof.dll","PowerWriteACValueIndex",5,0,0,0x10},{"powrprof.dll","PowerWriteDCValueIndex",5,0,0,0x10}};
+        {"powrprof.dll","PowerSetActiveScheme",2},{"powrprof.dll","PowerWriteACValueIndex",5,0,0,0x10},{"powrprof.dll","PowerWriteDCValueIndex",5,0,0,0x10},
+        {"cfgmgr32.dll","CM_Apply_PowerScheme",0},{"cfgmgr32.dll","CM_Write_UserPowerKey",8,0,0,0x58},{"cfgmgr32.dll","CM_Set_ActiveScheme",2},
+        {"cfgmgr32.dll","CM_Restore_DefaultPowerScheme",2},{"cfgmgr32.dll","CM_RestoreAll_DefaultPowerSchemes",1},{"cfgmgr32.dll","CM_Duplicate_PowerScheme",3},
+        {"cfgmgr32.dll","CM_Delete_PowerScheme",2},{"cfgmgr32.dll","CM_Import_PowerScheme",3}};
     return table;
 }
 bool power_scheme_query_symbol(std::string_view symbol){
@@ -218,6 +223,137 @@ std::optional<std::uint32_t> WindowsServices::invoke_power_schemes(GuestState& s
     const auto revision=[](std::span<const std::uint8_t> bytes,std::initializer_list<std::size_t> at){return std::all_of(at.begin(),at.end(),[&](auto o){return le32(bytes,o)==1;});};
     std::uint64_t allocation=0;
     try{
+        if(name.starts_with("CM_")){
+            // cfgmgr32 的電源方案入口（電源服務的使用者模式介面），與 powrprof 共用同一份方案儲存與寫入檢查。回傳 CONFIGRET，
+            // Win32 錯誤寫入最後一個引數 *Error（可為 NULL）：0 為 CR_SUCCESS；ERROR_NOT_ENOUGH_MEMORY → CR_OUT_OF_MEMORY（2）、
+            // ERROR_ACCESS_DENIED → CR_ACCESS_DENIED（0x33）、ERROR_INVALID_PARAMETER → CR_INVALID_DATA（0x1f）、ERROR_FILE_NOT_FOUND → CR_NO_SUCH_VALUE（0x25），
+            // 其餘 CR_FAILURE（0x13）；必要的指標引數為 NULL 或無法存取時為 CR_INVALID_POINTER（3）。
+            const auto error_at=service.arguments?arg(service.arguments-1):0;
+            const auto report=[&](std::uint32_t error)->std::optional<std::uint32_t>{
+                if(error_at)memory.store(GuestAddress{error_at},32,error);
+                return status(error==0?0U:error==8?2U:error==5?0x33U:error==87?0x1fU:error==2?0x25U:0x13U);};
+            const auto pointer_error=[&]()->std::optional<std::uint32_t>{if(error_at)memory.store(GuestAddress{error_at},32,87);return status(3);};
+            // 新方案：索引接在現有方案之後（舊式介面也看得到），名稱、說明、舊式原則與設定值依來源寫入。
+            const auto add_scheme=[&](const Store& store,RegistryState& r,std::uint64_t now,const Guid& id,const std::u16string& title,const std::u16string& text,
+                                      const std::vector<std::uint8_t>& legacy,const std::vector<std::uint8_t>& processor,const std::array<std::optional<std::uint32_t>,6>& values)->std::uint32_t{
+                if(find_scheme(store,id))return 183U;if(store.schemes.size()>user_scheme_limit)return 8U;
+                std::uint32_t index=1;for(const auto& s:store.schemes)if(s.index>=index)index=s.index+1;if(!index)return 8U;
+                const auto key=scheme_display(id);
+                put_value(r,key,u"LegacyIndex",4,dword_bytes(index),now);put_value(r,key,u"FriendlyName",1,utf16_bytes(title),now);put_value(r,key,u"Description",1,utf16_bytes(text),now);
+                if(!legacy.empty())put_value(r,key,u"LegacyPolicy",3,legacy,now);if(!processor.empty())put_value(r,key,u"ProcessorPolicy",3,processor,now);
+                put_values(r,id,values,now);return 0U;};
+            // GUID** DestinationSchemeGuid：*指標為 NULL 時產生新 GUID，並以 LocalAlloc 語義配置 16 位元組交回（呼叫者 LocalFree）；否則使用呼叫者的 GUID。
+            struct Destination {Guid id{};std::uint64_t block{};};
+            const auto destination=[&](std::uint64_t at)->Destination{
+                memory.check(GuestAddress{at},bits/8U,Access::Write);Destination out;
+                if(const auto pointer=memory.load(GuestAddress{at},bits)){out.id=load_guid(pointer);return out;}
+                if(gui_.global_memory.size()>=65536)throw std::bad_alloc();
+                out.id=random_guid();out.block=allocate_heap(memory,16);if(!out.block)throw std::bad_alloc();allocation=out.block;return out;};
+            const auto deliver=[&](std::uint64_t at,const Destination& target,std::uint32_t error)->std::optional<std::uint32_t>{
+                if(target.block){
+                    if(error){(void)free_heap(memory,target.block,state);allocation=0;return report(error);}
+                    gui_.global_memory.emplace(target.block,GuiGlobalMemory{target.block,16,0,0,false});memory.write(GuestAddress{target.block},target.id);
+                    memory.store(GuestAddress{at},bits,target.block);allocation=0;
+                }
+                return report(error);};
+            if(name=="CM_Apply_PowerScheme"){
+                // ()：沙箱的方案值寫入後就是客體讀到的值，不改動 macOS 電源偏好；套用時確認方案儲存可讀、使用中的方案存在。
+                Store store;if(const auto e=read_store(store))return report(e);return report(find_scheme(store,store.active)?0U:2U);
+            }
+            if(name=="CM_Set_ActiveScheme"){ // (SchemeGuid, Error)
+                if(!arg(0))return pointer_error();const auto id=load_guid(arg(0));
+                return report(mutate([&](const Store& store,RegistryState& r,std::uint64_t now){
+                    if(!find_scheme(store,id))return 2U;put_value(r,std::u16string(store_display),u"ActivePowerScheme",1,utf16_bytes(guid_text(id)),now);return 0U;}));
+            }
+            if(name=="CM_Write_UserPowerKey"){
+                // (SchemeGuid, SubGroupOfPowerSettingsGuid 可為 NULL, PowerSettingGuid, AccessFlags, Type, Buffer, BufferSize, Error)：
+                // AccessFlags 為 ACCESS_AC_POWER_SETTING_INDEX（0）／ACCESS_DC_POWER_SETTING_INDEX（1）時以 REG_DWORD 寫入設定的 AC／DC 值（與 PowerWriteAC／DCValueIndex 相同）。
+                // 限制：其他 POWER_DATA_ACCESSOR 沒有公開的寫入語義，回 ERROR_INVALID_PARAMETER。
+                const auto access=static_cast<std::uint32_t>(arg(3));
+                if(!arg(0) || !arg(2))return pointer_error();if(access>1)return report(87);
+                if(static_cast<std::uint32_t>(arg(4))!=4 || static_cast<std::uint32_t>(arg(6))!=4)return report(87);if(!arg(5))return pointer_error();
+                const auto id=load_guid(arg(0)),group=arg(1)?load_guid(arg(1)):Guid{},setting=load_guid(arg(2));
+                const auto value=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(5)},32));const auto position=setting_position(group,setting);
+                return report(mutate([&](const Store& store,RegistryState& r,std::uint64_t now){
+                    if(!find_scheme(store,id) || position==power::settings.size())return 2U;
+                    std::array<std::optional<std::uint32_t>,6> values{};values[position*2+access]=value;put_values(r,id,values,now);return 0U;}));
+            }
+            if(name=="CM_Delete_PowerScheme"){ // (SchemeGuid, Error)：與 DeletePwrScheme 相同，不能刪除使用中的方案與原生方案。
+                if(!arg(0))return pointer_error();const auto id=load_guid(arg(0));
+                return report(mutate([&](const Store& store,RegistryState& r,std::uint64_t){
+                    if(!find_scheme(store,id))return 2U;if(id==store.active || id==power::native_scheme)return 5U;
+                    erase_tree(r,folded(scheme_display(id)));return 0U;}));
+            }
+            if(name=="CM_Restore_DefaultPowerScheme"){
+                // (SchemeGuid, Error)：只有原生方案有預設值：清除它的名稱、說明、舊式原則與設定覆寫，恢復宿主電源偏好；
+                // 客體建立的方案沒有預設來源（ERROR_FILE_NOT_FOUND）。
+                if(!arg(0))return pointer_error();const auto id=load_guid(arg(0));
+                return report(mutate([&](const Store& store,RegistryState& r,std::uint64_t){
+                    if(id!=power::native_scheme || !find_scheme(store,id))return 2U;erase_tree(r,folded(scheme_display(id)));return 0U;}));
+            }
+            if(name=="CM_RestoreAll_DefaultPowerSchemes"){
+                // (Error)：刪除客體建立的方案、原生方案的覆寫與全域原則，使用中的方案回到原生方案。
+                // 方案儲存機碼本身（含 ACL）保留，只刪除子機碼與 ActivePowerScheme／GlobalPowerPolicy。
+                return report(mutate([&](const Store&,RegistryState& r,std::uint64_t){
+                    const auto base=folded(store_display),prefix=base+u"\\";std::vector<std::u16string> children;
+                    for(auto it=r.keys.lower_bound(prefix);it!=r.keys.end() && it->first.starts_with(prefix);++it)if(it->first.find(u'\\',prefix.size())==std::u16string::npos)children.push_back(it->first);
+                    for(const auto& child:children)erase_tree(r,child);
+                    if(const auto key=r.keys.find(base);key!=r.keys.end())for(const std::u16string value_name:{u"activepowerscheme",u"globalpowerpolicy"})
+                        if(const auto found=key->second.find(value_name);found!=key->second.end()){r.bytes-=found->second.bytes.size();--r.values;key->second.erase(found);}
+                    return 0U;}));
+            }
+            if(name=="CM_Duplicate_PowerScheme"){
+                // (SourceSchemeGuid, DestinationSchemeGuid**, Error)：複製名稱、說明、處理器原則與目前生效的值（原生方案為當下的宿主值）；目的 GUID 已存在時 ERROR_ALREADY_EXISTS。
+                if(!arg(0) || !arg(1))return pointer_error();const auto source=load_guid(arg(0));const auto target=destination(arg(1));
+                const auto error=mutate([&](const Store& store,RegistryState& r,std::uint64_t now){
+                    const auto* from=find_scheme(store,source);if(!from)return 2U;
+                    std::array<std::optional<std::uint32_t>,6> values{};
+                    for(std::size_t i=0;i<power::settings.size();++i)for(unsigned dc=0;dc<2;++dc)if(const auto v=effective(*from,i,dc);!v.status)values[i*2+dc]=v.seconds;
+                    return add_scheme(store,r,now,target.id,scheme_name(*from),scheme_description(*from),compose(*from),from->processor,values);});
+                return deliver(arg(1),target,error);
+            }
+            // CM_Import_PowerScheme (ImportFileNamePath, DestinationSchemeGuid**, Error)：匯入檔為登錄 hive（regf，與 RegLoadAppKey 共用剖析），
+            // 內容是一個方案機碼：FriendlyName／Description 與 <子群組 GUID>\<設定 GUID> 的 ACSettingIndex／DCSettingIndex；hive 根沒有名稱值而只有一個
+            // 帶 FriendlyName 的 GUID 子機碼時，以該子機碼為方案。名稱為 "@來源,-識別碼,文字" 的間接字串時取文字部分。只匯入沙箱支援的設定。
+            if(!arg(0) || !arg(1))return pointer_error();
+            const auto path=read_utf16(memory,GuestAddress{arg(0)},32767);if(path.empty())return report(87);
+            registry_hive::Tree tree;
+            {
+                refresh_file_security_context();
+                auto opened=filesystem_.open_host(utf16_to_utf8(path),0x80000000U,3,0x80,1);if(opened.error)return report(opened.error);
+                const auto info=opened.file->information();if(info.error)return report(info.error);
+                if(info.metadata.attributes&0x10U)return report(5);if(info.metadata.size>32U*1024U*1024U)return report(8);
+                std::vector<std::uint8_t> bytes(static_cast<std::size_t>(info.metadata.size));
+                for(std::size_t offset=0;offset<bytes.size();){
+                    const auto read=opened.file->read(std::span(bytes).subspan(offset),offset);if(read.error)return report(read.error);
+                    if(!read.bytes || read.bytes>bytes.size()-offset)return report(1015);offset+=read.bytes;}
+                try{tree=registry_hive::decode(bytes);}catch(const registry_hive::Error& error){return report(error.code);}
+            }
+            const auto text_of=[](const registry_hive::Key& key,std::u16string_view value_name)->std::optional<std::u16string>{
+                const auto found=key.values.find(std::u16string(value_name));if(found==key.values.end() || (found->second.type!=1 && found->second.type!=2))return std::nullopt;
+                std::u16string out;const auto& b=found->second.bytes;for(std::size_t i=0;i+1<b.size();i+=2){const auto c=static_cast<char16_t>(b[i]|(b[i+1]<<8));if(!c)break;out.push_back(c);}
+                if(out.starts_with(u"@"))if(const auto at=out.find(u",-");at!=out.npos)if(const auto comma=out.find(u',',at+2);comma!=out.npos)out=out.substr(comma+1);
+                return out;};
+            std::u16string base;
+            if(const auto top=tree.keys.find(u"");top==tree.keys.end() || !top->second.values.contains(u"friendlyname")){
+                std::vector<std::u16string> candidates;
+                for(const auto& [key_path,key]:tree.keys)if(!key_path.empty() && key_path.find(u'\\')==key_path.npos && parse_guid(key_path) && key.values.contains(u"friendlyname"))candidates.push_back(key_path);
+                if(candidates.size()==1)base=candidates.front();
+            }
+            const auto* scheme_key=tree.keys.contains(base)?&tree.keys.at(base):nullptr;if(!scheme_key)return report(1015);
+            std::array<std::optional<std::uint32_t>,6> values{};const auto prefix=base.empty()?std::u16string{}:base+u"\\";
+            for(const auto& [key_path,key]:tree.keys){
+                if(key_path.empty() || !key_path.starts_with(prefix))continue;const auto rest=std::u16string_view(key_path).substr(prefix.size());
+                const auto slash=rest.find(u'\\');if(slash==rest.npos || rest.find(u'\\',slash+1)!=rest.npos)continue;
+                const auto group=parse_guid(rest.substr(0,slash)),setting=parse_guid(rest.substr(slash+1));if(!group || !setting)continue;
+                const auto position=setting_position(*group,*setting);if(position==power::settings.size())continue;
+                for(unsigned dc=0;dc<2;++dc)if(const auto found=key.values.find(dc?u"dcsettingindex":u"acsettingindex");found!=key.values.end() && found->second.type==4 && found->second.bytes.size()==4)
+                    values[position*2+dc]=le32(found->second.bytes,0);
+            }
+            const auto title=text_of(*scheme_key,u"friendlyname").value_or(std::u16string{}),description=text_of(*scheme_key,u"description").value_or(std::u16string{});
+            const auto target=destination(arg(1));
+            return deliver(arg(1),target,mutate([&](const Store& store,RegistryState& r,std::uint64_t now){return add_scheme(store,r,now,target.id,title,description,{},{},values);}));
+        }
         if(name=="IsAdminOverrideActive")return boolean(false,last_error_);
         if(name=="IsPwrHibernateAllowed" || name=="IsPwrShutdownAllowed" || name=="IsPwrSuspendAllowed"){
             const auto& value=capabilities();if(!value)return boolean(false,50);
@@ -382,8 +518,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_power_schemes(GuestState& s
             if(!arg(5))return status(0);if(capacity<4)return status(234);
             memory.store(GuestAddress{arg(5)},32,value.seconds);return status(0);
         }
-    }catch(const MemoryFault&){if(allocation){gui_.global_memory.erase(allocation);(void)free_heap(memory,allocation,state);}return fail(998);}
-    catch(const std::bad_alloc&){if(allocation){gui_.global_memory.erase(allocation);(void)free_heap(memory,allocation,state);}return fail(8);}
+    }catch(const MemoryFault&){if(allocation){gui_.global_memory.erase(allocation);(void)free_heap(memory,allocation,state);}return name.starts_with("CM_")?status(3):fail(998);}
+    catch(const std::bad_alloc&){if(allocation){gui_.global_memory.erase(allocation);(void)free_heap(memory,allocation,state);}return name.starts_with("CM_")?status(2):fail(8);}
     throw HostCallFault("未知的電源方案服務");
 }
 }

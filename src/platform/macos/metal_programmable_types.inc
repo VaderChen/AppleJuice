@@ -1,5 +1,10 @@
 // 每批命令只保留一次資源所有權；雜湊查詢避免每次寫入都線性掃描全部 draw 的重複綁定。
 bool metal_backing_generation_enabled(){static const bool value=[] {const auto* text=std::getenv("X64ARM_METAL_BACKING_GENERATION");return text && std::string_view(text)=="1";}();return value;}
+// Direct3D 的語意名稱不分大小寫（輸入配置寫 POSITION、著色器簽章寫 Position 仍須對上）；所有語意比對共用這個函式。
+inline bool metal_semantic_equal(std::string_view a,std::string_view b){
+    const auto upper=[](char c){return c>='a' && c<='z'?static_cast<char>(c-'a'+'A'):c;};
+    return a.size()==b.size() && std::equal(a.begin(),a.end(),b.begin(),[&](char x,char y){return upper(x)==upper(y);});
+}
 struct MetalBufferBacking final:GraphicsObject {
     id<MTLBuffer> buffer;
     std::shared_ptr<GpuMemoryReservation> lease;
@@ -472,7 +477,29 @@ bool metal_queue_shader_library(id<MTLDevice> device,MetalShader& shader,const s
 }
 // 取得非同步編譯的結果：建立 function（運算著色器再建立 compute pipeline）。失敗時沿用同步路徑的錯誤訊息。
 // MIN／MAX 縮減取樣器的著色器模擬（d3d12_shader.cpp）：程序建立過這類取樣器後設定旗標，含閘門巨集的著色器改以 1 編譯。
-inline std::atomic<bool>& metal_reduction_flag() noexcept {static std::atomic<bool> value{false};return value;}
+// 這個程式以前建立過 MIN／MAX 取樣器的紀錄：每程式快取目錄（scope_host_caches_to_application）內的標記檔。有紀錄時旗標在啟動時就設定，
+// 著色器一開始便以啟用模擬的原始碼編譯；否則旗標在遊戲中途才翻轉，先前建立的著色器第一次繪製時要在命令執行緒同步重編一次，
+// 已建立的管線也要全部重建（Forza Horizon 6 第一次進入新場景時命令執行緒 38% 的時間花在這項重編，整個遊戲卡在它後面）。
+// 沒有每程式快取範圍（X64ARM_APPLICATION_CACHE_SCOPE=0）時不記錄；X64ARM_METAL_REDUCTION_HINT=0 關閉（對照用）。清除該程式快取即移除。
+inline std::filesystem::path metal_reduction_hint_path(){
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_METAL_REDUCTION_HINT");return !value || std::string_view(value)!="0";}();
+    const auto* key=std::getenv("X64ARM_APPLICATION_CACHE_KEY");if(!enabled || !key || !*key)return {};
+    const auto base=host_user_directory(true);if(base.empty())return {};
+    return base/("x64arm-app-"+std::string(key))/"x64arm-sampler-reduction-v1";
+}
+inline std::atomic<bool>& metal_reduction_flag() noexcept {
+    static std::atomic<bool> value{[]() noexcept {
+        try{const auto path=metal_reduction_hint_path();std::error_code error;return !path.empty() && std::filesystem::exists(path,error);}catch(...){return false;}}()};
+    return value;
+}
+// 第一次建立 MIN／MAX 取樣器時設定旗標並留下紀錄（已設定時不做任何事）。
+inline void metal_reduction_enable() noexcept {
+    if(metal_reduction_flag().exchange(true,std::memory_order_acq_rel))return;
+    try{
+        const auto path=metal_reduction_hint_path();if(path.empty())return;
+        if(const int fd=::open(path.c_str(),O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);fd>=0)::close(fd);
+    }catch(...){} // 紀錄失敗只影響下次啟動是否提前設定旗標。
+}
 constexpr std::string_view metal_reduction_marker="#define SPV_REDUCTION_ENABLED 0";
 inline std::string metal_reduction_source(std::string source){
     if(!metal_reduction_flag().load(std::memory_order_acquire))return source;
@@ -783,6 +810,16 @@ void metal_adopt_discard(NativeOpenGlContext& context,const GraphicsView& view,i
 // DISCARD 免複製更名的資格（任何執行緒皆可呼叫，只讀不可變的描述）：整個一維緩衝、別名長度足夠、未啟用 backing 世代。
 bool metal_alias_adoptable(const GraphicsView& view,const std::shared_ptr<GraphicsResource>& alias);
 bool metal_depth_format(MTLPixelFormat format);
+// 整數色彩格式不能混合：Metal 建立管線時對「開啟混合的整數 render target」直接斷言中止（Render Pipeline Descriptor Validation）。
+// Direct3D 對整數格式的 render target 忽略 BlendEnable（混合只定義在 UNORM／SNORM／浮點格式），管線建立時照此關閉。
+inline bool metal_integer_color_format(MTLPixelFormat format){
+    switch(format){
+    case MTLPixelFormatR8Uint:case MTLPixelFormatR8Sint:case MTLPixelFormatR16Uint:case MTLPixelFormatR16Sint:case MTLPixelFormatRG8Uint:case MTLPixelFormatRG8Sint:
+    case MTLPixelFormatR32Uint:case MTLPixelFormatR32Sint:case MTLPixelFormatRG16Uint:case MTLPixelFormatRG16Sint:case MTLPixelFormatRGBA8Uint:case MTLPixelFormatRGBA8Sint:
+    case MTLPixelFormatRGB10A2Uint:case MTLPixelFormatRG32Uint:case MTLPixelFormatRG32Sint:case MTLPixelFormatRGBA16Uint:case MTLPixelFormatRGBA16Sint:
+    case MTLPixelFormatRGBA32Uint:case MTLPixelFormatRGBA32Sint:return true;
+    default:return false;}
+}
 bool metal_completed_readable(const std::shared_ptr<GraphicsResource>& resource){
     const auto* r=dynamic_cast<const MetalResource*>(resource.get());
     if(!r)return false;

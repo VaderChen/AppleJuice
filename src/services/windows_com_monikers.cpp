@@ -1,4 +1,4 @@
-// OLE 系統 moniker（ole32）：file、item、class、pointer、anti 與 generic composite，MonikerCommonPrefixWith、MkParseDisplayName、CoGetObject、
+// OLE 系統 moniker（ole32）：file、item、class、pointer、OBJREF、anti 與 generic composite，MonikerCommonPrefixWith、MkParseDisplayName、CoGetObject、
 // 系統 moniker 的 class factory（ole32 DllGetClassObject 與 CoCreateInstance／CoGetClassObject，供 OleLoadFromStream 還原），以及 oleaut32 的
 // RegisterActiveObject／RevokeActiveObject／GetActiveObject（以 "!" 分隔的 {CLSID} item moniker 登錄到既有的執行中物件表）。
 // - 每個 moniker 是宿主物件：IMoniker（含 IPersist／IPersistStream）與 IROTData 兩個介面；generic composite 以攤平的元件清單保存，
@@ -16,6 +16,8 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include "service_callback_task.hpp"
+#include "shared_rot.hpp"
+#include "x64arm/crypto.hpp"
 #include <algorithm>
 #include <cctype>
 #include <array>
@@ -36,14 +38,23 @@ constexpr auto iid_rot_data=make_guid(0xf29f6bc0,0x5021,0x11ce,{0xaa,0x15,0,0,0x
 constexpr auto clsid_query_cancel_autoplay=make_guid(0x331f1768,0x05a9,0x4ddd,{0xb8,0x6e,0xda,0xe3,0x4d,0xdc,0x99,0x8a});
 // CLSID_StdURLMoniker（urlmon）。
 constexpr auto clsid_url=make_guid(0x79eac9e0,0xbaf9,0x11ce,{0x8c,0x82,0x00,0xaa,0x00,0x4b,0xa9,0x0b});
-constexpr auto clsid_file=ole_guid(0x303),clsid_item=ole_guid(0x304),clsid_anti=ole_guid(0x305),clsid_pointer=ole_guid(0x306),clsid_composite=ole_guid(0x309),clsid_class=ole_guid(0x31a);
+constexpr auto clsid_file=ole_guid(0x303),clsid_item=ole_guid(0x304),clsid_anti=ole_guid(0x305),clsid_pointer=ole_guid(0x306),clsid_composite=ole_guid(0x309),clsid_class=ole_guid(0x31a),
+    clsid_objref=ole_guid(0x327);
 constexpr std::uint32_t s_ok=0,s_false=1,e_notimpl=0x80004001U,e_nointerface=0x80004002U,e_pointer=0x80004003U,e_unexpected=0x8000ffffU,e_invalidarg=0x80070057U,
     e_outofmemory=0x8007000eU,mk_s_reduced_to_self=0x000401e2U,mk_s_me=0x000401e4U,mk_s_him=0x000401e5U,mk_s_us=0x000401e6U,
     mk_e_needgeneric=0x800401e2U,mk_e_unavailable=0x800401e3U,mk_e_syntax=0x800401e4U,mk_e_intermediate=0x800401e7U,mk_e_notbindable=0x800401e8U,
     mk_e_noinverse=0x800401ecU,mk_e_noprefix=0x800401eeU,mk_e_noobject=0x800401e5U,mk_e_nostorage=0x800401edU,class_e_noaggregation=0x80040110U,
     class_e_classnotavailable=0x80040111U,regdb_e_classnotreg=0x80040154U;
 // IsSystemMoniker 的 MKSYS 值。
-constexpr std::uint8_t mksys_composite=1,mksys_file=2,mksys_anti=3,mksys_item=4,mksys_pointer=5,mksys_url=6,mksys_class=7;
+constexpr std::uint8_t mksys_composite=1,mksys_file=2,mksys_anti=3,mksys_item=4,mksys_pointer=5,mksys_url=6,mksys_class=7,mksys_objref=8;
+// OBJREF moniker 與 pointer moniker 同樣包裝一個介面指標（繫結、比較、雜湊、組合都相同），差別只在可以持久化與有顯示名稱：
+// IPersistStream 存的是 CoMarshalInterface(IID_IUnknown, MSHCTX_DIFFERENTMACHINE, MSHLFLAGS_NORMAL) 的 OBJREF（standard marshaler 以同機遠端 wire 產生），
+// 顯示名稱為 "objref:"＋該 OBJREF 的 Base64＋":"（MkParseDisplayName 可解回）。
+constexpr bool wraps_pointer(std::uint8_t kind){return kind==mksys_pointer || kind==mksys_objref;}
+const Guid& moniker_clsid(std::uint8_t kind){
+    return kind==mksys_url?clsid_url:kind==mksys_file?clsid_file:kind==mksys_item?clsid_item:kind==mksys_class?clsid_class:kind==mksys_pointer?clsid_pointer:
+        kind==mksys_objref?clsid_objref:kind==mksys_anti?clsid_anti:clsid_composite;
+}
 bool failed(std::uint64_t hr){return (hr&0x80000000U)!=0;}
 std::u16string upper(std::u16string_view text){std::u16string out(text);for(auto& c:out)c=unicode_case_unit(c,true);return out;}
 std::u16string guid_text(const Guid& g){
@@ -79,6 +90,7 @@ std::span<const WindowsServiceDescriptor> com_moniker_service_descriptors(){
         // urlmon 的 URL moniker（同一個宿主 moniker 物件，MKSYS_URLMONIKER）。
         {"urlmon.dll","CreateURLMoniker",3},{"urlmon.dll","CreateURLMonikerEx",4},{"urlmon.dll","CreateURLMonikerEx2",4},
         {"ole32.dll","CreateItemMoniker",3},{"ole32.dll","CreateClassMoniker",2},{"ole32.dll","CreatePointerMoniker",2},{"ole32.dll","CreateAntiMoniker",1},
+        {"ole32.dll","CreateObjrefMoniker",2},{"ole32.dll","DestroyRunningObjectTable",0},
         {"ole32.dll","CreateGenericComposite",3},{"ole32.dll","MonikerCommonPrefixWith",3},{"ole32.dll","MonikerRelativePathTo",4,0,0,8},{"ole32.dll","CreateFileMoniker",2},
         {"ole32.dll","MkParseDisplayName",4},{"ole32.dll","CoGetObject",4},{"ole32.dll","DllGetClassObject",3},{"ole32.dll","Ole32DllGetClassObject",3},
         {"oleaut32.dll","RegisterActiveObject",4,0,0,0x4},{"oleaut32.dll","RevokeActiveObject",2,0,0,0x1},{"oleaut32.dll","GetActiveObject",3},
@@ -104,7 +116,7 @@ namespace {
 std::uint8_t moniker_kind_of_class(const Guid& clsid){
     if(clsid==clsid_file)return mksys_file;if(clsid==clsid_item)return mksys_item;if(clsid==clsid_anti)return mksys_anti;
     if(clsid==clsid_pointer)return mksys_pointer;if(clsid==clsid_composite)return mksys_composite;if(clsid==clsid_class)return mksys_class;
-    if(clsid==clsid_url)return mksys_url;return 0;
+    if(clsid==clsid_url)return mksys_url;if(clsid==clsid_objref)return mksys_objref;return 0;
 }
 }
 std::uint64_t WindowsServices::com_moniker_table(GuestMemory& memory,unsigned which){
@@ -202,14 +214,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_monikers(GuestState& st
                 if(x->kind!=y->kind)co_return false;
                 if(x->kind==mksys_item || x->kind==mksys_file)co_return upper(x->delimiter+x->name)==upper(y->delimiter+y->name);
                 if(x->kind==mksys_class)co_return x->clsid==y->clsid;
-                if(x->kind==mksys_pointer)co_return x->pointer==y->pointer;
+                if(wraps_pointer(x->kind))co_return x->pointer==y->pointer;
                 if(x->kind==mksys_anti)co_return x->count==y->count;
                 if(x->kind==mksys_url)co_return x->name==y->name;
                 co_return false;
             }
             if(!x)co_return co_await com(a,13,{b})==s_ok;
             // 自己的 moniker 與客體 moniker：同類型時以顯示名稱（不分大小寫）比較。
-            if(co_await kind_of(b)!=x->kind || x->kind==mksys_pointer)co_return false;
+            if(co_await kind_of(b)!=x->kind || wraps_pointer(x->kind))co_return false;
             const auto context=out_cell();if(failed(co_await api("ole32.dll","CreateBindCtx",{0,context})))co_return false;
             const auto bind=m.load(GuestAddress{context},bits);const auto cell=out_cell();bool same=false;
             if(!failed(co_await com(b,20,{bind,0,cell}))){const auto pointer=m.load(GuestAddress{cell},bits);
@@ -284,7 +296,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_monikers(GuestState& st
             std::uint32_t h=k->kind;
             if(k->kind==mksys_item || k->kind==mksys_file)for(const auto c:upper(k->delimiter+k->name))h=h*31+c;
             else if(k->kind==mksys_class)for(const auto b:k->clsid)h=h*31+b;
-            else if(k->kind==mksys_pointer)h^=static_cast<std::uint32_t>(k->pointer^(k->pointer>>32));
+            else if(wraps_pointer(k->kind))h^=static_cast<std::uint32_t>(k->pointer^(k->pointer>>32));
             else if(k->kind==mksys_anti)h=h*31+k->count;
             else if(k->kind==mksys_url)for(const auto c:k->name)h=h*31+c;
             co_return h;
@@ -336,6 +348,21 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_monikers(GuestState& st
                     else value.kind=mksys_anti;
                     m.store(GuestAddress{output},bits,create(std::move(value)));co_return finish(s_ok);
                 }
+                if(name=="CreateObjrefMoniker"){
+                    // (punk, ppmk)：與 CreatePointerMoniker 相同地持有指標（可為 NULL，此時繫結回 E_UNEXPECTED）。
+                    if(!call(1))co_return finish(e_invalidarg);m.store(GuestAddress{call(1)},bits,0);
+                    ComMoniker value;value.kind=mksys_objref;value.pointer=call(0);if(value.pointer)(void)co_await addref(value.pointer);
+                    m.store(GuestAddress{call(1)},bits,create(std::move(value)));co_return finish(s_ok);
+                }
+                if(name=="DestroyRunningObjectTable"){
+                    // 早期 OLE 2 的匯出（無引數）：撤銷本程序在執行中物件表的所有登錄（經 IRunningObjectTable::Revoke 釋放登錄時封送的物件與 moniker）。
+                    std::vector<std::uint32_t> cookies;
+                    try{cookies=com_running_table().owned_cookies();}catch(const std::bad_alloc&){throw;}catch(...){cookies.clear();}
+                    if(cookies.empty())co_return finish(s_ok);
+                    const auto cell=out_cell();if(failed(co_await api("ole32.dll","GetRunningObjectTable",{0,cell})))co_return finish(s_ok);
+                    const auto table=m.load(GuestAddress{cell},bits);for(const auto cookie:cookies)(void)co_await com(table,4,{cookie});
+                    (void)co_await com(table,2,{});co_return finish(s_ok);
+                }
                 if(name=="CreateFileMoniker"){
                     if(!call(1))co_return finish(e_invalidarg);m.store(GuestAddress{call(1)},bits,0);if(!call(0))co_return finish(e_invalidarg);
                     ComMoniker value;value.kind=mksys_file;value.name=read_utf16(m,GuestAddress{call(0)},32767);for(auto& c:value.name)if(c==u'/')c=u'\\';
@@ -370,18 +397,35 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_monikers(GuestState& st
                         if(!failed(parsed))result=m.load(GuestAddress{moniker_at},bits);co_return parsed;
                     };
                     const auto progid_end=[&](std::size_t from){std::size_t at=from;while(at<whole.size() && (std::isalnum(whole[at]<0x80?static_cast<int>(whole[at]):0) || whole[at]==u'.' || whole[at]==u'_' || whole[at]==u'-'))++at;return at;};
-                    bool handled=false;
-                    if(whole.starts_with(u"@")){handled=true;hr=co_await class_parser(whole.substr(1,progid_end(1)-1));consumed=m.load(GuestAddress{eaten},32);}
+                    bool handled=false,chain=false; // chain：已處理的開頭之後仍交給逐段解析
+                    if(whole.starts_with(u"@")){handled=chain=true;hr=co_await class_parser(whole.substr(1,progid_end(1)-1));consumed=m.load(GuestAddress{eaten},32);}
+                    else if(upper(whole.substr(0,7))==u"OBJREF:"){
+                        // "objref:<Base64 OBJREF>:"：解碼後以 CoUnmarshalInterface 取回物件，建 OBJREF moniker。
+                        handled=true;auto encoded=whole.substr(7);const auto colon=encoded.find(u':');if(colon!=encoded.npos)encoded.resize(colon);
+                        std::vector<std::uint8_t> data;bool ascii=std::all_of(encoded.begin(),encoded.end(),[](char16_t c){return c<0x80;});
+                        if(ascii){std::string plain(encoded.begin(),encoded.end());try{data=crypto_base64_decode(plain);}catch(const std::invalid_argument&){data.clear();}}
+                        if(!data.empty() && data.size()<=(1U<<20)){
+                            const auto stream_at=out_cell();hr=static_cast<std::uint32_t>(co_await api("ole32.dll","CreateStreamOnHGlobal",{0,1,stream_at}));
+                            if(!failed(hr)){const auto stream=m.load(GuestAddress{stream_at},bits);const auto written=scratch(4);
+                                hr=static_cast<std::uint32_t>(co_await com(stream,4,{bytes(data),data.size(),written}));
+                                if(!failed(hr))hr=static_cast<std::uint32_t>(co_await com(stream,5,x86_?std::vector<std::uint64_t>{0,0,0,0}:std::vector<std::uint64_t>{0,0,0})); // Seek(0, STREAM_SEEK_SET)
+                                const auto object_at=out_cell();if(!failed(hr))hr=static_cast<std::uint32_t>(co_await api("ole32.dll","CoUnmarshalInterface",{stream,bytes(iid_unknown),object_at}));
+                                (void)co_await com(stream,2,{});
+                                if(!failed(hr)){std::erase_if(objref_display_packets_,[&](const auto& packet){return packet.data==data;}); // 已在本程序解封送：不必再回收
+                                    ComMoniker value;value.kind=mksys_objref;value.pointer=m.load(GuestAddress{object_at},bits);result=create(std::move(value));
+                                    consumed=7+encoded.size()+(colon!=whole.substr(7).npos?1:0);hr=s_ok;chain=true;}}
+                        }
+                    }
                     else if(upper(whole.substr(0,6))==u"CLSID:"){
                         handled=true;auto guid=whole.substr(6);const auto colon=guid.find(u':');if(colon!=guid.npos)guid.resize(colon);
                         const auto clsid=scratch(16);
                         if(!failed(co_await api("ole32.dll","CLSIDFromString",{text(guid.starts_with(u"{")?guid:u"{"+guid+u"}"),clsid}))){
                             ComMoniker value;value.kind=mksys_class;m.read(GuestAddress{clsid},value.clsid);result=create(std::move(value));
-                            consumed=6+guid.size()+(colon!=whole.substr(6).npos?1:0);hr=s_ok;
+                            consumed=6+guid.size()+(colon!=whole.substr(6).npos?1:0);hr=s_ok;chain=true;
                         }
                     }else if(const auto end=progid_end(0);end && end<whole.size() && whole[end]==u':' && end>1){
                         const auto clsid=scratch(16);
-                        if(!failed(co_await api("ole32.dll","CLSIDFromProgID",{text(whole.substr(0,end)),clsid}))){handled=true;hr=co_await class_parser(whole.substr(0,end));consumed=m.load(GuestAddress{eaten},32);}
+                        if(!failed(co_await api("ole32.dll","CLSIDFromProgID",{text(whole.substr(0,end)),clsid}))){handled=chain=true;hr=co_await class_parser(whole.substr(0,end));consumed=m.load(GuestAddress{eaten},32);}
                     }
                     if(!handled){
                         // 候選邊界：每個 '!' 前與字串結尾，由長到短。
@@ -391,17 +435,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_monikers(GuestState& st
                             ComMoniker value;value.kind=mksys_file;value.name=whole.substr(0,cut);result=create(std::move(value));consumed=cut;hr=s_ok;break;}
                     }
                     // 剩餘部分交給目前 moniker 的 ParseDisplayName，逐段組合。
-                    while(!failed(hr) && result && !handled && consumed<whole.size()){
+                    while(!failed(hr) && result && (!handled || chain) && consumed<whole.size()){
                         const auto piece=scratch(4);const auto next_at=out_cell();
                         const auto parsed=static_cast<std::uint32_t>(co_await com(result,21,{pbc,0,display+consumed*2,piece,next_at}));
                         const auto count=m.load(GuestAddress{piece},32);const auto next=m.load(GuestAddress{next_at},bits);
                         if(failed(parsed) || !count){hr=failed(parsed)?parsed:mk_e_syntax;(void)co_await release(next);break;}
                         const auto [chr,composite]=co_await generic(result,next);(void)co_await release(result);(void)co_await release(next);result=failed(chr)?0:composite;consumed+=count;
-                    }
-                    if(handled && !failed(hr) && result && consumed<whole.size() && upper(whole.substr(0,6))==u"CLSID:"){
-                        const auto piece=scratch(4);const auto next_at=out_cell();
-                        const auto parsed=static_cast<std::uint32_t>(co_await com(result,21,{pbc,0,display+consumed*2,piece,next_at}));
-                        if(failed(parsed))hr=parsed;else{const auto next=m.load(GuestAddress{next_at},bits);const auto [chr,composite]=co_await generic(result,next);(void)co_await release(result);(void)co_await release(next);result=failed(chr)?0:composite;consumed+=m.load(GuestAddress{piece},32);}
                     }
                     m.store(GuestAddress{eaten},32,consumed);
                     if(failed(hr)){(void)co_await release(result);if(object)(void)co_await com(pbc,2,{});co_return finish(hr);}
@@ -541,13 +580,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_monikers(GuestState& st
             const auto comparison=[&](std::uint64_t p)->Task<std::pair<bool,std::vector<std::uint8_t>>>{
                 std::vector<std::uint8_t> out;
                 if(auto* k=ours(p)){
-                    const auto& id=k->kind==mksys_url?clsid_url:k->kind==mksys_file?clsid_file:k->kind==mksys_item?clsid_item:k->kind==mksys_class?clsid_class:k->kind==mksys_pointer?clsid_pointer:k->kind==mksys_anti?clsid_anti:clsid_composite;
+                    const auto& id=moniker_clsid(k->kind);
                     out.insert(out.end(),id.begin(),id.end());
                     if(k->kind==mksys_item || k->kind==mksys_file){const auto data=utf16_bytes(upper(k->delimiter+k->name));out.insert(out.end(),data.begin(),data.end());}
                     else if(k->kind==mksys_class)out.insert(out.end(),k->clsid.begin(),k->clsid.end());
                     else if(k->kind==mksys_anti)append32(out,k->count);
                     else if(k->kind==mksys_url){const auto data=utf16_bytes(k->name);out.insert(out.end(),data.begin(),data.end());}
-                    else if(k->kind==mksys_pointer){append32(out,static_cast<std::uint32_t>(k->pointer));append32(out,static_cast<std::uint32_t>(k->pointer>>32));}
+                    else if(wraps_pointer(k->kind)){append32(out,static_cast<std::uint32_t>(k->pointer));append32(out,static_cast<std::uint32_t>(k->pointer>>32));}
                     co_return std::pair{true,std::move(out)};
                 }
                 const auto cell=out_cell();if(failed(co_await com(p,0,{bytes(iid_rot_data),cell})))co_return std::pair{false,std::move(out)};
@@ -566,13 +605,51 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_monikers(GuestState& st
                 if(data.size()>static_cast<std::uint32_t>(call(2)))co_return finish(e_outofmemory);if(!call(1))co_return finish(e_invalidarg);
                 m.write(GuestAddress{call(1)},data);co_return finish(s_ok);
             }
-            const auto& my_clsid=kind==mksys_url?clsid_url:kind==mksys_file?clsid_file:kind==mksys_item?clsid_item:kind==mksys_class?clsid_class:kind==mksys_pointer?clsid_pointer:kind==mksys_anti?clsid_anti:clsid_composite;
+            const auto& my_clsid=moniker_clsid(kind);
+            // 顯示名稱的封送資料沒有被解封送時的回收：寫回 HGLOBAL 串流後 CoReleaseMarshalData（已被消耗時回失敗，忽略）。
+            const auto release_objref_data=[&](const std::vector<std::uint8_t>& data)->Task<std::uint32_t>{
+                const auto cell=out_cell();if(failed(static_cast<std::uint32_t>(co_await api("ole32.dll","CreateStreamOnHGlobal",{0,1,cell}))))co_return 0;
+                const auto stream=m.load(GuestAddress{cell},bits);
+                if(!failed(static_cast<std::uint32_t>(co_await com(stream,4,{bytes(data),data.size(),0}))) && // ISequentialStream::Write
+                   !failed(static_cast<std::uint32_t>(co_await com(stream,5,x86_?std::vector<std::uint64_t>{0,0,0,0}:std::vector<std::uint64_t>{0,0,0})))) // Seek(0, STREAM_SEEK_SET)
+                    (void)co_await api("ole32.dll","CoReleaseMarshalData",{stream});
+                (void)co_await com(stream,2,{});co_return 0;
+            };
+            // OBJREF：以 HGLOBAL 串流封送包裝的物件，取回 OBJREF 位元組（顯示名稱用）；先回收逾時的舊顯示名稱資料。
+            const auto objref_bytes=[&](std::uint64_t pointer)->Task<std::pair<std::uint32_t,std::vector<std::uint8_t>>>{
+                std::vector<std::uint8_t> out;if(!pointer)co_return std::pair{e_unexpected,std::move(out)};
+                for(const auto now=std::chrono::steady_clock::now();!objref_display_packets_.empty() &&
+                    (now-objref_display_packets_.front().created>std::chrono::minutes(6) || objref_display_packets_.size()>=256);){
+                    auto old=std::move(objref_display_packets_.front().data);objref_display_packets_.erase(objref_display_packets_.begin()); // 不跨 co_await 保留元素參考
+                    (void)co_await release_objref_data(old);
+                }
+                const auto cell=out_cell();auto hr=static_cast<std::uint32_t>(co_await api("ole32.dll","CreateStreamOnHGlobal",{0,1,cell}));if(failed(hr))co_return std::pair{hr,std::move(out)};
+                const auto stream=m.load(GuestAddress{cell},bits);
+                hr=static_cast<std::uint32_t>(co_await api("ole32.dll","CoMarshalInterface",{stream,bytes(iid_unknown),pointer,2,0,0}));
+                if(!failed(hr)){const auto global_at=out_cell();hr=static_cast<std::uint32_t>(co_await api("ole32.dll","GetHGlobalFromStream",{stream,global_at}));
+                    const auto position=scratch(8);if(!failed(hr))hr=static_cast<std::uint32_t>(co_await com(stream,5,x86_?std::vector<std::uint64_t>{0,0,1,position}:std::vector<std::uint64_t>{0,1,position})); // Seek(0, STREAM_SEEK_CUR)：已寫入的長度（x86 的 LARGE_INTEGER 佔兩格）
+                    if(!failed(hr)){const auto global=m.load(GuestAddress{global_at},bits);const auto size=m.load(GuestAddress{position},64);
+                        const auto locked=co_await api("kernel32.dll","GlobalLock",{global});
+                        if(!locked || size>(1U<<20))hr=e_outofmemory;else{out.resize(static_cast<std::size_t>(size));m.read(GuestAddress{locked},std::span<std::uint8_t>(out));}
+                        if(locked)(void)co_await api("kernel32.dll","GlobalUnlock",{global});}}
+                (void)co_await com(stream,2,{});
+                // 只追蹤標準封送器的資料：OBJREF_CUSTOM 標頭 signature(4) flags(4) IID(16) 之後的 CLSID（位移 24）為 CLSID_StdMarshal 時，
+                // 引擎能偵測資料是否已被解封送（已消耗時 CoReleaseMarshalData 回失敗）。自訂封送（物件自己的 IMarshal）無從得知是否已被消耗，
+                // 對已解封送的資料再呼叫 IMarshal::ReleaseMarshalData 會多釋放一次，因此與 Windows 相同不回收。
+                static constexpr std::array<std::uint8_t,16> clsid_std_marshal{0x17,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
+                const bool standard_packet=out.size()>=48 && std::equal(clsid_std_marshal.begin(),clsid_std_marshal.end(),out.begin()+24);
+                if(!failed(hr) && standard_packet)objref_display_packets_.push_back({std::chrono::steady_clock::now(),out});
+                co_return std::pair{hr,std::move(out)};
+            };
             const auto display_of=[&](std::uint64_t p,std::uint64_t pbc,std::uint64_t left)->Task<std::pair<std::uint32_t,std::u16string>>{
                 if(auto* k=ours(p)){
                     if(k->kind==mksys_item || k->kind==mksys_file || k->kind==mksys_url)co_return std::pair{s_ok,k->delimiter+k->name};
                     if(k->kind==mksys_class)co_return std::pair{s_ok,u"clsid:"+guid_text(k->clsid)+u":"};
                     if(k->kind==mksys_anti){std::u16string out;for(std::uint32_t i=0;i<k->count;++i)out+=u"\\..";co_return std::pair{s_ok,out};}
                     if(k->kind==mksys_pointer)co_return std::pair{e_notimpl,std::u16string{}};
+                    if(k->kind==mksys_objref){
+                        const auto [hr,data]=co_await objref_bytes(k->pointer);if(failed(hr))co_return std::pair{hr,std::u16string{}};
+                        co_return std::pair{s_ok,u"objref:"+utf8_to_utf16(crypto_base64_encode(data))+u":"};}
                 }
                 const auto cell=out_cell();const auto hr=static_cast<std::uint32_t>(co_await com(p,20,{pbc,left,cell}));if(failed(hr))co_return std::pair{hr,std::u16string{}};
                 const auto pointer=m.load(GuestAddress{cell},bits);std::u16string out=pointer?read_utf16(m,GuestAddress{pointer},65536):std::u16string{};
@@ -628,7 +705,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_monikers(GuestState& st
             if(name=="Enum"){
                 // (fForward, ppenumMoniker)
                 if(!call(2))co_return finish(e_invalidarg);m.store(GuestAddress{call(2)},bits,0);
-                if(kind==mksys_pointer)co_return finish(e_notimpl);if(kind!=mksys_composite)co_return finish(s_ok);
+                if(wraps_pointer(kind))co_return finish(e_notimpl);if(kind!=mksys_composite)co_return finish(s_ok);
                 ComMonikerEnum e;e.items=me.parts;if(!static_cast<std::uint32_t>(call(1)))std::reverse(e.items.begin(),e.items.end());for(const auto item:e.items)(void)co_await addref(item);
                 const auto object=allocate_heap(m,unit);if(!object){(void)co_await release_all(e.items);co_return finish(e_outofmemory);}
                 m.store(GuestAddress{object},bits,vtable(2));com_moniker_enums_.emplace(object,std::move(e));m.store(GuestAddress{call(2)},bits,object);co_return finish(s_ok);
@@ -664,9 +741,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_monikers(GuestState& st
                     ComMoniker path;path.kind=mksys_file;path.name=join_parts(a,0,n);co_return reply(create(std::move(path)),s_ok);
                 }
                 if(relative && kind==mksys_item)co_return finish(mk_e_notbindable);
-                if(relative && kind==mksys_pointer)co_return finish(e_notimpl);
+                if(relative && wraps_pointer(kind))co_return finish(e_notimpl);
                 if(relative && kind==mksys_anti){(void)co_await addref(call(1));m.store(GuestAddress{call(2)},bits,call(1));co_return finish(mk_s_him);}
-                if(!relative && kind==mksys_pointer){if(co_await equal(base,call(1))){(void)co_await addref(base);m.store(GuestAddress{call(2)},bits,base);co_return finish(mk_s_us);}co_return finish(mk_e_noprefix);}
+                if(!relative && wraps_pointer(kind)){if(co_await equal(base,call(1))){(void)co_await addref(base);m.store(GuestAddress{call(2)},bits,base);co_return finish(mk_s_us);}co_return finish(mk_e_noprefix);}
                 if(!relative && kind==mksys_class && co_await kind_of(call(1))==mksys_class && !co_await equal(base,call(1)))co_return finish(mk_e_noprefix);
                 auto a=co_await parts_of(base);auto b=co_await parts_of(call(1));std::size_t n=0;
                 while(n<a.size() && n<b.size() && co_await equal_simple(a[n],b[n]))++n;
@@ -705,7 +782,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_monikers(GuestState& st
                 const bool storage=name=="BindToStorage";const auto pbc=call(1),left=call(2),riid=call(3),output=call(4);
                 if(!output)co_return finish(e_invalidarg);m.store(GuestAddress{output},bits,0);if(!riid)co_return finish(e_invalidarg);
                 if(kind==mksys_anti)co_return finish(e_notimpl);
-                if(kind==mksys_pointer){if(!me.pointer)co_return finish(e_unexpected);co_return finish(co_await com(me.pointer,0,{riid,output}));}
+                if(wraps_pointer(kind)){if(!me.pointer)co_return finish(e_unexpected);co_return finish(co_await com(me.pointer,0,{riid,output}));}
                 if(kind==mksys_url){
                     // BindToStorage：以 URLOpenBlockingStreamW 同步下載，提供 IStream（IUnknown 亦回傳串流）。
                     // BindToObject：先查 ROT；file: URL 轉成路徑後與 file moniker 相同繫結；其他通訊協定需要依 MIME 類型啟用物件，尚未提供（MK_E_NOOBJECT）。
@@ -786,7 +863,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_monikers(GuestState& st
                 // (pbc, pmkToLeft, pmkNewlyRunning)
                 const auto pbc=call(1),left=call(2),newly=call(3);
                 if(kind==mksys_class)co_return finish(e_notimpl);
-                if(kind==mksys_pointer)co_return finish(s_ok);
+                if(wraps_pointer(kind))co_return finish(s_ok);
                 if(kind==mksys_item && left){const auto [hr,container]=co_await container_of(pbc,left);if(failed(hr))co_return finish(hr);
                     const auto result=co_await com(container,8,{text(me.name)});(void)co_await com(container,2,{});co_return finish(result);}
                 if(kind==mksys_composite && left){const auto [hr,full]=co_await generic(left,base);if(failed(hr))co_return finish(hr);
@@ -801,7 +878,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_monikers(GuestState& st
                 // (pbc, pmkToLeft, pFileTime)
                 const auto pbc=call(1),left=call(2),output=call(3);
                 if(kind==mksys_class)co_return finish(mk_e_unavailable);
-                if(kind==mksys_anti || kind==mksys_pointer)co_return finish(e_notimpl);
+                if(kind==mksys_anti || wraps_pointer(kind))co_return finish(e_notimpl);
                 if(!output)co_return finish(e_invalidarg);
                 if(kind==mksys_url){ // 只有 ROT 登錄的變更時間；遠端資源的時間要下載後才知道
                     const auto [hr,rot]=co_await rot_of(pbc);std::uint64_t found=1;if(!failed(hr)){found=co_await com(rot,8,{base,output});(void)co_await com(rot,2,{});}
@@ -847,6 +924,22 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_monikers(GuestState& st
             if(name=="Save" || name=="GetSizeMax" || name=="Load"){
                 if(kind==mksys_pointer)co_return finish(e_notimpl);
                 const auto stream=call(1);if(!stream)co_return finish(e_pointer);
+                if(kind==mksys_objref){
+                    // OBJREF 的持久格式就是封送資料：Save＝CoMarshalInterface，Load＝CoUnmarshalInterface，GetSizeMax＝CoGetMarshalSizeMax。
+                    if(name=="Load"){
+                        const auto cell=out_cell();const auto hr=static_cast<std::uint32_t>(co_await api("ole32.dll","CoUnmarshalInterface",{stream,bytes(iid_unknown),cell}));
+                        if(failed(hr))co_return finish(hr);
+                        const auto found=com_monikers_.find(base);const auto pointer=m.load(GuestAddress{cell},bits);
+                        if(found==com_monikers_.end()){(void)co_await com(pointer,2,{});co_return finish(e_unexpected);}
+                        const auto old=found->second.pointer;found->second.pointer=pointer;if(old)(void)co_await com(old,2,{});co_return finish(s_ok);
+                    }
+                    if(!me.pointer)co_return finish(e_unexpected);
+                    if(name=="GetSizeMax"){
+                        const auto size=scratch(4);const auto hr=static_cast<std::uint32_t>(co_await api("ole32.dll","CoGetMarshalSizeMax",{size,bytes(iid_unknown),me.pointer,2,0,0}));
+                        if(failed(hr))co_return finish(hr);m.store(GuestAddress{stream},64,m.load(GuestAddress{size},32));co_return finish(s_ok);
+                    }
+                    co_return finish(co_await api("ole32.dll","CoMarshalInterface",{stream,bytes(iid_unknown),me.pointer,2,0,0}));
+                }
                 if(name=="Load"){
                     const auto read=[&](std::size_t size)->Task<std::pair<bool,std::vector<std::uint8_t>>>{
                         std::vector<std::uint8_t> out(size);if(!size)co_return std::pair{true,std::move(out)};const auto buffer=scratch(size),got=scratch(4);

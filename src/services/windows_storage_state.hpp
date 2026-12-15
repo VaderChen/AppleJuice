@@ -88,6 +88,13 @@ struct StorageState {
     };
     std::map<std::uint64_t,PropertyObject> properties;
     std::array<std::uint64_t,4> property_tables{};
+    // IFillLockBytes 包裝物件（非同步複合文件）：backend 為包裝物件持有一個參照的底層 ILockBytes；filled 為已填入的高水位，
+    // limit 為 SetFillSize 宣告的大小（sized 為真時有效）；terminated／canceled 記錄 Terminate 及其 bCanceled。
+    struct FillBytes {
+        std::uint64_t backend{},filled{},limit{};std::uint32_t references{1};bool sized{},terminated{},canceled{},appending{};
+        bool operator==(const FillBytes&)const=default;
+    };
+    std::map<std::uint64_t,FillBytes> fills;std::array<std::uint64_t,2> fill_tables{};
     std::map<std::uint64_t,Document> documents;std::map<std::uint64_t,View> views;std::map<std::uint64_t,Object> objects;
     std::map<std::uint64_t,Operation> operations;std::map<std::uint64_t,Copy> copies;
     std::array<std::uint64_t,3> tables{};std::uint64_t next_document{1},next_view{1},next_operation{1};

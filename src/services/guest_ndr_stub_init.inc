@@ -3,6 +3,9 @@
 #include <rpcproxy.h>
 #include "guest_ndr_std_stub.inc"
 
+/* 回收本執行緒前一次伺服器呼叫留下、未傳回的新內容控制代碼（guest_ndr_runtime.inc）。 */
+static void reclaim_fresh_contexts(void);
+
 static void initialize_stub(MIDL_STUB_MESSAGE *s, RPC_MESSAGE *rpc, PMIDL_STUB_DESC desc, BYTE client)
 {
     s->RpcMsg = rpc;
@@ -77,6 +80,7 @@ static void set_wire_buffer(MIDL_STUB_MESSAGE *s, ULONG length)
 
 BYTE *RPC_ENTRY NdrServerInitializeNew(RPC_MESSAGE *rpc, MIDL_STUB_MESSAGE *s, PMIDL_STUB_DESC desc)
 {
+    reclaim_fresh_contexts();
     initialize_stub(s, rpc, desc, FALSE);
     set_wire_buffer(s, rpc->BufferLength);
     s->FullPtrXlatTables = NULL;

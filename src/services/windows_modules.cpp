@@ -699,7 +699,16 @@ BuiltinImage builtin_headers(std::uint64_t base,std::string_view name,bool x86,s
             add_query(field.getter,version_rva+field.offset(),Accessor::Copy);
         }
     }
-    for(const auto& [target,ordinal]:assigned){
+    // ntdll 的系統呼叫入口依編號連續排列在最前面（與 Windows 相同）：把 Zw／Nt 匯出依位址排序取名次的程式得到的就是編號
+    // （ZwGetTickCount 等非系統呼叫入口排在後面，不影響名次），相鄰入口相差一號（依鄰近入口推算被攔截入口編號的做法也成立）；
+    // 其他入口維持依目標位址排序。
+    std::vector<std::pair<std::uint64_t,std::uint32_t>> placement(assigned.begin(),assigned.end());
+    if(name=="ntdll.dll" && !system_calls.empty())
+        std::ranges::stable_sort(placement,{},[&](const auto& entry){
+            const auto call=system_calls.find(entry.first);
+            return call==system_calls.end()?std::uint64_t{1}<<32:std::uint64_t{call->second.id};
+        });
+    for(const auto& [target,ordinal]:placement){
         (void)ordinal;entries.emplace(target,static_cast<std::uint32_t>(at));
         if(const auto query=queries.find(target);query!=queries.end()){
             const auto [rva,kind]=query->second;

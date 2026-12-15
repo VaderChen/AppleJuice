@@ -4,6 +4,8 @@
 // - RtlCreateUserStack／RtlFreeUserStack：保留 MaximumStackSize（依 ReserveAlignment 對齊），自頂端提交 CommittedStackSize，
 //   保留空間足夠時下方加一個 guard page，填寫 INITIAL_TEB。
 // - RtlWalkHeap：以 HeapWalk 列舉，RTL_HEAP_WALK_ENTRY 與 PROCESS_HEAP_ENTRY 互轉（BUSY／SEGMENT／UNCOMMITTED_RANGE）。
+// - 偵錯資訊緩衝區：RtlCreateQueryDebugBuffer／RtlDestroyQueryDebugBuffer（保留整個檢視、資料按需提交）、RtlQueryProcessDebugInformation
+//   （本程序的模組／MODULESEX／回溯／heap 摘要與項目／鎖／驗證器選項／CS 擁有者；其他程序 STATUS_NOT_SUPPORTED）、RtlQueryProcessHeapInformation。
 // - RtlSetSearchPathMode：kernel32 SetSearchPathMode。
 // - RtlCreateServiceSid：S-1-5-80-（大寫服務名稱 UTF-16LE 的 SHA-1，5 個 DWORD）。
 // - RtlDeriveCapabilitySidsFromName：大寫能力名稱 UTF-16LE 的 SHA-256（8 個 DWORD），群組 SID S-1-5-32-…、能力 SID S-1-15-3-1024-…。
@@ -34,6 +36,7 @@
 #include "message_table_entry.hpp"
 #include "service_callback_task.hpp"
 #include "x64arm/windows_api_sets.hpp"
+#include "x64arm/windows_version.hpp"
 #include <openssl/evp.h>
 #include <algorithm>
 
@@ -53,6 +56,8 @@ std::span<const WindowsServiceDescriptor> ntdll_extras_service_descriptors(){
         {"ntdll.dll","NtGetWriteWatch",7,0,0,0x2},{"ntdll.dll","ZwGetWriteWatch",7,0,0,0x2},{"ntdll.dll","NtResetWriteWatch",3},{"ntdll.dll","ZwResetWriteWatch",3},
         {"ntdll.dll","NtCreateSectionEx",9,0,0,0x132},{"ntdll.dll","ZwCreateSectionEx",9,0,0,0x132},
         {"ntdll.dll","RtlCreateUserStack",6},{"ntdll.dll","RtlFreeUserStack",1},{"ntdll.dll","RtlWalkHeap",2},
+        {"ntdll.dll","RtlCreateQueryDebugBuffer",2,0,0,0x3},{"ntdll.dll","RtlDestroyQueryDebugBuffer",1},{"ntdll.dll","RtlQueryProcessDebugInformation",3,0,0,0x2},
+        {"ntdll.dll","RtlQueryProcessHeapInformation",1},
         {"ntdll.dll","RtlSetSearchPathMode",1,0,0,0x1},
         {"ntdll.dll","RtlCreateServiceSid",3},{"ntdll.dll","RtlDeriveCapabilitySidsFromName",3},{"ntdll.dll","RtlFindMessage",5,0,0,0xe},
         {"ntdll.dll","RtlPushFrame",1},{"ntdll.dll","RtlPopFrame",1},{"ntdll.dll","RtlGetFrame",0},{"ntdll.dll","RtlGetCurrentTransaction",0},{"ntdll.dll","RtlSetCurrentTransaction",1},
@@ -273,6 +278,198 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_extras(GuestState& st
             co_return done(0);
         }
         if(name=="RtlFreeUserStack"){if(call(0))(void)co_await win32("kernel32.dll","VirtualFree",{call(0),0,0x8000});co_return done(0);}
+        if(name=="RtlCreateQueryDebugBuffer" || name=="RtlDestroyQueryDebugBuffer" || name=="RtlQueryProcessDebugInformation" || name=="RtlQueryProcessHeapInformation")try{
+            // RTL_DEBUG_INFORMATION：26 個指標寬度欄位（x86 0x68、x64 0xD0 位元組），i 號欄位在 i×指標寬度（Flags 等 ULONG 欄位放在自己的槽內）。
+            // 1 ViewBaseClient、2 ViewBaseTarget、6 TargetProcessId、8 Flags、9 OffsetFree、10 CommitSize、11 ViewSize、12 Modules、13 BackTraces、
+            // 14 Heaps、15 Locks、16 SpecificHeap、18 VerifierOptions、19 ProcessHeap、20 CriticalSectionHandle、21 CriticalSectionOwnerThread。
+            const auto field=[&](std::uint64_t buffer,unsigned index){return GuestAddress{buffer+index*unit};};
+            const std::uint64_t header=26U*unit;constexpr std::uint64_t grain=0x10000;
+            if(name=="RtlCreateQueryDebugBuffer"){
+                // (MaximumCommit, UseEventPair)：保留整個檢視（0 為 16 MiB），先提交標頭所在的 64 KiB；資料自 OffsetFree 往後配置並按需提交。
+                // 只查詢本程序，不需要與目標程序同步的事件組（EventPair 欄位保持 NULL）。
+                const auto requested=static_cast<std::uint32_t>(call(0));
+                const auto view=std::max<std::uint64_t>(requested?round_up(requested,grain):UINT64_C(0x1000000),grain);
+                const auto base=co_await win32("kernel32.dll","VirtualAlloc",{0,view,0x2000,4});
+                if(!base)co_return done(0);
+                if(!co_await win32("kernel32.dll","VirtualAlloc",{base,grain,0x1000,4})){(void)co_await win32("kernel32.dll","VirtualFree",{base,0,0x8000});co_return done(0);}
+                m.store(field(base,1),bits,base);m.store(field(base,2),bits,base);
+                m.store(field(base,9),bits,header);m.store(field(base,10),bits,grain);m.store(field(base,11),bits,view);
+                debug_buffers_[base]={view,grain};co_return done(base);
+            }
+            const auto buffer=call(name=="RtlQueryProcessDebugInformation"?2:0);
+            if(!buffer || !debug_buffers_.contains(buffer))co_return done(status_invalid_parameter);
+            if(name=="RtlDestroyQueryDebugBuffer"){
+                debug_buffers_.erase(buffer);(void)co_await win32("kernel32.dll","VirtualFree",{buffer,0,0x8000});co_return done(0);
+            }
+            // 自 OffsetFree 配置一段（8 位元組對齊、清零）；超過已提交範圍時以 64 KiB 為單位提交，超出保留大小（或緩衝區已銷毀）回 0。
+            // 保留與提交大小以宿主紀錄為準，不信任客體可改寫的 ViewSize／CommitSize 欄位。
+            const auto reserve=[&](std::uint64_t bytes)->service_callback::Task<std::uint64_t>{
+                auto found=debug_buffers_.find(buffer);if(found==debug_buffers_.end())co_return 0;
+                const auto [view,committed]=found->second;
+                const auto offset=round_up(std::max<std::uint64_t>(m.load(field(buffer,9),bits),header),8);
+                if(offset>view || bytes>view-offset)co_return 0;
+                const auto end=offset+bytes;
+                if(end>committed){
+                    const auto next=std::min<std::uint64_t>(round_up(end,grain),view);
+                    if(!co_await win32("kernel32.dll","VirtualAlloc",{buffer+committed,next-committed,0x1000,4}))co_return 0;
+                    found=debug_buffers_.find(buffer);if(found==debug_buffers_.end())co_return 0;
+                    found->second.second=std::max(found->second.second,next);m.store(field(buffer,10),bits,found->second.second);
+                }
+                m.store(field(buffer,9),bits,end);if(bytes)m.fill(GuestAddress{buffer+offset},0,bytes);co_return buffer+offset;
+            };
+            // RTL_PROCESS_HEAPS {ULONG NumberOfHeaps; RTL_HEAP_INFORMATION Heaps[]}：每個 heap 在 HeapLock 下以 heap_blocks 一次列出使用中區塊
+            // （與 HeapWalk 相同的歸屬規則，只走訪一次），累計使用中位元組；HEAP_ENTRIES（0x10）另列 RTL_HEAP_ENTRY。引擎 heap 沒有可列舉的
+            // 空閒區塊、區段與未提交範圍，HEAP_SEGMENTS（0x200）因此沒有項目，已提交量以區塊加標頭估計。Flags 取自引擎寫在 HEAP 標頭的旗標
+            // （x86 +0x40、x64 +0x70），EntryOverhead 為 Windows 的區塊標頭大小（x86 8、x64 16）。沒有 heap 標籤，NumberOfTags 為 0。
+            // Windows 11（22000）起 RTL_HEAP_INFORMATION 末端多一個 HeapTag。
+            const auto query_heaps=[&](std::uint32_t flags)->service_callback::Task<std::uint32_t>{
+                std::vector<std::uint64_t> heaps;
+                for(unsigned attempt=0;attempt<4 && heaps.empty();++attempt){
+                    const auto count=static_cast<std::uint32_t>(co_await win32("kernel32.dll","GetProcessHeaps",{0,0}));
+                    if(!count)break;
+                    const auto list=scratch(std::uint64_t{count}*unit);
+                    const auto got=static_cast<std::uint32_t>(co_await win32("kernel32.dll","GetProcessHeaps",{count,list}));
+                    if(got>count)continue;
+                    for(std::uint32_t i=0;i<got;++i)heaps.push_back(m.load(GuestAddress{list+i*unit},bits));
+                }
+                if(const auto specific=m.load(field(buffer,16),bits))std::erase_if(heaps,[&](std::uint64_t heap){return heap!=specific;});
+                const bool tagged=windows_version_build>=22000;
+                const unsigned info=x86_?(tagged?72U:64U):(tagged?96U:88U),table_header=(!x86_ || tagged)?8U:4U,entry_bytes=x86_?16U:32U,overhead=x86_?8U:16U;
+                const auto table=co_await reserve(table_header+heaps.size()*info);if(!table)co_return status_no_memory;
+                const bool entries=(flags&0x10U)!=0;std::size_t written=0;
+                for(const auto heap:heaps){
+                    // 取得清單後已被 HeapDestroy 的 heap 不列出（Windows 持 heap 清單鎖列舉，不會看到它）。
+                    if(heap!=process_heap && !runtime_.private_heaps.contains(heap))continue;
+                    // 不序列化的 heap 不能鎖定（HeapLock 失敗），照樣列舉；鎖定期間 x64 客體的快速配置路徑改走服務。
+                    const bool locked=static_cast<std::uint32_t>(co_await win32("kernel32.dll","HeapLock",{heap}))!=0;
+                    std::vector<std::pair<std::uint64_t,std::uint64_t>> blocks;
+                    if(heap==process_heap || runtime_.private_heaps.contains(heap))blocks=heap_blocks(m,heap);
+                    else {if(locked)(void)co_await win32("kernel32.dll","HeapUnlock",{heap});continue;}
+                    if(locked)(void)co_await win32("kernel32.dll","HeapUnlock",{heap});
+                    std::uint64_t allocated=0;for(const auto& block:blocks)allocated+=block.second;
+                    std::uint32_t heap_flags=2U;
+                    try{heap_flags=static_cast<std::uint32_t>(m.load(GuestAddress{heap+(x86_?0x40U:0x70U)},32));}catch(const MemoryFault&){}
+                    std::uint64_t entries_at=0;
+                    if(entries && !blocks.empty()){
+                        entries_at=co_await reserve(blocks.size()*entry_bytes);if(!entries_at)co_return status_no_memory;
+                        // RTL_HEAP_ENTRY {Size, USHORT Flags（RTL_HEAP_BUSY）, USHORT AllocatorBackTraceIndex, union {Settable, ULONG Tag}}。
+                        for(std::size_t i=0;i<blocks.size();++i){
+                            const auto at=entries_at+i*entry_bytes;
+                            m.store(GuestAddress{at},bits,blocks[i].second);m.store(GuestAddress{at+unit},16,1);
+                        }
+                    }
+                    // RTL_HEAP_INFORMATION {BaseAddress, Flags, EntryOverhead, CreatorBackTraceIndex, BytesAllocated, BytesCommitted, NumberOfTags,
+                    // NumberOfEntries, NumberOfPseudoTags, PseudoTagGranularity, Reserved[5], Tags, Entries[, HeapTag]}。
+                    const auto at=table+table_header+written++*info;
+                    m.store(GuestAddress{at},bits,heap);m.store(GuestAddress{at+unit},32,heap_flags);m.store(GuestAddress{at+unit+4},16,overhead);
+                    m.store(GuestAddress{at+unit+8},bits,allocated);m.store(GuestAddress{at+2*unit+8},bits,allocated+blocks.size()*overhead);
+                    m.store(GuestAddress{at+3*unit+12},32,entries_at?blocks.size():0);m.store(GuestAddress{at+(x86_?60U:80U)},bits,entries_at);
+                }
+                m.store(GuestAddress{table},32,written);m.store(field(buffer,14),bits,table);co_return 0;
+            };
+            if(name=="RtlQueryProcessHeapInformation")co_return done(co_await query_heaps(static_cast<std::uint32_t>(m.load(field(buffer,8),32))));
+            // RtlQueryProcessDebugInformation(UniqueProcessId, Flags, Buffer)：每次查詢從標頭之後重新配置，清除上一輪的結果指標。
+            const auto pid=call(0);const auto flags=static_cast<std::uint32_t>(call(1));
+            if(pid!=process_id()){
+                // 其他程序：Windows 在目標建立遠端執行緒、以共用檢視交回結果；本引擎沒有跨程序的 heap／模組內省（Toolhelp 與
+                // EnumProcessModules 同樣只支援本程序），存在的程序回 STATUS_NOT_SUPPORTED。
+                if(pid>>32)co_return done(0xc000000bU);
+                const auto handle=co_await win32("kernel32.dll","OpenProcess",{0x1000,0,pid});
+                if(!handle)co_return done(0xc000000bU); // STATUS_INVALID_CID
+                (void)co_await win32("kernel32.dll","CloseHandle",{handle});co_return done(not_supported);
+            }
+            m.store(field(buffer,6),bits,pid);m.store(field(buffer,8),bits,flags);m.store(field(buffer,9),bits,header);
+            for(const unsigned index:{12U,13U,14U,15U,18U})m.store(field(buffer,index),bits,0);
+            m.store(field(buffer,19),bits,co_await win32("kernel32.dll","GetProcessHeap",{}));
+            // 模組：MODULES（0x1）為 LdrQueryProcessModuleInformation 的 RTL_PROCESS_MODULES；MODULESEX（0x100）改為
+            // RTL_PROCESS_MODULE_INFORMATION_EX 串列（NextOffset、基本資訊、映像標頭的 CheckSum／TimeDateStamp／ImageBase，最後一項 NextOffset 為 0）；
+            // MODULES32（0x40）在 32 位元程序與 MODULES 相同，64 位元程序沒有 WOW64 模組（空清單）。
+            if(flags&0x141U){
+                const bool extended=(flags&0x100U)!=0;std::uint64_t list=0;
+                if(!(flags&0x101U) && !x86_){list=co_await reserve(unit);if(!list)co_return done(status_no_memory);}
+                else{
+                    const auto returned=scratch(4);std::uint64_t source=0;
+                    for(unsigned attempt=0;attempt<4 && !source;++attempt){
+                        (void)co_await service_callback::call(entry("ntdll.dll","LdrQueryProcessModuleInformation"),{0,0,returned});
+                        const auto size=static_cast<std::uint32_t>(m.load(GuestAddress{returned},32));
+                        const auto at=extended?scratch(size):co_await reserve(size);if(!at)co_return done(status_no_memory);
+                        const auto status=static_cast<std::uint32_t>(co_await service_callback::call(entry("ntdll.dll","LdrQueryProcessModuleInformation"),{at,size,returned}));
+                        if(!status)source=at;else if(status!=0xc0000004U)co_return done(status);
+                    }
+                    if(!source)co_return done(status_no_memory);
+                    list=source;
+                    if(extended){
+                        const unsigned record=x86_?284U:296U,ex=x86_?300U:320U,base_at=x86_?4U:8U;
+                        const auto count=static_cast<std::uint32_t>(m.load(GuestAddress{source},32));
+                        list=co_await reserve(std::uint64_t{std::max<std::uint32_t>(count,1)}*ex);if(!list)co_return done(status_no_memory);
+                        for(std::uint32_t i=0;i<count;++i){
+                            const auto from=source+unit+i*record,to=list+i*ex;
+                            std::vector<std::uint8_t> bytes(record);m.read(GuestAddress{from},bytes);m.write(GuestAddress{to+base_at},bytes);
+                            m.store(GuestAddress{to},16,i+1<count?ex:0);
+                            const auto image=m.load(GuestAddress{from+2*unit},bits);std::uint32_t checksum=0,stamp=0;std::uint64_t preferred=0;
+                            try{
+                                const auto nt=image+static_cast<std::uint32_t>(m.load(GuestAddress{image+0x3c},32)),optional=nt+0x18;
+                                stamp=static_cast<std::uint32_t>(m.load(GuestAddress{nt+8},32));checksum=static_cast<std::uint32_t>(m.load(GuestAddress{optional+0x40},32));
+                                preferred=m.load(GuestAddress{optional},16)==0x20bU?m.load(GuestAddress{optional+0x18},64):m.load(GuestAddress{optional+0x1c},32);
+                            }catch(const MemoryFault&){}
+                            m.store(GuestAddress{to+base_at+record},32,checksum);m.store(GuestAddress{to+base_at+record+4},32,stamp);
+                            m.store(GuestAddress{to+base_at+record+8},bits,preferred);
+                        }
+                    }
+                }
+                m.store(field(buffer,12),bits,list);
+            }
+            // 回溯：沒有使用者模式堆疊追蹤資料庫（gflags +ust），RTL_PROCESS_BACKTRACES 為空。
+            if(flags&2U){const auto traces=co_await reserve(x86_?16U:24U);if(!traces)co_return done(status_no_memory);m.store(field(buffer,13),bits,traces);}
+            if(flags&0x21cU){if(const auto status=co_await query_heaps(flags))co_return done(status);}
+            // 鎖：RTL_PROCESS_LOCKS {ULONG NumberOfLocks; RTL_PROCESS_LOCK_INFORMATION Locks[]}，列出 loader lock 與已登錄的 critical section；
+            // LockCount 為 NT 舊式計數（未持有 -1，持有時為遞迴次數－1＋等待者），ContentionCount／EntryCount 取自 DebugInfo。
+            const auto waiting_on=[&](std::uint64_t address){
+                std::uint32_t total=0;
+                for(const auto& [id,thread]:threads_.items){(void)id;const auto& wait=thread.wait;
+                    if(thread.status==ThreadStatus::Waiting && (wait.kind==ThreadWaitKind::Critical || wait.kind==ThreadWaitKind::CriticalRetry ||
+                        (wait.kind==ThreadWaitKind::CrtLockRetry && wait.critical)) && !wait.handles.empty() && wait.handles[0]==address)++total;}
+                return total;
+            };
+            const auto owner_field=[&](std::uint64_t address){return GuestAddress{address+(x86_?12U:16U)};};
+            if(flags&0x20U){
+                struct Lock {std::uint64_t address,owner;std::int32_t count;std::uint32_t contention,entered,recursion,waiting;};
+                std::vector<Lock> locks;
+                {const auto loader=peb_base_.value+0x800;const auto depth=runtime_.loader_owner?runtime_.loader_depth:0U;
+                 locks.push_back({loader,runtime_.loader_owner?thread_identifier(runtime_.loader_owner):0,depth?static_cast<std::int32_t>(depth-1U):-1,0,0,depth,0});}
+                for(const auto& [address,section]:runtime_.critical_sections){
+                    const bool held=critical_held(m,address,section);const auto recursion=held?critical_recursion(m,address,section):0U;const auto waiting=waiting_on(address);
+                    std::uint32_t contention=0,entered=0;
+                    if(section.debug)try{entered=static_cast<std::uint32_t>(m.load(GuestAddress{section.debug+(x86_?16U:32U)},32));
+                        contention=static_cast<std::uint32_t>(m.load(GuestAddress{section.debug+(x86_?20U:36U)},32));}catch(const MemoryFault&){}
+                    locks.push_back({address,held?(section.guest?m.load(owner_field(address),bits):thread_identifier(section.owner)):0,held?static_cast<std::int32_t>(recursion-1U+waiting):-1,contention,entered,recursion,waiting});
+                }
+                const unsigned record=x86_?36U:48U;
+                const auto table=co_await reserve(unit+locks.size()*record);if(!table)co_return done(status_no_memory);
+                m.store(GuestAddress{table},32,locks.size());
+                // {Address, USHORT Type（0＝critical section）, USHORT CreatorBackTraceIndex, OwningThread, LockCount, ContentionCount, EntryCount,
+                //  RecursionCount, NumberOfWaitingShared, NumberOfWaitingExclusive}。
+                for(std::size_t i=0;i<locks.size();++i){
+                    const auto at=table+unit+i*record;const auto& lock=locks[i];
+                    m.store(GuestAddress{at},bits,lock.address);m.store(GuestAddress{at+2*unit},bits,lock.owner);
+                    m.store(GuestAddress{at+3*unit},32,static_cast<std::uint32_t>(lock.count));m.store(GuestAddress{at+3*unit+4},32,lock.contention);
+                    m.store(GuestAddress{at+3*unit+8},32,lock.entered);m.store(GuestAddress{at+3*unit+12},32,lock.recursion);
+                    m.store(GuestAddress{at+3*unit+20},32,lock.waiting);
+                }
+                m.store(field(buffer,15),bits,table);
+            }
+            // 驗證器選項：Application Verifier 未啟用，RTL_PROCESS_VERIFIER_OPTIONS {SizeStruct, Option＝0}。
+            if(flags&0x80U){const auto options=co_await reserve(12);if(!options)co_return done(status_no_memory);m.store(GuestAddress{options},32,12);m.store(field(buffer,18),bits,options);}
+            // CS_OWNER（0x400）：CriticalSectionHandle 欄位指定的鎖目前的擁有者執行緒識別碼（未持有或未知為 0）。
+            if(flags&0x400U){
+                const auto address=m.load(field(buffer,20),bits);std::uint64_t owner=0;
+                if(address==peb_base_.value+0x800)owner=runtime_.loader_owner?thread_identifier(runtime_.loader_owner):0;
+                else if(const auto found=runtime_.critical_sections.find(address);found!=runtime_.critical_sections.end() && critical_held(m,address,found->second))
+                    owner=found->second.guest?m.load(owner_field(address),bits):thread_identifier(found->second.owner);
+                m.store(field(buffer,21),bits,owner);
+            }
+            co_return done(0);
+        }catch(const MemoryFault&){co_return done(access_violation_status);}
         if(name=="RtlWalkHeap"){
             // RTL_HEAP_WALK_ENTRY：Win64 {DataAddress, DataSize@8, OverheadBytes@16(4), SegmentIndex@20(2), Flags@22(2), union@24(24)}；
             // Win32 {4, 4@4, 4@8, 2@12, 2@14, union@16(16)}。PROCESS_HEAP_ENTRY：{lpData, cbData(4), cbOverhead(1), iRegionIndex(1), wFlags(2), union}。

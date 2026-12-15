@@ -378,4 +378,19 @@ TrustVerification verify_catalog(Bytes bytes,Bytes hash,std::string_view roots,c
 }
 
 PeSignature authenticate_microsoft_pe(Bytes bytes){return authenticate_pe(bytes,pe_signature_detail::roots_pem);}
+// 簽署者以 DER（CMSG_ENCODED_SIGNER）比對而不用索引：SignerInfos 是 SET OF，重新編碼的訊息可能改變順序；兩邊都經 i2d 編碼，可直接比較。
+std::optional<std::int64_t> verified_signer_timestamp(Bytes pkcs7,Bytes signer_der,std::string_view roots){
+    if(pkcs7.empty() || pkcs7.size()>LONG_MAX || signer_der.empty())return {};
+    const auto* cursor=pkcs7.data();Ref<PKCS7,PKCS7_free> message(d2i_PKCS7(nullptr,&cursor,static_cast<long>(pkcs7.size())),PKCS7_free);
+    if(!message || !PKCS7_type_is_signed(message.get()) || !message->d.sign || !message->d.sign->signer_info){ERR_clear_error();return {};}
+    auto* signers=message->d.sign->signer_info;
+    for(int i=0;i<sk_PKCS7_SIGNER_INFO_num(signers);++i){
+        auto* signer=sk_PKCS7_SIGNER_INFO_value(signers,i);unsigned char* der=nullptr;const int length=i2d_PKCS7_SIGNER_INFO(signer,&der);
+        const bool same=length>0 && static_cast<std::size_t>(length)==signer_der.size() && std::memcmp(der,signer_der.data(),signer_der.size())==0;OPENSSL_free(der);
+        if(!same)continue;
+        try{const auto when=timestamp(message.get(),signer,roots);ERR_clear_error();if(!when)return {};return static_cast<std::int64_t>(*when);}
+        catch(const Failure&){ERR_clear_error();return {};}
+    }
+    ERR_clear_error();return {};
+}
 }

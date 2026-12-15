@@ -9,7 +9,7 @@
 
 namespace x64arm::wlan {
 namespace {
-constexpr std::uint32_t profile_type=0x574c414eU,bad_profile=1206,invalid_schema=0x80001;
+constexpr std::uint32_t profile_type=0x574c414eU,custom_type=0x574c4355U,security_type=0x574c5343U,bad_profile=1206,invalid_schema=0x80001;
 using Document=std::unique_ptr<xmlDoc,decltype(&xmlFreeDoc)>;
 Document document(std::string_view input){
     require(input.size()<=4*1024*1024,8);Document doc(xmlReadMemory(input.data(),static_cast<int>(input.size()),"wlan-profile.xml","UTF-8",XML_PARSE_NONET|XML_PARSE_NOBLANKS|XML_PARSE_NOERROR|XML_PARSE_NOWARNING),xmlFreeDoc);
@@ -79,14 +79,16 @@ std::string profile_key(const Profile& p,const PrivateKeyStoreContext& context){
     std::u16string text;for(std::size_t i=0;i+2<plain.bytes.size();i+=2)text.push_back(static_cast<char16_t>(plain.bytes[i]|std::uint16_t{plain.bytes[i+1]}<<8));
     const auto result=utf16_to_utf8(text);key_valid(p,result);return result;
 }
+// 以純文字取代元素內容：xmlNodeSetContent 會把 & 當實體參照解析，名稱或金鑰含 & 時會改變內容。
+void set_text(xmlNodePtr node,const std::string& text){require(node,13);xmlNodeSetContent(node,nullptr);if(!text.empty())xmlNodeAddContent(node,BAD_CAST text.c_str());}
 std::string profile_xml(const Profile& p,const PrivateKeyStoreContext& context,bool plaintext,bool renew){
     if(p.key.empty())return p.xml;auto doc=document(p.xml);auto* key=shared_key(doc.get());require(key,13);
     auto material=p.key;
     if(plaintext)material=profile_key(p,context);
     else if(!p.key_protected || renew)material=hex(protect_sandbox_data(context,utf16_bytes(utf8_to_utf16(profile_key(p,context))),u"WLAN profile key",!(p.flags&2U)));
-    xmlNodeSetContent(child(key,"protected"),BAD_CAST (plaintext?"false":"true"));xmlNodeSetContent(child(key,"keyMaterial"),BAD_CAST material.c_str());return serialize(doc.get());
+    xmlNodeSetContent(child(key,"protected"),BAD_CAST (plaintext?"false":"true"));set_text(child(key,"keyMaterial"),material);return serialize(doc.get());
 }
-std::string rename_profile_xml(const Profile& p,std::u16string_view name,bool automatic){auto doc=document(p.xml);const auto root=xmlDocGetRootElement(doc.get());const auto utf8=utf16_to_utf8(name);xmlNodeSetContent(child(root,"name"),BAD_CAST utf8.c_str());xmlNodeSetContent(child(root,"connectionMode"),BAD_CAST (automatic?"auto":"manual"));return serialize(doc.get());}
+std::string rename_profile_xml(const Profile& p,std::u16string_view name,bool automatic){auto doc=document(p.xml);const auto root=xmlDocGetRootElement(doc.get());const auto utf8=utf16_to_utf8(name);set_text(child(root,"name"),utf8);xmlNodeSetContent(child(root,"connectionMode"),BAD_CAST (automatic?"auto":"manual"));return serialize(doc.get());}
 Profiles::Profiles(const ReadOnlyFiles& files,const VirtualToken& caller,std::string sid,std::string interface):files_(files),caller_(caller),sid_(std::move(sid)),interface_(std::move(interface)){
     VirtualToken service;service.user={sddl_sid("SY"),7};service.primary_group=service.user.sid;service.owner=service.user.sid;service.integrity=0x4000;
     files_.set_security_context(service,service.user.sid,service.user.sid);
@@ -119,6 +121,101 @@ void Profiles::save(Profile p,bool overwrite,std::optional<std::string> security
     if(!(p.flags&2U) && security_text)p.descriptor=sddl_descriptor(*security_text);
     p.xml=profile_xml(p,context(),false,true);const auto bytes=encode(p);
     store_check(private_key_store_write(context(),profile_type,key(p.name),!(p.flags&2U),bytes,!prior.has_value()));
+    // WlanSetProfile 會把設定檔的自訂使用者資料重設為空。
+    // 只清除這個設定檔所屬範圍的資料（同名的另一範圍設定檔保留自己的自訂資料）。
+    if(const auto code=private_key_store_delete(context(),custom_type,key(p.name),!(p.flags&2U));code!=0x80090016U)store_check(code);
 }
-void Profiles::erase(std::u16string_view name){const auto p=get(name,write_access);require(!(p.flags&1U),5);store_check(private_key_store_delete(context(),profile_type,key(name),!(p.flags&2U)));}
+void Profiles::erase(std::u16string_view name){
+    const auto p=get(name,write_access);require(!(p.flags&1U),5);store_check(private_key_store_delete(context(),profile_type,key(name),!(p.flags&2U)));
+    const auto code=private_key_store_delete(context(),custom_type,key(name),!(p.flags&2U));if(code!=0x80090016U)store_check(code);
+}
+Bytes Profiles::custom_data(std::u16string_view name){
+    const auto p=get(name,read_access);Bytes bytes;const auto code=private_key_store_read(context(),custom_type,key(name),!(p.flags&2U),bytes);
+    if(code==0x80090016U)throw Error{2}; // ERROR_FILE_NOT_FOUND：尚未設定
+    store_check(code);return bytes;
+}
+void Profiles::set_custom_data(std::u16string_view name,std::span<const std::uint8_t> data){
+    const auto p=get(name,write_access);require(data.size()<=1024*1024,8);const bool machine=!(p.flags&2U);
+    if(data.empty()){const auto code=private_key_store_delete(context(),custom_type,key(name),machine);if(code!=0x80090016U)store_check(code);return;}
+    Bytes existing;const auto code=private_key_store_read(context(),custom_type,key(name),machine,existing);if(code && code!=0x80090016U)store_check(code);
+    store_check(private_key_store_write(context(),custom_type,key(name),machine,data,code==0x80090016U));
+}
+void Profiles::rename(std::u16string_view from,std::u16string_view to){
+    // 群組原則設定檔不可改名；新名稱已存在時回 ERROR_ALREADY_EXISTS。保留順序、權限與自訂使用者資料。
+    require(!to.empty() && to.size()<256);auto p=get(from,write_access);require(!(p.flags&1U),5);
+    if(from==to)return;
+    require(!load(to,false) && !load(to,true),183);
+    const bool machine=!(p.flags&2U);Bytes custom;const auto custom_code=private_key_store_read(context(),custom_type,key(from),machine,custom);
+    if(custom_code && custom_code!=0x80090016U)store_check(custom_code);
+    auto renamed=parse_profile(rename_profile_xml(p,to,p.automatic));require(renamed.name==to,1206);renamed.flags=p.flags;renamed.order=p.order;renamed.descriptor=p.descriptor;
+    store_check(private_key_store_write(context(),profile_type,key(to),machine,encode(renamed),true));
+    if(!custom_code)store_check(private_key_store_write(context(),custom_type,key(to),machine,custom,true));
+    store_check(private_key_store_delete(context(),profile_type,key(from),machine));
+    if(!custom_code)store_check(private_key_store_delete(context(),custom_type,key(from),machine));
+}
+void Profiles::set_options(std::u16string_view name,bool automatic,bool hidden){
+    // 需要 WLAN_WRITE_ACCESS；群組原則設定檔不可修改（ERROR_ACCESS_DENIED）。改寫後重新剖析，確認仍是有效的設定檔。
+    auto p=get(name,write_access);require(!(p.flags&1U),5);
+    auto doc=document(p.xml);const auto root=xmlDocGetRootElement(doc.get());
+    xmlNodeSetContent(child(root,"connectionMode"),BAD_CAST (automatic?"auto":"manual"));
+    const auto ssid_config=child(root,"SSIDConfig");
+    if(auto* broadcast=child(ssid_config,"nonBroadcast",false))xmlNodeSetContent(broadcast,BAD_CAST (hidden?"true":"false"));
+    else if(hidden)require(xmlNewChild(ssid_config,root->ns,BAD_CAST "nonBroadcast",BAD_CAST "true")!=nullptr,8);
+    auto updated=parse_profile(serialize(doc.get()));require(updated.name==p.name,1206);
+    updated.flags=p.flags;updated.order=p.order;updated.descriptor=p.descriptor;
+    store_check(private_key_store_write(context(),profile_type,key(p.name),!(p.flags&2U),encode(updated),false));
+}
+void Profiles::reorder(const std::vector<std::u16string>& names){
+    // 新順序必須與目前清單一對一相符（不可重複、缺漏或多出）；群組原則設定檔位置不可變。改變全體使用者設定檔的相對順序或把它往後移，
+    // 需要 wlan_secure_all_user_profiles_order（8）的 WLAN_WRITE_ACCESS。
+    const auto current=list();require(!names.empty() && names.size()==current.size());
+    std::vector<Profile> ordered;ordered.reserve(names.size());
+    for(const auto& name:names){
+        require(std::none_of(ordered.begin(),ordered.end(),[&](const auto& p){return p.name==name;}));
+        const auto found=std::find_if(current.begin(),current.end(),[&](const auto& p){return p.name==name;});require(found!=current.end(),1168);ordered.push_back(*found);
+    }
+    for(std::size_t i=0;i<current.size();++i)if((current[i].flags&1U) || (ordered[i].flags&1U))require(current[i].name==ordered[i].name);
+    std::vector<std::u16string> before,after;
+    for(const auto& p:current)if(!p.flags)before.push_back(p.name);
+    for(const auto& p:ordered)if(!p.flags)after.push_back(p.name);
+    bool moved_down=before!=after;
+    for(std::size_t i=0;i<ordered.size() && !moved_down;++i)if(!ordered[i].flags){
+        const auto old=static_cast<std::size_t>(std::find_if(current.begin(),current.end(),[&](const auto& p){return p.name==ordered[i].name;})-current.begin());moved_down=i>old;}
+    if(moved_down)require((security_access(8)&write_access)==write_access,5);
+    const auto base=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    for(std::size_t i=0;i<ordered.size();++i){
+        auto& p=ordered[i];if(p.flags&1U)continue;
+        p.order=base-i; // 權限由 wlan_secure_all_user_profiles_order 決定，與個別設定檔的 DACL 無關
+        store_check(private_key_store_write(context(),profile_type,key(p.name),!(p.flags&2U),encode(p),false));
+    }
+}
+namespace {
+// Native Wifi 預設權限的近似：所有人可讀，系統管理員與網路設定操作員可寫；介面屬性、IHV 控制與新增設定檔的物件所有人可執行。
+std::string default_security(std::uint32_t object){
+    const auto everyone=object==6 || object==7 || object==9 || object==10?"0x20021":"0x20001";
+    return std::string("O:BAG:SYD:(A;;")+everyone+";;;WD)(A;;0x70023;;;BA)(A;;0x70023;;;NO)(A;;0x70023;;;SY)";
+}
+}
+std::string Profiles::security(std::uint32_t object,bool& user_set){
+    require(object<17);Bytes bytes;const auto code=private_key_store_read(context(),security_type,"security:"+std::to_string(object),true,bytes);
+    if(code==0x80090016U){user_set=false;return default_security(object);}
+    store_check(code);user_set=true;return std::string(bytes.begin(),bytes.end());
+}
+std::uint32_t Profiles::security_access(std::uint32_t object){
+    bool user_set=false;const auto descriptor=sddl_descriptor(security(object,user_set));
+    const auto result=security::access_check(caller_,security::parse_relative_descriptor(descriptor),0x2000000U,{read_access,write_access,execute_access,write_access});
+    check(result.error);
+    // 回報 WLAN_READ_ACCESS／WLAN_EXECUTE_ACCESS／WLAN_WRITE_ACCESS 之一（各自包含較低等級）。
+    if((result.granted&write_access)==write_access)return write_access;
+    if((result.granted&execute_access)==execute_access)return execute_access;
+    if((result.granted&read_access)==read_access)return read_access;
+    return 0;
+}
+void Profiles::set_security(std::uint32_t object,const std::string& sddl){
+    require(object<17 && !sddl.empty() && sddl.size()<=65536);(void)sddl_descriptor(sddl); // 無法解析的 SDDL 由 SecurityDescriptorError 回報
+    require((security_access(object)&write_access)==write_access,5);
+    const std::string name="security:"+std::to_string(object);Bytes existing;const auto code=private_key_store_read(context(),security_type,name,true,existing);
+    if(code && code!=0x80090016U)store_check(code);
+    store_check(private_key_store_write(context(),security_type,name,true,std::span(reinterpret_cast<const std::uint8_t*>(sddl.data()),sddl.size()),code==0x80090016U));
+}
 }

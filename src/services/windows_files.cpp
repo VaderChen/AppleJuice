@@ -1,4 +1,5 @@
 #include "mailslot_path.hpp"
+#include "named_object_path.hpp"
 #include "file_name_expression.h"
 #include "ansi_codepage.hpp"
 #include "x64arm/windows_services.hpp"
@@ -221,7 +222,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_file_open(GuestState& state
         const bool reserved=device=="con" || device=="prn" || device=="aux" || device=="nul" || device=="conin$" || device=="conout$" ||
             (device.size()==4 && (device.starts_with("com") || device.starts_with("lpt")) && device[3]>='0' && device[3]<='9');
         const bool templated=values[6]!=0;
-        if((!drive && !relative) || reserved || templated || windows_null_device(guest_path) || native_file_entry(memory,"NtCreateFile").second)
+        if((!drive && !relative) || reserved || templated || windows_null_device(guest_path) ||
+           (service.family!="internal-nt-file" && native_file_entry(memory,"NtCreateFile").second))
             throw LocalServiceRefused{};
     }
     if(!mailslot::server(guest_path).empty())try {

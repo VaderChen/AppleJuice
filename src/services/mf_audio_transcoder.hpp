@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <span>
 #include <stdexcept>
+#include <iterator>
 #include <utility>
 #include <vector>
 #ifdef __APPLE__
@@ -80,6 +81,98 @@ private:
     std::vector<std::uint8_t> push(std::span<const std::uint8_t>){return {};}
     std::vector<std::uint8_t> drain(){return {};}
     void reset(){}
+#endif
+};
+
+// PCM → AAC-LC 原始框（每框 1024 個樣本），由 AudioToolbox 的 AAC 編碼器產生（系統可用硬體編碼器時自行選用）。
+// 時間依送入的第一個樣本時間加上已輸出的框數計算，單位 100 ns。
+struct AacPacket {std::vector<std::uint8_t> bytes;std::int64_t time{},duration{};};
+class AacEncoder {
+public:
+    static constexpr unsigned frame_samples=1024;
+    // AudioSpecificConfig（AAC-LC、取樣率索引、聲道設定）；不支援的取樣率回傳空陣列。
+    static std::vector<std::uint8_t> specific_config(unsigned rate,unsigned channels){
+        static constexpr unsigned rates[]{96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000,7350};
+        for(unsigned index=0;index<std::size(rates);++index)if(rates[index]==rate && channels>=1 && channels<=7){
+            const unsigned bits=(2U<<11)|(index<<7)|(channels<<3);
+            return {static_cast<std::uint8_t>(bits>>8),static_cast<std::uint8_t>(bits)};
+        }
+        return {};
+    }
+#ifdef __APPLE__
+    AacEncoder(unsigned rate,unsigned channels,unsigned bitrate,unsigned bits,bool floating):rate_(rate),channels_(channels),align_(channels*(bits/8U)){
+        if(specific_config(rate,channels).empty() || channels>2 || !(floating?bits==32:(bits==16)) || !bitrate)throw std::invalid_argument("AAC 編碼參數無效");
+        AudioStreamBasicDescription source{},target{};
+        source.mSampleRate=rate;source.mFormatID=kAudioFormatLinearPCM;source.mChannelsPerFrame=channels;source.mBitsPerChannel=bits;source.mFramesPerPacket=1;
+        source.mBytesPerFrame=source.mBytesPerPacket=align_;source.mFormatFlags=kAudioFormatFlagIsPacked|(floating?kAudioFormatFlagIsFloat:kAudioFormatFlagIsSignedInteger);
+        target.mSampleRate=rate;target.mFormatID=kAudioFormatMPEG4AAC;target.mChannelsPerFrame=channels;target.mFramesPerPacket=frame_samples;
+        if(AudioConverterNew(&source,&target,&converter_)!=noErr)throw std::invalid_argument("無法建立 AAC 編碼器");
+        UInt32 value=bitrate;
+        if(AudioConverterSetProperty(converter_,kAudioConverterEncodeBitRate,sizeof(value),&value)!=noErr){AudioConverterDispose(converter_);converter_=nullptr;throw std::invalid_argument("AAC 位元率不受支援");}
+        UInt32 size=sizeof(value);
+        if(AudioConverterGetProperty(converter_,kAudioConverterPropertyMaximumOutputPacketSize,&size,&value)!=noErr || !value)value=6144U*channels;
+        max_packet_=value;
+    }
+    ~AacEncoder(){if(converter_)AudioConverterDispose(converter_);}
+    AacEncoder(const AacEncoder&)=delete;
+    AacEncoder& operator=(const AacEncoder&)=delete;
+    std::vector<AacPacket> encode(std::span<const std::uint8_t> samples,std::int64_t start){
+        if(samples.size()%align_)throw std::invalid_argument("PCM 資料不是完整的樣本框");
+        if(!started_){origin_=start==INT64_MIN?0:start;started_=true;}
+        pending_.insert(pending_.end(),samples.begin(),samples.end());
+        return pull();
+    }
+    std::vector<AacPacket> drain(){
+        if(!started_)return {};
+        draining_=true;auto packets=pull();draining_=false;reset();return packets;
+    }
+    void flush(){reset();}
+private:
+    static constexpr OSStatus more_input=1;
+    void reset(){
+        pending_.clear();retained_.clear();produced_=0;started_=false;
+        if(AudioConverterReset(converter_)!=noErr)throw std::runtime_error("AAC 編碼器重設失敗");
+    }
+    static OSStatus supply(AudioConverterRef,UInt32* count,AudioBufferList* buffers,AudioStreamPacketDescription**,void* opaque){
+        auto& self=*static_cast<AacEncoder*>(opaque);
+        buffers->mNumberBuffers=1;buffers->mBuffers[0].mNumberChannels=self.channels_;
+        if(self.pending_.empty()){*count=0;buffers->mBuffers[0].mData=nullptr;buffers->mBuffers[0].mDataByteSize=0;return self.draining_?noErr:more_input;}
+        // 回呼傳回的資料須存活到下一次回呼。
+        self.retained_=std::exchange(self.pending_,{});
+        buffers->mBuffers[0].mData=self.retained_.data();buffers->mBuffers[0].mDataByteSize=static_cast<UInt32>(self.retained_.size());
+        *count=static_cast<UInt32>(self.retained_.size()/self.align_);
+        return noErr;
+    }
+    std::vector<AacPacket> pull(){
+        std::vector<AacPacket> result;
+        constexpr UInt32 batch=16;
+        std::vector<std::uint8_t> chunk(std::size_t{max_packet_}*batch);
+        std::vector<AudioStreamPacketDescription> descriptions(batch);
+        const auto step=static_cast<std::int64_t>(frame_samples)*10000000/static_cast<std::int64_t>(rate_);
+        for(;;){
+            UInt32 packets=batch;AudioBufferList list{};list.mNumberBuffers=1;list.mBuffers[0].mNumberChannels=channels_;
+            list.mBuffers[0].mData=chunk.data();list.mBuffers[0].mDataByteSize=static_cast<UInt32>(chunk.size());
+            const auto status=AudioConverterFillComplexBuffer(converter_,supply,this,&packets,&list,descriptions.data());
+            if(status!=noErr && status!=more_input)throw std::runtime_error("AAC 編碼失敗");
+            for(UInt32 n=0;n<packets;++n){
+                const auto& d=descriptions[n];
+                if(d.mStartOffset+d.mDataByteSize>list.mBuffers[0].mDataByteSize)throw std::runtime_error("AAC 封包超出輸出範圍");
+                AacPacket packet;packet.bytes.assign(chunk.begin()+static_cast<std::ptrdiff_t>(d.mStartOffset),chunk.begin()+static_cast<std::ptrdiff_t>(d.mStartOffset+d.mDataByteSize));
+                packet.time=origin_+static_cast<std::int64_t>(static_cast<__int128>(produced_)*frame_samples*10000000/rate_);packet.duration=step;
+                ++produced_;result.push_back(std::move(packet));
+            }
+            if(status==more_input || !packets)return result;
+        }
+    }
+    unsigned rate_{},channels_{},align_{};UInt32 max_packet_{};
+    AudioConverterRef converter_{};
+    std::vector<std::uint8_t> pending_,retained_;
+    std::int64_t origin_{};std::uint64_t produced_{};bool started_{},draining_{};
+#else
+    AacEncoder(unsigned,unsigned,unsigned,unsigned,bool){throw std::invalid_argument("此平台沒有 AAC 編碼器");}
+    std::vector<AacPacket> encode(std::span<const std::uint8_t>,std::int64_t){return {};}
+    std::vector<AacPacket> drain(){return {};}
+    void flush(){}
 #endif
 };
 }

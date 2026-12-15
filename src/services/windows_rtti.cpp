@@ -4,9 +4,9 @@
 #include "concrt_exception.hpp"
 #include "msvcp_string_host.hpp"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdlib>
-#include <set>
 
 namespace x64arm {
 namespace {
@@ -157,6 +157,25 @@ struct RttiReader {
         for(std::uint64_t i=0;i<memory.limit();++i){const auto ch=memory.load(GuestAddress{offset(begin,static_cast<std::int64_t>(i))},8);if(!ch)return value;value.push_back(static_cast<char>(ch));}
         throw InvalidRtti{};
     }
+    // 與 MSVC 執行階段的 TypeidsEqual 相同：同一個 TypeDescriptor，或裝飾名稱相同（跨映像的同名型別），遇到第一個不同字元即停，
+    // 不先讀完整個名稱。Win64 的 TypeDescriptor 為 8 位元組對齊，名稱（+16）也是；對齊的 8 位元組讀取不會跨頁，相同且不含 NUL 才往下比。
+    bool same_type(std::uint64_t left,std::uint64_t right)const{
+        if(left==right)return true;
+        if(!left || !right)throw InvalidRtti{};
+        const auto a=offset(left,2*unit()),b=offset(right,2*unit());std::uint64_t i=0;
+        if(!small && !(a&7) && !(b&7))
+            for(;i<memory.limit();i+=8){
+                const auto x=memory.load(GuestAddress{offset(a,static_cast<std::int64_t>(i))},64),y=memory.load(GuestAddress{offset(b,static_cast<std::int64_t>(i))},64);
+                if(x!=y)break;
+                if((x-UINT64_C(0x0101010101010101))&~x&UINT64_C(0x8080808080808080))return true;
+            }
+        for(;i<memory.limit();++i){
+            const auto x=memory.load(GuestAddress{offset(a,static_cast<std::int64_t>(i))},8),y=memory.load(GuestAddress{offset(b,static_cast<std::int64_t>(i))},8);
+            if(x!=y)return false;
+            if(!x)return true;
+        }
+        throw InvalidRtti{};
+    }
     std::uint64_t adjust(std::uint64_t object,std::uint64_t pmd)const{
         const auto member=signed_word(word(pmd)),vbptr=signed_word(word(pmd+4)),vbase=signed_word(word(pmd+8));
         if(vbptr>=0){const auto cell=offset(object,vbptr);object=offset(cell,signed_word(word(offset(pointer(cell),vbase))));}
@@ -165,22 +184,25 @@ struct RttiReader {
     }
 };
 struct RttiNode {
-    std::uint64_t descriptor{},type{},object{};std::size_t parent{},end{};std::uint32_t flags{};std::string name;
+    std::uint64_t descriptor{},type{},object{};std::size_t parent{},end{};std::uint32_t flags{};
 };
-std::vector<RttiNode> hierarchy(const RttiReader& reader,std::uint64_t table,std::uint64_t object){
+// 型別名稱不預先讀取（比對時才以 same_type 逐段比較）；節點表與祖先堆疊重用執行緒區域緩衝，worker 每次轉型不配置記憶體。
+// 只供 dynamic_cast_pointer 使用（不重入），回傳的參考在同一執行緒下一次呼叫前有效。
+const std::vector<RttiNode>& hierarchy(const RttiReader& reader,std::uint64_t table,std::uint64_t object){
     reader.memory.check(GuestAddress{table},16,Access::Read);
     const auto count=reader.word(table+8),array=reader.reference(table+12);
     if(!count || count>reader.memory.limit()/sizeof(RttiNode))throw InvalidRtti{};
     reader.memory.check(GuestAddress{array},static_cast<std::size_t>(count)*4,Access::Read);
-    std::vector<RttiNode> result;result.reserve(static_cast<std::size_t>(count));std::vector<std::size_t> ancestors;
+    static thread_local std::vector<RttiNode> result;static thread_local std::vector<std::size_t> ancestors;
+    result.clear();ancestors.clear();result.reserve(static_cast<std::size_t>(count));
     for(std::size_t i=0;i<count;++i){
         const auto descriptor=reader.reference(array+i*4);reader.memory.check(GuestAddress{descriptor},24,Access::Read);
         const auto bases=reader.word(descriptor+4);if(bases>=count-i)throw InvalidRtti{};
         while(!ancestors.empty() && result[ancestors.back()].end<=i)ancestors.pop_back();
         const auto end=i+1+static_cast<std::size_t>(bases);
         if((i==0 && end!=count) || (i && (ancestors.empty() || end>result[ancestors.back()].end)))throw InvalidRtti{};
-        const auto type=reader.reference(descriptor);
-        result.push_back({descriptor,type,reader.adjust(object,descriptor+8),ancestors.empty()?i:ancestors.back(),end,static_cast<std::uint32_t>(reader.word(descriptor+20)),reader.name(type)});
+        const auto type=reader.reference(descriptor);if(!type)throw InvalidRtti{};
+        result.push_back({descriptor,type,reader.adjust(object,descriptor+8),ancestors.empty()?i:ancestors.back(),end,static_cast<std::uint32_t>(reader.word(descriptor+20))});
         ancestors.push_back(i);
     }
     return result;
@@ -201,24 +223,31 @@ bool public_base(const RttiReader& reader,const std::vector<RttiNode>& tree,std:
     for(auto i=base;i!=derived;i=tree[i].parent)if(tree[i].flags&4U)return false;
     return true;
 }
+// 小型清單：節點數通常個位數，前 16 項放在堆疊、線性搜尋去重，超過才配置。
+template<class T> struct RttiSmallList {
+    std::array<T,16> head{};std::vector<T> tail;std::size_t size=0;
+    T operator[](std::size_t i)const{return i<head.size()?head[i]:tail[i-head.size()];}
+    void push(T value){if(size<head.size())head[size]=value;else tail.push_back(value);++size;}
+    void insert(T value){for(std::size_t i=0;i<size;++i)if((*this)[i]==value)return;push(value);}
+};
 std::uint64_t dynamic_cast_pointer(const RttiReader& reader,std::uint64_t hierarchy_address,std::uint64_t complete,std::uint64_t source,std::uint64_t source_type,std::uint64_t target_type){
-    const auto tree=hierarchy(reader,hierarchy_address,complete);
-    const auto source_name=reader.name(source_type),target_name=reader.name(target_type);
-    std::vector<std::size_t> sources,targets;
+    const auto& tree=hierarchy(reader,hierarchy_address,complete);
+    RttiSmallList<std::size_t> sources,targets;
     for(std::size_t i=0;i<tree.size();++i){
-        if(tree[i].name==source_name && tree[i].object==source)sources.push_back(i);
-        if(tree[i].name==target_name)targets.push_back(i);
+        if(tree[i].object==source && reader.same_type(tree[i].type,source_type))sources.push(i);
+        if(reader.same_type(tree[i].type,target_type))targets.push(i);
     }
-    std::set<std::uint64_t> down;
-    for(const auto target:targets)for(const auto from:sources)if(public_base(reader,tree,target,from))down.insert(tree[target].object);
-    if(down.size()==1)return *down.begin();
-    if(down.size()>1)return 0;
-    const bool visible=std::any_of(sources.begin(),sources.end(),[&](auto from){return (tree[from].flags&(1U|8U))==0;});
+    RttiSmallList<std::uint64_t> down;
+    for(std::size_t t=0;t<targets.size;++t)for(std::size_t f=0;f<sources.size;++f)if(public_base(reader,tree,targets[t],sources[f]))down.insert(tree[targets[t]].object);
+    if(down.size==1)return down[0];
+    if(down.size>1)return 0;
+    bool visible=false;
+    for(std::size_t f=0;f<sources.size;++f)if((tree[sources[f]].flags&(1U|8U))==0)visible=true;
     if(!visible)return 0;
-    std::set<std::uint64_t> all,accessible;
-    for(const auto target:targets){all.insert(tree[target].object);if((tree[target].flags&(1U|8U))==0)accessible.insert(tree[target].object);}
+    RttiSmallList<std::uint64_t> all,accessible;
+    for(std::size_t t=0;t<targets.size;++t){const auto& node=tree[targets[t]];all.insert(node.object);if((node.flags&(1U|8U))==0)accessible.insert(node.object);}
     // 同一個 virtual base 可以出現在多條路徑；依實際 subobject 位址消除重複。
-    return all.size()==1 && accessible.size()==1?*accessible.begin():0;
+    return all.size==1 && accessible.size==1?accessible[0]:0;
 }
 }
 

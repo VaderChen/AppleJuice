@@ -659,3 +659,6 @@ extern "C" HRESULT WINAPI MFGetTopoNodeCurrentType(IMFTopologyNode *node, DWORD 
 #include "guest_mf_host_lookup.inc"
 #include "guest_mf_configuration.inc"
 #include "guest_mf_socket_transport.inc"
+#include "guest_mf_session_parts.inc"
+#include "guest_mf_session_engine.inc"
+#include "guest_mf_sequencer_source.inc"

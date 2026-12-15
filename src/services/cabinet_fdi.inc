@@ -1,7 +1,10 @@
 // cabinet.dll 的 FDI 解壓家族（fdi.h；匯出與回呼皆為 cdecl）。包含於 invoke_compatibility 開頭。
 // 檔案讀寫、通知全部經呼叫端提供的回呼；解碼沿用 cabinet_archive.hpp（未壓縮與 MSZIP）。
+// FDITruncateCabinet(hfdi, pszCabinetName, iFolderToDelete)：以 _O_RDWR 經回呼讀入 CAB，保留 0～iFolderToDelete-1 號資料夾、所屬檔案與 CFDATA
+// （含各層保留區），刪除該資料夾與其後全部資料夾；最後一個資料夾必被刪除，所以清除「接往下一卷」旗標與名稱，接往下一卷的檔案一併刪除。
+// 重建內容經回呼寫回檔頭位置後，若名稱是一般檔案再以 kernel32 截短到新長度（自訂儲存體的回呼無截短操作，CAB 以 cbCabinet 為準仍有效）。
 // 限制：Quantum／LZX 回 FDIERROR_BAD_COMPR_TYPE；跨卷檔案不續接下一卷（接自上一卷者以 fdintPARTIAL_FILE 通知，接往下一卷者回 FDIERROR_CABINET_NOT_FOUND）；不呼叫解密回呼。
-if(service.family=="cabinet.dll" && (service.symbol=="FDICreate" || service.symbol=="FDIIsCabinet" || service.symbol=="FDICopy" || service.symbol=="FDIDestroy")){
+if(service.family=="cabinet.dll" && (service.symbol=="FDICreate" || service.symbol=="FDIIsCabinet" || service.symbol=="FDICopy" || service.symbol=="FDIDestroy" || service.symbol=="FDITruncateCabinet")){
     struct FdiContext{std::uint64_t open{},read{},write{},close{},seek{},error{};};
     static std::mutex fdi_guard;static std::map<std::pair<const WindowsServices*,std::uint64_t>,FdiContext> fdi_contexts;
     const WindowsCall arg(state,memory,service);const auto& symbol=service.symbol;
@@ -42,6 +45,74 @@ if(service.family=="cabinet.dll" && (service.symbol=="FDICreate" || service.symb
                         m.store(GuestAddress{info+12},32,flags&4U?1U:0U);m.store(GuestAddress{info+16},32,flags&1U?1U:0U);m.store(GuestAddress{info+20},32,flags&2U?1U:0U);
                         succeeded=true;
                     }
+                }
+            }else if(service.symbol=="FDITruncateCabinet"){
+                const auto name=call(1)?read_ansi(m,call(1),1024):std::string{};const auto keep=static_cast<std::size_t>(call(2)&0xffffU);
+                // 依原始版面重建：檔頭（含保留區與「接自上一卷」名稱）→ 保留的 CFFOLDER → 保留的 CFFILE → 保留資料夾的 CFDATA（更新 coffCabStart）。
+                const auto rebuild=[](std::span<const std::uint8_t> bytes,const cabinet::Archive& archive,std::size_t count)->std::vector<std::uint8_t>{
+                    std::vector<std::uint8_t> out(bytes.begin(),bytes.begin()+36);std::size_t at=36;
+                    const auto put=[&](std::size_t position,std::uint32_t value,unsigned width){for(unsigned i=0;i<width;++i)out[position+i]=static_cast<std::uint8_t>(value>>(8*i));};
+                    const auto copy=[&](std::size_t from,std::size_t size)->bool{if(from>bytes.size() || size>bytes.size()-from)return false;out.insert(out.end(),bytes.begin()+static_cast<std::ptrdiff_t>(from),bytes.begin()+static_cast<std::ptrdiff_t>(from+size));return true;};
+                    if(archive.flags&4U){const std::size_t reserve=4U+(bytes[36]|(std::size_t{bytes[37]}<<8));if(!copy(36,reserve))return {};at+=reserve;}
+                    const auto skip_text=[&](std::size_t& position){while(position<bytes.size() && bytes[position])++position;return position++<bytes.size();};
+                    if(archive.flags&1U){const auto from=at;if(!skip_text(at) || !skip_text(at) || !copy(from,at-from))return {};}
+                    if(archive.flags&2U && (!skip_text(at) || !skip_text(at)))return {};
+                    const std::size_t folder_size=8U+archive.folder_reserve;std::vector<std::size_t> starts;
+                    for(std::size_t i=0;i<count;++i){starts.push_back(out.size());if(!copy(at+i*folder_size,folder_size))return {};}
+                    const auto files_at=out.size();std::uint16_t files=0;
+                    for(const auto& file:archive.files){
+                        const bool kept=file.folder==0xfffdU?count>0:file.folder<0xfffdU && file.folder<count; // 0xfffe／0xffff 屬於被刪除的最後一個資料夾
+                        if(!kept)continue;
+                        const auto position=out.size();out.resize(position+16);put(position,file.size,4);put(position+4,file.offset,4);put(position+8,file.folder,2);
+                        put(position+10,file.date,2);put(position+12,file.time,2);put(position+14,file.attributes,2);
+                        out.insert(out.end(),file.name.begin(),file.name.end());out.push_back(0);++files;
+                    }
+                    for(std::size_t i=0;i<count;++i){
+                        put(starts[i],static_cast<std::uint32_t>(out.size()),4);std::size_t block_at=archive.folders[i].start;
+                        for(unsigned block=0;block<archive.folders[i].blocks;++block){
+                            if(block_at+8>bytes.size())return {};
+                            const std::size_t length=8U+archive.data_reserve+(bytes[block_at+4]|(std::size_t{bytes[block_at+5]}<<8));
+                            if(!copy(block_at,length))return {};block_at+=length;
+                        }
+                    }
+                    if(out.size()>UINT32_MAX)return {};
+                    put(8,static_cast<std::uint32_t>(out.size()),4);put(16,static_cast<std::uint32_t>(files_at),4);put(26,static_cast<std::uint32_t>(count),2);put(28,files,2);
+                    put(30,archive.flags&~2U,2);return out;
+                };
+                std::vector<std::uint8_t> image;std::uint64_t file=mask;
+                if(name.empty())failure=1;
+                else{
+                    file=co_await service_callback::call(context.open,{ansi(name),0x8002,0x180}); // _O_RDWR｜_O_BINARY、_S_IREAD｜_S_IWRITE
+                    if((file&mask)==mask)failure=1; // FDIERROR_CABINET_NOT_FOUND
+                    else for(;;){
+                        const auto got=static_cast<std::uint32_t>(co_await service_callback::call(context.read,{file,buffer,chunk}));
+                        if(!got || got==0xffffffffU || got>chunk)break;
+                        const auto old=image.size();if(old+got>(1ULL<<30)){failure=4;break;}image.resize(old+got);m.read(GuestAddress{buffer},std::span(image).subspan(old));
+                        if(got<chunk)break;
+                    }
+                }
+                std::optional<cabinet::Archive> archive;std::vector<std::uint8_t> rebuilt;
+                if(!failure){if(!cabinet::is_cabinet(image))failure=2;else if(image[25]!=1 || image[24]!=3)failure=3;else if(!(archive=cabinet::parse(image)))failure=4;}
+                if(!failure && keep>=archive->folders.size()){failure=4;last_error_=87;} // 沒有這個資料夾
+                if(!failure && (rebuilt=rebuild(image,*archive,keep)).empty())failure=4;
+                if(!failure){
+                    if(static_cast<std::uint32_t>(co_await service_callback::call(context.seek,{file,0,0}))!=0)failure=4; // SEEK_SET
+                    for(std::size_t done=0;!failure && done<rebuilt.size();){
+                        const auto part=std::min(chunk,rebuilt.size()-done);m.write(GuestAddress{buffer},std::span(rebuilt).subspan(done,part));
+                        if(static_cast<std::uint32_t>(co_await service_callback::call(context.write,{file,buffer,part}))!=part)failure=8; // FDIERROR_TARGET_FILE
+                        done+=part;
+                    }
+                }
+                if((file&mask)!=mask)(void)co_await service_callback::call(context.close,{file});
+                if(!failure){
+                    // 一般檔案截短到 cbCabinet；開不到（自訂儲存體）時保留原長度。
+                    const auto saved=last_error_;
+                    const auto handle=nested_service(s,m,"kernel32.dll","CreateFileA",{ansi(name),0x40000000U,3,0,3,0x80,0});
+                    if((handle&mask)!=mask && handle){
+                        if(static_cast<std::uint32_t>(nested_service(s,m,"kernel32.dll","SetFilePointer",{handle,rebuilt.size(),0,0}))==rebuilt.size())(void)nested_service(s,m,"kernel32.dll","SetEndOfFile",{handle});
+                        (void)nested_service(s,m,"kernel32.dll","CloseHandle",{handle});
+                    }
+                    last_error_=saved;succeeded=true;
                 }
             }else{
                 // FDICopy(hfdi, pszCabinet, pszCabPath, flags, pfnfdin, pfnfdid, pvUser)

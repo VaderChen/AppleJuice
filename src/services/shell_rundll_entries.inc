@@ -106,6 +106,151 @@ if(name=="SHLoadInProc"){
     // (REFCLSID)：在殼層程序內建立物件；Windows Vista 起不再支援，固定回 E_NOTIMPL。
     co_return finish(0x80004001U);
 }
+if(name=="SHLoadOLE"){
+    // (lParam)：舊版殼層在 OLE 載入後通知用；OLE 由引擎內建、不需延後載入，固定回 S_OK。
+    co_return finish(0);
+}
+if(name=="SHRunControlPanel"){
+    // (lpcszCmdLine, hwndMsgParent)：在新執行緒以 Control_RunDLLW 開啟控制台項目（命令列與 Control_RunDLL 相同，例如 "appwiz.cpl,2"、
+    // "desk.cpl,Settings"），呼叫端不必等小程式結束。依官方文件 Windows Vista 起一律回 FALSE；項目仍照常開啟。
+    if(!call(0))co_return finish(0);
+    const auto line=read_utf16(m,GuestAddress{call(0)},32767);
+    if(line.find_first_not_of(u" \t")==line.npos)co_return finish(0);
+    // 執行緒參數 {HWND, 命令列 UTF-16} 以引擎堆積配置，由執行緒釋放；建立失敗時在這裡釋放。
+    const auto bytes=utf16_bytes(line);const auto block=allocate_heap(m,unit+bytes.size());if(!block)co_return finish(0);
+    const auto owner=call(1) && gui_.windows.contains(call(1))?call(1):0;
+    m.store(GuestAddress{block},bits,owner);m.write(GuestAddress{block+unit},bytes);
+    const auto thread=co_await api("kernel32.dll","CreateThread",{0,0,resolve("internal-shell-control-panel","Thread").value,block,0,0});
+    if(!(x86_?thread&UINT32_MAX:thread)){(void)free_heap(m,block,s);co_return finish(0);}
+    (void)co_await api("kernel32.dll","CloseHandle",{thread});
+    co_return finish(0);
+}
+if(service.family=="internal-shell-control-panel"){
+    // SHRunControlPanel 的執行緒：初始化 COM（小程式常用殼層物件）→ Control_RunDLLW(hwnd, NULL, 命令列, SW_SHOWNORMAL) → 釋放參數。
+    const auto block=call(0);if(!block)co_return finish(0);
+    const bool com_ready=!(static_cast<std::uint32_t>(co_await api("ole32.dll","CoInitializeEx",{0,0x6U}))&0x80000000U);
+    (void)co_await api("shell32.dll","Control_RunDLLW",{m.load(GuestAddress{block},bits),0,block+unit,1});
+    if(com_ready)(void)co_await api("ole32.dll","CoUninitialize",{});
+    (void)free_heap(m,block,s);
+    co_return finish(0);
+}
+if(name=="PathProcessCommand"){
+    // (pszSrc, pszDest, cchDest, dwFlags)：把命令字串的程式部分解析成完整路徑（Windows XP SP2 之後不建議使用）。
+    // 加引號的程式名稱照引號切開；未加引號時依空白切出前綴，預設由短到長、PPCF_LONGESTPOSSIBLE（0x80）由長到短，取第一個存在者。
+    // 不含路徑的名稱以 SearchPathW 的標準順序搜尋；相對路徑（含 "\x"、"C:x"）以 GetFullPathNameW 補成完整路徑，PPCF_FORCEQUALIFY（0x40）
+    // 連絕對路徑也正規化。沒有副檔名時依序嘗試 .pif .com .exe .bat .lnk .cmd，最後才試原名稱；PPCF_NODIRECTORIES（0x10）不接受資料夾。
+    // PPCF_ADDQUOTES（0x1）路徑含空白時加引號；PPCF_ADDARGUMENTS（0x3）再附上其餘參數。
+    // 回傳結果的字元數（含結尾 NUL）；pszDest 為 NULL 時只回報所需大小；找不到程式或緩衝區（cchDest 個字元）不足回 -1。
+    constexpr std::uint32_t failure=0xffffffffU;
+    if(!call(0))co_return finish(failure);
+    const auto flags=static_cast<std::uint32_t>(call(3));const auto capacity=static_cast<std::int32_t>(static_cast<std::uint32_t>(call(2)));
+    auto command=read_utf16(m,GuestAddress{call(0)},32767);
+    while(!command.empty() && (command.front()==u' ' || command.front()==u'\t'))command.erase(0,1);
+    if(command.empty())co_return finish(failure);
+    const auto found_at=scratch(2*32768);
+    const auto accept=[&](const std::u16string& path)->service_callback::Task<bool>{
+        const auto attributes=static_cast<std::uint32_t>(co_await api("kernel32.dll","GetFileAttributesW",{text(path)}));
+        co_return attributes!=0xffffffffU && !((flags&0x10U) && (attributes&0x10U));
+    };
+    const auto locate=[&](std::u16string candidate)->service_callback::Task<std::u16string>{
+        while(!candidate.empty() && (candidate.back()==u' ' || candidate.back()==u'\t'))candidate.pop_back();
+        if(candidate.empty() || candidate.size()>=32768)co_return std::u16string{};
+        const auto separator=candidate.find_last_of(u"\\/");
+        const bool drive=candidate.size()>1 && candidate[1]==u':';
+        const bool bare=separator==candidate.npos && !drive;
+        const bool has_extension=candidate.find(u'.',separator==candidate.npos?(drive?2:0):separator+1)!=candidate.npos;
+        std::vector<std::u16string> names;
+        if(!has_extension)for(const std::u16string_view extension:{u".pif",u".com",u".exe",u".bat",u".lnk",u".cmd"})names.push_back(candidate+std::u16string(extension));
+        names.push_back(candidate);
+        const bool absolute=(candidate.size()>2 && drive && (candidate[2]==u'\\' || candidate[2]==u'/')) ||
+            (candidate.size()>1 && (candidate[0]==u'\\' || candidate[0]==u'/') && (candidate[1]==u'\\' || candidate[1]==u'/'));
+        for(const auto& name_variant:names){
+            std::u16string path;
+            if(bare){
+                const auto length=static_cast<std::uint32_t>(co_await api("kernel32.dll","SearchPathW",{0,text(name_variant),0,32768,found_at,0}));
+                if(!length || length>=32768)continue;
+                path=read_utf16(m,GuestAddress{found_at},32768);
+            }else if(!absolute || (flags&0x40U)){
+                const auto length=static_cast<std::uint32_t>(co_await api("kernel32.dll","GetFullPathNameW",{text(name_variant),32768,found_at,0}));
+                if(!length || length>=32768)continue;
+                path=read_utf16(m,GuestAddress{found_at},32768);
+            }else path=name_variant;
+            if(co_await accept(path))co_return path;
+        }
+        co_return std::u16string{};
+    };
+    std::u16string application,rest;
+    if(command.front()==u'"'){
+        const auto end=command.find(u'"',1);
+        application=co_await locate(command.substr(1,end==command.npos?command.npos:end-1));
+        if(end!=command.npos)rest=command.substr(end+1);
+    }else{
+        std::vector<std::size_t> splits;
+        for(auto at=command.find_first_of(u" \t");at!=command.npos;at=command.find_first_of(u" \t",at+1))splits.push_back(at);
+        splits.push_back(command.npos);
+        if(flags&0x80U)std::reverse(splits.begin(),splits.end());
+        for(const auto at:splits){
+            application=co_await locate(command.substr(0,at));
+            if(!application.empty()){if(at!=command.npos)rest=command.substr(at);break;}
+        }
+    }
+    if(application.empty())co_return finish(failure);
+    while(!rest.empty() && (rest.front()==u' ' || rest.front()==u'\t'))rest.erase(0,1);
+    auto result=application;
+    if((flags&0x1U) && result.find(u' ')!=result.npos)result=u"\""+result+u"\"";
+    if((flags&0x2U) && !rest.empty())result+=u" "+rest;
+    const auto required=result.size()+1;
+    if(call(1)){
+        if(capacity<=0 || required>static_cast<std::size_t>(capacity))co_return finish(failure);
+        m.write(GuestAddress{call(1)},utf16_bytes(result));
+    }
+    co_return finish(static_cast<std::uint32_t>(required));
+}
+if(name=="SHCreateProcessAsUserW"){
+    // (PSHCREATEPROCESSINFOW)：{cbSize, fMask, hwnd, pszFile, pszParameters, pszCurrentDirectory, hUserToken, lpProcessAttributes,
+    // lpThreadAttributes, bInheritHandles, dwCreationFlags, lpStartupInfo, lpProcessInformation}（x86 52、x64 88 位元組）。
+    // 以 hUserToken 呼叫 CreateProcessAsUserW（沒有權杖時 CreateProcessW）執行 pszFile，命令列為 "pszFile" pszParameters；失敗時沿用其錯誤碼。
+    // fMask：SEE_MASK_DOENVSUBST（0x200）展開檔案與目錄中的環境變數；SEE_MASK_NO_CONSOLE（0x8000）加 CREATE_NEW_CONSOLE；
+    // SEE_MASK_NOCLOSEPROCESS（0x40）保留 PROCESS_INFORMATION 的控制代碼，否則回傳前關閉並把兩個控制代碼欄位清為 NULL（識別碼保留）。
+    const auto info=call(0);const unsigned size=x86_?52U:88U;
+    if(!info){last_error_=87;co_return finish(0);}
+    m.check(GuestAddress{info},size,Access::Read);
+    if(static_cast<std::uint32_t>(m.load(GuestAddress{info},32))!=size){last_error_=87;co_return finish(0);}
+    const auto field=[&](unsigned index){return m.load(GuestAddress{info+8+index*unit},bits);}; // 0 hwnd … 6 lpThreadAttributes
+    const auto mask=static_cast<std::uint32_t>(m.load(GuestAddress{info+4},32));
+    const auto file_at=field(1),parameters_at=field(2),directory_at=field(3),token=field(4),process_attributes=field(5),thread_attributes=field(6);
+    const auto tail=info+8+7*unit;
+    const auto inherit=static_cast<std::uint32_t>(m.load(GuestAddress{tail},32)),creation=static_cast<std::uint32_t>(m.load(GuestAddress{tail+4},32));
+    auto startup=m.load(GuestAddress{tail+8},bits),process_information=m.load(GuestAddress{tail+8+unit},bits);
+    if(!file_at){last_error_=87;co_return finish(0);}
+    const auto expand=[&](std::u16string value)->service_callback::Task<std::u16string>{
+        if(!(mask&0x200U))co_return value;
+        const auto output=scratch(2*32768);
+        const auto length=static_cast<std::uint32_t>(co_await api("kernel32.dll","ExpandEnvironmentStringsW",{text(value),output,32768}));
+        co_return length && length<=32768?read_utf16(m,GuestAddress{output},32768):value;
+    };
+    const auto file=co_await expand(read_utf16(m,GuestAddress{file_at},32767));
+    if(file.empty()){last_error_=2;co_return finish(0);}
+    const auto parameters=parameters_at?read_utf16(m,GuestAddress{parameters_at},32767):std::u16string{};
+    std::uint64_t directory=0;
+    if(directory_at){const auto value=co_await expand(read_utf16(m,GuestAddress{directory_at},32767));if(!value.empty())directory=text(value);}
+    const auto line=u"\""+file+u"\""+(parameters.empty()?u"":u" "+parameters);
+    if(line.size()>=32767){last_error_=206;co_return finish(0);} // ERROR_FILENAME_EXCED_RANGE
+    const auto command=text(line);
+    if(!startup){const unsigned startup_size=x86_?68U:104U;startup=scratch(startup_size);m.store(GuestAddress{startup},32,startup_size);}
+    const bool caller_information=process_information!=0;
+    if(!process_information)process_information=scratch(x86_?16U:24U);
+    else m.check(GuestAddress{process_information},x86_?16U:24U,Access::Write);
+    const auto flags=creation|((mask&0x8000U)?0x10U:0U);
+    const auto created=token?co_await api("advapi32.dll","CreateProcessAsUserW",{token,0,command,process_attributes,thread_attributes,inherit,flags,0,directory,startup,process_information}):
+        co_await api("kernel32.dll","CreateProcessW",{0,command,process_attributes,thread_attributes,inherit,flags,0,directory,startup,process_information});
+    if(!static_cast<std::uint32_t>(created))co_return finish(0);
+    if(!(mask&0x40U) || !caller_information){
+        for(const unsigned index:{0U,1U}){const auto handle=m.load(GuestAddress{process_information+index*unit},bits);if(handle)(void)co_await api("kernel32.dll","CloseHandle",{handle});
+            m.store(GuestAddress{process_information+index*unit},bits,0);}
+    }
+    co_return finish(1);
+}
 if(name=="ShellHookProc"){
     // (code, wParam, lParam)：殼層掛鉤程序，交給掛鉤鏈的下一個。
     co_return finish(co_await api("user32.dll","CallNextHookEx",{0,static_cast<std::uint32_t>(call(0)),call(1),call(2)}));
@@ -182,6 +327,11 @@ if(service.family=="url.dll"){
         // (hwnd, hinst, lpszCmdLine, nCmdShow)：rundll32 進入點，以預設處理程式開啟檔案或 URL。沒有回傳值。
         if(call(2))(void)co_await api("shell32.dll","ShellExecuteA",{call(0),0,call(2),0,0,static_cast<std::uint32_t>(call(3))});
         co_return finish(0);
+    }
+    if(name.starts_with("URLAssociationDialog") || name.starts_with("MIMEAssociationDialog")){
+        // (hwndParent, dwInFlags, pcszFile, pcszURL／pcszMIMEContentType, pszAppBuf, ucAppBufLen)：官方文件註明 Windows XP SP2 起不再支援，
+        // 所有情況都回 E_NOTIMPL，不顯示對話框也不寫入 pszAppBuf（未知協定與內容類型改由 ShellExecute 的「開啟方式」處理）。
+        co_return finish(0x80004001U);
     }
     if(name=="InetIsOffline"){
         // (dwFlags，須為 0)：系統目前沒有網際網路連線時回 TRUE。

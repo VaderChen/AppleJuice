@@ -103,7 +103,9 @@ if(name=="MFTRegister" || name=="MFTUnregister" || name=="MFTGetInfo" || name=="
     }else if(name=="MFTGetInfo"){
         // (clsidMFT, pszName, ppInputTypes, pcInputTypes, ppOutputTypes, pcOutputTypes, ppAttributes)：各輸出皆可為 NULL，配置以 CoTaskMemFree 釋放。
         for(const unsigned at:{1U,2U,4U,6U})if(arg(at))put(arg(at),0,bits);for(const unsigned at:{3U,5U})if(arg(at))put(arg(at),0);
-        const auto found=load_registered(guid(arg(0)),Guid{});require(found.has_value(),file_not_found);
+        auto found=load_registered(guid(arg(0)),Guid{});
+        if(!found)for(auto& builtin:encoder_registrations(Guid{}))if(builtin.clsid==guid(arg(0))){found=std::move(builtin);break;}
+        require(found.has_value(),file_not_found);
         std::vector<std::uint64_t> blocks;
         const auto publish=[&](std::span<const std::uint8_t> bytes){const auto p=allocate(bytes.size());blocks.push_back(p);if(!bytes.empty())memory.write(GuestAddress{p},bytes);gui_.task_allocations.insert(p);return p;};
         try{
@@ -139,6 +141,9 @@ if(name=="MFTRegister" || name=="MFTUnregister" || name=="MFTGetInfo" || name=="
             for(const auto& text:subkeys(key))if(const auto clsid=parse(text))if(auto found=load_registered(*clsid,category))
                 if(flags_match(found->flags,flags) && type_matches(found->inputs,arg(2)) && type_matches(found->outputs,arg(3)) && !disabled(found->clsid,flags))registered.push_back(std::move(*found));}
         if(legacy){
+            for(const auto& builtin:encoder_registrations(category))
+                if(type_matches(builtin.inputs,arg(2)) && type_matches(builtin.outputs,arg(3)) && !disabled(builtin.clsid,flags) &&
+                   std::none_of(registered.begin(),registered.end(),[&](const Transform& r){return r.clsid==builtin.clsid;}))registered.push_back(builtin);
             if(!registered.empty()){
                 std::vector<std::uint8_t> bytes;for(const auto& found:registered)bytes.insert(bytes.end(),found.clsid.begin(),found.clsid.end());
                 const auto p=allocate(bytes.size());memory.write(GuestAddress{p},bytes);gui_.task_allocations.insert(p);put(arg(output_arg),p,bits);put(arg(count_arg),registered.size());
@@ -158,6 +163,16 @@ if(name=="MFTRegister" || name=="MFTUnregister" || name=="MFTGetInfo" || name=="
                     set(*activation,mf::MF_TRANSFORM_ASYNC,value32(1));set(*activation,mf::MFT_ENUM_HARDWARE_URL_Attribute,valuestring(encode?u"macwin://videotoolbox/h264/encoder":u"macwin://videotoolbox/h264"));set(*activation,mf::MFT_ENUM_HARDWARE_VENDOR_ID_Attribute,valuestring(u"VEN_106B"));
                     set(*activation,flags_key,value32(6));set(*activation,category_key,valueguid(category));
                     for(const auto& [key,subtype]:std::array<std::pair<Guid,Guid>,2>{{{mf::MFT_INPUT_TYPES_Attributes,input_subtype},{mf::MFT_OUTPUT_TYPES_Attributes,output_subtype}}}){Value value;value.type=0x1011;value.blob.insert(value.blob.end(),mf::MFMediaType_Video.begin(),mf::MFMediaType_Video.end());value.blob.insert(value.blob.end(),subtype.begin(),subtype.end());set(*activation,key,std::move(value));}
+                }
+                // 編碼器 MFT（客體 applejuice-mf-audio-sink.dll 的同步 MFT，宿主 AudioToolbox／FFmpeg／VideoToolbox 編碼）。
+                if(flags&1)for(const auto& builtin:encoder_registrations(category)){
+                    if(!type_matches(builtin.inputs,arg(2)) || !type_matches(builtin.outputs,arg(3)) || disabled(builtin.clsid,flags))continue;
+                    // 與登錄檔中同 CLSID 的項目（例如程式自行登錄）不重複列出。
+                    if(std::any_of(registered.begin(),registered.end(),[&](const Transform& r){return r.clsid==builtin.clsid;}))continue;
+                    const auto p=make(mf::Activate);found.push_back(p);auto activation=object(p,mf::Activate);activation->identifier=mf::encoder_activation;
+                    set(*activation,mf::MFT_TRANSFORM_CLSID_Attribute,valueguid(builtin.clsid));set(*activation,mf::MFT_FRIENDLY_NAME_Attribute,valuestring(builtin.name));
+                    set(*activation,flags_key,value32(1));set(*activation,category_key,valueguid(builtin.category));
+                    set(*activation,mf::MFT_INPUT_TYPES_Attributes,blob_value(builtin.inputs));set(*activation,mf::MFT_OUTPUT_TYPES_Attributes,blob_value(builtin.outputs));
                 }
                 for(const auto& entry_value:registered)found.push_back(activation_for(entry_value));
                 if(!found.empty()){

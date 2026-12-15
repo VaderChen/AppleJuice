@@ -282,3 +282,18 @@ __declspec(dllexport) HRESULT WINAPI GuestMFCreateNamedPropertyStore(INamedPrope
 {
     return GuestPSCreateMemoryPropertyStore(&id_named,(void **)out);
 }
+// 只建立一次、之後共用的存放區（MF ASF 內容資訊每個串流的編碼設定）：*cell 為空時建立並以原子交換放入，傳回時加一個參照。
+// 儲存格由呼叫端（宿主）持有一個參照，物件銷毀時放開。
+__declspec(dllexport) HRESULT WINAPI GuestMFCachedPropertyStore(IPropertyStore **cell,IPropertyStore **out)
+{
+    if(!out)return E_POINTER;
+    *out=NULL;if(!cell)return E_POINTER;
+    IPropertyStore *store=(IPropertyStore *)InterlockedCompareExchangePointer((void *volatile *)cell,NULL,NULL);
+    if(!store){
+        IPropertyStore *created=NULL;HRESULT hr=GuestMFCreatePropertyStore(&created);
+        if(FAILED(hr))return hr;
+        store=(IPropertyStore *)InterlockedCompareExchangePointer((void *volatile *)cell,created,NULL);
+        if(store)IPropertyStore_Release(created);else store=created;
+    }
+    IPropertyStore_AddRef(store);*out=store;return S_OK;
+}

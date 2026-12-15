@@ -268,6 +268,14 @@ public:
             server->descriptor_values[value.handle]=result.value;return result;
         });
     }
+    // 可靠寫入交易（BluetoothGATTBeginReliableWrite／EndReliableWrite／AbortReliableWrite）：宿主 GATT 介面沒有 Prepare Write／Execute Write 程序，
+    // 不能保證整批寫入一起生效或一起捨棄，因此不發出寫入內容識別值：Begin 回 E_NOTSUPPORTED，End／Abort 收到的識別值必然不是 Begin 發出的，回 E_INVALIDARG。
+    // 端點須以寫入權限開啟（與 write 相同的檢查順序：先旗標，再端點）。
+    std::uint32_t reliable_write(Handle handle,bool begin,std::uint32_t flags)const{
+        if(flags)return hresult(87); // 只接受 BLUETOOTH_GATT_FLAG_NONE
+        if(const auto error=endpoint_error(handle,write_access))return error;
+        return begin?hresult(50):hresult(87);
+    }
     Pending<bool> write(Handle handle,const Characteristic& value,Bytes data,std::uint32_t flags=0,std::uint64_t reliable=0){
         if((flags&~51U) || reliable)return immediate<bool>(hresult(87));if(data.size()>512)return immediate<bool>(att_error(13));if(const auto error=endpoint_error(handle,write_access))return immediate<bool>(error);const auto item=endpoint(handle,write_access);if(const auto error=scope(*item,value.service))return immediate<bool>(error);const auto server=item->server;if(!known(*server,value))return immediate<bool>(att_error(1));
         const auto permission=(flags&16U)?Characteristic::SignedWrite:(flags&32U)?Characteristic::WriteWithoutResponse:Characteristic::Write;

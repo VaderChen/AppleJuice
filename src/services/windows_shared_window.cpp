@@ -791,6 +791,21 @@ std::uint64_t WindowsServices::query_shell_window() {
         const auto handle = __atomic_load_n(&slot.handle, __ATOMIC_ACQUIRE);
         if (!handle)
             continue;
+        // 先以序號一致的快照看這個槽位是否註冊為這個桌面的 Shell：絕大多數槽位不是，不必逐一核對擁有者存活
+        //（shared_gui_window 每槽一次 lstat＋proc_pidinfo；共享表有上百個視窗時每次查詢約 1 ms，且在協調者持映射寫鎖時進行）。
+        // 快照不穩定（發布中）時照舊走完整核對。
+        if (const auto before = __atomic_load_n(&slot.sequence, __ATOMIC_ACQUIRE); before && !(before & 1)) {
+            std::array<std::uint32_t, sizeof(SharedWindowInfo) / 4> words{};
+            for (unsigned i = 0; i < words.size(); ++i)
+                words[i] = __atomic_load_n(&slot.info[i], __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (before == __atomic_load_n(&slot.sequence, __ATOMIC_ACQUIRE)) {
+                SharedWindowInfo peek{};
+                std::memcpy(&peek, words.data(), sizeof(peek));
+                if (!peek.shell_desktop || peek.desktop != desktop)
+                    continue;
+            }
+        }
         const auto info = shared_gui_window(handle);
         if (info && info->shell_desktop && info->desktop == desktop)
             return handle;

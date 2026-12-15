@@ -88,6 +88,40 @@ std::uint32_t WindowsServices::storage_crypto_call(GuestMemory& memory,const Win
         if(symbol=="NCryptKeyDerivation"){require(key!=runtime_.storage_crypto_keys.end(),bad_handle);return unsupported;}
         if(symbol=="NCryptFreeObject"){if(const auto secret=runtime_.crypto_secrets.find(arg(0));secret!=runtime_.crypto_secrets.end()){OPENSSL_cleanse(secret->second.data(),secret->second.size());runtime_.crypto_secrets.erase(secret);return 0;}}
         if(symbol=="NCryptFreeObject"){if(key!=runtime_.storage_crypto_keys.end()){(void)release_storage_crypto_key(runtime_,arg(0));return 0;}require(runtime_.storage_crypto_providers.erase(arg(0))!=0,bad_handle);return 0;}
+        if(symbol=="NCryptTranslateHandle"){
+            // (phProvider, phKey, hLegacyProv, hLegacyKey, dwLegacyKeySpec, dwFlags)：把 CryptoAPI 的 RSA 金鑰轉成本 KSP（Microsoft Software Key
+            // Storage Provider）的金鑰控制代碼。文件要求有與 CSP 同名的 KSP；引擎的內建 RSA CSP（PROV_RSA_FULL／SIG／SCHANNEL／AES）與本 KSP
+            // 共用同一套 RSA 實作，其他提供者型別回 NTE_NOT_SUPPORTED。hLegacyKey 為 0 時取容器中 dwLegacyKeySpec（AT_KEYEXCHANGE 1／
+            // AT_SIGNATURE 2）的金鑰，找不到回 NTE_NO_KEY；工作階段（對稱）金鑰回 NTE_BAD_KEY。轉出的金鑰保留容器名稱、電腦範圍與規格
+            // （AT_SIGNATURE 只允許簽章），可匯出的 CSP 金鑰對應 NCRYPT_ALLOW_EXPORT｜PLAINTEXT_EXPORT。phProvider 不是 NULL 時另外交回 KSP 控制代碼。
+            // 限制：轉出的金鑰在記憶體中，NCryptDeleteKey 與持久化的屬性寫入作用在本 KSP 的存放區，不會改動 CryptoAPI 容器。
+            require(!u32(5),bad_flags);require(arg(1)!=0);
+            const auto legacy=runtime_.crypt_providers.find(arg(2));require(legacy!=runtime_.crypt_providers.end(),bad_handle);
+            const auto type=legacy->second.type;require(type==1 || type==2 || type==12 || type==24,unsupported);
+            const auto spec=u32(4);const LegacyCryptKey* source=nullptr;
+            if(arg(3)){const auto found=runtime_.legacy_crypto_keys.find(arg(3));require(found!=runtime_.legacy_crypto_keys.end() && found->second.provider==arg(2),bad_handle);source=&found->second;}
+            else{require(spec==1 || spec==2,invalid);const auto found=runtime_.legacy_crypto_user_keys.find({arg(2),spec});require(found!=runtime_.legacy_crypto_user_keys.end(),0x8009000dU);source=&found->second;}
+            require((source->algorithm==0xa400U || source->algorithm==0x2400U) && !source->der.empty(),0x80090003U);
+            if(arg(0))memory.check(GuestAddress{arg(0)},unit,Access::Write);
+            StorageCryptoKey value;value.algorithm="RSA";value.der=source->der;value.bits=source->bits;value.private_key=source->private_key;value.finalized=true;
+            value.legacy_spec=arg(3)?(source->algorithm==0x2400U?2U:1U):spec;value.usage=value.legacy_spec==2?2U:0xffffffU;value.export_policy=source->exportable?3U:0U;
+            value.name=legacy->second.container;value.machine=(legacy->second.flags&0x20U)!=0;
+            value.user_scope=legacy->second.user_scope.empty()?private_key_context().user_sid:legacy->second.user_scope;
+            std::uint64_t ksp=0;
+            if(arg(0)){require(runtime_.storage_crypto_providers.size()<1024,no_memory);ksp=runtime_.next_crypto_handle++;runtime_.storage_crypto_providers.insert(ksp);}
+            try{(void)create(std::move(value),1);}catch(...){if(ksp)runtime_.storage_crypto_providers.erase(ksp);throw;}
+            if(arg(0))memory.store(GuestAddress{arg(0)},bits,ksp);
+            return 0;
+        }
+        if(symbol=="NCryptCreateClaim" || symbol=="NCryptVerifyClaim"){
+            // (hSubjectKey, hAuthorityKey, dwClaimType, pParameterList, pbClaimBlob, cbClaimBlob, pcbResult／pOutput, dwFlags)：金鑰證明聲明
+            // （TPM 平台金鑰或虛擬化隔離〔VBS〕金鑰）。本 KSP 是軟體金鑰存放，沒有 TPM 與 VBS 隔離金鑰，依 Windows 軟體 KSP 的行為在檢查
+            // 控制代碼與參數後回 NTE_NOT_SUPPORTED。
+            require(key!=runtime_.storage_crypto_keys.end(),bad_handle);
+            if(arg(1))require(runtime_.storage_crypto_keys.contains(arg(1)),bad_handle);
+            if(symbol=="NCryptCreateClaim")require(arg(6)!=0 && (arg(4) || !u32(5)));else require(arg(4) && u32(5));
+            return unsupported;
+        }
         if(symbol=="NCryptOpenStorageProvider"){
             require(!u32(2),bad_flags);require(arg(0)!=0);memory.check(GuestAddress{arg(0)},unit,Access::Write);if(arg(1))require(wide(arg(1))=="Microsoft Software Key Storage Provider",0x80090013);require(runtime_.storage_crypto_providers.size()<1024,no_memory);const auto handle=runtime_.next_crypto_handle++;runtime_.storage_crypto_providers.insert(handle);memory.store(GuestAddress{arg(0)},bits,handle);return 0;
         }

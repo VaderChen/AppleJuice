@@ -140,6 +140,40 @@ if(service.family=="snmpapi.dll"){
             }
             return done(0);
         }
+        // 診斷記錄：SnmpSvcSetLogLevel(SNMP_LOG_SILENT 0～SNMP_LOG_VERBOSE 5)、SnmpSvcSetLogType(SNMP_OUTPUT_TO_* 位元)，各程序獨立；預設靜默、輸出到偵錯器。
+        // SnmpUtilDbgPrint(INT nLogLevel, LPSTR szFormat, ...)（WINAPIV）：等級在 1 與目前設定之間才以 _vsnprintf 格式化（512 位元組），
+        // 送往主控台（SNMP_OUTPUT_TO_CONSOLE，標準輸出）與偵錯器（SNMP_OUTPUT_TO_DEBUGGER，OutputDebugStringA）。
+        // 限制：SNMP_OUTPUT_TO_LOGFILE 與 SNMP_OUTPUT_TO_EVENTLOG 沒有對應的記錄檔與事件來源，不輸出。
+        static std::mutex log_guard;static std::map<const WindowsServices*,std::pair<std::int32_t,std::int32_t>> log_settings; // {等級, 輸出位元}
+        if(name=="SnmpSvcSetLogLevel" || name=="SnmpSvcSetLogType"){
+            const std::lock_guard lock(log_guard);auto& setting=log_settings.try_emplace(this,0,8).first->second;
+            (name=="SnmpSvcSetLogLevel"?setting.first:setting.second)=static_cast<std::int32_t>(call(0));return done(0);
+        }
+        if(name=="SnmpUtilDbgPrint"){
+            std::pair<std::int32_t,std::int32_t> setting{0,8};{const std::lock_guard lock(log_guard);if(const auto found=log_settings.find(this);found!=log_settings.end())setting=found->second;}
+            const auto level=static_cast<std::int32_t>(call(0));const bool console=(setting.second&1)!=0,debugger=(setting.second&8)!=0;
+            if(level<1 || level>setting.first || !call(1) || (!console && !debugger))return done(0);
+            // 變動參數的串列：x86 在堆疊上接續；x64 先把暫存器部分寫回呼叫者保留的 home 區，使 va_list 連續。
+            std::uint64_t list=0;
+            if(x86_)list=state.reg(Gpr::Rsp)+4+4*2;
+            else {const auto sp=state.reg(Gpr::Rsp);memory.store(GuestAddress{sp+8+8*2},64,state.reg(Gpr::R8));memory.store(GuestAddress{sp+8+8*3},64,state.reg(Gpr::R9));list=sp+8+8*2;}
+            const auto format=call(1);
+            return nested_continuation(state,memory,"SnmpUtilDbgPrint",[this,service,format,list,console,debugger](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+                const WindowsCall result(s,m,service);
+                const auto buffer=allocate_heap(m,520);if(!buffer){result.return_to(s,0);co_return std::nullopt;}
+                struct ReleaseBuffer {WindowsServices& self;GuestState& state;GuestMemory& memory;std::uint64_t address;
+                    ~ReleaseBuffer(){(void)self.free_heap(memory,address,state);}} release_buffer{*this,s,m,buffer};
+                m.store(GuestAddress{buffer+511},8,0);
+                (void)co_await service_callback::call(resolve("crt","_vsnprintf").value,{buffer,511,format,list});
+                m.store(GuestAddress{buffer+511},8,0);
+                if(debugger)(void)co_await service_callback::call(resolve("kernel32.dll","OutputDebugStringA").value,{buffer});
+                if(console){
+                    const auto length=read_ansi(m,buffer,512).size();const auto output=nested_service(s,m,"kernel32.dll","GetStdHandle",{x86_?0xfffffff5ULL:0xfffffffffffffff5ULL});
+                    if(length && output && output!=(x86_?0xffffffffULL:~0ULL))(void)nested_service(s,m,"kernel32.dll","WriteFile",{output,buffer,length,buffer+512,0});
+                }
+                result.return_to(s,0);co_return std::nullopt;
+            });
+        }
         if(name=="SnmpSvcInitUptime" || name=="SnmpSvcGetUptime"){
             // 代理程式啟動後經過的時間（百分之一秒）；InitUptime 記下起點並回傳當時的系統滴答數。
             static std::mutex lock;static std::uint64_t start=0;static bool started=false;const std::lock_guard guard(lock);

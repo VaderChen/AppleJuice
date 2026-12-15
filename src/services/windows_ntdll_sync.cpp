@@ -78,6 +78,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_sync(GuestState& stat
         }
     }
     return nested_continuation(state,memory,"ntdll 同步",[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+        service_callback::return_directly();
         const WindowsCall call(s,m,service);const auto finish=[&](std::uint64_t value){call.return_to(s,value);return std::optional<std::uint32_t>{};};
         const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);const auto name=service.symbol;
         const auto entry=[&](std::string_view dll,std::string_view symbol){return resolve(dll,symbol).value;};

@@ -3,6 +3,8 @@
 // 與 gdi32 ICM 共用 IcmStore；色彩轉換（CreateColorTransform 等）另屬轉換家族。只支援本機（pMachineName 為 NULL）。
 #include "ansi_codepage.hpp"
 #include "windows_icm_store.hpp"
+#include "service_callback_task.hpp"
+#include "x64arm/unicode.hpp"
 #include <algorithm>
 #include <cmath>
 
@@ -14,6 +16,7 @@ std::span<const WindowsServiceDescriptor> mscms_service_descriptors(){
         {"mscms.dll","GetCountColorProfileElements",2},{"mscms.dll","GetColorProfileElementTag",3},{"mscms.dll","IsColorProfileTagPresent",3},
         {"mscms.dll","GetColorProfileElement",6},{"mscms.dll","SetColorProfileElement",5},{"mscms.dll","SetColorProfileElementSize",3},
         {"mscms.dll","SetColorProfileElementReference",3},{"mscms.dll","IsColorProfileValid",2},{"mscms.dll","GetColorProfileFromHandle",3},
+        {"icmui.dll","SetupColorMatchingA",1},{"icmui.dll","SetupColorMatchingW",1}, // 色彩管理對話框（windows_color_matching_ui.inc）
         {"mscms.dll","GetColorDirectoryA",3},{"mscms.dll","GetColorDirectoryW",3},{"mscms.dll","InstallColorProfileA",2},{"mscms.dll","InstallColorProfileW",2},
         {"mscms.dll","UninstallColorProfileA",3},{"mscms.dll","UninstallColorProfileW",3},{"mscms.dll","AssociateColorProfileWithDeviceA",3},{"mscms.dll","AssociateColorProfileWithDeviceW",3},
         {"mscms.dll","DisassociateColorProfileFromDeviceA",3},{"mscms.dll","DisassociateColorProfileFromDeviceW",3},{"mscms.dll","EnumColorProfilesA",5},{"mscms.dll","EnumColorProfilesW",5},
@@ -39,6 +42,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_mscms(GuestState& state,Gue
         if(!size)return fail(87);const auto capacity=static_cast<std::uint32_t>(memory.load(GuestAddress{size},32));memory.store(GuestAddress{size},32,bytes.size());
         if(!buffer || capacity<bytes.size())return fail(122);memory.write(GuestAddress{buffer},bytes);return finish(1);
     };
+#include "windows_color_matching_ui.inc"
     IcmStore store(*this,state,memory);auto& opened=icm_profiles();
     const auto profile=[&](std::uint64_t handle){const auto found=opened.profiles.find(handle);return found==opened.profiles.end()?nullptr:&found->second;};
     // PROFILE {dwType, pProfileData, cbDataSize}：PROFILE_FILENAME 1（只有檔名時在色彩目錄）、PROFILE_MEMBUFFER 2。

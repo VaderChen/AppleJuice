@@ -8,10 +8,14 @@
 #include "monotonic_clock.hpp"
 #include "crt_bounded_length.hpp"
 #include "ansi_codepage.hpp"
+#include "dialing_codes.hpp"
 #include "token_elevation.hpp"
 #include "cabinet_archive.hpp"
+#include "mspatch_pa19.hpp"
 #include "service_callback_task.hpp"
+#include "touch_hit_testing.hpp"
 #include <map>
+#include <numbers>
 #include <zlib.h>
 #include "mapi_property_tag.h"
 #include "mapi_restriction.hpp"
@@ -41,6 +45,7 @@
 #include "x64arm/security_access.hpp"
 #include "x64arm/process_identity.hpp"
 #include <set>
+#include <deque>
 #include <mutex>
 #include <chrono>
 #include <algorithm>
@@ -57,17 +62,24 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
     static constexpr WindowsServiceDescriptor table[]{
         {"applejuice-pcap-host.dll","OpenCaptureFile",5,0,0,4,true},
         {"snmpapi.dll","SnmpUtilMemAlloc",1,0,0,1},{"snmpapi.dll","SnmpUtilMemFree",1,0,0,0},{"snmpapi.dll","SnmpUtilMemReAlloc",2,0,0,2},{"snmpapi.dll","SnmpUtilOidCpy",2,0,0,0},{"snmpapi.dll","SnmpUtilOidFree",1,0,0,0},{"snmpapi.dll","SnmpUtilOidAppend",2,0,0,0},{"snmpapi.dll","SnmpUtilOidCmp",2,0,0,0},{"snmpapi.dll","SnmpUtilOidNCmp",3,0,0,4},{"snmpapi.dll","SnmpUtilOctetsCpy",2,0,0,0},{"snmpapi.dll","SnmpUtilOctetsFree",1,0,0,0},{"snmpapi.dll","SnmpUtilOctetsCmp",2,0,0,0},{"snmpapi.dll","SnmpUtilOctetsNCmp",3,0,0,4},{"snmpapi.dll","SnmpUtilAsnAnyCpy",2,0,0,0},{"snmpapi.dll","SnmpUtilAsnAnyFree",1,0,0,0},{"snmpapi.dll","SnmpUtilVarBindCpy",2,0,0,0},{"snmpapi.dll","SnmpUtilVarBindFree",1,0,0,0},{"snmpapi.dll","SnmpUtilVarBindListCpy",2,0,0,0},{"snmpapi.dll","SnmpUtilVarBindListFree",1,0,0,0},{"snmpapi.dll","SnmpUtilOidToA",1,0,0,0},{"snmpapi.dll","SnmpUtilIdsToA",2,0,0,2},{"snmpapi.dll","SnmpUtilPrintOid",1,0,0,0},{"snmpapi.dll","SnmpUtilPrintAsnAny",1,0,0,0},{"snmpapi.dll","SnmpSvcInitUptime",0,0,0,0},{"snmpapi.dll","SnmpSvcGetUptime",0,0,0,0},
+        {"snmpapi.dll","SnmpSvcSetLogLevel",1,0,0,1},{"snmpapi.dll","SnmpSvcSetLogType",1,0,0,1},{"snmpapi.dll","SnmpUtilDbgPrint",2,0,0,1,true},
         {"difxapi.dll","DriverPackagePreinstallA",2,0,0,2},{"difxapi.dll","DriverPackagePreinstallW",2,0,0,2},{"difxapi.dll","DriverPackageInstallA",4,0,0,2},{"difxapi.dll","DriverPackageInstallW",4,0,0,2},{"difxapi.dll","DriverPackageUninstallA",4,0,0,2},{"difxapi.dll","DriverPackageUninstallW",4,0,0,2},{"difxapi.dll","DriverPackageGetPathA",3,0,0,0},{"difxapi.dll","DriverPackageGetPathW",3,0,0,0},{"difxapi.dll","SetDifxLogCallbackA",2,0,0,0},{"difxapi.dll","SetDifxLogCallbackW",2,0,0,0},{"difxapi.dll","DIFXAPISetLogCallbackA",2,0,0,0},{"difxapi.dll","DIFXAPISetLogCallbackW",2,0,0,0},
-        {"rstrtmgr.dll","RmStartSession",3,0,0,2},{"rstrtmgr.dll","RmJoinSession",2},{"rstrtmgr.dll","RmEndSession",1,0,0,1},{"rstrtmgr.dll","RmRegisterResources",7,0,0,0x2b},{"rstrtmgr.dll","RmGetList",5,0,0,1},{"rstrtmgr.dll","RmAddFilter",5,0,0,0x11},{"rstrtmgr.dll","RmRemoveFilter",4,0,0,1},{"rstrtmgr.dll","RmShutdown",3,0,0,3},{"rstrtmgr.dll","RmRestart",3,0,0,3},
+        {"rstrtmgr.dll","RmStartSession",3,0,0,2},{"rstrtmgr.dll","RmJoinSession",2},{"rstrtmgr.dll","RmEndSession",1,0,0,1},{"rstrtmgr.dll","RmRegisterResources",7,0,0,0x2b},{"rstrtmgr.dll","RmGetList",5,0,0,1},{"rstrtmgr.dll","RmAddFilter",5,0,0,0x11},{"rstrtmgr.dll","RmRemoveFilter",4,0,0,1},{"rstrtmgr.dll","RmShutdown",3,0,0,3},{"rstrtmgr.dll","RmRestart",3,0,0,3},{"rstrtmgr.dll","RmCancelCurrentTask",1,0,0,1},{"rstrtmgr.dll","RmGetFilterList",4,0,0,5},
         {"wsdapi.dll","WSDAllocateLinkedMemory",2},{"wsdapi.dll","WSDAttachLinkedMemory",2},{"wsdapi.dll","WSDDetachLinkedMemory",1},{"wsdapi.dll","WSDFreeLinkedMemory",1},
         {"rasapi32.dll","RasConnectionNotificationA",3,0,0,0x6},{"rasapi32.dll","RasConnectionNotificationW",3,0,0,0x6},{"rasapi32.dll","RasCreatePhonebookEntryA",2,0,0,0x1},{"rasapi32.dll","RasCreatePhonebookEntryW",2,0,0,0x1},
         {"rasapi32.dll","RasDeleteEntryA",2,0,0,0x0},{"rasapi32.dll","RasDeleteEntryW",2,0,0,0x0},{"rasapi32.dll","RasDeleteSubEntryA",3,0,0,0x4},{"rasapi32.dll","RasDeleteSubEntryW",3,0,0,0x4},
+        {"rasdlg.dll","RasPhonebookDlgA",3},{"rasdlg.dll","RasPhonebookDlgW",3},{"rasdlg.dll","RasEntryDlgA",3},{"rasdlg.dll","RasEntryDlgW",3},
+        {"rasdlg.dll","RasDialDlgA",4},{"rasdlg.dll","RasDialDlgW",4},
         {"rasapi32.dll","RasDialA",6,0,0,0x8},{"rasapi32.dll","RasDialW",6,0,0,0x8},{"rasapi32.dll","RasEditPhonebookEntryA",3,0,0,0x1},{"rasapi32.dll","RasEditPhonebookEntryW",3,0,0,0x1},
         {"rasapi32.dll","RasEnumAutodialAddressesA",3,0,0,0x0},{"rasapi32.dll","RasEnumAutodialAddressesW",3,0,0,0x0},{"rasapi32.dll","RasEnumConnectionsA",3,0,0,0x0},{"rasapi32.dll","RasEnumConnectionsW",3,0,0,0x0},
         {"rasapi32.dll","RasEnumDevicesA",3,0,0,0x0},{"rasapi32.dll","RasEnumDevicesW",3,0,0,0x0},{"rasapi32.dll","RasEnumEntriesA",5,0,0,0x0},{"rasapi32.dll","RasEnumEntriesW",5,0,0,0x0},
         {"rasapi32.dll","RasGetAutodialAddressA",5,0,0,0x0},{"rasapi32.dll","RasGetAutodialAddressW",5,0,0,0x0},{"rasapi32.dll","RasGetAutodialEnableA",2,0,0,0x1},{"rasapi32.dll","RasGetAutodialEnableW",2,0,0,0x1},
         {"rasapi32.dll","RasGetAutodialParamA",3,0,0,0x1},{"rasapi32.dll","RasGetAutodialParamW",3,0,0,0x1},{"rasapi32.dll","RasGetConnectStatusA",2,0,0,0x0},{"rasapi32.dll","RasGetConnectStatusW",2,0,0,0x0},
-        {"rasapi32.dll","RasGetConnectionStatistics",2,0,0,0x0},{"rasapi32.dll","RasGetEntryDialParamsA",3,0,0,0x0},{"rasapi32.dll","RasGetEntryDialParamsW",3,0,0,0x0},{"rasapi32.dll","RasGetEntryPropertiesA",6,0,0,0x0},
+        {"rasapi32.dll","RasGetConnectionStatistics",2,0,0,0x0},{"rasapi32.dll","RasClearConnectionStatistics",1,0,0,0x0},
+        {"rasapi32.dll","RasGetCountryInfoA",2,0,0,0x0},{"rasapi32.dll","RasGetCountryInfoW",2,0,0,0x0},{"rasapi32.dll","RasGetCredentialsA",3,0,0,0x0},
+        {"rasapi32.dll","RasGetCredentialsW",3,0,0,0x0},{"rasapi32.dll","RasGetSubEntryHandleA",3,0,0,0x2},{"rasapi32.dll","RasGetSubEntryHandleW",3,0,0,0x2},
+        {"rasapi32.dll","RasGetSubEntryPropertiesA",7,0,0,0x4},{"rasapi32.dll","RasGetSubEntryPropertiesW",7,0,0,0x4},
+        {"rasapi32.dll","RasGetEntryDialParamsA",3,0,0,0x0},{"rasapi32.dll","RasGetEntryDialParamsW",3,0,0,0x0},{"rasapi32.dll","RasGetEntryPropertiesA",6,0,0,0x0},
         {"rasapi32.dll","RasGetEntryPropertiesW",6,0,0,0x0},{"rasapi32.dll","RasGetErrorStringA",3,0,0,0x5},{"rasapi32.dll","RasGetErrorStringW",3,0,0,0x5},{"rasapi32.dll","RasGetLinkStatistics",3,0,0,0x2},
         {"rasapi32.dll","RasGetProjectionInfoA",4,0,0,0x0},{"rasapi32.dll","RasGetProjectionInfoW",4,0,0,0x0},{"rasapi32.dll","RasHangUpA",1,0,0,0x1},{"rasapi32.dll","RasHangUpW",1,0,0,0x1},
         {"rasapi32.dll","RasRenameEntryA",3,0,0,0x0},{"rasapi32.dll","RasRenameEntryW",3,0,0,0x0},{"rasapi32.dll","RasSetAutodialAddressA",5,0,0,0x1a},{"rasapi32.dll","RasSetAutodialAddressW",5,0,0,0x1a},
@@ -120,7 +132,8 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"tapi32.dll","phoneSetDisplay",5,0,0,0x17},{"tapi32.dll","phoneSetGain",3,0,0,0x7},{"tapi32.dll","phoneSetHookSwitch",3,0,0,0x7},{"tapi32.dll","phoneSetLamp",3,0,0,0x7},
         {"tapi32.dll","phoneSetRing",3,0,0,0x7},{"tapi32.dll","phoneSetStatusMessages",4,0,0,0xf},{"tapi32.dll","phoneSetVolume",3,0,0,0x7},{"tapi32.dll","phoneShutdown",1,0,0,0x1},
         {"tapi32.dll","tapiGetLocationInfo",2,0,0,0x0},{"tapi32.dll","tapiGetLocationInfoA",2,0,0,0x0},{"tapi32.dll","tapiGetLocationInfoW",2,0,0,0x0},{"tapi32.dll","tapiRequestMakeCall",4,0,0,0x0},
-        {"tapi32.dll","tapiRequestMakeCallA",4,0,0,0x0},
+        {"tapi32.dll","tapiRequestMakeCallA",4,0,0,0x0},{"tapi32.dll","tapiRequestMakeCallW",4,0,0,0x0},{"tapi32.dll","tapiRequestDrop",2},
+        {"tapi32.dll","tapiRequestMediaCall",10,0,0,0x30},{"tapi32.dll","tapiRequestMediaCallA",10,0,0,0x30},{"tapi32.dll","tapiRequestMediaCallW",10,0,0,0x30},
         {"ntdll.dll","NtConnectPort",8},{"ntdll.dll","ZwConnectPort",8},{"ntdll.dll","NtSecureConnectPort",9},{"ntdll.dll","ZwSecureConnectPort",9},{"ntdll.dll","NtAlpcConnectPort",11},
         {"ntdll.dll","ZwAlpcConnectPort",11},{"ntdll.dll","NtCreatePort",5},{"ntdll.dll","ZwCreatePort",5},{"ntdll.dll","NtAlpcCreatePort",3},{"ntdll.dll","ZwAlpcCreatePort",3},
         {"ntdll.dll","NtAcceptConnectPort",6},{"ntdll.dll","ZwAcceptConnectPort",6},{"ntdll.dll","NtCompleteConnectPort",1},{"ntdll.dll","ZwCompleteConnectPort",1},{"ntdll.dll","NtListenPort",2},
@@ -137,9 +150,6 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"netapi32.dll","DsEnumerateDomainTrustsA",4,0,0,2},{"netapi32.dll","DsEnumerateDomainTrustsW",4,0,0,2},{"netapi32.dll","DsGetDcOpenA",7,0,0,0x22},{"netapi32.dll","DsGetDcOpenW",7,0,0,0x22},
         {"netapi32.dll","Netbios",1},{"user32.dll","LockWorkStation",0},{"user32.dll","SendIMEMessageExA",2},{"user32.dll","SendIMEMessageExW",2},
         {"user32.dll","SetProcessLaunchForegroundPolicy",2,0,0,3},{"user32.dll","GetAppCompatFlags2",1},{"setupapi.dll","SetupDiGetClassRegistryPropertyW",8,0,0,0x12},
-        {"webservices.dll","WsCreateError",3,0,0,2},{"webservices.dll","WsFreeError",1},{"webservices.dll","WsResetError",1},{"webservices.dll","WsAddErrorString",2},{"webservices.dll","WsGetErrorString",3,0,0,2},
-        {"webservices.dll","WsGetErrorProperty",4,0,0,0xa},{"webservices.dll","WsSetErrorProperty",4,0,0,0xa},{"webservices.dll","WsCreateHeap",6,0,0,8},{"webservices.dll","WsFreeHeap",1},{"webservices.dll","WsResetHeap",2},
-        {"webservices.dll","WsAlloc",4},{"webservices.dll","WsGetHeapProperty",5,0,0,0xa},{"webservices.dll","WsDateTimeToFileTime",3},{"webservices.dll","WsFileTimeToDateTime",3},{"webservices.dll","WsXmlStringEquals",3},
         {"ws2_32.dll","WSCInstallProvider",5,0,0,8},{"ws2_32.dll","WSCInstallProvider64_32",5,0,0,8},{"ws2_32.dll","WSCDeinstallProvider",2},{"ws2_32.dll","WSCGetProviderInfo",6,0,0,0x12},
         {"ws2_32.dll","WSCEnableNSProvider",2,0,0,2},{"ws2_32.dll","WSCInstallNameSpace",5,0,0,0xc},{"ws2_32.dll","WSCUnInstallNameSpace",1},
         {"ws2_32.dll","WSAGetQOSByName",3},{"ws2_32.dll","WSANSPIoctl",8,0,0,0x2a},{"ws2_32.dll","WPUCompleteOverlappedRequest",5,0,0,0xc},
@@ -151,19 +161,49 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"shcore.dll","GetFeatureEnabledState",2,0,0,3},{"shcore.dll","RecordFeatureUsage",4,0,0,7},{"shcore.dll","SubscribeFeatureStateChangeNotification",3},
         {"advapi32.dll","NotifyBootConfigStatus",1,0,0,1},{"advapi32.dll","SetServiceBits",4,0,0,0xe},{"advapi32.dll","QueryWindows31FilesMigration",1,0,0,1},
         {"advapi32.dll","SynchronizeWindows31FilesAndWindowsNTRegistry",4,0,0,0xf},{"advapi32.dll","LsaSetSecret",3},{"user32.dll","RegisterTouchHitTestingWindow",2,0,0,2},
+        {"user32.dll","EvaluateProximityToRect",3},{"user32.dll","EvaluateProximityToPolygon",4,0,0,1},{"user32.dll","PackTouchHitTestingProximityEvaluation",2},
         {"clusapi.dll","GetNodeClusterState",2},{"clusapi.dll","OpenCluster",1},{"clusapi.dll","CloseCluster",1},{"clusapi.dll","ClusterOpenEnum",2,0,0,2},
         {"clusapi.dll","ClusterEnum",5,0,0,2},{"clusapi.dll","ClusterCloseEnum",1},{"clusapi.dll","GetClusterInformation",4},
-        {"fwpuclnt.dll","FwpmEngineOpen0",5,0,0,2},{"fwpuclnt.dll","FwpmEngineClose0",1},{"fwpuclnt.dll","FwpmFilterAdd0",4},{"fwpuclnt.dll","FwpmFilterCreateEnumHandle0",3},
+        {"resutils.dll","ClusWorkerCheckTerminate",1},{"resutils.dll","ClusWorkerCreate",3},{"resutils.dll","ClusWorkerTerminate",1},{"resutils.dll","ResUtilAddUnknownProperties",6,0,0,0x8},
+        {"resutils.dll","ResUtilCreateDirectoryTree",1},{"resutils.dll","ResUtilDupParameterBlock",3},{"resutils.dll","ResUtilDupString",1},{"resutils.dll","ResUtilEnumPrivateProperties",5,0,0,0x4},
+        {"resutils.dll","ResUtilEnumProperties",5,0,0,0x4},{"resutils.dll","ResUtilEnumResources",4},{"resutils.dll","ResUtilEnumResourcesEx",5},{"resutils.dll","ResUtilExpandEnvironmentStrings",1},
+        {"resutils.dll","ResUtilFindBinaryProperty",5,0,0,0x2},{"resutils.dll","ResUtilFindDependentDiskResourceDriveLetter",4},{"resutils.dll","ResUtilFindDwordProperty",4,0,0,0x2},
+        {"resutils.dll","ResUtilFindExpandSzProperty",4,0,0,0x2},{"resutils.dll","ResUtilFindExpandedSzProperty",4,0,0,0x2},{"resutils.dll","ResUtilFindLongProperty",4,0,0,0x2},
+        {"resutils.dll","ResUtilFindMultiSzProperty",5,0,0,0x2},{"resutils.dll","ResUtilFindSzProperty",4,0,0,0x2},{"resutils.dll","ResUtilFreeEnvironment",1},
+        {"resutils.dll","ResUtilFreeParameterBlock",3},{"resutils.dll","ResUtilGetAllProperties",6,0,0,0x8},{"resutils.dll","ResUtilGetBinaryProperty",7,0,0,0x10},
+        {"resutils.dll","ResUtilGetBinaryValue",4},{"resutils.dll","ResUtilGetCoreClusterResources",4},{"resutils.dll","ResUtilGetDwordProperty",7,0,0,0x1c},
+        {"resutils.dll","ResUtilGetDwordValue",4,0,0,0x8},{"resutils.dll","ResUtilGetEnvironmentWithNetName",1},{"resutils.dll","ResUtilGetMultiSzProperty",7,0,0,0x10},
+        {"resutils.dll","ResUtilGetPrivateProperties",5,0,0,0x4},{"resutils.dll","ResUtilGetProperties",6,0,0,0x8},{"resutils.dll","ResUtilGetPropertiesToParameterBlock",5,0,0,0x8},
+        {"resutils.dll","ResUtilGetProperty",4},{"resutils.dll","ResUtilGetPropertyFormats",5,0,0,0x4},{"resutils.dll","ResUtilGetPropertySize",4},{"resutils.dll","ResUtilGetResourceDependency",2},
+        {"resutils.dll","ResUtilGetResourceDependencyByClass",4,0,0,0x8},{"resutils.dll","ResUtilGetResourceDependencyByName",4,0,0,0x8},{"resutils.dll","ResUtilGetResourceDependentIPAddressProps",7},
+        {"resutils.dll","ResUtilGetResourceName",3},{"resutils.dll","ResUtilGetResourceNameDependency",2},{"resutils.dll","ResUtilGetSzProperty",5},{"resutils.dll","ResUtilGetSzValue",2},
+        {"resutils.dll","ResUtilIsPathValid",1},{"resutils.dll","ResUtilIsResourceClassEqual",2},{"resutils.dll","ResUtilPropertyListFromParameterBlock",6},
+        {"resutils.dll","ResUtilResourceTypesEqual",2},{"resutils.dll","ResUtilResourcesEqual",2},{"resutils.dll","ResUtilSetBinaryValue",6,0,0,0x8},{"resutils.dll","ResUtilSetDwordValue",4,0,0,0x4},
+        {"resutils.dll","ResUtilSetExpandSzValue",4},{"resutils.dll","ResUtilSetMultiSzValue",6,0,0,0x8},{"resutils.dll","ResUtilSetPrivatePropertyList",3,0,0,0x4},
+        {"resutils.dll","ResUtilSetPropertyParameterBlock",7,0,0,0x20},{"resutils.dll","ResUtilSetPropertyParameterBlockEx",8,0,0,0x60},{"resutils.dll","ResUtilSetPropertyTable",7,0,0,0x28},
+        {"resutils.dll","ResUtilSetPropertyTableEx",8,0,0,0x68},{"resutils.dll","ResUtilSetResourceServiceEnvironment",4},{"resutils.dll","ResUtilSetResourceServiceStartParameters",5},
+        {"resutils.dll","ResUtilSetSzValue",4},{"resutils.dll","ResUtilSetUnknownProperties",4,0,0,0x8},{"resutils.dll","ResUtilStartResourceService",2},
+        {"resutils.dll","ResUtilStopResourceService",1},{"resutils.dll","ResUtilStopService",1},{"resutils.dll","ResUtilTerminateServiceProcessFromResDll",5,0,0,0x3},
+        {"resutils.dll","ResUtilVerifyPrivatePropertyList",2,0,0,0x2},{"resutils.dll","ResUtilVerifyPropertyTable",6,0,0,0x14},{"resutils.dll","ResUtilVerifyResourceService",1},
+        {"resutils.dll","ResUtilVerifyService",1},
+        {"fwpuclnt.dll","FwpmEngineOpen0",5,0,0,2},{"fwpuclnt.dll","WSASetSocketSecurity",5,0,0,0x4},{"fwpuclnt.dll","WSAQuerySocketSecurity",7,0,0,0x4},
+        {"fwpuclnt.dll","WSASetSocketPeerTargetName",5,0,0,0x4},{"fwpuclnt.dll","WSAImpersonateSocketPeer",3,0,0,0x4},{"fwpuclnt.dll","WSARevertImpersonation",0},{"fwpuclnt.dll","FwpmEngineClose0",1},{"fwpuclnt.dll","FwpmFilterAdd0",4},{"fwpuclnt.dll","FwpmFilterCreateEnumHandle0",3},
         {"fwpuclnt.dll","FwpmFilterDestroyEnumHandle0",2},{"fwpuclnt.dll","FwpmFilterEnum0",5,0,0,4},{"fwpuclnt.dll","FwpmFreeMemory0",1},{"fwpuclnt.dll","FwpmSubLayerAdd0",3},{"fwpuclnt.dll","FwpmSubLayerGetByKey0",3},
         {"mprapi.dll","MprAdminGetErrorString",2,0,0,1},{"mprapi.dll","MprAdminIsServiceRunning",1},{"mprapi.dll","MprConfigServerConnect",2},
         {"bluetoothapis.dll","BluetoothAuthenticateDeviceEx",5,0,0,0x10},{"bluetoothapis.dll","BluetoothRegisterForAuthenticationEx",4},{"bluetoothapis.dll","BluetoothRemoveDevice",1},
         {"bluetoothapis.dll","BluetoothSendAuthenticationResponseEx",2},{"bluetoothapis.dll","BluetoothUnregisterAuthentication",1},
         {"wlanapi.dll","WlanHostedNetworkQueryProperty",6,0,0,2},{"wlanapi.dll","WlanHostedNetworkQuerySecondaryKey",7},{"wlanapi.dll","WlanHostedNetworkQueryStatus",3},
         {"newdev.dll","InstallNewDevice",3},{"newdev.dll","InstallSelectedDriver",5,0,0,8},{"newdev.dll","UpdateDriverForPlugAndPlayDevicesA",5,0,0,8},{"newdev.dll","UpdateDriverForPlugAndPlayDevicesW",5,0,0,8},
-        {"traffic.dll","TcRegisterClient",4,0,0,1},{"traffic.dll","TcDeregisterClient",1},
+        {"traffic.dll","TcRegisterClient",4,0,0,1},{"traffic.dll","TcDeregisterClient",1},{"sas.dll","SendSAS",1},
         {"virtdisk.dll","OpenVirtualDisk",6,0,0,0xc},{"virtdisk.dll","DetachVirtualDisk",3,0,0,6},{"virtdisk.dll","GetStorageDependencyInformation",5,0,0,6},
         {"credui.dll","CredUIInitControls",0},{"credui.dll","CredUIReadSSOCredA",2},{"credui.dll","CredUIReadSSOCredW",2},{"credui.dll","CredUIStoreSSOCredA",4,0,0,8},{"credui.dll","CredUIStoreSSOCredW",4,0,0,8},
-        {"wsnmp32.dll","SnmpStartup",5},{"wsnmp32.dll","SnmpCleanup",0},{"wsnmp32.dll","SnmpOpen",2,0,0,2},{"wsnmp32.dll","SnmpSetTranslateMode",1,0,0,1},{"wsnmp32.dll","SnmpSetRetransmitMode",1,0,0,1},
+        // mspatcha.dll（patchapi.h）：PA19 修補套用、測試與簽章（mspatcha_apply.inc）。
+        {"mspatcha.dll","ApplyPatchToFileA",4,0,0,0x8},{"mspatcha.dll","ApplyPatchToFileW",4,0,0,0x8},{"mspatcha.dll","ApplyPatchToFileExA",6,0,0,0x8},
+        {"mspatcha.dll","ApplyPatchToFileExW",6,0,0,0x8},{"mspatcha.dll","ApplyPatchToFileByHandles",4,0,0,0x8},{"mspatcha.dll","ApplyPatchToFileByHandlesEx",6,0,0,0x8},
+        {"mspatcha.dll","ApplyPatchToFileByBuffers",11,0,0,0x12a},{"mspatcha.dll","TestApplyPatchToFileA",3,0,0,0x4},{"mspatcha.dll","TestApplyPatchToFileW",3,0,0,0x4},
+        {"mspatcha.dll","TestApplyPatchToFileByHandles",3,0,0,0x4},{"mspatcha.dll","TestApplyPatchToFileByBuffers",6,0,0,0x2a},
+        {"mspatcha.dll","GetFilePatchSignatureA",9,0,0,0xaa},{"mspatcha.dll","GetFilePatchSignatureW",9,0,0,0xaa},{"mspatcha.dll","GetFilePatchSignatureByHandle",9,0,0,0xaa},
+        {"mspatcha.dll","GetFilePatchSignatureByBuffer",10,0,0,0x156},
         {"setupapi.dll","DriverStoreAddDriverPackageA",6,0,0,8},{"setupapi.dll","DriverStoreAddDriverPackageW",6,0,0,8},{"setupapi.dll","DriverStoreDeleteDriverPackageA",3},{"setupapi.dll","DriverStoreDeleteDriverPackageW",3},
         {"setupapi.dll","DriverStoreFindDriverPackageA",7,0,0,8},{"setupapi.dll","DriverStoreFindDriverPackageW",7,0,0,8},
         {"setupapi.dll","SetupDiCreateDeviceInterfaceA",6,0,0,0x10},{"setupapi.dll","SetupDiCreateDeviceInterfaceW",6,0,0,0x10},{"setupapi.dll","SetupDiCreateDeviceInterfaceRegKeyA",6,0,0,0xc},{"setupapi.dll","SetupDiCreateDeviceInterfaceRegKeyW",6,0,0,0xc},
@@ -174,6 +214,9 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"mapi32.dll","MAPIReadMail",6,0,0,0x1a},{"mapi32.dll","MAPIFindNext",7,0,0,0x32},{"mapi32.dll","MAPIDeleteMail",5,0,0,0x1a},{"mapi32.dll","MAPIAddress",11,0,0,0x1aa},
         {"mapi32.dll","MAPIDetails",5,0,0,0x1a},{"mapi32.dll","MAPIResolveName",6,0,0,0x1a},{"mapi32.dll","MAPISendMailW",5,0,0,0x1a},{"mapi32.dll","MAPISendMail",5,0,0,0x1a},
         {"mapi32.dll","cmc_query_configuration",4,0,0,3},{"mapi32.dll","FGetComponentPath",5,0,0,0x18},
+        {"mapi32.dll","cmc_logon",9,0,0,0x70},{"mapi32.dll","cmc_logoff",4,0,0,0x7},{"mapi32.dll","cmc_send",5,0,0,0xd},{"mapi32.dll","cmc_send_documents",8,0,0,0x88},
+        {"mapi32.dll","cmc_act_on",6,0,0,0x1d},{"mapi32.dll","cmc_list",8,0,0,0x25},{"mapi32.dll","cmc_read",6,0,0,0x15},{"mapi32.dll","cmc_look_up",7,0,0,0xd},
+        {"mapi32.dll","ScMAPIXFromCMC",4,0,0,0x3},{"mapi32.dll","ScMAPIXFromSMAPI",4,0,0,0x2},
         {"wsdapi.dll","WSDXMLAddChild",2},{"wsdapi.dll","WSDXMLAddSibling",2},{"wsdapi.dll","WSDXMLBuildAnyForSingleElement",3},{"wsdapi.dll","WSDXMLCleanupElement",1},{"wsdapi.dll","WSDXMLGetValueFromAny",4},
         {"ntdll.dll","NtOpenIoCompletion",3,0,0,2},{"ntdll.dll","ZwOpenIoCompletion",3,0,0,2},{"ntdll.dll","NtQuerySystemEnvironmentValue",4,0,0,4},{"ntdll.dll","ZwQuerySystemEnvironmentValue",4,0,0,4},
         {"ntdll.dll","NtQuerySystemEnvironmentValueEx",5},{"ntdll.dll","ZwQuerySystemEnvironmentValueEx",5},{"ntdll.dll","NtSetDebugFilterState",3,0,0,7},{"ntdll.dll","ZwSetDebugFilterState",3,0,0,7},
@@ -182,30 +225,44 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"ntdll.dll","NtTraceControl",6,0,0,0x35},{"ntdll.dll","ZwTraceControl",6,0,0,0x35},{"ntdll.dll","NtCreateLowBoxToken",9,0,0,0xa4},{"ntdll.dll","ZwCreateLowBoxToken",9,0,0,0xa4},
         {"ntdll.dll","RtlSetUserValueHeap",4,0,0,2},{"ntdll.dll","RtlGetUserInfoHeap",5,0,0,2},{"ntdll.dll","RtlSetUserFlagsHeap",5,0,0,0x1a},
         {"crypt32.dll","CryptFindCertificateKeyProvInfo",3,0,0,2},
-        {"slc.dll","SLOpen",1},{"slc.dll","SLClose",1},{"slc.dll","SLGetLicensingStatusInformation",6},{"slc.dll","SLGetWindowsInformation",4},{"slc.dll","SLGetWindowsInformationDWORD",2},
+        {"slc.dll","SLOpen",1},{"slc.dll","SLClose",1},{"slc.dll","SLGetLicensingStatusInformation",6},{"slc.dll","SLGetWindowsInformation",4},{"slc.dll","SLGetWindowsInformationDWORD",2},{"slc.dll","SLGetInstalledSAMLicenseApplications",2},{"slc.dll","SLGetSAMLicense",3},
+        {"slc.dll","SLInstallSAMLicense",3,0,0,0x2},{"slc.dll","SLUninstallSAMLicense",1},{"slc.dll","SLIsGenuineLocal",3},
+        {"sppc.dll","SLGetGenuineInformation",5},{"sppc.dll","SLSetGenuineInformation",5,0,0,0xc},{"sppc.dll","SLIsGenuineLocalEx",3},
         {"sppc.dll","SLOpen",1},{"sppc.dll","SLClose",1},{"sppc.dll","SLGetLicensingStatusInformation",6},{"sppc.dll","SLPersistApplicationPolicies",3,0,0,4},
         {"winsta.dll","WinStationRegisterConsoleNotification",3,0,0,4},{"winsta.dll","WinStationUnRegisterConsoleNotification",2},
         {"winspool.drv","PerfOpen",1},{"winspool.drv","PerfClose",0},{"winspool.drv","PerfCollect",4},{"winspool.drv","StartDocDlgA",2},{"winspool.drv","StartDocDlgW",2},
         {"compstui.dll","CommonPropertySheetUIA",4},{"compstui.dll","CommonPropertySheetUIW",4},{"compstui.dll","GetCPSUIUserData",1},{"compstui.dll","SetCPSUIUserData",2},
         {"ninput.dll","CreateInteractionContext",1},{"ninput.dll","DestroyInteractionContext",1},{"ninput.dll","SetPropertyInteractionContext",3,0,0,6},{"ninput.dll","GetPropertyInteractionContext",3,0,0,2},
         {"ninput.dll","RegisterOutputCallbackInteractionContext",3},{"ninput.dll","SetInteractionConfigurationInteractionContext",3,0,0,2},{"ninput.dll","GetInteractionConfigurationInteractionContext",3,0,0,2},
+        {"ninput.dll","RegisterOutputCallbackInteractionContext2",3},{"ninput.dll","ResetInteractionContext",1},{"ninput.dll","StopInteractionContext",1},
+        {"ninput.dll","GetStateInteractionContext",3},{"ninput.dll","AddPointerInteractionContext",2,0,0,2},{"ninput.dll","RemovePointerInteractionContext",2,0,0,2},
+        {"ninput.dll","ProcessPointerFramesInteractionContext",4,0,0,6},{"ninput.dll","BufferPointerPacketsInteractionContext",3,0,0,2},
+        {"ninput.dll","ProcessBufferedPacketsInteractionContext",1},{"ninput.dll","ProcessInertiaInteractionContext",1},
+        {"ninput.dll","SetInertiaParameterInteractionContext",3,0,0,6},{"ninput.dll","GetInertiaParameterInteractionContext",3,0,0,2},
+        {"ninput.dll","SetCrossSlideParametersInteractionContext",3,0,0,2},{"ninput.dll","GetCrossSlideParameterInteractionContext",3,0,0,2},
+        {"ninput.dll","SetTapParameterInteractionContext",3,0,0,6},{"ninput.dll","GetTapParameterInteractionContext",3,0,0,2},
+        {"ninput.dll","SetHoldParameterInteractionContext",3,0,0,6},{"ninput.dll","GetHoldParameterInteractionContext",3,0,0,2},
+        {"ninput.dll","SetTranslationParameterInteractionContext",3,0,0,6},{"ninput.dll","GetTranslationParameterInteractionContext",3,0,0,2},
+        {"ninput.dll","SetMouseWheelParameterInteractionContext",3,0,0,6},{"ninput.dll","GetMouseWheelParameterInteractionContext",3,0,0,2},
+        {"ninput.dll","SetPivotInteractionContext",4,0,0,0xe},
         {"ntdsapi.dll","DsBindA",3},{"ntdsapi.dll","DsBindW",3},{"ntdsapi.dll","DsCrackNamesA",7,0,0,0x1e},{"ntdsapi.dll","DsCrackNamesW",7,0,0,0x1e},{"ntdsapi.dll","DsServerRegisterSpnA",3,0,0,1},{"ntdsapi.dll","DsServerRegisterSpnW",3,0,0,1},
         {"fusion.dll","GetCachePath",3,0,0,1},{"fusion.dll","InitializeFusion",0},{"fusion.dll","ClearDownloadCache",0},
-        {"msctf.dll","SetInputScope",2,0,0,3},{"msctf.dll","SetInputScopes",7,0,0,0x15},{"msctf.dll","TF_InitMlngInfo",0},{"msctf.dll","TF_InvalidAssemblyListCacheIfExist",0},
-        {"query.dll","CIState",3},{"query.dll","LoadIFilter",3},{"query.dll","LocateCatalogsA",6,0,0,2},{"query.dll","LocateCatalogsW",6,0,0,2},
-        {"schannel.dll","SslEmptyCacheA",2,0,0,2},{"schannel.dll","SslEmptyCacheW",2,0,0,2},{"propsys.dll","PSRefreshPropertySchema",0},
+        {"msctf.dll","SetInputScope",2,0,0,3},{"msctf.dll","SetInputScopes",7,0,0,0x15},{"msctf.dll","SetInputScopeXML",2},{"msctf.dll","TF_InitMlngInfo",0},{"msctf.dll","TF_InvalidAssemblyListCacheIfExist",0},
+        {"query.dll","CIState",3},{"query.dll","LoadIFilter",3},{"query.dll","BindIFilterFromStorage",3},{"query.dll","BindIFilterFromStream",3},{"query.dll","LocateCatalogsA",6,0,0,2},{"query.dll","LocateCatalogsW",6,0,0,2},
+        {"schannel.dll","SslEmptyCacheA",2,0,0,2},{"schannel.dll","SslEmptyCacheW",2,0,0,2},{"schannel.dll","SslGenerateRandomBits",2,0,0,2},{"schannel.dll","SslGetMaximumKeySize",1,0,0,1},
+        {"schannel.dll","SslCrackCertificate",4,0,0,6},{"schannel.dll","SslFreeCertificate",1},
         {"hlink.dll","HlinkIsShortcut",1},{"hlink.dll","HlinkTranslateURL",3,0,0,2},{"hlink.dll","HlinkGetSpecialReference",2,0,0,1},
         {"cryptdlg.dll","GetFriendlyNameOfCertA",3,0,0,4},{"cryptdlg.dll","GetFriendlyNameOfCertW",3,0,0,4},
-        {"ieframe.dll","SetQueryNetSessionCount",1,0,0,1},{"shdocvw.dll","SetQueryNetSessionCount",1,0,0,1},{"ieframe.dll","IEGetWriteableHKCU",1},{"ieframe.dll","IERefreshElevationPolicy",0},
+        {"ieframe.dll","SetQueryNetSessionCount",1,0,0,1},{"shdocvw.dll","SetQueryNetSessionCount",1,0,0,1},{"shdocvw.dll","SoftwareUpdateMessageBox",4,0,0,4},{"shdocvw.dll","DoPrivacyDlg",4,0,0,8},{"ieframe.dll","IEGetWriteableHKCU",1},{"ieframe.dll","IERefreshElevationPolicy",0},
         {"inetcomm.dll","MimeOleSetCompatMode",1,0,0,1},
-        {"mstask.dll","NetrJobEnum",5,0,0,4},
+        {"mstask.dll","NetrJobEnum",5,0,0,4},{"mstask.dll","GetNetScheduleAccountInformation",3,0,0,2},{"mstask.dll","SetNetScheduleAccountInformation",3},
         {"mpr.dll","WNetSetConnectionA",3,0,0,2},{"mpr.dll","WNetSetConnectionW",3,0,0,2},{"mpr.dll","WNetDisconnectDialog",2,0,0,2},
         {"mpr.dll","WNetConnectionDialog1A",1},{"mpr.dll","WNetConnectionDialog1W",1},{"mpr.dll","WNetDisconnectDialog1A",1},{"mpr.dll","WNetDisconnectDialog1W",1},
         {"ctl3d32.dll","Ctl3dGetVer",0},{"ctl3d32.dll","Ctl3dSubclassDlg",2,0,0,2},{"ctl3d32.dll","Ctl3dSubclassCtl",1},{"ctl3d32.dll","Ctl3dCtlColor",2,0,0,2},{"ctl3d32.dll","Ctl3dEnabled",0},{"ctl3d32.dll","Ctl3dColorChange",0},
         {"ctl3d32.dll","Ctl3dRegister",1},
         {"ctl3d32.dll","Ctl3dUnregister",1},{"ctl3d32.dll","Ctl3dAutoSubclass",1},{"ctl3d32.dll","Ctl3dDlgProc",4,0,0,2},{"ctl3d32.dll","Ctl3dCtlColorEx",3,0,0,1},{"ctl3d32.dll","Ctl3dDlgFramePaint",4,0,0,2},{"ctl3d32.dll","Ctl3dSubclassDlgEx",2,0,0,2},
         {"ctl3d32.dll","Ctl3dWinIniChange",0},{"ctl3d32.dll","Ctl3dIsAutoSubclass",0},{"ctl3d32.dll","Ctl3dUnAutoSubclass",0},{"ctl3d32.dll","Ctl3dSubclassCtlEx",2,0,0,2},{"ctl3d32.dll","Ctl3dUnsubclassCtl",1},{"ctl3d32.dll","Ctl3dAutoSubclassEx",2,0,0,2},
-        {"wintrust.dll","SoftpubDllRegisterServer",0},{"wintrust.dll","SoftpubDllUnregisterServer",0},{"wintrust.dll","mscat32DllRegisterServer",0},
+        {"wintrust.dll","mscat32DllRegisterServer",0},
         {"wintrust.dll","mscat32DllUnregisterServer",0},{"wintrust.dll","mssip32DllRegisterServer",0},{"wintrust.dll","mssip32DllUnregisterServer",0},
         {"combase.dll","RoReportUnhandledError",1},{"combase.dll","RoGetServerActivatableClasses",3},
         {"win32u.dll","NtGdiSetLayout",3,0,0,6},
@@ -214,13 +271,15 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"wnaspi32.dll","GetASPI32SupportInfo",0,0,0,0,true},{"wnaspi32.dll","SendASPI32Command",1,0,0,0,true},{"wnaspi32.dll","GetASPI32DLLVersion",0,0,0,0,true},
         {"wnaspi32.dll","TranslateASPI32Address",2,0,0,0,true},{"wnaspi32.dll","GetASPI32Buffer",1,0,0,0,true},{"wnaspi32.dll","FreeASPI32Buffer",1,0,0,0,true},
         {"ctapi32.dll","CT_init",2,0,0,3},{"ctapi32.dll","CT_data",7,0,0,9},{"ctapi32.dll","CT_close",1,0,0,1},
-        {"authz.dll","AuthzInitializeResourceManager",6,0,0,1},{"authz.dll","AuthzFreeResourceManager",1},{"authz.dll","AuthzFreeContext",1},
-        {"authz.dll","AuthzInitializeContextFromToken",7,1U<<4,0,1},{"authz.dll","AuthzInitializeContextFromSid",7,1U<<4,0,1},{"authz.dll","AuthzAccessCheck",9,0,0,0x41},
         {"httpapi.dll","HttpInitialize",3},{"httpapi.dll","HttpTerminate",2},{"httpapi.dll","HttpCreateHttpHandle",2},{"httpapi.dll","HttpCreateRequestQueue",5},{"httpapi.dll","HttpCloseRequestQueue",1},
         {"httpapi.dll","HttpCreateServerSession",3},{"httpapi.dll","HttpCloseServerSession",1,1U<<0},{"httpapi.dll","HttpCreateUrlGroup",3,1U<<0},{"httpapi.dll","HttpCloseUrlGroup",1,1U<<0},{"httpapi.dll","HttpSetServerSessionProperty",4,1U<<0},
         {"httpapi.dll","HttpSetUrlGroupProperty",4,1U<<0},{"httpapi.dll","HttpSetRequestQueueProperty",6},{"httpapi.dll","HttpAddUrl",3},{"httpapi.dll","HttpAddUrlToUrlGroup",4,(1U<<0)|(1U<<2)},{"httpapi.dll","HttpRemoveUrl",2},
         {"httpapi.dll","HttpRemoveUrlFromUrlGroup",3,1U<<0},{"httpapi.dll","HttpReceiveHttpRequest",7,1U<<1},{"httpapi.dll","HttpReceiveRequestEntityBody",7,1U<<1},{"httpapi.dll","HttpSendHttpResponse",10,1U<<1},{"httpapi.dll","HttpSendResponseEntityBody",10,1U<<1},
         {"httpapi.dll","HttpQueryServiceConfiguration",8},{"httpapi.dll","HttpDeleteServiceConfiguration",5},{"httpapi.dll","HttpSetServiceConfiguration",5},
+        {"httpapi.dll","HttpQueryServerSessionProperty",5,1U<<0},{"httpapi.dll","HttpQueryUrlGroupProperty",5,1U<<0},{"httpapi.dll","HttpQueryRequestQueueProperty",7},
+        {"httpapi.dll","HttpAddFragmentToCache",5},{"httpapi.dll","HttpReadFragmentFromCache",7},{"httpapi.dll","HttpFlushResponseCache",4},
+        {"httpapi.dll","HttpCancelHttpRequest",3,1U<<1},{"httpapi.dll","HttpReceiveClientCertificate",7,1U<<1},{"httpapi.dll","HttpWaitForDisconnect",3,1U<<1},
+        {"httpapi.dll","HttpShutdownRequestQueue",1},{"httpapi.dll","HttpWaitForDemandStart",2},
         {"spoolss.dll","InitializeRouter",0},{"spoolss.dll","IsLocalCall",0},{"spoolss.dll","SplIsUpgrade",0},{"spoolss.dll","SpoolerHasInitialized",0},
         {"spoolss.dll","WaitForSpoolerInitialization",0},{"spoolss.dll","ImpersonatePrinterClient",1},{"spoolss.dll","RevertToPrinterSelf",0},
         {"apphelp.dll","ApphelpCheckShellObject",3,0,0,2},{"apphelp.dll","ApphelpCheckInstallShieldPackage",2},{"apphelp.dll","ApphelpCheckMsiPackage",2},{"apphelp.dll","ShimFlushCache",4,0,0,8},
@@ -236,21 +295,21 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"kernel32.dll","SetTimerQueueTimer",6,0,0,0x38},{"kernel32.dll","SetMessageWaitingIndicator",2,0,0,2},{"kernel32.dll","CancelDeviceWakeupRequest",1},
         {"shell32.dll","SHInvokePrinterCommandA",5,0,0,0x12},{"shell32.dll","SHInvokePrinterCommandW",5,0,0,0x12},
         {"netapi32.dll","NetDfsAdd",5,0,0,0x10},{"netapi32.dll","NetDfsRemove",3},{"netapi32.dll","NetDfsEnum",6,0,0,6},{"netapi32.dll","NetDfsGetInfo",5,0,0,8},
-        {"netapi32.dll","NetDfsSetInfo",5,0,0,8},{"netapi32.dll","NetDfsMove",3,0,0,4},{"netapi32.dll","NetEnumerateTrustedDomains",2},{"netapi32.dll","NetRemoteComputerSupports",3,0,0,2},
+        {"netapi32.dll","NetDfsSetInfo",5,0,0,8},{"netapi32.dll","NetDfsMove",3,0,0,4},{"netapi32.dll","NetDfsRename",2},{"netapi32.dll","NetEnumerateTrustedDomains",2},{"netapi32.dll","NetRemoteComputerSupports",3,0,0,2},
         {"setupapi.dll","pSetupStringFromGuid",3,0,0,4},{"setupapi.dll","pSetupGuidFromString",2},{"setupapi.dll","pSetupIsGuidNull",1},{"setupapi.dll","pSetupMakeSurePathExists",1},
         {"setupapi.dll","SetupDiMoveDuplicateDevice",2},{"user32.dll","EndTask",3,0,0,6},{"user32.dll","GetMenuIndex",2},
         {"rpcrt4.dll","RpcMgmtEnableIdleCleanup",0},{"rpcrt4.dll","RpcMgmtSetCancelTimeout",1,0,0,1},{"rpcrt4.dll","RpcMgmtSetServerStackSize",1,0,0,1},{"rpcrt4.dll","RpcMgmtSetAuthorizationFn",1},
         {"rpcrt4.dll","RpcSsDontSerializeContext",0},{"rpcrt4.dll","RpcErrorStartEnumeration",1},{"rpcrt4.dll","RpcErrorGetNextRecord",3,0,0,2},{"rpcrt4.dll","RpcErrorEndEnumeration",1},
         {"rpcrt4.dll","RpcErrorLoadErrorInfo",3,0,0,2},{"rpcrt4.dll","RpcErrorSaveErrorInfo",3},
-        {"webservices.dll","WsDecodeUrl",5,0,0,2},{"webservices.dll","WsEncodeUrl",5,0,0,2},
+        {"rpcrt4.dll","RpcErrorAddRecord",1},{"rpcrt4.dll","RpcErrorClearInformation",0},{"rpcrt4.dll","RpcErrorGetNumberOfRecords",2},{"rpcrt4.dll","RpcErrorResetEnumeration",1},
         {"mscoree.dll","ND_RU1",2},{"mscoree.dll","ND_RI2",2},{"mscoree.dll","ND_RI4",2},{"mscoree.dll","ND_RI8",2},{"mscoree.dll","ND_WU1",3},{"mscoree.dll","ND_WI2",3},{"mscoree.dll","ND_WI4",3},
         {"mscoree.dll","ND_WI8",3,4},{"mscoree.dll","ND_CopyObjDst",4},{"mscoree.dll","ND_CopyObjSrc",4},
         {"mscoree.dll","CLRCreateInstance",3},{"mscoree.dll","ClrCreateManagedInstance",3},{"mscoree.dll","CorBindToCurrentRuntime",4},{"mscoree.dll","CorBindToRuntimeEx",6},{"mscoree.dll","CorBindToRuntimeHost",8},
         {"mscoree.dll","GetCORSystemDirectory",3},{"mscoree.dll","GetCORVersion",3},{"mscoree.dll","GetRequestedRuntimeVersion",4},{"mscoree.dll","GetRequestedRuntimeInfo",11},{"mscoree.dll","GetVersionFromProcess",4},
         {"mscoree.dll","LoadLibraryShim",4},{"mscoree.dll","CorExitProcess",1},{"mscoree.dll","CoInitializeCor",1},{"mscoree.dll","CoEEShutDownCOM",0},{"mscoree.dll","_CorImageUnloading",1},
         {"win32u.dll","NtUserAlterWindowStyle",3,0,0,6},{"win32u.dll","NtUserQueryWindow",2,0,0,2},{"win32u.dll","NtUserRegisterTouchPadCapable",1,0,0,1},
-        {"win32u.dll","NtUserEnableMouseInPointerForThread",0},{"win32u.dll","NtUserModifyUserStartupInfoFlags",2,0,0,3},
-        {"imagehlp.dll","BindImage",3},{"imagehlp.dll","BindImageEx",5,0,0,1},{"imagehlp.dll","GetImageConfigInformation",2},
+        {"win32u.dll","NtUserModifyUserStartupInfoFlags",2,0,0,3},
+        {"imagehlp.dll","BindImage",3},{"imagehlp.dll","BindImageEx",5,0,0,1},{"imagehlp.dll","GetImageConfigInformation",2},{"imagehlp.dll","SetImageConfigInformation",2},
         {"cabinet.dll","CreateCompressor",3,0,0,1},{"cabinet.dll","CreateDecompressor",3,0,0,1},{"cabinet.dll","Compress",6},{"cabinet.dll","Decompress",6},{"cabinet.dll","CloseCompressor",1},{"cabinet.dll","CloseDecompressor",1},
         {"cabinet.dll","ResetCompressor",1},{"cabinet.dll","ResetDecompressor",1},{"cabinet.dll","SetCompressorInformation",4,0,0,2},{"cabinet.dll","QueryCompressorInformation",4,0,0,2},
         {"cabinet.dll","SetDecompressorInformation",4,0,0,2},{"cabinet.dll","QueryDecompressorInformation",4,0,0,2},
@@ -258,13 +317,13 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"wow32.dll","WOWGetDescriptor",2},{"wow32.dll","WOWCallback16",2},{"wow32.dll","WOWCallback16Ex",5},{"wow32.dll","WOWDirectedYield16",1},{"wow32.dll","WOWGetVDMPointer",3},{"wow32.dll","WOWGetVDMPointerFix",3},{"wow32.dll","WOWGetVDMPointerUnfix",1},{"wow32.dll","WOWGlobalAlloc16",2},{"wow32.dll","WOWGlobalAllocLock16",3},{"wow32.dll","WOWGlobalFree16",1},{"wow32.dll","WOWGlobalLock16",1},{"wow32.dll","WOWGlobalLockSize16",2},{"wow32.dll","WOWGlobalUnlock16",1},{"wow32.dll","WOWGlobalUnlockFree16",1},{"wow32.dll","WOWHandle16",2},{"wow32.dll","WOWHandle32",2},{"wow32.dll","WOWYield16",0},
         {"shlwapi.dll","StopWatchMode",0},{"shlwapi.dll","StopWatchFlush",0},{"shlwapi.dll","StopWatchA",5},{"shlwapi.dll","StopWatchW",5},{"shlwapi.dll","StopWatch_TimerHandler",4},{"shlwapi.dll","StopWatch_MarkFrameStart",1},{"shlwapi.dll","StopWatch_MarkJavaStop",3},{"shlwapi.dll","StopWatch_SetMsgLastLocation",1},{"shlwapi.dll","SHQueueUserWorkItem",7},{"shlwapi.dll","SHSetTimerQueueTimer",7},{"shlwapi.dll","SHGetMachineInfo",1},{"shlwapi.dll","SHFlushSFCacheWrap",0},
         {"loadperf.dll","LoadPerfCounterTextStringsA",2,0,0,2},{"loadperf.dll","LoadPerfCounterTextStringsW",2,0,0,2},{"loadperf.dll","UnloadPerfCounterTextStringsA",2,0,0,2},{"loadperf.dll","UnloadPerfCounterTextStringsW",2,0,0,2},
-        {"loadperf.dll","InstallPerfDllA",3},{"loadperf.dll","InstallPerfDllW",3},{"shell32.dll","SHFlushSFCache",0},
+        {"loadperf.dll","InstallPerfDllA",3},{"loadperf.dll","InstallPerfDllW",3},{"loadperf.dll","UpdatePerfNameFilesA",4},{"loadperf.dll","UpdatePerfNameFilesW",4},
+        {"loadperf.dll","SetServiceAsTrustedA",2},{"loadperf.dll","SetServiceAsTrustedW",2},{"loadperf.dll","BackupPerfRegistryToFileW",2},{"loadperf.dll","RestorePerfRegistryFromFileW",2},{"shell32.dll","SHFlushSFCache",0},
         {"combase.dll","RoFailFastWithErrorContext",1,0,0,1},{"combase.dll","RoFailFastWithErrorContextInternal2",3,0,0,3},
         {"setupapi.dll","SetupDiChangeState",2},{"setupapi.dll","SetupDiUnremoveDevice",2},{"setupapi.dll","SetupDiSelectDevice",2},{"setupapi.dll","SetupDiSelectOEMDrv",3},{"setupapi.dll","SetupDiAskForOEMDisk",2},{"setupapi.dll","SetupSetPlatformPathOverrideA",1},{"setupapi.dll","SetupSetPlatformPathOverrideW",1},{"setupapi.dll","CM_Register_Device_InterfaceA",6},{"setupapi.dll","CM_Register_Device_InterfaceW",6},{"setupapi.dll","CM_Register_Device_Interface_ExA",7},{"setupapi.dll","CM_Register_Device_Interface_ExW",7},{"setupapi.dll","CM_Unregister_Device_InterfaceA",2},{"setupapi.dll","CM_Unregister_Device_InterfaceW",2},{"setupapi.dll","CM_Unregister_Device_Interface_ExA",3},{"setupapi.dll","CM_Unregister_Device_Interface_ExW",3},{"setupapi.dll","CM_Uninstall_DevNode",2},{"setupapi.dll","CM_Uninstall_DevNode_Ex",3},
-        {"setupapi.dll","SetupDiGetDeviceInterfaceAlias",4},{"setupapi.dll","SetupDiGetClassDevPropertySheetsA",6,0,0,0x28},{"setupapi.dll","SetupDiGetClassDevPropertySheetsW",6,0,0,0x28},
+        {"setupapi.dll","SetupDiGetDeviceInterfaceAlias",4},{"setupapi.dll","SetupDiGetClassImageList",1},{"setupapi.dll","SetupDiGetClassImageListExA",3},{"setupapi.dll","SetupDiGetClassImageListExW",3},{"setupapi.dll","SetupDiGetClassImageIndex",3},{"setupapi.dll","SetupDiDestroyClassImageList",1},{"setupapi.dll","SetupDiGetClassBitmapIndex",2},{"setupapi.dll","SetupDiLoadClassIcon",3},{"setupapi.dll","SetupDiDrawMiniIcon",4,0,0x2,0xc},{"setupapi.dll","SetupDiCancelDriverInfoSearch",1},{"setupapi.dll","SetupDiGetWizardPage",5,0,0,0x18},{"internal-setup-wizard","PageProc",4,0,0,0x2},{"internal-setup-wizard","PageCallback",3,0,0,0x2},{"setupapi.dll","SetupDiGetClassDevPropertySheetsA",6,0,0,0x28},{"setupapi.dll","SetupDiGetClassDevPropertySheetsW",6,0,0,0x28},
         {"setupapi.dll","SetupDiInstallClassExA",7,0,0,4},{"setupapi.dll","SetupDiInstallClassExW",7,0,0,4},
         {"oledlg.dll","OleUIInsertObjectA",1},{"oledlg.dll","OleUIInsertObjectW",1},{"oledlg.dll","OleUIPasteSpecialA",1},{"oledlg.dll","OleUIPasteSpecialW",1},{"oledlg.dll","OleUIEditLinksA",1},{"oledlg.dll","OleUIEditLinksW",1},{"oledlg.dll","OleUIChangeIconA",1},{"oledlg.dll","OleUIChangeIconW",1},{"oledlg.dll","OleUIConvertA",1},{"oledlg.dll","OleUIConvertW",1},{"oledlg.dll","OleUIObjectPropertiesA",1},{"oledlg.dll","OleUIObjectPropertiesW",1},{"oledlg.dll","OleUIChangeSourceA",1},{"oledlg.dll","OleUIChangeSourceW",1},{"oledlg.dll","OleUICanConvertOrActivateAs",3,0,0,6},
-        {"avicap32.dll","capGetDriverDescriptionA",5,0,0,0x15},{"avicap32.dll","capGetDriverDescriptionW",5,0,0,0x15},
         {"msports.dll","ComDBOpen",1},{"msports.dll","ComDBClose",1},{"msports.dll","ComDBGetCurrentPortUsage",5},{"msports.dll","ComDBClaimNextFreePort",2},{"msports.dll","ComDBClaimPort",4},{"msports.dll","ComDBReleasePort",2},{"msports.dll","ComDBResizeDatabase",2},
         {"xolehlp.dll","DtcGetTransactionManager",7,0,0,0x18,true},{"xolehlp.dll","DtcGetTransactionManagerC",7,0,0,0x18,true},{"xolehlp.dll","DtcGetTransactionManagerExA",6,0,0,8,true},{"xolehlp.dll","DtcGetTransactionManagerExW",6,0,0,8,true},
         {"iphlpapi.dll","EnableRouter",2},{"iphlpapi.dll","UnenableRouter",2},{"netapi32.dll","I_BrowserQueryEmulatedDomains",3},{"netapi32.dll","I_BrowserSetNetlogonState",4,0,0,8},
@@ -273,8 +332,7 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"dnsapi.dll","DnsRecordTypeForName",2,0,0,2},{"dnsapi.dll","DnsNameCompareEx_A",3,0,0,4},{"dnsapi.dll","DnsNameCompareEx_W",3,0,0,4},{"dnsapi.dll","DnsNameCompareEx_UTF8",3,0,0,4},
         {"bluetoothapis.dll","BluetoothRegisterForAuthentication",4},{"bluetoothapis.dll","BluetoothSendAuthenticationResponse",3},{"bluetoothapis.dll","BluetoothUpdateDeviceRecord",1},
         {"bluetoothapis.dll","BluetoothSetServiceState",4,0,0,8},{"bluetoothapis.dll","BluetoothEnumerateInstalledServices",4},{"bluetoothapis.dll","BluetoothIsVersionAvailable",2,0,0,3},
-        {"bluetoothapis.dll","BluetoothSetLocalServiceInfo",4,0,0,4},{"bluetoothapis.dll","BluetoothGATTBeginReliableWrite",3,0,0,4},
-        {"webservices.dll","WsCreateWriter",4,0,0,0x2},{"webservices.dll","WsFreeWriter",1},{"webservices.dll","WsSetOutput",6,0,0,0x10},{"webservices.dll","WsFlushWriter",4,0,0,0x2},{"webservices.dll","WsGetWriterProperty",5,0,0,0xa},{"webservices.dll","WsWriteStartElement",5},{"webservices.dll","WsWriteEndStartElement",2},{"webservices.dll","WsWriteEndElement",2},{"webservices.dll","WsWriteXmlnsAttribute",5,0,0,0x8},{"webservices.dll","WsWriteStartAttribute",6,0,0,0x10},{"webservices.dll","WsWriteEndAttribute",2},{"webservices.dll","WsWriteStartCData",2},{"webservices.dll","WsWriteEndCData",2},{"webservices.dll","WsWriteChars",4,0,0,0x4},{"webservices.dll","WsWriteCharsUtf8",4,0,0,0x4},{"webservices.dll","WsWriteBytes",4,0,0,0x4},{"webservices.dll","WsWriteText",3},{"webservices.dll","WsWriteQualifiedName",5},
+        {"bluetoothapis.dll","BluetoothSetLocalServiceInfo",4,0,0,4},
         {"clusapi.dll","AddClusterResourceDependency",2},{"clusapi.dll","AddClusterResourceNode",2},{"clusapi.dll","BackupClusterDatabase",2},{"clusapi.dll","CanResourceBeDependent",2},{"clusapi.dll","ChangeClusterResourceGroup",2},{"clusapi.dll","CloseClusterGroup",1},
         {"clusapi.dll","CloseClusterNetInterface",1},{"clusapi.dll","CloseClusterNetwork",1},{"clusapi.dll","CloseClusterNode",1},{"clusapi.dll","CloseClusterNotifyPort",1},{"clusapi.dll","CloseClusterResource",1},{"clusapi.dll","ClusterControl",8},
         {"clusapi.dll","ClusterGetEnumCount",1},{"clusapi.dll","ClusterGroupCloseEnum",1},{"clusapi.dll","ClusterGroupControl",8},{"clusapi.dll","ClusterGroupEnum",5},{"clusapi.dll","ClusterGroupGetEnumCount",1},{"clusapi.dll","ClusterGroupOpenEnum",2},
@@ -322,6 +380,11 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"mprapi.dll","MprAdminMIBEntryGet",7},{"mprapi.dll","MprAdminMIBEntryGetFirst",7},{"mprapi.dll","MprAdminMIBEntryGetNext",7},{"mprapi.dll","MprAdminMIBEntrySet",5},{"mprapi.dll","MprAdminMIBServerConnect",2},
         {"mprapi.dll","MprAdminMIBServerDisconnect",1},{"mprapi.dll","MprAdminPortClearStats",2},{"mprapi.dll","MprAdminPortDisconnect",2},{"mprapi.dll","MprAdminPortEnum",8},{"mprapi.dll","MprAdminPortGetInfo",4},
         {"mprapi.dll","MprAdminPortReset",2},{"mprapi.dll","MprAdminRegisterConnectionNotification",2},{"mprapi.dll","MprAdminSendUserMessage",3},{"mprapi.dll","MprAdminServerConnect",2},{"mprapi.dll","MprAdminServerDisconnect",1},
+        {"mprapi.dll","MprAdminEstablishDomainRasServer",3,0,0,0x4},{"mprapi.dll","MprAdminIsDomainRasServer",3},{"mprapi.dll","MprAdminGetPDCServer",3},
+        {"mprapi.dll","MprAdminInterfaceGetCredentials",5},{"mprapi.dll","MprAdminInterfaceSetCredentials",5},
+        {"mprapi.dll","MprAdminUserGetInfo",4,0,0,0x4},{"mprapi.dll","MprAdminUserSetInfo",4,0,0,0x4},{"mprapi.dll","RasAdminUserGetInfo",3},{"mprapi.dll","RasAdminUserSetInfo",3},
+        {"mprapi.dll","MprConfigServerInstall",2,0,0,0x1},{"mprapi.dll","MprSetupIpInIpInterfaceFriendlyNameCreate",2},{"mprapi.dll","MprSetupIpInIpInterfaceFriendlyNameDelete",2},
+        {"mprapi.dll","MprSetupIpInIpInterfaceFriendlyNameEnum",3},{"mprapi.dll","MprSetupIpInIpInterfaceFriendlyNameFree",1},
         {"mprapi.dll","MprAdminServerGetCredentials",3},{"mprapi.dll","MprAdminServerGetInfo",3},{"mprapi.dll","MprAdminServerSetCredentials",3},{"mprapi.dll","MprAdminTransportCreate",8},{"mprapi.dll","MprAdminTransportGetInfo",6},
         {"mprapi.dll","MprAdminTransportSetInfo",6},{"mprapi.dll","MprConfigBufferFree",1},{"mprapi.dll","MprConfigGetFriendlyName",4},{"mprapi.dll","MprConfigGetGuidName",4},{"mprapi.dll","MprConfigInterfaceCreate",4},
         {"mprapi.dll","MprConfigInterfaceDelete",2},{"mprapi.dll","MprConfigInterfaceEnum",7},{"mprapi.dll","MprConfigInterfaceGetHandle",3},{"mprapi.dll","MprConfigInterfaceGetInfo",5},{"mprapi.dll","MprConfigInterfaceSetInfo",4},
@@ -366,11 +429,27 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"rtutils.dll","TraceGetConsoleW",2},{"rtutils.dll","TracePrintfA",3,0,0,0,true},{"rtutils.dll","TracePrintfExA",4,0,0,0,true},{"rtutils.dll","TracePrintfExW",4,0,0,0,true},{"rtutils.dll","TracePrintfW",3,0,0,0,true},
         {"rtutils.dll","TracePutsExA",3},{"rtutils.dll","TracePutsExW",3},{"rtutils.dll","TraceRegisterExA",2},{"rtutils.dll","TraceRegisterExW",2},{"rtutils.dll","TraceVprintfExA",4},
         {"rtutils.dll","TraceVprintfExW",4},
+        {"rtutils.dll","CreateWaitEvent",10},{"rtutils.dll","CreateWaitEventBinding",5},{"rtutils.dll","CreateWaitTimer",4},{"rtutils.dll","RegisterWaitEventBinding",1},
+        {"rtutils.dll","RegisterWaitEventsTimers",2},{"rtutils.dll","DeRegisterWaitEventBinding",1},{"rtutils.dll","DeRegisterWaitEventBindingSelf",1},
+        {"rtutils.dll","DeRegisterWaitEventsTimers",2},{"rtutils.dll","DeRegisterWaitEventsTimersSelf",2},{"rtutils.dll","UpdateWaitTimer",2},
+        {"rtutils.dll","WTFreeEvent",1},{"rtutils.dll","WTFreeTimer",1},{"rtutils.dll","DebugPrintWaitWorkerThreads",1},{"rtutils.dll","QueueWorkItem",3},
+        {"rtutils.dll","SetIoCompletionProc",2},{"internal-rtutils-wait","EventSignaled",2},{"internal-rtutils-wait","TimerFired",2},
         {"oledlg.dll","OleUIUpdateLinksA",4},{"oledlg.dll","OleUIUpdateLinksW",4},
-        {"cabinet.dll","FDICreate",9,0,0,0x80,true},{"cabinet.dll","FDIIsCabinet",3,0,0,0,true},{"cabinet.dll","FDICopy",7,0,0,8,true},{"cabinet.dll","FDIDestroy",1,0,0,0,true},
+        {"cabinet.dll","FDICreate",9,0,0,0x80,true},{"cabinet.dll","FDIIsCabinet",3,0,0,0,true},{"cabinet.dll","FDICopy",7,0,0,8,true},{"cabinet.dll","FDIDestroy",1,0,0,0,true},{"cabinet.dll","FDITruncateCabinet",3,0,0,0x4,true},
         {"amsi.dll","AmsiInitialize",2},{"amsi.dll","AmsiUninitialize",1},{"amsi.dll","AmsiOpenSession",2},{"amsi.dll","AmsiCloseSession",2},{"amsi.dll","AmsiScanBuffer",6,0,0,4},
         {"amsi.dll","AmsiScanString",5},{"amsi.dll","DllGetClassObject",3},{"amsi.dll","DllCanUnloadNow",0},{"amsi.dll","DllRegisterServer",0},{"amsi.dll","DllUnregisterServer",0},
-        {"sfc.dll","SfcIsFileProtected",2},{"sfc.dll","SfcIsKeyProtected",3},{"sfc.dll","SfcGetNextProtectedFile",2},{"sfc.dll","SRSetRestorePointA",2},{"sfc.dll","SRSetRestorePointW",2},{"sfc_os.dll","SfcIsFileProtected",2},{"sfc_os.dll","SfcIsKeyProtected",3},{"sfc_os.dll","SfcGetNextProtectedFile",2},{"sfc_os.dll","SRSetRestorePointA",2},{"sfc_os.dll","SRSetRestorePointW",2},{"sfc.dll","SRSetRestorePoint",2},
+        {"sfc.dll","SfcIsFileProtected",2},{"sfc.dll","SfcIsKeyProtected",3},{"sfc.dll","SfcGetNextProtectedFile",2},{"sfc.dll","SRSetRestorePointA",2},{"sfc.dll","SRSetRestorePointW",2},{"sfc_os.dll","SfcIsFileProtected",2},{"sfc_os.dll","SfcIsKeyProtected",3},{"sfc_os.dll","SfcGetNextProtectedFile",2},{"sfc_os.dll","SRSetRestorePointA",2},{"sfc_os.dll","SRSetRestorePointW",2},{"sfc.dll","SRSetRestorePoint",2},{"sfc.dll","SfpVerifyFile",3,0,0,4},{"sfc_os.dll","SfpVerifyFile",3,0,0,4},
+        {"srclient.dll","SRSetRestorePointA",2},{"srclient.dll","SRSetRestorePointW",2},{"srclient.dll","SRRemoveRestorePoint",1,0,0,1},
+        {"vdmdbg.dll","VDMEnumProcessWOW",2},{"vdmdbg.dll","VDMEnumTaskWOW",3,0,0,1},{"vdmdbg.dll","VDMEnumTaskWOWEx",3,0,0,1},{"vdmdbg.dll","VDMDetectWOW",0},
+        {"vdmdbg.dll","VDMKillWOW",0},{"vdmdbg.dll","VDMStartTaskInWOW",3,0,0,5},{"vdmdbg.dll","VDMTerminateTaskWOW",2,0,0,3},{"vdmdbg.dll","VDMProcessException",1},
+        {"wintypes.dll","RoIsApiContractMajorVersionPresent",3,0,0,2},{"wintypes.dll","RoIsApiContractPresent",4,0,0,6},{"davclnt.dll","DavRegisterAuthCallback",2,0,0,2},{"davclnt.dll","DavUnregisterAuthCallback",1,0,0,1},
+        {"davclnt.dll","NPAddConnection3",5,0,0,0x10},{"davclnt.dll","NPAddConnection",3},{"davclnt.dll","NPCancelConnection",2,0,0,0x2},{"davclnt.dll","NPCloseEnum",1},
+        {"davclnt.dll","NPEnumResource",4},{"davclnt.dll","NPFormatNetworkName",5,0,0,0x18},{"davclnt.dll","NPGetCaps",1,0,0,0x1},{"davclnt.dll","NPGetConnection",3},
+        {"davclnt.dll","NPGetResourceInformation",4},{"davclnt.dll","NPGetResourceParent",3},{"davclnt.dll","NPGetUniversalName",4,0,0,0x2},{"davclnt.dll","NPGetUser",3},
+        {"davclnt.dll","NPOpenEnum",5,0,0,0x7},{"davclnt.dll","DavCancelConnectionsToServer",2,0,0,0x2},{"davclnt.dll","DavGetTheLockOwnerOfTheFile",3},{"davclnt.dll","DavInvalidateCache",1},
+        {"vssapi.dll","IsVolumeSnapshotted",3},{"vssapi.dll","IsVolumeSnapshottedInternal",3},{"vssapi.dll","ShouldBlockRevert",2},{"vssapi.dll","ShouldBlockRevertInternal",2},
+        {"vssapi.dll","VssFreeSnapshotProperties",1},{"vssapi.dll","VssFreeSnapshotPropertiesInternal",1},
+        {"vssapi.dll","GetProviderMgmtInterface",3,0,0x3},{"vssapi.dll","GetProviderMgmtInterfaceInternal",3,0,0x3},{"wofutil.dll","WofIsExternalFile",5},{"wofutil.dll","WofShouldCompressBinaries",2},{"mpr.dll","WNetConnectionDialog",2,0,0,2},
         {"applejuice-pcap-host.dll","ReadCapturePacket",5,0,0,8,true},
         {"applejuice-pcap-host.dll","CloseCaptureFile",1,0,0,0,true},
         {"applejuice-speech-host.dll","SpeechVoiceList",2,0,0,2,true},
@@ -507,6 +586,8 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"setupapi.dll","SetupUninstallOEMInfA",3,0,0,2},{"setupapi.dll","SetupUninstallOEMInfW",3,0,0,2},
         {"setupapi.dll","SetupDiGetDriverInfoDetailA",6,0,0,0x10},{"setupapi.dll","SetupDiGetDriverInfoDetailW",6,0,0,0x10},
         {"newdev.dll","DiUninstallDevice",5,0,0,8},
+        // windows_device_driver_install.inc：在指定裝置安裝驅動、回復備份驅動、更新驅動程式對話框。
+        {"newdev.dll","DiInstallDevice",6,0,0,0x10},{"newdev.dll","DiRollbackDriver",5,0,0,8},{"newdev.dll","DiShowUpdateDevice",5,0,0,8},
         {"newdev.dll","DiInstallDriverA",4,0,0,4},{"newdev.dll","DiInstallDriverW",4,0,0,4},{"newdev.dll","DiUninstallDriverA",4,0,0,4},{"newdev.dll","DiUninstallDriverW",4,0,0,4},
         {"setupapi.dll","SetupDiCallClassInstaller",3,0,0,1},{"setupapi.dll","SetupDiRegisterDeviceInfo",6,0,0,4},{"setupapi.dll","SetupDiRemoveDevice",2},
         CM_SERVICE("CM_Get_DevNode_PropertyW",6,33),
@@ -577,6 +658,8 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         CM_SERVICE("CM_Open_Class_KeyA",6,0x2c),CM_SERVICE("CM_Open_Class_KeyW",6,0x2c),CM_SERVICE("CM_Open_Class_Key_ExA",7,0x2c),CM_SERVICE("CM_Open_Class_Key_ExW",7,0x2c),
         CM_SERVICE("CM_Get_Class_Registry_PropertyA",7,0x22),CM_SERVICE("CM_Get_Class_Registry_PropertyW",7,0x22),CM_SERVICE("CM_Set_Class_Registry_PropertyA",6,0x1a),CM_SERVICE("CM_Set_Class_Registry_PropertyW",6,0x1a),
         {"cfgmgr32.dll","CM_Open_Device_Interface_KeyA",5,0,0,0x16},{"cfgmgr32.dll","CM_Open_Device_Interface_KeyW",5,0,0,0x16},{"cfgmgr32.dll","CM_Open_Device_Interface_Key_ExA",6,0,0,0x16},{"cfgmgr32.dll","CM_Open_Device_Interface_Key_ExW",6,0,0,0x16},
+        {"cfgmgr32.dll","CM_Delete_Device_Interface_KeyA",2,0,0,2},{"cfgmgr32.dll","CM_Delete_Device_Interface_KeyW",2,0,0,2},
+        {"cfgmgr32.dll","CM_Delete_Device_Interface_Key_ExA",3,0,0,2},{"cfgmgr32.dll","CM_Delete_Device_Interface_Key_ExW",3,0,0,2},
         {"cfgmgr32.dll","DevGetObjects",8},{"cfgmgr32.dll","DevGetObjectsEx",10},{"cfgmgr32.dll","DevGetObjectProperties",7},{"cfgmgr32.dll","DevGetObjectPropertiesEx",9},
         {"cfgmgr32.dll","DevFreeObjects",2},{"cfgmgr32.dll","DevFreeObjectProperties",2},{"cfgmgr32.dll","DevFindProperty",5},
         {"cfgmgr32.dll","DevCreateObjectQuery",9},{"cfgmgr32.dll","DevCreateObjectQueryEx",11},{"cfgmgr32.dll","DevCloseObjectQuery",1},{"internal-devquery","Deliver",1},
@@ -594,6 +677,7 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         CM_SERVICE("CM_Create_DevNodeA",4,0xc),CM_SERVICE("CM_Create_DevNodeW",4,0xc),CM_SERVICE("CM_Create_DevNode_ExA",5,0xc),CM_SERVICE("CM_Create_DevNode_ExW",5,0xc),
         {"cfgmgr32.dll","CM_Get_DevNode_Property_Keys",4,0,0,9},{"cfgmgr32.dll","CM_Get_DevNode_Property_Keys_Ex",5,0,0,9},
         {"cfgmgr32.dll","CM_Get_Class_PropertyW",6,0,0,32},{"cfgmgr32.dll","CM_Get_Class_Property_ExW",7,0,0,32},{"cfgmgr32.dll","CM_Get_Class_Property_Keys",4,0,0,8},{"cfgmgr32.dll","CM_Get_Class_Property_Keys_Ex",5,0,0,8},
+        {"cfgmgr32.dll","CM_Set_Class_PropertyW",6,0,0,0x34},{"cfgmgr32.dll","CM_Set_Class_Property_ExW",7,0,0,0x34},
         {"setupapi.dll","SetupDiGetDeviceInterfacePropertyW",8,0,0,0xa0},
         {"setupapi.dll","SetupDiGetDeviceInterfacePropertyKeys",6,0,0,0x28},{"setupapi.dll","SetupDiSetDeviceInterfacePropertyW",7,0,0,0x68},
         {"secur32.dll","GetUserNameExA",3,0,0,1},{"secur32.dll","GetUserNameExW",3,0,0,1},{"advapi32.dll","GetUserNameA",2},{"advapi32.dll","GetUserNameW",2},
@@ -716,6 +800,8 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"kernel32.dll","GetFirmwareEnvironmentVariableA",4},{"kernel32.dll","GetFirmwareEnvironmentVariableW",4},{"kernel32.dll","GetFirmwareEnvironmentVariableExA",5},{"kernel32.dll","GetFirmwareEnvironmentVariableExW",5},
         {"dbgeng.dll","DebugCreate",2},{"dbgeng.dll","DebugCreateEx",3},{"dbgeng.dll","DebugConnect",3},{"dbgeng.dll","DebugConnectWide",3},
         {"tbs.dll","Tbsi_GetDeviceInfo",2},{"tbs.dll","Tbsi_Context_Create",2},{"tbs.dll","Tbsip_Context_Close",1},{"tbs.dll","Tbsip_Submit_Command",7},{"tbs.dll","Tbsi_Revoke_Attestation",0},
+        {"tbs.dll","Tbsip_Cancel_Commands",1},{"tbs.dll","Tbsi_Physical_Presence_Command",5,0,0,0x4},{"tbs.dll","Tbsi_Get_TCG_Log",3},{"tbs.dll","Tbsi_Get_OwnerAuth",4,0,0,0x2},
+        {"tbs.dll","Tbsi_Get_TCG_Log_Ex",3,0,0,0x1},{"tbs.dll","Tbsi_Create_Windows_Key",1,0,0,0x1},{"tbs.dll","Tbsi_Is_Tpm_Present",0},{"tbs.dll","GetDeviceID",4,0,0,0x2},{"tbs.dll","GetDeviceIDString",4,0,0,0x2},
         {"kernel32.dll","SetFirmwareEnvironmentVariableA",4},{"kernel32.dll","SetFirmwareEnvironmentVariableW",4},{"kernel32.dll","SetFirmwareEnvironmentVariableExA",5},{"kernel32.dll","SetFirmwareEnvironmentVariableExW",5},
         {"kernel32.dll", "IsDBCSLeadByteEx", 2},
         {"kernel32.dll", "IsWow64Process", 2}, {"kernel32.dll", "IsWow64Process2", 3},
@@ -751,7 +837,7 @@ std::span<const WindowsServiceDescriptor> compatibility_service_descriptors() {
         {"kernel32.dll", "SetDefaultDllDirectories", 1}, {"kernel32.dll", "AddDllDirectory", 1}, {"kernel32.dll", "RemoveDllDirectory", 1},
         {"kernel32.dll", "GetDllDirectoryA", 2}, {"kernel32.dll", "GetDllDirectoryW", 2},
         {"kernel32.dll", "GetModuleHandleExA", 3},{"kernel32.dll", "GetModuleHandleExW", 3},{"kernel32.dll", "FreeLibrary", 1}, {"kernel32.dll", "LoadLibraryW", 1}, {"kernel32.dll", "LoadLibraryA", 1}, {"kernel32.dll", "DisableThreadLibraryCalls", 1},
-        {"bcryptprimitives.dll", "ProcessPrng", 2}, {"ntdll.dll", "RtlGetCurrentPeb", 0}, {"ntdll.dll", "RtlGetVersion", 1}, {"kernel32.dll", "GetVersionExA", 1}, {"kernel32.dll", "GetVersionExW", 1}, {"kernel32.dll", "GetVersion", 0}, {"kernel32.dll", "GetProductInfo", 5},
+        {"bcryptprimitives.dll", "ProcessPrng", 2}, {"ntdll.dll", "RtlGetCurrentPeb", 0}, {"internal-ntdll-teb", "NtCurrentTeb", 0}, {"ntdll.dll", "RtlGetVersion", 1}, {"kernel32.dll", "GetVersionExA", 1}, {"kernel32.dll", "GetVersionExW", 1}, {"kernel32.dll", "GetVersion", 0}, {"kernel32.dll", "GetProductInfo", 5},
         {"kernel32.dll","VerSetConditionMask",3,1},{"ntdll.dll","VerSetConditionMask",3,1},
         {"kernel32.dll","VerifyVersionInfoA",3,4},{"kernel32.dll","VerifyVersionInfoW",3,4},{"ntdll.dll","RtlVerifyVersionInfo",3,4},
         {"ntdll.dll","RtlGetNtVersionNumbers",3},
@@ -828,13 +914,15 @@ void WindowsServices::crt_exception_data(GuestState& state,GuestMemory& memory,s
     }
 }
 std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service) {
+    if(service.family=="resutils.dll")return invoke_resutils(state,memory,service);
 #include "cabinet_fdi.inc"
 #include "cabinet_fci.inc"
 #include "ras_client.inc"
 #include "tapi_client.inc"
 #include "nt_port_misc.inc"
+#include "rtutils_wait_server.inc"
+#include "mspatcha_apply.inc"
 #include "misc_small_entries.inc"
-#include "webservices_core.inc"
 #include "amsi_sfc.inc"
 #include "snmp_utilities.inc"
 #include "wsd_xml_helpers.inc"
@@ -845,7 +933,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
         WindowsCall(state,memory,service).return_to(state,*native);return std::nullopt;
     }
     if(service.symbol.starts_with("CreateSemaphore") || service.symbol.starts_with("OpenSemaphore") || service.symbol.starts_with("CreateWaitableTimer") || service.symbol.starts_with("OpenWaitableTimer") || service.symbol=="ReleaseSemaphore")return invoke_sync_object(state,memory,service);
-    if(service.symbol.starts_with("CM_") || service.symbol.starts_with("CMP_") || (service.family=="cfgmgr32.dll" && service.symbol.starts_with("Dev")) || service.family=="internal-devquery" || service.symbol.starts_with("SetupDi") || service.symbol.starts_with("SetupGetInf") || service.symbol.starts_with("SetupCopyOEMInf") ||
+    if(service.symbol.starts_with("CM_") || service.symbol.starts_with("CMP_") || (service.family=="cfgmgr32.dll" && service.symbol.starts_with("Dev")) || service.family=="internal-devquery" || service.family=="internal-setup-wizard" || service.symbol.starts_with("SetupDi") || service.symbol.starts_with("SetupGetInf") || service.symbol.starts_with("SetupCopyOEMInf") ||
        service.symbol.starts_with("SetupUninstallOEMInf") || service.family=="newdev.dll")return invoke_device_configuration(state,memory,service);
     if(service.family=="wldap32.dll")return invoke_ldap(state,memory,service);
     if(service.family=="applejuice-pcap-host.dll")return invoke_pcap_file(state,memory,service);
@@ -903,9 +991,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
     }
     if(service.family=="tbs.dll"){
         // 虛擬平台沒有 TPM：與未安裝 TPM 的 Windows 相同，參數檢查後回報 TBS_E_TPM_NOT_FOUND，不建立 TBS context。
+        // 需要 TBS context 的入口（Submit／Cancel／Physical_Presence／Get_TCG_Log／Get_OwnerAuth／Context_Close）因此一律 TBS_E_INVALID_CONTEXT。
         const WindowsCall call(state,memory,service);std::uint32_t status=0x8028400fU;
         if(module_api=="Tbsi_GetDeviceInfo"){if(!call(1))status=0x80284002U;else if(static_cast<std::uint32_t>(call(0))<16)status=0x80284005U;}
         else if(module_api=="Tbsi_Context_Create"){if(!call(0) || !call(1))status=0x80284002U;else {try{memory.check(GuestAddress{call(1)},x86_?4:8,Access::Write);memory.store(GuestAddress{call(1)},static_cast<std::uint8_t>(x86_?32:64),0);}catch(const MemoryFault&){status=0x80284002U;}}}
+        else if(module_api=="GetDeviceID" || module_api=="GetDeviceIDString"){
+            // (pbWindowsAIK｜pszWindowsAIK, cb｜cch, pcbResult｜pcchResult, WINBOOL* pfProtectedByTPM)：裝置識別碼取自 TPM 的 Windows AIK，沒有 TPM 就沒有識別碼。
+            if(!call(2))status=0x80284002U;
+            else {try{memory.store(GuestAddress{call(2)},32,0);if(call(3))memory.store(GuestAddress{call(3)},32,0);}catch(const MemoryFault&){status=0x80284003U;}} // TBS_E_INVALID_OUTPUT_POINTER
+        }
+        else if(module_api=="Tbsi_Get_TCG_Log_Ex"){if(static_cast<std::uint32_t>(call(0))>5 || !call(2))status=0x80284002U;} // (logType＝TBS_TCGLOG_* 0～5, pbOutput, pcbOutput)：沒有 TPM 量測記錄
+        else if(module_api=="Tbsi_Is_Tpm_Present")status=0; // WINBOOL：沒有 TPM
+        else if(module_api=="Tbsi_Create_Windows_Key"){} // (TBS_HANDLE keyHandle)：沒有 TPM 可建立 Windows 金鑰
         else if(module_api!="Tbsi_Revoke_Attestation")status=0x80284004U;
         call.return_to(state,status);return std::nullopt;
     }
@@ -1294,7 +1391,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
             unsigned at=6;bool valid=true;
             for(unsigned i=0;i<256;++i)if(info->lead[i]){const auto first=i;while(i+1<256 && info->lead[i+1])++i;if(at+2>18){valid=false;break;}bytes[at++]=static_cast<std::uint8_t>(first);bytes[at++]=static_cast<std::uint8_t>(i);}
             if(extended){
-                const auto unicode=(page==65000 || page==65001)?0xfffdU:0x3fU;bytes[18]=static_cast<std::uint8_t>(unicode&255);bytes[19]=static_cast<std::uint8_t>(unicode>>8);
+                // 日文碼頁的 UnicodeDefaultChar 是中點（U+30FB），與 c_932.nls 及 DBCS 位移表的無效尾隨位元組相同。
+                const auto unicode=(page==65000 || page==65001)?0xfffdU:page==932?0x30fbU:0x3fU;bytes[18]=static_cast<std::uint8_t>(unicode&255);bytes[19]=static_cast<std::uint8_t>(unicode>>8);
                 for(unsigned i=0;i<4;++i)bytes[20+i]=static_cast<std::uint8_t>(page>>(8*i));
                 std::string name="Code page "+std::to_string(page);
                 for(const auto& entry:std::array<std::pair<unsigned,const char*>,9>{{{65000,"UTF-7"},{65001,"Unicode (UTF-8)"},{1252,"Western European (Windows)"},{932,"Japanese (Shift-JIS)"},{936,"Chinese Simplified (GB2312)"},{949,"Korean"},{950,"Chinese Traditional (Big5)"},{437,"OEM United States"},{10000,"Western European (Mac)"}}})if(entry.first==page)name=std::to_string(page)+" ("+entry.second+")";
@@ -1341,7 +1439,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
     else if(symbol=="AreFileApisANSI")result=runtime_.file_apis_ansi;
     else if(symbol=="GetLargePageMinimum")result=0; // 虛擬配置僅提供一般頁面，沒有 large-page pool。
     else if (symbol == "SetConsoleCtrlHandler") {
-        if (!arg(0)) {runtime_.ignore_ctrl_c = dword(1) != 0; result = 1;}
+        if (!arg(0)) {runtime_.ignore_ctrl_c = dword(1) != 0; sync_console_interrupt_ignored(); result = 1;}
         else if (dword(1)) {
             memory.check(GuestAddress{arg(0)}, 1, Access::Execute);
             if (runtime_.console_handlers.size() >= 128) fail(8);
@@ -1354,6 +1452,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
     } else if (symbol == "ProcessPrng") {
         result=fill_random(memory,arg(0),arg(1))?1:0;
     } else if (symbol == "RtlGetCurrentPeb") result=peb_base_.value;
+    else if (symbol == "NtCurrentTeb") result=threads_.items.at(threads_.current).teb; // 只有 x86 ntdll 匯出（builtin_export_aliases.hpp），等同讀 fs:[18h]
     else if (symbol == "GetProductInfo") {
         // 與虛擬 Windows 10 workstation 一致，不查詢宿主授權或版本。
         if(!arg(4))fail(87);
@@ -1709,9 +1808,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
         }
         if(arg(1)==(x86_?UINT32_MAX:UINT64_MAX) || process_signaled(arg(1)).has_value())return invoke_process(state,memory,service);
         if(const auto file=files_.find(arg(1));file!=files_.end()) {
-            const auto source_handle=arg(1),object=file->second.object;const bool close_source=(dword(6)&1U)!=0;
+            const auto source_handle=arg(1),object=file->second.object;const bool close_source=(dword(6)&1U)!=0;std::uint64_t duplicated=0;
             const auto close=[&] {
-                if(!close_source || arg(0)!=(x86_?UINT32_MAX:UINT64_MAX) || (runtime_.handle_flags[source_handle]&2U))return;files_.erase(source_handle);runtime_.handle_flags.erase(source_handle);
+                if(!close_source || arg(0)!=(x86_?UINT32_MAX:UINT64_MAX) || (runtime_.handle_flags[source_handle]&2U))return;
+                // 擱置中的裝置要求（例如 HTTP 要求佇列）：建立了複本時改由複本承接（同一個裝置物件）；否則與 CloseHandle 相同，
+                // 同一物件還有其他 handle 就移交，最後一個 handle 才以 ERROR_OPERATION_ABORTED 完成。
+                try{release_device_requests(memory,source_handle,duplicated);}catch(...){}
+                files_.erase(source_handle);runtime_.handle_flags.erase(source_handle);
                 if(std::none_of(files_.begin(),files_.end(),[&](const auto& entry){return entry.second.object==object;}))runtime_.win_file_positions.erase(object);
             };
             struct CloseSource {const decltype(close)& action;~CloseSource(){action();}} cleanup{close};
@@ -1727,7 +1830,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
                 try {
                     auto duplicate=file->second;if(!(dword(6)&2U))duplicate.access=security::mapped_access(dword(4),{0x120089U,0x120116U,0x1200a0U,0x1f01ffU});
                     runtime_.handle_flags.emplace(handle,dword(5)?1U:0U);files_.emplace(handle,std::move(duplicate));
-                    if(arg(3))memory.store(GuestAddress{arg(3)},x86_?32:64,handle);result=1;
+                    if(arg(3))memory.store(GuestAddress{arg(3)},x86_?32:64,handle);result=1;duplicated=handle;
                 } catch(const std::bad_alloc&) {runtime_.handle_flags.erase(handle);files_.erase(handle);fail(8);}
             }
             arg.return_to(state,result);return std::nullopt;
@@ -2650,7 +2753,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
         const auto handle = arg(0);
         const bool standard = handle >= 0x100 && handle < 0x103 && standard_open_[handle - 0x100];
         const bool socket=runtime_.network.sockets.contains(handle);
-        const bool valid=runtime_.object_directories.contains(handle) || wait_completion_handles_.contains(handle) || debug_object_handles_.contains(handle) || bluetooth_handle(handle) || power_requests_.contains(handle) || transaction_handle(handle) || job_handle(handle) || mapping_handle(handle) || process_signaled(handle).has_value() || standard || files_.contains(handle) || socket || runtime_.wait_objects.contains(handle) || runtime_.process_thread_handles.contains(handle) || runtime_.completion_ports.contains(handle) || runtime_.process_snapshots.contains(handle) || runtime_.token_handles.contains(handle);
+        const bool valid=runtime_.object_directories.contains(handle) || wait_completion_handles_.contains(handle) || debug_object_handles_.contains(handle) || reserve_object_handles_.contains(handle) || bluetooth_handle(handle) || power_requests_.contains(handle) || transaction_handle(handle) || job_handle(handle) || mapping_handle(handle) || process_signaled(handle).has_value() || standard || files_.contains(handle) || socket || runtime_.wait_objects.contains(handle) || runtime_.process_thread_handles.contains(handle) || runtime_.completion_ports.contains(handle) || runtime_.process_snapshots.contains(handle) || runtime_.token_handles.contains(handle);
         if (!valid) fail(6);
         else if (symbol == "GetFileType") result = windows_file_type(handle);
         else if(symbol=="SetHandleInformation"){
@@ -2671,4 +2774,5 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
     else throw HostCallFault("尚未實作相容服務：" + std::string(symbol));
     arg.return_to(state, result,symbol=="VerSetConditionMask" || symbol=="GetEnabledXStateFeatures" || symbol=="RtlGetEnabledExtendedFeatures"); return std::nullopt;
 }
+#include "windows_resutils.inc"
 }

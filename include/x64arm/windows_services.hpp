@@ -58,9 +58,27 @@ class SharedPolicy;
 namespace audio {class InputBackend;class MixerBackend;}
 namespace dhcp {class Backend;}
 namespace bluetooth {class Backend;}
+// wsdapi XML 內容的序列化資料（windows_wsdapi.cpp 提供給裝置主機／代理的 WSDXML 型別表直譯）：
+// namespaces／types 為各層 SetNamespaces／SetTypes 登錄的客體 WSDXML_NAMESPACE／WSDXML_TYPE 指標陣列；spaces 為內容中的命名空間與
+// 內容選定的前綴（含內建）；builtin 為第 0 層的內建命名空間（索引即 WSDXML_NAMESPACE_ENCODING 的索引）。
+struct WsdContextTables {
+    struct Space {std::u16string uri,prefix;std::vector<std::u16string> names;};
+    std::array<std::vector<std::uint64_t>,16> namespaces,types;
+    std::vector<Space> spaces,builtin;
+};
 struct WinmmMixerState;
 namespace security {struct SecurityDescriptor;}
+// 主控台 Ctrl+C（SIGINT 或虛擬主控台轉送）記下、尚未在完整排程處理（windows_console.cpp）。
+namespace detail {bool console_interrupt_pending() noexcept;bool console_interrupt_installed() noexcept;bool console_interrupt_accept(std::uint64_t origin,std::uint32_t source) noexcept;}
 struct SynchronizationDescriptor;
+// CPTABLEINFO 的宿主副本（RtlInitCodePageTable／RtlInitNlsTables／RtlResetRtlTranslations 共用）；表格本身留在客體記憶體，
+// 這裡只保存欄位與 MultiByteTable、WideCharTable、DBCSRanges、DBCSOffsets 的客體位址。
+struct NlsCodePageTable {
+    std::uint16_t page{},max_bytes{},default_char{},uni_default{},trans_default{},trans_uni_default{},dbcs{};
+    std::array<std::uint8_t,12> lead{};
+    std::uint64_t multi{},wide{},ranges{},offsets{};
+    bool operator==(const NlsCodePageTable&) const = default;
+};
 struct DWriteState;
 struct StackWalkState;
 struct MinidumpState;
@@ -68,6 +86,7 @@ struct DemangleState;
 struct Msvcp100State;
 namespace msvcp_ctype_lifetime {enum class Kind : unsigned;}
 struct DeviceConfigurationState;
+namespace driver_store {struct Model;}
 struct DnsServiceState;
 struct DnsServiceInstanceData;
 struct SetupInfState;
@@ -130,6 +149,7 @@ struct DXCoreState;
 struct MsxmlState;
 std::span<const WindowsServiceDescriptor> msxml_service_descriptors();
 struct NativeConsole;
+struct PseudoConsole;
 class NativeSerial;
 struct SerialTransfer;
 class DirectoryWatch;
@@ -240,6 +260,8 @@ public:
     void set_audio_mixer_backend(std::shared_ptr<audio::MixerBackend>);
     void set_power_notification_backend(std::shared_ptr<NativePowerNotifications>);
     bool set_process_affinity(GuestState&,std::uint64_t);
+    // 套用映像 Load Config 的 ProcessAffinityMask（客體可見遮罩）：與系統遮罩取交集，交集為 0 就忽略；並寫入 PEB。
+    bool apply_image_process_affinity(GuestMemory&,GuestState&,std::uint64_t);
     bool concurrent_guest_threads() const noexcept override;
     unsigned parallel_workers()const noexcept override{return runtime_.processor_count;}
     std::vector<GuestState*> parallel_contexts(GuestState&) override;
@@ -281,6 +303,10 @@ public:
 #ifdef X64ARM_HOST_SERVICES_RESIDENT_PREEMPT
     bool resident_preempt_plan(GuestMemory&,std::span<GuestState* const>,ResidentPreemptPlan&) override;
     void resident_preempt_commit(GuestState&,GuestState&) override;
+#ifdef X64ARM_HOST_SERVICES_RESIDENT_SLOT_COMMIT
+    bool resident_commit_slot(GuestMemory&,GuestState*&,GuestState&) override;
+    void resident_cancel_preempt() noexcept override { resident_preempt_pending_=nullptr; }
+#endif
 #endif
 #ifdef X64ARM_HOST_SERVICES_RESIDENT_BLOCK
     bool resident_block_service(GuestState&,GuestMemory&,std::span<GuestState* const>,GuestState*&) override;
@@ -300,6 +326,8 @@ public:
     void trace_event_operation(char operation,std::uint64_t handle,std::uint64_t thread,std::uint64_t caller) const;
     GuestState* resident_idle_replacement(GuestState&,GuestMemory&,std::span<GuestState* const>) override;
     bool resident_block_service_impl(GuestState&,GuestMemory&,std::span<GuestState* const>,GuestState*&,int* outcome);
+    std::optional<std::uint64_t> resident_condition_target(GuestMemory&,const GuestState&,const GuestThread&,
+                                                          std::span<GuestState* const>,std::uint64_t condition);
 #endif
     void after_resident_parallel(GuestState&,GuestMemory&) override;
     void after_resident_interrupt(GuestState&,GuestMemory&) override;
@@ -419,6 +447,13 @@ public:
     bool critical_wait_needed(GuestMemory&,std::uint64_t address,CriticalSection&,std::uint64_t thread);
     bool critical_release(GuestMemory&,std::uint64_t address,CriticalSection&);
     void critical_settle_waiters(GuestMemory&,std::uint64_t address,CriticalSection&);
+    // NT 內嵌臨界區段協定（自行展開 RtlEnter／RtlLeaveCriticalSection、直接呼叫 ntdll 內部函式的程式）與引擎字組協定的轉接：
+    // RtlpUnWaitCriticalSection 前呼叫端已清 OwningThread／RecursionCount 並 lock dec LockCount，由此接手這次釋放；
+    // RtlpWaitForCriticalSection 前呼叫端已 lock inc LockCount，由此扣回遞增或接手交接（回 true 表示已由本執行緒取得）。
+    void critical_adopt_external_release(GuestMemory&,std::uint64_t address,CriticalSection&);
+    bool critical_adopt_external_wait(GuestMemory&,std::uint64_t address,CriticalSection&,std::uint64_t thread);
+    // runtime_.ignore_ctrl_c 改變後同步給 SIGINT 處理常式（忽略時連按兩次也不恢復預設處置）。
+    void sync_console_interrupt_ignored() noexcept;
     std::string_view name(GuestAddress address) const noexcept override;
     std::optional<std::uint32_t> invoke(GuestState& state, GuestMemory& memory) override;
     const std::string& standard_output() const noexcept { return stdout_; }
@@ -435,6 +470,7 @@ public:
     // 常駐中斷的外部來源：排程器完整輪詢前取得的共用喚醒世代，與包裝它的等待來源。
     std::uint64_t resident_external_polled_{};
     mutable std::shared_ptr<const ResidentExternalWake> resident_external_source_;
+    mutable std::shared_ptr<const ResidentExternalWake> resident_console_source_; // 單一執行緒時只為主控台 Ctrl+C 武裝（見 resident_external_wake）。
     // 螢幕／工作區查詢結果的短期快取（X64ARM_GUI_AREA_CACHE_MS，預設 100）；NSScreen 每次約 0.45 ms，Chromium 每幀都查。
     std::chrono::steady_clock::time_point gui_area_cached_{};
     std::uint64_t gui_area_generation_{};
@@ -744,6 +780,10 @@ private:
     std::optional<std::uint32_t> invoke_network_diagnostics(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_credential_ui(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::uint32_t finish_credential_prompt(GuestMemory&,std::uint64_t dialog,bool confirmed);
+    // 舊式認證提示（CredUIPromptForCredentials 對話框與 CredUICmdLinePromptForCredentials 主控台）取得輸入後的共用收尾：
+    // 補上目標網域、驗證名稱、依旗標保存或排入確認佇列，最後寫回呼叫端緩衝區與 pfSave。
+    // password 以參考傳入：函式以 swap 取走內容並在結束時連同呼叫端字串的整個容量一起清除，避免短字串內嵌緩衝區殘留明文。
+    std::uint32_t complete_legacy_credential_prompt(GuestMemory&,const GuiCredentialPrompt&,std::u16string user,std::u16string& password,bool save);
     std::optional<std::uint32_t> invoke_certificate_ui(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     // WinUSB：USB 裝置介面路徑以 CreateFile 開啟，WinUsb_* 經 IOUSBHost 傳輸。
     std::optional<std::uint32_t> invoke_winusb(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -761,8 +801,119 @@ private:
     std::shared_ptr<wlan::Backend> wlan_backend_;
     std::optional<std::uint32_t> invoke_wlan(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     void poll_wlan(GuestMemory&);
+    // WinSNMP（wsnmp32）：工作階段與資源、UDP 傳輸與通知（windows_winsnmp.cpp）。
+    std::shared_ptr<struct WinSnmpState> winsnmp_;
+    std::optional<std::uint32_t> invoke_winsnmp(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    void poll_winsnmp(GuestMemory&);
+    bool winsnmp_waiting()const;
+    std::uint64_t winsnmp_next_deadline()const;
+    // Windows Media Format SDK（wmvcore）：同步讀取器、設定檔／標頭資訊與樣本緩衝區物件（windows_wmvcore.cpp）。
+    std::shared_ptr<struct WmvcoreState> wmvcore_;
+    std::optional<std::uint32_t> invoke_wmvcore(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // cryptxml.dll：XML 數位簽章的編碼、解碼、簽署與驗證（windows_cryptxml.cpp）。
+    std::shared_ptr<struct CryptxmlState> cryptxml_;
+    std::optional<std::uint32_t> invoke_cryptxml(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // wsdapi.dll：WSD 位址、訊息參數、XML 內容、SOAP 錯誤、設定與外送附件（windows_wsdapi.cpp）。
+    std::shared_ptr<struct WsdapiState> wsdapi_;
+    std::optional<std::uint32_t> invoke_wsdapi(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // context 為 WSDXMLCreateContext 建立的物件時傳回其表；否則只含內建命名空間。
+    WsdContextTables wsdapi_context_tables(std::uint64_t context) const;
+    // wsdapi.dll：WS-Discovery 發布者、提供者與探索到的服務（windows_wsd_discovery.cpp）。
+    std::shared_ptr<struct WsdDiscoveryState> wsd_discovery_;
+    std::optional<std::uint32_t> invoke_wsd_discovery(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // npptools.dll：Network Monitor 的 BLOB、篩選與觸發設定、NPP 選擇與介面建立（windows_npptools.cpp）。
+    std::shared_ptr<struct NppState> npptools_;
+    std::optional<std::uint32_t> invoke_npptools(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> npptools_operation(GuestState&,GuestMemory&,const WindowsCall&,std::string_view);
+    bool npptools_lock_released(std::uint64_t thread) const;
+    bool npptools_blocked(const WindowsCall&,std::string_view);
+    bool npptools_remote(GuestState&,GuestMemory&,std::uint64_t);
+    // webservices.dll：WWSAPI 的錯誤、堆積、URL、XML 讀取器／寫入器與 XML 緩衝區（windows_webservices.cpp）。
+    std::shared_ptr<struct WebServicesState> webservices_;
+    std::shared_ptr<struct MsdrmState> msdrm_;
+    std::optional<std::uint32_t> invoke_msdrm(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::shared_ptr<struct PStoreState> pstore_;
+    std::optional<std::uint32_t> invoke_pstore(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::shared_ptr<struct MshtmlState> mshtml_;
+    std::optional<std::uint32_t> invoke_mshtml(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::shared_ptr<struct AcluiState> aclui_;
+    std::optional<std::uint32_t> invoke_aclui(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::shared_ptr<struct TextServicesState> textserv_;
+    std::optional<std::uint32_t> invoke_textserv(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::shared_ptr<struct DpnaddrState> dpnaddr_;
+    std::optional<std::uint32_t> invoke_dpnaddr(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // propsys 屬性系統（windows_property_system.cpp）
+    std::shared_ptr<struct PropertySystemState> property_system_;
+    std::uint64_t property_system_vtable(GuestMemory&,std::string_view family);
+    std::optional<std::uint32_t> invoke_property_system(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // DirectPlay 8 網路物件用：以 URL 建立位址物件（參考計數 1，回傳 IDirectPlay8Address；URL 無效或配置失敗為 0）、
+    // 取得位址物件（任一介面指標）的 URL（不是位址物件時為 nullopt）與釋放一個參考。
+    std::uint64_t dpnaddr_vtable(GuestMemory&,std::string_view family);
+    std::uint64_t dpnaddr_from_url(GuestMemory&,std::u16string_view url);
+    std::optional<std::u16string> dpnaddr_url_of(std::uint64_t pointer) const;
+    void dpnaddr_release(GuestState&,GuestMemory&,std::uint64_t pointer);
+    std::shared_ptr<struct DsuiextState> dsuiext_;
+    std::optional<std::uint32_t> invoke_dsuiext(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::shared_ptr<struct DpnathelpState> dpnathelp_;
+    std::optional<std::uint32_t> invoke_dpnathelp(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // DirectPlay 4（dplayx／dplay）：工作階段、玩家與大廳（windows_dplay.cpp、dplay_session.cpp）。
+    std::shared_ptr<struct DplayState> dplay_;
+    std::optional<std::uint32_t> invoke_dplay(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> dplay_blocking(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::uint64_t dplay_interface(GuestMemory&,std::uint64_t object,unsigned face);
+    void poll_dplay(GuestMemory&);
+    bool dplay_waiting()const;
+    // DirectPlay 8（dpnet／dpnlobby）：同儕、用戶端、伺服器、執行緒集區、NAT 解析器與大廳（windows_dpnet.cpp、dpnet_*.cpp）。
+    std::shared_ptr<struct DpnetState> dpnet_;
+    // d3dcompiler_47 著色器連結（D3DLoadModule、ID3D11Linker、ID3D11FunctionLinkingGraph；windows_d3dlinker.cpp、hlsl_library.cpp）。
+    std::shared_ptr<struct D3dLinkState> d3dlink_;
+    std::optional<std::uint32_t> invoke_d3dlink(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // Direct3D Retained Mode（Direct3DRMCreate 與 IDirect3DRM 物件；windows_d3drm.cpp、d3drm_scene.*、d3drm_raster.*）。
+    std::shared_ptr<struct D3drmState> d3drm_;
+    std::optional<std::uint32_t> invoke_d3drm(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // xpsprint：StartXpsPrintJob 把 XPS 套件繪製成 PDF 輸出到虛擬印表機（windows_xpsprint.cpp、xps_package／xps_canvas／xps_render）。
+    std::shared_ptr<struct XpsPrintState> xpsprint_;
+    std::optional<std::uint32_t> invoke_xpsprint(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // mfplay：MFPCreateMediaPlayer 的播放器與媒體項目，沿用媒體工作階段與來源解析器（windows_mfplay.cpp）。
+    std::shared_ptr<struct MfPlayState> mfplay_;
+    std::optional<std::uint32_t> invoke_mfplay(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // comsvcs／mtxdm：不需元件的 COM+ 服務（CServiceConfig、服務網域、活動、物件內容）與 MTS 資源分配器（windows_comsvcs.cpp）。
+    std::shared_ptr<struct ComSvcsState> comsvcs_;
+    std::optional<std::uint32_t> invoke_comsvcs(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // CoGetObjectContext 要求 COM+ 內容介面時取得目前執行緒的服務網域內容（已 AddRef）；沒有時回 0。
+    std::uint64_t comsvcs_context_interface(const std::array<std::uint8_t,16>& iid);
+    // sti：Still Image 的 IStillImageA／W（沒有裝置；啟動資訊、啟動登錄與錯誤記錄，windows_sti.cpp）。
+    std::shared_ptr<struct StiState> sti_;
+    std::optional<std::uint32_t> invoke_sti(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // sxs：Win32 並存組件的 IAssemblyCache／IAssemblyName，存放區與啟用內容共用（windows_sxs.cpp）。
+    std::shared_ptr<struct SxsState> sxs_;
+    std::optional<std::uint32_t> invoke_sxs(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // msctf／msctfmonitor：文字服務架構（執行緒管理員、文件與內容、範圍、隔間、設定檔、語言列、類別；windows_msctf.cpp）。
+    std::shared_ptr<struct MsctfState> msctf_;
+    std::optional<std::uint32_t> invoke_msctf(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // avicap32：擷取驅動程式描述與擷取視窗 ClsCapWin（windows_avicap.cpp）。
+    std::shared_ptr<struct AvicapState> avicap_;
+    std::optional<std::uint32_t> invoke_avicap(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // shell32／windows.storage 的 SHResolveLibrary：重新解析程式庫檔中已移動的位置（windows_shell_library.cpp）。
+    std::optional<std::uint32_t> invoke_shell_library(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // 配置列印工作編號（與 GDI／spooler 工作共用編號空間）；沒有可用編號時為 0。
+    unsigned reserve_print_job();
+    std::optional<std::uint32_t> invoke_dpnet(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    void poll_dpnet(GuestMemory&);
+    bool dpnet_waiting()const;
+    std::optional<std::uint32_t> invoke_webservices(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> webservices_operation(GuestState&,GuestMemory&,const WindowsCall&,std::string_view);
+    bool webservices_async(GuestMemory&,const WindowsCall&,std::string_view);
+    std::int64_t webservices_bias(GuestMemory&);
     bool wlan_waiting()const;
     void show_certificate_selection(std::uint64_t dialog);
+    // 清單選擇對話框（cryptui 憑證選取與 scarddlg 智慧卡選取共用）：「確定」回清單所選項目的索引＋1，取消或關閉回 0。
+    // detail 非空時右側顯示說明並提供「檢視」按鈕（certificates 為各項目的 DER，檢視時顯示憑證內容）。
+    std::optional<std::uint32_t> start_selection_dialog(GuestState&,GuestMemory&,std::uint64_t owner,std::u16string title,std::u16string prompt,
+        std::vector<std::u16string> labels,std::vector<std::vector<std::uint8_t>> certificates,std::u16string detail);
+    // 內部清單選擇入口 internal-selection SelectionDialog(hwnd, title, prompt, labels（count 個連續的 UTF-16 字串）, count)：scarddlg、newdev 與 bthprops 共用；
+    // 標題與提示為 NULL 時使用 title／prompt。
+    std::optional<std::uint32_t> invoke_label_selection(GuestState&,GuestMemory&,const WindowsServiceDescriptor&,std::u16string title,std::u16string prompt);
     // fontsub CreateFontPackage：等待客體 allocproc 配置輸出緩衝區。
     struct FontPackageOutput {std::vector<std::uint8_t> bytes;std::uint64_t dest{},dest_size{},written{};bool operator==(const FontPackageOutput&)const=default;};
     std::map<std::uint64_t,FontPackageOutput> font_packages_;std::uint64_t next_font_package_{1};
@@ -785,6 +936,11 @@ private:
     std::shared_ptr<NativePowerNotifications> power_notification_backend_;
     std::shared_ptr<DataProtectionState> data_protection_;
     std::optional<std::uint32_t> invoke_data_protection(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // CryptProtectMemory 的金鑰範圍：0 同程序、1 跨程序（machine）、2 同登入工作階段；create 為 false 時金鑰不存在即失敗（DataProtectionError）。
+    void memory_protection_key(std::uint32_t flags,bool create,std::span<std::uint8_t,32> out);
+    // SSPI 身分加密（SspiEncryptAuthIdentityEx）：scope 為 SEC_WINNT_AUTH_IDENTITY_FLAGS_PROCESS_ENCRYPTED 0x10（同程序）、SYSTEM_PROTECTED 0x20／
+    // USER_PROTECTED 0x40（同登入）或 SYSTEM_ENCRYPTED 0x80（跨程序），就地以 AES-256-CTR 加解密、長度不變；field 區分各欄位的計數器起點。
+    void sspi_identity_cipher(std::span<std::uint8_t> bytes,std::uint32_t scope,unsigned field,bool encrypt);
     void poll_power_notifications(GuestMemory&);
     bool power_notification_pending(std::uint64_t) const;
     void poll_power_notification_events(GuestMemory&);
@@ -793,7 +949,8 @@ private:
     struct ServiceControlHandle {std::u16string label;std::uint32_t access{},owner{};bool manager{},system{},guest{},status_handle{};std::uint64_t instance{};};
     std::map<std::uint64_t,ServiceControlHandle> service_control_handles_;
     // NotifyServiceStatusChange：每個 handle 一筆待送通知；names 是 SCM handle 登錄時的客體服務名稱快照（CREATED／DELETED 用）。
-    struct ServiceNotification {std::uint64_t handle{},buffer{},callback{},thread{};std::uint32_t mask{};std::vector<std::u16string> names;};
+    // wide：NotifyServiceStatusChangeW（SERVICE_NOTIFYW）或 A 版本，決定 pszServiceNames 的字元集。
+    struct ServiceNotification {std::uint64_t handle{},buffer{},callback{},thread{};std::uint32_t mask{};std::vector<std::u16string> names;bool wide{true};};
     std::vector<ServiceNotification> service_notifications_;std::uint64_t service_notification_poll_{};
     void poll_service_notifications(GuestMemory&);
     bool deliver_service_notification(GuestMemory&,ServiceNotification&);
@@ -970,6 +1127,7 @@ private:
     std::uint64_t debug_object_identity(std::uint64_t handle,std::uint32_t required,std::uint32_t& status)const;
     void release_debug_controllers(GuestMemory&,std::uint64_t object,std::optional<std::uint32_t> pid=std::nullopt);
     bool close_debug_object(GuestMemory&,std::uint64_t handle);
+    bool close_reserve_object(std::uint64_t handle){return reserve_object_handles_.erase(handle)!=0;}
     // ProcessDebugObjectHandle：本程序的 debug object 控制 pid 時開啟新 handle（DEBUG_ALL_ACCESS），否則 0。
     std::uint64_t open_process_debug_object(std::uint32_t pid);
     std::optional<std::uint32_t> debug_thread_control(GuestMemory&,std::uint32_t,std::uint64_t,std::uint32_t,std::uint32_t,ExecutionMode,std::uint32_t,std::uint32_t&,std::vector<std::uint8_t>&);
@@ -988,6 +1146,8 @@ private:
     void unpublish_gui_window(std::uint64_t);
     std::uint64_t find_gui_window(GuestMemory&,const WindowsCall&,std::string_view);
     std::optional<SharedWindowInfo> shared_gui_window(std::uint64_t,bool enforce_job=true);
+    // 對話框擁有者正規化：NULL、桌面視窗與同桌面其他程序的視窗回 0（等同沒有擁有者），本程序視窗（含短控制代碼）回完整控制代碼，無效視窗回 nullopt。
+    std::optional<std::uint64_t> dialog_owner(std::uint64_t owner);
     bool invoke_remote_gui(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     bool invoke_remote_gui_message(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::uint32_t receive_remote_gui_message(std::uint32_t,std::uint64_t,std::uint64_t,std::uint32_t,std::uint32_t,const std::array<std::uint64_t,5>&,std::uint32_t);
@@ -1031,6 +1191,14 @@ private:
                                CreationSecurity attributes,const MailslotInfo* create,std::uint64_t& result);
     std::optional<std::uint32_t> invoke_file_open(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_file_close(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // 同步關閉 handle（CloseHandle 與 NtClose 共用，不經客體回呼）：成功回 0、失敗回 Win32 錯誤碼；核心裝置 handle 要經回呼關閉，回 nullopt。
+    std::optional<std::uint32_t> close_handle_now(GuestMemory&,std::uint64_t handle);
+    // 協調者本地關閉的資格：沒有待處理 I/O 與等待者的一般磁碟檔案，或本程序未具名、無人等待／登記的事件與號誌。
+    bool local_close_eligible(std::uint64_t handle) const;
+    // 一般磁碟檔案（宿主檔案、非管線／序列埠／HID／USB／完成埠、非目錄）：協調者本地檔案服務的共同前提。
+    bool local_regular_file(std::uint64_t handle) const;
+    // x64 Win32 包裝尾跳到被改寫的 ntdll 入口，返回時由 finish_system_call 轉成 BOOL／LastError；不適用時回 false。
+    bool tail_call_native_bool(GuestState&,GuestMemory&,std::uint64_t target);
     std::optional<std::uint64_t> open_native_file(GuestState&,GuestMemory&,const std::u16string&,const FileOpenArguments&);
     std::optional<std::uint32_t> invoke_overlapped_result(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_file_readwrite(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -1122,6 +1290,16 @@ private:
     FileVolumeLocation file_volume_location(std::uint64_t) const;
     PipeResult poll_hid_io(PendingFileIo&,GuestMemory&);
     std::vector<PendingFileIo> pending_file_io_;
+    // handle 為 0 的 cancel_device_requests 只依執行緒取消（finish_thread／force_finish_thread）。
+    // 沒有完成來源、只能由取消完成的裝置要求（例如 HTTP 要求佇列擱置中的 HttpReceiveHttpRequest／HttpWaitForDemandStart）。
+    // handle 是檔案表中的裝置物件；cancel_file_io（CancelIo／CancelIoEx／CloseHandle）以 ERROR_OPERATION_ABORTED 經 complete_file_io 完成
+    // （寫入 OVERLAPPED、觸發 hEvent、依完成連接埠關聯投遞封包）。event 保留 hEvent 原值（低位元為不投遞完成封包旗標）。
+    struct DeviceRequest {std::uint64_t handle{},overlapped{},event{},thread{};};
+    std::vector<DeviceRequest> device_requests_;
+    bool cancel_device_requests(GuestMemory&,std::uint64_t handle,std::uint64_t thread=0,std::uint64_t overlapped=0);
+    void cancel_thread_device_requests(GuestMemory&,std::uint64_t thread);
+    std::vector<std::uint64_t> device_object_handles(std::uint64_t handle)const;
+    void release_device_requests(GuestMemory&,std::uint64_t handle,std::uint64_t successor=0);
     PipeResult read_directory_notification(const PendingFileIo&,GuestMemory&);
     bool close_process(std::uint64_t);
     bool create_guest_process(GuestMemory&,const std::array<std::uint64_t,10>&,bool,bool = false,std::uint64_t = 0,unsigned = 0,unsigned = 0,const NativeProcessParameters* = nullptr,const ProcessImageSource* = nullptr);
@@ -1139,8 +1317,42 @@ private:
     // location：找到值的類別機碼（相對 HKEY_CLASSES_ROOT）；AssocQueryKey 與 IQueryAssociations::GetKey 用它開啟機碼。
     std::uint32_t query_association(std::uint32_t,std::uint32_t,std::u16string,const std::u16string&,std::u16string&,std::u16string* location=nullptr);
     std::optional<std::uint32_t> invoke_association(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
-    struct QueryAssociationsObject {std::uint32_t references{1},flags{};std::u16string source;};
+    // classes 非空時為 AssocCreateForClasses 建立的物件：依序查詢各類別（來源、附加 ASSOCF 旗標），第一個有關聯者為結果。
+    struct QueryAssociationsObject {std::uint32_t references{1},flags{};std::u16string source;std::vector<std::pair<std::u16string,std::uint32_t>> classes;bool listed{};};
     std::map<std::uint64_t,QueryAssociationsObject> query_associations_;std::uint64_t query_associations_vtable_{};
+    // shell32 檔案關聯處理常式（shell_assoc_handlers.inc）：kind 0 IApplicationAssociationRegistration、1 IEnumAssocHandlers、2 IAssocHandler、
+    // 3 IAssocHandlerInvoker。處理常式的 source 為 ProgID（flags 0）或 Applications 下的執行檔名稱（flags 2）；extension 為副檔名或通訊協定。
+    struct AssocHandlerEntry {std::u16string source,extension;std::uint32_t flags{};bool recommended{},protocol{};};
+    struct AssocComObject {std::uint32_t kind{},references{1};std::vector<AssocHandlerEntry> handlers;std::size_t next{};std::uint64_t data_object{};};
+    std::map<std::uint64_t,AssocComObject> assoc_objects_;std::array<std::uint64_t,4> assoc_vtables_{};
+    std::optional<std::uint32_t> invoke_assoc_handlers(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // 預設右鍵選單（SHCreateDefaultContextMenu、CDefFolderMenu_Create2、引擎 Shell 資料夾的 GetUIObjectOf(IID_IContextMenu*)）。
+    struct ShellMenuCommand {std::uint32_t offset{},kind{},dfm{};std::size_t key{};std::u16string name;}; // kind 0：登錄動詞；1：標準項目（DFM_CMD_*）
+    struct ShellContextMenu {
+        std::uint32_t references{1};std::uint64_t window{},callback_object{},callback_function{},folder_object{},site{},data_object{};
+        std::optional<std::u16string> folder;std::vector<std::u16string> items;std::uint64_t folder_pidl{};std::vector<std::uint64_t> child_pidls,keys;
+        bool queried{};std::uint32_t first{},callback_first{},callback_end{},bottom_first{},bottom_end{};std::vector<ShellMenuCommand> commands; // bottom：DFM_MERGECONTEXTMENU_BOTTOM
+    };
+    struct ShellMenuVerb {std::size_t key{};std::u16string name,text;};
+    struct ShellMenuVerbs {std::vector<ShellMenuVerb> verbs;std::optional<std::size_t> preferred;bool explicit_default{};};
+    std::map<std::uint64_t,ShellContextMenu> shell_context_menus_;std::array<std::uint64_t,2> shell_context_menu_vtables_{};
+    std::optional<std::uint32_t> invoke_shell_context_menu(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::uint64_t create_shell_context_menu(GuestMemory&,ShellContextMenu&); // 成功時移走內容
+    void free_shell_context_menu_resources(GuestState&,GuestMemory&,const ShellContextMenu&);
+    std::uint64_t copy_shell_pidl(GuestMemory&,std::uint64_t pidl);
+    std::vector<std::u16string> shell_association_classes(const std::u16string& path);
+    // SHObjectProperties／SHMultiFileProperties 的內容表：在另一條執行緒（內部入口 Thread）顯示；kind 0 檔案系統項目、1 磁碟、2 印表機。
+    struct ShellPropertySheet {
+        std::uint32_t kind{};std::vector<std::u16string> paths;std::u16string start_page,printer,title,shown_name;
+        std::uint64_t data_object{},window{},icon{};std::vector<std::uint64_t> pages;std::array<std::uint8_t,3> states{}; // 唯讀、隱藏、封存的初始狀態（2＝不一致）
+    };
+    struct ShellPropSheetCall {std::uint64_t function{},parameter{};std::uint32_t count{};bool multiple{true},called{};};
+    std::map<std::uint64_t,ShellPropertySheet> shell_property_sheets_;std::uint64_t next_shell_property_sheet_{1};
+    std::map<std::uint64_t,std::vector<std::uint64_t>> shell_prop_sheet_arrays_;std::map<std::uint64_t,ShellPropSheetCall> shell_prop_sheet_calls_;std::uint64_t next_shell_prop_sheet_handle_{1};
+    std::optional<std::uint32_t> invoke_shell_object_properties(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    bool start_shell_property_sheet(GuestState&,GuestMemory&,ShellPropertySheet sheet);
+    ShellMenuVerbs shell_menu_verbs(GuestState&,GuestMemory&,const std::vector<std::uint64_t>& keys,bool extended,bool programmatic=false);
+    std::vector<std::uint64_t> shell_association_keys(GuestState&,GuestMemory&,const std::u16string& path);
     std::optional<std::uint32_t> invoke_shell_execute(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_shell_item(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> resume_shell_item(GuestState&,GuestMemory&,std::uint64_t,std::uint32_t);
@@ -1294,6 +1506,33 @@ private:
     std::map<std::uint64_t,ProxyResolver> proxy_resolvers_;
     // LSA 原則 handle（值為授予的存取權）與 LsaRegisterPolicyChangeNotification 的 {資訊類別, 事件 handle}（windows_lsa.inc）。
     std::map<std::uint64_t,std::uint32_t> lsa_policies_;std::uint64_t next_lsa_policy_{0x6a000000};std::set<std::pair<std::uint32_t,std::uint64_t>> lsa_notifications_;
+    // authz.dll 物件（windows_authz.inc）：kind 1 資源管理員、2 用戶端內容、3 存取檢查結果、4 稽核事件、5 安全性事件來源；handle 為程序堆積的 16 位元組配置。
+    // 資源管理員保存回呼與名稱；內容保存虛擬權杖、到期時間與識別碼；結果保存權杖、合併後的自相對描述元與原內容 handle（server）；
+    // 稽核事件保存操作、物件型別、名稱與附加資訊字串；事件來源保存名稱與 AUTHZ_ALLOW_MULTIPLE_SOURCE_INSTANCES 等旗標。
+    struct AuthzObject {
+        std::uint8_t kind{};std::uint32_t flags{};
+        std::uint64_t manager{},dynamic_check{},compute_groups{},free_groups{},server{},identifier{};
+        std::int64_t expiration{INT64_MAX};
+        VirtualToken token;
+        std::vector<std::uint8_t> descriptor;
+        std::vector<std::vector<std::uint8_t>> dacl,sacl; // 存取檢查結果：主要與額外描述元邏輯串接的 DACL／SACL ACE
+        bool null_dacl{};                                  // 主要描述元為 NULL DACL（dacl 不使用）
+        std::vector<std::u16string> strings;
+        bool operator==(const AuthzObject&) const = default;
+    };
+    std::map<std::uint64_t,AuthzObject> authz_objects_;
+    // rtutils 等待伺服器（rtutils_wait_server.inc）：本程序建立的事件項目（→ 全部繫結）與已登記繫結（派送順序）、繫結的所屬事件、
+    // 等待鍵（→ 事件項目與 RegisterWaitForSingleObject handle）、計時器（→ 是否已登記）與計時鍵（→ 計時器與計時器佇列 handle）。
+    // running：正在派送的 EventSignaled／TimerFired（物件、執行緒、非 Self 註銷等待用的內部手動重設事件）。
+    struct RtutilsWaitServer {
+        struct Run {std::uint64_t object{},thread{},done{};};
+        std::map<std::uint64_t,Run> running;
+        std::map<std::uint64_t,std::vector<std::uint64_t>> bindings,registered;
+        std::map<std::uint64_t,std::uint64_t> binding_owner,wait_of,armed_of;
+        std::map<std::uint64_t,std::pair<std::uint64_t,std::uint64_t>> waits,armed;
+        std::map<std::uint64_t,std::uint32_t> timers;
+        std::uint64_t next_key{1};std::uint32_t next_id{1};
+    } rtutils_wait_;
     std::map<std::uint64_t,HttpCallbackOperation> http_callbacks_;
     std::map<std::uint64_t,std::uint64_t> proxy_result_allocations_;
     std::uint64_t queue_http_callback(const GuestState&,GuestMemory&,std::uint64_t,std::uint32_t,std::span<const std::uint8_t>,std::uint64_t,bool=true);
@@ -1343,6 +1582,7 @@ private:
     std::optional<std::uint32_t> invoke_d3d12(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     // worker 上的 COM 引用計數：AddRef 與不會歸零的 Release 只改計數；歸零（銷毀物件）回傳 false 交回協調者。
     bool d3d12_worker_reference(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    bool d3d12_worker_get_device(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     bool d3d12_worker_descriptor_transfer(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     // MSVCP 絕對時間（_timespec64／xtime）到 Win32 等待毫秒數；已過期為 0。
     std::uint32_t msvcp_wait_milliseconds(GuestMemory&,std::uint64_t) const;
@@ -1358,6 +1598,8 @@ private:
     std::optional<std::uint32_t> invoke_webbrowser(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     bool begin_webbrowser_com(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     void queue_webbrowser_event(const GuiMessage&);
+    // 網頁檢視的頁面訊息（0x10043）與 res:／x64arm-file: 資源請求（0x10045），由擁有該檢視的服務處理。
+    void queue_web_page_event(GuestMemory&,const GuiMessage&);
     std::optional<std::uint32_t> invoke_opencl(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_vulkan(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     // Vulkan 命令錄製等熱點呼叫可在 worker 上執行（見 windows_vulkan.cpp 的 vulkan_worker_symbol）：橋接已載入宿主 loader 時為真。
@@ -1425,6 +1667,11 @@ private:
     bool same_esent(const WindowsServices&) const;
     std::optional<std::uint32_t> invoke_esent(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_esent_cursor(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> invoke_esent_schema(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> invoke_esent_info(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> invoke_esent_store(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> invoke_esent_admin(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    bool esent_needs_guest(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> resume_esent(GuestState&,GuestMemory&,std::uint64_t,std::uint64_t);
     void discard_esent(GuestState&,GuestMemory&,std::uint64_t);
     MsiState& msi_bridge();
@@ -1463,6 +1710,8 @@ private:
     std::optional<std::uint32_t> invoke_printing(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_spooler(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_printer_data(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> invoke_print_ticket(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> invoke_resutils(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     void printing_changed(unsigned);
     void poll_printer_form_notifications(bool reload);
     bool printer_form_notifications_waiting()const;
@@ -1514,6 +1763,7 @@ private:
     void redirect_process_termination(std::uint32_t);
     std::optional<std::uint32_t> invoke_shutdown(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::shared_ptr<BluetoothState> bluetooth_;
+    std::set<std::uint64_t> bluetooth_selections_; // BluetoothSelectDevices 配置、尚未以 BluetoothSelectDevicesFree 釋放的 pDevices
     bool prepare_bluetooth();
     bool bluetooth_handle(std::uint64_t) const;
     bool close_bluetooth(std::uint64_t);
@@ -1542,6 +1792,12 @@ private:
     std::shared_ptr<CrtLocaleContexts> crt_locale_contexts_;
     std::uint64_t crt_sbh_threshold_{};std::uint32_t crt_sse2_enabled_{1};
     void refresh_device_configuration(bool hid);
+    // 裝置驅動程式綁定（windows_device_configuration.cpp）：newdev 的 DiInstallDriver、DiInstallDevice、DiRollbackDriver、DiShowUpdateDevice 共用，
+    // 回傳 Win32 錯誤碼。backup 為 true 時，運作正常的裝置被換掉的驅動記為備份驅動（每個裝置一個）；rollback_device_driver 的 apply 為 false 時只檢查備份。
+    std::uint32_t bind_device_driver(std::uint32_t node,const driver_store::Model& model,const std::u16string& matched,bool backup);
+    std::uint32_t unbind_device_driver(std::uint32_t node);
+    std::uint32_t install_driver_package_on_devices(const std::u16string& published,bool force,bool backup);
+    std::uint32_t rollback_device_driver(std::uint32_t node,bool apply);
     void poll_display_children();
     void poll_device_notifications(GuestMemory&);
     void finish_device_notification(GuestState&,GuestMemory&,std::uint64_t);
@@ -1882,6 +2138,7 @@ private:
     std::size_t parallel_thread_count_{};
     std::uint64_t parallel_cursor_{};
     std::uint64_t resident_object_wake_after_{}; // 服務邊界下一次解析物件等待的單調時鐘（100 ns）。
+    bool resident_object_wake_deferred_{}; // 限頻期間有服務尚未核對物件，僅由協調者設定及消費。
     std::uint64_t object_wait_order_{}; // 物件等待的進入序號來源。
     GuestState* mutex_wake_handoff_{}; // 本地路徑判定「持互斥鎖 SetEvent 喚醒等待者」，交由單槽換手完成。
     // NULL handle 自旋等待的停駐者數與 ReleaseSemaphore(NULL) 累積的喚醒額度（worker 持共用鎖讀寫，協調者解析時消耗）。
@@ -1906,7 +2163,7 @@ private:
     // PeekMessage 直接回 FALSE（見 parallel_peek_service）。協調者只在獨占映射鎖或全停下寫入，worker 持共用鎖讀取。
     std::uint64_t gui_peek_idle_until_{};
     // 核心已選定、尚未換入的單 slot 搶占替換者（resident_preempt_plan 回報 true 時記錄）；單槽換手選人時排除，避免同一
-    // 客體執行緒同時進入兩個 slot。搶占提交或重新選取平行集合時清除。
+    // 客體執行緒同時進入兩個 slot。搶占提交、撤銷或重新選取平行集合時清除。
     GuestState* resident_preempt_pending_{};
     // concurrent_guest_threads 的近似快取：世代號未變時每 8 次呼叫才重新走訪（多執行緒讀寫，鬆散原子）。
     struct ConcurrentGuestCache {
@@ -1946,7 +2203,8 @@ private:
     void advance_waitable_timers();
     void wake_threads(GuestMemory& memory);
     enum class ThreadWakeScope { All, Condition, Slim, Critical, Objects, Address };
-    bool resolve_thread_waits(GuestMemory&,ThreadWakeScope scope=ThreadWakeScope::All,std::uint64_t address=0);
+    bool resolve_thread_waits(GuestMemory&,ThreadWakeScope scope=ThreadWakeScope::All,std::uint64_t address=0,
+                              std::optional<std::uint64_t> sole_condition_waiter={});
     void wake_address_waiters(GuestMemory&,std::uint64_t address,bool single);
     void schedule(GuestState& state, GuestMemory& memory, bool control_requests_only=false);
     // 常駐平行時協調者在其他 worker 執行中切換 slot 0 的目前客體（只做 schedule 的保存／載入，不輪詢、不選人）。
@@ -2008,6 +2266,8 @@ private:
         std::uint64_t deadline{UINT64_MAX};bool private_logger{};
         // TraceSetInformation：TraceSetDisallowList 的提供者不能再啟用到此工作階段；TraceProviderBinaryTracking 旗標。
         std::vector<etw::Guid> disallowed;bool binary_tracking{};
+        // 工作階段 GUID：EventAccessControl 為它設定的權限取代預設權限（etw_session_access 帶 rights 時檢查）。
+        etw::Guid id{};
         bool operator==(const EtwSessionInfo&)const=default;
     };
     struct EtwConsumerInfo {
@@ -2066,7 +2326,9 @@ private:
     void cleanup_etw_thread(GuestState&,GuestMemory&,std::uint64_t);
     void poll_etw(GuestMemory&);
     std::uint64_t etw_next_deadline()const;
-    bool etw_session_access(const EtwSessionInfo&);
+    bool etw_session_access(const EtwSessionInfo&,std::uint32_t rights=0);
+    // 任一 ETW GUID（提供者或工作階段）的 WMIGUID／TRACELOG 權限：EventAccessControl 存於登錄的描述元，沒有時為預設描述元。
+    bool etw_guid_access(const etw::Guid&,std::uint32_t rights);
     std::uint32_t flush_etw_file(std::uint64_t);
     std::uint64_t etw_timestamp(std::uint32_t,const GuestState&)const;
     std::optional<std::uint32_t> invoke_volume(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -2157,6 +2419,17 @@ private:
     // 身分（第一個 handle 值）→ 物件；handle → {身分, 存取權}。身分同時作為偵錯控制者鍵值（不超過 DWORD）。
     std::map<std::uint64_t,DebugObjectRecord> debug_object_records_;
     std::map<std::uint64_t,std::pair<std::uint64_t,std::uint32_t>> debug_object_handles_;
+    // NtAllocateReserveObject 的保留物件：handle→{物件識別, 存取權, 種類（0 UserApcReserve、1 IoCompletionReserve）}。
+    std::map<std::uint64_t,std::tuple<std::uint64_t,std::uint32_t,std::uint32_t>> reserve_object_handles_;
+    // NtAlertThread 的使用者模式警示（執行緒識別碼），以及進行中的 NT 原生可警示等待（NtWaitFor*／NtSignalAndWait／NtDelayExecution）。
+    std::set<std::uint64_t> alerted_threads_;
+    std::map<std::uint64_t,std::size_t> native_alertable_waits_; // 執行緒 → NtDelayExecution 呼叫 SleepEx 時 NestedResult 框架的預期層數
+    // RtlResetRtlTranslations 設定的 {ANSI, OEM} 碼頁表；沒有設定時 Rtl ANSI／OEM 轉換使用程序 ANSI 碼頁（NlsAnsiCodePage，OEM 相同）。
+    std::optional<std::array<NlsCodePageTable,2>> rtl_translations_;
+    std::u16string rtl_to_unicode(const GuestMemory&,std::string_view bytes,bool oem) const;
+    std::string rtl_from_unicode(const GuestMemory&,std::u16string_view text,bool oem) const;
+    // 不超過 maximum 位元組、且不切斷多位元組字元的前綴長度。
+    std::size_t rtl_prefix(const GuestMemory&,std::string_view bytes,std::size_t maximum,bool oem) const;
     std::map<std::uint64_t,WaitCompletionPacketState> wait_completion_packets_;
     std::set<std::uint64_t> wait_completion_targets_;
     std::uint64_t retain_wait_completion_target(std::uint64_t);
@@ -2238,6 +2511,7 @@ private:
     void poll_named_mutex_promotions();
     // 監看執行緒已看到本程序的 handle 轉移通道可讀（其他程序的同步請求或回覆待處理）；只讀原子旗標。
     bool handle_transfer_requested() const noexcept;
+    std::shared_ptr<const std::atomic<bool>> handle_transfer_request_flag() const noexcept;
     bool handle_transfer_polling() const noexcept; // 通道沒有監看執行緒時，排程器須輪詢它。
     void watch_descriptor(int descriptor) noexcept; // 交給監看執行緒等待可讀（子程序回報管線等）。
     std::vector<int> child_pipe_descriptors() const; // 現有子程序的回報管線，供監看執行緒建立時加入。
@@ -2504,6 +2778,7 @@ private:
     std::optional<std::uint32_t> invoke_icon_api(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_shell_icons(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_ole_misc(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> invoke_ole_convert10(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_ntdll_tables(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_ntdll_trees(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_ntdll_registry(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -2814,6 +3089,21 @@ private:
     bool common_dialog_message(GuestMemory& memory, const GuiMessage& message,bool from_hook=false);
     void common_dialog_refresh(std::uint64_t handle);
     std::optional<std::uint32_t> invoke_shell(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service);
+    // shell_misc_dialogs.inc：PickIconDlg 的對話狀態、SHLimitInputEdit 的字元規則（以編輯框視窗為鍵）、SHDoDragDrop 的預設 IDropSource。
+    struct ShellPickIcon {std::u16string path,loaded,result_path;std::int32_t index{};std::uint64_t window{},image_list{};bool accepted{};};
+    std::map<std::uint64_t,ShellPickIcon> shell_pick_icons_;std::uint64_t next_shell_pick_icon_{1};
+    // setupapi 類別圖示：（Shell 圖示, 大小）→ 原生影像快取；SetupDiGetClassImageList 紀錄（Reserved 識別碼 → DLL 圖示類別 GUID 與影像索引）。
+    std::map<std::pair<std::uint32_t,std::uint32_t>,GuiIcon> setup_class_icon_cache_;
+    std::map<std::uint64_t,std::map<std::u16string,std::int32_t>> setup_class_image_lists_;std::uint64_t next_setup_class_image_list_{1};
+    // SetupDiGetWizardPage 的「選取裝置」頁：頁面代碼 → 集合、元素複本（SP_DEVINFO_DATA）、頁面視窗、使用的驅動程式清單型別與程序堆積區塊。
+    struct SetupWizardPage{std::uint64_t set{},window{};std::vector<std::uint8_t> element;std::uint32_t list_type{1};std::vector<std::uint64_t> blocks;};
+    std::map<std::uint64_t,SetupWizardPage> setup_wizard_pages_;std::uint64_t next_setup_wizard_page_{1};
+    // crypt32 I_CryptInstallAsn1Module：模組代碼（TLS 索引＋1）→ ASN1module_t、msasn1 模組、TLS 索引與各執行緒的編解碼器區塊。
+    struct CryptAsn1Module{std::uint64_t module{},library{};std::uint32_t tls{};std::vector<std::uint64_t> blocks;};
+    std::map<std::uint32_t,CryptAsn1Module> crypt_asn1_modules_;
+    struct ShellLimitInput {std::u16string valid,invalid;};
+    std::map<std::uint64_t,ShellLimitInput> shell_limit_inputs_;
+    std::map<std::uint64_t,std::uint32_t> shell_drop_sources_;std::uint64_t shell_drop_source_vtable_{};
     std::optional<std::uint32_t> invoke_recent_document(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> resume_recent_document(GuestState&,GuestMemory&,std::uint64_t,std::uint32_t);
     void discard_recent_document(GuestState&,GuestMemory&,std::uint64_t);
@@ -2832,6 +3122,8 @@ private:
     void discard_type_library_address(GuestState&,GuestMemory&,std::uint64_t);
     std::optional<std::uint32_t> finish_type_library_call(GuestState&,GuestMemory&,std::uint64_t);
     std::uint64_t load_type_library(GuestState&,GuestMemory&,std::u16string_view);
+    // 本引擎 IRecordInfo 物件的記錄大小與資源欄位；其他實作的 IRecordInfo 回 nullopt。型別庫資料不正確時丟 typelib::Error。
+    std::optional<RecordLayout> record_layout(GuestState&,GuestMemory&,std::uint64_t record_info);
     std::uint64_t type_library_info(GuestMemory&,std::uint64_t,std::uint32_t,bool native=false);
     std::uint64_t reference_type_library(GuestState&,GuestMemory&,std::uint64_t,std::uint32_t);
     std::uint32_t release_type_library(GuestState&,GuestMemory&,std::uint64_t);
@@ -2924,7 +3216,9 @@ private:
     // 殼層路徑的 SFGAO 屬性（IShellItem／IShellItemArray::GetAttributes 與 SHParseDisplayName 共用）；回傳 HRESULT。
     std::uint32_t shell_path_attributes(const std::u16string& path,std::uint32_t requested,std::uint32_t& masked);
     std::uint64_t create_shell_item_array(GuestMemory& memory,std::vector<std::u16string> paths);
-    static std::u16string known_folder_path(const GuestMemory& memory,std::uint64_t address); // KNOWNFOLDERID → 路徑（空字串＝不支援）
+    static std::u16string known_folder_path(const GuestMemory& memory,std::uint64_t address); // KNOWNFOLDERID → 預設路徑（空字串＝不支援）
+    // CSIDL（含本沙箱 0x100 以上的 KNOWNFOLDERID 編號）→ 目前路徑：current 時套用 SHSetFolderPath／SHSetKnownFolderPath 寫入的 User Shell Folders 重新導向。
+    std::u16string shell_folder_location(std::uint32_t id,bool current=true);
     // DT_PATH_ELLIPSIS 的路徑省略（DrawText、PathCompactPath、PathCompactPathEx、PathSetDlgItemPath 共用）。
     static std::u16string compact_path_text(std::u16string_view path,std::int32_t available,const std::function<std::int32_t(std::u16string_view)>& measure);
     // 以 DC 目前字型量測的路徑省略（與 GetTextExtentPoint 相同，不在 DC 表中的 DC 使用預設字型）；回傳結果與是否放得下。
@@ -2982,6 +3276,8 @@ private:
     std::uint32_t adopt_initial_process_parameters(GuestState&,GuestMemory&);
     std::uint64_t runtime_allocate(GuestMemory& memory, std::span<const std::uint8_t> bytes, std::size_t size = 0, std::size_t alignment = 16);
     std::uint64_t allocate_heap(GuestMemory& memory, std::uint64_t size, std::uint64_t heap = process_heap);
+    // 建立引擎的 IPropertyStore 物件（SHGetPropertyStore*、IShellItem2 的暫時屬性集共用）；配置失敗或已達上限時回 0。
+    std::uint64_t create_shell_property_store(GuestMemory& memory,GuiPropertyStore store);
     bool validate_heap(GuestMemory& memory,std::uint64_t heap,std::uint64_t pointer=0) const;
     bool validate_guest_heap(GuestMemory& memory,std::uint64_t heap,std::uint64_t pointer=0) const;
     std::uint64_t reallocate_heap(GuestMemory& memory, std::uint64_t address, std::uint64_t size, const GuestState& state);
@@ -3162,10 +3458,40 @@ private:
     struct ComMonikerEnum {std::vector<std::uint64_t> items;std::size_t position{};std::uint32_t references{1};bool operator==(const ComMonikerEnum&) const = default;};
     std::map<std::uint64_t,ComMonikerEnum> com_moniker_enums_;
     std::array<std::uint64_t,4> com_moniker_vtables_{};
+    // OBJREF moniker 顯示名稱的封送資料（MSHLFLAGS_NORMAL、MSHCTX_DIFFERENTMACHINE）：沒有被解封送時比照 DCOM rundown，
+    // 超過 6 分鐘或累積 256 份時以 CoReleaseMarshalData 回收。
+    struct ObjrefDisplayPacket {std::chrono::steady_clock::time_point created;std::vector<std::uint8_t> data;};
+    std::vector<ObjrefDisplayPacket> objref_display_packets_;
     std::map<std::uint64_t,std::pair<std::uint8_t,std::uint32_t>> com_moniker_factories_; // 系統 moniker class factory：kind 與參考數
     std::uint64_t com_moniker_table(GuestMemory&,unsigned which);
     std::uint64_t create_com_moniker(GuestMemory&,ComMoniker value);
     bool begin_moniker_com(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // hlink.dll（windows_hlink.cpp）：IHlink（含 IPersistStream）、瀏覽內容（導覽堆疊、登錄的物件、視窗資訊）、IEnumHLITEM、
+    // 延伸服務（IExtensionServices／IHttpNegotiate／IAuthenticate）與 StdHlink／StdHlinkBrowseContext 的類別工廠；moniker、站台與登錄物件各持有一個參考。
+    struct HlinkState {
+        std::uint32_t references{1};std::uint64_t moniker{},site{};std::uint32_t site_data{};bool dirty{};
+        std::optional<std::u16string> location,friendly,frame,params;
+        bool operator==(const HlinkState&) const = default;
+    };
+    struct HlinkStackItem {std::uint32_t id{};std::uint64_t moniker{};std::optional<std::u16string> location,friendly;bool operator==(const HlinkStackItem&) const = default;};
+    struct HlinkBrowseState {
+        std::uint32_t references{1},next_id{1},next_cookie{1};std::vector<HlinkStackItem> stack;std::size_t current{};std::vector<std::uint8_t> window_info;
+        std::map<std::uint32_t,std::pair<std::uint64_t,std::uint64_t>> registered; // 登錄碼 → (物件, moniker)
+        bool operator==(const HlinkBrowseState&) const = default;
+    };
+    struct HlinkItemEnum {std::uint32_t references{1};std::vector<std::pair<std::uint32_t,std::u16string>> items;std::size_t position{};bool operator==(const HlinkItemEnum&) const = default;};
+    struct HlinkExtension {std::uint32_t references{1};std::uint64_t window{};std::optional<std::u16string> headers,user,password;bool operator==(const HlinkExtension&) const = default;};
+    std::map<std::uint64_t,HlinkState> hlinks_;
+    std::map<std::uint64_t,HlinkBrowseState> hlink_contexts_;
+    std::map<std::uint64_t,HlinkItemEnum> hlink_enums_;
+    std::map<std::uint64_t,HlinkExtension> hlink_extensions_;
+    std::map<std::uint64_t,std::pair<std::uint8_t,std::uint32_t>> hlink_factories_; // 種類（0 StdHlink、1 瀏覽內容）與參考數
+    std::array<std::uint64_t,8> hlink_vtables_{};
+    std::uint64_t hlink_table(GuestMemory&,unsigned which);
+    std::uint64_t create_hlink_object(GuestMemory&,unsigned kind); // 0 IHlink、1 瀏覽內容、2 列舉、3 延伸服務、4 類別工廠；失敗擲 bad_alloc
+    std::uint32_t create_hlink_instance(GuestMemory&,unsigned kind,const std::array<std::uint8_t,16>& iid,std::uint64_t& out);
+    bool begin_hlink_com(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> invoke_hlink(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     // DirectShow 濾鏡圖與音訊轉譯濾鏡（windows_directshow.cpp）。
     std::uint32_t get_directshow_class_factory(GuestState&,GuestMemory&,const WindowsCall&);
     std::optional<std::uint32_t> invoke_directshow(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -3227,7 +3553,8 @@ private:
     bool random_bytes(std::span<std::uint8_t> bytes);
     std::optional<std::uint32_t> invoke_dpapi(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_credentials(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
-    std::uint32_t security_audit_event(std::uint32_t id,bool success,std::uint16_t category,std::span<const std::u16string> strings,std::span<const std::uint8_t> sid);
+    std::uint32_t security_audit_event(std::uint32_t id,bool success,std::uint16_t category,std::span<const std::u16string> strings,std::span<const std::uint8_t> sid,
+                                       std::u16string_view source=u"Microsoft-Windows-Security-Auditing");
     std::uint32_t data_protection_audit(std::u16string_view,std::span<const std::uint8_t>,std::uint32_t,bool,std::uint32_t status=0);
     std::uint32_t legacy_crypto_call(GuestMemory&,const WindowsCall&,std::string_view);
     std::uint64_t acquire_crypto_provider(std::string,std::string,std::uint32_t,std::uint32_t);
@@ -3250,6 +3577,7 @@ private:
     // WinVerifyTrust 與 SIP 共用的主體檔案內容（handle 或檔名）；SIP（CryptSIP*）的實作在 windows_sip.inc。
     std::vector<std::uint8_t> trust_file_contents(GuestMemory&,std::uint64_t handle,std::uint64_t path);
     std::optional<std::uint32_t> invoke_sip(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    bool wintrust_page_hashes_default_{}; // WintrustSetDefaultIncludePEPageHashes：SIP 建立 PE 間接資料時是否預設附頁面雜湊（每個程序）。
     ClrKeySettings clr_key_settings();
     std::uint32_t clr_sign_call(GuestState&,GuestMemory&,const WindowsCall&,std::string_view);
     std::uint32_t clr_key_pair_call(GuestState&,GuestMemory&,const WindowsCall&,std::string_view);
@@ -3269,13 +3597,14 @@ private:
     std::uint64_t coalesce_waitable_timer(const WaitObject&)const;
     void cancel_waitable_timer_apcs(std::uint64_t);
     // routes：NotifyRouteChange（IPv4 路由表快照），否則 NotifyAddrChange（IPv4 位址快照）。
-    struct AddressNotification {std::uint64_t overlapped{},event{};std::vector<std::uint8_t> snapshot;bool pending{true},routes{};};
+    // persistent：DhcpRegisterParamChange 的登錄（沒有 OVERLAPPED，每次變化都觸發事件並更新快照，直到 DhcpDeRegisterParamChange）。
+    struct AddressNotification {std::uint64_t overlapped{},event{};std::vector<std::uint8_t> snapshot;bool pending{true},routes{},persistent{};};
     std::map<std::uint64_t,AddressNotification> address_notifications_;
     std::uint64_t next_address_notification_{0xb0000},address_poll_time_{};
     // NotifyIpInterfaceChange／NotifyRouteChange2／NotifyUnicastIpAddressChange：註冊時記下基準列，輪詢時比較穩定欄位，
     // 每個註冊同一時間只派送一個回呼（工作執行緒上的 RegisteredWait，mib_owner 指回註冊）。
     struct MibNotification {
-        std::uint32_t kind{}; // 0 IP 介面、1 路由、2 單播位址
+        std::uint32_t kind{}; // 0 IP 介面、1 路由、2 單播位址、3 穩定單播表、4 Teredo 連接埠（沒有快照，只送初始通知）
         std::uint16_t family{};
         std::uint64_t callback{},context{},work{},payload{};
         // closing：已取消；waiter：取消者正等待執行中的回呼結束，由取消者移除，否則回呼結束時移除。
@@ -3286,6 +3615,10 @@ private:
         bool operator==(const MibNotification&) const = default;
     };
     std::map<std::uint64_t,MibNotification> mib_notifications_;
+    // DisableMediaSense 尚未完成的請求（依呼叫順序）：非同步者保存客體 OVERLAPPED 與 hEvent；同步者保存引擎建立、呼叫執行緒正在等待的事件。
+    // RestoreMediaSense 每次完成最前面的一筆；項目數即目前的停用參照數。
+    struct MediaSenseRequest {std::uint64_t overlapped{},event{};};
+    std::vector<MediaSenseRequest> media_sense_requests_;
     // urlmon 下載交給 IBindStatusCallback 的 IBinding（Abort、優先權與結束結果）。
     struct UrlBinding {std::uint32_t references{1},result{};std::int32_t priority{};bool aborted{},completed{};bool operator==(const UrlBinding&) const = default;};
     std::map<std::uint64_t,UrlBinding> url_bindings_;
@@ -3378,6 +3711,23 @@ private:
     std::uint32_t windows_file_type(std::uint64_t) const;
     FileInformation file_handle_information(std::uint64_t);
     std::array<std::shared_ptr<NativeConsole>,3> consoles_{};
+    // CreatePseudoConsole（windows_pseudo_console.inc）：HPCON（客體堆積區塊位址）→ 宿主 pty 與兩條轉接執行緒。
+    std::map<std::uint64_t,std::shared_ptr<PseudoConsole>> pseudo_consoles_;
+    // RtlCreateQueryDebugBuffer 建立的偵錯資訊緩衝區：檢視基址 → {保留大小, 已提交大小}（不信任客體可改寫的標頭欄位）。
+    std::map<std::uint64_t,std::pair<std::uint64_t,std::uint64_t>> debug_buffers_;
+    // RtlInitializeNtUserPfn 保存的用戶端回呼表副本（ClientProcsA、ClientProcsW、ClientWorkers）。
+    struct NtUserPfn {std::uint64_t block{},capacity{};std::array<std::uint64_t,3> tables{};bool initialized{};} ntuser_pfn_;
+    std::optional<std::uint32_t> invoke_pseudo_console(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    int pseudo_console_terminal(std::uint64_t) const; // pty 從端描述元；不是有效 HPCON 時回 -1
+    void attach_pseudo_console_client(std::uint64_t,std::uint32_t,std::function<bool()>);
+    // 主控台身分為 identity 的存活程序（不含目前程序）。
+    std::vector<std::uint32_t> console_attached_processes(std::uint64_t identity);
+    // 虛擬主控台的共用主控台身分（同一個 HPCON 的用戶端共用，未知為 0）與身分序號。
+    std::uint64_t pseudo_console_identity(std::uint64_t) const;
+    std::uint32_t pseudo_console_sequence_{};
+    // 原生終端主控台的 Ctrl+C：SIGINT 只記下要求，排程點再轉成 CTRL_C_EVENT（windows_console.cpp）。
+    void install_console_interrupt();
+    void service_console_interrupt(GuestMemory&);
     // CreateConsoleScreenBuffer 的螢幕緩衝區（windows_console_screen.cpp）：額外 handle（0x104 起，間隔 4）對應共享的螢幕內容。
     // 作用中的螢幕內容一律放在主控台共用緩衝區，其餘保存在狀態物件；操作非作用中的螢幕時，服務入口暫時換入其內容
     // 並以不顯示的視窗取代原生視窗，處理完再換回。console_screen_count_ 為 0 時入口完全不檢查。
@@ -3400,7 +3750,8 @@ private:
     std::optional<std::uint32_t> invoke_console(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_console_control(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     void publish_console_identity(bool attached,bool fresh=false);
-    std::uint32_t generate_console_control(GuestMemory&,std::uint32_t,std::uint32_t);
+    // post：只送出、不等其他成員回覆（SIGINT 的排程點轉送；GenerateConsoleCtrlEvent 維持同步並回報錯誤）。
+    std::uint32_t generate_console_control(GuestMemory&,std::uint32_t,std::uint32_t,bool post=false,std::uint64_t origin=0);
     struct ConsoleMember {std::uint32_t pid,group;std::uint64_t birth;};
     std::uint32_t console_members(std::vector<ConsoleMember>&);
     // 主控台別名與命令歷程使用的執行檔名稱：SetConsoleInputExeName 設定值，否則為主程式檔名。
@@ -3410,7 +3761,7 @@ private:
     std::uint32_t console_terminal_write(unsigned stream,std::string_view text);
     std::vector<std::uint64_t> gui_broadcast_targets() const;
     std::optional<std::uint32_t> invoke_user32_legacy(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
-    std::uint32_t receive_console_control(GuestMemory&,std::uint32_t,std::uint64_t,std::uint64_t,std::uint32_t,std::uint32_t);
+    std::uint32_t receive_console_control(GuestMemory&,std::uint32_t,std::uint64_t,std::uint64_t,std::uint32_t,std::uint32_t,std::uint64_t origin=0);
     std::uint32_t queue_console_control(GuestMemory&,std::uint32_t);
     bool console_input_ready(std::uint64_t,unsigned=0);
     bool console_text_ready(bool,int=0);
@@ -3478,6 +3829,10 @@ private:
     std::uint64_t guest_heap_mutations_{},guest_heap_walk_generation_{UINT64_MAX},guest_heap_walk_heap_{};
     std::vector<std::pair<std::uint64_t,std::uint64_t>> guest_heap_walk_blocks_,guest_heap_walk_free_;
     const std::vector<std::pair<std::uint64_t,std::uint64_t>>& guest_heap_allocated_blocks(GuestMemory& memory, std::uint64_t heap = process_heap);
+    // 區塊歸屬（HeapWalk 與 heap_blocks 共用）：有 chunk 擁有者紀錄時依紀錄，否則屬於程序 heap。
+    bool heap_block_belongs(std::uint64_t pointer, std::uint64_t heap) const;
+    // 一次列出 heap 的全部使用中區塊（位址遞增，含客體配置區的區塊）；與逐筆 HeapWalk 的結果相同，但只走訪一次。
+    std::vector<std::pair<std::uint64_t,std::uint64_t>> heap_blocks(GuestMemory& memory, std::uint64_t heap);
     void guest_heap_flush_thread_cache(GuestMemory& memory, std::uint64_t teb);
     GuestAddress guest_locale_lock_state_{};
     // Win32／Win64 TEB、TLS 與 pseudo handle 共用常式；只快取入口，不快取客體資料。
@@ -3529,16 +3884,27 @@ private:
     // 一併歸還，因此沒有存活物件的頁面與一般釋放一樣立即解除映射，已提交量不變。X64ARM_HEAP_QUICK=0 停用。
     // 比照 LFH 的啟用方式：同一 heap、同一級距累計釋放 heap_quick_activation 次後才開始保留，少量配置的版面不變。
     static constexpr std::size_t heap_quick_classes=64,heap_quick_depth=256,heap_quick_activation=16;
+    // 大區塊（4 KiB 到 x86 508 KiB（Windows heap 的 VirtualMemoryThreshold）、x64 1 MiB（門檻 1016 KiB 再涵蓋常見的整 1 MiB 配置）；依精確大小）另成清單，預設開啟
+    //（X64ARM_HEAP_LARGE_QUICK=0 關閉）：釋放時保留內部整頁映射，同一 heap 同大小的下次配置直接重用並清零，不必解除再建立映射
+    //（工作集監看下每次映射變更都要全停重建 MMU 表）。更大的區塊直接配置、釋放即歸還（2 MiB 以上的相鄰空洞照常合併）。不受「頁面只剩快速區塊
+    // 即歸還」的規則影響，改以每個 heap 的保留量上限與每種大小的深度控管；超過上限時依保留先後淘汰最舊的區塊（載入期間大量一次性
+    // 大小不會佔住額度，讓常用大小持續命中）；走訪、整理、銷毀或一般配置失敗前同樣先歸還。
+    static constexpr std::size_t heap_large_quick_min=4096,heap_large_quick_max_x86=0x7f000,heap_large_quick_max_x64=0x100000,
+        heap_large_quick_depth=8,heap_large_quick_budget=std::size_t{32}<<20;
     struct HeapQuickBins {
         std::array<std::vector<std::uint64_t>,heap_quick_classes> lists{};
         std::array<std::uint32_t,heap_quick_classes> activity{};
+        std::map<std::size_t,std::vector<std::uint64_t>> large{};
+        std::map<std::uint64_t,std::uint64_t> large_age{};   // 保留序號 → 位址（最舊的先淘汰）
+        std::size_t large_bytes{};
+        std::uint64_t large_clock{};
         bool operator==(const HeapQuickBins&)const=default;
     };
-    struct HeapQuickBlock {std::size_t size{};std::uint64_t heap{};bool operator==(const HeapQuickBlock&)const=default;};
+    struct HeapQuickBlock {std::size_t size{};std::uint64_t heap{};std::uint64_t age{};bool operator==(const HeapQuickBlock&)const=default;};
     std::map<std::uint64_t,HeapQuickBins> heap_quick_bins_;      // heap → 各級距清單與啟用計數
     std::map<std::uint64_t,HeapQuickBlock> heap_quick_blocks_;   // 位址 → 尺寸與所屬 heap
     std::map<std::uint64_t,unsigned> heap_quick_pages_; // 頁 → 該頁上的快速區塊數（包含在 heap_pages 參照內）
-    bool retain_heap_quick(std::map<std::uint64_t,std::size_t>::iterator allocation);
+    bool retain_heap_quick(GuestMemory& memory,std::map<std::uint64_t,std::size_t>::iterator allocation);
     bool release_heap_block(GuestMemory& memory,std::map<std::uint64_t,std::size_t>::iterator allocation);
     void evict_heap_quick_block(GuestMemory& memory,std::uint64_t address);
     void evict_heap_quick_page(GuestMemory& memory,std::uint64_t page);

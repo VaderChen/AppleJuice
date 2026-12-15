@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -19,6 +20,8 @@ struct EventQuery {
     std::vector<EventRecord> records;
     std::size_t position{};
     std::uint64_t thread{};
+    // EvtGetQueryInfo：查詢的路徑（通道名稱或記錄檔路徑）。
+    std::vector<std::u16string> names;
     bool operator==(const EventQuery&) const = default;
 };
 struct EventRenderContext {
@@ -72,6 +75,45 @@ struct EventSubscription {
     std::uint8_t closing{};
     bool operator==(const EventSubscription&) const = default;
 };
+// 發行者中繼資料的陣列項目（通道參照、層級、工作、作業碼、關鍵字）：名稱、值、訊息識別碼、旗標、通道參照的索引與工作的事件 GUID。
+struct EventMetadataItem {
+    std::u16string name;
+    std::uint64_t value{};
+    std::uint32_t message{0xffffffffU}, flags{}, index{};
+    std::array<std::uint8_t,16> guid{};
+    bool operator==(const EventMetadataItem&) const = default;
+};
+// 資訊清單的事件定義（EvtNextEventMetadata 的 handle）；範本為 XML 文字。
+struct EventDefinition {
+    std::uint32_t id{}, version{}, channel{}, level{}, opcode{}, task{}, message{0xffffffffU};
+    std::uint64_t keywords{};
+    std::u16string template_xml;
+    bool operator==(const EventDefinition&) const = default;
+};
+// EvtOpenPublisherMetadata：傳統事件來源（EventLog\<記錄>\<來源>）或資訊清單發行者（WINEVT\Publishers\{GUID}），開啟時讀入登錄與 WEVT_TEMPLATE。
+// archived：由 EvtArchiveExportedLog 產生的 LocaleMetaData 讀入，訊息改查 archive（0 事件訊息、1 參數訊息、2 類別訊息）。
+struct EventPublisherMetadata {
+    std::u16string name, resource_file, parameter_file, message_file, category_file, help_link;
+    std::array<std::uint8_t,16> guid{};
+    std::uint32_t message{0xffffffffU}, locale{};
+    bool legacy{}, archived{};
+    std::array<std::vector<EventMetadataItem>,5> arrays; // 通道參照、層級、工作、作業碼、關鍵字
+    std::vector<EventDefinition> events;
+    std::array<std::map<std::uint32_t,std::u16string>,3> archive;
+    bool operator==(const EventPublisherMetadata&) const = default;
+};
+// EvtGetPublisherMetadataProperty 傳回的物件陣列：陣列種類（0～4，同上）與項目複本（發行者 handle 關閉後仍可使用）。
+struct EventObjectArray {
+    unsigned kind{};
+    std::vector<EventMetadataItem> items;
+    bool operator==(const EventObjectArray&) const = default;
+};
+// EvtOpenEventMetadataEnum：事件定義複本與目前位置。
+struct EventMetadataEnum {
+    std::vector<EventDefinition> events;
+    std::size_t position{};
+    bool operator==(const EventMetadataEnum&) const = default;
+};
 struct EventLogState {
     std::uint64_t next{0x69000000};
     std::map<std::uint64_t,EventSource> sources;
@@ -85,6 +127,11 @@ struct EventLogState {
     std::map<std::uint64_t,EventLogFile> log_files;
     std::map<std::uint64_t,EventBookmark> bookmarks;
     std::map<std::uint64_t,EventSubscription> subscriptions;
+    std::map<std::uint64_t,EventChannelEnum> publisher_enums;
+    std::map<std::uint64_t,EventPublisherMetadata> publishers;
+    std::map<std::uint64_t,EventObjectArray> object_arrays;
+    std::map<std::uint64_t,EventMetadataEnum> metadata_enums;
+    std::map<std::uint64_t,EventDefinition> event_metadata;
     bool operator==(const EventLogState&) const = default;
 };
 }

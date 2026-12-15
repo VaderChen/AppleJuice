@@ -38,7 +38,7 @@ std::span<const WindowsServiceDescriptor> crt_string_service_descriptors(){
         {"ntdll.dll","RtlInitUnicodeString",2},{"ntdll.dll","RtlInitUnicodeStringEx",2},
         {"ntdll.dll","RtlInitAnsiString",2},{"ntdll.dll","RtlInitAnsiStringEx",2},{"ntdll.dll","RtlInitString",2},
         {"ntdll.dll","RtlCreateUnicodeString",2},{"ntdll.dll","RtlCreateUnicodeStringFromAsciiz",2},
-        {"ntdll.dll","RtlUnicodeStringToAnsiString",3},{"ndis.sys","NdisUnicodeStringToAnsiString",2},
+        {"ntdll.dll","RtlUnicodeStringToAnsiString",3},{"ntdll.dll","RtlUnicodeStringToOemString",3},{"ndis.sys","NdisUnicodeStringToAnsiString",2},
         {"ntdll.dll","RtlFreeAnsiString",1},{"ntdll.dll","RtlFormatCurrentUserKeyPath",1},
 #define CRT_INTEGER_TEXT(name, unit, input, bits, sign, wide) \
         {"crt",#name,3,(bits==64)},{"crt",#name "_s",4,(bits==64)},
@@ -165,7 +165,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_string(GuestState& stat
     if((service.family=="ntdll.dll" && symbol.starts_with("Rtl")) || ndis_to_ansi){
         const bool raw=symbol=="RtlMultiByteToUnicodeN" || symbol=="RtlOemToUnicodeN" || symbol=="RtlUnicodeToMultiByteN" || symbol=="RtlUnicodeToOemN" || symbol=="RtlMultiByteToUnicodeSize" || symbol=="RtlUnicodeToMultiByteSize";
         if(raw){
-            const bool sizing=symbol.ends_with("Size"),to_unicode=!symbol.starts_with("RtlUnicodeTo");
+            const bool sizing=symbol.ends_with("Size"),to_unicode=!symbol.starts_with("RtlUnicodeTo"),oem=symbol.find("Oem")!=std::string_view::npos;
             const auto source=arg(sizing?1:3);const auto length=static_cast<std::uint32_t>(arg(sizing?2:4));
             const auto count_pointer=arg(sizing?0:2),destination=sizing?0:arg(0);
             const auto capacity=sizing?0U:static_cast<std::uint32_t>(arg(1));
@@ -173,14 +173,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_string(GuestState& stat
             if((sizing && !count_pointer) || (length && !source) || (!sizing && capacity && !destination) || (!to_unicode && (length&1U)))return finish(0xc000000dU);
             if(count_pointer)memory.check(GuestAddress{count_pointer},4,Access::Write);
             if(length>output_limit)return finish(0xc0000017U);
-            // ACP 與 OEMCP 均沿用引擎的 UTF-8 碼頁；精確長度保留內嵌 NUL，不自動附加終止字元。
+            // ANSI／OEM 碼頁見 rtl_to_unicode（預設程序 ANSI 碼頁，RtlResetRtlTranslations 後為其碼頁表）；精確長度保留內嵌 NUL，不自動附加終止字元。
             try {
                 std::vector<std::uint8_t> data;
                 if(to_unicode){
                     std::string bytes(length,'\0');memory.read(GuestAddress{source},std::span(reinterpret_cast<std::uint8_t*>(bytes.data()),bytes.size()));
-                    auto value=utf8_to_utf16_lossy(bytes);data=utf16_bytes(value);data.resize(data.size()-2);
+                    auto value=rtl_to_unicode(memory,bytes,oem);data=utf16_bytes(value);data.resize(data.size()-2);
                 }else {
-                    const auto bytes=utf16_to_utf8_lossy(read_utf16_counted(memory,GuestAddress{source},length/2));data.assign(bytes.begin(),bytes.end());
+                    const auto bytes=rtl_from_unicode(memory,read_utf16_counted(memory,GuestAddress{source},length/2),oem);data.assign(bytes.begin(),bytes.end());
                 }
                 std::size_t written=data.size();
                 if(!sizing){
@@ -191,7 +191,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_string(GuestState& stat
                             const auto last=static_cast<unsigned>(data[written-2])|(static_cast<unsigned>(data[written-1])<<8);
                             if(last>=0xd800 && last<=0xdbff)written-=2;
                         }
-                    }else if(written<data.size())while(written && (data[written]&0xc0U)==0x80U)--written;
+                    }else if(written<data.size())written=rtl_prefix(memory,std::string_view(reinterpret_cast<const char*>(data.data()),data.size()),written,oem);
                     if(written)memory.write(GuestAddress{destination},std::span(data).first(written));
                 }
                 if(count_pointer)memory.store(GuestAddress{count_pointer},32,written);
@@ -213,7 +213,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_string(GuestState& stat
                 header(0,0,0);return finish(0);
             }
             const bool create=symbol.starts_with("RtlCreate"),format=symbol=="RtlFormatCurrentUserKeyPath";
-            const bool unicode=!ndis_to_ansi && symbol!="RtlUnicodeStringToAnsiString";
+            const bool oem=symbol=="RtlUnicodeStringToOemString";
+            const bool unicode=!ndis_to_ansi && symbol!="RtlUnicodeStringToAnsiString" && !oem;
             const bool allocate=create || format || (!ndis_to_ansi && (arg(2)&255U));
             std::vector<std::uint8_t> data;
             try {
@@ -221,19 +222,19 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_string(GuestState& stat
                 if(format){initialize_tokens();text=u"\\Registry\\User\\"+utf8_to_utf16(token_user_sid_string(effective_token_id()));}
                 else if(create){
                     if(!arg(1))return finish(0);
-                    text=symbol=="RtlCreateUnicodeString"?read_utf16(memory,GuestAddress{arg(1)},32766):ansi_to_utf16_lossy(read_ansi(memory,arg(1),65534));
+                    text=symbol=="RtlCreateUnicodeString"?read_utf16(memory,GuestAddress{arg(1)},32766):rtl_to_unicode(memory,read_ansi(memory,arg(1),65534),false);
                 }else {
                     if(!arg(1))return finish(0xc000000dU);
                     memory.check(GuestAddress{arg(1)},pointer_size*2U,Access::Read);
                     const auto length=memory.load(GuestAddress{arg(1)},16),capacity=memory.load(GuestAddress{arg(1)+2},16),buffer=memory.load(GuestAddress{arg(1)+pointer_size},width);
                     if(length>capacity || (length && !buffer) || (!unicode && (length&1U)))return finish(0xc000000dU);
-                    if(unicode){std::string source(static_cast<std::size_t>(length),'\0');memory.read(GuestAddress{buffer},std::span(reinterpret_cast<std::uint8_t*>(source.data()),source.size()));text=utf8_to_utf16_lossy(source);}
+                    if(unicode){std::string source(static_cast<std::size_t>(length),'\0');memory.read(GuestAddress{buffer},std::span(reinterpret_cast<std::uint8_t*>(source.data()),source.size()));text=rtl_to_unicode(memory,source,false);}
                     else text=read_utf16_counted(memory,GuestAddress{buffer},static_cast<std::size_t>(length/2));
                 }
-                // 使用程序的 ANSI 碼頁；計數字串保留內嵌 NUL。
+                // 使用 Rtl 的 ANSI／OEM 碼頁（預設程序 ANSI 碼頁）；計數字串保留內嵌 NUL。
                 if(unicode)data=utf16_bytes(text);
                 else {
-                    const auto source=process_ansi_is_utf8()?utf16_to_utf8_lossy(text):utf16_to_ansi(text);
+                    const auto source=rtl_from_unicode(memory,text,oem);
                     data.assign(source.begin(),source.end());data.push_back(0);
                 }
             }catch(const std::invalid_argument&){return finish(create?0U:0xc000000dU);}
@@ -252,7 +253,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_string(GuestState& stat
                     if(!capacity){memory.store(GuestAddress{output},16,0);return finish(0x80000005U);}
                     if(!buffer)return finish(0xc000000dU);
                     const std::string_view encoded(reinterpret_cast<const char*>(data.data()),length);
-                    const auto count=ansi_prefix_length(encoded,static_cast<std::size_t>(capacity-1));
+                    const auto count=rtl_prefix(memory,encoded,static_cast<std::size_t>(capacity-1),oem);
                     memory.check(GuestAddress{buffer},count+1,Access::Write);memory.write(GuestAddress{buffer},std::span(data).first(count));memory.store(GuestAddress{buffer+count},8,0);
                     memory.store(GuestAddress{output},16,count);return finish(0x80000005U);
                 }

@@ -59,7 +59,7 @@ void WindowsServices::poll_mib_notifications(GuestMemory& memory){
         if(refresh_configuration(config,true,false)){
             std::map<std::pair<std::uint32_t,std::uint16_t>,std::map<std::vector<std::uint8_t>,std::vector<std::uint8_t>>> snapshots;
             for(auto& [owner,n]:mib_notifications_){
-                (void)owner;if(n.closing)continue;
+                (void)owner;if(n.closing || n.kind==4)continue;
                 auto current=snapshots.find({n.kind,n.family});
                 if(current==snapshots.end()){std::map<std::vector<std::uint8_t>,std::vector<std::uint8_t>> rows;if(mib_snapshot(config,n.kind,n.family,rows))continue;current=snapshots.emplace(std::pair{n.kind,n.family},std::move(rows)).first;}
                 const auto& rows=current->second;

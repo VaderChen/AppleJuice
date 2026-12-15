@@ -1,4 +1,5 @@
 #include "x64arm/windows_services.hpp"
+#include "service_callback_task.hpp"
 #include "ansi_codepage.hpp"
 #include "cng_algorithms.hpp"
 #include "cng_asymmetric.hpp"
@@ -6,6 +7,8 @@
 #include "crypto_text.hpp"
 #include "crypto_digest.hpp"
 #include "x64arm/registry_store.hpp"
+#include "x64arm/private_key_store.hpp"
+#include "ncrypt_key_store.hpp"
 #include "clr_signature_verification.hpp"
 #include "legacy_crypto_catalog.hpp"
 #include <algorithm>
@@ -94,7 +97,7 @@ std::span<const WindowsServiceDescriptor> crypto_service_descriptors() {
         {"bcrypt.dll","BCryptRegisterConfigChangeNotify",1},{"bcrypt.dll","BCryptUnregisterConfigChangeNotify",1},
         {"bcrypt.dll","BCryptAddContextFunctionProvider",6},{"bcrypt.dll","BCryptRemoveContextFunctionProvider",5},{"bcrypt.dll","BCryptRegisterProvider",3},{"bcrypt.dll","BCryptUnregisterProvider",1},
         {"bcrypt.dll","BCryptGetFipsAlgorithmMode",1},{"bcrypt.dll","BCryptDeriveKeyCapi",5},{"bcrypt.dll","BCryptKeyDerivation",6},
-        {"ncrypt.dll","NCryptOpenStorageProvider",3},{"ncrypt.dll","NCryptFreeObject",1},
+        {"ncrypt.dll","NCryptOpenStorageProvider",3},{"ncrypt.dll","NCryptTranslateHandle",6,0,0,0x30},{"ncrypt.dll","NCryptNotifyChangeKey",3,0,0,0x4},{"ncrypt.dll","NCryptCreateClaim",8,0,0,0xa4},{"ncrypt.dll","NCryptVerifyClaim",8,0,0,0xa4},{"ncrypt.dll","NCryptFreeObject",1},
         {"ncrypt.dll","NCryptEnumStorageProviders",3,0,0,0x4},
         {"ncrypt.dll","NCryptCreatePersistedKey",6},{"ncrypt.dll","NCryptFinalizeKey",2},
         {"ncrypt.dll","NCryptOpenKey",5},{"ncrypt.dll","NCryptDeleteKey",2},
@@ -110,21 +113,29 @@ std::span<const WindowsServiceDescriptor> crypto_service_descriptors() {
         {"wintrust.dll","WintrustAddActionID",3},{"wintrust.dll","WintrustRemoveActionID",1},
         {"wintrust.dll","WintrustLoadFunctionPointers",2},
         {"wintrust.dll","WintrustAddDefaultForUsage",2},{"wintrust.dll","WintrustGetDefaultForUsage",3,0,0,1},
-        {"internal-wintrust","Allocate",1,0,0,1,true},{"internal-wintrust","Free",1,0,0,0,true},
-        {"internal-wintrust","AddStore",2,0,0,0,true},{"internal-wintrust","AddSigner",4,0,0,6,true},
-        {"internal-wintrust","AddCertificate",5,0,0,14,true},{"internal-wintrust","AddPrivateData",2,0,0,0,true},
+        // PFN_CPD_*：Windows 的 wintrust 以 stdcall 為預設建置，與 PFN_PROVIDER_* 步驟同為 stdcall（由被呼叫端清理參數）。
+        {"internal-wintrust","Allocate",1,0,0,1},{"internal-wintrust","Free",1},
+        {"internal-wintrust","AddStore",2},{"internal-wintrust","AddSigner",4,0,0,6},
+        {"internal-wintrust","AddCertificate",5,0,0,14},{"internal-wintrust","AddPrivateData",2},
         {"wintrust.dll","WTHelperProvDataFromStateData",1},{"wintrust.dll","WTHelperGetProvSignerFromChain",4,0,0,14},{"wintrust.dll","WTHelperGetProvCertFromChain",2,0,0,2},
         {"wintrust.dll","WTHelperGetProvPrivateDataFromChain",2},
         {"wintrust.dll","WTHelperCertIsSelfSigned",2,0,0,1},
         {"wintrust.dll","WTHelperCertFindIssuerCertificate",7,0,0,0x12},
         {"wintrust.dll","WTHelperCertCheckValidSignature",1},
         {"wintrust.dll","SoftpubInitialize",1},{"wintrust.dll","SoftpubDefCertInit",1},
+        // 預設信任提供者的步驟（softpub.h；Windows 匯出為 stdcall）。
+        {"wintrust.dll","SoftpubLoadMessage",1},{"wintrust.dll","SoftpubLoadSignature",1},{"wintrust.dll","WintrustCertificateTrust",1},
+        {"wintrust.dll","GenericChainCertificateTrust",1},{"wintrust.dll","HTTPSCertificateTrust",1},{"wintrust.dll","SoftpubCheckCert",4,0,0,0xe},
+        {"wintrust.dll","SoftpubAuthenticode",1},{"wintrust.dll","GenericChainFinalProv",1},{"wintrust.dll","HTTPSFinalProv",1},
+        {"wintrust.dll","DriverInitializePolicy",1},{"wintrust.dll","DriverFinalPolicy",1},{"wintrust.dll","DriverCleanupPolicy",1},
+        {"wintrust.dll","OfficeInitializePolicy",1},{"wintrust.dll","OfficeCleanupPolicy",1},{"wintrust.dll","SoftpubCleanup",1},
+        {"wintrust.dll","SoftpubDumpStructure",1},{"wintrust.dll","FindCertsByIssuer",7,0,0,0x50},{"wintrust.dll","SoftpubDllRegisterServer",0},{"wintrust.dll","SoftpubDllUnregisterServer",0},{"wintrust.dll","OpenPersonalTrustDBDialog",1},
         {"wintrust.dll","CryptCATAdminAcquireContext",3,0,0,4},{"wintrust.dll","CryptCATAdminAcquireContext2",5,0,0,16},
         {"wintrust.dll","CryptCATAdminCalcHashFromFileHandle",4,0,0,8},{"wintrust.dll","CryptCATAdminCalcHashFromFileHandle2",5,0,0,16},
         {"wintrust.dll","CryptCATAdminEnumCatalogFromHash",5,0,0,12},{"wintrust.dll","CryptCATCatalogInfoFromContext",3,0,0,4},
         {"wintrust.dll","CryptCATAdminReleaseCatalogContext",3,0,0,4},{"wintrust.dll","CryptCATAdminReleaseContext",2,0,0,2},
         {"wintrust.dll","WVTAsn1SpcLinkEncode",5,0,0,0x1},{"wintrust.dll","WVTAsn1SpcLinkDecode",7,0,0,0x19},{"wintrust.dll","WVTAsn1SpcPeImageDataEncode",5,0,0,0x1},{"wintrust.dll","WVTAsn1SpcPeImageDataDecode",7,0,0,0x19},{"wintrust.dll","WVTAsn1SpcIndirectDataContentEncode",5,0,0,0x1},{"wintrust.dll","WVTAsn1SpcIndirectDataContentDecode",7,0,0,0x19},{"wintrust.dll","WVTAsn1SpcSpOpusInfoEncode",5,0,0,0x1},{"wintrust.dll","WVTAsn1SpcSpOpusInfoDecode",7,0,0,0x19},{"wintrust.dll","WVTAsn1SpcFinancialCriteriaInfoEncode",5,0,0,0x1},{"wintrust.dll","WVTAsn1SpcFinancialCriteriaInfoDecode",7,0,0,0x19},
-        {"wintrust.dll","WTHelperGetFileHandle",1},{"wintrust.dll","WTHelperGetFileName",1},{"wintrust.dll","WintrustGetRegPolicyFlags",1},{"wintrust.dll","WintrustSetRegPolicyFlags",1,0,0,0x1},{"wintrust.dll","TrustIsCertificateSelfSigned",3,0,0,0x6},
+        {"wintrust.dll","WTHelperGetFileHandle",1},{"wintrust.dll","WTHelperGetFileName",1},{"wintrust.dll","WintrustGetRegPolicyFlags",1},{"wintrust.dll","WintrustSetRegPolicyFlags",1,0,0,0x1},{"wintrust.dll","WintrustSetDefaultIncludePEPageHashes",1},{"wintrust.dll","TrustIsCertificateSelfSigned",3,0,0,0x6},
         {"wintrust.dll","CryptCATOpen",5,0,0,0x1a},{"wintrust.dll","CryptCATClose",1},{"wintrust.dll","CryptCATEnumerateMember",2},{"wintrust.dll","CryptCATGetMemberInfo",2},
         {"wintrust.dll","CryptCATStoreFromHandle",1},{"wintrust.dll","CryptCATHandleFromStore",1},
         {"wintrust.dll","CryptCATCDFOpen",2},{"wintrust.dll","CryptCATCDFClose",1},
@@ -137,7 +148,7 @@ std::span<const WindowsServiceDescriptor> crypto_service_descriptors() {
         {"wintrust.dll","CryptCATAdminAddCatalog",4,0,0,8},{"wintrust.dll","CryptCATAdminRemoveCatalog",3,0,0,4},{"wintrust.dll","CryptCATAdminResolveCatalogPath",4,0,0,8},{"wintrust.dll","IsCatalogFile",2},
         {"crypt32.dll","CryptSIPRetrieveSubjectGuid",3},{"crypt32.dll","CryptSIPRetrieveSubjectGuidForCatalogFile",3},{"crypt32.dll","CryptSIPLoad",3},
         {"crypt32.dll","CryptSIPAddProvider",1},{"crypt32.dll","CryptSIPRemoveProvider",1},{"crypt32.dll","CryptSIPGetSignedDataMsg",5},
-        {"crypt32.dll","CryptSIPPutSignedDataMsg",5},{"crypt32.dll","CryptSIPRemoveSignedDataMsg",2},{"crypt32.dll","CryptSIPCreateIndirectData",3},
+        {"crypt32.dll","CryptSIPPutSignedDataMsg",5},{"crypt32.dll","CryptSIPRemoveSignedDataMsg",2},{"crypt32.dll","CryptSIPCreateIndirectData",3},{"crypt32.dll","CryptImportPKCS8",5,0x2,0x1},{"crypt32.dll","I_CryptInstallAsn1Module",3,0,0,0x2},{"crypt32.dll","I_CryptUninstallAsn1Module",1,0,0,0x1},{"crypt32.dll","I_CryptGetAsn1Encoder",1,0,0,0x1},{"crypt32.dll","I_CryptGetAsn1Decoder",1,0,0,0x1},
         {"crypt32.dll","CryptSIPVerifyIndirectData",2},{"wintrust.dll","CryptSIPGetSignedDataMsg",5},{"wintrust.dll","CryptSIPPutSignedDataMsg",5},
         {"wintrust.dll","CryptSIPRemoveSignedDataMsg",2},{"wintrust.dll","CryptSIPCreateIndirectData",3},{"wintrust.dll","CryptSIPVerifyIndirectData",2},
 #define CLR_HASH(name, args) {"mscoree.dll",name,args},{"mscorwks.dll",name,args}
@@ -228,6 +239,40 @@ std::optional<std::uint32_t> WindowsServices::invoke_crypto(GuestState& state,Gu
         return finish(nested_service(state,memory,"advapi32.dll",op->target,
             std::span(args).first(service.arguments).subspan(op->context?0:1)));
     }
+#include "crypt_import_pkcs8.inc"
+#include "crypt_asn1_module.inc"
+    if(symbol=="NCryptNotifyChangeKey"){
+        // (hProvider, phEvent, dwFlags)：NCRYPT_REGISTER_NOTIFY_FLAG（1）以 FindFirstChangeNotificationW 監看本 KSP 的金鑰存放目錄（使用者範圍，
+        // 加 NCRYPT_MACHINE_KEY_FLAG〔0x20〕為電腦範圍；目錄不存在時先建立），金鑰新增、刪除或改寫時通知控制代碼變成已發出訊號，呼叫端以
+        // FindNextChangeNotification 重新啟用。NCRYPT_UNREGISTER_NOTIFY_FLAG（2）關閉 *phEvent 並設為 INVALID_HANDLE_VALUE。
+        // 兩者必須擇一，MACHINE_KEY 只能與 REGISTER 併用，否則 NTE_BAD_FLAGS。
+        return nested_continuation(state,memory,"NCryptNotifyChangeKey",[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+            const WindowsCall call(s,m,service);const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
+            const auto finish=[&](std::uint32_t value){call.return_to(s,value);return std::optional<std::uint32_t>{};};
+            const std::uint64_t no_handle=x86_?0xffffffffULL:~0ULL;
+            const auto flags=static_cast<std::uint32_t>(call(2));const bool registering=(flags&1U)!=0,unregistering=(flags&2U)!=0;
+            if(!runtime_.storage_crypto_providers.contains(call(0)))co_return finish(0x80090026U); // NTE_INVALID_HANDLE
+            if(!call(1))co_return finish(0x80090027U); // NTE_INVALID_PARAMETER
+            if((flags&~0x23U) || registering==unregistering || (unregistering && (flags&0x20U)))co_return finish(0x80090009U); // NTE_BAD_FLAGS
+            m.check(GuestAddress{call(1)},unit,Access::Write);
+            if(unregistering){
+                const auto handle=m.load(GuestAddress{call(1)},bits);
+                if(!handle || handle==no_handle)co_return finish(0x80090027U);
+                if(!(co_await service_callback::call(resolve("kernel32.dll","FindCloseChangeNotification").value,{handle})))co_return finish(0x80090026U);
+                m.store(GuestAddress{call(1)},bits,no_handle);co_return finish(0);
+            }
+            if(!runtime_.network.external_io)throw HostCallFault("compare 不允許原生金鑰儲存監看");
+            std::string directory;
+            if(const auto status=private_key_store_directory(private_key_context(),storage_crypto_type,(flags&0x20U)!=0,directory))
+                co_return finish(status==8?0x8009000eU:status==5?0x80090010U:status<0x10000U?0x80070000U|status:status);
+            std::replace(directory.begin(),directory.end(),'/','\\');
+            GuestScratch scratch(*this,m,s);const auto path=scratch.text(utf8_to_utf16(directory));if(!path)co_return finish(0x8009000eU); // NTE_NO_MEMORY
+            auto handle=co_await service_callback::call_value(resolve("kernel32.dll","FindFirstChangeNotificationW").value,{path,0,0x19U}); // FILE_NAME｜SIZE｜LAST_WRITE
+            if(x86_)handle&=UINT32_MAX;
+            if(!handle || handle==no_handle)co_return finish(last_error_?0x80070000U|(last_error_&0xffffU):0x80004005U);
+            m.store(GuestAddress{call(1)},bits,handle);co_return finish(0);
+        });
+    }
     const auto u32=[&](unsigned i){return static_cast<std::uint32_t>(arg(i));};
     const auto wide=[&](unsigned i){return utf16_to_utf8(read_utf16(memory,GuestAddress{arg(i)},1024));};
     std::uint32_t status=0;
@@ -271,7 +316,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_crypto(GuestState& state,Gu
         arg.return_to(state,system_function_call(memory,arg,symbol,x86_));return std::nullopt;
     }
     if(service.family=="internal-wintrust" || symbol=="WintrustAddActionID" || symbol=="WintrustRemoveActionID" ||
-       symbol=="WintrustLoadFunctionPointers")return invoke_trust_provider(state,memory,service);
+       symbol=="WintrustLoadFunctionPointers" ||
+       (service.family=="wintrust.dll" && ((symbol.starts_with("Softpub") && symbol!="SoftpubInitialize" && symbol!="SoftpubDefCertInit") ||
+        symbol=="WintrustCertificateTrust" || symbol.starts_with("GenericChain") || symbol.starts_with("HTTPS") || symbol.starts_with("Driver") ||
+        symbol.starts_with("Office") || symbol=="FindCertsByIssuer" || symbol=="OpenPersonalTrustDBDialog")))return invoke_trust_provider(state,memory,service);
     if(service.family=="wintrust.dll"){
         if(symbol=="WintrustAddDefaultForUsage" || symbol=="WintrustGetDefaultForUsage")return invoke_trust_usage(state,memory,service);
         if(symbol.starts_with("CryptCATCDF"))return invoke_catalog_definition(state,memory,service);

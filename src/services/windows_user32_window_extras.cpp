@@ -23,7 +23,7 @@ std::span<const WindowsServiceDescriptor> user32_window_extra_service_descriptor
         {"user32.dll","InternalGetWindowIcon",2,0,0,0x2},
         {"user32.dll","DrawCaption",4,0,0,0x8},{"user32.dll","DrawCaptionTempA",7,0,0,0x40},{"user32.dll","DrawCaptionTempW",7,0,0,0x40},
         {"win32u.dll","NtUserDrawCaptionTemp",7,0,0,0x40},
-        {"user32.dll","GetAutoRotationState",1},{"user32.dll","GetDisplayAutoRotationPreferences",1},{"user32.dll","SetDisplayAutoRotationPreferences",1,0,0,0x1},
+        {"user32.dll","GetAutoRotationState",1},{"user32.dll","GetDisplayAutoRotationPreferences",1},{"user32.dll","GetDisplayAutoRotationPreferencesByProcessId",3,0,0,0x1},{"user32.dll","SetDisplayAutoRotationPreferences",1,0,0,0x1},
         {"user32.dll","IsHungAppWindow",1},
         {"user32.dll","RegisterShellHookWindow",1},{"user32.dll","DeregisterShellHookWindow",1}};
     return table;
@@ -133,6 +133,21 @@ std::optional<std::uint32_t> WindowsServices::invoke_user32_window_extras(GuestS
         if(name=="GetAutoRotationState" || name=="GetDisplayAutoRotationPreferences"){
             if(!call(0)){last_error_=87;co_return finish(0);}
             m.store(GuestAddress{call(0)},32,name=="GetAutoRotationState"?0x10U:gui_.orientation_preference);co_return finish(1);
+        }
+        if(name=="GetDisplayAutoRotationPreferencesByProcessId"){
+            // (dwProcessId, ORIENTATION_PREFERENCE* pOrientation, BOOL* fRotateScreen)：本程序回報 SetDisplayAutoRotationPreferences 的設定；
+            // 其他程序的偏好保存在該程序內，程序存在時回報 ORIENTATION_PREFERENCE_NONE（不存在時沿用 OpenProcess 的錯誤碼）。
+            // 宿主顯示器沒有方向感應器（GetAutoRotationState 為 AR_NOSENSOR），畫面不會自動旋轉，fRotateScreen 一律為 FALSE。
+            if(!call(1) || !call(2)){last_error_=87;co_return finish(0);}
+            m.check(GuestAddress{call(1)},4,Access::Write);m.check(GuestAddress{call(2)},4,Access::Write);
+            const auto pid=static_cast<std::uint32_t>(call(0));std::uint32_t preference=0;
+            if(pid==process_id())preference=gui_.orientation_preference;
+            else{
+                auto handle=co_await guest("kernel32.dll","OpenProcess",{0x1000U,0,pid}); // PROCESS_QUERY_LIMITED_INFORMATION
+                if(x86_)handle&=UINT32_MAX;if(!handle)co_return finish(0);
+                (void)co_await guest("kernel32.dll","CloseHandle",{handle});
+            }
+            m.store(GuestAddress{call(1)},32,preference);m.store(GuestAddress{call(2)},32,0);co_return finish(1);
         }
         if(name=="SetDisplayAutoRotationPreferences"){
             // ORIENTATION_PREFERENCE：NONE 0 或 LANDSCAPE 1、PORTRAIT 2、LANDSCAPE_FLIPPED 4、PORTRAIT_FLIPPED 8 的組合。

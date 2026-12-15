@@ -101,7 +101,7 @@ std::optional<std::uint32_t> WindowsServices::resume_com_marshal_remote(GuestSta
             const auto apartment=com_apartment(op.owner);com_exporter::Source source{{op.owner,op.canonical,apartment},{op.owner,op.reference,apartment},op.generation};
             const auto published=bridge.exports.publish(token,source,op.iid,op.flags,capability);
             if(published.status!=com_exporter::Status::Ok)return cleanup(published.status==com_exporter::Status::Limit?0x8007000eU:0x80004005U);op.exported=true;
-            const auto bytes=com_marshal::encode(com_marshal::RemoteWire{published.wire,token,op.flags,op.context});
+            const auto bytes=com_marshal::encode(com_marshal::RemoteWire{published.wire,token,op.flags,std::min(op.context,1U)});
             memory.write(GuestAddress{op.scratch},bytes);memory.store(GuestAddress{op.scratch+128},32,0);
             return callback({context_method(memory,op.stream,4),{op.stream,op.scratch,bytes.size(),op.scratch+128}},3);
         }

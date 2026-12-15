@@ -2,6 +2,7 @@
 #include "service_callback_task.hpp"
 #include "crt_lowio_abi.hpp"
 #include "windows_locale_data.hpp"
+#include "crt_scan_worker.hpp"
 #include <algorithm>
 #include <bit>
 #include <cerrno>
@@ -60,6 +61,9 @@ struct ScanInput {
     char16_t operator[](std::size_t index)const{return data[index];}
 };
 }
+bool crt_scan_worker::string_symbol(std::string_view name){
+    return name.find("scanf")!=name.npos && scan_source(name)==ScanSource::String;
+}
 std::optional<std::uint32_t> WindowsServices::invoke_crt_scan(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const auto source=scan_source(service.symbol);
     const bool console=source==ScanSource::Console;
@@ -81,6 +85,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_scan(GuestState& state,
 service_callback::Task<std::optional<std::uint32_t>> WindowsServices::run_crt_scan(
         GuestState& state,GuestMemory& memory,WindowsServiceDescriptor service,bool console){
     const WindowsCall arg(state,memory,service);auto name=service.symbol;
+    // worker 本地模式（crt_scan_worker.hpp）：errno 寫入呼叫執行緒的格位、locale 由 worker 預先選定，需要協調者時丟出 Decline。
+    const auto* worker=crt_scan_worker::active;
+    const auto errno_cell=worker?worker->errno_cell:runtime_.errno_cell;
+    const auto writable=[&](std::uint64_t address,std::size_t size){
+        if(!worker)return;
+        memory.check(GuestAddress{address},size,Access::Write);
+        if(memory.is_copy_on_write(GuestAddress{address}) || memory.is_copy_on_write(GuestAddress{address+size-1}))throw crt_scan_worker::Decline{};
+    };
+    const auto put_output=[&](std::uint64_t address,std::uint8_t bits,std::uint64_t value){writable(address,bits/8U);memory.store(GuestAddress{address},bits,value);};
     const bool common=name.starts_with("__stdio_common_") || name.starts_with("__conio_common_");
     // 具名 _l 版本在格式字串後多一個 locale；_fscanf_l／_sscanf_l 等前導底線版本與無底線版本同形（_snscanf 系列保留 _sn 判斷容量參數）。
     const bool explicit_locale=!common && name.ends_with("_l");if(explicit_locale)name.remove_suffix(2);
@@ -101,15 +114,17 @@ service_callback::Task<std::optional<std::uint32_t>> WindowsServices::run_crt_sc
     std::function<void()> restore=[]{};
     const auto argument=[&](){if(!list)return arg(next++);const auto value=memory.load(GuestAddress{va},x86_?32:64);va+=x86_?4:8;return value;};
     const auto finish=[&](std::uint32_t result,std::uint32_t error=0)->std::optional<std::uint32_t>{
-        restore();if(error)memory.store(GuestAddress{runtime_.errno_cell},32,error);arg.return_to(state,result);return std::nullopt;
+        restore();if(error){if(worker && !errno_cell)throw crt_scan_worker::Decline{};put_output(errno_cell,32,error);}arg.return_to(state,result);return std::nullopt;
     };
     const auto invalid=[&]()->std::optional<std::uint32_t>{
-        restore();memory.store(GuestAddress{runtime_.errno_cell},32,22);
+        if(worker)throw crt_scan_worker::Decline{}; // 無效參數處理常式只在協調者呼叫
+        restore();put_output(runtime_.errno_cell,32,22);
         if(const auto handler=current_invalid_parameter_handler()){start_callbacks(state,memory,{{handler,{0,0,0,0,0}}},Continuation::Return,UINT32_MAX);return std::nullopt;}
         return 0xc0000417U;
     };
     if((!console && !source) || !format || (options&~UINT64_C(7)) || (locale && !runtime_.crt_locales.contains(locale)))co_return invalid();
-    const auto& categories=(locale?runtime_.crt_locales.at(locale):current_crt_locale(state,memory)).categories;
+    if(worker && (console || stream))throw crt_scan_worker::Decline{};
+    const auto& categories=(locale?runtime_.crt_locales.at(locale):worker?*worker->locale:current_crt_locale(state,memory)).categories;
     const auto ctype=categories[2],numeric=categories[4];
     const auto space=[&](char16_t value){
         if(!ctype.lcid || value<128)return scan_space(value);
@@ -241,7 +256,7 @@ service_callback::Task<std::optional<std::uint32_t>> WindowsServices::run_crt_sc
         const auto target=suppress?0:argument();if(!suppress && !target)co_return invalid();
         const std::uint8_t bits=c==u'p'?(x86_?32:64):length==u"hh"?8:length==u"h"?16:
             length==u"ll" || length==u"I64" || length==u"j"?64:length==u"I" || length==u"z" || length==u"t"?(x86_?32:64):32;
-        if(c==u'n'){if(!suppress)memory.store(GuestAddress{target},bits,cursor);converted=true;continue;}
+        if(c==u'n'){if(!suppress)put_output(target,bits,cursor);converted=true;continue;}
         const auto capacity=secure && !suppress && (chars || string || set)?static_cast<std::uint32_t>(argument()):UINT32_MAX;
         if(!chars && !set)while((co_await input.has(cursor)) && space(input[cursor]))++cursor;
         const auto extent=has_width?width:chars?1U:output_limit;
@@ -254,7 +269,7 @@ service_callback::Task<std::optional<std::uint32_t>> WindowsServices::run_crt_sc
             if(!capacity){
                 if(options&4U){
                     if(co_await input.has(cursor))++cursor;
-                    memory.store(GuestAddress{target},output_bits,0);
+                    put_output(target,output_bits,0);
                 }
                 co_return finish(assigned,12);
             }
@@ -267,11 +282,11 @@ service_callback::Task<std::optional<std::uint32_t>> WindowsServices::run_crt_sc
                 ++cursor;
                 if(suppress)continue;
                 if(written==room){
-                    memory.store(GuestAddress{target},output_bits,0);
+                    put_output(target,output_bits,0);
                     co_return finish(assigned,12);
                 }
                 if(wide==output_wide){
-                    memory.store(GuestAddress{target+written++*unit},output_bits,value);
+                    put_output(target+written++*unit,output_bits,value);
                 }else if(output_wide){
                     std::array<std::uint8_t,4> bytes{static_cast<std::uint8_t>(value)};
                     std::size_t size=1;
@@ -283,12 +298,12 @@ service_callback::Task<std::optional<std::uint32_t>> WindowsServices::run_crt_sc
                     if(decoded.status!=CrtDecodedCharacter::Status::Complete)co_return finish(assigned,42);
                     auto scalar=decoded.character;
                     if(scalar>0xffff){
-                        if(room-written<2){memory.store(GuestAddress{target},16,0);co_return finish(assigned,12);}
+                        if(room-written<2){put_output(target,16,0);co_return finish(assigned,12);}
                         scalar-=0x10000;
-                        memory.store(GuestAddress{target+2*written++},16,0xd800+(scalar>>10));
+                        put_output(target+2*written++,16,0xd800+(scalar>>10));
                         scalar=0xdc00+(scalar&0x3ff);
                     }
-                    memory.store(GuestAddress{target+2*written++},16,scalar);
+                    put_output(target+2*written++,16,scalar);
                 }else{
                     std::array<char16_t,2> units{value};
                     std::size_t count=1;
@@ -296,14 +311,14 @@ service_callback::Task<std::optional<std::uint32_t>> WindowsServices::run_crt_sc
                        input[cursor]>=0xdc00 && input[cursor]<=0xdfff){units[count++]=input[cursor++];++matched;}
                     const auto bytes=windows_crt_encode(std::u16string_view(units.data(),count),ctype.codepage);
                     if(!bytes)co_return finish(assigned,42);
-                    if(bytes->size()>room-written){memory.store(GuestAddress{target},8,0);co_return finish(assigned,34);}
-                    memory.write(GuestAddress{target+written},*bytes);written+=bytes->size();
+                    if(bytes->size()>room-written){put_output(target,8,0);co_return finish(assigned,34);}
+                    writable(target+written,bytes->size());memory.write(GuestAddress{target+written},*bytes);written+=bytes->size();
                 }
             }
             if(!matched)co_return failed(input.ended);
             if(chars && matched<extent && !(options&4U))co_return failed(input.ended);
             if(!suppress){
-                if(!chars)memory.store(GuestAddress{target+written*(output_bits/8)},output_bits,0);
+                if(!chars)put_output(target+written*(output_bits/8),output_bits,0);
                 ++assigned;
             }
         }else if(integer){
@@ -326,7 +341,7 @@ service_callback::Task<std::optional<std::uint32_t>> WindowsServices::run_crt_sc
             // 不完整的 0x 前綴是 scanf 比對失敗，不能採用 strtoull 回退所得的 0。
             if((radix==0 || radix==16) && consumed==prefix+1 && consumed<token.size() && token[prefix]=='0' && (token[consumed]=='x' || token[consumed]=='X')){cursor+=token.size();co_return failed();}
             cursor+=consumed;
-            if(!suppress){memory.store(GuestAddress{target},bits,value);++assigned;}
+            if(!suppress){put_output(target,bits,value);++assigned;}
         }else {
             if(!(co_await input.has(cursor)))co_return failed(true);
             if(decimal.empty()){
@@ -376,8 +391,8 @@ service_callback::Task<std::optional<std::uint32_t>> WindowsServices::run_crt_sc
             char* tail=nullptr;errno=0;const double value=std::strtod(token.c_str(),&tail);const auto consumed=static_cast<std::size_t>(tail-token.c_str());
             // scanf 消耗整個輸入項目；不完整的指數／前綴不能採用 strtod 回退結果。
             cursor=i;if(!consumed || consumed!=token.size())co_return failed();
-            if(!suppress){if(length==u"l" || length==u"L")memory.store(GuestAddress{target},64,std::bit_cast<std::uint64_t>(value));
-                else memory.store(GuestAddress{target},32,std::bit_cast<std::uint32_t>(static_cast<float>(value)));++assigned;}
+            if(!suppress){if(length==u"l" || length==u"L")put_output(target,64,std::bit_cast<std::uint64_t>(value));
+                else put_output(target,32,std::bit_cast<std::uint32_t>(static_cast<float>(value)));++assigned;}
         }
         converted=true;
     }

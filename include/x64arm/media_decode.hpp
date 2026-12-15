@@ -108,4 +108,53 @@ private:
     std::unique_ptr<State> state_;
 };
 
+// Windows Media 編碼：WMA v2（wFormatTag 0x0161）音訊與 WMV7／WMV8（WMV1／WMV2）視訊，由內建 FFmpeg 的原生編碼器提供。
+// 時間以 100 ns 為單位；資料都由呼叫端持有。
+struct EncodedPacket {
+    std::vector<std::uint8_t> bytes;
+    std::int64_t time{}, duration{};
+    bool key{};
+};
+bool audio_encoder_available(std::uint16_t format_tag);
+bool video_encoder_available(std::uint32_t fourcc);
+
+class AudioEncoder {
+public:
+    // bitrate 為每秒位元數；不支援的組合丟出 std::invalid_argument。
+    AudioEncoder(std::uint16_t format_tag, unsigned rate, unsigned channels, unsigned bitrate);
+    ~AudioEncoder();
+    AudioEncoder(const AudioEncoder&) = delete;
+    AudioEncoder& operator=(const AudioEncoder&) = delete;
+    // WAVEFORMATEX 的 cbSize 之後的編碼器私有資料、nBlockAlign 與實際位元率。
+    const std::vector<std::uint8_t>& extra() const;
+    unsigned block_align() const;
+    unsigned bitrate() const;
+    // 輸入交錯排列的 32 位元浮點樣本；time 為第一個樣本的時間（INT64_MIN 表示接續前一批）。
+    std::vector<EncodedPacket> encode(std::span<const float> samples, std::int64_t time);
+    // 串流結束：不足一個編碼框的樣本補靜音後送出；之後可繼續送新串流。
+    std::vector<EncodedPacket> drain();
+    // 丟棄尚未編碼的樣本與延遲中的封包。
+    void flush();
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
+class VideoEncoder {
+public:
+    // 輸入為緊密 I420（Y、U、V 平面，寬高須為偶數）；frame rate 以分子／分母表示，key_interval 為關鍵畫格間距。
+    VideoEncoder(std::uint32_t fourcc, unsigned width, unsigned height, unsigned bitrate,
+                 unsigned rate_numerator, unsigned rate_denominator, unsigned key_interval);
+    ~VideoEncoder();
+    VideoEncoder(const VideoEncoder&) = delete;
+    VideoEncoder& operator=(const VideoEncoder&) = delete;
+    const std::vector<std::uint8_t>& extra() const;  // BITMAPINFOHEADER 之後的私有資料
+    std::vector<EncodedPacket> encode(std::span<const std::uint8_t> i420, std::int64_t time, std::int64_t duration, bool key);
+    std::vector<EncodedPacket> drain();
+    void flush();
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
 } // namespace x64arm::media

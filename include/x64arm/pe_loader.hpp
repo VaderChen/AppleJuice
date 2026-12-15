@@ -43,6 +43,8 @@ struct PeMetadata {
     std::uint32_t relocations{};
     std::vector<std::string> imports;
     PeArchitecture architecture{PeArchitecture::X64};
+    // Load Config 的 ProcessAffinityMask（客體可見處理器遮罩，0＝未指定）；只對 EXE 有意義，程序啟動時套用。
+    std::uint64_t image_process_affinity{};
     unsigned pointer_bytes() const noexcept { return architecture == PeArchitecture::X86 ? 4 : 8; }
 };
 struct PeImport {

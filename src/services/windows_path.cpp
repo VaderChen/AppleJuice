@@ -14,6 +14,7 @@
 #include "x64arm/windows_services.hpp"
 #include "service_callback_task.hpp"
 #include "x64arm/unicode.hpp"
+#include "x64arm/windows_property_keys.hpp"
 #include <algorithm>
 #include "x64arm/windows_paths.hpp"
 #include "x64arm/registry_store.hpp"
@@ -42,10 +43,22 @@ std::span<const WindowsServiceDescriptor> path_service_descriptors() {
         {"shlwapi.dll","AssocQueryStringA",6,0,0,0x3},{"shlwapi.dll","AssocQueryStringW",6,0,0,0x3},
         {"shlwapi.dll","AssocQueryStringByKeyA",6,0,0,0x3},{"shlwapi.dll","AssocQueryStringByKeyW",6,0,0,0x3},
         {"shlwapi.dll","AssocQueryKeyA",5,0,0,0x3},{"shlwapi.dll","AssocQueryKeyW",5,0,0,0x3},
-        {"shlwapi.dll","AssocGetPerceivedType",4},{"shlwapi.dll","AssocIsDangerous",1},{"shlwapi.dll","AssocCreate",3,0,0x1},
+        {"shlwapi.dll","AssocGetPerceivedType",4},{"shlwapi.dll","AssocIsDangerous",1},{"shlwapi.dll","AssocCreate",3,0,0x1},{"shell32.dll","AssocCreateForClasses",4},{"shell32.dll","AssocGetDetailsOfPropKey",5},
         {"internal-query-associations","QueryInterface",3},{"internal-query-associations","AddRef",1},{"internal-query-associations","Release",1},
         {"internal-query-associations","Init",5,0,0,0x2},{"internal-query-associations","GetString",6,0,0,0x6},{"internal-query-associations","GetKey",5,0,0,0x6},
         {"internal-query-associations","GetData",6,0,0,0x6},{"internal-query-associations","GetEnum",6,0,0,0x6},
+        // shell32 檔案關聯處理常式（shell_assoc_handlers.inc）；內部介面的方法依 vtable 順序排列。
+        {"shell32.dll","SHCreateAssociationRegistration",2},{"shell32.dll","SHAssocEnumHandlers",3,0,0,0x2},{"shell32.dll","SHAssocEnumHandlersForProtocolByApplication",3},
+        {"internal-assoc-registration","QueryInterface",3},{"internal-assoc-registration","AddRef",1},{"internal-assoc-registration","Release",1},
+        {"internal-assoc-registration","QueryCurrentDefault",5,0,0,0xc},{"internal-assoc-registration","QueryAppIsDefault",6,0,0,0xc},
+        {"internal-assoc-registration","QueryAppIsDefaultAll",4,0,0,0x2},{"internal-assoc-registration","SetAppAsDefault",4,0,0,0x8},
+        {"internal-assoc-registration","SetAppAsDefaultAll",2},{"internal-assoc-registration","ClearUserAssociations",1},
+        {"internal-assoc-enum","QueryInterface",3},{"internal-assoc-enum","AddRef",1},{"internal-assoc-enum","Release",1},{"internal-assoc-enum","Next",4,0,0,0x2},
+        {"internal-assoc-handler","QueryInterface",3},{"internal-assoc-handler","AddRef",1},{"internal-assoc-handler","Release",1},
+        {"internal-assoc-handler","GetName",2},{"internal-assoc-handler","GetUIName",2},{"internal-assoc-handler","GetIconLocation",3},
+        {"internal-assoc-handler","IsRecommended",1},{"internal-assoc-handler","MakeDefault",2},{"internal-assoc-handler","Invoke",2},{"internal-assoc-handler","CreateInvoker",3},
+        {"internal-assoc-invoker","QueryInterface",3},{"internal-assoc-invoker","AddRef",1},{"internal-assoc-invoker","Release",1},
+        {"internal-assoc-invoker","SupportsSelection",1},{"internal-assoc-invoker","Invoke",1},
         {"pathcch.dll","PathCchSkipRoot",2},{"pathcch.dll","PathCchCombineEx",5},
         {"pathcch.dll","PathCchCombine",4},{"pathcch.dll","PathCchCanonicalizeEx",4},
         {"pathcch.dll","PathCchCanonicalize",3},
@@ -75,6 +88,8 @@ bool path_pattern(std::u16string_view file,std::u16string_view pattern){
     return p==pattern.size();
 }
 constexpr std::uint32_t invalid=0x80070057U,too_long=0x800700ceU,too_small=0x8007007aU;
+// query_association 的內部查詢種類（不是 ASSOCSTR）：依序讀各關聯類別機碼下名稱為 extra 的值（AssocGetDetailsOfPropKey 的屬性清單）。
+constexpr std::uint32_t association_named_value=0x10000U;
 bool drive(std::u16string_view s) {return s.size()>=2 && ((s[0]>=u'A' && s[0]<=u'Z') || (s[0]>=u'a' && s[0]<=u'z')) && s[1]==u':';}
 bool prefix(std::u16string_view value,std::u16string_view expected) {
     if(value.size()<expected.size())return false;
@@ -152,9 +167,9 @@ std::uint32_t canonicalize(std::u16string input,std::uint32_t flags,std::size_t 
 std::uint32_t WindowsServices::query_association(std::uint32_t flags,std::uint32_t kind,std::u16string source,const std::u16string& extra,std::u16string& output,std::u16string* location) {
     const auto done=[](std::uint32_t code){return code;};
         const auto mode=flags&0x5800U;
-        if(source.empty() || !kind || kind>=24 || (flags&~0x1ffffU) || (mode && (mode&(mode-1))) || ((flags&0x2000) && !(flags&0x800)))return done(invalid);
+        if(source.empty() || !kind || (kind>=24 && kind!=association_named_value) || (flags&~0x1ffffU) || (mode && (mode&(mode-1))) || ((flags&0x2000) && !(flags&0x800)))return done(invalid);
         // 封裝應用程式解析、間接資源與檔案版本驗證尚無共同後端。
-        if((flags&0x10000) || kind==19 || kind>=21 || ((flags&0x40) && kind==4))return done(0x80070032U);
+        if((flags&0x10000) || kind==19 || (kind>=21 && kind!=association_named_value) || ((flags&0x40) && kind==4))return done(0x80070032U);
         if(flags&0x4000){const auto colon=source.find(u':');if(colon==source.npos || !colon)return done(invalid);source.resize(colon);}
         if(!registry_file_.empty() && !runtime_.network.external_io)throw HostCallFault("比較模式不允許持久登錄檔 I/O");
         RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);if(transaction.error)return done(0x80070000U|transaction.error);
@@ -178,6 +193,11 @@ std::uint32_t WindowsServices::query_association(std::uint32_t flags,std::uint32
         const auto append=[&](const std::u16string& path){if(!path.empty() && std::none_of(candidates.begin(),candidates.end(),[&](const auto& old){return association_fold(old)==association_fold(path);}))candidates.push_back(path);};
         append(primary);if(source.front()==u'.')append(source);
         if(!(flags&0x200))for(std::size_t i=0;i<candidates.size() && i<16;++i)if(auto base=lookup.value(candidates[i],u"BaseClass"))append(*base);
+        // 屬性清單等具名值另外查 SystemFileAssociations 下的副檔名與感知類型（PerceivedType）。
+        if(kind==association_named_value && source.front()==u'.'){
+            append(u"SystemFileAssociations\\"+source);
+            if(const auto perceived=lookup.value(source,u"PerceivedType");perceived && !perceived->empty())append(u"SystemFileAssociations\\"+*perceived);
+        }
         if(flags&4)append(u"*");if(flags&8)append(u"Folder");
         const auto expand=[&](const std::u16string& text){std::u16string out;for(std::size_t at=0;at<text.size();){if(text[at]==u'%'){const auto end=text.find(u'%',at+1);if(end!=text.npos){auto name=text.substr(at+1,end-at-1);for(auto& c:name)c=unicode_case_unit(c,true);const auto env=runtime_.environment.find(name);if(env!=runtime_.environment.end()){out+=env->second.second;at=end+1;continue;}}}out+=text[at++];}return out;};
         const auto executable=[&](const std::u16string& command)->std::optional<std::u16string>{
@@ -220,6 +240,7 @@ std::uint32_t WindowsServices::query_association(std::uint32_t flags,std::uint32
             case 16:if(extra.empty())return done(invalid);value=lookup.value(path+u"\\shellex\\"+extra);break;
             case 17:value=lookup.value(shell+u"\\DropTarget",u"CLSID");break;
             case 18:value=lookup.value(shell+u"\\command",u"DelegateExecute");break;
+            case association_named_value:value=lookup.value(path,extra);break;
             default:break;
             }
             if(value){if(location)*location=path;break;}
@@ -260,6 +281,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_association(GuestState& sta
     const auto open_class=[&](const std::u16string& path,std::uint64_t out)->std::uint32_t{
         GuestScratch temporary(*this,memory,state);const auto text=temporary.text(path);if(!text)return 0x8007000eU;
         const auto status=static_cast<std::uint32_t>(host("advapi32.dll","RegOpenKeyExW",{classes_root,text,0,0x20019,out}));return status?0x80070000U|(status&0xffffU):0;};
+    // 建立 IQueryAssociations 物件（AssocCreate 與 AssocCreateForClasses 共用）：方法表只建一次，物件為只含方法表指標的客體配置。
+    const auto create_query_associations=[&](QueryAssociationsObject value,std::uint64_t out)->std::uint32_t{
+        if(!query_associations_vtable_){std::vector<std::string_view> methods;for(const auto& entry:path_service_descriptors())if(entry.family=="internal-query-associations")methods.push_back(entry.symbol);
+            const auto table=runtime_allocate(memory,{},methods.size()*unit);if(!table)return 0x8007000eU;
+            for(std::size_t i=0;i<methods.size();++i)memory.store(GuestAddress{table+i*unit},bits,resolve("internal-query-associations",methods[i]).value);query_associations_vtable_=table;}
+        const auto instance=allocate_heap(memory,unit);if(!instance)return 0x8007000eU;memory.store(GuestAddress{instance},bits,query_associations_vtable_);
+        query_associations_.emplace(instance,std::move(value));memory.store(GuestAddress{out},bits,instance);return 0;};
     // ASSOCKEY：SHELLEXECCLASS 1（有指令的類別）、APP 2（Applications\執行檔）、CLASS 3（ProgID）、BASECLASS 4。
     const auto query_key=[&](std::uint32_t flags,std::uint32_t key,const std::u16string& source,const std::u16string& extra,std::uint64_t out)->std::uint32_t{
         if(!out)return invalid;memory.store(GuestAddress{out},bits,0);if(source.empty() || key<1 || key>4)return invalid;
@@ -294,7 +322,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_association(GuestState& sta
             // (flags, ASSOCSTR, pszAssoc 或 hkAssoc, pszExtra, out, pcch)
             const bool by_key=name.starts_with("AssocQueryStringByKey");if(!arg(2) || !arg(5))return done(invalid);
             std::u16string source;if(by_key){const auto found=key_source(arg(2));if(!found)return done(invalid);source=*found;}else source=read(arg(2));
-            std::u16string value;const auto status=query_association(static_cast<std::uint32_t>(arg(0)),static_cast<std::uint32_t>(arg(1)),source,read(arg(3)),value);if(status)return done(status);
+            const auto kind=static_cast<std::uint32_t>(arg(1));if(!kind || kind>=24)return done(invalid); // ASSOCSTR_MAX；內部種類不經公開入口
+            std::u16string value;const auto status=query_association(static_cast<std::uint32_t>(arg(0)),kind,source,read(arg(3)),value);if(status)return done(status);
             return done(write_string(wide,static_cast<std::uint32_t>(arg(0)),value,arg(4),arg(5)));
         }
         if(name.starts_with("AssocQueryKey"))return done(query_key(static_cast<std::uint32_t>(arg(0)),static_cast<std::uint32_t>(arg(1)),read(arg(2)),read(arg(3)),arg(4)));
@@ -347,11 +376,134 @@ std::optional<std::uint32_t> WindowsServices::invoke_association(GuestState& sta
             if(!arg(2))return done(invalid);memory.store(GuestAddress{arg(2)},bits,0);if(!arg(1))return done(invalid);
             std::array<std::uint8_t,16> requested{},interface_id{};memory.read(GuestAddress{arg(0)},requested);memory.read(GuestAddress{arg(1)},interface_id);
             if(requested!=clsid)return done(0x80040111U);if(interface_id!=iid && interface_id!=unknown)return done(0x80004002U);
-            if(!query_associations_vtable_){std::vector<std::string_view> methods;for(const auto& entry:path_service_descriptors())if(entry.family=="internal-query-associations")methods.push_back(entry.symbol);
-                const auto table=runtime_allocate(memory,{},methods.size()*unit);if(!table)return done(0x8007000eU);
-                for(std::size_t i=0;i<methods.size();++i)memory.store(GuestAddress{table+i*unit},bits,resolve("internal-query-associations",methods[i]).value);query_associations_vtable_=table;}
-            const auto instance=allocate_heap(memory,unit);if(!instance)return done(0x8007000eU);memory.store(GuestAddress{instance},bits,query_associations_vtable_);
-            query_associations_.emplace(instance,QueryAssociationsObject{});memory.store(GuestAddress{arg(2)},bits,instance);return done(0);
+            return done(create_query_associations(QueryAssociationsObject{},arg(2)));
+        }
+        if(name=="AssocGetDetailsOfPropKey"){
+            // (IShellFolder* psf, PCUITEMID_CHILD pidl, const PROPERTYKEY* pkey, VARIANT* pv, BOOL* pfFoundPropKey)：供命名空間擴充以檔案關聯取得屬性清單等值。
+            // 屬性鍵以正式名稱對應關聯登錄值（System.PropList.X → X，其他 System.X → X，例如 PreviewDetails、FullDetails、InfoTip、NewMenuPreferredTypes）。
+            // 依文件的三種方式取得關聯：GetUIObjectOf 提供 IQueryAssociations 時以它查詢（本引擎的物件直接用其類別清單，其他實作讀 ASSOCKEY_CLASS、
+            // 再 ASSOCKEY_BASECLASS 機碼下的值）；項目有 SFGAO_FILESYSTEM 時依標準檔案系統關聯（與 shell_association_classes 相同的類別順序）：
+            // 資料夾（FOLDER 而非 STREAM）為 Directory、Folder、AllFilesystemObjects，磁碟根目錄為 Drive、Folder；檔案與 .zip 這類 STREAM 資料夾以副檔名
+            // 查詢（ProgID、副檔名、BaseClass、SystemFileAssociations 的副檔名與感知類型、*），最後 AllFilesystemObjects；SFGAO_FOLDER｜SFGAO_BROWSABLE 時以 Folder 查詢。
+            // 找到時 pv 為 VT_BSTR、*pfFoundPropKey＝TRUE；沒有值時回 S_OK，pv 維持 VT_EMPTY、*pfFoundPropKey＝FALSE。
+            if(!arg(0) || !arg(1) || !arg(2) || !arg(3) || !arg(4))return done(invalid);
+            const unsigned variant_size=x86_?16U:24U;
+            // 續行完成後以進入點狀態重入：只在第一次進入時初始化輸出。
+            if(!service_callback::completed(this,threads_.current,service.symbol,state)){
+                memory.check(GuestAddress{arg(3)},variant_size,Access::Write);memory.check(GuestAddress{arg(4)},4,Access::Write);
+                memory.write(GuestAddress{arg(3)},std::vector<std::uint8_t>(variant_size));memory.store(GuestAddress{arg(4)},32,0);
+                WindowsPropertyKey key{};memory.read(GuestAddress{arg(2)},key);
+                const std::u16string_view canonical=windows_property_key_name(key);
+                if(!canonical.starts_with(u"System.") || canonical.size()<=7)return done(0); // 沒有正式名稱的屬性鍵：沒有關聯值
+            }
+            WindowsPropertyKey key{};memory.read(GuestAddress{arg(2)},key);
+            std::u16string field{windows_property_key_name(key)};field.erase(0,field.starts_with(u"System.PropList.")?16:7);
+            return nested_continuation(state,memory,service.symbol,[this,service,field,variant_size](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+                const WindowsCall call(s,m,service);const unsigned size=x86_?4U:8U;const auto width=static_cast<std::uint8_t>(size*8);
+                const auto method_at=[&](std::uint64_t object,unsigned index){return m.load(GuestAddress{m.load(GuestAddress{object},width)+index*size},width);};
+                const auto failed=[](std::uint32_t status){return (status&0x80000000U)!=0;};
+                constexpr std::array<std::uint8_t,16> query_iid{0x90,0xa5,0x6c,0xc4,0x3f,0x3c,0xd2,0x11,0xbe,0xe6,0x00,0x00,0xf8,0x05,0xca,0x57}; // IID_IQueryAssociations
+                std::uint32_t result=0;std::optional<std::u16string> value;
+                try{
+                    GuestScratch scratch(*this,m,s);
+                    const auto list=scratch.allocate(8),slot=scratch.allocate(8),iid=scratch.allocate(16),attributes=scratch.allocate(4),strret=scratch.allocate(272),
+                        name_buffer=scratch.allocate(2*1024),key_slot=scratch.allocate(8),field_text=scratch.text(field),data=scratch.allocate(2*2048),data_size=scratch.allocate(4);
+                    if(!list || !slot || !iid || !attributes || !strret || !name_buffer || !key_slot || !field_text || !data || !data_size)throw std::bad_alloc();
+                    const auto folder=call(0),item=call(1);
+                    m.store(GuestAddress{list},width,item);m.store(GuestAddress{slot},width,0);m.write(GuestAddress{iid},query_iid);
+                    // 1. IShellFolder::GetUIObjectOf(hwnd, 1, &pidl, IID_IQueryAssociations, NULL, &qa)
+                    const auto status=static_cast<std::uint32_t>(co_await service_callback::call(method_at(folder,10),{folder,0,1,list,iid,0,slot}));
+                    const auto associations=failed(status)?0:m.load(GuestAddress{slot},width);
+                    if(associations && query_associations_.contains(associations)){
+                        // 本引擎的 IQueryAssociations：直接以它的類別清單（Init 的來源與旗標，或 AssocCreateForClasses 的各類別）查詢，
+                        // 與檔案系統路徑相同涵蓋 SystemFileAssociations 與基底類別。
+                        const auto instance=query_associations_.at(associations);
+                        const auto entries=instance.listed?instance.classes:std::vector<std::pair<std::u16string,std::uint32_t>>{{instance.source,0U}};
+                        for(const auto& [source,extra]:entries){
+                            if(source.empty())continue;std::u16string output;
+                            const auto flags=(extra&0x5800U) && (instance.flags&0x5800U)?instance.flags|(extra&~0x5800U):instance.flags|extra;
+                            if(!query_association(flags,association_named_value,source,field,output)){value=std::move(output);break;}
+                        }
+                        (void)co_await service_callback::call(method_at(associations,2),{associations});
+                    }else if(associations){
+                        for(const std::uint32_t which:{3U,4U}){ // IQueryAssociations::GetKey：ASSOCKEY_CLASS、ASSOCKEY_BASECLASS
+                            m.store(GuestAddress{key_slot},width,0);
+                            if(failed(static_cast<std::uint32_t>(co_await service_callback::call(method_at(associations,5),{associations,0,which,0,key_slot}))))continue;
+                            const auto key=m.load(GuestAddress{key_slot},width);if(!key)continue;
+                            m.store(GuestAddress{data_size},32,2*2048);
+                            const auto error=static_cast<std::uint32_t>(co_await service_callback::call(resolve("advapi32.dll","RegGetValueW").value,{key,0,field_text,2,0,data,data_size})); // RRF_RT_REG_SZ
+                            (void)co_await service_callback::call(resolve("advapi32.dll","RegCloseKey").value,{key});
+                            if(!error){value=read_utf16(m,GuestAddress{data},2047);break;}
+                        }
+                        (void)co_await service_callback::call(method_at(associations,2),{associations});
+                    }else{
+                        // 2／3. IShellFolder::GetAttributesOf(1, &pidl, &attributes)，要求 SFGAO_FILESYSTEM｜SFGAO_FOLDER｜SFGAO_BROWSABLE｜SFGAO_STREAM。
+                        m.store(GuestAddress{attributes},32,0x68400000U);
+                        result=static_cast<std::uint32_t>(co_await service_callback::call(method_at(folder,9),{folder,1,list,attributes}));
+                        const auto flags=failed(result)?0U:static_cast<std::uint32_t>(m.load(GuestAddress{attributes},32));
+                        if(!failed(result))result=0;
+                        std::vector<std::pair<std::u16string,std::uint32_t>> sources; // (關聯類別或副檔名, ASSOCF)，依序查到第一個值為止
+                        if(flags&0x40000000U){
+                            // 解析名稱：GetDisplayNameOf(pidl, SHGDN_INFOLDER｜SHGDN_FORPARSING) 後以 StrRetToBufW 取出（同時釋放 STRRET）。
+                            result=static_cast<std::uint32_t>(co_await service_callback::call(method_at(folder,11),{folder,item,0x8001U,strret}));
+                            if(!failed(result))result=static_cast<std::uint32_t>(co_await service_callback::call(resolve("shlwapi.dll","StrRetToBufW").value,{strret,item,name_buffer,1024}));
+                            if(!failed(result)){
+                                result=0;const auto parsed=read_utf16(m,GuestAddress{name_buffer},1023);const auto leaf=parsed.substr(parsed.find_last_of(u"\\/")==std::u16string::npos?0:parsed.find_last_of(u"\\/")+1);
+                                const bool root=parsed.size()>=2 && parsed.size()<=3 && parsed[1]==u':' && (parsed.size()==2 || parsed[2]==u'\\' || parsed[2]==u'/');
+                                if((flags&0x20000000U) && !(flags&0x00400000U)){
+                                    if(root)sources={{u"Drive",0U},{u"Folder",0U}};
+                                    else sources={{u"Directory",0U},{u"Folder",0U},{u"AllFilesystemObjects",0U}};
+                                }else{
+                                    const auto dot=leaf.rfind(u'.');
+                                    sources={{dot==std::u16string::npos || dot+1==leaf.size()?std::u16string(u"*"):leaf.substr(dot),4U},{u"AllFilesystemObjects",0U}}; // ASSOCF_INIT_DEFAULTTOSTAR
+                                }
+                            }
+                        }else if((flags&0x28000000U)==0x28000000U)sources={{u"Folder",0U}}; // ASSOCCLASS_FOLDER
+                        if(!failed(result))for(const auto& [source,query_flags]:sources){std::u16string output;if(!query_association(query_flags,association_named_value,source,field,output)){value=std::move(output);break;}}
+                    }
+                    if(failed(result)){call.return_to(s,result);co_return std::nullopt;}
+                    if(value){
+                        const auto text=scratch.text(*value);if(!text)throw std::bad_alloc();
+                        const auto bstr=co_await service_callback::call_value(resolve("oleaut32.dll","SysAllocString").value,{text});if(!bstr)throw std::bad_alloc();
+                        m.check(GuestAddress{call(3)},variant_size,Access::Write);
+                        m.store(GuestAddress{call(3)},16,8);m.store(GuestAddress{call(3)+8},width,bstr);m.store(GuestAddress{call(4)},32,1); // VT_BSTR
+                    }
+                    result=0;
+                }catch(const MemoryFault&){result=0x800703e6U;}
+                catch(const std::bad_alloc&){result=0x8007000eU;}
+                catch(const std::invalid_argument&){result=invalid;}
+                call.return_to(s,result);co_return std::nullopt;
+            });
+        }
+        if(name=="AssocCreateForClasses"){
+            // (const ASSOCIATIONELEMENT* rgClasses, ULONG cClasses, riid, ppv)：建立已初始化的 IQueryAssociations，依陣列順序查詢各類別。
+            // ASSOCIATIONELEMENT：ASSOCCLASS ac、HKEY hkClass、PCWSTR pszClass（x86 12 位元組、x64 24 位元組）。
+            // 每個類別單獨查詢（ASSOCF_INIT_IGNOREBASECLASS），CLSID 不轉成 ProgID（ASSOCF_INIT_NOREMAPCLSID）：類別清單由呼叫端完整給出。
+            constexpr std::array<std::uint8_t,16> iid{0x90,0xa5,0x6c,0xc4,0x3f,0x3c,0xd2,0x11,0xbe,0xe6,0x00,0x00,0xf8,0x05,0xca,0x57},unknown{0,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
+            if(!arg(3))return done(0x80004003U);memory.store(GuestAddress{arg(3)},bits,0);
+            const auto count=static_cast<std::uint32_t>(arg(1));if(!arg(2) || count>1024 || (count && !arg(0)))return done(invalid);
+            std::array<std::uint8_t,16> interface_id{};memory.read(GuestAddress{arg(2)},interface_id);if(interface_id!=iid && interface_id!=unknown)return done(0x80004002U);
+            const unsigned stride=x86_?12U:24U;QueryAssociationsObject value;value.listed=true;
+            for(std::uint32_t i=0;i<count;++i){
+                const auto at=arg(0)+std::uint64_t{i}*stride;const auto kind=static_cast<std::uint32_t>(memory.load(GuestAddress{at},32));
+                const auto key=memory.load(GuestAddress{at+unit},bits),text=memory.load(GuestAddress{at+2*unit},bits);
+                const auto string=[&]()->std::u16string{if(!text)throw std::invalid_argument("pszClass");auto out=read_utf16(memory,GuestAddress{text},32768);if(out.empty())throw std::invalid_argument("pszClass");return out;};
+                const auto keyed=[&]()->std::u16string{const auto path=key_source(key);if(!path || path->empty())throw std::invalid_argument("hkClass");return *path;};
+                constexpr std::uint32_t isolated=0x200U|1U; // ASSOCF_INIT_IGNOREBASECLASS、ASSOCF_INIT_NOREMAPCLSID
+                switch(kind){
+                case 0:case 1:case 3:case 5:value.classes.emplace_back(keyed(),isolated);break;              // SHELL_KEY、PROGID_KEY、CLSID_KEY、APP_KEY
+                case 2:value.classes.emplace_back(string(),isolated);break;                                  // PROGID_STR
+                case 10:value.classes.emplace_back(string(),isolated|0x800U);break;                          // FIXED_PROGID_STR：ASSOCF_INIT_FIXED_PROGID（不採用 UserChoice）
+                case 4:{auto clsid=string();if(clsid.front()!=u'{')return done(invalid);value.classes.emplace_back(std::move(clsid),isolated);break;} // CLSID_STR
+                case 6:value.classes.emplace_back(string(),isolated|2U);break;                               // APP_STR：ASSOCF_OPEN_BYEXENAME
+                case 7:value.classes.emplace_back(u"SystemFileAssociations\\"+string(),isolated);break;     // SYSTEM_STR
+                case 8:value.classes.emplace_back(u"Folder",isolated);break;                                 // FOLDER
+                case 9:value.classes.emplace_back(u"*",isolated);break;                                      // STAR
+                case 11:value.classes.emplace_back(string(),isolated|0x1000U);break;                         // PROTOCOL_STR：ASSOCF_IS_PROTOCOL
+                default:return done(invalid);
+                }
+            }
+            return done(create_query_associations(std::move(value),arg(3)));
         }
         if(object){
             const auto found=query_associations_.find(arg(0));if(found==query_associations_.end())return done(0x80010108U);auto& instance=found->second;
@@ -364,16 +516,34 @@ std::optional<std::uint32_t> WindowsServices::invoke_association(GuestState& sta
                 ++instance.references;memory.store(GuestAddress{arg(2)},bits,arg(0));return done(0);
             }
             if(name=="Init"){
-                // (ASSOCF 初始化旗標, pszAssoc, hkProgid, hwnd)：字串優先，否則以機碼路徑作為來源。
+                // (ASSOCF 初始化旗標, pszAssoc, hkProgid, hwnd)：字串優先，否則以機碼路徑作為來源；重新初始化時取代 AssocCreateForClasses 的類別清單。
                 std::u16string source=read(arg(2));if(source.empty() && arg(3)){if(const auto path=key_source(arg(3)))source=*path;}
-                if(source.empty())return done(invalid);instance.source=std::move(source);instance.flags=static_cast<std::uint32_t>(arg(1));return done(0);
+                if(source.empty())return done(invalid);instance.source=std::move(source);instance.flags=static_cast<std::uint32_t>(arg(1));instance.classes.clear();instance.listed=false;return done(0);
             }
-            if(instance.source.empty())return done(0x8000ffffU); // E_UNEXPECTED：尚未 Init
-            const auto flags=instance.flags|static_cast<std::uint32_t>(arg(1));
-            if(name=="GetString"){if(!arg(5))return done(invalid);std::u16string value;const auto status=query_association(flags,static_cast<std::uint32_t>(arg(2)),instance.source,read(arg(3)),value);
-                if(status)return done(status);return done(write_string(true,flags,value,arg(4),arg(5)));}
-            if(name=="GetKey")return done(query_key(flags,static_cast<std::uint32_t>(arg(2)),instance.source,read(arg(3)),arg(4)));
-            if(name=="GetData")return done(query_data(flags,static_cast<std::uint32_t>(arg(2)),instance.source,read(arg(3)),arg(4),arg(5)));
+            if(instance.source.empty() && !instance.listed)return done(0x8000ffffU); // E_UNEXPECTED：尚未 Init
+            const auto base=instance.flags|static_cast<std::uint32_t>(arg(1));
+            // 依序查詢：只有 ERROR_NO_ASSOCIATION 才換下一個類別，其他結果（含錯誤）直接回傳。
+            const auto entries=instance.listed?instance.classes:std::vector<std::pair<std::u16string,std::uint32_t>>{{instance.source,0U}}; // 空清單：沒有關聯
+            // 呼叫端已指定模式（INIT_FIXED_PROGID／IS_PROTOCOL／IS_FULL_URI 只能擇一）時，不再加類別本身的模式位元。
+            const auto with=[&](std::uint32_t extra){return (extra&0x5800U) && (base&0x5800U)?base|(extra&~0x5800U):base|extra;};
+            if(name=="GetString"){
+                if(!arg(5))return done(invalid);const auto kind=static_cast<std::uint32_t>(arg(2));if(!kind || kind>=24)return done(invalid); // ASSOCSTR_MAX
+                const auto extra_text=read(arg(3));std::uint32_t status=0x80070483U;
+                for(const auto& [source,extra]:entries){
+                    std::u16string value;status=query_association(with(extra),kind,source,extra_text,value);
+                    if(status==0x80070483U)continue;if(status)return done(status);return done(write_string(true,with(extra),value,arg(4),arg(5)));
+                }
+                return done(status);
+            }
+            if(name=="GetKey" || name=="GetData"){
+                const auto extra_text=read(arg(3));std::uint32_t status=0x80070483U;
+                for(const auto& [source,extra]:entries){
+                    status=name=="GetKey"?query_key(with(extra),static_cast<std::uint32_t>(arg(2)),source,extra_text,arg(4)):
+                                          query_data(with(extra),static_cast<std::uint32_t>(arg(2)),source,extra_text,arg(4),arg(5));
+                    if(status!=0x80070483U)break;
+                }
+                return done(status);
+            }
             if(name=="GetEnum"){if(arg(5))memory.store(GuestAddress{arg(5)},bits,0);return done(0x80004001U);} // Windows 亦未實作
         }
     }catch(const std::invalid_argument&){return done(invalid);}
@@ -401,6 +571,8 @@ std::uint32_t WindowsServices::default_search_paths(GuestMemory& memory,std::vec
 }
 
 std::optional<std::uint32_t> WindowsServices::invoke_path(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) {
+    if(service.family.starts_with("internal-assoc-") || service.symbol=="SHCreateAssociationRegistration" || service.symbol.starts_with("SHAssocEnumHandlers"))
+        return invoke_assoc_handlers(state,memory,service);
     if(service.symbol.starts_with("Assoc") || service.family=="internal-query-associations")return invoke_association(state,memory,service);
     const auto symbol=service.symbol;
     if(service.family=="internal-shell-ole-string" || symbol=="ParseFieldW" || symbol.starts_with("PathCombine") || symbol.starts_with("PathAppend") || symbol=="PathCchRemoveFileSpec" || symbol.starts_with("PathRemoveFileSpec") ||
@@ -963,4 +1135,5 @@ std::optional<std::uint32_t> WindowsServices::invoke_path_extra(GuestState& stat
     }catch(const std::invalid_argument&){return done(0);}
     throw HostCallFault("未知的 shlwapi 路徑補充服務");
 }
+#include "shell_assoc_handlers.inc"
 }

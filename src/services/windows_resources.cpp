@@ -101,18 +101,28 @@ void display_signal(std::vector<std::uint8_t>& bytes,std::size_t at,const Displa
     display_put(bytes,at+24,width);display_put(bytes,at+28,height);
     display_put(bytes,at+32,width);display_put(bytes,at+36,height);display_put(bytes,at+44,1);
 }
-std::uint32_t display_config_call(GuestMemory& memory,const WindowsCall& arg,std::string_view symbol,const DisplayMode& active,const DisplayMode& preferred){
+// CCD 的每台顯示器是一條路徑：來源／目標識別都是 gui_monitors() 的序號（第 0 條為主顯示器 \\.\DISPLAY1），
+// 與 DXGI 輸出、EnumDisplayDevices、HMONITOR 同序。主顯示器的模式依目前的虛擬顯示模式；其他顯示器與 EnumDisplaySettings 相同，
+// 只有目前的桌面模式（不切換實體顯示器）。
+DisplayMode display_monitor_mode(const GuiMonitor& monitor){
+    return {static_cast<std::uint32_t>(monitor.rect[2]-monitor.rect[0]),static_cast<std::uint32_t>(monitor.rect[3]-monitor.rect[1]),32U,monitor.refresh?monitor.refresh:60U};
+}
+std::uint32_t display_config_call(GuestMemory& memory,const WindowsCall& arg,std::string_view symbol,const DisplayMode& active,const DisplayMode& preferred,
+                                  std::span<const GuiMonitor> monitors){
+    const auto count=static_cast<std::uint32_t>(std::max<std::size_t>(monitors.size(),1));
+    const auto active_of=[&](std::uint32_t index){return index && index<monitors.size()?display_monitor_mode(monitors[index]):active;};
+    const auto preferred_of=[&](std::uint32_t index){return index && index<monitors.size()?display_monitor_mode(monitors[index]):preferred;};
     if(symbol=="DisplayConfigSetDeviceInfo"){
         // 虛擬顯示器只有一個 SDR 目標：可接受開機持續性與「關閉」類請求；需要 HDR／WCG／虛擬解析度的請求回報不支援。
         if(!arg(0))return 87;
         const auto type=memory.load(GuestAddress{arg(0)},32),size=memory.load(GuestAddress{arg(0)+4},32);
         if(size<20)return 87;
         const auto adapter=memory.load(GuestAddress{arg(0)+8},64),id=memory.load(GuestAddress{arg(0)+16},32);
-        if(adapter!=display_adapter_luid || id)return 87;
+        if(adapter!=display_adapter_luid || id>=count)return 87;
         if(type!=5 && type!=8 && type!=10 && type!=13 && type!=16 && type!=17)return 87;
         if(size<24)return 87;
         const auto value=memory.load(GuestAddress{arg(0)+20},32);
-        if(type==5)return 0;                   // SET_TARGET_PERSISTENCE：單一內建目標永遠存在。
+        if(type==5)return 0;                   // SET_TARGET_PERSISTENCE：已連接的目標永遠存在。
         if(type==8)return (value&1U)?0U:50U;   // SET_SUPPORT_VIRTUAL_RESOLUTION：只提供停用狀態。
         if(type==13)return 50;                 // SET_MONITOR_SPECIALIZATION。
         return (value&1U)?50U:0U;              // SET_ADVANCED_COLOR_STATE／HDR_STATE／WCG_STATE。
@@ -122,21 +132,34 @@ std::uint32_t display_config_call(GuestMemory& memory,const WindowsCall& arg,std
         const auto type=memory.load(GuestAddress{arg(0)},32),size=memory.load(GuestAddress{arg(0)+4},32);
         if(size<20)return 87;
         const auto adapter=memory.load(GuestAddress{arg(0)+8},64),id=memory.load(GuestAddress{arg(0)+16},32);
-        if(adapter!=display_adapter_luid || id)return 87;
-        const unsigned required=type==1?84:type==2?420:type==3?80:type==6 || type==7?24:type==9?32:0;
-        if(!required)return 50; // 尚無 PnP 裝置路徑、HDR／SDR 白點或 monitor specialization。
+        if(adapter!=display_adapter_luid || id>=count)return 87;
+        const auto slot=static_cast<std::uint32_t>(id);
+        // 各 GET 類型的結構大小（wingdi.h）：SOURCE_NAME 84、TARGET_NAME 420、PREFERRED_MODE 80、ADAPTER_NAME 276、
+        // BASE_TYPE／VIRTUAL_RESOLUTION／SDR_WHITE_LEVEL／MONITOR_SPECIALIZATION 24、ADVANCED_COLOR_INFO 32、ADVANCED_COLOR_INFO_2 36。
+        const unsigned required=type==1?84:type==2?420:type==3?80:type==4?276:type==6 || type==7 || type==11 || type==12?24:type==9?32:type==15?36:0;
+        if(!required)return 50; // SET 類型與保留類型不屬查詢。
         if(size<required)return 122;
         memory.check(GuestAddress{arg(0)},required,Access::Write);std::vector<std::uint8_t> bytes(required);
         memory.read(GuestAddress{arg(0)},std::span(bytes).first(20));
-        if(type==1){const auto name=utf16_bytes(u"\\\\.\\DISPLAY1");std::copy(name.begin(),name.end(),bytes.begin()+20);}
+        const auto text=[&bytes](std::size_t at,std::u16string_view value){const auto data=utf16_bytes(value);std::copy(data.begin(),data.end(),bytes.begin()+static_cast<std::ptrdiff_t>(at));};
+        if(type==1)text(20,u"\\\\.\\DISPLAY"+display_identity::monitor_digits(slot+1,10,1));
         else if(type==2){
-            // DisplayConfig 尚未接上監視器共用身分（display_identity）：monitorDevicePath 留空、edidIdsValid＝0，名稱由虛擬顯示器指定。
-            display_put(bytes,20,2);display_put(bytes,24,UINT32_MAX);
-            const auto name=utf16_bytes(u"x64arm Virtual Monitor");std::copy(name.begin(),name.end(),bytes.begin()+36);
-        }else if(type==3){display_put(bytes,20,preferred[0]);display_put(bytes,24,preferred[1]);display_signal(bytes,32,preferred);}
+            // 第 id 條路徑的目標是 \\.\DISPLAY(id+1) 的監視器，與 SetupAPI／CM devnode、EnumDisplayDevices(EDD_GET_DEVICE_INTERFACE_NAME) 共用身分：
+            // monitorDevicePath 為同一裝置介面路徑，EDID 製造商／產品碼取自同一份 EDID（位元組依 EDID 原順序存成 UINT16）。
+            // 名稱沿用 devnode 的 DeviceDesc（不是 EDID 名稱描述子），因此標為 friendlyNameForced｜edidIdsValid。
+            const auto monitor=slot+1;const auto wanted=preferred_of(slot);
+            const auto edid=display_identity::monitor_edid(monitor,wanted[0],wanted[1],wanted[3]);
+            display_put(bytes,20,6);display_put(bytes,24,UINT32_MAX);
+            display_put(bytes,28,edid[8]|(std::uint32_t{edid[9]}<<8),2);display_put(bytes,30,edid[10]|(std::uint32_t{edid[11]}<<8),2);
+            text(36,display_identity::monitor_name);text(164,display_identity::monitor_interface_path(monitor));
+        }else if(type==3){const auto wanted=preferred_of(slot);display_put(bytes,20,wanted[0]);display_put(bytes,24,wanted[1]);display_signal(bytes,32,wanted);}
+        else if(type==4)text(20,display_identity::adapter_display_interface_path);
         else if(type==6)display_put(bytes,20,UINT32_MAX);
         else if(type==7)display_put(bytes,20,1); // 不提供額外虛擬解析度。
         else if(type==9){display_put(bytes,24,0);display_put(bytes,28,8);} // SDR、RGB、每色 8 bit。
+        else if(type==11)display_put(bytes,20,1000); // SDR 白點以 80 nits 的千分之一為單位；1000＝80 nits，SDR 顯示器的標準值。
+        // type 12：不支援 monitor specialization（value＝0）。type 15：無進階色彩、RGB、每色 8 bit、activeColorMode＝SDR。
+        else if(type==15)display_put(bytes,28,8);
         memory.write(GuestAddress{arg(0)},bytes);return 0;
     }
     const auto flags=static_cast<std::uint32_t>(arg(0)),base=flags&7U;
@@ -144,26 +167,36 @@ std::uint32_t display_config_call(GuestMemory& memory,const WindowsCall& arg,std
     if(symbol=="GetDisplayConfigBufferSizes"){
         if(!arg(1) || !arg(2))return 87;
         memory.check(GuestAddress{arg(1)},4,Access::Write);memory.check(GuestAddress{arg(2)},4,Access::Write);
-        memory.store(GuestAddress{arg(1)},32,1);memory.store(GuestAddress{arg(2)},32,2);return 0;
+        memory.store(GuestAddress{arg(1)},32,count);memory.store(GuestAddress{arg(2)},32,count*2);return 0;
     }
     if(!arg(1) || !arg(2) || !arg(3) || !arg(4) || (base==4)!=bool(arg(5)))return 87;
     const auto paths=memory.load(GuestAddress{arg(1)},32),modes=memory.load(GuestAddress{arg(3)},32);
-    if(paths<1 || modes<2)return 122;
+    if(paths<count || modes<count*2)return 122;
     memory.check(GuestAddress{arg(1)},4,Access::Write);memory.check(GuestAddress{arg(3)},4,Access::Write);
-    memory.check(GuestAddress{arg(2)},72,Access::Write);memory.check(GuestAddress{arg(4)},128,Access::Write);
+    memory.check(GuestAddress{arg(2)},72*count,Access::Write);memory.check(GuestAddress{arg(4)},128*count,Access::Write);
     if(arg(5))memory.check(GuestAddress{arg(5)},4,Access::Write);
-    std::vector<std::uint8_t> path(72),mode(128);
-    display_put(path,0,display_adapter_luid,8);display_put(path,16,1); // source 0、mode 0、IN_USE。
-    display_put(path,20,display_adapter_luid,8);display_put(path,32,1);display_put(path,36,UINT32_MAX);
-    display_put(path,40,1);display_put(path,44,1);display_put(path,48,active[3]);display_put(path,52,1);
-    display_put(path,56,1);display_put(path,60,1);display_put(path,64,1);display_put(path,68,1);
-    display_put(mode,0,1);display_put(mode,8,display_adapter_luid,8);display_put(mode,16,active[0]);display_put(mode,20,active[1]);display_put(mode,24,active[2]==16?2:4);
-    display_put(mode,64,2);display_put(mode,72,display_adapter_luid,8);display_signal(mode,80,active);
+    std::vector<std::uint8_t> path(72*count),mode(128*count);
+    for(std::uint32_t index=0;index<count;++index){
+        const auto at=72*index,record=128*index;const auto current=active_of(index);
+        // 來源 index、來源模式 2×index、IN_USE；目標 index、目標模式 2×index+1、可用、ACTIVE。
+        display_put(path,at,display_adapter_luid,8);display_put(path,at+8,index);display_put(path,at+12,2*index);display_put(path,at+16,1);
+        display_put(path,at+20,display_adapter_luid,8);display_put(path,at+28,index);display_put(path,at+32,2*index+1);display_put(path,at+36,UINT32_MAX);
+        display_put(path,at+40,1);display_put(path,at+44,1);display_put(path,at+48,current[3]);display_put(path,at+52,1);
+        display_put(path,at+56,1);display_put(path,at+60,1);display_put(path,at+64,1);display_put(path,at+68,1);
+        // 來源模式的 position 是顯示器在虛擬桌面的左上角（主顯示器為原點）。
+        const std::int32_t left=index<monitors.size() && index?monitors[index].rect[0]:0,top=index<monitors.size() && index?monitors[index].rect[1]:0;
+        display_put(mode,record,1);display_put(mode,record+4,index);display_put(mode,record+8,display_adapter_luid,8);
+        display_put(mode,record+16,current[0]);display_put(mode,record+20,current[1]);display_put(mode,record+24,current[2]==16?2:4);
+        display_put(mode,record+28,static_cast<std::uint32_t>(left));display_put(mode,record+32,static_cast<std::uint32_t>(top));
+        display_put(mode,record+64,2);display_put(mode,record+68,index);display_put(mode,record+72,display_adapter_luid,8);display_signal(mode,record+80,current);
+    }
     memory.write(GuestAddress{arg(2)},path);memory.write(GuestAddress{arg(4)},mode);
-    memory.store(GuestAddress{arg(1)},32,1);memory.store(GuestAddress{arg(3)},32,2);if(arg(5))memory.store(GuestAddress{arg(5)},32,1);return 0;
+    // QDC_DATABASE_CURRENT 的拓撲：單一顯示器為 INTERNAL，多顯示器為 EXTEND。
+    memory.store(GuestAddress{arg(1)},32,count);memory.store(GuestAddress{arg(3)},32,count*2);if(arg(5))memory.store(GuestAddress{arg(5)},32,count>1?4:1);return 0;
 }
-// 單一路徑虛擬桌面的 CCD 設定；先完整解析，成功後才由呼叫端發布。
-std::uint32_t select_display_config(GuestMemory& memory,const WindowsCall& arg,const DisplayMode& saved,DisplayMode& mode){
+// 虛擬桌面的 CCD 設定；先完整解析，成功後才由呼叫端發布。提供的路徑須涵蓋每台顯示器各一條（來源／目標識別同 QueryDisplayConfig），
+// 只有主顯示器的模式可以改變；其他顯示器不切換實體模式，模式或位置與目前不同時回 ERROR_BAD_CONFIGURATION。
+std::uint32_t select_display_config(GuestMemory& memory,const WindowsCall& arg,const DisplayMode& saved,DisplayMode& mode,std::span<const GuiMonitor> monitors){
     const auto flags=static_cast<std::uint32_t>(arg(4)),topology=flags&0x3fU;
     const bool apply=flags&0x80U,supplied=topology==0x20;
     if((flags&~0x2bfffU) || apply==bool(flags&0x40U) ||
@@ -175,30 +208,42 @@ std::uint32_t select_display_config(GuestMemory& memory,const WindowsCall& arg,c
     }
     const auto path=arg(1),modes=arg(3);
     const auto count=static_cast<std::uint32_t>(arg(2));
+    const auto displays=static_cast<std::uint32_t>(std::max<std::size_t>(monitors.size(),1));
     if(!arg(0) || !path || (count&&!modes) || (!count&&modes))return 87;
-    if(arg(0)!=1)return 1610;
-    memory.check(GuestAddress{path},72,Access::Read);
+    if(arg(0)!=displays)return 1610;
+    memory.check(GuestAddress{path},72*displays,Access::Read);
     const auto field=[&](std::uint64_t address){return static_cast<std::uint32_t>(memory.load(GuestAddress{address},32));};
-    if(memory.load(GuestAddress{path},64)!=display_adapter_luid || field(path+8) ||
-       memory.load(GuestAddress{path+20},64)!=display_adapter_luid || field(path+28) || field(path+68)!=1)return 1610;
-    if(field(path+40)!=1 || field(path+44)!=1 || field(path+56)!=1)return 50;
-    if(field(path+52) && field(path+48)!=std::uint64_t{mode[3]}*field(path+52))return 1610;
-    for(unsigned part=0;part<2;++part){
-        const auto index=field(path+(part?32:12));
-        if(index==UINT32_MAX)continue;
-        if(index>=count)return 87;
-        const auto record=modes+std::uint64_t{index}*64;
-        memory.check(GuestAddress{record},64,Access::Read);
-        if(field(record)!=part+1 || field(record+4) || memory.load(GuestAddress{record+8},64)!=display_adapter_luid)return 87;
-        if(!part){
-            const auto format=field(record+24);
-            if((format!=2 && format!=4) || field(record+28) || field(record+32))return 1610;
-            mode[0]=field(record+16);mode[1]=field(record+20);mode[2]=format==2?16:32;
-            if(mode[0]<320 || mode[1]<200 || mode[0]>16384 || mode[1]>16384)return 1610;
-        }else{
-            if(field(record+40)!=mode[0] || field(record+44)!=mode[1] ||
-               !field(record+36) || field(record+32)!=std::uint64_t{mode[3]}*field(record+36))return 1610;
+    std::vector<bool> seen(displays);
+    for(std::uint32_t item=0;item<displays;++item){
+        const auto at=path+72ULL*item;const auto source=field(at+8);
+        if(memory.load(GuestAddress{at},64)!=display_adapter_luid || source>=displays || seen[source] ||
+           memory.load(GuestAddress{at+20},64)!=display_adapter_luid || field(at+28)!=source || field(at+68)!=1)return 1610;
+        seen[source]=true;
+        if(field(at+40)!=1 || field(at+44)!=1 || field(at+56)!=1)return 50;
+        // 主顯示器沿用（並可改變）呼叫端的虛擬顯示模式；其他顯示器固定為目前的桌面模式與位置。
+        auto target=source?display_monitor_mode(monitors[source]):mode;
+        const std::int32_t left=source?monitors[source].rect[0]:0,top=source?monitors[source].rect[1]:0;
+        if(field(at+52) && field(at+48)!=std::uint64_t{target[3]}*field(at+52))return 1610;
+        for(unsigned part=0;part<2;++part){
+            const auto index=field(at+(part?32:12));
+            if(index==UINT32_MAX)continue;
+            if(index>=count)return 87;
+            const auto record=modes+std::uint64_t{index}*64;
+            memory.check(GuestAddress{record},64,Access::Read);
+            if(field(record)!=part+1 || field(record+4)!=source || memory.load(GuestAddress{record+8},64)!=display_adapter_luid)return 87;
+            if(!part){
+                const auto format=field(record+24);
+                if((format!=2 && format!=4) || static_cast<std::int32_t>(field(record+28))!=left || static_cast<std::int32_t>(field(record+32))!=top)return 1610;
+                const DisplayMode requested{field(record+16),field(record+20),format==2?16U:32U,target[3]};
+                if(requested[0]<320 || requested[1]<200 || requested[0]>16384 || requested[1]>16384)return 1610;
+                if(source && requested!=target)return 1610;
+                target=requested;
+            }else{
+                if(field(record+40)!=target[0] || field(record+44)!=target[1] ||
+                   !field(record+36) || field(record+32)!=std::uint64_t{target[3]}*field(record+36))return 1610;
+            }
         }
+        if(!source)mode=target;
     }
     return 0;
 }
@@ -922,14 +967,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_resource(GuestState& state,
             if(!interactive_station())result=5;
             else if(operation=="SetDisplayConfig"){
                 auto selected=active;
-                result=(job_ui_restrictions()&0x10U)?5:select_display_config(memory,arg,saved,selected);
+                result=(job_ui_restrictions()&0x10U)?5:select_display_config(memory,arg,saved,selected,gui_monitors());
                 if(!result && (d(4)&0x80U)){
                     if(!publish_display_mode(active,selected))result=31;
                     else if(d(4)&0x200U)gui_.display_registry_mode=selected;
                 }
             }else{
                 const auto& selected=operation=="QueryDisplayConfig" && (d(0)&7)==4?saved:active;
-                result=display_config_call(memory,arg,operation,selected,original);
+                result=display_config_call(memory,arg,operation,selected,original,gui_monitors());
             }
             if(native && operation!="SetDisplayConfig" && result){
                 if(operation=="DisplayConfigGetDeviceInfo"){
@@ -1188,6 +1233,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_resource(GuestState& state,
             auto& value=d(0)<=0x63?gui_.mouse_hover_width:d(0)<=0x65?gui_.mouse_hover_height:gui_.mouse_hover_time;
             if(d(0)&1U){if(job_ui_restrictions()&8U)fail(5);else if(d(1)>0x7fffffffU)fail(87);else {value=d(1);result=1;}}
             else if(!arg(2))fail(87);else {memory.store(GuestAddress{arg(2)},32,value);result=1;}
+        }else if(d(0)==0x0e || d(0)==0x10 || d(0)==0x72 || d(0)==0x76){
+            // 螢幕保護程式查詢：TIMEOUT 為秒、其餘為 BOOL；沙箱內從不執行螢幕保護程式。
+            const auto value=d(0)==0x0e?gui_.screen_save_timeout:d(0)==0x10?static_cast<std::uint32_t>(gui_.screen_save_active):d(0)==0x76?static_cast<std::uint32_t>(gui_.screen_save_secure):0U;
+            if(!arg(2))fail(87);else {memory.check(GuestAddress{arg(2)},4,Access::Write);memory.store(GuestAddress{arg(2)},32,value);result=1;}
+        }else if(d(0)==0x0f || d(0)==0x11 || d(0)==0x77 || d(0)==0x61){
+            // SET 類：值在 uiParam。SPI_SETSCREENSAVERRUNNING（0x61）只供系統內部使用，一般程序回 ERROR_ACCESS_DENIED。
+            if(d(0)==0x61)fail(5);
+            else if(d(3)&~3U)fail(87);else if(d(3))fail(50);else if(job_ui_restrictions()&8U)fail(5);
+            else if(d(0)==0x0f && !d(1))fail(87);
+            else {if(d(0)==0x0f)gui_.screen_save_timeout=d(1);else if(d(0)==0x11)gui_.screen_save_active=d(1)!=0;else gui_.screen_save_secure=d(1)!=0;result=1;}
         }else if(d(0)==31){font(arg(2));result=1;}
         else if(d(0)==48){memory.check(GuestAddress{arg(2)},16,Access::Write);const auto area=gui_work_area();for(unsigned i=0;i<4;++i)memory.store(GuestAddress{arg(2)+i*4},32,static_cast<std::uint32_t>(area[i]));result=1;}
         else if((d(0)>=0x1000 && d(0)<=0x1027 && (d(0)&~1U)!=0x1010) ||

@@ -58,9 +58,13 @@ void WindowsServices::release_registered_wait(std::uint64_t handle){
         collect_timer_queues();
     }
 }
+namespace detail {
+// 常駐等待解析在獨占映射鎖下推進已登錄等待時設定（見 resident_resolve_waits）：只判斷等待，不補啟動排隊的工作項目（會建立執行緒）。
+thread_local bool registered_poll_resident=false;
+}
 void WindowsServices::poll_registered_waits(GuestMemory& memory){
     // 待執行的工作項目：執行中的項目若都阻塞在等待（不算可執行），這裡補啟動，避免排隊的項目永遠等不到完成事件。
-    if(!pending_work_items_.empty())if(const auto current=threads_.items.find(threads_.current);current!=threads_.items.end())
+    if(!pending_work_items_.empty() && !detail::registered_poll_resident)if(const auto current=threads_.items.find(threads_.current);current!=threads_.items.end())
         start_pending_work_items(current->second.context,memory);
     for(auto& [handle,wait]:registered_waits_){
         (void)handle;if(!wait.armed || wait.active || wait.ready || wait.closing)continue;
@@ -154,7 +158,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_registered_wait(GuestState&
     }
     if(name=="QueueUserWorkItem"){
         if(!arg(0))return finish(0,87);
-        if(arg(2)&~UINT64_C(0x90))return finish(0,50); // 長工作／持續執行緒提示；不提供 impersonation 或 APC I/O worker。
+        // 長工作／持續執行緒提示；WT_EXECUTEINIOTHREAD（1）在 Vista 之後不再使用（與 CreateTimerQueueTimer 相同接受並忽略）。不提供 impersonation 移交。
+        if(arg(2)&~UINT64_C(0x91))return finish(0,50);
         memory.check(GuestAddress{arg(0)},1,Access::Execute);
         // 排入一律成功（與 Windows 相同）：可執行中的工作項目已達處理器數或 worker 表已滿時先排隊，否則立刻啟動。
         // FINAL FANTASY XIII 每秒排入約 800 個工作項目；原本同時開 64 條執行緒在 2 個 vCPU 上以 Sleep(0) 互相讓出（15 分鐘 1.99 億次），

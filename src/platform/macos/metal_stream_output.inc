@@ -6,11 +6,10 @@ struct MetalStreamLayout {
 };
 MetalStreamLayout metal_stream_layout(const MetalShader& shader){
     MetalStreamLayout result;std::array<unsigned,4> offsets{};
-    const auto equal=[](std::string_view a,std::string_view b){if(a.size()!=b.size())return false;for(std::size_t i=0;i<a.size();++i){auto upper=[](char c){return c>='a' && c<='z'?c-'a'+'A':int(c);};if(upper(a[i])!=upper(b[i]))return false;}return true;};
     for(const auto& e:shader.stream_output){
         if(e.slot>=4 || e.stream)throw std::invalid_argument("Metal SO 宣告範圍不合法");result.used[e.slot]=true;
         if(!e.semantic.empty()){
-            const auto v=std::find_if(shader.output_varyings.begin(),shader.output_varyings.end(),[&](const auto& item){return equal(item.semantic,e.semantic) && item.index==e.index;});
+            const auto v=std::find_if(shader.output_varyings.begin(),shader.output_varyings.end(),[&](const auto& item){return metal_semantic_equal(item.semantic,e.semantic) && item.index==e.index;});
             if(v==shader.output_varyings.end() || e.first+e.count>v->components)throw std::invalid_argument("Metal SO 輸出分量不存在");
             result.copies.push_back({static_cast<unsigned>(v-shader.output_varyings.begin())*16+e.first*4,offsets[e.slot],e.count*4,e.slot});
         }

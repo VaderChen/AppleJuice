@@ -5,12 +5,17 @@
 #include <optional>
 #include <span>
 #include <vector>
+#include <memory>
 #include <ctime>
 #include "x64arm/windows_runtime.hpp"
 namespace x64arm {
 // 與 IsValidLocaleName 使用同一份 Windows 名稱／宿主地區對照。
 bool windows_locale_name_valid(std::u16string_view name);
 std::optional<std::uint32_t> windows_resolved_locale_id(std::uint32_t id);
+// LCMapString(LCMAP_SORTKEY) 的排序鍵（與 LCMapStringW 同一個 ICU 後端）；地區無效時回 nullopt。ESE 索引的文字正規化共用。
+// LCID 對應的地區名稱（例如 en-US）；不支援時為 nullopt。
+std::optional<std::u16string> windows_locale_name_of(std::uint32_t id);
+std::optional<std::vector<std::uint8_t>> windows_nls_sort_key(std::u16string text,std::uint32_t id,std::uint32_t flags);
 // 與語言群組列舉共用已安裝的 NLS 目錄；bit 0 對應 LGRPID 1。
 std::uint32_t windows_nls_language_group_mask();
 // Shell 與 NLS 使用相同的語系排序；回傳負值、零或正值。
@@ -24,6 +29,11 @@ std::optional<CrtLocaleCategory> windows_crt_locale(std::u16string_view name);
 bool windows_crt_select_categories(CrtLocaleObject& replacement,unsigned category,std::u16string_view name);
 std::optional<CrtLocaleCategory> windows_nls_codepage(std::uint32_t codepage);
 std::span<const std::uint16_t> windows_nls_dbcs_offsets(std::uint32_t codepage);
+// NtGetNlsSectionPtr 的區段內容：c_XXXX.nls 格式的碼頁檔（與 GetCPInfo、MultiByteToWideChar 同一份 ICU 碼頁對應；
+// 65001、UTF-16／UTF-7、GB18030、ISO-2022 與 EBCDIC 狀態式等沒有碼頁檔的碼頁回傳 nullptr），以及 l_intl.nls 格式的大小寫對應檔
+// （與 RtlUpcaseUnicodeChar／RtlDowncaseUnicodeChar 同一份對應）。結果依碼頁快取，不再變動。
+std::shared_ptr<const std::vector<std::uint8_t>> windows_nls_codepage_file(std::uint32_t codepage);
+std::shared_ptr<const std::vector<std::uint8_t>> windows_nls_casemap_file();
 std::optional<CrtLocaleCategory> windows_crt_codepage(std::uint32_t codepage);
 std::uint32_t windows_crt_collation_lcid(std::uint32_t codepage);
 // 依 LCID 建立 CRT locale 類別（VC8～VC10 的 STL 以 LCID 識別 locale）；0 即 C locale。

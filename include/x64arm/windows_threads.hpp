@@ -20,6 +20,7 @@ struct ThreadWait {
     bool shared{}, critical{}, signaled{}, timed_out{};
     bool slim_timed{}; // 共用 SRW 等待的限時介面：取得回 true，逾時回 false。
     bool null_wait{}; // 對 NULL handle 自旋等待的短暫停駐（Sleep 類）：完成時回 WAIT_FAILED，LastError 已在停駐前寫成 ERROR_INVALID_HANDLE。
+    bool native_alert{}; // NT 原生可警示等待（NtWaitFor*／NtSignalAndWaitForSingleObject／NtDelayExecution 承接）：物件未滿足時 NtAlertThread 的警示以 STATUS_ALERTED 結束。
     std::uint64_t order{}; // 物件等待的進入序號：互斥鎖、自動重設 event 與 semaphore 依先進先出交付。
     std::uint64_t gui_window{},gui_drag_detection{},gui_move_size{};
     std::uint32_t gui_min{},gui_max{},gui_mask{UINT32_MAX};bool gui_new_only{},gui_callbacks{true};
@@ -58,6 +59,10 @@ struct GuestThread {
         std::uint32_t call_id{UINT32_MAX};
         // 進入核心時的啟用狀態：首次註冊不回呼，清除後也不回呼。
         bool instrumented{};
+        // Win32 包裝尾呼叫被改寫的 ntdll 入口（不是核心轉換）：返回時把 NTSTATUS 轉成 BOOL 並設定 LastError，
+        // 只由協調者的 finish_system_call 收尾（worker 摺疊不處理）。見 tail_call_native_bool。成功時 LastError 還原成呼叫前的 win32_error。
+        bool win32_bool{};
+        std::uint32_t win32_error{};
         bool operator==(const SystemCallFrame&) const = default;
     };
     GuestState context;
@@ -97,10 +102,18 @@ struct GuestThread {
     std::int32_t priority{};
     MultimediaThreadTask multimedia;
     unsigned work_deadline_boost{}; // 僅在派送有期限的工作時套用，不更改客體設定的執行緒優先序。
+    // 先估算成功喚醒後的優先序，直到重新取得鎖才實際套用。
+    std::uint32_t boost_after_wake(bool process_disabled) const {
+        return !process_disabled && !priority_boost_disabled && priority > -15 && priority < 15
+            ? 1U : dynamic_priority_boost;
+    }
     int effective_priority(std::uint32_t process_class,bool background) const {
+        return effective_priority(process_class,background,dynamic_priority_boost);
+    }
+    int effective_priority(std::uint32_t process_class,bool background,std::uint32_t boost) const {
         if(multimedia.handle)return std::clamp(multimedia.base+multimedia.relative+static_cast<int>(work_deadline_boost),multimedia.minimum,multimedia.maximum);
         const int base=background || process_class==0x40?4:process_class==0x4000?6:process_class==0x8000?10:process_class==0x80?13:8;
-        const int normal=priority==-15?1:priority==15?15:std::clamp(base+priority+static_cast<int>(dynamic_priority_boost),1,15);
+        const int normal=priority==-15?1:priority==15?15:std::clamp(base+priority+static_cast<int>(boost),1,15);
         return std::min(15,normal+static_cast<int>(work_deadline_boost));
     }
     // 等待剛完成而尚未 dispatch；與 Windows 可停用的動態優先序提升分開。

@@ -23,7 +23,8 @@ std::u16string quote_batch_argument(std::u16string_view value){
     return result;
 }
 // 登錄 command 的位置參數保持引號語義；不經宿主 shell 解譯。
-std::u16string substitute(std::u16string_view pattern,const std::u16string& target,const std::u16string& parameters){
+// %1／%L／%V 為目標完整路徑（背景選單的目標是資料夾本身），%W 為工作目錄；%I（SHAllocShared 的 IDList 代碼）尚未支援。
+std::u16string substitute(std::u16string_view pattern,const std::u16string& target,const std::u16string& parameters,const std::u16string& directory){
     const auto arguments=parse_windows_arguments(parameters);std::u16string out;bool in_quotes=false;
     for(std::size_t i=0;i<pattern.size();++i){
         const auto c=pattern[i];if(c==u'"'){in_quotes=!in_quotes;out+=c;continue;}
@@ -32,9 +33,10 @@ std::u16string substitute(std::u16string_view pattern,const std::u16string& targ
         if(next==u'%'){out+=u'%';++i;continue;}
         if(next==u'*'){out+=parameters;++i;continue;}
         std::u16string replacement;
-        if(next==u'1' || next==u'l' || next==u'L')replacement=target;
+        if(next==u'1' || next==u'l' || next==u'L' || next==u'V' || next==u'v')replacement=target;
         else if(next>=u'2' && next<=u'9'){const auto index=static_cast<std::size_t>(next-u'2');if(index<arguments.size())replacement=arguments[index];}
-        else if(next==u'V' || next==u'v' || next==u'I' || next==u'i')throw ShellError{50};
+        else if(next==u'W' || next==u'w')replacement=directory;
+        else if(next==u'I' || next==u'i')throw ShellError{50};
         else{out+=c;continue;}
         // 已有引號時只放置其內文，避免把引號當成實際檔名。
         auto escaped=quote_argument(replacement);out+=in_quotes?escaped.substr(1,escaped.size()-2):escaped;++i;
@@ -49,7 +51,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell_execute(GuestState& s
     const auto read=[&](std::uint64_t p){return !p?std::u16string{}:wide?read_utf16(memory,GuestAddress{p},32768):ansi_to_utf16(read_ansi(memory,p,32768));};
     std::uint64_t info=0,instance_at=0,process_at=0,arena=0,result=0;std::uint32_t flags=0,show=1;
     try {
-        std::u16string verb,file,parameters,directory,class_name;std::uint64_t parent=0;
+        std::u16string verb,file,parameters,directory,class_name;std::uint64_t parent=0,class_key=0;
         if(extended){
             info=arg(0);if(!info || memory.load(GuestAddress{info},32)!=(x86_?60U:112U))throw ShellError{87};
             memory.check(GuestAddress{info},x86_?60:112,Access::Write);
@@ -61,10 +63,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell_execute(GuestState& s
             instance_at=info+(x86_?32:56);process_at=info+(x86_?56:104);memory.store(GuestAddress{process_at},bits,0);
             // 靜態 verb、PIDL 與同步建立；DDE／COM extension／提權另有契約，不能假裝完成。
             // CONNECTNETDRV 對本機及已映射磁碟不需建立連線；未映射路徑由共用檔案解析回報錯誤。
-            constexpr std::uint32_t supported=1U|4U|0x40U|0x80U|0x100U|0x400U|0x4000U|0x8000U|0x100000U|0x800000U;
+            // SEE_MASK_CLASSKEY（3）：動詞由 hkeyClass（x86 44／x64 80）底下的 shell\<動詞>\command 取得，lpClass 不使用。
+            constexpr std::uint32_t supported=3U|4U|0x40U|0x80U|0x100U|0x400U|0x4000U|0x8000U|0x100000U|0x800000U;
             if(flags&~supported)throw ShellError{50};
-            if(flags&1)class_name=read(memory.load(GuestAddress{info+(x86_?40:72)},bits));
-            if((flags&1) && class_name.empty())throw ShellError{87};
+            if((flags&3U)==2U)throw ShellError{87};
+            if((flags&3U)==3U){class_key=memory.load(GuestAddress{info+(x86_?44:80)},bits);if(!class_key)throw ShellError{87};}
+            else if(flags&1)class_name=read(memory.load(GuestAddress{info+(x86_?40:72)},bits));
+            if((flags&3U)==1U && class_name.empty())throw ShellError{87};
             if(flags&4){const auto pidl=memory.load(GuestAddress{info+(x86_?36:64)},bits);const auto found=gui_.shell_pidls.find(pidl);if(found==gui_.shell_pidls.end() || !allocations_.contains(pidl))throw ShellError{87};file=found->second;}
         }else if(find){file=read(arg(0));directory=read(arg(1));if(!arg(2))throw ShellError{87};memory.store(GuestAddress{arg(2)},wide?16:8,0);}
         else{parent=arg(0);verb=read(arg(1));file=read(arg(2));parameters=read(arg(3));directory=read(arg(4));show=static_cast<std::uint32_t>(arg(5));}
@@ -90,8 +95,57 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell_execute(GuestState& s
         std::u16string target=protocol?file:resolve_file(file,true),image,command;bool native_opened=false;
         const auto extension=fold(target.substr(windows_extension_offset(target)));
         const auto metadata=protocol?FileInformation{}:filesystem_.information(utf16_to_utf8(target));
-        if(!protocol && class_name.empty() && !(metadata.metadata.attributes&0x10) && (extension==u".exe" || extension==u".com") && (verb.empty() || verb==u"open")){
+        if(!protocol && class_name.empty() && !class_key && !(metadata.metadata.attributes&0x10) && (extension==u".exe" || extension==u".com") && (verb.empty() || verb==u"open")){
             image=target;command=quote_argument(image)+u" "+parameters;
+        }else if(class_key){
+            // 呼叫端給的類別機碼（例如預設右鍵選單的關聯機碼）：沒有動詞時依 shell 的預設值（逗號分隔清單的第一個存在者）、open、第一個子機碼。
+            GuestScratch scratch(*this,memory,state);
+            const auto key_open=[&](const std::u16string& subkey)->std::uint64_t{
+                const auto path=scratch.text(subkey),slot=scratch.allocate(8);if(!path || !slot)throw ShellError{8};memory.store(GuestAddress{slot},bits,0);
+                if(nested_service(state,memory,"advapi32.dll","RegOpenKeyExW",{class_key,path,0,0x20019,slot})&UINT32_MAX)return 0; // KEY_READ
+                return memory.load(GuestAddress{slot},bits);};
+            const auto key_close=[&](std::uint64_t key){if(key)(void)nested_service(state,memory,"advapi32.dll","RegCloseKey",{key});};
+            const auto key_text=[&](const std::u16string& subkey,std::u16string_view value)->std::optional<std::u16string>{
+                constexpr std::uint32_t capacity=65536;
+                const auto path=scratch.text(subkey),field=value.empty()?0:scratch.text(std::u16string(value)),data=scratch.allocate(capacity),size=scratch.allocate(4);
+                if(!path || (!value.empty() && !field) || !data || !size)throw ShellError{8};
+                memory.store(GuestAddress{size},32,capacity);
+                if(nested_service(state,memory,"advapi32.dll","RegGetValueW",{class_key,path,field,2,0,data,size})&UINT32_MAX)return std::nullopt; // RRF_RT_REG_SZ（REG_EXPAND_SZ 會展開）
+                auto text=read_utf16_counted(memory,GuestAddress{data},std::min<std::uint32_t>(static_cast<std::uint32_t>(memory.load(GuestAddress{size},32)),capacity)/2);
+                while(!text.empty() && !text.back())text.pop_back();return text;};
+            const auto has_verb=[&](const std::u16string& name){const auto key=key_open(u"shell\\"+name);key_close(key);return key!=0;};
+            // runas 是登錄動詞：類別機碼有 shell\runas 時用它自己的 command／ddeexec／DelegateExecute（另以 elevated 提權），沒有時才沿用 open。
+            if(elevated && has_verb(u"runas"))verb=u"runas";
+            if(verb.empty()){
+                if(const auto defaults=key_text(u"shell",u"")){
+                    for(std::size_t at=0;at<defaults->size() && verb.empty();){
+                        auto end=defaults->find_first_of(u", ",at);if(end==defaults->npos)end=defaults->size();
+                        const auto name=defaults->substr(at,end-at);if(!name.empty() && name.find(u'\\')==name.npos && has_verb(name))verb=fold(name);at=end+1;
+                    }
+                }
+                if(verb.empty() && has_verb(u"open"))verb=u"open";
+                if(verb.empty()){
+                    const auto shell=key_open(u"shell");
+                    if(shell){
+                        const auto name=scratch.allocate(512),length=scratch.allocate(4);if(!name || !length){key_close(shell);throw ShellError{8};}
+                        memory.store(GuestAddress{length},32,256);
+                        if(!(nested_service(state,memory,"advapi32.dll","RegEnumKeyExW",{shell,0,name,length,0,0,0,0})&UINT32_MAX))
+                            verb=fold(read_utf16_counted(memory,GuestAddress{name},std::min<std::uint32_t>(static_cast<std::uint32_t>(memory.load(GuestAddress{length},32)),255)));
+                        key_close(shell);
+                    }
+                }
+                if(verb.empty())throw ShellError{1155};
+            }
+            if(verb.find(u'\\')!=verb.npos)throw ShellError{87};
+            const std::u16string base=u"shell\\"+verb;
+            // DDE、DelegateExecute 與 DropTarget 動詞另有契約，與以類別名稱查詢時相同不能假裝完成。
+            if(const auto dde=key_open(base+u"\\ddeexec")){key_close(dde);throw ShellError{50};}
+            if(const auto drop=key_open(base+u"\\DropTarget")){key_close(drop);throw ShellError{50};}
+            if(key_text(base+u"\\command",u"DelegateExecute"))throw ShellError{50};
+            const auto text=key_text(base+u"\\command",u"");if(!text || text->empty())throw ShellError{1155};
+            command=substitute(*text,target,parameters,directory);
+            const auto words=parse_windows_arguments(command);if(words.empty())throw ShellError{1155};
+            image=resolve_file(words.front(),true);
         }else{
             auto source=!class_name.empty()?class_name:protocol?file.substr(0,colon):(metadata.metadata.attributes&0x10)?u"Folder":extension;
             const auto association_flags=protocol && class_name.empty()?0x1000U:0U;
@@ -118,7 +172,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell_execute(GuestState& s
                 if(command.size()>32767)throw ShellError{206};
             }else{
                 if(status)throw ShellError{status==0x80070483U?1155U:status&0xffffU};
-                command=substitute(command,target,parameters);
+                command=substitute(command,target,parameters,directory);
                 const auto words=parse_windows_arguments(command);if(words.empty())throw ShellError{1155};
                 image=resolve_file(words.front(),true);
             }

@@ -32,6 +32,25 @@ std::vector<std::uint8_t> derive(std::span<const std::uint8_t> key,std::span<con
     CryptoHash hash("SHA256",true,key);hash.update(salt);
     std::array<std::uint8_t,4> size{};for(unsigned i=0;i<4;++i)size[i]=static_cast<std::uint8_t>(entropy.size()>>(8*i));hash.update(size);hash.update(entropy);return hash.digest();
 }
+// SSPI 身分密碼欄位的長度不變置換：四輪 Feistel，回合函式為 HMAC-SHA256（金鑰＝範圍金鑰，輸入含標籤、欄位、回合、總長度、區塊序號與另一半）。
+// 同一金鑰下的不同明文沒有共用的金鑰串流；相同明文得到相同密文（與 CryptProtectMemory 同屬決定性加密）。單一位元組無法分半，只做遮罩。
+void identity_feistel(std::span<std::uint8_t> bytes,std::span<const std::uint8_t> key,unsigned field,bool encrypt){
+    const auto mask=[&](unsigned round,std::span<const std::uint8_t> input,std::span<std::uint8_t> target){
+        for(std::size_t done=0,block=0;done<target.size();++block){
+            CryptoHash hash("SHA256",true,key);
+            std::array<std::uint8_t,28> header{'x','6','4','a','r','m','-','s','s','p','i','-','f'};header[13]=static_cast<std::uint8_t>(field);header[14]=static_cast<std::uint8_t>(round);
+            for(unsigned i=0;i<8;++i)header[16+i]=static_cast<std::uint8_t>(static_cast<std::uint64_t>(bytes.size())>>(8*i));
+            for(unsigned i=0;i<4;++i)header[24+i]=static_cast<std::uint8_t>(static_cast<std::uint64_t>(block)>>(8*i));
+            hash.update(header);hash.update(input);auto digest=hash.digest();
+            for(std::size_t i=0;i<digest.size() && done<target.size();++i)target[done++]^=digest[i];
+            OPENSSL_cleanse(digest.data(),digest.size());
+        }};
+    if(bytes.size()<2){mask(0,{},bytes);return;}
+    const auto left=bytes.first(bytes.size()/2),right=bytes.subspan(bytes.size()/2);
+    const auto step=[&](unsigned round){if(round%2==0)mask(round,left,right);else mask(round,right,left);};
+    if(encrypt)for(unsigned round=0;round<4;++round)step(round);
+    else for(unsigned round=4;round-->0;)step(round);
+}
 std::vector<std::uint8_t> gcm(std::span<const std::uint8_t> data,std::span<const std::uint8_t> key,std::span<const std::uint8_t> nonce,std::span<const std::uint8_t> header,std::span<std::uint8_t> tag,bool encrypt){
     Cipher cipher(EVP_CIPHER_CTX_new(),EVP_CIPHER_CTX_free);require(bool(cipher),8);
     require(EVP_CipherInit_ex(cipher.get(),EVP_aes_256_gcm(),nullptr,key.data(),nonce.data(),encrypt?1:0)==1);
@@ -69,6 +88,24 @@ UnprotectedData unprotect_sandbox_data(const PrivateKeyStoreContext& context,std
     std::array<std::uint8_t,16> tag{};std::copy_n(input.end()-16,16,tag.begin());
     result.bytes=gcm(input.subspan(48+desc,count),key.bytes,input.subspan(36,12),input.first(48+desc),tag,false);return result;
 }
+void WindowsServices::memory_protection_key(std::uint32_t flags,bool create,std::span<std::uint8_t,32> out){
+    if(!flags){if(!data_protection_)data_protection_=std::make_shared<DataProtectionState>();std::copy(data_protection_->process_key.begin(),data_protection_->process_key.end(),out.begin());return;}
+    initialize_tokens();
+    const auto identity=flags==1?"machine-memory":"logon-memory:"+token_user_sid_string(effective_token_id())+":"+std::to_string(runtime_.token_objects.at(effective_token_id()).authentication_id);
+    Secret master;master.bytes=sandbox_data_protection_key(private_key_context(),identity,flags==1,create);
+    const auto boot=native_data_protection_boot();auto derived=derive(master.bytes,std::span(reinterpret_cast<const std::uint8_t*>(boot.data()),boot.size()),{});
+    std::copy_n(derived.begin(),32,out.begin());OPENSSL_cleanse(derived.data(),derived.size());
+}
+void WindowsServices::sspi_identity_cipher(std::span<std::uint8_t> bytes,std::uint32_t scope,unsigned field,bool encrypt){
+    require(scope==0x10U || scope==0x20U || scope==0x40U || scope==0x80U,87);
+    if(bytes.empty())return;
+    require(bytes.size()<=output_limit,8);
+    // 隨機的程序金鑰與 sandbox 金鑰都不能在兩後端差分執行中重播。
+    if(!runtime_.network.external_io)throw DataProtectionError(50);
+    Secret key;memory_protection_key(scope==0x10U?0U:scope==0x80U?1U:2U,encrypt,key.bytes);
+    // 就地、長度不變（欄位長度與字元格式不變）；見 identity_feistel。
+    identity_feistel(bytes,key.bytes,field,encrypt);
+}
 std::optional<std::uint32_t> WindowsServices::invoke_data_protection(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;
     const bool data=name.ends_with("Data"),encrypt=name=="CryptProtectData" || name=="CryptProtectMemory" || name=="SystemFunction040" || name=="RtlEncryptMemory";
@@ -98,13 +135,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_data_protection(GuestState&
             const auto count=static_cast<std::uint32_t>(arg(1));require(arg(0) && count && !(count%16) && flags<=2,87);require(count<=output_limit,8);
             memory.check(GuestAddress{arg(0)},count,Access::Write);std::vector<std::uint8_t> input(count);memory.read(GuestAddress{arg(0)},input);
             if(!runtime_.network.external_io)return finish(50);
-            Secret key;
-            if(!flags){if(!data_protection_)data_protection_=std::make_shared<DataProtectionState>();key.bytes=data_protection_->process_key;}
-            else{
-                const auto identity=flags==1?"machine-memory":"logon-memory:"+token_user_sid_string(effective_token_id())+":"+std::to_string(runtime_.token_objects.at(effective_token_id()).authentication_id);
-                Secret master;master.bytes=sandbox_data_protection_key(private_key_context(),identity,flags==1,encrypt);
-                const auto boot=native_data_protection_boot();const auto derived=derive(master.bytes,std::span(reinterpret_cast<const std::uint8_t*>(boot.data()),boot.size()),{});std::copy_n(derived.begin(),32,key.bytes.begin());
-            }
+            Secret key;memory_protection_key(flags,encrypt,key.bytes);
             Cipher cipher(EVP_CIPHER_CTX_new(),EVP_CIPHER_CTX_free);require(bool(cipher),8);const std::array<std::uint8_t,16> iv{};
             require(EVP_CipherInit_ex(cipher.get(),EVP_aes_256_cbc(),nullptr,key.bytes.data(),iv.data(),encrypt?1:0)==1);
             require(EVP_CIPHER_CTX_set_padding(cipher.get(),0)==1);std::vector<std::uint8_t> output(count+16);int length=0,tail=0;

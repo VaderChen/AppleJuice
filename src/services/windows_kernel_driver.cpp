@@ -164,7 +164,7 @@ std::span<const WindowsServiceDescriptor> kernel_driver_service_descriptors(){
         {"ntoskrnl.exe","FsRtlUninitializeLargeMcb",1,0x0,0,0x0},
         {"ntoskrnl.exe","FsRtlUninitializeMcb",1,0x0,0,0x0},
         {"ntoskrnl.exe","IoCreateDevice",7},{"ntoskrnl.exe","IoDeleteDevice",1},{"ntoskrnl.exe","IoCreateSymbolicLink",2},{"ntoskrnl.exe","IoDeleteSymbolicLink",1},
-        {"ntoskrnl.exe","IofCompleteRequest",2},{"ntoskrnl.exe","RtlInitUnicodeString",2},{"ntoskrnl.exe","RtlUnwindEx",6},{"ntoskrnl.exe","PsGetVersion",4},
+        {"ntoskrnl.exe","IofCompleteRequest",2},{"ntoskrnl.exe","IoCompleteRequest",2,0,0,0x2},{"ntoskrnl.exe","RtlInitUnicodeString",2},{"ntoskrnl.exe","RtlUnwindEx",6},{"ntoskrnl.exe","PsGetVersion",4},
         {"ntoskrnl.exe","ExVerifySuite",1,0,0,1},{"ntoskrnl.exe","MmIsThisAnNtAsSystem",0},
         {"ntoskrnl.exe","IoIsWdmVersionAvailable",2,0,0,3},{"ntoskrnl.exe","RtlIsNtDdiVersionAvailable",1,0,0,1},
         {"ntoskrnl.exe","RtlIsServicePackVersionInstalled",1,0,0,1},
@@ -552,7 +552,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_kernel_api(GuestState& stat
             if(device==k.devices.end())return finish(status_name_not_found);
             k.links[key]=device->first;return finish(status_success);
         }
-        if(name=="IofCompleteRequest")return finish(0); // 同步完成：IoStatus 已由驅動寫入 IRP，由分派返回後讀取。
+        if(name=="IofCompleteRequest" || name=="IoCompleteRequest")return finish(0); // 同步完成（IoCompleteRequest 是語義相同的舊版 stdcall 匯出）：IoStatus 已由驅動寫入 IRP，由分派返回後讀取。
         if(name=="ExVerifySuite"){
             const auto suite=static_cast<std::uint32_t>(arg(0));
             return finish(suite<32 && ((memory.load(GuestAddress{X64ARM_SHARED_SUITE_MASK},32)>>suite)&1U));
@@ -988,7 +988,8 @@ std::uint64_t WindowsServices::kernel_dispatch(GuestMemory& memory,std::uint64_t
     const auto driver=memory.load(GuestAddress{device+8},64);return memory.load(GuestAddress{driver+0x70+std::uint64_t{major}*8},64);
 }
 std::optional<std::uint32_t> WindowsServices::start_kernel_driver(GuestState& state,GuestMemory& memory,const std::u16string& service,const std::u16string& image_path){
-    const auto fail=[&](std::uint32_t error){last_error_=error;WindowsCall(state,memory,3).return_to(state,0);return std::optional<std::uint32_t>{};};
+    // 失敗時依原始入口的描述決定 x86 堆疊清理量（StartService 為 @12；與成功路徑的 complete_call 相同）。
+    const auto fail=[&](std::uint32_t error){last_error_=error;complete_call(state,memory,0);return std::optional<std::uint32_t>{};};
     // 32 位程序無法承載 x64 核心映像；真實系統的核心在獨立位址空間執行。
     if(x86_)return fail(50);
     auto& k=kernel_state();
@@ -1020,7 +1021,8 @@ std::optional<std::uint32_t> WindowsServices::start_kernel_driver(GuestState& st
     start_callbacks(state,memory,{{module->second.image.entry,{object,registry_string}}},Continuation::KernelRequest,id);return std::nullopt;
 }
 std::optional<std::uint32_t> WindowsServices::stop_kernel_driver(GuestState& state,GuestMemory& memory,const std::u16string& service,std::uint64_t status_output){
-    const auto fail=[&](std::uint32_t error){last_error_=error;WindowsCall(state,memory,3).return_to(state,0);return std::optional<std::uint32_t>{};};
+    // ControlService 為 @12、ControlServiceEx 為 @16：依原始入口的描述清理堆疊。
+    const auto fail=[&](std::uint32_t error){last_error_=error;complete_call(state,memory,0);return std::optional<std::uint32_t>{};};
     if(!kernel_)return fail(1062);auto& k=kernel_state();const auto found=k.drivers.find(fold(service));if(found==k.drivers.end() || !found->second.running)return fail(1062);
     const auto unload=memory.load(GuestAddress{found->second.object+0x68},64);if(!unload)return fail(1052); // 沒有 DriverUnload 的驅動不可停止。
     if(std::any_of(k.files.begin(),k.files.end(),[&](const auto& f){return k.devices.contains(f.second.device) && k.devices.at(f.second.device).driver==found->second.object;}))return fail(1061); // 仍有開啟的裝置 handle。
@@ -1142,6 +1144,8 @@ std::optional<std::uint32_t> WindowsServices::resume_kernel_request(GuestState& 
             for(auto it=k.devices.begin();it!=k.devices.end();){if(it->second.driver==request.driver){const auto device=it->first;std::erase_if(k.links,[&](const auto& item){return item.second==device;});(void)free_heap(memory,device,state);it=k.devices.erase(it);}else ++it;}
             const auto image=driver.image;(void)free_heap(memory,request.driver,state);k.drivers.erase(fold(request.service));unmap_module(memory,image);
         }
+        // 共享程序紀錄的 kernel_drivers_active：其他程序列舉核心模組時，據此決定要不要向本程序查詢。
+        publish_process_information();
         {
             RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_);
             if(!transaction.error)if(const auto record=runtime_.registry.keys.find(gs::path(request.service));record!=runtime_.registry.keys.end()){

@@ -158,7 +158,8 @@ VoiceGraph::Voice VoiceGraph::create(Kind kind,Format format,unsigned flags,unsi
     require(format.channels && format.channels<=maximum_channels && format.rate>=1000 && format.rate<=384000);
     require((format.floating?format.bits==32:format.bits==8 || format.bits==16 || format.bits==24 || format.bits==32) && (!format.channel_mask || static_cast<unsigned>(std::popcount(format.channel_mask))==format.channels));
     require(std::isfinite(maximum_ratio) && maximum_ratio>=(1.F/1024) && maximum_ratio<=1024);
-    require(!(flags&~14U) && (kind==Kind::Source || !(flags&6U)));const auto creation_flags=flags;if(flags&4U)flags|=2U;
+    // 0x10＝XAUDIO2_VOICE_MUSIC（2.7 以前的音源建立旗標）：只記入 creation_flags 供 GetVoiceDetails 回報，不影響混音；版本限制由呼叫端檢查。
+    require(!(flags&~30U) && (kind==Kind::Source || !(flags&22U)));const auto creation_flags=flags;flags&=~16U;if(flags&4U)flags|=2U;
     std::lock_guard lock(impl_->mutex);if(kind==Kind::Master)require(!impl_->master && valid_channel_layout(format.channels,format.channel_mask));else require(impl_->master!=0);
     auto n=std::make_unique<Impl::Node>();n->state.kind=kind;n->state.format=format;n->state.flags=flags;n->state.creation_flags=creation_flags;n->state.stage=stage;n->state.channel_volumes.assign(format.channels,1);n->state.output_channels=format.channels;n->maximum_ratio=maximum_ratio;n->state.ratio=std::min(1.F,maximum_ratio);
     const auto id=impl_->next++;impl_->nodes.emplace(id,std::move(n));if(kind==Kind::Master)impl_->master=id;impl_->rebuild();return id;

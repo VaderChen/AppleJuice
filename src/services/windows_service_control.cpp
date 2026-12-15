@@ -15,7 +15,7 @@ std::span<const WindowsServiceDescriptor> service_control_descriptors() {
         {"advapi32.dll","OpenSCManagerA",3},{"advapi32.dll","OpenSCManagerW",3},
         {"advapi32.dll","OpenServiceA",3},{"advapi32.dll","OpenServiceW",3},
         {"advapi32.dll","CloseServiceHandle",1},{"advapi32.dll","QueryServiceStatus",2},
-        {"advapi32.dll","QueryServiceStatusEx",5},{"advapi32.dll","ControlService",3},
+        {"advapi32.dll","QueryServiceStatusEx",5},{"advapi32.dll","ControlService",3},{"advapi32.dll","ControlServiceExA",4},{"advapi32.dll","ControlServiceExW",4},
         {"advapi32.dll","QueryServiceConfigA",4},{"advapi32.dll","QueryServiceConfigW",4},
         {"advapi32.dll","StartServiceA",3},{"advapi32.dll","StartServiceW",3},
         {"advapi32.dll","CreateServiceA",13},{"advapi32.dll","CreateServiceW",13},
@@ -25,7 +25,7 @@ std::span<const WindowsServiceDescriptor> service_control_descriptors() {
         {"advapi32.dll","StartServiceCtrlDispatcherA",1},{"advapi32.dll","StartServiceCtrlDispatcherW",1},
         {"advapi32.dll","RegisterServiceCtrlHandlerA",2},{"advapi32.dll","RegisterServiceCtrlHandlerW",2},
         {"advapi32.dll","RegisterServiceCtrlHandlerExA",3},{"advapi32.dll","RegisterServiceCtrlHandlerExW",3},
-        {"advapi32.dll","SetServiceStatus",2},{"advapi32.dll","NotifyServiceStatusChangeW",3,0,0,2},{"advapi32.dll","QueryServiceObjectSecurity",5},{"advapi32.dll","SetServiceObjectSecurity",3},
+        {"advapi32.dll","SetServiceStatus",2},{"advapi32.dll","NotifyServiceStatusChangeW",3,0,0,2},{"advapi32.dll","NotifyServiceStatusChangeA",3,0,0,2},{"advapi32.dll","QueryServiceObjectSecurity",5},{"advapi32.dll","SetServiceObjectSecurity",3},
         {"advapi32.dll","EnumServiceGroupA",9},{"advapi32.dll","EnumServiceGroupW",9},
         {"advapi32.dll","EnumServicesStatusA",8},{"advapi32.dll","EnumServicesStatusW",8},
         {"advapi32.dll","EnumServicesStatusExA",10},{"advapi32.dll","EnumServicesStatusExW",10},
@@ -36,6 +36,18 @@ std::span<const WindowsServiceDescriptor> service_control_descriptors() {
         {"advapi32.dll","QueryServiceLockStatusA",4,0,0,0x4},{"advapi32.dll","QueryServiceLockStatusW",4,0,0,0x4},
         {"internal-service","ServiceMainDispatch",1}
     };return table;
+}
+// SERVICE_CONTROL_STATUS_REASON_PARAMS.dwReason（ControlServiceEx 的 SERVICE_CONTROL_STOP）：一般旗標＋主要原因＋次要原因。
+// 一般旗標 PLANNED（0x40000000）與 UNPLANNED（0x10000000）互斥，至少要有一個一般旗標；CUSTOM（0x20000000）表示原因由使用者定義，
+// 搭配純系統原因碼會失敗，所以有 CUSTOM 時主要或次要至少一個在使用者定義範圍。系統主要碼 1～6、次要碼 1～0x18（winsvc.h 的 MIN／MAX 之間），
+// 使用者定義主要碼 0x40～0xff、次要碼 0x100～0xffff。
+static bool valid_stop_reason(std::uint32_t reason) {
+    const auto major=(reason>>16)&0xffU,minor=reason&0xffffU;
+    const bool planned=reason&0x40000000U,unplanned=reason&0x10000000U,custom=reason&0x20000000U;
+    if(reason&0x8f000000U || (planned && unplanned) || (!planned && !unplanned && !custom))return false;
+    const bool system_major=major>=1 && major<=6,custom_major=major>=0x40,system_minor=minor>=1 && minor<=0x18,custom_minor=minor>=0x100;
+    if(!(system_major || custom_major) || !(system_minor || custom_minor))return false;
+    return custom?(custom_major || custom_minor):(system_major && system_minor);
 }
 std::array<std::uint32_t,9> service_status_words(const NativeServiceStatus& service) {
     const bool running=service.pid!=0;
@@ -177,7 +189,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_service_catalog(GuestState&
 }
 // NotifyServiceStatusChange 的狀態檢查：服務 handle 依目前狀態（1～7 對應遮罩 1<<(狀態−1)）與刪除標記（DELETE_PENDING 0x200）；
 // SCM handle 比對登錄時的客體服務名稱快照（CREATED 0x80／DELETED 0x100，名稱清單為 MULTI_SZ，刪除者前綴「/」）。
-// 符合時寫入 SERVICE_NOTIFY_2W（dwNotificationStatus、SERVICE_STATUS_PROCESS、dwNotificationTriggered、pszServiceNames），再以 APC 交給登錄的執行緒；一次性。
+// 符合時寫入 SERVICE_NOTIFY_2A／W（dwNotificationStatus、SERVICE_STATUS_PROCESS、dwNotificationTriggered、pszServiceNames），再以 APC 交給登錄的執行緒；一次性。
+// pszServiceNames 由呼叫端以 LocalFree 釋放，因此登記為 LocalAlloc 配置。
 bool WindowsServices::deliver_service_notification(GuestMemory& memory,ServiceNotification& notification){
     const auto handle=service_control_handles_.find(notification.handle);if(handle==service_control_handles_.end())return true;
     const unsigned unit=x86_?4:8;const std::uint64_t status_at=notification.buffer+(x86_?12U:24U),words_at=status_at+4,triggered_at=words_at+36,names_at=x86_?56U:72U;
@@ -204,9 +217,11 @@ bool WindowsServices::deliver_service_notification(GuestMemory& memory,ServiceNo
     memory.store(GuestAddress{status_at},32,error);for(unsigned i=0;i<9;++i)memory.store(GuestAddress{words_at+4*i},32,words[i]);memory.store(GuestAddress{triggered_at},32,triggered);
     std::uint64_t names=0;
     if(!created.empty() || !deleted.empty()){
-        std::vector<std::uint8_t> bytes;const auto add=[&](const std::u16string& text){const auto encoded=utf16_bytes(text);bytes.insert(bytes.end(),encoded.begin(),encoded.end());};
-        for(const auto& name:created)add(name);for(const auto& name:deleted)add(u"/"+name);bytes.push_back(0);bytes.push_back(0);
-        names=allocate_heap(memory,bytes.size());if(names)memory.write(GuestAddress{names},bytes);
+        std::vector<std::uint8_t> bytes;
+        const auto add=[&](const std::u16string& text){if(notification.wide){const auto encoded=utf16_bytes(text);bytes.insert(bytes.end(),encoded.begin(),encoded.end());}
+            else{const auto narrow=utf16_to_ansi(text);bytes.insert(bytes.end(),narrow.begin(),narrow.end());bytes.push_back(0);}};
+        for(const auto& name:created)add(name);for(const auto& name:deleted)add(u"/"+name);bytes.push_back(0);if(notification.wide)bytes.push_back(0);
+        names=allocate_heap(memory,bytes.size());if(names){memory.write(GuestAddress{names},bytes);runtime_.local_allocations.insert(names);}
     }
     memory.store(GuestAddress{notification.buffer+names_at},static_cast<std::uint8_t>(unit*8),names);
     if(const auto thread=threads_.items.find(notification.thread);thread!=threads_.items.end() && thread->second.status!=ThreadStatus::Exited && !thread->second.terminating && thread->second.apcs.size()<1024)
@@ -221,8 +236,9 @@ void WindowsServices::poll_service_notifications(GuestMemory& memory){
         if(done)it=service_notifications_.erase(it);else ++it;}
 }
 std::optional<std::uint32_t> WindowsServices::invoke_service_control(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) {
-    if(service.symbol=="NotifyServiceStatusChangeW"){
+    if(service.symbol.starts_with("NotifyServiceStatusChange")){
         // (hService, dwNotifyMask, pNotifyBuffer)：回傳 Win32 錯誤碼。SERVICE_NOTIFY 的 dwVersion 須為 SERVICE_NOTIFY_STATUS_CHANGE（2）。
+        // A 與 W 版本的 SERVICE_NOTIFY_2 版面相同，只有 pszServiceNames 的字元集不同。
         const WindowsCall call(state,memory,service);const auto finish=[&](std::uint32_t error){call.return_to(state,error);return std::optional<std::uint32_t>{};};
         const auto handle=service_control_handles_.find(call(0));if(handle==service_control_handles_.end() || handle->second.owner!=process_id())return finish(6);
         const auto mask=static_cast<std::uint32_t>(call(1));const auto buffer=call(2);const bool manager=handle->second.manager;
@@ -231,7 +247,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_service_control(GuestState&
         try{
             memory.check(GuestAddress{buffer},x86_?60:80,Access::Write);if(memory.load(GuestAddress{buffer},32)!=2)return finish(87);
             const auto callback=memory.load(GuestAddress{buffer+(x86_?4U:8U)},x86_?32:64);if(!callback)return finish(87);
-            ServiceNotification notification;notification.handle=call(0);notification.buffer=buffer;notification.callback=callback;notification.thread=threads_.current;notification.mask=mask;
+            ServiceNotification notification;notification.handle=call(0);notification.buffer=buffer;notification.callback=callback;notification.thread=threads_.current;notification.mask=mask;notification.wide=service.symbol.ends_with('W');
             {RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);if(transaction.error)return finish(transaction.error);
                 if(manager){for(const auto& [key,values]:runtime_.registry.keys)if(key.starts_with(guest_service::root+u"\\") && key.find(u'\\',guest_service::root.size()+1)==key.npos && guest_service::installed(values))
                     notification.names.push_back(guest_service::text(values,u"name",key.substr(guest_service::root.size()+1)));}
@@ -243,6 +259,32 @@ std::optional<std::uint32_t> WindowsServices::invoke_service_control(GuestState&
         return finish(0);
     }
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;const bool wide=name.ends_with('W');std::uint64_t result=0;
+    if(name.starts_with("ControlServiceEx")){
+        // ControlServiceExA/W(hService, dwControl, dwInfoLevel, pControlParams)：只支援 SERVICE_CONTROL_STATUS_REASON_INFO（1），
+        // pControlParams 指向 SERVICE_CONTROL_STATUS_REASON_PARAMS{dwReason, pszComment, SERVICE_STATUS_PROCESS ServiceStatus}。
+        // 與 ControlService 共用原生唯讀目錄與客體 SCM 兩條實作，只是狀態改寫入 ServiceStatus（9 個 DWORD）。STOP 時先驗證停止原因與
+        // 註解（NULL 或含結尾 NUL 少於 128 字元），無效為 ERROR_INVALID_PARAMETER；其他控制碼忽略兩者。沙箱的 SCM 不寫入系統事件記錄，
+        // 原因與註解只做驗證。客體 SCM 等待服務回應後以相同引數重入，這裡的檢查可以重複執行。
+        const auto reject=[&](std::uint32_t error){last_error_=error;arg.return_to(state,0);return std::optional<std::uint32_t>{};};
+        if(static_cast<std::uint32_t>(arg(2))!=1)return reject(124); // ERROR_INVALID_LEVEL
+        const auto params=arg(3);if(!params)return reject(87);
+        try{
+            memory.check(GuestAddress{params},x86_?44U:52U,Access::Write);
+            if(static_cast<std::uint32_t>(arg(1))==1){
+                if(!valid_stop_reason(static_cast<std::uint32_t>(memory.load(GuestAddress{params},32))))return reject(87);
+                if(const auto comment=memory.load(GuestAddress{params+(x86_?4U:8U)},x86_?32:64)){
+                    // 含結尾 NUL 少於 128 字元：最多 126 個字元。W 版讀到第 127 個字元即可判斷（截斷讀取不因過長而丟例外）。
+                    const auto text=wide?read_utf16_truncated(memory,GuestAddress{comment},127):ansi_to_utf16_lossy(read_ansi(memory,comment,254));
+                    if(text.size()>126)return reject(87);
+                }
+            }
+        }catch(const MemoryFault&){return reject(998);}
+        catch(const HostCallFault&){return reject(87);} // A 版註解超過讀取上限
+        catch(const std::invalid_argument&){return reject(87);}
+    }
+    // ControlService 的 lpServiceStatus（SERVICE_STATUS，7 個 DWORD）或 ControlServiceEx 的 ServiceStatus（SERVICE_STATUS_PROCESS，9 個 DWORD）。
+    const bool control_ex=name.starts_with("ControlServiceEx");
+    const auto control_status=control_ex?arg(3)+(x86_?8U:16U):name=="ControlService"?arg(2):0;const unsigned control_words=control_ex?9U:7U;
     if(name.starts_with("GetServiceDisplayName") || name.starts_with("GetServiceKeyName") || name.starts_with("EnumDependentServices") ||
        name=="LockServiceDatabase" || name=="UnlockServiceDatabase" || name.starts_with("QueryServiceLockStatus"))return invoke_service_catalog(state,memory,service);
     const auto existing=service_control_handles_.find(arg(0));
@@ -301,16 +343,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_service_control(GuestState&
             else if(!(handle->second.access&0x10U))fail(5); // 唯讀原生服務目錄不授予 SERVICE_START。
             else if(count>1024 || (count && !arg(2)))fail(87);
             else fail(5);
-        }else if(name=="ControlService") {
+        }else if(name=="ControlService" || control_ex) {
             const auto handle=find(arg(0));const auto control=static_cast<std::uint32_t>(arg(1));
             const auto access=control==1?0x20U:control==4?0x80U:(control==2 || control==3 || (control>=6 && control<=10))?0x40U:(control>=128 && control<=255)?0x100U:0U;
             if(handle==service_control_handles_.end() || handle->second.manager)fail(6);
             else if(!access)fail(87);
             else if(!(handle->second.access&access))fail(5);
-            else if(!arg(2))fail(87);
+            else if(!control_status)fail(87);
             else if(!runtime_.network.external_io)fail(50);
             else if(const auto status=native_service_status(handle->second.label,handle->second.system)){
-                const auto words=service_status_words(*status);memory.check(GuestAddress{arg(2)},28,Access::Write);for(unsigned i=0;i<7;++i)memory.store(GuestAddress{arg(2)+i*4},32,words[i]);
+                const auto words=service_status_words(*status);memory.check(GuestAddress{control_status},control_words*4,Access::Write);
+                for(unsigned i=0;i<control_words;++i)memory.store(GuestAddress{control_status+i*4},32,words[i]);
                 if(!status->pid)fail(1062);else if(control!=4)fail(1052);else result=1;
             }else fail(1060);
         }else if(name.starts_with("QueryServiceConfig")) {

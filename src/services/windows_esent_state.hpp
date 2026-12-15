@@ -2,13 +2,14 @@
 #include "ansi_codepage.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/esent_database.hpp"
+#include "x64arm/esent_store.hpp"
 #include "x64arm/unicode.hpp"
 #include <algorithm>
 #include <set>
 
 namespace x64arm {
 namespace ese_api {
-struct Error {std::int32_t code;};
+using Error=esent::store::JetError;   // 與 Store 共用同一錯誤型別
 inline void require(bool value,std::int32_t code=-1003){if(!value)throw Error{code};}
 inline std::int32_t format_error(const esent::Error& error){
     switch(error.failure){
@@ -28,7 +29,7 @@ inline std::u16string folded(std::u16string text){for(auto& c:text)if(c>=u'A' &&
 inline void writable(GuestMemory& memory,std::uint64_t address,std::size_t size){require(address!=0);memory.check(GuestAddress{address},size,Access::Write);}
 inline std::int32_t text_output(GuestMemory& memory,std::u16string_view text,bool wide,std::uint64_t address,std::uint32_t capacity){
     require(address!=0);
-    const auto narrow=wide?std::string{}:utf16_to_utf8(text);const auto unit=wide?2U:1U;
+    const auto narrow=wide?std::string{}:utf16_to_ansi(text);const auto unit=wide?2U:1U;   // A 版使用程序 ANSI 碼頁，與 input() 一致
     const auto length=wide?text.size():narrow.size();const auto count=static_cast<std::size_t>(capacity/unit);
     if(count){const auto copied=std::min(length,count-1);if(wide)memory.write(GuestAddress{address},utf16_bytes(text.substr(0,copied)));
         else {std::vector<std::uint8_t> data(narrow.begin(),narrow.begin()+static_cast<std::ptrdiff_t>(copied));data.push_back(0);memory.write(GuestAddress{address},data);}}
@@ -41,7 +42,24 @@ struct EsentState {
     struct Parameter {std::uint64_t number{};std::u16string text;std::uint32_t mapping_flags{};bool operator==(const Parameter&)const=default;};
     static Parameter default_unicode_index(){return {0x409,{},0x30401};} // en-US，忽略大小寫、假名及字寬
     using Parameters=std::map<std::uint32_t,Parameter>;
-    struct Instance {std::u16string name,display;bool initialized{};Parameters parameters;bool operator==(const Instance&)const=default;};
+    // 外部備份（JetBeginExternalBackup…JetEndExternalBackup）：資料庫檔案以開啟時已提交內容的映像串流。
+    struct Backup {
+        bool aborted{},logs_listed{},read{};std::uint64_t file{};std::uint32_t database{},page_size{};esent::Binary bytes;std::size_t offset{};
+        bool operator==(const Backup&)const=default;
+    };
+    struct Instance {
+        std::u16string name,display;bool initialized{},stopping{};Parameters parameters;
+        std::array<std::uint8_t,12> signature{};   // JET_SIGNATURE 的 ulRandom 與 logtimeCreate（JetInit 時產生）
+        std::optional<Backup> backup;
+        bool operator==(const Instance&)const=default;
+    };
+    // 作業系統快照（JetOSSnapshot*）：同一時間只有一個。
+    enum class SnapshotPhase {Prepared,Frozen,Thawed};
+    struct Snapshot {
+        std::uint64_t id{};std::uint32_t flags{};SnapshotPhase phase{SnapshotPhase::Prepared};bool failed{};
+        std::set<std::uint64_t> prepared,instances;std::uint64_t deadline{};   // 凍結逾時（steady 毫秒）
+        bool operator==(const Snapshot&)const=default;
+    };
     struct Open {std::uint32_t references{},flags{};bool operator==(const Open&)const=default;};
     struct Session {
         std::uint64_t instance{},busy{},context{},transaction_context{};
@@ -54,6 +72,8 @@ struct EsentState {
         std::array<std::string,3> descriptions;
         esent::Binary commit_context;
         std::map<std::uint32_t,Open> databases;
+        std::uint64_t snapshot{UINT64_MAX};   // 交易開始時的提交序號（快照隔離）
+        bool readonly_transaction{};          // JET_bitTransactionReadOnly
         bool operator==(const Session&)const=default;
 
         void set_context(std::uint64_t value,std::uint64_t reserved,std::uint32_t thread){
@@ -80,14 +100,34 @@ struct EsentState {
             memory.store(GuestAddress{address+16},bits,transaction_context);
         }
     };
+    // data 是最後一次讀入或寫回的檔案映像（檔案資訊、標頭）；store 是可寫入的內容，寫回時序列化。
     struct Document {
-        std::uint64_t instance{},file{};std::u16string path,key;std::uint32_t flags{},maximum_pages{};esent::Database data;
+        std::uint64_t instance{},file{};std::u16string path,key;std::uint32_t flags{},maximum_pages{},requested_pages{};esent::Database data;
+        esent::store::Store store;
+        bool flushing{};   // 寫回進行中（其他執行緒的寫回請求由進行中的寫回接續完成）
         bool operator==(const Document&)const=default;
     };
     enum class Scan { Off, Adaptive, Forward, Backward };
+    enum class Where { Before, At, Gap, After };   // Gap：目前項目已不存在，位於其原本位置
     struct Cursor {
-        std::uint64_t instance{},session{};std::uint32_t database{},flags{};std::string table;
-        std::vector<esent::Row> rows;std::int64_t position{};Scan scan{Scan::Off};bool operator==(const Cursor&)const=default;
+        std::uint64_t instance{},session{};std::uint32_t database{},flags{};std::string table;   // database 0：暫存資料表（EsentState::temp）
+        std::string index;                                   // 目前索引（空：主索引或循序）
+        std::vector<esent::store::Entry> entries;            // 目前索引在本工作階段檢視下的項目
+        // 項目快取：建立時的資料表 stamp、有效快照 min(快照, 提交序號) 與當時的提交序號。
+        std::uint64_t built_stamp{},built_snapshot{},built_clock{};bool built{};
+        Where where{Where::Before};std::int64_t position{};esent::Binary key,bookmark;
+        struct Range {esent::Binary key;bool inclusive{},upper{};bool operator==(const Range&)const=default;};
+        struct Search {esent::Binary bytes;std::uint32_t segments{};bool wildcard{};bool operator==(const Search&)const=default;};
+        // observed：JET_prepReplaceNoLock 準備時該列最新的提交序號；JetUpdate 時已改變（他人已提交）為寫入衝突。
+        struct Update {std::uint32_t prep{};esent::store::Record record;esent::Binary original;std::optional<std::uint64_t> observed;bool operator==(const Update&)const=default;};
+        std::optional<Range> range;std::optional<Search> search;std::optional<Update> update;
+        std::optional<std::uint64_t> ls;std::uint32_t opened_level{},temp_flags{};bool temporary{};
+        Scan scan{Scan::Off};
+        bool operator==(const Cursor&)const=default;
+    };
+    struct Callback {
+        std::uint64_t session{},function{},context{};std::uint32_t database{},types{},object{};std::string table;   // object：資料表物件編號（更名與 DDL 回復後仍相同）
+        bool operator==(const Callback&)const=default;
     };
     enum class Phase {Start,Attributes,CompressedSize,Opened,Size,Read};
     struct FileQuery {
@@ -102,11 +142,17 @@ struct EsentState {
         bool operator==(const Operation&)const=default;
     };
     Parameters defaults{{0,{0,u".\\"}},{1,{0,u".\\"}},{2,{0,u".\\"}},{3,{0,u"edb"}},
-                        {5,{16,{}}},{6,{300,{}}},{8,{1024,{}}},{16,{0,{}}},{34,{0,u"on"}},{72,default_unicode_index()},{102,{0,{}}},{177,{100,{}}}};
+                        {5,{16,{}}},{6,{300,{}}},{8,{1024,{}}},{16,{0,{}}},{34,{0,u"on"}},{72,default_unicode_index()},{73,{0,{}}},{82,{60000,{}}},{100,{0,{}}},{102,{0,{}}},{156,{0,{}}},{177,{100,{}}}};
     std::map<std::uint64_t,Instance> instances;std::map<std::uint64_t,Session> sessions;
     std::map<std::uint32_t,Document> documents;std::map<std::uint64_t,Cursor> cursors;
     std::map<std::uint64_t,Operation> operations;
     std::set<std::uint64_t> info_buffers;
+    esent::store::Store temp;                             // 暫存資料表與資訊清單（不寫入檔案）
+    std::uint64_t commit_clock{},next_temp{1};
+    std::map<std::uint64_t,Callback> callbacks;           // JetRegisterCallback
+    // JET_bitLSTable：以（資料庫、資料表物件編號）為鍵；刪除或更名不改動，DDL 回復後自動對回原資料表，殘留者在卸離或終止時以 FreeTableLS 釋放。
+    std::map<std::pair<std::uint32_t,std::uint32_t>,std::uint64_t> table_ls;
+    std::optional<Snapshot> snapshot;
     std::uint64_t next_handle{1},next_operation{1},legacy_instance{};std::uint32_t next_database{1},page_size{4096},maximum_instances{16};bool multi_instance{};
     bool operator==(const EsentState&)const=default;
     std::uint64_t handle(){ese_api::require(next_handle<UINT32_MAX,-1011);return next_handle++;}
@@ -125,9 +171,22 @@ struct EsentState {
         return doc;
     }
     Cursor& cursor(std::uint64_t session_id,std::uint64_t id){(void)session(session_id);auto it=cursors.find(id);ese_api::require(it!=cursors.end() && it->second.session==session_id,-1310);return it->second;}
+    // 關閉游標；暫存資料表只屬於開啟它的游標，一併刪除。
+    template<class P> void drop_cursors(P&& predicate){
+        for(auto it=cursors.begin();it!=cursors.end();){
+            if(!predicate(it->second)){++it;continue;}
+            if(it->second.temporary)temp.tables.erase(it->second.table);
+            it=cursors.erase(it);
+        }
+    }
+    // 結束工作階段：未提交的交易全部回復，游標關閉。
     void end_session(std::uint64_t id){
-        ese_api::require(!session(id).context,-1914);
-        std::erase_if(cursors,[&](const auto& entry){return entry.second.session==id;});
+        auto& s=session(id);ese_api::require(!s.context,-1914);
+        for(auto level=s.transaction_level;level>=1;--level){
+            esent::store::rollback(temp,id,level);
+            for(auto& [doc_id,doc]:documents)if(doc.instance==s.instance)esent::store::rollback(doc.store,id,level);
+        }
+        drop_cursors([&](const Cursor& c){return c.session==id;});
         sessions.erase(id);
     }
     std::uint64_t add_session(std::uint64_t instance_id){
@@ -145,11 +204,15 @@ struct EsentState {
         }
         const auto id=handle();sessions.emplace(id,std::move(s));return id;
     }
-    std::uint64_t add_cursor(Cursor value){
-        const auto& params=instance(value.instance).parameters;std::set<std::pair<std::uint32_t,std::string>> tables;std::size_t count=0;
+    // 游標與開啟資料表數的上限（JET_paramMaxCursors 8、JET_paramMaxOpenTables 6）；建立資料表前先核對，避免建立後才開不了游標。
+    void check_cursor(const Cursor& value)const{
+        const auto& params=instances.at(value.instance).parameters;std::set<std::pair<std::uint32_t,std::string>> tables;std::size_t count=0;
         for(const auto& [id,c]:cursors){(void)id;if(c.instance==value.instance){++count;tables.emplace(c.database,c.table);}}
         ese_api::require(count<params.at(8).number,-1013);tables.emplace(value.database,value.table);
         ese_api::require(tables.size()<=params.at(6).number,-1311);
+    }
+    std::uint64_t add_cursor(Cursor value){
+        check_cursor(value);
         const auto id=handle();cursors.emplace(id,std::move(value));return id;
     }
 };

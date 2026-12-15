@@ -27,6 +27,7 @@ struct SessionMedia {
     const mf::Mp4Track* track{};
     bool video{},renderer{},ignore_clock{},has_ex{},qi_pending{},shutdown_on_remove{},discontinuity{true};
     std::int64_t time_offset{},target{},last_end{};
+    std::int64_t stop{-1}; // 來源節點的 MF_TOPONODE_MEDIASTOP（100 ns）；-1 表示播到結尾
     std::uint64_t guest_block{},guest_buffer{};std::size_t guest_capacity{};
     // 取樣與客體 byte stream 讀取。讀取可能跨越服務續行，先記錄請求再於 pump 開頭完成。
     std::uint64_t next_packet{},packet_at{};std::size_t packet_size{};std::vector<std::uint8_t> packet;bool read_pending{},packet_ready{};
@@ -57,10 +58,13 @@ struct SessionMedia {
     bool source_done()const{return video?drained:demux_done;}
     bool finished(std::int64_t clock)const{return source_done() && frames.empty() && chunks.empty() && !decoding.valid() && (ignore_clock || clock>=last_end);}
 };
-struct SessionCommand {enum Kind {SetTopology,ClearTopologies,Start,Pause,Stop,Close,SetRate} kind{};std::uint32_t flags{};std::uint64_t topology{};Value position;float rate{1};};
+// generic：拓撲由客體工作階段引擎執行（MediaFoundationState::session_topology_generic）。
+struct SessionCommand {enum Kind {SetTopology,ClearTopologies,Start,Pause,Stop,Close,SetRate} kind{};std::uint32_t flags{};std::uint64_t topology{};Value position;float rate{1};bool generic{};};
 struct SessionState {
     std::deque<SessionCommand> commands;std::vector<std::shared_ptr<SessionMedia>> media;
     std::uint64_t topology{};std::deque<std::uint64_t> queued;
+    // 客體工作階段引擎（ISessionEngine，持有一個參照）；engine_active 表示目前拓撲由引擎執行，Start／Pause／Stop／Close 轉送給引擎。
+    std::uint64_t engine{};bool engine_active{};
     // MFCLOCK_STATE：0 尚未啟動、1 執行、2 停止、3 暫停。
     std::uint32_t clock_state{},continuity{};std::uint64_t anchor_system{};std::int64_t anchor_time{};float rate{1};
     std::vector<std::uint64_t> clock_sinks;std::uint64_t time_source{};
@@ -71,6 +75,8 @@ struct SessionState {
         if(clock_state!=1)return anchor_time;const auto elapsed=now>anchor_system?now-anchor_system:0;
         return anchor_time+(rate==1?static_cast<std::int64_t>(elapsed):static_cast<std::int64_t>(static_cast<double>(elapsed)*rate));
     }
+    // 拓撲中最早的停止位置；-1 表示沒有。
+    std::int64_t stop_time()const{std::int64_t r=-1;for(const auto& m:media)if(m->stop>=0 && (r<0 || m->stop<r))r=m->stop;return r;}
     bool quiescent()const{return std::none_of(media.begin(),media.end(),[](const auto& m){return m->decoding.valid() && m->decoding.wait_for(std::chrono::seconds(0))!=std::future_status::ready;});}
     bool has_video_renderer()const{
         return std::any_of(media.begin(),media.end(),[](const auto& m){return m->video_type!=0;});
@@ -90,6 +96,7 @@ struct SessionState {
         if(!commands.empty())return !command_resets_pipeline(commands.front()) || quiescent();
         if(clock_state!=1 || media.empty())return false;
         const auto clock=clock_time(now);bool all=true;
+        if(const auto stop=stop_time();stop>=0 && clock>=stop)return true;
         for(const auto& m:media){if(m->ready(clock,scrub))return true;all=all && m->finished(clock);}
         return all;
     }

@@ -1,5 +1,7 @@
 #include "x64arm/startup_profile.hpp"
 #include "x64arm/shared_wake.hpp"
+#include "x64arm/shared_wake_deferral.hpp"
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstdlib>
@@ -73,8 +75,10 @@ std::uint64_t SharedWake::snapshot()const noexcept{return std::atomic_ref(storag
 void SharedWake::notify()noexcept {
     auto& data=*storage_->data;std::atomic_ref(data.epoch).fetch_add(1,std::memory_order_seq_cst);
 #if defined(__APPLE__)
-    if(__builtin_available(macOS 14.4,*))if(std::atomic_ref(data.waiters).load(std::memory_order_seq_cst))
-        (void)os_sync_wake_by_address_all(&data.epoch,sizeof(data.epoch),OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+    // 沒有等待者時喚醒回 ENOENT 並改寫 errno；呼叫端（含 SIGINT 處理常式）看到的 errno 保持不變。
+    if(__builtin_available(macOS 14.4,*))if(std::atomic_ref(data.waiters).load(std::memory_order_seq_cst)){
+        const int saved=errno;(void)os_sync_wake_by_address_all(&data.epoch,sizeof(data.epoch),OS_SYNC_WAKE_BY_ADDRESS_SHARED);errno=saved;
+    }
 #endif
 }
 bool SharedWake::wait_for(std::uint64_t expected,std::uint64_t nanoseconds)noexcept {
@@ -90,5 +94,28 @@ bool SharedWake::wait_for(std::uint64_t expected,std::uint64_t nanoseconds)noexc
     }
 #endif
     (void)expected;(void)nanoseconds;return false;
+}
+namespace {
+struct DeferredWakes {int depth{};std::array<std::shared_ptr<SharedWake>,8> pending{};};
+thread_local DeferredWakes deferred_wakes;
+bool wake_defer_enabled() noexcept {
+    static const bool value=[] {const auto* raw=std::getenv("X64ARM_PARALLEL_WAKE_DEFER");return !raw || std::strcmp(raw,"0")!=0;}();
+    return value;
+}
+}
+SharedWakeDeferral::SharedWakeDeferral() noexcept {++deferred_wakes.depth;}
+SharedWakeDeferral::~SharedWakeDeferral(){
+    if(--deferred_wakes.depth)return;
+    // 依記錄順序送出；記錄自索引 0 連續填入，遇到空格即結束。持有 shared_ptr，送出前喚醒物件不會被釋放。
+    for(auto& slot:deferred_wakes.pending){
+        if(!slot)break;
+        const auto wake=std::move(slot);slot.reset();wake->notify();
+    }
+}
+void notify_shared_wake(const std::shared_ptr<SharedWake>& wake) noexcept {
+    if(!wake)return;
+    if(deferred_wakes.depth && wake_defer_enabled())
+        for(auto& slot:deferred_wakes.pending){if(slot==wake)return;if(!slot){slot=wake;return;}}
+    wake->notify();
 }
 }

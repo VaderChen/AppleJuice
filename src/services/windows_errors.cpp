@@ -12,6 +12,32 @@
 #include "message_insert.hpp"
 
 namespace x64arm {
+std::uint32_t windows_nt_status_to_dos_error(std::uint32_t status) noexcept {
+    // STATUS_INVALID_PARAMETER_1 到 _12 都對應 ERROR_INVALID_PARAMETER。
+    switch (status>=0xc00000efU && status<=0xc00000faU ? 0xc000000dU : status) {
+    case 0xc00000e7:return 1361;
+    case 0xc0000001:return 31;case 0xc0000005:return 998;case 0xc000004b:return 5;
+    case 0xc00000b5:return 121;case 0xc0000117:return 1444;
+    case 0:return 0;case 0x103:return 997;case 0x10c:return 1022;case 0x105:return 234;case 0x80000005:return 234;
+    case 0x80000006:return 18;case 0xc0000003:case 0xc000000d:case 0xc0000045:case 0xc000004e:return 87;case 0xc0000004:return 24;
+    case 0x40000000:return 183;case 0xc0000018:case 0xc0000019:return 487;
+    case 0xc0000225:return 1168;
+    case 0xc0190002:return 6700;case 0xc0190003:return 6701;case 0xc0190015:return 6704;case 0xc0190016:return 6705;
+    case 0xc0190001:return 6800;
+    case 0xc0000020:return 193;case 0xc0000040:return 8;case 0xc000011e:return 1006;
+    case 0xc000000f:return 2;case 0xc0000010:return 1;case 0xc000007f:return 112;case 0xc000009a:return 1450;case 0xc0000103:return 267;
+    case 0xc0000008:case 0xc0000024:case 0xc0000235:return 6;case 0xc0000011:return 38;case 0xc0000017:return 8;
+    case 0xc0000022:case 0xc0000056:case 0xc00000ba:case 0xc0000123:return 5;case 0xc0000023:return 122;case 0xc0000034:return 2;
+    case 0xc0000035:return 183;case 0xc000003a:return 3;case 0xc0000043:return 32;
+    case 0xc0000033:return 123;case 0xc000003b:return 161;case 0xc0000054:return 33;
+    case 0xc00000a2:return 19;case 0xc0000101:return 145;case 0xc000014b:return 109;case 0xc0000185:return 1117;
+    case 0xc00000bb:return 50;case 0xc0000120:return 995;
+    // 安全性與命名：權限不足、沒有模擬權杖、模擬層級不符、泛用權限未展開、無效描述元／SID、名稱過長、沒有更多項目。
+    case 0xc0000061:return 1314;case 0xc000005c:return 1309;case 0xc00000a5:return 1346;case 0xc000008e:return 1360;
+    case 0xc0000079:return 1338;case 0xc0000078:return 1337;case 0xc0000106:return 206;case 0x8000001a:return 259;
+    default:return 317;
+    }
+}
 std::span<const WindowsServiceDescriptor> error_service_descriptors() {
     static constexpr WindowsServiceDescriptor table[]{
         {"kernel32.dll","FormatMessageA",7},{"kernel32.dll","FormatMessageW",7},
@@ -356,31 +382,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_error(GuestState& state,Gue
             }
         }
     } else if (service.symbol=="RtlNtStatusToDosError") {
-        const auto status=static_cast<std::uint32_t>(arg(0));
-        // STATUS_INVALID_PARAMETER_1 到 _12 都對應 ERROR_INVALID_PARAMETER。
-        switch (status>=0xc00000efU && status<=0xc00000faU ? 0xc000000dU : status) {
-        case 0xc00000e7:result=1361;break;
-        case 0xc0000001:result=31;break;case 0xc0000005:result=998;break;case 0xc000004b:result=5;break;
-        case 0xc00000b5:result=121;break;case 0xc0000117:result=1444;break;
-        case 0:result=0;break;case 0x103:result=997;break;case 0x10c:result=1022;break;case 0x105:result=234;break;case 0x80000005:result=234;break;
-        case 0x80000006:result=18;break;case 0xc0000003:case 0xc000000d:case 0xc0000045:case 0xc000004e:result=87;break;case 0xc0000004:result=24;break;
-        case 0x40000000:result=183;break;case 0xc0000018:case 0xc0000019:result=487;break;
-        case 0xc0000225:result=1168;break;
-        case 0xc0190002:result=6700;break;case 0xc0190003:result=6701;break;case 0xc0190015:result=6704;break;case 0xc0190016:result=6705;break;
-        case 0xc0190001:result=6800;break;
-        case 0xc0000020:result=193;break;case 0xc0000040:result=8;break;case 0xc000011e:result=1006;break;
-        case 0xc000000f:result=2;break;case 0xc0000010:result=1;break;case 0xc000007f:result=112;break;case 0xc000009a:result=1450;break;case 0xc0000103:result=267;break;
-        case 0xc0000008:case 0xc0000024:case 0xc0000235:result=6;break;case 0xc0000011:result=38;break;case 0xc0000017:result=8;break;
-        case 0xc0000022:case 0xc0000056:case 0xc00000ba:case 0xc0000123:result=5;break;case 0xc0000023:result=122;break;case 0xc0000034:result=2;break;
-        case 0xc0000035:result=183;break;case 0xc000003a:result=3;break;case 0xc0000043:result=32;break;
-        case 0xc0000033:result=123;break;case 0xc000003b:result=161;break;case 0xc0000054:result=33;break;
-        case 0xc00000a2:result=19;break;case 0xc0000101:result=145;break;case 0xc000014b:result=109;break;case 0xc0000185:result=1117;break;
-        case 0xc00000bb:result=50;break;case 0xc0000120:result=995;break;
-        // 安全性與命名：權限不足、沒有模擬權杖、模擬層級不符、泛用權限未展開、無效描述元／SID、名稱過長、沒有更多項目。
-        case 0xc0000061:result=1314;break;case 0xc000005c:result=1309;break;case 0xc00000a5:result=1346;break;case 0xc000008e:result=1360;break;
-        case 0xc0000079:result=1338;break;case 0xc0000078:result=1337;break;case 0xc0000106:result=206;break;case 0x8000001a:result=259;break;
-        default:result=317;break;
-        }
+        result=windows_nt_status_to_dos_error(static_cast<std::uint32_t>(arg(0)));
     } else {
         const auto flags=static_cast<std::uint32_t>(arg(0));const bool wide=service.symbol.back()=='W';
         const auto fail=[&](std::uint32_t error){last_error_=error;result=0;};

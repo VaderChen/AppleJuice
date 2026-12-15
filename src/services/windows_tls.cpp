@@ -1,5 +1,6 @@
 #include "ansi_codepage.hpp"
 #include "sspi_identity_storage.hpp"
+#include "x64arm/data_protection.hpp"
 #include "sandbox_certificate_roots.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
@@ -12,6 +13,7 @@
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/x509v3.h>
+#include <openssl/evp.h>
 
 namespace x64arm {
 // 共用 TLS 政策的對應（WinHTTP 與 Schannel 都依賴這些結果）。
@@ -143,6 +145,99 @@ std::uint32_t tls_error(SSL* ssl,int code) {
     default:return 0x80090325;
     }
 }
+constexpr const char* tls_cipher_base="HIGH:!aNULL:!eNULL:!MD5:!3DES";
+// SCHANNEL_CRED.palgSupportedAlgs／SetCredentialsAttributes(SECPKG_ATTR_SUPPORTED_ALGS) 的演算法限制：依 ALG_ID 類別（ALG_CLASS_DATA_ENCRYPT 0x6000、
+// HASH 0x8000、KEY_EXCHANGE 0xa000、SIGNATURE 0x2000）各自比對，清單沒有列出某一類時該類不限制。逐一比對 OpenSSL 目前啟用的套件：
+// TLS 1.2 以下的套件名稱交給 cipher list、TLS 1.3 交給 ciphersuites（TLS 1.3 的金鑰交換一律是 (EC)DHE，簽章由 signature_algorithms 協商）。
+// 沒有對應 ALG_ID 的演算法（例如 ChaCha20）只在該類不受限制時保留。
+struct TlsAlgorithmLists {std::string legacy,modern;};
+// 一個套件對應的 ALG_ID：加密（CALG_AES_128 0x660e／AES_256 0x6610）、雜湊（MAC，AEAD 套件以 PRF 雜湊為準）、金鑰交換（CALG_ECDHE 0xae06、
+// DH_EPHEM 0xaa02、RSA_KEYX 0xa400）、簽章（CALG_RSA_SIGN 0x2400、ECDSA 0x2203）；沒有對應者為 0／空。TLS 1.3 套件不綁定金鑰交換與簽章，列出所有可協商者。
+// 限制比對（tls_algorithm_lists）與查詢（tls_supported_algorithms）共用這份對應。
+struct TlsCipherAlgorithms {std::uint32_t encryption{},hash{};std::vector<std::uint32_t> exchange,signature;bool modern{};};
+TlsCipherAlgorithms tls_cipher_algorithms(const SSL_CIPHER* cipher) {
+    TlsCipherAlgorithms out;
+    const int encryption=SSL_CIPHER_get_cipher_nid(cipher),exchange=SSL_CIPHER_get_kx_nid(cipher),signer=SSL_CIPHER_get_auth_nid(cipher);
+    if(encryption==NID_aes_128_gcm || encryption==NID_aes_128_cbc || encryption==NID_aes_128_ccm)out.encryption=0x660eU;
+    else if(encryption==NID_aes_256_gcm || encryption==NID_aes_256_cbc || encryption==NID_aes_256_ccm)out.encryption=0x6610U;
+    int mac=SSL_CIPHER_get_digest_nid(cipher);
+    if(mac==NID_undef)if(const EVP_MD* md=SSL_CIPHER_get_handshake_digest(cipher))mac=EVP_MD_type(md);
+    out.hash=mac==NID_sha1?0x8004U:mac==NID_sha256?0x800cU:mac==NID_sha384?0x800dU:mac==NID_sha512?0x800eU:0U;
+    out.modern=exchange==NID_kx_any;
+    if(out.modern)out.exchange={0xae06U,0xaa02U};else if(exchange==NID_kx_ecdhe)out.exchange={0xae06U};else if(exchange==NID_kx_dhe)out.exchange={0xaa02U};else if(exchange==NID_kx_rsa)out.exchange={0xa400U};
+    if(signer==NID_auth_any)out.signature={0x2400U,0x2203U};else if(signer==NID_auth_rsa)out.signature={0x2400U};else if(signer==NID_auth_ecdsa)out.signature={0x2203U};
+    return out;
+}
+// 限制清單是否允許某個 ALG_ID：清單沒有列出該類別時不限制；CALG_AES（0x6611）涵蓋 AES-128／256。
+bool tls_algorithm_allowed(const std::vector<std::uint32_t>& algorithms,std::uint32_t id) {
+    const auto kind=id&0xe000U;
+    if(std::none_of(algorithms.begin(),algorithms.end(),[&](std::uint32_t item){return (item&0xe000U)==kind;}))return true;
+    const auto has=[&](std::uint32_t value){return std::find(algorithms.begin(),algorithms.end(),value)!=algorithms.end();};
+    return has(id) || (kind==0x6000U && (id==0x660eU || id==0x6610U) && has(0x6611U));
+}
+TlsAlgorithmLists tls_algorithm_lists(SSL_CTX* context,const std::vector<std::uint32_t>& algorithms) {
+    TlsAlgorithmLists lists;
+    const auto listed=[&](std::uint32_t kind){return std::any_of(algorithms.begin(),algorithms.end(),[&](std::uint32_t id){return (id&0xe000U)==kind;});};
+    // 一類的 ALG_ID：沒有對應時只有在該類不受限制時保留；有多個（TLS 1.3 的金鑰交換與簽章）時任一允許即可。
+    const auto permits=[&](std::uint32_t kind,const std::vector<std::uint32_t>& ids){
+        if(ids.empty())return !listed(kind);
+        return std::any_of(ids.begin(),ids.end(),[&](std::uint32_t id){return tls_algorithm_allowed(algorithms,id);});};
+    auto* ciphers=SSL_CTX_get_ciphers(context);
+    for(int i=0;ciphers && i<sk_SSL_CIPHER_num(ciphers);++i){
+        const SSL_CIPHER* cipher=sk_SSL_CIPHER_value(ciphers,i);const auto ids=tls_cipher_algorithms(cipher);
+        const bool ok=permits(0x6000U,ids.encryption?std::vector<std::uint32_t>{ids.encryption}:std::vector<std::uint32_t>{}) &&
+            permits(0x8000U,ids.hash?std::vector<std::uint32_t>{ids.hash}:std::vector<std::uint32_t>{}) && permits(0xa000U,ids.exchange) && permits(0x2000U,ids.signature);
+        if(!ok)continue;
+        auto& target=ids.modern?lists.modern:lists.legacy;if(!target.empty())target+=':';target+=SSL_CIPHER_get_name(cipher);
+    }
+    return lists;
+}
+// 套用演算法限制；沒有任何可用套件或與通訊協定範圍衝突時傳回 false。
+bool apply_tls_algorithms(SSL_CTX* context,const std::vector<std::uint32_t>& algorithms) {
+    if(algorithms.empty())return true;
+    const auto lists=tls_algorithm_lists(context,algorithms);
+    if(lists.legacy.empty() && lists.modern.empty())return false;
+    if(SSL_CTX_set_ciphersuites(context,lists.modern.c_str())!=1)return false; // 空白清單停用 TLS 1.3
+    if(lists.legacy.empty()){
+        const auto maximum=SSL_CTX_get_max_proto_version(context);
+        return (!maximum || maximum>=TLS1_3_VERSION) && SSL_CTX_set_min_proto_version(context,TLS1_3_VERSION)==1;
+    }
+    if(SSL_CTX_set_cipher_list(context,lists.legacy.c_str())!=1)return false;
+    if(lists.modern.empty()){
+        // 只剩 TLS 1.2 以下的套件：上限降到 TLS 1.2；呼叫端原本的上限更低時維持原樣（不可放寬通訊協定範圍）。
+        if(SSL_CTX_get_min_proto_version(context)>=TLS1_3_VERSION)return false;
+        const auto maximum=SSL_CTX_get_max_proto_version(context);
+        return (maximum && maximum<=TLS1_2_VERSION) || SSL_CTX_set_max_proto_version(context,TLS1_2_VERSION)==1;
+    }
+    return true;
+}
+// AcquireCredentialsHandle 與 SetCredentialsAttributes 共用：演算法限制在認證的通訊協定範圍內是否還有可用套件（否則 SEC_E_ALGORITHM_MISMATCH）。
+bool tls_algorithms_usable(const TlsCredentials& credentials) {
+    if(credentials.algorithms.empty())return true;
+    const auto range=tls_protocol_range(credentials.protocols);if(!range)return false;
+    SSL_CTX* context=SSL_CTX_new(TLS_client_method());if(!context)return false;
+    const bool usable=SSL_CTX_set_min_proto_version(context,range->minimum)==1 && SSL_CTX_set_max_proto_version(context,range->maximum)==1 &&
+        SSL_CTX_set_cipher_list(context,tls_cipher_base)==1 && apply_tls_algorithms(context,credentials.algorithms);
+    SSL_CTX_free(context);return usable;
+}
+// QueryCredentialsAttributes(SECPKG_ATTR_SUPPORTED_ALGS)：在認證的通訊協定範圍與演算法限制下，實際可用套件涵蓋的 ALG_ID（依出現順序、不重複）。
+std::vector<std::uint32_t> tls_supported_algorithms(const TlsCredentials& credentials) {
+    std::vector<std::uint32_t> ids;
+    const auto range=tls_protocol_range(credentials.protocols);if(!range)return ids;
+    SSL_CTX* context=SSL_CTX_new(TLS_client_method());if(!context)return ids;
+    if(SSL_CTX_set_min_proto_version(context,range->minimum)==1 && SSL_CTX_set_max_proto_version(context,range->maximum)==1 &&
+       SSL_CTX_set_cipher_list(context,tls_cipher_base)==1 && apply_tls_algorithms(context,credentials.algorithms)){
+        const auto minimum=SSL_CTX_get_min_proto_version(context),maximum=SSL_CTX_get_max_proto_version(context);
+        const auto keep=[&](std::uint32_t id){if(id && tls_algorithm_allowed(credentials.algorithms,id) && std::find(ids.begin(),ids.end(),id)==ids.end())ids.push_back(id);};
+        auto* ciphers=SSL_CTX_get_ciphers(context);
+        for(int i=0;ciphers && i<sk_SSL_CIPHER_num(ciphers);++i){
+            const auto item=tls_cipher_algorithms(sk_SSL_CIPHER_value(ciphers,i));
+            if(item.modern?(maximum && maximum<TLS1_3_VERSION):(minimum>=TLS1_3_VERSION))continue; // 範圍外的版本不會協商這個套件
+            keep(item.encryption);keep(item.hash);for(const auto id:item.exchange)keep(id);for(const auto id:item.signature)keep(id);
+        }
+    }
+    SSL_CTX_free(context);return ids;
+}
 bool initialize_tls(NativeTlsSession& session,std::string_view hostname,ReadOnlyFiles& files) {
     session.context=SSL_CTX_new(TLS_client_method());if(!session.context)return false;
     // 版本範圍與 WinHTTP 共用 tls_protocol_range；OpenSSL 另可逐版關閉範圍內未啟用的版本。
@@ -151,7 +246,7 @@ bool initialize_tls(NativeTlsSession& session,std::string_view hostname,ReadOnly
     std::uint64_t disabled=0;
     if(range->disabled&tls_protocol_tls11)disabled|=SSL_OP_NO_TLSv1_1;if(range->disabled&tls_protocol_tls12)disabled|=SSL_OP_NO_TLSv1_2;
     SSL_CTX_set_options(session.context,disabled|SSL_OP_NO_COMPRESSION|SSL_OP_NO_RENEGOTIATION);
-    if(!SSL_CTX_set_cipher_list(session.context,"HIGH:!aNULL:!eNULL:!MD5:!3DES"))return false;
+    if(!SSL_CTX_set_cipher_list(session.context,tls_cipher_base) || !apply_tls_algorithms(session.context,session.credentials.algorithms))return false;
     const bool verify=!(session.credentials.flags&8);
     SSL_CTX_set_verify(session.context,verify?SSL_VERIFY_PEER:SSL_VERIFY_NONE,verify_peer);
     if(verify){const auto roots=sandbox_certificate_roots(files);if(roots.error || !add_certificate_root_pem(SSL_CTX_get_cert_store(session.context),roots.pem))return false;}
@@ -189,12 +284,25 @@ std::span<const WindowsServiceDescriptor> tls_service_descriptors() {
         {"secur32.dll","DeleteSecurityPackageA",1},{"secur32.dll","DeleteSecurityPackageW",1},
         {"secur32.dll","InitSecurityInterfaceW",0},{"secur32.dll","InitSecurityInterfaceA",0},
         {"secur32.dll","QueryCredentialsAttributesA",3,0,0,0x2},{"secur32.dll","QueryCredentialsAttributesW",3,0,0,0x2},
+        {"secur32.dll","SetCredentialsAttributesA",4,0,0,0xa},{"secur32.dll","SetCredentialsAttributesW",4,0,0,0xa},
+        {"secur32.dll","ChangeAccountPasswordA",8,0,0,0x60},{"secur32.dll","ChangeAccountPasswordW",8,0,0,0x60},
         {"sspicli.dll","QueryCredentialsAttributesExA",4,0,0,0xa},{"sspicli.dll","QueryCredentialsAttributesExW",4,0,0,0xa},
         {"ntdsapi.dll","DsMakePasswordCredentialsA",4},{"ntdsapi.dll","DsMakePasswordCredentialsW",4},
         {"ntdsapi.dll","DsFreePasswordCredentials",1},
         {"secur32.dll","SspiEncodeStringsAsAuthIdentity",4},{"secur32.dll","SspiEncodeAuthIdentityAsStrings",4},{"secur32.dll","SspiFreeAuthIdentity",1},
         {"secur32.dll","SspiZeroAuthIdentity",1},{"secur32.dll","SspiLocalFree",1},{"secur32.dll","SspiMarshalAuthIdentity",3},
-        {"secur32.dll","SspiUnmarshalAuthIdentity",3,0,0,0x1},{"secur32.dll","SspiPrepareForCredWrite",7}
+        {"secur32.dll","SspiUnmarshalAuthIdentity",3,0,0,0x1},{"secur32.dll","SspiPrepareForCredWrite",7},
+        {"secur32.dll","SspiPrepareForCredRead",4},{"secur32.dll","SspiCompareAuthIdentities",4},{"secur32.dll","SspiCopyAuthIdentity",2},
+        {"secur32.dll","SspiEncryptAuthIdentity",1},{"secur32.dll","SspiEncryptAuthIdentityEx",2,0,0,0x1},
+        {"secur32.dll","SspiDecryptAuthIdentity",1},{"secur32.dll","SspiDecryptAuthIdentityEx",2,0,0,0x1},
+        {"secur32.dll","SspiIsAuthIdentityEncrypted",1},{"secur32.dll","SspiValidateAuthIdentity",1},
+        {"secur32.dll","SspiExcludePackage",3},{"secur32.dll","SspiGetTargetHostName",2},
+        {"secur32.dll","SaslEnumerateProfilesA",2},{"secur32.dll","SaslEnumerateProfilesW",2},
+        {"secur32.dll","SaslGetProfilePackageA",2},{"secur32.dll","SaslGetProfilePackageW",2},
+        {"secur32.dll","SaslIdentifyPackageA",2},{"secur32.dll","SaslIdentifyPackageW",2},
+        {"secur32.dll","SaslInitializeSecurityContextA",12,0,0,0xb8},{"secur32.dll","SaslInitializeSecurityContextW",12,0,0,0xb8},
+        {"secur32.dll","SaslAcceptSecurityContext",9,0,0,0x18},
+        {"secur32.dll","SaslSetContextOption",4,0,0,0xa},{"secur32.dll","SaslGetContextOption",5,0,0,0xa}
     };return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_tls(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) {
@@ -233,20 +341,30 @@ std::optional<std::uint32_t> WindowsServices::invoke_tls(GuestState& state,Guest
         using sspi::Identity;
         const auto local_alloc=[&](std::size_t size)->std::uint64_t{if(size>0x100000)return 0;return nested_service(state,memory,"kernel32.dll","LocalAlloc",{0x40,static_cast<std::uint32_t>(std::max<std::size_t>(size,1))});};
         const auto local_free=[&](std::uint64_t pointer){if(pointer)(void)nested_service(state,memory,"kernel32.dll","LocalFree",{pointer});};
+        // 加密範圍：SEC_WINNT_AUTH_IDENTITY_FLAGS_PROCESS_ENCRYPTED 0x10、SYSTEM_PROTECTED 0x20、USER_PROTECTED 0x40、SYSTEM_ENCRYPTED 0x80（只會有一個）。
+        // 只加密密碼欄位（就地、長度不變，見 sspi_identity_cipher）；使用者與網域維持明文。
+        const auto scope_of=[](std::uint32_t flags){return flags&0xf0U;};
+        const auto field_text=[](const std::vector<std::uint8_t>& bytes,bool wide){
+            if(!wide)return ansi_to_utf16_lossy(std::string(bytes.begin(),bytes.end()));
+            std::u16string text(bytes.size()/2,u'\0');for(std::size_t i=0;i<text.size();++i)text[i]=static_cast<char16_t>(bytes[i*2]|(bytes[i*2+1]<<8));return text;};
+        const auto layout_of=[&](std::uint64_t at)->std::optional<sspi::IdentityLayout>{
+            try{auto layout=sspi::identity_layout(memory,at);const auto scope=scope_of(layout.flags);if(scope&(scope-1))return std::nullopt;return layout;}
+            catch(const std::invalid_argument&){return std::nullopt;}};
+        // 明文欄位：加密的密碼先解密（DataProtectionError 交給外層）。不認得的結構為 nullopt。
         const auto read_identity=[&](std::uint64_t at)->std::optional<Identity>{
-            if(!at)return std::nullopt;
-            const bool extended=memory.load(GuestAddress{at},32)==0x200U && memory.load(GuestAddress{at+4},32)==(x86_?44U:72U);
-            const unsigned base=extended?8U:0U;const unsigned step=x86_?8U:16U;const auto flags=static_cast<std::uint32_t>(memory.load(GuestAddress{at+(extended?(x86_?32U:52U):(x86_?24U:44U))},32));
-            if(!(flags&3U))return std::nullopt;
-            Identity identity;
-            const auto field=[&](unsigned index)->std::optional<std::u16string>{
-                const std::uint64_t pointer=memory.load(GuestAddress{at+base+index*step},bits);const auto length=static_cast<std::uint32_t>(memory.load(GuestAddress{at+base+index*step+unit},32));
-                if(!pointer)return std::nullopt;if(length>4096)throw SspiBadInput{};
-                if(flags&2U){std::u16string text(length,u'\0');for(std::uint32_t i=0;i<length;++i)text[i]=static_cast<char16_t>(memory.load(GuestAddress{pointer+i*2},16));return text;}
-                std::string text(length,'\0');for(std::uint32_t i=0;i<length;++i)text[i]=static_cast<char>(memory.load(GuestAddress{pointer+i},8));return utf8_to_utf16_lossy(text);
-            };
-            identity.user=field(0);identity.domain=field(1);identity.password=field(2);return identity;
+            if(!at)return std::nullopt;const auto layout=layout_of(at);if(!layout)return std::nullopt;
+            Identity identity;const bool wide=layout->width()==2;
+            for(unsigned i=0;i<3;++i){
+                auto bytes=sspi::identity_field(memory,*layout,i);if(!bytes)continue;
+                if(i==2 && scope_of(layout->flags))sspi_identity_cipher(*bytes,scope_of(layout->flags),2,false);
+                (i==0?identity.user:i==1?identity.domain:identity.password)=field_text(*bytes,wide);std::fill(bytes->begin(),bytes->end(),std::uint8_t{0});
+            }
+            return identity;
         };
+        // 原樣複製（保留字元寬度、加密狀態與 PackageList）。
+        const auto read_raw=[&](const sspi::IdentityLayout& layout){
+            sspi::RawIdentity raw;raw.flags=layout.flags;for(unsigned i=0;i<3;++i)raw.fields[i]=sspi::identity_field(memory,layout,i);raw.packages=sspi::identity_packages(memory,layout);return raw;};
+        const auto wipe=[](sspi::RawIdentity& raw){if(raw.fields[2])std::fill(raw.fields[2]->begin(),raw.fields[2]->end(),std::uint8_t{0});};
         const auto store_identity=[&](const Identity& identity){
             return sspi::store_identity(memory,identity,local_alloc,local_free);
         };
@@ -298,14 +416,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_tls(GuestState& state,Guest
                 put32(0,0x201);put16(4,48);
                 if(identity->user){const auto data=text_bytes(*identity->user);put32(12,append(data));put16(16,static_cast<std::uint32_t>(data.size()));}
                 if(identity->domain){const auto data=text_bytes(*identity->domain);put32(20,append(data));put16(24,static_cast<std::uint32_t>(data.size()));}
+                // 加密的身分維持加密：密碼以 UTF-16 重新加密成同一範圍（可跨程序交給同登入的 SspiUnmarshalAuthIdentity 還原），Flags 保留範圍位元。
+                const auto scope=scope_of(layout_of(arg(0))->flags);
                 if(identity->password){
                     // SEC_WINNT_AUTH_PACKED_CREDENTIALS：cbHeaderLength、cbStructureLength、AuthData{CredType, CredData{ByteArrayOffset, ByteArrayLength}}，偏移相對於本結構。
-                    const auto secret=text_bytes(*identity->password);std::vector<std::uint8_t> packed(28);
+                    auto secret=text_bytes(*identity->password);if(scope)sspi_identity_cipher(secret,scope,2,true);std::vector<std::uint8_t> packed(28);
                     packed[0]=28;packed[2]=static_cast<std::uint8_t>((28+secret.size())&0xff);packed[3]=static_cast<std::uint8_t>((28+secret.size())>>8);
                     std::copy(password_type.begin(),password_type.end(),packed.begin()+4);packed[20]=28;packed[24]=static_cast<std::uint8_t>(secret.size());packed[25]=static_cast<std::uint8_t>(secret.size()>>8);
                     packed.insert(packed.end(),secret.begin(),secret.end());put32(28,append(packed));put16(32,static_cast<std::uint32_t>(packed.size()));
                 }
-                put32(36,2);put32(8,static_cast<std::uint32_t>(bytes.size()));
+                put32(36,2U|scope);put32(8,static_cast<std::uint32_t>(bytes.size()));
                 memory.check(GuestAddress{arg(1)},4,Access::Write);memory.check(GuestAddress{arg(2)},unit,Access::Write);
                 const auto block=local_alloc(bytes.size());if(!block)return finish(no_memory);memory.write(GuestAddress{block},bytes);
                 memory.store(GuestAddress{arg(1)},32,bytes.size());memory.store(GuestAddress{arg(2)},bits,block);return finish(ok);
@@ -330,8 +450,107 @@ std::optional<std::uint32_t> WindowsServices::invoke_tls(GuestState& state,Guest
                         identity.password=text_of(std::vector<std::uint8_t>(packed->begin()+offset,packed->begin()+offset+size));
                     }
                 }catch(const SspiBadInput&){return finish(invalid_token);}
+                // Flags 的加密範圍（只允許一個）套回結構：密碼位元組仍是加密內容。
+                const auto scope=get32(36)&0xf0U;if(scope&(scope-1))return finish(invalid_token);
                 memory.check(GuestAddress{arg(2)},unit,Access::Write);const auto block=store_identity(identity);if(!block)return finish(no_memory);
+                if(scope)memory.store(GuestAddress{block+(x86_?24U:44U)},32,2U|scope);
                 memory.store(GuestAddress{arg(2)},bits,block);return finish(ok);
+            }
+            if(symbol=="SspiIsAuthIdentityEncrypted"){
+                // BOOLEAN：結構可辨識且帶加密範圍旗標；NULL 或不可讀為 FALSE。
+                try{const auto layout=layout_of(arg(0));return finish(arg(0) && layout && scope_of(layout->flags)?1U:0U);}catch(const MemoryFault&){return finish(0);}
+            }
+            if(symbol.starts_with("SspiEncryptAuthIdentity") || symbol.starts_with("SspiDecryptAuthIdentity")){
+                // SspiEncryptAuthIdentity 等同 Ex 的 SEC_WINNT_AUTH_IDENTITY_ENCRYPT_SAME_PROCESS。Options：SAME_LOGON 1（SYSTEM 帳戶為 SYSTEM_PROTECTED、
+                // 其他為 USER_PROTECTED）、SAME_PROCESS 2（PROCESS_ENCRYPTED）、FOR_SYSTEM 4（SYSTEM_ENCRYPTED）。就地處理密碼並更新 Flags；
+                // 已是目標範圍時不變，其他範圍先解密再改加密。解密依結構記錄的範圍，未加密時不變。
+                const bool ex=symbol.ends_with("Ex"),encrypt=symbol.starts_with("SspiEncrypt");
+                const auto options=ex?static_cast<std::uint32_t>(arg(0)):2U;const auto at=arg(ex?1:0);
+                if(!at || (ex && options!=1U && options!=2U && options!=4U))return finish(bad_parameter);
+                const auto layout=layout_of(at);if(!layout)return finish(invalid_token);
+                initialize_tokens();const bool system=token_user_sid_string(effective_token_id())=="S-1-5-18";
+                const auto current=scope_of(layout->flags),wanted=options==1U?(system?0x20U:0x40U):options==2U?0x10U:0x80U;
+                if((encrypt && current==wanted) || (!encrypt && !current))return finish(ok);
+                if(auto bytes=sspi::identity_field(memory,*layout,2);bytes && !bytes->empty()){
+                    memory.check(GuestAddress{layout->pointers[2]},bytes->size(),Access::Write);
+                    if(current)sspi_identity_cipher(*bytes,current,2,false);
+                    if(encrypt)sspi_identity_cipher(*bytes,wanted,2,true);
+                    memory.write(GuestAddress{layout->pointers[2]},*bytes);std::fill(bytes->begin(),bytes->end(),std::uint8_t{0});
+                }
+                memory.store(GuestAddress{layout->flags_at},32,(layout->flags&~0xf0U)|(encrypt?wanted:0U));return finish(ok);
+            }
+            if(symbol=="SspiValidateAuthIdentity"){
+                // 結構可辨識（版本、字元格式、欄位長度 4096 以內且有指標）、Flags 只含已定義位元且最多一個加密範圍、明文字串（含 PackageList）沒有內嵌 NUL。
+                if(!arg(0))return finish(bad_parameter);const auto layout=layout_of(arg(0));if(!layout)return finish(invalid_token);
+                if(layout->flags&~sspi::identity_known_flags)return finish(invalid_token);
+                const auto has_nul=[&](const std::vector<std::uint8_t>& bytes){for(std::size_t i=0;i+layout->width()<=bytes.size();i+=layout->width())if(!bytes[i] && (layout->width()==1 || !bytes[i+1]))return true;return false;};
+                for(unsigned i=0;i<3;++i){if(i==2 && scope_of(layout->flags))continue;auto bytes=sspi::identity_field(memory,*layout,i);const bool bad=bytes && has_nul(*bytes);
+                    if(bytes)std::fill(bytes->begin(),bytes->end(),std::uint8_t{0});if(bad)return finish(invalid_token);}
+                if(const auto packages=sspi::identity_packages(memory,*layout);packages && has_nul(*packages))return finish(invalid_token);
+                return finish(ok);
+            }
+            if(symbol=="SspiCopyAuthIdentity"){
+                // (AuthData, AuthDataCopy)：同一格式的獨立 LocalAlloc 副本（加密狀態與 PackageList 一併保留），以 SspiFreeAuthIdentity 釋放。
+                if(!arg(0) || !arg(1))return finish(bad_parameter);const auto layout=layout_of(arg(0));if(!layout)return finish(invalid_token);
+                memory.check(GuestAddress{arg(1)},unit,Access::Write);auto raw=read_raw(*layout);
+                const auto block=sspi::store_raw_identity(memory,raw,local_alloc,local_free);wipe(raw);if(!block)return finish(no_memory);
+                memory.store(GuestAddress{arg(1)},bits,block);return finish(ok);
+            }
+            if(symbol=="SspiCompareAuthIdentities"){
+                // (AuthIdentity1, AuthIdentity2, SameSuppliedUser, SameSuppliedIdentity)：使用者與網域不分大小寫相同為同一使用者，密碼也相同為同一身分
+                // （加密的密碼先解密）。兩者皆 NULL（預設認證）視為相同，只有一個 NULL 視為不同。輸出指標可為 NULL。
+                std::optional<Identity> first,second;
+                if(arg(0) && !(first=read_identity(arg(0))))return finish(invalid_token);
+                if(arg(1) && !(second=read_identity(arg(1))))return finish(invalid_token);
+                const auto fold=[](const std::optional<std::u16string>& text){auto out=text.value_or(u"");for(auto& c:out)c=unicode_case_unit(c,true);return out;};
+                bool same_user=!first && !second,same_identity=same_user;
+                if(first && second){same_user=fold(first->user)==fold(second->user) && fold(first->domain)==fold(second->domain);same_identity=same_user && first->password.value_or(u"")==second->password.value_or(u"");}
+                for(auto& item:{std::ref(first),std::ref(second)})if(item.get() && item.get()->password)std::fill(item.get()->password->begin(),item.get()->password->end(),u'\0');
+                if(arg(2)){memory.check(GuestAddress{arg(2)},1,Access::Write);memory.store(GuestAddress{arg(2)},8,same_user?1U:0U);}
+                if(arg(3)){memory.check(GuestAddress{arg(3)},1,Access::Write);memory.store(GuestAddress{arg(3)},8,same_identity?1U:0U);}
+                return finish(ok);
+            }
+            if(symbol=="SspiExcludePackage"){
+                // (AuthIdentity, pszPackageName, ppNewAuthIdentity)：輸出 SEC_WINNT_AUTH_IDENTITY_EXW／EXA 副本，PackageList（逗號分隔）去掉同名項目後加上「!套件」。
+                if(!arg(0) || !arg(1) || !arg(2))return finish(bad_parameter);const auto layout=layout_of(arg(0));if(!layout)return finish(invalid_token);
+                const auto package=read_utf16(memory,GuestAddress{arg(1)},256);if(package.empty() || package.find_first_of(u",!")!=std::u16string::npos)return finish(bad_parameter);
+                memory.check(GuestAddress{arg(2)},unit,Access::Write);auto raw=read_raw(*layout);const bool wide=layout->width()==2;
+                const auto fold=[](std::u16string_view text){std::u16string out;for(auto c:text)if(c!=u' ' && c!=u'\t')out.push_back(unicode_case_unit(c,true));return out;};
+                const auto list=raw.packages?field_text(*raw.packages,wide):std::u16string{};std::u16string merged;
+                for(std::size_t begin=0;begin<=list.size();){
+                    const auto end=std::min(list.find(u',',begin),list.size());const auto item=std::u16string_view(list).substr(begin,end-begin);begin=end+1;
+                    const auto folded=fold(item);if(folded.empty() || (folded[0]==u'!'?folded.substr(1):folded)==fold(package))continue;
+                    if(!merged.empty())merged+=u",";merged+=item;
+                }
+                if(!merged.empty())merged+=u",";merged+=u"!"+package;if(merged.size()>4096){wipe(raw);return finish(bad_parameter);}
+                if(wide)raw.packages=sspi::identity_text_bytes(merged);else{const auto narrow=utf16_to_ansi(merged);raw.packages=std::vector<std::uint8_t>(narrow.begin(),narrow.end());}
+                const auto block=sspi::store_raw_identity(memory,raw,local_alloc,local_free);wipe(raw);if(!block)return finish(no_memory);
+                memory.store(GuestAddress{arg(2)},bits,block);return finish(ok);
+            }
+            if(symbol=="SspiGetTargetHostName"){
+                // (pszTargetName, pszHostName)：SPN「服務類別/主機[:連接埠][/服務名稱]」取主機；沒有「/」時整個字串即主機。去掉連接埠，
+                // IPv6 位址以「[ ]」包住時取括號內。結果以 LocalAlloc 配置（SspiLocalFree 釋放）。
+                if(!arg(0) || !arg(1))return finish(bad_parameter);
+                const auto target=read_utf16(memory,GuestAddress{arg(0)},1024);auto host=target;
+                if(const auto slash=target.find(u'/');slash!=std::u16string::npos){host=target.substr(slash+1);if(const auto next=host.find(u'/');next!=std::u16string::npos)host.resize(next);}
+                if(!host.empty() && host[0]==u'['){const auto close=host.find(u']');if(close==std::u16string::npos)return finish(bad_parameter);host=host.substr(1,close-1);}
+                else if(const auto colon=host.find(u':');colon!=std::u16string::npos && host.find(u':',colon+1)==std::u16string::npos)host.resize(colon);
+                if(host.empty())return finish(bad_parameter);
+                memory.check(GuestAddress{arg(1)},unit,Access::Write);const auto block=store_text(host);if(!block)return finish(no_memory);
+                memory.store(GuestAddress{arg(1)},bits,block);return finish(ok);
+            }
+            if(symbol=="SspiPrepareForCredRead"){
+                // (AuthIdentity, pszTargetName, pCredmanCredentialType, ppszCredmanTargetName)：與 SspiPrepareForCredWrite 相同的對應——CRED_TYPE_DOMAIN_PASSWORD，
+                // 目標名稱為 pszTargetName，沒有時用「網域\使用者」。結果以 LocalAlloc 配置（SspiLocalFree 釋放）。
+                const auto layout=arg(0)?layout_of(arg(0)):std::optional<sspi::IdentityLayout>{};if(!layout)return finish(invalid_token);
+                if(!arg(2) || !arg(3))return finish(bad_parameter);
+                const auto user_bytes=sspi::identity_field(memory,*layout,0),domain_bytes=sspi::identity_field(memory,*layout,1);const bool wide=layout->width()==2;
+                const auto domain=domain_bytes?field_text(*domain_bytes,wide):std::u16string{};
+                const auto user=(domain.empty()?std::u16string{}:domain+u"\\")+(user_bytes?field_text(*user_bytes,wide):std::u16string{});
+                const auto target=arg(1)?read_utf16(memory,GuestAddress{arg(1)},4096):user;if(target.empty())return finish(bad_parameter);
+                memory.check(GuestAddress{arg(2)},4,Access::Write);memory.check(GuestAddress{arg(3)},unit,Access::Write);
+                const auto block=store_text(target);if(!block)return finish(no_memory);
+                memory.store(GuestAddress{arg(2)},32,2);memory.store(GuestAddress{arg(3)},bits,block);return finish(ok);
             }
             if(symbol=="SspiPrepareForCredWrite"){
                 // (AuthIdentity, pszTargetName, pCredmanCredentialType, ppszCredmanTargetName, ppszCredmanUserName, ppCredentialBlob, pCredentialBlobSize)：
@@ -349,7 +568,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_tls(GuestState& state,Guest
                 memory.store(GuestAddress{arg(5)},bits,blob);memory.store(GuestAddress{arg(6)},32,secret.size());return finish(ok);
             }
         }catch(const MemoryFault&){return finish(bad_parameter);}catch(const SspiBadInput&){return finish(bad_parameter);}
+         catch(const std::invalid_argument&){return finish(bad_parameter);}
+         catch(const DataProtectionError& error){return finish(error.code==50?unsupported:error.code==8?no_memory:symbol.starts_with("SspiEncrypt")?0x80090329U:0x80090330U);}
     }
+    // SASL 設定檔只有 WDigest 的 DIGEST-MD5：設定檔查詢、套件辨識、SASL 握手與內容選項都由 Digest 處理。
+    if(symbol.starts_with("Sasl"))return invoke_digest(state,memory,service);
     if(symbol=="MakeSignature" || symbol=="VerifySignature" || symbol=="ImpersonateSecurityContext" || symbol=="RevertSecurityContext" || symbol=="QuerySecurityContextToken" ||
        symbol=="ExportSecurityContext" || symbol.starts_with("ImportSecurityContext") || symbol.starts_with("AddCredentials") || symbol.starts_with("AddSecurityPackage") ||
        symbol.starts_with("DeleteSecurityPackage")){
@@ -379,6 +602,61 @@ std::optional<std::uint32_t> WindowsServices::invoke_tls(GuestState& state,Guest
             return finish(unsupported);
         }catch(const MemoryFault&){return finish(invalid);}
     }
+    if(symbol.starts_with("ChangeAccountPassword")){
+        // (pszPackageName, pszDomainName, pszAccountName, pszOldPassword, pszNewPassword, bImpersonating, dwReserved, pOutput)：只有 Kerberos、
+        // Negotiate 與 NTLM 支援。沙箱是工作群組電腦 X64ARM，沒有 KDC 與網域控制站：Kerberos 與其他網域為 SEC_E_NO_AUTHENTICATING_AUTHORITY。
+        // 本機帳號（網域為空、"." 或電腦名稱）共用 NetUserChangePassword 的帳號規則：以宿主認證後端核對舊密碼（錯誤或帳號不存在為
+        // SEC_E_LOGON_DENIED），虛擬帳號的認證屬於宿主帳號、不能由客體變更（E_ACCESSDENIED）。pOutput 須只有一個 SECBUFFER_CHANGE_PASS_RESPONSE（15），
+        // 成功時其 pvBuffer 收 DOMAIN_PASSWORD_INFORMATION（與 NetUserModalsGet level 0 相同的原則；呼叫端未提供緩衝區時配置，以 FreeContextBuffer 釋放）。
+        const bool wide=symbol.back()=='W';const unsigned unit=x86_?4U:8U;const auto width=static_cast<std::uint8_t>(unit*8);
+        const auto finish=[&](std::uint32_t status){arg.return_to(state,status);return std::optional<std::uint32_t>{};};
+        const auto read=[&](unsigned i){return wide?read_utf16(memory,GuestAddress{arg(i)},1024):ansi_to_utf16_lossy(read_ansi(memory,arg(i),2048));};
+        std::uint64_t copies=0;std::size_t copies_size=0; // A 版轉成 UTF-16 的帳號與密碼暫存，用完清除再釋放。
+        const auto release=[&]{if(!copies)return;std::vector<std::uint8_t> wipe(copies_size);try{memory.write(GuestAddress{copies},wipe);}catch(const MemoryFault&){}
+            (void)free_heap(memory,copies,state);copies=0;};
+        try{
+            if(!arg(0) || !arg(2) || !arg(3) || !arg(4) || !arg(7) || static_cast<std::uint32_t>(arg(6)))return finish(0x8009035d); // SEC_E_INVALID_PARAMETER
+            auto package=read(0);for(auto& c:package)if(c>=u'A' && c<=u'Z')c=static_cast<char16_t>(c+32);
+            if(package!=u"kerberos" && package!=u"negotiate" && package!=u"ntlm")return finish(0x80090305); // SEC_E_SECPKG_NOT_FOUND
+            const auto output=arg(7);memory.check(GuestAddress{output},unit==4?12U:16U,Access::Read);
+            if(memory.load(GuestAddress{output},32)!=0 || memory.load(GuestAddress{output+4},32)!=1)return finish(0x80090308); // SECBUFFER_VERSION、一個緩衝區
+            const auto buffer=memory.load(GuestAddress{output+8},width);memory.check(GuestAddress{buffer},unit==4?12U:16U,Access::Write);
+            if((memory.load(GuestAddress{buffer+4},32)&0x0fffffffU)!=15)return finish(0x80090308); // SECBUFFER_CHANGE_PASS_RESPONSE
+            auto domain=arg(1)?read(1):std::u16string{};for(auto& c:domain)if(c>=u'a' && c<=u'z')c=static_cast<char16_t>(c-32);
+            if(package==u"kerberos" || !(domain.empty() || domain==u"." || domain==u"X64ARM"))return finish(0x80090311); // SEC_E_NO_AUTHENTICATING_AUTHORITY
+            std::array<std::uint64_t,3> strings{arg(2),arg(3),arg(4)};
+            if(!wide){
+                // 帳號與兩個密碼：每段的 ANSI 原文與 UTF-16 轉換結果用完即清除（含容量），直接寫進客體暫存，不經過其他中間緩衝區。
+                std::array<std::u16string,3> parts;
+                struct WipeParts {std::array<std::u16string,3>& items;~WipeParts(){for(auto& item:items)OPENSSL_cleanse(item.data(),item.capacity()*sizeof(char16_t));}} wipe_parts{parts};
+                std::size_t total=0;
+                for(unsigned i=0;i<3;++i){
+                    std::string raw=read_ansi(memory,arg(i+2),2048);
+                    parts[i]=ansi_to_utf16_lossy(raw);OPENSSL_cleanse(raw.data(),raw.capacity());total+=(parts[i].size()+1)*2;
+                }
+                copies=allocate_heap(memory,total);if(!copies)return finish(0x80090300);copies_size=total;
+                std::uint64_t at=copies;
+                for(unsigned i=0;i<3;++i){
+                    memory.write(GuestAddress{at},std::span(reinterpret_cast<const std::uint8_t*>(parts[i].data()),parts[i].size()*2));
+                    memory.store(GuestAddress{at+parts[i].size()*2},16,0);strings[i]=at;at+=(parts[i].size()+1)*2;
+                }
+            }
+            const auto status=static_cast<std::uint32_t>(nested_service(state,memory,"netapi32.dll","NetUserChangePassword",{0,strings[0],strings[1],strings[2]}));
+            std::uint32_t outcome=status==0?0U:status==5?0x80070005U:0x8009030cU; // ERROR_ACCESS_DENIED；ERROR_INVALID_PASSWORD／NERR_UserNotFound
+            if(!outcome){
+                // DOMAIN_PASSWORD_INFORMATION：最短長度 0、歷程 0、無屬性、最長使用期限「永不」（0x8000000000000000）、最短使用期限 0。
+                std::array<std::uint8_t,24> info{};info[15]=0x80;
+                auto target=memory.load(GuestAddress{buffer+8},width); // SecBuffer{cbBuffer, BufferType, pvBuffer}
+                if(target && memory.load(GuestAddress{buffer},32)>=info.size())memory.write(GuestAddress{target},info);
+                else if(!target){target=allocate_heap(memory,info.size());if(!target)outcome=0x80090300;
+                    else{memory.write(GuestAddress{target},info);tls.buffers.insert(target);memory.store(GuestAddress{buffer},32,info.size());memory.store(GuestAddress{buffer+8},width,target);}}
+                else outcome=small_buffer;
+            }
+            release();return finish(outcome);
+        }catch(const MemoryFault&){release();return finish(0x8009035d);}
+        catch(const HostCallFault&){release();return finish(0x8009035d);}
+        catch(const std::invalid_argument&){release();return finish(0x8009035d);} // W 版名稱超過讀取上限
+    }
     if(symbol=="CompleteAuthToken" || symbol.starts_with("QuerySecurityPackageInfo") || symbol.starts_with("EnumerateSecurityPackages"))return invoke_digest(state,memory,service);
     if(symbol.starts_with("AcquireCredentialsHandle")){
         try{auto package=text(1);for(auto& c:package)if(c>='A' && c<='Z')c=static_cast<char>(c+32);if(package=="wdigest" || package=="digest")return invoke_digest(state,memory,service);}catch(const MemoryFault&){arg.return_to(state,0x8009035d);return {};}
@@ -395,10 +673,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_tls(GuestState& state,Guest
         else {
             if(arg(4)) {
                 memory.check(GuestAddress{arg(4)},x86_?56:80,Access::Read);
-                if(memory.load(GuestAddress{arg(4)},32)!=4 || memory.load(GuestAddress{arg(4)+4},32) || memory.load(GuestAddress{arg(4)+(x86_?12:16)},x86_?32:64) || memory.load(GuestAddress{arg(4)+(x86_?16:24)},32) || memory.load(GuestAddress{arg(4)+(x86_?24:40)},32) || memory.load(GuestAddress{arg(4)+(x86_?52:76)},32))result=unsupported;
+                if(memory.load(GuestAddress{arg(4)},32)!=4 || memory.load(GuestAddress{arg(4)+4},32) || memory.load(GuestAddress{arg(4)+(x86_?12:16)},x86_?32:64) || memory.load(GuestAddress{arg(4)+(x86_?16:24)},32) || memory.load(GuestAddress{arg(4)+(x86_?52:76)},32))result=unsupported;
+                // palgSupportedAlgs（cSupportedAlgs 個 ALG_ID）：與 SetCredentialsAttributes(SECPKG_ATTR_SUPPORTED_ALGS) 相同的演算法限制。
+                if(const auto count=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(4)+(x86_?24:40)},32));count && !result){
+                    const auto list=memory.load(GuestAddress{arg(4)+(x86_?28:48)},x86_?32:64);
+                    if(count>256 || !list)result=0x8009035d;
+                    else{memory.check(GuestAddress{list},count*4,Access::Read);for(std::uint32_t i=0;i<count;++i)credentials.algorithms.push_back(static_cast<std::uint32_t>(memory.load(GuestAddress{list+i*4},32)));}
+                }
                 credentials.protocols=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(4)+(x86_?32:56)},32));credentials.minimum_bits=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(4)+(x86_?36:60)},32));credentials.maximum_bits=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(4)+(x86_?40:64)},32));credentials.flags=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(4)+(x86_?48:72)},32));
                 if((credentials.protocols&~0x2a80U) || (credentials.flags&~0x405ffeU) || ((credentials.flags&0x28)==0x28))result=unsupported;
             }
+            if(!result && !tls_algorithms_usable(credentials))result=0x80090331; // SEC_E_ALGORITHM_MISMATCH
             if(!result){if(tls.credentials.size()>=1024)result=0x80090300;else {const auto handle=tls.next_handle++;write_handle(memory,arg(7),handle);expiry(arg(8));tls.credentials.emplace(handle,credentials);}}
         }
     } else if(symbol=="FreeCredentialsHandle") {if(!tls.credentials.erase(read_handle(memory,arg(0))))result=invalid;}
@@ -413,13 +698,40 @@ std::optional<std::uint32_t> WindowsServices::invoke_tls(GuestState& state,Guest
         else if(attribute==87){memory.check(GuestAddress{arg(2)},8,Access::Write);memory.store(GuestAddress{arg(2)},32,found->second.minimum_bits?found->second.minimum_bits:128U);memory.store(GuestAddress{arg(2)+4},32,found->second.maximum_bits?found->second.maximum_bits:256U);}
         else if(attribute==88){memory.check(GuestAddress{arg(2)},4,Access::Write);memory.store(GuestAddress{arg(2)},32,found->second.protocols?found->second.protocols:0x2800U);}
         else if(attribute==86){
-            // CALG_AES_128、CALG_AES_256、CALG_SHA_256、CALG_SHA_384、CALG_ECDHE、CALG_RSA_KEYX、CALG_ECDSA、CALG_RSA_SIGN（OpenSSL 用戶端實際協商的演算法）。
-            constexpr std::array<std::uint32_t,8> algorithms{0x660e,0x6610,0x800c,0x800d,0xae06,0xa400,0x2203,0x2400};
+            // 與連線實際套用的限制共用同一份套件對應：認證的通訊協定範圍與演算法限制下，可用套件涵蓋的 ALG_ID。
+            const auto algorithms=tls_supported_algorithms(found->second);
             const unsigned unit=x86_?4U:8U;memory.check(GuestAddress{arg(2)},unit*2,Access::Write);
-            const auto block=allocate_heap(memory,algorithms.size()*4);if(!block)result=0x80090300;
+            const auto block=allocate_heap(memory,std::max<std::size_t>(algorithms.size(),1)*4);if(!block)result=0x80090300;
             else{for(std::size_t i=0;i<algorithms.size();++i)memory.store(GuestAddress{block+i*4},32,algorithms[i]);tls.buffers.insert(block);
                 memory.store(GuestAddress{arg(2)},32,algorithms.size());memory.store(GuestAddress{arg(2)+unit},static_cast<std::uint8_t>(unit*8),block);}
         }else result=unsupported;
+    }
+    else if(symbol.starts_with("SetCredentialsAttributes")) {
+        // (phCredential, ulAttribute, pBuffer, cbBuffer)：Schannel 認證可設定 SECPKG_ATTR_SUPPORTED_ALGS（86，SecPkgCred_SupportedAlgs）、
+        // CIPHER_STRENGTHS（87，SecPkgCred_CipherStrengths）與 SUPPORTED_PROTOCOLS（88，SecPkgCred_SupportedProtocols），規則與 SCHANNEL_CRED 的
+        // palgSupportedAlgs、dwMinimum／MaximumCipherStrength、grbitEnabledProtocols 相同，套用到之後由此認證建立的連線。
+        // SECPKG_CRED_ATTR_NAMES（1）與 Kerberos 的 KDC_PROXY_SETTINGS（3）不是這裡 Schannel 的屬性（與 QueryCredentialsAttributes 一致）。
+        const auto found=tls.credentials.find(read_handle(memory,arg(0)));const auto attribute=static_cast<std::uint32_t>(arg(1));const auto size=static_cast<std::uint32_t>(arg(3));
+        const unsigned unit=x86_?4U:8U,required=attribute==86?unit*2:attribute==87?8U:attribute==88?4U:0U;
+        if(found==tls.credentials.end())result=invalid;
+        else if(!required)result=unsupported;
+        else if(!arg(2) || size<required)result=0x8009035d;
+        else {
+            memory.check(GuestAddress{arg(2)},required,Access::Read);auto updated=found->second;
+            if(attribute==86){
+                const auto count=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(2)},32));const auto list=memory.load(GuestAddress{arg(2)+unit},static_cast<std::uint8_t>(unit*8));
+                if(count>256 || (count && !list))result=0x8009035d;
+                else{updated.algorithms.clear();if(count)memory.check(GuestAddress{list},count*4,Access::Read);
+                    for(std::uint32_t i=0;i<count;++i)updated.algorithms.push_back(static_cast<std::uint32_t>(memory.load(GuestAddress{list+i*4},32)));}
+            }else if(attribute==87){
+                updated.minimum_bits=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(2)},32));updated.maximum_bits=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(2)+4},32));
+            }else{
+                updated.protocols=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(2)},32));if(updated.protocols&~0x2a80U)result=unsupported;
+            }
+            if(!result && !tls_protocol_range(updated.protocols))result=unsupported;
+            if(!result && !tls_algorithms_usable(updated))result=0x80090331; // SEC_E_ALGORITHM_MISMATCH
+            if(!result)found->second=std::move(updated);
+        }
     }
     else if(symbol=="FreeContextBuffer") {if(arg(0) && (!tls.buffers.erase(arg(0)) || !free_heap(memory,arg(0),state)))result=invalid;}
     else if(symbol=="AcceptSecurityContext")result=unsupported;

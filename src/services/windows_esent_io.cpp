@@ -1,4 +1,5 @@
 #include "windows_esent_file_info.hpp"
+#include "windows_esent_data.hpp"
 
 namespace x64arm {
 void WindowsServices::discard_esent(GuestState& state,GuestMemory& memory,std::uint64_t token){
@@ -32,6 +33,9 @@ std::optional<std::uint32_t> WindowsServices::resume_esent(GuestState& state,Gue
         if(document.data.page_size!=bridge.page_size)return finish(-1213);
         // 尚未支援日誌復原時，不把髒關閉資料庫當成已復原的乾淨快照。
         if(document.data.state!=3)return finish(-550);
+        // 可寫入的內容模型：目錄、資料列與長值依檔案內容建立，寫回時序列化。
+        document.store=esent::store::load(document.data,ese_api::sort_key());
+        document.requested_pages=ese_api::file_pages(document.data);   // 寫回不縮小既有檔案
         document.instance=op.instance;document.file=op.file;document.path=op.path;document.key=op.key;document.flags=op.flags;document.maximum_pages=op.maximum_pages;
         ese_api::require(bridge.next_database!=UINT32_MAX,-1027);const auto id=bridge.next_database++;
         bridge.documents.emplace(id,std::move(document));op.file=0;return finish(0);

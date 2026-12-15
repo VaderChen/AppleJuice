@@ -58,6 +58,11 @@ bool parse_binding(std::u16string_view text,RpcBinding& out,std::uint32_t& error
     if(!find_protocol(out.protocol)){error=rpc_protseq_not_supported;return false;}
     error=rpc_ok;return true;
 }
+// 程序範圍的執行階段設定：I_Rpc* 登記的回呼、socket 緩衝區大小、RpcServerRegisterAuthInfo 的主體名稱（依驗證服務）。各 WindowsServices 執行個體分開。
+struct RpcProcessSettings {std::uint64_t address_change{},forward{};std::uint32_t receive_buffer{},send_buffer{};bool ee_propagation{};
+    std::map<std::uint32_t,std::u16string> principals;};
+struct RpcProcessState {std::mutex guard;std::map<const void*,RpcProcessSettings> settings;};
+RpcProcessState& rpc_process_state(){static RpcProcessState value;return value;}
 }
 std::span<const WindowsServiceDescriptor> rpc_client_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
@@ -82,9 +87,8 @@ std::span<const WindowsServiceDescriptor> rpc_client_service_descriptors(){
         {"rpcrt4.dll","RpcImpersonateClient",1},{"rpcrt4.dll","RpcRevertToSelf",0},{"rpcrt4.dll","RpcRevertToSelfEx",1},
         {"rpcrt4.dll","RpcBindingInqAuthClientA",6},{"rpcrt4.dll","RpcBindingInqAuthClientW",6},{"rpcrt4.dll","RpcBindingInqAuthClientExA",7},{"rpcrt4.dll","RpcBindingInqAuthClientExW",7},
         {"rpcrt4.dll","RpcBindingServerFromClient",2},{"rpcrt4.dll","RpcMgmtIsServerListening",1},{"rpcrt4.dll","RpcMgmtWaitServerListen",0},
-        // 非同步呼叫狀態、伺服器介面登錄、端點對應器、管理查詢、訊息層與通訊協定塔（引數個數依公開標頭 rpcasync.h／rpcdce.h／rpcdcep.h）。
-        {"rpcrt4.dll","RpcAsyncInitializeHandle",2},{"rpcrt4.dll","RpcAsyncGetCallStatus",1},{"rpcrt4.dll","RpcAsyncCompleteCall",2},
-        {"rpcrt4.dll","RpcAsyncAbortCall",2},{"rpcrt4.dll","RpcAsyncCancelCall",2},{"rpcrt4.dll","I_RpcAsyncAbortCall",2},
+        // 伺服器介面登錄、端點對應器、管理查詢、訊息層與通訊協定塔（引數個數依公開標頭 rpcdce.h／rpcdcep.h）。
+        // 非同步呼叫狀態（RpcAsync*、I_RpcAsync*）與 NDR 直譯器共用狀態，在客體 applejuice-ndr.dll 實作。
         {"rpcrt4.dll","RpcServerRegisterIf",3},{"rpcrt4.dll","RpcServerRegisterIfEx",6},{"rpcrt4.dll","RpcServerRegisterIf2",7},{"rpcrt4.dll","RpcServerRegisterIf3",8},
         {"rpcrt4.dll","RpcServerUnregisterIf",3},{"rpcrt4.dll","RpcServerUnregisterIfEx",3},
         {"rpcrt4.dll","RpcServerUseProtseqA",3},{"rpcrt4.dll","RpcServerUseProtseqW",3},{"rpcrt4.dll","RpcServerUseProtseqEpA",4},{"rpcrt4.dll","RpcServerUseProtseqEpW",4},
@@ -97,6 +101,29 @@ std::span<const WindowsServiceDescriptor> rpc_client_service_descriptors(){
         {"rpcrt4.dll","I_RpcGetBuffer",1},{"rpcrt4.dll","I_RpcFreeBuffer",1},{"rpcrt4.dll","I_RpcSendReceive",1},{"rpcrt4.dll","I_RpcSend",1},
         {"rpcrt4.dll","I_RpcNegotiateTransferSyntax",1},{"rpcrt4.dll","I_RpcBindingInqLocalClientPID",2},{"rpcrt4.dll","I_RpcGetCurrentCallHandle",0},
         {"rpcrt4.dll","TowerConstruct",6},{"rpcrt4.dll","TowerExplode",6},
+        // 伺服器協定序列、介面與主體名稱查詢、端點對應器查詢、名稱服務、取消、內容 handle、驗證內容、憑證主體名稱、內部互斥與訊息層、
+        // 內部 binding 查詢與程序設定（引數個數依公開標頭 rpcdce.h／rpcdcep.h／rpcasync.h／rpcnsi.h）。
+        {"rpcrt4.dll","RpcServerUseProtseqExA",4},{"rpcrt4.dll","RpcServerUseProtseqExW",4},{"rpcrt4.dll","RpcServerUseAllProtseqs",2},{"rpcrt4.dll","RpcServerUseAllProtseqsEx",3},{"rpcrt4.dll","RpcServerUseAllProtseqsIf",3},{"rpcrt4.dll","RpcServerUseAllProtseqsIfEx",4},
+        {"rpcrt4.dll","RpcServerUseProtseqIfA",4},{"rpcrt4.dll","RpcServerUseProtseqIfW",4},{"rpcrt4.dll","RpcServerUseProtseqIfExA",5},{"rpcrt4.dll","RpcServerUseProtseqIfExW",5},
+        {"rpcrt4.dll","I_RpcServerUseProtseq2A",5},{"rpcrt4.dll","I_RpcServerUseProtseq2W",5},{"rpcrt4.dll","I_RpcServerUseProtseqEp2A",6},{"rpcrt4.dll","I_RpcServerUseProtseqEp2W",6},
+        {"rpcrt4.dll","RpcServerInqIf",3},{"rpcrt4.dll","RpcServerInqDefaultPrincNameA",2},{"rpcrt4.dll","RpcServerInqDefaultPrincNameW",2},
+        {"rpcrt4.dll","RpcMgmtInqServerPrincNameA",3},{"rpcrt4.dll","RpcMgmtInqServerPrincNameW",3},{"rpcrt4.dll","RpcMgmtInqDefaultProtectLevel",2},
+        {"rpcrt4.dll","RpcMgmtEpEltInqNextA",5},{"rpcrt4.dll","RpcMgmtEpEltInqNextW",5},{"rpcrt4.dll","RpcMgmtEpEltInqDone",1},{"rpcrt4.dll","RpcMgmtEpUnregister",4},
+        {"rpcrt4.dll","RpcNsBindingInqEntryNameA",3},{"rpcrt4.dll","RpcNsBindingInqEntryNameW",3},{"rpcrt4.dll","I_RpcNsBindingSetEntryNameA",3},{"rpcrt4.dll","I_RpcNsBindingSetEntryNameW",3},
+        {"rpcrt4.dll","I_RpcNsInterfaceExported",3},{"rpcrt4.dll","I_RpcNsInterfaceUnexported",3},
+        {"rpcrt4.dll","RpcServerTestCancel",1},{"rpcrt4.dll","RpcTestCancel",0},{"rpcrt4.dll","RpcServerYield",0},
+        {"rpcrt4.dll","RpcSsContextLockExclusive",2},{"rpcrt4.dll","RpcSsContextLockShared",2},{"rpcrt4.dll","RpcSsGetContextBinding",2},{"rpcrt4.dll","RpcUserFree",2},
+        {"rpcrt4.dll","RpcFreeAuthorizationContext",1},
+        {"rpcrt4.dll","RpcCertGeneratePrincipalNameA",3},{"rpcrt4.dll","RpcCertGeneratePrincipalNameW",3},
+        {"rpcrt4.dll","I_RpcRequestMutex",1},{"rpcrt4.dll","I_RpcClearMutex",1},{"rpcrt4.dll","I_RpcDeleteMutex",1},{"rpcrt4.dll","I_RpcPauseExecution",1},{"rpcrt4.dll","I_RpcGetExtendedError",0},
+        {"rpcrt4.dll","I_RpcFreePipeBuffer",1},{"rpcrt4.dll","I_RpcReallocPipeBuffer",2},{"rpcrt4.dll","I_RpcReceive",2},{"rpcrt4.dll","I_RpcGetBufferWithObject",2},
+        {"rpcrt4.dll","I_RpcBindingCopy",2},{"rpcrt4.dll","I_RpcBindingInqConnId",3},{"rpcrt4.dll","I_RpcBindingInqSecurityContext",2},{"rpcrt4.dll","I_RpcBindingInqWireIdForSnego",2},
+        {"rpcrt4.dll","I_RpcBindingIsClientLocal",2},{"rpcrt4.dll","I_RpcBindingSetAsync",3},{"rpcrt4.dll","I_RpcBindingToStaticStringBindingW",2},
+        {"rpcrt4.dll","I_RpcConnectionInqSockBuffSize",2},{"rpcrt4.dll","I_RpcConnectionSetSockBuffSize",2},{"rpcrt4.dll","I_RpcIfInqTransferSyntaxes",4},
+        {"rpcrt4.dll","I_RpcProxyNewConnection",7},{"rpcrt4.dll","I_RpcServerInqAddressChangeFn",0},{"rpcrt4.dll","I_RpcServerSetAddressChangeFn",1},
+        {"rpcrt4.dll","I_RpcServerInqLocalConnAddress",4},{"rpcrt4.dll","I_RpcServerInqTransportType",1},{"rpcrt4.dll","I_RpcServerRegisterForwardFunction",1},
+        {"rpcrt4.dll","I_RpcServerStartListening",1},{"rpcrt4.dll","I_RpcServerStopListening",0},{"rpcrt4.dll","I_RpcSsDontSerializeContext",0},
+        {"rpcrt4.dll","I_RpcTurnOnEEInfoPropagation",0},{"rpcrt4.dll","I_RpcWindowProc",4},
     };return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_rpc_client(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
@@ -108,13 +135,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_rpc_client(GuestState& stat
     const auto read=[&](std::uint64_t address)->std::u16string{
         if(!address)return {};
         if(wide)return read_utf16(memory,GuestAddress{address},32767);
-        std::u16string text;for(const auto c:read_ansi(memory,address,32767))text.push_back(static_cast<unsigned char>(c));return text;
+        return ansi_to_utf16_lossy(read_ansi(memory,address,32767)); // A 版：依程序 ANSI 碼頁解碼，共用狀態一律保存 UTF-16
     };
-    // RpcStringFree 釋放的字串：與 UuidToString 相同由客體 heap 配置，含結尾 NUL。
+    // RpcStringFree 釋放的字串：與 UuidToString 相同由客體 heap 配置，含結尾 NUL；A 版依程序 ANSI 碼頁編碼。
     const auto allocate_text=[&](std::u16string_view text)->std::uint64_t{
-        const auto size=(text.size()+1)*(wide?2:1);const auto pointer=allocate_heap(memory,size);if(!pointer)return 0;
-        for(std::size_t i=0;i<text.size();++i){if(wide)memory.store(GuestAddress{pointer+i*2},16,text[i]);else memory.store(GuestAddress{pointer+i},8,text[i]&0xffU);}
-        if(wide)memory.store(GuestAddress{pointer+text.size()*2},16,0);else memory.store(GuestAddress{pointer+text.size()},8,0);
+        if(!wide){
+            std::u16string clean(text);replace_lone_surrogates(clean); // 孤立代理字元換成 U+FFFD，與 WideCharToMultiByte 的預設行為相同
+            const auto narrow=utf16_to_ansi(clean);const auto pointer=allocate_heap(memory,narrow.size()+1);if(!pointer)return 0;
+            std::vector<std::uint8_t> bytes(narrow.begin(),narrow.end());bytes.push_back(0);memory.write(GuestAddress{pointer},bytes);return pointer;
+        }
+        const auto pointer=allocate_heap(memory,(text.size()+1)*2);if(!pointer)return 0;
+        memory.write(GuestAddress{pointer},utf16_bytes(text));memory.store(GuestAddress{pointer+text.size()*2},16,0);
         return pointer;
     };
     try{
@@ -249,16 +280,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_rpc_client(GuestState& stat
             // 本程序沒有在監聽；遠端伺服器在沙箱內不可連線，與連線失敗相同回 RPC_S_NOT_LISTENING。
             if(arg(0) && !runtime_.rpc_bindings.contains(arg(0)))return done(rpc_invalid_binding);return done(rpc_not_listening);
         }
-        if(name=="RpcBindingCopy" || name.starts_with("RpcBindingToStringBinding") || name=="RpcBindingInqObject" || name=="RpcBindingSetObject" ||
+        if(name=="RpcBindingCopy" || name=="I_RpcBindingCopy" || name.starts_with("RpcBindingToStringBinding") || name=="I_RpcBindingToStaticStringBindingW" ||
+           name=="RpcBindingInqObject" || name=="RpcBindingSetObject" ||
            name=="RpcBindingReset" || name=="RpcMgmtSetComTimeout" || name=="RpcMgmtInqComTimeout" ||
            name=="I_RpcBindingInqTransportType" || name=="RpcBindingSetOption" ||
            name=="RpcBindingInqOption" || name.starts_with("RpcBindingInqAuthInfo")){
             const auto found=runtime_.rpc_bindings.find(arg(0));if(found==runtime_.rpc_bindings.end())return done(rpc_invalid_binding);auto& binding=found->second;
-            if(name=="RpcBindingCopy"){
+            if(name=="RpcBindingCopy" || name=="I_RpcBindingCopy"){
                 if(!arg(1))return done(rpc_invalid_parameter);const auto handle=allocate_heap(memory,16);if(!handle)return done(rpc_no_memory);
                 runtime_.rpc_bindings.emplace(handle,binding);memory.store(GuestAddress{arg(1)},bits,handle);return done(rpc_ok);
             }
-            if(name.starts_with("RpcBindingToStringBinding")){
+            // I_RpcBindingToStaticStringBindingW：binding 保存的是建立時（或 RpcBindingReset 後）的靜態端點，與一般字串 binding 相同。
+            if(name.starts_with("RpcBindingToStringBinding") || name=="I_RpcBindingToStaticStringBindingW"){
                 if(!arg(1))return done(rpc_invalid_parameter);const auto text=allocate_text(binding_text(binding));if(!text)return done(rpc_no_memory);
                 memory.store(GuestAddress{arg(1)},bits,text);return done(rpc_ok);
             }
@@ -329,22 +362,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_rpc_client(GuestState& stat
             if(!arg(0))return done(rpc_no_call_active);
             return done(runtime_.rpc_bindings.contains(arg(0))?rpc_wrong_kind:rpc_invalid_binding);
         }
-        // ---- 非同步呼叫狀態 ----
-        // RPC_ASYNC_STATE：Size、Signature、Lock、Flags、StubInfo、UserInfo、RuntimeInfo、Event、NotificationType、通知聯集、Reserved[4]；
-        // x86 為 68 位元組、x64 為 112 位元組。初始化寫入簽章並清除執行階段欄位，其餘由應用程式設定。
-        // 沙箱內沒有可啟動的非同步呼叫（NdrAsyncClientCall 未提供），所以已初始化的狀態都沒有進行中的呼叫：回 RPC_S_INVALID_ASYNC_CALL。
-        constexpr std::uint32_t async_signature=0x43595341U,invalid_async_handle=1914,invalid_async_call=1915;
-        if(name=="RpcAsyncInitializeHandle"){
-            if(!arg(0) || static_cast<std::uint32_t>(arg(1))!=(x86_?68U:112U))return done(rpc_invalid_parameter);
-            memory.store(GuestAddress{arg(0)},32,static_cast<std::uint32_t>(arg(1)));memory.store(GuestAddress{arg(0)+4},32,async_signature);
-            memory.store(GuestAddress{arg(0)+8},32,0);memory.store(GuestAddress{arg(0)+12},32,0);
-            memory.store(GuestAddress{arg(0)+16},bits,0);memory.store(GuestAddress{arg(0)+16+2*unit},bits,0); // StubInfo、RuntimeInfo
-            return done(rpc_ok);
-        }
-        if(name.starts_with("RpcAsync") || name=="I_RpcAsyncAbortCall"){
-            if(!arg(0) || memory.load(GuestAddress{arg(0)+4},32)!=async_signature)return done(invalid_async_handle);
-            return done(invalid_async_call);
-        }
         // ---- 伺服器介面登錄 ----
         // RPC_SERVER_INTERFACE 的 InterfaceId（GUID＋主／次版本，即 RPC_IF_ID）在 Length 之後。登錄表每個程序一份；
         // 沙箱內沒有可監聽的伺服器傳輸（UseProtseq 一律不支援），所以已登錄的介面不會收到呼叫，Listen 回 RPC_S_NO_PROTSEQS_REGISTERED。
@@ -369,17 +386,28 @@ std::optional<std::uint32_t> WindowsServices::invoke_rpc_client(GuestState& stat
             std::erase_if(table,[&](const ServerInterface& e){return (!arg(0) || e.id==id) && (!arg(1) || e.type==type);});
             return done(table.size()==before && arg(1)?unknown_mgr_type:rpc_ok);
         }
-        if(name.starts_with("RpcServerUseProtseq")){
-            const auto protocol=read(arg(0));if(protocol.empty())return done(rpc_invalid_parameter);
+        if(name.starts_with("RpcServerUseProtseq") || name.starts_with("I_RpcServerUseProtseq")){
+            // RpcServerUseProtseq(Ep)(Ex)(Protseq, MaxCalls, [Endpoint,] SecurityDescriptor[, Policy])；If 版第三個引數是 IfSpec；
+            // I_RpcServerUseProtseq(Ep)2 的第一個引數是 NetworkAddress。RPC_POLICY｛Length, EndpointFlags, NICFlags｝。
+            const bool internal=name.starts_with("I_");
+            if(name.starts_with("RpcServerUseProtseqIf") && !arg(2))return done(rpc_invalid_parameter);
+            const auto policy_index=name.starts_with("RpcServerUseProtseqIfEx")?4U:name.starts_with("RpcServerUseProtseqEpEx")?4U:
+                name.starts_with("RpcServerUseProtseqEx")?3U:name.starts_with("I_RpcServerUseProtseqEp2")?5U:name.starts_with("I_RpcServerUseProtseq2")?4U:0U;
+            if(policy_index && arg(policy_index))memory.check(GuestAddress{arg(policy_index)},12,Access::Read);
+            const auto protocol=read(arg(internal?1:0));if(protocol.empty())return done(rpc_invalid_parameter);
             return done(find_protocol(protocol)?rpc_protseq_not_supported:rpc_invalid_protseq);
         }
         if(name=="RpcServerListen")return done(no_protseqs);
         if(name=="RpcMgmtStopServerListening"){if(arg(0) && !runtime_.rpc_bindings.contains(arg(0)))return done(rpc_invalid_binding);return done(rpc_not_listening);}
         if(name=="RpcServerInqBindings"){if(!arg(0))return done(rpc_invalid_parameter);memory.store(GuestAddress{arg(0)},bits,0);return done(no_bindings);}
         if(name.starts_with("RpcServerRegisterAuthInfo")){
-            // 只記錄可接受的驗證服務；沒有伺服器傳輸，因此不會用到。
+            // (ServerPrincName, AuthnSvc, GetKeyFn, Arg)：記錄可接受的驗證服務與主體名稱，供 RpcMgmtInqServerPrincName(NULL) 查詢；沒有伺服器傳輸，不會用來驗證呼叫。
             constexpr std::uint32_t services[]{0,9,10,14,16,0xffffffffU};
-            return done(std::find(std::begin(services),std::end(services),static_cast<std::uint32_t>(arg(1)))==std::end(services)?rpc_unknown_authn_service:rpc_ok);
+            const auto authn=static_cast<std::uint32_t>(arg(1));
+            if(std::find(std::begin(services),std::end(services),authn)==std::end(services))return done(rpc_unknown_authn_service);
+            auto principal=read(arg(0));auto& process=rpc_process_state();
+            const std::lock_guard lock(process.guard);process.settings[this].principals[authn==0xffffffffU?10U:authn]=std::move(principal);
+            return done(rpc_ok);
         }
         // ---- 端點對應器：沙箱內沒有 RpcSs 端點對應服務 ----
         if(name.starts_with("RpcEpRegister") || name=="RpcEpUnregister"){if(!arg(0) || !arg(1))return done(rpc_invalid_parameter);return done(ept_cant_perform);}
@@ -426,12 +454,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_rpc_client(GuestState& stat
             constexpr std::array<std::uint8_t,7> x86_offsets{0,4,8,12,16,20,24},x64_offsets{0,8,16,24,28,32,40};
             return arg(0)+(x86_?x86_offsets:x64_offsets)[field];
         };
-        if(name=="I_RpcGetBuffer" || name=="I_RpcFreeBuffer" || name=="I_RpcSendReceive" || name=="I_RpcSend" || name=="I_RpcNegotiateTransferSyntax"){
+        if(name=="I_RpcGetBuffer" || name=="I_RpcGetBufferWithObject" || name=="I_RpcFreeBuffer" || name=="I_RpcFreePipeBuffer" || name=="I_RpcSendReceive" ||
+           name=="I_RpcSend" || name=="I_RpcReceive" || name=="I_RpcNegotiateTransferSyntax"){
+            // I_RpcGetBufferWithObject 的物件 UUID 只影響伺服器端的管理員選擇；管道緩衝區與一般緩衝區同樣由客體 heap 配置。
             if(!arg(0))return done(rpc_invalid_parameter);
-            if(name=="I_RpcFreeBuffer"){const auto buffer=memory.load(GuestAddress{message_field(2)},bits);if(buffer)(void)free_heap(memory,buffer,state);memory.store(GuestAddress{message_field(2)},bits,0);return done(rpc_ok);}
+            if(name=="I_RpcFreeBuffer" || name=="I_RpcFreePipeBuffer"){const auto buffer=memory.load(GuestAddress{message_field(2)},bits);if(buffer)(void)free_heap(memory,buffer,state);memory.store(GuestAddress{message_field(2)},bits,0);return done(rpc_ok);}
             const auto found=runtime_.rpc_bindings.find(memory.load(GuestAddress{message_field(0)},bits));
             if(found==runtime_.rpc_bindings.end())return done(rpc_invalid_binding);
-            if(name=="I_RpcGetBuffer"){
+            if(name=="I_RpcGetBuffer" || name=="I_RpcGetBufferWithObject"){
                 const auto length=memory.load(GuestAddress{message_field(3)},32);const auto buffer=allocate_heap(memory,std::max<std::uint64_t>(length,1));
                 if(!buffer)return done(rpc_no_memory);memory.store(GuestAddress{message_field(2)},bits,buffer);return done(rpc_ok);
             }
@@ -448,6 +478,210 @@ std::optional<std::uint32_t> WindowsServices::invoke_rpc_client(GuestState& stat
             return done(runtime_.rpc_bindings.contains(arg(0))?rpc_wrong_kind_of_binding:rpc_invalid_binding);
         }
         if(name=="I_RpcGetCurrentCallHandle")return done(0); // 本執行緒沒有正在處理的伺服器呼叫
+        // ---- 執行階段其他入口：沙箱模型同上，沒有伺服器傳輸、可連線的遠端伺服器、名稱服務（locator）與 RpcSs 端點對應服務 ----
+        constexpr std::uint32_t no_protseqs_available=1719,no_entry_name=1735,unsupported_name_syntax=1737,name_service_unavailable=1762,
+            no_context_available=1765,internal_error=1766,insufficient_buffer=122;
+        const std::uint64_t pointer_mask=x86_?0xffffffffULL:~0ULL;
+        // 伺服器端呼叫內容的查詢：NULL 表示目前呼叫（本執行緒沒有），用戶端 binding 屬錯誤種類。
+        const auto server_side_only=[&](std::uint64_t binding)->std::uint32_t{
+            if(!binding)return rpc_no_call_active;return runtime_.rpc_bindings.contains(binding)?rpc_wrong_kind_of_binding:rpc_invalid_binding;};
+        const auto give_text=[&](std::uint64_t output,std::u16string_view text)->std::uint32_t{
+            const auto pointer=allocate_text(text);if(!pointer)return rpc_no_memory;memory.store(GuestAddress{output},bits,pointer);return rpc_ok;};
+        // RPC_SERVER_INTERFACE｛Length, InterfaceId, TransferSyntax, DispatchTable, RpcProtseqEndpointCount, RpcProtseqEndpoint, DefaultManagerEpv, InterpreterInfo, Flags｝。
+        const auto interface_field=[&](unsigned field)->unsigned{ // 0 端點數、1 端點陣列、2 DefaultManagerEpv
+            constexpr std::array<std::uint8_t,3> x86_offsets{48,52,56},x64_offsets{56,64,72};return (x86_?x86_offsets:x64_offsets)[field];};
+        const auto call_export=[&](std::string_view dll,std::string_view symbol,std::vector<std::uint64_t> arguments)->std::optional<std::uint32_t>{
+            start_callbacks(state,memory,{{resolve(dll,symbol).value,std::move(arguments)}},Continuation::Return,0);return std::nullopt;};
+        if(name=="RpcServerUseAllProtseqs" || name=="RpcServerUseAllProtseqsEx"){
+            if(name=="RpcServerUseAllProtseqsEx" && arg(2))memory.check(GuestAddress{arg(2)},12,Access::Read);
+            return done(no_protseqs_available); // RPC_S_NO_PROTSEQS：沒有可監聽的協定序列
+        }
+        if(name.starts_with("RpcServerUseAllProtseqsIf")){
+            // (MaxCalls, IfSpec, SecurityDescriptor[, Policy])：使用介面宣告的協定序列與端點（RPC_PROTSEQ_ENDPOINT｛RpcProtocolSequence, Endpoint｝，ANSI）。
+            if(!arg(1))return done(rpc_invalid_parameter);
+            if(name.ends_with("Ex") && arg(3))memory.check(GuestAddress{arg(3)},12,Access::Read);
+            const auto count=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(1)+interface_field(0)},32));
+            const auto list=memory.load(GuestAddress{arg(1)+interface_field(1)},bits);
+            if(!count)return done(no_protseqs_available);
+            if(!list || count>4096)return done(rpc_invalid_parameter);
+            for(std::uint32_t i=0;i<count;++i){
+                const auto protseq=memory.load(GuestAddress{list+i*2ULL*unit},bits);std::u16string text;
+                if(protseq)for(const auto c:read_ansi(memory,protseq,256))text.push_back(static_cast<unsigned char>(c));
+                if(text.empty() || !find_protocol(text))return done(rpc_invalid_protseq);
+            }
+            return done(no_protseqs_available);
+        }
+        if(name=="RpcServerInqIf"){
+            // (IfSpec, MgrTypeUuid, RPC_MGR_EPV** out)：登錄時 MgrEpv 為 NULL 表示使用介面的 DefaultManagerEpv。
+            if(!arg(0) || !arg(2))return done(rpc_invalid_parameter);
+            const auto id=read_id(arg(0));const auto type=read_type(arg(1));std::optional<std::uint64_t> epv;bool known=false;
+            {const std::lock_guard lock(server_guard);for(const auto& e:server_tables[this])if(e.id==id){known=true;if(e.type==type)epv=e.epv;}}
+            if(!epv)return done(known?unknown_mgr_type:unknown_if);
+            memory.store(GuestAddress{arg(2)},bits,*epv?*epv:memory.load(GuestAddress{arg(0)+interface_field(2)},bits));return done(rpc_ok);
+        }
+        if(name.starts_with("RpcServerInqDefaultPrincName")){
+            // (AuthnSvc, RPC_(W)STR* out)：NTLM／Negotiate／Kerberos 以目前帳戶的 SAM 相容名稱（電腦\使用者）作主體名稱。
+            if(!arg(1))return done(rpc_invalid_parameter);
+            const auto authn=static_cast<std::uint32_t>(arg(0));
+            if(authn!=9 && authn!=10 && authn!=16 && authn!=0xffffffffU)return done(rpc_unknown_authn_service);
+            GuestScratch scratch(*this,memory,state);const auto buffer=scratch.allocate(1026*2),length=scratch.allocate(4);
+            if(!buffer || !length)return done(rpc_no_memory);memory.store(GuestAddress{length},32,1025);
+            if(!(nested_service(state,memory,"secur32.dll","GetUserNameExW",{2,buffer,length})&0xffffffffULL))return done(internal_error); // NameSamCompatible
+            const auto principal=read_utf16_counted(memory,GuestAddress{buffer},static_cast<std::size_t>(std::min<std::uint64_t>(memory.load(GuestAddress{length},32),1025)));
+            return done(give_text(arg(1),principal));
+        }
+        if(name.starts_with("RpcMgmtInqServerPrincName")){
+            // (Binding, AuthnSvc, RPC_(W)STR* out)：NULL 為本程序伺服器以 RpcServerRegisterAuthInfo 登錄的主體名稱；遠端伺服器需要連線。
+            if(!arg(2))return done(rpc_invalid_parameter);
+            if(arg(0)){
+                const auto found=runtime_.rpc_bindings.find(arg(0));if(found==runtime_.rpc_bindings.end())return done(rpc_invalid_binding);
+                return done(found->second.endpoint.empty()?ept_not_registered:rpc_server_unavailable);
+            }
+            const auto authn=static_cast<std::uint32_t>(arg(1));std::optional<std::u16string> principal;
+            {auto& process=rpc_process_state();const std::lock_guard lock(process.guard);const auto& names=process.settings[this].principals;
+                if(const auto found=names.find(authn==0xffffffffU?10U:authn);found!=names.end())principal=found->second;}
+            if(!principal)return done(rpc_unknown_authn_service);
+            return done(give_text(arg(2),*principal));
+        }
+        if(name=="RpcMgmtInqDefaultProtectLevel"){
+            // (AuthnSvc, ULONG* out)：無驗證為 NONE，NTLM／Negotiate／Kerberos 的預設為 CONNECT，SCHANNEL 一律加密為 PKT_PRIVACY。
+            std::uint32_t level=0;
+            switch(static_cast<std::uint32_t>(arg(0))){
+            case 0:level=1;break;
+            case 9:case 10:case 16:case 0xffffffffU:level=2;break;
+            case 14:level=6;break;
+            default:return done(rpc_unknown_authn_service);
+            }
+            if(!arg(1))return done(rpc_invalid_parameter);memory.store(GuestAddress{arg(1)},32,level);return done(rpc_ok);
+        }
+        // 端點對應器查詢：RpcMgmtEpEltInqBegin 在沙箱內一律失敗（沒有 RpcSs），不會產生有效的查詢內容 handle。
+        if(name.starts_with("RpcMgmtEpEltInqNext"))return done(rpc_invalid_parameter);
+        if(name=="RpcMgmtEpEltInqDone"){if(arg(0))memory.check(GuestAddress{arg(0)},unit,Access::Read);return done(rpc_invalid_parameter);}
+        if(name=="RpcMgmtEpUnregister"){
+            // (EpBinding, RPC_IF_ID*, Binding, ObjectUuid*)：與 RpcEpUnregister 相同沒有端點對應服務。
+            if(!arg(1) || !arg(2))return done(rpc_invalid_parameter);
+            if((arg(0) && !runtime_.rpc_bindings.contains(arg(0))) || !runtime_.rpc_bindings.contains(arg(2)))return done(rpc_invalid_binding);
+            memory.check(GuestAddress{arg(1)},20,Access::Read);return done(ept_cant_perform);
+        }
+        // 名稱服務：RPC_C_NS_SYNTAX_DEFAULT（0）與 RPC_C_NS_SYNTAX_DCE（3）。binding 的項目名稱只能由 I_RpcNsBindingSetEntryName 設定。
+        const auto name_syntax_ok=[](std::uint32_t syntax){return syntax==0 || syntax==3;};
+        if(name.starts_with("RpcNsBindingInqEntryName") || name.starts_with("I_RpcNsBindingSetEntryName")){
+            const auto found=runtime_.rpc_bindings.find(arg(0));if(found==runtime_.rpc_bindings.end())return done(rpc_invalid_binding);
+            if(!name_syntax_ok(static_cast<std::uint32_t>(arg(1))))return done(unsupported_name_syntax);
+            if(name.starts_with("I_")){found->second.entry_name=read(arg(2));return done(rpc_ok);}
+            // 不是由名稱服務項目取得的 binding：回空字串與 RPC_S_NO_ENTRY_NAME；EntryName 為 NULL 時不輸出。
+            if(arg(2))if(const auto error=give_text(arg(2),found->second.entry_name))return done(error);
+            return done(found->second.entry_name.empty()?no_entry_name:rpc_ok);
+        }
+        if(name=="I_RpcNsInterfaceExported" || name=="I_RpcNsInterfaceUnexported"){
+            if(!arg(2))return done(rpc_invalid_parameter);
+            return done(name_syntax_ok(static_cast<std::uint32_t>(arg(0)))?name_service_unavailable:unsupported_name_syntax);
+        }
+        // 取消：本執行緒沒有正在處理的伺服器呼叫。RpcTestCancel 與 Windows 相同以 ERROR_ACCESS_DENIED 表示「未取消」。
+        if(name=="RpcServerTestCancel")return done(arg(0)?rpc_invalid_binding:rpc_no_call_active);
+        if(name=="RpcTestCancel")return done(5);
+        if(name=="RpcServerYield")return call_export("kernel32.dll","SwitchToThread",{});
+        // 伺服器內容 handle 只存在於伺服器呼叫中；用戶端內容 handle 要有成功的呼叫才會建立（與 RpcSsDestroyClientContext 相同）。
+        if(name.starts_with("RpcSsContextLock"))return done(server_side_only(arg(0)));
+        if(name=="RpcSsGetContextBinding"){if(!arg(1))return done(rpc_invalid_parameter);memory.store(GuestAddress{arg(1)},bits,0);return done(6);}
+        if(name=="RpcUserFree"){if(arg(1))(void)free_heap(memory,arg(1),state);return done(0);} // (AsyncHandle, pBuffer)：與 I_RpcFree 相同的客體 heap
+        if(name=="RpcFreeAuthorizationContext"){
+            // (PVOID* pAuthzClientContext)：以 AuthzFreeContext 釋放 RpcGetAuthorizationContextForClient 取得的內容並清為 NULL。
+            if(!arg(0))return done(rpc_invalid_parameter);
+            if(const auto context=memory.load(GuestAddress{arg(0)},bits))
+                if(!(nested_service(state,memory,"authz.dll","AuthzFreeContext",{context})&0xffffffffULL))return done(static_cast<std::uint32_t>(last_error_));
+            memory.store(GuestAddress{arg(0)},bits,0);return done(rpc_ok);
+        }
+        if(name.starts_with("RpcCertGeneratePrincipalName")){
+            // (PCCERT_CONTEXT, Flags, RPC_(W)STR* out)：msstd 形式為 msstd:電子郵件名稱（含 @ 時），否則 msstd:一般名稱（CN）；RPC_C_FULL_CERT_CHAIN（1）
+            // 產生 fullsic 形式 fullsic:\<\簽發者\主體>（RFC 1779 名稱）。名稱中的反斜線加倍。限制：fullsic 不建立憑證鏈，只含憑證本身的簽發者與主體。
+            if(!arg(0) || !arg(2) || (static_cast<std::uint32_t>(arg(1))&~1U))return done(rpc_invalid_parameter);
+            memory.store(GuestAddress{arg(2)},bits,0);
+            GuestScratch scratch(*this,memory,state);const auto buffer=scratch.allocate(2048*2),oid=scratch.allocate(8);if(!buffer || !oid)return done(rpc_no_memory);
+            const auto escaped=[](std::u16string_view text){std::u16string out;for(const auto c:text){out.push_back(c);if(c==u'\\')out.push_back(c);}return out;};
+            const auto text_of=[&](std::uint64_t count){return count>1?read_utf16_counted(memory,GuestAddress{buffer},static_cast<std::size_t>(std::min<std::uint64_t>(count-1,2047))):std::u16string{};};
+            std::u16string principal;
+            if(static_cast<std::uint32_t>(arg(1))&1U){
+                const auto info=memory.load(GuestAddress{arg(0)+3*unit},bits);if(!info)return done(rpc_invalid_parameter); // CERT_CONTEXT.pCertInfo
+                std::u16string chain;
+                for(const auto offset:{x86_?24U:48U,x86_?48U:80U}){ // CERT_INFO 的 Issuer 與 Subject（CERT_NAME_BLOB）
+                    const auto text=text_of(nested_service(state,memory,"crypt32.dll","CertNameToStrW",{1,info+offset,3,buffer,2048})&0xffffffffULL); // X509_ASN_ENCODING、CERT_X500_NAME_STR
+                    if(text.empty())return done(rpc_invalid_parameter);
+                    chain+=u'\\';chain+=escaped(text);
+                }
+                principal=u"fullsic:\\<"+chain+u">";
+            }else{
+                auto value=text_of(nested_service(state,memory,"crypt32.dll","CertGetNameStringW",{arg(0),1,0,0,buffer,2048})&0xffffffffULL); // CERT_NAME_EMAIL_TYPE
+                if(value.find(u'@')==value.npos){
+                    memory.write(GuestAddress{oid},std::vector<std::uint8_t>{'2','.','5','.','4','.','3',0}); // szOID_COMMON_NAME
+                    value=text_of(nested_service(state,memory,"crypt32.dll","CertGetNameStringW",{arg(0),3,0,oid,buffer,2048})&0xffffffffULL); // CERT_NAME_ATTR_TYPE
+                }
+                if(value.empty())return done(rpc_invalid_parameter);
+                principal=u"msstd:"+escaped(value);
+            }
+            return done(give_text(arg(2),principal));
+        }
+        // I_RPC_MUTEX：第一次要求時才建立的遞迴互斥（程序內序列化建立，兩個執行緒不會各建一個），要求時無限期等待。
+        if(name=="I_RpcRequestMutex"){
+            if(!arg(0))return done(0);
+            std::uint64_t mutex=0;
+            {auto& process=rpc_process_state();const std::lock_guard lock(process.guard);mutex=memory.load(GuestAddress{arg(0)},bits);
+                if(!mutex){mutex=nested_service(state,memory,"kernel32.dll","CreateMutexW",{0,0,0})&pointer_mask;if(mutex)memory.store(GuestAddress{arg(0)},bits,mutex);}}
+            if(!mutex)return call_export("kernel32.dll","RaiseException",{rpc_no_memory,1,0,0});
+            return call_export("kernel32.dll","WaitForSingleObject",{mutex,0xffffffffULL});
+        }
+        if(name=="I_RpcClearMutex"){if(arg(0))(void)nested_service(state,memory,"kernel32.dll","ReleaseMutex",{arg(0)});return done(0);}
+        if(name=="I_RpcDeleteMutex"){if(arg(0))(void)nested_service(state,memory,"kernel32.dll","CloseHandle",{arg(0)});return done(0);}
+        if(name=="I_RpcPauseExecution")return call_export("kernel32.dll","Sleep",{static_cast<std::uint32_t>(arg(0))});
+        if(name=="I_RpcGetExtendedError")return done(static_cast<std::uint32_t>(last_error_));
+        if(name=="I_RpcReallocPipeBuffer"){
+            // (RPC_MESSAGE*, NewSize)：保留舊內容（取兩者較短者），更新 Buffer 與 BufferLength。
+            if(!arg(0))return done(rpc_invalid_parameter);
+            const auto size=static_cast<std::uint32_t>(arg(1));const auto old=memory.load(GuestAddress{message_field(2)},bits);
+            const auto length=static_cast<std::uint32_t>(memory.load(GuestAddress{message_field(3)},32));
+            std::vector<std::uint8_t> kept(old?std::min(size,length):0U);if(!kept.empty())memory.read(GuestAddress{old},kept);
+            const auto buffer=allocate_heap(memory,std::max<std::uint32_t>(size,1));if(!buffer)return done(rpc_no_memory);
+            if(!kept.empty())memory.write(GuestAddress{buffer},kept);if(old)(void)free_heap(memory,old,state);
+            memory.store(GuestAddress{message_field(2)},bits,buffer);memory.store(GuestAddress{message_field(3)},32,size);return done(rpc_ok);
+        }
+        if(name=="I_RpcBindingInqConnId"){if(!arg(0))return done(rpc_invalid_binding);return done(server_side_only(arg(0)));} // (Binding, ConnId**, pfFirstCall*)：伺服器 binding
+        if(name=="I_RpcBindingIsClientLocal"){if(!arg(1))return done(rpc_invalid_parameter);return done(server_side_only(arg(0)));}
+        if(name=="I_RpcServerInqLocalConnAddress")return done(server_side_only(arg(0))); // (Binding, Buffer, BufferSize*, AddressFormat*)
+        if(name=="I_RpcBindingInqSecurityContext" || name=="I_RpcBindingInqWireIdForSnego" || name=="I_RpcBindingSetAsync"){
+            const auto found=runtime_.rpc_bindings.find(arg(0));if(found==runtime_.rpc_bindings.end())return done(rpc_invalid_binding);
+            if(name=="I_RpcBindingSetAsync"){found->second.settings[0x10000U]=arg(1);found->second.settings[0x10001U]=static_cast<std::uint32_t>(arg(2));return done(rpc_ok);} // 已淘汰的阻塞回呼
+            if(name=="I_RpcBindingInqSecurityContext" && arg(1))memory.store(GuestAddress{arg(1)},bits,0);
+            // 安全性內容在連線時才協商；沒有可連線的伺服器，所以已設定驗證的 binding 也沒有可用的內容。
+            return done(found->second.authenticated?no_context_available:rpc_no_auth);
+        }
+        if(name=="I_RpcConnectionSetSockBuffSize" || name=="I_RpcConnectionInqSockBuffSize"){
+            if(name=="I_RpcConnectionInqSockBuffSize" && (!arg(0) || !arg(1)))return done(rpc_invalid_parameter);
+            auto& process=rpc_process_state();const std::lock_guard lock(process.guard);auto& settings=process.settings[this];
+            if(name=="I_RpcConnectionSetSockBuffSize"){settings.receive_buffer=static_cast<std::uint32_t>(arg(0));settings.send_buffer=static_cast<std::uint32_t>(arg(1));return done(rpc_ok);}
+            memory.store(GuestAddress{arg(0)},32,settings.receive_buffer);memory.store(GuestAddress{arg(1)},32,settings.send_buffer);return done(rpc_ok); // 0 表示使用作業系統預設值
+        }
+        if(name=="I_RpcIfInqTransferSyntaxes"){
+            // (RpcIfHandle, RPC_TRANSFER_SYNTAX*, TransferSyntaxSize, Count*)：介面描述的 TransferSyntax（InterfaceId 之後）。限制：不列出多重語法介面的 NDR64。
+            if(!arg(0) || !arg(3))return done(rpc_invalid_parameter);
+            memory.store(GuestAddress{arg(3)},32,1);
+            if(!arg(1) || !static_cast<std::uint32_t>(arg(2)))return done(insufficient_buffer);
+            std::vector<std::uint8_t> syntax(20);memory.read(GuestAddress{arg(0)+24},syntax);memory.write(GuestAddress{arg(1)},syntax);return done(rpc_ok);
+        }
+        if(name=="I_RpcProxyNewConnection")return done(arg(1) && arg(2)?rpc_server_unavailable:rpc_invalid_parameter); // RPC over HTTP 代理：無法連線到後端 RPC 伺服器
+        if(name=="I_RpcServerInqAddressChangeFn" || name=="I_RpcServerSetAddressChangeFn" || name=="I_RpcServerRegisterForwardFunction" || name=="I_RpcTurnOnEEInfoPropagation"){
+            auto& process=rpc_process_state();const std::lock_guard lock(process.guard);auto& settings=process.settings[this];
+            if(name=="I_RpcServerInqAddressChangeFn")return done(settings.address_change);
+            if(name=="I_RpcServerSetAddressChangeFn")settings.address_change=arg(0);
+            else if(name=="I_RpcServerRegisterForwardFunction")settings.forward=arg(0);
+            else settings.ee_propagation=true;
+            return done(rpc_ok);
+        }
+        if(name=="I_RpcServerInqTransportType"){if(!arg(0))return done(rpc_invalid_parameter);memory.store(GuestAddress{arg(0)},32,0);return done(rpc_ok);} // 沒有已註冊的協定序列
+        if(name=="I_RpcServerStartListening")return done(no_protseqs); // 與 RpcServerListen 相同
+        if(name=="I_RpcServerStopListening")return done(rpc_not_listening);
+        if(name=="I_RpcSsDontSerializeContext")return done(0); // void：與 RpcSsDontSerializeContext 相同，沒有伺服器內容 handle 需要序列化
+        if(name=="I_RpcWindowProc") // (hWnd, Message, wParam, lParam)：訊息式 RPC 的隱藏視窗程序，沒有訊息式傳輸，交給預設處理
+            return call_export("user32.dll","DefWindowProcW",{arg(0),static_cast<std::uint32_t>(arg(1)),arg(2),arg(3)});
         // ---- 通訊協定塔（DCE 端點對應器格式）----
         // twr_t｛tower_length, octets｝；octets＝樓層數（16 位元小端）＋各樓層｛左側長度、左側、右側長度、右側｝。
         // 第 1、2 層是介面與傳輸語法（0x0d＋UUID＋主版本｜次版本），第 3 層是 RPC 協定（連線 0x0b／非連線 0x0a，次版本 0），
@@ -460,7 +694,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_rpc_client(GuestState& stat
             if(!arg(0) || !arg(1) || !arg(2) || !arg(5))return done(rpc_invalid_parameter);memory.store(GuestAddress{arg(5)},bits,0);
             const auto protseq=read_ansi(memory,arg(2),256),endpoint=arg(3)?read_ansi(memory,arg(3),1024):std::string{},address=arg(4)?read_ansi(memory,arg(4),1024):std::string{};
             const TowerKind* kind=nullptr;for(const auto& k:tower_kinds)if(k.protseq==protseq)kind=&k;
-            if(!kind)return done(find_protocol(utf8_to_utf16(protseq))?rpc_protseq_not_supported:rpc_invalid_protseq);
+            if(!kind)return done(find_protocol(ansi_to_utf16_lossy(protseq))?rpc_protseq_not_supported:rpc_invalid_protseq);
             std::vector<std::uint8_t> octets{5,0};
             const auto floor=[&](std::span<const std::uint8_t> lhs,std::span<const std::uint8_t> rhs){
                 octets.push_back(static_cast<std::uint8_t>(lhs.size()));octets.push_back(static_cast<std::uint8_t>(lhs.size()>>8));octets.insert(octets.end(),lhs.begin(),lhs.end());
@@ -524,6 +758,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_rpc_client(GuestState& stat
         }
     }catch(const MemoryFault&){return done(rpc_invalid_parameter);}
     catch(const SddlError&){return done(rpc_invalid_string_uuid);}
+    catch(const std::invalid_argument&){return done(rpc_invalid_parameter);} // 字串超過上限或無法轉換（RPC_S_INVALID_ARG）
     throw HostCallFault("未知的 RPC 用戶端服務");
 }
 // NdrClientCall2／3：解析 Oicf 程序標頭取得 binding handle（明確參數或 MIDL_STUB_DESC 的隱含 handle）。沙箱內沒有 RPC 伺服器，

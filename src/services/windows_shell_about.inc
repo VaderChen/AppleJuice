@@ -4,7 +4,8 @@
 // - OpenAs_RunDLL：rundll32 入口，命令列即檔案路徑，轉呼叫既有的 SHOpenWithDialog（OAIF_ALLOW_REGISTRATION｜OAIF_REGISTER_EXT｜OAIF_EXEC）。
 // - SHGetSetSettings：與 SHGetSettings 相同的來源（Explorer\Advanced 的 DWORD 與 Explorer\ShellState 二進位），設定時寫回同一處。
 // - ReadCabinetState：HKCU\...\Explorer\CabinetState 的 Settings 二進位；沒有值時填入預設。
-if(service.symbol.starts_with("ShellAbout") || service.symbol.starts_with("OpenAs_RunDLL") || service.symbol=="SHGetSettings" || service.symbol=="SHGetSetSettings" || service.symbol=="ReadCabinetState" ||
+// - WriteCabinetState：把 CABINETSTATE（12 位元組）寫回同一個值，ReadCabinetState 之後讀回相同內容。
+if(service.symbol.starts_with("ShellAbout") || service.symbol.starts_with("OpenAs_RunDLL") || service.symbol=="SHGetSettings" || service.symbol=="SHGetSetSettings" || service.symbol=="ReadCabinetState" || service.symbol=="WriteCabinetState" ||
    service.family=="internal-shell-about"){
     const std::uint64_t current_user=x86_?0x80000001U:0xffffffff80000001ULL,local_machine=x86_?0x80000002U:0xffffffff80000002ULL;
     if(service.family=="internal-shell-about")
@@ -99,6 +100,16 @@ if(service.symbol.starts_with("ShellAbout") || service.symbol.starts_with("OpenA
         std::vector<std::uint8_t> cabinet{12,0,2,0,0x0a,0x01,0,0,0x60,0,0,0};
         if(const auto stored=read_value(std::u16string(explorer)+u"\\CabinetState",u"Settings",0x08,64);stored && stored->size()>=12 && (*stored)[0]==12)cabinet.assign(stored->begin(),stored->begin()+12);
         memory.write(GuestAddress{call(0)},std::span(cabinet).first(copy));return done(1);
+    }
+    if(service.symbol=="WriteCabinetState"){
+        // (CABINETSTATE* pcs)：以 sizeof(CABINETSTATE)＝12 位元組寫入（REG_BINARY），內容照呼叫端提供的保存；成功回 TRUE。
+        if(!call(0))return done(0);
+        std::vector<std::uint8_t> cabinet(12);memory.read(GuestAddress{call(0)},cabinet);
+        const auto data=scratch.allocate(cabinet.size());if(!data)return done(0);memory.write(GuestAddress{data},cabinet);
+        const auto status=static_cast<std::uint32_t>(nested_service(state,memory,"advapi32.dll","RegSetKeyValueW",
+            {current_user,key_of(std::u16string(explorer)+u"\\CabinetState"),key_of(u"Settings"),3,data,cabinet.size()}));
+        if(status){last_error_=status;return done(0);}
+        return done(1);
     }
     // SHGetSetSettings(LPSHELLSTATE, DWORD dwMask, BOOL bSet)：SHELLSTATE 32 位元組；第一組旗標在 0、lParamSort 在 12、iSortDirection 在 16、第二組旗標在 28。
     // ShellState 二進位為 {cbSize＝0x24, SHELLSTATE}；沒有值時 fDoubleClickInWebView 開啟、fStartPanelOn 開啟。

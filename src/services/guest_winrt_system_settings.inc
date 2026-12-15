@@ -378,12 +378,13 @@ static void destroy_action(Object *o) {
     if (a->completed)
         IAsyncActionCompletedHandler_Release(a->completed);
 }
+/* 觸發 Completed 後不再保留處理常式（assigned 仍為 TRUE，不能重新指派）：處理常式常捕捉作業本身或其擁有者，
+   而作業可能被長期持有（例如 DispatcherQueue 的 ShutdownQueueAsync），保留會形成循環引用。 */
 static void action_fire(Action *a) {
     AcquireSRWLockExclusive(&a->lock);
     a->fired = TRUE;
-    IAsyncActionCompletedHandler *handler = a->completed;
-    if (handler)
-        IAsyncActionCompletedHandler_AddRef(handler);
+    IAsyncActionCompletedHandler *handler = a->completed; /* 取走作業持有的引用 */
+    a->completed = NULL;
     AsyncStatus status = a->status;
     ReleaseSRWLockExclusive(&a->lock);
     if (handler) {
@@ -432,12 +433,15 @@ static HRESULT STDMETHODCALLTYPE action_put_completed(IAsyncAction *s, IAsyncAct
     if (SUCCEEDED(hr)) {
         a->assigned = TRUE;
         IAsyncActionCompletedHandler_AddRef(handler);
-        a->completed = handler;
-        fire = a->fired; /* 已完成的作業在指定處理常式時立即通知。 */
+        fire = a->fired; /* 已完成的作業在指定處理常式時立即通知，之後不保留處理常式。 */
+        if (!fire)
+            a->completed = handler;
     }
     ReleaseSRWLockExclusive(&a->lock);
-    if (fire)
+    if (fire) {
         IAsyncActionCompletedHandler_Invoke(handler, s, status);
+        IAsyncActionCompletedHandler_Release(handler);
+    }
     return hr;
 }
 static HRESULT STDMETHODCALLTYPE action_get_completed(IAsyncAction *s, IAsyncActionCompletedHandler **out) {

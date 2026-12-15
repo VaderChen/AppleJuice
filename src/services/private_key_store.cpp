@@ -118,6 +118,9 @@ std::uint32_t private_key_store_list(const PrivateKeyStoreContext& context,std::
         std::sort(result.begin(),result.end());output=std::move(result);
     });if(status==missing){output.clear();return 0;}return status;
 }
+std::uint32_t private_key_store_directory(const PrivateKeyStoreContext& context,std::uint32_t type,bool machine,std::string& path){
+    return attempt([&]{path=directory(context,type,machine,context.files.writable());});
+}
 std::uint32_t private_key_store_security(const PrivateKeyStoreContext& context,std::uint32_t type,const std::string& name,bool machine,std::uint32_t access,const std::function<std::uint32_t(const HostFile&)>& operation){
     return attempt([&]{const auto parent=directory(context,type,machine,false),path=parent+"/"+filename(name);Lock lock(context,parent,machine);
         const auto info=context.files.information(path);check(info.error);require(!(info.metadata.attributes&0x410U) && info.metadata.links==1,5);

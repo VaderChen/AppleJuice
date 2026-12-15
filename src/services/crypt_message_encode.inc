@@ -10,7 +10,8 @@ if(symbol=="CryptMsgOpenToEncode" || symbol=="CryptMsgControl" || symbol=="Crypt
    symbol=="CryptMsgEncodeAndSignCTL" || symbol.starts_with("CryptMsgCountersign") ||
    symbol.starts_with("CryptMsgVerifyCountersignatureEncoded") || encoder_message() || symbol=="CryptSignMessage" || symbol=="CryptVerifyMessageSignature" ||
    symbol=="CryptVerifyDetachedMessageSignature" || symbol=="CryptGetMessageSignerCount" || symbol=="CryptGetMessageCertificates" || symbol=="CryptMsgGetAndVerifySigner" ||
-   symbol=="CryptHashMessage" || symbol=="CryptVerifyMessageHash" || symbol=="CryptVerifyDetachedMessageHash" || symbol=="CryptEncryptMessage" || symbol=="CryptDecryptMessage"){
+   symbol=="CryptHashMessage" || symbol=="CryptVerifyMessageHash" || symbol=="CryptVerifyDetachedMessageHash" || symbol=="CryptEncryptMessage" || symbol=="CryptDecryptMessage" ||
+   symbol=="CryptSignMessageWithKey" || symbol=="CryptVerifyMessageSignatureWithKey" || symbol=="CryptMsgCalculateEncodedLength"){
     const auto load=[&](std::uint64_t at){return memory.load(GuestAddress{at},bits);};
     const auto load32=[&](std::uint64_t at)->std::uint64_t{return static_cast<std::uint32_t>(memory.load(GuestAddress{at},32));};
     const auto bytes_at=[&](std::uint64_t pointer,std::uint64_t size){if(size>output_limit)throw CertificateError{8};if(size && !pointer)throw CertificateError{87};std::vector<std::uint8_t> out(static_cast<std::size_t>(size));if(size)memory.read(GuestAddress{pointer},out);return out;};
@@ -114,18 +115,37 @@ if(symbol=="CryptMsgOpenToEncode" || symbol=="CryptMsgControl" || symbol=="Crypt
     };
     if(symbol=="CryptMsgOpenToEncode"){
         // (dwMsgEncodingType, dwFlags, dwMsgType, pvMsgEncodeInfo, pszInnerContentObjID, pStreamInfo)
-        if((u32(0)&0xffff0000U)!=0x10000U || (u32(1)&~0x8004U) || arg(5))throw CertificateError{50};
-        const auto oid=arg(4)?read_ansi(memory,arg(4),128):"1.2.840.113549.1.7.1";
-        const bool ctl=oid==ctl_content_oid;
-        if((!ctl && oid!="1.2.840.113549.1.7.1") || (ctl && u32(2)!=2) || (!ctl && (u32(1)&0x8000U)))
+        // 非 data 的內層（CTL、Authenticode 的 SPC_INDIRECT_DATA 等）只用於 SIGNED，內容以單一 DER 值置於 [0]（PKCS #7 v1.5）；
+        // CMSG_CMS_ENCAPSULATED_CONTENT_FLAG（0x40）把非 data 內容包成 OCTET STRING（CMS 版本 3）。0x8000 是 CMSG_CRYPT_RELEASE_CONTEXT_FLAG：
+        // encode info 中的 hCryptProv 在最後一次 CryptMsgUpdate 時釋放（開啟失敗不釋放；未完成就關閉時於 CryptMsgClose 釋放）。
+        // 內層 OID 依 OpenSSL 的 NID 判斷並正規化：data 的各種寫法一律走 Data；其他 PKCS #7 型別（signed、enveloped 等）在 OpenSSL 的
+        // ContentInfo 中不是單一 DER 值，不支援作為內層（ERROR_NOT_SUPPORTED）。
+        if((u32(0)&0xffff0000U)!=0x10000U || (u32(1)&~0x8044U) || arg(5))throw CertificateError{50};
+        const auto oid_text=arg(4)?read_ansi(memory,arg(4),128):std::string("1.2.840.113549.1.7.1");
+        std::unique_ptr<ASN1_OBJECT,decltype(&ASN1_OBJECT_free)> inner_object(OBJ_txt2obj(oid_text.c_str(),1),ASN1_OBJECT_free);
+        if(!inner_object){ERR_clear_error();throw CertificateError{0x80070057U};}
+        const int inner_nid=OBJ_obj2nid(inner_object.get());
+        if(inner_nid==NID_pkcs7_signed || inner_nid==NID_pkcs7_enveloped || inner_nid==NID_pkcs7_signedAndEnveloped || inner_nid==NID_pkcs7_digest || inner_nid==NID_pkcs7_encrypted)
             throw CertificateError{50};
+        const bool data=inner_nid==NID_pkcs7_data;
+        char canonical[129]{};const auto canonical_length=OBJ_obj2txt(canonical,sizeof(canonical),inner_object.get(),1);
+        if(canonical_length<=0 || canonical_length>=static_cast<int>(sizeof(canonical))){ERR_clear_error();throw CertificateError{0x80070057U};}
+        const auto oid=data?std::string("1.2.840.113549.1.7.1"):std::string(canonical,static_cast<std::size_t>(canonical_length));const bool ctl=oid==ctl_content_oid;
+        if(!data && u32(2)!=2)throw CertificateError{50};
         if(certs.messages.size()>=128)throw CertificateError{8};CryptMessage message;message.encoder=true;message.detached=(u32(1)&4U)!=0;message.type=u32(2);
-        if(ctl)message.signed_content=ctl_content_form((u32(1)&0x8000U)!=0);
+        if(!data){message.signed_content=ctl_content_form((u32(1)&0x40U)!=0);if(!ctl)message.inner_oid=oid;}
         if(message.type==2){
             read_signed_info(arg(3),message);
         }else if(message.type==5){
             const auto info=arg(3);if(!info)throw CertificateError{87};if(load32(info)<5*unit)throw CertificateError{0x80070057};message.hash_oid=digest_of(info+2*unit).first;
         }else if(message.type!=1)throw CertificateError{50};
+        if(u32(1)&0x8000U){
+            // 記下要在完成時釋放的提供者：SIGNED 為各 CMSG_SIGNER_ENCODE_INFO 的 hCryptProv／dwKeySpec，HASHED 為 CMSG_HASHED_ENCODE_INFO 的 hCryptProv。
+            if(message.type==2){
+                const auto info=arg(3);const auto count=load32(info+4),table=load(info+8);const auto stride=count?load32(table):0;
+                for(std::uint64_t i=0;i<count;++i){const auto entry=table+i*stride;if(const auto provider=load(entry+2*unit))message.release_providers.emplace_back(provider,load32(entry+3*unit));}
+            }else if(message.type==5){if(const auto provider=load(arg(3)+unit))message.release_providers.emplace_back(provider,0);}
+        }
         result=runtime_.allocate_wait_handle();certs.messages.emplace(result,std::move(message));
     }else if(auto* encoding_message=encoder_message()){
         if(symbol=="CryptMsgUpdate"){
@@ -140,8 +160,12 @@ if(symbol=="CryptMsgOpenToEncode" || symbol=="CryptMsgControl" || symbol=="Crypt
                 else{auto inputs=signing_keys(encoding_message->signers);
                     encoding_message->encoded=sign_pkcs7(encoding_message->content,encoding_message->detached,inputs,
                                                           encoding_message->certificates,encoding_message->crls,
-                                                          encoding_message->signed_content);}
+                                                          encoding_message->signed_content,false,encoding_message->inner_oid);}
                 encoding_message->finalized=true;
+                // CMSG_CRYPT_RELEASE_CONTEXT_FLAG：最後一次成功的 Update 釋放提供者。
+                for(const auto& [provider,spec]:std::exchange(encoding_message->release_providers,{}))
+                    (void)nested_service(state,memory,spec==0xffffffffU?"ncrypt.dll":"advapi32.dll",spec==0xffffffffU?"NCryptFreeObject":"CryptReleaseContext",
+                        spec==0xffffffffU?std::vector<std::uint64_t>{provider}:std::vector<std::uint64_t>{provider,0});
             }
             result=1;
         }else{
@@ -457,6 +481,84 @@ if(symbol=="CryptMsgOpenToEncode" || symbol=="CryptMsgControl" || symbol=="Crypt
             if(arg(4))memory.store(GuestAddress{arg(4)},bits,create_certificate(memory,*der));if(arg(5))memory.store(GuestAddress{arg(5)},32,static_cast<std::uint32_t>(index));result=1;
         }
         if(!result)throw CertificateError{last};
+    }else if(symbol=="CryptSignMessageWithKey"){
+        // (CRYPT_KEY_SIGN_MESSAGE_PARA*｛cbSize, dwMsgAndCertEncodingType, hCryptProv／hNCryptKey, dwKeySpec, HashAlgorithm, pvHashAuxInfo, PubKeyAlgorithm｝,
+        //  pbToBeSigned, cbToBeSigned, pbSignedBlob, pcbSignedBlob)：以 CSP（dwKeySpec 1／2）或 NCrypt（CERT_NCRYPT_KEY_SPEC）私鑰簽署，訊息不含憑證。
+        // 沒有簽署者憑證，SignerId 為佔位的簽發者與序號（CN=Dummy Signer、序號 0；引擎定義），由 CryptVerifyMessageSignatureWithKey 以公鑰驗章。
+        const auto para=arg(0);if(!para || !arg(4))throw CertificateError{87};if(load32(para)<8+6*unit)throw CertificateError{0x80070057};
+        message_encoding(static_cast<std::uint32_t>(load32(para+4)));const auto content=bytes_at(arg(1),u32(2));
+        const auto [oid,md]=digest_of(para+8+2*unit);(void)oid;const auto [der,private_key]=key_der(load(para+8),load32(para+8+unit));
+        static const std::vector<std::uint8_t> placeholder_issuer=[]{
+            static constexpr std::uint8_t common_name[]{0x06,0x03,0x55,0x04,0x03};static constexpr std::string_view text="Dummy Signer";
+            std::vector<std::uint8_t> attribute(std::begin(common_name),std::end(common_name));
+            const auto value=der_object(V_ASN1_PRINTABLESTRING,std::span(reinterpret_cast<const std::uint8_t*>(text.data()),text.size()));attribute.insert(attribute.end(),value.begin(),value.end());
+            const auto sequence=der_container(V_ASN1_SEQUENCE,attribute);const auto set=der_object(V_ASN1_SET,sequence,true);return der_container(V_ASN1_SEQUENCE,set);
+        }();
+        const auto none=attributes_at(0,0);std::vector<MessageSignerInput> inputs;inputs.push_back(make_signer(der,private_key,placeholder_issuer,std::vector<std::uint8_t>{0},md,none,none));
+        const bool ec=EVP_PKEY_is_a(inputs.front().key.get(),"EC");const auto signed_message=sign_pkcs7(content,false,inputs,{},{});
+        // ECDSA 簽章長度每次不同：只查大小時多預留，實際寫入時回報真實長度（與 CryptSignMessage 相同）。
+        output(signed_message,arg(3),arg(4),signed_message.size()+(ec?16:0));result=1;
+    }else if(symbol=="CryptVerifyMessageSignatureWithKey"){
+        // (CRYPT_KEY_VERIFY_MESSAGE_PARA*｛cbSize, dwMsgEncodingType, hCryptProv｝, pPublicKeyInfo, pbSignedBlob, cbSignedBlob, pbDecoded, pcbDecoded)：
+        // 以第一個簽署者與 pPublicKeyInfo 的公鑰驗章並取出內容；pPublicKeyInfo 為 NULL 時不驗章、只取出內容。
+        const auto para=arg(0);if(!para)throw CertificateError{87};if(load32(para)<8+unit)throw CertificateError{0x80070057};message_encoding(static_cast<std::uint32_t>(load32(para+4)));
+        const auto signed_blob=bytes_at(arg(2),u32(3));auto parsed=decode_message(signed_blob);if(!PKCS7_type_is_signed(parsed.get()))throw CertificateError{0x80091004};
+        const auto content=message_content(parsed.get());
+        if(arg(1)){auto key=public_key(arg(1));if(const auto error=verify_pkcs7_signer(parsed.get(),0,key.get(),content))throw CertificateError{error};}
+        output(content,arg(4),arg(5),content.size());result=1;
+    }else if(symbol=="CryptMsgCalculateEncodedLength"){
+        // (dwMsgEncodingType, dwFlags, dwMsgType, pvMsgEncodeInfo, pszInnerContentObjID, cbData) → 編碼後的最大長度（失敗回 0）。
+        // 沿用 CryptMsgOpenToEncode／CryptMsgUpdate 以空內容實際編碼一次，再依內容 OCTET STRING 所在的巢狀 TLV 精確加上 cbData 與各層長度欄位的增量；
+        // 分離簽章（CMSG_DETACHED_FLAG）不含內容。ECDSA 簽章長度不固定，多加 16 位元組上限。限制：支援的訊息型別與 CryptMsgOpenToEncode 相同（DATA、SIGNED、HASHED）。
+        const auto type=u32(2),flags=u32(1);const std::uint64_t extra=u32(5);
+        if(type!=1 && type!=2 && type!=5)throw CertificateError{0x80091004}; // CRYPT_E_INVALID_MSG_TYPE
+        if(flags&8U)throw CertificateError{0x80070057}; // CMSG_DETACHED_FLAG 以外不接受串流長度未定的編碼
+        GuestScratch scratch(*this,memory,state);const auto size_slot=scratch.allocate(8);if(!size_slot)throw CertificateError{8};
+        // CMSG_BARE_CONTENT_FLAG、CMSG_CONTENTS_OCTETS_FLAG、CMSG_CMS_ENCAPSULATED_CONTENT_FLAG 只影響長度計算或外層，由本函式處理；
+        // OpenToEncode 只收 CMSG_DETACHED_FLAG 與 0x40（決定外層形式）。0x8000（CMSG_CRYPT_RELEASE_CONTEXT_FLAG）不傳入，長度計算不得釋放呼叫端的提供者。
+        // SIGNED 的非 data 內層不接受空內容，以空 SEQUENCE（30 00）作為佔位內容；佔位只會讓結果多估，回傳值仍是上限。
+        bool non_data=false;
+        if(type==2 && arg(4)){
+            const auto text=read_ansi(memory,arg(4),128);std::unique_ptr<ASN1_OBJECT,decltype(&ASN1_OBJECT_free)> object(OBJ_txt2obj(text.c_str(),1),ASN1_OBJECT_free);
+            non_data=object && OBJ_obj2nid(object.get())!=NID_pkcs7_data;ERR_clear_error();
+        }
+        std::uint64_t placeholder=0;
+        if(non_data){placeholder=scratch.allocate(2);if(!placeholder)throw CertificateError{8};memory.store(GuestAddress{placeholder},16,0x0030);}
+        auto handle=nested_service(state,memory,"crypt32.dll","CryptMsgOpenToEncode",{u32(0),flags&0x44U,type,arg(3),arg(4),0});if(x86_)handle&=UINT32_MAX;
+        if(!handle)throw CertificateError{last_error_?last_error_:0x80070057U};
+        std::vector<std::uint8_t> encoded_message;std::uint32_t failure=0;
+        try{
+            if(!(nested_service(state,memory,"crypt32.dll","CryptMsgUpdate",{handle,placeholder,non_data?2U:0U,1})&UINT32_MAX))throw CertificateError{last_error_?last_error_:0x80070057U};
+            const std::uint64_t parameter=(flags&1U)?3:2; // CMSG_BARE_CONTENT_FLAG 時取內層內容
+            memory.store(GuestAddress{size_slot},32,0);
+            if(!(nested_service(state,memory,"crypt32.dll","CryptMsgGetParam",{handle,parameter,0,0,size_slot})&UINT32_MAX))throw CertificateError{last_error_?last_error_:0x80070057U};
+            const auto size=static_cast<std::uint32_t>(memory.load(GuestAddress{size_slot},32));const auto buffer=scratch.allocate(std::max<std::uint32_t>(size,1));if(!buffer)throw CertificateError{8};
+            if(!(nested_service(state,memory,"crypt32.dll","CryptMsgGetParam",{handle,parameter,0,buffer,size_slot})&UINT32_MAX))throw CertificateError{last_error_?last_error_:0x80070057U};
+            encoded_message.resize(static_cast<std::uint32_t>(memory.load(GuestAddress{size_slot},32)));if(!encoded_message.empty())memory.read(GuestAddress{buffer},encoded_message);
+        }catch(const CertificateError& error){failure=error.code;}
+        (void)nested_service(state,memory,"crypt32.dll","CryptMsgClose",{handle});if(failure)throw CertificateError{failure};
+        // 由外而內的 TLV 路徑：每層記下（標頭長度, 內容長度），找到內容 OCTET STRING 後由內而外加上增量。
+        const auto length_bytes=[](std::uint64_t length)->std::uint64_t{if(length<0x80)return 1;std::uint64_t n=1;while(length){++n;length>>=8;}return n;};
+        std::vector<std::uint64_t> levels;bool located=false;
+        if(!(flags&4U)){
+            std::span<const std::uint8_t> cursor(encoded_message);
+            const auto enter=[&](std::size_t child)->bool{ // 進入目前 TLV 的第 child 個子項
+                auto item=catalog_codec::read(cursor);if(!item)return false;levels.push_back(item->value.size());auto inner=item->value;
+                for(std::size_t i=0;i<child;++i)if(!catalog_codec::read(inner))return false;cursor=inner;return true;};
+            const auto octets=[&]{const auto item=catalog_codec::read(cursor);if(!item || item->tag!=0x04)return false;levels.push_back(item->value.size());return true;};
+            const bool bare=(flags&1U)!=0;
+            if(type==1)located=bare?octets():enter(1) && enter(0) && octets();
+            else located=(bare || (enter(1) && enter(0))) && enter(2) && enter(1) && enter(0) && octets();
+        }
+        std::uint64_t total=encoded_message.size();
+        if(located){
+            std::uint64_t delta=extra;
+            for(auto level=levels.rbegin();level!=levels.rend();++level){const auto grown=*level+delta;delta+=length_bytes(grown)-length_bytes(*level);}
+            total+=delta;
+        }else if(!(flags&4U))total+=extra+6*5; // 結構不同時的上限：每層長度欄位最多再增加 5 位元組
+        if(type==2)total+=16;
+        if(total>UINT32_MAX)throw CertificateError{534};
+        result=total;
     }else{
         // CryptHashMessage(pHashPara, fDetachedHash, cToBeHashed, rgpbToBeHashed, rgcbToBeHashed, pbHashedBlob, pcbHashedBlob, pbComputedHash, pcbComputedHash)
         // CryptVerifyMessageHash(pHashPara, pbHashedBlob, cbHashedBlob, pbToBeHashed, pcbToBeHashed, pbComputedHash, pcbComputedHash)

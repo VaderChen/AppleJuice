@@ -177,6 +177,11 @@ public:
         std::erase_if(table.entries,[&](const auto& entry){return entry.owner==nonce_ && entry.native_pid==native_pid_ && entry.thread==thread;});
         if(stale || size!=table.entries.size())write(table);
     }
+    // 本程序（所有執行緒）登錄中的 cookie，供 DestroyRunningObjectTable 逐一撤銷。
+    std::vector<std::uint32_t> owned_cookies(){
+        Lock guard(lock_);auto table=read();if(prune(table))write(table);std::vector<std::uint32_t> out;
+        for(const auto& entry:table.entries)if(entry.owner==nonce_ && entry.native_pid==native_pid_)out.push_back(entry.cookie);return out;
+    }
     std::vector<Entry> snapshot(const Scope& scope){Lock guard(lock_);auto table=read();if(prune(table))write(table);std::erase_if(table.entries,[&](const auto& entry){return !detail::visible(entry,scope);});return std::move(table.entries);}
     std::optional<Entry> find(const Scope& scope,std::span<const std::uint8_t> comparison){auto entries=snapshot(scope);for(auto& entry:entries)if(std::equal(entry.comparison.begin(),entry.comparison.end(),comparison.begin(),comparison.end()))return std::move(entry);return std::nullopt;}
 };

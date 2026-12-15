@@ -80,7 +80,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_etw_controller(GuestState& 
                     if(count>13 || (count && !ptr))return finish(87);for(std::uint64_t i=0;i<count;++i)config.filters.push_back(filter(memory,ptr+i*16));}}
             if(!guid || !handle || code>(name=="EnableTraceEx2"?2U:1U))return finish(87);if(property&~0x10U)return finish(50);config.ignore_keyword_zero=(property&0x10U)!=0;
             const auto found=etw_sessions_.find(handle);const auto core=runtime_.traces.session(handle);if(found==etw_sessions_.end() || !core || !core->active)return finish(6);
-            if(!etw_session_access(found->second))return finish(5);etw::Guid id{};memory.read(GuestAddress{guid},id);
+            etw::Guid id{};memory.read(GuestAddress{guid},id);
+            // 控制工作階段沿用建立時的權限（TRACELOG_CREATE_REALTIME／ONDISK）；啟用或停用提供者另需提供者 GUID 的 TRACELOG_GUID_ENABLE。
+            if(!etw_session_access(found->second,(core->options.realtime?0x20U:0U)|(core->options.file?0x40U:0U)) || !etw_guid_access(id,0x80U))return finish(5);
             if(code==1 && std::find(found->second.disallowed.begin(),found->second.disallowed.end(),id)!=found->second.disallowed.end())return finish(5);
             if(code==1 && core->bindings.contains(id) && std::none_of(runtime_.event_providers.begin(),runtime_.event_providers.end(),[&](const auto& item){return item.second.id==id;}))return finish(1);
             const auto previous=runtime_.traces.notification_ids();const auto status=runtime_.traces.enable(handle,id,code,std::move(config));if(status!=etw::Status::Success)return finish(etw::win_error(status));
@@ -95,7 +97,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_etw_controller(GuestState& 
             // 陣列不足時寫回前 PropertyArrayCount 筆並回報 ERROR_MORE_DATA，LoggerCount 為全部數量。
             const auto count=static_cast<std::uint32_t>(arg(1));if(!arg(0) || !arg(2) || !count || count>64)return finish(87);memory.check(GuestAddress{arg(2)},4,Access::Write);
             std::vector<std::uint64_t> handles;
-            for(const auto& [handle,info]:etw_sessions_){const auto core=runtime_.traces.session(handle);if(core && core->active && etw_session_access(info))handles.push_back(handle);}
+            for(const auto& [handle,info]:etw_sessions_){const auto core=runtime_.traces.session(handle);if(core && core->active && etw_session_access(info,1U))handles.push_back(handle);}
             memory.store(GuestAddress{arg(2)},32,handles.size());
             for(std::size_t i=0;i<handles.size() && i<count;++i){
                 const auto at=memory.load(GuestAddress{arg(0)+i*shape.unit},static_cast<std::uint8_t>(shape.unit*8));Properties item(memory,at,x86_,wide);const auto& info=etw_sessions_.at(handles[i]);
@@ -151,20 +153,48 @@ std::optional<std::uint32_t> WindowsServices::invoke_etw_controller(GuestState& 
             memory.store(GuestAddress{arg(5)},32,bytes.size());if(bytes.size()>out_size)return finish(122);
             if(!bytes.empty()){if(!arg(3))return finish(87);memory.write(GuestAddress{arg(3)},bytes);}return finish(0);
         }
+        if(name=="TraceQueryInformation"){
+            // (SessionHandle, InformationClass, TraceInformation, InformationLength, ReturnLength)：
+            // TraceStackTracingInfo（3）：啟用堆疊追蹤的 CLASSIC_EVENT_ID 陣列；本引擎不做堆疊追蹤，作用中工作階段回傳 0 筆。
+            // TraceSampledProfileIntervalInfo（5）：TRACE_PROFILE_INTERVAL，依輸入的 Source 回傳 TraceSetInformation 設定的間隔（預設 10000，即 1 ms），不需工作階段。
+            // TraceVersionInfo（11）：TRACE_VERSION_INFO {EtwTraceProcessingVersion 2, Reserved 0}。TraceDisallowListQuery（14）：TraceSetDisallowList 設定的 GUID 陣列。
+            // TraceProviderBinaryTracking（18）：BOOLEAN。TraceMaxLoggersQuery（19）：可同時存在的工作階段上限。查詢工作階段需要 WMIGUID_QUERY。
+            // 緩衝區不足回報 ERROR_BAD_LENGTH，ReturnLength 寫回所需大小；系統旗標、PMC、群組等需要核心事件來源的類別回報 ERROR_NOT_SUPPORTED。
+            const auto handle=arg(0);const auto info_class=static_cast<std::uint32_t>(arg(1)),length=static_cast<std::uint32_t>(arg(3));
+            if(length && !arg(2))return finish(87);
+            std::vector<std::uint8_t> bytes;
+            const auto put32=[&](std::uint32_t value){for(unsigned i=0;i<4;++i)bytes.push_back(static_cast<std::uint8_t>(value>>(8*i)));};
+            if(info_class==5){
+                if(length<8){if(arg(4))memory.store(GuestAddress{arg(4)},32,8);return finish(24);}
+                const auto source=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(2)},32));const auto found=etw_profile_intervals_.find(source);
+                put32(source);put32(found==etw_profile_intervals_.end()?10000U:found->second);
+            }else if(info_class==11){put32(2);put32(0);}
+            else if(info_class==19)put32(static_cast<std::uint32_t>(etw::StateLimits{}.sessions));
+            else if(info_class==3 || info_class==14 || info_class==18){
+                const auto found=etw_sessions_.find(handle);const auto core=runtime_.traces.session(handle);if(found==etw_sessions_.end() || !core || !core->active)return finish(6);
+                if(!etw_session_access(found->second,1))return finish(5);
+                if(info_class==18)bytes.push_back(found->second.binary_tracking?1:0);
+                else if(info_class==14)for(const auto& guid:found->second.disallowed)bytes.insert(bytes.end(),guid.begin(),guid.end());
+            }else return finish(info_class<28?50U:87U);
+            if(arg(4))memory.store(GuestAddress{arg(4)},32,bytes.size());
+            if(length<bytes.size())return finish(24);
+            if(!bytes.empty())memory.write(GuestAddress{arg(2)},bytes);
+            return finish(0);
+        }
         if(name=="TraceSetInformation"){
             // (SessionHandle, InformationClass, TraceInformation, InformationLength)：
             // TraceSampledProfileIntervalInfo（5）：TRACE_PROFILE_INTERVAL {Source, Interval}，全系統設定（SessionHandle 可為 0），間隔 1221～10000000（100 ns）；
-            // TraceSetDisallowList（10）：GUID 陣列，清單內的提供者之後不能啟用到此工作階段，已啟用者立即停用；TraceProviderBinaryTracking（11）：BOOLEAN。
+            // TraceSetDisallowList（10）：GUID 陣列，清單內的提供者之後不能啟用到此工作階段，已啟用者立即停用；TraceProviderBinaryTracking（18）：BOOLEAN。
             // 其他類別（堆疊追蹤、系統旗標、PMC 等）需要本引擎沒有的核心事件來源，回報 ERROR_NOT_SUPPORTED。
             const auto handle=arg(0);const auto info_class=static_cast<std::uint32_t>(arg(1)),length=static_cast<std::uint32_t>(arg(3));
             if(info_class==5){
                 if(!arg(2) || length!=8)return finish(87);const auto source=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(2)},32)),interval=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(2)+4},32));
                 if(interval<1221 || interval>10000000)return finish(87);etw_profile_intervals_[source]=interval;return finish(0);
             }
-            if(info_class!=10 && info_class!=11)return finish(50);
+            if(info_class!=10 && info_class!=18)return finish(50);
             const auto found=etw_sessions_.find(handle);const auto core=runtime_.traces.session(handle);if(found==etw_sessions_.end() || !core || !core->active)return finish(6);
-            if(!etw_session_access(found->second))return finish(5);
-            if(info_class==11){if(!arg(2) || length!=1)return finish(87);found->second.binary_tracking=memory.load(GuestAddress{arg(2)},8)!=0;return finish(0);}
+            if(!etw_session_access(found->second,(core->options.realtime?0x20U:0U)|(core->options.file?0x40U:0U)))return finish(5);
+            if(info_class==18){if(!arg(2) || length!=1)return finish(87);found->second.binary_tracking=memory.load(GuestAddress{arg(2)},8)!=0;return finish(0);}
             if(length%16 || (length && !arg(2)) || length>16*1024)return finish(87);std::vector<etw::Guid> list(length/16);
             for(std::size_t i=0;i<list.size();++i)memory.read(GuestAddress{arg(2)+i*16},list[i]);
             for(const auto& guid:list)if(core->bindings.contains(guid)){const auto status=runtime_.traces.enable(handle,guid,0,{});if(status!=etw::Status::Success)return finish(etw::win_error(status));}
@@ -180,9 +210,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_etw_controller(GuestState& 
             etw::SessionOptions options;options.id=props.guid();options.realtime=(mode&0x100U)!=0;options.header.session_name=session_name;options.header.file_name=props.text(props.file_offset());
             if(!options.header.file_name.empty() && (mode&0x800U))options.header.file_name+=u"_"+utf8_to_utf16(std::to_string(process_id()));
             options.file=!options.header.file_name.empty();if(!options.file && !options.realtime)return finish(161);if(!options.file && (mode&1U))return finish(87);
-            EtwSessionInfo info;initialize_tokens();info.owner=token_user_sid_string(effective_token_id());info.private_logger=(mode&0x20000U)!=0;
-            if(!etw_session_access(info))return finish(5);if(mode&0x800U){const bool registered=std::any_of(runtime_.event_providers.begin(),runtime_.event_providers.end(),[&](const auto& item){return item.second.id==options.id;});if(!registered)return finish(87);}
-            if(options.id==etw::Guid{}){if(mode&0x800U)return finish(87);if(!random_bytes(options.id))return finish(8);options.id[7]=(options.id[7]&15U)|64U;options.id[8]=(options.id[8]&63U)|128U;}
+            EtwSessionInfo info;initialize_tokens();info.owner=token_user_sid_string(effective_token_id());info.private_logger=(mode&0x20000U)!=0;info.id=options.id;
+            if(!etw_session_access(info,(options.realtime?0x20U:0U)|(options.file?0x40U:0U)))return finish(5);if(mode&0x800U){const bool registered=std::any_of(runtime_.event_providers.begin(),runtime_.event_providers.end(),[&](const auto& item){return item.second.id==options.id;});if(!registered)return finish(87);}
+            if(options.id==etw::Guid{}){if(mode&0x800U)return finish(87);if(!random_bytes(options.id))return finish(8);options.id[7]=(options.id[7]&15U)|64U;options.id[8]=(options.id[8]&63U)|128U;}info.id=options.id;
             auto& header=options.header;const auto size=props.get(48);if(size>1024)return finish(50);header.buffer_size=std::max(4U,size?size:64U)*1024;
             header.clock=props.get(40)?props.get(40):1U;if(header.clock>3)return finish(87);header.mode=mode|(options.file?1U:0U);header.x86=x86_;header.pointer_size=shape.unit;
             header.processors=memory.processor_count();header.cpu_mhz=windows_processor_mhz;header.frequency=10000000;header.start_time=etw_timestamp(2,state);header.boot_time=runtime_.filetime_base;
@@ -197,7 +227,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_etw_controller(GuestState& 
         }
         if(!name.starts_with("ControlTrace") && !name.starts_with("StopTrace") && !name.starts_with("QueryTrace") && !name.starts_with("FlushTrace") && !name.starts_with("UpdateTrace"))throw HostCallFault("未知 ETW controller 入口");if(!arg(0) && !arg(1))return finish(87);
         const auto handle=arg(0)?arg(0):runtime_.traces.find_session(text(arg(1)));auto found=etw_sessions_.find(handle);const auto core=runtime_.traces.session(handle);
-        if(found==etw_sessions_.end() || !core || !core->active)return finish(4201);if(!etw_session_access(found->second))return finish(5);
+        if(found==etw_sessions_.end() || !core || !core->active)return finish(4201);
+        // 查詢需要 WMIGUID_QUERY；停止、清除與更新需要建立該類工作階段的權限（TRACELOG_CREATE_REALTIME／ONDISK）。
+        const bool querying=name.starts_with("QueryTrace") || (name.starts_with("ControlTrace") && !static_cast<std::uint32_t>(arg(3)));
+        if(!etw_session_access(found->second,querying?1U:(core->options.realtime?0x20U:0U)|(core->options.file?0x40U:0U)))return finish(5);
         const auto code=name.starts_with("StopTrace")?1U:name.starts_with("QueryTrace")?0U:name.starts_with("FlushTrace")?3U:name.starts_with("UpdateTrace")?2U:static_cast<std::uint32_t>(arg(3));if(code>3)return finish(code<=5?50U:87U);std::uint32_t error=0;
         if(code==2){auto options=core->options;auto info=found->second;const auto input_mode=props.get(64),timer=props.get(68),maximum=props.get(56);
             if(props.get(72))return finish(50);if(input_mode&~0x100U)return finish(87);

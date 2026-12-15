@@ -77,6 +77,7 @@
             // 裝置屬性寫入後，下一次盤點重新同步宿主 USB 節點。
             if(name.starts_with("SetupDiSetDeviceRegistryProperty"))configuration.usb_snapshot.reset();
 #include "windows_device_installation.inc"
+#include "windows_device_driver_install.inc"
             const auto found_set=configuration.sets.find(arg(0));if(found_set==configuration.sets.end())return failed(6);
             auto& info=found_set->second;
             if(name=="SetupDiDestroyDeviceInfoList"){

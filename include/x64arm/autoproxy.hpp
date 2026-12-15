@@ -43,6 +43,8 @@ public:
 };
 std::shared_ptr<NativeAutoProxy> start_native_autoproxy(AutoProxyInput);
 std::uint32_t reset_native_autoproxy(const std::string& directory,std::uint32_t flags);
+// 同步執行呼叫端提供的 PAC 指令碼（jsproxy 的自動代理 DLL 介面）；不下載、不快取。DIRECT 為 proxy=false 的項目。
+AutoProxyResult evaluate_autoproxy_script(const std::string& source,const std::string& target_url,const std::string& host);
 void close_native_autoproxy_session(const AutoProxyCacheScope&) noexcept;
 struct PendingAutoProxy {
     std::uint64_t session{};

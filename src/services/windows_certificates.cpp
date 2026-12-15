@@ -1,3 +1,4 @@
+#include "crypt_format_object.hpp"
 #include "ansi_codepage.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
@@ -35,6 +36,7 @@
 #include <filesystem>
 #include "idn_conversion.hpp"
 #include "legacy_crypto_catalog.hpp"
+#include "catalog_codec.hpp"
 namespace x64arm {
 namespace {
 using namespace certificate_detail;
@@ -204,15 +206,23 @@ SignedMessage decode_message(std::span<const std::uint8_t> bytes){
     const auto* cursor=bytes.data();SignedMessage message(d2i_PKCS7(nullptr,&cursor,static_cast<long>(bytes.size())),PKCS7_free);
     if(!message || !std::all_of(cursor,bytes.data()+bytes.size(),[](std::uint8_t value){return value==0;})){ERR_clear_error();throw CertificateError{0x8009310b};}
     if(!PKCS7_type_is_data(message.get()) && !PKCS7_type_is_signed(message.get()))throw CertificateError{50};
+    // ContentInfo 的 [0] content 在 ASN.1 是 OPTIONAL，OpenSSL 會解出 d.sign 為 NULL 的 SignedData；下游都假設 d.sign 存在，當作損壞的編碼拒絕。
+    if(PKCS7_type_is_signed(message.get()) && !message->d.sign)throw CertificateError{0x8009310b};
     return message;
 }
 std::vector<std::uint8_t> message_content(PKCS7* message){
-    auto* inner=PKCS7_type_is_signed(message)?message->d.sign->contents:message;
+    auto* inner=PKCS7_type_is_signed(message)?(message->d.sign?message->d.sign->contents:nullptr):message;
     if(!inner)return {};
     if(PKCS7_type_is_data(inner)){if(!inner->d.data)return {};const auto* data=ASN1_STRING_get0_data(inner->d.data);const auto size=ASN1_STRING_length(inner->d.data);if(size<0)throw CertificateError{0x8009310b};if(!size)return {};return {data,data+size};}
     // PKCS7 的 d 是 tagged union；已知的巢狀訊息不能當作 ASN1_TYPE 讀取。
     switch(OBJ_obj2nid(inner->type)){
-    case NID_pkcs7_signed:case NID_pkcs7_enveloped:case NID_pkcs7_signedAndEnveloped:case NID_pkcs7_digest:case NID_pkcs7_encrypted:throw CertificateError{50};
+    case NID_pkcs7_signed:case NID_pkcs7_enveloped:case NID_pkcs7_signedAndEnveloped:case NID_pkcs7_digest:case NID_pkcs7_encrypted:{
+        // 巢狀訊息：與 CMSG_CONTENT_PARAM 相同，交回去掉 ContentInfo 外層（OID 與 [0] EXPLICIT）的內層 SignedData／EnvelopedData… DER。
+        const auto info=encoded(inner,i2d_PKCS7);std::span<const std::uint8_t> cursor(info);
+        const auto outer=catalog_codec::read(cursor);if(!outer || outer->tag!=0x30)throw CertificateError{0x8009310b};auto body=outer->value;
+        if(const auto oid=catalog_codec::read(body);!oid || oid->tag!=0x06)throw CertificateError{0x8009310b};
+        const auto tagged=catalog_codec::read(body);if(!tagged || tagged->tag!=0xa0)return {};
+        return {tagged->value.begin(),tagged->value.end()};}
     default:
         if(inner->d.other){
             if(inner->d.other->type!=V_ASN1_OCTET_STRING)return encoded(inner->d.other,i2d_ASN1_TYPE);
@@ -237,6 +247,7 @@ void message_attributes(CertificatePacket& packet,std::size_t field,const STACK_
 }
 CertificatePacket message_parameter(bool x86,PKCS7* message,std::uint32_t kind,std::uint32_t index){
     CertificatePacket packet(x86);const auto unit=packet.unit;const bool signed_data=PKCS7_type_is_signed(message);
+    if(signed_data && !message->d.sign)throw CertificateError{0x8009310b}; // 沒有 [0] 內容的 SignedData（decode_message 已拒絕；防不經它的呼叫端）
     const auto value=[&](std::uint32_t number){packet.reserve(4);packet.put(0,number);};
     const auto* signers=signed_data?message->d.sign->signer_info:nullptr;
     const auto signer_count=signers?sk_PKCS7_SIGNER_INFO_num(signers):0;
@@ -466,7 +477,7 @@ std::span<const WindowsServiceDescriptor> certificate_service_descriptors(){
         {"crypt32.dll","CertDeleteCTLFromStore",1},{"crypt32.dll","CertEnumCTLsInStore",2},
         {"crypt32.dll","CertFindCTLInStore",6,0,0,0xe},
         {"crypt32.dll","CertVerifyCTLUsage",7,0,0,0x13},{"cryptnet.dll","CertDllVerifyCTLUsage",7,0,0,0x13},
-        {"cryptnet.dll","CryptGetObjectUrl",8,0,0,4},{"cryptnet.dll","CryptRetrieveObjectByUrlA",9,0,0,0xc},
+        {"cryptnet.dll","CryptGetObjectUrl",8,0,0,4},{"cryptnet.dll","CryptCancelAsyncRetrieval",1},{"cryptnet.dll","CryptRetrieveObjectByUrlA",9,0,0,0xc},
         {"cryptnet.dll","CryptRetrieveObjectByUrlW",9,0,0,0xc},
         {"cryptnet.dll","CryptGetTimeValidObject",9,0,0,0x30},{"cryptnet.dll","CryptFlushTimeValidObject",5,0,0,8},
         {"cryptnet.dll","CryptInstallCancelRetrieval",4,0,0,4},{"cryptnet.dll","CryptUninstallCancelRetrieval",2,0,0,1},
@@ -498,7 +509,7 @@ std::span<const WindowsServiceDescriptor> certificate_service_descriptors(){
         {"crypt32.dll","CryptVerifyCertificateSignatureEx",8},{"crypt32.dll","CryptVerifyCertificateSignature",5},
         {"crypt32.dll","CertGetCertificateContextProperty",4},{"crypt32.dll","CertSetCertificateContextProperty",4},{"crypt32.dll","CertEnumCertificateContextProperties",2},
         {"crypt32.dll","CertGetNameStringA",6},{"crypt32.dll","CertGetNameStringW",6},
-        {"crypt32.dll","CertNameToStrA",5},{"crypt32.dll","CertNameToStrW",5},
+        {"crypt32.dll","CertNameToStrA",5},{"crypt32.dll","CertNameToStrW",5},{"crypt32.dll","CryptFormatObject",9,0,0,0x47},{"crypt32.dll","CryptCreateAsyncHandle",2,0,0,0x1},{"crypt32.dll","CryptSetAsyncParam",4},{"crypt32.dll","CryptGetAsyncParam",4},{"crypt32.dll","CryptCloseAsyncHandle",1},{"crypt32.dll","CryptGetKeyIdentifierProperty",7,0,0,0x6},{"crypt32.dll","CryptSetKeyIdentifierProperty",6,0,0,0x6},{"crypt32.dll","CryptEnumKeyIdentifierProperties",7,0,0,0x6},{"crypt32.dll","CryptEnumOIDFunction",6,0,0,0x9},{"crypt32.dll","CryptSignMessageWithKey",5,0,0,0x4},{"crypt32.dll","CryptVerifyMessageSignatureWithKey",6,0,0,0x8},{"crypt32.dll","CryptMsgCalculateEncodedLength",6,0,0,0x27},{"crypt32.dll","CryptDecodeMessage",13,0,0,0x69},{"crypt32.dll","CryptExportPKCS8",7,0,0,0xa},{"crypt32.dll","I_CertUpdateStore",4,0,0,0xc},
         {"crypt32.dll","CertStrToNameA",7},{"crypt32.dll","CertStrToNameW",7},
         {"crypt32.dll","CertCompareCertificateName",3},{"crypt32.dll","CertFindExtension",3},
         {"crypt32.dll","CertGetIntendedKeyUsage",4},{"crypt32.dll","CertVerifyTimeValidity",2},
@@ -677,6 +688,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_certificate(GuestState& sta
             arg.return_to(state,1);
             return std::nullopt;
         }
+        if(symbol=="CryptCancelAsyncRetrieval"){
+            // (HCRYPTASYNC hAsyncRetrieval)：CryptRetrieveObjectByUrl 只做同步擷取（不接受 CRYPT_ASYNC_RETRIEVAL 與 hAsyncRetrieve），
+            // 有效的非同步 handle 上不會有進行中的擷取，視為已完成；不是 CryptCreateAsyncHandle 建立的 handle 回 ERROR_INVALID_HANDLE。
+            if(!certs.async_handles.contains(arg(0)))throw CertificateError{6};
+            arg.return_to(state,1);return std::nullopt;
+        }
         #include "cryptnet_retrieve.inc"
         #include "cryptnet_time_object.inc"
         #include "certificate_revocation_dispatch.inc"
@@ -695,6 +712,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_certificate(GuestState& sta
         #include "certificate_link.inc"
         #include "certificate_pfx_import.inc"
         #include "certificate_pfx_export.inc"
+        #include "crypt_format_object.inc"
+        #include "crypt_async_keyid.inc"
+        #include "crypt_decode_message.inc"
         if(symbol=="CryptInstallOIDFunctionAddress" || symbol=="CryptInitOIDFunctionSet"){
             const bool install=symbol=="CryptInstallOIDFunctionAddress";
             const auto pointer=arg(install?2:0);const auto count=install?u32(3):0U,flags=u32(install?5:1);
@@ -759,7 +779,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_certificate(GuestState& sta
             if(symbol=="CryptMsgClose"){
                 // CTL_CONTEXT 的借用訊息需隨內容物件釋放，重複取得的參照可以獨立關閉。
                 if(message.trust_list && message.references==1)throw CertificateError{6};
-                if(!--message.references)certs.messages.erase(found);result=1;
+                if(!--message.references){
+                    // CMSG_CRYPT_RELEASE_CONTEXT_FLAG 的提供者若未在最後一次 Update 釋放，關閉時釋放。
+                    auto providers=std::move(message.release_providers);certs.messages.erase(found);
+                    for(const auto& [provider,spec]:providers)
+                        (void)nested_service(state,memory,spec==0xffffffffU?"ncrypt.dll":"advapi32.dll",spec==0xffffffffU?"NCryptFreeObject":"CryptReleaseContext",
+                            spec==0xffffffffU?std::vector<std::uint64_t>{provider}:std::vector<std::uint64_t>{provider,0});
+                }
+                result=1;
             }
             else if(symbol=="CryptMsgDuplicate"){if(message.references==UINT32_MAX)throw CertificateError{8};++message.references;result=arg(0);}
             else if(symbol=="CryptMsgUpdate"){
@@ -778,7 +805,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_certificate(GuestState& sta
             if((u32(0)!=1 && u32(0)!=2) || !arg(1) || !u32(2) || !u32(3) || u32(4))throw CertificateError{87};
             for(unsigned i=5;i<=10;++i)if(arg(i))memory.check(GuestAddress{arg(i)},i<8?4:unit,Access::Write);
             for(unsigned i=8;i<=10;++i)if(arg(i))memory.store(GuestAddress{arg(i)},bits,0);
-            if(!(u32(3)&2))throw CertificateError{50};
+            // CERT_QUERY_FORMAT_FLAG_BINARY（2）與 BASE64_ENCODED（4）；ASN ASCII hex（8）不支援。
+            if(!(u32(3)&6))throw CertificateError{50};
             // PE 容器可遠大於簽章；透過共用檔案／客體記憶體介面按範圍讀取，
             // 只對實際的憑證／PKCS#7 資料套用配置上限，不複製整個映像。
             std::uint64_t input_size{};
@@ -795,9 +823,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_certificate(GuestState& sta
             if(!input_size)throw CertificateError{0x80092009};
             const auto prefix=read(0,static_cast<std::size_t>(std::min<std::uint64_t>(input_size,2)));
             const bool embedded=prefix.size()==2 && prefix[0]=='M' && prefix[1]=='Z';
-            if(embedded && !(u32(2)&0x400))throw CertificateError{0x80092009};
+            if(embedded && (!(u32(2)&0x400) || !(u32(3)&2)))throw CertificateError{0x80092009}; // PE 內嵌簽章只有二進位格式
             if(!embedded && input_size>output_limit)throw CertificateError{8};
             std::vector<std::uint8_t> input=embedded?embedded_message(input_size,read):read(0,static_cast<std::size_t>(input_size));
+            // Base64（可有 PEM 標頭，同 CRYPT_STRING_BASE64_ANY）先解碼；不是有效 Base64 而呼叫端也接受二進位時，照原始位元組判斷。
+            std::uint32_t format_type=1;
+            if(!embedded && (u32(3)&4)){
+                std::u16string text;text.reserve(input.size());bool ascii=true;
+                for(const auto byte:input){if(!byte)break;if(byte>127){ascii=false;break;}text.push_back(static_cast<char16_t>(byte));}
+                std::optional<crypto_text::Decoded> decoded;if(ascii && !text.empty())decoded=crypto_text::decode(text,6);
+                if(decoded && !decoded->bytes.empty()){input=std::move(decoded->bytes);format_type=2;}
+                else if(!(u32(3)&2))throw CertificateError{0x80092009};
+            }
             std::uint32_t content=0,encoding=1;SignedMessage parsed(nullptr,PKCS7_free);std::vector<std::vector<std::uint8_t>> certificates,crls;
             std::vector<std::uint8_t> ctl_content;
             CertificateProperties ctl_properties;
@@ -863,7 +900,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_certificate(GuestState& sta
                     if(!store_handle)certs.properties.at(ctl_message(context)->second.trust_list->property_identity).swap(ctl_properties);
                 }
                 if(arg(9) && parsed){CryptMessage message;message.encoded=input;message.type=PKCS7_type_is_signed(parsed.get())?2U:1U;message.finalized=true;message_handle=runtime_.allocate_wait_handle();certs.messages.emplace(message_handle,std::move(message));}
-                if(arg(5))memory.store(GuestAddress{arg(5)},32,encoding);if(arg(6))memory.store(GuestAddress{arg(6)},32,content);if(arg(7))memory.store(GuestAddress{arg(7)},32,1);
+                if(arg(5))memory.store(GuestAddress{arg(5)},32,encoding);if(arg(6))memory.store(GuestAddress{arg(6)},32,content);if(arg(7))memory.store(GuestAddress{arg(7)},32,format_type);
                 if(arg(8))memory.store(GuestAddress{arg(8)},bits,store_handle);if(arg(9))memory.store(GuestAddress{arg(9)},bits,message_handle);if(arg(10))memory.store(GuestAddress{arg(10)},bits,context);result=1;
             }catch(...){
                 if(context){if(ctl)free_ctl(ctl_message(context));else(void)free_certificate(state,memory,context,content==3);}
@@ -897,13 +934,21 @@ std::optional<std::uint32_t> WindowsServices::invoke_certificate(GuestState& sta
             else {for(const auto handle:found->second.retained)--certs.stores.at(handle).engine_references;
                 certs.engines.erase(found);prune_stores(certs);prune_certificate_properties();}
         }else if(symbol=="CertVerifyCertificateChainPolicy"){
-            const auto policy=arg(0);if(policy!=1 && policy!=4 && policy!=5)throw CertificateError{50};
+            // 政策 1 BASE、2 AUTHENTICODE、3 AUTHENTICODE_TS、4 SSL、5 BASIC_CONSTRAINTS。Authenticode 類以 BASE 的錯誤對應為準，再依 dwRegPolicySettings（WTPF_*）
+            // 忽略到期（0x100）與撤銷（0x200），並要求葉憑證可用於程式碼簽章（2）或時間戳（3）。
+            const auto policy=arg(0);if(policy!=1 && policy!=2 && policy!=3 && policy!=4 && policy!=5)throw CertificateError{50};
             if(!arg(1) || !arg(3) || memory.load(GuestAddress{arg(1)},32)<(x86_?56U:72U) || memory.load(GuestAddress{arg(3)},32)<16+unit)throw CertificateError{87};
-            memory.check(GuestAddress{arg(3)+4},12,Access::Write);if(memory.load(GuestAddress{arg(3)+16},bits))throw CertificateError{50};
-            std::uint32_t flags=0,ssl_flags=0,auth=2;std::uint64_t extra=0,hostname=0;
+            memory.check(GuestAddress{arg(3)+4},12,Access::Write);const auto extra_status=memory.load(GuestAddress{arg(3)+16},bits);if(extra_status && policy!=2)throw CertificateError{50};
+            std::uint32_t flags=0,ssl_flags=0,auth=2;std::uint64_t extra=0,hostname=0,signer_info=0;
             if(arg(2)){if(memory.load(GuestAddress{arg(2)},32)<8+unit)throw CertificateError{87};flags=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(2)+4},32));extra=memory.load(GuestAddress{arg(2)+8},bits);}
             if(policy==5){if((flags&~0xc0000000U) || extra)throw CertificateError{50};}
-            else {if(flags&~0x2fffU)throw CertificateError{50};if(extra && policy!=4)throw CertificateError{50};}
+            else {if(flags&~0x2fffU)throw CertificateError{50};if(extra && policy!=2 && policy!=3 && policy!=4)throw CertificateError{50};}
+            if((policy==2 || policy==3) && extra){
+                // AUTHENTICODE_EXTRA_CERT_CHAIN_POLICY_PARA｛cbSize, dwRegPolicySettings, pSignerInfo｝／AUTHENTICODE_TS_EXTRA_…｛cbSize, dwRegPolicySettings, fCommercial｝。
+                if(memory.load(GuestAddress{extra},32)<8)throw CertificateError{87};const auto settings=static_cast<std::uint32_t>(memory.load(GuestAddress{extra+4},32));
+                if(settings&0x100U)flags|=5U;if(settings&0x200U)flags|=0xf00U;
+                if(policy==2 && memory.load(GuestAddress{extra},32)>=8+unit)signer_info=memory.load(GuestAddress{extra+8},bits);
+            }
             if(policy==4 && extra){if(memory.load(GuestAddress{extra},32)<(x86_?16U:24U))throw CertificateError{87};auth=static_cast<std::uint32_t>(memory.load(GuestAddress{extra+4},32));ssl_flags=static_cast<std::uint32_t>(memory.load(GuestAddress{extra+8},32));hostname=memory.load(GuestAddress{extra+(x86_?12:16)},bits);
                 if(auth!=1 && auth!=2)throw CertificateError{87};if(ssl_flags&~0x3380U)throw CertificateError{50};
                 if(ssl_flags&0x80U)flags|=0xf00U;if(ssl_flags&0x100U)flags|=0x10U;if(ssl_flags&0x200U)flags|=0x20U;if(ssl_flags&0x2000U)flags|=7U;
@@ -940,6 +985,44 @@ std::optional<std::uint32_t> WindowsServices::invoke_certificate(GuestState& sta
                 static constexpr std::pair<std::uint32_t,std::uint32_t> mappings[]={{0x4000000,0x800b0111},{4,0x800b010c},{0x40008,0x80096004},{0x100000,0x80096004},{0x20,0x800b0109},{0x10080,0x800b010a},{0x20001,0x800b0101},{2,0x800b0102},{0x80010,0x800b0110},{0x400,0x80096019},{0x200,0x800b0113},{0xf800,0x800b0114},{0x8000100,0x800b0105},{0x1000000,0x80092013},{0x40,0x80092012}};
                 for(const auto& [mask,code]:mappings){for(const auto& element:elements)if(element.errors&mask){reject(code,element);break;}if(error)break;}
                 if(!error)for(const auto& element:elements)if(element.errors){reject(0x800b0108,element);break;}
+                if(!error && (policy==2 || policy==3) && !(flags&0x20U)){for(const auto& element:elements){if(!element.context || element.chain!=0 || element.index!=0)continue;auto cert=decode_context(element.context);
+                        if(!certificate_usage(cert.get(),{policy==2?"1.3.6.1.5.5.7.3.3":"1.3.6.1.5.5.7.3.8"},false))reject(0x800b0110,element);break;}}
+                if(policy==2 && extra_status && memory.load(GuestAddress{extra_status},32)>=8){
+                    // AUTHENTICODE_EXTRA_CERT_CHAIN_POLICY_STATUS.fCommercial：簽署者已驗證屬性 SpcStatementType（1.3.6.1.4.1.311.2.1.11，SEQUENCE OF OID）
+                    // 含商業用途（…2.1.22）；沒有 pSignerInfo 或屬性時，看葉憑證舊式 KeyUsageRestriction（2.5.29.4）的 certPolicySet。
+                    static constexpr std::uint8_t purpose[]{0x2b,0x06,0x01,0x04,0x01,0x82,0x37,0x02,0x01,0x16};
+                    const auto is_purpose=[](std::span<const std::uint8_t> value){return value.size()==sizeof(purpose) && std::equal(value.begin(),value.end(),std::begin(purpose));};
+                    // SEQUENCE OF OID（depth 0）或 SEQUENCE OF SEQUENCE OF OID（certPolicySet，depth 1）中是否有商業用途。
+                    const auto contains_purpose=[&](std::span<const std::uint8_t> der,bool nested){
+                        const auto outer=catalog_codec::read(der);if(!outer || outer->tag!=0x30)return false;auto items=outer->value;
+                        while(const auto item=catalog_codec::read(items)){
+                            if(!nested){if(item->tag==0x06 && is_purpose(item->value))return true;continue;}
+                            if(item->tag!=0x30)continue;auto ids=item->value;while(const auto id=catalog_codec::read(ids))if(id->tag==0x06 && is_purpose(id->value))return true;}
+                        return false;};
+                    bool commercial=false,stated=false;
+                    if(signer_info){
+                        // CMSG_SIGNER_INFO.AuthAttrs（CRYPT_ATTRIBUTES）在第 13 個單位；CRYPT_ATTRIBUTE｛pszObjId, cValue, rgValue｝。
+                        const auto count=static_cast<std::uint32_t>(memory.load(GuestAddress{signer_info+13*unit},32));const auto array=memory.load(GuestAddress{signer_info+14*unit},bits);
+                        if(count>256 || (count && !array))throw CertificateError{87};
+                        for(std::uint32_t i=0;i<count && !stated;++i){const auto attribute=array+std::uint64_t{i}*3*unit;const auto oid=memory.load(GuestAddress{attribute},bits);
+                            if(!oid || read_ansi(memory,oid,64)!="1.3.6.1.4.1.311.2.1.11")continue;
+                            const auto values=static_cast<std::uint32_t>(memory.load(GuestAddress{attribute+unit},32));const auto blobs=memory.load(GuestAddress{attribute+2*unit},bits);
+                            if(!values || values>16 || !blobs)continue;stated=true;
+                            for(std::uint32_t v=0;v<values && !commercial;++v){const auto size=static_cast<std::uint32_t>(memory.load(GuestAddress{blobs+std::uint64_t{v}*2*unit},32));
+                                const auto at=memory.load(GuestAddress{blobs+std::uint64_t{v}*2*unit+unit},bits);if(!size || size>4096 || !at)continue;
+                                std::vector<std::uint8_t> der(size);memory.read(GuestAddress{at},der);commercial=contains_purpose(der,false);}}
+                    }
+                    if(!stated)for(const auto& element:elements){if(!element.context || element.chain!=0 || element.index!=0)continue;auto cert=decode_context(element.context);
+                        static constexpr std::uint8_t restriction[]{0x55,0x1d,0x04};
+                        for(int i=0;i<X509_get_ext_count(cert.get()) && !commercial;++i){auto* item=X509_get_ext(cert.get(),i);const auto* object=X509_EXTENSION_get_object(item);
+                            if(static_cast<std::size_t>(OBJ_length(object))!=sizeof(restriction) || std::memcmp(OBJ_get0_data(object),restriction,sizeof(restriction))!=0)continue;
+                            const auto* data=X509_EXTENSION_get_data(item);const std::span<const std::uint8_t> encoded(ASN1_STRING_get0_data(data),static_cast<std::size_t>(ASN1_STRING_length(data)));
+                            // KeyUsageRestrictionSyntax ::= SEQUENCE { certPolicySet SEQUENCE OF CertPolicyId OPTIONAL, restrictedKeyUsage BIT STRING OPTIONAL }。
+                            auto cursor=encoded;if(const auto outer=catalog_codec::read(cursor);outer && outer->tag==0x30){auto fields=outer->value;
+                                if(const auto set=catalog_codec::read(fields);set && set->tag==0x30)commercial=contains_purpose(set->whole,true);}}
+                        break;}
+                    memory.check(GuestAddress{extra_status+4},4,Access::Write);memory.store(GuestAddress{extra_status+4},32,commercial?1:0);
+                }
                 if(!error && policy==4){for(const auto& element:elements){if(!element.context)continue;auto cert=decode_context(element.context);
                         if(!(flags&0x20U) && !certificate_usage(cert.get(),{auth==1?"1.3.6.1.5.5.7.3.2":"1.3.6.1.5.5.7.3.1"},false)){reject(0x800b0110,element);break;}
                         if(element.chain==0 && element.index==0 && auth==2 && hostname && !(ssl_flags&0x1000U) && !certificate_host_matches(cert.get(),read_utf16(memory,GuestAddress{hostname},1024))){reject(0x800b010f,element);break;}
@@ -1280,6 +1363,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_certificate(GuestState& sta
             if(!added)throw CertificateError{last};
         }else throw HostCallFault("尚未實作憑證服務："+std::string(symbol));
     }catch(const CertificateError& error){fail(error.code);}catch(const MemoryFault&){fail(87);}catch(const std::bad_alloc&){fail(8);}
+    catch(const std::invalid_argument&){fail(87);} // 嚴格的 UTF-16 轉換遇到孤立代理字元：回 FALSE，不結束客體程序
     // 系統存放區的內容變更寫回沙箱登錄。
     if(result && (symbol.starts_with("CertAdd") || symbol.starts_with("CertDelete") || symbol.starts_with("CertSet") || symbol=="CertRemoveEnhancedKeyUsageIdentifier"))
         try{if(const auto error=persist_system_certificate_stores()){last_error_=error;result=0;}}catch(const CertificateError& error){last_error_=error.code;result=0;}

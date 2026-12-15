@@ -64,7 +64,7 @@ bool registry_dependent_service(const WindowsServiceDescriptor& service) {
             "GetDateFormatA","GetDateFormatW","GetDateFormatEx",
             "GetTimeFormatA","GetTimeFormatW","GetTimeFormatEx"}))return true;
         // 曆法列舉共用同一份使用者覆寫；登錄配額與套件相依性也直接讀取 store。
-        if(name.starts_with("EnumCalendarInfo") || name=="GetSystemRegistryQuota" ||
+        if(name.starts_with("EnumCalendarInfo") || name=="Internal_EnumCalendarInfo" || name=="GetSystemRegistryQuota" ||
            name.find("PackageDependency")!=std::string_view::npos)return true;
         // pending 交易保留 C++ 呼叫堆疊；其間不可銷毀、暫停或改寫該堆疊所屬
         // 執行緒，也不可讓整份 RegistryState 回滾覆蓋其他呼叫的 handle 變動。

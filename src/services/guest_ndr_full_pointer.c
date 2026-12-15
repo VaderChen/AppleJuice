@@ -25,6 +25,12 @@ static void fault(DWORD status)
 #include "guest_rpc_object_types.inc"
 #include "guest_rpc_stub_memory.inc"
 #include "guest_ndr_stub_init.inc"
+#include "guest_ndr_types.inc"
+#include "guest_ndr_runtime.inc"
+#include "guest_ndr_interp.inc"
+#include "guest_ndr_async.inc"
+#include "guest_ndr_proxy.inc"
+#include "guest_ndr_pickle.inc"
 
 /* 指標欄與狀態欄同時換代，配置失敗時保留兩者原來的位置及內容。 */
 static BOOL reserve_ids(FULL_PTR_XLAT_TABLES *t, ULONG count)

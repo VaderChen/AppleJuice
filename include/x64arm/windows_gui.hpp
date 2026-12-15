@@ -399,6 +399,9 @@ struct GuiCredentialConfirmation {
 // CryptUIDlgCertMgr：清單項目對應的 DER；「檢視」時在同一對話框顯示詳細內容。
 struct GuiCertificateManager {
     std::vector<std::vector<std::uint8_t>> certificates;
+    // CryptUIDlgSelectCertificateFromStore：select 時對話框回傳所選項目的索引＋1（取消為 0），CERT_CONTEXT 參照由呼叫端協程持有；
+    // contexts 保留給相容用途，選取模式不使用；resolved 防止重複處理。
+    std::vector<std::uint64_t> contexts;bool select{},resolved{};
     bool operator==(const GuiCertificateManager&) const = default;
 };
 struct GuiShellDelete {
@@ -414,15 +417,22 @@ struct GuiStoredVariant {
     std::vector<std::uint8_t> payload;
     bool operator==(const GuiStoredVariant&) const = default;
 };
+// GETPROPERTYSTOREFLAGS 的有效位元（GPS_DEFAULT～GPS_VOLATILEPROPERTIESONLY，新版 SDK 的 GPS_MASK_VALID）。
+inline constexpr std::uint32_t gps_mask_valid=0x3fffU;
 struct GuiPropertyStore {
     std::uint64_t window{};std::uint32_t references{1};
     // PSCreateMemoryPropertyStore 的獨立記憶體屬性集；視窗屬性集仍存於 GuiWindow。
     bool memory{};std::map<std::array<std::uint8_t,20>,GuiStoredVariant> properties;
+    // SHGetPropertyStoreFromParsingName 的檔案屬性集：read_only 為唯讀；file 非空時為 GPS_READWRITE，Commit 依 dirty（位元 0～2：建立、存取、
+    // 修改時間；位元 3：檔案屬性）寫回該檔案。
+    bool read_only{};std::u16string file;std::uint8_t dirty{};
     bool operator==(const GuiPropertyStore&) const = default;
 };
 struct GuiShellItem {
     std::u16string path;
     std::uint32_t references{1};
+    // IShellItem2::GetPropertyStore(GPS_TEMPORARY) 的暫時屬性集（gui_.shell_property_stores 的物件，項目持有一個參照）。
+    std::uint64_t temporary_store{};
     bool operator==(const GuiShellItem&) const = default;
 };
 struct GuiShellItemArray {
@@ -560,6 +570,9 @@ struct GuiWindow {
     std::map<std::u16string,std::uint64_t> posted_directory_patterns;
     std::shared_ptr<ConsoleBuffer> console;
     std::map<std::array<std::uint8_t,20>,GuiStoredVariant> shell_properties;
+    // SetInputScope／SetInputScopes／SetInputScopeXML 記在視窗上，隨視窗銷毀。
+    std::vector<std::uint32_t> input_scopes;
+    std::u16string input_scope_xml;
     std::optional<GuiShellDelete> shell_delete;
     std::optional<GuiCredentialPrompt> credential_prompt;
     std::optional<GuiCertificateManager> certificate_manager;
@@ -1444,6 +1457,8 @@ struct GuiState : GuiStationNamespace {
     std::map<std::uint32_t,std::uint64_t> ole_drag_cursors;
     std::int32_t mouse_drag_width{4},mouse_drag_height{4};
     std::uint32_t mouse_hover_width{4},mouse_hover_height{4},mouse_hover_time{400};
+    // SPI_GET／SETSCREENSAVEACTIVE、TIMEOUT、SECURE；沙箱不執行螢幕保護程式（SPI_GETSCREENSAVERRUNNING 永遠 FALSE）。
+    std::uint32_t screen_save_timeout{600};bool screen_save_active{},screen_save_secure{};
     std::array<std::uint32_t,4> minimized_metrics{154,0,0,8}; // 寬度、水平與垂直間距、排列旗標。
     bool drag_full_windows{true},minimize_animation{true};
     std::uint64_t ui_preferences{0x1280000010ULL}; // UserPreferencesMask 的預設位元。
@@ -1482,8 +1497,12 @@ struct GuiState : GuiStationNamespace {
     std::map<std::uint64_t,bool> ole_menu_object{};
     // Shell_GetCachedImageIndex：「小寫路徑|索引」→ 系統影像清單索引；SHCreateFileExtractIconW 的 IExtractIconW 物件。
     std::map<std::u16string,std::uint32_t> shell_cached_icons;
-    struct ShellExtractIcon {std::u16string path;std::uint32_t attributes{},references{1};bool operator==(const ShellExtractIcon&) const = default;};
-    std::map<std::uint64_t,ShellExtractIcon> shell_extract_icons;std::uint64_t shell_extract_icon_vtable{};
+    // configurable：SHCreateDefaultExtractIcon 的物件，IDefaultExtractIconInit 在物件位址、IExtractIconW 在其後一個指標；
+    // icons 依序為一般、開啟（GIL_OPENICON）、捷徑（GIL_FORSHORTCUT）、SetKey 機碼的 DefaultIcon、預設（SetDefaultIcon），flags 為 SetFlags 的 GIL_*。
+    struct ShellExtractIcon {std::u16string path;std::uint32_t attributes{},references{1};
+        bool configurable{};std::uint32_t flags{};std::array<std::optional<std::pair<std::u16string,std::int32_t>>,5> icons{};
+        bool operator==(const ShellExtractIcon&) const = default;};
+    std::map<std::uint64_t,ShellExtractIcon> shell_extract_icons;std::uint64_t shell_extract_icon_vtable{},shell_default_extract_icon_vtable{};
     std::map<std::uint64_t,std::vector<std::array<std::uint16_t,3>>> accelerators{};
     std::map<GuiTimerKey,GuiTimer> timers{};
     std::uint64_t timer_deadline(std::uint64_t earliest,std::uint64_t tolerance,GuiTimerKey ignored)const {
@@ -1700,7 +1719,9 @@ struct GuiState : GuiStationNamespace {
 };
 struct GuiDisplayMode {
     std::uint32_t width{},height{},refresh_numerator{},refresh_denominator{1};
-    std::uint32_t scanline{1},scaling{1};
+    // DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE；縮放為 DXGI_MODE_SCALING_UNSPECIFIED：未要求 DXGI_ENUM_MODES_SCALING 的列舉不含縮放變體，
+    // 依解析度與更新率分組的程式（RE Engine 的顯示模式清單）不接受「置中」標記的模式。
+    std::uint32_t scanline{1},scaling{0};
     std::uint64_t native_id{};
     bool operator==(const GuiDisplayMode&) const = default;
 };
@@ -1826,6 +1847,12 @@ public:
     virtual void webview_script(std::uint64_t,const std::u16string&) {}
     virtual void webview_user_script(std::uint64_t,const std::u16string&) {}
     virtual void webview_post_message(std::uint64_t,const std::u16string&,bool) {}
+    // 頁面以 window.webkit.messageHandlers.x64arm.postMessage(字串) 送回的訊息成為 0x10043 事件（window＝檢視 id、text＝字串）；
+    // res: 與 x64arm-file: 網址的請求成為 0x10045 事件（window＝檢視 id、wparam＝請求序號、text＝網址），
+    // 服務層以 webview_resource_reply 回覆（status 為 HTTP 狀態碼）；請求已停止或檢視已銷毀時忽略。
+    virtual void webview_resource_reply(std::uint64_t,std::uint64_t,std::uint32_t,const std::u16string&,const std::vector<std::uint8_t>&) {}
+    // 頁面 alert／confirm／prompt（0x10046 事件）的回覆：ok＝確定，text＝prompt 輸入內容。
+    virtual void webview_dialog_reply(std::uint64_t,std::uint64_t,bool,const std::u16string&) {}
     // UTF-16 的行首／行末索引，不含 CRLF；軟換行與實際原生文字排版共用。
     virtual std::optional<std::vector<std::array<std::uint32_t,2>>> text_line_ranges(std::uint64_t) {return std::nullopt;}
     virtual bool reset_gamma_ramp() {return false;}

@@ -26,6 +26,20 @@ std::optional<Bytes> variable(Bytes record,std::uint32_t id){
     need(start<=(stop&0x7fffU));auto part=slice(record,end+count*2+start,(stop&0x7fffU)-start);return stop&0x8000U?std::optional<Bytes>{}:part;
 }
 std::size_t tagged_start(Bytes record){const auto end=fixed_end(record);need(record[1]>=127);const auto count=static_cast<std::size_t>(record[1]-127);slice(record,end,count*2);const auto at=end+count*2+(count?(u16(record,end+(count-1)*2)&0x7fffU):0);need(at<=record.size());return at;}
+// 目錄記錄中單一內嵌的 tagged 值（不支援多值或分離的長值）。
+std::optional<Bytes> tagged_plain(Bytes record,std::uint32_t fid,std::uint32_t page_size){
+    const auto start=tagged_start(record);if(start==record.size())return {};auto fields=record.subspan(start);
+    const auto mask=page_size>8192?0x7fffU:0x1fffU;const auto count=(u16(fields,2)&mask)/4;need(count && count*4<=fields.size());
+    for(unsigned i=0;i<count;++i){
+        if(u16(fields,i*4)!=fid)continue;
+        const auto position=u16(fields,i*4+2);const auto at=position&mask;const auto stop=i+1<count?(u16(fields,(i+1)*4+2)&mask):fields.size();
+        need(at>=count*4 && at<=stop);auto part=slice(fields,at,stop-at);
+        if(page_size<=8192 && (position&0x2000))return {};
+        if(page_size>8192 || (position&0x4000)){need(!part.empty());if(part[0]&~0x1U)return {};part=part.subspan(1);}
+        return part;
+    }
+    return {};
+}
 struct Page {Bytes bytes;std::size_t base{},header{},count{},reserved{};std::uint32_t flags{},object{};bool large{};};
 Page page(const Database& db,std::uint32_t number){
     need(number && std::uint64_t(number)+1<db.bytes->size()/db.page_size);Page p;
@@ -152,18 +166,27 @@ const Table& table(const Database& db,std::string_view name){const auto key=fold
 bool Database::operator==(const Database& other)const{return version==other.version && revision==other.revision && page_size==other.page_size && state==other.state && backup_header==other.backup_header && tables==other.tables && (bytes==other.bytes || (bytes && other.bytes && *bytes==*other.bytes));}
 const Column& column(const Table& t,std::string_view name){const auto key=folded(name);for(const auto& [id,c]:t.columns){(void)id;if(folded(c.name)==key)return c;}throw Error{Failure::MissingColumn,"ESE 欄位不存在"};}
 std::vector<Row> rows(const Database& db,const Table& t){return tree(db,t.root);}
-Cell raw_cell(const Database& db,const Table& t,const Row& row,std::uint32_t id){
+namespace {
+std::optional<Cell> cell_of(const Database& db,const Table& t,const Row& row,std::uint32_t id){
     const auto found=t.columns.find(id);if(found==t.columns.end())throw Error{Failure::MissingColumn,"ESE 欄位不存在"};const auto& c=found->second;const auto fid=id&0xffffU;const auto b=data(db,row);const auto end=fixed_end(b);
-    if(fid<128){if(fid>b[0])return fallback(c);const auto bitmap=end-(b[0]+7U)/8U;if(b[bitmap+(fid-1)/8]&(1U<<((fid-1)%8)))return {};need(c.offset>=4 && c.offset+c.maximum<=bitmap);return simple(slice(b,c.offset,c.maximum));}
-    if(fid<256){if(fid>b[1])return fallback(c);auto part=variable(b,fid);return part?simple(*part):Cell{};}
-    const auto start=tagged_start(b);if(start==b.size())return fallback(c);auto fields=b.subspan(start);const auto offset_mask=db.page_size>8192?0x7fffU:0x1fffU;const auto count=(u16(fields,2)&offset_mask)/4;
+    if(fid<128){if(fid>b[0])return std::nullopt;const auto bitmap=end-(b[0]+7U)/8U;if(b[bitmap+(fid-1)/8]&(1U<<((fid-1)%8)))return {};need(c.offset>=4 && c.offset+c.maximum<=bitmap);return simple(slice(b,c.offset,c.maximum));}
+    if(fid<256){if(fid>b[1])return std::nullopt;auto part=variable(b,fid);return part?simple(*part):Cell{};}
+    const auto start=tagged_start(b);if(start==b.size())return std::nullopt;auto fields=b.subspan(start);const auto offset_mask=db.page_size>8192?0x7fffU:0x1fffU;const auto count=(u16(fields,2)&offset_mask)/4;
     need(count && count*4<=fields.size() && (u16(fields,2)&offset_mask)%4==0);
     for(unsigned i=0;i<count;++i){const auto field=u16(fields,i*4);const auto position=u16(fields,i*4+2);const auto at=position&offset_mask;const auto stop=i+1<count?(u16(fields,(i+1)*4+2)&offset_mask):fields.size();need(at>=count*4 && at<=stop);auto part=slice(fields,at,stop-at);
         if(field!=fid || bool(position&0x8000)!=c.inherited)continue;
         if(db.page_size<=8192 && (position&0x2000))return {};
         if(db.page_size>8192 || (position&0x4000)){need(!part.empty());return tagged(part.subspan(1),part[0]);}return simple(part);
-    }return fallback(c);
+    }return std::nullopt;
 }
+}
+Cell raw_cell(const Database& db,const Table& t,const Row& row,std::uint32_t id){
+    auto cell=cell_of(db,t,row,id);
+    return cell?std::move(*cell):fallback(t.columns.at(id));
+}
+std::optional<Cell> stored_cell(const Database& db,const Table& t,const Row& row,std::uint32_t id){return cell_of(db,t,row,id);}
+std::vector<Row> tree_rows(const Database& db,std::uint32_t root){return tree(db,root);}
+std::span<const std::uint8_t> row_bytes(const Database& db,const Row& row){return data(db,row);}
 Bytes file_header(Bytes bytes,bool database_only){
     for(unsigned backup=0;backup<2;++backup)for(const auto size:{2048U,4096U,8192U,16384U,32768U}){
         const auto offset=backup*size;
@@ -185,26 +208,61 @@ Database parse(Binary bytes,std::size_t limit){
     db.state=u32(h,52);db.backup_header=h.data()!=bytes.data();
     need(bytes.size()%db.page_size==0);db.bytes=std::make_shared<const Binary>(std::move(bytes));
     const auto catalog=tree(db,4);std::map<std::uint32_t,std::string> names;
-    for(const auto& row:catalog){auto b=data(db,row);fixed_end(b);need(b[0]>=6);if(u16(b,8)!=1)continue;auto name=variable(b,128);need(name.has_value());Table t;t.object=u32(b,4);t.root=u32(b,14);t.flags=u32(b,22);t.name=string(*name);auto parent=variable(b,130);if(parent)t.template_name=string(*parent);if(b[0]>=12)t.chunk_max=u32(b,39);need(!t.name.empty() && !db.tables.contains(t.name) && !names.contains(t.object));names[t.object]=t.name;db.tables.emplace(t.name,std::move(t));}
+    for(const auto& row:catalog){auto b=data(db,row);fixed_end(b);need(b[0]>=6);if(u16(b,8)!=1)continue;auto name=variable(b,128);need(name.has_value());Table t;t.object=u32(b,4);t.root=u32(b,14);t.density=u32(b,18);t.flags=u32(b,22);t.pages=u32(b,26);t.name=string(*name);auto parent=variable(b,130);if(parent)t.template_name=string(*parent);if(b[0]>=12)t.chunk_max=u32(b,39);need(!t.name.empty() && !db.tables.contains(t.name) && !names.contains(t.object));names[t.object]=t.name;db.tables.emplace(t.name,std::move(t));}
     for(const auto& row:catalog){auto b=data(db,row);const auto object=u32(b,4);const auto type=u16(b,8);if(type==1)continue;const auto name=names.find(object);need(name!=names.end());auto& t=db.tables.at(name->second);
-        if(type==2){auto n=variable(b,128);need(n.has_value() && b[0]>=7);Column c;c.id=u32(b,10);c.type=u32(b,14);c.maximum=u32(b,18);c.flags=u32(b,22);c.codepage=u32(b,26);c.name=string(*n);if(b[0]>=9)c.offset=u16(b,31);auto def=variable(b,131);if(def)c.default_value=copy(*def);need(c.id && c.id<=0xffff && !t.columns.contains(c.id));t.columns.emplace(c.id,std::move(c));}
+        if(type==2){auto n=variable(b,128);need(n.has_value() && b[0]>=7);Column c;c.id=u32(b,10);c.type=u32(b,14);c.maximum=u32(b,18);c.flags=u32(b,22);c.codepage=u32(b,26);c.name=string(*n);if(b[0]>=9)c.offset=u16(b,31);auto def=variable(b,131);if(def)c.default_value=copy(*def);
+            if(auto callback=variable(b,130))c.callback=string(*callback);if(auto data=tagged_plain(b,256,db.page_size))c.callback_data=copy(*data);need(c.id && c.id<=0xffff && !t.columns.contains(c.id));t.columns.emplace(c.id,std::move(c));}
         else if(type==3){
-            if(u32(b,10)!=object)continue;
             auto index_name=variable(b,128);
-            need(u32(b,14)==t.root && t.primary_index.empty() && index_name && !index_name->empty() && index_name->size()<=64);
-            t.primary_index=string(*index_name);
-            t.primary_key_max=255;
-            if(b[0]>=11){
-                const auto bitmap_size=(b[0]+7U)/8;
-                const auto end=fixed_end(b);
-                need(end>=39+bitmap_size);
-                if(!(b[end-bitmap_size+1]&4U))t.primary_key_max=u16(b,37);
-                const auto key_limit=std::min(db.page_size,8192U)/1024*250;
-                need(t.primary_key_max>0 && t.primary_key_max<=key_limit);
+            need(index_name && !index_name->empty() && index_name->size()<=64);
+            Index x;x.name=string(*index_name);x.object=u32(b,10);x.root=u32(b,14);x.density=u32(b,18);
+            const auto flags=u32(b,22);x.fidb=flags&0xffffU;x.idx_flags=flags>>16;x.lcid=u32(b,26);
+            const auto bitmap_size=(b[0]+7U)/8;const auto end=fixed_end(b);
+            const auto present=[&](unsigned fid){return fid<=b[0] && !(b[end-bitmap_size+(fid-1)/8]&(1U<<((fid-1)%8)));};
+            if(present(10))x.map_flags=u32(b,33);
+            if(present(11))x.key_most=u16(b,37);
+            const auto segments=[&](std::uint32_t fid){
+                std::vector<IndexSegment> out;const auto raw=variable(b,fid);if(!raw)return out;
+                if(x.idx_flags&1U){
+                    // LE_IDXSEG：旗標、保留、欄位編號（16 位元）
+                    need(raw->size()%4==0);
+                    for(std::size_t i=0;i<raw->size();i+=4)out.push_back({u16(*raw,i+2),bool((*raw)[i]&0x40),bool((*raw)[i]&0x20),bool((*raw)[i]&0x80)});
+                }else{
+                    // 舊格式：帶號 16 位元，負值為遞減
+                    need(raw->size()%2==0);
+                    for(std::size_t i=0;i<raw->size();i+=2){const auto v=static_cast<std::int16_t>(u16(*raw,i));out.push_back({static_cast<std::uint32_t>(v<0?-v:v),v<0,false,false});}
+                }
+                need(out.size()<=16);return out;
+            };
+            x.segments=segments(132);x.conditions=segments(134);
+            if(const auto mac=variable(b,133);mac && mac->size()>=2)x.var_seg_mac=u16(*mac,0);
+            if(const auto tuple=variable(b,135)){
+                std::array<std::uint32_t,5> limits{3,10,32767,1,0};
+                need(tuple->size()>=12 && tuple->size()<=20 && tuple->size()%4==0);
+                for(std::size_t i=0;i<tuple->size()/4;++i)limits[i]=u32(*tuple,i*4);
+                x.tuples=limits;
             }
+            x.primary=x.object==object;
+            if(x.primary){
+                need(x.root==t.root && t.primary_index.empty());
+                t.primary_index=x.name;
+                t.primary_key_max=255;
+                if(b[0]>=11){
+                    need(end>=39+bitmap_size);
+                    if(present(11))t.primary_key_max=u16(b,37);
+                    const auto key_limit=std::min(db.page_size,8192U)/1024*250;
+                    need(t.primary_key_max>0 && t.primary_key_max<=key_limit);
+                }
+            }
+            need(std::none_of(t.indexes.begin(),t.indexes.end(),[&](const Index& other){return folded(other.name)==folded(x.name);}));
+            t.indexes.push_back(std::move(x));
         }
         else if(type==4){need(!t.long_root);t.long_root=u32(b,14);}
-        else need(type==5);
+        else{
+            need(type==5);
+            if(const auto callback=variable(b,130))t.callback=string(*callback);
+            t.callback_types=u32(b,22);
+        }
     }
     std::set<std::string> done,active;
     std::function<void(Table&)> inherit=[&](Table& t){if(done.contains(t.name))return;need(active.insert(t.name).second);if(!t.template_name.empty()){auto it=db.tables.find(t.template_name);need(it!=db.tables.end());inherit(it->second);
@@ -212,7 +270,12 @@ Database parse(Binary bytes,std::size_t limit){
             t.primary_index=it->second.primary_index;
             t.primary_key_max=it->second.primary_key_max;
         }
-        for(const auto& [id,c]:it->second.columns){auto inherited=c;inherited.inherited=true;need(!t.columns.contains(id));t.columns.emplace(id,std::move(inherited));}}active.erase(t.name);done.insert(t.name);};
+        for(const auto& [id,c]:it->second.columns){auto inherited=c;inherited.inherited=true;need(!t.columns.contains(id));t.columns.emplace(id,std::move(inherited));}
+        std::vector<Index> indexes;
+        for(const auto& x:it->second.indexes){auto inherited=x;inherited.inherited=true;indexes.push_back(std::move(inherited));}
+        for(auto& x:t.indexes)indexes.push_back(std::move(x));
+        t.indexes=std::move(indexes);}
+        active.erase(t.name);done.insert(t.name);};
     for(auto& [name,t]:db.tables){(void)name;inherit(t);}return db;
 }
 Binary decompress(std::span<const std::uint8_t> b,std::size_t limit){

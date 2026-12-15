@@ -39,6 +39,10 @@
 #include <unistd.h>
 #include "mapping_file_broker.hpp"
 #endif
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 
 namespace x64arm {
 namespace {
@@ -1631,6 +1635,54 @@ std::shared_ptr<void> host_anonymous_pages(std::size_t size){
     void* data=mmap(nullptr,size,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
     if(data==MAP_FAILED)return nullptr;
     return std::shared_ptr<void>(data,[size](void* pages){munmap(pages,size);});
+}
+// 組合式宿主分頁：total 位元組的虛擬範圍，segments 各段（目標位移、來源宿主分頁）與來源共用同一批實體分頁（任一邊寫入另一邊立即可見），
+// 來源可以來自不同的宿主分頁塊（例如多個 D3D12 UPLOAD 堆積）；其餘範圍以同一塊零分頁反覆共用對映：讀到 0，只占一塊實體記憶體。
+// 供後端以免複製緩衝承載「對映到 CPU 可見堆積的保留緩衝」（未對映的磚讀到 0）。owners 讓來源分頁活到這個範圍釋放。
+// total、各段位移與長度須為 64 KiB 的倍數，各段依位移排序、互不重疊、來源宿主分頁對齊；失敗回傳 nullptr（呼叫端沿用原本的複製路徑）。
+// zero_chunk：空隙反覆共用的零分頁塊大小（64 KiB 的倍數）。空隙的 VM 對映項數＝空隙長度÷塊大小；後端把整個範圍釘住給 GPU 時
+// 成本隨對映項數增加（2 GiB 以 64 KiB 為塊是 3 萬多項），塊越大項數越少，代價是多占一塊實體記憶體。
+std::shared_ptr<void> host_composed_pages(std::size_t total,std::vector<std::shared_ptr<void>> owners,
+                                          std::span<const std::pair<std::size_t,std::span<std::uint8_t>>> segments,std::size_t zero_chunk){
+#if defined(__APPLE__)
+    constexpr std::size_t unit=65536;
+    if(owners.empty() || segments.empty() || !total || (total%unit))return nullptr;
+    std::size_t cursor=0;
+    for(const auto& [offset,source]:segments){
+        if(offset<cursor || source.empty() || (offset%unit) || (source.size()%unit) || source.size()>total-offset ||
+           reinterpret_cast<std::uintptr_t>(source.data())%static_cast<std::uintptr_t>(getpagesize()))return nullptr;
+        cursor=offset+source.size();
+    }
+    mach_vm_address_t region=0;
+    if(mach_vm_allocate(mach_task_self(),&region,total,VM_FLAGS_ANYWHERE)!=KERN_SUCCESS)return nullptr;
+    const auto share=[&](std::size_t target,std::size_t size,mach_vm_address_t from){
+        vm_prot_t current=0,maximum=0;mach_vm_address_t at=region+target;
+        return mach_vm_remap(mach_task_self(),&at,size,0,VM_FLAGS_FIXED|VM_FLAGS_OVERWRITE,mach_task_self(),from,FALSE,&current,&maximum,VM_INHERIT_NONE)==KERN_SUCCESS &&
+            at==region+target && (current&(VM_PROT_READ|VM_PROT_WRITE))==(VM_PROT_READ|VM_PROT_WRITE);
+    };
+    bool ok=true;
+    // 空隙：第一個空隙開頭的一塊維持新配置的零分頁，之後各空隙先共用這一塊，再在空隙內以已對映的範圍倍增共用。
+    const auto chunk=std::max(unit,zero_chunk-zero_chunk%unit);
+    mach_vm_address_t zero=0;std::size_t zero_size=0;
+    const auto fill=[&](std::size_t low,std::size_t high){
+        if(low>=high)return;
+        std::size_t filled=0;
+        if(!zero){zero=region+low;zero_size=std::min(chunk,high-low);filled=zero_size;}
+        else{filled=std::min(zero_size,high-low);ok=share(low,filled,zero);}
+        while(ok && low+filled<high){const auto step=std::min(filled,high-low-filled);ok=share(low+filled,step,region+low);filled+=step;}
+    };
+    cursor=0;
+    for(const auto& [offset,source]:segments){if(ok)fill(cursor,offset);cursor=offset+source.size();}
+    if(ok)fill(cursor,total);
+    for(const auto& [offset,source]:segments)if(ok)ok=share(offset,source.size(),reinterpret_cast<mach_vm_address_t>(source.data()));
+    if(!ok){mach_vm_deallocate(mach_task_self(),region,total);return nullptr;}
+    try{
+        return std::shared_ptr<void>(reinterpret_cast<void*>(region),[total,owners=std::move(owners)](void* pages){
+            mach_vm_deallocate(mach_task_self(),reinterpret_cast<mach_vm_address_t>(pages),total);});
+    }catch(...){mach_vm_deallocate(mach_task_self(),region,total);return nullptr;}
+#else
+    (void)total;(void)owners;(void)segments;(void)zero_chunk;return nullptr;
+#endif
 }
 }
 }

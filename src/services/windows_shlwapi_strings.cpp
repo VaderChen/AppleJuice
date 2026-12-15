@@ -5,6 +5,7 @@
 #include "guest_counted_string.hpp"
 #include "shell_string_scan.h"
 #include "shell_integer_decimal.h"
+#include "shell_size_text.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -56,7 +57,7 @@ std::u16string shell_character(std::uint64_t value,bool wide){
 bool shell_equal(std::u16string_view left,std::u16string_view right,bool fold){
     if(!fold)return left==right;const auto compared=windows_nls_compare(left,right,0x409,1);return compared && *compared==0;
 }
-// 三位有效數字的位元組大小（KB、MB…）；truncate 為截斷，否則四捨五入到顯示位數。
+}
 std::u16string byte_size_text(std::uint64_t size,bool truncate){
     if(size<1024){auto text=std::to_string(size)+" bytes";return std::u16string(text.begin(),text.end());}
     constexpr const char* units[]{"KB","MB","GB","TB","PB","EB"};
@@ -68,6 +69,10 @@ std::u16string byte_size_text(std::uint64_t size,bool truncate){
     char buffer[64];std::snprintf(buffer,sizeof buffer,"%.*f %s",decimals,shown,units[unit]);
     return std::u16string(buffer,buffer+std::strlen(buffer));
 }
+std::u16string kilobyte_size_text(std::uint64_t size){
+    auto kilobytes=std::to_string(size/1024+(size%1024?1:0));
+    for(auto at=static_cast<std::ptrdiff_t>(kilobytes.size())-3;at>0;at-=3)kilobytes.insert(static_cast<std::size_t>(at),",");
+    kilobytes+=" KB";return std::u16string(kilobytes.begin(),kilobytes.end());
 }
 std::span<const WindowsServiceDescriptor> shlwapi_string_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
@@ -278,10 +283,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_shlwapi_string(GuestState& 
             if(ex && (u32(1)!=1 && u32(1)!=2))return done(0x80070057U);
             if(!buffer || !capacity)return done(ex?0x80070057U:0U);
             std::u16string value;
-            if(kb){
-                auto kilobytes=std::to_string((size+1023)/1024);for(auto at=static_cast<std::ptrdiff_t>(kilobytes.size())-3;at>0;at-=3)kilobytes.insert(static_cast<std::size_t>(at),",");
-                kilobytes+=" KB";value.assign(kilobytes.begin(),kilobytes.end());
-            }else value=byte_size_text(size,!ex || u32(1)==2);
+            value=kb?kilobyte_size_text(size):byte_size_text(size,!ex || u32(1)==2);
             write(buffer,value,capacity);return done(ex?0U:buffer);
         }
         if(name.starts_with("StrFromTimeInterval")){

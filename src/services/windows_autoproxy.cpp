@@ -4,6 +4,9 @@
 #include "sandbox_certificate_roots.hpp"
 #include "winhttp_async.hpp"
 #include <algorithm>
+#include <map>
+#include <mutex>
+#include <vector>
 
 namespace x64arm {
 std::uint64_t WindowsServices::queue_http_callback(const GuestState& state,GuestMemory& memory,std::uint64_t handle,std::uint32_t status,std::span<const std::uint8_t> information,std::uint64_t context,bool ready){
@@ -175,6 +178,7 @@ void WindowsServices::close_http_callbacks(GuestState& state,GuestMemory& memory
 }
 std::optional<std::uint32_t> WindowsServices::invoke_autoproxy(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const auto symbol=service.symbol;
+#include "jsproxy_autoproxy.inc"
     if(symbol=="InternetInitializeAutoProxyDll" || symbol=="DeleteWpadCacheForNetworks"){
         // WinINet 的自動代理狀態與 WinHTTP 共用同一份宿主快取（偵測結果、已下載的指令碼）。
         // InternetInitializeAutoProxyDll(dwReserved)：重新載入代理設定，清除全部快取，下次查詢重新偵測與下載。

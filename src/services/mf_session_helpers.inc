@@ -59,7 +59,14 @@ const auto session_discard_media=[&](SessionMedia& m,bool shutdown_sink){
     if(m.device){{std::lock_guard lock(m.device->mutex);m.device->stop();}m.device_output.reset();m.device.reset();}
     if(m.activate){
         auto activate=object(m.activate,mf::Activate);
-        if(shutdown_sink && m.shutdown_on_remove && !activate->closed){activate->closed=true;if(m.callback)callbacks.push_back({foreign_method(m.callback,mf::sink_shutdown),{m.callback}});}
+        if(shutdown_sink && m.shutdown_on_remove && !activate->closed){
+            activate->closed=true;
+            // 取樣器已啟用成客體接收端：與 V_ShutdownObject 相同，由接收端的 Shutdown 通知 OnShutdown，不另直接呼叫。
+            if(activate->identifier==4 && activate->result_object && !bridge.objects.contains(activate->result_object)){
+                ++activate->generation;const auto sink=std::exchange(activate->result_object,0);
+                callbacks.push_back({foreign_method(sink,11),{sink}});release(sink);
+            }else if(m.callback)callbacks.push_back({foreign_method(m.callback,mf::sink_shutdown),{m.callback}});
+        }
         if(m.video_sink){
             if(shutdown_sink && m.shutdown_on_remove){
                 callbacks.push_back({foreign_method(m.video_sink,11),{m.video_sink}});
@@ -91,6 +98,8 @@ const auto session_resolve=[&](std::uint64_t topology_pointer,float rate){
             require(!evr || rate==1.0F,0xc00d36d0U);
             auto m=std::make_shared<SessionMedia>();built.push_back(m);
             m->file=source->file_source;m->renderer=activate->identifier==mf::audio_renderer_activation;m->callback=activate->callback;
+            if(const auto stop=upstream->attributes.find(mf::MF_TOPONODE_MEDIASTOP);stop!=upstream->attributes.end() && stop->second.type==21)
+                m->stop=static_cast<std::int64_t>(std::min<std::uint64_t>(stop->second.scalar,static_cast<std::uint64_t>(INT64_MAX)));
             const auto presentation=object(source->children.at(0),mf::Presentation);const auto listed=std::find(presentation->children.begin(),presentation->children.end(),descriptor);require(listed!=presentation->children.end(),0xc00d5218U);
             if(m->file->movie)m->track=&m->file->movie->tracks.at(static_cast<std::size_t>(listed-presentation->children.begin()));
             const auto native=object(object(descriptor,mf::Stream)->current_type,mf::MediaType);const auto major=get(*native,mf::MF_MT_MAJOR_TYPE,72).id;
@@ -204,6 +213,31 @@ const auto session_execute=[&](const std::shared_ptr<Object>& item,const Session
     switch(command.kind){
     case SessionCommand::SetTopology:
         if(s.closed_session){session_post(item,101,0xc00d36b2U,session_unknown(command.topology));release(command.topology);break;}
+        if(s.engine_active && !command.topology){
+            // 引擎執行中以 CLEAR_CURRENT 清除目前拓撲：引擎 Reset（停止時鐘、放開管線與排隊），之後回到快速路徑。
+            if(!(command.flags&4U)){session_post(item,101,0x80004003U);break;}
+            callbacks.push_back({foreign_method(s.engine,9),{s.engine}});s.engine_active=false;
+            release(std::exchange(s.topology,0));for(const auto p:s.queued)release(p);s.queued.clear();
+            session_post(item,101);break;
+        }
+        if((command.generic || s.engine_active) && s.engine){
+            // 客體引擎執行的拓撲（引擎啟用後所有拓撲都交給引擎，不在兩條路徑間來回切換）。快速路徑播放中且未要求立即取代時，
+            // 先排在快速路徑的 s.queued，目前拓撲結束時（session_finish）才切換到引擎。
+            if(!s.engine_active && !(command.flags&5U) && s.topology && (s.clock_state==1 || s.clock_state==3)){s.queued.push_back(command.topology);break;}
+            // 由快速路徑接手時先清除其媒體、排隊與目前拓撲。目前與排隊中的拓撲改由引擎的事件決定
+            // （SessionEngineEvent：MESessionTopologySet 排入 s.queued，READY 狀態移為 s.topology）；引擎自己排隊播放中設定的拓撲。
+            // 命令持有的拓撲參照保留到引擎的 SetTopology 返回後才放開。
+            if(!s.engine_active){
+                if(s.clock_state==1 || s.clock_state==3)session_clock_stop(s);
+                session_clear_media(s,true);for(const auto p:s.queued)release(p);s.queued.clear();release(std::exchange(s.topology,0));
+                s.engine_active=true;s.eop_sent=s.failed=false;
+            }
+            // CLEAR_CURRENT 時引擎丟棄自己的排隊拓撲（不送事件），宿主依 101 事件記下的排隊拓撲一併清除。
+            if(s.engine_active && (command.flags&4U)){for(const auto p:s.queued)release(p);s.queued.clear();}
+            callbacks.push_back({foreign_method(s.engine,3),{s.engine,command.flags,command.topology}});
+            callbacks.push_back({foreign_method(command.topology,2),{command.topology}});
+            break;
+        }
         if(command.flags&4U){
             if(s.clock_state==1 || s.clock_state==3)session_clock_stop(s);
             session_clear_media(s,true);release(s.topology);s.topology=0;
@@ -212,15 +246,30 @@ const auto session_execute=[&](const std::shared_ptr<Object>& item,const Session
         if(!(command.flags&1U) && s.topology && (s.clock_state==1 || s.clock_state==3)){s.queued.push_back(command.topology);break;}
         session_apply_topology(item,command.topology);break;
     case SessionCommand::ClearTopologies:
-        for(const auto p:s.queued)release(p);s.queued.clear();session_post(item,102);break;
-    case SessionCommand::Start:session_start(item,command.position);break;
+        for(const auto p:s.queued)release(p);s.queued.clear();
+        // 引擎清空自己的佇列並送出 MESessionTopologiesCleared。
+        if(s.engine_active){callbacks.push_back({foreign_method(s.engine,10),{s.engine}});break;}
+        session_post(item,102);break;
+    case SessionCommand::Start:
+        if(s.engine_active){
+            const bool has=command.position.type==20;
+            GuestCallback call{foreign_method(s.engine,4),{s.engine,has?1U:0U,has?command.position.scalar:0}};call.wide_arguments=4;callbacks.push_back(std::move(call));break;
+        }
+        session_start(item,command.position);break;
     case SessionCommand::Pause:
+        if(s.engine_active){callbacks.push_back({foreign_method(s.engine,5),{s.engine}});break;}
         if(s.clock_state!=1){session_post(item,104,0xc00d36b2U);break;}
         session_clock_pause(s);session_post(item,104);break;
     case SessionCommand::Stop:
+        if(s.engine_active){callbacks.push_back({foreign_method(s.engine,6),{s.engine}});break;}
         if(s.clock_state==1 || s.clock_state==3){session_clock_stop(s);for(const auto& m:s.media)session_seek(*m,0);}
         session_post(item,105);break;
     case SessionCommand::Close:
+        if(s.engine_active){
+            // 引擎收尾接收端後自行送出 MESessionClosed；時鐘由引擎停止。
+            callbacks.push_back({foreign_method(s.engine,7),{s.engine}});s.engine_active=false;
+            release(s.topology);s.topology=0;for(const auto p:s.queued)release(p);s.queued.clear();s.closed_session=true;break;
+        }
         s.close_notification_pending=std::any_of(s.media.begin(),s.media.end(),[](const auto& m){return m->video_sink!=0;});
         if(s.clock_state==1 || s.clock_state==3)session_clock_stop(s);
         session_clear_media(s,true);release(s.topology);s.topology=0;for(const auto p:s.queued)release(p);s.queued.clear();s.closed_session=true;
@@ -332,7 +381,19 @@ const auto session_pump_audio=[&](SessionMedia& m,std::int64_t clock){
 const auto session_finish=[&](const std::shared_ptr<Object>& item){
     auto& s=*item->session;session_clock_stop(s);session_topology_status(item,s.topology,400);
     if(!s.queued.empty()){
-        const auto next=s.queued.front();s.queued.pop_front();session_apply_topology(item,next);
+        const auto next=s.queued.front();s.queued.pop_front();
+        if(s.engine && bridge.session_topology_generic(next)){
+            // 排隊的下一個拓撲需要客體引擎：切換到引擎後依序設定並開始；其餘排隊的拓撲在開始之後交給引擎，由引擎排在後面。
+            // s.queued 改由引擎事件追蹤（完整拓撲），所以先移出快速路徑的部分拓撲。
+            session_clear_media(s,true);release(std::exchange(s.topology,0));
+            s.engine_active=true;s.eop_sent=s.failed=false;
+            const auto rest=std::move(s.queued);s.queued.clear();
+            callbacks.push_back({foreign_method(s.engine,3),{s.engine,0,next}});callbacks.push_back({foreign_method(next,2),{next}});
+            GuestCallback start{foreign_method(s.engine,4),{s.engine,0,0}};start.wide_arguments=4;callbacks.push_back(std::move(start));
+            for(const auto p:rest){callbacks.push_back({foreign_method(s.engine,3),{s.engine,0,p}});callbacks.push_back({foreign_method(p,2),{p}});}
+            return;
+        }
+        session_apply_topology(item,next);
         SessionCommand restart;restart.kind=SessionCommand::Start;s.commands.push_front(std::move(restart));return;
     }
     session_post(item,107);
@@ -343,6 +404,11 @@ const auto session_teardown=[&](const std::shared_ptr<Object>& item){
     if(s.clock_state==1 || s.clock_state==3)session_clock_stop(s);
     session_clear_media(s,true);release(s.topology);s.topology=0;for(const auto p:s.queued)release(p);s.queued.clear();
     for(const auto sink:s.clock_sinks)release(sink);s.clock_sinks.clear();release(s.time_source);s.time_source=0;
+    // 引擎持有工作階段的參照，Shutdown 時放開；之後放開宿主持有的引擎參照。
+    if(const auto engine=std::exchange(s.engine,0)){
+        s.engine_active=false;
+        callbacks.push_back({foreign_method(engine,8),{engine}});callbacks.push_back({foreign_method(engine,2),{engine}});
+    }
 };
 close_session=[&](const std::shared_ptr<Object>& item){session_teardown(item);};
 // 客體 byte stream 讀取可能以服務續行重入：開頭只完成已登錄的讀取，其餘狀態更新都在讀取之後。
@@ -372,10 +438,16 @@ const auto session_pump=[&](const std::shared_ptr<Object>& item,std::uint64_t po
             }
             if(s.commands.empty() && callbacks.empty() && !s.preparing_video && s.clock_state==1 && !s.media.empty()){
                 const auto clock=s.clock_time(runtime_.clock_ticks);
+                // 到達停止位置（MF_TOPONODE_MEDIASTOP）時視同播放完畢，之後的資料不再交付。
+                if(const auto stop=s.stop_time();stop>=0 && clock>=stop){
+                    if(!s.eop_sent){s.eop_sent=true;session_post(item,211);}
+                    session_finish(item);
+                }else{
                 for(const auto& m:s.media)if(m->video)session_pump_video(item,*m,clock);else session_pump_audio(*m,clock);
                 const auto done=[&](const auto& test){return std::all_of(s.media.begin(),s.media.end(),test);};
                 if(!s.eop_sent && done([](const auto& m){return m->source_done() && !m->decoding.valid();})){s.eop_sent=true;session_post(item,211);}
                 if(callbacks.empty() && done([&](const auto& m){return m->finished(clock);}))session_finish(item);
+                }
             }
         }
     }catch(const Failure& error){session_fail(item,error.code);}

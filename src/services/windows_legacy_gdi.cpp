@@ -182,7 +182,11 @@ std::uint64_t WindowsServices::nested_service(GuestState& state,GuestMemory& mem
         else memory.store(GuestAddress{stack+40+(i-4)*8},64,value);
         ++i;
     }
-    if(invoke(local,memory) || local.rip.value!=sentinel)throw HostCallFault("巢狀服務需要客體回呼，不能在宿主端完成");
+    // 協調者本地模式持獨占映射鎖：不走完整入口的前後處理（等待圖形命令串流、I/O 與關機輪詢），也不等 HeapLock，直接分派同一服務。
+    // LastError 由外層本地流程以 last_error_ 同步。
+    if(local_plain_service_ && !runtime_.heap_locks.empty())throw LocalServiceRefused{};
+    if((local_plain_service_?invoke_service(local,memory):invoke(local,memory)) || local.rip.value!=sentinel)
+        throw HostCallFault("巢狀服務需要客體回呼，不能在宿主端完成");
     return x86_?local.reg(Gpr::Rax)&UINT32_MAX:local.reg(Gpr::Rax);
 }
 void WindowsServices::accumulate_dc_bounds(GuiDc& dc,const GuiDraw& draw){
@@ -896,8 +900,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_legacy_gdi(GuestState& stat
                 if(!display)return finish(invalid);memory.check(GuestAddress{p+unit+12},4,Access::Write);const auto status=open(p+unit,p+unit+4);if(!status)memory.store(GuestAddress{p+unit+12},32,0);return finish(status);
             }
             if(name=="D3DKMTOpenAdapterFromGdiDisplayName"){
-                std::u16string device;for(unsigned i=0;i<32;++i){const auto c=static_cast<char16_t>(memory.load(GuestAddress{p+i*2},16));if(!c)break;device.push_back(c>=u'a' && c<=u'z'?static_cast<char16_t>(c-32):c);}
-                if(device!=u"\\\\.\\DISPLAY1")return finish(invalid);memory.check(GuestAddress{p+76},4,Access::Write);const auto status=open(p+64,p+68);if(!status)memory.store(GuestAddress{p+76},32,0);return finish(status);
+                // \\.\DISPLAYn 與 EnumDisplayDevices／DXGI 輸出同序：第 n 台顯示器都在同一張介面卡上，VidPnSourceId＝n-1。
+                std::u16string device;for(unsigned i=0;i<32;++i){const auto c=static_cast<char16_t>(memory.load(GuestAddress{p+i*2},16));if(!c)break;device.push_back(c>=u'A' && c<=u'Z'?static_cast<char16_t>(c+32):c);}
+                const auto index=display_identity::device_index(device);
+                if(!index || index>gui_monitors().size())return finish(invalid);memory.check(GuestAddress{p+76},4,Access::Write);const auto status=open(p+64,p+68);if(!status)memory.store(GuestAddress{p+76},32,static_cast<std::uint32_t>(index-1));return finish(status);
             }
             if(name=="D3DKMTOpenAdapterFromDeviceName"){
                 const auto at=memory.load(GuestAddress{p},pointer_bits);if(!at)return finish(invalid);auto path=read_utf16(memory,GuestAddress{at});for(auto& c:path)if(c>=u'A' && c<=u'Z')c=static_cast<char16_t>(c+32);

@@ -23,6 +23,9 @@ inline std::uint64_t device_index(std::u16string_view name){
 inline constexpr std::u16string_view instance=u"PCI\\VEN_106B&DEV_0000&SUBSYS_00000000&REV_00\\0&0&0000";
 // 顯示配接器的裝置介面路徑；devnode 與 EnumDisplayDevices 的 EDD_GET_DEVICE_INTERFACE_NAME 共用。
 inline constexpr std::u16string_view adapter_interface_path=u"\\\\?\\PCI#VEN_106B&DEV_0000&SUBSYS_00000000&REV_00#0&0&0000#{1ca05180-a699-450a-9a0c-de4fbe3ddd89}";
+// 同一 devnode 的 GUID_DEVINTERFACE_DISPLAY_ADAPTER 別名（devnode 的 interface_aliases）；DisplayConfig 的 adapterDevicePath 回報此路徑，
+// D3DKMTOpenAdapterFromDeviceName 兩種路徑都接受。
+inline constexpr std::u16string_view adapter_display_interface_path=u"\\\\?\\PCI#VEN_106B&DEV_0000&SUBSYS_00000000&REV_00#0&0&0000#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}";
 inline constexpr std::u16string_view class_name=u"{4d36e968-e325-11ce-bfc1-08002be10318}";
 inline constexpr std::array<std::uint8_t,16> class_guid{0x68,0xe9,0x36,0x4d,0x25,0xe3,0xce,0x11,0xbf,0xc1,0x08,0x00,0x2b,0xe1,0x03,0x18};
 inline constexpr std::u16string_view provider=u"x64arm Metal";

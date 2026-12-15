@@ -87,6 +87,11 @@
             const auto error=static_cast<std::uint32_t>(nested_service(state,memory,"advapi32.dll","RegSetValueExW",{key,name,0,4,value_at,4}));(void)nested_service(state,memory,"advapi32.dll","RegCloseKey",{key});
             require(!error,error);last_error_=0;return 1;
         }
+        if(symbol=="WintrustSetDefaultIncludePEPageHashes"){
+            // (BOOL fIncludePEPageHashes)：沒有回傳值；設定本程序 SIP 建立 PE 間接資料時的預設（CryptSIPCreateIndirectData 未指定
+            // SPC_INC／SPC_EXC_PE_PAGE_HASHES_FLAG 時採用）。
+            wintrust_page_hashes_default_=static_cast<std::uint32_t>(arg(0))!=0;return 0;
+        }
         if(symbol=="TrustIsCertificateSelfSigned"){
             // (CERT_CONTEXT*, EncodingType, Flags)：主體與簽發者相同且簽章能以本身公開金鑰驗證。
             require(arg(0),87);const auto encoded=load(arg(0),unit,bits);const auto size=load(arg(0),2*unit);require(encoded && size && size<=1048576,87);

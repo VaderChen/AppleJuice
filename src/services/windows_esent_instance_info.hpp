@@ -25,13 +25,20 @@ class InstanceInfoImage {
             bytes_.push_back(0);
         }
     }
+    std::size_t count_{};
 public:
-    InstanceInfoImage(const EsentState& bridge,bool wide,unsigned word_size):word_(word_size){
+    // only：只列出這些實例（JetOSSnapshotFreeze／GetFreezeInfo）；nullptr 為執行中（已 JetInit）的全部實例。
+    InstanceInfoImage(const EsentState& bridge,bool wide,unsigned word_size,const std::set<std::uint64_t>* only=nullptr):word_(word_size){
+        const auto included=[&](std::uint64_t id){
+            const auto found=bridge.instances.find(id);if(found==bridge.instances.end())return false;
+            return only?only->contains(id):found->second.initialized;};
+        for(const auto& [id,instance]:bridge.instances)if(included(id))++count_;
         std::map<std::uint64_t,std::vector<const EsentState::Document*>> attached;
-        std::size_t array=bridge.instances.size()*6*word_;
+        std::size_t array=count_*6*word_;
         std::size_t arrays_end=array;
         for(const auto& [id,doc]:bridge.documents){
-            const auto& instance=bridge.instances.at(doc.instance);
+            if(!included(doc.instance))continue;   // 也排除實例已不存在的文件
+            const auto& instance=bridge.instances.find(doc.instance)->second;
             // 清單只包含已附加且啟用日誌的資料庫。
             constexpr unsigned read_only=1,recovery_off=8;
             if((doc.flags&(read_only|recovery_off)) || instance.parameters.at(34).text==u"off")continue;
@@ -41,6 +48,7 @@ public:
         bytes_.resize(arrays_end);
         std::size_t row=0;
         for(const auto& [id,instance]:bridge.instances){
+            if(!included(id))continue;
             const auto& databases=attached[id];
             word(row,id);
             word(row+2*word_,databases.size());
@@ -59,6 +67,7 @@ public:
         }
     }
     std::size_t size()const{return bytes_.size();}
+    std::size_t count()const{return count_;}
     void write(GuestMemory& memory,std::uint64_t base){
         if(word_==4)require(base<=UINT32_MAX && bytes_.size()<=UINT32_MAX-base,-1011);
         for(const auto& [field,offset]:pointers_)word(field,base+offset);

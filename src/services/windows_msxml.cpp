@@ -7,13 +7,25 @@
 #include <libxml/xpathInternals.h>
 #include <libxml/xmlschemas.h>
 #include <libxml/xmlerror.h>
+#include <libxml/xmlreader.h>
+#include <libxml/entities.h>
+#include <libxml/SAX2.h>
+#include <libxml/parserInternals.h>
+#include "ansi_codepage.hpp"
+#include "mlang_conversion.hpp"
 #include <algorithm>
+#include <array>
+#include <climits>
+#include <map>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <functional>
 
 namespace x64arm {
 namespace {
 #include "msxml_vtables.inc"
+#include "xmllite_support.inc"
 constexpr std::uint32_t invalid=0x80070057U, pointer_error=0x80004003U, no_interface=0x80004002U, e_fail=0x80004005U, e_notimpl=0x80004001U, out_of_memory=0x8007000eU;
 constexpr std::size_t max_document_bytes=32U*1024U*1024U;
 struct XmlError {std::uint32_t code;};
@@ -114,6 +126,8 @@ struct MsxmlState {
     };
     std::map<std::uint64_t,Object> objects;std::map<Kind,std::uint64_t> tables;unsigned server_locks{};
 };
+// WindowsServices 解構時呼叫：移除以該實例為鍵的 xmllite 狀態（vtable 與物件位址只在原客體記憶體有效）。
+void xmllite_forget(const void* owner){xmllite::forget(owner);}
 namespace {
 std::span<const WindowsServiceDescriptor> attribute_methods(){
     static const auto table=[]{std::vector<WindowsServiceDescriptor> out(std::begin(node_methods),std::end(node_methods));
@@ -166,7 +180,11 @@ std::span<const WindowsServiceDescriptor> msxml_service_descriptors(){
         for(auto table:{std::span<const WindowsServiceDescriptor>(node_methods),std::span<const WindowsServiceDescriptor>(document_methods),std::span<const WindowsServiceDescriptor>(list_methods),std::span<const WindowsServiceDescriptor>(element_methods),
                 std::span<const WindowsServiceDescriptor>(map_methods),std::span<const WindowsServiceDescriptor>(parse_error_methods),std::span<const WindowsServiceDescriptor>(schema_methods),attribute_methods()})
             for(const auto& item:table)if(std::none_of(out.begin(),out.end(),[&](auto& current){return current.symbol==item.symbol;}))out.push_back(item);
-        out.push_back({"internal-msxml","CreateInstance",4});out.push_back({"internal-msxml","LockServer",2});return out;
+        out.push_back({"internal-msxml","CreateInstance",4});out.push_back({"internal-msxml","LockServer",2});
+        // xmllite.dll 匯出與其 COM 物件方法（同一服務入口；以 family 與 symbol 去重，避免與 MSXML 同名方法互相吃掉）。
+        for(auto table:{std::span<const WindowsServiceDescriptor>(xmllite::exports),std::span<const WindowsServiceDescriptor>(xmllite::reader_methods),std::span<const WindowsServiceDescriptor>(xmllite::writer_methods)})
+            for(const auto& item:table)if(std::none_of(out.begin(),out.end(),[&](auto& current){return current.family==item.family && current.symbol==item.symbol;}))out.push_back(item);
+        return out;
     }();return descriptors;
 }
 bool WindowsServices::begin_msxml_com(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
@@ -176,6 +194,9 @@ bool WindowsServices::begin_msxml_com(GuestState& state,GuestMemory& memory,cons
     (void)invoke_msxml(state,memory,service);return true;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_msxml(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if(service.family=="internal-xmllite" || service.family=="xmllite.dll"){
+#include "xmllite_methods.inc"
+    }
     using Kind=MsxmlState::Kind;const WindowsCall arg(state,memory,service);const auto name=service.symbol;
     const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);std::uint32_t result=0;const unsigned variant_size=x86_?16U:24U;
     const auto output=[&](std::uint64_t at,std::uint64_t value){require(at,pointer_error);memory.store(GuestAddress{at},bits,value);};

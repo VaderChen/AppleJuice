@@ -1312,5 +1312,19 @@ end KeQueryTimeIncrement
 #include "guest_relative_sd.inc"
 #include "guest_acl_information.inc"
 
+// InitializeSRWLock：Windows 只把字組寫成 SRWLOCK_INIT。字組 bit1（有等待者，保留到最後一位等待者離開）為 0 時
+// 一定沒有宿主等待中的 SRW 等待者，直接以 CAS 寫 0（字組在讀取後被改動就交回原服務）；bit1 為 1 時交回原服務，
+// 由它檢查重新初始化等待中的物件。Forza Horizon 6 載入期間每秒約 3.4 萬次，原本每次都是 worker 服務往返。
+entry InitializeSRWLock
+    mov rax, qword ptr [rcx]
+    test al, 2
+    jne 1f
+    xor edx, edx
+    lock cmpxchg qword ptr [rcx], rdx
+    jne 1f
+    ret
+1:
+slow_end InitializeSRWLock
+
 .globl _guest_thread_end
 _guest_thread_end:

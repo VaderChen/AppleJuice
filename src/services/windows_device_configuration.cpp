@@ -12,6 +12,8 @@
 #include "x64arm/windows_raw_input.hpp"
 #include "x64arm/usb.hpp"
 #include "x64arm/windows_guid.hpp"
+#include "x64arm/windows_icon.hpp"
+#include "x64arm/windows_system_paths.hpp"
 #include "x64arm/windows_version.hpp"
 #include "x64arm/security_descriptor.hpp"
 #include "windows_display_identity.hpp"
@@ -93,6 +95,7 @@ std::uint32_t write_registry_key_locked(RegistryState& registry,RegistryTransact
         if(registry.keys.try_emplace(key).second && key.size()>1){const auto start=key.find_last_of(u'\\')+1;registry.display_names[key]=display_path.substr(start,key.size()-start);}
         if(end==path.npos)break;
     }
+    if(registry.keys.size()>4096){registry=before;return 8;} // 與登錄檔載入的索引上限一致（超過時下次載入會失敗）。
     auto& entries=registry.keys[path];
     for(const auto& name:remove)if(const auto old=entries.find(folded(name));old!=entries.end()){registry.bytes-=old->second.bytes.size();--registry.values;entries.erase(old);}
     for(const auto& [name,value]:values){
@@ -107,14 +110,18 @@ std::uint32_t write_registry_key(RegistryState& registry,const std::filesystem::
     RegistryTransaction transaction(registry,file);if(transaction.error)return transaction.error;
     return write_registry_key_locked(registry,transaction,display_path,values,remove,limit);
 }
-std::uint32_t erase_registry_tree(RegistryState& registry,const std::filesystem::path& file,const std::u16string& display_path){
-    RegistryTransaction transaction(registry,file);if(transaction.error)return transaction.error;
+// 刪除登錄鍵與子鍵：_locked 版本用於呼叫者已持有可寫交易時（不可再開巢狀交易）。
+std::uint32_t erase_registry_tree_locked(RegistryState& registry,RegistryTransaction& transaction,const std::u16string& display_path){
     const auto before=registry;const auto path=folded(display_path),prefix=path+u"\\";
     const auto drop=[&](auto item){for(const auto& [value_name,value]:item->second){(void)value_name;registry.bytes-=value.bytes.size();--registry.values;}
         registry.security_descriptors.erase(item->first);registry.display_names.erase(item->first);registry.modified_times.erase(item->first);registry.classes.erase(item->first);registry.volatile_keys.erase(item->first);return registry.keys.erase(item);};
     for(auto item=registry.keys.lower_bound(prefix);item!=registry.keys.end() && item->first.starts_with(prefix);)item=drop(item);
     if(const auto item=registry.keys.find(path);item!=registry.keys.end())drop(item);
     if(const auto error=transaction.commit();error){registry=before;return error;}return 0;
+}
+std::uint32_t erase_registry_tree(RegistryState& registry,const std::filesystem::path& file,const std::u16string& display_path){
+    RegistryTransaction transaction(registry,file);if(transaction.error)return transaction.error;
+    return erase_registry_tree_locked(registry,transaction,display_path);
 }
 // devnode 屬性寫入 Enum\<instance>：對應 CM_DRP 的值覆寫或刪除，客體自行寫入的其他值保留。
 std::uint32_t write_enum_key(RegistryState& registry,const std::filesystem::path& file,const DeviceNode& node,std::size_t limit){
@@ -316,6 +323,168 @@ std::optional<std::uint32_t> WindowsServices::invoke_smart_card_class_installer(
     }catch(const MemoryFault&){return finish(1784);}
     catch(const SecurityDescriptorError& error){return finish(error.code);}
     catch(const std::bad_alloc&){return finish(8);}
+}
+// 裝置驅動程式綁定：DiInstallDriver（windows_driver_packages.inc）與 DiInstallDevice、DiRollbackDriver、DiShowUpdateDevice
+//（windows_device_driver_install.inc）共用。功能由原生後端提供，不執行 INF 安裝段落與核心驅動：SetupAPI 建立的 root 虛擬裝置配置
+// Control\Class\{guid}\NNNN 並改寫 Enum 鍵的類別、描述與製造商，沒有可載入的原生後端（CM_PROB_DRIVER_FAILED_LOAD）；原生裝置沿用既有
+// Driver 鍵，類別由宿主功能決定。驅動軟體鍵寫入 DriverDesc、ProviderName、MatchingDeviceId、InfPath、InfSection、DriverDate、DriverVersion。
+// 備份驅動：綁定時 backup 為 true、裝置目前的驅動運作正常（沒有問題碼）且換成不同套件，被換掉的驅動（InfPath、InfSection、
+// MatchingDeviceId）記在 HKLM\SYSTEM\CurrentControlSet\Control\x64arm\DriverBackup\<執行個體 ID，'\' 改為 '#'>，每個裝置只保留一個。
+namespace {
+const std::u16string& driver_class_root(){static const std::u16string root=std::u16string(1,2)+u"\\SYSTEM\\CurrentControlSet\\Control\\Class\\";return root;}
+std::u16string driver_backup_path(const DeviceNode& node){
+    auto id=node.id;std::replace(id.begin(),id.end(),u'\\',u'#');return std::u16string(1,2)+u"\\SYSTEM\\CurrentControlSet\\Control\\x64arm\\DriverBackup\\"+id;
+}
+std::u16string registry_string(const RegistryValue& value){
+    std::u16string text;for(std::size_t i=0;i+1<value.bytes.size();i+=2){const auto c=static_cast<char16_t>(value.bytes[i]|(std::uint16_t{value.bytes[i+1]}<<8));if(!c)break;text.push_back(c);}return text;
+}
+std::pair<std::u16string,RegistryValue> registry_text_entry(std::u16string name,std::u16string_view value){
+    RegistryValue data;data.type=1;data.bytes=utf16_bytes(value);data.display_name=name;return {std::move(name),std::move(data)};
+}
+// 一個登錄鍵的值（名稱已摺疊）；鍵不存在時為空。
+std::map<std::u16string,RegistryValue> registry_key_values(RegistryState& registry,const std::filesystem::path& file,const std::u16string& path){
+    RegistryTransaction view(registry,file,nullptr,true);const auto key=registry.keys.find(folded(path));
+    return key==registry.keys.end()?std::map<std::u16string,RegistryValue>{}:key->second;
+}
+std::u16string registry_key_text(const std::map<std::u16string,RegistryValue>& values,std::u16string_view name){
+    const auto found=values.find(std::u16string(name));return found==values.end()?std::u16string{}:registry_string(found->second);
+}
+// devnode 的硬體 ID（2）或相容 ID（3），摺疊為小寫。
+std::vector<std::u16string> device_ids(const DeviceNode& node,std::uint32_t property){
+    std::vector<std::u16string> list;const auto found=node.properties.find(property);if(found==node.properties.end())return list;std::u16string item;const auto& bytes=found->second.second.bytes;
+    for(std::size_t i=0;i+1<bytes.size();i+=2){const auto c=static_cast<char16_t>(bytes[i]|(std::uint16_t{bytes[i+1]}<<8));if(c)item.push_back(c);else if(!item.empty()){list.push_back(folded(item));item.clear();}}
+    if(!item.empty())list.push_back(folded(item));
+    return list;
+}
+// 目前綁定的驅動 INF（驅動軟體鍵的 InfPath，摺疊）；沒有綁定時為空。
+std::u16string bound_inf(RegistryState& registry,const std::filesystem::path& file,const DeviceNode& node){
+    const auto driver=property_text(node,10);if(driver.empty())return {};
+    return folded(registry_key_text(registry_key_values(registry,file,driver_class_root()+driver),u"infpath"));
+}
+// 驅動模型對裝置的符合等級：硬體 ID 優先於相容 ID，愈前面的 ID 等級愈高（硬體 ID 為索引，相容 ID 為 0x1000＋索引）；不符合時為空。
+std::optional<std::pair<std::size_t,std::u16string>> driver_match(const driver_store::Model& model,const std::vector<std::u16string>& hardware,const std::vector<std::u16string>& compatible){
+    for(std::size_t rank=0;rank<hardware.size()+compatible.size();++rank){
+        const auto& id=rank<hardware.size()?hardware[rank]:compatible[rank-hardware.size()];
+        if(std::find(model.ids.begin(),model.ids.end(),id)!=model.ids.end())return std::pair{rank<hardware.size()?rank:0x1000+rank,id};
+    }
+    return std::nullopt;
+}
+// driver store（%windir%\INF）中符合裝置的驅動，依符合等級、日期、版本排序（較佳者在前）；原生裝置只接受與裝置類別相同的驅動。
+struct DriverCandidate {driver_store::Model model;std::u16string matched;std::size_t rank{};};
+std::vector<DriverCandidate> driver_candidates(ReadOnlyFiles& fs,const DeviceNode& node){
+    const auto hardware=device_ids(node,2),compatible=device_ids(node,3);std::vector<DriverCandidate> result;
+    for(const auto& file:driver_store::inf_files(fs,std::u16string(driver_store::inf_directory)))for(auto& model:driver_store::models(fs,file,false)){
+        if(!node.setup_created && model.class_guid!=node.guid)continue;
+        if(auto match=driver_match(model,hardware,compatible)){if(result.size()>=4096)throw driver_store::Error{8};result.push_back({std::move(model),std::move(match->second),match->first});}
+    }
+    std::stable_sort(result.begin(),result.end(),[](const auto& a,const auto& b){
+        if(a.rank!=b.rank)return a.rank<b.rank;if(a.model.date!=b.model.date)return a.model.date>b.model.date;return a.model.version>b.model.version;});
+    return result;
+}
+}
+std::uint32_t WindowsServices::bind_device_driver(std::uint32_t handle,const driver_store::Model& model,const std::u16string& matched,bool backup){
+    auto& node=device_configuration_->nodes.at(handle);
+    std::u16string driver=property_text(node,10);const auto previous_driver=driver;
+    if(!node.setup_created && driver.empty())return 50; // 原生裝置沒有驅動軟體鍵：功能由宿主決定，不能另行綁定。
+    if(!node.setup_created && model.class_guid!=node.guid)return 0xe0000201U; // ERROR_CLASS_MISMATCH：原生裝置的類別不可改變
+    const auto oem=driver_store::leaf_of(model.filename),current=bound_inf(runtime_.registry,registry_file_,node);
+    // 換掉運作正常的驅動前先讀出它的套件資訊，綁定成功後才寫成備份。
+    std::vector<std::pair<std::u16string,RegistryValue>> saved;
+    if(backup && !current.empty() && current!=folded(oem) && !node.problem){
+        const auto values=registry_key_values(runtime_.registry,registry_file_,driver_class_root()+driver);
+        saved={registry_text_entry(u"InfPath",registry_key_text(values,u"infpath")),registry_text_entry(u"InfSection",registry_key_text(values,u"infsection")),
+               registry_text_entry(u"MatchingDeviceId",registry_key_text(values,u"matchingdeviceid"))};
+    }
+    if(model.class_guid==smart_card_reader_class)
+        if(const auto error=start_smart_card_resource_manager())return error;
+    if(node.setup_created){
+        const auto inf=driver_store::parse(*driver_store::read_file(filesystem_,model.filename));
+        const auto class_name=driver_store::expand(inf,driver_store::value(inf,u"version",u"class"));
+        const auto guid_text=guid_name(model.class_guid);
+        if(driver.empty() || folded(driver.substr(0,driver.find(u'\\')))!=guid_text){
+            driver.clear();RegistryTransaction view(runtime_.registry,registry_file_,nullptr,true);
+            for(unsigned number=0;number<10000;++number){const auto digits=std::to_string(number);auto candidate=guid_text+u"\\"+std::u16string(4-digits.size(),u'0');candidate.append(digits.begin(),digits.end());
+                if(!runtime_.registry.keys.contains(folded(driver_class_root()+candidate))){driver=std::move(candidate);break;}}
+            if(driver.empty())return 8;
+        }
+        auto previous=node;
+        node.guid=model.class_guid;node.class_guid=guid_text;
+        for(const auto property:{1U,8U,9U,10U,12U})node.properties.erase(property);
+        text_property(node,1,u"DeviceDesc",model.description);text_property(node,9,u"ClassGUID",guid_text);if(!class_name.empty())text_property(node,8,u"Class",class_name);
+        text_property(node,10,u"Driver",driver);if(!model.manufacturer.empty())text_property(node,12,u"Mfg",model.manufacturer);
+        if(const auto error=write_enum_key(runtime_.registry,registry_file_,node,output_limit)){node=std::move(previous);return error;}
+        node.problem=setup_problem(node);node.status=0x0401U;
+    }
+    // DriverDate 為 M-D-YYYY、DriverVersion 為 a.b.c.d，與 INF DriverVer 一致。
+    std::u16string date_text,version_text;
+    if(model.date){const auto days=std::chrono::sys_days{std::chrono::days{static_cast<long>(model.date/UINT64_C(864000000000))-134774}};const std::chrono::year_month_day ymd{days};
+        date_text=utf8_to_utf16(std::to_string(static_cast<unsigned>(ymd.month()))+"-"+std::to_string(static_cast<unsigned>(ymd.day()))+"-"+std::to_string(static_cast<int>(ymd.year())));}
+    if(model.version)version_text=utf8_to_utf16(std::to_string(model.version>>48)+"."+std::to_string((model.version>>32)&0xffff)+"."+std::to_string((model.version>>16)&0xffff)+"."+std::to_string(model.version&0xffff));
+    std::vector<std::pair<std::u16string,RegistryValue>> values{registry_text_entry(u"DriverDesc",model.description),registry_text_entry(u"ProviderName",model.provider),
+        registry_text_entry(u"MatchingDeviceId",matched),registry_text_entry(u"InfPath",oem),registry_text_entry(u"InfSection",model.section)};
+    std::vector<std::u16string> removed;
+    if(!date_text.empty())values.push_back(registry_text_entry(u"DriverDate",date_text));else removed.emplace_back(u"DriverDate");
+    if(!version_text.empty())values.push_back(registry_text_entry(u"DriverVersion",version_text));else removed.emplace_back(u"DriverVersion");
+    if(const auto error=write_registry_key(runtime_.registry,registry_file_,driver_class_root()+driver,values,removed,output_limit))return error;
+    if(!saved.empty())(void)write_registry_key(runtime_.registry,registry_file_,driver_backup_path(node),saved,{},output_limit); // 備份寫入失敗不影響已完成的安裝
+    // 類別改變時 Driver 已改指向新類別下的鍵：刪除不再被引用的舊驅動軟體鍵（與 unbind_device_driver 相同；清除失敗不影響已完成的安裝）。
+    if(node.setup_created && !previous_driver.empty() && folded(previous_driver)!=folded(driver))
+        (void)erase_registry_tree(runtime_.registry,registry_file_,driver_class_root()+previous_driver);
+    return 0;
+}
+std::uint32_t WindowsServices::unbind_device_driver(std::uint32_t handle){
+    // 移除裝置的驅動設定：root 虛擬裝置刪除驅動軟體鍵並清除 Driver／Mfg（回到 CM_PROB_FAILED_INSTALL）；原生裝置保留 Driver 鍵，只刪除套件資訊。
+    auto& node=device_configuration_->nodes.at(handle);const auto driver=property_text(node,10);if(driver.empty())return 0;
+    if(node.setup_created){
+        if(const auto error=erase_registry_tree(runtime_.registry,registry_file_,driver_class_root()+driver))return error;
+        node.properties.erase(10);node.properties.erase(12);
+        if(const auto error=write_enum_key(runtime_.registry,registry_file_,node,output_limit))return error;
+        node.problem=setup_problem(node);return 0;
+    }
+    return write_registry_key(runtime_.registry,registry_file_,driver_class_root()+driver,{},
+        {u"DriverDesc",u"ProviderName",u"DriverDate",u"DriverVersion",u"MatchingDeviceId",u"InfPath",u"InfSection"},output_limit);
+}
+std::uint32_t WindowsServices::install_driver_package_on_devices(const std::u16string& published,bool force,bool backup){
+    // 已發佈套件（%windir%\INF\oemN.inf）綁定到所有符合的已註冊且存在的 devnode；已有其他驅動的裝置只有 force 時才換。
+    refresh_device_configuration(false);
+    const auto models=driver_store::models(filesystem_,published,false);const auto oem=folded(driver_store::leaf_of(published));
+    for(auto& [handle,node]:device_configuration_->nodes){
+        if(node.pending_set || !node.present)continue;
+        const auto hardware=device_ids(node,2),compatible=device_ids(node,3);std::optional<std::pair<std::size_t,std::u16string>> best;const driver_store::Model* chosen=nullptr;
+        for(const auto& model:models){
+            if(!node.setup_created && model.class_guid!=node.guid)continue; // 原生裝置的類別由宿主功能決定。
+            if(auto match=driver_match(model,hardware,compatible);match && (!best || match->first<best->first)){best=std::move(match);chosen=&model;}
+        }
+        if(!chosen)continue;
+        const auto current=bound_inf(runtime_.registry,registry_file_,node);if(current==oem || (!current.empty() && !force))continue;
+        if(!node.setup_created && property_text(node,10).empty())continue;
+        if(const auto error=bind_device_driver(handle,*chosen,best->second,backup))return error;
+    }
+    return 0;
+}
+std::uint32_t WindowsServices::rollback_device_driver(std::uint32_t handle,bool apply){
+    // 備份驅動仍在 driver store（相同 INF、安裝段落，且有符合的 ID）才可回復；備份失效時一併清除並視為沒有備份（ERROR_NO_MORE_ITEMS）。
+    auto& node=device_configuration_->nodes.at(handle);const auto path=driver_backup_path(node);
+    const auto values=registry_key_values(runtime_.registry,registry_file_,path);
+    const auto inf=folded(registry_key_text(values,u"infpath")),section=folded(registry_key_text(values,u"infsection")),matched=folded(registry_key_text(values,u"matchingdeviceid"));
+    if(inf.empty())return 259;
+    std::u16string published;
+    for(const auto& file:driver_store::inf_files(filesystem_,std::u16string(driver_store::inf_directory)))if(folded(driver_store::leaf_of(file))==inf)published=file;
+    std::optional<driver_store::Model> model;
+    if(!published.empty())for(auto& item:driver_store::models(filesystem_,published,false))
+        if(folded(item.section)==section && (matched.empty() || std::find(item.ids.begin(),item.ids.end(),matched)!=item.ids.end())){model=std::move(item);break;}
+    if(!model){(void)erase_registry_tree(runtime_.registry,registry_file_,path);return 259;}
+    if(!apply)return 0;
+    const auto replaced=bound_inf(runtime_.registry,registry_file_,node);
+    // 無論備份驅動是否比目前的驅動更適合，一律安裝；回復後不再保留備份。
+    if(const auto error=bind_device_driver(handle,*model,matched.empty()?model->ids.front():matched,false))return error;
+    (void)erase_registry_tree(runtime_.registry,registry_file_,path);
+    // 被換掉的驅動不是內建驅動（oemN.inf）且沒有其他裝置使用時，從系統移除。
+    if(!replaced.empty() && replaced!=inf && replaced.starts_with(u"oem") &&
+       std::none_of(device_configuration_->nodes.begin(),device_configuration_->nodes.end(),[&](const auto& item){return bound_inf(runtime_.registry,registry_file_,item.second)==replaced;}))
+        for(const auto& file:driver_store::inf_files(filesystem_,std::u16string(driver_store::inf_directory)))
+            if(folded(driver_store::leaf_of(file))==replaced){try{driver_store::remove_package(filesystem_,file);}catch(const driver_store::Error&){}break;}
+    return 0;
 }
 void WindowsServices::poll_display_children(){
     gui_area_cached_={};
@@ -617,6 +786,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_device_configuration(GuestS
     const std::string_view name=base_name;const bool wide=name.ends_with('W');
     const auto finish=[&](std::uint64_t result)->std::optional<std::uint32_t>{arg.return_to(state,result);return std::nullopt;};
     const auto machine_valid=[&](std::uint64_t handle){return !handle || (device_configuration_ && device_configuration_->machines.contains(handle));};
+#include "setup_wizard_page.inc"
     if(name=="CM_Get_Version" || name=="CM_Is_Version_Available"){
         if(machine_variant && !machine_valid(arg(service.arguments-1))){
             last_error_=6; // ERROR_INVALID_HANDLE；這兩個入口回傳 WORD／BOOL。
@@ -740,6 +910,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_device_configuration(GuestS
             if(arg(5))memory.store(GuestAddress{arg(5)},32,length);if(!arg(3) || arg(4)<length)return failed(122);
             auto bytes=wide?utf16_bytes(path):std::vector<std::uint8_t>(ansi.begin(),ansi.end());if(!wide)bytes.push_back(0);memory.write(GuestAddress{arg(3)},bytes);return finish(1);
         }
+#include "setup_class_icons.inc"
 #include "windows_driver_packages.inc"
         bool enumerate_hid=static_cast<bool>(raw_input_) || name.starts_with("SetupDiClass") || name.starts_with("SetupDiGetClassDescription") || name.starts_with("SetupDiBuildClassInfoList") || name.starts_with("SetupDiOpenClassRegKey");
         if(name.starts_with("SetupDiGetClassDevs")){
@@ -753,7 +924,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_device_configuration(GuestS
             }
         }
         if(name.starts_with("CM_Locate_DevNode") && folded(read(arg(1))).starts_with(u"hid\\"))enumerate_hid=true;
-        if(name.starts_with("DevGetObject") || ((name=="CM_Open_Device_Interface_KeyA" || name=="CM_Open_Device_Interface_KeyW") && arg(0) && folded(read(arg(0))).starts_with(u"\\\\?\\hid")))enumerate_hid=true;
+        if(name.starts_with("DevGetObject") || ((name=="CM_Open_Device_Interface_KeyA" || name=="CM_Open_Device_Interface_KeyW" || name=="CM_Delete_Device_Interface_KeyA" || name=="CM_Delete_Device_Interface_KeyW") &&
+            arg(0) && folded(read(arg(0))).starts_with(u"\\\\?\\hid")))enumerate_hid=true;
         if((name.starts_with("CM_Get_Device_Interface_Property") || name.starts_with("CM_Set_Device_Interface_Property")) && arg(0) && folded(read(arg(0))).starts_with(u"\\\\?\\hid"))enumerate_hid=true;
         // 只讀既有裝置資訊集合成員的呼叫：集合成員在 SetupDiGetClassDevs 等建立時取快照（與 Windows 相同），走訪介面與取介面路徑
         // 不必重新盤點宿主裝置（每次約 0.2 ms：IOKit USB、序列埠、藍牙與登錄同步，且在協調者全停下執行）。《古墓奇兵：暗影》手把輪詢
@@ -803,13 +975,23 @@ std::optional<std::uint32_t> WindowsServices::invoke_device_configuration(GuestS
             if(!type)return erase_registry_tree(runtime_.registry,registry_file_,custom_property_path(node,key));
             RegistryValue value;value.type=0xffff0000U|type;value.bytes.resize(static_cast<std::size_t>(size));if(size)memory.read(GuestAddress{buffer},value.bytes);
             return write_registry_key(runtime_.registry,registry_file_,custom_property_path(node,key),{{std::u16string{},std::move(value)}},{},output_limit);};
-        // 裝置介面的 Device Parameters 鍵（SetupDiOpenDeviceInterfaceRegKey 與 CM_Open_Device_Interface_Key 共用）：第一次開啟時寫入 DeviceInstance、SymbolicLink（序列埠另有 PortName），
-        // 因此每個介面的鍵在此模型中都存在。回傳 Win32 錯誤與 HKEY。
-        const auto open_interface_key=[&](const DeviceNode& node,const std::array<std::uint8_t,16>& guid,std::uint32_t sam)->std::pair<std::uint32_t,std::uint64_t>{
+        // 裝置介面的 Device Parameters 鍵（SetupDiOpenDeviceInterfaceRegKey 與 CM_Open_Device_Interface_Key 共用）：建立時寫入 DeviceInstance、SymbolicLink（序列埠另有 PortName）。
+        // create 為 false（CM 的 RegDisposition_OpenExisting）時鍵不存在回 ERROR_FILE_NOT_FOUND；SetupDiOpenDeviceInterfaceRegKey 與 RegDisposition_OpenAlways 會建立。回傳 Win32 錯誤與 HKEY。
+        const auto interface_key_path=[&](const DeviceNode& node,const std::array<std::uint8_t,16>& guid){
+            auto instance=node.port_name.empty()?node.id:node.port_name;std::replace(instance.begin(),instance.end(),u'\\',u'#');
+            return folded(std::u16string(1,2)+u"\\system\\currentcontrolset\\control\\deviceclasses\\"+guid_name(guid)+u"\\"+instance+u"\\#\\device parameters");};
+        // 刪除介面的 Device Parameters 鍵與子鍵（SetupDiDeleteDeviceInterfaceRegKey 與 CM_Delete_Device_Interface_Key 共用）：寫入 HKLM 需要系統管理員；
+        // 鍵不存在回 ERROR_FILE_NOT_FOUND（與 CM_Delete_Class_Key 一致）。回傳 Win32 錯誤。
+        const auto delete_interface_key=[&](const DeviceNode& node,const std::array<std::uint8_t,16>& guid)->std::uint32_t{
+            if(!administrator())return 5;
+            auto& registry=runtime_.registry;RegistryTransaction transaction(registry,registry_file_);if(transaction.error)return transaction.error;
+            const auto path=interface_key_path(node,guid);if(!registry.keys.contains(path)){transaction.unchanged();return 2;}
+            return erase_registry_tree_locked(registry,transaction,path);};
+        const auto open_interface_key=[&](const DeviceNode& node,const std::array<std::uint8_t,16>& guid,std::uint32_t sam,bool create)->std::pair<std::uint32_t,std::uint64_t>{
             if(runtime_.registry.handles.size()>=4096)return {8,0};
             auto& registry=runtime_.registry;RegistryTransaction transaction(registry,registry_file_);if(transaction.error)return {transaction.error,0};
-            auto instance=node.port_name.empty()?node.id:node.port_name;std::replace(instance.begin(),instance.end(),u'\\',u'#');
-            const auto path=folded(std::u16string(1,2)+u"\\system\\currentcontrolset\\control\\deviceclasses\\"+guid_name(guid)+u"\\"+instance+u"\\#\\device parameters");
+            const auto path=interface_key_path(node,guid);
+            if(!create && !registry.keys.contains(path)){transaction.unchanged();return {2,0};}
             if(!registry.keys.contains(path)){
                 std::map<std::u16string,RegistryValue> values;
                 const auto add=[&](std::u16string key,std::u16string_view text){RegistryValue value;value.type=1;value.display_name=key;value.bytes=utf16_bytes(text);values.emplace(folded(std::move(key)),std::move(value));};
@@ -861,7 +1043,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_device_configuration(GuestS
                 const bool size=name.find("_Size")!=name.npos;
                 return monitor_guid(arg(size?1:0)) || starts(arg(size?2:1),display_identity::monitor_instance_prefix);
             }
-            if(name.starts_with("CM_Get_Device_Interface_Property") || name.starts_with("CM_Set_Device_Interface_Property") || name.starts_with("CM_Open_Device_Interface_Key"))return starts(arg(0),display_identity::monitor_interface_prefix);
+            if(name.starts_with("CM_Get_Device_Interface_Property") || name.starts_with("CM_Set_Device_Interface_Property") || name.starts_with("CM_Open_Device_Interface_Key") ||
+               name.starts_with("CM_Delete_Device_Interface_Key"))return starts(arg(0),display_identity::monitor_interface_prefix);
             // 裝置查詢列出全部裝置與介面，包含監視器。
             if(name.starts_with("DevGetObject"))return true;
             return false;
@@ -914,12 +1097,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_device_configuration(GuestS
 #include "windows_device_interface_property_calls.inc"
 #include "windows_device_query.inc"
         if(name.starts_with("SetupDiClass") || name.starts_with("SetupDiGetClassDescription") || name.starts_with("SetupDiBuildClassInfoList") || name.starts_with("SetupDiOpenClassRegKey") ||
-           name=="CM_Enumerate_Classes" || name.starts_with("CM_Get_Class_") || name.starts_with("CM_Open_Class_Key") || name.starts_with("CM_Set_Class_Registry_Property")){
+           name=="CM_Enumerate_Classes" || name.starts_with("CM_Get_Class_") || name.starts_with("CM_Open_Class_Key") || name.starts_with("CM_Set_Class_Registry_Property") ||
+           name.starts_with("CM_Set_Class_Property")){
 #include "windows_setup_classes.inc"
         }
 
         // SetupAPI 的集合只引用同一組 CM devnode；軟體 key 由共用裝置模型產生。
-        if(name.starts_with("SetupDi") || name=="DiUninstallDevice"){
+        if(name.starts_with("SetupDi") || name=="DiUninstallDevice" || name=="DiInstallDevice" || name=="DiRollbackDriver" || name=="DiShowUpdateDevice"){
 #include "windows_setupapi.inc"
         }
         if(name=="CM_Create_DevNodeA" || name=="CM_Create_DevNodeW"){

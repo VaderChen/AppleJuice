@@ -71,6 +71,12 @@ inline constexpr ForwardedExports rich_edit_forwarders[]{
     {"msftedit.dll","riched20.dll",rich_edit_text_iids}
 };
 
+// coremessaging.dll 的 CreateDispatcherQueueController 與 Windows.System.DispatcherQueue 共用 WinRT 系統客體的佇列實作。
+inline constexpr ForwardedExportName coremessaging_names[]{{"CreateDispatcherQueueController",3}};
+inline constexpr ForwardedExports coremessaging_forwarders[]{
+    {"coremessaging.dll","applejuice-winrt-system.dll",coremessaging_names}
+};
+
 // VC14 主 DLL 原有的 char16_t／char32_t + char 相容名稱，與 codecvt 輔助 DLL 共用同一份可寫 id。
 inline constexpr ForwardedExportName codecvt_char_ids[]{
     {"?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A",3},
@@ -217,12 +223,24 @@ inline constexpr ForwardedExportName sspi_package_credentials[]{
     {"QuerySecurityPackageInfoA",3},{"QuerySecurityPackageInfoW",3}
 };
 inline constexpr ForwardedExportName sspi_credential_attributes[]{
-    {"QueryCredentialsAttributesA",3},{"QueryCredentialsAttributesW",3}
+    {"ChangeAccountPasswordA",3},{"ChangeAccountPasswordW",3},{"QueryCredentialsAttributesA",3},{"QueryCredentialsAttributesW",3},
+    {"SetCredentialsAttributesA",3},{"SetCredentialsAttributesW",3}
+};
+// 安全性內容的模擬／簽章與套件管理、內容匯出入；schannel 只轉送前者。
+inline constexpr ForwardedExportName sspi_context_tokens[]{
+    {"ImpersonateSecurityContext",3},{"MakeSignature",3},{"RevertSecurityContext",3},{"VerifySignature",3}
+};
+inline constexpr ForwardedExportName sspi_package_admin[]{
+    {"AddSecurityPackageA",3},{"AddSecurityPackageW",3},{"DeleteSecurityPackageA",3},{"DeleteSecurityPackageW",3},
+    {"ExportSecurityContext",3},{"ImportSecurityContextA",3},{"ImportSecurityContextW",3},{"QuerySecurityContextToken",3}
 };
 inline constexpr ForwardedExports sspi_credential_forwarders[]{
     {"schannel.dll","secur32.dll",sspi_package_credentials},
+    {"schannel.dll","secur32.dll",sspi_context_tokens},
     {"security.dll","secur32.dll",sspi_package_credentials},
     {"security.dll","secur32.dll",sspi_credential_attributes},
+    {"security.dll","secur32.dll",sspi_context_tokens},
+    {"security.dll","secur32.dll",sspi_package_admin},
     {"sspicli.dll","secur32.dll",sspi_package_credentials},
     {"sspicli.dll","secur32.dll",sspi_credential_attributes}
 };
@@ -262,14 +280,23 @@ inline constexpr ForwardedExportName shell_process_forwarders[]{{"#369",3,"Creat
 inline constexpr ForwardedExportName shell_message_box_ordinals[]{
     {"#182",3,"ShellMessageBoxW"},{"#183",3,"ShellMessageBoxA"}
 };
+// 預設資料夾檢視（DefView）與搜尋子選單在 Shell Link 客體元件中實作；序號與名稱都轉送。
+inline constexpr ForwardedExportName shell_view_names[]{
+    {"#149",3,"SHFind_InitMenuPopup"},{"#174",3,"SHCreateShellFolderViewEx"},{"#256",3,"SHCreateShellFolderView"},
+    {"#73",3,"SHShellFolderView_Message"},{"SHCreateShellFolderView",3},{"SHCreateShellFolderViewEx",3},
+    {"SHFind_InitMenuPopup",3},{"SHShellFolderView_Message",3}
+};
 // Windows.Storage 的 Shell 入口共用 Shell32 的權杖、原則、圖示快取與檔案總管狀態。
 inline constexpr ForwardedExportName storage_shell_names[]{
     {"#100",3,"SHRestricted"},{"#680",3,"IsUserAnAdmin"},{"IsUserAnAdmin",3},
-    {"SHGetStockIconInfo",3},{"SHHandleUpdateImage",3},{"SHOpenFolderAndSelectItems",3},
-    {"SHRestricted",3},{"SHSetLocalizedName",3},{"SHUpdateImageA",3},{"SHUpdateImageW",3},
+    {"SHAssocEnumHandlers",3},{"SHAssocEnumHandlersForProtocolByApplication",3},{"SHCreateAssociationRegistration",3},
+    {"SHFindFiles",3},{"SHGetStockIconInfo",3},{"SHHandleUpdateImage",3},
+    {"SHOpenFolderAndSelectItems",3},{"SHResolveLibrary",3},{"SHRestricted",3},{"SHSetLocalizedName",3},
+    {"SHSetTemporaryPropertyForItem",3},{"SHUpdateImageA",3},{"SHUpdateImageW",3},
     {"ShellExecuteA",3},{"ShellExecuteExW",3},{"ShellExecuteW",3}
 };
 inline constexpr ForwardedExports shell_forwarders[]{
+    {"shell32.dll","applejuice-shell-link.dll",shell_view_names},
     {"shell32.dll","shlwapi.dll",shell_message_box_ordinals},
     {"shlwapi.dll","user32.dll",shell_dialog_forwarders},
     {"shlwapi.dll","gdi32.dll",shell_gdi_forwarders},
@@ -325,7 +352,7 @@ static_assert(std::ranges::is_sorted(driver_string_forwarders,{},&ForwardedExpor
 
 inline constexpr ForwardedExportName server_query_names[]{
     {"NetFileEnum",3},{"NetRemoteTOD",3},{"NetServerDiskEnum",3},{"NetServerGetInfo",3},{"NetSessionEnum",3},
-    {"NetShareEnum",3},{"NetShareGetInfo",3}
+    {"NetShareAdd",3},{"NetShareDel",3},{"NetShareDelEx",3},{"NetShareEnum",3},{"NetShareGetInfo",3}
 };
 static_assert(std::ranges::is_sorted(server_query_names,{},&ForwardedExportName::name));
 inline constexpr ForwardedExportName domain_role_names[]{
@@ -336,8 +363,11 @@ inline constexpr ForwardedExportName net_buffer_names[]{
     {"NetApiBufferSize",3},{"NetapipBufferAllocate",3}
 };
 inline constexpr ForwardedExportName workstation_query_names[]{
-    {"NetGetJoinInformation",3},{"NetWkstaGetInfo",3},{"NetWkstaTransportEnum",3},
-    {"NetWkstaUserEnum",3},{"NetWkstaUserGetInfo",3}
+    {"NetAddAlternateComputerName",3},{"NetEnumerateComputerNames",3},{"NetGetJoinInformation",3},{"NetGetJoinableOUs",3},{"NetJoinDomain",3},
+    {"NetRemoveAlternateComputerName",3},{"NetRenameMachineInDomain",3},{"NetSetPrimaryComputerName",3},{"NetUnjoinDomain",3},{"NetUseAdd",3},
+    {"NetUseDel",3},{"NetUseEnum",3},{"NetUseGetInfo",3},{"NetValidateName",3},{"NetWkstaGetInfo",3},
+    {"NetWkstaSetInfo",3},{"NetWkstaTransportAdd",3},{"NetWkstaTransportDel",3},{"NetWkstaTransportEnum",3},{"NetWkstaUserEnum",3},
+    {"NetWkstaUserGetInfo",3},{"NetWkstaUserSetInfo",3}
 };
 static_assert(std::ranges::is_sorted(workstation_query_names,{},&ForwardedExportName::name));
 // 這些入口共用同一個客體配置器及虛擬電腦的網域狀態。
@@ -431,12 +461,17 @@ inline constexpr ForwardedExports executive_forwarders[]{
 };
 inline constexpr auto mapi_packed_names=[]{
     auto names=std::to_array<ForwardedExportName>({
-        {"GetTnefStreamCodepage",3},{"#154",3,"GetTnefStreamCodepage"},
-        {"MAPIInitialize",3},{"#20",3,"MAPIInitialize"},
-        {"MAPIUninitialize",3},{"#22",3,"MAPIUninitialize"},
-        {"OpenStreamOnFile",3},{"#148",3,"OpenStreamOnFile"},
-        {"WrapCompressedRTFStream",3},{"#186",3,"WrapCompressedRTFStream"},
-#define MAPI_PACKED(name,bytes,ordinal) {#name "@" #bytes,3,#name},{"#" #ordinal,3,#name},
+        // 這八個在 x86 另有未修飾名稱與序號；x64 的未修飾名稱由下方巨集一併產生。
+        {"GetTnefStreamCodepage",1},{"#154",3,"GetTnefStreamCodepage"},
+        {"OpenTnefStream",1},{"#150",3,"OpenTnefStream"},
+        {"OpenTnefStreamEx",1},{"#152",3,"OpenTnefStreamEx"},
+        {"RTFSync",1},{"#184",3,"RTFSync"},
+        {"MAPIInitialize",1},{"#20",3,"MAPIInitialize"},
+        {"MAPIUninitialize",1},{"#22",3,"MAPIUninitialize"},
+        {"OpenStreamOnFile",1},{"#148",3,"OpenStreamOnFile"},
+        {"WrapCompressedRTFStream",1},{"#186",3,"WrapCompressedRTFStream"},
+// x86 匯出「名稱@位元組數」，x64 匯出未修飾名稱（x64 匯入庫與 MAPI 載入器的形式）；序號兩者相同。
+#define MAPI_PACKED(name,bytes,ordinal) {#name "@" #bytes,3,#name},{#name,2,#name},{"#" #ordinal,3,#name},
 #include "mapi_packed_exports.inc"
 #undef MAPI_PACKED
     });
@@ -501,6 +536,7 @@ inline constexpr ForwardedExportName d2d_device_names[]{
 };
 inline constexpr ForwardedExports d2d_device_forwarders[]{{"d2d1.dll","applejuice-d2d-device.dll",d2d_device_names}};
 inline constexpr ForwardedExportName dcomp_device_names[]{
+    {"DCompositionAttachMouseDragToHwnd",3},{"DCompositionAttachMouseWheelToHwnd",3},
     {"DCompositionCreateDevice",3},{"DCompositionCreateDevice2",3},{"DCompositionCreateDevice3",3},{"DllCanUnloadNow",3}
 };
 inline constexpr ForwardedExports dcomp_device_forwarders[]{{"dcomp.dll","applejuice-dcomp-device.dll",dcomp_device_names}};
@@ -512,10 +548,16 @@ inline constexpr ForwardedExports mf_readwrite_forwarders[]{{"mfreadwrite.dll","
 inline constexpr ForwardedExportName mf_presentation_clock_names[]{{"MFCreatePresentationClock",3}};
 inline constexpr ForwardedExportName mf_sample_copier_names[]{{"MFCreateSampleCopierMFT",3}};
 inline constexpr ForwardedExportName mf_media_sink_names[]{
-    {"MFCreate3GPMediaSink",3},{"MFCreateAC3MediaSink",3},{"MFCreateADTSMediaSink",3},
-    {"MFCreateFMPEG4MediaSink",3},{"MFCreateMP3MediaSink",3},{"MFCreateMPEG4MediaSink",3}
+    {"MFCreate3GPMediaSink",3},{"MFCreateAC3MediaSink",3},{"MFCreateADTSMediaSink",3},{"MFCreateASFMediaSink",3},{"MFCreateASFStreamingMediaSink",3},
+    {"MFCreateFMPEG4MediaSink",3},{"MFCreateMP3MediaSink",3},{"MFCreateMPEG4MediaSink",3},
+    {"MFCreateTranscodeSinkActivate",3},{"MFCreateTranscodeTopology",3}
 };
-inline constexpr ForwardedExportName mf_topology_names[]{{"MFCreateTopoLoader",3},{"MFGetTopoNodeCurrentType",3}};
+inline constexpr ForwardedExportName mf_topology_names[]{
+    {"MFCreateAggregateSource",3},{"MFCreatePMPMediaSession",3},{"MFCreatePMPServer",3},{"MFCreateProxyLocator",3},
+    {"MFCreateRemoteDesktopPlugin",3},{"MFCreateSequencerSegmentOffset",3},{"MFCreateSequencerSource",3},
+    {"MFCreateStandardQualityManager",3},{"MFCreateTopoLoader",3},{"MFGetTopoNodeCurrentType",3},
+    {"MFReadSequencerSegmentOffset",3},{"MFRequireProtectedEnvironment",3}
+};
 inline constexpr ForwardedExportName mf_wire_names[]{
     {"CopyPropVariant",3},{"CreatePropVariant",3},{"DestroyPropVariant",3},
     {"MFBeginGetHostByName",3},{"MFCompareSockaddrAddresses",3},{"MFCreateMemoryStream",3},
@@ -529,12 +571,24 @@ inline constexpr ForwardedExportName mf_wire_names[]{
 };
 inline constexpr ForwardedExportName mf_audio_renderer_names[]{{"MFCreateAudioRenderer",3}};
 inline constexpr ForwardedExportName mf_video_renderer_names[]{{"MFCreateVideoRenderer",3}};
+inline constexpr ForwardedExportName evr_video_names[]{
+    {"MFCreateVideoMixer",3},{"MFCreateVideoMixerAndPresenter",3},{"MFCreateVideoPresenter",3}
+};
 inline constexpr ForwardedExportName mf_source_plugin_names[]{
     {"MFCreateASFByteStreamPlugin",3},{"MFCreateFileSchemePlugin",3},{"MFCreateHttpSchemePlugin",3},
     {"MFCreateLPCMByteStreamPlugin",3},{"MFCreateMP3ByteStreamPlugin",3},{"MFCreateNetSchemePlugin",3},
     {"MFCreateSecureHttpSchemePlugin",3},{"MFCreateUrlmonSchemePlugin",3}
 };
+// Windows 編碼器 MFT 的 COM 伺服器（CLSID 登錄於 system_registry_defaults.hpp），類別工廠在 applejuice-mf-audio-sink.dll。
+inline constexpr ForwardedExportName mf_encoder_server_names[]{{"DllCanUnloadNow",3},{"DllGetClassObject",3}};
+inline constexpr ForwardedExports mf_encoder_server_forwarders[]{
+    {"mfaacenc.dll","applejuice-mf-audio-sink.dll",mf_encoder_server_names},
+    {"mfh264enc.dll","applejuice-mf-audio-sink.dll",mf_encoder_server_names},
+    {"wmadmoe.dll","applejuice-mf-audio-sink.dll",mf_encoder_server_names},
+    {"wmvencod.dll","applejuice-mf-audio-sink.dll",mf_encoder_server_names}
+};
 inline constexpr ForwardedExports mf_forwarders[]{
+    {"evr.dll","applejuice-mf-video-renderer.dll",evr_video_names},
     {"mf.dll","applejuice-mf-presentation-clock.dll",mf_presentation_clock_names},
     {"mf.dll","applejuice-mf-sample-copier.dll",mf_sample_copier_names},
     {"mf.dll","applejuice-mf-audio-sink.dll",mf_media_sink_names},
@@ -557,16 +611,35 @@ inline constexpr ForwardedExportName ndr_value_names[]{
 #undef NDR_VALUE
 };
 static_assert(std::ranges::is_sorted(ndr_value_names,{},&ForwardedExportName::name));
+inline constexpr ForwardedExportName ndr_cdecl_names[]{
+#define NDR_CDECL(name) {#name,3},
+#include "ndr_cdecl_exports.inc"
+#undef NDR_CDECL
+};
+static_assert(std::ranges::is_sorted(ndr_cdecl_names,{},&ForwardedExportName::name));
 inline constexpr ForwardedExportName ndr_ole_names[]{
     {"NdrOleAllocate",3,"CoTaskMemAlloc"},{"NdrOleFree",3,"CoTaskMemFree"}
 };
 inline constexpr ForwardedExports ndr_forwarders[]{
     {"rpcrt4.dll","applejuice-ndr.dll",ndr_full_pointer_names},
     {"rpcrt4.dll","applejuice-ndr.dll",ndr_value_names},
+    {"rpcrt4.dll","applejuice-ndr.dll",ndr_cdecl_names},
     {"rpcrt4.dll","ole32.dll",ndr_ole_names}
 };
 
-inline constexpr std::span<const ForwardedExports> builtin_forwarder_tables[]{ndr_forwarders,quartz_forwarders,cabinet_version_forwarders,winhttp_com_forwarders,d2d_device_forwarders,dcomp_device_forwarders,mf_readwrite_forwarders,mf_forwarders,winrt_metadata_forwarders,odbc_cursor::forwarders,cm_range_forwarders,ddraw_clipper_forwarders,executive_forwarders,mapi_packed_forwarders,driver_string_forwarders,kernel_cng_forwarders,icmp_query_forwarders,net_management_forwarders,shell_forwarders,d3dx10_forwarders,crt_forwarders,wmi_trace_forwarders,urlmon_property_forwarders,managed_facet_forwarders,codecvt_id_forwarders,unicows_forwarders,updspapi_forwarders,mscat32_forwarders,cryptdll_forwarders,comctl_string_forwarders,rich_edit_forwarders,olepro_forwarders,sspi_credential_forwarders,vcomp_legacy_forwarders,wsock32_exports::forwarders};
+// OLE 1 的伺服器程式庫與用戶端共用同程序的登錄表：olesvr32 的名稱與序號都指向 olecli32 客體映像的 NONAME 序號
+// （100＋olesvr32 的序號）。olecli32 客體只有 x86。
+inline constexpr ForwardedExportName ole1_server_names[]{
+    {"#10",1,"#110"},{"#11",1,"#111"},{"#12",1,"#112"},{"#2",1,"#102"},{"#3",1,"#103"},{"#4",1,"#104"},{"#5",1,"#105"},
+    {"#6",1,"#106"},{"#7",1,"#107"},{"#8",1,"#108"},{"#9",1,"#109"},
+    {"OleBlockServer",1,"#104"},{"OleQueryServerVersion",1,"#112"},{"OleRegisterServer",1,"#102"},{"OleRegisterServerDoc",1,"#106"},
+    {"OleRenameServerDoc",1,"#108"},{"OleRevertServerDoc",1,"#109"},{"OleRevokeObject",1,"#111"},{"OleRevokeServer",1,"#103"},
+    {"OleRevokeServerDoc",1,"#107"},{"OleSavedServerDoc",1,"#110"},{"OleUnblockServer",1,"#105"}
+};
+static_assert(std::ranges::is_sorted(ole1_server_names,{},&ForwardedExportName::name));
+inline constexpr ForwardedExports ole1_server_forwarders[]{{"olesvr32.dll","olecli32.dll",ole1_server_names}};
+
+inline constexpr std::span<const ForwardedExports> builtin_forwarder_tables[]{ole1_server_forwarders,ndr_forwarders,quartz_forwarders,cabinet_version_forwarders,winhttp_com_forwarders,d2d_device_forwarders,dcomp_device_forwarders,mf_readwrite_forwarders,mf_forwarders,mf_encoder_server_forwarders,winrt_metadata_forwarders,odbc_cursor::forwarders,cm_range_forwarders,ddraw_clipper_forwarders,executive_forwarders,mapi_packed_forwarders,driver_string_forwarders,kernel_cng_forwarders,icmp_query_forwarders,net_management_forwarders,shell_forwarders,d3dx10_forwarders,crt_forwarders,wmi_trace_forwarders,urlmon_property_forwarders,managed_facet_forwarders,codecvt_id_forwarders,unicows_forwarders,updspapi_forwarders,mscat32_forwarders,cryptdll_forwarders,comctl_string_forwarders,rich_edit_forwarders,coremessaging_forwarders,olepro_forwarders,sspi_credential_forwarders,vcomp_legacy_forwarders,wsock32_exports::forwarders};
 
 inline std::span<const ForwardedExports> builtin_forwarders(std::string_view source){
     for(const auto table:builtin_forwarder_tables){

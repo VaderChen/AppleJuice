@@ -93,6 +93,7 @@ inline constexpr ForwardedExportName unicows_gdi32_exports[]{
 
 inline constexpr ForwardedExportName unicows_kernel32_exports[]{
     {"CallNamedPipeW",1},
+    {"CommConfigDialogW",1},
     {"CreateEventW",1},
     {"CreateFileMappingW",1},
     {"CreateFileW",1},
@@ -143,6 +144,7 @@ inline constexpr ForwardedExportName unicows_oleacc_exports[]{
 inline constexpr ForwardedExportName unicows_oledlg_exports[]{
     {"OleUIAddVerbMenuW",1},
     {"OleUIBusyW",1},
+    {"OleUIUpdateLinksW",1},
 };
 
 inline constexpr ForwardedExportName unicows_secur32_exports[]{
@@ -248,6 +250,19 @@ inline constexpr ForwardedExportName unicows_winmm_exports[]{
 
 inline constexpr ForwardedExportName unicows_winspool_exports[]{
     {"AddJobW",1},
+    {"AddMonitorW",1},
+    {"AddPortW",1},
+    {"AddPrintProcessorW",1},
+    {"AddPrintProvidorW",1},
+    {"AddPrinterDriverW",1},
+    {"AddPrinterW",1},
+    {"AdvancedDocumentPropertiesW",1},
+    {"ConfigurePortW",1},
+    {"DeleteMonitorW",1},
+    {"DeletePortW",1},
+    {"DeletePrintProcessorW",1},
+    {"DeletePrintProvidorW",1},
+    {"DeletePrinterDriverW",1},
     {"DeviceCapabilitiesW",1},
     {"DocumentPropertiesW",1},
     {"EnumMonitorsW",1},
@@ -270,15 +285,48 @@ inline constexpr ForwardedExportName unicows_winspool_exports[]{
     {"StartDocPrinterW",1},
 };
 
+inline constexpr ForwardedExportName unicows_mpr_exports[]{
+    {"MultinetGetConnectionPerformanceW",1},
+};
+
+inline constexpr ForwardedExportName unicows_rasapi32_exports[]{
+    {"RasConnectionNotificationW",1},
+    {"RasCreatePhonebookEntryW",1},
+    {"RasDeleteEntryW",1},
+    {"RasDeleteSubEntryW",1},
+    {"RasDialW",1},
+    {"RasEditPhonebookEntryW",1},
+    {"RasEnumConnectionsW",1},
+    {"RasEnumDevicesW",1},
+    {"RasEnumEntriesW",1},
+    {"RasGetConnectStatusW",1},
+    {"RasGetEntryDialParamsW",1},
+    {"RasGetEntryPropertiesW",1},
+    {"RasGetErrorStringW",1},
+    {"RasGetProjectionInfoW",1},
+    {"RasRenameEntryW",1},
+    {"RasSetEntryDialParamsW",1},
+    {"RasSetEntryPropertiesW",1},
+    {"RasSetSubEntryPropertiesW",1},
+    {"RasValidateEntryNameW",1},
+};
+
+inline constexpr ForwardedExportName unicows_sensapi_exports[]{
+    {"IsDestinationReachableW",1},
+};
+
 inline constexpr ForwardedExports unicows_forwarders[]{
     {"unicows.dll","advapi32.dll",unicows_advapi32_exports},
     {"unicows.dll","comdlg32.dll",unicows_comdlg32_exports},
     {"unicows.dll","gdi32.dll",unicows_gdi32_exports},
     {"unicows.dll","kernel32.dll",unicows_kernel32_exports},
+    {"unicows.dll","mpr.dll",unicows_mpr_exports},
     {"unicows.dll","msvfw32.dll",unicows_msvfw32_exports},
     {"unicows.dll","oleacc.dll",unicows_oleacc_exports},
     {"unicows.dll","oledlg.dll",unicows_oledlg_exports},
+    {"unicows.dll","rasapi32.dll",unicows_rasapi32_exports},
     {"unicows.dll","secur32.dll",unicows_secur32_exports},
+    {"unicows.dll","sensapi.dll",unicows_sensapi_exports},
     {"unicows.dll","shell32.dll",unicows_shell32_exports},
     {"unicows.dll","user32.dll",unicows_user32_exports},
     {"unicows.dll","winmm.dll",unicows_winmm_exports},

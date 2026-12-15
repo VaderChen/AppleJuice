@@ -106,7 +106,7 @@ std::span<const WindowsServiceDescriptor> registry_service_descriptors() {
         {"rsaenh.dll","DllRegisterServer",0},{"rsaenh.dll","DllUnregisterServer",0},
         {"rsabase.dll","DllRegisterServer",0},{"rsabase.dll","DllUnregisterServer",0},
         {"advapi32.dll","GetCurrentHwProfileA",1},{"advapi32.dll","GetCurrentHwProfileW",1},
-        {"advapi32.dll","RegDisablePredefinedCache",0},{"advapi32.dll","RegDisablePredefinedCacheEx",0},{"advapi32.dll","RegOpenCurrentUser",2,0,0,0x1},
+        {"advapi32.dll","RegDisablePredefinedCache",0},{"advapi32.dll","RegDisablePredefinedCacheEx",0},{"kernel32.dll","DisablePredefinedHandleTableInternal",1},{"kernel32.dll","RemapPredefinedHandleInternal",2},{"advapi32.dll","RegOpenCurrentUser",2,0,0,0x1},
         {"advapi32.dll","RegGetKeySecurity",4,0,0,0x2},{"advapi32.dll","RegSetKeySecurity",3,0,0,0x2},
         {"advapi32.dll","RegOpenKeyExA",5,0,0,0xc},{"advapi32.dll","RegOpenKeyExW",5,0,0,0xc},
         {"advapi32.dll","RegOpenKeyTransactedA",7},{"advapi32.dll","RegOpenKeyTransactedW",7},
@@ -332,6 +332,15 @@ static std::uint32_t registry_type_status(std::uint32_t accepted,std::uint32_t t
 }
 std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) {
 #include "windows_shell_typed_registry.inc"
+    if(service.symbol=="DisablePredefinedHandleTableInternal"){
+        // (HKEY) → NTSTATUS：kernelbase 內部，停用指定預先定義機碼的快取（RegDisablePredefinedCache 只針對 HKCU、Ex 版針對全部）。
+        // HKCU 之後每次依目前的模擬身分重新解析；其他預先定義機碼的路徑固定，清除快取項目即可。不是預先定義機碼時回 STATUS_INVALID_HANDLE。
+        const WindowsCall arg(state,memory,service);const auto root=static_cast<std::uint32_t>(arg(0));
+        const bool encoded=arg(0)==root || arg(0)==(UINT64_C(0xffffffff00000000)|root);
+        if(!encoded || root<0x80000000U || root>0x80000006U || root==0x80000004U){arg.return_to(state,0xc0000008U);return std::nullopt;}
+        if(root==0x80000001U)runtime_.registry_user_cache_disabled=true;
+        runtime_.registry_predefined_cache.erase(root);arg.return_to(state,0);return std::nullopt;
+    }
     if(service.family=="shell32.dll" && service.symbol=="#723"){
         const WindowsCall arg(state,memory,service);
         const auto access=static_cast<std::uint32_t>(arg(0));
@@ -427,7 +436,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,
     if(service.symbol.starts_with("RegSaveKey") || service.symbol.starts_with("RegLoadKey") || service.symbol.starts_with("RegUnLoadKey") || service.symbol.starts_with("RegConnectRegistry") || service.symbol.starts_with("RegRestoreKey") || service.symbol.starts_with("RegReplaceKey") || service.symbol=="NtLoadKey" || service.symbol=="NtLoadKey2" || service.symbol=="NtUnloadKey" || service.symbol=="NtSaveKey" || service.symbol=="NtRestoreKey" || service.symbol=="NtReplaceKey")return invoke_registry_hive(state,memory,service);
     if(service.symbol=="RegGetKeySecurity" || service.symbol=="RegSetKeySecurity")return invoke_registry_security(state,memory,service);
     if(service.family=="ntdll.dll")return invoke_nt_registry(state,memory,service);
-    const WindowsCall arg(state,memory,service);const auto symbol=service.symbol;auto& registry=runtime_.registry;
+    // RemapPredefinedHandleInternal(hkey, override) 是 RegOverridePredefKey 的 kernelbase 內部實作：引數與語義相同，結果以 NTSTATUS 回報。
+    const bool native_remap=service.symbol=="RemapPredefinedHandleInternal";
+    const WindowsCall arg(state,memory,service);const auto symbol=native_remap?decltype(service.symbol){"RegOverridePredefKey"}:service.symbol;auto& registry=runtime_.registry;
     const bool rsa_registration=service.family=="rsaenh.dll" || service.family=="rsabase.dll";
     using Classes=std::span<const com_registry::ClassEntry>;
     const auto inproc_registration=[&]() -> std::pair<Classes,std::u16string(*)()>{
@@ -443,6 +454,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,
     bool retained_registration=false;
     const bool batch=self_registration || (service.family=="applejuice-registry.dll" && symbol=="ApplyRegistryChanges");
     const auto return_status=[&](std::uint32_t code){
+        if(native_remap)code=registry_native_status(code);
         if(self_registration && code && !(code&0x80000000U))code=0x80070000U|(code&0xffffU);
         else if(!code && retained_registration)code=1; // DllUnregisterServer 的 S_FALSE 仍提交已移除的值。
         arg.return_to(state,code);

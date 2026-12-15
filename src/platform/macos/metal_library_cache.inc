@@ -23,16 +23,45 @@ inline MTLCompileOptions* metal_d3d_compile_options(bool modern=false){
 struct MetalLibraryCompilation {
     std::string source;MTLCompileOptions* options{};
 };
+// MSL 屬性「[[ 名稱 ]]」（中間允許空白）：at 指向 "[[" 時回傳屬性結束位置，否則 npos。
+// 每支著色器的整份 MSL 都要找階段關鍵字與 [[position]]；原本用 std::regex，在 Forza Horizon 6 的著色器最佳化階段
+// 占背景轉譯執行緒 19%（該執行緒滿載），改為手寫掃描，比對規則不變。
+inline std::size_t metal_attribute_end(std::string_view source,std::size_t at,std::string_view name) noexcept {
+    const auto space=[](char c){return c==' ' || c=='\t' || c=='\n' || c=='\v' || c=='\f' || c=='\r';};
+    std::size_t i=at+2;while(i<source.size() && space(source[i]))++i;
+    if(source.compare(i,name.size(),name)!=0)return std::string_view::npos;
+    i+=name.size();while(i<source.size() && space(source[i]))++i;
+    return source.compare(i,2,"]]")==0?i+2:std::string_view::npos;
+}
+// 頂點函式（獨立字詞 vertex 後接空白）或 mesh 函式（[[mesh]]）。
+inline bool metal_source_outputs_position(std::string_view source) noexcept {
+    const auto word=[](char c){return std::isalnum(static_cast<unsigned char>(c)) || c=='_';};
+    const auto space=[](char c){return c==' ' || c=='\t' || c=='\n' || c=='\v' || c=='\f' || c=='\r';};
+    for(auto at=source.find("vertex");at!=std::string_view::npos;at=source.find("vertex",at+1))
+        if((at==0 || !word(source[at-1])) && at+6<source.size() && space(source[at+6]))return true;
+    for(auto at=source.find("[[");at!=std::string_view::npos;at=source.find("[[",at+1))
+        if(metal_attribute_end(source,at,"mesh")!=std::string_view::npos)return true;
+    return false;
+}
 MetalLibraryCompilation metal_library_compilation(std::string_view source,MTLCompileOptions* options){
     static const bool enabled=[] {const auto* text=std::getenv("X64ARM_METAL_POSITION_INVARIANCE");return !text || std::string_view(text)!="0";}();
     if(!enabled)return {};
     // mesh shader 同樣輸出 [[position]]（可見性 pass 與以深度 EQUAL 重畫的材質 pass 各是一支 mesh shader）：relaxed 數學下兩支的
     // 位置運算可能差 1 ULP，會動的幾何（風吹植被）逐幀有部分像素通不過深度測試而閃爍，所以一併納入。
-    static const std::regex vertex(R"(\bvertex\s+|\[\[\s*mesh\s*\]\])");
-    if(!std::regex_search(source.begin(),source.end(),vertex))return {};
-    static const std::regex position(R"(\[\[\s*position\s*\]\])");
-    std::string prepared=std::regex_replace(std::string(source),position,"[[position, invariant]]");
-    if(prepared==source && source.find("invariant")==std::string_view::npos)return {};
+    if(!metal_source_outputs_position(source))return {};
+    // 每個 [[position]] 換成 [[position, invariant]]（由左至右、不重疊）。
+    std::string prepared;bool replaced=false;std::size_t copied=0;
+    for(auto at=source.find("[[");at!=std::string_view::npos;){
+        const auto end=metal_attribute_end(source,at,"position");
+        if(end==std::string_view::npos){at=source.find("[[",at+1);continue;}
+        if(!replaced){prepared.reserve(source.size()+64);replaced=true;}
+        prepared.append(source,copied,at-copied);prepared+="[[position, invariant]]";copied=end;at=source.find("[[",end);
+    }
+    if(replaced)prepared.append(source,copied,std::string_view::npos);
+    else{
+        if(source.find("invariant")==std::string_view::npos)return {};
+        prepared.assign(source);
+    }
     MTLCompileOptions* copy=options?[options copy]:[MTLCompileOptions new];copy.preserveInvariance=YES;
     static const bool trace=std::getenv("X64ARM_TRACE_GRAPHICS_ERRORS")!=nullptr;
     static std::atomic<unsigned> reported{0};

@@ -346,6 +346,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_file_close(GuestState& entr
     if(service.family!="internal-nt-file") {
         const auto [target,changed]=native_file_entry(memory,"NtClose");
         if(changed) {
+            // x64：尾跳到被改寫的 NtClose，不建立回呼框架（可在協調者本地完成，見 tail_call_native_bool）。
+            if(tail_call_native_bool(state,memory,target))co_return std::nullopt;
             const auto saved_error=last_error_;
             const auto status=co_await service_callback::call(target,{frame(0)});
             const bool success=static_cast<std::int32_t>(status)>=0;
@@ -353,37 +355,30 @@ std::optional<std::uint32_t> WindowsServices::invoke_file_close(GuestState& entr
             frame.return_to(state,success);co_return std::nullopt;
         }
     }
-    std::uint64_t returned=0;const auto fail=[&](std::uint32_t error){last_error_=error;returned=0;};
-        const auto handle = frame(0);
-        if (const auto flags=runtime_.handle_flags.find(handle);flags!=runtime_.handle_flags.end() && (flags->second&2))fail(6);
-        else if (handle >= 0x100 && handle <= 0x102 && standard_open_[handle - 0x100]) {
-            auto& duplicates=standard_duplicates_[handle - 0x100];
-            if(duplicates)--duplicates;else standard_open_[handle - 0x100] = false;
-            returned = 1;
-        }
-        else if (const auto file=files_.find(handle);file!=files_.end()) {
-            close_transfer_handle(memory,handle);
-            returned=1;
-        }
-        else if (kernel_device_handle(handle)) co_return close_kernel_device(state,memory,handle);
-        else if (power_requests_.erase(handle)) returned = 1;
-        else if (close_transaction(handle)) returned = 1;
-        else if (close_bluetooth(handle)) returned = 1;
-        else if (close_mapping(handle)) returned = 1;
-        else if (close_job(handle)) returned = 1;
-        else if (close_process(handle)) returned = 1;
-        else if (close_wait_packet(memory,handle) || close_completion_port(memory,handle)) returned = 1;
-        else if (close_debug_object(memory,handle)) returned = 1;
-        else if (runtime_.process_snapshots.erase(handle)) returned = 1;
-        else if (runtime_.object_directories.erase(handle)) returned = 1;
-        else if (close_wait_object(handle)) returned=1;
-        else if (runtime_.process_thread_handles.erase(handle)) {runtime_.thread_handle_access.erase(handle);returned = 1;}
-        else if (runtime_.token_handles.erase(handle)) {runtime_.token_handle_objects.erase(handle);collect_tokens();returned = 1;}
-        else fail(6);
-        if(returned)runtime_.handle_flags.erase(handle);
-    frame.return_to(state,returned);co_return std::nullopt;
+    const auto handle=frame(0);
+    const auto error=close_handle_now(memory,handle);
+    if(!error)co_return close_kernel_device(state,memory,handle);
+    if(*error)last_error_=*error;
+    frame.return_to(state,*error?0U:1U);co_return std::nullopt;
 
         });
+}
+std::optional<std::uint32_t> WindowsServices::close_handle_now(GuestMemory& memory,std::uint64_t handle){
+    if(const auto flags=runtime_.handle_flags.find(handle);flags!=runtime_.handle_flags.end() && (flags->second&2))return 6U;
+    if(handle>=0x100 && handle<=0x102 && standard_open_[handle-0x100]){
+        auto& duplicates=standard_duplicates_[handle-0x100];
+        if(duplicates)--duplicates;else standard_open_[handle-0x100]=false;
+    }
+    else if(files_.contains(handle))close_transfer_handle(memory,handle);
+    else if(kernel_device_handle(handle))return std::nullopt;
+    else if(power_requests_.erase(handle) || close_transaction(handle) || close_bluetooth(handle) || close_mapping(handle) || close_job(handle) ||
+            close_process(handle) || close_wait_packet(memory,handle) || close_completion_port(memory,handle) || close_debug_object(memory,handle) ||
+            close_reserve_object(handle) || runtime_.process_snapshots.erase(handle) || runtime_.object_directories.erase(handle) || close_wait_object(handle)){}
+    else if(runtime_.process_thread_handles.erase(handle))runtime_.thread_handle_access.erase(handle);
+    else if(runtime_.token_handles.erase(handle)){runtime_.token_handle_objects.erase(handle);collect_tokens();}
+    else return 6U;
+    runtime_.handle_flags.erase(handle);
+    return 0U;
 }
 
 std::optional<std::uint64_t> WindowsServices::invoke_native_file_information(GuestState& entry_state,GuestMemory& entry_memory,
@@ -522,8 +517,8 @@ std::optional<std::uint64_t> WindowsServices::invoke_native_mapping(GuestState& 
         const auto name_at=arg(create?5:2);
         if(name_at)name=symbol.ends_with('W')?read_utf16(memory,GuestAddress{name_at},32768):ansi_to_utf16(read_ansi(memory,name_at));
         if(open && (!name_at || name.empty()))co_return fail(87);
-        if(name.starts_with(u"Local\\"))name.erase(0,6);
-        if(!name.empty())name=u"\\BaseNamedObjects\\"+name;
+        // 與 kernelbase 相同：未加前綴或 Local\ 的名稱在 session 本機命名空間，Global\ 在全域命名空間。
+        if(!name.empty())name=detail::win32_object_nt_path(std::move(name));
         if(name.size()>32766)co_return fail(206);
         if(create){
             constexpr std::uint32_t section_flags=0xdd800000U;

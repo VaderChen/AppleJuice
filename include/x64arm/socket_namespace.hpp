@@ -4,6 +4,7 @@
 #include <array>
 #include <optional>
 #include <span>
+#include <utility>
 
 namespace x64arm {struct NetworkConfiguration;}
 namespace x64arm::socket_namespace {
@@ -58,6 +59,8 @@ std::u16string fold(std::u16string_view);
 std::vector<ServiceClass> load_classes(const RegistryState&);
 void save_classes(RegistryState&,const std::vector<ServiceClass>&);
 std::vector<ServiceClass> legacy_service_classes(const RegistryState&);
+// 舊式服務型別 GUID 的連接埠（GetAddressByName）：(IPPROTO_TCP／IPPROTO_UDP, 連接埠)。
+std::vector<std::pair<std::uint32_t,std::uint16_t>> legacy_service_ports(const RegistryState&,const WindowsGuid&);
 std::optional<WindowsGuid> service_type_by_name(const std::vector<ServiceClass>&,std::u16string_view);
 std::optional<std::u16string> service_name_by_type(const std::vector<ServiceClass>&,const WindowsGuid&);
 // WSASERVICECLASSINFO＋結構描述的連續版面；namespace_id 不為 0 時只列該名稱空間與 NS_ALL 的項目。

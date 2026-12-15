@@ -6,7 +6,8 @@
 // +656 AppStatus、+660 TSSessionId、+664 bRestartable。
 if(service.family=="rstrtmgr.dll"){
     struct RestartSession {std::u16string key;std::vector<std::u16string> files,services;std::vector<std::pair<std::uint32_t,std::uint64_t>> processes;
-        std::vector<std::tuple<std::u16string,std::uint32_t,std::u16string,std::uint32_t>> filters;std::vector<std::uint32_t> stopped;};
+        // 篩選：{模組, pid, 服務, 動作, 啟動時間, 觸發條件（RmFilterTriggerFile 1、Process 2、Service 3，依 RmAddFilter 實際給的對象）}
+        std::vector<std::tuple<std::u16string,std::uint32_t,std::u16string,std::uint32_t,std::uint64_t,std::uint32_t>> filters;std::vector<std::uint32_t> stopped;};
     struct RestartSessions {std::mutex lock;std::map<std::uint32_t,RestartSession> items;std::uint32_t next{1};};
     static RestartSessions sessions;
     const WindowsCall call(state,memory,service);const auto name=service.symbol;
@@ -50,12 +51,40 @@ if(service.family=="rstrtmgr.dll"){
             // (h, strModuleName, RM_UNIQUE_PROCESS* pProcess, strServiceShortName[, RM_FILTER_ACTION])：三個對象恰好指定一個；動作 RmNoRestart 1、RmNoShutdown 2。
             const unsigned given=(call(1)?1U:0U)+(call(2)?1U:0U)+(call(3)?1U:0U);if(given!=1)return done(87);
             const auto module=call(1)?read_utf16(memory,GuestAddress{call(1)},32768):std::u16string{};
-            const auto pid=call(2)?static_cast<std::uint32_t>(memory.load(GuestAddress{call(2)},32)):0U;
+            const auto pid=call(2)?static_cast<std::uint32_t>(memory.load(GuestAddress{call(2)},32)):0U;const auto started=call(2)?memory.load(GuestAddress{call(2)+4},64):0U;
             const auto short_name=call(3)?read_utf16(memory,GuestAddress{call(3)},256):std::u16string{};
-            const auto same=[&](const auto& item){return std::get<0>(item)==module && std::get<1>(item)==pid && std::get<2>(item)==short_name;};
+            const std::uint32_t trigger=call(1)?1U:call(2)?2U:3U;
+            const auto same=[&](const auto& item){return std::get<5>(item)==trigger && (trigger==1?std::get<0>(item)==module:trigger==2?std::get<1>(item)==pid && std::get<4>(item)==started:std::get<2>(item)==short_name);};
             if(name=="RmRemoveFilter"){const auto removed=std::erase_if(session.filters,same);return done(removed?0U:1168U);} // ERROR_NOT_FOUND
             const auto action=static_cast<std::uint32_t>(call(4));if(action!=1 && action!=2)return done(87);
-            std::erase_if(session.filters,same);session.filters.emplace_back(module,pid,short_name,action);return done(0);
+            std::erase_if(session.filters,same);session.filters.emplace_back(module,pid,short_name,action,started,trigger);return done(0);
+        }
+        // RmCancelCurrentTask(h)：工作階段的作業都在呼叫端同步完成並持有工作階段鎖，取得鎖時已沒有進行中的作業。
+        if(name=="RmCancelCurrentTask")return done(0);
+        if(name=="RmGetFilterList"){
+            // (h, PBYTE pbFilterBuf, DWORD cbFilterBuf, LPDWORD cbFilterBufNeeded)：依序輸出 RM_FILTER_INFO｛FilterAction, FilterTrigger, cbNextOffset,
+            // union｛LPWSTR strFilename; RM_UNIQUE_PROCESS Process; LPWSTR strServiceShortName｝｝（x86 24／x64 32 位元組），字串接在各自的紀錄之後；
+            // cbNextOffset 是到下一筆的相對位移，最後一筆為 0。觸發條件 RmFilterTriggerFile 1、Process 2、Service 3。
+            if(!call(3))return done(87);
+            const std::uint64_t record=x86_?24U:32U,union_at=x86_?12U:16U;
+            std::vector<std::uint64_t> offsets;std::uint64_t total=0;
+            // 檔案與服務篩選的字串（含結尾 0，空字串也輸出）接在紀錄之後並對齊 8 位元組；程序篩選只有 RM_UNIQUE_PROCESS。
+            for(const auto& item:session.filters){offsets.push_back(total);total+=record;
+                if(std::get<5>(item)!=2)total=(total+((std::get<5>(item)==1?std::get<0>(item):std::get<2>(item)).size()+1)*2+7)&~std::uint64_t{7};}
+            if(total>0xffffffffULL)return done(8);
+            memory.store(GuestAddress{call(3)},32,total);
+            if(static_cast<std::uint32_t>(call(2))<total || (total && !call(1)))return done(122); // ERROR_INSUFFICIENT_BUFFER
+            std::vector<std::uint8_t> bytes(static_cast<std::size_t>(total));
+            const auto put=[&](std::uint64_t at,std::uint64_t value,unsigned size){for(unsigned i=0;i<size;++i)bytes[static_cast<std::size_t>(at+i)]=static_cast<std::uint8_t>(value>>(8*i));};
+            for(std::size_t i=0;i<session.filters.size();++i){
+                const auto& [module,pid,short_name,action,started,trigger]=session.filters[i];const auto at=offsets[i];
+                put(at,action,4);put(at+4,trigger,4);put(at+8,i+1<offsets.size()?offsets[i+1]-at:0,4);
+                if(trigger==2){put(at+union_at,pid,4);put(at+union_at+4,started,8);continue;}
+                const auto& text=trigger==1?module:short_name;put(at+union_at,call(1)+at+record,unit);
+                for(std::size_t c=0;c<text.size();++c)put(at+record+c*2,text[c],2);
+            }
+            if(!bytes.empty())memory.write(GuestAddress{call(1)},bytes);
+            return done(0);
         }
         // 查詢登記程序的現況：仍在執行且啟動時間相符者。
         struct Live {std::uint32_t pid{};std::uint64_t started{};std::u16string image;std::uint32_t terminal{};};
@@ -78,7 +107,7 @@ if(service.family=="rstrtmgr.dll"){
                 if(auto live=probe(pid,started))list.push_back(std::move(*live));}return list;};
         const auto lowered=[](std::u16string value){for(auto& c:value)if(c>=u'A' && c<=u'Z')c=static_cast<char16_t>(c-u'A'+u'a');return value;};
         const auto filtered=[&](const Live& live,std::uint32_t action){return std::any_of(session.filters.begin(),session.filters.end(),[&](const auto& item){
-            return std::get<3>(item)==action && (std::get<1>(item)==live.pid || (!std::get<0>(item).empty() && lowered(std::get<0>(item))==lowered(live.image)));});};
+            return std::get<3>(item)==action && ((std::get<5>(item)==2 && std::get<1>(item)==live.pid) || (std::get<5>(item)==1 && !std::get<0>(item).empty() && lowered(std::get<0>(item))==lowered(live.image)));});};
         if(name=="RmGetList"){
             // (h, UINT* pnProcInfoNeeded, UINT* pnProcInfo, RM_PROCESS_INFO rgAffectedApps[], DWORD* lpdwRebootReasons)
             if(!call(1) || !call(2) || !call(4))return done(87);

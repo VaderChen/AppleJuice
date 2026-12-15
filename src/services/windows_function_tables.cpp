@@ -6,21 +6,25 @@
 namespace x64arm {
 namespace {
 // 表格由客體持有；快照只供當次查詢使用，不能代替呼叫者後續寫入的資料。
-void refresh_table(const GuestMemory& memory,RuntimeFunctionTable& table) {
+// RtlAddFunctionTable 的表可以未排序或範圍重疊（Windows 標為 RF_UNSORTED，查詢逐筆比對）；可成長表與回呼傳回的項目必須排序。
+void refresh_table(const GuestMemory& memory,RuntimeFunctionTable& table,bool allow_unsorted=false) {
     auto& image=table.image;
     memory.check(GuestAddress{image.function_table},static_cast<std::size_t>(table.count)*12,Access::Read);
     std::vector<RuntimeFunction> functions;functions.reserve(table.count);
-    std::uint32_t previous_begin=0,previous_end=0;
+    std::uint32_t previous_begin=0,previous_end=0;bool sorted=true;
     for(std::uint32_t i=0;i<table.count;++i) {
         const auto at=image.function_table+static_cast<std::uint64_t>(i)*12;
         RuntimeFunction row{static_cast<std::uint32_t>(memory.load(GuestAddress{at},32)),
             static_cast<std::uint32_t>(memory.load(GuestAddress{at+4},32)),static_cast<std::uint32_t>(memory.load(GuestAddress{at+8},32))};
         const bool folded=!functions.empty() && row.begin==previous_begin && row.end==previous_end;
-        if(row.begin>row.end || row.begin<previous_begin || (row.begin<row.end && row.begin<previous_end && !folded) || row.end>image.size || row.unwind>=image.size)
-            throw HostCallFault("動態 RUNTIME_FUNCTION 必須排序、具有有效 RVA，重疊時範圍必須完全相同");
-        previous_begin=row.begin;if(row.begin<row.end)previous_end=row.end;functions.push_back(row);
+        if(row.end>image.size || row.unwind>=image.size)throw HostCallFault("動態 RUNTIME_FUNCTION 的 RVA 超出範圍");
+        if(row.begin>row.end || row.begin<previous_begin || (row.begin<row.end && row.begin<previous_end && !folded)){
+            if(!allow_unsorted)throw HostCallFault("動態 RUNTIME_FUNCTION 必須排序、具有有效 RVA，重疊時範圍必須完全相同");
+            sorted=false;
+        }
+        previous_begin=std::max(previous_begin,row.begin);if(row.begin<row.end)previous_end=std::max(previous_end,row.end);functions.push_back(row);
     }
-    image.functions=std::move(functions);
+    image.functions=std::move(functions);image.unsorted_functions=!sorted;
 }
 }
 const RuntimeFunctionTable* WindowsServices::function_table_callback(std::uint64_t pc) const {
@@ -46,7 +50,7 @@ const RuntimeImage* WindowsServices::unwind_image(GuestMemory& memory,std::uint6
             image.function_table=function_entry;image.functions=std::move(selected.image.functions);return &image;
         }
         if(function_entry && (function_entry<address || (function_entry-address)%12 || (function_entry-address)/12>=table.count))continue;
-        refresh_table(memory,table);
+        refresh_table(memory,table,!table.handle);
         if(lookup_function(image,pc,function_entry))return &image;
     }
     return function_entry?nullptr:module;
@@ -109,7 +113,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_function_table(GuestState& 
             RuntimeFunctionTable table;table.count=count;table.image.base=base;table.image.function_table=address;
             table.image.size=std::min(UINT64_C(0x100000000),UINT64_MAX-base);
             try {
-                refresh_table(memory,table);table.range_end=base+(count?table.image.functions.back().end:0);
+                refresh_table(memory,table,true);
+                std::uint32_t end=0;for(const auto& row:table.image.functions)end=std::max(end,row.end);
+                table.range_end=base+end;
                 runtime_.dynamic_function_tables.push_back(std::move(table));result=true;
             }
             catch(const HostCallFault&) {result=false;}

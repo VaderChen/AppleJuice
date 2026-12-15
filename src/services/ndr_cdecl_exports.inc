@@ -1,0 +1,6 @@
+NDR_CDECL(Ndr64AsyncClientCall)
+NDR_CDECL(NdrAsyncClientCall)
+NDR_CDECL(NdrDcomAsyncClientCall)
+NDR_CDECL(NdrMesProcEncodeDecode)
+NDR_CDECL(NdrMesProcEncodeDecode2)
+NDR_CDECL(NdrpClientCall2)

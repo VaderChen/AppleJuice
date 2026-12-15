@@ -136,11 +136,11 @@ public:
             pass(layer,p,current);
             for (std::uint32_t i=0;i<layout.overlay_count;++i) {
                 const auto& overlay=layout.overlays[i];
-                if (!overlay.identifier || !video_rectangle(overlay.rectangle)) throw std::invalid_argument("視訊子串流位置無效");
+                if (!overlay.identifier || !video_rectangle(overlay.rectangle) || !video_rectangle(overlay.source)) throw std::invalid_argument("視訊子串流位置無效");
                 const auto found=layers_.find(overlay.identifier);
                 if (found==layers_.end()) continue;
                 auto metadata=parameters(found->second);
-                metadata.source={0,0,1,1};
+                metadata.source={overlay.source[0],overlay.source[1],overlay.source[2],overlay.source[3]};
                 metadata.destination={left+overlay.rectangle[0]*(right-left),top+overlay.rectangle[1]*(bottom-top),
                                       left+overlay.rectangle[2]*(right-left),top+overlay.rectangle[3]*(bottom-top)};
                 metadata.options[2]=1;

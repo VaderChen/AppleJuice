@@ -3,7 +3,8 @@
    （GetAdaptersAddresses／GetIfEntry2／NotifyIpInterfaceChange）；Windows.Networking.HostName／EndpointPair
    沿用 Winsock 位址轉換；Windows.Security.ExchangeActiveSyncProvisioning.EasClientDeviceInformation
    沿用虛擬 SMBIOS（GetSystemFirmwareTable）與電腦名稱；密碼雜湊與 CryptographicBuffer 見 guest_winrt_system_crypto.inc，
-   系統設定類、Package 與 ThreadPool 見 guest_winrt_system_settings.inc，語音合成見 guest_winrt_speech.inc。ABI 依 Windows SDK 的 WinRT 介面。 */
+   系統設定類、Package 與 ThreadPool 見 guest_winrt_system_settings.inc，語音合成見 guest_winrt_speech.inc，
+   DispatcherQueue（含 coremessaging.dll 的 CreateDispatcherQueueController）見 guest_winrt_dispatcher_queue.inc。ABI 依 Windows SDK 的 WinRT 介面。 */
 #include "guest_winrt_system.h"
 #include "guest_winrt_ftm.h"
 
@@ -1647,6 +1648,7 @@ static const Binding eas_factory_bindings[] = {{&iid_activation, &eas_factory_vt
 #include "guest_winrt_system_crypto.inc"
 #include "guest_winrt_system_settings.inc"
 #include "guest_winrt_speech.inc"
+#include "guest_winrt_dispatcher_queue.inc"
 
 /* ---- 匯出 ---- */
 typedef struct {
@@ -1670,6 +1672,8 @@ static const ClassEntry classes[] = {
     {L"Windows.ApplicationModel.Package", package_factory_bindings, ARRAYSIZE(package_factory_bindings)},
     {L"Windows.System.Threading.ThreadPool", thread_pool_factory_bindings, ARRAYSIZE(thread_pool_factory_bindings)},
     {L"Windows.Media.SpeechSynthesis.SpeechSynthesizer", speech_factory_bindings, ARRAYSIZE(speech_factory_bindings)},
+    {L"Windows.System.DispatcherQueue", dispatcher_queue_factory_bindings, ARRAYSIZE(dispatcher_queue_factory_bindings)},
+    {L"Windows.System.DispatcherQueueController", dispatcher_controller_factory_bindings, ARRAYSIZE(dispatcher_controller_factory_bindings)},
 };
 HRESULT WINAPI DllGetActivationFactory(HSTRING id, IActivationFactory **out) {
     CHECK_OUT(out);

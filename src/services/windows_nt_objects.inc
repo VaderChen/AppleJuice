@@ -8,12 +8,14 @@ constexpr std::string_view nt_object_symbols[]{
     "NtCreateTimer","NtOpenTimer","NtSetTimer","NtCancelTimer","NtQueryTimer","NtSetTimerResolution","NtQueryTimerResolution",
     "NtDelayExecution","NtYieldExecution","NtQueryPerformanceCounter","NtQuerySystemTime","NtSetSystemTime","NtGetTickCount",
     "NtGetCurrentProcessorNumber","NtFlushProcessWriteBuffers","NtTestAlert","NtQueueApcThread","NtQueueApcThreadEx",
-    "NtAlertThreadByThreadId","NtWaitForAlertByThreadId"};
+    "NtAlertThreadByThreadId","NtWaitForAlertByThreadId","NtCallbackReturn","KiUserCallbackDispatcher","NtWorkerFactoryWorkerReady",
+    "NtAlertThread","NtAlertResumeThread"};
 }
 bool nt_object_service(std::string_view symbol){return std::find(std::begin(nt_object_symbols),std::end(nt_object_symbols),symbol)!=std::end(nt_object_symbols);}
 std::optional<std::uint32_t> WindowsServices::invoke_nt_object(GuestState& entry_state,GuestMemory& entry_memory,const WindowsServiceDescriptor& service){
     return nested_continuation(entry_state,entry_memory,"NtObject",
         [this,service](GuestState& state,GuestMemory& memory)->service_callback::Task<std::optional<std::uint32_t>>{
+            service_callback::return_directly();
             const WindowsCall call(state,memory,service);const auto name=service.symbol;const auto saved_error=last_error_;
             const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
             constexpr std::uint32_t invalid_parameter=0xc000000dU,invalid_handle=0xc0000008U,type_mismatch=0xc0000024U,access_violation=0xc0000005U;
@@ -144,8 +146,21 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_object(GuestState& entry
                 }
                 if(name=="NtDelayExecution"){
                     if(!call(1))co_return finish(access_violation);
+                    // 可警示的延遲：已被 NtAlertThread 警示時立即以 STATUS_ALERTED 返回並清除警示；等待中被警示時由等待解析以 0x101 結束 SleepEx
+                    //（SleepEx 依此標記與頂層框架登記 ThreadWait::native_alert）。標記以 RAII 清除：x64 的 APC 經 NtContinue 捨棄框架、
+                    // 取消這個協程時也會解除。
+                    const bool alertable=(call(0)&0xffU)!=0;const auto self=threads_.current;
+                    if(alertable && alerted_threads_.erase(self))co_return finish(0x101U);
+                    // 標記記下 SleepEx 的 NestedResult 框架層數（service_callback::call 只推一層），APC 常式內巢狀的 Win32 SleepEx 不會誤判；
+                    // APC 內再呼叫可警示 NtDelayExecution 時保存並還原外層標記。
+                    struct AlertMark {std::map<std::uint64_t,std::size_t>& marks;std::uint64_t id;std::optional<std::size_t> previous;bool armed;
+                        ~AlertMark(){if(!armed)return;if(previous)marks[id]=*previous;else marks.erase(id);}} mark{native_alertable_waits_,self,std::nullopt,alertable};
+                    if(alertable){
+                        if(const auto found=native_alertable_waits_.find(self);found!=native_alertable_waits_.end())mark.previous=found->second;
+                        native_alertable_waits_[self]=runtime_.callbacks.size()+1;
+                    }
                     const auto result=co_await service_callback::call(api("SleepEx"),{milliseconds(call(1)),call(0)&0xffU});
-                    co_return finish(result==0xc0U?0xc0U:0U); // WAIT_IO_COMPLETION＝STATUS_USER_APC
+                    co_return finish(result==0xc0U || result==0x101U?static_cast<std::uint32_t>(result):0U); // WAIT_IO_COMPLETION＝STATUS_USER_APC
                 }
                 if(name=="NtYieldExecution")co_return finish(co_await service_callback::call(api("SwitchToThread"),{})?0U:0x40000024U); // STATUS_NO_YIELD_PERFORMED
                 if(name=="NtQueryPerformanceCounter"){
@@ -168,14 +183,55 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_object(GuestState& entry
                 if(name=="NtGetCurrentProcessorNumber"){const auto number=co_await service_callback::call(api("GetCurrentProcessorNumber"),{});last_error_=saved_error;call.return_to(state,number);co_return std::nullopt;}
                 if(name=="NtFlushProcessWriteBuffers"){(void)co_await service_callback::call(api("FlushProcessWriteBuffers"),{});co_return finish(0);}
                 if(name=="NtTestAlert"){
-                    // 送達排入的使用者 APC（與可警示的零時間等待相同）；本程序沒有其他來源的執行緒警示。
+                    // 與 KeTestAlertThread 相同：執行緒被 NtAlertThread 警示過時清除警示並回 STATUS_ALERTED（APC 留到下一次可警示等待）；
+                    // 否則送達排入的使用者 APC（與可警示的零時間等待相同）。
+                    if(alerted_threads_.erase(threads_.current))co_return finish(0x101U);
                     (void)co_await service_callback::call(api("SleepEx"),{0,1});co_return finish(0);
+                }
+                if(name=="NtAlertThread" || name=="NtAlertResumeThread"){
+                    // NtAlertThread(Thread)：需要 THREAD_ALERT（0x4），設定使用者模式警示；目標正在 NT 原生可警示等待時，等待解析以 STATUS_ALERTED
+                    // 結束等待並清除警示，否則留到下一次可警示等待或 NtTestAlert。目標正在 Win32 可警示等待時不留下警示（Windows 的 KeAlertThread
+                    // 直接以 STATUS_ALERTED 結束等待，kernel32 再以相同逾時重新等待）；之後才開始的 Win32 可警示等待由等待解析消耗警示。NtAlertResumeThread(Thread, PreviousSuspendCount)：需要 THREAD_SUSPEND_RESUME（0x2），警示後恢復執行緒（共用 NtResumeThread）。
+                    const bool resume=name=="NtAlertResumeThread";
+                    const auto id=thread_id(call(0));if(!id)co_return finish(object_type(call(0)).empty()?invalid_handle:type_mismatch);
+                    if(!(thread_access(call(0))&(resume?0x2U:0x4U)))co_return finish(0xc0000022U);
+                    if(resume && call(1))memory.check(GuestAddress{call(1)},4,Access::Write);
+                    const auto& target=threads_.items.at(id);
+                    const bool win32_wait=target.status==ThreadStatus::Waiting && target.wait.alertable && !target.wait.native_alert &&
+                        (target.wait.kind==ThreadWaitKind::Objects || target.wait.kind==ThreadWaitKind::Sleep);
+                    if(target.status!=ThreadStatus::Exited && !win32_wait){alerted_threads_.insert(id);threads_.yield=true;}
+                    if(!resume)co_return finish(0);
+                    co_return finish(static_cast<std::uint32_t>(co_await service_callback::call(resolve("ntdll.dll","NtResumeThread").value,{call(0),call(1)})));
+                }
+                // 核心回呼使用者模式（win32k 的 KeUserModeCallback）：本引擎的 user32／gdi32 在宿主實作，沒有核心回呼進行中，
+                // NtCallbackReturn 一律回 STATUS_NO_CALLBACK_ACTIVE。KiUserCallbackDispatcher(ApiNumber, InputBuffer, InputLength) 與 Windows 相同
+                // 呼叫 PEB->KernelCallbackTable[ApiNumber](InputBuffer, InputLength)，再以 NtCallbackReturn 交回；沒有進行中的回呼時以
+                // RtlRaiseStatus 引發該狀態（KernelCallbackTable 為 NULL 時與讀取 NULL 表格相同引發存取違規）。
+                if(name=="NtCallbackReturn")co_return finish(0xc0000258U);
+                // NtWorkerFactoryWorkerReady(WorkerFactory)：工作者工廠由 NtCreateWorkerFactory 建立（Windows 執行緒集區的核心物件）；本引擎的
+                // 執行緒集區在宿主實作、不建立工作者工廠物件，任何 handle 都不是工作者工廠：不存在回 STATUS_INVALID_HANDLE，其他物件回型別不符。
+                if(name=="NtWorkerFactoryWorkerReady")co_return finish(object_type(call(0)).empty()?invalid_handle:type_mismatch);
+                if(name=="KiUserCallbackDispatcher"){
+                    const auto table=memory.load(GuestAddress{peb_base_.value+(x86_?0x2cU:0x58U)},bits);
+                    const auto raise=resolve("ntdll.dll","RtlRaiseStatus").value;
+                    if(!table){(void)co_await service_callback::call(raise,{access_violation});co_return finish(access_violation);}
+                    const auto routine=memory.load(GuestAddress{table+static_cast<std::uint64_t>(word(0))*unit},bits);
+                    if(!routine){(void)co_await service_callback::call(raise,{access_violation});co_return finish(access_violation);}
+                    (void)co_await service_callback::call(routine,{call(1),word(2)});
+                    (void)co_await service_callback::call(raise,{0xc0000258U});co_return finish(0xc0000258U);
                 }
                 if(name=="NtQueueApcThread" || name=="NtQueueApcThreadEx"){
                     // (Thread, [Reserve／旗標], ApcRoutine, Arg1, Arg2, Arg3)：NT APC 常式收到三個參數。
                     const unsigned shift=name.ends_with("Ex")?1U:0U;
                     const auto id=thread_id(call(0));if(!id)co_return finish(object_type(call(0)).empty()?invalid_handle:type_mismatch);
                     if(!(thread_access(call(0))&0x10U))co_return finish(0xc0000022U);
+                    // Ex 的第二個引數是 USER_APC_OPTION：保留物件 handle（須為 UserApcReserve），或旗標 QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC（1）。
+                    // 本實作排入 APC 不會因記憶體失敗，保留物件只驗證型別。
+                    if(shift && call(1) && call(1)!=1){
+                        const auto reserve=reserve_object_handles_.find(call(1));
+                        if(reserve==reserve_object_handles_.end())co_return finish(object_type(call(1)).empty()?invalid_handle:type_mismatch);
+                        if(std::get<2>(reserve->second)!=0)co_return finish(type_mismatch);
+                    }
                     if(!call(1+shift))co_return finish(invalid_parameter);
                     auto& target=threads_.items.at(id);
                     if(target.status==ThreadStatus::Exited || target.terminating)co_return finish(0xc000004bU); // STATUS_THREAD_IS_TERMINATING
@@ -210,7 +266,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_object(GuestState& entry
 // 續行會跨越的主機回呼框架與其上的例外派送狀態一併丟棄（與不含 SEH 目標的 longjmp 相同）。
 GuestState restore_jump_buffer(const GuestMemory& memory,std::uint64_t address,const GuestState& state,std::uint32_t value);
 bool nt_continuation_service(std::string_view symbol){
-    return symbol=="NtContinue" || symbol=="NtContinueEx" || symbol=="NtRaiseException" || symbol=="RtlRestoreContext" || symbol=="RtlRaiseException" || symbol=="RtlRaiseStatus";
+    return symbol=="NtContinue" || symbol=="NtContinueEx" || symbol=="NtRaiseException" || symbol=="RtlRestoreContext" || symbol=="RtlRaiseException" || symbol=="RtlRaiseStatus" ||
+        symbol=="LdrInitializeThunk" || symbol=="KiRaiseUserExceptionDispatcher";
 }
 std::uint64_t WindowsServices::native_dispatcher_entry(std::string_view symbol) const{
     const auto module=runtime_.modules.find("ntdll.dll");if(module==runtime_.modules.end())throw HostCallFault("尚未載入使用者派送模組");
@@ -226,6 +283,11 @@ bool WindowsServices::enter_user_apc(GuestState& state,GuestMemory& memory,Guest
         bool native_wait=false;
         if(!calls.empty()){
             const auto& frame=calls.back();const auto& table=system_call_table();
+            // 直接進入的可警示 NT 等待也會派送 APC。此時 complete_call 指向暫借的 syscall 返回入口，
+            // 續行還原會撤銷該框架，所以 CONTEXT 必須保存真正的使用者返回點。入口與堆疊都要吻合，
+            // 不能把巢狀 Win32 等待誤接到外層系統呼叫。
+            native_wait=!frame.win32_bool && resumed.rip.value==callback_return_.value+0xe0 &&
+                resumed.reg(Gpr::Rsp)==frame.expected_stack && state.reg(Gpr::Rsp)==frame.stack;
             // 巢狀 APC／視窗回呼內的 Win32 等待，不屬於更外層尚未返回的 NT 呼叫。
             for(auto i=runtime_.callbacks.rbegin();i!=runtime_.callbacks.rend();++i){
                 if(i->continuation!=Continuation::NestedResult && i->continuation!=Continuation::NativeOperation)break;
@@ -239,7 +301,7 @@ bool WindowsServices::enter_user_apc(GuestState& state,GuestMemory& memory,Guest
             resumed.rip=GuestAddress{frame.resume};resumed.reg(Gpr::Rsp)=frame.resume_stack;
             resumed.reg(Gpr::Rcx)=frame.resume_rcx;resumed.reg(Gpr::Rdx)=frame.resume_rdx;
             resumed.reg(Gpr::R11)=frame.resume_r11;resumed.rflags=frame.flags;
-            resumed.reg(Gpr::Rax)=name=="NtTestAlert" || name=="ZwTestAlert"?0U:0xc0U;
+            resumed.reg(Gpr::Rax)=name=="NtTestAlert" || name=="ZwTestAlert"?(alerted_threads_.erase(threads_.current)?0x101U:0U):0xc0U;
         }
         // GetQueuedCompletionStatusEx 在最後一個 APC 完成後才發布 WAIT_IO_COMPLETION。
         // 回呼可以修改 LastError，不能提前寫入後被回呼覆蓋；NT 入口則不改 Win32 錯誤。
@@ -343,7 +405,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_continuation(GuestState&
                 if(it->context==address)return read_exception_context(memory,address,it->original);
             return read_context(memory,address,state);
         };
-        if(name=="NtContinue" || name=="NtContinueEx"){
+        // LdrInitializeThunk(Context, …)：執行緒起點的使用者模式入口。本引擎在建立程序與執行緒時已完成載入器初始化與
+        // DLL_THREAD_ATTACH，這裡不重複通知，只以 Context 續行（與初始化完成後的 NtContinue(Context, FALSE) 相同）。
+        if(name=="NtContinue" || name=="NtContinueEx" || name=="LdrInitializeThunk"){
             if(!call(0))return finish(0xc0000005U);
             memory.check(GuestAddress{call(0)},x86_?716:1232,Access::Read);
             restore(continuation_context(call(0)));return std::nullopt;
@@ -380,6 +444,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_continuation(GuestState&
         auto caller=state;call.return_to(caller,state.reg(Gpr::Rax));
         if(name=="RtlRaiseStatus"){
             begin_exception(caller,memory,static_cast<std::uint32_t>(call(0)),1,{});state=caller;return std::nullopt;
+        }
+        // KiRaiseUserExceptionDispatcher：核心要在使用者模式引發例外時的返回點（例如偵錯中關閉無效 handle）。代碼取自
+        // TEB->ExceptionCode（x86 0x1A4、x64 0x2C0），以呼叫者內容派送可續行的例外；續行時 EAX／RAX 為該代碼（即系統呼叫的回傳值）。
+        if(name=="KiRaiseUserExceptionDispatcher"){
+            const auto code=static_cast<std::uint32_t>(memory.load(GuestAddress{threads_.items.at(threads_.current).teb+(x86_?0x1a4U:0x2c0U)},32));
+            caller.reg(Gpr::Rax)=code;begin_exception(caller,memory,code,0,{});state=caller;return std::nullopt;
         }
         if(!call(0))return finish(0xc0000005U);
         return raise(caller,call(0),caller.rip.value,true);

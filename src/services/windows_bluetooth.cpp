@@ -1,5 +1,7 @@
 #include "x64arm/windows_services.hpp"
+#include "x64arm/unicode.hpp"
 #include "x64arm/windows_security_attributes.hpp"
+#include "service_callback_task.hpp"
 #include "x64arm/security_access.hpp"
 #include "bluetooth_windows.hpp"
 
@@ -70,6 +72,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_bluetooth(GuestState& state
     const WindowsCall call(state,memory,service);const auto name=service.symbol;const bool gatt=name.starts_with("BluetoothGATT"),direct=name=="BluetoothGetRadioInfo" || name=="BluetoothGetDeviceInfo";
     const auto finish=[&](std::uint64_t value,std::optional<std::uint32_t> error={}){if(error)last_error_=*error;call.return_to(state,value);return std::optional<std::uint32_t>{};};
     const auto failed=[&](std::uint32_t error){return finish(gatt?hresult(error):direct?error:0U,gatt || direct?std::nullopt:std::optional{error});};
+#include "windows_bluetooth_ui.inc"
     try{
         if(name=="BluetoothGetDeviceInfo" && (!bluetooth_ || !bluetooth_->operations.contains(threads_.current))){
             sized_output(memory,call(1),560);
@@ -153,6 +156,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_bluetooth(GuestState& state
             if(!call(1) || !call(2))return failed(87);const auto value=wire::characteristic(read(memory,call(1),36));const auto header=read(memory,call(2),4);const auto size=wire::get(header,0,4);if(size>512)return finish(att_error(13));
             auto bytes=wire::characteristic_data(read(memory,call(2),4+static_cast<std::size_t>(size)));
             return submit(bt.family.write(call(0),value,std::move(bytes),static_cast<std::uint32_t>(call(4)),call(3)),[](GuestMemory&,const auto& result)->Reply{return {result.error,{}};});
+        }
+        if(name.ends_with("ReliableWrite")){
+            // Begin(hDevice, PBTH_LE_GATT_RELIABLE_WRITE_CONTEXT, Flags)；End／Abort(hDevice, BTH_LE_GATT_RELIABLE_WRITE_CONTEXT, Flags)。
+            const bool begin=name=="BluetoothGATTBeginReliableWrite";
+            if(begin){if(!call(1))return failed(87);output(memory,call(1),8);}
+            return finish(bt.family.reliable_write(call(0),begin,static_cast<std::uint32_t>(call(2))));
         }
         if(name=="BluetoothGATTSetDescriptorValue"){
             if(!call(1) || !call(2))return failed(87);const auto value=wire::descriptor(read(memory,call(1),32));auto bytes=read(memory,call(2),76);const auto size=wire::get(bytes,72,4);if(size>512)return finish(att_error(13));

@@ -73,8 +73,15 @@ NativeSpoolDocument native_pdf_text_document(std::span<const std::u16string> tex
 #endif
 }
 
-std::vector<std::uint8_t> native_pdf_document(std::span<const GuiBitmap> pages,std::u16string_view title,unsigned copies,bool collate){
+std::vector<std::uint8_t> native_pdf_document(std::span<const GuiBitmap> pages,std::u16string_view title,unsigned copies,bool collate,double dpi,
+                                              std::span<const std::array<double,2>> page_points){
     if(!copies || copies>99 || pages.size()>1024/copies)throw std::length_error("PDF 份數或總頁數超過上限");
+    if(!(dpi>=1 && dpi<=4800))throw std::invalid_argument("PDF 解析度不合法");
+    const double points=72.0/dpi;
+    if(!page_points.empty()){
+        if(page_points.size()!=pages.size())throw std::invalid_argument("PDF 頁面大小數量不符");
+        for(const auto& size:page_points)if(!(size[0]>0 && size[1]>0 && size[0]<=1e7 && size[1]<=1e7))throw std::invalid_argument("PDF 頁面大小不合法");
+    }
 #if defined(__APPLE__)
     const auto release=[](const void* value){if(value)CFRelease(value);};
     std::unique_ptr<const void,decltype(release)> data(CFDataCreateMutable(nullptr,0),release);if(!data)throw std::bad_alloc();
@@ -84,8 +91,8 @@ std::vector<std::uint8_t> native_pdf_document(std::span<const GuiBitmap> pages,s
     const void* keys[]{kCGPDFContextTitle};const void* values[]{name.get()};std::unique_ptr<const void,decltype(release)> metadata(CFDictionaryCreate(nullptr,keys,values,1,&kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks),release);
     if(!consumer || !name || !metadata)throw std::bad_alloc();
     auto context=CGPDFContextCreate(static_cast<CGDataConsumerRef>(const_cast<void*>(consumer.get())),nullptr,static_cast<CFDictionaryRef>(metadata.get()));if(!context)throw std::bad_alloc();
-    try{for(std::size_t page_index=0;page_index<pages.size()*copies;++page_index){const auto& page=pages[collate?page_index%pages.size():page_index/copies];if(!page.width || !page.height || page.pixels.size()!=static_cast<std::size_t>(page.width)*page.height)throw std::invalid_argument("PDF 頁面像素不完整");
-            const CGRect rect=CGRectMake(0,0,page.width*0.75,page.height*0.75);
+    try{for(std::size_t page_index=0;page_index<pages.size()*copies;++page_index){const auto source=collate?page_index%pages.size():page_index/copies;const auto& page=pages[source];if(!page.width || !page.height || page.pixels.size()!=static_cast<std::size_t>(page.width)*page.height)throw std::invalid_argument("PDF 頁面像素不完整");
+            const CGRect rect=page_points.empty()?CGRectMake(0,0,page.width*points,page.height*points):CGRectMake(0,0,page_points[source][0],page_points[source][1]);
             std::unique_ptr<const void,decltype(release)> box(CFDataCreate(nullptr,reinterpret_cast<const UInt8*>(&rect),static_cast<CFIndex>(sizeof rect)),release);
             const void* page_keys[]{kCGPDFContextMediaBox};const void* page_values[]{box.get()};std::unique_ptr<const void,decltype(release)> info(CFDictionaryCreate(nullptr,page_keys,page_values,1,&kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks),release);
             CGPDFContextBeginPage(context,static_cast<CFDictionaryRef>(info.get()));
@@ -98,7 +105,7 @@ std::vector<std::uint8_t> native_pdf_document(std::span<const GuiBitmap> pages,s
     }catch(...){CGPDFContextClose(context);CGContextRelease(context);throw;}
     const auto size=CFDataGetLength(bytes);if(size>64*1024*1024)throw std::length_error("PDF 輸出超過 64 MiB 上限");const auto* begin=CFDataGetBytePtr(bytes);return {begin,begin+size};
 #else
-    (void)pages;(void)title;(void)collate;throw std::domain_error("本平台沒有 PDF 列印後端");
+    (void)pages;(void)title;(void)collate;(void)points;(void)page_points;throw std::domain_error("本平台沒有 PDF 列印後端");
 #endif
 }
 }

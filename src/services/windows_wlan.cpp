@@ -2,6 +2,7 @@
 #include "x64arm/unicode.hpp"
 #include "x64arm/data_protection.hpp"
 #include "wlan_profile.hpp"
+#include "service_callback_task.hpp"
 #include <algorithm>
 #include <deque>
 
@@ -63,7 +64,12 @@ std::span<const WindowsServiceDescriptor> wlan_service_descriptors(){
         {"wlanapi.dll","WlanSetProfile",8,0,0,36},{"wlanapi.dll","WlanSaveTemporaryProfile",7,0,0,48},
         {"wlanapi.dll","WlanReasonCodeToString",4},{"wlanapi.dll","WlanGetFilterList",4},{"wlanapi.dll","WlanSetFilterList",4},
         {"wlanapi.dll","WlanQueryAutoConfigParameter",6},{"wlanapi.dll","WlanSetAutoConfigParameter",5},{"wlanapi.dll","WlanIhvControl",8},
-        {"wlanapi.dll","WlanExtractPsdIEDataList",6},{"wlanapi.dll","WlanSetPsdIEDataList",4},{"wlanapi.dll","WlanSetProfileEapXmlUserData",6}};
+        {"wlanapi.dll","WlanExtractPsdIEDataList",6},{"wlanapi.dll","WlanSetPsdIEDataList",4},{"wlanapi.dll","WlanSetProfileEapXmlUserData",6},
+        {"wlanapi.dll","WlanGetProfileCustomUserData",6},{"wlanapi.dll","WlanSetProfileCustomUserData",6,0,0,8},{"wlanapi.dll","WlanRenameProfile",5},
+        {"wlanapi.dll","WlanSetProfileList",5,0,0,4},{"wlanapi.dll","WlanSetProfilePosition",5,0,0,8},
+        {"wlanapi.dll","WlanGetSecuritySettings",5,0,0,2},{"wlanapi.dll","WlanSetSecuritySettings",3,0,0,2},
+        {"wlanapi.dll","WlanSetProfileEapUserData",8,0,1U<<3,0x30}, // EAP_METHOD_TYPE（16 位元組）以值傳遞
+        {"wlanui.dll","WlanUIEditProfile",7,0,0,0x11}};
     return table;
 }
 void WindowsServices::set_wlan_backend(std::shared_ptr<wlan::Backend> backend){
@@ -130,7 +136,78 @@ std::optional<std::uint32_t> WindowsServices::invoke_wlan(GuestState& state,Gues
             require(arg(2) && !arg(3) && static_cast<std::uint32_t>(arg(1))!=0);const auto code=static_cast<std::uint32_t>(arg(0));
             std::u16string text=code==0?u"The operation was successful.":code==0x10001?u"Unknown error.":u"The wireless operation failed (reason code "+utf8_to_utf16(std::to_string(code))+u").";
             const auto capacity=static_cast<std::uint32_t>(arg(1));if(text.size()>=capacity)text.resize(capacity-1);
-            auto bytes=utf16_bytes(text);bytes.push_back(0);bytes.push_back(0);memory.write(GuestAddress{arg(2)},bytes);return finish();
+            memory.write(GuestAddress{arg(2)},utf16_bytes(text));return finish(); // utf16_bytes 已含結尾 NUL，共 capacity 個字元以內
+        }
+        if(name=="WlanUIEditProfile"){
+            // (dwClientVersion, wstrProfileName, pInterfaceGuid, hWnd, WL_DISPLAY_PAGES wlStartPage, pReserved, PWLAN_REASON_CODE pWlanReasonCode)：
+            // 不需要用戶端 handle。以內部清單對話框顯示設定檔：連線頁可切換「在範圍內時自動連線」（connectionMode）與「即使網路未廣播名稱也連線」
+            // （nonBroadcast），安全性頁顯示驗證、加密與金鑰是否已設定（網路安全性金鑰需要文字輸入，這裡只顯示狀態）；wlStartPage 為安全性頁時先列安全性。
+            // 選「儲存變更並關閉」寫回設定檔儲存區、發出設定檔變更通知（wlan_notification_acm_profile_change）後回 ERROR_SUCCESS；
+            // 群組原則或沒有寫入權限的設定檔只能檢視，關閉回 ERROR_SUCCESS（沒有變更）。取消回 ERROR_CANCELLED、原因碼 WLAN_REASON_CODE_USER_CANCELLED；
+            // 設定檔不存在時原因碼 WLAN_REASON_CODE_PROFILE_MISSING。
+            constexpr std::uint32_t profile_missing=0x80002U,user_cancelled=0x38001U;
+            const auto open_store=[this](const Guid& id){initialize_tokens();return Profiles(filesystem_,runtime_.token_objects.at(effective_token_id()),token_user_sid_string(effective_token_id()),guid_key(id));};
+            if(!service_callback::completed(this,threads_.current,service.symbol,state)){
+                require(arg(1) && arg(2) && !arg(5) && arg(6) && static_cast<std::uint32_t>(arg(4))<=2U);output(arg(6),4);memory.store(GuestAddress{arg(6)},32,0);
+                require(dialog_owner(arg(3)).has_value()); // 桌面、短控制代碼與跨程序視窗可作擁有者
+                require(runtime_.network.external_io,50);if(!wlan_backend_)wlan_backend_=wlan::native_backend();require(bool(wlan_backend_),50);
+                Guid id{};memory.read(GuestAddress{arg(2)},id);std::vector<Interface> interfaces;check(wlan_backend_->enumerate(interfaces));
+                require(std::any_of(interfaces.begin(),interfaces.end(),[&](const auto& i){return network_interface_guid(i.name)==id;}),1168);
+                const auto profile_name=read_utf16(memory,GuestAddress{arg(1)},256);
+                try{(void)open_store(id).get(profile_name,read_access);}catch(const Error& e){if(e.reason || e.code==1168)memory.store(GuestAddress{arg(6)},32,e.reason?e.reason:profile_missing);throw;}
+                require(bool(native_gui_),50); // 沒有互動桌面時無法顯示設定檔介面
+            }
+            return nested_continuation(state,memory,service.symbol,[this,service,open_store](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+                const WindowsCall call(s,m,service);std::uint32_t result=0,reason=0;
+                try{
+                    Guid id{};m.read(GuestAddress{call(2)},id);const auto profile_name=read_utf16(m,GuestAddress{call(1)},256);
+                    const auto profile=open_store(id).get(profile_name,read_access);
+                    bool editable=!(profile.flags&1U);
+                    if(editable){try{editable=(open_store(id).access(profile,write_access)&write_access)==write_access;}catch(const Error&){editable=false;}}
+                    bool automatic=profile.automatic,hidden=profile.hidden;const bool security_first=static_cast<std::uint32_t>(call(4))==1U;
+                    const auto& c=profile.connection;const bool adhoc=c.bss_type==2; // 電腦對電腦設定檔只能手動連線，也不可設 nonBroadcast
+                    const std::u16string auth=c.auth==1?u"開放":c.auth==2?u"共用":c.auth==4?u"WPA-Personal":c.auth==7?u"WPA2-Personal":c.auth==9?u"WPA3-Personal":u"其他";
+                    const std::u16string cipher=c.cipher==0?u"無":c.cipher==0x101?u"WEP":c.cipher==2?u"TKIP":c.cipher==4?u"AES":u"其他";
+                    const auto ssid=utf8_to_utf16_lossy(std::string(c.ssid.begin(),c.ssid.end()));
+                    const auto on=[](bool value){return std::u16string(value?u"開":u"關");};
+                    GuestScratch scratch(*this,m,s);
+                    const auto title=scratch.text(u"無線網路內容"),prompt=scratch.allocate(2*2048),labels=scratch.allocate(2*512);
+                    if(!title || !prompt || !labels)throw std::bad_alloc();
+                    for(;;){
+                        const std::u16string connection=u"連線\n  在範圍內時自動連線："+on(automatic)+u"\n  即使網路未廣播名稱也連線："+on(hidden);
+                        const std::u16string security=u"安全性\n  安全性類型："+auth+u"\n  加密類型："+cipher+u"\n  網路安全性金鑰："+(profile.key.empty()?u"未設定":u"已設定");
+                        std::u16string text=u"設定檔："+profile_name+u"\nSSID："+ssid+u"\n網路類型："+(c.bss_type==2?u"電腦對電腦（IBSS）":u"存取點（ESS）")+u"\n\n"+
+                            (security_first?security+u"\n\n"+connection:connection+u"\n\n"+security);
+                        if(!editable)text+=u"\n\n這個設定檔由群組原則管理或沒有修改權限，只能檢視。";
+                        else if(adhoc)text+=u"\n\n電腦對電腦（IBSS）網路只能手動連線，連線選項不可變更。";
+                        if(text.size()>2047)text.resize(2047);
+                        std::vector<std::u16string> items;
+                        if(editable && !adhoc)items={u"在範圍內時自動連線："+on(automatic)+u"（切換）",u"即使網路未廣播名稱也連線："+on(hidden)+u"（切換）",u"儲存變更並關閉"};
+                        else items={u"關閉"};
+                        std::vector<std::uint8_t> packed;for(const auto& item:items){const auto bytes=utf16_bytes(item);packed.insert(packed.end(),bytes.begin(),bytes.end());}
+                        m.write(GuestAddress{prompt},utf16_bytes(text));m.write(GuestAddress{labels},packed); // 各項目最多約 40 字，合計小於 1024 位元組
+                        const auto choice=co_await service_callback::call_value(resolve("internal-selection","SelectionDialog").value,{call(3),title,prompt,labels,items.size()});
+                        if(!choice){result=1223;reason=user_cancelled;break;}
+                        if(!editable || adhoc)break;
+                        if(choice==1){automatic=!automatic;continue;}
+                        if(choice==2){hidden=!hidden;continue;}
+                        if(automatic!=profile.automatic || hidden!=profile.hidden){
+                            open_store(id).set_options(profile_name,automatic,hidden);
+                            std::vector<Interface> interfaces;
+                            if(wlan_ && wlan_backend_ && !wlan_backend_->enumerate(interfaces))
+                                for(const auto& i:interfaces)if(network_interface_guid(i.name)==id){wlan_->emit(i.name,8,15);break;}
+                        }
+                        break;
+                    }
+                }catch(const Error& e){result=e.code;reason=e.reason?e.reason:e.code==1168?profile_missing:0U;}
+                catch(const MemoryFault&){result=998;}
+                catch(const DataProtectionError& e){result=e.code;}
+                catch(const SecurityDescriptorError& e){result=e.code;}
+                catch(const std::invalid_argument&){result=87;}
+                catch(const std::bad_alloc&){result=8;}
+                try{m.store(GuestAddress{call(6)},32,reason);}catch(const MemoryFault&){}
+                call.return_to(s,result);co_return std::nullopt;
+            });
         }
         require(arg(0)!=0);const auto found=bridge.clients.find(arg(0));require(found!=bridge.clients.end(),6);auto& client=found->second;
         if(name=="WlanGetFilterList" || name=="WlanSetFilterList"){
@@ -154,6 +231,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_wlan(GuestState& state,Gues
             require(!arg(2));output(arg(3),4);if(arg(5))output(arg(5),4);
             const auto saved=bridge.autoconf.find(code);Bytes data(4);put(data,0,saved==bridge.autoconf.end()?defaults[code]:saved->second);blob(arg(4),data);
             memory.store(GuestAddress{arg(3)},32,4);if(arg(5))memory.store(GuestAddress{arg(5)},32,code==1 || code==6?2U:0U);return finish(); // 可由使用者設定／僅供查詢
+        }
+        if(name=="WlanGetSecuritySettings" || name=="WlanSetSecuritySettings"){
+            // (hClient, WLAN_SECURABLE_OBJECT, ...)：機器範圍的安全性設定，不需要介面。沒有群組原則，值一律視為使用者設定（wlan_opcode_value_type_set_by_user）。
+            const auto object=static_cast<std::uint32_t>(arg(1));require(object<17);initialize_tokens();
+            Profiles store(filesystem_,runtime_.token_objects.at(effective_token_id()),token_user_sid_string(effective_token_id()),std::string{});
+            if(name=="WlanSetSecuritySettings"){require(arg(2));store.set_security(object,utf16_to_utf8(read_utf16(memory,GuestAddress{arg(2)},32768)));return finish();}
+            require(arg(3) && arg(4));output(arg(3),unit);output(arg(4),4);if(arg(2))output(arg(2),4);require(!memory.load(GuestAddress{arg(3)},bits));
+            bool user_set=false;const auto sddl=store.security(object,user_set);const auto granted=store.security_access(object);
+            blob(arg(3),utf16_bytes(utf8_to_utf16(sddl)));
+            memory.store(GuestAddress{arg(4)},32,granted);if(arg(2))memory.store(GuestAddress{arg(2)},32,2);return finish();
         }
         // 宿主的無線網路介面沒有廠商擴充（IHV）、鄰近服務探索資訊元素，也不提供 EAP 使用者資料設定。
         if(name=="WlanIhvControl" || name=="WlanExtractPsdIEDataList" || name=="WlanSetPsdIEDataList" || name=="WlanSetProfileEapXmlUserData")return finish(50);
@@ -241,6 +328,48 @@ std::optional<std::uint32_t> WindowsServices::invoke_wlan(GuestState& state,Gues
                 const bool connected=info.connection && info.connection->ssid==n.ssid && info.connection->auth==n.auth && info.connection->bss_type==n.bss_type;put(data,at+620,(connected?1U:0U)|(g.profile?2U:0U));}
             blob(arg(4),data);return finish();
         }
+        if(name=="WlanGetProfileCustomUserData" || name=="WlanSetProfileCustomUserData" || name=="WlanRenameProfile" || name=="WlanSetProfileList" ||
+           name=="WlanSetProfilePosition" || name=="WlanSetProfileEapUserData"){
+            auto store=profiles();
+            const auto profile_name=[&](unsigned index){require(arg(index));return read_utf16(memory,GuestAddress{arg(index)},256);};
+            if(name=="WlanGetProfileCustomUserData"){
+                // (..., pReserved, pdwDataSize, ppData)：資料由 WlanFreeMemory 釋放；尚未設定回 ERROR_FILE_NOT_FOUND。
+                require(!arg(3));output(arg(4),4);output(arg(5),unit);const auto data=store.custom_data(profile_name(2));
+                blob(arg(5),data);memory.store(GuestAddress{arg(4)},32,data.size());return finish();
+            }
+            if(name=="WlanSetProfileCustomUserData"){
+                // (..., dwDataSize, pData, pReserved)：大小為 0 時清除。
+                require(!arg(5));const auto size=static_cast<std::uint32_t>(arg(3));require(!size || arg(4));require(size<=1024*1024,8);
+                Bytes data(size);if(size)memory.read(GuestAddress{arg(4)},data);store.set_custom_data(profile_name(2),data);return finish();
+            }
+            if(name=="WlanRenameProfile"){
+                // wlan_notification_acm_profile_name_change（16）：pData 依序為舊名稱與新名稱（各自以 NUL 結尾）。
+                require(!arg(4));const auto from=profile_name(2),to=profile_name(3);store.rename(from,to);
+                auto data=utf16_bytes(from);const auto tail=utf16_bytes(to);data.insert(data.end(),tail.begin(),tail.end());bridge.emit(iface->name,8,16,std::move(data));return finish();
+            }
+            if(name=="WlanSetProfileList" || name=="WlanSetProfilePosition"){
+                std::vector<std::u16string> names;
+                if(name=="WlanSetProfileList"){
+                    require(!arg(4));const auto items=static_cast<std::uint32_t>(arg(2));require(items && items<=4096 && arg(3));
+                    for(std::uint32_t i=0;i<items;++i){const auto text=memory.load(GuestAddress{arg(3)+i*unit},bits);require(text);names.push_back(read_utf16(memory,GuestAddress{text},256));}
+                }else{
+                    // 位置 0 為清單第一筆；群組原則設定檔固定在最前面，不能移動，也不能被插到它們之間。
+                    require(!arg(4));const auto target=profile_name(2);const auto position=static_cast<std::uint32_t>(arg(3));
+                    const auto saved=store.list();for(const auto& p:saved)names.push_back(p.name);
+                    const auto entry=std::find(names.begin(),names.end(),target);require(entry!=names.end(),1168);
+                    const auto policy=static_cast<std::size_t>(std::count_if(saved.begin(),saved.end(),[](const auto& p){return bool(p.flags&1U);}));
+                    require(!(saved[static_cast<std::size_t>(entry-names.begin())].flags&1U) && position>=policy && position<names.size());
+                    names.erase(entry);names.insert(names.begin()+static_cast<std::ptrdiff_t>(position),target);
+                }
+                store.reorder(names);bridge.emit(iface->name,8,15);return finish();
+            }
+            // WlanSetProfileEapUserData(..., EAP_METHOD_TYPE, dwFlags, dwEapUserDataSize, pbEapUserData, pReserved)：WLAN_SET_EAPHOST_DATA_ALL_USERS（1）；
+            // pbEapUserData 為 NULL 只用於刪除（全體使用者旗標且大小 0）。設定檔剖析器不接受 802.1X 設定檔，現有設定檔都不是 802.1X，與 Windows 相同回 ERROR_NOT_SUPPORTED。
+            const auto flags=static_cast<std::uint32_t>(arg(4));const auto size=static_cast<std::uint32_t>(arg(5));
+            require(!arg(7) && !(flags&~1U) && arg(3));
+            if(!arg(6))require((flags&1U) && !size);else if(size)memory.check(GuestAddress{arg(6)},size,Access::Read);
+            (void)store.get(profile_name(2),write_access);throw Error{50};
+        }
         if(name=="WlanGetProfileList" || name=="WlanGetProfile" || name=="WlanSetProfile" || name=="WlanDeleteProfile" || name=="WlanSaveTemporaryProfile"){
             auto store=profiles();
             if(name=="WlanGetProfileList"){require(!arg(2));output(arg(3),unit);const auto saved=store.list();Bytes data(8+saved.size()*516);put(data,0,saved.size());for(std::size_t i=0;i<saved.size();++i){wide(data,8+i*516,saved[i].name);put(data,520+i*516,saved[i].flags);}blob(arg(3),data);}
@@ -297,6 +426,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_wlan(GuestState& state,Gues
     catch(const Error& e){if(allocated)(void)free_heap(memory,allocated,state);return finish(name=="WlanAllocateMemory"?0:e.code);}
     catch(const DataProtectionError& e){return finish(e.code);}
     catch(const SecurityDescriptorError& e){return finish(e.code);}
+    catch(const std::invalid_argument&){if(allocated)(void)free_heap(memory,allocated,state);return finish(name=="WlanAllocateMemory"?0:87);} // 字串超過上限或無法轉換
     catch(const std::bad_alloc&){if(allocated)(void)free_heap(memory,allocated,state);return finish(name=="WlanAllocateMemory"?0:8);}
 }
 }

@@ -7,6 +7,7 @@
 #include "automation_value.hpp"
 #include "builtin_export_aliases.hpp"
 #include "registry_text_view.hpp"
+#include "service_callback_task.hpp"
 #include <array>
 #include <algorithm>
 #include <chrono>
@@ -75,7 +76,6 @@ std::uint32_t variant_status(std::uint16_t type){
     if(type&0x9000U)return disp_badtype; // VT_VECTOR／reserved 不屬於 Automation VARIANT。
     const auto base=type&0xfffU;
     if(base==15 || (base>23 && base!=36))return disp_badtype;
-    if(base==36)return e_notimpl; // IRecordInfo 生命週期尚未提供。
     if((type&(vt_byref|vt_array)) && base<=1)return disp_badtype;
     if(base==12 && !(type&(vt_byref|vt_array)))return disp_badtype;
     if((type&vt_array) && !(type&vt_byref))return e_notimpl;
@@ -394,7 +394,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole(GuestState& state,Guest
             if(value && !deleted)throw HostCallFault("STGMEDIUM GDI object 無法釋放");
         }else if(type==64 && !owner){
             if(value && !nested_call(&WindowsServices::invoke_metafile,{"gdi32.dll","DeleteEnhMetaFile",1}))throw HostCallFault("STGMEDIUM EMF 無法釋放");
-        }else if(type==32 && !owner){
+        }else if(type==32 && !owner && value){ // hMetaFilePict 為 NULL 時與 Windows 相同略過
             const auto global=gui_.global_memory.find(value);
             if(global==gui_.global_memory.end() || !global->second.address || global->second.size<(x86_?16U:24U))throw HostCallFault("STGMEDIUM METAFILEPICT 不合法");
             const auto metafile=memory.load(GuestAddress{global->second.address+(x86_?12U:16U)},bits);gui_.metafiles.erase(metafile);
@@ -466,6 +466,29 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole(GuestState& state,Guest
         std::array<std::uint8_t,24> replacement{};std::uint16_t source_type=0;std::uint64_t source_value=0;
         if(copying){memory.read(GuestAddress{source},std::span{replacement}.first(variant_size));source_type=static_cast<std::uint16_t>(memory.load(GuestAddress{source},16));source_value=memory.load(GuestAddress{source+8},bits);}
         const auto destination_type=static_cast<std::uint16_t>(memory.load(GuestAddress{destination},16));
+        if(copying && source_type==36){
+            // 來源 VT_RECORD：先 VariantClear 目的端，再以 IRecordInfo::GetSize 在程序 heap 配置（全 0）記錄、AddRef 並 RecordCopy；
+            // 與 Windows 相同，複本可由 IRecordInfo::RecordDestroy 釋放。來源不變，重新進入時仍走同一路徑。
+            return nested_continuation(state,memory,"VariantCopyRecord",[this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+                const WindowsCall call_arg(s,m,service);const auto word=static_cast<std::uint8_t>(x86_?32:64);const unsigned pointer_size=x86_?4U:8U,variant_bytes=x86_?16U:24U;
+                const auto finish=[&](std::uint64_t value){call_arg.return_to(s,value);return std::optional<std::uint32_t>{};};
+                const auto target=call_arg(0),origin=call_arg(1);
+                const auto record=m.load(GuestAddress{origin+8},word),info=m.load(GuestAddress{origin+8+pointer_size},word);
+                const auto cleared=static_cast<std::uint32_t>(co_await service_callback::call_value(resolve("oleaut32.dll","VariantClear").value,{target}));
+                if(cleared&0x80000000U)co_return finish(cleared);
+                m.fill(GuestAddress{target},0,variant_bytes);
+                if(!info){if(record)co_return finish(e_invalidarg);m.store(GuestAddress{target},16,36);co_return finish(0);}
+                const auto slot=[&](unsigned index){return m.load(GuestAddress{m.load(GuestAddress{info},word)+index*pointer_size},word);};
+                GuestScratch scratch(*this,m,s);const auto size_at=scratch.allocate(4);if(!size_at)co_return finish(e_outofmemory);m.store(GuestAddress{size_at},32,0);
+                const auto sized=static_cast<std::uint32_t>(co_await service_callback::call_value(slot(8),{info,size_at})); // GetSize
+                if(sized&0x80000000U)co_return finish(sized);
+                const auto bytes=std::max<std::uint64_t>(m.load(GuestAddress{size_at},32),1);
+                const auto copy=allocate_heap(m,bytes);if(!copy)co_return finish(e_outofmemory);m.fill(GuestAddress{copy},0,bytes);
+                (void)co_await service_callback::call_value(slot(1),{info}); // AddRef
+                m.store(GuestAddress{target+8},word,copy);m.store(GuestAddress{target+8+pointer_size},word,info);m.store(GuestAddress{target},16,36);
+                co_return finish(static_cast<std::uint32_t>(co_await service_callback::call_value(slot(5),{info,record,copy}))); // RecordCopy
+            });
+        }
         if(((source_type|destination_type)&vt_array)!=0)return invoke_safearray(state,memory,service);
         if(const auto status=variant_status(source_type)){arg.return_to(state,status);return std::nullopt;}
         if(const auto status=variant_status(destination_type)){arg.return_to(state,status);return std::nullopt;}
@@ -475,6 +498,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole(GuestState& state,Guest
             const auto target=com_method(memory,object,index);
             if(!handles(GuestAddress{target}))memory.check(GuestAddress{target},1,Access::Execute);return target;
         };
+        if(destination_type==36){
+            // 目的端 VT_RECORD：IRecordInfo::RecordClear(pvRecord) 後 Release，pvRecord 清為 NULL（不釋放記錄記憶體，與 Windows 相同）；
+            // 回來後清成 VT_EMPTY，VariantCopy 則重新進入。沒有 IRecordInfo 時直接清成 VT_EMPTY。
+            const auto info=memory.load(GuestAddress{destination+8+width},bits);memory.store(GuestAddress{destination+8},bits,0);
+            if(info){start_callbacks(state,memory,{{method(info,4),{info,destination_value}},{method(info,2),{info}}},copying?Continuation::OleVariantCopy:Continuation::OleVariantClear);return std::nullopt;}
+        }
         std::uint64_t addref=0;
         if((source_type==vt_unknown || source_type==vt_dispatch) && source_value)addref=method(source_value,1);
         if((destination_type==vt_unknown || destination_type==vt_dispatch) && destination_value){

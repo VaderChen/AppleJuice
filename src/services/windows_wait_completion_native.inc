@@ -1,4 +1,16 @@
 // 包含於 Native 服務的共用參數擷取與 NTSTATUS 錯誤處理範圍。
+if(name=="NtAllocateReserveObject"){
+    // (MemoryReserveHandle*, ObjectAttributes*, Type)：Type 0 MemoryReserveUserApc（供 NtQueueApcThreadEx）、1 MemoryReserveIoCompletion（供 NtSetIoCompletionEx）。
+    // 保留物件只保證日後的佇列不會因配置失敗；本實作的 APC 與完成封包本來就不會因配置失敗，物件只承載型別、存取權與繼承旗標。
+    const auto type=static_cast<std::uint32_t>(call(2));if(type>1)return finish(0xc000000dU);
+    if(!call(0))return finish(0xc0000005U);memory.check(GuestAddress{call(0)},unit,Access::Write);
+    const auto attr=object_attributes(memory,call(1),x86_,true);
+    if(attr.root || !attr.name.empty())return finish(0xc00000bbU); // 保留物件沒有命名空間
+    const auto handle=runtime_.allocate_wait_handle();
+    reserve_object_handles_.emplace(handle,std::tuple{handle,0x1f0003U,type});
+    if(attr.flags&2U)runtime_.handle_flags[handle]=1;
+    memory.store(GuestAddress{call(0)},bits,handle);return finish(0);
+}
 if(name=="NtCreateWaitCompletionPacket" || name=="NtCreateIoCompletion"){
     const bool packet=name=="NtCreateWaitCompletionPacket";const auto attr=object_attributes(memory,call(2),x86_,true);
     if(!call(0))return finish(0xc0000005U);memory.check(GuestAddress{call(0)},unit,Access::Write);

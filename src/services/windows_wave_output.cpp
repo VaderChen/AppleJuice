@@ -74,7 +74,7 @@ void WindowsServices::stop_play_sound(){
     const auto handle=play_sound_handle_;play_sound_handle_=0;
     const auto found=beep_tones_.find(handle);if(found==beep_tones_.end())return;
     auto& tone=*found->second;{std::lock_guard lock(tone.buffer->mutex);tone.buffer->stop();}
-    tone.output.reset();tone.finished=true;
+    audio::retire_output(std::move(tone.output));tone.finished=true;
     if(const auto event=runtime_.wait_objects.find(handle);event!=runtime_.wait_objects.end())event->second.set_signal(true);
     // 同步呼叫的 event 由原呼叫執行緒釋放；另一執行緒停止它時仍須正常喚醒。
     if(tone.asynchronous)discard_beep(handle);
@@ -229,7 +229,7 @@ void WindowsServices::poll_wave_output(GuestMemory& memory){
     for(auto it=beep_tones_.begin();it!=beep_tones_.end();){
         const auto handle=it->first;auto& tone=it->second;bool done=tone->finished;
         if(!done){std::lock_guard lock(tone->buffer->mutex);done=tone->waveform?!tone->buffer->playing:now>=tone->deadline;if(done)tone->buffer->stop();}
-        if(done && !tone->finished){tone->output.reset();tone->finished=true;
+        if(done && !tone->finished){audio::retire_output(std::move(tone->output));tone->finished=true;
             if(const auto event=runtime_.wait_objects.find(handle);event!=runtime_.wait_objects.end())event->second.set_signal(true);}
         if(done && tone->asynchronous){++it;discard_beep(handle);}else ++it;
     }

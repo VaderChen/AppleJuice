@@ -1,6 +1,7 @@
 #pragma once
 #include "socket_address.hpp"
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace x64arm::socket_detail {
@@ -53,5 +54,17 @@ inline std::optional<Address> parse_address_text(unsigned family,std::string_vie
         for(unsigned i=0;i<4;++i)bytes[24+i]=static_cast<std::uint8_t>(scope>>(i*8));
     }
     return native_address(std::span(bytes).first(family==2?16:28));
+}
+// WSAAddressToString 的文字格式：IPv4 為 a.b.c.d，IPv6 為 addr（scope 為真且有 scope ID 時接 %scope）；port 不為 0 時 IPv4 接 :port，
+// IPv6 先加方括號再接 :port。家族不是 IPv4／IPv6 或轉換失敗時為 nullopt（errno 保留 inet_ntop 的錯誤）。
+inline std::optional<std::string> address_text(const Address& address,bool scope=true){
+    const bool ipv6=address.storage.ss_family==AF_INET6;if(!ipv6 && address.storage.ss_family!=AF_INET)return std::nullopt;
+    const auto& v4=*reinterpret_cast<const sockaddr_in*>(&address.storage);const auto& v6=*reinterpret_cast<const sockaddr_in6*>(&address.storage);
+    const auto* raw=ipv6?static_cast<const void*>(&v6.sin6_addr):static_cast<const void*>(&v4.sin_addr);
+    std::array<char,INET6_ADDRSTRLEN> host{};if(!::inet_ntop(address.storage.ss_family,raw,host.data(),host.size()))return std::nullopt;
+    std::string text=host.data();if(ipv6 && scope && v6.sin6_scope_id)text+="%"+std::to_string(v6.sin6_scope_id);
+    const auto port=ntohs(ipv6?v6.sin6_port:v4.sin_port);
+    if(port){if(ipv6)text="["+text+"]";text+=":"+std::to_string(port);}
+    return text;
 }
 }

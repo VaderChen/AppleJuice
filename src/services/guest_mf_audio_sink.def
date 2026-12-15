@@ -6,3 +6,12 @@ EXPORTS
     MFCreate3GPMediaSink
     MFCreateFMPEG4MediaSink
     MFCreateMPEG4MediaSink
+    MFCreateASFMediaSink
+    MFCreateASFStreamingMediaSink
+    CreateASFSinkFromActivate
+    CreateEncoderFromActivate
+    MFCreateTranscodeSinkActivate
+    MFCreateTranscodeTopology
+    DllCanUnloadNow
+    DllGetClassObject
+    CreateSampleGrabberFromActivate

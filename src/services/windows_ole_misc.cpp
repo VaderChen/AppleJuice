@@ -4,13 +4,14 @@
 #include "service_callback_task.hpp"
 #include "x64arm/registry_store.hpp"
 #include "registry_text_view.hpp"
+#include "ansi_codepage.hpp"
 #include <algorithm>
 
 // ole32 類別登錄與輔助家族：CoGetTreatAsClass／CoTreatAsClass、OleGetAutoConvert／OleSetAutoConvert、CoGetPSClsid／CoRegisterPSClsid、CoIsOle1Class、
 // OleRegGetUserType、OleRegGetMiscStatus、GetClassFile、IsEqualGUID、IsValidInterface、CoGetCurrentLogicalThreadId、CoIsHandlerConnected、
 // CoLoadLibrary／CoFreeLibrary／CoFreeAllLibraries／CoFreeUnusedLibrariesEx、CoGetState／CoSetState、CoMarshalHresult／CoUnmarshalHresult、
 // CoInitializeWOW／OleInitializeWOW、ReadFmtUserTypeStg／WriteFmtUserTypeStg（MS-OLEDS CompObj 串流）、GetConvertStg／SetConvertStg（\1Ole 串流的轉換位元）、
-// OleDoAutoConvert（依 AutoConvertTo 改寫儲存的 CLSID、使用者類型並設定轉換位元）。
+// OleDoAutoConvert（依 AutoConvertTo 改寫儲存的 CLSID、使用者類型並設定轉換位元），以及 OLE 1.0 串流轉換（ole_convert10.inc）。
 // 登錄一律經 advapi32 讀寫 HKEY_CLASSES_ROOT（使用者與機器類別的合併檢視）；需要呼叫客體程式碼（DllMain、COM 方法）者經 nested_continuation。
 namespace x64arm {
 namespace {
@@ -30,6 +31,9 @@ std::span<const WindowsServiceDescriptor> ole_misc_service_descriptors(){
         {"ole32.dll","ReadFmtUserTypeStg",3},{"ole32.dll","WriteFmtUserTypeStg",3,0,0,0x2},
         {"ole32.dll","GetDocumentBitStg",1},{"ole32.dll","SetDocumentBitStg",2,0,0,2},
         {"ole32.dll","GetConvertStg",1},{"ole32.dll","SetConvertStg",2,0,0,0x2},{"ole32.dll","OleDoAutoConvert",2},
+        // OLE 1.0 物件串流（OLESTREAM）與 IStorage 互轉（ole_convert10.inc）。
+        {"ole32.dll","OleConvertOLESTREAMToIStorage",3},{"ole32.dll","OleConvertIStorageToOLESTREAM",2},
+        {"ole32.dll","OleConvertOLESTREAMToIStorageEx",7},{"ole32.dll","OleConvertIStorageToOLESTREAMEx",7,0,0,0x1e},
     };return table;
 }
 std::optional<std::u16string> WindowsServices::class_registry_value(const std::u16string& key,const std::u16string& name){
@@ -45,6 +49,7 @@ int WindowsServices::class_registry_root(const std::u16string& key){
     for(std::size_t i=0;i<roots.size();++i)if(runtime_.registry.keys.contains(lookup.path_key(roots[i]+u"\\"+key)))return static_cast<int>(i);return -1;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_ole_misc(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    if(service.symbol.starts_with("OleConvert"))return invoke_ole_convert10(state,memory,service);
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
     const auto done=[&](std::uint64_t value){arg.return_to(state,value);return std::optional<std::uint32_t>{};};
     const std::uint64_t classes_root=x86_?0x80000000ULL:0xffffffff80000000ULL;
@@ -301,4 +306,5 @@ std::optional<std::uint32_t> WindowsServices::invoke_ole_misc(GuestState& state,
     }catch(const MemoryFault&){return done(e_invalidarg);}
     throw HostCallFault("未知的 ole32 雜項服務");
 }
+#include "ole_convert10.inc"
 }

@@ -471,6 +471,8 @@ std::shared_ptr<GraphicsShader> MetalGl::graphics_shader_create(std::uint32_t st
         shader->bindings=std::move(translated.bindings);shader->inputs=std::move(translated.inputs);shader->threads=translated.threads;shader->buffer_sizes_slot=translated.buffer_sizes_slot;
         shader->mesh_info=translated.mesh_info;
         shader->signature_inputs=std::move(translated.signature_inputs);shader->signature_outputs=std::move(translated.signature_outputs);
+        // 1D 貼圖以高度 1 的 2D 儲存（見 metal_texture1d.inc）；現代路徑的 MSL 同樣要把 texture1d 宣告與呼叫改成 2D，否則型別不符、取樣固定落在第 0 個 texel。
+        metal_texture1d_shader(*shader);
         // 診斷：X64ARM_DUMP_MSL=<目錄> 也保存現代路徑（SM5.1／DXIL）的 MSL，檔名加 modern。
         if(const char* folder=std::getenv("X64ARM_DUMP_MSL");folder && *folder){std::ofstream out(std::filesystem::path(folder)/("stage"+std::to_string(stage)+"-"+std::to_string(shader->serial)+"-modern.metal"));out<<shader->source;}
         shader->isoline=stage==3 && translated.tess_info[graphics_tess_domain]==2;
@@ -590,7 +592,20 @@ std::shared_ptr<GraphicsShader> MetalGl::graphics_translate_shader(std::uint32_t
                 shader->bindings.push_back({kind,binding.ui32BindPoint+j,native&0xffff,(native>>16)?(native>>16)-1:UINT32_MAX,binding.ui32Space,0,sm51?binding.ui32SourceBindPoint+j:UINT32_MAX,static_cast<std::uint32_t>(binding.eDimension)});
             }
         }
-        metal_texture1d_shader(*shader);
+        // 診斷：X64ARM_METAL_MODERN_TEXTURE1D=0 不轉換現代路徑的一維 texture（對照用；轉換是正確行為，預設開啟）。
+        // X64ARM_TRACE_TEXTURE1D=1 列出含一維 texture 的著色器鍵（同 X64ARM_METAL_DUMP_KEYS 的雜湊）；X64ARM_TRACE_TEXTURE1D_SKIP=<鍵,…>
+        // 只對指定的著色器不轉換，用來找出行為差異來自哪一支。兩者都會略過跨程序著色器快取（見下方 cache_key）。
+        static const bool modern_texture1d=[] {const auto* value=std::getenv("X64ARM_METAL_MODERN_TEXTURE1D");return !value || std::string_view(value)!="0";}();
+        static const bool trace_texture1d=std::getenv("X64ARM_TRACE_TEXTURE1D")!=nullptr;
+        static const char* skip_texture1d=std::getenv("X64ARM_TRACE_TEXTURE1D_SKIP");
+        bool convert_texture1d=modern_texture1d;
+        if(convert_texture1d && (trace_texture1d || skip_texture1d) && shader->source.find("texture1d")!=std::string::npos){
+            std::uint64_t key=UINT64_C(1469598103934665603)^stage;for(const auto value:bytes){key^=value;key*=UINT64_C(1099511628211);}
+            char hex[17];std::snprintf(hex,sizeof hex,"%016llx",static_cast<unsigned long long>(key));
+            if(skip_texture1d && std::string_view(skip_texture1d).find(hex)!=std::string_view::npos)convert_texture1d=false;
+            if(trace_texture1d)std::fprintf(stderr,"[metal_texture1d] key=%s stage=%u %s\n",hex,stage,convert_texture1d?"轉換":"略過");
+        }
+        if(convert_texture1d)metal_texture1d_shader(*shader);
         if(!shared)metal_buffer_shader(*shader);
         for(const auto& input:translated.reflection.psInputSignatures){
             if(input.eSystemValueType!=NAME_UNDEFINED)continue;
@@ -605,7 +620,10 @@ std::shared_ptr<GraphicsShader> MetalGl::graphics_translate_shader(std::uint32_t
     };
     // 共享結果只用於獨立翻譯；VS／HS／DS 的合成與幾何階段仍走各自的相依流程。
     std::optional<detail::ShaderCacheKey> cache_key;
-    if(!shared && stage!=2 && detail::shader_memory_cache_enabled())
+    // 對照開關 X64ARM_METAL_MODERN_TEXTURE1D=0／_SKIP 改變翻譯結果、TRACE 要看到每次翻譯：不讀寫跨程序快取，免得混入或取到另一種結果。
+    static const bool texture1d_default=[] {const auto* value=std::getenv("X64ARM_METAL_MODERN_TEXTURE1D");
+        return (!value || std::string_view(value)!="0") && !std::getenv("X64ARM_TRACE_TEXTURE1D") && !std::getenv("X64ARM_TRACE_TEXTURE1D_SKIP");}();
+    if(!shared && stage!=2 && detail::shader_memory_cache_enabled() && texture1d_default)
         cache_key=detail::shader_cache_key(0x10000U|stage,bytes);
     std::shared_ptr<MetalShader> shader;
     if(cache_key)try{
@@ -720,7 +738,7 @@ std::shared_ptr<GraphicsSampler> MetalGl::graphics_sampler(std::span<const std::
     const std::uint32_t flags=reduction>=2 && (filter&0x14U)==0x14U?reduction|((filter&1U)<<2)|((metal_word(bytes,4)&7U)<<4)|((metal_word(bytes,8)&7U)<<8)|((metal_word(bytes,12)&7U)<<12):0U;
     if(!flags)return cached_sampler(d);
     // 旗標不在 Metal 描述內：縮減取樣器另建物件，不與同描述的一般取樣器共用快取項目。
-    d.label=@"x64arm-reduction";auto state=cached_sampler(d);state->reduction_flags=flags;metal_reduction_flag().store(true,std::memory_order_release);return state;
+    d.label=@"x64arm-reduction";auto state=cached_sampler(d);state->reduction_flags=flags;metal_reduction_enable();return state;
 }}
 // Metal 沒有 RGB32 紋理；實體配置 RGBA32，客體仍保留緊密 RGB32 與原始位元。
 std::vector<std::uint8_t> metal_rgb32_expand(std::span<const std::uint8_t> data,std::uint32_t row,std::uint32_t image,std::uint32_t w,std::uint32_t h,std::uint32_t z){
@@ -767,7 +785,8 @@ void MetalGl::graphics_write_buffer(const std::shared_ptr<GraphicsResource>& res
     // 原本只有常數緩衝（bind==4）這樣做；頂點、索引與 SRV 緩衝的整塊更新同樣適用（《崛起》地熱谷每幀 4 次上傳中斷）。
     // 可被 GPU 寫入的緩衝（UAV 0x80、串流輸出 0x10）維持原路徑。X64ARM_METAL_BUFFER_RENAME=0 恢復只處理常數緩衝。
     static const bool rename_all=[] {const auto* value=std::getenv("X64ARM_METAL_BUFFER_RENAME");return !value || std::string_view(value)!="0";}();
-    if(rename && (target.desc.bind==4 || (rename_all && !(target.desc.bind&0x90U) && !target.gpu_written)) && !offset && data.size()==target.desc.width){
+    // 保留緩衝（sparse）不換儲存：描述元鏡像已寫入原緩衝的 GPU 位址，換掉後那些描述元會指向舊記憶體。
+    if(rename && !target.sparse && (target.desc.bind==4 || (rename_all && !(target.desc.bind&0x90U) && !target.gpu_written)) && !offset && data.size()==target.desc.width){
         reap();
         const bool used=metal_batch_uses(graphics_pending_,resource) || std::any_of(flights_.begin(),flights_.end(),[&](const auto& flight){return metal_batch_uses(flight.objects,resource);});
         if(used && graphics_replace_buffer(resource,data))return;
@@ -1414,7 +1433,22 @@ void MetalGl::graphics_bind(id<MTLRenderCommandEncoder> render,id<MTLComputeComm
         for(unsigned i=0;i<stage.unordered.size();++i)views[128+i]=metal_buffer_view_info(stage.unordered[i]);
         set_bytes(views.data(),sizeof(views),views_slot);
     }
+    // 種類 15：離散型別化緩衝的殘餘元素位移與元素數（見 rewrite_typed_buffers）。有這張表的著色器，texture buffer 檢視一律以
+    // 「對齊後的位移＋殘餘」建立（與表的內容一致）。
+    const bool typed_ranges=std::any_of(stage.shader->bindings.begin(),stage.shader->bindings.end(),[](const auto& b){return b.type==15;});
     for(const auto& b:stage.shader->bindings){
+        if(b.type==15){
+            // 依原生貼圖槽（每筆 uint2：殘餘元素位移、元素數）；未綁定緩衝的槽元素數為 0，讀取回傳 0。
+            std::array<std::array<std::uint32_t,2>,128> ranges{};const auto limit=std::min<std::uint32_t>(b.count?b.count:128U,128U);
+            for(const auto& typed:stage.shader->bindings){
+                if((typed.type!=1 && typed.type!=5) || typed.native_slot>=limit)continue;
+                const std::span<const GraphicsView> views=typed.type==5?std::span<const GraphicsView>(stage.unordered):std::span<const GraphicsView>(stage.resources);if(typed.slot>=views.size() || !views[typed.slot].resource)continue;
+                if(!metal_resource(views[typed.slot].resource).buffer)continue;
+                std::uint64_t meta=0;metal_buffer_texture(views[typed.slot],true,&meta);
+                ranges[typed.native_slot]={static_cast<std::uint32_t>(meta),static_cast<std::uint32_t>(meta>>32)};
+            }
+            set_bytes(ranges.data(),limit*sizeof(ranges[0]),b.native_slot);continue;
+        }
         if(b.type==14){
             // 離散取樣器的縮減模擬旗標：依原生取樣器槽（16 筆 uint4，x＝旗標），與種類 2 的綁定對應。
             std::array<std::array<std::uint32_t,4>,16> flags{};
@@ -1469,9 +1503,11 @@ void MetalGl::graphics_bind(id<MTLRenderCommandEncoder> render,id<MTLComputeComm
         const std::uint64_t offset=!*resource?0:b.type==0?stage.constant_offsets[b.slot]:v.first;
         // 帶計數器的 UAV 另寫計數器索引，不記錄（並作廢兩個索引的舊紀錄）。
         auto* e=b.counter_slot!=UINT32_MAX?nullptr:textured?entry(shadow,&BindShadow::textures,b.native_slot):entry(shadow,&BindShadow::buffers,b.native_slot);
-        if(e && e->generation==bind_generation_ && e->source==resource->get() && *e==bind_key(resource->get(),offset,textured?&v:nullptr,ranged)){++binds_skipped_;continue;}
+        // 有範圍常數表的著色器，緩衝檢視的建立方式與其他著色器不同（同一個 view 可能對應不同的 texture）：不沿用去重紀錄。
+        const bool typed_view=typed_ranges && textured && *resource && metal_resource(*resource).buffer;
+        if(!typed_view && e && e->generation==bind_generation_ && e->source==resource->get() && *e==bind_key(resource->get(),offset,textured?&v:nullptr,ranged)){++binds_skipped_;continue;}
         id<MTLBuffer> buffer=nil;id<MTLTexture> texture=nil;if(*resource){auto& native=metal_resource(*resource);buffer=native.buffer;texture=native.texture?metal_shader_texture(v):nil;graphics_pending_.push_back(*resource);}
-        if(textured){if(buffer)texture=metal_buffer_texture(v,ranged);
+        if(textured){if(buffer){std::uint64_t typed_meta=0;texture=metal_buffer_texture(v,ranged,typed_view?&typed_meta:nullptr);}
             if(static const char* const trace=std::getenv("X64ARM_TRACE_TEXTURE_BIND_TYPES");trace && compute && texture){
                 char key[17];std::snprintf(key,sizeof key,"%016llx",static_cast<unsigned long long>(dynamic_cast<const MetalShader&>(*stage.shader).content_key));
                 if(std::string_view(trace)=="1" || std::string_view(trace)=="*" || std::string_view(trace).find(key)!=std::string_view::npos)
@@ -1488,7 +1524,7 @@ void MetalGl::graphics_bind(id<MTLRenderCommandEncoder> render,id<MTLComputeComm
                     if(compute)[compute setBuffer:counter offset:v.counter_offset atIndex:b.counter_slot];else if(mesh){if(bind_object_)[render setObjectBuffer:counter offset:v.counter_offset atIndex:b.counter_slot+shift_buffer];else [render setMeshBuffer:counter offset:v.counter_offset atIndex:b.counter_slot+shift_buffer];}else if(vertex)[render setVertexBuffer:counter offset:v.counter_offset atIndex:b.counter_slot];else [render setFragmentBuffer:counter offset:v.counter_offset atIndex:b.counter_slot];
                     forget(shadow?&bind_shadow_[1]:nullptr,&BindShadow::buffers,b.counter_slot);}
             }}
-        if(e)*e=bind_key(resource->get(),offset,textured?&v:nullptr,ranged);++binds_set_;
+        if(e){if(typed_view)*e=BindEntry{};else *e=bind_key(resource->get(),offset,textured?&v:nullptr,ranged);}++binds_set_;
     }
 }
 #pragma clang diagnostic pop
@@ -1533,7 +1569,7 @@ const MetalPipelineInputs* MetalGl::pipeline_inputs(const GraphicsDraw& d){
     if(fresh){
         std::uint32_t used=0;
         for(const auto& input:d.stages[0].shader->inputs){
-            const auto it=std::find_if(d.layout.begin(),d.layout.end(),[&](const auto& e){return e.semantic==input.semantic && e.index==input.index;});
+            const auto it=std::find_if(d.layout.begin(),d.layout.end(),[&](const auto& e){return metal_semantic_equal(e.semantic,input.semantic) && e.index==input.index;});
             if(input.attribute>=31 || ((used>>input.attribute)&1U) || it==d.layout.end() || it->slot>=32){result.inputs.clear();result.valid=false;break;}
             used|=1U<<input.attribute;result.inputs.push_back({input.attribute,static_cast<std::uint32_t>(it-d.layout.begin())});
         }
@@ -1797,7 +1833,7 @@ void MetalGl::graphics_draw(const GraphicsDraw& original){@autoreleasepool{
         std::uint32_t unbound=0;std::vector<GraphicsElement> missing;
         if(zero_vertex && inputs)for(const auto& [attribute,index]:inputs->inputs){const auto slot=d.layout[index].slot;if(!d.vertices[slot].resource)unbound|=1U<<slot;}
         else if(zero_vertex)for(const auto& input:d.stages[0].shader->inputs){
-            const auto it=std::find_if(d.layout.begin(),d.layout.end(),[&](const auto& e){return e.semantic==input.semantic && e.index==input.index;});
+            const auto it=std::find_if(d.layout.begin(),d.layout.end(),[&](const auto& e){return metal_semantic_equal(e.semantic,input.semantic) && e.index==input.index;});
             if(it!=d.layout.end() && it->slot<32 && !d.vertices[it->slot].resource)unbound|=1U<<it->slot;
             // DXGI 格式：R32G32B32A32 的 FLOAT／UINT／SINT，須與著色器宣告的型別相容。
             if(it==d.layout.end())missing.push_back({input.semantic,input.index,input.component==1?3U:input.component==2?4U:2U,0,0,0,0});
@@ -1960,6 +1996,7 @@ void MetalGl::graphics_draw(const GraphicsDraw& original){@autoreleasepool{
             constexpr const char* comparisons[]{"","","<","==","<=",">","!=",">="};
             const std::string condition=d.alpha_function==1?"true":"!($1."+color[1].str()+".a "+comparisons[d.alpha_function]+" ("+std::to_string(d.alpha_reference&255)+".0f/255.0f))";
             body=std::regex_replace(body,returns,"if ("+condition+") discard_fragment(); return $1;");source.replace(opening,closing-opening,body);source=std::regex_replace(source,std::regex(R"(\[\[early_fragment_tests\]\])"),"");
+            MetalStallScope alpha_timing("alpha_test_compile",shader.serial,1);
             NSError* error=nil;auto options=metal_d3d_compile_options(shader.modern_math);auto library=metal_library_with_source(device_,source,options,&error);
             if(!library)throw std::invalid_argument("Metal Alpha test 編譯失敗："+std::string(error.localizedDescription.UTF8String));function=[library newFunctionWithName:@"xlatMtlMain"];if(!function)throw std::invalid_argument("Metal Alpha test 沒有入口");
         }
@@ -1998,6 +2035,7 @@ void MetalGl::graphics_draw(const GraphicsDraw& original){@autoreleasepool{
             const std::regex output(R"(\[\[\s*color\s*\(\s*(?:1|xlt_remap_o\s*\[\s*1\s*\])\s*\)\s*\]\])");
             if(!std::regex_search(shader.source,output))throw std::invalid_argument("雙來源混色缺少像素著色器 o1");
             const auto source=std::regex_replace(shader.source,output,"[[color(0), index(1)]]");
+            MetalStallScope dual_timing("dual_source_compile",shader.serial,1);
             NSError* error=nil;auto options=metal_d3d_compile_options(shader.modern_math);
             auto library=metal_library_with_source(device_,source,options,&error);
             if(!library)throw std::invalid_argument("Metal 雙來源著色器編譯失敗："+std::string(error.localizedDescription.UTF8String));
@@ -2007,11 +2045,11 @@ void MetalGl::graphics_draw(const GraphicsDraw& original){@autoreleasepool{
         desc.fragmentFunction=shader.dual_source_function;
     }
     for(unsigned i=0;i<8;++i)if(d.targets[i].resource){
-        if(!d.blend.empty()){const auto off=8+32*(metal_word(d.blend,4)?i:0);auto& a=desc.colorAttachments[i];a.blendingEnabled=metal_word(d.blend,off);if(a.blendingEnabled){a.sourceRGBBlendFactor=metal_d3d_blend(metal_word(d.blend,off+4));a.destinationRGBBlendFactor=metal_d3d_blend(metal_word(d.blend,off+8));a.rgbBlendOperation=static_cast<MTLBlendOperation>(metal_word(d.blend,off+12)-1);a.sourceAlphaBlendFactor=metal_d3d_blend(metal_word(d.blend,off+16));a.destinationAlphaBlendFactor=metal_d3d_blend(metal_word(d.blend,off+20));a.alphaBlendOperation=static_cast<MTLBlendOperation>(metal_word(d.blend,off+24)-1);}const auto mask=d.blend[off+28];a.writeMask=static_cast<MTLColorWriteMask>(((mask&1)?MTLColorWriteMaskRed:0)|((mask&2)?MTLColorWriteMaskGreen:0)|((mask&4)?MTLColorWriteMaskBlue:0)|((mask&8)?MTLColorWriteMaskAlpha:0));}}
+        if(!d.blend.empty()){const auto off=8+32*(metal_word(d.blend,4)?i:0);auto& a=desc.colorAttachments[i];a.blendingEnabled=metal_word(d.blend,off) && !metal_integer_color_format(a.pixelFormat);if(a.blendingEnabled){a.sourceRGBBlendFactor=metal_d3d_blend(metal_word(d.blend,off+4));a.destinationRGBBlendFactor=metal_d3d_blend(metal_word(d.blend,off+8));a.rgbBlendOperation=static_cast<MTLBlendOperation>(metal_word(d.blend,off+12)-1);a.sourceAlphaBlendFactor=metal_d3d_blend(metal_word(d.blend,off+16));a.destinationAlphaBlendFactor=metal_d3d_blend(metal_word(d.blend,off+20));a.alphaBlendOperation=static_cast<MTLBlendOperation>(metal_word(d.blend,off+24)-1);}const auto mask=d.blend[off+28];a.writeMask=static_cast<MTLColorWriteMask>(((mask&1)?MTLColorWriteMaskRed:0)|((mask&2)?MTLColorWriteMaskGreen:0)|((mask&4)?MTLColorWriteMaskBlue:0)|((mask&8)?MTLColorWriteMaskAlpha:0));}}
     if(!d.stages[1].shader)for(unsigned i=0;i<8;++i)desc.colorAttachments[i].writeMask=MTLColorWriteMaskNone;
     // 已占用的 Metal buffer index：指派只查詢 0–30，用位元遮罩代替每次繪製配置的 std::set。
     struct {std::uint64_t bits{};void insert(unsigned v){if(v<64)bits|=std::uint64_t{1}<<v;}bool contains(unsigned v)const{return v<64 && ((bits>>v)&1U);}} occupied;
-    for(const auto& b:d.stages[0].shader->bindings)if(b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=14)){occupied.insert(b.native_slot);if(b.counter_slot!=UINT32_MAX)occupied.insert(b.counter_slot);}const auto views_slot=dynamic_cast<MetalShader&>(*d.stages[0].shader).buffer_views_slot;if(views_slot!=UINT32_MAX)occupied.insert(views_slot);const auto sizes_slot=dynamic_cast<MetalShader&>(*d.stages[0].shader).buffer_sizes_slot;if(sizes_slot!=UINT32_MAX)occupied.insert(sizes_slot);int next=30;
+    for(const auto& b:d.stages[0].shader->bindings)if(b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=15)){occupied.insert(b.native_slot);if(b.counter_slot!=UINT32_MAX)occupied.insert(b.counter_slot);}const auto views_slot=dynamic_cast<MetalShader&>(*d.stages[0].shader).buffer_views_slot;if(views_slot!=UINT32_MAX)occupied.insert(views_slot);const auto sizes_slot=dynamic_cast<MetalShader&>(*d.stages[0].shader).buffer_sizes_slot;if(sizes_slot!=UINT32_MAX)occupied.insert(sizes_slot);int next=30;
     std::uint32_t input_attributes=0;const auto first_use=[&](unsigned attribute){const auto bit=1U<<attribute;const bool fresh=!(input_attributes&bit);input_attributes|=bit;return fresh;};std::vector<std::array<std::uint32_t,4>> fetched; // attribute、D3D slot、offset、大小。
     std::uint32_t constant_slots=0; // 步進率 0 的逐實例資料：所有實例共用同一筆，對應 Metal 常數步進。
     // 以 VS 原始碼實際宣告的類別判斷（不依賴轉譯器回報的輸入型別；D3D9 舊路徑沒有填）：轉成 metal_vertex_format_for_component 的
@@ -2030,7 +2068,7 @@ void MetalGl::graphics_draw(const GraphicsDraw& original){@autoreleasepool{
     };
     // PSO 的頂點輸入解析（pipeline_inputs）可用時直接取對應的佈局項；否則逐項比對語意並檢查 attribute。
     if(inputs)for(const auto& [attribute,index]:inputs->inputs)add_input(attribute,d.layout[index]);
-    else for(const auto& input:d.stages[0].shader->inputs){if(input.attribute>=31 || !first_use(input.attribute))throw std::invalid_argument("Metal 頂點 attribute 位置越界或重複");auto it=std::find_if(d.layout.begin(),d.layout.end(),[&](const auto& e){return e.semantic==input.semantic && e.index==input.index;});if(it==d.layout.end())throw std::invalid_argument("頂點 layout 缺少 semantic："+input.semantic);add_input(input.attribute,*it);}
+    else for(const auto& input:d.stages[0].shader->inputs){if(input.attribute>=31 || !first_use(input.attribute))throw std::invalid_argument("Metal 頂點 attribute 位置越界或重複");auto it=std::find_if(d.layout.begin(),d.layout.end(),[&](const auto& e){return metal_semantic_equal(e.semantic,input.semantic) && e.index==input.index;});if(it==d.layout.end())throw std::invalid_argument("頂點 layout 缺少 semantic："+input.semantic);add_input(input.attribute,*it);}
     if(input_variant){
         // 同一份 VS 可搭配不同版面：各組合的變體各編譯一次。底稿沿用目前選定的函式（一般或非點圖元來源）。
         auto& shader=dynamic_cast<MetalShader&>(*d.stages[0].shader);
@@ -2038,6 +2076,7 @@ void MetalGl::graphics_draw(const GraphicsDraw& original){@autoreleasepool{
         std::string key(reinterpret_cast<const char*>(input_declared.data()),input_declared.size());key.push_back(non_point?'1':'0');
         auto& function=shader.input_type_functions[key];
         if(!function){
+            MetalStallScope input_timing("input_type_compile",shader.serial,0);
             const auto source=metal_input_type_source(non_point?metal_nonpoint_source(shader.source):shader.source,input_declared);
             NSError* error=nil;auto options=metal_d3d_compile_options(shader.modern_math);
             auto library=metal_library_with_source(device_,source,options,&error);

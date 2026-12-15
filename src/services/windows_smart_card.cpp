@@ -56,6 +56,9 @@ std::span<const WindowsServiceDescriptor> smart_card_service_descriptors(){
         {"winscard.dll","SCardAccessNewReaderEvent",0},{"winscard.dll","SCardReleaseNewReaderEvent",1},
         {"winscard.dll","SCardReleaseAllEvents",0},
         {"winscard.dll","SCardBeginTransaction",1},{"winscard.dll","SCardEndTransaction",2,0,0,2},
+        // scarddlg.dll（windows_smart_card_dialog.inc）：選卡對話框與舊式 GetOpenCardName；內部清單對話框。
+        {"scarddlg.dll","SCardUIDlgSelectCardA",1},{"scarddlg.dll","SCardUIDlgSelectCardW",1},
+        {"scarddlg.dll","GetOpenCardNameA",1},{"scarddlg.dll","GetOpenCardNameW",1},
     };
     return table;
 }
@@ -670,8 +673,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_smart_card(GuestState& stat
 #if !defined(__APPLE__)
     if(service.symbol.starts_with("SCardAccess") && service.symbol.ends_with("Event")){last_error_=1062;return finish(0);}
     if(service.symbol=="SCardReleaseStartedEvent" || service.symbol=="SCardReleaseAllEvents")return finish(0);
-    return finish(0x8010001dU); // 沒有接上的 PC/SC 資源管理員。
+    return finish(0x8010001dU); // 沒有接上的 PC/SC 資源管理員（scarddlg 亦同）。
 #else
+#include "windows_smart_card_dialog.inc"
     const auto name=service.symbol;
     const auto operation=name.ends_with('A') || name.ends_with('W')?name.substr(0,name.size()-1):name;
     const bool card_work=name=="SCardBeginTransaction" || name=="SCardEndTransaction" || name=="SCardDisconnect";

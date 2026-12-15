@@ -279,6 +279,17 @@ struct Decode {
             if(i<values.size()){const auto length=integer(values[i++]);if(length<0)throw CertificateError{corrupt};packet.put(4,1);packet.put(8,static_cast<std::uint64_t>(length));}if(i!=values.size())throw CertificateError{corrupt};break;}
         case 17:case 30:if(kind==17)tag(root,23);packet.reserve(8);packet.put(0,time(root),8);break;
         case 19:case 43:case 72:rsa(root,kind);break;
+        case 44:{
+            // PKCS_PRIVATE_KEY_INFO（PKCS #8 PrivateKeyInfo）→ CRYPT_PRIVATE_KEY_INFO {Version, Algorithm, PrivateKey, pAttributes}；
+            // attributes 為 [0] IMPLICIT SET OF Attribute，解成 CRYPT_ATTRIBUTES，沒有時 pAttributes 為 NULL。
+            const auto fields=children(root);count(fields,3,4);packet.reserve(7*unit);
+            const auto version=integer(fields[0]);if(version<0)throw CertificateError{corrupt};packet.put(0,static_cast<std::uint64_t>(version));
+            algorithm(unit,fields[1]);tag(fields[2],4);raw(4*unit,fields[2]);
+            if(fields.size()==4){auto set=fields[3];tag(set,160);set.tag=49;const auto list=packet.reserve(2*unit,unit);packet.point(6*unit,list);attributes(list,set);}
+            break;}
+        case 45:{
+            // PKCS_ENCRYPTED_PRIVATE_KEY_INFO → CRYPT_ENCRYPTED_PRIVATE_KEY_INFO {EncryptionAlgorithm, EncryptedPrivateKey}。
+            const auto fields=children(root);count(fields,2,2);packet.reserve(5*unit);algorithm(0,fields[0]);tag(fields[1],4);raw(3*unit,fields[1]);break;}
         case 25:tag(root,4);packet.reserve(2*unit);raw(0,root);break;
         case 27:case 29:packet.reserve(4);packet.put(0,static_cast<std::uint64_t>(integer(root,kind==27?2:10)));break;
         case 40:{const auto fields=children(root);count(fields,2,2);packet.reserve(40);for(unsigned i=0;i<2;++i){const auto bytes=reversed_integer(fields[i],true);if(bytes.size()>20)throw CertificateError{large};std::copy(bytes.begin(),bytes.end(),packet.bytes.begin()+20*i);}break;}

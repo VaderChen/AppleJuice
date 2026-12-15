@@ -39,8 +39,7 @@ void data(const GuestMemory& memory,Record& record,std::uint32_t count,std::uint
         else pending.data.insert(pending.data.end(),blocks[i].begin(),blocks[i].end());}
     try{(void)serialize_record(pending);}catch(const Error& error){throw Fault{error.failure==Failure::TooLarge?534U:87U};}record=std::move(pending);
 }
-static Record read_classic(const GuestMemory& memory,std::uint64_t address,bool x86,const InstanceInfo* child,const InstanceInfo* parent){
-    const unsigned header_size=child?56:48;
+static Record read_classic(const GuestMemory& memory,std::uint64_t address,bool x86,const InstanceInfo* child,const InstanceInfo* parent,unsigned header_size){
     if(!address)throw Fault{87};memory.check(GuestAddress{address},header_size,Access::Read);
     const auto size=memory.load(GuestAddress{address},16);const auto flags=memory.load(GuestAddress{address+44},32);
     if(size<header_size)throw Fault{87};
@@ -63,10 +62,10 @@ static Record read_classic(const GuestMemory& memory,std::uint64_t address,bool 
     return result;
 }
 Record classic(const GuestMemory& memory,std::uint64_t address,bool x86){
-    return read_classic(memory,address,x86,nullptr,nullptr);
+    return read_classic(memory,address,x86,nullptr,nullptr,48);
 }
-Record instance(const GuestMemory& memory,std::uint64_t address,bool x86,const InstanceInfo& child,const InstanceInfo& parent){
-    return read_classic(memory,address,x86,&child,&parent);
+Record instance(const GuestMemory& memory,std::uint64_t address,bool x86,const InstanceInfo& child,const InstanceInfo& parent,unsigned header_size){
+    return read_classic(memory,address,x86,&child,&parent,header_size);
 }
 Bytes logfile_header(const Header& header,bool x86,std::uint64_t logger_name,std::uint64_t file_name){
     auto adjusted=header;adjusted.x86=x86;auto bytes=detail::header_record(adjusted).data;bytes.resize(x86?272:280);

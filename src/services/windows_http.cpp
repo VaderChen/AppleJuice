@@ -174,6 +174,7 @@ std::span<const WindowsServiceDescriptor> http_service_descriptors(){
         {"wininet.dll","InternetQueryFortezzaStatus",2},{"wininet.dll","InternetFortezzaCommand",3},{"wininet.dll","IsHostInProxyBypassList",3},
         {"wininet.dll","#112",0},{"wininet.dll","HttpCheckDavCompliance",5},{"wininet.dll","#104",5},{"wininet.dll","#105",5},
         {"wininet.dll","ForceNexusLookup",0},{"wininet.dll","ForceNexusLookupExW",5},{"wininet.dll","CreateMD5SSOHash",4},{"wininet.dll","DllInstall",2},{"wininet.dll","#102",4},{"wininet.dll","UrlZonesDetach",0},
+        {"jsproxy.dll","InternetInitializeAutoProxyDll",5,0,0,0x1},{"jsproxy.dll","InternetDeInitializeAutoProxyDll",2,0,0,0x2},{"jsproxy.dll","InternetGetProxyInfo",6,0,0,0xa},
         {"wininet.dll","DetectAutoProxyUrl",3},{"wininet.dll","InternetInitializeAutoProxyDll",1},{"wininet.dll","DeleteWpadCacheForNetworks",1},{"wininet.dll","InternetGetConnectedStateEx",4},{"wininet.dll","InternetGetConnectedStateExA",4},{"wininet.dll","InternetGetConnectedStateExW",4},
         {"wininet.dll","CreateUrlCacheGroup",2},{"wininet.dll","DeleteUrlCacheGroup",3,1},{"wininet.dll","SetUrlCacheEntryGroup",6,4},{"wininet.dll","SetUrlCacheEntryGroupA",6,4},{"wininet.dll","SetUrlCacheEntryGroupW",6,4},
         {"wininet.dll","GetUrlCacheGroupAttributeA",6,1},{"wininet.dll","GetUrlCacheGroupAttributeW",6,1},{"wininet.dll","SetUrlCacheGroupAttributeA",5,1},{"wininet.dll","SetUrlCacheGroupAttributeW",5,1},
@@ -313,7 +314,7 @@ bool WindowsServices::http_waiting() const {
             return std::any_of(item.second.begin(),item.second.end(),[](const auto& operation){return operation.active;});});
 }
 std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
-    if(service.symbol.starts_with("WinHttpGetProxyForUrl") || service.symbol.starts_with("WinHttpGetProxyResult") ||
+    if(service.family=="jsproxy.dll" || service.symbol.starts_with("WinHttpGetProxyForUrl") || service.symbol.starts_with("WinHttpGetProxyResult") ||
        service.symbol.starts_with("WinHttpFreeProxyResult") || service.symbol=="WinHttpDetectAutoProxyConfigUrl" ||
        service.symbol=="WinHttpCreateProxyResolver" || service.symbol=="WinHttpSetStatusCallback" ||
        service.symbol=="WinHttpResetAutoProxy" || service.symbol=="DetectAutoProxyUrl" || service.symbol=="InternetInitializeAutoProxyDll" ||

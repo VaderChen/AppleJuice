@@ -1,6 +1,7 @@
 #include "x64arm/data_protection.hpp"
 #include "x64arm/private_key_store.hpp"
 #include "ansi_codepage.hpp"
+#include "named_object_path.hpp"
 #include "system_object_identity.hpp"
 #include "service_callback_task.hpp"
 #include "x64arm/windows_services.hpp"
@@ -26,6 +27,8 @@
 #endif
 #include "windows_sddl.hpp"
 #include "process_manifest.hpp"
+#include "conditional_ace.hpp"
+#include <tuple>
 
 namespace x64arm {
 std::span<const WindowsServiceDescriptor> anonymous_token_service_descriptors(){
@@ -36,12 +39,13 @@ std::span<const WindowsServiceDescriptor> security_service_descriptors() {
         {"advapi32.dll","AllocateLocallyUniqueId",1},
         {"advapi32.dll","BuildSecurityDescriptorA",9},{"advapi32.dll","BuildSecurityDescriptorW",9},
         {"advapi32.dll","GetNamedSecurityInfoA",8},{"advapi32.dll","GetNamedSecurityInfoW",8},
+        {"advapi32.dll","GetNamedSecurityInfoExA",9,0,0,0x6},{"advapi32.dll","GetNamedSecurityInfoExW",9,0,0,0x6},{"advapi32.dll","GetSecurityInfoExA",9,0,0,0x6},{"advapi32.dll","GetSecurityInfoExW",9,0,0,0x6},
         {"advapi32.dll","TreeSetNamedSecurityInfoW",11,0,0,0x286},{"advapi32.dll","TreeResetNamedSecurityInfoW",11,0,0,0x286},{"advapi32.dll","SetNamedSecurityInfoA",7},{"advapi32.dll","SetNamedSecurityInfoW",7},
         {"advapi32.dll","SetEntriesInAclA",4},{"advapi32.dll","SetEntriesInAclW",4},{"advapi32.dll","GetExplicitEntriesFromAclA",3},{"advapi32.dll","GetExplicitEntriesFromAclW",3},{"advapi32.dll","BuildExplicitAccessWithNameA",5},{"advapi32.dll","BuildExplicitAccessWithNameW",5},{"advapi32.dll","BuildTrusteeWithNameA",2},{"advapi32.dll","BuildTrusteeWithNameW",2},{"advapi32.dll","BuildTrusteeWithSidA",2},{"advapi32.dll","BuildTrusteeWithSidW",2},{"advapi32.dll","GetTrusteeNameA",1},{"advapi32.dll","GetTrusteeNameW",1},{"advapi32.dll","GetTrusteeTypeA",1},{"advapi32.dll","GetTrusteeTypeW",1},{"advapi32.dll","GetTrusteeFormA",1},{"advapi32.dll","GetTrusteeFormW",1},
         {"advapi32.dll","GetEffectiveRightsFromAclA",3},{"advapi32.dll","GetEffectiveRightsFromAclW",3},
         {"advapi32.dll","IsValidAcl",1},{"advapi32.dll","GetAclInformation",4},{"advapi32.dll","SetAclInformation",4},
         {"advapi32.dll","GetAce",3},{"advapi32.dll","DeleteAce",2},{"advapi32.dll","AddAce",5},{"advapi32.dll","FindFirstFreeAce",2},
-        {"advapi32.dll","AddAccessAllowedAce",4},{"advapi32.dll","AddAccessAllowedAceEx",5},
+        {"advapi32.dll","AddAccessAllowedAce",4},{"advapi32.dll","AddAccessAllowedAceEx",5},{"advapi32.dll","AddConditionalAce",8,0,0,0x1e},
         {"advapi32.dll","AddAccessDeniedAce",4},{"advapi32.dll","AddAccessDeniedAceEx",5},
         {"advapi32.dll","AddAuditAccessAce",6},{"advapi32.dll","AddAuditAccessAceEx",7},{"advapi32.dll","AddMandatoryAce",5},
         {"advapi32.dll","AddAccessAllowedObjectAce",7},{"advapi32.dll","AddAccessDeniedObjectAce",7},{"advapi32.dll","AddAuditAccessObjectAce",9},
@@ -75,7 +79,7 @@ std::span<const WindowsServiceDescriptor> security_service_descriptors() {
         {"advapi32.dll","GetWindowsAccountDomainSid",3},
         {"advapi32.dll","EqualDomainSid",3},
         {"ntdll.dll", "NtQueryObject", 5},{"ntdll.dll","NtSetInformationObject",4},{"ntdll.dll","NtMakeTemporaryObject",1},
-        {"shell32.dll", "IsUserAnAdmin", 0},
+        {"shell32.dll", "IsUserAnAdmin", 0},{"shell32.dll","SHTestTokenMembership",2,0,0,2},
         {"advapi32.dll","ConvertStringSecurityDescriptorToSecurityDescriptorA",4},{"advapi32.dll","ConvertStringSecurityDescriptorToSecurityDescriptorW",4},
         {"advapi32.dll","ConvertSecurityDescriptorToStringSecurityDescriptorA",5},{"advapi32.dll","ConvertSecurityDescriptorToStringSecurityDescriptorW",5},
         {"advapi32.dll","GetAuditedPermissionsFromAclA",4},{"advapi32.dll","GetAuditedPermissionsFromAclW",4},
@@ -129,7 +133,24 @@ std::span<const WindowsServiceDescriptor> security_service_descriptors() {
         {"advapi32.dll", "LsaAddAccountRights", 4}, {"advapi32.dll", "LsaNtStatusToWinError", 1},
         {"advapi32.dll","LsaFreeMemory",1},{"advapi32.dll","LsaLookupNames",5,0,0,0x2},{"advapi32.dll","LsaLookupNames2",6,0,0,0x6},{"advapi32.dll","LsaLookupSids",5,0,0,0x2},
         {"advapi32.dll","LsaLookupPrivilegeName",3},{"advapi32.dll","LsaLookupPrivilegeDisplayName",4},{"advapi32.dll","LsaQueryInformationPolicy",3,0,0,0x2},{"advapi32.dll","LsaSetInformationPolicy",3,0,0,0x2},
-        {"advapi32.dll","AuditQuerySystemPolicy",3,0,0,0x2},{"advapi32.dll","AuditSetSystemPolicy",2,0,0,0x2},{"advapi32.dll","AuditFree",1},{"advapi32.dll","LsaGetUserName",2},
+        // authz.dll（windows_authz.inc）：可變參數的 AuthzInitializeObjectAccessAuditEvent(2)／AuthzReportSecurityEvent 為 cdecl。
+        {"authz.dll","AuthzInitializeResourceManager",6,0,0,1},{"authz.dll","AuthzFreeResourceManager",1},{"authz.dll","AuthzFreeContext",1},
+        {"authz.dll","AuthzInitializeContextFromToken",7,1U<<4,0,1},{"authz.dll","AuthzInitializeContextFromSid",7,1U<<4,0,1},
+        {"authz.dll","AuthzInitializeContextFromAuthzContext",6,1U<<3,0,1},{"authz.dll","AuthzAddSidsToContext",6,0,0,0x14},
+        {"authz.dll","AuthzGetInformationFromContext",5,0,0,0x6},{"authz.dll","AuthzAccessCheck",9,0,0,0x41},{"authz.dll","AuthzCachedAccessCheck",5,0,0,0x1},
+        {"authz.dll","AuthzOpenObjectAudit",8,0,0,0x41},{"authz.dll","AuthzFreeHandle",1},{"authz.dll","AuthzEvaluateSacl",6,0,0,0x18},
+        {"authz.dll","AuthzInitializeObjectAccessAuditEvent",8,0,0,0x81,true},{"authz.dll","AuthzInitializeObjectAccessAuditEvent2",9,0,0,0x101,true},
+        {"authz.dll","AuthzFreeAuditEvent",1},{"authz.dll","AuthzInstallSecurityEventSource",2,0,0,0x1},{"authz.dll","AuthzUninstallSecurityEventSource",2,0,0,0x1},
+        {"authz.dll","AuthzEnumerateSecurityEventSources",4,0,0,0x1},{"authz.dll","AuthzRegisterSecurityEventSource",3,0,0,0x1},
+        {"authz.dll","AuthzUnregisterSecurityEventSource",2,0,0,0x1},{"authz.dll","AuthzReportSecurityEvent",5,0,0,0x15,true},
+        {"authz.dll","AuthzReportSecurityEventFromParams",5,0,0,0x5},
+        {"advapi32.dll","AuditQuerySystemPolicy",3,0,0,0x2},{"advapi32.dll","AuditSetSystemPolicy",2,0,0,0x2},{"advapi32.dll","AuditFree",1},
+        {"advapi32.dll","AuditEnumerateCategories",2},{"advapi32.dll","AuditEnumerateSubCategories",4,0,0,0x2},{"advapi32.dll","AuditLookupCategoryNameA",2},{"advapi32.dll","AuditLookupCategoryNameW",2},
+        {"advapi32.dll","AuditLookupSubCategoryNameA",2},{"advapi32.dll","AuditLookupSubCategoryNameW",2},{"advapi32.dll","AuditLookupCategoryGuidFromCategoryId",2,0,0,0x1},
+        {"advapi32.dll","AuditLookupCategoryIdFromCategoryGuid",2},{"advapi32.dll","AuditEnumeratePerUserPolicy",1},{"advapi32.dll","AuditQueryPerUserPolicy",4,0,0,0x4},
+        {"advapi32.dll","AuditSetPerUserPolicy",3,0,0,0x4},{"advapi32.dll","AuditComputeEffectivePolicyBySid",4,0,0,0x4},{"advapi32.dll","AuditComputeEffectivePolicyByToken",4,0,0,0x4},
+        {"advapi32.dll","AuditQueryGlobalSaclA",2},{"advapi32.dll","AuditQueryGlobalSaclW",2},{"advapi32.dll","AuditSetGlobalSaclA",2},{"advapi32.dll","AuditSetGlobalSaclW",2},
+        {"advapi32.dll","AuditQuerySecurity",2,0,0,0x1},{"advapi32.dll","AuditSetSecurity",2,0,0,0x1},{"advapi32.dll","LsaGetUserName",2},
         {"advapi32.dll","LsaQueryTrustedDomainInfo",4,0,0,4},{"advapi32.dll","LsaQueryTrustedDomainInfoByName",4,0,0,4},{"advapi32.dll","LsaOpenTrustedDomainByName",4,0,0,4},
         {"advapi32.dll","LsaSetTrustedDomainInformation",4,0,0,4},{"advapi32.dll","LsaSetTrustedDomainInfoByName",4,0,0,4},{"advapi32.dll","LsaDeleteTrustedDomain",2},{"advapi32.dll","LsaStorePrivateData",3},{"advapi32.dll","LsaRetrievePrivateData",3},{"advapi32.dll","LsaCreateTrustedDomainEx",5,0,0,8},
         {"advapi32.dll","LsaEnumerateTrustedDomains",5,0,0,0x8},{"advapi32.dll","LsaEnumerateTrustedDomainsEx",5,0,0,0x8},
@@ -138,6 +159,7 @@ std::span<const WindowsServiceDescriptor> security_service_descriptors() {
         {"advapi32.dll", "LookupAccountNameA", 7}, {"advapi32.dll", "LookupAccountNameW", 7},
         {"advapi32.dll", "LookupAccountSidA", 7}, {"advapi32.dll", "LookupAccountSidW", 7},
         {"advapi32.dll", "LookupAccountSidLocalA", 6}, {"advapi32.dll", "LookupAccountSidLocalW", 6},
+        {"advapi32.dll", "LookupAccountNameLocalA", 6}, {"advapi32.dll", "LookupAccountNameLocalW", 6}, {"advapi32.dll", "LsaLookupSids2", 6, 0, 0, 0x6},
         {"advapi32.dll", "GetFileSecurityA", 5}, {"advapi32.dll", "GetFileSecurityW", 5},
         {"advapi32.dll", "SetFileSecurityA", 3}, {"advapi32.dll", "SetFileSecurityW", 3},
         {"ntdll.dll","RtlSetInformationAcl",4,0,0,0xc}
@@ -251,6 +273,7 @@ std::u16string_view WindowsServices::object_type(std::uint64_t handle) const {
     if(runtime_.completion_ports.contains(handle))return u"IoCompletion";
     if(wait_completion_handles_.contains(handle))return u"WaitCompletionPacket";
     if(debug_object_handles_.contains(handle))return u"DebugObject";
+    if(const auto reserve=reserve_object_handles_.find(handle);reserve!=reserve_object_handles_.end())return std::get<2>(reserve->second)?u"IoCompletionReserve":u"UserApcReserve";
     if(const auto type=mapping_object_type(handle);!type.empty())return type;
     if(runtime_.process_snapshots.contains(handle))return u"Section";
     if(runtime_.registry.handles.contains(handle))return u"Key";
@@ -326,6 +349,10 @@ std::optional<WindowsServices::ObjectMetadata> WindowsServices::object_metadata(
         out.access=debug->second.second;out.identity=debug->second.first;out.handles=0;
         if(counts)for(const auto& [h,item]:debug_object_handles_){(void)h;if(item.first==out.identity)++out.handles;}out.pointers=out.handles;
     }
+    else if(const auto reserve=reserve_object_handles_.find(handle);reserve!=reserve_object_handles_.end()){
+        out.access=std::get<1>(reserve->second);out.identity=std::get<0>(reserve->second);out.handles=0;
+        if(counts)for(const auto& [h,item]:reserve_object_handles_){(void)h;if(std::get<0>(item)==out.identity)++out.handles;}out.pointers=out.handles;
+    }
     else if(runtime_.process_snapshots.contains(handle))out.access=0xf001f;
     else if(runtime_.network.sockets.contains(handle)){out.access=0x1f01ff;out.identity=reinterpret_cast<std::uintptr_t>(runtime_.network.sockets.at(handle).get());out.handles=0;if(counts)for(const auto& [h,socket]:runtime_.network.sockets){(void)h;if(reinterpret_cast<std::uintptr_t>(socket.get())==out.identity)++out.handles;}out.pointers=out.handles;}
     else if(runtime_.directory_searches.contains(handle))out.access=0x120089;
@@ -375,6 +402,8 @@ std::uint32_t WindowsServices::local_system_handles(std::vector<SystemHandleReco
     std::vector<SystemHandleRecord> captured;
     const detail::ObjectCountsSkipped counts_skipped; // 只取存取權與身分；逐一計數會使整份清單 O(N²)
     for(auto handle:local_process_handles()){
+        // 不在系統型別目錄的物件不列入系統快照（避免日後新增未登錄的型別時整份清單作廢）；已登錄型別取不到身分才是錯誤。
+        if(!detail::system_object_type_index(object_type(handle)))continue;
         const auto info=object_metadata(handle);const auto key=system_object_key(handle);if(!info || key.empty())return 50;
         const auto object=identities.resolve(key);if(identities.error())return identities.error();
         const auto at=runtime_.handle_flags.find(handle);const auto flags=at==runtime_.handle_flags.end()?0U:at->second;
@@ -390,6 +419,7 @@ static bool access_audit_service(std::string_view symbol){
 std::optional<std::uint32_t> WindowsServices::invoke_security(GuestState& state, GuestMemory& memory,
                                                            const WindowsServiceDescriptor& service) {
 #include "tree_security.inc"
+#include "security_info_ex.inc"
     security::NativeFileIdentityScope identity_scope;
     if(service.symbol=="GetSecurityInfo" || service.symbol=="SetSecurityInfo" || service.symbol.starts_with("GetNamedSecurityInfo") || service.symbol.starts_with("SetNamedSecurityInfo")){
         const auto kind=WindowsCall(state,memory,service)(1);
@@ -415,7 +445,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_security(GuestState& state,
         return invoke_security_descriptor(state,memory,service);
     for(const auto name:{"GetSecurityInfo","SetSecurityInfo","SaferCreateLevel","SaferCloseLevel","SaferIdentifyLevel","SaferGetPolicyInformation","SaferGetLevelInformation","SaferSetLevelInformation","SaferiIsExecutableFileType","SaferComputeTokenFromLevel","SetKernelObjectSecurity","GetKernelObjectSecurity","OpenProcessToken","OpenThreadToken","DuplicateToken","DuplicateTokenEx","SetThreadToken","RevertToSelf","ImpersonateSelf","ImpersonateAnonymousToken","ImpersonateLoggedOnUser","ImpersonateNamedPipeClient","CreateRestrictedToken","SetTokenInformation","GetTokenInformation","AdjustTokenPrivileges","AdjustTokenGroups","PrivilegeCheck","IsTokenRestricted","CheckTokenMembership","AccessCheck","AccessCheckByType","MapGenericMask","AreAllAccessesGranted","AreAnyAccessesGranted"})
         if(service.symbol==name)return invoke_token(state,memory,service);
-    if(service.symbol=="WTSQueryUserToken")return invoke_token(state,memory,service);
+    if(service.symbol=="WTSQueryUserToken" || service.symbol=="SHTestTokenMembership")return invoke_token(state,memory,service);
     const WindowsCall arg(state, memory, service);
     const auto u32 = [&](unsigned index) { return static_cast<std::uint32_t>(arg(index)); };
     const auto symbol = service.symbol;
@@ -489,9 +519,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_security(GuestState& state,
             }
             std::uint32_t granted=0,denied=0,success=0,failure=0;
             for(const auto& bytes:acl_entries(read_acl(memory,arg(0)).bytes)){
-                const auto ace=read_ace(bytes);const auto kind=object_ace_type(ace.type)?ace.type-5U:unsigned{ace.type};
+                const auto ace=read_ace(bytes);const auto kind=ace_base_kind(ace.type);
                 if(!audit && kind==1 && (ace.flags&16U))throw SddlError{1336};
                 if((ace.flags&8U) || kind>2 || (ace.objects && (ace.objects->flags&1U)))continue;
+                // 回呼（條件式）ACE 沒有權杖可評估：允許類不計入（避免多給），拒絕與稽核類照常計入（偏向安全）。
+                if(callback_ace_type(ace.type) && kind==0)continue;
                 if(std::find(memberships.begin(),memberships.end(),ace.sid)==memberships.end())continue;
                 if(audit){if(kind==2){if(ace.flags&0x40U)success|=ace.mask;if(ace.flags&0x80U)failure|=ace.mask;}}
                 else if(kind==1)denied|=ace.mask;else if(kind==0)granted|=ace.mask;
@@ -531,10 +563,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_security(GuestState& state,
         };
         const auto explicit_block=[&](std::span<const std::uint8_t> acl,bool names)->std::pair<std::uint64_t,std::size_t>{
             std::vector<ExplicitAce> entries;
-            for(const auto& bytes:acl_entries(acl)){auto ace=read_ace(bytes);const auto kind=object_ace_type(ace.type)?ace.type-5U:unsigned{ace.type};if(kind<=2)entries.push_back(std::move(ace));}
+            // EXPLICIT_ACCESS 表達不了條件運算式：回呼 ACE 不列出（否則經 SetEntriesInAcl 寫回會變成無條件 ACE）。
+            for(const auto& bytes:acl_entries(acl)){auto ace=read_ace(bytes);const auto kind=ace_base_kind(ace.type);if(kind<=2 && !callback_ace_type(ace.type))entries.push_back(std::move(ace));}
             if(entries.empty())return {0,0};
             Block block;block.bytes.resize(entries.size()*entry_size);
-            for(std::size_t i=0;i<entries.size();++i){const auto& ace=entries[i];const auto entry=i*entry_size;const auto kind=object_ace_type(ace.type)?ace.type-5U:unsigned{ace.type};
+            for(std::size_t i=0;i<entries.size();++i){const auto& ace=entries[i];const auto entry=i*entry_size;const auto kind=ace_base_kind(ace.type);
                 const auto mode=kind==0?1U:kind==1?3U:(ace.flags&0xc0)==0xc0?7U:(ace.flags&0x80)?6U:5U;
                 sddl_put(block.bytes,entry,ace.mask);sddl_put(block.bytes,entry+4,mode);sddl_put(block.bytes,entry+8,ace.flags&31U);fill_trustee(block,entry+trustee_offset,ace,names);
             }
@@ -576,7 +609,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_security(GuestState& state,
                 }
             }
         }catch(const SddlError& error){result=error.code;}catch(const MemoryFault&){result=87;}catch(const std::invalid_argument&){result=87;}
-    }else if(symbol=="IsValidAcl" || symbol=="GetAclInformation" || symbol=="SetAclInformation" || symbol=="GetAce" || symbol=="DeleteAce" || symbol=="AddAce" || symbol=="FindFirstFreeAce" || symbol.starts_with("AddAccessAllowedAce") || symbol.starts_with("AddAccessDeniedAce") || symbol.starts_with("AddAuditAccessAce") || symbol=="AddMandatoryAce" || symbol.ends_with("ObjectAce")){
+    }else if(symbol=="IsValidAcl" || symbol=="GetAclInformation" || symbol=="SetAclInformation" || symbol=="GetAce" || symbol=="DeleteAce" || symbol=="AddAce" || symbol=="FindFirstFreeAce" || symbol.starts_with("AddAccessAllowedAce") || symbol.starts_with("AddAccessDeniedAce") || symbol.starts_with("AddAuditAccessAce") || symbol=="AddMandatoryAce" || symbol.ends_with("ObjectAce") || symbol=="AddConditionalAce"){
         try{
             if(symbol=="FindFirstFreeAce" && arg(1))memory.store(GuestAddress{arg(1)},x86_?32:64,0);
             auto acl=read_acl(memory,arg(0));
@@ -599,7 +632,21 @@ std::optional<std::uint32_t> WindowsServices::invoke_security(GuestState& state,
                 std::fill(acl.bytes.begin()+static_cast<std::ptrdiff_t>(acl.used-(end-start)),acl.bytes.begin()+static_cast<std::ptrdiff_t>(acl.used),0);sddl_put(acl.bytes,4,static_cast<std::uint32_t>(acl.offsets.size()-1),2);memory.write(GuestAddress{arg(0)},acl.bytes);result=1;
             }else{
                 const auto revision=u32(1);if(revision!=2 && revision!=4)throw SddlError{1305};std::vector<std::uint8_t> addition;std::size_t count=0,index=acl.offsets.size();
-                if(symbol=="AddAce"){
+                if(symbol=="AddConditionalAce"){
+                    // (pAcl, dwAceRevision, AceFlags, AceType, AccessMask, pSid, ConditionStr, ReturnLength)：以 SDDL 條件運算式建立回呼 ACE
+                    // （允許 9、拒絕 10、稽核 13），加在 ACL 結尾。空間不足時 ReturnLength 取得所需的 ACL 使用量並回 ERROR_INSUFFICIENT_BUFFER；
+                    // 成功時為加入後的使用量。運算式語法錯誤回 ERROR_INVALID_PARAMETER。
+                    const auto type=u32(3)&0xffU;if(type!=9 && type!=10 && type!=13)throw SddlError{87};
+                    const auto flags=u32(2);if(flags&~(type==13?0xdfU:0x1fU))throw SddlError{1004};
+                    if(!arg(6))throw SddlError{87};
+                    AceRecord ace;ace.type=static_cast<std::uint8_t>(type);ace.flags=static_cast<std::uint8_t>(flags);ace.mask=u32(4);ace.sid=read_sid(memory,arg(5));
+                    // 孤立代理字元換成 U+FFFD（與 CP_UTF8 轉換相同）；超長字串與編譯錯誤都回 ERROR_INVALID_PARAMETER。
+                    try{ace.application=security::conditional::compile(utf16_to_utf8_lossy(read_utf16(memory,GuestAddress{arg(6)})),machine_account_domain());}
+                    catch(const SddlError&){throw SddlError{87};}catch(const std::invalid_argument&){throw SddlError{87};}
+                    addition=encode_ace(ace);count=1;
+                    if(addition.size()>acl.bytes.size()-acl.used){if(arg(7))memory.store(GuestAddress{arg(7)},32,acl.used+addition.size());throw SddlError{122};}
+                    if(arg(7))memory.store(GuestAddress{arg(7)},32,acl.used+addition.size());
+                }else if(symbol=="AddAce"){
                     if(u32(2)!=UINT32_MAX){index=u32(2);if(index>acl.offsets.size())throw SddlError{87};}if(u32(4)>65535 || (u32(4) && !arg(3)))throw SddlError{87};addition.resize(u32(4));memory.read(GuestAddress{arg(3)},addition);
                     for(std::size_t at=0;at<addition.size();){if(addition.size()-at<4)throw SddlError{87};const auto length=static_cast<unsigned>(addition[at+2])|(static_cast<unsigned>(addition[at+3])<<8);if(length<4 || (length&3) || length>addition.size()-at)throw SddlError{87};const auto type=addition[at];if(((type>=5 && type<=8) || type==11 || type==12 || type==15 || type==16) && revision<4)throw SddlError{87};at+=length;++count;}
                 }else if(symbol.ends_with("ObjectAce")){
@@ -724,18 +771,19 @@ std::optional<std::uint32_t> WindowsServices::invoke_security(GuestState& state,
         else try{
             const auto text=sddl_text(read_descriptor(memory,arg(0),x86_,true),u32(2),machine_account_domain());const bool wide=symbol.ends_with('W');
             std::vector<std::uint8_t> bytes;std::size_t length=0;
-            if(wide){const auto converted=utf8_to_utf16(text);bytes=utf16_bytes(converted);length=converted.size()+1;}else{bytes.assign(text.begin(),text.end());bytes.push_back(0);length=bytes.size();}
+            // A 版本與 Windows 相同以 CP_ACP 轉換 W 結果（條件 ACE 與資源屬性可含非 ASCII 字元），與輸入端的 ansi_to_utf8 對稱。
+            if(wide){const auto converted=utf8_to_utf16(text);bytes=utf16_bytes(converted);length=converted.size()+1;}else{const auto ansi=utf8_to_ansi(text);bytes.assign(ansi.begin(),ansi.end());bytes.push_back(0);length=bytes.size();}
             memory.check(GuestAddress{arg(3)},x86_?4:8,Access::Write);if(arg(4))memory.check(GuestAddress{arg(4)},4,Access::Write);
             const auto pointer=allocate_heap(memory,bytes.size());if(!pointer)fail(8);
             else {memory.write(GuestAddress{pointer},bytes);runtime_.local_allocations.insert(pointer);memory.store(GuestAddress{arg(3)},x86_?32:64,pointer);if(arg(4))memory.store(GuestAddress{arg(4)},32,length);result=1;}
-        }catch(const SddlError& error){fail(error.code);}catch(const MemoryFault&){fail(1338);}
+        }catch(const SddlError& error){fail(error.code);}catch(const MemoryFault&){fail(1338);}catch(const std::invalid_argument&){fail(1336);}
     }else if(symbol.starts_with("ConvertStringSecurityDescriptorToSecurityDescriptor")){
         if(!arg(0) || !arg(2))fail(87);else if(u32(1)!=1)fail(1305);
         else {try {
             const auto text=symbol.ends_with('W')?utf16_to_utf8(read_utf16(memory,GuestAddress{arg(0)})):ansi_to_utf8(read_ansi(memory,arg(0)));const auto bytes=sddl_descriptor(text,machine_account_domain());
             memory.check(GuestAddress{arg(2)},x86_?4:8,Access::Write);if(arg(3))memory.check(GuestAddress{arg(3)},4,Access::Write);
             const auto pointer=allocate_heap(memory,bytes.size());if(!pointer)fail(8);else {memory.write(GuestAddress{pointer},bytes);runtime_.local_allocations.insert(pointer);memory.store(GuestAddress{arg(2)},x86_?32:64,pointer);if(arg(3))memory.store(GuestAddress{arg(3)},32,bytes.size());result=1;}
-        }catch(const SddlError& error){fail(error.code);}}
+        }catch(const SddlError& error){fail(error.code);}catch(const std::invalid_argument&){fail(1336);}}
     }else if(symbol=="NtSetInformationObject"){
         if(object_type(arg(0)).empty() || arg(0)==(x86_?UINT32_MAX:UINT64_MAX) || arg(0)==(x86_?UINT32_MAX-1:UINT64_MAX-1))result=0xc0000008U;
         else if(u32(1)!=4)result=0xc0000003U;
@@ -795,8 +843,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_security(GuestState& state,
                 }
                 if(text.size()>7 && text.starts_with(u"Global\\") && text[7]==u'\uF8FF')text=namespace_display_name(text);
                 if(!text.empty() && text.front()!=u'\\'){
-                    if(text.starts_with(u"Global\\"))text=u"\\BaseNamedObjects\\"+text.substr(7);
-                    else {if(text.starts_with(u"Local\\"))text.erase(0,6);text=u"\\Sessions\\1\\BaseNamedObjects\\"+text;}
+                    text=detail::win32_object_nt_path(std::move(text));
                 }
             }
             const auto header=u32(1)==2?(x86_?96U:104U):(x86_?8U:16U);
@@ -821,11 +868,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_security(GuestState& state,
     }else if (symbol == "IsUserAnAdmin") {
         initialize_tokens();const auto& token=runtime_.token_objects.at(effective_token_id());const auto administrators=sddl_sid("BA");
         result=token_sid_matches(token,administrators,false) && (!token.restriction_check || token_sid_matches(token,administrators,false,true));
-    } else if (symbol.starts_with("Lsa") || symbol.starts_with("Audit") || access_audit_service(symbol)) {
+    } else if (symbol.starts_with("Lsa") || symbol.starts_with("Audit") || symbol.starts_with("Authz") || access_audit_service(symbol)) {
 #include "windows_lsa.inc"
-    } else if (symbol == "LookupAccountSidLocalA" || symbol == "LookupAccountSidLocalW") {
-        // 等同 LookupAccountSid(NULL, ...)：沿用同一查詢與錯誤碼。
-        result = nested_service(state, memory, "advapi32.dll", symbol.back() == 'W' ? "LookupAccountSidW" : "LookupAccountSidA",
+    } else if (symbol == "LookupAccountSidLocalA" || symbol == "LookupAccountSidLocalW" || symbol == "LookupAccountNameLocalA" || symbol == "LookupAccountNameLocalW") {
+        // 等同 LookupAccountSid／LookupAccountName(NULL, ...)：沿用同一查詢與錯誤碼。
+        const bool wide_name = symbol.back() == 'W', by_name = symbol.starts_with("LookupAccountName");
+        result = nested_service(state, memory, "advapi32.dll", by_name ? (wide_name ? "LookupAccountNameW" : "LookupAccountNameA") : (wide_name ? "LookupAccountSidW" : "LookupAccountSidA"),
                                 {0, arg(0), arg(1), arg(2), arg(3), arg(4), arg(5)}) & UINT32_MAX;
     } else if (symbol == "LookupAccountNameA" || symbol == "LookupAccountNameW" ||
                symbol == "LookupAccountSidA" || symbol == "LookupAccountSidW") {
@@ -1557,6 +1605,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_token(GuestState& state,Gue
             if(arg(0) && token.type!=2)throw SddlError{1309};if(!arg(2))throw SddlError{87};const auto sid=read_sid(memory,arg(1));
             bool member=token_sid_matches(token,sid,false);if(token.restriction_check)member=member && token_sid_matches(token,sid,false,true);
             memory.store(GuestAddress{arg(2)},32,member?1:0);result=1;
+        }else if(symbol=="SHTestTokenMembership"){
+            // (hToken, ulRID)：權杖是否屬於內建網域別名 S-1-5-32-<ulRID>（例如 DOMAIN_ALIAS_RID_ADMINS 544）。規則與 CheckTokenMembership 相同
+            // （hToken 為 NULL 時用目前的有效權杖；非 NULL 時須為具 TOKEN_QUERY 的模擬權杖），不符合或失敗時回 FALSE，錯誤碼沿用 CheckTokenMembership。
+            const auto& token=arg(0)?token_for(arg(0),8):runtime_.token_objects.at(effective_token_id());
+            if(arg(0) && token.type!=2)throw SddlError{1309};
+            std::vector<std::uint8_t> sid{1,2,0,0,0,0,0,5,32,0,0,0}; // S-1-5-32（SECURITY_BUILTIN_DOMAIN_RID）
+            for(unsigned i=0;i<4;++i)sid.push_back(static_cast<std::uint8_t>(u32(1)>>(i*8)));
+            bool member=token_sid_matches(token,sid,false);if(token.restriction_check)member=member && token_sid_matches(token,sid,false,true);
+            result=member?1:0;
         }else if(symbol=="AccessCheck" || symbol=="AccessCheckByType"){
             // AccessCheckByType 多了 PrincipalSelfSid 與 OBJECT_TYPE_LIST；其餘引數依序後移，結果寫法相同。
             const bool by_type=symbol=="AccessCheckByType";const unsigned shift=by_type?1U:0U,tail=by_type?3U:0U;

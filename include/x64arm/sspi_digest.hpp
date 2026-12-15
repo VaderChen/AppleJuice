@@ -8,7 +8,7 @@
 
 namespace x64arm::sspi_digest {
 constexpr std::uint32_t invalid_handle=0x80090301,unsupported=0x80090302,invalid_token=0x80090308;
-constexpr std::uint32_t logon_denied=0x8009030c,no_credentials=0x8009030e,altered=0x8009030f,out_of_sequence=0x80090310;
+constexpr std::uint32_t logon_denied=0x8009030c,no_credentials=0x8009030e,altered=0x8009030f,out_of_sequence=0x80090310,algorithm_mismatch=0x80090331;
 constexpr std::uint32_t continuing=0x90312,complete_needed=0x90313,complete_continue=0x90314;
 constexpr std::uint64_t cookie=UINT64_C(0x5744494745535431);
 struct Error {std::uint32_t status;};
@@ -30,6 +30,12 @@ struct Context {
     bool server{},http{},utf8{},mutual{};
     std::uint32_t flags{},nc{};
     std::string realm,nonce,cnonce,qop,algorithm,uri,opaque,method,entity;
+    // SASL 包裝（SaslSetContextOption）：傳送／接收大小、authzid 處理狀態（Sasl_AuthZIDForbidden 0／Sasl_AuthZIDProcessed 1）與 authzid（UTF-8，
+    // 用戶端送出、伺服端記錄收到的值；RFC 2831 的 A1 依此附加）。
+    std::uint32_t sasl_send{0xffff},sasl_recv{0xffff},sasl_authz{1};
+    std::string authzid;
+    // sasl：由 SaslInitializeSecurityContext／SaslAcceptSecurityContext 建立（SASL 清單）；authzid_sent：伺服端收到 authzid 指示詞（值可為空）。
+    bool sasl{},authzid_sent{};
     std::shared_ptr<const Secret> key;
     bool operator==(const Context&) const;
 };

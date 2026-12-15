@@ -10,18 +10,20 @@ else if(name.starts_with("J_")){
         const auto status=[&](std::uint32_t code){require(!code,sink_io_error(code));};
         // 後端為客體 IStream 時每個方法只啟動一次客體續行；IStream 失敗的 HRESULT 原樣交回。
         const auto guest=[&](StreamOp op,std::uint64_t position=0){const auto r=guest_stream_io(stream.guest_stream,op,position);require(!(r.status&0x80000000U),r.status);return r;};
-        const auto length=[&]{if(stream.guest_stream)return guest(StreamOp::Stat).value;const auto info=stream.file->information();status(info.error);return info.metadata.size;};
+        const auto length=[&]{
+            std::uint64_t size=0;if(stream.guest_stream)size=guest(StreamOp::Stat).value;else{const auto info=stream.file->information();status(info.error);size=info.metadata.size;}
+            return size>stream.base?size-stream.base:0U;};
         // IStream 包裝的 Close 不結束串流（與 Windows 相同，之後仍可讀寫）；IStream 在物件釋放時歸還。
         if(name=="J_Close"){if(!stream.guest_stream){stream.closed=true;stream.file.reset();}}
         else if(name=="J_GetCapabilities"){
             check(arg(1),4);
             // 可讀、可搜尋固定成立；可寫依 Stat 的 grfMode（STGM_WRITE／STGM_READWRITE）。
-            if(stream.guest_stream && !remote)stream.capabilities=5U|(guest(StreamOp::Stat).mode&3U?2U:0U);
+            if(stream.guest_stream && !remote && !stream.read_only)stream.capabilities=5U|(guest(StreamOp::Stat).mode&3U?2U:0U);
             put(arg(1),stream.capabilities);
         }
         else if(name=="J_GetLength"){check(arg(1),8);put(arg(1),length(),64);}
         else if(name=="J_GetCurrentPosition")put(arg(1),stream.position,64);
-        else if(name=="J_SetLength"){require(arg(1)<=INT64_MAX);require(!remote,0x80070005U);if(stream.guest_stream)guest(StreamOp::SetSize,arg(1));else {require(stream.capabilities&2,0x80070005U);status(stream.file->truncate(arg(1)));}}
+        else if(name=="J_SetLength"){require(arg(1)<=INT64_MAX);require(!remote && !stream.read_only,0x80070005U);if(stream.guest_stream)guest(StreamOp::SetSize,arg(1));else {require(stream.capabilities&2,0x80070005U);status(stream.file->truncate(arg(1)));}}
         else if(name=="J_SetCurrentPosition"){require(arg(1)<=INT64_MAX);stream.position=arg(1);}
         else if(name=="J_IsEndOfStream"){check(arg(1),4);put(arg(1),stream.position>=length());}
         else if(name=="J_Seek"){
@@ -33,18 +35,19 @@ else if(name.starts_with("J_")){
         else if(name=="J_Read" || name=="J_Write" || name=="J_BeginRead" || name=="J_BeginWrite"){
             const bool writing=name=="J_Write" || name=="J_BeginWrite",async=name=="J_BeginRead" || name=="J_BeginWrite";
             // 客體 IStream 是否可讀寫由它自己的 Read／Write 決定。
-            require(!writing || !remote,0x80070005U);
+            require(!writing || (!remote && !stream.read_only),0x80070005U);
             if(!stream.guest_stream)require(stream.capabilities&(writing?2U:1U),0x80070005U);
-            require(d(2)<=64U*1024U*1024U && d(2)<=INT64_MAX-stream.position);
+            require(stream.position<=INT64_MAX-stream.base && d(2)<=64U*1024U*1024U && d(2)<=INT64_MAX-stream.position-stream.base);
+            const auto at=stream.position+stream.base;
             if(async){require(arg(3)!=0,pointer_error);require(item->events.size()<65536,0x8007000eU);}else put(arg(3),0);
             if(d(2)){require(arg(1)!=0,pointer_error);memory.check(GuestAddress{arg(1)},d(2),writing?Access::Read:Access::Write);}
             std::uint64_t moved=0;std::uint32_t failure=0;
             if(stream.guest_stream){
                 // 以上檢查不改變狀態；續行完成後回到這裡只取一次結果，位置在取回結果後才前進。
-                if(d(2)){const auto r=guest_stream_io(stream.guest_stream,writing?StreamOp::Write:StreamOp::Read,stream.position,arg(1),d(2));if(r.status&0x80000000U)failure=r.status;else moved=r.value;}
+                if(d(2)){const auto r=guest_stream_io(stream.guest_stream,writing?StreamOp::Write:StreamOp::Read,at,arg(1),d(2));if(r.status&0x80000000U)failure=r.status;else moved=r.value;}
             }else{
                 std::vector<std::uint8_t> bytes(d(2));if(writing && !bytes.empty())memory.read(GuestAddress{arg(1)},bytes);
-                const auto io=writing?stream.file->write(bytes,stream.position):stream.file->read(bytes,stream.position);
+                const auto io=writing?stream.file->write(bytes,at):stream.file->read(bytes,at);
                 require(io.bytes<=bytes.size(),0x80004005U);if(!writing && io.bytes)memory.write(GuestAddress{arg(1)},std::span(bytes).first(static_cast<std::size_t>(io.bytes)));
                 moved=io.bytes;failure=sink_io_error(io.error);
             }

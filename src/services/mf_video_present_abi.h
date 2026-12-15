@@ -20,7 +20,8 @@ typedef struct MfVideoPixels {
 
 typedef struct MfVideoLayer {
     uint32_t identifier;
-    float rectangle[4];
+    float rectangle[4];  // 在主畫面中的位置（正規化）
+    float source[4];     // 取用子串流畫面的區域（正規化；顯示孔徑）
 } MfVideoLayer;
 
 typedef struct MfVideoOutputLayout {
@@ -30,6 +31,13 @@ typedef struct MfVideoOutputLayout {
     uint32_t overlay_count;
     MfVideoLayer overlays[MF_VIDEO_OVERLAY_LIMIT];
 } MfVideoOutputLayout;
+
+// 客體（applejuice-mf-video-renderer.dll）與宿主以同一份配置交換：大小改變時兩邊必須一起重新產生。
+#ifdef __cplusplus
+static_assert(sizeof(MfVideoLayer)==36 && sizeof(MfVideoOutputLayout)==592,"MfVideoOutputLayout 配置改變：須重新產生客體映像");
+#else
+_Static_assert(sizeof(MfVideoLayer)==36 && sizeof(MfVideoOutputLayout)==592,"MfVideoOutputLayout 配置改變：須重新產生客體映像");
+#endif
 
 static inline uint64_t mf_video_pixel_bytes(const MfVideoPixels *p) {
     if (!p->width || !p->height || p->width>16384 || p->height>16384 || !p->par_x || !p->par_y ||

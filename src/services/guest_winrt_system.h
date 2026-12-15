@@ -1,7 +1,7 @@
 #pragma once
 /* 系統 WinRT 類別常駐客體的共用版面：網路連線資訊、HostName／EndpointPair、EAS 裝置資訊、
    密碼雜湊與 CryptographicBuffer、系統設定類（AnalyticsInfo、GlobalizationPreferences、AccessibilitySettings、
-   ClosedCaptionProperties）、ThreadPool、Package 與語音合成（SpeechSynthesizer）。 */
+   ClosedCaptionProperties）、ThreadPool、Package、語音合成（SpeechSynthesizer）與 DispatcherQueue。 */
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
 #define WIDL_using_Windows_Foundation
@@ -34,6 +34,7 @@
 #include <windows.system.profile.h>
 #include <windows.system.userprofile.h>
 #include <windows.system.threading.h>
+#include <windows.system.h> /* DispatcherQueue（只用完整 ABI 名稱，不開 WIDL_using_Windows_System） */
 #include <windows.ui.viewmanagement.h>
 #include <windows.media.closedcaptioning.h>
 #include <stdint.h>
