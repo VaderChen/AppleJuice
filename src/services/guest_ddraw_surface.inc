@@ -241,6 +241,7 @@ static HRESULT WINAPI dd_create_surface(DrawView *view,const void *input,void **
     const DWORD exchange=DDSCAPS_SYSTEMMEMORY|DDSCAPS_VIDEOMEMORY;
     const BOOL data_exchange=device->extended && !primary && (caps&exchange)==exchange;
     const DWORD accepted_caps=DDSCAPS_PRIMARYSURFACE|DDSCAPS_OFFSCREENPLAIN|DDSCAPS_FLIP|DDSCAPS_COMPLEX|
+        DDSCAPS_3DDEVICE|    // 可作為 3D 裝置的繪製目標（Direct3D Retained Mode 的 CreateDeviceFromSurface）；表面本身與一般離屏表面相同
         exchange|DDSCAPS_LOCALVIDMEM|(data_exchange?DDSCAPS_OWNDC:0);
     if(!(flags&DDSD_CAPS) || (caps&~accepted_caps) ||
        (view->version>=4 && (modern->ddsCaps.dwCaps2 || modern->ddsCaps.dwCaps3 || modern->ddsCaps.dwCaps4)))return DDERR_INVALIDCAPS;

@@ -388,7 +388,7 @@ $('spatial-headphones-quick').onchange = () => {
     globalSettings: { ...state.globalSettings, spatialHeadphones: enabled }
   })));
 };
-// 顯示開關切換即保存；新啟動的子程序也會讀取最新設定，已執行的程式於重啟後生效。
+// 顯示開關切換即保存；新啟動的子程序也會讀取最新設定，執行中的程式立即切換效能統計，另兩項於重啟後生效。
 for (const id of ['present-upscale', 'present-interpolation', 'performance-hud']) $(id).onchange = () => perform(async () => {
   const p = selected(); if (!p) return;
   const display = { presentUpscale: $('present-upscale').checked, presentInterpolation: $('present-interpolation').checked, performanceHud: $('performance-hud').checked };

@@ -1585,7 +1585,8 @@ OpenHostFile ReadOnlyFiles::open_host(std::string path,std::uint32_t access,std:
         if(!mapped.readonly_file)return std::nullopt;
             if(mapped.error)return OpenHostFile{mapped.key,{},{},mapped.error,false};
             constexpr std::uint32_t read_access=0x80000000U|0x20000000U|1U|8U|0x20U|0x80U|0x20000U|0x100000U;
-            if((access&~read_access) || disposition!=3)return OpenHostFile{mapped.key,{},{},5,true};
+            // OPEN_ALWAYS 對已存在的來源等同 OPEN_EXISTING；其餘建立方式與任何寫入都不能落在唯讀來源。
+            if((access&~read_access) || (disposition!=3 && disposition!=4))return OpenHostFile{mapped.key,{},{},5,true};
             if(const auto error=authorize(descriptor.value,access))return OpenHostFile{mapped.key,{},{},error,true};
             struct stat info{};if(::fstat(descriptor.value,&info)<0)return OpenHostFile{mapped.key,{},{},native_error(),true};
             const auto details=metadata(info,descriptor.value);if(const auto error=sharing_error(details,access,sharing))return OpenHostFile{mapped.key,{},{},error,true};
@@ -1603,6 +1604,18 @@ OpenHostFile ReadOnlyFiles::open_host(std::string path,std::uint32_t access,std:
     if(parent.error==5 && parent.key.size()==3 && parent.key[1]==':' && parent.key[2]=='/' && disposition==3 && (flags_value&0x02000000U)){
         auto root=resolve(std::move(path),false,nullptr,false,!(flags_value&0x00200000U));if(!root.error){parent=std::move(root);leaf=".";}
     }
+#if !defined(_WIN32)
+    // 主路徑沒有這個檔案（或它的上層目錄）時，與屬性查詢、列舉及複製一致：開啟既有檔案退回主程式旁的伴隨來源（唯讀）。
+    // 來源本來就是主路徑所在目錄（程式位於 C 槽內）時不必重查；建立與改寫仍留在主路徑，
+    // OPEN_ALWAYS 只有不寫入時才取用既有檔案，避免另建空檔遮住它。
+    const auto companion_open=[&]()->std::optional<OpenHostFile>{
+        if(network || (disposition!=3 && (disposition!=4 || (access&0x50000006U))))return std::nullopt;
+        if(std::none_of(application_sources_.begin(),application_sources_.end(),[&](const auto& source){
+            return parent.key.starts_with(source.first) && !parent.host_path.native().starts_with(source.second.native()+"/");}))return std::nullopt;
+        return readonly_open();
+    };
+    if(parent.error==2 || parent.error==3)if(auto opened=companion_open())return std::move(*opened);
+#endif
     if(parent.error)return {parent.key,{},{},parent.error,false};
 #if defined(_WIN32)
     (void)access;(void)disposition;(void)flags_value;(void)sharing;(void)creation;(void)file_template;return {parent.key,{},{},50,false};
@@ -1612,6 +1625,7 @@ OpenHostFile ReadOnlyFiles::open_host(std::string path,std::uint32_t access,std:
     if(!existed && errno!=ENOENT)return {parent.key,{},{},native_error(),false};
     // 以其他路徑（例如硬連結）到達唯讀檔：沿用唯讀開啟契約。
     if(existed && !network && !readonly_files_.empty() && readonly_identity(static_cast<std::uint64_t>(previous.st_dev),previous.st_ino))if(auto opened=readonly_open())return std::move(*opened);
+    if(!existed)if(auto opened=companion_open())return std::move(*opened);
     if(existed && disposition==1)return {parent.key,{},{},80,true};
     if(existed && !S_ISREG(previous.st_mode) && !S_ISDIR(previous.st_mode))return {parent.key,{},{},5,true};
     if(existed)if(const auto error=sharing_error(metadata(previous),access,sharing))return {parent.key,{},{},error,true};

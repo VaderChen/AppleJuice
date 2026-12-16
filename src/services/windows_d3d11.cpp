@@ -3,6 +3,7 @@
 #include "x64arm/windows_paths.hpp"
 #include "d3d11on12_bridge.hpp"
 #include "parallel_mapping_lock.hpp"
+#include "guest_reference_count.hpp"
 #include "x64arm/entry_runtime_profile.hpp"
 #include <pthread.h>
 #include <pthread/qos.h>
@@ -437,27 +438,10 @@ struct Object { Kind kind; std::shared_ptr<Identity> identity; };
 // COM 引用計數存放在客體記憶體：每個身分一格 32 位元（建立根介面時配置、初值 1），各介面物件 [this+指標寬] 指向它。
 // x64 的 AddRef 與非最後一次 Release 由客體常式直接以原子指令完成（guest_thread_x64.s 的 ComBridgeAddRef／ComBridgeRelease），
 // 宿主讀寫同一格也一律使用原子操作；格位不在可原生存取的單頁內時退回一般讀寫（此時沒有客體常式能同時存取）。
-std::uint32_t* reference_cell(GuestMemory& memory,const Identity& id) noexcept {
-    const auto window=memory.native_window(GuestAddress{id.counter},3);
-    return window.data && window.after>=4 && !(reinterpret_cast<std::uintptr_t>(window.data)&3U)?reinterpret_cast<std::uint32_t*>(window.data):nullptr;
-}
-std::uint32_t reference_count(GuestMemory& memory,const Identity& id) {
-    if(auto* cell=reference_cell(memory,id))return std::atomic_ref(*cell).load(std::memory_order_acquire);
-    return static_cast<std::uint32_t>(memory.load(GuestAddress{id.counter},32));
-}
-// 原子地加一或減一並回傳新值。加一時已達上限、減一時不大於 floor 則不修改並回傳空值
-//（floor=1 只做非最後一次 Release；floor=0 允許降到 0）。
+// 計數與增減的共用實作見 guest_reference_count.hpp（D3D12 物件沿用同一份）。
+std::uint32_t reference_count(GuestMemory& memory,const Identity& id) {return detail::guest_reference::count(memory,id.counter);}
 std::optional<std::uint32_t> adjust_references(GuestMemory& memory,const Identity& id,bool increment,std::uint32_t floor=0) {
-    const auto blocked=[&](std::uint32_t value){return increment?value==UINT32_MAX:value<=floor;};
-    if(auto* cell=reference_cell(memory,id)){
-        std::atomic_ref value(*cell);auto current=value.load(std::memory_order_relaxed);
-        do{if(blocked(current))return std::nullopt;}
-        while(!value.compare_exchange_weak(current,increment?current+1:current-1,std::memory_order_acq_rel,std::memory_order_relaxed));
-        return increment?current+1:current-1;
-    }
-    const auto current=static_cast<std::uint32_t>(memory.load(GuestAddress{id.counter},32));
-    if(blocked(current))return std::nullopt;
-    const auto next=increment?current+1:current-1;memory.store(GuestAddress{id.counter},32,next);return next;
+    return detail::guest_reference::adjust(memory,id.counter,increment,floor);
 }
 Guid read_guid(const GuestMemory& memory,std::uint64_t address) { Guid value{};memory.read(GuestAddress{address},value);return value; }
 std::vector<std::uint8_t> read_bytes(const GuestMemory& memory,std::uint64_t address,std::size_t size) {

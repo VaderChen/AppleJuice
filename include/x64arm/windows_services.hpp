@@ -316,6 +316,11 @@ public:
     bool resident_resolve_waits(GuestMemory&) override;
     // 獨占映射鎖外的前置判斷：有沒有任何等待可能在這次解析被推進（見 resident_resolve_waits）。只在協調執行緒呼叫。
     bool resident_resolve_waits_pending(GuestMemory&);
+    // 這次等待解析是否需要完整寫鎖（會寫客體輸出緩衝或改 handle 表的工作）；否則取狀態寫鎖，不排空圖形範圍的讀者。
+    bool resident_resolve_needs_full(GuestMemory&,bool gui_pump);
+    // 這個等待在解析時是否只改執行緒／同步物件狀態（客體寫入限 TEB、堆疊與鎖字）。
+    bool wait_resolves_state_only(const ThreadWait&) const;
+    bool resolve_state_only_{}; // 狀態寫鎖下的等待解析進行中：略過需要完整寫鎖的等待種類，留給下一次。
     // 不取共用命名空間鎖，判斷這組 handle 是否「可能」就緒（resolve_thread_waits 與前置判斷共用）。
     bool wait_may_be_ready(const std::vector<std::uint64_t>& handles,bool all,std::uint64_t thread_id);
     bool resident_runnable_waiting(std::span<GuestState* const>) const override;
@@ -485,10 +490,17 @@ public:
         std::size_t size{SIZE_MAX};
         bool stale{true};
         std::mutex mutex;
+        // 「context 位址 → 執行緒」的身分世代：全程序唯一，只在執行緒項目被移除或索引換成另一份執行緒表時更換。
+        // 重建索引不改變既有對應，resident_context_key 的每執行緒快取因此跨重建仍有效。
+        static std::uint64_t next_identity_epoch() noexcept {
+            static std::atomic<std::uint64_t> next{1};return next.fetch_add(1,std::memory_order_relaxed);
+        }
+        std::atomic<std::uint64_t> identity_epoch{next_identity_epoch()};
+        void retire_identities() noexcept {identity_epoch.store(next_identity_epoch(),std::memory_order_release);}
         ResidentThreadIndex()=default;
         ResidentThreadIndex(const ResidentThreadIndex&) {}
         ResidentThreadIndex& operator=(const ResidentThreadIndex&) {
-            std::lock_guard lock(mutex);live.clear();contexts.clear();size=SIZE_MAX;stale=true;return *this;
+            std::lock_guard lock(mutex);live.clear();contexts.clear();size=SIZE_MAX;stale=true;retire_identities();return *this;
         }
     };
     mutable ResidentThreadIndex resident_threads_;
@@ -1943,7 +1955,8 @@ private:
     std::uint64_t wasapi_wakeup_ns() const;
     // 共用 GPU 完成通知（D3D11 ID3D11Fence、D3D12 佇列 fence）：提交不等 GPU，完成旗標成立後在客體端依序執行
     // 套用動作（讀回、設定 fence 值、觸發事件）；同一 order 鍵（裝置）依登記順序，前一個未完成就停止該鍵。
-    struct GpuSignal {std::shared_ptr<const std::atomic<bool>> done;std::uint64_t order{};std::function<void(GuestMemory&)> apply;};
+    // state_only：套用時只改 fence 值、事件與號誌，不寫客體記憶體、不改橋接層表格；可在狀態寫鎖下套用。
+    struct GpuSignal {std::shared_ptr<const std::atomic<bool>> done;std::uint64_t order{};std::function<void(GuestMemory&)> apply;bool state_only{};};
     std::deque<GpuSignal> gpu_signals_;
     // 等顯示緩衝的 Present 重試（ThreadWaitKind::PresentRetry）：執行緒 → 交換鏈的原生呈現表面；只在協調者讀寫。
     std::map<std::uint64_t,std::shared_ptr<NativeGraphics>> present_waits_;
@@ -1967,11 +1980,12 @@ private:
     //（DQ3 2 vCPU 時渲染執行緒自己建立 739 個、每次等待中位 6 ms，長幀 >100 ms 從約 28 變 76～116）。
     std::uint64_t present_thread_{};
     // poll=false：只登記不套用（D3D12 提交執行緒不觸發事件、不改執行緒等待狀態，由客體端輪詢套用）。
-    void queue_gpu_signal(GuestMemory&,std::shared_ptr<const std::atomic<bool>>,std::uint64_t,std::function<void(GuestMemory&)>,bool poll=true);
+    void queue_gpu_signal(GuestMemory&,std::shared_ptr<const std::atomic<bool>>,std::uint64_t,std::function<void(GuestMemory&)>,bool poll=true,bool state_only=false);
     // 待完成通知數（圖形鎖內以原子操作更新）：協調者計算喚醒期限時不取鎖讀取。WindowsServices 須可移動，不用 std::atomic 成員。
     std::size_t gpu_signal_count_{};
     // try_only：圖形鎖正被占用（提交執行緒重播中）時略過本次輪詢，供週期性的等待解析與免鎖取值使用。
-    void poll_gpu_signals(GuestMemory&,bool try_only=false);
+    // state_only：呼叫者只持狀態寫鎖，遇到需要完整寫鎖的通知就停住該順序鍵，留給下一次。
+    void poll_gpu_signals(GuestMemory&,bool try_only=false,bool state_only=false);
     std::uint64_t gpu_signal_wakeup_ns() const;
     void d3d12_signal_fence(std::uint64_t,std::uint64_t);
     std::shared_ptr<DirectInputState> dinput_;
@@ -2183,7 +2197,7 @@ private:
     mutable ConcurrentGuestCache concurrent_cache_;
     // 最近一次計算喚醒期限時最早的客體等待期限（100 ns 單調刻度）；過期即需完整排程解析逾時，schedule 後清除。
     mutable std::uint64_t resident_wait_deadline_{UINT64_MAX}; // 只在協調執行緒讀寫。
-    struct ResolveWaitStats {std::uint64_t calls{},skipped{},changed{};} resolve_wait_stats_; // 逾時路徑等待解析的次數（X64ARM_SERVICE_COUNTS 輸出）。
+    struct ResolveWaitStats {std::uint64_t calls{},skipped{},changed{},full{},state{};} resolve_wait_stats_; // 逾時路徑等待解析的次數與取鎖種類（X64ARM_SERVICE_COUNTS 輸出）。
     std::uint64_t resident_full_poll_ticks_{}; // 上次完整排程輪詢外部完成（wake_threads）的單調時間；物件等待停駐的保險用。
     // 主程式清單決定的相容版本（GetVersion(Ex)、VerifyVersionInfo、PEB 的 OS 版本欄位）：未宣告 Windows 8.1／10 的 supportedOS 時為 6.2.9200，
     // 與 Windows 8.1 之後的行為相同。RtlGetVersion／RtlGetNtVersionNumbers／RtlVerifyVersionInfo 與 KUSER_SHARED_DATA 維持真實版本。

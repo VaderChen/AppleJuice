@@ -146,8 +146,21 @@ template<typename T> struct spvTypedBuffer
     auto read(uint i) { return i < count ? value.read(i + offset) : decltype(value.read(0u))(0); }
     template<typename V> void write(V v, uint i) { if (i < count) value.write(v, i + offset); }
     uint get_width() { return count; }
+    void fence() { value.fence(); }
+    auto atomic_load(uint i) { return i < count ? value.atomic_load(i + offset) : decltype(value.read(0u))(0); }
+    template<typename V> void atomic_store(uint i, V v) { if (i < count) value.atomic_store(i + offset, v); }
+    template<typename V> auto atomic_fetch_add(uint i, V v) { return i < count ? value.atomic_fetch_add(i + offset, v) : decltype(value.read(0u))(0); }
+    template<typename V> auto atomic_fetch_sub(uint i, V v) { return i < count ? value.atomic_fetch_sub(i + offset, v) : decltype(value.read(0u))(0); }
+    template<typename V> auto atomic_fetch_and(uint i, V v) { return i < count ? value.atomic_fetch_and(i + offset, v) : decltype(value.read(0u))(0); }
+    template<typename V> auto atomic_fetch_or(uint i, V v) { return i < count ? value.atomic_fetch_or(i + offset, v) : decltype(value.read(0u))(0); }
+    template<typename V> auto atomic_fetch_xor(uint i, V v) { return i < count ? value.atomic_fetch_xor(i + offset, v) : decltype(value.read(0u))(0); }
+    template<typename V> auto atomic_fetch_min(uint i, V v) { return i < count ? value.atomic_fetch_min(i + offset, v) : decltype(value.read(0u))(0); }
+    template<typename V> auto atomic_fetch_max(uint i, V v) { return i < count ? value.atomic_fetch_max(i + offset, v) : decltype(value.read(0u))(0); }
+    template<typename V> auto atomic_exchange(uint i, V v) { return i < count ? value.atomic_exchange(i + offset, v) : decltype(value.read(0u))(0); }
+    template<typename E, typename V> bool atomic_compare_exchange_weak(uint i, thread E* e, V v) { if (i < count) return value.atomic_compare_exchange_weak(i + offset, e, v); *e = E(0); return true; }
     operator T() const { return value; }
 };
+template<typename T, typename U> spvTypedBuffer<T> spvTextureCast(spvTypedBuffer<U> img) { return spvTypedBuffer<T>(reinterpret_cast<thread const T&>(img.value), img.offset, img.count); }
 template<typename T> struct spvTypedBufferArray
 {
     spvTypedBufferArray(const device void* ptr_) : ptr(static_cast<const device spvTypedBufferEntry<T>*>(ptr_)) {}
@@ -182,7 +195,7 @@ void rewrite_typed_buffer_arrays(GraphicsModernShader& result){
 }
 // 離散的型別化緩衝（Buffer<T>／RWBuffer<T>，非陣列）：Metal 的 texture buffer 檢視只能從 16 位元組對齊的位移開始，D3D12 的
 // FirstElement 沒有這個限制（Forza Horizon 6 每幀在上傳環形緩衝配置一段 R32_UINT 實例清單，起點多半只對齊 4 位元組；
-// 檢視退回整段緩衝後著色器從緩衝開頭讀，道具每幀隨機缺漏）。與描述元陣列相同：檢視從對齊後的位移建立，殘餘元素位移與
+// 檢視退回整段緩衝後著色器從緩衝開頭讀，道具每幀隨機缺漏）。與描述元陣列相同：檢視以整段緩衝（過大時從對齊後的位移）建立，元素位移與
 // 元素數經常數表（種類 15，依原生貼圖槽索引，每筆 uint2）傳入；入口參數改名後在本體開頭包成 spvTypedBuffer，
 // 輔助函式的參數型別一併改成包裝型別。未綁定的槽元素數為 0，讀取回傳 0（與 D3D 的空描述元相同）。
 // X64ARM_D3D12_TYPED_BUFFER_RANGES=0 關閉（對照）。
@@ -216,7 +229,8 @@ void rewrite_typed_buffers(GraphicsModernShader& result){
     {constexpr std::string_view token="texture_buffer<";std::vector<std::size_t> sites;
         for(auto at=source.find(token);at!=std::string::npos && at<entry;at=source.find(token,at+1)){
             const auto prefixed=[&](std::string_view prefix){return at>=prefix.size() && std::string_view(source).substr(at-prefix.size(),prefix.size())==prefix;};
-            if(prefixed("spvTypedBufferArray<") || prefixed("spvDescriptorArray<") || prefixed("spvTypedBuffer<"))continue;
+            // spvTextureCast 對包裝型別有專用多載，樣板引數維持原生型別。
+            if(prefixed("spvTypedBufferArray<") || prefixed("spvDescriptorArray<") || prefixed("spvTypedBuffer<") || prefixed("spvTextureCast<"))continue;
             sites.push_back(at);
         }
         for(auto site=sites.rbegin();site!=sites.rend();++site){

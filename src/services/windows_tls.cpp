@@ -175,8 +175,11 @@ bool tls_algorithm_allowed(const std::vector<std::uint32_t>& algorithms,std::uin
     const auto has=[&](std::uint32_t value){return std::find(algorithms.begin(),algorithms.end(),value)!=algorithms.end();};
     return has(id) || (kind==0x6000U && (id==0x660eU || id==0x6610U) && has(0x6611U));
 }
-TlsAlgorithmLists tls_algorithm_lists(SSL_CTX* context,const std::vector<std::uint32_t>& algorithms) {
-    TlsAlgorithmLists lists;
+// dwMinimum／MaximumCipherStrength 的限制值：0 為預設範圍；-1（只用或允許 NULL 加密）沒有可協商的套件可對應，不限制。
+std::uint32_t tls_strength_limit(std::uint32_t bits) noexcept {return bits==UINT32_MAX?0:bits;}
+TlsAlgorithmLists tls_algorithm_lists(SSL_CTX* context,const TlsCredentials& credentials) {
+    TlsAlgorithmLists lists;const auto& algorithms=credentials.algorithms;
+    const auto minimum=tls_strength_limit(credentials.minimum_bits),maximum=tls_strength_limit(credentials.maximum_bits);
     const auto listed=[&](std::uint32_t kind){return std::any_of(algorithms.begin(),algorithms.end(),[&](std::uint32_t id){return (id&0xe000U)==kind;});};
     // 一類的 ALG_ID：沒有對應時只有在該類不受限制時保留；有多個（TLS 1.3 的金鑰交換與簽章）時任一允許即可。
     const auto permits=[&](std::uint32_t kind,const std::vector<std::uint32_t>& ids){
@@ -187,15 +190,19 @@ TlsAlgorithmLists tls_algorithm_lists(SSL_CTX* context,const std::vector<std::ui
         const SSL_CIPHER* cipher=sk_SSL_CIPHER_value(ciphers,i);const auto ids=tls_cipher_algorithms(cipher);
         const bool ok=permits(0x6000U,ids.encryption?std::vector<std::uint32_t>{ids.encryption}:std::vector<std::uint32_t>{}) &&
             permits(0x8000U,ids.hash?std::vector<std::uint32_t>{ids.hash}:std::vector<std::uint32_t>{}) && permits(0xa000U,ids.exchange) && permits(0x2000U,ids.signature);
-        if(!ok)continue;
+        const auto strength=static_cast<std::uint32_t>(SSL_CIPHER_get_bits(cipher,nullptr));
+        if(!ok || strength<minimum || (maximum && strength>maximum))continue;
         auto& target=ids.modern?lists.modern:lists.legacy;if(!target.empty())target+=':';target+=SSL_CIPHER_get_name(cipher);
     }
     return lists;
 }
-// 套用演算法限制；沒有任何可用套件或與通訊協定範圍衝突時傳回 false。
-bool apply_tls_algorithms(SSL_CTX* context,const std::vector<std::uint32_t>& algorithms) {
-    if(algorithms.empty())return true;
-    const auto lists=tls_algorithm_lists(context,algorithms);
+// 套用演算法與加密強度限制；沒有任何可用套件或與通訊協定範圍衝突時傳回 false。
+bool tls_unrestricted(const TlsCredentials& credentials) noexcept {
+    return credentials.algorithms.empty() && !tls_strength_limit(credentials.minimum_bits) && !tls_strength_limit(credentials.maximum_bits);
+}
+bool apply_tls_algorithms(SSL_CTX* context,const TlsCredentials& credentials) {
+    if(tls_unrestricted(credentials))return true;
+    const auto lists=tls_algorithm_lists(context,credentials);
     if(lists.legacy.empty() && lists.modern.empty())return false;
     if(SSL_CTX_set_ciphersuites(context,lists.modern.c_str())!=1)return false; // 空白清單停用 TLS 1.3
     if(lists.legacy.empty()){
@@ -213,11 +220,11 @@ bool apply_tls_algorithms(SSL_CTX* context,const std::vector<std::uint32_t>& alg
 }
 // AcquireCredentialsHandle 與 SetCredentialsAttributes 共用：演算法限制在認證的通訊協定範圍內是否還有可用套件（否則 SEC_E_ALGORITHM_MISMATCH）。
 bool tls_algorithms_usable(const TlsCredentials& credentials) {
-    if(credentials.algorithms.empty())return true;
+    if(tls_unrestricted(credentials))return true;
     const auto range=tls_protocol_range(credentials.protocols);if(!range)return false;
     SSL_CTX* context=SSL_CTX_new(TLS_client_method());if(!context)return false;
     const bool usable=SSL_CTX_set_min_proto_version(context,range->minimum)==1 && SSL_CTX_set_max_proto_version(context,range->maximum)==1 &&
-        SSL_CTX_set_cipher_list(context,tls_cipher_base)==1 && apply_tls_algorithms(context,credentials.algorithms);
+        SSL_CTX_set_cipher_list(context,tls_cipher_base)==1 && apply_tls_algorithms(context,credentials);
     SSL_CTX_free(context);return usable;
 }
 // QueryCredentialsAttributes(SECPKG_ATTR_SUPPORTED_ALGS)：在認證的通訊協定範圍與演算法限制下，實際可用套件涵蓋的 ALG_ID（依出現順序、不重複）。
@@ -226,7 +233,7 @@ std::vector<std::uint32_t> tls_supported_algorithms(const TlsCredentials& creden
     const auto range=tls_protocol_range(credentials.protocols);if(!range)return ids;
     SSL_CTX* context=SSL_CTX_new(TLS_client_method());if(!context)return ids;
     if(SSL_CTX_set_min_proto_version(context,range->minimum)==1 && SSL_CTX_set_max_proto_version(context,range->maximum)==1 &&
-       SSL_CTX_set_cipher_list(context,tls_cipher_base)==1 && apply_tls_algorithms(context,credentials.algorithms)){
+       SSL_CTX_set_cipher_list(context,tls_cipher_base)==1 && apply_tls_algorithms(context,credentials)){
         const auto minimum=SSL_CTX_get_min_proto_version(context),maximum=SSL_CTX_get_max_proto_version(context);
         const auto keep=[&](std::uint32_t id){if(id && tls_algorithm_allowed(credentials.algorithms,id) && std::find(ids.begin(),ids.end(),id)==ids.end())ids.push_back(id);};
         auto* ciphers=SSL_CTX_get_ciphers(context);
@@ -246,7 +253,7 @@ bool initialize_tls(NativeTlsSession& session,std::string_view hostname,ReadOnly
     std::uint64_t disabled=0;
     if(range->disabled&tls_protocol_tls11)disabled|=SSL_OP_NO_TLSv1_1;if(range->disabled&tls_protocol_tls12)disabled|=SSL_OP_NO_TLSv1_2;
     SSL_CTX_set_options(session.context,disabled|SSL_OP_NO_COMPRESSION|SSL_OP_NO_RENEGOTIATION);
-    if(!SSL_CTX_set_cipher_list(session.context,tls_cipher_base) || !apply_tls_algorithms(session.context,session.credentials.algorithms))return false;
+    if(!SSL_CTX_set_cipher_list(session.context,tls_cipher_base) || !apply_tls_algorithms(session.context,session.credentials))return false;
     const bool verify=!(session.credentials.flags&8);
     SSL_CTX_set_verify(session.context,verify?SSL_VERIFY_PEER:SSL_VERIFY_NONE,verify_peer);
     if(verify){const auto roots=sandbox_certificate_roots(files);if(roots.error || !add_certificate_root_pem(SSL_CTX_get_cert_store(session.context),roots.pem))return false;}

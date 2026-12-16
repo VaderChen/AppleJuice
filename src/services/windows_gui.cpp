@@ -1017,7 +1017,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, Gues
             }
         }
         if(continuation==Continuation::Return || continuation==Continuation::ReturnCallback)if(const auto result=default_gui_control(memory,msg,wide)){complete_call(state,memory,continuation==Continuation::Return?value:*result);return;}
-        const auto& window=gui_.windows.at(msg.window);const auto procedure=window.procedure;
+        const auto& window=gui_.windows.at(msg.window);auto procedure=window.procedure;
+        if(!procedure){
+            // 引擎內建的對話框與控制項沒有自己的視窗程序：須交給視窗程序的訊息（滑鼠的命中測試與啟用、非工作區、繪製等）由系統預設處理。
+            // 模態對話框的關閉交給它自己的模態迴圈結束，不可當成一般視窗銷毀。
+            if(msg.message==0x10 && window.modal){enqueue_gui_message(msg);complete_call(state,memory,continuation==Continuation::Return?value:0);return;}
+            procedure=resolve("user32.dll",wide?"DefWindowProcW":"DefWindowProcA").value;
+        }
         start_callbacks(state, memory, {{procedure, {msg.window, msg.message, msg.wparam, msg.lparam}}}, continuation, value);
     };
     std::uint64_t result = 0;
@@ -1354,7 +1360,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, Gues
                 else if(dword(1)==0x112){
                     const auto command=dword(2)&0xfff0U;
                     if(command==0xf010 || command==0xf000)return begin_gui_move_size(state,memory,handle,dword(2),arg(3));
-                    if(command==0xf060){start_callbacks(state,memory,{{window.procedure,{handle,0x10,0,0}}},Continuation::Return,0);return std::nullopt;}
+                    if(command==0xf060){
+                        const auto close=window.procedure?window.procedure:resolve("user32.dll",wide?"SendMessageW":"SendMessageA").value;
+                        start_callbacks(state,memory,{{close,{handle,0x10,0,0}}},Continuation::Return,0);return std::nullopt;}
                     if(command==0xf120){state.reg(Gpr::Rdx)=9;return invoke_gui(state,memory,{"user32.dll","ShowWindow",2});}
                     if(command==0xf020 || command==0xf030){state.reg(Gpr::Rdx)=command==0xf020?2:3;return invoke_gui(state,memory,{"user32.dll","ShowWindow",2});}
                 }

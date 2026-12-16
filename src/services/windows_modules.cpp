@@ -91,6 +91,13 @@ std::string module_key(std::u16string_view path) {
     return value;
 }
 std::string basename(std::string_view path) {return std::string(path.substr(path.find_last_of("\\/")+1));}
+// 32 位元程序看到的 C:\Windows\System32 就是 C:\Windows\SysWOW64（WOW64 檔案系統重新導向），兩種完整路徑是同一個系統模組。
+// 回傳 System32 寫法的模組鍵；不是 SysWOW64 直屬檔案時為空。
+std::string wow64_system_key(std::string_view key) {
+    constexpr std::string_view native="c:\\windows\\syswow64\\";
+    if(!key.starts_with(native) || key.size()==native.size() || key.find('\\',native.size())!=key.npos)return {};
+    return "c:\\windows\\system32\\"+std::string(key.substr(native.size()));
+}
 bool prefer_application_module(std::string_view name) {
     // 診斷用 provider 選擇：只偏好應用程式隨附的完整 DLL，不混用個別匯出。
     // 後續仍共用搜尋旗標、ACL、架構與簽章政策；未設定時保留既有預設。
@@ -965,6 +972,7 @@ std::uint64_t WindowsServices::find_module(std::u16string_view name) const {
     // 內建 DLL 以 provider 名稱登錄；完整 System32 路徑仍是同一映像。
     // 不把任意外部目錄的同名 DLL 視為系統模組。
     for(const auto& [base,image]:runtime_.builtin_images)if(!image.private_code && key==module_key(image.path))return base;
+    if(x86_)if(const auto alias=wow64_system_key(key);!alias.empty())return find_module(utf8_to_utf16(alias));
     return 0;
 }
 void WindowsServices::initialize_module_tls(GuestMemory& memory,RuntimeModule& module) {
@@ -1136,6 +1144,9 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
         if(auto redirected=activation_module_path(memory,utf8_to_utf16(name)))
             return load_module(memory,std::move(*redirected),flags,created,search_directory,state,importer);
     if(auto handle=find_module(requested))return handle;
+    // 只有內建模組改用 System32 寫法；安裝程式寫進 SysWOW64 的實體 DLL 仍依要求的路徑讀取。
+    if(x86_)if(const auto alias=wow64_system_key(key);!alias.empty() && (builtin_module(name) || !detail::builtin_pe_bytes(name,true).empty()))
+        return load_module(memory,utf8_to_utf16(alias),flags,created,search_directory,state,importer);
     startup_profile::Scope measurement("module",key,true);
     // VC 的可再散發 DLL 支援 app-local 部署；以整個客體模組維持 C++ ABI，
     // 不將同一個 DLL 的物件、資料匯出與函式拆給兩個不同 provider。

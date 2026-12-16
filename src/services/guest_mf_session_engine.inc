@@ -201,6 +201,7 @@ class SessionEngine final : public ISessionEngine {
     MediaEventType awaited_{MEUnknown};
     DWORD pending_{}, finalizing_{};
     bool resume_{}, announced_{}, shutdown_{};
+    bool upcoming_{};   // 來源已預告下一段（MENewPresentation 已轉送），應用程式尚未排入對應的拓撲
     LONGLONG position_{};
     EngineEvents *listeners_[engine_listeners]{};
     Pipeline *queued_[engine_queued]{};
@@ -755,6 +756,7 @@ class SessionEngine final : public ISessionEngine {
             if (pipe_->nodes[n].type == MF_TOPOLOGY_OUTPUT_NODE) finished = finished && pipe_->nodes[n].done;
         if (!finished) return;
         if (queued_count_) { advance(); return; }
+        if (upcoming_) return;   // 等應用程式以 SetTopology 排入下一段，再決定接續或結束
         phase_ = Phase::Ended;
         clock_->Stop();
         post(MESessionTopologyStatus, S_OK, pipe_->topology.get(), topology_ended);
@@ -933,7 +935,7 @@ public:
             // 轉送給應用程式（值為下一段的呈現描述）。
             Ref<IMFPresentationDescriptor> descriptor;
             if (value.vt == VT_UNKNOWN && value.punkVal && SUCCEEDED(descriptor.query(value.punkVal)))
-                post(MENewPresentation, status, descriptor.get());
+                upcoming_ = true, post(MENewPresentation, status, descriptor.get());
             return;
         }
         const bool started = type == MESourceStarted || type == MESourceSeeked;
@@ -1029,11 +1031,15 @@ public:
             // CLEAR_CURRENT 不論載入成敗都清除排隊（宿主轉送時已同步清除它的排隊紀錄）。
             if (flags & MFSESSION_SETTOPOLOGY_CLEAR_CURRENT) clear_queue(true);
             post(MESessionTopologySet, hr, topology);
+            upcoming_ = false;
+            pump();
             return S_OK;
         }
+        upcoming_ = false;
         if (queue) {
             queued_[queued_count_++] = next;
             post(MESessionTopologySet, S_OK, next->topology.get());
+            pump();   // 目前拓撲可能已播完，正在等這一段
             return S_OK;
         }
         MFCLOCK_STATE state{};
@@ -1064,7 +1070,10 @@ public:
             return S_OK;
         }
         resume_ = phase_ == Phase::Paused && !has_position;
-        if (!resume_) flush_pipeline();
+        if (!resume_) {
+            flush_pipeline();
+            upcoming_ = false;
+        }
         position_ = has_position ? position : 0;
         const Phase previous = phase_;
         phase_ = Phase::Starting;

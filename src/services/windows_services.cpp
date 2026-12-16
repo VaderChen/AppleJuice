@@ -36,6 +36,7 @@
 #include <unistd.h>
 #include "x64arm/startup_profile.hpp"
 #include "parallel_mapping_lock.hpp"
+#include "service_thread_counts.hpp"
 #include "x64arm/shared_wake_deferral.hpp"
 #include "wasapi_interfaces.hpp"
 #include "x64arm/resource_usage.hpp"
@@ -242,7 +243,6 @@
 #include "x64arm/security_access.hpp"
 #include "windows_profile_security.hpp"
 #include "windows_processor_features.hpp"
-#include "windows_write_watch.hpp"
 #include "x64arm/system_performance.hpp"
 #include "x64arm/windows_version.hpp"
 #include <algorithm>
@@ -250,6 +250,7 @@
 #include <cctype>
 #include <bit>
 #include <atomic>
+#include <unordered_set>
 #include <cstdio>
 #include <unistd.h>
 #include <cstdlib>
@@ -405,7 +406,10 @@ void WindowsServices::dump_service_counts() {
         dump("coordinated",local);}
     {std::lock_guard lock(*worker_service_counts_mutex_);
         if(worker_service_sample_bits_)std::fprintf(out,"[service_counts] worker_sample_bits=%u\n",worker_service_sample_bits_);
-        dump(worker_service_sample_bits_?"worker_sample":"worker",worker_service_counts_,worker_service_sample_bits_!=0);}
+        dump(worker_service_sample_bits_?"worker_sample":"worker",worker_service_counts_,worker_service_sample_bits_!=0);
+        for(const auto& [key,item]:detail::worker_thread_service_counts()){const auto symbol=name(GuestAddress{key.second});
+            std::fprintf(out,"[service_counts]   thread=%u rip=0x%llx calls=%llu ns=%llu name=%.*s\n",key.first,static_cast<unsigned long long>(key.second),
+                static_cast<unsigned long long>(item[0]),static_cast<unsigned long long>(item[1]),static_cast<int>(symbol.size()),symbol.data());}}
     {const auto& s=detail::ParallelMappingLock::stats();
         {const auto& wait=local_graphics_wait();std::fprintf(out,"[service_counts] local_graphics_wait outside=%llu outside_ns=%llu inside=%llu inside_ns=%llu\n",
             static_cast<unsigned long long>(wait.outside),static_cast<unsigned long long>(wait.outside_ns),static_cast<unsigned long long>(wait.inside),static_cast<unsigned long long>(wait.inside_ns));}
@@ -414,16 +418,21 @@ void WindowsServices::dump_service_counts() {
             static_cast<unsigned long long>(s.reader_waits.load()),static_cast<unsigned long long>(s.reader_wait_ns.load()),static_cast<unsigned long long>(s.reader_yields.load()));
         // 位址含 ASLR 位移；附上主映像位移，離線以 atos -l <0x100000000+slide> 還原呼叫點。
         std::fprintf(out,"[service_counts] image_slide=%#llx\n",static_cast<unsigned long long>(_dyld_get_image_vmaddr_slide(0)));
-        for(const auto& site:detail::ParallelMappingLock::sites())if(const auto* address=site.address.load())
-            std::fprintf(out,"[service_counts] mapping_lock_site address=%p locks=%llu drain_ns=%llu hold_ns=%llu\n",address,
-                static_cast<unsigned long long>(site.locks.load()),static_cast<unsigned long long>(site.drain_ns.load()),static_cast<unsigned long long>(site.hold_ns.load()));
+        for(const auto& site:detail::ParallelMappingLock::sites())if(const auto* address=site.address.load(std::memory_order_acquire)){
+            char caller[24];std::snprintf(caller,sizeof caller,"%p",address);
+            std::fprintf(out,"[service_counts] mapping_lock_site address=%s locks=%llu drain_ns=%llu hold_ns=%llu blocked=%llu blocked_ns=%llu blocked_graphics=%llu blocked_graphics_ns=%llu\n",
+                site.text.load()?static_cast<const char*>(address):caller,
+                static_cast<unsigned long long>(site.locks.load()),static_cast<unsigned long long>(site.drain_ns.load()),static_cast<unsigned long long>(site.hold_ns.load()),
+                static_cast<unsigned long long>(site.blocked.load()),static_cast<unsigned long long>(site.blocked_ns.load()),
+                static_cast<unsigned long long>(site.blocked_graphics.load()),static_cast<unsigned long long>(site.blocked_graphics_ns.load()));}
         for(const auto& site:detail::ParallelMappingLock::reader_sites())if(const auto* address=site.address.load())
             std::fprintf(out,"[service_counts] mapping_reader_site address=%p waits=%llu wait_ns=%llu\n",address,
                 static_cast<unsigned long long>(site.locks.load()),static_cast<unsigned long long>(site.hold_ns.load()));}
     detail::stream_timing_dump(out);
     detail::worker_exception_dump(out);
-    std::fprintf(out,"[service_counts] resolve_waits calls=%llu skipped=%llu changed=%llu\n",static_cast<unsigned long long>(resolve_wait_stats_.calls),
-        static_cast<unsigned long long>(resolve_wait_stats_.skipped),static_cast<unsigned long long>(resolve_wait_stats_.changed));
+    std::fprintf(out,"[service_counts] resolve_waits calls=%llu skipped=%llu changed=%llu full=%llu state=%llu\n",static_cast<unsigned long long>(resolve_wait_stats_.calls),
+        static_cast<unsigned long long>(resolve_wait_stats_.skipped),static_cast<unsigned long long>(resolve_wait_stats_.changed),
+        static_cast<unsigned long long>(resolve_wait_stats_.full),static_cast<unsigned long long>(resolve_wait_stats_.state));
     if(out!=stderr){std::fclose(out);std::rename(path.c_str(),path.substr(0,path.size()-4).c_str());}
 }
 namespace detail {std::atomic<bool>& thread_busy_stop() noexcept;}
@@ -1189,13 +1198,15 @@ void WindowsServices::initialize(GuestMemory& memory, std::u16string_view comman
                 if(!routine.slot)continue;
                 const auto d3d12_list=routine.symbol.starts_with("D3D12List");
                 const auto d3d12_device=routine.symbol.starts_with("D3D12Device");
+                const auto d3d12_resource=routine.symbol.starts_with("D3D12Resource");
                 const bool crt_slow=routine.symbol=="_get_errno" || routine.symbol=="_get_doserrno" || routine.symbol.starts_with("_difftime");
                 const auto security_family=security_thread_family(routine.symbol);
-                const auto family=!security_family.empty()?security_family:kernel_identity::current(routine.symbol)?"ntoskrnl.exe":routine.symbol.ends_with("InterlockedCompareExchange64")?"internal-interlocked64":crt_slow?"crt":(d3d12_list || d3d12_device)?"internal-d3d12":routine.symbol.starts_with("Gdi")?"gdi32.dll":routine.symbol.starts_with("RtlRun")?"ntdll.dll":"kernel32.dll";
+                const auto family=!security_family.empty()?security_family:kernel_identity::current(routine.symbol)?"ntoskrnl.exe":routine.symbol.ends_with("InterlockedCompareExchange64")?"internal-interlocked64":crt_slow?"crt":(d3d12_list || d3d12_device || d3d12_resource)?"internal-d3d12":routine.symbol.starts_with("Gdi")?"gdi32.dll":routine.symbol.starts_with("RtlRun")?"ntdll.dll":"kernel32.dll";
                 const auto found=std::find_if(table.begin(),table.end(),[&](const auto& d){
                     if(d.family!=family)return false;
                     if(d3d12_list)return d.symbol.starts_with("List.") && d.symbol.substr(5)==routine.symbol.substr(9);
                     if(d3d12_device)return d.symbol.starts_with("Device.") && d.symbol.substr(7)==routine.symbol.substr(11);
+                    if(d3d12_resource)return d.symbol.starts_with("Resource.") && d.symbol.substr(9)==routine.symbol.substr(13);
                     return d.symbol==routine.symbol;
                 });
                 if(found==table.end() || routine.slot+width>code.size())throw std::logic_error("客體執行緒常式的原服務或慢路徑不存在");
@@ -4952,6 +4963,26 @@ const WindowsServiceDescriptor* runtime_stub_descriptor(GuestAddress stub_base,G
     if(address.value<begin || ((address.value-begin)&15U) || (address.value-begin)/16>=table.size())return nullptr;
     return &table[(address.value-begin)/16];
 }
+// 介面方法（internal-* 描述）的名稱剛好也是系統 API（例如 ID3D11FunctionLinkingGraph::GetLastError、ITfMessagePump::PeekMessageW）。
+// 只以名稱比對的快速路徑不適用，必須走方法自己的 provider。internal-nt-*／internal-native-* 是系統 API 的同義入口，維持原路徑。
+bool stub_method_shadows_system_api(GuestAddress stub_base,GuestAddress address) noexcept {
+    const auto* item=runtime_stub_descriptor(stub_base,address);
+    if(!item || !item->family.starts_with("internal-") || item->family.starts_with("internal-nt-") || item->family.starts_with("internal-native-"))return false;
+    const auto table=runtime_service_descriptors();
+    static const std::unique_ptr<std::atomic<std::uint8_t>[]> known(new std::atomic<std::uint8_t>[table.size()]());
+    auto& cell=known[static_cast<std::size_t>(item-table.data())];
+    if(const auto value=cell.load(std::memory_order_relaxed))return value==2;
+    static const auto names=[&] {
+        std::unordered_set<std::string_view> out;out.reserve(16384);
+        for(const auto& service:services)out.insert(service.name);
+        for(const auto& entry:table)
+            if(entry.family=="kernel32.dll" || entry.family=="user32.dll" || entry.family=="ntdll.dll" || entry.family=="gdi32.dll" || entry.family=="crt")out.insert(entry.symbol);
+        return out;
+    }();
+    const bool shadows=names.contains(item->symbol);
+    cell.store(shadows?2:1,std::memory_order_relaxed);
+    return shadows;
+}
 // 服務 stub（固定表與延伸描述表）的索引與名稱；不是 16 位元組對齊的 stub 時索引為 SIZE_MAX、名稱為空。與 name() 對 stub 的結果
 // 相同，但略過回呼、控制項與未解析匯入等範圍判斷（worker 服務入口每次呼叫都要查）。
 std::size_t stub_service_count() noexcept {return services.size()+runtime_service_descriptors().size();}
@@ -5873,9 +5904,17 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
     // 要啟動回呼時改丟 LocalServiceRefused；拒絕、例外或終止程序一律還原 GuestState 交回完整路徑重做。
     // 只查詢／建立執行緒 handle 的 NT 服務（保護層的輪詢：開啟執行緒 → 查詢 → 關閉，遊玩中每秒數千次）只改 handle 表、讀執行緒表，
     // 寫入限於呼叫者給的輸出與自己的堆疊／TEB，不配置、不釋放、不改保護：輸出不在寫入時複製頁時改取狀態寫鎖，圖形範圍的讀者
-    //（worker 上的 D3D12 錄製方法）不必等它排空。NtClose 可能釋放最後一個參考而動到映射，維持完整寫鎖。
+    //（worker 上的 D3D12 錄製方法）不必等它排空。關閉檔案、區段、程序、完成埠、權杖等可能釋放最後一個參考而動到映射，維持完整寫鎖；
+    // 未具名的本程序事件／號誌的建立與關閉、執行緒 handle 的關閉，以及 NtClose 被掛勾時 CloseHandle 的尾跳，只改宿主端表格與自己的堆疊，
+    // 同樣取狀態寫鎖（見 close_state_only 與 run_plain_local 的 state_only）。
     // X64ARM_LOCAL_PLAIN_STATE_WRITER=0 恢復一律完整寫鎖（對照用）。
     static const bool plain_state_writer=[] {const auto* value=std::getenv("X64ARM_LOCAL_PLAIN_STATE_WRITER");return !value || std::string_view(value)!="0";}();
+    const auto close_state_only=[&](std::uint64_t handle) noexcept -> bool {
+        if(!plain_state_writer || x86_ || files_.contains(handle))return false;
+        if(const auto object=runtime_.wait_objects.find(handle);object!=runtime_.wait_objects.end())
+            return (object->second.kind==WaitObject::Kind::Event || object->second.kind==WaitObject::Kind::Semaphore) && !object->second.shared_event && object->second.name.empty();
+        return runtime_.process_thread_handles.contains(handle);
+    };
     const auto plain_state_only=[&](std::string_view symbol,std::string_view family) noexcept -> bool {
         if(!plain_state_writer || x86_ || family!="ntdll.dll")return false;
         const auto shared_page=[&](std::uint64_t pointer,std::uint64_t size) noexcept -> bool {
@@ -5888,6 +5927,7 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
             }
         };
         if(symbol=="NtOpenThread" || symbol=="ZwOpenThread")return !shared_page(state.reg(Gpr::Rcx),8);
+        if(symbol=="NtClose" || symbol=="ZwClose")return close_state_only(state.reg(Gpr::Rcx));
         if(symbol=="NtQueryInformationThread" || symbol=="ZwQueryInformationThread"){
             const auto length=state.reg(Gpr::R9)&UINT64_C(0xffffffff);
             if(length>0x10000)return false;
@@ -5901,7 +5941,8 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
     // 原本另一次協調者往返、再取一次完整寫鎖（FH6 遊玩中每秒約 3,000 次）；接在同一次持鎖內完成。
     // 插樁框架與堆疊不符的情況留給原本的返回路徑。X64ARM_LOCAL_SYSCALL_RETURN_FOLD=0 關閉。
     static const bool fold_system_return=[] {const auto* value=std::getenv("X64ARM_LOCAL_SYSCALL_RETURN_FOLD");return !value || std::string_view(value)!="0";}();
-    const auto run_plain_local=[&](std::string_view symbol,std::string_view family,auto&& invoke)->bool{
+    // state_only：呼叫端已核對這次只改 handle／等待物件表、TEB 與自己的堆疊（見 plain_state_only），可用狀態寫鎖。
+    const auto run_plain_local=[&](std::string_view symbol,std::string_view family,auto&& invoke,bool state_only=false)->bool{
         // TEB 與 LastError 欄位依客體寬度（x86 只經由 internal-wasapi 進來，見下方 x86_local_wasapi）。
         const auto teb=x86_?state.fs_base:state.gs_base;
         const auto key=resident_context_key(state);const auto thread=threads_.items.find(key);
@@ -5944,7 +5985,8 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
         static const std::uint64_t lock_wait_threshold=[] {const auto* value=std::getenv("X64ARM_TRACE_LOCAL_LOCK_WAIT");
             return value?static_cast<std::uint64_t>(std::strtoull(value,nullptr,10))*1000U:UINT64_C(0);}();
         const auto lock_requested=lock_wait_threshold?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
-        const detail::ParallelMappingLock::StateWriter mapping_guard{detail::parallel_mapping_mutex(),!plain_state_only(symbol,family)};
+        const detail::ParallelMappingLock::SiteLabel site_label{symbol.data()};
+        const detail::ParallelMappingLock::StateWriter mapping_guard{detail::parallel_mapping_mutex(),!(state_only || plain_state_only(symbol,family))};
         struct LockReport {
             std::uint64_t threshold;std::string_view symbol;std::chrono::steady_clock::time_point requested,acquired;
             ~LockReport(){if(!threshold)return;const auto now=std::chrono::steady_clock::now();
@@ -6030,7 +6072,7 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
             const auto handle=state.reg(Gpr::Rcx);
             bool hooked=false;
             if(!x86_)try{hooked=native_file_entry(memory,"NtClose").second;}catch(const HostCallFault&){hooked=false;}catch(const MemoryFault&){hooked=false;}
-            if(hooked || local_close_eligible(handle))return run_plain_local(symbol,"kernel32.dll",[&]{return invoke_service(state,memory);});
+            if(hooked || local_close_eligible(handle))return run_plain_local(symbol,"kernel32.dll",[&]{return invoke_service(state,memory);},(hooked && plain_state_writer) || close_state_only(handle));
         }
     }
     const auto begin=stub_base_.value+services.size()*16;
@@ -6086,7 +6128,7 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
     // 鎖順序與 D3D11 本地路徑相同（映射 → 圖形）。電馭判客強制平行 60 秒約 45 萬次原本每次全停。X64ARM_LOCAL_D3D12=0 關閉。
     static const bool local_d3d12=[] {const auto* value=std::getenv("X64ARM_LOCAL_D3D12");return !value || std::string_view(value)!="0";}();
     if(local_d3d12 && !x86_ && descriptor.family=="internal-d3d12" && d3d12_local_service(descriptor.symbol)){
-        // 有 D3D12 提交執行緒時，本地方法除了用到 Metal 後端者（CreateSampler、CheckFeatureSupport）都不取圖形鎖：
+        // 有 D3D12 提交執行緒時，本地方法除了用到 Metal 後端者（CheckFeatureSupport）都不取圖形鎖（CreateSampler 只用自帶鎖的取樣器快取）：
         // 此處持獨占映射鎖已排除所有 worker 服務；唯一並行的提交執行緒只讀表格（延遲建立的 gpu／gpu_writes 在資源分段鎖內），
         // 不碰私有資料、fence、參照計數、交換鏈索引與等待物件。持鎖重播一次數毫秒，協調者在此等待會讓其他 worker 一起停
         //（電馭判客 Benchmark 的 Queue.GetPrivateData 與 Fence.Signal 每次 0.5～0.9 ms）。
@@ -6099,7 +6141,7 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
             symbol.ends_with("PipelineState") || symbol.starts_with("PipelineLibrary.Load");
         // 診斷（X64ARM_TRACE_LOCAL_D3D12_LOCKED=1，預設關閉）：本地方法一律取圖形鎖，用來判斷是否與提交執行緒重播競爭。
         static const bool force_locked=std::getenv("X64ARM_TRACE_LOCAL_D3D12_LOCKED")!=nullptr;
-        const bool unlocked=!force_locked && d3d12_submitter_ && !table_change && symbol!="Device.CreateSampler" && symbol!="Device.CheckFeatureSupport" &&
+        const bool unlocked=!force_locked && d3d12_submitter_ && !table_change && symbol!="Device.CheckFeatureSupport" &&
             symbol!="Resource.WriteToSubresource" && symbol!="Resource.ReadFromSubresource"; // 子資源存取用到 Metal 後端，與重播串行。
         // 鎖順序仍是映射 → 圖形，但不在持獨占映射鎖時等圖形鎖：提交執行緒重播可能持有數毫秒，等待期間全部 worker 的服務都停在讀鎖。
         // 取不到就放開映射鎖、等圖形鎖空出來再重取兩者；連續三次仍被搶先才照舊持映射鎖等待（避免飢餓）。
@@ -6107,7 +6149,12 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
         static const bool yield_mapping=[] {const auto* value=std::getenv("X64ARM_LOCAL_D3D12_LOCK_YIELD");return !value || std::string_view(value)!="0";}();
         std::unique_lock mapping_guard(detail::parallel_mapping_mutex(),std::defer_lock);
         std::unique_lock<GraphicsMutex> graphics_lock(graphics_mutex(),std::defer_lock);
-        for(unsigned attempt=0;;++attempt){
+        const detail::ParallelMappingLock::SiteLabel site_label{symbol.data()};
+        // 有提交執行緒時 Queue.Signal 只把工作排入佇列並解析等待，不改橋接層表格、映射與資源狀態：取狀態寫鎖，
+        // worker 上的錄製方法（圖形範圍讀者）不必停等。X64ARM_LOCAL_PLAIN_STATE_WRITER=0 一併恢復完整寫鎖。
+        std::optional<detail::ParallelMappingLock::StateWriter> state_guard;
+        if(plain_state_writer && unlocked && symbol=="Queue.Signal")state_guard.emplace(detail::parallel_mapping_mutex());
+        else for(unsigned attempt=0;;++attempt){
             mapping_guard.lock();
             if(unlocked || graphics_lock.try_lock())break;
             const bool held=!yield_mapping || attempt>=3;
@@ -6236,7 +6283,7 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
         const bool event=symbol=="CreateEventA" || symbol=="CreateEventW",event_ex=symbol=="CreateEventExA" || symbol=="CreateEventExW";
         const bool semaphore=symbol=="CreateSemaphoreA" || symbol=="CreateSemaphoreW" || symbol=="CreateSemaphoreExA" || symbol=="CreateSemaphoreExW";
         if(((event || semaphore) && !state.reg(Gpr::R9)) || (event_ex && !state.reg(Gpr::Rdx)))
-            return run_plain_local(symbol,descriptor.family,[&]{return invoke_runtime(state,memory,descriptor);});
+            return run_plain_local(symbol,descriptor.family,[&]{return invoke_runtime(state,memory,descriptor);},plain_state_writer);
     }
     // OpenGL 沒有 worker 版：遊戲執行緒在 worker slot 時每個 GL 呼叫原本都要全體靜止（MonoGame 每幀上千次，Stardew Valley 4 vCPU
     // 每秒約 5.8 萬次全停）。context 只由目前執行緒使用，服務只讀寫參數緩衝區與後端狀態，在協調者持獨占映射鎖本地執行；
@@ -6639,14 +6686,7 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
     static const bool local_nt_memory=[] {const auto* value=std::getenv("X64ARM_LOCAL_NT_MEMORY");return !value || std::string_view(value)!="0";}();
     const bool nt_memory=local_nt_memory && descriptor.family=="ntdll.dll" &&
         (descriptor.symbol=="NtQueryVirtualMemory" || descriptor.symbol=="NtReadVirtualMemory") && current_process_handle(state.reg(Gpr::Rcx));
-    // ResetWriteWatch／NtResetWriteWatch（本程序）只清除寫入記錄並收窄頁面權限，與本地 VirtualProtect 相同：其他 worker 在權限生效前完成的
-    // 寫入排在重設之前。GetWriteWatch 附重設旗標時，收集與重新武裝之間的寫入會遺失，仍走全停。FH6 每秒約 26 次，每次原本結束整個平行批次。
-    // 尚未完成驗收（對應的核心修改未建置、write_watch_parallel Smoke 未執行）：暫時預設關閉，X64ARM_LOCAL_WRITE_WATCH=1 開啟。
-    static const bool local_write_watch=[] {const auto* value=std::getenv("X64ARM_LOCAL_WRITE_WATCH");return value && std::string_view(value)=="1";}();
-    const bool nt_write_watch=local_write_watch && descriptor.family=="ntdll.dll" &&
-        (descriptor.symbol=="NtResetWriteWatch" || descriptor.symbol=="ZwResetWriteWatch") && current_process_handle(state.reg(Gpr::Rcx));
-    const bool write_watch=nt_write_watch || (local_write_watch && descriptor.family=="kernel32.dll" && descriptor.symbol=="ResetWriteWatch");
-    if(!local_mapping || (!nt_memory && !write_watch && (descriptor.family!="kernel32.dll" || mapping==detail::ResidentMappingService::None)))return false;
+    if(!local_mapping || (!nt_memory && (descriptor.family!="kernel32.dll" || mapping==detail::ResidentMappingService::None)))return false;
     if(!nt_memory && (extended || allocation2) && !(allocation2 && !state.reg(Gpr::Rcx)) &&
        !current_process_handle(state.reg(Gpr::Rcx)))return false;
     // 先排空 worker 服務，再暫借身分；Restore 必須先於 mapping_guard 解構，
@@ -6663,13 +6703,8 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
     threads_.current=key;last_error_=entry_error;
     entry_runtime_profile::Scope duration(entry_runtime_profile::Kind::Service,state.rip.value,symbol);
     refresh_guard_table(memory);
-    if(write_watch){
-        const WindowsCall call(state,memory,descriptor);const unsigned first=nt_write_watch?1U:0U;
-        const auto error=detail::reset_write_watch_request(runtime_,memory,call(first),call(first+1),user_address_limit());
-        // NT 版本只回狀態碼、不動 last error；kernel32 版本失敗時回非零並設定 last error。
-        if(error && !nt_write_watch)last_error_=error;
-        call.return_to(state,!error?0U:nt_write_watch?0xc000000dU:UINT32_MAX);
-    }else if(invoke_process_memory(state,memory,descriptor))throw std::logic_error("虛擬記憶體服務意外終止客體");
+    const auto result=invoke_process_memory(state,memory,descriptor);
+    if(result)throw std::logic_error("虛擬記憶體服務意外終止客體");
     if(last_error_!=entry_error)memory.store(GuestAddress{state.gs_base+0x68},32,last_error_);
     refresh_guard_table(memory);
     ++state.tsc;state.rep_compare={};
@@ -6734,7 +6769,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_boundary(GuestState& state,
         static const bool narrow=[] {const auto* value=std::getenv("X64ARM_BOUNDARY_NARROW");return !value || std::string_view(value)!="0";}();
         if(narrow && trace_services_.empty() && !service_counts_enabled_ && !detail::parallel_mapping_mutex().writer_waiting()){
             const auto symbol=name(state.rip);
-            if(symbol=="GetLastError" || symbol=="SetLastError" || symbol=="??Bid@locale@std@@QAEIXZ" || symbol=="??Bid@locale@std@@QEAA_KXZ"){
+            if((symbol=="GetLastError" || symbol=="SetLastError" || symbol=="??Bid@locale@std@@QAEIXZ" || symbol=="??Bid@locale@std@@QEAA_KXZ") &&
+               !detail::stub_method_shadows_system_api(stub_base_,state.rip)){
                 ResidentServiceProgress progress=ResidentServiceProgress::Coordinator;
                 if(invoke_parallel_service_impl(state,memory,progress))return std::nullopt;
             }

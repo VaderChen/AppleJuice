@@ -335,6 +335,10 @@ inline const GlIntegerColor* gl_integer_color(MTLPixelFormat format){
     for(const auto& item:gl_integer_colors)if(item.format==format && item.components==item.storage_components)return &item;
     return nullptr;
 }
+inline bool gl_snorm_color(MTLPixelFormat format){
+    return format==MTLPixelFormatR8Snorm || format==MTLPixelFormatRG8Snorm || format==MTLPixelFormatRGBA8Snorm ||
+        format==MTLPixelFormatR16Snorm || format==MTLPixelFormatRG16Snorm || format==MTLPixelFormatRGBA16Snorm;
+}
 inline bool gl_float_color(MTLPixelFormat format){
     switch(format){
     case MTLPixelFormatR16Float:case MTLPixelFormatRG16Float:case MTLPixelFormatRGBA16Float:

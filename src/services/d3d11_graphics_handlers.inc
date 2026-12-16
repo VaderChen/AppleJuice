@@ -834,7 +834,7 @@
                     fence->fence_value=value;
                     std::erase_if(fence->fence_events,[&](const auto& item){if(item.first>fence->fence_value)return false;
                         if(const auto event=runtime_.wait_objects.find(item.second);event!=runtime_.wait_objects.end())event->second.set_signal(true);return true;});
-                });
+                },true,true);
             }
         }else if(symbol=="DiscardResource" || symbol=="DiscardView" || symbol=="DiscardView1"){
             // 捨棄只允許內容變為未定義；保留原內容同樣符合語義（D3D11_OPTIONS 回報 DiscardAPIsSeenByDriver=FALSE）。

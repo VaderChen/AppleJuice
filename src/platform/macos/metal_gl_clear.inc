@@ -48,7 +48,9 @@ void MetalGl::gl_clear_framebuffer(unsigned framebuffer,unsigned mask,unsigned f
 
 void MetalGl::gl_clear_surface(MTLRenderPassAttachmentDescriptor* target,unsigned buffer,unsigned type,unsigned color_mask,
                                const std::array<std::uint32_t,4>& color,double depth,unsigned stencil,MTLScissorRect clip,
-                               const std::shared_ptr<GpuMemoryReservation>& lease,unsigned layers,unsigned stencil_mask){
+                               const std::shared_ptr<GpuMemoryReservation>& lease,unsigned layers,unsigned stencil_mask,
+                               std::span<const MTLScissorRect> more){
+    // more：同一個 pass 內除 clip 外另外要清除的剪裁範圍（D3D12 的清除矩形清單）。
     const auto texture=target.texture;
     const auto width=std::max(1U,static_cast<unsigned>(texture.width>>target.level));
     const auto height=std::max(1U,static_cast<unsigned>(texture.height>>target.level));
@@ -57,7 +59,8 @@ void MetalGl::gl_clear_surface(MTLRenderPassAttachmentDescriptor* target,unsigne
     if(color_plane && type!=(integer?(integer->signed_values?0x1404U:0x1405U):0x1406U))return;
     // 清除色依附件的表示法轉換，與片段著色的色彩箝位分開。
     auto color_words=color;
-    if(color_plane && !integer && !gl_float_color(texture.pixelFormat))
+    // 有號正規化附件的範圍是 -1～1，由附件格式自行箝位。
+    if(color_plane && !integer && !gl_float_color(texture.pixelFormat) && !gl_snorm_color(texture.pixelFormat))
         color_words=std::bit_cast<std::array<std::uint32_t,4>>(clamp_rgba(std::bit_cast<Vec>(color)));
     const bool full_write=clip.width==width && clip.height==height &&
         (color_plane?color_mask==15 && !integer:depth_plane || stencil_mask==255);
@@ -66,7 +69,7 @@ void MetalGl::gl_clear_surface(MTLRenderPassAttachmentDescriptor* target,unsigne
         for(unsigned layer=0;layer<layers;++layer){
             if(texture.textureType==MTLTextureType3D)target.depthPlane=layer;
             else target.slice=layer;
-            gl_clear_surface(target,buffer,type,color_mask,color,depth,stencil,clip,lease,1,stencil_mask);
+            gl_clear_surface(target,buffer,type,color_mask,color,depth,stencil,clip,lease,1,stencil_mask,more);
         }
         return;
     }
@@ -140,4 +143,5 @@ void MetalGl::gl_clear_surface(MTLRenderPassAttachmentDescriptor* target,unsigne
     }
     [encoder setScissorRect:clip];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    for(const auto& rect:more){[encoder setScissorRect:rect];[encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];}
 }

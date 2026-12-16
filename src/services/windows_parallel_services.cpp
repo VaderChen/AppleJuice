@@ -36,6 +36,7 @@
 #include "windows_crt_character.hpp"
 #include "crt_output_format_guest.hpp"
 #include "parallel_mapping_lock.hpp"
+#include "service_thread_counts.hpp"
 #include "msvcp_stream_abi.hpp"
 #include "x64arm/gpu_memory.hpp"
 #include "windows_display_identity.hpp"
@@ -136,7 +137,8 @@ const ResidentHeap* WindowsServices::borrow_resident_heap(GuestMemory& memory) n
 #ifdef X64ARM_HOST_SERVICES_CLOCK_RECIPE
 bool d3d11_stream_resident_scalar(std::size_t runtime_index) noexcept; // windows_d3d11.cpp
 extern thread_local bool d3d11_resident_request_pending; // windows_d3d11.cpp（d3d11_command_stream.inc）
-namespace detail {const WindowsServiceDescriptor* runtime_stub_descriptor(GuestAddress stub_base,GuestAddress address) noexcept;}
+namespace detail {const WindowsServiceDescriptor* runtime_stub_descriptor(GuestAddress stub_base,GuestAddress address) noexcept;
+bool stub_method_shadows_system_api(GuestAddress stub_base,GuestAddress address) noexcept;}
 ResidentClockRecipe WindowsServices::resident_clock_recipe(GuestAddress address) const noexcept {
     if(!initialized_ || !runtime_.host_clock || !trace_services_.empty() || startup_profile::enabled())
         return ResidentClockRecipe::None;
@@ -1086,6 +1088,8 @@ bool WindowsServices::parallel_service_static(GuestAddress address) const noexce
         (!x86_ && (crt_fp_status_worker_service(*runtime) || crt_scan_worker_service(*runtime))) || (x86_ && crt_x87_worker_service(*runtime)) ||
         (!x86_ && (crt_random_worker_service(*runtime) || crt_split_worker_service(*runtime) ||
                                                        crt_file_worker_service(*runtime)))))return true;
+    // 以下只以名稱判斷：與系統 API 同名的介面方法交回自己的 provider。
+    if(detail::stub_method_shadows_system_api(stub_base_,address))return false;
     const auto symbol=name(address);
     if(x86_){
         static const bool win32=[] {const auto* value=std::getenv("X64ARM_X86_PARALLEL_SERVICES");return !value || std::string_view(value)!="0";}();
@@ -1511,6 +1515,11 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
         return valid?static_cast<std::uint64_t>(stamp.tv_sec)*1000000000U+static_cast<std::uint64_t>(stamp.tv_nsec):0;
     };
     bool measure=service_counts_enabled_;
+    // 診斷（X64ARM_SERVICE_COUNTS_THREADS=1，另需 X64ARM_SERVICE_COUNTS）：worker 服務再依客體執行緒編號（TEB ClientId）分開累計，
+    // 用來排出關鍵路徑（例如送出繪圖命令的執行緒）上各服務的成本。
+    std::uint32_t count_thread=0;
+    if(measure && !x86_ && detail::service_counts_by_thread())
+        try{count_thread=static_cast<std::uint32_t>(memory.load(GuestAddress{state.gs_base+0x48},32));}catch(const std::exception&){}
     const auto sample_bits=measure?worker_service_sample_bits_:0U;
     if(measure && sample_bits){
         // 取高位避免固定每 N 次抽樣與客體重複的 API 順序產生同相位。
@@ -1527,7 +1536,7 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
     const auto d3d12_scope_symbol=[](std::string_view symbol) noexcept {
         if(symbol.starts_with("List.") || symbol.ends_with(".AddRef") || symbol=="Resource.Map" || symbol=="Resource.Unmap")return true;
         for(const std::string_view name:{"Device.CopyDescriptors","Device.CopyDescriptorsSimple","Device.CreateConstantBufferView",
-                "Device.CreateShaderResourceView","Device.CreateUnorderedAccessView","Device.CreateRenderTargetView","Device.CreateDepthStencilView",
+                "Device.CreateShaderResourceView","Device.CreateUnorderedAccessView","Device.CreateRenderTargetView","Device.CreateDepthStencilView","Device.CreateSampler",
                 "Resource.GetDesc","DescriptorHeap.GetDesc","DescriptorHeap.GetCPUDescriptorHandleForHeapStart","DescriptorHeap.GetGPUDescriptorHandleForHeapStart",
                 "Device.GetResourceAllocationInfo","Resource.GetGPUVirtualAddress","Device.GetDescriptorHandleIncrementSize"})
             if(symbol==name)return true;
@@ -1549,6 +1558,7 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
     struct CountScope {
         WindowsServices& self;std::uint64_t rip;Clock::time_point start,before_mapping;
         std::uint64_t cpu_start;decltype(cpu_time)& cpu_time_now;
+        std::uint32_t thread;
         bool accepted{true};
         ~CountScope(){if(!accepted || start==Clock::time_point{})return;
             const auto ns=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count());
@@ -1558,8 +1568,9 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
             std::lock_guard lock(*self.worker_service_counts_mutex_);auto& c=self.worker_service_counts_[rip];
             ++c.calls;c.ns+=ns;c.mapping_wait_ns+=lock_ns;
             if(cpu_end>=cpu_start)c.cpu_ns+=cpu_end-cpu_start;
+            if(thread){auto& item=detail::worker_thread_service_counts()[{thread,rip}];++item[0];item[1]+=ns;}
         }
-    } count_scope{*this,state.rip.value,{},before_mapping,0,cpu_time};
+    } count_scope{*this,state.rip.value,{},before_mapping,0,cpu_time,count_thread};
     // 診斷統計使用自己的互斥鎖，等統計時不佔用映射讀鎖。
     std::shared_lock mapping_guard(detail::parallel_mapping_mutex());
     if(measure){count_scope.start=Clock::now();if(sample_bits)count_scope.cpu_start=cpu_time();}
@@ -1676,7 +1687,8 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
         // 4 個 worker 同時錄製時圖形鎖競爭讓每次呼叫約 3～6 µs。X64ARM_D3D12_RECORD_UNLOCKED=0 恢復全部取鎖。
         static const bool record_unlocked=[] {const auto* value=std::getenv("X64ARM_D3D12_RECORD_UNLOCKED");return !value || std::string_view(value)!="0";}();
         const auto symbol=d3d12->symbol;
-        // 描述元建立／複製（取樣器除外：要建 Metal 物件）同樣免圖形鎖：D3D12 規定為 free-threaded、應用程式不並行寫同一描述元，
+        // 描述元建立／複製同樣免圖形鎖（取樣器只查自帶鎖的快取或呼叫執行緒安全的 newSamplerState，不碰編碼狀態；
+        // 取鎖時要等提交執行緒整段重播）：D3D12 規定為 free-threaded、應用程式不並行寫同一描述元，
         // 共用的鏡像待更新標記以無鎖點陣設定（電馭判客 Benchmark 每秒約 8 萬次 CopyDescriptors，取全域圖形鎖時每次約 2.8 µs）。
         const bool descriptor_transfer=symbol=="Device.CopyDescriptors" || symbol=="Device.CopyDescriptorsSimple" || symbol=="Device.CreateConstantBufferView";
         if(descriptor_transfer && record_unlocked){
@@ -1695,7 +1707,8 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
             }
         }
         const bool descriptor_write=descriptor_transfer ||
-            symbol=="Device.CreateShaderResourceView" || symbol=="Device.CreateUnorderedAccessView" || symbol=="Device.CreateRenderTargetView" || symbol=="Device.CreateDepthStencilView";
+            symbol=="Device.CreateShaderResourceView" || symbol=="Device.CreateUnorderedAccessView" || symbol=="Device.CreateRenderTargetView" || symbol=="Device.CreateDepthStencilView" ||
+            symbol=="Device.CreateSampler";
         // Allocator.Reset 不改動共享狀態，同樣免鎖：
         // 取鎖時每次平均 38 µs（等其他持鎖服務）。
         // AddRef／不歸零的 Release 以原子操作改計數，同樣免鎖。

@@ -1202,7 +1202,7 @@ bool metal_copy_buffer_texture_eligible(const GraphicsView& texture,const Graphi
     const std::uint64_t length=b->buffer.length;
     return offset<=length && bytes<=length-offset;
 }
-bool MetalGl::graphics_copy_buffer_texture(const GraphicsView& texture,const GraphicsView& buffer,std::uint64_t offset,std::uint32_t row,std::uint32_t image,std::array<std::uint32_t,6> box,bool to_texture){@autoreleasepool{
+bool MetalGl::graphics_copy_buffer_texture(const GraphicsView& texture,const GraphicsView& buffer,std::uint64_t offset,std::uint32_t row,std::uint32_t image,std::array<std::uint32_t,6> box,bool to_texture){@autoreleasepool{settle_clears(texture.resource.get());
     if(!metal_copy_buffer_texture_eligible(texture,buffer,offset,row,image,box))return false;
     auto& t=metal_resource(texture.resource);auto& b=metal_resource(buffer.resource);
     const auto depth=box[5]-box[2];
@@ -1215,7 +1215,7 @@ bool MetalGl::graphics_copy_buffer_texture(const GraphicsView& texture,const Gra
                    toBuffer:b.buffer destinationOffset:static_cast<NSUInteger>(offset) destinationBytesPerRow:row destinationBytesPerImage:per_image];b.gpu_written=true;note_gpu_buffer_write(b);b.constant_bytes_valid=false;}
     scope.end();graphics_pending_.push_back(texture.resource);graphics_pending_.push_back(buffer.resource);return true;
 }}
-void MetalGl::graphics_copy(const GraphicsView& dst,const GraphicsView& src,std::array<std::uint32_t,3> origin,std::array<std::uint32_t,6> box){@autoreleasepool{
+void MetalGl::graphics_copy(const GraphicsView& dst,const GraphicsView& src,std::array<std::uint32_t,3> origin,std::array<std::uint32_t,6> box){@autoreleasepool{settle_clears(dst.resource.get());settle_clears(src.resource.get());
     graphics_trace_copy(dst,src);
     auto& d=metal_resource(dst.resource);auto& s=metal_resource(src.resource);
     // D3D12 平面式深度模板的單一平面複製（深度平面 32 位元浮點、stencil 平面 8 位元）：Metal 的紋理間 blit 會一起搬兩個平面，
@@ -1337,7 +1337,7 @@ void MetalGl::graphics_copy(const GraphicsView& dst,const GraphicsView& src,std:
     else if(d.texture && s.texture){note_gpu_buffer_write(d);if(!box[3]){box[3]=std::max(1U,s.desc.width>>src.level);box[4]=std::max(1U,s.desc.height>>src.level);box[5]=std::max(1U,s.desc.depth>>src.level);}for(unsigned i=0;i<3;++i)if(box[i]>=box[i+3])throw std::invalid_argument("紋理複製區域不合法");auto source_texture=s.texture;if(source_texture.pixelFormat!=d.texture.pixelFormat){source_texture=[source_texture newTextureViewWithPixelFormat:d.texture.pixelFormat];if(!source_texture)throw std::invalid_argument("Metal 不能建立同格式家族的複製 view");}[e copyFromTexture:source_texture sourceSlice:src.slice sourceLevel:src.level sourceOrigin:MTLOriginMake(box[0],box[1],box[2]) sourceSize:MTLSizeMake(box[3]-box[0],box[4]-box[1],box[5]-box[2]) toTexture:d.texture destinationSlice:dst.slice destinationLevel:dst.level destinationOrigin:MTLOriginMake(origin[0],origin[1],origin[2])];}
     else throw std::invalid_argument("資源複製類型不符");e_scope.end();graphics_pending_.push_back(dst.resource);graphics_pending_.push_back(src.resource);
 }}
-void MetalGl::graphics_resolve(const GraphicsView& dst,const GraphicsView& src,std::uint32_t format){@autoreleasepool{
+void MetalGl::graphics_resolve(const GraphicsView& dst,const GraphicsView& src,std::uint32_t format){@autoreleasepool{settle_clears(dst.resource.get());settle_clears(src.resource.get());
     auto& d=metal_resource(dst.resource);auto& s=metal_resource(src.resource);
     if(!d.texture || !s.texture || d.desc.dimension!=3 || s.desc.dimension!=3 || d.desc.samples!=1 || s.desc.samples<=1 ||
        dst.level>=d.desc.levels || src.level>=s.desc.levels || dst.slice>=d.desc.layers || src.slice>=s.desc.layers ||
@@ -1365,6 +1365,8 @@ void MetalGl::encode_clear(id<MTLTexture> texture,unsigned layer,bool volume,con
 // 單層目標的清除先記下（pending_clears_），由下一個附加同一目標的 render pass 以 load action 完成，省去獨立清除 pass 的
 // encoder 建立與 GPU 載入／寫回（電馭判客每幀約 45 次）。X64ARM_METAL_DEFER_CLEAR=0 恢復立即編碼。
 void MetalGl::graphics_clear(const GraphicsView& v,std::array<float,4> color,std::uint32_t flags){@autoreleasepool{
+    static const bool track=[] {const auto* text=std::getenv("X64ARM_METAL_CLEAR_TRACK");return !text || std::string_view(text)!="0";}();
+    const bool tracked=track && (flags&graphics_clear_tracked)!=0;flags&=~graphics_clear_tracked;
     const auto target=metal_render_target(v);note_gpu_write(v.resource);
     static const bool defer=[] {const auto* text=std::getenv("X64ARM_METAL_DEFER_CLEAR");return !text || std::string_view(text)!="0";}();
     if(defer && target.layers==1){
@@ -1372,17 +1374,54 @@ void MetalGl::graphics_clear(const GraphicsView& v,std::array<float,4> color,std
         const unsigned plane=target.volume?target.depth_start:0U;
         // 同一附件尚未用掉的清除：新的涵蓋舊的面向就直接取代，否則先補編碼舊的（維持先後）。
         for(auto it=pending_clears_.begin();it!=pending_clears_.end();){
-            if(it->texture!=target.texture || it->plane!=plane){++it;continue;}
-            if(!flags || (it->flags&~flags)==0){it=pending_clears_.erase(it);continue;}
-            encode_clear(it->texture,it->plane,it->volume,it->values,it->flags);graphics_pending_.push_back(it->resource);++clears_encoded_;it=pending_clears_.erase(it);
+            if(it->texture!=target.texture || it->plane!=plane){
+                // 同一子資源經另一個 view（例如 sRGB 與 UNORM）清除：先補做舊的，之後只剩最後一次清除。
+                if(it->plane!=plane || !it->overlaps(v)){++it;continue;}
+            }else if(!flags || (it->flags&~flags)==0){it=pending_clears_.erase(it);continue;}
+            trace_clear("k",*it,"replaced");encode_clear(it->texture,it->plane,it->volume,it->values,it->flags);graphics_pending_.push_back(it->resource);++clears_encoded_;it=pending_clears_.erase(it);
         }
         const auto& desc=v.resource->desc;
-        pending_clears_.push_back({v.resource,target.texture,plane,std::max(1U,desc.width>>v.level),std::max(1U,desc.height>>v.level),target.volume,color,flags});
+        pending_clears_.push_back({v.resource,target.texture,plane,std::max(1U,desc.width>>v.level),std::max(1U,desc.height>>v.level),target.volume,color,flags,tracked,v.level,v.slice});
+        trace_clear("K",pending_clears_.back());
         return;
     }
-    begin_commands(true,"clear");
+    settle_clears(v.resource.get());begin_commands(true,"clear");
     for(unsigned slice=0;slice<target.layers;++slice)encode_clear(target.texture,target.volume?target.depth_start+slice:slice,target.volume,color,flags);
     graphics_pending_.push_back(v.resource);++clears_encoded_;
+}}
+// D3D12 清除矩形：沿用 OpenGL 的剪裁清除管線（load 既有內容、以全螢幕三角形寫入各矩形）。有矩形涵蓋整個子資源時就是一般清除。
+void MetalGl::graphics_clear_rects(const GraphicsView& v,std::array<float,4> color,std::uint32_t flags,std::span<const std::array<std::int32_t,4>> rects){@autoreleasepool{
+    const auto& desc=v.resource->desc;const auto width=std::max(1U,desc.width>>v.level),height=std::max(1U,desc.height>>v.level);
+    std::vector<MTLScissorRect> clips;clips.reserve(rects.size());
+    for(const auto& r:rects){
+        const auto x=static_cast<std::uint32_t>(std::clamp<std::int64_t>(r[0],0,width)),y=static_cast<std::uint32_t>(std::clamp<std::int64_t>(r[1],0,height));
+        const auto right=static_cast<std::uint32_t>(std::clamp<std::int64_t>(r[2],0,width)),bottom=static_cast<std::uint32_t>(std::clamp<std::int64_t>(r[3],0,height));
+        if(x>=right || y>=bottom)continue;
+        if(!x && !y && right==width && bottom==height){graphics_clear(v,color,flags);return;}
+        clips.push_back({x,y,right-x,bottom-y});
+    }
+    if(clips.empty())return;
+    settle_clears(v.resource.get());flags&=~graphics_clear_tracked;
+    const auto target=metal_render_target(v);const auto more=std::span<const MTLScissorRect>(clips).subspan(1);
+    const auto planes=[&](MTLRenderPassAttachmentDescriptor* attachment,unsigned buffer,unsigned type,const std::array<std::uint32_t,4>& words){
+        for(unsigned layer=0;layer<target.layers;++layer){
+            attachment.texture=target.texture;attachment.level=0;if(target.volume)attachment.depthPlane=target.depth_start+layer;else attachment.slice=layer;
+            gl_clear_surface(attachment,buffer,type,15,words,color[0],static_cast<unsigned>(color[1]),clips.front(),{},1,255,more);
+        }
+    };
+    if(!flags){
+        // 整數格式：D3D12 把浮點清除值轉成整數，不做正規化。
+        std::array<std::uint32_t,4> words{};unsigned type=0x1406;
+        if(const auto* integer=gl_integer_color(target.texture.pixelFormat)){
+            type=integer->signed_values?0x1404U:0x1405U;
+            for(unsigned i=0;i<4;++i)words[i]=integer->signed_values?static_cast<std::uint32_t>(static_cast<std::int32_t>(std::clamp<double>(color[i],INT32_MIN,INT32_MAX))):static_cast<std::uint32_t>(std::clamp<double>(color[i],0,UINT32_MAX));
+        }else words=std::bit_cast<std::array<std::uint32_t,4>>(color);
+        planes([MTLRenderPassColorAttachmentDescriptor new],0x1800,type,words);
+    }else{
+        if(flags&1)planes([MTLRenderPassDepthAttachmentDescriptor new],0x1801,0x1406,{});
+        if((flags&2) && target.texture.pixelFormat==MTLPixelFormatDepth32Float_Stencil8)planes([MTLRenderPassStencilAttachmentDescriptor new],0x1802,0x1406,{});
+    }
+    note_gpu_write(v.resource);graphics_pending_.push_back(v.resource);++clears_encoded_;
 }}
 // 綁定影子（見 BindShadow）：X64ARM_METAL_BIND_SHADOW=0 關閉，供同一執行檔對照。
 static bool metal_bind_shadow(){static const bool value=[] {const auto* text=std::getenv("X64ARM_METAL_BIND_SHADOW");return !text || std::string_view(text)!="0";}();return value;}
@@ -1444,7 +1483,7 @@ void MetalGl::graphics_bind(id<MTLRenderCommandEncoder> render,id<MTLComputeComm
                 if((typed.type!=1 && typed.type!=5) || typed.native_slot>=limit)continue;
                 const std::span<const GraphicsView> views=typed.type==5?std::span<const GraphicsView>(stage.unordered):std::span<const GraphicsView>(stage.resources);if(typed.slot>=views.size() || !views[typed.slot].resource)continue;
                 if(!metal_resource(views[typed.slot].resource).buffer)continue;
-                std::uint64_t meta=0;metal_buffer_texture(views[typed.slot],true,&meta);
+                std::uint64_t meta=0;metal_buffer_texture(views[typed.slot],true,&meta,true);
                 ranges[typed.native_slot]={static_cast<std::uint32_t>(meta),static_cast<std::uint32_t>(meta>>32)};
             }
             set_bytes(ranges.data(),limit*sizeof(ranges[0]),b.native_slot);continue;
@@ -1507,7 +1546,7 @@ void MetalGl::graphics_bind(id<MTLRenderCommandEncoder> render,id<MTLComputeComm
         const bool typed_view=typed_ranges && textured && *resource && metal_resource(*resource).buffer;
         if(!typed_view && e && e->generation==bind_generation_ && e->source==resource->get() && *e==bind_key(resource->get(),offset,textured?&v:nullptr,ranged)){++binds_skipped_;continue;}
         id<MTLBuffer> buffer=nil;id<MTLTexture> texture=nil;if(*resource){auto& native=metal_resource(*resource);buffer=native.buffer;texture=native.texture?metal_shader_texture(v):nil;graphics_pending_.push_back(*resource);}
-        if(textured){if(buffer){std::uint64_t typed_meta=0;texture=metal_buffer_texture(v,ranged,typed_view?&typed_meta:nullptr);}
+        if(textured){if(buffer){std::uint64_t typed_meta=0;texture=metal_buffer_texture(v,ranged,typed_view?&typed_meta:nullptr,typed_view);}
             if(static const char* const trace=std::getenv("X64ARM_TRACE_TEXTURE_BIND_TYPES");trace && compute && texture){
                 char key[17];std::snprintf(key,sizeof key,"%016llx",static_cast<unsigned long long>(dynamic_cast<const MetalShader&>(*stage.shader).content_key));
                 if(std::string_view(trace)=="1" || std::string_view(trace)=="*" || std::string_view(trace).find(key)!=std::string_view::npos)
@@ -2288,7 +2327,7 @@ void MetalGl::graphics_draw(const GraphicsDraw& original){@autoreleasepool{
     std::string pass_break_detail;
     if(metal_pass_trace() && open_render_){
         if(!coalesce)pass_break_detail=draw_uav_count?"uncoalesced_uav_read":"uncoalesced";
-        else if(!pending_clears_.empty())pass_break_detail="pending_clear";
+        else if(clears_due())pass_break_detail="pending_clear";
         else if(!compatible()){
             pass_break_detail="key";
             if(pass_key.size()!=open_render_key_.size())pass_break_detail+="_size";
@@ -2305,7 +2344,7 @@ void MetalGl::graphics_draw(const GraphicsDraw& original){@autoreleasepool{
         }
     }
     if(pass_break_detail.empty())pass_break_detail=open_render_?"reuse":"none";
-    id<MTLRenderCommandEncoder> enc=nil;const bool reused=coalesce && open_render_ && pending_clears_.empty() && compatible() && !uav_hazard();
+    id<MTLRenderCommandEncoder> enc=nil;const bool reused=coalesce && open_render_ && !clears_due() && compatible() && !uav_hazard();
     if(reused){enc=open_render_;++coalesced_draws_;}
     else{
         // 診斷分類：附件相同、只有遮蔽查詢可見度緩衝（pass_key[39]）不同而換 encoder 的次數另記。
@@ -2329,7 +2368,12 @@ void MetalGl::graphics_draw(const GraphicsDraw& original){@autoreleasepool{
                     folded=true;
                 }
             }
-            if(folded){++clears_folded_;it=pending_clears_.erase(it);}else ++it;
+            if(folded){trace_clear("f",*it);++clears_folded_;it=pending_clears_.erase(it);}else ++it;
+        }
+        // 追蹤中的清除沒能併入、但這次附加了同一子資源（尺寸不同、分層 pass 等）：必須在這個 pass 之前補做。
+        for(auto& clear:pending_clears_)if(clear.tracked){
+            if(clear.overlaps(d.depth))clear.tracked=false;
+            for(const auto& target:d.targets)if(clear.overlaps(target))clear.tracked=false;
         }
         begin_commands(true,why);auto pass_descriptor=pass.make();
         if(const auto base=profile_reserve(false)){auto attachment=pass_descriptor.sampleBufferAttachments[0];attachment.sampleBuffer=profile_buffer_;
@@ -2566,7 +2610,7 @@ void MetalGl::graphics_dispatch(const GraphicsStage& stage,std::array<std::uint3
         for(unsigned i=0;i<stage.resources.size() && i<8;++i)remember("t",i,stage.resources[i]);
         for(unsigned i=0;i<stage.constants.size() && i<2;++i)if(stage.constants[i]){auto& native=metal_resource(stage.constants[i]);if(native.buffer)note.bindings.push_back({"c"+std::to_string(i),native.buffer,stage.constant_offsets[i],64,0});}
     }[e setComputePipelineState:shader.compute];graphics_bind(nil,e,stage,false);[e dispatchThreadgroups:MTLSizeMake(groups[0],groups[1],groups[2]) threadsPerThreadgroup:MTLSizeMake(shader.threads[0],shader.threads[1],shader.threads[2])];if(stage.statistics)stage.statistics->cs_invocations+=std::uint64_t{groups[0]}*groups[1]*groups[2]*shader.threads[0]*shader.threads[1]*shader.threads[2];graphics_trace_dispatch(stage,groups,{},0);if(metal_dispatch_sync())flush(true,"dispatch_sync");else if(metal_dispatch_commit())flush(false,"dispatch_commit");else ++pending_;batch_commit();}}
-void MetalGl::graphics_mips(const GraphicsView& v){@autoreleasepool{begin_commands(true,"mips");auto e=[commands_ blitCommandEncoder];MetalEncoderScope e_scope{e};if(metal_labels()){auto t=metal_texture(v);e.label=[NSString stringWithFormat:@"mips %ux%u levels%u fmt%u",static_cast<unsigned>(t.width),static_cast<unsigned>(t.height),static_cast<unsigned>(t.mipmapLevelCount),static_cast<unsigned>(t.pixelFormat)];hang_note(e.label.UTF8String);}[e generateMipmapsForTexture:metal_texture(v)];e_scope.end();graphics_pending_.push_back(v.resource);}}
+void MetalGl::graphics_mips(const GraphicsView& v){@autoreleasepool{settle_clears(v.resource.get());begin_commands(true,"mips");auto e=[commands_ blitCommandEncoder];MetalEncoderScope e_scope{e};if(metal_labels()){auto t=metal_texture(v);e.label=[NSString stringWithFormat:@"mips %ux%u levels%u fmt%u",static_cast<unsigned>(t.width),static_cast<unsigned>(t.height),static_cast<unsigned>(t.mipmapLevelCount),static_cast<unsigned>(t.pixelFormat)];hang_note(e.label.UTF8String);}[e generateMipmapsForTexture:metal_texture(v)];e_scope.end();graphics_pending_.push_back(v.resource);}}
 void MetalGl::graphics_handoff(NativeGraphics& consumer,const GraphicsView& view){@autoreleasepool{
     // 命令執行緒代理：先清空其佇列，再交接給底層後端。
     NativeGraphics* target=&consumer;

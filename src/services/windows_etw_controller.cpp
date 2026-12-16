@@ -82,7 +82,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_etw_controller(GuestState& 
             const auto found=etw_sessions_.find(handle);const auto core=runtime_.traces.session(handle);if(found==etw_sessions_.end() || !core || !core->active)return finish(6);
             etw::Guid id{};memory.read(GuestAddress{guid},id);
             // 控制工作階段沿用建立時的權限（TRACELOG_CREATE_REALTIME／ONDISK）；啟用或停用提供者另需提供者 GUID 的 TRACELOG_GUID_ENABLE。
-            if(!etw_session_access(found->second,(core->options.realtime?0x20U:0U)|(core->options.file?0x40U:0U)) || !etw_guid_access(id,0x80U))return finish(5);
+            // 提供者權限只限制跨程序的工作階段：本程序的私有記錄器（PRIVATE_IN_PROC）只收自己程序的事件，擁有者一律可以啟用。
+            if(!etw_session_access(found->second,(core->options.realtime?0x20U:0U)|(core->options.file?0x40U:0U)) ||
+               (!found->second.private_logger && !etw_guid_access(id,0x80U)))return finish(5);
             if(code==1 && std::find(found->second.disallowed.begin(),found->second.disallowed.end(),id)!=found->second.disallowed.end())return finish(5);
             if(code==1 && core->bindings.contains(id) && std::none_of(runtime_.event_providers.begin(),runtime_.event_providers.end(),[&](const auto& item){return item.second.id==id;}))return finish(1);
             const auto previous=runtime_.traces.notification_ids();const auto status=runtime_.traces.enable(handle,id,code,std::move(config));if(status!=etw::Status::Success)return finish(etw::win_error(status));

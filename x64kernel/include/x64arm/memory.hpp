@@ -365,6 +365,14 @@ public:
         static thread_local ExecutionAccess* current_;
     };
     void observe_execution(GuestAddress,std::size_t) const;
+    // 監看模式的直接 MMU：尚未進入工作集的頁在原生視窗內不可存取，產碼不必逐次查觸頁表。
+    // native_watch_touch 由 MMU 故障處理器在產碼的存取點呼叫：屬於首次觸頁且已記錄、開啟時回傳 true，原指令直接重試；
+    // 其他故障回傳 false，走原本的精確恢復。identity 只在真正產生紀錄時查詢客體執行緒的公開識別。
+    using WatchThreadIdentity=std::uint64_t(*)(const void*) noexcept;
+    bool native_watch_direct() const noexcept;
+    bool native_watch_touch(std::uintptr_t host,bool writing,GuestAddress pc,WatchThreadIdentity identity,const void* context) const noexcept;
+    // 宿主執行緒直接使用原生視窗位址前呼叫：與其他宿主服務相同，只更新 residency，不捏造客體 PC。
+    void native_watch_host_access(GuestAddress address,std::size_t size) const;
 
 private:
     // 保持原有 64-byte 熱描述；頁證明另外配置，不改變 Region 步長。
@@ -479,6 +487,8 @@ private:
     // 低 native_mmu_window 的每個 4 KiB 頁一 byte；AOT 只讀，初次觸頁沿既有精確出口發布。
     std::uint8_t* working_set_watch_table_{};
     void observe_memory(GuestAddress,std::size_t) const;
+    void open_native_withheld(GuestAddress,std::size_t) const;
+    const std::uint8_t* withheld_table() const noexcept;
     void forget_working_set_range(GuestAddress,std::size_t) const;
     void copy_working_set_watch(const GuestMemory&);
     bool working_set_native_ready(GuestAddress,std::size_t) const noexcept;

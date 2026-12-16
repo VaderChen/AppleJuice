@@ -69,9 +69,13 @@ public:
     void graphics_clear(const GraphicsView& view,std::array<float,4> color,std::uint32_t flags) override {
         post([this,view,color,flags]{inner_->graphics_clear(view,color,flags);});
     }
+    void graphics_clear_rects(const GraphicsView& view,std::array<float,4> color,std::uint32_t flags,std::span<const std::array<std::int32_t,4>> rects) override {
+        post([this,view,color,flags,list=std::vector(rects.begin(),rects.end())]{inner_->graphics_clear_rects(view,color,flags,list);});
+    }
     void graphics_mips(const GraphicsView& view) override {post([this,view]{inner_->graphics_mips(view);});}
     void graphics_uav_barrier() override {post([this]{inner_->graphics_uav_barrier();});}
     void graphics_transition_barrier() override {post([this]{inner_->graphics_transition_barrier();});}
+    void graphics_clear_barrier(const std::shared_ptr<GraphicsResource>& resource) override {post([this,resource]{inner_->graphics_clear_barrier(resource);});}
     void graphics_draw(const GraphicsDraw& draw) override {
         auto copy=std::make_shared<const GraphicsDraw>(draw);post([this,copy]{inner_->graphics_draw(*copy);});
     }

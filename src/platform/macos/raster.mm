@@ -10,6 +10,7 @@
 #include "resource_usage.hpp"
 #include "gui_timing.hpp"
 #include <cmath>
+#import "metal_hud.hpp"
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
 #include "x64arm/raster_surface.hpp"
@@ -241,7 +242,7 @@ public:
             if(!pixels.empty()){if(pixels.size()!=initial.size())throw std::invalid_argument("Metal surface 像素數量不符");std::transform(pixels.begin(),pixels.end(),initial.begin(),[](auto c){return bgra(c)|0xff000000U;});}
             [texture_ replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:initial.data() bytesPerRow:static_cast<NSUInteger>(w)*4];
         }
-        if(view){NSView* host=(__bridge NSView*)view;host.wantsLayer=YES;layer_=[CAMetalLayer layer];layer_.device=device_->device;layer_.pixelFormat=MTLPixelFormatBGRA8Unorm;layer_.framebufferOnly=NO;
+        if(view){NSView* host=(__bridge NSView*)view;host.wantsLayer=YES;layer_=[CAMetalLayer layer];layer_.device=device_->device;layer_.pixelFormat=MTLPixelFormatBGRA8Unorm;layer_.framebufferOnly=NO;metal_hud_register(layer_);
             auto color_space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);layer_.colorspace=color_space;CGColorSpaceRelease(color_space);
             layer_.drawableSize=CGSizeMake(w,h);presentation_view_=[[X64ArmRasterView alloc] initWithFrame:host.bounds];
             presentation_view_.identifier=@"x64arm-raster-presentation";

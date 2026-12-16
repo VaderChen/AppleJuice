@@ -34,7 +34,7 @@ const auto object_shutdown=[&](const std::shared_ptr<Object>& target){
     if(target->capture)source_stop(target);target->input.reset();discard_codec_jobs(target);target->decoder.reset();target->frames.clear();target->encoder.reset();target->packets.clear();
     for(const auto p:target->events)release(p);target->events.clear();release(target->callback);release(target->state);target->callback=0;
     // MediaSource／MediaStream 的互持引用只在 Shutdown 後解除。
-    if(target->kind==mf::Source && target->state && bridge.objects.contains(target->state)){auto stream=entry(target->state).object;const auto source=stream->parent;stream->parent=0;stream->closed=true;release(source);}target->state=0;
+    target->state=0;
     if(target->kind==mf::Source){auto streams=std::move(target->media_streams);target->media_streams.clear();for(const auto p:streams){auto stream=object(p,mf::MediaStream);const auto source=stream->parent;stream->parent=0;stream->closed=true;release(source);release(p);}}
 };
 close_source=[&](const std::shared_ptr<Object>& source){if(!source->closed)object_shutdown(source);};

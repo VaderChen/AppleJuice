@@ -356,6 +356,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_file_close(GuestState& entr
         }
     }
     const auto handle=frame(0);
+    // 協調者本地模式在取鎖前已核對掛勾或 handle 種類；掛勾在取鎖前被還原時（客體寫入不受映射鎖排除）這裡要重新核對，
+    // 不收的種類在副作用之前交回完整路徑。
+    if(local_plain_service_ && service.family!="internal-nt-file" && !local_close_eligible(handle))throw LocalServiceRefused{};
     const auto error=close_handle_now(memory,handle);
     if(!error)co_return close_kernel_device(state,memory,handle);
     if(*error)last_error_=*error;

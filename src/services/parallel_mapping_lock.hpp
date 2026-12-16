@@ -23,8 +23,16 @@ public:
     struct Stats {std::atomic<std::uint64_t> writer_locks{},writer_drain_ns{},writer_hold_ns{},reader_waits{},reader_wait_ns{},reader_yields{};};
     // 依取得點（lock／unlock 的返回位址）分列獨占鎖的次數、排空與持有時間，找出哪個協調者路徑讓 worker 的讀鎖等待隨 vCPU 數上升。
     // 固定 32 格、線性探查；只由持鎖者寫入（寫者互斥），dump 時為非同步取樣。位址以 atos 對回函式。
-    struct Site {std::atomic<const void*> address{};std::atomic<std::uint64_t> locks{},drain_ns{},hold_ns{};};
-    static std::array<Site,32>& sites() noexcept {static std::array<Site,32> value;return value;}
+    // 協調者本地服務以 SiteLabel 標上服務名稱時改依名稱分列（text 為真，address 指向名稱）。
+    // blocked／blocked_graphics：一般／圖形範圍的讀者開始等待時，正由這個取得點擋住的次數與等待時間（找出誰擋住繪圖執行緒）。
+    struct Site {std::atomic<const void*> address{};std::atomic<std::uint64_t> locks{},drain_ns{},hold_ns{};
+        std::atomic<bool> text{};std::atomic<std::uint64_t> blocked{},blocked_ns{},blocked_graphics{},blocked_graphics_ns{};};
+    static std::array<Site,96>& sites() noexcept {static std::array<Site,96> value;return value;}
+    struct SiteLabel {
+        const char* previous;explicit SiteLabel(const char* name) noexcept:previous(label_){if(timing())label_=name;}
+        ~SiteLabel(){label_=previous;}
+        SiteLabel(const SiteLabel&)=delete;SiteLabel& operator=(const SiteLabel&)=delete;
+    };
     static std::array<Site,32>& reader_sites() noexcept {static std::array<Site,32> value;return value;}
     static Stats& stats() noexcept {static Stats value;return value;}
     static bool timing() noexcept {static const bool value=[] {const auto* text=std::getenv("X64ARM_SERVICE_COUNTS");return text && *text;}();return value;}
@@ -79,11 +87,14 @@ private:
                 count.fetch_sub(1,std::memory_order_release);
             }
             const auto started=timing()?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+            Site* const holder=timing()?holder_.load(std::memory_order_relaxed):nullptr;
             unsigned spins=0;std::uint64_t since=0;
             for(;blocked();++spins)if(!spin(spins,since)){if(sleep_readers())sleep_while(blocked);else std::this_thread::yield();}
             if(timing()){auto& s=stats();s.reader_waits.fetch_add(1,std::memory_order_relaxed);
                 const auto waited=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-started).count());
                 s.reader_wait_ns.fetch_add(waited,std::memory_order_relaxed);
+                if(holder){(graphics_held_?holder->blocked_graphics:holder->blocked).fetch_add(1,std::memory_order_relaxed);
+                    (graphics_held_?holder->blocked_graphics_ns:holder->blocked_ns).fetch_add(waited,std::memory_order_relaxed);}
                 if(spins>=256)s.reader_yields.fetch_add(spins-255,std::memory_order_relaxed);
                 // 讀者等待依呼叫者分列（lock_shared 內嵌後為其所在函式的返回位址）：分辨是哪一類讀者被寫者擋住。
                 const void* caller=__builtin_return_address(0);
@@ -132,6 +143,15 @@ private:
     void acquire(const void* caller,Domain domain) noexcept {
         const auto started=timing()?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
         writers_.lock();exclusive_=true;
+        if(timing()){
+            const void* const key=label_?static_cast<const void*>(label_):caller;site_=nullptr;
+            for(auto& site:sites()){
+                const auto* address=site.address.load(std::memory_order_relaxed);
+                if(!address){site.text.store(label_!=nullptr,std::memory_order_relaxed);site.address.store(key,std::memory_order_release);address=key;}
+                if(address==key){site_=&site;break;}
+            }
+            holder_.store(site_,std::memory_order_relaxed);
+        }
         (domain==Domain::Full?writer_:domain==Domain::State?state_writer_:dispatch_writer_).store(1,std::memory_order_seq_cst);
         std::uint64_t since=0;
         // 先關門再讀登記表。此後才領到槽的讀者，公告後必定看見寫者或其釋放。共用的末槽永遠檢查。
@@ -144,12 +164,7 @@ private:
         if(timing()){hold_started_=std::chrono::steady_clock::now();
             const auto drain=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(hold_started_-started).count());
             stats().writer_drain_ns.fetch_add(drain,std::memory_order_relaxed);
-            site_=nullptr;
-            for(auto& site:sites()){
-                const auto* address=site.address.load(std::memory_order_relaxed);
-                if(!address){site.address.store(caller,std::memory_order_relaxed);address=caller;}
-                if(address==caller){site_=&site;site.locks.fetch_add(1,std::memory_order_relaxed);site.drain_ns.fetch_add(drain,std::memory_order_relaxed);break;}
-            }
+            if(site_){site_->locks.fetch_add(1,std::memory_order_relaxed);site_->drain_ns.fetch_add(drain,std::memory_order_relaxed);}
         }
     }
     void release(std::atomic<std::uint32_t>& flag) noexcept {
@@ -231,10 +246,12 @@ private:
     alignas(128) std::atomic<std::uint64_t> release_seq_{};
     std::chrono::steady_clock::time_point hold_started_{}; // 只由持鎖者讀寫
     Site* site_{}; // 只由持鎖者讀寫
+    std::atomic<Site*> holder_{}; // 統計：目前（或最近一次）寫者的取得點
     std::mutex writers_;
     // 只有單一實例（parallel_mapping_mutex），巢狀深度以執行緒區域變數記錄即可。
     static inline thread_local unsigned depth_{};
     static inline thread_local bool exclusive_{};
+    static inline thread_local const char* label_{};
     static inline thread_local bool graphics_scope_{},graphics_held_{};
 };
 // worker 服務入口持有的映射共用鎖（其他路徑為空）：D3D11 繪製前置路徑通過資格後可提早放開，之後不再碰客體記憶體。

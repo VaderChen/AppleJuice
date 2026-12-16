@@ -396,7 +396,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3drm(GuestState& state,Gue
         d3drm::Hooks hooks;
         hooks.allocate=[this,&m](std::uint64_t size){const auto p=allocate_heap(m,std::max<std::uint64_t>(size,1));if(p)m.fill(GuestAddress{p},0,static_cast<std::size_t>(std::max<std::uint64_t>(size,1)));return p;};
         hooks.release=[this,&gs,&m](std::uint64_t p){if(p)(void)free_heap(m,p,gs);};
-        hooks.resolve=[this](std::string_view family,std::string_view symbol){return resolve(family,symbol).value;};
+        // 介面家族名稱含大寫（internal-d3drm-IDirect3DRM…），resolve() 會先轉成小寫而找不到：先以原名取服務入口。
+        hooks.resolve=[this](std::string_view family,std::string_view symbol){const auto stub=host_service_stub(family,symbol);return stub.value?stub.value:resolve(family,symbol).value;};
         hooks.service=[this,&gs,&m](std::string_view family,std::string_view symbol,std::vector<std::uint64_t> args){
             return nested_service(gs,m,family,symbol,std::span<const std::uint64_t>(args.data(),args.size()));};
         hooks.ansi=[&m](std::uint64_t p,std::size_t limit){return read_ansi(m,p,limit);};

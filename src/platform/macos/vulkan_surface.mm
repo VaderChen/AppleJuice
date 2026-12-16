@@ -2,6 +2,7 @@
 #include "gui_timing.hpp"
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
+#import "metal_hud.hpp"
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
 #include <algorithm>
@@ -49,7 +50,7 @@ public:
         if(window.view && !NSThread.isMainThread)throw std::runtime_error("Vulkan 視窗層必須在主執行緒建立");
         layer_=[X64ARMVulkanTimedLayer layer];layer_.device=MTLCreateSystemDefaultDevice();
         if(!layer_.device)throw std::runtime_error("Vulkan 視窗層沒有可用 Metal 裝置");
-        layer_.pixelFormat=MTLPixelFormatBGRA8Unorm;layer_.framebufferOnly=NO;
+        layer_.pixelFormat=MTLPixelFormatBGRA8Unorm;layer_.framebufferOnly=NO;metal_hud_register(layer_);
         view_=(__bridge NSView*)window.view;
         if(view_){
             previous_=view_.layer;wanted_=view_.wantsLayer;

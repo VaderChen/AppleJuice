@@ -77,8 +77,9 @@ std::string key(std::u16string& name) {
            name.find(u"\\\\",13)!=name.npos || name.find(u'\0')!=name.npos)return {};
         for(auto& c:name)c=static_cast<char16_t>(u_tolower(c));
     }else{
-        for(auto& c:name)if(c>=u'A' && c<=u'Z')c+=u'a'-u'A';
-        if(name.size()>256 || !name.starts_with(u"\\\\.\\pipe\\") || name.size()==9 || name.find(u'\\',9)!=name.npos || name.find(u'/')!=name.npos)return {};
+        // \\.\ 路徑的 / 先正規化成 \；管道名稱本身可含 \（例如系統的 Winsock2\CatalogChangeListener-…），管道檔案系統視為名稱的一部分。
+        for(auto& c:name){if(c>=u'A' && c<=u'Z')c+=u'a'-u'A';else if(c==u'/')c=u'\\';}
+        if(name.size()>256 || !name.starts_with(u"\\\\.\\pipe\\") || name.size()==9 || name.back()==u'\\' || name.find(u'\0')!=name.npos)return {};
     }
     std::uint64_t hash=14695981039346656037ULL;
     for(auto c:name)hash=(hash^c)*1099511628211ULL;

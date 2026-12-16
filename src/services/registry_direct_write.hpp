@@ -9,11 +9,12 @@
 
 namespace x64arm::registry_direct {
 inline std::u16string folded(std::u16string_view text){std::u16string out(text);for(auto& c:out)if(c>=u'A' && c<=u'Z')c=static_cast<char16_t>(c+32);return out;}
+// display_names 只存最後一段名稱（列舉子機碼與 NtQueryKey 直接取用），不是整段路徑。
 inline void ensure_key(RegistryState& registry,const std::u16string& display,std::uint64_t now){
     const auto canonical=folded(display);
     for(std::size_t at=0;;){
         const auto next=canonical.find(u'\\',at);const auto prefix=canonical.substr(0,next);
-        if(registry.keys.try_emplace(prefix).second){registry.display_names[prefix]=display.substr(0,next);registry.modified_times[prefix]=now;}
+        if(registry.keys.try_emplace(prefix).second){registry.display_names[prefix]=display.substr(at,next==display.npos?next:next-at);registry.modified_times[prefix]=now;}
         if(next==canonical.npos)break;at=next+1;
     }
 }

@@ -217,7 +217,10 @@ RegistryTransaction::RegistryTransaction(RegistryState& state,const std::filesys
         RegistryState loaded;const auto count=reader.number(4);if(count>4096)throw std::runtime_error("登錄索引過多");
         for(std::uint64_t i=0;i<count;++i){
             const auto key_path=reader.text();if(key_path.empty() || key_path[0]>6 || key_path[0]==4 || loaded.keys.contains(key_path))throw std::runtime_error("無效登錄索引");
-            loaded.display_names[key_path]=reader.text();loaded.modified_times[key_path]=reader.number(8);auto& values=loaded.keys[key_path];const auto value_count=reader.number(4);
+            auto shown=reader.text();
+            // 機碼名稱不含反斜線；舊版曾把整段路徑存成顯示名稱，讀入時還原為最後一段。
+            if(const auto slash=shown.rfind(u'\\');slash!=shown.npos)shown.erase(0,slash+1);
+            loaded.display_names[key_path]=std::move(shown);loaded.modified_times[key_path]=reader.number(8);auto& values=loaded.keys[key_path];const auto value_count=reader.number(4);
             if(value_count>4096-loaded.values)throw std::runtime_error("登錄值過多");loaded.values+=value_count;
             for(std::uint64_t j=0;j<value_count;++j){const auto original=reader.text();auto name=original;for(auto& c:name)if(c>=u'A' && c<=u'Z')c=static_cast<char16_t>(c+32);if(values.contains(name))throw std::runtime_error("重複登錄值");RegistryValue value;if(original!=name)value.display_name=original;value.type=static_cast<std::uint32_t>(reader.number(4));const auto size=reader.number(4);
                 if(size>16U*1024U*1024U-loaded.bytes || size>data.size()-reader.offset)throw std::runtime_error("登錄值超過範圍");loaded.bytes+=size;

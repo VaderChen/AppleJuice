@@ -45,11 +45,16 @@ constexpr std::uint32_t pointer_error=0x80004003U,invalid=0x80070057U,no_interfa
     not_initialized=0x88890001U,already_initialized=0x88890002U,not_stopped=0x88890005U,
     too_large=0x88890006U,out_of_order=0x88890007U,unsupported_format=0x88890008U,
     invalid_size=0x88890009U,operation_pending=0x8889000bU,exclusive_denied=0x8889000eU;
+// 共用模式可接受的 AUDCLNT_STREAMFLAGS_*／AUDCLNT_SESSIONFLAGS_*：事件驅動、不保存音量、調整取樣率、轉換品質、工作階段顯示與自動轉換格式。
+// 取樣率與格式一律由 Core Audio 轉換器完成，品質旗標不需另外處理；工作階段旗標只影響混音器介面的顯示。
+// 跨程序工作階段（0x10000）與回錄（0x20000）沒有對應的實作，維持拒絕。
+constexpr std::uint32_t event_callback=0x00040000U,rate_adjust=0x00100000U,
+    supported_stream_flags=event_callback|0x00080000U|rate_adjust|0x08000000U|0x10000000U|0x20000000U|0x40000000U|0x80000000U;
 constexpr Guid unknown{0,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
 constexpr Guid factory_iid{1,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
 constexpr Guid float_format{3,0,0,0,0,0,0x10,0,0x80,0,0,0xaa,0,0x38,0x9b,0x71};
 enum Kind:unsigned {Enumerator,Collection,Device,Endpoint,Properties,Client,Render,Clock,Volume,SessionControl,Client2,Activation,Factory,SimpleVolume,
-    SpatialClient,FormatEnumerator,SpatialStream,SpatialObject};
+    SpatialClient,FormatEnumerator,SpatialStream,SpatialObject,ClockAdjustment};
 constexpr Guid interfaces[]{
     {0xd2,0x64,0x56,0xa9,0x14,0x96,0x35,0x4f,0xa7,0x46,0xde,0x8d,0xb6,0x36,0x17,0xe6},
     {0xbe,0xa1,0xd7,0x0b,0x1a,0x7a,0xdb,0x44,0x83,0x97,0xcc,0x53,0x92,0x38,0x7b,0x5e},
@@ -67,7 +72,8 @@ constexpr Guid interfaces[]{
     {0x66,0xe0,0xf8,0xbb,0xaa,0xaa,0xbe,0x49,0x9a,0x4d,0xfd,0x2a,0x85,0x8e,0xa2,0x7f},  // ISpatialAudioClient
     {0x58,0xa8,0xda,0xdc,0x5a,0x89,0x22,0x4a,0xa5,0xeb,0x67,0xbd,0xa5,0x06,0x09,0x6d},  // IAudioFormatEnumerator
     {0x73,0xf4,0xb5,0xba,0x23,0xb4,0x7b,0x47,0x85,0xf5,0xb5,0xa3,0x32,0xa0,0x41,0x53},  // ISpatialAudioObjectRenderStream
-    {0x67,0x89,0xe2,0xdd,0x1b,0x52,0xe5,0x46,0x8f,0x00,0xbd,0x6f,0x2b,0xc8,0xab,0x1d}}; // ISpatialAudioObject
+    {0x67,0x89,0xe2,0xdd,0x1b,0x52,0xe5,0x46,0x8f,0x00,0xbd,0x6f,0x2b,0xc8,0xab,0x1d},  // ISpatialAudioObject
+    {0xa0,0xc0,0xe4,0xf6,0xd9,0x46,0xb8,0x4f,0xbe,0x21,0x57,0xa3,0xef,0x2b,0x62,0x6c}}; // IAudioClockAdjustment
 // 衍生介面的基底：ISpatialAudioObjectRenderStreamBase／ISpatialAudioObjectBase 與衍生介面共用同一個 vtable 前段。
 constexpr Guid spatial_stream_base{0x03,0xf4,0xaa,0xfe,0xd8,0xc1,0x0d,0x45,0xaa,0x05,0xe0,0xcc,0xee,0x75,0x02,0xa8};
 constexpr Guid spatial_object_base{0xf2,0xb8,0xe0,0xcc,0x4d,0x8d,0xfb,0x4e,0xa8,0xcf,0x3d,0x6e,0xcf,0x1c,0x30,0xe0};
@@ -94,8 +100,9 @@ constexpr Method format_enumerator[]={{"SF_GetCount",2},{"SF_GetFormat",3,0,2}};
 constexpr Method spatial_stream[]={{"SS_GetAvailableDynamicObjectCount",2},{"SS_GetService",3},{"SS_Start",1},{"SS_Stop",1},{"SS_Reset",1},
     {"SS_BeginUpdatingAudioObjects",3},{"SS_EndUpdatingAudioObjects",1},{"SS_ActivateSpatialAudioObject",3,0,2}};
 constexpr Method spatial_object[]={{"SO_GetBuffer",3},{"SO_SetEndOfStream",2,0,2},{"SO_IsActive",2},{"SO_GetAudioObjectType",2},{"SO_SetPosition",4},{"SO_SetVolume",2}};
+constexpr Method clock_adjustment[]={{"CA_SetSampleRate",2}};
 std::span<const Method> methods(Kind k){switch(k){case Enumerator:return enumerator;case Collection:return collection;case Device:return device;case Endpoint:return endpoint;case Properties:return properties;case Client:return client;case Client2:return client2;case Activation:return activation;case Render:return render;case Clock:return clock_methods;case Volume:return volume;case SessionControl:return session_control;case Factory:return factory;case SimpleVolume:return simple_volume;
-    case SpatialClient:return spatial_client;case FormatEnumerator:return format_enumerator;case SpatialStream:return spatial_stream;case SpatialObject:return spatial_object;}return {};}
+    case SpatialClient:return spatial_client;case FormatEnumerator:return format_enumerator;case SpatialStream:return spatial_stream;case SpatialObject:return spatial_object;case ClockAdjustment:return clock_adjustment;}return {};}
 // 輸出串流的物件種類（輪詢事件節奏、等待判斷只處理一次）。
 constexpr bool stream_owner(Kind k){return k==Client || k==SpatialStream;}
 // 舊版固定 ID；WinMM 的 DRV_QUERYFUNCTIONINSTANCEID 仍回傳它，視為系統預設播放端點的別名。
@@ -313,7 +320,7 @@ std::span<const WindowsServiceDescriptor> wasapi_service_descriptors(){
         std::vector<WindowsServiceDescriptor> result{{"mmdevapi.dll","DllRegisterServer",0},{"mmdevapi.dll","DllUnregisterServer",0},
             {"mmdevapi.dll","DllGetClassObject",3},{"mmdevapi.dll","DllCanUnloadNow",0},{"mmdevapi.dll","ActivateAudioInterfaceAsync",5},{"audioses.dll","DllGetClassObject",3},{"audioses.dll","DllCanUnloadNow",0},{"internal-wasapi","ActivateWorker",1},{"internal-wasapi","ActivateReady",1}};
         for(const auto& m:common)result.push_back({"internal-wasapi",m.name,m.args,m.wide,0,m.narrow});
-        for(unsigned k=0;k<=SpatialObject;++k)for(const auto& m:methods(static_cast<Kind>(k)))result.push_back({"internal-wasapi",m.name,m.args,m.wide,0,m.narrow});
+        for(unsigned k=0;k<=ClockAdjustment;++k)for(const auto& m:methods(static_cast<Kind>(k)))result.push_back({"internal-wasapi",m.name,m.args,m.wide,0,m.narrow});
         return result;
     }();return table;
 }
@@ -872,7 +879,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
                     if(arg(3))out(3);if(d(1)>1)result=invalid;else if(d(1))result=exclusive_denied;else if(!arg(3))throw PointerError{};else if(!format(arg(2))){put(arg(3),allocation(mix()),bits);result=1;}
                 }else if(name=="A_Initialize"){
                     if(s.initialized)result=already_initialized;else if(d(1)>1)result=invalid;else if(d(1))result=exclusive_denied;
-                    else if((d(2)&~0x800c0000U) || static_cast<std::int64_t>(arg(4))<0 || static_cast<std::int64_t>(arg(3))<0)result=invalid;
+                    else if((d(2)&~supported_stream_flags) || static_cast<std::int64_t>(arg(4))<0 || static_cast<std::int64_t>(arg(3))<0)result=invalid;
                     // 共用模式由音訊引擎週期驅動：hnsPeriodicity 可為 0 或不小於引擎週期（GetDevicePeriod 回報的
                     // 10 ms；FMOD 等函式庫會原樣傳回），較短週期只在獨佔模式有效。
                     else if(arg(4) && arg(4)<100000)result=0x88890020U;
@@ -923,8 +930,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
                 else if(name=="A_Reset"){if(s.started)result=not_stopped;else if(s.locked)result=operation_pending;else {pcm.pcm.clear();pcm.cursor=0;s.clock_frames=s.event_origin_frames=s.event_periods=0;}}
                 else if(name=="A_GetService"){
                     out(2);const auto iid=guid(arg(1));Kind service_kind=Factory;
-                    for(Kind k:{Render,Clock,Volume,SessionControl,SimpleVolume})if(iid==interfaces[k])service_kind=k;
-                    if(service_kind==Factory)result=no_interface;
+                    for(Kind k:{Render,Clock,Volume,SessionControl,SimpleVolume,ClockAdjustment})if(iid==interfaces[k])service_kind=k;
+                    // 取樣率調整只提供給以 RATEADJUST 初始化的串流。
+                    if(service_kind==Factory || (service_kind==ClockAdjustment && !(s.flags&rate_adjust)))result=no_interface;
                     else if(service_kind==SessionControl || service_kind==SimpleVolume){
                         auto control=std::make_shared<Object>();control->canonical=service_kind;control->session=s.session;
                         const auto p=create(control,service_kind);if(service_kind==SessionControl)++s.session->controls;put(arg(2),p,bits);
@@ -980,6 +988,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
                 }else if(name=="C_GetFrequency")put(arg(1),s.spatial?s.format.rate:wasapi_mix_rate(),64); // 端點時鐘頻率即混音取樣率；空間音訊串流以 48 kHz 物件格式計
                 else if(name=="C_GetPosition"){check(arg(1),8);if(arg(2))check(arg(2),8);put(arg(1),s.clock_frames,64);if(arg(2))put(arg(2),runtime_.clock_ticks,64);}
                 else if(name=="C_GetCharacteristics")put(arg(1),0);
+                else if(name=="CA_SetSampleRate"){
+                    // 與 DirectSound SetFrequency 共用同一個播放頻率欄位：輸出取樣率不變，來源依新頻率取用。
+                    const auto rate=float_arg(1);if(!std::isfinite(rate) || rate<1000 || rate>384000)result=invalid;else pcm.frequency=static_cast<unsigned>(std::lround(rate));
+                }
                 else if(name=="V_GetChannelCount")put(arg(1),s.format.channels);
                 else if(name=="V_GetChannelVolume"){check(arg(2),4);if(d(1)>=s.format.channels)result=invalid;else put(arg(2),std::bit_cast<std::uint32_t>(s.volumes[d(1)]));}
                 else if(name=="V_SetChannelVolume"){

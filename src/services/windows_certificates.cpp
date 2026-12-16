@@ -710,11 +710,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_certificate(GuestState& sta
         #include "certificate_crl_find.inc"
         #include "certificate_sign.inc"
         #include "certificate_link.inc"
-        #include "certificate_pfx_import.inc"
-        #include "certificate_pfx_export.inc"
         #include "crypt_format_object.inc"
         #include "crypt_async_keyid.inc"
         #include "crypt_decode_message.inc"
+        // 以下兩個片段以 else 結尾，接續後面的 if／else if 鏈；自成一段的片段必須放在它們之前。
+        #include "certificate_pfx_import.inc"
+        #include "certificate_pfx_export.inc"
         if(symbol=="CryptInstallOIDFunctionAddress" || symbol=="CryptInitOIDFunctionSet"){
             const bool install=symbol=="CryptInstallOIDFunctionAddress";
             const auto pointer=arg(install?2:0);const auto count=install?u32(3):0U,flags=u32(install?5:1);

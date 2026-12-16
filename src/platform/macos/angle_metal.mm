@@ -1,6 +1,7 @@
 #include "x64arm/angle.hpp"
 #include "metal_gpu_counter.hpp"
 #include <AppKit/AppKit.h>
+#import "metal_hud.hpp"
 #include <QuartzCore/CAMetalLayer.h>
 #include <Metal/Metal.h>
 #include <ffi/ffi.h>
@@ -237,7 +238,7 @@ std::uint64_t AngleMetal::invoke(GuestState& state,GuestMemory& memory,const Win
         const auto w=window(original[2]);if(!w.width || !w.height){current.egl_error=0x300b;return 0;}
         std::vector<int> attributes;if(original[3]){const auto width=name=="eglCreatePlatformWindowSurface"?guest_pointer:4U;for(unsigned n=0;n<512;++n){const auto value=static_cast<int>(memory.load(GuestAddress{original[3]+n*width},static_cast<std::uint8_t>(width*8)));attributes.push_back(value);if(n%2==0 && value==0x3038)break;if(n==511)throw HostCallFault("EGL surface 屬性未終止");}}
         if(attributes.empty())attributes.push_back(0x3038);Surface surface;surface.display=static_cast<unsigned>(original[0]);void* native=nullptr;
-        if(w.view){surface.view=(__bridge NSView*)w.view;surface.previous=surface.view.layer;surface.wanted=surface.view.wantsLayer;surface.layer=[CAMetalLayer layer];surface.layer.device=MTLCreateSystemDefaultDevice();surface.layer.pixelFormat=MTLPixelFormatBGRA8Unorm;surface.layer.drawableSize=CGSizeMake(w.width,w.height);surface.view.wantsLayer=YES;surface.view.layer=surface.layer;native=host<void*>("eglCreateWindowSurface",handle(original[0],"display"),handle(original[1],"config"),(__bridge void*)surface.layer,attributes.data());}
+        if(w.view){surface.view=(__bridge NSView*)w.view;surface.previous=surface.view.layer;surface.wanted=surface.view.wantsLayer;surface.layer=[CAMetalLayer layer];surface.layer.device=MTLCreateSystemDefaultDevice();surface.layer.pixelFormat=MTLPixelFormatBGRA8Unorm;surface.layer.drawableSize=CGSizeMake(w.width,w.height);surface.view.wantsLayer=YES;metal_hud_register(surface.layer);surface.view.layer=surface.layer;native=host<void*>("eglCreateWindowSurface",handle(original[0],"display"),handle(original[1],"config"),(__bridge void*)surface.layer,attributes.data());}
         else{const int offscreen[]{0x3057,static_cast<int>(w.width),0x3056,static_cast<int>(w.height),0x3038};native=host<void*>("eglCreatePbufferSurface",handle(original[0],"display"),handle(original[1],"config"),offscreen);}
         surface.present=w.present;
         const auto id=token(native,"surface");if(id)surfaces_[id]=surface;else if(surface.view){surface.view.layer=surface.previous;surface.view.wantsLayer=surface.wanted;}return id;

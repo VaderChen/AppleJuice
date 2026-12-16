@@ -76,7 +76,8 @@ inline ssize_t socket_receive_guest_message(const NativeSocket& socket,msghdr& m
 }catch(const std::bad_alloc&){errno=ENOMEM;return -1;}
 // 已提交資料與原生資料使用同一個入口；TCP 的原生傳輸及 OOB 保留。
 inline ssize_t socket_receive_message(const NativeSocket& socket,msghdr& message,int flags)try{
-    if(socket.type!=SOCK_DGRAM)return ::recvmsg(socket.descriptor,&message,flags);
+    // 宿主呼叫一律不等待：客體的阻塞式接收由呼叫者停駐該條客體執行緒，不能讓整台虛擬機停在 recvmsg 裡。
+    if(socket.type!=SOCK_DGRAM)return ::recvmsg(socket.descriptor,&message,flags|MSG_DONTWAIT);
     DatagramBroker broker(socket.descriptor,socket.shared->descriptor());
     return broker.receive(message,flags);
 }catch(const std::bad_alloc&){errno=ENOMEM;return -1;}

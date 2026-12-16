@@ -44,7 +44,9 @@ static MTLResourceOptions metal_buffer_view_options(id<MTLBuffer> buffer){
 }
 // meta（非空時）：回報著色器要加上的殘餘元素位移（低 32 位元）與可讀寫的元素數（高 32 位元），供描述元表的型別化緩衝表項使用；
 // 此時 first 不必對齊 Metal 的 texture buffer 位移限制（16 位元組），檢視改從對齊後的位移建立。
-id<MTLTexture> metal_buffer_texture(const GraphicsView& view,bool ranged=false,std::uint64_t* meta=nullptr){
+// shared：著色器確定會套用 *meta（離散型別化緩衝的範圍常數表，種類 15），可用整段緩衝的單一檢視承載所有範圍。
+// 描述元表不可設：沒有改寫的著色器直接使用表內的 texture，仍需要逐範圍的檢視。
+id<MTLTexture> metal_buffer_texture(const GraphicsView& view,bool ranged=false,std::uint64_t* meta=nullptr,bool shared=false){
     auto& resource=metal_resource(view.resource);
     if(!resource.buffer || resource.desc.stride || (view.flags&1))throw std::invalid_argument("Typed buffer 與 view 類型不符");
     const auto info=metal_buffer_view_info(view);
@@ -56,7 +58,10 @@ id<MTLTexture> metal_buffer_texture(const GraphicsView& view,bool ranged=false,s
         const std::uint64_t elements=info[1]?info[1]:(resource.desc.width>view.first?(resource.desc.width-view.first)/stride:0);
         *meta=rgb32?UINT64_C(0xffffffff00000000):(elements<<32)|(view.first/stride);
     }
-    if(meta && ranged && !rgb32 && view.first && (view.first%alignment) && !((view.first%alignment)%stride) && info[1]){
+    // 整段檢視：位移與元素數已在 *meta，每幀在環形緩衝換位置的清單不必逐次建立 texture。
+    // 超過 texture buffer 寬度上限（Apple GPU 最低 64M 元素）的緩衝才逐範圍建立。
+    const bool whole=shared && meta && resource.desc.width/stride<=(UINT64_C(1)<<26);
+    if(!whole && meta && ranged && !rgb32 && view.first && (view.first%alignment) && !((view.first%alignment)%stride) && info[1]){
         const std::uint64_t residual=(view.first%alignment)/stride,base=view.first-view.first%alignment,width=info[1]+residual;
         const auto bytes=width*stride;const auto row=((bytes+alignment-1)/alignment)*alignment;
         if(base+row<=resource.buffer.length){
@@ -70,7 +75,7 @@ id<MTLTexture> metal_buffer_texture(const GraphicsView& view,bool ranged=false,s
             });
         }
     }
-    if(ranged && !rgb32 && view.first && !(view.first%alignment) && info[1]){
+    if(!whole && ranged && !rgb32 && view.first && !(view.first%alignment) && info[1]){
         const auto bytes=std::uint64_t{info[1]}*stride;const auto row=((bytes+alignment-1)/alignment)*alignment;
         if(view.first+row<=resource.buffer.length){
             if(meta)*meta=std::uint64_t{info[1]}<<32;

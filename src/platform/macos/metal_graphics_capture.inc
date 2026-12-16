@@ -197,6 +197,8 @@ template<class Read> static void metal_trace_stencil_draw(const GraphicsDraw& dr
 }
 // 請求視窗內的 compute dispatch：CS、群組數或間接參數、UAV／SRV 與常數緩衝雜湊，與 draw 追蹤寫在同一檔案。
 void MetalGl::graphics_trace_dispatch(const GraphicsStage& stage,std::array<std::uint32_t,3> groups,const std::shared_ptr<GraphicsResource>& arguments,std::uint32_t offset){
+    // pass 追蹤：D <著色器> <群組數>（間接 dispatch 的群組數為 0），與時間線對照估計各運算的 GPU 時間。
+    if(stage.shader)if(auto* trace=metal_pass_trace())std::fprintf(trace,"D %016llx %u %u %u\n",static_cast<unsigned long long>(dynamic_cast<const MetalShader&>(*stage.shader).content_key),groups[0],groups[1],groups[2]);
     auto* out=metal_stencil_trace();if(!out || !stage.shader)return;
     // X64ARM_GRAPHICS_TRACE_ALL_DISPATCH：請求視窗外也列每個 dispatch 的精簡紀錄（著色器、群組數、UAV／前 8 個 SRV 與尺寸），
     // 追只跑一次的初始化 pass 用；命中 X64ARM_GRAPHICS_TRACE_CK 的 dispatch 照常輸出完整內容。

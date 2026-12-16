@@ -650,18 +650,50 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
     }
     const auto fail=[&](std::uint32_t error){if(catalog_spi)catalog_error=error;else last_error_=error;result=socket_result?UINT64_MAX:pointer_result?0:(resolve_address || resolve_name)?error:UINT32_MAX;};
     const auto retry_socket_operation=[&]{threads_.yield=true;schedule(state,memory);};
-    const auto receive_error=[&](const NativeSocket& socket,int error)->std::optional<std::uint32_t>{
-        if(socket.type!=SOCK_DGRAM && socket.type!=SOCK_RAW)return socket_error(error);
-        if(error==EINPROGRESS){retry_socket_operation();return std::nullopt;}
-        if(error!=EAGAIN && error!=EWOULDBLOCK)return socket_error(error);
-        const auto flags=::fcntl(socket.descriptor,F_GETFL);if(flags<0)return socket_error(errno);
-        if(flags&O_NONBLOCK)return socket_error(error);
+    // 阻塞式 socket 呼叫（recv／send／connect）：宿主端一律不等待，未就緒時只停駐呼叫的客體執行緒，就緒或逾時後整個呼叫重跑。
+    // 分次完成的傳輸以 wait.order 保存已處理的位元組數（SocketSelect 等待不使用物件等待序號）；有部分進度時不可警示，
+    // 避免 APC 取代等待狀態而遺失進度。
+    const auto socket_resumed=[&]{return threads_.items.at(threads_.current).wait.kind==ThreadWaitKind::SocketSelect;};
+    const auto socket_progress=[&]{const auto& wait=threads_.items.at(threads_.current).wait;return wait.kind==ThreadWaitKind::SocketSelect?static_cast<std::size_t>(wait.order):std::size_t{};};
+    const auto blocking_socket=[](int descriptor){const auto flags=::fcntl(descriptor,F_GETFL);return flags>=0 && !(flags&O_NONBLOCK);};
+    // 回傳錯誤碼；nullopt 表示已停駐。timeout_option 為 0 表示沒有期限。
+    const auto wait_socket=[&](int descriptor,short events,int timeout_option,std::size_t progress)->std::optional<std::uint32_t>{
         auto& thread=threads_.items.at(threads_.current);std::uint64_t deadline=UINT64_MAX;
         if(thread.wait.kind==ThreadWaitKind::SocketSelect)deadline=thread.wait.deadline;
-        else{timeval timeout{};socklen_t size=sizeof(timeout);if(::getsockopt(socket.descriptor,SOL_SOCKET,SO_RCVTIMEO,&timeout,&size)<0)return socket_error(errno);
+        else if(timeout_option){timeval timeout{};socklen_t size=sizeof(timeout);if(::getsockopt(descriptor,SOL_SOCKET,timeout_option,&timeout,&size)<0)return socket_error(errno);
             if(timeout.tv_sec || timeout.tv_usec)deadline=runtime_.clock_ticks+static_cast<std::uint64_t>(timeout.tv_sec)*10000000+static_cast<std::uint64_t>(timeout.tv_usec)*10;}
         if(deadline<=runtime_.clock_ticks)return 10060;
-        thread.wait={};thread.wait.kind=ThreadWaitKind::SocketSelect;thread.wait.deadline=deadline;thread.wait.handles={arg(0)};thread.wait.socket_events={POLLIN};thread.wait.alertable=true;thread.status=ThreadStatus::Waiting;schedule(state,memory);return std::nullopt;
+        thread.wait={};thread.wait.kind=ThreadWaitKind::SocketSelect;thread.wait.deadline=deadline;thread.wait.handles={arg(0)};thread.wait.socket_events={static_cast<std::uint32_t>(events)};
+        thread.wait.alertable=!progress;thread.wait.order=progress;thread.status=ThreadStatus::Waiting;schedule(state,memory);return std::nullopt;
+    };
+    const auto receive_error=[&](const NativeSocket& socket,int error,bool urgent=false,std::size_t progress=0)->std::optional<std::uint32_t>{
+        if(error==EINPROGRESS && (socket.type==SOCK_DGRAM || socket.type==SOCK_RAW)){retry_socket_operation();return std::nullopt;}
+        // 緊急資料（MSG_OOB）不存在時立即回報，不等待。
+        if((error!=EAGAIN && error!=EWOULDBLOCK) || urgent || !blocking_socket(socket.descriptor))return socket_error(error);
+        return wait_socket(socket.descriptor,POLLIN,SO_RCVTIMEO,progress);
+    };
+    // 串流的阻塞式送出直到全部資料交給傳輸層才返回；其餘情況送一次。回傳位元組數，負值時看 errno；nullopt 表示已停駐。
+    const auto send_socket=[&](const NativeSocket& socket,const msghdr& message,int flags)->std::optional<ssize_t>{
+        if(socket.type!=SOCK_STREAM || !blocking_socket(socket.descriptor))return send_message(socket.descriptor,socket.type,message,flags,socket.protocol);
+        std::size_t total=0;for(int i=0;i<static_cast<int>(message.msg_iovlen);++i)total+=message.msg_iov[i].iov_len;
+        auto done=socket_progress();
+        for(;;){
+            std::vector<iovec> rest;auto skip=done;
+            for(int i=0;i<static_cast<int>(message.msg_iovlen);++i){const auto& part=message.msg_iov[i];if(skip>=part.iov_len){skip-=part.iov_len;continue;}
+                rest.push_back({static_cast<std::uint8_t*>(part.iov_base)+skip,part.iov_len-skip});skip=0;}
+            auto piece=message;piece.msg_iov=rest.empty()?message.msg_iov:rest.data();piece.msg_iovlen=rest.empty()?message.msg_iovlen:static_cast<decltype(piece.msg_iovlen)>(rest.size());
+            // Darwin 的 sendmsg 不理會 MSG_DONTWAIT：送出期間暫時切成非阻塞。
+            const auto mode=::fcntl(socket.descriptor,F_GETFL);if(mode<0 || ::fcntl(socket.descriptor,F_SETFL,mode|O_NONBLOCK)<0)return -1;
+            const auto size=send_message(socket.descriptor,socket.type,piece,flags,socket.protocol);
+            {const auto saved=errno;(void)::fcntl(socket.descriptor,F_SETFL,mode);errno=saved;}
+            if(size<0){
+                if(errno==EINTR)continue;
+                if(errno!=EAGAIN && errno!=EWOULDBLOCK)return size;
+                const auto error=wait_socket(socket.descriptor,POLLOUT,SO_SNDTIMEO,done);if(!error)return std::nullopt;
+                throw MessageError{*error};
+            }
+            done+=static_cast<std::size_t>(size);if(done>=total)return static_cast<ssize_t>(done);
+        }
     };
     const auto read_text=[&](std::uint64_t pointer){return wide?utf16_to_utf8(read_utf16(memory,GuestAddress{pointer})):ansi_to_utf8(read_ansi(memory,pointer,4096));};
     const auto encoded_text=[&](std::string_view text){if(wide)return utf16_bytes(utf8_to_utf16(text));const auto ansi=utf8_to_ansi(text);std::vector<std::uint8_t> bytes(ansi.begin(),ansi.end());bytes.push_back(0);return bytes;};
@@ -1111,11 +1143,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
 #endif
                             if(peer && sending && destination.size){message.msg_name=&destination.storage;message.msg_namelen=destination.size;}
                             if(peer && !sending){message.msg_name=&source;message.msg_namelen=sizeof(source);}
-                            const auto size=sending?send_message(fd,socket->type,message,flags_host,socket->protocol) : socket_receive_message(*socket,message,flags_host);
+                            const auto transferred=sending?send_socket(*socket,message,flags_host) : std::optional<ssize_t>(socket_receive_message(*socket,message,flags_host));
+                            if(!transferred)return std::nullopt;
+                            const auto size=*transferred;
                             process_io::record(sending?process_io::Kind::Write:process_io::Kind::Read,size<0?0:static_cast<std::uint64_t>(size));
                             if(messaging && size<0 && std::getenv("X64ARM_TRACE_NETWORK_STATE"))std::fprintf(stderr,"[net] sendmsg native_error=%d family=%d control_size=%zu\n",errno,socket->family,sent.control.size());
                             if(sending && size<0 && errno==EAGAIN)socket->shared->data().watch_rearm.fetch_or(2);
-                            if(size<0){if(!sending){const auto error=receive_error(*socket,errno);if(!error)return std::nullopt;fail(*error);}else fail(socket_error(errno));}
+                            if(size<0){if(!sending){const auto error=receive_error(*socket,errno,(flags_host&MSG_OOB)!=0);if(!error)return std::nullopt;fail(*error);}else fail(socket_error(errno));}
                             else {
                                 if(message.msg_name)observe_socket_path(fd,address_bytes(static_cast<const sockaddr*>(message.msg_name)),!sending);
                                 else observe_socket_path(fd,{},!sending);
@@ -1154,7 +1188,33 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                     const auto address=read_address(memory,arg(1),u32(2));
                     if (!address.size) fail(10047);
                     else {const auto* pointer=reinterpret_cast<const sockaddr*>(&address.storage);
-                        const auto status=symbol=="bind"?::bind(fd,pointer,address.size ) : ::connect(fd,pointer,address.size);
+                        int status=-1;
+                        if(!connecting){
+                            status=::bind(fd,pointer,address.size);
+                            // Windows 允許綁定只剩 TIME_WAIT 連線的 TCP 埠（伺服器重開後立即接聽）；Darwin 需要 SO_REUSEADDR。仍有接聽者時照樣失敗，
+                            // 客體讀回的選項不變。SO_EXCLUSIVEADDRUSE 要求獨占，不放寬。
+                            if(status<0 && errno==EADDRINUSE && socket->type==SOCK_STREAM && !socket->shared->data().exclusive_address.load()){
+                                int previous=0;socklen_t length=sizeof(previous);const int reuse=1;
+                                if(::getsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&previous,&length)==0 && !previous && ::setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse))==0){
+                                    status=::bind(fd,pointer,address.size);const auto saved=errno;(void)::setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&previous,sizeof(previous));errno=saved;
+                                }else errno=EADDRINUSE;
+                            }
+                        }else if(socket->type==SOCK_STREAM && (socket_resumed() || blocking_socket(fd))){
+                            // 阻塞式連線：以非阻塞方式開始，停駐到可寫或出錯，再取回結果。
+                            if(socket_resumed()){
+                                int error=0;socklen_t length=sizeof(error);if(::getsockopt(fd,SOL_SOCKET,SO_ERROR,&error,&length)<0)error=errno;
+                                sockaddr_storage peer{};length=sizeof(peer);
+                                if(!error && ::getpeername(fd,reinterpret_cast<sockaddr*>(&peer),&length)<0)error=errno==ENOTCONN?EINPROGRESS:errno;
+                                status=error?-1:0;errno=error;
+                            }else{
+                                const auto flags=::fcntl(fd,F_GETFL);(void)::fcntl(fd,F_SETFL,flags|O_NONBLOCK);
+                                status=::connect(fd,pointer,address.size);const auto saved=errno;(void)::fcntl(fd,F_SETFL,flags);errno=saved;
+                            }
+                            if(status<0 && errno==EINPROGRESS){
+                                socket->shared->data().connect_result.store(1);
+                                if(const auto error=wait_socket(fd,POLLOUT,0,0);!error)return std::nullopt;else errno=ETIMEDOUT;
+                            }
+                        }else status=::connect(fd,pointer,address.size);
                         if(std::getenv("X64ARM_TRACE_NETWORK_STATE")){
                             const auto saved_errno=errno;char host[NI_MAXHOST]{},port[NI_MAXSERV]{};
                             if(!::getnameinfo(pointer,address.size,host,sizeof(host),port,sizeof(port),NI_NUMERICHOST|NI_NUMERICSERV))std::fprintf(stderr,"[net_endpoint] pid=%u ms=%lld api=%.*s socket=%llx host=%s port=%s status=%d native_error=%d\n",process_id(),static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()),static_cast<int>(symbol.size()),symbol.data(),static_cast<unsigned long long>(arg(0)),host,port,status,status<0?saved_errno:0);
@@ -1402,10 +1462,26 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                             iovec vector{bytes.data(),bytes.size()};msghdr message{};
                             message.msg_iov=&vector;message.msg_iovlen=1;
                             if(destination.size){message.msg_name=&destination.storage;message.msg_namelen=destination.size;}
-                            size=send_message(fd,socket->type,message,flags_host,socket->protocol);
-                        } else size=socket_receive_buffer(*socket,bytes.data(),bytes.size(),flags_host,addressed?&source:nullptr,&source_size,received_flags);
+                            const auto sent=send_socket(*socket,message,flags_host);if(!sent)return std::nullopt;
+                            size=*sent;
+                        } else {
+                            // MSG_WAITALL：阻塞式串流要收滿（或對方關閉、逾時）才返回；已收到的部分先寫入客體緩衝區。
+                            const bool fill=(flags_host&MSG_WAITALL) && !(flags_host&(MSG_PEEK|MSG_OOB)) && socket->type==SOCK_STREAM && count && blocking_socket(fd);
+                            auto done=fill?socket_progress():std::size_t{};if(fill)flags_host&=~MSG_WAITALL;
+                            for(;;){
+                                size=socket_receive_buffer(*socket,bytes.data()+done,bytes.size()-done,flags_host,addressed?&source:nullptr,&source_size,received_flags);
+                                if(size<=0 || !fill)break;
+                                memory.write(GuestAddress{arg(1)+done},std::span(bytes).subspan(done,static_cast<std::size_t>(size)));done+=static_cast<std::size_t>(size);
+                                if(done>=count)break;
+                            }
+                            if(fill && size<0 && (errno==EAGAIN || errno==EWOULDBLOCK)){
+                                const auto error=wait_socket(fd,POLLIN,SO_RCVTIMEO,done);if(!error)return std::nullopt;
+                                if(!done)throw MessageError{*error};
+                            }
+                            if(fill && done){size=static_cast<ssize_t>(done);memory.read(GuestAddress{arg(1)},std::span(bytes).first(done));}
+                        }
                         process_io::record(send?process_io::Kind::Write:process_io::Kind::Read,size<0?0:static_cast<std::uint64_t>(size));
-                        if (size<0) {if(send && errno==EAGAIN)socket->shared->data().watch_rearm.fetch_or(2);if(!send){const auto error=receive_error(*socket,errno);if(!error)return std::nullopt;fail(*error);}else fail(socket_error(errno));}
+                        if (size<0) {if(send && errno==EAGAIN)socket->shared->data().watch_rearm.fetch_or(2);if(!send){const auto error=receive_error(*socket,errno,(flags_host&MSG_OOB)!=0);if(!error)return std::nullopt;fail(*error);}else fail(socket_error(errno));}
                         else {
                             const auto* path_peer=send?reinterpret_cast<const sockaddr*>(&destination.storage):reinterpret_cast<const sockaddr*>(&source);
                             observe_socket_path(fd,address_bytes(path_peer),!send);
@@ -1425,7 +1501,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
     catch (const std::invalid_argument&) {fail(10022);}
     catch (const std::system_error& error) {fail(socket_error(error.code().value()));}
     if(resolve_address || resolve_name)cancel_resolver();
-    if((symbol=="select" || symbol=="recv" || symbol=="recvfrom" || symbol=="WSARecv" || symbol=="WSARecvFrom" || symbol=="WSARecvMsg") && threads_.items.at(threads_.current).wait.kind==ThreadWaitKind::SocketSelect)threads_.items.at(threads_.current).wait={};
+    if(socket_resumed())threads_.items.at(threads_.current).wait={};
     if(catalog_spi && catalog_error && arg(3)){try{memory.store(GuestAddress{arg(3)},32,catalog_error);}catch(const MemoryFault&) {}}
     arg.return_to(state,result);return std::nullopt;
 }

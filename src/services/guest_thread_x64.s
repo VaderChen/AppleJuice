@@ -8,6 +8,7 @@
 #include "gdi_batch_layout.h"
 #include "d3d12_root_binding_layout.h"
 #include "d3d12_descriptor_layout.h"
+#include "d3d12_object_layout.h"
 .intel_syntax noprefix
 .text
 .macro entry name
@@ -1325,6 +1326,47 @@ entry InitializeSRWLock
     ret
 1:
 slow_end InitializeSRWLock
+
+// ID3D12Resource::GetDesc（MSVC ABI：結構經 RDX 隱藏指標返回，RAX=RDX）：建立後不變的描述存在 [this+16] 指向的區塊。
+// 沒有區塊（配置不足或已釋放）時尾跳原服務。
+entry D3D12ResourceGetDesc
+    mov r8, qword ptr [rcx + X64ARM_D3D12_RESOURCE_DESC_POINTER]
+    test r8, r8
+    je 1f
+    movups xmm0, xmmword ptr [r8]
+    movups xmm1, xmmword ptr [r8 + 16]
+    movups xmm2, xmmword ptr [r8 + 32]
+    mov r9, qword ptr [r8 + 48]
+    movups xmmword ptr [rdx], xmm0
+    movups xmmword ptr [rdx + 16], xmm1
+    movups xmmword ptr [rdx + 32], xmm2
+    mov qword ptr [rdx + 48], r9
+    mov rax, rdx
+    ret
+1:
+slow_end D3D12ResourceGetDesc
+// D3D12 物件的 COM AddRef／Release：計數在物件自己的欄位。契約與 ComBridgeAddRef／ComBridgeRelease 相同，
+// 最後一次（或計數異常）尾跳虛擬表前一格保存的同種類 Release 服務。
+entry D3D12ObjectAddRef
+    mov eax, 1
+    lock xadd dword ptr [rcx + X64ARM_D3D12_OBJECT_REFERENCES], eax
+    inc eax
+    ret
+end D3D12ObjectAddRef
+entry D3D12ObjectRelease
+    mov eax, dword ptr [rcx + X64ARM_D3D12_OBJECT_REFERENCES]
+1:
+    cmp eax, 1
+    ja 2f
+    mov rax, qword ptr [rcx]
+    jmp qword ptr [rax - 8]
+2:
+    lea r8d, [rax - 1]
+    lock cmpxchg dword ptr [rcx + X64ARM_D3D12_OBJECT_REFERENCES], r8d
+    jne 1b
+    mov eax, r8d
+    ret
+end D3D12ObjectRelease
 
 .globl _guest_thread_end
 _guest_thread_end:

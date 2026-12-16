@@ -212,6 +212,9 @@ struct FixedGraphicsDraw {
     std::array<float,2> viewport_size;
     std::uint32_t topology{}; // D3D9 的 1–6。
 };
+// graphics_clear 的 flags 附加位元（位元 0 深度、1 模板之外）：呼叫端保證資源在改作附件以外的用途前，先以 graphics_clear_barrier
+// 通知（D3D12 的資源狀態轉換）。後端可把清除延後到資源真正當附件時，不因其間不相關的工作提早補做。
+inline constexpr std::uint32_t graphics_clear_tracked=0x100;
 class NativeGraphics {
 public:
     virtual ~NativeGraphics()=default;
@@ -309,6 +312,8 @@ public:
     virtual void graphics_temporal_upscale(const GraphicsTemporalUpscale&){throw std::runtime_error("後端缺少時間性升頻");}
     virtual void graphics_temporal_upscale_release(std::uint64_t){}
     virtual void graphics_clear(const GraphicsView&,std::array<float,4>,std::uint32_t){throw std::runtime_error("後端缺少清除操作");}
+    // 只清除指定矩形（左、上、右、下，以 view 的 mip 尺寸計，超出部分裁掉、空矩形略過），其餘內容保留。flags 與 graphics_clear 相同。
+    virtual void graphics_clear_rects(const GraphicsView&,std::array<float,4>,std::uint32_t,std::span<const std::array<std::int32_t,4>>){throw std::runtime_error("後端缺少局部清除操作");}
     virtual bool graphics_clear_unordered(const GraphicsView&,std::array<std::uint32_t,4>,bool){throw std::runtime_error("後端缺少 UAV 清除操作");}
     virtual void graphics_draw(const GraphicsDraw&){throw std::runtime_error("後端缺少繪製操作");}
     virtual void graphics_dispatch(const GraphicsStage&,std::array<std::uint32_t,3>){throw std::runtime_error("後端缺少運算操作");}
@@ -339,6 +344,8 @@ public:
     virtual void graphics_uav_barrier(){}
     // D3D12 轉換／別名 barrier：之後的 dispatch 須看見之前的寫入（render pass 之間的順序由後端資源追蹤處理）。預設不需動作。
     virtual void graphics_transition_barrier(){}
+    // 以 graphics_clear_tracked 登記的清除：這個資源（空值＝全部）之後可能以附件以外的方式使用，延後中的清除須在下一個工作前生效。
+    virtual void graphics_clear_barrier(const std::shared_ptr<GraphicsResource>&){}
     // 呼叫端保證 draw／stage 的內容在下一次 graphics_sync() 前不變時使用；非同步後端可只保留參照。預設同步執行。
     virtual void graphics_draw_retained(const GraphicsDraw& draw){graphics_draw(draw);}
     virtual void graphics_dispatch_retained(const GraphicsStage& stage,std::array<std::uint32_t,3> groups){graphics_dispatch(stage,groups);}
