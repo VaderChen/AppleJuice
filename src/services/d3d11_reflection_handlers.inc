@@ -89,7 +89,14 @@
                 const bool short_desc=root->sequence<=40; // 41 起的變數描述才有紋理／取樣器範圍欄位。
                 memory.fill(GuestAddress{arg(1)},0,short_desc?tail:tail+16);write_pointer(arg(1),string(v->name));const std::array values{v->offset,v->size,v->flags};words(arg(1)+pointer_size,values);
                 if(!v->initial.empty()){
-                    const auto address=allocate_heap(memory,v->initial.size());if(!address)throw std::bad_alloc{};root->allocations.push_back(address);memory.write(GuestAddress{address},v->initial);write_pointer(arg(1)+value_at,address);
+                    // 預設值區塊屬於反射物件，同一變數每次回傳同一指標（原本每次 GetDesc 都配置新區塊，直到釋放反射物件才歸還）。
+                    const auto key=(std::uint64_t{id->reflection_buffer}<<32)|id->reflection_variable;
+                    auto cached=root->reflection_initials.find(key);
+                    if(cached==root->reflection_initials.end()){
+                        const auto address=allocate_heap(memory,v->initial.size());if(!address)throw std::bad_alloc{};root->allocations.push_back(address);
+                        memory.write(GuestAddress{address},v->initial);cached=root->reflection_initials.emplace(key,address).first;
+                    }
+                    write_pointer(arg(1)+value_at,cached->second);
                 }
                 if(!short_desc){const std::array bindings{v->texture,v->textures,v->sampler,v->samplers};words(arg(1)+tail,bindings);}
             }else if(symbol=="ReflectVariableType"){

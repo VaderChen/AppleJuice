@@ -7,6 +7,7 @@
 #include "spirv_point_geometry.hpp"
 #include "spirv_geometry_stream.hpp"
 #include "spirv_buffer_bounds.hpp"
+#include "spirv_lane_shuffle.hpp"
 #include "d3d12_geometry_stream.hpp"
 #include <algorithm>
 #include <bit>
@@ -564,6 +565,8 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
     // D3D12 緩衝 view 的範圍保證（讀取越界回 0、寫入與原子越界不生效）：長度取自緩衝大小表或描述元表的長度欄。
     // X64ARM_D3D12_BUFFER_BOUNDS=0 關閉（對照用；關閉時不讀寫跨程序翻譯快取）。
     if(d3d12_buffer_bounds_enabled())words=spirv_buffer_bounds(words);
+    // WaveReadLaneAt 的固定鄰居樣式（TSR、群組內濾波）改成 SIMD 旋轉，不走任意索引的 simd_shuffle。
+    words=spirv_lane_shuffle(words);
     spirv_cross::CompilerMSL compiler(std::move(words));
     if(io_layout){
         const auto io=compiler.get_shader_resources();

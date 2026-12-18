@@ -68,6 +68,31 @@
             if(context->context_type)context->commands.push_back(std::move(command));
             else {command.execute(*context->native);context->draws+=command.draws;context->dispatches+=command.dispatches;bridge.graphics_draws+=command.draws;bridge.graphics_dispatches+=command.dispatches;}
         };
+        // staging 資源的 GPU 存取排入後記下完成旗標（解構時取得，依序排在本次命令之後）：Map 帶 DO_NOT_WAIT 時據此回覆，
+        // 已完成的緩衝讀回不必等命令執行緒排空。延遲內容的命令在 ExecuteCommandList 才執行，旗標也錄成命令，重播到該處時才取得。
+        struct StagingFence {
+            std::shared_ptr<Identity> context,target,source;
+            void arm(const std::shared_ptr<Identity>& owner,const std::shared_ptr<Identity>& destination,const std::shared_ptr<Identity>& origin){
+                const auto staging=[](const std::shared_ptr<Identity>& id){
+                    if(!id || !id->resource || id->desc.empty())return false;const auto& d=id->resource->desc;
+                    return word(id->desc,d.dimension==1?4:d.dimension==2?16:d.dimension==4?20:28)==3;
+                };
+                if(staging(destination))target=destination;
+                if(staging(origin))source=origin;
+                if(target || source)context=owner;
+                if(target && owner->context_type)target->deferred_staging_write=true;
+            }
+            static void note(NativeOpenGlContext& native,const std::shared_ptr<Identity>& target,const std::shared_ptr<Identity>& source){
+                const auto fence=native.graphics_fence_pending();if(target)target->gpu_fence=fence;if(source)source->gpu_fence=fence;
+            }
+            ~StagingFence(){
+                if(!context)return;
+                try{
+                    if(context->context_type)context->commands.push_back({[target=target,source=source](auto& native){note(native,target,source);}});
+                    else note(*context->native,target,source);
+                }catch(...){}
+            }
+        };
         // 與 submit 的立即路徑相同的條件與計數；X64ARM_D3D11_DIRECT_DRAW=0 回到一律經 submit（同引擎對照）。
         const auto direct_submit=[&](const std::shared_ptr<Identity>& context){return d3d11_direct_draw_enabled() && !context->context_type && !binding(context,"Predicate");};
         // 延遲內容的 Dispatch／DispatchIndirect 用的快照池物件；立即內容或停用快照池時為空（走輪替快取與整份複製）。
@@ -277,19 +302,10 @@
         }
         else if((symbol=="CopyResource" || symbol=="CopySubresourceRegion" || symbol=="UpdateSubresource" || symbol=="Map" || symbol=="Unmap") && object(arg(1)).identity->resource){
             graphics_handled=true;auto context=typed(arg(0),Kind::Context),resource=object(arg(1)).identity;require(resource->device==context->device);
-            // staging 資源的 GPU 存取排入後記下完成旗標（解構時取得，依序排在本次命令之後）；Map 不帶 DO_NOT_WAIT 時照舊等待。
-            struct StagingFence {
-                decltype(context->native) native;std::shared_ptr<Identity> target,source;
-                ~StagingFence(){if(!native || (!target && !source))return;try{const auto fence=native->graphics_fence_pending();if(target)target->gpu_fence=fence;if(source)source->gpu_fence=fence;}catch(...){}}
-            } staging_fence;
-            const auto staging=[&](const Identity& id){
-                if(!id.resource || id.desc.empty())return false;const auto& d=id.resource->desc;
-                return word(id.desc,d.dimension==1?4:d.dimension==2?16:d.dimension==4?20:28)==3;
-            };
-            if(symbol!="Map" && !context->context_type){
-                if(staging(*resource))staging_fence.target=resource;
-                if(symbol=="CopyResource" || symbol=="CopySubresourceRegion"){const auto source=object(arg(symbol=="CopyResource"?2:6)).identity;if(source && staging(*source))staging_fence.source=source;}
-                if(staging_fence.target || staging_fence.source)staging_fence.native=context->native;
+            StagingFence staging_fence;
+            if(symbol!="Map"){
+                const auto source=symbol=="CopyResource" || symbol=="CopySubresourceRegion"?object(arg(symbol=="CopyResource"?2:6)).identity:nullptr;
+                staging_fence.arm(context,resource,source);
             }
             if(symbol=="CopyResource" || symbol=="CopySubresourceRegion" || symbol=="UpdateSubresource"){drop_persistent(resource);resource->pristine=false;}
             if(symbol=="CopyResource" || symbol=="CopySubresourceRegion"){const bool full=symbol=="CopyResource";auto source=object(arg(full?2:6)).identity;require(source->device==context->device && bool(source->resource));const auto& d=resource->resource->desc;const auto& s=source->resource->desc;if(std::getenv("X64ARM_TRACE_GRAPHICS_STATE"))std::fprintf(stderr,"[d3d11_copy] %.*s dst=%u/%u/%u/%u/%u/%u/%u/%u src=%u/%u/%u/%u/%u/%u/%u/%u\n",static_cast<int>(symbol.size()),symbol.data(),d.dimension,d.width,d.height,d.depth,d.levels,d.layers,d.format,d.samples,s.dimension,s.width,s.height,s.depth,s.levels,s.layers,s.format,s.samples);require(d.dimension==s.dimension && d.samples==s.samples && copy_compatible(d.format,s.format));if(full){require(resource->subresource_maps.empty() && source->subresource_maps.empty());require(d.width==s.width && d.height==s.height && d.depth==s.depth && d.levels==s.levels && d.layers==s.layers);for(unsigned i=0;i<d.levels*d.layers;++i){const auto dst=subresource(resource,i),src=subresource(source,i);submit(context,{[dst,src](auto& native){native.graphics_copy(dst,src,{0,0,0},{});}});}}else{require(!resource->subresource_maps.contains(u32(2)) && !source->subresource_maps.contains(u32(7)));std::array<std::uint32_t,6> box{};if(arg(8)){const auto values=bytes32(arg(8),6);std::copy(values.begin(),values.end(),box.begin());}const auto dst=subresource(resource,u32(2)),src=subresource(source,u32(7));const std::array origin{u32(3),u32(4),u32(5)};submit(context,{[dst,src,origin,box](auto& native){native.graphics_copy(dst,src,origin,box);}});}}
@@ -337,7 +353,7 @@
                 // 後者會使區塊失效（drop_persistent），所以上次 Unmap 上傳的區塊就是目前內容。之後的 WRITE 對應直接回同一區塊，不讀回 GPU、
                 // 不配置 heap，Map／Unmap 都可在 worker 完成（見 d3d11_local_eligible）。Control 的紋理串流每輪約 26 萬次 staging
                 // Create→Map(WRITE)→Unmap，重複使用的 staging 緩衝每次 Map 還要同步讀回。X64ARM_D3D11_STAGING_PERSISTENT=0 關閉。
-                const bool staging_write=d3d11_staging_persistent_enabled() && persistent_maps_enabled && usage==3 && type==2 && !context->context_type;
+                const bool staging_write=d3d11_staging_persistent_enabled() && persistent_maps_enabled && usage==3 && type==2 && !context->context_type && !resource->deferred_staging_write;
                 // READ_WRITE 會經另一個區塊改寫內容：先讓保留的區塊失效。
                 if(usage==3 && type==3)if(const auto old=resource->persistent_maps.find(u32(2));old!=resource->persistent_maps.end()){
                     if(!keep_block(old->second.pointer,old->second.size) && !free_heap(memory,old->second.pointer,state))throw HostCallFault("D3D11 持久映射記憶體已被客體破壞");
@@ -739,6 +755,8 @@
         }else if(symbol=="CopyStructureCount"){
             graphics_handled=true;auto context=typed(arg(0),Kind::Context),destination=typed(arg(1),Kind::BufferObject),source=typed(arg(3),Kind::Unordered);const auto offset=u32(2);auto counter=source->graphics_view.counter;
             if(counter && destination->device==context->device && source->device==context->device && !(offset&3) && std::uint64_t{offset}+4<=destination->resource->desc.width){
+                // 目的可以是 STAGING 緩衝（讀回計數的常見寫法）：與 Copy* 相同，保留的 Map 區塊失效並更新完成旗標。
+                StagingFence staging_fence;staging_fence.arm(context,destination,nullptr);drop_persistent(destination);destination->pristine=false;
                 const GraphicsView dst{destination->resource},src{counter};submit(context,{[dst,src,offset](auto& native){native.graphics_copy(dst,src,{offset,0,0},{0,0,0,4,1,1});}});
             }
             else bridge.last_error="CopyStructureCount 的來源或目的範圍不合法";

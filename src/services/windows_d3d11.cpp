@@ -55,6 +55,7 @@
 #include "texture_load.hpp"
 #include "d3dx_texture_entry.hpp"
 #include "d3dx_shader_entry.hpp"
+#include "heap_state_writer.hpp"
 #include "texture_transform.hpp"
 #include "hlsl_include.hpp"
 #include "hlsl_library.hpp"
@@ -281,6 +282,7 @@ struct Identity {
     std::array<std::uint32_t,8> class_desc{};
     std::shared_ptr<dxbc::Reflection> reflection;
     std::map<std::string,std::uint64_t> reflection_strings;
+    std::map<std::uint64_t,std::uint64_t> reflection_initials; // (常數緩衝<<32|變數) → 預設值區塊；GetDesc 每次回傳同一指標
     std::uint64_t reflection_owner{};
     std::uint32_t reflection_buffer{UINT32_MAX},reflection_variable{UINT32_MAX},reflection_offset{};
     const dxbc::Type* reflection_type{};
@@ -358,6 +360,9 @@ struct Identity {
     // STAGING 資源建立時沒有初始資料，之後也沒被 Copy*／UpdateSubresource 寫入或寫入型 Map：內容未定義（D3D11），
     // Map 直接回零填的區塊，不必等命令執行緒與 GPU 讀回。STAGING 不能綁到管線，GPU 寫入只來自複製目的。
     bool pristine{};
+    // 曾在延遲內容錄製過以這個 STAGING 資源為目的的複製：內容在 ExecuteCommandList 重播時才改變，
+    // 之後的寫入型 Map 不再保留區塊（保留的區塊可能是重播之前的內容）。
+    bool deferred_staging_write{};
     std::shared_ptr<const GraphicsTimestampFuture> query_timestamp;
     // 遮蔽查詢：End 只記錄 fence 與取樣序號，GetData 在 fence 完成後才讀回可見度緩衝區。
     std::uint64_t query_pending_sequence{};
@@ -589,6 +594,9 @@ struct D3D11State {
     // 每種大小最多 512 塊、總量 64 MiB、單塊 4 MiB 以下。X64ARM_D3D11_MAP_BLOCK_REUSE=0 關閉。
     std::unordered_map<std::size_t,std::vector<std::uint64_t>> map_blocks;
     std::size_t map_block_bytes{};
+    // 曾建立 D3D11 裝置內容（立即或延遲）：worker 的 Map／Unmap 資格判定會在圖形鎖內讀 allocations_，只能在協調者持完整寫鎖時改動。
+    // 只由協調者在建立內容物件時設定、不清除；D3D12 程式只經 DXGI 用到橋接層時保持 false（見 detail::d3d11_device_contexts）。
+    std::atomic<bool> device_contexts{};
     std::shared_ptr<D3D11DiscardAliasPool> discard_aliases=std::make_shared<D3D11DiscardAliasPool>();
     // 程序結束時把每個 D3D11 裝置的 Metal 後端統計（draws、encoders、GPU 忙碌時間、CPU 等待）印到 stderr，
     // 供 CPU／GPU 瓶頸判斷；只讀統計字串，不改任何狀態。
@@ -603,6 +611,8 @@ struct D3D11State {
 };
 namespace detail {
 std::shared_ptr<void> host_anonymous_pages(std::size_t size); // windows_mapping.cpp
+// 協調者本地 heap 的狀態寫鎖預檢（windows_services.cpp）用：已建立 D3D11 裝置內容時 worker 可能讀 allocations_。
+bool d3d11_device_contexts(const D3D11State* bridge) noexcept {return bridge && bridge->device_contexts.load(std::memory_order_relaxed);}
 // D3D12 交換鏈（windows_d3d12.cpp）讀取與同步其顯示身分；只讀寫身分的描述位元組，不建立物件、不碰後端。
 // 取得目前的 DXGI_SWAP_CHAIN_FULLSCREEN_DESC（Windowed 反映實際全螢幕狀態）；沒有顯示身分時回 false。
 bool dxgi_display_swap_fullscreen_desc(const D3D11State* bridge,std::uint64_t swap,std::array<std::uint8_t,20>& desc) noexcept {
@@ -853,6 +863,10 @@ bool WindowsServices::d3d11_adapter(std::uint64_t object) const{
 }
 // 診斷：X64ARM_TRACE_D3D11_FULL=1 時記下最近一次本地資格的拒絕原因（只供完整路徑統計）。
 thread_local const char* d3d11_local_refusal=nullptr;
+bool d3d11_local_reflection_enabled() noexcept {
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_LOCAL_D3D11_REFLECTION");return !value || std::string_view(value)!="0";}();
+    return enabled;
+}
 bool WindowsServices::d3d11_local_eligible(const GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service,bool coordinator) const try {
     d3d11_local_refusal="other";
     if(!d3d11_){d3d11_local_refusal="no-bridge";return false;}
@@ -925,6 +939,19 @@ bool WindowsServices::d3d11_local_eligible(const GuestState& state,GuestMemory& 
     }
     const WindowsCall arg(state,memory,service);
     const auto found=d3d11_->objects.find_fast(arg(0));if(found==d3d11_->objects.end())return false;
+    // 著色器反射（ID3D11ShaderReflection 與其常數緩衝／變數／型別子介面）的查詢：只讀解析好的 DXBC 反射資料並寫回參數緩衝區，
+    // 第一次取用的名稱字串、預設值與子介面才在協調者配置 heap（之後同一物件重複回傳同一指標）。不依賴裝置與命令串流，
+    // 協調者持獨占映射鎖本地完成，不必全體靜止。仁王載入期間 GetDesc 等約 24 萬次、原本每次全停約 22 µs。
+    // worker 不執行（可能配置 heap）。X64ARM_LOCAL_D3D11_REFLECTION=0 關閉。
+    if(symbol.starts_with("Reflect")){
+        if(!coordinator || !d3d11_local_reflection_enabled())return false;
+        switch(found->second.kind){
+        case Kind::Reflection:case Kind::Reflection10_1:case Kind::ReflectionBuffer:case Kind::ReflectionVariable:case Kind::ReflectionType:break;
+        default:return false;
+        }
+        if(!found->second.identity || !found->second.identity->reflection)return false;
+        d3d11_local_refusal=nullptr;return true;
+    }
     // 診斷：X64ARM_TRACE_D3D11_COORDINATED=1 統計到達協調者本地路徑的 Map／Unmap／CreateTexture2D 的資源型態與參數
     //（worker 已拒絕的呼叫），每 2^16 次與程序結束時列出前 24 名，用來判斷哪一類資源值得移到 worker 完成。只讀取。
     static const bool trace_coordinated=std::getenv("X64ARM_TRACE_D3D11_COORDINATED")!=nullptr;
@@ -1587,6 +1614,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
     };
     const auto create=[&](Kind kind,std::uint64_t device=0,bool api10=false,std::shared_ptr<NativeOpenGlContext> backend={}) {
         auto id=std::make_shared<Identity>();id->kind=kind;id->api10=api10 || (device && kind!=Kind::Context && object(device).identity->api10);id->root=interface(id,kind);
+        if(kind==Kind::Context)d3d11_->device_contexts.store(true,std::memory_order_relaxed);
         if(!id->api10 && (kind==Kind::Layout || kind==Kind::Blend)){
             static std::atomic<std::uint64_t> serials{};
             id->pipeline_state_serial=serials.fetch_add(1,std::memory_order_relaxed)+1;

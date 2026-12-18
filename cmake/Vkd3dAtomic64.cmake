@@ -4,6 +4,7 @@
 # - 原始／結構化緩衝區的 64 位元原子保留 32 位元元素指標（位址 = 位元組偏移 / 4），結果與運算元為 uint64，
 #   由 SPIRV-Cross（cmake/SpirvCrossAtomic64.cmake）重新解讀成 device atomic_ulong；
 # - 資源標籤 ENABLE_ATOMIC_64 只是宣告用途，接受而不再拒絕整個模組。
+# - DXC 通常把 RWTexture2D<uint64_t> 的元件型別寫成 U32，這種宣告由 cmake/Vkd3dAtomic64Typed.cmake 依指令判定。
 # Metal 只有無號 min／max 且不回傳原值，其餘運算由 SPIRV-Cross 明確拒絕。
 set(X64ARM_VKD3D_DXIL "${vkd3d_shader_SOURCE_DIR}/libs/vkd3d-shader/dxil.c")
 set(X64ARM_VKD3D_SPIRV "${vkd3d_shader_SOURCE_DIR}/libs/vkd3d-shader/spirv.c")

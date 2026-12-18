@@ -195,7 +195,9 @@ void VoiceGraph::submit(Voice voice,Packet packet){
         packet.raw=std::move(packet.pcm);packet.pcm.assign(bytes,0);packet.ready.assign(bytes/packet.block_output,false);
     }
     const auto frames=bytes/stride;
-    if(!packet.play_length){require(!packet.play_begin);packet.play_length=static_cast<unsigned>(frames);}
+    // PlayLength 為 0 表示播到緩衝結尾。文件寫 PlayBegin 此時也須為 0，但發行版 XAudio2 接受非 0 的 PlayBegin、從該處播到結尾
+    //（仁王的串流語音以 PlayBegin≠0、PlayLength=0 搭配無限迴圈送出，原本被拒後每秒重送約 100 次，聲音始終沒有播出）。
+    if(!packet.play_length){require(packet.play_begin<frames);packet.play_length=static_cast<unsigned>(frames)-packet.play_begin;}
     const auto infinite=packet.legacy_loop_count?UINT32_MAX:255U;
     const auto max_finite=packet.legacy_loop_count?0x100000U:254U;
     require(packet.play_begin<frames && packet.play_length<=frames-packet.play_begin &&

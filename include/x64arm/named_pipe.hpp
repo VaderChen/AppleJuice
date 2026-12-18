@@ -57,6 +57,8 @@ public:
     bool server() const;
     // 不取鎖的提示：為 true 時，同條件的 read（非 peek）必然仍回 pending。false 不代表有資料。
     bool read_would_block() const;
+    // 建立時固定的管線型別（PIPE_TYPE_MESSAGE），不需要 information() 的 session 鎖與存活檢查。
+    bool message_type() const noexcept;
     // 只有同一喚醒物件才可省略排程器定期輪詢；指標不同時保守退回原路徑。
     bool uses_wake(const SharedWake*) const noexcept;
     int descriptor() const;

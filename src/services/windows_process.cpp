@@ -1,4 +1,6 @@
 #include "process_exit_trace.hpp"
+#include "foreground_share.hpp"
+#include "../platform/macos/metal_gpu_pace.hpp"
 #include "dwm_thumbnails.hpp"
 #include "visible_processors.hpp"
 #include "smart_card_state.hpp"
@@ -488,7 +490,7 @@ struct RemoteSnapshotRequests {
 std::uint32_t request_remote_snapshots(const std::string &session, const std::vector<std::uint32_t> &ids, std::uint32_t self,
                                        std::uint32_t operation, HandleTransferState *transfer, bool external_io,
                                        RemoteSnapshotRequests &out, const std::function<void()> &poll,
-                                       const std::function<bool(std::uint32_t)> &available) {
+                                       const std::function<bool(std::uint32_t)> &available, bool deferred = false) {
     out.records.assign(ids.size(), nullptr);
     out.descriptors.assign(ids.size(), -1);
     out.item_of.assign(ids.size(), SIZE_MAX);
@@ -582,6 +584,11 @@ std::uint32_t request_remote_snapshots(const std::string &session, const std::ve
         out.item_of[index] = out.items.size();
         out.items.push_back(item);
         out.records[index] = std::move(record);
+    }
+    if (deferred) { // 呼叫端自行以 remote_process_batch_step 推進（見 park_system_handle_snapshot）。
+        if (transfer)
+            (void)detail::remote_process_batch_begin(*transfer, out.items);
+        return 0;
     }
     const auto started = std::chrono::steady_clock::now();
     if (transfer && !out.items.empty())
@@ -1424,6 +1431,38 @@ std::uint32_t WindowsServices::receive_console_control(GuestMemory& memory,std::
     if(!event && !detail::console_interrupt_accept(origin,sender))return 0;
     return queue_console_control(memory,event);
 }
+void WindowsServices::poll_foreground_share() {
+#if defined(__APPLE__)
+    const auto now = detail::monotonic_ticks() * 100;
+    if (now < foreground_share_next_ || !processes_ || !runtime_.network.external_io)
+        return;
+    static const bool enabled = [] {
+        const auto *value = std::getenv("X64ARM_FOREGROUND_SHARE");
+        return !value || std::string_view(value) != "0";
+    }();
+    if (!enabled) {
+        foreground_share_next_ = UINT64_MAX;
+        return;
+    }
+    foreground_share_next_ = now + detail::ForegroundShare::interval_ns;
+    if (!foreground_share_)
+        foreground_share_ = std::make_shared<detail::ForegroundShare>(mapping_session(), process_id(),
+                                                                      detail::ForegroundShare::ancestors_of(process_id()));
+    // 由使用者直接開啟的主程式（上層不是客體程序）不讓路：它可能是遊戲的啟動器或平台用戶端，正在回應遊戲的請求。
+    const bool yields = foreground_share_->poll(
+                            {now, host_present_count(), native_gui_ && native_gui_->input_active(), native_gui_ && gui_.active,
+                             [](std::uint32_t pid) { return !::kill(static_cast<pid_t>(pid), 0) || errno == EPERM; }}) &&
+                        remote_process_available(process_parent_id());
+    if (yields == foreground_yielding_)
+        return;
+    static const bool trace = std::getenv("X64ARM_TRACE_FOREGROUND_SHARE") != nullptr;
+    if (trace)
+        std::fprintf(stderr, "[foreground-share] pid=%u yields=%d\n", process_id(), yields);
+    if (!runtime_.process_background)
+        (void)::setpriority(PRIO_DARWIN_PROCESS, 0, yields ? PRIO_DARWIN_BG : 0);
+    foreground_yielding_ = yields;
+#endif
+}
 std::uint32_t WindowsServices::process_parent_id() const { return processes_ ? processes_->parent : 0; }
 std::vector<ProcessSnapshot::Thread> WindowsServices::local_thread_snapshot() {
     std::vector<ProcessSnapshot::Thread> entries;
@@ -1497,6 +1536,42 @@ std::uint32_t WindowsServices::capture_thread_snapshot(GuestMemory &memory,
     entries = std::move(captured);
     return 0;
 }
+// 推進停駐中的請求；全部到齊（或逾時）時回傳 true。
+bool WindowsServices::advance_remote_snapshot(detail::RemoteSnapshotWait& wait){
+    if(wait.done || !wait.items || !handle_transfers_)return true;
+    wait.done=!detail::remote_process_batch_step(*handle_transfers_,process_id(),*wait.items,[&](std::uint32_t pid){return remote_process_available(pid);},
+                                                 std::chrono::steady_clock::now()>=wait.deadline);
+    return wait.done;
+}
+bool WindowsServices::park_system_handle_snapshot(GuestState& state,GuestMemory& memory){
+#if !defined(_WIN32)
+    // X64ARM_REMOTE_SNAPSHOT_PARK=0 恢復在服務內同步等待（對照）。
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_REMOTE_SNAPSHOT_PARK");return !value || std::string_view(value)!="0";}();
+    const auto current=threads_.items.find(threads_.current);
+    // 巢狀呼叫（宿主端轉接）與協調者本地模式不能讓出執行緒；沒有其他執行緒時停駐沒有意義。
+    if(!enabled || local_plain_service_ || !runtime_.network.external_io || !handle_transfers_ || current==threads_.items.end() || threads_.items.size()<=1 ||
+       memory.load(GuestAddress{state.reg(Gpr::Rsp)},x86_?32:64)==nested_service_return)return false;
+    auto entry=remote_snapshot_waits_.find(threads_.current);
+    if(entry==remote_snapshot_waits_.end()){
+        // 等待期間被終止的執行緒不會回來取用，連同其暫存檔一起回收。
+        std::erase_if(remote_snapshot_waits_,[&](const auto& item){const auto thread=threads_.items.find(item.first);
+            return thread==threads_.items.end() || thread->second.status==ThreadStatus::Exited;});
+        auto requests=std::make_shared<RemoteSnapshotRequests>();auto wait=std::make_shared<detail::RemoteSnapshotWait>();
+        if(session_process_ids(wait->ids))return false;
+        if(request_remote_snapshots(mapping_session(),wait->ids,process_id(),14,handle_transfers_.get(),true,*requests,{},
+                                    [&](std::uint32_t pid){return remote_process_available(pid);},true))return false;
+        wait->items=&requests->items;wait->owner=std::move(requests);wait->deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        entry=remote_snapshot_waits_.emplace(threads_.current,std::move(wait)).first;
+    }
+    if(advance_remote_snapshot(*entry->second))return false;
+    auto& thread=current->second;thread.status=ThreadStatus::Waiting;thread.wait={};thread.wait.kind=ThreadWaitKind::RemoteSnapshot;
+    // 回覆抵達由轉移通道喚醒；期限只用來重送、核對對方是否仍存活與整體逾時。
+    thread.wait.deadline=runtime_.clock_ticks+remote_snapshot_recheck_ticks;
+    schedule(state,memory);return true;
+#else
+    (void)state;(void)memory;return false;
+#endif
+}
 std::uint32_t WindowsServices::capture_system_handles(GuestMemory& memory,std::vector<SystemHandleRecord>& entries){
     // 診斷：X64ARM_TRACE_SYSINFO 下分段累計（session 程序編號／遠端批次等待／本地與組裝），每 64 次印一次 [sysinfo16]。
     static const bool phase_trace=std::getenv("X64ARM_TRACE_SYSINFO")!=nullptr;
@@ -1514,13 +1589,20 @@ std::uint32_t WindowsServices::capture_system_handles(GuestMemory& memory,std::v
                          static_cast<double>(stats.ns[2])/1e6,static_cast<double>(stats.max_wait)/1e6);
         }
     } phase_clock{phase_trace,phase_stats};
-    std::vector<std::uint32_t> ids;if(const auto error=session_process_ids(ids))return error;
+    // 停駐後重新執行的呼叫：取用送出請求時的程序清單與已到齊的回覆。
+    std::shared_ptr<detail::RemoteSnapshotWait> parked;
+    if(const auto entry=remote_snapshot_waits_.find(threads_.current);entry!=remote_snapshot_waits_.end()){parked=std::move(entry->second);remote_snapshot_waits_.erase(entry);}
+    std::vector<std::uint32_t> ids;
+    if(parked && parked->done)ids=std::move(parked->ids);
+    else if(parked.reset();const auto error=session_process_ids(ids))return error;
     phase_clock.step();
     std::vector<SystemHandleRecord> captured;
 #if !defined(_WIN32)
     // 其他程序的 handle 清單一起送出請求、一起等回覆（各自寫入暫存檔），總耗時是最慢的一個而不是逐一相加。
-    RemoteSnapshotRequests remote;
-    if(const auto error=request_remote_snapshots(mapping_session(),ids,process_id(),14,handle_transfers_.get(),runtime_.network.external_io,remote,
+    RemoteSnapshotRequests requested;
+    auto& remote=parked?*static_cast<RemoteSnapshotRequests*>(parked->owner.get()):requested;
+    if(parked){}
+    else if(const auto error=request_remote_snapshots(mapping_session(),ids,process_id(),14,handle_transfers_.get(),runtime_.network.external_io,remote,
                                                  [&]{poll_handle_transfers(memory,true);},[&](std::uint32_t pid){return remote_process_available(pid);}))
         return error;
     phase_clock.items=remote.items.size();
@@ -3959,6 +4041,8 @@ std::uint32_t WindowsServices::local_process_priority_operation(std::uint32_t op
 #endif
     runtime_.process_priority_class = priority;
     runtime_.process_background = background;
+    foreground_yielding_ = false; // 上面已依客體設定重設，前景讓路於下次輪詢重新判斷
+    foreground_share_next_ = 0;
     if (processes_)
         detail::bump_process_snapshot(*processes_); // 基本優先順序列在其他程序的程序快照
     notify_concurrency_changed();

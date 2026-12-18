@@ -731,8 +731,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
                 shared_lock.reset();gui_.message_wait_deadlines.erase(key);threads_.items.at(threads_.current).wait={};
                 (void)dispatch_user_apc(state,memory,0xc0);return std::nullopt;
             }
-            else if(flags&1){if(input && std::all_of(signaled.begin(),signaled.end(),[](bool value){return value;})){result=0;ready=true;for(const auto h:handles){const auto f=runtime_.wait_objects.find(h);if(f!=runtime_.wait_objects.end() && runtime_.acquire_wait_object(f->second,threads_.current))result=0x80;}}}
-            else {for(unsigned i=0;i<count;++i)if(signaled[i]){result=i;ready=true;const auto f=runtime_.wait_objects.find(handles[i]);if(f!=runtime_.wait_objects.end() && runtime_.acquire_wait_object(f->second,threads_.current))result=0x80U+i;break;}if(!ready && input){result=count;ready=true;}}
+            // 共用 event／號誌的訊號可能在判斷後被不持鎖的單一物件等待取走（acquire_wait_objects 回 nullopt）：WaitAll 視為未就緒，
+            // 任一等待改試下一個已觸發的物件。
+            else if(flags&1){if(input && std::all_of(signaled.begin(),signaled.end(),[](bool value){return value;}))
+                if(const auto acquired=runtime_.acquire_wait_objects(handles,true,0,threads_.current)){result=*acquired!=SIZE_MAX?0x80U:0U;ready=true;}}
+            else {for(unsigned i=0;i<count;++i)if(signaled[i])if(const auto acquired=runtime_.acquire_wait_objects(handles,false,i,threads_.current)){result=*acquired!=SIZE_MAX?0x80U+i:i;ready=true;break;}
+                if(!ready && input){result=count;ready=true;}}
             shared_lock.reset();
             if(!ready && runtime_.clock_ticks<deadline){ThreadWait wait;wait.handles=std::move(handles);wait.deadline=deadline;wait.all=flags&1;wait.alertable=(flags&2)!=0;wait.gui_mask=mask;wait.gui_new_only=!(flags&4);wait.gui_callbacks=false;wait_gui_input(state,memory,std::move(wait));return std::nullopt;}
             gui_.message_wait_deadlines.erase(key);

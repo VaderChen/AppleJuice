@@ -8,6 +8,7 @@
 #include "monotonic_clock.hpp"
 #include "crt_bounded_length.hpp"
 #include "ansi_codepage.hpp"
+#include "nls_conversion.hpp"
 #include "dialing_codes.hpp"
 #include "token_elevation.hpp"
 #include "cabinet_archive.hpp"
@@ -2648,78 +2649,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
                 if(seen.size()<400 && seen.insert(std::to_string(codepage)+":"+hex).second)std::fprintf(stderr,"[mbtowc] codepage=%u page=%u flags=%#x count=%d capacity=%d bytes=%s\n",codepage,page,flags,count,capacity,hex.c_str());
             }
         }
-        const auto page_info=windows_nls_codepage(page);
-        const bool legacy_composition=codepage==0 || codepage==3 || page==1252;
-        const bool multibyte=page!=65001 && page!=1252;
-        // CP_ACP／CP_OEMCP／CP_THREAD_ACP 別名解析到 UTF-8 時，舊碼頁的組合／預設字元／最佳對應旗標（WC_COMPOSITECHECK、WC_DISCARDNS、WC_SEPCHARS、
-        // WC_DEFAULTCHAR、WC_NO_BEST_FIT_CHARS）照樣接受且不影響結果（Java 啟動器以 CP_THREAD_ACP 帶 0x640）。
-        // 虛擬系統的 ACP 就是 65001：程式從 GetACP()／LOCALE_IDEFAULTANSICODEPAGE／CRT 地區碼頁取得的 65001 代表「系統 ANSI 碼頁」，
-        // 依舊碼頁寫法帶 lpDefaultChar／lpUsedDefaultChar 與上述旗標（舊版 MSVC STL 的 _Wcrtomb 以地區碼頁、&defused 逐字轉換，
-        // std::codecvt／wstring_convert 都經過它）。文件規定明確 CP_UTF8 帶這兩個指標要回 ERROR_INVALID_PARAMETER，但在 ACP=65001 的系統上
-        // 兩種用法無法區分，因此 WideCharToMultiByte 的 65001 比照別名接受；lpUsedDefaultChar 在發生替換時設為 TRUE。
-        const bool ansi_alias=codepage==0 || codepage==1 || codepage==3 || (wide && codepage==65001 && process_ansi_is_utf8());
-        // 明確指定的舊碼頁（932、936、949、950、單位元組碼頁等）同樣接受組合／預設字元旗標：文件只規定 UTF-8、GB18030、UTF-7、
-        // ISO-2022（50220～50229）、ISCII（57002～57011）與 42 的 dwFlags 必須為 0（或只有 WC_ERR_INVALID_CHARS）。
-        // Ys Origin 以 WideCharToMultiByte(932, WC_COMPOSITECHECK|WC_DISCARDNS) 轉換所有介面字串，被拒絕時文字全部變空。
-        const bool flagless_page=page==42 || (page>=50220 && page<=50229) || (page>=57002 && page<=57011);
-        const auto allowed_flags=wide?(codepage==1252?0x6f0U:multibyte && page!=54936?(ansi_alias || !flagless_page?0x670U:0x400U):ansi_alias?0x6f0U:0x80U):(legacy_composition?0xfU:multibyte && page!=54936?0xfU:8U); // 多位元組碼頁同樣接受 MB_USEGLYPHCHARS（4）：只影響控制字元改用字形字元，轉換結果相同。
-        if (!page_info) fail(87);
-        else if(page==65000 && wide && (arg(6) || arg(7)))fail(87);
-        else if(page==65000 && flags)fail(1004);
-        else if((flags&~allowed_flags) || (!wide && (flags&3)==3))fail(1004);
-        else if (count == 0 || count < -1 || capacity < 0 || !arg(2) || (!arg(4) && capacity) || arg(2)==arg(4)) fail(87);
+        // 檢查與換算見 convert_nls_string（nls_conversion.hpp，worker 本地路徑共用）；這裡只寫回輸出與 LastError。
+        const auto converted=detail::convert_nls_string(memory,wide,codepage,flags,arg(2),count,arg(4),capacity,wide?arg(6):0,wide?arg(7):0);
+        if(converted.error==1113 || converted.error==50){fail(converted.error);arg.return_to(state,0);return std::nullopt;}
+        if(converted.error)fail(converted.error);
         else {
-            std::vector<std::uint8_t> output; std::size_t required = 0;
-            try {
-                if (wide) {
-                    std::u16string text;
-                    if (count == -1) { text = read_utf16(memory, GuestAddress{arg(2)}); text.push_back(0); }
-                    else {
-                        if (count > 1048576) throw HostCallFault("UTF-16 轉換超過上限");
-                        text=read_utf16_counted(memory,GuestAddress{arg(2)},static_cast<std::size_t>(count));
-                    }
-                    bool used_default=false;
-                    if(multibyte){
-                        std::string replacement(1,arg(6)?static_cast<char>(memory.load(GuestAddress{arg(6)},8)):'?');
-                        if(arg(6) && page_info->lead[static_cast<unsigned char>(replacement[0])])replacement.push_back(static_cast<char>(memory.load(GuestAddress{arg(6)+1},8)));
-                        auto converted=windows_nls_encode(text,page,(flags&0x400U)!=0,replacement,(flags&0x80U)!=0);if(!converted)throw std::invalid_argument("無法轉換指定碼頁");
-                        output=std::move(converted->bytes);used_default=converted->used_default;
-                    }else if(page==1252){const auto bytes=utf16_to_cp1252(text,arg(6)?static_cast<char>(memory.load(GuestAddress{arg(6)},8)):'?',used_default);output.assign(bytes.begin(),bytes.end());}
-                    else {
-                        // UTF-8：沒有 WC_ERR_INVALID_CHARS 時，孤立的代理字元依 Windows（Vista 起）換成 U+FFFD；有此旗標才回 ERROR_NO_UNICODE_TRANSLATION。
-                        std::u16string repaired;
-                        if(!(flags&0x80U))for(std::size_t i=0;i<text.size();++i){
-                            const auto unit=text[i];
-                            const bool high=unit>=0xd800 && unit<=0xdbff,low=unit>=0xdc00 && unit<=0xdfff;
-                            const bool paired=high && i+1<text.size() && text[i+1]>=0xdc00 && text[i+1]<=0xdfff;
-                            if((high && !paired) || low){if(!used_default)repaired.assign(text,0,i);used_default=true;repaired.push_back(0xfffd);continue;}
-                            if(used_default){repaired.push_back(unit);if(paired)repaired.push_back(text[i+1]);}
-                            if(paired)++i;
-                        }
-                        const auto bytes=utf16_to_utf8(used_default?std::u16string_view(repaired):std::u16string_view(text));output.assign(bytes.begin(),bytes.end());
-                    }
-                    if(arg(7))memory.store(GuestAddress{arg(7)},32,used_default?1:0);required=output.size();
-                } else {
-                    std::string text;
-                    if (count == -1) { text = read_ansi(memory, arg(2)); text.push_back(0); }
-                    else {
-                        if (count > 1048576) throw HostCallFault("UTF-8 轉換超過上限");
-                        text.resize(static_cast<std::size_t>(count));
-                        memory.read(GuestAddress{arg(2)},std::span(reinterpret_cast<std::uint8_t*>(text.data()),text.size()));
-                    }
-                    std::u16string converted;
-                    if(multibyte){auto value=windows_nls_decode(text,page,(flags&8)!=0);if(!value)throw std::invalid_argument("無效的多位元組字元");converted=std::move(*value);}
-                    else converted=page==1252?cp1252_to_utf16(text):(flags&8)?utf8_to_utf16(text):utf8_to_utf16_lossy(text);
-                    // 相容延伸：虛擬 UTF-8 ACP/THREAD_ACP 仍接受舊 CRT 的組合旗標。
-                    // 明確 CP_UTF8 保持僅 0/MB_ERR_INVALID_CHARS；不忽略 NFC/NFD 語意。
-                    // CP1252 的映射字元已是 NFC；ACP 的既有 flags=0/8 保留 UTF-8 碼點。
-                    if((page==1252 && (flags&2)) || ((multibyte || codepage==0 || codepage==3) && (flags&3))){auto normalized=normalize_utf16(converted,(flags&2)==0);if(!normalized){fail(50);arg.return_to(state,0);return std::nullopt;}converted=std::move(*normalized);}
-                    required = converted.size(); output = utf16_bytes(converted); output.resize(required * 2);
-                }
-            } catch (const std::invalid_argument&) { fail(1113); arg.return_to(state, 0); return std::nullopt; }
-            if (!capacity) result = required;
-            else if (static_cast<std::size_t>(capacity) < required) fail(122);
-            else { memory.write(GuestAddress{arg(4)}, output); result = required; }
+            if(wide && arg(7))memory.store(GuestAddress{arg(7)},32,converted.used_default?1:0);
+            if (!capacity) result = converted.required;
+            else if (static_cast<std::size_t>(capacity) < converted.required) fail(122);
+            else { memory.write(GuestAddress{arg(4)}, converted.output); result = converted.required; }
         }
     } else if (symbol == "AreFileApisANSI") result = 1;
     else if(symbol=="IsDBCSLeadByteEx"){
@@ -2775,4 +2713,84 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
     arg.return_to(state, result,symbol=="VerSetConditionMask" || symbol=="GetEnabledXStateFeatures" || symbol=="RtlGetEnabledExtendedFeatures"); return std::nullopt;
 }
 #include "windows_resutils.inc"
+}
+
+namespace x64arm::detail {
+NlsConversion convert_nls_string(GuestMemory& memory,bool wide,std::uint32_t codepage,std::uint32_t flags,std::uint64_t source,
+                                 std::int32_t count,std::uint64_t destination,std::int32_t capacity,std::uint64_t default_char,
+                                 std::uint64_t used_default_pointer){
+    NlsConversion result;const auto fail=[&](std::uint32_t error){result.error=error;return result;};
+    const auto page=resolve_ansi_alias(codepage);
+    const auto page_info=windows_nls_codepage(page);
+    const bool legacy_composition=codepage==0 || codepage==3 || page==1252;
+    const bool multibyte=page!=65001 && page!=1252;
+    // CP_ACP／CP_OEMCP／CP_THREAD_ACP 別名解析到 UTF-8 時，舊碼頁的組合／預設字元／最佳對應旗標（WC_COMPOSITECHECK、WC_DISCARDNS、WC_SEPCHARS、
+    // WC_DEFAULTCHAR、WC_NO_BEST_FIT_CHARS）照樣接受且不影響結果（Java 啟動器以 CP_THREAD_ACP 帶 0x640）。
+    // 虛擬系統的 ACP 就是 65001：程式從 GetACP()／LOCALE_IDEFAULTANSICODEPAGE／CRT 地區碼頁取得的 65001 代表「系統 ANSI 碼頁」，
+    // 依舊碼頁寫法帶 lpDefaultChar／lpUsedDefaultChar 與上述旗標（舊版 MSVC STL 的 _Wcrtomb 以地區碼頁、&defused 逐字轉換，
+    // std::codecvt／wstring_convert 都經過它）。文件規定明確 CP_UTF8 帶這兩個指標要回 ERROR_INVALID_PARAMETER，但在 ACP=65001 的系統上
+    // 兩種用法無法區分，因此 WideCharToMultiByte 的 65001 比照別名接受；lpUsedDefaultChar 在發生替換時設為 TRUE。
+    const bool ansi_alias=codepage==0 || codepage==1 || codepage==3 || (wide && codepage==65001 && process_ansi_is_utf8());
+    // 明確指定的舊碼頁（932、936、949、950、單位元組碼頁等）同樣接受組合／預設字元旗標：文件只規定 UTF-8、GB18030、UTF-7、
+    // ISO-2022（50220～50229）、ISCII（57002～57011）與 42 的 dwFlags 必須為 0（或只有 WC_ERR_INVALID_CHARS）。
+    // Ys Origin 以 WideCharToMultiByte(932, WC_COMPOSITECHECK|WC_DISCARDNS) 轉換所有介面字串，被拒絕時文字全部變空。
+    const bool flagless_page=page==42 || (page>=50220 && page<=50229) || (page>=57002 && page<=57011);
+    const auto allowed_flags=wide?(codepage==1252?0x6f0U:multibyte && page!=54936?(ansi_alias || !flagless_page?0x670U:0x400U):ansi_alias?0x6f0U:0x80U):(legacy_composition?0xfU:multibyte && page!=54936?0xfU:8U); // 多位元組碼頁同樣接受 MB_USEGLYPHCHARS（4）：只影響控制字元改用字形字元，轉換結果相同。
+    if (!page_info) return fail(87);
+    if(page==65000 && wide && (default_char || used_default_pointer))return fail(87);
+    if(page==65000 && flags)return fail(1004);
+    if((flags&~allowed_flags) || (!wide && (flags&3)==3))return fail(1004);
+    if (count == 0 || count < -1 || capacity < 0 || !source || (!destination && capacity) || source==destination) return fail(87);
+    {
+        auto& output=result.output; auto& required=result.required;
+        try {
+            if (wide) {
+                std::u16string text;
+                if (count == -1) { text = read_utf16(memory, GuestAddress{source}); text.push_back(0); }
+                else {
+                    if (count > 1048576) throw HostCallFault("UTF-16 轉換超過上限");
+                    text=read_utf16_counted(memory,GuestAddress{source},static_cast<std::size_t>(count));
+                }
+                bool used_default=false;
+                if(multibyte){
+                    std::string replacement(1,default_char?static_cast<char>(memory.load(GuestAddress{default_char},8)):'?');
+                    if(default_char && page_info->lead[static_cast<unsigned char>(replacement[0])])replacement.push_back(static_cast<char>(memory.load(GuestAddress{default_char+1},8)));
+                    auto converted=windows_nls_encode(text,page,(flags&0x400U)!=0,replacement,(flags&0x80U)!=0);if(!converted)throw std::invalid_argument("無法轉換指定碼頁");
+                    output=std::move(converted->bytes);used_default=converted->used_default;
+                }else if(page==1252){const auto bytes=utf16_to_cp1252(text,default_char?static_cast<char>(memory.load(GuestAddress{default_char},8)):'?',used_default);output.assign(bytes.begin(),bytes.end());}
+                else {
+                    // UTF-8：沒有 WC_ERR_INVALID_CHARS 時，孤立的代理字元依 Windows（Vista 起）換成 U+FFFD；有此旗標才回 ERROR_NO_UNICODE_TRANSLATION。
+                    std::u16string repaired;
+                    if(!(flags&0x80U))for(std::size_t i=0;i<text.size();++i){
+                        const auto unit=text[i];
+                        const bool high=unit>=0xd800 && unit<=0xdbff,low=unit>=0xdc00 && unit<=0xdfff;
+                        const bool paired=high && i+1<text.size() && text[i+1]>=0xdc00 && text[i+1]<=0xdfff;
+                        if((high && !paired) || low){if(!used_default)repaired.assign(text,0,i);used_default=true;repaired.push_back(0xfffd);continue;}
+                        if(used_default){repaired.push_back(unit);if(paired)repaired.push_back(text[i+1]);}
+                        if(paired)++i;
+                    }
+                    const auto bytes=utf16_to_utf8(used_default?std::u16string_view(repaired):std::u16string_view(text));output.assign(bytes.begin(),bytes.end());
+                }
+                result.used_default=used_default;required=output.size();
+            } else {
+                std::string text;
+                if (count == -1) { text = read_ansi(memory, source); text.push_back(0); }
+                else {
+                    if (count > 1048576) throw HostCallFault("UTF-8 轉換超過上限");
+                    text.resize(static_cast<std::size_t>(count));
+                    memory.read(GuestAddress{source},std::span(reinterpret_cast<std::uint8_t*>(text.data()),text.size()));
+                }
+                std::u16string converted;
+                if(multibyte){auto value=windows_nls_decode(text,page,(flags&8)!=0);if(!value)throw std::invalid_argument("無效的多位元組字元");converted=std::move(*value);}
+                else converted=page==1252?cp1252_to_utf16(text):(flags&8)?utf8_to_utf16(text):utf8_to_utf16_lossy(text);
+                // 相容延伸：虛擬 UTF-8 ACP/THREAD_ACP 仍接受舊 CRT 的組合旗標。
+                // 明確 CP_UTF8 保持僅 0/MB_ERR_INVALID_CHARS；不忽略 NFC/NFD 語意。
+                // CP1252 的映射字元已是 NFC；ACP 的既有 flags=0/8 保留 UTF-8 碼點。
+                if((page==1252 && (flags&2)) || ((multibyte || codepage==0 || codepage==3) && (flags&3))){auto normalized=normalize_utf16(converted,(flags&2)==0);if(!normalized)return fail(50);converted=std::move(*normalized);}
+                required = converted.size(); output = utf16_bytes(converted); output.resize(required * 2);
+            }
+        } catch (const std::invalid_argument&) { output.clear(); required=0; return fail(1113); }
+    }
+    return result;
+}
 }

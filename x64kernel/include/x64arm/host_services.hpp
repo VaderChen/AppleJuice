@@ -29,6 +29,7 @@
 #define X64ARM_HOST_SERVICES_RESIDENT_PARALLEL 1
 #define X64ARM_HOST_SERVICES_RESIDENT_TIMESTAMP 1
 #define X64ARM_HOST_SERVICES_RESIDENT_ACTIVE_CONTEXTS 1
+#define X64ARM_HOST_SERVICES_RESIDENT_INPLACE 1
 #define X64ARM_HOST_SERVICES_COORDINATED_SERVICE 1
 #define X64ARM_HOST_SERVICES_RESIDENT_SERVICE_REQUEST 1
 #define X64ARM_HOST_SERVICES_RESIDENT_CONTROL_REQUEST 1
@@ -177,6 +178,8 @@ public:
     // 協調者可能在 worker 執行時本地完成虛擬記憶體服務而插入／刪除區域；服務層以同一把映射讀寫鎖排除。
     // 必須可巢狀、不拋出，持有期間不得等待客體狀態。
     virtual void resident_mapping_read(bool acquire) const noexcept {(void)acquire;}
+    // 持有上述讀鎖期間，是否有要改映射的一方正在等它釋放。一次處理很多指令的持有者據此在指令邊界放開再取，不讓對方等整段。
+    virtual bool resident_mapping_contended() const noexcept {return false;}
     // 明確允許在此預算內延後 after_instructions；期間服務入口與映射不可變更。
     // 預設關閉，保留依賴每區塊回呼的自訂服務；仍受 instruction_slice 限制。
     virtual std::uint64_t native_chain_limit() const noexcept { return 0; }
@@ -309,6 +312,10 @@ public:
     // true 已完成服務與返回，false 完全沒有客體副作用；例外隨原 context
     // 保存，交既有服務例外流程收尾，不重複執行可能已產生副作用的操作。
     virtual bool resident_coordinated_service(GuestState&,GuestMemory&) {return false;}
+    // 協調者閒置等信箱時會交出協調權；取得協調權的 worker 可自己呼叫 resident_coordinated_service，省掉兩次執行緒交接。
+    // 回 true 表示這個入口允許在 worker 的宿主執行緒上這樣完成：不依賴宿主主執行緒（AppKit 等）、不等待其他 worker、
+    // 通常會直接完成。契約與協調者呼叫時相同（其他 worker 可能仍在執行；拒絕時完全沒有客體副作用）。
+    virtual bool resident_inplace_service(GuestAddress) const noexcept {return false;}
     virtual std::string_view name(GuestAddress address) const noexcept = 0;
     virtual std::optional<std::uint32_t> invoke(GuestState& state, GuestMemory& memory) = 0;
     // 協調者在所有 worker 停止的一致邊界，為指定客體借用私人錯誤格位。

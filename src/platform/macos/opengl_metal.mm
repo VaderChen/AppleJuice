@@ -18,6 +18,7 @@
 #include "x64arm/gl_spirv.hpp"
 #include "fixed_metal_library.hpp"
 #include "opengl_lighting.hpp"
+#include "metal_gpu_pace.hpp"
 #include "resource_usage.hpp"
 #include "x64arm/windows_opengl.hpp"
 #include "x64arm/gl_pixel_statistics.hpp"
@@ -75,6 +76,7 @@
 #include <fstream>
 #include <filesystem>
 #include <unistd.h>
+#include <execinfo.h>
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <sstream>
@@ -494,7 +496,8 @@ struct State {
 };
 struct Array {int size{};unsigned type{};std::vector<std::uint8_t> bytes;bool enabled{};};
 using FixedArrays=std::array<Array,gl_client_array_count>;
-struct ViewUse {unsigned count{};CALayer* original;bool wanted{};};
+// 同一個檢視可同時掛多個繪圖內容（例如程式先後建立兩個裝置）：layers 依掛接順序記錄各自的圖層，卸除時把檢視交還仍在使用者。
+struct ViewUse {unsigned count{};CALayer* original;bool wanted{};std::vector<CALayer*> layers;};
 std::map<void*,ViewUse> metal_view_users;
 #include "metal_gl_reset.inc"
 // 命令緩衝只是被別處的 GPU 錯誤復原波及（IOGPU InnocentVictim：其他程序或佇列的命令故障，系統重設 GPU 時丟棄了在途批次），
@@ -1463,6 +1466,7 @@ private:
     std::shared_ptr<macos_detail::GuiTiming> timing_=macos_detail::gui_timing();
     std::uint64_t timing_surface_=timing_?timing_->surface():0,timing_frame_{};
     macos_detail::MetalFrameTiming trace_frame(id<MTLCommandBuffer> command,double request){
+        pace_gpu_present();
         if(!timing_)return {};
         macos_detail::MetalFrameTiming record{timing_,timing_surface_,++timing_frame_,width_,height_,request,CACurrentMediaTime()};
         record.submit(command);return record;
@@ -1542,8 +1546,29 @@ private:
     // UAV 對 UAV 不補：D3D12 規範明定應用程式確定存取順序無關時可不下 UAV barrier，UE5 RDG 的 UAV overlap 即以此讓
     // 連續 dispatch 重疊（SILENT HILL f 改 Concurrent 約 +17%，對 UAV 也補屏障則回到 Serial 的幀率）。無界描述元表不追蹤。
     std::vector<const GraphicsResource*> compute_written_;
+    // D3D11 規定 dispatch 依序看見先前的寫入，但沒有共用資源的 dispatch 先後無法觀察；實機驅動只在讀寫相衝突時才等待。
+    // 仁王每幀約 550 個 1×1×1 的小型模擬 dispatch，遊戲已排成「同一階段先對全部物件做完」，逐一排空每幀多花約 4 ms GPU。
+    // 依著色器實際宣告的槽位比對：讀取自上次屏障以來寫過的資源，或寫入自上次屏障以來讀過／寫過的資源，才補屏障。
+    // 無法逐項確認的情形（描述元表、placed／分塊資源可能共用記憶體）一律補。X64ARM_METAL_DISPATCH_OVERLAP=0 恢復逐一依序。
+    static bool metal_dispatch_overlap() noexcept {static const bool value=[] {const auto* text=std::getenv("X64ARM_METAL_DISPATCH_OVERLAP");return !text || std::string_view(text)!="0";}();return value;}
+    static std::uint64_t next_compute_epoch() noexcept {static std::atomic<std::uint64_t> value{0};return value.fetch_add(1,std::memory_order_relaxed)+1;}
+    std::uint64_t compute_epoch_{};
+    // 有相衝突（須先補屏障）時傳回 true；record 為 true 時改為登記本次的讀寫。
+    bool compute_conflict(const GraphicsStage& stage,const GraphicsResource* extra,bool record);
     void compute_order(id<MTLComputeCommandEncoder> encoder,const GraphicsStage* stage,const GraphicsResource* extra=nullptr){
         if(!metal_concurrent_compute()){compute_dirty_=true;return;}
+        const bool implicit=stage && !stage->explicit_uav_order && metal_dispatch_overlap();
+        if(implicit){
+            // 同一個 encoder 內前面有未登記讀寫的 dispatch（其他呼叫端或 D3D12 語義）時 compute_epoch_ 為 0，先補屏障再開始登記。
+            const bool barrier=compute_dirty_ && (!compute_epoch_ || compute_barrier_pending_ || compute_conflict(*stage,extra,false));
+            if(barrier){[encoder memoryBarrierWithScope:MTLBarrierScopeBuffers|MTLBarrierScopeTextures];++compute_barriers_;}
+            else if(compute_dirty_)++compute_overlaps_;
+            if(barrier || !compute_dirty_ || !compute_epoch_)compute_epoch_=next_compute_epoch();
+            // 無法逐項登記者（描述元表）留下待補屏障，下一個 dispatch 一律先排空。
+            compute_barrier_pending_=compute_conflict(*stage,extra,true);compute_written_.clear();compute_dirty_=true;return;
+        }
+        // 先前以依序語義重疊編入的 dispatch 沒有列在 compute_written_：改用其他語義前先排空。
+        if(compute_epoch_){compute_barrier_pending_=true;compute_epoch_=0;}
         if(compute_dirty_){
             bool barrier=!stage || !stage->explicit_uav_order || compute_barrier_pending_ || compute_written_.size()>64;
             if(!barrier){
@@ -1556,7 +1581,7 @@ private:
             if(barrier){[encoder memoryBarrierWithScope:MTLBarrierScopeBuffers|MTLBarrierScopeTextures];++compute_barriers_;compute_written_.clear();}
             else ++compute_overlaps_;
         }else compute_written_.clear();
-        compute_barrier_pending_=false;compute_dirty_=true;
+        compute_barrier_pending_=!stage;compute_dirty_=true; // 呼叫端沒有提供讀寫清單時，下一個 dispatch 一律先排空。
         if(stage){
             for(const auto& v:stage->unordered)if(v.resource)compute_written_.push_back(v.resource.get());
             for(const auto& t:stage->tables)if(t.type==7 || t.type==9)for(const auto& v:t.views)if(v.resource)compute_written_.push_back(v.resource.get());
@@ -1610,6 +1635,7 @@ private:
         if(!resource)return false;auto& r=metal_resource(resource);
         return r.gpu_write_mark==submissions_+1 || (main_uav_writes_ && (r.desc.bind&0x90U));}
     static bool tessellation_coalesce() noexcept {static const bool value=[] {const auto* text=std::getenv("X64ARM_METAL_TESSELLATION_COALESCE");return !text || std::string_view(text)!="0";}();return value;}
+    static bool metal_encoder_commit() noexcept {static const bool value=[] {const auto* text=std::getenv("X64ARM_METAL_ENCODER_COMMIT");return text && std::string_view(text)=="1";}();return value;}
     void begin_commands(bool gpu_work=true,const char* why=nullptr){
         // 細分 compute 排到主命令緩衝之前的前提是它讀的緩衝沒有在主緩衝內被 GPU 寫過：
         // 只寫附件、貼圖或自用暫存緩衝的工作不必記；上傳與緩衝複製在資源上蓋標記；運算／UAV／串流輸出記入 main_uav_writes_；其餘（未標原因）一律視為目標不明。
@@ -1627,6 +1653,9 @@ private:
         end_open_render(why);const bool had_render=pass_ended_;
         // GPU 剖析：每個 encoder 各用一個命令緩衝並等它完成，命令緩衝不重疊，時間才能歸屬到 encoder 標籤（FPS 不可比較）。
         if(metal_gpu_profile() && !metal_gpu_profile_async() && commands_ && !flushing_ && !hang_labels_.empty())flush(true,"gpu_profile");
+        // 診斷：X64ARM_METAL_ENCODER_COMMIT=1 每個繪圖 pass 結束就提交（不等待），搭配 X64ARM_METAL_PASS_TRACE／TIMELINE 由命令緩衝起訖時間
+        // 取得逐 pass 的 GPU 時間；不使用 GPU 計數器取樣。
+        else if(had_render && commands_ && !flushing_ && metal_encoder_commit())flush(false,"encoder_commit");
         else if(had_render && !flushing_ && batch_pass_aligned()){
             if(pending_>=metal_batch_limit())flush(false,"batch_pass");
             else if(idle_commit_ && flight_limit_>=8 && pending_>=idle_commit_ && gpu_running_dry())flush(false,"batch_idle");
@@ -1886,15 +1915,34 @@ private:
     void graphics_write_buffer(const std::shared_ptr<GraphicsResource>&,std::span<const std::uint8_t>,std::uint32_t);
     // Windows 的 flip model 交換鏈接管視窗後，GDI 內容不再顯示。GDI raster 以子 view 疊在同一個 NSView 上，
     // 會蓋住本 context 替換的 view 圖層：呈現時隱藏，卸離時恢復。
+    // 圖層掛接／卸除在服務或呈現執行緒上進行，這些執行緒不會回到 AppKit run loop：隱含交易沒有人提交時，
+    // 視窗伺服器看不到新的圖層樹，視窗停在原本的底色（仁王整個視窗全白，引擎內的呈現表面正常）。
+    // 原本只有 raster_overlays 在隱藏 GDI 疊層時順帶提交，從未有 GDI 表面的視窗就不會提交。X64ARM_METAL_ATTACH_FLUSH=0 關閉對照。
+    // 診斷（X64ARM_TRACE_METAL_PRESENT=1）：掛接／卸除與每 120 次呈現輸出執行緒、路徑、圖層與 drawable 的對應。
+    static bool present_trace(){static const bool enabled=[] {const auto* value=std::getenv("X64ARM_TRACE_METAL_PRESENT");return value && std::string_view(value)=="1";}();return enabled;}
+    void present_note(const char* what,id drawable=nil){
+        if(!present_trace())return;
+        std::fprintf(stderr,"[metal_present] %s self=%p main=%d view=%p layer=%p view_layer=%p window=%ld interval=%d swaps=%llu drawable=%p drawable_layer=%p contents=%p size=%ux%u users=%zu\n",what,static_cast<void*>(this),
+            static_cast<int>(pthread_main_np()),(__bridge void*)view_,(__bridge void*)layer_,view_?(__bridge void*)view_.layer:nullptr,view_?static_cast<long>(view_.window.windowNumber):-1L,interval_,
+            static_cast<unsigned long long>(present_trace_count_),(__bridge void*)drawable,drawable?(__bridge void*)[(id<CAMetalDrawable>)drawable layer]:nullptr,layer_?(__bridge void*)layer_.contents:nullptr,width_,height_,[&]{const auto it=metal_view_users.find((__bridge void*)view_);return it==metal_view_users.end()?std::size_t{}:static_cast<std::size_t>(it->second.count);}());
+    }
+    std::uint64_t present_trace_count_{};
+    // 更換檢視的圖層後立即提交：掛接、卸除與重新繫結可能在沒有 run loop 的執行緒（D3D11 命令執行緒）進行，隱含交易不會自行提交，
+    // 視窗會一直顯示更換前的圖層。《仁王》先後掛兩個繪圖內容、後者卸除時檢視回到原圖層，之後由命令執行緒繫結回來的圖層
+    // 從未提交，視窗整片白色（引擎內的畫面正確）。
+    static void layer_tree_commit(){[CATransaction flush];}
     void raster_overlays(bool hidden){
         if(!view_)return;bool changed=false;
         for(NSView* sub in view_.subviews)if([sub.identifier isEqualToString:@"x64arm-raster-presentation"] && sub.hidden!=hidden){sub.hidden=hidden;changed=true;}
         if(changed)[CATransaction flush];
     }
-    void detach(){if(!view_)return;auto it=metal_view_users.find((__bridge void*)view_);if(it!=metal_view_users.end()){
+    void detach(){if(!view_)return;present_note("detach");auto it=metal_view_users.find((__bridge void*)view_);if(it!=metal_view_users.end()){
         raster_overlays(false);
-        if(view_.layer==layer_)view_.layer=it->second.original;
-        if(--it->second.count==0){view_.layer=it->second.original;view_.wantsLayer=it->second.wanted;if([view_ respondsToSelector:NSSelectorFromString(@"setOpenGLManaged:")])[view_ setValue:@NO forKey:@"openGLManaged"];metal_view_users.erase(it);[view_ setNeedsDisplay:YES];}}
+        auto& layers=it->second.layers;std::erase(layers,static_cast<CALayer*>(layer_));
+        // 還有其他繪圖內容使用這個檢視：直接交給最後掛接者的圖層，不經過原圖層（否則到對方下次呈現前視窗是空白的）。
+        if(view_.layer==layer_)view_.layer=layers.empty()?it->second.original:layers.back();
+        if(--it->second.count==0){view_.layer=it->second.original;view_.wantsLayer=it->second.wanted;if([view_ respondsToSelector:NSSelectorFromString(@"setOpenGLManaged:")])[view_ setValue:@NO forKey:@"openGLManaged"];metal_view_users.erase(it);[view_ setNeedsDisplay:YES];}
+        layer_tree_commit();}
         view_=nil;layer_=nil;
     }
     Matrix& matrix(){return matrix_stack().back();}
@@ -2701,7 +2749,7 @@ public:
         drawable(view,w,h);
     }}
     ~MetalGl()override{if(shader_queue_)dispatch_sync(shader_queue_,^{});end_open_render();if(reset_.lost()){side_commands_=nil;commands_=nil;}if(side_commands_){[side_commands_ commit];side_commands_=nil;}if(commands_){if(commands_gpu_work_)track_gpu_commands(commands_);[commands_ commit];[commands_ waitUntilCompleted];}for(const auto& flight:flights_)[flight.command waitUntilCompleted];finish_immediate_present();gl_bind_program(0);while(!gl_.pipelines.empty())gl_delete_program_pipeline(gl_.pipelines.begin()->first);if(std::getenv("X64ARM_METAL_IMMUTABLE_STATE_CACHE"))std::fprintf(stderr,"[metal-state-cache] enabled=%u depth_hits=%llu depth_builds=%llu sampler_hits=%llu sampler_builds=%llu waits=%llu resource_waits=%llu wait_ns=%llu\n",immutable_state_cache_enabled()?1U:0U,static_cast<unsigned long long>(depth_state_hits_),static_cast<unsigned long long>(depth_state_builds_),static_cast<unsigned long long>(sampler_state_hits_),static_cast<unsigned long long>(sampler_state_builds_),static_cast<unsigned long long>(wait_count_),static_cast<unsigned long long>(resource_wait_count_),static_cast<unsigned long long>(wait_ns_));if(std::getenv("X64ARM_METAL_CONSTANT_UPLOAD_SNAPSHOT"))std::fprintf(stderr,"[metal-constant-upload] enabled=%u skips=%llu saved_bytes=%llu\n",MetalResource::constant_snapshot_enabled()?1U:0U,static_cast<unsigned long long>(constant_upload_skips_),static_cast<unsigned long long>(constant_upload_saved_bytes_));if(std::getenv("X64ARM_METAL_STREAM_OUTPUT_GPU"))std::fprintf(stderr,"[metal-stream-output] draws=%llu bytes=%llu\n",static_cast<unsigned long long>(stream_gpu_draws_),static_cast<unsigned long long>(stream_gpu_bytes_));detach();}
-    void bind()override{if(view_ && view_.layer!=layer_)view_.layer=layer_;}
+    void bind()override{if(view_ && view_.layer!=layer_){present_note("bind_steal");view_.layer=layer_;layer_tree_commit();}}
     void drawable(void* raw,unsigned w,unsigned h)override{@autoreleasepool{
         if(reset_.lost())return;
         if(!w || !h || w>16384 || h>16384 || std::uint64_t{w}*h>64*1024*1024)throw std::bad_alloc{};
@@ -2750,7 +2798,7 @@ public:
             }
             MetalEncoderScope scope{[commands_ renderCommandEncoderWithDescriptor:pass]};
         }
-        auto view=(__bridge NSView*)raw;if(view!=view_){finish_immediate_present();immediate_unavailable_=false;detach();if(view){view_=view;auto& use=metal_view_users[raw];if(!use.count){use.original=view.layer;use.wanted=view.wantsLayer;}++use.count;view.wantsLayer=YES;layer_=[CAMetalLayer layer];layer_.device=device_;layer_.pixelFormat=MTLPixelFormatBGRA8Unorm;layer_.framebufferOnly=NO;drawable_limit_=layer_.maximumDrawableCount>1?layer_.maximumDrawableCount-1:1;metal_hud_register(layer_);view.layer=layer_;if([view respondsToSelector:NSSelectorFromString(@"setOpenGLManaged:")])[view setValue:@YES forKey:@"openGLManaged"];}}
+        auto view=(__bridge NSView*)raw;if(view!=view_){finish_immediate_present();immediate_unavailable_=false;detach();if(view){view_=view;auto& use=metal_view_users[raw];if(!use.count){use.original=view.layer;use.wanted=view.wantsLayer;}++use.count;view.wantsLayer=YES;layer_=[CAMetalLayer layer];layer_.device=device_;layer_.pixelFormat=MTLPixelFormatBGRA8Unorm;layer_.framebufferOnly=NO;drawable_limit_=layer_.maximumDrawableCount>1?layer_.maximumDrawableCount-1:1;metal_hud_register(layer_);view.layer=layer_;use.layers.push_back(layer_);if([view respondsToSelector:NSSelectorFromString(@"setOpenGLManaged:")])[view setValue:@YES forKey:@"openGLManaged"];layer_tree_commit();present_note("attach");if(present_trace() && use.count>1){void* frames[40];backtrace_symbols_fd(frames,backtrace(frames,40),2);}}}
         if(layer_){layer_.drawableSize=CGSizeMake(w*present_scale_,h*present_scale_);layer_.displaySyncEnabled=interval_!=0 || interpolation_active_.load(std::memory_order_relaxed);}bind();
     }}
     bool graphics_present_ready()const noexcept override{
@@ -2762,7 +2810,7 @@ public:
     // D3D11／D3D12 每次 Present 都會設定同步間隔：只有間隔改變時才收掉呈現執行緒。原本間隔為 1 時每幀都銷毀並重建排隊呈現器
     //（等前一幀上屏、重配快照貼圖、重開執行緒），垂直同步佇列形同無效。
     bool swap_interval(std::int32_t n)override{if(n<0 || n>1)return false;if(n!=interval_)finish_immediate_present();interval_=n;if(layer_)layer_.displaySyncEnabled=n!=0 || interpolation_active_.load(std::memory_order_relaxed);return true;}
-    bool swap()override{@autoreleasepool{if(reset_.lost())return false;const auto request=timing_ && layer_?CACurrentMediaTime():0;metal_pass_trace_present();bind();if(layer_)raster_overlays(true);begin_commands();
+    bool swap()override{@autoreleasepool{if(reset_.lost())return false;if(present_trace() && present_trace_count_++%120==0)present_note("swap");const auto request=timing_ && layer_?CACurrentMediaTime():0;metal_pass_trace_present();bind();if(layer_)raster_overlays(true);begin_commands();
         id<MTLTexture> presented=color_;
         // 畫面內插：D3D9 與 OpenGL 直接呼叫 swap，沒有經過交換鏈呈現；在這裡把完成的畫面交給內插器（條件與交換鏈路徑相同）。
         if(!interpolation_fed_){
@@ -2792,6 +2840,7 @@ public:
             // 原本放大模式由繪製執行緒自己取 drawable，畫面被壓在螢幕更新率、讀檔也受拖累（電馭叛客讀檔 72 對 19～29 秒）。X64ARM_METAL_UPSCALE_IMMEDIATE=0 關閉。
             if(!immediate_presenter_)try{immediate_presenter_=std::make_unique<MetalImmediatePresenter>(device_,layer_,width_*present_scale_,height_*present_scale_);}catch(const std::bad_alloc&){immediate_unavailable_=true;}
             if(immediate_presenter_){
+                if(present_trace() && present_trace_count_%120==1)present_note("immediate");
                 const auto index=immediate_presenter_->prepare();
                 id<MTLTexture> shown=presented;unsigned shown_width=width_,shown_height=height_;
                 if(present_scale_>1){
@@ -2820,6 +2869,7 @@ public:
                 interpolation_presenter_.reset();
                 interpolation_presenter_=std::make_unique<MetalInterpolationPresenter>(device_,layer_,shown_width,shown_height,presented.pixelFormat);present_queue_active_.store(true,std::memory_order_release);
             }
+            if(present_trace() && present_trace_count_%120==1)present_note("queue");
             if(interpolating && std::exchange(interpolation_drop_,false)){interpolated_=nil;flush(false);return true;}
             auto generated=interpolated_;interpolated_=nil;
             const auto index=interpolation_presenter_->prepare();
@@ -2850,7 +2900,8 @@ public:
             present_last_=now;
             begin_commands();
             const auto show=[&](id<MTLTexture> source,id<MTLTexture> scaled,bool real,CFTimeInterval delay)->bool{
-                auto drawable=[layer_ nextDrawable];if(!drawable)return false;
+                auto drawable=[layer_ nextDrawable];if(!drawable){present_note("direct_no_drawable");return false;}
+                if(present_trace() && present_trace_count_%120==1)present_note("direct",drawable);
                 drawables_acquired_.fetch_add(1,std::memory_order_relaxed);
                 {auto presented=drawables_presented_;[drawable addPresentedHandler:^(id<MTLDrawable>){presented->fetch_add(1,std::memory_order_release);}];}
                 id<MTLTexture> shown=source;unsigned shown_width=width_,shown_height=height_;

@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <sstream>
 #include <stdexcept>
@@ -65,10 +66,17 @@ struct Queue { std::uint32_t head{},used{},bytes{},messages{},remaining{},capaci
 struct ReplySlot {std::array<char,32> name{};std::uint32_t direction{};std::uint64_t sequence{};};
 struct Data { std::array<Queue,2> queues{};std::array<ReplySlot,32> replies{};std::uint64_t reply_sequence{};std::uint32_t context_size{},context_read{};std::array<std::uint8_t,262144> context{}; };
 std::uint32_t error() {return errno==ENOENT?2:errno==EACCES || errno==EPERM?5:errno==ENOSPC || errno==ENOMEM?8:87;}
+// flock 以開啟描述為單位：同一個端點（同一 fd）由本程序兩條執行緒同時操作時不互斥，另以依 fd 分段的程序內鎖排除。
+// 同一執行緒可巢狀（交易清除使用 dup 的同一描述）；不同端點的鎖從不巢狀，分段相撞只會多等。
 struct Lock {
     int fd;
-    explicit Lock(int value):fd(value) {while(::flock(fd,LOCK_EX)<0)if(errno!=EINTR)throw std::runtime_error("無法鎖定管道 session");}
-    ~Lock(){(void)::flock(fd,LOCK_UN);}
+    static std::recursive_mutex& gate(int value) noexcept {static std::array<std::recursive_mutex,64> gates;return gates[static_cast<unsigned>(value)&63U];}
+    explicit Lock(int value):fd(value) {
+        gate(fd).lock();
+        while(::flock(fd,LOCK_EX)<0)if(errno!=EINTR){gate(fd).unlock();throw std::runtime_error("無法鎖定管道 session");}
+    }
+    ~Lock(){(void)::flock(fd,LOCK_UN);gate(fd).unlock();}
+    Lock(const Lock&)=delete;Lock& operator=(const Lock&)=delete;
 };
 std::string key(std::u16string& name) {
     const bool mail=mailslot::server(name)==u".";
@@ -452,6 +460,8 @@ PipeResult NamedPipe::peek(std::span<std::uint8_t> output,PipePeekInfo& info){re
 PipeResult NamedPipe::read_impl(std::span<std::uint8_t> output,bool message,bool peek,std::uint32_t* available,std::uint32_t* remaining,PipePeekInfo* information){
     auto& p=*impl_;const unsigned n=p.is_server?0:1;
     if(!peek && !available && !remaining && p.would_block(n))return {0,0,true};
+    // 偷看沒有資料的管線（Steam 與保護層以 PeekNamedPipe 輪詢）：同一份待命狀態未變時必然仍無資料，不取 session 鎖。
+    if(peek && !information && !p.mail && p.would_block(n)){if(available)*available=0;if(remaining)*remaining=0;return {};}
     Lock lock(p.directory);reap_slot(p.header->slots[p.slot]);p.idle=false;auto q=p.data->queues[n];
     if(available)*available=q.bytes;if(remaining)*remaining=0;const auto status=p.status();
     if(information){
@@ -465,8 +475,9 @@ PipeResult NamedPipe::read_impl(std::span<std::uint8_t> output,bool message,bool
         if(output.size()<size)return {0,122};
     }
     if(!q.messages){
-        if(status)return {0,status};if(peek)return {};
-        p.remember_idle(n);return {0,0,true};
+        if(status)return {0,status};
+        p.remember_idle(n);if(peek)return {};
+        return {0,0,true};
     }
     std::uint32_t copied=0;
     do {
@@ -530,6 +541,7 @@ std::uint32_t NamedPipe::process_id(bool client,std::uint32_t& output)const{
     output=value;return 0;
 }
 bool NamedPipe::read_would_block()const{return impl_->would_block(impl_->is_server?0:1);}
+bool NamedPipe::message_type()const noexcept{return (impl_->header->mode&4U)!=0;}
 int NamedPipe::descriptor()const{return impl_->fd;}
 bool NamedPipe::uses_wake(const SharedWake* wake)const noexcept{return wake && impl_->wake.get()==wake;}
 int NamedPipe::lock_descriptor()const{return impl_->directory;}
@@ -585,5 +597,6 @@ bool NamedPipe::uses_wake(const SharedWake*)const noexcept{return false;}
 std::uint32_t NamedPipe::client_context(std::vector<std::uint8_t>&)const{return 50;}
 std::u16string NamedPipe::file_name()const{return {};}
 PipeInfo NamedPipe::information()const{return {};}bool NamedPipe::server()const{return false;}bool NamedPipe::read_would_block()const{return false;}
+bool NamedPipe::message_type()const noexcept{return false;}
 #endif
 }

@@ -535,5 +535,5 @@ void MetalGl::graphics_capture_present(const GraphicsView& view){
     std::ofstream state(prefix.string()+".txt");
     state<<"present_index="<<present_number<<" resource="<<view.resource.get()<<" format="<<view.resource->desc.format<<" width="<<width_<<" height="<<height_<<" view="<<(__bridge void*)view_<<" layer="<<(__bridge void*)layer_<<'\n';
     if(view_)state<<"window="<<view_.window.windowNumber<<" active_layer="<<(__bridge void*)view_.layer<<" view_bounds="<<view_.bounds.size.width<<','<<view_.bounds.size.height<<" hidden="<<view_.hidden<<" alpha="<<view_.alphaValue<<'\n';
-    if(layer_)state<<"layer_bounds="<<layer_.bounds.size.width<<','<<layer_.bounds.size.height<<" drawable_size="<<layer_.drawableSize.width<<','<<layer_.drawableSize.height<<" opacity="<<layer_.opacity<<" hidden="<<layer_.hidden<<'\n';
+    if(layer_)state<<"layer_bounds="<<layer_.bounds.size.width<<','<<layer_.bounds.size.height<<" drawable_size="<<layer_.drawableSize.width<<','<<layer_.drawableSize.height<<" opacity="<<layer_.opacity<<" hidden="<<layer_.hidden<<" committed="<<(layer_.presentationLayer!=nil)<<" superlayer="<<(__bridge void*)layer_.superlayer<<" sync="<<layer_.displaySyncEnabled<<'\n';
 }

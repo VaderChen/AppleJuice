@@ -269,7 +269,8 @@ struct WaitObject {
         if(previous)*previous=count;count+=increment;return 0;
     }
     void set_signal(bool value){if(kind==Kind::MemoryResource)count=value?1U:0U;if(shared_event)shared_event->set(value);else count=value?1U:0U;}
-    void consume_signal()noexcept{if(kind==Kind::MemoryResource)return;if(shared_event)shared_event->consume_locked();else if(!manual_reset && count)--count;}
+    // 回傳是否取得：共用 event／號誌以原子操作取用，可能已被不持命名空間鎖的單一物件等待取走（見 SharedEvent::try_consume）。
+    [[nodiscard]] bool consume_signal()noexcept{if(kind==Kind::MemoryResource)return true;if(shared_event)return shared_event->try_consume();if(!manual_reset && count)--count;return true;}
     bool operator==(const WaitObject&) const = default;
 };
 // 單一程序的 handle 上限：Windows 每個程序最多 2^24（16,777,216）個 handle。
@@ -339,6 +340,8 @@ struct MutexObject {
     std::uint64_t owner{};
     std::uint32_t recursion{};
     bool abandoned{};
+    // 曾被取得過、以及釋放後又再被取得（反覆使用的工作鎖）。程式啟動後一直持有的鎖（單一執行個體判斷）永遠不會是 reused。
+    bool acquired{},reused{};
     std::shared_ptr<SharedMutex> shared{};
     // 具名 mutex 的私有模式：共用物件已建立（供其他程序依名稱找到）但擁有權仍用上面的本地欄位；其他程序要用時由
     // WindowsServices::promote_named_mutex 發布到共用頁並移到 shared。
@@ -705,11 +708,46 @@ struct RuntimeState {
         const auto& mutex=mutex_objects.at(object.mutex);
         return mutex.shared?mutex.shared->available_locked(thread):!mutex.owner || mutex.owner==thread;
     }
-    bool acquire_wait_object(WaitObject& object,std::uint64_t thread){
-        if(object.kind!=WaitObject::Kind::Mutex){wait_state(object).consume_signal();return false;}
+    // 共用 event／號誌：單一物件的等待不取命名空間鎖、以原子操作直接取用（X64ARM_SHARED_WAIT_LOCK_FREE=0 關閉）。
+    // 共用 mutex 的擁有權與多個共用物件的 WaitAll 仍在命名空間鎖下判斷與取得。命名空間鎖是整個 session 共用的 flock，
+    // 其他程序（Steam 開啟具名物件時的存活掃描）持鎖數十毫秒到數秒時，遊戲每幀等待的具名事件不再跟著停住協調者。
+    bool lock_free_wait_object(const WaitObject& object)const {
+        static const bool enabled=[] {const auto* value=std::getenv("X64ARM_SHARED_WAIT_LOCK_FREE");return !value || std::string_view(value)!="0";}();
+        return enabled && object.kind!=WaitObject::Kind::Mutex && wait_state(object).shared_event;
+    }
+    // 等待成立後取用：WaitAll 取用全部，其他只取 index 那一個。共用 event／號誌先以原子操作取用（可能已被其他等待者取走），
+    // 取不到時回復已取得的部分並回傳 nullopt（呼叫端視為尚未就緒）；之後才取得 mutex 與本程序物件（呼叫端持有判斷時的鎖，不會失敗）。
+    // 成功時回傳第一個被遺棄 mutex 的索引（沒有則 SIZE_MAX）。
+    std::optional<std::size_t> acquire_wait_objects(const std::vector<std::uint64_t>& handles,bool all,std::size_t index,std::uint64_t thread){
+        const auto selected=[&](std::size_t i){return all || i==index;};
+        std::vector<SharedEvent*> taken;
+        for(std::size_t i=0;i<handles.size();++i){
+            if(!selected(i))continue;
+            const auto found=wait_objects.find(handles[i]);if(found==wait_objects.end() || found->second.kind==WaitObject::Kind::Mutex)continue;
+            const auto& signal=wait_state(found->second);if(!signal.shared_event || found->second.kind==WaitObject::Kind::MemoryResource)continue;
+            if(!signal.shared_event->try_consume()){for(auto* event:taken)event->restore_consumed();return std::nullopt;}
+            taken.push_back(signal.shared_event.get());
+        }
+        std::size_t abandoned=SIZE_MAX;
+        for(std::size_t i=0;i<handles.size();++i){
+            if(!selected(i))continue;
+            const auto found=wait_objects.find(handles[i]);if(found==wait_objects.end())continue;
+            if(found->second.kind!=WaitObject::Kind::Mutex){
+                auto& signal=wait_state(found->second);
+                if(!signal.shared_event || found->second.kind==WaitObject::Kind::MemoryResource)(void)signal.consume_signal();
+                continue;
+            }
+            if(acquire_wait_object(found->second,thread).value_or(false) && abandoned==SIZE_MAX)abandoned=i;
+        }
+        return abandoned;
+    }
+    // 回傳 nullopt：共用 event／號誌的訊號已被其他等待者取走。否則回傳是否承接被遺棄的 mutex。
+    std::optional<bool> acquire_wait_object(WaitObject& object,std::uint64_t thread){
+        if(object.kind!=WaitObject::Kind::Mutex){if(!wait_state(object).consume_signal())return std::nullopt;return false;}
         auto& mutex=mutex_objects.at(object.mutex);
         if(mutex.shared)return mutex.shared->acquire_locked(thread);
         if(mutex.recursion==UINT32_MAX)throw HostCallFault("Mutex 遞迴持有次數超過上限");
+        if(!mutex.owner){mutex.reused=mutex.reused || mutex.acquired;mutex.acquired=true;}
         const bool abandoned=mutex.abandoned;mutex.owner=thread;++mutex.recursion;mutex.abandoned=false;return abandoned;
     }
     std::map<std::uint64_t, std::pair<std::uint64_t, bool>> process_thread_handles;

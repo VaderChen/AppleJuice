@@ -39,6 +39,16 @@ std::uint32_t WindowsServices::call_guest_native_file(GuestState& state,GuestMem
 }
 
 std::pair<std::uint64_t,bool> WindowsServices::native_file_entry(GuestMemory& memory,std::string_view symbol) {
+    // 內建 ntdll 的基址、匯出位址與未改寫時的入口位元組在程序期間固定：每條宿主執行緒記住最近幾個入口，之後只讀一次客體位元組比對。
+    // 原本每次都要正規化模組名稱、查匯出表並重建預期位元組（數個字串配置），檔案讀寫與 CloseHandle 每次呼叫都會經過這裡。
+    struct Known {const WindowsServices* owner{};std::uint64_t native{},callbacks{},target{};std::string symbol;std::vector<std::uint8_t> expected;};
+    thread_local std::array<Known,8> known{};thread_local unsigned oldest=0;
+    const auto changed=[&](std::uint64_t target,const std::vector<std::uint8_t>& expected){
+        std::array<std::uint8_t,64> actual{};const auto bytes=std::span(actual).first(expected.size());
+        memory.read(GuestAddress{target},bytes);return !std::equal(bytes.begin(),bytes.end(),expected.begin());
+    };
+    for(const auto& entry:known)if(entry.owner==this && entry.symbol==symbol && entry.callbacks==callback_return_.value && runtime_.builtin_images.contains(entry.native))
+        return {entry.target,changed(entry.target,entry.expected)};
     const auto native=find_module(u"ntdll.dll");const auto* image=module_image(native);
     if(!image || !runtime_.builtin_images.contains(native))return {};
     const auto name=image->export_names.find(std::string(symbol));
@@ -57,8 +67,9 @@ std::pair<std::uint64_t,bool> WindowsServices::native_file_entry(GuestMemory& me
         stack_bytes=service->second;
     }
     const auto expected=detail::nt_service_entry(x86_,builtin_system_calls().at(gateway),stack_bytes,callback_return_.value+0xf8);
-    std::vector<std::uint8_t> actual(expected.size());
-    memory.read(GuestAddress{target},actual);return {target,actual!=expected};
+    const bool rewritten=changed(target,expected);
+    known[oldest++%known.size()]={this,native,callback_return_.value,target,std::string(symbol),expected};
+    return {target,rewritten};
 }
 
 std::optional<std::uint64_t> WindowsServices::invoke_native_file_io(GuestState& entry_state,GuestMemory& entry_memory,

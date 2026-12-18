@@ -1,6 +1,7 @@
 // Win32 執行緒區域常式：每次讀取當前 FS 的 TEB；stdcall 參數由被呼叫端清除。
 // 只使用 volatile EAX／ECX／EDX 與旗標，保留非 volatile 暫存器及浮點狀態。
 #include "guest_tls_layout.h"
+#include "srw_held_layout.h"
 #include "guest_crt_state.h"
 #include "crt_time_limits.h"
 #include "gdi_batch_layout.h"
@@ -117,12 +118,21 @@ entry AcquireSRWLockExclusive
     mov edx, 1
     lock cmpxchg dword ptr [ecx], edx
     jne 1f
+    mov eax, ecx
+    and eax, X64ARM_SRW_HELD_X86_MASK
+    mov dword ptr fs:[eax + X64ARM_SRW_HELD_X86_OFFSET], ecx
     ret 4
 1:
 slow_end AcquireSRWLockExclusive
 
 entry ReleaseSRWLockExclusive
     mov ecx, dword ptr [esp+4]
+    mov edx, ecx
+    and edx, X64ARM_SRW_HELD_X86_MASK
+    cmp dword ptr fs:[edx + X64ARM_SRW_HELD_X86_OFFSET], ecx
+    jne 2f
+    mov dword ptr fs:[edx + X64ARM_SRW_HELD_X86_OFFSET], 0
+2:
     mov eax, 1
     xor edx, edx
     lock cmpxchg dword ptr [ecx], edx
@@ -165,6 +175,9 @@ entry TryAcquireSRWLockExclusive
     mov edx, 1
     lock cmpxchg dword ptr [ecx], edx
     jne 1f
+    mov eax, ecx
+    and eax, X64ARM_SRW_HELD_X86_MASK
+    mov dword ptr fs:[eax + X64ARM_SRW_HELD_X86_OFFSET], ecx
     mov eax, 1
     ret 4
 1:

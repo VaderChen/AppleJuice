@@ -1249,8 +1249,10 @@ void WindowsServices::d3d12_start_submitter(GuestMemory& memory){
     if(created!=0)return;
     (void)start.release();submitter->started=true;d3d12_submitter_=std::move(submitter);
 }
+namespace detail {const char* vcpu_sample_path() noexcept;void vcpu_sample_register_named(unsigned) noexcept;}
 void WindowsServices::d3d12_submit_loop(GuestMemory& memory,D3D12Submitter& submitter){
     pthread_setname_np("x64arm.d3d12.submit");pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
+    if(detail::vcpu_sample_path())detail::vcpu_sample_register_named(62); // 診斷取樣（X64ARM_TRACE_VCPU_SAMPLES）
     d3d12_worker_context()=true; // 程序事件先暫存於橋接層，下一次協調者端 D3D12 呼叫時併入。
     GuestState idle{};
     auto& stats=submitter.stats;const bool trace=D3D12Submitter::tracing();
@@ -2150,6 +2152,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
     if(kind==Kind::SwapChain){
         auto& swap=bridge.swaps.at(self);
         if(member=="Present" || member=="Present1"){
+            trace_event_operation('F',self,resident_context_key(state),0);
             if(auto* wait_trace=d3d12_fence_wait_trace()){static std::mutex trace_mutex;const std::lock_guard trace_lock(trace_mutex);std::fprintf(wait_trace,"P %.6f\n",d3d12_trace_seconds());std::fflush(wait_trace);}
             // 已呈現畫面的程序以 USER_INITIATED 承載客體（見 execution_policy 的 presented 判斷）。這個標記原本只有 D3D11 的 Present 會設，
             // D3D12 程式（《電馭叛客》《暗影》）的 vCPU worker 因此一直留在繼承的 DEFAULT（ps -M 顯示 31T），宿主有其他負載時整輪偏慢。

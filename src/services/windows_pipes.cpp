@@ -1,6 +1,8 @@
 #include "ansi_codepage.hpp"
 #include "file_read_prefetch.hpp"
 #include "native_segments.hpp"
+#include "parallel_mapping_lock.hpp"
+#include "x64arm/process_io.hpp"
 #include "idle_cost.hpp"
 #include "x64arm/windows_services.hpp"
 #include "remote_process_batch.hpp"
@@ -17,9 +19,13 @@
 #include "x64arm/shared_wake.hpp"
 #include "x64arm/startup_profile.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <string_view>
+#include <unistd.h>
 
 namespace x64arm {
 namespace {
@@ -570,8 +576,24 @@ bool WindowsServices::pipe_peek_worker(GuestState& state,GuestMemory& memory,con
     for(unsigned i=3;i<6;++i)if(arg(i))memory.check(GuestAddress{arg(i)},4,Access::Write);
     const auto count=arg(1)?capacity:0U;memory.check(GuestAddress{arg(1)},count,Access::Write);
     std::vector<std::uint8_t> data(count);std::uint32_t available{},remaining{};
-    const auto pipe=file->second.pipe;
-    const auto io=pipe->read(data,(pipe->information().mode&4)!=0,true,&available,&remaining);
+    const auto pipe=file->second.pipe;const bool message=pipe->message_type();
+    // 管線 session 鎖（跨程序 flock 與程序內分段鎖）可能被其他程序或執行緒持有：等待與讀取共享頁期間放開映射讀鎖，否則協調者
+    // 取寫鎖要排空這段（FH6 首次駛入新區域時排空 PeekNamedPipe 讀者平均約 2.5 ms、單圈合計約 2.3 秒，第二圈只有 0.2 秒）。
+    // 偷看不改佇列；管線物件由 shared_ptr 保住，放開後不再使用控制代碼表。重新取鎖後重新核對輸出頁（期間映射可能改變），
+    // 不通過就交回協調者重做。X64ARM_PIPE_PEEK_UNLOCKED=0 恢復持鎖偷看（對照、診斷）。
+    static const bool unlocked_peek=[] {const auto* value=std::getenv("X64ARM_PIPE_PEEK_UNLOCKED");return !value || std::string_view(value)!="0";}();
+    PipeResult io;
+    if(auto* const guard=unlocked_peek?detail::worker_mapping_guard():nullptr;guard && guard->owns_lock()){
+        guard->unlock();
+        try{io=pipe->read(data,message,true,&available,&remaining);}catch(...){guard->lock();throw;}
+        guard->lock();
+        for(unsigned i=0;i<6;++i){
+            const auto value=arg(i);if(value<0x10000)continue;
+            if(value>UINT64_MAX-4095 || memory.is_copy_on_write(GuestAddress{value}) || memory.is_copy_on_write(GuestAddress{value+4095}))return false;
+        }
+        for(unsigned i=3;i<6;++i)if(arg(i))memory.check(GuestAddress{arg(i)},4,Access::Write);
+        memory.check(GuestAddress{arg(1)},count,Access::Write);
+    }else io=pipe->read(data,message,true,&available,&remaining);
     if(io.error)return false;
     memory.write(GuestAddress{arg(1)},std::span(data).first(io.bytes));
     if(arg(3))memory.store(GuestAddress{arg(3)},32,io.bytes);
@@ -637,6 +659,58 @@ WorkerRead worker_read_into(GuestMemory& memory,const HostFile& file,std::uint64
     }
     return WorkerRead::Done;
 }
+// 以下供鎖外讀檔使用。持映射讀鎖做磁碟讀取時（FH6 行駛中每秒約 25 次、每次約 0.7 ms），協調者要等它放開才能取得寫鎖，
+// 其餘 vCPU 又排在協調者之後，等於全部停住。改為鎖內確認目的範圍與保留檔案位置、鎖外讀進宿主暫存、再分段取鎖搬進客體。
+// X64ARM_FILE_READ_UNLOCKED=0 恢復持鎖讀取（對照、診斷）。
+constexpr std::size_t unlocked_read_chunk=std::size_t{1}<<20;   // 單次宿主讀取
+constexpr std::size_t unlocked_store_piece=std::size_t{64}<<10; // 單次持鎖搬移（首次觸頁也只有十餘頁）
+std::shared_lock<detail::ParallelMappingLock>* unlocked_read_guard() noexcept {
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_FILE_READ_UNLOCKED");return !value || std::string_view(value)!="0";}();
+    auto* const guard=enabled?detail::worker_mapping_guard():nullptr;
+    return guard && guard->owns_lock()?guard:nullptr;
+}
+bool worker_target(GuestMemory& memory,std::uint64_t buffer,std::size_t extent,NativeSegments& segments){
+    segments.clear();
+    if(const auto span=memory.native_private_span(GuestAddress{buffer},extent,2);!span.empty()){segments.emplace_back(span.data(),span.size());return true;}
+    return collect_native_segments(memory,buffer,extent,2,segments);
+}
+// 位元組範圍鎖已在映射鎖內核對（HostFile::read 會讀 locks_，那份清單只在獨占映射鎖下變更），鎖外直接以描述元讀取；
+// 描述元由呼叫端持有的 HostFile 參照保住。回傳 false 為宿主錯誤；短讀（檔尾）以 transferred 表示。
+bool unlocked_read(const HostFile& file,std::span<std::uint8_t> bytes,std::uint64_t offset,std::size_t& transferred) noexcept {
+    transferred=0;const int descriptor=file.transfer_descriptor();if(descriptor<0)return false;
+    while(transferred<bytes.size()){
+        ssize_t size;do{size=::pread(descriptor,bytes.data()+transferred,bytes.size()-transferred,static_cast<off_t>(offset+transferred));}while(size<0 && errno==EINTR);
+        process_io::record(process_io::Kind::Read,size<0?0:static_cast<std::uint64_t>(size));
+        if(size<0)return false;
+        if(!size)break;
+        transferred+=static_cast<std::size_t>(size);
+    }
+    return true;
+}
+// 整段讀進客體：進入與返回時都持有 guard。回傳 false 時可能已寫入前段（同步讀取完成前緩衝內容本來就未定），由完整路徑重做。
+bool unlocked_read_into(GuestMemory& memory,std::shared_lock<detail::ParallelMappingLock>& guard,const HostFile& file,
+                        std::uint64_t buffer,std::size_t extent,std::uint64_t offset,std::size_t& transferred){
+    thread_local std::vector<std::uint8_t> staging;thread_local NativeSegments segments;transferred=0;
+    if(staging.size()<std::min(extent,unlocked_read_chunk))staging.resize(std::min(extent,unlocked_read_chunk));
+    while(transferred<extent){
+        const auto length=std::min(extent-transferred,unlocked_read_chunk);std::size_t got=0;
+        guard.unlock();
+        const bool read=unlocked_read(file,std::span(staging).first(length),offset+transferred,got);
+        for(std::size_t done=0;read && done<got;){
+            const auto piece=std::min(got-done,unlocked_store_piece);
+            guard.lock();
+            if(!worker_target(memory,buffer+transferred+done,piece,segments))return false;
+            const auto* source=staging.data()+done;
+            for(const auto& [data,size]:segments){std::memcpy(data,source,size);source+=size;}
+            done+=piece;guard.unlock();
+        }
+        guard.lock();
+        if(!read)return false;
+        transferred+=got;
+        if(got<length)break;
+    }
+    return true;
+}
 }
 bool WindowsServices::file_read_worker(GuestState& state,GuestMemory& memory){
     const WindowsCall arg(state,memory,{"kernel32.dll","ReadFile",5});
@@ -665,7 +739,13 @@ bool WindowsServices::file_read_worker(GuestState& state,GuestMemory& memory){
         const auto extent=static_cast<std::size_t>(std::min<std::uint64_t>(count,size>offset?size-offset:0));
         if(!extent || file.native->validate_io(offset,count,false,0))return reject(file_read_prefetch::WorkerExtent);
         std::size_t transferred=0;bool shared=false;std::shared_ptr<std::vector<std::uint8_t>> bounce;
-        const auto read=worker_read_into(memory,*file.native,buffer,extent,offset,transferred,shared);
+        auto* const unlocked=unlocked_read_guard();const auto native=file.native;const auto object=file.object;
+        auto read=WorkerRead::Target;
+        if(unlocked){
+            thread_local NativeSegments segments;
+            if(worker_target(memory,buffer,extent,segments))
+                read=unlocked_read_into(memory,*unlocked,*native,buffer,extent,offset,transferred)?WorkerRead::Done:WorkerRead::Error;
+        }else read=worker_read_into(memory,*native,buffer,extent,offset,transferred,shared);
         if(read==WorkerRead::Error)return reject(file_read_prefetch::WorkerError);
         if(read==WorkerRead::Target){
             // 目的範圍不可直接寫入（寫入時複製、可執行、宿主更新頁、與其他位址別名等）：讀進宿主暫存，協調者完成時以一般客體寫入
@@ -679,8 +759,12 @@ bool WindowsServices::file_read_worker(GuestState& state,GuestMemory& memory){
                 spare->resize(extent);
             }catch(const std::bad_alloc&){spare.reset();return reject(file_read_prefetch::WorkerTarget);}
             transferred=0;
-            while(transferred<extent){
-                const auto io=file.native->read(std::span<std::uint8_t>(*spare).subspan(transferred),offset+transferred,0);
+            if(unlocked){
+                // 之後只登錄預讀紀錄並交回協調者，不再碰客體或服務狀態，不必重新取鎖。
+                unlocked->unlock();
+                if(!unlocked_read(*native,std::span<std::uint8_t>(*spare),offset,transferred))return reject(file_read_prefetch::WorkerError);
+            }else while(transferred<extent){
+                const auto io=native->read(std::span<std::uint8_t>(*spare).subspan(transferred),offset+transferred,0);
                 if(io.error)return reject(file_read_prefetch::WorkerError);
                 if(!io.bytes)break;
                 transferred+=static_cast<std::size_t>(io.bytes);
@@ -690,7 +774,7 @@ bool WindowsServices::file_read_worker(GuestState& state,GuestMemory& memory){
         if(shared)file_read_prefetch::note(file_read_prefetch::WorkerShared);
         file_read_prefetch::note(file_read_prefetch::WorkerPut);
         file_read_prefetch::put(this,x86_?state.fs_base:state.gs_base,
-            {handle,buffer,overlapped,offset,file.object,file.native.get(),count,static_cast<std::uint32_t>(transferred),std::move(bounce)});
+            {handle,buffer,overlapped,offset,object,native.get(),count,static_cast<std::uint32_t>(transferred),std::move(bounce)});
         return false;
     }
     if(!count_pointer || (handle>=0x100 && handle<=0x102) || console_handle(handle) || runtime_.network.sockets.contains(handle) ||
@@ -706,13 +790,32 @@ bool WindowsServices::file_read_worker(GuestState& state,GuestMemory& memory){
     // 輸出計數位置：4 位元組私人可寫，且不與讀取範圍重疊（重疊時讀取結果與計數的先後由完整路徑決定）。
     const auto counter=memory.native_private_span(GuestAddress{count_pointer},4,2);if(counter.empty())return false;
     static std::array<std::mutex,64> cursors;
-    const std::lock_guard cursor(cursors[(file.object^(file.object>>6))&63U]);
+    std::unique_lock cursor(cursors[(file.object^(file.object>>6))&63U]);
     const auto guard=position->second.lock();
     const auto offset=static_cast<std::uint64_t>(position->second);const auto size=file.native->current_size();
     const auto extent=static_cast<std::size_t>(std::min<std::uint64_t>(count,size>offset?size-offset:0));
     if(extent && count_pointer<buffer+extent && buffer<count_pointer+4)return false;
     if(file.native->validate_io(offset,count,false,0))return false;
     std::size_t transferred=0;bool shared=false;
+    if(auto* const unlocked=extent?unlocked_read_guard():nullptr){
+        thread_local NativeSegments segments;
+        if(!worker_target(memory,buffer,extent,segments))return false;
+        // 先把檔案位置移到本次範圍之後再放鎖：同一檔案物件的下一次讀寫從那裡接續，等同排在本次之後。游標鎖不可跨過重新取得映射鎖
+        //（其他 worker 持映射讀鎖等游標鎖時會與等候中的寫者互等），因此在放開映射鎖前放開。
+        const auto native=file.native;const auto object=file.object;const auto reserved=offset+extent;
+        position->second=reserved;cursor.unlock();
+        const auto settle=[&](std::uint64_t value){
+            const std::lock_guard again(cursors[(object^(object>>6))&63U]);
+            const auto entry=runtime_.win_file_positions.find(object);
+            if(entry!=runtime_.win_file_positions.end() && static_cast<std::uint64_t>(entry->second)==reserved)entry->second=value;
+        };
+        const bool done=unlocked_read_into(memory,*unlocked,*native,buffer,extent,offset,transferred);
+        const auto output=done?memory.native_private_span(GuestAddress{count_pointer},4,2):std::span<std::uint8_t>{};
+        if(output.empty()){settle(offset);return false;}
+        if(transferred!=extent)settle(offset+transferred);
+        const auto bytes=static_cast<std::uint32_t>(transferred);std::memcpy(output.data(),&bytes,4);
+        arg.return_to(state,1);return true;
+    }
     if(extent && worker_read_into(memory,*file.native,buffer,extent,offset,transferred,shared)!=WorkerRead::Done)return false;
     position->second=offset+transferred;
     const auto bytes=static_cast<std::uint32_t>(transferred);std::memcpy(counter.data(),&bytes,4);
@@ -1218,7 +1321,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_file_io(GuestState &state, 
                 memory.check(GuestAddress{arg(1)}, count, Access::Write);
                 std::vector<std::uint8_t> data(count);
                 std::uint32_t available{}, remaining{};
-                const auto io = file->second.pipe->read(data, (file->second.pipe->information().mode & 4) != 0, true,
+                const auto io = file->second.pipe->read(data, file->second.pipe->message_type(), true,
                                                         &available, &remaining);
                 process_io::record(process_io::Kind::Other, io.bytes);
                 if (io.error)

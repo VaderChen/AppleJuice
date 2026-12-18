@@ -7,6 +7,7 @@
 // 計時用不含系統睡眠的時鐘，睡眠喚醒後不會把在途批次誤判為卡住。
 // X64ARM_GPU_HANG_TIMEOUT_MS=<毫秒> 調整門檻，0 關閉（只供診斷對照）。
 #include "resource_usage.hpp"
+#include "metal_gpu_pace.hpp"
 
 #include <time.h>
 #include <unistd.h>
@@ -126,6 +127,7 @@ private:
 } // namespace
 
 void watch_gpu_commands(id<MTLCommandBuffer> commands, std::function<std::string()> describe) {
+    pace_gpu_commands(commands);
     if (!commands || !hang_timeout_ns()) return;
     GpuWatchdog::instance().add(commands, std::move(describe));
 }

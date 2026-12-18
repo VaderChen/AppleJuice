@@ -21,7 +21,11 @@ public:
     bool same_object(const SharedEvent& other) const noexcept;
     std::uint32_t release(std::uint32_t increment,std::uint32_t* previous=nullptr,bool saturate=false);
     void set(bool value);
-    void consume_locked() noexcept;
+    // 取用一次訊號（原子操作，不需命名空間鎖）：auto-reset event 由已觸發換成未觸發、號誌計數減一；manual-reset event 只檢查。
+    // 回傳是否取得。單一物件的等待不持命名空間鎖直接取用，可能落在鎖內「檢查→取用」之間：呼叫端一律以回傳值為準，取不到視為尚未就緒。
+    [[nodiscard]] bool try_consume() noexcept;
+    // 回復 try_consume 取得的訊號（WaitAll 未能全部取得時）：event 重新觸發、號誌加回一，並喚醒其他等待者。
+    void restore_consumed();
     int lock_descriptor() const noexcept;
     int descriptor() const noexcept;
 };

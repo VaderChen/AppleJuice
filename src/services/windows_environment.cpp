@@ -616,6 +616,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
             if(const auto power=native_power_status()){memory.write(GuestAddress{arg(0)},*power);result=1;}else last_error_=50;
         }
     }else if(symbol=="NtQuerySystemInformation" || symbol=="NtWow64GetNativeSystemInformation" || symbol=="RtlGetNativeSystemInformation") {
+        // 系統 handle 清單要等其他程序回覆：只停駐呼叫者，到齊後重新執行這個呼叫（windows_process.cpp）。
+        const auto kind=static_cast<std::uint32_t>(arg(0));const bool handle_list=(kind==16 || kind==64) && symbol=="NtQuerySystemInformation";
+        if(handle_list && park_system_handle_snapshot(state,memory))return std::nullopt;
+        // 在取用回覆之前就失敗（權限不足、緩衝區無效或故障）時，到齊的清單不可留給同一執行緒的下一次查詢。
+        struct Discard {std::map<std::uint64_t,std::shared_ptr<detail::RemoteSnapshotWait>>* waits;std::uint64_t thread;
+            ~Discard(){if(waits)waits->erase(thread);}} discard{handle_list?&remote_snapshot_waits_:nullptr,threads_.current};
         result=query_system_information(memory,static_cast<std::uint32_t>(arg(0)),arg(1),static_cast<std::uint32_t>(arg(2)),arg(3),
                                         x86_ && symbol!="NtQuerySystemInformation");
     } else if(symbol=="RegisterTraceGuidsA" || symbol=="RegisterTraceGuidsW") {

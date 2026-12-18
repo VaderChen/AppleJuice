@@ -34,8 +34,9 @@ void WindowsServices::poll_wait_completion_packets(GuestMemory& memory){
         bool signaled=false;
         if(const auto object=runtime_.wait_objects.find(wait.target);object!=runtime_.wait_objects.end()){
             if(!runtime_.wait_state(object->second).signaled())continue;
-            SharedEventLock lock(runtime_.wait_lock_descriptor(object->second));auto& signal=runtime_.wait_state(object->second);
-            signaled=signal.signaled();if(signaled){port->second.packets.push_back(wait.packet);signal.consume_signal();}
+            // 共用 event／號誌以原子操作取用、不取命名空間鎖（lock_free_wait_object）；已被其他等待者取走時視為未就緒。
+            SharedEventLock lock(runtime_.lock_free_wait_object(object->second)?-1:runtime_.wait_lock_descriptor(object->second));auto& signal=runtime_.wait_state(object->second);
+            signaled=signal.signaled() && signal.consume_signal();if(signaled)port->second.packets.push_back(wait.packet);
         }else{
             if(const auto thread=thread_id(wait.target))signaled=threads_.items.at(thread).status==ThreadStatus::Exited;
             else if(const auto file=file_io_signaled(wait.target))signaled=*file;

@@ -4,6 +4,7 @@
 #include <iosfwd>
 #include "x64arm/host_services.hpp"
 #include <atomic>
+#include <bit>
 #include <pthread.h>
 #include <chrono>
 #include <cstdio>
@@ -69,7 +70,7 @@ struct WsdContextTables {
 struct WinmmMixerState;
 namespace security {struct SecurityDescriptor;}
 // 主控台 Ctrl+C（SIGINT 或虛擬主控台轉送）記下、尚未在完整排程處理（windows_console.cpp）。
-namespace detail {bool console_interrupt_pending() noexcept;bool console_interrupt_installed() noexcept;bool console_interrupt_accept(std::uint64_t origin,std::uint32_t source) noexcept;}
+namespace detail {struct RemoteSnapshotWait;class ForegroundShare;bool console_interrupt_pending() noexcept;bool console_interrupt_installed() noexcept;bool console_interrupt_accept(std::uint64_t origin,std::uint32_t source) noexcept;}
 struct SynchronizationDescriptor;
 // CPTABLEINFO 的宿主副本（RtlInitCodePageTable／RtlInitNlsTables／RtlResetRtlTranslations 共用）；表格本身留在客體記憶體，
 // 這裡只保存欄位與 MultiByteTable、WideCharTable、DBCSRanges、DBCSOffsets 的客體位址。
@@ -349,6 +350,10 @@ public:
 #ifdef X64ARM_HOST_SERVICES_COORDINATED_SERVICE
     bool resident_coordinated_service(GuestState&,GuestMemory&) override;
 #endif
+#ifdef X64ARM_HOST_SERVICES_RESIDENT_INPLACE
+    bool resident_inplace_service(GuestAddress) const noexcept override;
+    bool resident_mapping_contended() const noexcept override;
+#endif
 #endif
     bool allows_multiblock() const noexcept override;
     std::uint64_t instruction_slice() const noexcept override;
@@ -443,6 +448,11 @@ public:
     bool invoke_resident_context_scalar(ResidentScalarCall&,GuestMemory&,const ResidentScalarErrors&) noexcept override;
 #endif
     bool acquire_slim_word(GuestMemory&,std::uint64_t address,std::uint64_t id,bool shared);
+    // 這把 SRW 是否有等獨占的執行緒（含已通知、待重新取得的條件等待）：有時新的共用取得者排在後面，不再插隊。
+    bool slim_writer_waiting(std::uint64_t address) const;
+    // 優先權繼承（X64ARM_LOCK_INHERIT=0 關閉）：依目前所有鎖等待重算各持有者的 inherited_priority。extra＝尚未登記的等待（執行緒、鎖類等待）。
+    void refresh_lock_inheritance(GuestMemory& memory,const GuestThread* extra=nullptr,const ThreadWait* extra_wait=nullptr) noexcept;
+    bool lock_inheritance_active_{};
     // 臨界區段的共用操作：guest 區段依客體字組協定（見 windows_threads.cpp），宿主內部鎖依 owner／recursion。
     static bool guest_critical_enabled();
     bool critical_held(GuestMemory&,std::uint64_t address,const CriticalSection&);
@@ -1148,6 +1158,10 @@ private:
     std::uint32_t transfer_debug_memory(GuestMemory&,std::uint32_t,std::uint64_t,std::uint32_t,std::uint64_t,std::uint64_t,std::vector<std::uint8_t>&);
     std::uint32_t process_remote_target(std::uint64_t,std::uint32_t,std::uint32_t&,std::uint64_t&);
     std::shared_ptr<SharedWindowState> shared_windows_;
+    std::shared_ptr<detail::ForegroundShare> foreground_share_;
+    std::uint64_t foreground_share_next_{};
+    bool foreground_yielding_{};
+    void poll_foreground_share();
     void initialize_shared_windows();
     std::uint64_t allocate_gui_window();
     SharedWindowInfo describe_gui_window(std::uint64_t);
@@ -1389,6 +1403,12 @@ private:
     struct SystemHandleRecord {std::uint64_t handle{},object{};std::uint32_t pid{},access{};std::uint16_t type{},flags{};};
     std::uint32_t local_system_handles(std::vector<SystemHandleRecord>&);
     std::uint32_t capture_system_handles(GuestMemory&,std::vector<SystemHandleRecord>&);
+    // NtQuerySystemInformation 的 handle 清單：向其他程序送出快照請求後停駐呼叫者（RemoteSnapshot），回傳 true 表示已停駐；
+    // 回覆到齊（或不適合停駐）時回傳 false，由 capture_system_handles 取用。
+    bool park_system_handle_snapshot(GuestState&,GuestMemory&);
+    static constexpr std::uint64_t remote_snapshot_recheck_ticks=200000; // 20 ms
+    static constexpr std::uint64_t nested_service_return=0x7ffe0ff0; // nested_service 的返回位址哨兵（KUSER_SHARED_DATA 內不可執行的保留字）
+    bool advance_remote_snapshot(detail::RemoteSnapshotWait&);
     std::optional<bool> process_signaled(std::uint64_t, bool input_idle = false);
     bool processes_waiting();
     const RuntimeImage* module_image(std::uint64_t address, bool containing = false) const;
@@ -1964,6 +1984,8 @@ private:
     std::map<std::uint64_t,std::pair<std::shared_ptr<NativeGraphics>,std::uint64_t>> shader_waits_;
     // 同樣以 ShaderRetry 等待、但等的是宿主背景工作（例如 Vulkan 管線建立）：執行緒 → 完成旗標；只在協調者讀寫表格。
     std::map<std::uint64_t,std::shared_ptr<const std::atomic<bool>>> host_task_waits_;
+    // 等其他程序的系統快照（ThreadWaitKind::RemoteSnapshot）：執行緒 → 已送出的請求；到齊後重新執行原呼叫時取走。只在協調者讀寫。
+    std::map<std::uint64_t,std::shared_ptr<detail::RemoteSnapshotWait>> remote_snapshot_waits_;
     // select／WSAPoll 等待（ThreadWaitKind::SocketSelect）的下一次就緒檢查時刻（clock_ticks）：執行緒 → 期限；只在協調者讀寫。
     std::map<std::uint64_t,std::uint64_t> socket_poll_due_;
     bool socket_poll_due(std::uint64_t thread) const noexcept;
@@ -2152,6 +2174,7 @@ private:
     std::size_t parallel_thread_count_{};
     std::uint64_t parallel_cursor_{};
     std::uint64_t resident_object_wake_after_{}; // 服務邊界下一次解析物件等待的單調時鐘（100 ns）。
+    std::uint64_t lock_retry_recheck_ticks_{}; // 不交接喚醒暫緩了其他等待者時，最晚再解析一次的單調時鐘（100 ns）；0 表示沒有。
     bool resident_object_wake_deferred_{}; // 限頻期間有服務尚未核對物件，僅由協調者設定及消費。
     std::uint64_t object_wait_order_{}; // 物件等待的進入序號來源。
     GuestState* mutex_wake_handoff_{}; // 本地路徑判定「持互斥鎖 SetEvent 喚醒等待者」，交由單槽換手完成。
@@ -3289,7 +3312,8 @@ private:
     void configure_native_startup(GuestMemory&,const NativeProcessParameters&,std::uint64_t);
     std::uint32_t adopt_initial_process_parameters(GuestState&,GuestMemory&);
     std::uint64_t runtime_allocate(GuestMemory& memory, std::span<const std::uint8_t> bytes, std::size_t size = 0, std::size_t alignment = 16);
-    std::uint64_t allocate_heap(GuestMemory& memory, std::uint64_t size, std::uint64_t heap = process_heap);
+    // exact：不取整到大區塊級距（有容量上限的私有 heap 重配時使用，維持其用量契約）。
+    std::uint64_t allocate_heap(GuestMemory& memory, std::uint64_t size, std::uint64_t heap = process_heap, bool exact = false);
     // 建立引擎的 IPropertyStore 物件（SHGetPropertyStore*、IShellItem2 的暫時屬性集共用）；配置失敗或已達上限時回 0。
     std::uint64_t create_shell_property_store(GuestMemory& memory,GuiPropertyStore store);
     bool validate_heap(GuestMemory& memory,std::uint64_t heap,std::uint64_t pointer=0) const;
@@ -3904,7 +3928,19 @@ private:
     // 即歸還」的規則影響，改以每個 heap 的保留量上限與每種大小的深度控管；超過上限時依保留先後淘汰最舊的區塊（載入期間大量一次性
     // 大小不會佔住額度，讓常用大小持續命中）；走訪、整理、銷毀或一般配置失敗前同樣先歸還。
     static constexpr std::size_t heap_large_quick_min=4096,heap_large_quick_max_x86=0x7f000,heap_large_quick_max_x64=0x100000,
-        heap_large_quick_depth=8,heap_large_quick_budget=std::size_t{32}<<20;
+        heap_large_quick_depth=8,heap_large_quick_budget=std::size_t{32}<<20,
+        heap_large_class_depth=64,heap_large_class_budget=std::size_t{64}<<20;
+    // x64 的大區塊依級距（每倍增 8 級，浪費至多 12.5%）取整後再映射，清單以取整後的大小為鍵：大小各異的配置（FH6 行駛中的素材
+    // 串流每秒約 300 組）也能命中，不必每次改映射而全停。客體看到的大小（HeapSize、HeapWalk、重配）仍是要求的大小，差額記在
+    // heap_slack_（位址 → 位元組數），釋放時加回。x86 位址空間有限，維持精確大小。X64ARM_HEAP_LARGE_CLASSES=0 恢復精確大小。
+    static std::size_t heap_large_class(std::size_t size) noexcept {
+        if(size<heap_large_quick_min || size>heap_large_quick_max_x64)return size;
+        const auto step=std::bit_floor(size)>>3;return (size+step-1)&~(step-1);
+    }
+    std::map<std::uint64_t,std::uint32_t> heap_slack_;
+    std::size_t heap_extent(std::uint64_t address,std::size_t size) const {
+        const auto slack=heap_slack_.find(address);return slack==heap_slack_.end()?size:size+slack->second;
+    }
     struct HeapQuickBins {
         std::array<std::vector<std::uint64_t>,heap_quick_classes> lists{};
         std::array<std::uint32_t,heap_quick_classes> activity{};

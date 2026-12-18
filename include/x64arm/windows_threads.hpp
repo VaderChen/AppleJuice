@@ -10,7 +10,7 @@ struct MultimediaThreadTask {
     bool operator==(const MultimediaThreadTask&) const = default;
 };
 enum class ThreadStatus { Runnable, Waiting, Exited };
-enum class ThreadWaitKind { HeapRetry, Http, Resolver, SocketSelect, Objects, Sleep, Critical, CriticalRetry, Completion, CrtLock, StandardInput, ConsoleInput, GuiSend, GuiInput, Slim, Condition, Once, LoaderRetry, ProcessInputIdle, FileIo, RegisteredWait, RegisteredWaitCompletion, TimerQueueCompletion, RegistryNotify, ThreadpoolCompletion, PowerNotificationCompletion, EtwTrace, EtwEnable, DebugEvent, MediaFoundation, ServiceControl, CrtFileRetry, CrtProcess, CrtLockRetry, NativeDevice, Perflib, HandleTransfer, ProcessCreation, RemoteThreadCreation, RegistryIo, Address, PresentRetry, ShaderRetry, ThreadOrdering, OpenGlSync };
+enum class ThreadWaitKind { HeapRetry, Http, Resolver, SocketSelect, Objects, Sleep, Critical, CriticalRetry, Completion, CrtLock, StandardInput, ConsoleInput, GuiSend, GuiInput, Slim, Condition, Once, LoaderRetry, ProcessInputIdle, FileIo, RegisteredWait, RegisteredWaitCompletion, TimerQueueCompletion, RegistryNotify, ThreadpoolCompletion, PowerNotificationCompletion, EtwTrace, EtwEnable, DebugEvent, MediaFoundation, ServiceControl, CrtFileRetry, CrtProcess, CrtLockRetry, NativeDevice, Perflib, HandleTransfer, ProcessCreation, RemoteThreadCreation, RegistryIo, Address, PresentRetry, ShaderRetry, ThreadOrdering, OpenGlSync, RemoteSnapshot };
 struct ThreadWait {
     ThreadWaitKind kind{ThreadWaitKind::Objects};
     std::vector<std::uint64_t> handles;
@@ -21,7 +21,7 @@ struct ThreadWait {
     bool slim_timed{}; // 共用 SRW 等待的限時介面：取得回 true，逾時回 false。
     bool null_wait{}; // 對 NULL handle 自旋等待的短暫停駐（Sleep 類）：完成時回 WAIT_FAILED，LastError 已在停駐前寫成 ERROR_INVALID_HANDLE。
     bool native_alert{}; // NT 原生可警示等待（NtWaitFor*／NtSignalAndWaitForSingleObject／NtDelayExecution 承接）：物件未滿足時 NtAlertThread 的警示以 STATUS_ALERTED 結束。
-    std::uint64_t order{}; // 物件等待的進入序號：互斥鎖、自動重設 event 與 semaphore 依先進先出交付。
+    std::uint64_t order{}; // 等待的進入序號：物件、SRW、臨界區段、CRT 鎖、條件變數與位址等待依先進先出交付。
     std::uint64_t gui_window{},gui_drag_detection{},gui_move_size{};
     std::uint32_t gui_min{},gui_max{},gui_mask{UINT32_MAX};bool gui_new_only{},gui_callbacks{true};
     bool operator==(const ThreadWait&) const = default;
@@ -111,6 +111,11 @@ struct GuestThread {
         return effective_priority(process_class,background,dynamic_priority_boost);
     }
     int effective_priority(std::uint32_t process_class,bool background,std::uint32_t boost) const {
+        return std::max(inherited_priority,own_priority(process_class,background,boost));
+    }
+    // 優先權繼承：持有臨界區段或 SRW 獨占鎖時，等待者中的最高有效優先權；0 表示沒有。等待者交付或離開後由協調者收回。
+    int inherited_priority{};
+    int own_priority(std::uint32_t process_class,bool background,std::uint32_t boost) const {
         if(multimedia.handle)return std::clamp(multimedia.base+multimedia.relative+static_cast<int>(work_deadline_boost),multimedia.minimum,multimedia.maximum);
         const int base=background || process_class==0x40?4:process_class==0x4000?6:process_class==0x8000?10:process_class==0x80?13:8;
         const int normal=priority==-15?1:priority==15?15:std::clamp(base+priority+static_cast<int>(boost),1,15);
@@ -120,6 +125,8 @@ struct GuestThread {
     bool wake_pending{};
     // 最近一次由等待解析喚醒時的等待種類（schedule 依此分辨計時醒來與物件交接，見 X64ARM_RESIDENT_KEEP_CURRENT）。
     ThreadWaitKind wake_kind{};
+    // 不交接（SRW／臨界區段 retry）喚醒時要重新取得的鎖位址：wake_pending 期間（被喚醒、尚未上 vCPU）同一把鎖不再喚醒下一位，見 resolve_thread_waits。
+    std::uint64_t retry_lock{};
     // slot 0 停駐等待被撤銷、回到 API 入口重新執行時保留原排隊位置（只在同一呼叫點、同一堆疊沿用一次）。
     struct RevokedWait {std::uint64_t order{},rip{},rsp{};bool operator==(const RevokedWait&) const = default;} revoked_wait{};
     std::uint64_t last_dispatch_ticks{}; // 上次被排程執行的單調時鐘（100 ns），防餓死提升用。

@@ -19,6 +19,7 @@
 #include "x64arm/file_security.hpp"
 #include "x64arm/windows_paths.hpp"
 #include "windows_globalroot_path.hpp"
+#include "file_open_prefetch.hpp"
 #include "volume_device_security.hpp"
 #include "x64arm/windows_raw_input.hpp"
 #include "x64arm/shared_wake.hpp"
@@ -56,8 +57,8 @@ bool eager_file_information() {
 }
 // 僅在指定的檔案服務診斷輪量測；不記錄檔名，不在客體迴圈增加輪詢。
 struct FileOpenCpuProfile {
-    bool enabled{},valid{true},information_queried{};
-    std::uint64_t begin{},information_cpu{},host_open_cpu{};
+    bool enabled{},valid{true},information_queried{},prefetched{};
+    std::uint64_t begin{},information_cpu{},host_open_cpu{},prefetch_cpu{};
     FileOpenCpuProfile() {
         static const bool requested=[] {const auto* value=std::getenv("X64ARM_FILE_OPEN_PROFILE");
             return value && std::string_view(value)=="1";}();
@@ -83,11 +84,12 @@ struct FileOpenCpuProfile {
         const auto end=now();if(!valid || end<begin || information_cpu+host_open_cpu>end-begin)return;
 #if !defined(_WIN32)
         const auto saved=errno;
-        std::fprintf(stderr,"file_open_cpu pid=%d unix_ms=%lld mode=%s information=%u information_cpu_ns=%llu host_open_cpu_ns=%llu other_cpu_ns=%llu total_cpu_ns=%llu\n",
+        std::fprintf(stderr,"file_open_cpu pid=%d unix_ms=%lld mode=%s information=%u information_cpu_ns=%llu host_open_cpu_ns=%llu other_cpu_ns=%llu total_cpu_ns=%llu prefetch=%u prefetch_cpu_ns=%llu\n",
             static_cast<int>(::getpid()),static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()),
             eager_file_information()?"eager":"demand",information_queried?1U:0U,
             static_cast<unsigned long long>(information_cpu),static_cast<unsigned long long>(host_open_cpu),
-            static_cast<unsigned long long>(end-begin-information_cpu-host_open_cpu),static_cast<unsigned long long>(end-begin));
+            static_cast<unsigned long long>(end-begin-information_cpu-host_open_cpu),static_cast<unsigned long long>(end-begin),
+            prefetched?1U:0U,static_cast<unsigned long long>(prefetch_cpu));
         errno=saved;
 #endif
     }
@@ -120,7 +122,8 @@ std::pair<std::uint32_t,DirectorySearch> find_directory(ReadOnlyFiles& files,std
     const auto expression=utf8_to_utf16(pattern);
     // 只為可能符合的名稱查詢中繼資料；不分大小寫的比對涵蓋區分大小寫的結果與同名補入項目。
     const auto directory=files.list(parent,[&](std::string_view name){return find_matches(expression,utf8_to_utf16(name),false);});
-    if(directory.error)return {directory.error,{}};
+    // 搜尋的目錄本身不存在時 Windows 回 ERROR_PATH_NOT_FOUND（目錄存在但沒有符合的項目才是 ERROR_FILE_NOT_FOUND）。
+    if(directory.error)return {directory.error==2?3U:directory.error,{}};
     DirectorySearch search;
     for(const auto& entry:directory.entries)
         if((!directories_only || (entry.metadata.attributes&0x10)) && find_matches(expression,utf8_to_utf16(entry.name),case_sensitive))search.entries.push_back(entry);
@@ -320,8 +323,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_file_open(GuestState& state
             // 可寫掛載由 open_host 保留路徑、權限、inode 分享與建立契約。
             // 只有相容性可能衝突的非 native 快照需要先解析 key；唯讀快照仍使用完整中繼資料。
             if(!null_device && (eager_file_information() || !filesystem_.writable()))load_information();
+            // key 為空的項目（管道、HID、序列埠等非檔案系統物件）不可能與磁碟路徑同一身分：不比對，也不為它查完整資訊。
+            // 原本只要程序持有任何寫入權限的管道（例如 Steam IPC），每次開檔都先查一次完整資訊（約 130～190 µs，且在映射鎖內）；
+            // 解析失敗時空 key 互相「相符」還會把找不到檔案誤報成共用違規 32。
             const auto sharing_conflict=[&](const auto& entry) {
-                if(null_device || entry.second.native)return false;
+                if(null_device || entry.second.native || entry.second.key.empty())return false;
                 const auto category=[](std::uint32_t access){return ((access&(0x80000000U|1U|0x20U))?1U:0U)|((access&(0x40000000U|2U|4U))?2U:0U)|((access&0x10000U)?4U:0U);};
                 if(!(category(dword(1))&~entry.second.sharing) && !(category(entry.second.access)&~dword(2)))return false;
                 load_information();return entry.second.key==info.key;
@@ -340,7 +346,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_file_open(GuestState& state
                     return {details.key,file,details.metadata,0,true};
                 };
                 const auto opening=profile.now();
-                const auto opened=filesystem_.open_host(path,dword(1),dword(4),dword(5),dword(2),[&]{return file_creation_descriptor(memory,arg(3),false);},arg(6)?std::function<OpenHostFile()>{file_template}:std::function<OpenHostFile()>{});
+                // 協調者本地開檔已在取鎖前以相同參數完成宿主端開檔（見 file_open_prefetch.hpp 與 windows_services.cpp 的 CreateFile 分支）：
+                // 呼叫執行緒、路徑、權限、共用模式與旗標都相同時直接取用，不在鎖內重做；其餘照原流程開啟。
+                auto& prefetched=detail::file_open_prefetch();
+                const bool reuse=prefetched.valid && local_plain_service_ && !arg(6) && dword(4)==3 && prefetched.thread==threads_.current &&
+                    prefetched.path==path && prefetched.access==dword(1) && prefetched.sharing==dword(2) && prefetched.flags==dword(5) &&
+                    effective_token_id()==1 && shared_tokens_.contains(1)==prefetched.token_shared && [&]{
+                        const auto revision=shared_token_revisions_.find(1);
+                        return (revision==shared_token_revisions_.end()?UINT64_C(0):revision->second)==prefetched.token_revision;}();
+                if(reuse){profile.prefetched=true;profile.prefetch_cpu=prefetched.cpu_ns;}
+                const auto opened=reuse?std::move(prefetched.opened):filesystem_.open_host(path,dword(1),dword(4),dword(5),dword(2),[&]{return file_creation_descriptor(memory,arg(3),false);},arg(6)?std::function<OpenHostFile()>{file_template}:std::function<OpenHostFile()>{});
+                prefetched={};
                 profile.add(profile.host_open_cpu,opening);
                 if(opened.error)last_error_=opened.error;
                 else {

@@ -206,7 +206,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_heap(GuestState& state,Gues
         // 同一個共用配置器會在 free 時合併相鄰空洞；此處查詢其真正仍提交的頁。
         std::set<std::uint64_t> pages;constexpr auto page=GuestMemory::guest_page_size;
         for(const auto& [address,size]:allocations_){const auto owner=runtime_.heap_owners.find(address);const auto owned_heap=owner==runtime_.heap_owners.end()?process_heap:owner->second;
-            if(owned_heap!=heap)continue;const auto last=address+size;
+            if(owned_heap!=heap)continue;const auto last=address+heap_extent(address,size);
             for(const auto edge:{address&~(page-1),(last-1)&~(page-1)})if(runtime_.heap_pages.contains(edge))pages.insert(edge);
         }
         std::vector<std::pair<std::uint64_t,std::uint64_t>> regions;
@@ -214,8 +214,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_heap(GuestState& state,Gues
             const auto end=std::min(base+page,map->base.value+map->size);if(!regions.empty() && regions.back().second==base)regions.back().second=end;else regions.emplace_back(base,end);
         }
         for(const auto& [begin,end]:regions){auto at=begin;auto object=allocations_.lower_bound(begin);
-            if(object!=allocations_.begin()){const auto previous=std::prev(object);if(previous->first+previous->second+16>begin)object=previous;}
-            for(;object!=allocations_.end() && object->first<end;++object){const auto first=object->first,last=std::min(end,first+object->second+16);
+            if(object!=allocations_.begin()){const auto previous=std::prev(object);if(previous->first+heap_extent(previous->first,previous->second)+16>begin)object=previous;}
+            for(;object!=allocations_.end() && object->first<end;++object){const auto first=object->first,last=std::min(end,first+heap_extent(first,object->second)+16);
                 if(first>at)largest=std::max(largest,(first-at)&~UINT64_C(15));at=std::max(at,last);
             }
             if(end>at)largest=std::max(largest,(end-at)&~UINT64_C(15));

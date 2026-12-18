@@ -272,6 +272,8 @@ D3D11StreamClass d3d11_stream_class(std::string_view symbol) noexcept {
         "ResourceGetType"}; // ResourceGetType：資源維度建立後不變（Control 每幀數次由錄製執行緒查詢）。
     if(display_identity::adapter_description_size(symbol,false) && display_identity::parallel_graphics_descriptions())return D3D11StreamClass::NoDrain;
     if(std::find(std::begin(no_drain),std::end(no_drain),symbol)!=std::end(no_drain))return D3D11StreamClass::NoDrain;
+    // 著色器反射物件的查詢只讀解析好的 DXBC 反射資料，與裝置內容的佇列無關（載入期間每秒上萬次）。
+    if(symbol.starts_with("Reflect"))return D3D11StreamClass::NoDrain;
     return D3D11StreamClass::Sync;
 }
 // Map 是否帶 D3D11_MAP_FLAG_DO_NOT_WAIT 且為 READ／WRITE／READ_WRITE：這種呼叫不等同一資源排隊中的命令，由處理程式在 GPU 仍存取時
@@ -1150,8 +1152,10 @@ void WindowsServices::d3d11_stream_claim(GuestMemory& memory,std::uint64_t conte
     if(stream.front_owner!=teb || stream.front_context!=context){stream.front_maps.clear();stream.front_owner=teb;stream.front_context=context;}
     stream.owner.store(teb,std::memory_order_relaxed);stream.context.store(context,std::memory_order_relaxed);
 }
+namespace detail {const char* vcpu_sample_path() noexcept;void vcpu_sample_register_named(unsigned) noexcept;}
 void WindowsServices::d3d11_stream_loop(GuestMemory& memory,D3D11CommandStream& stream){
     pthread_setname_np("x64arm.d3d11.stream");pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
+    if(detail::vcpu_sample_path())detail::vcpu_sample_register_named(61); // 診斷取樣（X64ARM_TRACE_VCPU_SAMPLES）
     graphics_local()=true; // 與 worker 本地服務相同：最後一次釋放進延後清單，不配置或釋放 heap。
     d3d11_on_stream_thread=true;
     const auto synthetic_storage=std::make_unique<GuestState>();

@@ -3,8 +3,10 @@
 // 先把全部請求送出，再一起等待回覆。各請求仍以 {pid, sequence} 對應回覆，錯誤碼、逾時與目標程序已結束的判定
 // 與逐一請求相同；差別只在多個程序同時處理，不再逐一等待每個程序排到服務邊界。
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -37,6 +39,22 @@ std::uint64_t next_named_exchange() noexcept;
 // poll：排空本程序的傳輸通道（收進回覆表）；available：目標程序是否仍存活。
 void remote_process_batch(HandleTransferState& transfer, std::uint32_t self, std::vector<RemoteProcessBatchItem>& items,
                           const std::function<void()>& poll, const std::function<bool(std::uint32_t)>& available);
+// 上列流程的單步版本：begin 配序號並回傳未完成數；step 送出未送的請求、收進已到的回覆、處理對方已結束，expired 時把其餘項目
+// 標為逾時；回傳仍未完成數。都不等待。
+std::size_t remote_process_batch_begin(HandleTransferState& transfer, std::vector<RemoteProcessBatchItem>& items);
+std::size_t remote_process_batch_step(HandleTransferState& transfer, std::uint32_t self, std::vector<RemoteProcessBatchItem>& items,
+                                      const std::function<bool(std::uint32_t)>& available, bool expired);
+// 有未完成項目的回覆已到（尚未以 step 收進）。
+bool remote_process_batch_replied(const HandleTransferState& transfer, const std::vector<RemoteProcessBatchItem>& items);
+// 停駐中的系統快照請求（ThreadWaitKind::RemoteSnapshot）：Windows 只擋住呼叫 NtQuerySystemInformation 的執行緒，其他執行緒照常執行；
+// 原本在全體靜止中等其他程序的回覆，FH6 每次約 27 ms、最長 235 ms，整個遊戲停住。全部到齊後重新執行原呼叫並取用結果。
+struct RemoteSnapshotWait {
+    std::vector<std::uint32_t> ids;                 // 送出請求時的程序清單
+    std::vector<RemoteProcessBatchItem>* items{};   // owner 內的批次
+    std::shared_ptr<void> owner;                    // RemoteSnapshotRequests（windows_process.cpp）
+    std::chrono::steady_clock::time_point deadline{};
+    bool done{};
+};
 // 只送出、不等回覆（非同步通知，例如 Ctrl+C 分送；Windows 也不回報個別成員失敗）：配序號並送出一次。暫時送不出
 // （對方佇列滿、端點尚未綁定）時由之後的輪詢重送，回覆到達即丟棄（不佔回覆表），5 秒或對方結束後放棄。
 // 不接受隨附描述元（重送時無法保證擁有權）；立即失敗時 item.done 為 true、item.error 為錯誤碼。

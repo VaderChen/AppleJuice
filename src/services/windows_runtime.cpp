@@ -27,6 +27,8 @@
 #include "message_insert.hpp"
 #include "crt_nonfinite_format.hpp"
 #include "guest_heap_layout.hpp"
+#include "heap_state_writer.hpp"
+#include "heap_large_stats.hpp"
 #include "guest_tls.hpp"
 #include "msvcp_tss.hpp"
 #include "gui_paint_region.hpp"
@@ -1256,7 +1258,11 @@ std::array<std::uint64_t,2> heap_block_pages(std::uint64_t address,std::size_t s
     return pages;
 }
 }
-std::uint64_t WindowsServices::allocate_heap(GuestMemory& memory, std::uint64_t requested, std::uint64_t heap) {
+namespace detail {
+// 大區塊的配置／釋放結果（只由協調者更新；X64ARM_SERVICE_COUNTS 傾印時列出）。
+HeapLargeStats& heap_large_stats() noexcept {static HeapLargeStats value;return value;}
+}
+std::uint64_t WindowsServices::allocate_heap(GuestMemory& memory, std::uint64_t requested, std::uint64_t heap, bool exact) {
     // worker 上的 D3D11 服務只持共用映射鎖，不可改動 heap（見 graphics_worker_service）。
     if(graphics_local())throw HostCallFault("worker 上的 D3D11 服務不可配置 heap");
     const auto fail=[&](const char* reason)->std::uint64_t {
@@ -1266,9 +1272,19 @@ std::uint64_t WindowsServices::allocate_heap(GuestMemory& memory, std::uint64_t 
     if (requested > memory.limit())return fail("request_limit");
     if(!runtime_.next_heap_generation || runtime_.next_heap_generation>=UINT64_C(0x8000000000000000))return fail("generation_limit");
     // growable heap 依可用記憶體與位址空間配置；存活物件數不是 Windows heap 的固定上限。
-    const auto size = static_cast<std::size_t>((std::max(UINT64_C(1), requested) + 15) & ~UINT64_C(15));
+    const auto logical = static_cast<std::size_t>((std::max(UINT64_C(1), requested) + 15) & ~UINT64_C(15));
     const auto limit=user_address_limit();
-    if (size >= limit) return fail("address_limit");
+    if (logical >= limit) return fail("address_limit");
+    // 可成長 heap 的大區塊依級距取整（見 heap_large_class）：以下搜尋、映射與用量都以取整後的大小進行，最後才登錄要求的大小。
+    static const bool classes=[]{const auto* value=std::getenv("X64ARM_HEAP_LARGE_CLASSES");const auto* large=std::getenv("X64ARM_HEAP_LARGE_QUICK");
+        return (!value || std::string_view(value)!="0") && (!large || std::string_view(large)!="0");}();
+    const bool growable=heap==process_heap || [&]{const auto owner=runtime_.private_heaps.find(heap);return owner!=runtime_.private_heaps.end() && !owner->second.first;}();
+    const auto size=classes && !exact && !x86_ && growable?heap_large_class(logical):logical;
+    const auto settle=[&](std::uint64_t address){
+        if(size!=logical){heap_slack_.emplace(address,static_cast<std::uint32_t>(size-logical));allocations_.at(address)=logical;}
+        return address;
+    };
+    auto& large_stats=detail::heap_large_stats();if(size>=heap_large_quick_min)++(size>heap_large_quick_max_x64?large_stats.huge:large_stats.requests);
     // 一般配置失敗前先歸還快速清單，讓保留的頁面與空洞也能參與搜尋。
     const auto reclaim=[&]{if(heap_quick_blocks_.empty())return false;flush_heap_quick(memory);return true;};
     if(heap!=process_heap){
@@ -1314,14 +1330,16 @@ std::uint64_t WindowsServices::allocate_heap(GuestMemory& memory, std::uint64_t 
             if(!inserted)throw HostCallFault("heap 大區塊與存活物件重疊");
             if(heap!=process_heap){runtime_.heap_owners.emplace(address,heap);runtime_.private_heaps.at(heap).second+=size;}
             try{
-                memory.fill(GuestAddress{address},0,size);
+                memory.fill(GuestAddress{address},0,logical);
                 runtime_.heap_generations.emplace(address,runtime_.next_heap_generation++);
-                return address;
+                ++large_stats.reused;return settle(address);
             }catch(const MemoryFault&){
                 (void)release_heap_block(memory,entry);
             }
         }
     }
+    // 以下會搜尋位址並映射新頁：狀態寫鎖（heap_state_only 預檢）期間不可改映射，交回完整路徑重做（尚未改動任何表格）。
+    if(detail::heap_state_writer_active())throw HostCallFault("heap 狀態寫鎖路徑需要映射新頁");
     constexpr std::uint64_t page=GuestMemory::guest_page_size,mask=page-1;
     const auto find_space=[&](std::uint64_t start,std::uint64_t stop)->std::uint64_t {
       auto address=start;
@@ -1331,9 +1349,9 @@ std::uint64_t WindowsServices::allocate_heap(GuestMemory& memory, std::uint64_t 
         auto object=allocations_.upper_bound(address);
         if(object!=allocations_.begin()){
             const auto previous=std::prev(object);
-            if(previous->first+previous->second>address)conflict_end=previous->first+previous->second;
+            if(const auto stop_at=previous->first+heap_extent(previous->first,previous->second);stop_at>address)conflict_end=stop_at;
         }
-        if(!conflict_end && object!=allocations_.end() && object->first<address+size)conflict_end=object->first+object->second;
+        if(!conflict_end && object!=allocations_.end() && object->first<address+size)conflict_end=object->first+heap_extent(object->first,object->second);
         if(!conflict_end && !heap_quick_blocks_.empty()){
             const auto quick=heap_quick_blocks_.upper_bound(address);
             if(quick!=heap_quick_blocks_.begin()){const auto previous=std::prev(quick);if(previous->first+previous->second.size>address)conflict_end=previous->first+previous->second.size;}
@@ -1372,14 +1390,14 @@ std::uint64_t WindowsServices::allocate_heap(GuestMemory& memory, std::uint64_t 
     // heap、VirtualAlloc、section view 與載入器共用位址空間；固定區間或單向 cursor
     // 不得在仍有可用空洞時回報 OOM。回繞後仍逐一避開映射、保留區及存活物件。
     if(!address)address=find_space(UINT64_C(0x10000),limit);
-    if(!address){if(reclaim())return allocate_heap(memory,requested,heap);return fail("address_limit");}
+    if(!address){if(reclaim())return allocate_heap(memory,requested,heap,exact);if(size!=logical)return allocate_heap(memory,requested,heap,true);return fail("address_limit");}
     const auto end=address+size,full_begin=(address+mask)&~mask,full_end=end&~mask;
     const auto full_size=full_end>full_begin?static_cast<std::size_t>(full_end-full_begin):0;
     std::array<std::uint64_t,2> edges{};unsigned count=0;
     if((address&mask) || size<page)edges[count++]=address&~mask;
     if((end&mask) && (!count || edges[0]!=(end&~mask)))edges[count++]=end&~mask;
     std::size_t required=full_size;for(unsigned i=0;i<count;++i)if(!runtime_.heap_pages.contains(edges[i]))required+=page;
-    if(required>memory.remaining_capacity()){if(reclaim())return allocate_heap(memory,requested,heap);return fail("committed_limit");}
+    if(required>memory.remaining_capacity()){if(reclaim())return allocate_heap(memory,requested,heap,exact);if(size!=logical)return allocate_heap(memory,requested,heap,true);return fail("committed_limit");}
     if(full_size && !memory.range_available(GuestAddress{full_begin},full_size))return fail("range_collision");
     for(unsigned i=0;i<count;++i)if(!runtime_.heap_pages.contains(edges[i]) && !memory.range_available(GuestAddress{edges[i]},page))return fail("page_collision");
     std::array<bool,2> added{},mapped{};bool full_mapped=false,registered=false;
@@ -1435,7 +1453,7 @@ std::uint64_t WindowsServices::allocate_heap(GuestMemory& memory, std::uint64_t 
     for(unsigned i=0;i<count;++i)++runtime_.heap_pages.at(edges[i]);
     if(heap!=process_heap)runtime_.private_heaps.at(heap).second+=size;
     next_allocation_=std::max(next_allocation_,end+16);
-    return address;
+    return settle(address);
 }
 std::uint64_t WindowsServices::reallocate_heap(GuestMemory& memory,std::uint64_t address,std::uint64_t requested,const GuestState& state) {
     const auto source=allocations_.find(address);
@@ -1444,7 +1462,8 @@ std::uint64_t WindowsServices::reallocate_heap(GuestMemory& memory,std::uint64_t
     if(requested>memory.limit())return 0;
     if(heap!=process_heap){const auto& limits=runtime_.private_heaps.at(heap);const auto rounded=(std::max(UINT64_C(1),requested)+15)&~UINT64_C(15);if(limits.first && rounded>limits.first-(limits.second-source->second))return 0;}
     const auto count=static_cast<std::size_t>(std::min<std::uint64_t>(source->second,requested));
-    const auto replacement=allocate_heap(memory,requested);if(!replacement)return 0;
+    const bool exact=heap!=process_heap && runtime_.private_heaps.at(heap).first!=0;
+    const auto replacement=allocate_heap(memory,requested,process_heap,exact);if(!replacement)return 0;
     try {
         // 不為舊物件另配同等大小的宿主暫存，且只在所有資料複製成功後釋放舊塊。
         // read 成功後才使用該 span；毋須為每次 realloc 預先清零整個暫存。
@@ -1457,7 +1476,7 @@ std::uint64_t WindowsServices::reallocate_heap(GuestMemory& memory,std::uint64_t
         (void)free_heap(memory,address,state);
     } catch(const std::bad_alloc&) {(void)free_heap(memory,replacement,state);return 0;}
       catch(...) {(void)free_heap(memory,replacement,state);throw;}
-    if(heap!=process_heap){runtime_.heap_owners[replacement]=heap;runtime_.private_heaps.at(heap).second+=allocations_.at(replacement);}
+    if(heap!=process_heap){runtime_.heap_owners[replacement]=heap;runtime_.private_heaps.at(heap).second+=heap_extent(replacement,allocations_.at(replacement));}
     return replacement;
 }
 namespace {
@@ -1930,6 +1949,8 @@ bool WindowsServices::free_heap(GuestMemory& memory, std::uint64_t address, cons
     if (active(state) || std::any_of(runtime_.callbacks.begin(), runtime_.callbacks.end(), [&](const CallbackFrame& frame) { return active(frame.saved); }))
         throw HostCallFault("free 不可釋放正在使用的呼叫框架");
     if(retain_heap_quick(memory,found))return true;
+    // 一般釋放會解除映射：狀態寫鎖期間交回完整路徑（retain_heap_quick 回傳 false 前未改動表格）。
+    if(detail::heap_state_writer_active())throw HostCallFault("heap 狀態寫鎖路徑需要解除映射");
     return release_heap_block(memory,found);
 }
 bool WindowsServices::retain_heap_quick(GuestMemory& memory,std::map<std::uint64_t,std::size_t>::iterator allocation){
@@ -1939,17 +1960,22 @@ bool WindowsServices::retain_heap_quick(GuestMemory& memory,std::map<std::uint64
     // 大區塊清單（見 heap_large_quick_min）：《Forza Horizon 6》開機到標題約 1.9 萬組 >64 KiB 的 process heap 與 0.9 萬組 >4 KiB 的
     // 私有 heap 配置／釋放，每次都映射或解除映射而全停（合計約 5 萬次、5 秒）。X64ARM_HEAP_LARGE_QUICK=0 關閉。
     static const bool large_enabled=[]{const auto* value=std::getenv("X64ARM_HEAP_LARGE_QUICK");return !value || std::string_view(value)!="0";}();
-    const auto address=allocation->first;const auto size=allocation->second;
+    const auto address=allocation->first;const auto size=heap_extent(address,allocation->second);
     const bool large=size>heap_quick_classes*16;
+    // 依級距取整的 x64 清單種類少、每種都常用：深度與額度放寬，由額度控管保留量。
+    const auto large_depth=x86_?heap_large_quick_depth:heap_large_class_depth,large_budget=x86_?heap_large_quick_budget:heap_large_class_budget;
+    auto& large_stats=detail::heap_large_stats();if(size>=heap_large_quick_min)++large_stats.freed;
     if(!size || (size&15U) || (large?!large_enabled || size<heap_large_quick_min || size>(x86_?heap_large_quick_max_x86:heap_large_quick_max_x64):!enabled))return false;
     const auto owner=runtime_.heap_owners.find(address);const auto heap=owner==runtime_.heap_owners.end()?process_heap:owner->second;
     if(heap!=process_heap){const auto limits=runtime_.private_heaps.find(heap);if(limits==runtime_.private_heaps.end() || limits->second.first)return false;}
     if(large){
         auto& bins=heap_quick_bins_[heap];
-        if(const auto same=bins.large.find(size);same!=bins.large.end() && same->second.size()>=heap_large_quick_depth)return false;
+        if(const auto same=bins.large.find(size);same!=bins.large.end() && same->second.size()>=large_depth)return false;
         // 額度不足時先淘汰最舊的保留區塊；淘汰走一般釋放（只動其他位址的節點，本區塊的迭代器不受影響）。
-        while(bins.large_bytes+size>heap_large_quick_budget && !bins.large_age.empty())evict_heap_quick_block(memory,bins.large_age.begin()->second);
-        if(bins.large_bytes+size>heap_large_quick_budget)return false;
+        // 淘汰會解除映射：狀態寫鎖期間交回完整路徑（此前只建立了空的清單項目）。
+        if(bins.large_bytes+size>large_budget && detail::heap_state_writer_active())throw HostCallFault("heap 狀態寫鎖路徑需要淘汰保留區塊");
+        while(bins.large_bytes+size>large_budget && !bins.large_age.empty()){++large_stats.evicted;evict_heap_quick_block(memory,bins.large_age.begin()->second);}
+        if(bins.large_bytes+size>large_budget)return false;
         const auto age=++bins.large_clock;
         const auto [quick,inserted]=heap_quick_blocks_.emplace(address,HeapQuickBlock{size,heap,age});(void)quick;
         if(!inserted)throw HostCallFault("heap 快速重用區塊重複");
@@ -1957,6 +1983,7 @@ bool WindowsServices::retain_heap_quick(GuestMemory& memory,std::map<std::uint64
         unsigned page_count=0;const auto pages=heap_block_pages(address,size,page_count);
         for(unsigned i=0;i<page_count;++i)++heap_quick_pages_[pages[i]];
         if(heap!=process_heap){runtime_.private_heaps.at(heap).second-=size;runtime_.heap_owners.erase(address);}
+        heap_slack_.erase(address);++large_stats.retained;
         allocations_.erase(allocation);runtime_.heap_generations.erase(address);gui_.task_allocations.erase(address);
         return true;
     }
@@ -2026,6 +2053,8 @@ void WindowsServices::flush_heap_quick(GuestMemory& memory,std::uint64_t heap){
 }
 bool WindowsServices::release_heap_block(GuestMemory& memory,std::map<std::uint64_t,std::size_t>::iterator found){
     const auto address=found->first;
+    // 取整的差額在此加回：以下映射、位址與用量都以實際占用的範圍歸還。
+    if(const auto slack=heap_slack_.find(address);slack!=heap_slack_.end()){found->second+=slack->second;heap_slack_.erase(slack);}
     constexpr std::uint64_t page=GuestMemory::guest_page_size,mask=page-1;
     const auto end=address+found->second,full_begin=(address+mask)&~mask,full_end=end&~mask;
     std::array<std::uint64_t,2> edges{};unsigned count=0;

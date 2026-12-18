@@ -285,6 +285,8 @@ struct MetalResource final:GraphicsResource {
     // 最後一次被 GPU 寫入（上傳、複製）時的主命令緩衝序號＋1；等於目前序號＋1 表示寫入就在尚未提交的主命令緩衝內。
     // 細分因子的 compute 只有在它讀的緩衝都沒有這種寫入時，才可以排到主命令緩衝之前（見 MetalGl::side_commands_）。
     std::uint64_t gpu_write_mark{};
+    // 依序語義（D3D11）的 dispatch 重疊判斷：最後一次被 dispatch 讀取、寫入時的屏障世代（見 MetalGl::compute_order_implicit）。
+    std::uint64_t compute_read_epoch{},compute_write_epoch{};
     // 被 DISCARD 更換下來的舊 backing：最後一個持有者（flight 或更換點）釋放時交回池。
     std::shared_ptr<MetalBufferPool> recycle;
     // 被 D3D12 描述元表引用時加入的 residency set；資源釋放時一併移除。

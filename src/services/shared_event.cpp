@@ -120,17 +120,25 @@ bool SharedEvent::same_object(const SharedEvent& other)const noexcept{return sto
 std::uint32_t SharedEvent::release(std::uint32_t increment,std::uint32_t* previous,bool saturate){
     if(storage_->data->signature!=semaphore_magic)return 6;
     if(!increment || increment>INT32_MAX)return 87;
-    {SharedEventLock lock(storage_->directory);const auto before=count(),available=maximum()-before;
-     if(increment>available){if(!saturate)return 298;increment=available;}
-     if(previous)*previous=before;
-     std::atomic_ref(storage_->data->signal).store(before+increment,std::memory_order_release);}
+    // 釋放不取命名空間鎖：訊號只會被取用者以原子操作扣減（try_consume），釋放只增不減，與鎖內的
+    // 「檢查→取用」任意交錯都等同先後執行；maximum 建立後不變。flock 的持有者可能是建立物件等數毫秒的操作，或被排到
+    // 效率核心的其他程序，釋放者（含持映射讀鎖的 worker 服務）原本平均要等約 0.5 ms，期間全部 vCPU 跟著停住。
+    {std::atomic_ref signal(storage_->data->signal);auto before=signal.load(std::memory_order_acquire);std::uint32_t added;
+     do{
+         const auto available=maximum()-before;added=increment;
+         if(added>available){if(!saturate)return 298;added=available;}
+     }while(!signal.compare_exchange_weak(before,before+added,std::memory_order_acq_rel,std::memory_order_acquire));
+     if(previous)*previous=before;increment=added;}
     // worker 服務內由 SharedWakeDeferral 延到放開共用映射讀鎖後才喚醒其他程序。
     if(increment && storage_->wake)notify_shared_wake(storage_->wake);return 0;
 }
 int SharedEvent::descriptor()const noexcept{return storage_->file;}
 int SharedEvent::lock_descriptor()const noexcept{return storage_->directory;}
 void SharedEvent::set(bool value){
-    {SharedEventLock lock(storage_->directory);std::atomic_ref(storage_->data->signal).store(value?1U:0U,std::memory_order_release);}
+    // 事件的設定／重設是單一字組的原子寫入，不取命名空間鎖（理由同 release）：設定落在取用者的「檢查→取用」之間等同先設定後取用
+    //（已觸發的事件再設定沒有作用），重設落在其間等同取用後才重設。等待者以喚醒世代（.wake-v1 的 epoch）判斷是否要重查，
+    // 先寫訊號再遞增世代即不漏喚醒，與鎖無關。
+    std::atomic_ref(storage_->data->signal).store(value?1U:0U,std::memory_order_seq_cst);
     if(value && storage_->wake)notify_shared_wake(storage_->wake);
     // 診斷：X64ARM_TRACE_SHARED_EVENTS=1 時記錄跨程序事件的 Set／Reset（含毫秒時間與名稱），用來找 Set 後立即 Reset
     // 使其他程序的等待者錯過訊號的情況。預設關閉。
@@ -142,9 +150,20 @@ void SharedEvent::set(bool value){
         std::fprintf(stderr,"[shared_event] pid=%d us=%lld op=%s manual=%u name=%s\n",static_cast<int>(::getpid()),us,value?"set":"reset",header.manual,name.c_str());
     }
 }
-void SharedEvent::consume_locked()noexcept{
-    if(storage_->data->signature==semaphore_magic){const auto before=count();if(before)std::atomic_ref(storage_->data->signal).store(before-1,std::memory_order_release);}
-    else if(!manual_reset())std::atomic_ref(storage_->data->signal).store(0,std::memory_order_release);
+bool SharedEvent::try_consume()noexcept{
+    // 釋放與設定本來就不取命名空間鎖；取用也改成單一原子操作後，「檢查→取用」在任何交錯下都只會有一個取用者成功。
+    std::atomic_ref signal(storage_->data->signal);
+    if(storage_->data->signature==semaphore_magic){
+        auto before=signal.load(std::memory_order_acquire);
+        while(before && !signal.compare_exchange_weak(before,before-1,std::memory_order_acq_rel,std::memory_order_acquire)){}
+        return before!=0;
+    }
+    if(manual_reset())return signal.load(std::memory_order_acquire)!=0;
+    return signal.exchange(0,std::memory_order_acq_rel)!=0;
+}
+void SharedEvent::restore_consumed(){
+    if(storage_->data->signature==semaphore_magic){(void)release(1,nullptr,true);return;}
+    if(!manual_reset())set(true);
 }
 namespace {
 std::uint64_t exclusive_event_owner(int descriptor){

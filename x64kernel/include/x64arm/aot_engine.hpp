@@ -25,6 +25,8 @@ public:
         std::uint64_t parallel_lockfree_publications{};
         // 不停其他 worker 完成的協調服務（虛擬記憶體家族）次數。
         std::uint64_t parallel_local_services{};
+        // 協調者閒置時由 worker 借用協調權就地完成的協調服務次數，以及協調者忙碌而照舊交信箱的次數。
+        std::uint64_t parallel_inplace_services{},parallel_inplace_busy{};
         // 利用率退避：第二核沒有運算而離開平行批次的次數、累計退避時間與對應的 quiesce 次數。
         std::uint64_t parallel_backoffs{},parallel_backoff_ns{},parallel_quiesce_backoff{};
         // 各 quiesce 呼叫點的次數（診斷哪一類出口在中斷 worker）。

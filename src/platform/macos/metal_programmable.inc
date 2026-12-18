@@ -2391,10 +2391,11 @@ void MetalGl::graphics_draw(const GraphicsDraw& original){@autoreleasepool{
             std::fprintf(trace,"\n");
             const auto tag=[](id<MTLTexture> value){const auto bits=reinterpret_cast<std::uintptr_t>((__bridge void*)value);return static_cast<unsigned long long>(bits%0x1000000U);};
             const auto& c0=pass.colorAttachments[0];const auto& c1=pass.colorAttachments[1];const auto& dp=pass.depthAttachment;
-            std::fprintf(trace,"R why=%s draws=%llu c0=%llx:%lux%lu:f%u:ld%u c1=%llx d=%llx:%lux%lu:ld%u s=%llx coalesce=%u uavs=%u vis=%u\n",why,static_cast<unsigned long long>(coalesced_draws_),
+            std::fprintf(trace,"R why=%s draws=%llu c0=%llx:%lux%lu:f%u:ld%u c1=%llx d=%llx:%lux%lu:ld%u s=%llx coalesce=%u uavs=%u vis=%u ps=%016llx\n",why,static_cast<unsigned long long>(coalesced_draws_),
                 tag(c0.texture),c0.texture?static_cast<unsigned long>(c0.texture.width):0UL,c0.texture?static_cast<unsigned long>(c0.texture.height):0UL,c0.texture?static_cast<unsigned>(c0.texture.pixelFormat):0U,static_cast<unsigned>(c0.loadAction),
                 tag(c1.texture),tag(dp.texture),dp.texture?static_cast<unsigned long>(dp.texture.width):0UL,dp.texture?static_cast<unsigned long>(dp.texture.height):0UL,static_cast<unsigned>(dp.loadAction),
-                tag(pass.stencilAttachment.texture),coalesce?1U:0U,draw_uav_count,d.visibility?1U:0U);
+                tag(pass.stencilAttachment.texture),coalesce?1U:0U,draw_uav_count,d.visibility?1U:0U,
+                static_cast<unsigned long long>(d.stages[1].shader?dynamic_cast<const MetalShader&>(*d.stages[1].shader).content_key:0U));
         }
         if(metal_gpu_profile()){const auto attachment=[](id<MTLTexture> t){return t?std::to_string(t.width)+"x"+std::to_string(t.height)+"f"+std::to_string(static_cast<unsigned>(t.pixelFormat)):std::string("-");};
             hang_note("pass c0="+attachment(pass.colorAttachments[0].texture)+" d="+attachment(pass.depthAttachment.texture));}
@@ -2592,6 +2593,25 @@ static bool metal_skip_volume_dispatch(const GraphicsStage& stage){
 inline void metal_note_unbound_dispatch(const char* name){
     static std::atomic<unsigned> reported{0};
     if(std::getenv("X64ARM_TRACE_GRAPHICS_ERRORS") && reported.fetch_add(1,std::memory_order_relaxed)<4)std::fprintf(stderr,"[metal] %s 未綁定 compute shader，依 D3D11 規則略過\n",name);
+}
+bool MetalGl::compute_conflict(const GraphicsStage& stage,const GraphicsResource* extra,bool record){
+    if(!stage.tables.empty())return true;
+    bool conflict=false;
+    const auto visit=[&](const std::shared_ptr<GraphicsResource>& item,bool write){
+        if(!item)return;auto& native=metal_resource(item);
+        if(record){(write?native.compute_write_epoch:native.compute_read_epoch)=compute_epoch_;return;}
+        if(native.placement || native.sparse || native.compute_write_epoch==compute_epoch_ || (write && native.compute_read_epoch==compute_epoch_))conflict=true;
+    };
+    for(const auto& b:stage.shader->bindings){
+        if(b.type==0){if(b.slot<stage.constants.size())visit(stage.constants[b.slot],false);}
+        else if(b.type==1 || b.type==3){if(b.slot<stage.resources.size())visit(stage.resources[b.slot].resource,false);}
+        else if(b.type==4 || b.type==5){if(b.slot<stage.unordered.size()){visit(stage.unordered[b.slot].resource,true);visit(stage.unordered[b.slot].counter,true);}}
+        else if(b.type>=6 && b.type<=13)return true;
+    }
+    if(extra){const auto& native=dynamic_cast<const MetalResource&>(*extra);
+        if(record)const_cast<MetalResource&>(native).compute_read_epoch=compute_epoch_;
+        else if(native.placement || native.sparse || native.compute_write_epoch==compute_epoch_)conflict=true;}
+    return conflict;
 }
 void MetalGl::graphics_dispatch_indirect(const GraphicsStage& stage,const std::shared_ptr<GraphicsResource>& arguments,std::uint32_t offset){@autoreleasepool{
     if(metal_skip_volume_dispatch(stage))return;graphics_trace_dispatch_pre(stage);

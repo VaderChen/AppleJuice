@@ -2,6 +2,7 @@
 // 只使用 volatile GPR；不變更 XMM、非 volatile GPR 或 RSP（RET 除外）。
 // TLS 的 64 個內建槽與 1024 個擴充槽沿用 WindowsServices 的既有配置。
 #include "guest_tls_layout.h"
+#include "srw_held_layout.h"
 #include "guest_crt_state.h"
 #include "crt_time_limits.h"
 #include "guest_once_layout.h"
@@ -106,7 +107,8 @@ Lset_invalid:
 end TlsSetValue
 .set _guest_tls_bitmap_patch, Ltls_bitmap_patch - _guest_TlsSetValue
 
-// SRW 鎖字組編碼（與服務層共用）：bit0 獨占持有、bit1 宿主有等待者、bit2 起為共用持有數。
+// SRW 鎖字組編碼（與服務層共用，見 srw_word.hpp）：bit0 獨占持有、bit1 宿主有等待者、bit2 起為共用持有數。
+// 獨占持有者記在自己的 TEB 私有頁（srw_held_layout.h），供宿主對持有者做優先權繼承。
 // 快速路徑只在 bit0／bit1 皆零時以 lock cmpxchg（JIT 對應 LSE CASAL）取得或釋放；其餘狀態尾跳原服務，
 // 由宿主處理競爭、等待與喚醒。只使用 RAX／RDX 與旗標，RCX 保持原值供慢路徑。
 .macro slow_end name
@@ -188,11 +190,20 @@ entry AcquireSRWLockExclusive
     mov edx, 1
     lock cmpxchg qword ptr [rcx], rdx
     jne 1f
+    mov eax, ecx
+    and eax, X64ARM_SRW_HELD_X64_MASK
+    mov qword ptr gs:[rax + X64ARM_SRW_HELD_X64_OFFSET], rcx
     ret
 1:
 slow_end AcquireSRWLockExclusive
 
 entry ReleaseSRWLockExclusive
+    mov edx, ecx
+    and edx, X64ARM_SRW_HELD_X64_MASK
+    cmp qword ptr gs:[rdx + X64ARM_SRW_HELD_X64_OFFSET], rcx
+    jne 2f
+    mov qword ptr gs:[rdx + X64ARM_SRW_HELD_X64_OFFSET], 0
+2:
     mov eax, 1
     xor edx, edx
     lock cmpxchg qword ptr [rcx], rdx
@@ -232,6 +243,9 @@ entry TryAcquireSRWLockExclusive
     mov edx, 1
     lock cmpxchg qword ptr [rcx], rdx
     jne 1f
+    mov eax, ecx
+    and eax, X64ARM_SRW_HELD_X64_MASK
+    mov qword ptr gs:[rax + X64ARM_SRW_HELD_X64_OFFSET], rcx
     mov eax, 1
     ret
 1:
@@ -894,10 +908,11 @@ entry \name
 1:
 slow_end \name
 .endm
-d3d12_input D3D12ListIASetIndexBuffer, X64ARM_D3D12_IA_INDEX_BUFFER, rdx, 0
 
-// 第二頁（Win64 一律映射於獨立位址）。保留 Win64 呼叫框架，慢路徑仍能讀到原始參數。
+// 第二頁（Win64 一律映射於獨立位址，與第一頁不相鄰：常式不可跨過這個頁界，直接跳躍也不可跨頁；windows_services.cpp 於編譯期核對）。
+// 保留 Win64 呼叫框架，慢路徑仍能讀到原始參數。
 .p2align 12, 0xcc
+d3d12_input D3D12ListIASetIndexBuffer, X64ARM_D3D12_IA_INDEX_BUFFER, rdx, 0
 
 // IASetVertexBuffers(StartSlot, NumViews, pViews)：1～16 筆檢視拆成逐槽的單一檢視紀錄（宿主重播逐槽設定，
 // 與一次設定連續 N 槽等價）。先核對筆數、起始槽 < 32、清單緩衝夠放 2N 槽，之後才改暫存器；紀錄全部寫完

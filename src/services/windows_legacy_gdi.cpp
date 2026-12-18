@@ -169,7 +169,7 @@ std::uint64_t WindowsServices::nested_service(GuestState& state,GuestMemory& mem
     auto target=host_service_stub(family,symbol);if(!target.value)target=resolve_service(family,symbol,false);
     if(!target.value)throw HostCallFault("巢狀服務尚未登錄");
     // 返回位址指向 KUSER_SHARED_DATA 內不可執行的保留字，服務若改走客體回呼即可辨識。
-    constexpr std::uint64_t sentinel=0x7ffe0ff0;const unsigned unit=x86_?4U:8U;
+    constexpr std::uint64_t sentinel=nested_service_return;const unsigned unit=x86_?4U:8U;
     const auto frame=allocate_heap(memory,static_cast<std::uint64_t>(unit)*(std::max<std::size_t>(arguments.size(),4)+2)+32);if(!frame)throw std::bad_alloc();
     struct Release {WindowsServices& self;GuestMemory& memory;const GuestState& state;std::uint64_t pointer;~Release(){(void)self.free_heap(memory,pointer,state);}} release{*this,memory,state,frame};
     // x64 入口與真實 CALL 相同：返回位址所在的 RSP 為 16n+8。

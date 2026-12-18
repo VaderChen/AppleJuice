@@ -106,6 +106,7 @@ struct DirectInputState {
     bool xinput_enabled{true}; // XInputEnable(FALSE) 後 GetState 回中性狀態、SetState 不震動。
     // 最近一次處理的裝置清單換代，以及當時更新的 raw input 狀態。
     std::uint64_t device_generation{};const void* raw_input_refreshed{};
+    std::vector<input::Device> devices; // device_generation 對應的清單（不含注入狀態）。
     // 最近一次背景輪詢的宿主單調時間（100 ns）。
     std::uint64_t background_polled{};
     WinrtGamepadBridge winrt_gamepads;
@@ -196,9 +197,10 @@ void WindowsServices::poll_dinput(bool background){
         return value && std::string_view(value)=="1";
     }();
     const auto generation=bridge.backend->device_generation();
-    std::vector<input::Device> devices;
-    if((legacy_foreground_refresh && !background) || !generation || generation!=bridge.device_generation || !bridge.objects.empty() || bridge.raw_input_refreshed!=raw_input_.get()){
-        devices=bridge.backend->devices();refresh_raw_input(devices);
+    // 有 DirectInput 物件時沿用上次的清單：換代編號相同即內容（含取樣值）相同，不必每次複製整份清單並走訪全部檔案控制代碼
+    // （Steam.exe 每秒 500 次、占主執行緒約 9%）。
+    if((legacy_foreground_refresh && !background) || !generation || generation!=bridge.device_generation || bridge.raw_input_refreshed!=raw_input_.get()){
+        bridge.devices=bridge.backend->devices();refresh_raw_input(bridge.devices);
         bridge.device_generation=generation;bridge.raw_input_refreshed=raw_input_.get();
     }
     poll_pointer_input();
@@ -229,15 +231,16 @@ void WindowsServices::poll_dinput(bool background){
         raw_input_event(event);events.push_back({event,now});
     }
     for(const auto& report:bridge.backend->reports())raw_input_report(report);
-    for(auto& device:devices){
-        if(device.instance==keyboard_id)for(unsigned i=0;i<device.values.size() && i<256;++i)if(gui_.injected_di_keys[i])device.values[i]=gui_.injected_di_keys[i]==1?1:0;
-        if(device.instance==mouse_id)for(unsigned i=3;i<device.values.size() && i<11;++i)if(gui_.injected_di_buttons[i-3])device.values[i]=gui_.injected_di_buttons[i-3]==1?1:0;
-    }
+    const auto& devices=bridge.devices;
     for(const auto& [pointer,interface]:bridge.objects){auto& o=*interface.object;if(pointer!=o.canonical || o.kind!=Object::Kind::Device)continue;
         const auto found=std::find_if(devices.begin(),devices.end(),[&](const auto& d){return d.instance==o.device_id;});o.device.attached=found!=devices.end() && found->attached;
         const auto window=gui_.windows.find(o.window);
         if(o.is_acquired && (!o.device.attached || ((o.cooperative&4) && (window==gui_.windows.end() || (gui_.active!=o.window && gui_.focus!=o.window))))){if(o.cooperative&1)bridge.backend->cooperative(o.device_id,false);o.is_acquired=false;o.lost=true;o.buffer.clear();o.overflow=false;}
-        if(found!=devices.end() && found->values.size()==o.device.values.size())o.device.values=found->values;
+        if(found!=devices.end() && found->values.size()==o.device.values.size()){
+            auto& values=o.device.values;values=found->values;
+            if(o.device_id==keyboard_id)for(unsigned i=0;i<values.size() && i<256;++i)if(gui_.injected_di_keys[i])values[i]=gui_.injected_di_keys[i]==1?1:0;
+            if(o.device_id==mouse_id)for(unsigned i=3;i<values.size() && i<11;++i)if(gui_.injected_di_buttons[i-3])values[i]=gui_.injected_di_buttons[i-3]==1?1:0;
+        }
     }
     for(const auto& [event,time]:events){const auto sequence=++bridge.sequence;
         for(const auto& [pointer,interface]:bridge.objects){auto& o=*interface.object;if(pointer!=o.canonical || o.kind!=Object::Kind::Device || !o.is_acquired || event.device!=o.device_id || event.object>=o.device.objects.size())continue;

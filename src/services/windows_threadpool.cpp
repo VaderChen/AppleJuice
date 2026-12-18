@@ -176,14 +176,18 @@ void WindowsServices::poll_threadpool(GuestMemory& memory){
             // 與原本「放鎖後才被設定」相同，由跨程序 SharedWake 喚醒協調者重新輪詢。共用 mutex 的狀態不在原子值裡，維持取鎖。
             if(target!=runtime_.wait_objects.end() && object.deadline>runtime_.clock_ticks)
                 if(const auto& state=runtime_.wait_state(target->second);state.shared_event && !state.shared_event->signaled())continue;
-            SharedEventLock lock(target!=runtime_.wait_objects.end()?runtime_.wait_lock_descriptor(target->second):-1);
+            // 共用 event／號誌以原子操作取用、不取命名空間鎖（lock_free_wait_object）；已被其他等待者取走時視為未就緒。
+            SharedEventLock lock(target!=runtime_.wait_objects.end() && !runtime_.lock_free_wait_object(target->second)?runtime_.wait_lock_descriptor(target->second):-1);
             if(target!=runtime_.wait_objects.end())signaled=runtime_.wait_state(target->second).signaled();
             else if(const auto id=thread_id(object.target))signaled=threads_.items.at(id).status==ThreadStatus::Exited;
             else if(const auto exited=process_signaled(object.target))signaled=*exited;
             if(!signaled && object.deadline>runtime_.clock_ticks)continue;
             if(object.pending.size()>=65536)continue;
+            if(signaled && target!=runtime_.wait_objects.end() && !runtime_.wait_state(target->second).consume_signal()){
+                if(object.deadline>runtime_.clock_ticks)continue;
+                signaled=false;
+            }
             object.pending.push_back(signaled?0U:258U);object.armed=false;object.absolute_due=0;
-            if(signaled && target!=runtime_.wait_objects.end())runtime_.wait_state(target->second).consume_signal();
         }else if(object.deadline<=runtime_.clock_ticks){
             if(object.pending.size()>=65536)continue;
             object.pending.push_back(0);

@@ -991,9 +991,32 @@ void detail::remote_process_batch(HandleTransferState& transfer,std::uint32_t se
                                   const std::function<void()>& poll,const std::function<bool(std::uint32_t)>& available){
 #if !defined(_WIN32)
     // 期限與逐一請求相同（5 秒），但整批共用：各程序同時處理，總等待約等於最慢的一個。
-    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);std::size_t pending=0;
-    for(auto& item:items)if(!item.done){item.sequence=transfer.next_sequence++;item.sent=false;++pending;}
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    auto pending=remote_process_batch_begin(transfer,items);
+    if(pending)pending=remote_process_batch_step(transfer,self,items,available,false); // 送出
     while(pending){
+        poll(); // 先收回覆再判斷對方是否已結束
+        pending=remote_process_batch_step(transfer,self,items,available,std::chrono::steady_clock::now()>=deadline);if(!pending)break;
+        pollfd waiting{transfer.descriptor,POLLIN,0};(void)::poll(&waiting,1,1);
+    }
+#else
+    (void)transfer;(void)self;(void)poll;(void)available;
+    for(auto& item:items)if(!item.done){item.error=50;item.done=true;}
+#endif
+}
+std::size_t detail::remote_process_batch_begin(HandleTransferState& transfer,std::vector<detail::RemoteProcessBatchItem>& items){
+    std::size_t pending=0;
+    for(auto& item:items)if(!item.done){item.sequence=transfer.next_sequence++;item.sent=false;++pending;}
+    return pending;
+}
+bool detail::remote_process_batch_replied(const HandleTransferState& transfer,const std::vector<detail::RemoteProcessBatchItem>& items){
+    return std::any_of(items.begin(),items.end(),[&](const auto& item){return !item.done && transfer.replies.contains({item.pid,item.sequence});});
+}
+std::size_t detail::remote_process_batch_step(HandleTransferState& transfer,std::uint32_t self,std::vector<detail::RemoteProcessBatchItem>& items,
+                                              const std::function<bool(std::uint32_t)>& available,bool expired){
+#if !defined(_WIN32)
+    std::size_t pending=0;
+    {
         for(auto& item:items){
             if(item.done || item.sent)continue;
             TransferMessage request;request.kind=item.kind;request.sender=self;request.sequence=item.sequence;request.options=item.operation;
@@ -1002,31 +1025,28 @@ void detail::remote_process_batch(HandleTransferState& transfer,std::uint32_t se
             if(item.exchange){request.reserved=detail::named_exchange_protocol;request.handle=item.exchange;}
             const auto error=send_transfer(transfer.descriptor,endpoint(transfer.directory,item.pid),request,item.exchange?-1:item.descriptor);
             if(!error){item.sent=true;if(item.kind==14)trace_process_request("begin",self,item.pid,request);}
-            else if(error!=EAGAIN && error!=ENOBUFS && error!=ENOENT && error!=ECONNREFUSED){item.error=50;item.done=true;--pending;}
+            else if(error!=EAGAIN && error!=ENOBUFS && error!=ENOENT && error!=ECONNREFUSED){item.error=50;item.done=true;}
         }
-        poll();
         for(auto& item:items){
             if(item.done)continue;
             if(const auto found=transfer.replies.find({item.pid,item.sequence});found!=transfer.replies.end()){
                 auto reply=found->second;transfer.replies.erase(found);if(reply.descriptor>=0)::close(reply.descriptor);
                 item.error=reply.message.error;item.values=reply.message.accounting;item.mode=reply.message.mode;
-                item.handle=reply.message.handle;item.type=reply.message.type;item.done=true;--pending;
+                item.handle=reply.message.handle;item.type=reply.message.type;item.done=true;
                 if(item.kind==14){TransferMessage request;request.kind=item.kind;request.options=item.operation;request.sequence=item.sequence;trace_process_request("complete",self,item.pid,request,item.error);}
                 continue;
             }
             // 對方已結束：與逐一請求相同的錯誤碼（CPU 時間 6，其他 87）。
-            if(!available(item.pid)){item.error=item.kind==10?6U:87U;item.done=true;--pending;}
+            if(!available(item.pid)){item.error=item.kind==10?6U:87U;item.done=true;}
+            else if(expired){item.error=item.kind==6?1460U:121U;item.done=true;}
+            else ++pending;
         }
-        if(!pending)break;
-        if(std::chrono::steady_clock::now()>=deadline){
-            for(auto& item:items)if(!item.done){item.error=item.kind==6?1460U:121U;item.done=true;}
-            break;
-        }
-        pollfd waiting{transfer.descriptor,POLLIN,0};(void)::poll(&waiting,1,1);
     }
+    return pending;
 #else
-    (void)transfer;(void)self;(void)poll;(void)available;
+    (void)transfer;(void)self;(void)available;(void)expired;
     for(auto& item:items)if(!item.done){item.error=50;item.done=true;}
+    return 0;
 #endif
 }
 std::uint32_t WindowsServices::remote_process_thread_control(GuestMemory& memory,std::uint32_t pid,std::uint32_t operation,std::uint32_t& value){

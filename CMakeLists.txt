@@ -95,7 +95,7 @@ function(x64arm_sign target)
 endfunction()
 
 add_library(x64arm_windows STATIC src/loader/pe_loader.cpp src/services/windows_services.cpp src/services/windows_runtime.cpp src/services/windows_crt_lowio.cpp src/services/process_startup_data.cpp src/services/windows_unwind.cpp src/services/windows_exceptions.cpp src/services/windows_exceptions_x86.cpp src/services/windows_heap.cpp
-    src/services/kmt_primary_surface.cpp
+    src/services/kmt_primary_surface.cpp src/services/foreground_share.cpp
     src/services/windows_shared_window.cpp src/services/windows_remote_raster.cpp src/services/windows_winstation.cpp src/services/windows_gui.cpp src/services/windows_gui_support.cpp src/services/windows_gui_extra.cpp src/services/windows_common_dialogs.cpp src/services/windows_print_dialogs.cpp src/services/windows_page_setup.cpp src/services/windows_menus.cpp
     src/services/windows_gui_threads.cpp src/services/windows_gui_remote_messages.cpp src/services/windows_gui_text.cpp src/services/windows_gui_async.cpp src/services/windows_window_interaction.cpp src/services/windows_controls.cpp src/services/windows_gdi.cpp src/services/windows_gdi_text.cpp src/services/windows_userdraw.cpp src/services/windows_dib_transfer.cpp src/services/windows_gdiplus.cpp src/services/windows_wic.cpp src/services/windows_ribbon.cpp src/services/windows_task_dialog.cpp src/services/windows_opencl.cpp src/services/windows_vulkan.cpp src/services/windows_xess.cpp src/services/windows_fidelityfx.cpp src/services/windows_system_information.cpp src/services/windows_directml.cpp src/services/windows_msvcp_pmr.cpp src/services/windows_msvcp_values.cpp src/services/windows_console_screen.cpp src/services/windows_user32_legacy.cpp src/services/windows_msvcp_special_math.cpp src/services/windows_webview2.cpp src/services/windows_webbrowser.cpp src/services/windows_d3d12.cpp src/services/windows_dxcore.cpp src/services/windows_crt_io.cpp src/services/windows_crt_buffer.cpp src/services/unicode.cpp src/services/readonly_files.cpp)
 target_include_directories(x64arm_windows PUBLIC include PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -439,8 +439,8 @@ if(APPLE)
   set_property(SOURCE src/platform/macos/fonts.mm APPEND PROPERTY COMPILE_DEFINITIONS "X64ARM_FONT_EXPORT_REVISION=\"${font_export_revision}\"")
   include(cmake/Metal.cmake)
   # GPU 卡住防護：命令緩衝逾時未完成即結束程序（metal_gpu_watchdog.mm）。
-  target_sources(x64arm_windows PRIVATE src/platform/macos/metal_gpu_watchdog.mm src/platform/macos/metal_hud.mm)
-  set_source_files_properties(src/platform/macos/metal_gpu_watchdog.mm src/platform/macos/metal_hud.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+  target_sources(x64arm_windows PRIVATE src/platform/macos/metal_gpu_watchdog.mm src/platform/macos/metal_gpu_pace.mm src/platform/macos/metal_hud.mm)
+  set_source_files_properties(src/platform/macos/metal_gpu_watchdog.mm src/platform/macos/metal_gpu_pace.mm src/platform/macos/metal_hud.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
   target_sources(x64arm_windows PRIVATE src/platform/macos/video_codec.mm src/platform/macos/raster.mm src/platform/macos/opengl.mm src/platform/macos/opengl_metal.mm src/platform/macos/angle_metal.mm src/platform/macos/vulkan_surface.mm)
   set_source_files_properties(src/platform/macos/vulkan_surface.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
   target_link_libraries(x64arm_windows PRIVATE ffi)

@@ -167,6 +167,7 @@ static std::u16string web_bridge_text(NSString* value){
 #include <tuple>
 #include <cerrno>
 #include <poll.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <thread>
 
@@ -303,12 +304,54 @@ struct NativeSnapshotBatch {
     std::atomic<std::size_t> remaining{},succeeded{};
     void finish(){if(remaining.fetch_sub(1)==1)pending=false;}
 };
+// 本程序視窗的 SCWindow 快取（只在主佇列存取）：每次 getCurrentProcessShareableContent 都會觸發系統權限服務（tccd）查詢，
+// 自動化每秒擷取數次時 tccd 持續占用約 0.8 顆核心，干擾量測。視窗仍在時沿用上次取得的 SCWindow；擷取失敗就清除、下次重新列舉。
+NSMutableDictionary<NSNumber*,SCWindow*>* native_snapshot_windows() API_AVAILABLE(macos(14.4)) {
+    static NSMutableDictionary<NSNumber*,SCWindow*>* windows=[NSMutableDictionary dictionary];return windows;
+}
 void capture_native_windows_async(std::shared_ptr<NativeSnapshotBatch> batch,std::vector<NativeSnapshotRequest> requests){
     if(requests.empty() || !batch->active || batch->pending.exchange(true))return;
     const bool trace_capture=std::getenv("X64ARM_TRACE_GUI_CAPTURE")!=nullptr;
     if(@available(macOS 14.4,*)){
         // 只攜帶不可變的 WindowServer 身分及輸出路徑；回呼不持有 backend 或 NSWindow。
         // 同一批尚未完成時不再新增，服務延遲也不能阻塞客體 GUI／心跳排程。
+        const auto capture=[batch,trace_capture](SCWindow* target,NativeSnapshotRequest request){
+            auto filter=[[SCContentFilter alloc] initWithDesktopIndependentWindow:target];auto config=[SCStreamConfiguration new];
+            config.colorSpaceName=kCGColorSpaceSRGB;config.width=request.width;config.height=request.height;
+            config.showsCursor=NO;config.ignoreShadowsSingleWindow=YES;
+            [SCScreenshotManager captureImageWithFilter:filter configuration:config completionHandler:^(CGImageRef image,NSError* failure){
+                if(!image || failure || !batch->active){
+                    if(failure){const auto window=request.window;dispatch_async(dispatch_get_main_queue(),^{[native_snapshot_windows() removeObjectForKey:@(window)];});}
+                    if(trace_capture && batch->active)std::fprintf(stderr,"[gui_capture_failure] pid=%d stage=image window=%u domain=%s code=%ld\n",::getpid(),request.window,failure?failure.domain.UTF8String:"none",failure?static_cast<long>(failure.code):0L);
+                    batch->finish();return;
+                }
+                // CGImageRef 只保證在 capture 回呼內有效；編碼與寫檔前保留實際像素。
+                const auto retained=CGImageRetain(image);
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+                    @autoreleasepool {
+                        if(batch->active){
+                            // 副檔名 .jpg／.jpeg 以 JPEG 編碼（自動化高頻擷取用，編碼成本約為 PNG 的幾分之一），其餘照舊 PNG。
+                            const auto extension=request.path.extension().string();
+                            const bool jpeg=extension==".jpg" || extension==".jpeg" || extension==".JPG" || extension==".JPEG";
+                            auto bitmap=[[NSBitmapImageRep alloc] initWithCGImage:retained];
+                            auto data=jpeg?[bitmap representationUsingType:NSBitmapImageFileTypeJPEG properties:@{NSImageCompressionFactor:@0.92}]:
+                                           [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                            if(batch->active && data && [data writeToFile:[NSString stringWithUTF8String:request.path.c_str()] atomically:YES])++batch->succeeded;
+                            else if(trace_capture && batch->active)std::fprintf(stderr,"[gui_capture_failure] pid=%d stage=write window=%u\n",::getpid(),request.window);
+                        }
+                        CGImageRelease(retained);batch->finish();
+                    }
+                });
+            }];
+        };
+        // 全部視窗都已在快取時直接擷取，不再列舉（不觸發權限查詢）。
+        std::vector<SCWindow*> cached;
+        for(const auto& request:requests)if(SCWindow* window=native_snapshot_windows()[@(request.window)])cached.push_back(window);
+        if(cached.size()==requests.size()){
+            batch->remaining=requests.size();
+            for(std::size_t i=0;i<requests.size();++i)capture(cached[i],requests[i]);
+            return;
+        }
         [SCShareableContent getCurrentProcessShareableContentWithCompletionHandler:^(SCShareableContent* content,NSError* error){
             if(error || !content || !batch->active){
                 if(trace_capture && batch->active)std::fprintf(stderr,"[gui_capture_failure] pid=%d stage=content domain=%s code=%ld\n",::getpid(),error?error.domain.UTF8String:"none",error?static_cast<long>(error.code):0L);
@@ -322,28 +365,8 @@ void capture_native_windows_async(std::shared_ptr<NativeSnapshotBatch> batch,std
                     if(trace_capture && batch->active)std::fprintf(stderr,"[gui_capture_failure] pid=%d stage=window window=%u candidates=%lu\n",::getpid(),request.window,static_cast<unsigned long>(content.windows.count));
                     batch->finish();continue;
                 }
-                auto filter=[[SCContentFilter alloc] initWithDesktopIndependentWindow:target];auto config=[SCStreamConfiguration new];
-                config.colorSpaceName=kCGColorSpaceSRGB;config.width=request.width;config.height=request.height;
-                config.showsCursor=NO;config.ignoreShadowsSingleWindow=YES;
-                [SCScreenshotManager captureImageWithFilter:filter configuration:config completionHandler:^(CGImageRef image,NSError* failure){
-                    if(!image || failure || !batch->active){
-                        if(trace_capture && batch->active)std::fprintf(stderr,"[gui_capture_failure] pid=%d stage=image window=%u domain=%s code=%ld\n",::getpid(),request.window,failure?failure.domain.UTF8String:"none",failure?static_cast<long>(failure.code):0L);
-                        batch->finish();return;
-                    }
-                    // CGImageRef 只保證在 capture 回呼內有效；編碼與寫檔前保留實際像素。
-                    const auto retained=CGImageRetain(image);
-                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
-                        @autoreleasepool {
-                            if(batch->active){
-                                auto bitmap=[[NSBitmapImageRep alloc] initWithCGImage:retained];
-                                auto png=[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-                                if(batch->active && png && [png writeToFile:[NSString stringWithUTF8String:request.path.c_str()] atomically:YES])++batch->succeeded;
-                                else if(trace_capture && batch->active)std::fprintf(stderr,"[gui_capture_failure] pid=%d stage=write window=%u\n",::getpid(),request.window);
-                            }
-                            CGImageRelease(retained);batch->finish();
-                        }
-                    });
-                }];
+                dispatch_async(dispatch_get_main_queue(),^{native_snapshot_windows()[@(request.window)]=target;});
+                capture(target,request);
             }
         }];
     }else batch->pending=false;
@@ -1848,7 +1871,7 @@ class CocoaGui final : public NativeGui, public DwmThumbnailPresenter {
     std::vector<GuiMessage> events_;
     bool prefetched_{};std::chrono::steady_clock::time_point prefetch_time_{};
     // 非等待抽取的預檢狀態（見 poll_for_impl）：上次完整進 AppKit 取事件流程的時間、當時的工作階段輸入事件計數、互動期間的期限。
-    std::chrono::steady_clock::time_point full_drain_time_{},drain_active_until_{};std::uint32_t drain_input_count_{};
+    std::chrono::steady_clock::time_point full_drain_time_{},drain_active_until_{},idle_probe_time_{};std::uint32_t drain_input_count_{};
     NSView* __strong mouse_target_{};
     std::filesystem::path snapshot_;
     std::filesystem::path native_snapshot_directory_;
@@ -1874,6 +1897,8 @@ class CocoaGui final : public NativeGui, public DwmThumbnailPresenter {
     bool automation_input_active_{}; // 背景顯示下由自動化 window_activate 模擬的前景輸入狀態。
     bool show_inactive_{}; // 目前的 show 來自 SWP_NOACTIVATE／SW_SHOWNA：只排入前景，不成為 key window。
     NSDate* automation_read_time_{};
+    // 即時操作（X64ARM_GUI_AUTOMATION_LIVE）的讀檔與狀態寫檔佇列；其他自動化維持同步寫檔，程序結束時內容必定完整。
+    struct AutomationReader;dispatch_queue_t __strong automation_queue_{};std::shared_ptr<AutomationReader> automation_reader_;
     id __strong automation_input_monitor_{};
     NSMutableSet<NSEvent*>* __strong automation_posted_events_{[NSMutableSet set]};
     std::shared_ptr<NativeSnapshotBatch> automation_snapshot_;
@@ -1938,7 +1963,18 @@ class CocoaGui final : public NativeGui, public DwmThumbnailPresenter {
         NSData* png=[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
         if(!write_automation_file(png,[NSString stringWithUTF8String:path.c_str()]))throw std::runtime_error("GUI PNG 快照寫入失敗");
     }
-    void diagnostics(){
+    // 原生檢視階層（診斷）：每個檢視的類別、識別名、框、是否隱藏與圖層種類，用來判斷呈現圖層是否被其他檢視蓋住。
+    static NSDictionary* native_view_tree(NSView* view,unsigned depth=0){
+        NSMutableArray* children=[NSMutableArray array];
+        if(depth<8)for(NSView* child in view.subviews)[children addObject:native_view_tree(child,depth+1)];
+        CALayer* layer=view.layer;const auto frame=view.frame;
+        return @{@"class":NSStringFromClass(view.class),@"identifier":view.identifier?:@"",@"frame":@[@(frame.origin.x),@(frame.origin.y),@(frame.size.width),@(frame.size.height)],
+                 @"hidden":@(view.hidden),@"alpha":@(view.alphaValue),@"wants_layer":@(view.wantsLayer),@"layer":layer?NSStringFromClass(layer.class):@"",
+                 @"layer_opaque":@(layer?layer.opaque:NO),@"layer_hidden":@(layer?layer.hidden:NO),@"layer_contents":@(layer && layer.contents!=nil),
+                 @"sublayers":@(layer?layer.sublayers.count:0),@"subviews":children};
+    }
+    // copy：另存一份與快照同名的狀態（<快照>.json）。
+    void diagnostics(NSString* copy=nil){
         if(state_path_){
             NSMutableArray* entries=[NSMutableArray array];
             for(const auto& [h,w]:windows_){NSMutableArray* items=[NSMutableArray array];for(const auto& item:w.model.items){NSMutableArray* subitems=[NSMutableArray array];for(const auto& text:item.subitems)[subitems addObject:nsstring(text)];[items addObject:@{@"handle":@(item.handle),@"parent":@(item.parent),@"text":nsstring(item.text),@"state":@(item.state),@"image":@(item.image),@"selected":@((item.state&((gui_control_class(w.model)==u"syslistview32" || gui_control_class(w.model)==u"systreeview32")?2U:1U))!=0),@"subitems":subitems}];}
@@ -1956,24 +1992,60 @@ class CocoaGui final : public NativeGui, public DwmThumbnailPresenter {
                 NSMutableArray* tabs=[NSMutableArray array];if(w.model.tab){const auto& t=*w.model.tab;for(std::size_t i=0;i<t.items.size();++i){const auto r=i<t.rectangles.size()?t.rectangles[i]:std::array<std::int32_t,4>{};[tabs addObject:@{@"text":nsstring(t.items[i].text),@"state":@(t.items[i].state),@"rect":@[@(r[0]),@(r[1]),@(r[2]),@(r[3])]}];}}
                 NSMutableDictionary* calendar=[NSMutableDictionary dictionary];if(w.model.calendar){const auto& c=*w.model.calendar;NSMutableArray* cells=[NSMutableArray array];for(const auto& cell:c.cells)[cells addObject:@{@"date":@[@(cell.date[0]),@(cell.date[1]),@(cell.date[3])],@"rect":@[@(cell.rect[0]),@(cell.rect[1]),@(cell.rect[2]),@(cell.rect[3])],@"text":nsstring(cell.text),@"selected":@(cell.selected),@"disabled":@(cell.disabled),@"action":@(cell.action),@"bold":@(cell.bold),@"row":@(cell.row),@"column":@(cell.column),@"calendar":@(cell.calendar),@"end":@[@(cell.end[0]),@(cell.end[1]),@(cell.end[3])]}];[calendar addEntriesFromDictionary:@{@"value":@[@(c.value[0]),@(c.value[1]),@(c.value[3]),@(c.value[4]),@(c.value[5]),@(c.value[6])],@"last":@[@(c.last[0]),@(c.last[1]),@(c.last[3])],@"none":@(c.none),@"open":@(c.open),@"month_window":@(c.month_window),@"calendar_count":@(c.calendar_count),@"view":@(c.view),@"border":@(c.border),@"cells":cells}];}
                 [entries addObject:@{@"handle":@(h),@"id":@(w.model.id),@"parent":@(w.model.parent),@"class":nsstring(w.model.class_name),@"control_class":nsstring(gui_control_class(w.model)),@"text":nsstring(w.model.title),@"visible":@(w.view.window.visible && !w.view.hidden),@"raster_surface":@(graphics_surfaces_.contains(h)),@"native_key":@(w.view.window.keyWindow),@"native_active":@(NSApp.active),@"native_owner_pid":@(::getpid()),@"native_window_number":@(w.view.window.windowNumber),@"native_level":@(w.native?w.native.level:0),@"native_screen_display":@([w.view.window.screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue]),@"native_sharing_type":@(w.view.window.sharingType),@"display_affinity":@(w.model.display_affinity),@"native_activation_allowed":@(interactive_activation_),@"native_pending_activation":@(pending_activation_),@"native_application_launched":@(application_launched_),@"enabled":@(w.model.enabled),@"x":@(w.model.x),@"y":@(w.model.y),@"width":@(w.model.width),@"height":@(w.model.height),@"style":@(w.model.style),@"ex_style":@(w.model.ex_style),@"check":@(w.model.check),@"selection":@(w.model.selection),@"items":items,@"columns":columns,@"native_columns":native_columns,@"native_title":w.native.title?:@"",@"native_frame":@[@(w.view.frame.origin.x),@(w.view.frame.origin.y),@(w.view.frame.size.width),@(w.view.frame.size.height)],@"header_visible":@(w.model.header && w.model.visible),@"toolbar":toolbar,@"native_buttons":native_buttons,@"native_tooltips":native_tooltips,@"native_edit_line_ranges":native_lines,@"native_edit_wrap":@(w.editor && w.editor.textContainer.widthTracksTextView),@"native_edit_font_size":@(w.editor.font.pointSize),@"image_count":@(w.model.list_icons.size()),@"native_tree_rows":@([w.control isKindOfClass:NSOutlineView.class]?[(NSOutlineView*)w.control numberOfRows]:0),@"menu_titles":menu_titles,@"icon":@(w.model.icon),@"status":status,@"drawing":drawing,@"calendar":calendar,@"tabs":tabs}];}
-            NSData* data=[NSJSONSerialization dataWithJSONObject:@{@"windows":entries,@"actions":@(action_),@"automation_errors":automation_errors_,@"popups":popup_history_} options:NSJSONWritingPrettyPrinted error:nil];
+            NSMutableDictionary* native_views=[NSMutableDictionary dictionary];
+            if(copy)for(const auto& [h,w]:windows_)if(w.native && w.native.contentView){NSView* root=w.native.contentView.superview?:w.native.contentView;native_views[[NSString stringWithFormat:@"%llu",static_cast<unsigned long long>(h)]]=native_view_tree(root);}
+            NSData* data=[NSJSONSerialization dataWithJSONObject:@{@"windows":entries,@"actions":@(action_),@"automation_errors":automation_errors_,@"popups":popup_history_,@"native_views":native_views} options:NSJSONWritingPrettyPrinted error:nil];
             // 先寫暫存檔再 rename：讀取端仍看到完整內容，但不經 atomically:YES 的 fsync。
             // 自動化每個動作後都在主執行緒寫一次狀態，外接磁碟上 fsync 一次可達 100 ms 以上，會讓被操作的程式出現長幀。
-            NSString* temporary=[state_path_ stringByAppendingString:@".tmp"];
-            if([data writeToFile:temporary atomically:NO])::rename(temporary.fileSystemRepresentation,state_path_.fileSystemRepresentation);
+            // 即時操作（遊戲自動化）改在背景佇列寫檔：外接磁碟上單次寫入加更名也要數毫秒，期間協調者停住、全部 vCPU 的服務都在等。
+            // 內容已在這裡序列化完成，背景只碰不可變的 NSData；同一條序列佇列保持寫入順序，後端結束前清空。
+            NSString* extra=copy?[copy stringByAppendingString:@".json"]:nil;NSString* path=state_path_;
+            const auto write=^{(void)write_automation_file(data,path);if(extra)(void)write_automation_file(data,extra);};
+            if(automation_queue_)dispatch_async(automation_queue_,write);else write();
         }
     }
-    void automate(){
-        if(automation_live_path_ && (!automation_read_time_ || -automation_read_time_.timeIntervalSinceNow>=0.25)){
-            automation_read_time_=[NSDate date];NSData* data=[NSData dataWithContentsOfFile:automation_live_path_];
-            if(data.length>4U*1024U*1024U)throw std::runtime_error("GUI 即時操作資料超出上限");
-            id value=data?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;
-            if([value isKindOfClass:[NSArray class]] && [value count]>=action_){
-                NSArray* next=value;
-                for(std::size_t i=0;i<action_;++i)if(![automation_[i] isEqual:next[i]])throw std::runtime_error("GUI 即時操作不能修改已執行步驟");
-                automation_=next;
+    // 即時操作檔會隨測試變長（駕駛數分鐘有數千步）。重讀、解析與已執行步驟的比對都在背景佇列，且檔案沒有變動時只做 stat；
+    // 協調者只收下比對完成的陣列。原本每 0.25 秒在協調者上整份重做一次，量到的是自動化而不是被測程式。
+    struct AutomationReader {std::mutex mutex;NSArray* __strong ready{};std::size_t verified{};std::string error;bool busy{};timespec modified{};off_t size{-1};ino_t inode{};};
+    void poll_automation_file(){
+        const auto reader=automation_reader_;
+        {
+            const std::lock_guard lock(reader->mutex);
+            if(!reader->error.empty())throw std::runtime_error(reader->error);
+            if(reader->ready){
+                NSArray* next=reader->ready;reader->ready=nil;
+                // 背景比對之後又執行的步驟補比一次。
+                if(next.count>=action_){
+                    for(std::size_t i=reader->verified;i<action_;++i)if(![automation_[i] isEqual:next[i]])throw std::runtime_error("GUI 即時操作不能修改已執行步驟");
+                    automation_=next;
+                }
             }
+            if(reader->busy || (automation_read_time_ && -automation_read_time_.timeIntervalSinceNow<0.25))return;
+            reader->busy=true;
         }
+        automation_read_time_=[NSDate date];
+        NSString* path=automation_live_path_;NSArray* current=automation_;const auto executed=action_;
+        dispatch_async(automation_queue_,^{
+            NSArray* next=nil;std::string error;struct stat status{};
+            const bool present=::stat(path.fileSystemRepresentation,&status)==0;
+            const bool changed=present && (status.st_size!=reader->size || status.st_ino!=reader->inode ||
+                status.st_mtimespec.tv_sec!=reader->modified.tv_sec || status.st_mtimespec.tv_nsec!=reader->modified.tv_nsec);
+            if(changed){
+                NSData* data=[NSData dataWithContentsOfFile:path];
+                if(data.length>4U*1024U*1024U)error="GUI 即時操作資料超出上限";
+                else if(id value=data?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;[value isKindOfClass:[NSArray class]]){
+                    next=value;if(next.count<executed)next=nil;
+                    else for(std::size_t i=0;i<executed;++i)if(![current[i] isEqual:next[i]]){error="GUI 即時操作不能修改已執行步驟";next=nil;break;}
+                    reader->size=status.st_size;reader->inode=status.st_ino;reader->modified=status.st_mtimespec;
+                }
+            }
+            const std::lock_guard lock(reader->mutex);reader->busy=false;
+            if(!error.empty())reader->error=error;
+            if(next){reader->ready=next;reader->verified=executed;}
+        });
+    }
+    void automate(){
+        if(automation_live_path_)poll_automation_file();
         if(!automation_ || action_>=automation_.count)return;
         NSDictionary* step=automation_[action_];NSString* operation=step[@"action"];Window* selected=nullptr;
         // 未指定時保留既有 UI 操作節奏；明確延遲可表達遊戲的短按、組合鍵與放開時序。
@@ -2193,9 +2265,9 @@ class CocoaGui final : public NativeGui, public DwmThumbnailPresenter {
             if(automation_snapshot_->pending && -automation_snapshot_started_.timeIntervalSinceNow<10)return;
             const bool captured=automation_snapshot_->succeeded.load()==1;automation_snapshot_->active=false;automation_snapshot_.reset();
             if(!captured)[automation_errors_ addObject:@{@"action":@(action_),@"operation":@"snapshot_native",@"path":step[@"path"],@"error":@"原生視窗擷取失敗或逾時"}];
-            diagnostics();if(state_path_){NSData* state=[NSData dataWithContentsOfFile:state_path_];write_automation_file(state,[step[@"path"] stringByAppendingString:@".json"]);}
+            diagnostics(step[@"path"]);
         }
-        else if([operation isEqualToString:@"snapshot"]){snapshot(w.view.window.contentView,[step[@"path"] UTF8String]);diagnostics();if(state_path_){NSData* state=[NSData dataWithContentsOfFile:state_path_];write_automation_file(state,[step[@"path"] stringByAppendingString:@".json"]);}}
+        else if([operation isEqualToString:@"snapshot"]){snapshot(w.view.window.contentView,[step[@"path"] UTF8String]);diagnostics(step[@"path"]);}
         else if([operation isEqualToString:@"close"]) [w.view.window performClose:nil];
         else return;
         ++action_;last_action_=[NSDate date];diagnostics();
@@ -2268,6 +2340,10 @@ public:
                 id value=data?[NSJSONSerialization JSONObjectWithData:data options:0 error:&error]:nil;
                 if(![value isKindOfClass:[NSArray class]])throw std::runtime_error("GUI 自動操作檔必須為 JSON 陣列");automation_=value;last_action_=[NSDate date];
                 if(automation_path && std::getenv("X64ARM_GUI_AUTOMATION_LIVE"))automation_live_path_=[NSString stringWithUTF8String:automation_path];
+                if(automation_live_path_){
+                    automation_queue_=dispatch_queue_create("x64arm.gui.automation",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_UTILITY,0));
+                    automation_reader_=std::make_shared<AutomationReader>();
+                }
                 // 自動化直接呼叫原生 view／control；隔離本測試程序收到的真實輸入，避免混入測試資料。
                 const NSEventMask input=NSEventMaskKeyDown|NSEventMaskKeyUp|NSEventMaskFlagsChanged|NSEventMaskLeftMouseDown|NSEventMaskLeftMouseUp|NSEventMaskRightMouseDown|NSEventMaskRightMouseUp|NSEventMaskOtherMouseDown|NSEventMaskOtherMouseUp|NSEventMaskMouseMoved|NSEventMaskLeftMouseDragged|NSEventMaskRightMouseDragged|NSEventMaskOtherMouseDragged|NSEventMaskScrollWheel;
                 const char* manual_input=std::getenv("X64ARM_GUI_AUTOMATION_ALLOW_INPUT");
@@ -2310,7 +2386,7 @@ public:
     bool adjust_fullscreen_gamma(const DisplayGammaAdjustment& adjustment) override {
         const auto display=CGMainDisplayID();return change_gamma(display,gamma_states_[display],DisplayGammaState::Change::adjust,{},adjustment);
     }
-    ~CocoaGui() override { while (!thumbnail_views_.empty()) hide_thumbnail(thumbnail_views_.begin()->first);
+    ~CocoaGui() override { if(automation_queue_)dispatch_sync(automation_queue_,^{});while (!thumbnail_views_.empty()) hide_thumbnail(thumbnail_views_.begin()->first);
         webview_delegate_.events=nullptr;web_bridge_.events=nullptr;[web_bridge_ cancelDialogsForView:0 all:YES]; native_snapshot_batch_->active=false;if(automation_snapshot_)automation_snapshot_->active=false;(void)restore_display_mode();restore_gamma(); @autoreleasepool { if(activity_)[NSProcessInfo.processInfo endActivity:activity_];help_.reset();desktop_notifications_.reset();if(cursor_hidden_)[NSCursor unhide]; if(automation_input_monitor_)[NSEvent removeMonitor:automation_input_monitor_];if(app_deactivate_observer_)[NSNotificationCenter.defaultCenter removeObserver:app_deactivate_observer_];if(screen_parameters_observer_)[NSNotificationCenter.defaultCenter removeObserver:screen_parameters_observer_];if(app_activate_observer_)[NSNotificationCenter.defaultCenter removeObserver:app_activate_observer_];for (auto& [handle, window] : windows_) { (void)handle; window.native.commandShortcut=nil;window.native.guestModel=nullptr;window.native.delegate = nil; [window.native close]; } } }
     void create(std::uint64_t handle, const GuiWindow& model) override {
         @autoreleasepool {
@@ -3392,6 +3468,15 @@ public:
         const bool wait=nanoseconds!=0;
         // 已預先抽取且未超過 2 ms：直接回傳暫存事件，不再進 AppKit 事件迴圈；要等待或已過期則照常抽取（暫存事件一併回傳）。
         if(prefetched_){prefetched_=false;if(!wait && std::chrono::steady_clock::now()-prefetch_time_<std::chrono::milliseconds(2))return take_events(record_input);}
+        // 剛確認過閒置（500 µs 內的抽取沒有取到任何事件）就不再進 run loop：遊戲迴圈每幀會連續呼叫數次 PeekMessage 直到佇列為空，
+        // 每次都要約 40～60 µs 的協調者時間。互動期間（取到過事件後 250 ms）與有待處理的視窗更新時照常抽取；新事件最多晚這段時間。
+        // X64ARM_GUI_IDLE_PROBE_US 調整（0 為每次都抽取）。
+        static const auto idle_probe=[] {const auto* value=std::getenv("X64ARM_GUI_IDLE_PROBE_US");
+            return std::chrono::microseconds(value && *value?std::min<unsigned long long>(std::strtoull(value,nullptr,10),10000ULL):500ULL);}();
+        if(!wait && idle_probe.count() && events_.empty() && !dirty_ && !levels_dirty_ && !pending_activation_){
+            const auto now=std::chrono::steady_clock::now();
+            if(now-idle_probe_time_<idle_probe && now>=drain_active_until_)return take_events(record_input);
+        }
         @autoreleasepool {
             // 非等待的抽取（協調者每毫秒一次）：AppKit 的取事件入口每次都要走訪全部視窗的手勢辨識器，視窗多的程式
             // 閒置時這是協調者的固定成本。沒有跡象顯示有事件時改成只跑一輪 run loop——計時器、圖層提交、主佇列區塊照常
@@ -3478,6 +3563,7 @@ public:
             }
             if(levels_dirty_){levels_dirty_=false;update_window_levels();}
             if(received)drain_active_until_=std::chrono::steady_clock::now()+std::chrono::milliseconds(250);
+            idle_probe_time_=std::chrono::steady_clock::now();
             if(drain){const NativeGuiPollTrace update_trace("update_windows");[NSApp updateWindows];}
             if(pending_activation_ && NSApp.active){
                 const auto handle=pending_activation_;pending_activation_=0;

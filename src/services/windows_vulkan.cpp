@@ -455,6 +455,7 @@ bool load(VulkanState& vulkan) {
         dlclose(vulkan.library);vulkan.library=nullptr;
     }
     if(!vulkan.loader)return false;
+    install_native_vulkan_shader_helpers();
     vulkan.fn.vkGetInstanceProcAddr=vulkan.loader;
     vulkan.fn.vkCreateInstance=reinterpret_cast<PFN_vkCreateInstance>(vulkan.loader(nullptr,"vkCreateInstance"));
     vulkan.fn.vkEnumerateInstanceExtensionProperties=reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(vulkan.loader(nullptr,"vkEnumerateInstanceExtensionProperties"));
