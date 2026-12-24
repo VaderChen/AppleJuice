@@ -805,12 +805,31 @@ std::uint32_t WindowsServices::memory_status_fields(GuestMemory& memory,std::arr
         std::sort(modules.begin(),modules.end());
         std::uint64_t used=0,last=minimum;
         const auto consume=[&](std::pair<std::uint64_t,std::uint64_t> range){if(range.second>last){used+=range.second-std::max(last,range.first);last=range.second;}};
+        static const bool skip_covered=[] {
+            const auto* value=std::getenv("X64ARM_MEMORY_STATUS_SKIP_COVERED");
+            return !value || std::string_view(value)!="0";
+        }();
         auto mapping=memory.next_mapping(GuestAddress{0});auto region=runtime_.virtual_regions.begin();std::size_t module_index=0;
-        while(true){
+        while(last<limit){
+            // 已計入保留區或模組的部分不必逐段查訪。先延伸相連區間，再查右端點。
+            // next_mapping 只找起點不小於參數的映射，直接跳會漏算跨過右端點的尾段。
+            if(skip_covered && mapping && mapping->base.value<last){
+                if(region!=runtime_.virtual_regions.end() && region->first<=last){
+                    consume(clip(region->first,region->second.size));++region;continue;
+                }
+                if(module_index<modules.size() && modules[module_index].first<=last){
+                    consume(modules[module_index++]);continue;
+                }
+                if(mapping->size<last-mapping->base.value){
+                    mapping=memory.query(GuestAddress{last});
+                    if(!mapping)mapping=memory.next_mapping(GuestAddress{last});
+                    continue;
+                }
+            }
             std::optional<std::pair<std::uint64_t,std::uint64_t>> next;unsigned source=0;
             if(mapping){next=std::pair{mapping->base.value,std::uint64_t{mapping->size}};source=1;}
-            if(region!=runtime_.virtual_regions.end() && (!next || region->first<next->first)){next=std::pair{region->first,std::uint64_t{region->second.size}};source=2;}
-            if(module_index<modules.size() && (!next || modules[module_index].first<next->first)){next=std::pair{modules[module_index].first,modules[module_index].second-modules[module_index].first};source=3;}
+            if(region!=runtime_.virtual_regions.end() && (!next || region->first<=next->first)){next=std::pair{region->first,std::uint64_t{region->second.size}};source=2;}
+            if(module_index<modules.size() && (!next || modules[module_index].first<=next->first)){next=std::pair{modules[module_index].first,modules[module_index].second-modules[module_index].first};source=3;}
             if(!next)break;
             if(source==1){consume(clip(next->first,next->second));mapping=memory.next_mapping(GuestAddress{mapping->base.value+mapping->size});}
             else if(source==2){consume(clip(next->first,next->second));++region;}

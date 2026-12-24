@@ -36,6 +36,8 @@
 #include <map>
 #include <set>
 #include <deque>
+#include <memory>
+#include <new>
 #include <vector>
 #include <string>
 
@@ -44,6 +46,35 @@ struct RuntimeFunction {
     std::uint32_t begin{}, end{}, unwind{};
     bool operator==(const RuntimeFunction&) const = default;
 };
+namespace detail {
+// 大型 PE 索引需要獨佔宿主頁才能與已驗證的唯讀快照共用實體頁。
+// 不改動一般配置器管理的頁面。小型及動態表沿用原配置器。
+inline constexpr std::size_t pe_shared_page_minimum=4U*1024U*1024U;
+#if defined(__APPLE__) && defined(__aarch64__)
+void* allocate_pe_table_pages(std::size_t);
+void release_pe_table_pages(void*,std::size_t) noexcept;
+template<class T> struct PeTableAllocator {
+    using value_type=T;
+    PeTableAllocator()=default;
+    template<class U> PeTableAllocator(const PeTableAllocator<U>&) noexcept {}
+    template<class U> bool operator==(const PeTableAllocator<U>&) const noexcept {return true;}
+    [[nodiscard]] T* allocate(std::size_t n) {
+        if(n>SIZE_MAX/sizeof(T))throw std::bad_array_new_length();
+        if(alignof(T)<=4096 && n*sizeof(T)>=pe_shared_page_minimum)
+            return static_cast<T*>(allocate_pe_table_pages(n*sizeof(T)));
+        return std::allocator<T>{}.allocate(n);
+    }
+    void deallocate(T* p,std::size_t n) noexcept {
+        if(alignof(T)<=4096 && n*sizeof(T)>=pe_shared_page_minimum)
+            release_pe_table_pages(p,n*sizeof(T));
+        else std::allocator<T>{}.deallocate(p,n);
+    }
+};
+using RuntimeFunctions=std::vector<RuntimeFunction,PeTableAllocator<RuntimeFunction>>;
+#else
+using RuntimeFunctions=std::vector<RuntimeFunction>;
+#endif
+}
 struct RuntimeImage {
     std::uint64_t base{}, size{}, stack_base{}, stack_size{};
     std::uint32_t provider_data_rva{},provider_data_size{},provider_data_used{};
@@ -52,7 +83,7 @@ struct RuntimeImage {
     std::size_t tls_zero{}, tls_alignment{16};
     std::uint64_t function_table{};
     std::vector<std::uint64_t> tls_callbacks;
-    std::vector<RuntimeFunction> functions;
+    detail::RuntimeFunctions functions;
     // RtlAddFunctionTable 登錄的表不要求排序（Windows 標為 RF_UNSORTED）：未排序或範圍重疊時保留原順序，查詢改用線性搜尋。
     bool unsorted_functions{};
     std::map<std::string, std::uint32_t> export_names;

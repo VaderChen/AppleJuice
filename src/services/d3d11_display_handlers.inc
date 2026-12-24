@@ -125,8 +125,8 @@
             else if(swap->fullscreen_output){hold(swap->fullscreen_output);write_pointer(arg(1),swap->fullscreen_output);}
             else write_pointer(arg(1),create_output(swap_adapter(swap),window_output(swap->window)));
         }else if(!graphics_handled && symbol=="GetFullscreenState"){
-            graphics_handled=true;auto swap=typed(arg(0),Kind::SwapChain);if(arg(1))memory.store(GuestAddress{arg(1)},32,swap->fullscreen?1:0);
-            if(arg(2)){output(2);if(swap->fullscreen_output)hold(swap->fullscreen_output);write_pointer(arg(2),swap->fullscreen_output);}
+            graphics_handled=true;auto swap=typed(arg(0),Kind::SwapChain);
+            write_fullscreen_state(memory,*swap,arg(1),arg(2),pointer_bits,hold);
         }else if(!graphics_handled && symbol=="SetFullscreenState"){
             graphics_handled=true;const auto swap=typed(arg(0),Kind::SwapChain);result=set_fullscreen(swap,u32(1)!=0,arg(2));
             if(!result && u32(1))fullscreen_activation=swap->window;

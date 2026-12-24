@@ -221,14 +221,29 @@ bool resource_name_matches(const GuestMemory& memory,std::uint64_t root,std::uin
         return unicode_case_unit(a,true)==unicode_case_unit(b,true);
     });
 }
-ResourceLookup find_resource_entry(const GuestMemory& memory,std::uint64_t base,std::uint64_t size,std::span<const std::uint64_t> keys,bool wide){
-    ResourceLookup lookup;if(size<256)return lookup;
-    const auto optional=base+memory.load(GuestAddress{base+60},32)+24;
-    const auto directory=memory.load(GuestAddress{optional},16)==0x10b?112U:128U;
+namespace {
+// 內部產碼可能沒有 PE 標頭，客體也能在載入後改寫 e_lfanew。
+// 在讀取 Optional Header 與資料目錄前先核對所屬映像，不能跨到相鄰映射。
+std::pair<std::uint64_t,std::uint64_t> resource_range(const GuestMemory& memory,std::uint64_t base,std::uint64_t size){
+    if(size<256 || size>UINT64_MAX-base)return {};
+    const auto offset=memory.load(GuestAddress{base+60},32)+24;
+    if(offset>size-2)return {};
+    const auto optional=base+offset;
+    const auto magic=memory.load(GuestAddress{optional},16);
+    if(magic!=0x10b && magic!=0x20b)return {};
+    const auto directory=magic==0x10b?112U:128U;
+    if(size-offset<directory+8)return {};
     const auto rva=memory.load(GuestAddress{optional+directory},32),extent=memory.load(GuestAddress{optional+directory+4},32);
-    if(!rva || rva>size || extent>size-rva || extent<16)return lookup;
+    if(!rva || rva>size || extent>size-rva || extent<16)return {};
+    return {base+rva,extent};
+}
+}
+ResourceLookup find_resource_entry(const GuestMemory& memory,std::uint64_t base,std::uint64_t size,std::span<const std::uint64_t> keys,bool wide){
+    ResourceLookup lookup;
+    const auto [root,extent]=resource_range(memory,base,size);
+    if(!extent)return lookup;
     const auto check=[&](std::uint64_t offset,std::uint64_t length){if(offset>extent || length>extent-offset)throw HostCallFault("資源目錄超出 PE 範圍");};
-    lookup.present=true;lookup.root=base+rva;lookup.address=lookup.root;lookup.directory=true;
+    lookup.present=true;lookup.root=root;lookup.address=lookup.root;lookup.directory=true;
     std::uint64_t offset=0;
     for(const auto key:keys){
         if(!lookup.directory)return lookup;
@@ -248,10 +263,8 @@ ResourceLookup find_resource_entry(const GuestMemory& memory,std::uint64_t base,
 std::uint64_t WindowsServices::gui_resource(const GuestMemory& memory,std::uint64_t module,std::uint64_t name,std::uint64_t type,bool wide,bool first,int language) const {
     const auto* image=resource_image(module?module:runtime_.image.base);if(!image || image->size<256)return 0;
     const auto base=image->base,size=image->size;
-    const auto optional=base+memory.load(GuestAddress{base+60},32)+24;
-    const auto directory=memory.load(GuestAddress{optional},16)==0x10b?112U:128U;
-    const auto root=base+memory.load(GuestAddress{optional+directory},32),extent=memory.load(GuestAddress{optional+directory+4},32);
-    if(root<base || root-base>size || extent>size-(root-base) || extent<16)return 0;
+    const auto [root,extent]=resource_range(memory,base,size);
+    if(!extent)return 0;
     const auto check=[&](std::uint64_t offset,std::uint64_t length){if(offset>extent || length>extent-offset)throw HostCallFault("資源目錄超出 PE 範圍");};
     const auto match=[&](std::uint32_t entry,std::uint64_t requested){return resource_name_matches(memory,root,extent,entry,requested,wide);};
     std::uint64_t offset=0;
@@ -517,6 +530,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
         // （DwmSetPresentParameters、DwmSetDxFrameDuration、DwmModifyPreviousDxFrameDuration：Windows 8.1 起一律回 E_NOTIMPL）。
         else if(symbol=="DwmAttachMilContent" || symbol=="DwmDetachMilContent" || symbol=="DwmGetGraphicsStreamClient" || symbol=="DwmGetGraphicsStreamTransformHint" ||
                 symbol=="DwmSetPresentParameters" || symbol=="DwmSetDxFrameDuration" || symbol=="DwmModifyPreviousDxFrameDuration")result=0x80004001U;
+        else if(symbol=="DwmGetWindowAttribute" && d(1)==14){
+            // DWMWA_CLOAKED：宿主目前不呈現的視窗回報 DWM_CLOAKED_SHELL，瀏覽器核心等程式據此停止繪製。
+            if(!gui_.windows.contains(arg(0)) && !shared_gui_window(arg(0),false))result=0x80070006U;
+            else if(!arg(2) || d(3)!=4)result=0x80070057U;
+            else {memory.store(GuestAddress{arg(2)},32,window_cloaked(arg(0))?2U:0U);result=0;}
+        }
         else result=0x80263001U; // DWM_E_COMPOSITIONDISABLED；不回填不存在的合成資訊。
     }
     else if(symbol.starts_with("FindWindow") || symbol=="NtUserFindWindowEx"){
@@ -597,7 +616,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
             if(!callbacks.empty()){start_callbacks(state,memory,std::move(callbacks),Continuation::Return,0);return std::nullopt;}
         }}
     }
-    else if(symbol=="CoCreateInstance" || symbol=="CoGetClassObject"){if(begin_registered_com(state,memory,service))return std::nullopt;if(begin_avi_disk(state,memory,service))return std::nullopt;if(begin_msxml_com(state,memory,service))return std::nullopt;if(begin_webbrowser_com(state,memory,service))return std::nullopt;if(begin_ribbon_com(state,memory,service))return std::nullopt;if(begin_moniker_com(state,memory,service))return std::nullopt;if(begin_hlink_com(state,memory,service))return std::nullopt;if(begin_url_security_com(state,memory,service))return std::nullopt;if(begin_ole_picture_com(state,memory,service))return std::nullopt;if(begin_file_dialog_com(state,memory,service))return std::nullopt;if(dmusic::is_class(memory,arg(0)))return invoke_directmusic(state,memory,service);if(wic::is_class(memory,arg(0)))return invoke_wic(state,memory,service);if(dsound::is_class(memory,arg(0)))return invoke_dsound(state,memory,service);if(xaudio::is_class(memory,arg(0)))return invoke_xaudio(state,memory,service);if(wasapi::is_class(memory,arg(0)))return invoke_wasapi(state,memory,service);if(dinput::is_class(memory,arg(0)))return invoke_dinput(state,memory,service);if(dxdiag::is_class(memory,arg(0)))return invoke_dxdiag(state,memory,service);if(comsvcs::is_class(memory,arg(0)))return invoke_comsvcs(state,memory,service);if(sti::is_class(memory,arg(0)))return invoke_sti(state,memory,service);if(msctf::is_class(memory,arg(0)))return invoke_msctf(state,memory,service);if(symbol=="CoGetClassObject"){memory.store(GuestAddress{arg(4)},x86_?32:64,0);arg.return_to(state,0x80040154U);return std::nullopt;}return invoke_wmi(state,memory,service);}
+    else if(symbol=="CoCreateInstance" || symbol=="CoGetClassObject"){if(begin_registered_com(state,memory,service))return std::nullopt;if(begin_avi_disk(state,memory,service))return std::nullopt;if(begin_msxml_com(state,memory,service))return std::nullopt;if(begin_webbrowser_com(state,memory,service))return std::nullopt;if(begin_ribbon_com(state,memory,service))return std::nullopt;if(begin_virtual_desktop_com(state,memory,service))return std::nullopt;if(begin_moniker_com(state,memory,service))return std::nullopt;if(begin_hlink_com(state,memory,service))return std::nullopt;if(begin_url_security_com(state,memory,service))return std::nullopt;if(begin_ole_picture_com(state,memory,service))return std::nullopt;if(begin_file_dialog_com(state,memory,service))return std::nullopt;if(dmusic::is_class(memory,arg(0)))return invoke_directmusic(state,memory,service);if(wic::is_class(memory,arg(0)))return invoke_wic(state,memory,service);if(dsound::is_class(memory,arg(0)))return invoke_dsound(state,memory,service);if(xaudio::is_class(memory,arg(0)))return invoke_xaudio(state,memory,service);if(wasapi::is_class(memory,arg(0)))return invoke_wasapi(state,memory,service);if(dinput::is_class(memory,arg(0)))return invoke_dinput(state,memory,service);if(dxdiag::is_class(memory,arg(0)))return invoke_dxdiag(state,memory,service);if(comsvcs::is_class(memory,arg(0)))return invoke_comsvcs(state,memory,service);if(sti::is_class(memory,arg(0)))return invoke_sti(state,memory,service);if(msctf::is_class(memory,arg(0)))return invoke_msctf(state,memory,service);if(symbol=="CoGetClassObject"){memory.store(GuestAddress{arg(4)},x86_?32:64,0);arg.return_to(state,0x80040154U);return std::nullopt;}return invoke_wmi(state,memory,service);}
     else if(symbol.starts_with("InitCommonControls")){if(symbol.ends_with("Ex")){if(memory.load(GuestAddress{arg(0)},32)!=8)fail(87);else result=1;}}
     else if(symbol=="DisableProcessWindowsGhosting"){
         // 此 void API 停用的是 Windows 的替身視窗；AppKit 後端本來不建立替身。
@@ -961,7 +980,22 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
         const bool children=symbol=="EnumChildWindows",thread_only=symbol=="EnumThreadWindows",offset=children || thread_only;const auto callback=arg(offset?1:0),parameter=arg(offset?2:1);
         const auto selected_thread=thread_only?thread_from_identifier(d(0)):threads_.current;
         auto parent=children?arg(0):0;if(parent==gui_.desktop)parent=0;
-        if(!callback)fail(87);else if(parent && !gui_.windows.contains(parent))fail(1400);else if(thread_only && !selected_thread)fail(87);
+        const auto enumerate=[&](std::vector<GuestCallback> callbacks){
+            if(callbacks.empty()){result=1;return false;}
+            start_callbacks(state,memory,std::move(callbacks),Continuation::WindowEnumeration);return true;
+        };
+        const auto top_level=[&](std::uint32_t thread){
+            std::vector<GuestCallback> callbacks;
+            for(const auto handle:top_level_windows(thread_desktop_object(threads_.current),thread))callbacks.push_back({callback,{handle,parameter}});
+            return callbacks;
+        };
+        if(!callback)fail(87);else if(parent && !gui_.windows.contains(parent))fail(1400);
+        else if(thread_only && !selected_thread){
+            // 執行緒識別碼屬於其他程序：列出它擁有的頂層視窗；沒有視窗時無從確認執行緒存在，維持參數錯誤。
+            auto callbacks=top_level(d(0));
+            if(!d(0) || callbacks.empty())fail(87);else if(enumerate(std::move(callbacks)))return std::nullopt;
+        }
+        else if(!thread_only && !parent){if(enumerate(top_level(0)))return std::nullopt;}
         else{
             auto order=gui_.z_order;for(const auto& [handle,window]:gui_.windows){(void)window;if(std::find(order.begin(),order.end(),handle)==order.end())order.push_back(handle);}
             std::vector<GuestCallback> callbacks;std::set<std::uint64_t> visited;
@@ -971,7 +1005,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
                     if(thread_only && found->second.thread!=selected_thread)continue;callbacks.push_back({callback,{handle,parameter}});if(children && parent)recurse(recurse,handle);
                 }
             };
-            collect(collect,parent);if(callbacks.empty())result=1;else{start_callbacks(state,memory,std::move(callbacks),Continuation::WindowEnumeration);return std::nullopt;}
+            collect(collect,parent);if(enumerate(std::move(callbacks)))return std::nullopt;
         }
     }
     else if(symbol=="GetDlgItemInt" || symbol=="SetDlgItemInt"){

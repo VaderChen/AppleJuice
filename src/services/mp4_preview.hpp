@@ -87,11 +87,9 @@ private:
         const auto found=cache_.find(target);
         if(found==cache_.end())return {};
         found->second.materialize();
-        const auto rgba=avi::frame_rgba(found->second);
-        if(rgba.empty())return {};
-        GuiBitmap bitmap{width(),height(),std::vector<std::uint32_t>(static_cast<std::size_t>(width())*height())};
-        for(std::size_t i=0;i<bitmap.pixels.size();++i)bitmap.pixels[i]=avi::word(rgba,i*4);
-        return bitmap;
+        auto pixels=avi::frame_rgba<std::uint32_t>(found->second);
+        if(pixels.empty())return {};
+        return GuiBitmap{width(),height(),std::move(pixels)};
     }
     void use_software(const char* reason){
         software_=std::make_unique<media::VideoDecoder>(media::CompressedVideo{0x34363248U,width(),height(),track_->avcc});

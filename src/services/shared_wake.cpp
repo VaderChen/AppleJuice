@@ -1,3 +1,4 @@
+#include "shared_file_lock.hpp"
 #include "x64arm/startup_profile.hpp"
 #include "x64arm/shared_wake.hpp"
 #include "x64arm/shared_wake_deferral.hpp"
@@ -55,7 +56,7 @@ std::shared_ptr<SharedWake> SharedWake::open(const std::string& session) {
     // 只鎖通知檔，不再次取得物件的 session flock；建立端與繼承端共用相同 inode。
     Descriptor file{::openat(directory.value,".wake-v1",O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600)};
     if(file.value<0 || ::fstat(file.value,&info) || !S_ISREG(info.st_mode) || info.st_uid!=::geteuid() || (info.st_mode&077))return {};
-    while(::flock(file.value,LOCK_EX)<0)if(errno!=EINTR)return {};
+    if(!detail::lock_shared_file(file.value,LOCK_EX))return {};
     if(::fstat(file.value,&info))return {};
     if(info.st_size==0){
         const Header initial;

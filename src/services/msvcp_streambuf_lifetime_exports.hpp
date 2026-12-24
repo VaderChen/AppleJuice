@@ -16,9 +16,12 @@ inline const auto& lifetime_bindings(){
                 const auto add=[&](std::string prefix,const std::string& abi,unsigned params,std::string routine={}){
                     out.emplace(MemberKey{ver,prefix+stem+abi},MemberBinding{std::move(routine),params+unsigned(!x86),0,x86});
                 };
-                add("??0",prot+"@XZ",0);
+                const auto resident=[&](const char* method){
+                    return ver<110?std::string{}:"stream_buffer"+std::to_string(ver)+(code=="D"?"_0_":code=="G"?"_1_":"_2_")+method;
+                };
+                add("??0",prot+"@XZ",0,resident("construct"));
                 add("??0",prot+"@W4_Uninitialized@1@@Z",1);
-                add("??1",virt+"@XZ",0);
+                add("??1",virt+"@XZ",0,resident("destroy"));
                 if(ver==60 || ver>=100){
                     const auto access=ver==60?pub:prot;
                     add("??0",access+"@"+ref+"01@@Z",1);

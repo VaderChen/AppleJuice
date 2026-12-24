@@ -19,6 +19,7 @@
 #include <deque>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <string_view>
 #include <pthread.h>
@@ -152,13 +153,36 @@ struct Hid {
     void* parent{};std::optional<PointerDevice> pointer{};
     std::array<std::optional<std::array<std::int32_t,2>>,2> physical{};
 };
+// SetCursorPos 與輪詢共用同一個基準。取樣和換入新座標要在同一把鎖內，
+// 否則定位前已取得的舊座標可能在定位之後才寫回，造成下一次相對位移跳動。
+class CursorBaseline {
+    std::mutex mutex_;
+    std::optional<CGPoint> previous_;
+public:
+    std::optional<CGPoint> sample(bool relative){
+        std::lock_guard lock(mutex_);
+        const auto event=CGEventCreate(nullptr);
+        if(!event)return std::nullopt;
+        const auto point=CGEventGetLocation(event);
+        CFRelease(event);
+        const auto previous=previous_;
+        previous_=point;
+        if(!relative || !previous)return std::nullopt;
+        return CGPointMake(point.x-previous->x,point.y-previous->y);
+    }
+    void reset(std::optional<CGPoint> point={}){
+        std::lock_guard lock(mutex_);
+        previous_=point;
+    }
+};
 class NativeInput final:public Backend {
     NativeGamepads gamepads_;
     IOHIDManagerRef manager_{};CFRunLoopRef loop_{};CFMachPortRef tap_{};CFRunLoopSourceRef source_{};
     Device keyboard_{keyboard()},mouse_{mouse()};std::map<IOHIDDeviceRef,Hid> hid_;std::vector<Event> events_;
     std::vector<Report> reports_;
     std::set<Guid> pointer_dirty_;
-    CGPoint cursor_{};bool have_cursor_{},exclusive_mouse_{},physical_input_{true};
+    CursorBaseline& cursor_;
+    bool exclusive_mouse_{},physical_input_{true};
     void change(Device& d,unsigned object,std::int64_t value){
         if(object>=d.values.size())return;
         if(d.objects[object].relative){if(!value)return;d.values[object]+=value;}
@@ -170,7 +194,10 @@ class NativeInput final:public Backend {
         if(!physical_input_)return;
         for(unsigned code=0;code<scan_codes.size();++code)if(scan_codes[code])change(keyboard_,scan_codes[code],CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState,static_cast<CGKeyCode>(code))?1:0);
         for(unsigned button=0;button<8;++button)change(mouse_,button+3,CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState,static_cast<CGMouseButton>(button))?1:0);
-        const auto event=CGEventCreate(nullptr);if(event){const auto point=CGEventGetLocation(event);CFRelease(event);if(have_cursor_ && !exclusive_mouse_){change(mouse_,0,static_cast<std::int64_t>(std::llround(point.x-cursor_.x)));change(mouse_,1,static_cast<std::int64_t>(std::llround(point.y-cursor_.y)));}cursor_=point;have_cursor_=true;}
+        if(const auto delta=cursor_.sample(!exclusive_mouse_)){
+            change(mouse_,0,static_cast<std::int64_t>(std::llround(delta->x)));
+            change(mouse_,1,static_cast<std::int64_t>(std::llround(delta->y)));
+        }
     }
     static CGEventRef event(CGEventTapProxy,CGEventType type,CGEventRef value,void* context){
         auto& self=*static_cast<NativeInput*>(context);
@@ -182,7 +209,7 @@ class NativeInput final:public Backend {
             else {const auto before=self.events_.size();self.change(self.keyboard_,scan,type==kCGEventKeyDown?1:0);if(self.events_.size()>before)self.events_.back().extra=extra;}}}
         else if(type==kCGEventFlagsChanged)self.sample();
         else if(type==kCGEventScrollWheel){self.change(self.mouse_,2,CGEventGetIntegerValueField(value,kCGScrollWheelEventDeltaAxis1)*120);const auto horizontal=CGEventGetIntegerValueField(value,kCGScrollWheelEventDeltaAxis2)*120;if(horizontal && self.events_.size()<65536)self.events_.push_back({self.mouse_.instance,11,horizontal});}
-        else if(type==kCGEventMouseMoved || type==kCGEventLeftMouseDragged || type==kCGEventRightMouseDragged || type==kCGEventOtherMouseDragged){self.change(self.mouse_,0,CGEventGetIntegerValueField(value,kCGMouseEventDeltaX));self.change(self.mouse_,1,CGEventGetIntegerValueField(value,kCGMouseEventDeltaY));self.cursor_=CGEventGetLocation(value);self.have_cursor_=true;}
+        else if(type==kCGEventMouseMoved || type==kCGEventLeftMouseDragged || type==kCGEventRightMouseDragged || type==kCGEventOtherMouseDragged){self.change(self.mouse_,0,CGEventGetIntegerValueField(value,kCGMouseEventDeltaX));self.change(self.mouse_,1,CGEventGetIntegerValueField(value,kCGMouseEventDeltaY));self.cursor_.reset(CGEventGetLocation(value));}
         else {const auto button=CGEventGetIntegerValueField(value,kCGMouseEventButtonNumber);if(button>=0 && button<8)self.change(self.mouse_,static_cast<unsigned>(button)+3,type==kCGEventLeftMouseDown || type==kCGEventRightMouseDown || type==kCGEventOtherMouseDown?1:0);}
         const auto extra=static_cast<std::uint32_t>(CGEventGetIntegerValueField(value,kCGEventSourceUserData));
         for(auto i=first;i<self.events_.size();++i)self.events_[i].extra=extra;
@@ -257,7 +284,7 @@ class NativeInput final:public Backend {
     }
     std::shared_ptr<Link> link(const Guid& id){for(auto& [ref,h]:hid_){(void)ref;if(h.device.instance==id && h.device.attached && h.link->ff)return h.link;}return {};}
 public:
-    NativeInput(){
+    explicit NativeInput(CursorBaseline& cursor):cursor_(cursor){
         // 與 GUI 自動化沿用相同契約；停用實體鍵鼠時仍保留裝置與客體注入狀態。
         const char* manual=std::getenv("X64ARM_GUI_AUTOMATION_ALLOW_INPUT");
         physical_input_=!(std::getenv("X64ARM_GUI_AUTOMATION") || std::getenv("X64ARM_GUI_AUTOMATION_FD")) || (manual && std::string_view(manual)=="1");
@@ -341,10 +368,10 @@ public:
     void mouse_wheel(std::int32_t delta)override{if(!tap_)change(mouse_,2,delta);}
     void horizontal_wheel(std::int32_t delta)override{if(!tap_ && delta && events_.size()<65536)events_.push_back({mouse_.instance,11,delta});}
     bool observes_physical_input()const noexcept{return physical_input_;}
-    void cursor_warped()override{if(!physical_input_)return;const auto event=CGEventCreate(nullptr);if(event){cursor_=CGEventGetLocation(event);have_cursor_=true;CFRelease(event);}}
+    void cursor_warped()override{if(physical_input_)cursor_.sample(false);}
     bool observes_wheel()const override{return tap_!=nullptr;}
     std::uint32_t cooperative(const Guid& id,bool exclusive)override{
-        if(id==mouse_.instance && exclusive!=exclusive_mouse_){if(exclusive){if(!tap_ || CGAssociateMouseAndMouseCursorPosition(false)!=kCGErrorSuccess)return 0x80070005U;if(CGDisplayHideCursor(CGMainDisplayID())!=kCGErrorSuccess){CGAssociateMouseAndMouseCursorPosition(true);return 0x80070005U;}}else {CGAssociateMouseAndMouseCursorPosition(true);CGDisplayShowCursor(CGMainDisplayID());have_cursor_=false;}exclusive_mouse_=exclusive;}
+        if(id==mouse_.instance && exclusive!=exclusive_mouse_){if(exclusive){if(!tap_ || CGAssociateMouseAndMouseCursorPosition(false)!=kCGErrorSuccess)return 0x80070005U;if(CGDisplayHideCursor(CGMainDisplayID())!=kCGErrorSuccess){CGAssociateMouseAndMouseCursorPosition(true);return 0x80070005U;}}else {CGAssociateMouseAndMouseCursorPosition(true);CGDisplayShowCursor(CGMainDisplayID());cursor_.reset();}exclusive_mouse_=exclusive;}
         auto l=link(id);return l?native_result(FFDeviceSetCooperativeLevel(l->ff,nullptr,exclusive?FFSCL_EXCLUSIVE|FFSCL_BACKGROUND:FFSCL_NONEXCLUSIVE|FFSCL_BACKGROUND)):0;
     }
     static std::uint32_t control_panel_ui(const Guid& id){@autoreleasepool{static const auto keyboard_id=keyboard().instance,mouse_id=mouse().instance;const char* pane=id==keyboard_id?"com.apple.Keyboard-Settings.extension":id==mouse_id?"com.apple.Mouse-Settings.extension":"com.apple.Game-Controller-Settings.extension";const auto url=[NSURL URLWithString:[NSString stringWithFormat:@"x-apple.systempreferences:%s",pane]];return [[NSWorkspace sharedWorkspace] openURL:url]?0:0x80004005U;}}

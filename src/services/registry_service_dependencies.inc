@@ -1,6 +1,7 @@
 // 此檔於 x64arm namespace 內引入。只有登錄 raw I/O 尚未完成時才查詢，
 // 不放入正常服務熱路徑，也不讀取客體參數或修改服務／客體狀態。
 std::span<const WindowsServiceDescriptor> print_dialog_service_descriptors();
+std::span<const WindowsServiceDescriptor> icm_service_descriptors();
 namespace {
 bool registry_dependent_service(const WindowsServiceDescriptor& service) {
     const auto family=service.family,name=service.symbol;
@@ -43,6 +44,11 @@ bool registry_dependent_service(const WindowsServiceDescriptor& service) {
     // 列印表單與 DEVMODE 共用登錄；不能在另一筆非同步交易尚未發布時讀寫快照。
     if(contains(printing_service_descriptors()) || contains(print_dialog_service_descriptors()) ||
        contains(property_page_service_descriptors()))return true;
+    // 色彩描述檔的關聯與預設值、輸入法使用者字典都存放在登錄。
+    if(contains(icm_service_descriptors()))return true;
+    if(family=="imm32.dll" && name.find("RegisterWord")!=std::string_view::npos)return true;
+    // imagehlp 的映像編輯經 CreateFile／CloseHandle 開關檔案，與下方 kernel32 同名入口有相同的 handle 契約。
+    if(family=="imagehlp.dll")return true;
     if(family=="gdi32.dll" && one_of(name,{"CreateDCA","CreateDCW","CreateICA","CreateICW"}))return true;
     // 轉接器資訊的 KMTQAITYPE_QUERYREGISTRY 與功能開關讀取驅動程式登錄。
     if((family=="gdi32.dll" || family=="win32u.dll") && one_of(name,{"D3DKMTQueryAdapterInfo","NtGdiDdDDIQueryAdapterInfo",

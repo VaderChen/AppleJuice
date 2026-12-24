@@ -256,7 +256,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_winstation(GuestState& stat
             else{gui_.input_desktop=handle->second.object;gui_.focus=gui_.active=gui_.capture=0;present_gui_cursor();for(const auto& [hwnd,w]:gui_.windows){present_gui(hwnd);show_native_window(hwnd,w.visible);}result=1;}
         }else if(symbol=="EnumDesktopWindows"){
             if(!desktop)fail(6);else if(!(handle->second.access&0x40))fail(5);else if(!arg(1))fail(87);
-            else{std::vector<GuestCallback> callbacks;for(const auto hwnd:gui_.z_order){const auto w=gui_.windows.find(hwnd);if(w!=gui_.windows.end() && !w->second.parent && w->second.desktop_object==handle->second.object)callbacks.push_back({arg(1),{hwnd,arg(2)}});}if(callbacks.empty())result=1;else{start_callbacks(state,memory,std::move(callbacks),Continuation::WindowEnumeration);return std::nullopt;}}
+            else{std::vector<GuestCallback> callbacks;for(const auto hwnd:top_level_windows(handle->second.object))callbacks.push_back({arg(1),{hwnd,arg(2)}});if(callbacks.empty())result=1;else{start_callbacks(state,memory,std::move(callbacks),Continuation::WindowEnumeration);return std::nullopt;}}
         }else if(symbol.starts_with("GetUserObjectInformation")){
             std::vector<std::uint8_t> bytes;
             const auto number=[&](std::uint32_t value){for(unsigned i=0;i<4;++i)bytes.push_back(static_cast<std::uint8_t>(value>>(i*8)));};

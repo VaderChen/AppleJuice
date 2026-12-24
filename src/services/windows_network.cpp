@@ -65,6 +65,35 @@ bool NetworkState::operator==(const NetworkState& other) const {
 }
 namespace {
 using namespace socket_detail;
+// 只在本次同步服務持有映射期間借用。停駐時只留下客體進度，醒來須重新核對。
+// 非同步作業仍由 PendingSocketIo 擁有資料。外部、共用、寫入時複製等映射走原讀寫路徑。
+struct SocketTransferBuffer {
+    GuestAddress address{};
+    std::span<std::uint8_t> bytes;
+    std::vector<std::uint8_t> storage;
+
+    void prepare(GuestMemory& memory,std::uint64_t pointer,std::size_t size,bool sending){
+        address=GuestAddress{pointer};
+        static const bool direct=[]{
+            const auto* value=std::getenv("X64ARM_SOCKET_DIRECT_BUFFER");
+            return !value || std::string_view(value)!="0";
+        }();
+        if(direct && size){
+            bytes=memory.native_private_span(address,size,sending?1U:2U);
+            if(!bytes.empty())return;
+        }
+        memory.check(address,size,sending?Access::Read:Access::Write);
+        stage(size);
+        if(sending)memory.read(address,bytes);
+    }
+    void stage(std::size_t size){
+        storage.resize(size);
+        bytes=storage;
+    }
+    void commit(GuestMemory& memory,std::size_t offset,std::size_t size) const {
+        if(size && !storage.empty())memory.write(GuestAddress{address.value+offset},bytes.subspan(offset,size));
+    }
+};
 int readable_socket_bytes(const NativeSocket& socket,int& bytes){
     return socket_readable_bytes(socket,bytes);
 }
@@ -213,6 +242,7 @@ void WindowsServices::poll_network_io(GuestMemory& memory){
         }
         if(!io.error && io.connected && io.receive_size){
             std::vector<std::uint8_t> bytes(io.receive_size);const auto count=::recv(accepted->second->descriptor,bytes.data(),bytes.size(),MSG_DONTWAIT);
+            finish_loopback_ack(*accepted->second,count,0);
             if(count<0){if(errno==EAGAIN || errno==EWOULDBLOCK || errno==EINTR)continue;io.error=socket_error(errno);}
             else{record_network_transfer(static_cast<std::uint64_t>(count),0);io.transferred=static_cast<std::uint32_t>(count);memory.write(GuestAddress{io.buffer},std::span(bytes).first(io.transferred));}
         }
@@ -297,13 +327,24 @@ void WindowsServices::pump_gui_network(std::uint64_t only){
     // 卡在讀鎖自旋。事件最多晚這段時間記錄，等同稍後才到達，不會遺失；全體等待網路時的閒置輪詢間隔本來就是毫秒級。
     // 只用於宿主時鐘模式；虛擬時鐘維持每次抽取。
     // WSAEnumNetworkEvents 只抽取被查詢的 socket，不受此限（回送送出後立即查詢仍看得到 FD_READ）。
+    std::span<const std::uint64_t> waiting;
     if(!only){
         static const std::uint64_t interval=[] {const auto* value=std::getenv("X64ARM_NETWORK_PUMP_US");
             return (value?std::strtoull(value,nullptr,10):UINT64_C(2000))*10;}();
         if(interval && runtime_.host_clock){
             const auto now=detail::monotonic_ticks();
-            if(gui_.network_pump_ticks && now-gui_.network_pump_ticks<interval)return;
-            gui_.network_pump_ticks=now;
+            if(gui_.network_pump_ticks && now-gui_.network_pump_ticks<interval){
+                // 完整排程準備讓出執行緒時，封包可能剛好在列舉之後到達。只複查這次等待的事件，
+                // 不延後其他監看的原有期限，也不在 GUI 輪詢或一般物件查詢時取消節流。
+                static const bool prompt=[] {const auto* value=std::getenv("X64ARM_NETWORK_WAIT_EVENTS");
+                    return !value || std::string_view(value)!="0";}();
+                if(!prompt || !watch_pump_forced || gui_.socket_watches.empty())return;
+                const auto current=threads_.items.find(threads_.current);
+                if(current==threads_.items.end() || current->second.status!=ThreadStatus::Waiting)return;
+                const auto& wait=current->second.wait;
+                if(wait.kind!=ThreadWaitKind::Objects || wait.handles.empty())return;
+                waiting=wait.handles;
+            }else gui_.network_pump_ticks=now;
         }
 #if defined(__APPLE__)
         // socket 閒置監看處於安靜狀態（已登記的描述元沒有事件、客體沒有新的 Winsock 呼叫）時，監看中的 socket 不會有新的就緒
@@ -320,13 +361,17 @@ void WindowsServices::pump_gui_network(std::uint64_t only){
     // 且期間本程序沒有其他 Winsock 呼叫（送出、接收、連線、選項等，見 network_activity）就略過宿主查詢，直接回報已記錄的事件。
     // 遊戲以它輪詢連線時每次都要 poll／fstat，且在協調者持獨占映射鎖下執行（FF VII REBIRTH 場景中協調者約 7% 時間在此，
     // worker 的服務卡在讀鎖讓出約 18%）。外部送達的事件最多晚這段時間被記錄，等同稍後才到達。只用於宿主時鐘模式。
+    // 單一監看只查一次索引。即使停用間隔或使用虛擬時鐘，也不走訪其餘監看。
+    const auto first=only?gui_.socket_watches.find(only):gui_.socket_watches.begin();
+    if(first==gui_.socket_watches.end())return;
     if(only && runtime_.host_clock){
         static const std::uint64_t interval=[] {const auto* value=std::getenv("X64ARM_NETWORK_ENUM_PUMP_US");
             return (value?std::strtoull(value,nullptr,10):UINT64_C(500))*10;}();
-        if(const auto watch=gui_.socket_watches.find(only);interval && watch!=gui_.socket_watches.end()){
+        if(interval){
+            auto& watch=first->second;
             const auto now=detail::monotonic_ticks();
-            if(watch->second.pump_ticks && now-watch->second.pump_ticks<interval && watch->second.pump_activity==gui_.network_activity)return;
-            watch->second.pump_ticks=now;watch->second.pump_activity=gui_.network_activity;
+            if(watch.pump_ticks && now-watch.pump_ticks<interval && watch.pump_activity==gui_.network_activity)return;
+            watch.pump_ticks=now;watch.pump_activity=gui_.network_activity;
         }
     }
     std::array<pollfd,128> entries;std::array<std::uint64_t,128> handles;std::size_t count=0;
@@ -367,8 +412,11 @@ void WindowsServices::pump_gui_network(std::uint64_t only){
         }
         count=0;
     };
-    for(auto& [handle,watch]:gui_.socket_watches){
-        if(only && handle!=only)continue;
+    const auto last=only?std::next(first):gui_.socket_watches.end();
+    for(auto it=first;it!=last;++it){
+        auto& [handle,watch]=*it;
+        if(!waiting.empty() && (!watch.event_handle ||
+           std::find(waiting.begin(),waiting.end(),watch.event_handle)==waiting.end()))continue;
         const auto found=runtime_.network.sockets.find(handle);if(found==runtime_.network.sockets.end())continue;auto& shared=found->second->shared->data();
         if(watch.generation!=shared.watch_generation.load())continue;watch.armed|=shared.watch_rearm.exchange(0);
         handles[count]=handle;entries[count++]={found->second->descriptor,static_cast<short>(POLLIN|((watch.events&watch.armed&4)?POLLPRI:0)|((watch.connecting || (watch.armed&2))?POLLOUT:0)),0};
@@ -677,11 +725,24 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
         if(socket.type!=SOCK_STREAM || !blocking_socket(socket.descriptor))return send_message(socket.descriptor,socket.type,message,flags,socket.protocol);
         std::size_t total=0;for(int i=0;i<static_cast<int>(message.msg_iovlen);++i)total+=message.msg_iov[i].iov_len;
         auto done=socket_progress();
+        if(done>total)throw MessageError{10014};
+        // msg_iov 只指向本次呼叫的區域陣列。部分送出時沿用尚未送出的項目。
+        auto piece=message;
+        auto advance=[&](std::size_t skip){
+            while(piece.msg_iovlen && skip>=piece.msg_iov->iov_len){
+                skip-=piece.msg_iov->iov_len;++piece.msg_iov;--piece.msg_iovlen;
+            }
+            if(skip){
+                auto& head=*piece.msg_iov;
+                head.iov_base=static_cast<std::uint8_t*>(head.iov_base)+skip;
+                head.iov_len-=skip;
+            }
+        };
+        if(done){
+            if(done==total)return static_cast<ssize_t>(done);
+            advance(done);
+        }
         for(;;){
-            std::vector<iovec> rest;auto skip=done;
-            for(int i=0;i<static_cast<int>(message.msg_iovlen);++i){const auto& part=message.msg_iov[i];if(skip>=part.iov_len){skip-=part.iov_len;continue;}
-                rest.push_back({static_cast<std::uint8_t*>(part.iov_base)+skip,part.iov_len-skip});skip=0;}
-            auto piece=message;piece.msg_iov=rest.empty()?message.msg_iov:rest.data();piece.msg_iovlen=rest.empty()?message.msg_iovlen:static_cast<decltype(piece.msg_iovlen)>(rest.size());
             // Darwin 的 sendmsg 不理會 MSG_DONTWAIT：送出期間暫時切成非阻塞。
             const auto mode=::fcntl(socket.descriptor,F_GETFL);if(mode<0 || ::fcntl(socket.descriptor,F_SETFL,mode|O_NONBLOCK)<0)return -1;
             const auto size=send_message(socket.descriptor,socket.type,piece,flags,socket.protocol);
@@ -693,6 +754,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                 throw MessageError{*error};
             }
             done+=static_cast<std::size_t>(size);if(done>=total)return static_cast<ssize_t>(done);
+            if(!size)return static_cast<ssize_t>(done);
+            advance(static_cast<std::size_t>(size));
         }
     };
     const auto read_text=[&](std::uint64_t pointer){return wide?utf16_to_utf8(read_utf16(memory,GuestAddress{pointer})):ansi_to_utf8(read_ansi(memory,pointer,4096));};
@@ -1129,15 +1192,30 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                         Address destination;sockaddr_storage source{};const bool peer=addressed && (socket->type==SOCK_DGRAM || messaging);
                         if(peer && sending && name_pointer){destination=read_address(memory,name_pointer,name_size);if(!destination.size){fail(10047);arg.return_to(state,result);return std::nullopt;}}
                         if(peer && !sending && arg(5)){const auto required=socket->family==AF_INET6?28U:16U;if(!arg(6) || memory.load(GuestAddress{arg(6)},32)<required){fail(10014);arg.return_to(state,result);return std::nullopt;}memory.check(GuestAddress{arg(5)},required,Access::Write);memory.check(GuestAddress{arg(6)},4,Access::Write);}
-                        std::vector<std::vector<std::uint8_t>> buffers(count);std::vector<iovec> vectors(count);std::vector<std::uint64_t> pointers(count);std::uint64_t total=0;bool valid=true;
+                        std::array<SocketTransferBuffer,4> local_buffers;
+                        std::array<iovec,4> local_vectors;
+                        std::vector<SocketTransferBuffer> extra_buffers;
+                        std::vector<iovec> extra_vectors;
+                        if(count>local_buffers.size()){extra_buffers.resize(count);extra_vectors.resize(count);}
+                        auto* buffers=extra_buffers.empty()?local_buffers.data():extra_buffers.data();
+                        auto* vectors=extra_vectors.empty()?local_vectors.data():extra_vectors.data();
+                        std::uint64_t total=0;bool valid=true,staged_receive=false;
                         for(unsigned i=0;i<count;++i) {
-                            const auto length=memory.load(GuestAddress{buffer_pointer+i*(x86_?8U:16U)},32);pointers[i]=memory.load(GuestAddress{buffer_pointer+i*(x86_?8U:16U)+(x86_?4U:8U)},x86_?32:64);
-                            if(length>output_limit-total){valid=false;break;}total+=length;buffers[i].resize(static_cast<std::size_t>(length));memory.check(GuestAddress{pointers[i]},static_cast<std::size_t>(length),sending?Access::Read:Access::Write);
-                            if(sending)memory.read(GuestAddress{pointers[i]},buffers[i]);vectors[i]={buffers[i].data(),buffers[i].size()};
+                            const auto length=memory.load(GuestAddress{buffer_pointer+i*(x86_?8U:16U)},32);
+                            const auto pointer=memory.load(GuestAddress{buffer_pointer+i*(x86_?8U:16U)+(x86_?4U:8U)},x86_?32:64);
+                            if(length>output_limit-total){valid=false;break;}
+                            total+=length;buffers[i].prepare(memory,pointer,static_cast<std::size_t>(length),sending);
+                            if(!sending && !buffers[i].storage.empty())staged_receive=true;
                         }
                         if(!valid)fail(10055);
                         else {
-                            msghdr message{};message.msg_iov=vectors.data();message.msg_iovlen=static_cast<decltype(message.msg_iovlen)>(vectors.size());if(messaging && !sent.control.empty()){message.msg_control=const_cast<std::uint8_t*>(sent.control.data());message.msg_controllen=static_cast<decltype(message.msg_controllen)>(sent.control.size());}int flags_host=(flags_value&1?MSG_OOB:0)|(sending?(flags_value&4?MSG_DONTROUTE:0):(flags_value&2?MSG_PEEK:0));
+                            // 混合映射整批依序寫回，避免較早的暫存覆蓋較晚且重疊的直接接收區。
+                            for(unsigned i=0;i<count;++i){
+                                auto& buffer=buffers[i];
+                                if(staged_receive && buffer.storage.empty())buffer.stage(buffer.bytes.size());
+                                vectors[i]={buffer.bytes.data(),buffer.bytes.size()};
+                            }
+                            msghdr message{};message.msg_iov=vectors;message.msg_iovlen=static_cast<decltype(message.msg_iovlen)>(count);if(messaging && !sent.control.empty()){message.msg_control=const_cast<std::uint8_t*>(sent.control.data());message.msg_controllen=static_cast<decltype(message.msg_controllen)>(sent.control.size());}int flags_host=(flags_value&1?MSG_OOB:0)|(sending?(flags_value&4?MSG_DONTROUTE:0):(flags_value&2?MSG_PEEK:0));
 #ifdef MSG_NOSIGNAL
                             if(sending)flags_host|=MSG_NOSIGNAL;
 #endif
@@ -1155,7 +1233,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                                 else observe_socket_path(fd,{},!sending);
                                 record_network_transfer(!sending && !(flags_host&MSG_PEEK)?static_cast<std::uint64_t>(size):0,sending?static_cast<std::uint64_t>(size):0);
                                 auto remaining=static_cast<std::size_t>(size);
-                                if(!sending)for(unsigned i=0;i<count && remaining;++i){const auto copied=std::min(remaining,buffers[i].size());memory.write(GuestAddress{pointers[i]},std::span(buffers[i]).first(copied));remaining-=copied;}
+                                if(staged_receive)for(unsigned i=0;i<count && remaining;++i){
+                                    const auto copied=std::min(remaining,buffers[i].bytes.size());
+                                    buffers[i].commit(memory,0,copied);remaining-=copied;
+                                }
                                 memory.store(GuestAddress{arg(3)},32,static_cast<std::uint64_t>(size));if(!sending)memory.store(GuestAddress{arg(4)},32,message.msg_flags&MSG_OOB?1:0);
                                 if(peer && !sending && arg(5)){const auto bytes=address_bytes(reinterpret_cast<const sockaddr*>(&source));memory.write(GuestAddress{arg(5)},bytes);memory.store(GuestAddress{arg(6)},32,bytes.size());}
                                 if(message.msg_flags&MSG_TRUNC)fail(10040);
@@ -1208,13 +1289,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                                 status=error?-1:0;errno=error;
                             }else{
                                 const auto flags=::fcntl(fd,F_GETFL);(void)::fcntl(fd,F_SETFL,flags|O_NONBLOCK);
-                                status=::connect(fd,pointer,address.size);const auto saved=errno;(void)::fcntl(fd,F_SETFL,flags);errno=saved;
+                                status=connect_socket(*socket,pointer,address.size);const auto saved=errno;(void)::fcntl(fd,F_SETFL,flags);errno=saved;
                             }
                             if(status<0 && errno==EINPROGRESS){
                                 socket->shared->data().connect_result.store(1);
                                 if(const auto error=wait_socket(fd,POLLOUT,0,0);!error)return std::nullopt;else errno=ETIMEDOUT;
                             }
-                        }else status=::connect(fd,pointer,address.size);
+                        }else status=connect_socket(*socket,pointer,address.size);
                         if(std::getenv("X64ARM_TRACE_NETWORK_STATE")){
                             const auto saved_errno=errno;char host[NI_MAXHOST]{},port[NI_MAXSERV]{};
                             if(!::getnameinfo(pointer,address.size,host,sizeof(host),port,sizeof(port),NI_NUMERICHOST|NI_NUMERICSERV))std::fprintf(stderr,"[net_endpoint] pid=%u ms=%lld api=%.*s socket=%llx host=%s port=%s status=%d native_error=%d\n",process_id(),static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()),static_cast<int>(symbol.size()),symbol.data(),static_cast<unsigned long long>(arg(0)),host,port,status,status<0?saved_errno:0);
@@ -1445,7 +1526,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
 #ifdef MSG_NOSIGNAL
                         if (send) flags_host|=MSG_NOSIGNAL;
 #endif
-                        std::vector<std::uint8_t> bytes(count);memory.check(GuestAddress{arg(1)},count,send?Access::Read:Access::Write);
+                        SocketTransferBuffer buffer;buffer.prepare(memory,arg(1),count,send);
+                        const auto bytes=buffer.bytes;
                         sockaddr_storage source{};socklen_t source_size=sizeof(source);Address destination;
                         if (addressed && send && socket->type!=SOCK_STREAM && arg(4)) {
                             destination=read_address(memory,arg(4),u32(5));
@@ -1456,9 +1538,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                             if (capacity<required) {fail(10014);arg.return_to(state,result);return std::nullopt;}
                             memory.check(GuestAddress{arg(4)},required,Access::Write);memory.check(GuestAddress{arg(5)},4,Access::Write);
                         }
-                        ssize_t size=-1;int received_flags=0;
+                        ssize_t size=-1;int received_flags=0;bool fill=false;
                         if (send) {
-                            memory.read(GuestAddress{arg(1)},bytes);
                             iovec vector{bytes.data(),bytes.size()};msghdr message{};
                             message.msg_iov=&vector;message.msg_iovlen=1;
                             if(destination.size){message.msg_name=&destination.storage;message.msg_namelen=destination.size;}
@@ -1466,19 +1547,21 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                             size=*sent;
                         } else {
                             // MSG_WAITALL：阻塞式串流要收滿（或對方關閉、逾時）才返回；已收到的部分先寫入客體緩衝區。
-                            const bool fill=(flags_host&MSG_WAITALL) && !(flags_host&(MSG_PEEK|MSG_OOB)) && socket->type==SOCK_STREAM && count && blocking_socket(fd);
+                            fill=(flags_host&MSG_WAITALL) && !(flags_host&(MSG_PEEK|MSG_OOB)) && socket->type==SOCK_STREAM && count && blocking_socket(fd);
                             auto done=fill?socket_progress():std::size_t{};if(fill)flags_host&=~MSG_WAITALL;
+                            if(done>count)throw MessageError{10014};
                             for(;;){
-                                size=socket_receive_buffer(*socket,bytes.data()+done,bytes.size()-done,flags_host,addressed?&source:nullptr,&source_size,received_flags);
+                                const auto rest=bytes.subspan(done);
+                                size=socket_receive_buffer(*socket,rest.data(),rest.size(),flags_host,addressed?&source:nullptr,&source_size,received_flags);
                                 if(size<=0 || !fill)break;
-                                memory.write(GuestAddress{arg(1)+done},std::span(bytes).subspan(done,static_cast<std::size_t>(size)));done+=static_cast<std::size_t>(size);
+                                buffer.commit(memory,done,static_cast<std::size_t>(size));done+=static_cast<std::size_t>(size);
                                 if(done>=count)break;
                             }
                             if(fill && size<0 && (errno==EAGAIN || errno==EWOULDBLOCK)){
                                 const auto error=wait_socket(fd,POLLIN,SO_RCVTIMEO,done);if(!error)return std::nullopt;
                                 if(!done)throw MessageError{*error};
                             }
-                            if(fill && done){size=static_cast<ssize_t>(done);memory.read(GuestAddress{arg(1)},std::span(bytes).first(done));}
+                            if(fill && done)size=static_cast<ssize_t>(done);
                         }
                         process_io::record(send?process_io::Kind::Write:process_io::Kind::Read,size<0?0:static_cast<std::uint64_t>(size));
                         if (size<0) {if(send && errno==EAGAIN)socket->shared->data().watch_rearm.fetch_or(2);if(!send){const auto error=receive_error(*socket,errno,(flags_host&MSG_OOB)!=0);if(!error)return std::nullopt;fail(*error);}else fail(socket_error(errno));}
@@ -1487,7 +1570,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                             observe_socket_path(fd,address_bytes(path_peer),!send);
                             record_network_transfer(!send && !(flags_host&MSG_PEEK)?static_cast<std::uint64_t>(size):0,send?static_cast<std::uint64_t>(size):0);
                             result=static_cast<std::uint64_t>(size);
-                            if (!send) {memory.write(GuestAddress{arg(1)},std::span(bytes).first(static_cast<std::size_t>(size)));
+                            if (!send) {if(!fill)buffer.commit(memory,0,static_cast<std::size_t>(size));
                                 if (addressed && arg(4)) {const auto address=address_bytes(reinterpret_cast<const sockaddr*>(&source));memory.write(GuestAddress{arg(4)},address);memory.store(GuestAddress{arg(5)},32,address.size());}
                                 if(received_flags&MSG_TRUNC)fail(10040);}
                         }

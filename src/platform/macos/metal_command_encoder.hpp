@@ -3,11 +3,12 @@
 #import <objc/runtime.h>
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 
 namespace x64arm {
 // D3D12 描述元表（bindless）經 argument buffer 存取的資源不在 Metal 自動危害追蹤內，D3D12 屏障也不經過 Metal。
-// 使用過描述元表後，編碼執行緒的每個 encoder 先等待前一個 encoder 更新的 fence、結束時再更新，
+// D3D12 開始提交（或使用過描述元表）後，編碼執行緒的每個 encoder 先等待前一個 encoder 更新的 fence、結束時再更新，
 // 依提交順序串接（D3D12 資源屏障的保守對應）。由 MetalGl 在開始編碼時設定；其他執行緒（呈現）不受影響。
 inline thread_local __unsafe_unretained id<MTLFence> metal_encoder_chain=nil;
 // 編碼器種類以類別快取：conformsToProtocol 逐一走訪協定清單（取樣約占命令執行緒 3.6%），每個 encoder 開始與結束各要判斷。
@@ -53,6 +54,45 @@ public:
     MetalEncoderScope(const MetalEncoderScope&)=delete;
     MetalEncoderScope& operator=(const MetalEncoderScope&)=delete;
     ~MetalEncoderScope(){end();}
+    id<MTLCommandEncoder> get()const noexcept{return encoder_;}
     void end() noexcept {if(encoder_){metal_chain_update(encoder_);[encoder_ endEncoding];encoder_=nil;}}
+};
+
+// 來源為上傳專用的快照，與全部目的緩衝分離。只合併互不重疊的寫入，
+// 以固定上限限制範圍檢查成本。目的物件由命令批次持有至 GPU 完成。
+class MetalUploadBatch final {
+    struct Range {const void* buffer;std::uint64_t first,last;};
+    std::array<Range,16> ranges_{};
+    std::size_t used_{};
+    std::optional<MetalEncoderScope> scope_;
+    bool independent(const Range& next)const noexcept{
+        if(used_==ranges_.size())return false;
+        for(std::size_t i=0;i<used_;++i){
+            const auto& other=ranges_[i];
+            if(other.buffer==next.buffer && other.first<next.last && next.first<other.last)return false;
+        }
+        return true;
+    }
+public:
+    std::uint64_t encoders{},joined{};
+    void end()noexcept{scope_.reset();used_=0;}
+    template<class Begin,class Copy>
+    void write(bool allow,id<MTLBuffer> destination,std::uint32_t offset,std::size_t bytes,Begin&& begin,Copy&& copy){
+        const Range next{(__bridge const void*)destination,offset,offset+std::uint64_t{bytes}};
+        const bool reuse=allow && scope_ && independent(next);
+        if(!reuse){
+            end();
+            // begin 可先提交前一批，呼叫時本批須尚未開啟。
+            auto encoder=begin();
+            scope_.emplace(encoder);
+            ++encoders;
+        }
+        try{
+            copy((id<MTLBlitCommandEncoder>)scope_->get(),!reuse);
+        }catch(...){end();throw;}
+        if(reuse)++joined;
+        if(allow)ranges_[used_++]=next;
+        else end();
+    }
 };
 }

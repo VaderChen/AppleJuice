@@ -1,14 +1,20 @@
 #include "x64arm/startup_profile.hpp"
+#include "x64arm/memory_limit.hpp"
 #include "x64arm/pe_loader.hpp"
+#include "pe_mapping.hpp"
 #include "x64arm/pe_section_image.hpp"
 #include "x64arm/guest_address_policy.hpp"
 #include "x64arm/windows_unwind.hpp"
 #include "x64arm/smap.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cstring>
+#include <cstdlib>
 #include <set>
 #include <sstream>
 #include <functional>
+#include <memory>
 #include <utility>
 
 namespace x64arm {
@@ -29,13 +35,27 @@ struct Reader {
     std::uint32_t u32(std::size_t at) const { return static_cast<std::uint32_t>(integer(at, 4)); }
     std::uint64_t u64(std::size_t at) const { return integer(at, 8); }
 };
+// 讀取未初始化尾端時分段提供零值，不為 BSS 建立一份同大的解析緩衝區。
+constexpr std::array<std::uint8_t,65536> zero_tail{};
 struct Section {
     std::uint32_t rva, size, raw, raw_size; Permissions permissions;
     std::vector<std::uint8_t> bytes{};
+    std::span<const std::uint8_t> source{};
+    std::span<const std::uint8_t> prefix(std::size_t offset) const {
+        if(!bytes.empty())return std::span{bytes}.subspan(offset);
+        if(offset<source.size())return source.subspan(offset);
+        return std::span{zero_tail}.first(std::min(zero_tail.size(),size-offset));
+    }
+    void own(){
+        if(!bytes.empty())return;
+        bytes.resize(size);
+        if(!source.empty())std::copy(source.begin(),source.end(),bytes.begin());
+        source={};
+    }
 };
 struct Directory { std::uint32_t rva{}, size{}; };
 struct Image {
-    // 區段直接持有最終資料；不配置 SizeOfImage 大小的含間隙暫時映像。
+    // 區段可直接讀取輸入快照。需要改寫時才取得獨佔副本。
     std::vector<std::uint8_t> header_bytes;
     std::vector<Section> sections;
     std::uint32_t headers, image_size;
@@ -87,13 +107,16 @@ struct Image {
     std::span<const std::uint8_t> prefix(std::uint64_t rva) const {
         if(rva>=image_size)reject("RVA 範圍超出 SizeOfImage");
         if(rva<headers)return std::span(header_bytes).subspan(static_cast<std::size_t>(rva),headers-static_cast<std::size_t>(rva));
-        if(const auto* section=section_at(rva))return std::span(section->bytes).subspan(static_cast<std::size_t>(rva-section->rva));
+        if(const auto* section=section_at(rva))return section->prefix(static_cast<std::size_t>(rva-section->rva));
         reject("RVA 指向未映射的映像間隙");
     }
     std::span<std::uint8_t> writable_prefix(std::uint64_t rva) {
-        const auto bytes=std::as_const(*this).prefix(rva);
-        // 所有區段與標頭資料都由此非 const Image 獨佔，prefix 不借用來源檔案。
-        return {const_cast<std::uint8_t*>(bytes.data()),bytes.size()};
+        if(rva<headers)return std::span(header_bytes).subspan(static_cast<std::size_t>(rva),headers-static_cast<std::size_t>(rva));
+        // section_at 只回傳本 Image 的元素，絕不寫入外部快照。
+        auto* section=const_cast<Section*>(section_at(rva));
+        if(!section)reject("RVA 指向未映射的映像間隙");
+        section->own();
+        return std::span(section->bytes).subspan(static_cast<std::size_t>(rva-section->rva));
     }
     std::uint64_t integer(std::uint64_t rva, unsigned size) const {
         if(!size){check(rva,0);return 0;}
@@ -347,6 +370,7 @@ void load_config32(const Image& image,Directory dir,std::uint64_t base,RuntimeIm
             if(entries>image.image_size/stride || (entries && pointer<base))reject("PE32 CFG table 指標或數量無效");
             if(!entries)return;
             image.check(pointer-base,entries*stride);std::uint64_t previous=0;
+            if(targets)targets->reserve(static_cast<std::size_t>(entries));
             for(std::uint64_t i=0;i<entries;++i){
                 const auto at=pointer-base+i*stride,target=image.integer(at,4);
                 if(i && target<=previous)reject("PE32 CFG table 必須遞增且不得重複");previous=target;
@@ -446,6 +470,8 @@ void load_config(const Image& image, Directory dir, std::uint64_t base, RuntimeI
             if(count>image.image_size/item_stride || (count && pointer<base))reject("CFG table 指標或數量無效");
             if(!count)return;
             image.check(pointer-base,count*item_stride);std::uint64_t previous=0;
+            // 大型 DLL 有數十萬筆目標；逐次倍增會留下多份配置器不歸還的舊緩衝。
+            if(targets)targets->reserve(static_cast<std::size_t>(count));
             for(std::uint64_t n=0;n<count;++n){
                 const auto at=pointer-base+n*item_stride,rva=image.integer(at,4);
                 if(n && rva<=previous)reject("CFG table 必須遞增且不得重複");previous=rva;
@@ -483,48 +509,104 @@ void relocation(Image& image, Directory dir, std::uint64_t delta, PeMetadata& me
     // 可映射到其他基址（例如 ICU 的純資料 DLL、轉發用 API-set DLL）。
     if (!dir.rva || !dir.size) return;
     const auto end = std::uint64_t{dir.rva} + dir.size;
-    auto at = std::uint64_t{dir.rva};
-    // 目標互不重疊的判定：每個目標占 width 位元組，以映像位元組位圖 O(1) 檢查與標記。
-    // 大型 DLL（nw.dll 約 135 萬項）原先逐項 std::set 查詢加配置約占整個解析 150 ms；位圖語意相同：
-    // 任兩個目標的 [target, target+width) 相交即拒絕（含完全相同與反向次序）。
-    // 目標 >= 映像大小者不可能與先前（皆在映像內）的目標相交，交給下方 image.integer 的界線檢查拒絕。
-    const auto image_size = std::uint64_t{image.image_size};
-    std::vector<std::uint64_t> covered((image_size + width + 63) / 64);
-    // 先收集且檢查，避免重定位資料與目標重疊時改寫後續解析內容。
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> changes;
-    changes.reserve(dir.size / 2);
-    const auto padding = [&] {
-        // 目錄可在最後一個完整區塊後保留零填尾端；非零截斷資料仍拒絕。
-        for (; at < end; ++at) if (image.integer(at, 1)) reject("重定位尾端含非零截斷資料");
-    };
-    while (at < end) {
-        if (end - at < 8) { padding(); break; }
-        const auto page = image.integer(at, 4), size = image.integer(at + 4, 4);
-        if (!page && !size) { padding(); break; }
-        // Windows 載入器只要求區塊大小為偶數（項目數＝(大小－8)／2）；Go 等連結器產生的區塊只有 2 位元組對齊。
-        if (page % 4096 || size < 8 || size % 2 || size > end - at) reject("重定位區塊大小或頁地址不合法");
-        for (std::uint64_t offset = 8; offset < size; offset += 2) {
-            const auto item = image.integer(at + offset, 2);
-            const auto type = item >> 12;
-            if (type == 0) continue;
-            if (type != (width == 4 ? 3 : 10)) reject("重定位型別與映像架構不符（HIGHLOW／DIR64）");
-            const auto target = page + (item & 0xfffU);
-            if (target < image_size) {
-                bool overlap = false;
-                for (std::uint64_t byte = target; byte < target + width; ++byte) {
-                    auto& word = covered[byte >> 6];
-                    const auto bit = UINT64_C(1) << (byte & 63U);
-                    overlap |= (word & bit) != 0;
-                    word |= bit;
-                }
-                if (overlap) reject("重定位目標重疊");
+    // 目錄已通過整段映射檢查。一般區塊只查一次所在區段；跨區段或零填尾端時逐項讀取。
+    const auto walk=[&](auto&& visit){
+        auto at=std::uint64_t{dir.rva};
+        while(end-at>=8){
+            const auto page=image.integer(at,4),size=image.integer(at+4,4);
+            if(!page && !size)break;
+            // Go 等連結器產生的區塊可能只有 2 位元組對齊。
+            if(page%4096 || size<8 || size%2 || size>end-at)reject("重定位區塊大小或頁地址不合法");
+            const Reader block{image.prefix(at)};
+            const bool contiguous=size<=block.bytes.size();
+            for(std::size_t offset=8;offset<size;offset+=2){
+                const auto item=contiguous?block.u16(offset):image.integer(at+offset,2);
+                const auto type=item>>12;
+                if(!type)continue;
+                if(type!=(width==4?3:10))reject("重定位型別與映像架構不符（HIGHLOW／DIR64）");
+                if(!visit(page+(item&0xfffU)))return false;
             }
-            changes.emplace_back(target, image.integer(target, width) + delta);
+            at+=size;
         }
-        at += size;
+        // 只接受最後一個完整區塊之後的零填尾端。
+        while(at<end){
+            const auto bytes=image.prefix(at);
+            const auto n=std::min<std::uint64_t>(bytes.size(),end-at);
+            if(std::any_of(bytes.begin(),bytes.first(n).end(),[](auto byte){return byte!=0;}))
+                reject("重定位尾端含非零截斷資料");
+            at+=n;
+        }
+        return true;
+    };
+    // 遞增且不相交時，先前區段已確認的範圍可以沿用。逆序則從頭用完整位圖查核，
+    // 包含逆序發生前的所有目標。兩條路徑在整張表通過之前都不寫入映像。
+    std::uint64_t previous_end=0,mapped_end=image.headers;
+    std::uint32_t count=0;
+    if(!walk([&](std::uint64_t target){
+        if(target<previous_end)return false;
+        previous_end=target+width;
+        if(previous_end>mapped_end){
+            image.check(target,width);
+            const auto* part=image.section_at(previous_end-1);
+            mapped_end=std::uint64_t{part->rva}+part->size;
+        }
+        ++count;
+        return true;
+    })){
+        using CoveredPage=std::array<std::uint64_t,64>;
+        std::vector<std::unique_ptr<CoveredPage>> covered((std::uint64_t{image.image_size}+4095)/4096);
+        const auto mark=[&](std::uint64_t at,std::uint64_t mask){
+            auto& page=covered[at/4096];
+            if(!page)page=std::make_unique<CoveredPage>();
+            auto& word=(*page)[(at/64)%64];
+            if(word&mask)reject("重定位目標重疊");
+            word|=mask;
+        };
+        count=0;
+        const auto mask=(UINT64_C(1)<<width)-1;
+        walk([&](std::uint64_t target){
+            image.check(target,width);
+            const auto shift=target%64;
+            mark(target,mask<<shift);
+            if(shift+width>64)mark(target+width-1,mask>>(64-shift));
+            ++count;
+            return true;
+        });
     }
-    for (const auto& [target, value] : changes) image.store(target, value, width);
-    metadata.relocations = static_cast<std::uint32_t>(changes.size());
+    metadata.relocations=count;
+    if(!delta || !count)return;
+
+    // 目標互不相交，重讀目錄時可就地修正。唯一要延後的是覆蓋目錄本身的目標。
+    // 指標可能未對齊；跨區段或非小端主機仍透過 Image 完整讀寫。
+    std::vector<std::uint32_t> deferred;
+    std::span<std::uint8_t> window;
+    std::uint64_t start=0;
+    const auto patch=[&](std::uint64_t target){
+        if constexpr(std::endian::native==std::endian::little){
+            if(target<start || target-start>=window.size()){
+                window=image.writable_prefix(target);
+                start=target;
+            }
+            auto bytes=window.subspan(static_cast<std::size_t>(target-start));
+            if(bytes.size()>=width){
+                const auto add=[&](auto value){
+                    std::memcpy(&value,bytes.data(),sizeof value);
+                    value+=static_cast<decltype(value)>(delta);
+                    std::memcpy(bytes.data(),&value,sizeof value);
+                };
+                if(width==4)add(std::uint32_t{});
+                else add(std::uint64_t{});
+                return;
+            }
+        }
+        image.store(target,image.integer(target,width)+delta,width);
+    };
+    walk([&](std::uint64_t target){
+        if(target<end && target+width>dir.rva)deferred.push_back(static_cast<std::uint32_t>(target));
+        else patch(target);
+        return true;
+    });
+    for(const auto target:deferred)patch(target);
 }
 // 匯入數量上限：單一 DLL 的 thunk 以 ordinal 空間（65536）為界；整個映像另設寬裕總量，只用來拒絕
 // 惡意或損壞的無止境表格。大型 Qt／MFC 程式的主 EXE 可匯入上萬個符號，不可沿用 4096 的小上限。
@@ -652,8 +734,14 @@ std::vector<PeDelayImport> delay_imports(const Image& image,Directory directory,
     }
     return result;
 }
-ParsedPeImage parse_pe_image_impl(std::span<const std::uint8_t> bytes, std::optional<GuestAddress> image_base, bool dll, std::size_t memory_limit, bool resource_only, bool inventory_only, const PeImageBaseSelector& select_base = {}, bool native_subsystem = false, bool section_only = false) {
-    if(!memory_limit || memory_limit>GuestMemory::maximum_capacity)reject("客體記憶體容量設定不合法");
+ParsedPeImage parse_pe_image_impl(std::span<const std::uint8_t> bytes, std::optional<GuestAddress> image_base, bool dll, std::size_t memory_limit, bool resource_only, bool inventory_only, const PeImageBaseSelector& select_base = {}, bool native_subsystem = false, bool section_only = false, detail::PeLoadLayout* plan = nullptr) {
+    static const bool borrow_sections=[]{
+        const auto* value=std::getenv("X64ARM_PE_BORROW_SECTIONS");
+        return !value || std::string_view(value)!="0";
+    }();
+    if(plan)plan->clear();
+    const bool borrow=(plan || inventory_only) && borrow_sections;
+    if(!memory_limit || memory_limit>maximum_memory_limit)reject("客體記憶體容量設定不合法");
     // 安裝器的 overlay 是檔案資料，不計入映像的客體記憶體額度。
     Reader file{bytes};
     file.check(0, 64);
@@ -750,9 +838,10 @@ ParsedPeImage parse_pe_image_impl(std::span<const std::uint8_t> bytes, std::opti
             if (rva < std::uint64_t{other.rva} + other.size && other.rva < std::uint64_t{rva} + rounded) reject("section 虛擬範圍重疊");
             if (file_size && other.raw_size && raw < std::uint64_t{other.raw} + other.raw_size && other.raw < std::uint64_t{raw} + file_size) reject("section raw 範圍重疊");
         }
-        image.sections.push_back({rva, static_cast<std::uint32_t>(rounded), raw, file_size, permissions,
-                                  std::vector<std::uint8_t>(static_cast<std::size_t>(rounded))});
-        if (file_size) std::copy_n(bytes.begin() + raw, std::min<std::uint64_t>(file_size, rounded), image.sections.back().bytes.begin());
+        image.sections.push_back({rva,static_cast<std::uint32_t>(rounded),raw,file_size,permissions});
+        auto& section=image.sections.back();
+        if(file_size)section.source=bytes.subspan(raw,std::min<std::uint64_t>(file_size,rounded));
+        if(!borrow)section.own();
     }
     image.index_sections();
     std::array<Directory, 16> directories{};
@@ -777,6 +866,30 @@ ParsedPeImage parse_pe_image_impl(std::span<const std::uint8_t> bytes, std::opti
     if (!resource_only && !section_only && (characteristics & 1U) && base != preferred) reject("映像標示 RELOCS_STRIPPED，不能變更 image base");
     ParsedPeImage parsed;
     parsed.dll=inventory_only?bool(characteristics & 0x2000U):dll;parsed.stack_size=stack_size;
+    // 公開解析結果持有完整資料。同步映射則僅保存標頭與有修補的區段，
+    // 其餘以原始區段的子範圍表示，切割延遲 IAT 權限時也保留零尾。
+    const auto append_owned=[&](PeMapping mapping){
+        parsed.mappings.push_back(std::move(mapping));
+        const auto& stored=parsed.mappings.back();
+        if(plan)plan->push_back({stored.rva,stored.permissions,stored.bytes.size(),stored.bytes});
+    };
+    const auto append_header=[&]{append_owned({0,permission(Access::Read),std::move(image.header_bytes)});};
+    const auto append_section=[&](Section& section,std::uint64_t start,std::uint64_t next,Permissions permissions){
+        const auto offset=static_cast<std::size_t>(start-section.rva);
+        const auto length=static_cast<std::size_t>(next-start);
+        const auto rva=static_cast<std::uint32_t>(start);
+        if(plan && section.bytes.empty()){
+            const auto data=offset<section.source.size()
+                ?section.source.subspan(offset,std::min(length,section.source.size()-offset))
+                :std::span<const std::uint8_t>{};
+            plan->push_back({rva,permissions,length,data});
+        }else if(!offset && length==section.size){
+            append_owned({rva,permissions,std::move(section.bytes)});
+        }else{
+            const auto first=section.bytes.begin()+static_cast<std::ptrdiff_t>(offset);
+            append_owned({rva,permissions,{first,first+static_cast<std::ptrdiff_t>(length)}});
+        }
+    };
     auto& runtime=parsed.runtime;
     runtime.large_address_aware=bool(characteristics & 0x20U);
     if(resource_only || section_only) {
@@ -785,8 +898,9 @@ ParsedPeImage parse_pe_image_impl(std::span<const std::uint8_t> bytes, std::opti
         parsed.metadata={GuestAddress{preferred},GuestAddress{base},GuestAddress{section_only && entry?base+entry:0},image_size,0,{}};
         parsed.metadata.architecture = x86 ? PeArchitecture::X86 : PeArchitecture::X64;
         runtime.base=base;runtime.size=image_size;
-        parsed.mappings.push_back({0,permission(Access::Read),std::move(image.header_bytes)});
-        for(auto& section:image.sections)parsed.mappings.push_back({section.rva,section_only?section.permissions:permission(Access::Read),std::move(section.bytes)});
+        append_header();
+        for(auto& section:image.sections)
+            append_section(section,section.rva,std::uint64_t{section.rva}+section.size,section_only?section.permissions:permission(Access::Read));
         return parsed;
     }
     exports(image,directories[0],runtime);
@@ -831,9 +945,23 @@ ParsedPeImage parse_pe_image_impl(std::span<const std::uint8_t> bytes, std::opti
     if (x86 && exception.rva) reject("PE32 不支援 AMD64 RUNTIME_FUNCTION table");
     if (exception.rva) {
         if (exception.rva % 4 || exception.size % 12) reject("RUNTIME_FUNCTION table 格式不合法");
+        runtime.functions.reserve(exception.size/12);
         std::uint64_t previous_begin = 0;
+        // 連續的 .pdata 只定位一次。個別記錄跨區段、原始資料或補零邊界時，
+        // 仍由 Image 逐欄檢查與讀取，避免未對齊存取或讀過檔尾。
+        std::span<const std::uint8_t> records;
+        const Section* code=nullptr;
         for (std::uint64_t at = exception.rva; at < std::uint64_t{exception.rva} + exception.size; at += 12) {
-            const auto begin = image.integer(at, 4), end = image.integer(at + 4, 4), unwind = image.integer(at + 8, 4);
+            if(records.size()<12)records=image.prefix(at);
+            std::uint64_t begin,end,unwind;
+            if(records.size()>=12){
+                const Reader row{records};
+                begin=row.u32(0);end=row.u32(4);unwind=row.u32(8);
+                records=records.subspan(12);
+            }else{
+                begin=image.integer(at,4);end=image.integer(at+4,4);unwind=image.integer(at+8,4);
+                records={};
+            }
             // Linker／封裝工具可保留不涵蓋任何 PC 的 .pdata（begin >= end）。
             // Windows 查詢只會命中 begin <= PC < end；不使用這些記錄的 xdata。
             // 保留實體索引，不能刪除後改變 RtlLookupFunctionEntry 的客體表格地址。
@@ -845,16 +973,22 @@ ParsedPeImage parse_pe_image_impl(std::span<const std::uint8_t> bytes, std::opti
             runtime.functions.push_back({static_cast<std::uint32_t>(begin), static_cast<std::uint32_t>(end), static_cast<std::uint32_t>(unwind)});
             previous_begin = begin;
             if (begin >= end) continue;
-            image.check(begin, end - begin); image.check(unwind, 4);
-            image.executable(begin,end-begin,"RUNTIME_FUNCTION 不在 executable section");
-            const auto header = image.integer(unwind, 1), count_codes = image.integer(unwind + 2, 1);
+            // 起點已排序。只有整筆都在同一已核對的可執行區段內才重用邊界。
+            if(!code || begin<code->rva || end>std::uint64_t{code->rva}+code->size){
+                image.executable(begin,end-begin,"RUNTIME_FUNCTION 不在 executable section");
+                code=image.section_at(begin);
+            }
+            const auto info=image.prefix(unwind);
+            if(info.size()<4)image.check(unwind,4);
+            const auto header=info.front();
+            const auto count_codes=info.size()>=3?info[2]:image.integer(unwind+2,1);
             if((unwind&1U) || ((unwind&2U) && (header>>3)))reject("UNWIND_INFO 未對齊");
             // Windows 載入器不解析 UNWIND_INFO，只在查詢／展開時讀當下的內容。加殼映像的 xdata 落在只有虛擬大小、檔案資料
             // 不涵蓋的 section（載入時全為零，執行期才解開；《MONSTER HUNTER RISE》53 萬筆都是），不能在載入時拒絕整個映像。
             // 內容不合法的紀錄略過載入時的範圍核對；執行期展開（windows_unwind.cpp）照舊以當下內容驗證版本與旗標。
             if (((header & 7) != 1 && (header & 7) != 2) || (header >> 3) > 7 || ((header & 32) && (header & 24))) continue;
             const auto slots=(header>>3)?((count_codes + 1) & ~UINT64_C(1)):count_codes;
-            image.check(unwind + 4, slots * 2);
+            if(info.size()<4+slots*2)image.check(unwind + 4, slots * 2);
             const auto tail = unwind + 4 + slots * 2;
             if (header & 32) image.check(tail, 12);
             else if (header & 24) { const auto handler = image.integer(tail, 4); image.check(handler, 1); }
@@ -888,7 +1022,7 @@ ParsedPeImage parse_pe_image_impl(std::span<const std::uint8_t> bytes, std::opti
             if (!terminated) reject("TLS callback table 缺少終止項目");
         }
     }
-    parsed.mappings.push_back({0,permission(Access::Read),std::move(image.header_bytes)});
+    append_header();
     for(auto& section:image.sections){
         const auto end=std::uint64_t{section.rva}+section.size;
         for(auto start=std::uint64_t{section.rva};start<end;){
@@ -896,20 +1030,26 @@ ParsedPeImage parse_pe_image_impl(std::span<const std::uint8_t> bytes, std::opti
             const auto permissions=protected_page(start)?permission(Access::Read):section.permissions;
             auto next=start+4096;
             while(next<end && (protected_page(next)?permission(Access::Read):section.permissions)==permissions)next+=4096;
-            // 一般 section 直接交接所有權；只有延遲 IAT 的保護切割需要複製 slice。
-            if(start==section.rva && next==end)
-                parsed.mappings.push_back({section.rva,permissions,std::move(section.bytes)});
-            else parsed.mappings.push_back({static_cast<std::uint32_t>(start),permissions,
-                {section.bytes.begin()+static_cast<std::ptrdiff_t>(start-section.rva),
-                 section.bytes.begin()+static_cast<std::ptrdiff_t>(next-section.rva)}});
+            append_section(section,start,next,permissions);
             start=next;
         }
     }
     // 借用最終區段的唯讀資料，共用完整 opcode／chain 驗證；不再配置／複製整份暫時客體映像。
     if(!runtime.functions.empty()){
         try {
-            std::vector<UnwindMappingView> views;views.reserve(parsed.mappings.size());
-            for(const auto& mapping:parsed.mappings)
+            std::vector<UnwindMappingView> views;
+            views.reserve(plan?plan->size():parsed.mappings.size());
+            if(plan){
+                for(const auto& range:*plan){
+                    const auto at=base+range.rva;
+                    if(!range.initial.empty())views.push_back({GuestAddress{at},range.initial,range.permissions});
+                    for(auto offset=range.initial.size();offset<range.size;){
+                        const auto chunk=std::min(zero_tail.size(),range.size-offset);
+                        views.push_back({GuestAddress{at+offset},std::span{zero_tail}.first(chunk),range.permissions});
+                        offset+=chunk;
+                    }
+                }
+            }else for(const auto& mapping:parsed.mappings)
                 views.push_back({GuestAddress{base+mapping.rva},mapping.bytes,mapping.permissions});
             validate_unwind(views,runtime);
         } catch(const HostCallFault& error){reject(error.what());}
@@ -921,6 +1061,12 @@ ParsedPeImage parse_pe_image_impl(std::span<const std::uint8_t> bytes, std::opti
 ParsedPeImage parse_pe_image(std::span<const std::uint8_t> bytes, std::optional<GuestAddress> image_base, bool dll, std::size_t memory_limit, bool resource_only, const PeImageBaseSelector& select_base, bool native_subsystem) {
     startup_profile::Scope measurement("loader","parse_pe_image",true);
     return parse_pe_image_impl(bytes,image_base,dll,memory_limit,resource_only,false,select_base,native_subsystem);
+}
+ParsedPeImage detail::prepare_pe_load(PeLoadLayout& plan,std::span<const std::uint8_t> bytes,
+    std::optional<GuestAddress> image_base,bool dll,std::size_t memory_limit,bool resource_only,
+    const PeImageBaseSelector& select_base,bool native_subsystem){
+    startup_profile::Scope measurement("loader","parse_pe_image",true);
+    return parse_pe_image_impl(bytes,image_base,dll,memory_limit,resource_only,false,select_base,native_subsystem,false,&plan);
 }
 PeSectionImage parse_pe_section_image(std::span<const std::uint8_t> bytes,std::size_t memory_limit) {
     if(bytes.size()>UINT32_MAX)reject("映像 Section 的檔案大小超過 DWORD");
@@ -1001,13 +1147,52 @@ std::optional<PeResource> read_pe_resource(std::span<const std::uint8_t> bytes,
     result.bytes.assign(payload.begin(),payload.end());return result;
 }
 void map_pe_image(GuestMemory& memory,const ParsedPeImage& image){
+    detail::PeLoadLayout layout;
+    layout.reserve(image.mappings.size());
+    for(const auto& mapping:image.mappings)
+        layout.push_back({mapping.rva,mapping.permissions,mapping.bytes.size(),mapping.bytes});
+    detail::map_pe_module(memory,image.metadata,layout,nullptr);
+}
+namespace {
+bool batch_image_mappings(){
+    static const bool enabled=[]{
+        const auto* value=std::getenv("X64ARM_PE_BATCH_MAP");
+        return !value || std::string_view(value)!="0";
+    }();
+    return enabled;
+}
+void initialize_pe_range(const FileMappingState* state,std::span<std::uint8_t> destination,const detail::PeLoadRange& mapping,
+                         RuntimeImage* runtime){
+    // map 已保證整段清零（含重用的空洞）。依重定位後的實際資料排除零尾，
+    // 不依賴 SizeOfRawData；BSS 內也可能有非零的重定位結果。
+    static constexpr std::array<std::uint8_t,16384> zeros{};
+    auto bytes=mapping.initial;
+    while(bytes.size()>=zeros.size() && !std::memcmp(bytes.data()+bytes.size()-zeros.size(),zeros.data(),zeros.size()))
+        bytes=bytes.first(bytes.size()-zeros.size());
+    if(bytes.empty())return;
+    if(state && !(mapping.permissions&permission(Access::Write))){
+        detail::PePageMirror mirror;
+        if(runtime && !runtime->functions.empty() && runtime->function_table>=runtime->base){
+            const auto rva=runtime->function_table-runtime->base;
+            if(rva>=mapping.rva && rva-mapping.rva<bytes.size()){
+                static_assert(sizeof(RuntimeFunction)==12 && std::is_trivially_copyable_v<RuntimeFunction>);
+                mirror={std::as_writable_bytes(std::span{runtime->functions}),static_cast<std::size_t>(rva-mapping.rva)};
+            }
+        }
+        if(detail::initialize_pe_pages(state,destination.first(bytes.size()),bytes,mirror))return;
+    }
+    std::memcpy(destination.data(),bytes.data(),bytes.size());
+}
+}
+void detail::map_pe_module(GuestMemory& memory,const PeMetadata& metadata,std::span<const PeLoadRange> layout,const FileMappingState* state,
+                           RuntimeImage* runtime){
     startup_profile::Scope measurement("loader","map_pe_image",true);
     std::size_t total=0;
     std::map<std::uint64_t,std::uint64_t> ranges;
-    for(const auto& mapping:image.mappings){
-        const auto base=image.metadata.loaded_base.value;
-        const auto size=mapping.bytes.size();
-        if(!size || mapping.rva>image.metadata.image_size || size>image.metadata.image_size-mapping.rva ||
+    for(const auto& mapping:layout){
+        const auto base=metadata.loaded_base.value;
+        const auto size=mapping.size;
+        if(!size || mapping.initial.size()>size || mapping.rva>metadata.image_size || size>metadata.image_size-mapping.rva ||
             mapping.rva>UINT64_MAX-base || size>UINT64_MAX-base-mapping.rva ||
             (mapping.permissions&~7U))
             reject("解析後映像的映射範圍或權限不合法");
@@ -1019,15 +1204,52 @@ void map_pe_image(GuestMemory& memory,const ParsedPeImage& image){
         if(size>memory.remaining_capacity()-total)reject("PE 映射超過客體剩餘容量");
         total+=size;
     }
-    std::vector<GuestAddress> mapped;
-    mapped.reserve(image.mappings.size());
+    // 連續小區段常跨同一個 16 KiB 宿主頁。逐段 map 會反覆合併 backing，
+    // 每次都重複複製前面的整個程式碼區段。先配置連續範圍，再依原邊界分割權限。
+    std::vector<const PeLoadRange*> order;
+    order.reserve(layout.size());
+    for(const auto& mapping:layout)order.push_back(&mapping);
+    const bool batch=total>=1024*1024 && batch_image_mappings();
+    if(batch)std::sort(order.begin(),order.end(),[](auto* a,auto* b){return a->rva<b->rva;});
+    std::vector<std::pair<GuestAddress,std::size_t>> mapped;
+    mapped.reserve(layout.size());
     try{
-        for(const auto& mapping:image.mappings){
-            const GuestAddress base{image.metadata.loaded_base.value+mapping.rva};
-            memory.map(base,mapping.bytes.size(),mapping.permissions,mapping.bytes);
-            mapped.push_back(base);
+        for(std::size_t i=0;i<order.size();){
+            const auto start=order[i]->rva;
+            const GuestAddress base{metadata.loaded_base.value+start};
+            auto end=i+1;
+            auto size=order[i]->size;
+            while(batch && end<order.size() && order[end]->rva==start+size)
+                size+=order[end++]->size;
+            if(batch && size>=1024*1024){
+                memory.map(base,size,read_write);
+                mapped.emplace_back(base,size);
+                std::vector<GuestMemory::Mapping> protections;
+                protections.reserve(end-i);
+                // 只在載入器獨佔期間初始化，尚未向客體發布。無法借到獨佔區段時沿用逐段路徑。
+                if(auto span=memory.native_private_span(base,size,read_write);!span.empty()){
+                    for(auto index=i;index<end;++index){
+                        const auto& region=*order[index];
+                        const auto offset=region.rva-start;
+                        initialize_pe_range(state,span.subspan(offset,region.size),region,runtime);
+                        protections.push_back({GuestAddress{base.value+offset},region.size,region.permissions});
+                    }
+                    span={};
+                    memory.protect_ranges(protections);
+                    i=end;
+                    continue;
+                }
+                memory.unmap(base,size);
+                mapped.pop_back();
+            }
+            for(;i<end;++i){
+                const auto& region=*order[i];
+                const GuestAddress address{metadata.loaded_base.value+region.rva};
+                memory.map(address,region.size,region.permissions,region.initial);
+                mapped.emplace_back(address,region.size);
+            }
         }
-    }catch(...){for(const auto base:mapped)memory.unmap(base);throw;}
+    }catch(...){for(const auto& [address,size]:mapped)memory.unmap(address,size);throw;}
 }
 void bind_pe_imports(GuestMemory& memory,const ParsedPeImage& image,const PeImportResolver& resolver){
     startup_profile::Scope measurement("loader","bind_pe_imports",true);
@@ -1067,14 +1289,21 @@ void bind_pe_imports(GuestMemory& memory,const ParsedPeImage& image,const PeImpo
 }
 PeProgram load_pe(std::span<const std::uint8_t> bytes,PeOptions options){
     startup_profile::Scope measurement("loader","load_pe",true);
-    auto parsed=parse_pe_image(bytes,options.image_base,false,options.memory_limit);
+    detail::PeLoadLayout layout;
+    auto parsed=detail::prepare_pe_load(layout,bytes,options.image_base,false,options.memory_limit);
     const bool x86 = parsed.metadata.architecture == PeArchitecture::X86;
     startup_profile::mark("pe_program_construct_begin");
     PeProgram program;
     startup_profile::mark("pe_program_construct_end");
     program.metadata=parsed.metadata;program.memory=GuestMemory{options.memory_limit};
     program.memory.set_execution_mode(x86 ? ExecutionMode::X86 : ExecutionMode::X64);
-    map_pe_image(program.memory,parsed);
+    // 子程序先加入父程序交接的工作階段，主映像與靜態相依 DLL 才能沿用同一份不可變映像頁；
+    // 檔案系統的掛載留到 initialize 之後完成。未交接時維持私有載入，不在此建立命名空間。
+    const bool joined=!options.mapping_session.empty();
+    if(joined)program.services.set_mapping_session(options.mapping_session,options.mapping_session_descriptor);
+    detail::map_pe_module(program.memory,parsed.metadata,layout,program.services.mappings_.get(),&parsed.runtime);
+    layout.clear();
+    parsed.mappings.clear();
     const auto mode=program.memory.execution_mode();
     const auto reserved_end=[&](std::uint64_t first,std::uint64_t end){return windows_address_layout::process_reserved_end(mode,first,end);};
     const auto stack_limit=windows_address_layout::user_limit(mode,parsed.runtime.large_address_aware);
@@ -1094,6 +1323,7 @@ PeProgram load_pe(std::span<const std::uint8_t> bytes,PeOptions options){
     if(!options.no_initial_thread){startup_profile::Scope phase("loader","map_stack",true);
         program.memory.map(stack_base,static_cast<std::size_t>(parsed.stack_size),read_write);}
     program.services.initialize(program.memory,options.command_line,options.filesystem_root,options.c_drive,options.writable_files,options.install_root,options.drive_mappings,options.certificate_roots_file,options.resident_translation);
+    if(joined)(void)program.services.mapping_session();
     if(options.primary_token_descriptor>=0)program.services.import_primary_token(options.primary_token_descriptor);
     else if(!options.executable_path.empty())program.services.apply_manifest_elevation(options.executable_path);
     auto& runtime=parsed.runtime;
@@ -1127,7 +1357,7 @@ PeProgram load_pe(std::span<const std::uint8_t> bytes,PeOptions options){
     if(!options.executable_path.empty())program.services.set_main_translation(TranslationImage{options.executable_path,
         WindowsServices::image_identity(options.executable_path,bytes),parsed.metadata.loaded_base,parsed.metadata.preferred_base,parsed.metadata.image_size});
 #endif
-    parsed.mappings.clear();program.pending_imports=std::move(parsed);
+    program.pending_imports=std::move(parsed);
     if(!options.defer_imports && !options.no_initial_thread)complete_pe_load(program);
     return program;
 }

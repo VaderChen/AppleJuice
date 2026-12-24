@@ -129,7 +129,7 @@ if(name=="TTEmbedFont" || name=="TTEmbedFontEx" || name=="TTEmbedFontFromFileA" 
             const auto size=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(1)},32));
             if(size<(x86_?24U:32U))return finish(e_input);
             if(static_cast<std::int32_t>(memory.load(GuestAddress{arg(1)+4},32))>static_cast<std::int32_t>(memory.load(GuestAddress{arg(1)+8},32)))return finish(e_input);
-            const auto font=native_font_file(*face);
+            const auto file=native_font_file(*face);const auto& font=*file;
             if(font.size()<12)return finish(e_access_data);
             const auto list=tables_of(font,0);if(!list)return finish(e_data_invalid);
             const auto has=[&](std::uint32_t tag){return std::any_of(list->begin(),list->end(),[&](const Table& t){return t.tag==tag;});};
@@ -184,7 +184,7 @@ if(name=="TTEmbedFont" || name=="TTEmbedFontEx" || name=="TTEmbedFontFromFileA" 
                 }
             }else{
                 const auto face=dc_font(arg(0),nullptr);if(!face || !(face->type&4U))return finish(e_not_truetype);
-                font=native_font_file(*face);
+                {const auto file=native_font_file(*face);font.assign(file->begin(),file->end());}
             }
             if(font.size()<12 || !tables_of(font,0))return finish(e_data_invalid);
             const auto os2=table(font,0x4f532f32U),head=table(font,0x68656164U),names=table(font,0x6e616d65U);

@@ -18,6 +18,8 @@ struct Pool {
     std::uint64_t reservation{};
     GpuVirtualAddressSpace addresses;
     std::map<std::uint64_t,std::size_t> free{{base_address,256*1024*1024}};
+    // 只留一個合併後多出的節點，供下一筆短命資源拆分使用。
+    decltype(free)::node_type spare;
 };
 Pool& pool(){static Pool p;return p;}
 }
@@ -39,11 +41,7 @@ void configure_gpu_memory(std::size_t bytes){
     if(p.stats.used)throw std::logic_error("GPU 記憶體使用中，無法調整容量");
     p.free.swap(replacement);p.stats={bytes,0,0,0};p.reservation=std::min<std::uint64_t>(p.reservation,bytes);
 }
-GpuMemoryReservation::GpuMemoryReservation(){
-    // 提前準備歸還節點；釋放 GPU 資源時不再向主機配置記憶體。
-    std::map<std::uint64_t,std::size_t> spare{{0,0}};
-    release_node_=spare.extract(spare.begin());
-}
+GpuMemoryReservation::GpuMemoryReservation()=default;
 std::size_t gpu_memory_charge(std::size_t bytes){
     if(!bytes || bytes>std::numeric_limits<std::size_t>::max()-(page_size-1))throw std::bad_alloc();
     return (bytes+page_size-1)&~(page_size-1);
@@ -54,7 +52,8 @@ std::shared_ptr<GpuMemoryReservation> reserve_gpu_memory(std::size_t bytes){
 std::shared_ptr<GpuMemoryReservation> reserve_gpu_memory(std::size_t bytes,bool top_down){
     const auto rounded=gpu_memory_charge(bytes);
     // 控制區塊的配置可能失敗，必須在鎖外完成且尚未啟用 reservation。
-    auto result=std::shared_ptr<GpuMemoryReservation>(new GpuMemoryReservation);
+    struct Reservation final:GpuMemoryReservation { Reservation()=default; };
+    auto result=std::make_shared<Reservation>();
     auto& p=pool();std::lock_guard lock(p.mutex);
     const auto fits=[&](const auto& range){return range.second>=rounded;};
     auto it=p.free.end();
@@ -65,15 +64,27 @@ std::shared_ptr<GpuMemoryReservation> reserve_gpu_memory(std::size_t bytes,bool 
     if(it!=p.free.end()){
         const auto remain=it->second-rounded;
         const auto address=it->first+(top_down?remain:0);
+        // 完整取走區間時直接沿用節點。拆分所需的配置先於 VA 登記，歸還時不配置。
+        if(remain && !p.spare){
+            decltype(p.free) scratch{{address,rounded}};
+            p.spare=scratch.extract(scratch.begin());
+        }
         // 優先沿用原池位址。若 WDDM 已保留該區間，配額照常扣除，另選可用虛擬位址。
         auto va=p.addresses.allocate(address,0,0,rounded,true);
         if(!va)va=p.addresses.allocate(0,base_address,0,rounded,true);
         if(!va)throw std::bad_alloc();
-        result->release_node_.key()=address;
-        auto node=p.free.extract(it);
-        if(remain){
-            if(!top_down)node.key()=address+rounded;
-            node.mapped()=remain;p.free.insert(std::move(node));
+        if(!remain){
+            result->release_node_=p.free.extract(it);
+        }else{
+            result->release_node_=std::move(p.spare);
+            result->release_node_.key()=address;
+            it->second=remain;
+            if(!top_down){
+                const auto next=std::next(it);
+                auto node=p.free.extract(it);
+                node.key()=address+rounded;
+                p.free.insert(next,std::move(node));
+            }
         }
         result->address_=va;result->size_=rounded;
         p.stats.used+=rounded;p.stats.peak=std::max(p.stats.peak,p.stats.used);++p.stats.allocations;
@@ -88,16 +99,24 @@ GpuMemoryReservation::~GpuMemoryReservation(){
     if(!size_)return;
     auto& p=pool();std::lock_guard lock(p.mutex);
     p.addresses.release_native(address_);
-    auto address=release_node_.key();auto size=size_;
+    const auto address=release_node_.key();auto size=size_;
     auto next=p.free.lower_bound(address);
-    if(next!=p.free.end() && address+size==next->first){size+=next->second;p.free.erase(next);}
-    next=p.free.lower_bound(address);
+    if(next!=p.free.end() && address+size==next->first){
+        size+=next->second;
+        auto node=p.free.extract(next++);
+        if(!p.spare)p.spare=std::move(node);
+    }
+    p.stats.used-=size_;
     if(next!=p.free.begin()){
         auto previous=std::prev(next);
-        if(previous->first+previous->second==address){address=previous->first;size+=previous->second;p.free.erase(previous);}
+        if(previous->first+previous->second==address){
+            previous->second+=size;
+            if(!p.spare)p.spare=std::move(release_node_);
+            return;
+        }
     }
-    release_node_.key()=address;release_node_.mapped()=size;p.free.insert(std::move(release_node_));
-    p.stats.used-=size_;
+    release_node_.mapped()=size;
+    p.free.insert(next,std::move(release_node_));
 }
 GpuMemoryStats gpu_memory_stats(){auto& p=pool();std::lock_guard lock(p.mutex);auto stats=p.stats;stats.largest_free=0;for(const auto& [address,size]:p.free){(void)address;stats.largest_free=std::max<std::uint64_t>(stats.largest_free,size);}return stats;}
 GpuMemoryBudget gpu_memory_budget(bool local){

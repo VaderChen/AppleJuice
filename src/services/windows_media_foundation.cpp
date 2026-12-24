@@ -471,7 +471,7 @@ bool WindowsServices::media_foundation_waiting() const {
     if(!media_foundation_)return false;if(!media_foundation_->work_items.empty())return true;
     for(const auto handle:{media_foundation_->io_port,media_foundation_->legacy_io_port})
         if(const auto port=runtime_.completion_ports.find(handle);port!=runtime_.completion_ports.end() && !port->second.packets.empty())return true;
-    for(const auto& [id,thread]:threads_.items){(void)id;if(thread.status==ThreadStatus::Waiting && thread.wait.kind==ThreadWaitKind::MediaFoundation && !thread.wait.handles.empty()){const auto found=media_foundation_->objects.find(thread.wait.handles.front());if(found!=media_foundation_->objects.end() && (found->second.object->kind==mf::Reader || found->second.object->kind==mf::Session))return true;}}for(const auto& [pointer,entry]:media_foundation_->objects){(void)pointer;if(entry.kind==entry.object->kind && entry.object->job_held)return true;}return false;
+    for(const auto& [id,thread]:live_items()){(void)id;if(thread.status==ThreadStatus::Waiting && thread.wait.kind==ThreadWaitKind::MediaFoundation && !thread.wait.handles.empty()){const auto found=media_foundation_->objects.find(thread.wait.handles.front());if(found!=media_foundation_->objects.end() && (found->second.object->kind==mf::Reader || found->second.object->kind==mf::Session))return true;}}for(const auto& [pointer,entry]:media_foundation_->objects){(void)pointer;if(entry.kind==entry.object->kind && entry.object->job_held)return true;}return false;
 }
 void WindowsServices::refresh_work_deadlines(){
     const auto& deadlines=media_foundation_->deadlines;
@@ -487,9 +487,9 @@ void WindowsServices::refresh_work_deadlines(){
 void WindowsServices::poll_media_foundation(GuestMemory& memory){
     if(!media_foundation_ || threads_.items.empty())return;
     if(!media_foundation_->deadlines.empty())refresh_work_deadlines();
-    if(registered_waits_.size()>=64)return;
+    if(pool_workers_full())return;
     const auto dispatch=[&](std::vector<GuestCallback> batch,const MediaFoundationState::WorkItem* item=nullptr){
-        if(registered_waits_.size()>=64)return false;const auto saved_error=last_error_;
+        if(pool_workers_full())return false;const auto saved_error=last_error_;
         const auto worker=acquire_wait_worker(threads_.items.at(threads_.current).context,memory,std::max(UINT64_C(65536),runtime_.image.stack_size));last_error_=saved_error;if(!worker)return false;
         RegisteredWait work;work.worker=worker;work.callback_batch=std::move(batch);work.armed=false;work.ready=true;work.closing=true;work.work_item=true;
         if(item){work.mf_queue=item->queue?item->queue:1U;work.mf_submitted=item->submitted;}

@@ -108,20 +108,38 @@ if(service.symbol.find("IoRing")!=std::string_view::npos){
                 if(std::uint64_t{entry.buffer_offset}+entry.bytes>buffer.second)return invalid;address=buffer.first+entry.buffer_offset;}else if(entry.buffer_kind)return invalid;
             const auto file=files_.find(handle);if(file==files_.end())return hr(6);const auto& target=file->second;
             if(target.pipe || target.serial || target.hid || target.usb)return hr(50);if(target.metadata.attributes&0x10)return hr(5);
-            constexpr std::uint64_t chunk=1U<<20;std::vector<std::uint8_t> data;std::uint64_t moved=0;
-            if(entry.op==1){
-                if(!(target.access&(0x80000000U|1U)))return hr(5);m.check(GuestAddress{address},entry.bytes,Access::Write);
-                while(moved<entry.bytes){data.resize(static_cast<std::size_t>(std::min<std::uint64_t>(chunk,entry.bytes-moved)));std::uint64_t count=0;
-                    if(target.native){const auto result=target.native->read(data,entry.offset+moved);if(result.error)return hr(result.error);count=result.bytes;}
-                    else if(target.bytes){const auto size=target.bytes->size();if(entry.offset+moved<size){count=std::min<std::uint64_t>(data.size(),size-(entry.offset+moved));
-                        std::copy_n(target.bytes->begin()+static_cast<std::ptrdiff_t>(entry.offset+moved),static_cast<std::ptrdiff_t>(count),data.begin());}}
-                    if(!count)break;m.write(GuestAddress{address+moved},std::span(data).first(static_cast<std::size_t>(count)));moved+=count;if(count<data.size())break;}
-                if(!moved && entry.bytes)return hr(38); // ERROR_HANDLE_EOF
-                information=moved;return 0;
+            const bool reading=entry.op==1;
+            if(reading){if(!(target.access&(0x80000000U|1U)))return hr(5);}
+            else if(!(target.access&(0x40000000U|2U|4U)) || !target.native)return hr(5);
+            m.check(GuestAddress{address},entry.bytes,reading?Access::Write:Access::Read);
+            // SubmitIoRing 的同步執行區段內映射固定。只借用完整私人連續區間，離開每段前即歸還，
+            // 不跨越 FlushFileBuffers、SetEvent 或其他客體回呼。特殊頁面循一般記憶體路徑。
+            constexpr std::uint64_t chunk=1U<<20;
+            std::uint64_t moved=0;
+            while(moved<entry.bytes){
+                const auto length=static_cast<std::size_t>(std::min<std::uint64_t>(chunk,entry.bytes-moved));
+                const GuestAddress position{address+moved};
+                const auto offset=entry.offset+moved;
+                if(!target.native){
+                    if(!target.bytes || offset>=target.bytes->size())break;
+                    const auto count=std::min(length,target.bytes->size()-static_cast<std::size_t>(offset));
+                    m.write(position,std::span(*target.bytes).subspan(static_cast<std::size_t>(offset),count));
+                    moved+=count;if(count<length)break;
+                    continue;
+                }
+                auto data=m.native_private_span(position,length,reading?2U:1U);
+                const bool direct=!data.empty();
+                if(!direct){
+                    data=file_read_prefetch::staging().prepare(length);
+                    if(data.empty())return hr(8);
+                    if(!reading)m.read(position,data);
+                }
+                const auto result=reading?target.native->read(data,offset):target.native->write(data,offset);
+                if(result.error)return hr(result.error);
+                if(reading && !direct && result.bytes)m.write(position,data.first(static_cast<std::size_t>(result.bytes)));
+                moved+=result.bytes;if(result.bytes<length)break;
             }
-            if(!(target.access&(0x40000000U|2U|4U)) || !target.native)return hr(5);m.check(GuestAddress{address},entry.bytes,Access::Read);
-            while(moved<entry.bytes){data.resize(static_cast<std::size_t>(std::min<std::uint64_t>(chunk,entry.bytes-moved)));m.read(GuestAddress{address+moved},data);
-                const auto result=target.native->write(data,entry.offset+moved);if(result.error)return hr(result.error);moved+=result.bytes;if(result.bytes<data.size())break;}
+            if(reading && !moved && entry.bytes)return hr(38); // ERROR_HANDLE_EOF
             information=moved;return 0;
         };
         std::size_t processed=0;

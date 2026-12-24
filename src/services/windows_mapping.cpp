@@ -1,3 +1,5 @@
+#include "shared_file_lock.hpp"
+#include "x64arm/memory_limit.hpp"
 #include "named_object_file_name.hpp"
 #include "kmt_primary_surface.hpp"
 #include "kmt_native_fence.hpp"
@@ -18,11 +20,18 @@
 #include "x64arm/crypto.hpp"
 #include "x64arm/native_font_data.hpp"
 #include "x64arm/pe_section_image.hpp"
+#include "../loader/pe_mapping.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
+#include <utility>
+#include <thread>
+#include <mutex>
+#include <deque>
+#include <condition_variable>
 #include <filesystem>
 #include <iomanip>
 #include <sstream>
@@ -62,7 +71,7 @@ struct Session {
 struct DirectoryLock {
     int descriptor;
     explicit DirectoryLock(int value) : descriptor(value) {
-        while (::flock(descriptor, LOCK_EX) < 0) { if (errno != EINTR) throw HostCallFault("無法鎖定共用映射命名空間"); }
+        if (!detail::lock_shared_file(descriptor, LOCK_EX)) throw HostCallFault("無法鎖定共用映射命名空間");
     }
     ~DirectoryLock() { (void)::flock(descriptor, LOCK_UN); }
 };
@@ -184,30 +193,64 @@ int resource_directory(const Session& ns,const char* name) {
     if(::fstat(descriptor,&details) || details.st_uid!=::geteuid() || (details.st_mode&077)){::close(descriptor);errno=EACCES;return -1;}
     return descriptor;
 }
-std::pair<std::filesystem::path,std::uint32_t> publish_immutable_resource(const Session& ns,const char* directory_name,std::string_view suffix,std::span<const std::uint8_t> bytes) {
+// 呼叫端持有此資源目錄的發布鎖。只計入該目錄，不掃描其他工作階段。
+bool resource_fits(int directory,std::uint64_t remaining){
+    const auto fd=::openat(directory,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    if(fd<0)return false;
+    auto* stream=::fdopendir(fd);
+    if(!stream){::close(fd);return false;}
+    struct Close {DIR* stream;~Close(){::closedir(stream);}} close{stream};
+    for(;;){
+        errno=0;
+        const auto* entry=::readdir(stream);
+        if(!entry)return !errno;
+        if(!std::strcmp(entry->d_name,".") || !std::strcmp(entry->d_name,".."))continue;
+        struct stat info{};
+        if(::fstatat(directory,entry->d_name,&info,AT_SYMLINK_NOFOLLOW) || !S_ISREG(info.st_mode) ||
+           info.st_size<0 || static_cast<std::uint64_t>(info.st_size)>remaining)return false;
+        remaining-=static_cast<std::uint64_t>(info.st_size);
+    }
+}
+std::string immutable_resource_name(std::span<const std::uint8_t> bytes,std::string_view suffix){
+    CryptoHash hash("SHA256",false,{});hash.update(bytes);std::string name;
+    for(const auto byte:hash.digest()){name+="0123456789abcdef"[byte>>4];name+="0123456789abcdef"[byte&15];}
+    name+=suffix;return name;
+}
+std::pair<std::filesystem::path,std::uint32_t> publish_immutable_resource(const Session& ns,const char* directory_name,
+    std::string_view suffix,std::span<const std::uint8_t> bytes,std::uint64_t budget=0,
+    const std::function<bool(int)>& verify_and_use={}) {
     struct Descriptor {int value;~Descriptor(){if(value>=0)::close(value);}};
     Descriptor directory{resource_directory(ns,directory_name)};if(directory.value<0)return {{},os_error()};
-    CryptoHash hash("SHA256",false,{});hash.update(bytes);std::string name;
-    for(const auto byte:hash.digest()){name+="0123456789abcdef"[byte>>4];name+="0123456789abcdef"[byte&15];}name+=suffix;
+    const auto name=immutable_resource_name(bytes,suffix);
     const auto valid=[&](int fd){
         struct stat details{};if(fd<0 || ::fstat(fd,&details) || !S_ISREG(details.st_mode) || details.st_uid!=::geteuid() || (details.st_mode&0222) || static_cast<std::uint64_t>(details.st_size)!=bytes.size())return false;
+        if(verify_and_use)return verify_and_use(fd);
         std::array<std::uint8_t,4096> buffer{};
         for(std::size_t offset=0;offset<bytes.size();){const auto size=std::min(buffer.size(),bytes.size()-offset);const auto got=::pread(fd,buffer.data(),size,static_cast<off_t>(offset));if(got<0 && errno==EINTR)continue;if(got!=static_cast<ssize_t>(size) || !std::equal(buffer.begin(),buffer.begin()+size,bytes.begin()+static_cast<std::ptrdiff_t>(offset)))return false;offset+=size;}
         return true;
     };
-    Descriptor existing{::openat(directory.value,name.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW)};
+    constexpr auto flags=O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK;
+    Descriptor existing{::openat(directory.value,name.c_str(),flags)};
+    std::optional<DirectoryLock> lock;
+    if(existing.value<0 && errno!=ENOENT)return {{},os_error()};
+    if(existing.value<0 && budget){
+        lock.emplace(directory.value);
+        existing.value=::openat(directory.value,name.c_str(),flags);
+        if(existing.value>=0)lock.reset();
+        else if(errno!=ENOENT || bytes.size()>budget || !resource_fits(directory.value,budget-bytes.size()))return {{},8};
+    }
     if(existing.value>=0){if(!valid(existing.value))return {{},5};}
     else {
-        if(errno!=ENOENT)return {{},os_error()};
         static std::atomic<std::uint64_t> sequence{};const auto temporary="pending-"+std::to_string(::getpid())+'-'+std::to_string(sequence++);
         Descriptor output{::openat(directory.value,temporary.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600)};
         if(output.value<0)return {{},os_error()};
         struct Cleanup {int directory;const std::string& name;~Cleanup(){::unlinkat(directory,name.c_str(),0);}} cleanup{directory.value,temporary};
         for(std::size_t offset=0;offset<bytes.size();){const auto written=::write(output.value,bytes.data()+offset,bytes.size()-offset);if(written<0 && errno==EINTR)continue;if(written<=0)return {{},os_error()};offset+=static_cast<std::size_t>(written);}
         if(::fchmod(output.value,0400))return {{},os_error()};
-        if(::linkat(directory.value,temporary.c_str(),directory.value,name.c_str(),0)){
-            if(errno!=EEXIST)return {{},os_error()};
-            Descriptor duplicate{::openat(directory.value,name.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW)};if(!valid(duplicate.value))return {{},5};
+        const bool linked=!::linkat(directory.value,temporary.c_str(),directory.value,name.c_str(),0);
+        if(!linked && errno!=EEXIST)return {{},os_error()};
+        if(!linked || verify_and_use){
+            Descriptor published{::openat(directory.value,name.c_str(),flags)};if(!valid(published.value))return {{},5};
         }
     }
     return {ns.path/directory_name/name,0};
@@ -219,6 +262,46 @@ struct MappingWindow {
         data=::mmap(nullptr,static_cast<std::size_t>(size),PROT_READ|PROT_WRITE,flags,descriptor,static_cast<off_t>(offset));
     }
     ~MappingWindow(){if(data!=MAP_FAILED)::munmap(data,static_cast<std::size_t>(size));}
+};
+// 未具名 section 的宿主暫存檔已移除名稱：解除視窗後關閉最後一個描述元時，檔案系統才逐頁丟棄內容。成本隨大小增加
+//（64 KiB 約 0.08 ms、2 MiB 約 0.5 ms），偶爾等檔案系統數十到數百毫秒，而 CloseHandle 期間全部客體執行緒都停著。
+// 客體已看不到這些資源，改由單一宿主執行緒依序釋放。待釋放量有上限，超過時由呼叫端同步釋放，不讓記憶體堆積。
+// X64ARM_SECTION_BACKGROUND_RELEASE=0 恢復同步釋放（對照用）。
+struct SectionReaper {
+    struct Item {void* data;std::size_t size;int descriptor;};
+    static constexpr std::size_t byte_limit=32U*1024U*1024U,item_limit=256;
+    std::mutex mutex;std::condition_variable ready;std::deque<Item> pending;std::size_t bytes{};bool started{};
+    static void release(const Item& item) noexcept {
+        // 先解除視窗再關閉描述元：丟棄內容發生在 close，不占用本程序的位址空間鎖。
+        if(item.data!=MAP_FAILED)(void)::munmap(item.data,item.size);
+        if(item.descriptor>=0)(void)::close(item.descriptor);
+    }
+    void push(const Item& item) noexcept {
+        try{
+            {
+                std::lock_guard lock(mutex);
+                if(pending.size()<item_limit && item.size<=byte_limit-bytes){
+                    if(!started){std::thread([this]{run();}).detach();started=true;}
+                    pending.push_back(item);bytes+=item.size;ready.notify_one();return;
+                }
+            }
+        }catch(...){}
+        release(item);
+    }
+    [[noreturn]] void run() noexcept {
+        for(;;){
+            Item item;
+            {std::unique_lock lock(mutex);ready.wait(lock,[&]{return !pending.empty();});item=pending.front();pending.pop_front();}
+            release(item);
+            std::lock_guard lock(mutex);bytes-=item.size;
+        }
+    }
+    static bool enabled(){
+        static const bool value=[]{const auto* text=std::getenv("X64ARM_SECTION_BACKGROUND_RELEASE");return !text || std::string_view(text)!="0";}();
+        return value;
+    }
+    // 刻意不解構：程序結束時由系統回收，避免與仍在執行的宿主執行緒互等。
+    static SectionReaper& instance(){static auto* const value=new SectionReaper;return *value;}
 };
 #include "windows_image_section_storage.inc"
 static_assert(image_record_offset+image_record_size<=detail::named_object_mapping_hint_offset && detail::named_object_mapping_hint_offset+sizeof(detail::NamedObjectHolderHint)<=data_offset);
@@ -312,8 +395,21 @@ struct Mapping {
                 }
             } catch (...) { /* 解構不拋例外；程序異常結束的檔案留待 session 清理。 */ }
         }
+        // 具名、檔案或 KMT section 的描述元參與其他程序的存活判定與檔案語義，維持同步關閉。
+        if(descriptor>=0 && !named && !fence_anchor && !kmt_bundle() && !composition_luid && !fence && file_descriptor<0 && endpoint.empty() && SectionReaper::enabled()){
+            SectionReaper::Item item{MAP_FAILED,0,descriptor};
+            if(window && window.use_count()==1 && window->data!=MAP_FAILED){
+                item.data=std::exchange(window->data,MAP_FAILED);item.size=static_cast<std::size_t>(window->size);
+            }
+            SectionReaper::instance().push(item);return;
+        }
         if(file_descriptor>=0)::close(file_descriptor);
         if (descriptor >= 0) ::close(descriptor);
+    }
+    // 關閉 handle 只移除表格項目、不取跨程序命名空間鎖、不停止轉送端點、也不同步釋放大塊映射。
+    bool plain_close() const {
+        return SectionReaper::enabled() && !primary && !fence && !fence_anchor && !composition_luid && !broker && !named && !counted && !persistent &&
+            file_descriptor<0 && !kmt_bundle() && !file_lifetime;
     }
 };
 int mapping_window_flags(const Mapping& object){
@@ -321,7 +417,7 @@ int mapping_window_flags(const Mapping& object){
 }
 // 呼叫者持有 namespace 鎖。舊 MemoryBacking 自行保留原映射，不搬移已發布的位址。
 std::uint32_t refresh_mapping_window(Mapping& object,const Header& header){
-    if(header.signature!=magic || !header.size || header.size>GuestMemory::maximum_capacity || header.size<object.size)return 6;
+    if(header.signature!=magic || !header.size || header.size>maximum_memory_limit || header.size<object.size)return 6;
     if(header.size==object.size)return 0;
     if(object.image)return 6;
     auto window=std::make_shared<MappingWindow>(header.size,mapping_window_flags(object),
@@ -403,7 +499,7 @@ Opened open_mapping(const std::shared_ptr<Session>& ns, std::u16string_view name
             size=result->image->image_size;
             image_source=std::move(raw);
         }
-        if (!size || size > GuestMemory::maximum_capacity) { (void)::unlinkat(ns->directory,result->name.c_str(),0);return {{},87}; }
+        if (!size || size > maximum_memory_limit) { (void)::unlinkat(ns->directory,result->name.c_str(),0);return {{},87}; }
         header.size = (size + 4095) & ~UINT64_C(4095); header.protection = protection; header.characters = static_cast<std::uint32_t>(name.size());
         std::copy(name.begin(), name.end(), header.name.begin());
         if (::ftruncate(result->descriptor, static_cast<off_t>(data_offset + header.size)) || ::pwrite(result->descriptor, &header, sizeof(header), 0) != sizeof(header)) {
@@ -420,7 +516,7 @@ Opened open_mapping(const std::shared_ptr<Session>& ns, std::u16string_view name
         if (::fstat(result->descriptor,&info) || !S_ISREG(info.st_mode) || info.st_uid != ::geteuid() || (info.st_mode & 077) ||
             ::pread(result->descriptor,&header,sizeof(header),0) != sizeof(header) || header.signature != magic ||
             header.characters != name.size() || !std::equal(name.begin(),name.end(),header.name.begin()) ||
-            !header.size || header.size > GuestMemory::maximum_capacity || static_cast<std::uint64_t>(info.st_size) < data_offset + header.size)
+            !header.size || header.size > maximum_memory_limit || static_cast<std::uint64_t>(info.st_size) < data_offset + header.size)
             return {{}, 6};
     }
     result->size = header.size; result->protection = header.protection;
@@ -554,6 +650,60 @@ struct FileMappingState {
     std::map<std::pair<dev_t,ino_t>,std::weak_ptr<KmtNativeFence>> fences;
 #endif
 };
+bool detail::initialize_pe_pages(const FileMappingState* state,std::span<std::uint8_t> destination,
+                                 std::span<const std::uint8_t> source,PePageMirror mirror) noexcept {
+#if defined(__APPLE__) && defined(__aarch64__)
+    static const bool enabled=[]{
+        const auto* value=std::getenv("X64ARM_PE_SHARED_PAGES");
+        return !value || std::string_view(value)!="0";
+    }();
+    // 每個 Chromium 程序都載入多個 1～4 MiB 的唯讀區段。1 MiB 的核對成本低於 1 ms，與載入器的批次映射門檻一致。
+    constexpr std::size_t minimum=1024U*1024U,budget=512U*1024*1024;
+    if(!enabled || !state || !state->name_space || !state->name_space->owner ||
+       source.size()<minimum || source.size()>budget || source.size()!=destination.size())return false;
+    const auto mask=static_cast<std::size_t>(::getpagesize())-1;
+    const auto start=(-reinterpret_cast<std::uintptr_t>(destination.data()))&mask;
+    const auto count=(source.size()-start)&~mask;
+    if(count<minimum)return false;
+    // 僅使用引擎私有、不可改寫的工作階段檔案。以重定位後的內容識別，
+    // 從同一描述元核對所有位元組。原始 DLL 被改寫或截短不會影響已載入的客體。
+    const auto pages=source.subspan(start,count);
+    try{
+        const auto use=[&](int fd){
+            MappingWindow window(count,MAP_PRIVATE,fd,0);
+            if(window.data==MAP_FAILED || std::memcmp(window.data,pages.data(),count))return false;
+            // 目的範圍只含尚未發布的私人完整宿主頁。保留私人寫入語義，
+            // MMU 之後仍從相同 backing 建立別名；前後不完整的頁面單獨複製。
+            const auto base=reinterpret_cast<mach_vm_address_t>(window.data);
+            if(mach_vm_copy(mach_task_self(),base,count,
+                            reinterpret_cast<mach_vm_address_t>(destination.data()+start))!=KERN_SUCCESS)return false;
+            // 兩個私人副本都取自同一份已核對的不可變快照。客體日後改保護並寫入時，
+            // 不能改變宿主查詢用的原始索引。未對齊、未涵蓋或有差異時保留解析結果。
+            if(mirror.bytes.size()>=minimum && mirror.offset>=start && mirror.offset-start<count){
+                const auto offset=mirror.offset-start;
+                const auto address=reinterpret_cast<mach_vm_address_t>(mirror.bytes.data());
+                const auto length=std::min(mirror.bytes.size(),count-offset)&~mask;
+                static const bool trace=[] {const auto* value=std::getenv("X64ARM_TRACE_MODULES");return value && std::string_view(value)=="1";}();
+                bool copied=false;
+                if(length && !((offset|address)&mask) &&
+                   !std::memcmp(mirror.bytes.data(),pages.data()+offset,length)){
+                    // 失敗時既有副本仍是相同內容，無須放棄客體映射。
+                    copied=mach_vm_copy(mach_task_self(),base+offset,length,address)==KERN_SUCCESS;
+                }
+                if(trace)std::fprintf(stderr,"pe_table_bytes=%zu aligned=%d pe_table_vm_copy=%zu\n",
+                                      mirror.bytes.size(),!((offset|address)&mask),copied?length:0);
+            }
+            return true;
+        };
+        if(publish_immutable_resource(*state->name_space,"pe-pages",".bin",pages,budget,use).second)return false;
+        std::memcpy(destination.data(),source.data(),start);
+        std::memcpy(destination.data()+start+count,source.data()+start+count,source.size()-start-count);
+        return true;
+    }catch(...){return false;}
+#else
+    (void)state;(void)destination;(void)source;(void)mirror;return false;
+#endif
+}
 #if !defined(_WIN32)
 namespace {
 std::size_t fence_page_size(){
@@ -838,12 +988,43 @@ void WindowsServices::set_mapping_session(const std::string& path,int inherited_
     (void)path;(void)inherited_descriptor;
 #endif
 }
-FileInformation WindowsServices::publish_font_file(std::span<const std::uint8_t> bytes) {
-    if(bytes.empty() || bytes.size()>native_font_file_limit)return {{},{},87};
+#if !defined(_WIN32)
+namespace {
+// 小型字型維持一般配置；共用映射以整頁計，且多占一個 VM 區段。
+constexpr std::size_t shared_font_minimum=256U*1024U;
+// 已發布資源的唯讀映射；檔案不存在、屬性不符或內容不同時回傳空值，由呼叫端沿用原本的配置。
+NativeFontBytes map_font_resource(const std::filesystem::path& path,std::span<const std::uint8_t> expected){
+    const int descriptor=::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);if(descriptor<0)return {};
+    struct stat details{};void* data=MAP_FAILED;
+    if(!::fstat(descriptor,&details) && S_ISREG(details.st_mode) && details.st_uid==::geteuid() && !(details.st_mode&0222) &&
+       static_cast<std::uint64_t>(details.st_size)==expected.size())
+        data=::mmap(nullptr,expected.size(),PROT_READ,MAP_PRIVATE,descriptor,0);
+    ::close(descriptor);if(data==MAP_FAILED)return {};
+    const auto size=expected.size();
+    std::shared_ptr<const void> owner(data,[size](const void* address){::munmap(const_cast<void*>(address),size);});
+    if(std::memcmp(data,expected.data(),size))return {};
+    return std::make_shared<const NativeFontData>(std::move(owner),std::span(static_cast<const std::uint8_t*>(data),size),true);
+}
+}
+#endif
+NativeFontBytes WindowsServices::shared_font_bytes(std::vector<std::uint8_t> bytes) {
+#if !defined(_WIN32)
+    if(bytes.size()>=shared_font_minimum && runtime_.network.external_io){
+        (void)mapping_session();
+        if(auto mapped=map_font_resource(mappings_->name_space->path/"fonts"/immutable_resource_name(bytes,".ttf"),bytes))return mapped;
+    }
+#endif
+    return native_font_bytes(std::move(bytes));
+}
+FileInformation WindowsServices::publish_font_file(NativeFontBytes& contents) {
+    if(!contents || contents->empty() || contents->size()>native_font_file_limit)return {{},{},87};
 #if !defined(_WIN32)
     (void)mapping_session();
-    const auto [path,error]=publish_immutable_resource(*mappings_->name_space,"fonts",".ttf",bytes);
+    const auto [path,error]=publish_immutable_resource(*mappings_->name_space,"fonts",".ttf",{contents->data(),contents->size()});
     if(error)return {{},{},error};
+    if(!contents->shared() && contents->size()>=shared_font_minimum)if(auto mapped=map_font_resource(path,{contents->data(),contents->size()})){
+        native_font_file_shared(contents,mapped);contents=std::move(mapped);
+    }
     return filesystem_.information("C:/Windows/Fonts/X64ARM/"+path.filename().string());
 #else
     return {{},{},50};
@@ -947,7 +1128,7 @@ void WindowsServices::import_mapping_handle(const InheritedHandle& input) {
 #if !defined(_WIN32)
     (void)mapping_session();auto object=std::make_shared<Mapping>();object->descriptor=input.descriptor;object->name_space=mappings_->name_space;
     (void)::fcntl(input.descriptor,F_SETFD,FD_CLOEXEC);DirectoryLock lock(object->name_space->directory);Header header;struct stat info{};
-    if(::fstat(input.descriptor,&info) || !S_ISREG(info.st_mode) || info.st_uid!=::geteuid() || (info.st_mode&077) || ::pread(input.descriptor,&header,sizeof(header),0)!=sizeof(header) || header.signature!=magic || header.characters>=260 || !header.size || header.size>GuestMemory::maximum_capacity || static_cast<std::uint64_t>(info.st_size)<data_offset+header.size || (input.access&~0xf001fU))throw HostCallFault("繼承的共用映射無效");
+    if(::fstat(input.descriptor,&info) || !S_ISREG(info.st_mode) || info.st_uid!=::geteuid() || (info.st_mode&077) || ::pread(input.descriptor,&header,sizeof(header),0)!=sizeof(header) || header.signature!=magic || header.characters>=260 || !header.size || header.size>maximum_memory_limit || static_cast<std::uint64_t>(info.st_size)<data_offset+header.size || (input.access&~0xf001fU))throw HostCallFault("繼承的共用映射無效");
     object->size=header.size;object->protection=header.protection;object->named=header.characters!=0;
     if(header.protection&0x1000000U){object->image=read_image_section(input.descriptor,header.size);if(!object->image)throw HostCallFault("繼承的映像 Section 中繼資料無效");}
     object->name=object_name(std::u16string_view(header.name.data(),header.characters));
@@ -1013,6 +1194,15 @@ bool WindowsServices::close_mapping(std::uint64_t handle) {
     return mappings_->handles.erase(handle) != 0;
 #else
     (void)handle; return false;
+#endif
+}
+bool WindowsServices::plain_mapping_handle(std::uint64_t handle) const {
+#if !defined(_WIN32)
+    if(!mappings_)return false;
+    const auto found=mappings_->handles.find(handle);
+    return found!=mappings_->handles.end() && found->second.object && found->second.object->plain_close();
+#else
+    (void)handle;return false;
 #endif
 }
 std::uint64_t WindowsServices::map_shared_table(GuestMemory& memory,std::u16string_view family,std::u16string_view generation,std::span<const std::uint8_t> bytes,bool writable,const std::function<void()>& publish,std::u16string_view previous_generation){
@@ -1246,7 +1436,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_section(GuestState& stat
             memory.check(GuestAddress{arg(1)},8,Access::Write);const auto requested=memory.load(GuestAddress{arg(1)},64);
             if(!requested || requested>INT64_MAX)return finish(0xc000000dU);
             if(object.image)return finish(0xc0000087U);
-            if(requested>GuestMemory::maximum_capacity)return finish(0xc0000040U);
+            if(requested>maximum_memory_limit)return finish(0xc0000040U);
             if(object.file_descriptor<0)return finish(0xc00000f1U);
             DirectoryLock lock(object.name_space->directory);Header header{};
             if(::pread(object.descriptor,&header,sizeof(header),0)!=sizeof(header) || header.signature!=magic)return finish(0xc0000185U);
@@ -1550,7 +1740,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_mapping(GuestState& state,G
             else {
                 auto info = file->second.native->information(); const auto bytes = image?info.metadata.size:size?size:info.metadata.size;
                 if (info.error) fail(info.error);
-                else if (!bytes || bytes > (image?UINT32_MAX:GuestMemory::maximum_capacity)) fail(image?193:bytes?87:1006);
+                else if (!bytes || bytes > (image?UINT32_MAX:maximum_memory_limit)) fail(image?193:bytes?87:1006);
                 else if (bytes > info.metadata.size && !(file->second.access & (0x40000000U|2U))) fail(5);
                 else if (bytes > info.metadata.size && file->second.native->truncate(bytes)) fail(5);
                 else {

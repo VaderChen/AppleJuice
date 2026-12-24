@@ -74,9 +74,9 @@ class VideoOutput {
         auto stage=std::make_shared<GraphicsStage>();
         stage->shader=shader_;
         stage->constants[0]=buffer({reinterpret_cast<const std::uint8_t*>(&p),sizeof(p)},4);
-        stage->resources[0]=GraphicsView{layer.bytes};
-        stage->resources[1]=outputs_[target^1U];
-        stage->resources[1].dimension=4;
+        stage->resources.edit(0)=GraphicsView{layer.bytes};
+        stage->resources.edit(1)=outputs_[target^1U];
+        stage->resources.edit(1).dimension=4;
         stage->unordered[0]=outputs_[target];
         native_->graphics_dispatch_shared(stage,{(width_+7)/8,(height_+7)/8,1});
     }

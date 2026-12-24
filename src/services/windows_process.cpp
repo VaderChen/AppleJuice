@@ -1448,19 +1448,16 @@ void WindowsServices::poll_foreground_share() {
     if (!foreground_share_)
         foreground_share_ = std::make_shared<detail::ForegroundShare>(mapping_session(), process_id(),
                                                                       detail::ForegroundShare::ancestors_of(process_id()));
-    // 由使用者直接開啟的主程式（上層不是客體程序）不讓路：它可能是遊戲的啟動器或平台用戶端，正在回應遊戲的請求。
     const bool yields = foreground_share_->poll(
-                            {now, host_present_count(), native_gui_ && native_gui_->input_active(), native_gui_ && gui_.active,
-                             [](std::uint32_t pid) { return !::kill(static_cast<pid_t>(pid), 0) || errno == EPERM; }}) &&
-                        remote_process_available(process_parent_id());
+        {now, host_present_count(), native_gui_ && native_gui_->input_active(), native_gui_ && gui_.active,
+         [](std::uint32_t pid) { return !::kill(static_cast<pid_t>(pid), 0) || errno == EPERM; },
+         !remote_process_available(process_parent_id())});
     if (yields == foreground_yielding_)
         return;
     static const bool trace = std::getenv("X64ARM_TRACE_FOREGROUND_SHARE") != nullptr;
     if (trace)
         std::fprintf(stderr, "[foreground-share] pid=%u yields=%d\n", process_id(), yields);
-    if (!runtime_.process_background)
-        (void)::setpriority(PRIO_DARWIN_PROCESS, 0, yields ? PRIO_DARWIN_BG : 0);
-    foreground_yielding_ = yields;
+    foreground_yielding_ = yields; // 等級由前景程式代為設定，與客體自行設定的背景模式分開記錄
 #endif
 }
 std::uint32_t WindowsServices::process_parent_id() const { return processes_ ? processes_->parent : 0; }
@@ -4041,8 +4038,6 @@ std::uint32_t WindowsServices::local_process_priority_operation(std::uint32_t op
 #endif
     runtime_.process_priority_class = priority;
     runtime_.process_background = background;
-    foreground_yielding_ = false; // 上面已依客體設定重設，前景讓路於下次輪詢重新判斷
-    foreground_share_next_ = 0;
     if (processes_)
         detail::bump_process_snapshot(*processes_); // 基本優先順序列在其他程序的程序快照
     notify_concurrency_changed();

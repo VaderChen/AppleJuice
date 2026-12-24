@@ -67,24 +67,25 @@ struct UnicastStore{
         saved.insert(saved.end(),events.begin(),events.end());
         return write_netio_records(fd,saved,65536+256);
     }
-    void apply(NetworkConfiguration& config) const{
-        for(auto& iface:config.interfaces){
-            std::set<LocalAddressKey> present;
-            std::vector<InterfaceAddress> addresses;
-            const auto append=[&](const LocalAddressKey& key,const UnicastRow& row){
-                const auto size=row[0]==2?16u:28u;
-                addresses.push_back({{row.begin(),row.begin()+size},row[60]});present.insert(key);
-            };
-            for(const auto& address:iface.addresses){
-                auto raw=unicast_row(iface,address);AnycastRow identity{};
-                if(!decode_local_address(iface,raw,identity))continue;
-                auto it=visible.find(local_address_key(identity));
-                if(it!=visible.end() && !present.contains(it->first))append(it->first,it->second);
-            }
-            for(auto it=visible.lower_bound({iface.index,{}});it!=visible.end() && it->first.first==iface.index;++it)
-                if(!present.contains(it->first))append(it->first,it->second);
-            iface.addresses=std::move(addresses);
+    std::vector<InterfaceAddress> addresses_for(const NetworkInterface& iface) const{
+        std::set<LocalAddressKey> present;
+        std::vector<InterfaceAddress> addresses;
+        const auto append=[&](const LocalAddressKey& key,const UnicastRow& row){
+            const auto size=row[0]==2?16u:28u;
+            addresses.push_back({{row.begin(),row.begin()+size},row[60]});present.insert(key);
+        };
+        for(const auto& address:iface.addresses){
+            auto raw=unicast_row(iface,address);AnycastRow identity{};
+            if(!decode_local_address(iface,raw,identity))continue;
+            auto it=visible.find(local_address_key(identity));
+            if(it!=visible.end() && !present.contains(it->first))append(it->first,it->second);
         }
+        for(auto it=visible.lower_bound({iface.index,{}});it!=visible.end() && it->first.first==iface.index;++it)
+            if(!present.contains(it->first))append(it->first,it->second);
+        return addresses;
+    }
+    void apply(NetworkConfiguration& config) const{
+        for(auto& iface:config.interfaces)iface.addresses=addresses_for(iface);
     }
 };
 }

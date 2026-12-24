@@ -28,7 +28,7 @@
 namespace x64arm {
 namespace {
 struct Counters {
-    std::atomic<bool> enabled{}, gpu_unavailable{};
+    std::atomic<bool> enabled{}, gpu_unavailable{}, gpu_incomplete{};
     std::atomic<std::uint64_t> received{}, sent{};
     std::mutex mutex;
     std::vector<std::pair<double,double>> gpu_intervals;
@@ -88,16 +88,17 @@ void record_network_transfer(std::uint64_t received,std::uint64_t sent) noexcept
     c.received.fetch_add(received,std::memory_order_relaxed); c.sent.fetch_add(sent,std::memory_order_relaxed);
 }
 void mark_gpu_timing_unavailable() noexcept { counters().gpu_unavailable.store(true,std::memory_order_relaxed); }
+void mark_gpu_sample_incomplete() noexcept { counters().gpu_incomplete.store(true,std::memory_order_relaxed); }
 namespace { std::atomic<bool> gpu_statistics{}; std::atomic<std::uint64_t> gpu_running{}; }
 void enable_gpu_statistics() noexcept { gpu_statistics.store(true,std::memory_order_relaxed); }
 bool gpu_statistics_enabled() noexcept { return gpu_statistics.load(std::memory_order_relaxed); }
 std::uint64_t gpu_running_time() noexcept { return gpu_running.load(std::memory_order_relaxed); }
 void record_gpu_interval(double start,double end) noexcept {
-    if (!std::isfinite(start) || !std::isfinite(end) || start<=0 || end<=start) return;
+    if (!valid_gpu_interval(start,end)) return;
     if (gpu_statistics_enabled()) gpu_running.fetch_add(static_cast<std::uint64_t>((end-start)*1e7),std::memory_order_relaxed);
     if (!resource_usage_enabled()) return;
     try { auto& c=counters(); std::lock_guard lock(c.mutex); c.gpu_intervals.emplace_back(start,end); }
-    catch (...) { mark_gpu_timing_unavailable(); }
+    catch (...) { mark_gpu_sample_incomplete(); }
 }
 namespace {
 std::vector<std::pair<double,double>> take_gpu_intervals(double start,double end) {
@@ -150,7 +151,7 @@ struct ResourceUsageReporter::Impl {
         counters().guest_sample_requested.store(false,std::memory_order_relaxed);
     }
     void publish(bool initial) {
-        const auto now=host_seconds(); const auto process=process_sample(); const auto& c=counters();
+        const auto now=host_seconds(); const auto process=process_sample(); auto& c=counters();
         const auto received=c.received.load(std::memory_order_relaxed),sent=c.sent.load(std::memory_order_relaxed);
         const auto gpu=gpu_memory_stats(); const auto elapsed=initial?0:now-last_time;
         const auto intervals=initial?std::vector<std::pair<double,double>>{}:take_gpu_intervals(last_time,now);
@@ -160,8 +161,10 @@ struct ResourceUsageReporter::Impl {
         json<<",\"cpuPercent\":";
         if (elapsed>0 && process.cpu_available && last_process.cpu_available) json<<std::max(0.0,process.cpu_seconds-last_process.cpu_seconds)/elapsed*100; else json<<"null";
         json<<",\"gpuPercent\":";
-        if (elapsed>0 && !c.gpu_unavailable.load(std::memory_order_relaxed)) json<<std::clamp(gpu_busy/elapsed*100,0.0,100.0); else json<<"null";
-        json<<",\"gpuTimingAvailable\":"<<(c.gpu_unavailable.load(std::memory_order_relaxed)?"false":"true")<<",\"memoryBytes\":";
+        const bool incomplete=!initial && c.gpu_incomplete.exchange(false,std::memory_order_relaxed);
+        const bool available=!incomplete && !c.gpu_unavailable.load(std::memory_order_relaxed);
+        if (elapsed>0 && available) json<<std::clamp(gpu_busy/elapsed*100,0.0,100.0); else json<<"null";
+        json<<",\"gpuTimingAvailable\":"<<(available?"true":"false")<<",\"memoryBytes\":";
         if (process.memory_available) json<<process.memory_bytes; else json<<"null";
 #ifdef __APPLE__
         {   // 同一份每 3 秒覆寫的快照；固定欄位，不另建逐筆快取歷史。

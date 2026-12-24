@@ -4,6 +4,7 @@
 #include <string_view>
 #include <cstdlib>
 #include "x64arm/network.hpp"
+#include "socket_address.hpp"
 #include "socket_datagram_broker.hpp"
 #include "socket_multicast_options.hpp"
 #include "socket_receive_control.hpp"
@@ -22,6 +23,10 @@ inline int socket_multicast_filter_change(const NativeSocket& socket,const Multi
 struct ReceiveAncillaryOption{std::uint32_t bit{};int level{},option{};};
 inline ReceiveAncillaryOption socket_receive_option(const NativeSocket& socket,std::uint32_t level,std::uint32_t option){
     if(socket.type!=SOCK_DGRAM && socket.type!=SOCK_RAW)return {};
+    if(option==11 && socket.type==SOCK_DGRAM){
+        if(level==0 && (socket.family==AF_INET || socket.family==AF_INET6))return {suppress_loop4,0,0};
+        if(level==41 && socket.family==AF_INET6)return {suppress_loop6,0,0};
+    }
     if(level==0 && (socket.family==AF_INET || socket.family==AF_INET6)){
         if(option==19)return {1,0,0};
         // Darwin 的 IPv6 HOPLIMIT 對 v4 mapped 訊息不產生 TTL control。
@@ -44,7 +49,8 @@ inline bool socket_packet_info_option(const NativeSocket& socket,std::uint32_t l
 inline int socket_receive_option_get(const NativeSocket& socket,ReceiveAncillaryOption option,std::uint32_t& value){
     if(!option.bit){errno=ENOPROTOOPT;return -1;}
     SocketStateAccess access(socket.shared->descriptor());if(!access)return -1;std::uint32_t flags{};
-    if(!receive_options_read(socket.shared->descriptor(),flags))return -1;value=(flags&option.bit)?1U:0U;return 0;
+    if(!receive_options_read(socket.shared->descriptor(),flags))return -1;
+    value=((flags^(suppress_loop4|suppress_loop6))&option.bit)?1U:0U;return 0;
 }
 inline int socket_receive_option_set(const NativeSocket& socket,ReceiveAncillaryOption option,std::uint32_t value)try{
     if(!option.bit){errno=ENOPROTOOPT;return -1;}
@@ -55,7 +61,9 @@ inline int socket_receive_option_set(const NativeSocket& socket,ReceiveAncillary
     // 原生 metadata 一旦開啟即保留供內部收包；客體值由每筆政策控制匯出。
     // 先確認真實核心選項成功，才提交客體設定。
     if(value && option.option){const int enabled=1;if(::setsockopt(socket.descriptor,option.level,option.option,&enabled,sizeof enabled)<0)return -1;}
-    const auto bit=option.bit;flags=value?(flags|bit):(flags&~bit);
+    const auto bit=option.bit;
+    const bool set=(value!=0)!=((bit&(suppress_loop4|suppress_loop6))!=0);
+    flags=set?(flags|bit):(flags&~bit);
     return receive_options_write(socket.shared->descriptor(),flags)?0:-1;
 }catch(const std::bad_alloc&){errno=ENOMEM;return -1;}
 inline int socket_packet_info_get(const NativeSocket& socket,std::uint32_t level,std::uint32_t& value){return socket_receive_option_get(socket,socket_receive_option(socket,level,19),value);}
@@ -77,7 +85,11 @@ inline ssize_t socket_receive_guest_message(const NativeSocket& socket,msghdr& m
 // 已提交資料與原生資料使用同一個入口；TCP 的原生傳輸及 OOB 保留。
 inline ssize_t socket_receive_message(const NativeSocket& socket,msghdr& message,int flags)try{
     // 宿主呼叫一律不等待：客體的阻塞式接收由呼叫者停駐該條客體執行緒，不能讓整台虛擬機停在 recvmsg 裡。
-    if(socket.type!=SOCK_DGRAM)return ::recvmsg(socket.descriptor,&message,flags|MSG_DONTWAIT);
+    if(socket.type!=SOCK_DGRAM){
+        const auto count=::recvmsg(socket.descriptor,&message,flags|MSG_DONTWAIT);
+        finish_loopback_ack(socket,count,flags);
+        return count;
+    }
     DatagramBroker broker(socket.descriptor,socket.shared->descriptor());
     return broker.receive(message,flags);
 }catch(const std::bad_alloc&){errno=ENOMEM;return -1;}

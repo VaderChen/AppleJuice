@@ -62,8 +62,8 @@ GraphicsDraw& d3d11_draw_state(D3D11State& bridge,const std::shared_ptr<Identity
     // （連續繪製間客體工作很少時，少量份數仍會等待；DQ3 四份時同步等待約 6%，改八份吸收更深的突發）。
     D3D11DrawCache* cache=pooled;
     if(!cache){
-        context->draw_slot=(context->draw_slot+1)%d3d11_draw_cache_count();
-        auto& slot=context->draw_caches[context->draw_slot];if(!slot)slot=std::make_unique<D3D11DrawCache>();
+        context->pipeline->draw_slot=(context->pipeline->draw_slot+1)%d3d11_draw_cache_count();
+        auto& slot=context->pipeline->draw_caches[context->pipeline->draw_slot];if(!slot)slot=std::make_unique<D3D11DrawCache>();
         if(context->native)context->native->graphics_sync_until(slot->ticket);
         cache=slot.get();
     }
@@ -112,19 +112,19 @@ GraphicsDraw& d3d11_draw_state(D3D11State& bridge,const std::shared_ptr<Identity
             if(cache->shaders[stage]!=shader_pointer){target.shader=shader_pointer?object(shader_pointer).identity->shader:nullptr;cache->shaders[stage]=shader_pointer;}
             auto& raw=cache->stage_raw[stage];
             refresh(raw[0],values(d3d11_stage_slot(stage,d3d11_stage_constants),keys[1]),14,[&](auto i,auto pointer){target.constants[i]=pointer?object(pointer).identity->resource:nullptr;});
-            refresh(raw[1],values(d3d11_stage_slot(stage,d3d11_stage_resources),keys[2]),128,[&](auto i,auto pointer){target.resources[i]=view_of(pointer);});
+            refresh(raw[1],values(d3d11_stage_slot(stage,d3d11_stage_resources),keys[2]),128,[&](auto i,auto pointer){if(pointer)target.resources.edit(i)=view_of(pointer);else target.resources.clear(i);});
             refresh(raw[2],values(d3d11_stage_slot(stage,d3d11_stage_samplers),keys[3]),16,[&](auto i,auto pointer){target.samplers[i]=pointer?object(pointer).identity->sampler:nullptr;});
             refresh(raw[3],stage_uavs(stage,keys[4]),8,[&](auto i,auto pointer){target.unordered[i]=view_of(pointer);});
             target.constants[14].reset();
         }else {
             if(shader_pointer)target.shader=object(shader_pointer).identity->shader;
             for(unsigned i=0;i<14;++i)if(auto ptr=binding(context,keys[1],i))target.constants[i]=object(ptr).identity->resource;
-            for(unsigned i=0;i<128;++i)if(auto ptr=binding(context,keys[2],i))target.resources[i]=view_of(ptr);
+            for(unsigned i=0;i<128;++i)if(auto ptr=binding(context,keys[2],i))target.resources.edit(i)=view_of(ptr);
             for(unsigned i=0;i<16;++i)if(auto ptr=binding(context,keys[3],i))target.samplers[i]=object(ptr).identity->sampler;
             for(unsigned i=0;i<8;++i)if(auto ptr=binding(context,keys[4],i))target.unordered[i]=view_of(ptr);
         }
         // D3D11.1 常數緩衝範圍：位移以 16 位元組常數計，256 位元組對齊，符合 Metal 的緩衝位移要求。
-        for(unsigned i=0;i<14;++i)target.constant_offsets[i]=context->constant_first[stage][i]*16U;
+        for(unsigned i=0;i<14;++i)target.constant_offsets[i]=context->pipeline->constant_first[stage][i]*16U;
         if(shader_pointer){const auto& shader_id=object(shader_pointer).identity;
             if(shader_id->reflection && shader_id->reflection->linkage){
                 require(!context->context_type);const auto& linked=*shader_id->reflection->linkage;
@@ -133,19 +133,19 @@ GraphicsDraw& d3d11_draw_state(D3D11State& bridge,const std::shared_ptr<Identity
                 ++bridge.linkage_draws;std::vector<std::uint8_t> bytes(4096);std::map<unsigned,std::vector<std::uint8_t>> constants;unsigned used=0;
                 for(const auto& entry:linked.interfaces)for(unsigned element=0;element<entry.count;++element){
                     const auto slot=entry.slot+element;const auto instance=typed(binding(context,name+"ClassInstances",slot),Kind::ClassInstance);
-                    std::string type_name=instance->class_type;unsigned buffer=instance->class_desc[3],offset=instance->class_desc[4]*16;
-                    if(!instance->class_desc[7]){
-                        const auto found=std::find_if(linked.instances.begin(),linked.instances.end(),[&](const auto& item){return item.name==instance->class_name;});
-                        require(found!=linked.instances.end() && instance->class_desc[1]<found->count);type_name=found->type;buffer=found->buffer;offset=found->offset;
-                        put_word(bytes,slot*16+8,static_cast<std::uint32_t>(found-linked.instances.begin())+1);put_word(bytes,slot*16+12,instance->class_desc[1]);
+                    std::string type_name=instance->class_instance->type;unsigned buffer=instance->class_instance->desc[3],offset=instance->class_instance->desc[4]*16;
+                    if(!instance->class_instance->desc[7]){
+                        const auto found=std::find_if(linked.instances.begin(),linked.instances.end(),[&](const auto& item){return item.name==instance->class_instance->name;});
+                        require(found!=linked.instances.end() && instance->class_instance->desc[1]<found->count);type_name=found->type;buffer=found->buffer;offset=found->offset;
+                        put_word(bytes,slot*16+8,static_cast<std::uint32_t>(found-linked.instances.begin())+1);put_word(bytes,slot*16+12,instance->class_instance->desc[1]);
                     }
                     const auto type=std::find_if(linked.types.begin(),linked.types.end(),[&](const auto& item){return item.name==type_name;});
                     require(type!=linked.types.end() && std::find(entry.types.begin(),entry.types.end(),type->id)!=entry.types.end());
-                    if(!instance->class_desc[7])offset+=type->size*instance->class_desc[1];
+                    if(!instance->class_instance->desc[7])offset+=type->size*instance->class_instance->desc[1];
                     require(used<=61440 && type->size<=61440-used);put_word(bytes,slot*16,type->id);put_word(bytes,slot*16+4,used/16);
                     // 具名 class 已由 shader 讀取原 CB，無須先同步讀回 GPU。
                     // 舊版中繼資料與 CreateClassInstance 自訂 offset 保留 raw payload。
-                    if(!instance->class_desc[7] && linked.direct_named && cache_enabled)continue;
+                    if(!instance->class_instance->desc[7] && linked.direct_named && cache_enabled)continue;
                     bytes.resize(65536);
                     if(const auto resource=draw.stages[stage].constants[buffer]){
                         if(!constants.contains(buffer)){auto read=context->native->graphics_read(GraphicsView{resource});bridge.linkage_readback_bytes+=read.size();constants.emplace(buffer,std::move(read));}
@@ -153,20 +153,20 @@ GraphicsDraw& d3d11_draw_state(D3D11State& bridge,const std::shared_ptr<Identity
                     }
                     used+=type->size;
                 }
-                if(cache_enabled && context->linkage_constants[stage] && context->linkage_keys[stage]==bytes){
-                    ++bridge.linkage_cache_hits;draw.stages[stage].constants[14]=context->linkage_constants[stage];
+                if(cache_enabled && context->pipeline->linkage_constants[stage] && context->pipeline->linkage_keys[stage]==bytes){
+                    ++bridge.linkage_cache_hits;draw.stages[stage].constants[14]=context->pipeline->linkage_constants[stage];
                 }else {
                     // 每個 context／stage 只快取上一組 binding；不覆寫仍在 GPU 使用的 buffer。
                     auto key=bytes;bytes.resize(65536);GraphicsResourceDesc desc;desc.width=65536;desc.bind=4;
                     auto data=context->native->graphics_resource(desc);++bridge.resource_creations["ClassLinkage"];context->native->graphics_write(GraphicsView{data},bytes,65536,65536);
-                    context->linkage_keys[stage]=std::move(key);context->linkage_constants[stage]=data;draw.stages[stage].constants[14]=std::move(data);++bridge.linkage_uploads;
+                    context->pipeline->linkage_keys[stage]=std::move(key);context->pipeline->linkage_constants[stage]=data;draw.stages[stage].constants[14]=std::move(data);++bridge.linkage_uploads;
                 }
             }
         }
     }
-    draw.stages[5].statistics=context->pipeline_statistics;
+    draw.stages[5].statistics=context->pipeline->pipeline_statistics;
     if(scope!=D3D11DrawScope::Compute){
-    draw.stream_statistics=context->stream_statistics;draw.pipeline_statistics=context->pipeline_statistics;
+    draw.stream_statistics=context->pipeline->stream_statistics;draw.pipeline_statistics=context->pipeline->pipeline_statistics;
     refresh(cache->stream_raw,values(d3d11_slot_stream,stream_key),4,[&](auto i,auto pointer){draw.stream_targets[i]=pointer?object(pointer).identity->resource:nullptr;});
     if(const auto ptr=single(d3d11_slot_layout,layout_key);ptr!=cache->layout){
         const auto* layout=ptr?object(ptr).identity.get():nullptr;
@@ -176,11 +176,11 @@ GraphicsDraw& d3d11_draw_state(D3D11State& bridge,const std::shared_ptr<Identity
     }
     // 診斷：X64ARM_TRACE_D3D11_LAYOUT=1 列出沒有輸入佈局的繪製（前 400 次）與佈局物件的元素數。
     {static const bool trace_layout=std::getenv("X64ARM_TRACE_D3D11_LAYOUT")!=nullptr;static std::atomic<unsigned> traced{};
-        if(trace_layout && draw.layout.empty() && traced.fetch_add(1,std::memory_order_relaxed)<400){const auto ptr=single(d3d11_slot_layout,layout_key);std::fprintf(stderr,"[d3d11_layout] draw context=%p type=%u fixed=%d slot_pointer=%llx cached=%llx object_elements=%zu slot=%u\n",static_cast<void*>(context.get()),static_cast<unsigned>(context->context_type),fixed?1:0,static_cast<unsigned long long>(ptr),static_cast<unsigned long long>(cache->layout),ptr?object(ptr).identity->layout.size():0U,static_cast<unsigned>(context->draw_slot));}}
+        if(trace_layout && draw.layout.empty() && traced.fetch_add(1,std::memory_order_relaxed)<400){const auto ptr=single(d3d11_slot_layout,layout_key);std::fprintf(stderr,"[d3d11_layout] draw context=%p type=%u fixed=%d slot_pointer=%llx cached=%llx object_elements=%zu slot=%u\n",static_cast<void*>(context.get()),static_cast<unsigned>(context->context_type),fixed?1:0,static_cast<unsigned long long>(ptr),static_cast<unsigned long long>(cache->layout),ptr?object(ptr).identity->layout.size():0U,static_cast<unsigned>(context->pipeline->draw_slot));}}
     if(const auto ptr=single(d3d11_slot_index,index_key);ptr!=cache->index){draw.indices=ptr?object(ptr).identity->resource:nullptr;cache->index=ptr;}
     // stride／offset 存在 context，指標未變也要逐槽同步。
     refresh(cache->vertex_raw,values(d3d11_slot_vertices,vertex_key),32,[&](auto i,auto pointer){draw.vertices[i]=pointer?GraphicsVertexBuffer{object(pointer).identity->resource,0,0}:GraphicsVertexBuffer{};});
-    for(std::size_t i=0;i<cache->vertex_raw.size();++i)if(draw.vertices[i].resource){draw.vertices[i].stride=context->strides[i];draw.vertices[i].offset=context->offsets[i];}
+    for(std::size_t i=0;i<cache->vertex_raw.size();++i)if(draw.vertices[i].resource){draw.vertices[i].stride=context->pipeline->strides[i];draw.vertices[i].offset=context->pipeline->offsets[i];}
     refresh(cache->target_raw,values(d3d11_slot_targets,target_key),8,[&](auto i,auto pointer){draw.targets[i]=view_of(pointer);});
     if(const auto ptr=single(d3d11_slot_depth,depth_key);ptr!=cache->depth){draw.depth=view_of(ptr);cache->depth=ptr;}
     if(const auto ptr=single(d3d11_slot_blend,blend_key);ptr!=cache->blend){
@@ -235,7 +235,7 @@ template<class ReleaseMapping>
        (device->second.identity->protected_threads && device->second.identity->lock_address))return false;
     if(const auto& predicate=d3d11_fixed_slots(*context,d3d11_slot_predicate);!predicate.empty() && predicate.front())return false;
     // 進行中的管線統計查詢要為每次繪製分配可見度槽位（像素著色器呼叫數），走完整路徑。
-    if(!context->pipeline_queries.empty())return false;
+    if(!context->pipeline->pipeline_queries.empty())return false;
     const auto u32=[&](unsigned i){return static_cast<std::uint32_t>(arg[i]);};
     // 進行中的遮蔽查詢：只處理共用池；其他查詢要在同一提交順序補清緩衝，走完整路徑。
     Identity* query=nullptr;

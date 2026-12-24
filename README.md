@@ -68,6 +68,26 @@ Test records reflect the version and settings at the time and do not establish t
 
 [Game compatibility ↗](https://vaderchen.github.io/AppleJuice/tested/?lang=en) · [Report a game](https://github.com/VaderChen/AppleJuice/issues/new?template=game.md)
 
+<!-- benchmark:start -->
+
+## CPU benchmarks
+
+Geekbench 7 CPU scores for AppleJuice, Rosetta 2 and native ARM64 on the same Apple M4 Pro, with the same thread counts and workloads. Higher is better. Each configuration is one full run.
+
+![AppleJuice / Rosetta 2 / ARM64: 1 CPU 1,551 / 1,344 / 3,293; 2 CPU 2,647 / 2,144 / 5,395; 4 CPU 4,845 / 3,756 / 10,912](docs/images/geekbench7-scores-2026-12-24/cpu.png)
+
+### Scores by workload
+
+![1 CPU: score by workload](docs/images/geekbench7-scores-2026-12-24/workloads-1.png)
+
+![2 CPU: score by workload](docs/images/geekbench7-scores-2026-12-24/workloads-2.png)
+
+![4 CPU: score by workload](docs/images/geekbench7-scores-2026-12-24/workloads-4.png)
+
+[Interactive charts and exact scores](https://vaderchen.github.io/AppleJuice/geekbench7/?lang=en) · 2026-12-24 · Launcher 0.26.1224 build 1231
+
+<!-- benchmark:end -->
+
 ## Architecture
 
 Resident AOT translates guest code into ARM64 regions and runs them on resident workers. The native Launcher provides per-game CPU settings. Direct3D 9–12 paths have different coverage; D3D12 support is partial.

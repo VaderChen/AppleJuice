@@ -2,6 +2,7 @@
 
 #include "avi_preview.hpp"
 #include "mci_wave.hpp"
+#include "x64arm/raster_surface.hpp"
 
 namespace x64arm::mci {
 inline constexpr unsigned avi_device=520,time_frames=3,video_reverse=0x20000,video_repeat=0x10000;
@@ -29,12 +30,42 @@ struct AviDevice : DeviceControl {
     std::u16string caption;
     GuiRect source{},target{};
     bool fixed_target{};
+    bool letterbox{};
+    std::optional<std::uint32_t> border;
     std::uint32_t presentation{};
     std::uint64_t presented_frame{UINT64_MAX};
     bool paint_pending{};
     std::vector<std::uint64_t> waiters;
     Wave wave;
     std::unique_ptr<VideoPreview> clip;
+    // 自動播放與視窗要求的重繪共用取樣及實際輸出。只在縮放後留下的區域繪製邊框。
+    template<class Blit>
+    unsigned paint(std::uint64_t frame,GuiRect rect,Blit&& blit){
+        if(!clip->visual())return unsupported;
+        std::optional<GuiBitmap> bitmap;
+        try{bitmap=clip->at(static_cast<std::size_t>(frame));}
+        catch(const std::runtime_error&){return invalid_file;}
+        if(!bitmap)return invalid_file;
+        const auto raster=make_hardware_raster(bitmap->width,bitmap->height,bitmap->pixels);
+        const auto width=std::int64_t(rect[2])-rect[0],height=std::int64_t(rect[3])-rect[1];
+        const auto sw=std::int64_t(source[2])-source[0],sh=std::int64_t(source[3])-source[1];
+        if(letterbox && width>0 && height>0 && sw>0 && sh>0){
+            const auto box=rect;
+            const unsigned axis=width*sh>height*sw?0:1;
+            const auto extent=std::max<std::int64_t>(1,axis?width*sh/sw:height*sw/sh);
+            rect[axis]+=static_cast<std::int32_t>(((axis?height:width)-extent)/2);
+            rect[axis+2]=static_cast<std::int32_t>(rect[axis]+extent);
+            if(border && rect!=box){
+                RasterBlit fill;
+                fill.operation=0xf0;fill.brush.color=*border;
+                auto before=box,after=box;
+                before[axis+2]=rect[axis];after[axis]=rect[axis+2];
+                for(const auto& strip:{before,after})
+                    if(strip[axis]<strip[axis+2] && !blit(nullptr,strip,strip,fill))return hardware;
+            }
+        }
+        return blit(raster.get(),rect,source,RasterBlit{})?0U:hardware;
+    }
     std::uint64_t length()const{return clip->frames();}
     bool audible()const{return !wave.pcm.empty();}
     unsigned status_mode()const{return mode==Mode::Stopped?525U:mode==Mode::Playing?526U:529U;}

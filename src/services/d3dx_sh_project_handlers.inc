@@ -9,7 +9,7 @@
             require(texture->api10==api10 && texture->resource && !texture->offered &&
                 texture->subresource_maps.empty());
             const auto device=object(texture->device).identity;
-            const auto ctx=bridge.objects.find_fast(api10?device->context10:arg(0));
+            const auto ctx=bridge.objects.find_fast(api10?device->immediate_context:arg(0));
             require(ctx!=bridge.objects.end() && ctx->second.kind==Kind::Context);
             const auto context=ctx->second.identity;
             require(context->device==texture->device && !context->context_type);

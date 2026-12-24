@@ -1,5 +1,6 @@
 #include "socket_database.hpp"
 #include "socket_address.hpp"
+#include "network_hosts.hpp"
 #include "x64arm/shared_wake.hpp"
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -29,6 +30,17 @@ void aliases(Result& out,char* const* names){
     for(auto item=names;item && *item;++item){if(out.aliases.size()==128){out.error=10055;return;}out.aliases.emplace_back(*item);}
 }
 struct Work {Query query;std::shared_ptr<Job> job;};
+std::optional<std::string> loopback_name(const sockaddr_storage& address,std::size_t length){
+    if(address.ss_family==AF_INET && length==sizeof(sockaddr_in)){
+        sockaddr_in v4{};std::memcpy(&v4,&address,sizeof(v4));
+        return network_hosts::local_name({reinterpret_cast<const std::uint8_t*>(&v4.sin_addr),sizeof(v4.sin_addr)});
+    }
+    if(address.ss_family==AF_INET6 && length==sizeof(sockaddr_in6)){
+        sockaddr_in6 v6{};std::memcpy(&v6,&address,sizeof(v6));
+        if(!v6.sin6_scope_id)return network_hosts::local_name({v6.sin6_addr.s6_addr,sizeof(v6.sin6_addr)});
+    }
+    return {};
+}
 struct Worker {std::mutex mutex;std::condition_variable changed;std::deque<Work> queue;};
 std::shared_ptr<Worker> worker(){
     // 舊式 Winsock 非同步查詢依序執行；worker 只持有原生資料，不接觸客體記憶體。
@@ -50,9 +62,30 @@ Result lookup(const Query& query){
     }
     if(query.kind==Kind::NameInfo){
         sockaddr_storage address{};if(query.address.size()>sizeof(address)){result.error=10014;return result;}std::memcpy(&address,query.address.data(),query.address.size());
+        // 宿主反查有時會等到 DNS 逾時才讀出迴路名稱。數值查詢不碰 hosts，服務名稱仍由宿主解析。
+        if(query.number && !(query.flags&NI_NUMERICHOST)){
+            if(auto local=loopback_name(address,query.address.size())){
+                if(local->size()>=query.number){result.error=10014;return result;}
+                if(query.service_capacity){
+                    std::vector<char> service(query.service_capacity);
+                    const auto status=::getnameinfo(reinterpret_cast<const sockaddr*>(&address),static_cast<socklen_t>(query.address.size()),
+                        nullptr,0,service.data(),static_cast<socklen_t>(service.size()),query.flags&(NI_NUMERICSERV|NI_DGRAM));
+                    if(status){result.error=resolver_error(status);return result;}
+                    result.protocol=service.data();
+                }
+                result.name=std::move(*local);return result;
+            }
+        }
         std::vector<char> host(query.number),service(query.service_capacity);
         const auto status=::getnameinfo(reinterpret_cast<const sockaddr*>(&address),static_cast<socklen_t>(query.address.size()),host.empty()?nullptr:host.data(),static_cast<socklen_t>(host.size()),service.empty()?nullptr:service.data(),static_cast<socklen_t>(service.size()),query.flags);
         if(status)result.error=resolver_error(status);else{if(!host.empty())result.name=host.data();if(!service.empty())result.protocol=service.data();}return result;
+    }
+    if(query.kind==Kind::HostAddress &&
+       ((query.family==2 && query.address.size()==4) || (query.family==23 && query.address.size()==16))){
+        if(auto local=network_hosts::local_name(query.address)){
+            result.name=std::move(*local);result.addresses.push_back(query.address);
+            return result;
+        }
     }
     const std::lock_guard lock(database_mutex);
     if(query.kind==Kind::HostName || query.kind==Kind::HostAddress){

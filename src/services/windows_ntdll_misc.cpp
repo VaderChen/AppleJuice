@@ -188,7 +188,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_ntdll_misc(GuestState& stat
         return text;
     };
     try{
-        if(name=="RtlDllShutdownInProgress")return done(runtime_.exiting?1:0);
+        if(name=="RtlDllShutdownInProgress")return done(runtime_.loader_shutdown || runtime_.exiting);
         if(name.starts_with("RtlIpv4AddressToString")){
             if(!(name.find("Ex")!=name.npos)){
                 // 回傳指向結尾 NUL 的指標，供呼叫者接續寫入。

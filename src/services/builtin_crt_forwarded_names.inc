@@ -8168,6 +8168,7 @@ inline constexpr ForwardedExportName vcruntime140_exports[]{
     {"__unDName", 3},
     {"__unDNameEx", 3},
     {"__uncaught_exception", 3},
+    {"__vcrt_InitializeCriticalSectionEx", 3},
     {"_chkesp", 1},
     {"_except_handler2", 1},
     {"_except_handler3", 1},

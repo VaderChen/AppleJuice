@@ -48,6 +48,9 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstring>
+#include <stdexcept>
+#include <vector>
 
 namespace x64arm::detail {
 namespace {
@@ -162,23 +165,79 @@ std::span<const std::uint8_t> builtin_program_bytes(std::string_view program, bo
     return {};
 }
 
+namespace {
+// 內建映像的匯出名稱與序號索引。名稱直接指向執行檔內的映像，只保存排序後的檔案位移；
+// 以一般 PE 解析結果保存會把全部名稱複製成字串，每個程序多占約 1.6 MiB。
+class BuiltinExports {
+    Bytes image_;
+    std::vector<std::uint32_t> names_;    // 名稱的檔案位移，依名稱排序
+    std::vector<std::uint32_t> ordinals_; // 有實際入口（非轉送）的序號，遞增
+    std::uint32_t integer(std::size_t at,std::size_t size) const {
+        if(at>image_.size() || size>image_.size()-at)throw std::out_of_range("內建映像的匯出目錄超出範圍");
+        std::uint32_t value=0;for(std::size_t n=0;n<size;++n)value|=std::uint32_t{image_[at+n]}<<(n*8);
+        return value;
+    }
+    std::string_view name(std::uint32_t at) const {
+        const auto* text=reinterpret_cast<const char*>(image_.data()+at);
+        return {text,::strnlen(text,image_.size()-at)};
+    }
+public:
+    BuiltinExports()=default;
+    explicit BuiltinExports(Bytes image):image_(image){
+        const auto pe=integer(0x3c,4),optional=pe+24;const bool small=integer(optional,2)==0x10b;
+        const auto sections=integer(pe+6,2),table=optional+integer(pe+20,2),headers=integer(optional+60,4);
+        const auto file=[&](std::uint32_t rva)->std::uint32_t{
+            if(rva<headers)return rva;
+            for(std::uint32_t n=0;n<sections;++n){
+                const auto at=table+n*40,base=integer(at+12,4),raw=integer(at+16,4);
+                if(rva>=base && rva-base<raw)return integer(at+20,4)+(rva-base);
+            }
+            throw std::out_of_range("內建映像的匯出位址不在任何區段");
+        };
+        const auto directory=optional+(small?96U:112U);
+        if(!integer(optional+(small?92U:108U),4))return;
+        const auto start=integer(directory,4),extent=integer(directory+4,4);if(!start)return;
+        const auto header=file(start),base=integer(header+16,4),count=integer(header+20,4),named=integer(header+24,4);
+        if(count){
+            const auto targets=file(integer(header+28,4));ordinals_.reserve(count);
+            for(std::uint32_t n=0;n<count;++n){
+                const auto target=integer(targets+n*4,4);
+                if(target && !(target>=start && target-start<extent))ordinals_.push_back(base+n);
+            }
+        }
+        if(named){
+            const auto pointers=file(integer(header+32,4));names_.reserve(named);
+            for(std::uint32_t n=0;n<named;++n)names_.push_back(file(integer(pointers+n*4,4)));
+            std::sort(names_.begin(),names_.end(),[this](auto a,auto b){return name(a)<name(b);});
+        }
+        names_.shrink_to_fit();ordinals_.shrink_to_fit();
+    }
+    bool contains(std::string_view symbol) const {
+        const auto found=std::lower_bound(names_.begin(),names_.end(),symbol,[this](auto at,std::string_view value){return name(at)<value;});
+        return found!=names_.end() && name(*found)==symbol;
+    }
+    bool contains(std::uint32_t ordinal) const {return std::binary_search(ordinals_.begin(),ordinals_.end(),ordinal);}
+};
+// 一個程序只會查詢自己的架構，另一種架構的索引不必建立。
+template<bool X86> const BuiltinExports& builtin_exports(std::size_t index){
+    static const auto tables=[] {
+        std::array<BuiltinExports,images.size()> result;
+        for(std::size_t n=0;n<images.size();++n)if(const auto bytes=X86?images[n].x86:images[n].x64;!bytes.empty())result[n]=BuiltinExports{bytes};
+        return result;
+    }();
+    return tables[index];
+}
+}
 bool builtin_pe_has_export(std::string_view module, std::string_view symbol, bool x86) {
     const auto entry=find_image(module);
     if(entry==images.end() || (x86?entry->x86:entry->x64).empty())return false;
-    // 盤點直接查實際映像的 EAT，名稱與序號沿用一般 PE 的解析結果。
-    static const auto tables=[] {
-        std::array<std::array<PeInventory,2>,images.size()> result;
-        for(std::size_t i=0;i<images.size();++i){
-            if(!images[i].x86.empty())result[i][0]=inspect_pe_image(images[i].x86);
-            if(!images[i].x64.empty())result[i][1]=inspect_pe_image(images[i].x64);
-        }
-        return result;
-    }();
-    const auto& exports=tables[static_cast<std::size_t>(entry-images.begin())][x86?0:1];
-    if(!symbol.starts_with('#'))return exports.export_names.contains(std::string(symbol));
+    // 盤點直接查實際映像的 EAT，規則與一般 PE 的解析結果相同：名稱含轉送項目，序號只含有實際入口者。
+    const auto index=static_cast<std::size_t>(entry-images.begin());
+    const auto& exports=x86?builtin_exports<true>(index):builtin_exports<false>(index);
+    if(!symbol.starts_with('#'))return exports.contains(symbol);
     symbol.remove_prefix(1);
     std::uint16_t ordinal{};
     const auto [end,error]=std::from_chars(symbol.data(),symbol.data()+symbol.size(),ordinal);
-    return error==std::errc{} && end==symbol.data()+symbol.size() && exports.export_ordinals.contains(ordinal);
+    return error==std::errc{} && end==symbol.data()+symbol.size() && exports.contains(std::uint32_t{ordinal});
 }
 }

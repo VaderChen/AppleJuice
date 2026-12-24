@@ -57,6 +57,7 @@ private:
     friend struct InterpreterBridgeAccess;
     static bool fast_scalar_form(const Instruction& instruction);
     static bool execute_fast_scalar(const Instruction& instruction, GuestState& state, GuestMemory& memory);
+    static bool execute_fast_vector(const Instruction& instruction, GuestState& state, GuestMemory& memory);
     mutable DecodeCache local_cache_;
     DecodeCache* shared_cache_{};
     static void execute(const Instruction& instruction, GuestState& state, GuestMemory& memory,HostServices* services);

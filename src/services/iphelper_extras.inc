@@ -78,8 +78,17 @@ std::span<const WindowsServiceDescriptor> iphelper_extra_service_descriptors(){
         {"iphlpapi.dll","GetNetworkInformation",5,0,0,0x10},{"iphlpapi.dll","SetNetworkInformation",3,0,0,0x2},
         {"iphlpapi.dll","GetTeredoPort",1},{"iphlpapi.dll","NotifyTeredoPortChange",4,0,0,0x4},
         {"netio.sys","GetTeredoPort",1},{"netio.sys","NotifyTeredoPortChange",4,0,0,0x4},
-        {"iphlpapi.dll","NhpAllocateAndGetInterfaceInfoFromStack",5,0,0,0x14}};
+        {"iphlpapi.dll","NhpAllocateAndGetInterfaceInfoFromStack",5,0,0,0x14},
+        {"iphlpapi.dll","GetNetworkConnectivityHint",1},{"netio.sys","GetNetworkConnectivityHint",1},
+        {"iphlpapi.dll","GetNetworkConnectivityHintForInterface",2,0,0,1},{"netio.sys","GetNetworkConnectivityHintForInterface",2,0,0,1},
+        {"iphlpapi.dll","NotifyNetworkConnectivityHintChange",4,0,0,4},{"netio.sys","NotifyNetworkConnectivityHintChange",4,0,0,4}};
     return table;
+}
+namespace {
+constexpr unsigned connectivity_hint_kind=5;
+std::vector<std::uint8_t> connectivity_key(std::uint32_t index){
+    std::vector<std::uint8_t> key(4);route_put(key,0,index);return key;
+}
 }
 std::optional<std::uint32_t> WindowsServices::invoke_iphelper_extras(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;
@@ -90,6 +99,33 @@ std::optional<std::uint32_t> WindowsServices::invoke_iphelper_extras(GuestState&
     try{
         // 封包篩選 Pf*（Vista 起回 ERROR_CALL_NOT_SUPPORTED，說明見 iphelper_misc_entries.inc）須在依名稱片段比對（如 Statistics）的分支之前攔截。
         if(name.starts_with("Pf") && service.family=="iphlpapi.dll")return finish(120);
+        if(name=="GetNetworkConnectivityHint" || name=="GetNetworkConnectivityHintForInterface" || name=="NotifyNetworkConnectivityHintChange"){
+            const bool notify=name=="NotifyNetworkConnectivityHintChange";
+            const bool indexed=name=="GetNetworkConnectivityHintForInterface";
+            const auto output=arg(notify?3:indexed?1:0);
+            if(!output || (notify && !arg(0)))return finish(87);
+            if(notify){
+                memory.check(GuestAddress{arg(0)},1,Access::Execute);
+                if(!runtime_.network.external_io)throw HostCallFault("compare 不支援原生網路變更通知");
+                if(mib_notifications_.size()>=256)return finish(8);
+            }
+            auto* c=config();if(!c)return finish(232);
+            if(indexed && (!d(0) || !neighbor_interface(*c,0,d(0))))return finish(1168);
+            memory.check(GuestAddress{output},notify?unit:12,Access::Write);
+            MibNotification n;n.kind=connectivity_hint_kind;
+            if(const auto e=mib_snapshot(*c,n.kind,0,n.rows))return finish(e);
+            const auto& hint=n.rows.at(indexed?connectivity_key(d(0)):std::vector<std::uint8_t>{});
+            if(static const bool trace=std::getenv("X64ARM_TRACE_NETWORK_CONFIG")!=nullptr;trace)
+                std::fprintf(stderr,"[netcfg] pid=%d %.*s level=%u cost=%u\n",::getpid(),static_cast<int>(name.size()),name.data(),
+                    static_cast<unsigned>(hint[0]),static_cast<unsigned>(hint[4]));
+            if(!notify){memory.write(GuestAddress{output},hint);return finish(0);}
+            n.callback=arg(0);n.context=arg(1);
+            if(arg(2)&0xff)n.pending.push_back({0,hint});
+            const auto handle=next_mib_notification_++;
+            mib_notifications_.emplace(handle,std::move(n));
+            memory.store(GuestAddress{output},static_cast<std::uint8_t>(unit*8),handle);
+            return finish(0);
+        }
 #include "iphelper_tables2.inc"
 if(name=="SetIpTTL" || name=="SetIpStatistics" || name=="SetIpStatisticsEx"){
     const bool ttl_only=name=="SetIpTTL";
@@ -162,8 +198,8 @@ if(name=="SetIpTTL" || name=="SetIpStatistics" || name=="SetIpStatisticsEx"){
             const auto c=config();if(!c)return finish(232);
             const auto item=std::find_if(c->interfaces.begin(),c->interfaces.end(),[&](const auto& i){return i.index==d(0);});if(item==c->interfaces.end())return finish(87);
             std::vector<std::array<std::uint8_t,4>> dns;
-            for(const auto& address:c->dns)if(address.size()>=8 && address[0]==2){std::array<std::uint8_t,4> ip{};std::copy_n(address.begin()+4,4,ip.begin());if(std::find(dns.begin(),dns.end(),ip)==dns.end())dns.push_back(ip);}
-            bool any=false,autoconfig=true;for(const auto& a:item->addresses)if(a.bytes.size()==4){any=true;if(!(a.bytes[0]==169 && a.bytes[1]==254))autoconfig=false;}
+            for(const auto& address:adapter_dns_servers(*c,*item))if(address.size()>=8 && address[0]==2){std::array<std::uint8_t,4> ip{};std::copy_n(address.begin()+4,4,ip.begin());if(std::find(dns.begin(),dns.end(),ip)==dns.end())dns.push_back(ip);}
+            bool any=false,autoconfig=true;for(const auto& a:item->addresses)if(a.bytes.size()>=8 && a.bytes[0]==2){any=true;if(!(a.bytes[4]==169 && a.bytes[5]==254))autoconfig=false;}
             // IP_PER_ADAPTER_INFO＝AutoconfigEnabled、AutoconfigActive、CurrentDnsServer、DnsServerList（IP_ADDR_STRING：Next、IpAddress[16]、IpMask[16]、Context）。
             const unsigned entry=x86_?40:48,head=x86_?12:16;const auto extra=dns.size()>1?dns.size()-1:0;const auto size=static_cast<std::uint32_t>(head+entry+extra*entry);
             if(!arg(1) || capacity<size){memory.store(GuestAddress{arg(2)},32,size);return finish(111);}

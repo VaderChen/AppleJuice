@@ -108,6 +108,14 @@ std::array<std::uint8_t,unicast_row_size> unicast_row(const NetworkInterface& it
 std::array<std::uint8_t,16> interface_guid(const NetworkInterface& item){
     return network_interface_guid(item.name);
 }
+// 介面沒有獨立設定時，具閘道者才沿用全域 DNS。宿主缺少服務資訊則保留原回退。
+std::span<const std::vector<std::uint8_t>> adapter_dns_servers(const NetworkConfiguration& config,const NetworkInterface& item){
+    if(item.type==24 || item.status!=1)return {};
+    const auto dns=config.interface_dns.find(item.index);
+    if(dns!=config.interface_dns.end() && dns->second.configured)return dns->second.servers;
+    if(!config.metadata_available || !item.gateways.empty() || !item.ipv6_gateways.empty())return config.dns;
+    return {};
+}
 // 介面所連網路的識別（MIB_IF_ROW2.NetworkGuid）：運作中且有預設閘道的介面，由 IPv4／IPv6 閘道與 DHCP 伺服器位址穩定衍生，
 // 同一網路上的多個介面得到相同 GUID；沒有連線或沒有閘道時為全零。限制：Windows 以閘道 MAC 等網路位置資訊識別，這裡只用位址。
 std::array<std::uint8_t,16> network_guid(const NetworkInterface& item){
@@ -138,15 +146,21 @@ std::vector<std::uint8_t> interface_row(const NetworkInterface& item,bool statis
     {const auto network=network_guid(item);std::copy(network.begin(),network.end(),bytes.begin()+1168);}
     put(1192,item.speed,8);put(1200,item.speed,8);if(statistics)for(unsigned i=0;i<item.statistics.size();++i)put(1208+i*8,item.statistics[i],8);return bytes;
 }
-std::vector<std::uint8_t> socket_bytes(const sockaddr* value) {
-    if (!value) return {};
-    std::vector<std::uint8_t> result;
-    if (value->sa_family==AF_INET) {result.resize(16);result[0]=2;std::memcpy(result.data()+4,&reinterpret_cast<const sockaddr_in*>(value)->sin_addr,4);}
+// 常態收發只需要位址的固定欄位。只有對外傳回可變長度時才配置向量。
+std::array<std::uint8_t,28> socket_ip_bytes(const sockaddr* value) {
+    std::array<std::uint8_t,28> result{};
+    if (!value) return result;
+    if (value->sa_family==AF_INET) {result[0]=2;std::memcpy(result.data()+4,&reinterpret_cast<const sockaddr_in*>(value)->sin_addr,4);}
     else if (value->sa_family==AF_INET6) {
-        result.resize(28);result[0]=23;const auto* address=reinterpret_cast<const sockaddr_in6*>(value);
+        result[0]=23;const auto* address=reinterpret_cast<const sockaddr_in6*>(value);
         std::memcpy(result.data()+8,&address->sin6_addr,16);std::memcpy(result.data()+24,&address->sin6_scope_id,4);
     }
     return result;
+}
+std::vector<std::uint8_t> socket_bytes(const sockaddr* value) {
+    const auto bytes=socket_ip_bytes(value);
+    if(!bytes[0])return {};
+    return {bytes.begin(),bytes.begin()+(bytes[0]==2?16:28)};
 }
 // 宿主核心（KAME）把連結本機／介面本機範圍的 IPv6 位址的 scope 放在位址第 2～3 位元組；Windows SOCKADDR_IN6 位元組改放 sin6_scope_id。
 void clear_embedded_scope(std::vector<std::uint8_t>& bytes){
@@ -1332,7 +1346,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
                     StackDirectory dir{runtime_.network.external_io?open_network_state_directory("ip-unicast"):-1};
                     if(auto e=unicast.load(dir.fd,config,runtime_.network.external_io)){arg.return_to(state,e);return {};}
                 }
-                auto effective=config;unicast.apply(effective);
             IpInterfaceSettings settings;
             if(runtime_.network.external_io)if(auto e=settings.snapshot(open_network_state_directory("ip-interfaces"))){arg.return_to(state,e);return {};}
             MulticastTable multicast;
@@ -1350,11 +1363,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
             const auto pointer=[&](std::size_t at,std::size_t offset) {put(at,offset,unit);pointers.push_back(at);};
             const auto append=[&](std::span<const std::uint8_t> content) {const auto offset=allocate(content.size());std::copy(content.begin(),content.end(),bytes.begin()+static_cast<std::ptrdiff_t>(offset));return offset;};
             std::optional<std::size_t> previous;
-            for (const auto& item:effective.interfaces) {
-
+            // 只展開該介面的有效單播位址，不複製整份設定、DHCP 選項與路由表。
+            for (const auto& item:config.interfaces) {
+                const auto addresses=unicast.addresses_for(item);
                 std::vector<std::vector<std::uint8_t>> anycast_list;
                 unsigned enabled=0;
-                for(const auto& address:item.addresses)enabled|=address.bytes[0]==2?128u:256u;
+                for(const auto& address:addresses)enabled|=address.bytes[0]==2?128u:256u;
                 for(auto it=anycast.visible.lower_bound({item.index,{}});it!=anycast.visible.end() && it->first.first==item.index;++it){
                     const auto& addr=it->first.second;enabled|=addr[0]==2?128u:256u;
                     if(!(flags_value&2) && (!family || addr[0]==family))anycast_list.emplace_back(addr.begin(),addr.begin()+(addr[0]==2?16:28));
@@ -1369,23 +1383,35 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
                 const auto at=allocate(adapter_size);if(previous)pointer(*previous+8,at);previous=at;
                 put(at,adapter_size,4);put(at+4,item.index,4);
                 std::vector<std::uint8_t> name(item.name.begin(),item.name.end());name.push_back(0);const auto name_at=append(name);pointer(at+8+unit,name_at);
-                const auto wide_name=utf16_bytes(utf8_to_utf16(item.name)),empty=utf16_bytes(u"");const auto wide_at=append(wide_name),empty_at=append(empty);
+                const auto dns=config.interface_dns.find(item.index);
+                const auto suffix=dns!=config.interface_dns.end()?utf8_to_utf16_lossy(dns->second.suffix):std::u16string{};
+                const auto wide_name=utf16_bytes(utf8_to_utf16(item.name));const auto wide_at=append(wide_name),suffix_at=append(utf16_bytes(suffix));
                 const auto description=utf16_bytes(utf8_to_utf16(item.description.empty()?item.name:item.description));const auto description_at=append(description);
-                pointer(at+8+6*unit,empty_at);pointer(at+8+7*unit,description_at);if (!(flags_value&32))pointer(at+8+8*unit,wide_at);
+                pointer(at+8+6*unit,suffix_at);pointer(at+8+7*unit,description_at);if (!(flags_value&32))pointer(at+8+8*unit,wide_at);
                 std::copy(item.physical.begin(),item.physical.end(),bytes.begin()+static_cast<std::ptrdiff_t>(at+physical));put(at+physical+8,item.physical.size(),4);
                 put(at+physical+12,enabled|(item.multicast?0U:16U)|(item.dhcp_enabled?4U:0U),4);put(at+physical+16,settings.value(item,(family==23 || !(enabled&128u))?23:2,152,item.mtu),4);put(at+physical+20,item.type,4);put(at+physical+24,item.status,4);
                 // 有 IPv6 位址才有 IPv6 介面索引；ZoneIndices 依 SCOPE_LEVEL：介面／鏈路／子網為該介面，
                 // 管理至組織層級使用預設區域 1，全域層級為 0。
                 const bool ipv6=(enabled&256u)!=0;
                 put(at+physical+28,ipv6?item.index:0,4);
-                if(ipv6)for(unsigned level=0;level<16;++level)
-                    put(at+physical+32+level*4,settings.value(item,23,80+4*level,level && level<14?(level<=3?item.index:1u):0u),4);
+                if(ipv6){
+                    const auto* record=settings.find(item,23);
+                    for(unsigned level=0;level<16;++level)
+                        put(at+physical+32+level*4,IpInterfaceSettings::value(record,80+4*level,level && level<14?(level<=3?item.index:1u):0u),4);
+                }
                 if(enabled&128u)put(at+(x86_?168:216),settings.metric(item,2),4);
                 if(ipv6)put(at+(x86_?172:220),settings.metric(item,23),4);
                 put(at+(x86_?176:224),interface_luid(item),8);put(at+(x86_?192:248),1,4);
+                const auto guid=network_guid(item);
+                std::copy(guid.begin(),guid.end(),bytes.begin()+static_cast<std::ptrdiff_t>(at+(x86_?196:252)));
+                if(family!=23 && item.dhcp_enabled && item.dhcp_server!=std::array<std::uint8_t,4>{}){
+                    const auto field=at+(x86_?184:232),server=allocate(16);
+                    put(server,2,2);pointer(field,server);put(field+unit,16,4);
+                    std::copy(item.dhcp_server.begin(),item.dhcp_server.end(),bytes.begin()+static_cast<std::ptrdiff_t>(server+4));
+                }
                 put(at+(x86_?144:184),item.speed,8);put(at+(x86_?152:192),item.speed,8);put(at+(x86_?212:268),1,4);put(at+(x86_?216:272),item.type==131?1:0,4);
-                std::optional<std::size_t> last_unicast,last_prefix,last_dns;
-                for(const auto& address:item.addresses) {
+                std::optional<std::size_t> last_unicast,last_prefix;
+                for(const auto& address:addresses) {
                     if(family && address.bytes[0]!=family)continue;
                     if (!(flags_value&1)) {
                         const auto node=allocate(x86_?48:64);pointer(last_unicast?*last_unicast+8:at+8+2*unit,node);last_unicast=node;
@@ -1401,13 +1427,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
                         const auto socket_at=append(network_address);pointer(node+node_socket,socket_at);put(node+node_socket+unit,network_address.size(),4);put(node+node_fields,address.prefix,4);
                     }
                 }
-                if (!(flags_value&8) && item.type!=24 && item.status==1) for(const auto& address:config.dns) {
-                    if(family && address[0]!=family)continue;
-                    const auto node=allocate(x86_?24:32);pointer(last_dns?*last_dns+8:at+8+5*unit,node);last_dns=node;put(node,x86_?24:32,4);
-                    const auto socket_at=append(address);pointer(node+node_socket,socket_at);put(node+node_socket+unit,address.size(),4);
-                }
                 // WINS 與閘道節點和 DNS 節點同形：Length／Reserved、Next、SOCKET_ADDRESS。
-                const auto address_list=[&](std::size_t head,const std::vector<std::vector<std::uint8_t>>& values){
+                const auto address_list=[&](std::size_t head,std::span<const std::vector<std::uint8_t>> values){
                     std::optional<std::size_t> last;
                     for(const auto& address:values){
                         if(family && address[0]!=family)continue;
@@ -1420,6 +1441,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
                     for(const auto& ip:values){std::vector<std::uint8_t> bytes(16);bytes[0]=2;std::copy(ip.begin(),ip.end(),bytes.begin()+4);result.push_back(std::move(bytes));}
                     return result;
                 };
+                if(!(flags_value&8))address_list(at+8+5*unit,adapter_dns_servers(config,item));
                 address_list(at+8+3*unit,anycast_list);
                 address_list(at+8+4*unit,multicast_list);
                 if (flags_value&0x40) address_list(at+(x86_?160:200),ipv4_list(item.wins));

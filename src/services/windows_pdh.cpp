@@ -356,7 +356,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_pdh(GuestState& state,Guest
             const auto query=pdh_state.queries.find(arg(0));if(query==pdh_state.queries.end())return finish(pdh::invalid_handle);
             if(query->second.counters.empty())return finish(pdh::no_data);
             if(query->second.registration){release_registered_wait(query->second.registration);query->second.registration=0;}
-            if(registered_waits_.size()>=64)return finish(pdh::memory_failure);
+            if(pool_workers_full())return finish(pdh::memory_failure);
             const auto saved_error=last_error_;
             const auto worker=acquire_wait_worker(state,memory,std::max(UINT64_C(65536),runtime_.image.stack_size));
             last_error_=saved_error;if(!worker)return finish(pdh::memory_failure);

@@ -11,7 +11,20 @@
                 const auto shared=shared_gui_window(local->second.parent);
                 if(shared && shared->process!=process_id())remote_parent=local->second.parent;
             }
-            if(composition_only){++swap->frames;swap->present_ticks=runtime_.clock_ticks;}
+            const auto& area=swap->presentation;
+            const bool submit_frame=!(u32(2)&1);
+            // 可等待交換鏈依真正的 Metal 完成狀態限制在途幀數。TEST 呈現不消耗額度。
+            if(area->waitable && submit_frame && (composition_only || target_available)){
+                area->retire();
+                if(area->pending.size()>=area->latency){
+                    if(u32(2)&8)result=0x887a000aU; // DXGI_ERROR_WAS_STILL_DRAWING
+                    else {
+                        (composition_only?object(swap->device).identity->native:swap->native)->graphics_flush(true);
+                        area->retire();
+                    }
+                }
+            }
+            if(composition_only){if(submit_frame && !result){++swap->frames;swap->present_ticks=runtime_.clock_ticks;}}
             else if(!target_available)result=0x887a0001U; // 本程序已經銷毀交換鏈綁定的 HWND。
             // 顯示緩衝都在途時，呈現會在 nextDrawable 等到下一次垂直同步；Present 在全體靜止的服務邊界執行，等待期間
             // 所有客體執行緒一起停（DQ3 讀取畫面每幀約 12 ms，讀取執行緒近四成時間被凍結）。改讓呼叫端進入重試等待、
@@ -19,7 +32,7 @@
             // 協調者每 0.25 ms 輪詢等待者；單 vCPU 與依指令預算切時間片的執行要到時間片結束才重新檢查，維持原本的阻塞呈現。
             // X64ARM_PRESENT_WAIT=0 關閉。
             static const bool present_wait=[] {const auto* value=std::getenv("X64ARM_PRESENT_WAIT");return !value || std::string_view(value)!="0";}();
-            if(target_available && !d3d11_on_stream_thread && present_wait && !(u32(2)&1) && resident_execution_depth_>0 && runtime_.processor_count>1 && threads_.items.size()>1 &&
+            if(target_available && !result && !d3d11_on_stream_thread && present_wait && !(u32(2)&9) && resident_execution_depth_>0 && runtime_.processor_count>1 && threads_.items.size()>1 &&
                gui_.windows.contains(swap->window) && !swap->native->graphics_present_ready()){
                 std::erase_if(present_waits_,[&](const auto& entry){const auto waiter=threads_.items.find(entry.first);
                     return waiter==threads_.items.end() || waiter->second.status!=ThreadStatus::Waiting || waiter->second.wait.kind!=ThreadWaitKind::PresentRetry;});
@@ -27,7 +40,7 @@
                 thread.wait.deadline=runtime_.clock_ticks+340000;present_waits_[threads_.current]=swap->native;record_diagnostic("d3d11_present_wait");
                 schedule(state,memory);return std::nullopt;
             }
-            if(target_available && !(u32(2)&1)){
+            if(target_available && !result && submit_frame){
                 auto view=view_of(swap->bindings.at("Backbuffers")[0]);const auto shared_view=view;
                 const auto width=view.resource->desc.width,height=view.resource->desc.height;
                 using Rect=std::array<std::int64_t,4>;
@@ -96,6 +109,11 @@
                         {static_cast<std::uint32_t>(r[0]),static_cast<std::uint32_t>(r[1]),0},
                         {static_cast<std::uint32_t>(r[0]),static_cast<std::uint32_t>(r[1]),0,static_cast<std::uint32_t>(r[2]),static_cast<std::uint32_t>(r[3]),1});
                 }
+                if(area->cropped){
+                    const GraphicsView cropped{area->cropped,view.format,0,1,0,1};
+                    swap->native->graphics_copy(cropped,composed,{},{0,0,0,area->width,area->height,1});
+                    composed=cropped;
+                }
                 if(remote_parent){publish_remote_frame(remote_parent,*swap->native,composed);record_diagnostic("d3d11_present_remote_parent");}
                 else if(gui_.windows.contains(swap->window)){swap->native->graphics_present(composed);record_diagnostic("d3d11_present_local");}
                 else {publish_remote_frame(swap->window,*swap->native,composed);record_diagnostic("d3d11_present_remote");}
@@ -124,4 +142,14 @@
                         static_cast<unsigned long long>(bridge.graphics_draws),static_cast<unsigned long long>(bridge.draw_cache_full),static_cast<unsigned long long>(bridge.draw_cache_incremental),static_cast<unsigned long long>(bridge.destroyed_objects),static_cast<unsigned long long>(bridge.setter_front_hits),static_cast<unsigned long long>(bridge.setter_front_fallbacks),static_cast<unsigned long long>(bridge.draw_front_hits),static_cast<unsigned long long>(bridge.draw_front_fallbacks),creations.empty()?"none":creations.c_str(),producer->statistics().c_str());
                 }
                 graphics_close_after_present(swap->window,swap->frames,[&](std::uint64_t target){if(!gui_.windows.contains(target))return false;enqueue_gui_message({target,0,0,0x10});return true;});
+            }
+            if(area->waitable && submit_frame && !result){
+                auto done=(composition_only?object(swap->device).identity->native:swap->native)->graphics_fence();
+                area->pending.push_back(done);
+                queue_gpu_signal(memory,done,swap->root,[this,area](GuestMemory&){
+                    area->retire();
+                    if(area->pending.size()>=area->latency)return;
+                    if(const auto it=runtime_.wait_states.find(area->semaphore);it!=runtime_.wait_states.end())
+                        it->second.release_semaphore(1,nullptr,true);
+                },true,true);
             }

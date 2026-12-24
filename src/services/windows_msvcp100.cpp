@@ -42,6 +42,8 @@
 #include "msvcp_ios_locale_exports.hpp"
 #include "msvcp_istream_manip.hpp"
 #include "msvcp_stream_number.hpp"
+#include "msvcp_stream_insert.hpp"
+#include "msvcp_stream_lifetime.hpp"
 #include "msvcp_fstream_access.hpp"
 #include "msvcp_istream_get.hpp"
 #include "msvcp_stream_position_exports.hpp"
@@ -288,6 +290,14 @@ struct Msvcp100State {
     std::uint64_t exception_control_table{},bad_alloc_pointer{},bad_exception_pointer{};
     std::map<unsigned,std::array<std::array<std::uint64_t,16>,3>> stream_tables,file_tables;
     std::uint64_t stream_global11{},classic_locale11{};
+    // 客體建構串流時讀取的儲存格：全域語系仍是 classic 才有值。列順序同 msvcp_stream_insert::versions。
+    std::array<std::uint64_t,3> stream_classic{},stream_global_cells{};
+    void publish_stream_global(GuestMemory& memory,bool x86,unsigned row)const{
+        if(!stream_global_cells[row])return;
+        const auto current=row?runtimes[row==1].global14:stream_global11;
+        memory.store(GuestAddress{stream_global_cells[row]},x86?32:64,current==stream_classic[row]?current:0);
+    }
+    void publish_stream_globals(GuestMemory& memory,bool x86)const{for(unsigned row=0;row<3;++row)publish_stream_global(memory,x86,row);}
     // use_facet 按 CRT 及字元特化保留第一次建立的標準 facet。
     std::array<std::array<std::uint64_t,6>,5> lazy_money_punct{};
     std::array<std::array<std::uint64_t,3>,4> lazy_ctype{};
@@ -306,6 +316,34 @@ GuestAddress WindowsServices::msvcp_ctype_id(unsigned version,unsigned kind)cons
     if(version<=100)return builtin_constant_address("msvcp"+std::to_string(version)+".dll",names[kind]);
     if(version==110)return builtin_constant_address("msvcp110.dll",names[kind]);
     return GuestAddress{msvcp100_->runtimes[version==120].data14.at(names[kind])};
+}
+std::array<std::uint64_t,9> WindowsServices::msvcp_insert_facets(unsigned version,unsigned kind)const{
+    namespace insert=msvcp_stream_insert;
+    static_assert(insert::facet_fields==9);
+    const auto dll="msvcp"+std::to_string(version)+".dll";
+    const auto& runtime=msvcp100_->runtimes[version!=140];
+    const auto& tables=runtime.tables14[kind!=0];
+    const auto exported=[&](const std::string& symbol){return builtin_constant_address(dll,symbol).value;};
+    const auto id=[&](const std::string& symbol){
+        if(const auto cell=exported(symbol))return cell;
+        const auto found=version>=120?runtime.data14.find(symbol):runtime.data14.end();
+        return found==runtime.data14.end()?std::uint64_t{}:found->second;
+    };
+    const bool ushort_unit=kind==1;
+    return {msvcp_ctype_id(version,kind).value,
+            id(insert::number_symbol("?id@",kind,"2V0locale@2@A")),
+            id(insert::facet_symbol("?id@","?$numpunct@",kind,"2V0locale@2@A")),
+            exported(std::string(msvcp_ctype_lifetime::tables[kind+1])),
+            ushort_unit?tables.num_put16:tables.num_put,exported(insert::number_symbol("??_7",kind,"6B@")),
+            ushort_unit?tables.numpunct16:tables.numpunct,exported(insert::facet_symbol("??_7","?$numpunct@",kind,"6B@")),
+            ushort_unit?std::uint64_t{}:tables.numpunct_byname};
+}
+// 私有服務的家族名稱不帶版本，版面改由操作記錄的版本決定。
+static Layout operation_layout(bool x86,const Operation& op){
+    const auto version=op.stream_version;
+    return op.kind=="ios_copyfmt" || op.kind=="number_field" || op.kind=="ostream_text"?
+        Layout(x86,version>=110,op.element,version<100,version==110 || version==120,version):
+        msvcp_detail::abi(x86,op.service,op.modern,op.element);
 }
 #include "msvcp_ctype_vector_legacy.inc"
 // 由 _Getcat 與 use_facet 的首次查找共用。kind 依次代表 char、unsigned short、wchar_t。
@@ -538,7 +576,9 @@ void WindowsServices::initialize_msvcp100(GuestMemory& memory){
     // locale::classic 的常駐物件與 MSVC 相同共用 classic _Locimp 的基礎參考，不另外累加。
     m.classic_locale14=runtime_allocate(memory,{},modern.locale_size());put(m.classic_locale14+modern.locale_pointer(),m.classic14);
     m.empty_wide14=runtime_allocate(memory,{},2);
-    m.init_count14=runtime_allocate(memory,{},4);memory.store(GuestAddress{m.init_count14},32,UINT32_MAX);m.data14.emplace("?_Init_cnt@Init@ios_base@std@@0HA",m.init_count14);
+    // 計數就是 DLL 匯出的可寫資料，客體直接讀取與 _Init_cnt_func 看到同一格；初值由模組映像提供。
+    m.init_count14=builtin_constant_address(msvcp_detail::modern_dll(variant),msvcp_standard_init::narrow_count).value;
+    m.data14.emplace(std::string(msvcp_standard_init::narrow_count),m.init_count14);
     const auto classic_group=runtime_allocate(memory,std::array<std::uint8_t,1>{0});
     const auto fill_classic_facets=[&](std::uint64_t cells,std::string_view dll){
         const auto collate=runtime_allocate(memory,{},4*l.p);
@@ -943,6 +983,32 @@ void WindowsServices::initialize_msvcp100(GuestMemory& memory){
         }
     }
     for(auto& runtime:s.runtimes)for(const auto& [type_name,offset]:rtti.types)runtime.data14.emplace("??_R0"+type_name.substr(1)+"@8",rtti_image+offset);
+    {
+        // 客體的串流生命週期常式：填入 classic 全域語系儲存格、內建虛擬表、宿主慢路徑與 CRT 配置入口。
+        namespace life=msvcp_stream_lifetime;
+        const auto base=msvcp90_string::image_address(x86_);
+        const auto& exports=runtime_.builtin_images.at(base).export_names;
+        const unsigned width=x86_?4:8;
+        const auto bind=[&](std::string_view table,unsigned index,std::uint64_t target){
+            if(!target)throw std::logic_error("缺少串流生命週期常式的對應入口："+std::string(table));
+            const auto data=std::bit_cast<std::array<std::uint8_t,8>>(target);
+            memory.initialize_readonly(GuestAddress{base+exports.at(std::string(table))+index*width},std::span(data).first(width));
+        };
+        s.stream_classic={s.stream_global11,s.runtimes[1].classic14,s.runtimes[0].classic14};
+        for(unsigned row=0;row<msvcp_stream_insert::rows;++row){
+            const auto dll="msvcp"+std::to_string(msvcp_stream_insert::versions[row])+".dll";
+            s.stream_global_cells[row]=runtime_allocate(memory,{},width);
+            bind(life::fields_table,row*life::fields,s.stream_global_cells[row]);
+            bind(life::fields_table,row*life::fields+1,s.runtimes[row<2].locimp_table14);
+            for(unsigned kind=0;kind<3;++kind)
+                bind(life::fields_table,row*life::fields+2+kind,builtin_constant_address(dll,msvcp_streambuf::table_symbols[kind]).value);
+            constexpr auto count=static_cast<unsigned>(life::Host::Count);
+            for(unsigned slot=0;slot<count;++slot)bind(life::hosts_table,row*count+slot,host_service_stub(dll,life::host_symbol(slot,x86_)).value);
+        }
+        bind(life::heap_table,0,resolve("crt","malloc").value);bind(life::heap_table,1,resolve("crt","free").value);
+        bind(life::initialize_host,0,host_service_stub("x64arm.msvc","InitializeStream").value);
+        s.publish_stream_globals(memory,x86_);
+    }
 }
 void msvcp_standard_outputs::copy_initial(const Msvcp100State& state,const GuestMemory& memory,unsigned version,
                                           std::span<std::uint8_t> page){
@@ -1275,7 +1341,7 @@ std::optional<std::uint32_t> WindowsServices::finish_msvcp_callback_exception(Gu
         return resume_msvcp100(state,memory,frame.value,0);
     }
     if(op.ios){
-        const auto l=msvcp_detail::abi(x86_,op.service,op.modern,op.element);const auto at=op.ios+l.state;
+        const auto l=operation_layout(x86_,op);const auto at=op.ios+l.state;
         const bool suffix=op.callback==52;
         const bool before_sentry=(op.number_member && op.callback==80) || (op.manipulator && op.manipulator->transfer() && op.callback==80) || (op.string_field && !op.started && (op.callback==70 || op.callback==71 || op.callback==73)) || (op.string_field && op.string_field->character_field() && (op.callback==80 || op.callback==70)) || ((op.kind=="istream_ws" || op.kind=="input_prefix") && op.callback==70);
         const bool body=op.callback!=10 && op.callback!=11 && !suffix && !before_sentry;const auto flags=memory.load(GuestAddress{at},32)|(body?4U:0U);if(body)memory.store(GuestAddress{at},32,flags);
@@ -1428,6 +1494,21 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
         if(e==types.end())throw HostCallFault("串流建構型別無效");
         Operation op;op.service=service;op.kind="stream_ctor_init";op.constructing_stream=&*e;
         op.object=call(0);op.buffer=call(1);op.stream_argument=call(3)&1U;op.owns_virtual_ios=(call(3)&2U)!=0;
+        auto& shared=*msvcp100_;const auto token=shared.next++;shared.operations.emplace(token,std::move(op));
+        return resume_msvcp100(state,memory,token,0);
+    }
+    if(service.family=="x64arm.msvc" && service.symbol==msvcp_stream_insert::text_service){
+        // 客體已取得緩衝區鎖並排好整數文字，但輸出區不足；在宿主逐字元 sputc，才能承接 overflow 拋出的例外並解鎖。
+        const auto tag=static_cast<unsigned>(call(3)),ver=tag/4,kind=tag%4;
+        if(msvcp_stream_insert::row(ver)==msvcp_stream_insert::rows || kind>=msvcp_stream_insert::kinds || call(2)>msvcp_stream_insert::text_limit)
+            throw HostCallFault("串流文字輸出參數無效");
+        Operation op;op.service=service;op.kind="ostream_text";op.stream_version=ver;op.modern=true;op.element=kind?2:1;
+        op.object=call(0);op.output=call(1);op.limit=call(2);
+        const auto l=operation_layout(x86_,op);
+        const msvcp_streambuf::HostMemory mem{memory,static_cast<std::uint8_t>(8*l.p)};
+        op.ios=op.object+static_cast<std::uint64_t>(static_cast<std::int64_t>(mem.count(mem.pointer(op.object)+4)));
+        op.buffer=op.locked_buffer=mem.pointer(op.ios+l.ios_size);
+        op.lock_started=op.locked=true;
         auto& shared=*msvcp100_;const auto token=shared.next++;shared.operations.emplace(token,std::move(op));
         return resume_msvcp100(state,memory,token,0);
     }
@@ -2005,7 +2086,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
     const auto l=vc11_locale?msvcp_detail::abi(x86_,service,true,msvcp_detail::element(service)):msvcp_detail::abi(x86_,service);const auto bits=static_cast<std::uint8_t>(l.p*8);
     auto& m=s.runtimes[l.variant()];const auto* const modern_internal=msvcp_detail::modern_internal(l.variant());
     const auto name=service.symbol;const bool internal=service.family=="internal-msvcp100" || service.family=="internal-msvcp140" || service.family=="internal-msvcp120" || service.family=="internal-msvcp90";
-    if(l.modern && !m.global14)m.global14=m.classic14;
+    if(l.modern && !m.global14){m.global14=m.classic14;s.publish_stream_globals(memory,x86_);}
     const auto global=vc11_locale?s.stream_global11:l.modern?m.global14:s.global;
     const auto& tables=m.tables14[l.element==1?0:1];const auto buffer_table=l.modern?tables.buffer:l.legacy?s.buffer_table9[l.element==1?0:1]:l.element==1?s.buffer_table_narrow:s.buffer_table;
     const bool stat=service.caller_cleanup || name.starts_with("?_Getcat@") || name.starts_with("?_Getgloballocale@");
@@ -2074,7 +2155,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
         start_callbacks(state,memory,{std::move(callback)},Continuation::ReturnZeroFreeHeap,a(0));return {};
     }
     if(l.modern && method=="_Setgloballocale"){
-        m.global14=a(0);
+        m.global14=a(0);s.publish_stream_globals(memory,x86_);
         return done(0);
     }
     if(l.modern && method=="global" && name.find("@locale@")!=name.npos){
@@ -3493,9 +3574,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvcp100(GuestState& state,
 
 std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,GuestMemory& memory,std::uint64_t token,std::uint64_t value){
     auto& s=*msvcp100_;auto& op=s.operations.at(token);
-    const auto format_version=op.stream_version;
-    const auto l=(op.kind=="ios_copyfmt" || op.kind=="number_field")?Layout(x86_,format_version>=110,op.element,format_version<100,format_version==110 || format_version==120,format_version):
-        msvcp_detail::abi(x86_,op.service,op.modern,op.element);
+    const auto l=operation_layout(x86_,op);
     const auto bits=static_cast<std::uint8_t>(l.p*8);
     auto& m=s.runtimes[l.variant()];const auto* const modern_dll=msvcp_detail::modern_dll(l.variant());
     const WindowsCall call(state,memory,op.service);
@@ -3999,7 +4078,7 @@ std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,
             if(op.object==op.locale_source)op.phase=5;
             else{op.phase=3;return callback(ptr(ptr(op.object)+l.p),{op.object},42);}
         }
-        if(returned==42){op.locale_facet_owned=true;op.locale_pending=op.object;active=op.object;op.locale_facet_owned=false;op.locale_pending=0;
+        if(returned==42){op.locale_facet_owned=true;op.locale_pending=op.object;active=op.object;s.publish_stream_globals(memory,x86_);op.locale_facet_owned=false;op.locale_pending=0;
             op.phase=4;return callback(resolve("internal-msvcp140",x86_?"DFacetRetire32":"DFacetRetire64").value,{op.locale_source},43,false);
         }
         if(op.phase==4){const auto label=ptr(op.object+4*l.p+8);const auto mask=memory.load(GuestAddress{op.object+4*l.p},32)&0x3fU;
@@ -4698,6 +4777,8 @@ std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,
             if(op.kind=="ostream_buffer"){memory.store(GuestAddress{op.ios+l.width},l.stream_bits(),0);setstate(op.limit?2:4);return finish(op.object);}
             if(op.string_field && (op.string_field->method==msvcp_string_stream::Method::Insert || op.string_field->method==msvcp_string_stream::Method::Extract))
                 memory.store(GuestAddress{op.ios+l.width},l.stream_bits(),0);
+            // 算術多載的 sentry 失敗時不改變狀態；只有 put、write 與字串多載會加上 badbit。
+            if(op.kind=="ostream_text" || op.kind=="ostream_number" || op.kind=="ostream_number_facet")return finish(op.object);
             if(op.kind.starts_with("ostream_")){setstate(4);return finish(op.object);}
             if(op.kind=="getline" && op.limit)memory.store(GuestAddress{op.output},l.character_bits(),0);
             setstate(2);
@@ -4804,6 +4885,18 @@ std::optional<std::uint32_t> WindowsServices::resume_msvcp100(GuestState& state,
         return callback(target,{op.buffer,tell?op.output:op.scratch,tell?0:op.output,tell?1:op.limit,mode},1,true,l.stream_bits()==64?4U:0U);
     }
     if(op.kind.starts_with("ostream_")){
+        if(op.kind=="ostream_text"){
+            // 與 ostreambuf_iterator 相同：sputc 失敗只記錄，其餘字元仍逐一嘗試。
+            if(returned==33 && (value&l.int_mask())==l.eof())++op.copy_failures;
+            while(op.count<op.limit){
+                const auto at=op.output+op.count*l.element;
+                if(const auto n=stream_io().copy_buffered(true,at,op.limit-op.count)){op.count+=n;continue;}
+                ++op.count;return virt(3,{memory.load(GuestAddress{at},l.character_bits())},33);
+            }
+            memory.store(GuestAddress{op.ios+l.width},l.stream_bits(),0);
+            if(op.copy_failures)setstate(4);
+            return finish(op.object);
+        }
         if(op.kind=="ostream_buffer"){
             // MSVC operator<<(basic_streambuf*)：先 sgetc，之後每次 snextc，逐字元交給 rdbuf()->sputc；來源讀到 eof 或寫入失敗即停。
             // 一個字元都沒複製設 failbit，寫入失敗加 badbit，結束時清 width。op.phase：20 取第一字元、21 取下一字元、22 寫出 op.output。

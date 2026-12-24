@@ -1,4 +1,5 @@
 #include "x64arm/startup_profile.hpp"
+#include "x64arm/memory_limit.hpp"
 #include "engine_bundle.hpp"
 #include "apflg_probe.hpp"
 #include "../platform/host_file_limit.hpp"
@@ -75,7 +76,7 @@ void usage() {
         "背景編譯：X64ARM_JIT_COMPILER_WORKERS=0..8（0 同步；即時與離線編譯預設 2）。\n"
         "共用選項：--max-instructions <步數>（正常 resident AOT 預設無上限，其他模式預設 10000000）、--dump-jit <目錄>\n"
         "GPU 記憶體：--gpu-memory-mib <MiB>（至少 16，至多宿主實體記憶體的 50%；預設 256，按需配置）\n"
-        "PE 記憶體：--memory-limit-mib <64..8192>（預設 1024，只按實際配置提交）\n"
+        "PE 記憶體：--memory-limit-mib <64..65536>（預設 1024，只按實際配置提交）\n"
         "raw 選項：--stack-address <地址>、--stack-size <bytes>\n"
         "PE GUI：--gui headless|native；native 可搭配 --gui-snapshot <PNG路徑>。compare 僅使用 headless。\n"
         "PE 時鐘：--clock host|virtual；run-pe 預設 host，以宿主硬體時鐘計時；virtual 依指令數推進，供可重現測試使用。\n"
@@ -432,6 +433,7 @@ ExecutionResult execute_module(GuestState& state,GuestMemory& memory,RunOptions 
     if(!std::getenv("X64ARM_JIT_COMPILER_WORKERS"))::setenv("X64ARM_JIT_COMPILER_WORKERS",std::to_string(workers).c_str(),1);
     default_memory_cache_budget();
     diagnostics<<"aot_compiler_workers="<<(std::getenv("X64ARM_AOT_BACKGROUND_COMPILE")?std::getenv("X64ARM_AOT_BACKGROUND_COMPILE"):std::getenv("X64ARM_JIT_COMPILER_WORKERS"))<<'\n';
+    if(!dump.empty())AotEngine::enable_dump();
     AotEngine engine;ExecutionResult result;std::uint64_t completed=0;
     const auto* setting=std::getenv("X64ARM_AOT_PERSISTENT");
     const bool persistent=!source.empty() && setting && std::string_view(setting)=="1";
@@ -578,7 +580,8 @@ int main(int argc, char** argv) {
         if(command=="run-pe" && !std::getenv("X64ARM_RESIDENT_PREEMPT_SLOT"))::setenv("X64ARM_RESIDENT_PREEMPT_SLOT","1",1);
 #if defined(__APPLE__)
         // 每個客體程式使用自己的宿主系統快取（Metal 著色器快取）與著色器翻譯快取區段；須早於預載執行緒與 Metal 裝置。
-        if(command=="run-pe" && argc>=3)scope_host_caches_to_application(argv[2]);
+        // 離線預編譯與實際執行必須使用同一應用程式的快取範圍，包含主程式相鄰的 DLL。
+        if((command=="run-pe" || command=="precompile-pe") && argc>=3)scope_host_caches_to_application(argv[2]);
         if(command=="run-pe" && argc>=3)watch_performance_hud(argv[2]);
         if(command=="run-pe"){startup_profile::Scope measurement("startup","resource_preload",true);preload_generated_resources_async();}
 #endif
@@ -628,6 +631,8 @@ int main(int argc, char** argv) {
             return 0;
         }
         if(command=="precompile-pe"){
+            // 正常執行時會依宿主容量設定預算，離線政策也須在首次取得產碼身分前套用相同預設。
+            default_memory_cache_budget();
             std::signal(SIGTERM,[](int){analysis_cancelled=1;});
             std::signal(SIGINT,[](int){analysis_cancelled=1;});
             if(argc<3)throw std::invalid_argument("precompile-pe <EXE或DLL> [--scan-dlls adjacent] [--profile <熱點報告>] [--ordering host] [--image-base <位址>]");
@@ -860,7 +865,7 @@ int main(int argc, char** argv) {
                 gpu_memory_mib=static_cast<std::size_t>(mib);
             }
             else if(option=="--memory-limit-mib") {
-                const auto mib=number(value);if(mib<64 || mib>8192)throw std::invalid_argument("--memory-limit-mib 必須介於 64 與 8192");
+                const auto mib=number(value);if(mib<64 || mib>maximum_memory_limit/1024/1024)throw std::invalid_argument("--memory-limit-mib 必須介於 64 與 "+std::to_string(maximum_memory_limit/1024/1024));
                 pe_options.memory_limit=static_cast<std::size_t>(mib)*1024*1024;
             }
             else if (option == "--stack-address") config.stack_address = GuestAddress{number(value)};
@@ -977,6 +982,8 @@ int main(int argc, char** argv) {
             if(process_image_source || embedded)pe_options.guest_image_path=utf8_to_utf16(argv[2]);
             else pe_options.executable_path=argv[2];
             pe_options.primary_token_descriptor=process_token_descriptor;
+            pe_options.mapping_session=process_session;
+            pe_options.mapping_session_descriptor=process_session_descriptor;
             pe_options.defer_imports=startup_suspended || pe_options.no_initial_thread;
             // 與 execute() 共用後端選擇；x86 載入器仍維持原 CFG 入口。
             pe_options.resident_translation=jit && !comparison && !inspection;
@@ -984,7 +991,6 @@ int main(int argc, char** argv) {
                 run.max_instructions=UINT64_MAX;
             auto program = load_pe(bytes, pe_options);
             release_source();
-            if(!process_session.empty())program.services.set_mapping_session(process_session,process_session_descriptor);
             *diagnostics<<"cfg_guard fast_path="<<program.services.uses_guard_fast_path()<<'\n';
             if (program.memory.execution_mode() == ExecutionMode::X86) run.sentinel = GuestAddress{0x7ffffff0};
             program.services.set_processor_count(program.memory,processor_count);

@@ -44,8 +44,8 @@ inline std::vector<std::uint32_t> spirv_lane_shuffle(std::span<const std::uint32
         };
         switch(op){
         case spv::OpDecorate:if(length==4 && w[2]==spv::DecorationBuiltIn && w[3]==spv::BuiltInSubgroupLocalInvocationId)lane_variables.insert(w[1]);break;
-        case spv::OpTypeInt:if(length==4 && w[2]==32){ints.insert(w[1]);scalars.insert(w[1]);if(!w[3] && !uint_type)uint_type=w[1];}break;
-        case spv::OpTypeFloat:if(length>=3 && w[2]==32)scalars.insert(w[1]);break;
+        case spv::OpTypeInt:if(length==4 && w[2]==32){ints.insert(w[1]);scalars.insert(w[1]);if(!w[3] && !uint_type)uint_type=w[1];}else if(length==4 && w[2]==16)scalars.insert(w[1]);break;
+        case spv::OpTypeFloat:if(length>=3 && (w[2]==32 || w[2]==16))scalars.insert(w[1]);break;
         case spv::OpTypeBool:if(!bool_type)bool_type=w[1];break;
         case spv::OpConstant:if(length==4 && ints.count(w[1])){Lanes value;value.fill(w[3]);lanes[w[2]]=value;}break;
         case spv::OpConstantNull:if(length==3 && ints.count(w[1]))lanes[w[2]]={};break;

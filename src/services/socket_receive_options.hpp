@@ -10,7 +10,10 @@ namespace x64arm::socket_detail {
 // SocketStateAccess；封包內另存接受時的選項，之後切換不改寫已提交資料。
 inline constexpr off_t receive_options_offset=256;
 inline constexpr int receive_policy_control=0x58415250;
-inline constexpr std::uint32_t receive_ecn4=0x40,receive_ecn6=0x80,receive_options_mask=0xff;
+inline constexpr std::uint32_t receive_ecn4=0x40,receive_ecn6=0x80;
+// 舊的全零紀錄及新 socket 都預設允許本機多播，故只記錄明確停用的協定。
+inline constexpr std::uint32_t suppress_loop4=0x100,suppress_loop6=0x200;
+inline constexpr std::uint32_t receive_options_mask=0xff|suppress_loop4|suppress_loop6;
 inline bool receive_options_read(int fd,std::uint32_t& flags){
     std::array<std::uint32_t,8> record{};ssize_t count;
     do{count=::pread(fd,record.data(),sizeof record,receive_options_offset);}while(count<0 && errno==EINTR);

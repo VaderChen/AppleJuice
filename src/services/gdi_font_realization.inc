@@ -18,7 +18,7 @@ if(resource=="GetFontRealizationInfo" || resource=="GdiRealizationInfo"){
     auto found=std::find_if(gui_.realized_fonts.begin(),gui_.realized_fonts.end(),[&](const auto& item){return same_face(item.face);});
     if(found==gui_.realized_fonts.end()){
         if(gui_.realized_fonts.size()>=4096){last_error_=8;return finish(0);}
-        gui_.realized_fonts.push_back({*face,{},false});found=std::prev(gui_.realized_fonts.end());++gui_.font_cache_number;
+        gui_.realized_fonts.push_back({*face,{}});found=std::prev(gui_.realized_fonts.end());++gui_.font_cache_number;
     }
     const auto id=static_cast<std::uint32_t>(found-gui_.realized_fonts.begin()+1);const auto base=arg(1)+(legacy?0U:4U);
     memory.store(GuestAddress{base},32,3);memory.store(GuestAddress{base+4},32,gui_.font_cache_number);memory.store(GuestAddress{base+8},32,id);
@@ -30,29 +30,30 @@ if(resource=="GetFontFileInfo" || resource=="GetFontFileData"){
     const auto id=static_cast<std::uint32_t>(arg(0));
     if(!id || id>gui_.realized_fonts.size() || static_cast<std::uint32_t>(arg(1))){last_error_=87;return finish(0);}
     auto& realized=gui_.realized_fonts[id-1];
-    if(!realized.loaded){realized.file=native_font_file(realized.face);realized.loaded=true;}
-    if(realized.file.empty()){last_error_=13;return finish(0);}
+    if(!realized.file)realized.file=native_font_file(realized.face);
+    const auto& contents=*realized.file;
+    if(contents.empty()){last_error_=13;return finish(0);}
     if(resource=="GetFontFileData"){
         if(native_entry && !arg(2)){last_error_=87;return finish(0);}
         const auto offset=native_entry?memory.load(GuestAddress{arg(2)},64):arg(2);
         const auto count=native_entry?arg(4):static_cast<std::uint32_t>(arg(4));
-        if(offset>realized.file.size() || count>realized.file.size()-offset || (count && !arg(3))){last_error_=87;return finish(0);}
+        if(offset>contents.size() || count>contents.size()-offset || (count && !arg(3))){last_error_=87;return finish(0);}
         if(count){
             memory.check(GuestAddress{arg(3)},count,Access::Write);
-            memory.write(GuestAddress{arg(3)},std::span<const std::uint8_t>(realized.file).subspan(static_cast<std::size_t>(offset),count));
+            memory.write(GuestAddress{arg(3)},std::span<const std::uint8_t>(contents).subspan(static_cast<std::size_t>(offset),count));
         }
         return finish(1);
     }
     // font_fileinfo：{FILETIME 寫入時間, LARGE_INTEGER 大小, WCHAR 路徑[]}；needed 為 SIZE_T。
     auto file_name=realized.face.postscript_name.empty()?realized.face.family:realized.face.postscript_name;
     for(auto& c:file_name)if(c==u'\\' || c==u'/' || c==u':' || c==u'*' || c==u'?' || c==u'"' || c==u'<' || c==u'>' || c==u'|')c=u'_';
-    const bool cff=realized.file.size()>=4 && realized.file[0]=='O' && realized.file[1]=='T' && realized.file[2]=='T' && realized.file[3]=='O';
+    const bool cff=contents.size()>=4 && contents[0]=='O' && contents[1]=='T' && contents[2]=='T' && contents[3]=='O';
     const auto path=u"C:\\Windows\\Fonts\\"+file_name+(cff?u".otf":u".ttf");
     const std::uint64_t needed=16+(path.size()+1)*2;
     if(arg(4)){memory.check(GuestAddress{arg(4)},x86_?4:8,Access::Write);memory.store(GuestAddress{arg(4)},x86_?32:64,needed);}
     if(!arg(2) || arg(3)<needed){last_error_=122;return finish(0);}
     memory.check(GuestAddress{arg(2)},needed,Access::Write);
-    memory.store(GuestAddress{arg(2)},64,0);memory.store(GuestAddress{arg(2)+8},64,realized.file.size());
+    memory.store(GuestAddress{arg(2)},64,0);memory.store(GuestAddress{arg(2)+8},64,contents.size());
     memory.write(GuestAddress{arg(2)+16},utf16_bytes(path));return finish(1);
 }
 if(resource=="GetFontResourceInfoW" || resource=="GetFontResourceInfoInternalW"){
@@ -66,7 +67,7 @@ if(resource=="GetFontResourceInfoW" || resource=="GetFontResourceInfoInternalW")
     const auto reference=scalable_font::reference(*file.bytes);
     const auto target=reference?scalable_font::open_target(filesystem_,*reference):file;
     if(target.error){last_error_=target.error;return finish(0);}
-    const auto faces=native_load_font_faces(*target.bytes);if(faces.empty()){last_error_=13;return finish(0);}
+    const auto faces=native_load_font_faces(native_font_bytes(target.bytes));if(faces.empty()){last_error_=13;return finish(0);}
     std::vector<std::uint8_t> out;
     const auto dword=[&](std::uint32_t value){out.resize(4);for(unsigned i=0;i<4;++i)out[i]=static_cast<std::uint8_t>(value>>(8*i));};
     if(type==0)dword(static_cast<std::uint32_t>(faces.size()));

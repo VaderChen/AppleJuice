@@ -60,6 +60,8 @@ inline const auto& entries(){
                         if(m==Method::Default || m==Method::Copy || m==Method::Widen || m==Method::Narrow)
                             routine="typed_ios"+std::to_string(dll.version)+"_"+std::to_string(k)+
                                 (m==Method::Default?"_construct":m==Method::Copy?"_copy":m==Method::Widen?"_widen":"_narrow");
+                        else if(dll.version>=110 && (m==Method::Init || m==Method::Destroy))
+                            routine="typed_ios"+std::to_string(dll.version)+"_"+std::to_string(k)+(m==Method::Init?"_init":"_destroy");
                         out.push_back({dll.name,name(m,k,win32),std::move(routine),m,k,args+unsigned(!win32),win32});
                     }
                 }

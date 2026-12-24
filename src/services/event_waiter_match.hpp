@@ -32,10 +32,15 @@ inline bool matches_event_handle(const auto& objects,const WaitObject& target,st
     const auto other=objects.find(handle);
     return other!=objects.end() && same_event_object(&target,target_handle,handle,&other->second);
 }
-inline bool matches_semaphore_handle(const auto& objects,const WaitObject& target,std::uint64_t target_handle,std::uint64_t handle) {
-    if(handle==target_handle)return true;
-    if(!target.identity)return false;
-    const auto other=objects.find(handle);
-    return other!=objects.end() && other->second.identity==target.identity;
+// 同一次等待者掃描期間，控制代碼表由協調者或映射讀鎖保護。每次通知重查參照數，
+// 只有多個控制代碼共用同一狀態時才需逐一查表。不可跨越複製或關閉控制代碼沿用結果。
+inline auto semaphore_waiter_matcher(const WaitObjectTable& objects,const WaitObject& target,std::uint64_t target_handle) {
+    const auto identity=target.identity && objects.identity_references(target.identity)!=1 ? target.identity : 0;
+    return [&objects,target_handle,identity](std::uint64_t handle){
+        if(handle==target_handle)return true;
+        if(!identity)return false;
+        const auto other=objects.find(handle);
+        return other!=objects.end() && other->second.identity==identity;
+    };
 }
 }

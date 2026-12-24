@@ -5,14 +5,28 @@
 #include "x64arm/startup_profile.hpp"
 #include <algorithm>
 #include <array>
+#include <type_traits>
 #include <atomic>
 #include <string_view>
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
 #include <set>
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <sys/mman.h>
+#endif
 
 namespace x64arm {
+#if defined(__APPLE__) && defined(__aarch64__)
+void* detail::allocate_pe_table_pages(std::size_t bytes){
+    auto* p=::mmap(nullptr,bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
+    if(p==MAP_FAILED)throw std::bad_alloc();
+    return p;
+}
+void detail::release_pe_table_pages(void* p,std::size_t bytes) noexcept {
+    ::munmap(p,bytes);
+}
+#endif
 namespace {
 std::uint64_t checked_add(std::uint64_t base, std::uint64_t offset) {
     if (offset > UINT64_MAX - base) throw HostCallFault("unwind 地址溢位");
@@ -249,8 +263,17 @@ void validate_unwind_impl(const Memory& memory, const RuntimeImage& image) {
         const auto header=memory.load(GuestAddress{rva(image,unwind,1)},8);
         return ((header&7)==1 || (header&7)==2) && !((header&32) && (header&24));
     };
+    // 只在本次不可變映像的驗證期間重用完整 RVA。相同 xdata 可對應大量
+    // 不同函式。帶 epilog 的記錄仍須按各自長度驗證，鏈結仍須重走父層。
+    // 可變的 GuestMemory 一律讀取目前內容。
+    constexpr bool immutable=std::is_same_v<Memory,ImageMemoryView>;
+    std::array<std::uint32_t,immutable?1024:1> verified{};
     for (const auto& function : image.functions) {
         if(function.begin>=function.end)continue;
+        const auto slot=(function.unwind>>2)%verified.size();
+        if constexpr(immutable){
+            if(function.unwind && verified[slot]==function.unwind)continue;
+        }
         auto current = function;std::array<std::uint32_t,32> visited{};std::size_t depth=0;
         for (;;) {
             if(depth==visited.size() || std::find(visited.begin(),visited.begin()+depth,current.unwind)!=visited.begin()+depth)throw HostCallFault("chained unwind 循環或過深");
@@ -264,7 +287,12 @@ void validate_unwind_impl(const Memory& memory, const RuntimeImage& image) {
             for(const auto distance:info.epilogs)
                 if(info.prolog>length || distance<info.epilog_size || distance>length-info.prolog)
                     throw HostCallFault("unwind v2 epilog 超出函式範圍");
-            if (!(info.flags & 4)) break;
+            if (!(info.flags & 4)) {
+                if constexpr(immutable){
+                    if(depth==1 && info.epilogs.empty())verified[slot]=function.unwind;
+                }
+                break;
+            }
             const auto linked = chain(memory, image, info.tail);
             if(!unpacked(linked.unwind))break;
             const auto parent = parse(memory, image, linked.unwind, false);

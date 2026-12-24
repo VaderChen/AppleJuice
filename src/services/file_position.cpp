@@ -1,3 +1,4 @@
+#include "shared_file_lock.hpp"
 #include "x64arm/file_position.hpp"
 #include "x64arm/host_services.hpp"
 #include "x64arm/readonly_files.hpp"
@@ -41,7 +42,7 @@ struct PositionLock {
     std::unique_lock<std::recursive_mutex> local;
     explicit PositionLock(std::shared_ptr<SharedFilePosition> value):storage(std::move(value)),local(storage->mutex){
 #if !defined(_WIN32)
-        if(!storage->depth)while(::flock(storage->descriptor,LOCK_EX)<0)if(errno!=EINTR)throw HostCallFault("無法鎖定共用檔案游標");
+        if(!storage->depth)if(!detail::lock_shared_file(storage->descriptor,LOCK_EX))throw HostCallFault("無法鎖定共用檔案游標");
 #endif
         ++storage->depth;
     }

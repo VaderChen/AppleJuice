@@ -19,6 +19,7 @@
 #include "x64arm/resource_cache.hpp"
 #include "x64arm/startup_profile.hpp"
 #include "x64arm/pe_loader.hpp"
+#include "../loader/pe_mapping.hpp"
 #include "windows_loader_lock.hpp"
 #include "guest_counted_string.hpp"
 #ifdef X64ARM_HOST_SERVICES_TRANSLATION_IMAGE
@@ -55,6 +56,8 @@
 #include "x64arm/windows_sdk_modules.hpp"
 #include "x64arm/retained_capacity.hpp"
 #include <algorithm>
+#include <iterator>
+#include <span>
 #include <bit>
 #include <charconv>
 #include <sstream>
@@ -243,7 +246,7 @@ std::span<const WritableExport> builtin_writable_exports(std::string_view module
             append(family,modern_ushort);
         }
         for(auto dll:{"msvcp120.dll","msvcp140.dll"}){
-            for(auto counter:{msvcp_standard_outputs::wide_count,msvcp_standard_outputs::ushort_count})
+            for(auto counter:{msvcp_standard_init::narrow_count,msvcp_standard_outputs::wide_count,msvcp_standard_outputs::ushort_count})
                 result[dll].push_back({counter,counter,UINT32_MAX});
         }
         for(auto dll:msvcp_standard_outputs::modules){
@@ -300,6 +303,8 @@ const auto& builtin_layouts(){
     static const auto bases=[] {
         const auto& catalog=detail::builtin_export_catalog();
         std::set<std::string> names{"kernel32.dll","wsock32.dll","riched20.dll","riched32.dll"};
+        // 保留原有位址槽，轉向開關不應改變後續 DLL 的映像基址。
+        names.emplace(detail::xaudio_redist);
         names.emplace(msvcp_locale_ids::satellite);
         for(const auto name:modern_crt_libraries)names.emplace(name);
         for(const auto name:legacy_crt_libraries)names.emplace(name);
@@ -313,8 +318,20 @@ const auto& builtin_layouts(){
         std::map<std::string,BuiltinLayout> result;std::size_t next=0;
         const auto align=[](std::size_t value){return (value+4095)&~std::size_t{4095};};
         for(const auto& name:names){
-            std::set<std::string> symbols;
-            const auto add=[&](std::string_view family){if(const auto found=catalog.find(family);found!=catalog.end())symbols.insert(found->second.begin(),found->second.end());};
+            // 一般 DLL 直接借用已排序的目錄。只有真正跨家族時才需要合併名稱。
+            std::span<const std::string_view> symbols;
+            std::vector<std::string_view> merged;
+            const auto add=[&](std::string_view family){
+                const auto found=catalog.find(family);
+                if(found==catalog.end() || found->second.empty())return;
+                const auto& extra=found->second;
+                if(symbols.empty()){symbols=extra;return;}
+                std::vector<std::string_view> next_symbols;
+                next_symbols.reserve(symbols.size()+extra.size());
+                std::ranges::set_union(symbols,extra,std::back_inserter(next_symbols));
+                merged=std::move(next_symbols);
+                symbols=merged;
+            };
             const auto provider=detail::builtin_provider_family(windows_api_set_host(name));
             add(provider);
             const auto common=symbols.size();
@@ -882,6 +899,7 @@ bool WindowsServices::builtin_pe_export(std::string_view module, std::string_vie
     return false;
 }
 bool WindowsServices::builtin_module(std::string_view name) const {
+    name=detail::builtin_module_redirect(name);
     if(!detail::builtin_arch_supported(name,x86_))return false;
     if(!detail::builtin_pe_bytes(name,x86_).empty())return true;
     if(name=="riched20.dll" || name=="riched32.dll" || name==msvcp_locale_ids::satellite)return true;
@@ -1166,10 +1184,11 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
         const bool unavailable=source.error==5 && !source.access_denied;
         if(source.error!=2 && source.error!=3 && !unavailable)throw ModuleError(source.error,"無法讀取 app-local 模組："+name);
     }
-    // 遊戲隨附的 XAudio2 可再散布版（常以完整路徑或延遲匯入載入）改由內建實作承接：混音在宿主執行，不占客體 vCPU。
-    // API 與 xaudio2_9.dll 相同。X64ARM_BUILTIN_XAUDIO_REDIST=0 改回載入遊戲自帶的 DLL。
-    static const bool builtin_xaudio_redist=[] {const auto* value=std::getenv("X64ARM_BUILTIN_XAUDIO_REDIST");return !value || std::string_view(value)!="0";}();
-    if(builtin_xaudio_redist && name=="xaudio2_9redist.dll"){const auto base=load_module(memory,u"xaudio2_9.dll",flags,created,{},state);runtime_.modules.emplace(name,base);return base;}
+    if(const auto host=detail::builtin_module_redirect(name);host!=name){
+        const auto base=load_module(memory,utf8_to_utf16(host),flags,created,{},state);
+        runtime_.modules.emplace(name,base);
+        return base;
+    }
     const bool system_driver=name.ends_with(".sys");
     const bool system_request=bare || key=="c:\\windows\\system32\\"+name ||
         (system_driver && key=="c:\\windows\\system32\\drivers\\"+name) ||
@@ -1238,7 +1257,7 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
         if(const auto common=catalog.find(provider);slot->second.distinct_exports && common!=catalog.end()){
             for(auto it=targets.begin();it!=targets.end();){
                 const auto& symbol=it->first;
-                if(!symbol.starts_with('#') && common->second.contains(symbol) && resolve_service(provider,symbol,false).value==it->second){
+                if(!symbol.starts_with('#') && std::ranges::binary_search(common->second,std::string_view{symbol}) && resolve_service(provider,symbol,false).value==it->second){
                     forwarded_exports.emplace(symbol,std::string(provider)+"."+symbol);
                     it=targets.erase(it);
                 }else ++it;
@@ -1305,6 +1324,9 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
             for(unsigned byte=0;byte<(x86_?4U:8U);++byte)
                 headers.bytes[headers.writable+i*8+byte]=static_cast<std::uint8_t>(value>>(byte*8));
         }
+        // 共用另一模組虛擬表與資料的 C++ 執行階段，物件會直接指向提供者的頁面；提供者必須一併映射。
+        if(const auto owner=msvcp_streambuf::table_provider(name);owner!=name)
+            load_module(memory,u"C:\\Windows\\System32\\"+utf8_to_utf16(owner),0,created,{},state);
         if(headers.bytes.size()>capacity)throw ModuleError(8,"內建模組超過配置容量："+name+" size="+std::to_string(headers.bytes.size())+" capacity="+std::to_string(capacity));
         if(!memory.range_available(GuestAddress{base},headers.bytes.size()))throw ModuleError(8,"內建模組固定範圍已占用："+name);
         RuntimeImage image;image.base=base;image.size=headers.bytes.size();
@@ -1423,6 +1445,7 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
         if(!allowed)throw ModuleError(577,"DLL 不符合程序簽章政策："+signature.reason);
     }
     ParsedPeImage parsed;
+    detail::PeLoadLayout layout;
     try {
         const auto select_base=[&](GuestAddress preferred,std::uint32_t size,PeArchitecture architecture){
             if(!resource_only && (architecture==PeArchitecture::X86)!=x86_)throw ModuleError(193,"DLL 與程序架構不一致");
@@ -1436,31 +1459,35 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
             if(!selected)throw ModuleError(8,"沒有 DLL 映射位址");
             return GuestAddress{selected};
         };
-        parsed=parse_pe_image(bytes,{},true,memory.limit(),resource_only,select_base,kernel_image_load_);
+        parsed=detail::prepare_pe_load(layout,bytes,{},true,memory.limit(),resource_only,select_base,kernel_image_load_);
     }catch(const std::invalid_argument& error){throw ModuleError(193,error.what());}
     const auto base=parsed.metadata.loaded_base.value;
-    RuntimeModule module;module.image=parsed.runtime;module.image.path=guest;module.name=name;module.loading=true;
+    RuntimeModule module;module.image=std::move(parsed.runtime);module.image.path=guest;module.name=name;module.loading=true;
 #ifdef X64ARM_HOST_SERVICES_TRANSLATION_IMAGE
     if(!resource_only && !source.source.empty())module.translation=TranslationImage{
         source.source,image_identity(source.source,bytes),parsed.metadata.loaded_base,
         parsed.metadata.preferred_base,parsed.metadata.image_size};
 #endif
-    // 檔案原始位元組只用到解析與身分核對；相依 DLL 載入前歸還本次讀取額度。
-    source.bytes.reset();
+    // 映射未改寫的區段時仍須讀取原始快照。若全部區段都已獨立，先歸還讀取額度。
+    if(layout.size()==parsed.mappings.size())source.bytes.reset();
     if(resource_only) {
-        map_pe_image(memory,parsed);
-        for(const auto& region:parsed.mappings)module.mappings.emplace_back(base+region.rva,region.bytes.size());
+        detail::map_pe_module(memory,parsed.metadata,layout,nullptr);
+        for(const auto& region:layout)module.mappings.emplace_back(base+region.rva,region.size);
         const auto handle=base|((flags&0x20)?UINT64_C(2):UINT64_C(1));module.loading=false;
         try {runtime_.resource_modules.emplace(handle,std::move(module));created.push_back(handle);}
-        catch(...) {for(const auto& region:parsed.mappings)memory.unmap(GuestAddress{base+region.rva});runtime_.resource_modules.erase(handle);throw;}
+        catch(...) {for(const auto& region:layout)memory.unmap(GuestAddress{base+region.rva});runtime_.resource_modules.erase(handle);throw;}
         runtime_.next_module_base=std::max(runtime_.next_module_base,(base+parsed.metadata.image_size+65535)&~UINT64_C(65535));
         module_event(runtime_.module_events,"resource_load="+utf16_to_utf8(guest));return handle;
     }
     try {
-        map_pe_image(memory,parsed);
-        install_guard(memory,parsed.runtime);
-        for(const auto& region:parsed.mappings)module.mappings.emplace_back(base+region.rva,region.bytes.size());
+        detail::map_pe_module(memory,parsed.metadata,layout,mappings_.get(),&module.image);
+        install_guard(memory,module.image);
+        for(const auto& region:layout)module.mappings.emplace_back(base+region.rva,region.size);
         runtime_.loaded_modules.emplace(base,std::move(module));created.push_back(base);
+        // 失敗回收已由 loaded_modules 持有範圍；綁定只需匯入表。遞迴載入前釋放解析副本。
+        layout.clear();
+        source.bytes.reset();
+        parsed.mappings.clear();
         runtime_.modules.emplace(name,base);runtime_.modules.emplace(module_key(guest),base);
         // 診斷：X64ARM_TRACE_MODULES=1 時印出載入模組的名稱、基址與映像大小，供剖析把客體 RIP 歸到模組。
         static const bool trace_modules=[] {const auto* value=std::getenv("X64ARM_TRACE_MODULES");return value && std::string_view(value)=="1";}();
@@ -1499,7 +1526,7 @@ std::uint64_t WindowsServices::load_module(GuestMemory& memory,std::u16string re
         runtime_.next_module_base=std::max(runtime_.next_module_base,(base+parsed.metadata.image_size+65535)&~UINT64_C(65535));
         std::ostringstream event;event<<"module_load="<<utf16_to_utf8(guest)<<" base=0x"<<std::hex<<base<<" size="<<std::dec<<parsed.metadata.image_size;module_event(runtime_.module_events,event.str());
     }catch(...) {
-        if(!runtime_.loaded_modules.contains(base))for(const auto& region:parsed.mappings)if(memory.mapped(GuestAddress{base+region.rva}))memory.unmap(GuestAddress{base+region.rva});
+        if(!runtime_.loaded_modules.contains(base))for(const auto& region:layout)if(memory.mapped(GuestAddress{base+region.rva}))memory.unmap(GuestAddress{base+region.rva});
         throw;
     }
     return base;
@@ -1564,7 +1591,7 @@ void WindowsServices::append_module_detach(ModuleOperation& operation,std::uint6
     const auto found=runtime_.loaded_modules.find(base);if(found==runtime_.loaded_modules.end())return;
     const auto& module=found->second;
     if(module.attached) {
-        for(const auto target:module.image.tls_callbacks)operation.steps.push_back({{target,{base,0,reserved},true},base});
+        for(const auto target:module.image.tls_callbacks)operation.steps.push_back({{target,{base,0,0},true},base});
         if(module.image.entry)operation.steps.push_back({{module.image.entry,{base,0,reserved},false,true},base});
     }
     operation.steps.push_back({{},base,false,false,unmap});
@@ -1578,7 +1605,8 @@ std::optional<std::uint32_t> WindowsServices::start_module_operation(GuestState&
         for(const auto handle:runtime_.module_order) {
             const auto& module=runtime_.loaded_modules.at(handle);
             if(module.attached || !module.notification_ready || (!operation.startup && std::find(operation.created.begin(),operation.created.end(),handle)==operation.created.end()))continue;
-            for(const auto target:module.image.tls_callbacks)operation.steps.push_back({{target,{handle,1,operation.startup?1U:0U},true},handle});
+            // PE 的 TLS 回呼保留參數為零，只有 DllMain 依啟動來源區分。
+            for(const auto target:module.image.tls_callbacks)operation.steps.push_back({{target,{handle,1,0},true},handle});
             if(module.image.entry)operation.steps.push_back({{module.image.entry,{handle,1,operation.startup?1U:0U},false,true},handle,true});
             operation.steps.push_back({{},handle,false,true});
         }

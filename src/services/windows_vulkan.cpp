@@ -1,6 +1,7 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/native_vulkan.hpp"
 #include "x64arm/shared_wake.hpp"
+#include "vulkan_pipeline_retirement.hpp"
 #include <algorithm>
 #include <shared_mutex>
 #include <set>
@@ -73,8 +74,7 @@ struct VulkanState {
         std::unordered_map<DeferredPipeline*,std::shared_ptr<DeferredPipeline>> live;
         std::set<std::uint64_t> pending;std::uint64_t next_sequence{1};unsigned threads{};
         // 管線建立引用的物件（著色器模組、版面、render pass…）在較早排入的管線全部完成後才真正銷毀。
-        std::vector<std::pair<std::uint64_t,std::function<void()>>> destroys;
-        std::condition_variable drained;
+        vulkan_detail::PipelineRetirement retirement;
         std::unordered_map<VkDevice,VkPipelineCache> empty_caches;
         // 直接碰程式快取物件的操作互斥：背景合併（規範要求合併目標外部同步）、取出快取資料、就地（非背景）建立。
         std::mutex cache_access;
@@ -97,15 +97,11 @@ struct VulkanState {
             std::function<void(VkPipeline)> discard;
             {std::lock_guard lock(item.mutex);item.state.store(2,std::memory_order_release);if(item.discard)discard=std::move(item.destroy);}
             item.ready.notify_all();item.build=nullptr;
-            std::vector<std::function<void()>> run;
-            {std::lock_guard lock(mutex);
-                // 已被客體銷毀者：排在目前所有建立之後才銷毀實際物件（可能是排隊中衍生管線的基底）。
-                if(discard && value)destroys.emplace_back(next_sequence,[discard,value]{discard(value);});
-                pending.erase(item.sequence);
-                const auto first=pending.empty()?UINT64_MAX:*pending.begin();
-                for(auto it=destroys.begin();it!=destroys.end();)if(it->first<=first){run.push_back(std::move(it->second));it=destroys.erase(it);}else ++it;
-                if(pending.empty())drained.notify_all();}
-            for(auto& task:run)task();
+            std::unique_lock lock(mutex);
+            // 已被客體銷毀者：排在目前所有建立之後才銷毀實際物件（可能是排隊中衍生管線的基底）。
+            if(discard && value)retirement.enqueue(next_sequence,[discard=std::move(discard),value]{discard(value);});
+            pending.erase(item.sequence);
+            retirement.complete(lock,pending);
         }
         // 排隊中就由呼叫者就地建立，建立中則等待；回傳實際的宿主 handle。
         VkPipeline resolve(DeferredPipeline& item){
@@ -116,7 +112,7 @@ struct VulkanState {
             }
             return item.real.load(std::memory_order_acquire);
         }
-        void drain(){std::unique_lock lock(mutex);drained.wait(lock,[&]{return pending.empty();});}
+        void drain(){std::unique_lock lock(mutex);retirement.drain(lock,pending);}
     };
     std::shared_ptr<PipelinePool> pipeline_pool=std::make_shared<PipelinePool>();
     using Allocator=std::shared_ptr<vulkan_detail::GuestVulkanAllocator>;
@@ -1083,40 +1079,50 @@ bool WindowsServices::vulkan_worker_ready() const noexcept {
     return false;
 #endif
 }
-// vkUpdateDescriptorSets 的直通實作（x64，見 invoke_vulkan 與 worker 服務入口）：全部寫入都能以頁內視窗直接取得時呼叫宿主並回 true。
+// vkUpdateDescriptorSets 的直通實作（x64，見 invoke_vulkan 與 worker 服務入口）：全部寫入都能借用受檢連續範圍時呼叫宿主並回 true。
 bool WindowsServices::vulkan_fast_descriptor_update(GuestMemory& memory,std::uint64_t device,std::uint32_t count,std::uint64_t pointer_writes) {
 #if !defined(__APPLE__)
     (void)memory;(void)device;(void)count;(void)pointer_writes;return false;
 #else
     using namespace vulkan_detail;
-    if(!vulkan_ || !vulkan_->instance_loaded || !count || count>8)return false;
-    const auto arg=[&](unsigned index){return index==0?device:index==2?pointer_writes:std::uint64_t{0};};
-            std::array<VkWriteDescriptorSet,8> writes;bool direct=true;
-            for(std::uint32_t i=0;i<count && direct;++i){
-                const auto source=memory.native_window(GuestAddress{arg(2)+std::uint64_t{i}*sizeof(VkWriteDescriptorSet)},1);
-                if(!source.data || source.after<sizeof(VkWriteDescriptorSet)){direct=false;break;}
-                auto& write=writes[i];std::memcpy(&write,source.data,sizeof write);
-                if(write.sType!=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET || write.pNext || !write.descriptorCount || write.descriptorCount>4096){direct=false;break;}
-                std::uint64_t pointer=0;std::size_t element=0;int kind=0;
-                switch(write.descriptorType){
-                    case VK_DESCRIPTOR_TYPE_SAMPLER:case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-                    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
-                        pointer=reinterpret_cast<std::uintptr_t>(write.pImageInfo);element=sizeof(VkDescriptorImageInfo);kind=0;break;
-                    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-                    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
-                        pointer=reinterpret_cast<std::uintptr_t>(write.pBufferInfo);element=sizeof(VkDescriptorBufferInfo);kind=1;break;
-                    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-                        pointer=reinterpret_cast<std::uintptr_t>(write.pTexelBufferView);element=sizeof(VkBufferView);kind=2;break;
-                    default:direct=false;break;
-                }
-                if(!direct || !pointer){direct=false;break;}
-                const auto data=memory.native_window(GuestAddress{pointer},1);
-                if(!data.data || data.after<element*write.descriptorCount){direct=false;break;}
-                write.pImageInfo=kind==0?reinterpret_cast<const VkDescriptorImageInfo*>(data.data):nullptr;
-                write.pBufferInfo=kind==1?reinterpret_cast<const VkDescriptorBufferInfo*>(data.data):nullptr;
-                write.pTexelBufferView=kind==2?reinterpret_cast<const VkBufferView*>(data.data):nullptr;
-            }
-    if(!direct)return false;
+    if(!vulkan_ || !vulkan_->instance_loaded || !pointer_writes || !count || count>8)return false;
+    // 只在本次同步呼叫內借用。頁內一次核對整個陣列；跨頁才查權限完整的連續私人範圍。
+    const auto read=[&](std::uint64_t address,std::size_t bytes)->const std::uint8_t* {
+        const auto window=memory.native_window(GuestAddress{address},1);
+        if(window.data && bytes<=window.after)return window.data;
+        const auto span=memory.native_private_span(GuestAddress{address},bytes,1);
+        return span.size()==bytes?span.data():nullptr;
+    };
+    const auto* source=read(pointer_writes,sizeof(VkWriteDescriptorSet)*count);
+    if(!source)return false;
+    std::array<VkWriteDescriptorSet,8> writes;
+    for(std::uint32_t i=0;i<count;++i){
+        auto& write=writes[i];
+        std::memcpy(&write,source+i*sizeof write,sizeof write);
+        if(write.sType!=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET || write.pNext || !write.descriptorCount || write.descriptorCount>4096)return false;
+        // 只解讀該型別使用的陣列，其餘欄位可以是無效客體位址。
+        const auto translate=[&]<class T>(const T* pointer)->const T* {
+            if(!pointer)return nullptr;
+            return reinterpret_cast<const T*>(read(reinterpret_cast<std::uintptr_t>(pointer),sizeof(T)*write.descriptorCount));
+        };
+        switch(write.descriptorType){
+            case VK_DESCRIPTOR_TYPE_SAMPLER:case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+                write.pImageInfo=translate(write.pImageInfo);
+                if(!write.pImageInfo)return false;
+                write.pBufferInfo=nullptr;write.pTexelBufferView=nullptr;break;
+            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+                write.pBufferInfo=translate(write.pBufferInfo);
+                if(!write.pBufferInfo)return false;
+                write.pImageInfo=nullptr;write.pTexelBufferView=nullptr;break;
+            case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+                write.pTexelBufferView=translate(write.pTexelBufferView);
+                if(!write.pTexelBufferView)return false;
+                write.pImageInfo=nullptr;write.pBufferInfo=nullptr;break;
+            default:return false;
+        }
+    }
     vulkan_->fn.vkUpdateDescriptorSets(reinterpret_cast<VkDevice>(static_cast<std::uintptr_t>(device)),count,writes.data(),0,nullptr);
     return true;
 #endif
@@ -1238,8 +1244,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_vulkan(GuestState& state,Gu
         if(detail::vulkan_worker_call())throw HostCallFault("vkMapMemory 需在協調者建立對映");
     }
     // vkUpdateDescriptorSets 直通路徑（x64）：VkWriteDescriptorSet 與其指向的 image／buffer／texel 陣列在客體與宿主版面相同，
-    // 直接以頁內視窗取宿主指標組出宿主結構呼叫，不建立轉換物件、不配置記憶體。每次只寫一兩個描述元、每幀呼叫十萬次的程式
-    //（Detroit: Become Human 戶外場景每秒約 106 萬次）原本每次都走通用轉換（服務內約 365 ns）。帶 pNext、複製、跨頁或其他
+    // 直接借用受檢宿主指標組出宿主結構呼叫，不建立轉換物件、不配置記憶體。每次只寫一兩個描述元、每幀呼叫十萬次的程式
+    //（Detroit: Become Human 戶外場景每秒約 106 萬次）原本每次都走通用轉換（服務內約 365 ns）。帶 pNext、複製、非連續或其他
     // 描述元類型時沿用通用路徑。X64ARM_VULKAN_FAST_DESCRIPTOR_UPDATE=0 關閉。
     if(!x86_ && vulkan.instance_loaded && service.symbol=="vkUpdateDescriptorSets"){
         static const bool fast=[]{const char* value=std::getenv("X64ARM_VULKAN_FAST_DESCRIPTOR_UPDATE");return (!value || std::string_view(value)!="0") && !std::getenv("X64ARM_TRACE_VULKAN");}();
@@ -1508,7 +1514,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_vulkan(GuestState& state,Gu
                 if(done && real){
                     // 可能是排隊中衍生管線的基底：有建立尚未完成時排到它們之後才銷毀。
                     std::unique_lock lock(pool.mutex);
-                    if(!pool.pending.empty())pool.destroys.emplace_back(pool.next_sequence,[owner=vulkan_,device,real]{owner->fn.vkDestroyPipeline(device,real,nullptr);});
+                    if(!pool.pending.empty())pool.retirement.enqueue(pool.next_sequence,[owner=vulkan_,device,real]{owner->fn.vkDestroyPipeline(device,real,nullptr);});
                     else{lock.unlock();call.fn().vkDestroyPipeline(device,real,nullptr);}
                 }
             }
@@ -1526,7 +1532,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_vulkan(GuestState& state,Gu
                 else if(symbol=="vkDestroyDescriptorSetLayout")task=[owner,device,object]{owner->fn.vkDestroyDescriptorSetLayout(device,reinterpret_cast<VkDescriptorSetLayout>(static_cast<std::uintptr_t>(object)),nullptr);};
                 else task=[owner,device,object]{owner->fn.vkDestroyPipelineCache(device,reinterpret_cast<VkPipelineCache>(static_cast<std::uintptr_t>(object)),nullptr);};
                 if(symbol=="vkDestroyPipelineCache")pool.cache_sizes.erase(reinterpret_cast<VkPipelineCache>(static_cast<std::uintptr_t>(object)));
-                pool.destroys.emplace_back(pool.next_sequence,std::move(task));
+                pool.retirement.enqueue(pool.next_sequence,std::move(task));
                 lock.unlock();return call.done(0);
             }
         }else if(symbol=="vkGetPipelineCacheData"){

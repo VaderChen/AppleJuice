@@ -49,7 +49,7 @@ void WindowsServices::poll_power_notification_events(GuestMemory& memory){
             // EFFECTIVE_POWER_MODE：macOS 低耗電模式為 EffectivePowerModeBatterySaver（0），否則 EffectivePowerModeBalanced（2）。
             const std::uint32_t mode=event.data.size()>=4 && event.data[0]==1?0U:2U;
             if(registration.effective && registration.mode==mode){registration.pending.erase(registration.pending.begin());continue;}
-            if(registered_waits_.size()>=64)continue;
+            if(pool_workers_full())continue;
             const auto worker=acquire_wait_worker(threads_.items.at(threads_.current).context,memory,std::max(UINT64_C(65536),runtime_.image.stack_size));
             if(!worker)continue;
             if(registration.settings && !registration.effective){

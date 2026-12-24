@@ -48,7 +48,7 @@ bool MetalGl::graphics_indirect_count_masks(std::span<const GraphicsIndirectCoun
 bool metal_occlusion_resolve_shape(std::span<const GraphicsOcclusionQuery> queries,const GraphicsResource* destination,std::uint64_t offset){
     static const bool enabled=[] {const auto* text=std::getenv("X64ARM_METAL_OCCLUSION_RESOLVE_GPU");return !text || std::string_view(text)!="0";}();
     if(!enabled || queries.empty() || !destination || destination->desc.dimension!=1 || (offset&7) || offset+queries.size()*8>destination->desc.width)return false;
-    for(const auto& query:queries)if(query.buffer && (query.buffer->desc.dimension!=1 || std::uint64_t{query.slots}*8>query.buffer->desc.width))return false;
+    for(const auto& query:queries)if(query.buffer && (query.buffer->desc.dimension!=1 || (std::uint64_t{query.first}+query.slots)*8>query.buffer->desc.width))return false;
     return true;
 }
 bool MetalGl::graphics_resolve_occlusion(std::span<const GraphicsOcclusionQuery> queries,const std::shared_ptr<GraphicsResource>& destination,std::uint64_t offset,bool binary){@autoreleasepool{
@@ -74,7 +74,7 @@ bool MetalGl::graphics_resolve_occlusion(std::span<const GraphicsOcclusionQuery>
     for(std::size_t i=0;i<queries.size();++i){
         if(!queries[i].buffer || !queries[i].slots)continue;
         auto& source=metal_resource(queries[i].buffer);if(!source.buffer)continue;
-        if(@available(macOS 13.0,*))entries[i]={source.buffer.gpuAddress,queries[i].slots,0};[encoder useResource:source.buffer usage:MTLResourceUsageRead];graphics_pending_.push_back(queries[i].buffer);
+        if(@available(macOS 13.0,*))entries[i]={source.buffer.gpuAddress+std::uint64_t{queries[i].first}*8,queries[i].slots,0};[encoder useResource:source.buffer usage:MTLResourceUsageRead];graphics_pending_.push_back(queries[i].buffer);
     }
     const auto bytes=entries.size()*sizeof(Query);
     if(bytes<=4096)[encoder setBytes:entries.data() length:bytes atIndex:0];

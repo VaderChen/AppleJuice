@@ -1,3 +1,4 @@
+#include "shared_file_lock.hpp"
 #include "x64arm/registry_store.hpp"
 #include "registry_file_stamp.hpp"
 #include "x64arm/security_descriptor.hpp"
@@ -174,7 +175,7 @@ RegistryTransaction::RegistryTransaction(RegistryState& state,const std::filesys
         io.lock.value=::open(lock_path.c_str(),O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
         if(io.lock.value<0){io.error=io_error();return;}
         trace.next("lock");
-        if(::flock(io.lock.value,LOCK_EX)){io.error=io_error();return;}
+        if(!detail::lock_shared_file(io.lock.value,LOCK_EX)){io.error=io_error();return;}
         trace.next("open_file");
         Descriptor file{::open(io_path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW)};
         if(file.value<0){if(errno!=ENOENT)io.error=io_error();return;}

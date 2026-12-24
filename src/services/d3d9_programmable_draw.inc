@@ -9,10 +9,12 @@
                             if(draw_reuse && draw_pool){
                                 // 由游標起找一份後端已放開的描述（use_count 為 1 表示只剩池持有）；找不到且池未滿就新增，池滿則退回單一描述＋複製。
                                 constexpr std::size_t pool_limit=256;auto& pool=object.draw_pool;
-                                for(std::size_t tries=0;tries<4 && tries<pool.size();++tries){auto& slot=pool[(object.draw_pool_cursor+tries)%pool.size()];
-                                    if(slot.use_count()==1){draw_holder=slot;object.draw_pool_cursor=(object.draw_pool_cursor+tries+1)%pool.size();break;}}
-                                if(!draw_holder && pool.size()<pool_limit){pool.push_back(std::make_shared<GraphicsDraw>());draw_holder=pool.back();object.draw_pool_cursor=0;}
-                                if(draw_holder){pooled=true;reset_d3d9_draw(*draw_holder);}
+                                std::size_t pool_index=0;object.draw_pool_clean.resize(pool.size());
+                                for(std::size_t tries=0;tries<4 && tries<pool.size();++tries){const auto at=(object.draw_pool_cursor+tries)%pool.size();auto& slot=pool[at];
+                                    if(slot.use_count()==1){draw_holder=slot;pool_index=at;object.draw_pool_cursor=(at+1)%pool.size();break;}}
+                                if(!draw_holder && pool.size()<pool_limit){pool.push_back(std::make_shared<GraphicsDraw>());object.draw_pool_clean.push_back(0);draw_holder=pool.back();pool_index=pool.size()-1;object.draw_pool_cursor=0;}
+                                // 呈現時已重設、之後沒再用過的描述不必再重設（見 draw_pool_clean）。
+                                if(draw_holder){pooled=true;if(!object.draw_pool_clean[pool_index])reset_d3d9_draw(*draw_holder);object.draw_pool_clean[pool_index]=0;}
                             }
                             if(!draw_holder){if(draw_reuse){if(!object.draw_reuse)object.draw_reuse=std::make_shared<GraphicsDraw>();draw_holder=object.draw_reuse;}
                                 else draw_holder=std::make_shared<GraphicsDraw>();}
@@ -138,16 +140,18 @@
                             }
                             profile_mark(2);
                             // SM2+ 允許宣告省略 shader 輸入，其值未定義；使用共用零步幅串流。
-                            // SM1 仍要求宣告提供全部輸入，不放寬實際已宣告串流的綁定檢查。
-                            if(!fixed_vertex && ((word(get(object.shaders[0],Kind::VertexShader)->pixels,0)>>8)&255)>=2){
+                            // SM1 缺少輸入時須在 Draw 回傳前拒絕，不能等背景執行緒建立管線才發現。
+                            if(!fixed_vertex){
+                                const bool optional=((word(get(object.shaders[0],Kind::VertexShader)->pixels,0)>>8)&255)>=2;
                                 for(const auto& input:draw.stages[0].shader->inputs){
                                     if(std::any_of(draw.layout.begin(),draw.layout.end(),[&](const auto& e){return e.semantic==input.semantic && e.index==input.index;}))continue;
+                                    require(optional);
                                     if(!draw.vertices[31].resource){const std::array<std::uint8_t,16> zero{};draw.vertices[31]={buffer(zero,1,&object),0,0};}
                                     draw.layout.push_back({input.semantic,input.index,2,31,0,0,0});
                                 }
                             }
                             for(unsigned slot=0;slot<20;++slot){const unsigned texture_stage=slot<16?1U:0U,texture_register=slot<16?slot:slot-16;const auto binding=slot?object.extra_textures[slot-1]:object.texture;if(!binding)continue;auto texture=get_texture(binding);const bool cube=texture->kind==Kind::CubeTexture,volume=texture->kind==Kind::VolumeTexture;GraphicsResourceDesc d;d.dimension=volume?4:3;d.depth=texture->depth;d.width=texture->width;d.height=texture->height;d.format=sampled_format(texture->format);d.bind=8;d.levels=texture->levels;d.layers=cube?6:1;d.misc=cube?4:0;auto native=texture_resource(object,*texture,object.sampler.at(slot*32+11)!=0);
-                                draw.stages[texture_stage].resources[texture_register]={native,srgb_view_format(native->desc.format,object.sampler.at(slot*32+11)),texture->lod,texture->levels-texture->lod,0,d.layers};draw.stages[texture_stage].resources[texture_register].dimension=volume?8:cube?9:4;if(d9_raw_depth(texture->format))draw.stages[texture_stage].resources[texture_register].flags|=texture->format==0x5a544e49U?graphics_view_replicate_red:graphics_view_red_only;
+                                draw.stages[texture_stage].resources.edit(texture_register)={native,srgb_view_format(native->desc.format,object.sampler.at(slot*32+11)),texture->lod,texture->levels-texture->lod,0,d.layers};draw.stages[texture_stage].resources.edit(texture_register).dimension=volume?8:cube?9:4;if(d9_raw_depth(texture->format))draw.stages[texture_stage].resources.edit(texture_register).flags|=texture->format==0x5a544e49U?graphics_view_replicate_red:graphics_view_red_only;
                                 {auto description=sampler_desc(object,slot,texture->lod,texture->levels,slot<16 && ((shadow_mask>>slot)&1U));auto& cached_sampler=object.sampler_cache[slot];
                                     // 描述與上次相同就沿用同一個取樣器物件，不再每張貼圖每次繪製查一次後端的取樣器表。
                                     if(!cached_sampler.second || cached_sampler.first!=description){cached_sampler.second=object.native->graphics_sampler(description);cached_sampler.first=std::move(description);}

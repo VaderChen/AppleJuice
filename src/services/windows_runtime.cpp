@@ -1,7 +1,10 @@
 #include "process_exit_trace.hpp"
+#include "native_segments.hpp"
+#include "crt_string_copy.hpp"
 #include "callback_return_sites.hpp"
 #include "visible_processors.hpp"
 #include "windows_callback_stack.hpp"
+#include "windows_forced_thread_stop.hpp"
 #include "windows_thread_segments.hpp"
 #include "component_category_defaults.hpp"
 #include "system_registry_defaults.hpp"
@@ -19,6 +22,7 @@
 #include "x64arm/interpreter.hpp"
 #include "service_callback_task.hpp"
 #include "crt_exit_exports.hpp"
+#include "crt_exit_chain.hpp"
 #include "crt_onexit_table.hpp"
 #include "guest_crt_state.h"
 #include "crt_mbcs.hpp"
@@ -36,7 +40,7 @@
 #include "windows_memory_diagnostics.hpp"
 #include "windows_process_parameter_layout.hpp"
 #include "x64arm/startup_profile.hpp"
-#include "service_descriptor_catalog.hpp"
+#include "windows_runtime_catalog.hpp"
 namespace x64arm::detail {const WindowsServiceDescriptor* runtime_stub_descriptor(GuestAddress,GuestAddress) noexcept;}
 #include "windows_crt_character.hpp"
 #include "windows_locale_data.hpp"
@@ -100,27 +104,6 @@ bool crt_format_symbol(std::string_view symbol) noexcept;
 std::span<const WindowsServiceDescriptor> crt_format_variant_descriptors();
 std::vector<WindowsServiceDescriptor> legacy_output_descriptors(std::span<const WindowsServiceDescriptor>);
 }
-// 延伸服務目錄：合併後的描述表、每個群組宣告的處理函式，以及合併時的稽核紀錄。第一次使用時建立，之後唯讀。
-// 群組是登錄與路由的共同單位：描述項放在處理它的家族檔案裡，群組列直接寫出處理函式（nullptr＝invoke_runtime 的內建分支）。
-struct WindowsServices::RuntimeCatalog {
-    std::vector<WindowsServiceDescriptor> table;
-    std::vector<RuntimeHandler> group_handlers;
-    std::vector<RuntimeHandler> routes; // 每個描述項的處理函式：來源群組的宣告，加上下方明列的診斷覆寫
-    std::vector<std::uint8_t> format;   // 內建分支中屬於 CRT 格式化家族的項目
-    detail::ServiceDescriptorAudit audit;
-    // 內部組合呼叫傳入的臨時描述項不在表內：以家族＋名稱找到同一筆登錄，沒有登錄時回傳表長。
-    std::size_t find(const WindowsServiceDescriptor& service) const {
-        struct Hash {std::size_t operator()(const std::pair<std::string_view,std::string_view>& key) const noexcept {
-            const auto family=std::hash<std::string_view>{}(key.first);return family^(std::hash<std::string_view>{}(key.second)+0x9e3779b9U+(family<<6)+(family>>2));}};
-        static const auto names=[this] {
-            std::unordered_map<std::pair<std::string_view,std::string_view>,std::size_t,Hash> result;result.reserve(table.size());
-            for(std::size_t index=0;index<table.size();++index)result.emplace(std::pair{table[index].family,table[index].symbol},index);
-            return result;
-        }();
-        const auto found=names.find({service.family,service.symbol});
-        return found==names.end()?table.size():found->second;
-    }
-};
 std::span<const WindowsServiceDescriptor> runtime_service_descriptors() {return WindowsServices::runtime_service_table();}
 std::span<const WindowsServiceDescriptor> WindowsServices::runtime_service_table() {return runtime_catalog().table;}
 const WindowsServices::RuntimeCatalog& WindowsServices::runtime_catalog() {
@@ -245,6 +228,7 @@ const WindowsServices::RuntimeCatalog& WindowsServices::runtime_catalog() {
         startup_profile::Scope phase("services","descriptor_table",true);
         struct Entry {std::span<const WindowsServiceDescriptor> descriptors;bool unique;std::string_view name;RuntimeHandler handler;};
         const auto legacy_output=legacy_output_descriptors(table);
+        const auto msvc=build_msvc_service_descriptors();
         const Entry entries[]{
             {table, false, "runtime_base", nullptr},
             {crt_exit_exports::descriptors(),true,"legacy_crt_exit",&WindowsServices::invoke_legacy_crt_exit},
@@ -297,11 +281,12 @@ const WindowsServices::RuntimeCatalog& WindowsServices::runtime_catalog() {
             {safearray_service_descriptors(), true, "safearray_service_descriptors", &WindowsServices::invoke_safearray},
             {resource_service_descriptors(), true, "resource_service_descriptors", &WindowsServices::invoke_resource},
             {security_service_descriptors(), true, "security_service_descriptors", &WindowsServices::invoke_security},
-            {msvc_service_descriptors(), true, "msvc_service_descriptors", &WindowsServices::invoke_msvc},
+            {msvc, true, "msvc_service_descriptors", &WindowsServices::invoke_msvc},
             {control_service_descriptors(), true, "control_service_descriptors", &WindowsServices::invoke_control_api},
             {userstring_service_descriptors(), true, "userstring_service_descriptors", &WindowsServices::invoke_userstring},
             {msxml_service_descriptors(), false, "msxml_service_descriptors", &WindowsServices::invoke_msxml},
             {ribbon_service_descriptors(), false, "ribbon_service_descriptors", &WindowsServices::invoke_ribbon},
+            {virtual_desktop_service_descriptors(), false, "virtual_desktop_service_descriptors", &WindowsServices::invoke_virtual_desktop},
             {wmi_service_descriptors(), false, "wmi_service_descriptors", &WindowsServices::invoke_wmi},
             {smart_card_service_descriptors(), true, "smart_card_service_descriptors", &WindowsServices::invoke_smart_card},
             {native_library_service_descriptors(), false, "native_library_service_descriptors", &WindowsServices::invoke_native_library},
@@ -545,19 +530,21 @@ const WindowsServices::RuntimeCatalog& WindowsServices::runtime_catalog() {
         RuntimeCatalog result;std::vector<detail::ServiceDescriptorGroup> groups;
         groups.reserve(std::size(entries));result.group_handlers.reserve(std::size(entries));
         for(const auto& entry:entries){groups.push_back({entry.descriptors,entry.unique,entry.name});result.group_handlers.push_back(entry.handler);}
-        result.table=detail::combine_service_descriptors(groups,&result.audit);
-        result.routes.resize(result.table.size());
-        for(std::size_t index=0;index<result.table.size();++index)result.routes[index]=result.group_handlers[result.audit.origin[index]];
+        result.table=detail::combine_service_descriptors(groups,&result.audit,&result.names);
+        result.routes=result.audit.origin;
         result.format.resize(result.table.size());
-        for(std::size_t index=0;index<result.table.size();++index)result.format[index]=!result.routes[index] && crt_format_symbol(result.table[index].symbol);
+        for(std::size_t index=0;index<result.table.size();++index)result.format[index]=!result.route(index) && crt_format_symbol(result.table[index].symbol);
         // 診斷覆寫：X64ARM_RESIDENT_COMPUTE_SERVICES=0 時，純時鐘查詢改走通用相容入口的對照實作。
         const auto* clock_setting=std::getenv("X64ARM_RESIDENT_COMPUTE_SERVICES");
-        if(clock_setting && std::string_view(clock_setting)=="0")
+        if(clock_setting && std::string_view(clock_setting)=="0"){
+            const auto compatible=static_cast<std::uint16_t>(result.group_handlers.size());
+            result.group_handlers.push_back(&WindowsServices::invoke_compatibility); // 覆寫專用，不屬於任何登錄群組。
             for(std::size_t index=0;index<result.table.size();++index){
                 const auto& item=result.table[index];
                 if(item.family=="kernel32.dll" && (item.symbol=="QueryPerformanceCounter" || item.symbol=="QueryPerformanceFrequency" ||
-                   item.symbol=="GetSystemTimeAsFileTime" || item.symbol=="GetTickCount"))result.routes[index]=&WindowsServices::invoke_compatibility;
+                   item.symbol=="GetSystemTimeAsFileTime" || item.symbol=="GetTickCount"))result.routes[index]=compatible;
             }
+        }
         return result;
     }();
     return catalog;
@@ -1624,11 +1611,34 @@ bool WindowsServices::guest_locale_lock_setup(GuestMemory& memory) {
     guest_locale_lock_state_=state;return true;
 }
 namespace {
-// x64 連續保留區內已銷毀私有 heap 的空洞（chunk 位址），依 WindowsServices 個體分開；只在協調者的一致邊界讀寫
-//（chunk 補充與 HeapDestroy），解構時移除。
+// 依 WindowsServices 個體分開，只由協調者管理。worker 仍只從已發布的串列配置。
+// 首次使用一個級距時先建立一小段空閒鏈。用盡才串接其餘節點，同級距後續的
+// chunk 一律完整初始化，避免密集配置反覆進入協調者。未串接的尾段仍是空閒空間。
+struct GuestHeapChunks {
+    static constexpr auto classes=guest_heap_class(guest_heap_limit+guest_heap_aligned_header)+1;
+    struct FirstChunk {
+        std::uint64_t tail{};
+        bool created{};
+        bool excludes(std::uint64_t address)const{
+            return tail && address>=tail && ((address^tail)<guest_heap_chunk);
+        }
+    };
+    using Levels=std::array<FirstChunk,classes>;
+    std::vector<std::uint64_t> holes;
+    std::unordered_map<std::uint64_t,Levels> first;
+    const Levels* levels(std::uint64_t owner)const{
+        const auto i=first.find(owner);
+        return i==first.end()?nullptr:&i->second;
+    }
+};
+bool guest_heap_lazy_fill(){
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_GUEST_HEAP_LAZY_FILL");
+        return !value || std::string_view(value)!="0";}();
+    return enabled;
+}
 std::mutex guest_heap_holes_mutex;
-std::unordered_map<const void*,std::vector<std::uint64_t>> guest_heap_holes_table;
-std::vector<std::uint64_t>& guest_heap_holes(const void* owner){
+std::unordered_map<const void*,GuestHeapChunks> guest_heap_holes_table;
+GuestHeapChunks& guest_heap_chunks(const void* owner){
     std::lock_guard lock(guest_heap_holes_mutex);return guest_heap_holes_table[owner];
 }
 }
@@ -1639,14 +1649,40 @@ std::uint64_t WindowsServices::guest_heap_allocate(GuestMemory& memory, std::uin
     const auto request_limit=guest_heap_chunked_?guest_heap_small_limit:guest_heap_request_limit();
     if((!guest_heap_base_ && !guest_heap_chunked_) || size>request_limit+guest_heap_aligned_header)return 0;
     const auto cls=guest_heap_class(size),block=guest_heap_class_size(cls);
-    // 新 chunk：標頭（+24 擁有者，process heap 為 0）＋整段空閒鏈一次映射；第一個區塊直接回傳，其餘成為級距串列。
+    // 新 chunk：標頭（+24 擁有者，process heap 為 0）與空閒鏈都完成後才發布；第一個區塊直接回傳，其餘成為級距串列。
     const auto fill=[&](std::uint64_t owner)->std::uint64_t {
+        // x86 的常駐 heap 配方與 worker 以全停時借出的 chunk 表辨識區塊：協調者本地服務（其他 worker 仍在執行）不建立新 chunk，
+        // 在改動任何表格前拒絕，由完整路徑於一致邊界補充。
+        if(local_plain_service_ && guest_heap_chunked_)throw LocalServiceRefused{};
+        auto& chunks=guest_heap_chunks(this);
+        // 小型級距有大量鏈結可延後。中型級距在首批只能容納少數物件，
+        // 過早回到宿主補充會拖慢密集配置，維持原先一次串接的流程。
+        auto* first=block<=guest_heap_small_limit && guest_heap_lazy_fill()?&chunks.first[owner][cls]:nullptr;
+        const auto count=(guest_heap_chunk-guest_heap_header)/block;
+        if(first && first->tail){
+            // 先用已提交的尾段，即使剩餘容量不夠再映射整個 chunk 也可繼續配置。
+            const auto start=first->tail,base=start&~(guest_heap_chunk-1);
+            if(memory.load(GuestAddress{base},64)!=guest_heap_magic ||
+               memory.load(GuestAddress{base+8},64)!=cls || memory.load(GuestAddress{base+16},64)!=block ||
+               memory.load(GuestAddress{base+24},64)!=owner || !valid_block(start,cls,block))
+                throw HostCallFault("配置區待補充的級距或擁有者不符");
+            const auto end=base+guest_heap_header+count*block;
+            // 重新借用，不能跨呼叫留住宿主指標。若權限或 backing 已分割，沿用客體的逐筆檢查。
+            auto bytes=memory.native_private_span(GuestAddress{start},end-start,permission(Access::Write));
+            for(auto at=start;at<end;at+=block){
+                const std::uint64_t next=at+block<end?at+block:0;
+                if(bytes.empty())memory.store(GuestAddress{at},64,next);
+                else std::memcpy(bytes.data()+(at-start),&next,sizeof next);
+            }
+            first->tail=0;
+            return start;
+        }
         if(memory.remaining_capacity()<guest_heap_chunk)return 0;
         std::uint64_t chunk=0;
         bool reused=false;
         if(guest_heap_chunked_)chunk=guest_heap_reserve_chunk(memory);
         // x64：已銷毀私有 heap 在連續範圍內留下的空洞先重用（範圍長度不變）；空洞只由 guest_heap_destroy 產生。
-        else if(auto& holes=guest_heap_holes(this);!holes.empty()){
+        else if(auto& holes=chunks.holes;!holes.empty()){
             while(!holes.empty() && !chunk){const auto hole=holes.back();holes.pop_back();
                 if(memory.range_available(GuestAddress{hole},guest_heap_chunk)){chunk=hole;reused=true;}}
         }
@@ -1655,12 +1691,37 @@ std::uint64_t WindowsServices::guest_heap_allocate(GuestMemory& memory, std::uin
         if(!chunk && !guest_heap_chunked_ && guest_heap_next_+guest_heap_chunk<=guest_heap_base_+guest_heap_size_ &&
            memory.range_available(GuestAddress{guest_heap_next_},guest_heap_chunk))chunk=guest_heap_next_;
         if(!chunk)return 0;
-        std::vector<std::uint8_t> image(guest_heap_chunk,0);
-        const auto put=[&](std::uint64_t at,std::uint64_t value){for(unsigned n=0;n<8;++n)image[at+n]=static_cast<std::uint8_t>(value>>(8*n));};
-        put(0,guest_heap_magic);put(8,cls);put(16,block);put(24,owner);
-        const auto count=(guest_heap_chunk-guest_heap_header)/block;
-        for(std::uint64_t i=0;i+1<count;++i)put(guest_heap_header+i*block,chunk+guest_heap_header+(i+1)*block);
-        memory.map(GuestAddress{chunk},guest_heap_chunk,read_write,image);
+        // 新的私人映射已清零，尾節點、保留欄位及 payload 不必再寫一遍。只在補充器持有映射權時借用，
+        // 發布串列頭及設定標頭保護前即終止借用。診斷對照和不能借用的映射使用相同的位元組配置。
+        auto linked=count;
+        const auto initialize=[&](std::span<std::uint8_t> image){
+            const auto put=[&](std::uint64_t at,std::uint64_t value){
+                for(unsigned n=0;n<8;++n)image[at+n]=static_cast<std::uint8_t>(value>>(8*n));
+            };
+            put(0,guest_heap_magic);put(8,cls);put(16,block);put(24,owner);
+            for(std::uint64_t i=0;i+1<linked;++i)put(guest_heap_header+i*block,chunk+guest_heap_header+(i+1)*block);
+        };
+        static const bool in_place=[] {const auto* value=std::getenv("X64ARM_GUEST_HEAP_IN_PLACE");
+            return !value || std::string_view(value)!="0";}();
+        if(in_place){
+            memory.map(GuestAddress{chunk},guest_heap_chunk,read_write);
+            if(auto span=memory.native_private_span(GuestAddress{chunk},guest_heap_chunk,permission(Access::Write));!span.empty()){
+                if(first && !first->created)
+                    linked=std::clamp((UINT64_C(32768)-guest_heap_header)/block,UINT64_C(1),count);
+                initialize(span);
+            }else try{
+                std::vector<std::uint8_t> image(guest_heap_chunk,0);
+                initialize(image);
+                memory.write(GuestAddress{chunk},image);
+            }catch(...){
+                memory.unmap(GuestAddress{chunk},guest_heap_chunk);
+                throw;
+            }
+        }else{
+            std::vector<std::uint8_t> image(guest_heap_chunk,0);
+            initialize(image);
+            memory.map(GuestAddress{chunk},guest_heap_chunk,read_write,image);
+        }
         // 故障定位專用：chunk 標頭在發布後不再變動；僅保護標頭，payload 權限維持可寫。
         // 混合權限的首個宿主頁沿精確回退處理，讓越界寫入在原客體 RIP 產生故障。
         // 此模式改變頁面布局與執行成本，預設關閉，不用於效能驗收或正式遊戲設定。
@@ -1669,6 +1730,10 @@ std::uint64_t WindowsServices::guest_heap_allocate(GuestMemory& memory, std::uin
         if(guard_headers)memory.protect(GuestAddress{chunk},guest_heap_header,permission(Access::Read));
         // 狀態頁 +16 是已建立範圍的長度（客體常式以此判斷指標是否屬於配置區）。
         if(!guest_heap_chunked_ && !reused){guest_heap_next_+=guest_heap_chunk;memory.store(GuestAddress{guest_heap_state_.value+16},64,guest_heap_next_-guest_heap_base_);}
+        if(first){
+            first->created=true;
+            first->tail=linked<count?chunk+guest_heap_header+linked*block:0;
+        }
         return chunk+guest_heap_header;
     };
     if(heap!=process_heap){
@@ -1711,16 +1776,30 @@ bool WindowsServices::validate_guest_heap(GuestMemory& memory,std::uint64_t heap
     if(pointer && !guest_heap_contains(pointer))return false;
     try {
         const auto expected_owner=heap==process_heap?0:heap;
+        const auto& storage=guest_heap_chunks(this);
+        const auto* levels=storage.levels(expected_owner);
         const auto read_block=[&](std::uint64_t address,std::uint64_t expected_class=0){
             if(!guest_heap_contains(address))return UINT64_C(0);
             const auto chunk=address&~(guest_heap_chunk-1);
             if(memory.load(GuestAddress{chunk},64)!=guest_heap_magic ||
                memory.load(GuestAddress{chunk+24},64)!=expected_owner)return UINT64_C(0);
             const auto cls=memory.load(GuestAddress{chunk+8},64),size=memory.load(GuestAddress{chunk+16},64);
-            return valid_block(address,cls,size) && (!expected_class || cls==expected_class)?size:UINT64_C(0);
+            return valid_block(address,cls,size) && (!expected_class || cls==expected_class) &&
+                   !(levels && (*levels)[cls].excludes(address))?size:UINT64_C(0);
+        };
+        // 標頭可能與 payload 分屬不同映射。有效的權限切段可以跨過，缺頁則一律拒絕。
+        const auto mapped_range=[&](std::uint64_t at,std::uint64_t limit){
+            while(at<limit){
+                const auto region=memory.query(GuestAddress{at});
+                if(!region || !region->size || region->size>UINT64_MAX-region->base.value)return false;
+                const auto end=region->base.value+region->size;
+                if(end<=at)return false;
+                at=end;
+            }
+            return true;
         };
         const auto pointer_size=pointer?read_block(pointer):0;
-        if(pointer && !pointer_size)return false;
+        if(pointer && (!pointer_size || !mapped_range(pointer,pointer+pointer_size)))return false;
         const auto pointer_class=pointer?guest_heap_class(pointer_size):0;
         std::uint64_t chunks=0;
         if(guest_heap_chunked_)for(const auto bits:guest_heap_chunk_bits_)chunks+=static_cast<std::uint64_t>(std::popcount(bits));
@@ -1732,23 +1811,19 @@ bool WindowsServices::validate_guest_heap(GuestMemory& memory,std::uint64_t heap
                 const auto owner=memory.load(GuestAddress{chunk+24},64);
                 if(owner!=expected_owner)return owner==0 || runtime_.private_heaps.contains(owner);
                 const auto cls=memory.load(GuestAddress{chunk+8},64),size=memory.load(GuestAddress{chunk+16},64);
-                if(!valid_block(chunk+guest_heap_header,cls,size))return false;
-                for(auto at=chunk;at<chunk+guest_heap_chunk;){
-                    const auto region=memory.query(GuestAddress{at});
-                    if(!region || !region->size || region->size>UINT64_MAX-region->base.value)return false;
-                    const auto end=region->base.value+region->size;
-                    if(end<=at)return false;
-                    at=std::min(chunk+guest_heap_chunk,end);
-                }
-                return true;
+                return valid_block(chunk+guest_heap_header,cls,size) && mapped_range(chunk,chunk+guest_heap_chunk);
             };
             if(guest_heap_chunked_){
                 for(std::size_t word=0;word<guest_heap_chunk_bits_.size();++word)
                     for(auto bits=guest_heap_chunk_bits_[word];bits;bits&=bits-1U)
                         if(!valid_chunk((static_cast<std::uint64_t>(word)<<24)|
                             (static_cast<std::uint64_t>(std::countr_zero(bits))<<18)))return false;
-            }else for(auto chunk=guest_heap_base_;chunk<guest_heap_next_;chunk+=guest_heap_chunk)
-                if(memory.mapped(GuestAddress{chunk}) && !valid_chunk(chunk))return false; // 未映射者是已銷毀私有 heap 的空洞
+            }else for(auto chunk=guest_heap_base_;chunk<guest_heap_next_;chunk+=guest_heap_chunk){
+                // 只有已銷毀的私有 heap 可留下空洞。串列剛好耗盡時也須檢出整段映射意外消失。
+                if(!memory.mapped(GuestAddress{chunk})){
+                    if(std::find(storage.holes.begin(),storage.holes.end(),chunk)==storage.holes.end())return false;
+                }else if(!valid_chunk(chunk))return false;
+            }
         }
         std::unordered_set<std::uint64_t> free;
         const auto collect=[&](std::uint64_t at,std::uint64_t cls,std::uint64_t limit,std::optional<unsigned> expected_count={}){
@@ -1804,6 +1879,8 @@ void WindowsServices::guest_heap_publish_deferred(GuestMemory& memory) {
 void WindowsServices::guest_heap_free(GuestMemory& memory, std::uint64_t address) {
     const auto block=guest_heap_block_size(memory,address);
     if(const auto owner=guest_heap_owner(memory,address);owner!=process_heap){
+        // 私有 heap 的串列頭在宿主：x86 的常駐配方只持狀態頁鎖就會讀寫它，協調者本地服務（其他 worker 仍在執行）不可直接改，交回完整路徑。
+        if(local_plain_service_ && guest_heap_chunked_)throw LocalServiceRefused{};
         const auto found=guest_private_heaps_.find(owner);
         if(found==guest_private_heaps_.end() || found->second.heads.size()<=guest_heap_class(block))throw HostCallFault("配置區區塊的私有 heap 不存在");
         auto& head=found->second.heads[guest_heap_class(block)];
@@ -1837,7 +1914,7 @@ void WindowsServices::guest_heap_destroy(GuestMemory& memory, std::uint64_t heap
     if(!found->second.heads.empty() && !guest_heap_chunked_){
         // x64 連續保留區：解除此 heap 的 chunk 映射並記為空洞，之後的 chunk 補充優先重用；範圍長度與保留區登錄不變。
         // 其他 chunk 的走訪與驗證略過未映射者；指向已銷毀 heap 的懸置指標與 Windows 相同屬未定義行為。
-        auto& holes=guest_heap_holes(this);
+        auto& holes=guest_heap_chunks(this).holes;
         for(auto chunk=guest_heap_base_;chunk<guest_heap_next_;chunk+=guest_heap_chunk){
             if(!memory.mapped(GuestAddress{chunk}) || memory.load(GuestAddress{chunk},64)!=guest_heap_magic ||
                memory.load(GuestAddress{chunk+24},64)!=heap)continue;
@@ -1857,6 +1934,7 @@ void WindowsServices::guest_heap_destroy(GuestMemory& memory, std::uint64_t heap
             }
         ++guest_heap_mutations_;
     }
+    if(!found->second.heads.empty())guest_heap_chunks(this).first.erase(heap);
     guest_private_heaps_.erase(found);
     ++guest_heap_topology_generation_;
 }
@@ -1903,10 +1981,15 @@ const std::vector<std::pair<std::uint64_t,std::uint64_t>>& WindowsServices::gues
         }
     }else if(const auto found=guest_private_heaps_.find(heap);found!=guest_private_heaps_.end())
         for(const auto at:found->second.heads)collect(at);
+    const auto* levels=guest_heap_chunks(this).levels(owner);
     for(const auto chunk:chunks){
         const auto block=memory.load(GuestAddress{chunk+16},64);
+        const auto cls=memory.load(GuestAddress{chunk+8},64);
+        if(!valid_block(chunk+guest_heap_header,cls,block))throw HostCallFault("走訪配置區時的級距標頭不符");
+        const auto tail=levels?(*levels)[cls].tail:0;
+        const auto pending=tail && (tail&~(guest_heap_chunk-1))==chunk?tail:chunk+guest_heap_chunk;
         for(auto at=chunk+guest_heap_header;at+block<=chunk+guest_heap_chunk;at+=block){
-            if(!free.contains(at)){guest_heap_walk_blocks_.emplace_back(at,block);continue;}
+            if(at<pending && !free.contains(at)){guest_heap_walk_blocks_.emplace_back(at,block);continue;}
             if(!guest_heap_walk_free_.empty() && guest_heap_walk_free_.back().first+guest_heap_walk_free_.back().second==at)
                 guest_heap_walk_free_.back().second+=block;
             else guest_heap_walk_free_.emplace_back(at,block);
@@ -1969,6 +2052,10 @@ bool WindowsServices::retain_heap_quick(GuestMemory& memory,std::map<std::uint64
     const auto owner=runtime_.heap_owners.find(address);const auto heap=owner==runtime_.heap_owners.end()?process_heap:owner->second;
     if(heap!=process_heap){const auto limits=runtime_.private_heaps.find(heap);if(limits==runtime_.private_heaps.end() || limits->second.first)return false;}
     if(large){
+        // 重用必須能完整清零。應用程式若在配置期間改過部分頁面的保護，
+        // 直接歸還不可寫的區塊，避免保留到下一次配置才在填零途中失敗。
+        try{memory.check(GuestAddress{address},size,Access::Write);}
+        catch(const MemoryFault&){return false;}
         auto& bins=heap_quick_bins_[heap];
         if(const auto same=bins.large.find(size);same!=bins.large.end() && same->second.size()>=large_depth)return false;
         // 額度不足時先淘汰最舊的保留區塊；淘汰走一般釋放（只動其他位址的節點，本區塊的迭代器不受影響）。
@@ -2112,6 +2199,24 @@ void trace_gui_callback_boundary(const char* stage,const GuestCallback& call,std
 }
 void WindowsServices::enter_callback(GuestState& state, GuestMemory& memory) {
     auto& frame = runtime_.callbacks.back(); auto& call = frame.callbacks.at(frame.index);
+    if(frame.continuation==Continuation::CrtExit){
+        static const bool trace=std::getenv("X64ARM_TRACE_CRT_EXIT")!=nullptr;
+        if(trace)std::fprintf(stderr,"[crt_exit] pid=%u thread=%llu enter=%#llx pending=%zu tls=%d quick=%d\n",
+            process_id(),static_cast<unsigned long long>(threads_.current),static_cast<unsigned long long>(call.target),
+            detail::exit_chain_table(runtime_,frame.value).size(),!call.arguments.empty(),bool(frame.value&(UINT64_C(1)<<33)));
+    }
+    // 卸載期間可能再進入 FLS 或 CRT 回呼。只記錄模組與相對位址，不讀取客體私有參數。
+    if (runtime_.loader_shutdown && std::getenv("X64ARM_TRACE_THREAD_LIFE")) {
+        try {
+            const auto* image = module_image(call.target, true);
+            const auto path = image ? std::u16string_view(image->path) : std::u16string_view(u"?");
+            const auto name = utf16_to_utf8(path.substr(path.find_last_of(u"\\/") + 1));
+            std::fprintf(stderr, "shutdown_callback pid=%u thread=%llu depth=%zu index=%zu count=%zu kind=%s module=%s offset=0x%llx\n",
+                         process_id(), static_cast<unsigned long long>(threads_.current), runtime_.callbacks.size(),
+                         frame.index, frame.callbacks.size(), call.dll_initializer ? "DllMain" : call.tls_initializer ? "TLS" : "callback",
+                         name.c_str(), static_cast<unsigned long long>(image ? call.target - image->base : 0));
+        } catch (...) { /* 診斷失敗不能阻斷客體卸載。 */ }
+    }
     if (call.arguments.size() > 16 || (call.wide_arguments >> call.arguments.size()) || (call.floating_arguments >> call.arguments.size()) ||
         (call.floating_result && call.floating_result!=32 && call.floating_result!=64) || call.x86_register_arguments>2 ||
         call.x86_register_arguments>call.arguments.size() || (call.wide_arguments&((1U<<call.x86_register_arguments)-1U))) throw HostCallFault("callback 參數數量、寬度或暫存器無效");
@@ -2355,6 +2460,18 @@ std::optional<std::uint32_t> WindowsServices::resume_callback(GuestState& state,
     // 參數容器，下一次進入才一次還原 GuestState；巢狀呼叫仍另建框架。
     // GUI／Shell、Win32 SEH 及 unwind 特殊框架沿用一般生命週期。
     if(reusable_sort_callback())return advance_sort(state,memory,callback_value,true);
+    // 只在前一個解構已返回時才讀取表尾，保留回呼中新登錄及巢狀 _cexit 的順序。
+    // 這裡沿用單筆框架和完整的進入檢查，每次依當前的 GUI 登錄重新分類。
+    if(frame.continuation==Continuation::CrtExit && detail::reusable_exit_frame(runtime_,frame,x86_,exceptions_.stack.size())){
+        auto& pending=detail::exit_chain_table(runtime_,frame.value);
+        auto& call=frame.callbacks.front();
+        call.target=pending.back();
+        pending.pop_back();
+        classify_callback(call,frame.continuation);
+        try{enter_callback(state,memory);}
+        catch(...){state=frame.saved;runtime_.callbacks.pop_back();throw;}
+        return std::nullopt;
+    }
     if (frame.continuation == Continuation::InitTerm || frame.continuation == Continuation::InitTermE) {
         if(frame.continuation == Continuation::InitTermE && static_cast<std::uint32_t>(callback_value))frame.value=static_cast<std::uint32_t>(callback_value);
         else {
@@ -2372,7 +2489,7 @@ std::optional<std::uint32_t> WindowsServices::resume_callback(GuestState& state,
     else if(frame.continuation==Continuation::ReturnUntilFailure && (static_cast<std::uint32_t>(callback_value)&0x80000000U))frame.index=frame.callbacks.size();
     else if((frame.continuation==Continuation::ReturnUntilFalse || frame.continuation==Continuation::MonitorEnumeration || frame.continuation==Continuation::DirectInputEnumeration || frame.continuation==Continuation::WindowEnumeration || frame.continuation==Continuation::MetafileEnumeration || frame.continuation==Continuation::LocaleEnumeration || frame.continuation==Continuation::ResourceEnumeration || frame.continuation==Continuation::AcmEnumeration || frame.continuation==Continuation::SymbolEnumeration) && !static_cast<std::uint32_t>(callback_value))frame.index=frame.callbacks.size();
     else if (frame.index < frame.callbacks.size()) ++frame.index;
-    if(frame.continuation==Continuation::WindowEnumeration)while(frame.index<frame.callbacks.size() && !gui_.windows.contains(frame.callbacks[frame.index].arguments[0]))++frame.index;
+    if(frame.continuation==Continuation::WindowEnumeration)while(frame.index<frame.callbacks.size() && !gui_.windows.contains(frame.callbacks[frame.index].arguments[0]) && !shared_gui_window(frame.callbacks[frame.index].arguments[0],false))++frame.index;
     if (frame.index < frame.callbacks.size()) { enter_callback(state, memory); return std::nullopt; }
     // 框架即將離開堆疊；移交其參數與保留資源，無需配置並複製容器。
     const auto finished = std::move(frame); runtime_.callbacks.pop_back(); state = finished.saved;
@@ -2591,7 +2708,7 @@ std::optional<std::uint32_t> WindowsServices::resume_callback(GuestState& state,
     }
     if (finished.continuation == Continuation::OnExitTable) return invoke_runtime(state,memory,{"crt","_execute_onexit_table",1});
     if (finished.continuation == Continuation::CrtExit) {
-        auto& pending=(finished.value&(UINT64_C(1)<<33))?runtime_.quick_exit_callbacks:runtime_.exit_callbacks;
+        auto& pending=detail::exit_chain_table(runtime_,finished.value);
         if (!pending.empty()) {
             const auto target = pending.back(); pending.pop_back();
             start_callbacks(state, memory, {{target, {}}}, Continuation::CrtExit, finished.value); return std::nullopt;
@@ -2643,6 +2760,25 @@ std::optional<std::uint32_t> WindowsServices::resume_callback(GuestState& state,
     complete_call(state,memory,(finished.continuation == Continuation::ReturnCallback || finished.continuation == Continuation::ReturnUntilFailure) ? callback_value : finished.value);
     return std::nullopt;
 }
+namespace {
+void append_process_detach_callbacks(RuntimeState& runtime, std::vector<GuestCallback>& callbacks) {
+    // 直接要求載入器關閉及程序退出共用通知狀態，嵌套退出不可重送同一批通知。
+    if (!runtime.loader_shutdown) {
+        for (const auto target : runtime.image.tls_callbacks)
+            callbacks.push_back({target, {runtime.image.base, 0, 0}, true});
+    }
+    for (auto it = runtime.module_order.rbegin(); it != runtime.module_order.rend(); ++it) {
+        auto& module = runtime.loaded_modules.at(*it);
+        if (!module.attached) continue;
+        // PE 的 TLS 保留參數恆為零。程序終止時的非空指標只傳給 DllMain。
+        for (const auto target : module.image.tls_callbacks)
+            callbacks.push_back({target, {*it, 0, 0}, true});
+        if (module.image.entry) callbacks.push_back({module.image.entry, {*it, 0, 1}, false, true});
+        module.attached = false;
+    }
+    runtime.loader_shutdown = true;
+}
+}
 std::optional<std::uint32_t> WindowsServices::finish_process(GuestState& state, GuestMemory& memory, std::uint32_t code) {
     if(code && code!=0xc0000409U)report_crt_fast_fail(state,memory,"ExitProcess"); // 非 0 自行結束：回溯客體堆疊。
     // 診斷（X64ARM_TRACE_THREAD_LIFE=1）：結束碼 0 也記下發起結束的執行緒與堆疊上的主程式位址；重新進入的結束入口不重複記錄。
@@ -2650,6 +2786,25 @@ std::optional<std::uint32_t> WindowsServices::finish_process(GuestState& state, 
     // CRT callback 已可能從框架堆疊移除；以獨立入口保存退出碼，不能重跑 callback_return_。
     state.rip = process_exit_retry_; state.reg(Gpr::Rcx) = code;
     if (await_loader(state, memory)) return std::nullopt;
+    // ExitProcess 的卸載回呼必須看得到其他執行緒已結束、互斥鎖已放棄。
+    // 沿用強制終止的協調入口，不能執行其他執行緒的 FLS 或 DLL_THREAD_DETACH。
+    if(!runtime_.exiting && threads_.items.size()>1){
+        bool pending=false;
+        for(auto& [id,peer]:threads_.items){
+            if(id==threads_.current || peer.status==ThreadStatus::Exited)continue;
+            detail::prepare_forced_thread_stop(peer,code,GuestAddress{callback_return_.value+0xa0});
+            pending=true;
+        }
+        if(pending){
+            runtime_.exiting=true;
+            auto& caller=threads_.items.at(threads_.current);
+            caller.status=ThreadStatus::Waiting;
+            caller.wait={};
+            caller.wait.kind=ThreadWaitKind::LoaderRetry;
+            schedule(state,memory);
+            return std::nullopt;
+        }
+    }
     std::vector<GuestCallback> callbacks;
     msvcp_tss::append_destructors(x86_,runtime_,memory,callbacks);
     for (std::size_t i = 0; i < runtime_.fls_used.size(); ++i) {
@@ -2657,14 +2812,9 @@ std::optional<std::uint32_t> WindowsServices::finish_process(GuestState& state, 
         runtime_.fls_values[i] = 0;
     }
     sync_current_fls_mirror(memory);
-    if (!runtime_.loader_shutdown) for (const auto target : runtime_.image.tls_callbacks) callbacks.push_back({target, {runtime_.image.base, 0, 0}, true});
-    for(auto it=runtime_.module_order.rbegin();it!=runtime_.module_order.rend();++it) {
-        auto& module=runtime_.loaded_modules.at(*it);if(!module.attached)continue;
-        for(const auto target:module.image.tls_callbacks)callbacks.push_back({target,{*it,0,1},true});
-        if(module.image.entry)callbacks.push_back({module.image.entry,{*it,0,1},false,true});
-        module.attached=false;
-    }
-    if(x86_ && !runtime_.exiting && runtime_.modules.contains("msvcrtd.dll")){
+    const bool first_shutdown = !runtime_.loader_shutdown;
+    append_process_detach_callbacks(runtime_,callbacks);
+    if(x86_ && first_shutdown && runtime_.modules.contains("msvcrtd.dll")){
         const auto flags=builtin_constant_address("msvcrtd.dll","_crtDbgFlag");
         if(flags.value && (memory.load(flags,32)&32)){
             const auto base=crt_output_format::image_address(true);
@@ -2672,7 +2822,8 @@ std::optional<std::uint32_t> WindowsServices::finish_process(GuestState& state, 
         }
     }
     if (callbacks.empty()) {record_job_exit(code);(void)emit_debug_event(state,memory,debugger::ExitProcess{code});return code;}
-    runtime_.exiting = true; start_loader_callbacks(state, memory, std::move(callbacks), Continuation::Exit, code); return std::nullopt;
+    runtime_.exiting = true;
+    start_loader_callbacks(state, memory, std::move(callbacks), Continuation::Exit, code); return std::nullopt;
 }
 void WindowsServices::set_tls_allocation(GuestMemory& memory,std::size_t index,bool used) {
     // Alloc／Free 為協調生命週期邊界，所有 resident worker 在恢復前看見相同配置狀態。
@@ -2686,9 +2837,9 @@ void WindowsServices::set_tls_allocation(GuestMemory& memory,std::size_t index,b
 }
 // CRT 的無效參數／watson 路徑最終以 0xC0000409 結束程序；一次性記錄呼叫者返回位址與模組，供多核平行模式的
 // fail-fast 定位（不改變行為）。
-void WindowsServices::report_crt_fast_fail(const GuestState& state,GuestMemory& memory,std::string_view symbol){
-    std::uint64_t caller=0;
-    try{caller=memory.load(GuestAddress{state.reg(Gpr::Rsp)},x86_?32:64);}catch(const MemoryFault&){caller=0;}
+void WindowsServices::report_crt_fast_fail(const GuestState& state,GuestMemory& memory,std::string_view symbol,bool at_interrupt){
+    std::uint64_t caller=state.rip.value;
+    if(!at_interrupt)try{caller=memory.load(GuestAddress{state.reg(Gpr::Rsp)},x86_?32:64);}catch(const MemoryFault&){caller=0;}
     const auto* image=module_image(caller,true);
     std::fprintf(stderr,"crt_fast_fail pid=%u symbol=%.*s caller=0x%llx module=%s offset=0x%llx thread=%llu\n",process_id(),static_cast<int>(symbol.size()),symbol.data(),
         static_cast<unsigned long long>(caller),image?utf16_to_utf8(image->path).c_str():"?",static_cast<unsigned long long>(image?caller-image->base:0),static_cast<unsigned long long>(threads_.current));
@@ -2719,7 +2870,8 @@ void WindowsServices::report_crt_fast_fail(const GuestState& state,GuestMemory& 
         return;
     }
     // x64：依 PE unwind 資訊回溯最多 16 層。
-    GuestState walk=state;walk.rip=GuestAddress{caller};walk.reg(Gpr::Rsp)=state.reg(Gpr::Rsp)+8;
+    // int 29h 沒有 CALL 壓入的返回位址，第一層直接從中斷指令回溯。
+    GuestState walk=state;walk.rip=GuestAddress{caller};if(!at_interrupt)walk.reg(Gpr::Rsp)+=8;
     for(unsigned depth=0;depth<16;++depth){
         const auto* frame=module_image(walk.rip.value,true);if(!frame)break;
         std::fprintf(stderr,"crt_fast_fail_frame pid=%u depth=%u module=%s offset=0x%llx\n",process_id(),depth,utf16_to_utf8(frame->path).c_str(),
@@ -2736,6 +2888,26 @@ std::string_view WindowsServices::runtime_handler_name(RuntimeHandler handler) n
     return "未列名";
 }
 std::optional<std::uint32_t> WindowsServices::invoke_runtime(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service) {
+    // 靜態初始化時會連續登錄大量解構。只讓共用 CRT 表直接進入，舊版 CRT 仍由各模組路由到自己的退出表。
+    const auto register_exit=[&](const WindowsCall& call,std::string_view name)->std::uint64_t{
+        const auto target=call(0);
+        const bool quick=name.ends_with("quick_exit");
+        auto& pending=quick?runtime_.quick_exit_callbacks:runtime_.exit_callbacks;
+        // 每筆 8 位元組，保留原有的 32 MiB 防護上限。
+        constexpr std::size_t limit=std::size_t{1}<<22;
+        if(!target || pending.size()>=limit || runtime_.exiting)return name=="_onexit"?0:UINT32_MAX;
+        memory.check(GuestAddress{target},1,Access::Execute);
+        pending.push_back(target);
+        static const bool trace=std::getenv("X64ARM_TRACE_CRT_EXIT")!=nullptr;
+        if(trace)std::fprintf(stderr,"[crt_exit] pid=%u thread=%llu add=%#llx pending=%zu quick=%d\n",
+            process_id(),static_cast<unsigned long long>(threads_.current),static_cast<unsigned long long>(target),pending.size(),quick);
+        return name=="_onexit"?target:0;
+    };
+    if(service.family=="crt" && detail::exit_registration(service.symbol)){
+        const WindowsCall call(state,memory,service);
+        call.return_to(state,register_exit(call,service.symbol));
+        return std::nullopt;
+    }
     // 字元家族的操作已由不可變 descriptor 索引；完整與常駐入口共用 locale／ABI 實作。
     if(crt_character_requested() && crt_character_operation(service))return invoke_crt_character(state,memory,service);
     if(service.family=="user32.dll" || service.family=="gdi32.dll")gui_.message_threads.insert(threads_.current);
@@ -2745,10 +2917,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_runtime(GuestState& state, 
     const auto& catalog=runtime_catalog();const std::span<const WindowsServiceDescriptor> table=catalog.table;
     const auto descriptor_address=reinterpret_cast<std::uintptr_t>(&service),descriptor_begin=reinterpret_cast<std::uintptr_t>(table.data());
     const auto cached=descriptor_address>=descriptor_begin && descriptor_address-descriptor_begin<table.size_bytes() && (descriptor_address-descriptor_begin)%sizeof(WindowsServiceDescriptor)==0;
-    const auto entry=cached?(descriptor_address-descriptor_begin)/sizeof(WindowsServiceDescriptor):catalog.find(service);
+    const auto entry=cached?(descriptor_address-descriptor_begin)/sizeof(WindowsServiceDescriptor):catalog.find(service.family,service.symbol);
     Handler handler{};bool format_service=false;
     static const bool format_provider=[] {const auto* setting=std::getenv("X64ARM_CRT_FORMAT_PROVIDER");return !setting || std::string_view(setting)!="0";}();
-    if(entry<table.size()){handler=catalog.routes[entry];format_service=catalog.format[entry]!=0;}
+    if(entry<table.size()){handler=catalog.route(entry);format_service=catalog.format[entry]!=0;}
     else format_service=crt_format_symbol(service.symbol);
     if(handler){
         // uxtheme 的繪製（DrawThemeBackground 等）與緩衝繪製在 Windows 上不是可延後的 GDI 呼叫：返回時 DIB 已有內容，
@@ -2844,14 +3016,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_runtime(GuestState& state, 
                 }
                 thread.skip_thread_attach = true;
             } else {
-                if (!runtime_.loader_shutdown) for (const auto target : runtime_.image.tls_callbacks) callbacks.push_back({target, {runtime_.image.base, 0, 0}, true});
-                runtime_.loader_shutdown = true;
-                for (auto it = runtime_.module_order.rbegin(); it != runtime_.module_order.rend(); ++it) {
-                    auto& module = runtime_.loaded_modules.at(*it); if (!module.attached) continue;
-                    for (const auto target : module.image.tls_callbacks) callbacks.push_back({target, {*it, 0, 1}, true});
-                    if (module.image.entry) callbacks.push_back({module.image.entry, {*it, 0, 1}, false, true});
-                    module.attached = false;
-                }
+                append_process_detach_callbacks(runtime_,callbacks);
             }
         }
         if (callbacks.empty()) result = 0;
@@ -3139,13 +3304,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_runtime(GuestState& state, 
             }
         }
     } else if (symbol == "_c_exit")result=0; // 快速清理保留待執行的退出回呼與尚未送出的資料。
-    else if (symbol == "_crt_atexit" || symbol == "atexit" || symbol == "_onexit" || symbol=="_crt_at_quick_exit" || symbol=="at_quick_exit") {
-        auto& pending=symbol.ends_with("quick_exit")?runtime_.quick_exit_callbacks:runtime_.exit_callbacks;
-        // UCRT 的 atexit 表依需要擴充，只有配置失敗才拒絕；大型程式（UE4 等）的全域解構會登錄上萬筆。
-        // 上限只防止失控程式耗盡宿主記憶體（每筆 8 位元組，約 32 MiB）。
-        constexpr std::size_t exit_callback_limit=std::size_t{1}<<22;
-        if (!arg(0) || pending.size() >= exit_callback_limit || runtime_.exiting) result = symbol == "_onexit" ? 0 : UINT32_MAX;
-        else { memory.check(GuestAddress{arg(0)}, 1, Access::Execute); pending.push_back(arg(0)); if (symbol == "_onexit") result = arg(0); }
+    else if(detail::exit_registration(symbol)){
+        result=register_exit(arg,symbol);
     } else if(symbol=="_register_thread_local_exe_atexit_callback") {
         if(runtime_.tls_exit_callback)return 3;
         if(arg(0))memory.check(GuestAddress{arg(0)},1,Access::Execute);
@@ -3316,7 +3476,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_runtime(GuestState& state, 
         if(arg(0) && !arg(1))(void)free_heap(memory,arg(0),state);
         else if(arg(1)>heap_max_request)memory.store(GuestAddress{runtime_.errno_cell},32,12);
         else {
-            result=arg(0)?reallocate_heap(memory,arg(0),arg(1),state):allocate_heap(memory,arg(1));
+            // realloc(NULL, n) 等同 malloc(n)：同樣先取配置區的級距區塊（原本一律落在一般 heap，之後的 free／realloc 都只能由協調者處理）。
+            if(arg(0))result=reallocate_heap(memory,arg(0),arg(1),state);
+            else{result=guest_heap_allocate(memory,arg(1));if(!result)result=allocate_heap(memory,arg(1));}
             if(!result && retry_allocation(arg(1)))return std::nullopt;
         }
     } else if (symbol == "_recalloc") {
@@ -3348,7 +3510,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_runtime(GuestState& state, 
             result=static_cast<std::uint32_t>(memory.compare(GuestAddress{arg(0)},GuestAddress{arg(1)},static_cast<std::size_t>(count)));
         } else {
             if(symbol=="memset")memory.fill(GuestAddress{arg(0)},static_cast<std::uint8_t>(arg(1)),static_cast<std::size_t>(count));
-            else memory.move(GuestAddress{arg(0)},GuestAddress{arg(1)},static_cast<std::size_t>(count));
+            else move_crt_range(memory,arg(0),arg(1),static_cast<std::size_t>(count));
             result=arg(0);
         }
     } else if (symbol == "strstr" || symbol == "strchr" || symbol == "strrchr") {
@@ -3388,6 +3550,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_runtime(GuestState& state, 
         if(!bounded && !terminated)throw HostCallFault("CRT 來源字串沒有上限內的 NUL");
         tail.resize(tail.size()+stride);memory.write(address(arg(0),length),tail);result=arg(0);
     } else if (symbol == "strcpy" || symbol == "strncpy") {
+        const bool bounded=symbol=="strncpy";
+        if(detail::copy_crt_string(memory,arg(0),arg(1),false,bounded,bounded?arg(2):0,state.reg(Gpr::Rsp),x86_?4:8)){
+            arg.return_to(state,arg(0));return std::nullopt;
+        }
         std::vector<std::uint8_t> bytes;
         if (symbol == "strcpy") bytes = bytes_of(read_ansi(memory, arg(1)));
         else {
@@ -3634,7 +3800,7 @@ void WindowsServices::audit_runtime_services(std::ostream& out) {
     out<<"],\"services\":[";std::size_t mismatches=0;
     for(std::size_t i=0;i<table.size();++i){
         const auto& d=table[i];out<<(i?",":"")<<"\n{\"index\":"<<i<<",\"family\":";text(d.family);out<<",\"symbol\":";text(d.symbol);out<<',';abi(d);
-        const auto group_route=catalog.group_handlers[audit.origin[i]];const auto declared=catalog.routes[i];mismatches+=group_route!=declared;
+        const auto group_route=catalog.group_handlers[audit.origin[i]];const auto declared=catalog.route(i);mismatches+=group_route!=declared;
         out<<",\"group\":"<<audit.origin[i]<<",\"route\":";text(runtime_handler_name(declared));
         if(group_route!=declared){out<<",\"group_route\":";text(runtime_handler_name(group_route));}out<<'}';
     }

@@ -87,7 +87,7 @@ inline bool wrong_member_abi(unsigned ver,std::string_view symbol,bool x86){
     const auto it=variants->find(ver);
     return it==variants->end() || it->second->x86!=x86;
 }
-inline void add_member_descriptors(std::vector<WindowsServiceDescriptor>& all){
+inline auto add_member_descriptors(std::vector<WindowsServiceDescriptor>& all){
     for(const auto dll:{"msvcp60.dll","msvcp70.dll","msvcp71.dll","msvcp110.dll"}){
         const auto ver=msvcp_detail::stream_version(dll);
         for(const auto* group:{&position_bindings(),&io_bindings()})
@@ -119,6 +119,10 @@ inline void add_member_descriptors(std::vector<WindowsServiceDescriptor>& all){
     };
     for(const auto dll:table_providers)add_remaining(dll);
     for(const auto dll:{"msvcp80.dll","msvcp120_app.dll","msvcp_win.dll"})add_remaining(dll);
-    for(const auto& [label,entry]:vector_deletes())all.push_back({delete_family,label,entry.x86?1U:2U});
+    for(const auto& [label,entry]:vector_deletes()){
+        seen.emplace(delete_family,label);
+        all.push_back({delete_family,label,entry.x86?1U:2U});
+    }
+    return seen;
 }
 }

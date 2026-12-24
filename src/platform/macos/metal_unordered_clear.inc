@@ -59,6 +59,7 @@ bool MetalGl::graphics_clear_unordered(const GraphicsView& view,std::array<std::
     std::array<std::uint8_t,16> pattern{};unsigned size=0;
     if(!metal_unordered_clear_pattern(view,values,floating,pattern,size))return false;
     const auto& desc=view.resource->desc;
+    settle_clears(view.resource.get());
     graphics_trace_clear(view,values,floating);
     if(metal_gpu_unordered_clear()){
         auto& r=metal_resource(view.resource);

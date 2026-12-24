@@ -19,10 +19,10 @@
                         if(!owner)result=invalid_data;
                         else{loader.data=owner->base+memory.load(GuestAddress{found},32);loader.size=memory.load(GuestAddress{found+4},32);loader.loaded=true;}
                     }
-                    if(!result){auto id=create(Kind::DataLoader);id->data_loader=std::move(loader);write_pointer(arg(out),id->root);}
+                    if(!result){auto id=create(Kind::DataLoader);*id->data_loader=std::move(loader);write_pointer(arg(out),id->root);}
                 }
             }else{
-                const auto id=typed(arg(0),Kind::DataLoader);auto& loader=id->data_loader;
+                const auto id=typed(arg(0),Kind::DataLoader);auto& loader=*id->data_loader;
                 if(symbol=="DataLoaderLoad" && loader.source==1){
                     const auto opened=filesystem_.open_reader(loader.path);
                     if(opened.error)result=loader.d3d10?0x88790002U:0x887c0002U;

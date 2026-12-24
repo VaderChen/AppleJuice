@@ -264,7 +264,7 @@ bool WindowsServices::dispatch_wave_callbacks(GuestMemory& memory,bool reuse_onl
     const auto saved_error=last_error_;bool started=false;
     const auto stack=std::max(UINT64_C(65536),runtime_.image.stack_size);
     if(wave_callback_registration_ && !registered_waits_.contains(wave_callback_registration_))wave_callback_registration_=0;
-    while(!wave_callback_registration_ && !wave_callbacks_.empty() && registered_waits_.size()<64){
+    while(!wave_callback_registration_ && !wave_callbacks_.empty() && !pool_workers_full()){
         if(reuse_only && !idle_wait_worker_available(stack))break;
         const auto worker=acquire_wait_worker(threads_.items.at(threads_.current).context,memory,stack);if(!worker)break;
         RegisteredWait work;work.worker=worker;

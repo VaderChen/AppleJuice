@@ -62,7 +62,8 @@ public:
     bool begin_private();
     bool promote_requested() const noexcept;
     void end_private();
-    void await_shared();
+    // service：等待期間約每毫秒呼叫一次，讓呼叫端處理其他程序送來的請求；對方可能正同步等待本程序回覆。
+    void await_shared(const std::function<void()>& service={});
     SharedMutexState state_locked();
     void abandon(std::uint64_t thread);
     bool owned() const noexcept;
@@ -71,6 +72,7 @@ public:
     int lock_descriptor() const noexcept;
 };
 struct OpenSharedMutex {std::shared_ptr<SharedMutex> mutex;std::uint32_t error{};bool existed{};};
-OpenSharedMutex open_shared_mutex(const std::string& session,std::u16string name,bool create,std::uint64_t owner=0,std::uint32_t recursion=1,const ObjectSecurityFactory& security={});
+OpenSharedMutex open_shared_mutex(const std::string& session,std::u16string name,bool create,std::uint64_t owner=0,std::uint32_t recursion=1,const ObjectSecurityFactory& security={},
+                                  const std::function<void()>& service={});
 OpenSharedMutex inherit_shared_mutex(const std::string& session,int descriptor);
 }

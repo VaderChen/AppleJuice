@@ -10,12 +10,15 @@ function(x64arm_vkd3d_patch path before after)
   endif()
   # 額外參數是明確接受的舊修補版本；逐一完整比對，讓既有依賴快取可升級。
   # 不以任意 marker 跳過失配，也不重置整份依賴來源。
+  # 舊修補版本常包含原文（在原文前後插入）：先找舊版本，否則會在舊版本旁再插入一份。
   set(previous_index 3)
-  while(found EQUAL -1 AND previous_index LESS ARGC)
+  set(previous_found -1)
+  while(previous_found EQUAL -1 AND previous_index LESS ARGC)
     set(previous "${ARGV${previous_index}}")
-    string(FIND "${source}" "${previous}" found)
-    if(NOT found EQUAL -1)
+    string(FIND "${source}" "${previous}" previous_found)
+    if(NOT previous_found EQUAL -1)
       set(before "${previous}")
+      set(found "${previous_found}")
     endif()
     math(EXPR previous_index "${previous_index} + 1")
   endwhile()

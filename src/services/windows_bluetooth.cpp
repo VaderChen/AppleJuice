@@ -245,7 +245,7 @@ void WindowsServices::cancel_bluetooth_thread(GuestState& state,GuestMemory& mem
     }
 }
 void WindowsServices::poll_bluetooth(GuestMemory& memory){
-    if(!bluetooth_)return;auto& bt=*bluetooth_;bt.family.pump();if(!bt.family.delivery_pending() || registered_waits_.size()>=64 || threads_.items.empty())return;
+    if(!bluetooth_)return;auto& bt=*bluetooth_;bt.family.pump();if(!bt.family.delivery_pending() || pool_workers_full() || threads_.items.empty())return;
     const auto saved_error=last_error_;struct Restore{std::uint32_t& target;std::uint32_t value;~Restore(){target=value;}} restore{last_error_,saved_error};
     auto& state=threads_.items.at(threads_.current).context;const auto worker=acquire_wait_worker(state,memory,std::max(UINT64_C(65536),runtime_.image.stack_size));if(!worker)return;
     const auto value=allocate_heap(memory,516);if(!value)return;const auto event=allocate_heap(memory,x86_?12U:24U);if(!event){(void)free_heap(memory,value,state);return;}

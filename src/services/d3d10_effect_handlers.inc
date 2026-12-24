@@ -36,7 +36,7 @@
             }else if(symbol=="FxTechniqueGetDesc"){
                 require(id->effect_valid);const auto& technique=program.techniques[id->effect_technique];std::vector<std::uint8_t> bytes(pointer_size+8);const auto name=fx_string(owner,technique.name);std::memcpy(bytes.data(),&name,pointer_size);put_word(bytes,pointer_size,static_cast<std::uint32_t>(technique.passes.size()));put_word(bytes,pointer_size+4,static_cast<std::uint32_t>(technique.annotations.size()));memory.write(GuestAddress{arg(1)},bytes);
             }else if(symbol=="FxPassApply" || symbol=="FxPassGetDesc"){
-                require(id->effect_valid);const auto& pass=program.techniques[id->effect_technique].passes[id->effect_pass];auto context=object(object(owner->device).identity->context10).identity;
+                require(id->effect_valid);const auto& pass=program.techniques[id->effect_technique].passes[id->effect_pass];auto context=object(object(owner->device).identity->immediate_context).identity;
                 if(symbol=="FxPassGetDesc"){
                     std::uint64_t shader=0;std::uint32_t stencil=0,mask=UINT32_MAX;std::array<std::uint32_t,4> factor{0x3f800000,0x3f800000,0x3f800000,0x3f800000};
                     for(const auto& assignment:pass.assignments){if(assignment.state==6)shader=fx_object(owner,assignment,0);else if(assignment.state>=9 && assignment.state<=11){const auto values=fx_numeric(owner,assignment);require(!values.empty());if(assignment.state==9)stencil=fx_integer(values[0]);else if(assignment.state==11)mask=fx_integer(values[0]);else {require(values.size()==4);for(unsigned i=0;i<4;++i)factor[i]=fx_float(values[i]);}}}

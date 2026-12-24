@@ -277,7 +277,7 @@ std::optional<std::uint64_t> WindowsServices::file_io_poll_deadline(const Shared
            file==files_.end() || !file->second.pipe || !file->second.pipe->uses_wake(wake))return {};
         deadline=std::min(deadline,io.pipe_poll_deadline);
     }
-    for(const auto& [id,thread]:threads_.items){
+    for(const auto& [id,thread]:live_items()){
         if(thread.status!=ThreadStatus::Waiting || thread.wait.kind!=ThreadWaitKind::FileIo)continue;
         // WaitNamedPipe、OVERLAPPED／event 查詢與 socket 等待沿用原輪詢；僅接受已登錄的普通管道 I/O。
         if(thread.wait.handles.size()!=1 || !thread.wait.handles.front() ||
@@ -690,22 +690,25 @@ bool unlocked_read(const HostFile& file,std::span<std::uint8_t> bytes,std::uint6
 // 整段讀進客體：進入與返回時都持有 guard。回傳 false 時可能已寫入前段（同步讀取完成前緩衝內容本來就未定），由完整路徑重做。
 bool unlocked_read_into(GuestMemory& memory,std::shared_lock<detail::ParallelMappingLock>& guard,const HostFile& file,
                         std::uint64_t buffer,std::size_t extent,std::uint64_t offset,std::size_t& transferred){
-    thread_local std::vector<std::uint8_t> staging;thread_local NativeSegments segments;transferred=0;
-    if(staging.size()<std::min(extent,unlocked_read_chunk))staging.resize(std::min(extent,unlocked_read_chunk));
+    thread_local NativeSegments segments;transferred=0;
+    if(!extent)return true;
+    const auto staging=file_read_prefetch::staging().prepare(std::min(extent,unlocked_read_chunk));
+    if(staging.empty())return false;
     while(transferred<extent){
         const auto length=std::min(extent-transferred,unlocked_read_chunk);std::size_t got=0;
         guard.unlock();
-        const bool read=unlocked_read(file,std::span(staging).first(length),offset+transferred,got);
-        for(std::size_t done=0;read && done<got;){
+        const bool read=unlocked_read(file,staging.first(length),offset+transferred,got);
+        guard.lock();
+        if(!read)return false;
+        for(std::size_t done=0;done<got;){
+            // 段與段之間讓出映射鎖。最後一段沿用已持有的鎖，直接進入完成流程或下輪讀取。
+            if(done){guard.unlock();guard.lock();}
             const auto piece=std::min(got-done,unlocked_store_piece);
-            guard.lock();
             if(!worker_target(memory,buffer+transferred+done,piece,segments))return false;
             const auto* source=staging.data()+done;
             for(const auto& [data,size]:segments){std::memcpy(data,source,size);source+=size;}
-            done+=piece;guard.unlock();
+            done+=piece;
         }
-        guard.lock();
-        if(!read)return false;
         transferred+=got;
         if(got<length)break;
     }
@@ -738,7 +741,7 @@ bool WindowsServices::file_read_worker(GuestState& state,GuestMemory& memory){
         const auto size=file.native->current_size();
         const auto extent=static_cast<std::size_t>(std::min<std::uint64_t>(count,size>offset?size-offset:0));
         if(!extent || file.native->validate_io(offset,count,false,0))return reject(file_read_prefetch::WorkerExtent);
-        std::size_t transferred=0;bool shared=false;std::shared_ptr<std::vector<std::uint8_t>> bounce;
+        std::size_t transferred=0;bool shared=false;std::shared_ptr<const std::uint8_t[]> bounce;
         auto* const unlocked=unlocked_read_guard();const auto native=file.native;const auto object=file.object;
         auto read=WorkerRead::Target;
         if(unlocked){
@@ -751,25 +754,21 @@ bool WindowsServices::file_read_worker(GuestState& state,GuestMemory& memory){
             // 目的範圍不可直接寫入（寫入時複製、可執行、宿主更新頁、與其他位址別名等）：讀進宿主暫存，協調者完成時以一般客體寫入
             // 搬入（保留寫入時複製、程式碼失效等完整語義），協調者只做記憶體複製、不在獨占鎖下讀磁碟。FH6 載入畫面約四分之三的
             // overlapped 讀取屬此類。暫存上限 8 MiB；同一 worker 的暫存在協調者用完後重複使用。
-            constexpr std::size_t bounce_limit=std::size_t{8}<<20;
-            if(extent>bounce_limit)return reject(file_read_prefetch::WorkerTarget);
-            thread_local std::shared_ptr<std::vector<std::uint8_t>> spare;
-            try{
-                if(!spare || spare.use_count()!=1)spare=std::make_shared<std::vector<std::uint8_t>>();
-                spare->resize(extent);
-            }catch(const std::bad_alloc&){spare.reset();return reject(file_read_prefetch::WorkerTarget);}
+            auto& spare=file_read_prefetch::staging();
+            const auto bytes=spare.prepare(extent);
+            if(bytes.empty())return reject(file_read_prefetch::WorkerTarget);
             transferred=0;
             if(unlocked){
                 // 之後只登錄預讀紀錄並交回協調者，不再碰客體或服務狀態，不必重新取鎖。
                 unlocked->unlock();
-                if(!unlocked_read(*native,std::span<std::uint8_t>(*spare),offset,transferred))return reject(file_read_prefetch::WorkerError);
+                if(!unlocked_read(*native,bytes,offset,transferred))return reject(file_read_prefetch::WorkerError);
             }else while(transferred<extent){
-                const auto io=native->read(std::span<std::uint8_t>(*spare).subspan(transferred),offset+transferred,0);
+                const auto io=native->read(bytes.subspan(transferred),offset+transferred,0);
                 if(io.error)return reject(file_read_prefetch::WorkerError);
                 if(!io.bytes)break;
                 transferred+=static_cast<std::size_t>(io.bytes);
             }
-            bounce=spare;file_read_prefetch::note(file_read_prefetch::WorkerBounce);
+            bounce=spare.share();file_read_prefetch::note(file_read_prefetch::WorkerBounce);
         }
         if(shared)file_read_prefetch::note(file_read_prefetch::WorkerShared);
         file_read_prefetch::note(file_read_prefetch::WorkerPut);
@@ -1523,7 +1522,22 @@ std::optional<std::uint32_t> WindowsServices::invoke_file_io(GuestState &state, 
                     }
                     set_file_io_signaled(io.handle, false);
                     pending_file_io_.push_back(io);
-                    poll_file_io(memory);
+                    try {
+                        poll_file_io(memory);
+                    } catch (...) {
+                        // 協調者本地服務失敗時會還原後由完整路徑重做：其他待命 I/O 的客體緩衝故障不可留下這筆尚未嘗試的要求，
+                        // 否則會重複排入。這筆已完成就不能重做（資料已送出或取走），照常回報結果。
+                        if (!local_plain_service_)
+                            throw;
+                        const auto own = std::find_if(pending_file_io_.begin(), pending_file_io_.end(), [&](const auto &p) {
+                            return p.handle == io.handle && p.thread == io.thread && p.overlapped == io.overlapped;
+                        });
+                        if (own == pending_file_io_.end() || !(own->done || own->attempted)) {
+                            if (own != pending_file_io_.end())
+                                pending_file_io_.erase(own);
+                            throw LocalServiceRefused{};
+                        }
+                    }
                     const auto current =
                         std::find_if(pending_file_io_.begin(), pending_file_io_.end(), [&](const auto &p) {
                             return p.handle == io.handle && p.thread == io.thread && p.overlapped == io.overlapped;

@@ -36,6 +36,18 @@ void store_pair(Value& slot,const Value& value) noexcept {
 #endif
     slot=value;
 }
+// 與 store_pair 對稱：worker 仍可能回填同一槽位時，以單一 LDP 讀出一致的 {鍵,值}。
+template<class Value>
+Value load_pair(const Value& slot) noexcept {
+#if defined(__aarch64__)
+    if constexpr(sizeof(Value)==16 && alignof(Value)>=16 && std::is_trivially_copyable_v<Value>){
+        std::uint64_t words[2];Value value;
+        __asm__ volatile("ldp %0, %1, [%2]" : "=&r"(words[0]),"=&r"(words[1]) : "r"(&slot) : "memory");
+        std::memcpy(&value,words,sizeof words);return value;
+    }
+#endif
+    return slot;
+}
 template<class Table,class Value>
 void direct_refill(Table& table,std::uint64_t key,const Value& value) noexcept {
     store_pair(direct_slot(table,key),value);
@@ -56,7 +68,14 @@ std::size_t position(std::span<Entry,Extent> slots,std::uint64_t key,Key key_of,
 template<class Entry,std::size_t Extent,class Key,class Occupied>
 Entry* find(std::span<Entry,Extent> slots,std::uint64_t key,Key key_of,Occupied occupied) noexcept {
     if(slots.empty())return nullptr;
-    auto& slot=slots[position(slots,key,key_of,occupied)];return std::invoke(occupied,slot)?&slot:nullptr;
+    // 並行新增時，每次探測只能依同一次發布判定。讀空後即使別的鍵剛填入也不能直接回傳。
+    assert(std::has_single_bit(slots.size()));
+    const auto mask=slots.size()-1;
+    for(auto at=index(key,mask);;at=(at+1)&mask){
+        auto& slot=slots[at];
+        if(!std::invoke(occupied,slot))return nullptr;
+        if(std::invoke(key_of,slot)==key)return &slot;
+    }
 }
 template<class Source,class Destination,class Key,class Occupied>
 void rehash(const Source& source,Destination& destination,Key key_of,Occupied occupied) noexcept {

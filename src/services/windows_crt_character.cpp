@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <stdexcept>
 #include <unicode/uchar.h>
 
 namespace x64arm {
@@ -93,14 +94,23 @@ const CrtCharacterOperation* crt_character_operation(const WindowsServiceDescrip
     if(service.family!="crt")return nullptr;
     const auto table=runtime_service_descriptors();
     // 只快取不可變 descriptor 的操作身分；locale 與客體資料每次由當前執行緒取用。
+    // 近六萬筆描述元只有少數屬於此類：每筆存編號而不是指標（0 代表沒有對應操作）。
     static const auto operations=[table] {
-        std::vector<const CrtCharacterOperation*> result;result.reserve(table.size());
-        for(const auto& descriptor:table)result.push_back(find_operation(descriptor));
+        struct Index {std::vector<const CrtCharacterOperation*> items{nullptr};std::vector<std::uint16_t> slots;} result;
+        result.slots.reserve(table.size());
+        for(const auto& descriptor:table){
+            const auto* operation=find_operation(descriptor);
+            if(!operation){result.slots.push_back(0);continue;}
+            const auto found=std::find(result.items.begin()+1,result.items.end(),operation);
+            result.slots.push_back(static_cast<std::uint16_t>(found-result.items.begin()));
+            if(found==result.items.end())result.items.push_back(operation);
+        }
+        if(result.items.size()>UINT16_MAX)throw std::length_error("CRT 字元操作過多");
         return result;
     }();
     const auto address=reinterpret_cast<std::uintptr_t>(&service),begin=reinterpret_cast<std::uintptr_t>(table.data());
     if(address>=begin && address-begin<table.size_bytes() && (address-begin)%sizeof(service)==0)
-        return operations[(address-begin)/sizeof(service)];
+        return operations.items[operations.slots[(address-begin)/sizeof(service)]];
     return find_operation(service);
 }
 bool crt_character_requested() noexcept{
@@ -109,7 +119,7 @@ bool crt_character_requested() noexcept{
 }
 std::optional<std::uint32_t> WindowsServices::invoke_crt_character(GuestState& state,GuestMemory& memory,
                                                                 const WindowsServiceDescriptor& service,
-                                                                const ResidentHostEnvironment* environment){
+                                                                const ResidentHostEnvironment* environment,std::uint64_t worker_thread){
     const auto* operation=crt_character_operation(service);
     if(!operation)throw HostCallFault("CRT 字元操作沒有對應契約");
     const WindowsCall arg(state,memory,service);
@@ -145,12 +155,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_character(GuestState& s
         if(c=='_'){retained=true;return returned(1);}
     }
     std::uint64_t locale=operation->explicit_locale?arg(operation->kind==Kind::Mask?2U:1U):0;
-    if(!locale)locale=selected_crt_locale(threads_.current).address;
+    if(!locale)locale=selected_crt_locale(worker_thread?worker_thread:threads_.current).address;
     // 尚未建立 locale 物件時就是 CRT 初始 C locale；查詢不為單一字元配置客體堆積。
     static const CrtLocaleCategory initial_locale{};const auto* category=&initial_locale;
     if(locale){
         const auto found=runtime_.crt_locales.find(locale);
         if(found==runtime_.crt_locales.end()){
+            // 無效 locale 要寫 errno 並可能呼叫無效參數處理常式：worker 不處理。
+            if(worker_thread)throw LocalServiceRefused{};
             if(environment)environment->restore();
             memory.store(GuestAddress{runtime_.errno_cell},32,22);
             if(current_invalid_parameter_handler()){
@@ -167,6 +179,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_character(GuestState& s
     if(operation->kind==Kind::Lower || operation->kind==Kind::Upper){
         const bool upper=operation->kind==Kind::Upper;
         if(!category->codepage)return returned(upper && c>='a' && c<='z'?c-32:!upper && c>='A' && c<='Z'?c+32:c);
+        // 具名 locale 的寬字元要經 ICU 依語言對應：與不分大小寫比較相同，worker 交回協調者。
+        if(operation->wide && worker_thread)throw LocalServiceRefused{};
         if(operation->wide)return returned(windows_crt_map_character(static_cast<char16_t>(c),*category,upper));
         if(c>255)return returned(c); // EOF 及既有超範圍輸入保持值。
         const auto& table=windows_crt_character_table(*category);

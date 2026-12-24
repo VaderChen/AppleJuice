@@ -1,5 +1,6 @@
 #include "x64arm/windows_services.hpp"
 #include "visible_processors.hpp"
+#include "x64arm/processor_information.hpp"
 #include "x64arm/windows_power.hpp"
 #include "x64arm/windows_power_values.hpp"
 #include "x64arm/unicode.hpp"
@@ -104,7 +105,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_power(GuestState& state,Gue
             else if(level==5){const auto value=native_power_battery_state();if(!value)return finish(0xc00000bbU);memory.write(GuestAddress{output},*value);}
             else if(level==12){const auto value=native_system_power_information();if(!value)return finish(0xc00000bbU);memory.write(GuestAddress{output},*value);}
             else {
-                const auto value=native_processor_power_information(visible_processors(runtime_.processor_count,x86_).count());
+                auto value=native_processor_power_information(visible_processors(runtime_.processor_count,x86_).count());
+                // 宿主不公開即時頻率（Apple 晶片沒有 hw.cpufrequency）時，回報處理器身分的標稱頻率，與登錄檔的 ~MHz 相同；
+                // 程式多半以此選擇預設畫質，回報不支援會被當成 0 MHz。連標稱值都不知道時維持不支援。
+                if(const auto& identity=memory.processor_identity();!value && (identity.base_mhz || identity.maximum_mhz)){
+                    const auto mhz=processor_timestamp_mhz(identity.base_mhz,identity.maximum_mhz);
+                    value.emplace(visible_processors(runtime_.processor_count,x86_).count());
+                    for(std::size_t i=0;i<value->size();++i)(*value)[i]={static_cast<std::uint32_t>(i),mhz,mhz,mhz,0,0};
+                }
                 if(!value || value->size()!=visible_processors(runtime_.processor_count,x86_).count())return finish(0xc00000bbU);
                 for(std::size_t i=0;i<value->size();++i)for(unsigned field=0;field<6;++field)
                     memory.store(GuestAddress{output+i*24+field*4},32,(*value)[i][field]);

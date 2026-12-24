@@ -53,6 +53,8 @@ namespace dns_detail {struct Record;}
 namespace wlan {class Backend;}
 // 協調者本地一般服務的 provider 要啟動客體回呼時丟出；呼叫端恢復狀態交回完整路徑。
 struct LocalServiceRefused {};
+// 服務內部的巢狀呼叫要等同程序另一條執行緒的登錄交易時丟出；最外層服務入口還原狀態、等交易完成後重做整個服務。
+struct RegistryIoDeferred {};
 struct ResidentHostEnvironment;
 struct PrivateKeyStoreContext;
 class SharedPolicy;
@@ -134,6 +136,7 @@ namespace compound {struct Node;struct Document;}
 struct SafeArrayState;
 struct GdiplusState;
 struct RibbonState;
+struct VirtualDesktopState;
 struct TaskDialogState;
 struct OpenclState;
 // 建立在 D3D12 上的 API（DirectML）錄製的重播回呼：參數為裝置的共用後端，以及由 ID3D12Resource 取得 GPU 資源的函式。
@@ -325,6 +328,8 @@ public:
     // 不取共用命名空間鎖，判斷這組 handle 是否「可能」就緒（resolve_thread_waits 與前置判斷共用）。
     bool wait_may_be_ready(const std::vector<std::uint64_t>& handles,bool all,std::uint64_t thread_id);
     bool resident_runnable_waiting(std::span<GuestState* const>) const override;
+    bool completion_poll_needed() const;
+    bool dwrite_local_eligible(const GuestState&,std::string_view symbol) const;
     void trace_guest_thread_waits(std::FILE* out,const GuestMemory* memory=nullptr) const;
     // 診斷傾印附帶：各 D3D12 fence 的完成值、已提交值與尚未觸發的事件登記（事件 handle@目標值），對照執行緒等待的 handle。
     void trace_d3d12_fences(std::FILE* out) const;
@@ -332,6 +337,8 @@ public:
     void trace_event_operation(char operation,std::uint64_t handle,std::uint64_t thread,std::uint64_t caller) const;
     GuestState* resident_idle_replacement(GuestState&,GuestMemory&,std::span<GuestState* const>) override;
     bool resident_block_service_impl(GuestState&,GuestMemory&,std::span<GuestState* const>,GuestState*&,int* outcome);
+    // 條件變數的通知對象都停駐在 slot 上（或沒有未通知的等待者）時就地通知並解析，回傳 true 表示通知已完成。
+    bool resident_notify_parked_condition(GuestMemory&,std::span<GuestState* const> active,std::uint64_t condition,bool all);
     std::optional<std::uint64_t> resident_condition_target(GuestMemory&,const GuestState&,const GuestThread&,
                                                           std::span<GuestState* const>,std::uint64_t condition);
 #endif
@@ -352,6 +359,9 @@ public:
 #endif
 #ifdef X64ARM_HOST_SERVICES_RESIDENT_INPLACE
     bool resident_inplace_service(GuestAddress) const noexcept override;
+#ifdef X64ARM_HOST_SERVICES_PRESENTED_FRAMES
+    std::uint64_t presented_frames() const noexcept override;
+#endif
     bool resident_mapping_contended() const noexcept override;
 #endif
 #endif
@@ -495,10 +505,13 @@ public:
     // 保留供 handle 與結束碼查詢，逐一走訪的成本會隨程序存活時間上升。表大小改變即重建；
     // 走訪時已結束者過半也重建，熱路徑只看未結束者。複本指向另一份執行緒表，一律重建。
     struct ResidentThreadIndex {
+        using Node=decltype(ThreadRuntime::items)::iterator;
         std::vector<std::pair<std::uint64_t,const GuestThread*>> live;
+        std::shared_ptr<const std::vector<Node>> nodes; // 與 live 同一批節點；走訪者持有快照，不必在鎖內執行迴圈本體。
         std::unordered_map<const GuestState*,std::uint64_t> contexts;
+        std::uint64_t last_id{}; // 已收錄的最大識別碼：識別碼只增不減，新增執行緒時只需接上其後的節點。
         std::size_t size{SIZE_MAX};
-        bool stale{true};
+        bool stale{true},prune{}; // stale：節點曾被移除，須整張重建；prune：只需濾掉已結束的執行緒。
         std::mutex mutex;
         // 「context 位址 → 執行緒」的身分世代：全程序唯一，只在執行緒項目被移除或索引換成另一份執行緒表時更換。
         // 重建索引不改變既有對應，resident_context_key 的每執行緒快取因此跨重建仍有效。
@@ -510,12 +523,33 @@ public:
         ResidentThreadIndex()=default;
         ResidentThreadIndex(const ResidentThreadIndex&) {}
         ResidentThreadIndex& operator=(const ResidentThreadIndex&) {
-            std::lock_guard lock(mutex);live.clear();contexts.clear();size=SIZE_MAX;stale=true;retire_identities();return *this;
+            std::lock_guard lock(mutex);live.clear();nodes.reset();contexts.clear();size=SIZE_MAX;stale=true;retire_identities();return *this;
         }
     };
     mutable ResidentThreadIndex resident_threads_;
     ResidentThreadIndex& resident_thread_index(std::unique_lock<std::mutex>&) const;
     std::vector<std::pair<std::uint64_t,GuestThread*>> live_threads();
+    // 只走訪未結束的執行緒（可能含剛結束、尚未濾掉者），順序與 threads_.items 相同。已結束的執行緒節點在程序期間都保留，
+    // 整張表的大小是曾建立過的總數；條件須排除已結束者的查詢一律用這裡，不直接走訪 threads_.items。
+    class LiveThreadItems {
+        std::shared_ptr<const std::vector<ResidentThreadIndex::Node>> nodes_;
+    public:
+        explicit LiveThreadItems(std::shared_ptr<const std::vector<ResidentThreadIndex::Node>> nodes):nodes_(std::move(nodes)){}
+        struct Iterator {
+            const ResidentThreadIndex::Node* at;
+            auto& operator*() const {return **at;}
+            Iterator& operator++(){++at;return *this;}
+            bool operator!=(const Iterator& other) const {return at!=other.at;}
+        };
+        Iterator begin() const {return {nodes_->data()};}
+        Iterator end() const {return {nodes_->data()+nodes_->size()};}
+        const std::vector<ResidentThreadIndex::Node>& nodes() const {return *nodes_;}
+    };
+    LiveThreadItems live_items() const;
+    template<class Predicate> bool any_live_thread(Predicate&& matches) const {
+        for(const auto& item:live_items())if(matches(item))return true;
+        return false;
+    }
     int mapping_session_descriptor();
     std::optional<std::uint32_t> invoke_ip_neighbor(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::uint32_t route_table_rows(const NetworkConfiguration&,std::uint16_t,std::vector<std::array<std::uint8_t,104>>&);
@@ -663,7 +697,13 @@ private:
     bool registry_io_busy_{};
     std::uint64_t registry_io_owner_{};
     bool registry_io_ready() const;
-    bool defer_registry_io_call(GuestState&,GuestMemory&);
+    bool defer_registry_io_call(GuestState&,GuestMemory&,bool nested);
+    void park_registry_io_call(GuestState&,GuestMemory&);
+    bool registry_dependent_call(std::string_view family,std::string_view symbol) const;
+    // nested_service 進入 invoke 前設定，入口讀取後清除：只有客體直接呼叫的入口承接 RegistryIoDeferred。
+    bool nested_service_entry_{};
+    unsigned registry_retry_scopes_{};
+    std::size_t registry_turns_{};
     void await_registry_io(GuestState&,GuestMemory&,const std::function<void()>&);
     OpenGlState opengl_;
     std::optional<std::uint32_t> invoke_opengl(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -1171,6 +1211,8 @@ private:
     void publish_gui_window(std::uint64_t);
     void unpublish_gui_window(std::uint64_t);
     std::uint64_t find_gui_window(GuestMemory&,const WindowsCall&,std::string_view);
+    // 桌面上所有程序的頂層視窗，由上而下排列；thread 非零時只列該公開執行緒識別碼擁有的視窗。
+    std::vector<std::uint64_t> top_level_windows(std::uint64_t desktop,std::uint32_t thread=0);
     std::optional<SharedWindowInfo> shared_gui_window(std::uint64_t,bool enforce_job=true);
     // 對話框擁有者正規化：NULL、桌面視窗與同桌面其他程序的視窗回 0（等同沒有擁有者），本程序視窗（含短控制代碼）回完整控制代碼，無效視窗回 nullopt。
     std::optional<std::uint64_t> dialog_owner(std::uint64_t owner);
@@ -1595,6 +1637,7 @@ private:
     std::optional<std::uint32_t> invoke_gdiplus(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::shared_ptr<GdiplusState> gdiplus_;
     std::shared_ptr<RibbonState> ribbon_;
+    std::shared_ptr<VirtualDesktopState> virtual_desktops_;
     std::shared_ptr<TaskDialogState> task_dialogs_;
     std::shared_ptr<OpenclState> opencl_;
     std::shared_ptr<VulkanState> vulkan_;
@@ -1625,7 +1668,7 @@ private:
     bool d3d12_record(GuestMemory&,std::uint64_t list,D3D12Replay replay);
     std::uint64_t d3d12_device_of(std::uint64_t object) const;
     bool d3d12_resource_width(std::uint64_t resource,std::uint64_t& width) const;
-    bool d3d12_swap_windowed(std::uint64_t swap) const;
+    bool d3d12_swap_query_local(std::uint64_t swap) const;
     std::optional<std::uint32_t> invoke_webview2(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_webbrowser(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     bool begin_webbrowser_com(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -1653,6 +1696,8 @@ private:
     std::optional<std::uint32_t> resume_task_dialog(GuestState&,GuestMemory&,std::uint64_t,std::uint64_t);
     bool begin_ribbon_com(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_ribbon(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    bool begin_virtual_desktop_com(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> invoke_virtual_desktop(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::shared_ptr<SafeArrayState> safe_arrays_;
     std::shared_ptr<MsxmlState> msxml_;
     bool begin_msxml_com(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -1854,6 +1899,8 @@ private:
     void write_msvcp_streambuf_tables(std::string_view,std::span<std::uint8_t>) const;
     GuestAddress msvcp100_data(std::string_view,bool modern=false,bool vc12=false) const;
     GuestAddress msvcp_ctype_id(unsigned version,unsigned kind) const;
+    // 整數輸出常式辨識內建 facet 所需的儲存格與虛擬表，欄位順序見 msvcp_stream_insert.hpp。
+    std::array<std::uint64_t,9> msvcp_insert_facets(unsigned version,unsigned kind) const;
     void init_legacy_ctype(GuestState&,GuestMemory&,std::uint64_t,unsigned,msvcp_ctype_lifetime::Kind,
                           const CrtLocaleCategory&,bool,std::uint64_t,bool);
     std::uint64_t create_msvcp_ctype(GuestState&,GuestMemory&,unsigned,unsigned,const CrtLocaleCategory&,unsigned);
@@ -1875,7 +1922,10 @@ private:
     std::optional<std::uint32_t> invoke_stack_walk(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> resume_stack_walk(GuestState&,GuestMemory&,std::uint64_t,std::uint64_t);
     void discard_stack_walk(std::uint64_t,GuestMemory&,const GuestState&);
-    FileInformation publish_font_file(std::span<const std::uint8_t>);
+    // 發布後 bytes 改為共用檔案的映射，釋放本程序的配置。
+    FileInformation publish_font_file(NativeFontBytes&);
+    // 其他程序已發布相同內容時直接映射該資源；否則由本程序持有。
+    NativeFontBytes shared_font_bytes(std::vector<std::uint8_t>);
     std::uint32_t publish_module_file(std::u16string_view,std::span<const std::uint8_t>,std::filesystem::path* source=nullptr);
     std::optional<std::uint32_t> invoke_dwrite(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> resume_dwrite(GuestState&,GuestMemory&,std::uint64_t,std::uint64_t);
@@ -1970,7 +2020,7 @@ private:
     std::optional<std::uint32_t> invoke_wasapi(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_wic(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     void poll_wasapi();
-    void report_crt_fast_fail(const GuestState&,GuestMemory&,std::string_view);
+    void report_crt_fast_fail(const GuestState&,GuestMemory&,std::string_view,bool at_interrupt=false);
     bool wasapi_waiting() const;
     std::uint64_t wasapi_wakeup_ns() const;
     // 共用 GPU 完成通知（D3D11 ID3D11Fence、D3D12 佇列 fence）：提交不等 GPU，完成旗標成立後在客體端依序執行
@@ -2239,7 +2289,7 @@ private:
     CompletionResult poll_completion(GuestState&,GuestMemory&,std::uint64_t handle,bool extended,bool expired);
     void advance_waitable_timers();
     void wake_threads(GuestMemory& memory);
-    enum class ThreadWakeScope { All, Condition, Slim, Critical, Objects, Address };
+    enum class ThreadWakeScope { All, Condition, Slim, Critical, Objects, Address, Completion };
     bool resolve_thread_waits(GuestMemory&,ThreadWakeScope scope=ThreadWakeScope::All,std::uint64_t address=0,
                               std::optional<std::uint64_t> sole_condition_waiter={});
     void wake_address_waiters(GuestMemory&,std::uint64_t address,bool single);
@@ -2252,6 +2302,8 @@ private:
     void load_resident_current(GuestState& state, GuestMemory& memory, std::uint64_t target);
     GuestThread* select_resident_replacement(std::span<GuestState* const> active, std::uint32_t processor, std::uint64_t exclude);
     bool resident_current_parked_{};
+    // 批次已載回停駐在 slot 0 的客體，但它仍在等待（條件變數睡眠，鎖已釋放、不能撤銷重做）：由批次收尾直接排程換人。
+    bool resident_current_blocked_{};
     std::optional<std::pair<std::int32_t,std::int32_t>> automation_mouse_{}; // 自動化注入滑鼠的上一個客戶區位置（Raw Input 相對位移基準）
     std::optional<std::uint32_t> force_finish_thread(GuestState&,GuestMemory&);
     std::optional<std::uint32_t> finish_thread(GuestState& state, GuestMemory& memory, std::uint32_t code);
@@ -2405,6 +2457,14 @@ private:
     // 最近一次經協調者讓出的 Sleep(0)：時鐘與執行緒，用來辨認多條執行緒互相讓出的乒乓（啟發式，不屬客體可見狀態）。
     std::uint64_t sleep_zero_last_ticks_{},sleep_zero_last_thread_{};
     unsigned pool_work_runnable() const;
+    bool pool_workers_full() const;
+    // 只由完整排程派送的回呼（計時器佇列、執行緒池計時器與等待、排隊的工作項目）在常駐批次中的保險，見 resident_callback_wake_ticks。
+    struct CallbackWake {std::uint64_t checked{},full_poll{},next{UINT64_MAX};bool polled{};};
+    mutable CallbackWake callback_wake_;
+    std::uint64_t resident_callback_wake_ticks(std::uint64_t now,bool running) const;
+    bool resident_callback_dispatch_due(std::uint64_t now) const;
+    bool threadpool_waits_armed() const;
+    bool threadpool_dispatch_due(std::uint64_t now) const;
     void start_pending_work_items(const GuestState&,GuestMemory&);
     struct TimerQueue {
         std::uint64_t completion_event{};bool closing{};
@@ -2525,6 +2585,7 @@ private:
     std::uint32_t create_composition_surface(GuestMemory&,std::uint32_t,std::uint64_t,std::uint64_t);
     bool flush_file_view(std::uint64_t,std::uint64_t);
     bool close_mapping(std::uint64_t);
+    bool plain_mapping_handle(std::uint64_t handle) const;
     std::uint32_t create_kmt_fence_section(GuestMemory&,const std::shared_ptr<KmtNativeFence>&,std::uint64_t value);
     std::uint32_t share_kmt_fence_section(GuestMemory&,const KmtNativeFence&,std::uint64_t attributes,
                                          std::uint32_t access,std::uint64_t& handle);
@@ -2689,6 +2750,8 @@ private:
     void poll_desktop_notifications();
     // Shell hook 視窗：依工作列視窗快照差異張貼 SHELLHOOK 訊息；notify 只送給同桌面的登錄視窗。
     void poll_shell_hooks(bool announce=true);
+    void poll_window_events();
+    bool window_cloaked(std::uint64_t handle);
     // WinMM 搖桿：槽位與 HID 物件對應（joyGetPos(Ex)／DevCaps／SetCapture 共用）與擷取取樣。
     void legacy_joystick(std::uint64_t id,LegacyJoystick& out);
     void poll_joystick_captures();
@@ -3531,7 +3594,7 @@ private:
     bool begin_hlink_com(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_hlink(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     // DirectShow 濾鏡圖與音訊轉譯濾鏡（windows_directshow.cpp）。
-    std::uint32_t get_directshow_class_factory(GuestState&,GuestMemory&,const WindowsCall&);
+    std::uint32_t get_directshow_class_factory(GuestState&,GuestMemory&,const WindowsCall&,std::string_view);
     std::optional<std::uint32_t> invoke_directshow(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::uint64_t directshow_vtable(GuestMemory&,std::string_view family);
     std::uint64_t create_directshow_object(GuestMemory&,const std::array<std::uint8_t,16>& clsid);
@@ -3577,8 +3640,9 @@ private:
     std::map<std::uint64_t,std::uint64_t> thread_alert_events_; // NtAlertThreadByThreadId：執行緒索引 → 自動重設的警示事件 handle。
     std::optional<std::uint32_t> invoke_ndr_client_call(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service);
     std::optional<std::uint32_t> invoke_compatibility(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service);
+    // worker_thread 非零＝由 worker 在共用映射鎖下替該客體執行緒執行：只讀 locale 物件，其餘情況丟 LocalServiceRefused 交回協調者。
     std::optional<std::uint32_t> invoke_crt_character(GuestState&,GuestMemory&,const WindowsServiceDescriptor&,
-                                                   const ResidentHostEnvironment* = nullptr);
+                                                   const ResidentHostEnvironment* = nullptr,std::uint64_t worker_thread=0);
     std::optional<std::uint32_t> invoke_sync_object(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service);
     std::uint64_t current_invalid_parameter_handler() const;
     std::optional<std::uint32_t> invoke_path(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);

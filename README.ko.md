@@ -68,6 +68,26 @@ Apple M4 Pro, 64 GiB 통합 메모리, macOS 27.2.1에서 1920 × 1080으로 녹
 
 [게임 호환성 ↗](https://vaderchen.github.io/AppleJuice/tested/?lang=ko) · [게임 호환성 제보](https://github.com/VaderChen/AppleJuice/issues/new?template=game.md)
 
+<!-- benchmark:start -->
+
+## CPU 벤치마크
+
+같은 Apple M4 Pro에서 같은 코어 수와 같은 작업량으로 AppleJuice, Rosetta 2, 네이티브 ARM64의 Geekbench 7 CPU 점수를 비교했습니다. 점수가 높을수록 좋으며, 구성마다 전체 테스트를 한 번 실행했습니다.
+
+![AppleJuice / Rosetta 2 / ARM64: 1 CPU 1,551 / 1,344 / 3,293; 2 CPU 2,647 / 2,144 / 5,395; 4 CPU 4,845 / 3,756 / 10,912](docs/images/geekbench7-scores-2026-12-24/cpu.png)
+
+### 항목별 점수
+
+![1 CPU 항목별 점수](docs/images/geekbench7-scores-2026-12-24/workloads-1.png)
+
+![2 CPU 항목별 점수](docs/images/geekbench7-scores-2026-12-24/workloads-2.png)
+
+![4 CPU 항목별 점수](docs/images/geekbench7-scores-2026-12-24/workloads-4.png)
+
+[대화형 차트와 전체 점수](https://vaderchen.github.io/AppleJuice/geekbench7/?lang=ko) · 2026-12-24 · Launcher 0.26.1224 build 1231
+
+<!-- benchmark:end -->
+
 ## 아키텍처
 
 상주 AOT는 게스트 명령을 ARM64 코드로 변환하여 상주 워커에서 실행합니다. 런처에서는 게임별 CPU 수를 설정할 수 있습니다. Direct3D 9~12의 지원 범위는 서로 다르며 D3D12는 부분 지원입니다.

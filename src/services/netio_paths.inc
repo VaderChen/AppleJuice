@@ -268,25 +268,35 @@ void WindowsServices::observe_socket_path(int fd,std::span<const std::uint8_t> p
     try{
         sockaddr_storage local{};socklen_t length=sizeof(local);
         if(::getsockname(fd,reinterpret_cast<sockaddr*>(&local),&length) || (local.ss_family!=AF_INET && local.ss_family!=AF_INET6))return;
-        auto source=path_address(socket_bytes(reinterpret_cast<const sockaddr*>(&local)));
+        auto source=path_address(socket_ip_bytes(reinterpret_cast<const sockaddr*>(&local)));
         auto dest=path_address(peer);
         if(!dest[0]){
             sockaddr_storage remote{};length=sizeof(remote);
             if(::getpeername(fd,reinterpret_cast<sockaddr*>(&remote),&length))return;
-            dest=path_address(socket_bytes(reinterpret_cast<const sockaddr*>(&remote)));
+            dest=path_address(socket_ip_bytes(reinterpret_cast<const sockaddr*>(&remote)));
         }
         if(!dest[0] || path_unspecified(dest) || dest[0]!=source[0])return;
         auto& owner=runtime_.network.configuration;
+        // 交錯多個端點時保留同一秒、同一份路徑表的最近觀測。
+        // 清除或替換共用檔案後整批失效，不能以已送出代替已確認。
+        constexpr std::size_t max_paths=8;
+        struct Observation {PathAddress source{},dest{};bool confirmed{};};
         struct Recent {
             std::weak_ptr<NetworkConfiguration> owner;
             StackDirectory directory{-1};
-            PathAddress source{},dest{};
-            ino_t ino{};timespec modified{};std::uint64_t second{};bool confirmed{};
+            std::array<Observation,max_paths> entries{};
+            std::size_t count{},next{};
+            ino_t ino{};timespec modified{};std::uint64_t second{};
         };
+        static const std::size_t capacity=[]{
+            const auto* value=std::getenv("X64ARM_NETWORK_PATH_CACHE");
+            return value && std::string_view(value)=="0"?1U:max_paths;
+        }();
         static thread_local Recent recent;
         if(recent.owner.lock()!=owner || recent.directory.fd<0){
             if(recent.directory.fd>=0)::close(recent.directory.fd);
-            recent.directory.fd=open_network_state_directory("ip-paths");recent.owner=owner;recent.ino=0;
+            recent.directory.fd=open_network_state_directory("ip-paths");recent.owner=owner;
+            recent.count=recent.next=0;
         }
         struct stat before{};const auto now=route_seconds();
         const bool stamped=recent.directory.fd>=0 && !::fstatat(recent.directory.fd,"entries",&before,AT_SYMLINK_NOFOLLOW);
@@ -295,15 +305,28 @@ void WindowsServices::observe_socket_path(int fd,std::span<const std::uint8_t> p
 #else
         const auto modified=before.st_mtim;
 #endif
-        if(stamped && recent.ino==before.st_ino && recent.modified.tv_sec==modified.tv_sec && recent.modified.tv_nsec==modified.tv_nsec &&
-           recent.second==now && recent.source==source && recent.dest==dest && (!confirmed || recent.confirmed))return;
+        if(!stamped || recent.ino!=before.st_ino || recent.modified.tv_sec!=modified.tv_sec ||
+           recent.modified.tv_nsec!=modified.tv_nsec || recent.second!=now)recent.count=recent.next=0;
+        auto slot=recent.next;
+        bool upgrade=false;
+        for(std::size_t i=0;i<recent.count;++i){
+            const auto& item=recent.entries[i];
+            if(item.source!=source || item.dest!=dest)continue;
+            if(!confirmed || item.confirmed)return;
+            slot=i;upgrade=true;break;
+        }
         if(!refresh_configuration(*owner,true,false))return;
         std::array<std::uint64_t,2> revision{};
         auto route=select_ip_route(*owner,0,0,path_unspecified(source)?std::span<const std::uint8_t>{}:std::span<const std::uint8_t>{source},dest,revision);
         if(route.status)return;
         remember_ip_path(*owner,route,dest,fd,confirmed,revision);
         // 記錄寫入前的版本。若期間曾 flush 或替換檔案，下次一律重新核對。
-        recent.ino=stamped?before.st_ino:0;recent.modified=modified;recent.second=now;
-        recent.source=source;recent.dest=dest;recent.confirmed=confirmed;
+        if(!stamped)return;
+        recent.ino=before.st_ino;recent.modified=modified;recent.second=now;
+        recent.entries[slot]={source,dest,confirmed};
+        if(!upgrade){
+            if(recent.count<capacity)++recent.count;
+            recent.next=slot+1==capacity?0:slot+1;
+        }
     }catch(const std::bad_alloc&){/* 路徑統計配置失敗不改變已完成的 socket I/O。 */}
 }

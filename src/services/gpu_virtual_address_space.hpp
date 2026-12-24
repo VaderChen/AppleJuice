@@ -30,7 +30,14 @@ public:
         return allocate_range(base,minimum,maximum,bytes,granularity,native,true,0);
     }
 
-    void release_native(std::uint64_t base){ranges_.erase(base);}
+    void release_native(std::uint64_t base){
+        const auto it=ranges_.find(base);
+        if(it==ranges_.end() || it->second.domain)return;
+        if(native_spare_){ranges_.erase(it);return;}
+        // 最多沿用一個原生區間節點。立即解除舊儲存體的弱參照，避免保留控制區塊。
+        native_spare_=ranges_.extract(it);
+        native_spare_.mapped()=Range{};
+    }
 
     bool bind_native_storage(std::uint64_t base,std::uint64_t bytes,std::weak_ptr<const void> storage){
         const auto it=ranges_.find(base);
@@ -215,6 +222,12 @@ private:
         }
         while(candidate<end && bytes<=end-candidate){
             if(next==ranges_.end() || candidate+bytes<=next->first){
+                if(native && native_spare_){
+                    native_spare_.key()=candidate;
+                    native_spare_.mapped().end=candidate+bytes;
+                    ranges_.insert(next,std::move(native_spare_));
+                    return candidate;
+                }
                 std::shared_ptr<Domain> domain;
                 if(!native){
                     domain=std::make_shared<Domain>();
@@ -230,6 +243,7 @@ private:
         return 0;
     }
     Ranges ranges_;
+    Ranges::node_type native_spare_;
     std::uint64_t sequence_{};
 };
 }

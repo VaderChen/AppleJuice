@@ -28,7 +28,7 @@
                 const auto retain12=[&](std::uint64_t address){on12_reference(address,true);device->on12_refs.push_back(address);};
                 retain12(arg(0));
                 for(auto q:queues)retain12(q);
-                if(arg(8))write_pointer(arg(8),create(Kind::Context,device->root)->root);
+                if(arg(8))write_pointer(arg(8),create_immediate(*device)->root);
                 if(arg(7))write_pointer(arg(7),device->root);
                 if(arg(9))memory.store(GuestAddress{arg(9)},32,level);
             }catch(...){release(device->root);throw;}

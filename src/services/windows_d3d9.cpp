@@ -1,5 +1,6 @@
 #include "ansi_codepage.hpp"
 #include "parallel_mapping_lock.hpp"
+#include "service_symbol.hpp"
 #include <span>
 #include <bitset>
 #include <unordered_map>
@@ -12,6 +13,7 @@
 #include "x64arm/gpu_memory.hpp"
 #include "x64arm/graphics_index_range.hpp"
 #include "d3d9_interfaces.hpp"
+#include "d3d_shared_resource.hpp"
 #include "windows_display_identity.hpp"
 #include "vidpn_ownership.hpp"
 #include "d3d9_perf.hpp"
@@ -150,7 +152,7 @@ static_assert(sizeof(D3DLight)==104);
 // 目標、深度、狀態位元組與繪製參數），其餘欄位 D3D9 從不寫入、維持預設值。放開全部參照，資源不因重用而延長存活。
 void reset_d3d9_draw(GraphicsDraw& d){
     for(unsigned s=0;s<2;++s){auto& stage=d.stages[s];stage.shader.reset();for(auto& c:stage.constants)c.reset();stage.constant_offsets.fill(0);
-        for(unsigned i=0;i<32;++i)stage.resources[i]={};for(auto& sampler:stage.samplers)sampler.reset();}
+        for(unsigned i=0;i<32;++i)stage.resources.clear(i);for(auto& sampler:stage.samplers)sampler.reset();}
     d.layout.clear();for(unsigned i=0;i<16;++i)d.vertices[i]={};d.vertices[31]={};d.indices.reset();d.index_format=42;d.index_offset=0;d.topology=4;
     for(auto& target:d.targets)target={};d.depth={};d.viewports.clear();d.scissors.clear();d.blend.clear();d.depth_state.clear();d.raster.clear();
     d.blend_factor={1,1,1,1};d.sample_mask=UINT32_MAX;d.stencil_reference=0;d.count=0;d.start=0;d.instances=1;d.start_instance=0;d.base_vertex=0;
@@ -245,7 +247,8 @@ struct Object {
     std::shared_ptr<GraphicsDraw> draw_reuse;
     // 繪製描述池：填好的描述直接交給後端（graphics_draw_shared），命令執行緒用完放開參照後再重用，不必每次複製整份描述。
     // 呈現時把已放開的描述重設，資源不因留在池內而延長存活。X64ARM_D3D9_DRAW_POOL=0 改回單一描述＋後端複製。
-    std::vector<std::shared_ptr<GraphicsDraw>> draw_pool;std::size_t draw_pool_cursor{};
+    // draw_pool_clean：該格已在呈現時重設、之後沒再用過（取用時不必再重設一次；描述約 62 KB，重設一次約數微秒）。
+    std::vector<std::shared_ptr<GraphicsDraw>> draw_pool;std::size_t draw_pool_cursor{};std::vector<std::uint8_t> draw_pool_clean;
     std::set<std::pair<unsigned,unsigned>> state_mask;
     std::vector<SpriteItem> sprites;Matrix sprite_transform=identity(),sprite_world=identity(),sprite_view=identity();bool sprite_rh{};
     // ID3DXLine：預設實線（圖樣全 1、比例 1）、寬 1、不反鋸齒、非 GL 線段。
@@ -431,7 +434,9 @@ std::optional<MediaSurface> WindowsServices::media_d3d9_surface(std::uint64_t po
             auto bgra=texture_image::transform(bytes,packed,{surface->width,surface->height,1},{0,0,0,surface->width,surface->height,1},87,{surface->width,surface->height,1},1);
             if(surface->format!=25)for(std::size_t i=3;i<bgra.size();i+=4)bgra[i]=255;
             const auto wide=graphics_format_pitch(87,surface->width,surface->height);owner->native->graphics_write(surface->native_view,bgra,wide[0],wide[0]*wide[1]);return;}
-        if(surface->native_view.resource){owner->native->graphics_write(surface->native_view,bytes,row,static_cast<std::uint32_t>(size));return;}
+        if(surface->native_view.resource){owner->native->graphics_write(surface->native_view,bytes,row,static_cast<std::uint32_t>(size));
+            if(surface->native_view.resource->desc.misc&2)owner->native->graphics_flush(true);
+            return;}
         surface->shadow_synced=false;surface->pixels.assign(bytes.begin(),bytes.end());};
     return result;
 }
@@ -559,6 +564,28 @@ const D3D9MethodInfo& d3d9_method_info(const WindowsServiceDescriptor& service,s
     }
     return info;
 }
+// SetSamplerState／SetRenderState 的值檢查：完整分派與前置路徑（d3d9_redundant_state）共用同一份。
+bool d3d9_sampler_value_valid(std::uint32_t key,std::uint32_t v){
+    if(key==1 || key==2 || key==3)return v>=1 && v<=5;
+    if(key==4 || key==12 || key==13 || key==9)return true;
+    if(key==7)return v<=2;
+    if(key==8)return std::isfinite(std::bit_cast<float>(v));
+    if(key==11)return v<=1;
+    if(key==10)return v>=1 && v<=16;
+    return v>=1 && v<=3;
+}
+bool d3d9_render_value_valid(std::uint32_t key,std::uint32_t v){
+    bool valid=false;
+    switch(key){case 7:valid=v<=1;break;case 8:valid=v==3;break;case 9:valid=v==1 || v==2;break;case 14:case 15:case 26:case 27:case 174:case 52:case 185:valid=v<=1;break;case 19:case 20:case 207:case 208:valid=(v>=1 && v<=11) || v==14 || v==15;break;case 22:valid=v>=1 && v<=3;break;case 23:case 25:case 53:case 54:case 55:case 56:case 186:case 187:case 188:case 189:valid=v>=1 && v<=8;break;case 24:valid=v<=255;break;case 28:case 48:valid=v<=1;break;case 128:case 129:case 130:case 131:case 132:case 133:case 134:case 135:case 152:case 176:valid=v==0;break;case 151:valid=v<=3 || v==256;break;case 167:case 29:case 137:case 141:case 142:case 143:valid=v<=1;break;case 60:case 139:case 57:case 58:case 59:valid=true;break;case 145:case 146:case 147:case 148:valid=v<=2;break;case 168:valid=v<=15;break;case 171:case 209:valid=v>=1 && v<=5;break;case 194:case 206:valid=v<=1;break;case 136:valid=v==1;break;
+    // MULTISAMPLEANTIALIAS／MULTISAMPLEMASK：依文件只影響多重取樣目標，單取樣目標保存值即正確（可查詢、可由 state block 還原）。
+    // 多重取樣目標上關閉反鋸齒或遮蔽樣本尚未接入 Metal 管線（已知限制）。
+    case 161:valid=v<=1;break;case 162:valid=true;break;
+    // 其餘 D3D9 狀態：浮點參數直接保存；WRAP8～15 與 WRAP0～7 一樣只接受未啟用。POINTSPRITEENABLE 依 D3D9 一律接受並保存（點精靈的貼圖座標替換尚未接入，MaxPointSize 仍回報 1）。
+    case 16:case 156:case 157:case 165:case 184:case 163:valid=v<=1;break;case 198:case 199:case 200:case 201:case 202:case 203:case 204:case 205:valid=v==0;break;
+    case 34:case 36:case 37:case 38:case 154:case 155:case 158:case 159:case 160:case 166:case 170:case 175:case 178:case 179:case 180:case 181:case 182:case 183:case 193:case 195:valid=true;break;
+    case 35:case 140:valid=v<=3;break;case 172:case 173:valid=v>=1 && v<=5 && v!=4;break;case 190:case 191:case 192:valid=v<=15;break;}
+    return valid;
+}
 constexpr std::string_view d3d9_local_methods[]{
         "SetRenderState","GetRenderState","SetSamplerState","GetSamplerState","SetTextureStageState","GetTextureStageState",
         "SetViewport","GetViewport","SetScissorRect","GetScissorRect","SetTransform","GetTransform","MultiplyTransform",
@@ -672,8 +699,46 @@ bool WindowsServices::d3d9_redundant_state(GuestState& state,GuestMemory& memory
     if(!same){
         // 換綁定（SetStreamSource／SetIndices／SetTexture 換成另一個有效物件）：與完整路徑相同的檢查與綁定計數；
         // 舊物件會因此歸零銷毀、解除綁定或任何檢查不過時交回完整路徑。Tales of Zestiria 每幀約 5000 次（每次繪製換頂點、索引與貼圖）。
-        if(kind<4 || kind>6)return false;
         auto& target=*found->second;
+        // 換成另一個有效值或另一個有效物件（SetRenderState／SetSamplerState／SetStreamSourceFreq、SetVertexDeclaration／SetVertexShader／
+        // SetPixelShader）：與完整路徑相同的值檢查（d3d9_render_value_valid／d3d9_sampler_value_valid）、保存與客體端鏡像、綁定計數。
+        // 檢查不過、D3D8 裝置、找不到該狀態、解除綁定或舊物件會因此銷毀時交回完整路徑。客體端鏡像已擋掉相同值的 SetRenderState／
+        // SetSamplerState，會到宿主的幾乎都是換值（每次繪製前切換取樣與混合狀態的程式每秒數萬次）。X64ARM_D3D9_SETTER_APPLY=0 關閉。
+        static const bool apply=[] {const auto* value=std::getenv("X64ARM_D3D9_SETTER_APPLY");return !value || std::string_view(value)!="0";}();
+        if(kind<4 || kind>6){
+            if(!apply || target.legacy8)return false;
+            if(kind==1){
+                const auto v=static_cast<std::uint32_t>(arg(2));
+                if(!target.render.contains(a1) || !d3d9_render_value_valid(a1,v))return false;
+                memory.store(GuestAddress{target.root+D9_MIRROR_RENDER+a1*4},32,v);memory.store(GuestAddress{target.root+D9_MIRROR_RENDER_VALID+a1},8,1);target.render[a1]=v;
+            }else if(kind==2){
+                if(!(a1<16 || (a1>=257 && a1<=260)))return false;
+                const auto key=static_cast<std::uint32_t>(arg(2)),v=static_cast<std::uint32_t>(arg(3));if(key>=32)return false;
+                const auto state_key=key+texture_slot(a1)*32U;
+                if(!target.sampler.contains(state_key) || !d3d9_sampler_value_valid(key,v))return false;
+                memory.store(GuestAddress{target.root+D9_MIRROR_SAMPLER+state_key*4},32,v);memory.store(GuestAddress{target.root+D9_MIRROR_SAMPLER_VALID+state_key},8,1);target.sampler[state_key]=v;
+            }else if(kind==3){
+                const auto frequency=static_cast<std::uint32_t>(arg(2)),mode=frequency&0xc0000000U;
+                if(a1>=16 || !(frequency&0x3fffffffU) || mode==0xc0000000U || (mode==0x80000000U && a1==0))return false;
+                target.stream_frequency[a1]=frequency;
+            }else{
+                const auto incoming_address=arg(1);if(!incoming_address)return false;
+                auto& bound=kind==7?target.vertex_declaration:target.shaders[kind==9?1:0];
+                if(bound!=incoming_address){
+                    const auto next=d3d9_->objects.find(incoming_address);
+                    if(next==d3d9_->objects.end() || !next->second || next->second->kind!=(kind==7?Kind::VertexDeclaration:kind==9?Kind::PixelShader:Kind::VertexShader) || next->second->parent!=target.root)return false;
+                    if(bound){
+                        const auto previous=d3d9_->objects.find(bound);
+                        if(previous==d3d9_->objects.end() || !previous->second || !previous->second->bound || (!previous->second->references && previous->second->bound==1))return false;
+                        --previous->second->bound;
+                    }
+                    ++next->second->bound;bound=incoming_address;
+                }
+                if(kind==7)target.fvf=0;
+            }
+            arg.return_to(state,0);
+            return true;
+        }
         const auto address=arg(kind==5?1:2);if(!address)return false;
         std::uint64_t* binding=nullptr;
         if(kind==4){if(a1>=16)return false;binding=a1?&target.extra_streams[a1-1].buffer:&target.vertex_buffer;}
@@ -766,9 +831,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d9(GuestState& state,Gues
     if(!shader_validator && !runtime_.network.external_io)throw HostCallFault("Direct3D 9 Metal 裝置不支援 deterministic compare");
     if(!d3d9_)d3d9_=std::make_shared<D3D9State>();auto& bridge=*d3d9_;
 #include "d3d9_validator_handlers.inc"
-    const WindowsCall arg(state,memory,service);auto symbol=service.symbol;const unsigned ps=x86_?4:8;const auto pb=static_cast<std::uint8_t>(ps*8);
-    // 狀態設定的前置路徑（見 d3d9_redundant_state）。
-    if(d3d9_redundant_state(state,memory,service))return std::nullopt;
+    const WindowsCall arg(state,memory,service);ServiceSymbol symbol{service.symbol};const unsigned ps=x86_?4:8;const auto pb=static_cast<std::uint8_t>(ps*8);
+    // 狀態設定的前置路徑（見 d3d9_redundant_state）。worker 分派在資格判定前已做過同一檢查（持同一把圖形鎖，結果不會變），不重做。
+    if(!std::exchange(detail::d3d9_front_checked(),false) && d3d9_redundant_state(state,memory,service))return std::nullopt;
     std::vector<GuestCallback> private_callbacks;
     const auto private_ref=[&](std::uint64_t pointer,unsigned slot){const auto table=memory.load(GuestAddress{pointer},pb);private_callbacks.push_back({memory.load(GuestAddress{table+slot*ps},pb),{pointer}});};
     const auto u=[&](unsigned i){return static_cast<std::uint32_t>(arg(i));};
@@ -1132,14 +1197,39 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d9(GuestState& state,Gues
         for(auto& weak:device.active_queries)if(auto query=weak.lock())query->query_slots.push_back(slot);
         return slot;
     };
-    const auto make_texture=[&](const std::shared_ptr<Object>& device,unsigned width,unsigned height,unsigned levels,unsigned usage,unsigned format,unsigned pool,bool cube=false,unsigned depth=1,bool volume=false){
+    // D3D9Ex 和 DXGI 共用控制代碼與原生資源。只在發佈或開啟時進入共用圖形鎖。
+    const auto shared_texture=[&](Object& device,unsigned width,unsigned height,unsigned format,std::uint64_t address,std::uint32_t& handle){
+        require(device.ex && device.native && width && height && width<=16384 && height<=16384 && render_color_format(format));
+        const auto value=memory.load(GuestAddress{address},pb);
+        require(value<=UINT32_MAX);
+        handle=static_cast<std::uint32_t>(value);
+        memory.check(GuestAddress{address},ps,Access::Write);
+        GraphicsResourceDesc desc;
+        desc.dimension=3;desc.width=width;desc.height=height;desc.format=native_format(format);
+        desc.bind=0x28;desc.misc=2;
+        std::unique_lock<GraphicsMutex> lock(graphics_mutex(),std::defer_lock);
+        lock_graphics(lock);
+        auto resource=shared_graphics_texture(d3d11_,device.native,desc,handle);
+        require(bool(resource));
+        return resource;
+    };
+    const auto make_texture=[&](const std::shared_ptr<Object>& device,unsigned width,unsigned height,unsigned levels,unsigned usage,unsigned format,unsigned pool,bool cube=false,unsigned depth=1,bool volume=false,std::shared_ptr<GraphicsResource> shared={}){
         require(!cube || (width==height && !volume));require(depth && (!volume || (depth<=2048 && width<=2048 && height<=2048)));require(width && height && width<=16384 && height<=16384 && pool<=3 && (!device->ex || pool!=1));const auto native=native_format(format);const auto maximum=static_cast<unsigned>(std::bit_width(std::max({width,height,depth})));const bool depth_texture=d9_raw_depth(format) || d9_shadow_depth(format);if(!levels)levels=depth_texture?1:maximum;require(levels<=maximum);require(depth_texture?(usage==2 && pool==0 && levels==1 && !volume):(usage==0 || ((usage==0x200 || (usage==1 && render_color_format(format))) && pool==0)),unavailable);
         require(!volume || usage!=1);auto texture=create(volume?Kind::VolumeTexture:cube?Kind::CubeTexture:Kind::Texture,device->root);texture->depth=depth;texture->width=width;texture->height=height;texture->levels=levels;texture->format=format;texture->pool=pool;texture->usage=usage;
-        try{if(usage==1 || depth_texture){GraphicsResourceDesc desc;desc.dimension=3;desc.width=width;desc.height=height;desc.levels=levels;desc.layers=cube?6:1;desc.format=native;desc.bind=depth_texture?0x48:0x28;desc.misc=cube?4:0;texture->native_view={device->native->graphics_resource(desc),native,0,levels,0,desc.layers};texture->native_view.dimension=cube?9:4;}
-            texture->subresources.reserve(levels*(cube?6U:1U));for(unsigned face=0;face<(cube?6U:1U);++face)for(unsigned level=0;level<levels;++level){auto surface=create(volume?Kind::Volume:Kind::Surface,texture->root,true);surface->depth=std::max(1U,depth>>level);texture->subresources.push_back(surface->root);if(!face && !level)texture->back=surface->root;surface->width=std::max(1U,width>>level);surface->height=std::max(1U,height>>level);surface->format=format;surface->pool=pool;surface->usage=usage;if(texture->native_view.resource)surface->native_view={texture->native_view.resource,native,level,1,face,1};const auto pitch=graphics_format_pitch(native,surface->width,surface->height);const auto size=std::size_t(pitch[0])*pitch[1]*surface->depth;surface->storage=reserve_gpu_memory(size);surface->pixels.resize(size);}}
+        try{if(usage==1 || depth_texture){GraphicsResourceDesc desc;desc.dimension=3;desc.width=width;desc.height=height;desc.levels=levels;desc.layers=cube?6:1;desc.format=native;desc.bind=depth_texture?0x48:0x28;desc.misc=cube?4:0;texture->native_view={shared?std::move(shared):device->native->graphics_resource(desc),native,0,levels,0,desc.layers};texture->native_view.dimension=cube?9:4;}
+            texture->subresources.reserve(levels*(cube?6U:1U));for(unsigned face=0;face<(cube?6U:1U);++face)for(unsigned level=0;level<levels;++level){auto surface=create(volume?Kind::Volume:Kind::Surface,texture->root,true);surface->depth=std::max(1U,depth>>level);texture->subresources.push_back(surface->root);if(!face && !level)texture->back=surface->root;surface->width=std::max(1U,width>>level);surface->height=std::max(1U,height>>level);surface->format=format;surface->pool=pool;surface->usage=usage;if(texture->native_view.resource)surface->native_view={texture->native_view.resource,native,level,1,face,1};const auto pitch=graphics_format_pitch(native,surface->width,surface->height);const auto size=std::size_t(pitch[0])*pitch[1]*surface->depth;
+                // 原生目標的像素由 Metal 保存，僅在讀回時需要 CPU 影本。
+                if(!surface->native_view.resource){surface->storage=reserve_gpu_memory(size);surface->pixels.resize(size);}
+            }
+        }
         catch(...){release(texture->root);throw;}return texture;
     };
     const auto surface_device=[&](const Object& surface){auto owner=bridge.objects.at(surface.parent);if(texture_kind(owner->kind))owner=bridge.objects.at(owner->parent);require(owner->kind==Kind::Device);return owner;};
+    // 跨裝置使用的表面才需在寫入後同步另一個 Metal 佇列。一般紋理沿用原本的非同步路徑。
+    const auto publish_surface=[&](const Object& surface){
+        if(surface.native_view.resource && (surface.native_view.resource->desc.misc&2))
+            surface_device(surface)->native->graphics_flush(true);
+    };
     // 內容失效與 D3D9 dirty region 分開；NO_DIRTY_UPDATE 仍可能改變取樣內容。
     // surface／volume 的別名一律回到同一個 texture，不另建資源或狀態快取。
     const auto surface_changed=[&](const Object& surface){auto parent=bridge.objects.at(surface.parent);if(texture_kind(parent->kind))parent->texture_pixels_dirty=true;};
@@ -1154,7 +1244,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d9(GuestState& state,Gues
             auto bgra=texture_image::transform(surface.pixels,packed,{surface.width,surface.height,1},{0,0,0,surface.width,surface.height,1},87,{surface.width,surface.height,1},1);
             if(surface.format!=25)for(std::size_t i=3;i<bgra.size();i+=4)bgra[i]=255; // X1R5G5B5 與 R5G6B5 沒有 alpha
             surface_device(surface)->native->graphics_write(surface.native_view,bgra,pitch[0],pitch[0]*pitch[1]);return;}
-        surface_device(surface)->native->graphics_write(surface.native_view,surface.pixels,pitch[0],pitch[0]*pitch[1]);}};
+        surface_device(surface)->native->graphics_write(surface.native_view,surface.pixels,pitch[0],pitch[0]*pitch[1]);publish_surface(surface);}};
     // D3D9 與 D3DX 共用區域寫入，GPU／CPU 資源均保留區域以外的資料。
     const auto write_surface_region=[&](Object& surface,std::span<const std::uint8_t> data,std::array<unsigned,6> box){
         surface.shadow_synced=false;
@@ -1171,7 +1261,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d9(GuestState& state,Gues
                 if(surface.format!=25)for(std::size_t i=3;i<bgra.size();i+=4)bgra[i]=255; // X1R5G5B5 與 R5G6B5 沒有 alpha
                 const auto wide=graphics_format_pitch(87,columns,lines);
                 surface_device(surface)->native->graphics_write_region(surface.native_view,bgra,wide[0],wide[0]*wide[1],box);surface_changed(surface);return;}
-            surface_device(surface)->native->graphics_write_region(surface.native_view,data,pitch[0],static_cast<std::uint32_t>(slice),box);surface_changed(surface);return;}
+            surface_device(surface)->native->graphics_write_region(surface.native_view,data,pitch[0],static_cast<std::uint32_t>(slice),box);surface_changed(surface);publish_surface(surface);return;}
         const auto row=graphics_format_pitch(format,surface.width,surface.height),unit=graphics_format_pitch(format,block,block);
         require(surface.pixels.size()>=std::size_t(row[0])*row[1]*surface.depth);
         for(unsigned z=0;z<box[5]-box[2];++z)for(unsigned y=0;y<pitch[1];++y)
@@ -1282,7 +1372,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d9(GuestState& state,Gues
             else device.native->graphics_copy(device.front_capture,back->native_view,{0,0,0},{0,0,0,device.width,device.height,1});
         }
         require(device.native->swap(),unavailable);++device.frames;
-        for(auto& pooled:device.draw_pool)if(pooled.use_count()==1)reset_d3d9_draw(*pooled); // 後端已放開的描述：放掉資源參照。
+        // 後端已放開的描述：放掉資源參照；已是乾淨的不重做。
+        device.draw_pool_clean.resize(device.draw_pool.size());
+        for(std::size_t i=0;i<device.draw_pool.size();++i)if(device.draw_pool[i].use_count()==1 && !device.draw_pool_clean[i]){reset_d3d9_draw(*device.draw_pool[i]);device.draw_pool_clean[i]=1;}
         // 診斷：X64ARM_TRACE_D3D9_DRAW_PROFILE=1 每幀列出與上一幀的間隔與繪製次數（分辨週期性長幀是遊戲多做了事，還是被外部停住）。
         if(static const bool frame_profile=std::getenv("X64ARM_TRACE_D3D9_DRAW_PROFILE")!=nullptr;frame_profile){
             static std::chrono::steady_clock::time_point last_present{};static std::uint64_t last_draws=0;
@@ -1761,8 +1853,14 @@ const auto d3dx_path=[&](std::string_view path){return utf16_to_utf8(normalized_
                     bind_target(depth?object.depth_target:object.render_targets[u(1)],address);if(!depth && address){auto surface=get(address,Kind::Surface);object.viewport={0,0,surface->width,surface->height,bits(0),bits(1)};object.scissor={0,0,static_cast<std::int32_t>(surface->width),static_cast<std::int32_t>(surface->height)};}
                 }else if(symbol=="CreateRenderTarget" || symbol=="CreateDepthStencilSurface" || symbol=="CreateRenderTargetEx" || symbol=="CreateDepthStencilSurfaceEx"){
                     // 9Ex 版本多一個 Usage：只接受 RESTRICTED_CONTENT 與 RESTRICT_SHARED_RESOURCE(_DRIVER)（沙盒不跨程序共用資源，限制自然成立）。
-                    output(7);if(symbol.ends_with("Ex"))require(!(u(9)&~0x3800U));const bool depth=symbol.starts_with("CreateDepthStencilSurface");const auto format=depth?depth_format(u(3)):render_color_format(u(3))?native_format(u(3)):0;require(u(1) && u(2) && u(1)<=16384 && u(2)<=16384 && format && !u(5) && u(6)<=1 && !arg(8));require(u(4)==0 || (u(4)>=2 && u(4)<=16));require(depth || !u(6) || !u(4));const auto samples=u(4)?u(4):1;require(object.native->graphics_samples_supported(format,samples),unavailable);
-                    auto surface=create(Kind::Surface,object.root);try{surface->width=u(1);surface->height=u(2);surface->format=u(3);surface->usage=depth?2:1;surface->pool=0;surface->multisample=u(4);surface->lockable=!depth && u(6);GraphicsResourceDesc desc;desc.dimension=3;desc.width=u(1);desc.height=u(2);desc.format=format;desc.samples=samples;desc.bind=depth?0x40:0x20;surface->native_view={object.native->graphics_resource(desc),format};}catch(...){release(surface->root);throw;}store_pointer(arg(7),surface->root);
+                    output(7);if(symbol.ends_with("Ex"))require(!(u(9)&~0x3800U));const bool depth=symbol.starts_with("CreateDepthStencilSurface");const auto format=depth?depth_format(u(3)):render_color_format(u(3))?native_format(u(3)):0;require(u(1) && u(2) && u(1)<=16384 && u(2)<=16384 && format && !u(5) && u(6)<=1 && (!arg(8) || (!depth && !u(4))));require(u(4)==0 || (u(4)>=2 && u(4)<=16));require(depth || !u(6) || !u(4));const auto samples=u(4)?u(4):1;require(object.native->graphics_samples_supported(format,samples),unavailable);
+                    auto surface=create(Kind::Surface,object.root);try{surface->width=u(1);surface->height=u(2);surface->format=u(3);surface->usage=depth?2:1;surface->pool=0;surface->multisample=u(4);surface->lockable=!depth && u(6);GraphicsResourceDesc desc;desc.dimension=3;desc.width=u(1);desc.height=u(2);desc.format=format;desc.samples=samples;desc.bind=depth?0x40:0x20;
+                        std::uint32_t handle=0;
+                        auto resource=arg(8)?shared_texture(object,u(1),u(2),u(3),arg(8),handle):object.native->graphics_resource(desc);
+                        surface->native_view={std::move(resource),format};
+                        if(arg(8))store_pointer(arg(8),handle);
+                    }catch(...){release(surface->root);throw;}
+                    store_pointer(arg(7),surface->root);
                 }
                 else if(symbol=="CreateVertexBuffer" || symbol=="CreateIndexBuffer"){
                     output(5);const bool vertex=symbol=="CreateVertexBuffer";require(u(1) && u(1)<=64*1024*1024 && !(u(2)&~0x218U) && u(4)<=2 && (!object.ex || u(4)!=1) && !arg(6));
@@ -1782,7 +1880,16 @@ const auto d3dx_path=[&](std::string_view path){return utf16_to_utf8(normalized_
                     const auto slot=u(1),frequency=u(2),mode=frequency&0xc0000000U;require(slot<16 && (frequency&0x3fffffffU) && mode!=0xc0000000U && (mode!=0x80000000U || slot!=0));object.stream_frequency[slot]=frequency;
                 }else if(symbol=="GetStreamSourceFreq"){require(u(1)<16 && arg(2));memory.store(GuestAddress{arg(2)},32,object.stream_frequency[u(1)]);}
                 else if(symbol=="CreateTexture"){
-                    output(7);require(!arg(8));auto texture=make_texture(get(object.root,Kind::Device),u(1),u(2),u(3),u(4),u(5),u(6));store_pointer(arg(7),texture->root);
+                    output(7);
+                    std::uint32_t handle=0;
+                    std::shared_ptr<GraphicsResource> shared;
+                    if(arg(8)){
+                        require(u(3)==1 && u(4)==1 && !u(6));
+                        shared=shared_texture(object,u(1),u(2),u(5),arg(8),handle);
+                    }
+                    auto texture=make_texture(get(object.root,Kind::Device),u(1),u(2),u(3),u(4),u(5),u(6),false,1,false,std::move(shared));
+                    if(arg(8))store_pointer(arg(8),handle);
+                    store_pointer(arg(7),texture->root);
                 }else if(symbol=="CreateVolumeTexture"){output(8);require(!arg(9));auto texture=make_texture(get(object.root,Kind::Device),u(1),u(2),u(4),u(5),u(6),u(7),false,u(3),true);store_pointer(arg(8),texture->root);
                 }else if(symbol=="CreateCubeTexture"){output(6);require(!arg(7));auto texture=make_texture(get(object.root,Kind::Device),u(1),u(1),u(2),u(3),u(4),u(5),true);store_pointer(arg(6),texture->root);
                 }else if(symbol=="SetTexture"){
@@ -1810,13 +1917,25 @@ const auto d3dx_path=[&](std::string_view path){return utf16_to_utf8(normalized_
                     const bool sampler=symbol.find("Sampler")!=std::string_view::npos,write=symbol.starts_with("Set");const auto slot=sampler?texture_slot(u(1)):u(1);require(sampler || slot<8);const auto state_key=u(2)+slot*(sampler?32U:d3d9_fixed::stage_stride);require(sampler?object.sampler.contains(state_key):object.stage.contains(state_key));
                     if(!write){require(arg(3)!=0);memory.store(GuestAddress{arg(3)},32,sampler?object.sampler.at(state_key):object.stage.at(state_key));}
                     else{const auto key=u(2),v=u(3);bool valid=false;
-                        if(sampler){if(key==1 || key==2 || key==3)valid=v>=1 && v<=5;else if(key==4 || key==12 || key==13)valid=true;else if(key==7)valid=v<=2;else if(key==8)valid=std::isfinite(real(v));else if(key==9)valid=true;else if(key==11)valid=v<=1;else if(key==10)valid=v>=1 && v<=16;else valid=v>=1 && v<=3;}
+                        if(sampler)valid=d3d9_sampler_value_valid(key,v);
                         // 貼圖階段狀態與 D3D9 執行環境相同，設定時只檢查狀態種類；運算或參數是否可繪製在 Draw 時依共用固定像素管線判斷。
                         else valid=d3d9_fixed::valid_stage_key(key);
                         require(valid,unavailable);if(sampler){object.sampler[state_key]=v;if(!recording){memory.store(GuestAddress{object.root+D9_MIRROR_SAMPLER+state_key*4},32,v);memory.store(GuestAddress{object.root+D9_MIRROR_SAMPLER_VALID+state_key},8,1);}}else object.stage[state_key]=v;}
                 }else if(symbol=="CreateOffscreenPlainSurface" || symbol=="CreateOffscreenPlainSurfaceEx"){
-                    output(5);if(symbol.ends_with("Ex"))require(!(u(7)&~0x3800U));require(u(1) && u(2) && u(1)<=16384 && u(2)<=16384 && std::uint64_t{u(1)}*u(2)<=64*1024*1024 && render_color_format(u(3)) && (u(4)==0 || u(4)==2 || u(4)==3) && !arg(6));
-                    auto surface=create(Kind::Surface,object.root);try{surface->width=u(1);surface->height=u(2);surface->format=u(3);surface->pool=u(4);const auto pitch=graphics_format_pitch(native_format(u(3)),u(1),u(2));const auto size=std::size_t(pitch[0])*pitch[1];surface->storage=reserve_gpu_memory(size);surface->pixels.resize(size);}catch(...){release(surface->root);throw;}store_pointer(arg(5),surface->root);
+                    output(5);if(symbol.ends_with("Ex"))require(!(u(7)&~0x3800U));require(u(1) && u(2) && u(1)<=16384 && u(2)<=16384 && std::uint64_t{u(1)}*u(2)<=64*1024*1024 && render_color_format(u(3)) && (u(4)==0 || u(4)==2 || u(4)==3) && (!arg(6) || !u(4)));
+                    auto surface=create(Kind::Surface,object.root);try{surface->width=u(1);surface->height=u(2);surface->format=u(3);surface->pool=u(4);
+                        if(arg(6)){
+                            std::uint32_t handle=0;
+                            surface->native_view={shared_texture(object,u(1),u(2),u(3),arg(6),handle),native_format(u(3))};
+                            surface->lockable=true;
+                            store_pointer(arg(6),handle);
+                        }else{
+                            const auto pitch=graphics_format_pitch(native_format(u(3)),u(1),u(2));
+                            const auto size=std::size_t(pitch[0])*pitch[1];
+                            surface->storage=reserve_gpu_memory(size);surface->pixels.resize(size);
+                        }
+                    }catch(...){release(surface->root);throw;}
+                    store_pointer(arg(5),surface->root);
 
 #include "d3d9_surface_transfer.inc"
                 }else if(symbol=="GetRenderTargetData"){
@@ -1860,14 +1979,7 @@ const auto d3dx_path=[&](std::string_view path){return utf16_to_utf8(normalized_
                 }else if(symbol=="SetRenderState" || symbol=="GetRenderState"){
                     // DITHERENABLE 影響 16-bit 表面；目前 32-bit target 保留可查詢／state block 還原的值，不改變色彩。
                     require(object.render.contains(u(1)));if(symbol=="GetRenderState"){require(arg(2)!=0);memory.store(GuestAddress{arg(2)},32,object.render.at(u(1)));}
-                    else{const auto key=u(1),v=u(2);bool valid=false;switch(key){case 7:valid=v<=1;break;case 8:valid=v==3;break;case 9:valid=v==1 || v==2;break;case 14:case 15:case 26:case 27:case 174:case 52:case 185:valid=v<=1;break;case 19:case 20:case 207:case 208:valid=(v>=1 && v<=11) || v==14 || v==15;break;case 22:valid=v>=1 && v<=3;break;case 23:case 25:case 53:case 54:case 55:case 56:case 186:case 187:case 188:case 189:valid=v>=1 && v<=8;break;case 24:valid=v<=255;break;case 28:case 48:valid=v<=1;break;case 128:case 129:case 130:case 131:case 132:case 133:case 134:case 135:case 152:case 176:valid=v==0;break;case 151:valid=v<=3 || v==256;break;case 167:case 29:case 137:case 141:case 142:case 143:valid=v<=1;break;case 60:case 139:case 57:case 58:case 59:valid=true;break;case 145:case 146:case 147:case 148:valid=v<=2;break;case 168:valid=v<=15;break;case 171:case 209:valid=v>=1 && v<=5;break;case 194:case 206:valid=v<=1;break;case 136:valid=v==1;break;
-                        // MULTISAMPLEANTIALIAS／MULTISAMPLEMASK：依文件只影響多重取樣目標，單取樣目標保存值即正確（可查詢、可由 state block 還原）。
-                        // 多重取樣目標上關閉反鋸齒或遮蔽樣本尚未接入 Metal 管線（已知限制）。
-                        case 161:valid=v<=1;break;case 162:valid=true;break;
-                        // 其餘 D3D9 狀態：浮點參數直接保存；WRAP8～15 與 WRAP0～7 一樣只接受未啟用。POINTSPRITEENABLE 依 D3D9 一律接受並保存（點精靈的貼圖座標替換尚未接入，MaxPointSize 仍回報 1）。
-                        case 16:case 156:case 157:case 165:case 184:case 163:valid=v<=1;break;case 198:case 199:case 200:case 201:case 202:case 203:case 204:case 205:valid=v==0;break;
-                        case 34:case 36:case 37:case 38:case 154:case 155:case 158:case 159:case 160:case 166:case 170:case 175:case 178:case 179:case 180:case 181:case 182:case 183:case 193:case 195:valid=true;break;
-                        case 35:case 140:valid=v<=3;break;case 172:case 173:valid=v>=1 && v<=5 && v!=4;break;case 190:case 191:case 192:valid=v<=15;break;}require(valid,unavailable);object.render[key]=v;if(!recording){memory.store(GuestAddress{object.root+D9_MIRROR_RENDER+key*4},32,v);memory.store(GuestAddress{object.root+D9_MIRROR_RENDER_VALID+key},8,1);}}
+                    else{const auto key=u(1),v=u(2);const bool valid=d3d9_render_value_valid(key,v);require(valid,unavailable);object.render[key]=v;if(!recording){memory.store(GuestAddress{object.root+D9_MIRROR_RENDER+key*4},32,v);memory.store(GuestAddress{object.root+D9_MIRROR_RENDER_VALID+key},8,1);}}
                 }else if(symbol=="SetFVF"){
                     // 重設相同的 FVF（目前宣告就是由同一 FVF 建立）沒有可觀察的效果，不再每次建立新的宣告物件（也讓這種呼叫可走本地路徑，見 d3d9_local_eligible）。
                     if(u(1) && !d3d9_same_fvf(bridge.objects,object,u(1))){

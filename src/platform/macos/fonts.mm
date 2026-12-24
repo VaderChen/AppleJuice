@@ -306,16 +306,31 @@ NativeGlyphRaster native_gdi_glyph_raster(const GuiDraw& draw){
     return result;
     }
 }
-std::vector<NativeFontFace> native_load_font_faces(std::span<const std::uint8_t> bytes){
-    if(bytes.empty() || bytes.size()>native_font_file_limit)return {};
-    Cf<CFDataRef> data(CFDataCreate(nullptr,bytes.data(),static_cast<CFIndex>(bytes.size())));if(!data)return {};
-    Cf<CFArrayRef> descriptors(CTFontManagerCreateFontDescriptorsFromData(data.get()));if(!descriptors || CFArrayGetCount(descriptors.get())>256)return {};
+namespace {
+std::vector<NativeFontFace> load_font_faces(CFDataRef data){
+    if(!data)return {};
+    Cf<CFArrayRef> descriptors(CTFontManagerCreateFontDescriptorsFromData(data));if(!descriptors || CFArrayGetCount(descriptors.get())>256)return {};
     std::vector<NativeFontFace> result;
     for(CFIndex i=0;i<CFArrayGetCount(descriptors.get());++i){
         const auto descriptor=static_cast<CTFontDescriptorRef>(CFArrayGetValueAtIndex(descriptors.get(),i));Cf<CTFontRef> font(CTFontCreateWithFontDescriptor(descriptor,16,nullptr));if(!font)return {};
         auto face=describe(font.get());if(!face)return {};result.push_back(std::move(*face));
     }
     return result;
+}
+}
+std::vector<NativeFontFace> native_load_font_faces(std::span<const std::uint8_t> bytes){
+    if(bytes.empty() || bytes.size()>native_font_file_limit)return {};
+    Cf<CFDataRef> data(CFDataCreate(nullptr,bytes.data(),static_cast<CFIndex>(bytes.size())));
+    return load_font_faces(data.get());
+}
+std::vector<NativeFontFace> native_load_font_faces(const NativeFontBytes& bytes){
+    if(!bytes || bytes->empty() || bytes->size()>native_font_file_limit)return {};
+    @autoreleasepool {
+        // CoreText 會持有這份資料直到最後一個字型釋放；由區塊保留擁有者，不另外複製。
+        NSData* data=[[NSData alloc]initWithBytesNoCopy:const_cast<std::uint8_t*>(bytes->data()) length:bytes->size()
+            deallocator:[owner=bytes](void*,NSUInteger){(void)owner;}];
+        return load_font_faces((__bridge CFDataRef)data);
+    }
 }
 std::optional<NativeFontFace> native_resolve_font(const GuiFont& model){
     NSFont* font=native_gui_font(model);if(!font)return {};return describe((__bridge CTFontRef)font);
@@ -456,14 +471,21 @@ namespace {
 #include "font_outline_export.inc"
 #include "font_resource_identity.inc"
 }
-std::vector<std::uint8_t> native_font_file(const NativeFontFace& face){
+namespace {
+// 不可變 CTFont 的查長度／讀取及 GDI／DWrite 共用匯出；不同 variation、
+// 自訂字型及模擬參數不得只因 family 相同就混用內容。
+struct Export {Cf<CTFontRef> font;unsigned simulations;std::int32_t em;NativeFontBytes bytes;};
+std::mutex export_mutex;
+std::vector<Export>& font_exports(){static auto& exports=*new std::vector<Export>;return exports;}
+std::size_t exported_bytes=0;
+}
+void native_font_file_shared(const NativeFontBytes& exported,const NativeFontBytes& mapping){
+    std::lock_guard lock(export_mutex);
+    for(auto& item:font_exports())if(item.bytes==exported)item.bytes=mapping;
+}
+NativeFontBytes native_font_file(const NativeFontFace& face){
     const auto font=physical_font(face);
-    // 不可變 CTFont 的查長度／讀取及 GDI／DWrite 共用匯出；不同 variation、
-    // 自訂字型及模擬參數不得只因 family 相同就混用內容。
-    struct Export {Cf<CTFontRef> font;unsigned simulations;std::int32_t em;std::vector<std::uint8_t> bytes;};
-    static std::mutex export_mutex;
-    static std::vector<Export> exports;
-    static std::size_t exported_bytes=0;
+    auto& exports=font_exports();
     std::lock_guard lock(export_mutex);
     for(std::size_t i=0;i<exports.size();++i)if(exports[i].simulations==face.simulations && exports[i].em==face.em && CFEqual(exports[i].font.get(),font.get())){
         std::rotate(exports.begin()+static_cast<std::ptrdiff_t>(i),exports.begin()+static_cast<std::ptrdiff_t>(i+1),exports.end());
@@ -515,13 +537,13 @@ std::vector<std::uint8_t> native_font_file(const NativeFontFace& face){
             resource.build_ms,resource.read_ms,resource.decode_ms,resource.encode_ms,resource.write_ms,
             std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count(),[(__bridge NSString*)name.get() UTF8String]);
     }
-    auto bytes=std::move(resource.bytes);
+    auto bytes=native_font_bytes(std::move(resource.bytes));
     // 最多 32 個實例、256 MiB；持有 CTFont 防止指標重用，最近使用者留到最後。
-    while(!exports.empty() && (exports.size()>=32 || exported_bytes>native_font_file_limit-bytes.size())){
-        exported_bytes-=exports.front().bytes.size();exports.erase(exports.begin());
+    while(!exports.empty() && (exports.size()>=32 || exported_bytes>native_font_file_limit-bytes->size())){
+        exported_bytes-=exports.front().bytes->size();exports.erase(exports.begin());
     }
     exports.push_back({Cf<CTFontRef>(static_cast<CTFontRef>(CFRetain(font.get()))),face.simulations,face.em,bytes});
-    exported_bytes+=bytes.size();return bytes;
+    exported_bytes+=bytes->size();return bytes;
 }
 namespace {
 Cf<CGPathRef> simulated_font_path(CTFontRef font,CGGlyph glyph,unsigned simulations,const CGAffineTransform* transform){

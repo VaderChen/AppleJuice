@@ -20,7 +20,7 @@
             validate(source && destination && source->resource && destination->resource &&
                 source->device==destination->device && source->api10==api10 && destination->api10==api10);
             const auto device=object(source->device).identity;
-            const auto context=lookup(api10?device->context10:arg(0),Kind::Context);
+            const auto context=lookup(api10?device->immediate_context:arg(0),Kind::Context);
             validate(context && !context->context_type && context->device==source->device &&
                 !source->offered && !destination->offered && source->subresource_maps.empty() &&
                 destination->subresource_maps.empty() && destination->texture_desc[7]!=1);
@@ -80,8 +80,8 @@
                     auto stage=std::make_shared<GraphicsStage>();
                     stage->shader=device->normal_map_shader;
                     stage->constants[0]=constants;
-                    stage->resources[0]=subresource(source,layer*sd.levels+mip);
-                    stage->resources[0].dimension=4;
+                    stage->resources.edit(0)=subresource(source,layer*sd.levels+mip);
+                    stage->resources.edit(0).dimension=4;
                     stage->unordered[0]=GraphicsView{scratch,dd.format,mip};
                     native.graphics_dispatch_shared(stage,{(width+7)/8,(height+7)/8,1});
                     native.graphics_copy(subresource(destination,layer*dd.levels+mip),

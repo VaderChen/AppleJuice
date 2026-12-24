@@ -1,6 +1,8 @@
 #pragma once
 #include "avi_container.hpp"
 #include <optional>
+#include <bit>
+#include <type_traits>
 #include "x64arm/media_decode.hpp"
 #include "x64arm/windows_dib_rows.hpp"
 
@@ -85,21 +87,26 @@ inline Bytes frame_output(View input,const FrameLayout& source,const Bytes& requ
     return out;
 }
 // 軟體視訊解碼器輸出 NV12；AVI 的傳統 SD 視訊以 BT.601 轉為 DIB。
-inline Bytes frame_rgba(const video::DecodedFrame& decoded){
+// 影像編碼需要位元組，繪圖需要 COLORREF/alpha。直接在呼叫端所需的容器轉換，只配置一份影格。
+template<class Pixel=std::uint8_t>
+inline std::vector<Pixel> frame_rgba(const video::DecodedFrame& decoded){
+    static_assert(std::is_same_v<Pixel,std::uint8_t> ||
+                  (std::is_same_v<Pixel,std::uint32_t> && std::endian::native==std::endian::little));
     const unsigned w=decoded.width,h=decoded.height;
     const auto luma_size=std::size_t(w)*h;
-    if(!w || !h || (w&1) || decoded.nv12.size()<luma_size+std::size_t(w)*((h+1)/2))return {};
-    Bytes rgba(luma_size*4);
+    if(!w || !h || (w&1) || luma_size>SIZE_MAX/4 || decoded.nv12.size()<luma_size+std::size_t(w)*(h/2+(h&1)))return {};
+    std::vector<Pixel> pixels(luma_size*(4/sizeof(Pixel)));
+    auto* const rgba=reinterpret_cast<unsigned char*>(pixels.data());
     auto channel=[](int value){return static_cast<std::uint8_t>(std::clamp((value+128)>>8,0,255));};
     for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){
-        const auto at=std::size_t(y)*w+x,uv=luma_size+(y/2)*w+(x&~1U);
+        const auto at=std::size_t(y)*w+x,uv=luma_size+std::size_t(y/2)*w+(x&~1U);
         const int lum=decoded.nv12[at],u=decoded.nv12[uv]-128,v=decoded.nv12[uv+1]-128;
         const auto base=decoded.full_range?256*lum:298*(lum-16);
         rgba[at*4]=channel(base+(decoded.full_range?359:409)*v);
         rgba[at*4+1]=channel(base-(decoded.full_range?88:100)*u-(decoded.full_range?183:208)*v);
         rgba[at*4+2]=channel(base+(decoded.full_range?454:516)*u);rgba[at*4+3]=255;
     }
-    return rgba;
+    return pixels;
 }
 inline bool decode_frame_rgba(View format,const FrameLayout& layout,View packet,Bytes& rgba){
     if(layout.compression!=1 && layout.compression!=2)

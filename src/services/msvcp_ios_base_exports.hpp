@@ -23,6 +23,8 @@ inline const auto& entries(){
                     std::string routine;
                     if(method==Method::Default || method==Method::Copy)
                         routine="ios_base"+std::to_string(ver)+(method==Method::Copy?"_copy":"_construct");
+                    else if(ver>=110 && method!=Method::Add)
+                        routine="ios_base"+std::to_string(ver)+(method==Method::Init?"_init":method==Method::Destroy?"_destroy":"_cleanup");
                     list.push_back({dll.name,win32?x86:x64,std::move(routine),method,
                         unsigned(!win32 || stat)+unsigned(method==Method::Copy),win32,stat});
                 };

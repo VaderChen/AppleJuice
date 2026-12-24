@@ -1,3 +1,5 @@
+#include "foreground_share.hpp"
+#include "shared_file_lock.hpp"
 #include "named_object_file_name.hpp"
 #include <csignal>
 #if !defined(_WIN32)
@@ -95,7 +97,7 @@ SharedEventLock::SharedEventLock(int value):descriptor(value) {
         total.fetch_add(waited,std::memory_order_relaxed);auto previous=longest.load(std::memory_order_relaxed);while(waited>previous && !longest.compare_exchange_weak(previous,waited,std::memory_order_relaxed)){}
         const auto n=count.fetch_add(1,std::memory_order_relaxed)+1;
         if(!(n&4095))std::fprintf(stderr,"[shared-lock-wait] pid=%d n=%llu total_ms=%.1f mean_us=%.1f max_ms=%.2f\n",static_cast<int>(::getpid()),static_cast<unsigned long long>(n),static_cast<double>(total.load())/1e6,static_cast<double>(total.load())/1e3/static_cast<double>(n),static_cast<double>(longest.exchange(0))/1e6);}} wait_trace{trace_wait && descriptor>=0,started};
-    if(descriptor>=0)while(::flock(descriptor,LOCK_EX)<0)if(errno!=EINTR){
+    if(descriptor>=0 && !detail::lock_shared_file(descriptor,LOCK_EX)){
         // 保留真正的宿主錯誤與 fd 狀態，區分生命週期、鎖循環及資源不足；
         // 不忽略失敗或在未取得鎖時繼續消耗共用物件。
         const auto error=errno;struct stat info{};const bool valid=::fstat(descriptor,&info)==0;
@@ -479,12 +481,12 @@ void SharedMutex::abandon(std::uint64_t thread){
 namespace {
 OpenSharedMutex open_shared_mutex_locked(const std::string& session,std::u16string name,bool create,std::uint64_t owner,std::uint32_t recursion,const ObjectSecurityFactory& security);
 }
-OpenSharedMutex open_shared_mutex(const std::string& session,std::u16string name,bool create,std::uint64_t owner,std::uint32_t recursion,const ObjectSecurityFactory& security){
+OpenSharedMutex open_shared_mutex(const std::string& session,std::u16string name,bool create,std::uint64_t owner,std::uint32_t recursion,const ObjectSecurityFactory& security,const std::function<void()>& service){
     auto result=open_shared_mutex_locked(session,std::move(name),create,owner,recursion,security);
 #if !defined(_WIN32)
     // 物件仍在另一個程序的私有模式：要求它把擁有權發布到共用頁，等它解除標記後才把物件交給呼叫端（命名空間鎖已放開，對方發布時要取）。
     // 對方已結束就直接清除標記；仍在但逾時未回應（約 3 秒）同樣清除，之後依共用頁判斷。
-    if(result.mutex && !result.error)result.mutex->await_shared();
+    if(result.mutex && !result.error)result.mutex->await_shared(service);
 #endif
     return result;
 }
@@ -525,20 +527,27 @@ OpenSharedMutex open_shared_mutex_locked(const std::string& session,std::u16stri
 #endif
 }
 }
-void SharedMutex::await_shared(){
+void SharedMutex::await_shared(const std::function<void()>& service){
 #if !defined(_WIN32)
     auto& data=*storage_->data;
     const auto self=static_cast<std::uint32_t>(::getpid());
-    for(unsigned attempt=0;attempt<15000;++attempt){
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+    for(unsigned attempt=0;std::chrono::steady_clock::now()<deadline;++attempt){
         const auto holder=std::atomic_ref(data.private_pid).load(std::memory_order_acquire);
         if(!holder || holder==self)return;
         if(::kill(static_cast<pid_t>(holder),0)<0 && errno==ESRCH)break;
         std::atomic_ref(data.promote).store(1,std::memory_order_release);
         if(storage_->wake && !(attempt&63))storage_->wake->notify();
+        // 兩個程序可能同時開啟對方的私有 mutex，或對方正等本程序回覆 handle／權杖請求：只睡眠會互等到逾時。
+        if(service && !(attempt&3))service();
+        // 持有者可能正在讓路而排不到核心，無法處理這個請求。
+        if((attempt&15)==15 && detail::ForegroundShare::lowering())detail::ForegroundShare::lift();
         ::usleep(200);
     }
     std::uint32_t expected=std::atomic_ref(data.private_pid).load(std::memory_order_acquire);
     if(expected && expected!=self)(void)std::atomic_ref(data.private_pid).compare_exchange_strong(expected,0,std::memory_order_acq_rel);
+#else
+    (void)service;
 #endif
 }
 OpenSharedMutex inherit_shared_mutex(const std::string& session,int descriptor){

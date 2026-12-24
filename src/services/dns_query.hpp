@@ -1,4 +1,5 @@
 #pragma once
+#include "network_hosts.hpp"
 #include "x64arm/unicode.hpp"
 #include <arpa/inet.h>
 #include <arpa/nameser.h>
@@ -96,12 +97,15 @@ inline std::vector<Record> query(std::string name,std::uint16_t type,std::uint32
         const auto family=type==1?AF_INET:AF_INET6;const unsigned size=type==1?4U:16U;std::array<std::uint8_t,16> address{};
         if(::inet_pton(family,name.c_str(),address.data())==1)records.push_back({name,type,0,1,{address.begin(),address.begin()+size},{},{}});
         if(records.empty() && !(options&0x40U) && !custom){
-            std::ifstream hosts("/etc/hosts");std::string line;
-            while(std::getline(hosts,line)){
-                line.resize(line.find('#')==std::string::npos?line.size():line.find('#'));std::istringstream words(line);std::string ip,alias;words>>ip;
-                if(::inet_pton(family,ip.c_str(),address.data())!=1)continue;
-                while(words>>alias){std::transform(alias.begin(),alias.end(),alias.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});if(alias==name){records.push_back({name,type,0,1,{address.begin(),address.begin()+size},{},{}});break;}}
-            }
+            std::ifstream hosts("/etc/hosts");
+            network_hosts::visit(hosts,family,[&](auto bytes,auto& words){
+                std::string alias;
+                while(words>>alias){
+                    std::transform(alias.begin(),alias.end(),alias.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
+                    if(alias==name){records.push_back({name,type,0,1,{bytes.begin(),bytes.end()},{},{}});break;}
+                }
+                return true;
+            });
         }
         if(!records.empty())return records;
     }

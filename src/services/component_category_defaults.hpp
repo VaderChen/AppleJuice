@@ -20,14 +20,39 @@ inline bool component_provisioned(const RegistryState& state,const char16_t* nam
     const auto it=state.keys.find(system_components_key);
     return it!=state.keys.end() && it->second.contains(name);
 }
+// 安裝與升級探測共用清單，避免加入新伺服器後只有全新的登錄資料才會安裝。
+inline const auto& builtin_inproc_components(){
+    struct Component {
+        const char16_t* name;
+        std::span<const com_registry::ClassEntry> classes;
+        std::u16string module;
+    };
+    static constexpr com_registry::ClassEntry manager[]{{ole_standard_guid(0x0002e005),{}}};
+    static constexpr com_registry::ClassEntry readwrite[]{{
+        {0x0f,0xed,0xe2,0x48,0xc2,0x98,0x37,0x4a,0xbe,0xd5,0x16,0x63,0x12,0xdd,0xd8,0x3f},u"" MF_READWRITE_CLASS_NAME
+    }};
+    static const Component components[]{
+        {u"comcat",manager,u"comcat.dll"},
+        {u"quartz",std::span{quartz::classes}.first<4>(),quartz::server_path()},
+        {u"quartz-vmr9",std::span{quartz::classes}.subspan<4>(),quartz::server_path()},
+        {u"qasf",qasf::classes,qasf::server_path()},
+        {u"ddraw",ddraw::classes,ddraw::server_path()},
+        {u"ddrawex",ddraw::extended_classes,ddraw::extended_server_path()},
+        {u"d3dxof",dxfile::classes,dxfile::server_path()},
+        {u"oleacc",oleacc::classes,oleacc::server_path()},
+        {u"dpnaddr",dpnaddr::classes,dpnaddr::server_path()},
+        {u"dpnhupnp",dpnathelp::upnp_classes,dpnathelp::upnp_server_path()},
+        {u"dpnhpast",dpnathelp::past_classes,dpnathelp::past_server_path()},
+        {u"dplayx",dplay_classes::classes,dplay_classes::server_path()},
+        {u"dpnet",dpnet_classes::classes,dpnet_classes::server_path()},
+        {u"mfreadwrite",readwrite,u"" MF_READWRITE_SERVER},
+    };
+    return components;
+}
 inline bool builtin_components_provisioned(const RegistryState& state) {
-    return component_provisioned(state,u"comcat") && component_provisioned(state,u"quartz") &&
-           component_provisioned(state,u"ddraw") && component_provisioned(state,u"ddrawex") &&
-           component_provisioned(state,u"d3dxof") && component_provisioned(state,u"oleacc") &&
-           component_provisioned(state,u"t2embed") && component_provisioned(state,u"winhttp") &&
-           component_provisioned(state,u"mfreadwrite") && component_provisioned(state,u"dpnaddr") &&
-           component_provisioned(state,u"dpnhupnp") && component_provisioned(state,u"dpnhpast") &&
-           component_provisioned(state,u"dplayx") && component_provisioned(state,u"dpnet");
+    for(const auto& component:builtin_inproc_components())
+        if(!component_provisioned(state,component.name))return false;
+    return component_provisioned(state,u"t2embed") && component_provisioned(state,u"winhttp");
 }
 inline void provision_inproc_classes(RegistryState& state,const char16_t* component,
                                      std::span<const com_registry::ClassEntry> classes,std::u16string_view module) {
@@ -58,22 +83,8 @@ inline void provision_inproc_classes(RegistryState& state,const char16_t* compon
     put(system_components_key,component,{4,{1,0,0,0},{}});
 }
 inline void provision_builtin_components(RegistryState& state) {
-    static constexpr com_registry::ClassEntry manager[]{{ole_standard_guid(0x0002e005),{}}};
-    static constexpr com_registry::ClassEntry readwrite[]{{
-        {0x0f,0xed,0xe2,0x48,0xc2,0x98,0x37,0x4a,0xbe,0xd5,0x16,0x63,0x12,0xdd,0xd8,0x3f},u"" MF_READWRITE_CLASS_NAME
-    }};
-    provision_inproc_classes(state,u"comcat",manager,u"comcat.dll");
-    provision_inproc_classes(state,u"quartz",quartz::classes,quartz::server_path());
-    provision_inproc_classes(state,u"ddraw",ddraw::classes,ddraw::server_path());
-    provision_inproc_classes(state,u"ddrawex",ddraw::extended_classes,ddraw::extended_server_path());
-    provision_inproc_classes(state,u"d3dxof",dxfile::classes,dxfile::server_path());
-    provision_inproc_classes(state,u"oleacc",oleacc::classes,oleacc::server_path());
-    provision_inproc_classes(state,u"dpnaddr",dpnaddr::classes,dpnaddr::server_path());
-    provision_inproc_classes(state,u"dpnhupnp",dpnathelp::upnp_classes,dpnathelp::upnp_server_path());
-    provision_inproc_classes(state,u"dpnhpast",dpnathelp::past_classes,dpnathelp::past_server_path());
-    provision_inproc_classes(state,u"dplayx",dplay_classes::classes,dplay_classes::server_path());
-    provision_inproc_classes(state,u"dpnet",dpnet_classes::classes,dpnet_classes::server_path());
-    provision_inproc_classes(state,u"mfreadwrite",readwrite,u"" MF_READWRITE_SERVER);
+    for(const auto& component:builtin_inproc_components())
+        provision_inproc_classes(state,component.name,component.classes,component.module);
     if(!component_provisioned(state,u"winhttp")){
         for(const auto view:{RegistryView::Native64,RegistryView::Wow32}){
             const auto put=[&](std::u16string_view suffix,std::u16string_view name,std::u16string_view value){

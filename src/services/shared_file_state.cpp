@@ -1,3 +1,4 @@
+#include "shared_file_lock.hpp"
 #include "x64arm/shared_file_state.hpp"
 #include "x64arm/host_services.hpp"
 #include "x64arm/process_debugger.hpp"
@@ -93,7 +94,7 @@ struct SharedFileState::Storage {
     bool retained{};std::string key,record_name;
     int range_directory{-1},range_descriptor{-1};RangeHeader* ranges{};
     std::mutex mutex;std::map<std::uint32_t,int> directories;
-    struct Guard {Storage& storage;std::unique_lock<std::mutex> lock;Guard(Storage& s):storage(s),lock(s.mutex){while(::flock(s.descriptor,LOCK_EX)<0)if(errno!=EINTR)throw HostCallFault("無法鎖定共用檔案狀態");}~Guard(){(void)::flock(storage.descriptor,LOCK_UN);}};
+    struct Guard {Storage& storage;std::unique_lock<std::mutex> lock;Guard(Storage& s):storage(s),lock(s.mutex){if(!detail::lock_shared_file(s.descriptor,LOCK_EX))throw HostCallFault("無法鎖定共用檔案狀態");}~Guard(){(void)::flock(storage.descriptor,LOCK_UN);}};
     std::uint32_t open_ranges(){
         if(ranges)return 0;
         const auto name="file-ranges-v2-"+std::to_string(data->device)+"-"+std::to_string(data->inode)+"-"+std::to_string(data->created);
@@ -268,7 +269,7 @@ std::pair<std::shared_ptr<SharedFileState>,std::uint32_t> SharedFileState::open(
     struct Fd {int value;~Fd(){if(value>=0)::close(value);}} directory{::open(session.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW)};struct stat root{};
     if(directory.value<0 || ::fstat(directory.value,&root) || root.st_uid!=::geteuid() || (root.st_mode&077))return {{},5};
     // 同一命名空間的建立／載入序列化，接收端不會讀到半初始化的 record。
-    struct DirectoryGuard {int fd;explicit DirectoryGuard(int value):fd(value){while(::flock(fd,LOCK_EX)<0)if(errno!=EINTR)throw HostCallFault("無法鎖定檔案共享命名空間");}~DirectoryGuard(){(void)::flock(fd,LOCK_UN);}} directory_guard(directory.value);
+    struct DirectoryGuard {int fd;explicit DirectoryGuard(int value):fd(value){if(!detail::lock_shared_file(fd,LOCK_EX))throw HostCallFault("無法鎖定檔案共享命名空間");}~DirectoryGuard(){(void)::flock(fd,LOCK_UN);}} directory_guard(directory.value);
     bool fresh=false;
     struct FreshCleanup {int directory;const std::string& name;const std::unique_ptr<Storage>& storage;const bool& fresh;bool keep{};~FreshCleanup(){if(keep || !fresh || !storage)return;struct stat opened{},entry{};if(!::fstat(storage->descriptor,&opened) && !::fstatat(directory,name.c_str(),&entry,AT_SYMLINK_NOFOLLOW) && opened.st_dev==entry.st_dev && opened.st_ino==entry.st_ino)(void)::unlinkat(directory,name.c_str(),0);}} fresh_cleanup{directory.value,name,storage,fresh};
     if(create){storage->descriptor=::openat(directory.value,name.c_str(),O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);fresh=storage->descriptor>=0;if(!fresh && errno!=EEXIST)return {{},error()};}

@@ -29,7 +29,7 @@ if (service.family == "concrt140.dll" && (name.find("critical_section@Concurrenc
     memory.check(GuestAddress{self}, size, Access::Write);
     op.arguments[0] = self; // 將 thiscall 與 x64 呼叫正規化，供跨排程的 NativeOperation 續接使用。
     const auto has_waiters = [&](std::uint64_t address, bool cv) {
-        return std::any_of(threads_.items.begin(), threads_.items.end(), [&](const auto& item) {
+        return any_live_thread([&](const auto& item) {
             const auto& thread = item.second; const auto& wait = thread.wait;
             if (thread.status != ThreadStatus::Waiting) return false;
             if (cv) return wait.kind == ThreadWaitKind::Condition && wait.handles[0] == address;

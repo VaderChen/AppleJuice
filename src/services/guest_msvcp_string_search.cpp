@@ -118,6 +118,8 @@ extern "C" void (*const range_error)() asm("__imp_?_Xran@std@@YAXXZ");
 #include "guest_msvcp_ios_transfer.inc"
 #include "guest_msvcp_ios_words.inc"
 #include "guest_msvcp_ios_base.inc"
+#include "guest_msvcp_stream_insert.inc"
+#include "guest_msvcp_stream_lifetime.inc"
 template<typename Unit> struct View {const Unit* data;Size size;};
 template<typename Unit> static View<Unit> slice(View<Unit> s,Size at,Size count){
     if(at>s.size){range_error();__builtin_unreachable();}

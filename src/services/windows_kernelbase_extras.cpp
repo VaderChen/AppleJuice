@@ -9,6 +9,7 @@
 #include "x64arm/windows_api_sets.hpp"
 #include "x64arm/system_performance.hpp"
 #include "x64arm/unicode.hpp"
+#include "file_read_prefetch.hpp"
 #include "service_callback_task.hpp"
 #include <algorithm>
 #include <atomic>

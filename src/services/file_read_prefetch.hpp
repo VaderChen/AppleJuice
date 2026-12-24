@@ -6,6 +6,7 @@
 // overlapped 讀取在完成前緩衝內容本來就未定，提前寫入不改變客體可觀察的結果；不吻合的紀錄直接捨棄，由完整路徑照常讀取。
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -14,16 +15,39 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <utility>
-#include <vector>
 
 namespace x64arm::file_read_prefetch {
+// 同一 worker 的鎖外讀取與協調者代寫共用一份暫存。只可發布本次成功讀到的前綴。
+// 交給協調者後，只要仍有紀錄或讀者持有參照，worker 就另取一塊，不覆寫舊資料。
+class Staging {
+    std::shared_ptr<std::uint8_t[]> data_;
+    std::size_t capacity_{};
+public:
+    static constexpr std::size_t limit=std::size_t{8}<<20;
+    std::span<std::uint8_t> prepare(std::size_t size) noexcept {
+        if(!size || size>limit)return {};
+        if(size>capacity_ || data_.use_count()!=1){
+            constexpr std::size_t step=256U<<10;
+            const auto next=size<step?std::bit_ceil(size):(size+step-1)/step*step;
+            data_.reset();capacity_=0;
+            try{data_=std::make_shared_for_overwrite<std::uint8_t[]>(next);}
+            catch(const std::bad_alloc&){return {};}
+            capacity_=next;
+        }
+        return {data_.get(),size};
+    }
+    std::shared_ptr<const std::uint8_t[]> share() const noexcept {return data_;}
+    std::size_t capacity() const noexcept {return capacity_;}
+};
+inline Staging& staging() noexcept {thread_local Staging value;return value;}
 struct Entry {
     std::uint64_t handle{},buffer{},overlapped{},offset{},object{};
     const void* file{};std::uint32_t count{},bytes{};
     // 目的範圍不可由 worker 直接寫入（寫入時複製、可執行、宿主更新頁、別名等）時的宿主暫存：協調者以一般客體寫入搬入。
     // 空值表示 worker 已直接寫入客體緩衝。
-    std::shared_ptr<std::vector<std::uint8_t>> data;
+    std::shared_ptr<const std::uint8_t[]> data;
 };
 // 依（服務物件、客體 TEB）記錄；同一客體執行緒在服務返回前不會再發出其他呼叫，新的紀錄直接覆蓋舊的。
 inline std::mutex& mutex() noexcept {static std::mutex value;return value;}
@@ -70,6 +94,6 @@ inline std::optional<Entry> take(const void* owner,std::uint64_t teb){
     const std::lock_guard lock(mutex());auto& map=entries();
     if(map.empty())return std::nullopt;
     const auto found=map.find({owner,teb});if(found==map.end())return std::nullopt;
-    auto entry=found->second;map.erase(found);return entry;
+    auto entry=std::move(found->second);map.erase(found);return entry;
 }
 }

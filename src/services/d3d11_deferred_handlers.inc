@@ -1,11 +1,22 @@
         // 命令保存完整繪製狀態及資料快照；錄製期間不提交 GPU，也不保留客體暫存指標。
         if(!graphics_handled && symbol=="CreateDeferredContext"){
             graphics_handled=true;auto device=typed(arg(0),Kind::Device);require(!u32(1) && !(device->creation_flags&1));
-            if(arg(2)){output(2);write_pointer(arg(2),0);auto context=create(Kind::Context,device->root);context->context_type=1;(void)d3d11_deferred_contexts().add(context->root);write_pointer(arg(2),context->root);}
+            if(arg(2)){
+                output(2);write_pointer(arg(2),0);auto context=create(Kind::Context,device->root);context->context_type=1;(void)d3d11_deferred_contexts().add(context->root);
+                // 次要命令環：worker 上不能改映射，留到協調者的下一個邊界（見 windows_d3d11.cpp 的 attach_record_stream）。
+                if(graphics_local())bridge.record_pending.push_back(context->root);else attach_record_stream(context);
+                write_pointer(arg(2),context->root);
+            }
             else result=1;
         }else if(!graphics_handled && symbol=="FinishCommandList"){
             graphics_handled=true;auto context=typed(arg(0),Kind::Context);
             require(context->context_type && std::none_of(context->deferred_maps.begin(),context->deferred_maps.end(),[](const auto& entry){return entry.second.pointer!=0;}));
+            // 次要命令環：FinishCommandList 是同步方法，各路徑都先等環清空；側邊佇列裡剩下的命令依序併入。
+            if(const auto* const record=context->record_stream){
+                if(record->head.load(std::memory_order_acquire)!=record->tail.load(std::memory_order_acquire))throw HostCallFault("延遲內容的命令環尚未清空就結束命令清單");
+                for(auto& item:context->side_commands)context->commands.push_back(std::move(item.second));
+                context->side_commands.clear();
+            }
             if(arg(2)){output(2);write_pointer(arg(2),0);auto list=create(Kind::CommandList,context->device);list->commands=std::move(context->commands);write_pointer(arg(2),list->root);}
             context->commands.clear();context->deferred_maps.clear();if(!u32(1))clear_bindings(context);
         }else if(!graphics_handled && symbol=="ExecuteCommandList"){

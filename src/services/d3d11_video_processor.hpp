@@ -139,9 +139,9 @@ inline constexpr std::uint32_t mode_first=1,mode_fill=2,mode_source_limited=4,mo
             auto stage=std::make_shared<GraphicsStage>();
             stage->shader=*shader;
             stage->constants[0]=buffer({reinterpret_cast<const std::uint8_t*>(&pass.parameters),sizeof(pass.parameters)},4);
-            stage->resources[0]=GraphicsView{std::move(bytes)};
-            stage->resources[1]=scratch[current^1U];
-            stage->resources[1].dimension=4;
+            stage->resources.edit(0)=GraphicsView{std::move(bytes)};
+            stage->resources.edit(1)=scratch[current^1U];
+            stage->resources.edit(1).dimension=4;
             stage->unordered[0]=scratch[current];
             native.graphics_dispatch_shared(stage,{(width+7)/8,(height+7)/8,1});
             current^=1U;

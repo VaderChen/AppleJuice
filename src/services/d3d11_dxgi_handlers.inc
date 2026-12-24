@@ -51,9 +51,7 @@
             else if(symbol=="DxgiGetEvictionPriority")memory.store(GuestAddress{arg(1)},32,id->priority);
             else if(symbol=="DxgiSharedHandle"){
                 write_pointer(arg(1),0);if(!id->resource || !(id->resource->desc.misc&2))result=0x887a0001U;
-                else{std::uint32_t handle=0;for(auto it=bridge.shared_resources.begin();it!=bridge.shared_resources.end();){auto resource=it->second.resource.lock();if(!resource)it=bridge.shared_resources.erase(it);else{if(resource==id->resource)handle=it->first;++it;}}
-                    if(!handle){handle=bridge.next_shared_resource++;bridge.shared_resources.emplace(handle,D3D11SharedResource{id->resource,id->native,id->desc});}
-                    write_pointer(arg(1),handle);}
+                else write_pointer(arg(1),bridge.share(id->resource,id->native,id->desc));
             }
             else {require(bool(id->resource));const auto bind_flags=id->resource->desc.bind;std::uint32_t usage=0;
                 if(bind_flags&8)usage|=0x10;if(bind_flags&0x20)usage|=0x20;if(bind_flags&0x80)usage|=0x400;

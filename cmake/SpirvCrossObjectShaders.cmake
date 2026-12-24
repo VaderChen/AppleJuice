@@ -15,3 +15,25 @@ x64arm_vkd3d_patch("${spirv_cross_SOURCE_DIR}/spirv_msl.cpp"
 	else if (get_execution_model() != ExecutionModelTaskEXT)
 	{
 		stage_out_var_id = add_interface_block(StorageClassOutput);]=])
+
+# WaveGetLaneCount：thread_execution_width 只適用於 kernel，mesh／object 函式要用 threads_per_simdgroup。
+x64arm_vkd3d_patch("${spirv_cross_SOURCE_DIR}/spirv_msl.cpp"
+  [=[		if (execution.model == ExecutionModelFragment)
+		{
+			if (!msl_options.supports_msl_version(2, 2))
+				SPIRV_CROSS_THROW("threads_per_simdgroup requires Metal 2.2 in fragment shaders.");]=]
+  [=[		if (execution.model == ExecutionModelMeshEXT || execution.model == ExecutionModelTaskEXT)
+			return "threads_per_simdgroup";
+		if (execution.model == ExecutionModelFragment)
+		{
+			if (!msl_options.supports_msl_version(2, 2))
+				SPIRV_CROSS_THROW("threads_per_simdgroup requires Metal 2.2 in fragment shaders.");]=])
+
+# WaveGetLaneIndex 與依賴它的 wave 操作：Metal 的 mesh／object 函式與 kernel 相同，支援 thread_index_in_simdgroup；
+# 原本直接拒絕，整條 mesh 管線建立失敗。
+x64arm_vkd3d_patch("${spirv_cross_SOURCE_DIR}/spirv_msl.cpp"
+  [=[		else if (execution.model == ExecutionModelKernel || execution.model == ExecutionModelGLCompute ||
+		         execution.model == ExecutionModelTessellationControl ||]=]
+  [=[		else if (execution.model == ExecutionModelKernel || execution.model == ExecutionModelGLCompute ||
+		         execution.model == ExecutionModelMeshEXT || execution.model == ExecutionModelTaskEXT ||
+		         execution.model == ExecutionModelTessellationControl ||]=])

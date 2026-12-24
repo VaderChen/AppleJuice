@@ -485,9 +485,13 @@ ReadOnlyFiles::Resolved ReadOnlyFiles::resolve_mapped(std::string path, bool dir
     };
     const auto expand=[&](std::size_t at,const std::string& name)->std::optional<Resolved>{
         struct stat entry{};if(::fstatat(directory.value,name.c_str(),&entry,AT_SYMLINK_NOFOLLOW)<0)return {};
-        std::string prefix=root_key;
-        if(install_mapping)prefix+="Program Files/";
-        for(std::size_t j=0;j<=at;++j){if(prefix.back()!='/')prefix+='/';prefix+=components[j];}
+        // 只在實際展開掛載點或連結時組合前綴，普通路徑不必逐層重複複製。
+        const auto prefix=[&]{
+            auto path_prefix=root_key;
+            if(install_mapping)path_prefix+="Program Files/";
+            for(std::size_t j=0;j<=at;++j){if(path_prefix.back()!='/')path_prefix+='/';path_prefix+=components[j];}
+            return path_prefix;
+        };
         if(S_ISDIR(entry.st_mode)){
             // 已確認不是掛載點的目錄（同一 inode／ctime 與命名空間版本）不必再開啟檢查；逐層解析每層省一次 openat／fstat／close。
             if(volumes_->plain_directory(entry))return {};
@@ -496,12 +500,12 @@ ReadOnlyFiles::Resolved ReadOnlyFiles::resolve_mapped(std::string path, bool dir
             auto target=windows_volume_path(point.mount.target);std::replace(target.begin(),target.end(),'\\','/');const auto target_root=target;
             for(std::size_t j=at+1;j<components.size();++j){if(target.back()!='/')target+='/';target+=components[j];}
             auto result=resolve(std::move(target),directory_only,leaf,metadata_only,follow_leaf,depth+1,strict_root);
-            if(result.mount_path.starts_with(target_root))result.mount_path=prefix+'/'+result.mount_path.substr(target_root.size());return result;
+            if(result.mount_path.starts_with(target_root))result.mount_path=prefix()+'/'+result.mount_path.substr(target_root.size());return result;
         }
         if(!S_ISLNK(entry.st_mode))return {};
         const auto link=file_reparse::read(directory.value,name);if(link.error)return finish({key,-1,link.error});
         if(at+1<components.size() && link.kind!=2)return finish({key,-1,3});
-        try{auto target=file_reparse::target_path(prefix,link.target,current_directory_,strict_root);
+        try{auto target=file_reparse::target_path(prefix(),link.target,current_directory_,strict_root);
             for(std::size_t j=at+1;j<components.size();++j){if(target.back()!='/')target+='/';target+=components[j];}
             auto result=resolve(std::move(target),leaf && at+1==components.size()?false:directory_only,leaf,metadata_only,follow_leaf,depth+1,strict_root);return result;
         }catch(const std::invalid_argument&){return finish({key,-1,5});}
@@ -1130,12 +1134,18 @@ FileInformation ReadOnlyFiles::information_impl(std::string path,std::uint32_t* 
         return {opened.key,opened.metadata,0};
     }
 #if !defined(_WIN32)
-    // 一般檔案不可能是重解析點；同一次解析確認葉節點是一般檔案時，略過另一輪 reparse 解析。
-    // 連結、目錄、唯讀映射根及解析失敗都維持原本先查 reparse 的流程。
+    // 這次解析已處理中途連結、覆疊與伴隨資源，末端以 NOFOLLOW 查詢。
+    // 找不到目標時直接交給原本的缺檔及虛擬目錄判斷，不跨呼叫記住不存在的路徑。
     {
         auto resolved=resolve(path,false,nullptr,true);
+        if((resolved.error==2 || resolved.error==3) && resolved.descriptor<0)
+            return information_resolved(std::move(resolved),effective);
+        // 已核對非掛載點的目錄和一般檔案可沿用父目錄。仍須驗證權限與檔案身分。
+        // 其他目錄、連結、映射根及其他錯誤照原流程查詢重解析資料。
         struct stat probe{};
-        if(!resolved.error && !resolved.security_leaf.empty() && ::fstatat(resolved.descriptor,resolved.security_leaf.c_str(),&probe,AT_SYMLINK_NOFOLLOW)==0 && S_ISREG(probe.st_mode))
+        if(!resolved.error && !resolved.security_leaf.empty() &&
+           ::fstatat(resolved.descriptor,resolved.security_leaf.c_str(),&probe,AT_SYMLINK_NOFOLLOW)==0 &&
+           (S_ISREG(probe.st_mode) || (S_ISDIR(probe.st_mode) && volumes_->plain_directory(probe))))
             return information_resolved(std::move(resolved),effective);
         if(resolved.descriptor>=0)::close(resolved.descriptor);
     }

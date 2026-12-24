@@ -15,11 +15,43 @@
 #include <filesystem>
 #include <atomic>
 #include <cstring>
+#include <new>
 
 namespace x64arm {
 namespace {
 using namespace socket_detail;
-void trace_loopback_io(std::uint32_t pid,const NativeSocket& socket,const PendingSocketIo& io,const char* phase) {
+// 非 WAITALL 的接收在第一次成功交付後就完成。等待時只保留已檢查的 WSABUF，
+// 同一輪逐筆重用宿主暫存，不保留客體映射。需跨輪累積或較大的要求仍各自持有資料。
+constexpr std::size_t receive_scratch_limit=64*1024;
+void prepare_receive(PendingSocketIo& io,std::size_t capacity){
+    static const bool reuse=[]{
+        const auto* value=std::getenv("X64ARM_SOCKET_RECEIVE_SCRATCH");
+        return !value || std::string_view(value)!="0";
+    }();
+    if(!reuse || (io.flags&8) || capacity>receive_scratch_limit)io.data.resize(capacity);
+}
+std::size_t requested_bytes(const PendingSocketIo& io){
+    if(io.kind!=PendingSocketIo::Kind::Receive || !io.data.empty())return io.data.size();
+    std::size_t total=0;
+    for(const auto& buffer:io.buffers)total+=buffer.length;
+    return total;
+}
+// 每條實際接收的宿主執行緒最多閒置一份。借出期間即使重入也不會覆蓋未寫回的內容。
+struct ReceiveScratch {
+    std::unique_ptr<std::uint8_t[]> storage;
+    static auto& spare(){
+        thread_local std::unique_ptr<std::uint8_t[]> idle;
+        return idle;
+    }
+    std::uint8_t* acquire(){
+        if(!storage)storage=std::move(spare());
+        if(!storage)storage.reset(new(std::nothrow) std::uint8_t[receive_scratch_limit]);
+        return storage.get();
+    }
+    ~ReceiveScratch(){if(storage)spare()=std::move(storage);}
+};
+void trace_loopback_io(std::uint32_t pid,const NativeSocket& socket,const PendingSocketIo& io,const char* phase,
+                       const std::uint8_t* received=nullptr) {
     if(!std::getenv("X64ARM_TRACE_LOOPBACK_IO"))return;
     const auto saved=errno;sockaddr_storage peer{};socklen_t length=sizeof(peer);
     if(!::getpeername(socket.descriptor,reinterpret_cast<sockaddr*>(&peer),&length)){
@@ -28,18 +60,19 @@ void trace_loopback_io(std::uint32_t pid,const NativeSocket& socket,const Pendin
         if(loopback){
             const auto port=ntohs(peer.ss_family==AF_INET?reinterpret_cast<sockaddr_in*>(&peer)->sin_port:reinterpret_cast<sockaddr_in6*>(&peer)->sin6_port);
             const auto ms=static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
-            std::fprintf(stderr,"[loopback_io] pid=%u ms=%lld socket=%llx port=%u phase=%s kind=%u requested=%zu transferred=%u error=%u overlapped=%llx prefix=",pid,ms,static_cast<unsigned long long>(io.socket),port,phase,static_cast<unsigned>(io.kind),io.data.size(),io.transferred,io.error,static_cast<unsigned long long>(io.overlapped));
-            for(std::size_t i=0;i<std::min<std::size_t>(24,io.kind==PendingSocketIo::Kind::Receive?io.transferred:io.data.size());++i)std::fprintf(stderr,"%02x",io.data[i]);
+            const auto* payload=received?received:io.data.data();
+            std::fprintf(stderr,"[loopback_io] pid=%u ms=%lld socket=%llx port=%u phase=%s kind=%u requested=%zu transferred=%u error=%u overlapped=%llx prefix=",pid,ms,static_cast<unsigned long long>(io.socket),port,phase,static_cast<unsigned>(io.kind),requested_bytes(io),io.transferred,io.error,static_cast<unsigned long long>(io.overlapped));
+            for(std::size_t i=0;i<std::min<std::size_t>(24,io.kind==PendingSocketIo::Kind::Receive?io.transferred:io.data.size());++i)std::fprintf(stderr,"%02x",payload[i]);
             std::fputc('\n',stderr);
             const auto count=io.kind==PendingSocketIo::Kind::Receive?io.transferred:io.data.size();
             if(const auto* directory=std::getenv("X64ARM_TRACE_LOOPBACK_PAYLOAD_DIR");directory && phase[0]=='c' && count>=5 &&
-                (!std::memcmp(io.data.data(),"GET ",4) || !std::memcmp(io.data.data(),"HTTP/",5))){
+                (!std::memcmp(payload,"GET ",4) || !std::memcmp(payload,"HTTP/",5))){
                 static std::atomic<unsigned> sequence{};
                 try{
                     const auto path=std::filesystem::path(directory)/(std::to_string(pid)+"-"+std::to_string(io.socket)+"-"+std::to_string(sequence.fetch_add(1))+".bin");
                     const int fd=::open(path.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);
                     if(fd>=0){std::size_t written=0;const auto size=std::min<std::size_t>(count,8192);
-                        while(written<size){const auto part=::write(fd,io.data.data()+written,size-written);if(part<0 && errno==EINTR)continue;if(part<=0)break;written+=static_cast<std::size_t>(part);}
+                        while(written<size){const auto part=::write(fd,payload+written,size-written);if(part<0 && errno==EINTR)continue;if(part<=0)break;written+=static_cast<std::size_t>(part);}
                         ::close(fd);
                     }
                 }catch(const std::exception&){} // 選用診斷失敗不改變客體 I/O 的結果。
@@ -83,6 +116,7 @@ void WindowsServices::poll_socket_io(GuestMemory& memory) {
     // 等待中的一般收送先合併查詢 readiness；每輪仍查核心，不加輪詢期限。
     // 同一 fd 的不同方向合併，避開 Darwin 對重複 poll 項目的合併行為。
     std::array<pollfd,128> entries{};std::array<std::size_t,128> indices{};
+    ReceiveScratch scratch;
     std::size_t first=0,last=0;bool queried=false;
     // 小量一般收送的 recvmsg／sendmsg 較便宜；零長度 receive 原先每筆都需 poll。
     // 合併查詢的門檻：Steam.exe 有數十筆等待中的一般接收，每次排程逐筆 recvmsg 約占一成 CPU，
@@ -94,7 +128,7 @@ void WindowsServices::poll_socket_io(GuestMemory& memory) {
     const bool large_batch=network.pending_socket_io.size()>=batch_threshold;
     const bool batching=large_batch || (network.pending_socket_io.size()>1 &&
         std::any_of(network.pending_socket_io.begin(),network.pending_socket_io.end(),[](const auto& pending){
-            return !pending.done && !pending.error && pending.kind==PendingSocketIo::Kind::Receive && pending.data.empty();
+            return !pending.done && !pending.error && pending.kind==PendingSocketIo::Kind::Receive && !requested_bytes(pending);
         }));
     for(std::size_t position=0;position<network.pending_socket_io.size();++position){
         if(batching && position==last){
@@ -102,7 +136,7 @@ void WindowsServices::poll_socket_io(GuestMemory& memory) {
             std::size_t count=0;indices.fill(SIZE_MAX);queried=false;
             if(network.pending_socket_io.size()>1)for(auto index=first;index<last;++index){
                 const auto& pending=network.pending_socket_io[index];
-                if(!large_batch && (pending.kind!=PendingSocketIo::Kind::Receive || !pending.data.empty()))continue;
+                if(!large_batch && (pending.kind!=PendingSocketIo::Kind::Receive || requested_bytes(pending)))continue;
                 // 初始化連線、關閉、零長度 send 及 OOB 仍依原契約直接嘗試。
                 if(pending.done || pending.error || pending.kind==PendingSocketIo::Kind::Control || pending.kind==PendingSocketIo::Kind::Disconnect ||
                    (pending.kind==PendingSocketIo::Kind::Connect && !pending.started) ||
@@ -128,6 +162,7 @@ void WindowsServices::poll_socket_io(GuestMemory& memory) {
                 process_io::progress(kind,io.transferred,(io.attempted || io.started) && (io.done || io.transferred>0),io.io_recorded,io.io_accounted);
             }
         } progress{io};
+        auto* received=io.data.data();
         const auto found=network.sockets.find(io.socket);if(found==network.sockets.end())io.error=995;
         if(!io.error){
             auto& socket=*found->second;const int fd=socket.descriptor;
@@ -157,7 +192,7 @@ void WindowsServices::poll_socket_io(GuestMemory& memory) {
                 if(!io.started){
                     const auto address=native_address(io.address);const auto flags=::fcntl(fd,F_GETFL);
                     if(flags<0 || ::fcntl(fd,F_SETFL,flags|O_NONBLOCK)<0)io.error=socket_error(errno);
-                    else {const auto status=::connect(fd,reinterpret_cast<const sockaddr*>(&address.storage),address.size),error=errno;io.started=true;
+                    else {const auto status=connect_socket(socket,reinterpret_cast<const sockaddr*>(&address.storage),address.size),error=errno;io.started=true;
                         socket.shared->data().connect_result.store(!status?2:((error==EINPROGRESS || error==EALREADY || error==EINTR)?1:static_cast<std::uint16_t>(socket_error(error))));
                         if(const auto watch=gui_.socket_watches.find(io.socket);watch!=gui_.socket_watches.end())watch->second.connecting=true;
                         if(std::getenv("X64ARM_TRACE_NETWORK_STATE")){
@@ -192,14 +227,17 @@ void WindowsServices::poll_socket_io(GuestMemory& memory) {
                 gui_.socket_watches.erase(io.socket);
             }else{
                 const bool sending=io.kind==PendingSocketIo::Kind::Send;const auto address=native_address(io.address);sockaddr_storage source{};
-                const auto remaining=io.data.size()-io.transferred;
+                const auto remaining=requested_bytes(io)-io.transferred;
                 const auto available=sending && io.send_chunk?std::min<std::size_t>(remaining,io.send_chunk):remaining;
                 // 零長度 receive 在資料／EOF 到達時完成，不消耗該資料。
                 if(!sending && !available && socket.type!=SOCK_DGRAM){pollfd entry{fd,static_cast<short>(io.flags&1?POLLPRI:POLLIN),0};if(::poll(&entry,1,0)<=0)continue;}
                 const int flags=sending?send_flags(io.flags):MSG_DONTWAIT|(io.flags&1?MSG_OOB:0)|(io.flags&2?MSG_PEEK:0);
                 io.attempted=true;ssize_t size;
                 if(sending){iovec vector{io.data.data()+io.transferred,available};msghdr message{};message.msg_iov=&vector;message.msg_iovlen=1;if(address.size){message.msg_name=const_cast<sockaddr_storage*>(&address.storage);message.msg_namelen=address.size;}if(!io.control.empty()){message.msg_control=io.control.data();message.msg_controllen=static_cast<decltype(message.msg_controllen)>(io.control.size());}size=send_message(fd,socket.type,message,flags,socket.protocol);}
-                else {iovec vector{io.data.data()+io.transferred,available};msghdr message{};message.msg_iov=&vector;message.msg_iovlen=1;if(io.addressed){message.msg_name=&source;message.msg_namelen=sizeof(source);}
+                else if(available && io.data.empty() && (available>receive_scratch_limit || !(received=scratch.acquire()))){
+                    errno=ENOBUFS;size=-1;
+                }
+                else {iovec vector{available?received+io.transferred:received,available};msghdr message{};message.msg_iov=&vector;message.msg_iovlen=1;if(io.addressed){message.msg_name=&source;message.msg_namelen=sizeof(source);}
                     if(io.message_pointer){std::size_t used{};size=socket_receive_guest_message(socket,message,flags,x86_,io.control,used,io.result_flags);io.control_used=static_cast<std::uint32_t>(used);if(size>=0){io.address=address_bytes(reinterpret_cast<const sockaddr*>(&source));if(io.result_flags&(guest_message_truncated|guest_control_truncated))io.error=10040;}}
                     else{size=socket_receive_message(socket,message,flags);io.result_flags=message.msg_flags&MSG_OOB?1:0;if(size>=0 && (message.msg_flags&MSG_TRUNC))io.error=10040;}}
                 if(size<0){if(errno==EAGAIN || errno==EWOULDBLOCK || errno==EINTR || errno==EINPROGRESS)continue;io.error=socket_error(errno);}
@@ -220,12 +258,12 @@ void WindowsServices::poll_socket_io(GuestMemory& memory) {
         io.done=true;
         if(std::getenv("X64ARM_TRACE_NETWORK_STATE")){
             const auto saved=errno;
-            std::fprintf(stderr,"[socket_io_complete] pid=%u ms=%lld socket=%llx kind=%u requested=%zu transferred=%u error=%u overlapped=%llx port=%llx notify=%u\n",process_id(),static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()),static_cast<unsigned long long>(io.socket),static_cast<unsigned>(io.kind),io.data.size(),io.transferred,io.error,static_cast<unsigned long long>(io.overlapped),static_cast<unsigned long long>(io.port),io.notify?1U:0U);
+            std::fprintf(stderr,"[socket_io_complete] pid=%u ms=%lld socket=%llx kind=%u requested=%zu transferred=%u error=%u overlapped=%llx port=%llx notify=%u\n",process_id(),static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()),static_cast<unsigned long long>(io.socket),static_cast<unsigned>(io.kind),requested_bytes(io),io.transferred,io.error,static_cast<unsigned long long>(io.overlapped),static_cast<unsigned long long>(io.port),io.notify?1U:0U);
             errno=saved;
         }
-        if(found!=network.sockets.end())trace_loopback_io(process_id(),*found->second,io,"complete");
+        if(found!=network.sockets.end())trace_loopback_io(process_id(),*found->second,io,"complete",received);
         if(io.kind==PendingSocketIo::Kind::Control)write_filter_control(memory,io);
-        if(io.kind==PendingSocketIo::Kind::Receive){std::size_t cursor=0;for(const auto& buffer:io.buffers){const auto size=std::min<std::size_t>(buffer.length,io.transferred-cursor);if(size)memory.write(GuestAddress{buffer.pointer},{io.data.data()+cursor,size});cursor+=size;if(cursor==io.transferred)break;}
+        if(io.kind==PendingSocketIo::Kind::Receive){std::size_t cursor=0;for(const auto& buffer:io.buffers){const auto size=std::min<std::size_t>(buffer.length,io.transferred-cursor);if(size)memory.write(GuestAddress{buffer.pointer},{received+cursor,size});cursor+=size;if(cursor==io.transferred)break;}
             if(io.message_pointer && (!io.error || io.error==10040))write_receive_message(memory,io.message_pointer,x86_,io.address_pointer,io.control_pointer,io.address,std::span(io.control).first(io.control_used),io.result_flags);
         }
         set_file_io_signaled(io.socket,true);
@@ -305,7 +343,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_socket_io(GuestState& state
                 else if(socket.type==SOCK_DGRAM && !(socket.family==AF_INET?reinterpret_cast<sockaddr_in*>(&local)->sin_port:reinterpret_cast<sockaddr_in6*>(&local)->sin6_port))error=10022;
                 else{
                     socket.shared->data().watch_rearm.fetch_or(1);io.message_pointer=received.pointer;io.address_pointer=received.name;io.control_pointer=received.control;
-                    io.control_capacity=received.control_size;io.control.resize(std::min<std::uint32_t>(received.control_size,65536));io.buffers=received.buffers;io.data.resize(static_cast<std::size_t>(received.total));io.addressed=true;
+                    io.control_capacity=received.control_size;io.control.resize(std::min<std::uint32_t>(received.control_size,65536));io.buffers=received.buffers;prepare_receive(io,static_cast<std::size_t>(received.total));io.addressed=true;
                 }
             }else if(!error){
                 const auto sent=messaging?read_send_message(memory,arg(1),x86_):SendMessage{};const auto count=messaging?sent.count:d(2);const auto buffer_pointer=messaging?sent.buffers:arg(1);io.flags=messaging?d(2):sending?d(4):static_cast<std::uint32_t>(memory.load(GuestAddress{arg(4)},32));
@@ -313,7 +351,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_socket_io(GuestState& state
                 else if(!count || count>1024 || !buffer_pointer || (io.flags&~(sending?5U:11U)) || (!sending && (io.flags&10)==10))error=10022;
                 else {if(!sending){memory.check(GuestAddress{arg(4)},4,Access::Write);socket.shared->data().watch_rearm.fetch_or((io.flags&1)?4U:1U);}
                     std::uint64_t total=0;for(unsigned i=0;i<count;++i){const auto at=buffer_pointer+i*(x86_?8U:16U);SocketBuffer buffer{memory.load(GuestAddress{at+unit},bits),static_cast<std::uint32_t>(memory.load(GuestAddress{at},32))};if(buffer.length>output_limit-total){error=10055;break;}memory.check(GuestAddress{buffer.pointer},buffer.length,sending?Access::Read:Access::Write);total+=buffer.length;io.buffers.push_back(buffer);}
-                    if(!error){io.data.resize(total);if(sending){std::size_t offset=0;for(const auto& buffer:io.buffers){memory.read(GuestAddress{buffer.pointer},{io.data.data()+offset,buffer.length});offset+=buffer.length;}}}
+                    if(!error && !sending)prepare_receive(io,total);
+                    if(!error && sending){io.data.resize(total);std::size_t offset=0;for(const auto& buffer:io.buffers){memory.read(GuestAddress{buffer.pointer},{io.data.data()+offset,buffer.length});offset+=buffer.length;}}
                     io.control=sent.control;io.addressed=addressed && (socket.type==SOCK_DGRAM || messaging);const auto name_pointer=messaging?sent.name:addressed?arg(5):0;
                     if(io.addressed && name_pointer){if(sending){const auto address=read_address(memory,name_pointer,messaging?sent.name_size:d(6));if(!address.size)error=10047;else io.address=address_bytes(reinterpret_cast<const sockaddr*>(&address.storage));}
                         else {const unsigned required=socket.family==AF_INET6?28:16;if(!arg(6) || memory.load(GuestAddress{arg(6)},32)<required)error=10014;else{memory.check(GuestAddress{arg(5)},required,Access::Write);memory.check(GuestAddress{arg(6)},4,Access::Write);io.address_pointer=arg(5);io.address_size_pointer=arg(6);}}

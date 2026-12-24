@@ -36,6 +36,7 @@ extern "C" {
 #include <algorithm>
 #include <queue>
 #include <numeric>
+#include <stdexcept>
 #include <fstream>
 
 // 宿主 libm 的可重入 lgamma（不寫共用 signgam）；嚴格 C++ 模式的 <math.h> 不宣告。
@@ -463,13 +464,20 @@ const ScalarMathOperation* scalar_math_operation(const WindowsServiceDescriptor&
         return nullptr;
     };
     const auto descriptors=runtime_service_descriptors();
+    // 每筆只存 operations 的序號加一（0 代表沒有對應運算），近六萬筆指標要 0.45 MiB。
     static const auto indexed=[&]{
-        std::vector<const ScalarMathOperation*> result;result.reserve(descriptors.size());
-        for(const auto& descriptor:descriptors)result.push_back(find(descriptor));
+        if(operations.size()>=UINT16_MAX)throw std::length_error("純量數學運算過多");
+        std::vector<std::uint16_t> result;result.reserve(descriptors.size());
+        for(const auto& descriptor:descriptors){
+            const auto* operation=find(descriptor);
+            result.push_back(operation?static_cast<std::uint16_t>(operation-operations.data()+1):std::uint16_t{0});
+        }
         return result;
     }();
     const auto address=reinterpret_cast<std::uintptr_t>(&service),begin=reinterpret_cast<std::uintptr_t>(descriptors.data());
-    if(address>=begin && address-begin<descriptors.size_bytes() && (address-begin)%sizeof(service)==0)return indexed[(address-begin)/sizeof(service)];
+    if(address>=begin && address-begin<descriptors.size_bytes() && (address-begin)%sizeof(service)==0){
+        const auto code=indexed[(address-begin)/sizeof(service)];return code?&operations[code-1U]:nullptr;
+    }
     return find(service);
 }
 bool scalar_math_requested() noexcept {

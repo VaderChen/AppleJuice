@@ -183,7 +183,7 @@ void WindowsServices::poll_etw(GuestMemory& memory){
     }
 }
 bool WindowsServices::dispatch_etw_notifications(GuestState& state,GuestMemory& memory,bool late,std::uint64_t only_registration){
-    while(late || registered_waits_.size()<64){
+    while(late || !pool_workers_full()){
         auto notification=runtime_.traces.take_notification(only_registration);if(!notification)return false;
         const auto found=runtime_.event_providers.find(notification->registration);
         if(found==runtime_.event_providers.end() || !found->second.callback){(void)runtime_.traces.complete_notification(notification->id);continue;}

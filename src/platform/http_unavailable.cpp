@@ -1,7 +1,11 @@
 #include "x64arm/autoproxy.hpp"
+#include "x64arm/http_connection.hpp"
 #include "x64arm/http_peer_certificate.hpp"
 namespace x64arm {
 std::shared_ptr<NativeHttp> start_native_http(HttpInput){return {};}
+std::shared_ptr<NativeHttp> start_connected_http(HttpInput input,std::shared_ptr<HttpConnectionCache>&){
+    return start_native_http(std::move(input));
+}
 std::shared_ptr<NativeAutoProxy> start_native_autoproxy(AutoProxyInput){return {};}
 std::uint32_t reset_native_autoproxy(const std::string&,std::uint32_t){return 50;}
 void close_native_autoproxy_session(const AutoProxyCacheScope&) noexcept {}

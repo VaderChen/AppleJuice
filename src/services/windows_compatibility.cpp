@@ -1970,7 +1970,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
                     mutex.owner=initial?threads_.current:0;mutex.recursion=initial?1U:0U;mutex.security_descriptor=factory();
                 }else if(!name.empty()){
                     const bool lazy=private_named_mutex && create;
-                    const auto opened=open_shared_mutex(mapping_session(),name,create,initial && !lazy?threads_.current:0,1,create?ObjectSecurityFactory{factory}:ObjectSecurityFactory{});
+                    const auto opened=open_shared_mutex(mapping_session(),name,create,initial && !lazy?threads_.current:0,1,create?ObjectSecurityFactory{factory}:ObjectSecurityFactory{},
+                        [&]{poll_handle_transfers(memory,true);});
                     if(opened.error)throw SecurityDescriptorError{opened.error};created=!opened.existed;
                     // 診斷：X64ARM_TRACE_NAMED_MUTEX=1 列出每個具名 mutex 建立時是否進入私有模式（未進入時列出是否新建）。
                     static const bool trace_named=std::getenv("X64ARM_TRACE_NAMED_MUTEX")!=nullptr;

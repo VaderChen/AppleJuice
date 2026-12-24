@@ -1,3 +1,4 @@
+#include "metal_structured_read.inc"
 // Typed buffer 與原始 MTLBuffer 共用儲存；shader 額外接收 view 範圍，
 // 支援未對齊 Metal texture offset 的 D3D FirstElement、越界讀零及 BUFINFO。
 void metal_buffer_shader(MetalShader& shader,const char* entry=nullptr){
@@ -5,6 +6,8 @@ void metal_buffer_shader(MetalShader& shader,const char* entry=nullptr){
     if(shader.buffer_views_slot==UINT32_MAX)shader.buffer_views_slot=metal_free_buffers(shader,nullptr,1).front();
     const auto function=metal_function_text(shader.source,entry?entry:shader.stage==5?"computeMain":shader.stage==2?"x64GeometryMain":"xlatMtlMain");
     shader.source.insert(function.begin,"constant uint4* x64arm_buffer_views [[buffer("+std::to_string(shader.buffer_views_slot)+")]]"+(function.parameters.empty()?"":",")+"\n");
+    if(shader.source.find("x64arm_structured_read<")!=std::string::npos)
+        shader.source.insert(0,metal_structured_read_source);
     if(shader.source.find("x64arm_buffer_read(")!=std::string::npos || shader.source.find("x64arm_buffer_write(")!=std::string::npos)
         shader.source="#ifndef X64ARM_BUFFER_HELPERS\n#define X64ARM_BUFFER_HELPERS\n#include <metal_stdlib>\nusing namespace metal;\n"
             "template<typename T, access A> vec<T,4> x64arm_buffer_read(texture_buffer<T,A> resource, uint4 view, uint index) {\n"

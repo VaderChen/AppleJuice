@@ -90,7 +90,7 @@
                 auto& compact_global=ver==100?msvcp100_->global:ver==110?msvcp100_->stream_global11:modern.global14;
                 const auto current=[&]{return compact?compact_global:mem.pointer(profile.current);};
                 const auto publish=[&](std::uint64_t pointer){
-                    if(compact)compact_global=pointer;
+                    if(compact){compact_global=pointer;msvcp100_->publish_stream_globals(m,x86_);}
                     else mem.put_pointer(profile.current,pointer);
                 };
                 std::uint64_t result=0;
@@ -100,7 +100,7 @@
                 try{
                     if(op==Op::Init || op==Op::InitRef || op==Op::Classic || op==Op::Default || op==Op::Empty){
                         if(op==Op::Empty)m.check(GuestAddress{value},locale_abi.locale_size(),Access::Write);
-                        if(ver>=120 && !compact_global)compact_global=modern.classic14;
+                        if(ver>=120 && !compact_global)publish(modern.classic14);
                         auto imp=current();
                         if(!imp){
                             ensure_cleanup();imp=make(true);

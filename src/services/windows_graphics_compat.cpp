@@ -317,9 +317,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_graphics_compat(GuestState&
         const auto hwnd=arg(0);const auto command=symbol=="GetTopWindow"?5U:static_cast<std::uint32_t>(arg(1));
         const bool desktop=hwnd==gui_.desktop || (!hwnd && symbol=="GetTopWindow");
         const auto found=gui_.windows.find(hwnd);
-        if(!desktop && found==gui_.windows.end())fail(1400);
+        // 頂層視窗的兄弟是桌面上所有程序的頂層視窗；子視窗仍只走訪本程序，其他程序放進來的子視窗不在此列。
+        const auto remote=!desktop && found==gui_.windows.end()?shared_gui_window(hwnd):std::nullopt;
+        if(!desktop && !remote && found==gui_.windows.end())fail(1400);
         else if(command>6)fail(87);
-        else if(command==4)result=desktop?0:found->second.owner;
+        else if(command==4)result=desktop?0:remote?remote->owner:found->second.owner;
+        else if(desktop?command==5:command<4 && !(remote?remote->parent:found->second.parent)) {
+            const auto order=top_level_windows(thread_desktop_object(threads_.current));
+            const auto at=std::find(order.begin(),order.end(),hwnd);
+            if(command==0 || command==5)result=order.empty()?0:order.front();
+            else if(command==1)result=order.empty()?0:order.back();
+            else if(command==2)result=at==order.end() || at+1==order.end()?0:*(at+1);
+            else result=at==order.end() || at==order.begin()?0:*(at-1);
+        }
+        else if(remote)result=command==6?hwnd:0;
         else if(command==6) {
             result=hwnd;
             for(const auto h:gui_.z_order){const auto w=gui_.windows.find(h);if(w!=gui_.windows.end() && w->second.owner==hwnd && w->second.enabled && (w->second.style&0x80000000U)){result=h;break;}}

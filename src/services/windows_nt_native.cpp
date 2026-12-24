@@ -786,6 +786,10 @@ std::optional<ExecutionResult> WindowsServices::dispatch_software_interrupt(Gues
         {const auto code=static_cast<std::uint32_t>(state.reg(Gpr::Rcx));const auto* image=module_image(state.rip.value,true);
          std::fprintf(stderr,"fast_fail pid=%u code=%u rip=0x%llx module=%s offset=0x%llx thread=%llu\n",process_id(),code,static_cast<unsigned long long>(state.rip.value),
              image?utf16_to_utf8(image->path).c_str():"?",static_cast<unsigned long long>(image?state.rip.value-image->base:0),static_cast<unsigned long long>(threads_.current));}
+        if(std::getenv("X64ARM_TRACE_SERVICE_UNWIND")){
+            // 損壞的堆疊或診斷失敗不得改變不可繼續的客體結束碼。
+            try{report_crt_fast_fail(state,memory,"int29h",true);}catch(...){}
+        }
         (void)emit_debug_event(state,memory,debugger::Exception{0xc0000409U,1,0,state.rip.value,{static_cast<std::uint32_t>(state.reg(Gpr::Rcx))},false});
         record_job_exit(0xc0000409U);(void)emit_debug_event(state,memory,debugger::ExitProcess{0xc0000409U});
         ExecutionResult result;result.reason=StopReason::Exited;result.exit_code=0xc0000409U;result.rip=state.rip;return result;

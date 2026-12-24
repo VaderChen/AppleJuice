@@ -25,6 +25,7 @@
 #include <set>
 #include <span>
 #include "x64arm/windows_region.hpp"
+#include "x64arm/native_font_data.hpp"
 #include "x64arm/windows_fonts.hpp"
 #include "x64arm/windows_keyboard.hpp"
 
@@ -979,8 +980,19 @@ struct GuiControlOperation {
 };
 struct GuiDropTarget {std::uint64_t object{},thread{},generation{};bool operator==(const GuiDropTarget&) const = default;};
 struct GuiWinEventHook {
-    std::uint64_t procedure{},owner{},thread{};std::uint32_t minimum{},maximum{},flags{};
+    std::uint64_t procedure{},owner{},thread{};std::uint32_t minimum{},maximum{},flags{},process{}; // process 為 0 時收取所有程序的事件。
     bool operator==(const GuiWinEventHook&) const=default;
+};
+// 桌面事件的比對基準：與上次輪詢的狀態不同時才對掛勾發出通知。
+struct GuiEventWindow {
+    std::uint64_t thread{};std::uint32_t process{};bool visible{},minimized{},cloaked{};
+    std::array<std::int32_t,4> bounds{};
+    bool operator==(const GuiEventWindow&) const=default;
+};
+struct GuiEventTracking {
+    std::map<std::uint64_t,GuiEventWindow> windows;
+    std::uint64_t foreground{},deadline{};std::uint32_t foreground_process{},changes{};bool primed{};
+    bool operator==(const GuiEventTracking&) const=default;
 };
 struct GuiWinEvent {
     std::uint64_t hook{},window{},thread{};std::uint32_t event{},object{},child{},time{};
@@ -1347,6 +1359,7 @@ struct GuiState : GuiStationNamespace {
     std::map<std::uint64_t,std::uint32_t> ctf_coinit_skip;std::uint32_t ctf_compat_flags{};
     std::map<std::uint64_t,GuiWinEventHook> event_hooks;
     std::vector<GuiWinEvent> event_queue;
+    GuiEventTracking event_tracking;
     std::map<std::uint64_t,GuiPropertyStore> shell_property_stores;
     // LockWindowUpdate 全桌面只鎖定一個視窗樹；鎖定期間不提交原生畫面，解除時整樹失效重繪。
     std::uint64_t update_lock{};
@@ -1533,7 +1546,7 @@ struct GuiState : GuiStationNamespace {
     std::map<std::uint64_t,std::vector<NativeFontFace>> memory_fonts;
     std::map<std::pair<std::string,std::uint32_t>,std::vector<std::uint64_t>> file_fonts;
     // GetFontRealizationInfo 的實現 ID（索引＋1）→ face；GetFontFileData 使用的 sfnt 於首次查詢時建立。
-    struct RealizedFont {NativeFontFace face;std::vector<std::uint8_t> file;bool loaded{};bool operator==(const RealizedFont&)const=default;};
+    struct RealizedFont {NativeFontFace face;NativeFontBytes file;bool operator==(const RealizedFont&)const=default;};
     std::vector<RealizedFont> realized_fonts;std::uint32_t font_cache_number{};
     std::uint32_t display_uniqueness{1}; // GdiEntry13（DdQueryDisplaySettingsUniqueness）：顯示模式每變更一次加一。
     std::uint16_t comctl_mui_language{}; // InitMUILanguage／GetMUILanguage（LANG_NEUTRAL 起始）。
@@ -1767,6 +1780,9 @@ public:
     virtual bool hold_reveal(std::uint64_t,bool) {return false;}
     // SWP_NOACTIVATE／SW_SHOWNA 等不啟用的顯示：只排入前景，不取得宿主焦點。
     virtual void show_inactive(std::uint64_t handle) {show(handle,true);}
+    // 顯示狀態仍為可見，但宿主目前不呈現（所在的 macOS 桌面不是使用中的桌面、應用程式已隱藏，或持續被完全蓋住）的頂層視窗。
+    // 只在宿主通知可見性變更後回傳一次完整清單；沒有變更時回傳 nullopt。
+    virtual std::optional<std::vector<std::uint64_t>> cloaked_windows() {return std::nullopt;}
     // 內容完全透明的頂層視窗不接收滑鼠，點擊交給下方視窗（同 Windows 分層視窗 alpha 為 0 的像素）。
     virtual void set_input_transparent(std::uint64_t,bool) {}
     virtual bool set_region(std::uint64_t,const std::optional<GuiRegion>&) {return false;}

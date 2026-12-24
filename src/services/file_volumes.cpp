@@ -1,3 +1,4 @@
+#include "shared_file_lock.hpp"
 #include "x64arm/file_volumes.hpp"
 #include <string_view>
 #include <cstdlib>
@@ -66,7 +67,7 @@ struct Lock {
     std::unique_lock<std::mutex> mutex;
     int descriptor{-1};
     std::uint32_t error{};
-    Lock(std::mutex& guard,int fd,bool writing):mutex(guard),descriptor(fd){if(fd<0)return;while(::flock(fd,writing?LOCK_EX:LOCK_SH)<0){if(errno==EINTR)continue;error=x64arm::error();descriptor=-1;break;}}
+    Lock(std::mutex& guard,int fd,bool writing):mutex(guard),descriptor(fd){if(fd<0)return;if(!detail::lock_shared_file(fd,writing?LOCK_EX:LOCK_SH)){error=x64arm::error();descriptor=-1;}}
     ~Lock(){if(descriptor>=0)(void)::flock(descriptor,LOCK_UN);}
 };
 #endif
@@ -151,7 +152,7 @@ struct FileVolumes::Impl {
         if(roots.empty())return defaults();
         struct stat root{};if(::fstat(owner(),&root)<0)return {{},{},error()};
         if(reparse_cache.valid && reparse_cache.root_changed_sec==root.st_ctimespec.tv_sec && reparse_cache.root_changed_nsec==root.st_ctimespec.tv_nsec)return reparse_cache.state;
-        while(::flock(owner(),LOCK_SH)<0){if(errno==EINTR)continue;return {{},{},error()};}
+        if(!detail::lock_shared_file(owner(),LOCK_SH))return {{},{},error()};
         auto state=load();(void)::flock(owner(),LOCK_UN);
         if(!state.error){reparse_cache.valid=true;reparse_cache.root_changed_sec=root.st_ctimespec.tv_sec;reparse_cache.root_changed_nsec=root.st_ctimespec.tv_nsec;reparse_cache.state=state;reparse_cache.no_marker.clear();}
         return state;

@@ -68,7 +68,7 @@
                 const auto context_address=original_arg(0);const auto stage=stage_index(symbol);
                 finish_adapter=[&,context_address,stage,start,count,firsts,numbers]{
                     auto context=typed(context_address,Kind::Context);
-                    for(unsigned i=0;i<count && start+i<14;++i){context->constant_first[stage][start+i]=firsts[i];context->constant_count[stage][start+i]=numbers[i];}
+                    for(unsigned i=0;i<count && start+i<14;++i){context->pipeline->constant_first[stage][start+i]=firsts[i];context->pipeline->constant_count[stage][start+i]=numbers[i];}
                 };
                 adapted_symbol=std::string(symbol.substr(0,20));symbol=adapted_symbol;
             }else if(symbol.size()==21 && symbol.ends_with("GetConstantBuffers1")){
@@ -81,7 +81,7 @@
                     for(unsigned i=0;i<count;++i){
                         const auto slot=start+i;const auto pointer=slot<14 && found!=context->bindings.end() && slot<found->second.size()?found->second[slot]:0;
                         std::uint32_t begin=0,constants=0;
-                        if(pointer){begin=context->constant_first[stage][slot];constants=context->constant_count[stage][slot];
+                        if(pointer){begin=context->pipeline->constant_first[stage][slot];constants=context->pipeline->constant_count[stage][slot];
                             if(!constants)if(const auto& resource=object(pointer).identity->resource)constants=std::min<std::uint32_t>(4096,resource->desc.width/16);}
                         if(first)memory.store(GuestAddress{first+i*4},32,begin);
                         if(number)memory.store(GuestAddress{number+i*4},32,constants);

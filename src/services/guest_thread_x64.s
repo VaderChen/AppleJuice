@@ -1383,5 +1383,69 @@ entry D3D12ObjectRelease
     ret
 end D3D12ObjectRelease
 
+// D3D11 的 16 位元組計數格。+0 為公開引用，+4 為裝置計數格的相對位移
+// （以 16 位元組為單位）。裝置自己的 +4 非零表示須回宿主檢查跨執行緒鎖。
+// 缺少鏡像或跨頁輸出時保留原 RCX／RDX，交回相同 ABI 的完整服務。
+.macro d3d11_query_cell bytes
+    mov r8, qword ptr [rcx + 8]
+    movsxd r9, dword ptr [r8 + 4]
+    test r9, r9
+    je 9f
+    shl r9, 4
+    cmp dword ptr [r8 + r9 + 4], 0
+    jne 9f
+    mov eax, edx
+    and eax, 4095
+    cmp eax, (4096 - \bytes)
+    ja 9f
+    test rdx, rdx
+    je 9f
+.endm
+entry D3D11BufferGetDesc
+    d3d11_query_cell 24
+    // +8 保存完整 ByteWidth，+12 依序保存 Bind、Usage、CPUAccess、Misc、Stride。
+    mov r9d, dword ptr [r8 + 12]
+    mov eax, dword ptr [r8 + 8]
+    mov dword ptr [rdx], eax
+    movzx eax, r9b
+    mov dword ptr [rdx + 8], eax
+    shr r9d, 8
+    mov eax, r9d
+    and eax, 3
+    mov dword ptr [rdx + 4], eax
+    shr r9d, 2
+    mov eax, r9d
+    and eax, 3
+    shl eax, 16
+    mov dword ptr [rdx + 12], eax
+    shr r9d, 2
+    mov eax, r9d
+    and eax, 0x7ff
+    mov dword ptr [rdx + 16], eax
+    shr r9d, 11
+    mov dword ptr [rdx + 20], r9d
+    xor eax, eax
+    ret
+9:
+slow_end D3D11BufferGetDesc
+
+entry D3D11GetResource
+    d3d11_query_cell 8
+    // 檢視保有內部引用。即使公開計數已為零也可重新取得，溢位則不修改。
+    mov r9, qword ptr [r8 + 8]
+    mov r10, qword ptr [r9 + 8]
+    mov eax, dword ptr [r10]
+1:
+    lea r11d, [rax + 1]
+    test r11d, r11d
+    je 9f
+    lock cmpxchg dword ptr [r10], r11d
+    jne 1b
+    mov qword ptr [rdx], r9
+    xor eax, eax
+    ret
+9:
+slow_end D3D11GetResource
+
 .globl _guest_thread_end
 _guest_thread_end:

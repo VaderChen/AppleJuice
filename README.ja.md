@@ -68,6 +68,26 @@ Apple M4 Pro、64 GiB のユニファイドメモリ、macOS 27.2.1 で 1920 × 
 
 [ゲーム互換性 ↗](https://vaderchen.github.io/AppleJuice/tested/?lang=ja) · [ゲームの動作を報告](https://github.com/VaderChen/AppleJuice/issues/new?template=game.md)
 
+<!-- benchmark:start -->
+
+## CPU ベンチマーク
+
+同じ Apple M4 Pro で、同じコア数と同じ処理量の Geekbench 7 CPU スコアを AppleJuice、Rosetta 2、ネイティブ ARM64 で比較しました。数値が高いほど高速です。各構成とも全項目を 1 回測定しています。
+
+![AppleJuice / Rosetta 2 / ARM64: 1 CPU 1,551 / 1,344 / 3,293; 2 CPU 2,647 / 2,144 / 5,395; 4 CPU 4,845 / 3,756 / 10,912](docs/images/geekbench7-scores-2026-12-24/cpu.png)
+
+### 項目別スコア
+
+![1 CPU の項目別スコア](docs/images/geekbench7-scores-2026-12-24/workloads-1.png)
+
+![2 CPU の項目別スコア](docs/images/geekbench7-scores-2026-12-24/workloads-2.png)
+
+![4 CPU の項目別スコア](docs/images/geekbench7-scores-2026-12-24/workloads-4.png)
+
+[インタラクティブなグラフと全スコア](https://vaderchen.github.io/AppleJuice/geekbench7/?lang=ja) · 2026-12-24 · Launcher 0.26.1224 build 1231
+
+<!-- benchmark:end -->
+
 ## アーキテクチャ
 
 常駐 AOT はゲストの命令を ARM64 コードに変換し、常駐ワーカーで実行します。ランチャーではゲームごとに CPU 数を設定できます。Direct3D 9〜12 の対応範囲は異なり、D3D12 は部分対応です。

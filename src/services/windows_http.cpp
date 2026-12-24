@@ -13,6 +13,7 @@
 #include "sandbox_certificate_roots.hpp"
 #include "socket_address.hpp"
 #include "x64arm/http_proxy_bypass.hpp"
+#include "x64arm/http_connection.hpp"
 #include "service_callback_task.hpp"
 #include "winhttp_async.hpp"
 #include <openssl/evp.h>
@@ -308,7 +309,7 @@ bool WindowsServices::http_ready(const std::vector<std::uint64_t>& wait) const {
 }
 bool WindowsServices::http_waiting() const {
     // 非同步請求沒有停駐的客體執行緒，等待中的傳輸同樣要讓排程持續輪詢。
-    return std::any_of(threads_.items.begin(),threads_.items.end(),[](const auto& item){return item.second.status==ThreadStatus::Waiting && item.second.wait.kind==ThreadWaitKind::Http;}) ||
+    return any_live_thread([](const auto& item){return item.second.status==ThreadStatus::Waiting && item.second.wait.kind==ThreadWaitKind::Http;}) ||
         std::any_of(winhttp_async::requests().begin(),winhttp_async::requests().end(),[](const auto& item){return item.second.waiting;}) ||
         std::any_of(winhttp_async::websockets().begin(),winhttp_async::websockets().end(),[](const auto& item){
             return std::any_of(item.second.begin(),item.second.end(),[](const auto& operation){return operation.active;});});
@@ -386,7 +387,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
         if(request.inet){request.pending=read_http_cache(request);if(request.pending){request.cache_hit=true;return;}if(request.cache_flags&0x01000000U)throw HttpError{2};}
         request.cache_hit=false;notify(request,30,0);auto input=request.input;if(request.inet && !(request.cache_flags&0x00080000U))add_http_cookies(input);
         if(assign_sandbox_certificate_roots(filesystem_,input.certificate_roots,input.url.starts_with("https:")))throw HttpError{12175};
-        request.pending=start_native_http(std::move(input));if(!request.pending)throw HttpError{50};
+        const auto parent=handles.find(request.parent);
+        if(parent!=handles.end() && parent->second.kind==HttpHandle::Kind::Connection && !input.websocket &&
+           (!request.inet || (request.cache_flags&0x00400000U))){ // INTERNET_FLAG_KEEP_CONNECTION
+            auto& protocol=parent->second.protocol;
+            if(!protocol)protocol=std::make_shared<InternetProtocolState>();
+            request.pending=start_connected_http(std::move(input),protocol->http);
+        }else request.pending=start_native_http(std::move(input));
+        if(!request.pending)throw HttpError{50};
     };
     // 已開始的傳輸無法交付（回呼排不進去）時取消，I/O 計數照常收尾。
     const auto abandon=[&](HttpHandle& request){
@@ -1245,6 +1253,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_http(GuestState& state,Gues
                     if(read && count){
                         memory.write(GuestAddress{buffer},std::span(object.response.body).subspan(object.cursor,count));
                         object.cursor+=count;
+                        // WinHTTP 只能向前讀，非同步回呼也只引用客體緩衝區。
+                        // 保留標頭及已讀游標供後續查詢，WinINet 仍須支援回頭定位。
+                        if(!object.inet && object.cursor==object.response.body.size()){
+                            static const bool release=[]{
+                                const auto* value=std::getenv("X64ARM_WINHTTP_RELEASE_BODY");
+                                return !value || std::string_view(value)!="0";
+                            }();
+                            if(release)std::vector<std::uint8_t>{}.swap(object.response.body);
+                        }
                     }
                     if(output)memory.store(GuestAddress{output},32,count);
                     result=1;

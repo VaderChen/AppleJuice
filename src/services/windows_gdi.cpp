@@ -115,7 +115,7 @@ bool WindowsServices::flush_gdi_batch(GuestMemory& memory){
     // 僅完成呼叫執行緒碰過的表面；不遍歷或發布其他執行緒的 DIB。
     // 繪製及讀回沿用既有 Metal／DIB codec，包含掃描列方向、色表與 padding。
     for(const auto key:pending)if(const auto surface=rasters_.find(key);surface!=rasters_.end()){
-        try{surface->second->flush(true);if(gui_.bitmaps.contains(key))sync_raster_bitmap(memory,key);}
+        try{surface->second->synchronize_batch();if(gui_.bitmaps.contains(key))sync_raster_bitmap(memory,key);}
         catch(const std::bad_alloc&){last_error_=8;success=false;}
         catch(const std::runtime_error&){last_error_=31;success=false;}
     }

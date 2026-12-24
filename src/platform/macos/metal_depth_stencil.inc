@@ -85,29 +85,43 @@ bool metal_private_targets() noexcept {
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_METAL_PRIVATE_TARGETS");return value && std::string_view(value)=="1";}();
     return enabled;
 }
+template<bool upload>
 void metal_private_color_transfer(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLTexture> texture,std::uint32_t level,std::uint32_t slice,
-    std::span<std::uint8_t> data,std::uint32_t row,std::uint32_t image,MTLRegion region,bool upload){
+    std::span<std::conditional_t<upload,const std::uint8_t,std::uint8_t>> data,std::uint32_t row,std::size_t image,MTLRegion region,std::uint32_t line){
     // 區塊壓縮（BC1～BC7）的資料以 4×4 區塊為一列：列數是區塊列數，不是像素高度（原本以像素高度計算，長度多 4 倍而拒絕傳輸）。
     const bool block=texture.pixelFormat>=MTLPixelFormatBC1_RGBA && texture.pixelFormat<=MTLPixelFormatBC7_RGBAUnorm_sRGB;
     const auto planes=static_cast<std::size_t>(region.size.depth),rows=block?(static_cast<std::size_t>(region.size.height)+3)/4:static_cast<std::size_t>(region.size.height);
-    if(!image)image=static_cast<std::uint32_t>(std::size_t{row}*rows);
-    const std::size_t length=std::size_t{image}*(planes-1)+std::size_t{row}*rows;
-    if(!length || data.size()<length)throw std::invalid_argument("Private 紋理傳輸資料不足：紋理 "+std::to_string(texture.width)+"x"+std::to_string(texture.height)+"x"+std::to_string(texture.depth)+" 格式 "+std::to_string(static_cast<unsigned long>(texture.pixelFormat))+
+    if(!planes || !rows || !line || row<line)throw std::invalid_argument("Private 紋理傳輸列距不合法");
+    if(!image)image=std::size_t{row}*rows;
+    // 最後一列不要求尾端對齊填充。暫存緩衝只配置有效資料，略過客體列距與層距間隙。
+    const std::size_t required=image*(planes-1)+std::size_t{row}*(rows-1)+line;
+    if((planes>1 && image<row*rows) || data.size()<required)throw std::invalid_argument("Private 紋理傳輸資料不足：紋理 "+std::to_string(texture.width)+"x"+std::to_string(texture.height)+"x"+std::to_string(texture.depth)+" 格式 "+std::to_string(static_cast<unsigned long>(texture.pixelFormat))+
         " 層級 "+std::to_string(level)+" 切片 "+std::to_string(slice)+" 區域 "+std::to_string(region.size.width)+"x"+std::to_string(region.size.height)+"x"+std::to_string(region.size.depth)+" row="+std::to_string(row)+" image="+std::to_string(image)+
-        " 需要 "+std::to_string(length)+" 實得 "+std::to_string(data.size())+(upload?" 上傳":" 讀回"));
+        " 需要 "+std::to_string(required)+" 實得 "+std::to_string(data.size())+(upload?" 上傳":" 讀回"));
+    const auto packed_image=line*rows,length=packed_image*planes;
     auto lease=reserve_gpu_memory(length);
     auto buffer=[device newBufferWithLength:length options:MTLResourceStorageModeShared];if(!buffer)throw std::bad_alloc{};
-    if(upload)std::memcpy(buffer.contents,data.data(),length);
+    const auto transfer=[&]{
+        auto* staging=static_cast<std::uint8_t*>(buffer.contents);
+        const auto copy=[&](std::size_t offset,std::size_t packed,std::size_t bytes){
+            if constexpr(upload)std::memcpy(staging+packed,data.data()+offset,bytes);
+            else std::memcpy(data.data()+offset,staging+packed,bytes);
+        };
+        if(row==line && image==packed_image)copy(0,0,length);
+        else for(std::size_t z=0;z<planes;++z)for(std::size_t y=0;y<rows;++y)
+            copy(z*image+y*row,z*packed_image+y*line,line);
+    };
+    if constexpr(upload)transfer();
     auto command=[queue commandBuffer];if(!command)throw std::runtime_error("Private 紋理 command buffer 建立失敗");
     auto encoder=[command blitCommandEncoder];MetalEncoderScope scope{encoder};if(!encoder)throw std::runtime_error("Private 紋理 blit encoder 建立失敗");
-    const NSUInteger per_image=texture.textureType==MTLTextureType3D?image:0;
-    if(upload)[encoder copyFromBuffer:buffer sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:per_image sourceSize:region.size
+    const NSUInteger per_image=texture.textureType==MTLTextureType3D?packed_image:0;
+    if(upload)[encoder copyFromBuffer:buffer sourceOffset:0 sourceBytesPerRow:line sourceBytesPerImage:per_image sourceSize:region.size
                             toTexture:texture destinationSlice:slice destinationLevel:level destinationOrigin:region.origin];
     else [encoder copyFromTexture:texture sourceSlice:slice sourceLevel:level sourceOrigin:region.origin sourceSize:region.size
-                         toBuffer:buffer destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:per_image];
+                         toBuffer:buffer destinationOffset:0 destinationBytesPerRow:line destinationBytesPerImage:per_image];
     scope.end();track_gpu_commands(command);[command commit];[command waitUntilCompleted];
     if(command.status==MTLCommandBufferStatusError)throw std::runtime_error("Private 紋理傳輸失敗："+std::string(command.error.localizedDescription.UTF8String));
-    if(!upload)std::memcpy(data.data(),buffer.contents,length);
+    if constexpr(!upload)transfer();
 }
 
 id<MTLTexture> metal_shader_texture(const GraphicsView& view){

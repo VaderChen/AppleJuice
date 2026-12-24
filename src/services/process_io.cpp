@@ -1,3 +1,4 @@
+#include "shared_file_lock.hpp"
 #include "x64arm/process_io.hpp"
 #include <atomic>
 #include <bit>
@@ -35,7 +36,7 @@ std::string path(const std::string& session,std::uint32_t pid,std::uint64_t birt
 #if !defined(_WIN32)
 struct Descriptor {int value{-1};~Descriptor(){if(value>=0)::close(value);}};
 std::uint32_t os_error(){return errno==EACCES || errno==EPERM?5U:errno==ENOENT?2U:31U;}
-bool lock(int fd,int flags){int status;do{status=::flock(fd,flags);}while(status && errno==EINTR);return !status;}
+bool lock(int fd,int flags){if(flags==LOCK_EX || flags==LOCK_SH)return detail::lock_shared_file(fd,flags);int status;do{status=::flock(fd,flags);}while(status && errno==EINTR);return !status;}
 bool valid_file(int fd){struct stat info{};return !::fstat(fd,&info) && S_ISREG(info.st_mode) && info.st_uid==::geteuid() && !(info.st_mode&077) && info.st_nlink==1 && info.st_size==sizeof(Packet);}
 bool read_packet(int fd,Packet& packet){ssize_t size;do{size=::pread(fd,&packet,sizeof(packet),0);}while(size<0 && errno==EINTR);return size==sizeof(packet);}
 bool write_packet(int fd,const Packet& packet){ssize_t size;do{size=::pwrite(fd,&packet,sizeof(packet),0);}while(size<0 && errno==EINTR);return size==sizeof(packet);}

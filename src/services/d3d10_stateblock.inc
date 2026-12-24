@@ -17,7 +17,7 @@
             }else if(symbol=="D3D10CreateStateBlock"){
                 auto device=typed(arg(0),Kind::Device);require(device->api10 && arg(2));output(2);write_pointer(arg(2),0);auto mask=read_bytes(memory,arg(1),76);auto block=create(Kind::StateBlock10,device->root);block->desc=std::move(mask);write_pointer(arg(2),block->root);
             }else {
-                auto block=typed(arg(0),Kind::StateBlock10);auto context=object(object(block->device).identity->context10).identity;
+                auto block=typed(arg(0),Kind::StateBlock10);auto context=object(object(block->device).identity->immediate_context).identity;
                 if(symbol=="StateBlockReleaseObjects")clear_bindings(block);
                 else {
                     const bool capture=symbol=="StateBlockCapture";require(capture || symbol=="StateBlockApply");
@@ -35,8 +35,8 @@
                     transfer("Targets",2,8,true);transfer("Depth",2,1,true);transfer("StreamOutput",1,4,true);
                     for(unsigned stage=0;stage<3;++stage){const std::string name=stage==0?"VS":stage==1?"GS":"PS";const unsigned type=5+stage*4;transfer(name+"Shader",type,1);transfer(name+"Samplers",type+1,16);transfer(name+"ShaderResources",type+2,128);transfer(name+"ConstantBuffers",type+3,14);}
                     transfer("Vertices",17,16);transfer("Index",18,1);transfer("Layout",19,1);transfer("DepthState",3,1);transfer("Blend",4,1);transfer("Raster",23,1);transfer("Predicate",24,1);
-                    for(unsigned i=0;i<16;++i)if(selected(17,i)){destination->strides[i]=source->strides[i];destination->offsets[i]=source->offsets[i];}
-                    if(selected(1))destination->stream_offsets=source->stream_offsets;
+                    for(unsigned i=0;i<16;++i)if(selected(17,i)){destination->pipeline->strides[i]=source->pipeline->strides[i];destination->pipeline->offsets[i]=source->pipeline->offsets[i];}
+                    if(selected(1))destination->pipeline->stream_offsets=source->pipeline->stream_offsets;
                     if(selected(3))destination->stencil_reference=source->stencil_reference;
                     if(selected(4)){destination->blend_factor=source->blend_factor;destination->sample_mask=source->sample_mask;}
                     if(selected(18)){destination->index_format=source->index_format;destination->index_offset=source->index_offset;}

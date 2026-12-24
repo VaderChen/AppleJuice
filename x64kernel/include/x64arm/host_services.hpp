@@ -12,6 +12,7 @@
 
 // 服務層以此判斷 SDK 是否提供 HostServices::resident_service，舊 SDK 仍可編譯。
 #define X64ARM_HOST_SERVICES_RESIDENT_SERVICE 1
+#define X64ARM_HOST_SERVICES_PRESENTED_FRAMES 1
 #define X64ARM_HOST_SERVICES_RESIDENT_HOST_FP 1
 #define X64ARM_HOST_SERVICES_MANAGED_FP 1
 #define X64ARM_HOST_SERVICES_RETAINED_FP 1
@@ -180,6 +181,8 @@ public:
     virtual void resident_mapping_read(bool acquire) const noexcept {(void)acquire;}
     // 持有上述讀鎖期間，是否有要改映射的一方正在等它釋放。一次處理很多指令的持有者據此在指令邊界放開再取，不讓對方等整段。
     virtual bool resident_mapping_contended() const noexcept {return false;}
+    // 本程序累計呈現的畫面數。引擎只在沒有持續呈現時才收縮閒置的轉譯碼，避免遊戲進行中出現重新還原的長幀。
+    virtual std::uint64_t presented_frames() const noexcept {return 0;}
     // 明確允許在此預算內延後 after_instructions；期間服務入口與映射不可變更。
     // 預設關閉，保留依賴每區塊回呼的自訂服務；仍受 instruction_slice 限制。
     virtual std::uint64_t native_chain_limit() const noexcept { return 0; }

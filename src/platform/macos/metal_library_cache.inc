@@ -151,10 +151,12 @@ void metal_library_capture(const MetalLibraryCacheRequest& request,std::string_v
         [json writeToFile:[NSString stringWithUTF8String:metadata.c_str()] atomically:YES];
     }catch(const std::exception&){} // 診斷檔案失敗不影響執行。
 }
-id<MTLLibrary> metal_library_with_source(id<MTLDevice> device,std::string_view source,MTLCompileOptions* options,NSError** error){
+id<MTLLibrary> metal_library_with_source(id<MTLDevice> device,std::string_view source,MTLCompileOptions* options,NSError** error,
+                                        MetalLibraryCacheRequest* identity=nullptr){
     const auto compilation=metal_library_compilation(source,options);
     if(!compilation.source.empty()){source=compilation.source;options=compilation.options;}
     const auto request=metal_library_request(source,options);
+    if(identity)*identity=request;
     if(auto library=metal_library_cached(device,request))return library;
     metal_library_capture(request,source);
     return [device newLibraryWithSource:[[NSString alloc] initWithBytes:source.data() length:source.size() encoding:NSUTF8StringEncoding] options:options error:error];

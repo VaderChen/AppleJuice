@@ -35,6 +35,9 @@ struct PeOptions {
     bool no_initial_thread{}; // Native 程序只建立位址空間；TEB、堆疊及 TLS 等待真正的執行緒。
     std::string certificate_roots_file{}; // 相對於 Sandbox C 槽；空值只使用內建公開 CA。
     bool resident_translation{}; // 呼叫端已選定常駐執行器，載入時建立對應的原生控制流入口。
+    // 由父程序交接的映射工作階段。先加入才能讓主映像與靜態相依 DLL 沿用不可變的共用映像頁。
+    std::string mapping_session{};
+    int mapping_session_descriptor{-1};
 };
 enum class PeArchitecture : std::uint16_t { X86 = 0x14c, X64 = 0x8664 };
 struct PeMetadata {

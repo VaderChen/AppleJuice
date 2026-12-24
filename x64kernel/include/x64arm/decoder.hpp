@@ -81,23 +81,25 @@ enum class X87Op : std::uint8_t {
 };
 enum class Condition : std::uint8_t { O, No, B, Ae, E, Ne, Be, A, S, Ns, P, Np, L, Ge, Le, G };
 bool condition_holds(Condition condition, std::uint64_t rflags);
-enum class OperandKind { Register, Memory, Immediate, VectorRegister, X87Register, MmxRegister, SegmentRegister };
+// 三個運算元會跟著每份解碼結果、IR 及橋接描述存活。小欄位集中在
+// 自然對齊的 64 位元欄位前，位移與立即數仍各自保存完整數值。
+enum class OperandKind : std::uint8_t { Register, Memory, Immediate, VectorRegister, X87Register, MmxRegister, SegmentRegister };
 struct MemoryOperand {
     enum class Segment { Flat, Fs, Gs } segment{Segment::Flat};
     std::optional<RegisterRef> base;
     std::optional<RegisterRef> index;
     std::uint8_t scale{1};
-    std::uint64_t displacement{};
     bool ip_relative{};
+    std::uint64_t displacement{};
 };
 struct Operand {
     OperandKind kind{OperandKind::Immediate};
     std::uint8_t width{};
     RegisterRef reg{};
     std::uint8_t vector_index{};
+    bool relative{};
     MemoryOperand memory{};
     std::uint64_t immediate{};
-    bool relative{};
 };
 enum class AvxForm : std::uint8_t {
     None, Move, Unary, Binary, Extend, Broadcast, ZeroUpper, ZeroAll, VariableShift,
@@ -111,6 +113,8 @@ struct Instruction {
     std::uint8_t width{};
     std::uint8_t address_width{64};
     std::uint8_t stack_width{64};
+    // 取指驗證和分派會同時讀取指令內容、長度與操作碼。
+    std::array<std::uint8_t, 15> bytes{};
     std::uint8_t operand_count{};
     std::array<Operand, 3> operands{};
     Condition condition{Condition::E};
@@ -122,7 +126,6 @@ struct Instruction {
     std::uint8_t x87_pop{}, x87_constant{};
     bool x87_integer{};
     MemoryOperand::Segment string_segment{MemoryOperand::Segment::Flat};
-    std::array<std::uint8_t, 15> bytes{};
     std::string text;
     // VEX 整數向量沿用 128-bit lane 配方；容器寬度獨立於 scalar／element width。
     // Operand.width 維持既有 ABI 的 lane／實際窄來源寬度，不用 8-bit 欄位表示 256。
@@ -156,10 +159,12 @@ public:
     const DecodeResult& get_profiled(const GuestMemory&,GuestAddress,DecodeResult& fresh,Profile&) const;
     const Stats& stats() const noexcept {return decode_stats_;}
     std::size_t size() const noexcept {return decoded_values_.size();}
+    // 歸還全部配置，之後照常重新累積；呼叫時不得仍借用 get() 傳回的參考。
+    void release() const noexcept;
 private:
     template<bool Profiled> const DecodeResult& get_impl(const GuestMemory&,GuestAddress,DecodeResult&,Profile*) const;
     std::size_t index_slot(std::uint64_t) const noexcept;
-    void reserve_index() const;
+    bool reserve_index() const;
     void erase_index(std::uint64_t) const;
     bool cache_decodes_{},tombstone_index_{},reuse_admission_{};
     std::size_t decode_cache_capacity{};
@@ -174,7 +179,7 @@ private:
     // 稀疏連續索引配合分塊值儲存：成長索引不搬動已借出的解碼結果。
     mutable std::vector<IndexSlot> decoded_index_;
     // 首次只記完整位址；再次遇到才保存較大的解碼結果。候選只影響准入，不替代取指核對。
-    mutable std::vector<IndexSlot> decode_candidates_;
+    mutable std::vector<std::uint64_t> decode_candidates_;
     mutable std::deque<CachedDecode> decoded_values_;
     // 已刪除槽位繼續串接碰撞鏈；累積至索引四分之一時一次重建。
     static constexpr std::size_t deleted_index=SIZE_MAX;

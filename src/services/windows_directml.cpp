@@ -853,7 +853,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_directml(GuestState& state,
                             source.source="#include <metal_stdlib>\nusing namespace metal;\nkernel void main0(device const uint* src [[buffer(0)]],device uint* dst [[buffer(1)]],uint gid [[thread_position_in_grid]]){if(gid<"+std::to_string(words)+"u)dst[gid]=src[gid];}\n";
                             source.bindings={GraphicsBinding{3,0,0},GraphicsBinding{4,0,1}};shader=native.graphics_compute_source(source);
                         }
-                        GraphicsStage stage;stage.shader=shader;stage.resources[0]=GraphicsView{resource_of(binding.resource),0,0,1,0,1,static_cast<std::uint32_t>(binding.offset)};
+                        GraphicsStage stage;stage.shader=shader;stage.resources.edit(0)=GraphicsView{resource_of(binding.resource),0,0,1,0,1,static_cast<std::uint32_t>(binding.offset)};
                         stage.unordered[0]=GraphicsView{runtime.persistent[persistent]};
                         native.graphics_dispatch(stage,{static_cast<std::uint32_t>((words+255)/256),1,1});
                     }
@@ -879,7 +879,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_directml(GuestState& state,
             };
             for(std::size_t k=0;k<job->kernels.size();++k){
                 const auto& kernel=job->kernels[k];GraphicsStage stage;stage.shader=runtime.shaders[k];
-                for(std::size_t i=0;i<kernel.inputs.size() && i<stage.resources.size();++i)stage.resources[i]=view(kernel.inputs[i]);
+                for(std::size_t i=0;i<kernel.inputs.size() && i<stage.resources.size();++i)stage.resources.edit(i)=view(kernel.inputs[i]);
                 for(std::size_t i=0;i<kernel.outputs.size() && i<stage.unordered.size();++i)stage.unordered[i]=view(kernel.outputs[i]);
                 const auto groups=static_cast<std::uint32_t>((kernel.threads+255)/256);
                 if(groups)native.graphics_dispatch(stage,{groups,1,1});

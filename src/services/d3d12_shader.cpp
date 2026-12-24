@@ -21,6 +21,7 @@
 #include <map>
 #include <set>
 #include <tuple>
+#include <type_traits>
 #include <regex>
 #include <mutex>
 
@@ -836,10 +837,15 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
     };
     signatures(scan.signatures.input,result.signature_inputs);signatures(scan.signatures.output,result.signature_outputs);
     if(stage==7){
-        // mesh 的 primitive 輸出（PSG1）：vkd3d 的 location 接在頂點輸出之後（vsir_signature_next_location），PS 依語意連結時一併比對。
-        std::uint32_t next=0;
-        for(unsigned i=0;i<scan.signatures.output.element_count;++i)if(scan.signatures.output.elements[i].register_index!=UINT32_MAX)
-            next=std::max(next,scan.signatures.output.elements[i].register_index+1);
+        // mesh 的 primitive 輸出（PSG1）：vkd3d 的 location 接在頂點輸出之後，PS 依語意連結時一併比對。
+        // 頂點輸出含 SV_ClipDistance／SV_CullDistance 時，vkd3d 會另加整合後的陣列元素，位移比原始簽章大；
+        // 因此以轉譯結果中實際的最小 location 反推，不從原始簽章推算（推算錯誤時 PS 讀到的 primitive 屬性全為 0）。
+        std::uint32_t lowest=UINT32_MAX,declared=UINT32_MAX;
+        for(const auto& item:resources.stage_outputs)if(compiler.has_decoration(item.id,spv::DecorationPerPrimitiveEXT) && compiler.has_decoration(item.id,spv::DecorationLocation))
+            lowest=std::min(lowest,compiler.get_decoration(item.id,spv::DecorationLocation));
+        for(unsigned i=0;i<scan.signatures.patch_constant.element_count;++i){const auto& e=scan.signatures.patch_constant.elements[i];
+            if(e.sysval_semantic==VKD3D_SHADER_SV_NONE && e.mask)declared=std::min(declared,e.register_index);}
+        const std::uint32_t next=lowest!=UINT32_MAX && declared!=UINT32_MAX && lowest>=declared?lowest-declared:0;
         const auto first=result.signature_outputs.size();signatures(scan.signatures.patch_constant,result.signature_outputs);
         for(auto i=first;i<result.signature_outputs.size();++i)result.signature_outputs[i].location+=next;
     }
@@ -910,37 +916,42 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
 }
 namespace {
 // 跨程序快取的記錄格式（格式版本、MSL、入口、綁定、頂點輸入、執行緒群組大小）；欄位全部以小端 32 位元長度前綴。
-constexpr std::uint32_t modern_record_version=12; // 12：綁定的宣告維度（dimension）。 11：型別化緩衝描述元陣列（綁定的 typed_array、spvTypedBufferArray）。 10：MIN／MAX 取樣器模擬（綁定種類 13／14、明確 LOD、不內嵌、SPV_REDUCTION_ENABLED 巨集閘門）。
-std::vector<std::uint8_t> encode_modern_shader(const GraphicsModernShader& shader){
-    std::vector<std::uint8_t> out;out.reserve(shader.source.size()+shader.bindings.size()*32+256);
+constexpr std::uint32_t modern_record_version=13; // 階段、輸入分量型別、細分槽位及網格資訊。
+std::vector<std::uint8_t> encode_modern_shader(std::uint32_t stage,const GraphicsModernShader& shader,bool linked){
+    std::vector<std::uint8_t> out;out.reserve(shader.source.size()+shader.bindings.size()*36+256);
     const auto put=[&](std::uint32_t value){const auto* bytes=reinterpret_cast<const std::uint8_t*>(&value);out.insert(out.end(),bytes,bytes+4);};
     const auto text=[&](const std::string& value){put(static_cast<std::uint32_t>(value.size()));out.insert(out.end(),value.begin(),value.end());};
-    put(modern_record_version);text(shader.source);text(shader.entry);
+    put(modern_record_version);put(stage);text(shader.source);text(shader.entry);
     put(static_cast<std::uint32_t>(shader.bindings.size()));
     for(const auto& b:shader.bindings){put(b.type);put(b.slot);put(b.native_slot);put(b.counter_slot);put(b.space);put(b.count);put(b.source);put(b.typed_array);put(b.dimension);}
     put(static_cast<std::uint32_t>(shader.inputs.size()));
-    for(const auto& input:shader.inputs){text(input.semantic);put(input.index);put(input.attribute);}
+    for(const auto& input:shader.inputs){text(input.semantic);put(input.index);put(input.attribute);put(input.component);}
     for(const auto value:shader.threads)put(value);
     put(shader.buffer_sizes_slot);
     const auto signatures=[&](const std::vector<GraphicsShaderSemantic>& values){
         put(static_cast<std::uint32_t>(values.size()));for(const auto& v:values){text(v.semantic);put(v.index);put(v.location);put(v.mask);}
     };
     signatures(shader.signature_inputs);signatures(shader.signature_outputs);
+    if(stage==7 || stage==8)for(auto n:shader.mesh_info)put(n);
+    if(linked || stage==3 || stage==4){
+        for(auto n:shader.tess_slots)put(n);
+        for(auto n:shader.tess_info)put(n);
+    }
     return out;
 }
-std::optional<GraphicsModernShader> decode_modern_shader(std::span<const std::uint8_t> bytes){
+std::optional<GraphicsModernShader> decode_modern_shader(std::uint32_t stage,std::span<const std::uint8_t> bytes,bool linked){
     std::size_t at=0;bool ok=true;
     const auto get=[&]()->std::uint32_t{if(bytes.size()-at<4){ok=false;return 0;}std::uint32_t value;std::memcpy(&value,bytes.data()+at,4);at+=4;return value;};
     const auto text=[&]{std::string value;const auto size=get();if(!ok || bytes.size()-at<size){ok=false;return value;}
         value.assign(reinterpret_cast<const char*>(bytes.data()+at),size);at+=size;return value;};
-    if(get()!=modern_record_version || !ok)return std::nullopt;
+    if(get()!=modern_record_version || get()!=stage || !ok)return std::nullopt;
     GraphicsModernShader shader;shader.source=text();shader.entry=text();
-    const auto bindings=get();if(!ok || bindings>(bytes.size()-at)/32)return std::nullopt;
+    const auto bindings=get();if(!ok || bindings>(bytes.size()-at)/36)return std::nullopt;
     shader.bindings.resize(bindings);
     for(auto& b:shader.bindings){b.type=get();b.slot=get();b.native_slot=get();b.counter_slot=get();b.space=get();b.count=get();b.source=get();b.typed_array=get();b.dimension=get();}
-    const auto inputs=get();if(!ok || inputs>(bytes.size()-at)/12)return std::nullopt;
+    const auto inputs=get();if(!ok || inputs>(bytes.size()-at)/16)return std::nullopt;
     shader.inputs.resize(inputs);
-    for(auto& input:shader.inputs){input.semantic=text();input.index=get();input.attribute=get();}
+    for(auto& input:shader.inputs){input.semantic=text();input.index=get();input.attribute=get();input.component=get();}
     for(auto& value:shader.threads)value=get();
     shader.buffer_sizes_slot=get();
     if(shader.buffer_sizes_slot!=UINT32_MAX && shader.buffer_sizes_slot>=31)return std::nullopt;
@@ -951,6 +962,11 @@ std::optional<GraphicsModernShader> decode_modern_shader(std::span<const std::ui
         }
     };
     signatures(shader.signature_inputs);signatures(shader.signature_outputs);
+    if(stage==7 || stage==8)for(auto& n:shader.mesh_info)n=get();
+    if(linked || stage==3 || stage==4){
+        for(auto& n:shader.tess_slots){n=get();if(n!=UINT32_MAX && n>=31)return std::nullopt;}
+        for(auto& n:shader.tess_info)n=get();
+    }
     if(!ok || at!=bytes.size() || shader.source.empty() || shader.entry.empty())return std::nullopt;
     return shader;
 }
@@ -1036,28 +1052,48 @@ GraphicsModernTessellationLink graphics_modern_tessellation_link(std::span<const
     if(!link.info[graphics_tess_output_points] || link.info[graphics_tess_output_points]>32)throw std::invalid_argument("HS 輸出控制點數不合法");
     return link;
 }
+namespace {
+// 連結取決於相鄰階段的介面與索引格式。逐欄編碼，排除容器位址和未初始化的填充位元。
+detail::ShaderCacheKey tessellation_key(std::uint32_t stage,std::span<const std::uint8_t> bytes,const GraphicsModernTessellationLink& link){
+    std::vector<std::uint32_t> words{link.vertex_position,link.control_position,link.vertex_point_size,link.patch_base,
+        link.hull_patch_offset,link.domain_patch_offset,link.vertex_packed_base,link.control_packed_base,link.patch_packed_base,link.index_type};
+    words.insert(words.end(),link.info.begin(),link.info.end());
+    for(const auto* fields:{&link.vertex_locations,&link.control_locations,&link.patch_locations,&link.vertex_packed,&link.control_packed,&link.patch_packed}){
+        words.push_back(static_cast<std::uint32_t>(fields->size()));
+        for(const auto& field:*fields)words.insert(words.end(),field.begin(),field.end());
+    }
+    return detail::shader_cache_key(stage|0x20000U,bytes,std::as_bytes(std::span{words}));
+}
+GraphicsModernShader cached_modern_shader(std::uint32_t stage,std::span<const std::uint8_t> bytes,
+        std::span<const GraphicsStaticSampler> statics,const GraphicsModernTessellationLink* link){
+    const auto translate=[&]{return translate_modern_shader(stage,bytes,false,nullptr,link,nullptr,statics);};
+    // 診斷設定改變原文或綁定，沿用未快取的轉譯流程，不能讀取或污染預設結果。
+    static const bool defaults=!std::getenv("X64ARM_D3D12_SAMPLER_REDUCTION") && !std::getenv("X64ARM_D3D12_SAMPLER_REDUCTION_IMPLICIT")
+        && !std::getenv("X64ARM_D3D12_TYPED_BUFFER_ARRAYS") && !std::getenv("X64ARM_D3D12_TYPED_BUFFER_RANGES") && d3d12_buffer_bounds_enabled();
+    if(!detail::shader_memory_cache_enabled() || !defaults)return translate();
+    if(!graphics_modern_shader_required(bytes))throw std::invalid_argument("著色器不是 DXIL 或 SM5.1 DXBC");
+    // 取樣器描述以有序的 (space, reg, desc) 全部位元組入鍵，結構不得含填充。
+    static_assert(sizeof(GraphicsStaticSampler)==60 && std::has_unique_object_representations_v<GraphicsStaticSampler>);
+    const auto key=link?tessellation_key(stage,bytes,*link):detail::shader_cache_key(stage,bytes,std::as_bytes(statics));
+    if(const auto cached=detail::shader_memory_cache_find(key))
+        if(auto shader=decode_modern_shader(stage,*cached,link!=nullptr))return std::move(*shader);
+    auto result=translate();
+    detail::shader_memory_cache_store(key,encode_modern_shader(stage,result,link!=nullptr));
+    return result;
+}
+}
 GraphicsModernShader graphics_modern_tessellation_stage(std::uint32_t stage,std::span<const std::uint8_t> bytes,const GraphicsModernTessellationLink& link){
     if(stage!=0 && stage!=3 && stage!=4)throw std::invalid_argument("細分連結只適用於 VS、HS、DS");
-    return translate_modern_shader(stage,bytes,false,nullptr,&link);
+    return cached_modern_shader(stage,bytes,{},&link);
 }
-// 翻譯結果只取決於（階段、bytecode）與翻譯器本身；跨程序快取命中時略過 vkd3d／SPIRV-Cross（電馭判客 PSO 載入的主要成本）。
-// 階段與格式檢查仍先做，失敗的翻譯不寫入快取。
 GraphicsModernShader graphics_modern_shader(std::uint32_t stage,std::span<const std::uint8_t> bytes){
-    if(stage!=0 && stage!=1 && stage!=5)return translate_modern_shader(stage,bytes); // 尚未支援的階段：保存診斷傾印後丟出含階段的錯誤，不寫入快取。
-    if(!graphics_modern_shader_required(bytes))throw std::invalid_argument("著色器不是 DXIL 或 SM5.1 DXBC");
-    // 關閉 MIN／MAX 模擬（X64ARM_D3D12_SAMPLER_REDUCTION=0，對照用）時不讀寫跨程序快取：快取鍵不含此設定，避免與預設結果互相覆蓋。
-    static const bool reduction_default=std::getenv("X64ARM_D3D12_SAMPLER_REDUCTION")==nullptr && std::getenv("X64ARM_D3D12_SAMPLER_REDUCTION_IMPLICIT")==nullptr;
-    if(!detail::shader_memory_cache_enabled() || !reduction_default || !d3d12_buffer_bounds_enabled())return translate_modern_shader(stage,bytes);
-    const auto key=detail::shader_cache_key(stage,bytes);
-    if(const auto cached=detail::shader_memory_cache_find(key))
-        if(auto shader=decode_modern_shader(*cached))return std::move(*shader);
-    auto result=translate_modern_shader(stage,bytes);
-    detail::shader_memory_cache_store(key,encode_modern_shader(result));
-    return result;
+    // 幾何擷取有額外的輸出契約。保留幾何、無效階段原有的診斷與錯誤處理。
+    if(stage==2 || stage==6 || stage>8)return translate_modern_shader(stage,bytes);
+    return cached_modern_shader(stage,bytes,{},nullptr);
 }
 GraphicsModernShader graphics_modern_shader(std::uint32_t stage,std::span<const std::uint8_t> bytes,std::span<const GraphicsStaticSampler> statics){
     if(statics.empty())return graphics_modern_shader(stage,bytes);
     if(stage!=0 && stage!=1 && stage!=5 && stage!=7 && stage!=8)throw std::invalid_argument("靜態取樣器變體不支援此著色器階段："+std::to_string(stage));
-    return translate_modern_shader(stage,bytes,false,nullptr,nullptr,nullptr,statics);
+    return cached_modern_shader(stage,bytes,statics,nullptr);
 }
 }

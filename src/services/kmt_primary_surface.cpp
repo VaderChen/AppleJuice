@@ -1,3 +1,4 @@
+#include "shared_file_lock.hpp"
 #include "kmt_primary_surface.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -118,7 +119,7 @@ std::shared_ptr<KmtPrimarySurface> open_kmt_primary_surface(const std::string& s
     if(lock.value<0)os_error();
     struct stat info{};
     require_file(lock.value,info);
-    while(::flock(lock.value,LOCK_EX)){if(errno!=EINTR)os_error();}
+    if(!detail::lock_shared_file(lock.value,LOCK_EX))os_error();
     surface=current(directory.value,0,cached);
     if(settled())return surface;
     if(action==KmtPrimaryAction::set_mode && surface && surface->mode==mode){

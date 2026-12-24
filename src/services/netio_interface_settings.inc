@@ -32,6 +32,8 @@ struct IpInterfaceSettings {
         return load(fd.fd);
     }
     const IpInterfaceRecord* find(const NetworkInterface& iface,std::uint16_t family) const{
+        // 快照已在共享鎖內讀完。沒有覆寫時毋須為每一欄建立介面 GUID。
+        if(changes.empty())return nullptr;
         const auto it=changes.find({interface_guid(iface),family});
         return it==changes.end()?nullptr:&it->second;
     }
@@ -40,9 +42,11 @@ struct IpInterfaceSettings {
             for(std::size_t i=0;i<row.size();++i)if(r->mask[i])row[i]=r->row[i];
         if(row[44])route_put(row,148,ip_interface_metric(iface));
     }
-    unsigned value(const NetworkInterface& iface,std::uint16_t family,unsigned at,unsigned fallback) const{
-        const auto* r=find(iface,family);
+    static unsigned value(const IpInterfaceRecord* r,unsigned at,unsigned fallback){
         return r && r->mask[at]?route_field<unsigned>(r->row,at):fallback;
+    }
+    unsigned value(const NetworkInterface& iface,std::uint16_t family,unsigned at,unsigned fallback) const{
+        return value(find(iface,family),at,fallback);
     }
     unsigned metric(const NetworkInterface& iface,std::uint16_t family) const{
         const auto* r=find(iface,family);

@@ -1,4 +1,5 @@
 #pragma once
+#include "x64arm/host_yield.hpp"
 #include <array>
 #include <atomic>
 #include <bit>
@@ -124,7 +125,7 @@ private:
                 // 限時自旋後寫者還沒放：它可能在關門期間被宿主換下（可執行但不在核心上），所有讀者都在等它。睡眠前先把這顆核心
                 // 指定讓給寫者一次（見 drain_backoff 的說明；寫者正在執行或在等待時核心不換手）。預設關閉，X64ARM_MAPPING_READER_HANDOFF=1 開啟。
                 if(!donated){donated=true;if(donate_to_writer())continue;}
-                if(sleep_readers())sleep_while(blocked);else std::this_thread::yield();}
+                if(sleep_readers())sleep_while(blocked);else host_yield();}
             if(timing()){auto& s=stats();s.reader_waits.fetch_add(1,std::memory_order_relaxed);
                 const auto waited=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-started).count());
                 s.reader_wait_ns.fetch_add(waited,std::memory_order_relaxed);
@@ -283,7 +284,7 @@ private:
         thread_local const Registration registration;
         return registration.index;
     }
-    // 等待對方時先自旋 256 次 yield 指令（約零點幾微秒），之後以 sched_yield 讓出。sched_yield 會壓低優先序，同核有其他
+    // 等待對方時先自旋 256 次 yield 指令（約零點幾微秒），之後以 host_yield 讓出（sched_yield 會壓低優先序，見該處）。同核有其他
     // 可執行緒時可能被排出一整個時間片；寫者排空期間旗標已設，新讀者也進不來。因此 256 次之後改以 cntvct 計時、isb 間隔
     // 自旋到上限（預設 30 µs，X64ARM_MAPPING_LOCK_SPIN_US=<微秒>；0 恢復直接讓出）才讓出：雙人成行操作中讀者等待 9.5% → 7.8%
     //（每次 6.7 → 5.2 µs）。since 為本次等待進入限時自旋的計數器值。
@@ -300,7 +301,7 @@ private:
         return 0;
 #endif
     }
-    // 回傳 true 表示仍在限時自旋；用盡後讀者改睡眠（sleep_while），寫者（排空讀者）與關閉睡眠時照舊 sched_yield。
+    // 回傳 true 表示仍在限時自旋；用盡後讀者改睡眠（sleep_while），寫者（排空讀者）與關閉睡眠時以 host_yield 讓出。
     static bool spin(unsigned spins,std::uint64_t& since) noexcept {
 #if defined(__aarch64__)
         if(spins<256){__builtin_arm_yield();return true;}
@@ -314,7 +315,7 @@ private:
 #endif
         return false;
     }
-    static void backoff(unsigned spins,std::uint64_t& since) noexcept {if(!spin(spins,since))std::this_thread::yield();}
+    static void backoff(unsigned spins,std::uint64_t& since) noexcept {if(!spin(spins,since))host_yield();}
     // 寫者等單一讀者排空：限時自旋用盡後，把 CPU 直接交給那個讀者（Mach thread_switch 帶執行緒埠＝指定讓出）。讀者持鎖時被宿主
     // 換下（可執行但不在核心上）是長排空的主因：sched_yield 只是把自己排到後面、還會壓低優先序，讀者仍要等別人的時間片；指定讓出
     // 讓它立刻在寫者這顆核心上跑完剩下幾微秒並放鎖。讀者正在別顆核心執行或在等待（不在執行佇列）時核心不換手，等同一般讓出。
@@ -348,7 +349,7 @@ private:
 #else
         (void)index;
 #endif
-        std::this_thread::yield();
+        host_yield();
     }
     // 讀者等寫者超過限時自旋後，改以位址等待（__ulock）睡眠，由寫者釋放時喚醒。原本 sched_yield：宿主負載高時 swtch_pri 會把
     // vCPU 執行緒的優先序壓到最低，寫者放開後仍可能數百微秒排不回核心——FH6 開車中超過 200 µs 才完成的全體靜止，九成停在
@@ -387,6 +388,8 @@ std::shared_lock<ParallelMappingLock>*& d3d11_worker_mapping_guard() noexcept;
 // D3D9 worker 呼叫：繪製前放開映射共用鎖（Metal 編碼與命令緩衝節流不碰客體記憶體），收尾以預先讀好的返回位址返回。
 struct D3D9WorkerRelease {std::shared_lock<ParallelMappingLock>* guard{};std::uint64_t return_target{};bool released{};std::uint32_t pop{8};};
 D3D9WorkerRelease& d3d9_worker_release() noexcept;
+// worker 分派已對這次 D3D9 呼叫做過「相同值／換綁定」前置檢查（d3d9_redundant_state，每執行緒）：invoke_d3d9 開頭讀取後清除、不重做。
+bool& d3d9_front_checked() noexcept;
 struct D3D11RelockMapping {};
 // 目前 worker 服務持有的映射共用鎖：會做宿主磁碟讀取的服務（同步／overlapped ReadFile）在讀取期間放開、搬資料前重新取得。
 // 放開期間不可碰客體記憶體、服務狀態表與客體執行緒狀態。

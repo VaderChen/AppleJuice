@@ -42,7 +42,7 @@
                             if(depth_format(source->format))require(!object.scene && source->multisample==target->multisample);
                             if(source->multisample && !target->multisample)object.native->graphics_resolve(target->native_view,source->native_view,destination_format);
                             else {require(source->multisample==target->multisample);object.native->graphics_copy(target->native_view,source->native_view,{0,0,0},{});}
-                            arg.return_to(state,0);return std::nullopt;
+                            publish_surface(*target);arg.return_to(state,0);return std::nullopt;
                         }
                         // 同格式、不縮放且兩端都是 GPU 資源的 StretchRect：直接在命令串流中 blit 區域，不等候 GPU、不經 CPU 回讀／
                         // 反 twiddle／重新上傳（原本每次都 graphics_read 等候在途命令）。順序由命令串流保證；
@@ -55,7 +55,7 @@
                         if(gpu_stretch && !update && source!=target && source->native_view.resource && target->native_view.resource && same_storage &&
                            area[2]-area[0]==destination[2]-destination[0] && area[3]-area[1]==destination[3]-destination[1]){
                             object.native->graphics_copy(target->native_view,source->native_view,{destination[0],destination[1],0},{area[0],area[1],0,area[2],area[3],1});
-                            surface_changed(*target);arg.return_to(state,0);return std::nullopt;
+                            surface_changed(*target);publish_surface(*target);arg.return_to(state,0);return std::nullopt;
                         }
                         // 診斷：X64ARM_TRACE_D3D9_LOCK=1 一併列出 CPU 路徑的 StretchRect／UpdateSurface（前 32 次與之後每 1024 次）。
                         static const bool trace_transfer=std::getenv("X64ARM_TRACE_D3D9_LOCK")!=nullptr;

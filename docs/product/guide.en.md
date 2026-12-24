@@ -16,17 +16,23 @@ The complete `x64kernel/` static SDK is included; normal builds do not require t
 
 ## Geekbench 7 CPU scores
 
-All three configurations ran Geekbench 7.0.0 Pro (build 703423) on the same Apple M4 Pro (64 GB, macOS 27.2.1) on November 25, 2026. AppleJuice ran the Windows x86_64 version with Launcher 0.26.1125 (build 1313). Rosetta 2 ran the macOS x86_64 version, and the native run used the macOS ARM64 version.
+All three configurations ran Geekbench 7.0.0 Pro (build 703423) on the same Apple M4 Pro (64 GB, macOS 27.3) on December 24, 2026. AppleJuice ran the Windows x86_64 version with Launcher 0.26.1224 (build 1231). Rosetta 2 ran the macOS x86_64 version, and the native run used the macOS ARM64 version.
 
 Each configuration contributed one full run, with one warm-up and three scored iterations per workload. The charts show the scores exported by Geekbench. Higher is better. The 1 CPU run covers 16 single-core workloads. The 2 CPU and 4 CPU runs cover the eight multi-core workloads. Each CPU count reflects the number of benchmark threads used by each workload.
 
 | CPU configuration | AppleJuice | Rosetta 2 | Native ARM64 |
 |---:|---:|---:|---:|
-| 1 CPU | 1,387 | 1,281 | 3,057 |
-| 2 CPU | 2,251 | 2,100 | 5,604 |
-| 4 CPU | 4,137 | 3,990 | 10,784 |
+| 1 CPU | 1,551 | 1,344 | 3,293 |
+| 2 CPU | 2,647 | 2,144 | 5,395 |
+| 4 CPU | 4,845 | 3,756 | 10,912 |
 
-![CPU scores for 1 CPU, 2 CPU and 4 CPU](../../docs/images/geekbench7-scores-2026-11-25/cpu.png)
+![CPU scores for 1 CPU, 2 CPU and 4 CPU](../../docs/images/geekbench7-scores-2026-12-24/cpu.png)
+
+![1 CPU: score by workload](../../docs/images/geekbench7-scores-2026-12-24/workloads-1.png)
+
+![2 CPU: score by workload](../../docs/images/geekbench7-scores-2026-12-24/workloads-2.png)
+
+![4 CPU: score by workload](../../docs/images/geekbench7-scores-2026-12-24/workloads-4.png)
 
 [View workload scores](https://vaderchen.github.io/AppleJuice/geekbench7/?lang=en)
 

@@ -3,6 +3,7 @@
 #include "x64arm/windows_exceptions.hpp"
 #include "x64arm/host_instruction_budget.hpp"
 #include <algorithm>
+#include <atomic>
 namespace x64arm {
 struct MultimediaThreadTask {
     std::uint64_t handle{};
@@ -10,6 +11,26 @@ struct MultimediaThreadTask {
     bool operator==(const MultimediaThreadTask&) const = default;
 };
 enum class ThreadStatus { Runnable, Waiting, Exited };
+// 執行緒表與狀態仍由原有鎖保護。只在喚醒時讓先前略過等待者的索引失效。
+// 新增、刪除與換表由執行緒身分索引處理。共用同一宿主程序的其他執行個體
+// 最多使下一次查詢重建，不會共用執行緒節點。
+class GuestThreadStatus {
+    ThreadStatus value_{ThreadStatus::Runnable};
+    static inline std::atomic<std::uint64_t> wake_epoch_{1};
+public:
+    GuestThreadStatus()=default;
+    GuestThreadStatus(const GuestThreadStatus&)=default;
+    GuestThreadStatus& operator=(const GuestThreadStatus& other) noexcept {return *this=other.value_;}
+    GuestThreadStatus& operator=(ThreadStatus next) noexcept {
+        const bool waking=next==ThreadStatus::Runnable && value_!=next;
+        value_=next;
+        if(waking)wake_epoch_.fetch_add(1,std::memory_order_release);
+        return *this;
+    }
+    operator ThreadStatus() const noexcept {return value_;}
+    explicit operator int() const noexcept {return static_cast<int>(value_);}
+    static std::uint64_t wake_epoch() noexcept {return wake_epoch_.load(std::memory_order_acquire);}
+};
 enum class ThreadWaitKind { HeapRetry, Http, Resolver, SocketSelect, Objects, Sleep, Critical, CriticalRetry, Completion, CrtLock, StandardInput, ConsoleInput, GuiSend, GuiInput, Slim, Condition, Once, LoaderRetry, ProcessInputIdle, FileIo, RegisteredWait, RegisteredWaitCompletion, TimerQueueCompletion, RegistryNotify, ThreadpoolCompletion, PowerNotificationCompletion, EtwTrace, EtwEnable, DebugEvent, MediaFoundation, ServiceControl, CrtFileRetry, CrtProcess, CrtLockRetry, NativeDevice, Perflib, HandleTransfer, ProcessCreation, RemoteThreadCreation, RegistryIo, Address, PresentRetry, ShaderRetry, ThreadOrdering, OpenGlSync, RemoteSnapshot };
 struct ThreadWait {
     ThreadWaitKind kind{ThreadWaitKind::Objects};
@@ -77,6 +98,7 @@ struct GuestThread {
     std::uint64_t teb{}, exception_area{}, stack_base{}, stack_size{}, errno_cell{}, entry{};
     ThreadStackGuard stack_guard;
     bool owns_stack{true},skip_thread_attach{};
+    bool loader_attached{}; // 已進入載入器的執行緒初始化；靜態 TLS 位址可能已交給模組保存。
     bool async_shell_registration{};
     std::uint32_t strong_name_error{}; // CLR 強式名稱作業的 HRESULT，與 Win32 LastError 各自保存。
     std::uint64_t static_tls_base{},static_tls_size{};
@@ -132,6 +154,7 @@ struct GuestThread {
     std::uint64_t last_dispatch_ticks{}; // 上次被排程執行的單調時鐘（100 ns），防餓死提升用。
     // 常駐平行 worker slot 的時間片期限（單調時鐘 100 ns）：期限內重新選取客體時保留原 slot，避免每次集合都輪替。
     std::uint64_t parallel_slice_deadline{};
+    std::uint32_t completion_poll_streak{}; // 連續以逾時 0 查到空完成埠的次數；進入等待或取到封包時歸零。
     std::uint64_t null_wait_ticks{}; // 上次對 NULL handle 等待的單調時鐘（100 ns），判定是否在自旋。
     // 上次 SetEvent／ReleaseSemaphore 成功（交出工作）的單調時鐘（100 ns）：寬限內不當單槽搶占的受害者、重選時先保住 slot（見 resident_preempt_plan）。
     std::uint64_t wake_grant_ticks{};
@@ -160,8 +183,9 @@ struct GuestThread {
     // _beginthread 傳回的 handle：常式返回時結束碼為 0，執行緒結束時由 CRT 自動關閉。
     std::uint64_t crt_detached_handle{};
     std::uint64_t crt_entry_module{}; // UCRT 於執行緒存續期間持有進入點所在 DLL 的參照。
-    ThreadStatus status{ThreadStatus::Runnable};
+    GuestThreadStatus status;
     ThreadWait wait;
+    bool registry_turn{},registry_yielded{}; // 曾因登錄交易延後、醒來後優先開始一次；已為此讓出過一次。
     std::optional<ThreadWait> registry_deferred_wait; // I/O 門閂不消耗已喚醒入口的原等待結果。
     bool operator==(const GuestThread&) const = default;
 };

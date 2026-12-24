@@ -115,8 +115,13 @@ struct MulticastPacket {
 };
 inline MulticastPacket multicast_packet(msghdr& message){
     MulticastPacket packet;
+    if(!message.msg_control)return packet;
+    const auto* end=static_cast<const unsigned char*>(message.msg_control)+message.msg_controllen;
     for(auto* control=CMSG_FIRSTHDR(&message);control;control=CMSG_NXTHDR(&message,control)){
-        if(control->cmsg_len<CMSG_LEN(0))continue;
+        // 無效的長度可能使下一個標頭停在原處。拒絕整筆不完整的中繼資料。
+        const auto* begin=reinterpret_cast<const unsigned char*>(control);
+        if(begin>end || std::size_t(end-begin)<sizeof(cmsghdr) || control->cmsg_len<CMSG_LEN(0) ||
+           control->cmsg_len>std::size_t(end-begin))return {};
         const auto size=control->cmsg_len-CMSG_LEN(0);
         if(control->cmsg_level==IPPROTO_IP && control->cmsg_type==IP_RECVDSTADDR && size>=sizeof(in_addr)){
             auto& group=reinterpret_cast<sockaddr_in&>(packet.group);group.sin_len=sizeof group;group.sin_family=AF_INET;

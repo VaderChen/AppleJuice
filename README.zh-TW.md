@@ -68,6 +68,26 @@ Apple Silicon · macOS 13 以上。下載版已內含執行環境。
 
 [遊戲相容性 ↗](https://vaderchen.github.io/AppleJuice/tested/?lang=zh) · [回報遊戲](https://github.com/VaderChen/AppleJuice/issues/new?template=game.md)
 
+<!-- benchmark:start -->
+
+## CPU 效能測試
+
+在同一台 Apple M4 Pro 上，以相同核心數與相同工作量比較 AppleJuice、Rosetta 2 與原生 ARM64 的 Geekbench 7 CPU 分數。分數越高越好，各配置取一輪完整測試。
+
+![AppleJuice / Rosetta 2 / ARM64: 1 CPU 1,551 / 1,344 / 3,293; 2 CPU 2,647 / 2,144 / 5,395; 4 CPU 4,845 / 3,756 / 10,912](docs/images/geekbench7-scores-2026-12-24/cpu.png)
+
+### 各測項分數
+
+![1 CPU 各測項分數](docs/images/geekbench7-scores-2026-12-24/workloads-1.png)
+
+![2 CPU 各測項分數](docs/images/geekbench7-scores-2026-12-24/workloads-2.png)
+
+![4 CPU 各測項分數](docs/images/geekbench7-scores-2026-12-24/workloads-4.png)
+
+[互動圖表與完整分數](https://vaderchen.github.io/AppleJuice/geekbench7/?lang=zh) · 2026-12-24 · Launcher 0.26.1224 build 1231
+
+<!-- benchmark:end -->
+
 ## 技術架構
 
 resident AOT 將客體指令轉成 ARM64 區段，交由常駐 worker 執行。原生 Launcher 可按遊戲設定 CPU 核心數。Direct3D 9–12 各路徑涵蓋程度不同，D3D12 為部分支援。

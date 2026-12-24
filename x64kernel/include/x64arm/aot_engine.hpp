@@ -49,6 +49,10 @@ public:
         // 已發布來源／依賴涵蓋，以及局部撤銷、保留與安全邊界回收的累計數；不是動態分支次數。
         std::uint64_t fragment_tracked_modules{},fragment_dependencies{},fragment_source_invalidations{},fragment_invalidated_modules{};
         std::uint64_t fragment_preserved_modules{},fragment_reclaims{},fragment_deferred_modules{},fragment_deferred_arenas{};
+        // 解除映射可執行頁時先拆入口、撤銷延到下一次全體靜止的事件數與模組數；以及不碰已轉譯來源而免全停的事件數。
+        std::uint64_t fragment_unlinked_events{},fragment_unlinked_modules{},fragment_unaffected_local{};
+        // 冷動態碼就地直譯：登記頁數、進入次數、直譯指令數、跑熱後交回補譯的次數（worker 以原子遞增）。
+        std::uint64_t cold_pages{},cold_entries{},cold_steps{},cold_promotions{};
         // 以增量撤銷索引（來源頁、依賴反向邊、後補出口）處理的失效事件數；X64ARM_AOT_FRAGMENT_INDEX=0 時為零。
         std::uint64_t fragment_indexed_invalidations{};
         // 常駐碼直接完成的宿主葉節點服務；仍計入 fallback_instructions，與宿主迴圈服務口徑一致。
@@ -117,6 +121,8 @@ public:
     ExecutionResult run(GuestState&,GuestMemory&,RunOptions={});
     const Stats& stats() const noexcept;
     void dump(const std::filesystem::path&) const;
+    // 正常執行只保留入口與故障恢復所需的精簡表。需要 dump() 時須先呼叫，且早於第一次 run()。
+    static void enable_dump() noexcept;
     void clear();
     bool open_smap(const std::filesystem::path&,bool primary=true,bool load_existing=true);
     // 離線產物獨立保存；run 只讀取準備層，缺漏補譯沿用另一個暖快取。

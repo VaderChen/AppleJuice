@@ -4,8 +4,11 @@
 #include "video_preview.hpp"
 #include "x64arm/readonly_files.hpp"
 #include <array>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
+#include <string_view>
 
 extern "C" {
 #include <libavformat/avformat.h>
@@ -18,12 +21,17 @@ namespace x64arm {
 // 容器：MPEG 程式／基本串流、MP3 與 ASF（WMV／WMA，MCI MPEGVideo 與 DirectShow 的 Windows Media 檔案）。
 class MpegPreview final : public VideoPreview {
 public:
-    static std::unique_ptr<MpegPreview> open(const OpenHostFile& file){
+    // 圖中已選定的濾鏡優先協商格式。工廠只在開檔時使用，預覽物件不持有圖的指標。
+    struct DecoderFactories {
+        std::function<std::unique_ptr<media::VideoDecoder>(const media::CompressedVideo&)> video;
+        std::function<std::unique_ptr<media::AudioDecoder>(const media::CompressedAudio&)> audio;
+    };
+    static std::unique_ptr<MpegPreview> open(const OpenHostFile& file,const DecoderFactories& filters={}){
         if(!file.file || file.metadata.attributes&0x10U || !file.metadata.size || file.metadata.size>INT64_MAX)return {};
         Input input{*file.file,static_cast<std::int64_t>(file.metadata.size)};
         if(!input.open())return {};
         auto media=std::make_unique<MpegPreview>();
-        if(!media->load(input.format))return {};
+        if(!media->load(input.format,filters,file))return {};
         return media;
     }
     std::uint64_t interval()const override{return interval_;}
@@ -60,8 +68,10 @@ public:
             while(cache_.size()>32)cache_.erase(std::prev(cache_.end()));
         };
         while(submitted_<video_packets_.size() && !cache_.contains(target)){
-            const auto& packet=video_packets_[submitted_++];
-            retain(decoder_->decode(packet.data,packet.time,packet.key));
+            const auto& packet=video_packets_[submitted_];
+            const auto bytes=reader_?reader_->read(submitted_,packet):std::span<const std::uint8_t>(packet.data);
+            retain(decoder_->decode(bytes,packet.time,packet.key));
+            ++submitted_;
         }
         if(!drained_ && submitted_==video_packets_.size() && !cache_.contains(target)){
             retain(decoder_->drain());
@@ -70,16 +80,17 @@ public:
         previous_=position;
         const auto found=cache_.find(target);
         if(found==cache_.end())return {};
-        const auto rgba=avi::frame_rgba(found->second);
-        if(rgba.empty())return {};
-        GuiBitmap bitmap{width(),height(),std::vector<std::uint32_t>(static_cast<std::size_t>(width())*height())};
-        for(std::size_t i=0;i<bitmap.pixels.size();++i)bitmap.pixels[i]=avi::word(rgba,i*4);
-        return bitmap;
+        auto pixels=avi::frame_rgba<std::uint32_t>(found->second);
+        if(pixels.empty())return {};
+        return GuiBitmap{width(),height(),std::move(pixels)};
     }
 private:
     struct Input {
         HostFile& file;
         const std::int64_t size;
+        Input(HostFile& source,std::int64_t length):file(source),size(length){}
+        Input(const Input&)=delete;
+        Input& operator=(const Input&)=delete;
         std::int64_t position{};
         AVIOContext* io{};
         AVFormatContext* format{};
@@ -128,11 +139,68 @@ private:
         std::int64_t time{},duration{};
         std::vector<std::uint8_t> data;
         bool key{};
+        int size{};
+        std::int64_t pts{},position{};
     };
     struct PacketFree {void operator()(AVPacket* packet)const{av_packet_free(&packet);}};
+    // ASF 與 MPEG 的一個壓縮畫面可能跨越多個容器封包，不能直接從 pos 讀取 size 個位元組。
+    // 重用同一個已授權檔案，以獨立游標依解碼順序解封裝。傳回的資料只借用至下次讀取。
+    class VideoReader {
+        std::shared_ptr<HostFile> file_;
+        std::int64_t length_;
+        int stream_;
+        std::unique_ptr<Input> input_;
+        std::unique_ptr<AVPacket,PacketFree> packet_{av_packet_alloc()};
+        std::size_t next_{};
+        void rewind(){
+            auto input=std::make_unique<Input>(*file_,length_);
+            if(!input->open() || static_cast<unsigned>(stream_)>=input->format->nb_streams)
+                throw std::runtime_error("MPEG 無法重新開啟視訊串流");
+            input_=std::move(input);
+            next_=0;
+        }
+        bool advance(){
+            do{
+                av_packet_unref(packet_.get());
+                if(av_read_frame(input_->format,packet_.get())<0)return false;
+            }while(packet_->stream_index!=stream_ || packet_->size<=0);
+            return true;
+        }
+        bool matches(const Packet& sample)const{
+            return packet_->size==sample.size && packet_->pos==sample.position && packet_->pts==sample.pts &&
+                bool(packet_->flags&AV_PKT_FLAG_KEY)==sample.key;
+        }
+    public:
+        VideoReader(const OpenHostFile& file,int stream)
+            :file_(file.file),length_(static_cast<std::int64_t>(file.metadata.size)),stream_(stream){
+            if(!packet_)throw std::bad_alloc();
+        }
+        std::span<const std::uint8_t> read(std::size_t index,const Packet& sample){
+            if(!input_)rewind();
+            bool ready=false;
+            if(index==next_)ready=advance() && matches(sample);
+            else if(index && sample.key && sample.pts!=AV_NOPTS_VALUE && sample.position>=0 &&
+                    av_seek_frame(input_->format,stream_,sample.pts,AVSEEK_FLAG_BACKWARD)>=0){
+                // 有些容器會定位到前一個關鍵幀，必須以原始時間戳與位置核對。
+                while(advance()){
+                    if(matches(sample)){ready=true;break;}
+                    if(packet_->pos>sample.position)break;
+                }
+            }
+            if(!ready){
+                // 沒有可靠時間戳、無法定位或定位改變解封裝狀態時，重建原先的封包次序。
+                rewind();
+                for(std::size_t i=0;i<=index;++i)
+                    if(!advance())throw std::runtime_error("MPEG 視訊封包讀取失敗");
+                if(!matches(sample))throw std::runtime_error("MPEG 視訊索引與封包不符");
+            }
+            next_=index+1;
+            return {packet_->data,static_cast<std::size_t>(packet_->size)};
+        }
+    };
     static constexpr AVRational clock_units{1,10000000};
     static constexpr std::size_t compressed_limit=256U*1024U*1024U,pcm_limit=128U*1024U*1024U;
-    bool load(AVFormatContext* input){
+    bool load(AVFormatContext* input,const DecoderFactories& filters,const OpenHostFile& source){
         const auto video_index=av_find_best_stream(input,AVMEDIA_TYPE_VIDEO,-1,-1,nullptr,0);
         const auto audio_index=av_find_best_stream(input,AVMEDIA_TYPE_AUDIO,-1,-1,nullptr,0);
         int visual_stream=-1,sound_stream=-1;
@@ -172,6 +240,10 @@ private:
             }
         }
         if(visual_stream<0 && sound_stream<0)return false;
+        // 短片沿用單次讀取。較大的視訊只保留定位資料，音訊仍交給完整的立體聲解碼流程。
+        const auto* option=std::getenv("X64ARM_MEDIA_VIDEO_INDEX");
+        const bool indexed=option && *option?std::string_view(option)!="0":source.metadata.size>4U*1024U*1024U;
+        if(indexed && visual_stream>=0)reader_=std::make_unique<VideoReader>(source,visual_stream);
         std::vector<Packet> sound_packets;
         auto packet=std::unique_ptr<AVPacket,PacketFree>(av_packet_alloc());
         if(!packet)throw std::bad_alloc();
@@ -195,11 +267,12 @@ private:
                 constexpr std::int64_t ticks_per_day=86400LL*10000000;
                 if(time< -ticks_per_day || time>ticks_per_day || duration>ticks_per_day)
                     throw std::invalid_argument("MPEG 時間戳記超出支援範圍");
-                packets.push_back({time,duration,{packet->data,packet->data+size},bool(packet->flags&AV_PKT_FLAG_KEY)});
+                packets.push_back({time,duration,{},bool(packet->flags&AV_PKT_FLAG_KEY),packet->size,packet->pts,packet->pos});
+                if(!is_video || !reader_)packets.back().data.assign(packet->data,packet->data+size);
             }
             av_packet_unref(packet.get());
         }
-        if(video_packets_.empty()){video_={};interval_=10000;}
+        if(video_packets_.empty()){reader_.reset();video_={};interval_=10000;}
         if(video_packets_.empty() && sound_packets.empty())return false;
         const auto earliest=[](const std::vector<Packet>& packets){
             const auto first=std::min_element(packets.begin(),packets.end(),
@@ -220,11 +293,15 @@ private:
         }
         std::sort(times_.begin(),times_.end());
         std::sort(keys_.begin(),keys_.end());
-        if(!sound_packets.empty())audio_=decode_audio(sound,sound_packets);
+        if(!video_packets_.empty() && filters.video)decoder_=filters.video(video_);
+        if(!sound_packets.empty()){
+            auto decoder=filters.audio?filters.audio(sound):nullptr;
+            if(!decoder)decoder=std::make_unique<media::AudioDecoder>(sound);
+            audio_=decode_audio(sound,sound_packets,*decoder);
+        }
         return duration_!=0;
     }
-    static AudioTrack decode_audio(const media::CompressedAudio& format,const std::vector<Packet>& packets){
-        media::AudioDecoder decoder(format);
+    static AudioTrack decode_audio(const media::CompressedAudio& format,const std::vector<Packet>& packets,media::AudioDecoder& decoder){
         AudioTrack audio{{2,format.sample_rate,32,8,true},{}};
         const auto append=[&](std::vector<media::DecodedAudio> blocks){
             for(const auto& block:blocks){
@@ -256,6 +333,7 @@ private:
         return audio;
     }
     media::CompressedVideo video_;
+    std::unique_ptr<VideoReader> reader_;
     std::vector<Packet> video_packets_;
     std::vector<std::int64_t> times_;
     std::vector<std::pair<std::int64_t,std::size_t>> keys_;

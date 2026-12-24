@@ -99,6 +99,7 @@ std::span<const WindowsServiceDescriptor> registry_service_descriptors() {
         {"applejuice-registry.dll","ApplyRegistryChanges",3,0,0,0x6},
         {"rpcrt4.dll","NdrDllRegisterProxy",3},{"rpcrt4.dll","NdrDllUnregisterProxy",3},
         {"quartz.dll","DllRegisterServer",0},{"quartz.dll","DllUnregisterServer",0},
+        {"qasf.dll","DllRegisterServer",0},{"qasf.dll","DllUnregisterServer",0},
         {"ddraw.dll","DllRegisterServer",0},{"ddraw.dll","DllUnregisterServer",0},
         {"ddrawex.dll","DllRegisterServer",0},{"ddrawex.dll","DllUnregisterServer",0},
         {"d3dxof.dll","DllRegisterServer",0},{"d3dxof.dll","DllUnregisterServer",0},
@@ -443,6 +444,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_registry(GuestState& state,
     using Classes=std::span<const com_registry::ClassEntry>;
     const auto inproc_registration=[&]() -> std::pair<Classes,std::u16string(*)()>{
         if(service.family=="quartz.dll")return {quartz::classes,quartz::server_path};
+        if(service.family=="qasf.dll")return {qasf::classes,qasf::server_path};
         if(service.family=="ddraw.dll")return {ddraw::classes,ddraw::server_path};
         if(service.family=="ddrawex.dll")return {ddraw::extended_classes,ddraw::extended_server_path};
         if(service.family=="d3dxof.dll")return {dxfile::classes,dxfile::server_path};

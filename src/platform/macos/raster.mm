@@ -2,6 +2,7 @@
 #include "x64arm/resource_usage.hpp"
 #include "metal_command_encoder.hpp"
 #include "fixed_metal_library.hpp"
+#include "metal_gpu_pace.hpp"
 #import <AppKit/AppKit.h>
 #import <CoreText/CoreText.h>
 #import <Metal/Metal.h>
@@ -19,22 +20,27 @@
 #include "x64arm/native_font_data.hpp"
 #include "x64arm/windows_transform.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <stdexcept>
 #include <cstring>
 #include <map>
+#include <utility>
 
 namespace x64arm { NSFont* native_gui_font(const GuiFont&); }
 
 // 由獨立的 layer-hosting view 承載 Metal，避免插在 AppKit 私有內容層下方。
 // 不參與滑鼠命中測試；父視圖仍接收客體輸入，原生控制項維持在上方。
 @interface X64ArmRasterView : NSView
+@property(nonatomic,copy) void (^windowChanged)(void);
 @end
 @implementation X64ArmRasterView
 - (BOOL)isFlipped { return YES; }
 - (BOOL)wantsUpdateLayer { return YES; }
 - (void)updateLayer { } // Metal command buffer 是唯一的呈現來源。
 - (NSView*)hitTest:(NSPoint)point { (void)point;return nil; }
+- (void)viewDidMoveToWindow { [super viewDidMoveToWindow];if(self.windowChanged && self.window)self.windowChanged(); }
 @end
 
 @interface X64ArmGpuAllocation : NSObject
@@ -67,6 +73,18 @@ class MetalRaster final:public RasterSurface,public std::enable_shared_from_this
     std::shared_ptr<Device> device_;id<MTLTexture> texture_;id<MTLCommandBuffer> commands_,last_;
     CAMetalLayer* layer_;X64ArmRasterView* presentation_view_;bool presentation_dirty_{};std::uint32_t width_,height_;unsigned pending_{};bool dib_alpha_{};
     std::chrono::steady_clock::time_point presented_{};
+    std::chrono::nanoseconds presentation_interval_{};
+    bool frame_source_{}; // 內容來自其他程序的影格（見 defer_presentation）。
+    bool presentation_scheduled_{};
+    // 已取得的 drawable 數與上屏通知（presentedHandler，在 Metal 的執行緒）之間的共用狀態；surface 只在 waiting 為 false 時由主執行緒改寫。
+    struct PresentState {
+        std::atomic<std::uint64_t> presented{};std::atomic<bool> waiting{};std::weak_ptr<MetalRaster> surface;
+    };
+    std::uint64_t drawables_acquired_{};std::shared_ptr<PresentState> present_state_=std::make_shared<PresentState>();
+    // 閒置回收：呈現緩衝每張都是整個視窗大小，內容另有一份在 texture_。停止更新一段時間後只留正在顯示的那一張；視窗已隱藏時
+    // 連同圖層一起放掉（parked_），顯示前重建並先呈現一次。Steam 的瀏覽器程序有十多個隱藏選單，每個兩層、各留兩三張。
+    bool parked_{},transparent_{},idle_check_scheduled_{},spare_drawables_{};
+    id visibility_observer_{};
     std::shared_ptr<macos_detail::GuiTiming> timing_;
     std::uint64_t timing_surface_{},timing_frame_{};
     std::map<std::string,id<MTLTexture>> icons_;
@@ -242,23 +260,48 @@ public:
             if(!pixels.empty()){if(pixels.size()!=initial.size())throw std::invalid_argument("Metal surface 像素數量不符");std::transform(pixels.begin(),pixels.end(),initial.begin(),[](auto c){return bgra(c)|0xff000000U;});}
             [texture_ replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:initial.data() bytesPerRow:static_cast<NSUInteger>(w)*4];
         }
-        if(view){NSView* host=(__bridge NSView*)view;host.wantsLayer=YES;layer_=[CAMetalLayer layer];layer_.device=device_->device;layer_.pixelFormat=MTLPixelFormatBGRA8Unorm;layer_.framebufferOnly=NO;metal_hud_register(layer_);
-            auto color_space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);layer_.colorspace=color_space;CGColorSpaceRelease(color_space);
-            layer_.drawableSize=CGSizeMake(w,h);presentation_view_=[[X64ArmRasterView alloc] initWithFrame:host.bounds];
+        if(view){NSView* host=(__bridge NSView*)view;host.wantsLayer=YES;
+            presentation_view_=[[X64ArmRasterView alloc] initWithFrame:host.bounds];
             presentation_view_.identifier=@"x64arm-raster-presentation";
             presentation_view_.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
-            presentation_view_.layer=layer_;presentation_view_.wantsLayer=YES;
+            // HUD 會在主佇列延後從圖層的 NSView 查詢 window.screen。
+            // GDI 在同一輪訊息內便可能關窗或換掉 surface。由容器承接
+            // AppKit 的視圖生命期，Metal 子圖層只負責呈現，不持有視圖委派。
+            presentation_view_.layer=[CALayer layer];presentation_view_.wantsLayer=YES;
             presentation_view_.canDrawSubviewsIntoLayer=NO;
             [host addSubview:presentation_view_ positioned:NSWindowBelow relativeTo:nil];
+            attach_layer();
+            static const bool combine=[]{
+                const auto* value=std::getenv("X64ARM_GDI_BATCH_PRESENT");
+                return !value || std::string_view(value)!="0";
+            }();
+            if(combine && NSThread.isMainThread){
+                NSInteger fps=0;
+                if(@available(macOS 12.0,*))fps=host.window.screen.maximumFramesPerSecond;
+                presentation_interval_=std::chrono::nanoseconds(std::chrono::seconds(1))/(fps>0?fps:60);
+            }
             // 自訂客體迴圈可能長時間不返回 AppKit run loop，必須提交新圖層樹。
             [CATransaction flush];presentation_dirty_=true;
             timing_=macos_detail::gui_timing();if(timing_)timing_surface_=timing_->surface();}
     }
-    ~MetalRaster(){if(commands_){track_gpu_commands(commands_);[commands_ commit];[commands_ waitUntilCompleted];}if(last_)[last_ waitUntilCompleted];[presentation_view_ removeFromSuperview];}
+    ~MetalRaster(){@autoreleasepool{
+        stop_observing();if(commands_){track_gpu_commands(commands_);[commands_ commit];[commands_ waitUntilCompleted];}if(last_)[last_ waitUntilCompleted];
+        // 移除 view 會產生自動釋放的物件；客體迴圈長時間不回到 run loop，留在外層的池子裡便一直持有圖層與它的呈現緩衝。
+        // 圖層另外明確移除，不受 view 何時真正釋放影響。
+        if(layer_){[layer_ removeFromSuperlayer];layer_=nil;commit_layers_later();}
+        [presentation_view_ removeFromSuperview];presentation_view_=nil;
+    }}
     std::uint32_t width()const override{return width_;}std::uint32_t height()const override{return height_;}
     std::string renderer()const override{return std::string("Metal / ")+device_->device.name.UTF8String;}
     void set_dib_alpha(bool value)override{dib_alpha_=value;}
-    void set_transparent(bool value)override{if(layer_){layer_.opaque=!value;layer_.backgroundColor=value?CGColorGetConstantColor(kCGColorClear):nullptr;}}
+    void set_transparent(bool value)override{transparent_=value;apply_transparency();}
+    // 視窗即將顯示：重建已放掉的圖層，並讓最新內容與圖層在同一筆交易生效，不會先露出空白。
+    void resume_presentation()override{@autoreleasepool{
+        if(!parked_)return;
+        parked_=false;stop_observing();attach_layer();presentation_dirty_=true;
+        layer_.presentsWithTransaction=YES;flush_commands(false,false);layer_.presentsWithTransaction=NO;
+        [CATransaction flush];record_diagnostic("raster_layer_resumed");
+    }}
     void upload(std::span<const std::uint32_t> pixels,bool preserve_alpha=false)override{
         if(pixels.size()!=static_cast<std::size_t>(width_)*height_)throw std::invalid_argument("Metal upload 像素數量不符");
         upload_staging_.resize(pixels.size());
@@ -270,7 +313,7 @@ public:
         const auto pixel_format=(format==87 || format==91)?MTLPixelFormatBGRA8Unorm:MTLPixelFormatRGBA8Unorm;
         auto source=imported_frame_.texture(device_->device,bytes,length,stride,pixel_format,width_,height_,owner);
         Params p;p.kind=4;p.rect=p.source=p.clip={0,0,static_cast<std::int32_t>(width_),static_cast<std::int32_t>(height_)};p.dst_dib=1;
-        submit(p,{},source);flush(true);
+        frame_source_=true;submit(p,{},source);flush_commands(true,!blocking_present());
     }}
     void draw(const GuiDraw& d,RasterSurface* pattern=nullptr)override{@autoreleasepool{if(d.kind==GuiDraw::Kind::Text){text(d);return;}if(d.kind==GuiDraw::Kind::Icon){icon(d);return;}auto p=params(d);if(d.kind==GuiDraw::Kind::Fill)p.kind=0;else if(d.kind==GuiDraw::Kind::Rectangle)p.kind=1;else if(d.kind==GuiDraw::Kind::Ellipse)p.kind=2;else if(d.kind==GuiDraw::Kind::Line)p.kind=3;else throw std::invalid_argument("Metal raster 不支援此圖元");id<MTLTexture> input=nil;if(pattern){auto* source=dynamic_cast<MetalRaster*>(pattern);if(!source || source==this)throw std::invalid_argument("不合法的 raster pattern");source->flush();begin();source->add_reader(*this);input=source->texture_;p.bitmap_pattern=d.pattern_monochrome?2:1;}submit(p,d.excluded,input);}}
     void blit(RasterSurface& other,const std::array<std::int32_t,4>& destination,const std::array<std::int32_t,4>& source,const GuiDc& dc,std::uint32_t blend,const RasterBlit& options={},RasterSurface* pattern=nullptr)override{@autoreleasepool{
@@ -295,13 +338,146 @@ public:
         transform(p,gui_device_transform(dc));
         submit(p,dc.excluded,input,gamma?gamma->texture_:nil);
     }}
-    GuiBitmap snapshot()override{flush(true);GuiBitmap result{width_,height_,std::vector<std::uint32_t>(static_cast<std::size_t>(width_)*height_)};[texture_ getBytes:result.pixels.data() bytesPerRow:static_cast<NSUInteger>(width_)*4 fromRegion:MTLRegionMake2D(0,0,width_,height_) mipmapLevel:0];for(auto& p:result.pixels)p=bgra(p);return result;}
-    std::uint32_t pixel(std::uint32_t x,std::uint32_t y)override{if(x>=width_ || y>=height_)return UINT32_MAX;flush(true);std::uint32_t p=0;[texture_ getBytes:&p bytesPerRow:4 fromRegion:MTLRegionMake2D(x,y,1,1) mipmapLevel:0];return bgra(p)&0xffffffU;}
-    void flush(bool wait=false)override{@autoreleasepool{
+    GuiBitmap snapshot()override{synchronize_batch();GuiBitmap result{width_,height_,std::vector<std::uint32_t>(static_cast<std::size_t>(width_)*height_)};[texture_ getBytes:result.pixels.data() bytesPerRow:static_cast<NSUInteger>(width_)*4 fromRegion:MTLRegionMake2D(0,0,width_,height_) mipmapLevel:0];for(auto& p:result.pixels)p=bgra(p);return result;}
+    std::uint32_t pixel(std::uint32_t x,std::uint32_t y)override{if(x>=width_ || y>=height_)return UINT32_MAX;synchronize_batch();std::uint32_t p=0;[texture_ getBytes:&p bytesPerRow:4 fromRegion:MTLRegionMake2D(x,y,1,1) mipmapLevel:0];return bgra(p)&0xffffffU;}
+    void synchronize_batch()override{flush_commands(true,true);}
+    void flush(bool wait=false)override{flush_commands(wait,!wait && presentation_scheduled_);}
+private:
+    void apply_transparency(){
+        if(!layer_)return;
+        layer_.opaque=!transparent_;layer_.backgroundColor=transparent_?CGColorGetConstantColor(kCGColorClear):nullptr;
+    }
+    void attach_layer(){
+        layer_=[CAMetalLayer layer];layer_.device=device_->device;layer_.pixelFormat=MTLPixelFormatBGRA8Unorm;layer_.framebufferOnly=NO;metal_hud_register(layer_);
+        auto color_space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);layer_.colorspace=color_space;CGColorSpaceRelease(color_space);
+        layer_.drawableSize=CGSizeMake(width_,height_);if(transparent_)apply_transparency();
+        layer_.frame=presentation_view_.layer.bounds;
+        layer_.autoresizingMask=kCALayerWidthSizable|kCALayerHeightSizable;
+        // 獨立圖層預設會以隱含動畫淡入：重新顯示視窗時，內容會從背景色慢慢浮現。
+        layer_.actions=@{@"onOrderIn":NSNull.null,@"onOrderOut":NSNull.null,@"contents":NSNull.null,@"bounds":NSNull.null,@"position":NSNull.null};
+        [CATransaction begin];[CATransaction setDisableActions:YES];
+        [presentation_view_.layer addSublayer:layer_];
+        [CATransaction commit];
+    }
+    // 關閉視窗或換掉表面後，移除圖層的交易同樣要提交才會歸還緩衝。立即提交會讓接替的表面在第一次呈現前露出空白，所以延後並合併成一次。
+    static void commit_layers_later(){
+        static std::atomic<bool> pending;
+        if(pending.exchange(true,std::memory_order_acq_rel))return;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,std::chrono::nanoseconds(idle_release_delay).count()),dispatch_get_main_queue(),^{
+            pending.store(false,std::memory_order_release);[CATransaction flush];});
+    }
+    // X64ARM_RASTER_IDLE_RELEASE=0 保留全部呈現緩衝（對照用）。
+    static bool idle_release_enabled(){
+        static const bool enabled=[]{const auto* value=std::getenv("X64ARM_RASTER_IDLE_RELEASE");return !value || std::string_view(value)!="0";}();
+        return enabled;
+    }
+    static constexpr std::chrono::seconds idle_release_delay{3};
+    bool window_hidden() const {
+        NSWindow* window=presentation_view_.window;
+        return window && !window.visible && !window.miniaturized && !NSApp.hidden;
+    }
+    void schedule_idle_check(std::chrono::nanoseconds delay){
+        idle_check_scheduled_=true;const auto weak=weak_from_this();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,delay.count()),dispatch_get_main_queue(),^{if(const auto surface=weak.lock())surface->idle_check();});
+    }
+    void idle_check(){@autoreleasepool{
+        idle_check_scheduled_=false;if(!layer_)return;
+        const auto remaining=presented_+idle_release_delay-std::chrono::steady_clock::now();
+        if(remaining>decltype(remaining)::zero()){schedule_idle_check(std::max<std::chrono::nanoseconds>(remaining,std::chrono::milliseconds(50)));return;}
+        if(window_hidden())park();
+        // 改變繪製緩衝的屬性會讓圖層丟掉未在顯示的緩衝，畫面上的內容不受影響；下次呈現再配置。
+        else if(std::exchange(spare_drawables_,false)){layer_.framebufferOnly=YES;layer_.framebufferOnly=NO;record_diagnostic("raster_drawables_trimmed");}
+        // 客體自己的迴圈可能很久不回到 AppKit run loop；不提交，放掉的緩衝仍由上一份圖層樹持有。
+        [CATransaction flush];
+    }}
+    void park(){
+        [layer_ removeFromSuperlayer];layer_=nil;parked_=true;presentation_dirty_=true;spare_drawables_=false;
+        present_state_=std::make_shared<PresentState>();drawables_acquired_=0;
+        // 一般由 GUI 層在顯示前呼叫 resume_presentation。取消隱藏整個應用程式、父視窗帶出子視窗或 view 換到另一個視窗時沒有那一步，
+        // 以系統通知補上。
+        const auto weak=weak_from_this();
+        const auto shown=^{const auto surface=weak.lock();if(surface && surface->presentation_view_.window.visible)surface->resume_presentation();};
+        presentation_view_.windowChanged=shown;
+        visibility_observer_=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidChangeOcclusionStateNotification object:nil queue:nil
+            usingBlock:^(NSNotification*){shown();}];
+        record_diagnostic("raster_layer_parked");
+    }
+    void stop_observing(){
+        presentation_view_.windowChanged=nil;
+        if(visibility_observer_){[NSNotificationCenter.defaultCenter removeObserver:visibility_observer_];visibility_observer_=nil;}
+    }
+    // GDI 在切換狀態前要同步 GPU，逐筆要求 drawable 卻會等到下次垂直同步。
+    // 只合併同一更新週期的顯示請求。主佇列最多留一筆弱引用，
+    // 即使客體不再繪製也能交付末幀，關閉視窗不必等待計時器。
+    // 匯入其他程序的影格時留四分之一週期的餘裕：來源已依畫面更新節奏送出，要求滿一個週期會把稍早到達的影格往後推，
+    // 延遲逐幀累積後少呈現一幀。
+    bool defer_presentation(){
+        if(!presentation_interval_.count() || !NSThread.isMainThread)return false;
+        const auto interval=frame_source_ && !blocking_present()?presentation_interval_*3/4:presentation_interval_;
+        const auto remaining=presented_+interval-std::chrono::steady_clock::now();
+        if(remaining<=decltype(remaining)::zero())return false;
+        if(!presentation_scheduled_){
+            const auto weak=weak_from_this();
+            presentation_scheduled_=true;
+            const auto delay=std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count();
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,delay),dispatch_get_main_queue(),^{
+                if(auto surface=weak.lock()){
+                    surface->presentation_scheduled_=false;
+                    if(surface->presentation_dirty_){
+                        try{surface->flush_commands(false,true);}
+                        catch(const std::exception&){record_diagnostic("raster_deferred_present_error");}
+                    }
+                }
+            });
+        }
+        return true;
+    }
+    static void retry_present(const std::shared_ptr<PresentState>& state){
+        if(!state->waiting.exchange(false,std::memory_order_seq_cst))return;
+        const auto weak=state->surface;
+        const auto present=^{
+            const auto surface=weak.lock();if(!surface || !surface->presentation_dirty_)return;
+            try{surface->flush_commands(false,true);}
+            catch(const std::exception&){record_diagnostic("raster_deferred_present_error");}
+        };
+        if(NSThread.isMainThread)present();else dispatch_async(dispatch_get_main_queue(),present);
+    }
+    // 顯示緩衝都在途時，nextDrawable 會等到下一次垂直同步。呈現在協調者上執行，等待期間全部客體執行緒一起停：Steam 的瀏覽器
+    // 主程序匯入網頁影格時，每一步都被拖成一次垂直同步，連帶擋住由它轉送的跨程序訊息（網頁停住數秒）。改為保留 dirty，
+    // 由上屏通知回到主佇列呈現當時最新的內容；上屏通知遲遲不來時以期限保底，照原本方式取 drawable。
+    // 視窗被遮住或在其他桌面時，系統立刻回報上屏卻仍限制 nextDrawable 的節奏（每次約 8 ms），計數看不出來，所以匯入另以
+    // defer_presentation 限制呈現間隔。
+    // X64ARM_RASTER_PRESENT_BLOCK=1 恢復等待（對照用）。
+    static bool blocking_present(){
+        static const bool block=[]{const auto* value=std::getenv("X64ARM_RASTER_PRESENT_BLOCK");return value && std::string_view(value)=="1";}();
+        return block;
+    }
+    bool drawables_busy(){
+        constexpr auto limit=std::chrono::milliseconds(100);
+        if(blocking_present() || !NSThread.isMainThread)return false;
+        const auto full=[&]{return drawables_acquired_-present_state_->presented.load(std::memory_order_seq_cst)+1>=layer_.maximumDrawableCount;};
+        if(!full())return false;
+        if(std::chrono::steady_clock::now()-presented_>=limit){
+            // 通知遺失：換新的計數，遲到的通知只影響舊計數。
+            present_state_=std::make_shared<PresentState>();drawables_acquired_=0;record_diagnostic("raster_present_notice_lost");return false;
+        }
+        const auto state=present_state_;
+        if(!state->waiting.load(std::memory_order_acquire)){
+            state->surface=weak_from_this();state->waiting.store(true,std::memory_order_seq_cst);
+            // 標記之前剛上屏的通知不會再來：重新核對，避免漏掉喚醒。
+            if(!full() && state->waiting.exchange(false,std::memory_order_seq_cst))return false;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,std::chrono::nanoseconds(limit).count()),dispatch_get_main_queue(),^{retry_present(state);});
+        }
+        record_diagnostic("raster_present_deferred");return true;
+    }
+    void flush_commands(bool wait,bool combine){@autoreleasepool{
+        if(parked_ && NSThread.isMainThread && presentation_view_.window.visible){resume_presentation();if(!commands_ && !wait)return;}
         // CPU upload／初始內容也需要 present；drawable 暫時不可用時保留 dirty。
-        if(layer_ && presentation_dirty_ && !commands_)begin();
+        const bool present=layer_ && presentation_dirty_ && !(combine && defer_presentation()) && !drawables_busy();
+        id<CAMetalDrawable> transaction_drawable=nil;
+        if(present && !commands_)begin();
         if(commands_){
-            if(layer_ && presentation_dirty_){
+            if(present){
                 const auto request=timing_?CACurrentMediaTime():0;
                 auto drawable=[layer_ nextDrawable];
                 record_diagnostic(drawable?"raster_drawable":"raster_no_drawable");
@@ -318,6 +494,8 @@ public:
                     set_diagnostic("raster_present_state",text);
                 }
                 if(drawable){
+                    ++drawables_acquired_;
+                    {const auto state=present_state_;[drawable addPresentedHandler:^(id<MTLDrawable>){state->presented.fetch_add(1,std::memory_order_seq_cst);retry_present(state);}];}
                     [drawable addPresentedHandler:^(id<MTLDrawable> shown){if(shown.presentedTime>0)record_diagnostic("raster_presented");else record_diagnostic("raster_present_dropped");}];
                     auto copy=[commands_ blitCommandEncoder];MetalEncoderScope copy_scope{copy};
                     [copy copyFromTexture:texture_ sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(width_,height_,1) toTexture:drawable.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
@@ -333,11 +511,14 @@ public:
                             timing->frame("completed",surface,frame,width,height,request,submit,0,buffer.GPUStartTime,buffer.GPUEndTime);
                         }];
                     }
-                    [commands_ presentDrawable:drawable];
+                    if(layer_.presentsWithTransaction)transaction_drawable=drawable;else [commands_ presentDrawable:drawable];
+                    count_raster_present();
                     presentation_dirty_=false;presented_=std::chrono::steady_clock::now();
+                    if(idle_release_enabled() && NSThread.isMainThread){spare_drawables_=true;if(!idle_check_scheduled_)schedule_idle_check(idle_release_delay);}
                 }
             }
             track_gpu_commands(commands_);[commands_ commit];last_=commands_;commands_=nil;pending_=0;
+            if(transaction_drawable){[last_ waitUntilScheduled];[transaction_drawable present];}
         }
         if(wait && last_){[last_ waitUntilCompleted];if(last_.status==MTLCommandBufferStatusError)throw std::runtime_error(std::string("Metal 執行失敗：")+last_.error.localizedDescription.UTF8String);}
     }}

@@ -18,17 +18,23 @@
 
 ## Geekbench 7 CPU 分數
 
-2026-11-25 在同一台 Apple M4 Pro（64 GB，macOS 27.2.1）測試 Geekbench 7.0.0 Pro（build 703423）。AppleJuice 使用 Launcher 0.26.1125（build 1313）執行 Windows x86_64 版，Rosetta 2 執行 macOS x86_64 版，原生使用 macOS ARM64 版。
+2026-12-24 在同一台 Apple M4 Pro（64 GB，macOS 27.3）測試 Geekbench 7.0.0 Pro（build 703423）。AppleJuice 使用 Launcher 0.26.1224（build 1231）執行 Windows x86_64 版，Rosetta 2 執行 macOS x86_64 版，原生使用 macOS ARM64 版。
 
 三方各取一輪完整測試。每個測項暖機一次、計分三次，圖表直接採用 Geekbench 匯出的官方分數，分數越高越好。1 CPU 涵蓋 16 個單核測項，2 CPU 與 4 CPU 各涵蓋 8 個多核測項。CPU 數依各測項實際使用的工作執行緒數標示。
 
 | CPU 配置 | AppleJuice | Rosetta 2 | 原生 ARM64 |
 |---:|---:|---:|---:|
-| 1 CPU | 1,387 | 1,281 | 3,057 |
-| 2 CPU | 2,251 | 2,100 | 5,604 |
-| 4 CPU | 4,137 | 3,990 | 10,784 |
+| 1 CPU | 1,551 | 1,344 | 3,293 |
+| 2 CPU | 2,647 | 2,144 | 5,395 |
+| 4 CPU | 4,845 | 3,756 | 10,912 |
 
-![1 CPU、2 CPU、4 CPU 的總分](../../docs/images/geekbench7-scores-2026-11-25/cpu.png)
+![1 CPU、2 CPU、4 CPU 的總分](../../docs/images/geekbench7-scores-2026-12-24/cpu.png)
+
+![1 CPU 各測項分數](../../docs/images/geekbench7-scores-2026-12-24/workloads-1.png)
+
+![2 CPU 各測項分數](../../docs/images/geekbench7-scores-2026-12-24/workloads-2.png)
+
+![4 CPU 各測項分數](../../docs/images/geekbench7-scores-2026-12-24/workloads-4.png)
 
 [查看各測項分數](https://vaderchen.github.io/AppleJuice/geekbench7/?lang=zh)
 

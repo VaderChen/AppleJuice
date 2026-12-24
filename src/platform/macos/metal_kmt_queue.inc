@@ -44,12 +44,20 @@ std::shared_ptr<void> make_kmt_resident_buffers(std::span<const KmtPageRange> ra
         const auto start=range.offset-prefix;
         const auto length=range.length+prefix;
         const auto padding=(page-length%page)%page;
-        if(padding>range.storage.size()-start-length || length+padding>device.maxBufferLength)return {};
-        // 已提交的命令仍可持有 buffer；等 Metal 放棄最後一份參考再解除頁鎖。
-        id<MTLBuffer> buffer=[device newBufferWithBytesNoCopy:range.storage.data()+start length:length+padding
-                        options:MTLResourceStorageModeShared deallocator:^(void*,NSUInteger){(void)page_owner;}];
-        if(!buffer)return {};
-        [result->buffers addObject:buffer];
+        if(padding>range.storage.size()-start-length)return {};
+        auto* data=range.storage.data()+start;
+        auto remaining=length+padding;
+        while(remaining){
+            const auto bytes=metal_buffer_span(data,std::min(remaining,device.maxBufferLength),page);
+            if(!bytes)return {};
+            // 每一段都保留原頁鎖，包含先前已交給命令佇列的緩衝。
+            id<MTLBuffer> buffer=[device newBufferWithBytesNoCopy:data length:bytes
+                            options:MTLResourceStorageModeShared deallocator:^(void*,NSUInteger){(void)page_owner;}];
+            if(!buffer)return {};
+            [result->buffers addObject:buffer];
+            data+=bytes;
+            remaining-=bytes;
+        }
     }
     if(@available(macOS 15.0,*)){
         MTLResidencySetDescriptor* desc=[MTLResidencySetDescriptor new];

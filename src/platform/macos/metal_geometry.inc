@@ -153,6 +153,11 @@ MetalGeometryDraw MetalGl::graphics_geometry(const GraphicsDraw& d,MTLVertexDesc
     if(original_gs.stage==0){
         // 以 VS 輸出簽章建立的 SO 物件只轉送目前 VS 的輸出，不重跑宣告時的 VS。
         passthrough=original_gs;passthrough.input_varyings=vs.output_varyings;passthrough.output_varyings=vs.output_varyings;
+        // 轉送階段讀取已拆開的資料，欄位必須是獨立識別字，不能沿用 VS 的分量運算式。
+        for(std::size_t i=0;i<passthrough.output_varyings.size();++i){
+            auto& field=passthrough.output_varyings[i].name;
+            if(field.find('.')!=std::string::npos)field=passthrough.input_varyings[i].name="x64PackedField"+std::to_string(i);
+        }
         for(auto& v:passthrough.input_varyings)if(v.clip_count){v.name="x64ClipDistance"+std::to_string(v.index);v.clip_count=0;v.clip_offset=0;}
         const auto emitted_count=input_count==4?2U:input_count==6?3U:input_count;
         passthrough.geometry_input=input_count==4?6U:input_count==6?7U:input_count;passthrough.geometry_output=emitted_count==1?1:emitted_count==2?3:5;passthrough.geometry_max=emitted_count;
@@ -160,9 +165,9 @@ MetalGeometryDraw MetalGl::graphics_geometry(const GraphicsDraw& d,MTLVertexDesc
         const auto type=[](const MetalVarying& v){return std::string(v.type==INOUT_COMPONENT_UINT32?"uint":v.type==INOUT_COMPONENT_SINT32?"int":"float")+(v.components==1?"":std::to_string(v.components));};
         for(const auto& v:passthrough.input_varyings)source<<type(v)<<" "<<v.name<<"["<<input_count<<"];\n";
         source<<"};\nstruct Mtl_GeometryOut {\n";
-        for(const auto& v:vs.output_varyings){if(v.clip_count){if(!v.clip_offset)source<<"float "<<v.name<<" [[clip_distance]]"<<(v.clip_count>1?"["+std::to_string(v.clip_count)+"]":"")<<";\n";continue;}source<<type(v)<<" "<<v.name;const auto attribute=v.system==NAME_POSITION?"position":v.system==NAME_RENDER_TARGET_ARRAY_INDEX?"render_target_array_index":v.system==NAME_VIEWPORT_ARRAY_INDEX?"viewport_array_index":"";source<<" [["<<(attribute[0]?std::string(attribute):"user("+v.name+")")<<"]];\n";}
+        for(const auto& v:passthrough.output_varyings){if(v.clip_count){if(!v.clip_offset)source<<"float "<<v.name<<" [[clip_distance]]"<<(v.clip_count>1?"["+std::to_string(v.clip_count)+"]":"")<<";\n";continue;}source<<type(v)<<" "<<v.name;const auto attribute=v.system==NAME_POSITION?"position":v.system==NAME_RENDER_TARGET_ARRAY_INDEX?"render_target_array_index":v.system==NAME_VIEWPORT_ARRAY_INDEX?"viewport_array_index":"";source<<" [["<<(attribute[0]?std::string(attribute):"user("+v.name+")")<<"]];\n";}
         source<<"};\nstruct Mtl_GeometryEmit {Mtl_GeometryOut vertices["<<emitted_count<<"];uint strips["<<emitted_count<<"];uint count,strip;};\nvoid x64GeometryMain(Mtl_GeometryIn input,thread Mtl_GeometryEmit& x64Emit){for(uint i=0;i<"<<emitted_count<<";++i){\n";
-        for(unsigned j=0;j<vs.output_varyings.size();++j){const auto& v=vs.output_varyings[j];const auto& in=passthrough.input_varyings[j];source<<metal_assign_varying(v,"x64Emit.vertices[i]."+v.name,metal_pack_varying(in,"input."+in.name+"["+(input_count==4?"i+1":input_count==6?"i*2":"i")+"]"));}
+        for(unsigned j=0;j<vs.output_varyings.size();++j){const auto& v=passthrough.output_varyings[j];const auto& in=passthrough.input_varyings[j];source<<metal_assign_varying(v,"x64Emit.vertices[i]."+v.name,metal_pack_varying(in,"input."+in.name+"["+(input_count==4?"i+1":input_count==6?"i*2":"i")+"]"));}
         source<<"x64Emit.strips[i]=0;}x64Emit.count="<<emitted_count<<";}\n";
         passthrough.source=source.str();passthrough.geometry_original=passthrough.source;selected=&passthrough;
     }
@@ -183,6 +188,8 @@ MetalGeometryDraw MetalGl::graphics_geometry(const GraphicsDraw& d,MTLVertexDesc
         auto free=metal_free_buffers(vs,&slots,2);p->capture_buffer=free[0];p->capture_params=free[1];
         free=metal_free_buffers(gs,nullptr,5);p->input_buffer=free[0];p->index_buffer=free[1];p->output_buffer=free[2];p->params_buffer=free[3];p->counts_buffer=free[4];
         NSError* error=nil;auto options=metal_d3d_compile_options(vs.modern_math);id<MTLLibrary> library=nil;
+        std::shared_ptr<MetalWarmLibraries> warm;
+        if(metal_warm_geometry()){std::lock_guard guard(shader_cache_mutex_);warm=shader_warm_;}
         if(capture_vs){
         auto capture=vs.source;const auto fn=metal_function_text(capture,"xlatMtlMain");
         std::string vertex_id,instance_id,extra;
@@ -205,7 +212,7 @@ MetalGeometryDraw MetalGl::graphics_geometry(const GraphicsDraw& d,MTLVertexDesc
         // 診斷：X64ARM_DUMP_MSL=<目錄> 也保存幾何的 VS 擷取程式（geometry-capture-<vs>-<gs>.metal）。
         if(const char* folder=std::getenv("X64ARM_DUMP_MSL");folder && *folder){std::ofstream out(std::filesystem::path(folder)/("geometry-capture-"+std::to_string(vs.serial)+"-"+std::to_string(gs.serial)+".metal"));out<<capture;}
         {MetalStallScope timing("geometry_capture_library",vs.serial,0);
-        library=[device_ newLibraryWithSource:[NSString stringWithUTF8String:capture.c_str()] options:options error:&error];}
+        library=metal_geometry_library(device_,capture,vs.modern_math,false,options,&error,warm.get()).library;}
         if(!library)throw std::invalid_argument("幾何 VS capture 編譯失敗："+std::string(error.localizedDescription.UTF8String)+"\n"+capture);
         auto pipeline=[MTLRenderPipelineDescriptor new];pipeline.vertexFunction=[library newFunctionWithName:@"xlatMtlMain"];pipeline.vertexDescriptor=descriptor;pipeline.rasterizationEnabled=NO;pipeline.inputPrimitiveTopology=MTLPrimitiveTopologyClassPoint;
         p->capture=[device_ newRenderPipelineStateWithDescriptor:pipeline error:&error];if(!p->capture)throw std::invalid_argument("幾何 VS capture pipeline："+std::string(error.localizedDescription.UTF8String));
@@ -263,9 +270,10 @@ MetalGeometryDraw MetalGl::graphics_geometry(const GraphicsDraw& d,MTLVertexDesc
         code<<"return output;}\n";}auto program=gs.geometry_output==1?code.str():metal_nonpoint_source(code.str());
         if(const char* folder=std::getenv("X64ARM_DUMP_MSL");folder && *folder){std::ofstream out(std::filesystem::path(folder)/("geometry-expand-"+std::to_string(vs.serial)+"-"+std::to_string(gs.serial)+".metal"));out<<program;}
         {MetalStallScope timing("geometry_compute_library",gs.serial,2);
-        library=[device_ newLibraryWithSource:[NSString stringWithUTF8String:program.c_str()] options:options error:&error];}
+        auto prepared=metal_geometry_library(device_,program,vs.modern_math,true,options,&error,warm.get());
+        library=prepared.library;p->expand=prepared.compute;}
         if(!library)throw std::invalid_argument("幾何 compute 編譯失敗："+std::string(error.localizedDescription.UTF8String)+"\n"+program);
-        {MetalStallScope timing("geometry_compute_pipeline",gs.serial,2);
+        if(!p->expand){MetalStallScope timing("geometry_compute_pipeline",gs.serial,2);
         p->expand=[device_ newComputePipelineStateWithFunction:[library newFunctionWithName:@"x64GeometryExpand"] error:&error];}
         p->draw=[library newFunctionWithName:@"x64GeometryDraw"];if(!p->expand || (position && !p->draw))throw std::invalid_argument("幾何 compute pipeline："+std::string(error.localizedDescription.UTF8String));
         if(geometry_pipelines_.size()>=128)geometry_pipelines_.clear();geometry_pipelines_[key]=p;
@@ -291,26 +299,58 @@ MetalGeometryDraw MetalGl::graphics_geometry(const GraphicsDraw& d,MTLVertexDesc
     const auto scratch=[&](std::uint64_t bytes,bool shared)->id<MTLBuffer> {auto holder=graphics_scratch_buffer(bytes,shared);if(!holder)return nil;graphics_pending_.push_back(holder);return holder->buffer;};
     auto inputs=scratch(input_bytes,false);auto outputs=scratch(output_bytes,!gs.stream_output.empty());auto counts=scratch(count_bytes,true);
     if(!inputs || !outputs || !counts)throw std::bad_alloc{};pending_leases_.push_back(std::move(lease));
-    begin_commands(true,"geometry");
+    // 展開（VS 擷取與 GS kernel）只寫自用的暫存緩衝。它讀的緩衝與貼圖沒有在主命令緩衝內被 GPU 寫過時，編進側邊命令緩衝
+    //（在主緩衝之前提交，條件與細分相同），不結束主緩衝開著的 render encoder：連續多次幾何繪製（例如逐層寫入體積貼圖）
+    // 可留在同一個 pass，不必每次繪製都把整組附件存回再載入。串流輸出要依序接續，留在主緩衝。X64ARM_METAL_GEOMETRY_SIDE=0 關閉。
+    // encoder 串接的 fence 照常等待與更新：fence 依提交順序結算（實測：先提交的緩衝等到的是更早提交者的更新，不是主緩衝裡先編碼的更新，
+    // 也不會互等），側邊的 encoder 因此排在先前已提交的工作之後、主緩衝之前。
+    static const bool side_enabled=[] {const auto* value=std::getenv("X64ARM_METAL_GEOMETRY_SIDE");return !value || std::string_view(value)!="0";}();
+    static const bool dump_shaders=[] {const char* folder=std::getenv("X64ARM_DUMP_DXBC");return folder && *folder;}();
+    const auto samples_textures=[&](const GraphicsStage& stage){return std::any_of(stage.resources.begin(),stage.resources.end(),[](const auto& view){return bool(view.resource);});};
+    const auto inputs_written=[&]()->unsigned{
+        for(const unsigned stage:{0U,2U})if(const auto reason=stage_inputs_written(d.stages[stage],*d.stages[stage].shader))return 10*(stage+1)+reason;
+        for(const auto& vertex:d.vertices)if(written_in_main(vertex.resource))return 40;
+        return d.indexed && written_in_main(d.indices)?41U:0U;
+    };
+    const auto written=inputs_written();
+    // 主緩衝還沒建立時沒有先前的寫入，各項檢查自然不成立：展開一樣放側邊緩衝，隨下一個主緩衝一起提交。
+    const unsigned refusal=!side_enabled?1U:!gs.stream_output.empty()?2U:main_gpu_writes_?3U:written?written:
+        (main_texture_writes_ && (samples_textures(d.stages[0]) || samples_textures(d.stages[2])))?5U:
+        (dump_shaders || (metal_gpu_profile() && !metal_gpu_profile_async()))?6U:0U;
+    const bool side=!refusal;
+    if(auto* trace=metal_pass_trace()){
+        unsigned marked=0,total=0;for(const unsigned stage:{0U,2U})for(const auto& constant:d.stages[stage].constants)if(constant){++total;if(metal_resource(constant).gpu_write_mark==submissions_+1)++marked;}
+        std::fprintf(trace,"G side=%u constants=%u marked=%u uav_writes=%llu\n",refusal,total,marked,static_cast<unsigned long long>(main_uav_writes_));
+    } // 診斷：0 表示展開進側邊緩衝，其餘為拒絕原因
+    // 側邊的擷取與展開 encoder 跨繪製沿用（見 side_capture_／side_compute_），由提交或其他側邊工作結束；主緩衝的照舊用完即結束。
+    if(side)++side_computes_;else begin_commands(true,"geometry");
     if(capture_vs){
-    auto pass=[MTLRenderPassDescriptor renderPassDescriptor];pass.renderTargetWidth=1;pass.renderTargetHeight=1;pass.defaultRasterSampleCount=1;pass.renderTargetArrayLength=1;
-    auto capture=[commands_ renderCommandEncoderWithDescriptor:pass];MetalEncoderScope capture_scope{capture};if(!capture)throw std::runtime_error("幾何 capture encoder 建立失敗");[capture setRenderPipelineState:p->capture];
+    const auto capture_encoder=[&](id<MTLCommandBuffer> buffer){
+        auto pass=[MTLRenderPassDescriptor renderPassDescriptor];pass.renderTargetWidth=1;pass.renderTargetHeight=1;pass.defaultRasterSampleCount=1;pass.renderTargetArrayLength=1;
+        id<MTLRenderCommandEncoder> encoder=[buffer renderCommandEncoderWithDescriptor:pass];if(!encoder)throw std::runtime_error("幾何 capture encoder 建立失敗");return encoder;
+    };
+    id<MTLRenderCommandEncoder> capture=nil;std::optional<MetalEncoderScope> capture_scope;
+    if(side){if(!side_capture_){side_capture_=capture_encoder(side_buffer(side_capture_commands_));metal_chain_wait(side_capture_);}capture=side_capture_;}
+    else{capture=capture_encoder(commands_);capture_scope.emplace(capture);}[capture setRenderPipelineState:p->capture];
     graphics_bind(capture,nil,d.stages[0],true);
     for(unsigned i=0;i<32;++i)if(slots[i]>=0){const auto& v=d.vertices[i];[capture setVertexBuffer:metal_resource(v.resource).buffer offset:v.offset atIndex:static_cast<NSUInteger>(slots[i])];graphics_pending_.push_back(v.resource);}
     for(const auto& b:shifted){const auto& v=d.vertices[b[1]];[capture setVertexBuffer:metal_resource(v.resource).buffer offset:std::uint64_t{v.offset}+b[2] atIndex:b[0]];}
     const std::array<std::uint32_t,2> capture_params{static_cast<std::uint32_t>(vertices),d.start_instance};
     [capture setVertexBuffer:inputs offset:0 atIndex:p->capture_buffer];[capture setVertexBytes:capture_params.data() length:sizeof(capture_params) atIndex:p->capture_params];
     if(d.indexed)[capture drawIndexedPrimitives:MTLPrimitiveTypePoint indexCount:d.count indexType:d.index_format==57?MTLIndexTypeUInt16:MTLIndexTypeUInt32 indexBuffer:indices indexBufferOffset:d.index_offset+std::uint64_t{d.start}*(d.index_format==57?2:4) instanceCount:d.instances baseVertex:d.base_vertex baseInstance:d.start_instance];
-    else [capture drawPrimitives:MTLPrimitiveTypePoint vertexStart:d.start vertexCount:d.count instanceCount:d.instances baseInstance:d.start_instance];capture_scope.end();
+    else [capture drawPrimitives:MTLPrimitiveTypePoint vertexStart:d.start vertexCount:d.count instanceCount:d.instances baseInstance:d.start_instance];if(capture_scope)capture_scope->end();
     }
-    auto compute=[commands_ computeCommandEncoder];MetalEncoderScope compute_scope{compute};[compute setComputePipelineState:p->expand];graphics_bind(nil,compute,d.stages[2],false);
+    id<MTLComputeCommandEncoder> compute=nil;std::optional<MetalEncoderScope> compute_scope;
+    if(side){if(!side_compute_){side_compute_=[side_buffer(side_commands_) computeCommandEncoder];if(!side_compute_)throw std::runtime_error("Metal command encoder 建立失敗");metal_chain_wait(side_compute_);}compute=side_compute_;}
+    else{compute=[commands_ computeCommandEncoder];compute_scope.emplace(compute);}
+    [compute setComputePipelineState:p->expand];graphics_bind(nil,compute,d.stages[2],false);
     const std::array<std::uint32_t,8> args{static_cast<std::uint32_t>(vertices),primitives,d.instances,d.start,d.index_offset,d.indexed?(d.index_format==57?2U:4U):0U,static_cast<std::uint32_t>(d.base_vertex),d.topology};
     [compute setBuffer:inputs offset:0 atIndex:p->input_buffer];[compute setBuffer:indices?indices:inputs offset:0 atIndex:p->index_buffer];[compute setBuffer:outputs offset:0 atIndex:p->output_buffer];[compute setBuffer:counts offset:0 atIndex:p->counts_buffer];[compute setBytes:args.data() length:sizeof(args) atIndex:p->params_buffer];
-    [compute dispatchThreads:MTLSizeMake(std::uint64_t{primitives}*d.instances,1,1) threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(64,p->expand.maxTotalThreadsPerThreadgroup),1,1)];compute_scope.end();
+    [compute dispatchThreads:MTLSizeMake(std::uint64_t{primitives}*d.instances,1,1) threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(64,p->expand.maxTotalThreadsPerThreadgroup),1,1)];if(compute_scope)compute_scope->end();
     if(!gs.stream_output.empty() && !graphics_stream_output(d,gs,outputs,primitives*d.instances,output_capacity,output_width)){
         flush(true);metal_stream_output(d,gs,static_cast<const std::uint8_t*>(outputs.contents),static_cast<const std::uint32_t*>(counts.contents),primitives*d.instances,output_capacity,output_width);
     }
-    return {p->draw,outputs,static_cast<unsigned>(output_vertices),output_width==1?MTLPrimitiveTypePoint:output_width==2?MTLPrimitiveTypeLine:MTLPrimitiveTypeTriangle};
+    return {p->draw,outputs,static_cast<unsigned>(output_vertices),output_width==1?MTLPrimitiveTypePoint:output_width==2?MTLPrimitiveTypeLine:MTLPrimitiveTypeTriangle,side};
 }}
 // GS 的 mesh 路徑（X64ARM_METAL_GEOMETRY_MESH=0 關閉）：GS 繪製（粒子等）改由 object／mesh 階段執行。VS 沒有輸出時不執行 VS；
 // VS 有輸出但沒有頂點緩衝輸入（只用 SV_VertexID／SV_InstanceID 讀資源）且不帶索引時，VS 以命名空間 x64vs 併入 mesh 函式，

@@ -1,4 +1,5 @@
 #pragma once
+#include "shared_file_lock.hpp"
 #include <array>
 #include <cstdint>
 #include <string>
@@ -87,7 +88,7 @@ private:
             j.descriptor=::open(path.c_str(),O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);
             if(j.descriptor<0){error_=8;return;}
         }
-        if(!j.depth){while(::flock(j.descriptor,LOCK_EX)<0){if(errno==EINTR)continue;error_=8;return;}}
+        if(!j.depth){if(!detail::lock_shared_file(j.descriptor,LOCK_EX)){error_=8;return;}}
         ++j.depth;locked_=true;
         struct stat info{};
         if(::fstat(j.descriptor,&info) || !S_ISREG(info.st_mode) || info.st_uid!=::geteuid() || (info.st_mode&077) || info.st_nlink!=1 || info.st_size<0 || info.st_size>64*1024*1024){error_=13;j.forget();return;}

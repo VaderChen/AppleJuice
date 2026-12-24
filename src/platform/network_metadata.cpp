@@ -138,12 +138,11 @@ bool ipv6_gateways(NetworkConfiguration& config){
     }
     return true;
 }
-bool dns(NetworkConfiguration& config,CFTypeRef value){
-    config.domain_name=string(field(value,kSCPropNetDNSDomainName));
+bool dns_servers(std::vector<std::vector<std::uint8_t>>& servers,CFTypeRef value){
     const auto data=field(value,kSCPropNetDNSServerAddresses);
     if(!data || CFGetTypeID(data)!=CFArrayGetTypeID())return false;
-    config.dns.clear();const auto array=static_cast<CFArrayRef>(data);
-    for(CFIndex i=0;i<std::min<CFIndex>(256,CFArrayGetCount(array));++i){
+    const auto array=static_cast<CFArrayRef>(data);
+    for(CFIndex i=0;i<std::min<CFIndex>(256,CFArrayGetCount(array)) && servers.size()<256;++i){
         auto name=string(CFArrayGetValueAtIndex(array,i));std::array<std::uint8_t,16> ip{};std::vector<std::uint8_t> bytes;
         if(::inet_pton(AF_INET,name.c_str(),ip.data())==1){bytes.resize(16);bytes[0]=2;std::copy_n(ip.begin(),4,bytes.begin()+4);}
         else {
@@ -152,7 +151,7 @@ bool dns(NetworkConfiguration& config,CFTypeRef value){
             if(::inet_pton(AF_INET6,name.c_str(),ip.data())!=1)continue;
             bytes.resize(28);bytes[0]=23;std::copy(ip.begin(),ip.end(),bytes.begin()+8);std::memcpy(bytes.data()+24,&scope,4);
         }
-        if(std::find(config.dns.begin(),config.dns.end(),bytes)==config.dns.end())config.dns.push_back(std::move(bytes));
+        if(std::find(servers.begin(),servers.end(),bytes)==servers.end())servers.push_back(std::move(bytes));
     }
     return true;
 }
@@ -177,6 +176,7 @@ void capture_interface_descriptions(NetworkConfiguration& config){
 bool capture_metadata(NetworkConfiguration& config,bool* dns_captured){
     startup_profile::Scope phase("network_startup","metadata",true);
     if(dns_captured)*dns_captured=false;
+    config.interface_dns.clear();
     std::array<char,256> host{};if(::gethostname(host.data(),host.size()-1))return false;
     config.host_name=host.data();
     const auto dot=config.host_name.find('.');if(dot!=config.host_name.npos){config.domain_name=config.host_name.substr(dot+1);config.host_name.resize(dot);}
@@ -201,7 +201,7 @@ bool capture_metadata(NetworkConfiguration& config,bool* dns_captured){
             for(CFIndex i=0;i<CFArrayGetCount(list);++i){
                 const auto link=string(CFArrayGetValueAtIndex(list,i));if(!link.ends_with("/Interface"))continue;
                 const auto prefix=link.substr(0,link.rfind('/')),state=std::string("State:")+prefix.substr(6);
-                for(const auto& key:{link,prefix+"/IPv4",state+"/IPv4",state+"/SMB",prefix+"/SMB"}){
+                for(const auto& key:{link,prefix+"/IPv4",state+"/IPv4",state+"/SMB",prefix+"/SMB",prefix+"/DNS",state+"/DNS"}){
                     Owned name(CFStringCreateWithCString(nullptr,key.c_str(),kCFStringEncodingUTF8));
                     if(name.value)CFArrayAppendValue(names,name.value);
                 }
@@ -212,7 +212,13 @@ bool capture_metadata(NetworkConfiguration& config,bool* dns_captured){
     Owned values(requested.value?SCDynamicStoreCopyMultiple(store,static_cast<CFArrayRef>(requested.value),nullptr):nullptr);
     const auto snapshot=static_cast<CFDictionaryRef>(values.value);
     Owned global_dns(copy(store,snapshot,"State:/Network/Global/DNS"));
-    if(global_dns.value){const auto captured=dns(config,global_dns.value);if(dns_captured)*dns_captured=captured;}
+    if(global_dns.value){
+        config.domain_name=string(field(global_dns.value,kSCPropNetDNSDomainName));
+        std::vector<std::vector<std::uint8_t>> servers;
+        const auto captured=dns_servers(servers,global_dns.value);
+        if(captured)config.dns=std::move(servers);
+        if(dns_captured)*dns_captured=captured;
+    }
     {startup_profile::Scope services("network_startup","service_settings",true);
     if(keys.value && CFArrayGetCount(static_cast<CFArrayRef>(keys.value))){const auto list=static_cast<CFArrayRef>(keys.value);
         Owned global(copy(store,snapshot,"Setup:/Network/Global/IPv4"));
@@ -223,6 +229,8 @@ bool capture_metadata(NetworkConfiguration& config,bool* dns_captured){
             const auto ids=static_cast<CFArrayRef>(order);
             for(CFIndex j=0;j<CFArrayGetCount(ids);++j)service_ranks.emplace(string(CFArrayGetValueAtIndex(ids,j)),j);
         }
+        struct DnsService {CFIndex rank;std::string prefix;std::uint32_t index;};
+        std::vector<DnsService> dns_services;
         for(CFIndex i=0;i<CFArrayGetCount(list);++i){
             const auto link_key=string(CFArrayGetValueAtIndex(list,i));if(!link_key.ends_with("/Interface"))continue;
             const auto prefix=link_key.substr(0,link_key.rfind('/')),id=prefix.substr(prefix.rfind('/')+1);
@@ -236,7 +244,9 @@ bool capture_metadata(NetworkConfiguration& config,bool* dns_captured){
             }
             const auto item=std::find_if(config.interfaces.begin(),config.interfaces.end(),[&](const auto& value){return value.name==device;});
             if(item==config.interfaces.end())continue;
-            if(const auto rank=service_ranks.find(id);rank!=service_ranks.end()){
+            const auto rank=service_ranks.find(id);
+            dns_services.push_back({rank==service_ranks.end()?std::numeric_limits<CFIndex>::max():rank->second,prefix,item->index});
+            if(rank!=service_ranks.end()){
                 const auto [pos,inserted]=interface_ranks.emplace(device,rank->second);
                 if(!inserted)pos->second=std::min(pos->second,rank->second);
             }
@@ -258,6 +268,18 @@ bool capture_metadata(NetworkConfiguration& config,bool* dns_captured){
                 config.scope_id.assign(reinterpret_cast<const char*>(CFDataGetBytePtr(scope)),static_cast<std::size_t>(CFDataGetLength(scope)));
                 if(const auto end=config.scope_id.find('\0');end!=config.scope_id.npos)config.scope_id.resize(end);
             }
+        }
+        // 一個介面可對應多個服務。依服務優先序合併，個別服務的手動 DNS 優先於動態設定。
+        std::stable_sort(dns_services.begin(),dns_services.end(),[](const auto& a,const auto& b){return a.rank<b.rank;});
+        for(const auto& service:dns_services){
+            const auto& prefix=service.prefix;
+            const auto state=std::string("State:")+prefix.substr(6);
+            Owned manual(copy(store,snapshot,prefix+"/DNS")),dynamic(copy(store,snapshot,state+"/DNS"));
+            if(!manual.value && !dynamic.value)continue;
+            auto& dns=config.interface_dns[service.index];
+            if(dns_servers(dns.servers,manual.value) || dns_servers(dns.servers,dynamic.value))dns.configured=true;
+            if(dns.suffix.empty())dns.suffix=string(field(manual.value,kSCPropNetDNSDomainName));
+            if(dns.suffix.empty())dns.suffix=string(field(dynamic.value,kSCPropNetDNSDomainName));
         }
         // macOS 標為 HiddenConfiguration 的服務（iPad／iPhone USB 等裝置的私有連結）不顯示給使用者，也不列入系統的網路介面清單；
         // 只有自行指定的連結本機位址、沒有路由器。照實回報成「已連線但沒有可用位址的網卡」時，等 DHCP 完成才連線的程式

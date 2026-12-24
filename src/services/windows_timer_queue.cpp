@@ -48,7 +48,7 @@ void WindowsServices::poll_timer_queues(GuestMemory& memory){
             else {timer.expired=true;timer.closing=true;}
             continue;
         }
-        if(registered_waits_.size()>=64){timer_workers_exhausted_=true;break;}
+        if(pool_workers_full()){timer_workers_exhausted_=true;break;}
         const auto worker=acquire_wait_worker(threads_.items.at(threads_.current).context,memory,std::max(UINT64_C(65536),runtime_.image.stack_size));
         if(!worker){timer_workers_exhausted_=true;break;}
         RegisteredWait work;work.callback=timer.callback;work.parameter=timer.parameter;work.worker=worker;

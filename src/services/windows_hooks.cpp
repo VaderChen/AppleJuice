@@ -113,7 +113,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_hooks(GuestState& state,Gue
         else if(!procedure)fail(1427);
         else if(!minimum || maximum>0x7fffffffU || (flags&~7U))fail(87);
         else if(identifier && (!thread || !threads_.items.contains(thread) || threads_.items.at(thread).status==ThreadStatus::Exited))fail(1444);
-        else if(pid!=process_id() && !(pid==0 && thread))fail(50); // 跨程序事件需由桌面共用通知服務傳遞。
+        else if((flags&4U) && pid!=process_id() && !(pid==0 && thread))fail(50); // 程序內掛勾不能把客體 DLL 注入其他程序。
+        else if(identifier && pid && pid!=process_id())fail(1444);
         else if((flags&4U) && (!module_image(arg(2)) || module_image(procedure,true)!=module_image(arg(2))))fail(1427);
         else if(gui_.event_hooks.size()>=4096)fail(8);
         else try{
@@ -124,7 +125,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_hooks(GuestState& state,Gue
                 memory.check(GuestAddress{path.buffer},path.length,Access::Read);
             }
             memory.check(GuestAddress{procedure},1,Access::Execute);result=gui_.next_object++;
-            gui_.event_hooks.emplace(result,GuiWinEventHook{procedure,threads_.current,thread,minimum,maximum,flags});
+            gui_.event_hooks.emplace(result,GuiWinEventHook{procedure,threads_.current,thread,minimum,maximum,flags,pid});
+            // 其他程序的事件由共用視窗表的狀態變更產生；先建立比對基準，既有視窗不補發通知。
+            if(pid!=process_id() && !thread){initialize_shared_windows();poll_window_events();}
         }catch(const MemoryFault&){fail(998);}
     }else if(symbol=="UnhookWinEvent"){
         const auto hook=gui_.event_hooks.find(arg(0));if(hook==gui_.event_hooks.end())fail(1404);else if(hook->second.owner!=threads_.current)fail(5);
@@ -141,6 +144,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_hooks(GuestState& state,Gue
             std::vector<std::uint64_t> immediate;
             for(const auto& [handle,hook]:gui_.event_hooks){
                 if(event<hook.minimum || event>hook.maximum || (hook.thread && hook.thread!=thread) ||
+                   (hook.process && hook.process!=process_id()) ||
                    (hook.flags&2U) || ((hook.flags&1U) && hook.owner==thread) ||
                    thread_desktop_object(hook.owner)!=thread_desktop_object(thread))continue;
                 if(hook.flags&4U)immediate.push_back(handle);

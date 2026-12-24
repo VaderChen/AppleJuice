@@ -29,17 +29,17 @@ struct FontSet {
     std::vector<unsigned> simulations;
 };
 struct FontBlob {
-    std::vector<std::uint8_t> bytes,reference;std::uint64_t key{},loader{},modified{};
+    NativeFontBytes bytes;std::vector<std::uint8_t> reference;std::uint64_t key{},loader{},modified{};
     std::shared_ptr<FontSet> fonts;std::u16string path;bool loaded{},native_export{};
     bool native_bytes_pending{};
-    const std::vector<std::uint8_t>& contents(){
+    const NativeFontData& contents(){
         if(native_bytes_pending){
             // 參考持有建立時的原生 face（含 variation／模擬），不重新依名稱查找。
             // 匯出失敗仍維持 pending，避免把空 bytes 當成成功的檔案快取。
-            auto generated=native_font_file(fonts->faces.at(0));
-            bytes=std::move(generated);native_bytes_pending=false;
+            bytes=native_font_file(fonts->faces.at(0));native_bytes_pending=false;
         }
-        return bytes;
+        static const NativeFontData none;
+        return bytes?*bytes:none;
     }
 };
 std::shared_ptr<FontBlob> native_font_blob(const NativeFontFace& face){
@@ -207,6 +207,41 @@ std::span<const WindowsServiceDescriptor> dwrite_service_descriptors(){
         for(const auto& type:interfaces)out.insert(out.end(),type.methods.begin(),type.methods.end());return out;}();
     return table;
 }
+// 可由協調者本地完成的字型方法：只讀字型資料與物件表、寫回參數緩衝區，或在程序 heap 建立／釋放物件，不啟動回呼。
+// 會呼叫客體介面（自訂 loader、sink、排版、列舉）的方法不列。最後一次釋放可能觸發自訂 loader 的 Release，只在沒有保留 loader、
+// 也不是會連帶釋放其他介面的物件時本地完成；有延後回呼待送時一律交回完整路徑先送出。
+bool WindowsServices::dwrite_local_eligible(const GuestState& state,std::string_view symbol) const {
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_LOCAL_DWRITE");return !value || std::string_view(value)!="0";}();
+    if(!enabled || x86_ || !dwrite_ || !runtime_.network.external_io)return false;
+    const auto& bridge=*dwrite_;
+    if(bridge.resuming || !bridge.deferred.empty())return false;
+    const auto dot=symbol.find('.');if(dot==std::string_view::npos)return false;
+    const auto owner=symbol.substr(0,dot),method=symbol.substr(dot+1);
+    static constexpr std::string_view face[]{"GetType","GetFiles","GetIndex","GetSimulations","IsSymbolFont","GetMetrics","GetMetrics1","GetGlyphCount",
+        "GetDesignGlyphMetrics","GetGdiCompatibleGlyphMetrics","GetGdiCompatibleMetrics","GetGlyphIndices","GetCaretMetrics","GetUnicodeRanges","IsMonospacedFont",
+        "GetDesignGlyphAdvances","GetGdiCompatibleGlyphAdvances","GetKerningPairAdjustments","HasKerningPairs","HasVerticalGlyphVariants","IsColorFont",
+        "GetColorPaletteCount","GetPaletteEntryCount","GetPaletteEntries","GetPanose","GetWeight","GetStretch","GetStyle","HasCharacter",
+        "GetRecommendedRenderingMode","GetRecommendedRenderingMode1","GetRecommendedRenderingMode2","GetRecommendedRenderingMode3","TryGetFontTable","ReleaseFontTable"};
+    const auto listed=[&](const auto& names){return std::find(std::begin(names),std::end(names),method)!=std::end(names);};
+    bool eligible=method=="AddRef";
+    if(owner=="FontFace")eligible=eligible || listed(face);
+    else if(owner=="FontFile"){
+        // 自訂 loader 的 GetLoader 要呼叫客體的 AddRef，直接走完整路徑，不先試一半再退回。
+        const auto object=bridge.objects.find(state.reg(Gpr::Rcx));
+        eligible=eligible || method=="GetReferenceKey" ||
+            (method=="GetLoader" && object!=bridge.objects.end() && object->second.blob && !object->second.blob->loader);
+    }
+    else if(owner=="Factory")eligible=eligible || method=="CreateGlyphRunAnalysis" || method=="CreateGlyphRunAnalysis2" || method=="CreateGlyphRunAnalysis3";
+    else if(owner=="GlyphRunAnalysis")eligible=eligible || method=="GetAlphaTextureBounds" || method=="CreateAlphaTexture" || method=="GetAlphaBlendParams";
+    if(method=="Release"){
+        const auto object=bridge.objects.find(state.reg(Gpr::Rcx));if(object==bridge.objects.end())return false;
+        const auto& value=object->second;
+        eligible=value.references>1 || (bridge.retained_loaders.empty() && value.listeners.empty() && value.retained.empty() && value.file_loaders.empty() &&
+            value.collection_loaders.empty() && !value.target_dc && !value.target_bitmap);
+    }
+    if(!eligible)return false;
+    return std::none_of(bridge.files.begin(),bridge.files.end(),[](const auto& file){return file.second.expired();}) || bridge.retained_loaders.empty();
+}
 std::optional<std::uint32_t> WindowsServices::invoke_dwrite(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;
     const auto bits=static_cast<std::uint8_t>(x86_?32:64);const auto unit=x86_?4U:8U;
@@ -365,7 +400,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_dwrite(GuestState& state,Gu
             case FontOperationStep::Size:{
                 if(failed)return end_operation(resuming,static_cast<std::uint32_t>(operation.result));
                 const auto size=memory.load(GuestAddress{scratch+8},64);if(size>native_font_file_limit)return end_operation(resuming,0x8007000eU);
-                std::size_t used=static_cast<std::size_t>(size);for(const auto& [key,file]:bridge.files){(void)key;if(const auto data=file.lock())used+=data->bytes.size();}
+                std::size_t used=static_cast<std::size_t>(size);for(const auto& [key,file]:bridge.files){(void)key;if(const auto data=file.lock();data && data->bytes)used+=data->bytes->size();}
                 if(used>native_font_collection_limit)return end_operation(resuming,0x8007000eU);
                 put(scratch+16,0);put(scratch+24,0);
                 return next_operation(resuming,FontOperationStep::Fragment,operation.stream,3,{scratch+16,0,size,scratch+24},12);
@@ -376,9 +411,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_dwrite(GuestState& state,Gu
                 operation.fragment=memory.load(GuestAddress{scratch+24},bits);operation.fragment_open=true;
                 if(size && !data)return end_operation(resuming,pointer_error);
                 std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));if(size)memory.read(GuestAddress{data},bytes);
-                auto fonts=std::make_shared<FontSet>();fonts->faces=native_load_font_faces(bytes);
+                operation.blob->bytes=shared_font_bytes(std::move(bytes));
+                auto fonts=std::make_shared<FontSet>();fonts->faces=native_load_font_faces(operation.blob->bytes);
                 std::set<std::u16string> families;for(const auto& face:fonts->faces)families.insert(face.family);fonts->families.assign(families.begin(),families.end());
-                operation.blob->bytes=std::move(bytes);operation.blob->fonts=std::move(fonts);operation.blob->loaded=true;
+                operation.blob->fonts=std::move(fonts);operation.blob->loaded=true;
                 operation.fragment_open=false;return next_operation(resuming,FontOperationStep::ReleaseFragment,operation.stream,4,{operation.fragment});
             }
             case FontOperationStep::ReleaseFragment:{const auto stream=std::exchange(operation.stream,0);return next_operation(resuming,FontOperationStep::ReleaseStream,stream,2);}
@@ -521,7 +557,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_dwrite(GuestState& state,Gu
                    cached!=bridge.exported_fonts.end() && !filesystem_.information(cached->second.key).error){
                     data->path=cached->second.path;data->modified=cached->second.modified;
                 }else{
-                    const auto published=publish_font_file(data->contents());if(published.error)return finish(0x80070000U|published.error);
+                    (void)data->contents();const auto published=publish_font_file(data->bytes);if(published.error)return finish(0x80070000U|published.error);
                     data->path=utf8_to_utf16(published.key);std::replace(data->path.begin(),data->path.end(),u'/',u'\\');data->modified=published.metadata.modified;
                     if(native)bridge.exported_fonts.insert_or_assign(native.get(),DWriteState::ExportedFont{native,published.key,data->path,data->modified});
                 }
@@ -613,7 +649,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_dwrite(GuestState& state,Gu
                 const auto path=utf16_to_utf8(read_utf16(memory,GuestAddress{arg(1)},32768));const auto metadata=filesystem_.information(path);
                 if(metadata.error)return finish(0x80070000U|metadata.error);if(metadata.metadata.attributes&16)return finish(invalid);if(metadata.metadata.size>native_font_file_limit)return finish(0x8007000eU);
                 const auto source=read_font_file(filesystem_,path);if(source.error)return finish(0x80070000U|source.error);
-                auto data=std::make_shared<FontBlob>();data->bytes=*source.bytes;data->fonts=std::make_shared<FontSet>();data->fonts->faces=native_load_font_faces(data->bytes);data->loaded=true;data->key=bridge.next_file++;
+                auto data=std::make_shared<FontBlob>();data->bytes=native_font_bytes(source.bytes);data->fonts=std::make_shared<FontSet>();data->fonts->faces=native_load_font_faces(data->bytes);data->loaded=true;data->key=bridge.next_file++;
                 data->path=utf8_to_utf16(source.key);std::replace(data->path.begin(),data->path.end(),u'/',u'\\');
                 data->modified=arg(2)?memory.load(GuestAddress{arg(2)},64):metadata.metadata.modified;
                 std::set<std::u16string> families;for(const auto& face:data->fonts->faces)families.insert(face.family);data->fonts->families.assign(families.begin(),families.end());

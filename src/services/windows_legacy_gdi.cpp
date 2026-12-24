@@ -13,6 +13,7 @@
 #include "vidpn_ownership.hpp"
 #include "monotonic_clock.hpp"
 #include "windows_wmf.hpp"
+#include "windows_runtime_catalog.hpp"
 #include "service_callback_task.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/kmt_command_context.hpp"
@@ -153,15 +154,16 @@ std::uint64_t WindowsServices::nested_service(GuestState& state,GuestMemory& mem
 // 引數數目在執行期才決定的轉接（例如 ntdll 的 Rtl→Win32 表格轉接）共用同一個宿主端框架。
 std::uint64_t WindowsServices::nested_service(GuestState& state,GuestMemory& memory,std::string_view family,std::string_view symbol,std::span<const std::uint64_t> arguments){
     // 經正式服務入口呼叫，固定 kernel32 表與延伸 descriptor 表共用相同分派、ABI 與追蹤。
-    static const auto index=[]{std::map<std::pair<std::string_view,std::string_view>,const WindowsServiceDescriptor*> out;for(const auto& d:runtime_service_descriptors())out.try_emplace({d.family,d.symbol},&d);return out;}();
     // GdiFlush 的公開入口解析為客體批次常式（X64ARM_GUEST_GDI_BATCH），不是宿主服務入口，不能在此框架執行；
     // 巢狀呼叫者（緩衝繪製取位元、GDI+ 圖形結束）需要的是宿主端完成呼叫執行緒的批次表面，直接沿用同一實作。
     if(family=="gdi32.dll" && symbol=="GdiFlush"){
         if(arguments.size())throw HostCallFault("巢狀服務參數形式不符");
         return flush_gdi_batch(memory)?1U:0U;
     }
-    if(const auto found=index.find({family,symbol});found!=index.end()){
-        const auto& descriptor=*found->second;
+    // 沿用啟動時已建立的服務目錄（同樣以首筆為準），不為巢狀呼叫另存一份約 4 MiB 的索引。
+    const auto& catalog=runtime_catalog();
+    if(const auto found=catalog.find(family,symbol);found!=catalog.table.size()){
+        const auto& descriptor=catalog.table[found];
         // narrow 參數只截取低 32 位、caller cleanup 只影響返回後的堆疊；兩者不改變此框架的參數位置。
         if(descriptor.arguments!=arguments.size() || descriptor.wide_arguments || descriptor.aggregate_arguments)throw HostCallFault("巢狀服務參數形式不符");
     }
@@ -185,6 +187,13 @@ std::uint64_t WindowsServices::nested_service(GuestState& state,GuestMemory& mem
     // 協調者本地模式持獨占映射鎖：不走完整入口的前後處理（等待圖形命令串流、I/O 與關機輪詢），也不等 HeapLock，直接分派同一服務。
     // LastError 由外層本地流程以 last_error_ 同步。
     if(local_plain_service_ && !runtime_.heap_locks.empty())throw LocalServiceRefused{};
+    // 同程序另一條執行緒的登錄交易還沒發布（它的 C++ 框架在外層）：這個呼叫在此等不到交易完成，交回最外層入口等待後重做。
+    // 外層服務開始後不會有新的交易占用門閂（其他執行緒的登錄呼叫都會延後），所以只可能發生在第一個相依的巢狀呼叫。
+    if(registry_io_busy_ && threads_.current!=registry_io_owner_ && registry_dependent_call(family,symbol)){
+        if(local_plain_service_)throw LocalServiceRefused{};
+        if(registry_retry_scopes_)throw RegistryIoDeferred{};
+    }
+    nested_service_entry_=!local_plain_service_;
     if((local_plain_service_?invoke_service(local,memory):invoke(local,memory)) || local.rip.value!=sentinel)
         throw HostCallFault("巢狀服務需要客體回呼，不能在宿主端完成");
     return x86_?local.reg(Gpr::Rax)&UINT32_MAX:local.reg(Gpr::Rax);

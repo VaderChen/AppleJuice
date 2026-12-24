@@ -118,6 +118,14 @@ unsigned WindowsServices::pool_work_runnable() const {
     }
     return count;
 }
+// 執行緒池名額（64 條）是否用完，供工作項目、計時器與各家族通知回呼共用。尚未就緒的 RegisterWaitForSingleObject 登錄只是
+// 等待，不占名額：Chromium 的瀏覽器程序常駐六十多筆，計入時登錄會失敗（之後的通知永遠收不到），其他回呼也全部停擺。
+bool WindowsServices::pool_workers_full() const {
+    constexpr std::size_t limit=64;
+    if(registered_waits_.size()<limit)return false;
+    return static_cast<std::size_t>(std::count_if(registered_waits_.begin(),registered_waits_.end(),[](const auto& entry){
+        const auto& wait=entry.second;return !wait.target || wait.ready || wait.active;}))>=limit;
+}
 // 是否有可重用的閒置工作執行緒（acquire_wait_worker 不必建立新執行緒）。
 bool WindowsServices::idle_wait_worker_available(std::uint64_t stack) const {
     return std::any_of(wait_workers_.begin(),wait_workers_.end(),[&](const auto& entry){
@@ -127,14 +135,14 @@ bool WindowsServices::idle_wait_worker_available(std::uint64_t stack) const {
 }
 void WindowsServices::start_pending_work_items(const GuestState& state,GuestMemory& memory){
     const auto limit=std::max(1U,runtime_.processor_count);
-    while(!pending_work_items_.empty() && registered_waits_.size()<64 && pool_work_runnable()<limit){
+    while(!pending_work_items_.empty() && !pool_workers_full() && pool_work_runnable()<limit){
         auto callback=std::move(pending_work_items_.front());pending_work_items_.pop_front();
         if(queue_pool_callback(state,memory,callback)){pending_work_items_.push_front(std::move(callback));break;}
     }
 }
 std::uint32_t WindowsServices::queue_pool_callback(const GuestState& state,GuestMemory& memory,GuestCallback callback){
     // 與 QueueUserWorkItem 相同的一次性工作項目；以 callback_batch 傳遞完整參數，完成後由 resume_registered_wait 釋放。
-    if(registered_waits_.size()>=64)return 8;
+    if(pool_workers_full())return 8;
     const auto worker=acquire_wait_worker(state,memory,std::max(UINT64_C(65536),runtime_.image.stack_size));if(!worker)return last_error_?last_error_:8;
     const auto handle=next_registered_wait_++;RegisteredWait wait;wait.callback_batch.push_back(std::move(callback));wait.worker=worker;
     wait.armed=false;wait.ready=true;wait.closing=true;wait.work_item=true;registered_waits_.emplace(handle,std::move(wait));wait_workers_[worker]=handle;
@@ -166,7 +174,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_registered_wait(GuestState&
         // FINAL FANTASY XIII 每秒排入約 800 個工作項目；原本同時開 64 條執行緒在 2 個 vCPU 上以 Sleep(0) 互相讓出（15 分鐘 1.99 億次），
         // 超過 64 個時 QueueUserWorkItem 還會失敗。
         if(pool_work_queue_enabled()){
-            if(!pending_work_items_.empty() || registered_waits_.size()>=64 || pool_work_runnable()>=std::max(1U,runtime_.processor_count)){
+            if(!pending_work_items_.empty() || pool_workers_full() || pool_work_runnable()>=std::max(1U,runtime_.processor_count)){
                 pending_work_items_.push_back({arg(0),{arg(1)}});return finish(1);
             }
             if(const auto error=queue_pool_callback(state,memory,{arg(0),{arg(1)}})){
@@ -188,7 +196,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_registered_wait(GuestState&
         if(object!=runtime_.wait_objects.end() && (object->second.kind==WaitObject::Kind::Mutex || !(object->second.access&0x100000)))return finish(0,87);
         if(thread_id(a(1)) && !(thread_access(a(1))&0x100000))return finish(0,5);
         if(!ex)memory.check(GuestAddress{arg(0)},x86_?4:8,Access::Write);memory.check(GuestAddress{a(2)},1,Access::Execute);
-        if(registered_waits_.size()>=64)return finish(0,8);
+        // 登錄數量沒有上限（與 Windows 相同，等待執行緒依登錄數追加）：等待中的登錄不占執行緒池名額，見 pool_workers_full。
         const auto worker=acquire_wait_worker(state,memory,65536);if(!worker)return finish(0,last_error_);
         const auto handle=next_registered_wait_++;RegisteredWait wait;wait.target=a(1);wait.callback=a(2);wait.parameter=a(3);wait.worker=worker;
         const auto milliseconds=static_cast<std::uint32_t>(a(4));wait.flags=static_cast<std::uint32_t>(a(5));

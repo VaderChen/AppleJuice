@@ -112,6 +112,48 @@ x64arm_hlslcc_patch(toMetalInstruction.cpp
             bcatcstr(glsl, ")");
     }
     AddAssignPrologue(numParenthesis);]=])
+# SRV 的連續結構欄位只檢查一次索引。元素尾端逐字檢查，未綁定的資源不會被解參照。
+# 依目的遮罩和實際來源 swizzle 決定第一個字。重排、重複、非連續、窄型別以及
+# UAV 和群組共享記憶體沿用上方各分量的處理。
+x64arm_hlslcc_patch(toMetalInstruction.cpp
+  [=[    if (srcOffType == SVT_INT || srcOffType == SVT_INT16 || srcOffType == SVT_INT12)
+        srcOffFlag = TO_FLAG_INTEGER;
+
+    psContext->AddIndentation();
+    AddAssignToDest(psDest, destDataType, destCount, psInst->ui32PreciseMask, numParenthesis);]=]
+  [=[    if (srcOffType == SVT_INT || srcOffType == SVT_INT16 || srcOffType == SVT_INT12)
+        srcOffFlag = TO_FLAG_INTEGER;
+
+    psContext->AddIndentation();
+    AddAssignToDest(psDest, destDataType, destCount, psInst->ui32PreciseMask, numParenthesis);
+    if (psSrcAddr && psSrc->eType == OPERAND_TYPE_RESOURCE && destCount >= 2 && destCount <= 4 &&
+        (destDataType == SVT_FLOAT || destDataType == SVT_UINT || destDataType == SVT_INT))
+    {
+        unsigned first = 0, count = 0;
+        for (unsigned lane = 0; lane < 4; ++lane)
+        {
+            if (!(destMask & (1u << lane))) continue;
+            const unsigned word = psSrc->eSelMode == OPERAND_4_COMPONENT_SWIZZLE_MODE ? psSrc->aui32Swizzle[lane] : lane;
+            if (!count) first = word;
+            if (word >= 4 || word != first + count) break;
+            ++count;
+        }
+        if (count == destCount)
+        {
+            if (destDataType != SVT_UINT)
+                bformata(glsl, "as_type<%s>(", GetConstructorForTypeMetal(destDataType, destCount));
+            bformata(glsl, "x64arm_structured_read<%u>(", destCount);
+            glsl << TranslateOperand(psSrc, TO_FLAG_NAME_ONLY);
+            bformata(glsl, ", x64arm_buffer_views[%u], uint(", psSrc->ui32RegisterNumber);
+            glsl << TranslateOperand(psSrcAddr, TO_FLAG_UNSIGNED_INTEGER | TO_FLAG_INTEGER, OPERAND_4_COMPONENT_MASK_X);
+            bcatcstr(glsl, "), (uint(");
+            glsl << TranslateOperand(psSrcByteOff, srcOffFlag, OPERAND_4_COMPONENT_MASK_X);
+            bformata(glsl, ") >> 2u) + %uu)", first);
+            if (destDataType != SVT_UINT) bcatcstr(glsl, ")");
+            AddAssignPrologue(numParenthesis);
+            return;
+        }
+    }]=])
 # 原子操作：比較交換越界時舊值為 0；其他操作越界時不執行，舊值為 0。
 x64arm_hlslcc_patch(toMetalInstruction.cpp
   [=[    if (compare)

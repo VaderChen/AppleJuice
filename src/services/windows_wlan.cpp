@@ -104,7 +104,7 @@ void WindowsServices::poll_wlan(GuestMemory& memory){
     }
     for(auto& [handle,c]:bridge.clients){
         (void)handle;if(c.work && !registered_waits_.contains(c.work))c.work=0;
-        if(c.work || c.pending.empty() || !c.sources || c.cancelling_thread || registered_waits_.size()>=64)continue;
+        if(c.work || c.pending.empty() || !c.sources || c.cancelling_thread || pool_workers_full())continue;
         const auto& n=c.pending.front();const auto unit=x86_?4U:8U,header=x86_?32U:40U;
         const auto worker=acquire_wait_worker(threads_.items.at(threads_.current).context,memory,std::max(UINT64_C(65536),runtime_.image.stack_size));if(!worker)continue;
         const auto allocation=allocate_heap(memory,header+n.data.size());if(!allocation)continue;

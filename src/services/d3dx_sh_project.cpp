@@ -140,15 +140,15 @@ std::optional<ShCubeCoefficients> sh_project_cube_metal(NativeGraphics& native,
     auto project=std::make_shared<GraphicsStage>();
     project->shader=shaders[0];
     project->constants[0]=constants;
-    project->resources[0]=GraphicsView{cube,desc.format,0,1,0,6};
-    project->resources[0].dimension=5;
+    project->resources.edit(0)=GraphicsView{cube,desc.format,0,1,0,6};
+    project->resources.edit(0).dimension=5;
     project->unordered[0]=GraphicsView{partial};
     native.graphics_dispatch_shared(project,{tiles_x,tiles_y,6});
 
     auto reduce=std::make_shared<GraphicsStage>();
     reduce->shader=shaders[1];
     reduce->constants[0]=constants;
-    reduce->resources[0]=GraphicsView{partial};
+    reduce->resources.edit(0)=GraphicsView{partial};
     reduce->unordered[0]=GraphicsView{output};
     native.graphics_dispatch_shared(reduce,{count,1,1});
     const auto bytes=native.graphics_read(GraphicsView{output});

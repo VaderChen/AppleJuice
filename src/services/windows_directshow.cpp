@@ -2,7 +2,7 @@
 // - 濾鏡圖是宿主物件，一個客體配置區塊內依序放 IGraphBuilder（IFilterGraph2）、IMediaControl、IMediaEventEx、IMediaSeeking、
 //   IBasicAudio、IMediaPosition 六個介面指標；各介面共用同一個參考計數。
 // - RenderFile：檔案以 MCI／VFW 共用的預覽解碼器開啟（ASF／WMA／WMV、MPEG／MP3、MP4、AVI）或 RIFF WAVE，音訊解碼成 PCM 後交給共用音訊輸出；
-//   視訊串流目前不轉譯（回報 VFW_S_VIDEO_NOT_RENDERED）。圖中加入來源濾鏡與音訊轉譯濾鏡兩個宿主濾鏡，EnumFilters／FindFilterByName 可列出。
+//   視訊交給 MCI 裝置，圖中已有的 DMO 包裝濾鏡優先承接相容的音訊與視訊串流。
 // - 播放到結尾或停止位置時排入 EC_COMPLETE：事件 handle 設為有信號，SetNotifyWindow 指定的視窗收到通知訊息（lParam＝lInstanceData）。
 // - 客體自己實作的濾鏡可以 AddFilter／RemoveFilter（呼叫其 JoinFilterGraph、AddRef／Release），但沒有 pin 連接模型：Connect／Render(pin) 回 VFW_E_CANNOT_CONNECT／VFW_E_CANNOT_RENDER。
 // - 時間格式只支援 TIME_FORMAT_MEDIA_TIME（100 ns）；IMediaPosition 以秒為單位的 REFTIME。
@@ -12,6 +12,7 @@
 #include "x64arm/unicode.hpp"
 #include "x64arm/windows_paths.hpp"
 #include "x64arm/audio.hpp"
+#include "x64arm/media_surface.hpp"
 #include "mp4_preview.hpp"
 #include "mpeg_preview.hpp"
 #include "avi_preview.hpp"
@@ -34,6 +35,31 @@ using quartz::clsid_filter_graph_no_thread;
 using quartz::clsid_async_reader;
 using quartz::clsid_dsound_render;
 using quartz::clsid_audio_render;
+using quartz::clsid_video_mixing_renderer9;
+constexpr auto iid_vmr_config=make_guid(0x5a804648,0x4f66,0x4867,{0x9c,0x43,0x4f,0x5c,0x82,0x2c,0xf1,0xb8});
+constexpr auto iid_vmr_windowless=make_guid(0x8f537d09,0xf85e,0x4414,{0xb2,0x3b,0x50,0x2e,0x54,0xc7,0x99,0x27});
+constexpr auto iid_vmr_aspect=make_guid(0x00d96c29,0xbbde,0x4efc,{0x99,0x01,0xbb,0x50,0x36,0x39,0x21,0x46});
+constexpr auto iid_vmr_notify=make_guid(0xdca3f5df,0xbb3a,0x4d03,{0xbd,0x81,0x84,0x61,0x4b,0xfb,0xfa,0x0c});
+constexpr auto iid_vmr_presenter=make_guid(0x69188c61,0x12a3,0x40f0,{0x8f,0xfc,0x34,0x2e,0x7b,0x43,0x3f,0xd7});
+constexpr std::array<std::string_view,4> vmr_families{
+    "internal-dshow-vmr9-config","internal-dshow-vmr9-windowless","internal-dshow-vmr9-aspect","internal-dshow-vmr9-notify"};
+struct Renderer9 {
+    std::uint32_t mode{1},streams{},prefs{},aspect{},border{};
+    std::uint64_t window{};
+    std::optional<GuiRect> source,target;
+    std::uint64_t user{},allocator{},presenter{},device{},monitor{};
+    std::uint32_t buffers{},next{};
+    bool presenting{},advising{};
+};
+using qasf::clsid_dmo_wrapper;
+constexpr auto iid_dmo_wrapper=make_guid(0x52d6f586,0x9f0f,0x4824,{0x8f,0xc8,0xe3,0x2c,0xa0,0x49,0x30,0xc2});
+constexpr auto wmv_decoder=make_guid(0x82d353df,0x90bd,0x4382,{0x8b,0xc2,0x3f,0x61,0x92,0xb7,0x6e,0x34});
+constexpr auto wma_decoder=make_guid(0x2eeb4adf,0x4578,0x4d10,{0xbc,0xa7,0xbb,0x95,0x5f,0x56,0x32,0x0a});
+constexpr auto video_decoder_category=make_guid(0x4a69b442,0x28be,0x4991,{0x96,0x9c,0xb5,0x00,0xad,0xf5,0xd8,0xa8});
+constexpr auto audio_decoder_category=make_guid(0x57f2db8b,0xe6bb,0x4513,{0x9d,0x43,0xdc,0xd2,0xa6,0x59,0x31,0x25});
+constexpr std::array<std::uint32_t,4> wmv_formats{0x31564d57,0x32564d57,0x33564d57,0x31435657};
+constexpr std::array<std::uint16_t,5> wma_formats{0x160,0x161,0x162,0x163,0x0a};
+enum class DecoderKind {None,WindowsVideo,WindowsAudio};
 constexpr std::array<std::uint8_t,8> quartz_tail{0xb0,0x3a,0x00,0x20,0xaf,0x0b,0xa7,0x70};
 constexpr Guid quartz_iid(std::uint32_t a){return make_guid(a,0x0ad4,0x11ce,quartz_tail);}
 constexpr Guid iid_unknown=make_guid(0,0,0,{0xc0,0,0,0,0,0,0,0x46}),iid_dispatch=make_guid(0x00020400,0,0,{0xc0,0,0,0,0,0,0,0x46}),
@@ -61,8 +87,10 @@ constexpr std::array<std::string_view,graph_interfaces> graph_families{"internal
     "internal-dshow-seeking","internal-dshow-audio","internal-dshow-position","internal-dshow-videowindow","internal-dshow-basicvideo"};
 }
 
-// 濾鏡：宿主建立的來源或音訊轉譯濾鏡（[IBaseFilter][IBasicAudio][IAMDirectSound] 三個介面指標）。
+// 第一個介面固定是 IBaseFilter，後面的介面依濾鏡種類配置。
 struct DirectShowFilter {
+    std::unique_ptr<Renderer9> renderer;
+    DecoderKind decoder{DecoderKind::None};
     Guid clsid{};std::uint32_t references{1};std::uint64_t graph{};std::u16string name;std::uint32_t state{};
     long volume{},balance{};
     std::uint64_t focus_window{};bool focus_mixing{}; // IAMDirectSound::SetFocusWindow
@@ -72,6 +100,8 @@ struct DirectShowGraph {
     std::vector<std::uint64_t> filters;          // IBaseFilter 指標（宿主或客體濾鏡），圖持有一個參考。
     std::vector<std::u16string> names;
     std::u16string file;std::uint64_t stream_source{}; // 已轉譯串流的來源濾鏡（RenderFile 建立的非同步讀取器）。
+    std::uint64_t video_filter{},audio_filter{}; // 實際參與解碼的 DMO，隨來源一同解除。
+    std::uint64_t video_renderer{};
     std::shared_ptr<audio::Buffer> buffer;std::unique_ptr<audio::Output> output;
     std::uint64_t frames{};unsigned rate{};       // 解碼後的音訊長度（frame）與取樣率。
     std::uint64_t duration{};                    // 100 ns。
@@ -82,6 +112,7 @@ struct DirectShowGraph {
     std::uint64_t notify_window{},notify_message{},notify_instance{};std::uint32_t notify_flags{};
     std::deque<std::array<std::uint64_t,3>> events;std::uint64_t event_handle{},completion_handle{};
     bool completed{};
+    std::uint32_t completion_code{ec_complete};
     // 視訊：以內部 MCI 影片裝置播放（共用解碼、時間軸、聲音與自動繪製）。IVideoWindow 的擁有者視窗與位置對應到裝置的繪製視窗與目的矩形；
     // 沒有擁有者時於第一次執行建立頂層視窗。
     std::uint32_t video{};unsigned video_width{},video_height{};std::uint64_t frame_time{};
@@ -99,7 +130,7 @@ struct DirectShowState {
     std::map<std::uint64_t,DirectShowEnum> enums;
     std::map<std::uint64_t,std::pair<Guid,std::uint32_t>> factories;
     std::map<std::string,std::uint64_t> vtables;
-    std::uint32_t server_locks{};
+    std::uint32_t server_locks{},qasf_locks{};
     std::uint64_t video_class{};  // 已登錄「VideoRenderer」視窗類別的 atom
 };
 
@@ -107,6 +138,9 @@ std::span<const WindowsServiceDescriptor> directshow_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"quartz.dll","AMGetErrorTextA",3,0,0,5},{"quartz.dll","AMGetErrorTextW",3,0,0,5},
         {"quartz.dll","DllGetClassObject",3},{"quartz.dll","DllCanUnloadNow",0},
+        {"qasf.dll","DllGetClassObject",3},{"qasf.dll","DllCanUnloadNow",0},
+        {"internal-dshow-dmo","QueryInterface",3},{"internal-dshow-dmo","AddRef",1},{"internal-dshow-dmo","Release",1},
+        {"internal-dshow-dmo","Init",3},
         {"internal-dshow-graph","QueryInterface",3},{"internal-dshow-graph","AddRef",1},{"internal-dshow-graph","Release",1},
         {"internal-dshow-graph","AddFilter",3},{"internal-dshow-graph","RemoveFilter",2},{"internal-dshow-graph","EnumFilters",2},
         {"internal-dshow-graph","FindFilterByName",3},{"internal-dshow-graph","ConnectDirect",4},{"internal-dshow-graph","Reconnect",2},
@@ -185,6 +219,47 @@ std::span<const WindowsServiceDescriptor> directshow_service_descriptors(){
         {"internal-dshow-filter-amds","GetSecondaryBufferInterface",2},{"internal-dshow-filter-amds","ReleaseDirectSoundInterface",2},
         {"internal-dshow-filter-amds","ReleasePrimaryBufferInterface",2},{"internal-dshow-filter-amds","ReleaseSecondaryBufferInterface",2},
         {"internal-dshow-filter-amds","SetFocusWindow",3},{"internal-dshow-filter-amds","GetFocusWindow",3},
+        {"internal-dshow-vmr9-config","QueryInterface",3},
+        {"internal-dshow-vmr9-config","AddRef",1},
+        {"internal-dshow-vmr9-config","Release",1},
+        {"internal-dshow-vmr9-config","SetImageCompositor",2},
+        {"internal-dshow-vmr9-config","SetNumberOfStreams",2},
+        {"internal-dshow-vmr9-config","GetNumberOfStreams",2},
+        {"internal-dshow-vmr9-config","SetRenderingPrefs",2},
+        {"internal-dshow-vmr9-config","GetRenderingPrefs",2},
+        {"internal-dshow-vmr9-config","SetRenderingMode",2},
+        {"internal-dshow-vmr9-config","GetRenderingMode",2},
+        {"internal-dshow-vmr9-windowless","QueryInterface",3},
+        {"internal-dshow-vmr9-windowless","AddRef",1},
+        {"internal-dshow-vmr9-windowless","Release",1},
+        {"internal-dshow-vmr9-windowless","GetNativeVideoSize",5},
+        {"internal-dshow-vmr9-windowless","GetMinIdealVideoSize",3},
+        {"internal-dshow-vmr9-windowless","GetMaxIdealVideoSize",3},
+        {"internal-dshow-vmr9-windowless","SetVideoPosition",3},
+        {"internal-dshow-vmr9-windowless","GetVideoPosition",3},
+        {"internal-dshow-vmr9-windowless","GetAspectRatioMode",2},
+        {"internal-dshow-vmr9-windowless","SetAspectRatioMode",2},
+        {"internal-dshow-vmr9-windowless","SetVideoClippingWindow",2},
+        {"internal-dshow-vmr9-windowless","RepaintVideo",3},
+        {"internal-dshow-vmr9-windowless","DisplayModeChanged",1},
+        {"internal-dshow-vmr9-windowless","GetCurrentImage",2},
+        {"internal-dshow-vmr9-windowless","SetBorderColor",2},
+        {"internal-dshow-vmr9-windowless","GetBorderColor",2},
+        {"internal-dshow-vmr9-aspect","QueryInterface",3},
+        {"internal-dshow-vmr9-aspect","AddRef",1},
+        {"internal-dshow-vmr9-aspect","Release",1},
+        {"internal-dshow-vmr9-aspect","GetAspectRatioMode",2},
+        {"internal-dshow-vmr9-aspect","SetAspectRatioMode",2},
+        {"internal-dshow-vmr9-notify","QueryInterface",3},
+        {"internal-dshow-vmr9-notify","AddRef",1},
+        {"internal-dshow-vmr9-notify","Release",1},
+        {"internal-dshow-vmr9-notify","AdviseSurfaceAllocator",3},
+        {"internal-dshow-vmr9-notify","SetD3DDevice",3},
+        {"internal-dshow-vmr9-notify","ChangeD3DDevice",3},
+        {"internal-dshow-vmr9-notify","AllocateSurfaceHelper",4},
+        {"internal-dshow-vmr9-notify","NotifyEvent",4},
+        // 第一個參數是濾鏡圖指標，只有第二個參數（裝置的呈現序號）固定為 DWORD。
+        {"internal-dshow-render","PresentVideo",2,0,0,2},
         {"internal-dshow-enum","QueryInterface",3},{"internal-dshow-enum","AddRef",1},{"internal-dshow-enum","Release",1},
         {"internal-dshow-enum","Next",4},{"internal-dshow-enum","Skip",2},{"internal-dshow-enum","Reset",1},{"internal-dshow-enum","Clone",2},
         {"internal-dshow-factory","QueryInterface",3},{"internal-dshow-factory","AddRef",1},{"internal-dshow-factory","Release",1},
@@ -193,8 +268,23 @@ std::span<const WindowsServiceDescriptor> directshow_service_descriptors(){
 }
 
 namespace {
-bool directshow_class(const Guid& clsid){
-    return std::ranges::any_of(quartz::classes,[&](const auto& entry){return entry.id==clsid;});
+bool directshow_class(const Guid& clsid,std::string_view server){
+    const auto matches=[&](const auto& entry){return entry.id==clsid;};
+    return server=="qasf.dll"?std::ranges::any_of(qasf::classes,matches):std::ranges::any_of(quartz::classes,matches);
+}
+std::uint64_t filter_interface(const DirectShowFilter& filter,const Guid& iid,std::uint64_t object,unsigned unit){
+    const auto& clsid=filter.clsid;
+    if(iid==iid_unknown || iid==iid_persist || iid==iid_media_filter || iid==iid_base_filter)return object;
+    if(filter.renderer){
+        if(iid==iid_vmr_config)return object+unit;
+        if(iid==iid_vmr_windowless && filter.renderer->mode==2)return object+2*unit;
+        if(iid==iid_vmr_aspect && filter.renderer->mode==1)return object+3*unit;
+        if(iid==iid_vmr_notify && filter.renderer->mode==4)return object+4*unit;
+    }
+    if(clsid==clsid_dmo_wrapper && iid==iid_dmo_wrapper)return object+unit;
+    if((clsid==clsid_dsound_render || clsid==clsid_audio_render) && iid==iid_basic_audio)return object+unit;
+    if(clsid==clsid_dsound_render && iid==iid_am_direct_sound)return object+2*unit;
+    return 0;
 }
 // IBasicAudio 的音量（1/100 dB，-10000～0）與平衡（-10000～10000）轉為左右增益。
 std::pair<float,float> directshow_gain(long volume,long balance){
@@ -224,16 +314,25 @@ std::uint64_t WindowsServices::create_directshow_object(GuestMemory& memory,cons
         for(unsigned i=0;i<graph_interfaces;++i)memory.store(GuestAddress{object+i*unit},bits,directshow_vtable(memory,graph_families[i]));
         state.graphs.emplace(object,DirectShowGraph{});return object;
     }
-    const auto object=allocate_heap(memory,3*unit);if(!object)throw std::bad_alloc{};
+    const bool vmr=clsid==clsid_video_mixing_renderer9;
+    const auto count=vmr?1+vmr_families.size():clsid==clsid_async_reader?1U:clsid==clsid_dsound_render?3U:2U;
+    const auto object=allocate_heap(memory,count*unit);if(!object)throw std::bad_alloc{};
     memory.store(GuestAddress{object},bits,directshow_vtable(memory,"internal-dshow-filter"));
-    memory.store(GuestAddress{object+unit},bits,directshow_vtable(memory,"internal-dshow-filter-audio"));
-    memory.store(GuestAddress{object+2*unit},bits,directshow_vtable(memory,"internal-dshow-filter-amds"));
     DirectShowFilter filter;filter.clsid=clsid;
-    filter.name=clsid==clsid_async_reader?u"Source":clsid==clsid_audio_render?u"Audio Renderer":u"Default DirectSound Device";
+    if(vmr){
+        for(std::size_t i=0;i<vmr_families.size();++i)
+            memory.store(GuestAddress{object+(i+1)*unit},bits,directshow_vtable(memory,vmr_families[i]));
+        filter.renderer=std::make_unique<Renderer9>();
+        filter.name=u"Video Mixing Renderer 9";
+    }else{
+        if(count>=2)memory.store(GuestAddress{object+unit},bits,directshow_vtable(memory,clsid==clsid_dmo_wrapper?"internal-dshow-dmo":"internal-dshow-filter-audio"));
+        if(count>=3)memory.store(GuestAddress{object+2*unit},bits,directshow_vtable(memory,"internal-dshow-filter-amds"));
+        filter.name=clsid==clsid_async_reader?u"Source":clsid==clsid_dmo_wrapper?u"DMO Wrapper Filter":clsid==clsid_audio_render?u"Audio Renderer":u"Default DirectSound Device";
+    }
     state.filters.emplace(object,std::move(filter));return object;
 }
 
-std::uint32_t WindowsServices::get_directshow_class_factory(GuestState& state,GuestMemory& memory,const WindowsCall& call){
+std::uint32_t WindowsServices::get_directshow_class_factory(GuestState& state,GuestMemory& memory,const WindowsCall& call,std::string_view server){
     const auto out=call(2);
     if(!out)return e_pointer;
     const unsigned unit=x86_?4U:8U;
@@ -242,7 +341,7 @@ std::uint32_t WindowsServices::get_directshow_class_factory(GuestState& state,Gu
     if(!call(0) || !call(1))return e_pointer;
     Guid clsid{},iid{};
     memory.read(GuestAddress{call(0)},clsid);
-    if(!directshow_class(clsid))return 0x80040111U;
+    if(!directshow_class(clsid,server))return 0x80040111U;
     memory.read(GuestAddress{call(1)},iid);
     if(iid!=iid_unknown && iid!=iid_class_factory)return e_nointerface;
     if(!directshow_)directshow_=std::make_shared<DirectShowState>();
@@ -282,6 +381,14 @@ void WindowsServices::poll_directshow(GuestMemory&){
                 auto& video=*device->second;
                 if(video.mode==mci::Mode::Playing && graph.stop && video.clip->time_at(video.current(runtime_.clock_ticks))>=*graph.stop)video.stop(runtime_.clock_ticks);
                 ended=video.mode==mci::Mode::Stopped;
+                if(!ended && !video.paint_pending && graph.video_renderer && wave_callbacks_.size()<64){
+                    const auto it=directshow_->filters.find(graph.video_renderer);
+                    if(it!=directshow_->filters.end() && it->second.renderer && it->second.renderer->presenting &&
+                       video.length() && std::min(video.current(runtime_.clock_ticks),video.length()-1)!=video.presented_frame){
+                        wave_callbacks_.push_back({resolve("internal-dshow-render","PresentVideo").value,{object,video.presentation}});
+                        video.paint_pending=true;
+                    }
+                }
             }
         }else{
             std::lock_guard lock(graph.buffer->mutex);
@@ -291,7 +398,7 @@ void WindowsServices::poll_directshow(GuestMemory&){
             ended=!graph.buffer->playing;
         }
         if(!ended)continue;
-        graph.completed=true;
+        graph.completed=true;graph.completion_code=ec_complete;
         if(directshow_trace_level()>=2)std::fprintf(stderr,"[dshow] complete graph=%llx video=%d flags=%x window=%llx message=%x event=%llx completion=%llx\n",
             static_cast<unsigned long long>(object),graph.video?1:0,graph.notify_flags,static_cast<unsigned long long>(graph.notify_window),static_cast<unsigned>(graph.notify_message),
             static_cast<unsigned long long>(graph.event_handle),static_cast<unsigned long long>(graph.completion_handle));
@@ -305,7 +412,7 @@ void WindowsServices::poll_directshow(GuestMemory&){
 }
 
 std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
-    if(service.family=="quartz.dll"){
+    if(service.family=="quartz.dll" || service.family=="qasf.dll"){
         const WindowsCall call(state,memory,service);
         if(service.symbol=="AMGetErrorTextA" || service.symbol=="AMGetErrorTextW"){
             std::uint64_t count=0;
@@ -320,11 +427,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& stat
             call.return_to(state,count);
         }else if(service.symbol=="DllCanUnloadNow"){
             const auto* ds=directshow_.get();
-            const bool idle=!ds || (ds->factories.empty() && ds->graphs.empty() && ds->filters.empty() &&
-                                    ds->enums.empty() && !ds->server_locks);
+            const bool qasf_server=service.family=="qasf.dll";
+            const bool idle=!ds || ((qasf_server?!ds->qasf_locks:
+                    !ds->server_locks && ds->graphs.empty() && ds->enums.empty()) &&
+                std::ranges::none_of(ds->factories,[&](const auto& it){return (it.second.first==clsid_dmo_wrapper)==qasf_server;}) &&
+                std::ranges::none_of(ds->filters,[&](const auto& it){return (it.second.clsid==clsid_dmo_wrapper)==qasf_server;}));
             call.return_to(state,idle?s_ok:s_false);
         }else{
-            try{call.return_to(state,get_directshow_class_factory(state,memory,call));}
+            try{call.return_to(state,get_directshow_class_factory(state,memory,call,service.family));}
             catch(const MemoryFault&){call.return_to(state,e_pointer);}
             catch(const std::bad_alloc&){call.return_to(state,e_outofmemory);}
         }
@@ -355,13 +465,31 @@ std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& stat
         const auto store_double=[&](std::uint64_t pointer,double value){m.store(GuestAddress{pointer},64,std::bit_cast<std::uint64_t>(value));};
         const auto read_text=[&](std::uint64_t pointer){return pointer?read_utf16(m,GuestAddress{pointer},32768):std::u16string{};};
         const auto filter_of=[&](std::uint64_t pointer)->DirectShowFilter*{const auto found=ds.filters.find(pointer);return found==ds.filters.end()?nullptr:&found->second;};
+        const auto unref=[&](std::uint64_t object)->Task<std::uint32_t>{
+            auto* filter=filter_of(object);
+            if(!filter || !filter->references)co_return 0U;
+            if(--filter->references)co_return filter->references;
+            auto renderer=std::move(filter->renderer);
+            ds.filters.erase(object);
+            if(renderer){
+                if(renderer->presenting)(void)co_await com(renderer->presenter,4,{renderer->user});
+                if(renderer->buffers)(void)co_await com(renderer->allocator,4,{renderer->user});
+                for(auto pointer:{renderer->device,renderer->presenter,renderer->allocator})
+                    if(pointer)(void)co_await com(pointer,2,{});
+            }
+            (void)free_heap(m,object,s);
+            co_return 0U;
+        };
         // 濾鏡（宿主或客體）的參考計數。
         const auto addref_filter=[&](std::uint64_t filter)->Task<std::uint32_t>{if(auto* ours=filter_of(filter)){++ours->references;co_return 0;}(void)co_await com(filter,1,{});co_return 0;};
         const auto release_filter=[&](std::uint64_t filter)->Task<std::uint32_t>{
-            if(auto* ours=filter_of(filter)){if(!--ours->references){ds.filters.erase(filter);(void)free_heap(m,filter,s);}co_return 0;}
+            if(filter_of(filter))co_return co_await unref(filter);
             (void)co_await com(filter,2,{});co_return 0;};
         const auto join_filter=[&](std::uint64_t filter,std::uint64_t graph,const std::u16string& label)->Task<std::uint32_t>{
-            if(auto* ours=filter_of(filter)){ours->graph=graph;if(graph)ours->name=label;co_return s_ok;}
+            if(auto* ours=filter_of(filter)){
+                if(graph && ours->graph && graph!=ours->graph)co_return vfw_e_wrong_state;
+                ours->graph=graph;if(graph)ours->name=label;else ours->state=0;co_return s_ok;
+            }
             std::uint64_t text=0;std::vector<std::uint64_t> blocks;
             if(graph && !label.empty()){const auto bytes=utf16_bytes(label);text=allocate_heap(m,bytes.size()+2);if(!text)co_return e_outofmemory;
                 m.fill(GuestAddress{text},0,bytes.size()+2);m.write(GuestAddress{text},bytes);}
@@ -370,6 +498,41 @@ std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& stat
         };
         const auto video_device=[&](const DirectShowGraph& graph)->mci::AviDevice*{
             if(!graph.video)return nullptr;auto& bridge=mci_state();const auto found=bridge.videos.find(graph.video);return found==bridge.videos.end()?nullptr:found->second.get();};
+        const auto renderer_for=[&](const DirectShowGraph& graph)->Renderer9*{
+            auto* filter=filter_of(graph.video_renderer);
+            return filter?filter->renderer.get():nullptr;
+        };
+#include "windows_directshow_presenter.inc"
+        const auto current_image=[&](DirectShowGraph& graph,bool task)->std::uint32_t{
+            if(!call(1))return e_pointer;
+            if(task)store_pointer(call(1),0);
+            auto* device=video_device(graph);
+            if(!device || !device->length())return vfw_e_not_connected;
+            if(!task && graph.state!=1)return 0x80040225U; // VFW_E_NOT_PAUSED
+            const auto w=graph.video_width,h=graph.video_height;
+            const auto pixels=std::uint64_t(w)*h;
+            if(!pixels || pixels>(INT32_MAX-40)/4)return e_outofmemory;
+            const auto size=40+pixels*4;
+            if(!task){
+                if(!call(2)){store32(call(1),size);return s_ok;}
+                if(static_cast<std::int32_t>(m.load(GuestAddress{call(1)},32))<static_cast<std::int64_t>(size))return e_outofmemory;
+                m.check(GuestAddress{call(2)},size,Access::Write);
+            }
+            std::optional<GuiBitmap> bitmap;
+            try{bitmap=device->clip->at(std::min(device->current(runtime_.clock_ticks),device->length()-1));}
+            catch(const std::runtime_error&){return e_fail;}
+            if(!bitmap || bitmap->width!=w || bitmap->height!=h || bitmap->pixels.size()!=pixels)return e_fail;
+            const auto dest=task?nested_service(s,m,"ole32.dll","CoTaskMemAlloc",{size}):call(2);
+            if(!dest)return e_outofmemory;
+            m.fill(GuestAddress{dest},0,40);
+            store32(dest,40);store32(dest+4,w);store32(dest+8,h);store32(dest+12,(32U<<16)|1);store32(dest+20,pixels*4);
+            // 直接在已取得的影格內交換紅藍，反序寫入各列，不另建完整的 DIB 暫存。
+            for(auto& pixel:bitmap->pixels)pixel=((pixel&255)<<16)|(pixel&0xff00)|((pixel>>16)&255);
+            const auto* data=reinterpret_cast<const std::uint8_t*>(bitmap->pixels.data());
+            for(unsigned y=0;y<h;++y)m.write(GuestAddress{dest+40+4ULL*y*w},{data+4ULL*(h-1-y)*w,4ULL*w});
+            if(task)store_pointer(call(1),dest);else store32(call(1),size);
+            return s_ok;
+        };
         // 影片裝置的繪製視窗、可見性與來源／目的矩形（GuiRect 為 左、上、右、下）。
         const auto bind_video=[&](DirectShowGraph& graph){
             auto* device=video_device(graph);if(!device)return;
@@ -377,6 +540,19 @@ std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& stat
             device->hidden=!graph.visible || graph.window_state==0 || graph.window_state==2 || graph.window_state==6;
             const auto w=static_cast<std::int32_t>(graph.video_width),h=static_cast<std::int32_t>(graph.video_height);
             device->source=graph.default_source?GuiRect{0,0,w,h}:graph.source;
+            if(const auto* renderer=renderer_for(graph)){
+                device->letterbox=renderer->aspect==1;
+                if(renderer->mode==4){device->window=0;device->hidden=true;return;}
+                if(renderer->prefs&1)device->border.reset();else device->border=renderer->border;
+                if(renderer->mode==2){
+                    device->window=renderer->window;
+                    device->source=renderer->source.value_or(GuiRect{0,0,w,h});
+                    device->target=renderer->target.value_or(GuiRect{0,0,w,h});
+                    device->fixed_target=renderer->target.has_value();
+                    device->presented_frame=UINT64_MAX;
+                    return;
+                }
+            }
             if(graph.fullscreen || (!graph.owner && graph.default_destination))device->fixed_target=false;
             else{
                 const GuiRect frame=graph.owner?GuiRect{graph.left,graph.top,graph.left+graph.width,graph.top+graph.height}:GuiRect{0,0,graph.width,graph.height};
@@ -388,7 +564,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& stat
         // 影片畫面直接畫在擁有者上，沒有這一步會殘留最後一格；等 WM_PAINT 才前進的訊息迴圈（WaitMessage）也會一直停住。
         const auto shown_owner_area=[&](const DirectShowGraph& graph)->std::optional<std::pair<std::uint64_t,std::optional<GuiRect>>>{
             const auto* device=video_device(graph);
-            if(!device || device->hidden || !graph.owner || device->window!=graph.owner || !gui_.windows.contains(graph.owner))return std::nullopt;
+            if(!device || device->hidden || !device->window || !gui_.windows.contains(device->window))return std::nullopt;
+            if(const auto* renderer=renderer_for(graph);renderer && renderer->mode==2)
+                return std::pair{device->window,renderer->target};
+            if(!graph.owner || device->window!=graph.owner)return std::nullopt;
             if(graph.fullscreen)return std::pair<std::uint64_t,std::optional<GuiRect>>{graph.owner,std::nullopt};
             return std::pair<std::uint64_t,std::optional<GuiRect>>{graph.owner,GuiRect{graph.left,graph.top,graph.left+graph.width,graph.top+graph.height}};};
         const auto expose_owner=[&](std::pair<std::uint64_t,std::optional<GuiRect>> area)->Task<std::uint32_t>{
@@ -435,15 +614,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& stat
             audio::retire_output(std::move(graph.output));graph.buffer.reset();
             if(graph.video){auto& bridge=mci_state();if(auto device=bridge.videos.find(graph.video);device!=bridge.videos.end()){device->second->stop(runtime_.clock_ticks);bridge.videos.erase(device);}}
             graph.video=0;graph.video_width=graph.video_height=0;graph.frame_time=0;
-            graph.frames=0;graph.rate=0;graph.duration=0;graph.file.clear();graph.stream_source=0;graph.completed=false;graph.stop.reset();};
+            graph.frames=0;graph.rate=0;graph.duration=0;graph.file.clear();graph.stream_source=0;
+            graph.video_filter=graph.audio_filter=graph.video_renderer=0;graph.completed=false;graph.stop.reset();};
         const auto destroy_graph=[&](std::uint64_t object)->Task<std::uint32_t>{
             auto found=ds.graphs.find(object);if(found==ds.graphs.end())co_return 0;
             const auto exposed=shown_owner_area(found->second);
             auto filters=std::move(found->second.filters);
+            const auto renderer=found->second.video_renderer;
             release_stream(found->second);
             const auto own_window=found->second.own_window;
             for(const auto handle:{found->second.event_handle,found->second.completion_handle})if(handle)runtime_.wait_objects.erase(handle);
             ds.graphs.erase(found);
+            (void)co_await end_presentation(renderer,true);
             if(own_window && gui_.windows.contains(own_window))(void)co_await service_callback::call_value(resolve("user32.dll","DestroyWindow").value,{own_window});
             if(exposed)(void)co_await expose_owner(*exposed);
             for(const auto filter:filters){(void)co_await join_filter(filter,0,{});(void)co_await release_filter(filter);}
@@ -484,12 +666,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& stat
             if(name=="AddRef")co_return finish(++found->second.second);
             if(name=="Release"){const auto left=--found->second.second;if(!left){ds.factories.erase(found);(void)free_heap(m,self,s);}co_return finish(left);}
             if(name=="LockServer"){
+                auto& locks=found->second.first==clsid_dmo_wrapper?ds.qasf_locks:ds.server_locks;
                 if(static_cast<std::int32_t>(call(1))){
-                    if(ds.server_locks==UINT32_MAX)co_return finish(e_unexpected);
-                    ++ds.server_locks;
+                    if(locks==UINT32_MAX)co_return finish(e_unexpected);
+                    ++locks;
                 }else{
-                    if(!ds.server_locks)co_return finish(e_unexpected);
-                    --ds.server_locks;
+                    if(!locks)co_return finish(e_unexpected);
+                    --locks;
                 }
                 co_return finish(s_ok);
             }
@@ -510,9 +693,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& stat
                     else if(iid==iid_basic_video || iid==iid_basic_video2)pointer=object+basic_video_interface*unit;
                     if(!pointer){ds.graphs.erase(object);(void)free_heap(m,object,s);co_return finish(e_nointerface);}
                 }else{
-                    if(iid==iid_unknown || iid==iid_persist || iid==iid_media_filter || iid==iid_base_filter)pointer=object;
-                    else if(iid==iid_basic_audio && clsid!=clsid_async_reader)pointer=object+unit;
-                    else if(iid==iid_am_direct_sound && clsid==clsid_dsound_render)pointer=object+2*unit;
+                    pointer=filter_interface(ds.filters.at(object),iid,object,unit);
                     if(!pointer){ds.filters.erase(object);(void)free_heap(m,object,s);co_return finish(e_nointerface);}
                 }
                 store_pointer(call(3),pointer);co_return finish(s_ok);
@@ -544,17 +725,38 @@ std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& stat
             co_return finish(e_notimpl);
         }
 
-        if(family=="internal-dshow-filter" || family=="internal-dshow-filter-audio" || family=="internal-dshow-filter-amds"){
-            const auto object=family=="internal-dshow-filter"?self:family=="internal-dshow-filter-audio"?self-unit:self-2*unit;
+        const auto vmr_family=std::ranges::find(vmr_families,family);
+        if(vmr_family!=vmr_families.end() || family=="internal-dshow-filter" || family=="internal-dshow-filter-audio" || family=="internal-dshow-filter-amds" || family=="internal-dshow-dmo"){
+            const auto object=vmr_family!=vmr_families.end()?self-static_cast<std::uint64_t>(1+std::distance(vmr_families.begin(),vmr_family))*unit:
+                family=="internal-dshow-filter"?self:family=="internal-dshow-filter-amds"?self-2*unit:self-unit;
             auto* filter=filter_of(object);if(!filter)co_return finish(e_unexpected);
             if(name=="QueryInterface"){
-                if(!call(2))co_return finish(e_pointer);store_pointer(call(2),0);const auto iid=guid_at(call(1));std::uint64_t pointer=0;
-                if(iid==iid_unknown || iid==iid_persist || iid==iid_media_filter || iid==iid_base_filter)pointer=object;
-                else if(iid==iid_basic_audio && filter->clsid!=clsid_async_reader)pointer=object+unit;
-                else if(iid==iid_am_direct_sound && filter->clsid==clsid_dsound_render)pointer=object+2*unit;
+                if(!call(2))co_return finish(e_pointer);store_pointer(call(2),0);if(!call(1))co_return finish(e_pointer);
+                const auto iid=guid_at(call(1));
+                if(directshow_trace_level()>=2)std::fprintf(stderr,"[dshow] filter IID=%02x%02x%02x%02x\n",iid[3],iid[2],iid[1],iid[0]);
+                const auto pointer=filter_interface(*filter,iid,object,unit);
                 if(!pointer)co_return finish(e_nointerface);++filter->references;store_pointer(call(2),pointer);co_return finish(s_ok);}
+            if(name=="Init" && family=="internal-dshow-dmo"){
+                if(!call(1) || !call(2))co_return finish(e_pointer);
+                if(filter->decoder!=DecoderKind::None || filter->state)co_return finish(vfw_e_wrong_state);
+                const auto clsid=guid_at(call(1)),category=guid_at(call(2));
+                if(directshow_trace_level()>=1)std::fprintf(stderr,"[dshow] DMO class=%02x%02x%02x%02x category=%02x%02x%02x%02x\n",
+                    clsid[3],clsid[2],clsid[1],clsid[0],category[3],category[2],category[1],category[0]);
+                // Init 時尚無輸入媒體型別。先核對類別與可用後端，由 RenderFile 協商實際格式並建立解碼器。
+                if(clsid==wmv_decoder && (category==video_decoder_category || category==Guid{}) &&
+                   std::ranges::any_of(wmv_formats,media::video_decoder_available))filter->decoder=DecoderKind::WindowsVideo;
+                else if(clsid==wma_decoder && (category==audio_decoder_category || category==Guid{}) &&
+                        std::ranges::any_of(wma_formats,media::audio_decoder_available))filter->decoder=DecoderKind::WindowsAudio;
+                else co_return finish(clsid==wmv_decoder || clsid==wma_decoder?e_invalidarg:0x80040154U);
+                co_return finish(s_ok);
+            }
             if(name=="AddRef")co_return finish(++filter->references);
-            if(name=="Release"){const auto left=--filter->references;if(!left){ds.filters.erase(object);(void)free_heap(m,object,s);}co_return finish(left);}
+            if(name=="Release")co_return finish(co_await unref(object));
+            if(vmr_family!=vmr_families.end()){
+                if(!filter->renderer)co_return finish(e_unexpected);
+#include "windows_directshow_allocator.inc"
+#include "windows_directshow_vmr9.inc"
+            }
             if(name=="put_Volume"){const auto value=static_cast<long>(static_cast<std::int32_t>(call(1)));if(value<-10000 || value>0)co_return finish(e_invalidarg);
                 filter->volume=value;if(auto graph=ds.graphs.find(filter->graph);graph!=ds.graphs.end())apply_volume(graph->second);co_return finish(s_ok);}
             if(name=="get_Volume"){if(!call(1))co_return finish(e_pointer);store32(call(1),static_cast<std::uint32_t>(filter->volume));co_return finish(s_ok);}
@@ -615,6 +817,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& stat
             std::u16string path;try{path=normalized_windows_path(std::move(file),runtime_.current_directory);}catch(const std::invalid_argument&){co_return file_not_found;}
             const auto host=utf16_to_utf8(path);const auto info=filesystem_.information(host);if(info.error)co_return 0x80070000U|info.error;
             std::optional<VideoPreview::AudioTrack> track;bool visual=false;
+            std::uint64_t video_filter=0,audio_filter=0;
             try{
                 const auto source=filesystem_.open_reader(host);if(source.error)co_return 0x80070000U|source.error;
                 // RIFF WAVE 直接讀取；其他容器交給 MCI／VFW 共用的預覽解碼器。
@@ -629,11 +832,40 @@ std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& stat
                 if(!track){
                     bool avi=false;
                     std::unique_ptr<VideoPreview> clip=Mp4Preview::open(source);
-                    if(!clip)clip=MpegPreview::open(source);
+                    if(!clip){
+                        MpegPreview::DecoderFactories decoders;
+                        // 依加入圖的順序選擇相容的解碼器，其他格式仍沿用一般轉譯流程。
+                        for(const auto handle:graph.filters)if(const auto* filter=filter_of(handle)){
+                            if(filter->decoder==DecoderKind::WindowsVideo && !decoders.video)
+                                decoders.video=[&,handle](const media::CompressedVideo& format)->std::unique_ptr<media::VideoDecoder>{
+                                    if(std::ranges::find(wmv_formats,format.fourcc)==wmv_formats.end())return {};
+                                    auto decoder=std::make_unique<media::VideoDecoder>(format);
+                                    video_filter=handle;
+                                    return decoder;
+                                };
+                            if(filter->decoder==DecoderKind::WindowsAudio && !decoders.audio)
+                                decoders.audio=[&,handle](const media::CompressedAudio& format)->std::unique_ptr<media::AudioDecoder>{
+                                    if(std::ranges::find(wma_formats,format.format_tag)==wma_formats.end())return {};
+                                    auto decoder=std::make_unique<media::AudioDecoder>(format);
+                                    audio_filter=handle;
+                                    return decoder;
+                                };
+                        }
+                        clip=MpegPreview::open(source,decoders);
+                        if(!clip)video_filter=audio_filter=0;
+                    }
                     if(!clip){clip=AviPreviewClip::open(filesystem_,host,true);avi=clip!=nullptr;}
                     if(!clip)co_return vfw_e_unknown_file_type;
                     visual=clip->visual();
                     if(visual){
+                        for(auto handle:graph.filters)if(auto* candidate=filter_of(handle);candidate && candidate->renderer){
+                            const auto& renderer=*candidate->renderer;
+                            if(renderer.mode==2 && !gui_.windows.contains(renderer.window))continue;
+                            if(renderer.source && ((*renderer.source)[2]>static_cast<std::int32_t>(clip->width()) ||
+                                                   (*renderer.source)[3]>static_cast<std::int32_t>(clip->height())))continue;
+                            graph.video_renderer=handle;
+                            break;
+                        }
                         // 視訊與其音軌交給內部 MCI 影片裝置（解碼、時間軸、聲音與自動繪製共用 MCI 流程）。
                         auto& bridge=mci_state();
                         auto device=std::make_shared<mci::AviDevice>(std::move(clip));
@@ -648,7 +880,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& stat
                 }
             }catch(const std::bad_alloc&){co_return e_outofmemory;}catch(const std::length_error&){co_return e_outofmemory;}catch(const std::exception&){co_return vfw_e_unsupported_stream;}
             if(graph.video){
+                const auto status=co_await start_presentation(graph,false);
+                if(status&0x80000000U){release_stream(graph);co_return status;}
                 graph.file=path;graph.completed=false;graph.state=0;graph.stop.reset();
+                graph.video_filter=video_filter;graph.audio_filter=audio_filter;
                 std::vector<std::pair<Guid,std::u16string>> added{{clsid_async_reader,path}};
                 const bool has_renderer=std::any_of(graph.filters.begin(),graph.filters.end(),[&](std::uint64_t filter){
                     const auto* ours=filter_of(filter);return ours && (ours->clsid==clsid_dsound_render || ours->clsid==clsid_audio_render);});
@@ -676,6 +911,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& stat
             try{graph.output=audio::open_output(buffer);}catch(const std::runtime_error&){co_return vfw_e_cannot_render;}
             if(!graph.output)co_return vfw_e_cannot_render;
             graph.buffer=std::move(buffer);graph.file=path;graph.completed=false;graph.state=0;graph.stop.reset();
+            graph.audio_filter=audio_filter;
             // 圖中沒有音訊轉譯濾鏡時加入預設的 DirectSound 轉譯濾鏡；來源濾鏡以檔名命名。
             const bool has_renderer=std::any_of(graph.filters.begin(),graph.filters.end(),[&](std::uint64_t filter){
                 const auto* ours=filter_of(filter);return ours && (ours->clsid==clsid_dsound_render || ours->clsid==clsid_audio_render);});
@@ -732,10 +968,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& stat
                 // 移除已轉譯串流的來源（RenderFile 建立的非同步讀取器）或轉譯濾鏡時，連線隨之中斷：拆除串流，之後可再 RenderFile 新檔
                 // （BGM 程式庫以 Stop→列舉並移除全部濾鏡→RenderFile 換曲；原本回 VFW_E_WRONG_STATE，呼叫端的錯誤路徑未解鎖而卡死）。
                 const auto* ours=filter_of(filter);
-                const bool stream_filter=(graph.buffer || graph.video) && (filter==graph.stream_source || (ours && (ours->clsid==clsid_dsound_render || ours->clsid==clsid_audio_render)));
+                const bool stream_filter=(graph.buffer || graph.video) && (filter==graph.stream_source ||
+                    filter==graph.video_filter || filter==graph.audio_filter || filter==graph.video_renderer ||
+                    (ours && (ours->clsid==clsid_dsound_render || ours->clsid==clsid_audio_render)));
                 const auto position=static_cast<std::size_t>(at-graph.filters.begin());graph.filters.erase(at);graph.names.erase(graph.names.begin()+static_cast<std::ptrdiff_t>(position));
                 std::optional<std::pair<std::uint64_t,std::optional<GuiRect>>> exposed;std::uint64_t own_window=0;
-                if(stream_filter){exposed=shown_owner_area(graph);if(graph.video){own_window=graph.own_window;graph.own_window=0;}release_stream(graph);}
+                if(stream_filter){
+                    exposed=shown_owner_area(graph);
+                    if(graph.video){own_window=graph.own_window;graph.own_window=0;}
+                    const auto renderer=graph.video_renderer;
+                    release_stream(graph);
+                    (void)co_await end_presentation(renderer,true);
+                }
                 (void)co_await join_filter(filter,0,{});(void)co_await release_filter(filter);
                 if(own_window && gui_.windows.contains(own_window))(void)co_await service_callback::call_value(resolve("user32.dll","DestroyWindow").value,{own_window});
                 if(exposed)(void)co_await expose_owner(*exposed);
@@ -772,23 +1016,30 @@ std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& stat
             co_return finish(e_notimpl);
         }
         if(index==control_interface){
+            if(name=="Run" || name=="Pause"){
+                const auto status=co_await start_presentation(graph,true);
+                if(status&0x80000000U)co_return finish(status);
+            }
             if(name=="Run"){
-                if(graph.video && !graph.owner && !graph.own_window && graph.auto_show){
+                const auto* renderer=renderer_for(graph);
+                if(graph.video && (!renderer || renderer->mode==1) && !graph.owner && !graph.own_window && graph.auto_show){
                     // 沒有擁有者的視訊轉譯：建立頂層「VideoRenderer」視窗（不清除背景，畫面由影片繪製填滿）。
                     const auto window=co_await create_video_window(object);
                     found=ds.graphs.find(object);if(found==ds.graphs.end())co_return finish(e_unexpected);
                     found->second.own_window=window;bind_video(found->second);
                 }
-                auto& current=ds.graphs.at(object);current.state=2;
-                if(auto* device=video_device(current)){
-                    const auto now=runtime_.clock_ticks;
-                    if(device->mode==mci::Mode::Paused)device->resume(now);
-                    else if(device->mode==mci::Mode::Stopped && !current.completed && device->position<device->length())device->play(device->position,device->length(),false,false,now);
-                    apply_volume(current);
-                }else set_state(2);
+                set_state(2);
                 co_return finish(s_ok);}
-            if(name=="Pause"){set_state(1);co_return finish(s_ok);}
-            if(name=="Stop" || name=="StopWhenReady"){set_state(0);co_return finish(s_ok);}
+            if(name=="Pause"){
+                set_state(1);
+                if(auto* renderer=renderer_for(graph);renderer && renderer->presenting)
+                    co_return finish(co_await present_frame(graph));
+                co_return finish(s_ok);
+            }
+            if(name=="Stop" || name=="StopWhenReady"){
+                set_state(0);
+                co_return finish(co_await end_presentation(graph.video_renderer,true));
+            }
             if(name=="GetState"){if(!call(2))co_return finish(e_pointer);store32(call(2),graph.state);co_return finish(s_ok);}
             if(name=="RenderFile"){
                 // BSTR：前置長度（位元組）＋UTF-16。
@@ -825,7 +1076,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& stat
                     (void)co_await service_callback::call_value(resolve("kernel32.dll","WaitForSingleObject").value,{handle,timeout});
                     found=ds.graphs.find(object);if(found==ds.graphs.end() || !found->second.completed)co_return finish(e_abort);
                 }
-                store32(call(2),ec_complete);co_return finish(s_ok);
+                store32(call(2),ds.graphs.at(object).completion_code);co_return finish(s_ok);
             }
             if(name=="CancelDefaultHandling" || name=="RestoreDefaultHandling" || name=="FreeEventParams")co_return finish(s_ok);
             if(name=="SetNotifyWindow"){graph.notify_window=call(1);graph.notify_message=static_cast<std::uint32_t>(call(2));graph.notify_instance=call(3);co_return finish(s_ok);}
@@ -1011,7 +1262,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_directshow(GuestState& stat
             if(name=="SetDefaultDestinationPosition"){graph.default_destination=true;rebind();co_return finish(s_ok);}
             if(name=="GetVideoSize"){if(!call(1) || !call(2))co_return finish(e_pointer);store32(call(1),graph.video_width);store32(call(2),graph.video_height);co_return finish(s_ok);}
             if(name=="GetVideoPaletteEntries")co_return finish(0x80040220U); // VFW_E_NO_PALETTE_AVAILABLE
-            if(name=="GetCurrentImage")co_return finish(e_notimpl);
+            if(name=="GetCurrentImage")co_return finish(current_image(graph,false));
             if(name=="IsUsingDefaultSource")co_return finish(graph.default_source?s_ok:s_false);
             if(name=="IsUsingDefaultDestination")co_return finish(graph.default_destination?s_ok:s_false);
             co_return finish(e_notimpl);

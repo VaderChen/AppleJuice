@@ -4,7 +4,7 @@
 // 這裡在「遊戲自己的命令緩衝全部完成、下一批尚未送出」的空檔送出單一執行緒的極短運算工作（約 0.24 ms），
 // 讓調速器看到連續的占用而維持高頻；遊戲工作在途時不送，所以最多只延後下一批一個極短工作的長度。
 // 遊戲停止送出工作 60 ms 後自動停止。只使用公開的 Metal 介面。
-// 預設依呈現狀況決定（見 evaluate）：呈現率未達目標且 GPU 工作占一定比例時啟用；達到目標且 GPU 有餘裕、
+// 預設依呈現狀況決定（見 evaluate）。連續兩段呈現率未達目標且 GPU 工作占一定比例時啟用。達到目標且 GPU 有餘裕、
 // 幀距固定（程式自己限制幀率）、低耗電模式或過熱時關閉，不讓本來就達到上限的程式多耗電。
 // 不以「試開後有沒有變快」判斷：遊戲內一兩秒間的幀率起伏（±15%）大於增益，比較結果不可靠。
 // X64ARM_METAL_GPU_PACE：0 關閉、1 一律啟用；X64ARM_TRACE_GPU_PACE=1 印出狀態變化。
@@ -24,9 +24,10 @@ namespace {
 
 constexpr std::uint32_t fill_iterations = 5000; // M4 Pro 約 0.24 ms；較慢的 GPU 依比例較長，仍遠小於一幀。
 constexpr std::uint64_t idle_limit_ns = 60'000'000;
-constexpr double target_rate = 57;      // 每秒真實呈現數；達到即視為不需要更高的 GPU 頻率。
+// 進入目標範圍就不再主動加工作，已開啟時保留原本的退出判斷，避免在邊界反覆切換。
+constexpr double activation_rate = 55;
+constexpr double target_rate = 57;
 constexpr double busy_share = 0.35;     // 遊戲自己的 GPU 執行時間占比；低於此值時頻率不是主要因素。
-constexpr double steady_spread = 0.05;  // 幀距平均偏差／平均幀距；低於此值視為程式以固定節奏呈現。
 
 int pace_mode() {
     static const int value = [] {
@@ -73,17 +74,19 @@ public:
         if (first) {
             elapsed_ = spread_ = gpu_seconds_ = 0;
             presents_ = steady_ = light_ = 0;
+            activation_.reset();
             return;
         }
+        activation_.observe(interval);
         ++presents_;
         elapsed_ += interval;
         spread_ += std::abs(interval - average_);
         if (elapsed_ < 1) return;
         const double rate = presents_ / elapsed_, share = gpu_seconds_ / elapsed_, spread = spread_ / elapsed_;
         average_ = elapsed_ / presents_;
+        evaluate(now, rate, share, spread);
         elapsed_ = spread_ = gpu_seconds_ = 0;
         presents_ = 0;
-        evaluate(now, rate, share, spread);
     }
 
 private:
@@ -92,14 +95,17 @@ private:
         NSProcessInfo* process = NSProcessInfo.processInfo;
         bool restricted = process.thermalState >= NSProcessInfoThermalStateSerious;
         if (@available(macOS 12.0, *)) restricted = restricted || process.lowPowerModeEnabled;
+        const bool steady = metal_detail::steady_with_headroom(share, spread);
+        const bool eligible = !active_ && !restricted && !steady && rate < activation_rate && share >= busy_share && now >= retry_at_;
+        const bool activate = activation_.finish(presents_, elapsed_, activation_rate, eligible);
         if (!active_) {
-            if (!restricted && rate < target_rate && share >= busy_share && now >= retry_at_)
+            if (activate)
                 change(now, true, 0, "on", rate, share, spread);
             return;
         }
         // 滿頻下已達目標而 GPU 仍很空：降頻也跟得上。固定節奏且 GPU 未滿：程式自己限制幀率，提高頻率不會更快。
         light_ = rate >= target_rate && share < busy_share ? light_ + 1 : 0;
-        steady_ = rate < target_rate && spread < steady_spread && share < 0.6 ? steady_ + 1 : 0;
+        steady_ = rate < target_rate && steady ? steady_ + 1 : 0;
         if (restricted) change(now, false, 10'000'000'000, "restricted", rate, share, spread);
         else if (light_ >= 10) change(now, false, 2'000'000'000, "light", rate, share, spread);
         else if (steady_ >= 5) change(now, false, 60'000'000'000, "steady", rate, share, spread);
@@ -179,6 +185,7 @@ private:
     std::uint64_t last_commit_{};
     double gpu_seconds_{}, gpu_end_{}; // 本視窗內遊戲命令緩衝的 GPU 執行時間（合併重疊區間）。
     std::uint64_t last_present_{}, retry_at_{};
+    metal_detail::PaceActivation activation_;
     unsigned presents_{}, steady_{}, light_{};
     double elapsed_{}, spread_{}, average_{};
     id<MTLCommandQueue> queue_;
@@ -193,7 +200,7 @@ void pace_gpu_commands(id<MTLCommandBuffer> commands) {
 }
 
 namespace {
-std::atomic<std::uint64_t> host_presents{};
+std::atomic<std::uint64_t> host_presents{},raster_presents{};
 std::atomic<unsigned> long_present{};
 }
 void count_host_present() noexcept {
@@ -209,6 +216,8 @@ void count_host_present() noexcept {
 }
 unsigned take_long_present() noexcept { return long_present.exchange(0); }
 std::uint64_t host_present_count() noexcept { return host_presents.load(std::memory_order_relaxed); }
+void count_raster_present() noexcept { raster_presents.fetch_add(1, std::memory_order_relaxed); }
+std::uint64_t raster_present_count() noexcept { return raster_presents.load(std::memory_order_relaxed); }
 
 void pace_gpu_present() {
     count_host_present();

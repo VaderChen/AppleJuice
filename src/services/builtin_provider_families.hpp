@@ -1,8 +1,22 @@
 #pragma once
 #include <array>
+#include <cstdlib>
 #include <string_view>
 
 namespace x64arm::detail {
+// 整個模組共用同一個 HMODULE，包含完整路徑、名稱與序號匯入。
+// 與下方只共用部分匯出實作、仍保有各自 PE 映像的版本家族分開。
+inline constexpr std::string_view xaudio_redist="xaudio2_9redist.dll";
+inline std::string_view builtin_module_redirect(std::string_view name){
+    if(name!=xaudio_redist)return name;
+    // 預設由宿主混音。關閉時交回一般搜尋流程載入應用程式自帶的 DLL。
+    static const bool enabled=[] {
+        const auto* value=std::getenv("X64ARM_BUILTIN_XAUDIO_REDIST");
+        return !value || std::string_view(value)!="0";
+    }();
+    return enabled?"xaudio2_9.dll":name;
+}
+
 // D3DX9 的版本 DLL 共用已實作的匯出 ABI；不載入系統目錄的可再散布二進位。
 // 只辨識正式的兩位數 SDK 版本，其他名稱仍交既有載入規則。
 constexpr std::string_view builtin_provider_family(std::string_view name){

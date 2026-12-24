@@ -11,28 +11,28 @@
             // 同一 linkage 可在建立 shader 前取得 instance，不能依單一 shader 做快取。
             const auto key=std::pair{name,index};
             if(!created){
-                const auto at=linkage->class_instances.find(key);
-                if(at!=linkage->class_instances.end() && bridge.objects.contains(at->second.second)){
+                const auto at=linkage->class_linkage->instances.find(key);
+                if(at!=linkage->class_linkage->instances.end() && bridge.objects.contains(at->second.second)){
                     hold(at->second.second);write_pointer(arg(out),at->second.second);complete_call(state,memory,0);return std::nullopt;
                 }
-                require(at!=linkage->class_instances.end() || linkage->class_instances.size()<65536);
+                require(at!=linkage->class_linkage->instances.end() || linkage->class_linkage->instances.size()<65536);
             }
             auto instance=create(Kind::ClassInstance,linkage->device);
             try{
                 bind_one(instance,"ClassLinkage",linkage->root);
-                instance->class_desc={0,index,0,0,0,127,15,created?1U:0U};
+                instance->class_instance->desc={0,index,0,0,0,127,15,created?1U:0U};
                 if(created){
-                    auto [type,inserted]=linkage->class_types.emplace(name,static_cast<std::uint32_t>(linkage->class_types.size()));(void)inserted;
-                    instance->class_type=name;
-                    instance->class_desc={static_cast<std::uint32_t>(linkage->sequence++),0,type->second,u32(2),u32(3),u32(4),u32(5),1};
+                    auto [type,inserted]=linkage->class_linkage->types.emplace(name,static_cast<std::uint32_t>(linkage->class_linkage->types.size()));(void)inserted;
+                    instance->class_instance->type=name;
+                    instance->class_instance->desc={static_cast<std::uint32_t>(linkage->sequence++),0,type->second,u32(2),u32(3),u32(4),u32(5),1};
                 }else {
-                    instance->class_name=name;
-                    for(const auto& reflected:linkage->linked_shaders)if(reflected->linkage){
+                    instance->class_instance->name=name;
+                    for(const auto& reflected:linkage->class_linkage->shaders)if(reflected->linkage){
                         const auto& known=reflected->linkage->instances;
                         const auto found=std::find_if(known.begin(),known.end(),[&](const auto& item){return item.name==name && index<item.count;});
-                        if(found!=known.end()){instance->class_type=found->type;break;}
+                        if(found!=known.end()){instance->class_instance->type=found->type;break;}
                     }
-                    auto [at,inserted]=linkage->class_instances.emplace(key,std::pair{static_cast<std::uint32_t>(linkage->class_instances.size()),instance->root});
+                    auto [at,inserted]=linkage->class_linkage->instances.emplace(key,std::pair{static_cast<std::uint32_t>(linkage->class_linkage->instances.size()),instance->root});
                     if(!inserted)at->second.second=instance->root;
                 }
                 write_pointer(arg(out),instance->root);
@@ -43,9 +43,9 @@
                 output(1);const auto linkage=binding(instance,"ClassLinkage");hold(linkage);write_pointer(arg(1),linkage);
             }else if(symbol=="ClassInstanceDesc"){
                 require(arg(1));memory.check(GuestAddress{arg(1)},32,Access::Write);
-                for(unsigned i=0;i<8;++i)memory.store(GuestAddress{arg(1)+4*i},32,instance->class_desc[i]);
+                for(unsigned i=0;i<8;++i)memory.store(GuestAddress{arg(1)+4*i},32,instance->class_instance->desc[i]);
             }else {
-                require(arg(2));const auto& name=symbol=="ClassInstanceName"?instance->class_name:instance->class_type;
+                require(arg(2));const auto& name=symbol=="ClassInstanceName"?instance->class_instance->name:instance->class_instance->type;
                 const auto capacity=memory.load(GuestAddress{arg(2)},pointer_bits);
                 if(arg(1) && capacity){const auto count=std::min<std::uint64_t>(capacity-1,name.size());
                     memory.write(GuestAddress{arg(1)},std::span(reinterpret_cast<const std::uint8_t*>(name.data()),static_cast<std::size_t>(count)));

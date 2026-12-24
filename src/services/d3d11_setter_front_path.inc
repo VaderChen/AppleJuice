@@ -31,13 +31,14 @@ bool d3d11_views_disjoint(const GraphicsView& a,const GraphicsView& b) noexcept 
 // 客體的六種 shader 綁定須核對 COM 類型，不以後端執行方式代替。
 constexpr std::array d3d11_shader_kinds{Kind::VertexShader,Kind::PixelShader,Kind::GeometryShader,Kind::HullShader,Kind::DomainShader,Kind::ComputeShader};
 bool d3d11_shader_bindable(const Identity& context,const Identity& shader,Kind kind,unsigned stage,std::uint32_t instances) noexcept {
-    return bool(shader.shader) && kind==d3d11_shader_kinds[stage] && shader.device==context.device && (!shader.reflection || shader.reflection->interface_slots==instances);
+    const auto slots=shader.reflection?shader.reflection->interface_slots:0U;
+    return bool(shader.shader) && kind==d3d11_shader_kinds[stage] && shader.device==context.device && slots==instances;
 }
 bool d3d11_index_format_allowed(std::uint64_t buffer,std::uint32_t format) noexcept {return !buffer || format==42 || format==57;}
 bool d3d11_index_buffer_bindable(const Identity& context,const Identity& buffer) noexcept {return buffer.device==context.device && (buffer.resource->desc.bind&2);}
 // *SetConstantBuffers 取消這些槽位的 D3D11.1 常數範圍（數量 0 表示整個緩衝）。
 void d3d11_reset_constant_ranges(Identity& context,unsigned stage,std::uint32_t start,std::uint32_t count) noexcept {
-    for(std::uint32_t i=0;i<count;++i){context.constant_first[stage][start+i]=0;context.constant_count[stage][start+i]=0;}
+    for(std::uint32_t i=0;i<count;++i){context.pipeline->constant_first[stage][start+i]=0;context.pipeline->constant_count[stage][start+i]=0;}
 }
 
 // 固定名稱的 bindings 節點：其他程式碼繼續依名稱存取同一向量。
@@ -185,7 +186,7 @@ bool d3d11_front_bind(D3D11State& bridge,GuestMemory& memory,std::vector<std::ui
         const std::span<const std::uint64_t> view(values.data(),count);
         if(!d3d11_front_no_output_conflict(bridge,context,view) ||
            !d3d11_front_bind(bridge,memory,d3d11_fixed_slots(context,d3d11_slot_vertices),start,view,32))return false;
-        for(unsigned i=0;i<count;++i){context.strides[start+i]=strides[i];context.offsets[start+i]=offsets[i];}
+        for(unsigned i=0;i<count;++i){context.pipeline->strides[start+i]=strides[i];context.pipeline->offsets[start+i]=offsets[i];}
         return true;
     }
     case D3D11Setter::IndexBuffer:{

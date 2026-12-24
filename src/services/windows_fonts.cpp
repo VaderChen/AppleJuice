@@ -225,7 +225,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_fonts(GuestState& state,Gue
             source+=provided;
         }
         const auto font=filesystem_.open(utf16_to_utf8(source));if(font.error)return failure(font.error);
-        const auto faces=native_load_font_faces(*font.bytes);if(faces.empty() || !(faces.front().type&4))return failure(13);
+        const auto faces=native_load_font_faces(native_font_bytes(font.bytes));if(faces.empty() || !(faces.front().type&4))return failure(13);
         const auto dir=scalable_font::directory(faces.front(),static_cast<std::uint32_t>(arg(0))!=0);
         if(make){memory.write(GuestAddress{arg(1)},dir.bytes);return finish(static_cast<std::uint32_t>(dir.used));}
         const auto bytes=scalable_font::image(dir,utf16_to_ansi(provided),utf16_to_ansi(faces.front().full_name));
@@ -266,7 +266,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_fonts(GuestState& state,Gue
         if(gui_.memory_fonts.size()>=256){last_error_=8;return finish(0);}
         const auto target=reference?scalable_font::open_target(filesystem_,*reference):file;
         if(target.error){last_error_=target.error;return finish(0);}
-        auto faces=native_load_font_faces(*target.bytes);if(faces.empty()){last_error_=13;return finish(0);}
+        auto faces=native_load_font_faces(native_font_bytes(target.bytes));if(faces.empty()){last_error_=13;return finish(0);}
         const auto count=static_cast<std::uint32_t>(faces.size());
         const auto handle=gui_.next_object++;
         auto [entry,inserted]=gui_.file_fonts.try_emplace(key);
@@ -650,11 +650,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_fonts(GuestState& state,Gue
             const auto tag=static_cast<std::uint32_t>(arg(1)),offset=static_cast<std::uint32_t>(arg(2)),capacity=static_cast<std::uint32_t>(arg(4));
             // Windows tag 為 little-endian DWORD，CoreText 使用 OpenType big-endian tag。
             const auto swapped=((tag&255U)<<24)|((tag&0xff00U)<<8)|((tag>>8)&0xff00U)|(tag>>24);
-            const auto bytes=tag?native_font_table(*face,swapped):native_font_file(*face);
+            // 分段讀取整份檔案時沿用匯出快取，不為每段複製一次。
+            const auto file=tag?NativeFontBytes{}:native_font_file(*face);
+            const auto table=tag?native_font_table(*face,swapped):std::vector<std::uint8_t>{};
+            const std::span<const std::uint8_t> bytes=file?std::span<const std::uint8_t>(*file):std::span<const std::uint8_t>(table);
             if(bytes.empty() || offset>=bytes.size())return fail(87);
             const auto available=static_cast<std::uint32_t>(bytes.size()-offset);
             if(!arg(3) || !capacity)return finish(available);
-            const auto count=std::min(capacity,available);memory.check(GuestAddress{arg(3)},count,Access::Write);memory.write(GuestAddress{arg(3)},std::span<const std::uint8_t>{bytes}.subspan(offset,count));return finish(count);
+            const auto count=std::min(capacity,available);memory.check(GuestAddress{arg(3)},count,Access::Write);memory.write(GuestAddress{arg(3)},bytes.subspan(offset,count));return finish(count);
         }catch(const MemoryFault&){return fail(998);}
         if(name.starts_with("GetTextFace"))try{
             const auto capacity=static_cast<std::int32_t>(arg(1));if(capacity<0)return fail(87);

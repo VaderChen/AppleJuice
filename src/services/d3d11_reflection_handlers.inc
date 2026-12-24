@@ -45,6 +45,13 @@
             const auto variable=[&]()->const dxbc::Variable*{const auto b=buffer();return b && id->reflection_variable<b->variables.size()?&b->variables[id->reflection_variable]:nullptr;};
             const auto stat=[&](unsigned index){return index<r.statistics.size()?r.statistics[index]:0U;};
             const auto words=[&](std::uint64_t out,std::span<const std::uint32_t> values){memory.check(GuestAddress{out},values.size()*4,Access::Write);for(std::size_t i=0;i<values.size();++i)memory.store(GuestAddress{out+i*4},32,values[i]);};
+            // 反射會以子介面代表查無資料。應用程式經常用 GetDesc 探測選用欄位，
+            // 直接回報原有 HRESULT，不為每次查無資料展開宿主呼叫堆疊。
+            const auto missing_descriptor=[&]{
+                bridge.last_error.assign("D3D11 參數或狀態不合法：").append(symbol);
+                trace_invalid_argument();
+                result=invalid;
+            };
             if(symbol=="ReflectDesc"){
                 require(arg(1));const auto ptr_at=x86_?4U:8U,fields_at=ptr_at+pointer_size;
                 std::vector<std::uint32_t> fields{r.flags,static_cast<unsigned>(r.buffers.size()),static_cast<unsigned>(r.bindings.size()),static_cast<unsigned>(r.signatures[0].size()),static_cast<unsigned>(r.signatures[1].size())};
@@ -70,35 +77,50 @@
                 result=sub(Kind::ReflectionVariable,bi,vi,nullptr,0);
             }else if(symbol=="ReflectBinding" || symbol=="ReflectBindingByName"){
                 unsigned index=u32(1);if(symbol=="ReflectBindingByName"){const auto name=arg(1)?read_ansi(memory,arg(1)):std::string{};index=UINT32_MAX;for(unsigned i=0;i<r.bindings.size();++i)if(r.bindings[i].name==name){index=i;break;}}
-                require(index<r.bindings.size() && arg(2));const auto& b=r.bindings[index];write_pointer(arg(2),string(b.name));const std::array values{b.type,b.slot,b.count,b.flags,b.format,b.dimension,b.samples};words(arg(2)+pointer_size,values);
-                if(root->sequence==1012){const std::array d3d12{b.space,b.id};words(arg(2)+pointer_size+28,d3d12);}
-            }else if(symbol=="ReflectInput" || symbol=="ReflectOutput" || symbol=="ReflectPatch"){
-                const auto kind=symbol=="ReflectInput"?0U:symbol=="ReflectOutput"?1U:2U;require(u32(1)<r.signatures[kind].size() && arg(2));const auto& s=r.signatures[kind][u32(1)];
-                const bool d3d10=root->sequence<40;
-                const auto size=pointer_size+(d3d10?20U:root->sequence>=46?28U:24U);
-                memory.fill(GuestAddress{arg(2)},0,size);write_pointer(arg(2),string(s.name));
-                // 33／34 的簽章尚未宣告 TARGET 以上的系統語義。保留 D3D10 原始入口既有語義。
-                const auto system=root->sequence>=33 && root->sequence<35 && s.system>=64?0U:s.system;
-                const std::array values{s.index,s.reg,system,s.component,s.mask|(s.used<<8),s.stream};
-                words(arg(2)+pointer_size,std::span(values).first(d3d10?5:6));
-                if(root->sequence>=46)memory.store(GuestAddress{arg(2)+pointer_size+24},32,s.precision);
-            }else if(symbol=="ReflectBufferDesc"){
-                const auto b=buffer();require(b && arg(1));write_pointer(arg(1),string(b->name));const std::array values{b->type,static_cast<unsigned>(b->variables.size()),b->size,b->flags};words(arg(1)+pointer_size,values);
-            }else if(symbol=="ReflectVariableDesc"){
-                const auto v=variable();require(v && arg(1));const unsigned value_at=x86_?16U:24U,tail=value_at+pointer_size;
-                const bool short_desc=root->sequence<=40; // 41 起的變數描述才有紋理／取樣器範圍欄位。
-                memory.fill(GuestAddress{arg(1)},0,short_desc?tail:tail+16);write_pointer(arg(1),string(v->name));const std::array values{v->offset,v->size,v->flags};words(arg(1)+pointer_size,values);
-                if(!v->initial.empty()){
-                    // 預設值區塊屬於反射物件，同一變數每次回傳同一指標（原本每次 GetDesc 都配置新區塊，直到釋放反射物件才歸還）。
-                    const auto key=(std::uint64_t{id->reflection_buffer}<<32)|id->reflection_variable;
-                    auto cached=root->reflection_initials.find(key);
-                    if(cached==root->reflection_initials.end()){
-                        const auto address=allocate_heap(memory,v->initial.size());if(!address)throw std::bad_alloc{};root->allocations.push_back(address);
-                        memory.write(GuestAddress{address},v->initial);cached=root->reflection_initials.emplace(key,address).first;
-                    }
-                    write_pointer(arg(1)+value_at,cached->second);
+                if(index>=r.bindings.size() || !arg(2))missing_descriptor();
+                else{
+                    const auto& b=r.bindings[index];write_pointer(arg(2),string(b.name));const std::array values{b.type,b.slot,b.count,b.flags,b.format,b.dimension,b.samples};words(arg(2)+pointer_size,values);
+                    if(root->sequence==1012){const std::array d3d12{b.space,b.id};words(arg(2)+pointer_size+28,d3d12);}
                 }
-                if(!short_desc){const std::array bindings{v->texture,v->textures,v->sampler,v->samplers};words(arg(1)+tail,bindings);}
+            }else if(symbol=="ReflectInput" || symbol=="ReflectOutput" || symbol=="ReflectPatch"){
+                const auto kind=symbol=="ReflectInput"?0U:symbol=="ReflectOutput"?1U:2U;
+                if(u32(1)>=r.signatures[kind].size() || !arg(2))missing_descriptor();
+                else{
+                    const auto& s=r.signatures[kind][u32(1)];
+                    const bool d3d10=root->sequence<40;
+                    const auto size=pointer_size+(d3d10?20U:root->sequence>=46?28U:24U);
+                    memory.fill(GuestAddress{arg(2)},0,size);write_pointer(arg(2),string(s.name));
+                    // 33／34 的簽章尚未宣告 TARGET 以上的系統語義。保留 D3D10 原始入口既有語義。
+                    const auto system=root->sequence>=33 && root->sequence<35 && s.system>=64?0U:s.system;
+                    const std::array values{s.index,s.reg,system,s.component,s.mask|(s.used<<8),s.stream};
+                    words(arg(2)+pointer_size,std::span(values).first(d3d10?5:6));
+                    if(root->sequence>=46)memory.store(GuestAddress{arg(2)+pointer_size+24},32,s.precision);
+                }
+            }else if(symbol=="ReflectBufferDesc"){
+                const auto b=buffer();
+                if(!b || !arg(1))missing_descriptor();
+                else{
+                    write_pointer(arg(1),string(b->name));const std::array values{b->type,static_cast<unsigned>(b->variables.size()),b->size,b->flags};words(arg(1)+pointer_size,values);
+                }
+            }else if(symbol=="ReflectVariableDesc"){
+                const auto v=variable();
+                if(!v || !arg(1))missing_descriptor();
+                else{
+                    const unsigned value_at=x86_?16U:24U,tail=value_at+pointer_size;
+                    const bool short_desc=root->sequence<=40; // 41 起的變數描述才有紋理／取樣器範圍欄位。
+                    memory.fill(GuestAddress{arg(1)},0,short_desc?tail:tail+16);write_pointer(arg(1),string(v->name));const std::array values{v->offset,v->size,v->flags};words(arg(1)+pointer_size,values);
+                    if(!v->initial.empty()){
+                        // 預設值區塊屬於反射物件，同一變數每次回傳同一指標（原本每次 GetDesc 都配置新區塊，直到釋放反射物件才歸還）。
+                        const auto key=(std::uint64_t{id->reflection_buffer}<<32)|id->reflection_variable;
+                        auto cached=root->reflection_initials.find(key);
+                        if(cached==root->reflection_initials.end()){
+                            const auto address=allocate_heap(memory,v->initial.size());if(!address)throw std::bad_alloc{};root->allocations.push_back(address);
+                            memory.write(GuestAddress{address},v->initial);cached=root->reflection_initials.emplace(key,address).first;
+                        }
+                        write_pointer(arg(1)+value_at,cached->second);
+                    }
+                    if(!short_desc){const std::array bindings{v->texture,v->textures,v->sampler,v->samplers};words(arg(1)+tail,bindings);}
+                }
             }else if(symbol=="ReflectVariableType"){
                 const auto v=variable();result=sub(Kind::ReflectionType,id->reflection_buffer,id->reflection_variable,v?v->type.get():nullptr,0);
             }else if(symbol=="ReflectVariableBuffer")result=sub(Kind::ReflectionBuffer,id->reflection_buffer,UINT32_MAX,nullptr,0);
@@ -106,10 +128,14 @@
                 const auto v=variable();result=UINT32_MAX;
                 if(v && buffer()->type==2 && u32(1)<std::max(1U,v->type->elements))result=v->offset+u32(1);
             }else if(symbol=="ReflectTypeDesc"){
-                const auto t=id->reflection_type;require(t && arg(1));const unsigned name_at=x86_?28U:32U;
-                const bool short_desc=root->sequence<40; // D3D10_SHADER_TYPE_DESC 沒有 Name
-                memory.fill(GuestAddress{arg(1)},0,short_desc?28U:name_at+pointer_size);const std::array values{t->classification,t->base,t->rows,t->columns,t->elements,static_cast<unsigned>(t->members.size()),id->reflection_offset};words(arg(1),values);
-                if(!short_desc && !t->name.empty())write_pointer(arg(1)+name_at,string(t->name));
+                const auto t=id->reflection_type;
+                if(!t || !arg(1))missing_descriptor();
+                else{
+                    const unsigned name_at=x86_?28U:32U;
+                    const bool short_desc=root->sequence<40; // D3D10_SHADER_TYPE_DESC 沒有 Name
+                    memory.fill(GuestAddress{arg(1)},0,short_desc?28U:name_at+pointer_size);const std::array values{t->classification,t->base,t->rows,t->columns,t->elements,static_cast<unsigned>(t->members.size()),id->reflection_offset};words(arg(1),values);
+                    if(!short_desc && !t->name.empty())write_pointer(arg(1)+name_at,string(t->name));
+                }
             }else if(symbol=="ReflectMemberByIndex" || symbol=="ReflectMemberByName" || symbol=="ReflectMemberName"){
                 const auto t=id->reflection_type;unsigned index=u32(1);
                 if(symbol=="ReflectMemberByName"){const auto name=arg(1)?read_ansi(memory,arg(1)):std::string{};index=UINT32_MAX;if(t)for(unsigned i=0;i<t->members.size();++i)if(t->members[i].name==name){index=i;break;}}

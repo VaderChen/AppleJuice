@@ -1,9 +1,11 @@
 #pragma once
 #include "x64arm/windows_abi.hpp"
+#include <bit>
+#include <cstdint>
 #include <functional>
 #include <span>
+#include <stdexcept>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -20,34 +22,63 @@ struct ServiceDescriptorAudit {
     std::vector<std::uint16_t> origin;std::vector<ServiceDescriptorDropped> dropped;
 };
 
-inline std::vector<WindowsServiceDescriptor> combine_service_descriptors(
-    std::span<const ServiceDescriptorGroup> groups,ServiceDescriptorAudit* audit=nullptr) {
-    using Key=std::pair<std::string_view,std::string_view>;
-    struct Hash {
-        std::size_t operator()(const Key& key) const noexcept {
-            const auto family=std::hash<std::string_view>{}(key.first);
-            const auto symbol=std::hash<std::string_view>{}(key.second);
-            return family ^ (symbol+0x9e3779b9U+(family<<6)+(family>>2));
+// 合併時就建立查詢索引。每槽只記第一筆描述項的序號加一，零代表空槽。
+// 直接附加的重複項仍有獨立的 ABI 與路由。索引不持有描述表的位址，移動目錄後仍有效。
+class ServiceDescriptorIndex {
+    std::vector<std::uint32_t> slots_;
+    std::size_t locate(std::span<const WindowsServiceDescriptor> table,
+                       std::string_view family,std::string_view symbol) const noexcept {
+        const auto first=std::hash<std::string_view>{}(family);
+        const auto second=std::hash<std::string_view>{}(symbol);
+        const auto mask=slots_.size()-1;
+        auto pos=(first^(second+0x9e3779b9U+(first<<6)+(first>>2)))&mask;
+        while(const auto code=slots_[pos]){
+            const auto& item=table[code-1];
+            if(item.family==family && item.symbol==symbol)break;
+            pos=(pos+1)&mask;
         }
-    };
+        return pos;
+    }
+    friend std::vector<WindowsServiceDescriptor> combine_service_descriptors(
+        std::span<const ServiceDescriptorGroup>,ServiceDescriptorAudit*,ServiceDescriptorIndex*);
+public:
+    std::size_t find(std::span<const WindowsServiceDescriptor> table,
+                     std::string_view family,std::string_view symbol) const noexcept {
+        if(slots_.empty())return table.size();
+        const auto code=slots_[locate(table,family,symbol)];
+        return code?code-1:table.size();
+    }
+};
+
+inline std::vector<WindowsServiceDescriptor> combine_service_descriptors(
+    std::span<const ServiceDescriptorGroup> groups,ServiceDescriptorAudit* audit=nullptr,
+    ServiceDescriptorIndex* names=nullptr) {
     std::size_t capacity=0;
-    for(const auto& group:groups)capacity+=group.descriptors.size();
+    for(const auto& group:groups){
+        if(group.descriptors.size()>UINT32_MAX-capacity)throw std::length_error("服務入口表過大");
+        capacity+=group.descriptors.size();
+    }
     std::vector<WindowsServiceDescriptor> result;
     result.reserve(capacity);
-    std::unordered_map<Key,std::size_t,Hash> seen;
-    seen.reserve(capacity);
-    // 索引只用於排重，不排序輸出。原本直接附加的 provider 保留重複項；
-    // 排重的 provider 維持先出現的家族／名稱與完整 ABI 優先權。
+    ServiceDescriptorIndex seen;
+    // 表格最多填滿三分之二，未命中的線性探測一定會遇到空槽。
+    if(capacity)seen.slots_.resize(std::bit_ceil(capacity+(capacity+1)/2));
     std::uint16_t index=0;
     for(const auto& group:groups){
         if(audit){audit->groups.push_back(group.name);audit->unique.push_back(group.unique);}
         for(const auto& item:group.descriptors){
-            const auto [found,first]=seen.try_emplace(Key{item.family,item.symbol},result.size());
-            if(!group.unique || first){result.push_back(item);if(audit)audit->origin.push_back(index);}
-            else if(audit)audit->dropped.push_back({item,index,found->second});
+            auto& code=seen.slots_[seen.locate(result,item.family,item.symbol)];
+            if(code && group.unique){
+                if(audit)audit->dropped.push_back({item,index,code-1});
+                continue;
+            }
+            result.push_back(item);
+            if(!code)code=static_cast<std::uint32_t>(result.size());
+            if(audit)audit->origin.push_back(index);
         }
         ++index;
     }
+    if(names)*names=std::move(seen);
     return result;
 }
 }

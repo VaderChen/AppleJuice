@@ -13,7 +13,7 @@ std::uint64_t WindowsServices::queue_http_callback(const GuestState& state,Guest
     const auto found=runtime_.http.handles.find(handle);
     if(found==runtime_.http.handles.end() || !found->second.callback)return 0;
     if(found->second.inet?!context:!(found->second.callback_flags&status))return 0;
-    if(registered_waits_.size()>=64)throw std::bad_alloc{};
+    if(pool_workers_full())throw std::bad_alloc{};
     // callback 使用共用工作執行緒；宿主 PAC 執行緒不會直接進入客體程式碼。
     // 狀態回呼會在應用程式的回呼內繼續呼叫 WinHTTP 與解析回應，堆疊比照執行緒池的預設大小。
     const auto worker=acquire_wait_worker(state,memory,1024*1024);if(!worker)throw std::bad_alloc{};

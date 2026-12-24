@@ -16,17 +16,23 @@ AppleJuice は、Apple Silicon Mac 上で対応する Windows アプリケーシ
 
 ## Geekbench 7 CPU スコア
 
-2026年11月25日、同じ Apple M4 Pro（64 GB、macOS 27.2.1）で Geekbench 7.0.0 Pro（build 703423）を測定しました。AppleJuice では Launcher 0.26.1125（build 1313）で Windows x86_64 版を、Rosetta 2 では macOS x86_64 版を、ネイティブ環境では macOS ARM64 版を実行しました。
+2026年12月24日、同じ Apple M4 Pro（64 GB、macOS 27.3）で Geekbench 7.0.0 Pro（build 703423）を測定しました。AppleJuice では Launcher 0.26.1224（build 1231）で Windows x86_64 版を、Rosetta 2 では macOS x86_64 版を、ネイティブ環境では macOS ARM64 版を実行しました。
 
 各環境で CPU 構成ごとに全項目を1回測定し、各項目はウォームアップ1回、計測3回としました。グラフの値は Geekbench が出力した公式スコアで、高いほど高速です。1 CPU はシングルコアの16項目、2 CPU と 4 CPU はマルチコア対応の8項目です。CPU 数は各項目で実際に使用したワーカースレッド数です。
 
 | CPU 構成 | AppleJuice | Rosetta 2 | ネイティブ ARM64 |
 |---:|---:|---:|---:|
-| 1 CPU | 1,387 | 1,281 | 3,057 |
-| 2 CPU | 2,251 | 2,100 | 5,604 |
-| 4 CPU | 4,137 | 3,990 | 10,784 |
+| 1 CPU | 1,551 | 1,344 | 3,293 |
+| 2 CPU | 2,647 | 2,144 | 5,395 |
+| 4 CPU | 4,845 | 3,756 | 10,912 |
 
-![1 CPU・2 CPU・4 CPU の総合スコア](../../docs/images/geekbench7-scores-2026-11-25/cpu.png)
+![1 CPU・2 CPU・4 CPU の総合スコア](../../docs/images/geekbench7-scores-2026-12-24/cpu.png)
+
+![1 CPU の項目別スコア](../../docs/images/geekbench7-scores-2026-12-24/workloads-1.png)
+
+![2 CPU の項目別スコア](../../docs/images/geekbench7-scores-2026-12-24/workloads-2.png)
+
+![4 CPU の項目別スコア](../../docs/images/geekbench7-scores-2026-12-24/workloads-4.png)
 
 [項目別スコアを見る](https://vaderchen.github.io/AppleJuice/geekbench7/?lang=ja)
 

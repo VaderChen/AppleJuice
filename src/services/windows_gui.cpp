@@ -428,6 +428,7 @@ void WindowsServices::pump_gui(GuestMemory& memory, bool wait,std::uint64_t wait
         gui_.clipboard_poll_deadline=runtime_.clock_ticks+160000;refresh_clipboard();
     }
     trace.next("remote_frames");poll_remote_frames();
+    trace.next("window_events");poll_window_events();
     if (auto* thumbnails = dwm_thumbnails(processes_); thumbnails && (!thumbnails->entries.empty() || !thumbnails->iconic.empty())) {
 #include "windows_dwm_thumbnail_render.inc"
         dwm_refresh(*thumbnails, false);
@@ -698,7 +699,7 @@ void WindowsServices::pump_gui(GuestMemory& memory, bool wait,std::uint64_t wait
 void WindowsServices::append_window_event(std::vector<GuestCallback>& callbacks,std::uint64_t window,WindowObjectEvent kind){
     const auto event=static_cast<std::uint32_t>(kind);
     if(std::any_of(gui_.event_hooks.begin(),gui_.event_hooks.end(),[&](const auto& item){
-        return item.second.minimum<=event && event<=item.second.maximum;
+        return item.second.minimum<=event && event<=item.second.maximum && (!item.second.process || item.second.process==process_id());
     }))callbacks.push_back({resolve("user32.dll","NotifyWinEvent").value,{event,window,0,0}});
 }
 void WindowsServices::destroy_window(GuestState& state, GuestMemory& memory, std::uint64_t handle, bool default_proc) {

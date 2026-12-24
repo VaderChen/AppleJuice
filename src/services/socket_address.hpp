@@ -10,7 +10,9 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <vector>
 #include <span>
 namespace x64arm::socket_detail {
@@ -47,6 +49,64 @@ inline int copy_accept_options(int source,int target){
     const auto flags=::fcntl(source,F_GETFL),target_flags=::fcntl(target,F_GETFL);if(flags<0 || target_flags<0 || ::fcntl(target,F_SETFL,(target_flags&~O_NONBLOCK)|(flags&O_NONBLOCK))<0)return -1;
     return 0;
 }
+inline bool is_loopback_peer(const sockaddr* address,socklen_t size) noexcept {
+    if(!address || size<sizeof(sockaddr))return false;
+    if(address->sa_family==AF_INET && size>=sizeof(sockaddr_in))
+        return (ntohl(reinterpret_cast<const sockaddr_in*>(address)->sin_addr.s_addr)>>24)==127;
+    if(address->sa_family!=AF_INET6 || size<sizeof(sockaddr_in6))return false;
+    const auto& ip=reinterpret_cast<const sockaddr_in6*>(address)->sin6_addr;
+    return IN6_IS_ADDR_LOOPBACK(&ip) || (IN6_IS_ADDR_V4MAPPED(&ip) && ip.s6_addr[12]==127);
+}
+// 本機 TCP 在小封包往返後反向大量傳送時，Darwin 的延遲確認可能多等約 100 ms。
+// 只調整本機連線的確認頻率，保留接收視窗的自動調節及應用程式選項。
+inline bool loopback_ack_enabled() noexcept {
+    static const bool enabled=[]{
+        const auto* setting=std::getenv("X64ARM_SOCKET_LOOPBACK_ACK");
+        return !setting || std::string_view(setting)!="0";
+    }();
+    return enabled;
+}
+inline void tune_loopback_tcp(int fd,const sockaddr* peer,socklen_t size) noexcept {
+#if defined(__APPLE__) && defined(TCP_SENDMOREACKS)
+    if(!is_loopback_peer(peer,size))return;
+    const auto saved=errno;
+    if(loopback_ack_enabled()){
+        const int one=1;
+        (void)::setsockopt(fd,IPPROTO_TCP,TCP_SENDMOREACKS,&one,sizeof(one));
+    }
+    errno=saved;
+#else
+    (void)fd;(void)peer;(void)size;
+#endif
+}
+// 大批資料抵達後，持續提高確認頻率反而會把後續傳輸拆成較多小筆。
+// 沿用 socket 本身的狀態，複製描述元也能觀察相同選項；不另建以 fd 為鍵的快取。
+inline void finish_loopback_ack(const NativeSocket& socket,ssize_t received,int flags) noexcept {
+#if defined(__APPLE__) && defined(TCP_SENDMOREACKS)
+    if(received<32*1024 || socket.type!=SOCK_STREAM || (flags&(MSG_PEEK|MSG_OOB)) ||
+       (socket.family!=AF_INET && socket.family!=AF_INET6))return;
+    const auto saved=errno;
+    const auto fd=socket.descriptor;
+    int current{};socklen_t length=sizeof(current);
+    if(loopback_ack_enabled() && ::getsockopt(fd,IPPROTO_TCP,TCP_SENDMOREACKS,&current,&length)==0 && current){
+        sockaddr_storage address{};length=sizeof(address);
+        auto* peer=reinterpret_cast<sockaddr*>(&address);
+        if(!::getpeername(fd,peer,&length) && is_loopback_peer(peer,length)){
+            const int zero=0;
+            (void)::setsockopt(fd,IPPROTO_TCP,TCP_SENDMOREACKS,&zero,sizeof(zero));
+        }
+    }
+    errno=saved;
+#else
+    (void)socket;(void)received;(void)flags;
+#endif
+}
+inline int connect_socket(const NativeSocket& socket,const sockaddr* peer,socklen_t size){
+    const auto status=::connect(socket.descriptor,peer,size);
+    if(socket.type==SOCK_STREAM && (!status || errno==EINPROGRESS))
+        tune_loopback_tcp(socket.descriptor,peer,size);
+    return status;
+}
 // accept、WSAAccept、AcceptEx 共用：CF_DEFER 保留的連線先於新的原生佇列項目。
 // 原生呼叫永不堵住協調者；呼叫端負責客體等待、事件重新啟用與選項繼承。
 inline int accept_socket_connection(NativeSocket& listener,sockaddr* peer=nullptr,socklen_t* size=nullptr){
@@ -57,8 +117,12 @@ inline int accept_socket_connection(NativeSocket& listener,sockaddr* peer=nullpt
     }
     const auto flags=::fcntl(listener.descriptor,F_GETFL);
     if(flags<0 || ::fcntl(listener.descriptor,F_SETFL,flags|O_NONBLOCK)<0)return -1;
+    sockaddr_storage local{};socklen_t length=sizeof(local);
+    if(!peer){peer=reinterpret_cast<sockaddr*>(&local);size=&length;}
+    const auto capacity=size?*size:0;
     const auto fd=::accept(listener.descriptor,peer,size);const auto error=errno;
     if(::fcntl(listener.descriptor,F_SETFL,flags)<0){const auto restore_error=errno;if(fd>=0)::close(fd);errno=restore_error;return -1;}
+    if(fd>=0 && size && listener.type==SOCK_STREAM)tune_loopback_tcp(fd,peer,std::min(capacity,*size));
     errno=error;return fd;
 }
 struct Address {sockaddr_storage storage{};socklen_t size{};};

@@ -75,16 +75,17 @@ public:
     void graphics_mips(const GraphicsView& view) override {post([this,view]{inner_->graphics_mips(view);});}
     void graphics_uav_barrier() override {post([this]{inner_->graphics_uav_barrier();});}
     void graphics_transition_barrier() override {post([this]{inner_->graphics_transition_barrier();});}
+    void graphics_order_encoders() override {if(!ordered_.exchange(true))post([this]{inner_->graphics_order_encoders();});}
     void graphics_clear_barrier(const std::shared_ptr<GraphicsResource>& resource) override {post([this,resource]{inner_->graphics_clear_barrier(resource);});}
     void graphics_draw(const GraphicsDraw& draw) override {
-        auto copy=std::make_shared<const GraphicsDraw>(draw);post([this,copy]{inner_->graphics_draw(*copy);});
+        auto copy=std::make_shared<const GraphicsDraw>(draw);post([this,copy]{inner_->graphics_draw(*copy);},copy.get());
     }
-    void graphics_draw_retained(const GraphicsDraw& draw) override {post([this,&draw]{inner_->graphics_draw(draw);});}
+    void graphics_draw_retained(const GraphicsDraw& draw) override {post([this,&draw]{inner_->graphics_draw(draw);},&draw);}
     // 不可變快照直接排隊（X64ARM_METAL_SHARED_SNAPSHOT=0 改回複製，對照用）。
     static bool shared_snapshots(){static const bool value=[] {const auto* text=std::getenv("X64ARM_METAL_SHARED_SNAPSHOT");return !text || std::string_view(text)!="0";}();return value;}
     void graphics_draw_shared(const std::shared_ptr<const GraphicsDraw>& draw) override {
         if(!shared_snapshots()){graphics_draw(*draw);return;}
-        post([this,draw]{inner_->graphics_draw(*draw);});
+        post([this,draw]{inner_->graphics_draw(*draw);},draw.get());
     }
     void graphics_dispatch_shared(const std::shared_ptr<const GraphicsStage>& stage,std::array<std::uint32_t,3> groups) override {
         if(!shared_snapshots()){graphics_dispatch(*stage,groups);return;}
@@ -142,6 +143,7 @@ public:
     std::shared_ptr<GraphicsHeap> graphics_heap(std::uint64_t size,bool zeroed) override {return inner_->graphics_heap(size,zeroed);}
     std::shared_ptr<GraphicsResource> graphics_resource_placed(const GraphicsResourceDesc& desc,const std::shared_ptr<GraphicsHeap>& heap,std::uint64_t offset) override {return inner_->graphics_resource_placed(desc,heap,offset);}
     bool graphics_tiled_supported() override {return inner_->graphics_tiled_supported();}
+    MeshSupport graphics_mesh_support()const noexcept override {return inner_->graphics_mesh_support();}
     bool graphics_atomic64_supported() override {return inner_->graphics_atomic64_supported();}
     std::shared_ptr<GraphicsResource> graphics_resource_reserved(const GraphicsResourceDesc& desc,std::uint64_t length) override {return inner_->graphics_resource_reserved(desc,length);}
     GraphicsTiling graphics_resource_tiling(const std::shared_ptr<GraphicsResource>& resource) override {return inner_->graphics_resource_tiling(resource);}
@@ -284,10 +286,28 @@ public:
             " metal_command_sync_wait_ns="+std::to_string(until_ns+full_ns)+
             " metal_command_sync_until_waits="+std::to_string(until_count)+" metal_command_sync_until_wait_ns="+std::to_string(until_ns)+
             " metal_command_sync_full_waits="+std::to_string(full_count)+" metal_command_sync_full_wait_ns="+std::to_string(full_ns)+
-            " metal_command_busy_ns="+std::to_string(busy_ns_.load(std::memory_order_relaxed))+" metal_command_tasks="+std::to_string(completed_.load(std::memory_order_relaxed))+"\n";
+            " metal_command_busy_ns="+std::to_string(busy_ns_.load(std::memory_order_relaxed))+" metal_command_tasks="+std::to_string(completed_.load(std::memory_order_relaxed))+
+            " metal_command_batches="+std::to_string(batches_.load(std::memory_order_relaxed))+"\n";
     }
     std::string capture(const std::filesystem::path& path) override {graphics_sync();return inner_->capture(path);}
     GraphicsView graphics_drawable(bool depth) override {graphics_sync();return inner_->graphics_drawable(depth);}
+    // 只在同一命令執行緒內借用。工作仍在佇列內，直至本次呼叫返回才會依序
+    // 執行與釋放。不得將快照指標交給非同步編譯的完成回呼。
+    static unsigned following_draws(NativeOpenGlContext& inner,std::span<const GraphicsDraw*> draws){
+        auto* owner=current_instance();
+        if(!owner || owner->inner_.get()!=&inner || owner->active_batch_.empty())return 0;
+        unsigned count=0,remaining=64;
+        const auto collect=[&](const auto& tasks,std::size_t first){
+            for(auto i=first;i<tasks.size() && remaining && count<draws.size();++i,--remaining)
+                if(const auto* draw=tasks[i].draw)draws[count++]=draw;
+        };
+        collect(owner->active_batch_,1);
+        if(remaining && count<draws.size()){
+            std::lock_guard lock(owner->mutex_);
+            collect(owner->queue_,0);
+        }
+        return count;
+    }
 private:
     static bool& on_worker() noexcept {static thread_local bool value=false;return value;}
     // 目前執行緒所屬的命令執行緒實例（診斷：X64ARM_TRACE_FENCE_RELAY=1 時記錄跨實例內嵌執行）。
@@ -334,10 +354,10 @@ private:
             if(error)std::rethrow_exception(error);
         }
     }
-    template<class Task> void post(Task&& task,const char* operation=__builtin_FUNCTION()) {
+    template<class Task> void post(Task&& task,const GraphicsDraw* draw=nullptr,const char* operation=__builtin_FUNCTION()) {
         if(on_worker()){note_cross_instance(operation);task();return;}
         bool wake=false;
-        {std::lock_guard lock(mutex_);queue_.push_back({std::forward<Task>(task),operation});queued_.store(++submitted_,std::memory_order_release);wake=sleeping_;}
+        {std::lock_guard lock(mutex_);queue_.emplace_back(std::forward<Task>(task),operation,draw);queued_.store(++submitted_,std::memory_order_release);wake=sleeping_;}
         if(wake)cv_.notify_one();
     }
     void run() {
@@ -348,15 +368,17 @@ private:
         if(static const bool qos=[] {const auto* value=std::getenv("X64ARM_METAL_COMMAND_QOS");return !value || std::string_view(value)!="0";}();qos)
             (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
 #endif
+        // 只有這條執行緒會取出工作。鎖內交換兩個佇列，鎖外逐筆執行與解構。
+        // 新進工作一律排在本批之後；停止時也要處理完本批及已經排入的下一批。
+        auto& batch=active_batch_;
+        std::uint64_t completed=0,batches=0;
         for(;;){
-            PendingTask pending;
-            auto& task=pending.run;
-            {
+            if(batch.empty()){
                 std::unique_lock lock(mutex_);
                 // 同成品診斷對照專用；正常執行不輪詢空佇列。
                 if(legacy_idle_spin_ && queue_.empty()){
                     lock.unlock();
-                    for(unsigned i=0;i<200000 && queued_.load(std::memory_order_acquire)==taken_ && !stop_requested_.load(std::memory_order_acquire);++i)
+                    for(unsigned i=0;i<200000 && queued_.load(std::memory_order_acquire)==completed && !stop_requested_.load(std::memory_order_acquire);++i)
 #if defined(__aarch64__)
                         __builtin_arm_yield();
 #else
@@ -370,7 +392,7 @@ private:
                 if(idle_spin_ns_ && !legacy_idle_spin_ && queue_.empty() && !stopping_){
                     lock.unlock();
                     const auto deadline=std::chrono::steady_clock::now()+std::chrono::nanoseconds(idle_spin_ns_);
-                    for(unsigned i=1;queued_.load(std::memory_order_acquire)==taken_ && !stop_requested_.load(std::memory_order_acquire);++i){
+                    for(unsigned i=1;queued_.load(std::memory_order_acquire)==completed && !stop_requested_.load(std::memory_order_acquire);++i){
 #if defined(__aarch64__)
                         __builtin_arm_yield();
 #endif
@@ -382,12 +404,15 @@ private:
                 // 空佇列直接等待；停止時仍依序完成已排入的命令。
                 while(queue_.empty() && !stopping_){sleeping_=true;cv_.wait(lock);sleeping_=false;}
                 if(queue_.empty())return;
-                pending=std::move(queue_.front());queue_.pop_front();++taken_;
+                batch.swap(queue_);
+                batches_.store(++batches,std::memory_order_relaxed);
             }
+            auto& pending=batch.front();
+            const auto operation=pending.operation;
             // 忙碌時間（執行工作，不含等待佇列）：診斷用，只在提交追蹤或繪製計時開啟時量測。
             static const bool timing=std::getenv("X64ARM_TRACE_D3D12_SUBMIT") || std::getenv("X64ARM_TRACE_METAL_DRAW_TIME") || metal_stall_threshold_us();
             const auto task_start=timing?clock_gettime_nsec_np(CLOCK_UPTIME_RAW):0;
-            try{task();}
+            try{pending.run();}
             catch(const std::exception& error){
                 if(on_error_)on_error_(error.what());
                 else{std::lock_guard lock(mutex_);if(!error_)error_=std::current_exception();failed_.store(true,std::memory_order_release);}
@@ -396,9 +421,10 @@ private:
                 if(on_error_)on_error_("未知例外");
                 else{std::lock_guard lock(mutex_);if(!error_)error_=std::current_exception();failed_.store(true,std::memory_order_release);}
             }
-            task=nullptr;
-            if(task_start){const auto spent=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-task_start;busy_ns_.fetch_add(spent,std::memory_order_relaxed);metal_stall_note("encoder_task",spent/1000,pending.operation);}
-            completed_.fetch_add(1,std::memory_order_acq_rel);
+            // 釋放這筆工作保留的物件後才發布票號。仍逐筆喚醒等待快照的呼叫端。
+            batch.pop_front();
+            if(task_start){const auto spent=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-task_start;busy_ns_.fetch_add(spent,std::memory_order_relaxed);metal_stall_note("encoder_task",spent/1000,operation);}
+            completed_.store(++completed,std::memory_order_release);
             if(native_ticket_wait_)completed_.notify_all();
             else{std::lock_guard lock(mutex_);if(waiting_)idle_cv_.notify_all();}
         }
@@ -406,18 +432,19 @@ private:
     std::shared_ptr<NativeOpenGlContext> inner_;
     std::function<void(const std::string&)> on_error_;
     std::mutex mutex_;std::condition_variable cv_,idle_cv_;
-    struct PendingTask {std::function<void()> run;const char* operation{};};
+    struct PendingTask {std::function<void()> run;const char* operation{};const GraphicsDraw* draw{};};
+    std::deque<PendingTask> active_batch_;
     std::deque<PendingTask> queue_;
     const bool legacy_idle_spin_=[] {const auto* value=std::getenv("X64ARM_METAL_LEGACY_IDLE_SPIN");return value && std::string_view(value)=="1";}();
     const bool async_query_flush_=[] {const auto* value=std::getenv("X64ARM_METAL_ASYNC_QUERY_FLUSH");return !value || std::string_view(value)!="0";}();
     const bool native_ticket_wait_=[] {const auto* value=std::getenv("X64ARM_METAL_NATIVE_TICKET_WAIT");return !value || std::string_view(value)!="0";}();
     const std::int64_t idle_spin_ns_=[] {const auto* value=std::getenv("X64ARM_METAL_COMMAND_SPIN_US");
         if(!value || !*value)return std::int64_t{20000};const auto us=std::strtoll(value,nullptr,10);return us<0?std::int64_t{0}:std::min<std::int64_t>(us,1000)*1000;}();
-    std::uint64_t submitted_{},taken_{};
-    std::atomic<std::uint64_t> completed_{},queued_{},busy_ns_{};
+    std::uint64_t submitted_{};
+    std::atomic<std::uint64_t> queued_{},completed_{},busy_ns_{},batches_{};
     SyncWaits until_waits_,full_waits_;
     std::atomic<bool> failed_{},stop_requested_{};
-    bool stopping_{},sleeping_{};unsigned waiting_{};
+    bool stopping_{},sleeping_{};unsigned waiting_{};std::atomic_bool ordered_{};
     std::exception_ptr error_;
     std::thread worker_;
 };

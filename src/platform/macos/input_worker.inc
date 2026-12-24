@@ -1,4 +1,4 @@
-// 原生資源及 CFRunLoop 全由同一工作執行緒建立、使用、釋放。
+// HID 資源及 CFRunLoop 全由同一工作執行緒建立、使用、釋放。
 // 背景 QoS 是小核心排程提示，不是假定固定 CPU 編號的 affinity。
 class InputWorker {
 public:
@@ -20,6 +20,7 @@ private:
     std::vector<PointerSample> pointers_;
     std::shared_ptr<const Snapshot> snapshot_;
     bool observes_physical_input_{};
+    CursorBaseline cursor_;
     std::thread thread_;
 
     template<class T> static void append(std::vector<T>& target,std::vector<T> source,std::size_t limit){
@@ -42,11 +43,14 @@ public:
     InputWorker(){
         std::promise<void> ready;auto result=ready.get_future();
         thread_=std::thread([this,ready=std::move(ready)]()mutable{
-            pthread_setname_np("x64arm.input.background");
+            pthread_setname_np("x64arm.input");
             @autoreleasepool {
                 std::unique_ptr<NativeInput> input;
-                // 初始化由前景 API 同步等待；先沿用呼叫端 QoS 完成 HID／framework 載入，避免背景 I/O 節流造成優先權反轉。
-                try{input=std::make_unique<NativeInput>();observes_physical_input_=input->observes_physical_input();publish(*input);const auto error=pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND,0);if(error)throw std::system_error(error,std::generic_category(),"無法設定輸入執行緒背景 QoS");ready.set_value();}
+                // 初始化由前景 API 同步等待；先沿用呼叫端 QoS 完成 HID／framework 載入。
+                // 之後用互動等級：遊戲每幀都等這條執行緒發布的狀態或回覆，背景等級在宿主忙碌時可能數秒拿不到核心。
+                // X64ARM_INPUT_QOS=background 恢復原等級（對照用）。
+                try{input=std::make_unique<NativeInput>(cursor_);observes_physical_input_=input->observes_physical_input();publish(*input);const auto* level=std::getenv("X64ARM_INPUT_QOS");
+                    const auto error=pthread_set_qos_class_self_np(level && std::string_view(level)=="background"?QOS_CLASS_BACKGROUND:QOS_CLASS_USER_INTERACTIVE,0);if(error)throw std::system_error(error,std::generic_category(),"無法設定輸入執行緒 QoS");ready.set_value();}
                 catch(...){ready.set_exception(std::current_exception());return;}
                 auto next=std::chrono::steady_clock::now();
                 for(;;){
@@ -84,8 +88,12 @@ public:
             const auto* value=std::getenv("X64ARM_INPUT_CURSOR_WARP_FAST");
             return !value || std::string_view(value)!="0";
         }();
-        // 取樣模式在 ready 之前發布，之後固定。未取樣實體游標時無基準可重設。
-        if(fast && !observes_physical_input_)return;
+        // 定位必須在回傳前完成。只同步游標座標，不等待背景 HID 掃描和裝置列舉。
+        // 取樣模式在 ready 之前發布，之後固定。
+        if(fast){
+            if(observes_physical_input_)cursor_.sample(false);
+            return;
+        }
         call([](NativeInput& input){input.cursor_warped();});
     }
     std::shared_ptr<const Snapshot> snapshot()const{std::lock_guard lock(mutex_);return snapshot_;}

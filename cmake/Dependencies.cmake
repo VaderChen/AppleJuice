@@ -65,6 +65,7 @@ include("${PROJECT_SOURCE_DIR}/cmake/Vkd3dSparseFeedback.cmake")
 include("${PROJECT_SOURCE_DIR}/cmake/Vkd3dShadingRate.cmake")
 include("${PROJECT_SOURCE_DIR}/cmake/Vkd3dAggregatePhi.cmake")
 include("${PROJECT_SOURCE_DIR}/cmake/Vkd3dAtomic64Typed.cmake")
+include("${PROJECT_SOURCE_DIR}/cmake/Vkd3dNative16Types.cmake")
 # 舊版 shader model 的 PSIZE 使用特殊暫存器；SM4+ 已改為可與其他
 # semantic 共用的輸出暫存器，必須保留真正的 component mask。
 # 上游把 SM1 的全分量規則套到 SM4+，會覆蓋同一暫存器其他輸出的反射。

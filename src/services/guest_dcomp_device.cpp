@@ -3,6 +3,7 @@
 #define INITGUID
 #include <windows.h>
 #include <d3d11_1.h>
+#include <dxgi1_3.h>
 #include <d3dcompiler.h>
 #include <dcomp.h>
 #include <float.h>
@@ -567,7 +568,7 @@ static RECT transformed_clip(const D2D_RECT_F& clip,const Matrix& transform,cons
 }
 
 static HRESULT draw_image(DrawState& draw,ID3D11Texture2D *image,Backend *owner,UINT image_width,UINT image_height,bool ignore_alpha,
-                          const Matrix& transform,const RECT& clip,bool linear) {
+                          const Matrix& transform,const RECT& clip,bool linear,float umax=1,float vmax=1) {
     if(!image)return S_OK;
     if(owner->d3d.get()!=draw.backend->d3d.get())return DXGI_ERROR_INVALID_CALL;
     Vertex quad[6];
@@ -576,7 +577,7 @@ static HRESULT draw_image(DrawState& draw,ID3D11Texture2D *image,Backend *owner,
         const float u=coordinates[i][0],v=coordinates[i][1];
         const auto p=transform.apply(u*image_width,v*image_height);
         if(!finite(p.x) || !finite(p.y))return E_INVALIDARG;
-        quad[i]={2.0f*(p.x/draw.width)-1.0f,1.0f-2.0f*(p.y/draw.height),u,v,
+        quad[i]={2.0f*(p.x/draw.width)-1.0f,1.0f-2.0f*(p.y/draw.height),u*umax,v*vmax,
                  ignore_alpha?0.0f:1.0f};
     }
     D3D11_BUFFER_DESC desc{};
@@ -605,6 +606,19 @@ static HRESULT draw_surface(DrawState& draw,const Surface& surface,const Matrix&
                       surface.alpha==DXGI_ALPHA_MODE_IGNORE,transform,clip,linear);
 }
 // 交換鏈內容：取目前的後方緩衝（宿主在 Present 後仍保留最新畫面於 0 號緩衝）。
+// 來源矩形位於背面緩衝的左上角。先套用交換鏈自己的變換，再套用視覺樹的變換。
+static HRESULT chain_source(IDXGISwapChain1 *chain,UINT& width,UINT& height,Matrix& local) {
+    Reference<IDXGISwapChain2> extended;
+    HRESULT hr=chain->QueryInterface(__uuidof(IDXGISwapChain2),reinterpret_cast<void **>(extended.put()));
+    if(hr==E_NOINTERFACE)return S_OK;
+    if(FAILED(hr))return hr;
+    DXGI_MATRIX_3X2_F m{};
+    hr=extended->GetMatrixTransform(&m);
+    if(hr==DXGI_ERROR_INVALID_CALL)return S_OK;
+    if(FAILED(hr))return hr;
+    local={m._11,m._12,m._21,m._22,m._31,m._32};
+    return extended->GetSourceSize(&width,&height);
+}
 static HRESULT draw_chain(DrawState& draw,IDXGISwapChain1 *chain,Backend *owner,const Matrix& transform,const RECT& clip,bool linear) {
     DXGI_SWAP_CHAIN_DESC1 desc{};
     HRESULT hr=chain->GetDesc1(&desc);
@@ -612,7 +626,13 @@ static HRESULT draw_chain(DrawState& draw,IDXGISwapChain1 *chain,Backend *owner,
     Reference<ID3D11Texture2D> image;
     hr=chain->GetBuffer(0,__uuidof(ID3D11Texture2D),reinterpret_cast<void **>(image.put()));
     if(FAILED(hr))return hr;
-    return draw_image(draw,image.get(),owner,desc.Width,desc.Height,desc.AlphaMode==DXGI_ALPHA_MODE_IGNORE,transform,clip,linear);
+    UINT w=desc.Width,h=desc.Height;
+    Matrix local;
+    hr=chain_source(chain,w,h,local);
+    if(FAILED(hr))return hr;
+    if(!w || !h || w>desc.Width || h>desc.Height)return E_INVALIDARG;
+    return draw_image(draw,image.get(),owner,w,h,desc.AlphaMode==DXGI_ALPHA_MODE_IGNORE,local.then(transform),clip,linear,
+                      float(w)/desc.Width,float(h)/desc.Height);
 }
 
 static HRESULT draw_tree(DrawState& draw,const Visual& visual,const Matrix& parent,RECT clip,bool inherited_linear,unsigned depth) {
@@ -761,7 +781,12 @@ public:
             scan_direct(scan,*root.get(),{},full,full,1);
             DXGI_SWAP_CHAIN_DESC1 desc{};
             if(scan.exact && scan.contents==1 && scan.chain && SUCCEEDED(scan.chain->GetDesc1(&desc)) &&
-               desc.Width==w && desc.Height==h)candidate=scan.chain;
+               desc.Width==w && desc.Height==h){
+                UINT sw=w,sh=h;
+                Matrix local;
+                if(SUCCEEDED(chain_source(scan.chain,sw,sh,local)) && sw==w && sh==h &&
+                   local.a==1 && local.d==1 && !local.x && !local.y && !local.b && !local.c)candidate=scan.chain;
+            }
         }
         if(direct_.get()!=candidate){
             if(direct_){direct_->SetPrivateData(guid_window_binding,0,nullptr);direct_.reset();}

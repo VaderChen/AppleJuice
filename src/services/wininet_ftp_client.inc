@@ -453,6 +453,8 @@ inline void FtpCore::finish_transfer(){
 }
 // HttpHandle::protocol：FTP／Gopher handle 的狀態（只在服務執行緒存取）。
 struct InternetProtocolState {
+    // 各網際網路協定沿用父連線的生命週期。HTTP 僅在建立傳輸時配置。
+    std::shared_ptr<HttpConnectionCache> http;
     struct FtpSession {
         std::shared_ptr<internet_protocol::FtpCore> core;bool busy{};
         explicit FtpSession(std::shared_ptr<internet_protocol::FtpCore> value):core(std::move(value)){}

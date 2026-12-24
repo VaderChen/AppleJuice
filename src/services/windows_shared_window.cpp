@@ -1,3 +1,4 @@
+#include "shared_file_lock.hpp"
 #include "ansi_codepage.hpp"
 #include "vidpn_ownership.hpp"
 #include "kmt_shared_access.hpp"
@@ -7,6 +8,10 @@
 #include "gui_listbox_scroll.hpp"
 #include "window_class_name.hpp"
 #include "shared_window_order.hpp"
+#include "shared_window_publication.hpp"
+#ifdef __APPLE__
+#include "../platform/macos/metal_gpu_pace.hpp"
+#endif
 #include "x64arm/windows_services.hpp"
 #include "x64arm/resource_usage.hpp"
 #include "x64arm/process_identity.hpp"
@@ -14,6 +19,8 @@
 #include "x64arm/unicode.hpp"
 #include "window_presentation_fault.hpp"
 #include "clipboard_formats.hpp"
+#include "foreground_share.hpp"
+#include "monotonic_clock.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -90,6 +97,8 @@ struct SharedFd {
     }
 };
 int lock_file(int fd, int operation) {
+    if (operation == LOCK_EX || operation == LOCK_SH)
+        return detail::lock_shared_file(fd, operation) ? 0 : -1;
     int result;
     do {
         result = ::flock(fd, operation);
@@ -335,7 +344,16 @@ struct SharedWindowState {
     };
     using Controls=std::array<ControlInfo,window_slots>;
     Controls* controls{};
-    std::map<std::uint64_t,std::pair<SharedWindowInfo,ControlInfo>> published;
+    // 任何視窗狀態變更都遞增 changes，跨程序視窗事件據此略過沒有變化的輪詢；cloaked 與編碼表相同，HWND 與旗標一起發布。
+    // threads 是視窗執行緒的公開識別碼（低 32 位元）與 HWND；視窗表本身保存擁有者內部的執行緒序號。
+    struct Desktop {std::uint32_t changes;std::array<std::uint32_t,window_slots> cloaked;std::array<std::uint64_t,window_slots> threads;};
+    std::uint32_t thread_identifier(std::uint64_t handle,std::uint32_t fallback) const noexcept {
+        const auto value=desktop?__atomic_load_n(&desktop->threads[handle%window_slots],__ATOMIC_ACQUIRE):0U;
+        return (value>>32)==handle?static_cast<std::uint32_t>(value):fallback;
+    }
+    Desktop* desktop{};
+    void changed() noexcept {if(desktop)(void)__atomic_add_fetch(&desktop->changes,1U,__ATOMIC_ACQ_REL);}
+    std::map<std::uint64_t,std::pair<WindowPublicationCache,ControlInfo>> published;
     std::map<std::uint64_t, std::u16string> long_captions;
     std::map<std::uint64_t,std::u16string> base_classes;
     std::string class_path(std::uint64_t handle) const {return directory+"/baseclass-"+std::to_string(handle);}
@@ -403,6 +421,7 @@ struct SharedWindowState {
                 if (__atomic_load_n(&slot.handle, __ATOMIC_ACQUIRE) == h)
                     __atomic_store_n(&slot.handle, 0U, __ATOMIC_RELEASE);
             }
+            if (!allocated.empty()) changed();
             if (locked) {
                 for (const auto& item : base_classes) (void)::unlink(class_path(item.first).c_str());
                 for (const auto& item : long_captions) (void)::unlink(caption_path(item.first).c_str());
@@ -412,6 +431,7 @@ struct SharedWindowState {
         }
         if(encodings)::munmap(encodings,sizeof(ProcedureEncodings));
         if(controls)::munmap(controls,sizeof(Controls));
+        if(desktop)::munmap(desktop,sizeof(Desktop));
         if(order)::munmap(order,sizeof(Order));
         if(mouse_history)::munmap(mouse_history,sizeof(MouseHistory));
         if (descriptor >= 0)
@@ -476,6 +496,16 @@ void WindowsServices::initialize_shared_windows() {
     auto* controls=::mmap(nullptr,control_bytes,PROT_READ|PROT_WRITE,MAP_SHARED,control_file.fd,0);
     if(controls==MAP_FAILED)throw HostCallFault("無法映射共用控制項資訊表");
     value->controls=static_cast<SharedWindowState::Controls*>(controls);
+    SharedFd desktop_file{open_window_file(value->directory+"/window-desktop-v1")};
+    struct stat desktop_stat{};
+    constexpr auto desktop_bytes=sizeof(SharedWindowState::Desktop);
+    if(::fstat(desktop_file.fd,&desktop_stat) ||
+       (desktop_stat.st_size ? desktop_stat.st_size!=static_cast<off_t>(desktop_bytes) :
+                               ::ftruncate(desktop_file.fd,static_cast<off_t>(desktop_bytes))))
+        throw HostCallFault("共用桌面狀態表尺寸錯誤");
+    auto* desktop=::mmap(nullptr,desktop_bytes,PROT_READ|PROT_WRITE,MAP_SHARED,desktop_file.fd,0);
+    if(desktop==MAP_FAILED)throw HostCallFault("無法映射共用桌面狀態表");
+    value->desktop=static_cast<SharedWindowState::Desktop*>(desktop);
     SharedFd history_file{open_window_file(value->directory+"/mouse-history-v1")};
     constexpr auto history_size=sizeof(SharedWindowState::MouseHistory);
     struct stat history_stat{};
@@ -527,7 +557,9 @@ void publish_window_order(SharedWindowState* shared,std::uint64_t window,std::ui
     std::move_backward(pos,end,end+1);
     *pos=static_cast<std::uint32_t>(window);
     order.count=static_cast<std::uint32_t>(end+1-begin);
+    shared->changed();
 }
+#include "windows_desktop_events.inc"
 std::uint64_t WindowsServices::allocate_gui_window() {
     initialize_shared_windows();
     if (!shared_windows_)
@@ -556,20 +588,20 @@ std::uint64_t WindowsServices::allocate_gui_window() {
 #endif
     throw std::bad_alloc{};
 }
-SharedWindowInfo WindowsServices::describe_gui_window(std::uint64_t handle) {
-    const auto &w = gui_.windows.at(handle);
-    SharedWindowInfo info{};
+static WindowPublicationView window_publication(const GuiState& gui, const GuiWindow& w, std::uint64_t handle,
+                                                std::uint32_t process, std::uint64_t job, bool builtin) {
+    WindowPublicationView info{};
     info.handle = handle;
-    info.process = process_id();
+    info.process = process;
     info.thread = w.thread;
     info.parent = w.parent;
     info.owner = w.owner;
     info.instance = w.instance;
     info.id = gui_menu_or_control_id(w);
     info.desktop = w.desktop_object;
-    info.job = current_job_identity();
+    info.job = job;
     info.class_atom = static_cast<std::uint32_t>(w.class_atom);
-    info.active = gui_.active == handle;
+    info.active = gui.active == handle;
     info.shell_desktop = w.shell_desktop;
     info.display_affinity = w.display_affinity;
     info.width = w.width;
@@ -581,8 +613,8 @@ SharedWindowInfo WindowsServices::describe_gui_window(std::uint64_t handle) {
     info.ex_style = w.ex_style;
     info.visible = w.visible;
     for (auto parent = w.parent; info.visible && parent && parent != gui_message_parent;) {
-        const auto ancestor = gui_.windows.find(parent);
-        if (ancestor == gui_.windows.end()) {
+        const auto ancestor = gui.windows.find(parent);
+        if (ancestor == gui.windows.end()) {
             info.visible = false;
             break;
         }
@@ -591,41 +623,45 @@ SharedWindowInfo WindowsServices::describe_gui_window(std::uint64_t handle) {
     }
     info.enabled = w.enabled;
     info.show = w.show_command;
-    const auto origin = gui_client_origin(gui_, handle);
+    const auto origin = gui_client_origin(gui, handle);
     const auto inset = gui_frame_insets(w);
     info.x = static_cast<std::int32_t>(origin[0] - inset.left);
     info.y = static_cast<std::int32_t>(origin[1] - inset.top);
     info.client_x = static_cast<std::int32_t>(origin[0]);
     info.client_y = static_cast<std::int32_t>(origin[1]);
-    const auto cls=window_class_name(w,!w.class_atom || gui_.system_classes.contains(w.class_name),false);
-    std::copy_n(cls.begin(), std::min(cls.size(), info.class_name.size() - 1),
-                info.class_name.begin());
-    std::copy_n(w.title.begin(), std::min(w.title.size(), info.title.size() - 1), info.title.begin());
+    info.names(window_class_name(w,builtin,false),w.title);
     return info;
 }
+SharedWindowInfo WindowsServices::describe_gui_window(std::uint64_t handle) {
+    const auto& w=gui_.windows.at(handle);
+    return window_publication(gui_,w,handle,process_id(),current_job_identity(),
+                              !w.class_atom || gui_.system_classes.contains(w.class_name)).snapshot();
+}
 void WindowsServices::publish_gui_window(std::uint64_t handle) {
-    if (!shared_windows_ || !gui_.windows.contains(handle))
+    if (!shared_windows_)
         return;
     auto &shared = *shared_windows_;
-    if (!shared.allocated.contains(handle))
+    const auto window=gui_.windows.find(handle);
+    if (window==gui_.windows.end() || !shared.allocated.contains(handle))
         return;
-    const auto info = describe_gui_window(handle);
-    const auto& title = gui_.windows.at(handle).title;
-    const bool overflow = title.size() >= info.title.size();
-    const auto& w=gui_.windows.at(handle);
+    const auto& w=window->second;
+    const bool builtin=!w.class_atom || gui_.system_classes.contains(w.class_name);
+    const auto view=window_publication(gui_,w,handle,process_id(),current_job_identity(),builtin);
+    const auto& title=w.title;
+    const bool overflow=title.size()>view.title.size();
     SharedWindowState::ControlInfo control{};
     const auto& cls=gui_control_class(w);
     if(cls==u"listbox" || cls==u"combobox"){
         control.window=static_cast<std::uint32_t>(handle);
-        control.process=info.process;
+        control.process=view.process;
         if(cls==u"listbox")control.rows=listbox_page_size(w);
         else{
             if(gui_.windows.contains(w.edit_control))control.edit=static_cast<std::uint32_t>(w.edit_control);
             if(gui_.windows.contains(w.list_control))control.list=static_cast<std::uint32_t>(w.list_control);
         }
     }
-    const auto base=window_class_name(w,!w.class_atom || gui_.system_classes.contains(w.class_name),true);
-    const bool distinct=base!=std::u16string_view(info.class_name.data());
+    const auto base=window_class_name(w,builtin,true);
+    const bool distinct=base!=view.class_name.substr(0,view.class_name.find(u'\0'));
     auto& encoding=(*shared.encodings)[handle%window_slots];
     const auto tagged=(static_cast<std::uint32_t>(handle)<<1) | static_cast<unsigned>(w.unicode);
     if(__atomic_load_n(&encoding,__ATOMIC_RELAXED)!=tagged)__atomic_store_n(&encoding,tagged,__ATOMIC_RELEASE);
@@ -634,10 +670,12 @@ void WindowsServices::publish_gui_window(std::uint64_t handle) {
     const auto previous = shared.long_captions.find(handle);
     const bool changed = overflow ? previous == shared.long_captions.end() || previous->second != title
                                   : previous != shared.long_captions.end();
-    if (const auto old = shared.published.find(handle); !changed && !base_changed && old != shared.published.end() &&
-        old->second.first==info && old->second.second==control)
+    const auto old=shared.published.find(handle);
+    if (!changed && !base_changed && old!=shared.published.end() &&
+        old->second.first.matches(view) && old->second.second==control)
         return;
     // 只在欄位有變化時發布；結構尾端 padding 不屬於視窗狀態。
+    const auto info=view.snapshot();
     std::lock_guard lock(shared);
 #if !defined(_WIN32)
     if(base_changed){
@@ -679,7 +717,11 @@ void WindowsServices::publish_gui_window(std::uint64_t handle) {
         }
     }
 #endif
-    shared.published[handle]={info,control};
+    if(old==shared.published.end())shared.published.try_emplace(handle,view,control);
+    else{
+        old->second.first.update(view);
+        old->second.second=control;
+    }
     (*shared.controls)[handle%window_slots]=control;
     auto &slot = shared.table->slots[handle % window_slots];
     std::array<std::uint32_t, sizeof(info) / 4> words{};
@@ -689,6 +731,8 @@ void WindowsServices::publish_gui_window(std::uint64_t handle) {
     for (unsigned i = 0; i < words.size(); ++i)
         __atomic_store_n(&slot.info[i], words[i], __ATOMIC_RELAXED);
     __atomic_store_n(&slot.sequence, sequence + 2, __ATOMIC_RELEASE);
+    if(shared.desktop)__atomic_store_n(&shared.desktop->threads[handle%window_slots],handle<<32|thread_identifier(info.thread),__ATOMIC_RELEASE);
+    shared.changed();
 }
 void WindowsServices::unpublish_gui_window(std::uint64_t handle) {
     if (!shared_windows_)
@@ -700,6 +744,7 @@ void WindowsServices::unpublish_gui_window(std::uint64_t handle) {
         __atomic_load_n(&slot.owner, __ATOMIC_ACQUIRE) == process_id()){
         (*shared.controls)[handle%window_slots]={};
         __atomic_store_n(&slot.handle, 0U, __ATOMIC_RELEASE);
+        shared.changed();
     }
 #if !defined(_WIN32)
     if(shared.base_classes.erase(handle))(void)::unlink(shared.class_path(handle).c_str());
@@ -918,6 +963,21 @@ std::u16string shared_caption(const SharedWindowState& shared,const SharedWindow
 }
 }
 
+std::vector<std::uint64_t> WindowsServices::top_level_windows(std::uint64_t desktop,std::uint32_t thread) {
+    initialize_shared_windows();
+    auto order=snapshot_window_order(shared_windows_.get(),gui_.z_order);
+    const std::set<std::uint64_t> known(order.begin(),order.end());
+    for(const auto& [handle,window]:gui_.windows)if(!window.parent && !known.contains(handle))order.push_back(handle);
+    std::erase_if(order,[&](std::uint64_t handle){
+        if(handle==gui_.desktop)return true;
+        if(const auto local=gui_.windows.find(handle);local!=gui_.windows.end())
+            return local->second.parent || local->second.desktop_object!=desktop || (thread && thread_identifier(local->second.thread)!=thread);
+        const auto remote=shared_gui_window(handle,false);
+        return !remote || remote->process==process_id() || remote->parent || remote->desktop!=desktop || !allowed_gui_window(*remote) ||
+               (thread && shared_windows_->thread_identifier(handle,static_cast<std::uint32_t>(remote->thread))!=thread);
+    });
+    return order;
+}
 std::uint64_t WindowsServices::find_gui_window(GuestMemory& memory,const WindowsCall& arg,std::string_view symbol) {
     const bool native=symbol=="NtUserFindWindowEx", extended=native || symbol.starts_with("FindWindowEx");
     const auto requested=extended?arg(0):0, after=extended?arg(1):0;
@@ -1070,7 +1130,7 @@ bool WindowsServices::invoke_remote_gui(GuestState &state, GuestMemory &memory,
     else if (symbol == "IsZoomed")
         result = w.show == 3;
     else if (symbol == "GetWindowThreadProcessId") {
-        result = w.thread;
+        result = shared_windows_->thread_identifier(handle,static_cast<std::uint32_t>(w.thread));
         if (arg(1))
             memory.store(GuestAddress{arg(1)}, 32, w.process);
     } else if (symbol == "GetClientRect" || symbol == "GetWindowRect") {
@@ -1203,6 +1263,9 @@ void WindowsServices::publish_shared_frame(std::uint64_t handle,std::uint32_t wi
         __atomic_load_n(&slot.owner, __ATOMIC_ACQUIRE) != window->process)
         throw WindowPresentationFault("遠端呈現期間 HWND 已關閉");
     const auto sequence=__atomic_add_fetch(&slot.frame, 1U, __ATOMIC_RELEASE);
+#ifdef __APPLE__
+    count_raster_present(); // 離屏繪製由視窗擁有者呈現，仍是本程序使用中的畫面。
+#endif
     record_diagnostic("remote_frame_published");
     {static std::int64_t last=0,gap=0;record_frame_timing("remote_frame_first_published","remote_frame_max_publish_gap",last,gap);}
     if(trace_shared_frames()){const auto now=trace_unix_us();

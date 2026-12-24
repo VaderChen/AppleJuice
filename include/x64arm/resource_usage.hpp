@@ -8,6 +8,12 @@ namespace x64arm {
 // 各引擎程序獨立取樣；子程序繼承同一報告群組，由 Launcher 彙總，不混入其他程式或主機負載。
 bool resource_usage_enabled() noexcept;
 void record_network_transfer(std::uint64_t received, std::uint64_t sent) noexcept;
+// Metal 的時間為宿主秒。排除缺值、反序及無法轉為 uint64 奈秒的區段。
+inline bool valid_gpu_interval(double start,double end) noexcept {
+    return start>0 && end>start && (end-start)*1e9<0x1p64;
+}
+// 單次命令缺少計時只影響本期，與後端完全不提供計時分開。
+void mark_gpu_sample_incomplete() noexcept;
 void record_gpu_interval(double start, double end) noexcept;
 // 常駐診斷：以 Launcher 已收集的每程序用量快照輸出（"diagnostics" 物件）；未啟用用量報告時不記錄。
 // Launcher 會剝除 X64ARM_* 環境變數，這是正式啟動流程中唯一能取得呈現路徑狀態的管道。

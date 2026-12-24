@@ -200,12 +200,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_mci(GuestState& state,Guest
         if(!video.clip->visual())return mci::unsupported;
         const auto context=gui_.contexts.find(dc);
         if(context==gui_.contexts.end())return mci::not_ready;
-        std::optional<GuiBitmap> bitmap;
-        try{bitmap=video.clip->at(static_cast<std::size_t>(frame));}
-        catch(const std::runtime_error&){return mci::invalid_file;}
-        if(!bitmap)return mci::invalid_file;
-        const auto source=make_hardware_raster(bitmap->width,bitmap->height,bitmap->pixels);
-        return blit_raster(memory,dc,source.get(),rect,video.source,context->second,UINT32_MAX,{})?0U:mci::hardware;
+        return video.paint(frame,rect,[&](RasterSurface* source,const GuiRect& target,const GuiRect& from,const RasterBlit& options){
+            return blit_raster(memory,dc,source,target,from,context->second,UINT32_MAX,options);
+        });
     };
     try{
         auto& bridge=mci_state();

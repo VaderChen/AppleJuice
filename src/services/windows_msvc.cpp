@@ -38,6 +38,7 @@
 #include "msvcp_ios_locale_exports.hpp"
 #include "msvcp_istream_manip.hpp"
 #include "msvcp_stream_number.hpp"
+#include "msvcp_stream_insert.hpp"
 #include "msvcp_fstream_access.hpp"
 #include "msvcp_istream_get.hpp"
 #include "msvcp_stream_position_exports.hpp"
@@ -172,7 +173,7 @@ void WindowsServices::initialize_guest_msvcp90(GuestMemory& memory){
         image.export_names.emplace(name,parsed.runtime.export_ordinals.at(parsed.runtime.export_names.at(name)));
     // 串流的共用服務在完成 sentry 後也會呼叫這些私有常式。
     for(const auto& [name,ordinal]:parsed.runtime.export_names)
-        if(name=="input_span_d" || name=="input_span_w" || name=="ostream_members" || name.starts_with("prefix_") || name.starts_with("output_endl") || name.starts_with("output_ends") || name.starts_with("output_flush") || name.starts_with("ws_consume") || name.starts_with("str_put") || name.starts_with("str_get"))
+        if(name=="input_span_d" || name=="input_span_w" || name=="ostream_members" || name.starts_with("prefix_") || name.starts_with("insert") || name.starts_with("stream_life") || name.starts_with("output_endl") || name.starts_with("output_ends") || name.starts_with("output_flush") || name.starts_with("ws_consume") || name.starts_with("str_put") || name.starts_with("str_get"))
             image.export_names.emplace(name,parsed.runtime.export_ordinals.at(ordinal));
     for(const auto& word:msvcp_locinfo_words::words){
         const auto data=parsed.runtime.export_names.at(std::string(word.data));
@@ -238,7 +239,9 @@ void WindowsServices::initialize_guest_msvcp90(GuestMemory& memory){
         const auto table=builtin_constant_address(dll.name,msvcp_legacy_ios::table).value;
         for(unsigned k=0;k<4;++k){
             if(k<3 && k>=msvcp_basic_ios::count(dll.version))continue;
-            const auto target=k==3?host_service_stub(msvcp_string_stream::lookup,dll.name):builtin_constant_address(dll.name,msvcp_basic_ios::tables[k]);
+            const auto routine=k==3?image.export_names.find(msvcp_stream_insert::lookup_routine(dll.version)):image.export_names.end();
+            const auto target=k!=3?builtin_constant_address(dll.name,msvcp_basic_ios::tables[k]):
+                lowering && stream_lowering && routine!=image.export_names.end()?GuestAddress{base+routine->second}:host_service_stub(msvcp_string_stream::lookup,dll.name);
             const auto encoded=std::bit_cast<std::array<std::uint8_t,8>>(target.value);
             memory.initialize_readonly(GuestAddress{typed_dispatch+(static_cast<unsigned>(slot)*4+k)*p},std::span(encoded).first(p));
         }
@@ -261,7 +264,8 @@ std::string_view msvcp120_stream_implementation(std::string_view symbol){
     const auto found=index.find(symbol);return found==index.end()?std::string_view{}:found->second;
 }
 }
-std::span<const WindowsServiceDescriptor> msvc_service_descriptors(){
+// 約 3.5 萬筆，合併進服務目錄後就不再使用；呼叫端用完即釋放，不留常駐副本。
+std::vector<WindowsServiceDescriptor> build_msvc_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{
         {"internal-msvcp-filebuf","DecodedPosition",5,0,0,0,true},
         {"internal-msvcp-filebuf","Destroy",4,0,0,0,true},
@@ -360,12 +364,12 @@ std::span<const WindowsServiceDescriptor> msvc_service_descriptors(){
         ,{"crt","__telemetry_main_invoke_trigger",1},{"crt","__telemetry_main_return_trigger",1}
         ,{"crt","__RTtypeid",1},{"crt","__RTCastToVoid",1},{"crt","__RTDynamicCast",5}
         ,{"x64arm.msvc","ExceptionCopy",2},{"x64arm.msvc","ExceptionWhat",1},{"x64arm.msvc","ExceptionDestroy",1},{"x64arm.msvc","ExceptionDelete",2}
-        ,{"x64arm.msvc","WithMoneyInput",6,0,0,0,true},{"x64arm.msvc","WithMoneyOutput",6,0,0,0,true},{"x64arm.msvc","LookupMoneyCtype",3,0,0,0,true},{"x64arm.msvc","PrepareMessageLabels",2,0,0,0,true},{"x64arm.msvc","PrepareMoneyPunctuation",8,0,0,0,true},{"x64arm.msvc","CreateNumericFacet",4,0,0,0,true},{"x64arm.msvc","ReadNumericField",8,0,0,0,true},{"x64arm.msvc","LookupFieldPunct",4,0,0,0,true},{"x64arm.msvc","WithFieldGrouping",4,0,0,0,true},{"x64arm.msvc","WithOutputGrouping",5,0,0,0,true},{"x64arm.msvc","WithOutputName",5,0,0,0,true},{"x64arm.msvc","WithOutputStorage",3,0,0,0,true},{"x64arm.msvc","ThrowFieldBadCast",0,0,0,0,true},{"x64arm.msvc","LookupCtype",3,0,0,0,true},{"x64arm.msvc","ThrowCtypeError",1,0,0,0,true}
+        ,{"x64arm.msvc","WithMoneyInput",6,0,0,0,true},{"x64arm.msvc","WithMoneyOutput",6,0,0,0,true},{"x64arm.msvc","LookupMoneyCtype",3,0,0,0,true},{"x64arm.msvc","PrepareMessageLabels",2,0,0,0,true},{"x64arm.msvc","PrepareMoneyPunctuation",8,0,0,0,true},{"x64arm.msvc","CreateNumericFacet",4,0,0,0,true},{"x64arm.msvc","ReadNumericField",8,0,0,0,true},{"x64arm.msvc","LookupFieldPunct",4,0,0,0,true},{"x64arm.msvc","WithFieldGrouping",4,0,0,0,true},{"x64arm.msvc","WithOutputGrouping",5,0,0,0,true},{"x64arm.msvc","WithOutputName",5,0,0,0,true},{"x64arm.msvc","WithOutputStorage",3,0,0,0,true},{"x64arm.msvc","InsertStreamText",4,0,0,0,true},{"x64arm.msvc","ThrowFieldBadCast",0,0,0,0,true},{"x64arm.msvc","LookupCtype",3,0,0,0,true},{"x64arm.msvc","ThrowCtypeError",1,0,0,0,true}
         ,{"x64arm.msvc","InitializeStream",4,0,0,0,true},{"x64arm.msvc","CopyStreamIos",3,0,0,0,true},{"x64arm.msvc","RegisterStandardStream",2,0,0,0,true},{"x64arm.msvc","AllocateIosNode",1,0,0,0,true},{"x64arm.msvc","CopyIosFormat",3,0,0,0,true},{"x64arm.msvc","GrowStringBuffer",4,0,0,0,true},{"x64arm.msvc","RaiseIosFailure",3,0,0,0,true},{"x64arm.msvc","ExceptionRaiseCopy",1}
     };
     // VC10～VC12 的標準例外拋出入口共用既有 EH／RTTI 實作；
     // 不把不同版本 STL 物件版面或其餘匯出一概別名至 VC14。
-    static const auto versions=[] {
+    {
         std::vector<WindowsServiceDescriptor> all(std::begin(table),std::end(table));
         all.push_back({"x64arm.msvc","CallExceptionDestructor",4,0,0,0,true});
         all.push_back({"x64arm.msvc","GuardCatchConstruction",6,0,0,0,true});
@@ -483,7 +487,13 @@ std::span<const WindowsServiceDescriptor> msvc_service_descriptors(){
             all.push_back({module,entry.win32,entry.arguments(),wide_second?2U:0U,0,0,true});
         }
         msvcp_streambuf::add_descriptors(all);
-        msvcp_streambuf::add_member_descriptors(all);
+        // 串流與 locale 的共用成員可能已由版本專屬表提供。沿用同一份名稱集合，
+        // 只補登上一批之後直接加入的描述項，保留原本的順序與第一筆 ABI。
+        auto words_seen=msvcp_streambuf::add_member_descriptors(all);
+        auto indexed=all.size();
+        const auto index_appended=[&]{
+            for(;indexed<all.size();++indexed)words_seen.emplace(all[indexed].family,all[indexed].symbol);
+        };
         for(const auto& e:msvcp_filebuf::initializers()){
             all.push_back({e.dll,e.symbol,2U+unsigned(!e.win32)});
             all.push_back({e.dll,e.setbuf,2U+unsigned(!e.win32)});
@@ -518,7 +528,10 @@ std::span<const WindowsServiceDescriptor> msvc_service_descriptors(){
             all.push_back({msvcp_string_stream::lookup,dll,2,0,0,0,true});
             all.push_back({msvcp_string_stream::release,dll,0,0,0,0,true});
         }
-        const auto streams=msvcp90_stream::descriptors();all.insert(all.end(),streams.begin(),streams.end());
+        index_appended();
+        for(const auto& stream:msvcp90_stream::descriptors())
+            if(words_seen.emplace(stream.family,stream.symbol).second)all.push_back(stream);
+        indexed=all.size();
         const auto numeric=msvcp_numeric::descriptors();all.insert(all.end(),numeric.begin(),numeric.end());
         for(auto dll:msvcp_fiopen::owners)for(bool x86:{true,false})
             for(const auto& entry:msvcp_fiopen::overloads(dll,x86))
@@ -552,17 +565,20 @@ std::span<const WindowsServiceDescriptor> msvc_service_descriptors(){
             for(unsigned k=0;k<4;++k)for(bool win32:{true,false})
                 all.push_back({msvcp_ctype_lifetime::deleters[k][!win32],dll,win32?1U:2U});
         }
+        index_appended();
         for(std::string_view dll:{"msvcp60.dll","msvcp70.dll","msvcp71.dll","msvcp80.dll","msvcp90.dll","msvcp100.dll","msvcp110.dll","msvcp120.dll","msvcp140.dll"}){
             const auto ver=msvcp_detail::stream_version(dll);
             for(const auto group:{std::span<const msvcp_classic::Entry>{msvcp_classic::entries},
                                   std::span<const msvcp_classic::Entry>{msvcp_classic::modern_lifetime},
                                   std::span<const msvcp_classic::Entry>{msvcp_classic::facet_builders}})for(const auto& entry:group){
                 if(ver<entry.first || ver>entry.last)continue;
-                all.push_back({dll,entry.win32,entry.arguments,0,0,0,!entry.member});
-                if(ver!=70 && ver!=71 && entry.win64!=entry.win32)
+                if(words_seen.emplace(dll,entry.win32).second)
+                    all.push_back({dll,entry.win32,entry.arguments,0,0,0,!entry.member});
+                if(ver!=70 && ver!=71 && entry.win64!=entry.win32 && words_seen.emplace(dll,entry.win64).second)
                     all.push_back({dll,entry.win64,entry.arguments+entry.member,0,0,0,!entry.member});
             }
         }
+        indexed=all.size();
         for(const auto dll:{"msvcp110.dll","msvcp120.dll"}){
             all.push_back({dll,"?_Throw_Cpp_error@std@@YAXH@Z",1,0,0,0,true});
             all.push_back({dll,"?_Xregex_error@std@@YAXW4error_type@regex_constants@1@@Z",1,0,0,0,true});
@@ -834,8 +850,7 @@ std::span<const WindowsServiceDescriptor> msvc_service_descriptors(){
             if(p.objects)for(const auto& e:concrt_identity::constructors)for(bool win32:{true,false})
                 all.push_back({p.dll,e.name(win32),unsigned(!win32)+unsigned(e.operation==concrt_identity::Operation::construct_id)});
         }
-        std::set<std::pair<std::string_view,std::string_view>> words_seen;
-        for(const auto& entry:all)words_seen.emplace(entry.family,entry.symbol);
+        index_appended();
         for(const auto dll:msvcp_time_lifetime::families){
             const auto ver=msvcp_detail::stream_version(dll);
             for(const auto& entry:msvcp_empty_base_assignment::entries)for(bool win32:{true,false}){
@@ -912,8 +927,10 @@ std::span<const WindowsServiceDescriptor> msvc_service_descriptors(){
                 all.push_back({dll.name,e.name,e.args,0,0,0,e.cdecl});
         }
         return all;
-    }();
-    return versions;
+    }
+}
+std::span<const WindowsServiceDescriptor> msvc_service_descriptors(){
+    static const auto table=build_msvc_service_descriptors();return table;
 }
 namespace {
 constexpr std::uint32_t cpp_code=0xe06d7363U;
@@ -1307,7 +1324,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_msvc(GuestState& state,Gues
     if(msvcp_ios_locale::find(service.family,service.symbol,x86_) || msvcp_basic_ios::find(service.family,service.symbol,x86_) || msvcp_ios_base::find(service.family,service.symbol,x86_) || (service.family=="x64arm.msvc" && (service.symbol=="InitializeStream" || service.symbol=="CopyStreamIos" || service.symbol=="AllocateIosNode" || service.symbol=="RegisterStandardStream")) ||
        msvcp_ios_words::find(msvcp_detail::stream_version(service.family),service.symbol,x86_))return invoke_msvcp100(state,memory,service);
     if(service.family==msvcp_basic_ios::deleters[!x86_] || service.family==msvcp_stringbuf::stream_delete[!x86_] || service.family==msvcp_legacy_ios::deleters[!x86_] || msvcp_stringbuf::deleting_unit(service.family,x86_)>=0)return invoke_msvcp100(state,memory,service);
-    if(service.family=="x64arm.msvc" && (service.symbol=="CopyIosFormat" || service.symbol=="RaiseIosFailure" || service.symbol=="LookupCtype" || service.symbol=="ReadNumericField" || service.symbol=="WithMoneyInput" || service.symbol=="WithMoneyOutput" || service.symbol=="LookupMoneyCtype" || service.symbol=="PrepareMoneyPunctuation" || service.symbol=="PrepareMessageLabels" || service.symbol=="CreateNumericFacet" || service.symbol=="LookupFieldPunct" || service.symbol=="WithFieldGrouping" || service.symbol=="WithOutputGrouping" || service.symbol=="WithOutputName" || service.symbol=="WithOutputStorage" || service.symbol=="ThrowFieldBadCast" || service.symbol=="ThrowCtypeError"))return invoke_msvcp100(state,memory,service);
+    if(service.family=="x64arm.msvc" && (service.symbol=="CopyIosFormat" || service.symbol=="RaiseIosFailure" || service.symbol=="LookupCtype" || service.symbol=="ReadNumericField" || service.symbol=="WithMoneyInput" || service.symbol=="WithMoneyOutput" || service.symbol=="LookupMoneyCtype" || service.symbol=="PrepareMoneyPunctuation" || service.symbol=="PrepareMessageLabels" || service.symbol=="CreateNumericFacet" || service.symbol=="LookupFieldPunct" || service.symbol=="WithFieldGrouping" || service.symbol=="WithOutputGrouping" || service.symbol=="WithOutputName" || service.symbol=="WithOutputStorage" || service.symbol=="InsertStreamText" || service.symbol=="ThrowFieldBadCast" || service.symbol=="ThrowCtypeError"))return invoke_msvcp100(state,memory,service);
     const auto throw_string_error=[&](MsvcExceptionKind kind,bool ctype=false){
         const auto base=msvcp90_string::image_address(x86_);
         const auto literal=ctype?"guest_ctype_range_message":kind==MsvcExceptionKind::LengthError?"guest_string_length_message":"guest_string_position_message";

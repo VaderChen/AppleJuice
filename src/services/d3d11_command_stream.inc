@@ -55,7 +55,7 @@ struct D3D11FrontMapTable {
     static constexpr std::size_t capacity=16384,probe_limit=16,shift=50;
     static constexpr std::uint64_t multiplier=UINT64_C(0x9e3779b97f4a7c15);
     struct Entry {std::uint64_t key{},pointer{};std::uint32_t size{},mapped{},row{},depth{};std::uint64_t pending{};std::array<std::uint8_t,24> reserved{};};
-    std::unique_ptr<Entry[]> entries=std::make_unique<Entry[]>(capacity);
+    ZeroedArray<Entry> entries=make_zeroed_array<Entry>(capacity);
     std::size_t used{};
     // 已佔用的鍵：插入／刪除只在服務端（核心常駐入口只查表並改 mapped），走訪時只看這些鍵，不必掃 16384 格
     // （完整服務同步每次都要走訪；原本每次掃整張表，Ice Storm 的主執行緒七成時間耗在這裡）。
@@ -105,12 +105,19 @@ struct D3D11CommandStream {
     struct Page {std::uint64_t page{UINT64_MAX},generation{};const std::uint8_t* host{};};
     // 建立後不變，或很少改變。
     std::shared_ptr<MemoryBacking> backing,arena;std::uint64_t guest_base{},arena_base{};std::uint8_t* host_base{},*arena_host{};
-    std::vector<std::atomic<std::uint32_t>> drains_by_service;
+    std::size_t service_count=runtime_service_descriptors().size();
+    ZeroedArray<std::atomic<std::uint32_t>> drains_by_service=make_zeroed_array<std::atomic<std::uint32_t>>(service_count);
     pthread_t thread{};
     std::exception_ptr failure;
     alignas(128) std::atomic<std::uint64_t> context{};
     std::atomic<std::uint64_t> owner{}; // 只在持映射鎖的認領與完整服務時改變。
     std::atomic<bool> failed{},stopping{},started{};
+    // 延遲內容的次要命令環（見 D3D11DeferredStreams）。side_pending：該內容的 Identity::side_commands 有待併入的命令（圖形鎖內寫入）。
+    bool secondary{};std::atomic<std::uint32_t> side_pending{};
+    // 共用生產者模式（見 d3d11_stream_entry）：shared 之後 owner 兼作生產端的鎖（0＝沒有人在排入）。share_request 由非擁有者依呼叫頻率提出，
+    // 只在安全點生效（擁有者自己在 C++ 入口，或擁有者已被完整服務清除後的重新認領）。
+    std::atomic<bool> shared{},share_request{};
+    std::atomic<std::uint64_t> foreign_calls{},foreign_head{},shared_contended{};std::uint64_t shared_entries{};
     // 擁有者。
     alignas(128) std::atomic<std::uint64_t> head{}; // 發布的序號。
     std::uint64_t cached_tail{},arena_head{},page_generation{},present_sequence{};
@@ -129,6 +136,9 @@ struct D3D11CommandStream {
     // 擁有者快取的 snapshot_tail：snapshot_tail 與 tail 同一條快取線、串流執行緒每筆都寫，每次 Unmap 都去讀會讓兩邊來回搶線
     //（地熱谷 2 vCPU 核心入口版每個繪製的重播從約 2.1 µs 變成 4.2 µs）。舊值只會算出較少的可用空間，不夠時才重讀。
     std::uint64_t snapshot_cached_tail{};
+    // 共用生產者模式下處理程式不能直接改前端對應表（表只在生產端的鎖內存取）：候選先放這裡，下一次 Map 入口持鎖時加入。與 front_dropped 同一把鎖。
+    struct FrontAdded {std::uint64_t key{},pointer{};std::uint32_t size{},row{},depth{};};
+    std::vector<FrontAdded> front_added;
     std::mutex front_dropped_mutex;std::vector<std::uint64_t> front_dropped; // 持久映射被撤銷或銷毀的資源，擁有者下一次 Map 時移除。
     static constexpr std::size_t snapshot_bytes=std::size_t{16}<<20,snapshot_item_limit=std::size_t{1}<<20;
     std::unique_ptr<std::uint8_t[]> snapshot;
@@ -154,7 +164,9 @@ struct D3D11CommandStream {
     Entry foreign{};std::uint64_t foreign_after{};
     alignas(128) std::atomic<std::uint64_t> foreign_presents{};
     std::uint64_t foreign_presents_seen{}; // 擁有者私有：呈現會解除 back buffer 綁定，影子要失效。
-    alignas(128) std::array<Entry,slot_capacity> entries;
+    // 每個程序都會建立命令環，只有用到 D3D11 的程序才寫入；零頁延後配置，並只配置實際的格數。
+    // 每格的欄位（含 snapshot_at）都由生產端在發布前寫入，串流執行緒只讀已發布的格。
+    ZeroedArray<Entry> entries=make_zeroed_array<Entry>(slots);
     ~D3D11CommandStream(){
         d3d11_stream_resident_detach(this);
         if(!started.load(std::memory_order_relaxed))return;
@@ -272,6 +284,8 @@ D3D11StreamClass d3d11_stream_class(std::string_view symbol) noexcept {
         "ResourceGetType"}; // ResourceGetType：資源維度建立後不變（Control 每幀數次由錄製執行緒查詢）。
     if(display_identity::adapter_description_size(symbol,false) && display_identity::parallel_graphics_descriptions())return D3D11StreamClass::NoDrain;
     if(std::find(std::begin(no_drain),std::end(no_drain),symbol)!=std::end(no_drain))return D3D11StreamClass::NoDrain;
+    // 貼圖建立改在 worker 完成時（選用，見 d3d11_worker_create_service）同樣只新增物件：初始資料直接寫進新資源，不經佇列。
+    if(symbol.starts_with("CreateTexture") && d3d11_worker_create_service(symbol))return D3D11StreamClass::NoDrain;
     // 著色器反射物件的查詢只讀解析好的 DXBC 反射資料，與裝置內容的佇列無關（載入期間每秒上萬次）。
     if(symbol.starts_with("Reflect"))return D3D11StreamClass::NoDrain;
     return D3D11StreamClass::Sync;
@@ -551,13 +565,123 @@ inline void d3d11_stream_pause_cpu() noexcept {
 #endif
 }
 // 等到序號處理完。不可持映射或圖形鎖。
+// 呼叫者能否排入這條串流：固定擁有者，或共用生產者模式下的任何執行緒（實際排入仍要在入口取得生產端的鎖）。
+bool d3d11_stream_producer(const D3D11CommandStream& stream,const std::uint64_t teb) noexcept {
+    return stream.shared.load(std::memory_order_relaxed) || teb==stream.owner.load(std::memory_order_relaxed);
+}
 void d3d11_stream_wait(D3D11CommandStream& stream,const std::uint64_t target) noexcept {
     for(unsigned spins=0;stream.tail.load(std::memory_order_acquire)<target;++spins){
         if(spins<4096){d3d11_stream_pause_cpu();continue;}
-        std::this_thread::yield();
+        host_backoff(spins-4096);
     }
 }
+// 串流執行緒：完整分派與銷毀遞迴、深入 Metal 的呼叫，與 D3D12 提交執行緒相同給 16 MiB 堆疊。
+bool d3d11_stream_spawn(D3D11CommandStream& stream,std::function<void()> body){
+    auto start=std::make_unique<std::function<void()>>(std::move(body));
+    pthread_attr_t attributes;pthread_attr_init(&attributes);pthread_attr_setstacksize(&attributes,std::size_t{16}<<20);
+    const auto created=pthread_create(&stream.thread,&attributes,[](void* opaque)->void*{
+        const std::unique_ptr<std::function<void()>> start(static_cast<std::function<void()>*>(opaque));(*start)();return nullptr;},start.get());
+    pthread_attr_destroy(&attributes);
+    if(created!=0)return false;
+    (void)start.release();stream.started.store(true,std::memory_order_relaxed);
+    return true;
 }
+// 全停時擋住串流執行緒：等它離開目前的命令（Dekker，配對迴圈裡的 busy）；佇列留著。回傳等待的奈秒數。
+std::uint64_t d3d11_stream_pause(D3D11CommandStream& stream) noexcept {
+    if(stream.paused.load(std::memory_order_relaxed))return 0;
+    stream.paused.store(1,std::memory_order_seq_cst);
+    stream.pauses.fetch_add(1,std::memory_order_relaxed);
+    if(!stream.busy.load(std::memory_order_seq_cst))return 0;
+    const auto started=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for(unsigned spins=0;stream.busy.load(std::memory_order_seq_cst);++spins){
+        if(spins<4096){d3d11_stream_pause_cpu();continue;}
+        host_backoff(spins-4096);
+    }
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-started;
+}
+void d3d11_stream_unpause(D3D11CommandStream& stream) noexcept {
+    if(!stream.paused.load(std::memory_order_relaxed))return;
+    stream.paused.store(0,std::memory_order_seq_cst);stream.paused.notify_one();
+}
+// 延遲內容的次要命令環（預設關閉，X64ARM_D3D11_DEFERRED_STREAM=1 開啟，見 d3d11_deferred_stream_enabled）：錄製執行緒在延遲內容上的設定、繪製與 Dispatch 原本每次都在 worker 同步錄製
+// （取映射共用鎖與圖形鎖、查物件表、核對本地資格）；改為把參數複製進該內容自己的環後立刻回到客體，由專屬的宿主執行緒依序錄進 context->commands。
+// 排入與重播沿用上方的 d3d11_stream_enqueue 與 d3d11_stream_loop。契約（其餘與檔頭相同）：
+// - 只收 x64、沒有輸出的方法（見 d3d11_stream_entry 的次要環分支）。Map／Unmap 照舊在擁有者上同步執行、不等環清空：處理程式只動對應表、
+//   資源與區塊池，不讀繫結。其餘方法先等自己的環清空再同步，FinishCommandList 因此看到完整的命令。
+// - 順序：不在錄製執行緒上的 submit（擁有者的 Unmap、清空後的同步方法）把命令放進 Identity::side_commands 並標上當時的 head；錄製執行緒處理
+//   序號 t 之前先併入標記不大於 t 的命令。side_commands 與 commands 都只在圖形鎖內存取。
+// - 擁有者是目前在該內容上呼叫的執行緒；換執行緒時先等環清空（延遲內容本來就不能同時由兩條執行緒使用）。
+// - 物件銷毀看內部參照，繫結的內部參照在錄製時才登記：擁有者自己的 Release 先等自己的環清空；協調者的同步點（完整服務、協調者本地路徑）先等
+//   全部次要環清空，延後釋放清單也只在全部清空時處理。
+// - 全停暫停、恢復與失敗重拋涵蓋全部次要環。環建立後不銷毀（客體映射與執行緒留著），內容銷毀時歸還給下一個延遲內容。
+struct D3D11DeferredStreams {
+    static constexpr std::size_t capacity=8;
+    std::array<std::shared_ptr<D3D11CommandStream>,capacity> owned; // 只在協調者建立延遲內容時寫入。
+    std::array<std::atomic<D3D11CommandStream*>,capacity> items{};
+    std::array<std::atomic<std::uint64_t>,capacity> contexts{};      // 與 items 對齊：使用這條環的延遲內容，0 表示閒置。
+    std::atomic<std::uint32_t> count{};
+    D3D11CommandStream* find(const std::uint64_t context) const noexcept {
+        if(!context)return nullptr;
+        const auto n=count.load(std::memory_order_acquire);
+        for(std::uint32_t i=0;i<n;++i)if(contexts[i].load(std::memory_order_relaxed)==context)return items[i].load(std::memory_order_acquire);
+        return nullptr;
+    }
+    D3D11CommandStream* owned_by(const std::uint64_t teb) const noexcept {
+        const auto n=count.load(std::memory_order_acquire);
+        for(std::uint32_t i=0;i<n;++i)if(auto* const stream=items[i].load(std::memory_order_acquire);stream && contexts[i].load(std::memory_order_relaxed) &&
+            stream->owner.load(std::memory_order_relaxed)==teb)return stream;
+        return nullptr;
+    }
+    template<class Function> void for_each(Function function) const {
+        const auto n=count.load(std::memory_order_acquire);
+        for(std::uint32_t i=0;i<n;++i)if(auto* const stream=items[i].load(std::memory_order_acquire))function(*stream);
+    }
+};
+D3D11DeferredStreams& d3d11_deferred_streams() noexcept {static D3D11DeferredStreams value;return value;}
+// 預設關閉（X64ARM_D3D11_DEFERRED_STREAM=1 開啟）：延遲內容的錄製本來就只是附加到命令清單，多經一條環沒有省下工作；
+// 繪製小測試與使用八個延遲內容的實際程式都略慢、CPU 用量較高。保留作對照。
+bool d3d11_deferred_stream_enabled() noexcept {
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_D3D11_DEFERRED_STREAM");return value && std::string_view(value)=="1";}();
+    return enabled;
+}
+// 這條宿主執行緒正在重播的環（submit 據此分辨錄製執行緒與擁有者的同步路徑）。
+thread_local const D3D11CommandStream* d3d11_stream_current=nullptr;
+// 等一條次要環清空（不可持映射或圖形鎖）。全停中被擋住的先放行，清空後再擋回去。
+void d3d11_deferred_stream_drain(D3D11CommandStream& stream) noexcept {
+    const auto target=stream.head.load(std::memory_order_acquire);
+    if(stream.tail.load(std::memory_order_acquire)==target)return;
+    const bool paused=stream.paused.load(std::memory_order_relaxed)!=0;
+    if(paused)d3d11_stream_unpause(stream);
+    const auto started=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    stream.drain_waits.fetch_add(1,std::memory_order_relaxed);
+    d3d11_stream_wait(stream,target);
+    stream.drain_ns.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-started,std::memory_order_relaxed);
+    if(paused)(void)d3d11_stream_pause(stream);
+}
+void d3d11_deferred_streams_drain() noexcept {
+    if(!d3d11_deferred_streams().count.load(std::memory_order_relaxed))return;
+    d3d11_deferred_streams().for_each([](D3D11CommandStream& stream){d3d11_deferred_stream_drain(stream);});
+}
+// 延遲內容的命令附加（圖形鎖內）。有次要命令環而且不在它的錄製執行緒上（擁有者的 Unmap、清空後的同步方法）時，環裡若還有命令沒錄完，
+// 先放側邊佇列並標上當時的 head，由錄製執行緒依序併入；已清空且側邊佇列是空的就直接附加。
+void d3d11_record_command(Identity& context,RecordedGraphicsCommand command){
+    if(auto* const record=context.record_stream;record && d3d11_stream_current!=record){
+        const auto head=record->head.load(std::memory_order_acquire);
+        if(!context.side_commands.empty() || record->tail.load(std::memory_order_acquire)!=head){
+            context.side_commands.emplace_back(head,std::move(command));record->side_pending.store(1,std::memory_order_release);
+            return;
+        }
+    }
+    context.commands.push_back(std::move(command));
+}
+bool d3d11_deferred_streams_idle() noexcept {
+    bool idle=true;
+    d3d11_deferred_streams().for_each([&](const D3D11CommandStream& stream){if(stream.head.load(std::memory_order_acquire)!=stream.tail.load(std::memory_order_acquire))idle=false;});
+    return idle;
+}
+}
+// 下一個可走協調者本地路徑的 D3D11 呼叫改走全停的完整服務一次（windows_services.cpp 取用）：完整服務會清除串流擁有者，是切換生產者模式的安全點。
+namespace detail {std::atomic<bool>& d3d11_stream_full_request() noexcept {static std::atomic<bool> request{};return request;}}
 void WindowsServices::d3d11_stream_drain() noexcept {
     if(!d3d11_stream_)return;
     auto& stream=*d3d11_stream_;
@@ -568,7 +692,7 @@ void WindowsServices::d3d11_stream_drain() noexcept {
     d3d11_stream_wait(stream,target);
     for(unsigned spins=0;stream.foreign_ready.load(std::memory_order_acquire);++spins){
         if(spins<4096){d3d11_stream_pause_cpu();continue;}
-        std::this_thread::yield();
+        host_backoff(spins-4096);
     }
     stream.drain_ns.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-started,std::memory_order_relaxed);
 }
@@ -576,9 +700,13 @@ void WindowsServices::d3d11_stream_drain() noexcept {
 void WindowsServices::d3d11_stream_resume() noexcept {
     if(!d3d11_stream_)return;
     auto& stream=*d3d11_stream_;
-    if(!stream.paused.load(std::memory_order_relaxed))return;
+    const bool records=d3d11_deferred_streams().count.load(std::memory_order_relaxed)!=0;
+    bool paused=stream.paused.load(std::memory_order_relaxed)!=0;
+    if(!paused && records)d3d11_deferred_streams().for_each([&](const D3D11CommandStream& record){if(record.paused.load(std::memory_order_relaxed))paused=true;});
+    if(!paused)return;
     if(detail::parallel_mapping_mutex().held_exclusive())return;
-    stream.paused.store(0,std::memory_order_seq_cst);stream.paused.notify_one();
+    d3d11_stream_unpause(stream);
+    if(records)d3d11_deferred_streams().for_each([](D3D11CommandStream& record){d3d11_stream_unpause(record);});
 }
 WindowsServices::D3D11StreamStep WindowsServices::d3d11_stream_entry(GuestState& state,GuestMemory& memory){
     auto& stream=*d3d11_stream_;
@@ -603,14 +731,25 @@ WindowsServices::D3D11StreamStep WindowsServices::d3d11_stream_entry(GuestState&
         // PE32（stdcall）：this 與參數在堆疊 [esp+4] 起，執行緒以 FS（32 位元 TEB）辨識。只排入不必看物件狀態的設定、清除與繪製類；
         // Map／Unmap 與 x64 相同只等同一資源上排隊的命令，之後在 worker 同步執行；Present 排空後交回協調者；其餘先排空再同步。
         const auto sp=state.reg(Gpr::Rsp);std::array<std::uint32_t,3> frame{};
-        stream.page_generation=memory.native_borrow_generation();
-        bool read=d3d11_stream_read(stream,memory,sp,frame.data(),sizeof(frame),false);
-        if(!read){
+        // 頁快取（stream.pages、page_generation）是擁有者私有的，沒有同步：其他執行緒不可讀寫，持映射共用鎖直接讀自己的堆疊。
+        // 原本任何執行緒都先經快取讀框架：兩條執行緒同時呼叫時快取項被寫到一半，擁有者會讀到另一條執行緒的堆疊頁，
+        // 把錯的 this／資源／返回位址排入或返回（多執行緒同時使用裝置的 PE32 程式間歇當掉）。
+        const bool owner_thread=state.fs_base==stream.owner.load(std::memory_order_relaxed);
+        bool read=false;
+        if(owner_thread){
+            stream.page_generation=memory.native_borrow_generation();
+            read=d3d11_stream_read(stream,memory,sp,frame.data(),sizeof(frame),false);
+            if(!read){
+                const std::shared_lock mapping_guard(detail::parallel_mapping_mutex());
+                try{read=d3d11_stream_read(stream,memory,sp,frame.data(),sizeof(frame),true);}catch(const MemoryFault&){read=false;}
+            }
+        }else{
             const std::shared_lock mapping_guard(detail::parallel_mapping_mutex());
-            try{read=d3d11_stream_read(stream,memory,sp,frame.data(),sizeof(frame),true);}catch(const MemoryFault&){read=false;}
+            try{memory.read(GuestAddress{sp},std::span<std::uint8_t>(reinterpret_cast<std::uint8_t*>(frame.data()),sizeof(frame)));read=true;}
+            catch(const MemoryFault&){read=false;}
         }
         const std::uint64_t self=read?frame[1]:0,resource=read?frame[2]:0;
-        const bool owner32=self && self==stream.context.load(std::memory_order_relaxed) && state.fs_base==stream.owner.load(std::memory_order_relaxed);
+        const bool owner32=owner_thread && self && self==stream.context.load(std::memory_order_relaxed);
         const auto sync32=[&]{
             if(owner32 || (self && self==stream.context.load(std::memory_order_relaxed)))stream.shadow_valid=false;
             stream.constant_epoch.fetch_add(1,std::memory_order_release);
@@ -666,6 +805,8 @@ WindowsServices::D3D11StreamStep WindowsServices::d3d11_stream_entry(GuestState&
             return D3D11StreamStep::Continue;
         }
         case D3D11StreamClass::GetData:{
+            // pending 同樣是擁有者私有的表：其他執行緒與 x64 相同走同步路徑。
+            if(!owner32){if(d3d11_deferred_no_drain(self))return D3D11StreamStep::Continue;return sync32();}
             // End 還沒處理到：回 S_FALSE；已處理就在 worker 同步讀結果（不必排空整條佇列）。
             if(const auto found=stream.pending.find(resource);found!=stream.pending.end() && stream.tail.load(std::memory_order_acquire)<found->second){
                 bool done=false;
@@ -706,7 +847,7 @@ WindowsServices::D3D11StreamStep WindowsServices::d3d11_stream_entry(GuestState&
                 for(unsigned spins=0;!(at=d3d11_stream_snapshot_alloc(stream,found->size));++spins){
                     if(stream.failed.load(std::memory_order_relaxed))return D3D11StreamStep::Refuse;
                     if(spins<4096){d3d11_stream_pause_cpu();continue;}
-                    std::this_thread::yield();
+                    host_backoff(spins-4096);
                 }
                 auto* const copy_to=stream.snapshot.get()+*at;
                 if(!d3d11_stream_read(stream,memory,found->pointer,copy_to,found->size,false)){
@@ -752,6 +893,118 @@ WindowsServices::D3D11StreamStep WindowsServices::d3d11_stream_entry(GuestState&
         stream.rejected.store(stream.rejected.load(std::memory_order_relaxed)+1,std::memory_order_relaxed);
         return sync32();
     }
+    // 延遲內容的次要命令環（見 D3D11DeferredStreams）。
+    if(d3d11_deferred_streams().count.load(std::memory_order_relaxed)){
+        if(auto* const record_stream=d3d11_deferred_streams().find(state.reg(Gpr::Rcx))){
+            auto& record=*record_stream;
+            if(record.failed.load(std::memory_order_relaxed))return D3D11StreamStep::Refuse;
+            const auto drain_record=[&]{
+                const auto target=record.head.load(std::memory_order_relaxed);
+                if(record.tail.load(std::memory_order_acquire)==target)return;
+                record.drains_by_service[service_index].fetch_add(1,std::memory_order_relaxed);
+                d3d11_deferred_stream_drain(record);
+            };
+            // 換執行緒：前一位排入的命令錄完才換手；擁有者私有的快取重新開始。
+            if(record.owner.load(std::memory_order_relaxed)!=state.gs_base){
+                drain_record();
+                record.owner.store(state.gs_base,std::memory_order_relaxed);
+                record.cached_tail=record.tail.load(std::memory_order_acquire);record.shadow_valid=false;
+                record.constant_epoch.fetch_add(1,std::memory_order_release);
+            }
+            switch(kind){
+            case D3D11StreamClass::Map:case D3D11StreamClass::Unmap:return D3D11StreamStep::Continue;
+            case D3D11StreamClass::Scalar:case D3D11StreamClass::Query:case D3D11StreamClass::Copy:case D3D11StreamClass::Shader:case D3D11StreamClass::Constants:
+            case D3D11StreamClass::Pointers:case D3D11StreamClass::VertexBuffers:case D3D11StreamClass::Viewports:case D3D11StreamClass::Scissors:
+            case D3D11StreamClass::Blend:case D3D11StreamClass::Uavs:case D3D11StreamClass::Targets:case D3D11StreamClass::TargetsUavs:
+            case D3D11StreamClass::Clear:case D3D11StreamClass::ClearDepth:break;
+            default:
+                // 有輸出或要看物件狀態的方法：等自己的環清空後照舊同步執行；同步方法可能更動繫結，常數緩衝的去重快取失效。
+                record.shadow_valid=false;record.constant_epoch.fetch_add(1,std::memory_order_release);
+                drain_record();return D3D11StreamStep::Continue;
+            }
+            // 環滿：與主環相同，不持鎖等出八分之一的空位。
+            if(const auto head=record.head.load(std::memory_order_relaxed);head-record.cached_tail>=record.slots){
+                record.cached_tail=record.tail.load(std::memory_order_acquire);
+                if(head-record.cached_tail>=record.slots){
+                    const auto started=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                    record.full_waits.store(record.full_waits.load(std::memory_order_relaxed)+1,std::memory_order_relaxed);
+                    d3d11_stream_wait(record,head-record.slots+record.slots/8);
+                    record.full_ns.store(record.full_ns.load(std::memory_order_relaxed)+clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-started,std::memory_order_relaxed);
+                    record.cached_tail=record.tail.load(std::memory_order_acquire);
+                }
+            }
+            record.page_generation=memory.native_borrow_generation();
+            auto queued=d3d11_stream_enqueue(record,state,memory,*descriptor,kind,0,false);
+            if(queued==D3D11StreamQueued::Miss){
+                // 頁快取沒命中：持共用映射鎖重來（順便填快取）；故障時放棄這一槽，走同步路徑。
+                const std::shared_lock mapping_guard(detail::parallel_mapping_mutex());
+                try{
+                    record.locked_enqueues.store(record.locked_enqueues.load(std::memory_order_relaxed)+1,std::memory_order_relaxed);
+                    queued=d3d11_stream_enqueue(record,state,memory,*descriptor,kind,0,true);
+                }catch(const MemoryFault&){queued=D3D11StreamQueued::Reject;}catch(const HostCallFault&){queued=D3D11StreamQueued::Reject;}
+            }
+            if(queued==D3D11StreamQueued::Done){state.rep_compare={};return D3D11StreamStep::Done;}
+            record.rejected.store(record.rejected.load(std::memory_order_relaxed)+1,std::memory_order_relaxed);
+            record.shadow_valid=false;record.constant_epoch.fetch_add(1,std::memory_order_release);
+            drain_record();return D3D11StreamStep::Continue;
+        }
+        // 擁有者自己的 Release：排入的繫結錄完（內部參照登記）之後才判斷是不是最後一次。
+        if(kind==D3D11StreamClass::Release)if(auto* const own=d3d11_deferred_streams().owned_by(state.gs_base))d3d11_deferred_stream_drain(*own);
+    }
+    // 共用生產者模式（X64ARM_D3D11_STREAM_SHARED=0 關閉；X64ARM_D3D11_STREAM_SHARED_CALLS=<非擁有者的呼叫次數>，預設 4096）：
+    // 立即內容的命令環原本只有一個生產者（先認領的執行緒），其他執行緒在同一個內容上的每次呼叫都走同步路徑（先等佇列清空）。
+    // 遊戲若讓多條執行緒共用立即內容（自己加鎖，或靠 ID3D10Multithread 的逐呼叫保護而真的同時呼叫），同步路徑會成為主要成本
+    // （有程式由第二條執行緒送出大部分立即內容呼叫）。進入這個模式後 owner 欄位兼作生產端的鎖：每次呼叫在這個入口取得（owner＝自己的 TEB）、
+    // 離開時放掉（owner＝0），持有期間照擁有者路徑排入，等於 D3D11 逐呼叫的臨界區段，環仍然一次只有一個生產者。
+    // 契約：
+    //  - 核心的常駐直寫入口以 owner 等於自己的 TEB 為條件，鎖只在 C++ 入口內持有，所以常駐入口在這個模式一律落回這裡。
+    //  - 處理程式（入口返回後才執行）看到的 owner 不是自己：擁有者專屬的最佳化（前端 Map、只等同一資源）都不啟用，走非擁有者的保守路徑。
+    //    因此 Map 在這裡一律先等同一資源排隊的命令（含 DO_NOT_WAIT），處理程式不必再看佇列。
+    //  - 等待（清空、等同一資源、等上一個呈現）之前先放掉鎖，不讓其他生產者跟著等；環滿與快照區滿的短等待持鎖。
+    //  - 進入模式的安全點：擁有者自己在這個入口（此時不在常駐入口內）把前端對應轉回物件、清掉 owner；或完整服務清除擁有者後的重新認領
+    //    （提出請求的那次呼叫會要求走全停的完整服務，見 detail::d3d11_stream_full_request）。
+    //  - x86 不啟用（另一條入口）。
+    struct ProducerHold {
+        D3D11CommandStream* stream{};
+        void release() noexcept {if(stream){stream->owner.store(0,std::memory_order_release);stream=nullptr;}}
+        ~ProducerHold(){release();}
+    } producer;
+    bool shared_call=false;
+    const auto acquire=[&]{
+        std::uint64_t expected=0;
+        for(unsigned spins=0;!stream.owner.compare_exchange_weak(expected,state.gs_base,std::memory_order_acquire,std::memory_order_relaxed);++spins){
+            expected=0;
+            if(stream.failed.load(std::memory_order_relaxed))return false;
+            if(spins<2048){d3d11_stream_pause_cpu();continue;}
+            if(spins==2048)stream.shared_contended.fetch_add(1,std::memory_order_relaxed);
+            host_backoff(spins-2048);
+        }
+        producer.stream=&stream;return true;
+    };
+    if(stream.share_request.load(std::memory_order_relaxed) && !stream.shared.load(std::memory_order_relaxed) &&
+       stream.context.load(std::memory_order_relaxed) && state.gs_base==stream.owner.load(std::memory_order_relaxed)){
+        {
+            // 鎖序：映射共用 → 圖形。前端路徑對應中的資源轉回物件上（之後的 Unmap 走一般路徑），表清空後這個模式不再使用。
+            const std::shared_lock mapping_guard(detail::parallel_mapping_mutex());
+            std::unique_lock<GraphicsMutex> graphics_lock(graphics_mutex(),std::defer_lock);lock_graphics(graphics_lock);
+            if(d3d11_)stream.front_maps.for_each([&](D3D11FrontMapTable::Entry& map){
+                if(!map.mapped)return;
+                const auto found=d3d11_->objects.find_fast(map.key);
+                if(found!=d3d11_->objects.end() && found->second.identity)found->second.identity->subresource_maps.emplace(0U,Identity::SubresourceMap{map.pointer,map.size,4U});
+                map.mapped=0;
+            });
+            stream.front_maps.clear();stream.front_owner=0;stream.front_context=0;
+        }
+        stream.shared.store(true,std::memory_order_release);stream.owner.store(0,std::memory_order_release);
+    }
+    if(stream.shared.load(std::memory_order_relaxed)){
+        const auto context=stream.context.load(std::memory_order_relaxed);
+        if(context && (state.reg(Gpr::Rcx)==context || kind==D3D11StreamClass::Release || kind==D3D11StreamClass::Present)){
+            if(!acquire())return D3D11StreamStep::Refuse;
+            if(stream.context.load(std::memory_order_relaxed)!=context)producer.release();
+            else{shared_call=true;++stream.shared_entries;}
+        }
+    }
     const bool owner=state.reg(Gpr::Rcx) && state.reg(Gpr::Rcx)==stream.context.load(std::memory_order_relaxed) && state.gs_base==stream.owner.load(std::memory_order_relaxed);
     const auto sync=[&]{
         // 同步方法之後的輸出目標可能變了（例如 ClearState），影子失效到下一次排入 OMSetRenderTargets。
@@ -761,6 +1014,7 @@ WindowsServices::D3D11StreamStep WindowsServices::d3d11_stream_entry(GuestState&
         // 新版介面的 this 可能是同一個 context 的另一個指標；同步路徑一律讓綁定快取失效。
         stream.constant_epoch.fetch_add(1,std::memory_order_release);
         if(stream.head.load(std::memory_order_relaxed)!=stream.tail.load(std::memory_order_acquire))stream.drains_by_service[service_index].fetch_add(1,std::memory_order_relaxed);
+        producer.release();
         d3d11_stream_drain();return D3D11StreamStep::Continue;
     };
     if(kind==D3D11StreamClass::Release){
@@ -795,7 +1049,7 @@ WindowsServices::D3D11StreamStep WindowsServices::d3d11_stream_entry(GuestState&
             for(unsigned spins=0;stream.foreign_ready.load(std::memory_order_acquire);++spins){
                 if(stream.failed.load(std::memory_order_relaxed))return D3D11StreamStep::Refuse;
                 if(spins<4096){d3d11_stream_pause_cpu();continue;}
-                std::this_thread::yield();
+                host_backoff(spins-4096);
             }
             bool done=false;
             {
@@ -827,7 +1081,8 @@ WindowsServices::D3D11StreamStep WindowsServices::d3d11_stream_entry(GuestState&
         }
         if(enabled && stream.context.load(std::memory_order_relaxed) && state.gs_base==stream.owner.load(std::memory_order_relaxed) &&
            !(static_cast<std::uint32_t>(state.reg(Gpr::R8))&~0x200U) && !graphics_close_frame_limit()){
-            d3d11_stream_wait(stream,stream.present_sequence);
+            if(shared_call){const auto target=stream.present_sequence;producer.release();d3d11_stream_wait(stream,target);if(!acquire())return D3D11StreamStep::Refuse;}
+            else d3d11_stream_wait(stream,stream.present_sequence);
             const auto head=stream.head.load(std::memory_order_relaxed);
             if(head-stream.cached_tail>=stream.slots){stream.cached_tail=stream.tail.load(std::memory_order_acquire);if(head-stream.cached_tail>=stream.slots)d3d11_stream_wait(stream,head-stream.slots+64);}
             stream.page_generation=memory.native_borrow_generation();
@@ -844,8 +1099,34 @@ WindowsServices::D3D11StreamStep WindowsServices::d3d11_stream_entry(GuestState&
                 stream.present_sequence=head+1;stream.shadow_valid=false;state.rep_compare={};return D3D11StreamStep::Done;
             }
         }
+        producer.release();
         d3d11_stream_drain();
         return D3D11StreamStep::Coordinator;
+    }
+    // 非擁有者在立即內容上的呼叫頻率：一秒內達門檻就提出共用生產者模式的請求（見上方 ProducerHold 的說明）。
+    if(!owner && !shared_call && state.reg(Gpr::Rcx) && state.reg(Gpr::Rcx)==stream.context.load(std::memory_order_relaxed) &&
+       !stream.share_request.load(std::memory_order_relaxed)){
+        static const unsigned share_calls=[] {
+            const auto* enabled=std::getenv("X64ARM_D3D11_STREAM_SHARED");if(enabled && std::string_view(enabled)=="0")return 0U;
+            const auto* value=std::getenv("X64ARM_D3D11_STREAM_SHARED_CALLS");const auto parsed=value?std::strtoul(value,nullptr,10):0UL;
+            return parsed>=2 && parsed<=1000000?static_cast<unsigned>(parsed):4096U;
+        }();
+        if(share_calls){
+            // 以占比判斷，不看時間：非擁有者被清空拖慢時每秒次數不高，仍是該共用的情況。同一段期間擁有者排入不超過 32 倍才算。
+            const auto calls=stream.foreign_calls.fetch_add(1,std::memory_order_relaxed)+1;
+            const auto head_now=stream.head.load(std::memory_order_relaxed);
+            if(calls==1)stream.foreign_head.store(head_now,std::memory_order_relaxed);
+            else if(calls>=share_calls){
+                stream.foreign_calls.store(0,std::memory_order_relaxed);
+                if(head_now-stream.foreign_head.load(std::memory_order_relaxed)<=std::uint64_t{share_calls}*32){
+                    stream.share_request.store(true,std::memory_order_release);
+                    // 擁有者可能很久不回到這個入口（全走常駐入口，或正在等待）：這次呼叫改走全停的完整服務（不走協調者本地路徑），
+                    // 由它清除擁有者，下一次認領時進入共用模式。
+                    detail::d3d11_stream_full_request().store(true,std::memory_order_release);
+                    d3d11_stream_drain();return D3D11StreamStep::Coordinator;
+                }
+            }
+        }
     }
     // 延遲內容的呼叫不屬於這條串流，也不依賴它的進度：直接走一般處理，不清空。
     if(!owner && kind!=D3D11StreamClass::Sync && d3d11_deferred_no_drain(state.reg(Gpr::Rcx)))return D3D11StreamStep::Continue;
@@ -853,10 +1134,20 @@ WindowsServices::D3D11StreamStep WindowsServices::d3d11_stream_entry(GuestState&
     if(kind==D3D11StreamClass::Map){
         // 同一資源的 Unmap 還沒處理時，客體不能拿到（同一塊）區塊來寫。Map 本身照常同步，不依賴其他命令。DO_NOT_WAIT 不等（見 d3d11_map_do_not_wait）。
         if(const auto found=stream.pending.find(state.reg(Gpr::Rdx));found!=stream.pending.end() && stream.tail.load(std::memory_order_acquire)<found->second &&
-           !d3d11_map_do_not_wait(state,memory,true))d3d11_stream_wait(stream,found->second);
+           (shared_call || !d3d11_map_do_not_wait(state,memory,true))){
+            const auto target=found->second;producer.release();d3d11_stream_wait(stream,target);
+            if(shared_call && !acquire())return D3D11StreamStep::Refuse;
+        }
         if(!static_cast<std::uint32_t>(state.reg(Gpr::R8)) && static_cast<std::uint32_t>(state.reg(Gpr::R9))==4){
             if(const auto epoch=stream.front_epoch.load(std::memory_order_acquire);epoch!=stream.front_epoch_seen){
                 const std::lock_guard lock(stream.front_dropped_mutex);
+                // 共用生產者模式的候選（處理程式放入）：先加入再處理撤銷，同一輪又加入又撤銷的以撤銷為準。
+                for(const auto& added:stream.front_added)if(auto* const front=stream.front_maps.insert(added.key);front && !front->mapped){
+                    const auto queued=stream.pending.find(added.key);
+                    front->pointer=added.pointer;front->size=added.size;front->row=added.row;front->depth=added.depth;
+                    front->pending=queued!=stream.pending.end()?queued->second:0;
+                }
+                stream.front_added.clear();
                 for(const auto pointer:stream.front_dropped)if(auto* const dropped=stream.front_maps.find(pointer);dropped && !dropped->mapped)stream.front_maps.erase(dropped);
                 stream.front_dropped.clear();stream.front_epoch_seen=epoch;
             }
@@ -941,7 +1232,7 @@ WindowsServices::D3D11StreamStep WindowsServices::d3d11_stream_entry(GuestState&
             for(unsigned spins=0;!(at=d3d11_stream_snapshot_alloc(stream,found->size));++spins){
                 if(stream.failed.load(std::memory_order_relaxed))return D3D11StreamStep::Refuse;
                 if(spins<4096){d3d11_stream_pause_cpu();continue;}
-                std::this_thread::yield();
+                host_backoff(spins-4096);
             }
             auto* const copy_to=stream.snapshot.get()+*at;
             if(!d3d11_stream_read(stream,memory,found->pointer,copy_to,found->size,false)){
@@ -1011,7 +1302,7 @@ WindowsServices::D3D11StreamStep WindowsServices::d3d11_stream_entry(GuestState&
     stream.rejected.store(stream.rejected.load(std::memory_order_relaxed)+1,std::memory_order_relaxed);
     // 非持久的 Unmap 交給協調者本地路徑（要釋放 heap）；與 Map 相同只等同一資源上排隊的命令，不等整條佇列。
     if(kind==D3D11StreamClass::Unmap){
-        if(const auto found=stream.pending.find(state.reg(Gpr::Rdx));found!=stream.pending.end())d3d11_stream_wait(stream,found->second);
+        if(const auto found=stream.pending.find(state.reg(Gpr::Rdx));found!=stream.pending.end()){const auto target=found->second;producer.release();d3d11_stream_wait(stream,target);}
         return D3D11StreamStep::Continue;
     }
     return sync();
@@ -1022,6 +1313,8 @@ bool WindowsServices::d3d11_stream_present_eligible(const GuestState& state) con
     const auto found=d3d11_->objects.find_fast(state.reg(Gpr::Rcx));
     if(found==d3d11_->objects.end() || found->second.kind!=Kind::SwapChain || !found->second.identity)return false;
     const auto& swap=*found->second.identity;
+    // 可等待交換鏈的號誌和完成通知由協調者維護，不能在繪圖串流內改動客體 handle。
+    if(swap.presentation && (swap.presentation->waitable || swap.presentation->cropped))return false;
     if(swap.api10 || !swap.native || !gui_.windows.contains(swap.window) || !swap.bindings.contains("Backbuffers"))return false;
     const auto device=d3d11_->objects.find_fast(swap.device);
     return device!=d3d11_->objects.end() && device->second.identity && device->second.identity->native;
@@ -1135,29 +1428,24 @@ void WindowsServices::d3d11_stream_claim(GuestMemory& memory,std::uint64_t conte
     if(id.kind!=Kind::Context || id.context_type || id.api10 || id.weak_bindings || !id.native)return;
     const auto device=id.device?d3d11_->objects.find(id.device):found;
     if(device==d3d11_->objects.end() || !device->second.identity || (device->second.identity->protected_threads && device->second.identity->lock_address))return;
-    if(!stream.started.load(std::memory_order_relaxed)){
-        struct Start {WindowsServices* self;GuestMemory* memory;D3D11CommandStream* stream;};
-        auto start=std::make_unique<Start>(Start{this,&memory,&stream});
-        // 完整分派與銷毀遞迴、深入 Metal 的呼叫：與 D3D12 提交執行緒相同給 16 MiB 堆疊。
-        pthread_attr_t attributes;pthread_attr_init(&attributes);pthread_attr_setstacksize(&attributes,std::size_t{16}<<20);
-        const auto created=pthread_create(&stream.thread,&attributes,[](void* opaque)->void*{
-            const std::unique_ptr<Start> start(static_cast<Start*>(opaque));start->self->d3d11_stream_loop(*start->memory,*start->stream);return nullptr;},start.get());
-        pthread_attr_destroy(&attributes);
-        if(created!=0)return;
-        (void)start.release();stream.started.store(true,std::memory_order_relaxed);
-    }
+    if(!stream.started.load(std::memory_order_relaxed) && !d3d11_stream_spawn(stream,[this,&memory,&stream]{d3d11_stream_loop(memory,stream);}))return;
     stream.pending.clear();stream.shadow_valid=false;
     for(auto& stage:stream.constant_bindings)stage.valid=0;
     // 同一執行緒重新認領（完整服務會清除擁有者）沿用快取；換人就清空，這張表是擁有者私有。
-    if(stream.front_owner!=teb || stream.front_context!=context){stream.front_maps.clear();stream.front_owner=teb;stream.front_context=context;}
-    stream.owner.store(teb,std::memory_order_relaxed);stream.context.store(context,std::memory_order_relaxed);
+    // 共用生產者模式的表不屬於特定執行緒，內容換了才清空。
+    if((!stream.shared.load(std::memory_order_relaxed) && stream.front_owner!=teb) || stream.front_context!=context){stream.front_maps.clear();stream.front_owner=teb;stream.front_context=context;}
+    // 共用生產者模式：沒有固定擁有者，owner 留 0（生產端的鎖）。請求在這裡生效是安全的：原擁有者已被完整服務清除。
+    if(!x86_ && stream.share_request.load(std::memory_order_relaxed))stream.shared.store(true,std::memory_order_release);
+    // 共用模式下 owner 此時已是 0（完整服務清除擁有者時寫入）；這裡不再寫，免得蓋掉內容一公開就取得鎖的生產者。
+    if(!stream.shared.load(std::memory_order_relaxed))stream.owner.store(teb,std::memory_order_relaxed);
+    stream.context.store(context,std::memory_order_release);
 }
 namespace detail {const char* vcpu_sample_path() noexcept;void vcpu_sample_register_named(unsigned) noexcept;}
 void WindowsServices::d3d11_stream_loop(GuestMemory& memory,D3D11CommandStream& stream){
-    pthread_setname_np("x64arm.d3d11.stream");pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
-    if(detail::vcpu_sample_path())detail::vcpu_sample_register_named(61); // 診斷取樣（X64ARM_TRACE_VCPU_SAMPLES）
+    pthread_setname_np(stream.secondary?"x64arm.d3d11.record":"x64arm.d3d11.stream");pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
+    if(detail::vcpu_sample_path() && !stream.secondary)detail::vcpu_sample_register_named(61); // 診斷取樣（X64ARM_TRACE_VCPU_SAMPLES）
     graphics_local()=true; // 與 worker 本地服務相同：最後一次釋放進延後清單，不配置或釋放 heap。
-    d3d11_on_stream_thread=true;
+    d3d11_on_stream_thread=!stream.secondary;d3d11_stream_current=&stream;
     const auto synthetic_storage=std::make_unique<GuestState>();
     auto& synthetic=*synthetic_storage;
     std::uint64_t tail=0,head=0;
@@ -1244,6 +1532,17 @@ void WindowsServices::d3d11_stream_loop(GuestMemory& memory,D3D11CommandStream& 
                     std::shared_lock<detail::ParallelMappingLock> mapping_guard(detail::parallel_mapping_mutex(),std::defer_lock);
                     if(!outer_mapping.owns_lock())mapping_guard.lock();
                     std::unique_lock<GraphicsMutex> graphics_lock(graphics_mutex(),std::defer_lock);if(!outer_graphics.owns_lock())lock_graphics(graphics_lock);
+                    // 次要環：擁有者同步路徑錄下的命令（標記＝當時的 head）排在序號相同的這一筆之前。
+                    if(stream.side_pending.load(std::memory_order_relaxed)){
+                        const auto owner_context=d3d11_->objects.find_fast(entry.rcx);
+                        if(owner_context!=d3d11_->objects.end() && owner_context->second.identity){
+                            auto& identity=*owner_context->second.identity;
+                            while(!identity.side_commands.empty() && identity.side_commands.front().first<=tail){
+                                identity.commands.push_back(std::move(identity.side_commands.front().second));identity.side_commands.pop_front();
+                            }
+                            if(identity.side_commands.empty())stream.side_pending.store(0,std::memory_order_relaxed);
+                        }else stream.side_pending.store(0,std::memory_order_relaxed);
+                    }
                     const bool may_release_mapping=entry.service->symbol.front()=='D';
                     struct GuardScope {bool set;~GuardScope(){if(set)detail::d3d11_worker_mapping_guard()=nullptr;}} guard_scope{may_release_mapping};
                     if(may_release_mapping)detail::d3d11_worker_mapping_guard()=&mapping_guard;
@@ -1312,7 +1611,6 @@ void WindowsServices::d3d11_stream_setup(GuestMemory& memory,const std::uint64_t
     stream->arena=std::make_shared<MemoryBacking>(D3D11CommandStream::arena_bytes);
     memory.map_shared(GuestAddress{arena_base},D3D11CommandStream::arena_bytes,read_write,stream->arena);
     stream->arena_base=arena_base;stream->arena_host=stream->arena->data();
-    stream->drains_by_service=std::vector<std::atomic<std::uint32_t>>(runtime_service_descriptors().size());
     stream->snapshot=std::make_unique_for_overwrite<std::uint8_t[]>(D3D11CommandStream::snapshot_bytes);
     d3d11_stream_guest_processors().store(static_cast<unsigned>(runtime_.processor_count),std::memory_order_relaxed);
     if(!x86_ && d3d11_stream_resident_enabled() && !d3d11_resident_stream.load(std::memory_order_acquire)){
@@ -1321,7 +1619,7 @@ void WindowsServices::d3d11_stream_setup(GuestMemory& memory,const std::uint64_t
         descriptor.context=&stream->context;descriptor.owner=&stream->owner;
         descriptor.gs_offset=static_cast<std::uint64_t>(reinterpret_cast<const std::uint8_t*>(&probe.gs_base)-reinterpret_cast<const std::uint8_t*>(&probe));
         descriptor.failed=&stream->failed;descriptor.paused=&stream->paused;descriptor.head=&stream->head;descriptor.cached_tail=&stream->cached_tail;
-        descriptor.slots=stream->slots;descriptor.entries=stream->entries.data();descriptor.entry_size=sizeof(D3D11CommandStream::Entry);
+        descriptor.slots=stream->slots;descriptor.entries=stream->entries.get();descriptor.entry_size=sizeof(D3D11CommandStream::Entry);
         descriptor.host_base=stream->host_base;descriptor.guest_base=stream->guest_base;
         descriptor.arena_head=&stream->arena_head;descriptor.snapshot_head=&stream->snapshot_head;
         descriptor.descriptors=runtime_service_descriptors().data();descriptor.descriptor_size=sizeof(WindowsServiceDescriptor);
@@ -1358,16 +1656,49 @@ void WindowsServices::d3d11_stream_trace() const noexcept {
         static_cast<unsigned long long>(stream.front_maps_taken.load()),static_cast<unsigned long long>(stream.front_unmaps_taken.load()),stream.front_maps.used,static_cast<unsigned long long>(stream.front_maps.refused),static_cast<unsigned long long>(stream.constant_skips.load()),static_cast<unsigned long long>(stream.full_enqueues.load()),
         static_cast<unsigned long long>(d3d11_resident_descriptor().entries_seen),static_cast<unsigned long long>(d3d11_resident_descriptor().direct_enqueues));
     const auto descriptors=runtime_service_descriptors();std::vector<std::pair<std::uint32_t,std::size_t>> rows;
-    for(std::size_t i=0;i<stream.drains_by_service.size();++i)if(const auto value=stream.drains_by_service[i].load(std::memory_order_relaxed))rows.emplace_back(value,i);
+    for(std::size_t i=0;i<stream.service_count;++i)if(const auto value=stream.drains_by_service[i].load(std::memory_order_relaxed))rows.emplace_back(value,i);
     std::sort(rows.rbegin(),rows.rend());
     for(std::size_t i=0;i<std::min<std::size_t>(rows.size(),12);++i)std::fprintf(stderr," %.*s=%u",static_cast<int>(descriptors[rows[i].second].symbol.size()),descriptors[rows[i].second].symbol.data(),rows[i].first);
     std::fprintf(stderr,"\n");
+    std::fprintf(stderr,"[d3d11_stream] shared=%d request=%d shared_entries=%llu contended=%llu\n",stream.shared.load()?1:0,stream.share_request.load()?1:0,
+        static_cast<unsigned long long>(stream.shared_entries),static_cast<unsigned long long>(stream.shared_contended.load()));
+    d3d11_deferred_streams().for_each([&](const D3D11CommandStream& record){
+        std::fprintf(stderr,"[d3d11_stream] record context=0x%llx owner=0x%llx head=%llu tail=%llu failed=%d enqueued=%llu locked=%llu rejected=%llu drains=%llu drain_ns=%llu full_waits=%llu full_ns=%llu pauses=%llu idle_ns=%llu constant_skips=%llu",
+            static_cast<unsigned long long>(record.context.load()),static_cast<unsigned long long>(record.owner.load()),static_cast<unsigned long long>(record.head.load()),
+            static_cast<unsigned long long>(record.tail.load()),record.failed.load()?1:0,static_cast<unsigned long long>(record.enqueued.load()),
+            static_cast<unsigned long long>(record.locked_enqueues.load()),static_cast<unsigned long long>(record.rejected.load()),static_cast<unsigned long long>(record.drain_waits.load()),
+            static_cast<unsigned long long>(record.drain_ns.load()),static_cast<unsigned long long>(record.full_waits.load()),static_cast<unsigned long long>(record.full_ns.load()),
+            static_cast<unsigned long long>(record.pauses.load()),static_cast<unsigned long long>(record.idle_ns.load()),static_cast<unsigned long long>(record.constant_skips.load()));
+        std::vector<std::pair<std::uint32_t,std::size_t>> record_rows;
+        for(std::size_t i=0;i<record.service_count;++i)if(const auto value=record.drains_by_service[i].load(std::memory_order_relaxed))record_rows.emplace_back(value,i);
+        std::sort(record_rows.rbegin(),record_rows.rend());
+        for(std::size_t i=0;i<std::min<std::size_t>(record_rows.size(),12);++i)std::fprintf(stderr," %.*s=%u",static_cast<int>(descriptors[record_rows[i].second].symbol.size()),descriptors[record_rows[i].second].symbol.data(),record_rows[i].first);
+        std::fprintf(stderr,"\n");
+    });
 }
-bool WindowsServices::d3d11_stream_failed() const noexcept {return d3d11_stream_ && d3d11_stream_->failed.load(std::memory_order_acquire);}
+bool WindowsServices::d3d11_stream_failed() const noexcept {
+    if(!d3d11_stream_)return false;
+    if(d3d11_stream_->failed.load(std::memory_order_acquire))return true;
+    bool failed=false;
+    if(d3d11_deferred_streams().count.load(std::memory_order_relaxed))d3d11_deferred_streams().for_each([&](const D3D11CommandStream& record){if(record.failed.load(std::memory_order_acquire))failed=true;});
+    return failed;
+}
 namespace {bool stream_head_differs(const D3D11CommandStream& stream) noexcept {return stream.head.load(std::memory_order_acquire)!=stream.tail.load(std::memory_order_acquire) || stream.foreign_ready.load(std::memory_order_acquire);}}
 void WindowsServices::d3d11_stream_rethrow(){
-    if(!d3d11_stream_ || !d3d11_stream_->failed.load(std::memory_order_acquire))return;
+    if(!d3d11_stream_)return;
     if(detail::parallel_mapping_mutex().held_exclusive())return;
+    // 次要環（延遲內容的錄製）失敗：其餘命令已被丟棄，等它走完後在這個完整服務邊界重新拋出。
+    if(d3d11_deferred_streams().count.load(std::memory_order_relaxed)){
+        std::exception_ptr pending;
+        d3d11_deferred_streams().for_each([&](D3D11CommandStream& record){
+            if(!record.failed.load(std::memory_order_acquire))return;
+            d3d11_deferred_stream_drain(record);(void)d3d11_stream_pause(record);
+            if(record.failure && !pending)pending=record.failure;
+            record.failure=nullptr;record.failed.store(false,std::memory_order_release);
+        });
+        if(pending)std::rethrow_exception(pending);
+    }
+    if(!d3d11_stream_->failed.load(std::memory_order_acquire))return;
     if(stream_head_differs(*d3d11_stream_)){d3d11_stream_->paused.store(0,std::memory_order_seq_cst);d3d11_stream_->paused.notify_one();d3d11_stream_drain();d3d11_stream_quiesced();}
     auto& stream=*d3d11_stream_;
     if(stream.failure){const auto pending=std::exchange(stream.failure,nullptr);stream.failed.store(false,std::memory_order_release);std::rethrow_exception(pending);}
@@ -1379,16 +1710,9 @@ void WindowsServices::d3d11_stream_quiesced() noexcept {
     auto& stream=*d3d11_stream_;
     // 呼叫者持獨占鎖時串流執行緒已被擋在共用鎖外（不碰記憶體）；在這裡等它會互等。
     if(detail::parallel_mapping_mutex().held_exclusive())return;
-    if(stream.paused.load(std::memory_order_relaxed))return;
-    stream.paused.store(1,std::memory_order_seq_cst);
-    stream.pauses.fetch_add(1,std::memory_order_relaxed);
-    if(!stream.busy.load(std::memory_order_seq_cst))return;
-    const auto started=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    for(unsigned spins=0;stream.busy.load(std::memory_order_seq_cst);++spins){
-        if(spins<4096){d3d11_stream_pause_cpu();continue;}
-        std::this_thread::yield();
-    }
-    stream.pause_ns.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-started,std::memory_order_relaxed);
+    if(const auto waited=d3d11_stream_pause(stream))stream.pause_ns.fetch_add(waited,std::memory_order_relaxed);
+    if(d3d11_deferred_streams().count.load(std::memory_order_relaxed))d3d11_deferred_streams().for_each([](D3D11CommandStream& record){
+        if(const auto waited=d3d11_stream_pause(record))record.pause_ns.fetch_add(waited,std::memory_order_relaxed);});
 }
 // 完整服務要碰 D3D11 狀態：放行串流執行緒直到佇列清空，再擋回去。worker 都已停止，不會有新命令。清除擁有者讓下一個呼叫者重新認領（可能換執行緒或內容）。
 void WindowsServices::d3d11_stream_full_service_sync(const WindowsServiceDescriptor& service) noexcept {
@@ -1396,6 +1720,8 @@ void WindowsServices::d3d11_stream_full_service_sync(const WindowsServiceDescrip
     auto& stream=*d3d11_stream_;
     if(detail::parallel_mapping_mutex().held_exclusive())return;
     if(service.family=="internal-d3d11" && d3d11_stream_class(service.symbol)==D3D11StreamClass::NoDrain)return;
+    // 延遲內容的次要環：完整服務可能銷毀物件或在同一個內容上同步執行，先讓排入的命令錄完（d3d11_deferred_stream_drain 會放行再擋回）。
+    d3d11_deferred_streams_drain();
     if(stream.head.load(std::memory_order_acquire)!=stream.tail.load(std::memory_order_acquire) || stream.foreign_ready.load(std::memory_order_acquire)){
         stream.paused.store(0,std::memory_order_seq_cst);stream.paused.notify_one();
         d3d11_stream_drain();
@@ -1429,7 +1755,8 @@ bool WindowsServices::d3d11_stream_owner_resource_sync(const GuestState& state,G
     const auto kind=d3d11_stream_class(service.symbol);
     if(kind!=D3D11StreamClass::Map && kind!=D3D11StreamClass::Unmap)return false;
     const auto owner=stream.owner.load(std::memory_order_relaxed),context=stream.context.load(std::memory_order_relaxed);
-    if(!owner || !context || state.reg(Gpr::Rcx)!=context || state.gs_base!=owner)return false;
+    // 共用生產者模式：每條在立即內容上呼叫的執行緒都是生產者；完整服務時全部 worker 已停下，沒有人在入口內，可以讀生產端的表。
+    if(!context || state.reg(Gpr::Rcx)!=context || !(stream.shared.load(std::memory_order_relaxed) || (owner && state.gs_base==owner)))return false;
     const auto resource=state.reg(Gpr::Rdx);
     // 擁有者正停在這次服務，可以讀它的私有表；串流執行緒暫停中，要等待就先放行，等完再擋回去。DO_NOT_WAIT 的 Map 不等。
     if(const auto found=stream.pending.find(resource);found!=stream.pending.end() && stream.tail.load(std::memory_order_acquire)<found->second &&
@@ -1456,7 +1783,9 @@ bool WindowsServices::d3d11_stream_full_enqueue(GuestState& state,GuestMemory& m
     if(!enabled || !d3d11_stream_ || x86_ || service.family!="internal-d3d11" || detail::parallel_mapping_mutex().held_exclusive())return false;
     auto& stream=*d3d11_stream_;
     const auto owner=stream.owner.load(std::memory_order_relaxed),context=stream.context.load(std::memory_order_relaxed);
-    if(!owner || !context || state.gs_base!=owner || state.reg(Gpr::Rcx)!=context || stream.failed.load(std::memory_order_acquire))return false;
+    // 共用生產者模式：任何在立即內容上呼叫的執行緒都能排入（入口會取得生產端的鎖；全停中沒有其他生產者）。
+    if(!context || state.reg(Gpr::Rcx)!=context || stream.failed.load(std::memory_order_acquire) ||
+       !(stream.shared.load(std::memory_order_relaxed) || (owner && state.gs_base==owner)))return false;
     if(detail::runtime_stub_descriptor(stub_base_,state.rip)!=&service)return false;
     switch(d3d11_stream_class(service.symbol)){
     case D3D11StreamClass::Scalar:case D3D11StreamClass::Shader:case D3D11StreamClass::Constants:case D3D11StreamClass::Pointers:
@@ -1482,6 +1811,8 @@ void WindowsServices::d3d11_stream_coordinated(const GuestState& state,GuestMemo
     const auto service_index=descriptor?static_cast<std::size_t>(descriptor-runtime_service_descriptors().data()):SIZE_MAX;
     const auto kind=descriptor?d3d11_stream_classes()[service_index]:D3D11StreamClass::Sync;
     if(kind==D3D11StreamClass::NoDrain)return;
+    // 延遲內容的次要環：Map／Unmap 不依賴排入的命令（見 D3D11DeferredStreams 的契約），其他方法可能在同一個內容上同步執行或銷毀物件，先等全部錄完。
+    if(kind!=D3D11StreamClass::Map && kind!=D3D11StreamClass::Unmap)d3d11_deferred_streams_drain();
     // 延遲內容上的呼叫只錄進它自己的命令清單，與立即內容排在串流裡的命令無關：和 worker 路徑（d3d11_stream_entry）相同，不必等串流清空。
     // 協調者自己的客體執行緒（主迴圈放在宿主啟動的回呼裡的程式）原本每次呼叫都等渲染執行緒的整個佇列：Persona 5 Royal 主執行緒
     // 在延遲內容上的 Map 每次等 9～12 ms。X64ARM_D3D11_STREAM_COORDINATED_DEFERRED=0 關閉。
@@ -1489,6 +1820,26 @@ void WindowsServices::d3d11_stream_coordinated(const GuestState& state,GuestMemo
         static const bool deferred_enabled=[] {const auto* value=std::getenv("X64ARM_D3D11_STREAM_COORDINATED_DEFERRED");return !value || std::string_view(value)!="0";}();
         if(deferred_enabled && !x86_ && kind!=D3D11StreamClass::Sync && d3d11_deferred_no_drain(state.reg(Gpr::Rcx))){
             stream.update_epoch.fetch_add(1,std::memory_order_release);return;
+        }
+    }
+    // 共用生產者模式的 Map／Unmap：與擁有者相同只等同一資源排隊的命令。生產端的表要在生產端的鎖內讀；這裡可能持映射獨占鎖，
+    // 而持鎖的生產者可能正等映射共用鎖，所以只嘗試有限次，取不到就照非擁有者整條排空。
+    if(!x86_ && (kind==D3D11StreamClass::Map || kind==D3D11StreamClass::Unmap) && stream.shared.load(std::memory_order_relaxed) &&
+       state.reg(Gpr::Rcx) && state.reg(Gpr::Rcx)==stream.context.load(std::memory_order_relaxed)){
+        bool held=false;
+        for(unsigned spins=0;spins<256 && !held;++spins){
+            std::uint64_t expected=0;
+            // 鎖值只要不是 0、也不會等於任何 TEB 即可（常駐入口以 owner 等於自己的 TEB 為條件）。
+            held=stream.owner.compare_exchange_weak(expected,1,std::memory_order_acquire,std::memory_order_relaxed);
+            if(!held)d3d11_stream_pause_cpu();
+        }
+        if(held){
+            std::uint64_t target=0;
+            if(const auto found=stream.pending.find(state.reg(Gpr::Rdx));found!=stream.pending.end())target=found->second;
+            stream.owner.store(0,std::memory_order_release);
+            if(target && stream.tail.load(std::memory_order_acquire)<target)d3d11_stream_wait(stream,target);
+            stream.update_epoch.fetch_add(1,std::memory_order_release);
+            return;
         }
     }
     // 擁有者正停在這次服務等回覆，這裡可以讀它的私有表。

@@ -40,11 +40,15 @@ const codeSourceWatchSetting = "X64ARM_NATIVE_MMU_CODE_WATCH=1"
 // 單一映像上限為 1 GiB；核心的程序／已命名快取總預算仍維持 2 GiB。
 const memoryCacheImageSetting = "X64ARM_AOT_MEMORY_CACHE_IMAGE_MB=1024"
 
+// macOS 會把已歸還的大型配置留在各程序的 malloc 快取。讓引擎及其子程序
+// 在解析完大型 EXE／DLL 後歸還暫存頁，不改動客體記憶體上限或 AOT 產碼快取。
+const mallocLargeCacheSetting = "MallocLargeCache=0"
+
 // 執行及離線分析使用相同的已驗證設定，不繼承外部的引擎實驗開關。
 func engineEnvironment(workers uint32, openGL string, nativeLibraryBridge bool, nativeV8Host string) []string {
-	environment := make([]string, 0, len(os.Environ())+6)
+	environment := make([]string, 0, len(os.Environ())+8)
 	for _, entry := range os.Environ() {
-		if !strings.HasPrefix(entry, "X64ARM_") && !strings.HasPrefix(entry, "TERM=") {
+		if !strings.HasPrefix(entry, "X64ARM_") && !strings.HasPrefix(entry, "TERM=") && !strings.HasPrefix(entry, "MallocLargeCache=") {
 			environment = append(environment, entry)
 		}
 	}
@@ -59,6 +63,6 @@ func engineEnvironment(workers uint32, openGL string, nativeLibraryBridge bool, 
 	if len(providers) != 0 {
 		environment = append(environment, "X64ARM_NATIVE_LIBRARIES="+strings.Join(providers, ","))
 	}
-	return append(environment, "TERM=xterm-256color", "X64ARM_GL_BACKEND="+normalizeOpenGLBackend(openGL),
+	return append(environment, "TERM=xterm-256color", mallocLargeCacheSetting, "X64ARM_GL_BACKEND="+normalizeOpenGLBackend(openGL),
 		"X64ARM_JIT_COMPILER_WORKERS="+strconv.FormatUint(uint64(workers), 10), "X64ARM_AOT_MEMORY_CACHE=*", sharedRegionsSetting, codeSourceWatchSetting, memoryCacheImageSetting)
 }

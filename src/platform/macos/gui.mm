@@ -880,6 +880,7 @@ static bool native_glass_window(NSWindow*);
 @property(nonatomic) BOOL updating;
 @property(nonatomic) BOOL moving;
 @property(nonatomic) x64arm::GuiWindow* model;
+@property(nonatomic) bool* visibilityChanged;
 @end
 @implementation X64ArmWindowDelegate
 - (void)windowDidBecomeKey:(NSNotification*)notification {(void)notification;if(self.mainMenu)NSApp.mainMenu=self.mainMenu;
@@ -920,6 +921,7 @@ static bool native_glass_window(NSWindow*);
     }
     [self publishGeometry:window state:[window isMiniaturized]?1:self.model->show_command==3?2:0];self.moving=NO;
 }
+- (void)windowDidChangeOcclusionState:(NSNotification*)notification {(void)notification;if(self.visibilityChanged)*self.visibilityChanged=true;}
 - (void)windowDidMiniaturize:(NSNotification*)notification {[self publishGeometry:notification.object state:1];}
 - (void)windowDidDeminiaturize:(NSNotification*)notification {[self publishGeometry:notification.object state:self.model->restore_maximized?2:0];}
 - (void)windowWillStartLiveResize:(NSNotification*)notification {(void)notification;if(!self.updating)self.events->push_back({self.guestHandle,0,0,0x231});}
@@ -1548,6 +1550,7 @@ NSRect native_child_rect(const GuiWindow& model,bool client_view) {
 }
 struct Window {
     X64ArmGuestWindow* __strong native{};
+    std::chrono::steady_clock::time_point covered_since{}; // 在目前桌面被完全蓋住的起點；露出時清除。
     NSView* __strong view{};
     X64ArmMdiFrameView* __strong mdi_frame{};
     NSView* __strong menu_container{};NSView* __strong menu_bar{};
@@ -1895,6 +1898,8 @@ class CocoaGui final : public NativeGui, public DwmThumbnailPresenter {
     std::optional<GuiDisplayMode> display_mode_cache_{};bool display_mode_cached_{};std::chrono::steady_clock::time_point display_mode_time_{};
     std::vector<GuiDisplayMode> display_modes_cache_{};bool display_modes_cached_{};std::chrono::steady_clock::time_point display_modes_time_{};
     bool automation_input_active_{}; // 背景顯示下由自動化 window_activate 模擬的前景輸入狀態。
+    bool visibility_changed_{true}; // 視窗遮蔽或使用中的 macOS 桌面已改變，尚未重新判定。
+    id __strong active_space_observer_{};
     bool show_inactive_{}; // 目前的 show 來自 SWP_NOACTIVATE／SW_SHOWNA：只排入前景，不成為 key window。
     NSDate* automation_read_time_{};
     // 即時操作（X64ARM_GUI_AUTOMATION_LIVE）的讀檔與狀態寫檔佇列；其他自動化維持同步寫檔，程序結束時內容必定完整。
@@ -1906,6 +1911,15 @@ class CocoaGui final : public NativeGui, public DwmThumbnailPresenter {
     NSMutableArray* __strong automation_errors_{[NSMutableArray array]};
     std::size_t action_{};
     NSDate* __strong last_action_{};
+    NSMutableArray<NSNumber*>* __strong action_times_{};
+    void finish_action(){
+        ++action_;last_action_=[NSDate date];
+        // 即時測試只保留最近的操作完成時間，避免長時間駕駛時狀態檔跟著按鍵數成長。
+        if(!automation_live_path_ || !state_path_)return;
+        if(!action_times_)action_times_=[NSMutableArray array];
+        if(action_times_.count==32)[action_times_ removeObjectAtIndex:0];
+        [action_times_ addObject:@(last_action_.timeIntervalSince1970)];
+    }
     NSString* __strong state_path_{};
     NSMutableArray* __strong popup_history_{[NSMutableArray array]};
     struct PopupFrame {NSMenu* __strong menu;NSMutableDictionary* __strong record;};
@@ -1994,7 +2008,7 @@ class CocoaGui final : public NativeGui, public DwmThumbnailPresenter {
                 [entries addObject:@{@"handle":@(h),@"id":@(w.model.id),@"parent":@(w.model.parent),@"class":nsstring(w.model.class_name),@"control_class":nsstring(gui_control_class(w.model)),@"text":nsstring(w.model.title),@"visible":@(w.view.window.visible && !w.view.hidden),@"raster_surface":@(graphics_surfaces_.contains(h)),@"native_key":@(w.view.window.keyWindow),@"native_active":@(NSApp.active),@"native_owner_pid":@(::getpid()),@"native_window_number":@(w.view.window.windowNumber),@"native_level":@(w.native?w.native.level:0),@"native_screen_display":@([w.view.window.screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue]),@"native_sharing_type":@(w.view.window.sharingType),@"display_affinity":@(w.model.display_affinity),@"native_activation_allowed":@(interactive_activation_),@"native_pending_activation":@(pending_activation_),@"native_application_launched":@(application_launched_),@"enabled":@(w.model.enabled),@"x":@(w.model.x),@"y":@(w.model.y),@"width":@(w.model.width),@"height":@(w.model.height),@"style":@(w.model.style),@"ex_style":@(w.model.ex_style),@"check":@(w.model.check),@"selection":@(w.model.selection),@"items":items,@"columns":columns,@"native_columns":native_columns,@"native_title":w.native.title?:@"",@"native_frame":@[@(w.view.frame.origin.x),@(w.view.frame.origin.y),@(w.view.frame.size.width),@(w.view.frame.size.height)],@"header_visible":@(w.model.header && w.model.visible),@"toolbar":toolbar,@"native_buttons":native_buttons,@"native_tooltips":native_tooltips,@"native_edit_line_ranges":native_lines,@"native_edit_wrap":@(w.editor && w.editor.textContainer.widthTracksTextView),@"native_edit_font_size":@(w.editor.font.pointSize),@"image_count":@(w.model.list_icons.size()),@"native_tree_rows":@([w.control isKindOfClass:NSOutlineView.class]?[(NSOutlineView*)w.control numberOfRows]:0),@"menu_titles":menu_titles,@"icon":@(w.model.icon),@"status":status,@"drawing":drawing,@"calendar":calendar,@"tabs":tabs}];}
             NSMutableDictionary* native_views=[NSMutableDictionary dictionary];
             if(copy)for(const auto& [h,w]:windows_)if(w.native && w.native.contentView){NSView* root=w.native.contentView.superview?:w.native.contentView;native_views[[NSString stringWithFormat:@"%llu",static_cast<unsigned long long>(h)]]=native_view_tree(root);}
-            NSData* data=[NSJSONSerialization dataWithJSONObject:@{@"windows":entries,@"actions":@(action_),@"automation_errors":automation_errors_,@"popups":popup_history_,@"native_views":native_views} options:NSJSONWritingPrettyPrinted error:nil];
+            NSData* data=[NSJSONSerialization dataWithJSONObject:@{@"windows":entries,@"actions":@(action_),@"action_times_unix":action_times_ ?: @[],@"automation_errors":automation_errors_,@"popups":popup_history_,@"native_views":native_views} options:NSJSONWritingPrettyPrinted error:nil];
             // 先寫暫存檔再 rename：讀取端仍看到完整內容，但不經 atomically:YES 的 fsync。
             // 自動化每個動作後都在主執行緒寫一次狀態，外接磁碟上 fsync 一次可達 100 ms 以上，會讓被操作的程式出現長幀。
             // 即時操作（遊戲自動化）改在背景佇列寫檔：外接磁碟上單次寫入加更名也要數毫秒，期間協調者停住、全部 vCPU 的服務都在等。
@@ -2270,7 +2284,7 @@ class CocoaGui final : public NativeGui, public DwmThumbnailPresenter {
         else if([operation isEqualToString:@"snapshot"]){snapshot(w.view.window.contentView,[step[@"path"] UTF8String]);diagnostics(step[@"path"]);}
         else if([operation isEqualToString:@"close"]) [w.view.window performClose:nil];
         else return;
-        ++action_;last_action_=[NSDate date];diagnostics();
+        finish_action();diagnostics();
     }
 public:
     void activate(std::uint64_t handle) override {
@@ -2332,6 +2346,9 @@ public:
             app_activate_observer_=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification object:NSApp queue:nil usingBlock:^(NSNotification* note){
                 (void)note;foreground_lost_=false;levels_dirty_=true;
             }];
+            active_space_observer_=[NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification* note){
+                (void)note;visibility_changed_=true;
+            }];
             {startup_profile::Scope measurement("gui_init","desktop_notifications");desktop_notifications_=make_native_desktop_notifications();}
             const char* automation_path=std::getenv("X64ARM_GUI_AUTOMATION");
             const char* automation_fd=std::getenv("X64ARM_GUI_AUTOMATION_FD");
@@ -2387,7 +2404,7 @@ public:
         const auto display=CGMainDisplayID();return change_gamma(display,gamma_states_[display],DisplayGammaState::Change::adjust,{},adjustment);
     }
     ~CocoaGui() override { if(automation_queue_)dispatch_sync(automation_queue_,^{});while (!thumbnail_views_.empty()) hide_thumbnail(thumbnail_views_.begin()->first);
-        webview_delegate_.events=nullptr;web_bridge_.events=nullptr;[web_bridge_ cancelDialogsForView:0 all:YES]; native_snapshot_batch_->active=false;if(automation_snapshot_)automation_snapshot_->active=false;(void)restore_display_mode();restore_gamma(); @autoreleasepool { if(activity_)[NSProcessInfo.processInfo endActivity:activity_];help_.reset();desktop_notifications_.reset();if(cursor_hidden_)[NSCursor unhide]; if(automation_input_monitor_)[NSEvent removeMonitor:automation_input_monitor_];if(app_deactivate_observer_)[NSNotificationCenter.defaultCenter removeObserver:app_deactivate_observer_];if(screen_parameters_observer_)[NSNotificationCenter.defaultCenter removeObserver:screen_parameters_observer_];if(app_activate_observer_)[NSNotificationCenter.defaultCenter removeObserver:app_activate_observer_];for (auto& [handle, window] : windows_) { (void)handle; window.native.commandShortcut=nil;window.native.guestModel=nullptr;window.native.delegate = nil; [window.native close]; } } }
+        webview_delegate_.events=nullptr;web_bridge_.events=nullptr;[web_bridge_ cancelDialogsForView:0 all:YES]; native_snapshot_batch_->active=false;if(automation_snapshot_)automation_snapshot_->active=false;(void)restore_display_mode();restore_gamma(); @autoreleasepool { if(activity_)[NSProcessInfo.processInfo endActivity:activity_];help_.reset();desktop_notifications_.reset();if(cursor_hidden_)[NSCursor unhide]; if(automation_input_monitor_)[NSEvent removeMonitor:automation_input_monitor_];if(app_deactivate_observer_)[NSNotificationCenter.defaultCenter removeObserver:app_deactivate_observer_];if(screen_parameters_observer_)[NSNotificationCenter.defaultCenter removeObserver:screen_parameters_observer_];if(app_activate_observer_)[NSNotificationCenter.defaultCenter removeObserver:app_activate_observer_];if(active_space_observer_)[NSWorkspace.sharedWorkspace.notificationCenter removeObserver:active_space_observer_];for (auto& [handle, window] : windows_) { (void)handle; window.native.commandShortcut=nil;window.native.guestModel=nullptr;window.native.delegate = nil; [window.native close]; } } }
     void create(std::uint64_t handle, const GuiWindow& model) override {
         @autoreleasepool {
             auto& window=windows_[handle];window.model=model;std::erase(z_order_,handle);z_order_.insert(z_order_.begin(),handle);
@@ -2439,7 +2456,7 @@ public:
                 window.view=box;
             }else {auto* text=[NSTextField labelWithString:label(model.title)];text.frame=rect;text.font=guest_font(model.control_font);text.lineBreakMode=NSLineBreakByWordWrapping;text.maximumNumberOfLines=0;window.control=text;window.view=text;}
             if(top_level){
-                window.delegate=[[X64ArmWindowDelegate alloc] init];window.delegate.guestHandle=handle;window.delegate.events=&events_;window.delegate.model=&window.model;
+                window.delegate=[[X64ArmWindowDelegate alloc] init];window.delegate.guestHandle=handle;window.delegate.events=&events_;window.delegate.model=&window.model;window.delegate.visibilityChanged=&visibility_changed_;
                 window.native.collectionBehavior=NSWindowCollectionBehaviorFullScreenNone;
                 window.native.delegate=window.delegate;window.native.contentView=window.view;window.native.title=nsstring(model.title);sync_native_frame(window);
             }else {
@@ -2478,6 +2495,22 @@ public:
             if(window.native)window.native.alphaValue=value;else (window.mdi_frame?:window.view).alphaValue=value;
             dirty_=true;return true;
         }
+    }
+    // 不在使用中的 macOS 桌面、應用程式已隱藏，或在目前桌面連續 1 秒被其他視窗完全蓋住。macOS 其他程式的視窗不在客體桌面，
+    // 客體無從由視窗位置得知自己被蓋住，因此由宿主回報；切換視窗的短暫遮蔽不回報，露出任何一部分即立即恢復。
+    // 等待揭露或完全透明的視窗本來就不呈現，仍需要新影格，不在此列。自動化測試在隱藏桌面執行，仍須持續繪製，不回報。
+    std::optional<std::vector<std::uint64_t>> cloaked_windows() override {
+        if(!visibility_changed_ || automation_)return std::nullopt;
+        bool pending=false;std::vector<std::uint64_t> result;const auto now=std::chrono::steady_clock::now();
+        @autoreleasepool {for(auto& [handle,w]:windows_){
+            if(!w.native || w.alias || !w.model.visible || w.native.miniaturized || (w.native.occlusionState&NSWindowOcclusionStateVisible)){w.covered_since={};continue;}
+            if(NSApp.hidden || (w.native.visible && !w.native.isOnActiveSpace)){result.push_back(handle);continue;}
+            if(!w.native.visible || w.reveal_held || w.native.alphaValue<=0){w.covered_since={};pending|=w.reveal_held;continue;}
+            if(w.covered_since==std::chrono::steady_clock::time_point{})w.covered_since=now;
+            if(now-w.covered_since>=std::chrono::seconds(1))result.push_back(handle);else pending=true;
+        }}
+        visibility_changed_=pending;
+        return result;
     }
     void show_inactive(std::uint64_t handle) override {show_inactive_=true;show(handle,true);show_inactive_=false;}
     void set_input_transparent(std::uint64_t handle,bool transparent) override {
@@ -2633,6 +2666,8 @@ public:
                 static_cast<unsigned long long>(handle),visible?1:0,w.native.visible?1:0,w.native.keyWindow?1:0,static_cast<unsigned long long>(w.model.owner),w.model.style,w.model.ex_style);
             if(w.native){w.delegate.updating=YES;if(visible){
                 native_place_window_in_space(w.native);
+                if(!w.native.visible)for(const auto& [surface_handle,surface]:graphics_surfaces_)
+                    if(const auto owner=windows_.find(surface_handle);owner!=windows_.end() && owner->second.view.window==w.native)surface->resume_presentation();
                 if(w.model.show_command==2){if(!w.native.miniaturized)[w.native miniaturize:nil];w.delegate.updating=NO;dirty_=true;return;}
                 if(w.native.miniaturized)[w.native deminiaturize:nil];
                 position_owned_table(w);
@@ -2690,7 +2725,7 @@ public:
                     [w.view removeFromSuperview];w.native=[[X64ArmGuestWindow alloc] initWithContentRect:NSMakeRect(120,120,model.width,model.height) styleMask:native_window_style(model) backing:NSBackingStoreBuffered defer:NO];w.native.releasedWhenClosed=NO;
                     w.native.guestModel=&w.model;
                     w.native.commandShortcut=^BOOL(NSEvent* event){return command_shortcut(handle,event);};
-                    if(!w.delegate){w.delegate=[[X64ArmWindowDelegate alloc] init];w.delegate.guestHandle=handle;w.delegate.events=&events_;w.delegate.model=&w.model;}
+                    if(!w.delegate){w.delegate=[[X64ArmWindowDelegate alloc] init];w.delegate.guestHandle=handle;w.delegate.events=&events_;w.delegate.model=&w.model;w.delegate.visibilityChanged=&visibility_changed_;}
                     w.native.delegate=w.delegate;w.native.contentView=w.view;w.native.collectionBehavior=NSWindowCollectionBehaviorFullScreenNone;
                 }
                 if(root)w.view.hidden=NO;
@@ -3102,7 +3137,7 @@ public:
                     auto* selected=(X64ArmNativeMenuItem*)item;NotificationScope scope{*notificationDepth};
                     if(!highlight({selected.guestMenu,selected.guestPosition,[event[@"mouse"] boolValue]})){
                         record[@"guest_cancel_requested"]=@YES;
-                        if(automation_ && !target.pendingChoice && action_<automation_.count && [automation_[action_][@"cancel_on_highlight"] boolValue]){++action_;last_action_=[NSDate date];}
+                        if(automation_ && !target.pendingChoice && action_<automation_.count && [automation_[action_][@"cancel_on_highlight"] boolValue]){finish_action();}
                         [menu cancelTrackingWithoutAnimation];return false;
                     }
                     record[@"highlight_count"]=@([record[@"highlight_count"] unsignedIntValue]+1);
@@ -3178,11 +3213,11 @@ public:
                     const bool leaf=target.highlighted && target.highlighted.enabled && !target.highlighted.submenu;
                     const bool rootOnly=[record[@"opened"] unsignedIntValue]-[record[@"closed"] unsignedIntValue]<=1;
                     terminalInputPosted=([step[@"key"] isEqualToString:@"return"] && leaf) || ([step[@"key"] isEqualToString:@"escape"] && rootOnly);
-                    ++action_;last_action_=[NSDate date];record[@"native_keys_posted"]=@([record[@"native_keys_posted"] unsignedIntValue]+1);diagnostics();return;
+                    finish_action();record[@"native_keys_posted"]=@([record[@"native_keys_posted"] unsignedIntValue]+1);diagnostics();return;
                 }
                 const bool mouseInput=[step[@"action"] isEqualToString:@"menu_mouse"];
                 if(!mouseInput && ![step[@"action"] isEqualToString:@"menu"])return;
-                if([step[@"cancel"] boolValue]){record[@"cancel_requested"]=@YES;++action_;last_action_=[NSDate date];[menu cancelTrackingWithoutAnimation];diagnostics();return;}
+                if([step[@"cancel"] boolValue]){record[@"cancel_requested"]=@YES;finish_action();[menu cancelTrackingWithoutAnimation];diagnostics();return;}
                 NSArray* path=step[@"path"];if(![path isKindOfClass:[NSArray class]] || !path.count){fail(@"選單測試缺少 path");return;}
                 NSMenu* currentMenu=menu;NSMenuItem* chosen=nil;NSInteger index=-1;bool enabled=true;
                 for(NSUInteger depth=0;depth<path.count;++depth){id component=path[depth];chosen=nil;index=-1;
@@ -3229,12 +3264,12 @@ public:
                     }
                     terminalInputPosted=click && chosen.enabled && !chosen.submenu;
                     record[@"mouse_frame"]=@[@(frame.origin.x),@(frame.origin.y),@(frame.size.width),@(frame.size.height)];record[@"native_mouse_posted"]=@([record[@"native_mouse_posted"] unsignedIntValue]+1);
-                    ++action_;last_action_=[NSDate date];diagnostics();return;
+                    finish_action();diagnostics();return;
                 }
-                if([step[@"expect_disabled"] boolValue]){if(enabled){fail(@"選單項目未停用");return;}record[@"disabled_verified"]=@YES;++action_;last_action_=[NSDate date];diagnostics();return;}
+                if([step[@"expect_disabled"] boolValue]){if(enabled){fail(@"選單項目未停用");return;}record[@"disabled_verified"]=@YES;finish_action();diagnostics();return;}
                 if(!enabled || chosen.submenu){fail(@"選單測試項目無法執行");return;}
                 // 先交付目前動作，客體回呼若開啟下一層原生選單，才能取得後續動作。
-                ++action_;last_action_=[NSDate date];record[@"selected_path"]=path;target.expectedRejection=[step[@"expect_rejected"] boolValue];[currentMenu performActionForItemAtIndex:index];
+                finish_action();record[@"selected_path"]=path;target.expectedRejection=[step[@"expect_rejected"] boolValue];[currentMenu performActionForItemAtIndex:index];
                 if(!target.pendingChoice && !([step[@"cancel_on_highlight"] boolValue] && [record[@"guest_cancel_requested"] boolValue])){fail(@"NSMenu 未觸發原生選取 action");return;}
                 [currentMenu cancelTrackingWithoutAnimation];[menu cancelTrackingWithoutAnimation];diagnostics();
             };automationStep=stepBlock;timer=[NSTimer timerWithTimeInterval:0.05 repeats:YES block:stepBlock];
@@ -3678,6 +3713,7 @@ public:
     bool set_opacity(std::uint64_t handle,std::uint8_t alpha) override {return real("set_opacity").set_opacity(handle,alpha);}
     bool hold_reveal(std::uint64_t handle,bool hold) override {return real("hold_reveal").hold_reveal(handle,hold);}
     void set_input_transparent(std::uint64_t handle,bool transparent) override {real("set_input_transparent").set_input_transparent(handle,transparent);}
+    std::optional<std::vector<std::uint64_t>> cloaked_windows() override {return real_?real_->cloaked_windows():std::nullopt;}
     void show_inactive(std::uint64_t handle) override {real("show_inactive").show_inactive(handle);}
     bool set_region(std::uint64_t handle,const std::optional<GuiRegion>& region) override {return real("set_region").set_region(handle,region);}
     void present(std::uint64_t handle,const GuiWindow& window) override {real("present").present(handle,window);}

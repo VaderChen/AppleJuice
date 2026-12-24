@@ -880,7 +880,7 @@ void WindowsServices::poll_perflib(GuestMemory& memory){
         }catch(const std::bad_alloc&){} // 保留 ledger，下一輪再取得清理 worker。
         ++it;
     }
-    while(!perf.cleanup.empty() && registered_waits_.size()<64){
+    while(!perf.cleanup.empty() && !pool_workers_full()){
         const auto id=perf.cleanup.front();const auto found=perf.operations.find(id);
         if(found==perf.operations.end()){perf.cleanup.erase(perf.cleanup.begin());continue;}
         const auto current=threads_.items.at(threads_.current).context;

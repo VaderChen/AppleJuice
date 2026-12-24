@@ -1,4 +1,5 @@
 #include "x64arm/http.hpp"
+#include "x64arm/http_connection.hpp"
 #include "x64arm/http_proxy_bypass.hpp"
 #include "x64arm/http_peer_certificate.hpp"
 #include "x64arm/resource_usage.hpp"
@@ -102,7 +103,7 @@ struct Transfer {
     std::chrono::steady_clock::time_point progress{std::chrono::steady_clock::now()};
     curl_off_t download{},upload{};
     std::int32_t send_timeout{},receive_timeout{};
-    bool receiving{},connected{},secure{};CURL* handle{};
+    bool receiving{},connected{},secure{},decoding{},borrowed{};CURL* handle{};
 };
 bool transfer_expired(Transfer& transfer,std::chrono::steady_clock::time_point now,bool receiving){
     const auto timeout=receiving?transfer.receive_timeout:transfer.send_timeout;
@@ -111,6 +112,10 @@ bool transfer_expired(Transfer& transfer,std::chrono::steady_clock::time_point n
 }
 int io_callback(CURL*,curl_infotype type,char*,size_t size,void* userdata){
     auto& transfer=*static_cast<Transfer*>(userdata);if(!size)return 0;
+    // 沿用現有連線時 CONNECT_TIME／APPCONNECT_TIME 可能為零，送出 HTTP 標頭後仍須計算接收逾時。
+    if(type==CURLINFO_HEADER_OUT && transfer.borrowed && !transfer.connected){
+        transfer.connected=true;transfer.progress=std::chrono::steady_clock::now();
+    }
     const bool read=transfer.secure?type==CURLINFO_SSL_DATA_IN:type==CURLINFO_HEADER_IN || type==CURLINFO_DATA_IN;
     const bool write=transfer.secure?type==CURLINFO_SSL_DATA_OUT:type==CURLINFO_HEADER_OUT || type==CURLINFO_DATA_OUT;
     if(read || write){std::lock_guard lock(transfer.io_mutex);const unsigned index=read?0U:1U;
@@ -125,8 +130,34 @@ std::uint32_t curl_error(CURLcode value){
 size_t body_callback(char* bytes,size_t size,size_t count,void* userdata){
     auto& transfer=*static_cast<Transfer*>(userdata);if(size && count>SIZE_MAX/size)return 0;const auto length=size*count;
     const auto now=std::chrono::steady_clock::now();if(transfer_expired(transfer,now,true))return 0;transfer.progress=now;
-    if(length>64*1024*1024-transfer.result.body.size()){transfer.result.error=8;return 0;}
-    try{transfer.result.body.insert(transfer.result.body.end(),reinterpret_cast<std::uint8_t*>(bytes),reinterpret_cast<std::uint8_t*>(bytes)+length);}
+    auto& body=transfer.result.body;
+    constexpr std::size_t limit=64*1024*1024;
+    if(length>limit-body.size()){transfer.result.error=8;return 0;}
+    if(body.size()>=32*1024 && body.size()+length>body.capacity() && !transfer.decoding){
+        // 只在需要擴容時參考本次回應的長度。已收資料限制預留量，避免只憑遠端標頭配置整份空間。
+        static const bool reserve=[] {
+            const auto* value=std::getenv("X64ARM_HTTP_RESERVE_BODY");
+            return !value || std::string_view(value)!="0";
+        }();
+        curl_off_t total=-1;
+        if(reserve && curl_easy_getinfo(transfer.handle,CURLINFO_CONTENT_LENGTH_DOWNLOAD_T,&total)==CURLE_OK &&
+           total>=static_cast<curl_off_t>(body.size()+length) && total<=static_cast<curl_off_t>(limit)){
+            const auto expected=static_cast<std::size_t>(total);
+            auto target=std::min(expected,body.size()*8);
+            // 若本次尚不能預留全長，讓下一次擴容儘早達到可預留全長的門檻。
+            // 多留一個接收區塊，避免跨過門檻前因零碎到達再複製一次。
+            if(target<expected){
+                static const bool balanced=[]{
+                    const auto* value=std::getenv("X64ARM_HTTP_BALANCED_RESERVE");
+                    return !value || std::string_view(value)!="0";
+                }();
+                if(balanced)target=std::min(target,std::max(body.size()+length,(expected+7)/8+CURL_MAX_WRITE_SIZE));
+            }
+            try{body.reserve(target);}
+            catch(const std::bad_alloc&){/* 預留失敗仍可嘗試原本的逐段寫入。 */}
+        }
+    }
+    try{body.insert(body.end(),reinterpret_cast<std::uint8_t*>(bytes),reinterpret_cast<std::uint8_t*>(bytes)+length);}
     catch(...){transfer.result.error=8;return 0;}return length;
 }
 size_t header_callback(char* bytes,size_t size,size_t count,void* userdata){
@@ -553,20 +584,78 @@ void run_websocket(const std::shared_ptr<WebSocketState>& state,const HttpInput&
     state->notify();curl_easy_cleanup(curl);
 }
 }
-std::shared_ptr<NativeHttp> start_native_http(HttpInput input){
+// 每個連線控制代碼最多留一個閒置 handle。取出後僅由一個工作執行緒使用，
+// 同時抵達的其他請求可各自建立新連線，不在鎖內等候傳輸或清理 socket。
+struct HttpConnectionCache {
+    static inline std::atomic<unsigned> idle_count{};
+    std::mutex mutex;
+    CURL* idle{};
+    std::string origin,roots;
+    std::uint32_t protocols{};
+    ~HttpConnectionCache(){if(idle){--idle_count;curl_easy_cleanup(idle);}}
+    CURL* take(const std::string& target,const HttpInput& input){
+        std::lock_guard lock(mutex);
+        if(!idle || target!=origin || protocols!=input.secure_protocols ||
+           (target.starts_with("https:") && roots!=input.certificate_roots))return nullptr;
+        auto* handle=idle;idle=nullptr;--idle_count;
+        std::string{}.swap(roots);
+        return handle;
+    }
+    bool put(CURL* handle,std::string&& target,HttpInput& input){
+        std::lock_guard lock(mutex);
+        if(idle)return false;
+        if(idle_count.fetch_add(1)>=16){--idle_count;return false;}
+        origin=std::move(target);protocols=input.secure_protocols;
+        if(origin.starts_with("https:"))roots=std::move(input.certificate_roots);
+        idle=handle;return true;
+    }
+};
+namespace {
+bool allow_idle_connection(const HttpInput& input){
+    static const bool enabled=[]{
+        const auto* value=std::getenv("X64ARM_HTTP_KEEP_ALIVE");
+        return !value || std::string_view(value)!="0";
+    }();
+    if(!enabled || input.websocket || (input.disabled_features&8U) ||
+       (input.method!="GET" && input.method!="HEAD") || !input.body.empty() ||
+       !input.proxy.empty() || input.credentials_set || input.proxy_credentials_set ||
+       !input.username.empty() || !input.password.empty() || !input.proxy_username.empty() || !input.proxy_password.empty() ||
+       input.certificate_exceptions || !input.certificate_authorities.empty() ||
+       input.certificate_roots.size()>(1U<<20))return false;
+    for(const auto& [key,value]:input.headers){
+        const auto name=lower(key);
+        if(name=="connection" || name=="upgrade" || name=="host" || name=="authorization" ||
+           name=="proxy-authorization" || name=="proxy-connection")return false;
+    }
+    return true;
+}
+std::shared_ptr<NativeHttp> start_transfer(HttpInput input,std::shared_ptr<HttpConnectionCache> cache){
     static std::once_flag initialized;std::call_once(initialized,[]{if(curl_global_init(CURL_GLOBAL_DEFAULT)!=CURLE_OK)throw std::bad_alloc();});
     if(input.websocket){
         auto state=std::make_shared<WebSocketState>();if(state->wake[0]<0)return {};auto result=std::make_shared<UpgradeRequest>(state);
         std::thread([state,input=std::move(input)]{run_websocket(state,input);}).detach();return result;
     }
     auto state=std::make_shared<Transfer>();state->send_timeout=input.timeouts[2];state->receive_timeout=input.timeouts[3];auto result=std::make_shared<Request>(state);
-    std::thread([state,input=std::move(input)]{
-        CURL* curl=curl_easy_init();curl_slist* headers=nullptr;
+    std::thread([state,input=std::move(input),cache=std::move(cache)]() mutable {
+        CURL* curl=nullptr;curl_slist* headers=nullptr;
+        std::string origin;
         try{
-            if(!curl)throw std::bad_alloc();state->handle=curl;const auto original=parse_url(input.url);
+            const auto original=parse_url(input.url);
+            if(cache){
+                origin=original.origin();curl=cache->take(origin,input);
+                state->borrowed=curl!=nullptr;
+            }
+            if(!curl)curl=curl_easy_init();
+            if(!curl)throw std::bad_alloc();state->handle=curl;
+            if(cache){
+                curl_easy_setopt(curl,CURLOPT_MAXCONNECTS,1L);
+                curl_easy_setopt(curl,CURLOPT_MAXAGE_CONN,30L);
+            }
             // 每次重新導向重新選擇代理與 bypass（configure_proxy），並關閉宿主環境的代理設定。
             configure_connection(curl,input);curl_easy_setopt(curl,CURLOPT_HTTP_VERSION,CURL_HTTP_VERSION_1_1);
             const char* encoding=input.decompression==3?"gzip, deflate":input.decompression==1?"gzip":input.decompression==2?"deflate":nullptr;
+            // 自動解壓後的大小與 Content-Length 可不同。
+            state->decoding=encoding!=nullptr;
             curl_easy_setopt(curl,CURLOPT_ACCEPT_ENCODING,encoding);
             curl_easy_setopt(curl,CURLOPT_FORBID_REUSE,(input.disabled_features&8U)?1L:0L);
             curl_easy_setopt(curl,CURLOPT_FOLLOWLOCATION,0L);curl_easy_setopt(curl,CURLOPT_PROTOCOLS_STR,"http,https");
@@ -611,11 +700,31 @@ std::shared_ptr<NativeHttp> start_native_http(HttpInput input){
                 if(std::getenv("X64ARM_TRACE_HTTP"))std::fprintf(stderr,"[http] pid=%d host=%s status=%ld error=%u response_bytes=%zu certificate_exceptions=%x\n",getpid(),parsed.host.c_str(),status,state->result.error,state->result.body.size(),input.certificate_exceptions);
                 if(state->result.error || !input.follow_redirects || !input.redirect_policy || (input.disabled_features&2U))break;char* next=nullptr;curl_easy_getinfo(curl,CURLINFO_REDIRECT_URL,&next);if(!next)break;
                 if(redirects>=input.max_redirects)throw HttpError{12156};previous_scheme=parsed.scheme;url=next;
+                cache.reset(); // 本次重新導向可照常執行，不把跨來源的連線帶回父控制代碼。
                 if(((status==301 || status==302) && method=="POST") || (status==303 && method!="HEAD")){method="GET";send_body=false;}
             }
         }catch(const HttpError& error){state->result.error=error.code;}catch(...){state->result.error=8;}
-        curl_slist_free_all(headers);if(curl)curl_easy_cleanup(curl);
+        if(curl && cache && !state->result.error && !state->cancel.load() &&
+           state->result.status>=200 && state->result.status<300){
+            curl_socket_t socket=CURL_SOCKET_BAD;
+            if(curl_easy_getinfo(curl,CURLINFO_ACTIVESOCKET,&socket)==CURLE_OK && socket!=CURL_SOCKET_BAD){
+                // 取消前一筆的所有選項、標頭及回呼指標，才允許下一筆借用。
+                curl_easy_reset(curl);
+                if(cache->put(curl,std::move(origin),input))curl=nullptr;
+            }
+        }
+        if(curl)curl_easy_cleanup(curl);
+        curl_slist_free_all(headers);
         {std::lock_guard lock(state->wait_mutex);state->done.store(true,std::memory_order_release);}state->finished.notify_all();
     }).detach();return result;
+}
+}
+std::shared_ptr<NativeHttp> start_native_http(HttpInput input){
+    return start_transfer(std::move(input),{});
+}
+std::shared_ptr<NativeHttp> start_connected_http(HttpInput input,std::shared_ptr<HttpConnectionCache>& cache){
+    if(!allow_idle_connection(input))return start_native_http(std::move(input));
+    if(!cache)cache=std::make_shared<HttpConnectionCache>();
+    return start_transfer(std::move(input),cache);
 }
 }

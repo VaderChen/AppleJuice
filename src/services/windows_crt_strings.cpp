@@ -1,4 +1,6 @@
 #include "ansi_codepage.hpp"
+#include "native_segments.hpp"
+#include "crt_string_copy.hpp"
 #include "windows_locale_data.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
@@ -27,7 +29,7 @@ std::uint32_t WindowsServices::secure_memory_copy(GuestMemory& memory,std::uint6
         if(!move && capacity)memory.fill(GuestAddress{destination},0,byte_size(capacity));
         return !source?22:34;
     }
-    memory.move(GuestAddress{destination},GuestAddress{source},byte_size(count));
+    move_crt_range(memory,destination,source,byte_size(count));
     return 0;
 }
 std::span<const WindowsServiceDescriptor> crt_string_service_descriptors(){
@@ -289,7 +291,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_string(GuestState& stat
         for(auto c:value){data.push_back(static_cast<std::uint8_t>(c));if(wide)data.push_back(static_cast<std::uint8_t>(c>>8));}
         if(nul)data.resize(data.size()+unit);return data;
     };
-    const auto invalid=[&](std::uint32_t error,std::optional<std::uint64_t> returned={})->std::optional<std::uint32_t>{
+    const auto invalid=[&](std::uint32_t error,std::optional<std::uint64_t> returned={},
+                           std::uint64_t clear_buffer=0)->std::optional<std::uint32_t>{
+        // 本地服務不能啟動客體回呼。先交回完整流程，再變更緩衝區和 errno，
+        // 否則重試會把已清空的輸入當成有效空字串。
+        if(local_plain_service_)throw LocalServiceRefused{};
+        if(clear_buffer)memory.store(GuestAddress{clear_buffer},width,0);
         memory.store(GuestAddress{runtime_.errno_cell},32,error);
         if(current_invalid_parameter_handler()){start_callbacks(state,memory,{{current_invalid_parameter_handler(),{0,0,0,0,0}}},Continuation::Return,returned.value_or(error));return std::nullopt;}
         return 0xc0000417U;
@@ -391,10 +398,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_string(GuestState& stat
             if(!c)break;
             value.push_back(static_cast<char16_t>(c));
         }
-        if(value.size()==capacity){
-            memory.store(GuestAddress{buffer},width,0);
-            return invalid(22);
-        }
+        if(value.size()==capacity)return invalid(22,{},buffer);
 
         const bool upper=symbol.find("upr")!=symbol.npos;
         std::vector<std::uint8_t> output;
@@ -417,13 +421,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_string(GuestState& stat
                 return std::nullopt;
             }
         }
-        if(output.size()/unit>capacity){
-            memory.store(GuestAddress{buffer},width,0);
-            return invalid(34);
-        }
-        memory.write(GuestAddress{buffer},output);
+        if(output.size()/unit>capacity)return invalid(34,{},buffer);
+        if(!category.codepage){
+            // C locale 與 Windows 相同只改寫有變動的字元：已是目標大小寫的唯讀字串（字串常數）不故障。結尾 NUL 原本就在，不重寫。
+            for(std::size_t i=0;i+1<output.size()/unit;++i){
+                std::uint64_t mapped=output[i*unit];if(unit==2)mapped|=std::uint64_t{output[i*unit+1]}<<8;
+                if(memory.load(address(buffer,i),width)!=mapped)memory.store(address(buffer,i),width,mapped);
+            }
+        }else memory.write(GuestAddress{buffer},output);
         result=secure?0:buffer;
     }else if(symbol=="wcscpy" || symbol=="wcsncpy"){
+        const bool bounded=symbol=="wcsncpy";
+        if(detail::copy_crt_string(memory,arg(0),arg(1),true,bounded,bounded?arg(2):0,state.reg(Gpr::Rsp),x86_?4:8)){
+            arg.return_to(state,arg(0));return std::nullopt;
+        }
         if(symbol=="wcscpy")memory.write(GuestAddress{arg(0)},bytes(text(arg(1))));
         else {
             const auto count=arg(2);if(count>maximum)throw HostCallFault("CRT 複製長度超過上限");

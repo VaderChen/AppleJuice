@@ -56,13 +56,17 @@ public:
         return *watchdog;
     }
     void add(id<MTLCommandBuffer> command, std::function<std::string()> describe) {
-        const std::lock_guard lock(mutex_);
-        items_.push_back({command, uptime_ns(), std::move(describe)});
-        if (!started_) {
-            started_ = true;
-            std::thread([this] { run(); }).detach();
+        bool wake = false;
+        {
+            const std::lock_guard lock(mutex_);
+            items_.push_back({command, uptime_ns(), std::move(describe)});
+            if (!started_) {
+                std::thread([this] { run(); }).detach();
+                started_ = true;
+            }
+            wake = items_.size() == wake_at_;
         }
-        wake_.notify_one();
+        if (wake) wake_.notify_one();
     }
 
 private:
@@ -95,25 +99,37 @@ private:
     void run() {
         pthread_setname_np("x64arm.gpu.watchdog");
         const auto timeout = hang_timeout_ns();
-        std::unique_lock lock(mutex_);
+        // 只有監看執行緒讀取狀態和釋放已完成的命令。Metal 及診斷回呼的解構
+        // 可能需要其他鎖，不可讓提交端在登記下一個命令時等它們完成。
+        std::deque<Item> incoming, active;
         for (;;) {
-            if (items_.empty()) wake_.wait(lock, [&] { return !items_.empty(); });
-            else wake_.wait_for(lock, std::chrono::milliseconds(250));
-            std::erase_if(items_, finished);
+            {
+                std::unique_lock lock(mutex_);
+                // 閒置時第一筆立即喚醒。連續提交期間合併通知，最多等 2 ms，
+                // 即使另一條佇列持續送出命令也要按原始登記時間檢查逾時。
+                wake_at_ = active.empty() ? 1 : 8;
+                const auto ready = [&] { return items_.size() >= wake_at_; };
+                if (active.empty()) wake_.wait(lock, ready);
+                else wake_.wait_for(lock, std::chrono::milliseconds(2), ready);
+                wake_at_ = 0;
+                incoming.swap(items_);
+            }
+            std::erase_if(active, finished);
+            if (active.empty()) {
+                active.swap(incoming);
+                std::erase_if(active, finished);
+            } else {
+                for (auto& item : incoming)
+                    if (!finished(item)) active.push_back(std::move(item));
+                incoming.clear();
+            }
             const auto now = uptime_ns();
-            for (const auto& item : items_) {
-                if (now - item.committed < timeout) continue;
+            for (const auto& item : active) {
+                // 登記時刻在共用鎖內取得，舊命令先於新命令。
+                if (now - item.committed < timeout) break;
                 // 再確認一次：剛好在檢查之間完成的批次不算卡住。
                 if (finished(item)) continue;
-                const std::size_t pending = items_.size();
-                const std::uint64_t age = now - item.committed;
-                auto copy = item;
-                lock.unlock();
-                hang(std::move(copy), pending, age);
-                lock.lock();
-                // 已恢復的批次不結束程序。解鎖期間 add() 可能改變 deque，
-                // 重啟掃描，不繼續使用原迭代器；其他未完成批次仍受監看。
-                break;
+                hang(item, active.size(), now - item.committed);
             }
         }
     }
@@ -121,6 +137,7 @@ private:
     std::mutex mutex_;
     std::condition_variable wake_;
     std::deque<Item> items_;
+    std::size_t wake_at_{};
     bool started_{};
 };
 

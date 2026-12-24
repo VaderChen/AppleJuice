@@ -63,7 +63,7 @@ void WindowsServices::poll_device_notifications(GuestMemory& memory){
             request.message={n.window,e.action==0?0x8000U:0x8004U,n.payload,0x219};n.work=gui_.next_object++;
             gui_.sent_messages.emplace(n.work,std::move(request));
         }else{
-            if(registered_waits_.size()>=64){++it;continue;}
+            if(pool_workers_full()){++it;continue;}
             const auto worker=acquire_wait_worker(threads_.items.at(threads_.current).context,memory,std::max(UINT64_C(65536),runtime_.image.stack_size));
             if(!worker){++it;continue;}
             n.payload=allocate_heap(memory,e.bytes.size());if(!n.payload){++it;continue;}memory.write(GuestAddress{n.payload},e.bytes);

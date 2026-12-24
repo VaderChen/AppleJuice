@@ -2,6 +2,7 @@
 #include "x64arm/state.hpp"
 #include "x64arm/cpu_features.hpp"
 #include "x64arm/address_cache.hpp"
+#include <algorithm>
 #include <array>
 #include <utility>
 #include <atomic>
@@ -144,6 +145,27 @@ public:
     // 短期唯讀視圖：檢查第一個 byte，最多到目前映射尾端，不探查後方映射。
     // 映射／保護變更前須結束使用；呼叫者不得跨 API／worker 邊界保存此視圖。
     std::span<const std::uint8_t> readable_prefix(GuestAddress address, std::size_t maximum, Access access = Access::Read) const;
+    // 取指端在映射讀鎖內重用上一段可執行映射。只借位址，不保存內容或延長 backing 壽命。
+    // 每次使用都核對記憶體身分與借用世代。映射、權限、寫入時複製及 backing 變更會先撤銷借用。
+    // 呼叫者單獨持有視窗，回傳的資料只在本次映射讀取期間有效。
+    class FetchWindow {
+        std::uint64_t owner_{},generation_{},begin_{};
+        std::span<const std::uint8_t> bytes_{};
+    public:
+        std::span<const std::uint8_t> prefix(const GuestMemory& memory,GuestAddress address,std::size_t maximum){
+            const auto offset=address.value-begin_;
+            if(offset<bytes_.size() && owner_==memory.identity_ && generation_==memory.native_borrow_generation_){
+                const auto tail=bytes_.subspan(static_cast<std::size_t>(offset));
+                return tail.first(std::min(maximum,tail.size()));
+            }
+            // 啟用程式來源監看時，仍逐次以實際長度武裝，回呼可能使原映射失效。
+            if(!maximum || memory.code_source_watch_enabled_)return memory.readable_prefix(address,maximum,Access::Execute);
+            // readable_prefix 只回傳目前映射內的連續範圍，不預讀位元組或探查下一段。
+            bytes_=memory.readable_prefix(address,SIZE_MAX,Access::Execute);
+            owner_=memory.identity_;generation_=memory.native_borrow_generation_;begin_=address.value;
+            return bytes_.first(std::min(maximum,bytes_.size()));
+        }
+    };
     void write(GuestAddress address, std::span<const std::uint8_t> source);
     // API 共用的批次操作；先完整驗證範圍，保留重疊搬移、故障與可執行寫入紀錄。
     // 私有連續映射使用宿主原生函式；跨映射／外部別名搬移保留完整來源快照。
@@ -278,7 +300,8 @@ public:
     // 程式碼範圍變動的環狀紀錄；mapping 區分映射／權限與位元組寫入，避免混入寫入分類。
     // 以累計序號定位：每個觀察者各自記錄已處理序號，落後超過容量時只有該觀察者自行撤銷；
     // 紀錄滿載不再遞增結構世代，已逐筆核對過紀錄的觀察者不會因此丟掉有效翻譯。
-    struct ExecutableWrite {std::uint64_t address{},size{};bool unchanged{},flush{},mapping{};};
+    // unmap：範圍已解除映射（釋放或取消提交），之後取指必定故障；重新映射或改保護各自另有一筆 mapping 紀錄。
+    struct ExecutableWrite {std::uint64_t address{},size{};bool unchanged{},flush{},mapping{},unmap{};};
     static constexpr std::size_t executable_write_log_capacity=64;
     struct ExecutableWriteWindow {
         std::array<ExecutableWrite,executable_write_log_capacity> entries{};std::size_t count{};
@@ -321,6 +344,12 @@ public:
     struct TrimResult {std::uint64_t bytes{},ranges{};std::error_code error;};
     // 原生 residency 提示：保留 bytes、映射、權限及 JIT 世代，只處理完整的私人宿主頁。
     TrimResult trim_working_set() const;
+    // 診斷：依客體位址列出占用實體記憶體的區域（髒頁與已壓縮頁）。只讀取頁狀態，不觸頁。
+    struct RegionResidency {std::uint64_t base{},size{},dirty{},clean{};Permissions permissions{};bool external{},copy_on_write{};};
+    std::vector<RegionResidency> region_residency() const;
+    // 診斷：私人 backing 中已沒有任何區域使用、卻仍占實體頁的空洞；依連續長度分四級（<64 KiB、<1 MiB、<16 MiB、以上）。
+    struct BackingHoles {std::array<std::uint64_t,4> count{},resident{};std::uint64_t backings{},storage{};};
+    BackingHoles backing_holes() const;
     struct MemoryRange {GuestAddress address;std::size_t size;};
     // 完整預檢可讀／可執行範圍後，以原生 WILLNEED 預取 backing；不更改內容及 JIT 世代。
     TrimResult prefetch(std::span<const MemoryRange> ranges) const;
@@ -465,7 +494,7 @@ private:
     std::array<ExecutableWrite,executable_write_log_capacity> executable_write_log_{};
     std::uint64_t executable_write_sequence_{},executable_write_consumed_{};
     void record_executable_write(const Region&,GuestAddress,std::size_t,bool unchanged) noexcept;
-    void log_code_range(std::uint64_t address,std::uint64_t size,bool unchanged,bool flush,bool mapping=false) noexcept;
+    void log_code_range(std::uint64_t address,std::uint64_t size,bool unchanged,bool flush,bool mapping=false,bool unmap=false) noexcept;
     void cache_native_page(const Region&,GuestAddress,unsigned) noexcept;
     void invalidate_region_cache(bool retain_full_pages=false,bool retain_direct=false) noexcept;
     const Region* locate(GuestAddress address) const noexcept;

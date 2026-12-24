@@ -71,8 +71,8 @@ inline constexpr LocaleTable modern_locale_tables[]{
     {"??_7codecvt_base@std@@6B@","??_7codecvt_base@std@@6B@",6},
     {msvcp_classic::vtable,msvcp_classic::vtable,3},
 };
-// 此頁的舊版 codecvt 配置只由 VC10／VC11 使用，VC12／VC14 的排列依自身 ABI。
-inline constexpr unsigned modern_locale_area=8192;
+// 此頁前段是 VC10／VC11 的 codecvt 與 VC11 起各版共有的 facet 基底；VC12／VC14 自有的表接在其後，不可重疊。
+inline constexpr unsigned modern_locale_area=msvcp_facet_base::table_offset(std::size(msvcp_facet_base::tables),0);
 inline constexpr unsigned modern_locale_stride=11*8;
 static_assert(modern_locale_area+std::size(modern_locale_tables)*modern_locale_stride<=12288);
 template<unsigned Version,std::size_t N> inline constexpr auto with_basic_ios(std::array<std::string_view,N> old){

@@ -46,6 +46,9 @@ struct GraphicsTileMapping {std::uint32_t level{},slice{};std::array<std::uint32
 struct GraphicsTiling {std::array<std::uint32_t,3> shape{};std::uint32_t first_tail_level{};std::uint64_t tail_bytes{};};
 struct GraphicsResource:GraphicsObject {
     GraphicsResourceDesc desc;
+    // GPU 端唯讀（D3D12 UPLOAD 堆積的緩衝：只能由 CPU 寫入，不能當 UAV、串流輸出或複製目的）。建立後、第一次使用前設定。
+    // 後端判斷「這個輸入是否可能被先前的 GPU 工作寫過」時，這類緩衝不必因為有 UAV 寫入就保守視為已寫。
+    bool gpu_read_only{};
     std::uint64_t stream_cursor{},stream_vertices{};
 };
 struct GraphicsIndirectCountMask {std::shared_ptr<GraphicsResource> arguments;std::uint32_t offset{},stride{},words{},maximum{};
@@ -94,9 +97,13 @@ bool graphics_modern_shader_required(std::span<const std::uint8_t> bytes);
 GraphicsModernShader graphics_modern_point_capture(std::span<const std::uint8_t> bytes);
 GraphicsModernShader graphics_modern_shader(std::uint32_t stage,std::span<const std::uint8_t> bytes);
 // D3D12 根簽章的靜態取樣器：desc 為 graphics_sampler 的 52 位元組取樣器結構，(space, reg) 為宣告的暫存器。
-struct GraphicsStaticSampler {std::uint32_t space{},reg{};std::array<std::uint8_t,52> desc{};};
+struct GraphicsStaticSampler {
+    std::uint32_t space{},reg{};
+    std::array<std::uint8_t,52> desc{};
+    bool operator==(const GraphicsStaticSampler&) const=default;
+};
 // 同 graphics_modern_shader，但符合 statics 的離散取樣器在著色器內建成常數取樣器、不占用槽位（靜態取樣器不可變，語義相同）。
-// 結果依 statics 而異，不讀寫跨程序快取；只支援 VS、PS、CS、mesh、amplification。
+// 結果依 statics 而異，快取須納入有序的完整描述。只支援 VS、PS、CS、mesh、amplification。
 GraphicsModernShader graphics_modern_shader(std::uint32_t stage,std::span<const std::uint8_t> bytes,std::span<const GraphicsStaticSampler> statics);
 // 由三個階段的位元組碼建立連結資訊（介面 location、patch 常數偏移、HS 的細分設定）；再以 graphics_modern_tessellation_stage 依連結轉譯 VS（階段 0）、HS（3）、DS（4）。
 GraphicsModernTessellationLink graphics_modern_tessellation_link(std::span<const std::uint8_t> vertex,std::span<const std::uint8_t> hull,std::span<const std::uint8_t> domain);
@@ -146,15 +153,63 @@ struct GraphicsTemporalUpscale {
 // D3D12 描述元表：heap 為描述元堆積的 GPU 鏡像（貼圖每項 8 位元組 MTLResourceID；緩衝每項位址＋長度共 16 位元組），
 // offset 為此表第一個描述元在鏡像中的位元組位置。views：有界小表逐項解析的資源，後端據此宣告使用以維持危害追蹤。
 // 遮擋查詢解析的一筆：該查詢的 visibility 計數緩衝與已使用的槽數（每槽 8 位元組）。
-struct GraphicsOcclusionQuery {std::shared_ptr<GraphicsResource> buffer;std::uint32_t slots{};};
+// 遮蔽查詢的計數：buffer 內自第 first 格起連續 slots 格（每格 8 位元組，一次繪製一格）。多個查詢可共用同一塊緩衝。
+struct GraphicsOcclusionQuery {std::shared_ptr<GraphicsResource> buffer;std::uint32_t slots{},first{};};
 struct GraphicsDescriptorTable {std::uint32_t type{},space{},slot{};std::shared_ptr<GraphicsResource> heap;std::uint64_t offset{};std::vector<GraphicsView> views;};
+// 一個著色階段的 128 個 SRV 槽。繪製快照同時存在上千份，而多數繪製只用到前面幾格：每 16 格一段，寫入時才配置，
+// 沒有配置的段一律讀到預設檢視。讀取用 []，寫入一律用 edit()，讀取因此不會意外配置。
+class GraphicsViewTable {
+public:
+    static constexpr std::size_t slots=128,segment=16;
+    GraphicsViewTable()=default;
+    GraphicsViewTable(GraphicsViewTable&&) noexcept=default;
+    GraphicsViewTable& operator=(GraphicsViewTable&&) noexcept=default;
+    GraphicsViewTable(const GraphicsViewTable& other){*this=other;}
+    GraphicsViewTable& operator=(const GraphicsViewTable& other){
+        if(this!=&other)for(std::size_t n=0;n<segments_.size();++n){
+            if(!other.segments_[n])segments_[n].reset();
+            else if(segments_[n])*segments_[n]=*other.segments_[n]; // 沿用既有配置：同一份快照反覆更新時不重新配置。
+            else segments_[n]=std::make_unique<Segment>(*other.segments_[n]);
+        }
+        return *this;
+    }
+    [[nodiscard]] static constexpr std::size_t size() noexcept {return slots;}
+    [[nodiscard]] const GraphicsView& operator[](std::size_t slot) const noexcept {
+        const auto& part=segments_[slot/segment];return part?(*part)[slot%segment]:empty();
+    }
+    [[nodiscard]] GraphicsView& edit(std::size_t slot){
+        auto& part=segments_[slot/segment];if(!part)part=std::make_unique<Segment>();return (*part)[slot%segment];
+    }
+    // 還原成預設檢視；沒有配置的段本來就是預設值。
+    void clear(std::size_t slot) noexcept {if(auto& part=segments_[slot/segment])(*part)[slot%segment]=GraphicsView{};}
+    class Iterator {
+    public:
+        using iterator_category=std::forward_iterator_tag;using value_type=GraphicsView;using difference_type=std::ptrdiff_t;
+        using pointer=const GraphicsView*;using reference=const GraphicsView&;
+        Iterator()=default;
+        Iterator(const GraphicsViewTable* table,std::size_t slot) noexcept:table_(table),slot_(slot){}
+        reference operator*() const noexcept {return (*table_)[slot_];}
+        pointer operator->() const noexcept {return &(*table_)[slot_];}
+        Iterator& operator++() noexcept {++slot_;return *this;}
+        Iterator operator++(int) noexcept {auto old=*this;++slot_;return old;}
+        bool operator==(const Iterator&) const noexcept=default;
+    private:
+        const GraphicsViewTable* table_{};std::size_t slot_{};
+    };
+    [[nodiscard]] Iterator begin() const noexcept {return {this,0};}
+    [[nodiscard]] Iterator end() const noexcept {return {this,slots};}
+private:
+    using Segment=std::array<GraphicsView,segment>;
+    static const GraphicsView& empty() noexcept {static const GraphicsView value;return value;}
+    std::array<std::unique_ptr<Segment>,slots/segment> segments_;
+};
 struct GraphicsStage {
     std::shared_ptr<GraphicsShader> shader;
     // b14 保留給引擎的動態 linkage 資料；D3D11 公開綁定仍限 b0–b13。
     std::array<std::shared_ptr<GraphicsResource>,15> constants;
     // D3D11.1 常數緩衝範圍的起點（位元組，256 對齊）；0 表示從緩衝起點綁定。
     std::array<std::uint32_t,15> constant_offsets{};
-    std::array<GraphicsView,128> resources;
+    GraphicsViewTable resources;
     std::array<GraphicsView,8> unordered;
     std::array<std::shared_ptr<GraphicsSampler>,16> samplers;
     std::vector<GraphicsDescriptorTable> tables;
@@ -344,6 +399,8 @@ public:
     virtual void graphics_uav_barrier(){}
     // D3D12 轉換／別名 barrier：之後的 dispatch 須看見之前的寫入（render pass 之間的順序由後端資源追蹤處理）。預設不需動作。
     virtual void graphics_transition_barrier(){}
+    // 之後的工作可能以描述元表存取先前寫入的資源，而後端的自動追蹤看不到這類存取：每次提交開始時呼叫，之後的工作一律依序執行。
+    virtual void graphics_order_encoders(){}
     // 以 graphics_clear_tracked 登記的清除：這個資源（空值＝全部）之後可能以附件以外的方式使用，延後中的清除須在下一個工作前生效。
     virtual void graphics_clear_barrier(const std::shared_ptr<GraphicsResource>&){}
     // 呼叫端保證 draw／stage 的內容在下一次 graphics_sync() 前不變時使用；非同步後端可只保留參照。預設同步執行。
@@ -363,6 +420,9 @@ public:
     // 非同步後端：最後一個排入命令的序號，以及等到某序號（含之前）全部完成；同步後端恆為 0、不等待。
     virtual std::uint64_t graphics_ticket()const{return 0;}
     virtual void graphics_sync_until(std::uint64_t){graphics_sync();}
+    // 間接分派參數可由後端直接讀取，或由命令清單讀回並展開為直接分派。
+    enum class MeshSupport { None, Direct, Indirect };
+    virtual MeshSupport graphics_mesh_support()const noexcept{return MeshSupport::None;}
 };
 std::uint32_t graphics_format_bytes(std::uint32_t format);
 std::uint32_t graphics_format_bc_family(std::uint32_t format) noexcept;

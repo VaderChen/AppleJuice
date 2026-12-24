@@ -110,7 +110,7 @@ std::uint64_t WindowsServices::acquire_threadpool_worker(const GuestState& state
     return worker;
 }
 bool WindowsServices::prepare_long_callback_worker(const GuestState& state,GuestMemory& memory,std::uint64_t owner){
-    if(!owner && registered_waits_.size()>=64)return false;
+    if(!owner && pool_workers_full())return false;
     const auto worker=acquire_threadpool_worker(state,memory,owner);
     if(!worker)return false;
     wait_workers_[worker]=0;
@@ -140,6 +140,23 @@ std::uint64_t WindowsServices::threadpool_next_deadline() const {
     // 單一池額滿不能遮住其他池的 timer／wait deadline；佇列額滿者待回呼釋出後再重試。
     for(const auto& [handle,object]:threadpool_->objects){(void)handle;if(object.armed && !object.closed && object.pending.size()<65536)next=std::min(next,object.absolute_due?runtime_.system_deadline(object.absolute_due):object.deadline);}
     return next;
+}
+bool WindowsServices::threadpool_waits_armed() const {
+    return threadpool_ && std::any_of(threadpool_->objects.begin(),threadpool_->objects.end(),[](const auto& entry){
+        const auto& object=entry.second;return object.kind==PoolKind::Wait && object.armed && !object.closed;});
+}
+// poll_threadpool 現在會派送的項目：到期的計時器或等待、目標已發訊的等待、待分送的 I/O 完成封包。只讀取原子訊號，消耗仍由輪詢重查。
+bool WindowsServices::threadpool_dispatch_due(std::uint64_t now) const {
+    if(!threadpool_)return false;const auto& pool=*threadpool_;
+    if(pool.port)if(const auto port=runtime_.completion_ports.find(pool.port);port!=runtime_.completion_ports.end() && !port->second.packets.empty())return true;
+    for(const auto& [handle,object]:pool.objects){
+        (void)handle;if(!object.armed || object.closed || object.pending.size()>=65536)continue;
+        if((object.absolute_due?runtime_.system_deadline(object.absolute_due):object.deadline)<=now)return true;
+        if(object.kind!=PoolKind::Wait)continue;
+        if(const auto target=runtime_.wait_objects.find(object.target);target!=runtime_.wait_objects.end()){if(runtime_.wait_state(target->second).signaled())return true;}
+        else if(const auto id=thread_id(object.target);id && threads_.items.at(id).status==ThreadStatus::Exited)return true;
+    }
+    return false;
 }
 void WindowsServices::release_threadpool_instance(std::uint64_t handle){
     if(!threadpool_)return;auto& pool=*threadpool_;const auto instance=pool.instances.find(handle);if(instance==pool.instances.end())return;
@@ -207,7 +224,7 @@ void WindowsServices::poll_threadpool(GuestMemory& memory){
     }
     for(auto& [handle,object]:pool.objects){
         while(!object.pending.empty()){
-            if(!object.owner && registered_waits_.size()>=64)break;
+            if(!object.owner && pool_workers_full())break;
             const bool native=object.kind==PoolKind::Io && object.form==PoolObject::IoForm::Native;std::uint32_t slot=UINT32_MAX;
             if(native){
                 for(std::uint32_t i=0;i<status_slots && slot==UINT32_MAX;++i)if(!(pool.status_used[i/64]&(UINT64_C(1)<<(i%64))))slot=i;

@@ -660,6 +660,8 @@ void WindowsServices::poll_handle_transfers(GuestMemory& memory,bool force){
 #if !defined(_WIN32)
     bool signalled=false;
     const bool light=handle_transfers_ && handle_transfers_->light;
+    // 同步等待其他程序回覆的服務都在迴圈中以 force 輪詢：對方可能正等本程序把私有的具名 mutex 發布到共用頁，在這裡一併處理。
+    if(force && !light)poll_named_mutex_promotions();
     if(handle_transfers_ && !light){
         auto& transfer=*handle_transfers_;
         static const bool watch_enabled=[] {const auto* setting=std::getenv("X64ARM_HOST_WAIT_WATCH");return !setting || std::string_view(setting)!="0";}();
@@ -1312,7 +1314,7 @@ std::uint32_t WindowsServices::duplicate_socket_to_process(GuestMemory& memory,s
     (void)memory;return 10022;
 #endif
 }
-std::uint32_t WindowsServices::active_thread_count()const{return static_cast<std::uint32_t>(std::count_if(threads_.items.begin(),threads_.items.end(),[](const auto& item){return item.second.status!=ThreadStatus::Exited;}));}
+std::uint32_t WindowsServices::active_thread_count()const{std::uint32_t count=0;for(const auto& item:live_items())if(item.second.status!=ThreadStatus::Exited)++count;return count;}
 std::uint32_t WindowsServices::query_process_handle_count(GuestMemory& memory,std::uint32_t pid,std::uint32_t& count){std::uint32_t threads=0;return query_process_counters(memory,pid,count,threads);}
 std::uint32_t WindowsServices::process_priority_operation(GuestMemory& memory,std::uint32_t pid,std::uint32_t operation,std::uint32_t& value){
     if(pid==process_id())return local_process_priority_operation(operation,value);

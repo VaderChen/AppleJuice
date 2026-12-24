@@ -1,3 +1,4 @@
+#include "shared_file_lock.hpp"
 #include "x64arm/named_pipe.hpp"
 #include "x64arm/process_identity.hpp"
 #include "x64arm/shared_event.hpp"
@@ -73,7 +74,7 @@ struct Lock {
     static std::recursive_mutex& gate(int value) noexcept {static std::array<std::recursive_mutex,64> gates;return gates[static_cast<unsigned>(value)&63U];}
     explicit Lock(int value):fd(value) {
         gate(fd).lock();
-        while(::flock(fd,LOCK_EX)<0)if(errno!=EINTR){gate(fd).unlock();throw std::runtime_error("無法鎖定管道 session");}
+        if(!detail::lock_shared_file(fd,LOCK_EX)){gate(fd).unlock();throw std::runtime_error("無法鎖定管道 session");}
     }
     ~Lock(){(void)::flock(fd,LOCK_UN);gate(fd).unlock();}
     Lock(const Lock&)=delete;Lock& operator=(const Lock&)=delete;

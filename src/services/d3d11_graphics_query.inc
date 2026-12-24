@@ -9,7 +9,7 @@
                     (id->kind==Kind::RenderTarget && (guid==IID_ID3D11RenderTargetView || guid==IID_ID3D11RenderTargetView1)) ||
                     (id->kind==Kind::Unordered && (guid==IID_ID3D11UnorderedAccessView || guid==IID_ID3D11UnorderedAccessView1)) ||
                     (id->kind==Kind::DepthView && guid==IID_ID3D11DepthStencilView);
-            }else if(id->kind==Kind::SwapChain)supported=guid==IID_IDXGISwapChain || guid==IID_IDXGISwapChain1 || guid==IID_IDXGIDeviceSubObject || guid==IID_IDXGIObject;
+            }else if(id->kind==Kind::SwapChain)supported=guid==IID_IDXGISwapChain || guid==IID_IDXGISwapChain1 || guid==IID_IDXGISwapChain2 || guid==IID_IDXGIDeviceSubObject || guid==IID_IDXGIObject;
             // IDXGIOutput1～6 共用同一份延伸虛擬表（見 d3d11_graphics_vtables.inc 的 Kind::Output）。
             else if(id->kind==Kind::Output)supported=guid==IID_IDXGIOutput || guid==IID_IDXGIOutput1 || guid==IID_IDXGIOutput2 || guid==IID_IDXGIOutput3 ||
                 guid==IID_IDXGIOutput4 || guid==IID_IDXGIOutput5 || guid==IID_IDXGIOutput6 || guid==IID_IDXGIObject;

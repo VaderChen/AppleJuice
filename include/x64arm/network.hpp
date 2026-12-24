@@ -109,6 +109,11 @@ struct NetworkRoute {
     std::array<std::uint8_t,104> row{};
     std::array<std::uint8_t,28> source{};
 };
+struct InterfaceDns {
+    std::vector<std::vector<std::uint8_t>> servers;
+    std::string suffix;
+    bool configured{}; // 有效空陣列也是明確設定，不能用全域伺服器替代。
+};
 struct NetworkConfiguration {
     bool captured{};
     std::uint64_t host_generation{}; // 擷取時的宿主網路設定世代；變更後重新擷取。
@@ -117,6 +122,7 @@ struct NetworkConfiguration {
     std::string host_name,domain_name,scope_id;
     std::vector<NetworkInterface> interfaces;
     std::vector<std::vector<std::uint8_t>> dns;
+    std::map<std::uint32_t,InterfaceDns> interface_dns;
     std::map<std::vector<std::uint8_t>,NetworkRoute> routes;
 };
 bool snapshot_network_configuration(NetworkConfiguration&);

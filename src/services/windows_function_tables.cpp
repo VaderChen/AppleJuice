@@ -10,7 +10,7 @@ namespace {
 void refresh_table(const GuestMemory& memory,RuntimeFunctionTable& table,bool allow_unsorted=false) {
     auto& image=table.image;
     memory.check(GuestAddress{image.function_table},static_cast<std::size_t>(table.count)*12,Access::Read);
-    std::vector<RuntimeFunction> functions;functions.reserve(table.count);
+    detail::RuntimeFunctions functions;functions.reserve(table.count);
     std::uint32_t previous_begin=0,previous_end=0;bool sorted=true;
     for(std::uint32_t i=0;i<table.count;++i) {
         const auto at=image.function_table+static_cast<std::uint64_t>(i)*12;
@@ -18,7 +18,9 @@ void refresh_table(const GuestMemory& memory,RuntimeFunctionTable& table,bool al
             static_cast<std::uint32_t>(memory.load(GuestAddress{at+4},32)),static_cast<std::uint32_t>(memory.load(GuestAddress{at+8},32))};
         const bool folded=!functions.empty() && row.begin==previous_begin && row.end==previous_end;
         if(row.end>image.size || row.unwind>=image.size)throw HostCallFault("動態 RUNTIME_FUNCTION 的 RVA 超出範圍");
-        if(row.begin>row.end || row.begin<previous_begin || (row.begin<row.end && row.begin<previous_end && !folded)){
+        // RF_UNSORTED 允許不同紀錄的先後順序與範圍重疊，單筆紀錄仍須有合法範圍。
+        if(row.begin>row.end)throw HostCallFault("動態 RUNTIME_FUNCTION 起點超過終點");
+        if(row.begin<previous_begin || (row.begin<row.end && row.begin<previous_end && !folded)){
             if(!allow_unsorted)throw HostCallFault("動態 RUNTIME_FUNCTION 必須排序、具有有效 RVA，重疊時範圍必須完全相同");
             sorted=false;
         }

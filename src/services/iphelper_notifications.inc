@@ -1,3 +1,35 @@
+// NL_NETWORK_CONNECTIVITY_HINT 兩個 32 位元列舉、三個 BOOLEAN 和尾端補齊共 12 位元組。
+// 連通性是路由提示，不發送探測封包。沒有宿主計費或入口網站驗證資訊時，費率為 Unknown，不能推定不限量。
+namespace {
+void connectivity_rows(const NetworkConfiguration& config,const UnicastStore& unicast,std::span<const ForwardRow> routes,
+                       std::map<std::vector<std::uint8_t>,std::vector<std::uint8_t>>& rows){
+    constexpr std::uint8_t none=1,local=2,internet=3;
+    auto& aggregate=rows[{}];aggregate.resize(12);aggregate[0]=none;
+    for(const auto& iface:config.interfaces){
+        auto& hint=rows[connectivity_key(iface.index)];hint.resize(12);hint[0]=none;
+        if(iface.status!=1 || iface.type==24)continue;
+        bool ipv4=false,ipv6=false;
+        for(auto it=unicast.visible.lower_bound({iface.index,{}});it!=unicast.visible.end() && it->first.first==iface.index;++it){
+            const auto& row=it->second;
+            // 只使用仍在有效期內的 preferred 或 deprecated 單播位址。鏈路本機位址只提供本地連線。
+            if((row[64]!=3 && row[64]!=4) || !route_field<unsigned>(row,52))continue;
+            if(row[0]==2){
+                if(!row[4] || row[4]==127 || row[4]>=224)continue;
+                if(!(row[4]==169 && row[5]==254))ipv4=true;
+            }else if(row[0]==23){
+                if(row[8]==0xff || (std::all_of(row.begin()+8,row.begin()+23,[](auto b){return b==0;}) && row[23]<=1))continue;
+                if(!(row[8]==0xfe && (row[9]&0xc0)==0x80))ipv6=true;
+            }else continue;
+            hint[0]=local;
+        }
+        if((ipv4 || ipv6) && std::any_of(routes.begin(),routes.end(),[&](const auto& row){
+            return !row[40] && !row[92] && route_field<unsigned>(row,8)==iface.index && route_field<unsigned>(row,76) &&
+                ((ipv4 && row[12]==2) || (ipv6 && row[12]==23));
+        }))hint[0]=internet;
+        aggregate[0]=std::max(aggregate[0],hint[0]);
+    }
+}
+}
 // 變更通知的比較快照：鍵 → 列。IP 介面以家族＋LUID、路由以 LUID＋前置＋下一躍點、單播位址以位址＋LUID 為鍵。
 std::uint32_t WindowsServices::mib_snapshot(const NetworkConfiguration& config,std::uint32_t kind,std::uint16_t family,std::map<std::vector<std::uint8_t>,std::vector<std::uint8_t>>& result){
     result.clear();
@@ -14,7 +46,18 @@ std::uint32_t WindowsServices::mib_snapshot(const NetworkConfiguration& config,s
             std::copy(event.row.begin(),event.row.end(),journal.data()+at+9);
         }
     };
-    if(kind==0){
+    if(kind==connectivity_hint_kind){
+        // 與位址及路由查詢共用覆寫、到期和 DAD 狀態，兩個儲存區的檔案鎖不重疊。
+        UnicastStore unicast;
+        {
+            const auto external=runtime_.network.external_io;
+            StackDirectory dir{external?open_network_state_directory("ip-unicast"):-1};
+            if(auto e=unicast.load(dir.fd,config,external))return e;
+        }
+        std::vector<ForwardRow> routes;
+        if(auto e=route_table_rows(config,0,routes))return e;
+        connectivity_rows(config,unicast,routes,result);
+    }else if(kind==0){
         auto effective=config;
         {
             StackDirectory fd{open_network_state_directory("ip-unicast")};UnicastStore unicast;
@@ -63,6 +106,16 @@ void WindowsServices::poll_mib_notifications(GuestMemory& memory){
                 auto current=snapshots.find({n.kind,n.family});
                 if(current==snapshots.end()){std::map<std::vector<std::uint8_t>,std::vector<std::uint8_t>> rows;if(mib_snapshot(config,n.kind,n.family,rows))continue;current=snapshots.emplace(std::pair{n.kind,n.family},std::move(rows)).first;}
                 const auto& rows=current->second;
+                if(n.kind==connectivity_hint_kind){
+                    // 通知只看彙總值。序列化回呼期間若再次變更，保留最新值。
+                    auto& prior=n.rows.at({});
+                    if(const auto& value=rows.at({});prior!=value){
+                        if(n.pending.size()>=256)n.pending.back().row=value;
+                        else n.pending.push_back({0,value});
+                        prior=value;
+                    }
+                    continue;
+                }
                 if(n.kind==3){
                     const bool stable=std::all_of(rows.begin(),rows.end(),[](const auto& p){return p.second[64]==4;});
                     if(!stable){n.rows.clear();continue;}
@@ -108,13 +161,19 @@ void WindowsServices::poll_mib_notifications(GuestMemory& memory){
     }
     for(auto& [owner,n]:mib_notifications_){
         if(n.closing || n.work || n.pending.empty())continue;
-        if(registered_waits_.size()>=64)break;
+        if(pool_workers_full())break;
         const auto& event=n.pending.front();
-        if(!event.row.empty()){n.payload=allocate_heap(memory,event.row.size());if(!n.payload)break;memory.write(GuestAddress{n.payload},event.row);}
+        const bool stack_hint=n.kind==connectivity_hint_kind && x86_;
+        if(!event.row.empty() && !stack_hint){n.payload=allocate_heap(memory,event.row.size());if(!n.payload)break;memory.write(GuestAddress{n.payload},event.row);}
         const auto worker=acquire_wait_worker(threads_.items.at(threads_.current).context,memory,std::max(UINT64_C(65536),runtime_.image.stack_size));
         if(!worker){if(n.payload)(void)free_heap(memory,n.payload,threads_.items.at(threads_.current).context);n.payload=0;break;}
         RegisteredWait work;work.worker=worker;work.mib_owner=owner;work.armed=false;work.ready=true;work.closing=true;
-        if(n.kind==3){
+        if(n.kind==connectivity_hint_kind){
+            // 結構按值傳遞，Win32 在堆疊放三個 DWORD，Win64 以對齊的暫存副本間接傳遞。
+            if(stack_hint)work.callback_batch={{n.callback,{n.context,route_field<unsigned>(event.row,0),
+                route_field<unsigned>(event.row,4),route_field<unsigned>(event.row,8)}}};
+            else work.callback_batch={{n.callback,{n.context,n.payload}}};
+        }else if(n.kind==3){
             runtime_.network.addresses.insert(n.payload);
             work.callback_batch={{n.callback,{n.context,n.payload}}};
         }else work.callback_batch={{n.callback,{n.context,n.payload,event.type}}};

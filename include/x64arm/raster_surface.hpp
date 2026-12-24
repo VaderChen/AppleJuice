@@ -23,12 +23,16 @@ public:
     virtual void import_frame(void*,std::size_t,std::uint32_t,std::uint32_t,std::shared_ptr<void> = {}){throw std::runtime_error("後端缺少共用影格匯入");}
     virtual void set_dib_alpha(bool) = 0;
     virtual void set_transparent(bool) {}
+    // 視窗即將顯示。隱藏期間可能已放掉呈現圖層，實作須在返回前備妥目前內容。
+    virtual void resume_presentation() {}
     virtual void blit(RasterSurface&,const std::array<std::int32_t,4>& destination,
                       const std::array<std::int32_t,4>& source,const GuiDc&,std::uint32_t blend,
                       const RasterBlit& options={},RasterSurface* pattern=nullptr) = 0;
     virtual GuiBitmap snapshot() = 0;
     virtual std::uint32_t pixel(std::uint32_t,std::uint32_t) = 0;
     virtual void flush(bool wait = false) = 0;
+    // 完成 GDI 批次並使像素可讀。視窗的合成可留到下一個顯示週期。
+    virtual void synchronize_batch() { flush(true); }
     virtual std::string renderer() const = 0;
 };
 struct RasterCoverageBlend {

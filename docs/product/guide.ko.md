@@ -16,17 +16,23 @@ AppleJuice는 Apple Silicon Mac에서 지원되는 Windows 프로그램을 실�
 
 ## Geekbench 7 CPU 점수
 
-2026년 11월 25일 같은 Apple M4 Pro(64 GB, macOS 27.2.1)에서 Geekbench 7.0.0 Pro(빌드 703423)를 실행했습니다. AppleJuice는 Launcher 0.26.1125(빌드 1313)로 Windows x86_64 버전을 실행했고, Rosetta 2는 macOS x86_64 버전, 네이티브 환경은 macOS ARM64 버전을 사용했습니다.
+2026년 12월 24일 같은 Apple M4 Pro(64 GB, macOS 27.3)에서 Geekbench 7.0.0 Pro(빌드 703423)를 실행했습니다. AppleJuice는 Launcher 0.26.1224(빌드 1231)로 Windows x86_64 버전을 실행했고, Rosetta 2는 macOS x86_64 버전, 네이티브 환경은 macOS ARM64 버전을 사용했습니다.
 
 각 환경에서 CPU 구성별로 전체 테스트를 한 번씩 실행했습니다. 각 항목은 한 번 예열한 뒤 세 번 측정했습니다. 그래프는 Geekbench가 내보낸 공식 점수로, 높을수록 좋습니다. 1 CPU는 싱글 코어 16개 항목, 2 CPU와 4 CPU는 멀티코어를 지원하는 8개 항목을 포함합니다. CPU 수는 각 항목에서 실제로 사용한 작업 스레드 수입니다.
 
 | CPU 구성 | AppleJuice | Rosetta 2 | 네이티브 ARM64 |
 |---:|---:|---:|---:|
-| 1 CPU | 1,387 | 1,281 | 3,057 |
-| 2 CPU | 2,251 | 2,100 | 5,604 |
-| 4 CPU | 4,137 | 3,990 | 10,784 |
+| 1 CPU | 1,551 | 1,344 | 3,293 |
+| 2 CPU | 2,647 | 2,144 | 5,395 |
+| 4 CPU | 4,845 | 3,756 | 10,912 |
 
-![1 CPU, 2 CPU, 4 CPU 종합 점수](../../docs/images/geekbench7-scores-2026-11-25/cpu.png)
+![1 CPU, 2 CPU, 4 CPU 종합 점수](../../docs/images/geekbench7-scores-2026-12-24/cpu.png)
+
+![1 CPU 항목별 점수](../../docs/images/geekbench7-scores-2026-12-24/workloads-1.png)
+
+![2 CPU 항목별 점수](../../docs/images/geekbench7-scores-2026-12-24/workloads-2.png)
+
+![4 CPU 항목별 점수](../../docs/images/geekbench7-scores-2026-12-24/workloads-4.png)
 
 [항목별 점수 보기](https://vaderchen.github.io/AppleJuice/geekbench7/?lang=ko)
 

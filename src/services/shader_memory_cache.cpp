@@ -7,6 +7,8 @@
 #include <mach-o/loader.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <pthread.h>
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
@@ -16,6 +18,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -78,10 +82,89 @@ void trace() noexcept {
         static_cast<unsigned long long>(c.lookups.load()),static_cast<unsigned long long>(c.hits.load()),static_cast<unsigned long long>(c.misses.load()),
         static_cast<unsigned long long>(c.stores.load()),static_cast<unsigned long long>(c.rejects.load()),static_cast<unsigned long long>(c.corrupt.load()));
 }
+std::uint64_t cache_capacity() noexcept {
+    const auto* text=std::getenv("X64ARM_SHADER_MEMORY_CACHE_MB");
+    return std::clamp<std::uint64_t>(text?std::strtoull(text,nullptr,10):256,16,2048)<<20;
+}
+std::uint64_t epoch_seconds() noexcept {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+}
+// 名稱＝格式版本、容量、客體程式鍵（X64ARM_APPLICATION_CACHE_KEY，每個程式各自的區段）與槽號的雜湊。
+std::string segment_name(std::uint32_t version,std::uint64_t capacity,std::string_view scope,std::optional<std::uint32_t> slot){
+    CC_SHA256_CTX context;CC_SHA256_Init(&context);
+    CC_SHA256_Update(&context,&version,sizeof version);CC_SHA256_Update(&context,&capacity,sizeof capacity);
+    if(slot){CC_SHA256_Update(&context,&*slot,sizeof *slot);CC_SHA256_Update(&context,scope.data(),static_cast<CC_LONG>(scope.size()));}
+    std::array<std::uint8_t,CC_SHA256_DIGEST_LENGTH> digest{};CC_SHA256_Final(digest.data(),&context);
+    std::string name="/x64sh";
+    for(unsigned n=0;n<10;++n){static constexpr char hex[]="0123456789abcdef";name.push_back(hex[digest[n]>>4]);name.push_back(hex[digest[n]&15]);}
+    return name;
+}
+constexpr std::uint32_t slot_count=2;
+constexpr std::string_view application_prefix="x64arm-app-";
+// 全部程式共用的使用者快取目錄；confstr 在設定程式範圍後回傳其下的子目錄。
+// X64ARM_SHADER_MEMORY_CACHE_SCOPES 改用指定目錄列出程式鍵，供隔離測試。
+std::filesystem::path shared_cache_directory(){
+    if(const auto* value=std::getenv("X64ARM_SHADER_MEMORY_CACHE_SCOPES");value && *value)return value;
+    const auto size=::confstr(_CS_DARWIN_USER_CACHE_DIR,nullptr,0);if(!size)return {};
+    std::vector<char> text(size);if(!::confstr(_CS_DARWIN_USER_CACHE_DIR,text.data(),text.size()))return {};
+    auto root=std::filesystem::path(text.data());if(!root.has_filename())root=root.parent_path();
+    return root.filename().string().starts_with(application_prefix)?root.parent_path():root;
+}
+// 每個程式的區段在結束後仍占用記憶體。全部程式合計只保留實體記憶體的 1/64（256 MiB～1 GiB），超過時由最久未開啟者釋放；
+// 其他轉譯版本的區段一天沒有開啟就釋放。程式鍵取自宿主快取目錄的 x64arm-app-<鍵>（scope_host_caches_to_application 建立）。
+// 解除名稱不影響仍在使用的程序。current 是本程序的區段，不釋放。
+void trim_segments(const std::filesystem::path& directory,const std::string& current,const std::array<std::uint8_t,16>& identity,std::uint64_t capacity,const std::atomic<bool>& stop){
+    if(directory.empty())return;
+    std::error_code error;const auto marker=directory/"x64arm-shader-cache.trimmed";
+    if(const auto last=std::filesystem::last_write_time(marker,error);!error && std::filesystem::file_time_type::clock::now()-last<std::chrono::minutes(5))return;
+    struct Entry {std::string name;std::uint64_t used,last;};
+    std::vector<Entry> entries;std::uint64_t total=0;const auto now=epoch_seconds();
+    const auto inspect=[&](std::string_view key){
+        for(std::uint32_t slot=0;slot<slot_count;++slot){
+            auto name=segment_name(version_value,capacity,key,slot);const int fd=::shm_open(name.c_str(),O_RDONLY,0);if(fd<0)continue;
+            void* mapped=::mmap(nullptr,sizeof(Header),PROT_READ,MAP_SHARED,fd,0);::close(fd);if(mapped==MAP_FAILED)continue;
+            const auto& h=*static_cast<const Header*>(mapped);
+            const bool ready=h.magic.load(std::memory_order_acquire)==magic_value;
+            const auto used=std::min(h.used.load(std::memory_order_relaxed),capacity),last=h.last_open.load(std::memory_order_relaxed);
+            const bool foreign=h.identity!=identity;::munmap(mapped,sizeof(Header));
+            if(!ready || name==current)continue; // 建立中的區段由建立者完成。
+            if(foreign && last+24*3600<now && !::shm_unlink(name.c_str()))continue;
+            total+=used;entries.push_back({std::move(name),used,last});
+        }
+    };
+    inspect({});
+    for(const auto& item:std::filesystem::directory_iterator(directory,error)){
+        if(stop.load(std::memory_order_relaxed))return;
+        const auto name=item.path().filename().string();if(name.starts_with(application_prefix))inspect(std::string_view(name).substr(application_prefix.size()));
+    }
+    std::uint64_t memory=0;std::size_t size=sizeof memory;
+    if(::sysctlbyname("hw.memsize",&memory,&size,nullptr,0)!=0 || size!=sizeof memory)memory=0;
+    const auto limit=std::clamp<std::uint64_t>(memory/64,UINT64_C(256)<<20,UINT64_C(1)<<30);
+    std::sort(entries.begin(),entries.end(),[](const auto& a,const auto& b){return a.last<b.last;});
+    for(const auto& entry:entries){
+        if(total<=limit || stop.load(std::memory_order_relaxed))break;
+        if(!::shm_unlink(entry.name.c_str()))total-=entry.used;
+    }
+    std::ofstream(marker,std::ios::trunc)<<total<<'\n';
+}
+// 低優先權執行緒整理，不占用繪圖執行緒；程序結束時在兩個項目之間停下。
+class SegmentTrimmer {
+    std::atomic<bool> stop_{};std::thread thread_;
+public:
+    void start(std::string current,std::array<std::uint8_t,16> identity,std::uint64_t capacity){
+        try{thread_=std::thread([this,current=std::move(current),identity,capacity]{
+            ::pthread_set_qos_class_self_np(QOS_CLASS_UTILITY,0);
+            try{trim_segments(shared_cache_directory(),current,identity,capacity,stop_);}catch(...){} // 維護失敗不影響繪圖。
+        });}catch(const std::system_error&){}
+    }
+    ~SegmentTrimmer(){stop_.store(true,std::memory_order_relaxed);if(thread_.joinable())thread_.join();}
+};
 class Segment {
     std::uint8_t* base_{};std::uint64_t capacity_{},data_offset_{};std::uint32_t slot_bits_{};
     Header& header() const noexcept {return *reinterpret_cast<Header*>(base_);}
     std::atomic<std::uint64_t>* slots() const noexcept {return reinterpret_cast<std::atomic<std::uint64_t>*>(base_+slots_offset);}
+    // 槽表至第一筆記錄間的對齊空間。只存槽號加一，不保存可直接解參照的位址。
+    std::atomic<std::uint64_t>* hints() const noexcept {return slots()+(std::uint64_t{1}<<slot_bits_);}
     bool valid_offset(std::uint64_t offset) const noexcept {
         return offset>=data_offset_ && offset%8==0 && offset<=capacity_-sizeof(Record);
     }
@@ -90,28 +173,18 @@ public:
     bool open(){
         const auto identity=translation_identity();
         if(std::all_of(identity.begin(),identity.end(),[](auto value){return value==0;}))return false; // 無法辨識引擎身分時不共用。
-        const auto* text=std::getenv("X64ARM_SHADER_MEMORY_CACHE_MB");
-        const auto megabytes=std::clamp<std::uint64_t>(text?std::strtoull(text,nullptr,10):256,16,2048);
-        capacity_=megabytes<<20;
+        capacity_=cache_capacity();
         // 約每 4 KiB 一個索引槽（256 MiB 為 65,536 槽、512 KiB）；記錄平均遠大於 4 KiB 時負載很低。
         slot_bits_=static_cast<std::uint32_t>(std::bit_width(capacity_/4096)-1);
         data_offset_=(slots_offset+(std::uint64_t{1}<<slot_bits_)*8+4095)&~std::uint64_t{4095};
-        // 名稱＝格式版本、容量、客體程式鍵（X64ARM_APPLICATION_CACHE_KEY，每個程式各自的區段）與槽號的雜湊。
+        if(slots_offset+((std::uint64_t{1}<<slot_bits_)+ShaderWarmHints{}.size())*sizeof(std::atomic<std::uint64_t>)>data_offset_)return false;
         // 每個程式保留兩個槽，引擎身分寫在標頭：同身分直接沿用；兩槽都被其他引擎占用時只替換較久未開啟的一個，
         // 因此兩個引擎交替執行（候選對照、更新前後）不會互相清空，區段數量仍有上限。
         const auto* application=std::getenv("X64ARM_APPLICATION_CACHE_KEY");const std::string_view scope=application?application:"";
-        const auto name_for=[&](std::uint32_t version,std::optional<std::uint32_t> slot){
-            CC_SHA256_CTX context;CC_SHA256_Init(&context);
-            CC_SHA256_Update(&context,&version,sizeof version);CC_SHA256_Update(&context,&capacity_,sizeof capacity_);
-            if(slot){CC_SHA256_Update(&context,&*slot,sizeof *slot);CC_SHA256_Update(&context,scope.data(),static_cast<CC_LONG>(scope.size()));}
-            std::array<std::uint8_t,CC_SHA256_DIGEST_LENGTH> digest{};CC_SHA256_Final(digest.data(),&context);
-            std::string name="/x64sh";
-            for(unsigned n=0;n<10;++n){static constexpr char hex[]="0123456789abcdef";name.push_back(hex[digest[n]>>4]);name.push_back(hex[digest[n]&15]);}
-            return name;
-        };
+        const auto name_for=[&](std::uint32_t version,std::optional<std::uint32_t> slot){return segment_name(version,capacity_,scope,slot);};
         // 版本 1 是全系統單一區段：不再使用，解除名稱後由仍映射它的舊程序保留到結束。
         {constexpr std::uint32_t legacy=1;::shm_unlink(name_for(legacy,std::nullopt).c_str());}
-        const auto now=[] {return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());};
+        const auto now=epoch_seconds;
         enum class Attach {Matched,Other,Missing,Failed};
         // 開啟既有區段：身分相符即沿用；否則回報最後開啟時間供替換判斷（未完成的區段視為最舊）。
         const auto attach=[&](const std::string& name,std::uint64_t& stamp){
@@ -144,23 +217,70 @@ public:
             h.magic.store(magic_value,std::memory_order_release);
             return true;
         };
-        constexpr std::uint32_t slot_count=2;
+        // 找到或建立本程式的區段後才整理其他程式留下的區段；每個程序一次，五分鐘內（任何程序）做過就跳過。
+        const auto opened=[&](const std::string& name){static SegmentTrimmer trimmer;trimmer.start(name,identity,capacity_);return true;};
         std::array<std::string,slot_count> names;std::array<Attach,slot_count> state{};std::array<std::uint64_t,slot_count> stamps{};
         for(std::uint32_t slot=0;slot<slot_count;++slot){
             names[slot]=name_for(version_value,slot);state[slot]=attach(names[slot],stamps[slot]);
-            if(state[slot]==Attach::Matched)return true;
+            if(state[slot]==Attach::Matched)return opened(names[slot]);
         }
         // 建立與其他程序競爭時（EEXIST）再開啟一次：同引擎的另一個程序可能剛建立完成。
         const auto create_or_join=[&](std::uint32_t slot){
             if(create(names[slot]))return true;
             std::uint64_t ignored=0;return errno==EEXIST && attach(names[slot],ignored)==Attach::Matched;
         };
-        for(std::uint32_t slot=0;slot<slot_count;++slot)if(state[slot]==Attach::Missing && create_or_join(slot))return true;
+        for(std::uint32_t slot=0;slot<slot_count;++slot)if(state[slot]==Attach::Missing && create_or_join(slot))return opened(names[slot]);
         if(state[0]!=Attach::Other || state[1]!=Attach::Other)return false;
         // 兩槽都屬於其他引擎：解除較久未開啟者的名稱後重建；已映射的程序保留原內容，最後一個解除映射時釋放。
         const std::uint32_t victim=stamps[0]<=stamps[1]?0:1;
         ::shm_unlink(names[victim].c_str());
-        return create_or_join(victim);
+        return create_or_join(victim) && opened(names[victim]);
+    }
+    void hint(const ShaderCacheKey& key) const noexcept {
+        std::uint64_t hash;std::memcpy(&hash,key.data(),8);
+        const auto mask=(std::uint64_t{1}<<slot_bits_)-1;
+        for(unsigned probe=0;probe<probe_limit;++probe){
+            const auto index=(hash+probe)&mask;
+            const auto offset=slots()[index].load(std::memory_order_acquire);
+            if(!valid_offset(offset))return;
+            const auto entry=record(offset);
+            if(entry.key!=key)continue;
+            if(!entry.raw_size || entry.raw_size>128U*1024)return;
+            constexpr auto count=ShaderWarmHints{}.size();
+            const auto home=hash%count;
+            // 只在首次繪製確實等候編譯時執行。先找已登記的槽號，再嘗試空位。
+            // 另一程序可能同時取走提示或填入空位，最多查看一圈，不阻塞繪圖。
+            static const bool probe_hints=[]{
+                const auto* value=std::getenv("X64ARM_METAL_WARM_PROBE");
+                return !value || std::string_view(value)!="0";
+            }();
+            if(probe_hints){
+                for(std::size_t n=0;n<count;++n)
+                    if(hints()[n].load(std::memory_order_relaxed)==index+1)return;
+                for(std::size_t n=0;n<count;++n){
+                    std::uint64_t expected=0;
+                    if(hints()[(home+n)%count].compare_exchange_strong(expected,index+1,std::memory_order_release,
+                                                                      std::memory_order_relaxed) || expected==index+1)return;
+                }
+            }
+            // 已滿或對照模式仍替換原位置，維持固定八筆上限及原共享格式。
+            hints()[home].store(index+1,std::memory_order_release);
+            return;
+        }
+    }
+    ShaderWarmHints take_hints() const noexcept {
+        ShaderWarmHints result{};
+        for(std::size_t i=0;i<result.size();++i){
+            const auto slot=hints()[i].exchange(0,std::memory_order_acq_rel);
+            if(!slot || slot>(std::uint64_t{1}<<slot_bits_))continue;
+            const auto offset=slots()[slot-1].load(std::memory_order_acquire);
+            if(!valid_offset(offset))continue;
+            const auto entry=record(offset);
+            // 取走期間若有相同提示重新發布，只準備一次。
+            if(entry.raw_size && entry.raw_size<=128U*1024 &&
+               std::find(result.begin(),result.begin()+i,entry.key)==result.begin()+i)result[i]=entry.key;
+        }
+        return result;
     }
     std::optional<std::vector<std::uint8_t>> find(const ShaderCacheKey& key) const {
         std::uint64_t hash;std::memcpy(&hash,key.data(),8);
@@ -220,10 +340,24 @@ bool shader_memory_cache_enabled() noexcept {
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_SHADER_MEMORY_CACHE");return !value || std::string_view(value)!="0";}();
     return enabled;
 }
-ShaderCacheKey shader_cache_key(std::uint32_t stage,std::span<const std::uint8_t> bytecode) noexcept {
+ShaderCacheKey shader_cache_key(std::uint32_t stage,std::span<const std::uint8_t> bytecode,std::span<const std::byte> variant) noexcept {
     CC_SHA256_CTX context;CC_SHA256_Init(&context);
+    // 一般階段的鍵維持原格式。變體使用獨立的階段範圍和明確長度，不合併配置原始程式及描述。
+    if(!variant.empty())stage|=0x80000000U;
     CC_SHA256_Update(&context,&stage,sizeof stage);
-    CC_SHA256_Update(&context,bytecode.data(),static_cast<CC_LONG>(bytecode.size()));
+    const auto update=[&](std::span<const std::byte> block){
+        while(!block.empty()){
+            const auto n=std::min<std::size_t>(block.size(),UINT32_MAX);
+            CC_SHA256_Update(&context,block.data(),static_cast<CC_LONG>(n));
+            block=block.subspan(n);
+        }
+    };
+    if(!variant.empty()){
+        const std::uint64_t length=variant.size();
+        CC_SHA256_Update(&context,&length,sizeof length);
+        update(variant);
+    }
+    update(std::as_bytes(bytecode));
     ShaderCacheKey key{};CC_SHA256_Final(key.data(),&context);
     return key;
 }
@@ -239,13 +373,22 @@ void shader_memory_cache_store(const ShaderCacheKey& key,std::span<const std::ui
     const auto* cache=segment();if(!cache)return;
     try{cache->store(key,payload);}catch(...){++counters().rejects;}
 }
+void shader_memory_cache_hint(const ShaderCacheKey& key) noexcept {
+    if(const auto* cache=segment())cache->hint(key);
+}
+ShaderWarmHints shader_memory_cache_take_hints() noexcept {
+    if(const auto* cache=segment())return cache->take_hints();
+    return {};
+}
 }
 #else
 namespace x64arm::detail {
 // 其他平台沒有共享記憶體快取：一律未命中，翻譯照常進行。
 bool shader_memory_cache_enabled() noexcept {return false;}
-ShaderCacheKey shader_cache_key(std::uint32_t,std::span<const std::uint8_t>) noexcept {return {};}
+ShaderCacheKey shader_cache_key(std::uint32_t,std::span<const std::uint8_t>,std::span<const std::byte>) noexcept {return {};}
 std::optional<std::vector<std::uint8_t>> shader_memory_cache_find(const ShaderCacheKey&) {return std::nullopt;}
 void shader_memory_cache_store(const ShaderCacheKey&,std::span<const std::uint8_t>) noexcept {}
+void shader_memory_cache_hint(const ShaderCacheKey&) noexcept {}
+ShaderWarmHints shader_memory_cache_take_hints() noexcept {return {};}
 }
 #endif
