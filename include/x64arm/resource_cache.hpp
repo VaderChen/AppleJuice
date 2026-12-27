@@ -16,6 +16,8 @@ std::filesystem::path host_user_directory(bool cache);
 // 297 CPU 秒著色器、山頂 106.2 → 67.8 FPS、>50 ms 幀 0 → 58；連跑同一款只需 5 秒。
 // X64ARM_APPLICATION_CACHE_SCOPE=0 關閉（回到全部程式共用）。
 void scope_host_caches_to_application(const std::filesystem::path& executable);
+// 依原順序套用 Metal 系統快取清單的刪除紀錄（見 resource_cache.cpp）；有改寫才回傳 true。
+bool restore_metal_cache_order(const std::filesystem::path& list);
 std::filesystem::path generated_resource_cache_directory();
 void preload_generated_resources();
 // 在背景執行緒預載，與 PE 載入、GUI 初始化及父程序握手重疊；之後首次取用或 flush 自然等待完成。

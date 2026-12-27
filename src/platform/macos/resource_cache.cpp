@@ -391,6 +391,66 @@ std::filesystem::path host_user_directory(bool cache){
     static const std::filesystem::path cache_directory=read(_CS_DARWIN_USER_CACHE_DIR),temp_directory=read(_CS_DARWIN_USER_TEMP_DIR);
     return cache?cache_directory:temp_directory;
 }
+// Metal 系統快取（<範圍>/<bundle id>/com.apple.metal/<版本>/libraries|functions.list＋.data）滿 1 GiB 時，由清單前段開始刪除本次沒用到的
+// 項目；關閉時只在清單尾端附加新項目與刪除紀錄，下次開啟才套用，而套用時以清單最後（最新）的項目填補前段空位。結果最新的內容排到最前面，
+// 下一次最先被刪：換過幾版引擎、快取塞滿舊著色器之後，新著色器每次執行都要重編，遊戲進行中因此停住。
+// 在 Metal 開啟快取之前依原順序套用刪除紀錄，讓最新的留在尾端，淘汰回到最舊且沒用到的先刪；不丟任何仍有效的項目。
+// 格式：36 位元組標頭、u64 已整理筆數，之後每筆 56 位元組（u64 長度、u64 位移、32 位元組鍵值、u64 旗標）；刪除紀錄長度 0、旗標 1、
+// 位移欄是被刪項目的位置（只計有效紀錄）、鍵值與被刪項目相同。任何一筆不符就整份不動。Metal 以 flock 獨占使用中的檔案，這裡取同一把鎖。
+// X64ARM_METAL_CACHE_ORDER=0 關閉；X64ARM_TRACE_METAL_LIBRARY 有設定時列出整理結果。
+bool restore_metal_cache_order(const std::filesystem::path& list){
+    constexpr std::size_t header=44,record=56;
+    struct Descriptor {int value;~Descriptor(){if(value>=0)::close(value);}};
+    const Descriptor index{::open(list.c_str(),O_RDWR|O_CLOEXEC|O_NOFOLLOW)};if(index.value<0)return false;
+    struct stat info{};std::uint64_t settled{};
+    if(::fstat(index.value,&info)!=0 || !S_ISREG(info.st_mode) || info.st_size<static_cast<off_t>(header+record) || info.st_size>static_cast<off_t>(64U<<20) ||
+       (static_cast<std::size_t>(info.st_size)-header)%record || ::pread(index.value,&settled,sizeof settled,header-sizeof settled)!=static_cast<ssize_t>(sizeof settled))return false;
+    const std::size_t count=(static_cast<std::size_t>(info.st_size)-header)/record;
+    if(settled>=count)return false; // 沒有附加紀錄，不必整理。
+    if(::flock(index.value,LOCK_EX|LOCK_NB)!=0)return false;
+    auto payload=list;payload.replace_extension(".data");
+    const Descriptor data{::open(payload.c_str(),O_RDWR|O_CLOEXEC|O_NOFOLLOW)};struct stat data_info{};
+    if(data.value<0 || ::flock(data.value,LOCK_EX|LOCK_NB)!=0 || ::fstat(data.value,&data_info)!=0)return false;
+    std::vector<std::uint8_t> bytes(header+count*record);
+    // 取鎖前的長度可能已變；讀到的內容與現在的長度不符就不處理。
+    if(::fstat(index.value,&info)!=0 || static_cast<std::size_t>(info.st_size)!=bytes.size() || ::pread(index.value,bytes.data(),bytes.size(),0)!=static_cast<ssize_t>(bytes.size()))return false;
+    struct Entry {std::uint64_t length,offset;std::array<std::uint8_t,32> key;std::uint64_t flag;};static_assert(sizeof(Entry)==record);
+    std::vector<Entry> live;live.reserve(count);std::vector<bool> removed;removed.reserve(count);std::size_t dropped=0;
+    for(std::size_t n=0;n<count;++n){
+        Entry entry;std::memcpy(&entry,bytes.data()+header+n*record,record);
+        if(entry.length){
+            if(entry.flag || entry.length>static_cast<std::uint64_t>(data_info.st_size) || entry.offset>static_cast<std::uint64_t>(data_info.st_size)-entry.length)return false;
+            live.push_back(entry);removed.push_back(false);continue;
+        }
+        if(n<settled || entry.flag!=1 || entry.offset>=live.size() || removed[entry.offset] || live[entry.offset].key!=entry.key)return false;
+        removed[entry.offset]=true;++dropped;
+    }
+    if(!dropped)return false; // 只有新增時 Metal 會照順序接上。
+    std::size_t kept=0;for(std::size_t n=0;n<live.size();++n)if(!removed[n])std::memcpy(bytes.data()+header+kept++*record,&live[n],record);
+    const std::uint64_t total=kept;std::memcpy(bytes.data()+header-sizeof total,&total,sizeof total);bytes.resize(header+kept*record);
+    // 寫到旁邊再取代：中途結束時原清單仍完整。
+    auto replacement=list;replacement+=".x64arm";(void)::unlink(replacement.c_str());
+    {
+        const Descriptor out{::open(replacement.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,info.st_mode&0777)};
+        if(out.value<0)return false;
+        if(::write(out.value,bytes.data(),bytes.size())!=static_cast<ssize_t>(bytes.size())){(void)::unlink(replacement.c_str());return false;}
+    }
+    if(::rename(replacement.c_str(),list.c_str())!=0){(void)::unlink(replacement.c_str());return false;}
+    if(std::getenv("X64ARM_TRACE_METAL_LIBRARY"))std::fprintf(stderr,"[metal_cache_order] list=%s kept=%zu removed=%zu\n",list.c_str(),kept,dropped);
+    return true;
+}
+void restore_metal_cache_orders(const std::filesystem::path& scope){
+    if(const auto* enabled=std::getenv("X64ARM_METAL_CACHE_ORDER");enabled && std::string_view(enabled)=="0")return;
+    std::error_code error;
+    for(const auto& bundle:std::filesystem::directory_iterator(scope,error)){
+        const auto root=bundle.path()/"com.apple.metal";std::error_code missing;
+        for(const auto& version:std::filesystem::directory_iterator(root,missing)){
+            std::error_code unreadable;
+            for(const auto& file:std::filesystem::directory_iterator(version.path(),unreadable))
+                if(file.path().extension()==".list")(void)restore_metal_cache_order(file.path());
+        }
+    }
+}
 void scope_host_caches_to_application(const std::filesystem::path& executable){
     if(const auto* enabled=std::getenv("X64ARM_APPLICATION_CACHE_SCOPE");enabled && std::string_view(enabled)=="0")return;
     try{
@@ -415,6 +475,7 @@ void scope_host_caches_to_application(const std::filesystem::path& executable){
         if(existing!=path)if(const int fd=::open(manifest.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0600);fd>=0){
             (void)!::write(fd,path.data(),path.size());::close(fd);
         }
+        restore_metal_cache_orders(directory);
     }catch(const std::exception&){} // 範圍設定失敗時維持共用快取，不影響執行。
 }
 }

@@ -360,9 +360,10 @@ x64arm_vkd3d_patch("${X64ARM_VKD3D_SM51_CODEGEN}"
 # 存活範圍：計數器運算沒有值運算元。
 # 計數器運算即使結果未使用也配置暫存器（與 fxc 相同；imm_atomic_alloc 的 null 目的地 HLSLcc 與 SPIR-V 端都不接受）。
 x64arm_vkd3d_patch("${X64ARM_VKD3D_SM51_CODEGEN}"
-  "            interlocked->value.node->last_read = last_read;\n            if (interlocked->coords.node)\n"
-  "            if (interlocked->value.node)\n                interlocked->value.node->last_read = last_read;\n            else if (!instr->last_read)\n                instr->last_read = instr->index;\n            if (interlocked->coords.node)\n"
-  "            if (interlocked->value.node)\n                interlocked->value.node->last_read = last_read;\n            if (interlocked->coords.node)\n")
+  "            deref_mark_last_read(&interlocked->dst, last_read);\n            interlocked->value.node->last_read = last_read;\n            if (interlocked->coords.node)\n"
+  "            deref_mark_last_read(&interlocked->dst, last_read);\n            if (interlocked->value.node)\n                interlocked->value.node->last_read = last_read;\n            else if (!instr->last_read)\n                instr->last_read = instr->index;\n            if (interlocked->coords.node)\n"
+  "            deref_mark_last_read(&interlocked->dst, last_read);\n            if (interlocked->value.node)\n                interlocked->value.node->last_read = last_read;\n            if (interlocked->coords.node)\n"
+  "            deref_mark_last_read(&interlocked->dst, last_read);\n            if (interlocked->value.node)\n                if (interlocked->value.node)\n                interlocked->value.node->last_read = last_read;\n            else if (!instr->last_read)\n                instr->last_read = instr->index;\n            if (interlocked->coords.node)\n")
 # SPIR-V：計數器指令的目的地為 null 時不寫回（容許其他編譯器產生的 DXBC）。
 x64arm_vkd3d_patch("${vkd3d_shader_SOURCE_DIR}/libs/vkd3d-shader/spirv.c"
   "    spirv_compiler_emit_store_dst(compiler, dst, result_id);\n}\n\nstatic SpvOp spirv_compiler_map_atomic_instruction"

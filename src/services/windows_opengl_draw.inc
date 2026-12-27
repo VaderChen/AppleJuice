@@ -141,8 +141,9 @@ if(operation_in({GlOperation::DrawArrays,GlOperation::DrawElements,GlOperation::
             for(std::size_t i=0;i<indices.size();++i){
                 const auto raw=gl_index_at(index_data,i*index_width,index_width);
                 if(gl_is_restart(raw,restart)){has_restart=true;continue;}
+                // ARB_draw_elements_base_vertex：先擴成 32 位元再相加，溢位時回繞，與 gl_index_range 相同。
                 const auto sum=std::int64_t{raw}+base_vertex;
-                if(sum<0 || sum>UINT32_MAX){error(c,invalid_operation);return;}
+                if(sum<0){error(c,invalid_operation);return;}
                 const auto value=static_cast<std::uint32_t>(sum);
                 indices[i]=value;
                 minimum=std::min(minimum,value);maximum=std::max(maximum,value);

@@ -1494,6 +1494,8 @@ void WindowsServices::d3d11_stream_loop(GuestMemory& memory,D3D11CommandStream& 
             stream.paused_ns.store(stream.paused_ns.load(std::memory_order_relaxed)+clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-paused_started,std::memory_order_relaxed);
             continue;
         }
+        // 每批一層：這條執行緒活到程式結束，執行方法時產生的 Metal 暫時物件在回報離開（busy 歸零）之前釋放。
+        detail::AutoreleaseScope release_pool;
         // 整批上鎖：連續的非繪製命令共用一次映射共用鎖與圖形鎖（鎖序不變：映射 → 圖形），不再每筆各取放一次。
         // 重播執行緒是 4 vCPU 下滿載的一段（地熱谷每幀約 2.7 萬筆、閒置 0.26 ms，繪製執行緒每幀卡在環滿 3.9 ms），每筆兩把鎖約占它 14%。
         // 繪製與呈現照舊逐筆上鎖（繪製要能提早放開映射鎖、呈現的前置不可持鎖）；有人等圖形鎖、有寫者或全停要求時立刻放開。
@@ -1568,6 +1570,7 @@ void WindowsServices::d3d11_stream_loop(GuestMemory& memory,D3D11CommandStream& 
         if(foreign && tail>=stream.foreign_after){
             execute(stream.foreign);
             stream.foreign_ready.store(0,std::memory_order_release);
+            release_pool.drain();
             stream.busy.store(0,std::memory_order_release);
             continue;
         }
@@ -1589,6 +1592,7 @@ void WindowsServices::d3d11_stream_loop(GuestMemory& memory,D3D11CommandStream& 
             for(unsigned spins=0;spins<256 && graphics_waiters().load(std::memory_order_relaxed);++spins)d3d11_stream_pause_cpu();
         }
         release_outer();
+        release_pool.drain();
         stream.busy.store(0,std::memory_order_release);
     }
 }

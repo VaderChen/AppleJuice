@@ -101,9 +101,11 @@ public:
         if(symbol->getQualifier().storage!=glslang::EvqUniform)return;
         const auto& array=symbol->getConstArray();if(array.empty())return;
         auto& out=values[std::string(symbol->getName().c_str())];out.clear();
+        // glslang 折疊後的常數不分 float 與 double 都標為 EbtDouble，寬度要看 uniform 宣告的型別。
+        const bool wide=symbol->getType().getBasicType()==glslang::EbtDouble;
         for(int n=0;n<array.size();++n){const auto& c=array[n];switch(c.getType()){
-        case glslang::EbtFloat:out.push_back(std::bit_cast<std::uint32_t>(static_cast<float>(c.getDConst())));break;
-        case glslang::EbtDouble:out.push_back(std::bit_cast<std::uint64_t>(c.getDConst()));break;
+        case glslang::EbtFloat:
+        case glslang::EbtDouble:out.push_back(wide?std::bit_cast<std::uint64_t>(c.getDConst()):std::bit_cast<std::uint32_t>(static_cast<float>(c.getDConst())));break;
         case glslang::EbtInt:out.push_back(static_cast<std::uint32_t>(c.getIConst()));break;
         case glslang::EbtUint:out.push_back(c.getUConst());break;
         case glslang::EbtBool:out.push_back(c.getBConst()?1U:0U);break;

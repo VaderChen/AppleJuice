@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <atomic>
 #include <span>
 #include <chrono>
@@ -50,7 +51,13 @@ struct GraphicsResource:GraphicsObject {
     // 後端判斷「這個輸入是否可能被先前的 GPU 工作寫過」時，這類緩衝不必因為有 UAV 寫入就保守視為已寫。
     bool gpu_read_only{};
     std::uint64_t stream_cursor{},stream_vertices{};
+    // 每個後端資源唯一的序號：依資源身分快取的衍生值（描述元鏡像）以此核對，物件釋放後同一位址被重用也不會誤認。
+    bool host_tiles{}; // 由 graphics_tile_buffer 建立：對映變動時會換成另一個緩衝。
+    const std::uint64_t serial{next_serial()};
+    static std::uint64_t next_serial() noexcept {static std::atomic<std::uint64_t> value{};return value.fetch_add(1,std::memory_order_relaxed)+1;}
 };
+// 散落項目的寫入：第 i 筆資料（stride 位元組，4 的倍數）寫到緩衝的第 indices[i] 項。
+struct GraphicsScatter {std::shared_ptr<GraphicsResource> destination;std::span<const std::uint8_t> data;std::uint32_t stride{};};
 struct GraphicsIndirectCountMask {std::shared_ptr<GraphicsResource> arguments;std::uint32_t offset{},stride{},words{},maximum{};
     std::shared_ptr<GraphicsResource> count;std::uint32_t count_offset{},target_offset{};bool dispatch{};};
 struct GraphicsStreamElement {std::string semantic;std::uint32_t index{},first{},count{},slot{},stream{};};
@@ -76,7 +83,9 @@ struct GraphicsModernShader {std::string source,entry;std::vector<GraphicsBindin
     std::array<std::uint32_t,7> tess_slots{UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX};
     std::array<std::uint32_t,6> tess_info{};
     // mesh（階段 7）／amplification（階段 8；6 是串流輸出簽章物件）：{最大頂點數, 最大 primitive 數, 拓撲（1 線、2 三角形）, payload 位元組}。
-    std::array<std::uint32_t,4> mesh_info{};};
+    std::array<std::uint32_t,4> mesh_info{};
+    // 跨程序快取的鍵（未經快取時沒有）：原文與記錄相同的著色器可改讀共享記錄，不另留副本。
+    std::optional<std::array<std::uint8_t,32>> cache_key{};};
 enum GraphicsTessellationSlot:std::uint32_t {graphics_tess_params,graphics_tess_input,graphics_tess_output,graphics_tess_patch_output,graphics_tess_factor,graphics_tess_patch_input,graphics_tess_index};
 // domain：0 三角形、1 四邊形、2 等值線；spacing：0 integer、1 fractional_odd、2 fractional_even；winding：0 順時針、1 逆時針。
 enum GraphicsTessellationInfo:std::uint32_t {graphics_tess_domain,graphics_tess_spacing,graphics_tess_winding,graphics_tess_output_points,graphics_tess_point_mode,graphics_tess_input_points};
@@ -259,6 +268,15 @@ struct GraphicsDraw {
     // D3D11 為 false：draw 間 UAV 依序，有讀取或原子操作的像素 UAV 每個 draw 一個 render pass。
     bool explicit_uav_order{};
 };
+// 建立時已確定的管線狀態（D3D12 PSO）：供後端在第一次繪製之前於背景建立原生管線。格式為 DXGI 編號，0 表示沒有該附件。
+struct GraphicsPipelineWarm {
+    std::shared_ptr<GraphicsShader> vertex,pixel,amplification; // mesh 為真時 vertex 是 MS。
+    bool mesh{};
+    std::vector<GraphicsElement> layout;std::vector<std::uint8_t> blend;
+    std::array<std::uint32_t,8> targets{};
+    std::uint32_t depth{},samples{1},quality{},topology{4};
+    std::uint64_t serial{}; // GraphicsDraw::pipeline_serial
+};
 struct FixedGraphicsVertex {std::array<float,4> position,color,texcoord;std::array<float,4> secondary{};};
 struct FixedGraphicsDraw {
     std::span<const FixedGraphicsVertex> vertices;
@@ -309,6 +327,12 @@ public:
     // 保留緩衝的一塊磚（64 KiB）對映到「另一個保留緩衝仍對映著」的 heap 磚：真實的分塊對映讓兩者共用同一塊記憶體，程式據此把資料搬到
     // 新緩衝。後端若不以實際的磚對映承載這兩個緩衝（各有自己的儲存），就依命令順序把來源磚的內容複製到目的磚；以實際對映承載時不做事。
     virtual void graphics_tile_alias_copy(const std::shared_ptr<GraphicsResource>&,std::uint32_t,const std::shared_ptr<GraphicsResource>&,std::uint32_t){}
+    // 保留緩衝以堆積的宿主分頁承載：graphics_tile_buffer 以 bytes（宿主分頁對齊，可由多段分頁組成、與其他緩衝共用實體分頁）建立
+    // 寬度 width 的保留緩衝；對映變動時呼叫端重新組合並換成新緩衝，再以 graphics_tile_buffer_replaced 通知後端（與其他命令依提交順序）：
+    // 新緩衝的內容可能已被先前的命令寫入，舊緩衝要留到先前的命令全部完成。後端不支援此長度時 supported 為假。
+    virtual bool graphics_tile_pages_supported(std::uint64_t){return false;}
+    virtual std::shared_ptr<GraphicsResource> graphics_tile_buffer(std::shared_ptr<void>,std::span<std::uint8_t>,std::uint32_t){return nullptr;}
+    virtual void graphics_tile_buffer_replaced(const std::shared_ptr<GraphicsResource>&,const std::shared_ptr<GraphicsResource>&){}
     // 在途命令緩衝上限：每幀多次提交、由應用程式以 fence 控制幀數的 API（D3D12）可提高，CPU 不必每幾次提交就等 GPU。
     // 預設後端不限制；明確設定的環境變數優先。
     virtual void graphics_submission_depth(std::uint32_t){}
@@ -325,9 +349,13 @@ public:
         throw std::runtime_error("後端缺少靜態取樣器著色器變體");}
     // 背景準備著色器：已在快取、曾經失敗或後端不支援背景編譯時回 0（呼叫端照常同步建立）；否則啟動或沿用進行中的背景
     // 轉譯與編譯並回傳非零票號，呼叫端可讓客體執行緒等票號完成後重試，不在持鎖的服務內編譯。
+    // library：票號連原生程式庫編譯一併等完（D3D12 建立管線的語義）；短時間內大量建立時仍只等轉譯。
     virtual std::uint64_t graphics_shader_prefetch(std::uint32_t,std::span<const std::uint8_t>,
-                                                   const std::shared_ptr<SharedWake>& = {}){return 0;}
+                                                   const std::shared_ptr<SharedWake>& = {},bool library=false){(void)library;return 0;}
     virtual bool graphics_shader_ticket_ready(std::uint64_t){return true;}
+    // 排入管線預熱（可省略的最佳化，不影響結果與錯誤回報）；step 在編碼端加入新項目（可為空）並推進一步。
+    virtual void graphics_warm_pipeline(GraphicsPipelineWarm){}
+    virtual void graphics_warm_step(GraphicsPipelineWarm*){}
     // 由相容層自行產生的 MSL compute 核心（例如 DirectML 運算子）；bindings 的 slot 對應 GraphicsStage 陣列。
     virtual std::shared_ptr<GraphicsShader> graphics_compute_source(const GraphicsModernShader&){throw std::runtime_error("後端缺少 MSL compute 核心");}
     virtual std::shared_ptr<GraphicsSampler> graphics_sampler(std::span<const std::uint8_t>){throw std::runtime_error("後端缺少取樣器");}
@@ -344,6 +372,12 @@ public:
     virtual void graphics_write_no_overwrite(const GraphicsView& view,std::span<const std::uint8_t> data,std::uint32_t row,std::uint32_t image){graphics_write(view,data,row,image);}
     // 緩衝範圍寫入，呼叫端保證這個範圍尚未被任何已編碼的命令引用（暫存區每段只寫一次再綁定）：後端可直接寫入
     // 共享記憶體，不等待 GPU、不經 staging 複製（不切斷進行中的 render encoder）。
+    // 依命令順序寫入許多散落的小項目，各緩衝共用同一份索引；後端可合併成一次 GPU 工作，不必逐項排入複製命令。
+    virtual void graphics_write_scattered(std::span<const std::uint32_t> indices,std::span<const GraphicsScatter> targets){
+        for(const auto& target:targets)for(std::size_t i=0;i<indices.size();++i){
+            GraphicsView at{target.destination};at.first=indices[i]*target.stride;at.count=target.stride;
+            graphics_write(at,target.data.subspan(i*target.stride,target.stride),target.stride,target.stride);}
+    }
     virtual void graphics_write_unused(const GraphicsView& view,std::span<const std::uint8_t> data){graphics_write(view,data,static_cast<std::uint32_t>(data.size()),static_cast<std::uint32_t>(data.size()));}
     virtual void graphics_write_region(const GraphicsView&,std::span<const std::uint8_t>,std::uint32_t,std::uint32_t,std::array<std::uint32_t,6>){throw std::runtime_error("後端缺少區域資源寫入");}
     virtual std::vector<std::uint8_t> graphics_read(const GraphicsView&){throw std::runtime_error("後端缺少資源讀回");}

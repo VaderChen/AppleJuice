@@ -68,6 +68,7 @@ struct Reflection {
     explicit Reflection(std::span<const std::uint8_t> data){
         Reader container{data};
         if(container.u32(0)!=0x43425844 || container.u32(24)!=data.size())throw std::invalid_argument("DXBC reflection 容器不合法");
+        std::array<std::uint32_t,5> declared{};
         const auto count=container.u32(28);container.check(32,std::uint64_t{count}*4);
         if(count>64)throw std::invalid_argument("DXBC reflection 區塊過多");
         for(unsigned i=0;i<count;++i){
@@ -89,10 +90,21 @@ struct Reflection {
                     const auto token=chunk.u32(4*j),opcode=token&0x7ffU;
                     const auto length=opcode==53?chunk.u32(4ULL*j+4):(token>>24)&127U;
                     if(!length || length>words-j)throw std::invalid_argument("DXBC reflection 指令長度不合法");
+                    // 內建編譯器的 STAT 不含細分與幾何實例欄位：由宣告指令取得，區塊讀完後補進值為 0 的項目。
+                    if(opcode==0xce && length==2)declared[0]=chunk.u32(4ULL*j+4);
+                    else if(opcode==0x93)declared[1]=(token>>11)&63U;
+                    else if(opcode==0x97)declared[2]=(token>>11)&7U;
+                    else if(opcode==0x96)declared[3]=(token>>11)&7U;
+                    else if(opcode==0x95)declared[4]=(token>>11)&3U;
                     if(opcode==155 && length==4)threads={chunk.u32(4ULL*j+4),chunk.u32(4ULL*j+8),chunk.u32(4ULL*j+12)};
                     j+=length;
                 }
             }
+        }
+        if(!statistics.empty()){
+            // cGSInstanceCount、cControlPoints、HSOutputPrimitive、HSPartitioning、TessellatorDomain。
+            if(statistics.size()<32)statistics.resize(32);
+            for(unsigned i=0;i<declared.size();++i)if(!statistics[27+i])statistics[27+i]=declared[i];
         }
         if(linkage){
             std::erase_if(bindings,[](const auto& b){return b.name=="__x64_Linkage";});

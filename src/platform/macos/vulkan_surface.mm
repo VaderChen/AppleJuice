@@ -1,5 +1,6 @@
 #include "x64arm/native_vulkan.hpp"
 #include "gui_timing.hpp"
+#include "metal_texture_prelude.hpp"
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import "metal_hud.hpp"
@@ -124,11 +125,33 @@ NSString* inline_precise_helpers(NSString* source){
         [result rangeOfString:@"[[clang::optnone]]" options:NSLiteralSearch].location!=NSNotFound);
     return result;
 }
+// 診斷：與 D3D 著色器相同，X64ARM_METAL_DUMP_KEYS=* 與 X64ARM_METAL_DUMP_DIR=<目錄> 保存 MoltenVK 送來的原文（檔名含語言版本與內容雜湊），供離線比對編譯時間與產碼。
+void dump_vulkan_msl(NSString* source,MTLCompileOptions* options){
+    static const char* folder=[]()->const char*{const char* keys=std::getenv("X64ARM_METAL_DUMP_KEYS");return keys && std::string_view(keys)=="*"?std::getenv("X64ARM_METAL_DUMP_DIR"):nullptr;}();if(!folder || !*folder)return;
+    @autoreleasepool{
+        const char* text=source.UTF8String;if(!text)return;
+        const std::size_t size=std::strlen(text);std::uint64_t hash=UINT64_C(1469598103934665603);
+        for(std::size_t i=0;i<size;++i){hash^=static_cast<std::uint8_t>(text[i]);hash*=UINT64_C(1099511628211);}
+        long math=-1;if(@available(macOS 15.0,*))math=static_cast<long>(options.mathMode);
+        char name[96];std::snprintf(name,sizeof name,"/%lx-m%ld-i%d-%016llx.metal",static_cast<unsigned long>(options.languageVersion),math,options.preserveInvariance?1:0,static_cast<unsigned long long>(hash));
+        if(auto* out=std::fopen((std::string(folder)+name).c_str(),"wb")){std::fwrite(text,1,size,out);std::fclose(out);}
+    }
+}
 id<MTLLibrary> new_library_sync(id device,SEL selector,NSString* source,MTLCompileOptions* options,NSError** error){
-    return library_sync(device,selector,inline_precise_helpers(source),options,error);
+    dump_vulkan_msl(source,options);NSString* const text=inline_precise_helpers(source);
+    NSString* const prepared=metal_prelude_source(text,options);
+    if(prepared)if(id<MTLLibrary> library=library_sync(device,selector,prepared,options,nil)){metal_prelude_result(true,true);return library;}
+    id<MTLLibrary> library=library_sync(device,selector,text,options,error);if(prepared && library)metal_prelude_result(false,true);
+    return library;
 }
 void new_library_async(id device,SEL selector,NSString* source,MTLCompileOptions* options,MTLNewLibraryCompletionHandler handler){
-    library_async(device,selector,inline_precise_helpers(source),options,handler);
+    dump_vulkan_msl(source,options);NSString* const text=inline_precise_helpers(source);
+    NSString* const prepared=metal_prelude_source(text,options);
+    if(!prepared){library_async(device,selector,text,options,handler);return;}
+    library_async(device,selector,prepared,options,^(id<MTLLibrary> library,NSError* failure){
+        if(library){metal_prelude_result(true,true);handler(library,failure);return;}
+        library_async(device,selector,text,options,^(id<MTLLibrary> original,NSError* reason){if(original)metal_prelude_result(false,true);handler(original,reason);});
+    });
 }
 }
 void install_native_vulkan_shader_helpers(){

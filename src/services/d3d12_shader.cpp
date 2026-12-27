@@ -7,6 +7,7 @@
 #include "spirv_point_geometry.hpp"
 #include "spirv_geometry_stream.hpp"
 #include "spirv_buffer_bounds.hpp"
+#include "msl_mesh_outputs.hpp"
 #include "spirv_lane_shuffle.hpp"
 #include "d3d12_geometry_stream.hpp"
 #include <algorithm>
@@ -23,7 +24,6 @@
 #include <tuple>
 #include <type_traits>
 #include <regex>
-#include <mutex>
 
 namespace x64arm {
 // SM5.1 DXBC 與 DXIL（SM6）：vkd3d-shader 轉 SPIR-V，再由 SPIRV-Cross 產生 MSL。
@@ -45,6 +45,8 @@ unsigned classify(std::span<const std::uint8_t> bytes){
 }
 }
 bool graphics_modern_shader_required(std::span<const std::uint8_t> bytes){return classify(bytes)==1;}
+// 細分的三個階段也接受 SM5.0：HLSLcc 無法轉譯的 HS 改由此路徑處理（見 MetalGl::graphics_legacy_tessellation）。
+static bool modern_source(std::span<const std::uint8_t> bytes,bool tessellation){const auto kind=classify(bytes);return kind==1 || (tessellation && kind==2);}
 namespace {
 // MIN／MAX 縮減取樣器的著色器內模擬：Apple GPU 不支援取樣器縮減（MTLSamplerReductionMode 在 M4 以前被忽略），
 // D3D 的 MINIMUM_*／MAXIMUM_* 取樣器（Hi-Z 等 min/max 金字塔）因此改在 MSL 中以 2×2 texel 讀取取 min／max。
@@ -382,14 +384,19 @@ std::optional<spirv_cross::MSLConstexprSampler> constant_sampler(const GraphicsS
 }
 // io_layout：轉譯前的介面變數形狀 {輸出, location, 分量, 向量長度, patch}，供細分連結對齊（只有連結建立時需要）。
 // statics：根簽章的靜態取樣器；符合的離散取樣器改為常數取樣器（見 graphics_modern_shader 的 statics 版本）。
+// mesh 輸出改用執行緒私有暫存（見 msl_mesh_outputs.hpp）；X64ARM_D3D12_MESH_PRIVATE_OUTPUTS=0 關閉（對照用，關閉時不讀寫跨程序翻譯快取）。
+static bool d3d12_mesh_private_outputs_enabled(){
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_D3D12_MESH_PRIVATE_OUTPUTS");return !value || std::string_view(value)!="0";}();
+    return enabled;
+}
 static bool d3d12_buffer_bounds_enabled(){
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_D3D12_BUFFER_BOUNDS");return !value || std::string_view(value)!="0";}();
     return enabled;
 }
 static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::span<const std::uint8_t> bytes,bool point_capture=false,GraphicsGeometryStream* geometry=nullptr,const GraphicsModernTessellationLink* link=nullptr,
                                                     std::vector<std::array<std::uint32_t,5>>* io_layout=nullptr,std::span<const GraphicsStaticSampler> statics={}){
-    static std::mutex lock;const std::lock_guard guard(lock);
-    if(!graphics_modern_shader_required(bytes))throw std::invalid_argument("著色器不是 DXIL 或 SM5.1 DXBC");
+    // 每次轉譯使用獨立的 vkd3d／SPIRV-Cross 物件，不共用可變狀態，可由多條執行緒同時呼叫。
+    if(!modern_source(bytes,link || io_layout))throw std::invalid_argument("著色器不是 DXIL 或 SM5.1 DXBC");
     if(const char* directory=std::getenv("X64ARM_DUMP_DXBC");directory && *directory){
         // 與 SM4／5 相同的診斷開關：保存原始容器，供 d3d12_shader_corpus 離線重現轉譯（尚未支援的階段也保存）。
         static std::atomic<std::uint64_t> sequence{};
@@ -565,7 +572,8 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
     }
     // D3D12 緩衝 view 的範圍保證（讀取越界回 0、寫入與原子越界不生效）：長度取自緩衝大小表或描述元表的長度欄。
     // X64ARM_D3D12_BUFFER_BOUNDS=0 關閉（對照用；關閉時不讀寫跨程序翻譯快取）。
-    if(d3d12_buffer_bounds_enabled())words=spirv_buffer_bounds(words);
+    SpirvBufferBoundsStats bounds;
+    if(d3d12_buffer_bounds_enabled())words=spirv_buffer_bounds(words,&bounds);
     // WaveReadLaneAt 的固定鄰居樣式（TSR、群組內濾波）改成 SIMD 旋轉，不走任意索引的 simd_shuffle。
     words=spirv_lane_shuffle(words);
     spirv_cross::CompilerMSL compiler(std::move(words));
@@ -892,6 +900,8 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
     }
     msl.buffer_size_buffer_index=next_buffer;compiler.set_msl_options(msl);
     compiler.rename_entry_point("main","xlatMtlMain",model);result.source=compiler.compile();result.entry="xlatMtlMain";
+    msl_buffer_loads(result.source,bounds.groups); // 同一筆資料的緩衝讀取：整群在範圍內時以向量讀取（見 spirv_buffer_bounds.hpp）
+    if(stage==7 && d3d12_mesh_private_outputs_enabled())msl_mesh_private_outputs(result.source);
     if(stage==3 || stage==4 || tess_vertex){
         // 只保留實際出現在入口參數的內部緩衝；其餘槽位標為未使用。
         static const std::array<const char*,7> names{"spvIndirectParams","spvIn","spvOut","spvPatchOut","spvTessLevel","spvPatchIn","spvIndices"};
@@ -916,7 +926,7 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
 }
 namespace {
 // 跨程序快取的記錄格式（格式版本、MSL、入口、綁定、頂點輸入、執行緒群組大小）；欄位全部以小端 32 位元長度前綴。
-constexpr std::uint32_t modern_record_version=13; // 階段、輸入分量型別、細分槽位及網格資訊。
+constexpr std::uint32_t modern_record_version=14; // 階段、輸入分量型別、細分槽位及網格資訊。
 std::vector<std::uint8_t> encode_modern_shader(std::uint32_t stage,const GraphicsModernShader& shader,bool linked){
     std::vector<std::uint8_t> out;out.reserve(shader.source.size()+shader.bindings.size()*36+256);
     const auto put=[&](std::uint32_t value){const auto* bytes=reinterpret_cast<const std::uint8_t*>(&value);out.insert(out.end(),bytes,bytes+4);};
@@ -986,7 +996,7 @@ struct ModernSignatures {
     std::vector<Element> input,output,patch;
 };
 ModernSignatures modern_signatures(std::span<const std::uint8_t> bytes){
-    if(!graphics_modern_shader_required(bytes))throw std::invalid_argument("細分階段不是 DXIL 或 SM5.1 DXBC");
+    if(!modern_source(bytes,true))throw std::invalid_argument("細分階段不是 DXIL 或 DXBC");
     bool dxil=false;for(unsigned i=0;i<word(bytes,28);++i)if(word(bytes,word(bytes,32+4*i))==0x4c495844U)dxil=true;
     vkd3d_shader_scan_signature_info signatures{};signatures.type=VKD3D_SHADER_STRUCTURE_TYPE_SCAN_SIGNATURE_INFO;
     vkd3d_shader_compile_info info{};info.type=VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO;info.source={bytes.data(),bytes.size()};
@@ -1069,17 +1079,17 @@ GraphicsModernShader cached_modern_shader(std::uint32_t stage,std::span<const st
     const auto translate=[&]{return translate_modern_shader(stage,bytes,false,nullptr,link,nullptr,statics);};
     // 診斷設定改變原文或綁定，沿用未快取的轉譯流程，不能讀取或污染預設結果。
     static const bool defaults=!std::getenv("X64ARM_D3D12_SAMPLER_REDUCTION") && !std::getenv("X64ARM_D3D12_SAMPLER_REDUCTION_IMPLICIT")
-        && !std::getenv("X64ARM_D3D12_TYPED_BUFFER_ARRAYS") && !std::getenv("X64ARM_D3D12_TYPED_BUFFER_RANGES") && d3d12_buffer_bounds_enabled();
+        && !std::getenv("X64ARM_D3D12_TYPED_BUFFER_ARRAYS") && !std::getenv("X64ARM_D3D12_TYPED_BUFFER_RANGES") && d3d12_buffer_bounds_enabled() && d3d12_mesh_private_outputs_enabled();
     if(!detail::shader_memory_cache_enabled() || !defaults)return translate();
-    if(!graphics_modern_shader_required(bytes))throw std::invalid_argument("著色器不是 DXIL 或 SM5.1 DXBC");
+    if(!modern_source(bytes,link!=nullptr))throw std::invalid_argument("著色器不是 DXIL 或 SM5.1 DXBC");
     // 取樣器描述以有序的 (space, reg, desc) 全部位元組入鍵，結構不得含填充。
     static_assert(sizeof(GraphicsStaticSampler)==60 && std::has_unique_object_representations_v<GraphicsStaticSampler>);
     const auto key=link?tessellation_key(stage,bytes,*link):detail::shader_cache_key(stage,bytes,std::as_bytes(statics));
     if(const auto cached=detail::shader_memory_cache_find(key))
-        if(auto shader=decode_modern_shader(stage,*cached,link!=nullptr))return std::move(*shader);
+        if(auto shader=decode_modern_shader(stage,*cached,link!=nullptr)){shader->cache_key=key;return std::move(*shader);}
     auto result=translate();
     detail::shader_memory_cache_store(key,encode_modern_shader(stage,result,link!=nullptr));
-    return result;
+    result.cache_key=key;return result;
 }
 }
 GraphicsModernShader graphics_modern_tessellation_stage(std::uint32_t stage,std::span<const std::uint8_t> bytes,const GraphicsModernTessellationLink& link){

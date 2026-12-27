@@ -1,5 +1,6 @@
 #include "process_exit_trace.hpp"
 #include "foreground_share.hpp"
+#include "host_policy.hpp"
 #include "../platform/macos/metal_gpu_pace.hpp"
 #include "dwm_thumbnails.hpp"
 #include "visible_processors.hpp"
@@ -37,6 +38,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -117,6 +119,8 @@ struct ProcessRecord {
         // 核心驅動：kernel_modules_published 為 1 表示這個程序會發布 kernel_drivers_active（目前有沒有執行中的核心驅動，
         // 有才需要經遠端請求取得它的核心模組）；舊版引擎的紀錄兩者皆為 0，列舉核心模組時照舊向該程序查詢。
         std::uint32_t kernel_modules_published{}, kernel_drivers_active{};
+        // 1：背景預先備妥、尚未指派給執行緒的紀錄（thread_record_pool.inc），查找時視為不存在。
+        std::uint32_t reserved{};
     };
     static_assert(sizeof(Header) <= 4096);
     int descriptor{-1};
@@ -155,7 +159,7 @@ struct ProcessRecord {
         return record;
     }
     static std::shared_ptr<ProcessRecord> open(const std::string &session, std::uint32_t pid, bool create,
-                                              std::uint32_t thread_id=0,std::uint32_t public_thread_id=0) {
+                                              std::uint32_t thread_id=0,std::uint32_t public_thread_id=0,bool reserve=false) {
         const auto status = process_identity::query(pid);
         if (status.error || status.exited || !status.identity)
             return {};
@@ -180,6 +184,7 @@ struct ProcessRecord {
             header.birth = birth;
             header.thread_id=thread_id;header.object_kind=thread_id?2U:0U;
             header.public_thread_id=thread_id?(public_thread_id?public_thread_id:thread_id==1?pid:thread_id):0U;
+            header.reserved=reserve?1U:0U;
             if (::ftruncate(descriptor, 4096) || ::pwrite(descriptor, &header, sizeof(header), 0) != sizeof(header)) {
                 ::close(descriptor);
                 (void)::unlink(path.c_str());
@@ -190,8 +195,12 @@ struct ProcessRecord {
         record->path = path;
         if (record->data->pid != pid || record->data->birth != birth || record->data->thread_id!=thread_id)
             throw HostCallFault("程序身分紀錄與宿主不符");
+        if (!create && record->reserved())
+            return {};
         return record;
     }
+    bool reserved() const { return std::atomic_ref(data->reserved).load(std::memory_order_acquire) != 0; }
+    void activate() { std::atomic_ref(data->reserved).store(0, std::memory_order_release); }
     std::uint32_t thread_identifier()const{return data->object_kind==2?data->public_thread_id:data->thread_id;}
     void publish_identifier(const std::string& session){
         if(!data->object_kind || thread_identifier()<0x80000000U)return;
@@ -208,7 +217,7 @@ struct ProcessRecord {
         const auto path=session+"/thread-id-"+std::to_string(identifier);
         const auto descriptor=::open(path.c_str(),O_RDWR|O_CLOEXEC|O_NOFOLLOW);if(descriptor<0)return {};
         auto record=inherit(descriptor);
-        if(!record->data->object_kind || record->thread_identifier()!=identifier || !process_identity::query(record->data->pid).live({record->data->pid,record->data->birth}))return {};
+        if(!record->data->object_kind || record->reserved() || record->thread_identifier()!=identifier || !process_identity::query(record->data->pid).live({record->data->pid,record->data->birth}))return {};
         return record;
     }
     static std::uint32_t allocate_thread_identifier(const std::string& session){
@@ -234,6 +243,7 @@ struct ProcessRecord {
         std::atomic_ref(data->exited).store(1, std::memory_order_release);
     }
 };
+#include "thread_record_pool.inc"
 std::weak_ptr<ProcessRecord> local_process_record;
 std::map<std::uint32_t,std::weak_ptr<ProcessRecord>> local_thread_records;
 #endif
@@ -712,6 +722,9 @@ struct ProcessState {
     std::map<std::uint64_t, Handle> handles;
     std::shared_ptr<ProcessRecord> record;
     std::map<std::uint32_t,std::shared_ptr<ProcessRecord>> thread_records;
+    ThreadRecordPool thread_pool;
+    // 已取用識別碼、尚未登錄（configure_thread_record）的預備紀錄。
+    std::pair<std::uint32_t,ThreadRecordPool::Entry> prepared_thread;
     std::vector<std::shared_ptr<Child>> children;
     struct Creation {
         std::shared_ptr<Child> child;
@@ -731,7 +744,7 @@ struct ProcessState {
     int snapshot_descriptor{-1};
     std::string snapshot_path;
     bool snapshot_attempted{};
-    std::chrono::steady_clock::time_point snapshot_next{};
+    std::chrono::steady_clock::time_point snapshot_next{},snapshot_cycles_next{};
     ~ProcessState() {
         if (snapshot_page)
             ::munmap(snapshot_page, detail::ProcessSnapshotHeader::page_size);
@@ -1054,6 +1067,26 @@ void WindowsServices::publish_kmt_adapter_presence(bool active){
     (void)active;
 #endif
 }
+#if !defined(_WIN32)
+namespace {
+// 已結束且沒有客體 handle 的執行緒不再需要身分紀錄（描述元、共用頁與兩個目錄項目）；其他程序已持有的參照各自保留。
+// 之後若又需要（例如仍有等待中的操作），configure_thread_record 會依執行緒狀態重新建立。
+// 初始執行緒的紀錄保留到程序結束：父程序的主執行緒 handle 可能到使用時才以編號 1 查找。
+template<class Threads,class Handles>
+void release_exited_thread_records(ProcessState& state,const Threads& threads,const Handles& handles,std::uint64_t configuring){
+    if(state.thread_records.size()<16)return;
+    std::set<std::uint64_t> held{1,configuring};
+    for(const auto& [handle,owner]:handles){(void)handle;held.insert(owner.first);}
+    for(auto it=state.thread_records.begin();it!=state.thread_records.end();){
+        const auto thread=threads.find(it->first);
+        if(thread==threads.end() || thread->second.status!=ThreadStatus::Exited || held.contains(it->first)){++it;continue;}
+        local_thread_records.erase(it->first);
+        state.thread_pool.retire(std::move(it->second));
+        it=state.thread_records.erase(it);
+    }
+}
+}
+#endif
 void WindowsServices::configure_thread_record(std::uint64_t id){
 #if !defined(_WIN32)
     if(!processes_ || !processes_->record || !threads_.items.contains(id) || processes_->thread_records.contains(static_cast<std::uint32_t>(id)))return;
@@ -1061,19 +1094,29 @@ void WindowsServices::configure_thread_record(std::uint64_t id){
     auto& thread=threads_.items.at(id);auto security=thread.security_descriptor;
     if(id==1){SharedEventLock lock(processes_->record->descriptor);security=shared_object_security(processes_->record->descriptor,true);}
     if(security.empty())security=synchronization_descriptor(GuestMemory{},0).bytes;
-    auto record=ProcessRecord::open(mapping_session(),process_id(),true,static_cast<std::uint32_t>(id),thread_identifier(id));
-    if(!record)throw HostCallFault("無法建立共用執行緒身分紀錄");
-    record->owner=true;
-    {SharedEventLock lock(record->descriptor);if(shared_object_security(record->descriptor,true).empty())set_shared_object_security(record->descriptor,security,true);}
-    record->publish_identifier(mapping_session());if(thread.status==ThreadStatus::Exited)record->finish(thread.exit_code);
+    std::shared_ptr<ProcessRecord> record;
+    if(auto prepared=std::exchange(processes_->prepared_thread,{});prepared.second.record && prepared.first==id && prepared.second.record->thread_identifier()==thread_identifier(id)){
+        record=std::move(prepared.second.record);
+        if(prepared.second.security!=security){SharedEventLock lock(record->descriptor);set_shared_object_security(record->descriptor,security,true);}
+        record->activate();
+    }else{
+        record=ProcessRecord::open(mapping_session(),process_id(),true,static_cast<std::uint32_t>(id),thread_identifier(id));
+        if(!record)throw HostCallFault("無法建立共用執行緒身分紀錄");
+        record->owner=true;
+        {SharedEventLock lock(record->descriptor);if(shared_object_security(record->descriptor,true).empty())set_shared_object_security(record->descriptor,security,true);}
+        record->publish_identifier(mapping_session());
+    }
+    if(thread.status==ThreadStatus::Exited)record->finish(thread.exit_code);
     processes_->thread_records.emplace(static_cast<std::uint32_t>(id),record);local_thread_records[static_cast<std::uint32_t>(id)]=record;
+    release_exited_thread_records(*processes_,threads_.items,runtime_.process_thread_handles,id);
+    if(id>1)processes_->thread_pool.refill(mapping_session(),process_id(),static_cast<std::uint32_t>(id)+1,security);
 #else
     (void)id;
 #endif
 }
 void WindowsServices::discard_thread_record(std::uint64_t id){
 #if !defined(_WIN32)
-    if(processes_)processes_->thread_records.erase(static_cast<std::uint32_t>(id));
+    if(processes_){processes_->thread_records.erase(static_cast<std::uint32_t>(id));processes_->prepared_thread={};}
     local_thread_records.erase(static_cast<std::uint32_t>(id));
 #else
     (void)id;
@@ -1081,7 +1124,15 @@ void WindowsServices::discard_thread_record(std::uint64_t id){
 }
 std::uint32_t WindowsServices::allocate_thread_identifier(std::uint64_t id){
 #if !defined(_WIN32)
-    if(processes_ && processes_->record)return ProcessRecord::allocate_thread_identifier(mapping_session());
+    if(processes_ && processes_->record){
+        processes_->prepared_thread={};
+        if(id<=UINT32_MAX)if(auto entry=processes_->thread_pool.take(static_cast<std::uint32_t>(id));entry.record){
+            const auto identifier=entry.record->thread_identifier();
+            processes_->prepared_thread={static_cast<std::uint32_t>(id),std::move(entry)};
+            return identifier;
+        }
+        return ProcessRecord::allocate_thread_identifier(mapping_session());
+    }
 #endif
     return static_cast<std::uint32_t>(id);
 }
@@ -1463,7 +1514,7 @@ void WindowsServices::poll_foreground_share() {
 std::uint32_t WindowsServices::process_parent_id() const { return processes_ ? processes_->parent : 0; }
 std::vector<ProcessSnapshot::Thread> WindowsServices::local_thread_snapshot() {
     std::vector<ProcessSnapshot::Thread> entries;
-    for (const auto &[id, thread] : threads_.items) {
+    for (const auto &[id, thread] : live_items()) {
         if (thread.status == ThreadStatus::Exited)
             continue;
         std::array<std::uint64_t, 5> values{0, 0, 0, 0, id};
@@ -1869,21 +1920,28 @@ std::uint32_t WindowsServices::process_image_path(GuestMemory &memory, std::uint
     return 50;
 #endif
 }
-std::uint32_t WindowsServices::local_process_accounting(std::array<std::uint64_t, 5> &values) const {
-    const auto cpu = runtime_.host_clock ? host_process_cpu_time()
-                                         : std::optional<ProcessCpuTime>{ProcessCpuTime{runtime_.clock_ticks, 0}};
+namespace {
+template <class Runtime>
+std::uint32_t process_accounting(const Runtime &runtime, std::uint64_t cycles, std::array<std::uint64_t, 5> &values) {
+    const auto cpu = runtime.host_clock ? host_process_cpu_time()
+                                        : std::optional<ProcessCpuTime>{ProcessCpuTime{runtime.clock_ticks, 0}};
     if (!cpu)
         return 50;
-    const auto kernel_start = runtime_.host_clock ? runtime_.process_start_kernel : 0,
-               user_start = runtime_.host_clock ? runtime_.process_start_user : 0;
+    const auto kernel_start = runtime.host_clock ? runtime.process_start_kernel : 0,
+               user_start = runtime.host_clock ? runtime.process_start_user : 0;
+    values = {runtime.process_creation_time, 0, cpu->kernel >= kernel_start ? cpu->kernel - kernel_start : 0,
+              cpu->user >= user_start ? cpu->user - user_start : 0, cycles};
+    return 0;
+}
+}
+std::uint32_t WindowsServices::local_process_accounting(std::array<std::uint64_t, 5> &values) const {
+    // 程序的累計週期數包含已結束的執行緒，須走訪整張表。
     std::uint64_t cycles = 0;
     for (const auto &[id, thread] : threads_.items) {
         (void)id;
         cycles += thread.cycles;
     }
-    values = {runtime_.process_creation_time, 0, cpu->kernel >= kernel_start ? cpu->kernel - kernel_start : 0,
-              cpu->user >= user_start ? cpu->user - user_start : 0, cycles};
-    return 0;
+    return process_accounting(runtime_, cycles, values);
 }
 void WindowsServices::report_process_accounting() {
     publish_process_information();
@@ -2027,8 +2085,13 @@ void WindowsServices::publish_process_information() {
             for (const auto value : {thread.id, thread.owner, thread.priority})
                 for (unsigned shift = 0; shift < 32; shift += 8)
                     thread_bytes.push_back(static_cast<std::uint8_t>(value >> shift));
-        if (local_process_accounting(accounting))
+        // 週期數要走訪建立過的全部執行緒，只在定期間隔重算；因執行緒建立／結束而提前發布時沿用上次的值。
+        const auto now = std::chrono::steady_clock::now();
+        const bool refresh = now >= state.snapshot_cycles_next;
+        if (refresh ? local_process_accounting(accounting) : process_accounting(runtime_, page->accounting[4], accounting))
             accounting = {};
+        if (refresh)
+            state.snapshot_cycles_next = now + std::chrono::milliseconds(50);
         handles = local_process_handle_count();
         active = active_thread_count();
         valid = name_bytes.size() >= 2 && name_bytes.size() <= 520 &&
@@ -2402,7 +2465,8 @@ std::uint32_t WindowsServices::local_process_handle_count() const {
 #endif
     return static_cast<std::uint32_t>(std::min<std::size_t>(count-wait_completion_targets_.size(), UINT32_MAX));
 }
-std::vector<std::uint64_t> WindowsServices::local_process_handles() const {
+// wait_objects 為 false 時不含等待物件表的 handle（同時也在其他表的仍列出）。
+std::vector<std::uint64_t> WindowsServices::local_process_handles(bool wait_objects) const {
     std::vector<std::uint64_t> result;
     const auto append = [&](const auto &entries) {
         for (const auto &[handle, item] : entries) {
@@ -2416,7 +2480,8 @@ std::vector<std::uint64_t> WindowsServices::local_process_handles() const {
     append_transaction_handles(result);
     append_job_handles(result);
     append_mapping_handles(result);
-    append(runtime_.wait_objects);
+    if (wait_objects)
+        append(runtime_.wait_objects);
     append(runtime_.object_directories);
     append(runtime_.completion_ports);
     append(wait_completion_handles_);
@@ -4022,7 +4087,7 @@ std::uint32_t WindowsServices::local_process_priority_operation(std::uint32_t op
                          : priority == 0x8000           ? QOS_CLASS_USER_INITIATED
                                                         : QOS_CLASS_DEFAULT;
         HostExecutionScope probe;
-        const auto policy=qos==QOS_CLASS_BACKGROUND?ExecutionPolicy::Efficient:
+        const auto policy=qos==QOS_CLASS_BACKGROUND?detail::eased_execution_policy():
             qos==QOS_CLASS_UTILITY?ExecutionPolicy::Utility:
             qos==QOS_CLASS_USER_INTERACTIVE?ExecutionPolicy::Interactive:
             qos==QOS_CLASS_USER_INITIATED?ExecutionPolicy::Responsive:ExecutionPolicy::Automatic;

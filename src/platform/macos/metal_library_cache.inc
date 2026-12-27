@@ -11,10 +11,65 @@
 // X64ARM_METAL_HLSLCC_MATH=safe 只把 D3D11 路徑恢復 safe（對照用）。
 // X64ARM_METAL_SHADER_MATH 覆寫全部路徑：safe、fastfunc（safe＋快速超越函式）、relaxed。
 inline bool metal_hlslcc_relaxed() noexcept {static const bool enabled=[] {const auto* value=std::getenv("X64ARM_METAL_HLSLCC_MATH");return !value || std::string_view(value)!="safe";}();return enabled;}
+// 產生的 MSL 以 3.1 為上限（SPIRV-Cross 的 set_msl_version 與 HLSLcc），編譯時也明確指定同一版本。不指定就使用系統最新版本，
+// 而新版標準庫的貼圖型別樣板在每份著色器都要重新具現化，編譯時間是 3.1 的數倍，
+// 輸出的 GPU 指令則相同。X64ARM_METAL_LANGUAGE=default 改用系統預設（對照用）。
+inline void metal_use_shader_language(MTLCompileOptions* options) noexcept {
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_METAL_LANGUAGE");return !value || std::string_view(value)!="default";}();
+    if(@available(macOS 14.0,*))if(enabled)options.languageVersion=MTLLanguageVersion3_1;
+}
+// 用到較新語法而無法以 3.1 編譯的原文，改以系統預設版本再試一次；不是因此失敗時回傳 nil。
+inline MTLCompileOptions* metal_newer_language_options(MTLCompileOptions* options){
+    if(@available(macOS 14.0,*)){
+        const auto latest=[MTLCompileOptions new].languageVersion;
+        if(options && options.languageVersion==MTLLanguageVersion3_1 && latest>MTLLanguageVersion3_1){
+            MTLCompileOptions* copy=[options copy];copy.languageVersion=latest;return copy;
+        }
+    }
+    return nil;
+}
+inline void metal_library_compiled(NSString* source,std::uint64_t start,bool built);
+inline id<MTLLibrary> metal_new_library(id<MTLDevice> device,NSString* source,MTLCompileOptions* options,NSError** error){
+    const auto start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    NSString* prepared=metal_prelude_source(source,options);
+    if(prepared)if(id<MTLLibrary> library=[device newLibraryWithSource:prepared options:options error:nil]){metal_prelude_result(true,true);metal_library_compiled(source,start,true);return library;}
+    if(id<MTLLibrary> library=[device newLibraryWithSource:source options:options error:error]){if(prepared)metal_prelude_result(false,true);metal_library_compiled(source,start,true);return library;}
+    auto* newer=metal_newer_language_options(options);
+    return newer?[device newLibraryWithSource:source options:newer error:error]:nil;
+}
+// X64ARM_TRACE_METAL_LIBRARY=<毫秒>：列出達到門檻的程式庫編譯（送出到完成的時間、原文長度與摘要）。命中系統快取約 0.1 ms，數十毫秒以上是重新編譯。
+inline double metal_library_trace_limit() noexcept {static const double limit=[] {const auto* value=std::getenv("X64ARM_TRACE_METAL_LIBRARY");return value?std::atof(value):-1.0;}();return limit;}
+inline void metal_library_compiled(NSString* source,std::uint64_t start,bool built){
+    const double ms=double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start)/1e6;if(metal_library_trace_limit()<0 || ms<metal_library_trace_limit())return;
+    const char* text=source.UTF8String;const std::size_t size=text?std::strlen(text):0;
+    std::uint64_t hash=UINT64_C(1469598103934665603);for(std::size_t i=0;i<size;++i){hash^=static_cast<std::uint8_t>(text[i]);hash*=UINT64_C(1099511628211);}
+    std::fprintf(stderr,"[metal_library] ms=%.1f bytes=%zu hash=%016llx urgent=%d built=%d end_unix_us=%lld\n",ms,size,static_cast<unsigned long long>(hash),
+        [source hasSuffix:@"// urgent\n"]?1:0,built?1:0,static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count()));
+}
+inline void metal_new_library_async(id<MTLDevice> device,NSString* source,MTLCompileOptions* options,void(^completed)(id<MTLLibrary>,NSError*)){
+    void(^handler)(id<MTLLibrary>,NSError*)=completed;
+    if(metal_library_trace_limit()>=0){
+        const auto start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        handler=^(id<MTLLibrary> library,NSError* failure){metal_library_compiled(source,start,library!=nil);completed(library,failure);};
+    }
+    NSString* prepared=metal_prelude_source(source,options);
+    void(^original)(void)=^{
+        [device newLibraryWithSource:source options:options completionHandler:^(id<MTLLibrary> library,NSError* failure){
+            if(prepared && library)metal_prelude_result(false,true);
+            auto* newer=library?nil:metal_newer_language_options(options);
+            if(!newer){handler(library,failure);return;}
+            [device newLibraryWithSource:source options:newer completionHandler:handler];
+        }];
+    };
+    if(!prepared){original();return;}
+    [device newLibraryWithSource:prepared options:options completionHandler:^(id<MTLLibrary> library,NSError* failure){
+        if(library){metal_prelude_result(true,true);handler(library,failure);}else original();
+    }];
+}
 inline MTLCompileOptions* metal_d3d_compile_options(bool modern=false){
     static const int forced=[] {const auto* text=std::getenv("X64ARM_METAL_SHADER_MATH");if(!text)return -1;const std::string_view value(text);return value=="relaxed"?2:value=="fastfunc"?1:0;}();
     const int mode=forced>=0?forced:modern?2:0;
-    auto options=[MTLCompileOptions new];
+    auto options=[MTLCompileOptions new];metal_use_shader_language(options);
     if(@available(macOS 15.0,*)){
         if(mode){options.mathMode=mode==2?MTLMathModeRelaxed:MTLMathModeSafe;options.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsFast;return options;}
     }
@@ -159,5 +214,5 @@ id<MTLLibrary> metal_library_with_source(id<MTLDevice> device,std::string_view s
     if(identity)*identity=request;
     if(auto library=metal_library_cached(device,request))return library;
     metal_library_capture(request,source);
-    return [device newLibraryWithSource:[[NSString alloc] initWithBytes:source.data() length:source.size() encoding:NSUTF8StringEncoding] options:options error:error];
+    return metal_new_library(device,[[NSString alloc] initWithBytes:source.data() length:source.size() encoding:NSUTF8StringEncoding],options,error);
 }

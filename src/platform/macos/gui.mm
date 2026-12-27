@@ -1523,6 +1523,9 @@ NSImage* native_gui_icon_image(const GuiIcon& icon){
 namespace {
 // 自動化輸出（快照 PNG 與附帶狀態）先寫暫存檔再 rename：讀取端只看到完整檔案，但不經 atomically:YES 的 fsync。
 // 這些寫入在協調者的主執行緒上，外接磁碟一次 fsync 可達 100 ms 以上，會讓被量測的程式出現停頓。
+bool automation_environment(){
+    static const bool enabled=std::getenv("X64ARM_GUI_AUTOMATION") || std::getenv("X64ARM_GUI_AUTOMATION_FD");return enabled;
+}
 bool write_automation_file(NSData* data,NSString* path){
     if(!data || !path)return false;
     NSString* temporary=[path stringByAppendingString:@".tmp"];
@@ -1541,8 +1544,11 @@ void post_gui_wake_event() noexcept {
 }
 NSWindowStyleMask native_window_style(const GuiWindow& model) {
     const auto inset=gui_frame_insets(model);
-    if((model.frame_insets && !inset.left && !inset.top && !inset.right && !inset.bottom) || ((model.style&0x80000000U) && (model.style&0xc00000U)!=0xc00000U && !model.dialog))return NSWindowStyleMaskBorderless;
-    return NSWindowStyleMaskTitled|((model.style&0x80000U)?NSWindowStyleMaskClosable:0)|((model.style&0x20000U)?NSWindowStyleMaskMiniaturizable:0)|((model.style&0x40000U)?NSWindowStyleMaskResizable:0);
+    // AppKit 只把含 Miniaturizable 的視窗收進 Dock，無邊框視窗也一樣。Windows 的 ShowWindow(SW_MINIMIZE) 不要求 WS_MINIMIZEBOX，
+    // 因此已最小化的視窗一律帶上這個樣式；無邊框視窗沒有按鈕，不影響外觀。
+    const NSWindowStyleMask minimizable=(model.style&0x20000U) || model.show_command==2?NSWindowStyleMaskMiniaturizable:0;
+    if((model.frame_insets && !inset.left && !inset.top && !inset.right && !inset.bottom) || ((model.style&0x80000000U) && (model.style&0xc00000U)!=0xc00000U && !model.dialog))return NSWindowStyleMaskBorderless|minimizable;
+    return NSWindowStyleMaskTitled|((model.style&0x80000U)?NSWindowStyleMaskClosable:0)|minimizable|((model.style&0x40000U)?NSWindowStyleMaskResizable:0);
 }
 NSRect native_child_rect(const GuiWindow& model,bool client_view) {
     const auto inset=gui_frame_insets(model);const auto outer=gui_outer_size(model);
@@ -1593,7 +1599,10 @@ void apply_window_region(Window& w){
     if(w.native){w.native.opaque=NO;w.native.backgroundColor=NSColor.clearColor;[w.native invalidateShadow];}
 }
 void sync_native_frame(Window& w){
-    if(!w.native || w.model.parent==gui_message_parent)return;const BOOL updating=w.delegate.updating;w.delegate.updating=YES;const auto menu_height=w.model.menu?20U:0U;
+    if(!w.native || w.model.parent==gui_message_parent)return;
+    // 最小化時的模型大小是 Windows 圖示標題列（SM_CXMINIMIZED×SM_CYMINIMIZED）。原生視窗收在 Dock，保留原本的大小與內容，還原時再套用。
+    if(w.model.show_command==2)return;
+    const BOOL updating=w.delegate.updating;w.delegate.updating=YES;const auto menu_height=w.model.menu?20U:0U;
     if(menu_height && !w.menu_container){
         w.menu_container=[[X64ArmMenuContainer alloc] initWithFrame:NSMakeRect(0,0,w.model.width,w.model.height+20)];
         w.menu_bar=[[X64ArmMenuBar alloc] initWithFrame:NSMakeRect(0,0,w.model.width,20)];w.menu_bar.autoresizingMask=NSViewWidthSizable;
@@ -2498,20 +2507,22 @@ public:
     }
     // 不在使用中的 macOS 桌面、應用程式已隱藏，或在目前桌面連續 1 秒被其他視窗完全蓋住。macOS 其他程式的視窗不在客體桌面，
     // 客體無從由視窗位置得知自己被蓋住，因此由宿主回報；切換視窗的短暫遮蔽不回報，露出任何一部分即立即恢復。
-    // 等待揭露或完全透明的視窗本來就不呈現，仍需要新影格，不在此列。自動化測試在隱藏桌面執行，仍須持續繪製，不回報。
+    // 等待揭露或完全透明的視窗本來就不呈現，仍需要新影格，不在此列。自動化測試在隱藏桌面執行，只回報不在使用中的桌面，
+    // 供其他程序判斷自己沒有被它蓋住；自動化程序本身仍視為可見並持續繪製（見 renders_while_hidden）。
     std::optional<std::vector<std::uint64_t>> cloaked_windows() override {
-        if(!visibility_changed_ || automation_)return std::nullopt;
+        if(!visibility_changed_)return std::nullopt;
         bool pending=false;std::vector<std::uint64_t> result;const auto now=std::chrono::steady_clock::now();
         @autoreleasepool {for(auto& [handle,w]:windows_){
             if(!w.native || w.alias || !w.model.visible || w.native.miniaturized || (w.native.occlusionState&NSWindowOcclusionStateVisible)){w.covered_since={};continue;}
             if(NSApp.hidden || (w.native.visible && !w.native.isOnActiveSpace)){result.push_back(handle);continue;}
             if(!w.native.visible || w.reveal_held || w.native.alphaValue<=0){w.covered_since={};pending|=w.reveal_held;continue;}
             if(w.covered_since==std::chrono::steady_clock::time_point{})w.covered_since=now;
-            if(now-w.covered_since>=std::chrono::seconds(1))result.push_back(handle);else pending=true;
+            if(now-w.covered_since<std::chrono::seconds(1))pending=true;else if(!automation_)result.push_back(handle);
         }}
         visibility_changed_=pending;
         return result;
     }
+    bool renders_while_hidden() const override {return automation_environment();}
     void show_inactive(std::uint64_t handle) override {show_inactive_=true;show(handle,true);show_inactive_=false;}
     void set_input_transparent(std::uint64_t handle,bool transparent) override {
         @autoreleasepool {const auto found=windows_.find(handle);if(found==windows_.end() || found->second.alias || !found->second.native)return;
@@ -2661,7 +2672,7 @@ public:
             // 原生視窗已不在畫面上、沒有掛在父視窗下也沒有縮到 Dock 時沒有可改的狀態。照做 orderOut 會讓 AppKit 在下一輪 run loop
             // 重新排版並提交圖層，層級與診斷快照也跟著重做。
             if(!visible && unchanged && (w.native?!w.native.visible && !w.native.miniaturized && !w.native.parentWindow:w.view.hidden && (!w.mdi_frame || w.mdi_frame.hidden)))return;
-            levels_dirty_=true;
+            levels_dirty_=true;visibility_changed_|=visible;
             if(x64arm::gui_geometry_trace_enabled() && w.native)std::fprintf(stderr,"[gui-geometry] pid=%d hwnd=%llx op=show visible=%d native_visible=%d key=%d owner=%llx style=%x ex_style=%x\n",::getpid(),
                 static_cast<unsigned long long>(handle),visible?1:0,w.native.visible?1:0,w.native.keyWindow?1:0,static_cast<unsigned long long>(w.model.owner),w.model.style,w.model.ex_style);
             if(w.native){w.delegate.updating=YES;if(visible){
@@ -3714,6 +3725,7 @@ public:
     bool hold_reveal(std::uint64_t handle,bool hold) override {return real("hold_reveal").hold_reveal(handle,hold);}
     void set_input_transparent(std::uint64_t handle,bool transparent) override {real("set_input_transparent").set_input_transparent(handle,transparent);}
     std::optional<std::vector<std::uint64_t>> cloaked_windows() override {return real_?real_->cloaked_windows():std::nullopt;}
+    bool renders_while_hidden() const override {return automation_environment();}
     void show_inactive(std::uint64_t handle) override {real("show_inactive").show_inactive(handle);}
     bool set_region(std::uint64_t handle,const std::optional<GuiRegion>& region) override {return real("set_region").set_region(handle,region);}
     void present(std::uint64_t handle,const GuiWindow& window) override {real("present").present(handle,window);}

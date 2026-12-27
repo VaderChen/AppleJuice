@@ -275,7 +275,7 @@
 #include <unordered_map>
 
 #include <shared_mutex>
-extern "C" {void* objc_autoreleasePoolPush(void);void objc_autoreleasePoolPop(void*);} // Objective-C 執行階段的公開入口。
+#include "autorelease_scope.hpp"
 namespace x64arm::detail {void peek_idle_invalidate() noexcept;}
 namespace x64arm::detail {std::atomic<bool>& d3d11_stream_full_request() noexcept;} // d3d11_command_stream.inc
 // 定義於 windows_rtti.cpp：RTTI 轉型的純計算版（worker 與協調者本地路徑共用）。
@@ -6687,7 +6687,7 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
         threads_.current=key;last_error_=entry_error;
         entry_runtime_profile::Scope duration(entry_runtime_profile::Kind::Service,state.rip.value,descriptor.symbol);
         // worker 就地呼叫時宿主執行緒沒有自動釋放池，Metal 後端的暫時物件要在返回前釋放。
-        struct ReleasePool {void* token=::pthread_main_np()?nullptr:objc_autoreleasePoolPush();~ReleasePool(){if(token)objc_autoreleasePoolPop(token);}} release_pool;
+        detail::AutoreleaseScope release_pool;
         // PSO 的著色器尚未翻譯完成時（已交給背景佇列）交回完整路徑停駐呼叫者，不在持獨占映射鎖時同步翻譯。
         struct LocalCall {~LocalCall(){d3d12_local_call_flag()=false;}} local_call;d3d12_local_call_flag()=true;
         std::optional<std::uint32_t> result;
@@ -7010,6 +7010,8 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
                 if(arg(1))try{memory.check(GuestAddress{arg(1)},4,Access::Write);}catch(...){return refuse_event(9);}
                 previous=found->second.signaled();
             }
+            // 與完整路徑相同：前一次設定還沒被等待者取走時先解析，兩次設定各放行一次。
+            if(waiters && !shared && !found->second.manual_reset && found->second.signaled())(void)resolve_thread_waits(memory,ThreadWakeScope::Objects);
             found->second.set_signal(symbol=="SetEvent");value=1;
             if(nt_event){if(arg(1))memory.store(GuestAddress{arg(1)},32,previous?1U:0U);value=0;thread->second.last_native_status=0;}
             trace_event_operation(symbol=="SetEvent"?'S':'R',arg(0),key,memory.load(GuestAddress{state.reg(Gpr::Rsp)},pointer_bits));

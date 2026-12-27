@@ -75,7 +75,7 @@ struct MetalGeometryLibrary {
 };
 static MetalGeometryLibrary metal_geometry_library(id<MTLDevice> device,const std::string& source,bool modern,bool expand,
                                                    MTLCompileOptions* options,NSError** error,MetalWarmLibraries* warm){
-    const auto compile=[&](){return [device newLibraryWithSource:[NSString stringWithUTF8String:source.c_str()] options:options error:error];};
+    const auto compile=[&](){return metal_new_library(device,[NSString stringWithUTF8String:source.c_str()],options,error);};
     if(!metal_warm_geometry() || source.size()>128U*1024-4 || source.find('\0')!=std::string::npos)
         return {compile(),nil};
     const auto request=metal_library_request(source,options);
@@ -131,11 +131,12 @@ std::shared_ptr<MetalWarmLibraries> metal_start_library_warmup(id<MTLDevice> dev
                     if(!request || metal_geometry_key(flags,request)!=*hints[i])continue;
                     auto text=[[NSString alloc] initWithBytes:source.data() length:source.size() encoding:NSUTF8StringEncoding];
                     if(!text)continue;
-                    library=[device newLibraryWithSource:text options:options error:&error];
+                    library=metal_new_library(device,text,options,&error);
                 }else{
                     MetalShader shader;
                     if(!decode_metal_hlslcc_shader(*bytes,shader))continue;
-                    library=metal_library_with_source(device,shader.source,metal_d3d_compile_options(metal_hlslcc_relaxed()),&error,&request);
+                    // 只有 VS 帶點大小輸出；與 metal_queue_shader_library 使用同一份原文，摘要才會相符。
+                    library=metal_library_with_source(device,metal_plain_vertex()?metal_nonpoint_source(shader.source):shader.source,metal_d3d_compile_options(metal_hlslcc_relaxed()),&error,&request);
                 }
                 if(!library || !request)continue;
                 // 共享資料不含裝置物件。由當前裝置辨認獨立 HLSLcc 入口，僅在背景依序
@@ -144,7 +145,7 @@ std::shared_ptr<MetalWarmLibraries> metal_start_library_warmup(id<MTLDevice> dev
                 if((compute && !metal_warm_compute()) || owner.expired())continue;
                 auto prepared=std::make_shared<MetalPendingLibrary>();
                 prepared->entry=expand?@"x64GeometryExpand":compute?@"computeMain":@"xlatMtlMain";
-                prepared->library=library;prepared->done=true;
+                prepared->library=library;prepared->done=true;prepared->keep_library=geometry;
                 if(compute || (expand && metal_warm_compute())){
                     metal_prebuild_compute(device,prepared,library);
                     std::unique_lock guard(prepared->mutex);

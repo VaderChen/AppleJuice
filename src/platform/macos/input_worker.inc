@@ -30,10 +30,18 @@ private:
     }
     void publish(NativeInput& input){
         auto events=input.poll();auto reports=input.reports();auto pointers=input.pointer_samples();
-        auto next=std::make_shared<Snapshot>();next->devices=input.devices();next->gamepads=input.gamepads();
-        next->pointers=input.pointer_devices();next->observes_wheel=input.observes_wheel();
+        auto gamepads=input.gamepads();
         // snapshot_ 只由本工作執行緒寫入，這裡讀取不與其他寫入競爭。
         const auto previous=snapshot_;
+        // 每 4 ms 發布一次，多數時候沒有任何輸入：清單與手把狀態未變時沿用同一份快照，不複製裝置清單。
+        if(!input.take_device_changes() && previous && previous->gamepads==gamepads && previous->observes_wheel==input.observes_wheel()){
+            if(events.empty() && reports.empty() && pointers.empty())return;
+            std::lock_guard lock(mutex_);
+            append(events_,std::move(events),65536);append(reports_,std::move(reports),10000);append(pointers_,std::move(pointers),65536);
+            return;
+        }
+        auto next=std::make_shared<Snapshot>();next->devices=input.devices();next->gamepads=std::move(gamepads);
+        next->pointers=input.pointer_devices();next->observes_wheel=input.observes_wheel();
         next->device_generation=!previous?1:previous->devices==next->devices?previous->device_generation:previous->device_generation+1;
         std::lock_guard lock(mutex_);
         append(events_,std::move(events),65536);append(reports_,std::move(reports),10000);append(pointers_,std::move(pointers),65536);

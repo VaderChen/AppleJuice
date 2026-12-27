@@ -1618,6 +1618,24 @@ std::optional<std::uint32_t> WindowsServices::invoke_locale(GuestState& state,Gu
             if(!reader){reader=runtime_allocate(memory,{},4,4);memory.store(GuestAddress{reader},32,0);}
             return returned(reader);
         }
+        // 建立語系物件只需要該 DLL 的版面，不改變任何 CRT 的目前語系：完成後還原執行緒原本使用的 CRT，
+        // 否則 msvcrt 的 _create_locale 會讓 ucrtbase 接著讀到 msvcrt 的語系。
+        struct OwnerRestore {
+            WindowsServices& services;GuestMemory& memory;std::string_view active;std::optional<std::string_view> owner;bool enabled{};
+            ~OwnerRestore(){
+                if(!enabled)return;
+                services.select_crt_locale_context(memory,owner.value_or(active));
+                if(!owner)services.crt_locale_contexts_->thread_owners.erase(services.threads_.current);
+            }
+        } owner_restore{*this,memory,"ucrtbase.dll",{}};
+        if(service.family!="crt" && (name=="__x64arm_create_locale_legacy" || name=="__x64arm_wcreate_locale_legacy")){
+            owner_restore.enabled=true;
+            if(crt_locale_contexts_){
+                owner_restore.active=crt_locale_contexts_->active;
+                const auto owned=crt_locale_contexts_->thread_owners.find(threads_.current);
+                if(owned!=crt_locale_contexts_->thread_owners.end())owner_restore.owner=owned->second;
+            }
+        }
         select_crt_locale_context(memory,service.family=="crt"?std::string_view{}:service.family);
         const auto error=[&](unsigned code,std::uint64_t value=0){memory.store(GuestAddress{runtime_.errno_cell},32,code);return returned(value);};
         const auto invalid=[&](unsigned code,std::uint64_t value=0)->std::optional<std::uint32_t>{

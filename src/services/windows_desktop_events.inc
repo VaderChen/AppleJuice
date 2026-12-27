@@ -7,7 +7,7 @@ static bool trace_window_events() {
     static const bool enabled=std::getenv("X64ARM_TRACE_WINDOW_EVENTS")!=nullptr;return enabled;
 }
 bool WindowsServices::window_cloaked(std::uint64_t handle) {
-    if(!shared_windows_ || !shared_windows_->desktop)return false;
+    if(!shared_windows_ || !shared_windows_->desktop || (native_gui_ && native_gui_->renders_while_hidden()))return false;
     for(unsigned depth=0;depth<64;++depth){
         const auto local=gui_.windows.find(handle);
         if(local==gui_.windows.end() || !local->second.parent || local->second.parent==gui_message_parent)break;
@@ -55,7 +55,7 @@ void WindowsServices::poll_window_events() {
         // 前景視窗消失時的接手者：疊放順序最上層、可見、可啟用且未最小化的視窗。
         if(!successor && shown && info->enabled && !(info->ex_style&0x08000000U) && info->outer_width && info->outer_height)successor=handle;
         current.emplace(handle,GuiEventWindow{info->thread,info->process,info->visible!=0,info->show==2,window_cloaked(handle),
-            {info->x,info->y,static_cast<std::int32_t>(info->outer_width),static_cast<std::int32_t>(info->outer_height)}});
+            {info->x,info->y,static_cast<std::int32_t>(info->outer_width),static_cast<std::int32_t>(info->outer_height)},static_cast<unsigned>(current.size())});
     }
     const auto time=static_cast<std::uint32_t>(runtime_.clock_ticks/10000);
     const auto emit=[&](std::uint32_t event,std::uint64_t window,const GuiEventWindow& source){
@@ -69,10 +69,14 @@ void WindowsServices::poll_window_events() {
         }
     };
     if(tracking.primed){
+        // 前景視窗上方的其他程序視窗消失：前景沒有改變，但瀏覽器核心仍要重算遮蔽，見下方的前景通知。
+        const auto anchor=tracking.windows.find(tracking.foreground);bool uncovered=false;
+        const auto covering=[&](const GuiEventWindow& item){return anchor!=tracking.windows.end() && item.process!=process_id() && item.visible && !item.minimized && !item.cloaked && item.order<anchor->second.order;};
         for(const auto& [handle,old]:tracking.windows){
             const auto next=current.find(handle);
             if(old.process==process_id() || (next!=current.end() && next->second.process==old.process))continue;
             if(old.visible)emit(object_hide,handle,old);
+            uncovered=uncovered || covering(old);
             emit(object_destroy,handle,old);
         }
         for(const auto& [handle,item]:current){
@@ -83,6 +87,7 @@ void WindowsServices::poll_window_events() {
                 if(!known)emit(object_create,handle,item);
                 if(before.bounds!=item.bounds)emit(object_location,handle,item);
                 if(before.visible!=item.visible)emit(item.visible?object_show:object_hide,handle,item);
+                uncovered=uncovered || (!item.visible && covering(before));
             }
             if(before.minimized!=item.minimized)emit(item.minimized?minimize_start:minimize_end,handle,item);
             if(before.cloaked!=item.cloaked)emit(item.cloaked?object_cloaked:object_uncloaked,handle,item);
@@ -93,7 +98,7 @@ void WindowsServices::poll_window_events() {
             const auto last=current.find(tracking.foreground);
             if(last==current.end() || !last->second.visible || last->second.minimized)foreground=successor;
         }
-        if(foreground && foreground!=tracking.foreground)emit(foreground_event,foreground,current.at(foreground));
+        if(foreground && (foreground!=tracking.foreground || uncovered))emit(foreground_event,foreground,current.at(foreground));
     }
     if(foreground)tracking.foreground=foreground;
     tracking.windows=std::move(current);tracking.primed=true;

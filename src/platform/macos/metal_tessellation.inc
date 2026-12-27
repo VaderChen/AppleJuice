@@ -69,7 +69,7 @@ MetalTessellationDraw MetalGl::graphics_tessellation(const GraphicsDraw& d,const
         GLSLCrossDependencyData dependencies;
         std::string source;
         for(unsigned i=0;i<3;++i){const unsigned stage=i?i+2:0;
-            p->stages[i]=std::dynamic_pointer_cast<MetalShader>(graphics_translate_shader(stage,dynamic_cast<MetalShader&>(*d.stages[stage].shader).bytecode,&dependencies));
+            p->stages[i]=std::dynamic_pointer_cast<MetalShader>(graphics_translate_shader(stage,dynamic_cast<MetalShader&>(*d.stages[stage].shader).code(),&dependencies));
         }
         // patch 常數中的細分係數是純量成員，DXBC 運算元仍帶 .x／.xx 等 swizzle（MSL 不允許）：只有 x 的 swizzle 改成純量或建構向量。
         {std::set<std::string> scalars;const std::regex member(R"(\b(?:float|half|int|uint)\s+(\w+)\s*\[\[\s*attribute\(\d+\)\s*\]\])");
@@ -139,7 +139,7 @@ MetalTessellationDraw MetalGl::graphics_tessellation(const GraphicsDraw& d,const
         // 保存完整生成碼，只有明確要求診斷時才寫入檔案。
         if(const char* folder=std::getenv("X64ARM_DUMP_DXBC");folder && *folder){std::ofstream out(std::filesystem::path(folder)/("tess-"+std::to_string(p->stages[0]->serial)+".metal"));out<<source;}
         NSError* error=nil;auto options=metal_d3d_compile_options(p->stages[0]->modern_math);
-        auto library=[device_ newLibraryWithSource:[NSString stringWithUTF8String:source.c_str()] options:options error:&error];
+        auto library=metal_new_library(device_,[NSString stringWithUTF8String:source.c_str()],options,&error);
         if(!library)throw std::invalid_argument("Metal 細分著色器編譯失敗："+std::string(error.localizedDescription.UTF8String)+"\n"+source);
         p->domain=[library newFunctionWithName:@"xlatMtlMain"];
         auto descriptor=[MTLComputePipelineDescriptor new];descriptor.computeFunction=[library newFunctionWithName:@"patchKernel"];
@@ -292,11 +292,25 @@ MetalTessellationDraw MetalGl::graphics_tessellation(const GraphicsDraw& d,const
 }
 // SPIRV-Cross 的 HS kernel 與 DS 頂點函式是否只以 gl_PrimitiveID 定址：去掉宣告與定址用法後若仍出現，表示著色器讀取 SV_PrimitiveID 的值
 // （每個實例從 0 起算），不能把實例攤平成全域 patch 編號。
+// 逐一檢查每個 gl_PrimitiveID 的前後文；原本用兩次 std::regex 掃整份原文，占第一次細分繪製的 CPU 時間約一半。
 inline bool metal_tessellation_primitive_semantic(const std::string& source){
-    static const std::regex addressing(R"(uint gl_PrimitiveID = min\(|uint gl_PrimitiveID \[\[\s*patch_id\s*\]\]|spvTessLevel\[gl_PrimitiveID\]|spvPatchIn\[gl_PrimitiveID\]|spvIn\[gl_PrimitiveID \* \d+\])");
-    static const std::regex any(R"(\bgl_PrimitiveID\b)");
-    const auto rest=std::regex_replace(source,addressing,"");
-    return std::regex_search(rest,any);
+    const std::string_view text(source),name="gl_PrimitiveID";
+    const auto word=[](char c){return std::isalnum(static_cast<unsigned char>(c)) || c=='_';};
+    for(auto at=text.find(name);at!=text.npos;at=text.find(name,at+name.size())){
+        const auto before=text.substr(0,at),after=text.substr(at+name.size());
+        if((!before.empty() && word(before.back())) || (!after.empty() && word(after.front())))continue; // 其他識別字的一部分
+        if(before.ends_with("uint ")){
+            if(after.starts_with(" = min("))continue;
+            if(after.starts_with(" [["))if(const auto end=metal_attribute_word(source,at+name.size()+1,"patch_id");end!=std::string::npos && source.compare(end,2,"]]")==0)continue;
+        }
+        if((before.ends_with("spvTessLevel[") || before.ends_with("spvPatchIn[")) && after.starts_with("]"))continue;
+        if(before.ends_with("spvIn[") && after.starts_with(" * ")){
+            std::size_t digits=3;while(digits<after.size() && after[digits]>='0' && after[digits]<='9')++digits;
+            if(digits>3 && digits<after.size() && after[digits]==']')continue;
+        }
+        return true;
+    }
+    return false;
 }
 // 現代路徑（SM5.1 DXBC 與 DXIL）的細分：三個階段依 graphics_modern_tessellation_link 的介面連結轉譯。
 // VS 是擷取輸出的 compute kernel（頂點屬性走 stage-in，索引由 kernel 讀取），HS 是 tessellation control kernel（逐 patch 寫控制點、
@@ -399,15 +413,38 @@ std::shared_ptr<MetalTessellationPipeline> MetalGl::graphics_modern_tessellation
     auto found=tessellation_pipelines_.find(key);
     if(found==tessellation_pipelines_.end())try{
         auto p=std::make_shared<MetalTessellationPipeline>();p->modern=true;p->input_count=input_count;
-        auto link=graphics_modern_tessellation_link(vertex_shader.bytecode,hull_shader.bytecode,domain_shader.bytecode);link.index_type=index_type;
+        const std::array<std::vector<std::uint8_t>,3> code{vertex_shader.code(),hull_shader.code(),domain_shader.code()};
+        auto link=graphics_modern_tessellation_link(code[0],code[1],code[2]);link.index_type=index_type;
         p->isoline=link.info[graphics_tess_domain]==2;
-        const std::array<std::uint32_t,3> ids{0,3,4};const std::array<const MetalShader*,3> originals{&vertex_shader,&hull_shader,&domain_shader};
+        const std::array<std::uint32_t,3> ids{0,3,4};
         std::array<GraphicsModernShader,3> translated;
+        // 三個階段互相獨立：同時轉譯並編譯，第一次繪製只等最慢的一個。等值線的 DS 還要改寫原文，留到後面編譯。
+        std::array<id<MTLFunction>,3> functions{};std::array<std::string,3> sources;
+        const auto library=[&](const std::string& source,const char* what){
+            NSError* failure=nil;auto value=metal_new_library(device_,[NSString stringWithUTF8String:source.c_str()],metal_d3d_compile_options(true),&failure);
+            if(!value)throw std::invalid_argument(std::string("Metal 現代細分")+what+"編譯失敗："+failure.localizedDescription.UTF8String+"\n"+source);
+            id<MTLFunction> function=[value newFunctionWithName:@"xlatMtlMain"];if(!function)throw std::invalid_argument(std::string("Metal 現代細分")+what+"缺少入口");return function;
+        };
+        MTLComputePipelineReflection* hull_reflection=nil;
+        {
+            std::array<std::exception_ptr,3> failures;
+            const auto stage=[&](std::size_t i){@autoreleasepool{try{
+                translated[i]=graphics_modern_tessellation_stage(ids[i],code[i],link);
+                sources[i]=metal_reduction_source(translated[i].source);if(i==2 && p->isoline)return;
+                constexpr const char* names[]{" VS "," HS "," DS "};functions[i]=library(sources[i],names[i]);
+                if(i!=1)return;
+                NSError* failure=nil;auto descriptor=[MTLComputePipelineDescriptor new];descriptor.computeFunction=functions[i];
+                p->compute=[device_ newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionArgumentInfo|MTLPipelineOptionBufferTypeInfo reflection:&hull_reflection error:&failure];
+                if(!p->compute)throw std::invalid_argument("Metal 現代細分 HS kernel 建立失敗："+std::string(failure.localizedDescription.UTF8String));
+            }catch(...){failures[i]=std::current_exception();}}};
+            const auto* const run=&stage;
+            dispatch_apply(3,dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0),^(std::size_t i){(*run)(i);});
+            for(const auto& failure:failures)if(failure)std::rethrow_exception(failure);
+        }
         for(unsigned i=0;i<3;++i){
-            translated[i]=graphics_modern_tessellation_stage(ids[i],originals[i]->bytecode,link);
-            auto shader=std::make_shared<MetalShader>();shader->stage=ids[i];shader->serial=++shader_serial_;shader->bytecode=originals[i]->bytecode;
-            shader->reduction_marker=translated[i].source.find(metal_reduction_marker)!=std::string::npos;shader->source=metal_reduction_source(translated[i].source);
-            shader->reduction_enabled=shader->reduction_marker && metal_reduction_flag().load(std::memory_order_acquire);
+            auto shader=std::make_shared<MetalShader>();shader->stage=ids[i];shader->serial=++shader_serial_;
+            shader->reduction_marker=translated[i].source.find(metal_reduction_marker)!=std::string::npos;shader->source=std::move(sources[i]);
+            shader->reduction_enabled=shader->reduction_marker && shader->source.find(metal_reduction_marker)==std::string::npos;metal_reduction_publish(*shader);
             shader->modern_math=true;
             shader->bindings=translated[i].bindings;shader->inputs=translated[i].inputs;shader->buffer_sizes_slot=translated[i].buffer_sizes_slot;
             shader->signature_inputs=translated[i].signature_inputs;shader->signature_outputs=translated[i].signature_outputs;p->stages[i]=std::move(shader);
@@ -423,18 +460,13 @@ std::shared_ptr<MetalTessellationPipeline> MetalGl::graphics_modern_tessellation
         p->settings={spacing==1?2U:spacing==2?3U:1U,link.info[graphics_tess_winding]?0U:1U,64U,1U};
         p->factor_stride=link.info[graphics_tess_domain]==0?8:12; // 四邊形與等值線（以四邊形轉譯）都是 MTLQuadTessellationFactorsHalf。
         NSError* error=nil;auto options=metal_d3d_compile_options(true);
-        const auto library=[&](const MetalShader& shader,const char* what){
-            auto value=[device_ newLibraryWithSource:[NSString stringWithUTF8String:shader.source.c_str()] options:options error:&error];
-            if(!value)throw std::invalid_argument(std::string("Metal 現代細分")+what+"編譯失敗："+error.localizedDescription.UTF8String+"\n"+shader.source);
-            auto function=[value newFunctionWithName:@"xlatMtlMain"];if(!function)throw std::invalid_argument(std::string("Metal 現代細分")+what+"缺少入口");return function;
-        };
         const auto stride_of=[](MTLComputePipelineReflection* reflection,unsigned slot)->unsigned{
             if(slot==UINT32_MAX)return 0;
             for(MTLArgument* a in reflection.arguments)if(a.type==MTLArgumentTypeBuffer && a.index==slot && a.bufferDataSize)return static_cast<unsigned>(a.bufferDataSize);
             throw std::invalid_argument("Metal 現代細分輸出缺少結構反射");
         };
         // VS kernel：頂點屬性走 stage-in（逐頂點 X、逐實例 Y），起始頂點／base vertex／起始實例併入綁定位移；索引由 kernel 讀取。
-        auto vertex_descriptor=[MTLComputePipelineDescriptor new];vertex_descriptor.computeFunction=library(*p->stages[0]," VS ");
+        auto vertex_descriptor=[MTLComputePipelineDescriptor new];vertex_descriptor.computeFunction=functions[0];
         auto inputs=[MTLStageInputOutputDescriptor stageInputOutputDescriptor];
         std::set<unsigned> occupied;for(const auto& b:p->stages[0]->bindings)if(b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=15))occupied.insert(b.native_slot);
         for(const auto slot:p->vertex_slots)if(slot!=UINT32_MAX)occupied.insert(slot);if(p->stages[0]->buffer_sizes_slot!=UINT32_MAX)occupied.insert(p->stages[0]->buffer_sizes_slot);
@@ -467,24 +499,21 @@ std::shared_ptr<MetalTessellationPipeline> MetalGl::graphics_modern_tessellation
         p->vertex_compute=[device_ newComputePipelineStateWithDescriptor:vertex_descriptor options:MTLPipelineOptionArgumentInfo|MTLPipelineOptionBufferTypeInfo reflection:&reflection error:&error];
         if(!p->vertex_compute)throw std::invalid_argument("Metal 現代細分 VS kernel 建立失敗："+std::string(error.localizedDescription.UTF8String));
         p->vertex_stride=stride_of(reflection,p->vertex_slots[graphics_tess_output]);
-        auto hull_descriptor=[MTLComputePipelineDescriptor new];hull_descriptor.computeFunction=library(*p->stages[1]," HS ");
-        p->compute=[device_ newComputePipelineStateWithDescriptor:hull_descriptor options:MTLPipelineOptionArgumentInfo|MTLPipelineOptionBufferTypeInfo reflection:&reflection error:&error];
-        if(!p->compute)throw std::invalid_argument("Metal 現代細分 HS kernel 建立失敗："+std::string(error.localizedDescription.UTF8String));
-        p->control_stride=stride_of(reflection,p->hull_slots[graphics_tess_output]);p->patch_stride=stride_of(reflection,p->hull_slots[graphics_tess_patch_output]);
+        p->control_stride=stride_of(hull_reflection,p->hull_slots[graphics_tess_output]);p->patch_stride=stride_of(hull_reflection,p->hull_slots[graphics_tess_patch_output]);
         // DS 沒讀的內部緩衝仍由繪製端綁定：放在 DS 未占用的槽位。
         std::set<unsigned> domain_used;for(const auto& b:p->stages[2]->bindings)if(b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=15))domain_used.insert(b.native_slot);
         for(const auto slot:domain_slots)if(slot!=UINT32_MAX)domain_used.insert(slot);if(p->stages[2]->buffer_sizes_slot!=UINT32_MAX)domain_used.insert(p->stages[2]->buffer_sizes_slot);
         const auto spare=[&]{unsigned at=30;while(domain_used.contains(at)){if(!at)throw std::invalid_argument("DS 內部緩衝配額不足");--at;}domain_used.insert(at);return at;};
         if(p->isoline){
             p->domain_isoline_slot=spare();p->stages[2]->source=metal_isoline_domain_source(p->stages[2]->source,p->domain_isoline_slot);
-            auto kernels=[device_ newLibraryWithSource:[NSString stringWithUTF8String:metal_isoline_kernels] options:options error:&error];
+            auto kernels=metal_new_library(device_,[NSString stringWithUTF8String:metal_isoline_kernels],options,&error);
             if(!kernels)throw std::invalid_argument("Metal 等值線展開 kernel 編譯失敗："+std::string(error.localizedDescription.UTF8String));
             const auto pipeline=[&](NSString* name){auto function=[kernels newFunctionWithName:name];auto state=function?[device_ newComputePipelineStateWithFunction:function error:&error]:nil;
                 if(!state)throw std::invalid_argument("Metal 等值線展開 kernel 建立失敗");return state;};
             p->isoline_reset=pipeline(@"ajIsolineReset");p->isoline_expand=pipeline(@"ajIsolineExpand");p->isoline_args=pipeline(@"ajIsolineArguments");
         }
         p->flat_instances=!p->isoline && !metal_tessellation_primitive_semantic(p->stages[1]->source) && !metal_tessellation_primitive_semantic(p->stages[2]->source);
-        p->domain=library(*p->stages[2]," DS ");p->descriptor=[MTLVertexDescriptor vertexDescriptor];
+        p->domain=functions[2]?functions[2]:library(p->stages[2]->source," DS ");p->descriptor=[MTLVertexDescriptor vertexDescriptor];
         p->domain_control_slot=domain_slots[graphics_tess_input]!=UINT32_MAX?domain_slots[graphics_tess_input]:spare();
         p->domain_patch_slot=domain_slots[graphics_tess_patch_input]!=UINT32_MAX?domain_slots[graphics_tess_patch_input]:spare();
         if(domain_slots[graphics_tess_factor]!=UINT32_MAX){p->domain_raw_factor_slot=domain_slots[graphics_tess_factor];p->raw_factor_stride=p->factor_stride;}
@@ -593,11 +622,31 @@ MetalTessellationDraw MetalGl::graphics_modern_tessellation(const GraphicsDraw& 
 }
 // 間接細分是否可走 GPU 驅動路徑：現代 HS／DS、非索引、攤平實例的管線、沒有步進率大於 1 的逐實例屬性（stage-in 區域的起始實例
 // 加在步進前，與 D3D 的「起始實例＋實例/步進率」在起點不整除時不同）。其餘情形仍讀回參數走 CPU 路徑。
+// SM5.0 的細分：HLSLcc 不支援的 HS 寫法（跨階段的立即常數緩衝、以階段實例編號索引細分係數、patch 常數陣列的分量）改用現代路徑，
+// 同一組著色器之後直接走現代路徑。兩條路徑都不能用時回報 HLSLcc 的錯誤。X64ARM_METAL_TESS_MODERN=1 全部走現代路徑，=0 不改走。
+MetalTessellationDraw MetalGl::graphics_legacy_tessellation(const GraphicsDraw& d,const std::string& base_key){
+    static const std::string mode=[] {const auto* value=std::getenv("X64ARM_METAL_TESS_MODERN");return std::string(value?value:"");}();
+    if(mode=="1")return graphics_modern_tessellation(d);
+    const auto serial=[&](unsigned stage){return std::uint64_t{metal_as<MetalShader>(*d.stages[stage].shader).serial};};
+    const std::array<std::uint64_t,3> shaders{serial(0),serial(3),serial(4)};
+    if(tessellation_modern_only_.contains(shaders))return graphics_modern_tessellation(d);
+    try{return graphics_tessellation(d,base_key);}
+    catch(const std::exception&){
+        if(mode=="0")throw;
+        try{(void)graphics_modern_tessellation_pipeline(d);}catch(const std::exception& error){
+            if(std::getenv("X64ARM_TRACE_GRAPHICS_ERRORS"))std::fprintf(stderr,"[graphics] 現代細分也無法使用：%s\n",error.what());
+            throw;
+        }
+        if(tessellation_modern_only_.size()>=1024)tessellation_modern_only_.clear();
+        tessellation_modern_only_.insert(shaders);
+    }
+    return graphics_modern_tessellation(d);
+}
 bool MetalGl::graphics_modern_tessellation_indirect_ready(const GraphicsDraw& d){
     static const bool enabled=[] {const auto* text=std::getenv("X64ARM_METAL_TESS_GPU_INDIRECT");return !text || std::string_view(text)!="0";}();
     if(!enabled || !d.indirect || d.indexed || !d.stages[3].shader || !d.stages[4].shader || d.stages[2].shader || d.topology<33 || d.topology>64 ||
        std::any_of(d.stream_targets.begin(),d.stream_targets.end(),[](const auto& target){return bool(target);}) ||
-       !graphics_modern_shader_required(dynamic_cast<MetalShader&>(*d.stages[3].shader).bytecode))return false;
+       !metal_modern_code(dynamic_cast<MetalShader&>(*d.stages[3].shader)))return false;
     for(const auto& input:dynamic_cast<MetalShader&>(*d.stages[0].shader).inputs){
         const auto it=std::find_if(d.layout.begin(),d.layout.end(),[&](const auto& e){return metal_semantic_equal(e.semantic,input.semantic) && e.index==input.index;});
         if(it!=d.layout.end() && it->classification && it->step>1)return false;

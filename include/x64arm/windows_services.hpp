@@ -1232,7 +1232,7 @@ private:
     std::shared_ptr<RasterSurface> remote_raster_snapshot(GuestMemory&,std::uint64_t);
     std::uint32_t receive_remote_raster(GuestMemory&,std::uint32_t,std::uint32_t,std::array<std::uint64_t,5>&,int);
     std::uint32_t local_process_handle_count() const;
-    std::vector<std::uint64_t> local_process_handles() const;
+    std::vector<std::uint64_t> local_process_handles(bool wait_objects=true) const;
     std::size_t mapping_handle_count() const;
     void append_mapping_handles(std::vector<std::uint64_t>&) const;
     std::u16string mapping_object_name(std::uint64_t) const;
@@ -1444,6 +1444,8 @@ private:
     std::string system_object_key(std::uint64_t) const;
     struct SystemHandleRecord {std::uint64_t handle{},object{};std::uint32_t pid{},access{};std::uint16_t type{},flags{};};
     std::uint32_t local_system_handles(std::vector<SystemHandleRecord>&);
+    // 只在本程序使用的等待物件已指派的系統物件編號（鍵：物件身分×32＋型別索引）；身分紀錄重讀時整份作廢。
+    struct {std::uint64_t generation{};std::unordered_map<std::uint64_t,std::uint32_t> objects;} local_object_ids_;
     std::uint32_t capture_system_handles(GuestMemory&,std::vector<SystemHandleRecord>&);
     // NtQuerySystemInformation 的 handle 清單：向其他程序送出快照請求後停駐呼叫者（RemoteSnapshot），回傳 true 表示已停駐；
     // 回覆到齊（或不適合停駐）時回傳 false，由 capture_system_handles 取用。
@@ -2026,7 +2028,8 @@ private:
     // 共用 GPU 完成通知（D3D11 ID3D11Fence、D3D12 佇列 fence）：提交不等 GPU，完成旗標成立後在客體端依序執行
     // 套用動作（讀回、設定 fence 值、觸發事件）；同一 order 鍵（裝置）依登記順序，前一個未完成就停止該鍵。
     // state_only：套用時只改 fence 值、事件與號誌，不寫客體記憶體、不改橋接層表格；可在狀態寫鎖下套用。
-    struct GpuSignal {std::shared_ptr<const std::atomic<bool>> done;std::uint64_t order{};std::function<void(GuestMemory&)> apply;bool state_only{};};
+    // defer：GPU 已完成但暫時不套用（見 GpuEventDelivery）；回 true 時同一 order 之後的通知一併保留到下一輪。
+    struct GpuSignal {std::shared_ptr<const std::atomic<bool>> done;std::uint64_t order{};std::function<void(GuestMemory&)> apply;bool state_only{};std::function<bool()> defer;};
     std::deque<GpuSignal> gpu_signals_;
     // 等顯示緩衝的 Present 重試（ThreadWaitKind::PresentRetry）：執行緒 → 交換鏈的原生呈現表面；只在協調者讀寫。
     std::map<std::uint64_t,std::shared_ptr<NativeGraphics>> present_waits_;
@@ -2052,14 +2055,16 @@ private:
     //（DQ3 2 vCPU 時渲染執行緒自己建立 739 個、每次等待中位 6 ms，長幀 >100 ms 從約 28 變 76～116）。
     std::uint64_t present_thread_{};
     // poll=false：只登記不套用（D3D12 提交執行緒不觸發事件、不改執行緒等待狀態，由客體端輪詢套用）。
-    void queue_gpu_signal(GuestMemory&,std::shared_ptr<const std::atomic<bool>>,std::uint64_t,std::function<void(GuestMemory&)>,bool poll=true,bool state_only=false);
+    void queue_gpu_signal(GuestMemory&,std::shared_ptr<const std::atomic<bool>>,std::uint64_t,std::function<void(GuestMemory&)>,bool poll=true,bool state_only=false,std::function<bool()> defer={});
+    // 這次完成要觸發的自動重設事件上一次由 GPU 完成設定後還沒被等待者取走：延後套用，避免兩次放行併成一次。
+    bool gpu_event_undelivered(const GpuEventDelivery&,const std::vector<std::pair<std::uint64_t,std::uint64_t>>& events,std::uint64_t value) const;
     // 待完成通知數（圖形鎖內以原子操作更新）：協調者計算喚醒期限時不取鎖讀取。WindowsServices 須可移動，不用 std::atomic 成員。
     std::size_t gpu_signal_count_{};
     // try_only：圖形鎖正被占用（提交執行緒重播中）時略過本次輪詢，供週期性的等待解析與免鎖取值使用。
     // state_only：呼叫者只持狀態寫鎖，遇到需要完整寫鎖的通知就停住該順序鍵，留給下一次。
     void poll_gpu_signals(GuestMemory&,bool try_only=false,bool state_only=false);
     std::uint64_t gpu_signal_wakeup_ns() const;
-    void d3d12_signal_fence(std::uint64_t,std::uint64_t);
+    void d3d12_signal_fence(GuestMemory&,std::uint64_t,std::uint64_t);
     std::shared_ptr<DirectInputState> dinput_;
     std::optional<std::uint32_t> invoke_dinput(GuestState&, GuestMemory&, const WindowsServiceDescriptor&);
     void poll_dinput(bool background=false);
@@ -2583,6 +2588,8 @@ private:
     std::shared_ptr<FileMappingState> mappings_;
     std::optional<std::uint32_t> invoke_mapping(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::uint32_t create_composition_surface(GuestMemory&,std::uint32_t,std::uint64_t,std::uint64_t);
+    std::uint32_t create_graphics_share(GuestMemory&,std::uint64_t attributes,std::shared_ptr<void> share,bool sync,std::uint64_t output);
+    std::shared_ptr<void> graphics_share(std::uint64_t handle)const;
     bool flush_file_view(std::uint64_t,std::uint64_t);
     bool close_mapping(std::uint64_t);
     bool plain_mapping_handle(std::uint64_t handle) const;
@@ -2790,8 +2797,11 @@ private:
     std::optional<std::uint32_t> resume_gui_mouse(GuestState&,GuestMemory&,std::uint64_t,std::uint64_t);
     std::uint64_t gui_root_window(std::uint64_t)const;
     void raise_gui_window(std::uint64_t);
+    [[nodiscard]] bool foreign_window_above(std::uint64_t handle);
     enum class WindowObjectEvent : std::uint32_t { Create=0x8000,Destroy=0x8001,Show=0x8002,Hide=0x8003,Reorder=0x8004,Location=0x800b };
     void append_window_event(std::vector<GuestCallback>&,std::uint64_t,WindowObjectEvent);
+    // 顯示狀態（最小化、最大化、還原、顯示、隱藏）已套用後的通知：WM_WINDOWPOSCHANGING／CHANGED 與物件事件（最小化事件由 poll_window_events 產生）。
+    void append_window_state(std::vector<GuestCallback>&,std::uint64_t,std::uint32_t previous,std::uint32_t flags);
     std::vector<GuestCallback> activate_gui_window(std::uint64_t,bool mouse=false,bool native=true);
     std::optional<std::uint32_t> begin_gui_move_size(GuestState&,GuestMemory&,std::uint64_t,std::uint32_t,std::uint64_t);
     std::optional<std::uint32_t> resume_gui_move_size(GuestState&,GuestMemory&,std::uint64_t,std::uint64_t);
@@ -2945,7 +2955,7 @@ private:
     std::uint64_t allocate_gui_scratch(GuestMemory&,std::vector<std::uint64_t>&,std::span<const std::uint8_t>,std::size_t size=0);
     void release_gui_scratch(GuestMemory&,const GuestState&,const std::vector<std::uint64_t>&);
 
-    std::optional<std::uint32_t> start_gui_window_pos(GuestState&,GuestMemory&,std::vector<GuiWindowPosition>);
+    std::optional<std::uint32_t> start_gui_window_pos(GuestState&,GuestMemory&,std::vector<GuiWindowPosition>,bool applied=false);
     std::optional<std::uint32_t> finish_gui_window_pos(GuestState&,GuestMemory&,std::uint64_t operation);
     void discard_gui_window_pos(GuestMemory&,const GuestState&,std::uint64_t operation);
     void present_gui_menu(GuestMemory&,std::uint64_t handle);

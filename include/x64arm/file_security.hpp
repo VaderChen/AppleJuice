@@ -39,6 +39,8 @@ struct NativeFileSecurityCacheStats {
 NativeFileSecurityCacheStats native_file_security_cache_stats();
 
 // 同一個已固定 inode 的描述符提供 UID／GID、mode 與原生 ACL。
+// 查詢期間檔案或目錄被其他程序變更時，引擎內部重讀的次數上限。
+inline constexpr unsigned file_change_retries=64;
 NativeFileSecurity read_native_file_security(const HostFile&, bool with_acl);
 // 清除依 (裝置, inode, ctime) 保存的原生安全性快取；一般情況由 ctime 自動失效，測試或身分資料庫變更時可手動呼叫。
 void invalidate_native_file_security_cache();

@@ -32,6 +32,8 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan_core.h>
 #include <vulkan/vulkan_metal.h>
+#include "autorelease_scope.hpp"
+#include "vulkan_compact_objects.hpp"
 #endif
 
 namespace x64arm {
@@ -64,7 +66,7 @@ struct VulkanState {
     // 交給宿主執行緒池並行。客體拿到的 VkPipeline 是 DeferredPipeline 指標；使用點（decode_handle<VkPipeline>）在尚未完成時就地建立或等待。
     struct DeferredPipeline {
         std::atomic<VkPipeline> real{VK_NULL_HANDLE};std::atomic<int> state{0}; // 0 排隊、1 建立中、2 完成（real 可能為空：失敗或已取消）
-        std::mutex mutex;std::condition_variable ready;std::function<VkPipeline(bool)> build;std::uint64_t sequence{};
+        std::mutex mutex;std::condition_variable ready;std::function<VkPipeline(vulkan_detail::PipelinePrivateCache*)> build;std::uint64_t sequence{};
         // 客體在建立完成前就銷毀（只為暖快取而建立後立即銷毀的程式）：不等待，完成時由背景銷毀實際物件。持 mutex 讀寫。
         bool discard{};std::function<void(VkPipeline)> destroy;
     };
@@ -75,22 +77,13 @@ struct VulkanState {
         std::set<std::uint64_t> pending;std::uint64_t next_sequence{1};unsigned threads{};
         // 管線建立引用的物件（著色器模組、版面、render pass…）在較早排入的管線全部完成後才真正銷毀。
         vulkan_detail::PipelineRetirement retirement;
-        std::unordered_map<VkDevice,VkPipelineCache> empty_caches;
-        // 直接碰程式快取物件的操作互斥：背景合併（規範要求合併目標外部同步）、取出快取資料、就地（非背景）建立。
-        std::mutex cache_access;
-        // vkGetPipelineCacheData 的大小查詢結果：MoltenVK 每次都把整個快取序列化一遍來算大小，每幀查詢的程式會因此每幀多花
-        // 數十到數百毫秒。內容版本（每次合併或程式自己改動快取時遞增）沒變就直接回傳；背景建立進行中最多每 10 秒重算一次。
-        std::atomic<std::uint64_t> cache_version{1};
-        struct CachedSize {std::size_t size{};std::uint64_t version{};std::chrono::steady_clock::time_point computed{};};
-        std::unordered_map<VkPipelineCache,CachedSize> cache_sizes;
-        // 管線快取初始資料的背景載入（見 invoke_vulkan 的 vkCreatePipelineCache）。程式在載入完成前銷毀快取時設 cancelled，
-        // 載入端持 mutex 檢查後才合併；載入進行中被銷毀的裝置／實例把宿主端銷毀排入 load_teardown，全部載入結束後依序執行。
-        struct CacheLoad {std::mutex mutex;bool cancelled{};};
-        std::unordered_map<VkPipelineCache,std::shared_ptr<CacheLoad>> cache_loads;unsigned active_loads{};
-        std::vector<std::function<void()>> load_teardown;
-        bool defer_teardown(std::function<void()> task){
-            std::lock_guard lock(mutex);if(!active_loads)return false;
-            load_teardown.push_back(std::move(task));return true;
+        // 客體持有的著色器模組與管線快取（見 vulkan_compact_objects.hpp）；排隊中的管線另外持有自己用到的項目，客體可以先銷毀。
+        std::unordered_map<vulkan_detail::CompactShaderModule*,std::shared_ptr<vulkan_detail::CompactShaderModule>> modules;
+        std::unordered_map<vulkan_detail::CompactPipelineCache*,std::shared_ptr<vulkan_detail::CompactPipelineCache>> caches;
+        std::vector<std::shared_ptr<vulkan_detail::PipelinePrivateCache>> private_caches; // 每條背景執行緒一份
+        std::shared_ptr<vulkan_detail::CompactPipelineCache> find_cache(std::uint64_t handle){
+            const std::lock_guard lock(mutex);const auto found=caches.find(reinterpret_cast<vulkan_detail::CompactPipelineCache*>(static_cast<std::uintptr_t>(handle)));
+            return found==caches.end()?nullptr:found->second;
         }
         void finish(DeferredPipeline& item,VkPipeline value){
             item.real.store(value,std::memory_order_release);
@@ -107,7 +100,7 @@ struct VulkanState {
         VkPipeline resolve(DeferredPipeline& item){
             if(item.state.load(std::memory_order_acquire)!=2){
                 int expected=0;
-                if(item.state.compare_exchange_strong(expected,1,std::memory_order_acq_rel)){const auto build=std::move(item.build);finish(item,build?build(false):VK_NULL_HANDLE);}
+                if(item.state.compare_exchange_strong(expected,1,std::memory_order_acq_rel)){const auto build=std::move(item.build);finish(item,build?build(nullptr):VK_NULL_HANDLE);}
                 else{std::unique_lock lock(item.mutex);item.ready.wait(lock,[&]{return item.state.load(std::memory_order_acquire)==2;});}
             }
             return item.real.load(std::memory_order_acquire);
@@ -163,41 +156,26 @@ inline bool deferred_pipelines_enabled() noexcept {
     static const bool enabled=[]{const char* value=std::getenv("X64ARM_VULKAN_ASYNC_PIPELINES");return !value || std::string_view(value)!="0";}();
     return enabled;
 }
-// 背景執行緒各用自己的私有 VkPipelineCache 建立管線，再合併回程式指定的快取：MoltenVK 的管線快取在著色器轉換與 Metal 編譯期間
-// 持有整個快取的鎖，全部工作共用程式的快取時一次只能編一個。每 256 個或佇列清空時合併（先合併、再回報該管線完成，所以
-// 執行緒閒置時私有快取一定已併回，引用物件的延後銷毀不會碰到尚未合併的內容）。
-struct PipelinePrivateCaches {
-    struct Entry {VkDevice device{};VkPipelineCache target{},cache{};unsigned built{};};
-    std::shared_ptr<VulkanState> owner;std::vector<Entry> entries;
-    VkPipelineCache use(const std::shared_ptr<VulkanState>& state,VkDevice device,VkPipelineCache target){
-        if(!target)return target;
-        owner=state;
-        for(auto& entry:entries)if(entry.device==device && entry.target==target){++entry.built;return entry.cache;}
-        VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,nullptr,0,0,nullptr};VkPipelineCache cache=VK_NULL_HANDLE;
-        if(state->fn.vkCreatePipelineCache(device,&info,nullptr,&cache)!=VK_SUCCESS)return target;
-        entries.push_back({device,target,cache,1});return cache;
-    }
-    void merge(bool all){
-        for(auto it=entries.begin();it!=entries.end();){
-            if(!all && it->built<256){++it;continue;}
-            {std::lock_guard lock(owner->pipeline_pool->cache_access);(void)owner->fn.vkMergePipelineCaches(it->device,it->target,1,&it->cache);
-                owner->pipeline_pool->cache_version.fetch_add(1,std::memory_order_relaxed);}
-            owner->fn.vkDestroyPipelineCache(it->device,it->cache,nullptr);it=entries.erase(it);
-        }
-    }
-};
-inline PipelinePrivateCaches& pipeline_private_caches() {thread_local PipelinePrivateCaches value;return value;}
 inline void pipeline_pool_run(std::shared_ptr<VulkanState::PipelinePool> pool){
     // 背景暖機讓路給程式本身：以 utility QoS 執行（Metal 編譯服務依請求端 QoS 排程），程式的 vCPU 與呈現執行緒優先。
     // 預設 QoS 時 10 條執行緒＋Metal 編譯程序把宿主核心吃滿，Detroit: Become Human 主選單由 27 FPS 掉到 6。
     (void)pthread_set_qos_class_self_np(QOS_CLASS_UTILITY,0);
+    const auto cache=std::make_shared<PipelinePrivateCache>();
+    {const std::lock_guard lock(pool->mutex);pool->private_caches.push_back(cache);}
     for(;;){
-        std::shared_ptr<VulkanState::DeferredPipeline> item;bool last;
-        {std::unique_lock lock(pool->mutex);pool->work.wait(lock,[&]{return !pool->queue.empty();});item=std::move(pool->queue.back());pool->queue.pop_back();last=pool->queue.empty();}
+        std::shared_ptr<VulkanState::DeferredPipeline> item;
+        {
+            std::unique_lock lock(pool->mutex);
+            if(pool->queue.empty()){
+                lock.unlock();cache->trim(true);lock.lock();
+                pool->work.wait(lock,[&]{return !pool->queue.empty();});
+            }
+            item=std::move(pool->queue.back());pool->queue.pop_back();
+        }
         int expected=0;
-        if(!item->state.compare_exchange_strong(expected,1,std::memory_order_acq_rel)){if(last)pipeline_private_caches().merge(true);continue;}
-        const auto build=std::move(item->build);const auto created=build?build(true):VkPipeline{VK_NULL_HANDLE};
-        pipeline_private_caches().merge(last);
+        if(!item->state.compare_exchange_strong(expected,1,std::memory_order_acq_rel))continue;
+        const auto build=std::move(item->build);const auto created=build?build(cache.get()):VkPipeline{VK_NULL_HANDLE};
+        cache->trim(false);
         pool->finish(*item,created);
     }
 }
@@ -707,9 +685,7 @@ std::optional<std::uint32_t> custom_vkDestroyInstance(VulkanCall& c) {
         if(found->second.probe)c.fn().vkDestroySurfaceKHR(instance,found->second.probe,nullptr);
     }
     std::erase_if(vulkan.physical_instances,[&](const auto& item){return item.second==instance;});
-    // 管線快取初始資料仍在背景載入時，裝置的宿主端銷毀已延後（見 custom_vkDestroyDevice）；實例排在其後。
-    if(const auto destroy=c.fn().vkDestroyInstance;destroy && instance && !vulkan.pipeline_pool->defer_teardown([destroy,instance]{destroy(instance,nullptr);}))
-        destroy(instance,nullptr);
+    if(const auto destroy=c.fn().vkDestroyInstance;destroy && instance)destroy(instance,nullptr);
     if(const auto found=vulkan.instances.find(instance);found!=vulkan.instances.end()){
         for(const auto& item:found->second.display_names)c.host().free_name(item.second);
         vulkan.instances.erase(found);
@@ -752,10 +728,7 @@ std::optional<std::uint32_t> custom_vkDestroyDevice(VulkanCall& c) {
     auto& vulkan=c.vulkan();const auto device=reinterpret_cast<std::uintptr_t>(c.handle<VkDevice>(0));if(!device)return c.done(0);
     std::vector<std::uint64_t> memories;for(const auto& [memory,entry]:vulkan.mapped)if(entry.device==device)memories.push_back(memory);
     for(const auto memory:memories){release_mapping(c,memory);vulkan.allocations.erase(memory);}
-    // 管線快取初始資料的背景載入還在用這個裝置（單次宿主呼叫、無法中斷，Metal 快取是冷的時候可能長達數十分鐘）：
-    // 客體端照常完成銷毀，宿主端延到載入結束，不讓程式的結束流程等它。
-    {const auto destroy=vulkan.fn.vkDestroyDevice;const auto host=c.handle<VkDevice>(0);
-        if(!vulkan.pipeline_pool->defer_teardown([destroy,host]{destroy(host,nullptr);}))destroy(host,nullptr);}
+    vulkan.fn.vkDestroyDevice(c.handle<VkDevice>(0),nullptr);
     vulkan.devices.erase(device);
     std::erase_if(vulkan.swapchains,[&](const auto& item){return reinterpret_cast<std::uintptr_t>(item.second.device)==device;});
     c.forget_dispatch(c.arg(0));
@@ -1350,7 +1323,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_vulkan(GuestState& state,Gu
         const std::string_view symbol=service.symbol;auto& pool=*vulkan.pipeline_pool;
         if(symbol=="vkCreateGraphicsPipelines" || symbol=="vkCreateComputePipelines"){
             const bool graphics=symbol=="vkCreateGraphicsPipelines";
-            const auto device=call.handle<VkDevice>(0);const auto cache=call.handle<VkPipelineCache>(1);const auto count=call.u32(2);const auto output=arg(5);
+            const auto device=call.handle<VkDevice>(0);const auto cache=pool.find_cache(arg(1));const auto count=call.u32(2);const auto output=arg(5);
             void* const infos=call.in_struct(3,call.struct_id(graphics?"VkGraphicsPipelineCreateInfo":"VkComputePipelineCreateInfo"),count);
             if(!count || !infos || !output || count>65536)return call.done(static_cast<std::uint32_t>(VK_ERROR_INITIALIZATION_FAILED));
             memory.check(GuestAddress{output},std::size_t{count}*8,Access::Write);
@@ -1364,6 +1337,22 @@ std::optional<std::uint32_t> WindowsServices::invoke_vulkan(GuestState& state,Gu
             }
             if(immediate){static std::atomic<bool> noted{false};
                 if(!noted.exchange(true))std::fprintf(stderr,"[vulkan] 管線同步建立 allocators=%zu flags=0x%x count=%u\n",vulkan.allocators.size(),static_cast<unsigned>(flags_of(0)),count);}
+            const auto stages_of=[infos,graphics](std::uint32_t i)->std::span<VkPipelineShaderStageCreateInfo>{
+                if(!graphics)return {&static_cast<VkComputePipelineCreateInfo*>(infos)[i].stage,1};
+                auto& info=static_cast<VkGraphicsPipelineCreateInfo*>(infos)[i];
+                return {const_cast<VkPipelineShaderStageCreateInfo*>(info.pStages),info.pStages?info.stageCount:0}; // 本次呼叫的宿主副本
+            };
+            // 每個管線各階段的模組；客體給了不存在的 handle 時視為參數錯誤。
+            std::vector<std::vector<std::shared_ptr<CompactShaderModule>>> modules(count);
+            {
+                const std::lock_guard lock(pool.mutex);
+                for(std::uint32_t i=0;i<count;++i)for(const auto& stage:stages_of(i)){
+                    auto& module=modules[i].emplace_back();if(!stage.module)continue;
+                    const auto found=pool.modules.find(reinterpret_cast<CompactShaderModule*>(stage.module));
+                    if(found==pool.modules.end())return call.done(static_cast<std::uint32_t>(VK_ERROR_INITIALIZATION_FAILED));
+                    module=found->second;
+                }
+            }
             std::vector<std::shared_ptr<VulkanState::DeferredPipeline>> items(count);
             for(auto& item:items)item=std::make_shared<VulkanState::DeferredPipeline>();
             VkResult result=VK_SUCCESS;
@@ -1373,9 +1362,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_vulkan(GuestState& state,Gu
                     auto& base=base_of(i);
                     if((flags_of(i)&VK_PIPELINE_CREATE_DERIVATIVE_BIT) && base)base=pool.resolve(*reinterpret_cast<VulkanState::DeferredPipeline*>(base));
                 }
-                std::vector<VkPipeline> created(count,VK_NULL_HANDLE);
-                result=graphics?call.fn().vkCreateGraphicsPipelines(device,cache,count,static_cast<const VkGraphicsPipelineCreateInfo*>(infos),nullptr,created.data())
-                               :call.fn().vkCreateComputePipelines(device,cache,count,static_cast<const VkComputePipelineCreateInfo*>(infos),nullptr,created.data());
+                std::vector<VkPipeline> created(count,VK_NULL_HANDLE);const auto host_cache=cache?cache->host(call.fn().vkCreatePipelineCache):VkPipelineCache{VK_NULL_HANDLE};
+                CompactShaderModuleUse use;
+                for(std::uint32_t i=0;i<count;++i)if(const auto bound=use.bind(stages_of(i),modules[i],!host_cache);bound!=VK_SUCCESS)return call.done(static_cast<std::uint32_t>(bound));
+                result=graphics?call.fn().vkCreateGraphicsPipelines(device,host_cache,count,static_cast<const VkGraphicsPipelineCreateInfo*>(infos),nullptr,created.data())
+                               :call.fn().vkCreateComputePipelines(device,host_cache,count,static_cast<const VkComputePipelineCreateInfo*>(infos),nullptr,created.data());
+                if(cache)cache->pipelines.fetch_add(static_cast<std::uint64_t>(std::count_if(created.begin(),created.end(),[](auto item){return item!=VK_NULL_HANDLE;})),std::memory_order_relaxed);
                 for(std::uint32_t i=0;i<count;++i){items[i]->real.store(created[i]);items[i]->state.store(2);}
                 std::lock_guard lock(pool.mutex);
                 for(std::uint32_t i=0;i<count;++i)if(created[i])pool.live.emplace(items[i].get(),items[i]);
@@ -1393,11 +1385,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_vulkan(GuestState& state,Gu
                         const auto found=pool.live.find(reinterpret_cast<VulkanState::DeferredPipeline*>(base_of(i)));
                         if(found!=pool.live.end())base=found->second;
                     }
-                    item.build=[blocks,owner=vulkan_,shared=vulkan.pipeline_pool,base,device,target=cache,infos,graphics,i](bool pooled){
-                        // 就地（非背景）建立同樣用呼叫執行緒的私有快取，建立後立即合併：編譯期間不持有 cache_access
-                        //（持鎖等待基底管線時，正在建立基底的背景執行緒要先取得同一把鎖合併才會回報完成，會互相卡死）。
-                        const auto cache=pipeline_private_caches().use(owner,device,target);
-                        struct MergeNow {bool enabled;~MergeNow(){if(enabled)pipeline_private_caches().merge(true);}} merge_now{!pooled};
+                    item.build=[blocks,owner=vulkan_,shared=vulkan.pipeline_pool,base,device,program_cache=cache,modules=std::move(modules[i]),stages=stages_of(i),infos,graphics,i](PipelinePrivateCache* caches){
+                        const detail::AutoreleaseScope release_pool;
+                        // 就地（非背景）建立用完即丟自己的快取。程式沒有指定快取時，轉換結果保留在宿主模組內供同一模組的其他管線使用。
+                        PipelinePrivateCache local;
+                        const auto cache=program_cache?(caches?*caches:local).use(owner->fn.vkCreatePipelineCache,owner->fn.vkDestroyPipelineCache,device):VkPipelineCache{VK_NULL_HANDLE};
+                        CompactShaderModuleUse use;
+                        if(use.bind(stages,modules,!program_cache)!=VK_SUCCESS){std::fprintf(stderr,"[vulkan] 著色器模組重建失敗\n");return VkPipeline{VK_NULL_HANDLE};}
                         auto& handle=graphics?static_cast<VkGraphicsPipelineCreateInfo*>(infos)[i].basePipelineHandle:static_cast<VkComputePipelineCreateInfo*>(infos)[i].basePipelineHandle;
                         auto& flags=graphics?static_cast<VkGraphicsPipelineCreateInfo*>(infos)[i].flags:static_cast<VkComputePipelineCreateInfo*>(infos)[i].flags;
                         auto& index=graphics?static_cast<VkGraphicsPipelineCreateInfo*>(infos)[i].basePipelineIndex:static_cast<VkComputePipelineCreateInfo*>(infos)[i].basePipelineIndex;
@@ -1422,11 +1416,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_vulkan(GuestState& state,Gu
                                 const auto retried=owner->fn.vkCreateGraphicsPipelines(device,cache,1,&info,nullptr,&created);
                                 info.pVertexInputState=original;
                                 static std::atomic<unsigned> patched_count{0};
-                                if(retried==VK_SUCCESS){if(patched_count.fetch_add(1,std::memory_order_relaxed)<2)std::fprintf(stderr,"[vulkan] 補上缺少的頂點屬性後管線建立成功\n");return created;}
+                                if(retried==VK_SUCCESS){if(program_cache)program_cache->pipelines.fetch_add(1,std::memory_order_relaxed);if(patched_count.fetch_add(1,std::memory_order_relaxed)<2)std::fprintf(stderr,"[vulkan] 補上缺少的頂點屬性後管線建立成功\n");return created;}
                             }
                         }
                         if(status!=VK_SUCCESS){static std::atomic<unsigned> noted{0};
                             if(noted.fetch_add(1,std::memory_order_relaxed)<8)std::fprintf(stderr,"[vulkan] 延後建立的管線失敗 result=%d\n",static_cast<int>(status));}
+                        if(status==VK_SUCCESS && program_cache)program_cache->pipelines.fetch_add(1,std::memory_order_relaxed);
                         return status==VK_SUCCESS?created:VkPipeline{VK_NULL_HANDLE};
                     };
                     pool.pending.insert(item.sequence);pool.live.emplace(&item,items[i]);pool.queue.push_back(items[i]);
@@ -1448,58 +1443,61 @@ std::optional<std::uint32_t> WindowsServices::invoke_vulkan(GuestState& state,Gu
             for(std::uint32_t i=0;i<count;++i)memory.store(GuestAddress{output+std::uint64_t{i}*8},64,reinterpret_cast<std::uintptr_t>(items[i].get()));
             return call.done(static_cast<std::uint32_t>(VK_SUCCESS));
         }
-        // 管線快取的大型初始資料改在背景載入。MoltenVK 讀入初始資料時逐一同步編譯其中每個 Metal 著色器程式庫；Metal 自己的磁碟
-        // 快取是冷的時候（系統更新、清過快取、程式換了位置）數萬個程式庫要編數十分鐘以上，原本整段擋在協調者，視窗一直空白
-        //（Detroit: Become Human 約 300 MB、近十萬個管線）。改為：立即建立空快取交給程式；宿主背景執行緒以初始資料建立暫時快取，
-        // 完成後合併進程式的快取。期間建立的管線照常編譯（延後建立，見上），合併後才命中。X64ARM_VULKAN_ASYNC_CACHE_LOAD=0 關閉。
-        if(symbol=="vkCreatePipelineCache" && vulkan.allocators.empty() && arg(1) && arg(3)){
-            static const bool background=[]{const char* value=std::getenv("X64ARM_VULKAN_ASYNC_CACHE_LOAD");return !value || std::string_view(value)!="0";}();
-            const auto* info=background?static_cast<const VkPipelineCacheCreateInfo*>(call.in_struct(1,call.struct_id("VkPipelineCacheCreateInfo"),1)):nullptr;
-            if(info && !info->pNext && info->pInitialData && info->initialDataSize>=(std::size_t{1}<<20)){
-                const auto device=call.handle<VkDevice>(0);
-                const auto* bytes=static_cast<const std::uint8_t*>(info->pInitialData);
-                auto data=std::make_shared<std::vector<std::uint8_t>>(bytes,bytes+info->initialDataSize);
-                VkPipelineCacheCreateInfo empty=*info;empty.initialDataSize=0;empty.pInitialData=nullptr;
-                VkPipelineCache cache=VK_NULL_HANDLE;
-                const auto result=call.fn().vkCreatePipelineCache(device,&empty,nullptr,&cache);
-                if(result==VK_SUCCESS && cache){
-                    memory.store(GuestAddress{arg(3)},64,reinterpret_cast<std::uintptr_t>(cache));
-                    auto load=std::make_shared<VulkanState::PipelinePool::CacheLoad>();
-                    {std::lock_guard lock(pool.mutex);pool.cache_loads[cache]=load;++pool.active_loads;}
-                    const auto run=[owner=vulkan_,shared=vulkan.pipeline_pool,device,cache,data,load,flags=info->flags]{
-                        (void)pthread_set_qos_class_self_np(QOS_CLASS_UTILITY,0);
-                        const auto started=std::chrono::steady_clock::now();
-                        VkPipelineCacheCreateInfo full{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,nullptr,flags,data->size(),data->data()};
-                        VkPipelineCache loaded=VK_NULL_HANDLE;bool merged=false;
-                        if(owner->fn.vkCreatePipelineCache(device,&full,nullptr,&loaded)==VK_SUCCESS && loaded){
-                            {std::lock_guard guard(load->mutex);
-                                if(!load->cancelled){
-                                    std::lock_guard access(shared->cache_access);
-                                    merged=owner->fn.vkMergePipelineCaches(device,cache,1,&loaded)==VK_SUCCESS;
-                                    shared->cache_version.fetch_add(1,std::memory_order_relaxed);
-                                }}
-                            owner->fn.vkDestroyPipelineCache(device,loaded,nullptr);
-                        }
-                        std::fprintf(stderr,"[vulkan] 管線快取初始資料背景載入 bytes=%zu merged=%d seconds=%.1f\n",data->size(),merged?1:0,
-                            std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count());
-                        std::vector<std::function<void()>> teardown;
-                        {std::lock_guard lock(shared->mutex);
-                            if(const auto found=shared->cache_loads.find(cache);found!=shared->cache_loads.end() && found->second==load)shared->cache_loads.erase(found);
-                            if(!--shared->active_loads)teardown=std::move(shared->load_teardown);}
-                        for(auto& task:teardown)task();
-                    };
-                    try{std::thread(run).detach();}
-                    catch(const std::system_error&){run();} // 無法建立執行緒時就地載入（行為同原本的同步路徑）。
-                    return call.done(static_cast<std::uint32_t>(VK_SUCCESS));
-                }
+        if(symbol=="vkCreateShaderModule"){
+            const auto* info=static_cast<const VkShaderModuleCreateInfo*>(call.in_struct(1,call.struct_id("VkShaderModuleCreateInfo"),1));
+            if(!info || !arg(3))return call.done(static_cast<std::uint32_t>(VK_ERROR_INITIALIZATION_FAILED));
+            memory.check(GuestAddress{arg(3)},8,Access::Write);
+            const auto module=std::make_shared<CompactShaderModule>();
+            module->device=call.handle<VkDevice>(0);module->create=call.fn().vkCreateShaderModule;module->destroy=call.fn().vkDestroyShaderModule;
+            if(CompactShaderModule::compactable(*info)){
+                static const bool trace_modules=std::getenv("X64ARM_TRACE_VULKAN_MODULES")!=nullptr;
+                const auto started=trace_modules?clock_gettime_nsec_np(CLOCK_UPTIME_RAW):0;
+                module->store(*info,call.allocate(info->codeSize));
+                if(trace_modules)trace_compact_module(module->code.size(),module->code.stored_size(),clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-started);
+            }else{
+                module->resident=true;
+                if(const auto result=call.fn().vkCreateShaderModule(module->device,info,nullptr,&module->real);result!=VK_SUCCESS){module->real=VK_NULL_HANDLE;return call.done(static_cast<std::uint32_t>(result));}
             }
+            {const std::lock_guard lock(pool.mutex);pool.modules.emplace(module.get(),module);}
+            call.store64(arg(3),reinterpret_cast<std::uintptr_t>(module.get()));
+            return call.done(static_cast<std::uint32_t>(VK_SUCCESS));
         }
-        // 程式銷毀仍在背景載入初始資料的快取：取消合併（載入端合併期間持有同一把鎖，這裡會等它合併完）。
-        if(symbol=="vkDestroyPipelineCache" && arg(1)){
-            std::shared_ptr<VulkanState::PipelinePool::CacheLoad> load;
-            {std::lock_guard lock(pool.mutex);const auto found=pool.cache_loads.find(reinterpret_cast<VkPipelineCache>(static_cast<std::uintptr_t>(arg(1))));
-                if(found!=pool.cache_loads.end()){load=found->second;pool.cache_loads.erase(found);}}
-            if(load){std::lock_guard guard(load->mutex);load->cancelled=true;}
+        if(symbol=="vkDestroyShaderModule"){
+            decltype(pool.modules)::node_type removed; // 宿主物件在鎖外銷毀；排隊中的管線仍持有時由最後一個使用者銷毀
+            {const std::lock_guard lock(pool.mutex);removed=pool.modules.extract(reinterpret_cast<CompactShaderModule*>(static_cast<std::uintptr_t>(arg(1))));}
+            return call.done(0);
+        }
+        if(symbol=="vkCreatePipelineCache"){
+            if(!arg(1) || !arg(3))return call.done(static_cast<std::uint32_t>(VK_ERROR_INITIALIZATION_FAILED));
+            memory.check(GuestAddress{arg(3)},8,Access::Write);
+            const auto cache=std::make_shared<CompactPipelineCache>();cache->device=call.handle<VkDevice>(0);cache->destroy=call.fn().vkDestroyPipelineCache;
+            VkPhysicalDeviceProperties properties{};
+            if(const auto found=vulkan.devices.find(reinterpret_cast<std::uintptr_t>(cache->device));found!=vulkan.devices.end())call.fn().vkGetPhysicalDeviceProperties(found->second.physical,&properties);
+            cache->header={sizeof(VkPipelineCacheHeaderVersionOne),VK_PIPELINE_CACHE_HEADER_VERSION_ONE,properties.vendorID,properties.deviceID,{}};
+            std::memcpy(cache->header.pipelineCacheUUID,properties.pipelineCacheUUID,VK_UUID_SIZE);
+            {const std::lock_guard lock(pool.mutex);pool.caches.emplace(cache.get(),cache);}
+            call.store64(arg(3),reinterpret_cast<std::uintptr_t>(cache.get()));
+            return call.done(static_cast<std::uint32_t>(VK_SUCCESS));
+        }
+        if(symbol=="vkDestroyPipelineCache"){
+            decltype(pool.caches)::node_type removed;
+            {const std::lock_guard lock(pool.mutex);removed=pool.caches.extract(reinterpret_cast<CompactPipelineCache*>(static_cast<std::uintptr_t>(arg(1))));}
+            return call.done(0);
+        }
+        if(symbol=="vkGetPipelineCacheData"){
+            const auto cache=pool.find_cache(arg(1));const auto width=static_cast<std::uint8_t>(call.small()?32:64);
+            if(!cache || !arg(2))return call.done(static_cast<std::uint32_t>(VK_ERROR_INITIALIZATION_FAILED));
+            if(!arg(3)){memory.store(GuestAddress{arg(2)},width,cache->query());return call.done(static_cast<std::uint32_t>(VK_SUCCESS));}
+            bool complete=false;const auto bytes=cache->data(static_cast<std::size_t>(memory.load(GuestAddress{arg(2)},width)),complete);
+            if(!bytes.empty())memory.write(GuestAddress{arg(3)},bytes);
+            memory.store(GuestAddress{arg(2)},width,bytes.size());
+            return call.done(static_cast<std::uint32_t>(complete?VK_SUCCESS:VK_INCOMPLETE));
+        }
+        if(symbol=="vkMergePipelineCaches"){
+            const auto target=pool.find_cache(arg(1));const auto count=call.u32(2);const auto* sources=static_cast<const std::uint64_t*>(call.in_array(3,count,8,A_BYTES));
+            if(!target || (count && !sources))return call.done(static_cast<std::uint32_t>(VK_ERROR_INITIALIZATION_FAILED));
+            for(std::uint32_t i=0;i<count;++i)if(const auto source=pool.find_cache(sources[i]))target->pipelines.fetch_add(source->pipelines.load(std::memory_order_relaxed),std::memory_order_relaxed);
+            return call.done(static_cast<std::uint32_t>(VK_SUCCESS));
         }
         if(symbol=="vkDestroyPipeline"){
             const auto device=call.handle<VkDevice>(0);std::shared_ptr<VulkanState::DeferredPipeline> item;
@@ -1520,89 +1518,35 @@ std::optional<std::uint32_t> WindowsServices::invoke_vulkan(GuestState& state,Gu
             }
             return call.done(0);
         }
-        if(symbol=="vkDestroyShaderModule" || symbol=="vkDestroyPipelineLayout" || symbol=="vkDestroyRenderPass" ||
-           symbol=="vkDestroyDescriptorSetLayout" || symbol=="vkDestroyPipelineCache"){
+        if(symbol=="vkDestroyPipelineLayout" || symbol=="vkDestroyRenderPass" || symbol=="vkDestroyDescriptorSetLayout"){
             std::unique_lock lock(pool.mutex);
             if(!pool.pending.empty() && vulkan.allocators.empty()){
                 const auto device=call.handle<VkDevice>(0);const auto object=arg(1);const auto owner=vulkan_;
                 std::function<void()> task;
-                if(symbol=="vkDestroyShaderModule")task=[owner,device,object]{owner->fn.vkDestroyShaderModule(device,reinterpret_cast<VkShaderModule>(static_cast<std::uintptr_t>(object)),nullptr);};
-                else if(symbol=="vkDestroyPipelineLayout")task=[owner,device,object]{owner->fn.vkDestroyPipelineLayout(device,reinterpret_cast<VkPipelineLayout>(static_cast<std::uintptr_t>(object)),nullptr);};
+                if(symbol=="vkDestroyPipelineLayout")task=[owner,device,object]{owner->fn.vkDestroyPipelineLayout(device,reinterpret_cast<VkPipelineLayout>(static_cast<std::uintptr_t>(object)),nullptr);};
                 else if(symbol=="vkDestroyRenderPass")task=[owner,device,object]{owner->fn.vkDestroyRenderPass(device,reinterpret_cast<VkRenderPass>(static_cast<std::uintptr_t>(object)),nullptr);};
-                else if(symbol=="vkDestroyDescriptorSetLayout")task=[owner,device,object]{owner->fn.vkDestroyDescriptorSetLayout(device,reinterpret_cast<VkDescriptorSetLayout>(static_cast<std::uintptr_t>(object)),nullptr);};
-                else task=[owner,device,object]{owner->fn.vkDestroyPipelineCache(device,reinterpret_cast<VkPipelineCache>(static_cast<std::uintptr_t>(object)),nullptr);};
-                if(symbol=="vkDestroyPipelineCache")pool.cache_sizes.erase(reinterpret_cast<VkPipelineCache>(static_cast<std::uintptr_t>(object)));
+                else task=[owner,device,object]{owner->fn.vkDestroyDescriptorSetLayout(device,reinterpret_cast<VkDescriptorSetLayout>(static_cast<std::uintptr_t>(object)),nullptr);};
                 pool.retirement.enqueue(pool.next_sequence,std::move(task));
                 lock.unlock();return call.done(0);
             }
-        }else if(symbol=="vkGetPipelineCacheData"){
-            // 背景還有管線在建立時快取內容持續變動：程式若在每次變動後重新取出並存檔（Detroit: Become Human 約 890 MB），序列化與寫檔
-            // 會一再擋住協調者。X64ARM_VULKAN_EMPTY_CACHE_WHILE_PENDING=1 時期間改回傳同裝置一個空快取的內容；預設關閉——
-            // Detroit: Become Human 每幀查快取大小判斷進度，大小不成長會一直停在編譯畫面。
-            static const bool empty_while_pending=[]{const char* value=std::getenv("X64ARM_VULKAN_EMPTY_CACHE_WHILE_PENDING");return value && std::string_view(value)=="1";}();
-            bool pending;std::size_t backlog;{std::lock_guard lock(pool.mutex);backlog=pool.pending.size();pending=backlog!=0;}
-            static const bool trace_cache=std::getenv("X64ARM_TRACE_VULKAN_CACHE")!=nullptr;
-            if(trace_cache)std::fprintf(stderr,"[vulkan] vkGetPipelineCacheData pending=%zu data=%d\n",backlog,arg(3)?1:0);
-            if(empty_while_pending && pending && arg(2)){
-                const auto device=call.handle<VkDevice>(0);const bool small=call.small();
-                VkPipelineCache empty=VK_NULL_HANDLE;
-                {std::lock_guard lock(pool.mutex);const auto found=pool.empty_caches.find(device);if(found!=pool.empty_caches.end())empty=found->second;}
-                if(!empty){
-                    VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,nullptr,0,0,nullptr};
-                    if(call.fn().vkCreatePipelineCache(device,&info,nullptr,&empty)==VK_SUCCESS){std::lock_guard lock(pool.mutex);pool.empty_caches.emplace(device,empty);}
-                }
-                if(empty){
-                    std::size_t size=0;auto result=call.fn().vkGetPipelineCacheData(device,empty,&size,nullptr);
-                    if(result==VK_SUCCESS && arg(3)){
-                        const auto capacity=static_cast<std::size_t>(memory.load(GuestAddress{arg(2)},small?32:64));
-                        std::vector<std::uint8_t> data(size);result=call.fn().vkGetPipelineCacheData(device,empty,&size,data.data());
-                        if(result==VK_SUCCESS || result==VK_INCOMPLETE){
-                            const auto written=std::min(size,capacity);
-                            if(written)memory.write(GuestAddress{arg(3)},std::span<const std::uint8_t>(data.data(),written));
-                            if(written<size)result=VK_INCOMPLETE;
-                            size=written;
-                        }
-                    }
-                    if(result==VK_SUCCESS || result==VK_INCOMPLETE)memory.store(GuestAddress{arg(2)},small?32:64,size);
-                    if(trace_cache)std::fprintf(stderr,"[vulkan] 空快取 size=%zu result=%d\n",size,static_cast<int>(result));
-                    return call.done(static_cast<std::uint32_t>(result));
-                }
-            }
-        }
-        if(symbol=="vkGetPipelineCacheData" || symbol=="vkMergePipelineCaches"){
-            const bool size_query=symbol=="vkGetPipelineCacheData" && !arg(3) && arg(2);
-            const auto cache=call.handle<VkPipelineCache>(1);const bool small=call.small();
-            if(size_query){
-                std::lock_guard lock(pool.mutex);
-                const auto found=pool.cache_sizes.find(cache);const auto version=pool.cache_version.load(std::memory_order_relaxed);
-                if(found!=pool.cache_sizes.end() && (found->second.version==version ||
-                   (!pool.pending.empty() && std::chrono::steady_clock::now()-found->second.computed<std::chrono::seconds(10)))){
-                    memory.store(GuestAddress{arg(2)},small?32:64,found->second.size);return call.done(static_cast<std::uint32_t>(VK_SUCCESS));
-                }
-            }
-            if(symbol=="vkMergePipelineCaches")pool.cache_version.fetch_add(1,std::memory_order_relaxed);
-            const auto version=pool.cache_version.load(std::memory_order_relaxed);
-            std::optional<std::uint32_t> result;
-            {std::lock_guard lock(pool.cache_access);result=vulkan_dispatch(call,command->second);}
-            if(size_query && call.result()==static_cast<std::uint64_t>(VK_SUCCESS)){
-                const auto size=static_cast<std::size_t>(memory.load(GuestAddress{arg(2)},small?32:64));
-                std::lock_guard lock(pool.mutex);pool.cache_sizes[cache]={size,version,std::chrono::steady_clock::now()};
-            }
-            return result;
         }
         if(symbol=="vkDestroyDevice"){
-            // 裝置銷毀前取消尚未開始的建立，建立中的等到完成。vkGetPipelineCacheData／vkMergePipelineCaches 不等待：回傳當下的快取內容
-            //（Metal 編譯服務只並行數個，等全部暖機項目落定要十多分鐘，期間協調者停住、畫面凍結）。
+            // 裝置銷毀前取消尚未開始的建立，建立中的等到完成。
             {
                 std::vector<std::shared_ptr<VulkanState::DeferredPipeline>> queued;
                 {std::lock_guard lock(pool.mutex);queued.assign(pool.queue.begin(),pool.queue.end());pool.queue.clear();}
                 for(auto& item:queued){int expected=0;if(item->state.compare_exchange_strong(expected,1,std::memory_order_acq_rel))pool.finish(*item,VK_NULL_HANDLE);}
             }
             pool.drain();
-            // 本裝置的空快取（見 vkGetPipelineCacheData）隨裝置一起銷毀。
-            {const auto device=call.handle<VkDevice>(0);VkPipelineCache empty=VK_NULL_HANDLE;
-                {std::lock_guard lock(pool.mutex);const auto found=pool.empty_caches.find(device);if(found!=pool.empty_caches.end()){empty=found->second;pool.empty_caches.erase(found);}}
-                if(empty)call.fn().vkDestroyPipelineCache(device,empty,nullptr);}
+            // 屬於本裝置的宿主快取，以及客體沒有銷毀的模組與快取，都在裝置之前銷毀。
+            const auto device=call.handle<VkDevice>(0);
+            std::vector<std::shared_ptr<PipelinePrivateCache>> private_caches;std::vector<std::shared_ptr<void>> removed;
+            {
+                const std::lock_guard lock(pool.mutex);private_caches=pool.private_caches;
+                const auto collect=[&](auto& table){std::erase_if(table,[&](auto& item){if(item.second->device!=device)return false;removed.push_back(std::move(item.second));return true;});};
+                collect(pool.modules);collect(pool.caches);
+            }
+            for(const auto& cache:private_caches)cache->forget(device);
         }
     }
     if(!stats){

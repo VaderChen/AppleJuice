@@ -95,4 +95,42 @@ public:
         else end();
     }
 };
+// 連續的 GPU 複製共用一個 blit encoder：每個 encoder 在 CPU 與 GPU 都有起訖成本，也各要等待並更新一次串接 fence。
+// 只合併彼此沒有「寫入重疊」的複製；重疊時先結束目前的 encoder，順序由 encoder 之間的資源追蹤／fence 保證。
+// 重疊以實體範圍判斷，不看物件：同一堆積上的放置資源、同一塊宿主記憶體的不同緩衝都能比出別名。
+class MetalCopyBatch final {
+public:
+    // space 相同的兩筆以 [first,last) 比較；同一貼圖物件改比層級、切片與區域。
+    struct Access {
+        const void* space{};std::uint64_t first{},last{};
+        const void* texture{};std::uint32_t level{},slice{};std::array<std::uint32_t,6> box{};
+        bool write{};
+        bool conflicts(const Access& other)const noexcept{
+            if((!write && !other.write) || space!=other.space)return false;
+            if(texture && texture==other.texture){
+                if(level!=other.level || slice!=other.slice)return false;
+                for(unsigned i=0;i<3;++i)if(box[i]>=other.box[i+3] || other.box[i]>=box[i+3])return false;
+                return true;
+            }
+            return first<other.last && other.first<last;
+        }
+    };
+private:
+    std::array<Access,64> used_{};
+    std::size_t count_{};
+    std::optional<MetalEncoderScope> scope_;
+public:
+    std::uint64_t encoders{},joined{};
+    void end()noexcept{scope_.reset();count_=0;}
+    // begin 會先結束進行中的 encoder（可能提交前一批），再建立新的；丟出例外時沒有 encoder 開著。
+    template<class Begin>
+    id<MTLBlitCommandEncoder> encoder(bool allow,const std::array<Access,2>& next,Begin&& begin){
+        bool reuse=allow && scope_ && count_+next.size()<=used_.size();
+        for(std::size_t i=0;reuse && i<count_;++i)for(const auto& access:next)if(access.conflicts(used_[i])){reuse=false;break;}
+        if(reuse)++joined;
+        else{end();scope_.emplace(begin());++encoders;}
+        if(allow)for(const auto& access:next)used_[count_++]=access;
+        return (id<MTLBlitCommandEncoder>)scope_->get();
+    }
+};
 }

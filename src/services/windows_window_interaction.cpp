@@ -33,15 +33,27 @@ void trace_move_size(const char* stage,std::uint64_t id,std::uint64_t thread,std
 }
 }
 std::span<const WindowsServiceDescriptor> gui_move_size_service_descriptors(){
-    static constexpr WindowsServiceDescriptor table[]{{"internal-window-interaction","ReadMessage",4},{"internal-window-interaction","ActivateFocus",1}};return table;
+    static constexpr WindowsServiceDescriptor table[]{{"internal-window-interaction","ReadMessage",4},{"internal-window-interaction","ActivateFocus",1},{"internal-window-interaction","StateChanged",2}};return table;
 }
 std::uint64_t WindowsServices::gui_root_window(std::uint64_t handle)const {
     for(unsigned depth=0;depth<64;++depth){const auto window=gui_.windows.find(handle);if(window==gui_.windows.end())return 0;
         if(!window->second.parent)return handle;handle=window->second.parent;}
     return 0;
 }
+// 其他程序有顯示中的視窗疊在上方；常駐置頂的視窗本來就在上方，不算。
+bool WindowsServices::foreign_window_above(std::uint64_t handle){
+    if(!shared_windows_)return false;
+    for(const auto item:snapshot_window_order(shared_windows_.get(),{})){
+        if(item==handle)return false;
+        if(gui_.windows.contains(item))continue;
+        if(const auto info=shared_gui_window(item,false);info && info->visible && info->show!=2 && !(info->ex_style&8U))return true;
+    }
+    return false;
+}
 void WindowsServices::raise_gui_window(std::uint64_t handle){
     const auto found=gui_.windows.find(handle);if(found==gui_.windows.end())return;
+    // 宿主前景可能比疊放順序先更新，瀏覽器核心收到前景通知時算到的仍是舊順序；提到其他程序上方後再通知一次。
+    if(foreign_window_above(handle))gui_.event_tracking.foreground=0;
     std::vector<std::uint64_t> group;
     // 同一 owner 群組仍保持 popup 在 owner 上方，不能把 owner 蓋到 popup 上。
     const auto owned=[&](std::uint64_t item){for(unsigned n=0;n<64 && item;++n){if(item==handle)return true;const auto entry=gui_.windows.find(item);if(entry==gui_.windows.end() || entry->second.parent)break;item=entry->second.owner;}return false;};
@@ -50,8 +62,15 @@ void WindowsServices::raise_gui_window(std::uint64_t handle){
     auto position=gui_.z_order.begin();
     if(!(found->second.ex_style&8U))while(position!=gui_.z_order.end()){
         const auto item=gui_.windows.find(*position);if(item!=gui_.windows.end() && !item->second.parent && !(item->second.ex_style&8U))break;++position;}
-    auto after=position==gui_.z_order.begin()?0:*(position-1);
     gui_.z_order.insert(position,group.begin(),group.end());
+    // 共用順序以所有程序的置頂視窗為界；本程序的置頂視窗可能隱藏在順序後段，不能拿來當位置。
+    std::uint64_t after=0;
+    if(shared_windows_ && !(found->second.ex_style&8U))for(const auto item:snapshot_window_order(shared_windows_.get(),{})){
+        if(std::find(group.begin(),group.end(),item)!=group.end())continue;
+        const auto info=shared_gui_window(item,false);if(!info || info->parent)continue;
+        if(!(info->ex_style&8U))break;
+        after=item;
+    }
     for(const auto item:group){publish_window_order(shared_windows_.get(),item,after);after=item;}
     if(native_gui_)for(auto it=group.rbegin();it!=group.rend();++it)native_gui_->reorder(*it,0);
 }
@@ -169,6 +188,8 @@ std::optional<std::uint32_t> WindowsServices::resume_gui_mouse(GuestState& state
                 message.window=current.parent;input.tested.push_back(message.window);callback(GuiMouseInput::Stage::Hit,{{resolve("user32.dll","SendMessageW").value,{message.window,0x84,0,xy(message.point[0],message.point[1])}}});return std::nullopt;}
         }
         if(input.hit<=0)return finish();
+        // 點擊已在作用中的視窗不重送啟用訊息，但仍要回到其他程序的視窗上方。
+        if(button_down(message.message) && gui_.active==input.root && !gui_.capture && foreign_window_above(input.root))raise_gui_window(input.root);
         if(button_down(message.message) && (gui_.active!=input.root || (native_gui_ && !native_gui_->input_active())) && !gui_.capture){
             callback(GuiMouseInput::Stage::Activate,{{resolve("user32.dll",gui_.windows.at(message.window).unicode?"SendMessageW":"SendMessageA").value,{message.window,0x21,input.root,static_cast<std::uint32_t>(input.hit)|(std::uint64_t{message.message}<<16)}}});return std::nullopt;
         }
@@ -205,6 +226,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_move_size(GuestState& s
         if(window==gui_.windows.end() || gui_.active!=handle || window->second.show_command==2 || gui_root_window(gui_.focus)==handle){
             call.return_to(state,0);return std::nullopt;}
         return invoke_gui_support(state,memory,{"user32.dll","SetFocus",1});
+    }
+    if(service.symbol=="StateChanged"){
+        const auto window=gui_.windows.find(call(0));
+        if(window==gui_.windows.end() || window->second.destroying || !window->second.procedure){call.return_to(state,0);return std::nullopt;}
+        GuiWindowPosition item;item.window=call(0);item.flags=static_cast<std::uint32_t>(call(1));
+        return start_gui_window_pos(state,memory,{item},true);
     }
     if(runtime_.callbacks.empty() || runtime_.callbacks.back().continuation!=Continuation::GuiMoveSize || gui_move_size_interrupted(runtime_.callbacks.back().value)){call.return_to(state,UINT32_MAX);return std::nullopt;}
     return invoke_gui(state,memory,{"user32.dll","GetMessageW",4});

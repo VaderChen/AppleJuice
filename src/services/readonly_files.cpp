@@ -12,6 +12,7 @@
 #include "x64arm/security_access.hpp"
 #include "x64arm/unicode.hpp"
 #include "directory_overlay.hpp"
+#include "shared_file_lock.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -116,7 +117,21 @@ struct HostFileState {
 #endif
     }
 };
-struct HostFileRegistry { std::map<std::tuple<std::uint64_t,std::uint64_t,bool>,std::weak_ptr<HostFileState>> files; };
+struct HostFileRegistry { std::map<std::tuple<std::uint64_t,std::uint64_t,bool>,std::weak_ptr<HostFileState>> files; std::size_t sweep_at{64}; };
+namespace {
+// Windows 的刪除、改名與取代都是一次帶 DELETE 權限的開檔。只查一次共用狀態再動手會留下空窗：其他程序可在兩者之間
+// 以不分享刪除的方式開檔，卻仍被刪掉。作業期間登記一筆 DELETE 開檔，衝突的開檔與這個作業只有一方會成功。
+std::uint32_t hold_deletion(const std::shared_ptr<HostFileState>& state,std::shared_ptr<SharedFileLease>& lease){
+    if(!state)return 0;
+    if(state->record_error)return state->record_error;
+#if defined(__APPLE__)
+    if(state->shared){auto [held,error]=state->shared->acquire(0,0x10000U,7);if(error)return error;lease=std::move(held);}
+#else
+    (void)lease;
+#endif
+    return 0;
+}
+}
 std::shared_ptr<HostFileState> ReadOnlyFiles::file_state(const FileMetadata& info,bool create,bool volume_device) {
     if(!host_files_) {if(!create)return {};host_files_=std::make_shared<HostFileRegistry>();}
     const auto key=std::tuple{info.device,info.id,volume_device};
@@ -128,7 +143,11 @@ std::shared_ptr<HostFileState> ReadOnlyFiles::file_state(const FileMetadata& inf
 #endif
     if(!create && !shared && !record_error)return {};
     // 回收 weak registry，不因長時間反覆開啟暫存檔而累積條目。
-    std::erase_if(host_files_->files,[](const auto& entry){return entry.second.expired();});
+    // 數量比上次清理後加倍才掃一次，避免同時開著大量檔案時每次開檔都走訪整份表。
+    if(host_files_->files.size()>=host_files_->sweep_at){
+        std::erase_if(host_files_->files,[](const auto& entry){return entry.second.expired();});
+        host_files_->sweep_at=std::max<std::size_t>(64,host_files_->files.size()*2);
+    }
     auto state=std::make_shared<HostFileState>();state->shared=std::move(shared);state->record_error=record_error;host_files_->files.emplace(key,state);return state;
 }
 std::uint32_t ReadOnlyFiles::sharing_error(const FileMetadata& info,std::uint32_t access,std::uint32_t sharing,const HostFile* owner,bool volume_device) {
@@ -1177,6 +1196,9 @@ FileInformation ReadOnlyFiles::information_resolved(Resolved resolved,std::uint3
     const auto name=resolved.security_leaf.empty()?".":resolved.security_leaf.c_str();
     if(!effective && !writable_)if(const auto found=cache_->metadata.get(resolved.key)){if(const auto error=authorize_at(parent.value,name,0x80U))return {resolved.key,{},error};return {resolved.key,*found,0};}
     // 屬性查詢不要求內容／目錄列舉；所有路徑查詢保留 NOFOLLOW 與 inode 驗證。
+    // 查詢途中被其他程序變更（目錄的 ctime 隨子項目增刪而變）時重讀，持續變動才回報 1237。
+    for(unsigned attempt=0;;++attempt){
+    const bool again=attempt<security::file_change_retries;
     struct stat value{};if(::fstatat(parent.value,name,&value,AT_SYMLINK_NOFOLLOW)<0)return {resolved.key,{},native_error()};
     if(const auto error=authorize_at(parent.value,name,0x80U,effective))return {resolved.key,{},error};
 #if defined(__APPLE__)
@@ -1185,17 +1207,18 @@ FileInformation ReadOnlyFiles::information_resolved(Resolved resolved,std::uint3
     FileDescriptor fd{::openat(parent.value,name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK)};
 #endif
     if(fd.value<0 && errno!=EACCES && errno!=EPERM)return {resolved.key,{},native_error()};
-    if(fd.value>=0){struct stat identity{};if(::fstat(fd.value,&identity)<0)return {resolved.key,{},native_error()};if(value.st_dev!=identity.st_dev || value.st_ino!=identity.st_ino)return {resolved.key,{},1237};}
-    std::uint32_t metadata_error{};const auto info=metadata(value,fd.value,parent.value,name,&metadata_error);if(metadata_error)return {resolved.key,{},metadata_error};
+    if(fd.value>=0){struct stat identity{};if(::fstat(fd.value,&identity)<0)return {resolved.key,{},native_error()};if(value.st_dev!=identity.st_dev || value.st_ino!=identity.st_ino){if(again)continue;return {resolved.key,{},1237};}}
+    std::uint32_t metadata_error{};const auto info=metadata(value,fd.value,parent.value,name,&metadata_error);if(metadata_error==1237 && again)continue;if(metadata_error)return {resolved.key,{},metadata_error};
     struct stat after{};if(::fstatat(parent.value,name,&after,AT_SYMLINK_NOFOLLOW)<0)return {resolved.key,{},native_error()};
 #if defined(__APPLE__)
     const auto before_change=value.st_ctimespec,after_change=after.st_ctimespec;
 #else
     const auto before_change=value.st_ctim,after_change=after.st_ctim;
 #endif
-    if(value.st_dev!=after.st_dev || value.st_ino!=after.st_ino || value.st_mode!=after.st_mode || before_change.tv_sec!=after_change.tv_sec || before_change.tv_nsec!=after_change.tv_nsec)return {resolved.key,{},1237};
+    if(value.st_dev!=after.st_dev || value.st_ino!=after.st_ino || value.st_mode!=after.st_mode || before_change.tv_sec!=after_change.tv_sec || before_change.tv_nsec!=after_change.tv_nsec){if(again)continue;return {resolved.key,{},1237};}
     if(!writable_)cache_->metadata.put(resolved.key,info);
     return {resolved.key, info, 0};
+    }
 #endif
 }
 DirectorySnapshot ReadOnlyFiles::list(std::string path) {return list(std::move(path),{});}
@@ -1652,15 +1675,22 @@ OpenHostFile ReadOnlyFiles::open_host(std::string path,std::uint32_t access,std:
     if(existed && S_ISDIR(previous.st_mode)) {if(!(flags_value&0x02000000U) || disposition!=3)return {parent.key,{},{},5,true};flags=(flags&~O_ACCMODE)|O_RDONLY|O_DIRECTORY;}
     FileDescriptor fd;std::vector<std::uint8_t> security;
     const bool can_create=disposition==1 || disposition==2 || disposition==4;
-    if(existed && disposition!=1)fd.value=::openat(directory.value,leaf.c_str(),flags);
-    if(fd.value<0 && can_create && (!existed || disposition==1 || errno==ENOENT)){
-        existed=false;
-        if(const auto error=authorize(directory.value,2U))return {parent.key,{},{},error,false};
-        security=creation_security(directory.value,false,creation?creation():std::vector<std::uint8_t>{});
-        fd.value=::openat(directory.value,leaf.c_str(),flags|O_CREAT|O_EXCL,0666);existed=fd.value<0 && errno==EEXIST;
+    // 其他程序可能在「開既有檔」與「建立新檔」之間刪除或建立同名檔案；可建立的開檔要重試，不能把找不到檔案回給呼叫端。
+    bool prepared=false;
+    for(unsigned attempt=0;;++attempt){
         if(existed && disposition!=1)fd.value=::openat(directory.value,leaf.c_str(),flags);
-        else if(existed)return {parent.key,{},{},80,true};
-    }else if(fd.value<0 && !existed && !can_create)fd.value=::openat(directory.value,leaf.c_str(),flags);
+        if(fd.value<0 && can_create && (!existed || disposition==1 || errno==ENOENT)){
+            existed=false;
+            if(!prepared){
+                if(const auto error=authorize(directory.value,2U))return {parent.key,{},{},error,false};
+                security=creation_security(directory.value,false,creation?creation():std::vector<std::uint8_t>{});prepared=true;
+            }
+            fd.value=::openat(directory.value,leaf.c_str(),flags|O_CREAT|O_EXCL,0666);existed=fd.value<0 && errno==EEXIST;
+            if(existed && disposition==1)return {parent.key,{},{},80,true};
+            if(existed && attempt<security::file_change_retries)continue;
+        }else if(fd.value<0 && !existed && !can_create)fd.value=::openat(directory.value,leaf.c_str(),flags);
+        break;
+    }
     if(fd.value<0){
         const auto host_errno=errno;const auto error=native_error();
         if(std::getenv("X64ARM_TRACE_SECURITY_ERRORS") && error==5){
@@ -1671,9 +1701,9 @@ OpenHostFile ReadOnlyFiles::open_host(std::string path,std::uint32_t access,std:
     }
     struct stat info{};if(::fstat(fd.value,&info)<0)return {parent.key,{},{},native_error(),existed};
     struct IncompleteOpen {
-        int directory;const std::string& leaf;const struct stat& identity;bool cleanup;
-        ~IncompleteOpen() {struct stat current{};if(cleanup && ::fstatat(directory,leaf.c_str(),&current,AT_SYMLINK_NOFOLLOW)==0 && current.st_dev==identity.st_dev && current.st_ino==identity.st_ino)(void)::unlinkat(directory,leaf.c_str(),0);}
-    } incomplete{directory.value,leaf,info,!existed};
+        int directory;const std::string& leaf;const struct stat& identity;bool cleanup;const std::string& session;
+        ~IncompleteOpen() {if(!cleanup)return;struct stat current{};const detail::DirectoryNameLock names(session,directory);if(::fstatat(directory,leaf.c_str(),&current,AT_SYMLINK_NOFOLLOW)==0 && current.st_dev==identity.st_dev && current.st_ino==identity.st_ino)(void)::unlinkat(directory,leaf.c_str(),0);}
+    } incomplete{directory.value,leaf,info,!existed,shared_session_};
     if(!existed) {
         if(file_template){
             const auto original=file_template();if(original.error)return {parent.key,{},{},original.error,false};
@@ -1699,7 +1729,8 @@ OpenHostFile ReadOnlyFiles::open_host(std::string path,std::uint32_t access,std:
     if(deleting && S_ISDIR(info.st_mode))return {parent.key,{},{},50,existed};
     const auto details=metadata(info,fd.value);
     if(existed && writable && (details.attributes&1U))return {parent.key,{},{},5,true};
-    if(const auto error=sharing_error(details,access,sharing))return {parent.key,{},{},error,existed};
+    // 剛建立、還沒登記共用狀態時，其他程序可能已先開到這個檔案。衝突表示檔案已有使用者，不能當成未完成的建立而清除。
+    if(const auto error=sharing_error(details,access,sharing)){incomplete.cleanup=false;return {parent.key,{},{},error,existed};}
     if(deleting && (details.attributes&1U))return {parent.key,{},{},5,existed};
     auto state=file_state(details,true);
     std::erase_if(state->opens,[](const auto& weak){return weak.expired();});
@@ -1718,9 +1749,16 @@ OpenHostFile ReadOnlyFiles::open_host(std::string path,std::uint32_t access,std:
     state->opens.push_back(file);
     if(disposition==2 || disposition==5) {if(const auto error=file->truncate(0))return {parent.key,{},{},error,existed};}
     file->delete_target_=std::move(deletion);file->delete_on_close_=deleting;
-    if(const auto error=attach_shared_file(*file))return {parent.key,{},{},error,existed};
+    if(const auto error=attach_shared_file(*file)){if(error==32 || error==5)incomplete.cleanup=false;return {parent.key,{},{},error,existed};}
     incomplete.cleanup=false;
-    return {parent.key,file,file->information().metadata,0,existed};
+    const auto opened=file->information().metadata;
+    // 開啟或建立後、登記共用狀態前，其他程序看不到這個 handle 而把檔案刪除：重新開檔，不能交出已不存在的檔案。
+    constexpr unsigned file_reopen_limit=16;static thread_local unsigned reopening=0;
+    if(!deleting && !opened.links && S_ISREG(info.st_mode) && reopening<file_reopen_limit){
+        struct Depth{Depth(){++reopening;}~Depth(){--reopening;}} depth;
+        file.reset();return open_host(path,access,disposition,flags_value,sharing,creation,file_template);
+    }
+    return {parent.key,file,opened,0,existed};
 #endif
 } catch(const SecurityDescriptorError& error){return {{},{},{},error.code,false};}catch(const std::bad_alloc&) {return {{},{},{},8,false};}
 std::uint32_t ReadOnlyFiles::create_directory(std::string path,const std::function<std::vector<std::uint8_t>()>& creation,std::string template_path) try {
@@ -1826,7 +1864,9 @@ std::uint32_t ReadOnlyFiles::remove(std::string path,bool directory) try {
     if(const auto error=authorize_delete(fd.value,leaf))return error;
     const auto info=metadata(identity);
     if(const auto error=sharing_error(info,0x10000U,7))return error;
-    if(const auto state=file_state(info)) {
+    const auto state=file_state(info);std::shared_ptr<SharedFileLease> deleting;
+    if(!directory)if(const auto error=hold_deletion(state?state:file_state(info,true),deleting))return error;
+    if(state) {
         // 已開啟／曾發布共享紀錄的目錄也有刪除生命週期；仍須先驗證為空。
         if(directory){
             FileDescriptor contents{::openat(fd.value,leaf.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW)};
@@ -1845,7 +1885,17 @@ std::uint32_t ReadOnlyFiles::remove(std::string path,bool directory) try {
         if(state->shared){auto [index,error]=state->shared->target(deletion->directory,deletion->leaf,info,directory);if(error)return error;deletion->shared_index=index;if(const auto code=state->shared->disposition(index,true))return code;}
         state->targets.push_back(deletion);deletion->pending=true;state->pending=true;return 0;
     }
-    return ::unlinkat(fd.value,leaf.c_str(),directory?AT_REMOVEDIR:0)<0?native_error():0;
+    {
+        const detail::DirectoryNameLock names(shared_session_,fd.value);
+        // 目錄可能剛被改名或重建；檔名已指向另一個檔案時不能照原本的檢查結果刪除。
+        struct stat current{};if(::fstatat(fd.value,leaf.c_str(),&current,AT_SYMLINK_NOFOLLOW)<0)return native_error();
+        if(current.st_dev==identity.st_dev && current.st_ino==identity.st_ino)
+            return ::unlinkat(fd.value,leaf.c_str(),directory?AT_REMOVEDIR:0)<0?native_error():0;
+    }
+    static thread_local unsigned renewed=0;
+    if(renewed>=16U)return 32;
+    struct Depth{Depth(){++renewed;}~Depth(){--renewed;}} depth;
+    deleting.reset();return remove(std::move(path),directory);
 #endif
 } catch(const std::bad_alloc&) {return 8;}
 std::uint32_t ReadOnlyFiles::symbolic_link(std::string link,std::string target,bool directory) try {
@@ -2016,6 +2066,9 @@ std::uint32_t ReadOnlyFiles::replace(std::string original,std::string replacemen
     if((old_info.attributes|new_info.attributes)&1U)return 5;
     if(const auto e=sharing_error(old_info,0x10000U|0x80000000U,7))return e;
     if(const auto e=sharing_error(new_info,0x10000U|0x80000000U|0x40000000U,7))return e;
+    std::shared_ptr<SharedFileLease> replacing_old,replacing_new;
+    if(const auto e=hold_deletion(file_state(old_info,true),replacing_old))return e;
+    if(const auto e=hold_deletion(file_state(new_info,true),replacing_new))return e;
     std::string old_leaf,backup_leaf;
     const auto parent=resolve(original,true,&old_leaf);FileDescriptor old_parent{parent.descriptor};if(parent.error)return parent.error;
     if(const auto error=authorize_delete(old_parent.value,old_leaf))return error;
@@ -2056,6 +2109,8 @@ std::uint32_t ReadOnlyFiles::replace(std::string original,std::string replacemen
 #endif
     if(const auto e=set_descriptor_attributes(fresh_fd.value,new_stat,old_info.attributes);e && !(flags&2U))return e;
 #if defined(__APPLE__)
+    // 共用紀錄以建立時間辨識檔案；改寫之前先放開替換檔，之後由改名步驟重新占住。
+    replacing_new.reset();
     const auto duplicate=::fcntl(fresh_fd.value,F_DUPFD_CLOEXEC,0);if(duplicate<0)return native_error();
     {HostFile file(duplicate);if(const auto e=file.set_times(old_info.created,0,0);e && !(flags&2U))return e;}
 #endif
@@ -2102,10 +2157,14 @@ std::uint32_t ReadOnlyFiles::rename(std::string from,std::string to,bool replace
     if(const auto error=authorize(second.value,S_ISDIR(original_entry.st_mode)?4U:2U))return error;
     if(owner){const auto expected=owner->information();if(expected.error)return expected.error;if(expected.metadata.device!=original_metadata.device || expected.metadata.id!=original_metadata.id)return 2;}
     if(const auto error=sharing_error(original_metadata,0x10000U,7,owner))return error;
-    if(::fstatat(second.value,to_name.c_str(),&existing,AT_SYMLINK_NOFOLLOW)==0) {
+    std::shared_ptr<SharedFileLease> moving,replacing; // 以 handle 改名時，該 handle 本身已占住來源。
+    if(!owner && S_ISREG(original_entry.st_mode))if(const auto error=hold_deletion(file_state(original_metadata,true),moving))return error;
+    const bool occupied=::fstatat(second.value,to_name.c_str(),&existing,AT_SYMLINK_NOFOLLOW)==0;
+    if(occupied) {
         if(const auto error=authorize_delete(second.value,to_name))return error;
         if(!S_ISREG(existing.st_mode) || !(existing.st_mode&S_IWUSR))return 5;
         if(const auto error=sharing_error(metadata(existing),0x10000U,7))return error;
+        if(const auto error=hold_deletion(file_state(metadata(existing),true),replacing))return error;
     }
     struct Relocation {std::shared_ptr<HostDeleteTarget> original,replacement;};std::vector<Relocation> relocations;
     const auto state=file_state(original_metadata);
@@ -2117,6 +2176,18 @@ std::uint32_t ReadOnlyFiles::rename(std::string from,std::string to,bool replace
     }
     int moved=-1;std::uint32_t move_error=0;const bool different_volume=source.volume && target.volume && source.volume!=target.volume;
     const auto native_move=[&]()->std::uint32_t {
+    const detail::DirectoryNameLock names(shared_session_,first.value,second.value);
+    // 檢查之後目標可能已換成其他程序剛建立並開著的檔案：身分不同時回報使用中，不能覆蓋沒有檢查過的檔案。
+    struct stat current{};const bool present=::fstatat(second.value,to_name.c_str(),&current,AT_SYMLINK_NOFOLLOW)==0;
+    if(replace && (present!=occupied || (present && (current.st_dev!=existing.st_dev || current.st_ino!=existing.st_ino))))return 32;
+#if defined(__APPLE__)
+    if(replace && !present){
+        moved=::renameatx_np(first.value,from_name.c_str(),second.value,to_name.c_str(),RENAME_EXCL);
+        if(moved==0)return 0;
+        if(errno==EEXIST)return 32;
+        if(errno!=ENOTSUP && errno!=EINVAL)return native_error();
+    }
+#endif
     if(!replace) {
 #if defined(__APPLE__)
         moved=::renameatx_np(first.value,from_name.c_str(),second.value,to_name.c_str(),RENAME_EXCL);

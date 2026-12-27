@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -45,6 +46,9 @@ static_assert(sizeof(Header)<=slots_offset && std::atomic<std::uint64_t>::is_alw
 // 記錄：完整鍵、原始／存放長度（相等表示未壓縮）與存放內容的 FNV-1a；其後緊接存放內容，8 位元組對齊。
 struct Record {ShaderCacheKey key;std::uint32_t raw_size,stored_size;std::uint64_t checksum;};
 static_assert(sizeof(Record)%8==0);
+// 內容是轉譯後的著色器原始碼與反射資料。每款遊戲數千筆、整段隨遊戲常駐，因此選壓縮率較高的 LZFSE。
+// 解壓時間遠低於其後的 Metal 編譯；壓縮只在首次轉譯後執行一次。共用字典只再少一點，未採用。格式由轉譯版本（含本檔雜湊）區分，不會讀到其他編碼的區段。
+constexpr auto record_codec=COMPRESSION_LZFSE;
 struct Counters {std::atomic<std::uint64_t> lookups{},hits{},misses{},stores{},rejects{},corrupt{};};
 Counters& counters() noexcept {static Counters value;return value;}
 std::uint64_t fnv(std::span<const std::uint8_t> bytes) noexcept {
@@ -282,32 +286,39 @@ public:
         }
         return result;
     }
-    std::optional<std::vector<std::uint8_t>> find(const ShaderCacheKey& key) const {
+    // 回傳已發布記錄的位置；記錄只追加且不可變，位置在程序結束前一直有效。
+    std::optional<std::uint64_t> locate(const ShaderCacheKey& key) const noexcept {
         std::uint64_t hash;std::memcpy(&hash,key.data(),8);
         const auto mask=(std::uint64_t{1}<<slot_bits_)-1;
         for(unsigned probe=0;probe<probe_limit;++probe){
             const auto offset=slots()[(hash+probe)&mask].load(std::memory_order_acquire);
             if(!offset)return std::nullopt;
             if(!valid_offset(offset)){++counters().corrupt;return std::nullopt;}
-            const auto found=record(offset);
-            if(found.key!=key)continue;
-            if(found.raw_size>payload_limit || found.stored_size>found.raw_size || found.stored_size>capacity_-offset-sizeof(Record)){++counters().corrupt;return std::nullopt;}
-            const std::span<const std::uint8_t> stored(base_+offset+sizeof(Record),found.stored_size);
-            if(fnv(stored)!=found.checksum){++counters().corrupt;return std::nullopt;}
-            std::vector<std::uint8_t> result(found.raw_size);
-            if(found.stored_size==found.raw_size)std::memcpy(result.data(),stored.data(),stored.size());
-            else if(compression_decode_buffer(result.data(),result.size(),stored.data(),stored.size(),nullptr,COMPRESSION_LZ4)!=result.size()){
-                ++counters().corrupt;return std::nullopt;
-            }
-            return result;
+            if(record(offset).key==key)return offset;
         }
         return std::nullopt;
+    }
+    std::optional<std::vector<std::uint8_t>> read(std::uint64_t offset) const {
+        if(!valid_offset(offset)){++counters().corrupt;return std::nullopt;}
+        const auto found=record(offset);
+        if(found.raw_size>payload_limit || found.stored_size>found.raw_size || found.stored_size>capacity_-offset-sizeof(Record)){++counters().corrupt;return std::nullopt;}
+        const std::span<const std::uint8_t> stored(base_+offset+sizeof(Record),found.stored_size);
+        if(fnv(stored)!=found.checksum){++counters().corrupt;return std::nullopt;}
+        std::vector<std::uint8_t> result(found.raw_size);
+        if(found.stored_size==found.raw_size)std::memcpy(result.data(),stored.data(),stored.size());
+        else if(compression_decode_buffer(result.data(),result.size(),stored.data(),stored.size(),nullptr,record_codec)!=result.size()){
+            ++counters().corrupt;return std::nullopt;
+        }
+        return result;
+    }
+    std::optional<std::vector<std::uint8_t>> find(const ShaderCacheKey& key) const {
+        const auto offset=locate(key);return offset?read(*offset):std::nullopt;
     }
     void store(const ShaderCacheKey& key,std::span<const std::uint8_t> payload) const {
         if(payload.empty() || payload.size()>payload_limit){++counters().rejects;return;}
         // 壓不小（或壓縮失敗）就存原始內容；以存放長度等於原始長度表示。
         std::vector<std::uint8_t> compressed(payload.size());
-        auto stored_size=compression_encode_buffer(compressed.data(),compressed.size(),payload.data(),payload.size(),nullptr,COMPRESSION_LZ4);
+        auto stored_size=compression_encode_buffer(compressed.data(),compressed.size(),payload.data(),payload.size(),nullptr,record_codec);
         const bool raw=!stored_size || stored_size>=payload.size();
         const std::span<const std::uint8_t> stored=raw?payload:std::span<const std::uint8_t>(compressed.data(),stored_size);
         const auto need=(sizeof(Record)+stored.size()+7)&~std::size_t{7};
@@ -373,6 +384,29 @@ void shader_memory_cache_store(const ShaderCacheKey& key,std::span<const std::ui
     const auto* cache=segment();if(!cache)return;
     try{cache->store(key,payload);}catch(...){++counters().rejects;}
 }
+SharedShaderText shader_memory_cache_share(const ShaderCacheKey& key,std::string_view text) noexcept {
+    const auto* cache=segment();if(!cache || text.empty() || text.size()>payload_limit)return {};
+    try{
+        const auto offset=cache->locate(key);if(!offset)return {};
+        const auto bytes=cache->read(*offset);if(!bytes)return {};
+        const std::string_view payload(reinterpret_cast<const char*>(bytes->data()),bytes->size());
+        const auto at=payload.find(text);if(at==std::string_view::npos)return {};
+        return {*offset,static_cast<std::uint32_t>(at),static_cast<std::uint32_t>(text.size())};
+    }catch(...){return {};} // 記憶體不足時由呼叫端保存自己的副本。
+}
+std::string shader_memory_cache_text(const SharedShaderText& text){
+    // X64ARM_TRACE_METAL_SHADER_STORAGE=1 列出每次讀回的時間、大小與耗時，核對原文只在建立管線變體時讀取。
+    static const bool trace=std::getenv("X64ARM_TRACE_METAL_SHADER_STORAGE")!=nullptr;
+    const auto start=trace?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+    if(const auto* cache=segment();cache && text)
+        if(const auto bytes=cache->read(text.record);bytes && text.offset<=bytes->size() && text.size<=bytes->size()-text.offset){
+            if(trace)std::fprintf(stderr,"[metal-shader-read] unix=%.3f bytes=%u us=%.1f\n",
+                std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(),text.size,
+                std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count());
+            return {reinterpret_cast<const char*>(bytes->data())+text.offset,text.size};
+        }
+    throw std::runtime_error("著色器共享記錄無法讀回");
+}
 void shader_memory_cache_hint(const ShaderCacheKey& key) noexcept {
     if(const auto* cache=segment())cache->hint(key);
 }
@@ -388,6 +422,8 @@ bool shader_memory_cache_enabled() noexcept {return false;}
 ShaderCacheKey shader_cache_key(std::uint32_t,std::span<const std::uint8_t>,std::span<const std::byte>) noexcept {return {};}
 std::optional<std::vector<std::uint8_t>> shader_memory_cache_find(const ShaderCacheKey&) {return std::nullopt;}
 void shader_memory_cache_store(const ShaderCacheKey&,std::span<const std::uint8_t>) noexcept {}
+SharedShaderText shader_memory_cache_share(const ShaderCacheKey&,std::string_view) noexcept {return {};}
+std::string shader_memory_cache_text(const SharedShaderText&){return {};}
 void shader_memory_cache_hint(const ShaderCacheKey&) noexcept {}
 ShaderWarmHints shader_memory_cache_take_hints() noexcept {return {};}
 }

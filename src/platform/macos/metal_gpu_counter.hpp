@@ -5,11 +5,24 @@
 #include "x64arm/gpu_memory.hpp"
 #include <cstring>
 #include <functional>
+#include <mutex>
+#include <vector>
 namespace x64arm {
+// 裝置的 timestamp counter set；不支援時為 nil。-counterSets 每次呼叫都重建陣列與物件，而每次取樣都要查詢支援狀態
+//（有些程式每秒查詢數千次），結果只隨裝置而定，所以每個裝置只查一次。
+inline id<MTLCounterSet> metal_timestamp_counter_set(id<MTLDevice> device){
+    if(!device)return nil;
+    struct Known {std::uint64_t device;id<MTLCounterSet> set;};
+    static std::mutex mutex;static std::vector<Known> known;
+    const auto identity=device.registryID;const std::lock_guard lock(mutex);
+    for(const auto& item:known)if(item.device==identity)return item.set;
+    id<MTLCounterSet> found=nil;
+    @autoreleasepool{for(id<MTLCounterSet> candidate in device.counterSets)if([candidate.name isEqualToString:MTLCommonCounterSetTimestamp]){found=candidate;break;}}
+    known.push_back({identity,found});return found;
+}
 inline bool metal_timestamp_supported(id<MTLDevice> device){
     if(!device || (![device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary] && ![device supportsCounterSampling:MTLCounterSamplingPointAtBlitBoundary]))return false;
-    for(id<MTLCounterSet> set in device.counterSets)if([set.name isEqualToString:MTLCommonCounterSetTimestamp])return true;
-    return false;
+    return metal_timestamp_counter_set(device)!=nil;
 }
 // 共用 GPU counter 編碼、配置配額、encoder 生命週期及回讀驗證；caller 提供自己的 queue 邊界。
 // 在 commands 編碼一次 timestamp 取樣；回傳 sample buffer，配合完成回呼可非同步解析。
@@ -20,10 +33,6 @@ struct MetalTimestampPool {
     static constexpr NSUInteger capacity=512;
     id<MTLCounterSet> set;id<MTLCounterSampleBuffer> current;id<MTLBuffer> marker;std::shared_ptr<GpuMemoryReservation> reservation;NSUInteger next{capacity};
 };
-inline id<MTLCounterSet> metal_timestamp_counter_set(id<MTLDevice> device){
-    for(id<MTLCounterSet> candidate in device.counterSets)if([candidate.name isEqualToString:MTLCommonCounterSetTimestamp])return candidate;
-    return nil;
-}
 inline MetalTimestampSample metal_timestamp_encode(id<MTLDevice> device,id<MTLCommandBuffer> commands,MetalTimestampPool* pool=nullptr){
     MetalTimestampSample result;id<MTLBuffer> marker=nil;
     if(pool){
@@ -56,7 +65,7 @@ inline GraphicsTimestamp metal_timestamp_resolve(id<MTLCounterSampleBuffer> samp
     return {values[1].timestamp,1000000000,false};
 }
 inline GraphicsTimestamp metal_timestamp_sample(id<MTLDevice> device,id<MTLCommandBuffer> commands,const std::function<void()>& finish){
-    id<MTLCounterSet> set=nil;for(id<MTLCounterSet> candidate in device.counterSets)if([candidate.name isEqualToString:MTLCommonCounterSetTimestamp]){set=candidate;break;}
+    id<MTLCounterSet> set=metal_timestamp_counter_set(device);
     if(!set || !metal_timestamp_supported(device))throw std::invalid_argument("Metal 裝置不支援 timestamp counter");
     auto reservation=reserve_gpu_memory(20);auto descriptor=[MTLCounterSampleBufferDescriptor new];descriptor.counterSet=set;descriptor.sampleCount=2;descriptor.storageMode=MTLStorageModeShared;
     NSError* error=nil;auto samples=[device newCounterSampleBufferWithDescriptor:descriptor error:&error];if(!samples)throw std::runtime_error("Metal timestamp buffer 建立失敗");

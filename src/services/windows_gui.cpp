@@ -577,7 +577,11 @@ void WindowsServices::pump_gui(GuestMemory& memory, bool wait,std::uint64_t wait
             classify_gui_click(memory,msg,1,true);
         }
         if(msg.message==0x1000d){
-            if(msg.wparam && gui_.active!=msg.window && !(w.ex_style&0x08000000U))queue_gui_mouse(msg,true);
+            if(msg.wparam && !(w.ex_style&0x08000000U)){
+                if(gui_.active!=msg.window)queue_gui_mouse(msg,true);
+                // 從其他程序的視窗切回時，本程序的作用中視窗沒有改變，不重送啟用訊息，但仍要回到疊放順序上方。
+                else if(foreign_window_above(msg.window))raise_gui_window(msg.window);
+            }
             continue;
         }
         const bool input=msg.message==0x10 || msg.message==0x10010 || msg.message==0x10011 || msg.message==0x10013 || msg.message==0x10014 || (msg.message>=0x100 && msg.message<=0x10f) || (msg.message>=0x200 && msg.message<=0x20e) || (msg.message>=0x300 && msg.message<=0x304) || (msg.message>=0x10001 && msg.message<=0x1000b);
@@ -681,6 +685,15 @@ void WindowsServices::pump_gui(GuestMemory& memory, bool wait,std::uint64_t wait
             if(gui_geometry_trace_enabled()){const auto f=gui_frame_insets(w);
                 std::fprintf(stderr,"[gui-geometry] pid=%u hwnd=%llx op=native state=%u old=%d,%d %ux%u model=%d,%d %ux%u frame=%u,%u,%u,%u\n",
                     process_id(),static_cast<unsigned long long>(msg.window),next,old_x,old_y,old_width,old_height,w.x,w.y,w.width,w.height,f.left,f.top,f.right,f.bottom);}
+            if(old_state!=next && w.procedure){
+                // 使用者從 Dock、標題列按鈕或系統最小化、還原、最大化：在視窗執行緒依 ShowWindow 的順序通知。
+                std::vector<GuestCallback> calls;append_window_state(calls,msg.window,old_state,0x8034U);
+                for(auto& call:calls){
+                    if(gui_.sent_messages.size()>=8192)throw HostCallFault("視窗狀態通知佇列超過上限");
+                    GuiSentMessage request;request.rpc=std::move(call);request.receiver=w.thread;gui_.sent_messages.emplace(gui_.next_object++,std::move(request));
+                }
+                if(next!=2)invalidate_window(msg.window);continue;
+            }
             if(old_x!=w.x || old_y!=w.y)enqueue_gui_message({msg.window,0,gui_move_lparam(w),3});
             if(old_state!=next || old_width!=w.width || old_height!=w.height)enqueue_gui_message({msg.window,msg.wparam,next==2?0:msg.lparam,5});
             if(next!=2)invalidate_window(msg.window);continue;
@@ -701,6 +714,13 @@ void WindowsServices::append_window_event(std::vector<GuestCallback>& callbacks,
     if(std::any_of(gui_.event_hooks.begin(),gui_.event_hooks.end(),[&](const auto& item){
         return item.second.minimum<=event && event<=item.second.maximum && (!item.second.process || item.second.process==process_id());
     }))callbacks.push_back({resolve("user32.dll","NotifyWinEvent").value,{event,window,0,0}});
+}
+void WindowsServices::append_window_state(std::vector<GuestCallback>& callbacks,std::uint64_t handle,std::uint32_t previous,std::uint32_t flags){
+    const auto& window=gui_.windows.at(handle);
+    // WM_MOVE／WM_SIZE 由 DefWindowProc 依 WM_WINDOWPOSCHANGED 產生。SDL 只在 WM_WINDOWPOSCHANGED 記錄最小化、還原與顯示狀態。
+    if(window.procedure)callbacks.push_back({resolve("internal-window-interaction","StateChanged").value,{handle,flags}});
+    if(flags&0xc0U)append_window_event(callbacks,handle,(flags&0x40U)?WindowObjectEvent::Show:WindowObjectEvent::Hide);
+    if(window.show_command!=previous)append_window_event(callbacks,handle,WindowObjectEvent::Location);
 }
 void WindowsServices::destroy_window(GuestState& state, GuestMemory& memory, std::uint64_t handle, bool default_proc) {
     auto& window = gui_.windows.at(handle);
@@ -1296,13 +1316,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, Gues
                     window.style=(window.style&~0x31000000U)|(window.visible?0x10000000U:0U)|(next==2?0x20000000U:next==3?0x01000000U:0U);
                     present_gui(handle);if(native_gui_)show_native_window(handle,window.visible,command!=4 && command!=7 && command!=8);
                     if(window.visible && next!=2)invalidate_window(handle);
-                    const bool size_changed=window.visible && (next!=previous || window.initial_size_pending);
-                    window.initial_size_pending=false;
+                    // 第一次顯示時 WM_SIZE／WM_MOVE 由 ShowWindow 直接送出，WINDOWPOS 不再重複帶大小與位置。
+                    const bool initial_size=window.visible && window.initial_size_pending;window.initial_size_pending=false;
+                    const bool shown=(result!=0)!=window.visible;
                     std::vector<GuestCallback> callbacks;
-                    if(size_changed && window.procedure){const auto packed=next==2?0:(window.width&65535U)|((window.height&65535U)<<16);
-                        callbacks={{window.procedure,{handle,5,next==2?1U:next==3?2U:0U,packed}},{window.procedure,{handle,3,0,gui_move_lparam(window)}}};}
-                    if((result!=0)!=window.visible)append_window_event(callbacks,handle,window.visible?WindowObjectEvent::Show:WindowObjectEvent::Hide);
-                    if(next!=previous)append_window_event(callbacks,handle,WindowObjectEvent::Location);
+                    if(next!=previous || shown)append_window_state(callbacks,handle,previous,0x14U|(next!=previous?0x8020U:0U)|
+                        (next==previous || initial_size?3U:0U)|(shown?window.visible?0x40U:0x80U:0U));
+                    if(initial_size && window.procedure){const auto packed=next==2?0:(window.width&65535U)|((window.height&65535U)<<16);
+                        callbacks.push_back({window.procedure,{handle,5,next==2?1U:next==3?2U:0U,packed}});callbacks.push_back({window.procedure,{handle,3,0,gui_move_lparam(window)}});}
                     if(!callbacks.empty()){start_callbacks(state,memory,std::move(callbacks),Continuation::Return,result);return std::nullopt;}
                 }
             } else if (symbol == "DestroyWindow") { detail::trace_gui_lifecycle(symbol,gui_,process_id(),threads_.current,handle);if(window.thread!=threads_.current)fail(5);else {destroy_window(state,memory,handle,false);return std::nullopt;} }
@@ -1373,7 +1394,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, Gues
                     const auto proc=window.procedure;std::vector<GuestCallback> callbacks;
                     if(proc && !(flags&2))callbacks.push_back({proc,{handle,3,0,gui_move_lparam(window)}});
                     if(!(flags&1))window.initial_size_pending=false;
-                    if(proc && !(flags&1))callbacks.push_back({proc,{handle,5,window.show_command==2?1U:window.show_command==3?2U:0U,(window.width&65535U)|((window.height&65535U)<<16)}});
+                    if(proc && !(flags&1))callbacks.push_back({proc,{handle,5,window.show_command==2?1U:window.show_command==3?2U:0U,window.show_command==2?0:(window.width&65535U)|((window.height&65535U)<<16)}});
                     start_callbacks(state,memory,std::move(callbacks),Continuation::Return,0);return std::nullopt;
                 }
                 else if (dword(1) == 15) { window.invalid = false;window.update_region.reset();window.paint_erase=false;window.internal_paint=false; std::erase_if(gui_.queue, [&](const auto& msg) { return msg.window == handle && msg.message == 15; }); }

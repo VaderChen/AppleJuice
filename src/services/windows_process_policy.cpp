@@ -1,3 +1,4 @@
+#include "host_policy.hpp"
 #include "x64arm/windows_services.hpp"
 #include <algorithm>
 
@@ -31,7 +32,7 @@ std::uint32_t WindowsServices::local_process_api_information(GuestMemory& memory
         if(values[0]!=1 || values[1]&~UINT64_C(5) || values[2]&~values[1])return 87;
         if(runtime_.network.external_io){
             HostExecutionScope probe;
-            const auto policy=!(values[1]&1U)?ExecutionPolicy::Automatic:values[2]&1U?ExecutionPolicy::Efficient:ExecutionPolicy::Responsive;
+            const auto policy=!(values[1]&1U)?ExecutionPolicy::Automatic:values[2]&1U?detail::eased_execution_policy():ExecutionPolicy::Responsive;
             if(!probe.apply(policy))return 50;
         }
         runtime_.process_power_control=static_cast<std::uint32_t>(values[1]);

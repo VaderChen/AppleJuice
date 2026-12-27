@@ -11,6 +11,10 @@ constexpr std::string_view nt_object_symbols[]{
     "NtAlertThreadByThreadId","NtWaitForAlertByThreadId","NtCallbackReturn","KiUserCallbackDispatcher","NtWorkerFactoryWorkerReady",
     "NtAlertThread","NtAlertResumeThread"};
 }
+static bool nt_signal_resolves_waits() noexcept {
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_NT_EVENT_RESOLVE");return !value || std::string_view(value)!="0";}();
+    return enabled;
+}
 bool nt_object_service(std::string_view symbol){return std::find(std::begin(nt_object_symbols),std::end(nt_object_symbols),symbol)!=std::end(nt_object_symbols);}
 std::optional<std::uint32_t> WindowsServices::invoke_nt_object(GuestState& entry_state,GuestMemory& entry_memory,const WindowsServiceDescriptor& service){
     return nested_continuation(entry_state,entry_memory,"NtObject",
@@ -77,8 +81,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_object(GuestState& entry
                     // 設訊號後立即解析等這個事件的執行緒（與 kernel32 SetEvent 的 worker／協調者本地路徑相同）。kernel32 provider 的
                     // 完整路徑只改訊號、喚醒留給之後的排程點；直接 syscall 或 ntdll 匯出的呼叫者不讓出時（常駐模式兼跑 slot 0 的協調者），
                     // 等待者會一直睡。X64ARM_NT_EVENT_RESOLVE=0 恢復只設訊號（對照用）。
-                    static const bool resolve_waits=[] {const auto* value=std::getenv("X64ARM_NT_EVENT_RESOLVE");return !value || std::string_view(value)!="0";}();
-                    if(set && resolve_waits)(void)resolve_thread_waits(memory,ThreadWakeScope::Objects);
+                    if(set && nt_signal_resolves_waits())(void)resolve_thread_waits(memory,ThreadWakeScope::Objects);
                     co_return finish(0);
                 }
                 if(name=="NtQueryEvent"){
@@ -102,6 +105,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_object(GuestState& entry
                     std::uint32_t status=0;if(!wait_object(call(0),WaitObject::Kind::Semaphore,status))co_return finish(status);
                     if(static_cast<std::int32_t>(word(1))<=0)co_return finish(invalid_parameter);
                     if(!co_await service_callback::call(api("ReleaseSemaphore"),{call(0),word(1),call(2)}))co_return finish(failure(call(0)));
+                    // 與 NtSetEvent 相同：釋放後立即解析等待者（NtReleaseMutant 由 ReleaseMutex 的交接處理）。
+                    if(nt_signal_resolves_waits())(void)resolve_thread_waits(memory,ThreadWakeScope::Objects);
                     co_return finish(0);
                 }
                 if(name=="NtSetTimer" || name=="NtCancelTimer" || name=="NtQueryTimer"){

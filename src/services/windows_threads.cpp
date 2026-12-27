@@ -1,3 +1,4 @@
+#include "host_policy.hpp"
 #include "../platform/macos/metal_gpu_pace.hpp"
 #include "x64arm/host_yield.hpp"
 #include "windows_image_dump.hpp"
@@ -1072,7 +1073,7 @@ std::uint64_t WindowsServices::coalesce_waitable_timer(const WaitObject& timer)c
 }
 ExecutionPolicy WindowsServices::execution_policy(const GuestState &state) const {
     // TEB 是 context 與 guest thread 的穩定身分；平行批次啟動前由協調執行緒查詢。
-    if(runtime_.process_background || runtime_.process_priority_class==0x40)return ExecutionPolicy::Efficient;
+    if(runtime_.process_background || runtime_.process_priority_class==0x40)return detail::eased_execution_policy();
     auto control=runtime_.process_power_control,state_mask=runtime_.process_power_state;
     const auto teb = x86_ ? state.fs_base : state.gs_base;
     // 重新綁定 worker 時頻繁查詢：先以 context 位址找到執行緒並核對 TEB，對不上才依 TEB 走訪。
@@ -1096,11 +1097,13 @@ ExecutionPolicy WindowsServices::execution_policy(const GuestState &state) const
                 break;
             }
         }
-    if (owner && (owner->power_control & 1U)) {
+    // 執行緒級 EcoQoS 在 Windows 只影響核心選擇與時脈，不改排程優先權；它與其他執行緒共用 vCPU，沿用程序本身的等級，
+    // 也省去輪替時反覆切換等級。明確關閉節流（HighQoS）仍提高等級。
+    if (owner && (owner->power_control & 1U) && (detail::background_execution_allowed() || !(owner->power_state & 1U))) {
         control = owner->power_control;
         state_mask = owner->power_state;
     }
-    if(control&1U)return state_mask&1U?ExecutionPolicy::Efficient:ExecutionPolicy::Responsive;
+    if(control&1U)return state_mask&1U?detail::eased_execution_policy():ExecutionPolicy::Responsive;
     // MMCSS 的即時工作也映射宿主 QoS；只改實際執行該客體的 worker，明確電源設定優先。
     if(owner && owner->multimedia.handle &&
        owner->effective_priority(runtime_.process_priority_class,runtime_.process_background)>=16)
@@ -7385,8 +7388,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_thread(GuestState &state, G
                         fail(87);
                     else {
                         HostExecutionScope probe;
+                        // EcoQoS 沿用程序等級（見 execution_policy），不必試套用。
                         const auto policy = !control  ? ExecutionPolicy::Automatic
-                                            : enabled ? ExecutionPolicy::Efficient
+                                            : enabled ? (detail::background_execution_allowed() ? ExecutionPolicy::Efficient
+                                                                                                : ExecutionPolicy::Automatic)
                                                       : ExecutionPolicy::Responsive;
                         if (!probe.apply(policy))
                             fail(50);

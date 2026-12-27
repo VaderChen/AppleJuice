@@ -1,21 +1,37 @@
-std::shared_ptr<GraphicsShader> MetalGl::graphics_shader(std::uint32_t stage,std::span<const std::uint8_t> bytes){
+// 走 DXIL／SM5.1→SPIR-V→MSL 的著色器：每次轉譯都用獨立的 vkd3d／SPIRV-Cross 物件，可與其他轉譯同時進行；HLSLcc 與 D3D9 的轉譯不行。
+// SM5.1 DXBC 的幾何階段沿用 HLSLcc 的資源正規化及 Metal compute 幾何流程。
+// DXIL 不含這種 token 串，仍須由現代轉譯器處理，不能誤送舊解碼器。
+bool metal_modern_translation(std::uint32_t stage,std::span<const std::uint8_t> bytes){
+    if(!metal_independent_shader(stage,bytes) || !graphics_modern_shader_required(bytes))return false;
+    if(stage!=2 || metal_word(bytes,24)!=bytes.size())return true;
+    const auto count=metal_word(bytes,28);if(count>64 || 32ULL+4ULL*count>bytes.size())return true;
+    bool found=false;
+    for(unsigned i=0;i<count;++i){const auto at=metal_word(bytes,32+4*i);if(at>bytes.size()-8)return true;
+        const auto tag=metal_word(bytes,at),size=metal_word(bytes,at+4);if(std::uint64_t{at}+8+size>bytes.size())return true;
+        if(tag==0x4c495844U)return true;
+        if((tag==0x52444853U || tag==0x58454853U) && size>=8)found=metal_word(bytes,at+8)==0x00020051U;
+    }return !found;
+}
+std::shared_ptr<GraphicsShader> MetalGl::graphics_shader(std::uint32_t stage,std::span<const std::uint8_t> bytes){return graphics_shader_shared(stage,bytes);}
+// library：這次新建的著色器還在編譯的原生程式庫；發布到快取之前取得，不和之後使用它的執行緒競爭。
+std::shared_ptr<GraphicsShader> MetalGl::graphics_shader_shared(std::uint32_t stage,std::span<const std::uint8_t> bytes,std::shared_ptr<MetalPendingLibrary>* library){
     // 串流輸出簽章容器（stage 6）只保存位元組，不經快取。
     if(stage==6)return graphics_shader_create(stage,bytes);
     std::uint64_t key=UINT64_C(1469598103934665603)^stage;for(const auto value:bytes){key^=value;key*=UINT64_C(1099511628211);}
     const auto cached_shader=[&]()->std::shared_ptr<GraphicsShader>{
         const std::lock_guard lock(shader_cache_mutex_);
         if(const auto found=shader_cache_.find(key);found!=shader_cache_.end())for(const auto& cached:found->second)
-            if(cached->stage==stage && cached->bytecode.size()==bytes.size() && std::equal(cached->bytecode.begin(),cached->bytecode.end(),bytes.begin()))return cached;
+            if(cached->stage==stage && cached->same_code(bytes))return cached;
         return nullptr;
     };
     if(auto cached=cached_shader())return cached;
     // 背景編譯與協調者可能同時要同一份內容：取得編譯鎖後再查一次快取，不重複轉譯。
     MetalStallScope compilation_timing("shader_compile_gate",0,stage,key);
-    const std::lock_guard compile(shader_compile_mutex_);
+    const std::lock_guard compile(shader_translation_mutex(key,stage,bytes));
     if(auto cached=cached_shader())return cached;
     auto created=graphics_shader_create(stage,bytes);
     if(auto native=std::dynamic_pointer_cast<MetalShader>(created)){
-        native->content_key=key;native->debug_key=key;
+        native->content_key=key;native->debug_key=key;if(library)*library=native->pending;
         // 診斷：X64ARM_METAL_DUMP_KEYS=<雜湊,…> 與 X64ARM_METAL_DUMP_DIR=<目錄>：把命中的著色器原始位元組與翻譯後的 MSL 寫出
         // （雜湊同 X64ARM_METAL_LABELS 的標籤）。
         static const char* dump_keys=std::getenv("X64ARM_METAL_DUMP_KEYS");static const char* dump_dir=std::getenv("X64ARM_METAL_DUMP_DIR");
@@ -41,7 +57,7 @@ std::shared_ptr<GraphicsShader> MetalGl::graphics_shader(std::uint32_t stage,std
     return created;
 }
 std::uint64_t MetalGl::graphics_shader_prefetch(std::uint32_t stage,std::span<const std::uint8_t> bytes,
-                                              const std::shared_ptr<SharedWake>& wake){
+                                              const std::shared_ptr<SharedWake>& wake,bool library){
     // 只用於 DXBC 容器（SM4／5 與 DXIL，stage 0～5 與 mesh／amplification 的 7／8）；D3D9 legacy 與串流輸出容器照常同步建立。背景序列佇列呼叫 graphics_shader
     // 完成 HLSLcc／SPIR-V 轉譯（Metal 程式庫本來就非同步編譯）並放進快取；呼叫端以票號等待後重試，命中快取即直接取得。
     // 雙人成行每輪約 432 個（轉譯中位 0.9 ms、p90 約 14 ms），操作中仍持續出現；原本在協調者持獨占映射鎖並等命令執行緒排空時
@@ -53,40 +69,62 @@ std::uint64_t MetalGl::graphics_shader_prefetch(std::uint32_t stage,std::span<co
         return 0;
     }
     std::uint64_t key=UINT64_C(1469598103934665603)^stage;for(const auto value:bytes){key^=value;key*=UINT64_C(1099511628211);}
+    const std::uint64_t ticket=key?key:1;
+    // 轉譯完成就會進快取，但票號可能還在等原生程式庫（見下方 settle）：這時仍回傳票號，管線的每個階段才都等得到。
+    if(library){
+        const std::lock_guard lock(shader_jobs_mutex_);
+        if(const auto job=shader_jobs_.find(ticket);job!=shader_jobs_.end()){if(wake)job->second=wake;return ticket;}
+    }
     {
         const std::lock_guard lock(shader_cache_mutex_);
         if(const auto found=shader_cache_.find(key);found!=shader_cache_.end())for(const auto& cached:found->second)
-            if(cached->stage==stage && cached->bytecode.size()==bytes.size() && std::equal(cached->bytecode.begin(),cached->bytecode.end(),bytes.begin())){
+            if(cached->stage==stage && cached->same_code(bytes)){
                 if(trace)std::fprintf(stderr,"[shader_async] prefetch cached stage=%u key=%llx\n",stage,static_cast<unsigned long long>(key));
                 return 0;
             }
     }
-    const std::uint64_t ticket=key?key:1;
     const std::lock_guard lock(shader_jobs_mutex_);
     if(shader_failed_.contains(ticket))return 0;
     if(const auto job=shader_jobs_.find(ticket);job!=shader_jobs_.end()){
         if(wake)job->second=wake;
         return ticket;
     }
-    if(!shader_queue_)shader_queue_=dispatch_queue_create("x64arm.shader-compile",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INITIATED,0));
+    // 第 0 條序列佇列給 HLSLcc（不能同時執行）；DXIL／SM5.1 輪流分到其餘幾條，新區域一次建立數百個 PSO 時不必逐份排隊。
+    const std::size_t lane=metal_modern_translation(stage,bytes)?1+shader_lane_++%(shader_queues_.size()-1):0;
+    auto& queue=shader_queues_[lane];
+    if(!queue)queue=dispatch_queue_create("x64arm.shader-compile",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INITIATED,0));
     const auto copy=std::make_shared<std::vector<std::uint8_t>>(bytes.begin(),bytes.end());
     shader_jobs_.emplace(ticket,wake);
+    // 原生驅動在建立管線的呼叫內就編譯完成，遊戲因此在背景執行緒建立、下一幀直接使用。只等轉譯的話，剩下的編譯會落在第一次繪製，
+    // 停住整個畫面。載入時一秒內建立數百份，逐份等完會拖長載入，那時維持只等轉譯。
+    // X64ARM_D3D12_SHADER_SETTLE=0 一律只等轉譯（對照用）。
+    static const bool settle_enabled=[] {const auto* value=std::getenv("X64ARM_D3D12_SHADER_SETTLE");return !value || std::string_view(value)!="0";}();
+    const auto job_time=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);auto& oldest=recent_shader_jobs_[recent_shader_job_++%recent_shader_jobs_.size()];
+    const bool settle=library && settle_enabled && job_time-oldest>=UINT64_C(1000000000);oldest=job_time;
     const auto queued=std::chrono::steady_clock::now();
-    dispatch_async(shader_queue_,^{@autoreleasepool{
+    dispatch_async(queue,^{@autoreleasepool{
         bool failed=false;const auto started=std::chrono::steady_clock::now();
-        try{(void)graphics_shader(stage,*copy);}catch(...){failed=true;}
+        std::shared_ptr<MetalPendingLibrary> compiling;
+        try{(void)graphics_shader_shared(stage,*copy,settle?&compiling:nullptr);}catch(...){failed=true;}
         if(trace)std::fprintf(stderr,"[shader_async] compiled stage=%u queued_ms=%.1f compile_ms=%.1f failed=%d\n",stage,
             std::chrono::duration<double,std::milli>(started-queued).count(),std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count(),failed?1:0);
-        std::shared_ptr<SharedWake> notify;
-        {
-            const std::lock_guard done(shader_jobs_mutex_);
-            auto job=shader_jobs_.find(ticket);
-            notify=std::move(job->second);
-            shader_jobs_.erase(job);
-            if(failed)try{shader_failed_.insert(ticket);}catch(const std::bad_alloc&){}
+        dispatch_block_t finish=^{
+            std::shared_ptr<SharedWake> notify;
+            {
+                const std::lock_guard done(shader_jobs_mutex_);
+                auto job=shader_jobs_.find(ticket);
+                notify=std::move(job->second);
+                shader_jobs_.erase(job);
+                if(failed)try{shader_failed_.insert(ticket);}catch(const std::bad_alloc&){}
+            }
+            // 先發布票號完成，再通知已登記等待的協調者。
+            if(notify)notify->notify();
+        };
+        if(compiling){
+            const auto settling=shader_settling_;dispatch_group_enter(settling);
+            metal_urge_library(compiling);metal_when_library_done(compiling,^{finish();dispatch_group_leave(settling);});
         }
-        // 先發布票號完成，再通知已登記等待的協調者。
-        if(notify)notify->notify();
+        else finish();
     }});
     return ticket;
 }
@@ -117,11 +155,11 @@ std::shared_ptr<GraphicsShader> MetalGl::graphics_shader_static_samplers(std::ui
     const auto cached=[&]()->std::shared_ptr<GraphicsShader>{
         const std::lock_guard lock(shader_cache_mutex_);
         if(const auto found=static_sampler_shaders_.find(key);found!=static_sampler_shaders_.end())for(const auto& [samplers,shader]:found->second)
-            if(shader->stage==stage && std::ranges::equal(samplers,statics) && std::ranges::equal(shader->bytecode,bytes))return shader;
+            if(shader->stage==stage && std::ranges::equal(samplers,statics) && shader->same_code(bytes))return shader;
         return nullptr;
     };
     if(auto shader=cached())return shader;
-    const std::lock_guard compile(shader_compile_mutex_);
+    const std::lock_guard compile(shader_translation_mutex(key,stage,bytes));
     if(auto shader=cached())return shader;
     auto created=graphics_shader_create(stage,bytes,0,statics);
     if(auto native=std::dynamic_pointer_cast<MetalShader>(created)){
@@ -135,7 +173,8 @@ std::shared_ptr<GraphicsShader> MetalGl::graphics_shader_static_samplers(std::ui
     return created;
 }
 std::shared_ptr<GraphicsShader> MetalGl::graphics_shader_create(std::uint32_t stage,std::span<const std::uint8_t> bytes,std::uint32_t shadow_samplers,std::span<const GraphicsStaticSampler> statics){@autoreleasepool{
-    const std::lock_guard compile(shader_compile_mutex_);
+    const bool modern=metal_modern_translation(stage,bytes);
+    std::unique_lock compile(shader_compile_mutex_,std::defer_lock);if(!modern)compile.lock();
     // stage 6 是僅含輸出簽章的 SO 轉送物件；實際資料由目前綁定的 VS 產生。
     if(stage==6){
         if(bytes.size()<32 || metal_word(bytes,0)!=0x43425844 || metal_word(bytes,24)!=bytes.size())throw std::invalid_argument("SO 簽章容器不合法");
@@ -157,23 +196,13 @@ std::shared_ptr<GraphicsShader> MetalGl::graphics_shader_create(std::uint32_t st
         if(!library)throw std::invalid_argument("D3D9 Metal shader 編譯失敗："+std::string(error.localizedDescription.UTF8String)+"\n"+shader->source);
         shader->function=[library newFunctionWithName:entry];if(!shader->function)throw std::invalid_argument("D3D9 Metal shader 沒有入口");return shader;
     }
-    // SM5.1 DXBC 的幾何階段沿用 HLSLcc 的資源正規化及 Metal compute 幾何流程。
-    // DXIL 不含這種 token 串，仍須由現代轉譯器處理，不能誤送舊解碼器。
-    const auto sm51_geometry=[&]{
-        if(stage!=2 || bytes.size()<32 || metal_word(bytes,0)!=0x43425844 || metal_word(bytes,24)!=bytes.size())return false;
-        const auto count=metal_word(bytes,28);if(count>64 || 32ULL+4ULL*count>bytes.size())return false;
-        bool found=false;
-        for(unsigned i=0;i<count;++i){const auto at=metal_word(bytes,32+4*i);if(at>bytes.size()-8)return false;
-            const auto tag=metal_word(bytes,at),size=metal_word(bytes,at+4);if(std::uint64_t{at}+8+size>bytes.size())return false;
-            if(tag==0x4c495844U)return false;
-            if((tag==0x52444853U || tag==0x58454853U) && size>=8)found=metal_word(bytes,at+8)==0x00020051U;
-        }return found;
-    }();
-    if(graphics_modern_shader_required(bytes) && !sm51_geometry){
+    if(modern){
         // VS／PS／CS 的 SM5.1 與 DXIL 沿用 SPIR-V 路徑。
+        MetalStallScope timing("modern_translate",0,stage);
         GraphicsGeometryStream geometry;
         if(stage==2)geometry=graphics_modern_geometry_stream(bytes);
         auto translated=stage==2?std::move(geometry.shader):statics.empty()?graphics_modern_shader(stage,bytes):graphics_modern_shader(stage,bytes,statics);
+        timing.next("modern_source");
         auto shader=std::make_shared<MetalShader>();
         shader->stage=stage;shader->serial=++shader_serial_;shader->bytecode.assign(bytes.begin(),bytes.end());shader->source=std::move(translated.source);
         // 診斷：X64ARM_METAL_OVERRIDE_DIR=<目錄>：目錄內有 <內容雜湊>.metal 時以該檔取代翻譯結果（只供 A/B 實驗，繫結不變）。
@@ -183,7 +212,7 @@ std::shared_ptr<GraphicsShader> MetalGl::graphics_shader_create(std::uint32_t st
             if(std::ifstream file(std::string(override_dir)+"/"+hex+".metal",std::ios::binary);file){std::ostringstream text;text<<file.rdbuf();shader->source=text.str();}
         }
         shader->bindings=std::move(translated.bindings);shader->inputs=std::move(translated.inputs);shader->threads=translated.threads;shader->buffer_sizes_slot=translated.buffer_sizes_slot;
-        shader->mesh_info=translated.mesh_info;
+        shader->mesh_info=translated.mesh_info;shader->shared_key=translated.cache_key;
         shader->signature_inputs=std::move(translated.signature_inputs);shader->signature_outputs=std::move(translated.signature_outputs);
         // 1D 貼圖以高度 1 的 2D 儲存（見 metal_texture1d.inc）；現代路徑的 MSL 同樣要把 texture1d 宣告與呼叫改成 2D，否則型別不符、取樣固定落在第 0 個 texel。
         metal_texture1d_shader(*shader);
@@ -192,7 +221,9 @@ std::shared_ptr<GraphicsShader> MetalGl::graphics_shader_create(std::uint32_t st
         shader->isoline=stage==3 && translated.tess_info[graphics_tess_domain]==2;
         shader->modern_math=true;
         shader->reduction_marker=shader->source.find(metal_reduction_marker)!=std::string::npos;
-        if(shader->reduction_marker && metal_reduction_flag().load(std::memory_order_acquire)){shader->source=metal_reduction_source(std::move(shader->source));shader->reduction_enabled=true;}
+        shader->reduction_by_sampler=metal_reduction_by_sampler(*shader);
+        if(shader->reduction_marker && !shader->reduction_by_sampler && metal_reduction_flag().load(std::memory_order_acquire)){shader->source=metal_reduction_source(std::move(shader->source));shader->reduction_enabled=true;}
+        metal_reduction_publish(*shader);
         // HS／DS 要和 VS 一起依連結重新轉譯（見 graphics_modern_tessellation）；這裡只需綁定表與細分設定，不編譯單獨的 Metal 程式庫。
         if(stage==3 || stage==4)return shader;
         NSError* error=nil;auto options=metal_d3d_compile_options(true);
@@ -203,12 +234,13 @@ std::shared_ptr<GraphicsShader> MetalGl::graphics_shader_create(std::uint32_t st
                 throw std::invalid_argument("Metal 幾何運算著色器編譯失敗："+std::string(error.localizedDescription.UTF8String));
             return shader;
         }
+        timing.next("modern_library");
         if(metal_queue_shader_library(device_,*shader,shader->source,[NSString stringWithUTF8String:translated.entry.c_str()],options))return shader;
         MetalStallScope validation_timing("shader_validation_sync",shader->serial,stage);
         auto library=metal_library_with_source(device_,shader->source,options,&error);
         if(!library)throw std::invalid_argument("Metal 著色器編譯失敗："+std::string(error.localizedDescription.UTF8String)+"\n"+shader->source);
         shader->function=[library newFunctionWithName:[NSString stringWithUTF8String:translated.entry.c_str()]];if(!shader->function)throw std::invalid_argument("Metal 著色器沒有入口");
-        if(stage==5){shader->compute=[device_ newComputePipelineStateWithFunction:shader->function error:&error];if(!shader->compute)throw std::invalid_argument("Metal compute pipeline 建立失敗："+std::string(error.localizedDescription.UTF8String));}
+        if(stage==5){shader->compute=[device_ newComputePipelineStateWithFunction:shader->function error:&error];if(!shader->compute)throw std::invalid_argument("Metal compute pipeline 建立失敗："+std::string(error.localizedDescription.UTF8String));shader->function=nil;}
         return shader;
     }
     return graphics_translate_shader(stage,bytes,nullptr);
@@ -217,7 +249,7 @@ std::shared_ptr<GraphicsShader> MetalGl::graphics_compute_source(const GraphicsM
     // 與 SM5.1／DXIL 路徑相同的 compute pipeline 建立；fast math 開啟（相容層核心自行處理精度需求）。
     auto shader=std::make_shared<MetalShader>();shader->stage=5;shader->serial=++shader_serial_;shader->source=source.source;
     shader->bindings=source.bindings;shader->threads=source.threads;
-    NSError* error=nil;auto options=[MTLCompileOptions new];options.fastMathEnabled=YES;
+    NSError* error=nil;auto options=[MTLCompileOptions new];metal_use_shader_language(options);options.fastMathEnabled=YES;
     auto library=metal_library_with_source(device_,shader->source,options,&error);
     if(!library)throw std::invalid_argument("Metal 核心編譯失敗："+std::string(error.localizedDescription.UTF8String)+"\n"+shader->source);
     shader->function=[library newFunctionWithName:[NSString stringWithUTF8String:source.entry.c_str()]];if(!shader->function)throw std::invalid_argument("Metal 核心沒有入口");
@@ -403,6 +435,7 @@ std::shared_ptr<GraphicsShader> MetalGl::graphics_translate_shader(std::uint32_t
     }
     // 頂點與像素輸出只整理一次，避免每次啟動都重做整段字串搜尋、複製和改寫。
     if(!prepared && cache_key)try{detail::shader_memory_cache_store(*cache_key,encode_metal_hlslcc_shader(*shader));}catch(const std::bad_alloc&){}
+    shader->shared_key=cache_key;
     // 命中跨程序快取也從同一份原文推導，無須修改快取格式。細分共用程式仍用整張表。
     if(shader->buffer_views_slot!=UINT32_MAX){
         static const bool prefix=[] {const auto* setting=std::getenv("X64ARM_METAL_BUFFER_VIEW_PREFIX");
@@ -450,6 +483,6 @@ std::shared_ptr<GraphicsShader> MetalGl::graphics_translate_shader(std::uint32_t
     if(!library)throw std::invalid_argument("Metal 著色器編譯失敗："+std::string(error.localizedDescription.UTF8String)+"\n"+compilation);
     if(stage==2 || intermediate)return shader;
     shader->function=[library newFunctionWithName:stage==5?@"computeMain":@"xlatMtlMain"];if(!shader->function)throw std::invalid_argument("Metal 著色器沒有入口");
-    if(stage==5){shader->compute=[device_ newComputePipelineStateWithFunction:shader->function error:&error];if(!shader->compute)throw std::invalid_argument("Metal compute pipeline 建立失敗："+std::string(error.localizedDescription.UTF8String));}
+    if(stage==5){shader->compute=[device_ newComputePipelineStateWithFunction:shader->function error:&error];if(!shader->compute)throw std::invalid_argument("Metal compute pipeline 建立失敗："+std::string(error.localizedDescription.UTF8String));shader->function=nil;}
     return shader;
 }}

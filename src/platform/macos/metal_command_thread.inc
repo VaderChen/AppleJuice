@@ -41,6 +41,11 @@ public:
         if(const id<MTLBuffer> staged=metal_discard_stage(*inner_,view,data)){post([this,view,staged]{metal_adopt_discard(*inner_,view,staged);});return;}
         post([this,view,bytes=std::vector<std::uint8_t>(data.begin(),data.end()),row,image]{inner_->graphics_write_discard(view,bytes,row,image);});
     }
+    void graphics_write_scattered(std::span<const std::uint32_t> indices,std::span<const GraphicsScatter> targets) override {
+        std::vector<std::vector<std::uint8_t>> bytes;std::vector<GraphicsScatter> copy(targets.begin(),targets.end());bytes.reserve(copy.size());
+        for(auto& target:copy){bytes.emplace_back(target.data.begin(),target.data.end());target.data=bytes.back();}
+        post([this,copy=std::move(copy),bytes=std::move(bytes),index=std::vector<std::uint32_t>(indices.begin(),indices.end())]{inner_->graphics_write_scattered(index,copy);});
+    }
     void graphics_write_unused(const GraphicsView& view,std::span<const std::uint8_t> data) override {
         post([this,view,bytes=std::vector<std::uint8_t>(data.begin(),data.end())]{inner_->graphics_write_unused(view,bytes);});
     }
@@ -154,6 +159,11 @@ public:
     void graphics_tile_alias_copy(const std::shared_ptr<GraphicsResource>& target,std::uint32_t target_tile,const std::shared_ptr<GraphicsResource>& source,std::uint32_t source_tile) override {
         post([this,target,target_tile,source,source_tile]{inner_->graphics_tile_alias_copy(target,target_tile,source,source_tile);});
     }
+    bool graphics_tile_pages_supported(std::uint64_t length) override {return inner_->graphics_tile_pages_supported(length);}
+    std::shared_ptr<GraphicsResource> graphics_tile_buffer(std::shared_ptr<void> owner,std::span<std::uint8_t> bytes,std::uint32_t width) override {return inner_->graphics_tile_buffer(std::move(owner),bytes,width);}
+    void graphics_tile_buffer_replaced(const std::shared_ptr<GraphicsResource>& current,const std::shared_ptr<GraphicsResource>& previous) override {
+        post([this,current,previous]{inner_->graphics_tile_buffer_replaced(current,previous);});
+    }
     GraphicsResourceAllocation graphics_resource_allocation(const GraphicsResourceDesc& desc) override {return inner_->graphics_resource_allocation(desc);}
     void graphics_submission_depth(std::uint32_t depth) override {graphics_sync();inner_->graphics_submission_depth(depth);}
     static bool direct_capability_queries(){
@@ -191,10 +201,13 @@ public:
     std::shared_ptr<GraphicsShader> graphics_shader_private(std::uint32_t stage,std::span<const std::uint8_t> bytes) override {graphics_sync();return inner_->graphics_shader_private(stage,bytes);}
     // 背景編譯只動 MetalGl 自帶鎖的快取與工作表，不碰編碼狀態，不必等命令執行緒排空。
     std::uint64_t graphics_shader_prefetch(std::uint32_t stage,std::span<const std::uint8_t> bytes,
-                                           const std::shared_ptr<SharedWake>& wake) override {
-        return inner_->graphics_shader_prefetch(stage,bytes,wake);
+                                           const std::shared_ptr<SharedWake>& wake,bool library) override {
+        return inner_->graphics_shader_prefetch(stage,bytes,wake,library);
     }
     bool graphics_shader_ticket_ready(std::uint64_t ticket) override {return inner_->graphics_shader_ticket_ready(ticket);}
+    void graphics_warm_pipeline(GraphicsPipelineWarm item) override {
+        post([this,shared=std::make_shared<GraphicsPipelineWarm>(std::move(item))]{inner_->graphics_warm_step(shared.get());});
+    }
     std::shared_ptr<GraphicsShader> graphics_compute_source(const GraphicsModernShader& shader) override {graphics_sync();return inner_->graphics_compute_source(shader);}
     // 取樣器建立只讀描述、查自帶鎖的取樣器快取並呼叫執行緒安全的 newSamplerStateWithDescriptor，不碰編碼狀態，
     // 不必等命令執行緒排空（UE 每幀建立數個取樣器，原本每次等佇列清空）。X64ARM_METAL_SAMPLER_SYNC=1 恢復同步。
@@ -239,10 +252,10 @@ public:
     }
     // 查詢 End 每幀上百次：不等佇列清空，回傳中繼旗標，由命令執行緒依序掛到當下的 command buffer。
     std::shared_ptr<const std::atomic<bool>> graphics_fence() override {
-        auto relay=std::make_shared<std::atomic<bool>>(false);post([this,relay]{metal_fence_relay(*inner_,relay,true);});return relay;
+        auto relay=std::make_shared<std::atomic<bool>>(false);post([this,relay]{metal_fence_relay(*inner_,relay,true);inner_->graphics_warm_step(nullptr);});return relay;
     }
     std::shared_ptr<const std::atomic<bool>> graphics_fence_pending() override {
-        auto relay=std::make_shared<std::atomic<bool>>(false);post([this,relay]{metal_fence_relay(*inner_,relay,false);});return relay;
+        auto relay=std::make_shared<std::atomic<bool>>(false);post([this,relay]{metal_fence_relay(*inner_,relay,false);inner_->graphics_warm_step(nullptr);});return relay;
     }
     // 非等待提交（D3D11 Flush／GetData）：依序排在先前的命令之後，不先排空。先前排入的 fence 與時間戳已掛上當下的批次，
     // 這次提交涵蓋它們，完成回呼直接觸發中繼旗標，呼叫端不必等編碼。等待版本維持同步。例外與其他排入工作相同，
@@ -250,7 +263,7 @@ public:
     // X64ARM_METAL_ASYNC_QUERY_FLUSH=0 恢復先排空再於呼叫端提交（同引擎對照）。
     void graphics_flush(bool wait) override {
         if(wait || !async_query_flush_){graphics_sync();inner_->graphics_flush(wait);return;}
-        post([this]{@autoreleasepool{inner_->graphics_flush(false);}});
+        post([this]{@autoreleasepool{inner_->graphics_flush(false);inner_->graphics_warm_step(nullptr);}});
     }
     OpenGlShareResult share_objects(NativeOpenGlContext& source) override {
         graphics_sync();NativeOpenGlContext* target=&source;
@@ -287,7 +300,7 @@ public:
             " metal_command_sync_until_waits="+std::to_string(until_count)+" metal_command_sync_until_wait_ns="+std::to_string(until_ns)+
             " metal_command_sync_full_waits="+std::to_string(full_count)+" metal_command_sync_full_wait_ns="+std::to_string(full_ns)+
             " metal_command_busy_ns="+std::to_string(busy_ns_.load(std::memory_order_relaxed))+" metal_command_tasks="+std::to_string(completed_.load(std::memory_order_relaxed))+
-            " metal_command_batches="+std::to_string(batches_.load(std::memory_order_relaxed))+"\n";
+            " metal_command_batches="+std::to_string(batches_.load(std::memory_order_relaxed))+operation_statistics()+"\n";
     }
     std::string capture(const std::filesystem::path& path) override {graphics_sync();return inner_->capture(path);}
     GraphicsView graphics_drawable(bool depth) override {graphics_sync();return inner_->graphics_drawable(depth);}
@@ -317,6 +330,26 @@ private:
         if(!trace || current_instance()==this)return;
         static std::atomic<unsigned> lines{};if(lines.fetch_add(1,std::memory_order_relaxed)<200)
             std::fprintf(stderr,"[fence_relay] 跨實例內嵌 operation=%s target=%p from=%p\n",operation?operation:"?",static_cast<void*>(this),static_cast<void*>(current_instance()));
+    }
+    // 診斷：計時開啟時依工作種類累計次數與執行時間（種類名稱是函式名稱常值，以位址辨識）。只有命令執行緒寫入；
+    // 讀取端可能與寫入同時進行，因此逐欄使用 relaxed 原子值。
+    struct OperationStat {std::atomic<const char*> name{};std::atomic<std::uint64_t> count{},ns{};};
+    std::array<OperationStat,64> operation_stats_;
+    void count_operation(const char* name,std::uint64_t ns) noexcept {
+        for(auto& entry:operation_stats_){
+            const auto* current=entry.name.load(std::memory_order_relaxed);
+            if(!current)entry.name.store(current=name,std::memory_order_release);
+            if(current!=name)continue;
+            entry.count.fetch_add(1,std::memory_order_relaxed);entry.ns.fetch_add(ns,std::memory_order_relaxed);return;
+        }
+    }
+    std::string operation_statistics()const {
+        std::string text;
+        for(const auto& entry:operation_stats_){
+            const auto* name=entry.name.load(std::memory_order_acquire);if(!name)break;
+            text+=(text.empty()?" metal_command_operations=":",")+std::string(name)+":"+std::to_string(entry.count.load(std::memory_order_relaxed))+":"+std::to_string(entry.ns.load(std::memory_order_relaxed));
+        }
+        return text;
     }
     // 統計：需要等待命令執行緒的同步次數與等待時間，依來源分組（隨 statistics 輸出，供判斷客體端是否被編碼速度卡住）。
     // 只在確實要等待時才計數與取時間，不必等待的同步不增加成本。
@@ -423,7 +456,7 @@ private:
             }
             // 釋放這筆工作保留的物件後才發布票號。仍逐筆喚醒等待快照的呼叫端。
             batch.pop_front();
-            if(task_start){const auto spent=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-task_start;busy_ns_.fetch_add(spent,std::memory_order_relaxed);metal_stall_note("encoder_task",spent/1000,operation);}
+            if(task_start){const auto spent=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-task_start;busy_ns_.fetch_add(spent,std::memory_order_relaxed);count_operation(operation?operation:"none",spent);metal_stall_note("encoder_task",spent/1000,operation);}
             completed_.store(++completed,std::memory_order_release);
             if(native_ticket_wait_)completed_.notify_all();
             else{std::lock_guard lock(mutex_);if(waiting_)idle_cv_.notify_all();}

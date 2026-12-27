@@ -170,12 +170,13 @@ std::uint64_t MetalGl::gl_query(GlOperation op,std::span<const std::uint64_t> ar
         const bool indexed=op==GlOperation::GetQueryIndexediv;
         const auto parameter=u(indexed?2:1);
         if(!query_target_valid(target) && target!=gl_timestamp)return fail(0x500);
-        if(indexed && u(1))return fail(0x501);
+        // ARB_transform_feedback3：查詢計數位元數時忽略 index；其餘項目的 index 必須在該目標的範圍內（目前都只有 0）。
         if(parameter==counter_bits){
             if(gl_visibility_target(target))return put(gl_boolean_visibility(target)?1:64);
             if(target==gl_feedback_primitives_written)return put(64);
             return put(graphics_timestamp_supported()?64:0);
         }
+        if(indexed && u(1))return fail(0x501);
         if(parameter!=current_query)return fail(0x500);
         const auto& slot=counter(target);
         return put(slot && slot->target==target?slot->name:0);

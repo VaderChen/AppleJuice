@@ -5,6 +5,15 @@ inline bool metal_semantic_equal(std::string_view a,std::string_view b){
     const auto upper=[](char c){return c>='a' && c<='z'?static_cast<char>(c-'a'+'A'):c;};
     return a.size()==b.size() && std::equal(a.begin(),a.end(),b.begin(),[&](char x,char y){return upper(x)==upper(y);});
 }
+// 後端物件的型別都是 final：動態型別相同即可確定，省去 dynamic_cast 逐層比對（每次繪製十多次）。結果與 dynamic_cast 相同。
+template<class T,class Base> T* metal_cast(Base* value) noexcept {
+    static_assert(std::is_final_v<std::remove_cv_t<T>>);
+    return value && typeid(*value)==typeid(T)?static_cast<T*>(value):nullptr;
+}
+template<class T,class Base> T& metal_as(Base& value){
+    if(auto* native=metal_cast<T>(&value))return *native;
+    throw std::bad_cast{};
+}
 struct MetalBufferBacking final:GraphicsObject {
     id<MTLBuffer> buffer;
     std::shared_ptr<GpuMemoryReservation> lease;
@@ -32,6 +41,8 @@ struct MetalFastPipelineHash {
 // 都只由 PSO（著色器、輸入佈局）與鍵內的附件格式／頂點跨距決定。
 struct MetalFastPipeline {
     id<MTLRenderPipelineState> pipeline;std::array<int,32> slots;std::vector<std::array<std::uint32_t,3>> shifted;bool layered{};
+    // 最近一次搭配的深度狀態（見 MetalGl::plan_depth_state）。
+    mutable id<MTLDepthStencilState> depth{};mutable std::uint32_t depth_view{};mutable std::vector<std::uint8_t> depth_bytes{};
 };
 // D3D12 以不可變 PSO 識別輸入，layout 為零。D3D11 需同時核對 VS 和不可變輸入佈局，
 // 保留完整序號以區分不同裝置物件與重用的客體位址。快取不持有著色器或緩衝區。
@@ -223,18 +234,45 @@ public:
 // D3D12 heap 的 Metal 對應：每種儲存模式（Private／Shared）一個 placement heap，第一次需要時才配置整個 heap 大小，
 // placed 資源依偏移建立而共用記憶體（別名）。hazard tracking 設為 tracked：Metal 以 heap 為單位保守追蹤，
 // 別名資源之間的先後順序不會因為是不同的 MTLResource 而被重疊執行。
+// 診斷：X64ARM_TRACE_METAL_HEAPS=2 逐筆記錄 placed 資源的建立與釋放範圍，供離線模擬堆積的實際使用量。
+static bool metal_place_trace(){static const bool enabled=[] {const auto* text=std::getenv("X64ARM_TRACE_METAL_HEAPS");return text && std::string_view(text)=="2";}();return enabled;}
 struct MetalHeap final:GraphicsHeap {
     std::mutex mutex;
     std::array<id<MTLHeap>,2> heaps{};std::array<std::shared_ptr<GpuMemoryReservation>,2> leases{};std::array<bool,2> failed{};
     // 被描述元表引用時加入 residency set 的是整個 heap（heap 內資源不能個別加入）。
     id residency;std::array<bool,2> resident{};
+    // 分段：Metal 的 placement heap 只要有任何資源被 GPU 使用，整塊就占用實體記憶體。遊戲的貼圖池常以 64 MiB 為單位建立、實際只放一部分，
+    // 所以貼圖第一次放到某個範圍時只配置那個範圍（對齊 64 KiB、不與既有分段重疊），
+    // 之後放在同一範圍內的資源共用該分段，維持別名；分段內最後一個資源釋放時一併釋放記憶體。與既有分段只有部分重疊的資源另建分段：
+    // 兩者不共用記憶體，D3D12 規定別名資源啟用後內容未定義，須先初始化。分段總和會超過 heap 大小時改回整塊。
+    // 緩衝（可能依賴別名後的內容）與分塊對映一律使用整塊。X64ARM_METAL_HEAP_SEGMENTS=0 關閉，其他數值為對齊單位（位元組）。
+    struct Segment {std::uint64_t begin{},end{};std::weak_ptr<MetalHeap> heap;};
+    std::vector<Segment> segments;std::uint64_t origin{};bool segmented{}; // origin／segmented：這個物件本身是分段時，在原 heap 內的起點。
+    std::shared_ptr<MetalHeap> segment(std::uint64_t offset,std::uint64_t length,std::uint64_t align,MTLStorageMode mode){
+        static const std::uint64_t unit=[] {const auto* text=std::getenv("X64ARM_METAL_HEAP_SEGMENTS");const auto value=text?std::strtoull(text,nullptr,0):UINT64_C(65536);
+            return value && (value<65536 || (value&(value-1)))?UINT64_C(65536):static_cast<std::uint64_t>(value);}();
+        if(!unit || mode!=MTLStorageModePrivate || !length)return nullptr;
+        const std::lock_guard lock(mutex);
+        if(heaps[0] || failed[0])return nullptr;
+        std::erase_if(segments,[](const Segment& s){return s.heap.expired();});
+        const auto limit=offset+length;auto first=offset&~(unit-1),last=std::min((limit+unit-1)&~(unit-1),size);std::uint64_t used=0;
+        for(const auto& s:segments){
+            if(s.begin<=offset && limit<=s.end && !((offset-s.begin)%align))if(auto live=s.heap.lock())return live;
+            used+=s.end-s.begin;
+            if(s.end<=offset)first=std::max(first,s.end);else if(s.begin>=limit)last=std::min(last,s.begin);
+        }
+        if((offset-first)%align)first=offset;
+        if(used+(last-first)>size || last-first==size)return nullptr;
+        auto part=std::make_shared<MetalHeap>();part->size=last-first;part->zeroed=false;part->origin=first;part->segmented=true; // 新配置的 GPU 記憶體內容為零，不需另外清除。
+        segments.push_back({first,last,part});return part;
+    }
     id<MTLHeap> get(id<MTLDevice> device,MTLStorageMode mode){
         const std::size_t index=mode==MTLStorageModeShared?1:0;const std::lock_guard lock(mutex);
         if(heaps[index] || failed[index])return heaps[index];
         try{
             auto descriptor=[MTLHeapDescriptor new];descriptor.type=MTLHeapTypePlacement;descriptor.storageMode=mode;
             // 分塊（placement sparse）資源的磚可對映到這個 heap：D3D12 的磚是 64 KiB（只對 64 KiB 倍數大小的 heap 設定，不改變其他 heap 的配置條件）。
-            if(!(size%65536))if(@available(macOS 26.0,*))descriptor.maxCompatiblePlacementSparsePageSize=MTLSparsePageSize64;
+            if(!segmented && !(size%65536))if(@available(macOS 26.0,*))descriptor.maxCompatiblePlacementSparsePageSize=MTLSparsePageSize64;
             descriptor.cpuCacheMode=MTLCPUCacheModeDefaultCache;descriptor.hazardTrackingMode=MTLHazardTrackingModeTracked;descriptor.size=static_cast<NSUInteger>(size);
             static const bool trace=std::getenv("X64ARM_TRACE_METAL_HEAPS")!=nullptr;  // 診斷：每次實際配置的大小、模式與耗時
             const auto begin=std::chrono::steady_clock::now();
@@ -255,24 +293,85 @@ struct MetalHeap final:GraphicsHeap {
                     }
                 }
             }
-            if(trace)std::fprintf(stderr,"[metal_heap] allocate %llu MiB %s zeroed=%d %.2f ms\n",static_cast<unsigned long long>(size>>20),index?"shared":"private",zeroed?1:0,
+            if(trace)std::fprintf(stderr,"[metal_heap] allocate %llu MiB %s heap=%p both=%d zeroed=%d %.2f ms\n",static_cast<unsigned long long>(size>>20),index?"shared":"private",
+                static_cast<const void*>(this),heaps[0] && heaps[1]?1:0,zeroed?1:0,
                 std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());
         }catch(const std::bad_alloc&){}
         if(!heaps[index]){leases[index].reset();failed[index]=true;}
         return heaps[index];
     }
     ~MetalHeap() override {
+        if(static const bool trace=std::getenv("X64ARM_TRACE_METAL_HEAPS")!=nullptr;trace && (heaps[0] || heaps[1]))
+            std::fprintf(stderr,"[metal_heap] release %llu MiB heap=%p private=%d shared=%d\n",static_cast<unsigned long long>(size>>20),static_cast<const void*>(this),heaps[0]?1:0,heaps[1]?1:0);
         if(residency){if(@available(macOS 15.0,*))for(std::size_t i=0;i<2;++i)if(resident[i] && heaps[i])[(id<MTLResidencySet>)residency removeAllocation:(id<MTLAllocation>)heaps[i]];}
     }
 };
+// 診斷（X64ARM_METAL_ALTERNATE=<項目>:<幀數>）：同一輪執行內每隔固定幀數交替開關一項設定，分別累計 GPU 時間。
+// 主機上其他 GPU 工作的干擾平均落在兩邊，以相鄰區塊成對比較即可判斷差異，不必等主機閒置。
+// 項目 reduction＝所有離散取樣器著色器改用 MIN／MAX 模擬版（相當於整個程序啟用）；tiles＝連續的分塊對映更新不合併；
+// flights＝在途上限 16；idle＝提早提交門檻 48。以 + 連接多個項目時各占區塊序號的一個位元，一輪即可分別比較。
+class MetalAlternate {
+    std::string name_;std::vector<std::string> items_;std::uint64_t period_{},frame_{};
+    std::mutex mutex_;std::uint64_t block_{},frames_{},gpu_ns_{},buffers_{};double last_end_{};
+    std::uint64_t phase(std::uint64_t block) const noexcept {return block&((std::uint64_t{1}<<items_.size())-1);}
+public:
+    MetalAlternate(){
+        const auto* value=std::getenv("X64ARM_METAL_ALTERNATE");if(!value)return;
+        const std::string_view text=value;const auto colon=text.find(':');if(colon==std::string_view::npos)return;
+        name_=text.substr(0,colon);
+        for(std::size_t at=0;at<=name_.size();){const auto end=std::min(name_.find('+',at),name_.size());items_.push_back(name_.substr(at,end-at));at=end+1;}
+        period_=std::strtoull(std::string(text.substr(colon+1)).c_str(),nullptr,10);
+    }
+    static MetalAlternate& instance(){static MetalAlternate value;return value;}
+    bool active() const noexcept {return period_!=0;}
+    // 以下兩個函式只在編碼執行緒使用。
+    bool on(std::string_view name,bool fallback) const noexcept {
+        if(period_)for(std::size_t i=0;i<items_.size();++i)if(items_[i]==name)return (phase(frame_/period_)>>i&1U)!=0;
+        return fallback;
+    }
+    std::uint64_t submitted(bool presenting) noexcept {const auto block=frame_/period_;if(presenting)++frame_;return block;}
+    // 命令緩衝完成（同一佇列依序）：重疊的部分只算一次；換區塊時印出前一個完整區塊。
+    void completed(std::uint64_t block,double start,double end,bool presenting){
+        const std::lock_guard lock(mutex_);
+        if(block!=block_){
+            if(frames_)std::fprintf(stderr,"[metal_alternate] %s block=%llu on=%llu frames=%llu buffers=%llu gpu_ms=%.3f end=%.6f\n",name_.c_str(),static_cast<unsigned long long>(block_),
+                static_cast<unsigned long long>(phase(block_)),static_cast<unsigned long long>(frames_),static_cast<unsigned long long>(buffers_),static_cast<double>(gpu_ns_)/1e6/static_cast<double>(frames_),last_end_);
+            block_=block;frames_=gpu_ns_=buffers_=0;
+        }
+        if(end>std::max(start,last_end_))gpu_ns_+=static_cast<std::uint64_t>((end-std::max(start,last_end_))*1e9);
+        last_end_=std::max(last_end_,end);++buffers_;frames_+=presenting;
+    }
+};
+// 診斷（X64ARM_TRACE_GRAPHICS_STATS）：graphics_resource 建立、尚未釋放的資源依實際大小分級的個數、應用程式要求的位元組與實際配置的位元組。
+struct MetalResourceCensus {
+    static constexpr std::array<std::uint64_t,8> limits{256,1024,4096,16384,65536,1U<<20,16U<<20,UINT64_MAX};
+    struct Class {std::atomic<std::int64_t> count{},wanted{},stored{};};
+    std::array<std::array<Class,8>,2> classes; // [貼圖][大小級距]
+    std::array<std::atomic<std::uint64_t>,4> small{}; // 建立過的 4 KiB 以下緩衝：常數、頂點／索引等、SRV／UAV、無用途旗標。
+    static MetalResourceCensus* instance(){static MetalResourceCensus* const value=std::getenv("X64ARM_TRACE_GRAPHICS_STATS")?new MetalResourceCensus:nullptr;return value;}
+    void add(bool texture,std::uint64_t wanted,std::uint64_t stored,int sign) noexcept {
+        std::size_t at=0;while(wanted>limits[at])++at;auto& c=classes[texture][at];
+        c.count+=sign;c.wanted+=sign*static_cast<std::int64_t>(wanted);c.stored+=sign*static_cast<std::int64_t>(stored);
+    }
+    std::string text()const{
+        std::string out;for(unsigned kind=0;kind<2;++kind){out+=kind?" metal_live_textures=":" metal_live_buffers=";
+            for(std::size_t i=0;i<limits.size();++i)if(const auto& c=classes[kind][i];c.count)
+                out+="<="+(i+1==limits.size()?std::string("max"):std::to_string(limits[i]))+":"+std::to_string(c.count)+"/"+std::to_string(c.wanted)+"/"+std::to_string(c.stored)+",";}
+        out+=" metal_small_buffers_created=";for(const auto& n:small)out+=std::to_string(n)+"/";
+        return out;
+    }
+};
 struct MetalResource final:GraphicsResource {
+    std::array<std::uint64_t,2> census{}; // 已計入統計的要求與配置位元組；0 表示未計入。
     // 零複製緩衝的宿主記憶體擁有者：宣告在 buffer 之前，解構時最後釋放（buffer 先放掉對記憶體的引用）。
     std::shared_ptr<void> host_owner;
     // placed 資源所屬的 heap：宣告在 buffer／texture 之前，資源物件先釋放、heap 最後才釋放。
     std::shared_ptr<MetalHeap> placement;
+    std::uint64_t placed_offset{},placed_size{}; // placed 資源在 heap 內的範圍（Metal 的實際需求大小）。
     // 分塊資源（placement sparse）：曾對映過的 heap 保留到資源釋放（磚仍指向它們的記憶體）。
     std::vector<std::shared_ptr<MetalHeap>> tile_heaps;bool sparse{};
     std::vector<std::uint8_t> mapped_tiles; // 保留緩衝各磚是否已對映。
+    std::shared_ptr<MetalHeap> zero_tile; // 稀疏緩衝解除對映的磚改指向這塊全零的磚（見 graphics_update_tile_mappings）。
     bool committed_tiles{}; // 小型保留緩衝：以一般緩衝承載全部磚，對映更新不需動作（見 graphics_resource_reserved）。
     id<MTLBuffer> buffer;id<MTLTexture> texture;
     std::shared_ptr<GpuMemoryReservation> lease;
@@ -308,6 +407,9 @@ struct MetalResource final:GraphicsResource {
         return live;
     }
     ~MetalResource() override {
+        if(census[0])if(auto* c=MetalResourceCensus::instance())c->add(desc.dimension!=1,census[0],census[1],-1);
+        if(placement && metal_place_trace())std::fprintf(stderr,"[metal_place] - heap=%p offset=%llu size=%llu\n",static_cast<const void*>(placement.get()),
+            static_cast<unsigned long long>(placed_offset),static_cast<unsigned long long>(placed_size));
         for(auto& [key,weak]:descriptor_textures){(void)key;if(auto live=weak.lock())live->texture=nil;}
         if(residency){if(@available(macOS 15.0,*))[(id<MTLResidencySet>)residency removeAllocation:(id<MTLAllocation>)(texture?(id)texture:(id)buffer)];}
         if(recycle && buffer && !texture)recycle->put(buffer);
@@ -371,20 +473,52 @@ struct MetalPendingLibrary {
     std::string compute_source; // 編譯期間保留錯誤診斷，成功後立即釋放。
     // 運算著色器：函式庫完成後立即在背景建立 compute pipeline（每個約 100 ms），第一次運算時直接取用，不在命令執行緒同步建立。
     // compute_pending 表示背景建立已排入；compute_done 後 compute 為結果（nil 時改走同步建立以取得錯誤訊息）。
-    bool compute_pending{},compute_done{};id<MTLFunction> function;id<MTLComputePipelineState> compute;
+    bool compute_pending{},compute_done{};id<MTLComputePipelineState> compute;
+    // 管線建好後不再需要函式庫：每個運算函式庫留住約 60 KB 的 Metal 中間碼。keep_library 用於同一函式庫還有其他入口的情形。
+    bool keep_library{};
+    // 低優先權送出的編譯（見 metal_queue_shader_library）：urgent 以呼叫者的優先權重做同一份（運算著色器做到管線），先完成者生效；
+    // 不再需要時立即釋放（它持有 MSL 原文，也反過來持有這個物件）。
+    bool low{},urged{};dispatch_block_t urgent;
+    std::vector<dispatch_block_t> finished; // 編譯完成（成功或失敗）後各呼叫一次，見 metal_when_library_done
 };
+// 發布編譯結果（先完成者生效），喚醒等待者並執行登記的完成工作；完成工作在鎖外執行。
+inline void metal_publish_library(const std::shared_ptr<MetalPendingLibrary>& pending,id<MTLLibrary> library,NSError* failure){
+    std::vector<dispatch_block_t> finished;
+    {const std::lock_guard lock(pending->mutex);
+        if(pending->done)return;
+        pending->library=library;
+        if(!library)pending->error=failure?std::string(failure.localizedDescription.UTF8String):std::string("未知錯誤");
+        else std::string{}.swap(pending->compute_source);
+        pending->done=true;pending->ready.notify_all();finished.swap(pending->finished);}
+    for(dispatch_block_t work:finished)work();
+}
+inline void metal_when_library_done(const std::shared_ptr<MetalPendingLibrary>& pending,dispatch_block_t work){
+    {const std::lock_guard lock(pending->mutex);if(!pending->done){pending->finished.push_back(work);return;}}
+    work();
+}
+// 有人要用尚未完成的低優先權編譯：以目前執行緒的優先權另外送出一次。呼叫端不得持 pending->mutex。
+inline void metal_urge_library(const std::shared_ptr<MetalPendingLibrary>& pending){
+    if(!pending)return;
+    dispatch_block_t run=nil;
+    {const std::lock_guard lock(pending->mutex);if(!pending->low || pending->urged || !pending->urgent)return;pending->urged=true;run=pending->urgent;}
+    run();
+}
 // 運算著色器的 compute pipeline 背景建立（X64ARM_METAL_ASYNC_COMPUTE_PIPELINE=0 關閉）。呼叫端不得持 pending->mutex：
 // 已快取的 pipeline 可能在同一執行緒同步呼叫完成回呼，回呼內會取同一把鎖。函式庫完成與排入之間若已被第一次使用取走，
 // 使用端改走同步建立，這次背景結果只是多做的工作。
-inline void metal_prebuild_compute(id<MTLDevice> device,const std::shared_ptr<MetalPendingLibrary>& pending,id<MTLLibrary> library){
+// urgent：升級後的函式庫，不論低優先權的那次是否已排入都另外建立一次，先完成者生效。
+inline void metal_prebuild_compute(id<MTLDevice> device,const std::shared_ptr<MetalPendingLibrary>& pending,id<MTLLibrary> library,bool urgent=false){
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_METAL_ASYNC_COMPUTE_PIPELINE");return !value || std::string_view(value)!="0";}();
     if(!enabled || !library)return;
     id<MTLFunction> function=[library newFunctionWithName:pending->entry];if(!function)return;
-    {std::lock_guard lock(pending->mutex);if(pending->compute_pending)return;pending->function=function;pending->compute_pending=true;}
+    {std::lock_guard lock(pending->mutex);if(pending->compute_done || (pending->compute_pending && !urgent))return;pending->compute_pending=true;}
     // block 擷取 C++ 參照時不複製物件：先複製 shared_ptr，回呼持有自己的所有權（參數是參照，函式返回後即懸空）。
     auto owner=pending;
     [device newComputePipelineStateWithFunction:function completionHandler:^(id<MTLComputePipelineState> state,NSError*){
-        std::lock_guard lock(owner->mutex);owner->compute=state;owner->compute_done=true;owner->ready.notify_all();
+        std::lock_guard lock(owner->mutex);if(owner->compute_done)return;
+        owner->compute=state;owner->compute_done=true;owner->urgent=nil;
+        if(state && !owner->keep_library)owner->library=nil; // 失敗時保留，讓第一次使用者同步重建並取得錯誤訊息
+        owner->ready.notify_all();
     }];
 }
 // 診斷：X64ARM_METAL_LABELS=1 時以著色器內容雜湊標記 encoder（Metal System Trace 可依標籤彙總 GPU 時間）。
@@ -430,12 +564,15 @@ inline void metal_gpu_profile_add(const std::string& key,double seconds,std::uin
 }
 #include "metal_buffer_view_prefix.inc"
 struct MetalShader final:GraphicsShader {
-    std::vector<std::uint8_t> bytecode;
+    mutable std::int8_t typed_ranges{-1}; // 是否有種類 15 的範圍常數表（第一次綁定時判定，只由編碼執行緒讀寫）。
+    std::vector<std::uint8_t> bytecode; // 只在建立期間存在；發布後由 identity 比對、code() 取回（見 metal_cache_shader_source）。
     std::shared_ptr<MetalPendingLibrary> pending;
     std::exception_ptr compile_failure;
     std::array<unsigned,4> tessellation{}; // 分割、繞序、最大係數、每群 patch 數。
     bool isoline{}; // 現代路徑的 HS 宣告等值線 domain（繪製時改走線段展開，見 graphics_modern_tessellation）。
-    id<MTLFunction> function,dual_source_function,non_point_function;id<MTLComputePipelineState> compute;
+    // plain_function：function 是由去掉點大小輸出的原文編譯（VS 的預設）；畫點時才另編含點大小的 point_function。
+    bool plain_function{};
+    id<MTLFunction> function,dual_source_function,non_point_function,point_function;id<MTLComputePipelineState> compute;
     std::map<unsigned,id<MTLFunction>> alpha_functions;
     // 頂點輸入型別與版面格式類別不同時的 VS 變體（鍵：各 attribute 改用的宣告類別＋是否以非點圖元來源為底），見 metal_input_type_source。
     std::map<std::string,id<MTLFunction>> input_type_functions;
@@ -446,12 +583,36 @@ struct MetalShader final:GraphicsShader {
     // 依前一階段（序號×2＋是否為 GS）快取對齊結果：值為實際使用的 PS 函式，nil 表示不需要變體。原始碼建立後不變，
     // 不必每次繪製都以 regex 重新解析兩邊的結構（Fire Strike 命令執行緒原本約兩成時間耗在這裡）。
     std::unordered_map<std::uint64_t,id<MTLFunction>> linked_by_producer;
-    std::string source,geometry_original;
+    // 背景編譯中或已完成但還沒取用的變體（鍵見 MetalGl::shader_variant），以及各前一階段正在等的對齊變體。
+    std::map<std::string,std::shared_ptr<MetalPendingLibrary>> variants;
+    std::unordered_map<std::uint64_t,std::shared_ptr<MetalPendingLibrary>> link_waiting;
+    std::string source,geometry_original; // 建立期間的原文；發布後改由 text()、geometry_text() 取回。
+    detail::CompactBytes packed_code,packed_source,packed_geometry;
+    // 原文與跨程序快取的記錄相同時只留位置，讀取時由共享記憶體展開；否則保存於 packed_source。
+    std::optional<detail::ShaderCacheKey> shared_key;detail::SharedShaderText shared_source;
+    std::array<unsigned char,CC_SHA256_DIGEST_LENGTH> identity{};std::size_t code_size{}; // 發布後的位元組碼摘要與長度
+    [[nodiscard]] std::string text() const {
+        if(!source.empty())return source;
+        return shared_source?detail::shader_memory_cache_text(shared_source):packed_source.text();
+    }
+    [[nodiscard]] std::string geometry_text() const {return geometry_original.empty()?packed_geometry.text():geometry_original;}
+    // 只有細分會依連結重新轉譯的階段（VS、HS、DS）保留位元組碼；其他階段發布後回傳空內容。
+    [[nodiscard]] std::vector<std::uint8_t> code() const {return bytecode.empty()?packed_code.bytes():bytecode;}
+    [[nodiscard]] bool same_code(std::span<const std::uint8_t> bytes) const {
+        if(!bytecode.empty() || !code_size)return std::ranges::equal(bytecode,bytes);
+        return code_size==bytes.size() && identity==metal_library_digest({reinterpret_cast<const char*>(bytes.data()),bytes.size()});
+    }
+    // 重新編譯後換掉原文，沿用目前的保存方式。
+    void replace_text(std::string value){
+        if(packed_source.empty() && !shared_source)source=std::move(value);
+        else{packed_source.assign(value);shared_source={};}
+    }
     std::uint64_t serial{};
     std::uint64_t content_key{}; // 著色器位元組內容雜湊（快取鍵）；X64ARM_METAL_LABELS=1 時作為 encoder 標籤。
     bool writes_depth{};
     bool non_point_checked{};
-    signed char uav_write_only{-1}; // 首次需要時由 bytecode 判定（見 metal_dxbc_uav_write_only）。
+    signed char uav_write_only{-1}; // 首次需要或發布時由 bytecode 判定（見 metal_dxbc_uav_write_only）。
+    signed char modern_code{-1},modern_vertex{-1}; // 首次需要時判定並記住（metal_modern_code、metal_modern_vertex），繪製時不必展開內容。
     signed char primitive_cull{-1}; // 首次使用時證明 CullDistance 是否恆為零；其餘值由 GPU 依整個圖元判斷。
     std::vector<MetalVarying> input_varyings,output_varyings;
     std::vector<GraphicsShaderSemantic> signature_inputs,signature_outputs;
@@ -460,8 +621,15 @@ struct MetalShader final:GraphicsShader {
     unsigned buffer_sizes_slot{UINT32_MAX}; // SPIRV-Cross OpArrayLength；索引為著色器的原生 buffer 槽位。
     std::uint8_t buffer_view_count{metal_buffer_view_limit};
     bool reduction_marker{},reduction_enabled{}; // 含 MIN／MAX 模擬的閘門巨集；是否已以啟用模擬的原始碼編譯。
+    // 取樣器全是離散綁定的 VS／PS／CS：本體不含模擬分支，綁到 MIN／MAX 取樣器的繪製改用 reduction_shader（見 MetalGl::reduction_variant）。
+    bool reduction_by_sampler{};std::shared_ptr<MetalShader> reduction_shader;
     bool modern_math{}; // 使用 relaxed 數學模式（metal_d3d_compile_options）：現代路徑（SM5.1／DXIL）與 HLSLcc 轉譯的 SM4／5；各編譯變體共用。D3D9 舊路徑為 false。
 };
+bool metal_dxbc_uav_write_only(std::span<const std::uint8_t> bytes);
+inline bool metal_modern_code(MetalShader& shader){
+    if(shader.modern_code<0)shader.modern_code=graphics_modern_shader_required(shader.code())?1:0;
+    return shader.modern_code!=0;
+}
 // 只在內容快取發布前整理一次。繪圖變體、縮減模擬和擷取仍要讀取原文。
 // 一般 CS 在管線建立時只需要 library 和入口名稱，未派送的快取項也能回收原文。
 inline void metal_cache_shader_source(MetalShader& shader){
@@ -481,14 +649,34 @@ inline void metal_cache_shader_source(MetalShader& shader){
             // 完成回呼可能先於此處。失敗保留原文，尚未完成則將其所有權交給回呼。
             std::lock_guard lock(pending->mutex);
             if(!pending->done)source.swap(pending->compute_source);
-            else if(pending->library)std::string{}.swap(source);
+            else if(pending->library || pending->compute)std::string{}.swap(source);
         }else if(shader.compute)std::string{}.swap(source);
-    }else if(before-length>=1024 && before-length>=length/4){
-        source.shrink_to_fit();
+    }
+    // 其餘原文與位元組碼在發布後只有建立管線變體時才讀：壓縮保存。遊戲通常把數千個著色器留到結束，
+    // 兩者合計可達數百 MiB。
+    const auto pack=[](std::string& text,detail::CompactBytes& packed){
+        if(text.empty())return;
+        packed.assign(text);std::string{}.swap(text);
+    };
+    const bool dropped=length && source.empty();
+    // 同一份原文已在跨程序快取，不必再保存副本。X64ARM_METAL_SHARED_SHADER_SOURCE=0 恢復各自保存。
+    static const bool share=[] {
+        const auto* value=std::getenv("X64ARM_METAL_SHARED_SHADER_SOURCE");
+        return !value || std::string_view(value)!="0";
+    }();
+    if(share && shader.shared_key && !source.empty())
+        if((shader.shared_source=detail::shader_memory_cache_share(*shader.shared_key,source)))std::string{}.swap(source);
+    shader.shared_key.reset();
+    pack(source,shader.packed_source);pack(shader.geometry_original,shader.packed_geometry);
+    if(auto& code=shader.bytecode;!code.empty()){
+        shader.identity=metal_library_digest({reinterpret_cast<const char*>(code.data()),code.size()});shader.code_size=code.size();
+        if(shader.stage==1 && shader.uav_write_only<0)shader.uav_write_only=metal_dxbc_uav_write_only(code)?1:0;
+        if(shader.stage==0 || shader.stage==3 || shader.stage==4)shader.packed_code.assign(std::span<const std::uint8_t>(code));
+        std::vector<std::uint8_t>{}.swap(code);
     }
     static const bool trace=std::getenv("X64ARM_TRACE_METAL_SHADER_STORAGE")!=nullptr;
-    if(trace)std::fprintf(stderr,"[metal-shader-storage] stage=%u bytes=%zu capacity=%zu cached=%zu dropped=%u\n",
-        shader.stage,length,before,source.capacity(),unsigned(length && source.empty()));
+    if(trace)std::fprintf(stderr,"[metal-shader-storage] stage=%u bytes=%zu capacity=%zu stored=%zu shared=%u dropped=%u code=%zu code_stored=%zu\n",
+        shader.stage,length,before,shader.packed_source.stored_size(),shader.shared_source.size,unsigned(dropped),shader.code_size,shader.packed_code.stored_size());
 }
 // 一般繪製只觀察首次真正阻塞的等候。關閉個別程式快取、擷取原始碼或診斷停用時不預熱。
 std::uint64_t metal_warm_wait_us(){
@@ -535,14 +723,51 @@ struct MetalWarmLibraries {
         return {};
     }
 };
+std::string metal_nonpoint_source(const std::string& source);
+// 轉譯出的 VS 一律帶點大小輸出，但 Metal 的線／三角形管線不接受它。遊戲幾乎不畫點：直接編譯去掉點大小的版本，
+// 不必先編一份、第一次繪製再停下來整份重編。X64ARM_METAL_PLAIN_VERTEX=0 恢復原作法（對照用）。
+inline bool metal_plain_vertex(){
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_METAL_PLAIN_VERTEX");return !value || std::string_view(value)!="0";}();
+    return enabled;
+}
+inline bool metal_library_done(const std::shared_ptr<MetalPendingLibrary>& pending){const std::lock_guard lock(pending->mutex);return pending->done;}
+// 以低優先權送出，並登記升級方法（metal_urge_library）。publish 的第三個參數表示是否為升級後的那一份。
+inline void metal_submit_low(id<MTLDevice> device,const std::shared_ptr<MetalPendingLibrary>& owner,NSString* code,MTLCompileOptions* options,
+                             void (^publish)(id<MTLLibrary>,NSError*,bool)){
+    const auto pending=owner; // block 擷取參照時不複製物件：先持有自己的所有權。
+    {const std::lock_guard lock(pending->mutex);pending->low=true;
+        // Metal 會把相同的請求（原文相同的函式庫、同一函式的管線）併入還在排隊的那一筆，等於沒有升級：
+        // 尾端加註解成為獨立的函式庫，再由它建立管線，產生的程式相同。
+        pending->urgent=^{metal_new_library_async(device,[code stringByAppendingString:@"\n// urgent\n"],options,^(id<MTLLibrary> library,NSError* failure){publish(library,failure,true);});};}
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+        {const std::lock_guard lock(pending->mutex);if(pending->done || pending->urged)return;} // 送出前已被升級
+        metal_new_library_async(device,code,options,^(id<MTLLibrary> library,NSError* failure){publish(library,failure,false);});
+    });
+}
+// 著色器變體的背景編譯（見 MetalGl::shader_variant）：與本體相同的編譯選項與快取，完成前保留升級方法。
+inline std::shared_ptr<MetalPendingLibrary> metal_queue_variant(id<MTLDevice> device,const std::string& source,MTLCompileOptions* options){
+    const auto pending=std::make_shared<MetalPendingLibrary>();pending->entry=@"xlatMtlMain";
+    const auto compilation=metal_library_compilation(source,options);const auto& text=compilation.source.empty()?source:compilation.source;
+    if(!compilation.source.empty())options=compilation.options;
+    if(auto library=metal_library_cached(device,metal_library_request(text,options))){pending->library=library;pending->done=true;return pending;}
+    metal_submit_low(device,pending,[[NSString alloc] initWithBytes:text.data() length:text.size() encoding:NSUTF8StringEncoding],options,
+        ^(id<MTLLibrary> library,NSError* failure,bool){
+            metal_publish_library(pending,library,failure);
+            const std::lock_guard lock(pending->mutex);pending->urgent=nil;
+        });
+    return pending;
+}
 // 現代與傳統著色器共用編譯完成狀態；首次使用由 metal_resolve_shader 等待並承接錯誤。
 bool metal_queue_shader_library(id<MTLDevice> device,MetalShader& shader,const std::string& source,NSString* entry,
                                 MTLCompileOptions* options,dispatch_semaphore_t slots=nullptr,
                                 const detail::ShaderCacheKey* warm_key=nullptr,MetalWarmLibraries* warm=nullptr){
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_METAL_ASYNC_SHADER");return !value || std::string_view(value)!="0";}();
     if(!enabled)return false;
-    const auto compilation=metal_library_compilation(source,options);
-    const auto& text=compilation.source.empty()?source:compilation.source;
+    std::string plain;
+    if(metal_plain_vertex() && shader.stage==0){plain=metal_nonpoint_source(source);shader.plain_function=plain!=source;}
+    const auto& original=shader.plain_function?plain:source;
+    const auto compilation=metal_library_compilation(original,options);
+    const auto& text=compilation.source.empty()?original:compilation.source;
     if(!compilation.source.empty())options=compilation.options;
     const auto request=metal_library_request(text,options);
     const bool compute=shader.stage==5;
@@ -563,14 +788,29 @@ bool metal_queue_shader_library(id<MTLDevice> device,MetalShader& shader,const s
         MetalStallScope timing("shader_library_admission",shader.serial,shader.stage);
         dispatch_semaphore_wait(slots,DISPATCH_TIME_FOREVER);
     }
-    [device newLibraryWithSource:code options:options completionHandler:^(id<MTLLibrary> library,NSError* failure){
-        {std::lock_guard lock(pending->mutex);pending->library=library;
-            if(!library)pending->error=failure?std::string(failure.localizedDescription.UTF8String):std::string("未知錯誤");
-            else std::string{}.swap(pending->compute_source);
-            pending->done=true;pending->ready.notify_all();}
-        if(slots)dispatch_semaphore_signal(slots);
-        if(library && compute)metal_prebuild_compute(device,pending,library);
-    }];
+    // 同時最多 2 份以原本的優先權編譯，其餘改用低優先權：載入時一次建立數百份會占滿所有核心，遊戲執行緒與著色器轉譯反而排不到
+    //（4 條執行緒建立 240 個 D3D12 管線：3.1 秒降到約 0.9 秒，全部可用的時間多約一成）。低優先權的工作在核心滿載時可能很晚才完成，所以繪製真的要用時由 metal_urge_library
+    // 另外送出高優先權編譯，不必等前面的工作。slots 的呼叫端自己限量並會等額度，維持原優先權。
+    // X64ARM_METAL_FOREGROUND_COMPILES=<份數>：0 為全部使用原優先權（對照用），-1 為全部低優先權（測試升級路徑用）。
+    static const int foreground_limit=[] {const auto* value=std::getenv("X64ARM_METAL_FOREGROUND_COMPILES");return value?std::atoi(value):2;}();
+    static std::atomic<int> foreground{0};
+    const bool counted=foreground_limit!=0 && !slots,low=counted && foreground.fetch_add(1,std::memory_order_relaxed)>=foreground_limit;
+    if(low)foreground.fetch_sub(1,std::memory_order_relaxed);
+    void (^publish)(id<MTLLibrary>,NSError*,bool)=^(id<MTLLibrary> library,NSError* failure,bool urgent){
+        metal_publish_library(pending,library,failure);
+        if(library && compute)metal_prebuild_compute(device,pending,library,urgent);
+        // 圖形著色器到這裡就完成；運算著色器要留到管線建立完成才釋放（見 metal_prebuild_compute）。
+        std::lock_guard lock(pending->mutex);if(!pending->compute_pending || pending->compute_done)pending->urgent=nil;
+    };
+    if(!low){
+        metal_new_library_async(device,code,options,^(id<MTLLibrary> library,NSError* failure){
+            if(counted)foreground.fetch_sub(1,std::memory_order_relaxed);
+            if(slots)dispatch_semaphore_signal(slots);
+            publish(library,failure,false);
+        });
+        return true;
+    }
+    metal_submit_low(device,pending,code,options,publish);
     return true;
 }
 // 取得非同步編譯的結果：建立 function（運算著色器再建立 compute pipeline）。失敗時沿用同步路徑的錯誤訊息。
@@ -599,6 +839,19 @@ inline void metal_reduction_enable() noexcept {
     }catch(...){} // 紀錄失敗只影響下次啟動是否提前設定旗標。
 }
 constexpr std::string_view metal_reduction_marker="#define SPV_REDUCTION_ENABLED 0";
+// 執行期判斷旗標的分支與模擬函式會讓所有取樣變慢，而遊戲只有少數 Hi-Z 類著色器真的使用 MIN／MAX 取樣器。
+// 離散取樣器在繪製時已知，因此只替那些繪製另編模擬版；以描述元陣列動態選取樣器的著色器（綁定種類 13）仍整支啟用。
+// X64ARM_METAL_REDUCTION_VARIANTS=0 恢復整個程序一律啟用（對照用）。
+inline bool metal_reduction_by_sampler(const MetalShader& shader){
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_METAL_REDUCTION_VARIANTS");return !value || std::string_view(value)!="0";}();
+    return enabled && shader.reduction_marker && (shader.stage<=1 || shader.stage==5) &&
+        std::none_of(shader.bindings.begin(),shader.bindings.end(),[](const auto& b){return b.type==13;});
+}
+// 旗標設定之前建立過需要整支啟用的著色器：只有這種情形才要清除已建立的管線。
+inline std::atomic<bool>& metal_reduction_stale() noexcept {static std::atomic<bool> value{false};return value;}
+inline void metal_reduction_publish(const MetalShader& shader) noexcept {
+    if(shader.reduction_marker && !shader.reduction_by_sampler && !shader.reduction_enabled)metal_reduction_stale().store(true,std::memory_order_release);
+}
 inline std::string metal_reduction_source(std::string source){
     if(!metal_reduction_flag().load(std::memory_order_acquire))return source;
     if(const auto at=source.find(metal_reduction_marker);at!=std::string::npos)source[at+metal_reduction_marker.size()-1]='1';
@@ -607,28 +860,29 @@ inline std::string metal_reduction_source(std::string source){
 // 旗標在著色器編譯後才設定時：以啟用模擬的原始碼重編，並清掉由舊原始碼衍生的函式（管線快取由 graphics_draw 在旗標翻轉時清除）。
 void metal_refresh_reduction(id<MTLDevice> device,MetalShader& shader){
     if(!shader.reduction_marker || shader.reduction_enabled || !metal_reduction_flag().load(std::memory_order_acquire))return;
-    shader.source=metal_reduction_source(std::move(shader.source));shader.reduction_enabled=true;
+    const auto source=metal_reduction_source(shader.text());shader.replace_text(source);shader.reduction_enabled=true;
     if(shader.stage!=0 && shader.stage!=1 && shader.stage!=5)return; // HS／DS 由細分管線依來源重新建立；GS 只做驗證編譯。
     MetalStallScope timing("shader_reduction_recompile",shader.serial,shader.stage);
-    NSError* error=nil;auto library=metal_library_with_source(device,shader.source,metal_d3d_compile_options(shader.modern_math),&error);
+    NSError* error=nil;auto library=metal_library_with_source(device,shader.plain_function?metal_nonpoint_source(source):source,metal_d3d_compile_options(shader.modern_math),&error);
     if(!library)throw std::invalid_argument("Metal 著色器（縮減模擬）編譯失敗："+std::string(error.localizedDescription.UTF8String));
     shader.function=[library newFunctionWithName:@"xlatMtlMain"];if(!shader.function)throw std::invalid_argument("Metal 著色器（縮減模擬）沒有入口");
-    if(shader.stage==5){shader.compute=[device newComputePipelineStateWithFunction:shader.function error:&error];if(!shader.compute)throw std::invalid_argument("Metal compute pipeline（縮減模擬）建立失敗："+std::string(error.localizedDescription.UTF8String));}
-    shader.non_point_function=nil;shader.dual_source_function=nil;shader.input_type_functions.clear();shader.attribute_kinds_known=false;shader.linked_functions.clear();shader.linked_by_producer.clear();
+    if(shader.stage==5){shader.compute=[device newComputePipelineStateWithFunction:shader.function error:&error];if(!shader.compute)throw std::invalid_argument("Metal compute pipeline（縮減模擬）建立失敗："+std::string(error.localizedDescription.UTF8String));shader.function=nil;}
+    shader.non_point_function=nil;shader.non_point_checked=false;shader.point_function=nil;shader.dual_source_function=nil;shader.input_type_functions.clear();shader.attribute_kinds_known=false;shader.linked_functions.clear();shader.linked_by_producer.clear();shader.variants.clear();shader.link_waiting.clear();
 }
 constexpr auto metal_pipeline_delay=std::chrono::milliseconds(6);
 constexpr auto metal_pipeline_delay_ns=static_cast<std::uint64_t>(std::chrono::nanoseconds(metal_pipeline_delay).count());
 void metal_resolve_shader_pending(id<MTLDevice> device,MetalShader& shader,dispatch_block_t on_delay=nullptr);
 void metal_resolve_shader(id<MTLDevice> device,MetalShader& shader,dispatch_block_t on_delay=nullptr){
     metal_resolve_shader_pending(device,shader,on_delay);
-    if(shader.reduction_marker && !shader.reduction_enabled)metal_refresh_reduction(device,shader);
+    if(shader.reduction_marker && !shader.reduction_enabled && !shader.reduction_by_sampler)metal_refresh_reduction(device,shader);
 }
 void metal_resolve_shader_pending(id<MTLDevice> device,MetalShader& shader,dispatch_block_t on_delay){
     if(shader.compile_failure)std::rethrow_exception(shader.compile_failure);
     if(!shader.pending)return;
     try{
     const auto pending=shader.pending;
-    bool hinted=false;
+    bool hinted=false;id<MTLLibrary> library=nil;
+    metal_urge_library(pending);
     {MetalStallScope timing("shader_library_wait",shader.serial,shader.stage);
         std::unique_lock lock(pending->mutex);
         const auto begin=pending->warm_key && !pending->done?clock_gettime_nsec_np(CLOCK_UPTIME_RAW):0;
@@ -640,14 +894,15 @@ void metal_resolve_shader_pending(id<MTLDevice> device,MetalShader& shader,dispa
             lock.lock();
         }
         pending->ready.wait(lock,[&]{return pending->done;});
-        if(begin && pending->library && (clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-begin)/1000>=metal_warm_wait_us()){
+        library=pending->library;const bool usable=library || pending->compute; // 管線已建好時函式庫已經釋放
+        if(begin && usable && (clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-begin)/1000>=metal_warm_wait_us()){
             lock.unlock();
             detail::shader_memory_cache_hint(*pending->warm_key);
             hinted=true;
             metal_warm_trace("wait");
-        }}
-    if(!pending->library)throw std::invalid_argument("Metal 著色器編譯失敗："+pending->error+"\n"+
-        (pending->compute_source.empty()?shader.source:pending->compute_source));
+        }
+        if(!usable)throw std::invalid_argument("Metal 著色器編譯失敗："+pending->error+"\n"+
+            (pending->compute_source.empty()?shader.text():pending->compute_source));}
     // 背景已建立 compute pipeline：等它完成（通常早已完成）並直接取用；失敗（nil）時落到同步建立以回報錯誤。
     if(shader.stage==5){
         std::unique_lock lock(pending->mutex);
@@ -661,15 +916,16 @@ void metal_resolve_shader_pending(id<MTLDevice> device,MetalShader& shader,dispa
                     metal_warm_trace("compute_wait");
                 }
             }
-            if(pending->compute){shader.function=pending->function;shader.compute=pending->compute;lock.unlock();shader.pending.reset();return;}
+            if(pending->compute){shader.compute=pending->compute;lock.unlock();shader.pending.reset();return;}
         }
     }
     {MetalStallScope timing("shader_function_create",shader.serial,shader.stage);
-        shader.function=[pending->library newFunctionWithName:pending->entry];}
+        shader.function=[library newFunctionWithName:pending->entry];}
     if(!shader.function)throw std::invalid_argument("Metal 著色器沒有入口");
     if(shader.stage==5){MetalStallScope timing("compute_pipeline_create",shader.serial,shader.stage);
         NSError* error=nil;shader.compute=[device newComputePipelineStateWithFunction:shader.function error:&error];
-        if(!shader.compute)throw std::invalid_argument("Metal compute pipeline 建立失敗："+std::string(error.localizedDescription.UTF8String));}
+        if(!shader.compute)throw std::invalid_argument("Metal compute pipeline 建立失敗："+std::string(error.localizedDescription.UTF8String));
+        shader.function=nil;}
     shader.pending.reset();
     }catch(const std::exception& failure){
         // 使用這支著色器的繪製會全部略過，畫面因此少東西：固定留下一行，不必開啟診斷才看得到。
@@ -736,6 +992,18 @@ struct MetalGeometryMesh {
     bool vertex{};std::array<unsigned,3> vertex_offsets{};
 };
 struct MetalSampler final:GraphicsSampler {id<MTLSamplerState> sampler;std::uint32_t reduction_flags{};};
+// 這個階段是否有離散取樣器帶 MIN／MAX 旗標，而著色器本體沒有模擬分支。
+inline bool metal_needs_reduction(const GraphicsStage& stage){
+    static const bool alternating=MetalAlternate::instance().active();
+    const bool forced=alternating && MetalAlternate::instance().on("reduction",false);
+    if(forced)metal_reduction_flag().store(true,std::memory_order_release);
+    else if(!metal_reduction_flag().load(std::memory_order_acquire))return false;
+    const auto* shader=metal_cast<const MetalShader>(stage.shader.get());if(!shader || !shader->reduction_by_sampler)return false;
+    if(forced)return true;
+    for(const auto& b:shader->bindings)if(b.type==2 && b.native_slot<16 && b.slot<stage.samplers.size())
+        if(const auto* sampler=metal_cast<const MetalSampler>(stage.samplers[b.slot].get());sampler && sampler->reduction_flags)return true;
+    return false;
+}
 MTLPrimitiveTopologyClass metal_primitive_class(std::uint32_t topology){
     switch(topology){case 1:return MTLPrimitiveTopologyClassPoint;case 2:case 3:case 10:case 11:return MTLPrimitiveTopologyClassLine;
     case 4:case 5:case 12:case 13:return MTLPrimitiveTopologyClassTriangle;default:throw std::invalid_argument("Metal topology 尚未映射");}
@@ -883,15 +1151,51 @@ MTLVertexFormat metal_vertex_format_for_component(MTLVertexFormat format,std::ui
 // 整數之間是數值轉型（零／符號延伸後的同一組位元），整數與浮點之間是 as_type 位元照搬。
 // 只處理 HLSLcc 產生的固定形式（`int4 NAME [[ attribute(N) ]]`、`input.NAME`）；找不到就丟例外，不默默產生讀不到資料的管線。
 // 著色器 MSL 中 stage_in 成員宣告的類別：不依賴轉譯器回報的輸入型別（D3D9 舊路徑沒有填），直接看實際宣告。
+// 每支頂點著色器第一次使用時都要掃整份 MSL；不用 std::regex，它對大型原文太慢，會占住編碼執行緒。
+// 規則：型別（可帶 2～4 分量）、空白、名稱、[[ attribute(N) ]]，各處允許空白。
 std::array<std::uint8_t,32> metal_attribute_kinds(const std::string& source){
+    const auto space=[](char c){return std::isspace(static_cast<unsigned char>(c))!=0;};
+    const auto word=[](char c){return std::isalnum(static_cast<unsigned char>(c)) || c=='_';};
     std::array<std::uint8_t,32> kinds{};
-    static const std::regex declaration(R"(\b(uint|int|ushort|short|uchar|char|float|half)([234]?)\s+\w+\s*\[\[\s*attribute\s*\(\s*(\d+)\s*\)\s*\]\])");
-    for(auto it=std::sregex_iterator(source.begin(),source.end(),declaration);it!=std::sregex_iterator();++it){
-        const auto attribute=std::stoul((*it)[3].str());if(attribute>=32)continue;
-        const auto type=(*it)[1].str();
-        kinds[attribute]=static_cast<std::uint8_t>(type=="float" || type=="half"?3:type.front()=='u'?1:2);
+    for(auto open=source.find("[[");open!=std::string::npos;open=source.find("[[",open+2)){
+        auto at=metal_attribute_word(source,open,"attribute");
+        if(at==std::string::npos || at>=source.size() || source[at]!='(')continue;
+        ++at;while(at<source.size() && space(source[at]))++at;
+        unsigned attribute=0;const auto digits=at;
+        while(at<source.size() && source[at]>='0' && source[at]<='9'){attribute=std::min(attribute*10U+static_cast<unsigned>(source[at]-'0'),1000U);++at;}
+        if(at==digits || attribute>=32)continue;
+        while(at<source.size() && space(source[at]))++at;
+        if(at>=source.size() || source[at]!=')')continue;
+        ++at;while(at<source.size() && space(source[at]))++at;
+        if(source.compare(at,2,"]]")!=0)continue;
+        // 往回取名稱與型別。
+        auto back=open;while(back && space(source[back-1]))--back;
+        const auto name=back;while(back && word(source[back-1]))--back;if(back==name)continue;
+        const auto gap=back;while(back && space(source[back-1]))--back;if(back==gap)continue;
+        const auto end=back;while(back && word(source[back-1]))--back;
+        auto type=std::string_view(source).substr(back,end-back);
+        if(!type.empty() && type.back()>='2' && type.back()<='4')type.remove_suffix(1);
+        if(type=="float" || type=="half")kinds[attribute]=3;
+        else if(type=="uint" || type=="ushort" || type=="uchar")kinds[attribute]=1;
+        else if(type=="int" || type=="short" || type=="char")kinds[attribute]=2;
     }
     return kinds;
+}
+// 雙來源混色：像素著色器的第二個輸出（[[color(1)]]，或重新映射的 [[color(xlt_remap_o[1])]]）改成 RT0 的第二來源。沒有該輸出時回傳空字串。
+std::string metal_dual_source(const std::string& source){
+    const auto skip=[&](std::size_t at){while(at<source.size() && std::isspace(static_cast<unsigned char>(source[at])))++at;return at;};
+    const auto symbol=[&](std::size_t at,char c){return at<source.size() && source[at]==c?skip(at+1):std::string::npos;};
+    std::string output;std::size_t copied=0;
+    for(auto open=source.find("[[");open!=std::string::npos;open=source.find("[[",open+2)){
+        auto at=metal_attribute_word(source,open,"color");if(at==std::string::npos || (at=symbol(at,'('))==std::string::npos)continue;
+        if(source.compare(at,11,"xlt_remap_o")==0){
+            if((at=symbol(skip(at+11),'['))==std::string::npos || (at=symbol(at,'1'))==std::string::npos || (at=symbol(at,']'))==std::string::npos)continue;
+        }else if((at=symbol(at,'1'))==std::string::npos)continue;
+        if((at=symbol(at,')'))==std::string::npos || source.compare(at,2,"]]")!=0)continue;
+        output.append(source,copied,open-copied);output+="[[color(0), index(1)]]";copied=at+2;open=at;
+    }
+    if(copied)output.append(source,copied,std::string::npos);
+    return output;
 }
 std::string metal_input_type_source(std::string source,const std::array<std::uint8_t,32>& declared){
     for(unsigned attribute=0;attribute<31;++attribute){
@@ -931,8 +1235,9 @@ std::uint32_t metal_word(std::span<const std::uint8_t> data,std::size_t offset){
 bool metal_independent_shader(std::uint32_t stage,std::span<const std::uint8_t> bytes){
     return (stage<=5 || stage==7 || stage==8) && bytes.size()>=32 && metal_word(bytes,0)==0x43425844; // 7／8：mesh／amplification；6 是串流輸出簽章物件
 }
+bool metal_modern_translation(std::uint32_t stage,std::span<const std::uint8_t> bytes);
 float metal_float(std::span<const std::uint8_t> data,std::size_t offset){return std::bit_cast<float>(metal_word(data,offset));}
-MetalResource& metal_resource(const std::shared_ptr<GraphicsResource>& r){auto* p=dynamic_cast<MetalResource*>(r.get());if(!p)throw std::invalid_argument("圖形資源不屬於 Metal 後端");return *p;}
+MetalResource& metal_resource(const std::shared_ptr<GraphicsResource>& r){auto* p=metal_cast<MetalResource>(r.get());if(!p)throw std::invalid_argument("圖形資源不屬於 Metal 後端");return *p;}
 // graphics_read_completed 的直接讀取資格：Shared 儲存的緩衝。命令執行緒代理也用此判斷決定可否不排空佇列，
 // 只讀資源物件本身，不觸及 MetalGl 的批次狀態。
 // DISCARD 整份寫入緩衝：呼叫端（客體 worker）直接把資料寫進新的 Shared MTLBuffer，命令執行緒只把它換成資源的 backing。

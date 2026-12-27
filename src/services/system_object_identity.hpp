@@ -28,10 +28,10 @@ struct ObjectCountsSkipped {
     ObjectCountsSkipped(const ObjectCountsSkipped&)=delete;ObjectCountsSkipped& operator=(const ObjectCountsSkipped&)=delete;
 };
 // ObjectTypeIndex 是本虛擬平台的目錄索引，NtQueryObject 與系統快照共用。新型別一律加在最後，既有索引與跨程序紀錄不變。
-inline constexpr std::array<std::u16string_view,21> system_object_types{
+inline constexpr std::array<std::u16string_view,23> system_object_types{
     u"Process",u"Thread",u"File",u"Token",u"PowerRequest",u"Job",u"IoCompletion",u"Section",
     u"Key",u"Event",u"Semaphore",u"Timer",u"WaitCompletionPacket",u"Mutant",u"Directory",u"TmTx",u"SymbolicLink",u"Composition",u"DebugObject",
-    u"UserApcReserve",u"IoCompletionReserve"};
+    u"UserApcReserve",u"IoCompletionReserve",u"DxgkSharedResource",u"DxgkSharedSyncObject"};
 inline std::uint16_t system_object_type_index(std::u16string_view type){
     for(std::size_t n=0;n<system_object_types.size();++n)if(system_object_types[n]==type)return static_cast<std::uint16_t>(n+2);
     return 0;
@@ -60,7 +60,8 @@ struct SystemObjectJournal {
     std::recursive_mutex lock;unsigned depth{};
     std::string path;int descriptor{-1};std::uint64_t device{},inode{},end{};std::uint32_t next{0x80000010U};
     std::unordered_map<std::string,std::uint32_t> entries;
-    void forget(){end=0;next=0x80000010U;entries.clear();}
+    std::uint64_t generation{1}; // 內容整份作廢時遞增；沿用已查得的編號前先核對。
+    void forget(){++generation;end=0;next=0x80000010U;entries.clear();}
     void close(){
 #if !defined(_WIN32)
         if(descriptor>=0)::close(descriptor);
@@ -125,6 +126,7 @@ public:
     SystemObjectIdentities(const SystemObjectIdentities&)=delete;
     SystemObjectIdentities& operator=(const SystemObjectIdentities&)=delete;
     std::uint32_t error()const{return error_;}
+    std::uint64_t generation()const{return journal_.generation;}
     std::uint32_t find(const std::string& key)const{
         if(error_)return 0;const auto at=journal_.entries.find(key);return at==journal_.entries.end()?0:at->second;
     }

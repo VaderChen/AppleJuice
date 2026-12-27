@@ -104,7 +104,7 @@ bool metal_vertex_cull_needed(MetalShader& shader){
         // 其餘值與控制流程一律交由 GPU 判定；分析只在首次建立繪製路徑時執行。
         const std::regex use("output\\."+v.name+"\\b");
         const std::regex zero("output\\."+v.name+R"(\s*=\s*(?:0(?:\.0*)?f?|float[234]\(0(?:\.0*)?f?\))\s*;)");
-        const auto remainder=std::regex_replace(shader.source,zero,"");
+        const auto remainder=std::regex_replace(shader.text(),zero,"");
         if(std::regex_search(remainder,use)){shader.primitive_cull=1;return true;}
     }
     shader.primitive_cull=0;return false;
@@ -141,9 +141,12 @@ std::shared_ptr<MetalPooledBuffer> MetalGl::graphics_scratch_buffer(std::uint64_
 }
 // 現代路徑（SM5.1／DXIL，SPIRV-Cross 輸出）的 VS 沒有 HLSLcc 反射的輸出清單：依 D3D 簽章從 MSL 輸出結構（[[user(locnN)]] 與 [[position]]）建立。
 // 只輸出位置的 VS 簽章清單是空的（位置是系統值），也要建立，否則 GS 讀到的位置全為 0。
-static bool metal_modern_vertex(const MetalShader& vs){return vs.source.find("vertex xlatMtlMain_out xlatMtlMain(")!=std::string::npos;}
+static bool metal_modern_vertex(MetalShader& vs){
+    if(vs.modern_vertex<0)vs.modern_vertex=vs.text().find("vertex xlatMtlMain_out xlatMtlMain(")!=std::string::npos?1:0;
+    return vs.modern_vertex!=0;
+}
 static void metal_modern_vertex_outputs(MetalShader& vs){
-    if(vs.output_varyings.empty() && (!vs.signature_outputs.empty() || metal_modern_vertex(vs)))vs.output_varyings=metal_point_members(vs.source,vs.signature_outputs,false);
+    if(vs.output_varyings.empty() && (!vs.signature_outputs.empty() || metal_modern_vertex(vs)))vs.output_varyings=metal_point_members(vs.text(),vs.signature_outputs,false);
 }
 MetalGeometryDraw MetalGl::graphics_geometry(const GraphicsDraw& d,MTLVertexDescriptor* descriptor,const std::array<int,32>& slots,const std::vector<std::array<std::uint32_t,3>>& shifted,const std::string& layout_key){@autoreleasepool{
     auto& vs=dynamic_cast<MetalShader&>(*d.stages[0].shader);auto& original_gs=dynamic_cast<MetalShader&>(*d.stages[2].shader);
@@ -191,7 +194,7 @@ MetalGeometryDraw MetalGl::graphics_geometry(const GraphicsDraw& d,MTLVertexDesc
         std::shared_ptr<MetalWarmLibraries> warm;
         if(metal_warm_geometry()){std::lock_guard guard(shader_cache_mutex_);warm=shader_warm_;}
         if(capture_vs){
-        auto capture=vs.source;const auto fn=metal_function_text(capture,"xlatMtlMain");
+        auto capture=vs.text();const auto fn=metal_function_text(capture,"xlatMtlMain");
         std::string vertex_id,instance_id,extra;
         for(unsigned i=0;i<fn.parameters.size();++i){if(fn.parameters[i].find("vertex_id")!=std::string::npos)vertex_id=fn.names[i];if(fn.parameters[i].find("instance_id")!=std::string::npos && fn.parameters[i].find("base_instance")==std::string::npos)instance_id=fn.names[i];}
         if(vertex_id.empty()){vertex_id="x64VertexID";extra+=",uint x64VertexID [[vertex_id]]";}
@@ -218,7 +221,7 @@ MetalGeometryDraw MetalGl::graphics_geometry(const GraphicsDraw& d,MTLVertexDesc
         p->capture=[device_ newRenderPipelineStateWithDescriptor:pipeline error:&error];if(!p->capture)throw std::invalid_argument("幾何 VS capture pipeline："+std::string(error.localizedDescription.UTF8String));
         }
 
-        auto text=gs.source;const auto original=metal_function_text(gs.geometry_original,"x64GeometryMain");
+        auto text=gs.text();const auto original=metal_function_text(gs.geometry_text(),"x64GeometryMain");
         std::ostringstream code;code<<text<<"\nstruct X64GeometryArgs {uint vertices,primitives,instances,start,indexOffset,indexBytes;int baseVertex;uint topology;};\n";
         code<<"kernel void x64GeometryExpand(";
         std::string arguments;bool comma=false;
@@ -363,7 +366,7 @@ std::shared_ptr<const MetalGeometryMesh> MetalGl::graphics_geometry_mesh(const G
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_METAL_GEOMETRY_MESH");return !value || std::string_view(value)!="0";}();
     if(!enabled || !d.stages[0].shader || !d.stages[2].shader || d.stages[3].shader || d.stages[4].shader)return nullptr;
     if(std::any_of(d.stream_targets.begin(),d.stream_targets.end(),[](const auto& target){return bool(target);}))return nullptr;
-    const auto* vs=dynamic_cast<const MetalShader*>(d.stages[0].shader.get());const auto* gs=dynamic_cast<const MetalShader*>(d.stages[2].shader.get());
+    auto* vs=dynamic_cast<MetalShader*>(d.stages[0].shader.get());const auto* gs=dynamic_cast<const MetalShader*>(d.stages[2].shader.get());
     if(!vs || !gs || gs->stage!=2 || !gs->stream_output.empty())return nullptr;
     if((vs->output_varyings.empty() && !vs->signature_outputs.empty()) || metal_modern_vertex(*vs))return nullptr; // 現代路徑的 VS 改走 compute 展開
     const bool inline_vertex=!vs->output_varyings.empty();if(inline_vertex && d.indexed)return nullptr;
@@ -381,7 +384,7 @@ std::shared_ptr<const MetalGeometryMesh> MetalGl::graphics_geometry_mesh(const G
         const unsigned width=gs->geometry_output==1?1:gs->geometry_output==3?2:3,limit_vertices=gs->geometry_max;
         if(width==1 || limit_vertices<width || limit_vertices>255)return nullptr;
         const unsigned primitives=limit_vertices-width+1;
-        auto text=metal_nonpoint_source(gs->source);
+        auto text=metal_nonpoint_source(gs->text());
         // 輸出結構：layer／viewport 欄位移到圖元結構，其餘欄位組成 mesh 頂點結構。
         const auto struct_begin=text.find("struct Mtl_GeometryOut");const auto open=text.find('{',struct_begin),close=text.find("};",open);
         if(struct_begin==text.npos || open==text.npos || close==text.npos)return nullptr;
@@ -401,14 +404,14 @@ std::shared_ptr<const MetalGeometryMesh> MetalGl::graphics_geometry_mesh(const G
         const unsigned per_mesh=static_cast<unsigned>(std::min<std::size_t>({32U,255U/limit_vertices,512U/primitives,12288U/per_invocation}));
         if(!per_mesh)return nullptr;
         const bool split=!primitive_fields.empty();const std::string vertex_type=split?"X64MeshVertex":"Mtl_GeometryOut";
-        const auto original=metal_function_text(gs->geometry_original,"x64GeometryMain");
+        const auto original=metal_function_text(gs->geometry_text(),"x64GeometryMain");
         const bool has_input=std::find(original.names.begin(),original.names.end(),"input")!=original.names.end();
         const unsigned input_count=gs->geometry_input==6?4U:gs->geometry_input==7?6U:gs->geometry_input;
         // 併入的 VS：入口改成一般函式、放進命名空間；資源參數改名（x64vs_）、型別加命名空間、槽位排在 GS 已用槽位之後。
         std::string vertex_source,vertex_parameters,vertex_arguments,vertex_inputs;std::array<unsigned,3> offsets{};
         const bool run_vertex=inline_vertex && has_input;
         if(run_vertex){
-            auto source=vs->source;
+            auto source=vs->text();
             if(source.find("stage_in")!=source.npos)return nullptr;
             const auto fn=metal_function_text(source,"xlatMtlMain");const auto declaration=source.rfind("vertex",fn.begin);
             if(declaration==source.npos || source.substr(declaration,fn.begin-declaration).find("xlatMtlMain")==std::string::npos)return nullptr;
@@ -503,7 +506,7 @@ std::shared_ptr<const MetalGeometryMesh> MetalGl::graphics_geometry_mesh(const G
         NSError* error=nil;auto options=metal_d3d_compile_options(vs->modern_math);
         id<MTLLibrary> library=nil;
         {MetalStallScope timing("geometry_mesh_library",gs->serial,2);
-        library=[device_ newLibraryWithSource:[NSString stringWithUTF8String:program.c_str()] options:options error:&error];}
+        library=metal_new_library(device_,[NSString stringWithUTF8String:program.c_str()],options,&error);}
         if(!library)throw std::invalid_argument("幾何 mesh 編譯失敗："+std::string(error.localizedDescription.UTF8String)+"\n"+program);
         auto result=std::make_shared<MetalGeometryMesh>();
         result->object=[library newFunctionWithName:@"x64GeometryObject"];result->mesh=[library newFunctionWithName:@"x64GeometryMesh"];

@@ -816,7 +816,7 @@ NativeFileSecurity read_native_file_security(const HostFile& file, bool with_acl
 }
 namespace {
 #if !defined(_WIN32)
-NativeFileSecurity read_native_at(int directory, std::string_view leaf, bool with_acl) {
+NativeFileSecurity read_native_once(int directory, std::string_view leaf, bool with_acl) {
     NativeFileIdentityScope identity_scope;
     if (leaf.empty() || leaf.find('/')!=leaf.npos || leaf.find('\0')!=leaf.npos || leaf=="..") throw SddlError{87};
     const std::string name(leaf); struct stat before{};
@@ -886,6 +886,14 @@ NativeFileSecurity read_native_at(int directory, std::string_view leaf, bool wit
 #else
     throw SddlError{50};
 #endif
+}
+// 目錄的 ctime 隨子項目增刪而變：其他程序正在同一目錄建立或刪除檔案時，單次讀取常遇到前後不一致。
+// 這只是暫時的競爭，重讀即可；只有持續變動才把「請重試」回報給呼叫端（Windows 的開檔不會回傳這個錯誤）。
+NativeFileSecurity read_native_at(int directory, std::string_view leaf, bool with_acl) {
+    for(unsigned attempt=0;;++attempt){
+        try{return read_native_once(directory,leaf,with_acl);}
+        catch(const SddlError& error){if(error.code!=1237 || attempt>=file_change_retries)throw;}
+    }
 }
 #endif
 }

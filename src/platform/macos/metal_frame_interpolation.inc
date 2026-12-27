@@ -60,7 +60,7 @@ fragment float4 to_rgb(Out in [[stage_in]],texture2d<float> luma [[texture(0)]],
     float border=min(min(in.uv.x,1.0-in.uv.x),min(in.uv.y,1.0-in.uv.y));
     return float4(mix(current.sample(linear_sampler,in.uv).rgb,generated,smoothstep(0.02,0.06,border)),1);}
 )";
-        NSError* error=nil;auto library=[device newLibraryWithSource:[NSString stringWithUTF8String:source_code] options:nil error:&error];
+        NSError* error=nil;auto options=[MTLCompileOptions new];metal_use_shader_language(options);auto library=metal_new_library(device,[NSString stringWithUTF8String:source_code],options,&error);
         if(!library)throw std::runtime_error(std::string("畫面內插的著色器編譯失敗：")+(error.localizedDescription.UTF8String?:""));
         const auto pipeline=[&](NSString* fragment,MTLPixelFormat format){
             auto descriptor=[MTLRenderPipelineDescriptor new];descriptor.vertexFunction=[library newFunctionWithName:@"fullscreen"];descriptor.fragmentFunction=[library newFunctionWithName:fragment];

@@ -20,19 +20,17 @@ static MTLTextureUsage gl_native_image_atomic_usage(id<MTLDevice> device,unsigne
 
 static id<MTLLibrary> gl_new_stage_library(id<MTLDevice> device,const std::string& text,
     const GlslStage& stage,NSError** failure){
-    MTLCompileOptions* options=nil;
+    auto* options=[MTLCompileOptions new];metal_use_shader_language(options);
     if(stage.device_buffer_fence){
         if(@available(macOS 15.0,*)){
-            options=[MTLCompileOptions new];
             options.languageVersion=MTLLanguageVersion3_2;
         }else return nil;
     }else if(stage.uses_image_atomics()){
         if(@available(macOS 14.0,*)){
-            options=[MTLCompileOptions new];
             options.languageVersion=MTLLanguageVersion3_1;
         }else return nil;
     }
-    return [device newLibraryWithSource:[NSString stringWithUTF8String:text.c_str()] options:options error:failure];
+    return metal_new_library(device,[NSString stringWithUTF8String:text.c_str()],options,failure);
 }
 
 static bool gl_assign_explicit_uniform_locations(GlProgramExecutable& program){

@@ -401,14 +401,51 @@ std::uint32_t WindowsServices::local_system_handles(std::vector<SystemHandleReco
     detail::SystemObjectIdentities identities(mapping_session());if(identities.error())return identities.error();
     std::vector<SystemHandleRecord> captured;
     const detail::ObjectCountsSkipped counts_skipped; // 只取存取權與身分；逐一計數會使整份清單 O(N²)
-    for(auto handle:local_process_handles()){
+    const auto others=local_process_handles(false);captured.reserve(others.size()+runtime_.wait_objects.size());
+    auto flag=runtime_.handle_flags.begin(); // 以下依 handle 遞增處理
+    const auto append=[&](std::uint64_t handle,std::uint32_t object,std::uint32_t access,std::uint16_t type){
+        while(flag!=runtime_.handle_flags.end() && flag->first<handle)++flag;
+        const auto flags=flag==runtime_.handle_flags.end() || flag->first!=handle?0U:flag->second;
+        captured.push_back({handle,object,process_id(),access,type,static_cast<std::uint16_t>(((flags&1U)<<1)|((flags&2U)>>1))});
+    };
+    const auto general=[&](std::uint64_t handle)->std::uint32_t{
         // 不在系統型別目錄的物件不列入系統快照（避免日後新增未登錄的型別時整份清單作廢）；已登錄型別取不到身分才是錯誤。
-        if(!detail::system_object_type_index(object_type(handle)))continue;
+        const auto type=detail::system_object_type_index(object_type(handle));if(!type)return 0;
         const auto info=object_metadata(handle);const auto key=system_object_key(handle);if(!info || key.empty())return 50;
         const auto object=identities.resolve(key);if(identities.error())return identities.error();
-        const auto at=runtime_.handle_flags.find(handle);const auto flags=at==runtime_.handle_flags.end()?0U:at->second;
-        captured.push_back({handle,object,process_id(),info->access,detail::system_object_type_index(object_type(handle)),static_cast<std::uint16_t>(((flags&1U)<<1)|((flags&2U)>>1))});
+        append(handle,object,info->access,type);return 0;
+    };
+    // 遊戲可持有上萬個只在本程序使用的事件與號誌，並定期查詢：直接走訪等待物件表，沿用已指派的編號，
+    // 不必每次替每個 handle 查遍所有表並組字串鍵，期間其他執行緒停住。跨程序共用的物件仍走一般路徑。
+    auto& known=local_object_ids_;
+    if(known.generation!=identities.generation() || known.objects.size()>2*runtime_.wait_objects.size()+1024){known.objects.clear();known.generation=identities.generation();}
+    static const auto kinds=[]{std::array<std::uint16_t,6> value{};
+        const auto put=[&](WaitObject::Kind kind,std::u16string_view name){value[static_cast<std::size_t>(kind)]=detail::system_object_type_index(name);};
+        put(WaitObject::Kind::Event,u"Event");put(WaitObject::Kind::MemoryResource,u"Event");put(WaitObject::Kind::Semaphore,u"Semaphore");
+        put(WaitObject::Kind::Timer,u"Timer");put(WaitObject::Kind::Mutex,u"Mutant");put(WaitObject::Kind::ChangeNotification,u"File");return value;}();
+    auto other=others.begin();
+    for(const auto& [handle,object]:runtime_.wait_objects){
+        for(;other!=others.end() && *other<handle;++other)if(const auto error=general(*other))return error;
+        const bool elsewhere=other!=others.end() && *other==handle;if(elsewhere)++other;
+        if(wait_completion_targets_.contains(handle))continue;
+        const auto identity=object.mutex?object.mutex:object.identity?object.identity:handle;
+        const auto& waited=object;
+        const auto shared=[&]{
+            if(runtime_.wait_state(waited).shared_event)return true;
+            if(!waited.mutex)return false;
+            const auto mutex=runtime_.mutex_objects.find(waited.mutex);return mutex!=runtime_.mutex_objects.end() && mutex->second.shared;
+        };
+        if(elsewhere || (identity>>58) || shared()){if(const auto error=general(handle))return error;continue;}
+        const auto type=kinds[static_cast<std::size_t>(object.kind)];
+        const auto [found,fresh]=known.objects.try_emplace(identity*32+type);
+        if(fresh){
+            const auto value=identities.resolve(detail::object_key(type,'w',{process_id(),process_identity_birth(),identity}));
+            if(identities.error()){known.objects.erase(found);return identities.error();}
+            found->second=value;
+        }
+        append(handle,found->second,object.access,type);
     }
+    for(;other!=others.end();++other)if(const auto error=general(*other))return error;
     output=std::move(captured);return 0;
 }
 // 依型別存取檢查與稽核警示（windows_access_audit.inc）：與稽核原則共用 LSA 分支。
@@ -1341,7 +1378,7 @@ std::uint64_t WindowsServices::effective_token_id() const {
 void WindowsServices::collect_tokens(){
     std::set<std::uint64_t> live{1};
     for(const auto& [handle,id]:runtime_.token_handle_objects){(void)handle;live.insert(id);}
-    for(const auto& [id,thread]:threads_.items){(void)id;if(thread.status!=ThreadStatus::Exited)live.insert(thread.impersonation_token);}
+    for(const auto& [id,thread]:live_items()){(void)id;if(thread.status!=ThreadStatus::Exited)live.insert(thread.impersonation_token);}
     std::erase_if(runtime_.token_objects,[&](const auto& entry){return !live.contains(entry.first);});
     std::erase_if(runtime_.lsa.sessions,[&](const auto& entry){return std::none_of(runtime_.token_objects.begin(),runtime_.token_objects.end(),[&](const auto& token){return token.second.authentication_id==entry.first;});});
     std::erase_if(shared_tokens_,[&](const auto& entry){return !live.contains(entry.first);});

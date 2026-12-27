@@ -87,3 +87,38 @@ bool MetalGl::graphics_resolve_occlusion(std::span<const GraphicsOcclusionQuery>
     scope.end();graphics_pending_.push_back(destination);output.gpu_written=true;note_gpu_buffer_write(output);output.constant_bytes_valid=false;
     return true;
 }}
+
+// 散落項目寫入：索引與資料整批上傳，每個目的緩衝派送一次，每條執行緒寫一項。D3D12 描述元鏡像依命令順序改寫時一批數百筆，
+// 逐筆排入 blit 的累計成本很高。少數幾筆仍逐筆寫入。
+void MetalGl::graphics_write_scattered(std::span<const std::uint32_t> indices,std::span<const GraphicsScatter> targets){@autoreleasepool{
+    std::size_t bytes=indices.size_bytes();
+    for(const auto& target:targets){
+        if(!target.destination || target.destination->desc.dimension!=1 || !target.stride || target.stride%4 || target.data.size()!=indices.size()*target.stride)throw std::invalid_argument("散落寫入的目的或資料長度不合法");
+        for(const auto index:indices)if((std::uint64_t{index}+1)*target.stride>target.destination->desc.width)throw std::invalid_argument("散落寫入越界");
+        bytes+=target.data.size();
+    }
+    if(!scatter_pipeline_ && !scatter_failed_ && indices.size()>4){
+        const char* code="#include <metal_stdlib>\nusing namespace metal;\n"
+            "kernel void x64Scatter(device const uint* indices [[buffer(0)]],device const uint* data [[buffer(1)]],device uint* out [[buffer(2)]],constant uint2& shape [[buffer(3)]],uint item [[thread_position_in_grid]]){"
+            "if(item>=shape.x)return;const uint from=item*shape.y,to=indices[item]*shape.y;for(uint w=0;w<shape.y;++w)out[to+w]=data[from+w];}\n";
+        NSError* error=nil;auto library=[device_ newLibraryWithSource:[NSString stringWithUTF8String:code] options:[MTLCompileOptions new] error:&error];
+        if(library)scatter_pipeline_=[device_ newComputePipelineStateWithFunction:[library newFunctionWithName:@"x64Scatter"] error:&error];
+        if(!scatter_pipeline_){scatter_failed_=true;std::fprintf(stderr,"[metal] 散落寫入核心不可用，改為逐筆寫入：%s\n",error?error.localizedDescription.UTF8String:"?");}
+    }
+    if(!scatter_pipeline_ || indices.size()<=4){NativeGraphics::graphics_write_scattered(indices,targets);return;}
+    begin_commands(true,"scatter");auto encoder=[commands_ computeCommandEncoder];MetalEncoderScope scope{encoder};
+    if(metal_labels())encoder.label=[NSString stringWithFormat:@"scatter %zu",indices.size()];
+    [encoder setComputePipelineState:scatter_pipeline_];
+    auto staging=graphics_scratch_buffer(bytes,true);if(!staging || !staging->buffer)throw std::bad_alloc{};
+    graphics_pending_.push_back(staging);auto* const base=static_cast<std::uint8_t*>(staging->buffer.contents);
+    std::memcpy(base,indices.data(),indices.size_bytes());[encoder setBuffer:staging->buffer offset:0 atIndex:0];
+    std::size_t at=indices.size_bytes();const auto width=std::min<NSUInteger>(64,scatter_pipeline_.maxTotalThreadsPerThreadgroup);
+    for(const auto& target:targets){
+        auto& output=metal_resource(target.destination);std::memcpy(base+at,target.data.data(),target.data.size());
+        [encoder setBuffer:staging->buffer offset:at atIndex:1];[encoder setBuffer:output.buffer offset:0 atIndex:2];
+        const std::array<std::uint32_t,2> shape{static_cast<std::uint32_t>(indices.size()),target.stride/4};[encoder setBytes:shape.data() length:sizeof(shape) atIndex:3];
+        [encoder dispatchThreads:MTLSizeMake(indices.size(),1,1) threadsPerThreadgroup:MTLSizeMake(width,1,1)];
+        at+=target.data.size();graphics_pending_.push_back(target.destination);output.gpu_written=true;note_gpu_buffer_write(output);output.constant_bytes_valid=false;
+    }
+    scope.end();
+}}

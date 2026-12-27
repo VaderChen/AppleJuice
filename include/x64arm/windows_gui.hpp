@@ -986,7 +986,7 @@ struct GuiWinEventHook {
 // 桌面事件的比對基準：與上次輪詢的狀態不同時才對掛勾發出通知。
 struct GuiEventWindow {
     std::uint64_t thread{};std::uint32_t process{};bool visible{},minimized{},cloaked{};
-    std::array<std::int32_t,4> bounds{};
+    std::array<std::int32_t,4> bounds{};unsigned order{}; // order：疊放順序，0 為最上層
     bool operator==(const GuiEventWindow&) const=default;
 };
 struct GuiEventTracking {
@@ -1252,6 +1252,7 @@ struct GuiWindowPositionOperation {
     std::vector<std::uint64_t> scratch;
     std::size_t index{};
     unsigned phase{};
+    bool applied{}; // 幾何與顯示狀態已由呼叫端套用，只送 WM_WINDOWPOSCHANGING／CHANGED。
     bool operator==(const GuiWindowPositionOperation&) const = default;
 };
 // comctl32 視窗子類別鏈（SetWindowSubclass）：entries 由下而上，最後一筆最先收到訊息。
@@ -1783,6 +1784,8 @@ public:
     // 顯示狀態仍為可見，但宿主目前不呈現（所在的 macOS 桌面不是使用中的桌面、應用程式已隱藏，或持續被完全蓋住）的頂層視窗。
     // 只在宿主通知可見性變更後回傳一次完整清單；沒有變更時回傳 nullopt。
     virtual std::optional<std::vector<std::uint64_t>> cloaked_windows() {return std::nullopt;}
+    // 自動化測試的視窗在隱藏桌面仍須持續繪製：本程序查詢可見性時一律視為可見，清單只供其他程序判斷遮蔽。
+    virtual bool renders_while_hidden() const {return false;}
     // 內容完全透明的頂層視窗不接收滑鼠，點擊交給下方視窗（同 Windows 分層視窗 alpha 為 0 的像素）。
     virtual void set_input_transparent(std::uint64_t,bool) {}
     virtual bool set_region(std::uint64_t,const std::optional<GuiRegion>&) {return false;}

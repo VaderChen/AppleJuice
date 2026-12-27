@@ -356,6 +356,8 @@ struct Mapping {
     std::uint64_t fence_anchor{};
     BundleFences bundle_fences{};
     std::uint64_t composition_luid{};
+    // ID3D12Device::CreateSharedHandle：控制代碼共用的圖形物件（只在本程序有效）；最後一個控制代碼關閉時釋放它持有的參照。
+    std::shared_ptr<void> graphics_share;bool graphics_sync{};
     std::shared_ptr<Session> name_space;
     std::shared_ptr<void> file_lifetime;
     std::string name;
@@ -369,7 +371,7 @@ struct Mapping {
     std::weak_ptr<MemoryBacking> backing;
     std::optional<PeSectionImage> image;
     bool kmt_bundle() const {return (protection&x64arm::kmt_bundle::storage_type)!=0;}
-    std::u16string_view object_type() const {return composition_luid?u"Composition":kmt_bundle()?u"DxgkSharedBundleObject":u"Section";}
+    std::u16string_view object_type() const {return composition_luid?u"Composition":graphics_share?(graphics_sync?u"DxgkSharedSyncObject":u"DxgkSharedResource"):kmt_bundle()?u"DxgkSharedBundleObject":u"Section";}
     ~Mapping() {
         const auto endpoint=broker?broker->name:std::string{};broker.reset();
         if ((counted || !endpoint.empty()) && descriptor >= 0) {
@@ -1079,7 +1081,7 @@ std::shared_ptr<const RetainedFileMapping> WindowsServices::retain_mapping_objec
     if(mappings_){
         const auto found=mappings_->handles.find(handle);
         if(found!=mappings_->handles.end() && !found->second.object->image && !found->second.object->fence &&
-           !found->second.object->composition_luid && !found->second.object->kmt_bundle()){
+           !found->second.object->composition_luid && !found->second.object->graphics_share && !found->second.object->kmt_bundle()){
             size=found->second.object->size;
             return std::make_shared<RetainedFileMapping>(found->second);
         }
@@ -1259,7 +1261,7 @@ std::uint64_t WindowsServices::map_file_view(GuestMemory& memory,const RetainedF
     (void)memory;(void)handle;(void)access;(void)offset;(void)size;(void)address;(void)dib;(void)copy_override;(void)replace_placeholder;(void)requirements;return fail(50);
 #else
     if(!runtime_.network.external_io)throw HostCallFault("共用映射不支援 deterministic compare");
-    if(handle.object->fence || handle.object->composition_luid || handle.object->kmt_bundle())return fail(6);
+    if(handle.object->fence || handle.object->composition_luid || handle.object->graphics_share || handle.object->kmt_bundle())return fail(6);
     const auto alignment=replace_placeholder?UINT64_C(4096):granularity;if(offset%alignment)return fail(1132);
     if(!allows(handle.object->protection,access) || ((access&0x1fU)&~handle.access))return fail(5);
     if((access&0x20U) && !(handle.access&0x28U))return fail(5);
@@ -1417,7 +1419,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_section(GuestState& stat
         if(service.symbol=="NtQuerySection" || service.symbol=="NtExtendSection"){
             if(!mappings_ || !mappings_->handles.contains(arg(0)))return finish(object_type(arg(0)).empty()?0xc0000008U:0xc0000024U);
             const auto& handle=mappings_->handles.at(arg(0));const bool extend=service.symbol=="NtExtendSection";
-            if(handle.object->fence || handle.object->composition_luid || handle.object->kmt_bundle())return finish(0xc0000024U);
+            if(handle.object->fence || handle.object->composition_luid || handle.object->graphics_share || handle.object->kmt_bundle())return finish(0xc0000024U);
             if(!(handle.access&(extend?16U:1U)))return finish(0xc0000022U);
             auto& object=*handle.object;
             if(!extend){
@@ -1471,7 +1473,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_section(GuestState& stat
         }
         if(!current_process_handle(arg(1),8U))return finish(current_process_handle(arg(1))?0xc0000022U:process_object_type(arg(1))==u"Process"?0xc00000bbU:0xc0000008U);
         if(!mappings_)return finish(0xc0000008U);const auto found=mappings_->handles.find(arg(0));if(found==mappings_->handles.end())return finish(0xc0000008U);
-        if(found->second.object->composition_luid || found->second.object->kmt_bundle())return finish(0xc0000024U);
+        if(found->second.object->composition_luid || found->second.object->graphics_share || found->second.object->kmt_bundle())return finish(0xc0000024U);
         const bool extended=service.symbol=="NtMapViewOfSectionEx";const auto allocation=static_cast<std::uint32_t>(arg(extended?5:8));
         if(!extended && (arg(3) || (arg(7)!=1 && arg(7)!=2)))return finish(0xc00000bbU);
         if(allocation && allocation!=0x4000U)return finish((allocation&~0x20006000U)?0xc000000dU:0xc00000bbU);
@@ -1609,6 +1611,40 @@ std::uint32_t WindowsServices::read_kmt_bundle(std::uint64_t handle,std::vector<
 #else
     (void)handle;(void)bytes;return 0xc00000bbU;
 #endif
+}
+
+// ID3D12Device::CreateSharedHandle／OpenSharedHandleByName：建立參照同一圖形物件的控制代碼，沿用映射物件的關閉、複製、繼承與安全描述元流程。
+std::uint32_t WindowsServices::create_graphics_share(GuestMemory& memory,std::uint64_t attributes,std::shared_ptr<void> share,bool sync,std::uint64_t output){
+#if !defined(_WIN32)
+    const auto from_win32=[](std::uint32_t error){return 0x80070000U|(error&0xffffU);};
+    try{
+        memory.check(GuestAddress{output},8,Access::Write);
+        const auto security=synchronization_descriptor(memory,attributes);
+        (void)mapping_session();
+        if(mappings_->handles.size()>=4096)return from_win32(8);
+        auto opened=open_mapping(mappings_->name_space,u"",composition_reserved_size,4,true,security.bytes);
+        if(!opened.mapping)return from_win32(opened.error);
+        opened.mapping->graphics_share=std::move(share);opened.mapping->graphics_sync=sync;
+        opened.mapping->window.reset();
+        const auto handle=runtime_.allocate_wait_handle();
+        mappings_->handles.emplace(handle,FileMappingState::Handle{std::move(opened.mapping),0x1f0003U});
+        if(security.inherit)runtime_.handle_flags.emplace(handle,1U);
+        memory.store(GuestAddress{output},64,handle);
+        return 0;
+    }catch(const SecurityDescriptorError& error){return from_win32(error.code);}
+    catch(const MemoryFault&){return from_win32(998);}
+    catch(const std::bad_alloc&){return from_win32(8);}
+#else
+    (void)memory;(void)attributes;(void)share;(void)sync;(void)output;return 0x80004001U;
+#endif
+}
+std::shared_ptr<void> WindowsServices::graphics_share(std::uint64_t handle)const{
+#if !defined(_WIN32)
+    if(mappings_)if(const auto found=mappings_->handles.find(handle);found!=mappings_->handles.end())return found->second.object->graphics_share;
+#else
+    (void)handle;
+#endif
+    return {};
 }
 
 std::uint32_t WindowsServices::create_composition_surface(GuestMemory& memory,std::uint32_t desired,std::uint64_t attributes,std::uint64_t output){
@@ -1832,8 +1868,9 @@ std::shared_ptr<void> host_anonymous_pages(std::size_t size){
 // total、各段位移與長度須為 64 KiB 的倍數，各段依位移排序、互不重疊、來源宿主分頁對齊；失敗回傳 nullptr（呼叫端沿用原本的複製路徑）。
 // zero_chunk：空隙反覆共用的零分頁塊大小（64 KiB 的倍數）。空隙的 VM 對映項數＝空隙長度÷塊大小；後端把整個範圍釘住給 GPU 時
 // 成本隨對映項數增加（2 GiB 以 64 KiB 為塊是 3 萬多項），塊越大項數越少，代價是多占一塊實體記憶體。
+// zeros：呼叫端提供的零分頁（64 KiB 的倍數、宿主分頁對齊、內容永遠為零且不釋放），許多範圍共用同一塊時不必各自占一塊；空值則自行配置。
 std::shared_ptr<void> host_composed_pages(std::size_t total,std::vector<std::shared_ptr<void>> owners,
-                                          std::span<const std::pair<std::size_t,std::span<std::uint8_t>>> segments,std::size_t zero_chunk){
+                                          std::span<const std::pair<std::size_t,std::span<std::uint8_t>>> segments,std::size_t zero_chunk,std::span<std::uint8_t> zeros){
 #if defined(__APPLE__)
     constexpr std::size_t unit=65536;
     if(owners.empty() || segments.empty() || !total || (total%unit))return nullptr;
@@ -1854,6 +1891,7 @@ std::shared_ptr<void> host_composed_pages(std::size_t total,std::vector<std::sha
     // 空隙：第一個空隙開頭的一塊維持新配置的零分頁，之後各空隙先共用這一塊，再在空隙內以已對映的範圍倍增共用。
     const auto chunk=std::max(unit,zero_chunk-zero_chunk%unit);
     mach_vm_address_t zero=0;std::size_t zero_size=0;
+    if(!zeros.empty() && !(zeros.size()%unit)){zero=reinterpret_cast<mach_vm_address_t>(zeros.data());zero_size=zeros.size();}
     const auto fill=[&](std::size_t low,std::size_t high){
         if(low>=high)return;
         std::size_t filled=0;

@@ -1,5 +1,7 @@
 #include "ansi_codepage.hpp"
+#include "autorelease_scope.hpp"
 #include "service_callback_task.hpp"
+#include "d3d_format_support.hpp"
 #include "x64arm/windows_paths.hpp"
 #include "x64arm/zeroed_array.hpp"
 #include "d3d11on12_bridge.hpp"
@@ -438,7 +440,7 @@ struct Identity {
     float min_lod{};
     // ID3D11Query1 的 ContextType、ID3D11DeviceContext3 的硬體保護狀態、ID3D11Fence 已完成值與待觸發事件（值, 事件）。
     std::uint32_t query_context{};bool hardware_protection{};
-    std::uint64_t fence_value{};std::vector<std::pair<std::uint64_t,std::uint64_t>> fence_events;
+    std::uint64_t fence_value{};std::vector<std::pair<std::uint64_t,std::uint64_t>> fence_events;GpuEventDelivery fence_delivery;
 
     std::uint64_t root{}, device{}, texture{}, current_view{}, mapped{}, lock_address{};
     // COM 引用計數所在的客體格位（見 reference_count）；建立根介面時配置。
@@ -2162,55 +2164,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
         // 診斷對照：X64ARM_D3D11_FORMAT_CAPS=legacy 時回到 2026-10-24 前的格式能力回報（不含 BLENDABLE、typed UAV、MIP_AUTOGEN、
         // CPU_LOCKABLE、DISPLAY、GATHER 位元，FORMAT_SUPPORT2 為 0、D3D11_OPTIONS 全 FALSE），用於判斷能力回報改變對遊戲路徑的影響。
         static const bool legacy_format_caps=[]{const auto* value=std::getenv("X64ARM_D3D11_FORMAT_CAPS");return value && std::string_view(value)=="legacy";}();
-        const auto format_support=[&](const std::shared_ptr<Identity>& device,std::uint32_t f)->std::optional<std::uint32_t> {
-            std::uint32_t support=0;
-            if(device->native->graphics_samples_supported(f,1)){
-                support=0x1U|0x10U|0x20U|0x40U|0x80U|0x100U|0x200U|0x1000U|0x4000U;
-                if(f==67)support&=~0x4000U;
-                if(f>=5 && f<=8){support&=~0x4000U;if(f!=6)support&=~0x200U;if(f==5)support&=~0x101U;}
-                const bool combined=(f>=19 && f<=22) || (f>=44 && f<=47),depth=combined || f==40 || f==55;
-                if(depth){
-                    support=0x20U|0x1000U|0x20000U;
-                    if(f==20 || f==40 || f==45 || f==55)support|=0x10000U;
-                    else if(f==21 || f==46)support|=0x100U|0x200U|0x400U;
-                    else if(f==22 || f==47)support|=0x100U;
-                    if(f==19 || f==44)support|=0x100000U;
-                }
-                const bool bc=graphics_format_bc_family(f)!=0;
-                if(const auto family=graphics_format_bc_family(f)){support=0x20U|0x40U|0x80U|0x1000U;if(f!=family)support|=0x100U|0x200U;}
-                if(device->native->graphics_samples_supported(f,2)){
-                    if(!depth || f==20 || f==40 || f==45 || f==55)support|=0x200000U;
-                    if(!depth)support|=0x40000U;
-                    if(f==21 || f==22 || f==46 || f==47)support|=0x400000U;
-                }
-                if(!depth && !bc && !legacy_format_caps){
-                    const bool integer=f==3 || f==4 || f==12 || f==14 || f==17 || f==18 || f==25 || f==30 || f==32 || f==36 || f==38 ||
-                        f==42 || f==43 || f==50 || f==52 || f==57 || f==59 || f==62 || f==64;
-                    const bool srgb=f==29 || f==72 || f==74 || f==76 || f==91 || f==93 || f==99;
-                    support|=0x20000U; // CPU_LOCKABLE：staging 資源可映射。
-                    if(support&0x200U)support|=0x800000U; // SHADER_GATHER
-                    if((support&0x4000U) && !integer){
-                        support|=0x8000U; // BLENDABLE
-                        if(f!=2 && f!=16 && f!=41)support|=0x2000U; // MIP_AUTOGEN（32 位元浮點不保證可濾波）
-                    }
-                    // TYPED_UNORDERED_ACCESS_VIEW：Metal 可由著色器寫入的色彩格式；sRGB、共用指數、打包 16 位元、A8 與 RGB32 不可。
-                    if(!srgb && f!=65 && f!=67 && f!=68 && f!=69 && f!=85 && f!=86 && f!=115 && !(f>=5 && f<=8))support|=0x2000000U;
-                    if(f==10 || f==24 || f==28 || f==29 || f==87 || f==91)support|=0x80000U; // DISPLAY（scanout 格式）
-                }
-                if((support&0x400U) && !legacy_format_caps)support|=0x4000000U; // SHADER_GATHER_COMPARISON
-            }else if(device->native->graphics_vertex_format_supported(f))support=1;else return std::nullopt;
-            if(device->native->graphics_vertex_format_supported(f))support|=2;
-            if(f==42 || f==57)support|=4; // IA_INDEX_BUFFER：R32_UINT／R16_UINT
-            return support;
-        };
-        const auto format_support2=[&](const std::shared_ptr<Identity>& device,std::uint32_t f)->std::uint32_t {
-            if(legacy_format_caps)return 0;
-            const auto support=format_support(device,f);if(!support)return 0;std::uint32_t value=0;
-            if(*support&0x2000000U)value|=0x80U; // UAV_TYPED_STORE
-            if(f==41 || f==42 || f==43)value|=0x40U; // UAV_TYPED_LOAD：FL11 保證的 R32 格式
-            if(f==42 || f==43)value|=0x3fU; // R32_UINT／SINT 的原子加、位元、比較交換、交換與極值
-            return value;
-        };
+        const auto format_support=[&](const std::shared_ptr<Identity>& device,std::uint32_t f){return detail::d3d_format_support(*device->native,f,legacy_format_caps);};
+        const auto format_support2=[&](const std::shared_ptr<Identity>& device,std::uint32_t f){return detail::d3d_format_support2(*device->native,f,legacy_format_caps);};
         #include "d3d10_adapter.inc"
         #include "d3d11_1_adapter.inc"
         if(symbol=="DxgiSurfaceMap" || symbol=="DxgiSurfaceUnmap"){

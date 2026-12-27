@@ -493,7 +493,7 @@ void MetalGl::graphics_capture(const GraphicsDraw& draw){
     }
     for(unsigned i=0;i<draw.vertices.size();++i)if(draw.vertices[i].resource){state<<"vertex "<<i<<" stride="<<draw.vertices[i].stride<<" offset="<<draw.vertices[i].offset<<'\n';resource("vertex-"+std::to_string(i),GraphicsView{draw.vertices[i].resource});}
     for(const auto& element:draw.layout)state<<"input "<<element.semantic<<element.index<<" format="<<element.format<<" slot="<<element.slot<<" offset="<<element.offset<<" classification="<<element.classification<<" step="<<element.step<<'\n';
-    for(unsigned s=0;s<draw.stages.size();++s){const auto& stage=draw.stages[s];if(!stage.shader)continue;const auto tag="stage-"+std::to_string(s);const auto& shader=dynamic_cast<MetalShader&>(*stage.shader);std::ofstream code(prefix.string()+"-"+tag+".metal");code<<shader.source;
+    for(unsigned s=0;s<draw.stages.size();++s){const auto& stage=draw.stages[s];if(!stage.shader)continue;const auto tag="stage-"+std::to_string(s);const auto& shader=dynamic_cast<MetalShader&>(*stage.shader);std::ofstream code(prefix.string()+"-"+tag+".metal");code<<shader.text();
         for(const auto& binding:shader.bindings)state<<tag<<" binding type="<<binding.type<<" slot="<<binding.slot<<" native="<<binding.native_slot<<'\n';
         for(unsigned i=0;i<stage.constants.size();++i)resource(tag+"-constant-"+std::to_string(i),GraphicsView{stage.constants[i]});
         for(unsigned i=0;i<stage.resources.size();++i)resource(tag+"-resource-"+std::to_string(i),stage.resources[i]);

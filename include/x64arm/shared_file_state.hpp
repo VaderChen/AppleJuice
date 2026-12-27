@@ -2,11 +2,14 @@
 #include "x64arm/readonly_files.hpp"
 namespace x64arm {
 class SharedFileLease;
+namespace detail{class SharedFileTable;}
 class SharedFileState : public std::enable_shared_from_this<SharedFileState> {
     struct Storage;std::unique_ptr<Storage> storage_;
     explicit SharedFileState(std::unique_ptr<Storage>);
     friend class SharedFileLease;
     void release(std::uint64_t);
+    static std::pair<std::shared_ptr<SharedFileState>,std::uint32_t> open_slot(std::shared_ptr<detail::SharedFileTable>,const std::string& key,const FileMetadata&,bool create,bool volume_device);
+    static void sweep(const std::shared_ptr<detail::SharedFileTable>&);
 public:
     ~SharedFileState();
     static std::pair<std::shared_ptr<SharedFileState>,std::uint32_t> open(const std::string&,const FileMetadata&,bool create,bool volume_device=false);

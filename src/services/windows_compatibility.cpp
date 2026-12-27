@@ -2055,6 +2055,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
         if(found==runtime_.wait_objects.end() || (found->second.kind!=WaitObject::Kind::Event && found->second.kind!=WaitObject::Kind::MemoryResource))fail(6);
         else if(!(found->second.access&2U))fail(5);
         else {
+            // 自動重設事件還有訊號、而且有人在等：Windows 前一次 SetEvent 已放行等待者並重設事件，這次是新的一次。先解析等待再設定，
+            // 兩次才不會併成一次；沒有等待者時解析不改變任何狀態，照舊合併。
+            if(symbol=="SetEvent" && found->second.kind==WaitObject::Kind::Event && !found->second.manual_reset && !found->second.shared_event &&
+               found->second.signaled())(void)resolve_thread_waits(memory,ThreadWakeScope::Objects);
             found->second.set_signal(symbol=="SetEvent");result=1;
             trace_event_operation(symbol=="SetEvent"?'S':'R',arg(0),threads_.current,memory.load(GuestAddress{state.reg(Gpr::Rsp)},x86_?32:64));
             // 發出訊號的呼叫者短暫保住 vCPU（與本地路徑相同，見 resident_preempt_plan）。

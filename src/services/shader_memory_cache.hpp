@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace x64arm::detail {
@@ -20,6 +22,15 @@ ShaderCacheKey shader_cache_key(std::uint32_t stage,std::span<const std::uint8_t
                                 std::span<const std::byte> variant={}) noexcept;
 std::optional<std::vector<std::uint8_t>> shader_memory_cache_find(const ShaderCacheKey& key);
 void shader_memory_cache_store(const ShaderCacheKey& key,std::span<const std::uint8_t> payload) noexcept;
+// 共享記錄內的一段文字。記錄發布後不可變、映射保留到程序結束，持有位置就能重讀，程序內不必再留一份副本。
+struct SharedShaderText {
+    std::uint64_t record{};std::uint32_t offset{},size{};
+    explicit operator bool() const noexcept {return size!=0;}
+};
+// 鍵的記錄含有完全相同的文字時回傳位置，否則回傳空值（呼叫端自行保存）。
+SharedShaderText shader_memory_cache_share(const ShaderCacheKey& key,std::string_view text) noexcept;
+// 讀回時重新核對校驗和；內容損毀時拋出 std::runtime_error。
+std::string shader_memory_cache_text(const SharedShaderText& text);
 // 只記錄已發布的轉譯結果。跨程序提示為一次性，完全不影響一般快取命中與否。
 using ShaderWarmHints=std::array<std::optional<ShaderCacheKey>,8>;
 void shader_memory_cache_hint(const ShaderCacheKey& key) noexcept;

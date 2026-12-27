@@ -30,6 +30,7 @@
 #include "x64arm/guest_callback.hpp"
 #include "x64arm/windows_com_proxy.hpp"
 #include "x64arm/diagnostic_events.hpp"
+#include <chrono>
 #include <unordered_map>
 #include <algorithm>
 #include <array>
@@ -365,6 +366,16 @@ private:
     map_type items_;
     std::set<key_type> timers_;
     count_type identities_,mutexes_;
+};
+// GPU 完成通知觸發的自動重設事件。Windows 設定事件時，正在等待的執行緒立刻被放行、事件隨即重設，因此連續兩次完成各放行一次；
+// 引擎一輪可套用多個完成，等待者要到等待解析時才取走訊號，第二次設定會與第一次合併而遺失（以事件次數計算完成幀數的程式，
+// 結束時永遠等不到最後一次）。這裡記下最近由完成通知設定的事件；是否要延後下一個完成見 WindowsServices::gpu_event_undelivered。
+struct GpuEventDelivery {
+    std::uint64_t handle{};std::chrono::steady_clock::time_point at{};
+    void deliver(WaitObjectTable& objects,std::uint64_t event){
+        const auto found=objects.find(event);if(found==objects.end())return;
+        found->second.set_signal(true);if(!found->second.manual_reset){handle=event;at=std::chrono::steady_clock::now();}
+    }
 };
 struct MutexObject {
     std::u16string name;

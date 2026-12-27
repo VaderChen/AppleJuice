@@ -183,10 +183,13 @@ class NativeInput final:public Backend {
     std::set<Guid> pointer_dirty_;
     CursorBaseline& cursor_;
     bool exclusive_mouse_{},physical_input_{true};
+    // 裝置清單（接上／移除／取樣值）自上次取走後是否改變；發布端據此略過整份複製。
+    bool devices_changed_{true};
     void change(Device& d,unsigned object,std::int64_t value){
         if(object>=d.values.size())return;
         if(d.objects[object].relative){if(!value)return;d.values[object]+=value;}
         else {if(d.values[object]==value)return;d.values[object]=value;}
+        devices_changed_=true;
         if(events_.size()<65536)events_.push_back({d.instance,object,value});
         pointer_dirty_.insert(d.instance);
     }
@@ -216,6 +219,7 @@ class NativeInput final:public Backend {
         return value;
     }
     void add(IOHIDDeviceRef ref){
+        devices_changed_=true;
         if(hid_.contains(ref)){hid_.at(ref).device.attached=true;return;}
         Hid h;h.link=std::make_shared<Link>();h.link->hid=ref;CFRetain(ref);auto& d=h.device;
         const auto usage=number(IOHIDDeviceGetProperty(ref,CFSTR(kIOHIDPrimaryUsageKey))),primary_page=number(IOHIDDeviceGetProperty(ref,CFSTR(kIOHIDPrimaryUsagePageKey)));
@@ -291,7 +295,7 @@ public:
         loop_=CFRunLoopGetCurrent();CFRetain(loop_);manager_=IOHIDManagerCreate(kCFAllocatorDefault,kIOHIDOptionsTypeNone);
         if(manager_){IOHIDManagerSetDeviceMatching(manager_,nullptr);
             IOHIDManagerRegisterDeviceMatchingCallback(manager_,[](void* c,IOReturn,void*,IOHIDDeviceRef d){static_cast<NativeInput*>(c)->add(d);},this);
-            IOHIDManagerRegisterDeviceRemovalCallback(manager_,[](void* c,IOReturn,void*,IOHIDDeviceRef d){auto& h=static_cast<NativeInput*>(c)->hid_;if(h.contains(d))h.at(d).device.attached=false;},this);
+            IOHIDManagerRegisterDeviceRemovalCallback(manager_,[](void* c,IOReturn,void*,IOHIDDeviceRef d){auto& self=*static_cast<NativeInput*>(c);self.devices_changed_=true;if(self.hid_.contains(d))self.hid_.at(d).device.attached=false;},this);
             IOHIDManagerRegisterInputValueCallback(manager_,[](void* c,IOReturn,void*,IOHIDValueRef v){static_cast<NativeInput*>(c)->value(v);},this);
             IOHIDManagerScheduleWithRunLoop(manager_,loop_,kCFRunLoopDefaultMode);IOHIDManagerOpen(manager_,kIOHIDOptionsTypeNone);auto devices=IOHIDManagerCopyDevices(manager_);if(devices){std::vector<const void*> refs(static_cast<std::size_t>(CFSetGetCount(devices)));CFSetGetValues(devices,refs.data());for(auto ref:refs)add(static_cast<IOHIDDeviceRef>(const_cast<void*>(ref)));CFRelease(devices);}}
         if(physical_input_ && CGPreflightListenEventAccess()){const auto mask=CGEventMaskBit(kCGEventKeyDown)|CGEventMaskBit(kCGEventKeyUp)|CGEventMaskBit(kCGEventFlagsChanged)|CGEventMaskBit(kCGEventLeftMouseDown)|CGEventMaskBit(kCGEventLeftMouseUp)|CGEventMaskBit(kCGEventRightMouseDown)|CGEventMaskBit(kCGEventRightMouseUp)|CGEventMaskBit(kCGEventOtherMouseDown)|CGEventMaskBit(kCGEventOtherMouseUp)|CGEventMaskBit(kCGEventMouseMoved)|CGEventMaskBit(kCGEventLeftMouseDragged)|CGEventMaskBit(kCGEventRightMouseDragged)|CGEventMaskBit(kCGEventOtherMouseDragged)|CGEventMaskBit(kCGEventScrollWheel);
@@ -299,6 +303,7 @@ public:
         sample();events_.clear();
     }
     ~NativeInput()override{if(exclusive_mouse_)cooperative(mouse_.instance,false);if(source_){CFRunLoopRemoveSource(loop_,source_,kCFRunLoopDefaultMode);CFRelease(source_);}if(tap_){CFMachPortInvalidate(tap_);CFRelease(tap_);}if(manager_){IOHIDManagerUnscheduleFromRunLoop(manager_,loop_,kCFRunLoopDefaultMode);IOHIDManagerClose(manager_,kIOHIDOptionsTypeNone);CFRelease(manager_);}if(loop_)CFRelease(loop_);}
+    bool take_device_changes() noexcept {return std::exchange(devices_changed_,false);}
     std::vector<Device> devices()override{std::vector<Device> out{keyboard_,mouse_};for(const auto& [ref,h]:hid_){(void)ref;out.push_back(h.device);}return out;}
     std::vector<Event> poll()override{for(unsigned i=0;i<1024 && CFRunLoopRunInMode(kCFRunLoopDefaultMode,0,true)==kCFRunLoopRunHandledSource;++i){}sample();auto out=std::move(events_);events_.clear();return out;}
     std::vector<PointerDevice> pointer_devices()override{

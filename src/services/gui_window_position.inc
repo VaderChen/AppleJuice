@@ -4,9 +4,9 @@ void WindowsServices::discard_gui_window_pos(GuestMemory& memory,const GuestStat
     const auto found=gui_.position_operations.find(id);if(found==gui_.position_operations.end())return;
     release_gui_scratch(memory,state,found->second.scratch);gui_.position_operations.erase(found);
 }
-std::optional<std::uint32_t> WindowsServices::start_gui_window_pos(GuestState& state,GuestMemory& memory,std::vector<GuiWindowPosition> items) {
+std::optional<std::uint32_t> WindowsServices::start_gui_window_pos(GuestState& state,GuestMemory& memory,std::vector<GuiWindowPosition> items,bool applied) {
     const auto id=gui_.next_object++;
-    auto& op=gui_.position_operations[id];op.thread=threads_.current;op.items=std::move(items);
+    auto& op=gui_.position_operations[id];op.thread=threads_.current;op.items=std::move(items);op.applied=applied;
     try {
         if(!op.items.empty()) {
             const auto stride=(x86_?28U:40U)+72U;
@@ -42,6 +42,15 @@ std::optional<std::uint32_t> WindowsServices::finish_gui_window_pos(GuestState& 
         }
         return 0;
     };
+    if(op.applied && op.phase<3) {
+        // ShowWindow 與宿主端的最小化／還原已套用狀態（Windows 在 WM_WINDOWPOSCHANGING 之前就設定 WS_MINIMIZE／WS_MAXIMIZE）。
+        // 前置訊息改寫 WINDOWPOS 不影響已套用的結果，CHANGED 一律帶實際配置。
+        auto& item=op.items.front();if(const auto error=validate(item))return fail(error);
+        const auto& window=gui_.windows.at(item.window);const auto outer=gui_outer_size(window);
+        item.x=window.x;item.y=window.y;item.width=outer[0];item.height=outer[1];item.changed=true;write(item);
+        if(op.phase==0 && window.procedure && !(item.flags&0x400U)){op.phase=1;callback(window.procedure,item.window,0x46,0,item.data);return {};}
+        op.phase=3;
+    }
     while(op.phase<3 && op.index<op.items.size()) {
         auto& item=op.items[op.index];if(const auto error=validate(item))return fail(error);
         auto& window=gui_.windows.at(item.window);const auto data=item.data,nc=data+(x86_?28U:40U);
